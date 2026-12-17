@@ -40,7 +40,7 @@
 //!      (the parameters move into the future; their drop order is the `let`s')
 //! ```
 
-use blaze_own::{Alloc, LinearGuard, cap::Vec};
+use blaze_own::{Alloc, cap::Vec};
 use blaze_surface::Range;
 
 use crate::body::form::*;
@@ -648,8 +648,8 @@ impl Machine<'_, '_, '_, '_> {
     }
 
     fn coroutine_fn_in(&mut self, kind: CoroutineKind, pats: &[u32], body: ExprId, r: Range) -> (ExprId, List) using alloc: Alloc<'_> {
-        let mut stmts = LinearGuard::new(Vec::new(), move |v: Vec<StmtId>| with alloc = alloc { v.free() });
-        let mut params = LinearGuard::new(Vec::new(), move |v: Vec<u32>| with alloc = alloc { v.free() });
+        let mut stmts = crate::scratch::vector::<StmtId>(alloc);
+        let mut params = crate::scratch::vector::<u32>(alloc);
         for (n, &orig) in pats.iter().enumerate() {
             let Some(orig) = unopt(orig).map(PatId) else {
                 params.push(NONE);
@@ -736,7 +736,7 @@ impl Machine<'_, '_, '_, '_> {
     }
 
     fn destructuring_assign_in(&mut self, lhs: ExprId, rhs: ExprId) -> Option<Expr> using alloc: Alloc<'_> {
-        let mut nodes = LinearGuard::new(Vec::new(), move |v: Vec<Assignee>| with alloc = alloc { v.free() });
+        let mut nodes = crate::scratch::vector::<Assignee>(alloc);
         nodes.push(self.assignee(lhs, Within::Other)?);
         let mut i = 0;
         while i < nodes.len() {
@@ -768,9 +768,9 @@ impl Machine<'_, '_, '_, '_> {
             node.kids = n.src.len;
             i += 1;
         }
-        let mut pats = LinearGuard::new(Vec::new(), move |v: Vec<PatId>| with alloc = alloc { v.free() });
+        let mut pats = crate::scratch::vector::<PatId>(alloc);
         pats.resize(nodes.len(), PatId(0));
-        let mut kids = LinearGuard::new(Vec::new(), move |v: Vec<u32>| with alloc = alloc { v.free() });
+        let mut kids = crate::scratch::vector::<u32>(alloc);
         for i in (0..nodes.len()).rev() {
             let n = *nodes.get(i)?;
             let er = *self.out.buffers.0.expr_ranges.get(n.expr.ix())?;
@@ -833,9 +833,9 @@ impl Machine<'_, '_, '_, '_> {
             *pats.get_mut(i)? = pat;
         }
         // The `let`, then each place's assignment, in the order written: a preorder walk.
-        let mut stmts = LinearGuard::new(Vec::new(), move |v: Vec<u32>| with alloc = alloc { v.free() });
+        let mut stmts = crate::scratch::vector::<u32>(alloc);
         stmts.push(self.put_stmt(Stmt::Let { pat: *pats.first()?, ty: None, init: Some(rhs), else_: None }).0);
-        let mut stack = LinearGuard::new(Vec::new(), move |v: Vec<u32>| with alloc = alloc { v.free() });
+        let mut stack = crate::scratch::vector::<u32>(alloc);
         stack.push(0);
         while let Some(i) = stack.pop() {
             let n = *nodes.get(i as usize)?;

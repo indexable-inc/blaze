@@ -9,14 +9,14 @@
 
 use blaze_hash::cap::Map;
 use blaze_lex::SkipOptions;
-use blaze_own::{Alloc, DropWith, LinearGuard, cap};
+use blaze_own::{Alloc, cap};
 use blaze_surface::Range;
 use parser::{LexedStr, OutlineStep, PrefixEntryPoint, Step, SyntaxKind};
 
 use crate::body::form::*;
 use crate::body::lit;
 use crate::body::machine::{Machine, V, idx};
-use crate::scratch::{guard, vector};
+use crate::scratch::{Guarded, guard, string, vector};
 
 /// A template literal's VALUE, the string a format string is (the Reference, "String
 /// literals": a non-raw literal's escapes applied, a raw literal's value its text), with the
@@ -24,7 +24,9 @@ use crate::scratch::{guard, vector};
 /// (rustc_builtin_macros format.rs, `rustc_parse_format::Parser`) and maps it back to the
 /// snippet only for spans. So `\u{e9}` is one char, and `\x7b` is a brace.
 pub(crate) struct TemplateValue<'a> {
-    buffers: LinearGuard<(TemplateBuffers, Alloc<'a>), for<'b> fn((TemplateBuffers, Alloc<'b>))>,
+    value: Guarded<'a, cap::String>,
+    /// Each decoded byte maps to its character's source span, followed by an empty EOF span.
+    src: Guarded<'a, cap::Vec<(u32, u32)>>,
     /// The first escape the literal's rules refuse, by its range in the contents (its value
     /// is left out of `value`).
     pub(crate) bad: Option<core::ops::Range<usize>>,
@@ -32,47 +34,30 @@ pub(crate) struct TemplateValue<'a> {
 
 impl TemplateValue<'_> {
     pub(super) fn text(&self) -> &str {
-        self.buffers.0.value.as_str()
+        self.value.as_str()
     }
 
     pub(super) fn source_offset(&self, k: usize) -> u32 {
-        let src = &self.buffers.0.src;
+        let src = &self.src;
         src.get(k).or_else(|| src.last()).map_or(0, |span| span.0)
     }
 
     /// A continuation can separate the last included character from the next one.
     pub(super) fn source_end(&self, k: usize) -> u32 {
         let Some(last) = k.checked_sub(1) else { return 0 };
-        let src = &self.buffers.0.src;
+        let src = &self.src;
         src.get(last).or_else(|| src.last()).map_or(0, |span| span.1)
-    }
-}
-
-#[blaze::linear]
-struct TemplateBuffers {
-    value: cap::String,
-    /// Each decoded byte maps to its character's source span, followed by an empty EOF span.
-    src: cap::Vec<(u32, u32)>,
-}
-
-impl TemplateBuffers {
-    fn release(#[blaze::consumes] (buffers, alloc): (Self, Alloc<'_>)) {
-        let Self { value, src } = buffers;
-        value.drop_with(alloc);
-        src.drop_with(alloc);
     }
 }
 
 /// [`TemplateValue`] of a string literal's `contents` (between its quotes); `raw` for
 /// `r".."` and `r#".."#`.
 pub(crate) fn template_value<'a>(contents: &str, raw: bool, alloc: blaze_own::Alloc<'a>) -> TemplateValue<'a> {
-    let mut buffers = LinearGuard::new(
-        (TemplateBuffers { value: cap::String::new(), src: cap::Vec::new() }, alloc),
-        TemplateBuffers::release as for<'b> fn((TemplateBuffers, Alloc<'b>)),
-    );
+    let mut value = string(alloc);
+    let mut src = vector(alloc);
     if u32::try_from(contents.len()).is_err() {
-        with alloc = alloc { buffers.0.src.push((0, 0)) };
-        return TemplateValue { buffers, bad: Some(0..contents.len()) };
+        with alloc = alloc { src.push((0, 0)) };
+        return TemplateValue { value, src, bad: Some(0..contents.len()) };
     }
     let mut bad = None;
     let mut each = |r: core::ops::Range<usize>, c: Result<char, parser::unescape::EscapeError>| match c {
@@ -80,9 +65,9 @@ pub(crate) fn template_value<'a>(contents: &str, raw: bool, alloc: blaze_own::Al
             with alloc = alloc {
                 let span = (idx(r.start), idx(r.end));
                 for _ in 0..c.len_utf8() {
-                    buffers.0.src.push(span);
+                    src.push(span);
                 }
-                buffers.0.value.push(c);
+                value.push(c);
             }
         }
         Err(e) if e.is_fatal() && bad.is_none() => bad = Some(r),
@@ -95,8 +80,8 @@ pub(crate) fn template_value<'a>(contents: &str, raw: bool, alloc: blaze_own::Al
         parser::unescape::unescape_str(contents, &mut each);
     }
     let end = idx(contents.len());
-    with alloc = alloc { buffers.0.src.push((end, end)) };
-    TemplateValue { buffers, bad }
+    with alloc = alloc { src.push((end, end)) };
+    TemplateValue { value, src, bad }
 }
 
 /// The first token at or after `from` that is not trivia, in `lexed`.
@@ -318,7 +303,7 @@ impl Machine<'_, '_, '_, '_> {
         let template = Range::new(tok_range.start + 2, tok_range.end - 1);
         // Copy out of `self.text()` because lowering interpolated expressions may expand macros
         // and append to `self.text()`.
-        let mut owned = LinearGuard::new(cap::String::new(), move |s: cap::String| with alloc = alloc { s.free() });
+        let mut owned = string(alloc);
         let Some(contents) = template.get(self.text()) else {
             self.diag(DiagKind::Syntax, tok_range);
             return self.put_expr(Expr::Missing, r);
@@ -329,8 +314,8 @@ impl Machine<'_, '_, '_, '_> {
         let bytes = owned.as_bytes();
         let base = template.start;
 
-        let mut pieces = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<(Node, Range)>| with alloc = alloc { v.free() });
-        let mut args = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<(Node, Range)>| with alloc = alloc { v.free() });
+        let mut pieces = vector::<(Node, Range)>(alloc);
+        let mut args = vector::<(Node, Range)>(alloc);
         let mut captured = vector::<(Node, Range)>(alloc);
         let mut names = guard(Map::<u64, u32>::new(), alloc);
         let mut i = 0usize;
@@ -466,7 +451,7 @@ impl Machine<'_, '_, '_, '_> {
         let text = tv.text();
         let bytes = text.as_bytes();
         // The template's pieces, and the arguments it captures.
-        let mut pieces = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<(Node, Range)>| with alloc = alloc { v.free() });
+        let mut pieces = vector::<(Node, Range)>(alloc);
         // Position the written arguments first. The first spelling wins, and new captures
         // append in template order, so the map never determines the order of the rows.
         let mut args = vector::<(Node, Range)>(alloc);

@@ -196,7 +196,7 @@ fn large_file_is_identical_in_reverse_completion_order_and_really_fans_out() {
             )
         };
         assert!(driver.fans_out_both_phases(), "both scanning and outlining must fan out: {:?}",
-            driver.phases.each_ref().map(Cell::get));
+            [driver.phases[0].get(), driver.phases[1].get()]);
         let expected = file_items::outline_with(&text, Edition::E2024, bodies, alloc);
         assert_parity(&text, &expected, &parallel, alloc);
     }

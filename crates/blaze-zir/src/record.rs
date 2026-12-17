@@ -5,7 +5,6 @@
 //! instructions without an owner use the slab origin directly.
 pub(crate) mod opaque;
 
-use core::mem::offset_of;
 use crate::BpTreeView;
 use blaze_surface::{FileItemsView, OwnedFileItems};
 use blaze_format::{FormatError, Persist, Record, SchemaHash, Slice, Verified, Writer, WriterIn, field};
@@ -836,20 +835,29 @@ impl ZirFile {
                     let padded = blaze_format::zero_copy::align_up(end, blaze_format::ALIGN).ok()?;
                     isize::try_from(padded).ok()?;
                     let at = root as u64;
-                    Some(ZirRecord {
+                    // Measure fields on the initialized root so Stage-0 needs no
+                    // raw dereference or duplicate list of wire offsets.
+                    let mut record = ZirRecord {
                         magic: MAGIC,
                         settings: self.edition as u32 | ((self.extensions.bits() as u32) << 8)
                             | if self.verification.is_enabled() { VERIFICATION } else { 0 }
                             | if self.rendered_expansion { RENDERED_EXPANSION } else { 0 },
                         source_len: self.source_len,
-                        $($name: column_ref(at, offset_of!(ZirRecord, $name), $name, self.$name.len())
-                            .ok()?,)+
-                        surface_record: column_ref(at, offset_of!(ZirRecord, surface_record),
-                            surface_record, surface_bytes.len()).ok()?,
+                        $($name: Slice::EMPTY,)+
+                        surface_record: Slice::EMPTY,
                         surface_digest: self.surface_digest,
-                        surface_names: column_ref(at, offset_of!(ZirRecord, surface_names),
-                            surface_names, self.surface_names.len()).ok()?,
-                    })
+                        surface_names: Slice::EMPTY,
+                    };
+                    let base = core::ptr::addr_of!(record) as usize;
+                    $(
+                        let offset = core::ptr::addr_of!(record.$name) as usize - base;
+                        record.$name = column_ref(at, offset, $name, self.$name.len()).ok()?;
+                    )+
+                    let offset = core::ptr::addr_of!(record.surface_record) as usize - base;
+                    record.surface_record = column_ref(at, offset, surface_record, surface_bytes.len()).ok()?;
+                    let offset = core::ptr::addr_of!(record.surface_names) as usize - base;
+                    record.surface_names = column_ref(at, offset, surface_names, self.surface_names.len()).ok()?;
+                    Some(record)
                 };
                 let Some(root) = plan() else { return out.push(b"UNFITZIR") };
                 let surface_bytes = self.surface_bytes();
@@ -878,7 +886,7 @@ impl ZirFile {
 #[cfg(test)]
 #[test]
 fn column_displacement_includes_the_root_field_offset() {
-    let offset = offset_of!(ZirRecord, tags);
+    let offset = MAGIC.len() + 2 * core::mem::size_of::<u32>();
     let root = (1u64 << 31) - offset as u64;
     let tags = column_ref::<u8>(root, offset, 0, 1).unwrap();
     assert_eq!(tags.offset, i32::MIN);

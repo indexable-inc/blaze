@@ -418,15 +418,11 @@ pub struct Machine<'t, 'c, 'a, 's> {
     buffers: LinearGuard<(MachineBuffers, Alloc<'s>), for<'b> fn((MachineBuffers, Alloc<'b>))>,
     /// The item's text and, past its end, each expansion lowered in place, one after another:
     /// made at the first expansion; until then the item's text is read where it is.
-    grown: Option<LinearGuard<(cap::String, Alloc<'a>), for<'b> fn((cap::String, Alloc<'b>))>>,
+    grown: Option<Guarded<'a, cap::String>>,
     /// A body's macro call the feed is to expand, set when the call's node closes.
     request: Option<Request>,
     /// Whether the feed has an expander: without one a call stays a macro call node.
     pub(crate) expanding: bool,
-}
-
-fn release_text(#[blaze::consumes] (text, alloc): (cap::String, Alloc<'_>)) {
-    text.drop_with(alloc);
 }
 
 fn release_values(#[blaze::consumes] (vals, alloc): (cap::Vec<Val>, Alloc<'_>)) {
@@ -1101,7 +1097,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
     /// The text every range is of: the item's, then the expansions lowered in place.
     pub(crate) fn text(&self) -> &str {
         match &self.grown {
-            Some(grown) => grown.0.as_str(),
+            Some(grown) => grown.as_str(),
             None => self.text,
         }
     }
@@ -1303,9 +1299,9 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
     ) -> Guarded<'s, cap::Vec<Range>> {
         let alloc = self.alloc;
         let item = self.text;
-        let grown = &mut self.grown.get_or_insert_with(|| {
-            LinearGuard::new((with alloc = alloc { cap::String::from_str(item) }, alloc), release_text as for<'b> fn((cap::String, Alloc<'b>)))
-        }).0;
+        let grown = self.grown.get_or_insert_with(|| {
+            guard(with alloc = alloc { cap::String::from_str(item) }, alloc)
+        });
         // Reserve the related columns before publishing any part of this expansion.
         let expansion = idx(self.out.buffers.0.expansion_calls.len());
         let offset = idx(grown.len().saturating_sub(self.text.len()));
@@ -1407,7 +1403,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
 
     pub(crate) fn finish(mut self) -> Result<ZirBody<'a, 't>, Need<'a>> {
         if let Some(grown) = &self.grown {
-            with alloc = self.alloc { self.out.buffers.0.expanded.extend_from_slice(grown.0.as_bytes().get(self.text.len()..).unwrap_or_default()) };
+            with alloc = self.alloc { self.out.buffers.0.expanded.extend_from_slice(grown.as_bytes().get(self.text.len()..).unwrap_or_default()) };
         }
         self.settle_patterns();
         if !self.needs.atoms.is_empty() {
@@ -1444,8 +1440,8 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
     fn settle_patterns_in(&mut self) using alloc: Alloc<'_> {
         let Some(values) = self.values.as_deref_mut() else { return };
         // Each pattern's settling: (pattern, name, block, answer).
-        let mut settled = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<(u32, u32, u32, ValueName)>| with alloc = alloc { v.free() });
-        let mut reads = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<Node>| with alloc = alloc { v.free() });
+        let mut settled = crate::scratch::vector::<(u32, u32, u32, ValueName)>(alloc);
+        let mut reads = crate::scratch::vector::<Node>(alloc);
         let mut malformed = false;
         {
             let v = self.out.view(self.text);
@@ -1496,7 +1492,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
         }
         with alloc = self.alloc { self.out.buffers.0.value_reads.extend_from_slice(&reads) };
         // (pattern made a path, the binding it hid), in pattern order.
-        let mut moved = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<(u32, Option<PatId>)>| with alloc = alloc { v.free() });
+        let mut moved = crate::scratch::vector::<(u32, Option<PatId>)>(alloc);
         for &(pat, name, scope, answer) in settled.iter() {
             let Some(&at) = self.out.buffers.0.name_ranges.get(name as usize) else { self.parse_error(); return };
             if answer == ValueName::Need {
@@ -2400,7 +2396,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             NodeDispatch::Path => self.path(f, r),
             NodeDispatch::GenericArgList => self.generic_args(f, r),
             NodeDispatch::ParenthesizedArgList => {
-                let mut nodes = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<(Node, Range)>| with alloc = alloc { v.free() });
+                let mut nodes = crate::scratch::vector::<(Node, Range)>(alloc);
                 for i in f.base as usize..self.vals.0.len() {
                     let Some(&v) = self.vals.0.get(i) else { break };
                     match v.v {
@@ -2660,7 +2656,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             }
             NodeDispatch::EffectRow => {
                 let braced = self.has_tok(f, L_CURLY);
-                let mut entries = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<(Node, Range)>| with alloc = alloc { v.free() });
+                let mut entries = crate::scratch::vector::<(Node, Range)>(alloc);
                 let mut after_tail = !braced;
                 for i in usize::try_from(f.base).unwrap_or(0)..self.vals.0.len() {
                     let Some(&v) = self.vals.0.get(i) else { break };
@@ -2762,7 +2758,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             }
             NodeDispatch::LifetimeParam => {
                 let name = self.first(f, V::Lifetime);
-                let mut nodes = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<(Node, Range)>| with alloc = alloc { v.free() });
+                let mut nodes = crate::scratch::vector::<(Node, Range)>(alloc);
                 for i in f.base as usize..self.vals.0.len() {
                     let Some(&v) = self.vals.0.get(i) else { break };
                     if v.v == V::Lifetime && Some(v.id) != name.map(|n| n.id) {
@@ -3173,7 +3169,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 let scope = ScopeId(self.buffers.0.scopes.last().copied().unwrap_or(0));
                 // This scope holds the binding initializers and has no opening brace.
                 // The child STMT_LIST records the source block's own brace and items.
-                let mut ids = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<u32>| with alloc = alloc { v.free() });
+                let mut ids = crate::scratch::vector::<u32>(alloc);
                 let mut tail = None;
                 for v in self.vals.0.get(f.base as usize..).unwrap_or_default() {
                     match v.v {
@@ -3639,7 +3635,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                     Ok(entry) => {
                         let Some(target) = self.buffers.0.entries.get(entry) else { self.parse_error(); return };
                         let target_depth = target.scope_depth;
-                        let mut exited = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<PatId>| with alloc = alloc { v.free() });
+                        let mut exited = crate::scratch::vector::<PatId>(alloc);
                         for &(d, pat) in self.buffers.0.errdefers.iter().rev() {
                             if pat.0 == NONE || d <= target_depth {
                                 break;
@@ -3676,7 +3672,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             ExprNode::ReturnExpr => {
                 let v = self.first(f, V::Expr).map(|v| ExprId(v.id));
                 self.done(f);
-                let mut active = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<PatId>| with alloc = alloc { v.free() });
+                let mut active = crate::scratch::vector::<PatId>(alloc);
                 for &(_, pat) in self.buffers.0.errdefers.iter().rev() {
                     if pat.0 == NONE {
                         break;
@@ -3758,7 +3754,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             // expansion's own words, `$crate` paths and hygiene kept), the template read.
             ExprNode::FormatArgsExpr => {
                 let template = self.first(f, V::Expr).map(|v| (ExprId(v.id), v.range));
-                let mut args = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<(Node, Range)>| with alloc = alloc { v.free() });
+                let mut args = crate::scratch::vector::<(Node, Range)>(alloc);
                 for v in self.vals.0.get(f.base as usize..).unwrap_or_default() {
                     if v.v == V::Row(ROW_FMT_ARG) {
                         args.push((v.node, v.range));
@@ -4347,7 +4343,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
     }
 
     fn generic_args_in(&mut self, f: &Frame, r: Range) using alloc: Alloc<'_> {
-        let mut nodes = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<(Node, Range)>| with alloc = alloc { v.free() });
+        let mut nodes = crate::scratch::vector::<(Node, Range)>(alloc);
         for i in f.base as usize..self.vals.0.len() {
             let Some(&v) = self.vals.0.get(i) else { break };
             match v.v {
@@ -4467,7 +4463,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
         let mut exclude = false;
         let mut pending_minus = false;
         let mut pending_mut = false;
-        let mut entries = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<(Node, Range)>| with alloc = alloc { v.free() });
+        let mut entries = crate::scratch::vector::<(Node, Range)>(alloc);
         for v in values.iter().skip(curly.checked_add(1)?) {
             match v.v {
                 V::Tok(R_CURLY) => {
@@ -4671,14 +4667,11 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 }
                 // Copied out of the text, which an expansion lowered here may have grown.
                 let alloc = self.alloc;
-                let name = LinearGuard::new(
+                let name = guard(
                     with alloc = alloc { cap::String::from_str(name_range.get(self.text()).unwrap_or("")) },
-                    move |s: cap::String| with alloc = alloc { s.free() },
+                    alloc,
                 );
-                let mut value_buf = LinearGuard::new(
-                    cap::String::new(),
-                    move |s: cap::String| with alloc = alloc { s.free() },
-                );
+                let mut value_buf = crate::scratch::string(alloc);
                 let mut has_value = false;
                 if let Some(v) = value {
                     let t = v.range.get(self.text()).unwrap_or("");
@@ -4873,7 +4866,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
 
     fn stmt_list_in(&mut self, f: &Frame, r: Range) using alloc: Alloc<'_> {
         // The items declared in the block: rows of the scope, in order.
-        let mut items = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<(Node, Range)>| with alloc = alloc { v.free() });
+        let mut items = crate::scratch::vector::<(Node, Range)>(alloc);
         let scope = self.scope();
         for i in f.base as usize..self.vals.0.len() {
             let Some(&v) = self.vals.0.get(i) else { break };
@@ -4886,7 +4879,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 items.push((n, v.range));
             }
         }
-        let mut rows = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<(Node, Range)>| with alloc = alloc { v.free() });
+        let mut rows = crate::scratch::vector::<(Node, Range)>(alloc);
         for (n, range) in items.iter() {
             let name = (n.a != NONE).then(|| self.name(Range::new(n.a, n.b)));
             let item = LocalItem { syntax: n.tag, name, range: BodyRange::building(*range), scope: Some(scope) };
@@ -4905,7 +4898,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             .iter()
             .rposition(|v| matches!(v.v, V::Stmt | V::Expr) || matches!(v.v, V::Skipped(k) if is_item(k)));
         let mut tail = None;
-        let mut ids = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<u32>| with alloc = alloc { v.free() });
+        let mut ids = crate::scratch::vector::<u32>(alloc);
         let mut item_at = 0u32;
         for (i, v) in self.vals.0.get(f.base as usize..).unwrap_or_default().iter().enumerate() {
             match v.v {
@@ -4933,7 +4926,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
         // Pop any `errdefer` flags scoped to this block and disarm them on normal completion
         // (or conditionally on `Try::branch(tail)` at a return boundary).
         let scope_depth = idx(self.buffers.0.scopes.len());
-        let mut local_errdefers = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<PatId>| with alloc = alloc { v.free() });
+        let mut local_errdefers = crate::scratch::vector::<PatId>(alloc);
         while self.buffers.0.errdefers.last().is_some_and(|&(d, p)| p.0 != NONE && d == scope_depth) {
             if let Some((_, pat)) = self.buffers.0.errdefers.pop() {
                 local_errdefers.push(pat);
@@ -5179,8 +5172,8 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
         let attr_start = idx(self.out.buffers.0.rows.len());
         // Only attributes can be placed immediately. Machine states follow any
         // duplicated parameters, then the helpers, regardless of child order.
-        let mut states = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<usize>| with alloc = alloc { v.free() });
-        let mut helpers = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<(usize, SyntaxKind)>| with alloc = alloc { v.free() });
+        let mut states = crate::scratch::vector::<usize>(alloc);
+        let mut helpers = crate::scratch::vector::<(usize, SyntaxKind)>(alloc);
         for i in f.base as usize..self.vals.0.len() {
             let Some(&v) = self.vals.0.get(i) else { break };
             match v.v {
@@ -5470,7 +5463,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 self.out.head[head::ENSURES_RET] = ensures_ret;
                 let Some(body) = body else { return };
                 let params = params.unwrap_or(List { start: 0, len: 0 });
-                let mut pats = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<u32>| with alloc = alloc { v.free() });
+                let mut pats = crate::scratch::vector::<u32>(alloc);
                 // The rows `param_list` wrote (`put_rows(f, ROW_PARAM)`): one that does not read
                 // back is a bug of this lowering, never a parameter skipped (the later ones
                 // would shift onto the wrong patterns).
@@ -5716,9 +5709,8 @@ mod verification_tests {
             }));
         }
         with alloc = alloc {
-            let lets = ghost_lets(&v);
+            let lets = crate::scratch::guard(ghost_lets(&v), alloc);
             assert_eq!(&lets[..], &[StmtId(0)]);
-            lets.free();
         }
     }
 }

@@ -25,13 +25,14 @@ use core::fmt;
 use blaze_blake3::Hasher;
 use blaze_comptime::prim_lists::PrimListKind;
 use blaze_comptime::{strip_raw_ident, validate_ident};
-use blaze_own::cap::{Box as CapBox, String as CapString, Vec as CapVec};
-use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, TextHead};
+use blaze_own::cap::{Box as CapBox, BrandedVecIdx, String as CapString, Vec as CapVec};
+use blaze_own::{Alloc, AllocFailure, BrandedAlloc, DropWith, LinearGuard, TextHead};
 use parser::{
     Edition, Extensions, LexedStr, OutlineStep, Step, SyntaxKind as K, Tokens, TopEntryPoint,
     word_kind,
 };
 
+use crate::scratch;
 use crate::{
     ItemKind, NONE, ParseError, RangeU32, ZirInst, ZirSlab, ZirTag, ZirView, lower_file,
 };
@@ -199,6 +200,8 @@ impl fmt::Display for ItemComptimeForError {
 }
 
 /// Deterministic ZIR expansion output of one item-level `comptime for` block or a whole file.
+///
+/// Keep the originating allocator live and use it for both fields through teardown.
 #[blaze::linear]
 pub struct ExpandedItemForSlab {
     /// Rendered deterministic Rust/Blaze item source for the expanded items.
@@ -217,12 +220,16 @@ impl DropWith<Alloc<'_>> for ExpandedItemForSlab {
     #[blaze::consumes]
     fn drop_with(self, alloc: Alloc<'_>) {
         let Self { source, slab, .. } = self;
-        source.drop_with(alloc);
-        slab.drop_with(alloc);
+        // Keep the slab guarded if releasing the source unwinds.
+        let _slab = scratch::guard(slab, alloc);
+        let _source = scratch::guard(source, alloc);
     }
 }
 
 /// Deterministic expansion outcome for a whole source file (compact 1-word enum via `CapBox`).
+///
+/// The box and its contents must share the allocator passed to `drop_with`.
+/// Retain that allocator alongside the result until teardown completes.
 #[blaze::linear]
 pub enum ExpandedFileItemFors {
     /// File contained zero item-level `comptime for` blocks (fast path: zero copy, zero re-lowering).
@@ -236,7 +243,12 @@ impl DropWith<Alloc<'_>> for ExpandedFileItemFors {
     fn drop_with(self, alloc: Alloc<'_>) {
         match self {
             Self::Unchanged => {}
-            Self::Expanded(boxed) => boxed.drop_with_alloc_inner(alloc),
+            Self::Expanded(boxed) => {
+                // The public box leaves the expansion scope. Its caller must retain
+                // the original grant for both the box and the returned slab.
+                let payload = with alloc = alloc { boxed.into_inner() };
+                let _payload = scratch::guard(payload, alloc);
+            }
         }
     }
 }
@@ -496,7 +508,9 @@ pub fn expand_item_comptime_for_to_slab(
         move |s: CapString| s.drop_with(alloc),
     );
     let mut iter_count = 0usize;
-    expand_block_into(block, edition, extensions, 0, &mut iter_count, &mut rendered)?;
+    BrandedAlloc::scope(alloc, |cx| {
+        expand_block_into(cx, block, edition, extensions, 0, &mut iter_count, &mut rendered)
+    })?;
 
     let slab = lower_and_validate_expanded_slab(rendered.as_str(), edition, extensions, block.verification)?;
     let slab = LinearGuard::new(slab, move |s: ZirSlab| s.drop_with(alloc));
@@ -537,14 +551,11 @@ pub fn expand_file_item_comptime_fors(
     if u32::try_from(source.len()).is_err() {
         return Err(parse_error_to_item_for_error(ParseError::TooLarge));
     }
-    let initial = LinearGuard::new(
+    let initial = scratch::guard(
         lower_file(source.as_bytes(), edition, extensions).map_err(parse_error_to_item_for_error)?,
-        move |f: crate::ZirFile| f.drop_with(alloc),
+        alloc,
     );
-    let blocks = LinearGuard::new(
-        try_extract_item_for_blocks(initial.view())?,
-        move |v: CapVec<ZirItemComptimeForBlock<'_>>| with alloc = alloc { v.free() },
-    );
+    let blocks = scratch::guard(try_extract_item_for_blocks(initial.view())?, alloc);
     if blocks.is_empty() {
         return Ok(ExpandedFileItemFors::Unchanged);
     }
@@ -564,9 +575,9 @@ pub fn expand_file_item_comptime_fors(
 
         // Expand and validate each block directly through `expand_item_comptime_for_to_slab` so
         // `expanded_item_count` counts strictly the emitted items and respects `MAX_ITEM_FOR_EXPANDED`.
-        let block_expanded = LinearGuard::new(
+        let block_expanded = scratch::guard(
             expand_item_comptime_for_to_slab(block, edition, extensions)?,
-            move |e: ExpandedItemForSlab| e.drop_with(alloc),
+            alloc,
         );
         expanded_item_count = expanded_item_count.saturating_add(block_expanded.expanded_item_count);
         if expanded_item_count > MAX_ITEM_FOR_EXPANDED {
@@ -658,6 +669,7 @@ fn lower_and_validate_expanded_slab(
 
 /// Recursively expands `block` (and any nested item-level `comptime for` inside its body) into `out`.
 fn expand_block_into(
+    cx: &BrandedAlloc<'_, Alloc<'_>>,
     block: ZirItemComptimeForBlock<'_>,
     edition: Edition,
     extensions: Extensions,
@@ -673,8 +685,8 @@ fn expand_block_into(
 
     let binding = parse_item_for_binding(block.binding_text)?;
     let rows = LinearGuard::new(
-        resolve_type_rows(block.iter_target, binding, edition, extensions, block.verification)?,
-        move |v: CapVec<TypeRow<'_>>| with alloc = alloc { v.free() },
+        resolve_type_rows(cx, block.iter_target, binding, edition, extensions, block.verification)?,
+        |v| v.free(cx),
     );
 
     let next_total = total_expanded.saturating_add(rows.len());
@@ -686,10 +698,7 @@ fn expand_block_into(
     }
     *total_expanded = next_total;
 
-    let mut substituted = LinearGuard::new(
-        CapString::new(),
-        move |s: CapString| s.drop_with(alloc),
-    );
+    let mut substituted = scratch::string(alloc);
     let mut bindings_buf = [("", ""); MAX_ITEM_FOR_TUPLE_ARITY];
 
     // Binding slots are independent of the concrete row. Parse the template once.
@@ -699,10 +708,10 @@ fn expand_block_into(
     let bindings = fill_bindings(binding, *first, &mut bindings_buf)?;
     let sites = LinearGuard::new(
         substitution_sites(
-            block.body_text, bindings, edition, extensions, block.verification,
+            cx, block.body_text, bindings, edition, extensions, block.verification,
             TopEntryPoint::SourceFile,
         )?,
-        move |v: CapVec<Substitution>| with alloc = alloc { v.free() },
+        |v| v.free(cx),
     );
     for row in rows.as_slice() {
         let bindings = fill_bindings(binding, *row, &mut bindings_buf)?;
@@ -713,26 +722,21 @@ fn expand_block_into(
 
         // Recursively expand any nested item-level `comptime for` inside the substituted body.
         if substituted.as_str().contains("comptime") {
-            let nested_file = LinearGuard::new(
+            let nested_file = scratch::guard(
                 crate::lower::parse(substituted.as_str(), edition, extensions, block.verification, true)
                     .map_err(parse_error_to_item_for_error)?,
-                move |f: crate::ZirFile| f.drop_with(alloc),
+                alloc,
             );
-            let nested_blocks = LinearGuard::new(
-                try_extract_item_for_blocks(nested_file.view())?,
-                move |v: CapVec<ZirItemComptimeForBlock<'_>>| with alloc = alloc { v.free() },
-            );
+            let nested_blocks = scratch::guard(try_extract_item_for_blocks(nested_file.view())?, alloc);
             if !nested_blocks.is_empty() {
-                let mut nested_out = LinearGuard::new(
-                    CapString::try_with_capacity(substituted.len())?,
-                    move |s: CapString| s.drop_with(alloc),
-                );
+                let mut nested_out = scratch::guard(CapString::try_with_capacity(substituted.len())?, alloc);
                 let src = substituted.as_str();
                 let mut cursor = 0usize;
                 for &inner in nested_blocks.as_slice() {
                     let (before, hi) = before_block(src, cursor, inner.full_byte_range)?;
                     append_expansion(&mut nested_out, before)?;
                     expand_block_into(
+                        cx,
                         inner,
                         edition,
                         extensions,
@@ -825,16 +829,17 @@ struct ShadowScope {
     type_path: bool,
 }
 
-fn substitution_sites(
+fn substitution_sites<'id>(
+    cx: &BrandedAlloc<'id, Alloc<'_>>,
     body: &str,
     bindings: &[(&str, &str)],
     edition: Edition,
     extensions: Extensions,
     verification: parser::VerificationEnabled,
     entry: TopEntryPoint,
-) -> Result<CapVec<Substitution>, ItemComptimeForError> using alloc: Alloc<'_> {
+) -> Result<BrandedVecIdx<'id, Substitution, usize>, ItemComptimeForError> using alloc: Alloc<'_> {
     if bindings.is_empty() {
-        return Ok(CapVec::new());
+        return Ok(BrandedVecIdx::new());
     }
     if u32::try_from(body.len()).is_err() {
         return Err(parse_error_to_item_for_error(ParseError::TooLarge));
@@ -852,14 +857,8 @@ fn substitution_sites(
     };
     let input = lexed.to_input(edition);
     let output = entry.parse(Tokens::from(&input).with_extensions(extensions).with_verification(verification));
-    let mut stack = LinearGuard::new(
-        CapVec::<ShadowScope>::new(),
-        move |v: CapVec<ShadowScope>| with alloc = alloc { v.free() },
-    );
-    let mut sites = LinearGuard::new(
-        CapVec::<Substitution>::new(),
-        move |v: CapVec<Substitution>| with alloc = alloc { v.free() },
-    );
+    let mut stack = LinearGuard::new(BrandedVecIdx::<ShadowScope, usize>::new(), |v| v.free(cx));
+    let mut sites = LinearGuard::new(BrandedVecIdx::<Substitution, usize>::new(), |v| v.free(cx));
     let invalid = ItemComptimeForError::ExpandedLoweringFailed {
         detail: TextHead::of("inconsistent parser events in comptime for template"),
     };
@@ -886,7 +885,7 @@ fn substitution_sites(
                     // PATH_TYPE and the length a PATH_EXPR, just like the index in arr[T].
                     scope.type_path = kind == K::PATH_TYPE || (parent.type_path && kind != K::PATH_EXPR);
                 }
-                stack.try_push(scope).map_err(|_| ItemComptimeForError::AllocFailed)?;
+                stack.try_push(cx, scope).map_err(|_| ItemComptimeForError::AllocFailed)?;
             }
             Step::Exit => {
                 let scope = stack.pop().ok_or(invalid)?;
@@ -997,7 +996,7 @@ fn substitution_sites(
                         continue;
                     }
                     let range = lexed.text_range(i);
-                    sites.try_push(Substitution { start: range.start, end: range.end, slot, qualifier })
+                    sites.try_push(cx, Substitution { start: range.start, end: range.end, slot, qualifier })
                         .map_err(|_| ItemComptimeForError::AllocFailed)?;
                 }
             }
@@ -1031,14 +1030,16 @@ pub fn substitute_type_bindings(
         });
     }
 
-    let sites = LinearGuard::new(
-        substitution_sites(
-            body, bindings, edition, Extensions::ALL_BLAZE,
-            parser::VerificationEnabled::Disabled, TopEntryPoint::MacroStmts,
-        )?,
-        move |v: CapVec<Substitution>| with alloc = alloc { v.free() },
-    );
-    render_substitutions(body, bindings, sites.as_slice(), out)
+    BrandedAlloc::scope(alloc, |cx| {
+        let sites = LinearGuard::new(
+            substitution_sites(
+                cx, body, bindings, edition, Extensions::ALL_BLAZE,
+                parser::VerificationEnabled::Disabled, TopEntryPoint::MacroStmts,
+            )?,
+            |v| v.free(cx),
+        );
+        render_substitutions(body, bindings, sites.as_slice(), out)
+    })
 }
 
 fn render_substitutions(
@@ -1124,13 +1125,14 @@ fn fill_bindings<'a, 'buf>(
 
 /// Resolves an inline `[Ty1, Ty2, ...]` type list or standard named primitive list constant into
 /// validated concrete type rows matching `binding`'s arity.
-fn resolve_type_rows<'a>(
+fn resolve_type_rows<'id, 'a>(
+    cx: &BrandedAlloc<'id, Alloc<'_>>,
     iter_target: &'a str,
     binding: ItemForBinding<'_>,
     edition: Edition,
     extensions: Extensions,
     verification: parser::VerificationEnabled,
-) -> Result<CapVec<TypeRow<'a>>, ItemComptimeForError> using alloc: Alloc<'_> {
+) -> Result<BrandedVecIdx<'id, TypeRow<'a>, usize>, ItemComptimeForError> using alloc: Alloc<'_> {
     let target = iter_target.trim();
     if u32::try_from(target.len()).is_err() {
         return Err(parse_error_to_item_for_error(ParseError::TooLarge));
@@ -1140,10 +1142,7 @@ fn resolve_type_rows<'a>(
     }
 
     let expected_arity = binding.arity();
-    let mut rows = LinearGuard::new(
-        CapVec::<TypeRow<'a>>::new(),
-        move |v: CapVec<TypeRow<'a>>| with alloc = alloc { v.free() },
-    );
+    let mut rows = LinearGuard::new(BrandedVecIdx::<TypeRow<'a>, usize>::new(), |v| v.free(cx));
 
     if let Some(rest) = target.strip_prefix('[') {
         let inner = rest.strip_suffix(']')
@@ -1154,8 +1153,8 @@ fn resolve_type_rows<'a>(
             return Err(ItemComptimeForError::EmptyTypeList);
         }
         let raw_elems = LinearGuard::new(
-            split_top_level_commas(inner, edition, None)?,
-            move |v: CapVec<&'a str>| with alloc = alloc { v.free() },
+            split_top_level_commas(cx, inner, edition, None)?,
+            |v| v.free(cx),
         );
         if raw_elems.is_empty() {
             return Err(ItemComptimeForError::EmptyTypeList);
@@ -1165,7 +1164,7 @@ fn resolve_type_rows<'a>(
             match binding {
                 ItemForBinding::Single(_) | ItemForBinding::Wildcard => {
                     validate_type_element(elem, edition, extensions, verification)?;
-                    rows.try_push(TypeRow::single(elem))
+                    rows.try_push(cx, TypeRow::single(elem))
                         .map_err(|_| ItemComptimeForError::AllocFailed)?;
                 }
                 ItemForBinding::Tuple { .. } => {
@@ -1184,15 +1183,15 @@ fn resolve_type_rows<'a>(
                         });
                     }
                     let parts = LinearGuard::new(
-                        split_top_level_commas(tup_inner, edition, Some((expected_arity, elem)))?,
-                        move |v: CapVec<&'a str>| with alloc = alloc { v.free() },
+                        split_top_level_commas(cx, tup_inner, edition, Some((expected_arity, elem)))?,
+                        |v| v.free(cx),
                     );
                     let mut elems = [""; MAX_ITEM_FOR_TUPLE_ARITY];
                     for (slot, &part) in elems.iter_mut().zip(parts.as_slice()) {
                         validate_type_element(part, edition, extensions, verification)?;
                         *slot = part;
                     }
-                    rows.try_push(TypeRow { elems, len: expected_arity })
+                    rows.try_push(cx, TypeRow { elems, len: expected_arity })
                         .map_err(|_| ItemComptimeForError::AllocFailed)?;
                 }
             }
@@ -1209,7 +1208,7 @@ fn resolve_type_rows<'a>(
             });
         }
         for &ty_name in kind.type_names() {
-            rows.try_push(TypeRow::single(ty_name))
+            rows.try_push(cx, TypeRow::single(ty_name))
                 .map_err(|_| ItemComptimeForError::AllocFailed)?;
         }
         return Ok(LinearGuard::dismiss(rows));
@@ -1284,19 +1283,17 @@ impl TypeDepth {
 
 /// Splits `inner` on top-level commas respecting `()`, `[]`, `{}`, `<>` nesting and trivia/literals.
 /// Allows a trailing comma; refuses empty middle elements (e.g. `u8, , u16`).
-fn split_top_level_commas<'a>(
+fn split_top_level_commas<'id, 'a>(
+    cx: &BrandedAlloc<'id, Alloc<'_>>,
     inner: &'a str,
     edition: Edition,
     tuple: Option<(usize, &str)>,
-) -> Result<CapVec<&'a str>, ItemComptimeForError> using alloc: Alloc<'_> {
+) -> Result<BrandedVecIdx<'id, &'a str, usize>, ItemComptimeForError> using alloc: Alloc<'_> {
     let lexed = LexedStr::new(edition, inner);
     if lexed.errors().next().is_some() {
         return Err(ItemComptimeForError::NonTypeElement { element: TextHead::of(inner) });
     }
-    let mut out = LinearGuard::new(
-        CapVec::<&'a str>::new(),
-        move |v: CapVec<&'a str>| with alloc = alloc { v.free() },
-    );
+    let mut out = LinearGuard::new(BrandedVecIdx::<&'a str, usize>::new(), |v| v.free(cx));
     let element = |start: usize, end: usize| inner.get(start..end).ok_or_else(|| {
         ItemComptimeForError::NonTypeElement { element: TextHead::of(inner) }
     });
@@ -1319,7 +1316,7 @@ fn split_top_level_commas<'a>(
             })?;
             count += 1;
             if count <= limit {
-                out.try_push(element(start, elem_end)?)
+                out.try_push(cx, element(start, elem_end)?)
                     .map_err(|_| ItemComptimeForError::AllocFailed)?;
             }
             continue;
@@ -1332,7 +1329,7 @@ fn split_top_level_commas<'a>(
     if let Some(start) = elem_start {
         count += 1;
         if count <= limit {
-            out.try_push(element(start, elem_end)?)
+            out.try_push(cx, element(start, elem_end)?)
                 .map_err(|_| ItemComptimeForError::AllocFailed)?;
         }
     }
@@ -1702,15 +1699,15 @@ mod tests {
     fn item_loop_reuses_scopes_across_concrete_types() {
         let alloc = blaze_own::testing::heap().alloc();
         with alloc = alloc {
-            let ExpandedFileItemFors::Expanded(boxed) = expand_file_item_comptime_fors(
+            let expanded = guard(expand_file_item_comptime_fors(
                 "comptime for T in [u8, u16] { impl Marker for T { \
                     fn f(T: usize) -> usize { T + core::mem::size_of::<[T; 1]>() } \
                     fn id<T>(a: [T; 1]) -> [T; 1] { a } } }",
                 Edition::Edition2024, BlazeEdition::Blaze2026_11.default_extensions(),
-            ).expect("expand item loop") else {
+            ).expect("expand item loop"), alloc);
+            let ExpandedFileItemFors::Expanded(payload) = &*expanded else {
                 panic!("expected expanded items");
             };
-            let payload = guard(boxed.into_inner(), alloc);
             let text = payload.source.as_str();
             assert!(text.contains("T + core::mem::size_of::<[u8; 1]>()"), "{text}");
             assert!(text.contains("T + core::mem::size_of::<[u16; 1]>()"), "{text}");
@@ -1924,12 +1921,13 @@ mod tests {
                 "comptime for U in [u16] { comptime for T in [u8] { fn f() {} // comment\n } fn next() {} }",
                 "comptime for U in [u16] { #[inline] comptime for T in [u8] { fn f() {} // comment\n } fn next() {} }",
             ] {
-                let ExpandedFileItemFors::Expanded(boxed) =
-                    expand_file_item_comptime_fors(src, Edition::Edition2024, ext).expect("expand file")
-                else {
+                let expanded = guard(
+                    expand_file_item_comptime_fors(src, Edition::Edition2024, ext).expect("expand file"),
+                    alloc,
+                );
+                let ExpandedFileItemFors::Expanded(payload) = &*expanded else {
                     panic!("expected expansion for {src}");
                 };
-                let payload = guard(boxed.into_inner(), alloc);
                 let view = payload.slab.view();
                 assert_eq!(count_top_level_items(view), 2, "{src}");
                 assert_eq!(view.item_kind[1], ItemKind::Fn as u8, "{src}");
@@ -1966,13 +1964,13 @@ mod tests {
         "#;
 
         with alloc = alloc {
-            let ExpandedFileItemFors::Expanded(boxed) =
-                expand_file_item_comptime_fors(src, Edition::Edition2024, ext)
-                    .expect("expand rich file")
-            else {
+            let expanded = guard(
+                expand_file_item_comptime_fors(src, Edition::Edition2024, ext).expect("expand rich file"),
+                alloc,
+            );
+            let ExpandedFileItemFors::Expanded(payload) = &*expanded else {
                 panic!("expected Expanded outcome");
             };
-            let payload = guard(boxed.into_inner(), alloc);
             payload.slab.view().validate().expect("valid rich ZIR");
             assert_eq!(payload.expanded_block_count, 3);
             // Counts strictly expanded items: 2*2 (Marker + IntMeta) + 2 (SignedTwin) + 2*2 (Pair) = 10.
@@ -2013,13 +2011,13 @@ mod tests {
         "#;
 
         with alloc = alloc {
-            let ExpandedFileItemFors::Expanded(boxed) =
-                expand_file_item_comptime_fors(src, Edition::Edition2024, ext)
-                    .expect("expand hygienic impls")
-            else {
+            let expanded = guard(
+                expand_file_item_comptime_fors(src, Edition::Edition2024, ext).expect("expand hygienic impls"),
+                alloc,
+            );
+            let ExpandedFileItemFors::Expanded(payload) = &*expanded else {
                 panic!("expected Expanded");
             };
-            let payload = guard(boxed.into_inner(), alloc);
             payload.slab.view().validate().expect("valid hygienic ZIR");
             let text = payload.source.as_str();
 
@@ -2076,12 +2074,13 @@ mod tests {
             ] { type Y = (A, B); }
         "#;
         with alloc = alloc {
-            let ExpandedFileItemFors::Expanded(boxed) =
-                expand_file_item_comptime_fors(src, Edition::Edition2024, ext).expect("expand lists")
-            else {
+            let expanded = guard(
+                expand_file_item_comptime_fors(src, Edition::Edition2024, ext).expect("expand lists"),
+                alloc,
+            );
+            let ExpandedFileItemFors::Expanded(payload) = &*expanded else {
                 panic!("expected expanded items");
             };
-            let payload = guard(boxed.into_inner(), alloc);
             let text = payload.source.as_str();
             assert!(text.contains("type X = u8;"), "{text}");
             assert!(text.contains("type Y = (u16, Option</* inner */ u32>);"), "{text}");
