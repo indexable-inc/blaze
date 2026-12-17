@@ -3,7 +3,7 @@
 //! expansions, while preserving `SemiOpaque` marks on plain `crate` (negative control).
 
 use blaze_expand::origin_column::{InputShape, Mapped, input_places, map_range};
-use blaze_expand::{HostAsk, HostError, HostWhy, MacroDefinition, ProcCall, ProcKind, Produced, Reads, Transparency, lex};
+use blaze_expand::{HostAsk, HostError, HostWhy, MacroDefinition, ProcCall, ProcKind, Produced, Reads, Transparency};
 use blaze_id::{ContentId, CrateItemKey};
 use blaze_own::Alloc;
 use blaze_surface::{CallRole, Edition, Namespace, PathKind, WrittenVis};
@@ -91,8 +91,7 @@ impl SourceTexts<'static> for WithRunner {
             (ProcKind::Derive, Some("Show" | "Tag")) => "",
             _ => return Err(refused),
         };
-        let tokens = lex(text, Edition::E2021, alloc).map_err(|_| refused)?;
-        Ok(super::procs::transparent_output(tokens, Reads::new_in(alloc)))
+        Ok(super::procs::transparent_output(text, Reads::new_in(alloc), alloc))
     }
 }
 

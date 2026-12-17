@@ -136,6 +136,21 @@ impl SyncFrame {
     }
 }
 
+/// Collect the marked roots in the fixture's rendered expansions.
+fn expansion_roots(krate: &crate::resolve::CrateNames<'_>) -> Vec<CrateItemKey> {
+    krate.expansions.values()
+        .filter_map(|e| e.made)
+        .filter_map(|made| match made.column {
+            Ok(col) => Some(col),
+            Err(crate::crate_roots::RootsLost::NoOrigins {
+                error: crate::expansion_origins::OriginsError::Rewritten { .. } | crate::expansion_origins::OriginsError::Unplaced { .. },
+            }) => None,
+            Err(error) => panic!("expansion origins: {error}"),
+        })
+        .flat_map(|col| (0..col.len()).filter_map(move |i| col.row(i).mark.map(|m| m.site.krate)))
+        .collect()
+}
+
 /// A scope error as the machine makes it in the tests.
 pub(crate) type Error = ScopeError<N, Path<N>>;
 
@@ -544,8 +559,8 @@ pub(crate) fn same(a: &Result<Solved, String>, b: &Result<Solved, String>) -> Re
                 let rb = &b.by[m];
                 let bytes = |r: &Resolved<'static, N>| r.scope.0.write(Alloc::global()).map(|b| b.to_vec());
                 let (wa, wb) = (bytes(ra), bytes(rb));
-                if wa.is_err() != wb.is_err() || wa.as_ref().ok() != wb.as_ref().ok() || ra.scope.0 != rb.scope.0 {
-                    return Err(format!("the runs differ on the scope of {m:x}: {}", scope_diff(&ra.scope.0, &rb.scope.0)));
+                if wa != wb || ra.scope.0 != rb.scope.0 {
+                    return Err(format!("the runs differ on the scope of {m:x} (write errors {:?}, {:?}): {}", wa.err(), wb.err(), scope_diff(&ra.scope.0, &rb.scope.0)));
                 }
             }
             Ok(())

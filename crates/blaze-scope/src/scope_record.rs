@@ -809,7 +809,8 @@ fn check_header_only(bytes: &[u8]) -> Result<Verified<'_>, RecordRead> {
     let (strings_len, strings_at) = head.sections[STRINGS];
     let name_end = head.name.0.checked_add(head.name.1).filter(|e| *e <= strings_len).ok_or(RecordRead::Past { table: "crate name", at: NAME_AT })?;
     let name_slice = bytes.get(strings_at + head.name.0..strings_at + name_end).ok_or(RecordRead::Past { table: "crate name", at: NAME_AT })?;
-    let name = core::str::from_utf8(name_slice).map_err(|_| RecordRead::Utf8 { table: "crate name", at: NAME_AT })?;
+    let name = core::str::from_utf8(name_slice)
+        .map_err(|error| RecordRead::Utf8 { table: "crate name", at: strings_at + head.name.0 + error.valid_up_to() })?;
     Ok(Verified { bytes, head, name, mode: CheckMode::Lazy(&[]) })
 }
 

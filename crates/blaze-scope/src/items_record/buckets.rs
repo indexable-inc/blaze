@@ -267,7 +267,8 @@ pub trait HeadNames {
     /// `written` in `module`, its last segment in the type namespace: [`crate::names::path`].
     fn type_path(&self, module: ItemKey, written: Written<'_, &str>, alloc: Alloc<'_>) -> Result<Resolved, PathError>;
     /// The kind of the item `key`, or `None` when its crate's items are not held.
-    fn item_kind(&self, key: ItemKey) -> Option<ItemKind>;
+    /// A corrupt record aborts filing instead of reporting an unheld item.
+    fn item_kind(&self, key: ItemKey) -> Result<Option<ItemKind>, ItemsRecordError>;
 }
 
 /// The kind of `key`, an item with text of `c`.
@@ -283,8 +284,8 @@ impl HeadNames for Names<'_> {
         self.path(module, Namespace::Types, written, alloc)
     }
 
-    fn item_kind(&self, key: ItemKey) -> Option<ItemKind> {
-        kind_in(self.crates().get(self.crate_of(key)?)?, key)
+    fn item_kind(&self, key: ItemKey) -> Result<Option<ItemKind>, ItemsRecordError> {
+        Ok(self.crate_of(key).and_then(|i| self.crates().get(i)).and_then(|c| kind_in(c, key)))
     }
 }
 
@@ -348,11 +349,11 @@ impl HeadNames for OwnNames<'_, '_> {
         walk(self.0, module, written, alloc)
     }
 
-    fn item_kind(&self, key: ItemKey) -> Option<ItemKind> {
+    fn item_kind(&self, key: ItemKey) -> Result<Option<ItemKind>, ItemsRecordError> {
         if !self.own(key) {
-            return None;
+            return Ok(None);
         }
-        kind_in(self.0, key)
+        Ok(kind_in(self.0, key))
     }
 }
 
@@ -392,9 +393,9 @@ pub(super) fn filing<H: HeadNames>(
     trait_root: Option<CrateItemKey>,
     self_root: Option<CrateItemKey>,
     alloc: Alloc<'_>,
-) -> Filing {
+) -> Result<Filing, ItemsRecordError> {
     let head = match head {
-        SelfHead::Other => return Filing::Not(NotFiled::SelfOther),
+        SelfHead::Other => return Ok(Filing::Not(NotFiled::SelfOther)),
         SelfHead::Param => Head::Any,
         SelfHead::Ref => Head::Ref,
         SelfHead::RefMut => Head::RefMut,
@@ -406,7 +407,7 @@ pub(super) fn filing<H: HeadNames>(
         SelfHead::Tuple(n) => Head::Tuple(n),
         SelfHead::Path => {
             let Some((found, len)) = self_path.and_then(|text| walked(heads, krate, module, text, self_root, alloc)) else {
-                return Filing::Not(NotFiled::SelfNotPath);
+                return Ok(Filing::Not(NotFiled::SelfNotPath));
             };
             match found {
                 // `u64` where every nearer layer is read and binds no type of the name, and only
@@ -414,16 +415,16 @@ pub(super) fn filing<H: HeadNames>(
                 // named like a builtin, and its contents are the toolchain's, which every key
                 // covers. A glob not held (`use dep::*;`) may bind the name, so stays not read.
                 Err(PathError { at: 0, why: Why::NotRead { layer: Unheld::Prelude { builtin: Some(builtin) }, .. }, .. }) if len == 1 => Head::Named(builtin),
-                Err(PathError { why: Why::NotRead { .. }, .. }) => return Filing::Not(NotFiled::SelfNotRead),
+                Err(PathError { why: Why::NotRead { .. }, .. }) => return Ok(Filing::Not(NotFiled::SelfNotRead)),
                 Err(_) => Head::Any,
                 Ok(r) if r.consumed != len => Head::Any,
                 Ok(r) => match r.def.kind {
                     DefKind::Enum => Head::Named(r.def.key),
                     DefKind::Other if is_builtin_type(r.def.key) => Head::Named(r.def.key),
-                    DefKind::Other => match heads.item_kind(r.def.key) {
-                        None => return Filing::Not(NotFiled::SelfKindNotHeld),
+                    DefKind::Other => match heads.item_kind(r.def.key)? {
+                        None => return Ok(Filing::Not(NotFiled::SelfKindNotHeld)),
                         Some(ItemKind::Struct | ItemKind::Enum | ItemKind::Union) => Head::Named(r.def.key),
-                        Some(ItemKind::TypeAlias) => return Filing::Not(NotFiled::SelfAlias),
+                        Some(ItemKind::TypeAlias) => return Ok(Filing::Not(NotFiled::SelfAlias)),
                         Some(ItemKind::Function | ItemKind::Trait | ItemKind::Impl | ItemKind::Const
                             | ItemKind::Static | ItemKind::Module | ItemKind::MacroRules | ItemKind::Use
                             | ItemKind::ExternCrate | ItemKind::Variant | ItemKind::Field | ItemKind::Macro2
@@ -435,17 +436,17 @@ pub(super) fn filing<H: HeadNames>(
             }
         }
     };
-    let Some(trait_) = trait_ else { return Filing::At(BucketKey::inherent(head)) };
+    let Some(trait_) = trait_ else { return Ok(Filing::At(BucketKey::inherent(head))) };
     let (text, _) = path_and_bare(trait_);
-    let Some((found, len)) = walked(heads, krate, module, text, trait_root, alloc) else { return Filing::Not(NotFiled::TraitNotPath) };
-    match found {
+    let Some((found, len)) = walked(heads, krate, module, text, trait_root, alloc) else { return Ok(Filing::Not(NotFiled::TraitNotPath)) };
+    Ok(match found {
         Ok(r) if r.def.kind == DefKind::Trait && r.consumed == len => {
             Filing::At(if negative { BucketKey::negative(r.def.key, head) } else { BucketKey::of_trait(r.def.key, head) })
         }
         Ok(_) => Filing::Not(NotFiled::TraitNotTrait),
         Err(PathError { why: Why::NotRead { .. }, .. }) => Filing::Not(NotFiled::TraitNotRead),
         Err(_) => Filing::Not(NotFiled::TraitNotFound),
-    }
+    })
 }
 
 /// Columnar bucket table opened once in [`ItemsRecord::open`]: packed `(kind, head_code, arity)`,

@@ -239,7 +239,7 @@ pub enum TextOf<'r> {
 }
 
 /// A single column lookup never needs the loader's stale-file digests.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ItemReadError {
     Short { what: &'static str, at: usize },
     Utf8 { what: &'static str, at: usize },
@@ -264,6 +264,10 @@ impl From<ItemReadError> for ItemsRecordError {
 /// Why an items record was not written or not read.
 #[derive(Clone, Debug)]
 pub enum ItemsRecordError {
+    /// The column codec refused to write or open this section.
+    Column { what: &'static str, at: usize, why: blaze_columns::enc::EncError },
+    /// The attribute refusal could not be formatted for this item.
+    RefusalFormat { item: ItemKey, why: core::fmt::Error },
     /// A section's size does not fit its u32 field.
     TooBig { what: &'static str },
     /// A module named by a row is not among the module rows (a writer's bug).
@@ -482,6 +486,7 @@ pub enum IncompleteReason {
     UnreadableName,
     MissingInventory,
     InvalidInventory,
+    InventoryName(ItemReadError),
     FileIndexOverflow,
     MissingFilePath,
     MissingFileText,
@@ -511,6 +516,7 @@ impl IncompleteReason {
             Self::UnreadableName => "code_id_of unreadable crate name",
             Self::MissingInventory => "code_id_of missing recorded code inventory",
             Self::InvalidInventory => "code_id_of invalid recorded code inventory",
+            Self::InventoryName(_) => "code_id_of unreadable inventory name",
             Self::FileIndexOverflow => "code_id_of file index overflow",
             Self::MissingFilePath => "code_id_of missing file path",
             Self::MissingFileText => "code_id_of missing current file text",
@@ -547,6 +553,7 @@ impl IncompleteReason {
             | Self::UnreadableName
             | Self::MissingInventory
             | Self::InvalidInventory
+            | Self::InventoryName(_)
             | Self::FileIndexOverflow
             | Self::MissingFilePath
             | Self::MissingFileText
@@ -2329,7 +2336,8 @@ fn encode_in<'n, 'b, H: buckets::HeadNames>(
     let filed_impls = impls.iter().filter(|i| matches!(i.filing, buckets::Filing::At(_))).count();
     let unfiled_impls = impls.len().saturating_sub(filed_impls);
     let buckets_cap = buckets::encoded_len_bound(filed_impls, unfiled_impls);
-    let values_cap = values::encoded_len_bound(&names.values);
+    let value_bytes = values::text_len(&names.values)?;
+    let values_cap = values::encoded_len_bound(names.values.len(), value_bytes);
     let out_cap = at
         .saturating_add(strings.bytes.len())
         .saturating_add(grain_cap)
@@ -2376,7 +2384,7 @@ fn encode_in<'n, 'b, H: buckets::HeadNames>(
     filings.0.extend_from_iter(impls.iter().map(|i| i.filing));
     buckets::append(&mut out, filings.0.as_slice())?;
     // The value table last: a crate with no value written as a call writes nothing here.
-    values::append(&mut out, &names.values)?;
+    values::append(&mut out, &names.values, value_bytes)?;
     Ok(out)
 }
 
@@ -2434,7 +2442,7 @@ fn impl_out<'n, 'x: 'n, H: buckets::HeadNames>(heads: &H, krate: CrateItemKey, e
         Some(p) => root_of_path(i.marks, p, krate, i.key)?,
         None => None,
     };
-    let filing = buckets::filing(heads, krate, i.module, h.trait_, negative, head, self_path, trait_root, self_root, alloc);
+    let filing = buckets::filing(heads, krate, i.module, h.trait_, negative, head, self_path, trait_root, self_root, alloc)?;
     Ok(ImplOut { key: i.key, module: i.module, trait_path, self_path: self_path.unwrap_or(""), flags: h.flags.bits(), head, marks, filing, trait_root, self_root })
 }
 
@@ -3717,7 +3725,7 @@ impl<'a> ItemsRecord<'a> {
             return Err(InvalidInventory);
         }
         let name_at = |at| self.str_at("code inventory", le32(bytes, at), le32(bytes, at + 4))
-            .map_err(|_| InvalidInventory);
+            .map_err(IncompleteReason::InventoryName);
         let prelude = name_at(0)?;
         let mut deps = GuardedVec::with_capacity_in(edges, alloc);
         let mut injected = GuardedVec::new_in(alloc);
@@ -4952,7 +4960,7 @@ extern "system" { pub fn host_call(); }
                 return Err(Broke::Oracle("the batch gave another count of digests".into()));
             }
             for (text, got) in texts.iter().zip(batch) {
-                let got = got.map_err(|_| Broke::Oracle("the batch rejected its digest slots".into()))?;
+                let got = got.map_err(|why| Broke::Oracle(std::format!("the batch rejected its digest slots: {why:?}")))?;
                 if got.0 != ContentId::of(super::FILE_ITEMS_DOMAIN, text) {
                     return Err(Broke::Oracle(std::format!("the batch digest of a {}-byte file differs", text.len())));
                 }
@@ -5123,7 +5131,7 @@ extern "system" { pub fn host_call(); }
         for i in 0..LONG_ATTRS {
             let _ = writeln!(src, "#[export_name = sym_name!(\"{long_prefix}exp_{i}\")]\npub extern \"C\" fn exported_{i}() {{}}");
         }
-        // Also exercise a long (>240-byte) refused attr value so `ByteCounter` in `values::encoded_len_bound` is covered.
+        // Also exercise a long (>240-byte) refused attr value so `ByteCounter` in `values::text_len` is covered.
         let _ = writeln!(src, "#[export_name = missing_macro!(\"{long_prefix}refused\")]\npub extern \"C\" fn exported_refused() {{}}");
         src.push_str("extern \"C\" {\n");
         for i in 0..LONG_ATTRS {

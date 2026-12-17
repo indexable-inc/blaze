@@ -336,9 +336,9 @@ fn side_toolchain<'a>(
         }
         let krate = view.krate(row.krate);
         let (edition, implicit) = toolchain_edition(krate.edition, row.kind)
-            .map_err(|_| UnitsError::ToolchainEdition { krate: krate.lib, written: krate.edition })?;
+            .map_err(|error| UnitsError::ToolchainEdition { krate: krate.lib, written: krate.edition, error })?;
         let proc_macro_kind = row.kind == ToolchainKind::ProcMacro;
-        let unit = u32::try_from(u).map_err(|_| UnitsError::NoTarget { triple: MACRO_TARGET })?;
+        let unit = u32::try_from(u).map_err(|_| UnitsError::IndexOverflow { krate: krate.lib, index: u })?;
         let base = numbered(TOOLCHAIN_PREFIX, unit, alloc);
         // A tree crate's pack paths start with its directory; a registry crate's do not.
         let mut root = GuardedString::from_str_in(base.as_str(), alloc);

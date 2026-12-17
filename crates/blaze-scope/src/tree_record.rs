@@ -97,7 +97,9 @@ pub struct TreeRecord<'r> {
 /// Why a tree record was not written or read.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum TreeRecordError {
-    /// A list or text too large to encode or allocate.
+    /// A record table allocation failed.
+    Allocation { what: &'static str, error: blaze_own::AllocFailure },
+    /// A list or text too large to encode.
     TooLong { what: &'static str },
     /// The bytes ended early.
     Short(cursor::Error),
@@ -176,7 +178,7 @@ fn table<'a, T>(
         return Err(TreeRecordError::Malformed { what });
     }
     let rows = with alloc = alloc { blaze_own::cap::Vec::<T>::try_with_capacity(n) }
-        .map_err(|_| TreeRecordError::TooLong { what })?;
+        .map_err(|error| TreeRecordError::Allocation { what, error })?;
     Ok((n, GuardedVec::from_guard(crate::guarded::guard(rows, alloc))))
 }
 

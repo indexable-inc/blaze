@@ -95,7 +95,9 @@ pub enum TestsRecordError {
     NotThisRecord,
     /// A section runs past the end of the record.
     Short { what: &'static str, at: usize },
-    /// A row's string is outside the strings, is not UTF-8, or its flags hold an unknown bit.
+    /// A row's string is not UTF-8.
+    Utf8 { row: usize, what: &'static str, error: core::str::Utf8Error },
+    /// A row's string is outside the strings or its flags hold an unknown bit.
     Row { row: usize, what: &'static str },
 }
 
@@ -113,6 +115,7 @@ impl core::fmt::Display for TestsRecordError {
             TestsRecordError::Unaligned => write!(f, "tests record: the bytes are not 16-aligned"),
             TestsRecordError::NotThisRecord => write!(f, "tests record: not `BZTS` version {VERSION}"),
             TestsRecordError::Short { what, at } => write!(f, "tests record: {what} at {at} run past the end"),
+            TestsRecordError::Utf8 { row, what, error } => write!(f, "tests record: row {row}: {what}: {error}"),
             TestsRecordError::Row { row, what } => write!(f, "tests record: row {row}: {what}"),
         }
     }
@@ -132,7 +135,7 @@ impl TestsRecordError {
             TestsRecordError::NotATestUnit { .. } | TestsRecordError::TooBig { .. }
             | TestsRecordError::NoOutline { .. } | TestsRecordError::Unaligned
             | TestsRecordError::NotThisRecord | TestsRecordError::Short { .. }
-            | TestsRecordError::Row { .. } => None,
+            | TestsRecordError::Utf8 { .. } | TestsRecordError::Row { .. } => None,
         }
     }
 }
@@ -553,7 +556,7 @@ impl<'a> TestsRecord<'a> {
         if start.checked_add(len).map_or(true, |end| end > self.strings_len) {
             return Err(TestsRecordError::Row { row, what });
         }
-        core::str::from_utf8(&bytes[self.strings_at + start..self.strings_at + start + len]).map_err(|_| TestsRecordError::Row { row, what })
+        core::str::from_utf8(&bytes[self.strings_at + start..self.strings_at + start + len]).map_err(|error| TestsRecordError::Utf8 { row, what, error })
     }
 
     /// The `row`th test in path order; `None` past the last.

@@ -18,10 +18,10 @@
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use blaze_expand::{HostAsk, HostError, HostWhy, MacroDefinition, ProcCall, ProcKind, Produced, Reads, TokenKind, lex};
+use blaze_expand::{HostAsk, HostError, HostWhy, MacroDefinition, ProcCall, ProcKind, Produced, Reads, TokenKind};
 use blaze_id::{ContentId, CrateItemKey};
 use blaze_own::Alloc;
-use blaze_surface::{Edition, Namespace, PathKind};
+use blaze_surface::{Namespace, PathKind};
 use blaze_unit_graph::{Implicit, Prelude, StdIs};
 
 use super::entry::input;
@@ -142,8 +142,7 @@ impl<'r> SourceTexts<'r> for World {
         if !words().any(|w| w == "mark") && (!doc || words().any(|w| w == "doc")) {
             self.clean.fetch_or(1 << k, Ordering::Relaxed);
         }
-        let tokens = lex(out, Edition::E2021, alloc).map_err(|_| refused)?;
-        Ok(super::procs::transparent_output(tokens, Reads::new_in(alloc)))
+        Ok(super::procs::transparent_output(out, Reads::new_in(alloc), alloc))
     }
 }
 

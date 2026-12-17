@@ -21,10 +21,10 @@
 use std::format;
 use std::vec::Vec;
 
-use blaze_expand::{HostAsk, HostError, HostWhy, MacroDefinition, ProcCall, ProcKind, Produced, Reads, lex};
+use blaze_expand::{HostAsk, HostError, HostWhy, MacroDefinition, ProcCall, ProcKind, Produced, Reads};
 use blaze_id::{ContentId, CrateItemKey};
 use blaze_own::Alloc;
-use blaze_surface::{Edition, Namespace, PathKind};
+use blaze_surface::{Namespace, PathKind};
 use blaze_unit_graph::{Implicit, Prelude, StdIs};
 
 use super::entry::input;
@@ -127,8 +127,7 @@ impl SourceTexts<'static> for WorldSources {
             }
             _ => return Err(refused),
         };
-        let tokens = lex(text, Edition::E2021, alloc).map_err(|_| refused)?;
-        Ok(super::procs::transparent_output(tokens, Reads::new_in(alloc)))
+        Ok(super::procs::transparent_output(text, Reads::new_in(alloc), alloc))
     }
 }
 
@@ -195,14 +194,7 @@ fn include_from_core_and_call_site_proc_macro_keep_caller_dollar_crate() {
     // points to `app`'s crate key (NOT `core`'s).
     let app_key = names.krate(3).key;
     let core_key = names.krate(0).key;
-    let consumer_exp_roots: Vec<CrateItemKey> = names
-        .krate(4)
-        .expansions
-        .values()
-        .filter_map(|e| e.made.as_ref())
-        .filter_map(|made| crate::crate_roots::column_in(&made.origins).ok())
-        .flat_map(|col| (0..col.len()).filter_map(move |i| col.row(i).mark.map(|m| m.site.krate)))
-        .collect();
+    let consumer_exp_roots = super::expansion_roots(names.krate(4));
     assert!(consumer_exp_roots.contains(&app_key), "consumer's expansion of `app::triple!` must attribute `$crate` to `app`: {consumer_exp_roots:?}");
     assert!(!consumer_exp_roots.contains(&core_key), "consumer's expansion of `app::triple!` must NOT attribute `$crate` to `core`: {consumer_exp_roots:?}");
 
@@ -219,14 +211,7 @@ fn include_from_core_and_call_site_proc_macro_keep_caller_dollar_crate() {
         .item_at(names.root(3), Namespace::Types, Written { kind: PathKind::Plain, segments: &["FromDep"] }, g)
         .unwrap_or_else(|e| panic!("app::FromDep must resolve: {e:?}"));
     assert_eq!(from_dep.krate, 3);
-    let app_exp_roots: Vec<CrateItemKey> = names
-        .krate(3)
-        .expansions
-        .values()
-        .filter_map(|e| e.made.as_ref())
-        .filter_map(|made| crate::crate_roots::column_in(&made.origins).ok())
-        .flat_map(|col| (0..col.len()).filter_map(move |i| col.row(i).mark.map(|m| m.site.krate)))
-        .collect();
+    let app_exp_roots = super::expansion_roots(names.krate(3));
     assert!(app_exp_roots.contains(&dep_key), "`dep::make_dep_alias!()` must still attribute `$crate` to `dep`: {app_exp_roots:?}");
 }
 
@@ -268,14 +253,7 @@ fn semi_opaque_macro_emitting_macro_rules_with_uniform_dollar_crate_preserves_fo
         .item_at(names.root(1), Namespace::Types, Written { kind: PathKind::Plain, segments: &["Bad"] }, g)
         .unwrap_or_else(|e| panic!("bad_app::Bad must resolve: {e:?}"));
     assert_eq!(bad_ty.krate, 1);
-    let app_exp_roots: Vec<CrateItemKey> = names
-        .krate(1)
-        .expansions
-        .values()
-        .filter_map(|e| e.made.as_ref())
-        .filter_map(|made| crate::crate_roots::column_in(&made.origins).ok())
-        .flat_map(|col| (0..col.len()).filter_map(move |i| col.row(i).mark.map(|m| m.site.krate)))
-        .collect();
+    let app_exp_roots = super::expansion_roots(names.krate(1));
     assert!(
         app_exp_roots.contains(&dep_key),
         "expanding `foreign_m!()` must attribute `$crate::DepType` to `dep`: {app_exp_roots:?}"

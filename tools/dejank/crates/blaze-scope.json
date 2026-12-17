@@ -397,16 +397,103 @@
         "crates/blaze-scope/src/units/macro_side.rs",
         "crates/blaze-scope/src/waits_on.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H385",
+      "severity": "P1",
+      "summary": "Replace four test macros and preserve record, expansion and lookup failures.",
+      "mechanism": "Assemble unchanged fixture fragments in the test arena. Propagate item-kind lookup errors through impl filing, retain codec and allocation causes, distinguish index limits from invalid records and share host lookups and fixture decoding.",
+      "files": [
+        "crates/blaze-scope/src/asked.rs",
+        "crates/blaze-scope/src/attr_values.rs",
+        "crates/blaze-scope/src/body_macros.rs",
+        "crates/blaze-scope/src/body_scope/view.rs",
+        "crates/blaze-scope/src/body_scope/world.rs",
+        "crates/blaze-scope/src/cells/body.rs",
+        "crates/blaze-scope/src/cells/edit.rs",
+        "crates/blaze-scope/src/cells/lazy.rs",
+        "crates/blaze-scope/src/cells/mod.rs",
+        "crates/blaze-scope/src/cells/switch.rs",
+        "crates/blaze-scope/src/cells/tests.rs",
+        "crates/blaze-scope/src/expansion_origins.rs",
+        "crates/blaze-scope/src/expansion_records.rs",
+        "crates/blaze-scope/src/items_record.rs",
+        "crates/blaze-scope/src/items_record/buckets.rs",
+        "crates/blaze-scope/src/items_record/cols.rs",
+        "crates/blaze-scope/src/items_record/values.rs",
+        "crates/blaze-scope/src/lib_features/tests.rs",
+        "crates/blaze-scope/src/names_record.rs",
+        "crates/blaze-scope/src/public_api/items.rs",
+        "crates/blaze-scope/src/public_api/paths.rs",
+        "crates/blaze-scope/src/resolve.rs",
+        "crates/blaze-scope/src/scope_record.rs",
+        "crates/blaze-scope/src/tests/assoc_attr_macro.rs",
+        "crates/blaze-scope/src/tests/attr_order.rs",
+        "crates/blaze-scope/src/tests/attr_path_from_expansion.rs",
+        "crates/blaze-scope/src/tests/call_scratch.rs",
+        "crates/blaze-scope/src/tests/derive_where_shape.rs",
+        "crates/blaze-scope/src/tests/helper_in_taker_output.rs",
+        "crates/blaze-scope/src/tests/include_hygiene.rs",
+        "crates/blaze-scope/src/tests/items_buckets.rs",
+        "crates/blaze-scope/src/tests/items_grain.rs",
+        "crates/blaze-scope/src/tests/items_head_free.rs",
+        "crates/blaze-scope/src/tests/items_owners.rs",
+        "crates/blaze-scope/src/tests/kept_item_marks.rs",
+        "crates/blaze-scope/src/tests/kept_item_origins.rs",
+        "crates/blaze-scope/src/tests/kept_item_shared_places.rs",
+        "crates/blaze-scope/src/tests/macro_gen_dollar_crate.rs",
+        "crates/blaze-scope/src/tests/mod.rs",
+        "crates/blaze-scope/src/tests/names_cells.rs",
+        "crates/blaze-scope/src/tests/names_cells_keys.rs",
+        "crates/blaze-scope/src/tests/proc_left_package.rs",
+        "crates/blaze-scope/src/tests/procs.rs",
+        "crates/blaze-scope/src/tests/refused.rs",
+        "crates/blaze-scope/src/tests/scope_record.rs",
+        "crates/blaze-scope/src/tests/super_in_block.rs",
+        "crates/blaze-scope/src/tests/units.rs",
+        "crates/blaze-scope/src/tests/written_module.rs",
+        "crates/blaze-scope/src/tests_record.rs",
+        "crates/blaze-scope/src/tree_record.rs",
+        "crates/blaze-scope/src/units.rs",
+        "crates/blaze-scope/src/units/macro_side.rs"
+      ]
     }
   ],
   "open": [
     {
       "severity": "P1",
-      "summary": "Infallible Names and CrateGraph lookups require valid crate indices. RecordNames::record and World lookups abort on corrupt records. Prepares::keep cannot report a failed proc-macro copy. Removing these panic paths requires coordinated changes to their contracts or upstream construction proofs.",
+      "summary": "H385. Require graph-bound IDs or typed lookup failures for CrateGraph::{get,wave,externs} and Names::{krate,edition,root}. Port callers together and remove the panicking entry points.",
       "files": [
         "crates/blaze-scope/src/graph.rs",
+        "crates/blaze-scope/src/resolve.rs"
+      ],
+      "blocked_by": null
+    },
+    {
+      "severity": "P1",
+      "summary": "H385. Replace RecordNames::record and cached World reads with try_record/try_cached error propagation. Make RecordItems::checked_record the public query, replace Names::lookup with try_lookup and give Prepares::keep typed missing-name and StreamError failures.",
+      "files": [
         "crates/blaze-scope/src/names_record.rs",
-        "crates/blaze-scope/src/prepares.rs",
+        "crates/blaze-scope/src/items_record.rs",
+        "crates/blaze-scope/src/resolve.rs",
+        "crates/blaze-scope/src/prepares.rs"
+      ],
+      "blocked_by": null
+    },
+    {
+      "severity": "P1",
+      "summary": "H385. Migrate expansion_records::compress_chunk and blaze_zstd record buffers to cap::Vec or BrandedVec with explicit allocation. Reuse encoder scratch across records and keep retained output separate. Preserve decoder limits and bump lifetimes.",
+      "files": [
+        "crates/blaze-scope/src/expansion_records.rs"
+      ],
+      "blocked_by": null
+    },
+    {
+      "severity": "P1",
+      "summary": "H385. Give CheckedHead::{rebind,rebind_with_bitmap}, lazy DepRecord reads and ExpansionSlices::expansion a typed corruption result distinct from absence. Port the CLI loader with these signatures.",
+      "files": [
+        "crates/blaze-scope/src/scope_record.rs",
         "crates/blaze-scope/src/resolve.rs"
       ],
       "blocked_by": null
@@ -441,6 +528,16 @@
     "H293 found hash-order exposure in item and generated-module enumeration, ancestry errors, record and public API validation, and test diagnostics. Visit affected entries by ItemKey, retain walk order for source modules, break cell digest ties by NameCell, and keep the least representative for multi-way key-prefix collisions. Added regression coverage for enumeration and collisions. Explicit bindings, named imports and glob edges already use ordered maps. Expanded exports and refused calls are sorted before publication.",
     "H293 replaced remaining array, grouping, repetition, sortedness, Result predicate, pointer address and ASCII trimming calls for Stage-0. Escaped C-string lexer fixtures preserve their source bytes. Static review only, without compilation or tests. The H259 frozen caller migration remains open.",
     "H322 found zero get callers. Copies may encode concurrently. Neither encoder mutates source tables, invokes their allocator or exposes a source handle. ItemsPar receives Send tasks and a Sync callback. The source and test sweep was static only, without compilation or tests.",
-    "H356 found no remaining production casts. Test casts remain. The public compress_chunk result and the reusable buffer passed to ZstdEncoder::compress_into still require blaze_own::Vec. The decoder also returns that type. The reusable buffer avoids retaining a fresh compressed allocation per record in bump storage. Reviewed callers and teardown by source inspection only, without compilation or tests."
+    "H356 found no remaining production casts. Test casts remain. The public compress_chunk result and the reusable buffer passed to ZstdEncoder::compress_into still require blaze_own::Vec. The decoder also returns that type. The reusable buffer avoids retaining a fresh compressed allocation per record in bump storage. Reviewed callers and teardown by source inspection only, without compilation or tests.",
+    "H385 replaced builtins!, ring_source!, definition! and item! in attr_values.rs. Embedded Rust fixtures remain input data. HeadNames::item_kind had no external implementations or callers. All four implementations now propagate record failures. Source review only, without builds or tests.",
+    "H385 counts direct Rust call sites outside the defining package, including tests and examples. Paths below are relative to crates/. Counts come from rg and receiver inspection.",
+    "blaze-scope/src/graph.rs CrateGraph::get (365) has 0 external calls plus blaze-scope/examples/crates.rs:1167. wave (380) has 0 external calls. externs (399) has 3 at blaze-bootstrap/src/front.rs:1933 and blaze-ladder/src/front2/index.rs:314, linked.rs:85.",
+    "blaze-scope/src/resolve.rs Names::krate (1249) has 140 external calls. Production 67 across blaze-bootstrap/src/{front.rs 36, lower.rs 7, scope.rs 3} and blaze-ladder/src/front2/{source.rs 11, census_why.rs 3, program.rs 2, shared_keys.rs 2, body_left.rs 1, internal_symbol.rs 1, world_items.rs 1}. Tests 68 across blaze-cli/src 17, blaze-world/src/tests.rs 8, blaze-ladder/src/front2 11 and blaze-ladder/tests 32. Examples 5 across blaze-world/examples/names.rs 3 and blaze-ladder/examples/{names.rs,check_speed.rs} 1 each. Also port blaze-scope/examples/crates.rs:1055,1096,1185.",
+    "Names::edition (1258) has 9 calls at blaze-bootstrap/src/{front.rs 4, lower.rs 4} and blaze-ladder/tests/jit_run/expand_census.rs:119. Names::root (1263) has 177. Production 9 at blaze-bootstrap/src/front.rs 6 and blaze-ladder/src/front2/{program.rs:873,1304, shared_keys.rs:252}. Tests 166 across blaze-world/src/tests.rs 2, blaze-ladder/src/{front2/source.rs:3471, front2/surface_names.rs:257, run/make_one.rs:10620} and blaze-ladder/tests 161. Examples 2 at blaze-world/examples/names.rs:2045 and blaze-ladder/examples/names.rs:96.",
+    "blaze-scope/src/names_record.rs RecordNames::record (1377) has 2 calls at blaze-world/examples/names.rs:1989 and blaze-cli/src/tests/names_records_tests.rs:96. cached panics on invalid records. Four names::path calls also reach World there at 1995,2069 and 98,101 respectively. prepares.rs Prepares::keep (171) has 1 call at blaze-ladder/src/front2/scoped.rs:400 for Rules/Macro2. The proc branch expects an export name and successful copy.",
+    "blaze-scope/src/items_record.rs RecordItems::record has 1 call at blaze-ladder/src/front2/source.rs:2204. resolve.rs Names::lookup has 3 at blaze-world/src/tests.rs:835,904 and blaze-ladder/tests/front2_bstd_rt_std.rs:94. scope_record.rs CheckedHead::rebind_with_bitmap and rebind have 1 each at blaze-cli/src/engine_names.rs:3281,3282. resolve.rs ExpansionSlices::expansion has 1 external implementation at blaze-cli/src/front_load.rs:2613.",
+    "blaze-scope/src/expansion_records.rs:719 defines compress_chunk, not blaze_zstd. Its blaze_own::Vec<(ContentId, blaze_own::Vec<u8, A>), A> result has 3 direct calls in blaze-cli/src/{names.rs:1090, native_sysroot.rs:377, engine_answer.rs:7618}. The names.rs closure runs at 1112 and 1131. native_sysroot.rs drops errors via .ok().",
+    "blaze-zstd/src/encode.rs:350 ZstdEncoder::compress_into takes &mut blaze_own::Vec<u8, A>. Its 3 calls are blaze-scope/src/expansion_records.rs:505, blaze-pack/src/pack.rs:582 and blaze-parquet/src/compress.rs:56. Scope passes comp_buf through write_with_encoder and compress_one (483,710) and allocates it at 524,726,803. compress_with_dict_into (361) has 1 call at blaze-pack/src/pack.rs:580.",
+    "blaze-zstd/src/lib.rs:194 decompress_in returns blaze_own::Vec<u8, A>. Its 6 calls are blaze-scope/src/expansion_records.rs:394 (ScratchBump::decode), blaze-pack/src/pack.rs:956, blaze-fetch/src/native.rs:329, blaze-git/src/slab.rs:596, blaze-cli/src/store/record_codec.rs:363 and blaze-std/src/tests/forms.rs:599. decompress_with_dict_in (204) has 1 at blaze-pack/src/pack.rs:954. blaze-zstd/src/decode.rs:266 ZstdDecoder::decompress_into has 1 at blaze-parquet/src/compress.rs:112. ZstdDecoder::{decompress,decompress_with_dict,decompress_with_dict_into} have 0 external calls."
   ]
 }

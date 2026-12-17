@@ -104,7 +104,7 @@ fn record_of(texts: &'static Texts) -> (&'static [u8], ItemsRecord<'static>) {
 /// The key of the item of `kind` named `name`.
 fn key_of(record: &ItemsRecord<'static>, kind: ItemKind, name: &str) -> ItemKey {
     (0..record.items())
-        .filter_map(|i| record.identity_at(i).ok().flatten())
+        .filter_map(|i| record.identity_at(i).expect("read item identity"))
         .find(|row| row.kind == kind && row.name == Some(name))
         .unwrap_or_else(|| panic!("no item row for the {kind:?} `{name}`"))
         .key
@@ -196,7 +196,11 @@ fn an_impl_question_is_one_search() {
     assert!(more.impls() == record.impls() + 1, "the second crate writes one more impl");
     assert!(digest(&more, BucketKey::of_trait(t, Head::Named(s))) == digest(&record, BucketKey::of_trait(t, Head::Named(s))), "an impl added for `H` moved the bucket (`T`, `S`)");
     assert!(digest(&more, BucketKey::of_trait(t, Head::Named(h2))) != digest(&record, BucketKey::of_trait(t, Head::Named(h2))), "an impl added for `H` did not move the bucket (`T`, `H`)");
-    assert!(more.unfiled_digest(g).ok() == record.unfiled_digest(g).ok(), "an impl filed under a bucket moved the unfiled list's digest");
+    assert_eq!(
+        more.unfiled_digest(g).expect("edited unfiled digest"),
+        record.unfiled_digest(g).expect("base unfiled digest"),
+        "an impl filed under a bucket moved the unfiled list's digest"
+    );
 
     // PLANTED BUG 1: the bucket table's last row withheld.
     let count = u32::try_from(record.bucket_rows()).expect("a count");

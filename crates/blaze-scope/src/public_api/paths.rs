@@ -32,7 +32,11 @@ pub(super) fn heads<'a>(
 ) -> Result<Option<Heads>, BuildError> using alloc: Alloc<'_> {
     let text = source.header;
     let places = input_places(text, InputShape::Whole, names.edition, alloc)
-        .map_err(|_| BuildError::Disagrees { table: super::TABLE, what: "impl header and token places" })?;
+        .map_err(|error| match error {
+            blaze_expand::LexError::Refused { .. } => BuildError::Disagrees { table: super::TABLE, what: "impl header does not lex" },
+            blaze_expand::LexError::Stream(blaze_expand::StreamError::TooLarge { .. }) => BuildError::TooLarge { table: "impl header token stream" },
+            blaze_expand::LexError::Stream(_) => BuildError::Disagrees { table: super::TABLE, what: "invalid impl header token stream" },
+        })?;
     let token = |i: usize| places.get(i).map_or("", |&(lo, hi)| Range::new(lo, hi).of(text));
     let colons = |i: usize| token(i) == ":" && token(i + 1) == ":" && places[i].1 == places[i + 1].0;
     let ident = |s: &str| {

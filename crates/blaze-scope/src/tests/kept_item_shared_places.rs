@@ -10,7 +10,7 @@
 //! Now one row a place (blaze-expand `OriginColumn::input_identity`).
 
 use blaze_expand::origin_column::{InputShape, Mapped, TextOrigin, input_places, map_range};
-use blaze_expand::{HostAsk, HostError, HostWhy, MacroDefinition, ProcCall, ProcKind, Produced, Reads, lex};
+use blaze_expand::{HostAsk, HostError, HostWhy, MacroDefinition, ProcCall, ProcKind, Produced, Reads};
 use blaze_id::{ContentId, CrateItemKey};
 use crate::guarded::GuardedVec;
 use blaze_own::Alloc;
@@ -60,8 +60,7 @@ impl SourceTexts<'static> for WithRunner {
             (ProcKind::Derive, Some("Show")) => "impl<'a> Shown for Named<'a> {}",
             _ => return Err(refused),
         };
-        let tokens = lex(text, Edition::E2021, alloc).map_err(|_| refused)?;
-        Ok(super::procs::transparent_output(tokens, Reads::new_in(alloc)))
+        Ok(super::procs::transparent_output(text, Reads::new_in(alloc), alloc))
     }
 }
 

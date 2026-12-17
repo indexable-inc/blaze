@@ -15,7 +15,6 @@
 use core::cell::{Cell, RefCell};
 use core::fmt::Write as _;
 
-use blaze_id::ItemKey;
 use blaze_mem::{Frame, Tag};
 use crate::guarded::{GuardedString, GuardedVec};
 use blaze_own::{Alloc, Erased};
@@ -102,19 +101,20 @@ fn run<'o>(mode: Scratch, text: &str, out: Alloc<'o>) -> Ran<'o> {
     let krate = names.krate(0);
     let record = crate::names_record::encode(blaze_own::Arena::of(bump), krate).unwrap_or_else(|e| panic!("the names record: {e:?}"));
     let record = GuardedVec::from_slice_in(&record[..], out);
-    let mut made: GuardedVec<'_, (ItemKey, &str, Option<&[u8]>)> = GuardedVec::with_capacity_in(krate.expansions.len(), g);
-    made.extend(krate.expansions.iter().filter_map(|(call, e)| e.made.map(|m| (*call, m.text, m.origins.ok()))));
+    let mut made = GuardedVec::with_capacity_in(krate.expansions.len(), g);
+    made.extend(krate.expansions.iter().filter_map(|(call, e)| e.made.map(|m| (*call, m.text, m.origins))));
     made.sort_unstable_by_key(|(call, _, _)| *call);
     let mut texts = GuardedVec::new_in(out);
     for (call, text, origins) in made.iter() {
         texts.extend_from_slice(&call.0.0);
         texts.extend_from_slice(text.as_bytes());
         match origins {
-            Some(bytes) => {
+            Ok(bytes) => {
                 texts.push(1);
                 texts.extend_from_slice(bytes);
             }
-            None => texts.push(0),
+            Err(crate::expansion_origins::OriginsError::Rewritten { .. } | crate::expansion_origins::OriginsError::Unplaced { .. }) => texts.push(0),
+            Err(error) => panic!("fixture expansion {call:?}: {error}"),
         }
     }
     let scratch_peak = par.frame.borrow().peak();

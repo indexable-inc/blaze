@@ -183,7 +183,13 @@ fn written_self_and_super_in_a_block_name_the_module_around_the_body() {
         if a != b {
             wrong.push(format!("{}: fresh {a:?}, record {b:?}", probe.what));
         }
-        let got = a.ok().and_then(|r| r.whole(probe.segments.len())).map(|d| d.key);
+        let got = match a {
+            Ok(resolved) => resolved.whole(probe.segments.len()).map(|d| d.key),
+            Err(error) => {
+                wrong.push(format!("{}: {error:?}", probe.what));
+                continue;
+            }
+        };
         let fits = match probe.want {
             Want::Is(k) => got == Some(k),
             Want::IsNot(k) => got.map_or(false, |other| other != k),

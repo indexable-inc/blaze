@@ -558,7 +558,7 @@ fn hostile_bytes_are_refused_by_table_and_offset_never_a_panic() {
         for at in (0..good.len()).step_by(*stride) {
             let mut bad = good.clone();
             bad[at] ^= 0xff;
-            let _ = check_or_read(&bad);
+            assert!(check_or_read(&bad).is_err() || at != 0, "{what}: accepted corrupt magic");
         }
     }
     // Version 12 had no declarations descriptor. Both readers must refuse its tag.

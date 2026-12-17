@@ -114,13 +114,13 @@ pub enum NamesRecordError {
     /// A variant's record flag is neither zero nor one.
     VariantFlag { owner: ItemKey, at: usize },
     /// A variant's name is not UTF-8.
-    Name { owner: ItemKey },
+    Name { owner: ItemKey, error: core::str::Utf8Error },
     /// A failed call's macro path is not UTF-8.
-    FailedPath { call: ItemKey },
+    FailedPath { call: ItemKey, error: core::str::Utf8Error },
     /// A failed call's reason did not read as blaze-expand's record of a failure.
     FailedRecord { call: ItemKey, error: blaze_expand::RecordError },
     /// A refused call's words are not UTF-8.
-    FailedWords { call: ItemKey },
+    FailedWords { call: ItemKey, error: core::str::Utf8Error },
     /// A refused call's flags name no call shape or no refusal kind.
     FailedFlags { call: ItemKey },
 }
@@ -696,7 +696,7 @@ impl Head {
             return Err(NamesRecordError::Short { what: "a variant name", at: v });
         }
         let start = self.strings_at + at;
-        core::str::from_utf8(&bytes[start..start + len]).map_err(|_| NamesRecordError::Name { owner })?;
+        core::str::from_utf8(&bytes[start..start + len]).map_err(|error| NamesRecordError::Name { owner, error })?;
         Ok(())
     }
 }
@@ -933,14 +933,14 @@ impl<'m> Verified<'m> {
             let call = key_at(s, row);
             let path = text(wide(le32(s, row + 32)), wide(le32(s, row + 36)));
             let path = path.ok_or(NamesRecordError::Short { what: "a failed call's path", at: head.failed_at + row })?;
-            core::str::from_utf8(path).map_err(|_| NamesRecordError::FailedPath { call })?;
+            core::str::from_utf8(path).map_err(|error| NamesRecordError::FailedPath { call, error })?;
             let file = text(wide(le32(s, row + 52)), wide(le32(s, row + 56)));
             let file = file.ok_or(NamesRecordError::Short { what: "a failed call's file", at: head.failed_at + row })?;
-            core::str::from_utf8(file).map_err(|_| NamesRecordError::FailedPath { call })?;
+            core::str::from_utf8(file).map_err(|error| NamesRecordError::FailedPath { call, error })?;
             // A derive's item name: right after the file's text.
             let on = wide(le32(s, row + 52)).checked_add(wide(le32(s, row + 56))).and_then(|at| text(at, wide(le32(s, row + 60))));
             let on = on.ok_or(NamesRecordError::Short { what: "a failed derive's item name", at: head.failed_at + row })?;
-            core::str::from_utf8(on).map_err(|_| NamesRecordError::FailedPath { call })?;
+            core::str::from_utf8(on).map_err(|error| NamesRecordError::FailedPath { call, error })?;
             let (record_at, record_len) = (wide(le32(s, row + 40)), wide(le32(s, row + 44)));
             let Some(record) = record_at.checked_add(record_len).and_then(|end| s.get(record_at..end)) else {
                 return Err(NamesRecordError::Short { what: "a failed call's record", at: head.failed_at + row });
@@ -948,7 +948,7 @@ impl<'m> Verified<'m> {
             match row_flags(le32(s, row + 48)) {
                 (_, Some(_), Some(RefusalKind::Failed)) => {}
                 (_, Some(_), Some(_)) => {
-                    core::str::from_utf8(record).map_err(|_| NamesRecordError::FailedWords { call })?;
+                    core::str::from_utf8(record).map_err(|error| NamesRecordError::FailedWords { call, error })?;
                 }
                 (_, None, _) | (_, Some(_), None) => return Err(NamesRecordError::FailedFlags { call }),
             }
@@ -1132,7 +1132,7 @@ impl<'m> NamesRecord<'m> {
                 .and_then(|start| Some(start..start.checked_add(len)?))
                 .and_then(|r| s.get(r))
                 .ok_or(NamesRecordError::Short { what, at: self.head.failed_at + row })?;
-            core::str::from_utf8(slice).map_err(|_| NamesRecordError::FailedPath { call })
+            core::str::from_utf8(slice).map_err(|error| NamesRecordError::FailedPath { call, error })
         };
         let path_at = usize::try_from(le32(s, row + 32)).unwrap_or(usize::MAX);
         let path_len = usize::try_from(le32(s, row + 36)).unwrap_or(usize::MAX);
@@ -1168,7 +1168,7 @@ impl<'m> NamesRecord<'m> {
             | RefusalKind::RootsLost
             | RefusalKind::NestedInput
             | RefusalKind::Unnoted => {
-                let words: &'m str = core::str::from_utf8(record).map_err(|_| NamesRecordError::FailedWords { call })?;
+                let words: &'m str = core::str::from_utf8(record).map_err(|error| NamesRecordError::FailedWords { call, error })?;
                 CallRefusal::Refused { kind, words }
             }
         };

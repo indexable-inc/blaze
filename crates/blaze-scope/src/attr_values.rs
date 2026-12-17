@@ -136,8 +136,8 @@ pub enum ValueWhy<'a> {
     NotAString,
     /// The string literal has a suffix (the Reference forbids it).
     Suffixed,
-    /// The literal's escapes did not read.
-    Escape,
+    /// The final token looked like a string but failed literal decoding.
+    Literal(blaze_expand::AttrLiteralError<'a>),
 }
 
 impl fmt::Display for ValueWhy<'_> {
@@ -160,7 +160,7 @@ impl fmt::Display for ValueWhy<'_> {
             ValueWhy::Stream { mac, error } => write!(f, "the input of `{mac}!` did not copy: {error}"),
             ValueWhy::NotAString => f.write_str("the value expanded to no single string literal"),
             ValueWhy::Suffixed => f.write_str("the value's string literal has a suffix"),
-            ValueWhy::Escape => f.write_str("the value's string literal has an escape that does not read"),
+            ValueWhy::Literal(error) => write!(f, "the value's string literal did not decode: {error}"),
         }
     }
 }
@@ -701,7 +701,7 @@ impl<'q, 'r, 'a, C: ExpandCx> Driver<'q, 'r, 'a, C> {
             } => {
                 let mut text = guard(String::new(), self.alloc());
                 with alloc = self.alloc() { write_token(stream, &token, &mut text.0); }
-                attr_literal(text.0.as_str(), self.edition, self.bump).map_err(|_| self.refused(ValueWhy::Escape))
+                attr_literal(text.0.as_str(), self.edition, self.bump).map_err(|error| self.refused(ValueWhy::Literal(error)))
             }
             TokenKind::Literal {
                 kind: LitKind::Str | LitKind::StrRaw(_) | LitKind::DocStrRaw(_),
@@ -803,7 +803,7 @@ impl<'q, 'r, 'a, C: ExpandCx> Driver<'q, 'r, 'a, C> {
                 Ok(definition) => definition,
                 Err(note) => {
                     let mut text = GuardedString::new_in(alloc);
-                    write!(text, "{note:?}").map_err(|_| self.refused(ValueWhy::Definition { mac, note: "definition diagnostic formatting failed" }))?;
+                    write!(text, "{note:?}").map_err(|fmt::Error| self.refused(ValueWhy::Definition { mac, note: "definition diagnostic formatting failed" }))?;
                     let note: &'a str = self.bump.alloc_str(&text);
                     return Err(self.refused(ValueWhy::Definition { mac, note }));
                 }
@@ -966,9 +966,14 @@ mod tests {
         }
     }
 
-    /// `text` solved as crate `ring` of package version `version`.
-    fn solved(text: &'static str, version: &'static str) -> &'static CrateNames<'static> {
+    /// Solve the source fragments in order as crate `ring` of package version `version`.
+    fn solved(parts: &[&str], version: &'static str) -> &'static CrateNames<'static> {
         let bump = crate::tests::SyncFrame::leaked();
+        let arena = blaze_own::Arena::of(bump);
+        let mut source = blaze_own::FrameStringIdx::<u32>::with_capacity_in(&arena, parts.iter().map(|s| s.len()).sum());
+        for part in parts {
+            source.push_str(&arena, part);
+        }
         let alloc: Alloc<'static> = bump.alloc();
         let facts = EnvFacts {
             crate_name: "ring",
@@ -983,7 +988,7 @@ mod tests {
             bin_exes: crate::crate_env::BinNames::NONE,
             meta: None,
         };
-        let sources = OneCrate { text, env: CrateEnv::of(facts, alloc).unwrap_or_else(|e| panic!("the crate's environment: {e:?}")) };
+        let sources = OneCrate { text: source.into_str(), env: CrateEnv::of(facts, alloc).unwrap_or_else(|e| panic!("the crate's environment: {e:?}")) };
         let input = CrateInput {
             name: "ring",
             key: CrateItemKey(ContentId::of("blaze-scope attr_values test crate", b"ring")),
@@ -1011,17 +1016,14 @@ mod tests {
         *row(&c.values, key_named(c, name), "link_name").unwrap_or_else(|| panic!("no `link_name` row of `{name}`: {:?}", c.values.as_slice()))
     }
 
-    macro_rules! builtins {
-        () => { "#![no_core]\n\
+    const BUILTINS: &str = "#![no_core]\n\
         #[rustc_builtin_macro]\nmacro_rules! concat { () => {} }\n\
         #[rustc_builtin_macro]\nmacro_rules! stringify { () => {} }\n\
-        #[rustc_builtin_macro]\nmacro_rules! env { () => {} }\n" };
-    }
+        #[rustc_builtin_macro]\nmacro_rules! env { () => {} }\n";
 
     /// ring 0.17.14 src/prefixed.rs, its four macros as written, and one `prefixed_extern!`
     /// call (src/limb.rs declares `LIMBS_are_zero` so).
-    macro_rules! ring_source {
-        () => { concat!(builtins!(), "\
+    const RING: &str = "\
         macro_rules! core_name_and_version {\n\
             () => {\n\
                 concat!(\n\
@@ -1076,10 +1078,7 @@ mod tests {
         }\n\
         prefixed_extern! {\n\
             fn LIMBS_are_zero(num_limbs: usize) -> usize;\n\
-        }\n") };
-    }
-
-    const RING: &str = ring_source!();
+        }\n";
 
     /// The variable `name`'s read among `reads`.
     fn env_read<'a>(reads: &[ValueRead<'a>], name: &str) -> Option<ValueRead<'a>> {
@@ -1097,7 +1096,7 @@ mod tests {
     /// Without the piece: the link table's `NotAString(NeedsContext { mac: "prefix" })`.
     #[test]
     fn ring_s_prefixed_link_name_is_its_symbol() {
-        let ring = solved(RING, "0.17.14");
+        let ring = solved(&[BUILTINS, RING], "0.17.14");
         let row = link_name(ring, "LIMBS_are_zero");
         assert_eq!(row.value, Ok("ring_core_0_17_14__LIMBS_are_zero"), "ring's symbol: {:?}", row.value.map_err(|e| std::format!("{e}")));
         assert_eq!(ring.values.len(), 1, "one value site in the crate: {:?}", ring.values.as_slice());
@@ -1107,7 +1106,7 @@ mod tests {
         assert!(row.reads.iter().any(|r| matches!(r, ValueRead::Macro { def, .. } if *def == key_named_macro(ring, "prefix"))), "the value read `prefix!`'s source: {:?}", row.reads);
 
         // CONTROL (d): the major version moved.
-        let one = solved(RING, "1.17.14");
+        let one = solved(&[BUILTINS, RING], "1.17.14");
         let moved = link_name(one, "LIMBS_are_zero");
         assert_eq!(moved.value, Ok("ring_core_1_17_14__LIMBS_are_zero"));
         assert_ne!(env_read(row.reads, "CARGO_PKG_VERSION_MAJOR"), env_read(moved.reads, "CARGO_PKG_VERSION_MAJOR"), "the major's read moved with it");
@@ -1128,20 +1127,9 @@ mod tests {
     /// Prints `attr_values: below the item: #[link_name = ..] on item ..: cannot find macro `prefix` in this scope ..`.
     #[test]
     fn a_macro_written_after_the_item_is_not_in_its_scope() {
-        fn text(above: bool) -> &'static str {
-            macro_rules! definition {
-                () => { "macro_rules! prefix { () => { \"p_\" } }\n" };
-            }
-            macro_rules! item {
-                () => { "extern \"C\" {\n    #[link_name = concat!(prefix!(), \"x\")]\n    fn x();\n}\n" };
-            }
-            if above {
-                concat!(builtins!(), definition!(), item!())
-            } else {
-                concat!(builtins!(), item!(), definition!())
-            }
-        }
-        let below = solved(text(false), "0.17.14");
+        const DEFINITION: &str = "macro_rules! prefix { () => { \"p_\" } }\n";
+        const ITEM: &str = "extern \"C\" {\n    #[link_name = concat!(prefix!(), \"x\")]\n    fn x();\n}\n";
+        let below = solved(&[BUILTINS, ITEM, DEFINITION], "0.17.14");
         let row = link_name(below, "x");
         let refused = row.value.expect_err("a macro defined after the item is not in its textual scope");
         assert!(matches!(refused.why, ValueWhy::NotFound { mac: "prefix", why: PathError { why: Why::NotFound, .. } }), "{refused}");
@@ -1149,7 +1137,7 @@ mod tests {
         let shown = std::format!("{refused}");
         assert!(shown.contains("cannot find macro `prefix`") && shown.contains("link_name"), "{shown}");
 
-        let above = solved(text(true), "0.17.14");
+        let above = solved(&[BUILTINS, DEFINITION, ITEM], "0.17.14");
         assert_eq!(link_name(above, "x").value, Ok("p_x"), "twin: written above, it is in scope");
         std::println!("attr_values: below the item: {shown}");
     }
@@ -1169,7 +1157,7 @@ mod tests {
                 #[link_name = stringify!(b_sym)] fn b();\n\
                 #[link_name = five!()] fn c();\n\
             }\n";
-        let c = solved(text, "0.17.14");
+        let c = solved(&[text], "0.17.14");
         assert_eq!(link_name(c, "a").value, Ok(""));
         assert_eq!(link_name(c, "b").value, Ok("b_sym"));
         let number = link_name(c, "c").value.expect_err("a number is no string");
@@ -1180,7 +1168,7 @@ mod tests {
     /// (e) A crate with no value written as a call: no site is walked, no row is made.
     #[test]
     fn a_crate_with_no_call_value_has_no_rows() {
-        let c = solved("#![no_core]\npub fn f() {}\nextern \"C\" { #[link_name = \"plain\"] fn g(); }\n", "0.17.14");
+        let c = solved(&["#![no_core]\npub fn f() {}\nextern \"C\" { #[link_name = \"plain\"] fn g(); }\n"], "0.17.14");
         assert!(c.tables.values.is_empty(), "no site: {:?}", c.tables.values.as_slice());
         assert!(c.values.is_empty(), "no row: {:?}", c.values.as_slice());
     }
@@ -1213,27 +1201,27 @@ mod tests {
     #[cfg(feature = "records")]
     #[test]
     fn a_value_row_reads_back_from_the_items_record() {
-        let ring = solved(RING, "0.17.14");
+        let ring = solved(&[BUILTINS, RING], "0.17.14");
         let key = key_named(ring, "LIMBS_are_zero");
         let (_, record) = items_record_of(ring);
-        let solved_value = link_name(ring, "LIMBS_are_zero").value.ok();
-        assert_eq!(solved_value, Some("ring_core_0_17_14__LIMBS_are_zero"));
-        assert_eq!(record.attr_value(key, "link_name").ok(), Some(solved_value.map(Ok)), "the record's answer is the solve's");
-        assert_eq!(record.attr_value(key, "export_name").ok(), Some(None), "no row of another attribute");
-        assert_eq!(record.attr_value(key, "no_mangle").ok(), Some(None), "no table of an attribute that takes no call");
-        assert_eq!(record.attr_value(ItemKey(ContentId([7; 32])), "link_name").ok(), Some(None), "no row of another item");
+        let solved_value = link_name(ring, "LIMBS_are_zero").value.expect("ring's link name");
+        assert_eq!(solved_value, "ring_core_0_17_14__LIMBS_are_zero");
+        assert_eq!(record.attr_value(key, "link_name").expect("read link_name"), Some(Ok(solved_value)), "the record's answer is the solve's");
+        assert_eq!(record.attr_value(key, "export_name").expect("read export_name"), None, "no row of another attribute");
+        assert_eq!(record.attr_value(key, "no_mangle").expect("read no_mangle"), None, "no table of an attribute that takes no call");
+        assert_eq!(record.attr_value(ItemKey(ContentId([7; 32])), "link_name").expect("read unrelated item"), None, "no row of another item");
 
         // A refused row reads back as the solve's words.
-        let text = concat!(
-            builtins!(),
+        let text = [
+            BUILTINS,
             "extern \"C\" {\n    #[link_name = concat!(prefix!(), \"x\")]\n    fn x();\n}\nmacro_rules! prefix { () => { \"p_\" } }\n",
-        );
-        let below = solved(text, "0.17.14");
+        ];
+        let below = solved(&text, "0.17.14");
         let refused = link_name(below, "x").value.expect_err("a macro written after the item is not in its scope");
         let words = std::format!("{refused}");
         let (_, record) = items_record_of(below);
-        assert_eq!(record.attr_value(key_named(below, "x"), "link_name").ok(), Some(Some(Err(RowRefusal::Recorded(words.as_str())))), "the refusal's words");
-        std::println!("attr_values: the record reads back {} and a refusal's words", solved_value.unwrap_or(""));
+        assert_eq!(record.attr_value(key_named(below, "x"), "link_name").expect("read refusal"), Some(Err(RowRefusal::Recorded(words.as_str()))), "the refusal's words");
+        std::println!("attr_values: the record reads back {solved_value} and a refusal's words");
     }
 
     /// (h) The `Item` cell of an item holds its value rows (names_cells.rs `item_digest`, rule
@@ -1253,7 +1241,7 @@ mod tests {
             let table = crate::names_cells::crate_table(c, &names, &items, &[], bump).unwrap_or_else(|e| panic!("the cell table: {e:?}"));
             crate::names_cells::seen_in(&table, crate::names_cells::NameCell::Item { key }.key()).unwrap_or_else(|e| panic!("the `Item` cell: {e:?}"))
         }
-        let text: &'static str = concat!(ring_source!(), "pub fn plain() {}\n");
+        let text = &[BUILTINS, RING, "pub fn plain() {}\n"];
         let (zero, one) = (solved(text, "0.17.14"), solved(text, "1.17.14"));
         let (f, f_one) = (key_named(zero, "LIMBS_are_zero"), key_named(one, "LIMBS_are_zero"));
         let (p, p_one) = (key_named(zero, "plain"), key_named(one, "plain"));
@@ -1273,12 +1261,12 @@ mod tests {
     #[cfg(feature = "records")]
     #[test]
     fn a_crate_with_no_rows_writes_no_section() {
-        let c = solved("#![no_core]\npub fn f() {}\nextern \"C\" { #[link_name = \"plain\"] fn g(); }\n", "0.17.14");
+        let c = solved(&["#![no_core]\npub fn f() {}\nextern \"C\" { #[link_name = \"plain\"] fn g(); }\n"], "0.17.14");
         assert!(c.values.is_empty());
         let (bytes, record) = items_record_of(c);
         use crate::items_record::values::{F_VALUES_AT, F_VALUES_COUNT};
         assert_eq!((header_field(bytes, F_VALUES_COUNT), header_field(bytes, F_VALUES_AT)), (0, 0), "no section");
-        assert_eq!(record.attr_value(key_named(c, "g"), "link_name").ok(), Some(None), "no row");
+        assert_eq!(record.attr_value(key_named(c, "g"), "link_name").expect("read link_name"), None, "no row");
     }
 
     /// (f) A macro that expands to a call of itself is refused at [`EAGER_DEPTH`] by name,
@@ -1288,7 +1276,7 @@ mod tests {
         let text = "#![no_core]\n\
             macro_rules! again { () => { again!() } }\n\
             extern \"C\" { #[link_name = again!()] fn d(); }\n";
-        let c = solved(text, "0.17.14");
+        let c = solved(&[text], "0.17.14");
         let refused = link_name(c, "d").value.expect_err("a value that never ends is refused");
         assert_eq!(refused.why, ValueWhy::TooDeep { mac: "again" });
         assert!(std::format!("{refused}").contains("`again!`"));

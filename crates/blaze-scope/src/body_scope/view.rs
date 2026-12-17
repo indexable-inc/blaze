@@ -31,7 +31,7 @@ pub enum BodyScopeReadError {
     Version { found: u32 },
     /// The record ends inside a field that starts at byte `at`.
     Short { at: usize },
-    /// A name at byte `at` is not UTF-8.
+    /// The first invalid UTF-8 sequence in a name starts at byte `at`.
     Text { at: usize },
     /// The blocks are not in strictly increasing order of module key (block `at`).
     Order { at: usize },
@@ -51,7 +51,7 @@ impl fmt::Display for BodyScopeReadError {
             BodyScopeReadError::Magic => write!(f, "a body scope record (D189): the bytes are no body scope record"),
             BodyScopeReadError::Version { found } => write!(f, "a body scope record (D189): version {found}, this blaze reads {BODY_SCOPE_VERSION}"),
             BodyScopeReadError::Short { at } => write!(f, "a body scope record (D189): it ends inside the field at byte {at}"),
-            BodyScopeReadError::Text { at } => write!(f, "a body scope record (D189): the name at byte {at} is not UTF-8"),
+            BodyScopeReadError::Text { at } => write!(f, "a body scope record (D189): invalid UTF-8 in a name at byte {at}"),
             BodyScopeReadError::Order { at } => write!(f, "a body scope record (D189): block {at} is out of order"),
             BodyScopeReadError::Origin { module } => write!(f, "a body scope record (D189): invalid block origin for {module:?}"),
             BodyScopeReadError::ScopeModule { module, found } => write!(f, "a body scope record (D189): block {module:?} holds the scope of {found:?}"),
@@ -125,7 +125,7 @@ impl<'a> Cursor<'a> {
     fn str(&mut self) -> Result<&'a str, BodyScopeReadError> {
         let len = self.count()?;
         let at = self.at;
-        core::str::from_utf8(self.take(len)?).map_err(|_| BodyScopeReadError::Text { at })
+        core::str::from_utf8(self.take(len)?).map_err(|error| BodyScopeReadError::Text { at: at + error.valid_up_to() })
     }
 }
 
@@ -141,7 +141,7 @@ impl<'a> BodyScopeView<'a> {
     /// The record in `bytes` (placed at a multiple of `blaze_format::ALIGN`), checked once.
     pub fn read(bytes: &'a [u8], alloc: Alloc<'a>) -> Result<BodyScopeView<'a>, BodyScopeReadError> {
         let mut c = Cursor { bytes, at: 0 };
-        if c.array::<4>().ok() != Some(MAGIC) {
+        if c.array::<4>()? != MAGIC {
             return Err(BodyScopeReadError::Magic);
         }
         let found = c.u32()?;

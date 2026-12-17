@@ -287,7 +287,7 @@ fn a_private_fn_added_moves_its_own_binding_cell_alone() {
         let g = blaze_own::testing::heap().alloc();
         let root = before.record(0).root_module();
         let found = path(&before.record(0), root, Namespace::Types, Written { kind: PathKind::Plain, segments: &["a"] }, g);
-        found.ok().and_then(|r| r.whole(1)).unwrap_or_else(|| panic!("k0 has no module `a`: {found:?}")).key
+        found.expect("resolve name").whole(1).unwrap_or_else(|| panic!("k0 has no module `a`: {found:?}")).key
     };
     let added = NameCell::Binding { module: a, name: cell_key(Namespace::Values, "added") }.key();
     let k0 = moved(&before.tables[0], &after.tables[0]);
@@ -303,13 +303,13 @@ fn a_private_fn_added_moves_its_own_binding_cell_alone() {
     // The items cells: the new item's row and the coarse whole section; no other item's row
     // (an item's place is not its cell).
     let z = path(&after.record(0), a, Namespace::Values, Written { kind: PathKind::Plain, segments: &["added"] }, blaze_own::testing::heap().alloc());
-    let z = z.ok().and_then(|r| r.whole(1)).unwrap_or_else(|| panic!("`added` does not resolve in `a`: {z:?}")).key;
+    let z = z.expect("resolve name").whole(1).unwrap_or_else(|| panic!("`added` does not resolve in `a`: {z:?}")).key;
     // `mod a { .. }` as an item of the items record: its row's key, not its scope's.
     let a_item = {
         let frame = blaze_mem::Frame::new(blaze_mem::Tag::Nameres).expect("frame");
         let erased = blaze_own::Erased::new(&frame);
         let items = super::items_record::one_file(after.items[0], K0_ADDED, erased.bump());
-        (0..items.items()).filter_map(|i| items.item_at(i).ok().flatten()).find(|row| row.kind == ItemKind::Module && row.name == Some("a")).map(|row| row.key)
+        (0..items.items()).filter_map(|i| items.item_at(i).expect("read item row")).find(|row| row.kind == ItemKind::Module && row.name == Some("a")).map(|row| row.key)
     };
     let a_item = a_item.unwrap_or_else(|| panic!("k0's items record has no row of `mod a`"));
     // The row of `mod a` holds its head only (`module_head`): the fn added inside it moves the
@@ -836,7 +836,7 @@ fn wasm_import_module_flag_is_recorded_and_moves_item_cell() {
     let rec_wasm = super::items_record::one_file(items_wasm, WASM_IMP, g);
     let find_unlink = |rec: &ItemsRecord<'static>| {
         (0..rec.items())
-            .filter_map(|i| rec.item_at(i).ok().flatten())
+            .filter_map(|i| rec.item_at(i).expect("read item row"))
             .find(|r| r.name == Some("unlink"))
             .expect("unlink row")
     };

@@ -50,7 +50,7 @@ pub const MOST_SOLVES: usize = 65_536;
 impl MemberRefusalOf for Unwritten {
     fn member_refusal(&self) -> Option<MemberRefusal> {
         match self {
-            Unwritten::Member(r) => Some(*r),
+            Unwritten::Member(r) => Some(r.clone()),
             Unwritten::TextualLimit { .. } | Unwritten::Load(_) | Unwritten::Run(_)
             | Unwritten::Unknown { .. } | Unwritten::Rounds | Unwritten::Decide(_)
             | Unwritten::Groups(_) => None,

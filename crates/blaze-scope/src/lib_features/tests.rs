@@ -165,7 +165,11 @@ struct Disk;
 
 impl SourceTexts<'static> for Disk {
     fn read(&self, _krate: usize, path: &str) -> Option<&'static str> {
-        let text = std::fs::read_to_string(path).ok()?;
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(error) => panic!("read {path}: {error}"),
+        };
         Some(StdString::leak(text))
     }
 }

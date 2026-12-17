@@ -40,13 +40,13 @@ row when needed.
 
 ## whole-ports (rule 24)
 
-**Subtraction-First / Delete-on-Sight.** Zero backward compatibility. Ship the cleanest 2040
-abstraction in one atomic whole-tree port. Replace IRs, backends and containers in a single cut.
-Port every caller, sibling command (`check`, `build`, `run`, `test`), script, workflow and doc together
-using `blaze codemod`, astlog, `ast-grep` or parallel agents. Keep every save point compiling.
-Delete old shapes, shims, synonyms, aliases, `#[deprecated]` wrappers, legacy modules and dual paths
-or decoders across language syntax, `bstd`, types, methods, APIs, CLI, config keys, env vars,
-on-disk formats and wire protocols.
+**Break public APIs freely whenever a cleaner, safer, or canonical shape exists.** Across `bstd`,
+compiler crates, runtime, CLI, and tools, never preserve an outdated or panicking public API for
+compatibility — break it cleanly, migrate every workspace caller, sibling command, script,
+workflow, and doc in one atomic whole-port, and delete old paths, shims, aliases, deprecated
+wrappers, and dual decoders. Apply this to syntax, IRs, backends, containers, configuration,
+environment variables, disk formats, and wire protocols. Use `blaze codemod`, astlog, `ast-grep`,
+or parallel agents. Keep every save point compiling.
 
 Apply the same rule to build, CI and developer infrastructure. Whenever you see a slow runner,
 OS matrix, sidecar script/workspace, duplicate workflow/job, dead crate, dual pipeline or wrapper,
@@ -349,8 +349,9 @@ Use name resolution to cover imports, renames, globs and re-exports. See docs/pl
 who can establish that fact and when it expires. Make the shortest call require that evidence.
 Apply these steps in order and port all callers together (`whole-ports`).
 
-1. **Encode the invariant in the API.** Use a language or `bstd` primitive. Extend the missing
-   primitive when necessary (`own-the-language`).
+1. **Encode the invariant in the API.** Change public signatures to require canonical types
+   (`cap::Vec`/`BrandedVec` store zero allocator bytes). Replace panics with typed `Result`s
+   where failure remains possible. Extend missing primitives (`own-the-language`).
    - **Bounds and identity.** Use refined pattern types (`T is P`, e.g. `u16 is 0..64` for a
      64-bit shift count). Check dynamic inputs once. Give each ID, table index, digest, key,
      name, unit and position kind its own type, even for one use. Use checked arithmetic for
