@@ -534,9 +534,9 @@ pub fn load_file_preview_lines(path: &Path, max_lines: usize) -> (String, Vec<Pr
     match load_rich_preview(path, name, size) {
         YaziPreview::Rich(doc) => {
             let mut kind_lbl = String::new();
-            let _ = doc.sniff.format_label(&mut kind_lbl);
+            let _ = doc.inner().sniff.format_label(&mut kind_lbl);
             let meta_str = format!("{kind_lbl} · {}", format_size_bytes(size));
-            match &doc.body {
+            match &doc.inner().body {
                 PreviewBody::Table(t) => {
                     let mut lines = Vec::new();
                     let hdr = t.headers.iter().map(|h| format!("{:<16}", h.as_str())).collect::<String>();
@@ -1034,7 +1034,7 @@ fn layout_yazi_inner(
             let sel_file = yazi.current_entry().map(|e| e.path.clone());
             let (_, max_s) = render_rich_preview_scrolled(
                 &mut scene,
-                doc,
+                doc.inner(),
                 Some(yazi.cwd.as_path()),
                 sel_file.as_deref(),
                 px,
@@ -1063,7 +1063,7 @@ fn layout_yazi_inner(
     let kind_badge = match &yazi.preview {
         YaziPreview::Rich(doc) => {
             let mut s = String::new();
-            let _ = doc.sniff.format_label(&mut s);
+            let _ = doc.inner().sniff.format_label(&mut s);
             format!(" · {s}")
         }
         YaziPreview::Directory { meta, .. } => format!(" · {meta}"),

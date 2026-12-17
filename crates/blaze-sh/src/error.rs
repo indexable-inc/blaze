@@ -39,7 +39,7 @@ struct Diagnostic<'s, 'a>(&'s mut Scoped<'a, String>);
 
 impl fmt::Write for Diagnostic<'_, '_> {
     fn write_str(&mut self, text: &str) -> fmt::Result {
-        if text.len() > MAX_DIAGNOSTIC_BYTES.saturating_sub(self.0.len()) {
+        if text.len() > MAX_DIAGNOSTIC_BYTES.saturating_sub(self.0.as_str().len()) {
             return Err(fmt::Error);
         }
         fmt::Write::write_str(self.0, text)

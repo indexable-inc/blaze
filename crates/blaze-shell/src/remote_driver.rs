@@ -327,7 +327,7 @@ pub fn query_remote_completions(provider: RemoteProvider, query: &str) -> Remote
                                 return;
                             }
                         };
-                        let mut out = Vec::with_capacity(parsed.len().min(MAX_CANDIDATES));
+                        let mut out = Vec::with_capacity(parsed.as_slice().len().min(MAX_CANDIDATES));
                         // Bound retained string data as well as the number of entries.
                         let mut remaining = 128 * 1024usize;
                         for cand in parsed.as_slice().iter().take(MAX_CANDIDATES) {

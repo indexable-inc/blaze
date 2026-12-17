@@ -1,5 +1,6 @@
 {
   "crate": "blaze-sh",
+  "edition_2026_11_ready": true,
   "status": "clean",
   "wave": 3,
   "last_pr": 3989,
@@ -226,6 +227,25 @@
         "crates/blaze-sh/src/lex.rs",
         "crates/blaze-sh/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H444",
+      "severity": "P2",
+      "summary": "Replace Scoped auto-deref and align Rust cell highlighting with tokenization.",
+      "mechanism": "Borrow the LinearGuard payload through inner and inner_mut or typed string and slice views. Use alloc in tests and name prior map values. Share delimiter highlighting for :rs and braced cells, with regression assertions for the Rust prefix and exact span of mismatched closers. In both the lexer and highlighter, mark the exact opener that exceeds the depth limit for brackets or nested block comments.",
+      "files": [
+        "crates/blaze-sh/src/builtins.rs",
+        "crates/blaze-sh/src/error.rs",
+        "crates/blaze-sh/src/lex.rs",
+        "crates/blaze-sh/src/lib.rs",
+        "crates/blaze-sh/src/machine.rs",
+        "crates/blaze-sh/src/parse.rs",
+        "crates/blaze-sh/src/persist.rs",
+        "crates/blaze-sh/src/persist_tests.rs",
+        "crates/blaze-sh/src/schema.rs",
+        "crates/blaze-sh/src/tests.rs",
+        "crates/blaze-sh/src/value.rs"
+      ]
     }
   ],
   "open": [],
@@ -247,6 +267,7 @@
     "H342 static audit found only blaze_data wire containers and the String<B> output required by blaze_toml::write_document. Shell strings and vectors use cap with scoped teardown.",
     "H361 static audit found no macro definitions or allow attributes. Remaining discards cover infallible in-memory formatting, collection updates and test probes. Both the shell host and the fake host acknowledge sleep with Answer::Ok.",
     "H392 improved conversion diagnostics and bounded formatting. Static review found no production panic calls or macro definitions. Kept scoped cap containers and the allocator-bearing blaze_data and blaze_toml wire buffers. No public signature changes or blaze-std dependency.",
-    "H413 Rust operators stay inside explicit cells. Ordinary shell | and > retain their Pipe and Gt tokens."
+    "H413 Rust operators stay inside explicit cells. Ordinary shell | and > retain their Pipe and Gt tokens.",
+    "H444 Static review. No external consumer of Scoped auto-deref beyond blaze-shell was found. The edition flag covers source gates. Independently, standalone builds need blaze-toml/data for builtins.rs (Document::to_value_in, write_document and DocumentOptions). The apps workspace dependency does not request it. Remaining formatting discards use infallible in-memory writers and do not match ignored_fallible_result. No direct blaze-std dependency."
   ]
 }

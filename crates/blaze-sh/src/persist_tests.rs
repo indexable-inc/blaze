@@ -7,8 +7,8 @@
 //! reference model after every operation and that mutating one fork never mutates another.
 
 use core::fmt;
-use std::collections::BTreeMap;
-use std::vec::Vec as StdVec;
+use alloc::collections::BTreeMap;
+use alloc::vec::Vec as StdVec;
 
 use blaze_own::Alloc;
 use blaze_own::cap::Vec;
@@ -83,7 +83,7 @@ fn check_pmap_model(tape: &Tape, plant: PersistPlant) -> Result<(), Broken<Persi
                 }
                 if plant == PersistPlant::ForkNotIsolated && maps.len() > 1 {
                     let other = (b + 1) % maps.len();
-                    let _ = maps[other].insert(k, v);
+                    let _previous_value = maps[other].insert(k, v);
                 }
             }
             1 => {

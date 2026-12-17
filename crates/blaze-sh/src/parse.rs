@@ -283,12 +283,12 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
             if stop_at_rbrace && matches!(self.peek(), Some(Token { kind: TokKind::RBrace, .. })) {
                 break;
             }
-            if stmts.len() >= MAX_STMTS {
+            if stmts.as_slice().len() >= MAX_STMTS {
                 return Err(self.err_budget(self.cur_span(), "statement count limit exceeded"));
             }
             let stmt = self.parse_stmt()?;
             end = stmt_span(&stmt);
-            stmts.push(stmt);
+            stmts.inner_mut().push(stmt);
 
             // Require separator or block end between statements.
             match self.peek() {
@@ -306,7 +306,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
             }
         }
 
-        let span = stmts.first().map_or(start, |stmt| stmt_span(stmt).merge(end));
+        let span = stmts.as_slice().first().map_or(start, |stmt| stmt_span(stmt).merge(end));
         Ok(Block { stmts, span })
     }
 
@@ -449,7 +449,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
                 break;
             }
             let optional = matches!(tok.kind, TokKind::QuestionDot);
-            if path.len() >= MAX_PATH_STEPS {
+            if path.as_slice().len() >= MAX_PATH_STEPS {
                 return Err(self.err_budget(tok.span, "cell path exceeds maximum step count"));
             }
             let dot_span = tok.span;
@@ -459,7 +459,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
                 return Ok(None);
             };
             target_end = step.span;
-            path.push(step);
+            path.inner_mut().push(step);
         }
 
         let op = match self.peek().map(|t| &t.kind) {
@@ -509,11 +509,11 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
                 if self.is_eof() {
                     return Err(self.err(self.cur_span(), "unterminated parameter list `[...]` in `def`"));
                 }
-                if params.len() >= MAX_PARAMS {
+                if params.as_slice().len() >= MAX_PARAMS {
                     return Err(self.err_budget(self.cur_span(), "parameter count limit exceeded"));
                 }
                 let param = self.parse_param_def()?;
-                params.push(param);
+                params.inner_mut().push(param);
                 self.skip_newlines();
                 if matches!(self.peek(), Some(Token { kind: TokKind::Comma, .. })) {
                     self.pos += 1;
@@ -760,17 +760,17 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
         let start = first.span;
         let mut end = start;
         let mut stages = Scoped::new(Vec::new(), alloc);
-        stages.push(first);
+        stages.inner_mut().push(first);
 
         while matches!(self.peek(), Some(Token { kind: TokKind::Pipe, .. })) {
             self.pos += 1; // consume `|`
             self.skip_newlines();
-            if stages.len() >= MAX_PIPELINE_STAGES {
+            if stages.as_slice().len() >= MAX_PIPELINE_STAGES {
                 return Err(self.err_budget(self.cur_span(), "pipeline stage limit exceeded"));
             }
             let stage = self.parse_stage()?;
             end = stage.span;
-            stages.push(stage);
+            stages.inner_mut().push(stage);
         }
 
         Ok(Expr {
@@ -953,7 +953,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
                 |p| p.parse_expr(),
             )?;
             let span = start.merge(pred.span);
-            args.push(CallArg::Positional(pred));
+            args.inner_mut().push(CallArg::Positional(pred));
             return Ok(Expr {
                 kind: ExprKind::Call(CallExpr { head, head_span, forced_external, args }),
                 span,
@@ -994,7 +994,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
                 )?;
                 let espan = expr.span;
                 let mut stmts = Scoped::new(Vec::new(), alloc);
-                stmts.push(Stmt::Expr(expr));
+                stmts.inner_mut().push(Stmt::Expr(expr));
                 Expr {
                     kind: ExprKind::Closure {
                         params: Scoped::new(Vec::new(), alloc),
@@ -1005,7 +1005,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
             };
             let span = start.merge(body_expr.span);
             let mut args = Scoped::new(Vec::new(), alloc);
-            args.push(CallArg::Positional(body_expr));
+            args.inner_mut().push(CallArg::Positional(body_expr));
             return Ok(Expr {
                 kind: ExprKind::Call(CallExpr { head, head_span, forced_external, args }),
                 span,
@@ -1018,7 +1018,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
             && matches!(head.as_ref(), "each" | "filter" | "any" | "all" | "sort-by");
 
         while !self.is_stage_end() {
-            if args.len() >= MAX_CALL_ARGS {
+            if args.as_slice().len() >= MAX_CALL_ARGS {
                 return Err(self.err_budget(self.cur_span(), "command argument limit exceeded"));
             }
             let arg_span = self.cur_span();
@@ -1044,7 +1044,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
                 }
             }
             end = call_arg_span(&arg);
-            args.push(arg);
+            args.inner_mut().push(arg);
         }
 
         Ok(Expr {
@@ -1849,10 +1849,10 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
                 let span = base.span.merge(step.span);
                 match &mut base.kind {
                     ExprKind::BarePath(existing) | ExprKind::CellPath { steps: existing, .. } => {
-                        if existing.len() >= MAX_PATH_STEPS {
+                        if existing.as_slice().len() >= MAX_PATH_STEPS {
                             return Err(self.err_budget(dot_span, "cell path exceeds maximum step count"));
                         }
-                        existing.push(step);
+                        existing.inner_mut().push(step);
                         base.span = span;
                     }
                     ExprKind::Nothing | ExprKind::Bool(_) | ExprKind::Int(_)
@@ -1870,7 +1870,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
                     | ExprKind::Try { .. } | ExprKind::Block(_)
                     | ExprKind::RustCell { .. } => {
                         let mut steps = Scoped::new(Vec::new(), alloc);
-                        steps.push(step);
+                        steps.inner_mut().push(step);
                         self.charge_fold(span)?;
                         base = Expr {
                             kind: ExprKind::CellPath {
@@ -1966,7 +1966,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
             if self.is_eof() {
                 return Err(self.err(self.cur_span(), "unterminated `.{...}` projection"));
             }
-            if fields.len() >= MAX_CONTAINER_ITEMS {
+            if fields.as_slice().len() >= MAX_CONTAINER_ITEMS {
                 return Err(self.err_budget(self.cur_span(), "projection field limit exceeded"));
             }
             let Some(ktok) = self.peek() else {
@@ -1993,7 +1993,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
             } else {
                 None
             };
-            fields.push((key, expr));
+            fields.inner_mut().push((key, expr));
             self.skip_newlines();
             if matches!(self.peek(), Some(Token { kind: TokKind::Comma, .. })) {
                 self.pos += 1;
@@ -2093,7 +2093,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
         // Preserve the source spelling of numeric components, e.g. `./001/data.json`.
         let path_str = Rc::from_str_in(file_span.slice(self.src), alloc);
         let mut args = Scoped::new(Vec::new(), alloc);
-        args.push(CallArg::Positional(Expr {
+        args.inner_mut().push(CallArg::Positional(Expr {
             kind: ExprKind::String(path_str),
             span: file_span,
         }));
@@ -2214,7 +2214,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
                     if let Some(step) = self.try_parse_path_step(span, optional) {
                         let full_span = span.merge(step.span);
                         let mut steps = Scoped::new(Vec::new(), alloc);
-                        steps.push(step);
+                        steps.inner_mut().push(step);
                         return Ok(Expr {
                             kind: ExprKind::CellPath {
                                 base: Scoped::new(Box::new(base), alloc),
@@ -2242,7 +2242,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
                         break;
                     }
                     let optional = matches!(t.kind, TokKind::QuestionDot);
-                    if steps.len() >= MAX_PATH_STEPS {
+                    if steps.as_slice().len() >= MAX_PATH_STEPS {
                         return Err(self.err_budget(t.span, "cell path exceeds maximum step count"));
                     }
                     let dspan = t.span;
@@ -2254,9 +2254,9 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
                         ));
                     };
                     end = step.span;
-                    steps.push(step);
+                    steps.inner_mut().push(step);
                 }
-                if steps.is_empty() {
+                if steps.as_slice().is_empty() {
                     return Err(self.err(span, "expected variable name or `.field` after `$`"));
                 }
                 Ok(Expr {
@@ -2283,7 +2283,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
                     let name = name.share();
                     self.pos += 1;
                     let mut steps = Scoped::new(Vec::new(), alloc);
-                    steps.push(PathStep {
+                    steps.inner_mut().push(PathStep {
                         key: PathKey::Field(name),
                         optional: false,
                         span,
@@ -2324,17 +2324,17 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
         match &tok.kind {
             TokKind::Str(s) => Ok(Expr { kind: ExprKind::String(s.share()), span }),
             TokKind::Interp(raw_parts) => {
-                if raw_parts.len() > MAX_CONTAINER_ITEMS {
+                if raw_parts.as_slice().len() > MAX_CONTAINER_ITEMS {
                     return Err(self.err_budget(span, "string interpolation part limit exceeded"));
                 }
-                let mut parts = Scoped::new(Vec::with_capacity(raw_parts.len()), alloc);
+                let mut parts = Scoped::new(Vec::with_capacity(raw_parts.as_slice().len()), alloc);
                 for part in raw_parts.as_slice() {
                     match part {
                         LexInterpPart::Literal(s, _) => {
-                            parts.push(InterpPart::Literal(s.share()));
+                            parts.inner_mut().push(InterpPart::Literal(s.share()));
                         }
                         LexInterpPart::Tokens(inner, ispan) => {
-                            if inner.is_empty() {
+                            if inner.as_slice().is_empty() {
                                 return Err(self.err(
                                     *ispan,
                                     "empty interpolation `()` in double-quoted string; escape with `\\(`",
@@ -2354,7 +2354,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
                                 }
                                 Ok(e)
                             })?;
-                            parts.push(InterpPart::Expr(expr));
+                            parts.inner_mut().push(InterpPart::Expr(expr));
                         }
                     }
                 }
@@ -2398,16 +2398,16 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
                     let pstart = first.span;
                     let mut pend = pstart;
                     let mut stages = Scoped::new(Vec::new(), alloc);
-                    stages.push(first);
+                    stages.inner_mut().push(first);
                     while matches!(p.peek(), Some(Token { kind: TokKind::Pipe, .. })) {
                         p.pos += 1;
                         p.skip_newlines();
-                        if stages.len() >= MAX_PIPELINE_STAGES {
+                        if stages.as_slice().len() >= MAX_PIPELINE_STAGES {
                             return Err(p.err_budget(p.cur_span(), "pipeline stage limit exceeded"));
                         }
                         let st = p.parse_stage()?;
                         pend = st.span;
-                        stages.push(st);
+                        stages.inner_mut().push(st);
                         p.skip_newlines();
                     }
                     first = Expr {
@@ -2462,11 +2462,11 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
                     if p.is_eof() {
                         return Err(p.err(open, "unterminated `[...]` list literal"));
                     }
-                    if items.len() >= MAX_CONTAINER_ITEMS {
+                    if items.as_slice().len() >= MAX_CONTAINER_ITEMS {
                         return Err(p.err_budget(p.cur_span(), "list literal item limit exceeded"));
                     }
                     let item = p.parse_expr()?;
-                    items.push(item);
+                    items.inner_mut().push(item);
                     p.skip_newlines();
                     if matches!(p.peek(), Some(Token { kind: TokKind::Comma, .. })) {
                         p.pos += 1;
@@ -2502,10 +2502,10 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
                 self.pos = saved;
                 return Ok(None);
             };
-            if headers.len() >= MAX_CONTAINER_ITEMS {
+            if headers.as_slice().len() >= MAX_CONTAINER_ITEMS {
                 return Err(self.err_budget(tok.span, "table header column limit exceeded"));
             }
-            headers.push(col);
+            headers.inner_mut().push(col);
             self.pos += 1;
             self.skip_newlines();
             if matches!(self.peek(), Some(Token { kind: TokKind::Comma, .. })) {
@@ -2538,7 +2538,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
                 if p.is_eof() {
                     return Err(p.err(open, "unterminated `[[...]; ...]` table literal"));
                 }
-                if rows.len() >= MAX_CONTAINER_ITEMS {
+                if rows.as_slice().len() >= MAX_CONTAINER_ITEMS {
                     return Err(p.err_budget(p.cur_span(), "table row limit exceeded"));
                 }
                 if !matches!(p.peek(), Some(Token { kind: TokKind::LBracket, .. })) {
@@ -2555,16 +2555,16 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
                     if p.is_eof() {
                         return Err(p.err(row_open, "unterminated table row `[...]`"));
                     }
-                    if row.len() >= MAX_CONTAINER_ITEMS {
+                    if row.as_slice().len() >= MAX_CONTAINER_ITEMS {
                         return Err(p.err_budget(p.cur_span(), "table row cell limit exceeded"));
                     }
-                    row.push(p.parse_expr()?);
+                    row.inner_mut().push(p.parse_expr()?);
                     p.skip_newlines();
                     if matches!(p.peek(), Some(Token { kind: TokKind::Comma, .. })) {
                         p.pos += 1;
                     }
                 }
-                rows.push(row);
+                rows.inner_mut().push(row);
                 p.skip_newlines();
                 if matches!(p.peek(), Some(Token { kind: TokKind::Comma, .. })) {
                     p.pos += 1;
@@ -2607,7 +2607,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
                     if p.is_eof() {
                         return Err(p.err(open, "unterminated closure parameter list `|...|`"));
                     }
-                    if params.len() >= MAX_PARAMS {
+                    if params.as_slice().len() >= MAX_PARAMS {
                         return Err(p.err_budget(p.cur_span(), "closure parameter limit exceeded"));
                     }
                     let pname = p.parse_binding_name("expected closure parameter name")?;
@@ -2616,7 +2616,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
                         p.pos += 1;
                         p.parse_type_ann()?;
                     }
-                    params.push(pname);
+                    params.inner_mut().push(pname);
                     if matches!(p.peek(), Some(Token { kind: TokKind::Comma, .. })) {
                         p.pos += 1;
                     }
@@ -2653,7 +2653,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
                         if p.is_eof() {
                             return Err(p.err(open, "unterminated `{...}` record literal"));
                         }
-                        if entries.len() >= MAX_CONTAINER_ITEMS {
+                        if entries.as_slice().len() >= MAX_CONTAINER_ITEMS {
                             return Err(
                                 p.err_budget(p.cur_span(), "record literal field limit exceeded")
                             );
@@ -2671,7 +2671,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
                         p.pos += 1;
                         p.skip_newlines();
                         let val = p.parse_expr()?;
-                        entries.push((key, val));
+                        entries.inner_mut().push((key, val));
                         p.skip_newlines();
                         if matches!(p.peek(), Some(Token { kind: TokKind::Comma, .. })) {
                             p.pos += 1;
@@ -2755,7 +2755,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
                 if p.is_eof() {
                     return Err(p.err(open, "unterminated `match { ... }` expression"));
                 }
-                if arms.len() >= MAX_MATCH_ARMS {
+                if arms.as_slice().len() >= MAX_MATCH_ARMS {
                     return Err(p.err_budget(p.cur_span(), "match arm limit exceeded"));
                 }
                 let arm_start = p.cur_span();
@@ -2776,7 +2776,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
                     |p| p.parse_pipeline(),
                 )?;
                 let arm_span = arm_start.merge(body.span);
-                arms.push(MatchArm { pattern, guard, body, span: arm_span });
+                arms.inner_mut().push(MatchArm { pattern, guard, body, span: arm_span });
 
                 p.skip_newlines();
                 if matches!(p.peek(), Some(Token { kind: TokKind::Comma, .. })) {
@@ -2801,13 +2801,13 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
             return Ok(first);
         }
         let mut pats = Scoped::new(Vec::new(), alloc);
-        pats.push(first);
+        pats.inner_mut().push(first);
         while matches!(self.peek(), Some(Token { kind: TokKind::Pipe, .. })) {
             self.pos += 1;
-            if pats.len() >= MAX_MATCH_ARMS {
+            if pats.as_slice().len() >= MAX_MATCH_ARMS {
                 return Err(self.err_budget(self.cur_span(), "or-pattern branch limit exceeded"));
             }
-            pats.push(self.parse_pattern_atom()?);
+            pats.inner_mut().push(self.parse_pattern_atom()?);
         }
         Ok(Pattern::Or(pats))
     }
@@ -3089,7 +3089,7 @@ using alloc: Alloc<'a>
     Ok(match &expr.kind {
         ExprKind::BarePath(_) | ExprKind::DotSubject => true,
         ExprKind::Unary { op: UnaryOp::Not, .. } => true,
-        ExprKind::Unary { op: UnaryOp::Neg, expr: inner } => is_filter_expr(inner, next)?,
+        ExprKind::Unary { op: UnaryOp::Neg, expr: inner } => is_filter_expr(inner.inner(), next)?,
         ExprKind::Binary { op, left, right } => {
             matches!(
                 op,
@@ -3108,14 +3108,14 @@ using alloc: Alloc<'a>
                     | BinaryOp::And
                     | BinaryOp::Or
                     | BinaryOp::Xor
-            ) || is_filter_expr(left, next)?
-                || is_filter_expr(right, next)?
+            ) || is_filter_expr(left.inner(), next)?
+                || is_filter_expr(right.inner(), next)?
         }
         ExprKind::CellPath { base, .. }
         | ExprKind::Flatten { base }
         | ExprKind::IndexSlice { base, .. }
         | ExprKind::Filter { base, .. }
-        | ExprKind::Project { base, .. } => is_filter_expr(base, next)?,
+        | ExprKind::Project { base, .. } => is_filter_expr(base.inner(), next)?,
         ExprKind::Nothing | ExprKind::Bool(_) | ExprKind::Int(_) | ExprKind::Float(_)
         | ExprKind::String(_) | ExprKind::Size(_) | ExprKind::Duration(_)
         | ExprKind::Interpolated(_) | ExprKind::List(_) | ExprKind::Record(_)

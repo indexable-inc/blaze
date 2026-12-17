@@ -305,7 +305,7 @@ pub(crate) fn tokenize_with_limit<'a>(
     with alloc = alloc {
         let mut out = lex.lex_until(false)?;
         let end = Span::from_usize(src.len(), src.len());
-        out.push(Token { kind: TokKind::Eof, span: end });
+        out.inner_mut().push(Token { kind: TokKind::Eof, span: end });
         Ok(out)
     }
 }
@@ -426,7 +426,7 @@ impl<'s> Lexer<'s> {
                 } else {
                     self.pos += 1;
                 }
-                tokens.push(Token {
+                tokens.inner_mut().push(Token {
                     kind: TokKind::Newline,
                     span: Span::from_usize(start, self.pos),
                 });
@@ -450,14 +450,14 @@ impl<'s> Lexer<'s> {
                         ErrorKind::Lex, Span::from_usize(at, at + 1),
                         "mismatched closing delimiter in Rust cell", alloc,
                     )),
-                    RustBlockScan::DepthExceeded(at) => return Err(ShellError::new(
-                        ErrorKind::Budget, Span::from_usize(start, at),
+                    RustBlockScan::DepthExceeded(span) => return Err(ShellError::new(
+                        ErrorKind::Budget, span,
                         "maximum nesting depth exceeded inside `:rs` cell", alloc,
                     )),
                 };
                 let code_slice = self.text(code_start, self.pos, alloc)?.trim();
                 let code = Scoped::new(String::from_str(code_slice), alloc);
-                tokens.push(Token {
+                tokens.inner_mut().push(Token {
                     kind: TokKind::RustCell(code),
                     span: Span::from_usize(start, self.pos),
                 });
@@ -472,7 +472,7 @@ impl<'s> Lexer<'s> {
                 paren_depth = paren_depth.saturating_sub(1);
             }
             self.at_stmt_start = matches!(tok.kind, TokKind::Semi | TokKind::LBrace);
-            tokens.push(tok);
+            tokens.inner_mut().push(tok);
         }
 
         Ok(tokens)
@@ -731,8 +731,8 @@ impl<'s> Lexer<'s> {
                         span: Span::from_usize(start, self.pos),
                     });
                 }
-                if !buf.is_empty() {
-                    parts.push(LexInterpPart::Literal(
+                if !buf.as_str().is_empty() {
+                    parts.inner_mut().push(LexInterpPart::Literal(
                         Rc::from_str_in(buf.as_str(), alloc),
                         Span::from_usize(lit_start, lit_end),
                     ));
@@ -756,15 +756,15 @@ impl<'s> Lexer<'s> {
                 };
                 self.pos += 1;
                 match next {
-                    b'"' => buf.push('"'),
-                    b'\\' => buf.push('\\'),
-                    b'n' => buf.push('\n'),
-                    b't' => buf.push('\t'),
-                    b'r' => buf.push('\r'),
-                    b'(' => buf.push('('),
-                    b'\'' => buf.push('\''),
-                    b'0' => buf.push('\0'),
-                    b'/' => buf.push('/'),
+                    b'"' => buf.inner_mut().push('"'),
+                    b'\\' => buf.inner_mut().push('\\'),
+                    b'n' => buf.inner_mut().push('\n'),
+                    b't' => buf.inner_mut().push('\t'),
+                    b'r' => buf.inner_mut().push('\r'),
+                    b'(' => buf.inner_mut().push('('),
+                    b'\'' => buf.inner_mut().push('\''),
+                    b'0' => buf.inner_mut().push('\0'),
+                    b'/' => buf.inner_mut().push('/'),
                     _ => {
                         while !self.src.is_char_boundary(self.pos) {
                             self.pos += 1;
@@ -783,12 +783,12 @@ impl<'s> Lexer<'s> {
 
             if b == b'(' {
                 has_interp = true;
-                if !buf.is_empty() {
-                    parts.push(LexInterpPart::Literal(
+                if !buf.as_str().is_empty() {
+                    parts.inner_mut().push(LexInterpPart::Literal(
                         Rc::from_str_in(buf.as_str(), alloc),
                         Span::from_usize(lit_start, self.pos),
                     ));
-                    buf.clear();
+                    buf.inner_mut().clear();
                 }
                 let interp_start = self.pos;
                 self.pos += 1; // consume `(`
@@ -809,7 +809,7 @@ impl<'s> Lexer<'s> {
                     .with_help("escape a literal parenthesis as `\\(`", alloc));
                 }
                 self.pos += 1; // consume `)`
-                parts.push(LexInterpPart::Tokens(
+                parts.inner_mut().push(LexInterpPart::Tokens(
                     inner_tokens,
                     Span::from_usize(interp_start, self.pos),
                 ));
@@ -819,7 +819,7 @@ impl<'s> Lexer<'s> {
 
             // Copy one full UTF-8 character.
             let ch = self.text(self.pos, self.src.len(), alloc)?.chars().next().unwrap_or('\0');
-            buf.push(ch);
+            buf.inner_mut().push(ch);
             self.pos += ch.len_utf8();
         }
 
@@ -1041,10 +1041,10 @@ impl<'s> Lexer<'s> {
                                 "mismatched closing delimiter in Rust cell", alloc,
                             ));
                         }
-                        RustBlockScan::DepthExceeded(at) => {
+                        RustBlockScan::DepthExceeded(span) => {
                             return Err(ShellError::new(
                                 ErrorKind::Budget,
-                                Span::from_usize(start, at),
+                                span,
                                 "maximum nesting depth exceeded inside `rust { ... }` block",
                                 alloc,
                             ));
@@ -1116,7 +1116,7 @@ enum RustBlockScan {
     },
     Unclosed,
     Mismatch(usize),
-    DepthExceeded(usize),
+    DepthExceeded(Span),
 }
 
 const MAX_RUST_BRACE_DEPTH: usize = 256;
@@ -1173,7 +1173,7 @@ fn scan_rust_cell(src: &str, start: RustStart) -> RustBlockScan {
             while i < bytes.len() && cdepth > 0 {
                 if bytes.get(i) == Some(&b'/') && bytes.get(i + 1) == Some(&b'*') {
                     if cdepth >= MAX_RUST_BRACE_DEPTH {
-                        return RustBlockScan::DepthExceeded(i);
+                        return RustBlockScan::DepthExceeded(Span::from_usize(i, i + 2));
                     }
                     cdepth += 1;
                     i += 2;
@@ -1309,7 +1309,7 @@ fn scan_rust_cell(src: &str, start: RustStart) -> RustBlockScan {
 
         if matches!(b, b'{' | b'(' | b'[') {
             let Some(slot) = expected.get_mut(depth) else {
-                return RustBlockScan::DepthExceeded(i);
+                return RustBlockScan::DepthExceeded(Span::from_usize(i, i + 1));
             };
             *slot = match b {
                 b'(' => b')',
@@ -1645,6 +1645,30 @@ fn is_incomplete_inner(src: &str, start: usize, depth: usize) -> IncompleteScan 
     if incomplete { IncompleteScan::NeedMore } else { IncompleteScan::Complete(i) }
 }
 
+impl RustBlockScan {
+    // Both cell syntaxes retain the valid prefix and mark the offending delimiter.
+    fn highlight(self, start: usize, limit: usize, out: &mut Vec<HighlightSpan>) -> usize
+    using alloc: Alloc<'_>
+    {
+        let (span, next, kind) = match self {
+            Self::Closed { body_end, close_end, .. } => {
+                (Span::from_usize(body_end, close_end), close_end, HighlightKind::Punct)
+            }
+            Self::Mismatch(at) => (Span::from_usize(at, at + 1), at + 1, HighlightKind::Error),
+            Self::DepthExceeded(span) => (span, limit, HighlightKind::Error),
+            Self::Unclosed => (Span::from_usize(limit, limit), limit, HighlightKind::RustCode),
+        };
+        let body = Span::new(u32::try_from(start).unwrap_or(u32::MAX), span.start);
+        if !body.is_empty() {
+            out.push(HighlightSpan { kind: HighlightKind::RustCode, span: body });
+        }
+        if !span.is_empty() {
+            out.push(HighlightSpan { kind, span });
+        }
+        next
+    }
+}
+
 /// Infallible live syntax highlighter for the GUI shell editor.
 ///
 /// Never fails even on partial or malformed input; malformed runs emit [`HighlightKind::Error`].
@@ -1662,18 +1686,16 @@ pub fn highlight<'a>(src: &str, alloc: Alloc<'a>) -> Scoped<'a, Vec<HighlightSpa
             end += 1;
         }
         with alloc = alloc {
-            out.push(HighlightSpan {
+            out.inner_mut().push(HighlightSpan {
                 kind: HighlightKind::Error,
                 span: Span::from_usize(start, end),
             });
         }
         return out;
     }
-    with alloc = alloc { highlight_range(src, 0, 0, &mut out); }
+    with alloc = alloc { highlight_range(src, 0, 0, out.inner_mut()); }
     // The last segment can emit multiple spans in one iteration.
-    while out.len() > MAX_TOKENS {
-        let _ = out.pop();
-    }
+    out.inner_mut().truncate(MAX_TOKENS);
     out
 }
 
@@ -1736,18 +1758,7 @@ fn highlight_range(
             while matches!(bytes.get(i), Some(b' ' | b'\t')) {
                 i += 1;
             }
-            let code_start = i;
-            i = match scan_rust_cell(src, RustStart::Line(code_start)) {
-                RustBlockScan::Closed { close_end, .. } => close_end,
-                RustBlockScan::Mismatch(at) => at + 1,
-                RustBlockScan::Unclosed | RustBlockScan::DepthExceeded(_) => limit,
-            };
-            if code_start < i {
-                out.push(HighlightSpan {
-                    kind: HighlightKind::RustCode,
-                    span: Span::from_usize(code_start, i),
-                });
-            }
+            i = scan_rust_cell(src, RustStart::Line(i)).highlight(i, limit, out);
             expect_cmd = false;
             at_stmt_start = false;
             in_cmd_args = false;
@@ -2010,37 +2021,7 @@ fn highlight_range(
                             kind: HighlightKind::Punct,
                             span: Span::from_usize(probe, probe + 1),
                         });
-                        match scan_rust_cell(src, RustStart::Brace(probe)) {
-                            RustBlockScan::Closed { body_start, body_end, close_end } => {
-                                if body_start < body_end {
-                                    out.push(HighlightSpan {
-                                        kind: HighlightKind::RustCode,
-                                        span: Span::from_usize(body_start, body_end),
-                                    });
-                                }
-                                out.push(HighlightSpan {
-                                    kind: HighlightKind::Punct,
-                                    span: Span::from_usize(body_end, close_end),
-                                });
-                                i = close_end;
-                            }
-                            RustBlockScan::Mismatch(at) => {
-                                out.push(HighlightSpan {
-                                    kind: HighlightKind::Error,
-                                    span: Span::from_usize(at, at + 1),
-                                });
-                                i = at + 1;
-                            }
-                            RustBlockScan::Unclosed | RustBlockScan::DepthExceeded(_) => {
-                                if probe + 1 < limit {
-                                    out.push(HighlightSpan {
-                                        kind: HighlightKind::RustCode,
-                                        span: Span::from_usize(probe + 1, limit),
-                                    });
-                                }
-                                i = limit;
-                            }
-                        }
+                        i = scan_rust_cell(src, RustStart::Brace(probe)).highlight(probe + 1, limit, out);
                     }
                 }
                 expect_cmd = matches!(kw, Keyword::Else | Keyword::Return);
