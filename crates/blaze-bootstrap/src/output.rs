@@ -59,7 +59,6 @@ pub fn write_executable(path: &Path, bytes: &[u8]) -> io::Result<()> {
     fs::write(path, bytes)?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt as _;
         let mut perms = fs::metadata(path)?.permissions();
         perms.set_mode(0o755);
         fs::set_permissions(path, perms)?;

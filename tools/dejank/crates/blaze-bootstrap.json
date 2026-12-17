@@ -1,8 +1,8 @@
 {
   "crate": "blaze-bootstrap",
   "status": "clean",
-  "wave": 2,
-  "last_pr": 3977,
+  "wave": 3,
+  "last_pr": 4011,
   "fixed": [
     {
       "pr": 3871,
@@ -53,17 +53,35 @@
         "crates/blaze-bootstrap/src/main.rs",
         "crates/blaze-bootstrap/src/scope.rs"
       ]
+    },
+    {
+      "pr": 4011,
+      "lane": "H144",
+      "severity": "P0",
+      "summary": "Wire ConstRecord::init_masks (#3939) and complete Miri-grade unsafe/JIT slab and Stage-0 mblaze audit",
+      "mechanism": "Validated ConstRecord::init_masks in decode_scalar_u128, decode_scalar_u64, decode_scalar_bool (migrated from &DataRecord to &ConstRecord), and new decode_static_addend while clearing stale scalar_bits on replacement; hardened Linux memfd_create dual-mapped JIT slab arithmetic, FD/mmap cleanup, page validation, offset-based mprotect rounding, atomic slot bounds, unwind-safe Slab/Tls drop order, and RAII mb_std_jit_lock unlocking; added transactional JitSession::batch rollback with pending_statics retention and ARMv8 CMODX-legal NOP->B macOS stub hot-patching; checked FnCodeCache allocator identity on hits and tightened all unsafe/workers SAFETY proofs; removed finite-enum wildcard arms and Stage-0 unsupported imports.",
+      "files": [
+        "crates/blaze-bootstrap/src/codegen.rs",
+        "crates/blaze-bootstrap/src/consteval.rs",
+        "crates/blaze-bootstrap/src/front.rs",
+        "crates/blaze-bootstrap/src/jit.rs",
+        "crates/blaze-bootstrap/src/lower.rs",
+        "crates/blaze-bootstrap/src/main.rs",
+        "crates/blaze-bootstrap/src/output.rs",
+        "crates/blaze-bootstrap/src/workers.rs"
+      ]
     }
   ],
   "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Clean after Wave-2 H33 (#3903) and H70 (#3977). Stage-0 mblaze compatibility preserved across all edits."
+    "notes": "Clean after Wave-2 H33 (#3903), H70 (#3977), and Wave-3 Miri-grade unsafe/JIT & Stage-0 audit H144 (#4011). lib.rs forbids unsafe_code; main.rs denies unsafe_code except audited jit.rs and workers.rs."
   },
   "conclusions": [
     "Bootstrap graph preserves full PackageEdition and version-aware LockSource::Path (#3871).",
     "Wave-2 audit closed 8 P0 and 18 P1 bugs in H33 (#3903) plus all 7 remaining caller-aware scope and bootstrap P1s in H70 (#3977).",
-    "With H55 (#3928) and H70 (#3977) both merged, blaze-scope::traits_exported(target) has ZERO external callers left in the workspace and can now be deleted."
+    "With H55 (#3928) and H70 (#3977) both merged, blaze-scope::traits_exported(target) has ZERO external callers left in the workspace and can now be deleted.",
+    "Wave-3 H144 (#4011) wired ConstRecord::init_masks across scalar/bool/static-addend decoding (#3939) and completed a full Miri-grade unsafe and Stage-0 mblaze audit across all 22 source files, including Linux memfd_create dual-mapped JIT slab safety, transactional batch rollback, macOS AArch64 CMODX NOP->B stub patching, and workers.rs Send/Sync proofs."
   ]
 }

@@ -2609,7 +2609,7 @@ pub(crate) fn path_prefix(segments: &[&str]) -> usize {
     match segments.first().copied() {
         Some("{{root}}" | "crate" | "$crate" | "self") => 1,
         Some("super") => segments.iter().take_while(|&&seg| seg == "super").count(),
-        _ => 0,
+        Some(_) | None => 0,
     }
 }
 

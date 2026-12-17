@@ -5568,17 +5568,18 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                             format_args!("typeck error in `{display_name}`: {err:?}"), self.alloc,
                         );
                         use blaze_typeck::{Cause, CheckError, Malformed, Recorded};
-                        let site = match &err {
-                            CheckError::UnknownInCleanBody { at: Recorded::ExprTy(expr) } =>
-                                tc_body.expr_ranges.get(expr.0 as usize),
-                            CheckError::Malformed(Malformed::ArrayLength { cause, .. }) => match cause {
+                        let site = if let CheckError::UnknownInCleanBody { at: Recorded::ExprTy(expr) } = &err {
+                            tc_body.expr_ranges.get(expr.0 as usize)
+                        } else if let CheckError::Malformed(Malformed::ArrayLength { cause, .. }) = &err {
+                            match cause {
                                 Cause::Expr(expr) | Cause::Clause { expr, .. } =>
                                     tc_body.expr_ranges.get(expr.0 as usize),
                                 Cause::Pat(pat) => tc_body.pat_ranges.get(pat.0 as usize),
                                 Cause::Written(range) => Some(range),
                                 Cause::Body => None,
-                            },
-                            _ => None,
+                            }
+                        } else {
+                            None
                         };
                         match source_anchor(self.names, &self.locations, &self.items, owner) {
                             Ok((file, offset, _)) => write!(&mut message, " in {} at byte {offset}", file.shown),
@@ -6457,7 +6458,7 @@ impl World for BootstrapWorld<'_, '_> {
             return Ok(ConstHolds::Error);
         };
         let record = self.const_store.records.get(&key).ok_or(Missing)?;
-        match decode_scalar_bool(&record.data) {
+        match decode_scalar_bool(record) {
             Some(true) => Ok(ConstHolds::True),
             Some(false) => Ok(ConstHolds::False),
             None => Ok(ConstHolds::Error),
@@ -9954,9 +9955,11 @@ fn walk<'a>(
             let mut outside = Buffer::new_in(alloc);
             for reloc in data_alloc.relocs.iter() {
                 let at = reloc.offset as usize;
-                let mut word = [0u8; 8];
-                word.copy_from_slice(&bytes[at..at + 8]);
-                let addend = i64::from_le_bytes(word);
+                let addend = crate::consteval::decode_static_addend(rec, alloc_idx, at)
+                    .ok_or_else(|| BootstrapError::Build(fmt_msg(
+                        format_args!("invalid or uninitialized pointer in static {st_item:?} allocation {alloc_idx} at {at}"),
+                        alloc,
+                    )))?;
                 let target = match reloc.target {
                     DataTarget::Local(idx) if idx as usize == alloc_idx => None,
                     DataTarget::Local(idx) => Some(Target {
