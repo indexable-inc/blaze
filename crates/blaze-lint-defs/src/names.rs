@@ -217,6 +217,7 @@ pub(super) const BLAZE_GROUPS: &[(&str, &[&str])] = &[
             "blaze::forbid_unsafe_by_default",
             "blaze::no_macros_in_blaze_edition",
             "blaze::unused_non_unit_return",
+            "blaze::legacy_vec_in_blaze_edition",
             "blaze::redundant_auto_derive",
         ],
     ),

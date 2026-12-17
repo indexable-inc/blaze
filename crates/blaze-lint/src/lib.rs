@@ -43,7 +43,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 #![allow(internal_features, reason = "read repr integer tags with the safe discriminant_value intrinsic")]
-#![feature(const_convert, const_trait_impl, core_intrinsics)]
+#![feature(core_intrinsics)]
 #![feature(allocator_api, variant_count, register_tool, custom_inner_attributes)]
 // `#![blaze::spelling_table = ".."]` on rules/path_by_spelling.rs: the module rules' file marks.
 #![register_tool(blaze)]
@@ -148,12 +148,20 @@ pub struct Run {
     pub to: u32,
 }
 
+// Zero-extend little-endian fields in const contexts without const trait conversions.
+#[inline]
+const fn zero_extend<const N: usize, const M: usize>(bytes: [u8; N]) -> [u8; M] {
+    const { assert!(N <= M) };
+    let mut out = [0; M];
+    out.split_at_mut(N).0.copy_from_slice(&bytes);
+    out
+}
+
 // Source offsets fit every supported target's pointer width. Keep the
 // reverse operation explicit for the low word of a wire-format length.
 #[inline]
 const fn index(offset: u32) -> usize {
-    let [a, b, c, d] = offset.to_le_bytes();
-    usize::from(u16::from_le_bytes([a, b])) | (usize::from(u16::from_le_bytes([c, d])) << 16)
+    usize::from_le_bytes(zero_extend(offset.to_le_bytes()))
 }
 
 #[inline]
@@ -643,7 +651,7 @@ pub enum Rule {
     UncheckedIndexInProd = 132,
     /// An unsafe block or declaration without an explicit opt-in in a Blaze edition.
     ForbidUnsafeByDefault = 133,
-    /// Declarative or procedural macro definition in a safe Blaze edition.
+    /// Declarative or procedural macro definition in a Blaze edition that denies macros.
     NoMacrosInBlazeEdition = 134,
     /// Discarded wildcard or unused underscore binding in a production error conversion.
     LossyMapErr = 135,
@@ -651,6 +659,8 @@ pub enum Rule {
     IgnoredFallibleResult = 136,
     /// A standalone, syntactically non-unit value in Blaze production code.
     UnusedNonUnitReturn = 137,
+    /// A legacy blaze-own container referenced outside its defining crate in a Blaze edition.
+    LegacyVecInBlazeEdition = 138,
 }
 
 impl Rule {
@@ -807,7 +817,7 @@ impl Rule {
 
     /// The one-based rule id widened for indexing masks and tables.
     const fn index(self) -> usize {
-        usize::from(self.id())
+        usize::from_le_bytes(zero_extend(self.id().to_le_bytes()))
     }
 
     pub const fn name(self) -> &'static str {
@@ -906,7 +916,8 @@ impl Rule {
             | Rule::UncheckedSymbolUnderscoreStrip | Rule::TransmuteLifetimeExtend | Rule::UncheckedNanPartialCmpSort
             | Rule::UnboundedWithCapacity | Rule::Stage0UnsupportedStd | Rule::UnorderedMapIterInCodegen
             | Rule::UnwrapExpectInProd | Rule::UncheckedIndexInProd | Rule::ForbidUnsafeByDefault
-            | Rule::ProcMacroFnLike | Rule::NoMacrosInBlazeEdition | Rule::IgnoredFallibleResult | Rule::UnusedNonUnitReturn => {
+            | Rule::ProcMacroFnLike | Rule::NoMacrosInBlazeEdition | Rule::IgnoredFallibleResult
+            | Rule::UnusedNonUnitReturn | Rule::LegacyVecInBlazeEdition => {
                 let Some(module) = rules::module(self) else { panic!("module rule missing from MODULES") };
                 (module.name, Some(module.lint), module.version, module.exempt)
             }
@@ -1295,6 +1306,7 @@ pub enum Template {
     LossyMapErr = 1135,
     IgnoredFallibleResult = 1136,
     UnusedNonUnitReturn = 1137,
+    LegacyVecInBlazeEdition = 1138,
 }
 
 impl Template {
@@ -1440,7 +1452,8 @@ impl Template {
             | Template::UncheckedSymbolUnderscoreStrip | Template::TransmuteLifetimeExtend | Template::UncheckedNanPartialCmpSort
             | Template::UnboundedWithCapacity | Template::Stage0UnsupportedStd | Template::UnorderedMapIterInCodegen
             | Template::UnwrapExpectInProd | Template::UncheckedIndexInProd | Template::ForbidUnsafeByDefault
-            | Template::ProcMacroFnLike | Template::NoMacrosInBlazeEdition | Template::IgnoredFallibleResult | Template::UnusedNonUnitReturn => {
+            | Template::ProcMacroFnLike | Template::NoMacrosInBlazeEdition | Template::IgnoredFallibleResult
+            | Template::UnusedNonUnitReturn | Template::LegacyVecInBlazeEdition => {
                 let Some(module) = rules::by_template(self) else { panic!("template missing from MODULES") };
                 (module.rule, module.name)
             }
@@ -1935,69 +1948,76 @@ impl Scope {
     /// scopes with one key are equal. Bytes `0..16` hold the packed flags/context/marks (`u128`
     /// little-endian); bytes `16..32` hold `battery_bound` (`u128` little-endian).
     pub const fn key(&self) -> ScopeKey {
+        const fn byte(value: u8) -> u128 {
+            u128::from_le_bytes(zero_extend([value]))
+        }
+        const fn flag(value: bool) -> u128 {
+            if value { 1 } else { 0 }
+        }
+
         let c = &self.context;
         let clone_above = if c.clone_above.dist == 0 {
-            0u64
+            0u128
         } else {
-            let d = u64::from(if c.clone_above.dist > 8 { 8 } else { c.clone_above.dist });
-            let m = u64::from(core::intrinsics::discriminant_value(&c.clone_above.mark));
+            let d = byte(if c.clone_above.dist > 8 { 8 } else { c.clone_above.dist });
+            let m = byte(core::intrinsics::discriminant_value(&c.clone_above.mark));
             let m = if m > 4 { 4 } else { m };
             1 + (d - 1) * 5 + m
         };
         let clone_after = match c.clone_after {
-            None => 0u64,
+            None => 0u128,
             Some(mark) => {
-                let m = u64::from(core::intrinsics::discriminant_value(&mark));
+                let m = byte(core::intrinsics::discriminant_value(&mark));
                 1 + if m > 4 { 4 } else { m }
             }
         };
         // 41 * 6 = 246 < 256 (fits in 8 bits: bits 9..17).
         let clone_bits = clone_above * 6 + clone_after;
         let safety_above = if c.safety_above.dist == 0 {
-            0u64
+            0u128
         } else {
-            let d = u64::from(if c.safety_above.dist > 8 { 8 } else { c.safety_above.dist });
-            let hit = u64::from(matches!(c.safety_above.mark, Mark::Safety));
+            let d = byte(if c.safety_above.dist > 8 { 8 } else { c.safety_above.dist });
+            let hit = flag(matches!(c.safety_above.mark, Mark::Safety));
             1 + (d - 1) * 2 + hit
         };
         // 17 * 2 = 34 < 64 (fits in 6 bits: bits 17..23).
-        let safety_bits = safety_above * 2 + u64::from(c.safety_after);
+        let safety_bits = safety_above * 2 + flag(c.safety_after);
         let seqcst_above = if c.seqcst_above.dist == 0 {
-            0u64
+            0u128
         } else {
-            let d = u64::from(if c.seqcst_above.dist > 8 { 8 } else { c.seqcst_above.dist });
-            let hit = u64::from(matches!(c.seqcst_above.mark, Mark::SeqCst));
+            let d = byte(if c.seqcst_above.dist > 8 { 8 } else { c.seqcst_above.dist });
+            let hit = flag(matches!(c.seqcst_above.mark, Mark::SeqCst));
             1 + (d - 1) * 2 + hit
         };
         // 17 * 2 = 34 < 64 (6 bits: low 4 in bits 23..27, high 2 in bits 62..64).
-        let seqcst_bits = seqcst_above * 2 + u64::from(c.seqcst_after);
-        let low = u64::from(self.test.0)
-            | u64::from(core::intrinsics::discriminant_value(&self.block)) << 2
-            | u64::from(self.assoc) << 5
-            | u64::from(self.in_module) << 6
-            | u64::from(self.bin_root) << 7
-            | u64::from(self.build_script) << 8
+        let seqcst_bits = seqcst_above * 2 + flag(c.seqcst_after);
+        let low = byte(self.test.0)
+            | byte(core::intrinsics::discriminant_value(&self.block)) << 2
+            | flag(self.assoc) << 5
+            | flag(self.in_module) << 6
+            | flag(self.bin_root) << 7
+            | flag(self.build_script) << 8
             | clone_bits << 9
             | safety_bits << 17
             | (seqcst_bits & 0xF) << 23
-            | u64::from(c.recursion_above) << 27
-            | u64::from(self.sans_io) << 35
-            | u64::from(self.own_heads.0 & 0x7F) << 36
-            | u64::from(self.constant_time) << 43
-            | u64::from(self.statics & 0x7FFF) << 44
-            | u64::from(self.in_hermetic) << 59
-            | u64::from(self.lock_reason) << 60
-            | u64::from(self.trust_unsafe) << 61
+            | byte(c.recursion_above) << 27
+            | flag(self.sans_io) << 35
+            | byte(self.own_heads.0 & 0x7F) << 36
+            | flag(self.constant_time) << 43
+            | u128::from_le_bytes(zero_extend((self.statics & 0x7FFF).to_le_bytes())) << 44
+            | flag(self.in_hermetic) << 59
+            | flag(self.lock_reason) << 60
+            | flag(self.trust_unsafe) << 61
             | (seqcst_bits >> 4) << 62;
-        let base = u128::from(low)
-            | u128::from(self.marks.0) << 64
-            | u128::from(self.query) << 80
-            | u128::from(self.in_fmt_impl) << 81
-            | u128::from(self.unsafe_proven) << 82
-            | u128::from(self.blaze_edition) << 83
-            | u128::from(self.cap_types) << 84
-            | u128::from(self.has_digest_context) << 100
-            | u128::from(self.impl_copy_params & 0x03FF_FFFF) << 101;
+        let base = low
+            | u128::from_le_bytes(zero_extend(self.marks.0.to_le_bytes())) << 64
+            | flag(self.query) << 80
+            | flag(self.in_fmt_impl) << 81
+            | flag(self.unsafe_proven) << 82
+            | flag(self.blaze_edition) << 83
+            | u128::from_le_bytes(zero_extend(self.cap_types.to_le_bytes())) << 84
+            | flag(self.has_digest_context) << 100
+            | u128::from_le_bytes(zero_extend((self.impl_copy_params & 0x03FF_FFFF).to_le_bytes())) << 101;
         let lo = base.to_le_bytes();
         let hi = self.battery_bound.to_le_bytes();
         let mut out = [0u8; ScopeKey::BYTES];
@@ -2085,7 +2105,7 @@ impl RuleMask {
     #[inline]
     const fn bit(id: u8) -> Self {
         let mut mask = Self::EMPTY;
-        mask.0[usize::from(id / 64)] = 1u64 << (id % 64);
+        mask.0[usize::from_le_bytes(zero_extend([id / 64]))] = 1u64 << (id % 64);
         mask
     }
 
@@ -2156,6 +2176,7 @@ impl RuleSet {
         Rule::ForbidUnsafeByDefault,
         Rule::NoMacrosInBlazeEdition,
         Rule::UnusedNonUnitReturn,
+        Rule::LegacyVecInBlazeEdition,
     ]).enabled;
     /// Defaults enabled even at the Rust step for safe Blaze packages.
     /// Error handling rules can also run in Rust packages at Edition and Strict.
@@ -2163,6 +2184,17 @@ impl RuleSet {
         .union(Rule::PreferExpectOverAllow.bit())
         .union(Rule::LossyMapErr.bit())
         .union(Rule::IgnoredFallibleResult.bit());
+
+    /// Rules and levels must agree even if the macro and general safety defaults diverge.
+    const EDITION_DEFAULTS: RuleMask = {
+        let macros = Rule::NoMacrosInBlazeEdition.bit();
+        let safety = if edition::BlazeEdition::LATEST.is_blaze_safe_by_default() {
+            Self::DEFAULT_DENY_MASK.without(macros)
+        } else {
+            RuleMask::EMPTY
+        };
+        if edition::BlazeEdition::LATEST.denies_macros() { safety.union(macros) } else { safety }
+    };
 
     /// Every rule that applies exclusively on Blaze editions (`.bl` / `blaze-2026.11` /
     /// `blaze-2027`, complete no-op on Rust 2015–2024): the mandatory unsuppressible gates in
@@ -2207,12 +2239,7 @@ impl RuleSet {
     /// The same set with its Blaze edition gates made consistent with the active edition.
     pub(crate) const fn with_edition(self, blaze_edition: bool) -> RuleSet {
         let enabled = if blaze_edition {
-            let gates = self.enabled.union(Self::BLAZE_EDITION_MASK);
-            if edition::BlazeEdition::LATEST.is_blaze_safe_by_default() {
-                gates.union(Self::DEFAULT_DENY_MASK)
-            } else {
-                gates
-            }
+            self.enabled.union(Self::BLAZE_EDITION_MASK).union(Self::EDITION_DEFAULTS)
         } else {
             self.enabled.without(Self::BLAZE_EDITION_ONLY_MASK)
         };
@@ -2226,7 +2253,7 @@ impl RuleSet {
 
     /// Only an active definition policy can take over from the legacy macro checks.
     pub(crate) const fn macro_policy(&self, blaze_edition: bool) -> bool {
-        blaze_edition && edition::BlazeEdition::LATEST.is_blaze_safe_by_default()
+        blaze_edition && edition::BlazeEdition::LATEST.denies_macros()
             && self.runs(Rule::NoMacrosInBlazeEdition)
     }
 
@@ -2264,7 +2291,7 @@ impl RuleSet {
     /// the wrong width (rule 21).
     pub fn id(&self) -> [u8; 32] {
         // Shared token and suppression semantics affect partial rule sets too.
-        let mut hasher = blaze_blake3::Hasher::new_derive_key("blaze-lint rule set 10");
+        let mut hasher = blaze_blake3::Hasher::new_derive_key("blaze-lint rule set 11");
         hasher.update(&low_u32(Rule::COUNT).to_le_bytes());
         for rule in Rule::ALL {
             if self.runs(rule) {
@@ -2360,7 +2387,7 @@ impl Step {
         Rule::ManualOptionResultCombinator,
     ];
     /// The rules of [`Step::Edition`].
-    pub const EDITION: [Rule; 66] = [
+    pub const EDITION: [Rule; 67] = [
         Rule::UnsafeComment,
         Rule::Untyped,
         Rule::Recursion,
@@ -2427,6 +2454,7 @@ impl Step {
         Rule::ForbidUnsafeByDefault,
         Rule::NoMacrosInBlazeEdition,
         Rule::UnusedNonUnitReturn,
+        Rule::LegacyVecInBlazeEdition,
     ];
 
     /// The step as configuration writes it (`rust`, `suggest`, `edition`, `strict`).
@@ -2509,7 +2537,8 @@ impl Step {
                 .with(Rule::ForbidUnsafeByDefault)
                 .with(Rule::NoMacrosInBlazeEdition)
                 .with(Rule::IgnoredFallibleResult)
-                .with(Rule::UnusedNonUnitReturn),
+                .with(Rule::UnusedNonUnitReturn)
+                .with(Rule::LegacyVecInBlazeEdition),
         }
     }
 
@@ -2552,6 +2581,7 @@ impl Step {
             .with(Rule::LossyMapErr, edition_error)
             .with(Rule::IgnoredFallibleResult, edition_error)
             .with(Rule::UnusedNonUnitReturn, edition_error)
+            .with(Rule::LegacyVecInBlazeEdition, edition_error)
             .with(Rule::CostContract, Level::Error)
             .with(Rule::CapabilityInSansIo, Level::Error)
             .with(Rule::LocalBorrowAcrossDo, Level::Error)

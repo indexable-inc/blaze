@@ -282,6 +282,10 @@ impl RootMarks {
     /// are equal. The rules they add ([`RootMarks::rules`]) and the levels they give
     /// ([`RootMarks::levels`]) are a function of it, so a key that has it covers them.
     pub const fn key(&self) -> MarksKey {
+        const fn flag(value: bool) -> u8 {
+            if value { 1 } else { 0 }
+        }
+
         let mut out = [0u8; MarksKey::BYTES];
         let levels = self.levels.key();
         let mut at = 0;
@@ -290,14 +294,14 @@ impl RootMarks {
             out[at] = levels[at];
             at += 1;
         }
-        out[LintLevels::KEY_BYTES] = u8::from(self.uniq)
-            | u8::from(self.no_std) << 1
-            | u8::from(self.sans_io) << 2
-            | u8::from(self.driver) << 3
-            | u8::from(self.trust_unsafe) << 4
-            | u8::from(self.declared_test) << 5
-            | u8::from(self.constant_time) << 6
-            | u8::from(self.blaze_edition) << 7;
+        out[LintLevels::KEY_BYTES] = flag(self.uniq)
+            | flag(self.no_std) << 1
+            | flag(self.sans_io) << 2
+            | flag(self.driver) << 3
+            | flag(self.trust_unsafe) << 4
+            | flag(self.declared_test) << 5
+            | flag(self.constant_time) << 6
+            | flag(self.blaze_edition) << 7;
         let file_marks = self.file_marks.0.to_le_bytes();
         out[LintLevels::KEY_BYTES + 1] = file_marks[0];
         out[LintLevels::KEY_BYTES + 2] = file_marks[1];
@@ -352,6 +356,11 @@ impl RootMarks {
         {
             rules.enabled = rules.enabled.without(Rule::NoMacrosInBlazeEdition.bit());
         }
+        // An inherited allow has no tokens in the child file. Leave overlapping
+        // sites to DuplicateContainer before the stream chooses a diagnostic.
+        if matches!(self.levels.of(Rule::LegacyVecInBlazeEdition), Some(LevelSet::Allow)) {
+            rules.enabled = rules.enabled.without(Rule::LegacyVecInBlazeEdition.bit());
+        }
         rules
     }
 
@@ -373,7 +382,7 @@ impl RootMarks {
                     Some(LevelSet::Warn) => levels[at] = Level::Advice,
                     Some(LevelSet::Allow) => levels[at] = Level::Off,
                     None if self.blaze_edition && (
-                        (RuleSet::DEFAULT_DENY_MASK.contains(rule) && BlazeEdition::LATEST.is_blaze_safe_by_default())
+                        RuleSet::EDITION_DEFAULTS.contains(rule)
                         || (matches!(rule, Rule::WildcardEnumMatch) && BlazeEdition::LATEST.denies_finite_enum_wildcards())
                     ) => levels[at] = Level::Error,
                     None => {}

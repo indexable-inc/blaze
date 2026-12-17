@@ -326,7 +326,7 @@ fn fingerprint_file_into(
             break;
         }
         let close = k;
-        let body_tokens = (close.saturating_sub(open + 1)) as u32;
+        let body_tokens = crate::low_u32(close.saturating_sub(open + 1));
         if body_tokens >= min_tokens {
             locals.clear();
             seed_params(&toks[params], text, &mut locals);
@@ -357,7 +357,7 @@ fn fingerprint_file_into(
                 }
                 if tok.ident() {
                     if let Some(id) = local_id(&toks, text, j, depth, &mut locals) {
-                        let id = id as u32;
+                        let id = crate::low_u32(id);
                         hasher.update(&[0]).update(&id.to_le_bytes());
                         norm_ids.push(mix64(0xCAFE_BABE ^ u64::from(id)));
                         continue;
@@ -517,7 +517,7 @@ fn find_duplicates_into(fingerprints: &[FnFingerprint], mut emit: impl FnMut(Dup
                     second_file: second.file_id,
                     second_range: second.range,
                     wasted_tokens: a.token_count,
-                    similarity_pct: ((shared * 100) / 8) as u8,
+                    similarity_pct: ((shared * 100) / a.minhash.len()).to_le_bytes()[0],
                 });
             }
         }
@@ -602,7 +602,7 @@ pub fn analyze_health(text: &str, limits: HealthLimits) -> Vec<HealthFinding> us
             if depth == 0 {
                 let fn_span = Span::new(t.start, name_tok.end);
                 let nesting = max_depth.saturating_sub(1);
-                let body_tokens = k.saturating_sub(body_open + 1) as u32;
+                let body_tokens = crate::low_u32(k.saturating_sub(body_open + 1));
                 if nesting >= limits.max_nesting {
                     out.push(HealthFinding {
                         kind: HealthKind::DeepNesting,

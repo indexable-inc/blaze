@@ -259,7 +259,7 @@ impl<'a> Variants<'a> {
         let mut open = LinearGuard::new(Vec::<Open>::new(), move |open| open.drop_with(alloc));
         let mut pending = Pending::None;
         let root = Frame { f: F::Block, module: ROOT, in_block: false, quiet: false };
-        let word = |t: T| &text[t.start as usize..t.end as usize];
+        let word = |t: T| &text[crate::index(t.start)..crate::index(t.end)];
         let is = |i: usize, g: G| toks.get(i).is_some_and(|t| t.g == g);
         for i in 0..toks.len() {
             let t = toks[i];
@@ -267,7 +267,7 @@ impl<'a> Variants<'a> {
             match t.g {
                 G::Ident => {
                     if let F::Enum(at) = top.f {
-                        open[at as usize].named = true;
+                        open[crate::index(at)].named = true;
                     }
                     let wlen = t.end - t.start;
                     if !top.quiet && matches!(wlen, 3 | 4 | 11) {
@@ -293,7 +293,7 @@ impl<'a> Variants<'a> {
                 G::P(b';') => pending = Pending::None,
                 G::P(b',') => {
                     if let F::Enum(at) = top.f {
-                        let e = &mut open[at as usize];
+                        let e = &mut open[crate::index(at)];
                         if e.named {
                             e.count += 1;
                         }
@@ -343,7 +343,7 @@ impl<'a> Variants<'a> {
                                 if let F::Enum(at) = top.f {
                                     let cfg = toks.get(i + 1).is_some_and(|n| matches!(word(*n), "cfg" | "cfg_attr"));
                                     if cfg {
-                                        open[at as usize].skip = true;
+                                        open[crate::index(at)].skip = true;
                                     }
                                 }
                                 Frame { f: F::Attr, quiet: true, ..top }
@@ -359,7 +359,7 @@ impl<'a> Variants<'a> {
                     // fact reads past it.
                     let Some(frame) = frames.pop() else { continue };
                     if let F::Enum(at) = frame.f {
-                        let e = open[at as usize];
+                        let e = open[crate::index(at)];
                         let total = e.count + u32::from(e.named);
                         if !e.skip && total >= MIN_COUNT {
                             if count(made.tables.0.enums.len())? >= MAX_ENUMS {
@@ -468,7 +468,7 @@ impl<'a> VariantsView<'a> {
     }
 
     fn name(&self, e: &EnumFact) -> &'a [u8] {
-        &self.names[e.name.from as usize..e.name.to as usize]
+        &self.names[e.name.range()]
     }
 
     /// The sites in the own bytes of the unit at `base` of `len` bytes with `holes`
@@ -605,7 +605,7 @@ fn site_at(text: &str, toks: &[T], i: usize, top: Frame) -> Option<Site> {
         return None;
     }
     let t = toks[i];
-    let IntLiteral { value, suffix_usize } = int_value(&text[t.start as usize..t.end as usize])?;
+    let IntLiteral { value, suffix_usize } = int_value(&text[crate::index(t.start)..crate::index(t.end)])?;
     if value < MIN_COUNT {
         return None;
     }
@@ -635,7 +635,7 @@ fn site_at(text: &str, toks: &[T], i: usize, top: Frame) -> Option<Site> {
             return None;
         }
         let word = |tok: Option<T>| match tok {
-            Some(t) if t.g == G::Ident => Some(&text[t.start as usize..t.end as usize]),
+            Some(t) if t.g == G::Ident => Some(&text[crate::index(t.start)..crate::index(t.end)]),
             Some(_) | None => None,
         };
         // `: usize =`, not `::usize =`.

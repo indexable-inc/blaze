@@ -4,6 +4,7 @@
 use blaze_lint_defs::{Level, LintId, LintSet};
 use blaze_own::{Alloc, cap::Vec};
 
+use crate::sequences::{byte_index, word_index};
 use crate::engine::{K, NO_MATCH_POS, Tok};
 use crate::{Findings, LintError, Linted, Rule, RuleSet, Scratch, Span, Unit, Variants};
 
@@ -18,7 +19,7 @@ use Anchor::{AnyWord, Float, Punct, Word};
 
 macro_rules! checks {
     ($($check:ident => $name:literal @ $anchor:expr),+ $(,)?) => {
-        #[derive(Clone, Copy)]
+        #[derive(Clone, Copy, PartialEq, Eq)]
         #[repr(u8)]
         enum Check { $($check),+ }
 
@@ -183,9 +184,9 @@ pub(crate) const CLASS_LINT_MASK: [u128; OTHER_CLASS + 1] = {
     while i < ANCHORS.len() {
         let bits = 1 << i;
         match ANCHORS[i] {
-            Punct(p) => masks[p as usize] |= bits,
+            Punct(p) => masks[byte_index(p)] |= bits,
             Float => masks[FLOAT_CLASS] |= bits,
-            Word(w) => masks[WORD_BASE + crate::sequences::word(w) as usize] |= bits,
+            Word(w) => masks[WORD_BASE + word_index(w)] |= bits,
             AnyWord => {
                 let mut word = WORD_BASE;
                 while word <= OTHER_WORD {
@@ -196,25 +197,25 @@ pub(crate) const CLASS_LINT_MASK: [u128; OTHER_CLASS + 1] = {
         }
         i += 1;
     }
-    masks[b'-' as usize] |= bit(Check::IdentityOp);
-    masks[b'*' as usize] |= bit(Check::IdentityOp);
-    masks[b'/' as usize] |= bit(Check::IdentityOp);
-    masks[b'&' as usize] |= bit(Check::DoubleComparisons);
-    masks[b':' as usize] |= bit(Check::DuplicateArgument);
-    masks[b'=' as usize] |= bit(Check::MutRangeBound);
-    masks[WORD_BASE + crate::sequences::word("mod") as usize] |=
+    masks[byte_index(b'-')] |= bit(Check::IdentityOp);
+    masks[byte_index(b'*')] |= bit(Check::IdentityOp);
+    masks[byte_index(b'/')] |= bit(Check::IdentityOp);
+    masks[byte_index(b'&')] |= bit(Check::DoubleComparisons);
+    masks[byte_index(b':')] |= bit(Check::DuplicateArgument);
+    masks[byte_index(b'=')] |= bit(Check::MutRangeBound);
+    masks[WORD_BASE + word_index("mod")] |=
         bit(Check::SnakeCase) | bit(Check::RedundantVisibility);
-    masks[WORD_BASE + crate::sequences::word("let") as usize] |= bit(Check::SnakeCase);
-    masks[WORD_BASE + crate::sequences::word("enum") as usize] |= bit(Check::CamelCase);
-    masks[WORD_BASE + crate::sequences::word("trait") as usize] |= bit(Check::CamelCase);
-    masks[WORD_BASE + crate::sequences::word("type") as usize] |= bit(Check::CamelCase);
-    masks[WORD_BASE + crate::sequences::word("union") as usize] |= bit(Check::CamelCase);
-    masks[WORD_BASE + crate::sequences::word("static") as usize] |= bit(Check::UpperCase);
-    masks[WORD_BASE + crate::sequences::word("if") as usize] |= bit(Check::CognitiveComplexity);
-    masks[WORD_BASE + crate::sequences::word("match") as usize] |= bit(Check::CognitiveComplexity);
-    masks[WORD_BASE + crate::sequences::word("for") as usize] |= bit(Check::CognitiveComplexity);
-    masks[WORD_BASE + crate::sequences::word("while") as usize] |= bit(Check::CognitiveComplexity);
-    masks[WORD_BASE + crate::sequences::word("loop") as usize] |= bit(Check::CognitiveComplexity);
+    masks[WORD_BASE + word_index("let")] |= bit(Check::SnakeCase);
+    masks[WORD_BASE + word_index("enum")] |= bit(Check::CamelCase);
+    masks[WORD_BASE + word_index("trait")] |= bit(Check::CamelCase);
+    masks[WORD_BASE + word_index("type")] |= bit(Check::CamelCase);
+    masks[WORD_BASE + word_index("union")] |= bit(Check::CamelCase);
+    masks[WORD_BASE + word_index("static")] |= bit(Check::UpperCase);
+    masks[WORD_BASE + word_index("if")] |= bit(Check::CognitiveComplexity);
+    masks[WORD_BASE + word_index("match")] |= bit(Check::CognitiveComplexity);
+    masks[WORD_BASE + word_index("for")] |= bit(Check::CognitiveComplexity);
+    masks[WORD_BASE + word_index("while")] |= bit(Check::CognitiveComplexity);
+    masks[WORD_BASE + word_index("loop")] |= bit(Check::CognitiveComplexity);
     masks
 };
 
@@ -363,7 +364,7 @@ impl<'o, 'a> Stream<'o, 'a> {
         };
         let mut checks = (crate::sequences::CLASS_LINT_MASK[class(t)] & allowed) & self.active.0;
         while checks != 0 {
-            let at = checks.trailing_zeros() as usize;
+            let at = crate::index(checks.trailing_zeros());
             checks &= checks - 1;
             #[cfg(test)]
             {
@@ -435,7 +436,7 @@ impl<'t> Tokens<'t> {
 
     pub(crate) fn close(self, open: usize) -> Option<usize> {
         let end = *self.links.get(open)?;
-        (end != NO_MATCH_POS && end as usize > open).then_some(end as usize)
+        (end != NO_MATCH_POS && crate::index(end) > open).then_some(crate::index(end))
     }
 
     pub(crate) fn span(self, first: usize, last: usize) -> Span {
@@ -475,8 +476,8 @@ impl<'t> Tokens<'t> {
         let mut overflow = false;
         let mut seen = false;
         for c in digits.chars().filter(|&c| c != '_') {
-            let digit = u128::from(c.to_digit(radix as u32)?);
-            let (product, high) = value.overflowing_mul(radix);
+            let digit = u128::from(c.to_digit(radix)?);
+            let (product, high) = value.overflowing_mul(u128::from(radix));
             let (sum, carry) = product.overflowing_add(digit);
             overflow |= high || carry;
             value = sum;
@@ -969,7 +970,7 @@ fn range_comparison(check: Check, v: Tokens<'_>, i: usize) -> Option<Span> {
         | ("b'a'", "b'z'") | ("b'A'", "b'Z'") | ("b'0'", "b'9'"));
     let lint = if ascii { Check::AsciiCheck } else { Check::RangeContains };
     let numeric = v.uint(lo).zip(v.uint(hi)).is_some_and(|(lo, hi)| lo < hi);
-    (check as u8 == lint as u8 && (ascii || numeric)).then(|| v.span(left, end))
+    (check == lint && (ascii || numeric)).then(|| v.span(left, end))
 }
 
 fn vec_push(v: Tokens<'_>, i: usize) -> Option<Span> {

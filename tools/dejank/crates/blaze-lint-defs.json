@@ -101,6 +101,17 @@
         "crates/blaze-lint-defs/src/set.rs",
         "crates/blaze-lint-defs/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H400",
+      "severity": "P0",
+      "summary": "Pack 4 registers legacy_vec_in_blaze_edition at Deny in blaze::edition.",
+      "mechanism": "The 360 Blaze definitions bring the registry to 1,473 entries in 24 words. The lint PHF uses 4,096 slots, 369 buckets, seed 0 and maximum pilot 10.",
+      "files": [
+        "crates/blaze-lint-defs/src/lints.rs",
+        "crates/blaze-lint-defs/src/names.rs",
+        "crates/blaze-lint-defs/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -118,6 +129,7 @@
     "H222 makes LintId::from_bit panic-free (Option) and registers unchecked_nan_partial_cmp_sort at Deny in blaze::general (126 members, 350 Blaze definitions, 1,463 total lints in 23 bitset words and 4,096 PHF slots) (#4110).",
     "H280 completed rules 128 blaze::unbounded_with_capacity, 129 blaze::stage0_unsupported_std, 130 blaze::unordered_map_iter_in_codegen. The [u64; 4] mask has 256 positions with bit zero reserved. RuleSet cache v8 covers 130 item rules, 67 module rules, 170 templates, 36 streaming templates and 60 Step::EDITION rules. The registry has 353 Blaze definitions, 129 blaze::general members and 1,466 total lints in 23 words (1,472 bits).",
     "H328 Pack 2 keeps the Rust and Clippy definitions unchanged and pins the Blaze edition defaults and lookup identities in registry tests. Verification was static only.",
-    "H362 Pack 3 verified exact index round trips with zero collisions across 1,910 keys in six PHF tables using BigInt arithmetic."
+    "H362 Pack 3 verified exact index round trips with zero collisions across 1,910 keys in six PHF tables using BigInt arithmetic.",
+    "H400 Pack 4 verified 1,911 exact index round trips with zero collisions and rejected 5,732 negative probes in a BigInt simulation of four registry and two sequence PHF tables."
   ]
 }

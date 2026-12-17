@@ -138,7 +138,7 @@ pub(super) fn check_fn(v: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize) {
         let mut params = Params::new();
         const LETTERS: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
         while inherited != 0 {
-            let bit = inherited.trailing_zeros() as usize;
+            let bit = crate::index(inherited.trailing_zeros());
             let Some(name) = LETTERS.get(bit..bit + 1) else { break };
             params.insert(name, Bounds { copy: true, proven: false });
             inherited &= inherited - 1;

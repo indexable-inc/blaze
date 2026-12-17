@@ -819,10 +819,10 @@ fn new_rules_are_off_until_named() {
     }
     assert!(Rule::HOUSE.iter().all(|rule| Step::Strict.rules().runs(*rule)));
     assert_eq!(Rule::from_name("no_async"), None);
-    assert_eq!(Rule::COUNT, 137);
-    assert_eq!(crate::rules::MODULES.len(), 74);
-    assert_eq!(RuleSet::ALL.enabled_bits(), RuleMask([u64::MAX - 1, u64::MAX, 1023, 0]));
-    assert_eq!(Step::EDITION.len(), 66);
+    assert_eq!(Rule::COUNT, 138);
+    assert_eq!(crate::rules::MODULES.len(), 75);
+    assert_eq!(RuleSet::ALL.enabled_bits(), RuleMask([u64::MAX - 1, u64::MAX, 2047, 0]));
+    assert_eq!(Step::EDITION.len(), 67);
     assert_eq!(Rule::UncheckedSymbolUnderscoreStrip.bit(), RuleMask::bit(125));
     assert_eq!(Rule::TransmuteLifetimeExtend.bit(), RuleMask::bit(126));
     assert_eq!(Rule::UncheckedNanPartialCmpSort.bit(), RuleMask::bit(127));
@@ -832,7 +832,7 @@ fn new_rules_are_off_until_named() {
 
 #[test]
 fn rule_masks_cross_every_word_boundary() {
-    let ids = [0, 63, 64, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 255];
+    let ids = [0, 63, 64, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 255];
     let mut mask = RuleMask::EMPTY;
     for id in ids {
         let bit = RuleMask::bit(id);
@@ -842,7 +842,7 @@ fn rule_masks_cross_every_word_boundary() {
         assert!(mask.without(bit).intersect(bit).is_empty());
     }
     let ends = (1u64 << 63) | 1;
-    assert_eq!(mask, RuleMask([ends, ends, 1023, 1u64 << 63]));
+    assert_eq!(mask, RuleMask([ends, ends, 2047, 1u64 << 63]));
     for id in ids {
         assert_eq!(mask.pop_first(), Some(id));
     }
@@ -859,6 +859,7 @@ fn high_rule_bits_survive_level_keys_and_forbid() {
         Rule::UnboundedWithCapacity, Rule::Stage0UnsupportedStd, Rule::UnorderedMapIterInCodegen,
         Rule::UnwrapExpectInProd, Rule::UncheckedIndexInProd, Rule::ForbidUnsafeByDefault,
         Rule::NoMacrosInBlazeEdition, Rule::LossyMapErr, Rule::IgnoredFallibleResult, Rule::UnusedNonUnitReturn,
+        Rule::LegacyVecInBlazeEdition,
     ];
     for (offset, rule) in rules.into_iter().enumerate() {
         let set = RuleSet::only(&[rule]);
@@ -5114,6 +5115,7 @@ fn safety_defaults_follow_the_package_edition_and_explicit_levels() {
         (Rule::ForbidUnsafeByDefault, Template::ForbidUnsafeByDefault, 133, "forbid_unsafe_by_default"),
         (Rule::NoMacrosInBlazeEdition, Template::NoMacrosInBlazeEdition, 134, "no_macros_in_blaze_edition"),
         (Rule::UnusedNonUnitReturn, Template::UnusedNonUnitReturn, 137, "unused_non_unit_return"),
+        (Rule::LegacyVecInBlazeEdition, Template::LegacyVecInBlazeEdition, 138, "legacy_vec_in_blaze_edition"),
     ];
     for (rule, template, id, short) in safety {
         assert_eq!(rule.id(), id);
@@ -5139,6 +5141,7 @@ fn safety_defaults_follow_the_package_edition_and_explicit_levels() {
             Rule::BlazeEditionAsCast, Rule::UnwrapExpectInProd, Rule::UncheckedIndexInProd,
             Rule::ForbidUnsafeByDefault, Rule::PreferExpectOverAllow, Rule::WildcardEnumMatch,
             Rule::NoMacrosInBlazeEdition, Rule::LossyMapErr, Rule::IgnoredFallibleResult, Rule::UnusedNonUnitReturn,
+            Rule::LegacyVecInBlazeEdition,
         ] {
             assert_eq!(marks.rules(base.rules()).runs(rule), !rule.typed());
             assert_eq!(marks.levels(base.levels()).of(rule), Level::Error);
@@ -5243,6 +5246,7 @@ fn safety_findings_and_suppressions_survive_item_partitioning() {
         (Template::LossyMapErr, "fn f() { x.map_err(|_: E| Other) }"),
         (Template::IgnoredFallibleResult, "fn f() { let _ = file.flush(); }"),
         (Template::UnusedNonUnitReturn, "fn f() { core::option::Option::Some(42); }"),
+        (Template::LegacyVecInBlazeEdition, "struct Rows { values: FrameVec<u8> }"),
         (Template::PreferExpectOverAllow, "#[allow(dead_code)] fn f() {}"),
     ] {
         let text = fixture_text(format_args!("mod m {{ {child} }}"));
@@ -5258,6 +5262,68 @@ fn safety_findings_and_suppressions_survive_item_partitioning() {
             assert_partitioned_findings(&suppressed, scope, template, &[]);
         }
     }
+}
+
+#[test]
+fn legacy_vec_matches_exact_names_only_outside_blaze_own() {
+    let rule = Rule::LegacyVecInBlazeEdition;
+    let only = RuleSet::only(&[rule]);
+    let blaze = FILE.in_blaze_edition();
+    let own = blaze.with_file_facts(OwnHeads::NONE, statics_of_path("crates/blaze-own/src/lib.rs"));
+    for name in [
+        "UnmanagedVec", "UnmanagedVecIdx", "FrameVec", "FrameVecIdx", "RegionVec", "AVec", "BVec",
+        "FrameDeque", "FrameLists", "FrameBuckets", "UnmanagedBuckets", "UnmanagedBitCol",
+        "FrameBitCol", "FrameBytes", "FrameTexts", "FrameSoa", "FrameBox",
+    ] {
+        let text = fixture_text(format_args!("use legacy::{name};"));
+        assert_eq!(found(&only, &text, blaze), [(rule.name(), name)]);
+        assert!(found(&only, &text, FILE).is_empty(), "{name}");
+        assert!(found(&only, &text, own).is_empty(), "{name}");
+    }
+    let implementation = "struct FrameVec; impl FrameVec { fn new() -> FrameVec { FrameVec } }";
+    assert!(found(&only, implementation, own).is_empty());
+    assert_eq!(found(&only, implementation, blaze).len(), 3);
+    for text in [
+        "struct AVec; enum BVec {} type FrameVec = Vec<u8>; trait FrameBox {} fn FrameBytes() {} mod FrameSoa {}",
+        "fn f(x: T) { x.FrameVec; x.UnmanagedVec(); }",
+        "use cap::{Vec, BrandedVec}; type List = cap::Vec<u8>; use api::{FrameVector, UnmanagedSlice};",
+        r#"#[attr(FrameVec)] fn f() { /* AVec */ let s = "FrameBox"; } // UnmanagedVec"#,
+    ] {
+        assert!(found(&only, text, blaze).is_empty(), "{text}");
+    }
+    for level in ["allow", "expect"] {
+        let text = fixture_text(format_args!(
+            "#[{level}(blaze::legacy_vec_in_blaze_edition)] fn a(x: AVec<u8>) {{}} fn b(x: BVec<u8>) {{}}"
+        ));
+        assert_eq!(found(&only, &text, blaze), [(rule.name(), "BVec")]);
+    }
+    let both = only.with(Rule::DuplicateContainer);
+    let import = "use legacy::FrameVec;";
+    let duplicate = [(Rule::DuplicateContainer.name(), "FrameVec")];
+    assert_eq!(found(&both, import, blaze), [(rule.name(), "FrameVec")]);
+    assert_eq!(found(&both, import, FILE), duplicate);
+    assert_eq!(found(&RuleSet::only(&[Rule::DuplicateContainer]), import, FILE), duplicate);
+    for level in ["allow", "expect"] {
+        let root = fixture_text(format_args!(
+            "#![{level}(blaze::legacy_vec_in_blaze_edition)]\n#![deny(blaze::duplicate_container)]"
+        ));
+        let child = RootMarks::read(&root).with_blaze_edition(true).inherited().under(RootMarks::NONE);
+        assert_eq!(found(&child.rules(Step::Rust.rules()), import, child.scope(FILE)), duplicate);
+    }
+}
+
+#[test]
+fn macro_policy_tracks_the_package_macro_default() {
+    let rule = Rule::NoMacrosInBlazeEdition;
+    for written in ["2015", "2018", "2021", "2024", "blaze-2026.11", "blaze-2027"] {
+        let package = edition::PackageEdition::of_manifest(written).unwrap();
+        let marks = RootMarks::NONE.with_blaze_edition(package.is_blaze());
+        let rules = marks.rules(Step::Rust.rules());
+        assert_eq!(rules.macro_policy(package.is_blaze()), package.denies_macros(), "{written}");
+        assert_eq!(marks.levels(Step::Rust.levels()).of(rule) == Level::Error, package.denies_macros(), "{written}");
+    }
+    assert_eq!(RuleSet::only(&[rule]).macro_policy(true), edition::BlazeEdition::LATEST.denies_macros());
+    assert!(!RuleSet::only(&[]).macro_policy(true));
 }
 
 #[test]

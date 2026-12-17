@@ -141,8 +141,8 @@ fn clippy_path(v: Tokens<'_>, start: usize) -> bool {
 fn previous_attribute_open(v: Tokens<'_>, start: usize) -> Option<usize> {
     let close = start.checked_sub(1)?;
     let open = *v.links.get(close)?;
-    (v.is(close, "]") && open != NO_MATCH_POS && (open as usize) < close)
-        .then_some(open as usize)
+    (v.is(close, "]") && open != NO_MATCH_POS && crate::index(open) < close)
+        .then_some(crate::index(open))
 }
 
 fn required_trait_method(v: Tokens<'_>, attr: usize, attr_end: usize) -> bool {
@@ -179,7 +179,7 @@ fn next_item_after_blank_line(v: Tokens<'_>, end: usize) -> bool {
     {
         return false;
     }
-    let gap = v.text.get(v.toks[end].end as usize..v.toks[end + 1].start as usize);
+    let gap = v.text.get(crate::index(v.toks[end].end)..crate::index(v.toks[end + 1].start));
     matches!(gap, Some("\n\n" | "\r\n\r\n"))
 }
 

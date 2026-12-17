@@ -448,8 +448,8 @@ fn ufcs_start(v: &View<'_, '_>, i: usize) -> Option<usize> {
 
 fn justified(v: &View<'_, '_>, i: usize) -> bool {
     let Some(tok) = v.tok(i) else { return false };
-    let start = i.checked_sub(1).and_then(|prev| v.tok(prev)).map_or(0, |prev| prev.end as usize);
-    let Some(gap) = v.text.get(start..tok.start as usize) else { return false };
+    let start = i.checked_sub(1).and_then(|prev| v.tok(prev)).map_or(0, |prev| crate::index(prev.end));
+    let Some(gap) = v.text.get(start..crate::index(tok.start)) else { return false };
     gap.lines().any(|line| line.trim_start().strip_prefix("//").is_some_and(|comment| {
         let text = comment.trim_start();
         text.starts_with("complexity-proof:") || text.starts_with("nested-linear-scan:")

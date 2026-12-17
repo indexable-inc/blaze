@@ -707,8 +707,8 @@ fn receiver_key<'u>(view: &View<'u, '_>, end: usize, floor: usize) -> Option<&'u
     while cur >= floor + 2 && is_method_at(view, cur) && view.ident(cur - 2).is_some() {
         cur -= 2;
     }
-    let start_byte = view.tok(cur)?.start as usize;
-    let end_byte = view.tok(end)?.end as usize;
+    let start_byte = crate::index(view.tok(cur)?.start);
+    let end_byte = crate::index(view.tok(end)?.end);
     view.text.get(start_byte..end_byte)
 }
 

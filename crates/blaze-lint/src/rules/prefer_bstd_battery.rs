@@ -86,7 +86,7 @@ pub(crate) fn check_use_at(
     let mut allowed = None;
     visit_use(view, use_idx, in_test, bound, |head, idx| {
         if !*allowed.get_or_insert_with(|| is_locally_allowed(view, use_idx, LINT_NAME)) {
-            sink.report_arg(view.span(head, head), idx as u32);
+            sink.report_arg(view.span(head, head), crate::low_u32(idx));
         }
         if !in_test {
             *reported |= 1u128 << idx;
@@ -158,7 +158,7 @@ pub(crate) fn check_extern_crate_at(
     }
     if let Some(idx) = lookup_external_crate_index(name) {
         if !is_locally_allowed(view, extern_idx, LINT_NAME) {
-            sink.report_arg(view.span(name_idx, name_idx), idx as u32);
+            sink.report_arg(view.span(name_idx, name_idx), crate::low_u32(idx));
         }
         if !in_test {
             let bit = 1u128 << idx;
@@ -241,7 +241,7 @@ pub(crate) fn check_qualified_at(
     if is_locally_allowed(view, crate_idx, LINT_NAME) {
         return;
     }
-    sink.report_arg(view.span(crate_idx, crate_idx), idx as u32);
+    sink.report_arg(view.span(crate_idx, crate_idx), crate::low_u32(idx));
     if !in_test {
         *reported |= bit;
     }
@@ -388,7 +388,7 @@ impl<'t> Iterator for Sig<'t> {
         loop {
             let token = self.tokens.next()?;
             let start = self.pos;
-            self.pos = start + token.len as usize;
+            self.pos = start + crate::index(token.len);
             match token.kind {
                 TokenKind::Whitespace
                 | TokenKind::LineComment { .. }
@@ -841,7 +841,7 @@ impl ModuleBindings {
         }
         let mut names = Self::default();
         for (index, &hole) in unit.holes.iter().enumerate() {
-            let slice = unit.text.get(hole.start as usize..hole.end as usize)
+            let slice = unit.text.get(crate::index(hole.start)..crate::index(hole.end))
                 .ok_or(crate::LintError::BadHole { index, hole })?;
             names.add_item(slice);
         }
@@ -865,7 +865,7 @@ pub fn module_bindings(items: &[Item], unit: usize, text: &str) -> ModuleBinding
         let slice = if kind == ItemKind::Module {
             item.checked_in_file(item.signature).and_then(|r| r.get(text))
         } else {
-            text.get(item.range.start as usize..item.range.end as usize)
+            text.get(crate::index(item.range.start)..crate::index(item.range.end))
         };
         if let Some(slice) = slice {
             bound.add_item(slice);
@@ -886,7 +886,7 @@ pub fn module_bindings_zir(view: blaze_zir::ZirView<'_>, unit: usize) -> ModuleB
     let mut bound = ModuleBindings::default();
     while let Some(item) = child {
         child = tree.next_sibling(item);
-        let item = item as usize;
+        let item = crate::index(item);
         let Some(&kind) = view.item_kind.get(item) else { break };
         let tokens = match ZirKind::from_byte(kind) {
             Some(ZirKind::Use | ZirKind::ExternCrate) => view.item_tokens.get(item),
@@ -899,11 +899,11 @@ pub fn module_bindings_zir(view: blaze_zir::ZirView<'_>, unit: usize) -> ModuleB
             ) => continue,
         };
         let Some(tokens) = tokens else { continue };
-        let Some(last) = tokens.end.checked_sub(1).and_then(|end| view.token_ranges.get(end as usize)) else {
+        let Some(last) = tokens.end.checked_sub(1).and_then(|end| view.token_ranges.get(crate::index(end))) else {
             continue;
         };
         let Some(&start) = view.item_file_starts.get(item) else { break };
-        if let Some(text) = view.strings.get(start as usize..last.end as usize).and_then(|bytes| core::str::from_utf8(bytes).ok()) {
+        if let Some(text) = view.strings.get(crate::index(start)..crate::index(last.end)).and_then(|bytes| core::str::from_utf8(bytes).ok()) {
             bound.add_item(text);
         }
     }
