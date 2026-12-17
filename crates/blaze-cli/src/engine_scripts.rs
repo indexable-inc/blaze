@@ -364,13 +364,15 @@ impl<'a> Ready<'a> {
         Self { left, queue }
     }
 
-    fn finish(&mut self, readers: &[usize]) {
+    fn finish(&mut self, readers: &[usize]) -> Result<(), CliError> {
         for &reader in readers {
-            self.left[reader] -= 1;
-            if self.left[reader] == 0 {
+            let left = self.left.get_mut(reader).ok_or(CliError::Text { what: "unknown build script reader" })?;
+            *left = left.checked_sub(1).ok_or(CliError::Text { what: "build script input completed twice" })?;
+            if *left == 0 {
                 self.queue.push(reader);
             }
         }
+        Ok(())
     }
 }
 
@@ -729,21 +731,26 @@ impl PoolSlots {
     pub(crate) fn free(&self) -> bool { self.used.get() < self.width }
     pub(crate) fn free_slots(&self) -> usize { self.width - self.used.get() }
     pub(crate) fn used(&self) -> usize { self.used.get() }
-    pub(crate) fn take(&self) { self.take_n(1); }
-    pub(crate) fn take_n(&self, n: usize) {
-        assert!(
-            n != 0 && n <= self.free_slots(),
-            "invalid reservation of {n} worker slot(s) for pool width {} (used {})",
-            self.width,
-            self.used.get(),
-        );
-        self.used.set(self.used.get() + n);
+    pub(crate) fn take(&self) -> Result<(), CliError> {
+        self.take_n(1).then_some(()).ok_or(CliError::Text { what: "no worker slot available for Names" })
     }
-    pub(crate) fn release(&self) { self.release_n(1); }
-    pub(crate) fn release_n(&self, n: usize) {
+    fn take_n(&self, n: usize) -> bool {
+        if n == 0 || n > self.free_slots() {
+            return false;
+        }
+        self.used.set(self.used.get() + n);
+        true
+    }
+    pub(crate) fn release(&self) -> Result<(), CliError> {
+        self.release_n(1).then_some(()).ok_or(CliError::Text { what: "no reserved Names worker slot to release" })
+    }
+    fn release_n(&self, n: usize) -> bool {
         let used = self.used.get();
-        assert!(n != 0 && n <= used, "invalid release of {n} worker slot(s) with {used} reserved");
+        if n == 0 || n > used {
+            return false;
+        }
         self.used.set(used - n);
+        true
     }
 }
 
@@ -784,7 +791,7 @@ impl<'s> ScriptQueue<'s> {
         let width = scope.workers();
         #[cfg(test)]
         let width = if runner_clock().is_some() { handles.workers.get() } else { width };
-        let width = width.min(handles.workers.get()) as usize;
+        let width = usize::try_from(width.min(handles.workers.get())).unwrap_or(usize::MAX);
         Self {
             scope, jobs, waiter: jobs.alloc(blaze_core::wait::Parker::new()),
             slots: jobs.alloc(PoolSlots { width, used: core::cell::Cell::new(0) }),
@@ -943,20 +950,22 @@ impl<'s> ScriptQueue<'s> {
         self.cold_waiting.clear();
         let mut failure = None;
         while let Some((_, run)) = self.running.pop_first() {
-            if let Err(error) = run.handle.join(cx) { failure.get_or_insert(error); }
+            if let Err(error) = run.handle.join(cx) { failure.get_or_insert(CliError::Pool(error)); }
             // Frame cells have no destructor. Drop an unconsumed worker result on error.
             drop(run.output.lock().take());
-            self.slots.release_n(run.reserved_slots);
+            if !self.slots.release_n(run.reserved_slots) {
+                failure.get_or_insert(CliError::Text { what: "invalid Scripts reservation during drain" });
+            }
             if let Some(mode) = run.cold_mode {
                 self.cold_running_by_mode[mode.index()] =
                     self.cold_running_by_mode[mode.index()].saturating_sub(1);
             }
         }
         while let Some(handle) = self.joined_later.pop() {
-            if let Err(error) = handle.join(cx) { failure.get_or_insert(error); }
+            if let Err(error) = handle.join(cx) { failure.get_or_insert(CliError::Pool(error)); }
         }
         match failure {
-            Some(error) => Err(CliError::Pool(error)),
+            Some(error) => Err(error),
             None => Ok(()),
         }
     }
@@ -1552,7 +1561,7 @@ pub(crate) fn plan_dep_probe_tags<'f>(
         };
         let elided = elided_macros.binary_search(&subject).is_ok();
         let probe = planned.proc_macros.binary_search_by_key(&subject, |(s, _)| *s)
-            .ok().map(|at| &planned.proc_macros[at].1);
+            .ok().and_then(|at| planned.proc_macros.get(at)).map(|row| &row.1);
         part.locate = Locate::Source(macro_module_task_source(base, reflect_patches, elided, probe));
     }
     Ok(planned)
@@ -1644,13 +1653,15 @@ pub(crate) fn script_module_task_source(
     subject: ContentId,
     script_module_probes: &[(ContentId, PlannedProbe)],
 ) -> ContentId {
-    match script_module_probes.binary_search_by_key(&subject, |(s, _)| *s) {
-        Ok(at) => {
-            let hex = script_module_probes[at].1.source_hex();
+    match script_module_probes.binary_search_by_key(&subject, |(s, _)| *s)
+        .ok().and_then(|at| script_module_probes.get(at))
+    {
+        Some((_, probe)) => {
+            let hex = probe.source_hex();
             crate::script_modules::part_source_with_dep_probes(closure_source, subject, hex.as_str())
         }
         // No dependency probe was planned for this module: the closure-keyed source is its whole key.
-        Err(_) => closure_source,
+        None => closure_source,
     }
 }
 
@@ -1722,7 +1733,7 @@ impl<'f> ScriptsStage<'f> {
     fn woke_by(&self, previous: &Previous<'_>) -> Option<(Name, crate::engine_script_reads::ReadKind)> {
         previous.reads.iter().filter(|(cell, _)| cell.of.kind == Kind::Given).find_map(|(cell, digest)| {
             let at = self.given.binary_search_by_key(&cell.of, |(name, _, _)| *name).ok()?;
-            let (name, answer, kind) = self.given[at];
+            let &(name, answer, kind) = self.given.get(at)?;
             (answer != *digest).then_some((name, kind))
         })
     }
@@ -1825,7 +1836,7 @@ impl<'f> ScriptsStage<'f> {
     /// reads are known from the previous run. The engine looks up only these named tasks.
     pub(crate) fn producers(&self, name: Name) -> impl Iterator<Item = Name> + '_ {
         let planned = self.reads.binary_search_by_key(&name, |(name, _)| *name).ok()
-            .into_iter().flat_map(|at| self.reads[at].1.iter().copied());
+            .and_then(|at| self.reads.get(at)).into_iter().flat_map(|row| row.1.iter().copied());
         let checkout = self.previous.get(&name).into_iter().flat_map(|row| row.reads.iter())
             .filter(|(cell, _)| cell.of.kind == Kind::Given).map(|(cell, _)| cell.of);
         planned.chain(checkout)
@@ -1839,14 +1850,15 @@ impl<'f> ScriptsStage<'f> {
                 continue;
             }
             if expanded {
-                let ready = self.producers(at).all(|dep| !unsettled(dep) && scratch.visited[&dep].1);
+                let ready = self.producers(at).all(|dep| !unsettled(dep)
+                    && scratch.visited.get(&dep).is_some_and(|&(stamp, ready)| stamp == generation && ready));
                 scratch.visited.insert(at, (generation, ready));
             } else {
                 scratch.stack.push((at, true));
                 scratch.stack.extend(self.producers(at).map(|dep| (dep, false)));
             }
         }
-        scratch.visited[&name].1
+        scratch.visited.get(&name).is_some_and(|&(stamp, ready)| stamp == generation && ready)
     }
 
     /// The stage's tasks: the lookups in wave 0, each run after its `links` producers. Nothing
@@ -1972,31 +1984,36 @@ impl<'f> ScriptsStage<'f> {
         }
         // Every run waits for its own lookup and the scripts whose bytes it receives.
         // The unit graph has already been committed by the Units stage.
-        for (reader, (_, reads)) in self.reads.iter().enumerate() {
+        let missing_run = || CliError::Text { what: "build script reads and run plan disagree" };
+        for (reader, (name, reads)) in self.reads.iter().enumerate() {
+            if self.runs.get(reader).map(|run| run.task.planned.name) != Some(*name) {
+                return Err(missing_run());
+            }
             for producer in reads {
                 if *producer == unit_graph {
                     continue;
                 }
                 let at = self.runs.binary_search_by_key(producer, |run| run.task.planned.name)
-                    .map_err(|_| EngineCheckError::Unseen { task: self.runs[reader].task.planned.name, read: *producer })?;
-                self.runs[at].readers.push(reader);
-                self.runs[reader].inputs += 1;
+                    .map_err(|_| EngineCheckError::Unseen { task: *name, read: *producer })?;
+                self.runs.get_mut(at).ok_or_else(missing_run)?.readers.push(reader);
+                self.runs.get_mut(reader).ok_or_else(missing_run)?.inputs += 1;
             }
         }
         let mut ready = Ready::new(&self.runs, frame);
         while let Some(at) = ready.queue.pop() {
-            let task = self.runs[at].task.planned;
-            planned[at] = task;
-            for i in 0..self.runs[at].readers.len() {
-                let reader = self.runs[at].readers[i];
+            let run = self.runs.get(at).ok_or_else(missing_run)?;
+            let task = run.task.planned;
+            *planned.get_mut(at).ok_or_else(missing_run)? = task;
+            ready.finish(&run.readers)?;
+            for i in 0..run.readers.len() {
+                let reader = *self.runs.get(at).and_then(|run| run.readers.get(i)).ok_or_else(missing_run)?;
                 let depth = task.phase.wave.checked_add(1).ok_or_else(|| CliError::Text { what: "build script links depth exceeds the engine wave limit (engine_scripts.rs)" })?;
-                let wave = &mut self.runs[reader].task.planned.phase.wave;
+                let wave = &mut self.runs.get_mut(reader).ok_or_else(missing_run)?.task.planned.phase.wave;
                 *wave = (*wave).max(depth);
             }
-            ready.finish(&self.runs[at].readers);
         }
         if let Some(stuck) = ready.left.iter().position(|left| *left != 0) {
-            return Err(EngineCheckError::Cycle { krate: self.runs[stuck].task.planned.name }.into());
+            return Err(EngineCheckError::Cycle { krate: self.runs.get(stuck).ok_or_else(missing_run)?.task.planned.name }.into());
         }
         Ok(planned)
     }
@@ -2011,7 +2028,7 @@ impl<'f> ScriptsStage<'f> {
     }
 
     fn output(&self, name: Name) -> Option<Option<(Key, ContentId)>> {
-        self.made.binary_search_by_key(&name, |(name, _)| *name).ok().map(|at| self.made[at].1)
+        self.made.binary_search_by_key(&name, |(name, _)| *name).ok().and_then(|at| self.made.get(at)).map(|row| row.1)
     }
 
     fn drive(&self, task: &EngineTask, heap: blaze_own::Alloc<'static>) -> Result<blaze_drive::Task<'static>, CliError> {
@@ -2019,7 +2036,7 @@ impl<'f> ScriptsStage<'f> {
         let at = self.reads.binary_search_by_key(&name, |(name, _)| *name).map_err(|_| EngineCheckError::MissingEntry { task: name, table: Table::ScriptReads, key: name })?;
         let mut inputs = Vec::new_in(heap);
         let mut failed = Vec::new_in(heap);
-        for &read in &self.reads[at].1 {
+        for &read in &self.reads.get(at).ok_or(EngineCheckError::MissingEntry { task: name, table: Table::ScriptReads, key: name })?.1 {
             match self.output(read).ok_or(EngineCheckError::Unseen { task: name, read })? {
                 Some((key, out)) => inputs.push(Input { name: read, at: key, out }),
                 None => failed.push(read),
@@ -2178,7 +2195,7 @@ impl<'f> ScriptsStage<'f> {
                         input.name.kind == Kind::MacroModule
                             && (input.out == patched_script_module(input.name.subject)
                                 || self.runs.binary_search_by_key(&input.name, |run| run.task.planned.name)
-                                    .is_ok_and(|at| input.out == source_module(self.runs[at].task.key)))
+                                    .is_ok_and(|at| self.runs.get(at).is_some_and(|run| input.out == source_module(run.task.key))))
                     }) {
                         let world = names.names.as_ref().ok_or_else(|| CliError::Text { what: "missing source script world" })?;
                         let made = world.made_or_make(cx, handles.root, store, handles.env, crate::names::NeededBy::ScriptJob)?
@@ -2187,7 +2204,7 @@ impl<'f> ScriptsStage<'f> {
                             task: name, table: Table::WorldScriptModules, key: input.name,
                         })?;
                         let planned = self.planned_script_probes.binary_search_by_key(&input.name.subject, |(s, _)| *s)
-                            .ok().map(|at| &self.planned_script_probes[at].1);
+                            .ok().and_then(|at| self.planned_script_probes.get(at)).map(|row| &row.1);
                         job.admission = if input.out != patched_script_module(input.name.subject)
                             && admits_source(handles, made.graph(), job.script, planned)?
                         {
@@ -2228,7 +2245,7 @@ impl<'f> ScriptsStage<'f> {
     fn submit(&self, names: &NamesStage<'f>, tasks: &[EngineTask], queue: &mut ScriptQueue<'_>) -> Result<(), CliError> {
         for task in tasks {
             let name = task.planned.name;
-            let run = self.runs.binary_search_by_key(&name, |run| run.task.planned.name).ok().map(|at| &self.runs[at]);
+            let run = self.runs.binary_search_by_key(&name, |run| run.task.planned.name).ok().and_then(|at| self.runs.get(at));
             let leaf = name.kind == Kind::Script && run.map_or(false, |run| run.readers.is_empty());
             if queue.order.insert((leaf, name), *task).is_some() {
                 return Err(EngineCheckError::Twice { task: name }.into());
@@ -2307,7 +2324,9 @@ impl<'f> ScriptsStage<'f> {
             Reservation::Cold { mode, .. } => Some(mode),
         };
         let (work_kind, label) = self.status_info(name, Some(&job));
-        queue.slots.take_n(reserved_slots);
+        if !queue.slots.take_n(reserved_slots) {
+            return Err(CliError::Text { what: "invalid Scripts worker reservation" });
+        }
         let finished: &'s bstd::sync::Flag = queue.jobs.alloc(bstd::sync::Flag::new());
         let notice = Notice::One { finished, waiter: queue.waiter };
         let output: &'s blaze_core::lock::Lock<Option<(WorkerOutput, u64, u64)>> =
@@ -2427,7 +2446,7 @@ impl<'f> ScriptsStage<'f> {
         let pending_reader = !queue.cold_waiting.is_empty() && queue.answered.keys().any(|name| {
             matches!(name.kind, Kind::Script | Kind::MacroModule)
                 && self.runs.binary_search_by_key(name, |run| run.task.planned.name)
-                    .is_ok_and(|at| !self.runs[at].readers.is_empty())
+                    .is_ok_and(|at| self.runs.get(at).is_some_and(|run| !run.readers.is_empty()))
         });
         let fast = FastWork {
             scripts_ready: queue.next_dispatchable(max_native_roots).is_some() || pending_reader,
@@ -2454,9 +2473,10 @@ impl<'f> ScriptsStage<'f> {
 
         // Both queues use the same free-slot test. Hold back only the slots that
         // must drain for the next eligible compile, including during Names dispatch.
-        let held = queue.slots.free_slots() - headroom;
-        if held != 0 {
-            queue.slots.take_n(held);
+        let held = queue.slots.free_slots().checked_sub(headroom)
+            .ok_or(CliError::Text { what: "Scripts headroom exceeds free worker slots" })?;
+        if held != 0 && !queue.slots.take_n(held) {
+            return Err(CliError::Text { what: "cannot reserve Scripts headroom" });
         }
         let result = (|| {
             while queue.slots.free() {
@@ -2495,8 +2515,8 @@ impl<'f> ScriptsStage<'f> {
             }
             Ok(())
         })();
-        if held != 0 {
-            queue.slots.release_n(held);
+        if held != 0 && !queue.slots.release_n(held) {
+            return result.and(Err(CliError::Text { what: "cannot release Scripts headroom" }));
         }
         result
     }
@@ -2537,25 +2557,29 @@ impl<'f> ScriptsStage<'f> {
         wait_finished(cx, queue.clock, queue.waiter, || finished.is_set(), "the selected Scripts worker to return", 1)?;
         let Running { source, task, drive, handle, output, lane, reserved_slots, cold_mode, .. } = queue.running.remove(&name)
             .ok_or_else(|| EngineCheckError::MissingEntry { task: name, table: Table::ScriptsRunning, key: name })?;
-        queue.native_running -= usize::from(lane == ScriptLane::Native);
         let join_err = if cold_mode.is_some() || source.is_some() {
             // Join the finished cold-compile worker BEFORE releasing its reserved `PoolSlots` so
             // its physical `bstd::task::Pool` thread is genuinely idle before the next cold
             // compile calls `scope.must_overlap`.
-            let res = handle.join(cx);
-            queue.slots.release_n(reserved_slots);
-            if let Some(mode) = cold_mode {
-                queue.cold_running_by_mode[mode.index()] -= 1;
-            }
-            res.err()
+            handle.join(cx).err()
         } else {
-            queue.slots.release_n(reserved_slots);
             queue.joined_later.push(handle);
             None
         };
         let taken = output.lock().take();
+        let released = queue.slots.release_n(reserved_slots);
+        // The task is no longer in queue.running. Retire its admission even on a join error.
+        queue.native_running = queue.native_running.checked_sub(usize::from(lane == ScriptLane::Native))
+            .ok_or(CliError::Text { what: "native worker finished without admission" })?;
+        if let Some(mode) = cold_mode {
+            let running = &mut queue.cold_running_by_mode[mode.index()];
+            *running = running.checked_sub(1).ok_or(CliError::Text { what: "cold worker finished without admission" })?;
+        }
         if let Some(err) = join_err {
             return Err(CliError::Pool(err));
+        }
+        if !released {
+            return Err(CliError::Text { what: "invalid Scripts worker release" });
         }
         let (answer, start, end) = taken.ok_or(EngineCheckError::MissingEntry { task: name, table: Table::ScriptsOutput, key: name })?;
         if matches!(&answer, WorkerOutput::Run(run) if matches!(&run.did, Ok(Ran::NeedsModule))) {
@@ -2633,7 +2657,8 @@ impl<'f> ScriptsStage<'f> {
         if name.kind == Kind::Given {
             let at = self.given.binary_search_by_key(&name, |(name, _, _)| *name)
                 .map_err(|_| EngineCheckError::MissingEntry { task: name, table: Table::ScriptsGiven, key: name })?;
-            buffer.done.push(crate::engine_script_reads::given_done(&task, self.given[at].1, alloc));
+            let given = self.given.get(at).ok_or(EngineCheckError::MissingEntry { task: name, table: Table::ScriptsGiven, key: name })?;
+            buffer.done.push(crate::engine_script_reads::given_done(&task, given.1, alloc));
         } else {
             let task = &task;
             let done = self.completed.remove(&name).ok_or(EngineCheckError::MissingEntry { task: name, table: Table::ScriptsCompleted, key: name })?;
@@ -2670,7 +2695,7 @@ impl<'f> ScriptsStage<'f> {
                 if run.produced {
                     if let Some(why) = run.unkept {
                         let (unit, package, version, side) = self.runs.binary_search_by_key(&name, |run| run.task.planned.name)
-                            .ok().and_then(|at| self.runs[at].script)
+                            .ok().and_then(|at| self.runs.get(at)).and_then(|run| run.script)
                             .ok_or(EngineCheckError::MissingEntry { task: name, table: Table::ScriptRuns, key: name })?;
                         self.unkept.push((name, unit, package, version, side, why));
                     } else {
@@ -2710,7 +2735,7 @@ impl<'f> ScriptsStage<'f> {
                         // Each read no task of today's plan defines (new this request) is made by
                         // its reader, at wave 0, keyed as next request's planned task.
                         let tools = self.tools.ok_or(EngineCheckError::Unseen { task: name, read: Name::unit_graph() })?;
-                        for (_, read) in &self.fresh[first_read..] {
+                        for (_, read) in self.fresh.iter().skip(first_read) {
                             let cell = read.name();
                             let diverged = match self.given.binary_search_by_key(&cell, |(cell, _, _)| *cell) {
                                 Ok(at) => self.given.get(at).map_or(false, |g| g.1 != read.answer),
@@ -4270,23 +4295,23 @@ mod readiness_tests {
 
         // Warmup leader reserves all 14 slots so 13 bstd::task::Pool threads stay genuinely idle
         // for `BatchWalkDriver`'s `scope.must_overlap` without Names/Scripts oversubscription.
-        slots.take_n(14);
+        assert!(slots.take_n(14));
         assert!(!slots.free());
         assert_eq!(slots.free_slots(), 0);
         assert_eq!(slots.used(), 14);
-        slots.release_n(14);
+        assert!(slots.release_n(14));
         assert_eq!(slots.free_slots(), 14);
 
         // Steady state on 14 workers: 6 concurrent compiles reserve `steady_worker_budget(14) == 2` each.
         let steady = crate::native_module_compile::steady_worker_budget(14);
         assert_eq!(steady, 2);
-        slots.take_n(steady);
+        assert!(slots.take_n(steady));
         assert_eq!(slots.free_slots(), 12);
-        slots.take_n(steady);
+        assert!(slots.take_n(steady));
         assert_eq!(slots.free_slots(), 10);
-        slots.release_n(steady);
+        assert!(slots.release_n(steady));
         assert_eq!(slots.free_slots(), 12);
-        slots.release_n(steady);
+        assert!(slots.release_n(steady));
         assert_eq!(slots.free_slots(), 14);
     }
 
@@ -4313,7 +4338,7 @@ mod readiness_tests {
                 let leader = width - overlap;
                 if width > 1 {
                     // Stop replacing fast workers once only the overlap slot may stay occupied.
-                    pool.take_n(width);
+                    assert!(pool.take_n(width));
                     for used in (1..=width).rev() {
                         let busy = FastWork { running: used, ..fast };
                         let choice = cold_admission(&waiting, |&m| Some(m), &pool, &running, &warmed, busy);
@@ -4322,23 +4347,23 @@ mod readiness_tests {
                         } else {
                             assert_eq!(choice, Admission::Fast(0));
                         }
-                        pool.release();
+                        assert!(pool.release().is_ok());
                     }
                 }
                 assert_eq!(cold_admission(&waiting, |&m| Some(m), &pool, &running, &warmed, fast), Admission::Start(0, leader));
                 waiting.remove(&0);
-                pool.take_n(leader);
+                assert!(pool.take_n(leader));
                 running[m] = 1;
                 assert_eq!(cold_admission(&waiting, |&m| Some(m), &pool, &running, &warmed, fast), Admission::Fast(overlap));
                 if overlap != 0 {
-                    pool.take();
+                    assert!(pool.take().is_ok());
                 }
                 assert_eq!(pool.used(), width);
-                pool.release_n(leader);
+                assert!(pool.release_n(leader));
                 running[m] = 0;
                 warmed[m] = true;
                 if overlap != 0 {
-                    pool.release();
+                    assert!(pool.release().is_ok());
                 }
 
                 // Complete one job per step. Refill before the other workers finish.
@@ -4349,14 +4374,14 @@ mod readiness_tests {
                     ) {
                         assert!(slots > 0 && slots <= pool.free_slots());
                         assert_eq!(waiting.remove(&key), Some(mode));
-                        pool.take_n(slots);
+                        assert!(pool.take_n(slots));
                         running[m] += 1;
                         active.insert(key, slots);
                     }
                     assert_eq!(active.len(), steady_max_compiles(width).min(7 - finished));
                     let (key, slots) = active.pop_first().expect("a worker can always complete");
                     assert_eq!(key, finished);
-                    pool.release_n(slots);
+                    assert!(pool.release_n(slots));
                     running[m] -= 1;
                 }
                 assert!(waiting.is_empty() && active.is_empty());
@@ -4379,16 +4404,16 @@ mod readiness_tests {
         let fast = FastWork::default();
         assert_eq!(cold_admission(&waiting, |&m| Some(m), &pool, &running, &warmed, fast), Admission::Start(2, 8));
         waiting.insert(1, CompileMode::BuildScript);
-        pool.take_n(2);
+        assert!(pool.take_n(2));
         running[pm.index()] = 1;
         assert_eq!(cold_admission(&waiting, |&m| Some(m), &pool, &running, &warmed, fast), Admission::Start(2, 2));
         waiting.remove(&2);
         let names = FastWork { names_ready: true, ..fast };
         assert_eq!(cold_admission(&waiting, |&m| Some(m), &pool, &running, &warmed, names), Admission::Fast(1));
-        pool.take();
+        assert!(pool.take().is_ok());
         let busy = FastWork { running: 1, ..names };
         assert_eq!(cold_admission(&waiting, |&m| Some(m), &pool, &running, &warmed, busy), Admission::Fast(0));
-        pool.release_n(2);
+        assert!(pool.release_n(2));
         running[pm.index()] = 0;
         assert_eq!(cold_admission(&waiting, |&m| Some(m), &pool, &running, &warmed, busy), Admission::Start(1, 7));
     }

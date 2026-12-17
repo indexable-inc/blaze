@@ -139,7 +139,8 @@ fn decode(bytes: &[u8]) -> Result<Directory, &'static str> {
     if !rows.remainder().is_empty() || u32::try_from(rows.len()) != Ok(count) {
         return Err("wrong global shard directory length");
     }
-    let mut entries = Directory::with_capacity(rows.len());
+    let mut entries = Directory::new();
+    entries.try_reserve_exact(rows.len()).map_err(|_| "cannot allocate global shard directory")?;
     for row in rows {
         let identity = ContentId(row[..32].try_into().map_err(|_| "invalid global shard identity")?);
         if matches!(entries.last(), Some(last) if last.identity >= identity) {
@@ -430,7 +431,7 @@ mod pinned {
                         .map_err(|error| invalid(super::shard_refusal(error, "cannot read global shard extent")))?
                         .ok_or_else(|| invalid("missing global shard extent"))?;
                     verify_extent(&extent, ExtentFamily::PrivShard, entry.identity, key).map_err(invalid)?;
-                    Projection::Extent(core::ptr::from_ref(extent.bytes))
+                    Projection::Extent(extent.bytes as *const [u8])
                 }
                 ShardSlot::Record(key) => Projection::Record(key),
             };
@@ -440,8 +441,8 @@ mod pinned {
         projections.into_iter().map(|projection| {
             let bytes = match projection {
                 Projection::Extent(bytes) => bytes,
-                Projection::Record(key) => core::ptr::from_ref(owner.get(&blaze_cas::Key(key.0)).map_err(PlaceError::Snapshot)?
-                    .ok_or_else(|| invalid("missing global shard record"))?),
+                Projection::Record(key) => owner.get(&blaze_cas::Key(key.0)).map_err(PlaceError::Snapshot)?
+                    .ok_or_else(|| invalid("missing global shard record"))? as *const [u8],
             };
             Ok(Stored { _owner: owner.share(), bytes })
         }).collect()

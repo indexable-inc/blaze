@@ -99,20 +99,21 @@ impl Label {
 
     pub(crate) fn as_str(&self) -> &str {
         // Whole characters alone are written (`write_str`): the bytes are UTF-8.
-        core::str::from_utf8(&self.bytes[..usize::from(self.len)]).unwrap_or("")
+        self.bytes.get(..usize::from(self.len)).and_then(|bytes| core::str::from_utf8(bytes).ok()).unwrap_or("")
     }
 }
 
 impl fmt::Write for Label {
     fn write_str(&mut self, text: &str) -> fmt::Result {
         let at = usize::from(self.len);
-        let room = LABEL - at;
+        let room = LABEL.checked_sub(at).ok_or(fmt::Error)?;
         let mut take = text.len().min(room);
         while !text.is_char_boundary(take) {
             take -= 1;
         }
-        self.bytes[at..at + take].copy_from_slice(&text.as_bytes()[..take]);
-        self.len = (at + take) as u8;
+        let len = u8::try_from(at + take).map_err(|_| fmt::Error)?;
+        self.bytes.get_mut(at..at + take).ok_or(fmt::Error)?.copy_from_slice(&text.as_bytes()[..take]);
+        self.len = len;
         if take < text.len() { Err(fmt::Error) } else { Ok(()) }
     }
 }
@@ -239,7 +240,7 @@ impl SlowestRing {
         }
         if count < TOP_SLOWEST {
             self.items.copy_within(pos..count, pos + 1);
-            self.len = u8::try_from(count + 1).unwrap_or(TOP_SLOWEST as u8);
+            self.len = u8::try_from(count + 1).unwrap_or(u8::MAX);
         } else {
             self.items.copy_within(pos..TOP_SLOWEST - 1, pos + 1);
         }
@@ -1256,7 +1257,7 @@ pub(crate) fn fill_dashboard_snapshot(
             }
         }
     }
-    out.worker_count = u8::try_from(worker_len).unwrap_or(blaze_screen::MAX_WORKERS as u8);
+    out.worker_count = u8::try_from(worker_len).unwrap_or(u8::MAX);
 
     if known_sum == 0 && total_active == 0 && board.stage().is_none() {
         *out = blaze_screen::DashboardSnapshot::EMPTY;

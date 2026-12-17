@@ -109,7 +109,7 @@ fn item_cells_in<'a, A: core::alloc::Allocator + Copy>(
     }
     if !groups.is_empty() {
         groups.sort_unstable_by_key(|row| (row.0, row.1));
-        for rows in groups.chunk_by(|a, b| a.0 == b.0) {
+        for rows in crate::adjacent_runs(&groups, |a, b| a.0 == b.0) {
             let Some(first) = rows.first() else { continue };
             let mut full = blaze_ids::Hasher::new("blaze-cli member definition alternatives 1");
             let mut head = blaze_ids::Hasher::new("blaze-cli member signature alternatives 1");

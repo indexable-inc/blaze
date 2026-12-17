@@ -804,7 +804,10 @@ struct Reader {
 }
 
 /// Keeps the arena behind copied queue descriptors alive without exposing the reader.
-pub(crate) struct QueueReader(std::rc::Rc<Reader>);
+pub(crate) struct QueueReader {
+    first: std::rc::Rc<Reader>,
+    additional: std::vec::Vec<std::rc::Rc<Reader>>,
+}
 
 impl Reader {
     /// The file at `path` under the checkout, held to the end of the command; `None` when
@@ -1951,8 +1954,16 @@ impl<'f> NamesWorld<'f> {
     /// views. Only descriptors backed by the reader or command may outlive this borrow.
     #[expect(unsafe_code, reason = "the queue must retain its reader lease until all workers join")]
     pub(crate) unsafe fn world_for_queue(&self, lease: &mut Option<QueueReader>) -> &World<'f> {
-        let held = lease.get_or_insert_with(|| QueueReader(std::rc::Rc::clone(&self.reader)));
-        assert!(std::rc::Rc::ptr_eq(&held.0, &self.reader), "mixed names worlds in one queue");
+        let held = lease.get_or_insert_with(|| QueueReader {
+            first: std::rc::Rc::clone(&self.reader),
+            additional: std::vec::Vec::new(),
+        });
+        // A queue borrowing another world must retain both arenas until its workers join.
+        if !std::rc::Rc::ptr_eq(&held.first, &self.reader)
+            && !held.additional.iter().any(|reader| std::rc::Rc::ptr_eq(reader, &self.reader))
+        {
+            held.additional.push(std::rc::Rc::clone(&self.reader));
+        }
         &self.world
     }
 
@@ -2013,7 +2024,7 @@ impl<'f> NamesWorld<'f> {
         collect_script_runs_with_links(
             self.graph,
             self.scripts.iter().filter_map(|(at, name)| {
-                let krate = &self.world.crates[*at];
+                let krate = self.world.crates.get(*at)?;
                 let blaze_world::Origin::Unit(unit) = krate.origin else { return None };
                 let script = self.graph.units.get(unit.index()).and_then(|unit| unit.build_script)?;
                 Some((name.subject, script, krate.side))
@@ -2122,7 +2133,9 @@ impl<'f> Names<'f> {
                 2 => crate::scripts::RanAs::Native,
                 _ => return Err(ListRefused::Fact { row: module.row, what: "a module's placement byte that no `RanAs` has" }),
             };
-            module_by_row[module.row].get_or_insert(modules.len());
+            module_by_row.get_mut(module.row).ok_or(ListRefused::Fact {
+                row: module.row, what: "a module outside the crate list",
+            })?.get_or_insert(modules.len());
             modules.push(ModuleAt { subject: ContentId(module.subject), crate_at: module.row, ran_as });
         }
         let mut modules_by_package = blaze_own::Vec::from_iter_in(0..modules.len(), heap);
@@ -2133,8 +2146,9 @@ impl<'f> Names<'f> {
         // The list holds them sorted by (subject, row) (crate_list.rs `open` checks it).
         let mut script_placed = blaze_own::Vec::with_capacity_in(scripts.len(), heap);
         for (at, _) in scripts.iter() {
-            let index = module_by_row[*at].ok_or(ListRefused::Fact { row: *at, what: "a crate that reads a build script's run with no module lookup (ruling D115 (3))" })?;
-            script_placed.push(modules[index].ran_as);
+            let module = module_by_row.get(*at).copied().flatten().and_then(|index| modules.get(index))
+                .ok_or(ListRefused::Fact { row: *at, what: "a crate that reads a build script's run with no module lookup (ruling D115 (3))" })?;
+            script_placed.push(module.ran_as);
         }
         // The public crates, in the list's order, then their runs placed on the wasm path (as
         // [`world`] tells them: ruling D115 sharing (i)). Both `CrateScope` and `ImplBucket`
@@ -2474,7 +2488,7 @@ impl Names<'_> {
 
     /// The module lookup the script read by the crate at world index `at` Needs.
     pub(crate) fn script_module_of(&self, at: usize) -> Option<ModuleAt> {
-        self.module_by_row.get(at).copied().flatten().map(|index| self.modules[index])
+        self.module_by_row.get(at).copied().flatten().and_then(|index| self.modules.get(index).copied())
     }
 
     /// The build-script module lookup of `subject`, if it is one (else a proc-macro crate's):
@@ -2503,7 +2517,7 @@ impl Names<'_> {
         let mut tally = Tally::new();
         let packs = if made.has_open_packs() { blaze_world::crate_list::Packs::Compared } else { blaze_world::crate_list::Packs::Skipped };
         blaze_world::crate_list::each_difference(world, &self.list, packs, &mut |differs| {
-            let krate = differs.at.map(|at| (at, world.crates[at].input.name));
+            let krate = differs.at.and_then(|at| world.crates.get(at).map(|krate| (at, krate.input.name)));
             tally.note(krate, ListedFact::List(differs.fact), FactValue::of_shown(differs.list), FactValue::of_shown(differs.world));
         });
         for (at, krate) in world.crates.iter().enumerate() {

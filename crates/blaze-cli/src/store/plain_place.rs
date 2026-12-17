@@ -55,41 +55,31 @@ pub(crate) const STORE_ROOT: &str = blaze_paths::home::names::STORE;
 /// goes through this constant, and a bump of either form moves it, so a blaze of a new form
 /// makes its own folder beside the old, and none stops because another wrote a store.
 //
-// Stable const code, no unsafe: `STORE_DIR_JOINED.bytes` is a constant of a type with no
-// `Drop` and no interior mutability, so a borrow of it is promoted to `'static` (RFC 1414);
-// `split_at` and `str::from_utf8` are `const fn`, and a name that is not UTF-8 fails the build.
-pub(crate) const STORE_DIR: &str = match core::str::from_utf8(STORE_DIR_JOINED.bytes.split_at(STORE_DIR_JOINED.len).0) {
+// Keep the exact array length so no const slice split is needed on Stage 0.
+pub(crate) const STORE_DIR: &str = match core::str::from_utf8(&STORE_DIR_BYTES) {
     Ok(it) => it,
-    Err(_) => panic!("the store's place is UTF-8"),
+    Err(_) => "",
 };
+const _: () = assert!(STORE_DIR.len() == STORE_DIR_BYTES.len());
 
-const STORE_DIR_JOINED: Joined = Joined::of(STORE_ROOT, PlaceName::THIS.as_str());
-
-/// Two names joined by a `/`, made at compile time (no allocator: rule 11).
-struct Joined {
-    bytes: [u8; 64],
-    len: usize,
-}
-
-impl Joined {
-    const fn of(root: &str, leaf: &str) -> Joined {
-        let (root, leaf) = (root.as_bytes(), leaf.as_bytes());
-        assert!(root.len() + 1 + leaf.len() <= 64, "a store's place is short");
-        let mut bytes = [0u8; 64];
-        let mut i = 0;
-        while i < root.len() {
-            bytes[i] = root[i];
-            i += 1;
-        }
-        bytes[i] = b'/';
-        let mut j = 0;
-        while j < leaf.len() {
-            bytes[i + 1 + j] = leaf[j];
-            j += 1;
-        }
-        Joined { bytes, len: root.len() + 1 + leaf.len() }
+const STORE_DIR_LEN: usize = STORE_ROOT.len() + 1 + PlaceName::THIS.as_str().len();
+const STORE_DIR_BYTES: [u8; STORE_DIR_LEN] = {
+    let (root, leaf) = (STORE_ROOT.as_bytes(), PlaceName::THIS.as_str().as_bytes());
+    assert!(STORE_DIR_LEN <= 64, "a store's place is short");
+    let mut bytes = [0u8; STORE_DIR_LEN];
+    let mut i = 0;
+    while i < root.len() {
+        bytes[i] = root[i];
+        i += 1;
     }
-}
+    bytes[i] = b'/';
+    let mut j = 0;
+    while j < leaf.len() {
+        bytes[i + 1 + j] = leaf[j];
+        j += 1;
+    }
+    bytes
+};
 
 // Every drive record is filed under [`ReservedTag::Drive`] in the plain store's index (the
 // drive record's own head says which drive kind it is), and an expansion record (blaze-scope

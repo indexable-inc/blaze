@@ -98,8 +98,8 @@ pub(crate) fn summary(facts: &Facts) -> [u8; SUMMARY_BYTES] {
     out
 }
 
-fn word(bytes: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+fn word(bytes: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(bytes.get(at..)?.get(..4)?.try_into().ok()?))
 }
 
 /// The facts a summary holds; `None`: not a summary of this form.
@@ -113,7 +113,7 @@ fn facts_of(bytes: &[u8]) -> Option<Facts> {
         replayable: bytes[4] & 4 != 0,
         lints_skipped: bytes[4] & 8 != 0,
     };
-    Some(Facts { files: word(bytes, 0), printed, findings: word(bytes, 5), owed: word(bytes, 9) })
+    Some(Facts { files: word(bytes, 0)?, printed, findings: word(bytes, 5)?, owed: word(bytes, 9)? })
 }
 
 /// The store key of a root's bytes.
@@ -1317,23 +1317,25 @@ impl<D: Driver, S: Sharing> StoreSink<'_, '_, '_, '_, D, S> {
         cas_buf.clear();
         cas_buf.reserve(records.len() + 1);
         cas_buf.push(blaze_cas::Key(owner.0));
-        for group in records.chunk_by(|a, b| {
+        for group in crate::adjacent_runs(records, |a, b| {
             a.1 == b.1 && a.0.kind == blaze_drive::Kind::Signature && b.0.kind == blaze_drive::Kind::Signature
         }) {
-            let (name, record) = group[0];
+            let Some(&(name, record)) = group.first() else { continue };
             cas_buf.push(blaze_cas::Key(record.0));
             let start = cas_buf.len();
             let (owned, shared) = verify_page_record(self.lent, name, record, cas_buf)?;
             if !shared && group.iter().any(|&(task, _)| task != name) {
                 return Err(PublishError::InvalidPayload { record, what: "unshared signature belongs to another task" });
             }
+            let children = cas_buf.get(start..).ok_or(PublishError::InvalidPayload { record, what: "missing child records" })?;
             if group.iter().any(|&(task, _)| self.store.is_toolchain(task)) {
-                for child in &cas_buf[start..] {
+                for child in children {
                     self.store.keep_with_toolchain(Key(child.0)).map_err(PublishError::Command)?;
                 }
             }
             if owned != 0 {
-                let index = self.lent.index_beside(blaze_cas::Key(record.0), &cas_buf[start..start + owned]).map_err(PublishError::Cas)?;
+                let prefix = children.get(..owned).ok_or(PublishError::InvalidPayload { record, what: "invalid owned child count" })?;
+                let index = self.lent.index_beside(blaze_cas::Key(record.0), prefix).map_err(PublishError::Cas)?;
                 cas_buf.push(index);
             }
         }

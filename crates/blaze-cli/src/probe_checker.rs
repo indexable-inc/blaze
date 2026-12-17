@@ -732,7 +732,12 @@ impl BlazeProbeChecker {
             kept_items.push(i_bytes);
             kept_items_proofs.push(items_record::VerifiedItems::check_header(i_bytes).ok());
             kept_proc_macros.push(u.implicit.proc_macro);
-            kept_tc_packs.push(Some(tc_packs[tc_idx]));
+            let Some(&pack) = tc_packs.get(tc_idx) else {
+                return ProbeAnswer::Unknown(Cause::Sysroot {
+                    krate: GuardedString::from_str_in(u.name, alloc),
+                });
+            };
+            kept_tc_packs.push(Some(pack));
             kept_mapped_expansions.push(Some(exp_v2));
         }
 

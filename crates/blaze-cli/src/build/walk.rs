@@ -1328,7 +1328,7 @@ impl<D: blaze_core::Driver> BatchWalkHost<crate::run_ids::Runnable, crate::engin
         self.used_parallel = true;
         // The pool gives us one dispatch opportunity per row. Inline rows
         // still consume one opportunity, after all jobs in this group.
-        let rows = self.dispatch.admit(row, self.window.limit(self.walk.len()));
+        let rows = self.dispatch.try_admit(row, self.window.limit(self.walk.len()))?;
         for at in rows {
             // Reject a gap or full window before prepare_row can begin a
             // Pending that would then have nowhere to retire or be cancelled.
@@ -1365,7 +1365,7 @@ impl<D: blaze_core::Driver> BatchWalkHost<crate::run_ids::Runnable, crate::engin
                         && matches!(self.ids.grain(job.order.tabled),
                             Some(crate::run_ids::Grain::Dependency | crate::run_ids::Grain::Toolchain));
                     // Same instance-size proxy as seed_export_walk_roots.
-                    self.dispatch.push(at, needs_body, job.name.len(), job);
+                    self.dispatch.try_push(at, needs_body, job.name.len(), job)?;
                 }
             }
             self.drain_ready()?;
@@ -2393,7 +2393,7 @@ pub(super) fn attribute_parallel_verify_ns(walk_par_wall_ns: u64, worker_verify_
     }
     let verify = u128::from(worker_verify_ns);
     let total = verify + u128::from(worker_make_ns);
-    (u128::from(walk_par_wall_ns) * verify / total) as u64
+    u64::try_from(u128::from(walk_par_wall_ns) * verify / total).unwrap_or(u64::MAX)
 }
 
 /// Accumulated row counts produced during the reachability walk phases of `export_program`.

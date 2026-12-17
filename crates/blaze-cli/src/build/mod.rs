@@ -613,6 +613,19 @@ struct ExportSummary<'f> {
     phase_telemetry: Option<crate::code_pool::PhaseSnapshot>,
 }
 
+/// Validate contiguous export partitions before handing disjoint slices to workers.
+pub(crate) fn validate_splits(buf_len: usize, splits: &[usize], results_len: usize) -> Result<(), RunnerError> {
+    if splits.first() != Some(&0) || splits.last() != Some(&buf_len)
+        || !splits.windows(2).all(|pair| matches!(pair, [a, b] if a <= b))
+        || results_len < splits.len().saturating_sub(1)
+    {
+        return Err(RunnerError {
+            scope: "export", task: "invalid slice partition", kind: RunnerErrorKind::Failed,
+        });
+    }
+    Ok(())
+}
+
 pub(crate) fn runner_error(error: TaskError) -> RunnerError {
     let kind = match error.why {
         TaskWhy::Failed(_) => RunnerErrorKind::Failed,

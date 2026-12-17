@@ -234,8 +234,8 @@ fn discover_one_tree(
     };
     let Some(view) = view else { return };
     let lo = pack_targets_slice.partition_point(|t| t.tree < tree);
-    let hi = lo + pack_targets_slice[lo..].partition_point(|t| t.tree == tree);
-    let targets = &pack_targets_slice[lo..hi];
+    let Some(tail) = pack_targets_slice.get(lo..) else { return };
+    let Some(targets) = tail.get(..tail.partition_point(|t| t.tree == tree)) else { return };
     for entry in view.entries() {
         if entry.mode == Mode::Submodule || !edition::is_source_path(entry.path) || entry.raw_len > MAX_SINGLE_PREPARSE_BYTES {
             continue;

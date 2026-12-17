@@ -132,10 +132,13 @@ pub(super) struct Schedule {
 }
 
 impl Tasks {
-    fn record(&mut self, id: NodeId, name: Name, stage: Stage, bytes: u64) {
-        debug_assert_eq!(id.0 as usize, self.rows.len());
+    fn record(&mut self, id: NodeId, name: Name, stage: Stage, bytes: u64) -> Result<(), CliError> {
+        if id.0 as usize != self.rows.len() {
+            return Err(CliError::Text { what: "non-contiguous check schedule node" });
+        }
         self.ids.insert(name, id);
         self.rows.push(Row { name, stage, bytes, longest_body: 0, order: None });
+        Ok(())
     }
 
     /// Read item spans once per file. The persisted part's place is the corresponding
@@ -179,8 +182,9 @@ impl Tasks {
                 // view hashing. Build one collision index only if an extra view is needed.
                 if plan.iter().any(|p| p.name.kind == Kind::BodyCheck && !parts.contains_key(&p.name)) {
                     let index = self.view_index.get_or_insert_with(|| UnitViews::new(&self.list, *self.views.allocator()));
-                    for &(_, _, c) in &self.producers[producers.clone()] {
-                        let view = *self.views[c].get_or_insert_with(|| index.view(c));
+                    for &(_, _, c) in self.producers.get(producers.clone()).ok_or(CliError::Text { what: "invalid view producers" })? {
+                        let slot = self.views.get_mut(c).ok_or(CliError::Text { what: "invalid check schedule view" })?;
+                        let view = *slot.get_or_insert_with(|| index.view(c));
                         for part in record.parts.iter().filter(|p| p.name.kind == Kind::BodyCheck) {
                             parts.insert(at_view(part.name, UnitView::At(view)), part.place);
                         }
@@ -190,7 +194,8 @@ impl Tasks {
         }
         for kind in [Kind::Signature, Kind::BodyCheck] {
             deps.clear();
-            deps.extend(self.producers[producers.clone()].iter().map(|&(scope, table, _)| {
+            let sources = self.producers.get(producers.clone()).ok_or(CliError::Text { what: "invalid task producers" })?;
+            deps.extend(sources.iter().map(|&(scope, table, _)| {
                 if kind == Kind::Signature { scope } else { table }
             }));
             for task in plan.iter().filter(|p| p.name.kind == kind) {
@@ -213,12 +218,12 @@ impl Tasks {
                     let id = add(bytes, deps, root)?;
                     if kind == Kind::BodyCheck {
                         for dep in deps.iter() {
-                            let row = &mut self.rows[dep.0 as usize];
+                            let row = self.rows.get_mut(dep.0 as usize).ok_or(CliError::Text { what: "invalid schedule dependency" })?;
                             row.longest_body = row.longest_body.max(bytes);
                         }
                     }
                     deps.truncate(initial);
-                    self.record(id, task.name, task.phase.stage, bytes);
+                    self.record(id, task.name, task.phase.stage, bytes)?;
                     id
                 };
                 if kind == Kind::Signature {
@@ -273,21 +278,23 @@ impl Schedule {
         let mut active = Vec::from_elem_in(false, count, frame);
         for task in planned.iter().filter(|p| p.phase.stage == Stage::Names) {
             if let Ok(at) = index.scope_by_name.binary_search_by_key(&task.name, |&(name, _)| name) {
-                active[index.scope_by_name[at].1 as usize] = true;
+                *active.get_mut(index.scope_by_name[at].1 as usize)
+                    .ok_or(CliError::Text { what: "invalid active scope index" })? = true;
             }
         }
         let mut units = Vec::with_capacity_in(count, frame);
-        for (c, &cost) in bytes.iter().enumerate() {
+        for (c, (&cost, &name)) in bytes.iter().zip(index.scope_names.iter()).enumerate() {
             let scope = builder.add_node(cost);
-            tasks.record(scope, index.scope_names[c], Stage::Names, cost);
+            tasks.record(scope, name, Stage::Names, cost)?;
             let table = builder.add_node(cost);
-            tasks.record(table, index.impl_names[c], Stage::Heads, cost);
+            let &table_name = index.impl_names.get(c).ok_or(CliError::Text { what: "missing check schedule impl table" })?;
+            tasks.record(table, table_name, Stage::Heads, cost)?;
             units.push((scope, table));
         }
         let mut direct = Vec::new_in(frame);
-        for (c, &(scope, table)) in units.iter().enumerate() {
+        for (c, (&(scope, table), &is_active)) in units.iter().zip(active.iter()).enumerate() {
             builder.add_edge(scope, table).map_err(EngineCheckError::Schedule)?;
-            if active[c] {
+            if is_active {
                 direct.clear();
                 direct.extend(crate::engine_names::edges_listed(list, c));
                 direct.sort_unstable();
@@ -301,24 +308,25 @@ impl Schedule {
             // Target toolchain tables additionally read implicit sysroot scopes. For a
             // partial edit, a standing scope can cut the path to another planned producer.
             let closure = index.closure_slice(c);
-            if list.toolchain(c) || !active[c] || closure.iter().any(|&dep| !active[dep as usize]) {
+            if list.toolchain(c) || !is_active || closure.iter().any(|&dep| active.get(dep as usize) != Some(&true)) {
                 for &dep in closure {
                     if dep as usize != c {
-                        builder.add_edge(units[dep as usize].0, table).map_err(EngineCheckError::Schedule)?;
+                        let unit = units.get(dep as usize).ok_or(CliError::Text { what: "invalid check schedule closure" })?;
+                        builder.add_edge(unit.0, table).map_err(EngineCheckError::Schedule)?;
                     }
                 }
             }
         }
         for (fi, &(file, _, _)) in index.file_members_index.iter().enumerate() {
             let start = tasks.producers.len();
-            tasks.producers.extend(index.file_members_at(fi).iter().map(|&c| {
-                let (scope, table) = units[c as usize];
-                (scope, table, c as usize)
-            }));
+            for &c in index.file_members_at(fi) {
+                let &(scope, table) = units.get(c as usize).ok_or(CliError::Text { what: "invalid schedule file member" })?;
+                tasks.producers.push((scope, table, c as usize));
+            }
             tasks.owners.insert(file, start..tasks.producers.len());
         }
         let mut scratch = FileScratch::new(frame);
-        for group in planned.chunk_by(|a, b| a.file == b.file) {
+        for group in crate::adjacent_runs(planned, |a, b| a.file == b.file) {
             tasks.file(group, outlined, reachable, None, &mut scratch, |weight, deps, root| {
                 let id = builder.add_node(weight);
                 for &dep in deps {
@@ -342,7 +350,7 @@ impl Schedule {
             next: 0,
             selective: reachable.is_some(),
         };
-        schedule.poll();
+        schedule.poll()?;
         #[cfg(test)]
         super::r4_tests::reachability::observe_schedule(&schedule, planned);
         Ok(schedule)
@@ -370,14 +378,16 @@ impl Schedule {
         owner: Option<Name>,
         frame: &Frame,
     ) -> Result<(), CliError> {
-        debug_assert!(now.iter().all(|p| p.file == file));
+        if now.iter().any(|p| p.file != file) {
+            return Err(CliError::Text { what: "mixed files in check schedule admission" });
+        }
         let first = self.tasks.rows.len();
         self.tasks.file(now, outlined, reachable, owner, &mut FileScratch::new(frame), |weight, deps, root| {
             self.scheduler.add_node_with_deps(weight, deps, root).map_err(EngineCheckError::Schedule)
         })?;
         let owner = if self.tasks.owners.contains_key(&file) { Some(file) } else { owner };
         if let Some(owner) = owner {
-            for row in &self.tasks.rows[first..] {
+            for row in self.tasks.rows.iter().skip(first) {
                 if row.stage == Stage::Bodies {
                     self.added_body_owners.insert(row.name, owner);
                 }
@@ -390,12 +400,13 @@ impl Schedule {
         self.added_body_owners.get(&name).copied()
     }
 
-    fn poll(&mut self) {
+    fn poll(&mut self) -> Result<(), CliError> {
         while let Some(id) = self.scheduler.poll_ready() {
-            self.tasks.rows[id.0 as usize].order = Some(self.next);
-            self.next += 1;
+            self.tasks.rows.get_mut(id.0 as usize).ok_or(CliError::Text { what: "invalid ready schedule node" })?.order = Some(self.next);
+            self.next = self.next.checked_add(1).ok_or(CliError::Text { what: "schedule order exceeds u32" })?;
             self.claimed.push(id);
         }
+        Ok(())
     }
 
     /// A poll claims a row for the coordinator, not a worker slot. Retire it only when
@@ -404,11 +415,12 @@ impl Schedule {
         let mut read = 0;
         let mut kept = 0;
         loop {
-            self.poll();
+            self.poll()?;
             while read < self.claimed.len() {
                 let id = self.claimed[read];
                 read += 1;
-                if unsettled(self.tasks.rows[id.0 as usize].name) {
+                let row = self.tasks.rows.get(id.0 as usize).ok_or(CliError::Text { what: "invalid claimed schedule node" })?;
+                if unsettled(row.name) {
                     self.claimed[kept] = id;
                     kept += 1;
                 } else {
@@ -424,10 +436,10 @@ impl Schedule {
 
     pub(super) fn preferred(&self) -> Option<Stage> {
         self.claimed.iter().filter_map(|&id| {
-            let row = &self.tasks.rows[id.0 as usize];
+            let row = self.tasks.rows.get(id.0 as usize)?;
             (row.stage != Stage::Names).then_some((
                 self.scheduler.is_reachable(id),
-                row.bytes + row.longest_body,
+                row.bytes.saturating_add(row.longest_body),
                 core::cmp::Reverse(id),
                 row.stage,
             ))
@@ -436,7 +448,7 @@ impl Schedule {
 
     pub(super) fn ready(&self, name: Name) -> bool {
         // Made rows admitted during engine revalidation are absent from the input plan.
-        self.tasks.ids.get(&name).map_or(true, |id| self.tasks.rows[id.0 as usize].order.is_some())
+        self.tasks.ids.get(&name).map_or(true, |id| self.tasks.rows.get(id.0 as usize).and_then(|row| row.order).is_some())
     }
 
     pub(super) fn reachable(&self, name: Name) -> bool {
@@ -447,7 +459,7 @@ impl Schedule {
         let id = self.tasks.ids.get(&name)?;
         // The pipeline may settle standing names inside its first admit(). Delayed
         // scopes still get the demand bit and retain their measured preparse priority.
-        let priority = self.tasks.rows[id.0 as usize].order.map_or(0, |order| u32::MAX - order);
+        let priority = self.tasks.rows.get(id.0 as usize)?.order.map_or(0, |order| u32::MAX - order);
         let reachable = self.selective && self.scheduler.is_reachable(*id);
         Some((u64::from(reachable) << 63) | u64::from(priority))
     }
@@ -561,20 +573,37 @@ impl<T> BodyEmitScheduler<T> {
         Self { through: first, width: workers.clamp(1, 16), dirty: false, jobs: Vec::new_in(alloc) }
     }
 
-    pub(crate) fn admit(&mut self, row: usize, limit: usize) -> core::ops::Range<usize> {
+    pub(crate) fn try_admit(&mut self, row: usize, limit: usize) -> Result<core::ops::Range<usize>, CliError> {
         let start = self.through;
-        assert!(row <= start && start <= limit);
+        if row > start || start > limit {
+            return Err(CliError::Text { what: "invalid body emission window" });
+        }
         if row == start {
-            assert!(self.jobs.is_empty());
+            if !self.jobs.is_empty() {
+                return Err(CliError::Text { what: "body emission window still has pending jobs" });
+            }
             self.through = limit.min(start.saturating_add(self.width));
         }
-        start..self.through
+        Ok(start..self.through)
     }
 
-    pub(crate) fn push(&mut self, row: usize, needs_body: bool, weight: usize, job: T) {
-        assert!(self.jobs.len() < self.width && row < self.through);
+    pub(crate) fn try_push(&mut self, row: usize, needs_body: bool, weight: usize, job: T) -> Result<(), CliError> {
+        if self.jobs.len() >= self.width || row >= self.through {
+            return Err(CliError::Text { what: "job outside body emission window" });
+        }
         self.jobs.push((needs_body, weight, core::cmp::Reverse(row), job));
         self.dirty = true;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn admit(&mut self, row: usize, limit: usize) -> core::ops::Range<usize> {
+        self.try_admit(row, limit).expect("valid body emission window")
+    }
+
+    #[cfg(test)]
+    pub(crate) fn push(&mut self, row: usize, needs_body: bool, weight: usize, job: T) {
+        self.try_push(row, needs_body, weight, job).expect("valid body emission job");
     }
 
     pub(crate) fn dispatch(&mut self) -> Option<T> {

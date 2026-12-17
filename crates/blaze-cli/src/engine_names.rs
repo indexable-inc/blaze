@@ -386,7 +386,7 @@ struct LiveScopes<'f> {
 impl<'f> LiveScopes<'f> {
     fn slot(&self, name: Name) -> Option<&'f bstd::sync::PublishOnce<LiveScope<'f>>> {
         let at = self.slots.binary_search_by_key(&name, |row| row.0).ok()?;
-        Some(&self.slots[at].1)
+        self.slots.get(at).map(|slot| &slot.1)
     }
 
     fn get(&self, name: Name) -> Option<&'f LiveScope<'f>> {
@@ -401,17 +401,19 @@ impl<'f> LiveScopes<'f> {
         let size = head.len().checked_add(payload.len()).and_then(|len| len.checked_add(align - 1))
             .filter(|&len| isize::try_from(len).is_ok())
             .ok_or_else(|| CliError::Text { what: "a live CrateScope record exceeded the address space" })?;
-        let mut buffer = Vec::<u8, _>::with_capacity_in(size, frame);
+        let mut buffer = Vec::<u8, _>::try_with_capacity_in(size, frame)
+            .map_err(|_| CliError::Text { what: "the live CrateScope record exceeded its frame" })?;
         let pad = buffer.as_ptr().align_offset(align);
         buffer.resize(pad, 0u8);
         buffer.extend_from_slice(head);
         buffer.extend_from_slice(payload);
-        let bytes: &'f [u8] = &buffer.into_bump_slice()[pad..];
+        let invalid = || CliError::Text { what: "invalid bounds in the live CrateScope record" };
+        let bytes: &'f [u8] = buffer.into_bump_slice().get(pad..).ok_or_else(invalid)?;
         let head_len = head.len();
-        let sections = crate::names::sections::sections(&bytes[head_len..])
+        let sections = crate::names::sections::sections(bytes.get(head_len..).ok_or_else(invalid)?)
             .map_err(|_| CliError::Text { what: "the newly resolved CrateScope payload has invalid sections" })?;
         slot.set(LiveScope { key, global, bytes, head_len, sections }).map_err(|_| EngineCheckError::Twice { task: name })?;
-        Ok(&bytes[..head_len])
+        bytes.get(..head_len).ok_or_else(invalid)
     }
 }
 
@@ -854,7 +856,9 @@ impl<'f> NamesStage<'f> {
         for unit in crate::engine_seeds::crates_unasked(list) {
             if unit.closed {
                 if let Some(at) = list.find(unit.key) {
-                    closed[at] = unit.toolchain || list.public(at);
+                    if let Some(slot) = closed.get_mut(at) {
+                        *slot = unit.toolchain || list.public(at);
+                    }
                 }
             }
         }
@@ -1015,23 +1019,25 @@ impl<'f> NamesStage<'f> {
         walk.post.clear();
         walk.post.push((at, false));
         while let Some((index, expanded)) = walk.post.pop() {
-            if walk.ready[index].0 == walk.generation { continue; }
+            let Some(&(generation, _)) = walk.ready.get(index) else { return false };
+            if generation == walk.generation { continue; }
             let edges = || edges_listed(list, index);
             let settled = if expanded {
-                edges().all(|g| walk.ready[g] == (walk.generation, true))
+                edges().all(|g| walk.ready.get(g) == Some(&(walk.generation, true)))
             } else if names.script_of(index).map_or(false, &mut *pending)
                 || macro_module_of(list, index).map_or(false, &mut *pending)
-                || edges().any(|g| pending(self.crate_names[g]))
+                || edges().any(|g| self.crate_names.get(g).map_or(true, |&name| pending(name)))
             {
                 false
             } else {
                 walk.post.push((index, true));
-                walk.post.extend(edges().filter(|&g| walk.ready[g].0 != walk.generation).map(|g| (g, false)));
+                walk.post.extend(edges().filter(|&g| walk.ready.get(g).map_or(true, |entry| entry.0 != walk.generation)).map(|g| (g, false)));
                 continue;
             };
-            walk.ready[index] = (walk.generation, settled);
+            let Some(slot) = walk.ready.get_mut(index) else { return false };
+            *slot = (walk.generation, settled);
         }
-        walk.ready[at].1
+        walk.ready.get(at) == Some(&(walk.generation, true))
     }
 
     /// One `CrateScope` task a crate of the world (or the active scoped closure), at its depth
@@ -1112,7 +1118,7 @@ impl<'f> NamesStage<'f> {
         let mut target_crates = Vec::with_capacity_in(tasks.len(), Global);
         for task in tasks.iter() {
             if let Some(at) = names.crate_at(task.planned.name.subject) {
-                if !self.closed[at] {
+                if !*self.closed.get(at).ok_or(CliError::Text { what: "invalid Names target crate index" })? {
                     target_crates.push(at);
                 }
             }
@@ -1150,7 +1156,7 @@ impl<'f> NamesStage<'f> {
             tasks.len(),
             |_| core::iter::empty::<usize>(),
             |ti| {
-                let Some(at) = names.crate_at(tasks[ti].planned.name.subject) else {
+                let Some(at) = tasks.get(ti).and_then(|task| names.crate_at(task.planned.name.subject)) else {
                     return 1;
                 };
                 lpt_heights
@@ -1161,7 +1167,10 @@ impl<'f> NamesStage<'f> {
                     .unwrap_or(1)
             },
         )
-        .map_err(|stuck| EngineCheckError::Cycle { krate: tasks[stuck].planned.name })?;
+        .map_err(|stuck| match tasks.get(stuck) {
+            Some(task) => CliError::from(EngineCheckError::Cycle { krate: task.planned.name }),
+            None => CliError::Text { what: "invalid Names cycle index" },
+        })?;
         {
             let slots = Vec::from_iter_in((0..crates.len()).map(|_| OnceLock::new()), wave);
             let inputs = WaveInputs { crates, all, names: &self.crate_names, made: &self.made, failed_out, slots: &slots };
@@ -1185,7 +1194,7 @@ impl<'f> NamesStage<'f> {
             let dispatch = (|| -> Result<(), CliError> {
                 while let Some(i) = kahn.pop_ready() {
                     if board.stopping().is_some() { break; }
-                    let task = &tasks[i];
+                    let task = tasks.get(i).ok_or(CliError::Text { what: "invalid ready Names task index" })?;
                     let name = task.planned.name;
                     self.admissions.admit(name)?;
                     let Some(at) = names.crate_at(name.subject) else {
@@ -1227,11 +1236,15 @@ impl<'f> NamesStage<'f> {
                     };
                     // The first visit maps this branch for the entire wave. A worker starts
                     // only after every slot reachable from its crate has been published.
-                    if gate.is_ok() { stack.extend(edges_of(&crates[at], all, at)); }
+                    let current = crates.get(at).ok_or(CliError::Text { what: "invalid Names crate index" })?;
+                    if gate.is_ok() { stack.extend(edges_of(current, all, at)); }
                     while let Some(g) = stack.pop() {
-                        if slots[g].get().is_some() { continue; }
-                        let (input, _) = lookup(inputs.made, name, inputs.names[g], failed_out)?;
-                        let krate_g = crates.get(g).map_or("", |c| c.input.name);
+                        let invalid = || CliError::Text { what: "invalid Names dependency index" };
+                        let slot = slots.get(g).ok_or_else(invalid)?;
+                        if slot.get().is_some() { continue; }
+                        let (input, _) = lookup(inputs.made, name, *inputs.names.get(g).ok_or_else(invalid)?, failed_out)?;
+                        let dependency = crates.get(g).ok_or_else(invalid)?;
+                        let krate_g = dependency.input.name;
                         let bytes = if input.out == failed_out {
                             Mapped::Failed
                         } else if let Some((lazy, defined)) = self.sidecars.upstream(
@@ -1256,14 +1269,14 @@ impl<'f> NamesStage<'f> {
                                 Err(error) => Mapped::Unreadable(blaze_own::format_in!(&own, "{error}").into_bump_str()),
                             }
                         };
-                        slots[g].set(bytes).map_err(|_| EngineCheckError::Twice { task: input.name })?;
-                        stack.extend(edges_of(&crates[g], all, g));
+                        slot.set(bytes).map_err(|_| EngineCheckError::Twice { task: input.name })?;
+                        stack.extend(edges_of(dependency, all, g));
                     }
-                    let label = crate::engine_status::Label::of(crates[at].input.name);
+                    let label = crate::engine_status::Label::of(current.input.name);
                     let env = world.texts.crate_env(at).map(EnvLent::new);
-                    let probe = if let Some(target) = self.target.filter(|_| self.closed[at] && !oracle.on() && matches!(&gate, Ok(None))) {
+                    let probe = if let Some(target) = self.target.filter(|_| self.closed.get(at) == Some(&true) && !oracle.on() && matches!(&gate, Ok(None))) {
                         let deps = inputs.dependencies(at, name, wave)?;
-                        probe_scope(&cx, store, handles, task, &crates[at], names.list().env_facts(at), target, &deps, script, macro_module)?
+                        probe_scope(&cx, store, handles, task, current, names.list().env_facts(at), target, &deps, script, macro_module)?
                     } else {
                         Probe::default()
                     };
@@ -1303,7 +1316,7 @@ impl<'f> NamesStage<'f> {
                                 }
                                 Err(Blocked::Shelf(reason)) => {
                                     let why = Why::Refused { what: "a crate the toolchain shelf cannot build", rule: crate::names::RULE };
-                                    return Ok(fail(why, Some(blaze_own::format_in!(alloc, "crate `{}`: {reason}", crates[at].input.name))));
+                                    return Ok(fail(why, Some(blaze_own::format_in!(alloc, "crate `{}`: {reason}", current.input.name))));
                                 }
                                 Err(Blocked::Script(on)) | Err(Blocked::MacroModule(on)) => return Ok(fail(Why::Waited { on }, None)),
                                 Err(Blocked::ProcModule(message)) => {
@@ -1314,14 +1327,15 @@ impl<'f> NamesStage<'f> {
                             };
                             for dep in &mut deps {
                                 let g = dep.index;
-                                match inputs.slots[g].get().ok_or(EngineCheckError::MissingEntry { task: name, table: Table::MappedExports, key: dep.input.name })? {
+                                let dependency = crates.get(g).ok_or(EngineCheckError::MissingEntry { task: name, table: Table::WorldCrates, key: dep.input.name })?;
+                                match inputs.slots.get(g).and_then(|slot| slot.get()).ok_or(EngineCheckError::MissingEntry { task: name, table: Table::MappedExports, key: dep.input.name })? {
                                     Mapped::Lazy(lazy, has_exports) => {
                                         dep.exports = Some(ExportRef::Lazy(lazy));
-                                        dep.has_exports = *has_exports && !crates[g].proc_macro;
+                                        dep.has_exports = *has_exports && !dependency.proc_macro;
                                     }
                                     Mapped::Failed => {}
                                     Mapped::Unreadable(why) => {
-                                        let words = blaze_own::format_in!(alloc, "crate `{}`: the record of its dependency `{}`: {why}", crates[at].input.name, crates[g].input.name);
+                                        let words = blaze_own::format_in!(alloc, "crate `{}`: the record of its dependency `{}`: {why}", current.input.name, dependency.input.name);
                                         let failed = TaskFailure { name, why: Why::Refused { what: "a dependency's record", rule: crate::names::RULE } };
                                         return Ok(WorkerAnswer { done: crate::engine_tasks::failed_with(task, failure_reads(&deps, None, script, macro_module, alloc), alloc), result: Err((failed, Some(words))), scope_bytes: crate::names::metered::ScopeBytes::default() });
                                     }
@@ -1411,7 +1425,7 @@ impl<'f> NamesStage<'f> {
         self.parallel_stats.note_in_flight(kahn_stats.names_max_in_flight);
         order_completions(&mut answered);
         for (i, answer) in answered {
-            let task = &tasks[i];
+            let task = tasks.get(i).ok_or(CliError::Text { what: "invalid completed Names task index" })?;
             self.file(task, answer, buffer)?;
         }
         let depth = tasks.first().map_or(0, |task| task.planned.phase.wave);
@@ -1503,7 +1517,8 @@ impl<'f> NamesStage<'f> {
     /// The worker's record key and header, including filed resolution failures.
     pub(crate) fn publication(&self, name: Name) -> Result<(Key, &[u8]), EngineCheckError> {
         let scope = self.live.get(name).ok_or(EngineCheckError::MissingEntry { task: name, table: Table::WaveHeads, key: name })?;
-        Ok((scope.key, &scope.bytes[..scope.head_len]))
+        let header = scope.bytes.get(..scope.head_len).ok_or(EngineCheckError::MissingEntry { task: name, table: Table::WaveHeads, key: name })?;
+        Ok((scope.key, header))
     }
 
     pub(crate) fn live_names(&self) -> &'f dyn LiveNames {
@@ -2207,20 +2222,23 @@ impl<'j> ProducerWalk<'j> {
     fn start(&mut self, at: usize, count: usize) {
         self.seen.resize(count, false);
         for index in self.touched.drain(..) {
-            self.seen[index] = false;
+            if let Some(seen) = self.seen.get_mut(index) {
+                *seen = false;
+            }
         }
         self.stack.clear();
         self.stack.push(at);
     }
 
-    fn pop(&mut self) -> Option<usize> {
+    fn pop(&mut self) -> Result<Option<usize>, CliError> {
         while let Some(index) = self.stack.pop() {
-            if !core::mem::replace(&mut self.seen[index], true) {
+            let seen = self.seen.get_mut(index).ok_or(CliError::Text { what: "invalid Names producer index" })?;
+            if !core::mem::replace(seen, true) {
                 self.touched.push(index);
-                return Some(index);
+                return Ok(Some(index));
             }
         }
-        None
+        Ok(None)
     }
 }
 
@@ -2309,7 +2327,7 @@ impl<'j, 'a: 'j> WaitingName<'j, 'a> {
         let done: &'j bstd::sync::Flag = frame.alloc(bstd::sync::Flag::new());
         let output: &'j blaze_core::lock::Lock<Option<TimedName<'a>>> = frame.alloc(blaze_core::lock::Lock::new("engine.names.output", None));
         let notice = crate::engine_scripts::Notice::One { finished: done, waiter };
-        let label = crate::engine_status::Label::of(job.crates[job.at].input.name);
+        let label = crate::engine_status::Label::of(job.crates.get(job.at).map_or("<unknown crate>", |row| row.input.name));
         let checkout = crate::source_tree::CheckoutBinding::capture();
         let handle = scope.may_overlap("crate scope", crate::names::SCOPE_FRAME, move |cx| {
             let _notice = notice;
@@ -2443,7 +2461,7 @@ impl<'j, 'a: 'j> NamesQueue<'j, 'a> {
             // (an overwrite dropped the live task unjoined).
             match self.running.entry(name) {
                 blaze_own::btree::Entry::Vacant(slot) => {
-                    self.slots.take();
+                    self.slots.take()?;
                     slot.insert(waiting.start(self.frame));
                     let live = u32::try_from(self.running.len()).unwrap_or(u32::MAX);
                     if live > self.max_in_flight {
@@ -2478,7 +2496,7 @@ impl<'j, 'a: 'j> NamesQueue<'j, 'a> {
         // A bstd join may run unrelated jobs while the signalled closure is
         // returning. Take its published result now, join after both stages end.
         self.ended.push(run.handle);
-        self.slots.release();
+        self.slots.release()?;
         let timed = run.output.lock().take().ok_or_else(|| CliError::Text { what: "a Names worker ended before publishing its output (engine_names.rs)" })?;
         self.answered.insert(name, (run.task, timed));
         Ok(())
@@ -2537,7 +2555,9 @@ impl<'j, 'a: 'j> NamesQueue<'j, 'a> {
             },
             corrected: self.frame.alloc_slice_copy(world.texts.corrected()),
         });
-        let krate = columns.crates[at].input.name;
+        let invalid = || EngineCheckError::MissingEntry { task: name, table: Table::WorldCrates, key: name };
+        let current = columns.crates.get(at).ok_or_else(invalid)?;
+        let krate = current.input.name;
         #[cfg(test)]
         if let Some(clock) = crate::engine_scripts::runner_clock() { clock.names_entered(name, krate); }
         let script = names.script_of(at).map(|script| lookup(&stage.made, name, script, stage.failed_out)).transpose()?;
@@ -2560,8 +2580,8 @@ impl<'j, 'a: 'j> NamesQueue<'j, 'a> {
         let all = world.sysroot;
         // Its producers for the stage's critical path (engine_times.rs `Times::names_path`):
         // each direct dependency's Names task and its crate's Scripts task.
-        for g in edges_of(&columns.crates[at], all, at) {
-            self.edges.push((name, stage.crate_names[g]));
+        for g in edges_of(current, all, at) {
+            self.edges.push((name, *stage.crate_names.get(g).ok_or_else(invalid)?));
         }
         if let Some((input, _)) = script {
             self.edges.push((name, input.name));
@@ -2583,13 +2603,14 @@ impl<'j, 'a: 'j> NamesQueue<'j, 'a> {
         let mut exports = ReadExports { read, route };
         let mut unreadable: Option<(usize, &str)> = None;
         let mut needs_uncommitted_snap = false;
-        while let Some(g) = self.walk.pop() {
-            self.walk.stack.extend(edges_of(&columns.crates[g], all, g));
+        while let Some(g) = self.walk.pop()? {
+            let dependency = columns.crates.get(g).ok_or_else(invalid)?;
+            self.walk.stack.extend(edges_of(dependency, all, g));
             if g == at { continue; }
-            let (input, absent) = lookup(&stage.made, name, stage.crate_names[g], stage.failed_out)?;
+            let (input, absent) = lookup(&stage.made, name, *stage.crate_names.get(g).ok_or_else(invalid)?, stage.failed_out)?;
             let mut dep = Dependency { index: g, input, absent, has_exports: false, exports: None };
             if gate.is_ok() {
-                let krate_g = columns.crates.get(g).map_or("", |c| c.input.name);
+                let krate_g = dependency.input.name;
                 let early_digest = self
                     .early_digests
                     .get(g)
@@ -2629,7 +2650,7 @@ impl<'j, 'a: 'j> NamesQueue<'j, 'a> {
                 } else if let Some((lazy, defined)) = stage.sidecars.upstream(
                     cx, store, input, krate_g, self.frame, exports.read, &view,
                 )? {
-                    self.mapped[g] = Some((input, Mapped::Lazy(lazy, defined)));
+                    *self.mapped.get_mut(g).ok_or_else(invalid)? = Some((input, Mapped::Lazy(lazy, defined)));
                     dep.exports = Some(ExportRef::Lazy(lazy));
                     dep.has_exports = defined;
                 } else {
@@ -2730,13 +2751,14 @@ impl<'j, 'a: 'j> NamesQueue<'j, 'a> {
                     }
                 }
             }
-            dep.has_exports &= !columns.crates[g].proc_macro;
+            dep.has_exports &= !dependency.proc_macro;
             deps.push(dep);
         }
         deps.sort_unstable_by_key(|dep| dep.index);
         let deps: &'j [Dependency<'j>] = deps.into_bump_slice();
         if let Some((g, why)) = unreadable {
-            let words = blaze_own::format_in!(alloc, "crate `{krate}`: the record of its dependency `{}`: {why}", columns.crates[g].input.name);
+            let dependency = columns.crates.get(g).ok_or_else(invalid)?;
+            let words = blaze_own::format_in!(alloc, "crate `{krate}`: the record of its dependency `{}`: {why}", dependency.input.name);
             gate = Err((refused("a dependency's record"), Some(words)));
         }
         let source = if gate.is_ok() { world.texts.crate_env(at) } else { None };
@@ -2775,7 +2797,7 @@ impl<'j, 'a: 'j> NamesQueue<'j, 'a> {
             // identities become available only when its task is admitted.
             let mut target_crates = Vec::new_in(Global);
             for c in 0..columns.crates.len() {
-                if stage.closed[c] || world.refusal(c).is_some() {
+                if *stage.closed.get(c).ok_or_else(invalid)? || world.refusal(c).is_some() {
                     continue;
                 }
                 let uncached = c == at
@@ -2809,8 +2831,8 @@ impl<'j, 'a: 'j> NamesQueue<'j, 'a> {
                 .map_err(prepares_error)?);
             self.preparsed_outlines = Some(cache);
         }
-        let probe = if let Some(target) = stage.target.filter(|_| stage.closed[at] && !handles.oracle.on() && matches!(&gate, Ok(None))) {
-            probe_scope(cx, store, handles, &task, &columns.crates[at], names.list().env_facts(at), target, deps, script, macro_module)?
+        let probe = if let Some(target) = stage.target.filter(|_| stage.closed.get(at) == Some(&true) && !handles.oracle.on() && matches!(&gate, Ok(None))) {
+            probe_scope(cx, store, handles, &task, current, names.list().env_facts(at), target, deps, script, macro_module)?
         } else {
             Probe::default()
         };
@@ -2864,7 +2886,7 @@ impl<'j, 'a: 'j> NamesQueue<'j, 'a> {
         self.scratch.entry(task.planned.phase.wave).or_insert_with(|| Vec::new_in(self.frame)).push((timed.scratch, name));
         if self.order.is_empty() {
             while let Some((wave, mut scratch)) = self.scratch.pop_first() {
-                stage.memory.wave(wave, self.frame.committed() as u64, &mut scratch, self.width as u32);
+                stage.memory.wave(wave, self.frame.committed() as u64, &mut scratch, u32::try_from(self.width).unwrap_or(u32::MAX));
             }
         }
         Ok(())
@@ -2886,7 +2908,9 @@ impl<'j, 'a: 'j> NamesQueue<'j, 'a> {
                 error.get_or_insert(CliError::Pool(why));
             }
             drop(run.output.lock().take());
-            self.slots.release();
+            if let Err(why) = self.slots.release() {
+                error.get_or_insert(why);
+            }
         }
         while let Some(handle) = self.ended.pop() {
             if let Err(why) = handle.join(cx) {
@@ -3329,9 +3353,11 @@ impl Job<'_, '_> {
             let dependency = self.crates.get(g).ok_or(EngineCheckError::MissingEntry { task: name, table: Table::WorldCrates, key: name })?;
             let index = self.deps.binary_search_by_key(&g, |d| d.index)
                 .map_err(|_| EngineCheckError::Unseen { task: name, read: blaze_drive::key::crate_scope_name(&dependency.input.key) })?;
-            Ok(*positions[index].get_or_insert_with(|| {
+            let invalid = || EngineCheckError::MissingEntry { task: name, table: Table::WorldCrates, key: name };
+            let dep = *self.deps.get(index).ok_or_else(invalid)?;
+            Ok(*positions.get_mut(index).ok_or_else(invalid)?.get_or_insert_with(|| {
                 let next = order.len();
-                order.push(self.deps[index]);
+                order.push(dep);
                 order_proofs.push(verified_deps.get(index).copied().flatten());
                 next
             }))
@@ -3358,7 +3384,9 @@ impl Job<'_, '_> {
                 None => {
                     // A failed dependency's error record: a header and one empty root, made and
                     // checked here, for this crate alone.
-                    let source = self.crates[dep.index].input;
+                    let source = self.crates.get(dep.index).ok_or(EngineCheckError::MissingEntry {
+                        task: name, table: Table::WorldCrates, key: dep.input.name,
+                    })?.input;
                     let record = match blaze_scope::crate_scope::error_record(source.key, source.name, source.edition, local) {
                         Ok(record) => blaze_scope::resolve::aligned(&record, bump),
                         Err(error) => return Ok(refuse("a failed dependency's error record", blaze_own::format_in!(alloc, "crate `{}`: the error record of its failed dependency `{}`: {error:?}", input.name, source.name))),
@@ -4182,7 +4210,7 @@ fn shadowed_in_names<'b>(pool: NamesPool<'_>, names_bytes: &[u8], dep_exports: &
         || Vec::from_iter_in(names.modules().zip(0u32..).map(|(module, item_id)| {
             // NamesRecord stores a u32 module count and at most u16::MAX
             // 32-byte keys in each encoded ancestor list.
-            let byte_len = core::mem::size_of_val(names.chain(module).unwrap_or(&[])) as u32;
+            let byte_len = u32::try_from(core::mem::size_of_val(names.chain(module).unwrap_or(&[]))).unwrap_or(u32::MAX);
             ChunkItem {
                 item_id,
                 byte_start: 0, byte_len, weight: u64::from(byte_len).max(1),
@@ -5331,14 +5359,15 @@ impl WaveInputs<'_, '_> {
     /// In world-index order, as the engine handed the old resolver its additional inputs.
     fn dependencies<'d, 'a>(&self, at: usize, task: Name, alloc: blaze_own::Alloc<'a>) -> Result<Vec<Dependency<'d>, blaze_own::Alloc<'a>>, EngineCheckError> {
         let mut deps = Vec::new_in(alloc);
-        let mut stack = Vec::from_iter_in(edges_of(&self.crates[at], self.all, at), alloc);
+        let invalid = || EngineCheckError::MissingEntry { task, table: Table::WorldCrates, key: task };
+        let mut stack = Vec::from_iter_in(edges_of(self.crates.get(at).ok_or_else(invalid)?, self.all, at), alloc);
         let mut seen = Vec::from_elem_in(false, self.crates.len(), alloc);
-        seen[at] = true;
+        *seen.get_mut(at).ok_or_else(invalid)? = true;
         while let Some(g) = stack.pop() {
-            if core::mem::replace(&mut seen[g], true) { continue; }
-            let (input, absent) = lookup(self.made, task, self.names[g], self.failed_out)?;
+            if core::mem::replace(seen.get_mut(g).ok_or_else(invalid)?, true) { continue; }
+            let (input, absent) = lookup(self.made, task, *self.names.get(g).ok_or_else(invalid)?, self.failed_out)?;
             deps.push(Dependency { index: g, input, absent, has_exports: false, exports: None });
-            stack.extend(edges_of(&self.crates[g], self.all, g));
+            stack.extend(edges_of(self.crates.get(g).ok_or_else(invalid)?, self.all, g));
         }
         deps.sort_unstable_by_key(|dep| dep.index);
         Ok(deps)

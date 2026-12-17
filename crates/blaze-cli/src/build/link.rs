@@ -309,13 +309,7 @@ impl ExportRunner for CliExportRunner<'_> {
         let num_parts = splits.len().saturating_sub(1);
         // The parallel override must enforce ExportRunner's partition contract
         // before borrowing any slices, including on the sequential path.
-        if splits.first() != Some(&0) || splits.last() != Some(&buf.len())
-            || !splits.is_sorted() || results.len() < num_parts
-        {
-            return Err(RunnerError {
-                scope: "export", task: "invalid slice partition", kind: blaze_export::RunnerErrorKind::Failed,
-            });
-        }
+        super::validate_splits(buf.len(), splits, results.len())?;
         let active = usize::try_from(self.workers.get().min(self.cx.workers())).unwrap_or(1);
         let phase_label = self.progress.as_ref().map(LinkProgress::next_phase_label);
         if let (Some(prog), Some(label)) = (self.progress.as_ref(), phase_label) {

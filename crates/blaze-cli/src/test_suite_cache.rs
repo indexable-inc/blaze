@@ -1861,7 +1861,7 @@ impl<'h> SuiteCache<'h> {
                     code_bytes: proof.bytes(),
                     proof: Some(proof),
                     values: entry.values.as_slice(),
-                    datums: &flat_datums[from..to],
+                    datums: flat_datums.get(from..to).ok_or(crate::boot_image::BootImageError::BadSection { what: "warm group datums" })?,
                     names_tls_desc,
                     slot_flags: 0,
                 });
@@ -1869,7 +1869,8 @@ impl<'h> SuiteCache<'h> {
         }
         let start = out_image.len();
         build_image(head, inputs.as_slice(), geom, false, scratch, out_image)?;
-        let view = ImageView::read(&out_image[start..])?;
+        let image = out_image.get(start..).ok_or(crate::boot_image::BootImageError::BadSection { what: "warm image" })?;
+        let view = ImageView::read(image)?;
         with alloc = scratch { encode_boot_frontier(&self.walk, &view, out_frontier); }
         Ok(inputs.len())
     }
@@ -2002,6 +2003,10 @@ fn decode_boot_frontier<'b, 'a>(bytes: &'b [u8]) -> Option<CapScratch<'a, Fronti
     }
     let stored_digest = bytes.get(12..44)?;
     let payload = bytes.get(BOOT_FRONTIER_HEADER_LEN..)?;
+    // Every row needs a 16-byte item, declarer and name length before the name itself.
+    if count > payload.len() / 24 {
+        return None;
+    }
     let computed = blaze_blake3::hash(payload);
     if stored_digest != computed.as_slice() {
         return None;

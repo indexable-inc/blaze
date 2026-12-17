@@ -180,7 +180,7 @@ pub(crate) fn proven(now: &Rows<'_>, was: &[(u8, ContentId)], dir: &str) -> bool
             continue;
         }
         own |= leaf.kind == LeafKind::MacroFolder && path == dir;
-        if leaf.state() != was[i] {
+        if was.get(i) != Some(&leaf.state()) {
             return false;
         }
     }
@@ -199,8 +199,9 @@ fn digest_bytes(hex: &str) -> Option<[u8; 32]> {
         _ => None,
     };
     let mut out = [0u8; 32];
-    for (k, byte) in out.iter_mut().enumerate() {
-        *byte = digit(text[2 * k])? << 4 | digit(text[2 * k + 1])?;
+    for (byte, pair) in out.iter_mut().zip(text.chunks_exact(2)) {
+        let &[hi, lo] = pair else { return None };
+        *byte = digit(hi)? << 4 | digit(lo)?;
     }
     Some(out)
 }

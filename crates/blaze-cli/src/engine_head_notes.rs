@@ -296,8 +296,10 @@ pub(crate) fn print_grouped<'b>(cx: &Cx, blocks: impl Iterator<Item = (Name, &'b
     all.dedup();
     // (count, why, its first heads by name).
     let mut groups: std::vec::Vec<(usize, &str, &[(&str, &str)]), &Frame> = std::vec::Vec::new_in(frame);
-    for run in all.chunk_by(|a, b| a.0 == b.0) {
-        groups.push((run.len(), run[0].0, run));
+    for run in crate::adjacent_runs(&all, |a, b| a.0 == b.0) {
+        if let Some(first) = run.first() {
+            groups.push((run.len(), first.0, run));
+        }
     }
     groups.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(b.1)));
     for (count, why, run) in groups.iter().take(MOST_GROUPS) {

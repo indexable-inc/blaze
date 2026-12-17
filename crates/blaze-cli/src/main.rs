@@ -234,6 +234,23 @@ use bstd::{Cx, Io, entry::Error};
 
 use crate::phases::Phases;
 
+/// Maximal nonempty runs whose adjacent pairs satisfy `same`.
+pub(crate) fn adjacent_runs<'a, T>(
+    mut rest: &'a [T],
+    mut same: impl FnMut(&T, &T) -> bool + 'a,
+) -> impl Iterator<Item = &'a [T]> + 'a {
+    core::iter::from_fn(move || {
+        rest.first()?;
+        let end = rest.windows(2).position(|pair| {
+            let [a, b] = pair else { return false };
+            !same(a, b)
+        }).map_or(rest.len(), |i| i + 1);
+        let run = rest.get(..end)?;
+        rest = rest.get(end..)?;
+        Some(run)
+    })
+}
+
 /// One-line experimental notice printed on stderr when running on Windows v0.2.
 #[cfg_attr(all(not(windows), not(test)), expect(dead_code, reason = "printed on Windows hosts and asserted in tests"))]
 pub(crate) const WINDOWS_EXPERIMENTAL_BANNER: &str =

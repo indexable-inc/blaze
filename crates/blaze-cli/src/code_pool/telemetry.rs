@@ -33,13 +33,18 @@ impl SpanLabel {
 
     pub(crate) fn of(text: &str) -> Self {
         let mut out = Self::EMPTY;
-        out.write_str(text).expect("SpanLabel clips at a UTF-8 boundary");
+        if out.write_str(text).is_err() {
+            return Self::EMPTY;
+        }
         out
     }
 
     #[inline]
     pub(crate) fn as_str(&self) -> &str {
-        core::str::from_utf8(&self.bytes[..usize::from(self.len)]).expect("SpanLabel stores UTF-8")
+        match self.bytes.get(..usize::from(self.len)).map(core::str::from_utf8) {
+            Some(Ok(label)) => label,
+            Some(Err(_)) | None => "<invalid span>",
+        }
     }
 
     #[inline]
@@ -71,8 +76,10 @@ impl fmt::Write for SpanLabel {
         while take > 0 && !s.is_char_boundary(take) {
             take -= 1;
         }
-        self.bytes[start..start + take].copy_from_slice(&s.as_bytes()[..take]);
-        self.len = u8::try_from(start + take).expect("SpanLabel capacity fits u8");
+        let end = start + take;
+        self.bytes.get_mut(start..end).ok_or(fmt::Error)?
+            .copy_from_slice(s.as_bytes().get(..take).ok_or(fmt::Error)?);
+        self.len = u8::try_from(end).map_err(|_| fmt::Error)?;
         Ok(())
     }
 }
@@ -279,8 +286,9 @@ impl BuildTelemetry {
         if workers == 0 {
             return;
         }
-        let slot = &self.phase_workers[phase.index()];
-        slot.fetch_max(workers, Ordering::Relaxed);
+        if let Some(slot) = self.phase_workers.get(phase.index()) {
+            slot.fetch_max(workers, Ordering::Relaxed);
+        }
     }
 
     /// Updates the currently active phase, worker count, and top-offender span name, folding any
@@ -304,7 +312,9 @@ impl BuildTelemetry {
         }
         if prev_phase != BuildPhase::Idle {
             let delta = now_ns.saturating_sub(prev_since);
-            self.phase_ns[prev_phase.index()].fetch_add(delta, Ordering::Relaxed);
+            if let Some(slot) = self.phase_ns.get(prev_phase.index()) {
+                slot.fetch_add(delta, Ordering::Relaxed);
+            }
             if prev_workers <= 1 {
                 let prev_span = *self.active_span.lock();
                 self.maybe_record_1c_stall(prev_phase, prev_span, delta);
@@ -352,19 +362,23 @@ impl BuildTelemetry {
         let active_span = *self.active_span.lock();
 
         let mut ns = [0u64; BuildPhase::COUNT];
-        for idx in 1..BuildPhase::COUNT {
-            ns[idx] = self.phase_ns[idx].load(Ordering::Relaxed);
+        for (elapsed, slot) in ns.iter_mut().zip(&self.phase_ns).skip(1) {
+            *elapsed = slot.load(Ordering::Relaxed);
         }
         if active_phase != BuildPhase::Idle {
-            ns[active_phase.index()] = ns[active_phase.index()].saturating_add(active_elapsed);
+            if let Some(elapsed) = ns.get_mut(active_phase.index()) {
+                *elapsed = (*elapsed).saturating_add(active_elapsed);
+            }
         }
 
         let mut workers = [0u32; BuildPhase::COUNT];
-        for idx in 1..BuildPhase::COUNT {
-            workers[idx] = self.phase_workers[idx].load(Ordering::Relaxed);
+        for (count, slot) in workers.iter_mut().zip(&self.phase_workers).skip(1) {
+            *count = slot.load(Ordering::Relaxed);
         }
-        if active_phase != BuildPhase::Idle && active_workers > workers[active_phase.index()] {
-            workers[active_phase.index()] = active_workers;
+        if active_phase != BuildPhase::Idle {
+            if let Some(count) = workers.get_mut(active_phase.index()) {
+                *count = (*count).max(active_workers);
+            }
         }
 
         let stall_ns = self.stall_best_ns.load(Ordering::Relaxed);

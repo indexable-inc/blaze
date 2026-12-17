@@ -81,7 +81,7 @@ impl Id {
 
     /// The id as shown.
     pub(crate) fn as_str(&self) -> &str {
-        core::str::from_utf8(&self.full[..usize::from(self.shown)]).unwrap_or("")
+        core::str::from_utf8(&self.full).unwrap_or("").get(..usize::from(self.shown)).unwrap_or("")
     }
 
     /// The whole id and its shown length: what a stored file section keeps (engine_lines.rs BER2).
@@ -122,30 +122,26 @@ impl core::fmt::Display for Id {
 /// shares with another finding's id. Findings with the same whole id are one finding printed
 /// twice (one per configuration): they share their length.
 pub(crate) fn lengths(listed: &mut [Listed<'_>], frame: &Frame) {
-    let mut order: Vec<usize, &Frame> = Vec::with_capacity_in(listed.len(), frame);
-    order.extend((0..listed.len()).filter(|&at| listed[at].id.is_shown()));
-    order.sort_unstable_by(|&a, &b| listed[a].id.full.cmp(&listed[b].id.full));
-    for pair in order.windows(2) {
-        let (a, b) = (listed[pair[0]].id.full, listed[pair[1]].id.full);
-        if a == b {
-            continue;
+    let mut order: Vec<&mut Id, &Frame> = Vec::with_capacity_in(listed.len(), frame);
+    order.extend(listed.iter_mut().map(|row| &mut row.id).filter(|id| id.is_shown()));
+    order.sort_unstable_by_key(|id| id.full);
+    // Both neighbours constrain the whole run of identical ids.
+    let mut rest = order.as_mut_slice();
+    let mut left = SHORT as u8;
+    while let Some((first, tail)) = rest.split_first_mut() {
+        let n = tail.iter().take_while(|id| first.same(id)).count();
+        let (same, later) = tail.split_at_mut(n);
+        let right = later.first().map_or(SHORT as u8, |next| {
+            let shared = first.full.iter().zip(next.full.iter()).take_while(|(x, y)| x == y).count();
+            u8::try_from(shared + 1).unwrap_or(FULL as u8)
+        });
+        let shown = same.iter().fold(first.shown.max(left).max(right), |len, id| len.max(id.shown));
+        first.shown = shown;
+        for id in same {
+            id.shown = shown;
         }
-        let shared = a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count();
-        let need = (shared + 1).max(SHORT) as u8;
-        for &at in pair {
-            listed[at].id.shown = listed[at].id.shown.max(need);
-        }
-    }
-    // Either neighbour can force a longer prefix, including the one after a run.
-    let mut rest = order.as_slice();
-    while let Some(&first) = rest.first() {
-        let id = listed[first].id;
-        let n = rest.iter().take_while(|&&i| id.same(&listed[i].id)).count();
-        let shown = rest[..n].iter().fold(id.shown, |len, &i| len.max(listed[i].id.shown));
-        for &at in &rest[..n] {
-            listed[at].id.shown = shown;
-        }
-        rest = &rest[n..];
+        left = right;
+        rest = later;
     }
 }
 
@@ -163,7 +159,7 @@ pub(crate) struct Change<'f> {
 
 impl Change<'_> {
     pub(crate) fn args(&self) -> &[&str] {
-        &self.args[..usize::from(self.given)]
+        &self.args[..usize::from(self.given).min(self.args.len())]
     }
 }
 
@@ -313,9 +309,9 @@ pub(crate) struct Applied<'f> {
     pub files: u32,
 }
 
-/// The findings `selectors` choose: indices into `listed`, each with a fix, or the refusal.
-fn choose<'s, 'a>(listed: &[Listed<'_>], selectors: &[&'s str], frame: &'a Frame) -> Result<Vec<usize, &'a Frame>, Refusal<'s>> {
-    let mut chosen: Vec<usize, &'a Frame> = Vec::new_in(frame);
+/// The findings `selectors` choose, each with a fix, or the refusal.
+fn choose<'s, 'a, 'l, 'f>(listed: &'l [Listed<'f>], selectors: &[&'s str], frame: &'a Frame) -> Result<Vec<&'l Listed<'f>, &'a Frame>, Refusal<'s>> {
+    let mut chosen: Vec<&'l Listed<'f>, &'a Frame> = Vec::new_in(frame);
     // Each finding contributes at most three labels, and each ID can match at
     // most FULL distinct prefixes. Visit a selector's matching range just once.
     let mut labels = Vec::with_capacity_in(listed.len().saturating_mul(3), frame);
@@ -326,12 +322,12 @@ fn choose<'s, 'a>(listed: &[Listed<'_>], selectors: &[&'s str], frame: &'a Frame
         if let Some(path) = finding.path {
             labels.push((path, at));
         }
-        by_id.push(at);
+        by_id.push((at, finding));
     }
     labels.sort_unstable();
     labels.dedup();
-    by_id.sort_unstable_by_key(|&at| (listed[at].id.full, at));
-    by_id.dedup_by_key(|at| listed[*at].id.full);
+    by_id.sort_unstable_by_key(|&(at, finding)| (finding.id.full, at));
+    by_id.dedup_by_key(|row| row.1.id.full);
     let mut seen = blaze_own::BTreeSet::new_in(frame);
     for &selector in selectors {
         if !seen.insert(selector) {
@@ -341,42 +337,42 @@ fn choose<'s, 'a>(listed: &[Listed<'_>], selectors: &[&'s str], frame: &'a Frame
         let end = labels.partition_point(|(label, _)| *label <= selector);
         if start < end {
             let before = chosen.len();
-            for &(_, at) in &labels[start..end] {
-                if listed[at].fix.is_some() {
-                    chosen.push(at);
+            let selected = labels.get(start..end).ok_or(Refusal::NoMatch { selector })?;
+            for &(_, at) in selected {
+                let finding = listed.get(at).ok_or(Refusal::NoMatch { selector })?;
+                if finding.fix.is_some() {
+                    chosen.push(finding);
                 }
             }
             if chosen.len() == before {
-                let finding = &listed[labels[start].1];
+                let finding = selected.first().and_then(|row| listed.get(row.1)).ok_or(Refusal::NoMatch { selector })?;
                 return Err(Refusal::NoFix { id: finding.id, code: finding.code() });
             }
             continue;
         }
 
-        let at = by_id.partition_point(|&i| listed[i].id.full.as_slice() < selector.as_bytes());
-        let matches = &mut by_id[at..];
-        let count = matches.partition_point(|&i| listed[i].id.starts(selector));
-        if count == 0 {
-            return Err(Refusal::NoMatch { selector });
-        }
+        let at = by_id.partition_point(|row| row.1.id.full.as_slice() < selector.as_bytes());
+        let tail = by_id.get_mut(at..).ok_or(Refusal::NoMatch { selector })?;
+        let count = tail.partition_point(|row| row.1.id.starts(selector));
+        let matches = tail.get_mut(..count).ok_or(Refusal::NoMatch { selector })?;
         if count > 1 {
             // Ambiguous IDs are shown in the original order of the findings.
-            matches[..count].sort_unstable();
+            matches.sort_unstable_by_key(|row| row.0);
             let mut ids = [None; 4];
-            for (slot, &i) in ids.iter_mut().zip(matches[..count].iter()) {
-                *slot = Some(listed[i].id);
+            for (slot, row) in ids.iter_mut().zip(matches.iter()) {
+                *slot = Some(row.1.id);
             }
             return Err(Refusal::Ambiguous { selector, ids, count });
         }
-        let first = matches[0];
-        if listed[first].fix.is_none() {
-            return Err(Refusal::NoFix { id: listed[first].id, code: listed[first].code() });
+        let &(_, first) = matches.first().ok_or(Refusal::NoMatch { selector })?;
+        if first.fix.is_none() {
+            return Err(Refusal::NoFix { id: first.id, code: first.code() });
         }
         chosen.push(first);
     }
     // One finding once (a selector may name it twice; one printed per configuration is one).
-    chosen.sort_unstable_by(|&a, &b| (listed[a].path, listed[a].start, listed[a].id.full).cmp(&(listed[b].path, listed[b].start, listed[b].id.full)));
-    chosen.dedup_by(|a, b| listed[*a].id.same(&listed[*b].id));
+    chosen.sort_unstable_by_key(|row| (row.path, row.start, row.id.full));
+    chosen.dedup_by(|a, b| a.id.same(&b.id));
     Ok(chosen)
 }
 
@@ -388,9 +384,8 @@ pub(crate) fn apply<'f, 's, W: Writer>(cx: &Cx, root: &Dir<ReadWrite>, writer: &
         Err(refusal) => return Ok(Err(refusal)),
     };
     // By file, then by the fix's range: two that overlap are neighbours.
-    chosen.sort_unstable_by_key(|&at| (listed[at].path, listed[at].fix.map(|c| (c.start, c.end))));
-    for pair in chosen.windows(2) {
-        let (a, b) = (&listed[pair[0]], &listed[pair[1]]);
+    chosen.sort_unstable_by_key(|row| (row.path, row.fix.map(|c| (c.start, c.end))));
+    for (a, b) in chosen.iter().zip(chosen.iter().skip(1)) {
         let (Some(x), Some(y)) = (a.fix, b.fix) else { continue };
         // Two insertions at one point overlap too: their order would be a guess.
         if a.path == b.path && (y.start < x.end || (x.start == y.start && x.end == y.end)) {
@@ -400,17 +395,15 @@ pub(crate) fn apply<'f, 's, W: Writer>(cx: &Cx, root: &Dir<ReadWrite>, writer: &
     // Each file as it is now must be the text the ids were made from: read once, here, and
     // kept for the write below (a finding holds its file's digest, never its text).
     let mut texts: Vec<&[u8], &Frame> = Vec::new_in(frame);
-    let mut start = 0;
-    while start < chosen.len() {
-        let path = listed[chosen[start]].path;
-        let end = start + chosen[start..].iter().take_while(|&&at| listed[at].path == path).count();
-        let Some(path) = path else { return Ok(Err(Refusal::NoFix { id: listed[chosen[start]].id, code: listed[chosen[start]].code() })) };
+    let groups = || crate::adjacent_runs(chosen.as_slice(), |a, b| a.path == b.path);
+    for group in groups() {
+        let first = group.first().ok_or(CliError::Text { what: "empty file fix group" })?;
+        let Some(path) = first.path else { return Ok(Err(Refusal::NoFix { id: first.id, code: first.code() })) };
         let mut now = Bytes::new_in(frame, "a file to fix");
         root.read_all(cx, &Path::new(path)?, &mut now)?;
         let read = text_id(now.as_slice());
         let source = core::str::from_utf8(now.as_slice());
-        for &at in &chosen[start..end] {
-            let finding = &listed[at];
+        for finding in group {
             if finding.read != read {
                 return Ok(Err(Refusal::Changed { id: finding.id }));
             }
@@ -423,20 +416,17 @@ pub(crate) fn apply<'f, 's, W: Writer>(cx: &Cx, root: &Dir<ReadWrite>, writer: &
             }
         }
         texts.push(frame.alloc_slice_copy(now.as_slice()));
-        start = end;
     }
     let mut fixed = Vec::with_capacity_in(chosen.len(), frame);
     let files = u32::try_from(texts.len()).map_err(|_| CliError::Text { what: "too many files to fix" })?;
     let mut texts = texts.iter().copied();
-    let mut start = 0;
-    while start < chosen.len() {
-        let first = &listed[chosen[start]];
-        let end = start + chosen[start..].iter().take_while(|&&at| listed[at].path == first.path).count();
+    for group in groups() {
+        let first = group.first().ok_or(CliError::Text { what: "empty file fix group" })?;
         let text = texts.next().ok_or(CliError::Text { what: "missing validated file for a fix" })?;
         let mut bytes: Vec<u8, &Frame> = Vec::with_capacity_in(text.len(), frame);
         let mut from = 0usize;
-        for &at in chosen[start..end].iter() {
-            let Some(change) = listed[at].fix else { continue };
+        for finding in group {
+            let Some(change) = finding.fix else { return Ok(Err(Refusal::NoFix { id: finding.id, code: finding.code() })) };
             // A fix's range is in the text its digest names, which `text` is.
             let (Some(kept), true) = (text.get(from..change.start as usize), change.end as usize <= text.len()) else {
                 return Err(CliError::Text { what: "a fix's range is outside its file" });
@@ -444,12 +434,11 @@ pub(crate) fn apply<'f, 's, W: Writer>(cx: &Cx, root: &Dir<ReadWrite>, writer: &
             bytes.extend_from_slice(kept);
             bytes.extend_from_slice(change.insert.as_bytes());
             from = change.end as usize;
-            fixed.push(listed[at].id);
+            fixed.push(finding.id);
         }
-        bytes.extend_from_slice(&text[from..]);
+        bytes.extend_from_slice(text.get(from..).ok_or(CliError::Text { what: "a fix's range is outside its file" })?);
         let path = first.path.ok_or(CliError::Text { what: "missing validated path for a fix" })?;
         writer.replace(cx, root, &Path::new(path)?, &bytes)?;
-        start = end;
     }
     Ok(Ok(Applied { fixed, files }))
 }

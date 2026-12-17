@@ -371,24 +371,19 @@ fn decode_segment_membership(
         return None;
     }
     let mut cas_keys = std::vec::Vec::with_capacity(cas_count);
-    let mut cursor = 44usize;
+    let mut words = bytes.get(44..)?.chunks_exact(32);
     for _ in 0..cas_count {
-        cas_keys.push(key_of(&bytes[cursor..cursor + 32]));
-        cursor += 32;
+        cas_keys.push(key_of(words.next()?));
     }
     let mut pointers = std::vec::Vec::with_capacity(ptr_count);
     for _ in 0..ptr_count {
-        let ptr_key = key_of(&bytes[cursor..cursor + 32]);
-        let tgt_key = key_of(&bytes[cursor + 32..cursor + 64]);
+        let ptr_key = key_of(words.next()?);
+        let tgt_key = key_of(words.next()?);
         pointers.push((ptr_key, tgt_key));
-        cursor += 64;
     }
     let mut shelf_ids = std::vec::Vec::with_capacity(shelf_count);
     for _ in 0..shelf_count {
-        let mut id = [0u8; 32];
-        id.copy_from_slice(&bytes[cursor..cursor + 32]);
-        shelf_ids.push(id);
-        cursor += 32;
+        shelf_ids.push(<[u8; 32]>::try_from(words.next()?).ok()?);
     }
     if cas_keys.windows(2).any(|pair| pair[0] >= pair[1])
         || pointers.windows(2).any(|pair| pair[0].0 >= pair[1].0)
@@ -2110,7 +2105,7 @@ fn plan_missing_against_store<D: Driver>(
     }
     let plan = plan_missing_segment_ranges(
         prefix.entries.as_slice(),
-        |entry| cached.as_slice()[entry.index as usize],
+        |entry| usize::try_from(entry.index).ok().and_then(|i| cached.as_slice().get(i)).copied().unwrap_or(false),
         RANGE_COALESCE_GAP_BYTES,
         shared,
     )

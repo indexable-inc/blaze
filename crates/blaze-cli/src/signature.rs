@@ -217,20 +217,43 @@ pub(crate) fn signature_name(file: ContentId, outline: &Outline<'_>, item: &Item
     SignatureFile(file).entry_from_chain(blaze_zir::item_chain(outline, item, text))
 }
 
+/// Preserve the existing four-byte encoding for every representable count.
+/// A wider count starts a separate domain that commits to the entire prefix.
+fn hash_count(h: &mut Hasher, count: usize) {
+    match u32::try_from(count) {
+        Ok(n) => { h.update(&n.to_le_bytes()); }
+        Err(_) => {
+            let prefix = core::mem::replace(h, Hasher::new("blaze-cli wide signature count 1"));
+            h.id(&prefix.finish()).update(&(count as u64).to_le_bytes());
+        }
+    }
+}
+
+/// A broken chain cannot stand in for a complete one or alias the nearest
+/// valid parent. Keep the original file and entry identity in its own domain.
+fn broken_chain(file: blaze_surface::FileItemsView<'_>, at: ItemIndex) -> ContentId {
+    let mut h = Hasher::new("blaze-cli incomplete outline chain 1");
+    h.id(&file.file()).update(&at.0.to_le_bytes());
+    h.finish()
+}
+
 /// The same grain chain as `blaze_zir::item_chain`, over the serialized outline. Its
 /// name column already contains the original spelling, including the raw-identifier prefix.
 pub(crate) fn stored_chain(file: blaze_surface::FileItemsView<'_>, at: ItemIndex) -> ContentId {
     let mut h = Hasher::new(blaze_zir::CHAIN_DOMAIN);
     let mut next = Some(at);
-    while let Some(index) = next {
-        let entry = file.item(index).expect("verified outline parent");
-        h.update(&[entry.kind().byte()]).update(&(entry.name.len() as u32).to_le_bytes()).update(entry.name.as_bytes()).update(&entry.disambiguator.to_le_bytes());
+    for _ in 0..file.len() {
+        let Some(index) = next else { break };
+        let Some(entry) = file.item(index) else { return broken_chain(file, at) };
+        h.update(&[entry.kind().byte()]);
+        hash_count(&mut h, entry.name.len());
+        h.update(entry.name.as_bytes()).update(&entry.disambiguator.to_le_bytes());
         if entry.item.name.is_none() {
             h.id(&blaze_zir::head_of(&entry.item));
         }
         next = entry.parent;
     }
-    h.finish()
+    if next.is_some() { broken_chain(file, at) } else { h.finish() }
 }
 
 /// THE PLANT (rule 23): [`signature_name`]'s form before lane RU3 (kind, name and disambiguator
@@ -280,10 +303,17 @@ pub(crate) fn signature_source(outline: &Outline<'_>, at: ItemIndex, text: &str)
 /// A member's inherited impl header and an ADT's fields are part of its signature.
 pub(crate) fn stored_signature(file: blaze_surface::FileItemsView<'_>, at: ItemIndex, item: &Item) -> ContentId {
     let children = file.children(Some(at)).map(|(_, member)| (member.name, member.item));
-    let parents = core::iter::successors(item.parent, |at| file.item(*at).and_then(|entry| entry.parent))
-        .map(|at| file.item(at).expect("verified outline parent").item);
+    let mut next = item.parent;
+    let parents = core::iter::from_fn(|| {
+        let entry = file.item(next?)?;
+        next = entry.parent;
+        Some(entry.item)
+    }).take(file.len());
     let mut h = Hasher::new("blaze-cli outline item signature tokens 1");
     h.id(&head_source_parts(item, children, parents));
+    if next.is_some() {
+        return broken_chain(file, at);
+    }
     if matches!(item.kind(), ItemKind::Function | ItemKind::Const | ItemKind::Static) {
         h.update(&[u8::from(item.body.is_some())]);
     }
@@ -300,10 +330,12 @@ fn head_source_parts<'a>(item: &Item, children: impl Iterator<Item = (&'a str, I
     h.update(&[item.kind() as u8]).update(&head_bytes(item).0);
     if matches!(item.kind(), ItemKind::Trait | ItemKind::Impl) {
         let trait_ = item.kind() == ItemKind::Trait;
-        let mut count = 0u32;
+        let mut count = 0usize;
         for (name, member) in children {
             count += 1;
-            h.update(&[member.kind() as u8]).update(&(name.len() as u32).to_le_bytes()).update(name.as_bytes()).update(&member.disambiguator.to_le_bytes());
+            h.update(&[member.kind() as u8]);
+            hash_count(&mut h, name.len());
+            h.update(name.as_bytes()).update(&member.disambiguator.to_le_bytes());
             // An impl's fn is its own `Signature`; a trait's fn and every other member are part
             // of this one. A trait's fn's default body is not a head: its signature is.
             if member.kind() == ItemKind::Function {
@@ -314,7 +346,7 @@ fn head_source_parts<'a>(item: &Item, children: impl Iterator<Item = (&'a str, I
                 h.update(&member.hash.0);
             }
         }
-        h.update(&count.to_le_bytes());
+        hash_count(&mut h, count);
     }
     // Each enclosing impl's or trait's signature: an impl's generics and self type are its fn's.
     for up in parents {
@@ -333,12 +365,16 @@ fn tokens(h: &mut Hasher, piece: &str, edition: Edition) {
     h.id(&piece_digest(piece, edition));
 }
 
-/// [`tokens`]' digest of one piece. A piece is a range of an outline, whose ranges are u32, so
-/// it fits a token key and the refusal cannot be met; met, it fails this one job (rule 20).
+/// [`tokens`]' digest of one piece. If tokenization cannot establish equivalence,
+/// only byte-identical pieces in the same edition may share a key.
 fn piece_digest(piece: &str, edition: Edition) -> ContentId {
     match parser::token_key::token_digest(piece, crate::work::parser_edition(edition)) {
         Ok(digest) => digest,
-        Err(error) => panic!("a head's piece of an outline has no token key: {error}"),
+        Err(_) => {
+            let mut h = Hasher::new("blaze-cli exact signature source 1");
+            h.update(&[edition.byte()]).update(piece.as_bytes());
+            h.finish()
+        }
     }
 }
 
@@ -406,7 +442,8 @@ pub(crate) fn entry_out(own: ContentId, expansions: &[ContentId]) -> ContentId {
         return own;
     }
     let mut h = Hasher::new(ENTRY_DOMAIN);
-    h.update(&own.0).update(&(expansions.len() as u32).to_le_bytes());
+    h.update(&own.0);
+    hash_count(&mut h, expansions.len());
     for out in expansions {
         h.update(&out.0);
     }
@@ -420,13 +457,18 @@ pub(crate) fn entry_out(own: ContentId, expansions: &[ContentId]) -> ContentId {
 /// edit inside a body the macro wrote moves no reader of its heads.
 pub(crate) fn expansion_out(digests: &[ContentId], outline: &Outline<'_>, text: &str, edition: Edition) -> ContentId {
     let mut h = Hasher::new(EXPANSION_DOMAIN);
-    h.update(&(digests.len() as u32).to_le_bytes());
+    hash_count(&mut h, digests.len());
     for digest in digests {
         h.update(&digest.0);
     }
     for (index, item) in outline.items().iter().enumerate() {
         if is_signature_entry(outline, item) {
-            let at = ItemIndex(index as u32);
+            let Ok(index) = u32::try_from(index) else {
+                let mut exact = Hasher::new("blaze-cli wide expansion source 1");
+                exact.id(&h.finish()).update(&[edition.byte()]).update(text.as_bytes());
+                return exact.finish();
+            };
+            let at = ItemIndex(index);
             h.update(&at.0.to_le_bytes()).update(&unencoded(outline, at, text, edition).0);
         }
     }

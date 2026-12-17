@@ -825,17 +825,22 @@ pub(crate) fn failed_notes(failed: &Failures<'_>, lines: &Frame, each: &mut dyn 
 
 /// A collection outside bstd's (std's `Vec` over a frame, as blaze-format's writer uses) meets
 /// a full frame through `handle_alloc_error`, which aborts the process by default: the whole
-/// command, not the one task. The hook makes that refusal a panic like bstd's, so a task's
-/// `catch_unwind` fails it alone. It is the process's one hook, set once, before the first
-/// task; nothing else in blaze sets it (owed: drive.md).
+/// command, not the one task. The hook cannot return an error. Transfer the refused layout
+/// to the task boundary without formatting or invoking a panic hook in the exhausted frame.
 fn unwind_refusals() {
     static UNWIND_REFUSALS: std::sync::Once = std::sync::Once::new();
     UNWIND_REFUSALS.call_once(|| {
-        std::alloc::set_alloc_error_hook(|layout| panic!("a task's frame refused {} bytes", layout.size()));
+        std::alloc::set_alloc_error_hook(|layout| {
+            // A true global allocation failure must not recursively invoke this hook.
+            // Returning to handle_alloc_error in that case leaves its fatal path intact.
+            if let Ok(payload) = std::boxed::Box::try_new(layout) {
+                std::panic::resume_unwind(payload);
+            }
+        });
     });
 }
 
-/// A panic caught at an edge: its message went to the error stream by the panic hook.
+/// A failure caught at an edge, reported by the panic hook or the allocation handler.
 pub(crate) struct Panicked;
 
 /// `work`, with a panic inside it caught: the one home of the catch, for a task's edge (an
@@ -844,7 +849,15 @@ pub(crate) struct Panicked;
 /// what a stopped piece of work leaves true (a frame's peak, the phases marked).
 pub(crate) fn unwinding<T>(work: impl FnOnce() -> T) -> Result<T, Panicked> {
     unwind_refusals();
-    std::panic::catch_unwind(core::panic::AssertUnwindSafe(work)).map_err(|_| Panicked)
+    std::panic::catch_unwind(core::panic::AssertUnwindSafe(work)).map_err(|payload| {
+        if let Some(layout) = payload.downcast_ref::<core::alloc::Layout>() {
+            // This boundary has only a status channel. A closed stderr must still fail the task.
+            if std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("a task's frame refused {} bytes\n", layout.size())).is_err() {
+                return Panicked;
+            }
+        }
+        Panicked
+    })
 }
 
 /// Like [`unwinding`], preserving the exact panic message payload in `alloc` for deduplicated
@@ -855,6 +868,14 @@ pub(crate) fn unwinding_msg<T>(
 ) -> Result<T, blaze_own::String<blaze_own::SharedAlloc<'static>>> {
     unwind_refusals();
     std::panic::catch_unwind(core::panic::AssertUnwindSafe(work)).map_err(|payload| {
+        if let Some(layout) = payload.downcast_ref::<core::alloc::Layout>() {
+            let mut owned = blaze_own::String::new_in(alloc);
+            if core::fmt::write(&mut owned, format_args!("a task's frame refused {} bytes", layout.size())).is_err() {
+                owned.clear();
+                owned.push_str("a task's frame refused an allocation");
+            }
+            return owned;
+        }
         let text = crate::code_pool::failure::panic_payload_message(payload.as_ref());
         let mut owned = blaze_own::String::with_capacity_in(text.len(), alloc);
         owned.push_str(text);

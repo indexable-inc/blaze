@@ -90,7 +90,7 @@ pub(crate) fn groups<'f>(waits: &mut Vec<Wait<'f>, &'f Frame>, frame: &'f Frame)
     waits.sort_unstable();
     waits.dedup_by(|a, b| a.name == b.name);
     let waits: &Vec<Wait<'f>, &'f Frame> = waits;
-    let on_of = |name: Name| waits.binary_search_by(|w| w.name.cmp(&name)).ok().map(|at| waits[at].on);
+    let on_of = |name: Name| waits.binary_search_by(|w| w.name.cmp(&name)).ok().and_then(|at| waits.get(at)).map(|wait| wait.on);
     // (cause, the wait's index): each chain followed to its end, at most a step a wait.
     let mut caused: Vec<(Name, usize), &Frame> = Vec::with_capacity_in(waits.len(), frame);
     for (at, wait) in waits.iter().enumerate() {
@@ -107,13 +107,14 @@ pub(crate) fn groups<'f>(waits: &mut Vec<Wait<'f>, &'f Frame>, frame: &'f Frame)
     }
     caused.sort_unstable();
     let mut out: Vec<Group<'f>, &Frame> = Vec::new_in(frame);
-    for group in caused.as_slice().chunk_by(|a, b| a.0 == b.0) {
-        let cause = group[0].0;
+    for group in crate::adjacent_runs(caused.as_slice(), |a, b| a.0 == b.0) {
+        let Some(&(cause, _)) = group.first() else { continue };
+        let tasks = u32::try_from(group.len()).map_err(|_| CliError::Text { what: "more than 2^32 tasks waited on one cause" })?;
         let mut crates: Vec<&'f str, &'f Frame> = Vec::with_capacity_in(group.len(), frame);
         let mut files: Vec<u32, &'f Frame> = Vec::with_capacity_in(group.len(), frame);
         let mut items = 0u32;
         for &(_, i) in group {
-            let wait = waits[i];
+            let wait = waits.get(i).ok_or(CliError::Text { what: "waited task index outside the recorded waits" })?;
             if !wait.label.is_empty() {
                 crates.push(wait.label);
             }
@@ -126,7 +127,6 @@ pub(crate) fn groups<'f>(waits: &mut Vec<Wait<'f>, &'f Frame>, frame: &'f Frame)
         crates.dedup();
         files.sort_unstable();
         files.dedup();
-        let tasks = u32::try_from(group.len()).map_err(|_| CliError::Text { what: "more than 2^32 tasks waited on one cause" })?;
         out.push(Group { cause, crates, files, items, tasks });
     }
     Ok(out)

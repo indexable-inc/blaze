@@ -245,7 +245,7 @@ impl StackBuf {
     }
 
     fn as_str(&self) -> &str {
-        core::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+        core::str::from_utf8(self.buf.get(..self.len).unwrap_or_default()).unwrap_or("")
     }
 }
 

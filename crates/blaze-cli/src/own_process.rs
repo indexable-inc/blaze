@@ -3362,7 +3362,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
     if trivial_warm_renew_only {
         // The full image was renewed above. Keep any secondary images too.
         boot_image_keys.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        for group in boot_image_keys.chunk_by(|a, b| a.0 == b.0) {
+        for group in crate::adjacent_runs(boot_image_keys.as_slice(), |a, b| a.0 == b.0) {
             let Some(&(root_id, _)) = group.first() else { continue };
             if today_warm_key.map_or(true, |key| key.root_id() != root_id) {
                 crate::store::roots::renew_warm_boot_image(lent, &root_id);
@@ -3409,7 +3409,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
         if !boot_image_keys.is_empty() {
             boot_image_keys.sort_unstable_by(|a, b| a.0.cmp(&b.0));
             let mut img_keys: std::vec::Vec<CasKey, _> = std::vec::Vec::new_in(*lent.alloc());
-            for group in boot_image_keys.chunk_by(|a, b| a.0 == b.0) {
+            for group in crate::adjacent_runs(boot_image_keys.as_slice(), |a, b| a.0 == b.0) {
                 let Some(&(root_id, _)) = group.first() else {
                     continue;
                 };
@@ -4159,15 +4159,16 @@ impl<'id, 't> SymbolTierTable<'id, 't> {
     #[inline]
     fn promoted_of(&self, sym: &[u8; 32]) -> Option<PromotedOpt<'_, 't>> {
         let row = self.row_of(sym)?;
-        let pidx = self.cols.column::<TIER_PROMOTED>()[row];
-        (pidx != PROMOTED_NONE).then(|| {
-            let prom = self.promoted.as_slice()[pidx];
-            let start = prom.inlined_start;
-            PromotedOpt {
-                record_id: prom.record_id,
-                code_bytes: prom.code_bytes,
-                inlined_callees: &self.promoted_inlined.as_slice()[start..start + prom.inlined_len],
-            }
+        let pidx = *self.cols.column::<TIER_PROMOTED>().get(row)?;
+        if pidx == PROMOTED_NONE {
+            return None;
+        }
+        let prom = self.promoted.as_slice().get(pidx)?;
+        let start = prom.inlined_start;
+        Some(PromotedOpt {
+            record_id: prom.record_id,
+            code_bytes: prom.code_bytes,
+            inlined_callees: self.promoted_inlined.as_slice().get(start..start.checked_add(prom.inlined_len)?)?,
         })
     }
 

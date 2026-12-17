@@ -1400,11 +1400,12 @@ pub(crate) fn lint_units_sparse<S: Split, A: core::alloc::Allocator + Copy + Sen
     // Batches are joined in submission order, so each result goes straight to its task.
     let mut jobs = prepared.jobs.iter();
     let mut linted = 0usize;
-    let mut accept = |units: Vec<SparseUnit<A>, A>| {
+    let mut accept = |units: Vec<SparseUnit<A>, A>| -> Result<(), SparseLintError> {
         linted += units.len();
         for (unit, &(_, task)) in units.into_iter().zip(jobs.by_ref()) {
-            answers[task] = Some(unit);
+            *answers.get_mut(task).ok_or(SparseLintError::Unplanned)? = Some(unit);
         }
+        Ok(())
     };
     match S::BATCH {
         Some(0) => return Err(SparseLintError::Unpooled),
@@ -1426,13 +1427,13 @@ pub(crate) fn lint_units_sparse<S: Split, A: core::alloc::Allocator + Copy + Sen
             scope.join(cx).map_err(|_| SparseLintError::Unpooled)?;
             for one in ran.into_iter() {
                 let (units_out, bytes) = one??;
-                accept(units_out);
+                accept(units_out)?;
                 counts.bytes_lexed += bytes;
             }
         }
         Some(_) | None => {
             let (units_out, bytes) = lint_batch_sparse(shared, &prepared.lone, alloc, out_alloc)?;
-            accept(units_out);
+            accept(units_out)?;
             counts.bytes_lexed += bytes;
         }
     }
@@ -1582,13 +1583,14 @@ pub(crate) const COST_BYTES: usize = 4 * (1 + Rule::COUNT);
 /// each rule's sites. `None` for a payload shorter than a cost (not a unit's record).
 pub(crate) fn cost_of(payload: &[u8]) -> Option<(u32, blaze_lint::Cost)> {
     let at = payload.len().checked_sub(COST_BYTES)?;
-    let tail = &payload[at..];
-    let word = |i: usize| u32::from_le_bytes([tail[4 * i], tail[4 * i + 1], tail[4 * i + 2], tail[4 * i + 3]]);
+    let mut words = payload.get(at..)?.chunks_exact(4);
+    let mut word = || Some(u32::from_le_bytes(words.next()?.try_into().ok()?));
+    let tokens = word()?;
     let mut cost = blaze_lint::Cost::NONE;
-    for (rule, sites) in cost.0.iter_mut().enumerate() {
-        *sites = word(rule + 1);
+    for sites in &mut cost.0 {
+        *sites = word()?;
     }
-    Some((word(0), cost))
+    Some((tokens, cost))
 }
 
 /// A unit record's findings in the engine's form ([`payload`]), its `payload` before the cost:

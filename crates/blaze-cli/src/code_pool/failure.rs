@@ -85,6 +85,7 @@ struct WalkFailureEntry {
 pub(crate) struct WalkFailureCollector {
     total_failures: CachePadded<AtomicUsize>,
     overflow_dropped: CachePadded<AtomicUsize>,
+    allocation_dropped: AtomicUsize,
     entries: CachePadded<Lock<Vec<WalkFailureEntry, SharedAlloc<'static>>>>,
     alloc: SharedAlloc<'static>,
 }
@@ -94,6 +95,7 @@ impl WalkFailureCollector {
         Self {
             total_failures: CachePadded::new(AtomicUsize::new(0)),
             overflow_dropped: CachePadded::new(AtomicUsize::new(0)),
+            allocation_dropped: AtomicUsize::new(0),
             entries: CachePadded::new(Lock::new("code_pool.walk_failures", Vec::new_in(alloc))),
             alloc,
         }
@@ -109,23 +111,26 @@ impl WalkFailureCollector {
         message: &str,
         is_panic: bool,
     ) -> usize {
-        let total = self.total_failures.fetch_add(1, Ordering::AcqRel).saturating_add(1);
         let mut entries = self.entries.lock();
+        let total = self.total_failures.fetch_add(1, Ordering::AcqRel).saturating_add(1);
         if entries.len() >= MAX_RECORDED_FAILURES {
             self.overflow_dropped.fetch_add(1, Ordering::Relaxed);
             return total;
         }
-        let mut owned_name = String::with_capacity_in(symbol_name.len(), self.alloc);
-        owned_name.push_str(symbol_name);
-        let mut owned_msg = String::with_capacity_in(message.len(), self.alloc);
-        owned_msg.push_str(message);
-        entries.push(WalkFailureEntry {
-            item,
-            symbol,
-            symbol_name: owned_name,
-            message: owned_msg,
-            is_panic,
-        });
+        let mut owned_name = String::new_in(self.alloc);
+        let mut owned_msg = String::new_in(self.alloc);
+        if owned_name.try_push_str(symbol_name).is_err()
+            || owned_msg.try_push_str(message).is_err()
+            || entries.try_push(WalkFailureEntry {
+                item,
+                symbol,
+                symbol_name: owned_name,
+                message: owned_msg,
+                is_panic,
+            }).is_err()
+        {
+            self.allocation_dropped.fetch_add(1, Ordering::Relaxed);
+        }
         total
     }
 
@@ -146,9 +151,10 @@ impl WalkFailureCollector {
         policy: FailurePolicy,
         out: &mut impl fmt::Write,
     ) -> Result<(usize, usize), fmt::Error> {
+        let entries = self.entries.lock();
         let total = self.len();
         let overflow = self.overflow_dropped.load(Ordering::Relaxed);
-        let entries = self.entries.lock();
+        let allocation = self.allocation_dropped.load(Ordering::Relaxed);
         if total == 0 {
             return Ok((0, 0));
         }
@@ -174,7 +180,7 @@ impl WalkFailureCollector {
                 });
                 at
             });
-            let group = &mut groups[at];
+            let group = groups.get_mut(at).ok_or(fmt::Error)?;
             group.count += 1;
             group.items.push((entry.symbol_name.as_str(), entry.item, entry.symbol));
         }
@@ -193,6 +199,9 @@ impl WalkFailureCollector {
         )?;
         if overflow > 0 {
             write!(out, " [{overflow} overflow entries omitted]")?;
+        }
+        if allocation > 0 {
+            write!(out, " [{allocation} entries omitted due to allocation failure]")?;
         }
         writeln!(out)?;
 

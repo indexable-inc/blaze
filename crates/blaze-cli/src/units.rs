@@ -345,12 +345,15 @@ impl<'a> WorkspaceUnits<'a> {
         let mut findings = Scratch::new();
         for (i, (name, made)) in order.iter().copied().enumerate() {
             findings.clear();
-            findings.extend_from_iter(made.findings.iter().map(|&(rule, start, end, at, to)| blaze_drive::Finding { rule, start, end, message: &made.messages[at..to] }));
+            for &(rule, start, end, at, to) in made.findings.iter() {
+                let message = made.messages.get(at..to).ok_or(CliError::Text { what: "invalid member finding span" })?;
+                findings.push(blaze_drive::Finding { rule, start, end, message });
+            }
             let listed = blaze_drive::record::Listed { parts: &made.parts, paths: &[], findings: &findings };
             let record = blaze_drive::record::write_listed(*name, source, made.out, &made.reads, &listed, made.payload_bytes()?, alloc);
             bytes.extend_from_slice(&record);
             let end = u32::try_from(bytes.len() - directory_end).map_err(|_| overflow())?;
-            let row = &mut bytes[8 + i * Self::ROW..8 + (i + 1) * Self::ROW];
+            let row = bytes.get_mut(8 + i * Self::ROW..8 + (i + 1) * Self::ROW).ok_or_else(overflow)?;
             row[..32].copy_from_slice(&name.subject.0);
             row[32..64].copy_from_slice(&made.out.0);
             row[64..].copy_from_slice(&end.to_le_bytes());
@@ -637,11 +640,12 @@ pub fn lay_with_manifest<'f, 'l>(
             listed.extend(units.members.iter().map(|_| None));
             let mut made_of: Vec<Option<Made<'f>>, &Frame> = Vec::with_capacity_in(units.members.len(), frame);
             made_of.extend(units.members.iter().map(|_| None));
-            let below = below_bstd(&units.members, frame);
-            for k in deps_first(&units.members, frame).iter().copied() {
-                let member = &units.members[k];
+            let below = below_bstd(&units.members, frame)?;
+            for k in deps_first(&units.members, frame)?.iter().copied() {
+                let invalid = || CliError::Text { what: "invalid member index in the layout's dependency order" };
+                let member = units.members.get(k).ok_or_else(invalid)?;
                 let id = member.manifest.0 as usize;
-                let gate = match std_look(&workspace_policy, member, below[k]) {
+                let gate = match std_look(&workspace_policy, member, *below.get(k).ok_or_else(invalid)?) {
                     StdLook::Decided(gate) => gate,
                     // A Rust-edition library off the list: its root's inner attributes decide.
                     // The root is one of the layout's reads (a row), so an edit to it moves the
@@ -661,12 +665,12 @@ pub fn lay_with_manifest<'f, 'l>(
                 };
                 let member_policy = MemberPolicy { gate, warnings_as_errors: workspace_policy.warnings_as_errors };
                 let made = member_units(Name::manifest(paths.text(id).as_bytes()), member, texts.text(id), toolchain, member_policy, (&units.members[..], &listed[..]), frame)?;
-                listed[k] = Some((made.name, member_source(&made)));
-                made_of[k] = Some(made);
+                *listed.get_mut(k).ok_or_else(invalid)? = Some((made.name, member_source(&made)?));
+                *made_of.get_mut(k).ok_or_else(invalid)? = Some(made);
             }
             for made in made_of.iter_mut() {
                 let Some(made) = made.take() else { return Err(CliError::Text { what: "a member's units were not made in the layout's dependency order (units.rs `deps_first`)" }) };
-                root_made.parts.push(Part { name: made.name, locate: Locate::Source(member_source(&made)), place: 0 });
+                root_made.parts.push(Part { name: made.name, locate: Locate::Source(member_source(&made)?), place: 0 });
                 members.push((made.name, made));
             }
             // Non-member path packages: keep each target root's edition for the file walk.
@@ -705,7 +709,7 @@ pub fn lay_with_manifest<'f, 'l>(
                     let mut made = Made::new_in(name, frame);
                     emit(&mut made);
                     made.out = parts_out(&made.parts);
-                    root_made.parts.push(Part { name, locate: Locate::Source(member_source(&made)), place: 0 });
+                    root_made.parts.push(Part { name, locate: Locate::Source(member_source(&made)?), place: 0 });
                     members.push((name, made));
                 }
             }
@@ -1452,7 +1456,7 @@ fn closure_digests<'a, 'f>(
     let mut seen_subjects: blaze_own::BTreeSet<ContentId, &Frame> = blaze_own::BTreeSet::new_in(frame);
     let mut needed_dirs: blaze_own::BTreeSet<&str, &Frame> = blaze_own::BTreeSet::new_in(frame);
     let mut per_macro: Vec<(ClosureRoot<'a>, bool, &[&str]), &Frame> =
-        Vec::with_capacity_in(roots.size_hint().1.unwrap_or(pkg_count), frame);
+        Vec::with_capacity_in(roots.size_hint().0.min(pkg_count), frame);
     for one in roots {
         let ClosureRoot { subject, package: pkg_name, version: pkg_version, own } = one;
         if !seen_subjects.insert(subject) {
@@ -1491,8 +1495,9 @@ fn closure_digests<'a, 'f>(
                 if let Some(pkg) = lock.packages.get(root_id.index()) {
                     for &dep in pkg.deps.iter() {
                         let Some(dep_pkg) = lock.packages.get(dep.index()) else { continue };
-                        if seen_gen[dep.index()] != epoch && filter.contains(dep_pkg.name.as_str()) {
-                            seen_gen[dep.index()] = epoch;
+                        let slot = seen_gen.get_mut(dep.index()).ok_or(CliError::Text { what: "invalid build dependency index" })?;
+                        if *slot != epoch && filter.contains(dep_pkg.name.as_str()) {
+                            *slot = epoch;
                             lock_stack.push(dep);
                         }
                     }
@@ -1502,7 +1507,8 @@ fn closure_digests<'a, 'f>(
             }
             while let Some(id) = lock_stack.pop() {
                 let kept = own == OwnDir::In || id != root_id;
-                if let Some(entry) = dir_of_lock[id.index()].filter(|_| kept) {
+                let dir = dir_of_lock.get(id.index()).copied().ok_or(CliError::Text { what: "invalid lock package index" })?;
+                if let Some(entry) = dir.filter(|_| kept) {
                     let dir = entry.dir.as_str();
                     closure_dirs.push(dir);
                     needed_dirs.insert(dir);
@@ -1579,16 +1585,18 @@ fn refusal<'f>(error: &LayoutError<'_>, frame: &'f Frame) -> bstd::mem::String<&
 }
 
 /// The digest a member's part is found by in the root's record: its share of the layout.
-fn member_source(made: &Made<'_>) -> ContentId {
+fn member_source(made: &Made<'_>) -> Result<ContentId, CliError> {
     let mut h = blaze_ids::Hasher::new(MEMBER_SOURCE_DOMAIN);
     h.update(&made.out.0);
     for (rule, start, end, at, to) in made.findings.iter() {
-        h.update(&rule.to_le_bytes()).update(&start.to_le_bytes()).update(&end.to_le_bytes()).part(&made.messages[*at..*to]);
+        let message = made.messages.get(*at..*to).ok_or(CliError::Text { what: "invalid member finding span" })?;
+        h.update(&rule.to_le_bytes()).update(&start.to_le_bytes()).update(&end.to_le_bytes()).part(message);
     }
     for (name, at, to, module) in made.paths.iter() {
-        h.update(&name.subject.0).part(&made.path_bytes[*at as usize..*to as usize]).update(&[u8::from(*module)]);
+        let path = made.path_bytes.get(*at as usize..*to as usize).ok_or(CliError::Text { what: "invalid member path span" })?;
+        h.update(&name.subject.0).part(path).update(&[u8::from(*module)]);
     }
-    h.finish()
+    Ok(h.finish())
 }
 
 /// The workspace members a member depends on as its code is built: its normal and build
@@ -1612,7 +1620,8 @@ fn member_deps<'m, 'a>(member: &'m layout::Member<'a>) -> impl Iterator<Item = (
 /// member's units say so by a finding ([`member_units`]). COST: each member once, and each of
 /// its dependencies found again by its place (`nth`), so the sum of each member's dependency
 /// count squared: a few hundred steps on tempo's 60 members.
-fn deps_first<'f>(members: &[layout::Member<'_>], frame: &'f Frame) -> Vec<usize, &'f Frame> {
+fn deps_first<'f>(members: &[layout::Member<'_>], frame: &'f Frame) -> Result<Vec<usize, &'f Frame>, CliError> {
+    let invalid = || CliError::Text { what: "invalid member index during dependency traversal" };
     let mut order: Vec<usize, &'f Frame> = Vec::with_capacity_in(members.len(), frame);
     // 0: not met, 1: being walked, 2: placed.
     let mut state: Vec<u8, &Frame> = Vec::with_capacity_in(members.len(), frame);
@@ -1620,31 +1629,32 @@ fn deps_first<'f>(members: &[layout::Member<'_>], frame: &'f Frame) -> Vec<usize
     // Each member being walked, with how many of its dependencies were looked at.
     let mut stack: Vec<(usize, usize), &Frame> = Vec::new_in(frame);
     for start in 0..members.len() {
-        if state[start] != 0 {
+        let slot = state.get_mut(start).ok_or_else(invalid)?;
+        if *slot != 0 {
             continue;
         }
-        state[start] = 1;
+        *slot = 1;
         stack.push((start, 0));
         while let Some((at, next)) = stack.last().copied() {
-            match member_deps(&members[at]).nth(next) {
+            match member_deps(members.get(at).ok_or_else(invalid)?).nth(next) {
                 Some((to, _)) => {
                     if let Some(top) = stack.last_mut() {
                         top.1 += 1;
                     }
-                    if to < members.len() && state[to] == 0 {
-                        state[to] = 1;
+                    if let Some(slot) = state.get_mut(to).filter(|slot| **slot == 0) {
+                        *slot = 1;
                         stack.push((to, 0));
                     }
                 }
                 None => {
                     stack.pop();
-                    state[at] = 2;
+                    *state.get_mut(at).ok_or_else(invalid)? = 2;
                     order.push(at);
                 }
             }
         }
     }
-    order
+    Ok(order)
 }
 
 /// Workspace-level policy read from `[workspace.metadata.blaze]` in the root `Cargo.toml`:
@@ -1866,21 +1876,22 @@ fn shipped_std_use_allow(root: &str) -> bool {
 /// [`member_deps`] (normal and build dependencies, an optional one and one under a
 /// `[target.'cfg(..)']` table too: a crate any feature of bstd can reach would close a cycle
 /// under a blaze edition). bstd itself is not below itself. All `false` when no member is bstd.
-fn below_bstd<'f>(members: &[layout::Member<'_>], frame: &'f Frame) -> Vec<bool, &'f Frame> {
+fn below_bstd<'f>(members: &[layout::Member<'_>], frame: &'f Frame) -> Result<Vec<bool, &'f Frame>, CliError> {
     let mut below: Vec<bool, &'f Frame> = Vec::with_capacity_in(members.len(), frame);
     below.extend(members.iter().map(|_| false));
     let mut stack: Vec<usize, &Frame> = Vec::new_in(frame);
     stack.extend(members.iter().enumerate().filter(|(_, member)| member.name.as_str() == BSTD_PACKAGE).map(|(at, _)| at));
     // Bounded: a member is pushed only when it is marked, and marked once.
     while let Some(at) = stack.pop() {
-        for (to, _) in member_deps(&members[at]) {
+        let member = members.get(at).ok_or(CliError::Text { what: "invalid member index below bstd" })?;
+        for (to, _) in member_deps(member) {
             if let Some(slot) = below.get_mut(to).filter(|slot| !**slot) {
                 *slot = true;
                 stack.push(to);
             }
         }
     }
-    below
+    Ok(below)
 }
 
 /// A TOML item's byte range narrowed to `(u32, u32)` for a finding's span.

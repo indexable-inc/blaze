@@ -299,7 +299,8 @@ struct CheckoutNode {
 /// Command-scoped, thread-safe, lock-free-on-read cache of checkout files (`/0/<inner>`).
 /// Allocated lazily on `SharedAlloc<'static>` and freed iteratively when [`SyncLazyTrees`] drops.
 struct CheckoutCache {
-    buckets: Once<Vec<CheckoutBucketSlot, blaze_own::SharedAlloc<'static>>>,
+    // Store the last bucket separately so even an empty prefix has a valid slot.
+    buckets: Once<(Vec<CheckoutBucketSlot, blaze_own::SharedAlloc<'static>>, CheckoutBucketSlot)>,
 }
 
 impl CheckoutCache {
@@ -314,9 +315,9 @@ impl CheckoutCache {
     }
 
     fn get_node(&self, inner: &str) -> Option<&CheckoutNode> {
-        let table = self.buckets.get()?;
+        let (table, last) = self.buckets.get()?;
         let hash = checkout_hash(inner);
-        let mut slot = table.get(Self::bucket_index(hash))?;
+        let mut slot = table.get(Self::bucket_index(hash)).unwrap_or(last);
         while let Some(node) = slot.get() {
             if node.hash == hash && node.path.as_str() == inner {
                 return Some(node);
@@ -341,15 +342,13 @@ impl CheckoutCache {
         inner: &str,
         alloc: blaze_own::SharedAlloc<'static>,
     ) -> Result<(&str, &CachedCheckout), bstd::sync::OnceError<core::convert::Infallible>> {
-        let table = self.buckets.get_or_make(cx, |_| {
-            let mut v = Vec::with_capacity_in(CHECKOUT_BUCKETS, alloc);
-            v.resize_with(CHECKOUT_BUCKETS, || Once::new("checkout cache bucket"));
-            Ok::<_, core::convert::Infallible>(v)
+        let (table, last) = self.buckets.get_or_make(cx, |_| {
+            let mut v = Vec::with_capacity_in(CHECKOUT_BUCKETS - 1, alloc);
+            v.resize_with(CHECKOUT_BUCKETS - 1, || Once::new("checkout cache bucket"));
+            Ok::<_, core::convert::Infallible>((v, Once::new("checkout cache bucket")))
         })?;
         let hash = checkout_hash(inner);
-        let Some(mut slot) = table.get(Self::bucket_index(hash)) else {
-            unreachable!("checkout bucket table always has CHECKOUT_BUCKETS entries");
-        };
+        let mut slot = table.get(Self::bucket_index(hash)).unwrap_or(last);
         loop {
             let node = match slot.get() {
                 Some(node) => node,
@@ -379,10 +378,10 @@ impl CheckoutCache {
 impl Drop for CheckoutCache {
     fn drop(&mut self) {
         let buckets = core::mem::replace(&mut self.buckets, Once::new("checkout cache"));
-        let Some(mut table) = buckets.into_inner() else {
+        let Some((mut table, last)) = buckets.into_inner() else {
             return;
         };
-        for bucket in table.drain(..) {
+        for bucket in table.drain(..).chain(core::iter::once(last)) {
             let mut cur = bucket.into_inner();
             while let Some(node) = cur {
                 let CheckoutNode { next, .. } = blaze_own::Box::into_inner(node);

@@ -192,7 +192,9 @@ impl RootName {
 
     /// The root's name: ASCII by construction.
     pub(crate) fn as_str(&self) -> &str {
-        core::str::from_utf8(&self.0).expect("a root's name is ASCII by construction")
+        // The private constructor joins one of the five-byte ASCII literals
+        // above with exactly 64 lowercase hex digits.
+        core::str::from_utf8(&self.0).unwrap_or("")
     }
 }
 

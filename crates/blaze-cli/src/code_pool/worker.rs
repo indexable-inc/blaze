@@ -363,7 +363,9 @@ pub(in crate::code_pool) fn shared_fmt(
     alloc: SharedAlloc<'static>,
 ) -> String<SharedAlloc<'static>> {
     let mut s = String::new_in(alloc);
-    write!(s, "{args}").expect("format code_pool diagnostic");
+    if write!(s, "{args}").is_err() {
+        s.push_str(" [code_pool diagnostic formatting failed]");
+    }
     s
 }
 
@@ -786,14 +788,14 @@ impl HitProgramAirLane {
         (chunk, idx - base)
     }
 
-    fn push(&self, key: blaze_cas::Key, alloc: SharedAlloc<'static>) {
+    fn push(&self, key: blaze_cas::Key, alloc: SharedAlloc<'static>) -> bool {
         // Allocate before reserving an index. A failed allocation must never
         // leave a hole that stops every later drain. PublishOnce::set can lose
         // while the winner is still WRITING, before get can see its value.
         let mut idx = self.written.load(Ordering::Relaxed);
         loop {
             let (chunk_idx, off) = Self::slot_coords(idx);
-            let cell = self.chunks.get(chunk_idx).expect("AIR lane covers the global record cap");
+            let Some(cell) = self.chunks.get(chunk_idx) else { return false };
             let slots = match cell.get() {
                 Some(slots) => slots,
                 None => {
@@ -816,11 +818,10 @@ impl HitProgramAirLane {
                     }
                 }
             };
-            let slot = slots.get(off).expect("AIR offset belongs to its chunk");
+            let Some(slot) = slots.get(off) else { return false };
             match self.written.compare_exchange(idx, idx + 1, Ordering::Relaxed, Ordering::Relaxed) {
                 Ok(_) => {
-                    assert!(slot.set(key).is_ok(), "AIR index reserved twice");
-                    return;
+                    return slot.set(key).is_ok();
                 }
                 Err(next) => idx = next,
             }
@@ -882,8 +883,10 @@ impl HitProgramAirLog {
             return;
         }
         let lane_idx = usize::from(key.0.0[0]) & (HIT_AIR_LANES - 1);
-        if let Some(lane) = self.lanes.get(lane_idx) {
-            lane.push(key, self.alloc);
+        if !self.lanes.get(lane_idx).is_some_and(|lane| lane.push(key, self.alloc)) {
+            // This best-effort log is full or the slot was already published.
+            // Release the unused global reservation for other lanes.
+            self.count.fetch_sub(1, Ordering::Release);
         }
     }
 

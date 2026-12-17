@@ -317,13 +317,13 @@ impl Stamp {
         }
     }
 
-    fn get(bytes: &[u8]) -> Stamp {
-        let part = |at: usize| {
-            let mut word = [0; 8];
-            word.copy_from_slice(&bytes[at * 8..at * 8 + 8]);
-            u64::from_le_bytes(word)
+    fn get(bytes: &[u8]) -> Option<Stamp> {
+        let mut words = bytes.chunks_exact(8);
+        let mut part = || {
+            let [a, b, c, d, e, f, g, h] = *words.next()? else { return None };
+            Some(u64::from_le_bytes([a, b, c, d, e, f, g, h]))
         };
-        Stamp { len: part(0), mtime_ns: part(1), ctime_ns: part(2), ino: part(3), dev: part(4) }
+        Some(Stamp { len: part()?, mtime_ns: part()?, ctime_ns: part()?, ino: part()?, dev: part()? })
     }
 }
 
@@ -439,23 +439,28 @@ fn remember_source(path: &str, digest: ContentId, data: &[u8]) {
     }
     let Ok(text) = core::str::from_utf8(data) else { return };
     let id = blaze_drive::Name::file(path.as_bytes()).subject;
-    let mut bucket = SOURCES[usize::from(id.0[0])].lock();
+    let Some(source_bucket) = SOURCES.get(usize::from(id.0[0])) else { return };
+    let mut bucket = source_bucket.lock();
     if bucket.entries.iter().any(|(key, source)| *key == id && source.digest == digest) {
         return;
     }
     let mut expired = 0;
-    while bucket.bytes + text.len() > BUCKET_BYTES || bucket.entries.len() - expired >= BUCKET_ENTRIES {
-        bucket.bytes -= bucket.entries[expired].1.text.as_str().len();
+    let mut retained = bucket.bytes;
+    for (_, source) in bucket.entries.iter() {
+        if retained + text.len() <= BUCKET_BYTES && bucket.entries.len() - expired < BUCKET_ENTRIES {
+            break;
+        }
+        retained -= source.text.as_str().len();
         expired += 1;
     }
     drop(bucket.entries.drain(..expired));
-    bucket.bytes += text.len();
+    bucket.bytes = retained + text.len();
     bucket.entries.push((id, SourceSnapshot::new(digest, text)));
 }
 
 fn cached_source(path: &[u8], matches: impl Fn(ContentId) -> bool) -> Option<SourceSnapshot> {
     let id = blaze_drive::Name::file(path).subject;
-    let bucket = SOURCES[usize::from(id.0[0])].lock();
+    let bucket = SOURCES.get(usize::from(id.0[0]))?.lock();
     bucket.entries.iter().rev().find_map(|(key, source)| {
         (*key == id && matches(source.digest)).then(|| source.clone())
     })
@@ -581,7 +586,7 @@ pub struct Leaf {
     pub kind: LeafKind,
     pub flags: u8,
     /// The path's index in its table's names.
-    pub path: u32,
+    pub path: usize,
     pub stamp: Option<Stamp>,
     pub id: ContentId,
 }
@@ -661,12 +666,12 @@ impl<'f> Rows<'f> {
     }
 
     pub fn path(&self, leaf: &Leaf) -> &str {
-        self.names.text(leaf.path as usize)
+        self.names.text(leaf.path)
     }
 
     pub fn push(&mut self, kind: LeafKind, flags: u8, path: &str, stamp: Option<Stamp>, id: ContentId) {
         let arena = (*self.rows.allocator()).arena();
-        let path = u32::try_from(self.names.push(&arena, path)).expect("sweep path idx fits in u32");
+        let path = self.names.push(&arena, path);
         self.rows.push(Leaf { kind, flags, path, stamp, id });
     }
 
@@ -999,15 +1004,13 @@ pub fn both_paths<'f>(
         .map_err(|_| Unread::Text("a path is not UTF-8"))?;
     let mod_bl = core::str::from_utf8(mod_bl_of(slot, frame).into_bump_slice())
         .map_err(|_| Unread::Text("a path is not UTF-8"))?;
-    let mut found: [&'f str; 4] = [""; 4];
-    let mut count = 0usize;
+    let mut first = None;
     for candidate in [bl, slot_in, mod_bl, mod_rs] {
         if file_meta(cx, root, candidate)?.is_some() {
-            found[count] = candidate;
-            count += 1;
-            if count == 2 {
-                return Ok((found[0], found[1]));
+            if let Some(previous) = first {
+                return Ok((previous, candidate));
             }
+            first = Some(candidate);
         }
     }
     Ok((slot_in, mod_rs))
@@ -1533,6 +1536,7 @@ const PAR_SWEEP_FRAME: usize = 4 << 20;
 enum ShardFactsError {
     Task(bstd::task::TaskError),
     Facts(bstd::fs::FactsError),
+    PathIndex,
 }
 
 impl From<bstd::task::TaskError> for ShardFactsError {
@@ -1620,7 +1624,11 @@ impl<'f> Looked<'f> {
                 paths.push(Path::new(text)?);
             }
             let index = u32::try_from(paths.len() - 1).map_err(|_| CliError::Text { what: "sweep.rs looks: past 2^32 paths" })?;
-            at[*row as usize][usize::from(*which)] = index;
+            if index == NO_LOOK {
+                return Err(CliError::Text { what: "sweep path index collides with the missing look marker" });
+            }
+            *at.get_mut(*row as usize).and_then(|slots| slots.get_mut(usize::from(*which)))
+                .ok_or(CliError::Text { what: "invalid sweep row or path variant" })? = index;
         }
         let mut counts = LookCounts { asked: u32::try_from(paths.len()).unwrap_or(u32::MAX), ..LookCounts::default() };
         if let Some(workers) = workers.filter(|workers| {
@@ -1632,10 +1640,8 @@ impl<'f> Looked<'f> {
             for idx in 0..paths.len() {
                 dir_order.push(u32::try_from(idx).map_err(|_| CliError::Text { what: "sweep.rs looks: past 2^32 paths" })?);
             }
-            dir_order.sort_unstable_by(|&a, &b| {
-                let (pa, pb) = (paths[a as usize].as_str(), paths[b as usize].as_str());
-                parent_dir(pa).as_bytes().cmp(parent_dir(pb).as_bytes()).then_with(|| a.cmp(&b))
-            });
+            let directory = |idx: u32| paths.get(idx as usize).map(|path| parent_dir(path.as_str()));
+            dir_order.sort_unstable_by_key(|&idx| (directory(idx), idx));
             let worker_count = usize::try_from(workers.get()).map_err(|_| CliError::Text { what: "sweep worker count exceeds address space" })?;
             let shards = worker_count.saturating_mul(2);
             let target_shard = (paths.len() / shards + usize::from(paths.len() % shards != 0))
@@ -1643,10 +1649,10 @@ impl<'f> Looked<'f> {
             let mut bounds: Vec<(usize, usize), &Frame> = Vec::new_in(frame);
             let mut shard_start = 0usize;
             let mut cursor = 0usize;
-            while cursor < dir_order.len() {
-                let dir = parent_dir(paths[dir_order[cursor] as usize].as_str());
+            while let Some(&idx) = dir_order.get(cursor) {
+                let dir = directory(idx).ok_or(CliError::Text { what: "invalid sweep directory index" })?;
                 let mut dir_end = cursor + 1;
-                while dir_end < dir_order.len() && parent_dir(paths[dir_order[dir_end] as usize].as_str()) == dir {
+                while dir_order.get(dir_end).and_then(|&i| directory(i)) == Some(dir) {
                     dir_end += 1;
                 }
                 let dir_len = dir_end - cursor;
@@ -1673,7 +1679,7 @@ impl<'f> Looked<'f> {
                 // Sort each shard's original indices ascending so each shard's `Path` slice is
                 // strictly byte-sorted and unique for `Dir::facts_of`.
                 for &(start, end) in bounds.iter() {
-                    dir_order[start..end].sort_unstable();
+                    dir_order.get_mut(start..end).ok_or(CliError::Text { what: "invalid sweep shard bounds" })?.sort_unstable();
                 }
                 struct DirShard<'a> {
                     indices: &'a [u32],
@@ -1686,9 +1692,13 @@ impl<'f> Looked<'f> {
                 let mut shards: Vec<DirShard<'_>, &Frame> = Vec::with_capacity_in(bounds.len(), frame);
                 let mut rest = flat_looks.as_mut_slice();
                 for &(start, end) in bounds.iter() {
-                    let (slot, tail) = rest.split_at_mut(end - start);
+                    let indices = dir_order.get(start..end).ok_or(CliError::Text { what: "invalid sweep shard bounds" })?;
+                    if indices.len() > rest.len() {
+                        return Err(CliError::Text { what: "sweep shard exceeds the look buffer" });
+                    }
+                    let (slot, tail) = rest.split_at_mut(indices.len());
                     rest = tail;
-                    shards.push(DirShard { indices: &dir_order[start..end], out: slot, listed: 0, stamped: 0 });
+                    shards.push(DirShard { indices, out: slot, listed: 0, stamped: 0 });
                 }
                 let paths_slice = paths.as_slice();
                 let grain = crate::par_split::balanced_grain(shards.len(), workers, 1);
@@ -1704,7 +1714,7 @@ impl<'f> Looked<'f> {
                         for shard in slice.iter_mut() {
                             let mut batch: Vec<Path, &Frame> = Vec::with_capacity_in(shard.indices.len(), wframe);
                             for &orig in shard.indices.iter() {
-                                batch.push(paths_slice[orig as usize].clone());
+                                batch.push(paths_slice.get(orig as usize).ok_or(ShardFactsError::PathIndex)?.clone());
                             }
                             let facts = root.facts_of(wcx, &batch, wframe).map_err(ShardFactsError::Facts)?;
                             shard.listed = facts.listed();
@@ -1720,6 +1730,7 @@ impl<'f> Looked<'f> {
                     Ok(()) => {}
                     Err(ShardFactsError::Task(error)) => return Err(CliError::Pool(error)),
                     Err(ShardFactsError::Facts(error)) => return Err(facts_error(error)),
+                    Err(ShardFactsError::PathIndex) => return Err(CliError::Text { what: "invalid sweep shard path index" }),
                 }
                 for shard in shards.iter() {
                     counts.batches = counts.batches.saturating_add(1);
@@ -1737,9 +1748,8 @@ impl<'f> Looked<'f> {
                 let mut looks: Vec<bstd::fs::Look, &'f Frame> = Vec::with_capacity_in(paths.len(), frame);
                 looks.resize(paths.len(), gone);
                 for (&orig, slot) in dir_order.iter().zip(flat_looks.iter()) {
-                    if let Some(look) = *slot {
-                        looks[orig as usize] = look;
-                    }
+                    *looks.get_mut(orig as usize).ok_or(CliError::Text { what: "invalid sweep look index" })? =
+                        (*slot).ok_or(CliError::Text { what: "sweep shard omitted a look" })?;
                 }
                 return Ok(Looked { at, looks, counts });
             }
@@ -1883,7 +1893,7 @@ pub struct Followed<'f> {
 impl Followed<'_> {
     /// Row `i` changed since the table.
     pub fn changed(&self, i: usize) -> bool {
-        self.now.rows[i].state() != self.was[i]
+        self.now.rows.get(i).zip(self.was.get(i)).map_or(true, |(row, old)| row.state() != *old)
     }
 }
 
@@ -2009,7 +2019,7 @@ impl<S: Stamps> Follow<S> {
         if marked.map_or(false, |marks| marks.len() != last.len()) {
             return Err(CliError::Text { what: "sweep journal marks do not match the leaf table length" });
         }
-        let unmarked = |i: usize| marked.map_or(false, |marks| !marks[i]);
+        let unmarked = |i: usize| marked.and_then(|marks| marks.get(i)) == Some(&false);
         let active_source_tree = crate::source_tree::active_source_tree();
         let snapshot = active_source_tree.as_deref().filter(|tree| !tree.has_disk_backing());
         let initial_root = snapshot.map(crate::source_tree::SourceTree::workspace_lthash);
@@ -2256,7 +2266,7 @@ impl<S: Stamps> Follow<S> {
                 if leaf.kind == LeafKind::MacroFolder {
                     folders.push(last.path(i));
                 }
-                if matches!(leaf.kind, LeafKind::MacroFolder | LeafKind::MacroFile) && leaf.state() != was[i] {
+                if matches!(leaf.kind, LeafKind::MacroFolder | LeafKind::MacroFile) && Some(&leaf.state()) != was.get(i) {
                     changed.push(last.path(i));
                 }
             }
@@ -2299,12 +2309,11 @@ impl<S: Stamps> Follow<S> {
 const LEAVES_PREFIX: &str = "a pointer in ";
 const LEAVES_SUFFIX: &str = " (its leaf table)";
 const LEAVES_LEN: usize = LEAVES_PREFIX.len() + blaze_paths::checkout::AT.len() + LEAVES_SUFFIX.len();
-const LEAVES_BUF: &[u8; 64] = &{
+const LEAVES_BUF: &[u8; LEAVES_LEN] = &{
     let prefix = LEAVES_PREFIX.as_bytes();
     let at = blaze_paths::checkout::AT.as_bytes();
     let suffix = LEAVES_SUFFIX.as_bytes();
-    assert!(LEAVES_LEN <= 64);
-    let mut buf = [0u8; 64];
+    let mut buf = [0u8; LEAVES_LEN];
     let mut i = 0;
     while i < prefix.len() {
         buf[i] = prefix[i];
@@ -2321,10 +2330,6 @@ const LEAVES_BUF: &[u8; 64] = &{
         k += 1;
     }
     buf
-};
-const LEAVES: &str = match core::str::from_utf8(LEAVES_BUF.split_at(LEAVES_LEN).0) {
-    Ok(s) => s,
-    Err(_) => panic!("LEAVES is UTF-8"),
 };
 /// What the last answer read, as rows read in place:
 ///
@@ -2359,17 +2364,18 @@ const ROW: usize = 4 + Stamp::BYTES + 32;
 pub struct Leaves<'f> {
     bytes: &'f [u8],
     rows: u32,
-    names: usize,
+    names: &'f str,
     ends: usize,
     row_at: usize,
 }
 
-fn word(bytes: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+fn word(bytes: &[u8], at: usize) -> Option<u32> {
+    let [a, b, c, d, ..] = *bytes.get(at..)? else { return None };
+    Some(u32::from_le_bytes([a, b, c, d]))
 }
 
 impl<'f> Leaves<'f> {
-    pub const EMPTY: Leaves<'static> = Leaves { bytes: &[], rows: 0, names: 0, ends: 0, row_at: 0 };
+    pub const EMPTY: Leaves<'static> = Leaves { bytes: &[], rows: 0, names: "", ends: 0, row_at: 0 };
 
     /// The table in `bytes`, the pointer file's (seal.rs): none when there are none, empty with
     /// an [`Older`] when they are another form's.
@@ -2377,7 +2383,8 @@ impl<'f> Leaves<'f> {
         if bytes.is_empty() {
             return Ok((Leaves::EMPTY, None));
         }
-        if let Err(older) = home::current(LEAVES, bytes, LEAVES_MAGIC) {
+        let label = core::str::from_utf8(LEAVES_BUF).map_err(|_| CliError::Text { what: "invalid UTF-8 in the leaf table label" })?;
+        if let Err(older) = home::current(label, bytes, LEAVES_MAGIC) {
             return Ok((Leaves::EMPTY, Some(older)));
         }
         Leaves::parse(bytes).map(|leaves| (leaves, None))
@@ -2389,7 +2396,8 @@ impl<'f> Leaves<'f> {
         if bytes.len() < HEADER {
             return Err(refuse(bytes.len(), WireWhy::Short));
         }
-        let (rows, name_bytes) = (word(bytes, 4), word(bytes, 8) as usize);
+        let read = |at| word(bytes, at).ok_or_else(|| refuse(at, WireWhy::Short));
+        let (rows, name_bytes) = (read(4)?, read(8)? as usize);
         let names = HEADER;
         // Bound both columns before multiplying or adding untrusted counts,
         // including on 32-bit readers.
@@ -2401,7 +2409,7 @@ impl<'f> Leaves<'f> {
         let end = row_at + ROW * rows as usize;
         // A missing or torn optional proof is a full follow. The rows
         // themselves must still be present and well formed.
-        let trailer = match word(bytes, 12) {
+        let trailer = match read(12)? {
             0 => 0,
             1 | 2 => SNAPSHOT_BYTES,
             bad => return Err(refuse(12, WireWhy::Count(bad))),
@@ -2409,21 +2417,25 @@ impl<'f> Leaves<'f> {
         if bytes.len() - end > trailer {
             return Err(refuse(end, WireWhy::Trailing));
         }
-        let leaves = Leaves { bytes, rows, names, ends, row_at };
+        let text = core::str::from_utf8(bytes.get(names..ends).ok_or_else(|| refuse(names, WireWhy::Short))?)
+            .map_err(|error| refuse(names + error.valid_up_to(), WireWhy::Utf8))?;
+        let leaves = Leaves { bytes, rows, names: text, ends, row_at };
         let mut start = 0;
+        let mut previous = None;
         for k in 0..rows as usize {
-            let raw_end = word(bytes, ends + 4 * k);
+            let raw_end = read(ends + 4 * k)?;
             let end = raw_end as usize;
             if end < start || end > name_bytes {
                 return Err(refuse(ends + 4 * k, WireWhy::Count(raw_end)));
             }
-            if core::str::from_utf8(&bytes[names + start..names + end]).is_err() {
-                return Err(refuse(names + start, WireWhy::Utf8));
-            }
+            let path = text.get(start..end).ok_or_else(|| refuse(names + start, WireWhy::Utf8))?;
             start = end;
             let at = row_at + ROW * k;
-            if bytes[at] > LeafKind::DepProbes as u8 {
-                return Err(refuse(at, WireWhy::Tag(bytes[at])));
+            let Some(&[tag, flags, pad0, pad1, ..]) = bytes.get(at..) else {
+                return Err(refuse(at, WireWhy::Short));
+            };
+            if tag > LeafKind::DepProbes as u8 {
+                return Err(refuse(at, WireWhy::Tag(tag)));
             }
             // All eight bits are in use across the table, but never on one
             // kind. In particular a slot must not masquerade as a script read.
@@ -2435,15 +2447,16 @@ impl<'f> Leaves<'f> {
                 LeafKind::ScriptFile | LeafKind::ScriptListing | LeafKind::ScriptStat | LeafKind::ScriptGit => DIRECT_PATH,
                 LeafKind::DepProbes => POST_GRAPH_MACRO,
             };
-            if bytes[at + 1] & !allowed != 0 {
-                return Err(refuse(at + 1, WireWhy::Tag(bytes[at + 1])));
+            if flags & !allowed != 0 {
+                return Err(refuse(at + 1, WireWhy::Tag(flags)));
             }
-            if bytes[at + 2..at + 4] != [0, 0] {
+            if [pad0, pad1] != [0, 0] {
                 return Err(refuse(at + 2, WireWhy::Pad));
             }
-            if k > 0 && (bytes[at - ROW], leaves.path_bytes(k - 1)) >= (bytes[at], leaves.path_bytes(k)) {
+            if previous.map_or(false, |key| key >= (tag, path)) {
                 return Err(refuse(at, WireWhy::Unsorted));
             }
+            previous = Some((tag, path));
         }
         if start != name_bytes {
             return Err(refuse(names + start, WireWhy::Trailing));
@@ -2456,7 +2469,7 @@ impl<'f> Leaves<'f> {
     }
 
     pub(crate) fn has_snapshot(&self) -> bool {
-        !self.bytes.is_empty() && word(self.bytes, 12) != 0
+        matches!(word(self.bytes, 12), Some(1 | 2))
     }
 
     pub(crate) fn matches_tree(&self, tree: &crate::source_tree::SourceTree) -> bool {
@@ -2464,26 +2477,28 @@ impl<'f> Leaves<'f> {
     }
 
     fn matches_root(&self, root: &crate::source_tree::LtHash) -> bool {
-        !self.bytes.is_empty() && word(self.bytes, 12) == 1
-            && self.bytes[self.row_at + self.len() * ROW..] == root.checksum()
-    }
-
-    fn path_bytes(&self, k: usize) -> &'f [u8] {
-        let start = match k {
-            0 => 0,
-            k => word(self.bytes, self.ends + 4 * (k - 1)) as usize,
-        };
-        &self.bytes[self.names + start..self.names + word(self.bytes, self.ends + 4 * k) as usize]
+        word(self.bytes, 12) == Some(1)
+            && self.bytes.get(self.row_at + self.len() * ROW..) == Some(root.checksum().as_slice())
     }
 
     /// Row `k`'s path: checked UTF-8 by [`Leaves::parse`].
     pub fn path(&self, k: usize) -> &'f str {
-        core::str::from_utf8(self.path_bytes(k)).expect("checked when the table was parsed")
+        if k >= self.len() {
+            return "";
+        }
+        let end = |i| word(self.bytes, self.ends + 4 * i).map(|offset| offset as usize);
+        let start = k.checked_sub(1).and_then(end).unwrap_or(0);
+        end(k).and_then(|stop| self.names.get(start..stop)).unwrap_or_default()
     }
 
     /// Row `k`, its `path` the row's own index.
     pub fn row(&self, k: usize) -> Leaf {
-        let row = &self.bytes[self.row_at + ROW * k..][..ROW];
+        let absent = Leaf { kind: LeafKind::Slot, flags: ABSENT, path: k, stamp: None, id: ContentId([0; 32]) };
+        if k >= self.len() {
+            return absent;
+        }
+        let at = self.row_at + ROW * k;
+        let Some(row) = self.bytes.get(at..at + ROW) else { return absent };
         let kind = match row[0] {
             0 => LeafKind::Slot,
             1 => LeafKind::Manifest,
@@ -2498,29 +2513,27 @@ impl<'f> Leaves<'f> {
             10 => LeafKind::ScriptGit,
             _ => LeafKind::DepProbes,
         };
-        let stamp = Stamp::get(&row[4..4 + Stamp::BYTES]);
+        let stamp = Stamp::get(&row[4..4 + Stamp::BYTES]).filter(|stamp| stamp.ino != 0);
         let mut id = [0; 32];
         id.copy_from_slice(&row[4 + Stamp::BYTES..]);
-        Leaf { kind, flags: row[1], path: k as u32, stamp: (stamp.ino != 0).then_some(stamp), id: ContentId(id) }
+        Leaf { kind, flags: row[1], path: k, stamp, id: ContentId(id) }
     }
 
     /// The table of `rows`: sorted by (kind, path), one row a path of a kind (the last pushed).
     pub fn bytes_in<'g>(rows: &Rows<'_>, frame: &'g Frame) -> Result<Vec<u8, &'g Frame>, CliError> {
         let too_big = |_| CliError::Text { what: "a leaf table past 4 GiB" };
-        let count = u32::try_from(rows.rows.len()).map_err(too_big)?;
-        let mut order: Vec<u32, &Frame> = Vec::with_capacity_in(rows.rows.len(), frame);
-        order.extend((0..count).rev());
+        u32::try_from(rows.rows.len()).map_err(too_big)?;
+        let mut order: Vec<&Leaf, &Frame> = Vec::with_capacity_in(rows.rows.len(), frame);
+        order.extend(rows.rows.iter().rev());
         // Stable, from the last pushed: the dedup below keeps a path's newest row.
         order.sort_by(|a, b| {
-            let (a, b) = (&rows.rows[*a as usize], &rows.rows[*b as usize]);
             (a.kind, rows.path(a)).cmp(&(b.kind, rows.path(b)))
         });
         order.dedup_by(|a, b| {
-            let (a, b) = (&rows.rows[*a as usize], &rows.rows[*b as usize]);
             (a.kind, rows.path(a)) == (b.kind, rows.path(b))
         });
-        let name_bytes = order.iter().try_fold(0usize, |size, &index| {
-            size.checked_add(rows.path(&rows.rows[index as usize]).len())
+        let name_bytes = order.iter().try_fold(0usize, |size, leaf| {
+            size.checked_add(rows.path(leaf).len())
         }).ok_or_else(|| CliError::Text { what: "leaf name column size overflow" })?;
         let name_count = u32::try_from(name_bytes).map_err(too_big)?;
         // Rows may come from another answer or precede an overlay edit. Certify
@@ -2529,8 +2542,7 @@ impl<'f> Leaves<'f> {
         let snapshot = crate::source_tree::active_source_tree().filter(|tree| !tree.has_disk_backing());
         let marker = snapshot.as_ref().and_then(|tree| {
             let root = tree.workspace_lthash();
-            for &index in order.iter() {
-                let leaf = &rows.rows[index as usize];
+            for &leaf in order.iter() {
                 let path = rows.path(leaf);
                 if !leaf.kind.in_snapshot(path) {
                     continue;
@@ -2556,16 +2568,15 @@ impl<'f> Leaves<'f> {
         bytes.extend_from_slice(&name_count.to_le_bytes());
         bytes.extend_from_slice(&tag.to_le_bytes());
         for r in order.iter() {
-            bytes.extend_from_slice(rows.path(&rows.rows[*r as usize]).as_bytes());
+            bytes.extend_from_slice(rows.path(r).as_bytes());
         }
         let mut end = 0u32;
         for r in order.iter() {
-            end = end.checked_add(u32::try_from(rows.path(&rows.rows[*r as usize]).len()).map_err(too_big)?)
+            end = end.checked_add(u32::try_from(rows.path(r).len()).map_err(too_big)?)
                 .ok_or(CliError::Text { what: "leaf name offset overflow" })?;
             bytes.extend_from_slice(&end.to_le_bytes());
         }
-        for r in order.iter() {
-            let leaf = rows.rows[*r as usize];
+        for &leaf in order.iter() {
             bytes.extend_from_slice(&[leaf.kind as u8, leaf.flags, 0, 0]);
             leaf.stamp.unwrap_or(Stamp { len: 0, mtime_ns: 0, ctime_ns: 0, ino: 0, dev: 0 }).put(&mut bytes);
             bytes.extend_from_slice(&leaf.id.0);

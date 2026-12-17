@@ -109,7 +109,7 @@ impl<'m> Standing<'_, 'm> {
         // trailer and semantic dependency really belong to the selected group.
         let head = Head::new(name, item.payload, part);
         let (runs, _) = crate::engine_seeds::runs_from(item.payload).map_err(|what| CliError::Text { what })?;
-        if head.hash != item.content_hash || &item.payload[runs.len()..] != record.payload {
+        if head.hash != item.content_hash || item.payload.get(runs.len()..) != Some(record.payload) {
             return Err(CliError::Text { what: "standing Signature group disagrees with its shard item" });
         }
         Ok(Head { previous: Some(shard), ..head })

@@ -369,10 +369,11 @@ pub(super) fn encode_frame(frame: &Frame) -> Result<Vec<u8>, ProtocolError> {
             135
         }
     };
-    let len = u32::try_from(w.0.len() - HEADER).map_err(|_| ProtocolError::OversizedFrame)?;
-    w.0[..4].copy_from_slice(MAGIC);
-    w.0[4..HEADER].copy_from_slice(&len.to_le_bytes());
-    w.0[HEADER] = tag;
+    let size = w.0.len().checked_sub(HEADER).ok_or(ProtocolError::UnexpectedEof)?;
+    let len = u32::try_from(size).map_err(|_| ProtocolError::OversizedFrame)?;
+    w.0.get_mut(..4).ok_or(ProtocolError::UnexpectedEof)?.copy_from_slice(MAGIC);
+    w.0.get_mut(4..HEADER).ok_or(ProtocolError::UnexpectedEof)?.copy_from_slice(&len.to_le_bytes());
+    *w.0.get_mut(HEADER).ok_or(ProtocolError::UnexpectedEof)? = tag;
     Ok(w.0)
 }
 

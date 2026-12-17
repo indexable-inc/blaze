@@ -226,7 +226,9 @@ impl<T: Copy> SliceSlab<T> {
             slots
         });
         let cell = inner.get(lo)?;
-        assert!(cell.set(items.into_boxed_slice()).is_ok(), "duplicate head slab reservation");
+        if cell.set(items.into_boxed_slice()).is_err() {
+            return None;
+        }
         Some(SliceRef((shard_u32 << SLAB_LOCAL_BITS) | local_one))
     }
 
@@ -666,10 +668,10 @@ impl core::fmt::Display for Difference {
         let Self::Entry(fields) = self else { return f.write_str("cover") };
         let names = ["want", "member", "bytes", "out", "reads", "blooms", "semantic_deps", "heads", "consts", "record"];
         let mut sep = "";
-        for (i, changed) in fields.iter().enumerate() {
+        for (name, changed) in names.into_iter().zip(fields.iter()) {
             if *changed {
                 f.write_str(sep)?;
-                f.write_str(names[i])?;
+                f.write_str(name)?;
                 sep = ", ";
             }
         }
@@ -968,7 +970,7 @@ impl HeadsOnce {
         }
         let pending = self.pending_puts(self.heap.alloc());
         if !pending.is_empty() {
-            if pending.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+            if pending.windows(2).any(|pair| matches!(pair, [a, b] if a.0 == b.0)) {
                 return Err(CliError::Text { what: "two closed dependency heads disagree under one key" });
             }
             globals.seal(&pending)?;
@@ -2114,7 +2116,8 @@ impl<'n> ConstValues<'n> for OnceConsts<'_, 'n> {
                     at
                 }
             };
-            let (_, scope, tables, index) = self.scopes[at];
+            let &(_, scope, tables, index) = self.scopes.get(at)
+                .ok_or_else(|| refuse("missing recursive head owner scope"))?;
             let base = Tables::new(blaze_ladder::front2::tables::view::TablesOpts {
                 records: scope.opened.records, impls: tables, lang_crates: scope.lang, reads: self.eval_sink,
             });
@@ -2580,7 +2583,7 @@ pub(crate) fn one_head<'n, 's: 'n>(
     let mut owned_data = Vec::with_capacity_in(data_cells.len(), job.g);
     for (offset, id) in data_cells.into_iter().enumerate() {
         let owner = data_owners.binary_search_by_key(&(data_mark + offset), |&(at, _)| at)
-            .map_or(Some(want), |at| data_owners[at].1);
+            .map_or(Some(want), |at| data_owners.get(at).and_then(|row| row.1));
         if let Some(owner) = owner {
             owned_data.push((owner, id));
         }
@@ -2671,7 +2674,7 @@ fn publish_since<'n, 's: 'n>(job: &JobCx<'_, '_, 'n, '_, '_>, owners: &mut Owner
         let key = want_bytes(want);
         let start = data_cells.partition_point(|&(owner, _)| want_bytes(owner) < key);
         let before = reads.len();
-        reads.extend(data_cells[start..].iter().take_while(|row| row.0 == want).map(|row| row.1));
+        reads.extend(data_cells.iter().skip(start).take_while(|row| row.0 == want).map(|row| row.1));
         if reads.len() != before {
             reads.sort_unstable();
             reads.dedup();
@@ -2892,17 +2895,13 @@ fn cell_blooms(job: &JobCx<'_, '_, '_, '_, '_>, want: Want) -> Vec<(CellId, blaz
     }
     if out.len() > 1 {
         out.sort_unstable_by_key(|&(c, _)| c);
-        let mut write = 0usize;
-        for read in 0..out.len() {
-            let cur = out[read];
-            if write > 0 && out[write - 1].0 == cur.0 {
-                out[write - 1].1 = out[write - 1].1.union(cur.1);
-            } else {
-                out[write] = cur;
-                write += 1;
+        out.dedup_by(|next, kept| {
+            if next.0 != kept.0 {
+                return false;
             }
-        }
-        out.truncate(write);
+            kept.1 = kept.1.union(next.1);
+            true
+        });
     }
     out
 }

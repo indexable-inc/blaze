@@ -1277,10 +1277,16 @@ pub(crate) fn take_packs_from<O: Origin + ?Sized>(
                         peer_wire_actions.push((id, segment, raw_len));
                     }
                     PackAction::FetchOriginWire { id, object, wire_len, deadline_ns, .. } => {
+                        if wire_len > SEGMENT_TAKEN_MOST {
+                            return Err(TakeError::TooLarge { what: "pack wire segment", len: wire_len, most: SEGMENT_TAKEN_MOST });
+                        }
                         let len = usize::try_from(wire_len).map_err(|_| TakeError::TooLarge { what: "pack wire segment", len: wire_len, most: SEGMENT_TAKEN_MOST })?;
                         origin_wire_actions.push((id, object, len, deadline_ns));
                     }
                     PackAction::FetchOriginRange { id, object, at, len, deadline_ns, .. } => {
+                        if u64::from(len) > SEGMENT_TAKEN_MOST {
+                            return Err(TakeError::TooLarge { what: "pack range", len: u64::from(len), most: SEGMENT_TAKEN_MOST });
+                        }
                         let len_usize = usize::try_from(len).map_err(|_| TakeError::TooLarge { what: "pack range", len: u64::from(len), most: SEGMENT_TAKEN_MOST })?;
                         origin_range_actions.push((id, object, at, len_usize, deadline_ns));
                     }
@@ -1385,8 +1391,8 @@ pub(crate) fn take_packs_from<O: Origin + ?Sized>(
                 drop(reads);
 
                 // Finish any partial read cleanly and deliver verified wire/range payloads into `machine`.
-                for (i, &(id, object, want_len, _)) in origin_wire_actions.as_slice().iter().enumerate() {
-                    let outcome = outcomes[i];
+                let mut replies = outcomes.as_slice().iter().zip(bufs.as_mut_slice().iter_mut());
+                for (&(id, object, want_len, _), (outcome, buf)) in origin_wire_actions.as_slice().iter().zip(&mut replies) {
                     let res: Result<&[u8], OriginError> = match outcome.result {
                         Ok(mut got) => {
                             got = got.min(want_len);
@@ -1394,7 +1400,7 @@ pub(crate) fn take_packs_from<O: Origin + ?Sized>(
                             while got < want_len {
                                 let at = u64::try_from(got).unwrap_or(u64::MAX);
                                 let deadline = now_ns(clock).saturating_add(READ_WAIT_NS);
-                                let dst = &mut bufs[i].as_mut_slice()[got..want_len];
+                                let dst = &mut buf.as_mut_slice()[got..want_len];
                                 match counted.read(&object, at, dst, deadline) {
                                     Ok(0) => {
                                         err = Some(OriginError::Unreadable);
@@ -1409,7 +1415,7 @@ pub(crate) fn take_packs_from<O: Origin + ?Sized>(
                             }
                             match err {
                                 Some(e) => Err(e),
-                                None => Ok(&bufs[i].as_slice()[..got]),
+                                None => Ok(&buf.as_slice()[..got]),
                             }
                         }
                         Err(e) => Err(e),
@@ -1438,9 +1444,7 @@ pub(crate) fn take_packs_from<O: Origin + ?Sized>(
                         return Err(err);
                     }
                 }
-                let wire_n = origin_wire_actions.len();
-                for (j, &(id, object, base_at, want_len, _)) in origin_range_actions.as_slice().iter().enumerate() {
-                    let outcome = outcomes[wire_n + j];
+                for (&(id, object, base_at, want_len, _), (outcome, buf)) in origin_range_actions.as_slice().iter().zip(replies) {
                     let res: Result<&[u8], OriginError> = match outcome.result {
                         Ok(mut got) => {
                             got = got.min(want_len);
@@ -1448,7 +1452,7 @@ pub(crate) fn take_packs_from<O: Origin + ?Sized>(
                             while got < want_len {
                                 let at = base_at.saturating_add(u64::try_from(got).unwrap_or(u64::MAX));
                                 let deadline = now_ns(clock).saturating_add(READ_WAIT_NS);
-                                let dst = &mut bufs[wire_n + j].as_mut_slice()[got..want_len];
+                                let dst = &mut buf.as_mut_slice()[got..want_len];
                                 match counted.read(&object, at, dst, deadline) {
                                     Ok(0) => {
                                         err = Some(OriginError::Unreadable);
@@ -1463,7 +1467,7 @@ pub(crate) fn take_packs_from<O: Origin + ?Sized>(
                             }
                             match err {
                                 Some(e) => Err(e),
-                                None => Ok(&bufs[wire_n + j].as_slice()[..got]),
+                                None => Ok(&buf.as_slice()[..got]),
                             }
                         }
                         Err(e) => Err(e),
@@ -3026,7 +3030,7 @@ fn read_at<O: Origin + ?Sized>(origin: &mut O, object: Object, at: u64, into: &m
 /// most [`READ_CHUNK`]: its end is the first read that comes short.
 fn read_to_end<O: Origin + ?Sized>(origin: &mut O, object: Object, most: u64, into: &mut std::vec::Vec<u8, StoreAlloc>, clock: &Clock) -> Result<(), TakeError> {
     into.clear();
-    let bound = usize::try_from(most).unwrap_or(usize::MAX - 1) + 1;
+    let bound = usize::try_from(most).unwrap_or(usize::MAX).saturating_add(1);
     loop {
         let at = into.len();
         let want = READ_CHUNK.min(bound - at);

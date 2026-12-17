@@ -310,7 +310,7 @@ fn suggestion_of<'f>(text: &str, newlines: &[usize], change: crate::fix::Change<
         e
     };
     let (end_line, _) = line_col(newlines, end_for_line);
-    let line_start = if start_line == 1 { 0 } else { newlines[usize::try_from(start_line - 2).ok()?] + 1 };
+    let line_start = if start_line == 1 { 0 } else { newlines.get(usize::try_from(start_line - 2).ok()?)?.checked_add(1)? };
     let line_end_no_nl = newlines.get(usize::try_from(end_line - 1).ok()?).copied().unwrap_or(bytes.len());
     // Whole-line deletion (`insert == ""` covering full line(s)).
     if change.insert.is_empty() && s == line_start && (e >= line_end_no_nl) {
@@ -319,11 +319,12 @@ fn suggestion_of<'f>(text: &str, newlines: &[usize], change: crate::fix::Change<
     // Inline edit: build the full replacement line(s) from `line_start..line_end_no_nl`.
     let prefix = text.get(line_start..s)?;
     let suffix = text.get(e..line_end_no_nl)?;
-    let mut replaced = String::with_capacity_in(prefix.len() + change.insert.len() + suffix.len(), frame);
-    replaced.push_str(prefix);
-    replaced.push_str(change.insert);
-    replaced.push_str(suffix);
-    Some(Suggestion { start_line, end_line, replacement: frame.alloc_str(replaced.as_str()) })
+    let len = prefix.len().checked_add(change.insert.len())?.checked_add(suffix.len())?;
+    let mut replaced = String::try_with_capacity_in(len, frame).ok()?;
+    replaced.try_push_str(prefix).ok()?;
+    replaced.try_push_str(change.insert).ok()?;
+    replaced.try_push_str(suffix).ok()?;
+    Some(Suggestion { start_line, end_line, replacement: replaced.into_bump_str() })
 }
 
 /// Render a finding's headline message from its rule and `0x1F`-delimited words into `frame`.
@@ -350,8 +351,9 @@ fn finding_headline<'f>(listed: &Listed<'_>, frame: &'f Frame) -> &'f str {
     }
     // CI only needs the headline. Render it once, directly in its destination frame.
     let mut headline = String::new_in(frame);
-    words::fill_args(&mut headline, wording.headline, &args[..count])
-        .expect("writing to a frame string is infallible");
+    if words::fill_args(&mut headline, wording.headline, &args[..count]).is_err() {
+        return frame.alloc_str(message);
+    }
     headline.into_bump_str()
 }
 
@@ -378,7 +380,7 @@ fn collect_check_items<'f>(
         .map_err(|_| CliError::Text { what: "blaze ci: could not reserve file frame" })?;
     let policy = words::Policy { borrows_are_errors: crate::body_types::BORROWS_ARE_ERRORS };
 
-    for run in indices.chunk_by(|&a, &b| {
+    for run in crate::adjacent_runs(indices.as_slice(), |&a, &b| {
         shown.listed.get(a).and_then(|l| l.path) == shown.listed.get(b).and_then(|l| l.path)
     }) {
         let path_opt = run.first().and_then(|&i| shown.listed.get(i)).and_then(|l| l.path);

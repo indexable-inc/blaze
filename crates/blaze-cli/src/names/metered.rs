@@ -175,13 +175,9 @@ impl Par for Metered<'_> {
             #[cfg(test)]
             CallScratch::Kept => return Scratch::Kept,
         }
-        // blaze-scope resolve.rs `expand_decls` never opens a call inside a call (a call's work
-        // expands nothing), and the block-scopes differential's held-body work (body_scope.rs
-        // `body_scope_scratch`, after the crate is solved) expands its calls in the crate's
-        // frame, never here: a second borrow is that promise broken, a bug that fails this
-        // crate's job alone (rule 20: the solve runs under the pool's `unwinding`). The
-        // count below is of both uses.
-        let mut scratch = self.scratch.try_borrow_mut().unwrap_or_else(|_| panic!("the scratch was asked inside another use (blaze-scope resolve.rs `expand_decls` and `solve_held_body_scratch` are not re-entered)"));
+        // A nested request cannot reset the outer call's live arena. Let the caller
+        // perform that work in the crate frame, as for the kept mode.
+        let Ok(mut scratch) = self.scratch.try_borrow_mut() else { return Scratch::Kept };
         scratch.scope(|frame| {
             let erased = Erased::new(frame);
             work(erased.arena());
@@ -196,7 +192,7 @@ impl Par for Metered<'_> {
             #[cfg(test)]
             CallScratch::Kept => return Scratch::Kept,
         }
-        let mut solve = self.solve_scratch.borrow_mut();
+        let Ok(mut solve) = self.solve_scratch.try_borrow_mut() else { return Scratch::Kept };
         solve.scope(|frame| {
             let erased = Erased::new(frame);
             work(erased.handle());

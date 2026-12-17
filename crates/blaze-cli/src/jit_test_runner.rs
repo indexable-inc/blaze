@@ -494,7 +494,7 @@ impl<'a, 's> JitPoolCore<'a, 's> {
         let cap = width.max(1);
         Self {
             width: cap,
-            active: with alloc = alloc { Scratch::with_capacity(cap) },
+            active: with alloc = alloc { Scratch::with_capacity(cap.min(1024)) },
             completed: Covariant::new(Vec::new(), alloc),
             stats: TestExecutionStats::default(),
             alloc,

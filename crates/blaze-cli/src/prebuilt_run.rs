@@ -2201,7 +2201,15 @@ impl<'id> StreamExecDriver<'id> {
                 StreamAction::FetchChunkFrom { source, chunk_id: cid, .. } if cid == chunk_id => {
                     Some(source)
                 }
-                _ => None,
+                StreamAction::FetchChunkFrom { .. }
+                | StreamAction::StartSequentialStream { .. }
+                | StreamAction::MapChunkAndPatchSlots { .. }
+                | StreamAction::LaunchMainNow { .. }
+                | StreamAction::PriorityRangeFetch { .. }
+                | StreamAction::WakeParkedSlots { .. }
+                | StreamAction::BanPeer { .. }
+                | StreamAction::AdvertiseLocalChunk { .. }
+                | StreamAction::CancelTransfer { .. } => None,
             })
             .unwrap_or(ChunkSource::OriginCdn);
         pending.schedule(
@@ -2265,7 +2273,14 @@ impl<'id> StreamExecDriver<'id> {
             FaultResolution::PreemptAndPark { action } => {
                 let chunk_id = match action {
                     StreamAction::PriorityRangeFetch { chunk_id, .. } => chunk_id,
-                    _ => return Err(StreamDriverError::PumpStalled),
+                    StreamAction::FetchChunkFrom { .. }
+                    | StreamAction::StartSequentialStream { .. }
+                    | StreamAction::MapChunkAndPatchSlots { .. }
+                    | StreamAction::LaunchMainNow { .. }
+                    | StreamAction::WakeParkedSlots { .. }
+                    | StreamAction::BanPeer { .. }
+                    | StreamAction::AdvertiseLocalChunk { .. }
+                    | StreamAction::CancelTransfer { .. } => return Err(StreamDriverError::PumpStalled),
                 };
                 let woken = self.complete_lazy_slot_preempt(
                     chunk_id,

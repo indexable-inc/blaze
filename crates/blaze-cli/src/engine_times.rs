@@ -312,7 +312,7 @@ impl<'a> Times<'a> {
         }
         mine.sort_unstable_by_key(|one| (one.0, one.1, one.2.start, one.2.end));
         let mut out = StageJobs { jobs: 0, steps: 0, work: 0, largest: 0, most: 0, floor: 0, floor_at_workers: 0, by_step: [(0, 0, 0); STEPS] };
-        for group in mine.chunk_by(|a, b| a.0 == b.0 && a.1 == b.1) {
+        for group in crate::adjacent_runs(&mine, |a, b| a.0 == b.0 && a.1 == b.1) {
             let Some(&(_, step, _)) = group.first() else { continue };
             let work = group.iter().fold(0u64, |sum, one| sum.saturating_add(one.2.duration()));
             let largest = group.iter().map(|one| one.2.duration()).max().unwrap_or(0);
@@ -444,7 +444,7 @@ impl<'a> Times<'a> {
         // The timeline: each Names task blocked (a producer not yet ended) from the window's
         // start to `ready`, ready and not admitted to its admission, queued for a slot to its
         // start, running to its end; each Scripts task running.
-        let mut events: SVec<'_, (u64, u8)> = SVec::with_capacity_in(4 * count, alloc);
+        let mut events: SVec<'_, (u64, u8)> = SVec::with_capacity_in(count.checked_mul(4)?, alloc);
         for (one, &ready_at) in nodes.iter().zip(ready.iter()) {
             let clip = |at: u64| at.clamp(window.start, window.end);
             if one.names {
@@ -607,21 +607,21 @@ fn chain(nodes: &[Node], link: &[u32], ready: &[u64], end: usize, window: Interv
     let mut at = end;
     // Bounded by the nodes (rule 18): a producer ran before its task, so no node comes twice.
     for _ in 0..nodes.len() {
-        let one = nodes[at];
-        out.tasks += 1;
+        let (Some(one), Some(&next), Some(&ready_at)) = (nodes.get(at), link.get(at), ready.get(at)) else { break };
+        out.tasks = out.tasks.saturating_add(1);
         out.run = out.run.saturating_add(one.run.duration());
         runs.push((one.name, one.run.duration()));
         if one.names {
             out.queued = out.queued.saturating_add(one.run.start.saturating_sub(one.admitted));
         }
-        match link[at] {
+        match next {
             u32::MAX => {
                 out.lead = one.admitted.saturating_sub(window.start);
                 break;
             }
             producer => {
                 if one.names {
-                    out.admission = out.admission.saturating_add(one.admitted.saturating_sub(ready[at]));
+                    out.admission = out.admission.saturating_add(one.admitted.saturating_sub(ready_at));
                 }
                 at = producer as usize;
             }
@@ -723,10 +723,10 @@ impl NamesPath {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Class {
     /// A task of the stage ran; `lone`: exactly one did (its index in the stage's list).
-    Own { lone: Option<u32> },
+    Own { lone: Option<usize> },
     /// No task of the stage ran, one of the other stage's did: the one running longest (its
     /// index in that list; ties by name).
-    Other(u32),
+    Other(usize),
     /// No task of either stage ran; the coordinator was in this stretch.
     Coordinator(Coordinator),
     /// Nothing named.
@@ -737,31 +737,31 @@ enum Class {
 /// joined. An interval of no length is no stretch of anything.
 fn segments<'a>(own: &[(Name, Interval, u32)], other: &[(Name, Interval, u32)], coordinator: &[(Coordinator, Interval)], window: Interval, alloc: SharedAlloc<'a>) -> SVec<'a, (Interval, Class)> {
     // (time, a start (ends first at one time), which list, its index)
-    let mut events: SVec<'a, (u64, bool, u8, u32)> = SVec::with_capacity_in(2 * (own.len() + other.len() + coordinator.len()), alloc);
-    let spans = own.iter().map(|one| (0u8, one.1)).chain(other.iter().map(|one| (1u8, one.1)));
-    let mut at_in = [0u32; 2];
-    for (list, span) in spans {
-        let at = at_in[list as usize];
-        at_in[list as usize] += 1;
-        if span.end > span.start {
-            events.push((span.start, true, list, at));
-            events.push((span.end, false, list, at));
+    let capacity = own.len().saturating_add(other.len()).saturating_add(coordinator.len()).saturating_mul(2);
+    let mut events: SVec<'a, (u64, bool, u8, usize)> = SVec::with_capacity_in(capacity, alloc);
+    for (list, spans) in [(0u8, own), (1u8, other)] {
+        for (at, (_, span, _)) in spans.iter().enumerate() {
+            if span.end > span.start {
+                events.push((span.start, true, list, at));
+                events.push((span.end, false, list, at));
+            }
         }
     }
     for (at, (_, span)) in coordinator.iter().enumerate() {
-        let at = u32::try_from(at).unwrap_or(u32::MAX);
-        events.push((span.start, true, 2, at));
-        events.push((span.end, false, 2, at));
+        if span.end > span.start {
+            events.push((span.start, true, 2, at));
+            events.push((span.end, false, 2, at));
+        }
     }
     events.sort_unstable();
-    let mut own_on: SVec<'a, u32> = SVec::new_in(alloc);
-    let mut other_on: SVec<'a, u32> = SVec::new_in(alloc);
+    let mut own_on: SVec<'a, usize> = SVec::new_in(alloc);
+    let mut other_on: SVec<'a, usize> = SVec::new_in(alloc);
     let mut coordinator_on = [0u32; Coordinator::COUNT];
-    let class = |own_on: &[u32], other_on: &[u32], coordinator_on: &[u32; Coordinator::COUNT]| -> Class {
+    let class = |own_on: &[usize], other_on: &[usize], coordinator_on: &[u32; Coordinator::COUNT]| -> Class {
         if !own_on.is_empty() {
             return Class::Own { lone: (own_on.len() == 1).then(|| own_on[0]) };
         }
-        if let Some(longest) = other_on.iter().copied().min_by_key(|at| (other[*at as usize].1.start, other[*at as usize].0)) {
+        if let Some((longest, _)) = other_on.iter().filter_map(|&at| other.get(at).map(|row| (at, row))).min_by_key(|(_, row)| (row.1.start, row.0)) {
             return Class::Other(longest);
         }
         match Coordinator::ALL.iter().find(|what| coordinator_on[**what as usize] > 0) {
@@ -785,8 +785,9 @@ fn segments<'a>(own: &[(Name, Interval, u32)], other: &[(Name, Interval, u32)], 
             0 => &mut own_on,
             1 => &mut other_on,
             _ => {
-                let slot = &mut coordinator_on[coordinator[at as usize].0 as usize];
-                *slot = if starts { slot.saturating_add(1) } else { slot.saturating_sub(1) };
+                if let Some(slot) = coordinator.get(at).and_then(|row| coordinator_on.get_mut(row.0 as usize)) {
+                    *slot = if starts { slot.saturating_add(1) } else { slot.saturating_sub(1) };
+                }
                 continue;
             }
         };
@@ -805,7 +806,7 @@ fn segments<'a>(own: &[(Name, Interval, u32)], other: &[(Name, Interval, u32)], 
 /// The time `span` shares with `busy` (disjoint, in time order).
 fn overlap(span: Interval, busy: &[Interval]) -> u64 {
     let from = busy.partition_point(|one| one.end <= span.start);
-    busy[from..].iter().take_while(|one| one.start < span.end).map(|one| one.end.min(span.end).saturating_sub(one.start.max(span.start))).sum()
+    busy.iter().skip(from).take_while(|one| one.start < span.end).map(|one| one.end.min(span.end).saturating_sub(one.start.max(span.start))).sum()
 }
 
 /// `ns` added to `name`'s row of `into`.
@@ -833,7 +834,7 @@ fn account(segments: &[(Interval, Class)], span: Interval, mine: Option<&[Interv
     let mut waits: SVec<'_, (Name, u64)> = SVec::new_in(alloc);
     let mut lone: SVec<'_, (Name, u64)> = SVec::new_in(alloc);
     let from = segments.partition_point(|(one, _)| one.end <= span.start);
-    for (one, class) in segments[from..].iter() {
+    for (one, class) in segments.iter().skip(from) {
         if one.start >= span.end {
             break;
         }
@@ -849,12 +850,12 @@ fn account(segments: &[(Interval, Class)], span: Interval, mine: Option<&[Interv
                 account.same += len - ours;
                 if let Some(at) = alone.filter(|_| mine.is_none()) {
                     account.alone += len;
-                    add(&mut lone, own[at as usize].0, len);
+                    if let Some(row) = own.get(at) { add(&mut lone, row.0, len); }
                 }
             }
             Class::Other(at) => {
                 account.other += len;
-                add(&mut waits, other[at as usize].0, len);
+                if let Some(row) = other.get(at) { add(&mut waits, row.0, len); }
             }
             Class::Coordinator(what) => account.coordinator[what as usize] += len,
             Class::Idle => account.unaccounted += len,
