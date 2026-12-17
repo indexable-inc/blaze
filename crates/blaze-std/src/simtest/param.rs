@@ -13,7 +13,7 @@
 //! - A DRAWN value (`xs`) is any type that is `blaze_sim::AnyIn<&Frame>` and `Debug`: drawn
 //!   from the case's tape by blaze's own test engine, IN THE START'S FRAME (`cx.frame()`),
 //!   nothing ambient (rule 75). `Vec<u32, _>` is spelled with `_` for the allocator: the
-//!   attribute turns the body into a closure made fresh each start, whose `_` is inferred as
+//!   [`test!(@body …)`](crate::test!) arm makes a fresh closure each start, whose `_` is inferred as
 //!   that start's `&Frame` (a `_` in a `fn` signature is E0121; in a closure's it is inferred).
 //!   `Vec<u32, &Frame>` written out is the same type. Behind bstd's feature `sim-draws`, which
 //!   a crate turns on in its `[dev-dependencies]`: a program that writes no test never
@@ -380,27 +380,3 @@ impl<'f> Sealed<'f> for crate::requests::Http { type Provider = Granted; }
 impl<'f, G: Grant> Sealed<'f> for Maybe<G> { type Provider = Granted; }
 impl<'f, T: Alternatives> Sealed<'f> for OneOf<T> { type Provider = Granted; }
 impl<'f, G: Grant> Sealed<'f> for Many<G> { type Provider = Granted; }
-
-/// The body a test's attribute hands its runner: every parameter checked, then made, then the
-/// test called. The test is a closure made fresh at each call (each start), so a `_` in a
-/// parameter's type is inferred as that start's (`Vec<u32, _>`: the start's `&Frame`).
-/// `$cx` is the test's first parameter (`cx: &Cx`).
-#[doc(hidden)]
-#[macro_export]
-macro_rules! __test_body {
-    ($cx:tt : $cxty:ty $(, $p:tt : $ty:ty)* ; $(-> $ret:ty)? $body:block) => {
-        move |given: &mut $crate::grant::Given<'_>, draws: &$crate::test::Draws<'_>| {
-            let checking = given.checking();
-            $( let checking = <$ty as $crate::test::Param<'_>>::check(checking, ::core::stringify!($p)); )*
-            let filled = checking.filled()?;
-            let cx = filled.cx();
-            let making = $crate::test::Making::new(cx, draws);
-            let $crate::__made!($($p),*) = filled.hand_out();
-            let test = |$cx: $cxty $(, $p: $ty)*| $(-> $ret)? { $body };
-            ::core::result::Result::Ok(test(
-                cx
-                $(, <$ty as $crate::test::Param<'_>>::make(&making, $p, ::core::stringify!($p)))*
-            ))
-        }
-    };
-}

@@ -26,7 +26,7 @@ use crate::{
     cx::Cx,
     fs::{Dir, EntryKind, FsError, FsKind, Look, ReadOnly},
     mem::{Bytes, Frame, Tag},
-    path::Path,
+    path::{Path, SafeRelPath},
 };
 
 /// Errors produced by [`Repo::open`] or [`Repo::status`].
@@ -92,9 +92,9 @@ impl Repo {
     /// whose `.git` file points to a relative path beneath `dir`, or bare repo containing `HEAD`
     /// and `objects/`).
     pub fn open(cx: &Cx, dir: &Dir<ReadOnly>) -> Result<Repo, RepoError> {
-        let dot_git = crate::path!(".git");
-        let head = crate::path!("HEAD");
-        let objects = crate::path!("objects");
+        let dot_git = Path::from_safe(SafeRelPath::const_parse(".git"));
+        let head = Path::from_safe(SafeRelPath::const_parse("HEAD"));
+        let objects = Path::from_safe(SafeRelPath::const_parse("objects"));
         let looks = dir.looks(cx, [&dot_git, &head, &objects])?;
 
         match looks.get(0).map(|l| l.kind) {
@@ -114,7 +114,7 @@ impl Repo {
                 let rel_git = Path::new(target).map_err(|_| RepoError::GitDirOutsideGrant)?;
                 let gd = dir.subdir(&rel_git);
                 // Check optional `commondir` file inside `gd`.
-                let common_path = crate::path!("commondir");
+                let common_path = Path::from_safe(SafeRelPath::const_parse("commondir"));
                 let common = if gd.stat(cx, &common_path)?.is_some() {
                     let mut cb = Bytes::new_in(cx.frame(), "bstd::git");
                     gd.read_all(cx, &common_path, &mut cb)?;
@@ -590,19 +590,19 @@ mod tests {
 
     use blaze_git::ObjectKind;
 
-    use super::*;
+    use super::{Divergence, Oid, Path, PromptStyle, Repo, StatusOpts, format_status};
     use crate::{
         fs::{Content, Durable},
         io::{Io, Limits as IoLimits, SimWorld},
         mem::TASK_FRAME,
-        test::BUDGET,
+        test::{BUDGET, expect_ok},
     };
 
     fn make_v2_index(entries: &[(&str, Oid, u32, u32, u32)], root_tree: Option<Oid>) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(b"DIRC");
         out.extend_from_slice(&2u32.to_be_bytes());
-        out.extend_from_slice(&u32::try_from(entries.len()).expect("entry count").to_be_bytes());
+        out.extend_from_slice(&expect_ok(u32::try_from(entries.len())).to_be_bytes());
         for (path, oid, size, mtime_sec, ino) in entries {
             let start = out.len();
             out.extend_from_slice(&mtime_sec.to_be_bytes());
@@ -616,7 +616,7 @@ mod tests {
             out.extend_from_slice(&0u32.to_be_bytes());
             out.extend_from_slice(&size.to_be_bytes());
             out.extend_from_slice(&oid.0);
-            let flags = u16::try_from(path.len().min(0x0fff)).expect("12-bit path length");
+            let flags = expect_ok(u16::try_from(path.len().min(0x0fff)));
             out.extend_from_slice(&flags.to_be_bytes());
             out.extend_from_slice(path.as_bytes());
             out.push(0);
@@ -630,7 +630,7 @@ mod tests {
             ext.extend_from_slice(format!("{} 0\n", entries.len()).as_bytes());
             ext.extend_from_slice(&rt.0);
             out.extend_from_slice(b"TREE");
-            out.extend_from_slice(&u32::try_from(ext.len()).expect("extension size").to_be_bytes());
+            out.extend_from_slice(&expect_ok(u32::try_from(ext.len())).to_be_bytes());
             out.extend_from_slice(&ext);
         }
         out.extend_from_slice(&[0u8; 20]);
@@ -675,13 +675,13 @@ mod tests {
     #[test]
     fn simulated_world_starship_status_end_to_end() {
         let io = Io::simulated(SimWorld::new(7, IoLimits::USUAL));
-        let cx = io.cx(BUDGET, TASK_FRAME).expect("root cx");
-        let fs = io.need_fs().expect("fs");
+        let cx = expect_ok(io.cx(BUDGET, TASK_FRAME));
+        let fs = expect_ok(io.need_fs());
         let root = fs.root();
 
         let put = |rel: &str, bytes: &[u8]| {
-            let p = Path::new(rel).expect("path");
-            root.publish(&cx, &p, Content::bytes(bytes), Durable::No).expect("publish");
+            let p = expect_ok(Path::new(rel));
+            expect_ok(root.publish(&cx, &p, Content::bytes(bytes), Durable::No));
         };
 
         let a_oid = Oid::of(ObjectKind::Blob, b"alpha\n");
@@ -715,13 +715,13 @@ mod tests {
         );
         put(".git/index", &idx);
 
-        let repo = Repo::open(&cx, &root.read_only()).expect("open repo");
+        let repo = expect_ok(Repo::open(&cx, &root.read_only()));
         let alloc = blaze_own::testing::heap().alloc();
-        let status = repo.status(&cx, StatusOpts::STARSHIP, alloc).expect("status");
+        let status = expect_ok(repo.status(&cx, StatusOpts::STARSHIP, alloc));
 
         assert_eq!(status.head.branch_name(), Some("main"));
         assert_eq!(status.head.oid(), Some(commit_oid));
-        assert_eq!(status.upstream.as_ref().unwrap().divergence, Divergence::Equal);
+        assert_eq!(status.upstream.as_ref().map(|u| &u.divergence), Some(&Divergence::Equal));
         assert_eq!(status.counts.modified, 1, "b.txt edited");
         assert_eq!(status.counts.deleted, 1, "gone.txt missing");
         assert_eq!(status.counts.untracked, 1, "new.rs untracked, skip.ignored ignored");
@@ -729,7 +729,7 @@ mod tests {
         assert_eq!(status.counts.staged(), 0);
 
         let mut rendered = String::new();
-        format_status(&status, &PromptStyle::STARSHIP, &mut rendered).unwrap();
+        expect_ok(format_status(&status, &PromptStyle::STARSHIP, &mut rendered));
         assert_eq!(rendered, "main [$✘!?]");
     }
 
@@ -740,13 +740,13 @@ mod tests {
         blaze_sim::check(blaze_sim::Config::cases(32), |tape| {
             let sim_seed = tape.next_u64("sim seed");
             let io = Io::simulated(SimWorld::new(sim_seed, IoLimits::USUAL));
-            let cx = io.cx(BUDGET, TASK_FRAME).expect("root cx");
-            let fs = io.need_fs().expect("fs");
+            let cx = expect_ok(io.cx(BUDGET, TASK_FRAME));
+            let fs = expect_ok(io.need_fs());
             let root = fs.root();
 
             let put = |rel: &str, bytes: &[u8]| {
-                let p = Path::new(rel).expect("path");
-                root.publish(&cx, &p, Content::bytes(bytes), Durable::No).expect("publish");
+                let p = expect_ok(Path::new(rel));
+                expect_ok(root.publish(&cx, &p, Content::bytes(bytes), Durable::No));
             };
 
             let tree_oid = Oid([0x33; 20]);
@@ -768,7 +768,7 @@ mod tests {
                 let name = format!("f{i}.txt");
                 let orig = format!("orig_{i}");
                 let oid = Oid::of(ObjectKind::Blob, orig.as_bytes());
-                idx_rows.push((name.clone(), oid, u32::try_from(orig.len()).expect("fixture size")));
+                idx_rows.push((name.clone(), oid, expect_ok(u32::try_from(orig.len()))));
                 match tape.below(3, "tracked op") {
                     0 => put(&name, orig.as_bytes()),
                     1 => {
@@ -796,9 +796,9 @@ mod tests {
                 idx_rows.iter().map(|(p, o, sz)| (p.as_str(), *o, *sz, 0, 0)).collect();
             put(".git/index", &make_v2_index(&borrowed, Some(tree_oid)));
 
-            let repo = Repo::open(&cx, &root.read_only()).expect("open");
+            let repo = expect_ok(Repo::open(&cx, &root.read_only()));
             let alloc = blaze_own::testing::heap().alloc();
-            let status = repo.status(&cx, StatusOpts::STARSHIP, alloc).expect("status");
+            let status = expect_ok(repo.status(&cx, StatusOpts::STARSHIP, alloc));
 
             assert_eq!(status.counts.modified, expect_mod, "modified mismatch");
             assert_eq!(status.counts.deleted, expect_del, "deleted mismatch");

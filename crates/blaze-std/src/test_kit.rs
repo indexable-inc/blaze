@@ -49,7 +49,7 @@
 //! | `v.push(x)`, `extend`, slice methods | the same |
 //! | `.collect::<Vec<_>>()` | `.collect::<List<_>>()`, or `collect(it)` |
 //! | `std::panic::catch_unwind(AssertUnwindSafe(f))` | `catch(f)` |
-//! | `.unwrap_err().downcast_ref::<String>()` / `::<&str>()` of a caught payload | `catch(f).err().expect("a panic").message()` |
+//! | downcast the caught panic payload to a string | `expect_err(catch(f)).message()` |
 //! | `panic::take_hook()` + `set_hook(Box::new(\|_\| {}))` around a caught panic | delete both: `catch` suppresses |
 //! | `std::panic::resume_unwind(payload)` | `caught.resume()` |
 //! | catch, then assert the message contains `x` | `expect_panic(f, "x")` |
@@ -438,6 +438,8 @@ pub fn text_of(parts: &[Part<'_>]) -> Text {
 /// (`format!`'s place; the module doc's table turns a format string into parts).
 ///
 /// `assert_eq!(render(x), text!("a", n, "b"))`
+///
+/// Legacy transition. Use `bstd::fmt::format` with an explicit allocator for new tests.
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __bstd_test_text {
@@ -666,8 +668,8 @@ mod tests {
             items.push(Item(i, &drops));
         }
         let mut iter = items.into_iter();
-        assert_eq!(iter.next().unwrap().0, 0);
-        assert_eq!(iter.next_back().unwrap().0, 16);
+        assert_eq!(iter.next().map(|item| item.0), Some(0));
+        assert_eq!(iter.next_back().map(|item| item.0), Some(16));
         assert_eq!(drops.get(), 2);
         assert_eq!(iter.len(), 15);
         assert!(iter.as_slice().iter().map(|item| item.0).eq(1..16));

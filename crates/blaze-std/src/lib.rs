@@ -854,6 +854,7 @@ pub mod tab {
     mod tests {
         use crate::data::{Int, Map, Value};
         use crate::tab::{Limits, read, write_pretty};
+        use crate::test::expect_ok;
         use blaze_own::{String, Vec};
 
         #[test]
@@ -876,13 +877,13 @@ pub mod tab {
             rows.push(Value::Map(row2));
             let doc = Value::List(rows);
 
-            let rendered = write_pretty(&doc, alloc).expect("bstd::tab::write_pretty failed");
+            let rendered = expect_ok(write_pretty(&doc, alloc));
             let text = rendered.as_str();
             assert!(text.starts_with("[["), "expected tabular header:\n{text}");
             assert!(text.contains("src/main.rs"), "expected bare path:\n{text}");
             assert!(text.contains('_'), "expected sparse absent sentinel `_`:\n{text}");
 
-            let parsed = read(text.as_bytes(), Limits::SHIPPED, alloc).expect("bstd::tab::read failed");
+            let parsed = expect_ok(read(text.as_bytes(), Limits::SHIPPED, alloc));
             assert_eq!(parsed, doc);
         }
     }
@@ -1078,71 +1079,7 @@ pub mod test {
     }
 }
 
-/// What a crate of the blaze edition has in scope unasked (docs/plan/design/std.md, "The
-/// blaze edition: opting in"): one module an edition, named for it, as Rust's `std::prelude`
-/// has one a Rust edition.
-pub mod prelude {
-    /// The prelude of `edition = "blaze-2026.11"`: `core`'s prelude of Rust 2024, the types
-    /// a `main` names (`Cx`, the entry's `Error`, and every grant: `Out`, `Args`, `Clock`,
-    /// `Dir<ReadOnly>`, `Net`, `Env`, the whole capabilities), and `core`'s macros that Rust's `std` hands on from its
-    /// root. Nothing here reaches the global heap (D120): the collections are blaze-own's
-    /// `Vec` and `Box`, which have no `new()` and are made in an allocator the code was handed
-    /// from `main` down (`Vec::new_in(cx.frame())`, `Box::new_in(value, alloc)`); `Frame` (what
-    /// `cx.frame()` is) and `Alloc` (the one-word handle a function takes) are here so a
-    /// program can name the allocator in a type (`Box<dyn Area + '_, &Frame>`). `Heap` is the
-    /// process's heap, a grant `main` names (`heap: Heap`) for what outlives its tasks and for a
-    /// pinned box (`Box::pin_in(future, heap)`); nothing else hands it out. `String` is
-    /// blaze-own's, made in one, with `format_in!` in place of `format!`; the entry's `Error`
-    /// keeps its words inline. `vec!`, `format!`, `ToString` and `ToOwned`, which reach the
-    /// global heap by themselves, are not here (std.md, "Memory is explicit").
-    pub mod blaze_2026_11 {
-        pub use core::prelude::rust_2024::*;
-        pub use core::{
-            assert_eq, assert_ne, debug_assert, debug_assert_eq, debug_assert_ne, matches, panic, todo,
-            unimplemented, unreachable, write, writeln,
-        };
-
-        pub use crate::{
-            boxed::Box,
-            cx::Cx,
-            entry::Error,
-            mem::{Alloc, Frame, Heap, Provide, String, format_in},
-            reflect::{Enum, EnumMeta, FromLowercaseStr, FromSnakeStr, FromVariantStr, UnitEnum},
-            vec::Vec,
-        };
-
-        // Every type a `main` may take as a grant (crate::grant, each `impl Grant for`), so
-        // a program names what it takes without a `use` (D104).
-        pub use crate::{
-            args::Args,
-            audio::Audio,
-            automation::Automation,
-            clock::Clock,
-            code::Code,
-            device::{Bluetooth, Camera, Clipboard, Location, Notify, Screen, Serial, Usb},
-            env::Env,
-            fs::{Dir, Fs, ReadOnly, ReadWrite},
-            grant::Spec,
-            host::Host,
-            input::In,
-            keys::Keys,
-            locale::Locale,
-            mem::Mem,
-            net::Net,
-            opener::Opener,
-            out::Out,
-            power::Power,
-            rng::Rng,
-            roots::Roots,
-            streams::Streams,
-            term::Term,
-            user::User,
-            window::Window,
-        };
-        #[cfg(feature = "requests")]
-        pub use crate::requests::Http;
-    }
-}
+pub mod prelude;
 
 #[cfg(test)]
 mod tests;
@@ -1157,7 +1094,8 @@ pub use crate::{
     eval::Eval,
     fmt::{
         ByteSink, DebugVal, FmtArg, FmtArgs, FmtArity, FmtError, FmtInput, FmtSpec, FmtSpecError,
-        PlaceholderKind, PrintError, dbg, format, format_to, format_to_bytes, print, println, validate_fmt,
+        PlaceholderKind, PrintError, dbg, format, format_into, format_to, format_to_bytes, print,
+        println, validate_fmt,
     },
     io::{Io, Missing, Offers},
     net::HostPort,
@@ -1328,6 +1266,8 @@ mod pod_reexport_tests {
 
     #[test]
     fn bstd_pod_zero_copy_roundtrip_and_checked_errors() {
+        use crate::test::expect_ok;
+
         let mut hdr = FrameHeader { magic: 0x424C_5A32, len: 64, flags: 3 };
         let bytes = as_bytes(&hdr);
         assert_eq!(bytes.len(), 8);
@@ -1338,11 +1278,11 @@ mod pod_reexport_tests {
         assert_eq!(hdr, zeroed::<FrameHeader>());
 
         let mut words = [0x1122_3344_u32, 0x5566_7788_u32];
-        let raw_mut = cast_slice_mut::<u32, u8>(&mut words).expect("u32 -> u8 mut");
+        let raw_mut = expect_ok(cast_slice_mut::<u32, u8>(&mut words));
         assert_eq!(raw_mut.len(), 8);
-        let hdr_mut = from_bytes_mut::<FrameHeader>(raw_mut).expect("aligned bytes -> &mut FrameHeader");
+        let hdr_mut = expect_ok(from_bytes_mut::<FrameHeader>(raw_mut));
         hdr_mut.flags = 0xBEEF;
-        assert_eq!(cast_slice::<u8, u32>(as_bytes(&words)).expect("u8 -> u32").len(), 2);
+        assert_eq!(expect_ok(cast_slice::<u8, u32>(as_bytes(&words))).len(), 2);
 
         // Unaligned byte slice rejected cleanly (zero UB, zero panic).
         let unaligned_src = [0u32; 2];

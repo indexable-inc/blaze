@@ -537,19 +537,33 @@ impl Write for CapStringWriter<'_, '_> {
     }
 }
 
+/// Append to an existing string. Invalid templates leave it unchanged. A write or
+/// allocation failure leaves any successfully appended prefix in the string.
+///
+/// As with [`blaze_own::cap::String::try_push_str`], if appending grows `out`,
+/// `alloc` must be the same allocator that backs `out`. For allocator-bound or
+/// fixed-capacity [`core::fmt::Write`] sinks, use [`format_to`].
+pub fn format_into<A: FmtArgs, F: FmtInput<A>>(
+    out: &mut cap::String,
+    fmt: F,
+    args: A,
+) -> Result<(), FmtError>
+using alloc: Alloc<'_> {
+    let mut writer = CapStringWriter { buf: out, alloc, failure: None };
+    let result = format_to(&mut writer, fmt, args);
+    match writer.failure {
+        Some(error) => Err(FmtError::Alloc(error)),
+        None => result,
+    }
+}
+
 /// Allocate the result through the caller's capability. Free any partial result on error.
 pub fn format<A: FmtArgs, F: FmtInput<A>>(fmt: F, args: A) -> Result<cap::String, FmtError>
 using alloc: Alloc<'_> {
-    let template = fmt.validate_for_args()?;
     let mut buf = LinearGuard::new(cap::String::new(), |s| {
         with alloc = alloc { s.free() }
     });
-    let mut writer = CapStringWriter { buf: &mut buf, alloc, failure: None };
-    let result = render(&mut writer, template, &args);
-    if let Some(error) = writer.failure {
-        return Err(FmtError::Alloc(error));
-    }
-    result.map_err(|_| FmtError::Write)?;
+    format_into(&mut buf, fmt, args)?;
     Ok(LinearGuard::dismiss(buf))
 }
 
@@ -567,7 +581,10 @@ using out: &Out, cx: &Cx {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        FmtError, FmtSpec, FmtSpecError, PrintError, PutSink, dbg, format, format_into, format_to,
+        format_to_bytes, print, println, validate_fmt,
+    };
     use crate::cx::Cx;
     use crate::io::Io;
     use crate::mem::TASK_FRAME;
@@ -581,9 +598,19 @@ mod tests {
     const SPEC_2: FmtSpec<2> = FmtSpec::new("x={}, y={:?}");
     const ESCAPED: FmtSpec<1> = FmtSpec::new("{{ {} }}");
 
+    #[track_caller]
+    fn success<T, E: core::fmt::Debug>(result: Result<T, E>) -> T {
+        match result {
+            Ok(value) => value,
+            Err(error) => panic!("unexpected error: {error:?}"),
+        }
+    }
+
     #[test]
     fn validation_counts_fields_and_reports_utf8_byte_offsets() {
-        use FmtSpecError::*;
+        use FmtSpecError::{
+            ArityMismatch, UnmatchedCloseBrace, UnmatchedOpenBrace, UnsupportedSpecifier,
+        };
         const OPEN: Result<(), FmtSpecError> = validate_fmt("λ{x", 0);
         const CLOSE: Result<(), FmtSpecError> = validate_fmt("λ}}}", 0);
         const NAMED: Result<(), FmtSpecError> = validate_fmt("λ{x}", 1);
@@ -605,15 +632,15 @@ mod tests {
     #[test]
     fn stack_sinks_append_display_debug_and_escaped_braces() {
         let mut text = FixedString::<64>::new();
-        format_to(&mut text, SPEC_0, ()).unwrap();
-        format_to(&mut text, &SPEC_2, (-7, "é")).unwrap();
-        format_to_bytes(&mut PutSink(&mut text), ESCAPED, ("中",)).unwrap();
-        format_to(&mut text, "「{:?}」", (dbg(OnlyDebug),)).unwrap();
+        success(format_to(&mut text, SPEC_0, ()));
+        success(format_to(&mut text, &SPEC_2, (-7, "é")));
+        success(format_to_bytes(&mut PutSink(&mut text), ESCAPED, ("中",)));
+        success(format_to(&mut text, "「{:?}」", (dbg(OnlyDebug),)));
         assert_eq!(text.as_str(), "λ={}x=-7, y=\"é\"{ 中 }「OnlyDebug」");
 
         let mut storage = [0; 6];
         let mut bytes = ScratchBuf::new(&mut storage);
-        format_to_bytes(&mut bytes, ESCAPED, ("λ",)).unwrap();
+        success(format_to_bytes(&mut bytes, ESCAPED, ("λ",)));
         assert_eq!(bytes.as_slice(), "{ λ }".as_bytes());
         assert_eq!(format_to_bytes(&mut bytes, "!", ()), Err(FmtError::Write));
         let mut tiny = FixedString::<1>::new();
@@ -623,19 +650,24 @@ mod tests {
     #[test]
     fn every_longer_tuple_preserves_argument_order() {
         let mut text = FixedString::<40>::new();
-        format_to(&mut text, "{}{}{}", (1, 2, 3)).unwrap();
-        format_to(&mut text, "/{}{}{}{}", (1, 2, 3, 4)).unwrap();
-        format_to(&mut text, "/{}{}{}{}{}", (1, 2, 3, 4, 5)).unwrap();
-        format_to(&mut text, "/{}{}{}{}{}{}", (1, 2, 3, 4, 5, 6)).unwrap();
-        format_to(&mut text, "/{}{}{}{}{}{}{}", (1, 2, 3, 4, 5, 6, 7)).unwrap();
-        format_to(&mut text, "/{}{}{}{}{}{}{}{}", (1, 2, 3, 4, 5, 6, 7, 8)).unwrap();
+        success(format_to(&mut text, "{}{}{}", (1, 2, 3)));
+        success(format_to(&mut text, "/{}{}{}{}", (1, 2, 3, 4)));
+        success(format_to(&mut text, "/{}{}{}{}{}", (1, 2, 3, 4, 5)));
+        success(format_to(&mut text, "/{}{}{}{}{}{}", (1, 2, 3, 4, 5, 6)));
+        success(format_to(&mut text, "/{}{}{}{}{}{}{}", (1, 2, 3, 4, 5, 6, 7)));
+        success(format_to(&mut text, "/{}{}{}{}{}{}{}{}", (1, 2, 3, 4, 5, 6, 7, 8)));
         assert_eq!(text.as_str(), "123/1234/12345/123456/1234567/12345678");
     }
 
     fn check_owned(used: impl Fn() -> usize) using alloc: Alloc<'_> {
         let before = used();
-        let text: crate::cap::String = format(SPEC_2, (9, "λ")).unwrap();
+        let mut text: crate::cap::String = success(format(SPEC_2, (9, "λ")));
         assert_eq!(text.as_str(), "x=9, y=\"λ\"");
+        success(format_into(&mut text, ESCAPED, ("中",)));
+        assert!(matches!(format_into(&mut text, "prefix {", ()), Err(FmtError::Spec(
+            FmtSpecError::UnmatchedOpenBrace { byte_offset: 7 }
+        ))));
+        assert_eq!(text.as_str(), "x=9, y=\"λ\"{ 中 }");
         assert!(used() > before);
         text.free();
     }
@@ -649,12 +681,13 @@ mod tests {
         with alloc = erased.handle() { check_owned(|| inline.used()) }
 
         let io = Io::sim(7);
-        let cx = io.cx(Duration::from_secs(1), TASK_FRAME).unwrap();
+        let cx = success(io.cx(Duration::from_secs(1), TASK_FRAME));
         let frame = cx.frame();
         let erased = Erased::new(frame);
         with alloc = erased.handle() { check_owned(|| frame.used()) }
 
-        let arena = io.mem().unwrap().arena("fmt", 256).unwrap();
+        let Some(mem) = io.mem() else { panic!("simulation requires memory") };
+        let arena = success(mem.arena("fmt", 256));
         let erased = Erased::new(arena.alloc());
         with alloc = erased.handle() { check_owned(|| arena.used()) }
     }
@@ -673,7 +706,7 @@ mod tests {
         let counting = Counting::new(TestHeap);
         let failing = FailAt::at(&counting, 1);
         let erased = Erased::new(&failing);
-        let long = core::str::from_utf8(&[b'x'; 256]).unwrap();
+        let long = success(core::str::from_utf8(&[b'x'; 256]));
         with alloc = erased.handle() {
             let invalid = format("prefix {", ()).map(|s| s.free());
             assert!(matches!(invalid, Err(FmtError::Spec(
@@ -706,15 +739,15 @@ mod tests {
     #[test]
     fn explicit_and_scoped_output_validate_before_writing_even_a_prefix() {
         let io = Io::sim(11);
-        let cx = io.cx(Duration::from_secs(1), TASK_FRAME).unwrap();
-        let stream = io.out().unwrap();
-        stream.print(&cx, SPEC_0, ()).unwrap();
-        stream.println(&cx, &SPEC_2, (3, "a")).unwrap();
+        let cx = success(io.cx(Duration::from_secs(1), TASK_FRAME));
+        let Some(stream) = io.out() else { panic!("simulation requires output") };
+        success(stream.print(&cx, SPEC_0, ()));
+        success(stream.println(&cx, &SPEC_2, (3, "a")));
         let out = Out::with_sink_in(Stream::Out, Tty::NotTerminal, Forward(stream), heap().shared());
         with out = &out {
             with cx = &cx {
-                print(ESCAPED, ("λ",)).unwrap();
-                println("{}", (true,)).unwrap();
+                success(print(ESCAPED, ("λ",)));
+                success(println("{}", (true,)));
                 assert!(matches!(println("prefix {} }", (0,)), Err(PrintError::Spec(
                     FmtSpecError::UnmatchedCloseBrace { byte_offset: 10 }
                 ))));
@@ -723,7 +756,9 @@ mod tests {
         assert!(matches!(out.print(&cx, "prefix {}", ()), Err(PrintError::Spec(
             FmtSpecError::ArityMismatch { expected: 0, found: 1 }
         ))));
-        let actual = io.script(|host| host.out.clone()).unwrap();
+        let Some(actual) = io.script(|host| host.out.clone()) else {
+            panic!("expected a simulated world")
+        };
         assert_eq!(actual.as_slice(), "λ={}x=3, y=\"a\"\n{ λ }true\n".as_bytes());
     }
 
@@ -738,13 +773,14 @@ mod tests {
     #[test]
     fn output_errors_retain_stream_and_stop_or_sink_reason() {
         let io = Io::sim(13);
-        let stopped = io.cx(Duration::ZERO, TASK_FRAME).unwrap();
+        let stopped = success(io.cx(Duration::ZERO, TASK_FRAME));
+        let Some(stream) = io.out() else { panic!("simulation requires output") };
         assert!(matches!(
-            io.out().unwrap().println(&stopped, "{}", (1,)),
+            stream.println(&stopped, "{}", (1,)),
             Err(PrintError::Out(OutError { stream: Stream::Out, why: OutWhy::Stopped(_) }))
         ));
         assert_eq!(io.script(|host| host.out.is_empty()), Some(true));
-        let cx = io.cx(Duration::from_secs(1), TASK_FRAME).unwrap();
+        let cx = success(io.cx(Duration::from_secs(1), TASK_FRAME));
         let out = Out::with_sink_in(Stream::Err, Tty::NotTerminal, Closed, heap().shared());
         // No bytes reach the sink when the first formatter fails, even for println.
         assert_eq!(out.println(&cx, "{}", (Broken,)), Err(PrintError::Write));
@@ -753,7 +789,7 @@ mod tests {
             out.println(&cx, "prefix {}", (Broken,)),
             Err(PrintError::Out(OutError { stream: Stream::Err, why: OutWhy::Sink("closed") }))
         );
-        let long = core::str::from_utf8(&[b'x'; crate::out::HELD + 1]).unwrap();
+        let long = success(core::str::from_utf8(&[b'x'; crate::out::HELD + 1]));
         for chunk in ["short", long] {
             assert_eq!(
                 out.print(&cx, "{}", (chunk,)),

@@ -8,7 +8,8 @@ use core::{
 
 use super::Wide;
 use crate::{
-    BrandedAlloc, Erased, LenIdx, cap,
+    BrandedAlloc, Erased, LenIdx,
+    cap::{self, tests::require_success},
     indexed_vec::RawParts,
     raw_soa::RawSoa,
     testing::{Counting, TestHeap},
@@ -23,7 +24,7 @@ struct Z;
 
 fn aligned<T>(ptr: *const T) {
     assert!(!ptr.is_null());
-    assert_eq!((ptr as usize) % align_of::<T>(), 0);
+    assert_eq!(ptr.addr() % align_of::<T>(), 0);
 }
 
 fn vector_layout<T: Copy + Debug + Eq, I: LenIdx>(a: T, b: T) {
@@ -101,7 +102,7 @@ fn owner_layout<T: Copy + Debug + Eq>(a: T, b: T) {
         aligned(raw.ptr());
         raw.reserve(3, 14);
         aligned(raw.ptr());
-        raw.try_shrink_to(2).unwrap();
+        require_success(raw.try_shrink_to(2));
         aligned(raw.ptr());
         raw.shrink_to(0);
         aligned(raw.ptr());
@@ -234,8 +235,8 @@ fn satisfied_raw_growth_requests_leave_storage_untouched() {
     let mut empty = RawSoa::<(Z, ())>::new();
     // SAFETY: neither owner has storage. Both use counting exclusively until free.
     unsafe {
-        z.try_grow_in(&counting, 1, true).unwrap();
-        empty.try_grow_in(&counting, 1, false).unwrap();
+        require_success(z.try_grow_in(&counting, 1, true));
+        require_success(empty.try_grow_in(&counting, 1, false));
         assert_eq!(z.capacity(), usize::from(u16::MAX));
         assert_eq!(empty.capacity(), <u32 as LenIdx>::MAX_USIZE);
         z.free_in(&counting);
@@ -248,11 +249,11 @@ fn satisfied_raw_growth_requests_leave_storage_untouched() {
     // SAFETY: both start empty and counting owns each subsequent block.
     // No references into the blocks survive a growth request or release.
     unsafe {
-        values.try_grow_in(&counting, 8, true).unwrap();
-        rows.try_grow_in(&counting, 8, true).unwrap();
+        require_success(values.try_grow_in(&counting, 8, true));
+        require_success(rows.try_grow_in(&counting, 8, true));
         let base = values.as_ptr();
-        values.try_grow_in(&counting, 1, true).unwrap();
-        rows.try_grow_in(&counting, 1, true).unwrap();
+        require_success(values.try_grow_in(&counting, 1, true));
+        require_success(rows.try_grow_in(&counting, 1, true));
         assert_eq!(values.as_ptr(), base);
         assert_eq!((values.capacity(), rows.capacity()), (8, 8));
         values.free_in(&counting);

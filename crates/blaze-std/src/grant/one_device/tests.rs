@@ -3,6 +3,7 @@
 //! call met (`Status(n)`, n chosen per case), so nothing is kept aside.
 
 use crate::{
+    test::expect_ok,
     audio::{AudioIn, AudioOut, Pcm},
     cx::Cx,
     device::{Camera, Notify},
@@ -31,7 +32,7 @@ fn whole(capability: &str, device: Option<&str>, a: LaunchAlloc) -> Scope<Launch
 fn spec(grants: &[(&str, Scope<LaunchAlloc>)], a: LaunchAlloc) -> RunSpec<LaunchAlloc> {
     let mut spec = RunSpec::defaults(blaze_own::Vec::new_in(a), blaze_own::Vec::new_in(a), text("/work", a), a);
     for (name, scope) in grants {
-        let name = GrantName::new(name, a).expect("a grant's name");
+        let name = expect_ok(GrantName::new(name, a));
         spec.put_grant(Granted { name, scope: scope.clone(), provider: None, layers: None });
     }
     spec
@@ -57,7 +58,7 @@ fn met<T>(result: Result<T, crate::audio::AudioError>) -> Status {
     match result {
         Err(error) if error.kind == Refused::NotAllowed => Status(1),
         Err(error) if error.kind == Refused::NotFound => Status(2),
-        _ => Status(3),
+        Ok(_) | Err(_) => Status(3),
     }
 }
 
@@ -66,7 +67,7 @@ const PCM: Pcm = Pcm { rate: 48_000, channels: 2 };
 static SPEAKER: Manifest = Manifest::new(&[Param::of::<AudioOut>("speaker")]);
 
 fn plays_on_right(cx: &Cx, speaker: AudioOut) -> Status {
-    let right = DeviceName::new("right").expect("a device name");
+    let right = expect_ok(DeviceName::new("right"));
     met(speaker.play(cx, &right, PCM, 1, &mut |_period: &mut [i16]| {}))
 }
 
@@ -77,7 +78,7 @@ fn plays_on_right(cx: &Cx, speaker: AudioOut) -> Status {
 #[test]
 fn a_device_grant_reaches_that_device_only() {
     let a = alloc();
-    let body = || crate::launch_body!(plays_on_right; speaker: AudioOut);
+    let body = || crate::main!(@launch_body plays_on_right; speaker: AudioOut);
     let (status, said) = launch(&SPEAKER, Io::sim(1), &[("speaker", whole("audio", Some("left"), a))], body());
     assert_eq!((status, said.as_str()), (Status(1), ""));
     let (status, said) = launch(&SPEAKER, Io::sim(1), &[("speaker", whole("audio", None, a))], body());
@@ -87,7 +88,7 @@ fn a_device_grant_reaches_that_device_only() {
 static MIC: Manifest = Manifest::new(&[Param::of::<AudioIn>("mic")]);
 
 fn records_from_mic(cx: &Cx, mic: AudioIn) -> Status {
-    let device = DeviceName::new("mic").expect("a device name");
+    let device = expect_ok(DeviceName::new("mic"));
     met(mic.record(cx, &device, PCM, 1, &mut |_period: &[i16]| {}))
 }
 
@@ -97,7 +98,7 @@ fn records_from_mic(cx: &Cx, mic: AudioIn) -> Status {
 #[test]
 fn recording_is_its_own_kind() {
     let a = alloc();
-    let body = || crate::launch_body!(records_from_mic; mic: AudioIn);
+    let body = || crate::main!(@launch_body records_from_mic; mic: AudioIn);
     let (status, said) = launch(&MIC, Io::sim(1), &[("mic", whole("audio", None, a))], body());
     assert_eq!(status, Status::REFUSED, "{said}");
     assert!(said.contains("- mic (audio_in)"), "{said}");
@@ -121,7 +122,7 @@ static CAMERA_ORDINARY: Manifest = Manifest::new(&[Param::of::<Camera>("camera")
 /// Expected: `test grant::one_device::tests::an_ordinary_start_takes_the_process_s_device ... ok`.
 #[test]
 fn an_ordinary_start_takes_the_process_s_device() {
-    let body = || crate::launch_body!(takes_camera; camera: Camera);
+    let body = || crate::main!(@launch_body takes_camera; camera: Camera);
     let mut said = std::string::String::new();
     let status = launch_in(&CAMERA_ORDINARY, None, Io::sim(1), &mut said, body());
     assert_eq!((status, said.as_str()), (Status(9), ""));
@@ -137,7 +138,7 @@ fn an_ordinary_start_takes_the_process_s_device() {
 #[test]
 fn a_machine_without_the_device_refuses_it_by_name() {
     let a = alloc();
-    let body = || crate::launch_body!(takes_camera; camera: Camera);
+    let body = || crate::main!(@launch_body takes_camera; camera: Camera);
     let grants = [("camera", whole("camera", Some("front"), a))];
     let (status, said) = launch(&CAMERA, Io::sim_with(1, Offers::NATIVE), &grants, body());
     assert_eq!(status, Status::REFUSED, "{said}");
@@ -160,7 +161,7 @@ fn takes_gpu(_cx: &Cx, gpu: Gpu) -> Status {
 #[test]
 fn a_gpu_is_granted_whole_and_the_simulation_has_none() {
     let a = alloc();
-    let body = || crate::launch_body!(takes_gpu; gpu: Gpu);
+    let body = || crate::main!(@launch_body takes_gpu; gpu: Gpu);
     let (status, said) = launch(&GPU, Io::sim(1), &[("gpu", whole("gpu", None, a))], body());
     assert_eq!(status, Status::REFUSED, "{said}");
     assert!(said.contains("this host offers no `gpu`"), "{said}");
@@ -179,13 +180,13 @@ static NOTIFY: Manifest = Manifest::new(&[Param::of::<Notify>("notify"), Param::
 #[test]
 fn a_device_grant_is_spelled_and_read_back() {
     let a = alloc();
-    let granted = grant_arg(&NOTIFY, "speaker=device:left", a).expect("a device grant");
+    let granted = expect_ok(grant_arg(&NOTIFY, "speaker=device:left", a));
     // `Scope<A>`'s derived `PartialEq` needs `A: PartialEq`, which a launch allocator is not.
     let is_whole = |s: &Scope<LaunchAlloc>, cap: &str, dev: Option<&str>| {
         matches!(s, Scope::Whole { capability, device } if capability.as_str() == cap && device.as_ref().map(|d| d.as_str()) == dev)
     };
     assert!(is_whole(&granted.scope, "audio", Some("left")), "{:?}", granted.scope);
-    let plain = grant_arg(&NOTIFY, "speaker=whole", a).expect("a whole grant").scope;
+    let plain = expect_ok(grant_arg(&NOTIFY, "speaker=whole", a)).scope;
     assert!(is_whole(&plain, "audio", None), "{plain:?}");
     assert!(matches!(grant_arg(&NOTIFY, "notify=device:left", a), Err(GrantArgError::Value { .. })));
     assert!(matches!(grant_arg(&NOTIFY, "speaker=device: left", a), Err(GrantArgError::Value { .. })));
@@ -194,7 +195,7 @@ fn a_device_grant_is_spelled_and_read_back() {
     let written = one.write(a);
     assert!(written.as_str().contains(r#""whole":{"capability":"audio","device":"left"}"#), "{}", written.as_str());
     assert!(written.as_str().contains(r#""whole":"notify""#), "{}", written.as_str());
-    let back = RunSpec::read(written.as_bytes(), a).expect("the spec reads back");
+    let back = expect_ok(RunSpec::read(written.as_bytes(), a));
     assert_eq!(back.write(a).as_str(), written.as_str(), "the spec reads back equal");
 
     let wrong = written.as_str().replace(r#""whole":"notify""#, r#""whole":{"capability":"notify","device":"left"}"#);

@@ -8,6 +8,8 @@
 /// Ideal for replacing 3–16 parallel boolean columns with a single compact
 /// [`blaze_own::cap::Soa`] flag column.
 ///
+/// Legacy transition for `blaze-cli`. Use `#[blaze::bits]` or `bstd::bitflags` for new flags.
+///
 /// # Examples
 /// ```ignore
 /// // Auto-assigned dense bit positions (`1 << 0`, `1 << 1`, ...):
@@ -46,15 +48,15 @@ macro_rules! packed_flags {
             /// Empty flag set (no bits set).
             pub const EMPTY: Self = Self(0);
 
-            $crate::__packed_flags_auto_consts!($repr, 0u32, $( $(#[$fmeta])* $flag ),+);
+            $crate::packed_flags!(@auto_consts $repr, 0u32, $( $(#[$fmeta])* $flag ),+);
 
             /// Bitwise union of every declared flag.
             pub const ALL: Self = Self(0 $( | Self::$flag.0 )+);
 
-            $crate::__packed_flags_methods!($repr);
+            $crate::packed_flags!(@methods $repr);
         }
 
-        $crate::__packed_flags_ops!($name);
+        $crate::packed_flags!(@ops $name);
     };
 
     (
@@ -80,37 +82,22 @@ macro_rules! packed_flags {
             /// Bitwise union of every declared flag.
             pub const ALL: Self = Self(0 $( | Self::$flag.0 )+);
 
-            $crate::__packed_flags_methods!($repr);
+            $crate::packed_flags!(@methods $repr);
         }
 
-        $crate::__packed_flags_ops!($name);
+        $crate::packed_flags!(@ops $name);
     };
-}
 
-#[doc(hidden)]
-#[macro_export]
-macro_rules! __packed_flags_auto_consts {
-    ($repr:ty, $shift:expr, $(#[$fmeta:meta])* $flag:ident) => {
+    (@auto_consts $repr:ty, $shift:expr, $(#[$fmeta:meta])* $flag:ident $(, $($rest:tt)+)?) => {
         $(#[$fmeta])*
         pub const $flag: Self = {
             let one: $repr = 1;
             Self(one << ($shift))
         };
+        $($crate::packed_flags!(@auto_consts $repr, ($shift) + 1u32, $($rest)+);)?
     };
-    ($repr:ty, $shift:expr, $(#[$fmeta:meta])* $flag:ident, $($rest:tt)+) => {
-        $(#[$fmeta])*
-        pub const $flag: Self = {
-            let one: $repr = 1;
-            Self(one << ($shift))
-        };
-        $crate::__packed_flags_auto_consts!($repr, ($shift) + 1u32, $($rest)+);
-    };
-}
 
-#[doc(hidden)]
-#[macro_export]
-macro_rules! __packed_flags_methods {
-    ($repr:ty) => {
+    (@methods $repr:ty) => {
         /// Construct a flag set from raw packed bits.
         #[inline]
         pub const fn from_bits(bits: $repr) -> Self {
@@ -193,12 +180,8 @@ macro_rules! __packed_flags_methods {
             Self(self.0 & !other.0)
         }
     };
-}
 
-#[doc(hidden)]
-#[macro_export]
-macro_rules! __packed_flags_ops {
-    ($name:ident) => {
+    (@ops $name:ident) => {
         impl ::core::ops::BitOr for $name {
             type Output = Self;
             #[inline]

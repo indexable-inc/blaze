@@ -1041,6 +1041,10 @@ impl<T, I: LenIdx> VecIdx<T, I> {
     pub fn try_insert_shift(#[blaze::consumes] &mut self, index: usize, #[blaze::consumes] value: T) -> Result<(), Refused<T>> using alloc: Alloc<'_> {
         let len = self.raw.len();
         assert!(index <= len, "insert_shift index (is {index}) should be <= len (is {len})");
+        let Some(new_len) = len.checked_add(1).and_then(I::from_usize) else {
+            let why = AllocFailure::CapacityOverflow { what: type_name::<T>(), len, additional: 1 };
+            return Err(Refused { value, why });
+        };
         if len == self.raw.capacity() {
             if let Err(why) = self.try_reserve(1) {
                 return Err(Refused { value, why });
@@ -1056,8 +1060,8 @@ impl<T, I: LenIdx> VecIdx<T, I> {
                 ptr::copy(at, at.add(1), len - index);
             }
             at.write(value);
-            self.raw.len = I::from_usize(len + 1).unwrap_unchecked();
         }
+        self.raw.len = new_len;
         Ok(())
     }
 
@@ -1771,6 +1775,18 @@ impl<T> DerefMut for Box<T> {
 // RawBuf<T> — zero-stored-allocator uninitialized buffer (16 B on 64-bit)
 // =================================================================================================
 
+/// Reconstructs a previously allocated array layout. Empty and ZST buffers own no block.
+#[inline]
+fn allocated_array_layout<T>(cap: usize) -> Option<Layout> {
+    if size_of::<T>() == 0 || cap == 0 {
+        return None;
+    }
+    match Layout::array::<T>(cap) {
+        Ok(layout) => Some(layout),
+        Err(_) => fail(AllocFailure::CapacityOverflow { what: type_name::<T>(), len: cap, additional: 0 }),
+    }
+}
+
 /// Zero-stored-allocator uninitialized buffer of `T` (`2 * size_of::<usize>()` = 16 B on 64-bit).
 ///
 /// Frees the backing block only (drops no `T` values): the owning container tracks initialized
@@ -1868,11 +1884,7 @@ impl<T> RawBuf<T> {
 
     #[inline]
     fn current_layout(&self) -> Option<Layout> {
-        if size_of::<T>() == 0 || self.cap == 0 {
-            return None;
-        }
-        // SAFETY: `self.cap` succeeded `Layout::array::<T>` when allocated.
-        Some(unsafe { Layout::array::<T>(self.cap).unwrap_unchecked() })
+        allocated_array_layout::<T>(self.cap)
     }
 
     #[cold]
@@ -1964,8 +1976,9 @@ impl<T> RawBuf<T> {
             crate::plant::after_free();
             return Ok(());
         }
-        // SAFETY: `cap < self.cap`, whose array layout already succeeded.
-        let layout = unsafe { Layout::array::<T>(cap).unwrap_unchecked() };
+        let layout = Layout::array::<T>(cap).map_err(|_| AllocFailure::CapacityOverflow {
+            what: type_name::<T>(), len: cap, additional: 0,
+        })?;
         // SAFETY: `self.ptr` was allocated in `alloc` with `old` and `layout.size() < old.size()`.
         let block = unsafe { alloc.shrink(self.ptr.cast(), old, layout) }
             .map_err(|_| AllocFailure::Refused { what: type_name::<T>(), layout })?;
@@ -1988,9 +2001,7 @@ impl<T> RawBuf<T> {
     #[blaze::consumes]
     pub fn free(self) using alloc: Alloc<'_> {
         let Self { ptr, cap, _owns } = self;
-        if size_of::<T>() > 0 && cap > 0 {
-            // SAFETY: `cap` elements were allocated with `Layout::array::<T>(cap)` in `alloc`.
-            let layout = unsafe { Layout::array::<T>(cap).unwrap_unchecked() };
+        if let Some(layout) = allocated_array_layout::<T>(cap) {
             // SAFETY: `ptr` was allocated by `alloc` with `layout`, freed once.
             unsafe { alloc.deallocate(ptr.cast(), layout) };
         }
@@ -2422,12 +2433,7 @@ unsafe fn drop_ring_elements<T>(ptr: NonNull<T>, head: u32, len: u32, cap: u32) 
 /// in `alloc` with a layout for `cap` elements of type `T`.
 #[inline]
 unsafe fn free_ring_parts<T>(ptr: NonNull<T>, head: u32, len: u32, cap: u32, alloc: &Alloc<'_>) {
-    let layout = if size_of::<T>() > 0 && cap > 0 {
-        // SAFETY: `cap` succeeded `Layout::array::<T>` when allocated.
-        Some(unsafe { Layout::array::<T>(Cast::<u32, usize>::widen(cap)).unwrap_unchecked() })
-    } else {
-        None
-    };
+    let layout = allocated_array_layout::<T>(Cast::<u32, usize>::widen(cap));
     let _dealloc = DropGuard::new(layout, |layout| {
         if let Some(layout) = layout {
             // SAFETY: `ptr` was allocated in `alloc` with `layout`, freed once.
@@ -2529,9 +2535,7 @@ impl<T> VecDeque<T> {
         self.ptr = fresh;
         self.head = 0;
         self.cap = new_cap;
-        if old_cap > 0 {
-            // SAFETY: `old_cap` succeeded `Layout::array::<T>` when `old_ptr` was allocated.
-            let old_layout = unsafe { Layout::array::<T>(Cast::<u32, usize>::widen(old_cap)).unwrap_unchecked() };
+        if let Some(old_layout) = allocated_array_layout::<T>(Cast::<u32, usize>::widen(old_cap)) {
             // SAFETY: all elements moved into `fresh`; `old_ptr` was allocated in `alloc`.
             unsafe { alloc.deallocate(old_ptr.cast(), old_layout) };
         }
@@ -5784,7 +5788,7 @@ impl<'a> ByteCursor<'a> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use core::mem::size_of;
 
     use crate::{
@@ -5792,6 +5796,14 @@ mod tests {
         cap::{Box, CompactString, CompactVec, SmallString, SmallVec, String, Vec, VecIdx},
         testing::{Counting, every_failure, heap},
     };
+
+    #[track_caller]
+    pub(crate) fn require_success<T, E: core::fmt::Debug>(result: Result<T, E>) -> T {
+        match result {
+            Ok(value) => value,
+            Err(error) => panic!("ownership check failed: {error:?}"),
+        }
+    }
 
     #[test]
     fn indexed_elements_shorten_and_dangling_pointers_keep_alignment() {
@@ -5809,9 +5821,9 @@ mod tests {
             refs.free();
 
             let mut aligned = VecIdx::<Aligned, I>::new();
-            assert_eq!((aligned.as_ptr() as usize) % core::mem::align_of::<Aligned>(), 0);
+            assert_eq!(aligned.as_ptr().addr() % core::mem::align_of::<Aligned>(), 0);
             aligned.push(Aligned);
-            assert_eq!((aligned.as_ptr() as usize) % core::mem::align_of::<Aligned>(), 0);
+            assert_eq!(aligned.as_ptr().addr() % core::mem::align_of::<Aligned>(), 0);
             aligned.free();
         }
 
@@ -5838,9 +5850,10 @@ mod tests {
                 Ok(map) => map,
                 Err(error) => panic!("{error}"),
             };
-            assert_eq!(map.try_insert(2, 20).unwrap(), None);
+            assert_eq!(require_success(map.try_insert(2, 20)), None);
             assert_eq!(map.insert(2, 21), Some(20));
-            *map.get_mut(&1).unwrap() += 1;
+            let Some(value) = map.get_mut(&1) else { panic!("missing key 1") };
+            *value += 1;
             assert_eq!(map.range(1..3).last(), Some((&2, &21)));
             map.retain(|key, value| {
                 *value += 1;
@@ -5851,7 +5864,7 @@ mod tests {
             map.into_vec().free();
 
             let mut set = FlatSet::with_capacity(2);
-            assert!(set.try_insert(3).unwrap());
+            assert!(require_success(set.try_insert(3)));
             assert!(set.insert(1));
             assert!(set.insert(2));
             assert!(!set.insert(2));
@@ -5929,8 +5942,8 @@ mod tests {
             bits.drop_with(handle);
 
             let mut tags = SmallTagCol::<2>::with_capacity(33);
-            for i in 0..33 {
-                tags.push((i % 4) as u8);
+            for i in 0u8..33 {
+                tags.push(i % 4);
             }
             tags.set(32, 3);
             assert_eq!(tags.words()[1], 3);
@@ -6211,15 +6224,14 @@ mod tests {
     #[test]
     fn cap_vec_every_allocation_failure_leaves_zero_leaks() {
         let base = heap().alloc();
-        let events = every_failure(&base, |a| -> Result<(), crate::AllocFailure> {
+        let events = require_success(every_failure(&base, |a| -> Result<(), crate::AllocFailure> {
             let erased = Erased::new(a);
             let n = with alloc = erased.handle() {
                 run_fallible_growth()?
             };
             assert_eq!(n, 32);
             Ok(())
-        })
-        .expect("every allocation failure must leave zero leaks");
+        }));
         assert!(events >= 3);
     }
 
@@ -6470,15 +6482,14 @@ mod tests {
     #[test]
     fn cap_nested_vec_every_allocation_failure_zero_leaks() {
         let base = heap().alloc();
-        let events = every_failure(&base, |a| -> Result<(), crate::AllocFailure> {
+        let events = require_success(every_failure(&base, |a| -> Result<(), crate::AllocFailure> {
             let erased = Erased::new(a);
             let rows = with alloc = erased.handle() {
                 run_fallible_nested_vec()?
             };
             assert_eq!(rows, 3);
             Ok(())
-        })
-        .expect("every nested allocation failure must leave zero leaks");
+        }));
         assert!(events >= 4);
     }
 
@@ -6507,10 +6518,10 @@ mod tests {
             {
                 let mut row = lists.open_row();
                 assert!(row.is_empty());
-                row.try_push(3).unwrap();
+                require_success(row.try_push(3));
                 row.extend_from_slice(&[4, 5]);
                 assert_eq!(row.len(), 3);
-                assert_eq!(row.try_finish().unwrap(), 2);
+                assert_eq!(require_success(row.try_finish()), 2);
             }
             {
                 let mut unfinished = lists.open_row();
@@ -6543,7 +6554,7 @@ mod tests {
     fn cap_lists_allocator_failure_preserves_committed_rows() {
         use crate::cap::Lists;
 
-        let events = every_failure(&heap().alloc(), |allocator| {
+        let events = require_success(every_failure(&heap().alloc(), |allocator| {
             let erased = Erased::new(allocator);
             with alloc = erased.handle() {
                 let mut lists = Lists::try_with_capacity(1, 1)?;
@@ -6563,8 +6574,7 @@ mod tests {
                 lists.free();
                 result
             }
-        })
-        .expect("every allocation failure must leave zero leaks");
+        }));
         assert!(events >= 4);
     }
 
@@ -6646,14 +6656,14 @@ mod tests {
 
     fn run_soa_roundtrip() -> (usize, u64, u32) using alloc: Alloc<'_> {
         let mut soa = crate::cap::Soa::<(u64, u32, u8)>::with_capacity(2);
-        for i in 0u64..32 {
-            soa.push((i * 10, i as u32, (i % 7) as u8));
+        for i in 0u8..32 {
+            soa.push((u64::from(i) * 10, u32::from(i), i % 7));
         }
         soa.insert_shift(0, (999, 77, 1));
         let popped = soa.remove_shift(0);
         assert_eq!(popped, (999, 77, 1));
         let col0_sum: u64 = soa.column::<0>().iter().copied().sum();
-        let col1_last = *soa.column::<1>().last().unwrap();
+        let Some(&col1_last) = soa.column::<1>().last() else { panic!("empty SoA column") };
         let cloned = soa.clone_in();
         assert_eq!(cloned.len(), soa.len());
         cloned.free();
@@ -6727,8 +6737,8 @@ mod tests {
             q.push_back(i);
             q.push_front(-i - 1);
         }
-        let first = q.pop_front().unwrap();
-        let last = q.pop_back().unwrap();
+        let Some(first) = q.pop_front() else { panic!("missing front element") };
+        let Some(last) = q.pop_back() else { panic!("missing back element") };
         assert_eq!(q.iter().count(), q.len());
         let len = q.len();
         q.free();
@@ -6804,7 +6814,7 @@ mod tests {
         assert_eq!(map.first_key_value(), Some((&0, &0)));
         assert_eq!(map.last_key_value(), Some((&99, &990)));
         assert_eq!(map.get(&42), Some(&420));
-        let removed = map.remove(&42).unwrap();
+        let Some(removed) = map.remove(&42) else { panic!("missing key 42") };
         let range_count = map.range(10..20).count();
         assert_eq!(range_count, 10);
         let cloned = map.clone_in();
@@ -6828,7 +6838,7 @@ mod tests {
     fn build_btree_u64(n: u32) -> crate::cap::BTreeMap<u32, u64> using alloc: Alloc<'_> {
         let mut m = crate::cap::BTreeMap::new();
         for i in 0..n {
-            m.insert(i, i as u64);
+            m.insert(i, u64::from(i));
         }
         m
     }
@@ -6896,7 +6906,8 @@ mod tests {
         // Arc<T>
         let mut a = crate::cap::Arc::new(42u64);
         ok &= a.strong_count() == 1;
-        *a.get_mut().unwrap() = 99;
+        let Some(value) = a.get_mut() else { panic!("fresh Arc must be unique") };
+        *value = 99;
         let b = a.share();
         ok &= a.strong_count() == 2;
         ok &= a.get_mut().is_none();
@@ -7025,8 +7036,7 @@ mod tests {
         }
         assert_eq!(p.len(), 16);
         assert_eq!(p.byte_len(), 64);
-        let from_10: u32 = p.seek(10).unwrap().next().unwrap();
-        assert_eq!(from_10, 30);
+        assert_eq!(p.seek(10).and_then(|mut iter| iter.next()), Some(30));
         let copy = p.clone_in();
         assert_eq!(copy.as_bytes(), p.as_bytes());
         copy.free();
@@ -7035,16 +7045,16 @@ mod tests {
         // SharedSegs<T> + Appender
         let mut segs = crate::cap::SharedSegs::<u32>::new();
         {
-            let mut app = segs.appender().unwrap();
+            let Some(mut app) = segs.appender() else { panic!("first appender unavailable") };
             assert!(segs.appender().is_none());
-            for i in 0..40u32 {
-                let idx = app.push(i * 5);
-                assert_eq!(idx, i as usize);
+            for i in 0u8..40 {
+                let idx = app.push(u32::from(i) * 5);
+                assert_eq!(idx, usize::from(i));
             }
         }
         assert_eq!(segs.len(), 40);
-        for i in 0..40usize {
-            assert_eq!(segs.get(i), Some(&((i as u32) * 5)));
+        for i in 0u8..40 {
+            assert_eq!(segs.get(usize::from(i)), Some(&(u32::from(i) * 5)));
         }
         segs.clear_keep_first();
         assert!(segs.is_empty());
@@ -7058,7 +7068,7 @@ mod tests {
             cur.reserve(16);
             assert!(cur.push_within_cap(b'd'));
             assert!(cur.copy_match_within_cap(4, 8));
-            cur.try_fill_bytes(b'!', 3).unwrap();
+            require_success(cur.try_fill_bytes(b'!', 3));
         }
         assert_eq!(buf.as_slice(), b"abcdabcdabcd!!!");
         buf.free();

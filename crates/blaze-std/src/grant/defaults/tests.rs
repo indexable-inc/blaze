@@ -4,6 +4,7 @@
 
 use super::{OrdinaryError, Shape, Spelling, ordinary_grants};
 use crate::{
+    test::expect_ok,
     env::Env,
     fs::{Dir, ReadOnly},
     grant::{Kind, LaunchAlloc, Manifest, Param, Prepared, prepare},
@@ -26,7 +27,7 @@ fn granted(spec: &RunSpec<LaunchAlloc>, name: &str) -> Option<(&'static str, std
         Scope::Dir { path, write } => std::format!("{}{}", path.as_str(), if *write { " rw" } else { "" }),
         Scope::Net { at, listen } => std::format!("{}{}", if *listen { "listen:" } else { "" }, at.as_str()),
         Scope::Env { names } => names.iter().map(|it| it.as_str()).collect::<std::vec::Vec<_>>().join(","),
-        _ => std::string::String::from("?"),
+        Scope::Whole { .. } => std::string::String::from("?"),
     };
     Some((granted.scope.kind_name(), text))
 }
@@ -34,14 +35,14 @@ fn granted(spec: &RunSpec<LaunchAlloc>, name: &str) -> Option<(&'static str, std
 const PARAMS: [Param; 3] = [Param::new("data", Kind::Dir { write: false }), Param::new("env", Kind::Env), Param::new("api", Kind::Net)];
 
 static DEFAULTS: Manifest =
-    Manifest::new(&PARAMS).with_defaults(&crate::__grant_spellings!(data = dir("."), env(HOME, PATH), api = connect("example.com:443")));
+    Manifest::new(&PARAMS).with_defaults(&crate::main!(@grant_spellings data = dir("."), env(HOME, PATH), api = connect("example.com:443")));
 
 /// The spellings: each becomes its `--grant` value, and the bare `env(..)` is the parameter
 /// `env`'s.
 /// Expected: `test grant::defaults::tests::each_spelling_is_its_grant_value ... ok`.
 #[test]
 fn each_spelling_is_its_grant_value() {
-    let spelt = crate::__grant_spellings!(
+    let spelt = crate::main!(@grant_spellings
         data = dir("a/b"), env(HOME, PATH), vars = env(CC), api = connect("h:1"), port = listen("h:2"), mic = whole, cam = device("front"),
     );
     assert_eq!(
@@ -56,7 +57,7 @@ fn each_spelling_is_its_grant_value() {
             Spelling::new("cam", Shape::Whole, "device:front"),
         ]
     );
-    let none: [Spelling; 0] = crate::__grant_spellings!();
+    let none: [Spelling; 0] = crate::main!(@grant_spellings);
     assert_eq!(none, []);
 }
 
@@ -99,7 +100,7 @@ fn a_grant_argument_wins_over_the_default() {
     assert_eq!(ordinary_grants(&DEFAULTS, &["prog", "--grant"], &mut spec, a), Err(OrdinaryError::NoValue));
 }
 
-static BAD_DEFAULT: Manifest = Manifest::new(&[Param::new("api", Kind::Net)]).with_defaults(&crate::__grant_spellings!(api = connect("no port")));
+static BAD_DEFAULT: Manifest = Manifest::new(&[Param::new("api", Kind::Net)]).with_defaults(&crate::main!(@grant_spellings api = connect("no port")));
 
 /// A default whose value does not read as its kind's scope is refused at the start, naming the
 /// attribute and the `--grant` line it is; the control: a `--grant` for it is read instead, and
@@ -116,7 +117,7 @@ fn a_default_that_does_not_read_is_refused_naming_the_attribute() {
     assert_eq!(ordinary_grants(&BAD_DEFAULT, &["prog", "--grant", "api=example.com:1"], &mut spec, a), Ok(2));
 }
 
-static HERE: Manifest = Manifest::new(&[Param::new("data", Kind::Dir { write: false })]).with_defaults(&crate::__grant_spellings!(data = dir(".")));
+static HERE: Manifest = Manifest::new(&[Param::new("data", Kind::Dir { write: false })]).with_defaults(&crate::main!(@grant_spellings data = dir(".")));
 
 fn takes_here(_cx: &crate::cx::Cx, data: Dir<ReadOnly>) -> crate::entry::Status {
     let _ = data;
@@ -131,7 +132,7 @@ fn takes_here(_cx: &crate::cx::Cx, data: Dir<ReadOnly>) -> crate::entry::Status 
 fn the_start_folder_is_granted_as_dot() {
     let a = alloc();
     let mut said = std::string::String::new();
-    let body = crate::launch_body!(takes_here; data: Dir<ReadOnly>);
+    let body = crate::main!(@launch_body takes_here; data: Dir<ReadOnly>);
     let status = crate::entry::launch_in(&HERE, None, crate::io::Io::sim(1), &mut said, body);
     assert_eq!((status, said.as_str()), (crate::entry::Status(11), ""));
     let mut spec = bare(a);
@@ -141,7 +142,7 @@ fn the_start_folder_is_granted_as_dot() {
     assert_eq!(ordinary_grants(&HERE, &["prog"], &mut spec, a), Ok(0));
     // `RunSpec<A>`'s derived `PartialEq` needs `A: PartialEq`, which a launch allocator is not.
     let written = spec.write(a);
-    let back = RunSpec::read(written.as_bytes(), a).expect("a `.` folder reads back");
+    let back = expect_ok(RunSpec::read(written.as_bytes(), a));
     assert_eq!(back.write(a).as_str(), written.as_str(), "the spec reads back equal");
 }
 

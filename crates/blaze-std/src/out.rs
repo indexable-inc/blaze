@@ -64,6 +64,7 @@ use core::fmt;
 
 use blaze_text::Show;
 
+pub use crate::fmt::{print, println};
 use crate::{Stopped, cx::Cx, io::Io};
 
 /// The most bytes one `line` or `write` formats on the stack before appending them to the
@@ -535,13 +536,17 @@ fn chains_say_what_format_says() {
     use blaze_sim::{Broke, Config, Tape};
     use blaze_text::Writes as _;
 
-    let written = |io: &Io| io.script(|host| host.out.clone()).expect("a simulated world");
+    let written = |io: &Io| io.script(|host| host.out.clone());
     blaze_sim::check(Config::cases(200), |tape: &Tape| {
         let n = tape.next_u64("n");
         let x = tape.f64("x");
         let word = *tape.one_of(&["", "a", "naïve", "0123456789abcdef"], "word");
-        let times = tape.below(3 * u64::try_from(HELD).expect("buffer size") / 16, "times");
-        let long = word.repeat(usize::try_from(times).unwrap_or(0));
+        let held = u64::try_from(HELD)
+            .map_err(|_| Broke::Harness("buffer size exceeds u64".into()))?;
+        let times = tape.below(3 * held / 16, "times");
+        let repeats = usize::try_from(times)
+            .map_err(|_| Broke::Harness("repeat count exceeds usize".into()))?;
+        let long = word.repeat(repeats);
         let (chain, format) = (Io::sim(1), Io::sim(1));
         let (cx_chain, cx_format) = (chain.cx(core::time::Duration::from_secs(60), crate::mem::TASK_FRAME), format.cx(core::time::Duration::from_secs(60), crate::mem::TASK_FRAME));
         let (Ok(cx_chain), Ok(cx_format)) = (cx_chain, cx_format) else {
@@ -559,12 +564,15 @@ fn chains_say_what_format_says() {
         if let (Err(error), _) | (_, Err(error)) = (said, formatted) {
             return Err(Broke::Harness(alloc::format!("a write failed: {error}")));
         }
-        match written(&chain) == written(&format) {
+        let (Some(chained), Some(formatted)) = (written(&chain), written(&format)) else {
+            return Err(Broke::Harness("expected simulated worlds".into()));
+        };
+        match chained == formatted {
             true => Ok(()),
             false => Err(Broke::Oracle(alloc::format!(
                 "line_with wrote {:?}; line wrote {:?}",
-                String::from_utf8_lossy(&written(&chain)),
-                String::from_utf8_lossy(&written(&format))
+                String::from_utf8_lossy(&chained),
+                String::from_utf8_lossy(&formatted)
             ))),
         }
     });
