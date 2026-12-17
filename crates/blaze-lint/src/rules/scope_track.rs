@@ -90,9 +90,10 @@ pub(crate) fn index(view: &View<'_, '_>, masks: &mut Vec<RuleMask>) using alloc:
             }
             while let Some(bit) = bits.pop_first() {
                 let id = usize::from(bit);
-                // Macro definitions are diagnosed on the attribute itself. A
+                // Macro definitions and legacy effects are diagnosed on the attribute itself. A
                 // later allow on the same item covers earlier outer attributes.
                 let from = if !inner && (id == Rule::NoMacrosInBlazeEdition.index()
+                    || id == Rule::LegacyEffectAttr.index()
                     || id == Rule::ProcMacroFnLike.index())
                 {
                     outer_start

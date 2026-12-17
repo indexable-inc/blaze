@@ -881,7 +881,10 @@ mod tests {
     use alloc::string::String;
     use core::fmt::Write;
 
-    use super::*;
+    use super::{
+        BATTERY_REPLACEMENTS, BatteryCategory, format_tab_row, lookup_external_crate,
+        lookup_external_crate_index,
+    };
 
     #[test]
     fn registry_is_strictly_sorted_unique_and_well_formed() {
@@ -913,12 +916,13 @@ mod tests {
     }
 
     #[test]
-    fn ordered_collections_require_allocator_capability() {
-        let ordered = lookup_external_crate("indexmap").expect("indexmap mapped");
+    fn ordered_collections_require_allocator_capability() -> Result<(), &'static str> {
+        let ordered = lookup_external_crate("indexmap").ok_or("indexmap missing")?;
         assert_eq!(ordered.bstd_path, "bstd::cap");
         assert_eq!(ordered.leaf_crate, "blaze_hash");
         assert!(!ordered.std_drop_in);
         assert!(ordered.note.contains("using alloc"));
+        Ok(())
     }
 
     #[test]
@@ -949,7 +953,7 @@ mod tests {
     }
 
     #[test]
-    fn category_as_str_and_tab_row_formatting() {
+    fn category_as_str_and_tab_row_formatting() -> Result<(), &'static str> {
         assert_eq!(BatteryCategory::Format.as_str(), "format");
         assert_eq!(BatteryCategory::Compression.as_str(), "compression");
         assert_eq!(BatteryCategory::Encoding.as_str(), "encoding");
@@ -961,13 +965,13 @@ mod tests {
         assert_eq!(BatteryCategory::Data.as_str(), "data");
         assert_eq!(BatteryCategory::Vcs.as_str(), "vcs");
 
-        let json = lookup_external_crate("serde_json").expect("serde_json mapped");
+        let json = lookup_external_crate("serde_json").ok_or("serde_json missing")?;
         assert_eq!(json.bstd_path, "bstd::json");
         assert_eq!(json.leaf_crate, "blaze_json");
         assert!(json.std_drop_in);
 
         let mut row = String::new();
-        format_tab_row(json, &mut row).expect("format_tab_row");
+        assert_eq!(format_tab_row(json, &mut row), Ok(()));
         let mut cols = row.split('\t');
         for expected in ["serde_json", "bstd::json", "blaze_json", "format", "true"] {
             assert_eq!(cols.next(), Some(expected));
@@ -976,7 +980,8 @@ mod tests {
         assert_eq!(cols.next(), None);
 
         let mut via_display = String::new();
-        write!(&mut via_display, "{}", json.tab_row()).expect("Display TabRow");
+        assert_eq!(write!(&mut via_display, "{}", json.tab_row()), Ok(()));
         assert_eq!(via_display, row);
+        Ok(())
     }
 }

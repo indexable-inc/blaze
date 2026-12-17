@@ -14,7 +14,8 @@ const SYNTAX: &str = "fn ok() {}\n\nfn f() { let x = ; }\n";
 const IMPORT: &str = "mod a;\nuse crate::nope;\n";
 
 fn at(text: &str, needle: &str) -> u32 {
-    super::frame_size(text.find(needle).expect("the needle is in the text"))
+    let Some(offset) = text.find(needle) else { panic!("missing {needle:?} in {text:?}") };
+    super::frame_size(offset)
 }
 
 fn owners() -> Plain<'static> {
@@ -65,13 +66,13 @@ fn import() -> Plain<'static> {
 
 fn agent_of(plain: &Plain<'_>) -> String {
     let mut out = Buffer::new(blaze_own::testing::heap().alloc());
-    agent(&mut out, plain).expect("the fix is in its text");
+    assert_eq!(agent(&mut out, plain), Ok(()));
     out.as_str().to_string()
 }
 
 fn json_of(plain: &Plain<'_>) -> String {
     let mut out = Buffer::new(blaze_own::testing::heap().alloc());
-    json(&mut out, plain).expect("the fix is in its text");
+    assert_eq!(json(&mut out, plain), Ok(()));
     out.as_str().to_string()
 }
 
@@ -223,6 +224,18 @@ fn closing_commands_and_ids_stay_in_one_record() {
 }
 
 #[test]
+fn replacement_shows_the_removed_trailing_newline() {
+    let plain = Plain {
+        text: Some(b"a\n"),
+        start: 0,
+        end: 2,
+        fix: Some((Edit { start: 0, end: 2, insert: "a" }, "join")),
+        ..syntax()
+    };
+    assert!(agent_of(&plain).contains("fix: replace `a\\n` with `a` (1:1-2:1)"));
+}
+
+#[test]
 fn removing_only_a_line_break_is_a_deletion() {
     let plain = Plain {
         text: Some(b"\r\n"),
@@ -232,4 +245,172 @@ fn removing_only_a_line_break_is_a_deletion() {
         ..syntax()
     };
     assert!(agent_of(&plain).contains("fix: delete `\\r\\n` (1:1-2:1)"));
+}
+
+#[test]
+fn evidence_and_patches_follow_the_finding_in_both_views() {
+    use super::plain::{PlainReport, agent_report, json_report};
+    use crate::{PatchRef, WitnessStep};
+
+    let effect = WitnessStep::effect_call("callee adds / {state}", Some("Foo::bar:42"));
+    let model = WitnessStep::counterexample("idx=0, len=0", None);
+    let hostile = WitnessStep::note("line\nbreak", Some("file\x1bname"));
+    let plain = owners();
+    let patch = PatchRef { start: 3, end: 6, with: "sum", reason: "rename" };
+    let report = PlainReport {
+        plain,
+        witness: &[effect.as_ref(), model.as_ref(), hostile.as_ref()],
+        patches: &[patch],
+    };
+    with alloc = blaze_own::testing::heap().alloc() {
+        let mut lines = blaze_own::cap::String::new();
+        assert_eq!(agent_report(&mut lines, &report), Ok(()));
+        assert_eq!(
+            lines.as_str(),
+            agent_of(&plain) + concat!(
+                "       witness[effect_call]: callee adds / {state} via Foo::bar:42\n",
+                "       witness[counterexample]: SMT counterexample: idx=0, len=0\n",
+                "       witness[note]: line break via file name\n",
+                "       patch: replace `add` with `sum` (1:4-1:7): rename\n",
+            )
+        );
+        lines.free();
+
+        let mut data = blaze_own::cap::String::new();
+        assert_eq!(json_report(&mut data, &report), Ok(()));
+        let object = data.as_str();
+        assert_eq!(object.lines().count(), 1);
+        assert!(object.contains(r#""fix":{"start_line":1,"start_col":37"#));
+        assert!(object.contains(concat!(
+            r#""witness":[{"at":"Foo::bar:42","kind":"effect_call","detail":"callee adds / {state}"},"#,
+            r#"{"at":null,"kind":"counterexample","detail":"idx=0, len=0"},"#,
+        )));
+        assert!(object.contains(r#"{"at":"file\u001bname","kind":"note","detail":"line\nbreak"}"#));
+        assert!(object.ends_with(concat!(
+            r#""patches":[{"start_line":1,"start_col":4,"end_line":1,"end_col":7,"#,
+            r#""replace":"add","with":"sum","reason":"rename"}]}"#, "\n",
+        )));
+        data.free();
+    }
+}
+
+#[test]
+fn a_bad_later_patch_leaves_both_outputs_untouched() {
+    use super::plain::{PlainError, PlainReport, agent_report, json_report};
+    use crate::PatchRef;
+
+    let plain = Plain { text: Some("é".as_bytes()), start: 0, end: 2, ..syntax() };
+    let valid = PatchRef { start: 0, end: 2, with: "e", reason: "normalize" };
+    with alloc = blaze_own::testing::heap().alloc() {
+        let mut out = blaze_own::cap::String::from_str("prior\n");
+        for (start, end) in [(1, 1), (2, 1), (0, 3)] {
+            let report = PlainReport { plain, witness: &[], patches: &[valid, PatchRef { start, end, ..valid }] };
+            let bad = PlainError::OutOfText { start, end, len: 2 };
+            assert_eq!(agent_report(&mut out, &report), Err(bad));
+            assert_eq!(json_report(&mut out, &report), Err(bad));
+            assert_eq!(out.as_str(), "prior\n");
+        }
+        out.free();
+    }
+}
+
+#[test]
+fn colliding_edits_leave_both_outputs_untouched() {
+    use super::plain::{PlainError, PlainReport, agent_report, json_report};
+    use crate::PatchRef;
+
+    with alloc = blaze_own::testing::heap().alloc() {
+        let mut out = blaze_own::cap::String::from_str("prior\n");
+        for (first_start, first_end, second_start, second_end) in [(1, 4, 3, 5), (2, 2, 2, 2), (1, 4, 2, 2)] {
+            let first = PatchRef { start: first_start, end: first_end, with: "a", reason: "first" };
+            let second = PatchRef { start: second_start, end: second_end, with: "b", reason: "second" };
+            let bad = PlainError::OverlappingEdits { first_start, first_end, second_start, second_end };
+            let patches = [second, first];
+            let fix = Some((Edit { start: first_start, end: first_end, insert: first.with }, first.reason));
+            for report in [
+                PlainReport { plain: syntax(), witness: &[], patches: &patches },
+                PlainReport { plain: Plain { fix, ..syntax() }, witness: &[], patches: &[second] },
+            ] {
+                assert_eq!(agent_report(&mut out, &report), Err(bad));
+                assert_eq!(json_report(&mut out, &report), Err(bad));
+                assert_eq!(out.as_str(), "prior\n");
+            }
+        }
+        out.free();
+    }
+}
+
+#[test]
+fn out_of_order_patches_keep_their_order_and_character_columns() {
+    use super::plain::{PlainReport, agent_report, json_report};
+    use crate::PatchRef;
+
+    let plain = Plain {
+        text: Some("éa\r\nbc\nd".as_bytes()),
+        start: 2,
+        end: 6,
+        fix: Some((Edit { start: 5, end: 7, insert: "x" }, "middle")),
+        ..syntax()
+    };
+    let report = PlainReport {
+        plain,
+        witness: &[],
+        patches: &[
+            PatchRef { start: 8, end: 9, with: "z", reason: "last" },
+            PatchRef { start: 0, end: 3, with: "y", reason: "first" },
+            PatchRef { start: 5, end: 5, with: "w", reason: "boundary" },
+        ],
+    };
+    with alloc = blaze_own::testing::heap().alloc() {
+        let mut lines = blaze_own::cap::String::new();
+        assert_eq!(agent_report(&mut lines, &report), Ok(()));
+        assert_eq!(lines.as_str(), concat!(
+            "4hx9m  error[syntax]  src/lib.rs:1:2  expected expression\n",
+            "       fix: replace `bc` with `x` (2:1-2:3): middle\n",
+            "       patch: replace `d` with `z` (3:1-3:2): last\n",
+            "       patch: replace `éa` with `y` (1:1-1:3): first\n",
+            "       patch: insert `w` (2:1-2:1): boundary\n",
+        ));
+        lines.free();
+
+        let mut data = blaze_own::cap::String::new();
+        assert_eq!(json_report(&mut data, &report), Ok(()));
+        assert!(data.as_str().contains(r#""line":1,"col":2,"end_line":2,"end_col":2"#));
+        assert!(data.as_str().ends_with(concat!(
+            r#""patches":[{"start_line":3,"start_col":1,"end_line":3,"end_col":2,"replace":"d","with":"z","reason":"last"},"#,
+            r#"{"start_line":1,"start_col":1,"end_line":1,"end_col":3,"replace":"éa","with":"y","reason":"first"},"#,
+            r#"{"start_line":2,"start_col":1,"end_line":2,"end_col":1,"replace":"","with":"w","reason":"boundary"}]}"#, "\n",
+        )));
+        data.free();
+    }
+}
+
+#[test]
+fn agent_patches_distinguish_newlines_from_spaces_and_literal_escapes() {
+    use super::plain::{PlainReport, agent_report};
+    use crate::PatchRef;
+
+    let plain = syntax();
+    let report = PlainReport {
+        plain,
+        witness: &[],
+        patches: &[
+            PatchRef { start: 0, end: 0, with: "\n", reason: "newline" },
+            PatchRef { start: 1, end: 1, with: " ", reason: "space" },
+            PatchRef { start: 2, end: 2, with: "\t\r\x1b\\n", reason: "escapes" },
+        ],
+    };
+    with alloc = blaze_own::testing::heap().alloc() {
+        let mut lines = blaze_own::cap::String::new();
+        assert_eq!(agent_report(&mut lines, &report), Ok(()));
+        assert_eq!(
+            lines.as_str(),
+            agent_of(&plain) + concat!(
+                "       patch: insert `\\n` (1:1-1:1): newline\n",
+                "       patch: insert ` ` (1:2-1:2): space\n",
+                "       patch: insert `\\t\\r\\u{1b}\\\\n` (1:3-1:3): escapes\n",
+            )
+        );
+        lines.free();
+    }
 }

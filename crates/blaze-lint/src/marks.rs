@@ -170,8 +170,8 @@ impl CrateMarks {
 pub struct MarksKey(pub [u8; MarksKey::BYTES]);
 
 impl MarksKey {
-    /// The levels ([`LintLevels::key`]), eight flags in one byte, the file marks (two bytes).
-    pub const BYTES: usize = LintLevels::KEY_BYTES + 1 + 2;
+    /// The levels ([`LintLevels::key`]), eight flags in one byte, the file marks (four bytes).
+    pub const BYTES: usize = LintLevels::KEY_BYTES + 1 + 4;
 }
 
 /// The marks of one file's top: what its inner attributes say.
@@ -305,6 +305,8 @@ impl RootMarks {
         let file_marks = self.file_marks.0.to_le_bytes();
         out[LintLevels::KEY_BYTES + 1] = file_marks[0];
         out[LintLevels::KEY_BYTES + 2] = file_marks[1];
+        out[LintLevels::KEY_BYTES + 3] = file_marks[2];
+        out[LintLevels::KEY_BYTES + 4] = file_marks[3];
         MarksKey(out)
     }
 
@@ -356,11 +358,18 @@ impl RootMarks {
         {
             rules.enabled = rules.enabled.without(Rule::NoMacrosInBlazeEdition.bit());
         }
-        // An inherited allow has no tokens in the child file. Leave overlapping
-        // sites to DuplicateContainer before the stream chooses a diagnostic.
-        if matches!(self.levels.of(Rule::LegacyVecInBlazeEdition), Some(LevelSet::Allow)) {
-            rules.enabled = rules.enabled.without(Rule::LegacyVecInBlazeEdition.bit());
-        }
+        // Inherited allows have no tokens in the child file. Remove them before
+        // choosing between overlapping diagnostics or emitting automatic fixes.
+        const SUPPRESSIBLE: RuleMask = RuleSet::only(&[
+            Rule::LegacyVecInBlazeEdition,
+            Rule::GlobImport,
+            Rule::LegacyEffectAttr,
+            Rule::ReversedSyntaxSugar,
+            Rule::AmbiguousPositionalArgs,
+            Rule::UncheckedIntArith,
+            Rule::LegacyContainerWrapper,
+        ]).enabled;
+        rules.enabled = rules.enabled.without(self.levels.allow.intersect(SUPPRESSIBLE));
         rules
     }
 

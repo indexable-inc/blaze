@@ -436,8 +436,20 @@ pub fn show_message<P: Put + ?Sized>(rules: &RuleSet, item: &str, findings: &Fin
         | Template::UnboundedWithCapacity | Template::Stage0UnsupportedStd | Template::UnorderedMapIterInCodegen
         | Template::UnwrapExpectInProd | Template::UncheckedIndexInProd | Template::ForbidUnsafeByDefault
         | Template::ProcMacroFnLike | Template::NoMacrosInBlazeEdition | Template::IgnoredFallibleResult
-        | Template::UnusedNonUnitReturn | Template::LegacyVecInBlazeEdition => match crate::rules::by_template(finding.template) {
-            Some(module) => crate::rules::show(module, range, args, out),
+        | Template::UnusedNonUnitReturn | Template::LegacyVecInBlazeEdition
+        | Template::GlobImport | Template::LegacyEffectAttr | Template::ReversedSyntaxSugar
+        | Template::AmbiguousPositionalArgs | Template::UncheckedIntArith
+        | Template::LegacyContainerWrapper => match crate::rules::by_template(finding.template) {
+            Some(module) => {
+                crate::rules::show(module, range, args, out);
+                if finding.template == Template::AmbiguousPositionalArgs {
+                    if let Some(edit) = findings.fixes_of(finding).first()
+                        .and_then(|fix| findings.edits_of(fix).first())
+                    {
+                        out.str(" Write `").str(findings.text_of(edit)).str(range).str("`.");
+                    }
+                }
+            }
             None => {
                 out.str("`").str(range).str("`");
             }

@@ -5,7 +5,8 @@
 //! The shape is the one serde's derive gave these types, kept byte for byte, since agents and
 //! tools read it:
 //! - a struct is a map of its fields in their declaration order (which is deterministic
-//!   CBOR's key order, the crate root's promise), every field written, `None` as null;
+//!   CBOR's key order, the crate root's promise). Omit absent witnesses and empty patch
+//!   lists for earlier readers. Other `None` fields are null;
 //! - [`Text`] is its list of spans;
 //! - [`Severity`] is its variant's name (`"Error"`);
 //! - a [`Span`] is a map of one key, its variant's name, to what it holds:
@@ -19,13 +20,19 @@ use core::alloc::Allocator;
 
 use blaze_data::{Cursor, FromValue, Map, ShapeError, ToValue, Value};
 
-use crate::{Blocks, Fact, Fix, Report, Severity, Span, Text};
+use crate::{Blocks, Fact, Fix, PatchEdit, Report, Severity, Span, Text, WitnessChain, WitnessKind, WitnessStep};
 
 /// `fields` as a map, in their order, in `alloc`.
 pub(crate) fn map_of<A: Allocator + Clone, const N: usize>(fields: [(&str, Value<A>); N], alloc: A) -> Value<A> {
+    map_fields(fields.map(|(key, value)| (key, Some(value))), alloc)
+}
+
+fn map_fields<A: Allocator + Clone, const N: usize>(fields: [(&str, Option<Value<A>>); N], alloc: A) -> Value<A> {
     let mut map = Map::with_capacity_in(N, alloc.clone());
     for (key, value) in fields {
-        map.insert(blaze_own::String::from_str_in(key, alloc.clone()), value);
+        if let Some(value) = value {
+            map.insert(blaze_own::String::from_str_in(key, alloc.clone()), value);
+        }
     }
     Value::Map(map)
 }
@@ -147,15 +154,103 @@ impl<A: Allocator + Clone> FromValue<A> for Fact {
     }
 }
 
+impl<A: Allocator + Clone> ToValue<A> for WitnessKind {
+    fn to_value(&self, alloc: A) -> Value<A> {
+        Value::Text(blaze_own::String::from_str_in(self.label(), alloc))
+    }
+}
+
+impl<A: Allocator + Clone> FromValue<A> for WitnessKind {
+    fn from_value(c: &Cursor<'_, '_, A>) -> Result<Self, ShapeError<A>> {
+        let kinds = [Self::EffectCall, Self::Counterexample, Self::Capability, Self::Origin, Self::Note];
+        let index = c.one_of(&kinds.map(Self::label))?;
+        kinds.get(index).copied().ok_or_else(|| c.invalid("WitnessKind", &"unknown kind"))
+    }
+}
+
+impl<A: Allocator + Clone> ToValue<A> for WitnessStep {
+    fn to_value(&self, alloc: A) -> Value<A> {
+        let a = || alloc.clone();
+        map_of([("at", self.at.to_value(a())), ("kind", self.kind.to_value(a())), ("detail", self.detail.to_value(a()))], a())
+    }
+}
+
+impl<A: Allocator + Clone> FromValue<A> for WitnessStep {
+    fn from_value(c: &Cursor<'_, '_, A>) -> Result<Self, ShapeError<A>> {
+        c.fields(|f| Ok(Self { at: f.take_opt("at")?, kind: f.take("kind")?, detail: f.take("detail")? }))
+    }
+}
+
+impl<A: Allocator + Clone> ToValue<A> for WitnessChain {
+    fn to_value(&self, alloc: A) -> Value<A> {
+        map_of([("steps", self.steps.to_value(alloc.clone())), ("summary", self.summary.to_value(alloc.clone()))], alloc)
+    }
+}
+
+impl<A: Allocator + Clone> FromValue<A> for WitnessChain {
+    fn from_value(c: &Cursor<'_, '_, A>) -> Result<Self, ShapeError<A>> {
+        c.fields(|f| Ok(Self { steps: f.take("steps")?, summary: f.take_opt("summary")? }))
+    }
+}
+
+impl<A: Allocator + Clone> ToValue<A> for PatchEdit {
+    fn to_value(&self, alloc: A) -> Value<A> {
+        let a = || alloc.clone();
+        map_of(
+            [
+                ("end", self.end().to_value(a())),
+                ("path", self.path().to_value(a())),
+                ("with", self.with().to_value(a())),
+                ("start", self.start().to_value(a())),
+                ("reason", self.reason().to_value(a())),
+                ("replace", self.replace().to_value(a())),
+            ],
+            a(),
+        )
+    }
+}
+
+impl<A: Allocator + Clone> FromValue<A> for PatchEdit {
+    fn from_value(c: &Cursor<'_, '_, A>) -> Result<Self, ShapeError<A>> {
+        c.fields(|f| {
+            Self::new(
+                f.take::<String>("path")?,
+                f.take("start")?,
+                f.take("end")?,
+                f.take::<String>("replace")?,
+                f.take::<String>("with")?,
+                f.take::<String>("reason")?,
+            )
+            .map_err(|error| c.invalid("PatchEdit", &error))
+        })
+    }
+}
+
 impl<A: Allocator + Clone> ToValue<A> for Fix {
     fn to_value(&self, alloc: A) -> Value<A> {
-        map_of([("note", self.note.to_value(alloc.clone())), ("lines", self.lines.to_value(alloc.clone()))], alloc)
+        let a = || alloc.clone();
+        map_fields(
+            [
+                ("note", Some(self.note.to_value(a()))),
+                ("lines", Some(self.lines.to_value(a()))),
+                ("patches", (!self.patches.is_empty()).then(|| self.patches.to_value(a()))),
+            ],
+            a(),
+        )
     }
 }
 
 impl<A: Allocator + Clone> FromValue<A> for Fix {
     fn from_value(c: &Cursor<'_, '_, A>) -> Result<Fix, ShapeError<A>> {
-        c.fields(|f| Ok(Fix { note: f.take_opt("note")?, lines: f.take("lines")? }))
+        c.fields(|f| {
+            let fix = Fix {
+                note: f.take_opt("note")?,
+                lines: f.take("lines")?,
+                patches: f.take_opt("patches")?.unwrap_or_default(),
+            };
+            PatchEdit::validate_group(fix.patches()).map_err(|error| c.invalid("Fix", &error))?;
+            Ok(fix)
+        })
     }
 }
 
@@ -207,17 +302,18 @@ impl<A: Allocator + Clone> ToValue<A> for Report {
 impl Report {
     fn value_with_causes<A: Allocator + Clone>(&self, causes: Value<A>, alloc: A) -> Value<A> {
         let a = || alloc.clone();
-        map_of(
+        map_fields(
             [
-                ("at", self.at.to_value(a())),
-                ("log", self.log.to_value(a())),
-                ("rule", self.rule.to_value(a())),
-                ("facts", self.facts.to_value(a())),
-                ("fixes", self.fixes.to_value(a())),
-                ("blocks", self.blocks.to_value(a())),
-                ("causes", causes),
-                ("headline", self.headline.to_value(a())),
-                ("severity", self.severity.to_value(a())),
+                ("at", Some(self.at.to_value(a()))),
+                ("log", Some(self.log.to_value(a()))),
+                ("rule", Some(self.rule.to_value(a()))),
+                ("facts", Some(self.facts.to_value(a()))),
+                ("fixes", Some(self.fixes.to_value(a()))),
+                ("blocks", Some(self.blocks.to_value(a()))),
+                ("causes", Some(causes)),
+                ("witness", self.witness.as_ref().map(|w| w.to_value(a()))),
+                ("headline", Some(self.headline.to_value(a()))),
+                ("severity", Some(self.severity.to_value(a()))),
             ],
             a(),
         )
@@ -254,6 +350,7 @@ fn read_report<A: Allocator + Clone>(c: &Cursor<'_, '_, A>, remaining: usize) ->
                 })?;
                 causes
             },
+            witness: f.take_opt("witness")?,
             headline: f.take("headline")?,
             severity: f.take("severity")?,
         })

@@ -164,6 +164,22 @@ pub(crate) fn needs_escape(c: char) -> bool {
     )
 }
 
+/// Keep edit text reversible even when it contains literal escape sequences.
+pub(crate) fn escape_edit(text: &str, mut write: impl FnMut(char)) {
+    for c in text.chars() {
+        if c == '`' {
+            write('\\');
+            write(c);
+        } else if needs_escape(c) || c == '\\' {
+            for escaped in c.escape_default() {
+                write(escaped);
+            }
+        } else {
+            write(c);
+        }
+    }
+}
+
 /// The stand-in for `c` and its width: a control picture (`␛`) where the terminal draws
 /// Unicode, caret notation (`^[`) where not, and `\u{202e}` for the rest.
 pub(crate) fn escape(c: char, unicode: bool) -> ([u8; 12], u8, u32) {
@@ -684,21 +700,27 @@ fn measure(text: &str, width: impl FnOnce(&str) -> usize) -> usize using alloc: 
     result
 }
 
-/// Next row of plain text and the offset to resume at. Preserve spaces within a line
-/// (in particular config indentation), dropping only separators at soft breaks.
-fn row(text: &str, room: usize) -> (usize, usize) {
+#[derive(Clone, Copy)]
+enum Wrap {
+    Words,
+    Verbatim,
+}
+
+/// Next row of plain text and the offset to resume at. Only prose can drop
+/// separators at soft breaks.
+fn row(text: &str, room: usize, wrap: Wrap) -> (usize, usize) {
     let mut width = 0;
     let mut end = 0;
     let mut gap = None;
     let mut space = false;
     for cluster in blaze_unicode::graphemes(text) {
-        let blank = cluster.chars().all(char::is_whitespace);
+        let blank = matches!(wrap, Wrap::Words) && cluster.chars().all(char::is_whitespace);
         if blank && !space {
             gap = Some(end);
         }
         let next = width + blaze_unicode::str_width(cluster);
         if next > room && end > 0 {
-            let cut = gap.unwrap_or(end);
+            let Some(cut) = gap else { return (end, end) };
             let Some(tail) = text.get(cut..) else { return (text.len(), text.len()) };
             let resume = text.len() - tail.trim_start().len();
             return (cut, resume);
@@ -717,6 +739,25 @@ pub(crate) fn styled_rows(
     text: &str,
     first: usize,
     rest: usize,
+    emit: impl FnMut(&str, usize),
+) using alloc: Alloc<'_> {
+    layout_rows(text, first, rest, Wrap::Words, emit);
+}
+
+/// Every space in an edit is data, including at the edges of a row.
+pub(crate) fn wrap_preserving_spaces(
+    text: &str,
+    room: usize,
+    emit: impl FnMut(&str, usize),
+) using alloc: Alloc<'_> {
+    layout_rows(text, room, room, Wrap::Verbatim, emit);
+}
+
+fn layout_rows(
+    text: &str,
+    first: usize,
+    rest: usize,
+    wrap: Wrap,
     mut emit: impl FnMut(&str, usize),
 ) using alloc: Alloc<'_> {
     let mut plain = String::new();
@@ -745,7 +786,7 @@ pub(crate) fn styled_rows(
         room = rest;
     }
     'rows: while let Some(tail) = plain.as_str().get(start..) {
-        let (len, advance) = row(tail, room);
+        let (len, advance) = row(tail, room, wrap);
         let Some(cells) = tail.get(..len) else { break };
         let end = start + len;
         let last = start + advance == plain.len();

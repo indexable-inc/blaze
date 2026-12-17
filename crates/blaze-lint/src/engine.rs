@@ -296,6 +296,9 @@ pub(crate) enum Plan {
     Strip { tokens: [Span; 4] },
     /// Replace one token span with fixed text (e.g. `mut` -> `uniq` in `&mut` / `ref mut`).
     Replace { range: Span, text: &'static str },
+    /// Replace a path and remove its allocator argument, leaving the element
+    /// type available for independent edits.
+    ReplaceAndDelete { range: Span, text: &'static str, delete: Span },
     /// Rewrite `&recv[..N] == RHS` -> `recv.starts_with(RHS)` in three disjoint edits:
     /// delete `&`, replace `[..N] == ` with `.starts_with(`, and insert `)` after `RHS`.
     WrapStartsWith { amp: Span, middle: Span, after_rhs: u32 },
@@ -306,6 +309,8 @@ pub(crate) enum Plan {
     NegateReplace { bang_at: u32, range: Span, text: &'static str },
     /// `range` replaced by the UTF-8 slice `text` in `Pass::fix_buf` (empty for deletion).
     ReplaceBuf { range: Span, text: Run },
+    /// Keep the signature available for independent type edits.
+    MoveEffects { delete: Span, at: u32, text: Run },
 }
 
 /// A finding before test code is known.
@@ -638,6 +643,17 @@ fn run<'a>(
         cap_types: unit.scope.cap_types,
     };
     pass.lex(unit.holes, tokens)?;
+    if unit.scope.blaze_edition && (rules.runs(Rule::AmbiguousPositionalArgs) || rules.runs(Rule::UncheckedIntArith)) {
+        let view = crate::rules::View {
+            text: pass.text,
+            toks: pass.toks,
+            match_pos: pass.match_pos,
+            saw_allow_attr: pass.saw_allow_attr,
+            local_allows: pass.local_allows,
+            scope: pass.scope,
+        };
+        crate::rules::edition_unit(rules, &view, pass.cands, pass.fix_buf);
+    }
     match wave1.active.waves() {
         (false, false) => pass.walk::<false, false>(false, wave1),
         (true, false) => pass.walk::<true, false>(false, wave1),
@@ -1654,6 +1670,12 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         let read_impl_bounds = !top_level_imports && (self.has_holes || self.rules.runs(Rule::UncheckedSliceCopyCast));
         let run_edition = !top_level_imports && self.scope.blaze_edition
             && self.rules.runs_any(RuleSet::BLAZE_EDITION_ONLY_MASK);
+        // Item declarations can shadow uses that precede them in the same scope.
+        let wrappers = if run_edition && self.rules.runs(Rule::LegacyContainerWrapper) {
+            crate::rules::WrapperLocals::collect(&self.token_view())
+        } else {
+            crate::rules::WrapperLocals::new()
+        };
         let mut module_stream = crate::rules::Stream::new(self.saw, (run_module_stream && n != 0).then_some(self.rules));
         let read_symbols = self.rules.runs(Rule::UncheckedSymbolUnderscoreStrip);
         // A const argument before an impl body can itself contain another impl.
@@ -1807,7 +1829,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                         map_errors.check(&view, i, self.rules);
                     }
                     if run_edition {
-                        crate::rules::edition_token(self.rules, &view, self.cands, self.fix_buf, i, self.in_use);
+                        crate::rules::edition_token(self.rules, &view, self.cands, self.fix_buf, i, self.in_use, &wrappers);
                     }
                 }
             }
@@ -2063,6 +2085,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         if let Some(index) = mutations {
             index.free();
         }
+        wrappers.free();
         pending_impls.free();
         mut_borrows.active.free();
         mut_borrows.names.free();
@@ -6907,6 +6930,11 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
 
     // ---- the end ------------------------------------------------------------------------
 
+    fn fix_text(&self, text: Run) -> Result<&str, LintError> {
+        let bytes = self.fix_buf.get(text.range()).ok_or(LintError::TooMany)?;
+        core::str::from_utf8(bytes).map_err(|_| LintError::TooMany)
+    }
+
     /// The candidates outside the test code their rule exempts, written out.
     fn emit(&mut self, out: &mut crate::FindingColumns) -> Result<(), LintError> using alloc: Alloc<'_> {
         if self.cands.is_empty() {
@@ -6948,6 +6976,12 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     out.push_edit(range, text)?;
                     out.fixes.push(Fix { edits: Run { from: edits_from, to: count(out.edits.len())? } });
                 }
+                Plan::ReplaceAndDelete { range, text, delete } => {
+                    let edits_from = count(out.edits.len())?;
+                    out.push_edit(range, text)?;
+                    out.push_edit(delete, "")?;
+                    out.fixes.push(Fix { edits: Run { from: edits_from, to: count(out.edits.len())? } });
+                }
                 Plan::WrapStartsWith { amp, middle, after_rhs } => {
                     let edits_from = count(out.edits.len())?;
                     out.push_edit(amp, "")?;
@@ -6967,14 +7001,15 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     out.push_edit(range, text)?;
                     out.fixes.push(Fix { edits: Run { from: edits_from, to: count(out.edits.len())? } });
                 }
+                Plan::MoveEffects { delete, at, text } => {
+                    let edits_from = count(out.edits.len())?;
+                    out.push_edit(delete, "")?;
+                    out.push_edit(Span::new(at, at), self.fix_text(text)?)?;
+                    out.fixes.push(Fix { edits: Run { from: edits_from, to: count(out.edits.len())? } });
+                }
                 Plan::ReplaceBuf { range, text } => {
                     let edits_from = count(out.edits.len())?;
-                    let slice = self
-                        .fix_buf
-                        .get(text.range())
-                        .and_then(|b| core::str::from_utf8(b).ok())
-                        .unwrap_or("");
-                    out.push_edit(range, slice)?;
+                    out.push_edit(range, self.fix_text(text)?)?;
                     out.fixes.push(Fix { edits: Run { from: edits_from, to: count(out.edits.len())? } });
                 }
             }
@@ -7506,7 +7541,7 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
         let mut out = Findings::new_in(alloc);
         let unit = Unit { text, holes: &[], scope: Scope::file(TestBits::NONE, false, false) };
-        lint(&RuleSet::only(&[Rule::MagicSliceLen]), &unit, alloc, &mut out).expect("lint");
+        let Ok(_) = lint(&RuleSet::only(&[Rule::MagicSliceLen]), &unit, alloc, &mut out) else { panic!("lint failed") };
         assert_eq!(out.list.len(), 1);
         assert!(out.list[0].fixes.is_empty());
     }
@@ -7539,7 +7574,7 @@ mod tests {
             let mut out = Findings::new_in(alloc);
             let unit = Unit { text, holes: &[], scope: Scope::file(TestBits::NONE, false, false) };
             let rules = RuleSet::only(&[Rule::UnsafeComment, Rule::SeqCstUnexplained]);
-            lint(&rules, &unit, alloc, &mut out).expect("lint");
+            let Ok(_) = lint(&rules, &unit, alloc, &mut out) else { panic!("lint failed") };
             assert_eq!(out.list.len(), count, "{text}");
         }
     }
@@ -7557,7 +7592,7 @@ mod tests {
             let alloc = blaze_own::testing::heap().alloc();
             let mut out = Findings::new_in(alloc);
             let unit = Unit { text, holes: &[], scope: Scope::file(TestBits::NONE, false, false) };
-            lint(&RuleSet::only(&[rule]), &unit, alloc, &mut out).expect("lint");
+            let Ok(_) = lint(&RuleSet::only(&[rule]), &unit, alloc, &mut out) else { panic!("lint failed") };
             assert_eq!(out.list.len(), count, "{text}");
         }
     }
@@ -7567,7 +7602,7 @@ mod tests {
         let mut out = Findings::new_in(alloc);
         let unit = Unit { text, holes: &[], scope: Scope::file(TestBits::NONE, false, false) };
         let rules = RuleSet::only(&[Rule::Ambient]);
-        lint(&rules, &unit, alloc, &mut out).expect("lint");
+        let Ok(_) = lint(&rules, &unit, alloc, &mut out) else { panic!("lint failed") };
         assert_eq!(out.list.len(), expected.len(), "finding count for {text:?}");
         for (finding, &kind) in out.list.iter().zip(expected) {
             assert_eq!(finding.template.kind(), kind, "finding kind for {text:?}");

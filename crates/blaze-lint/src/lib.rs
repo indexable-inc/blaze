@@ -658,6 +658,18 @@ pub enum Rule {
     UnusedNonUnitReturn = 137,
     /// A legacy blaze-own container referenced outside its defining crate in a Blaze edition.
     LegacyVecInBlazeEdition = 138,
+    /// A wildcard import hides which names enter scope.
+    GlobImport = 139,
+    /// An effect attribute or bang clause predating slash effect rows.
+    LegacyEffectAttr = 140,
+    /// Inferred variants, Elvis expressions and prefixed format strings.
+    ReversedSyntaxSugar = 141,
+    /// Positional arguments for adjacent parameters of the same type.
+    AmbiguousPositionalArgs = 142,
+    /// Potentially overflowing arithmetic on size and offset values in production.
+    UncheckedIntArith = 143,
+    /// A manual guard or allocator-carrying container wrapper.
+    LegacyContainerWrapper = 144,
 }
 
 impl Rule {
@@ -914,7 +926,9 @@ impl Rule {
             | Rule::UnboundedWithCapacity | Rule::Stage0UnsupportedStd | Rule::UnorderedMapIterInCodegen
             | Rule::UnwrapExpectInProd | Rule::UncheckedIndexInProd | Rule::ForbidUnsafeByDefault
             | Rule::ProcMacroFnLike | Rule::NoMacrosInBlazeEdition | Rule::IgnoredFallibleResult
-            | Rule::UnusedNonUnitReturn | Rule::LegacyVecInBlazeEdition => {
+            | Rule::UnusedNonUnitReturn | Rule::LegacyVecInBlazeEdition
+            | Rule::GlobImport | Rule::LegacyEffectAttr | Rule::ReversedSyntaxSugar
+            | Rule::AmbiguousPositionalArgs | Rule::UncheckedIntArith | Rule::LegacyContainerWrapper => {
                 let Some(module) = rules::module(self) else { panic!("module rule missing from MODULES") };
                 (module.name, Some(module.lint), module.version, module.exempt)
             }
@@ -1304,6 +1318,12 @@ pub enum Template {
     IgnoredFallibleResult = 1136,
     UnusedNonUnitReturn = 1137,
     LegacyVecInBlazeEdition = 1138,
+    GlobImport = 1139,
+    LegacyEffectAttr = 1140,
+    ReversedSyntaxSugar = 1141,
+    AmbiguousPositionalArgs = 1142,
+    UncheckedIntArith = 1143,
+    LegacyContainerWrapper = 1144,
 }
 
 impl Template {
@@ -1450,7 +1470,9 @@ impl Template {
             | Template::UnboundedWithCapacity | Template::Stage0UnsupportedStd | Template::UnorderedMapIterInCodegen
             | Template::UnwrapExpectInProd | Template::UncheckedIndexInProd | Template::ForbidUnsafeByDefault
             | Template::ProcMacroFnLike | Template::NoMacrosInBlazeEdition | Template::IgnoredFallibleResult
-            | Template::UnusedNonUnitReturn | Template::LegacyVecInBlazeEdition => {
+            | Template::UnusedNonUnitReturn | Template::LegacyVecInBlazeEdition
+            | Template::GlobImport | Template::LegacyEffectAttr | Template::ReversedSyntaxSugar
+            | Template::AmbiguousPositionalArgs | Template::UncheckedIntArith | Template::LegacyContainerWrapper => {
                 let Some(module) = rules::by_template(self) else { panic!("template missing from MODULES") };
                 (module.rule, module.name)
             }
@@ -1804,8 +1826,8 @@ pub struct Scope {
 pub struct ScopeKey(pub [u8; ScopeKey::BYTES]);
 
 impl ScopeKey {
-    /// 16 bytes for the packed base flags/context/marks, plus 16 bytes for `battery_bound`.
-    pub const BYTES: usize = 32;
+    /// Packed base (16 bytes), `battery_bound` (16 bytes), then the upper two bytes of file marks.
+    pub const BYTES: usize = 34;
 
     /// The canonical little-endian bytes of this scope key.
     #[inline]
@@ -1813,7 +1835,7 @@ impl ScopeKey {
         self.0
     }
 
-    /// The low 128 bits (all scope facts other than `battery_bound`).
+    /// The packed base, including the low 16 bits of the file marks.
     #[inline]
     pub const fn base_bits(self) -> u128 {
         let mut lo = [0u8; 16];
@@ -1826,7 +1848,7 @@ impl ScopeKey {
         u128::from_le_bytes(lo)
     }
 
-    /// The high 128 bits (`Scope::battery_bound`).
+    /// Bytes 16..32 (`Scope::battery_bound`).
     #[inline]
     pub const fn battery_bound(self) -> u128 {
         let mut hi = [0u8; 16];
@@ -1943,7 +1965,7 @@ impl Scope {
 
     /// Everything in the scope as canonical bytes ([`ScopeKey`]), for the record's key: two
     /// scopes with one key are equal. Bytes `0..16` hold the packed flags/context/marks (`u128`
-    /// little-endian); bytes `16..32` hold `battery_bound` (`u128` little-endian).
+    /// little-endian), bytes `16..32` hold `battery_bound` and bytes `32..34` hold the high marks.
     pub const fn key(&self) -> ScopeKey {
         const fn byte(value: u8) -> u128 {
             u128::from_le_bytes(zero_extend([value]))
@@ -2006,8 +2028,9 @@ impl Scope {
             | flag(self.lock_reason) << 60
             | flag(self.trust_unsafe) << 61
             | (seqcst_bits >> 4) << 62;
+        let [m0, m1, m2, m3] = self.marks.0.to_le_bytes();
         let base = low
-            | u128::from_le_bytes(zero_extend(self.marks.0.to_le_bytes())) << 64
+            | u128::from_le_bytes(zero_extend([m0, m1])) << 64
             | flag(self.query) << 80
             | flag(self.in_fmt_impl) << 81
             | flag(self.unsafe_proven) << 82
@@ -2025,6 +2048,8 @@ impl Scope {
             out[16 + i] = hi[i];
             i += 1;
         }
+        out[32] = m2;
+        out[33] = m3;
         ScopeKey(out)
     }
 }
@@ -2174,6 +2199,12 @@ impl RuleSet {
         Rule::NoMacrosInBlazeEdition,
         Rule::UnusedNonUnitReturn,
         Rule::LegacyVecInBlazeEdition,
+        Rule::GlobImport,
+        Rule::LegacyEffectAttr,
+        Rule::ReversedSyntaxSugar,
+        Rule::AmbiguousPositionalArgs,
+        Rule::UncheckedIntArith,
+        Rule::LegacyContainerWrapper,
     ]).enabled;
     /// Defaults enabled even at the Rust step for safe Blaze packages.
     /// Error handling rules can also run in Rust packages at Edition and Strict.
@@ -2288,7 +2319,7 @@ impl RuleSet {
     /// the wrong width (rule 21).
     pub fn id(&self) -> [u8; 32] {
         // Shared token and suppression semantics affect partial rule sets too.
-        let mut hasher = blaze_blake3::Hasher::new_derive_key("blaze-lint rule set 14");
+        let mut hasher = blaze_blake3::Hasher::new_derive_key("blaze-lint rule set 26");
         hasher.update(&low_u32(Rule::COUNT).to_le_bytes());
         for rule in Rule::ALL {
             if self.runs(rule) {
@@ -2384,7 +2415,7 @@ impl Step {
         Rule::ManualOptionResultCombinator,
     ];
     /// The rules of [`Step::Edition`].
-    pub const EDITION: [Rule; 67] = [
+    pub const EDITION: [Rule; 73] = [
         Rule::UnsafeComment,
         Rule::Untyped,
         Rule::Recursion,
@@ -2452,6 +2483,12 @@ impl Step {
         Rule::NoMacrosInBlazeEdition,
         Rule::UnusedNonUnitReturn,
         Rule::LegacyVecInBlazeEdition,
+        Rule::GlobImport,
+        Rule::LegacyEffectAttr,
+        Rule::ReversedSyntaxSugar,
+        Rule::AmbiguousPositionalArgs,
+        Rule::UncheckedIntArith,
+        Rule::LegacyContainerWrapper,
     ];
 
     /// The step as configuration writes it (`rust`, `suggest`, `edition`, `strict`).
@@ -2535,7 +2572,13 @@ impl Step {
                 .with(Rule::NoMacrosInBlazeEdition)
                 .with(Rule::IgnoredFallibleResult)
                 .with(Rule::UnusedNonUnitReturn)
-                .with(Rule::LegacyVecInBlazeEdition),
+                .with(Rule::LegacyVecInBlazeEdition)
+                .with(Rule::GlobImport)
+                .with(Rule::LegacyEffectAttr)
+                .with(Rule::ReversedSyntaxSugar)
+                .with(Rule::AmbiguousPositionalArgs)
+                .with(Rule::UncheckedIntArith)
+                .with(Rule::LegacyContainerWrapper),
         }
     }
 
@@ -2579,6 +2622,12 @@ impl Step {
             .with(Rule::IgnoredFallibleResult, edition_error)
             .with(Rule::UnusedNonUnitReturn, edition_error)
             .with(Rule::LegacyVecInBlazeEdition, edition_error)
+            .with(Rule::GlobImport, edition_error)
+            .with(Rule::LegacyEffectAttr, edition_error)
+            .with(Rule::ReversedSyntaxSugar, edition_error)
+            .with(Rule::AmbiguousPositionalArgs, edition_error)
+            .with(Rule::UncheckedIntArith, edition_error)
+            .with(Rule::LegacyContainerWrapper, edition_error)
             .with(Rule::CostContract, Level::Error)
             .with(Rule::CapabilityInSansIo, Level::Error)
             .with(Rule::LocalBorrowAcrossDo, Level::Error)
