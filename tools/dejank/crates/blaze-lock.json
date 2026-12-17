@@ -1,8 +1,8 @@
 {
   "crate": "blaze-lock",
   "status": "clean",
-  "wave": 5,
-  "last_pr": 4064,
+  "wave": 6,
+  "last_pr": 4094,
   "fixed": [
     {
       "pr": 3950,
@@ -53,12 +53,13 @@
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Canonical synchronization and deadlock/stall-graph primitives crate; retains #![deny(unsafe_code)] for OS word-lock/pool internals with #![forbid(unsafe_code)] on graph.rs and stall.rs and zero open P0/P1 findings after H36 (#3950), H114 (#4014), H181 (#4043), and H212 (#4064)."
+    "notes": "Canonical synchronization and deadlock/stall-graph primitives crate; retains #![deny(unsafe_code)] for OS word-lock/pool internals with #![forbid(unsafe_code)] on graph.rs and stall.rs and zero open P0/P1 findings after H36 (#3950), H114 (#4014), H181 (#4043), H212 (#4064), and H232 (#4094)."
   },
   "conclusions": [
     "Registry-owned lock-graph holder records, unwind-safe condvar/writer cancellation, and bounded stall-graph/pool invariants landed in H36 (#3950).",
     "H114 (#4014) cross-crate seam audit confirmed zero remaining split-brain invariants.",
     "H181 (#4043) added #![forbid(unsafe_code)] to graph.rs and stall.rs, completed a Miri-grade unsafe audit of lib.rs/pool.rs/raw.rs (provenance, zero-offset union, unwind-safe mapping, atomic orderings), replaced the reader-capacity panic with waiting/wakeup, and eliminated #[allow] and waiter wraparound.",
-    "H212 (#4064) enforced pre-retry deadline expiration checks in raw.rs/lib.rs, fixed an unwind token leak in graph.rs, cleared cancelled holder attribution and aligned waiter timestamps in lib.rs, and clarified ambiguous convoy-head display in stall.rs."
+    "H212 (#4064) enforced pre-retry deadline expiration checks in raw.rs/lib.rs, fixed an unwind token leak in graph.rs, cleared cancelled holder attribution and aligned waiter timestamps in lib.rs, and clarified ambiguous convoy-head display in stall.rs.",
+    "H232 (#4094) verified ARM64 weak-memory ordering, cross-crate signature parity, and Stage-0 split_at_checked compatibility with no findings or code changes."
   ]
 }

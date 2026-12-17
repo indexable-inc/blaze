@@ -1,8 +1,8 @@
 {
   "crate": "blaze-roots",
   "status": "clean",
-  "wave": 5,
-  "last_pr": 4064,
+  "wave": 6,
+  "last_pr": 4094,
   "fixed": [
     {
       "pr": 3950,
@@ -31,18 +31,29 @@
         "crates/blaze-roots/src/mounts.rs",
         "crates/blaze-roots/src/path.rs"
       ]
+    },
+    {
+      "pr": 4094,
+      "lane": "H232",
+      "severity": "P1",
+      "summary": "Match blaze-glob handling of POSIX named classes after a dash",
+      "mechanism": "Used character suffix lookahead in glob.rs to keep a dash and a following POSIX class separate instead of consuming the class as a range endpoint.",
+      "files": [
+        "crates/blaze-roots/src/glob.rs"
+      ]
     }
   ],
   "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Self-contained root, mount, and path-glob validation crate; enforces #![forbid(unsafe_code)] with zero open P0/P1 findings after H36 (#3950), H114 (#4014), H181 (#4043), and H212 (#4064)."
+    "notes": "Self-contained root, mount, and path-glob validation crate; enforces #![forbid(unsafe_code)] with zero open P0/P1 findings after H36 (#3950), H114 (#4014), H181 (#4043), H212 (#4064), and H232 (#4094)."
   },
   "conclusions": [
     "Bounded-scratch mount duplicate checks, empty-mount cwd validation, token-aware globs, budget enforcement, and text compaction landed in H36 (#3950).",
     "H114 (#4014) cross-crate seam audit confirmed zero remaining split-brain invariants.",
     "H181 (#4043) verified #![forbid(unsafe_code)], made root/observation matches exhaustive, and removed unchecked prefix/byte/index accesses across glob.rs, list.rs, mounts.rs, and path.rs.",
-    "H212 (#4064) re-verified RelPath/Mounts path-traversal & NUL/escape guards, Seatbelt one_spelling validation, bounded capacities, #![forbid(unsafe_code)], and zero Stage-0 traps."
+    "H212 (#4064) re-verified RelPath/Mounts path-traversal & NUL/escape guards, Seatbelt one_spelling validation, bounded capacities, #![forbid(unsafe_code)], and zero Stage-0 traps.",
+    "H232 (#4094) aligned glob range parsing with blaze-glob for POSIX classes. The soundness audit verified cross-crate signature parity and found no Stage-0 split_at_checked traps."
   ]
 }
