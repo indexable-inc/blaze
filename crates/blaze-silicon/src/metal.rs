@@ -3,6 +3,11 @@
 //! No silent CPU fallback: every unavailable device, MSL compilation error, pipeline creation
 //! error, or GPU command-buffer fault returns a typed [`SiliconError`] carrying the exact
 //! `NSError::localizedDescription`.
+//!
+//! Dispatch uses trusted Metal shaders. Any indirect GPU address a shader
+//! follows must refer to a declared, resident resource for that command.
+//! The driver tracks host exclusion for those resources, not arbitrary
+//! addresses embedded in shader inputs.
 
 #[cfg(target_os = "macos")]
 use core::ffi::c_void;
@@ -12,7 +17,7 @@ use core::sync::atomic::AtomicU64;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 
 use blaze_core::lock::Lock;
-use bstd::gpu::{GpuBufId, GpuError, UnifiedBytes, UnifiedBytesMut};
+use bstd::int::Int;
 use bstd::vec::FixedVec;
 
 use crate::abi::{GpuAddr, Pod};
@@ -145,7 +150,7 @@ impl PipelineKeyHasher {
     #[inline]
     fn write_tagged_str(&mut self, tag: u8, s: &str) {
         self.write_bytes(&[tag]);
-        self.write_u64(s.len() as u64);
+        self.write_u64(s.len().widen_to());
         self.write_bytes(s.as_bytes());
     }
 
@@ -161,17 +166,10 @@ impl PipelineKeyHasher {
         b = (b ^ (b >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
         b ^= b >> 31;
 
-        const HEX: &[u8; 16] = b"0123456789abcdef";
-        let bytes_a = a.to_be_bytes();
-        let bytes_b = b.to_be_bytes();
         let mut out = [0u8; 32];
-        for (i, &byte) in bytes_a.iter().enumerate() {
-            out[i * 2] = HEX[(byte >> 4) as usize];
-            out[i * 2 + 1] = HEX[(byte & 0x0F) as usize];
-        }
-        for (i, &byte) in bytes_b.iter().enumerate() {
-            out[16 + i * 2] = HEX[(byte >> 4) as usize];
-            out[16 + i * 2 + 1] = HEX[(byte & 0x0F) as usize];
+        let bytes = a.to_be_bytes().into_iter().chain(b.to_be_bytes());
+        for (dst, digit) in out.iter_mut().zip(bytes.flat_map(|byte| [byte >> 4, byte & 15])) {
+            *dst = if digit < 10 { b'0' + digit } else { b'a' + (digit - 10) };
         }
         out
     }
@@ -185,7 +183,6 @@ impl PipelineKeyHasher {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct MetalPipelineCache {
     dir_buf: [u8; PIPELINE_CACHE_DIR_CAP],
-    dir_len: u16,
     version: MetalLanguageVersion,
 }
 
@@ -212,22 +209,21 @@ impl MetalPipelineCache {
                 "MetalPipelineCache::new cache_dir must not contain NUL bytes",
             )));
         }
-        if normalized.len() > PIPELINE_CACHE_DIR_CAP {
+        let mut dir_buf = [0u8; PIPELINE_CACHE_DIR_CAP];
+        let Some(dst) = dir_buf.get_mut(..normalized.len()) else {
             return Err(SiliconError::InvalidArgument(ErrorMsg::from_fmt(format_args!(
                 "MetalPipelineCache::new cache_dir length {} exceeds max {PIPELINE_CACHE_DIR_CAP}",
                 normalized.len()
             ))));
-        }
-        let mut dir_buf = [0u8; PIPELINE_CACHE_DIR_CAP];
-        dir_buf[..normalized.len()].copy_from_slice(normalized.as_bytes());
-        Ok(Self { dir_buf, dir_len: normalized.len() as u16, version })
+        };
+        dst.copy_from_slice(normalized.as_bytes());
+        Ok(Self { dir_buf, version })
     }
 
     /// Returns the normalized cache directory path stored in this cache handle.
     #[inline]
     pub fn cache_dir(&self) -> &str {
-        let len = usize::from(self.dir_len).min(PIPELINE_CACHE_DIR_CAP);
-        core::str::from_utf8(&self.dir_buf[..len]).unwrap_or("")
+        core::str::from_utf8(&self.dir_buf).unwrap_or("").trim_end_matches('\0')
     }
 
     /// Returns the [`MetalLanguageVersion`] configured for this pipeline cache.
@@ -251,10 +247,10 @@ impl MetalPipelineCache {
         hasher.write_tagged_str(2, entry_name);
         let (ver_tag, ver_raw): (u8, u64) = match version {
             MetalLanguageVersion::Default => (0, 0),
-            MetalLanguageVersion::V2_4 => (1, version.raw_value().unwrap_or(0) as u64),
-            MetalLanguageVersion::V3_2 => (2, version.raw_value().unwrap_or(0) as u64),
-            MetalLanguageVersion::V4_0 => (3, version.raw_value().unwrap_or(0) as u64),
-            MetalLanguageVersion::V4_1 => (4, version.raw_value().unwrap_or(0) as u64),
+            MetalLanguageVersion::V2_4 => (1, version.raw_value().unwrap_or(0).widen_to()),
+            MetalLanguageVersion::V3_2 => (2, version.raw_value().unwrap_or(0).widen_to()),
+            MetalLanguageVersion::V4_0 => (3, version.raw_value().unwrap_or(0).widen_to()),
+            MetalLanguageVersion::V4_1 => (4, version.raw_value().unwrap_or(0).widen_to()),
         };
         hasher.write_bytes(&[3, ver_tag]);
         hasher.write_u64(ver_raw);
@@ -283,17 +279,11 @@ impl MetalPipelineCache {
         }
         path.push_str("agx_");
         let mut sanitized = [0u8; 64];
-        let mut sanitized_len = 0usize;
-        for &b in entry_name.as_bytes() {
-            if sanitized_len >= sanitized.len() {
-                break;
-            }
-            sanitized[sanitized_len] =
-                if b.is_ascii_alphanumeric() || b == b'_' || b == b'-' { b } else { b'_' };
-            sanitized_len += 1;
+        for (dst, b) in sanitized.iter_mut().zip(entry_name.bytes()) {
+            *dst = if b.is_ascii_alphanumeric() || b == b'_' || b == b'-' { b } else { b'_' };
         }
-        if let Ok(entry_str) = core::str::from_utf8(&sanitized[..sanitized_len]) {
-            path.push_str(entry_str);
+        if let Ok(entry_str) = core::str::from_utf8(&sanitized) {
+            path.push_str(entry_str.trim_end_matches('\0'));
         }
         path.push_str("_");
         if let Ok(hex_str) = core::str::from_utf8(&hash_hex) {
@@ -347,6 +337,7 @@ impl MetalKernel {
     /// # Safety
     /// The three owned, non-nil objects must be the source MTLLibrary, its MTLFunction
     /// and the corresponding MTLComputePipelineState, respectively.
+    // SAFETY: The caller supplies the matched +1 objects, all transferred to MetalKernel.
     unsafe fn from_pipeline(library: OwnedId, function: OwnedId, pipeline: OwnedId) -> Self {
         // SAFETY: The retained MTLComputePipelineState returns this limit as NSUInteger.
         let max_total_threads_per_tg: usize =
@@ -451,19 +442,19 @@ impl AsyncLeases {
             return Ok(());
         }
         buffer.check_gpu_bind()?;
-        if self.ids.is_full() {
-            return Err(buffer_error("Metal command buffer lease capacity exceeded"));
-        }
         let mut table = ASYNC_LEASES.lock();
         let total = ASYNC_INFLIGHT_TOTAL.load(Ordering::Relaxed).checked_add(1)
             .ok_or_else(|| buffer_error("Metal async lease count overflow"))?;
+        self.ids.try_push(id)
+            .map_err(|_| buffer_error("Metal command buffer lease capacity exceeded"))?;
         if let Some(entry) = table.as_mut_slice().iter_mut().find(|entry| entry.0 == id) {
             // Each count is bounded by the aggregate checked above.
             entry.1 += 1;
-        } else {
-            table.try_push((id, 1)).map_err(|_| buffer_error("Metal async lease table full"))?;
+        } else if table.try_push((id, 1)).is_err() {
+            // Roll back the just-appended ID before Drop can observe it.
+            let _ = self.ids.pop();
+            return Err(buffer_error("Metal async lease table full"));
         }
-        self.ids.try_push(id).expect("command capacity checked before registration");
         ASYNC_INFLIGHT_TOTAL.store(total, Ordering::Release);
         Ok(())
     }
@@ -476,15 +467,22 @@ impl Drop for AsyncLeases {
             return;
         }
         let mut table = ASYNC_LEASES.lock();
+        let mut released = 0u32;
         for &id in self.ids.as_slice() {
-            let index = table.as_slice().iter().position(|entry| entry.0 == id)
-                .expect("registered Metal buffer lease");
-            table.as_mut_slice()[index].1 -= 1;
-            if table.as_slice()[index].1 == 0 {
-                table.remove_swap(index);
+            // Remove only a matching registration, under the same lock as bind.
+            if let Some((index, entry)) = table.as_mut_slice().iter_mut().enumerate()
+                .find(|(_, entry)| entry.0 == id)
+            {
+                if entry.1 == 1 {
+                    table.remove_swap(index);
+                } else {
+                    entry.1 -= 1;
+                }
+                // At most COMMAND_BUFFERS distinct IDs per command.
+                released += 1;
             }
         }
-        ASYNC_INFLIGHT_TOTAL.fetch_sub(self.ids.len() as u32, Ordering::Release);
+        ASYNC_INFLIGHT_TOTAL.fetch_sub(released, Ordering::Release);
     }
 }
 
@@ -673,8 +671,8 @@ impl MetalDevice {
         // SAFETY: `name_ns` is a valid `NSString*` (or null).
         unsafe { copy_ns_string(name_ns, &mut name) };
 
-        // SAFETY: `-hasUnifiedMemory` returns `BOOL` (`u8`) on `id<MTLDevice>`.
-        let unified_u8: u8 = unsafe { msg0(self.device, sel(c"hasUnifiedMemory")) };
+        // SAFETY: `-hasUnifiedMemory` returns `BOOL` on `id<MTLDevice>`.
+        let unified: objc::Bool = unsafe { msg0(self.device, sel(c"hasUnifiedMemory")) };
         // SAFETY: `-recommendedMaxWorkingSetSize` returns `uint64_t` on `id<MTLDevice>`.
         let working_set: u64 = unsafe { msg0(self.device, sel(c"recommendedMaxWorkingSetSize")) };
         // SAFETY: `-maxThreadgroupMemoryLength` returns `NSUInteger` (`usize`) on `id<MTLDevice>`.
@@ -684,10 +682,10 @@ impl MetalDevice {
 
         MetalDeviceInfo {
             name,
-            has_unified_memory: unified_u8 != 0,
+            has_unified_memory: unified != objc::NO,
             recommended_max_working_set_bytes: working_set,
-            max_threadgroup_memory_bytes: tg_mem as u64,
-            max_threads_per_threadgroup: max_tg.width as u64,
+            max_threadgroup_memory_bytes: tg_mem.widen_to(),
+            max_threads_per_threadgroup: max_tg.width.widen_to(),
         }
     }
 
@@ -707,7 +705,7 @@ impl MetalDevice {
     fn validate_shared_length(&self, len_bytes: usize) -> Result<(), SiliconError> {
         // SAFETY: The retained MTLDevice reports maxBufferLength as an NSUInteger.
         let device_limit: usize = unsafe { msg0(self.device, sel(c"maxBufferLength")) };
-        let limit = device_limit.min(isize::MAX as usize);
+        let limit = device_limit.min(isize::MAX.unsigned_abs());
         if len_bytes == 0 || len_bytes > limit {
             return Err(SiliconError::InvalidArgument(ErrorMsg::from_fmt(format_args!(
                 "shared Metal buffer length {len_bytes} is outside 1..={limit} bytes"
@@ -731,7 +729,9 @@ impl MetalDevice {
                 MTL_RESOURCE_STORAGE_MODE_SHARED,
             )
         };
-        let buffer = MetalBuffer::from_raw(raw, len_bytes)?;
+        // SAFETY: This transfers the fresh +1 shared allocation (or nil)
+        // with the exact validated byte count used by newBufferWithLength.
+        let buffer = unsafe { MetalBuffer::from_raw(raw, len_bytes) }?;
         // SAFETY: The fresh mapping is uniquely owned, non-null, and writable for len_bytes.
         // Initialize it before creating even a byte slice.
         unsafe { buffer.contents().write_bytes(0, len_bytes) };
@@ -762,7 +762,9 @@ impl MetalDevice {
                 MTL_RESOURCE_STORAGE_MODE_SHARED,
             )
         };
-        MetalBuffer::from_raw(raw, bytes.len())
+        // SAFETY: This transfers the fresh +1 shared allocation (or nil)
+        // of the validated length copied by newBufferWithBytes.
+        unsafe { MetalBuffer::from_raw(raw, bytes.len()) }
     }
 
     /// Refuses cleanly on non-macOS hosts.
@@ -794,7 +796,7 @@ impl MetalDevice {
         let inner = self.new_buffer_shared(byte_len)?;
         let align = core::mem::align_of::<T>();
         let ptr = inner.contents();
-        if !(ptr as usize).is_multiple_of(align) {
+        if !ptr.cast::<T>().is_aligned() {
             return Err(SiliconError::MetalBufferFailed(ErrorMsg::from_fmt(format_args!(
                 "Metal buffer pointer {:p} is not aligned to {align}",
                 ptr
@@ -814,7 +816,7 @@ impl MetalDevice {
             )));
         }
         let mut buf = self.new_typed_buffer::<T>(data.len())?;
-        buf.as_mut_slice().copy_from_slice(data);
+        buf.try_as_mut_slice()?.copy_from_slice(data);
         Ok(buf)
     }
 
@@ -847,9 +849,9 @@ impl MetalDevice {
                 desc_cls,
                 sel(c"texture2DDescriptorWithPixelFormat:width:height:mipmapped:"),
                 format.raw_pixel_format(),
-                width as usize,
-                height as usize,
-                0u8,
+                width.widen_to::<usize>(),
+                height.widen_to::<usize>(),
+                objc::NO,
             )
         };
         if desc.is_null() {
@@ -1141,8 +1143,8 @@ impl MetalDevice {
         if !cache_hit {
             let mut add_err: Id = core::ptr::null_mut();
             // SAFETY: `archive.0` is a valid `id<MTLBinaryArchive>` and `pipe_desc.0` is a valid
-            // `MTLComputePipelineDescriptor*`; returns `BOOL` (`u8`).
-            let added: u8 = unsafe {
+            // `MTLComputePipelineDescriptor*`; returns `BOOL`.
+            let added: objc::Bool = unsafe {
                 msg2(
                     archive.0,
                     sel(c"addComputePipelineFunctionsWithDescriptor:error:"),
@@ -1150,7 +1152,7 @@ impl MetalDevice {
                     &raw mut add_err,
                 )
             };
-            if added == 0 {
+            if added == objc::NO {
                 // SAFETY: `add_err` is null or an autoreleased `NSError*`.
                 let msg = unsafe {
                     error_description(
@@ -1163,10 +1165,10 @@ impl MetalDevice {
 
             let mut ser_err: Id = core::ptr::null_mut();
             // SAFETY: `archive.0` is a valid `id<MTLBinaryArchive>` and `url` is a valid `NSURL*`;
-            // returns `BOOL` (`u8`).
-            let serialized: u8 =
+            // returns `BOOL`.
+            let serialized: objc::Bool =
                 unsafe { msg2(archive.0, sel(c"serializeToURL:error:"), url, &raw mut ser_err) };
-            if serialized == 0 {
+            if serialized == objc::NO {
                 // SAFETY: `ser_err` is null or an autoreleased `NSError*`.
                 let msg = unsafe {
                     error_description(ser_err, "MTLBinaryArchive::serializeToURL:error: failed")
@@ -1490,13 +1492,10 @@ impl MetalDevice {
             }
         }
 
-        let tg_grid =
-            MtlSize { width: threadgroups[0], height: threadgroups[1], depth: threadgroups[2] };
-        let tg_size = MtlSize {
-            width: threads_per_tg[0],
-            height: threads_per_tg[1],
-            depth: threads_per_tg[2],
-        };
+        let [width, height, depth] = threadgroups;
+        let tg_grid = MtlSize { width, height, depth };
+        let [width, height, depth] = threads_per_tg;
+        let tg_size = MtlSize { width, height, depth };
         // SAFETY: `enc` is an active compute encoder; `tg_grid` and `tg_size` match `MTLSize` ABI.
         unsafe {
             msg2::<MtlSize, MtlSize, ()>(
@@ -1519,6 +1518,8 @@ impl MetalDevice {
 /// encoders ended. Cover every buffer with `leases` or stack leases held
 /// through a synchronous wait before the returned command can escape.
 #[cfg(target_os = "macos")]
+// SAFETY: The caller supplies an ended, uncommitted command and covers each
+// binding through completion. The returned owner retains the command and leases.
 pub(crate) unsafe fn commit_command(
     cmd: Id,
     host_start_ns: u64,
@@ -1551,9 +1552,8 @@ pub(crate) fn validate_dispatch(
     max: usize,
 ) -> Result<(), SiliconError> {
     let mut total = 1usize;
-    for axis in 0..3 {
-        let threads = threads_per_tg[axis];
-        let grid = threadgroups[axis].checked_mul(threads);
+    for (axis, (groups, threads)) in threadgroups.into_iter().zip(threads_per_tg).enumerate() {
+        let grid = groups.checked_mul(threads);
         // MSL exposes threads_per_grid as uint3 even though MTLSize uses NSUInteger.
         if !matches!(grid, Some(n) if n > 0 && u32::try_from(n).is_ok()) {
             return Err(SiliconError::InvalidArgument(ErrorMsg::from_fmt(format_args!(
@@ -1577,7 +1577,7 @@ fn metal_dispatch_rejects_out_of_range_bindings_and_grid_overflow() {
     assert!(validate_dispatch([1; 3], [32, 32, 2], 1024).is_err());
     assert!(validate_dispatch([1, 0, 1], [1; 3], 1024).is_err());
     assert!(validate_dispatch([1; 3], [1, 1, 0], 1024).is_err());
-    assert!(validate_dispatch([u32::MAX as usize, 1, 1], [2, 1, 1], 1024).is_err());
+    assert!(validate_dispatch([u32::MAX.widen_to::<usize>(), 1, 1], [2, 1, 1], 1024).is_err());
     assert!(validate_dispatch([1, usize::MAX, 1], [1, 2, 1], 1024).is_err());
 }
 
@@ -1607,7 +1607,12 @@ fn require_completed(status: usize, failure: impl FnOnce() -> ErrorMsg) -> Resul
 
 #[test]
 fn only_completed_commands_can_report_timing() {
-    assert!(require_completed(4, || panic!("unexpected error query")).is_ok());
+    let mut queried = false;
+    assert!(require_completed(4, || {
+        queried = true;
+        ErrorMsg::new()
+    }).is_ok());
+    assert!(!queried);
     for status in [0, 1, 2, 3, 5] {
         assert!(matches!(
             require_completed(status, || ErrorMsg::from_str_trunc("GPU fault")),
@@ -1629,7 +1634,7 @@ impl MetalInFlightCmd {
 
     /// Waits for the submitted command and reads its GPU timestamps.
     #[cfg(target_os = "macos")]
-    pub fn wait_and_finish(self) -> Result<MetalDispatchTiming, SiliconError> {
+    pub(crate) fn wait_and_finish(self) -> Result<MetalDispatchTiming, SiliconError> {
         let (host_elapsed_ns, elapsed) = self.wait_for_timestamps()?;
         let gpu_elapsed_ns = elapsed.ok_or_else(|| {
             SiliconError::MetalExecutionFailed(ErrorMsg::from_str_trunc(
@@ -1650,7 +1655,9 @@ impl MetalInFlightCmd {
     fn wait_for_timestamps(mut self) -> Result<(u64, Option<u64>), SiliconError> {
         let _pool = AutoreleasePool::new();
         self.wait_until_completed();
-        let command = self.command.take().expect("committed Metal command");
+        let command = self.command.take().ok_or_else(|| {
+            SiliconError::MetalExecutionFailed(ErrorMsg::from_str_trunc("missing Metal command"))
+        })?;
         let cmd = command.0;
 
         let host_elapsed_ns = objc::monotonic_ns().saturating_sub(self.host_start_ns);
@@ -1671,14 +1678,18 @@ impl MetalInFlightCmd {
         if !gpu_start.is_finite() || !gpu_end.is_finite() || gpu_start <= 0.0 || gpu_end < gpu_start {
             return Ok((host_elapsed_ns, None));
         }
-        let gpu_elapsed_ns = ((gpu_end - gpu_start) * 1_000_000_000.0) as u64;
-
-        Ok((host_elapsed_ns, Some(gpu_elapsed_ns)))
+        let Ok(elapsed) = core::time::Duration::try_from_secs_f64(gpu_end - gpu_start) else {
+            return Ok((host_elapsed_ns, None));
+        };
+        let Ok(ns) = u64::try_from(elapsed.as_nanos()) else {
+            return Ok((host_elapsed_ns, None));
+        };
+        Ok((host_elapsed_ns, Some(ns)))
     }
 
     /// Refuses cleanly on non-macOS hosts.
     #[cfg(not(target_os = "macos"))]
-    pub fn wait_and_finish(self) -> Result<MetalDispatchTiming, SiliconError> {
+    pub(crate) fn wait_and_finish(self) -> Result<MetalDispatchTiming, SiliconError> {
         Err(SiliconError::UnsupportedPlatform(ErrorMsg::from_str_trunc(
             "Metal dispatch requires macOS",
         )))
@@ -1711,8 +1722,13 @@ impl Drop for MetalDevice {
 }
 
 impl MetalBuffer {
+    /// # Safety
+    /// Transfer nil or a fresh +1 shared MTLBuffer of exactly `len_bytes`
+    /// in 1..=isize::MAX. Initialize its bytes before exposing host access.
     #[cfg(target_os = "macos")]
-    fn from_raw(raw: Id, len_bytes: usize) -> Result<Self, SiliconError> {
+    // SAFETY: The caller establishes ownership and extent. OwnedId covers
+    // all failure paths before ownership transfers to MetalBuffer.
+    unsafe fn from_raw(raw: Id, len_bytes: usize) -> Result<Self, SiliconError> {
         if raw.is_null() {
             return Err(SiliconError::MetalBufferFailed(ErrorMsg::from_fmt(format_args!(
                 "Metal failed to allocate shared buffer of {len_bytes} bytes"
@@ -1817,6 +1833,10 @@ impl MetalBuffer {
             || self.unscoped_host_read_latch.load(Ordering::Acquire)
     }
 
+    pub(crate) fn is_host_mut_borrowed(&self) -> bool {
+        self.host_guards.load(Ordering::Acquire) < 0
+    }
+
     pub(crate) fn check_gpu_bind(&self) -> Result<(), SiliconError> {
         if self.has_active_host_borrow() {
             return Err(buffer_error(
@@ -1838,13 +1858,15 @@ impl MetalBuffer {
         }
         let size = core::mem::size_of::<T>();
         let ptr = self.contents().cast::<T>();
-        if size == 0 || !self.len_bytes.is_multiple_of(size) || ptr.is_null() || !ptr.is_aligned() {
+        if size == 0 || self.len_bytes == 0 || isize::try_from(self.len_bytes).is_err()
+            || !self.len_bytes.is_multiple_of(size) || ptr.is_null() || !ptr.is_aligned()
+        {
             return Err(buffer_error("invalid Metal buffer element size, length or alignment"));
         }
         Ok((ptr, self.len_bytes / size))
     }
 
-    fn reserve_read<T: Pod>(&self) -> Result<(*mut T, usize), SiliconError> {
+    pub(crate) fn reserve_read<T: Pod>(&self) -> Result<(*mut T, usize), SiliconError> {
         let (ptr, len) = self.mapping::<T>()?;
         let readers = self.host_guards.load(Ordering::Acquire);
         if readers < 0 || readers == i32::MAX {
@@ -1864,11 +1886,21 @@ impl MetalBuffer {
         Ok(MetalSliceGuard { buffer: self, slice })
     }
 
+    /// Returns an empty, unreserved view on conflict or invalid layout. Valid
+    /// mappings are never empty. Use `try_borrow_slice` for the exact error.
     pub fn borrow_slice<T: Pod>(&self) -> MetalSliceGuard<'_, T> {
-        self.try_borrow_slice().expect("MetalBuffer::borrow_slice")
+        self.try_borrow_slice().unwrap_or_else(|_| MetalSliceGuard { buffer: self, slice: &[] })
     }
 
-    fn reserve_write<T: Pod>(&self) -> Result<(*mut T, usize), SiliconError> {
+    /// # Safety
+    /// End exactly one successful reserve_read on this buffer after its last
+    /// use. Serialize against all other acquisitions and releases.
+    // SAFETY: The caller owns one positive reader count and has ended its view.
+    pub(crate) unsafe fn release_read(&self) {
+        self.host_guards.fetch_sub(1, Ordering::Release);
+    }
+
+    pub(crate) fn reserve_write<T: Pod>(&self) -> Result<(*mut T, usize), SiliconError> {
         let (ptr, len) = self.mapping::<T>()?;
         if self.has_active_host_borrow() {
             return Err(buffer_error("Metal buffer already has a host borrow"));
@@ -1887,12 +1919,24 @@ impl MetalBuffer {
         Ok(MetalSliceMutGuard { buffer: self, slice })
     }
 
+    /// Returns an empty, unreserved view on conflict or invalid layout. Valid
+    /// mappings are never empty. Use `try_borrow_mut_slice` for the exact error.
     pub fn borrow_mut_slice<T: Pod>(&self) -> MetalSliceMutGuard<'_, T> {
-        self.try_borrow_mut_slice().expect("MetalBuffer::borrow_mut_slice")
+        self.try_borrow_mut_slice()
+            .unwrap_or_else(|_| MetalSliceMutGuard { buffer: self, slice: &mut [] })
+    }
+
+    /// # Safety
+    /// End exactly one successful reserve_write on this buffer after its last
+    /// use. Serialize against all other acquisitions and releases.
+    // SAFETY: The caller owns the exclusive reservation and has ended its view.
+    pub(crate) unsafe fn release_write(&self) {
+        self.host_guards.store(0, Ordering::Release);
     }
 
     /// Blocks device bindings until exclusive reclaim. Prefer borrow_slice
-    /// for temporary reads. Panics on a busy buffer or invalid element layout.
+    /// for temporary reads. Returns an empty slice on conflict or invalid
+    /// layout. Use `try_as_slice` for the exact error.
     ///
     /// ```compile_fail
     /// fn invalid_zero(buf: &blaze_silicon::MetalBuffer) {
@@ -1900,28 +1944,46 @@ impl MetalBuffer {
     /// }
     /// ```
     pub fn as_slice<T: Pod>(&self) -> &[T] {
-        let (ptr, len) = self.mapping::<T>().expect("MetalBuffer::as_slice");
-        assert!(self.host_guards.load(Ordering::Acquire) >= 0, "Metal buffer exclusively borrowed");
+        self.try_as_slice().unwrap_or_default()
+    }
+
+    /// Reads until exclusive reclaim, refusing conflicting host and GPU access.
+    pub fn try_as_slice<T: Pod>(&self) -> Result<&[T], SiliconError> {
+        let (ptr, len) = self.mapping::<T>()?;
+        if self.is_host_mut_borrowed() {
+            return Err(buffer_error("Metal buffer exclusively borrowed"));
+        }
         self.unscoped_host_read_latch.store(true, Ordering::Release);
         // SAFETY: mapping validated the initialized Pod extent and completion.
         // The latch excludes device and scoped host writes until &mut self.
-        unsafe { core::slice::from_raw_parts(ptr, len) }
+        Ok(unsafe { core::slice::from_raw_parts(ptr, len) })
     }
 
-    /// Panics on a busy buffer or invalid element layout.
+    /// Returns an empty slice on conflict or invalid layout. Use
+    /// `try_as_mut_slice` for the exact error.
     ///
     /// ```compile_fail
     /// fn invalidate_bytes(buf: &mut blaze_silicon::MetalBuffer) {
-    ///     buf.as_mut_slice::<core::mem::MaybeUninit<u32>>()[0] = core::mem::MaybeUninit::uninit();
+    ///     let _ = buf.as_mut_slice::<core::mem::MaybeUninit<u32>>();
     /// }
     /// ```
     pub fn as_mut_slice<T: Pod>(&mut self) -> &mut [T] {
-        let (ptr, len) = self.mapping::<T>().expect("MetalBuffer::as_mut_slice");
-        assert_eq!(self.host_guards.load(Ordering::Acquire), 0, "Metal buffer host guard active");
-        self.reclaim_for_gpu();
+        self.try_as_mut_slice().unwrap_or_default()
+    }
+
+    /// Reclaims a prior unscoped read and maps the complete buffer exclusively.
+    pub fn try_as_mut_slice<T: Pod>(&mut self) -> Result<&mut [T], SiliconError> {
+        let (ptr, len) = self.mapping::<T>()?;
+        if self.host_guards.load(Ordering::Acquire) != 0 {
+            return Err(buffer_error("Metal buffer host guard active"));
+        }
+        // Touch only the latch after deriving ptr. In simulated buffers the
+        // mapping is inline and reborrowing the whole buffer mutably could
+        // invalidate that pointer.
+        self.unscoped_host_read_latch.store(false, Ordering::Release);
         // SAFETY: mapping validated the initialized Pod extent and completion.
         // &mut self excludes other access and Pod writes preserve initialization.
-        unsafe { core::slice::from_raw_parts_mut(ptr, len) }
+        Ok(unsafe { core::slice::from_raw_parts_mut(ptr, len) })
     }
 }
 
@@ -1930,76 +1992,6 @@ impl Drop for MetalBuffer {
     fn drop(&mut self) {
         // SAFETY: `self.raw` is owned (+1) from `-newBufferWithLength:options:` or `-newBufferWithBytes:length:options:`.
         unsafe { release(self.raw) };
-    }
-}
-
-/// Backend slots are accessed under the backend state lock. Unified views
-/// participate in the same host counts as scoped MetalBuffer borrows. The
-/// legacy backend interface signals the end of a view by buffer ID alone.
-pub(crate) struct SharedMetalBuf {
-    buffer: MetalBuffer,
-}
-
-impl SharedMetalBuf {
-    pub(crate) const fn new(buffer: MetalBuffer) -> Self {
-        Self { buffer }
-    }
-
-    pub(crate) const fn inner(&self) -> &MetalBuffer {
-        &self.buffer
-    }
-
-    pub(crate) fn inner_mut(&mut self) -> &mut MetalBuffer {
-        &mut self.buffer
-    }
-
-    pub(crate) fn is_host_borrowed(&self) -> bool {
-        self.buffer.has_active_host_borrow()
-    }
-
-    pub(crate) fn is_host_mut_borrowed(&self) -> bool {
-        self.buffer.host_guards.load(Ordering::Acquire) < 0
-    }
-
-    pub(crate) fn acquire_unified_slice<'b>(
-        &mut self,
-        id: GpuBufId,
-        _device: &'b MetalDevice,
-    ) -> Result<UnifiedBytes<'b>, GpuError> {
-        let (ptr, len) = self.buffer.reserve_read::<u8>()
-            .map_err(|_| GpuError::BufferHostBorrowed { buf_id: id })?;
-        // SAFETY: reserve_read validated the pinned, initialized mapping. The
-        // backend keeps it allocated and excludes writes while counted. This
-        // requires release by ID only after the last use of the view, which
-        // the legacy GpuBackend trait cannot enforce for direct callers.
-        let bytes = unsafe { core::slice::from_raw_parts(ptr, len) };
-        Ok(UnifiedBytes::new(bytes))
-    }
-
-    pub(crate) fn acquire_unified_slice_mut<'b>(
-        &mut self,
-        id: GpuBufId,
-        _device: &'b MetalDevice,
-    ) -> Result<UnifiedBytesMut<'b>, GpuError> {
-        let (ptr, len) = self.buffer.reserve_write::<u8>()
-            .map_err(|_| GpuError::BufferHostBorrowed { buf_id: id })?;
-        // SAFETY: reserve_write checked the pinned allocation and
-        // excludes every other access until release_unified_slice_mut. As
-        // above, callers must end all uses before releasing the ID.
-        let bytes = unsafe { core::slice::from_raw_parts_mut(ptr, len) };
-        Ok(UnifiedBytesMut::new(bytes))
-    }
-
-    pub(crate) fn release_unified_slice(&mut self) {
-        if self.buffer.host_guards.load(Ordering::Acquire) > 0 {
-            self.buffer.host_guards.fetch_sub(1, Ordering::Release);
-        }
-    }
-
-    pub(crate) fn release_unified_slice_mut(&mut self) {
-        if self.is_host_mut_borrowed() {
-            self.buffer.host_guards.store(0, Ordering::Release);
-        }
     }
 }
 
@@ -2017,13 +2009,21 @@ pub struct MetalSliceMutGuard<'a, T: Pod> {
 
 impl<T: Pod> Drop for MetalSliceGuard<'_, T> {
     fn drop(&mut self) {
-        self.buffer.host_guards.fetch_sub(1, Ordering::Release);
+        if !self.slice.is_empty() {
+            // SAFETY: Only a successful reservation creates a nonempty guard.
+            // Its last reborrow ended before Drop, and the buffer is !Sync.
+            unsafe { self.buffer.release_read() };
+        }
     }
 }
 
 impl<T: Pod> Drop for MetalSliceMutGuard<'_, T> {
     fn drop(&mut self) {
-        self.buffer.host_guards.store(0, Ordering::Release);
+        if !self.slice.is_empty() {
+            // SAFETY: Only a successful reservation creates a nonempty guard.
+            // Its unique reborrow ended before Drop, and the buffer is !Sync.
+            unsafe { self.buffer.release_write() };
+        }
     }
 }
 
@@ -2036,11 +2036,6 @@ macro_rules! slice_view {
 
         impl<T: Pod> AsRef<[T]> for $guard<'_, T> {
             fn as_ref(&self) -> &[T] { self }
-        }
-
-        impl<T: Pod, I: core::slice::SliceIndex<[T]>> core::ops::Index<I> for $guard<'_, T> {
-            type Output = I::Output;
-            fn index(&self, i: I) -> &I::Output { &self.slice[i] }
         }
 
         impl<T: Pod + PartialEq> PartialEq<[T]> for $guard<'_, T> {
@@ -2078,15 +2073,12 @@ impl<T: Pod> AsMut<[T]> for MetalSliceMutGuard<'_, T> {
     fn as_mut(&mut self) -> &mut [T] { self }
 }
 
-impl<T: Pod, I: core::slice::SliceIndex<[T]>> core::ops::IndexMut<I> for MetalSliceMutGuard<'_, T> {
-    fn index_mut(&mut self, i: I) -> &mut I::Output { &mut self.slice[i] }
-}
-
 impl<T: Pod> MetalBuf<T> {
     pub fn try_borrow_slice(&self) -> Result<MetalSliceGuard<'_, T>, SiliconError> {
         self.inner.try_borrow_slice()
     }
 
+    /// Returns an empty, unreserved view if the mapping is unavailable.
     pub fn borrow_slice(&self) -> MetalSliceGuard<'_, T> {
         self.inner.borrow_slice()
     }
@@ -2095,6 +2087,7 @@ impl<T: Pod> MetalBuf<T> {
         self.inner.try_borrow_mut_slice()
     }
 
+    /// Returns an empty, unreserved view if the mapping is unavailable.
     pub fn borrow_mut_slice(&self) -> MetalSliceMutGuard<'_, T> {
         self.inner.borrow_mut_slice()
     }
@@ -2111,16 +2104,26 @@ impl<T: Pod> MetalBuf<T> {
         self.inner.has_active_host_borrow()
     }
 
-    /// Views the typed shared buffer contents as an immutable slice of `T`.
-    #[inline]
-    pub fn as_slice(&self) -> &[T] {
-        &self.inner.as_slice::<T>()[..self.len]
+    /// Returns the complete typed mapping or the reason access was refused.
+    pub fn try_as_slice(&self) -> Result<&[T], SiliconError> {
+        self.inner.try_as_slice()
     }
 
-    /// Views the typed shared buffer contents as a mutable slice of `T`.
+    /// Returns the complete exclusive mapping or the reason access was refused.
+    pub fn try_as_mut_slice(&mut self) -> Result<&mut [T], SiliconError> {
+        self.inner.try_as_mut_slice()
+    }
+
+    /// Returns the complete typed mapping, or an empty slice when unavailable.
+    #[inline]
+    pub fn as_slice(&self) -> &[T] {
+        self.inner.as_slice()
+    }
+
+    /// Returns the complete exclusive mapping, or an empty slice when unavailable.
     #[inline]
     pub fn as_mut_slice(&mut self) -> &mut [T] {
-        &mut self.inner.as_mut_slice::<T>()[..self.len]
+        self.inner.as_mut_slice()
     }
 
     /// Number of `T` elements stored in this GPU buffer.

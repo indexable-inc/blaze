@@ -3,13 +3,17 @@
 //! Uses round-to-nearest-even semantics and handles signed zero, subnormals, normals,
 //! infinities, NaNs (quieted with payload preserved), and overflow to infinity.
 
+use bstd::int::Int;
+
+use crate::error::{ErrorMsg, SiliconError};
+
 /// Converts an IEEE-754 `f32` to IEEE-754 binary16 (`u16` bit pattern) using
 /// round-to-nearest-even.
 #[inline]
 pub fn f32_to_f16(v: f32) -> u16 {
     let bits = v.to_bits();
-    let sign = ((bits >> 16) & 0x8000) as u16;
-    let exp = ((bits >> 23) & 0xFF) as i32;
+    let sign = if v.is_sign_negative() { 0x8000u16 } else { 0 };
+    let exp = (bits >> 23) & 0xFF;
     let frac = bits & 0x007F_FFFF;
 
     // Infinity or NaN.
@@ -18,33 +22,32 @@ pub fn f32_to_f16(v: f32) -> u16 {
             return sign | 0x7C00;
         }
         // Quiet NaN, preserving upper payload bits and guaranteeing non-zero payload.
-        return sign | 0x7E00 | ((frac >> 13) as u16);
+        return sign | 0x7E00 | (frac >> 13).saturate::<u16>();
     }
 
-    let unbiased = exp - 127;
-
+    // Compare biased exponents directly so no signed conversions are needed.
     // Overflow past max finite binary16 (65504.0, unbiased exp 15).
-    if unbiased > 15 {
+    if exp > 127 + 15 {
         return sign | 0x7C00;
     }
 
     // Normal binary16 range: unbiased exponent in -14..=15.
-    if unbiased >= -14 {
-        let h_exp = (unbiased + 15) as u32;
+    if exp >= 127 - 14 {
+        let h_exp = exp - (127 - 15);
         let h_mant = frac >> 13;
         let rem = frac & 0x1FFF;
         let mut combined = (h_exp << 10) | h_mant;
         if rem > 0x1000 || (rem == 0x1000 && (h_mant & 1) != 0) {
             combined += 1;
         }
-        return sign | (combined as u16);
+        return sign | combined.saturate::<u16>();
     }
 
     // Subnormal binary16 range: unbiased exponent in -25..=-15.
     // Note: values with unbiased == -25 and frac > 0 round up to smallest subnormal (0x0001).
-    if unbiased >= -25 {
+    if exp >= 127 - 25 {
         let sig = 0x0080_0000 | frac;
-        let shift = (-1 - unbiased) as u32; // 14..=24
+        let shift = 126 - exp; // 14..=24
         let mut h_mant = sig >> shift;
         let half = 1u32 << (shift - 1);
         let mask = (1u32 << shift) - 1;
@@ -52,7 +55,7 @@ pub fn f32_to_f16(v: f32) -> u16 {
         if rem > half || (rem == half && (h_mant & 1) != 0) {
             h_mant += 1;
         }
-        return sign | (h_mant as u16);
+        return sign | h_mant.saturate::<u16>();
     }
 
     // Underflow to signed zero.
@@ -90,34 +93,30 @@ pub fn f16_to_f32(bits: u16) -> f32 {
 
 /// Converts every element of `src` into IEEE-754 binary16 in `dst`.
 ///
-/// # Panics
-/// Panics if `src.len() != dst.len()`.
-pub fn f32_slice_to_f16(src: &[f32], dst: &mut [u16]) {
-    assert_eq!(
-        src.len(),
-        dst.len(),
-        "f32_slice_to_f16 length mismatch: src={} dst={}",
-        src.len(),
-        dst.len()
-    );
+/// Returns an error without writing if the lengths differ.
+pub fn f32_slice_to_f16(src: &[f32], dst: &mut [u16]) -> Result<(), SiliconError> {
+    if src.len() != dst.len() {
+        return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
+            "f32_slice_to_f16 length mismatch",
+        )));
+    }
     for (d, &s) in dst.iter_mut().zip(src.iter()) {
         *d = f32_to_f16(s);
     }
+    Ok(())
 }
 
 /// Converts every IEEE-754 binary16 element of `src` into `f32` in `dst`.
 ///
-/// # Panics
-/// Panics if `src.len() != dst.len()`.
-pub fn f16_slice_to_f32(src: &[u16], dst: &mut [f32]) {
-    assert_eq!(
-        src.len(),
-        dst.len(),
-        "f16_slice_to_f32 length mismatch: src={} dst={}",
-        src.len(),
-        dst.len()
-    );
+/// Returns an error without writing if the lengths differ.
+pub fn f16_slice_to_f32(src: &[u16], dst: &mut [f32]) -> Result<(), SiliconError> {
+    if src.len() != dst.len() {
+        return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
+            "f16_slice_to_f32 length mismatch",
+        )));
+    }
     for (d, &s) in dst.iter_mut().zip(src.iter()) {
         *d = f16_to_f32(s);
     }
+    Ok(())
 }

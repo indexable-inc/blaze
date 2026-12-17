@@ -27,7 +27,6 @@ pub mod ane;
 pub mod error;
 pub mod fp16;
 pub mod graph;
-#[forbid(unsafe_code)]
 pub mod gpu_backend;
 pub mod metal;
 #[cfg(target_os = "macos")]

@@ -10,8 +10,8 @@ use crate::metal::{MetalBuffer, MetalDevice};
 use crate::metal::SyncLeases;
 #[cfg(target_os = "macos")]
 use crate::objc::{
-    AutoreleasePool, Encoder, Id, array_add_object, cls, error_description, msg0, msg1, msg2, msg3, msg4,
-    ns_array_of_one, ns_mutable_array, release, sel,
+    AutoreleasePool, Bool, Encoder, Id, NO, OwnedId, YES, array_add_object, cls, error_description,
+    msg0, msg1, msg2, msg3, msg4, ns_array_of_one, ns_mutable_array, release, retain, sel,
 };
 
 /// `MTLAttributeFormatFloat3` (`30`) from `<Metal/MTLStageInputOutputDescriptor.h>`.
@@ -95,10 +95,9 @@ fn valid_indices(bytes: &[u8], count: usize, stride: usize, limit: usize) -> boo
     if stride < 4 || count == 0 || count > bytes.len() / stride {
         return false;
     }
-    bytes[..count * stride].chunks_exact(stride).all(|record| {
-        let i = stride - 4;
-        let index = u32::from_ne_bytes([record[i], record[i + 1], record[i + 2], record[i + 3]]);
-        (index as usize) < limit
+    bytes.chunks_exact(stride).take(count).all(|record| {
+        let Some(word) = record.last_chunk::<4>() else { return false };
+        usize::try_from(u32::from_ne_bytes(*word)).is_ok_and(|index| index < limit)
     })
 }
 
@@ -115,9 +114,7 @@ fn validate_triangles(
         )));
     }
     let vertex_count = 1 + (vertex_bytes - 12) / vertex_stride;
-    if triangle_count > indices.len() / 12
-        || !valid_indices(indices, triangle_count * 3, 4, vertex_count)
-    {
+    if !triangle_count.checked_mul(3).is_some_and(|n| valid_indices(indices, n, 4, vertex_count)) {
         return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
             "BLAS requires nonempty, complete triangles with in-bounds vertex indices",
         )));
@@ -148,6 +145,10 @@ impl MtlInstanceDescriptor {
 pub struct MetalAccelStruct {
     #[cfg(target_os = "macos")]
     raw: Id,
+    // A TLAS references its child structures indirectly. Keep them alive
+    // independently of the caller's handles, in descriptor index order.
+    #[cfg(target_os = "macos")]
+    blases: Option<OwnedId>,
     size_bytes: usize,
     scratch_bytes: usize,
 }
@@ -160,9 +161,9 @@ pub(crate) struct ValidatedInstances<'a> {
     instance_count: usize,
 }
 
-// SAFETY: The handle owns a retained Metal acceleration structure. Moving the handle transfers
-// that ownership, and Metal permits releasing the object on the receiving thread.
 #[cfg(target_os = "macos")]
+// SAFETY: Moving transfers the retained structure and its private, never-mutated
+// array of retained Metal children. Both can be released on the receiving thread.
 unsafe impl Send for MetalAccelStruct {}
 
 impl MetalAccelStruct {
@@ -194,6 +195,28 @@ impl MetalAccelStruct {
     pub(crate) fn raw_accel(&self) -> Id {
         self.raw
     }
+
+    /// Verify that useResource will declare every indirect reference of this TLAS.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn validate_blases(&self, blases: &[&MetalAccelStruct]) -> Result<&OwnedId, SiliconError> {
+        let Some(array) = &self.blases else {
+            return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
+                "expected a TLAS, got a BLAS",
+            )));
+        };
+        // SAFETY: The TLAS owns this private NSArray. Its count is an NSUInteger.
+        let count: usize = unsafe { msg0(array.0, sel(c"count")) };
+        if count != blases.len() || !blases.iter().enumerate().all(|(index, blas)| {
+            // SAFETY: The count matched and the array is never mutated after construction.
+            let child: Id = unsafe { msg1(array.0, sel(c"objectAtIndex:"), index) };
+            child == blas.raw
+        }) {
+            return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
+                "TLAS requires its original BLAS handles in descriptor order",
+            )));
+        }
+        Ok(array)
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -210,8 +233,8 @@ impl MetalDevice {
     pub fn supports_raytracing(&self) -> bool {
         let _pool = AutoreleasePool::new();
         // SAFETY: `self.raw_device()` is a live `id<MTLDevice>`; `-supportsRaytracing` returns `BOOL`.
-        let supported: u8 = unsafe { msg0(self.raw_device(), sel(c"supportsRaytracing")) };
-        supported != 0
+        let supported: Bool = unsafe { msg0(self.raw_device(), sel(c"supportsRaytracing")) };
+        supported != NO
     }
 
     /// Refuses on non-macOS hosts.
@@ -242,7 +265,9 @@ impl MetalDevice {
             core::ptr::null_mut(),
             12,
             core::ptr::null_mut(),
-            primitive_count as usize,
+            usize::try_from(primitive_count).map_err(|_| {
+                SiliconError::InvalidArgument(ErrorMsg::from_str_trunc("BLAS primitive count overflow"))
+            })?,
         )?;
         self.blas_sizes(desc)
     }
@@ -343,7 +368,7 @@ impl MetalDevice {
 
         let (uncompacted_size, scratch_len) = self.blas_sizes(desc)?;
         // The three-argument compacted-size query has only a 32-bit output.
-        if uncompacted_size > u32::MAX as usize {
+        if u32::try_from(uncompacted_size).is_err() {
             return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
                 "BLAS exceeds the 32-bit compacted-size query range",
             )));
@@ -360,6 +385,7 @@ impl MetalDevice {
         }
         let uncompacted = MetalAccelStruct {
             raw: uncompacted_raw,
+            blases: None,
             size_bytes: uncompacted_size,
             scratch_bytes: scratch_len,
         };
@@ -425,10 +451,18 @@ impl MetalDevice {
             return Err(SiliconError::MetalExecutionFailed(msg));
         }
 
-        let compacted_size = size_buf.try_borrow_slice::<u32>()?[0] as usize;
-        if compacted_size == 0 {
+        let sizes = size_buf.try_borrow_slice::<u32>()?;
+        let Some(&word) = sizes.first() else {
             return Err(SiliconError::MetalExecutionFailed(ErrorMsg::from_str_trunc(
-                "writeCompactedAccelerationStructureSize wrote 0 bytes",
+                "missing compacted BLAS size word",
+            )));
+        };
+        let compacted_size = usize::try_from(word).map_err(|_| {
+            SiliconError::MetalExecutionFailed(ErrorMsg::from_str_trunc("compacted BLAS size overflow"))
+        })?;
+        if compacted_size == 0 || compacted_size > uncompacted_size {
+            return Err(SiliconError::MetalExecutionFailed(ErrorMsg::from_str_trunc(
+                "Metal returned an invalid compacted BLAS size",
             )));
         }
 
@@ -444,6 +478,7 @@ impl MetalDevice {
         }
         let compacted = MetalAccelStruct {
             raw: compacted_raw,
+            blases: None,
             size_bytes: compacted_size,
             scratch_bytes: scratch_len,
         };
@@ -547,7 +582,7 @@ impl MetalDevice {
         // SAFETY: The triangle descriptor takes the triangle count as an NSUInteger.
         unsafe { msg1::<usize, ()>(geom, sel(c"setTriangleCount:"), triangle_count) };
         // SAFETY: The triangle descriptor's opaque setter takes an Objective-C BOOL.
-        unsafe { msg1::<u8, ()>(geom, sel(c"setOpaque:"), 1) };
+        unsafe { msg1::<Bool, ()>(geom, sel(c"setOpaque:"), YES) };
 
         // SAFETY: `+descriptor` returns an autoreleased `MTLPrimitiveAccelerationStructureDescriptor*`.
         let desc: Id = unsafe { msg0(prim_cls, sel(c"descriptor")) };
@@ -571,6 +606,7 @@ impl MetalDevice {
     /// Allocates and builds a hardware top-level acceleration structure (TLAS) over `blases` and
     /// `instance_buf` (`instance_count` tightly packed [`MtlInstanceDescriptor`] records), plus
     /// returns the reusable GPU scratch buffer for zero-allocation per-frame TLAS rebuilds.
+    /// Rebuilds and dispatches must supply the same BLAS handles in the same order.
     #[cfg(target_os = "macos")]
     pub fn build_instance_tlas(
         &self,
@@ -587,7 +623,25 @@ impl MetalDevice {
         let instances = self.validate_tlas_instances(blases, instance_buf, instance_count)?;
         let mut leases = SyncLeases::new();
         leases.bind(instance_buf)?;
-        let desc = self.make_tlas_descriptor(instances)?;
+        let array = ns_mutable_array();
+        if array.is_null() {
+            return Err(SiliconError::MetalExecutionFailed(ErrorMsg::from_str_trunc(
+                "failed to allocate NSMutableArray for TLAS BLAS list",
+            )));
+        }
+        for blas in blases {
+            if blas.blases.is_some() {
+                return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
+                    "TLAS instance children must be bottom-level acceleration structures",
+                )));
+            }
+            // SAFETY: The private mutable array retains each live BLAS on insertion.
+            unsafe { array_add_object(array, blas.raw) };
+        }
+        // SAFETY: The enclosing pool owns the live array. Transfer a separate
+        // +1 to the TLAS and release it on any intervening failure via OwnedId.
+        let children = OwnedId(unsafe { retain(array) });
+        let desc = self.make_tlas_descriptor(instances, &children)?;
 
         // SAFETY: `-accelerationStructureSizesWithDescriptor:` returns `MTLAccelerationStructureSizes`.
         let sizes: MtlAccelSizes = unsafe {
@@ -616,6 +670,7 @@ impl MetalDevice {
         let scratch_len = sizes.build_scratch_buffer_size.max(64);
         let tlas = MetalAccelStruct {
             raw,
+            blases: Some(children),
             size_bytes: sizes.acceleration_structure_size,
             scratch_bytes: scratch_len,
         };
@@ -645,6 +700,8 @@ impl MetalDevice {
     /// The caller must hold GPU leases on the validated instance and scratch buffers through
     /// command completion, or discard the command without committing it.
     #[cfg(target_os = "macos")]
+    // SAFETY: Both callers lease inputs and scratch before encoding and retain
+    // the leases through completion or discard the uncommitted command.
     pub(crate) unsafe fn encode_tlas_rebuild_on_cmd_buf(
         &self,
         cmd_buf: Id,
@@ -659,14 +716,13 @@ impl MetalDevice {
         }
         instances.instance_buf.check_gpu_bind()?;
         scratch.check_gpu_bind()?;
-        if core::ptr::eq(instances.instance_buf, scratch)
-            || instances.blases.iter().any(|blas| core::ptr::eq(*blas, tlas))
-        {
+        let children = tlas.validate_blases(instances.blases)?;
+        if core::ptr::eq(instances.instance_buf, scratch) {
             return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
-                "TLAS rebuild cannot use its destination or scratch storage as input",
+                "TLAS rebuild cannot use scratch storage as instance input",
             )));
         }
-        let desc = self.make_tlas_descriptor(instances)?;
+        let desc = self.make_tlas_descriptor(instances, children)?;
         // The rebuild may describe more instances than the original allocation.
         // SAFETY: `desc` is the live Metal instance descriptor for this build.
         let sizes: MtlAccelSizes = unsafe {
@@ -720,8 +776,12 @@ impl MetalDevice {
     }
 
     #[cfg(target_os = "macos")]
-    fn make_tlas_descriptor(&self, instances: ValidatedInstances<'_>) -> Result<Id, SiliconError> {
-        let ValidatedInstances { blases, instance_buf, instance_count } = instances;
+    fn make_tlas_descriptor(
+        &self,
+        instances: ValidatedInstances<'_>,
+        children: &OwnedId,
+    ) -> Result<Id, SiliconError> {
+        let ValidatedInstances { instance_buf, instance_count, .. } = instances;
         let inst_cls = cls(c"MTLInstanceAccelerationStructureDescriptor");
         if inst_cls.is_null() {
             return Err(SiliconError::MetalUnavailable(ErrorMsg::from_str_trunc(
@@ -735,18 +795,8 @@ impl MetalDevice {
                 "MTLInstanceAccelerationStructureDescriptor::descriptor returned nil",
             )));
         }
-        let arr = ns_mutable_array();
-        if arr.is_null() {
-            return Err(SiliconError::MetalExecutionFailed(ErrorMsg::from_str_trunc(
-                "failed to allocate NSMutableArray for TLAS BLAS list",
-            )));
-        }
-        for blas in blases {
-            // SAFETY: `arr` is a valid `NSMutableArray` and `blas.raw` is a live `MTLAccelerationStructure`.
-            unsafe { array_add_object(arr, blas.raw) };
-        }
-        // SAFETY: `arr` is a live array of the Metal acceleration structures for `desc`.
-        unsafe { msg1::<Id, ()>(desc, sel(c"setInstancedAccelerationStructures:"), arr) };
+        // SAFETY: Both callers pass the retained array matching the validated instance indices.
+        unsafe { msg1::<Id, ()>(desc, sel(c"setInstancedAccelerationStructures:"), children.0) };
         // SAFETY: `instance_buf` is the live Metal buffer containing the instance descriptors.
         unsafe { msg1::<Id, ()>(desc, sel(c"setInstanceDescriptorBuffer:"), instance_buf.raw_buffer()) };
         // SAFETY: The instance descriptor starts at byte zero in `instance_buf`.
@@ -790,6 +840,7 @@ impl MetalDevice {
         }
         let accel = MetalAccelStruct {
             raw,
+            blases: None,
             size_bytes,
             scratch_bytes,
         };
