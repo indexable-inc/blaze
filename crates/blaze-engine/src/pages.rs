@@ -461,7 +461,8 @@ impl<'a> Kept<'a> {
 
 /// Why stored pages are not an answer of this form. Each names the page (its index;
 /// [`ROOT_PAGE`] for the root) and what in it (rule 19); nothing past a refusal is read (rule 3).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+/// Parallel encoders use variant order, then field order, to select one reproducible refusal.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum PagesError {
     /// The store has no record of the key the root names.
     Missing { page: u32, key: Key },
@@ -1873,12 +1874,16 @@ fn verify_page_jobs(
             WholeJobKind::TaskChunk { chunk_idx, .. } => chunks[*chunk_idx] = true,
         }
     }
+    let mut failure: Option<PagesError> = None;
     for result in built.iter() {
         if jobs.first().map(|job| job.batch) != Some(result.batch) {
             return Err(incomplete);
         }
         let pending = match &result.kind {
-            WholeBuiltKind::Page(Err(error)) => return Err(*error),
+            WholeBuiltKind::Page(Err(error)) => {
+                failure = Some(failure.map_or(*error, |prior| prior.min(*error)));
+                continue;
+            }
             WholeBuiltKind::Page(Ok(p)) => pages.get_mut(usize::try_from(p.index).map_err(|_| incomplete)?),
             WholeBuiltKind::TaskChunk { chunk_idx, .. } => chunks.get_mut(*chunk_idx),
         };
@@ -1886,7 +1891,10 @@ fn verify_page_jobs(
             return Err(incomplete);
         }
     }
-    Ok(())
+    match failure {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
 }
 
 fn run_parts_serial<'k, 'm, 'a>(jobs: &[PartitionJob<'k, 'm>], alloc: SharedAlloc<'a>) -> SVec<'a, PartitionBuilt<'k, 'm, 'a>> {
@@ -3441,6 +3449,23 @@ mod codex_regression_tests {
                 },
             );
             assert!(matches!(result, Err(PagesError::Total { page: ROOT_PAGE, field: "completed page jobs" })));
+        }
+        for reverse in [false, true] {
+            let result = try_encode_par(
+                &kept, None, |_| None, alloc,
+                |jobs| run_parts_serial(jobs, alloc),
+                |jobs| {
+                    let mut built = run_whole_serial(jobs, alloc);
+                    for (page, one) in (0u32..).zip(built.iter_mut()) {
+                        one.kind = WholeBuiltKind::Page(Err(PagesError::Magic { page }));
+                    }
+                    if reverse {
+                        built.reverse();
+                    }
+                    built
+                },
+            );
+            assert!(matches!(result, Err(PagesError::Magic { page: 0 })));
         }
     }
 

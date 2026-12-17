@@ -51,6 +51,18 @@
         "crates/blaze-drive/src/fetch_task.rs",
         "crates/blaze-drive/src/table.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H273",
+      "severity": "P2",
+      "summary": "Resolve repeated wait names and equal fetch keys deterministically",
+      "mechanism": "Sort failures by name and optional wait target. Resolve incoming chains through a direct failure first, otherwise through the least target, retaining each reported wait for grouping. Select the first plan index for equal fetch keys. Add regression cases for reversed failure lists and duplicate keys.",
+      "files": [
+        "crates/blaze-drive/src/fetch_task.rs",
+        "crates/blaze-drive/src/not_run.rs",
+        "crates/blaze-drive/src/not_run_tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -60,6 +72,7 @@
     "notes": "H13 (#3879) and H45 (#3902) fixes landed, Wave-3 clean sign-off recorded (#3943), and H204 hardened verification bypass gating, unit-graph session/lock validation, cycle reporting, saturating profile counters, view holder bounds, and exhaustive Stage-0-clean matches."
   },
   "conclusions": [
+    "H273 static audit found no unordered hash or worker collection feeding dependency records, key digests or persisted output. Ordered slice inputs retain caller order. No listed Stage-0 methods were present. No compilation or tests ran.",
     "Condition::and is order-independent (#3879).",
     "Transient fetch failures are not cached in fetch_task.rs (#3902); Wave-3 clean sign-off recorded (#3943).",
     "H204 gated Plant::SkipContentCompare to test builds, hardened unit_graph_task/not_run/profile/view invariants, and verified zero Stage-0 traps or finite-enum wildcards.",

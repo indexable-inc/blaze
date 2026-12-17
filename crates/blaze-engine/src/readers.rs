@@ -104,7 +104,7 @@ pub(crate) fn name_order(name: Name) -> (u8, [u8; 32]) {
 
 /// Infallible constructors order their columns without requesting radix scratch.
 pub(crate) fn canonicalize_in_place<T: Ord>(values: &mut [T]) {
-    if !values.is_sorted() {
+    if values.windows(2).any(|pair| pair[0] > pair[1]) {
         values.sort_unstable();
     }
 }
@@ -117,7 +117,7 @@ pub(crate) fn canonicalize<T: Ord, K: blaze_sort::RadixKey>(
 ) -> Result<(), ReaderIndexOverflow> {
     if values.len() < 1024 {
         canonicalize_in_place(values);
-    } else if !values.is_sorted() {
+    } else if values.windows(2).any(|pair| pair[0] > pair[1]) {
         blaze_sort::sort_by_key_in(alloc, values, key).map_err(ReaderIndexOverflow::SortScratch)?;
     }
     Ok(())

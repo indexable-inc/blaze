@@ -500,7 +500,7 @@ impl<'a> CodePool<'a> {
     }
 
     fn edges(&mut self, id: RowId, direct: &[CodeKey], out: &mut SVec<'_, Action>) -> Result<(), Error> {
-        if !direct.is_sorted() {
+        if direct.windows(2).any(|pair| pair[0] > pair[1]) {
             return Err(Error::UnsortedDirect(self.rows[id].key));
         }
         let row = &mut self.rows[id];
