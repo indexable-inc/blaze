@@ -5,6 +5,7 @@ use blaze_blake3::Hasher;
 use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};
 use parser::SyntaxKind as K;
 
+use crate::file_items::INITIAL_ROWS;
 use crate::scratch::{Guarded, guard};
 use crate::{Edition, ItemIdx, ItemKind, ItemSpan, NONE, RangeU32, ZirFile, ZirTag, ZirView,
     inst_flags};
@@ -188,8 +189,8 @@ fn item_exports_body_with_cache(
             // return types (`fn f() -> impl T`), whose hidden concrete type is inferred from the body.
             if flags & (inst_flags::CONST | inst_flags::ASYNC) != 0
                 || signature_nodes(view, item).any(|inst| {
-                    ([K::TYPE_PARAM as u16, K::CONST_PARAM as u16, K::IMPL_TRAIT_TYPE as u16, K::GEN_KW as u16]
-                        .contains(&(view.data.get(inst).map_or(0, |&data| (data & 0xffff) as u16))))
+                    [K::TYPE_PARAM as u64, K::CONST_PARAM as u64, K::IMPL_TRAIT_TYPE as u64, K::GEN_KW as u64]
+                        .contains(&view.data.get(inst).map_or(0, |&data| data & 0xffff))
                         || ((view.tags.get(inst).is_some_and(|&tag| tag == ZirTag::Attr as u8
                             || tag == ZirTag::CfgGate as u8)) && is_inline_attr(view, inst))
                 })
@@ -223,7 +224,8 @@ fn item_exports_body_with_cache(
 
 fn declares_generics(view: ZirView<'_>, owner: usize) -> bool {
     signature_nodes(view, owner).any(|inst| {
-        [K::TYPE_PARAM as u16, K::CONST_PARAM as u16].contains(&(view.data.get(inst).map_or(0, |&data| (data & 0xffff) as u16)))
+        [K::TYPE_PARAM as u64, K::CONST_PARAM as u64]
+            .contains(&view.data.get(inst).map_or(0, |&data| data & 0xffff))
     })
 }
 
@@ -400,7 +402,8 @@ fn context_digests<'a>(view: ZirView<'_>) -> Guarded<'a, Vec<[u8; 32]>> using al
         return crate::scratch::vector(alloc);
     }
     let roots = blaze_surface::Edition::ALL;
-    let mut digests = guard(Vec::<[u8; 32]>::with_capacity(roots.len() + view.hygiene.len()), alloc);
+    let capacity = roots.len().saturating_add(view.hygiene.len()).min(INITIAL_ROWS);
+    let mut digests = guard(Vec::<[u8; 32]>::with_capacity(capacity), alloc);
     let key = blaze_blake3::context_key("blaze ZIR expansion context 1");
     for edition in roots {
         let mut hash = Hasher::new_from_context_key(&key);
@@ -436,7 +439,7 @@ struct HashKeys<'a> {
 
 impl<'a> HashKeys<'a> {
     fn new(view: ZirView<'_>) -> Self using alloc: Alloc<'a> {
-        let mut owner_generic = guard(Vec::<u8>::with_capacity(view.item_kind.len()), alloc);
+        let mut owner_generic = guard(Vec::<u8>::with_capacity(view.item_kind.len().min(INITIAL_ROWS)), alloc);
         for item in 0..view.item_kind.len() {
             let generic = matches!(kind(view, item), ItemKind::Impl | ItemKind::Trait)
                 && declares_generics(view, item);
@@ -485,7 +488,7 @@ fn hash_item<P: FingerprintPolicy>(
         hash_normalized_tokens([&mut sig_hash], view, signature, preserve_adjacency, contexts);
     }
     let includes_body = exports_body && !P::OMIT_EXPORTED_BODY_FROM_SIG;
-    sig_hash.update(&[includes_body as u8]);
+    sig_hash.update(&[u8::from(includes_body)]);
     if includes_body {
         hash_normalized_tokens([&mut sig_hash, &mut body_hash], view, body, preserve_adjacency, contexts);
     } else {
@@ -510,7 +513,10 @@ pub fn compute_file_fingerprints_with<P: FingerprintPolicy>(file: &mut ZirFile) 
     // Keep the previous columns intact until all fallible growth has finished.
     file.item_sig_hash.reserve(item_count.saturating_sub(file.item_sig_hash.len()));
     file.item_body_hash.reserve(item_count.saturating_sub(file.item_body_hash.len()));
-    let mut order = guard(Vec::<usize>::with_capacity(item_count), alloc);
+    let mut order = guard(Vec::<usize>::with_capacity(item_count.min(INITIAL_ROWS)), alloc);
+    for item in 0..item_count {
+        order.push(item);
+    }
     file.order_rendered_holes();
     let keys = HashKeys::new(file.view());
     file.item_sig_hash.clear();
@@ -521,7 +527,6 @@ pub fn compute_file_fingerprints_with<P: FingerprintPolicy>(file: &mut ZirFile) 
         file.item_body_hash.push(body.0);
     }
     drop(keys);
-    order.extend_from_iter(0..item_count);
     order.sort_unstable_by(|&a, &b| sibling_key(file, a).cmp(&sibling_key(file, b)).then(a.cmp(&b)));
     let mut previous = None;
     let mut count = 0u32;
@@ -852,7 +857,7 @@ pub fn verify_early_cutoff_with<P: FingerprintPolicy>(
     let mut after = cutoff_rows::<P>(new);
     let mut stats = EarlyCutoffStats::default();
     let mut decisions = LinearGuard::new(
-        Vec::<ItemDecision>::with_capacity(before.len().max(after.len())),
+        Vec::<ItemDecision>::with_capacity(before.len().max(after.len()).min(INITIAL_ROWS)),
         move |rows: Vec<ItemDecision>| rows.drop_with(alloc),
     );
     join_cutoff(&mut before, &mut after, |mut decision| {
@@ -883,7 +888,7 @@ fn cutoff_rows<'a, P: FingerprintPolicy>(view: ZirView<'_>) -> Guarded<'a, Vec<C
     } else {
         None
     };
-    let mut rows = guard(Vec::<CutoffRow>::with_capacity(view.item_kind.len()), alloc);
+    let mut rows = guard(Vec::<CutoffRow>::with_capacity(view.item_kind.len().min(INITIAL_ROWS)), alloc);
     for item in 0..view.item_kind.len() {
         let (sig, body) = match &keys {
             Some(keys) => {

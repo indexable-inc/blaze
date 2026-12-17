@@ -91,7 +91,7 @@ pub(crate) fn parse_entry_in<C: Compress, F: Feed>(
     let mut file = LinearGuard::new(ZirFile::empty(edition, ext), move |f: ZirFile| f.drop_with(alloc));
     file.verification = verification;
     file.source_len = source_len;
-    file.strings.extend_from_slice(text.as_bytes());
+    file.strings.try_extend_from_slice(text.as_bytes()).map_err(|_| ParseError::TooLarge)?;
     // The string pool begins with the original source. Every token range points into it:
     // macros retain exact source spelling while normalized hashes read lexemes only.
     append_lexed_tokens(&mut file, &lexed);
@@ -158,7 +158,7 @@ pub(crate) fn lower_tokens_in<C: Compress, F: Feed>(
     file.verification = verification;
     let source = file.strings.get(..file.source_len as usize).ok_or(INVALID_ROW)?;
     let line_starts = &mut file.line_starts;
-    line_starts.reserve((source.len() / 32).max(16));
+    line_starts.try_reserve((source.len() / 32).max(16)).map_err(|_| ParseError::TooLarge)?;
     line_starts.push(0);
     let mut lines: Result<(), ParseError> = Ok(());
     for_each_newline(source, |newline| {
@@ -252,7 +252,7 @@ pub(crate) fn lower_tokens_in<C: Compress, F: Feed>(
                         let node = topology.open().map_err(|_| ParseError::TooLarge)?;
                         if node == 0 {
                             let count = surface.as_ref().map_or_else(|| (token_count / 32).max(8), |s| s.len());
-                            reserve_items(file, count);
+                            reserve_items(file, count)?;
                         }
                         current_item = add_item(file, item_kind, current_item, at)?;
                         if node != current_item {
@@ -442,7 +442,7 @@ pub(crate) fn lower_tokens_in<C: Compress, F: Feed>(
         let id = blaze_ids::ContentId::of(crate::FILE_ITEMS_DOMAIN, text.as_bytes());
         let encoded = surface.to_file_items(text, id, alloc).map_err(ParseError::Surface)?;
         file.surface_digest = surface.surface().0;
-        file.surface_names.reserve(surface.len());
+        file.surface_names.try_reserve(surface.len()).map_err(|_| ParseError::TooLarge)?;
         for index in 0..offset(surface.len())? {
             file.surface_names.push(surface.names_digest(blaze_surface::ItemIndex(index)).0);
         }
@@ -487,19 +487,20 @@ fn push_inst(file: &mut ZirFile, spans: &mut Guarded<'_, Vec<ItemSpan>>, tag: Zi
     Ok(inst)
 }
 
-fn reserve_items(file: &mut ZirFile, count: usize) using alloc: Alloc<'_> {
-    file.item_kind.reserve(count);
-    file.item_flags.reserve(count);
-    file.item_parent.reserve(count);
-    file.item_metadata.reserve(count);
-    file.item_name.reserve(count);
-    file.item_disambig.reserve(count);
-    file.item_sig_range.reserve(count);
-    file.item_body_range.reserve(count);
-    file.item_tokens.reserve(count);
-    file.item_sig_tokens.reserve(count);
-    file.item_file_starts.reserve(count);
-    file.extra.reserve(count.saturating_mul(2));
+fn reserve_items(file: &mut ZirFile, count: usize) -> Result<(), ParseError> using alloc: Alloc<'_> {
+    file.item_kind.try_reserve(count).map_err(|_| ParseError::TooLarge)?;
+    file.item_flags.try_reserve(count).map_err(|_| ParseError::TooLarge)?;
+    file.item_parent.try_reserve(count).map_err(|_| ParseError::TooLarge)?;
+    file.item_metadata.try_reserve(count).map_err(|_| ParseError::TooLarge)?;
+    file.item_name.try_reserve(count).map_err(|_| ParseError::TooLarge)?;
+    file.item_disambig.try_reserve(count).map_err(|_| ParseError::TooLarge)?;
+    file.item_sig_range.try_reserve(count).map_err(|_| ParseError::TooLarge)?;
+    file.item_body_range.try_reserve(count).map_err(|_| ParseError::TooLarge)?;
+    file.item_tokens.try_reserve(count).map_err(|_| ParseError::TooLarge)?;
+    file.item_sig_tokens.try_reserve(count).map_err(|_| ParseError::TooLarge)?;
+    file.item_file_starts.try_reserve(count).map_err(|_| ParseError::TooLarge)?;
+    let words = count.checked_mul(2).ok_or(ParseError::TooLarge)?;
+    file.extra.try_reserve(words).map_err(|_| ParseError::TooLarge)
 }
 
 #[blaze::max_complexity(O(1))]
@@ -672,29 +673,27 @@ fn finish_spans(file: &mut ZirFile, spans: &[ItemSpan]) -> Result<(), ParseError
 }
 
 pub(crate) fn item_kind(kind: K, parent: Option<K>) -> Option<ItemKind> {
-    static ITEM_KIND: [Option<ItemKind>; K::__LAST as usize + 1] = {
-        let mut table = [None; K::__LAST as usize + 1];
-        table[K::FN as usize] = Some(ItemKind::Fn);
-        table[K::STRUCT as usize] = Some(ItemKind::Struct);
-        table[K::ENUM as usize] = Some(ItemKind::Enum);
-        table[K::UNION as usize] = Some(ItemKind::Union);
-        table[K::TRAIT as usize] = Some(ItemKind::Trait);
-        table[K::IMPL as usize] = Some(ItemKind::Impl);
-        table[K::MODULE as usize] = Some(ItemKind::Mod);
-        table[K::USE as usize] = Some(ItemKind::Use);
-        table[K::CONST as usize] = Some(ItemKind::Const);
-        table[K::STATIC as usize] = Some(ItemKind::Static);
-        table[K::TYPE_ALIAS as usize] = Some(ItemKind::Type);
-        table[K::MACRO_DEF as usize] = Some(ItemKind::MacroDef);
-        table[K::MACRO_RULES as usize] = Some(ItemKind::MacroRules);
-        table[K::EXTERN_BLOCK as usize] = Some(ItemKind::ExternBlock);
-        table[K::EXTERN_CRATE as usize] = Some(ItemKind::ExternCrate);
-        table[K::MACHINE_DEF as usize] = Some(ItemKind::Machine);
-        table[K::VARIANT as usize] = Some(ItemKind::Variant);
-        table[K::RECORD_FIELD as usize] = Some(ItemKind::Field);
-        table[K::TUPLE_FIELD as usize] = Some(ItemKind::Field);
-        table
-    };
+    static ITEM_KIND: [Option<ItemKind>; crate::SYNTAX_KINDS] = crate::syntax_table(None, &[
+        (K::FN, Some(ItemKind::Fn)),
+        (K::STRUCT, Some(ItemKind::Struct)),
+        (K::ENUM, Some(ItemKind::Enum)),
+        (K::UNION, Some(ItemKind::Union)),
+        (K::TRAIT, Some(ItemKind::Trait)),
+        (K::IMPL, Some(ItemKind::Impl)),
+        (K::MODULE, Some(ItemKind::Mod)),
+        (K::USE, Some(ItemKind::Use)),
+        (K::CONST, Some(ItemKind::Const)),
+        (K::STATIC, Some(ItemKind::Static)),
+        (K::TYPE_ALIAS, Some(ItemKind::Type)),
+        (K::MACRO_DEF, Some(ItemKind::MacroDef)),
+        (K::MACRO_RULES, Some(ItemKind::MacroRules)),
+        (K::EXTERN_BLOCK, Some(ItemKind::ExternBlock)),
+        (K::EXTERN_CRATE, Some(ItemKind::ExternCrate)),
+        (K::MACHINE_DEF, Some(ItemKind::Machine)),
+        (K::VARIANT, Some(ItemKind::Variant)),
+        (K::RECORD_FIELD, Some(ItemKind::Field)),
+        (K::TUPLE_FIELD, Some(ItemKind::Field)),
+    ]);
     if kind == K::MACRO_CALL {
         return matches!(parent, Some(K::SOURCE_FILE | K::ITEM_LIST | K::ASSOC_ITEM_LIST
             | K::EXTERN_ITEM_LIST | K::MACRO_ITEMS)).then_some(ItemKind::MacroCall);
@@ -727,70 +726,68 @@ fn tag(kind: K, item: Option<ItemKind>) -> ZirTag {
             | ItemKind::Variant | ItemKind::Field => ZirTag::Item,
         };
     }
-    static TAG: [ZirTag; K::__LAST as usize + 1] = {
-        let mut table = [ZirTag::Syntax; K::__LAST as usize + 1];
-        table[K::MACRO_CALL as usize] = ZirTag::MacroCall;
-        table[K::ATTR as usize] = ZirTag::Attr;
-        table[K::BLOCK_EXPR as usize] = ZirTag::Block;
-        table[K::MATCH_ARM as usize] = ZirTag::MatchArm;
-        table[K::MATCH_GUARD as usize] = ZirTag::MatchGuard;
-        table[K::CLOSURE_EXPR as usize] = ZirTag::Closure;
-        table[K::USING_CLAUSE as usize] = ZirTag::UsingClause;
-        table[K::REFINED_TYPE as usize] = ZirTag::Refine;
-        table[K::PATTERN_TYPE as usize] = ZirTag::Refine;
-        table[K::IDENT_PAT as usize] = ZirTag::Bind;
-        table[K::LET_STMT as usize] = ZirTag::Bind;
-        table[K::LET_EXPR as usize] = ZirTag::Bind;
-        table[K::NAME as usize] = ZirTag::Name;
-        table[K::NAME_REF as usize] = ZirTag::Name;
-        table[K::LITERAL as usize] = ZirTag::Literal;
-        table[K::CALL_EXPR as usize] = ZirTag::Call;
-        table[K::METHOD_CALL_EXPR as usize] = ZirTag::MethodCall;
-        table[K::SELF_PARAM as usize] = ZirTag::Receiver;
-        table[K::BIN_EXPR as usize] = ZirTag::Binary;
-        table[K::PREFIX_EXPR as usize] = ZirTag::Unary;
-        table[K::RETURN_EXPR as usize] = ZirTag::Return;
-        table[K::IF_EXPR as usize] = ZirTag::If;
-        table[K::LOOP_EXPR as usize] = ZirTag::Loop;
-        table[K::WHILE_EXPR as usize] = ZirTag::Loop;
-        table[K::FOR_EXPR as usize] = ZirTag::Loop;
-        table[K::MATCH_EXPR as usize] = ZirTag::Match;
-        table[K::REF_EXPR as usize] = ZirTag::Borrow;
-        table[K::FIELD_EXPR as usize] = ZirTag::Field;
-        table[K::INDEX_EXPR as usize] = ZirTag::Index;
-        table[K::AWAIT_EXPR as usize] = ZirTag::Await;
-        table[K::ARRAY_EXPR as usize] = ZirTag::Array;
-        table[K::ARRAY_TYPE as usize] = ZirTag::Array;
-        table[K::SLICE_TYPE as usize] = ZirTag::Slice;
-        table[K::TUPLE_EXPR as usize] = ZirTag::Tuple;
-        table[K::TUPLE_TYPE as usize] = ZirTag::Tuple;
-        table[K::RECORD_EXPR as usize] = ZirTag::Record;
-        table[K::RECORD_EXPR_FIELD as usize] = ZirTag::RecordField;
-        table[K::RECORD_PAT_FIELD as usize] = ZirTag::PatternField;
-        table[K::RANGE_EXPR as usize] = ZirTag::Range;
-        table[K::TRY_EXPR as usize] = ZirTag::Try;
-        table[K::PTR_TYPE as usize] = ZirTag::PointerType;
-        table[K::CAST_EXPR as usize] = ZirTag::Cast;
-        table[K::WITH_EXPR as usize] = ZirTag::Capability;
-        table[K::USING_PARAM as usize] = ZirTag::Capability;
-        table[K::GENERIC_PARAM_LIST as usize] = ZirTag::Generic;
-        table[K::GENERIC_ARG_LIST as usize] = ZirTag::Generic;
-        table[K::WHERE_CLAUSE as usize] = ZirTag::Where;
-        table[K::TUPLE_PAT as usize] = ZirTag::Pattern;
-        table[K::TUPLE_STRUCT_PAT as usize] = ZirTag::Pattern;
-        table[K::RECORD_PAT as usize] = ZirTag::Pattern;
-        table[K::SLICE_PAT as usize] = ZirTag::Pattern;
-        table[K::OR_PAT as usize] = ZirTag::Pattern;
-        table[K::REF_PAT as usize] = ZirTag::Pattern;
-        table[K::WILDCARD_PAT as usize] = ZirTag::Pattern;
-        table[K::REST_PAT as usize] = ZirTag::Pattern;
-        table[K::PATH_PAT as usize] = ZirTag::Pattern;
-        table[K::RANGE_PAT as usize] = ZirTag::Pattern;
-        table[K::LITERAL_PAT as usize] = ZirTag::Pattern;
-        table[K::REGEX_PAT as usize] = ZirTag::Pattern;
-        table[K::PAREN_PAT as usize] = ZirTag::Pattern;
-        table
-    };
+    static TAG: [ZirTag; crate::SYNTAX_KINDS] = crate::syntax_table(ZirTag::Syntax, &[
+        (K::MACRO_CALL, ZirTag::MacroCall),
+        (K::ATTR, ZirTag::Attr),
+        (K::BLOCK_EXPR, ZirTag::Block),
+        (K::MATCH_ARM, ZirTag::MatchArm),
+        (K::MATCH_GUARD, ZirTag::MatchGuard),
+        (K::CLOSURE_EXPR, ZirTag::Closure),
+        (K::USING_CLAUSE, ZirTag::UsingClause),
+        (K::REFINED_TYPE, ZirTag::Refine),
+        (K::PATTERN_TYPE, ZirTag::Refine),
+        (K::IDENT_PAT, ZirTag::Bind),
+        (K::LET_STMT, ZirTag::Bind),
+        (K::LET_EXPR, ZirTag::Bind),
+        (K::NAME, ZirTag::Name),
+        (K::NAME_REF, ZirTag::Name),
+        (K::LITERAL, ZirTag::Literal),
+        (K::CALL_EXPR, ZirTag::Call),
+        (K::METHOD_CALL_EXPR, ZirTag::MethodCall),
+        (K::SELF_PARAM, ZirTag::Receiver),
+        (K::BIN_EXPR, ZirTag::Binary),
+        (K::PREFIX_EXPR, ZirTag::Unary),
+        (K::RETURN_EXPR, ZirTag::Return),
+        (K::IF_EXPR, ZirTag::If),
+        (K::LOOP_EXPR, ZirTag::Loop),
+        (K::WHILE_EXPR, ZirTag::Loop),
+        (K::FOR_EXPR, ZirTag::Loop),
+        (K::MATCH_EXPR, ZirTag::Match),
+        (K::REF_EXPR, ZirTag::Borrow),
+        (K::FIELD_EXPR, ZirTag::Field),
+        (K::INDEX_EXPR, ZirTag::Index),
+        (K::AWAIT_EXPR, ZirTag::Await),
+        (K::ARRAY_EXPR, ZirTag::Array),
+        (K::ARRAY_TYPE, ZirTag::Array),
+        (K::SLICE_TYPE, ZirTag::Slice),
+        (K::TUPLE_EXPR, ZirTag::Tuple),
+        (K::TUPLE_TYPE, ZirTag::Tuple),
+        (K::RECORD_EXPR, ZirTag::Record),
+        (K::RECORD_EXPR_FIELD, ZirTag::RecordField),
+        (K::RECORD_PAT_FIELD, ZirTag::PatternField),
+        (K::RANGE_EXPR, ZirTag::Range),
+        (K::TRY_EXPR, ZirTag::Try),
+        (K::PTR_TYPE, ZirTag::PointerType),
+        (K::CAST_EXPR, ZirTag::Cast),
+        (K::WITH_EXPR, ZirTag::Capability),
+        (K::USING_PARAM, ZirTag::Capability),
+        (K::GENERIC_PARAM_LIST, ZirTag::Generic),
+        (K::GENERIC_ARG_LIST, ZirTag::Generic),
+        (K::WHERE_CLAUSE, ZirTag::Where),
+        (K::TUPLE_PAT, ZirTag::Pattern),
+        (K::TUPLE_STRUCT_PAT, ZirTag::Pattern),
+        (K::RECORD_PAT, ZirTag::Pattern),
+        (K::SLICE_PAT, ZirTag::Pattern),
+        (K::OR_PAT, ZirTag::Pattern),
+        (K::REF_PAT, ZirTag::Pattern),
+        (K::WILDCARD_PAT, ZirTag::Pattern),
+        (K::REST_PAT, ZirTag::Pattern),
+        (K::PATH_PAT, ZirTag::Pattern),
+        (K::RANGE_PAT, ZirTag::Pattern),
+        (K::LITERAL_PAT, ZirTag::Pattern),
+        (K::REGEX_PAT, ZirTag::Pattern),
+        (K::PAREN_PAT, ZirTag::Pattern),
+    ]);
     TAG.get(kind as usize).copied().unwrap_or(ZirTag::Syntax)
 }
 

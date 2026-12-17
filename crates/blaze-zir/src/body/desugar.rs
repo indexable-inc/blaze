@@ -295,7 +295,8 @@ impl Machine<'_, '_, '_, '_> {
             callee = target;
             args = orig;
         } else if let Expr::MethodCall { row, scope } = expr {
-            let Some(mc) = self.out.buffers.0.rows.get(row.0 as usize)
+            let Some(mc) = usize::try_from(row.0).ok()
+                .and_then(|i| self.out.buffers.0.rows.get(i))
                 .and_then(|&raw| MethodCall::decode(raw).ok()) else {
                 self.parse_error();
                 return Expr::Missing;
@@ -315,7 +316,7 @@ impl Machine<'_, '_, '_, '_> {
         with alloc = self.allocator() {
             self.out.buffers.0.ids.push(lhs.0);
             for i in args.start..end {
-                let Some(&id) = self.out.buffers.0.ids.get(i as usize) else {
+                let Some(&id) = usize::try_from(i).ok().and_then(|i| self.out.buffers.0.ids.get(i)) else {
                     self.parse_error();
                     return Expr::Missing;
                 };
@@ -838,10 +839,11 @@ impl Machine<'_, '_, '_, '_> {
         let mut stack = crate::scratch::vector::<u32>(alloc);
         stack.push(0);
         while let Some(i) = stack.pop() {
-            let n = *nodes.get(i as usize)?;
+            let i = usize::try_from(i).ok()?;
+            let n = *nodes.get(i)?;
             if let Shape::Place = n.shape {
                 let er = *self.out.buffers.0.expr_ranges.get(n.expr.ix())?;
-                let value = self.hygienic_local(*pats.get(i as usize)?, er);
+                let value = self.hygienic_local(*pats.get(i)?, er);
                 let assign = self.put_expr(Expr::Assign { lhs: n.expr, rhs: value }, er);
                 stmts.push(self.put_stmt(Stmt::Expr { expr: assign, semi: true }).0);
             }

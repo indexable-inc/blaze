@@ -1,24 +1,32 @@
 //! Scoped cleanup for capability storage that must survive a function return.
-//! A typed Drop impl keeps borrowed elements covariant. A stored fn(T) would
-//! also use T contravariantly and prevent shortening a borrow of parser data.
 use core::fmt;
 use core::ops::{Deref, DerefMut};
 
 use blaze_own::cap::{String, Vec};
-use blaze_own::{Alloc, DropWith, SharedAlloc};
+use blaze_own::{Alloc, DropWith, LinearGuard, SharedAlloc};
+
+// A stored fn((T, Alloc<'a>)) would make both borrows invariant. This zero-sized
+// callback lets LinearGuard own the pair without preventing shorter parser borrows.
+struct Release;
+
+impl<'a, T: DropWith<Alloc<'a>>> FnOnce<((T, Alloc<'a>),)> for Release {
+    type Output = ();
+
+    extern "rust-call" fn call_once(self, #[blaze::consumes] args: ((T, Alloc<'a>),)) {
+        let ((value, alloc),) = args;
+        value.drop_with(alloc);
+    }
+}
 
 /// A capability-backed result released through its original allocator on drop.
 pub struct Guarded<'a, T: DropWith<Alloc<'a>>, const MUT: bool = true> {
-    // Only Drop and consuming freeze can take this slot. Neither permits a
-    // later borrow, so value_mut and deref always see Some, even on unwind.
-    value: Option<T>,
-    alloc: Alloc<'a>,
+    inner: LinearGuard<(T, Alloc<'a>), Release>,
 }
 
 pub(crate) fn guard<'a, T: DropWith<Alloc<'a>>>(
     #[blaze::consumes] value: T, alloc: Alloc<'a>,
 ) -> Guarded<'a, T> {
-    Guarded { value: Some(value), alloc }
+    Guarded { inner: LinearGuard::new((value, alloc), Release) }
 }
 
 pub(crate) fn vector<T>(alloc: Alloc<'_>) -> Guarded<'_, Vec<T>> {
@@ -45,24 +53,18 @@ impl<T: Copy> Guarded<'_, Vec<T>, false> {
 
 impl<'a, T: DropWith<Alloc<'a>>> Guarded<'a, T, true> {
     pub(crate) fn alloc(&self) -> Alloc<'a> {
-        self.alloc
+        self.inner.1
     }
 
     // Never expose a mutable container independently of its teardown allocator.
-    pub(crate) fn freeze(#[blaze::consumes] mut self) -> crate::Guarded<'a, T> {
-        Guarded { value: blaze_own::take_option(&mut self.value), alloc: self.alloc }
+    pub(crate) fn freeze(#[blaze::consumes] self) -> crate::Guarded<'a, T> {
+        Guarded { inner: self.inner }
     }
 }
 
 impl<'a, T: DropWith<Alloc<'a>>, const MUT: bool> Guarded<'a, T, MUT> {
     pub(crate) fn value_mut(&mut self) -> &mut T {
-        self.value.as_mut().expect("guard holds its value until drop")
-    }
-}
-
-impl<'a, T: DropWith<Alloc<'a>>, const MUT: bool> Drop for Guarded<'a, T, MUT> {
-    fn drop(&mut self) {
-        blaze_own::take_option(&mut self.value).drop_with(self.alloc);
+        &mut self.inner.0
     }
 }
 
@@ -70,7 +72,7 @@ impl<'a, T: DropWith<Alloc<'a>>, const MUT: bool> Deref for Guarded<'a, T, MUT> 
     type Target = T;
 
     fn deref(&self) -> &T {
-        self.value.as_ref().expect("guard holds its value until drop")
+        &self.inner.0
     }
 }
 
@@ -94,7 +96,7 @@ impl<const MUT: bool> fmt::Debug for Guarded<'_, String, MUT> {
 
 impl fmt::Write for Guarded<'_, String, true> {
     fn write_str(&mut self, text: &str) -> fmt::Result {
-        with alloc = self.alloc {
+        with alloc = self.alloc() {
             self.push_str(text);
         }
         Ok(())

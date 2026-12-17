@@ -253,10 +253,8 @@ impl<A: Allocator + Copy> LazyModuleGraph<A> {
         let mod_count = modules_in.len();
         let item_count = items_in.len();
 
-        let mut modules = Vec::with_capacity_in(mod_count, alloc);
-        modules.extend_from_slice(modules_in);
-        let mut items = Vec::with_capacity_in(item_count, alloc);
-        items.extend_from_slice(items_in);
+        let modules = Vec::from_slice_in(modules_in, alloc);
+        let items = Vec::from_slice_in(items_in, alloc);
 
         let mod_edges = Adjacency::new(
             mod_count,
@@ -367,41 +365,47 @@ impl<A: Allocator + Copy> LazyModuleGraph<A> {
                     },
                 }
             }
-            DemandMode::ReachableFromEntry => self.solve_reachable(frame),
+            DemandMode::ReachableFromEntry => self.solve_reachable(frame)
+                .unwrap_or_else(|| self.solve(DemandMode::AllWorkspace, frame)),
         }
     }
 
-    fn solve_reachable<'f>(&self, frame: &'f Frame) -> DemandPlan<'f> {
+    fn solve_reachable<'f>(&self, frame: &'f Frame) -> Option<DemandPlan<'f>> {
         let mod_count = self.modules.len();
         let item_count = self.items.len();
 
-        let mut pulled_modules = Vec::from_elem_in(false, mod_count, frame);
-        let mut pulled_items = Vec::from_elem_in(false, item_count, frame);
-        let mut glob_expanded = Vec::from_elem_in(false, mod_count, frame);
-        let mut mod_queue: Vec<usize, &'f Frame> = Vec::with_capacity_in(mod_count, frame);
-        let mut glob_queue: Vec<usize, &'f Frame> = Vec::with_capacity_in(mod_count, frame);
-        let mut item_queue: Vec<usize, &'f Frame> = Vec::with_capacity_in(item_count, frame);
+        let visited = |count: usize| -> Option<Vec<bool, &'f Frame>> {
+            let Ok(mut flags) = Vec::try_with_capacity_in(count, frame) else { return None };
+            flags.resize(count, false);
+            Some(flags)
+        };
+        let mut pulled_modules = visited(mod_count)?;
+        let mut pulled_items = visited(item_count)?;
+        let mut glob_expanded = visited(mod_count)?;
+        // A sparse frontier only needs space for slots it actually visits.
+        let mut mod_queue: Vec<usize, &'f Frame> = Vec::new_in(frame);
+        let mut glob_queue: Vec<usize, &'f Frame> = Vec::new_in(frame);
+        let mut item_queue: Vec<usize, &'f Frame> = Vec::new_in(frame);
         let mut fail_closed_globs = 0u32;
         let mut fail_closed_macros = 0u32;
 
         // Each queue admits a slot only on its first visit, even in cyclic graphs.
-        let mut crate_expanded = Vec::from_elem_in(false, mod_count, frame);
+        let mut crate_expanded = visited(mod_count)?;
         for (idx, m) in self.modules.iter().enumerate() {
             if m.is_entry_file || m.has_soundness_root || m.has_foreign_implicit_impl {
-                enqueue_once(idx, &mut pulled_modules, &mut mod_queue);
+                enqueue_once(idx, &mut pulled_modules, &mut mod_queue)?;
             }
         }
         for (idx, item) in self.items.iter().enumerate() {
             if item.is_entry_root || item.is_soundness_root {
-                enqueue_once(idx, &mut pulled_items, &mut item_queue);
-                if let Ok(m) = usize::try_from(item.module_id.0) {
-                    enqueue_once(m, &mut pulled_modules, &mut mod_queue);
-                }
+                enqueue_once(idx, &mut pulled_items, &mut item_queue)?;
+                let Ok(m) = usize::try_from(item.module_id.0) else { return None };
+                enqueue_once(m, &mut pulled_modules, &mut mod_queue)?;
             }
         }
 
         if mod_queue.is_empty() && item_queue.is_empty() {
-            return self.solve(DemandMode::AllWorkspace, frame);
+            return None;
         }
 
         // Interleaved fixed-point BFS over item edges, module edges, and fail-closed globs.
@@ -411,46 +415,39 @@ impl<A: Allocator + Copy> LazyModuleGraph<A> {
         while item_head < item_queue.len() || mod_head < mod_queue.len() || glob_head < glob_queue.len() {
             while let Some(&u) = item_queue.get(item_head) {
                 item_head = item_head.saturating_add(1);
-                let Some(item) = self.items.get(u) else {
-                    return self.solve(DemandMode::AllWorkspace, frame);
-                };
-                if let Ok(m) = usize::try_from(item.module_id.0) {
-                    enqueue_once(m, &mut pulled_modules, &mut mod_queue);
-                    if item.fail_closed_mod && enqueue_once(m, &mut glob_expanded, &mut glob_queue) {
-                        fail_closed_macros = fail_closed_macros.saturating_add(1);
-                    }
+                let item = self.items.get(u)?;
+                let Ok(m) = usize::try_from(item.module_id.0) else { return None };
+                enqueue_once(m, &mut pulled_modules, &mut mod_queue)?;
+                if item.fail_closed_mod && enqueue_once(m, &mut glob_expanded, &mut glob_queue)? {
+                    fail_closed_macros = fail_closed_macros.saturating_add(1);
                 }
                 for &v in self.item_fwd.row(u) {
-                    enqueue_once(v, &mut pulled_items, &mut item_queue);
+                    enqueue_once(v, &mut pulled_items, &mut item_queue)?;
                 }
             }
 
             while let Some(&m) = mod_queue.get(mod_head) {
                 mod_head = mod_head.saturating_add(1);
-                let Some(spec) = self.modules.get(m) else {
-                    return self.solve(DemandMode::AllWorkspace, frame);
-                };
+                let spec = self.modules.get(m)?;
                 match spec.fail_closed {
                     FailClosedScope::None => {}
                     FailClosedScope::Module => {
-                        if enqueue_once(m, &mut glob_expanded, &mut glob_queue) {
+                        if enqueue_once(m, &mut glob_expanded, &mut glob_queue)? {
                             fail_closed_macros = fail_closed_macros.saturating_add(1);
                         }
                     }
                     FailClosedScope::Crate => {
                         fail_closed_macros = fail_closed_macros.saturating_add(1);
                         let lo = self.crate_mods.partition_point(|&(id, _)| id < spec.crate_id);
-                        let Some(expanded) = crate_expanded.get_mut(lo) else {
-                            return self.solve(DemandMode::AllWorkspace, frame);
-                        };
+                        let expanded = crate_expanded.get_mut(lo)?;
                         if !*expanded {
                             *expanded = true;
                             for &(id, cm) in self.crate_mods.iter().skip(lo) {
                                 if id != spec.crate_id {
                                     break;
                                 }
-                                enqueue_once(cm, &mut pulled_modules, &mut mod_queue);
-                                enqueue_once(cm, &mut glob_expanded, &mut glob_queue);
+                                enqueue_once(cm, &mut pulled_modules, &mut mod_queue)?;
+                                enqueue_once(cm, &mut glob_expanded, &mut glob_queue)?;
                             }
                         }
                     }
@@ -461,25 +458,25 @@ impl<A: Allocator + Copy> LazyModuleGraph<A> {
                         EdgeKind::ExplicitUse | EdgeKind::ExternCrate => {}
                         EdgeKind::GlobImport => {
                             fail_closed_globs = fail_closed_globs.saturating_add(1);
-                            enqueue_once(target, &mut glob_expanded, &mut glob_queue);
+                            enqueue_once(target, &mut glob_expanded, &mut glob_queue)?;
                         }
                         EdgeKind::MacroCall => {
                             fail_closed_macros = fail_closed_macros.saturating_add(1);
-                            enqueue_once(target, &mut glob_expanded, &mut glob_queue);
+                            enqueue_once(target, &mut glob_expanded, &mut glob_queue)?;
                         }
                     }
-                    enqueue_once(target, &mut pulled_modules, &mut mod_queue);
+                    enqueue_once(target, &mut pulled_modules, &mut mod_queue)?;
                 }
             }
 
             while let Some(&m) = glob_queue.get(glob_head) {
                 glob_head = glob_head.saturating_add(1);
                 for &it in self.mod_items.row(m) {
-                    enqueue_once(it, &mut pulled_items, &mut item_queue);
+                    enqueue_once(it, &mut pulled_items, &mut item_queue)?;
                 }
                 for &(target, _) in self.mod_edges.row(m) {
-                    enqueue_once(target, &mut pulled_modules, &mut mod_queue);
-                    enqueue_once(target, &mut glob_expanded, &mut glob_queue);
+                    enqueue_once(target, &mut pulled_modules, &mut mod_queue)?;
+                    enqueue_once(target, &mut glob_expanded, &mut glob_queue)?;
                 }
             }
         }
@@ -499,7 +496,9 @@ impl<A: Allocator + Copy> LazyModuleGraph<A> {
             } else {
                 lazy_modules_skipped = lazy_modules_skipped.saturating_add(1);
                 lazy_heads_skipped = lazy_heads_skipped.saturating_add(m.head_count);
-                skipped_module_files.push(m.file_name);
+                if skipped_module_files.try_push(m.file_name).is_err() {
+                    return None;
+                }
             }
         }
         #[cfg(test)]
@@ -526,7 +525,7 @@ impl<A: Allocator + Copy> LazyModuleGraph<A> {
             pulled_head_names.dedup();
         }
 
-        DemandPlan {
+        Some(DemandPlan {
             #[cfg(test)]
             pulled_modules,
             #[cfg(test)]
@@ -543,7 +542,7 @@ impl<A: Allocator + Copy> LazyModuleGraph<A> {
                 fail_closed_globs,
                 fail_closed_macros,
             },
-        }
+        })
     }
 
     /// Computes the exact reverse dependency cone `Cone_G(Δ)` for edited items in
@@ -1284,8 +1283,7 @@ where
 
 // Mark on insertion so even cyclic imports schedule each module once per queue.
 fn enqueue_module(idx: usize, seen: &mut [bool], queue: &mut Vec<usize, &Frame>) -> Option<()> {
-    seen.get(idx)?;
-    enqueue_once(idx, seen, queue);
+    enqueue_once(idx, seen, queue)?;
     Some(())
 }
 
@@ -1484,8 +1482,11 @@ impl<A: Allocator + Copy> StreamingCoordinator<A> {
         alloc: A,
     ) -> Result<StreamingCoordinator<A>, CycleError> {
         let n = units_in.len();
-        let mut units = Vec::with_capacity_in(n, alloc);
-        units.extend_from_slice(units_in);
+        // The heap stores zero-based slots. Reject oversized input before copying it.
+        if let Some(last) = n.checked_sub(1) {
+            u32::try_from(last).map_err(|_| CycleError)?;
+        }
+        let units = Vec::from_slice_in(units_in, alloc);
 
         let mut id_to_slot = Vec::with_capacity_in(n, alloc);
         for (slot, u) in units.iter().enumerate() {
@@ -1974,14 +1975,16 @@ pub fn format_profile_line(
 // Pure Internal Helpers (Zero IO, Zero `as` Casts, Zero Ambient Heap)
 // ================================================================================================
 
-fn enqueue_once<A: Allocator>(slot: usize, seen: &mut [bool], queue: &mut Vec<usize, A>) -> bool {
-    let Some(flag) = seen.get_mut(slot) else { return false };
+fn enqueue_once<A: Allocator>(slot: usize, seen: &mut [bool], queue: &mut Vec<usize, A>) -> Option<bool> {
+    let flag = seen.get_mut(slot)?;
     if *flag {
-        return false;
+        return Some(false);
+    }
+    if queue.try_push(slot).is_err() {
+        return None;
     }
     *flag = true;
-    queue.push(slot);
-    true
+    Some(true)
 }
 
 /// Private CSR storage. Offsets count entries in a slice, independently of the u32 ID space.

@@ -206,7 +206,7 @@ pub(super) fn push_error(
             }
             None => Range::new(0, 0),
         },
-        (Err(_), _) | (Ok(_), Err(_)) => Range::new(0, 0),
+        (Err(_), Ok(_)) | (Err(_), Err(_)) | (Ok(_), Err(_)) => Range::new(0, 0),
     };
     errors.push(SyntaxError { range, origin, message });
 }
@@ -255,7 +255,7 @@ fn is_item(kind: SyntaxKind) -> bool {
 /// the name is the crate reference `x`: scope lowering resolves that target, then uses
 /// the separate rename to determine the local binding.
 fn is_name_child(entry: SyntaxKind, child: SyntaxKind) -> bool {
-    matches!((entry, child), (_, NAME) | (EXTERN_CRATE, NAME_REF))
+    child == NAME || (entry == EXTERN_CRATE && child == NAME_REF)
 }
 
 /// The lists whose children are items, and may hold their owner's inner attributes.
@@ -335,7 +335,7 @@ fn attr_of(kind: SyntaxKind, tokens: &[Tok], text: &str) -> (bool, AttrKind) {
     else {
         return (inner, AttrKind::Other);
     };
-    let Some(name) = text.get(first.range.start as usize..first.range.end as usize) else {
+    let Some(name) = first.range.get(text) else {
         return (inner, AttrKind::Other);
     };
     let attr = match name.strip_prefix("r#").unwrap_or(name) {

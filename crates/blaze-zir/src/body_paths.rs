@@ -251,7 +251,7 @@ pub fn call_path<'t>(
     call: &NestedCall,
     alloc: Alloc<'_>,
 ) -> Option<(WrittenPath<'t>, bool)> {
-    let own = text.get(call.range.start as usize..call.path.end as usize)?;
+    let own = Range::new(call.range.start, call.path.end).get(text)?;
     let t = with alloc = alloc { tokens(own)? };
     let (at, inert) = skip_attrs(&t, 0)?;
     let (path, end) = path_at(&t, at)?;
@@ -306,7 +306,7 @@ pub fn input_mark<'t>(
     nested: &mut dyn FnMut(WrittenPath<'t>, Range) -> bool,
     alloc: Alloc<'_>,
 ) -> Option<InputMark<'t>> {
-    let Some(own) = text.get(call.path.end as usize..call.range.end as usize) else {
+    let Some(own) = Range::new(call.path.end, call.range.end).get(text) else {
         return Some(InputMark::Unread);
     };
     let base = call.path.end;
@@ -596,5 +596,6 @@ pub fn macro_rules_parts<'t>(item: &'t str, alloc: Alloc<'_>) -> Option<(&'t str
     let open = t.get(at + 3).filter(|b| {
         matches!(b.kind, TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace)
     })?;
-    Some((name.text, item.get(open.at as usize..)?))
+    let Ok(start) = usize::try_from(open.at) else { return None };
+    Some((name.text, item.get(start..)?))
 }

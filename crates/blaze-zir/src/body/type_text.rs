@@ -108,10 +108,11 @@ fn lower_type<'a, 't>(
     marks: Option<crate::body::mark_site::ItemMarks<'t>>,
     alloc: Alloc<'a>,
 ) -> Result<ZirBody<'a, 't>, TypeTextRefused<'a, 't>> {
-    if text.len() >= super::NONE as usize {
-        return Err(TypeTextRefused::Syntax { offset: u32::MAX, token: "" });
+    let end = offset(text.len());
+    let malformed = || TypeTextRefused::Syntax { offset: end, token: "" };
+    if end == super::NONE {
+        return Err(malformed());
     }
-    let malformed = || TypeTextRefused::Syntax { offset: offset(text.len()), token: "" };
     let pe = parser_edition(edition);
     let lexed = LexedStr::new(pe, text);
     if let Some((i, _)) = lexed.errors().next() {

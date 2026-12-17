@@ -760,34 +760,32 @@ enum RowKind {
     Unhandled,
 }
 
-static ROW_KIND: [RowKind; SyntaxKind::__LAST as usize + 1] = {
-    let mut kinds = [RowKind::Unhandled; SyntaxKind::__LAST as usize + 1];
-    kinds[FN as usize] = RowKind::Fn;
-    kinds[STRUCT as usize] = RowKind::Struct;
-    kinds[ENUM as usize] = RowKind::Enum;
-    kinds[UNION as usize] = RowKind::Union;
-    kinds[TRAIT as usize] = RowKind::Trait;
-    kinds[IMPL as usize] = RowKind::Impl;
-    kinds[CONST as usize] = RowKind::Const;
-    kinds[STATIC as usize] = RowKind::Static;
-    kinds[TYPE_ALIAS as usize] = RowKind::TypeAlias;
-    kinds[MODULE as usize] = RowKind::Mod;
-    kinds[USE as usize] = RowKind::Use;
-    kinds[EXTERN_CRATE as usize] = RowKind::ExternCrate;
-    kinds[EXTERN_BLOCK as usize] = RowKind::ExternBlock;
-    kinds[MACRO_RULES as usize] = RowKind::MacroRules;
-    kinds[MACRO_DEF as usize] = RowKind::MacroDef;
-    kinds[MACRO_CALL as usize] = RowKind::MacroCall;
-    kinds[VARIANT as usize] = RowKind::Variant;
-    kinds[RECORD_FIELD as usize] = RowKind::RecordField;
-    kinds[TUPLE_FIELD as usize] = RowKind::TupleField;
-    kinds[FOR_EXPR as usize] = RowKind::For;
-    kinds[MACHINE_DEF as usize] = RowKind::Machine;
-    kinds[ERROR as usize] = RowKind::Error;
-    kinds[ATTR as usize] = RowKind::Error;
-    kinds[DOC_COMMENT as usize] = RowKind::Error;
-    kinds
-};
+static ROW_KIND: [RowKind; crate::SYNTAX_KINDS] = crate::syntax_table(RowKind::Unhandled, &[
+    (FN, RowKind::Fn),
+    (STRUCT, RowKind::Struct),
+    (ENUM, RowKind::Enum),
+    (UNION, RowKind::Union),
+    (TRAIT, RowKind::Trait),
+    (IMPL, RowKind::Impl),
+    (CONST, RowKind::Const),
+    (STATIC, RowKind::Static),
+    (TYPE_ALIAS, RowKind::TypeAlias),
+    (MODULE, RowKind::Mod),
+    (USE, RowKind::Use),
+    (EXTERN_CRATE, RowKind::ExternCrate),
+    (EXTERN_BLOCK, RowKind::ExternBlock),
+    (MACRO_RULES, RowKind::MacroRules),
+    (MACRO_DEF, RowKind::MacroDef),
+    (MACRO_CALL, RowKind::MacroCall),
+    (VARIANT, RowKind::Variant),
+    (RECORD_FIELD, RowKind::RecordField),
+    (TUPLE_FIELD, RowKind::TupleField),
+    (FOR_EXPR, RowKind::For),
+    (MACHINE_DEF, RowKind::Machine),
+    (ERROR, RowKind::Error),
+    (ATTR, RowKind::Error),
+    (DOC_COMMENT, RowKind::Error),
+]);
 
 /// Syntax kinds the text outline classifies as errors when it makes a row for them.
 pub(super) fn is_error_entry(kind: SyntaxKind) -> bool {

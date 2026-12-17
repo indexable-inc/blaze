@@ -71,7 +71,7 @@ pub fn synthesize_struct_slab(
         repr: struct_repr_to_zir_metadata(entry.repr),
         blaze: blaze_flags::REFLECT,
     };
-    let struct_data = (K::STRUCT as u64) | ((total_insts as u64) << 32);
+    let struct_data = (K::STRUCT as u64) | (u64::from(total_insts) << 32);
     push_synth_inst(&mut file, ZirTag::AdtSig, inst_flags::PUBLIC, struct_data, 0)?;
     push_synth_item(
         &mut file,
@@ -107,7 +107,7 @@ pub fn synthesize_struct_slab(
             field_item,
             fname,
             &field.ty_key.0,
-        );
+        )?;
         push_synth_item(
             &mut file,
             ItemKind::Field,
@@ -153,13 +153,14 @@ pub fn expand_impl_for_to_slab(
     topology.open().map_err(|_| ParseError::BadExpansion("expanded impl topology open"))?;
 
     let impl_name_ptr = push_zir_name_with_detail(&mut file, impl_target_name, "")?;
-    let impl_data = (K::IMPL as u64) | ((total_insts as u64) << 32);
+    let impl_data = (K::IMPL as u64) | (u64::from(total_insts) << 32);
     push_synth_inst(&mut file, ZirTag::ImplHead, 0, impl_data, 0)?;
     // The field expansion alone is shared by impls on different receivers.
     // Commit to the full receiver spelling, including its generic arguments.
     let mut key = Hasher::new_derive_key(SYNTH_IMPL_HASH_DOMAIN);
     key.update(&[edition as u8, extensions.bits()]);
-    key.update(&(impl_target_name.len() as u64).to_le_bytes());
+    let name_len = u64::try_from(impl_target_name.len()).map_err(|_| ParseError::TooLarge)?;
+    key.update(&name_len.to_le_bytes());
     key.update(impl_target_name.as_bytes());
     key.update(&expanded.digest());
     let digest = key.finalize();
@@ -198,7 +199,7 @@ pub fn expand_impl_for_to_slab(
             child_idx,
             name,
             &item.source_field_ty_key.0,
-        );
+        )?;
         push_synth_item(
             &mut file,
             kind,
@@ -265,13 +266,13 @@ pub fn extract_comptime_type_alias<'a>(
     if view.extensions.is_none() {
         return None;
     }
-    let idx = item.0 as usize;
+    let idx = usize::try_from(item.0).ok()?;
     if *view.item_kind.get(idx)? != ItemKind::Type as u8 {
         return None;
     }
     let toks = *view.item_tokens.get(idx)?;
-    let start = toks.start as usize;
-    let end = toks.end as usize;
+    let start = usize::try_from(toks.start).ok()?;
+    let end = usize::try_from(toks.end).ok()?;
     let words = view.raw_tokens.get(start..end)?;
     if words.is_empty() || words.iter().any(|&w| parser::token_word(w).is_err()) {
         return None;
@@ -308,8 +309,8 @@ pub fn extract_comptime_type_alias<'a>(
             }
         }
     }
-    let rhs = eq_at? + 1;
-    if rhs + 3 >= end {
+    let rhs = eq_at?.checked_add(1)?;
+    if rhs.checked_add(3)? >= end {
         return None;
     }
     // Collect path prefix up to `(` (supports `Partial(User)` and `meta::Partial(User)`).
@@ -340,13 +341,13 @@ pub fn extract_comptime_type_alias<'a>(
         }
     }
 
-    let fn_lo = view.token_ranges.get(rhs)?.start as usize;
-    let fn_hi = view.token_ranges.get(lp - 1)?.end as usize;
+    let fn_lo = usize::try_from(view.token_ranges.get(rhs)?.start).ok()?;
+    let fn_hi = usize::try_from(view.token_ranges.get(lp - 1)?.end).ok()?;
     let fn_name = core::str::from_utf8(view.strings.get(fn_lo..fn_hi)?).ok()?.trim();
 
     let arg_text = if lp + 1 < rp {
-        let arg_lo = view.token_ranges.get(lp + 1)?.start as usize;
-        let arg_hi = view.token_ranges.get(rp - 1)?.end as usize;
+        let arg_lo = usize::try_from(view.token_ranges.get(lp + 1)?.start).ok()?;
+        let arg_hi = usize::try_from(view.token_ranges.get(rp - 1)?.end).ok()?;
         core::str::from_utf8(view.strings.get(arg_lo..arg_hi)?).ok()?.trim()
     } else {
         ""
@@ -394,13 +395,13 @@ pub fn extract_comptime_for_blocks<'a>(
     if view.extensions.is_none() {
         return LinearGuard::dismiss(out);
     }
-    let idx = impl_item.0 as usize;
+    let Ok(idx) = usize::try_from(impl_item.0) else { return LinearGuard::dismiss(out) };
     if view.item_kind.get(idx).copied() != Some(ItemKind::Impl as u8) {
         return LinearGuard::dismiss(out);
     }
     let Some(body) = view.item_body_range.get(idx) else { return LinearGuard::dismiss(out) };
     for inst in body.start..body.end {
-        let i = inst as usize;
+        let Ok(i) = usize::try_from(inst) else { return CapVec::new() };
         let Some(&tag) = view.tags.get(i) else { break };
         // A nested method or local impl owns its own loops.
         if tag != ZirTag::Loop as u8 || view.inst_item.get(i) != Some(&impl_item.0) {
@@ -411,8 +412,8 @@ pub fn extract_comptime_for_blocks<'a>(
             continue;
         }
         let Some(&toks) = view.inst_tokens.get(i) else { break };
-        let start = toks.start as usize;
-        let end = toks.end as usize;
+        let Ok(start) = usize::try_from(toks.start) else { return CapVec::new() };
+        let Ok(end) = usize::try_from(toks.end) else { return CapVec::new() };
         let Some(words) = view.raw_tokens.get(start..end) else { continue };
         let [_, for_word, _, in_word, rest @ ..] = words else { continue };
         if parser::token_word(*for_word).is_err() || parser::token_word(*in_word).is_err() {
@@ -443,8 +444,8 @@ pub fn extract_comptime_for_blocks<'a>(
         }
         let Some(iter) = view.token_ranges.get(start + 4..start + 4 + len) else { continue };
         let (Some(first), Some(last)) = (iter.first(), iter.last()) else { continue };
-        let iter_lo = first.start as usize;
-        let iter_hi = last.end as usize;
+        let Ok(iter_lo) = usize::try_from(first.start) else { return CapVec::new() };
+        let Ok(iter_hi) = usize::try_from(last.end) else { return CapVec::new() };
         let Some(iter_target) =
             view.strings.get(iter_lo..iter_hi).and_then(|b| core::str::from_utf8(b).ok())
         else {
@@ -536,7 +537,7 @@ pub fn extract_comptime_for_template_items<'a>(
     );
     // The loop's preorder instruction range indexes only its own declarations.
     // Jump over each child subtree, including any items nested in its body.
-    let root = block.for_inst.0 as usize;
+    let Ok(root) = usize::try_from(block.for_inst.0) else { return LinearGuard::dismiss(out) };
     if view.tags.get(root).copied() != Some(ZirTag::Loop as u8) {
         return LinearGuard::dismiss(out);
     }
@@ -552,14 +553,15 @@ pub fn extract_comptime_for_template_items<'a>(
         cursor += 1;
         let Some(&owner) = view.inst_item.get(inst) else { return CapVec::new() };
         let item = ItemIdx(owner);
-        let i = item.0 as usize;
+        let Ok(i) = usize::try_from(item.0) else { return CapVec::new() };
         if view.item_parent.get(i) != Some(&block.impl_item.0)
-            || view.item_sig_range.get(i).map(|sig| sig.start as usize) != Some(inst)
+            || view.item_sig_range.get(i).and_then(|sig| usize::try_from(sig.start).ok()) != Some(inst)
         {
             continue;
         }
         let Some(body) = view.item_body_range.get(i) else { return CapVec::new() };
-        cursor = cursor.max(body.end as usize);
+        let Ok(body_end) = usize::try_from(body.end) else { return CapVec::new() };
+        cursor = cursor.max(body_end);
         let Some(toks) = view.item_tokens.get(i) else { return CapVec::new() };
         if toks.start < block.token_range.start || toks.end > block.token_range.end {
             continue;
@@ -572,14 +574,18 @@ pub fn extract_comptime_for_template_items<'a>(
             WrittenVis::Pub => FieldVis::Pub,
             WrittenVis::Crate => FieldVis::PubCrate,
             WrittenVis::Super => FieldVis::PubSuper,
-            WrittenVis::In(path) => match view.strings.get(path.start as usize..path.end as usize) {
-                Some(b"crate") => FieldVis::PubCrate,
-                Some(b"super") => FieldVis::PubSuper,
-                // FieldVis cannot encode arbitrary paths. Keep the original
-                // spelling in the snippet and never widen its visibility.
-                Some(_) => FieldVis::Private,
-                None => return CapVec::new(),
-            },
+            WrittenVis::In(path) => {
+                let Ok(start) = usize::try_from(path.start) else { return CapVec::new() };
+                let Ok(end) = usize::try_from(path.end) else { return CapVec::new() };
+                match view.strings.get(start..end) {
+                    Some(b"crate") => FieldVis::PubCrate,
+                    Some(b"super") => FieldVis::PubSuper,
+                    // FieldVis cannot encode arbitrary paths. Keep the original
+                    // spelling in the snippet and never widen its visibility.
+                    Some(_) => FieldVis::Private,
+                    None => return CapVec::new(),
+                }
+            }
             WrittenVis::Private | WrittenVis::SelfOnly | WrittenVis::WithoutIn(_) => FieldVis::Private,
         };
         let name_template = view.item_name_text(i);
@@ -600,17 +606,17 @@ pub fn extract_comptime_for_template_items<'a>(
 /// Reads the auxiliary detail string recorded by [`synthesize_struct_slab`] (field type spelling
 /// or struct repr) or [`expand_impl_for_to_slab`] (associated item signature/body snippet).
 pub fn synthesized_item_detail_text<'a>(view: ZirView<'a>, index: usize) -> Option<&'a str> {
-    let p = *view.item_name.get(index)? as usize;
+    let p = usize::try_from(*view.item_name.get(index)?).ok()?;
     let &[_, _, offset, len, ..] = view.extra.get(p..)? else { return None };
-    let start = offset as usize;
-    let end = start.checked_add(len as usize)?;
+    let start = usize::try_from(offset).ok()?;
+    let end = start.checked_add(usize::try_from(len).ok()?)?;
     core::str::from_utf8(view.strings.get(start..end)?).ok()
 }
 
 /// Extracts the receiver type text of an `ItemKind::Impl` header (`impl Receiver { ... }` or
 /// `impl Trait for Receiver { ... }`) directly from `view`'s signature tokens.
 pub fn extract_impl_receiver_name<'a>(view: ZirView<'a>, impl_item: ItemIdx) -> Option<&'a str> {
-    let idx = impl_item.0 as usize;
+    let idx = usize::try_from(impl_item.0).ok()?;
     if *view.item_kind.get(idx)? != ItemKind::Impl as u8 {
         return None;
     }
@@ -618,10 +624,11 @@ pub fn extract_impl_receiver_name<'a>(view: ZirView<'a>, impl_item: ItemIdx) -> 
     // receiver. Walk only direct children of IMPL. Neither split nor joined
     // arrows inside a type can terminate a generic list or introduce a `for`.
     let sig = *view.item_sig_range.get(idx)?;
-    let mut cursor = (sig.start as usize).checked_add(1)?;
+    let mut cursor = usize::try_from(sig.start).ok()?.checked_add(1)?;
+    let end = usize::try_from(sig.end).ok()?;
     let mut after_impl = false;
     let mut receiver = None;
-    while cursor < sig.end as usize {
+    while cursor < end {
         let tag = *view.tags.get(cursor)?;
         let data = *view.data.get(cursor)?;
         let syntax = u16::try_from(data & 0xffff).ok()?;
@@ -652,8 +659,10 @@ pub fn extract_impl_receiver_name<'a>(view: ZirView<'a>, impl_item: ItemIdx) -> 
     if tokens.start >= tokens.end {
         return None;
     }
-    let lo = view.token_ranges.get(tokens.start as usize)?.start as usize;
-    let hi = view.token_ranges.get((tokens.end - 1) as usize)?.end as usize;
+    let first = usize::try_from(tokens.start).ok()?;
+    let last = usize::try_from(tokens.end - 1).ok()?;
+    let lo = usize::try_from(view.token_ranges.get(first)?.start).ok()?;
+    let hi = usize::try_from(view.token_ranges.get(last)?.end).ok()?;
     core::str::from_utf8(view.strings.get(lo..hi)?).ok()
 }
 
@@ -668,7 +677,8 @@ pub fn extract_explicit_impl_items<'a>(
         CapVec::<ExistingAssocItem<'a>>::new(),
         move |v: CapVec<ExistingAssocItem<'a>>| v.drop_with(alloc),
     );
-    if view.item_kind.get(impl_item.0 as usize).copied() != Some(ItemKind::Impl as u8) {
+    let Ok(idx) = usize::try_from(impl_item.0) else { return LinearGuard::dismiss(out) };
+    if view.item_kind.get(idx).copied() != Some(ItemKind::Impl as u8) {
         return LinearGuard::dismiss(out);
     }
     // An item belongs to a loop iff a loop starting no later than the item
@@ -689,8 +699,11 @@ pub fn extract_explicit_impl_items<'a>(
     let mut furthest = 0;
     // Items and extracted loops are both in preorder. Merge once within
     // this impl, retaining the furthest enclosing end for nested loops.
-    let first = impl_item.0 as usize + 1;
-    let Some(end) = (impl_item.0 as usize).checked_add(view.item_subtree_size(impl_item.0) as usize)
+    let first = idx + 1;
+    let Ok(size) = usize::try_from(view.item_subtree_size(impl_item.0)) else {
+        return LinearGuard::dismiss(out);
+    };
+    let Some(end) = idx.checked_add(size)
         .filter(|&n| n <= view.item_kind.len()) else {
         return LinearGuard::dismiss(out);
     };
@@ -784,14 +797,15 @@ fn derive_child_hash(
     index: u32,
     name: &str,
     ty_key: &[u8; 32],
-) -> [u8; 32] {
+) -> Result<[u8; 32], ParseError> {
     let mut h = Hasher::new_derive_key(domain);
     h.update(parent_key);
     h.update(&index.to_le_bytes());
-    h.update(&(name.len() as u64).to_le_bytes());
+    let name_len = u64::try_from(name.len()).map_err(|_| ParseError::TooLarge)?;
+    h.update(&name_len.to_le_bytes());
     h.update(name.as_bytes());
     h.update(ty_key);
-    h.finalize()
+    Ok(h.finalize())
 }
 
 #[cfg(test)]

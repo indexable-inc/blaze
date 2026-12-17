@@ -780,10 +780,12 @@ impl<'d: 'a, 'a, C: ExpandCx> ByName<'d, 'a, C> {
                     // The kept compile error, as a call whose expansion stopped reports it.
                     Resolved::Failed { error, .. } => return Err(Refused::Failed(Failure::Expand(*error))),
                 };
-                let mut refs = with alloc = alloc {
-                    guard(cap::Vec::<&TokenStream<'a>>::with_capacity(current.answers.len()), alloc)
-                };
-                with alloc = alloc { refs.extend_from_iter(current.answers.iter()) };
+                let mut refs = vector::<&TokenStream<'a>>(alloc);
+                with alloc = alloc {
+                    for answer in current.answers.iter() {
+                        refs.push(answer);
+                    }
+                }
                 let call = Call {
                     kind: blaze_expand::CallKind::FnLike { args: &current.input },
                     site: current.site,

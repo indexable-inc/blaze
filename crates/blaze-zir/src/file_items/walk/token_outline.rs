@@ -64,12 +64,16 @@ impl<'a> TokenOutline<'a> {
 
     /// Every entry's outer attributes, each entry's together ([`TokenEntry::attrs`]).
     pub fn attrs(&self, entry: &TokenEntry) -> &[TokenRange] {
-        self.attrs.get(entry.attrs.start as usize..entry.attrs.end as usize).unwrap_or_default()
+        let (Ok(start), Ok(end)) = (usize::try_from(entry.attrs.start), usize::try_from(entry.attrs.end)) else {
+            return &[];
+        };
+        self.attrs.get(start..end).unwrap_or_default()
     }
 
     /// `entry`'s name in `tokens`, the record it is the outline of.
     pub fn name<'t>(&self, entry: &TokenEntry, tokens: Tokens<'t>) -> Option<&'t str> {
-        entry.name.filter(|&at| (at as usize) < tokens.len()).map(|at| tokens.text(at as usize))
+        let Ok(at) = usize::try_from(entry.name?) else { return None };
+        (at < tokens.len()).then(|| tokens.text(at))
     }
 
     /// The token before which each syntax error of the parse was found, in the order found.
@@ -192,13 +196,15 @@ pub fn outline_token_record<'a>(
             let range = TokenRange::new(node.start, at);
             if let Some(index) = node.entry {
                 let ends = u32::try_from(out.entries.len()).map_err(|_| refused)?;
-                let entry = out.entries.get_mut(index as usize).ok_or(refused)?;
+                let index = usize::try_from(index).map_err(|_| refused)?;
+                let entry = out.entries.get_mut(index).ok_or(refused)?;
                 entry.extent = range;
                 entry.end = ends;
             }
             // A node directly in an entry: its outer attribute, or its name.
             if let Some(owner) = open.last().and_then(|o| o.entry) {
-                let entry = out.entries.get_mut(owner as usize).ok_or(refused)?;
+                let owner = usize::try_from(owner).map_err(|_| refused)?;
+                let entry = out.entries.get_mut(owner).ok_or(refused)?;
                 if node.kind == ATTR {
                     out.attrs.push(range);
                     entry.attrs.end =

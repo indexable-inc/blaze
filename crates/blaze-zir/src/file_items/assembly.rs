@@ -231,10 +231,12 @@ impl<'o, 'a> Assembled<'o, 'a> {
 
     /// The outline of the whole file, copied out: equal to the whole file's walk.
     pub fn to_outline<'b>(&self) -> Outline<'b> using alloc: Alloc<'b> {
+        let items = self.len().min(super::INITIAL_ROWS);
+        let attrs = wide(self.attrs).min(super::INITIAL_ROWS);
         let mut out = Outline {
-            items: guard(Vec::with_capacity(self.len()), alloc),
+            items: guard(Vec::with_capacity(items), alloc),
             topology: None,
-            attrs: guard(Vec::with_capacity(wide(self.attrs)), alloc),
+            attrs: guard(Vec::with_capacity(attrs), alloc),
             file_attrs: self
                 .parts
                 .first()
@@ -242,7 +244,7 @@ impl<'o, 'a> Assembled<'o, 'a> {
             errors: vector(alloc),
             messages: vector(alloc),
             keys: vector(alloc),
-            names: guard(Vec::with_capacity(self.len()), alloc),
+            names: guard(Vec::with_capacity(items), alloc),
             file_names: self.parts.first().map_or_else(
                 || crate::names_digest::file_names_digest("", &[]),
                 |part| part.outline.file_names,

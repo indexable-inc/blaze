@@ -131,7 +131,8 @@ impl<'t> TextMarks<'t> {
 }
 
 /// The offset of a borrowed slice within its original text.
-fn offset_in(text: &str, part: &str) -> Option<u32> {
+pub(super) fn offset_in(text: &str, part: &str) -> Option<u32> {
+    // Stage-0 supports pointer casts. The slices may come from unrelated allocations.
     let (base, at) = (text.as_ptr() as usize, part.as_ptr() as usize);
     let offset = at.checked_sub(base)?;
     if offset.checked_add(part.len())? > text.len() {
@@ -211,8 +212,11 @@ pub fn column_of_copy(
     let mut column = blaze_expand::origin_column::OriginColumn::new_in(alloc);
     for (i, &(start, mark)) in marked.iter().enumerate() {
         let bad = blaze_expand::origin_column::ColumnError::Mark { mark: start };
-        let next = marked.get(i + 1).map_or(text.len(), |n| n.0 as usize);
-        let start = start as usize;
+        let next = match marked.get(i + 1) {
+            Some(n) => usize::try_from(n.0).map_err(|_| bad)?,
+            None => text.len(),
+        };
+        let start = usize::try_from(start).map_err(|_| bad)?;
         let rest = text.get(start..next).ok_or(bad)?;
         let lead = ["$", "r#", "'"].iter().find(|p| rest.starts_with(**p)).map_or(0, |p| p.len());
         // Adjacent marks may split one identifier. Scan each byte at most once.

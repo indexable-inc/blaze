@@ -2462,7 +2462,7 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
             // start, so the item written after the attribute is still found.
             let in_attr = matches!(stack.last(), Some(Open::Other { stmt: true }));
             let open = match (bang_of, in_attr) {
-                (_, true) => Open::Other { stmt: true },
+                (Some(_) | None, true) => Open::Other { stmt: true },
                 // `name!(..)`, `name![..]`, `name!{..}`: the arguments are not read. A call in
                 // a block is listed under the innermost one, at a statement's start or in an
                 // expression (the Reference, "Statements", "Item declarations": an item a
@@ -2531,7 +2531,7 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
                     let none = Range { start: offset(start), end: offset(start) };
                     let (attrs, elem_attrs) = match (block, parent) {
                         // A block statement: its own attributes; a new statement of the parent.
-                        (Some(b), _) if fresh => {
+                        (Some(b), Some(_) | None) if fresh => {
                             let Some(state) = block_state_mut(blocks_state, b) else {
                                 out.end = NestedEnd::Unbalanced;
                                 return out;
@@ -2541,13 +2541,13 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
                             (outer_attrs(text, stmt_start, attrs_end).unwrap_or(none), none)
                         }
                         // Inside a statement/variant of the parent, maybe within its parens.
-                        (_, Some(p)) => (
+                        (Some(_) | None, Some(p)) => (
                             block_state(blocks_state, p).and_then(|s| s.attrs).unwrap_or(none),
                             head_attrs.unwrap_or(none),
                         ),
                         // Outside every block: may be inside a cfg-gated fn param, tuple field,
                         // or generic param (`fn f(#[cfg(..)] _: [u8; { .. }])`).
-                        (_, None) => (head_attrs.unwrap_or(none), none),
+                        (Some(_) | None, None) => (head_attrs.unwrap_or(none), none),
                     };
                     let is_adt_body = parent.is_none()
                         && top_item_is_adt
@@ -2750,16 +2750,16 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
             if let Some(top) = heads.last_mut() {
                 match (kind, word) {
                     (TokenKind::Ident, Some("mut")) if top.with_head == WithHead::Kw => {}
-                    (TokenKind::Ident | TokenKind::RawIdent, _)
+                    (TokenKind::Ident | TokenKind::RawIdent, Some(_) | None)
                         if top.with_head == WithHead::Kw =>
                     {
                         top.with_head = WithHead::Name;
                     }
-                    (TokenKind::Eq, _) if top.with_head == WithHead::Name => {
+                    (TokenKind::Eq, Some(_) | None) if top.with_head == WithHead::Name => {
                         top.with_head = WithHead::None;
                         top.ctrl_head = true;
                     }
-                    (leaf_tokens!() | group_tokens!(), _) => {
+                    (leaf_tokens!() | group_tokens!(), Some(_) | None) => {
                         top.with_head = WithHead::None;
                     }
                 }
@@ -2779,23 +2779,23 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
                     (TokenKind::Ident, Some("let")) if top.ctrl_head => {
                         top.in_if_let_pat = true;
                     }
-                    (TokenKind::Eq, _) if top.in_if_let_pat => {
+                    (TokenKind::Eq, Some(_) | None) if top.in_if_let_pat => {
                         top.in_if_let_pat = false;
                     }
-                    (TokenKind::Lt, _) => {
+                    (TokenKind::Lt, Some(_) | None) => {
                         top.angle_depth = top.angle_depth.saturating_add(1);
                     }
-                    (TokenKind::Gt, _) if was_minus => {
+                    (TokenKind::Gt, Some(_) | None) if was_minus => {
                         top.arrow_head = true;
                     }
-                    (TokenKind::Gt, _) if was_eq => {
+                    (TokenKind::Gt, Some(_) | None) if was_eq => {
                         top.ctrl_head = false;
                         top.in_if_let_pat = false;
                     }
-                    (TokenKind::Gt, _) if top.angle_depth > 0 => {
+                    (TokenKind::Gt, Some(_) | None) if top.angle_depth > 0 => {
                         top.angle_depth -= 1;
                     }
-                    (TokenKind::Comma, _) => {
+                    (TokenKind::Comma, Some(_) | None) => {
                         top.match_head = false;
                         top.ctrl_head = false;
                         top.in_if_let_pat = false;
@@ -2811,7 +2811,7 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
                         | TokenKind::Unknown | TokenKind::InvalidIdent | TokenKind::Semi
                         | TokenKind::Pound | TokenKind::Bang | TokenKind::Dollar
                         | TokenKind::Colon | TokenKind::Or | TokenKind::Plus
-                        | TokenKind::Star | TokenKind::Question | group_tokens!(), _) => {}
+                        | TokenKind::Star | TokenKind::Question | group_tokens!(), Some(_) | None) => {}
                 }
                 if !matches!(kind, TokenKind::Pound | TokenKind::Comma)
                     && !(kind == TokenKind::Bang && was_pound)
@@ -2833,7 +2833,7 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
                     {
                         top_item_is_adt = true;
                     }
-                    (TokenKind::Lt, _) => {
+                    (TokenKind::Lt, Some(_) | None) => {
                         top_angle_depth = top_angle_depth.saturating_add(1);
                         if top_angle_depth == 1 {
                             top_elem_attrs = None;
@@ -2841,7 +2841,7 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
                             top_elem_fresh = true;
                         }
                     }
-                    (TokenKind::Gt, _) if !was_minus && !was_eq && top_angle_depth > 0 => {
+                    (TokenKind::Gt, Some(_) | None) if !was_minus && !was_eq && top_angle_depth > 0 => {
                         top_angle_depth -= 1;
                         if top_angle_depth == 0 {
                             top_elem_attrs = None;
@@ -2849,7 +2849,7 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
                             top_elem_fresh = false;
                         }
                     }
-                    (TokenKind::Comma, _) if top_angle_depth == 1 => {
+                    (TokenKind::Comma, Some(_) | None) if top_angle_depth == 1 => {
                         top_elem_attrs = None;
                         top_attr_start = None;
                         top_elem_fresh = true;
@@ -2859,7 +2859,7 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
                         | TokenKind::Comma | TokenKind::Pound | TokenKind::Bang
                         | TokenKind::Dollar | TokenKind::Colon | TokenKind::Or
                         | TokenKind::Plus | TokenKind::Star | TokenKind::Question
-                        | group_tokens!(), _) => {}
+                        | group_tokens!(), Some(_) | None) => {}
                 }
                 if top_angle_depth == 1
                     && !matches!(kind, TokenKind::Pound | TokenKind::Comma | TokenKind::Lt)
@@ -2945,14 +2945,14 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
         if let Some(top) = heads.last_mut() {
             match (kind, word) {
                 (TokenKind::Ident, Some("mut")) if top.with_head == WithHead::Kw => {}
-                (TokenKind::Ident | TokenKind::RawIdent, _) if top.with_head == WithHead::Kw => {
+                (TokenKind::Ident | TokenKind::RawIdent, Some(_) | None) if top.with_head == WithHead::Kw => {
                     top.with_head = WithHead::Name;
                 }
-                (TokenKind::Eq, _) if top.with_head == WithHead::Name => {
+                (TokenKind::Eq, Some(_) | None) if top.with_head == WithHead::Name => {
                     top.with_head = WithHead::None;
                     top.ctrl_head = true;
                 }
-                (leaf_tokens!() | group_tokens!(), _) => {
+                (leaf_tokens!() | group_tokens!(), Some(_) | None) => {
                     top.with_head = WithHead::None;
                 }
             }
@@ -2972,17 +2972,17 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
                 (TokenKind::Ident, Some("let")) if top.ctrl_head => {
                     top.in_if_let_pat = true;
                 }
-                (TokenKind::Eq, _) if top.in_if_let_pat => {
+                (TokenKind::Eq, Some(_) | None) if top.in_if_let_pat => {
                     top.in_if_let_pat = false;
                 }
-                (TokenKind::Gt, _) if was_minus => {
+                (TokenKind::Gt, Some(_) | None) if was_minus => {
                     top.arrow_head = true;
                 }
-                (TokenKind::Gt, _) if was_eq => {
+                (TokenKind::Gt, Some(_) | None) if was_eq => {
                     top.ctrl_head = false;
                     top.in_if_let_pat = false;
                 }
-                (leaf_tokens!() | group_tokens!(), _) => {}
+                (leaf_tokens!() | group_tokens!(), Some(_) | None) => {}
             }
         }
         // `async` and `gen` keep the statement fresh for a possible `fn`. A following
@@ -3129,15 +3129,15 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
                 }
                 // What `word` makes of the statement: an item, more keywords, or neither.
                 let item = match (lead, word) {
-                    (Lead::Union, _) => Some(NestedKind::Union),
-                    (Lead::MacroRules, _) => None,
+                    (Lead::Union, Some(_) | None) => Some(NestedKind::Union),
+                    (Lead::MacroRules, Some(_) | None) => None,
                     (Lead::Static, Some("move")) => None,
-                    (Lead::Static, _) => Some(NestedKind::Static),
+                    (Lead::Static, Some(_) | None) => Some(NestedKind::Static),
                     (Lead::Const, Some("fn")) => Some(NestedKind::Fn),
                     (Lead::Const, Some("trait")) => Some(NestedKind::Trait),
                     (Lead::Const, Some("impl")) => Some(NestedKind::Impl),
                     (Lead::Const, Some("unsafe" | "async" | "extern" | "safe" | "auto")) => None,
-                    (Lead::Const, _) => Some(NestedKind::Const),
+                    (Lead::Const, Some(_) | None) => Some(NestedKind::Const),
                     (Lead::Extern, Some("crate")) => Some(NestedKind::ExternCrate),
                     (Lead::None, Some("pub")) => None,
                     (Lead::None | Lead::Qualifier | Lead::Extern, name) => name.and_then(item_word),

@@ -27,8 +27,8 @@ use crate::scratch::{Guarded, guard};
 use blaze_surface::{Edition, Range};
 use parser::SyntaxKind::{self, *};
 
-use crate::body::view::{Columns, Lens, head};
-use crate::ItemKind;
+use crate::body::view::{Columns, Head, Lens, head};
+use crate::{ItemKind, SYNTAX_KINDS, syntax_table};
 use crate::body::form::*;
 use crate::body::{Cfg, CfgAnswer, ZirBody, Need, ValueName, ValueNames, lit};
 
@@ -529,6 +529,21 @@ pub(crate) fn idx(len: usize) -> u32 {
     u32::try_from(len).unwrap_or(NONE)
 }
 
+// Offsets come exclusively from view::head. Select both words of a pair before
+// writing either, so a range or list cannot be partially updated.
+fn set_word(h: &mut Head, word: usize, value: u32) {
+    if let Some(slot) = h.get_mut(word) {
+        *slot = value;
+    }
+}
+
+fn set_pair(h: &mut Head, word: usize, first: u32, second: u32) {
+    if let Some([a, b, ..]) = h.get_mut(word..) {
+        *a = first;
+        *b = second;
+    }
+}
+
 /// Bound the explicit lowering stack, including left-nested paths and binary expressions.
 pub(super) const MAX_FRAME_DEPTH: usize = 4096;
 
@@ -549,22 +564,20 @@ enum ScopeNode {
     Other,
 }
 
-static SCOPE_NODE: [ScopeNode; SyntaxKind::__LAST as usize + 1] = {
-    let mut table = [ScopeNode::Other; SyntaxKind::__LAST as usize + 1];
-    table[MATCH_ARM as usize] = ScopeNode::Arm;
-    table[IF_EXPR as usize] = ScopeNode::If;
-    table[FOR_EXPR as usize] = ScopeNode::For;
-    table[ARRAY_EXPR as usize] = ScopeNode::Array;
-    table[BLOCK_EXPR as usize] = ScopeNode::Block;
-    table[WITH_EXPR as usize] = ScopeNode::With;
-    table[STMT_LIST as usize] = ScopeNode::Statements;
-    table[SPEC_CLAUSE as usize] = ScopeNode::Spec;
-    table[LOOP_EXPR as usize] = ScopeNode::Loop;
-    table[WHILE_EXPR as usize] = ScopeNode::Loop;
-    table[CLOSURE_EXPR as usize] = ScopeNode::Closure;
-    table[FN as usize] = ScopeNode::Function;
-    table
-};
+static SCOPE_NODE: [ScopeNode; SYNTAX_KINDS] = syntax_table(ScopeNode::Other, &[
+    (MATCH_ARM, ScopeNode::Arm),
+    (IF_EXPR, ScopeNode::If),
+    (FOR_EXPR, ScopeNode::For),
+    (ARRAY_EXPR, ScopeNode::Array),
+    (BLOCK_EXPR, ScopeNode::Block),
+    (WITH_EXPR, ScopeNode::With),
+    (STMT_LIST, ScopeNode::Statements),
+    (SPEC_CLAUSE, ScopeNode::Spec),
+    (LOOP_EXPR, ScopeNode::Loop),
+    (WHILE_EXPR, ScopeNode::Loop),
+    (CLOSURE_EXPR, ScopeNode::Closure),
+    (FN, ScopeNode::Function),
+]);
 
 fn scope_node(kind: SyntaxKind) -> ScopeNode {
     SCOPE_NODE.get(kind as usize).copied().unwrap_or(ScopeNode::Other)
@@ -737,167 +750,165 @@ enum NodeDispatch {
     Transparent,
 }
 
-static NODE_DISPATCH: [NodeDispatch; SyntaxKind::__LAST as usize + 1] = {
-    let mut table = [NodeDispatch::Transparent; SyntaxKind::__LAST as usize + 1];
-    table[NAME as usize] = NodeDispatch::Name;
-    table[NAME_REF as usize] = NodeDispatch::NameRef;
-    table[LIFETIME as usize] = NodeDispatch::Lifetime;
-    table[LITERAL as usize] = NodeDispatch::Literal;
-    table[PATH_SEGMENT as usize] = NodeDispatch::PathSegment;
-    table[TYPE_ANCHOR as usize] = NodeDispatch::TypeAnchor;
-    table[PATH as usize] = NodeDispatch::Path;
-    table[GENERIC_ARG_LIST as usize] = NodeDispatch::GenericArgList;
-    table[PARENTHESIZED_ARG_LIST as usize] = NodeDispatch::ParenthesizedArgList;
-    table[RETURN_TYPE_SYNTAX as usize] = NodeDispatch::ReturnTypeSyntax;
-    table[RET_TYPE as usize] = NodeDispatch::RetType;
-    table[SPEC_CLAUSE as usize] = NodeDispatch::SpecClause;
-    table[TYPE_ARG as usize] = NodeDispatch::TypeArg;
-    table[LIFETIME_ARG as usize] = NodeDispatch::LifetimeArg;
-    table[ASSOC_TYPE_ARG as usize] = NodeDispatch::AssocTypeArg;
-    table[PATH_TYPE as usize] = NodeDispatch::PathType;
-    table[REF_TYPE as usize] = NodeDispatch::RefType;
-    table[PTR_TYPE as usize] = NodeDispatch::PtrType;
-    table[TUPLE_TYPE as usize] = NodeDispatch::TupleType;
-    table[PAREN_TYPE as usize] = NodeDispatch::ParenType;
-    table[ARRAY_TYPE as usize] = NodeDispatch::ArrayType;
-    table[SLICE_TYPE as usize] = NodeDispatch::SliceType;
-    table[FN_PTR_TYPE as usize] = NodeDispatch::FnPtrType;
-    table[FOR_TYPE as usize] = NodeDispatch::ForType;
-    table[IMPL_TRAIT_TYPE as usize] = NodeDispatch::ImplOrDynTraitType;
-    table[DYN_TRAIT_TYPE as usize] = NodeDispatch::ImplOrDynTraitType;
-    table[NEVER_TYPE as usize] = NodeDispatch::NeverOrInferType;
-    table[INFER_TYPE as usize] = NodeDispatch::NeverOrInferType;
-    table[MACRO_TYPE as usize] = NodeDispatch::MacroExpansion;
-    table[MACRO_EXPR as usize] = NodeDispatch::MacroExpansion;
-    table[MACRO_PAT as usize] = NodeDispatch::MacroExpansion;
-    table[MACRO_STMTS as usize] = NodeDispatch::MacroExpansion;
-    table[PATTERN_TYPE as usize] = NodeDispatch::PatternType;
-    table[REFINED_TYPE as usize] = NodeDispatch::RefinedType;
-    table[EFFECT_ROW as usize] = NodeDispatch::EffectRow;
-    table[RECORD_TYPE as usize] = NodeDispatch::RecordType;
-    table[UNION_TYPE as usize] = NodeDispatch::UnionType;
-    table[IN_REGION_TYPE as usize] = NodeDispatch::InRegionType;
-    table[UNSAFE_BINDER_TYPE as usize] = NodeDispatch::UnsafeBinderType;
-    table[ABI as usize] = NodeDispatch::Abi;
-    table[TYPE_BOUND_LIST as usize] = NodeDispatch::TypeBoundList;
-    table[TYPE_BOUND as usize] = NodeDispatch::TypeBound;
-    table[USE_BOUND_GENERIC_ARGS as usize] = NodeDispatch::UseBoundGenericArgs;
-    table[VISIBILITY_INNER as usize] = NodeDispatch::VisibilityInner;
-    table[FOR_BINDER as usize] = NodeDispatch::ForBinder;
-    table[GENERIC_PARAM_LIST as usize] = NodeDispatch::GenericParamList;
-    table[LIFETIME_PARAM as usize] = NodeDispatch::LifetimeParam;
-    table[TYPE_PARAM as usize] = NodeDispatch::TypeParam;
-    table[CONST_PARAM as usize] = NodeDispatch::ConstParam;
-    table[WHERE_CLAUSE as usize] = NodeDispatch::WhereClause;
-    table[WHERE_PRED as usize] = NodeDispatch::WherePred;
-    table[FORMAT_ARGS_ARG as usize] = NodeDispatch::FormatArgsArg;
-    table[PARAM_LIST as usize] = NodeDispatch::ParamList;
-    table[PARAM as usize] = NodeDispatch::Param;
-    table[USING_CLAUSE as usize] = NodeDispatch::UsingClause;
-    table[USING_PARAM as usize] = NodeDispatch::UsingParam;
-    table[SELF_PARAM as usize] = NodeDispatch::SelfParam;
-    table[ATTR as usize] = NodeDispatch::Attr;
-    table[PATH_META as usize] = NodeDispatch::PathMeta;
-    table[KEY_VALUE_META as usize] = NodeDispatch::KeyValueMeta;
-    table[TOKEN_TREE_META as usize] = NodeDispatch::TokenTreeMeta;
-    table[UNSAFE_META as usize] = NodeDispatch::UnsafeMeta;
-    table[CFG_META as usize] = NodeDispatch::CfgMeta;
-    table[CFG_ATTR_META as usize] = NodeDispatch::CfgAttrMeta;
-    table[CFG_ATOM as usize] = NodeDispatch::CfgAtom;
-    table[CFG_COMPOSITE as usize] = NodeDispatch::CfgComposite;
-    table[VISIBILITY as usize] = NodeDispatch::Visibility;
-    table[RECORD_FIELD_LIST as usize] = NodeDispatch::FieldList;
-    table[TUPLE_FIELD_LIST as usize] = NodeDispatch::FieldList;
-    table[RECORD_FIELD as usize] = NodeDispatch::Field;
-    table[TUPLE_FIELD as usize] = NodeDispatch::Field;
-    table[VARIANT_LIST as usize] = NodeDispatch::VariantList;
-    table[VARIANT as usize] = NodeDispatch::Variant;
-    table[ASSOC_ITEM_LIST as usize] = NodeDispatch::AssocItemList;
-    table[MACHINE_TRANSITION as usize] = NodeDispatch::MachineTransition;
-    table[MACHINE_STATE as usize] = NodeDispatch::MachineState;
-    table[STMT_LIST as usize] = NodeDispatch::StmtList;
-    table[BLOCK_EXPR as usize] = NodeDispatch::BlockExpr;
-    table[TRY_BLOCK_MODIFIER as usize] = NodeDispatch::TryBlockModifier;
-    table[LABEL as usize] = NodeDispatch::Label;
-    table[LET_STMT as usize] = NodeDispatch::LetStmt;
-    table[REGION_STMT as usize] = NodeDispatch::RegionStmt;
-    table[WITH_BINDING as usize] = NodeDispatch::WithBinding;
-    table[WITH_EXPR as usize] = NodeDispatch::WithExpr;
-    table[LET_ELSE as usize] = NodeDispatch::LetElse;
-    table[EXPR_STMT as usize] = NodeDispatch::ExprStmt;
-    table[MATCH_GUARD as usize] = NodeDispatch::MatchGuard;
-    table[ASM_OPERAND_NAMED as usize] = NodeDispatch::AsmOperandNamed;
-    table[ASM_CLOBBER_ABI as usize] = NodeDispatch::AsmClobberAbi;
-    table[ASM_OPTIONS as usize] = NodeDispatch::AsmOptions;
-    table[MACRO_CALL as usize] = NodeDispatch::MacroCall;
-    table[PATH_EXPR as usize] = NodeDispatch::Expr(ExprNode::PathExpr);
-    table[PAREN_EXPR as usize] = NodeDispatch::Expr(ExprNode::ParenExpr);
-    table[TUPLE_EXPR as usize] = NodeDispatch::Expr(ExprNode::TupleExpr);
-    table[ARRAY_EXPR as usize] = NodeDispatch::Expr(ExprNode::ArrayExpr);
-    table[ARG_LIST as usize] = NodeDispatch::Expr(ExprNode::ArgList);
-    table[CALL_EXPR as usize] = NodeDispatch::Expr(ExprNode::CallExpr);
-    table[METHOD_CALL_EXPR as usize] = NodeDispatch::Expr(ExprNode::MethodCallExpr);
-    table[FIELD_EXPR as usize] = NodeDispatch::Expr(ExprNode::FieldExpr);
-    table[INDEX_EXPR as usize] = NodeDispatch::Expr(ExprNode::IndexExpr);
-    table[PREFIX_EXPR as usize] = NodeDispatch::Expr(ExprNode::PrefixExpr);
-    table[REF_EXPR as usize] = NodeDispatch::Expr(ExprNode::RefExpr);
-    table[BIN_EXPR as usize] = NodeDispatch::Expr(ExprNode::BinExpr);
-    table[CAST_EXPR as usize] = NodeDispatch::Expr(ExprNode::CastExpr);
-    table[RANGE_EXPR as usize] = NodeDispatch::Expr(ExprNode::RangeExpr);
-    table[RECORD_EXPR as usize] = NodeDispatch::Expr(ExprNode::RecordExpr);
-    table[RECORD_EXPR_FIELD_LIST as usize] = NodeDispatch::Expr(ExprNode::RecordExprFieldList);
-    table[RECORD_EXPR_FIELD as usize] = NodeDispatch::Expr(ExprNode::RecordExprField);
-    table[IF_EXPR as usize] = NodeDispatch::Expr(ExprNode::IfExpr);
-    table[LET_EXPR as usize] = NodeDispatch::Expr(ExprNode::LetExpr);
-    table[MATCH_EXPR as usize] = NodeDispatch::Expr(ExprNode::MatchExpr);
-    table[MATCH_ARM_LIST as usize] = NodeDispatch::Expr(ExprNode::MatchArmList);
-    table[MATCH_ARM as usize] = NodeDispatch::Expr(ExprNode::MatchArm);
-    table[LOOP_EXPR as usize] = NodeDispatch::Expr(ExprNode::LoopExpr);
-    table[WHILE_EXPR as usize] = NodeDispatch::Expr(ExprNode::WhileExpr);
-    table[FOR_EXPR as usize] = NodeDispatch::Expr(ExprNode::ForExpr);
-    table[BREAK_EXPR as usize] = NodeDispatch::Expr(ExprNode::BreakExpr);
-    table[CONTINUE_EXPR as usize] = NodeDispatch::Expr(ExprNode::ContinueExpr);
-    table[RETURN_EXPR as usize] = NodeDispatch::Expr(ExprNode::ReturnExpr);
-    table[BECOME_EXPR as usize] = NodeDispatch::Expr(ExprNode::BecomeExpr);
-    table[YIELD_EXPR as usize] = NodeDispatch::Expr(ExprNode::YieldExpr);
-    table[TRY_EXPR as usize] = NodeDispatch::Expr(ExprNode::TryExpr);
-    table[AWAIT_EXPR as usize] = NodeDispatch::Expr(ExprNode::AwaitExpr);
-    table[DO_EXPR as usize] = NodeDispatch::Expr(ExprNode::DoExpr);
-    table[DEFER_EXPR as usize] = NodeDispatch::Expr(ExprNode::DeferExpr);
-    table[ERRDEFER_EXPR as usize] = NodeDispatch::Expr(ExprNode::ErrdeferExpr);
-    table[CLOSURE_EXPR as usize] = NodeDispatch::Expr(ExprNode::ClosureExpr);
-    table[FORMAT_ARGS_EXPR as usize] = NodeDispatch::Expr(ExprNode::FormatArgsExpr);
-    table[UNDERSCORE_EXPR as usize] = NodeDispatch::Expr(ExprNode::UnderscoreExpr);
-    table[ASM_EXPR as usize] = NodeDispatch::Expr(ExprNode::AsmExpr);
-    table[OFFSET_OF_EXPR as usize] = NodeDispatch::Expr(ExprNode::OffsetOfExpr);
-    table[INCLUDE_BYTES_EXPR as usize] = NodeDispatch::Expr(ExprNode::IncludeBytesExpr);
-    table[YEET_EXPR as usize] = NodeDispatch::Expr(ExprNode::YeetExpr);
-    table[UNSAFE_BINDER_CAST_EXPR as usize] = NodeDispatch::Expr(ExprNode::UnsafeBinderCastExpr);
-    table[ERROR as usize] = NodeDispatch::Expr(ExprNode::Error);
-    table[IDENT_PAT as usize] = NodeDispatch::Pat(PatNode::IdentPat);
-    table[WILDCARD_PAT as usize] = NodeDispatch::Pat(PatNode::WildcardPat);
-    table[REST_PAT as usize] = NodeDispatch::Pat(PatNode::RestPat);
-    table[TUPLE_PAT as usize] = NodeDispatch::Pat(PatNode::TuplePat);
-    table[TUPLE_STRUCT_PAT as usize] = NodeDispatch::Pat(PatNode::TupleStructPat);
-    table[PAREN_PAT as usize] = NodeDispatch::Pat(PatNode::ParenPat);
-    table[REF_PAT as usize] = NodeDispatch::Pat(PatNode::RefPat);
-    table[BOX_PAT as usize] = NodeDispatch::Pat(PatNode::BoxPat);
-    table[LITERAL_PAT as usize] = NodeDispatch::Pat(PatNode::LiteralPat);
-    table[REGEX_PAT as usize] = NodeDispatch::Pat(PatNode::RegexPat);
-    table[PATH_PAT as usize] = NodeDispatch::Pat(PatNode::PathPat);
-    table[RECORD_PAT as usize] = NodeDispatch::Pat(PatNode::RecordPat);
-    table[RECORD_PAT_FIELD_LIST as usize] = NodeDispatch::Pat(PatNode::RecordPatFieldList);
-    table[RECORD_PAT_FIELD as usize] = NodeDispatch::Pat(PatNode::RecordPatField);
-    table[OR_PAT as usize] = NodeDispatch::Pat(PatNode::OrPat);
-    table[SLICE_PAT as usize] = NodeDispatch::Pat(PatNode::SlicePat);
-    table[RANGE_PAT as usize] = NodeDispatch::Pat(PatNode::RangePat);
-    table[NOT_NULL as usize] = NodeDispatch::Pat(PatNode::NotNull);
-    table[CONST_BLOCK_PAT as usize] = NodeDispatch::Pat(PatNode::ConstBlockPat);
-    table[DEREF_PAT as usize] = NodeDispatch::Pat(PatNode::DerefPat);
-    table[GUARD_PAT as usize] = NodeDispatch::Pat(PatNode::GuardPat);
-    table[CFG_PRED_PAT as usize] = NodeDispatch::Pat(PatNode::CfgPredPat);
-    table
-};
+static NODE_DISPATCH: [NodeDispatch; SYNTAX_KINDS] = syntax_table(NodeDispatch::Transparent, &[
+    (NAME, NodeDispatch::Name),
+    (NAME_REF, NodeDispatch::NameRef),
+    (LIFETIME, NodeDispatch::Lifetime),
+    (LITERAL, NodeDispatch::Literal),
+    (PATH_SEGMENT, NodeDispatch::PathSegment),
+    (TYPE_ANCHOR, NodeDispatch::TypeAnchor),
+    (PATH, NodeDispatch::Path),
+    (GENERIC_ARG_LIST, NodeDispatch::GenericArgList),
+    (PARENTHESIZED_ARG_LIST, NodeDispatch::ParenthesizedArgList),
+    (RETURN_TYPE_SYNTAX, NodeDispatch::ReturnTypeSyntax),
+    (RET_TYPE, NodeDispatch::RetType),
+    (SPEC_CLAUSE, NodeDispatch::SpecClause),
+    (TYPE_ARG, NodeDispatch::TypeArg),
+    (LIFETIME_ARG, NodeDispatch::LifetimeArg),
+    (ASSOC_TYPE_ARG, NodeDispatch::AssocTypeArg),
+    (PATH_TYPE, NodeDispatch::PathType),
+    (REF_TYPE, NodeDispatch::RefType),
+    (PTR_TYPE, NodeDispatch::PtrType),
+    (TUPLE_TYPE, NodeDispatch::TupleType),
+    (PAREN_TYPE, NodeDispatch::ParenType),
+    (ARRAY_TYPE, NodeDispatch::ArrayType),
+    (SLICE_TYPE, NodeDispatch::SliceType),
+    (FN_PTR_TYPE, NodeDispatch::FnPtrType),
+    (FOR_TYPE, NodeDispatch::ForType),
+    (IMPL_TRAIT_TYPE, NodeDispatch::ImplOrDynTraitType),
+    (DYN_TRAIT_TYPE, NodeDispatch::ImplOrDynTraitType),
+    (NEVER_TYPE, NodeDispatch::NeverOrInferType),
+    (INFER_TYPE, NodeDispatch::NeverOrInferType),
+    (MACRO_TYPE, NodeDispatch::MacroExpansion),
+    (MACRO_EXPR, NodeDispatch::MacroExpansion),
+    (MACRO_PAT, NodeDispatch::MacroExpansion),
+    (MACRO_STMTS, NodeDispatch::MacroExpansion),
+    (PATTERN_TYPE, NodeDispatch::PatternType),
+    (REFINED_TYPE, NodeDispatch::RefinedType),
+    (EFFECT_ROW, NodeDispatch::EffectRow),
+    (RECORD_TYPE, NodeDispatch::RecordType),
+    (UNION_TYPE, NodeDispatch::UnionType),
+    (IN_REGION_TYPE, NodeDispatch::InRegionType),
+    (UNSAFE_BINDER_TYPE, NodeDispatch::UnsafeBinderType),
+    (ABI, NodeDispatch::Abi),
+    (TYPE_BOUND_LIST, NodeDispatch::TypeBoundList),
+    (TYPE_BOUND, NodeDispatch::TypeBound),
+    (USE_BOUND_GENERIC_ARGS, NodeDispatch::UseBoundGenericArgs),
+    (VISIBILITY_INNER, NodeDispatch::VisibilityInner),
+    (FOR_BINDER, NodeDispatch::ForBinder),
+    (GENERIC_PARAM_LIST, NodeDispatch::GenericParamList),
+    (LIFETIME_PARAM, NodeDispatch::LifetimeParam),
+    (TYPE_PARAM, NodeDispatch::TypeParam),
+    (CONST_PARAM, NodeDispatch::ConstParam),
+    (WHERE_CLAUSE, NodeDispatch::WhereClause),
+    (WHERE_PRED, NodeDispatch::WherePred),
+    (FORMAT_ARGS_ARG, NodeDispatch::FormatArgsArg),
+    (PARAM_LIST, NodeDispatch::ParamList),
+    (PARAM, NodeDispatch::Param),
+    (USING_CLAUSE, NodeDispatch::UsingClause),
+    (USING_PARAM, NodeDispatch::UsingParam),
+    (SELF_PARAM, NodeDispatch::SelfParam),
+    (ATTR, NodeDispatch::Attr),
+    (PATH_META, NodeDispatch::PathMeta),
+    (KEY_VALUE_META, NodeDispatch::KeyValueMeta),
+    (TOKEN_TREE_META, NodeDispatch::TokenTreeMeta),
+    (UNSAFE_META, NodeDispatch::UnsafeMeta),
+    (CFG_META, NodeDispatch::CfgMeta),
+    (CFG_ATTR_META, NodeDispatch::CfgAttrMeta),
+    (CFG_ATOM, NodeDispatch::CfgAtom),
+    (CFG_COMPOSITE, NodeDispatch::CfgComposite),
+    (VISIBILITY, NodeDispatch::Visibility),
+    (RECORD_FIELD_LIST, NodeDispatch::FieldList),
+    (TUPLE_FIELD_LIST, NodeDispatch::FieldList),
+    (RECORD_FIELD, NodeDispatch::Field),
+    (TUPLE_FIELD, NodeDispatch::Field),
+    (VARIANT_LIST, NodeDispatch::VariantList),
+    (VARIANT, NodeDispatch::Variant),
+    (ASSOC_ITEM_LIST, NodeDispatch::AssocItemList),
+    (MACHINE_TRANSITION, NodeDispatch::MachineTransition),
+    (MACHINE_STATE, NodeDispatch::MachineState),
+    (STMT_LIST, NodeDispatch::StmtList),
+    (BLOCK_EXPR, NodeDispatch::BlockExpr),
+    (TRY_BLOCK_MODIFIER, NodeDispatch::TryBlockModifier),
+    (LABEL, NodeDispatch::Label),
+    (LET_STMT, NodeDispatch::LetStmt),
+    (REGION_STMT, NodeDispatch::RegionStmt),
+    (WITH_BINDING, NodeDispatch::WithBinding),
+    (WITH_EXPR, NodeDispatch::WithExpr),
+    (LET_ELSE, NodeDispatch::LetElse),
+    (EXPR_STMT, NodeDispatch::ExprStmt),
+    (MATCH_GUARD, NodeDispatch::MatchGuard),
+    (ASM_OPERAND_NAMED, NodeDispatch::AsmOperandNamed),
+    (ASM_CLOBBER_ABI, NodeDispatch::AsmClobberAbi),
+    (ASM_OPTIONS, NodeDispatch::AsmOptions),
+    (MACRO_CALL, NodeDispatch::MacroCall),
+    (PATH_EXPR, NodeDispatch::Expr(ExprNode::PathExpr)),
+    (PAREN_EXPR, NodeDispatch::Expr(ExprNode::ParenExpr)),
+    (TUPLE_EXPR, NodeDispatch::Expr(ExprNode::TupleExpr)),
+    (ARRAY_EXPR, NodeDispatch::Expr(ExprNode::ArrayExpr)),
+    (ARG_LIST, NodeDispatch::Expr(ExprNode::ArgList)),
+    (CALL_EXPR, NodeDispatch::Expr(ExprNode::CallExpr)),
+    (METHOD_CALL_EXPR, NodeDispatch::Expr(ExprNode::MethodCallExpr)),
+    (FIELD_EXPR, NodeDispatch::Expr(ExprNode::FieldExpr)),
+    (INDEX_EXPR, NodeDispatch::Expr(ExprNode::IndexExpr)),
+    (PREFIX_EXPR, NodeDispatch::Expr(ExprNode::PrefixExpr)),
+    (REF_EXPR, NodeDispatch::Expr(ExprNode::RefExpr)),
+    (BIN_EXPR, NodeDispatch::Expr(ExprNode::BinExpr)),
+    (CAST_EXPR, NodeDispatch::Expr(ExprNode::CastExpr)),
+    (RANGE_EXPR, NodeDispatch::Expr(ExprNode::RangeExpr)),
+    (RECORD_EXPR, NodeDispatch::Expr(ExprNode::RecordExpr)),
+    (RECORD_EXPR_FIELD_LIST, NodeDispatch::Expr(ExprNode::RecordExprFieldList)),
+    (RECORD_EXPR_FIELD, NodeDispatch::Expr(ExprNode::RecordExprField)),
+    (IF_EXPR, NodeDispatch::Expr(ExprNode::IfExpr)),
+    (LET_EXPR, NodeDispatch::Expr(ExprNode::LetExpr)),
+    (MATCH_EXPR, NodeDispatch::Expr(ExprNode::MatchExpr)),
+    (MATCH_ARM_LIST, NodeDispatch::Expr(ExprNode::MatchArmList)),
+    (MATCH_ARM, NodeDispatch::Expr(ExprNode::MatchArm)),
+    (LOOP_EXPR, NodeDispatch::Expr(ExprNode::LoopExpr)),
+    (WHILE_EXPR, NodeDispatch::Expr(ExprNode::WhileExpr)),
+    (FOR_EXPR, NodeDispatch::Expr(ExprNode::ForExpr)),
+    (BREAK_EXPR, NodeDispatch::Expr(ExprNode::BreakExpr)),
+    (CONTINUE_EXPR, NodeDispatch::Expr(ExprNode::ContinueExpr)),
+    (RETURN_EXPR, NodeDispatch::Expr(ExprNode::ReturnExpr)),
+    (BECOME_EXPR, NodeDispatch::Expr(ExprNode::BecomeExpr)),
+    (YIELD_EXPR, NodeDispatch::Expr(ExprNode::YieldExpr)),
+    (TRY_EXPR, NodeDispatch::Expr(ExprNode::TryExpr)),
+    (AWAIT_EXPR, NodeDispatch::Expr(ExprNode::AwaitExpr)),
+    (DO_EXPR, NodeDispatch::Expr(ExprNode::DoExpr)),
+    (DEFER_EXPR, NodeDispatch::Expr(ExprNode::DeferExpr)),
+    (ERRDEFER_EXPR, NodeDispatch::Expr(ExprNode::ErrdeferExpr)),
+    (CLOSURE_EXPR, NodeDispatch::Expr(ExprNode::ClosureExpr)),
+    (FORMAT_ARGS_EXPR, NodeDispatch::Expr(ExprNode::FormatArgsExpr)),
+    (UNDERSCORE_EXPR, NodeDispatch::Expr(ExprNode::UnderscoreExpr)),
+    (ASM_EXPR, NodeDispatch::Expr(ExprNode::AsmExpr)),
+    (OFFSET_OF_EXPR, NodeDispatch::Expr(ExprNode::OffsetOfExpr)),
+    (INCLUDE_BYTES_EXPR, NodeDispatch::Expr(ExprNode::IncludeBytesExpr)),
+    (YEET_EXPR, NodeDispatch::Expr(ExprNode::YeetExpr)),
+    (UNSAFE_BINDER_CAST_EXPR, NodeDispatch::Expr(ExprNode::UnsafeBinderCastExpr)),
+    (ERROR, NodeDispatch::Expr(ExprNode::Error)),
+    (IDENT_PAT, NodeDispatch::Pat(PatNode::IdentPat)),
+    (WILDCARD_PAT, NodeDispatch::Pat(PatNode::WildcardPat)),
+    (REST_PAT, NodeDispatch::Pat(PatNode::RestPat)),
+    (TUPLE_PAT, NodeDispatch::Pat(PatNode::TuplePat)),
+    (TUPLE_STRUCT_PAT, NodeDispatch::Pat(PatNode::TupleStructPat)),
+    (PAREN_PAT, NodeDispatch::Pat(PatNode::ParenPat)),
+    (REF_PAT, NodeDispatch::Pat(PatNode::RefPat)),
+    (BOX_PAT, NodeDispatch::Pat(PatNode::BoxPat)),
+    (LITERAL_PAT, NodeDispatch::Pat(PatNode::LiteralPat)),
+    (REGEX_PAT, NodeDispatch::Pat(PatNode::RegexPat)),
+    (PATH_PAT, NodeDispatch::Pat(PatNode::PathPat)),
+    (RECORD_PAT, NodeDispatch::Pat(PatNode::RecordPat)),
+    (RECORD_PAT_FIELD_LIST, NodeDispatch::Pat(PatNode::RecordPatFieldList)),
+    (RECORD_PAT_FIELD, NodeDispatch::Pat(PatNode::RecordPatField)),
+    (OR_PAT, NodeDispatch::Pat(PatNode::OrPat)),
+    (SLICE_PAT, NodeDispatch::Pat(PatNode::SlicePat)),
+    (RANGE_PAT, NodeDispatch::Pat(PatNode::RangePat)),
+    (NOT_NULL, NodeDispatch::Pat(PatNode::NotNull)),
+    (CONST_BLOCK_PAT, NodeDispatch::Pat(PatNode::ConstBlockPat)),
+    (DEREF_PAT, NodeDispatch::Pat(PatNode::DerefPat)),
+    (GUARD_PAT, NodeDispatch::Pat(PatNode::GuardPat)),
+    (CFG_PRED_PAT, NodeDispatch::Pat(PatNode::CfgPredPat)),
+]);
 
 fn root_kind(kind: SyntaxKind) -> Option<ItemKind> {
     let item = crate::lower::item_kind(kind, None)?;
@@ -955,59 +966,55 @@ fn is_binder(kind: SyntaxKind) -> bool {
     )
 }
 
-static BIN_OP: [Option<(BinOp, bool)>; SyntaxKind::__LAST as usize + 1] = {
-    let mut table = [None; SyntaxKind::__LAST as usize + 1];
-    table[PLUS as usize] = Some((BinOp::Add, false));
-    table[MINUS as usize] = Some((BinOp::Sub, false));
-    table[STAR as usize] = Some((BinOp::Mul, false));
-    table[SLASH as usize] = Some((BinOp::Div, false));
-    table[PERCENT as usize] = Some((BinOp::Rem, false));
-    table[AMP as usize] = Some((BinOp::BitAnd, false));
-    table[PIPE as usize] = Some((BinOp::BitOr, false));
-    table[CARET as usize] = Some((BinOp::BitXor, false));
-    table[SHL as usize] = Some((BinOp::Shl, false));
-    table[SHR as usize] = Some((BinOp::Shr, false));
-    table[EQ2 as usize] = Some((BinOp::Eq, false));
-    table[NEQ as usize] = Some((BinOp::Ne, false));
-    table[L_ANGLE as usize] = Some((BinOp::Lt, false));
-    table[LTEQ as usize] = Some((BinOp::Le, false));
-    table[R_ANGLE as usize] = Some((BinOp::Gt, false));
-    table[GTEQ as usize] = Some((BinOp::Ge, false));
-    table[AMP2 as usize] = Some((BinOp::And, false));
-    table[PIPE2 as usize] = Some((BinOp::Or, false));
-    table[PLUSEQ as usize] = Some((BinOp::Add, true));
-    table[MINUSEQ as usize] = Some((BinOp::Sub, true));
-    table[STAREQ as usize] = Some((BinOp::Mul, true));
-    table[SLASHEQ as usize] = Some((BinOp::Div, true));
-    table[PERCENTEQ as usize] = Some((BinOp::Rem, true));
-    table[AMPEQ as usize] = Some((BinOp::BitAnd, true));
-    table[PIPEEQ as usize] = Some((BinOp::BitOr, true));
-    table[CARETEQ as usize] = Some((BinOp::BitXor, true));
-    table[SHLEQ as usize] = Some((BinOp::Shl, true));
-    table[SHREQ as usize] = Some((BinOp::Shr, true));
-    table
-};
+static BIN_OP: [Option<(BinOp, bool)>; SYNTAX_KINDS] = syntax_table(None, &[
+    (PLUS, Some((BinOp::Add, false))),
+    (MINUS, Some((BinOp::Sub, false))),
+    (STAR, Some((BinOp::Mul, false))),
+    (SLASH, Some((BinOp::Div, false))),
+    (PERCENT, Some((BinOp::Rem, false))),
+    (AMP, Some((BinOp::BitAnd, false))),
+    (PIPE, Some((BinOp::BitOr, false))),
+    (CARET, Some((BinOp::BitXor, false))),
+    (SHL, Some((BinOp::Shl, false))),
+    (SHR, Some((BinOp::Shr, false))),
+    (EQ2, Some((BinOp::Eq, false))),
+    (NEQ, Some((BinOp::Ne, false))),
+    (L_ANGLE, Some((BinOp::Lt, false))),
+    (LTEQ, Some((BinOp::Le, false))),
+    (R_ANGLE, Some((BinOp::Gt, false))),
+    (GTEQ, Some((BinOp::Ge, false))),
+    (AMP2, Some((BinOp::And, false))),
+    (PIPE2, Some((BinOp::Or, false))),
+    (PLUSEQ, Some((BinOp::Add, true))),
+    (MINUSEQ, Some((BinOp::Sub, true))),
+    (STAREQ, Some((BinOp::Mul, true))),
+    (SLASHEQ, Some((BinOp::Div, true))),
+    (PERCENTEQ, Some((BinOp::Rem, true))),
+    (AMPEQ, Some((BinOp::BitAnd, true))),
+    (PIPEEQ, Some((BinOp::BitOr, true))),
+    (CARETEQ, Some((BinOp::BitXor, true))),
+    (SHLEQ, Some((BinOp::Shl, true))),
+    (SHREQ, Some((BinOp::Shr, true))),
+]);
 
 fn bin_op(kind: SyntaxKind) -> Option<(BinOp, bool)> {
     BIN_OP.get(kind as usize).copied().flatten()
 }
 
-static SIG_FLAGS: [u32; SyntaxKind::__LAST as usize + 1] = {
-    let mut table = [0; SyntaxKind::__LAST as usize + 1];
-    table[CONST_KW as usize] = sig::CONST;
-    table[ASYNC_KW as usize] = sig::ASYNC;
-    table[UNSAFE_KW as usize] = sig::UNSAFE;
-    table[DEFAULT_KW as usize] = sig::DEFAULT;
-    table[SAFE_KW as usize] = sig::SAFE;
-    table[GEN_KW as usize] = sig::GEN;
-    table[AUTO_KW as usize] = sig::AUTO;
-    table[BANG as usize] = sig::NEGATIVE;
-    table[MUT_KW as usize] = sig::MUT;
-    table[UNDERSCORE as usize] = sig::UNDERSCORE;
-    table[PURE_KW as usize] = sig::PURE;
-    table[COMPTIME_KW as usize] = sig::COMPTIME;
-    table
-};
+static SIG_FLAGS: [u32; SYNTAX_KINDS] = syntax_table(0, &[
+    (CONST_KW, sig::CONST),
+    (ASYNC_KW, sig::ASYNC),
+    (UNSAFE_KW, sig::UNSAFE),
+    (DEFAULT_KW, sig::DEFAULT),
+    (SAFE_KW, sig::SAFE),
+    (GEN_KW, sig::GEN),
+    (AUTO_KW, sig::AUTO),
+    (BANG, sig::NEGATIVE),
+    (MUT_KW, sig::MUT),
+    (UNDERSCORE, sig::UNDERSCORE),
+    (PURE_KW, sig::PURE),
+    (COMPTIME_KW, sig::COMPTIME),
+]);
 
 impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
     pub(crate) fn new(
@@ -1031,20 +1038,20 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
         scratch: Alloc<'s>,
     ) -> Machine<'t, 'c, 'a, 's> {
         let mut out = Columns::new_in(alloc);
-        out.head[head::MODE] = match mode {
+        let mode_code = match mode {
             Mode::Signature => 0,
             Mode::Body => 1,
             Mode::AnonConst => 2,
             Mode::Type => 3,
         };
-        out.head[head::EDITION] = u32::from(edition.byte());
-        out.head[head::FLAGS] = 0;
-        out.head[head::VERIFICATION] = u32::from(super::verification(text, cfg).is_enabled());
-        out.head[head::CFG_OUT] = 0;
-        out.head[head::ITEM_LEN] = idx(text.len());
+        set_word(&mut out.head, head::MODE, mode_code);
+        set_word(&mut out.head, head::EDITION, u32::from(edition.byte()));
+        set_word(&mut out.head, head::FLAGS, 0);
+        set_word(&mut out.head, head::VERIFICATION, u32::from(super::verification(text, cfg).is_enabled()));
+        set_word(&mut out.head, head::CFG_OUT, 0);
+        set_word(&mut out.head, head::ITEM_LEN, idx(text.len()));
         for word in [head::GENERICS, head::WHERE, head::ATTRS, head::PARAMS, head::FIELDS, head::BOUNDS, head::ITEMS] {
-            out.head[word] = 0;
-            out.head[word + 1] = 0;
+            set_pair(&mut out.head, word, 0, 0);
         }
         let buffers = MachineBuffers {
             format_depth: 0,
@@ -1344,11 +1351,12 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             columns.mark_starts.reserve(marks);
             columns.mark_bytes.reserve(marks.saturating_mul(blaze_expand::origin_column::MARK));
         }
+        let mut ranges = guard(cap::Vec::<Range>::new(), self.scratch);
         with alloc = self.scratch {
+            ranges.reserve(word_count);
             self.buffers.0.words.reserve(word_count);
             self.buffers.0.template_sites.reserve(sites);
         }
-        let mut ranges = with alloc = self.scratch { guard(cap::Vec::<Range>::with_capacity(word_count), self.scratch) };
         with alloc = alloc {
             self.out.buffers.0.expansion_calls.push(request.range);
             self.out.buffers.0.expansion_keys.push(out.key);
@@ -1411,14 +1419,14 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
         }
         if self.mode == Mode::AnonConst {
             if let Some(v) = self.vals.0.iter().rev().find(|v| v.v == V::Expr) {
-                self.out.head[head::ROOT] = v.id;
+                set_word(&mut self.out.head, head::ROOT, v.id);
             }
         }
         // A lone type's root: the last type made, as an anonymous constant's is its last
         // expression (each inner type's value is taken by its parent).
         if self.mode == Mode::Type {
             if let Some(v) = self.vals.0.iter().rev().find(|v| v.v == V::Type) {
-                self.out.head[head::TY] = v.id;
+                set_word(&mut self.out.head, head::TY, v.id);
             }
         }
         Ok(ZirBody { columns: self.out, item: self.text })
@@ -1688,7 +1696,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
         } else {
             self.vals.0.truncate(f.base as usize);
             if self.buffers.0.frames.len() == self.root_depth {
-                self.out.head[head::CFG_OUT] = 1;
+                set_word(&mut self.out.head, head::CFG_OUT, 1);
             }
         }
         self.cleanup(&f);
@@ -1887,7 +1895,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
     }
 
     pub(crate) fn verification(&self) -> parser::VerificationEnabled {
-        parser::VerificationEnabled::from_bool(self.out.head[head::VERIFICATION] == 1)
+        parser::VerificationEnabled::from_bool(self.out.head.get(head::VERIFICATION) == Some(&1))
     }
 
     fn on_token(&mut self, kind: SyntaxKind, range: Range) {
@@ -1901,7 +1909,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
         } else if kind == EQ && matches!(parent, CONST | STATIC) && depth == root && mode == Mode::Signature {
             top.flags |= F_EQ;
             if parent == STATIC {
-                self.out.head[head::FN_TEXT_PREFIX] = range.start;
+                set_word(&mut self.out.head, head::FN_TEXT_PREFIX, range.start);
             }
         } else if matches!(parent, BLOCK_EXPR | CLOSURE_EXPR) || (parent == FN && depth == root) {
             if kind == ASYNC_KW {
@@ -5248,7 +5256,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
         };
         let body = root.block.is_some() || f.flags & F_EQ != 0;
         if let (ItemKind::Fn, Some(block)) = (item, root.block) {
-            self.out.head[head::FN_TEXT_PREFIX] = block.start;
+            set_word(&mut self.out.head, head::FN_TEXT_PREFIX, block.start);
         }
         let mut flags = root.flags;
         if item == ItemKind::Fn {
@@ -5308,18 +5316,16 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
         };
         self.done(f);
         let h = &mut self.out.head;
-        h[head::SYNTAX] = u32::from(u16::from(f.kind));
-        h[head::FLAGS] = flags;
-        h[head::EFFECT_ROW] = opt(root.effect_row);
-        h[head::MACHINE] = opt(machine_row);
+        set_word(h, head::SYNTAX, u32::from(u16::from(f.kind)));
+        set_word(h, head::FLAGS, flags);
+        set_word(h, head::EFFECT_ROW, opt(root.effect_row));
+        set_word(h, head::MACHINE, opt(machine_row));
         if let Some((start, end)) = delegate {
-            h[head::DELEGATE] = start;
-            h[head::DELEGATE + 1] = end;
+            set_pair(h, head::DELEGATE, start, end);
         }
-        let set_list = |h: &mut crate::body::view::Head, word: usize, l: Option<List>| {
+        let set_list = |h: &mut Head, word: usize, l: Option<List>| {
             if let Some(l) = l {
-                h[word] = l.start;
-                h[word + 1] = l.len;
+                set_pair(h, word, l.start, l.len);
             }
         };
         set_list(h, head::ATTRS, Some(attrs));
@@ -5330,26 +5336,26 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
         set_list(h, head::ITEMS, root.items);
         if let Some((l, shape)) = root.fields {
             set_list(h, head::FIELDS, Some(l));
-            h[head::SHAPE] = shape.map_or(NONE, |s| shape_bits(s) as u32);
+            set_word(h, head::SHAPE, shape.map_or(NONE, |s| u32::from(shape_bits(s))));
         } else if matches!(item, ItemKind::Struct | ItemKind::Union) {
-            h[head::SHAPE] = shape_bits(Shape::Unit) as u32;
+            set_word(h, head::SHAPE, u32::from(shape_bits(Shape::Unit)));
         }
-        h[head::NAME] = name;
+        set_word(h, head::NAME, name);
         let (vis_code, vis_path) = root.vis.unwrap_or(Vis::Private).encode();
-        h[head::VIS] = vis_code as u32;
-        h[head::VIS + 1] = vis_path;
+        set_pair(h, head::VIS, u32::from(vis_code), vis_path);
         if let Some(abi) = root.abi {
-            (h[head::ABI], h[head::ABI + 1]) =
+            let (start, end) =
                 if abi.node.a == 1 { (abi.range.start, abi.range.end) } else { (NONE - 1, NONE - 1) };
+            set_pair(h, head::ABI, start, end);
         }
         match item {
-            ItemKind::Fn => h[head::TY] = opt(root.ret),
+            ItemKind::Fn => set_word(h, head::TY, opt(root.ret)),
             ItemKind::Impl if root.has_for => {
-                h[head::TRAIT] = opt(root.t0);
-                h[head::SELF_TY] = opt(root.t1);
+                set_word(h, head::TRAIT, opt(root.t0));
+                set_word(h, head::SELF_TY, opt(root.t1));
             }
-            ItemKind::Impl => h[head::SELF_TY] = opt(root.t0),
-            ItemKind::Type | ItemKind::Const | ItemKind::Static => h[head::TY] = opt(root.t0),
+            ItemKind::Impl => set_word(h, head::SELF_TY, opt(root.t0)),
+            ItemKind::Type | ItemKind::Const | ItemKind::Static => set_word(h, head::TY, opt(root.t0)),
             ItemKind::Struct | ItemKind::Enum | ItemKind::Union | ItemKind::Trait | ItemKind::Mod
             | ItemKind::Use | ItemKind::MacroDef | ItemKind::MacroCall | ItemKind::ExternBlock
             | ItemKind::ExternCrate | ItemKind::Variant | ItemKind::Field | ItemKind::MacroRules
@@ -5371,7 +5377,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                     self.diag(DiagKind::Syntax, a.path.raw());
                     continue;
                 }
-                self.out.head[head::REPR] = i;
+                set_word(&mut self.out.head, head::REPR, i);
             }
         }
     }
@@ -5421,7 +5427,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
     }
 
     fn body_root_in(&mut self, f: &Frame, r: Range, item: ItemKind) using alloc: Alloc<'_> {
-        self.out.head[head::SYNTAX] = u32::from(u16::from(f.kind));
+        set_word(&mut self.out.head, head::SYNTAX, u32::from(u16::from(f.kind)));
         match item {
             ItemKind::Fn => {
                 let params = self.list_of(f, L::Params).map(|l| l.0);
@@ -5437,8 +5443,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                     (V::SpecRecommends, head::RECOMMENDS),
                 ] {
                     if let Some(v) = self.first(f, kind) {
-                        self.out.head[word] = v.id;
-                        self.out.head[word + 1] = v.node.a;
+                        set_pair(&mut self.out.head, word, v.id, v.node.a);
                     }
                 }
                 let mut body_flags = sig::with_fn_mode(0, self.fn_mode(f));
@@ -5450,7 +5455,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                     body_flags |= sig::GEN;
                 }
                 if f.flags & (F_ASYNC | F_GEN) != 0 {
-                    self.out.head[head::TY] = ret;
+                    set_word(&mut self.out.head, head::TY, ret);
                 }
                 if f.flags & F_PURE != 0 {
                     body_flags |= sig::PURE;
@@ -5458,9 +5463,9 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 if f.flags & F_COMPTIME != 0 {
                     body_flags |= sig::COMPTIME;
                 }
-                self.out.head[head::FLAGS] = body_flags;
+                set_word(&mut self.out.head, head::FLAGS, body_flags);
                 let ensures_ret = if f.aux != NONE { f.aux } else { ret_pat };
-                self.out.head[head::ENSURES_RET] = ensures_ret;
+                set_word(&mut self.out.head, head::ENSURES_RET, ensures_ret);
                 let Some(body) = body else { return };
                 let params = params.unwrap_or(List { start: 0, len: 0 });
                 let mut pats = crate::scratch::vector::<u32>(alloc);
@@ -5480,15 +5485,14 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 } else {
                     (ExprId(body.id), self.put_ids_of(&pats))
                 };
-                self.out.head[head::ROOT] = root.0;
-                self.out.head[head::PARAMS] = pats.start;
-                self.out.head[head::PARAMS + 1] = pats.len;
+                set_word(&mut self.out.head, head::ROOT, root.0);
+                set_pair(&mut self.out.head, head::PARAMS, pats.start, pats.len);
             }
             ItemKind::Const | ItemKind::Static => {
                 let body = self.first(f, V::Expr);
                 self.done(f);
                 if let Some(body) = body {
-                    self.out.head[head::ROOT] = body.id;
+                    set_word(&mut self.out.head, head::ROOT, body.id);
                 }
             }
             ItemKind::Struct | ItemKind::Enum | ItemKind::Union | ItemKind::Trait | ItemKind::Mod
