@@ -395,7 +395,7 @@
     {
       "lane": "H450",
       "severity": "P2",
-      "summary": "The workspace manifest selects Rust 2024. Frozen sequence PHF helpers retain four const numeric casts. Token, range and table indexing still relies on internal bounds.",
+      "summary": "The workspace manifest selects Rust 2024. Token, range and table indexing still relies on internal bounds.",
       "files": [
         "crates/blaze-lint/src/sequences.rs",
         "crates/blaze-lint/src/engine.rs",
@@ -445,6 +445,7 @@
     "H514 Pass 15 raises rule 140 to v4, rule 142 to v6, rule 143 to v5 and rule 144 to v7. Container checks distinguish trait implementations from loops. Method labels require a self receiver in the declaring impl. Arithmetic checks recognize grouped numeric types and avoid inferring call results from arguments. Effect fixes accept trailing capability and contract clauses. Static review only.",
     "H514 Pass 16 raises rule 142 to v7, rule 143 to v6 and rule 144 to v8. Method labels use only inherent impls. Argument splitting skips commas inside qualified paths. Arithmetic checks distinguish turbofish calls from grouped operands after comparisons and match arm arrows. Container checks respect destructured bindings in let statements, conditions, loops and match arms. Static review only.",
     "H542 adds Blaze edition rules 145–147 for async and await, legacy proof syntax and ad hoc const or Safe prefixes. The RuleSet key advances to v28. Generic impl probes stop at the next generic impl. Angle pairing stops at sibling declarations, equality and fat arrows. Async block suppressions include expression continuations. Library-root shadowing distinguishes grouped identity imports and extern crate aliases. All three rules emit guidance only (Plan::None) and skip macro inputs. The proof rule recommends proof fn with an ensures clause for trait and quotient laws, and plain pure fn or ghost fn for spec fn. Suppressions cover long generic headers, function-type effect rows and where const predicates through the item body. Evaluated macro lookup normalizes raw identifiers and checks local module and import bindings for relative library paths. Static review only.",
-    "H542 Footguns 3 and 4 raise ambiguous_positional_args to v8 and unchecked_int_arith to v7. Seven ordered pairs are exempt only in runs of two. An underscore opts out the pair or the individual position in a longer run. Arithmetic guidance explains release overflow traps, the panic effect, IntPatTy bounds and explicit overflow methods. Static checks only."
+    "H542 Footguns 3 and 4 raise ambiguous_positional_args to v8 and unchecked_int_arith to v7. Seven ordered pairs are exempt only in runs of two. An underscore opts out the pair or the individual position in a longer run. Arithmetic guidance explains release overflow traps, the panic effect, IntPatTy bounds and explicit overflow methods. Static checks only.",
+    "H564b Removed all 40 real unwrap/expect calls across src/ and tests/prevention.rs and replaced all 16 real glob imports with explicit imports. Removed all 6 numeric as casts in rules/query_option.rs and sequences.rs using u64::from_le_bytes and crate::zero_extend for const PHF helpers. Static review only. No builds or tests ran."
   ]
 }

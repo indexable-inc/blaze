@@ -72,6 +72,14 @@ pub(super) const CHECKS: &[Check] = &CHECK_LIST;
 pub(super) const IDS: &[blaze_lint_defs::LintId] = &ID_LIST;
 pub(super) const MASKS: [u128; crate::wave1::OTHER_CLASS + 1] = crate::wave1::spec_masks(&SPECS);
 
+use Check::{
+    BreakWithLabelAndLoop, DefaultFnTypeParameter, DocMasked, DropBounds, DynDrop, Ellipsis,
+    ForLoopsOverFallibles, ImportBraces, InvalidMacroExport, InvalidNanComparisons,
+    IrrefutableLet, MacroUse, MissingAbi, NegativeLiteral, NoMangleConst, OverflowingLiteral,
+    RawBorrow, UnsafeAttribute, UnsafeExtern, UnstableFeatures, UnusedUnsafe,
+    VarargsWithoutPattern,
+};
+
 pub(super) fn check(
     check: Check,
     v: Tokens<'_>,
@@ -79,8 +87,6 @@ pub(super) fn check(
     in_use: bool,
     _function_end: Option<usize>,
 ) -> Option<Span> {
-    use Check::*;
-
     match check {
         MissingAbi => {
             matches!(v.at(i + 1), "fn" | "{").then(|| v.span(i, i))
@@ -204,8 +210,6 @@ fn unused_unsafe(v: Tokens<'_>, i: usize) -> Option<Span> {
 }
 
 fn attribute(check: Check, v: Tokens<'_>, i: usize) -> Option<Span> {
-    use Check::*;
-
     if v.toks[i].in_attr() {
         return None;
     }

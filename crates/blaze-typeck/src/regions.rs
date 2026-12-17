@@ -689,9 +689,13 @@ impl<A: Allocator> LifetimeParams<A> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::ids::{FnPtrHeader, List, Mutbl, UintTy};
-    use crate::portable::PortableTys;
+    use super::{
+        Arity, Count, Group, LifetimeParams, NotKnown, Numbering, Region, RegionCol, RegionError,
+        Unknown, each_slot_node, region_arity, slots,
+    };
+    use crate::ids::{FnPtrHeader, ItemKey, List, Mutbl, Name, UintTy};
+    use crate::portable::{PNode, PTy, PortableTys};
+    use crate::tests::{failure, success};
     use blaze_own::Alloc;
 
     const FOO: ItemKey = ItemKey(0xf00);
@@ -731,7 +735,7 @@ mod tests {
         let t = table();
         let view = t.view();
         let past = PTy(u32::MAX);
-        assert_eq!(lay(&t, past, &[]).unwrap_err(), RegionError::TableNode(past));
+        assert_eq!(failure(lay(&t, past, &[])), RegionError::TableNode(past));
         assert_eq!(view.region_list(List::EMPTY), Ok(&[][..]));
         for list in [List { start: 0, len: 1 }, List { start: u32::MAX, len: 1 }] {
             assert_eq!(view.region_list(list), Err(RegionError::TableList(list)));
@@ -739,11 +743,11 @@ mod tests {
     }
 
     fn reference(t: &mut PortableTys<'_>, to: PTy) -> PTy {
-        t.intern(PNode::Ref(Mutbl::Not, to)).unwrap()
+        success(t.intern(PNode::Ref(Mutbl::Not, to)))
     }
 
     fn u8_ty(t: &mut PortableTys<'_>) -> PTy {
-        t.intern(PNode::Uint(UintTy::U8)).unwrap()
+        success(t.intern(PNode::Uint(UintTy::U8)))
     }
 
     fn lay(t: &PortableTys<'_>, ty: PTy, col: &[Region]) -> Result<RegionCol<Alloc<'static>>, RegionError> {
@@ -753,13 +757,12 @@ mod tests {
     /// The node order of each slot of `ty`: which node laid it.
     fn assert_slot_nodes(t: &PortableTys<'_>, ty: PTy, expected: &[PTy]) {
         let mut slots = expected.iter().copied();
-        each_slot_node(t.view(), ty, &Toy, blaze_own::testing::heap().alloc(), &mut |n, _, own| {
+        success(each_slot_node(t.view(), ty, &Toy, blaze_own::testing::heap().alloc(), &mut |n, _, own| {
             for _ in 0..own {
                 assert_eq!(slots.next(), Some(n));
             }
             Ok(())
-        })
-        .unwrap();
+        }));
         assert_eq!(slots.next(), None);
     }
 
@@ -767,9 +770,9 @@ mod tests {
     #[test]
     fn ref_to_adt_with_two_lifetimes() {
         let mut t = table();
-        let p = t.intern(PNode::Param(0)).unwrap();
-        let args = t.intern_list(&[p]).unwrap();
-        let foo = t.intern(PNode::Adt(FOO, args)).unwrap();
+        let p = success(t.intern(PNode::Param(0)));
+        let args = success(t.intern_list(&[p]));
+        let foo = success(t.intern(PNode::Adt(FOO, args)));
         let r = reference(&mut t, foo);
         assert_eq!(region_arity(r, PNode::Ref(Mutbl::Not, foo), &Toy), Ok(1));
         assert_eq!(region_arity(foo, PNode::Adt(FOO, args), &Toy), Ok(2));
@@ -777,7 +780,7 @@ mod tests {
         assert_eq!(slots(t.view(), r, &Toy, blaze_own::testing::heap().alloc()), Ok(3));
         assert_slot_nodes(&t, r, &[r, foo, foo]);
         let (a, b, c) = (Region::Param(0), Region::Param(1), Region::Param(2));
-        let col = lay(&t, r, &[a, b, c]).unwrap();
+        let col = success(lay(&t, r, &[a, b, c]));
         assert_eq!(col.own(), [a]);
         assert_eq!(col.child(0), Some(&[b, c][..]));
         assert_eq!(col.child(1), None);
@@ -789,13 +792,13 @@ mod tests {
         let mut t = table();
         let u = u8_ty(&mut t);
         let r = reference(&mut t, u);
-        let io = t.intern_list(&[r, r]).unwrap();
-        let f = t.intern(PNode::FnPtr(io, FnPtrHeader::RUST)).unwrap();
+        let io = success(t.intern_list(&[r, r]));
+        let f = success(t.intern(PNode::FnPtr(io, FnPtrHeader::RUST)));
         assert_eq!(region_arity(f, PNode::FnPtr(io, FnPtrHeader::RUST), &Toy), Ok(0));
         assert_eq!(slots(t.view(), f, &Toy, blaze_own::testing::heap().alloc()), Ok(2));
         assert_slot_nodes(&t, f, &[r, r]);
         let late = Region::Late { binder: 0, var: 0 };
-        let col = lay(&t, f, &[late, late]).unwrap();
+        let col = success(lay(&t, f, &[late, late]));
         assert!(col.own().is_empty());
         assert_eq!(col.children(), 2);
         assert_eq!(col.child(0), Some(&[late][..]));
@@ -806,11 +809,11 @@ mod tests {
     #[test]
     fn trait_object_has_one() {
         let mut t = table();
-        let principal = t.intern(PNode::ExTrait(TR, List::EMPTY)).unwrap();
-        let d = t.dynamic(&[principal]).unwrap();
+        let principal = success(t.intern(PNode::ExTrait(TR, List::EMPTY)));
+        let d = success(t.dynamic(&[principal]));
         assert_eq!(slots(t.view(), d, &Toy, blaze_own::testing::heap().alloc()), Ok(1));
         assert_slot_nodes(&t, d, &[d]);
-        assert_eq!(lay(&t, d, &[Region::Param(0)]).unwrap().own(), [Region::Param(0)]);
+        assert_eq!(success(lay(&t, d, &[Region::Param(0)])).own(), [Region::Param(0)]);
     }
 
     /// `(&'a u8, &'b u16)`: two slots, in the tuple's order.
@@ -818,15 +821,15 @@ mod tests {
     fn tuple_of_two_references_in_order() {
         let mut t = table();
         let u = u8_ty(&mut t);
-        let w = t.intern(PNode::Uint(UintTy::U16)).unwrap();
+        let w = success(t.intern(PNode::Uint(UintTy::U16)));
         let ra = reference(&mut t, u);
         let rb = reference(&mut t, w);
-        let l = t.intern_list(&[ra, rb]).unwrap();
-        let tup = t.intern(PNode::Tuple(l)).unwrap();
+        let l = success(t.intern_list(&[ra, rb]));
+        let tup = success(t.intern(PNode::Tuple(l)));
         assert_eq!(slots(t.view(), tup, &Toy, blaze_own::testing::heap().alloc()), Ok(2));
         assert_slot_nodes(&t, tup, &[ra, rb]);
         let (a, b) = (Region::Param(0), Region::Param(1));
-        let col = lay(&t, tup, &[a, b]).unwrap();
+        let col = success(lay(&t, tup, &[a, b]));
         assert_eq!(col.child(0), Some(&[a][..]));
         assert_eq!(col.child(1), Some(&[b][..]));
         assert_eq!(col.as_slice(), [a, b]);
@@ -838,11 +841,11 @@ mod tests {
         let mut t = table();
         let u = u8_ty(&mut t);
         let ra = reference(&mut t, u);
-        let l = t.intern_list(&[ra, ra]).unwrap();
-        let tup = t.intern(PNode::Tuple(l)).unwrap();
+        let l = success(t.intern_list(&[ra, ra]));
+        let tup = success(t.intern(PNode::Tuple(l)));
         let a = Region::Param(0);
-        assert_eq!(lay(&t, tup, &[a]).unwrap_err(), RegionError::Length { ty: tup, want: 2, got: 1 });
-        assert_eq!(lay(&t, tup, &[a, a, a]).unwrap_err(), RegionError::Length { ty: tup, want: 2, got: 3 });
+        assert_eq!(failure(lay(&t, tup, &[a])), RegionError::Length { ty: tup, want: 2, got: 1 });
+        assert_eq!(failure(lay(&t, tup, &[a, a, a])), RegionError::Length { ty: tup, want: 2, got: 3 });
         assert!(lay(&t, tup, &[a, a]).is_ok());
     }
 
@@ -850,11 +853,11 @@ mod tests {
     #[test]
     fn unknown_count_is_named() {
         let mut t = table();
-        let o = t.intern(PNode::Opaque(OPAQUE, List::EMPTY)).unwrap();
+        let o = success(t.intern(PNode::Opaque(OPAQUE, List::EMPTY)));
         let r = reference(&mut t, o);
         let want = RegionError::NotKnown(NotKnown { node: o, what: Unknown::OpaqueCaptures(OPAQUE) });
         assert_eq!(slots(t.view(), r, &Toy, blaze_own::testing::heap().alloc()), Err(want));
-        assert_eq!(lay(&t, r, &[Region::Static]).unwrap_err(), want);
+        assert_eq!(failure(lay(&t, r, &[Region::Static])), want);
     }
 
     /// `impl<'x> S<'x> { fn f<'a, 'b>(&self, y: &'b u8, x: &'a u8) -> &'a u8 }`, laid as the
@@ -865,30 +868,30 @@ mod tests {
     fn param_numbering_by_declaration() {
         let n = Numbering { container: 1, own: 2, elided: 1 };
         assert_eq!(n.count(), Ok(4));
-        let x = n.container(0).unwrap();
-        let a = n.own(0).unwrap();
-        let b = n.own(1).unwrap();
-        let anon = n.elided(0).unwrap();
+        let x = success(n.container(0));
+        let a = success(n.own(0));
+        let b = success(n.own(1));
+        let anon = success(n.elided(0));
         assert_eq!([x, a, b, anon], [Region::Param(0), Region::Param(1), Region::Param(2), Region::Param(3)]);
         assert_eq!(n.own(2), Err(RegionError::ParamPast { group: Group::Own, index: 2, count: 2 }));
 
         let mut t = table();
-        let p = t.intern(PNode::Param(0)).unwrap();
-        let s_args = t.intern_list(&[p]).unwrap();
-        let s = t.intern(PNode::Adt(S, s_args)).unwrap();
+        let p = success(t.intern(PNode::Param(0)));
+        let s_args = success(t.intern_list(&[p]));
+        let s = success(t.intern(PNode::Adt(S, s_args)));
         let self_ = reference(&mut t, s);
         let u = u8_ty(&mut t);
         let ru = reference(&mut t, u);
-        let io = t.intern_list(&[self_, ru, ru, ru]).unwrap();
-        let sig = t.intern(PNode::FnPtr(io, FnPtrHeader::RUST)).unwrap();
-        let col = lay(&t, sig, &[anon, x, b, a, a]).unwrap();
+        let io = success(t.intern_list(&[self_, ru, ru, ru]));
+        let sig = success(t.intern(PNode::FnPtr(io, FnPtrHeader::RUST)));
+        let col = success(lay(&t, sig, &[anon, x, b, a, a]));
         assert_eq!(col.child(0), Some(&[Region::Param(3), Region::Param(0)][..]));
         assert_eq!(col.child(1), Some(&[Region::Param(2)][..]));
         assert_eq!(col.child(2), Some(&[Region::Param(1)][..]));
         assert_eq!(col.child(3), Some(&[Region::Param(1)][..]));
 
-        let mut lp = LifetimeParams::new_in(n.count().unwrap(), blaze_own::testing::heap().alloc());
-        lp.set_late(1).unwrap();
+        let mut lp = LifetimeParams::new_in(success(n.count()), blaze_own::testing::heap().alloc());
+        success(lp.set_late(1));
         assert_eq!(lp.add_outlives(a, b), Ok(()));
         assert_eq!(lp.add_outlives(Region::Param(4), x), Err(RegionError::LifetimePast { index: 4, count: 4 }));
         assert_eq!(lp.outlives(), [(a, b)]);

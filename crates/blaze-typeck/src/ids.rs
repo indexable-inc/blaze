@@ -32,7 +32,7 @@ fn a_positional_name_is_its_decimal_text() {
 
     for i in [0u32, 1, 9, 10, 99, 100, 4_294_967_295] {
         let mut text = blaze_own::FixedString::<10>::new();
-        write!(text, "{i}").unwrap();
+        assert_eq!(write!(text, "{i}"), Ok(()));
         assert_eq!(Name::of_index(i), Name::of(&text), "{i}");
     }
 }
@@ -408,7 +408,24 @@ impl ContentHash for LangItem {
 impl LangItem {
     /// Every live lang item in increasing record-tag order. Use `of_tag` to decode.
     pub const ALL: [LangItem; 113] = {
-        use LangItem::*;
+        use LangItem::{
+            Add, AddAssign, AsyncFn, AsyncFnMut, AsyncFnOnce, AsyncFnOnceOutput, BitAnd,
+            BitAndAssign, BitOr, BitOrAssign, BitXor, BitXorAssign, CStr, CallOnceFuture,
+            CallRefFuture, Clone, CoerceUnsized, ControlFlowBreak, ControlFlowContinue, Copy, Deref,
+            DerefMut, Destruct, Discriminant, DiscriminantKind, DispatchFromDyn, Div, DivAssign,
+            Drop, DropWith, DynMetadata, Enum, Eq, FmtBinary, FmtDebug, FmtDisplay, FmtLowerExp,
+            FmtLowerHex, FmtOctal, FmtPointer, FmtUpperExp, FmtUpperHex, Fn, FnMut, FnOnce,
+            FnOnceOutput, FnPtrTrait, FormatArguments, Freeze, From, Future, FutureOutput,
+            FuturePoll, GetContext, GpuSubgroupUniform, GpuUniform, GpuVarying, Hash, Index,
+            IndexMut, IntoFuture, IntoFutureIntoFuture, IntoIterIntoIter, IteratorNext,
+            ManuallyDrop, MemForget, MetaSized, Metadata, Mul, MulAssign, Neg, Not, OptionNone,
+            OptionSome, OwnedBox, PanicBoundsCheck, PartialEq, PartialOrd, PhantomData,
+            PinNewUnchecked, Pointee, PointeeSized, PollPending, PollReady, Provide, Range,
+            RangeFrom, RangeFull, RangeInclusiveNew, RangeTo, RangeToInclusive, Rem, RemAssign,
+            Request, Send, Shl, ShlAssign, Shr, ShrAssign, Sized, Soa, Sub, SubAssign, Sync,
+            TryAsDyn, TryTraitBranch, TryTraitFromOutput, TryTraitFromResidual, Tuple, UnitEnum,
+            Unpin, Unsize, VaList,
+        };
         [
             Sized, Copy, Deref, DerefMut, Add, Sub, Mul, Div, Rem, BitAnd, BitOr, BitXor, Shl, Shr, AddAssign, SubAssign, MulAssign, DivAssign, RemAssign, BitAndAssign, BitOrAssign,
             BitXorAssign, ShlAssign, ShrAssign, Neg, Not, PartialEq, PartialOrd, Index, IndexMut, FnOnce, FnMut, Fn, MetaSized, PointeeSized, Clone, Send, Sync, Unpin, Drop, Destruct, Tuple,

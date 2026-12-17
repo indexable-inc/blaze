@@ -867,6 +867,7 @@ pub fn prove_wire_offset<'a>(
 
 #[cfg(test)]
 mod tests {
+    use crate::tests::failure;
     use super::{
         Alloc, BinOp, BoundsProofError, CallRequires, ContractViolation, Expr, ExprId, ItemKey,
         MAX_BODY_STMTS, MAX_CONTRACT_DEPTH, OctAssign, OctConstraint, ProofDigest,
@@ -1184,14 +1185,13 @@ mod tests {
         let assigns = [OctAssign::AddConst { dst: r, src: x, delta: 1 }];
         let bad_ens = [(ExprId(2), OctConstraint::Diff { lhs: r, rhs: x, bound: 0 })];
 
-        let err = verify_contract_clauses(2, &reqs, &assigns, &[], &bad_ens, h.alloc())
-            .expect_err("provably false postcondition must fail at compile time");
+        let err = failure(verify_contract_clauses(2, &reqs, &assigns, &[], &bad_ens, h.alloc()));
         assert!(matches!(err, ContractViolation::PostconditionViolated { expr: ExprId(2), .. }));
 
         // Out-of-bounds wire offset: `requires(off >= 0 && off + 4 <= len)` trying 8-byte read!
         let off = VarId(0);
         let len = VarId(1);
-        let oob_err = prove_wire_offset(
+        let oob_err = failure(prove_wire_offset(
             2,
             &[
                 OctConstraint::Lower { var: off, bound: 0 },
@@ -1201,8 +1201,7 @@ mod tests {
             8,
             len,
             h.alloc(),
-        )
-        .expect_err("8-byte read with only 4-byte headroom must fail");
+        ));
         assert!(matches!(
             oob_err,
             ContractViolation::WireOffsetOutOfBounds {
@@ -1222,18 +1221,16 @@ mod tests {
             (ExprId(1), OctConstraint::Lower { var: x, bound: 10 }),
             (ExprId(2), OctConstraint::Upper { var: x, bound: 5 }),
         ];
-        let err = verify_contract_clauses(1, &bad_reqs, &[], &[], &[], h.alloc())
-            .expect_err("contradictory requires must fail");
+        let err = failure(verify_contract_clauses(1, &bad_reqs, &[], &[], &[], h.alloc()));
         assert_eq!(err, ContractViolation::UnsatisfiableRequires { expr: ExprId(2) });
 
         // Call-site precondition violation: caller has `x == 0`, callee requires `x >= 1`.
-        let call_err = verify_call_precondition(
+        let call_err = failure(verify_call_precondition(
             1,
             &[OctConstraint::EqConst { var: x, value: 0 }],
             &[(ExprId(9), OctConstraint::Lower { var: x, bound: 1 })],
             h.alloc(),
-        )
-        .expect_err("provably violated call precondition must fail");
+        ));
         assert_eq!(
             call_err,
             ContractViolation::PreconditionViolated {

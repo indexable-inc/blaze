@@ -290,10 +290,10 @@ mod tests {
         let casts: [_; N] = core::array::from_fn(|index| {
             let (_, dst, valid) = cases[index];
             let mut name = blaze_own::FixedString::<24>::new();
-            write!(name, "x{index}").expect("cast parameter name");
+            crate::tests::success(write!(name, "x{index}"));
             let param = b.param(&name);
             let operand = b.local(param);
-            let ty = b.t.copy_from(fx.t.view(), dst, None).expect("cast target");
+            let ty = crate::tests::success(b.t.copy_from(fx.t.view(), dst, None));
             let cast = b.e(Expr::Cast { operand, ty });
             (b.semi(cast), (!valid).then_some((DiagCode::InvalidCast, cast.0)))
         });
@@ -348,7 +348,7 @@ mod tests {
         let object = |fx: &mut Fx, name: &str| {
             let tr = fx.tr(name, 1, [].into(), &[]);
             let pred = fx.ty(PNode::ExTrait(tr, List::EMPTY));
-            fx.t.dynamic(&[pred]).expect("dyn trait")
+            crate::tests::success(fx.t.dynamic(&[pred]))
         };
         let a = object(&mut fx, "A");
         let b = object(&mut fx, "B");

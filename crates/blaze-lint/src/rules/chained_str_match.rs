@@ -294,7 +294,7 @@ fn same_target(view: &View<'_, '_>, a: (usize, usize), b: (usize, usize)) -> boo
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::Rule;
     use crate::rules::tests::{FILE, found, none};
 
     #[test]

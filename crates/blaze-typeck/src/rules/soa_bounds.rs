@@ -2538,7 +2538,15 @@ mod tests {
     use blaze_ty::{IntTy, Ty, UintTy};
     use blaze_ty::pat_ty::{IdxIntTy, LenRefinedIdx, SoaColumnLayout, SymLen};
 
-    use super::*;
+    use super::{
+        AssocRefinement, BinOp, BoundsCheckRejected, CheckError, ContainerRef, DiagCode, Expr,
+        ExprId, IndexBoundError, IndexProofError, IndexRefinementArg, IntInterval, IntPatTy,
+        ItemKey, LangItem, Limit, Machine, Mutbl, Name, PatId, PathDepIdx, RefinementOrigin,
+        SoaColumnAccess, SoaFieldDesc, SoaLenEnv, SoaSplitBorrowCheck, SoaSplitBorrowError,
+        TraitIndexRefinement, TyView, check_soa_column_index, check_soa_column_trait_bounds,
+        check_trait_index_bounds, is_lossless_index_cast, soa_plan,
+    };
+    use crate::tests::success;
 
     #[test]
     fn soa_layout_allocation_refusal_stops_borrow_checking() {
@@ -2568,38 +2576,37 @@ mod tests {
         world.finish();
         let mut cx = InferCtx::new_in(alloc);
         let reads = Reads::new_in(&world, alloc);
-        let mut m = Machine::new_in(body.view(ItemKey(42), root), reads, &mut cx, Plant::None, alloc)
-            .expect("checker");
+        let mut m = success(Machine::new_in(body.view(ItemKey(42), root), reads, &mut cx, Plant::None, alloc));
 
         let byte = m.common.u8_;
-        let one = m.len_value(1).expect("length");
+        let one = success(m.len_value(1));
         let mut nested = byte;
         for _ in 0..15 {
-            nested = m.mk(TyView::Array(nested, one)).expect("nested array");
+            nested = success(m.mk(TyView::Array(nested, one)));
         }
         assert_eq!(m.soa_field_layout(nested), Ok(Some((1, 1, false, false))));
-        let args = m.mk_list(&[nested]).expect("row arguments");
+        let args = success(m.mk_list(&[nested]));
         assert!(matches!(m.soa_layout_for_adt(row, args), Ok(Some(_))));
-        let too_deep = m.mk(TyView::Array(nested, one)).expect("depth 16");
-        let n = m.mk(TyView::ConstParam(0)).expect("const parameter");
-        let unknown = m.mk(TyView::Array(byte, n)).expect("symbolic array");
-        let generic = m.mk(TyView::Param(0)).expect("generic type");
-        let pointer = m.mk(TyView::Ptr(Mutbl::Not, generic)).expect("unknown pointer width");
-        let large = m.len_value(u64::from(u32::MAX) + 1).expect("oversized length");
-        let too_many = m.mk(TyView::Array(byte, large)).expect("oversized array");
-        let max = m.len_value(u64::from(u32::MAX)).expect("maximum length");
-        let full = m.mk(TyView::Array(byte, max)).expect("maximum array");
+        let too_deep = success(m.mk(TyView::Array(nested, one)));
+        let n = success(m.mk(TyView::ConstParam(0)));
+        let unknown = success(m.mk(TyView::Array(byte, n)));
+        let generic = success(m.mk(TyView::Param(0)));
+        let pointer = success(m.mk(TyView::Ptr(Mutbl::Not, generic)));
+        let large = success(m.len_value(u64::from(u32::MAX) + 1));
+        let too_many = success(m.mk(TyView::Array(byte, large)));
+        let max = success(m.len_value(u64::from(u32::MAX)));
+        let full = success(m.mk(TyView::Array(byte, max)));
         assert_eq!(m.soa_field_layout(full), Ok(Some((u32::MAX, 1, false, false))));
-        let two = m.len_value(2).expect("length");
-        let product = m.mk(TyView::Array(full, two)).expect("size overflow");
-        let fields = m.mk_list(&[full, byte]).expect("fields");
-        let sum = m.mk(TyView::Tuple(fields)).expect("aggregate overflow");
-        let fields = m.mk_list(&[full, m.common.usize_]).expect("fields");
-        let padding = m.mk(TyView::Tuple(fields)).expect("padding overflow");
+        let two = success(m.len_value(2));
+        let product = success(m.mk(TyView::Array(full, two)));
+        let fields = success(m.mk_list(&[full, byte]));
+        let sum = success(m.mk(TyView::Tuple(fields)));
+        let fields = success(m.mk_list(&[full, m.common.usize_]));
+        let padding = success(m.mk(TyView::Tuple(fields)));
 
         for field in [too_deep, unknown, pointer, too_many, product, sum, padding] {
             assert_eq!(m.soa_field_layout(field), Ok(None));
-            let args = m.mk_list(&[field]).expect("row arguments");
+            let args = success(m.mk_list(&[field]));
             assert!(matches!(m.soa_layout_for_adt(row, args), Ok(None)));
         }
     }
@@ -3222,8 +3229,8 @@ mod tests {
         assert_eq!(checked.bounds_elided.len(), 3);
 
         // Round-trip `Checked::bounds_elided` through `checked_record` (`bzchkd09`)!
-        let bytes = encode(&checked, alloc).expect("encode clean Checked");
-        let decoded = decode(&bytes, alloc).expect("decode bzchkd09 record");
+        let bytes = success(encode(&checked, alloc));
+        let decoded = success(decode(&bytes, alloc));
         assert_eq!(decoded.bounds_elided, checked.bounds_elided);
         assert!(decoded.is_bounds_elided(idx_a));
         assert!(decoded.is_bounds_elided(idx_b));
@@ -3449,7 +3456,7 @@ mod tests {
         let u32_ = fx.u32();
         // Build `usize is 0..len#0` (`PNode::Pat(usize, [ConstValue { ty: u32, bits: 0 }])`) in fx's table.
         let sym0 = fx.ty(PNode::ConstValue { ty: u32_, bits: 0 });
-        let sym0_list = fx.t.intern_list(&[sym0]).expect("sym0 list");
+        let sym0_list = success(fx.t.intern_list(&[sym0]));
         let refined_usize = fx.ty(PNode::Pat(usize_, sym0_list));
 
         let owner = fx.func(
@@ -3547,8 +3554,8 @@ mod tests {
         fx.lang(LangItem::Soa, soa_wrapper);
         let rec_schema = RecordSchema(9001);
         let rec_names = [Name::of("active"), Name::of("x"), Name::of("y")];
-        fx.t.register_record_schema(rec_schema, &rec_names).expect("register record schema");
-        let rec_tys = fx.t.intern_list(&[bool_, f32_, f32_]).expect("rec tys");
+        success(fx.t.register_record_schema(rec_schema, &rec_names));
+        let rec_tys = success(fx.t.intern_list(&[bool_, f32_, f32_]));
         let rec_ty = fx.ty(PNode::Record(rec_schema, rec_tys));
         let soa_rec_ty = fx.adt(soa_wrapper, &[rec_ty]);
         let ref_mut_soa_rec = fx.r(Mutbl::Mut, soa_rec_ty);
@@ -3746,11 +3753,9 @@ mod tests {
                 u32_bty,
             );
             let pat_0_15 =
-                IntPatTy::from_ranges(usize_bty, 64, false, &[IntInterval { lo: 0, hi: 15 }], a)
-                    .expect("0..=15");
+                success(IntPatTy::from_ranges(usize_bty, 64, false, &[IntInterval { lo: 0, hi: 15 }], a));
             let pat_0_16 =
-                IntPatTy::from_ranges(usize_bty, 64, false, &[IntInterval { lo: 0, hi: 16 }], a)
-                    .expect("0..=16");
+                success(IntPatTy::from_ranges(usize_bty, 64, false, &[IntInterval { lo: 0, hi: 16 }], a));
             let Ok(arr_w) = check_trait_index_bounds(
                 env,
                 ExprId(301),
@@ -3778,14 +3783,11 @@ mod tests {
                 u32_bty,
             );
             let pat_0_7 =
-                IntPatTy::from_ranges(usize_bty, 64, false, &[IntInterval { lo: 0, hi: 7 }], a)
-                    .expect("0..=7");
+                success(IntPatTy::from_ranges(usize_bty, 64, false, &[IntInterval { lo: 0, hi: 7 }], a));
             let pat_0_8 =
-                IntPatTy::from_ranges(usize_bty, 64, false, &[IntInterval { lo: 0, hi: 8 }], a)
-                    .expect("0..=8");
+                success(IntPatTy::from_ranges(usize_bty, 64, false, &[IntInterval { lo: 0, hi: 8 }], a));
             let pat_neg =
-                IntPatTy::from_ranges(i32_bty, 32, true, &[IntInterval { lo: -1, hi: 3 }], a)
-                    .expect("-1..=3");
+                success(IntPatTy::from_ranges(i32_bty, 32, true, &[IntInterval { lo: -1, hi: 3 }], a));
             let Ok(vec_w) = check_trait_index_bounds(
                 env,
                 ExprId(303),
@@ -3819,8 +3821,7 @@ mod tests {
 
             // 4. `Soa<C>` columns via `check_soa_column_trait_bounds` (`discharge_soa_column` + `discharge_soa_column_int_pat`).
             let soa_layout =
-                SoaColumnLayout::new(soa_row_bty, soa_len, &[("pos", u32_bty), ("vel", u64_bty)], a)
-                    .expect("valid SoaColumnLayout");
+                success(SoaColumnLayout::new(soa_row_bty, soa_len, &[("pos", u32_bty), ("vel", u64_bty)], a));
             let soa_contract = TraitIndexRefinement::index_mut(
                 AssocRefinement::soa(index_mut_def, &soa_layout)
                     .with_min_len(env.min_len_of(ContainerRef::Local(soa_pat))),
@@ -3828,8 +3829,7 @@ mod tests {
             );
             let soa_sym_idx = soa_layout.index_ty(IdxIntTy::U32);
             let pat_0_3 =
-                IntPatTy::from_ranges(u32_bty, 32, false, &[IntInterval { lo: 0, hi: 3 }], a)
-                    .expect("0..=3");
+                success(IntPatTy::from_ranges(u32_bty, 32, false, &[IntInterval { lo: 0, hi: 3 }], a));
             let Ok(pos_w) = check_soa_column_trait_bounds(
                 env,
                 ExprId(306),
@@ -3953,24 +3953,24 @@ mod tests {
         let c0 = fx.ty(PNode::ConstValue { ty: usize_, bits: 0 });
         let c15 = fx.ty(PNode::ConstValue { ty: usize_, bits: 15 });
         let c16 = fx.ty(PNode::ConstValue { ty: usize_, bits: 16 });
-        let list_0_15 = fx.t.intern_list(&[c0, c15]).expect("0..=15 list");
-        let list_0_16 = fx.t.intern_list(&[c0, c16]).expect("0..=16 list");
+        let list_0_15 = success(fx.t.intern_list(&[c0, c15]));
+        let list_0_16 = success(fx.t.intern_list(&[c0, c16]));
         let pat_0_15 = fx.ty(PNode::Pat(usize_, list_0_15));
         let pat_0_16 = fx.ty(PNode::Pat(usize_, list_0_16));
 
         let neg1_bits = u128::from_ne_bytes((-1i128).to_ne_bytes());
         let c_neg1 = fx.ty(PNode::ConstValue { ty: i32_, bits: neg1_bits });
         let c3 = fx.ty(PNode::ConstValue { ty: i32_, bits: 3 });
-        let list_neg = fx.t.intern_list(&[c_neg1, c3]).expect("-1..=3 list");
+        let list_neg = success(fx.t.intern_list(&[c_neg1, c3]));
         let pat_neg = fx.ty(PNode::Pat(i32_, list_neg));
 
         // Symbolic `LenRefinedIdx` pattern types matching params 1 (`vec`), 2 (`slice`), 3 (`soa`).
         let sym1 = fx.ty(PNode::ConstValue { ty: u32_, bits: 1 });
         let sym2 = fx.ty(PNode::ConstValue { ty: u32_, bits: 2 });
         let sym3 = fx.ty(PNode::ConstValue { ty: u32_, bits: 3 });
-        let sym1_l = fx.t.intern_list(&[sym1]).expect("sym1 list");
-        let sym2_l = fx.t.intern_list(&[sym2]).expect("sym2 list");
-        let sym3_l = fx.t.intern_list(&[sym3]).expect("sym3 list");
+        let sym1_l = success(fx.t.intern_list(&[sym1]));
+        let sym2_l = success(fx.t.intern_list(&[sym2]));
+        let sym3_l = success(fx.t.intern_list(&[sym3]));
         let vec_len_idx_ty = fx.ty(PNode::Pat(usize_, sym1_l));
         let slice_len_idx_ty = fx.ty(PNode::Pat(usize_, sym2_l));
         let soa_len_idx_ty = fx.ty(PNode::Pat(usize_, sym3_l));

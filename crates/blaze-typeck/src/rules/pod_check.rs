@@ -1230,7 +1230,12 @@ const fn map_float_ty(f: FloatTy) -> blaze_ty::Ty {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        CheckError, DiscrRepr, ItemKey, LangItem, Machine, PNode, PodCheckError, PodViolation,
+        Range, Reads, Stop, TransmuteViolation, TypeAttrs, UintTy, check_pod_adt, check_pod_adt_in,
+        check_safe_transmute_call, check_zeroable_adt,
+    };
+    use crate::tests::{failure, success};
     use crate::fixture::Fx;
     use crate::ids::Mutbl;
     use crate::world::Question;
@@ -1271,39 +1276,29 @@ mod tests {
         fx.finish();
         let alloc = blaze_own::testing::heap().alloc();
 
-        let p_hdr = check_pod_adt(&fx, header, alloc)
-            .expect("check")
-            .expect("Header is Pod");
+        let p_hdr = success(success(check_pod_adt(&fx, header, alloc)));
         assert_eq!(p_hdr.size(), 8);
         assert_eq!(p_hdr.align(), 4);
 
-        let p_pkt = check_pod_adt(&fx, packet, alloc)
-            .expect("check")
-            .expect("Packet is Pod");
+        let p_pkt = success(success(check_pod_adt(&fx, packet, alloc)));
         assert_eq!(p_pkt.size(), 24);
         assert_eq!(p_pkt.align(), 4);
 
-        let p_packed = check_pod_adt(&fx, packed, alloc)
-            .expect("check")
-            .expect("PackedPair is Pod");
+        let p_packed = success(success(check_pod_adt(&fx, packed, alloc)));
         assert_eq!(p_packed.size(), 5);
         assert_eq!(p_packed.align(), 1);
 
-        let p_trans = check_pod_adt(&fx, transparent_u32, alloc)
-            .expect("check")
-            .expect("transparent Word is Pod");
+        let p_trans = success(success(check_pod_adt(&fx, transparent_u32, alloc)));
         assert_eq!(p_trans.size(), 4);
         assert_eq!(p_trans.align(), 4);
 
-        let p_gen = check_pod_adt(&fx, two_u32s, alloc)
-            .expect("check")
-            .expect("TwoU32s is Pod");
+        let p_gen = success(success(check_pod_adt(&fx, two_u32s, alloc)));
         assert_eq!(p_gen.size(), 8);
         assert_eq!(p_gen.align(), 4);
 
         // Verify `Reads` records `Question::Adt` and `Question::Attrs`.
         let mut reads = Reads::new_in(&fx, alloc);
-        let _ = check_pod_adt_in(&mut reads, packet, alloc).expect("reads check");
+        let _ = success(check_pod_adt_in(&mut reads, packet, alloc));
         let (read_list, _) = reads.finish(alloc);
         assert!(read_list.holds(&Question::Adt(packet)));
         assert!(read_list.holds(&Question::Attrs(packet)));
@@ -1423,39 +1418,39 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
 
         assert_eq!(
-            check_pod_adt(&fx, rust_repr, alloc).expect("check"),
+            success(check_pod_adt(&fx, rust_repr, alloc)),
             Err(PodCheckError::Pod(PodViolation::InvalidRepr { field: None }))
         );
-        assert!(check_zeroable_adt(&fx, rust_repr, alloc).expect("check").is_ok());
+        assert!(success(check_zeroable_adt(&fx, rust_repr, alloc)).is_ok());
 
         assert_eq!(
-            check_pod_adt(&fx, nested_rust_repr, alloc).expect("check"),
+            success(check_pod_adt(&fx, nested_rust_repr, alloc)),
             Err(PodCheckError::Pod(PodViolation::InvalidRepr { field: Some(1) }))
         );
 
-        let pad_err = check_pod_adt(&fx, padded, alloc).expect("check").unwrap_err();
+        let pad_err = failure(success(check_pod_adt(&fx, padded, alloc)));
         assert_eq!(pad_err, PodCheckError::Pod(PodViolation::PaddingHole { offset: 1, len: 3 }));
         let pad_msg = blaze_own::format_in!(alloc, "{pad_err}");
         assert!(pad_msg.contains("3-byte") && pad_msg.contains("offset 1") && pad_msg.contains("_pad: [u8; 3]"), "pad msg: {pad_msg}");
         // Padded struct is still Zeroable!
-        assert!(check_zeroable_adt(&fx, padded, alloc).expect("check").is_ok());
+        assert!(success(check_zeroable_adt(&fx, padded, alloc)).is_ok());
 
         assert_eq!(
-            check_pod_adt(&fx, over_aligned, alloc).expect("check"),
+            success(check_pod_adt(&fx, over_aligned, alloc)),
             Err(PodCheckError::Pod(PodViolation::PaddingHole { offset: 4, len: 12 }))
         );
 
         assert_eq!(
-            check_pod_adt(&fx, with_bool, alloc).expect("check"),
+            success(check_pod_adt(&fx, with_bool, alloc)),
             Err(PodCheckError::Pod(PodViolation::RestrictedBitPattern {
                 field: 0,
                 ty: blaze_ty::Ty::BOOL,
             }))
         );
-        assert!(check_zeroable_adt(&fx, with_bool, alloc).expect("check").is_ok());
+        assert!(success(check_zeroable_adt(&fx, with_bool, alloc)).is_ok());
 
         assert_eq!(
-            check_pod_adt(&fx, with_char, alloc).expect("check"),
+            success(check_pod_adt(&fx, with_char, alloc)),
             Err(PodCheckError::Pod(PodViolation::RestrictedBitPattern {
                 field: 0,
                 ty: blaze_ty::Ty::CHAR,
@@ -1463,73 +1458,73 @@ mod tests {
         );
 
         assert!(matches!(
-            check_pod_adt(&fx, with_nz, alloc).expect("check"),
+            success(check_pod_adt(&fx, with_nz, alloc)),
             Err(PodCheckError::Pod(PodViolation::RestrictedBitPattern { field: 0, .. }))
         ));
         assert!(matches!(
-            check_zeroable_adt(&fx, with_nz, alloc).expect("check"),
+            success(check_zeroable_adt(&fx, with_nz, alloc)),
             Err(PodCheckError::Pod(PodViolation::RestrictedBitPattern { field: 0, .. }))
         ));
 
         assert!(matches!(
-            check_pod_adt(&fx, non_null, alloc).expect("check"),
+            success(check_pod_adt(&fx, non_null, alloc)),
             Err(PodCheckError::Pod(PodViolation::PointerOrRef { field: 0 }))
         ));
         assert!(matches!(
-            check_zeroable_adt(&fx, non_null, alloc).expect("check"),
+            success(check_zeroable_adt(&fx, non_null, alloc)),
             Err(PodCheckError::Pod(PodViolation::RestrictedBitPattern { field: 0, .. }))
         ));
 
         assert_eq!(
-            check_pod_adt(&fx, with_cell, alloc).expect("check"),
+            success(check_pod_adt(&fx, with_cell, alloc)),
             Err(PodCheckError::Pod(PodViolation::InteriorMutability { field: 0 }))
         );
 
         assert_eq!(
-            check_pod_adt(&fx, with_ref, alloc).expect("check"),
+            success(check_pod_adt(&fx, with_ref, alloc)),
             Err(PodCheckError::Pod(PodViolation::PointerOrRef { field: 0 }))
         );
         assert_eq!(
-            check_zeroable_adt(&fx, with_ref, alloc).expect("check"),
+            success(check_zeroable_adt(&fx, with_ref, alloc)),
             Err(PodCheckError::Pod(PodViolation::PointerOrRef { field: 0 }))
         );
 
         assert_eq!(
-            check_pod_adt(&fx, with_ptr, alloc).expect("check"),
+            success(check_pod_adt(&fx, with_ptr, alloc)),
             Err(PodCheckError::Pod(PodViolation::PointerOrRef { field: 0 }))
         );
-        assert!(check_zeroable_adt(&fx, with_ptr, alloc).expect("check").is_ok());
+        assert!(success(check_zeroable_adt(&fx, with_ptr, alloc)).is_ok());
 
         assert_eq!(
-            check_pod_adt(&fx, droppable, alloc).expect("check"),
+            success(check_pod_adt(&fx, droppable, alloc)),
             Err(PodCheckError::Pod(PodViolation::DropGlue { field: 0 }))
         );
 
         assert_eq!(
-            check_pod_adt(&fx, non_ex, alloc).expect("check"),
+            success(check_pod_adt(&fx, non_ex, alloc)),
             Err(PodCheckError::Pod(PodViolation::NonExhaustiveEnum))
         );
 
-        assert!(check_pod_adt(&fx, zero_enum, alloc).expect("check").is_err());
-        assert!(check_zeroable_adt(&fx, zero_enum, alloc).expect("check").is_ok());
+        assert!(success(check_pod_adt(&fx, zero_enum, alloc)).is_err());
+        assert!(success(check_zeroable_adt(&fx, zero_enum, alloc)).is_ok());
 
-        assert!(check_pod_adt(&fx, nonzero_enum, alloc).expect("check").is_err());
+        assert!(success(check_pod_adt(&fx, nonzero_enum, alloc)).is_err());
         assert!(matches!(
-            check_zeroable_adt(&fx, nonzero_enum, alloc).expect("check"),
+            success(check_zeroable_adt(&fx, nonzero_enum, alloc)),
             Err(PodCheckError::Pod(PodViolation::RestrictedBitPattern { field: 0, .. }))
         ));
 
         assert!(matches!(
-            check_pod_adt(&fx, deep_adt, alloc).expect("check"),
+            success(check_pod_adt(&fx, deep_adt, alloc)),
             Err(PodCheckError::DepthLimitExceeded { .. })
         ));
 
         let mut body = crate::fixture::Bb::new();
         let root = body.bool();
         let mut cx = crate::InferCtx::new_in(alloc);
-        let mut machine = Machine::new_in(
+        let mut machine = success(Machine::new_in(
             body.view(ItemKey(42), root), Reads::new_in(&fx, alloc), &mut cx, crate::machine::Plant::None, alloc,
-        ).unwrap();
+        ));
         assert_eq!(
             machine.check_marked_pod_zeroable_adt(deep_adt, Range::default()),
             Err(Stop::Error(CheckError::Limit(crate::error::Limit::Steps)))
@@ -1541,28 +1536,28 @@ mod tests {
         let mut fx = Fx::new();
         let byte = fx.u8();
         let word = fx.u32();
-        let a = fx.t.pattern(word, word, 32, &[(1, 3)]).unwrap();
-        let b = fx.t.pattern(word, word, 32, &[(4, 6)]).unwrap();
-        let wrapping = fx.t.pattern(byte, byte, 8, &[(254, 1), (10, 11)]).unwrap();
-        let middle = fx.t.pattern(byte, byte, 8, &[(10, 11)]).unwrap();
+        let a = success(fx.t.pattern(word, word, 32, &[(1, 3)]));
+        let b = success(fx.t.pattern(word, word, 32, &[(4, 6)]));
+        let wrapping = success(fx.t.pattern(byte, byte, 8, &[(254, 1), (10, 11)]));
+        let middle = success(fx.t.pattern(byte, byte, 8, &[(10, 11)]));
         let ptr = fx.ty(PNode::Ptr(Mutbl::Not, byte));
         let wide = fx.usize();
-        let refined_ptr = fx.t.pattern(ptr, wide, 64, &[(1, 3)]).unwrap();
+        let refined_ptr = success(fx.t.pattern(ptr, wide, 64, &[(1, 3)]));
         fx.finish();
         let alloc = blaze_own::testing::heap().alloc();
         let view = fx.t.view();
         assert!(matches!(
-            check_safe_transmute_call(&fx, view, refined_ptr, wide, alloc).unwrap(),
+            success(check_safe_transmute_call(&fx, view, refined_ptr, wide, alloc)),
             Err(PodCheckError::Pod(PodViolation::UnsizedOrOpaque { .. }))
         ));
-        assert!(check_safe_transmute_call(&fx, view, a, a, alloc).unwrap().is_ok());
+        assert!(success(check_safe_transmute_call(&fx, view, a, a, alloc)).is_ok());
         assert!(matches!(
-            check_safe_transmute_call(&fx, view, a, b, alloc).unwrap(),
+            success(check_safe_transmute_call(&fx, view, a, b, alloc)),
             Err(PodCheckError::Transmute(TransmuteViolation::ScalarConstraintMismatch { .. }))
         ));
-        assert!(check_safe_transmute_call(&fx, view, middle, wrapping, alloc).unwrap().is_ok());
+        assert!(success(check_safe_transmute_call(&fx, view, middle, wrapping, alloc)).is_ok());
         assert!(matches!(
-            check_safe_transmute_call(&fx, view, wrapping, middle, alloc).unwrap(),
+            success(check_safe_transmute_call(&fx, view, wrapping, middle, alloc)),
             Err(PodCheckError::Transmute(TransmuteViolation::InvalidBitPattern { .. }))
         ));
     }
@@ -1594,34 +1589,30 @@ mod tests {
         let view = fx.t.view();
 
         // `bool -> u8` allowed; `u8 -> bool` refused!
-        let p_bool_u8 = check_safe_transmute_call(&fx, view, bool_, u8_, alloc)
-            .expect("call")
-            .expect("bool -> u8 allowed");
+        let p_bool_u8 = success(success(check_safe_transmute_call(&fx, view, bool_, u8_, alloc)));
         assert_eq!(p_bool_u8.size(), 1);
         assert!(matches!(
-            check_safe_transmute_call(&fx, view, u8_, bool_, alloc).expect("call"),
+            success(check_safe_transmute_call(&fx, view, u8_, bool_, alloc)),
             Err(PodCheckError::Transmute(TransmuteViolation::InvalidBitPattern { offset: 0, .. }))
         ));
 
         // `Color -> u8` allowed; `u8 -> Color` refused!
         assert!(
-            check_safe_transmute_call(&fx, view, color_ty, u8_, alloc)
-                .expect("call")
+            success(check_safe_transmute_call(&fx, view, color_ty, u8_, alloc))
                 .is_ok()
         );
         assert!(matches!(
-            check_safe_transmute_call(&fx, view, u8_, color_ty, alloc).expect("call"),
+            success(check_safe_transmute_call(&fx, view, u8_, color_ty, alloc)),
             Err(PodCheckError::Transmute(TransmuteViolation::InvalidBitPattern { offset: 0, .. }))
         ));
 
         // `NonZeroU32 (u32 is 1..=MAX) -> u32` allowed; `u32 -> NonZeroU32` refused!
         assert!(
-            check_safe_transmute_call(&fx, view, nz_u32, u32_, alloc)
-                .expect("call")
+            success(check_safe_transmute_call(&fx, view, nz_u32, u32_, alloc))
                 .is_ok()
         );
         assert_eq!(
-            check_safe_transmute_call(&fx, view, u32_, nz_u32, alloc).expect("call"),
+            success(check_safe_transmute_call(&fx, view, u32_, nz_u32, alloc)),
             Err(PodCheckError::Transmute(TransmuteViolation::ScalarConstraintMismatch {
                 offset: 0,
                 len: 4,
@@ -1629,30 +1620,25 @@ mod tests {
         );
 
         // `[u8; 4] <-> u32` allowed both ways!
-        let p_b4 = check_safe_transmute_call(&fx, view, bytes4, u32_, alloc)
-            .expect("call")
-            .expect("[u8; 4] -> u32 allowed");
+        let p_b4 = success(success(check_safe_transmute_call(&fx, view, bytes4, u32_, alloc)));
         assert_eq!(p_b4.size(), 4);
         assert!(!p_b4.is_ref_cast_aligned());
-        let p_u32_b4 = check_safe_transmute_call(&fx, view, u32_, bytes4, alloc)
-            .expect("call")
-            .expect("u32 -> [u8; 4] allowed");
+        let p_u32_b4 = success(success(check_safe_transmute_call(&fx, view, u32_, bytes4, alloc)));
         assert!(p_u32_b4.is_ref_cast_aligned());
 
         // Padding leak `(u8, u32) -> [u8; 8]` refused; `[u8; 8] -> (u8, u32)` allowed!
         assert_eq!(
-            check_safe_transmute_call(&fx, view, padded_tuple, bytes8, alloc).expect("call"),
+            success(check_safe_transmute_call(&fx, view, padded_tuple, bytes8, alloc)),
             Err(PodCheckError::Transmute(TransmuteViolation::PaddingLeak { offset: 1, len: 3 }))
         );
         assert!(
-            check_safe_transmute_call(&fx, view, bytes8, padded_tuple, alloc)
-                .expect("call")
+            success(check_safe_transmute_call(&fx, view, bytes8, padded_tuple, alloc))
                 .is_ok()
         );
 
         // Size mismatch `u16 -> u32` refused!
         assert_eq!(
-            check_safe_transmute_call(&fx, view, u16_, u32_, alloc).expect("call"),
+            success(check_safe_transmute_call(&fx, view, u16_, u32_, alloc)),
             Err(PodCheckError::Transmute(TransmuteViolation::SizeMismatch {
                 src_size: 2,
                 dst_size: 4,

@@ -771,6 +771,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 #[cfg(test)]
 #[test]
 fn row_expansion_cannot_erase_object_lifetimes() {
+    use crate::tests::success;
     use crate::fixture::{Bb, Fx};
     use crate::ids::ItemKey;
     use crate::machine::Plant;
@@ -786,13 +787,14 @@ fn row_expansion_cannot_erase_object_lifetimes() {
     let a = Ty(tys.dynamic(blaze_ty::List::EMPTY, param).node().bits());
     let b = Ty(tys.dynamic(blaze_ty::List::EMPTY, blaze_ty::Region::STATIC).node().bits());
     let reads = Reads::new_in(&world, alloc);
-    let mut m = Machine::new_in(body.view(ItemKey(42), root), reads, &mut cx, Plant::None, alloc).unwrap();
+    let mut m = success(Machine::new_in(body.view(ItemKey(42), root), reads, &mut cx, Plant::None, alloc));
     assert_eq!(m.unify_at(a, b, Cause::Expr(root)), Ok(false));
 }
 
 #[cfg(test)]
 #[test]
 fn primitive_mismatch_preserves_row_error_and_nested_rows_bind_children() {
+    use crate::tests::{present, success};
     use crate::fixture::{Bb, Fx};
     use crate::ids::ItemKey;
     use crate::machine::Plant;
@@ -804,16 +806,16 @@ fn primitive_mismatch_preserves_row_error_and_nested_rows_bind_children() {
     let root = body.bool();
     let mut cx = crate::InferCtx::new_in(alloc);
     let reads = Reads::new_in(&world, alloc);
-    let mut m = Machine::new_in(body.view(ItemKey(42), root), reads, &mut cx, Plant::None, alloc).unwrap();
+    let mut m = success(Machine::new_in(body.view(ItemKey(42), root), reads, &mut cx, Plant::None, alloc));
     let cause = Cause::Expr(root);
     let (x, y) = (Name::of("x"), Name::of("y"));
     let (boolean, byte) = (m.common.bool_, m.common.u8_);
-    let tail = m.fresh().unwrap();
-    let field = m.fresh().unwrap();
-    let open = m.mk_record_from_fields(&[(x, field)], Some(tail), true).unwrap();
-    let closed = m.mk_record_from_fields(&[(x, boolean), (y, byte)], None, true).unwrap();
-    let lhs = m.mk(TyView::Slice(open)).unwrap();
-    let rhs = m.mk(TyView::Slice(closed)).unwrap();
+    let tail = success(m.fresh());
+    let field = success(m.fresh());
+    let open = success(m.mk_record_from_fields(&[(x, field)], Some(tail), true));
+    let closed = success(m.mk_record_from_fields(&[(x, boolean), (y, byte)], None, true));
+    let lhs = success(m.mk(TyView::Slice(open)));
+    let rhs = success(m.mk(TyView::Slice(closed)));
     assert!(!primitive_leaf(m.view(lhs)));
     assert!(primitive_leaf(m.view(byte)));
 
@@ -822,19 +824,19 @@ fn primitive_mismatch_preserves_row_error_and_nested_rows_bind_children() {
     let arena = &mut m.ty.terms.cx;
     let var = arena.next_region_var();
     let param = arena.tys.re_early_param(0);
-    let left = arena.tys.node_at(lhs.0).unwrap().as_ty().unwrap();
-    let right = arena.tys.node_at(rhs.0).unwrap().as_ty().unwrap();
+    let left = present(arena.tys.node_at(lhs.0).and_then(|node| node.as_ty()));
+    let right = present(arena.tys.node_at(rhs.0).and_then(|node| node.as_ty()));
     let lhs = Ty(arena.tys.reference(var, left, blaze_ty::Mutability::Not).node().bits());
     let rhs = Ty(arena.tys.reference(param, right, blaze_ty::Mutability::Not).node().bits());
     let lifetime = Ty(arena.next_region_var().node().bits());
-    let left_args = m.mk_list(&[lifetime, lhs]).unwrap();
-    let right_args = m.mk_list(&[Ty(param.node().bits()), rhs]).unwrap();
-    let left_pred = m.mk(TyView::ExTrait(ItemKey(7), left_args)).unwrap();
-    let right_pred = m.mk(TyView::ExTrait(ItemKey(7), right_args)).unwrap();
-    let left_rows = m.mk_list(&[left_pred]).unwrap();
-    let right_rows = m.mk_list(&[right_pred]).unwrap();
-    let left_obj = m.mk(TyView::Dynamic(left_rows)).unwrap();
-    let right_obj = m.mk(TyView::Dynamic(right_rows)).unwrap();
+    let left_args = success(m.mk_list(&[lifetime, lhs]));
+    let right_args = success(m.mk_list(&[Ty(param.node().bits()), rhs]));
+    let left_pred = success(m.mk(TyView::ExTrait(ItemKey(7), left_args)));
+    let right_pred = success(m.mk(TyView::ExTrait(ItemKey(7), right_args)));
+    let left_rows = success(m.mk_list(&[left_pred]));
+    let right_rows = success(m.mk_list(&[right_pred]));
+    let left_obj = success(m.mk(TyView::Dynamic(left_rows)));
+    let right_obj = success(m.mk(TyView::Dynamic(right_rows)));
     m.required_row_lacks.push((tail, y, cause));
     assert_eq!(m.unify_at(left_obj, right_obj, cause), Ok(false));
     assert!(!m.ty.same_region_header(left_pred, right_pred));
@@ -852,6 +854,6 @@ fn primitive_mismatch_preserves_row_error_and_nested_rows_bind_children() {
     assert!(m.ty.same_region_header(lhs, rhs));
     assert_eq!(m.last_row_error, None);
     assert_eq!(m.ty.shallow_resolve(field), boolean);
-    let residual = m.mk_record_from_fields(&[(y, byte)], None, true).unwrap();
+    let residual = success(m.mk_record_from_fields(&[(y, byte)], None, true));
     assert_eq!(m.ty.shallow_resolve(tail), residual);
 }

@@ -698,7 +698,7 @@ pub fn analyze_health(text: &str, limits: HealthLimits) -> Vec<HealthFinding> us
 fn span_limit_keeps_complete_functions_and_health_findings() {
     let first = "fn f() { if x { true } else { false } }";
     let src = "fn f() { if x { true } else { false } }β fn g() {}";
-    let end = u32::try_from(first.len()).unwrap();
+    let Ok(end) = u32::try_from(first.len()) else { panic!("function length exceeds u32") };
     assert_eq!(source_prefix(src, end), first);
     assert_eq!(source_prefix(src, end + 2), &src[..first.len() + 2]);
     assert_eq!(source_prefix(src, u32::MAX), src);

@@ -388,11 +388,16 @@ fn outlined_complexity_keeps_parent_offsets_and_child_contracts() {
             "loop",
         ),
     ] {
-        let start = text.find(child).expect("child");
-        let holes = [Span::new(u32::try_from(start).unwrap(), u32::try_from(start + child.len()).unwrap())];
+        let Some(start) = text.find(child) else { panic!("missing child {child}") };
+        let (Ok(start), Ok(end)) = (u32::try_from(start), u32::try_from(start + child.len())) else {
+            panic!("child span exceeds u32");
+        };
+        let holes = [Span::new(start, end)];
         let unit = Unit { text, holes: &holes, scope: Scope::file(TestBits::NONE, false, false) };
         let mut out = Findings::new_in(alloc);
-        lint(&RuleSet::only(&Rule::COMPLEXITY_DENY), &unit, alloc, &mut out).expect("lint ok");
+        if let Err(error) = lint(&RuleSet::only(&Rule::COMPLEXITY_DENY), &unit, alloc, &mut out) {
+            panic!("lint failed for {text}: {error:?}");
+        }
         assert_eq!(out.list.len(), 1, "{text}");
         assert_eq!(out.list[0].template, template);
         assert!(out.list[0].range.start >= holes[0].end);
@@ -409,13 +414,18 @@ fn private_grandchild_contract_does_not_shadow_parent_callee() {
         "#[attr(fn decoy)] pub(crate) async fn child() { #[blaze::max_complexity(O(N))] fn g() {} }",
         " fn g() {} g(); }",
     );
-    let start = text.find("#[attr").expect("child");
-    let end = text.rfind(" fn g()").expect("parent callee");
-    let holes = [Span::new(u32::try_from(start).unwrap(), u32::try_from(end).unwrap())];
+    let Some(start) = text.find("#[attr") else { panic!("missing child") };
+    let Some(end) = text.rfind(" fn g()") else { panic!("missing parent callee") };
+    let (Ok(start), Ok(end)) = (u32::try_from(start), u32::try_from(end)) else {
+        panic!("child span exceeds u32");
+    };
+    let holes = [Span::new(start, end)];
     let unit = Unit { text, holes: &holes, scope: Scope::file(TestBits::NONE, false, false) };
     let alloc = blaze_own::testing::heap().alloc();
     let mut out = Findings::new_in(alloc);
-    lint(&RuleSet::only(&[Rule::MaxComplexityAttr]), &unit, alloc, &mut out).expect("lint ok");
+    if let Err(error) = lint(&RuleSet::only(&[Rule::MaxComplexityAttr]), &unit, alloc, &mut out) {
+        panic!("lint failed: {error:?}");
+    }
     assert!(out.list.is_empty());
 }
 
@@ -3016,9 +3026,15 @@ fn check_callee_complexity(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use bstd::int::Int as _;
+
+    use super::{
+        ComplexityClass, ComplexityConfig, ComplexityFinding, ComplexityLintKind,
+        analyze_complexity, analyze_complexity_with, is_core_compiler_crate_path,
+        parse_max_complexity_attr, text_slice,
+    };
     use crate::rules::tests::Rows;
-    use crate::{Findings, Level, RootMarks, Rule, RuleSet, Scope, Step, TestBits, Unit, lint, show_message};
+    use crate::{Findings, Level, RootMarks, Rule, RuleSet, Scope, Span, Step, TestBits, Unit, lint, show_message};
 
     fn run(src: &str) -> Rows<ComplexityFinding> {
         let alloc = blaze_own::testing::heap().alloc();
@@ -3402,7 +3418,7 @@ mod tests {
         let found = run(src);
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!(found[0].kind, ComplexityLintKind::InterleavedBumpVecPush);
-        let after = usize::try_from(found[0].range.end).unwrap();
+        let after = found[0].range.end.widen_to::<usize>();
         assert!(src[after..].starts_with(" { a.push(x); b.push(x); }"));
     }
 
@@ -3823,7 +3839,7 @@ mod tests {
         }";
         let found = run(src);
         assert_eq!(found.len(), 2, "{found:?}");
-        let outer = src.rfind("loop").expect("outer loop");
+        let Some(outer) = src.rfind("loop") else { panic!("missing outer loop") };
         assert!(found.iter().all(|finding| finding.range.start.widen_to::<usize>() >= outer));
     }
 
@@ -3872,7 +3888,9 @@ mod tests {
         ] {
             let mut out = Findings::new_in(alloc);
             let unit = Unit { text, holes: &[], scope: Scope::file(TestBits::NONE, false, false) };
-            lint(&rules, &unit, alloc, &mut out).expect("lint ok");
+            if let Err(error) = lint(&rules, &unit, alloc, &mut out) {
+                panic!("lint failed for {text}: {error:?}");
+            }
             assert_eq!(out.list.len(), expected, "{text}");
         }
     }
@@ -4129,7 +4147,9 @@ mod tests {
         let unit = Unit { text, holes: &[], scope: Scope::file(TestBits::NONE, false, false) };
         for rule in [Rule::QuadraticLoopOp, Rule::InterleavedBumpVecPush] {
             let mut out = Findings::new_in(alloc);
-            lint(&RuleSet::only(&[rule]), &unit, alloc, &mut out).expect("lint ok");
+            if let Err(error) = lint(&RuleSet::only(&[rule]), &unit, alloc, &mut out) {
+                panic!("lint failed for {rule:?}: {error:?}");
+            }
             assert_eq!(out.list.len(), 1, "{rule:?}");
             assert_eq!(out.list[0].rule(), rule);
         }
@@ -4171,7 +4191,9 @@ mod tests {
         let mut out = Findings::new_in(alloc);
         let unit = Unit { text: src, holes: &[], scope: Scope::file(TestBits::NONE, false, false) };
         let rules = RuleSet::only(&Rule::COMPLEXITY_DENY);
-        lint(&rules, &unit, alloc, &mut out).expect("lint ok");
+        if let Err(error) = lint(&rules, &unit, alloc, &mut out) {
+            panic!("lint failed: {error:?}");
+        }
         assert_eq!(out.list.len(), 1);
         assert_eq!(out.list[0].rule(), Rule::MaxComplexityAttr);
         let mut msg = blaze_own::FixedString::<2048>::new();

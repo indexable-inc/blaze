@@ -487,12 +487,18 @@ impl<'a> Units<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use blaze_own::cap::Vec;
+
+    use super::{UnitPlan, Units, own_text, real_place};
+    use crate::{Findings, LintError, RuleSet, Run, Scope, Span, TestBits};
 
     #[test]
     fn stale_plan_rejects_split_utf8_and_unplanned_suffix() {
         let alloc = blaze_own::testing::heap().alloc();
-        let units = Units::plan(&[], 1, alloc).expect("plan single byte");
+        let units = match Units::plan(&[], 1, alloc) {
+            Ok(units) => units,
+            Err(error) => panic!("plan single byte: {error:?}"),
+        };
         let file = Scope::file(TestBits::NONE, false, false);
         assert!(matches!(units.unit(0, "π", file), Err(LintError::BadZirUnit { unit: 0 })));
         assert!(matches!(units.unit(1, "x", file), Err(LintError::BadZirUnit { unit: 1 })));
@@ -515,7 +521,10 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
         let zir = crate::tests::parsed_zir("fn a() {} fn b() {}", alloc);
         let mut view = zir.view();
-        let units = Units::plan_zir(view, alloc).expect("plan siblings");
+        let units = match Units::plan_zir(view, alloc) {
+            Ok(units) => units,
+            Err(error) => panic!("plan siblings: {error:?}"),
+        };
         view.strings = b"fn a() {} fn \xff() {}";
         let mut out = Findings::new_in(alloc);
         let mut scratch = Vec::new();
@@ -530,7 +539,10 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
         let zir = crate::tests::parsed_zir("mod μ {}", alloc);
         let mut view = zir.view();
-        let units = Units::plan_zir(view, alloc).expect("plan module");
+        let units = match Units::plan_zir(view, alloc) {
+            Ok(units) => units,
+            Err(error) => panic!("plan module: {error:?}"),
+        };
         view.item_kind = &[];
         let mut out = Findings::new_in(alloc);
         let mut scratch = Vec::new();

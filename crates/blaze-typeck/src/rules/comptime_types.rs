@@ -2564,6 +2564,7 @@ fn split_type_app(expr: &str) -> Option<(&str, &str)> {
 
 #[cfg(test)]
 mod tests {
+    use crate::tests::failure;
     use blaze_air::consteval_host::ComptimeTypeExpr as Expr;
     use blaze_comptime::{FieldDesc, IdentError, ImplForError, PrimType, StructRepr, TypeExprKind};
     use blaze_zir::lower_file;
@@ -2878,8 +2879,8 @@ mod tests {
             )?;
             resolver.register_alias("A", source)?;
             let cycle = ComptimeTypeError::AliasCycle { name: TextHead::of("A") };
-            assert_eq!(resolver.resolve_type_alias(file.view(), ItemIdx(0)).map(|r| r.drop_with(alloc)).unwrap_err(), cycle);
-            assert_eq!(resolver.eval_type_expr("A", "Required<Partial<A>>", edition, ext).map(|r| r.drop_with(alloc)).unwrap_err(), cycle);
+            assert_eq!(failure(resolver.resolve_type_alias(file.view(), ItemIdx(0)).map(|r| r.drop_with(alloc))), cycle);
+            assert_eq!(failure(resolver.eval_type_expr("A", "Required<Partial<A>>", edition, ext).map(|r| r.drop_with(alloc))), cycle);
             assert_eq!(resolver.lookup_target_ty("A"), Some(source));
             let valid = LinearGuard::new(
                 resolver.eval_type_expr("A", "Partial<Source>", edition, ext)?,
@@ -2907,7 +2908,7 @@ mod tests {
                 let mut resolver = LinearGuard::new(ComptimeTypeResolver::with_builtins()?,
                     move |r: ComptimeTypeResolver| r.drop_with(alloc));
                 for (item, name) in [(ItemIdx(0), "A"), (ItemIdx(1), "B")] {
-                    let error = resolver.resolve_type_expr_alias(file.view(), item).map(|r| r.drop_with(alloc)).unwrap_err();
+                    let error = failure(resolver.resolve_type_expr_alias(file.view(), item).map(|r| r.drop_with(alloc)));
                     assert_eq!(error, ComptimeTypeError::AliasCycle { name: TextHead::of(name) });
                     assert!(resolver.lookup_target_ty(name).is_none());
                 }
@@ -3102,8 +3103,8 @@ mod tests {
         with alloc = alloc {
             let mut r = LinearGuard::new(ComptimeTypeResolver::with_builtins()?,
                 move |r: ComptimeTypeResolver| r.drop_with(alloc));
-            assert_eq!(r.eval_comptime_fn_call(&mut Branch, function, &[], Default::default(),
-                edition, Extensions::NONE, "Alias").map(|r| r.drop_with(alloc)).unwrap_err(), ComptimeTypeError::RequiresBlazeEdition);
+            assert_eq!(failure(r.eval_comptime_fn_call(&mut Branch, function, &[], Default::default(),
+                edition, Extensions::NONE, "Alias").map(|r| r.drop_with(alloc))), ComptimeTypeError::RequiresBlazeEdition);
             let args = [Bool(false), Str("Ready"), Int(-1)];
             for (args, fuel, max_depth, expected) in [
                 (&args[..], 3, 3, Failure::FuelExhausted),
@@ -3116,8 +3117,8 @@ mod tests {
                 (&[Bool(false), Str("X"), Bool(true)], 10, 3, Failure::ExpectedInteger { index: 2 }),
             ] {
                 let limits = ComptimeEvalLimits { fuel, max_depth };
-                assert_eq!(r.eval_comptime_fn_call(&mut Branch, function, args, limits, edition,
-                    Extensions::ALL_BLAZE, "Alias").map(|r| r.drop_with(alloc)).unwrap_err(), ComptimeTypeError::Evaluation(expected));
+                assert_eq!(failure(r.eval_comptime_fn_call(&mut Branch, function, args, limits, edition,
+                    Extensions::ALL_BLAZE, "Alias").map(|r| r.drop_with(alloc))), ComptimeTypeError::Evaluation(expected));
                 let key = comptime_call_key(&r.arena, function, args).map_err(ComptimeTypeError::Evaluation)?;
                 assert_eq!(r.nominal_types().lookup(key), None);
             }
@@ -3371,7 +3372,7 @@ mod tests {
             assert_eq!(resolver.arena.cache_hits(), 1);
 
             // Non-Reflect target refused cleanly.
-            let non_reflect = resolver
+            let non_reflect = failure(resolver
                 .resolve_blanket_assoc_type(
                     has_partial,
                     patch_name,
@@ -3380,7 +3381,7 @@ mod tests {
                     Edition::Edition2024,
                     ext,
                 )
-                .map(|r| r.drop_with(alloc)).unwrap_err();
+                .map(|r| r.drop_with(alloc)));
             assert!(matches!(non_reflect, ComptimeTypeError::TargetNotReflectable { .. }));
 
             // 3. `type ParticleCols = SoaColumns(Particle);`
@@ -3411,7 +3412,7 @@ mod tests {
             assert_eq!(expanded.slab.file.item_name_text(4), "set_active");
 
             // 5. Unrelated qualified path `bogus::Partial(User)` is refused (never hijacks built-in).
-            let bogus_err = resolver
+            let bogus_err = failure(resolver
                 .eval_struct_call(
                     "Bogus",
                     "bogus::Partial",
@@ -3419,11 +3420,11 @@ mod tests {
                     Edition::Edition2024,
                     ext,
                 )
-                .map(|r| r.drop_with(alloc)).unwrap_err();
+                .map(|r| r.drop_with(alloc)));
             assert!(matches!(bogus_err, ComptimeTypeError::UnknownComptimeFn { .. }));
 
             // 6. Plain Rust `edition = "2024"` (`Extensions::NONE`) is strictly rejected/unaffected.
-            let plain_err = resolver.resolve_type_alias(plain_file.view(), ItemIdx(0)).map(|r| r.drop_with(alloc)).unwrap_err();
+            let plain_err = failure(resolver.resolve_type_alias(plain_file.view(), ItemIdx(0)).map(|r| r.drop_with(alloc)));
             assert!(matches!(plain_err, ComptimeTypeError::RequiresBlazeEdition));
         }
         Ok(())
@@ -3490,7 +3491,7 @@ mod tests {
                 lower_file(src_cross_col, Edition::Edition2024, ext).map_err(lowering_error)?,
                 move |r: blaze_zir::ZirFile| r.drop_with(alloc),
             );
-            let err = resolver.resolve_impl_for_block(f_col.view(), ItemIdx(0)).map(|r| r.drop_with(alloc)).unwrap_err();
+            let err = failure(resolver.resolve_impl_for_block(f_col.view(), ItemIdx(0)).map(|r| r.drop_with(alloc)));
             assert!(matches!(
                 err,
                 ComptimeTypeError::ImplFor(ImplForError::CollidingMethodName {
@@ -3548,7 +3549,7 @@ mod tests {
                 lower_file(src_collision, Edition::Edition2024, ext).map_err(lowering_error)?,
                 move |r: blaze_zir::ZirFile| r.drop_with(alloc),
             );
-            let err_col = resolver.resolve_impl_for_block(file_col.view(), ItemIdx(0)).map(|r| r.drop_with(alloc)).unwrap_err();
+            let err_col = failure(resolver.resolve_impl_for_block(file_col.view(), ItemIdx(0)).map(|r| r.drop_with(alloc)));
             assert!(matches!(
                 err_col,
                 ComptimeTypeError::ImplFor(ImplForError::CollidingExistingMethod {
@@ -3561,7 +3562,7 @@ mod tests {
                 lower_file(src_invalid, Edition::Edition2024, ext).map_err(lowering_error)?,
                 move |r: blaze_zir::ZirFile| r.drop_with(alloc),
             );
-            let err_bad = resolver.resolve_impl_for_block(file_bad.view(), ItemIdx(0)).map(|r| r.drop_with(alloc)).unwrap_err();
+            let err_bad = failure(resolver.resolve_impl_for_block(file_bad.view(), ItemIdx(0)).map(|r| r.drop_with(alloc)));
             assert!(matches!(
                 err_bad,
                 ComptimeTypeError::ImplFor(ImplForError::InvalidGeneratedIdent {
@@ -3728,9 +3729,9 @@ mod tests {
             ));
 
             // 8. Misspelled key `"emial"` rejected with diagnostic suggesting `"email"`.
-            let typo = resolver
+            let typo = failure(resolver
                 .eval_type_expr("BadField", "User[\"emial\"]", Edition::Edition2024, ext)
-                .map(|r| r.drop_with(alloc)).unwrap_err();
+                .map(|r| r.drop_with(alloc)));
             assert!(matches!(
                 typo,
                 ComptimeTypeError::Synthesis(TypeSynthesisError::UnknownFieldKey {
@@ -3767,30 +3768,30 @@ mod tests {
             // `resolve_type_alias` on `type UserKeys = KeyOf<User>;` returns ExpectedStructResult
             // and must NOT register `"UserKeys"` as an alias on error.
             let non_struct_err =
-                resolver.resolve_type_alias(fresh_file.view(), ItemIdx(0)).map(|r| r.drop_with(alloc)).unwrap_err();
+                failure(resolver.resolve_type_alias(fresh_file.view(), ItemIdx(0)).map(|r| r.drop_with(alloc)));
             assert!(matches!(non_struct_err, ComptimeTypeError::ExpectedStructResult { .. }));
             assert!(resolver.lookup_target_ty("LeakedCheckKeys").is_none());
 
             // Malformed unbalanced delimiters return InvalidTypeExpr, not TargetNotReflectable.
-            let bad_delim = resolver
+            let bad_delim = failure(resolver
                 .eval_type_expr(
                     "BadDelim",
                     "User)>[\"id\"]",
                     Edition::Edition2024,
                     ext,
                 )
-                .map(|r| r.drop_with(alloc)).unwrap_err();
+                .map(|r| r.drop_with(alloc)));
             assert!(matches!(bad_delim, ComptimeTypeError::InvalidTypeExpr { .. }));
 
             // 10. Plain Rust (`Extensions::NONE`) strictly rejected.
-            let plain_err = resolver
+            let plain_err = failure(resolver
                 .eval_type_expr(
                     "PlainOmit",
                     "Omit<User, \"password\">",
                     Edition::Edition2024,
                     Extensions::NONE,
                 )
-                .map(|r| r.drop_with(alloc)).unwrap_err();
+                .map(|r| r.drop_with(alloc)));
             assert!(matches!(plain_err, ComptimeTypeError::RequiresBlazeEdition));
         }
         Ok(())
@@ -3944,14 +3945,14 @@ mod tests {
             ));
 
             // 5. Unknown key in BorrowedExcept refused cleanly with typo suggestion.
-            let bad_key = resolver
+            let bad_key = failure(resolver
                 .eval_type_expr(
                     "BadHybrid",
                     "BorrowedExcept<'a, Packet, [\"hots\"]>",
                     Edition::Edition2024,
                     ext,
                 )
-                .map(|r| r.drop_with(alloc)).unwrap_err();
+                .map(|r| r.drop_with(alloc)));
             assert!(matches!(
                 bad_key,
                 ComptimeTypeError::Synthesis(TypeSynthesisError::UnknownFieldKey {
@@ -3961,28 +3962,28 @@ mod tests {
             ));
 
             // 6. Malformed lifetime refused cleanly.
-            let bad_lt = resolver
+            let bad_lt = failure(resolver
                 .eval_type_expr(
                     "BadLifetime",
                     "Borrowed<not_a_lifetime, Packet>",
                     Edition::Edition2024,
                     ext,
                 )
-                .map(|r| r.drop_with(alloc)).unwrap_err();
+                .map(|r| r.drop_with(alloc)));
             assert!(matches!(
                 bad_lt,
                 ComptimeTypeError::Synthesis(TypeSynthesisError::InvalidLifetime { .. })
             ));
 
             // 7. Plain Rust (`Extensions::NONE`) strictly rejected.
-            let plain_err = resolver
+            let plain_err = failure(resolver
                 .eval_type_expr(
                     "PlainArchived",
                     "Archived<Packet>",
                     Edition::Edition2024,
                     Extensions::NONE,
                 )
-                .map(|r| r.drop_with(alloc)).unwrap_err();
+                .map(|r| r.drop_with(alloc)));
             assert!(matches!(plain_err, ComptimeTypeError::RequiresBlazeEdition));
         }
         Ok(())

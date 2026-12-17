@@ -1256,17 +1256,20 @@ impl World {
         // Restore the same ground table on every exit, including interning failures.
         let (mut ground, mut layout, mut codes) =
             self.unit.take().unwrap_or_else(|| (PortableTys::new_in(alloc), Layouts::new_in(alloc), Codes::new_in(alloc)));
+        let ground_error = |error| ConstError {
+            constant: item, at: None, refusal: crate::machine::ground_failure(error),
+        };
         let result = (|| {
             let mut values = scratch_vec(alloc);
             for &n in usizes {
-                let arg = ground.usize_value(n).map_err(|_| malformed("fixture const argument"))?;
+                let arg = ground.usize_value(n).map_err(ground_error)?;
                 with alloc = alloc {
                     values.try_push(arg).map_err(|err| ConstError {
                         constant: item, at: None, refusal: crate::machine::scratch_failure(err.why),
                     })?;
                 }
             }
-            let args = ground.intern_list(&values).map_err(|_| malformed("fixture const argument list"))?;
+            let args = ground.intern_list(&values).map_err(ground_error)?;
             let mut settle = Settle::new(Need { kind: NeedKind::Value, item, args }, 64, alloc);
             let mut last = None;
             // A repeatedly missing dependency may never increase the stack depth.

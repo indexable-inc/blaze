@@ -1621,7 +1621,12 @@ fn resolve_in<W: World>(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        Arity, Asked, BinderPath, CheckError, FreshRegions, InferCtx, ItemKey, Limit, List,
+        MAX_DEPTH, Malformed, NoClosures, PNode, PortableTys, Reads, Region, RegionColumnWhy,
+        ResolveError, TyView, TypeCtx, export, import, import_with_regions, normalize_projection,
+        resolve_instance,
+    };
     use crate::regions::Count;
 
     struct Unknown;
@@ -1653,7 +1658,7 @@ mod tests {
             Malformed::RegionColumn { why: RegionColumnWhy::NotKnown(_), .. }
         ))));
         let valid = read(out, &[Region::Static])?;
-        let ty = cx.terms.cx.tys.node_at(valid.0).and_then(|n| n.as_ty()).expect("out reference");
+        let Some(ty) = cx.terms.cx.tys.node_at(valid.0).and_then(|n| n.as_ty()) else { panic!("out reference") };
         assert_eq!(cx.terms.cx.tys.ty_kind(ty), blaze_ty::TyKind::OutRef(blaze_ty::Region::STATIC, blaze_ty::Ty::BOOL));
         Ok(())
     }
@@ -1762,8 +1767,8 @@ mod tests {
             assert_eq!(h.bound_vars(), 1);
             io
         };
-        let outer = ptr(arena.node_at(result.0).and_then(|n| n.as_ty()).expect("type"));
-        let get = |l, i| arena.list_get(l, i).and_then(blaze_ty::Arg::ty).expect("signature type");
+        let outer = ptr(crate::tests::present(arena.node_at(result.0).and_then(|n| n.as_ty())));
+        let get = |l, i| crate::tests::present(arena.list_get(l, i).and_then(blaze_ty::Arg::ty));
         let inner = ptr(get(outer, 0));
         let bound = |i| {
             let TyKind::Dynamic(_, r) = arena.ty_kind(get(inner, i)) else { panic!("expected object") };
@@ -1853,14 +1858,14 @@ mod tests {
         let mut source = PortableTys::new_in(alloc);
         let names = [Name::of("field")];
         let schema = RecordSchema::of_sorted_names(&names);
-        source.register_record_schema(schema, &names).expect("source schema");
+        assert_eq!(source.register_record_schema(schema, &names), Ok(()));
         let boolean = source.intern(PNode::Bool)?;
         let fields = source.intern_list(&[boolean])?;
         let record = source.intern_record_with_defaults(schema, fields, 7)?;
         let mut cx = InferCtx::post_analysis_in(alloc);
         let value = import(&mut cx, &mut NoClosures, source.view(), record, &[], 0)?;
         let mut ground = PortableTys::new_in(alloc);
-        let exported = export(&mut cx.exporter(), value, &mut ground, 0)?.expect("ground record");
+        let Some(exported) = export(&mut cx.exporter(), value, &mut ground, 0)? else { panic!("ground record") };
         assert_eq!(ground.view().record_names(schema), Some(&names[..]));
         assert_eq!(ground.view().record_defaults_tag(exported), 7);
         Ok(())

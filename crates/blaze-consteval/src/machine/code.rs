@@ -691,9 +691,10 @@ impl<A: Allocator + Copy> Constants for CodeTable<A> {
 
 #[cfg(test)]
 mod pooled_tests {
-    use super::*;
-    use blaze_ty::unified::{ConstValRef, InternPoolView, InternTag};
-    use blaze_typeck::{PortableTys, UintTy};
+    use super::{Codes, Constant, Constants};
+    use blaze_ty::unified::{ConstValId, ConstValRef, InternPoolView, InternTag};
+    use blaze_typeck::{FloatTy, ItemKey, List, PNode, PortableTys, UintTy};
+    use crate::error::Refusal;
     use crate::machine::Val;
 
     #[test]
@@ -1207,7 +1208,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
     }
 
     fn emit_unit<A: Allocator + Clone>(&mut self, code: &mut Code<A>, cc: &mut Cc<'w, '_>, dst: Reg) -> R<'a, ()> {
-        let unit = self.ground.intern(PNode::Tuple(List::EMPTY)).map_err(|_| malformed("the ground table is full"))?;
+        let unit = self.ground.intern(PNode::Tuple(List::EMPTY)).map_err(super::ground_failure)?;
         self.emit_imm(code, cc, dst, unit, Constant::Zst)
     }
 
@@ -1572,7 +1573,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             with alloc = self.alloc { all.try_push(blaze_build::ground(body.types, t, cc.args, self.ground, self.alloc, self.world)
                 .map_err(|e| Stop::Refused(layout::ground_refusal(&e, None, Refusal::Unsupported { what: no_ground })))?)?; }
         }
-        self.ground.intern_list(&all).map_err(|_| malformed("the ground table is full"))
+        self.ground.intern_list(&all).map_err(|error| Stop::Refused(super::ground_failure(error)))
     }
 
     /// Expression and pattern paths must name the same instance after substitution.
@@ -1592,7 +1593,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 with alloc = self.alloc { all.try_push(blaze_build::ground(types, arg, cc.args, self.ground, self.alloc, self.world)
                     .map_err(|e| Stop::Refused(layout::ground_refusal(&e, None, Refusal::Unsupported { what: no_ground })))?)?; }
             }
-            self.ground.intern_list(&all).map_err(|_| malformed("the ground table is full"))?
+            self.ground.intern_list(&all).map_err(super::ground_failure)?
         };
         let (item, args) = if args.len == 0 { (item, List::EMPTY) } else { self.resolve(item, args)? };
         let key = RecordKey::of(self.instance(item, args)?);
@@ -3276,7 +3277,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 }));
             }
         };
-        let self_args = self.ground.intern_list(&[ty]).map_err(|_| malformed("the ground table is full"))?;
+        let self_args = self.ground.intern_list(&[ty]).map_err(super::ground_failure)?;
         let (item, args) = self.resolve(method, self_args)?;
         enum DerefCall {
             Const,
@@ -3302,8 +3303,8 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             FnKind::Missing(fact) => return Err(Stop::Refused(Refusal::FnFact { item, fact })),
             FnKind::Ctor { .. } => return Err(malformed("a `Deref` impl that is a constructor")),
         };
-        let self_ref_ty = self.ground.intern(PNode::Ref(mutbl, ty)).map_err(|_| malformed("the ground table is full"))?;
-        let ret_ref_ty = self.ground.intern(PNode::Ref(mutbl, next)).map_err(|_| malformed("the ground table is full"))?;
+        let self_ref_ty = self.ground.intern(PNode::Ref(mutbl, ty)).map_err(super::ground_failure)?;
+        let ret_ref_ty = self.ground.intern(PNode::Ref(mutbl, next)).map_err(super::ground_failure)?;
         let place = self.as_place(cc, code, out, ty)?;
         let unsized_ = matches!(self.node(ty)?, PNode::Str | PNode::Slice(_));
         let thin = !layout::is_unsized(self.world, self.ground, ty, self.alloc)?;
@@ -3422,15 +3423,15 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                     let alloc = self.alloc;
                     let inputs = with alloc = alloc { cap::Vec::try_from_slice(ins) }?;
                     let inputs = LinearGuard::new(inputs, move |v| v.drop_with(alloc));
-                    let list = self.ground.intern_list(inputs.as_slice()).map_err(|_| malformed("the ground table is full"))?;
-                    let tuple = self.ground.intern(PNode::Tuple(list)).map_err(|_| malformed("the ground table is full"))?;
+                    let list = self.ground.intern_list(inputs.as_slice()).map_err(super::ground_failure)?;
+                    let tuple = self.ground.intern(PNode::Tuple(list)).map_err(super::ground_failure)?;
                     // Keyed over the owner's code identity by the one form the run keys a
                     // closure's method instance by (`blaze_build::closure_method_key_args`), so
                     // the image's fill finds the slot the run built.
-                    let own = self.ground.intern_list(&[ty, tuple]).map_err(|_| malformed("the ground table is full"))?;
+                    let own = self.ground.intern_list(&[ty, tuple]).map_err(super::ground_failure)?;
                     let method = blaze_build::Instance { item: call_once, args: own };
                     let args = blaze_build::closure_method_key_args(method, self.ground, self.alloc)
-                        .map_err(|_| malformed("a closure's `call_once` instance past the ground table"))?;
+                        .map_err(super::key_failure)?;
                     let key = self.instance(owner, args)?;
                     // The record names the method instance the build calls, under the key the
                     // run's slot of it has.
@@ -3550,8 +3551,8 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 let lr = cc.rs.pop().ok_or(malformed("the value stack ran out"))?;
                 let (mut lt, mut rt) = (self.final_ty_c(cc, lhs)?, self.final_ty_c(cc, rhs)?);
                 if matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge) {
-                    lt = self.ground.intern(PNode::Ref(Mutbl::Not, lt)).map_err(|_| malformed("the ground table is full"))?;
-                    rt = self.ground.intern(PNode::Ref(Mutbl::Not, rt)).map_err(|_| malformed("the ground table is full"))?;
+                    lt = self.ground.intern(PNode::Ref(Mutbl::Not, lt)).map_err(super::ground_failure)?;
+                    rt = self.ground.intern(PNode::Ref(Mutbl::Not, rt)).map_err(super::ground_failure)?;
                 }
                 with alloc = self.alloc { vals.try_push((lr, lt))?; }
                 with alloc = self.alloc { vals.try_push((rr, rt))?; }
@@ -3562,7 +3563,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 let rr = cc.rs.pop().ok_or(malformed("the value stack ran out"))?;
                 let lr = cc.rs.pop().ok_or(malformed("the value stack ran out"))?;
                 let lt = self.final_ty_c(cc, lhs)?;
-                let lt = self.ground.intern(PNode::Ref(Mutbl::Mut, lt)).map_err(|_| malformed("the ground table is full"))?;
+                let lt = self.ground.intern(PNode::Ref(Mutbl::Mut, lt)).map_err(super::ground_failure)?;
                 let rt = self.final_ty_c(cc, rhs)?;
                 with alloc = self.alloc { vals.try_push((lr, lt))?; }
                 with alloc = self.alloc { vals.try_push((rr, rt))?; }
@@ -3586,7 +3587,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 for &t in src {
                     with alloc = self.alloc { out.try_push(self.cg(cc, t)?)?; }
                 }
-                let l = self.ground.intern_list(&out).map_err(|_| malformed("the ground table is full"))?;
+                let l = self.ground.intern_list(&out).map_err(super::ground_failure)?;
                 (*typed.callees.1.get(i).ok_or(malformed("a missing callee item"))?, l)
             }
             None => {

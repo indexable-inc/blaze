@@ -2950,7 +2950,12 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
     fn rebuild_normalized(
         &mut self, original: Ty, view: TyView, done: &HashMap<Ty, Ty, Alloc<'a>>, items: &mut Vec<Ty, Alloc<'a>>,
     ) -> Result<Ty, Stop> {
-        use TyView::*;
+        use TyView::{
+            Adt, Alias, Array, Bool, Char, Closure, ClosureOf, ConstInfer, ConstParam, ConstValue,
+            CoroutineOf, Dynamic, Error, ExAuto, ExProj, ExTrait, Float, FnDef, FnPtr, Foreign,
+            Future, Infer, Int, Never, Opaque, OutRef, Param, Pat, Ptr, Record, Ref, Slice, Str,
+            Tuple, Uint, Union,
+        };
         let rebuilt = match view {
             Tuple(l) => Tuple(self.normalized_list(l, done, items)?),
             Record(s, l) => Record(s, self.normalized_list(l, done, items)?),

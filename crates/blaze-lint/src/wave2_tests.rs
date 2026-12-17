@@ -15,7 +15,10 @@ mod expr;
 mod rustc;
 
 fn check(name: &str, positive: &str, negative: &[&str]) {
-    let id = blaze_lint_defs::lint(name).expect("canonical lint").id();
+    let Some(lint) = blaze_lint_defs::lint(name) else {
+        panic!("unknown canonical lint {name}");
+    };
+    let id = lint.id();
     assert!(crate::wave2::IDS.contains(&id), "{name}");
     let mut selected = LintSet::of(&[id]);
     let active = ActiveLintMask::from_set(&selected);
@@ -32,9 +35,11 @@ fn check(name: &str, positive: &str, negative: &[&str]) {
     {
         syntax.clear();
         let unit = Unit { text, holes: &[], scope: Scope::file(TestBits::NONE, false, false) };
-        lint_with_wave1(
+        if let Err(error) = lint_with_wave1(
             &RuleSet::only(&[]), &unit, Wave1Options { active }, alloc, &mut findings, &mut syntax,
-        ).unwrap();
+        ) {
+            panic!("{name} on {text:?} failed: {error:?}");
+        }
         assert_eq!(syntax.len(), expected, "{name} on {text:?}: {:?}", syntax.as_slice());
         for finding in &syntax[..] {
             assert_eq!(finding.lint, id);
@@ -43,14 +48,18 @@ fn check(name: &str, positive: &str, negative: &[&str]) {
     }
 
     // Keep Wave 2 active so this also exercises dispatch with just this lint disabled.
-    let other = crate::wave2::IDS.iter().copied().find(|&other| other != id).unwrap();
+    let Some(other) = crate::wave2::IDS.iter().copied().find(|&other| other != id) else {
+        panic!("expected a second Wave 2 lint besides {name}");
+    };
     assert!(selected.insert(other));
     syntax.clear();
     let unit = Unit { text: positive, holes: &[], scope: Scope::file(TestBits::NONE, false, false) };
     let active = ActiveLintMask::from_set(&selected);
-    lint_with_wave1(
+    if let Err(error) = lint_with_wave1(
         &RuleSet::only(&[]), &unit, Wave1Options { active }, alloc, &mut findings, &mut syntax,
-    ).unwrap();
+    ) {
+        panic!("disabled {name} on {positive:?} failed: {error:?}");
+    }
     assert!(syntax.iter().all(|finding| finding.lint != id), "disabled {name}: {:?}", syntax.as_slice());
 }
 

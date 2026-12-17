@@ -173,7 +173,7 @@ pub(crate) fn most_specific<W: World>(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{FulfillErrorKind, Goal, Reads, ResolveError, TypeCtx, specializes};
     use crate::fixture::Fx;
     use crate::infer::InferCtx;
     use crate::portable::{PNode, PortableTys};
@@ -223,7 +223,7 @@ mod tests {
         let selected = crate::instance::select_owning_owner(
             &mut cx, &mut reads, restricted, None, show, &[param], &mut ground,
         )?;
-        let (chosen, args) = selected.expect("both impls hold");
+        let Some((chosen, args)) = selected else { panic!("both impls hold") };
         assert_eq!(chosen, restricted);
         assert_eq!(ground.view().list(args)?, &[param]);
         assert!(cx.isolated_selection());

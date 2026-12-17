@@ -1462,7 +1462,11 @@ fn first_unknown(r: Recs<'_, '_>, alloc: Alloc<'_>) -> Result<Option<crate::erro
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        At, CheckError, ClosureKind, EXPORT_STEPS, Export, HashMap, ItemKey, Limit, Machine,
+        Malformed, PNode, PortableTys, TyView, TypeCtx, Vec,
+    };
+    use crate::tests::success;
     use crate::fixture::{Bb, Fx};
     use crate::infer::InferCtx;
     use crate::machine::Plant;
@@ -1478,9 +1482,9 @@ mod tests {
         let world = Fx::new();
         let mut cx = InferCtx::new_in(alloc);
         let reads = Reads::new_in(&world, alloc);
-        let mut m = Machine::new_in(body.view(ItemKey(42), outer), reads, &mut cx, Plant::None, alloc).expect("checker");
+        let mut m = success(Machine::new_in(body.view(ItemKey(42), outer), reads, &mut cx, Plant::None, alloc));
         let empty = m.common.empty;
-        let args = m.mk_list(&[m.common.bool_]).expect("arguments");
+        let args = success(m.mk_list(&[m.common.bool_]));
         assert_eq!(m.first_callee_row(outer), None);
         assert_eq!(m.last_callee(outer), None);
         m.record_callee(outer, ItemKey(1), empty);
@@ -1495,13 +1499,13 @@ mod tests {
         assert_eq!(m.last_callee(outer), Some((ItemKey(1), empty)));
         m.record_callee(inner, ItemKey(5), empty);
         m.record_callee(outer, ItemKey(6), args);
-        let first = m.first_callee_row(outer).expect("await row");
+        let Some(first) = m.first_callee_row(outer) else { panic!("missing await row") };
         assert_eq!(m.callees[first], (outer, ItemKey(1), empty));
         m.callees[first] = (outer, ItemKey(7), empty);
         assert_eq!(m.last_callee(outer), Some((ItemKey(6), args)));
 
         let mut ex = Export { out: PortableTys::new_in(alloc), cache: HashMap::new_in(alloc), steps: 0, reported: false };
-        let rows = m.wb_callees(&mut ex).expect("callees");
+        let rows = success(m.wb_callees(&mut ex));
         assert_eq!(rows.column::<0>(), &[inner, outer, outer]);
         assert_eq!(rows.column::<1>(), &[ItemKey(5), ItemKey(7), ItemKey(6)]);
     }
@@ -1516,10 +1520,10 @@ mod tests {
         let owner = ItemKey(42);
         let mut cx = InferCtx::new_in(alloc);
         let reads = Reads::new_in(&world, alloc);
-        let mut machine = Machine::new_in(body.view(owner, root), reads, &mut cx, Plant::None, alloc).expect("checker");
+        let mut machine = success(Machine::new_in(body.view(owner, root), reads, &mut cx, Plant::None, alloc));
         let child = machine.common.bool_;
-        let children = machine.ty.mk_list(&[child]).expect("elements");
-        let parent = machine.ty.mk(TyView::Tuple(children)).expect("tuple");
+        let children = success(machine.ty.mk_list(&[child]));
+        let parent = success(machine.ty.mk(TyView::Tuple(children)));
         let mut ex = Export { out: PortableTys::new_in(alloc), cache: HashMap::new_in(alloc), steps: 0, reported: false };
 
         // Plant the traversal bug: assemble the list before its child was visited.
@@ -1532,10 +1536,10 @@ mod tests {
 
         // The ordinary walk of `(true,)` records the one element and gives it type bool.
         ex.steps = 0;
-        let tuple = machine.export(&mut ex, parent, At::Expr(root)).expect("tuple writeback");
+        let tuple = success(machine.export(&mut ex, parent, At::Expr(root)));
         let types = ex.out.view();
-        let PNode::Tuple(list) = types.node(tuple).expect("tuple") else { panic!("expected (bool,)") };
-        let &[element] = types.list(list).expect("elements") else { panic!("expected one element") };
+        let Ok(PNode::Tuple(list)) = types.node(tuple) else { panic!("expected (bool,)") };
+        let Ok(&[element]) = types.list(list) else { panic!("expected one element") };
         assert_eq!(types.node(element), Ok(PNode::Bool));
     }
 
@@ -1586,7 +1590,8 @@ mod tests {
         let root = b.block(&stmts, None);
 
         let mut cx = InferCtx::new_in(alloc);
-        let c = match crate::check_with(&b.view(main, root), &fx, &mut cx, &crate::world::Needs::new_in(alloc), Plant::None, alloc).expect("check") {
+        let needs = crate::world::Needs::new_in(alloc);
+        let c = match success(crate::check_with(&b.view(main, root), &fx, &mut cx, &needs, Plant::None, alloc)) {
             crate::Outcome::Done(c) => c,
             crate::Outcome::Need(n) => panic!("unexpected need: {n:?}"),
         };
@@ -1596,7 +1601,7 @@ mod tests {
         for (ord, &cl_expr) in closure_exprs.iter().enumerate() {
             assert_eq!(c.closures.column::<0>()[ord], cl_expr);
             assert_eq!(c.closures.column::<1>()[ord], ClosureKind::Fn);
-            let PNode::Closure { ordinal, .. } = view.node(c.expr_ty[cl_expr.ix()]).expect("closure ty") else {
+            let Ok(PNode::Closure { ordinal, .. }) = view.node(c.expr_ty[cl_expr.ix()]) else {
                 panic!("expected PNode::Closure for closure {ord}");
             };
             assert_eq!(Ok(ordinal), u32::try_from(ord));

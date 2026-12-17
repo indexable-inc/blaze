@@ -262,7 +262,10 @@ pub fn check_verified_by_constructions<'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        ConstructionKind, ExprId, ItemKey, Name, VerifiedByAttrError, VerifiedByDecl,
+        check_constructors, check_verified_by_sites, is_verified_by_attr, parse_verified_by_attr,
+    };
 
     #[test]
     fn parses_verified_by_attr_and_refuses_malformed() {
@@ -305,8 +308,10 @@ mod tests {
             let adt = if i == end { protected } else { ItemKey(0) };
             (ExprId(i), adt, ConstructionKind::UnitCtor)
         });
-        let err = check_constructors(ItemKey(3), Name::of("other"), sites, usize::try_from(end).unwrap() + 1, &[decl], alloc)
-            .expect_err("a forbidden final site must invalidate the proof");
+        let count = crate::u32_to_usize(end) + 1;
+        let Err(err) = check_constructors(ItemKey(3), Name::of("other"), sites, count, &[decl], alloc) else {
+            panic!("a forbidden final site must invalidate the proof");
+        };
         assert_eq!(err.len(), 1);
         assert_eq!(err[0].site, ExprId(end));
     }
@@ -339,7 +344,7 @@ mod tests {
         ];
 
         // 1. Construction inside authorized `verify_header` succeeds.
-        let ok = check_verified_by_sites(
+        let Ok(ok) = check_verified_by_sites(
             verify_hdr_fn,
             Name::of("verify_header"),
             &[
@@ -348,13 +353,14 @@ mod tests {
             ],
             &decls,
             alloc,
-        )
-        .expect("authorized verifier_fn may construct VerifiedHeader");
+        ) else {
+            panic!("authorized verifier_fn may construct VerifiedHeader");
+        };
         assert_eq!(ok.owner_fn(), verify_hdr_fn);
         assert_eq!(ok.exprs_checked(), 2);
 
         // 2. Construction of `VerifiedHeader` or `VerifiedDigest` inside `untrusted_fn` is REFUSED!
-        let err = check_verified_by_sites(
+        let Err(err) = check_verified_by_sites(
             untrusted_fn,
             Name::of("parse_untrusted"),
             &[
@@ -364,8 +370,9 @@ mod tests {
             ],
             &decls,
             alloc,
-        )
-        .expect_err("constructing verified_by structs outside verifier_fn must fail");
+        ) else {
+            panic!("constructing verified_by structs outside verifier_fn must fail");
+        };
         assert_eq!(err.len(), 2);
         assert_eq!(err[0].adt, header_adt);
         assert_eq!(err[0].site, ExprId(7));

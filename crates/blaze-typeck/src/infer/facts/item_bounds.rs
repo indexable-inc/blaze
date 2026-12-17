@@ -360,29 +360,29 @@ fn indexed_bounds_compare_terms_and_polarity_and_only_dedup_traits() {
     }
     let mut seen = ListIndex::new_in(alloc);
     let mut indexed = from;
-    assert!(cache.bound_listed(from, bound(2, Polarity::Positive), &mut seen, &mut indexed).expect("index bounds"));
+    assert_eq!(cache.bound_listed(from, bound(2, Polarity::Positive), &mut seen, &mut indexed), Ok(true));
     assert_eq!(indexed, from);
     cache.preds.push(bound(0, Polarity::Positive));
-    assert!(cache.bound_listed(from, bound(2, Polarity::Positive), &mut seen, &mut indexed).expect("index bounds"));
+    assert_eq!(cache.bound_listed(from, bound(2, Polarity::Positive), &mut seen, &mut indexed), Ok(true));
     assert_eq!(indexed, cache.preds.len());
     for p in [bound(4, Polarity::Positive), bound(2, Polarity::Negative)] {
-        assert!(!cache.bound_listed(from, p, &mut seen, &mut indexed).expect("index bounds"));
+        assert_eq!(cache.bound_listed(from, p, &mut seen, &mut indexed), Ok(false));
         cache.preds.push(p);
-        assert!(cache.bound_listed(from, p, &mut seen, &mut indexed).expect("index bounds"));
+        assert_eq!(cache.bound_listed(from, p, &mut seen, &mut indexed), Ok(true));
     }
     for p in [Pred::Projection { alias: STy(1), term: STy(2) }, Pred::ConstHolds { cond: SDef(9), args: SList::EMPTY }] {
         cache.preds.push(p);
-        assert!(!cache.bound_listed(from, p, &mut seen, &mut indexed).expect("index bounds"));
+        assert_eq!(cache.bound_listed(from, p, &mut seen, &mut indexed), Ok(false));
     }
-    assert!(cache.bound_listed(from, bound(0, Polarity::Negative), &mut seen, &mut indexed).expect("index bounds"));
+    assert_eq!(cache.bound_listed(from, bound(0, Polarity::Negative), &mut seen, &mut indexed), Ok(true));
     assert_eq!(indexed, cache.preds.len());
 
     // An incomplete list must not acquire a permanent hash before the second slot exists.
     cache.preds.push(bound(5, Polarity::Positive));
     let query = bound(6, Polarity::Positive);
-    assert!(!cache.bound_listed(from, query, &mut seen, &mut indexed).expect("partial prefix"));
+    assert_eq!(cache.bound_listed(from, query, &mut seen, &mut indexed), Ok(false));
     assert_eq!(indexed + 1, cache.preds.len());
     cache.lists.extend_from_slice(&[STy(3), STy(3)]);
-    assert!(cache.bound_listed(from, query, &mut seen, &mut indexed).expect("complete prefix"));
+    assert_eq!(cache.bound_listed(from, query, &mut seen, &mut indexed), Ok(true));
     assert_eq!(indexed, cache.preds.len());
 }

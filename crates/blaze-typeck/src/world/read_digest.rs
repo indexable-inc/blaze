@@ -104,6 +104,7 @@ fn one_head_in_two_tables_has_one_digest() {
 
 #[test]
 fn record_defaults_tag_changes_fn_sig_and_ptys_digests() {
+    use crate::tests::success;
     use crate::hash::{ContentHash, StableHasher};
     use crate::ids::{IntTy, Name, RecordSchema};
     use crate::portable::PortableTys;
@@ -119,12 +120,12 @@ fn record_defaults_tag_changes_fn_sig_and_ptys_digests() {
     let build = |tag: u64, pad_first: bool| {
         let mut t = PortableTys::new_in(alloc);
         if pad_first {
-            let _ = t.intern(PNode::Bool).expect("pad");
+            let _ = success(t.intern(PNode::Bool));
         }
-        let isize_t = t.intern(PNode::Int(IntTy::Isize)).expect("isize");
-        let list = t.intern_list(&[isize_t]).expect("fields");
-        let rec = t.intern_record_with_defaults(schema, list, tag).expect("record");
-        let ret = t.intern(PNode::Int(IntTy::Isize)).expect("ret");
+        let isize_t = success(t.intern(PNode::Int(IntTy::Isize)));
+        let list = success(t.intern_list(&[isize_t]));
+        let rec = success(t.intern_record_with_defaults(schema, list, tag));
+        let ret = success(t.intern(PNode::Int(IntTy::Isize)));
         (t, rec, ret)
     };
 

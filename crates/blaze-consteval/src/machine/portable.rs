@@ -204,7 +204,7 @@ fn import_ty<A: Allocator + Copy>(
             *fuel = fuel.checked_sub(cost).ok_or(Refusal::StepLimit { limit: Limits::DEFAULT.steps })?;
             let start = stack.len();
             let mut children = Children { stack: &mut stack, alloc, status: Ok(()) };
-            tys.children_of(n, &mut children).map_err(|_| Refusal::Malformed { what: "an invalid ground type child list" })?;
+            tys.children_of(n, &mut children).map_err(super::ground_failure)?;
             children.status.map_err(scratch_failure)?;
             if stack.len() != start {
                 with alloc = alloc {
@@ -307,8 +307,9 @@ fn intern_node<A: Allocator + Copy>(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use blaze_typeck::{PortableTys, RecordSchema};
+    use super::{Imports, Result, intern_portable_args, intern_portable_ty};
+    use blaze_ty::unified::InternPool;
+    use blaze_typeck::{IntTy, ItemKey, List, PNode, PTy, PTys, PortableTys, RecordSchema, UintTy};
 
     #[test]
     fn malformed_arbitrary_widths_cannot_alias_standard_integers() {

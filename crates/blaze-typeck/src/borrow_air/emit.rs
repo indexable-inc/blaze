@@ -1278,6 +1278,7 @@ fn borrow_kind(mutbl: Mutbl) -> BorrowKind {
 
 #[cfg(test)]
 mod tests {
+    use crate::tests::{present, success};
     use std::vec;
 
     use blaze_flow::flow::{BorrowKind, Local, Operand, Proj, StmtKind, Value};
@@ -1391,7 +1392,7 @@ mod tests {
     fn emit_with(fx: &Fx, body: &BodyView<'_>, facts: &StructuralFacts) -> crate::zir::Guarded<'static, EmittedBorrowAir<'static>> {
         let alloc = blaze_own::testing::heap().alloc();
         let mut cx = InferCtx::new_in(alloc);
-        let result = check_with_borrow_air(
+        let result = success(check_with_borrow_air(
             body,
             fx,
             &mut cx,
@@ -1399,8 +1400,7 @@ mod tests {
             alloc,
             facts,
             alloc,
-        )
-        .expect("check");
+        ));
         let (checked, air) = match result {
             BorrowAirOutcome::Done { checked, air } => (checked, air),
             BorrowAirOutcome::Diagnosed(checked) => {
@@ -1408,9 +1408,8 @@ mod tests {
             }
             BorrowAirOutcome::Need(_) => panic!("fixture needs more facts"),
         };
-        let integrated = air.expect("integrated emission");
-        let direct =
-            checked.into_borrow_air(body, facts, alloc).expect("direct emission");
+        let integrated = success(air);
+        let direct = success(checked.into_borrow_air(body, facts, alloc));
         assert_eq!(&integrated.air.stmts[..], &direct.air.stmts[..]);
         assert_eq!(integrated.locals_by_pat.as_slice(), direct.locals_by_pat.as_slice());
         assert_eq!(integrated.identities.as_slice(), direct.identities.as_slice());
@@ -1418,7 +1417,7 @@ mod tests {
     }
 
     fn binding(emitted: &EmittedBorrowAir<'_>, pat: PatId) -> Local {
-        emitted.locals_by_pat.iter().find(|&&(p, _)| p == pat).expect("binding").1
+        present(emitted.locals_by_pat.iter().find(|&&(p, _)| p == pat)).1
     }
 
     #[test]
@@ -1445,8 +1444,8 @@ mod tests {
                 },
                 root,
                 || Ok(false),
-                |t| Some(tys.node(t).expect("fixture type")),
-                |l| Some(tys.list(l).expect("fixture arguments")),
+                |t| Some(success(tys.node(t))),
+                |l| Some(success(tys.list(l))),
                 |err| err,
             );
             assert_eq!(drops, Ok(expected));
@@ -1520,7 +1519,7 @@ mod tests {
         for (i, loan) in (1u32..).zip(air.loans.iter()) {
             let row = air.place(loan.place);
             assert_eq!(row.proj, Some(Proj::Field(i)));
-            assert!(air.place(row.parent.expect("deref")).of_shared_ref);
+            assert!(air.place(present(row.parent)).of_shared_ref);
         }
         assert_eq!(air.stmts.iter().filter(|s| s.kind == StmtKind::StorageLive(local)).count(), 2);
         assert_eq!(air.stmts.iter().filter(|s| s.kind == StmtKind::StorageDead(local)).count(), 1);
@@ -1545,9 +1544,9 @@ mod tests {
         let root = b.match_guarded(scrutinee, &[(x, Some(guard), first), (wild, None, second)]);
         let alloc = blaze_own::testing::heap().alloc();
         let mut cx = InferCtx::new_in(alloc);
-        let result = check_with_borrow_air(
+        let result = success(check_with_borrow_air(
             &b.view(owner, root), &fx, &mut cx, &Needs::new_in(alloc), alloc, &StructuralFacts::default(), alloc,
-        ).expect("check");
+        ));
         assert!(matches!(result, BorrowAirOutcome::Done { air: Err(super::INVALID), .. }));
     }
 
@@ -1662,7 +1661,7 @@ mod tests {
         let token = fx.adt(token, &[]);
         let pair = fx.strukt("Pair", 0, &[("left", token), ("right", token)]);
         let pair = fx.adt(pair, &[]);
-        let boolean = fx.t.intern(PNode::Bool).expect("bool type");
+        let boolean = success(fx.t.intern(PNode::Bool));
         let unit = fx.unit();
         let owner = fx.func("f", 0, &[pair, boolean], unit, vec![]);
         fx.finish();
@@ -1715,9 +1714,9 @@ mod tests {
         let y = binding(&emitted, y);
         let x_place = emitted.air.local_place(x);
         let stmts = &emitted.air.stmts[..];
-        let drop = stmts.iter().position(|s| s.kind == StmtKind::Drop(x_place)).expect("drop x");
+        let drop = present(stmts.iter().position(|s| s.kind == StmtKind::Drop(x_place)));
         assert_eq!(stmts[drop + 1].kind, StmtKind::StorageDead(x));
-        let after = stmts.iter().position(|s| s.kind == StmtKind::StorageLive(y)).expect("start y");
+        let after = present(stmts.iter().position(|s| s.kind == StmtKind::StorageLive(y)));
         assert!(drop + 1 < after);
     }
 }

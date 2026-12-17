@@ -160,7 +160,7 @@ mod tests {
         ];
         let left = PTys::flat(&a, &[PTy(2)]);
         let right = PTys::flat(&b, &[PTy(0), PTy(3)]);
-        let key = Ground::new(left, &[PTy(3)]).expect("closed ADT");
+        let key = crate::tests::present(Ground::new(left, &[PTy(3)]));
         assert!(!key.structural());
         assert_eq!(Some(key), Ground::new(right, &[PTy(4)]));
         assert_ne!(Ground::new(right, &[PTy(3)]), Ground::new(right, &[PTy(6)]));

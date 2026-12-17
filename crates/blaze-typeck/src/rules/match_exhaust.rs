@@ -1861,6 +1861,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 
 #[cfg(test)]
 mod tests {
+    use crate::tests::{present, success};
     use super::{Domain, MAX_DEPTH, MAX_SLICE_LEN_CHECK};
     use blaze_own::testing::heap;
     use crate::body::{Lit, Pat};
@@ -1980,7 +1981,7 @@ mod tests {
         let adt = Adt { kind: super::AdtKind::Struct, generics: 0, variants: &[], fields: &[], types: PTys::EMPTY };
         assert!(matches!(super::match_variants(adt), Err(CheckError::Malformed(crate::Malformed::List { .. }))));
         let empty = Adt { kind: super::AdtKind::Enum, ..adt };
-        assert!(super::match_variants(empty).unwrap().is_empty());
+        assert!(success(super::match_variants(empty)).is_empty());
     }
 
     #[test]
@@ -2042,7 +2043,7 @@ mod tests {
             if split {
                 assert_eq!(result, limit);
             } else {
-                assert!(result.unwrap().is_empty());
+                assert!(success(result).is_empty());
             }
         }
 
@@ -2073,7 +2074,7 @@ mod tests {
             let hi = Some(b.lit_pat(Lit::Int(None)));
             let pat = b.wild();
             let range = Pat::Range { lo, hi, inclusive: true };
-            assert_eq!(check_match(fx, ty, b, &[pat], &[(pat, range)]).unwrap(), [DiagCode::NonExhaustiveMatch]);
+            assert_eq!(success(check_match(fx, ty, b, &[pat], &[(pat, range)])), [DiagCode::NonExhaustiveMatch]);
         }
         for path in [false, true] {
             let mut fx = Fx::new();
@@ -2082,7 +2083,7 @@ mod tests {
             let arms: Vec<_> = (0..256).map(|_| {
                 if path { b.path_pat(&["MIN"]) } else { b.lit_pat(Lit::Int(None)) }
             }).collect();
-            assert_eq!(check_match(fx, ty, b, &arms, &[]).unwrap(), [DiagCode::NonExhaustiveMatch]);
+            assert_eq!(success(check_match(fx, ty, b, &arms, &[])), [DiagCode::NonExhaustiveMatch]);
         }
     }
 
@@ -2095,14 +2096,14 @@ mod tests {
             let lo = Some(b.path_pat(&["MIN"]));
             let hi = Some(b.path_pat(&[upper]));
             let p = b.wild();
-            let diags = check_match(fx, ty, b, &[p], &[(p, Pat::Range { lo, hi, inclusive })]).unwrap();
+            let diags = success(check_match(fx, ty, b, &[p], &[(p, Pat::Range { lo, hi, inclusive })]));
             if complete {
                 assert!(diags.is_empty(), "{diags:?}");
             } else {
                 assert_eq!(diags, [DiagCode::NonExhaustiveMatch]);
             }
         }
-        let signed = Domain::integer(8, true).unwrap();
+        let signed = present(Domain::integer(8, true));
         assert_eq!(signed.rank(128), Some(0));
         assert_eq!(signed.rank(127), Some(255));
         assert!(signed.covered(&mut [(128, 255), (0, 127), (0, 127)]));
@@ -2118,7 +2119,7 @@ mod tests {
         let no = b.lit_pat(Lit::Bool(false));
         let any = b.wild();
         let pat = b.tuple_pat(&[no, any]);
-        assert_eq!(check_match(fx, pair, b, &[pat], &[]).unwrap(), [DiagCode::NonExhaustiveMatch]);
+        assert_eq!(success(check_match(fx, pair, b, &[pat], &[])), [DiagCode::NonExhaustiveMatch]);
 
         for both in [false, true] {
             let mut fx = Fx::new();
@@ -2130,7 +2131,7 @@ mod tests {
                 b.slice_pat(&[element], None)
             });
             let count = if both { 2 } else { 1 };
-            let diags = check_match(fx, array, b, &pats[..count], &[]).unwrap();
+            let diags = success(check_match(fx, array, b, &pats[..count], &[]));
             if both {
                 assert!(diags.is_empty(), "{diags:?}");
             } else {
@@ -2151,7 +2152,7 @@ mod tests {
         let yes = b.lit_pat(Lit::Bool(true));
         let arm = b.tuple_pat(&[yes]);
         let rest = Pat::Tuple { elems: crate::List { start: 0, len: 1 }, rest: Some(0) };
-        assert_eq!(check_match(fx, pair, b, &[arm], &[(arm, rest)]).unwrap(), [DiagCode::NonExhaustiveMatch]);
+        assert_eq!(success(check_match(fx, pair, b, &[arm], &[(arm, rest)])), [DiagCode::NonExhaustiveMatch]);
 
         for pair in [false, true] {
             let mut fx = Fx::new();
@@ -2166,7 +2167,7 @@ mod tests {
                 (byte, p)
             };
             let range = Pat::Range { lo: None, hi: None, inclusive: false };
-            let diags = check_match(fx, ty, b, &[arm], &[(p, range)]).unwrap();
+            let diags = success(check_match(fx, ty, b, &[arm], &[(p, range)]));
             if pair {
                 assert_eq!(diags, [DiagCode::NonExhaustiveMatch]);
             } else {

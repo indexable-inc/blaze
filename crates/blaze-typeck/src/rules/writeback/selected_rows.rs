@@ -2213,19 +2213,21 @@ fn scan_proj_clauses<'a>(
 #[cfg(test)]
 #[test]
 fn portable_array_preserves_or_substitutes_both_parameter_kinds() {
+    use crate::tests::success;
+
     let alloc = blaze_own::testing::heap().alloc();
     let mut src = PortableTys::new_in(alloc);
-    let elem = src.intern(PNode::Param(0)).expect("element");
-    let len = src.intern(PNode::ConstParam(1)).expect("length");
-    let root = src.intern(PNode::Array(elem, len)).expect("array");
+    let elem = success(src.intern(PNode::Param(0)));
+    let len = success(src.intern(PNode::ConstParam(1)));
+    let root = success(src.intern(PNode::Array(elem, len)));
     let mut out = PortableTys::new_in(alloc);
-    let boolean = out.intern(PNode::Bool).expect("bool");
-    let size = out.intern(PNode::ConstParam(3)).expect("caller length");
-    let copied = copy_into(src.view(), root, Params::Preserve, &mut out, alloc).expect("copy");
-    let PNode::Array(e, n) = out.view().node(copied).expect("copied array") else { panic!("expected array") };
+    let boolean = success(out.intern(PNode::Bool));
+    let size = success(out.intern(PNode::ConstParam(3)));
+    let copied = success(copy_into(src.view(), root, Params::Preserve, &mut out, alloc));
+    let Ok(PNode::Array(e, n)) = out.view().node(copied) else { panic!("expected array") };
     assert_eq!(out.view().node(e), Ok(PNode::Param(0)));
     assert_eq!(out.view().node(n), Ok(PNode::ConstParam(1)));
-    let applied = copy_into(src.view(), root, Params::Substitute(&[boolean, size]), &mut out, alloc).expect("substitution");
+    let applied = success(copy_into(src.view(), root, Params::Substitute(&[boolean, size]), &mut out, alloc));
     assert_eq!(out.view().node(applied), Ok(PNode::Array(boolean, size)));
     assert_eq!(
         copy_into(src.view(), root, Params::Substitute(&[boolean]), &mut out, alloc),

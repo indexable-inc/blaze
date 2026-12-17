@@ -60,7 +60,7 @@ enum UnsizeShape {
 /// Classify the outer constructors before taking a snapshot. Keep uncertain
 /// heads on the speculative path and leave all pointee work inside it.
 fn unsize_shape(a: TyView, b: TyView) -> Option<UnsizeShape> {
-    use TyView::*;
+    use TyView::{Adt, Alias, ConstInfer, ConstParam, Error, Infer, Opaque, Param, Ptr, Ref};
     if let (Ref(ma, source), Ref(mb, target) | Ptr(mb, target)) | (Ptr(ma, source), Ptr(mb, target)) = (a, b) {
         if ma == Mutbl::Not && mb == Mutbl::Mut {
             return None;

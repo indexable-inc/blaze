@@ -193,7 +193,10 @@ pub(crate) fn member_verdict_planted(m: &MemberFacts, plant: impl Planted<DynPla
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        DynPlant, DynRule, FnFacts, MemberFacts, MemberShape, MemberVerdict, Name, Receiver,
+        Unread, own_verdict, own_verdict_planted,
+    };
 
     const fn f(receiver: Receiver) -> FnFacts {
         FnFacts {
