@@ -101,7 +101,7 @@ pub fn publish_bound<'a>(
         if rows.len() >= form::ROWS_MOST as usize {
             return Err(PublishError::TooMany { segments: rows.len() as u64 + 1 });
         }
-        let pages = described.count.div_ceil(page_entries);
+        let pages = form::pages_for(described.count, page_entries);
         if described.count > form::COUNT_MOST || form::SUMMARY_HEADER as u64 + u64::from(pages) * form::FENCE as u64 > form::SUMMARY_MOST {
             return Err(PublishError::Entry { segment: described.digest, index: described.count, what: "too many records or index pages for a summary" });
         }

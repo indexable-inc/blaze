@@ -329,7 +329,7 @@ impl<'a> Find<'a> {
                     self.phase = Phase::Keys;
                     // A key list is checked once a process: the one held is used while it is the
                     // one the root names or a newer one (which decides revocations).
-                    if trusted.list(self.namespace).is_none_or(|it| it.serial < serial) {
+                    if trusted.list(self.namespace).map_or(true, |it| it.serial < serial) {
                         let name = name::keys(self.namespace, serial).map_err(|why| Refusal::new(&self.root_object, None, Why::Name(why)))?;
                         self.pending.ask(out, now, Op::Get { name, range: None, most: crate::trust::KEY_LIST_MOST }, Asking::Keys(serial));
                         return Ok(None);

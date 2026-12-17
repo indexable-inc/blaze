@@ -83,7 +83,7 @@ impl core::error::Error for BloomError {}
 /// Validates that `byte_len` is `1024`, `2048`, `3072`, or `4096` and returns it as `u16`.
 fn validate_bloom_len(byte_len: usize) -> Result<u16, BloomError> {
     if !(BLOOM_MIN_BYTES..=BLOOM_MAX_BYTES).contains(&byte_len)
-        || !byte_len.is_multiple_of(BLOOM_FRAGMENT_MAX_BYTES)
+        || byte_len % BLOOM_FRAGMENT_MAX_BYTES != 0
     {
         return Err(BloomError::InvalidByteLen(byte_len));
     }

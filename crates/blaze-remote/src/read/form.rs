@@ -362,7 +362,7 @@ impl Row {
         if !(1..=PAGE_ENTRIES_MOST).contains(&row.page_entries) {
             return Err(Refused::TooLarge { object, what: "a page's entries", len: u64::from(row.page_entries), most: u64::from(PAGE_ENTRIES_MOST) });
         }
-        if row.pages != row.count.div_ceil(row.page_entries) {
+        if row.pages != pages_for(row.count, row.page_entries) {
             return Err(bad("a row's pages are not its records over its entries a page"));
         }
         let least = SUMMARY_HEADER as u64 + FENCE as u64 * u64::from(row.pages);
@@ -452,12 +452,21 @@ pub fn filter_word(key: &ContentId) -> u64 {
     u64_at(&key.0, 0)
 }
 
+pub(super) fn pages_for(records: u32, page_entries: u32) -> u32 {
+    records / page_entries + u32::from(records % page_entries != 0)
+}
+
+// Widen the wire length before adding the header and rounding to eight bytes.
+fn fences_offset(filter_len: u32) -> u64 {
+    (SUMMARY_HEADER as u64 + u64::from(filter_len) + 7) & !7
+}
+
 /// A summary's bytes for the segment `segment` of `entries` (each its key), cut in pages of
 /// `page_entries`, whose page digests are `pages`. The filter is built in `out`'s allocator.
 pub fn encode_summary(segment: ContentId, keys: &[ContentId], page_entries: u32, pages: &[ContentId], out: &mut Vec<u8, Alloc<'_>>) -> Result<(), &'static str> {
     out.clear();
     if keys.len() > COUNT_MOST as usize || !(1..=PAGE_ENTRIES_MOST).contains(&page_entries)
-        || pages.len() != keys.len().div_ceil(page_entries as usize)
+        || pages.len() != keys.chunks(page_entries as usize).len()
     {
         return Err("invalid summary record or page count");
     }
@@ -474,7 +483,8 @@ pub fn encode_summary(segment: ContentId, keys: &[ContentId], page_entries: u32,
     });
     let filter_len = u32::try_from(filter.as_ref().map_or(0, |filter| filter.encoded_len()))
         .map_err(|_| "summary filter length exceeds u32")?;
-    if (SUMMARY_HEADER as u64 + u64::from(filter_len)).next_multiple_of(8) + fences > SUMMARY_MOST {
+    let fences_at = fences_offset(filter_len);
+    if fences_at + fences > SUMMARY_MOST {
         return Err("summary exceeds the reader limit");
     }
     out.extend_from_slice(&SUMMARY_MAGIC);
@@ -488,7 +498,7 @@ pub fn encode_summary(segment: ContentId, keys: &[ContentId], page_entries: u32,
     if let Some(filter) = &filter {
         filter.encode_into(out);
     }
-    out.resize(out.len().next_multiple_of(8), 0);
+    out.resize(fences_at as usize, 0);
     for (first, digest) in keys.iter().step_by(page_entries as usize).zip(pages) {
         out.extend_from_slice(&first.0);
         out.extend_from_slice(&digest.0);
@@ -516,12 +526,12 @@ impl<'a> Summary<'a> {
         if id_at(bytes, 8) != row.segment || u32_at(bytes, 40) != row.count || u32_at(bytes, 44) != row.pages || u32_at(bytes, 48) != row.page_entries {
             return Err(bad("does not describe the segment its row names", 8));
         }
-        let filter_len = u64::from(u32_at(bytes, 52));
-        let fences_at = (SUMMARY_HEADER as u64 + filter_len).next_multiple_of(8);
+        let filter_len = u32_at(bytes, 52);
+        let fences_at = fences_offset(filter_len);
         if fences_at + (FENCE as u64) * u64::from(row.pages) != bytes.len() as u64 {
             return Err(bad("its filter and fences are not its length", 52));
         }
-        if !(1..=PAGE_ENTRIES_MOST).contains(&row.page_entries) || row.pages != row.count.div_ceil(row.page_entries) {
+        if !(1..=PAGE_ENTRIES_MOST).contains(&row.page_entries) || row.pages != pages_for(row.count, row.page_entries) {
             return Err(bad("invalid summary page count", 44));
         }
         if u64_at(bytes, 56) != 0 || bytes[SUMMARY_HEADER + filter_len as usize..fences_at as usize].iter().any(|&b| b != 0) {
@@ -608,7 +618,7 @@ pub fn page_digest(bytes: &[u8]) -> ContentId {
 pub fn lookup(page: &[u8], row: &Row, page_no: u32, key: &ContentId) -> Result<Option<(Entry, ContentId)>, Refused> {
     let object = Object::Index(row.segment);
     if !(1..=PAGE_ENTRIES_MOST).contains(&row.page_entries) || page_no >= row.pages
-        || row.pages != row.count.div_ceil(row.page_entries) || page.len() != row.page_len(page_no) as usize * REMOTE_ENTRY
+        || row.pages != pages_for(row.count, row.page_entries) || page.len() != row.page_len(page_no) as usize * REMOTE_ENTRY
     {
         return Err(Refused::Malformed { object, what: "index page does not fit its manifest row", at: 0 });
     }
@@ -620,7 +630,7 @@ pub fn lookup(page: &[u8], row: &Row, page_no: u32, key: &ContentId) -> Result<O
     let at = (u64::from(page_no) * u64::from(row.page_entries) + i as u64) * REMOTE_ENTRY as u64;
     let bytes = &page[i * REMOTE_ENTRY..(i + 1) * REMOTE_ENTRY];
     let entry = Entry::decode(&bytes[..ENTRY]).map_err(|what| Refused::Malformed { object, what, at })?;
-    if entry.at < HEADER as u64 || entry.at.checked_add(u64::from(entry.len)).is_none_or(|end| end > row.index_at) {
+    if entry.at < HEADER as u64 || entry.at.checked_add(u64::from(entry.len)).map_or(true, |end| end > row.index_at) {
         return Err(Refused::Malformed { object, what: "an entry places its payload outside the segment's payloads", at });
     }
     Ok(Some((entry, id_at(bytes, ENTRY))))

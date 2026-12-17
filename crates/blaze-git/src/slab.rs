@@ -475,7 +475,7 @@ impl<'b> RecordHeader<'b> {
     }
 
     fn oid(&self) -> Result<Oid, GitError> {
-        self.hdr.first_chunk::<20>().copied().map(Oid)
+        crate::read_array(self.hdr).map(Oid)
             .ok_or_else(|| self.error(0, ErrorKind::Malformed))
     }
 
@@ -1118,8 +1118,7 @@ impl<'b> RefTableView<'b> {
 
     fn direct_oid(&self, pos: usize) -> Result<Oid, GitError> {
         self.bytes.get(pos..)
-            .and_then(|tail| tail.first_chunk::<20>())
-            .copied()
+            .and_then(crate::read_array)
             .map(Oid)
             .filter(|oid| *oid != crate::storage::ZERO_OID)
             .ok_or(GitError { file: GitFile::RefTable, at: pos as u64, kind: ErrorKind::Malformed })

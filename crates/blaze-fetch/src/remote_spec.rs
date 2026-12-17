@@ -157,7 +157,7 @@ fn is_valid_exact_semver(ver: &str) -> bool {
     if !is_semver_num(maj) || !is_semver_num(min) || !is_semver_num(pat) {
         return false;
     }
-    pre.is_none_or(|p| is_semver_ident_list(p, true)) && build.is_none_or(|b| is_semver_ident_list(b, false))
+    pre.map_or(true, |p| is_semver_ident_list(p, true)) && build.map_or(true, |b| is_semver_ident_list(b, false))
 }
 
 fn is_semver_num(s: &str) -> bool {

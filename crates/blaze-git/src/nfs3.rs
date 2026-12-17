@@ -893,7 +893,8 @@ fn put_fattr3(out: &mut CapVec<u8>, a: VfsAttr) using alloc: Alloc<'_> {
         VfsKind::Dir => NF3DIR,
         VfsKind::Symlink => NF3LNK,
     };
-    let used = a.size.div_ceil(4096).saturating_mul(4096);
+    let blocks = a.size / 4096 + u64::from(a.size % 4096 != 0);
+    let used = blocks.saturating_mul(4096);
     put_u32(out, ftype);
     put_u32(out, a.mode & 0o7777);
     put_u32(out, a.nlink);

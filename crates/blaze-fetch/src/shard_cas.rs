@@ -97,7 +97,7 @@ impl Entry {
         // Each nonempty payload follows a separate, aligned descriptor page.
         if self.byte_len < self.part_count() * 2 * STORE_EXTENT_ALIGNMENT
             || self.byte_len > u64::try_from(MAX_EXTENT_BYTES).map_err(|why| Security(Refusal::ExtentSize(why)))?
-            || !self.byte_len.is_multiple_of(STORE_EXTENT_ALIGNMENT)
+            || self.byte_len % STORE_EXTENT_ALIGNMENT != 0
         {
             return Err(Security(Refusal::InvalidLength));
         }
@@ -162,10 +162,15 @@ pub fn encode_manifest(manifest: &Manifest) -> Result<Vec<u8>, RemoteShardError>
     Ok(out)
 }
 
+fn split_field(bytes: &[u8], len: usize) -> Option<(&[u8], &[u8])> {
+    (len <= bytes.len()).then(|| bytes.split_at(len))
+}
+
 fn take<const N: usize>(bytes: &mut &[u8]) -> Result<[u8; N], RemoteShardError> {
-    let (field, tail) = bytes.split_first_chunk::<N>().ok_or(Security(Refusal::InvalidLength))?;
+    let (field, tail) = split_field(bytes, N).ok_or(Security(Refusal::InvalidLength))?;
+    let field = field.try_into().map_err(|_| Security(Refusal::InvalidLength))?;
     *bytes = tail;
-    Ok(*field)
+    Ok(field)
 }
 
 pub fn decode_manifest(mut bytes: &[u8]) -> Result<Manifest, RemoteShardError> {
@@ -209,8 +214,10 @@ pub fn encode_signed_bundle(
 }
 
 pub fn decode_signed_bundle(bytes: &[u8]) -> Result<SignedShardBundle, RemoteShardError> {
-    let (body, signature) = bytes.split_last_chunk::<SIGNATURE>().ok_or(Security(Refusal::InvalidLength))?;
-    Ok(SignedShardBundle { manifest: decode_manifest(body)?, signature: *signature })
+    let len = bytes.len().checked_sub(SIGNATURE).ok_or(Security(Refusal::InvalidLength))?;
+    let (body, signature) = bytes.split_at(len);
+    let signature = signature.try_into().map_err(|_| Security(Refusal::InvalidLength))?;
+    Ok(SignedShardBundle { manifest: decode_manifest(body)?, signature })
 }
 
 /// Pins are raw public keys from local policy. A remote key id only selects a pin.
@@ -262,14 +269,14 @@ pub fn verify_extent(entry: &Entry, bytes: &[u8]) -> Result<(), RemoteShardError
     let block = usize::try_from(STORE_EXTENT_ALIGNMENT).map_err(|why| Security(Refusal::ExtentSize(why)))?;
     let mut remaining = bytes;
     for _ in 0..entry.part_count() {
-        let (page, payload) = remaining.split_at_checked(block).ok_or_else(invalid)?;
+        let (page, payload) = split_field(remaining, block).ok_or_else(invalid)?;
         let header = ManifestHeader::parse(page).map_err(malformed)?;
         if header.mode != ExtentManifestMode::LocalStore || header.role != ManifestRole::StoreBundle
             || header.count != 1
         {
             return Err(invalid());
         }
-        let (prefix, gap) = page.split_at_checked(header.prefix_len).ok_or_else(invalid)?;
+        let (prefix, gap) = split_field(page, header.prefix_len).ok_or_else(invalid)?;
         let graph = UnifiedExtentManifest::decode(prefix).map_err(malformed)?;
         let edge = graph.entry(0).ok_or_else(invalid)?;
         if gap.iter().any(|&byte| byte != 0) || edge.startup || edge.extent.kind != ExtentKind::ReadOnly
@@ -278,8 +285,9 @@ pub fn verify_extent(entry: &Entry, bytes: &[u8]) -> Result<(), RemoteShardError
             return Err(invalid());
         }
         let len = usize::try_from(edge.extent.len).map_err(|why| Security(Refusal::ExtentSize(why)))?;
-        let padded = len.checked_next_multiple_of(block).ok_or_else(invalid)?;
-        let (part, tail) = payload.split_at_checked(padded).ok_or_else(invalid)?;
+        let padding = (block - len % block) % block;
+        let padded = len.checked_add(padding).ok_or_else(invalid)?;
+        let (part, tail) = split_field(payload, padded).ok_or_else(invalid)?;
         if part[len..].iter().any(|&byte| byte != 0) {
             return Err(invalid());
         }
@@ -371,7 +379,7 @@ pub fn fetch_inline_batch(
             }
             Err(why) => return Err(why),
         };
-        let (bundle, object) = bytes.split_at_checked(INLINE_PREFIX)
+        let (bundle, object) = split_field(&bytes, INLINE_PREFIX)
             .ok_or(Security(Refusal::InvalidLength))?;
         if object.len() > MAX_EXTENT_BYTES {
             return Err(Security(Refusal::InvalidLength));

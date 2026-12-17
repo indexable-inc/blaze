@@ -84,6 +84,27 @@
         "crates/blaze-remote/src/wire.rs",
         "crates/blaze-remote/src/wire_segment.rs"
       ]
+    },
+    {
+      "lane": "H275",
+      "severity": "P1",
+      "summary": "Replace 25 Stage-0 calls in remote cache reads, writes, transport and inline tests.",
+      "mechanism": "Replaced 11 div_ceil, 7 is_none_or, 3 next_multiple_of, 3 split_at_checked and 1 repeat_n. Count chunks or round by integer division, widen filter lengths before alignment, preserve absent-value behavior with map_or, split at validated boundaries and bound repeat with take.",
+      "files": [
+        "crates/blaze-remote/src/bundle_sketch.rs",
+        "crates/blaze-remote/src/find.rs",
+        "crates/blaze-remote/src/http3.rs",
+        "crates/blaze-remote/src/pack.rs",
+        "crates/blaze-remote/src/published.rs",
+        "crates/blaze-remote/src/pull.rs",
+        "crates/blaze-remote/src/push.rs",
+        "crates/blaze-remote/src/read/form.rs",
+        "crates/blaze-remote/src/read/publish.rs",
+        "crates/blaze-remote/src/rlnc.rs",
+        "crates/blaze-remote/src/settings.rs",
+        "crates/blaze-remote/src/shard.rs",
+        "crates/blaze-remote/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -97,6 +118,7 @@
     "Wave-2 hardening closed trust rotation, CAS BLAKE3 verification, namespace privacy, authenticated cache identity, XML/wire/bundle framing, and atomic staging across 34 files (#3938).",
     "H102 cross-crate seam audit across (blaze-remote, blaze-fetch, blaze-p2p) verified digest domains, signed statements, namespaces, framing, and CAS contracts with zero P0/P1 mismatches (#3959).",
     "#3982 (H123) closed the HTTP/3 duplicate response-header observation on the blaze-http/src/h3/endpoint/requests.rs transport seam by rejecting duplicate singleton headers before delivery.",
-    "H194 path/symlink containment, bounded allocation/decompression/transport caps, digest verification, and panic-free decoding sweep hardened 29 files and confirmed #![forbid(unsafe_code)], zero Stage-0 traps, zero #[allow], and zero finite-enum wildcards (#4105)."
+    "H194 path/symlink containment, bounded allocation/decompression/transport caps, digest verification, and panic-free decoding sweep hardened 29 files and confirmed #![forbid(unsafe_code)], zero Stage-0 traps, zero #[allow], and zero finite-enum wildcards (#4105).",
+    "H275 static review found no signature drift in workspace calls, including CAS, keyed storage, format, HTTP, compute and signing APIs. No compilation ran."
   ]
 }

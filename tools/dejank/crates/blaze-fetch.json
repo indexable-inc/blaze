@@ -116,6 +116,22 @@
         "crates/blaze-fetch/src/tree.rs",
         "crates/blaze-fetch/src/unpack.rs"
       ]
+    },
+    {
+      "lane": "H275",
+      "severity": "P1",
+      "summary": "Replace 27 listed Stage-0 calls and 6 related trailing chunk calls in fetch and archive processing.",
+      "mechanism": "Replaced 8 div_ceil, 7 split_at_checked, 4 first_chunk, 2 split_first_chunk, 2 is_none_or, 1 as_chunks, 1 checked_next_multiple_of, 1 is_multiple_of and 1 is_sorted, plus 3 last_chunk and 3 split_last_chunk. Use quotient and remainder for rounding, checked padding for extents, bounded field and trailer reads, map_or for optional versions and adjacent comparisons for sorted keys.",
+      "files": [
+        "crates/blaze-fetch/src/delta_sync.rs",
+        "crates/blaze-fetch/src/p2p_swarm.rs",
+        "crates/blaze-fetch/src/peer.rs",
+        "crates/blaze-fetch/src/pkg_index.rs",
+        "crates/blaze-fetch/src/remote_spec.rs",
+        "crates/blaze-fetch/src/shard_cas.rs",
+        "crates/blaze-fetch/src/stream_exec.rs",
+        "crates/blaze-fetch/src/unpack.rs"
+      ]
     }
   ],
   "open": [
@@ -140,6 +156,7 @@
     "Cross-crate seams with blaze-git-fetch, blaze-remote, and blaze-p2p are verified clean after fetch_request error propagation and checked Git path offset handling (#3938, #3959).",
     "H127 static audit found no unsafe code outside tests. The crate root enforces #![cfg_attr(not(test), forbid(unsafe_code))]. The test-only Bounded allocator tracks the largest refused request and forwards all six Allocator methods to TestHeap with the original pointers and layouts.",
     "H171 production panic-free untrusted-input sweep hardened 10 production files and confirmed zero reachable panics on untrusted inputs, zero Stage-0 traps, and zero finite-enum wildcards (#4027).",
-    "H194 path-containment, bounded-allocation/decompression, and digest-verification sweep hardened 24 files and confirmed #![cfg_attr(not(test), forbid(unsafe_code))], zero Stage-0 traps, zero #[allow], and zero finite-enum wildcards (#4105)."
+    "H194 path-containment, bounded-allocation/decompression, and digest-verification sweep hardened 24 files and confirmed #![cfg_attr(not(test), forbid(unsafe_code))], zero Stage-0 traps, zero #[allow], and zero finite-enum wildcards (#4105).",
+    "H275 static review caught a slice type mismatch in the Ribbon decoder. A checked conversion restores the borrowed 32-byte array required by VerifiedRibbonFilter. All 33 replacements were reviewed without compilation."
   ]
 }

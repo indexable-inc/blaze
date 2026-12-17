@@ -117,6 +117,14 @@ pub(crate) fn valid_symlink_target(target: &[u8], parent_depth: usize) -> bool {
     true
 }
 
+/// Read a fixed-width field without consuming any following bytes.
+#[inline]
+fn read_array<const N: usize>(bytes: &[u8]) -> Option<[u8; N]> {
+    let mut field = [0; N];
+    field.copy_from_slice(bytes.get(..N)?);
+    Some(field)
+}
+
 /// Split byte-oriented metadata on LF and strip one trailing CR per line.
 fn metadata_lines(mut bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
     core::iter::from_fn(move || {

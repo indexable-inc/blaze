@@ -1080,7 +1080,7 @@ impl MerkleTree<'_> {
             }
             levels = rest;
             index /= 2;
-            width = width.div_ceil(2);
+            width = width / 2 + width % 2;
         }
         Ok(proof)
     }
@@ -1101,7 +1101,7 @@ fn with_merkle_tree<T>(
     let mut width = chunks.len();
     let mut capacity = width;
     while width > 1 {
-        width = width.div_ceil(2);
+        width = width / 2 + width % 2;
         capacity = capacity.checked_add(width).ok_or(StreamExecError::AllocFailure)?;
     }
     let mut nodes = LinearGuard::new(
@@ -1191,7 +1191,7 @@ pub fn verify_merkle_proof(
             cur = merkle_parent_hash(left, &cur);
         }
         idx /= 2;
-        count = count.div_ceil(2);
+        count = count / 2 + count % 2;
     }
     if sib_cursor != sibs.len() {
         return false;
@@ -2977,7 +2977,8 @@ impl<'id> StreamExecMachine<'id> {
             .map_err(|_| StreamExecError::UnknownSlotId { slot_id })?;
         let pos = start + relative;
         if self.parked_slots.is_empty() {
-            self.parked_slots.try_resize(slots.len().div_ceil(32), 0)
+            let words = slots.len() / 32 + usize::from(slots.len() % 32 != 0);
+            self.parked_slots.try_resize(words, 0)
                 .map_err(|_| StreamExecError::AllocFailure)?;
         }
         let word = &mut self.parked_slots.as_mut_slice()[pos / 32];

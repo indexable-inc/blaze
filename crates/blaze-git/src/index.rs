@@ -332,15 +332,15 @@ impl<'a> OwnedIndex<'a> {
 #[inline]
 fn be32(bytes: &[u8], at: usize) -> Result<u32, GitError> {
     let tail = bytes.get(at..).ok_or_else(|| err(at, ErrorKind::Malformed))?;
-    let word = tail.first_chunk().ok_or_else(|| err(at, ErrorKind::Malformed))?;
-    Ok(u32::from_be_bytes(*word))
+    let word = crate::read_array(tail).ok_or_else(|| err(at, ErrorKind::Malformed))?;
+    Ok(u32::from_be_bytes(word))
 }
 
 #[inline]
 fn be16(bytes: &[u8], at: usize) -> Result<u16, GitError> {
     let tail = bytes.get(at..).ok_or_else(|| err(at, ErrorKind::Malformed))?;
-    let word = tail.first_chunk().ok_or_else(|| err(at, ErrorKind::Malformed))?;
-    Ok(u16::from_be_bytes(*word))
+    let word = crate::read_array(tail).ok_or_else(|| err(at, ErrorKind::Malformed))?;
+    Ok(u16::from_be_bytes(word))
 }
 
 #[inline]
@@ -424,7 +424,7 @@ fn parse_index_body<'i, 'a>(
         let uid = be32(bytes, start + 28)?;
         let gid = be32(bytes, start + 32)?;
         let size = be32(bytes, start + 36)?;
-        let oid = Oid(*bytes[start + 40..end].first_chunk().ok_or_else(|| err(start, ErrorKind::Malformed))?);
+        let oid = Oid(crate::read_array(&bytes[start + 40..end]).ok_or_else(|| err(start, ErrorKind::Malformed))?);
         let flags = be16(bytes, start + 60)?;
 
         let assume_valid = flags & 0x8000 != 0;
@@ -658,7 +658,7 @@ fn parse_cache_tree<'a>(
         pos += nl + 1;
 
         let oid = if entry_count >= 0 {
-            let o = Oid(*bytes[pos..end].first_chunk().ok_or_else(|| err(pos, ErrorKind::Malformed))?);
+            let o = Oid(crate::read_array(&bytes[pos..end]).ok_or_else(|| err(pos, ErrorKind::Malformed))?);
             pos += 20;
             Some(o)
         } else {

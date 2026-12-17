@@ -707,12 +707,14 @@ pub const BUILTIN_SEED: &[PkgEntry<'static>] = &[
 
 #[inline]
 fn read_u16_le(bytes: &[u8], off: usize) -> Option<u16> {
-    Some(u16::from_le_bytes(*bytes.get(off..)?.first_chunk::<2>()?))
+    let &[a, b, ..] = bytes.get(off..)? else { return None };
+    Some(u16::from_le_bytes([a, b]))
 }
 
 #[inline]
 fn read_u32_le(bytes: &[u8], off: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(*bytes.get(off..)?.first_chunk::<4>()?))
+    let &[a, b, c, d, ..] = bytes.get(off..)? else { return None };
+    Some(u32::from_le_bytes([a, b, c, d]))
 }
 
 #[inline]

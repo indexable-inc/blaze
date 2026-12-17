@@ -410,7 +410,7 @@ impl<'a> VerifiedPackIndex<'a> {
                 let seg_at = PACK_HEADER + seg_idx * PACK_SEG_ROW;
                 let seg = decode_seg_row(&bytes[seg_at..seg_at + PACK_SEG_ROW]);
                 let end = rec.offset.checked_add(u64::from(rec.len));
-                if rec.offset < HEADER as u64 || end.is_none_or(|e| e > seg.index_at) {
+                if rec.offset < HEADER as u64 || end.map_or(true, |e| e > seg.index_at) {
                     return Err(bad(
                         "record payload lies outside segment payload region",
                         at as u64,

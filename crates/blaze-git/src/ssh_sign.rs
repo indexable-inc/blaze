@@ -670,7 +670,10 @@ fn read_ssh_str(buf: &[u8]) -> Result<(&[u8], &[u8]), SshKeyError> {
     let len = usize::try_from(u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]))
         .map_err(|_| SshKeyError::Malformed)?;
     let rest = &buf[4..];
-    rest.split_at_checked(len).ok_or(SshKeyError::Malformed)
+    if len > rest.len() {
+        return Err(SshKeyError::Malformed);
+    }
+    Ok(rest.split_at(len))
 }
 
 fn final_ssh_str(buf: &[u8]) -> Result<&[u8], SshKeyError> {

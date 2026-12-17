@@ -80,12 +80,14 @@ pub(crate) fn verify_index(raw: &[u8], idx_path: &Path) -> io::Result<()> {
             "invalid index length {} at {}", raw.len(), idx_path.display()
         )));
     }
-    let (body, trailer) = raw.split_last_chunk::<20>().ok_or_else(|| {
+    let checksum_at = raw.len().checked_sub(20).ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidData, format!("missing index checksum at {}", idx_path.display()))
     })?;
-    let (header, entries) = body.split_first_chunk::<12>().ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidData, format!("truncated index header at {}", idx_path.display()))
-    })?;
+    let (body, trailer) = raw.split_at(checksum_at);
+    if body.len() < 12 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, format!("truncated index header at {}", idx_path.display())));
+    }
+    let (header, entries) = body.split_at(12);
     if &blaze_sha1::digest(body) != trailer {
         return Err(io::Error::new(io::ErrorKind::InvalidData, format!(
             "index SHA-1 mismatch at {}", idx_path.display()
@@ -199,7 +201,7 @@ pub(crate) fn write_index(
         }
         let entry_len = path.len().checked_add(70).map(|n| n & !7)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "index path too long"))?;
-        if out.len().checked_add(entry_len).is_none_or(|n| n > MAX_INDEX_BYTES - 20) {
+        if out.len().checked_add(entry_len).map_or(true, |n| n > MAX_INDEX_BYTES - 20) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "index too large"));
         }
         let entry_start = out.len();
@@ -220,7 +222,7 @@ pub(crate) fn write_index(
         out.extend_from_slice(name_bytes);
         out.push(0);
         // Git DIRC v2 pads each entry to a multiple of 8 bytes from `entry_start` (at least 1 NUL).
-        while !(out.len() - entry_start).is_multiple_of(8) {
+        while (out.len() - entry_start) % 8 != 0 {
             out.push(0);
         }
     }

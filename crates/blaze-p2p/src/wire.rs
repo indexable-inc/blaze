@@ -287,8 +287,9 @@ impl<'a> RecordWantBatchFrame<'a> {
         if idx >= usize::from(self.count) {
             return None;
         }
-        let (digests, _) = self.digests_bytes.as_chunks::<32>();
-        digests.get(idx).copied()
+        let mut digest = [0; 32];
+        digest.copy_from_slice(self.digests_bytes.chunks_exact(32).nth(idx)?);
+        Some(digest)
     }
 }
 
@@ -477,7 +478,7 @@ impl<'a> Writer<'a> {
 fn validate_bloom_frame(f: &RecordHaveBloomFrame<'_>) -> Result<(), WireError> {
     let total = usize::from(f.total_bloom_bytes);
     if !(BLOOM_MIN_BYTES..=BLOOM_MAX_BYTES).contains(&total)
-        || !total.is_multiple_of(BLOOM_FRAGMENT_MAX_BYTES)
+        || total % BLOOM_FRAGMENT_MAX_BYTES != 0
     {
         return Err(WireError::InvalidFieldValue {
             field: "total_bloom_bytes",
@@ -562,7 +563,9 @@ fn validate_stripe(
     // Only the final stripe may be short. Every preceding stripe therefore
     // contains at least this many slices. The widened product is at most 2^32 * 64.
     let min_slices = (u64::from(stripe_id) + 1) * u64::from(stripe_data_slices);
-    if min_slices > u64::from(total_bytes).div_ceil(u64::from(slice_len)) {
+    let total = u64::from(total_bytes);
+    let width = u64::from(slice_len);
+    if min_slices > total / width + u64::from(total % width != 0) {
         return Err(WireError::InvalidFieldValue {
             field: "stripe_data_slices",
             value: u64::from(stripe_data_slices),

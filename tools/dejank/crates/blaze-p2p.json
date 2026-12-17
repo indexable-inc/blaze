@@ -46,6 +46,18 @@
         "crates/blaze-p2p/src/trust.rs",
         "crates/blaze-p2p/src/wire.rs"
       ]
+    },
+    {
+      "lane": "H275",
+      "severity": "P1",
+      "summary": "Replace 16 Stage-0 calls in FEC, mesh, Bloom and wire handling.",
+      "mechanism": "Use quotient and remainder for 12 div_ceil calls, iterate complete 32-byte digest chunks for 2 as_chunks calls and check fragment alignment with remainder for 2 is_multiple_of calls.",
+      "files": [
+        "crates/blaze-p2p/src/bloom.rs",
+        "crates/blaze-p2p/src/fec.rs",
+        "crates/blaze-p2p/src/mesh.rs",
+        "crates/blaze-p2p/src/wire.rs"
+      ]
     }
   ],
   "open": [
@@ -67,6 +79,7 @@
     "Wave-2 hardening closed transfer metadata pinning, immutable slice and canonical zero-padding checks, peer eviction safety, FEC/wire geometry validation, and linear trust/mesh selection (#3938).",
     "H102 cross-crate seam audit across (blaze-p2p, blaze-fetch, blaze-remote) confirmed consistent trust, digest, and wire framing contracts with zero open P0/P1 findings (#3959).",
     "H171 production panic-free untrusted-input sweep hardened all 5 production source modules and confirmed #![forbid(unsafe_code)], zero Stage-0 traps, and zero finite-enum wildcards (#4027).",
-    "H194 canonical namespace, responder/parity cap, and digest-integrity sweep hardened 5 files and confirmed #![forbid(unsafe_code)], zero Stage-0 traps, zero #[allow], and zero finite-enum wildcards (#4105)."
+    "H194 canonical namespace, responder/parity cap, and digest-integrity sweep hardened 5 files and confirmed #![forbid(unsafe_code)], zero Stage-0 traps, zero #[allow], and zero finite-enum wildcards (#4105).",
+    "H275 static review found no signature drift in BLAKE3 hashing, Ed25519 verification or test signing through blaze-pqc. No compilation ran."
   ]
 }

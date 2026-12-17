@@ -452,7 +452,7 @@ impl<'p, 'a> Push<'p, 'a> {
             Doing::HeadSeg(i) => match reply {
                 Reply::Missing => {
                     let next = if self.segs[i].at.size() > self.multipart_over {
-                        let count = self.segs[i].bytes.len().div_ceil(self.part);
+                        let count = self.segs[i].bytes.chunks(self.part).len();
                         let name = self.seg_object(i)?;
                         let parts = u32::try_from(count).map_err(|_| {
                             refused(&name, None, Why::TooMany { count: count as u64, most: u64::from(u32::MAX) })
@@ -711,7 +711,7 @@ impl<'p, 'a> Push<'p, 'a> {
             let start = lo.map_or(0, |k| entries.partition_point(|it| it.key < k));
             let stop = hi.map_or(entries.len(), |k| entries.partition_point(|it| it.key < k));
             newer_entries.extend_from_slice(&entries[start..stop]);
-            if hi.is_none_or(|upper| next.is_some_and(|k| k <= upper)) {
+            if hi.map_or(true, |upper| next.is_some_and(|k| k <= upper)) {
                 m.loaded.remove(&key);
             }
         }

@@ -154,7 +154,7 @@ impl<'b> TreeIter<'b> {
             }
         }
         let oid_start = name_start + nul + 1;
-        let oid = Oid(*self.bytes[oid_start..].first_chunk::<20>().ok_or(GitError {
+        let oid = Oid(crate::read_array(&self.bytes[oid_start..]).ok_or(GitError {
             file: GitFile::TreeObject(self.tree_oid),
             at: oid_start as u64,
             kind: ErrorKind::Malformed,

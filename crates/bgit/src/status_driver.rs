@@ -128,13 +128,26 @@ fn dircache_crc32(data: &[u8]) -> u32 {
 
 impl DirCache {
     fn load(bgit_dir: &Path) -> io::Result<Self> {
+        fn take<const N: usize>(bytes: &[u8]) -> Option<(&[u8; N], &[u8])> {
+            let Ok(head) = bytes.get(..N)?.try_into() else { return None };
+            Some((head, bytes.get(N..)?))
+        }
+
+        fn take_name(bytes: &[u8]) -> Option<(&str, &[u8])> {
+            let (len, tail) = take(bytes)?;
+            let n = usize::from(u16::from_le_bytes(*len));
+            let Ok(name) = core::str::from_utf8(tail.get(..n)?) else { return None };
+            Some((name, tail.get(n..)?))
+        }
+
         let path = bgit_dir.join("dircache.bgdc");
         // A malformed cache is a miss. Publish entries only after the entire body decodes.
         let entries = read_optional(&path)?.as_deref().and_then(|raw| {
-            let (body, crc) = raw.split_last_chunk::<4>()?;
-            let (magic, rest) = body.split_first_chunk::<4>()?;
-            let (version, rest) = rest.split_first_chunk::<4>()?;
-            let (count, mut rest) = rest.split_first_chunk::<4>()?;
+            let (body, trailer) = raw.split_at(raw.len().checked_sub(4)?);
+            let (crc, _) = take(trailer)?;
+            let (magic, rest) = take::<4>(body)?;
+            let (version, rest) = take(rest)?;
+            let (count, mut rest) = take(rest)?;
             if magic != DIRCACHE_MAGIC || u32::from_le_bytes(*version) != DIRCACHE_VERSION
                 || dircache_crc32(body) != u32::from_le_bytes(*crc)
             {
@@ -146,12 +159,10 @@ impl DirCache {
             }
             let mut entries = HashMap::new();
             for _ in 0..count {
-                let (len, tail) = rest.split_first_chunk::<2>()?;
-                let (dir, tail) = tail.split_at_checked(usize::from(u16::from_le_bytes(*len)))?;
-                let Ok(dir) = core::str::from_utf8(dir) else { return None };
-                let (mtime, tail) = tail.split_first_chunk::<8>()?;
-                let (ctime, tail) = tail.split_first_chunk::<8>()?;
-                let (ino, tail) = tail.split_first_chunk::<8>()?;
+                let (dir, tail) = take_name(rest)?;
+                let (mtime, tail) = take(tail)?;
+                let (ctime, tail) = take(tail)?;
+                let (ino, tail) = take(tail)?;
                 let (&n_children, tail) = tail.split_first()?;
                 rest = tail;
                 if !blaze_git::valid_entry_path(dir.as_bytes(), 0o040000)
@@ -162,9 +173,7 @@ impl DirCache {
                 }
                 let mut children = Vec::with_capacity(usize::from(n_children));
                 for _ in 0..n_children {
-                    let (len, tail) = rest.split_first_chunk::<2>()?;
-                    let (name, tail) = tail.split_at_checked(usize::from(u16::from_le_bytes(*len)))?;
-                    let Ok(name) = core::str::from_utf8(name) else { return None };
+                    let (name, tail) = take_name(rest)?;
                     if name.contains('/') || !crate::valid_path(name.as_bytes()) {
                         return None;
                     }
@@ -1045,7 +1054,7 @@ impl NativeGitDriver {
             // The on-disk range also includes the entry header and zlib framing.
             let file_len = file.metadata()?.len();
             if rr.len > Limits::SHIPPED.most_object_bytes * 2
-                || rr.offset.checked_add(rr.len).is_none_or(|end| end > file_len)
+                || rr.offset.checked_add(rr.len).map_or(true, |end| end > file_len)
             {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, format!(
                     "invalid pack range {}+{} in {}", rr.offset, rr.len, full.display()
@@ -1481,7 +1490,7 @@ fn run_bgit_only_status<'a>(
     };
     let modified_indices = if to_hash.len() >= 8 {
         let n_threads = default_io_threads().min(to_hash.len());
-        let chunk_sz = to_hash.len().div_ceil(n_threads);
+        let chunk_sz = blaze_core::chunks_for(to_hash.len(), n_threads);
         std::thread::scope(|s| -> io::Result<Vec<usize>> {
             let mut handles = Vec::new();
             for chunk in to_hash.chunks(chunk_sz) {
