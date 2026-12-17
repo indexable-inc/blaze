@@ -141,7 +141,7 @@ impl Real {
 
     fn parent_of(&self, file: &str) -> PathBuf {
         let path = self.path(file);
-        path.parent().expect("a name under the root").to_path_buf()
+        crate::some(path.parent()).to_path_buf()
     }
 }
 
@@ -177,12 +177,11 @@ impl Service for Real {
 fn ended(driver: &mut impl Driver, effect: Effect) -> Done {
     let mut effects = vec![effect];
     let mut seen = None;
-    run_until_idle(driver, &mut effects, |done, _| {
+    crate::ok(run_until_idle(driver, &mut effects, |done, _| {
         assert!(seen.is_none(), "one effect, two completions: {:?} and {:?}", seen, done.done);
         seen = Some(done.done);
-    })
-    .expect("the effect ends");
-    seen.expect("the effect completed")
+    }));
+    crate::some(seen)
 }
 
 fn name(it: &str) -> FileName {

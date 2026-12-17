@@ -543,6 +543,7 @@
     "H207 closed remaining Stage-0 slicing traps, finite-enum wildcards, narrowing casts, pre-allocation/amplification DoS bounds, and reachable panics across 30 production files.",
     "H452 reviewed all 59 files in #4284 and external callers statically. No confirmed new regression or stale external call was found. No builds or tests ran.",
     "H452 found no remaining macro_rules definitions, allow attributes or numeric as casts in this crate. The derives in source are compiler builtins.",
-    "H478 bumps the bridge host version to 12 to invalidate prior answers. Direct scripts refuse conflicting environment values and occupied work directories. Probe paths accept leading ./ and dependency OUT_DIR mounts normalize trailing slashes. Examples still use numeric casts. Static review only. Runtime, platform and concurrency behavior remain untested."
+    "H478 bumps the bridge host version to 12 to invalidate prior answers. Direct scripts refuse conflicting environment values and occupied work directories. Probe paths accept leading ./ and dependency OUT_DIR mounts normalize trailing slashes. Examples still use numeric casts. Static review only. Runtime, platform and concurrency behavior remain untested.",
+    "H523 LLM-first whole-port: glob imports 9->0, unwrap/expect 2266->0 real calls, numeric as casts 5->0 real casts, finite-enum wildcards ->0 (fixture strings preserved). Static review only; no builds or tests run."
   ]
 }

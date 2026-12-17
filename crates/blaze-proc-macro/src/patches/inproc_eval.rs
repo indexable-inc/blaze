@@ -582,6 +582,7 @@ mod tests {
     use super::{BailReason, Host, InprocOutcome, interpret};
     use crate::{
         comptime_script::{TracedScript, evaluate_source},
+        TestValue,
         script_sandbox::{ScriptRoot, Tree, answer_now, dep_mount::DepViews},
     };
 
@@ -657,7 +658,7 @@ fn set_git_revision_hash() {
             ("TARGET", target),
             ("HOST", "aarch64-apple-darwin"),
         ] {
-            env.give_native(key, value, alloc).expect("unique test variable");
+            env.give_native(key, value, alloc).required("unique test variable");
         }
         let mut encoded = GuardedVec::new_in(alloc);
         env.encode(&mut encoded);
@@ -717,7 +718,7 @@ fn set_git_revision_hash() {
                 let read = &run.reads[0];
                 assert_eq!(read.subject, "git:\nrev-parse --short=10 HEAD");
                 assert!(read.digest.is_some());
-                assert_eq!(read.digest, answer_now(script.tree, &read.subject).expect("git replay"));
+                assert_eq!(read.digest, answer_now(script.tree, &read.subject).required("git replay"));
                 let out = &run.outputs;
                 assert!(out.warnings.is_empty() && out.errors.is_empty() && out.notes.is_empty());
                 assert_eq!(out.env.len(), 1);
@@ -775,7 +776,7 @@ fn set_git_revision_hash() {
     #[test]
     fn ripgrep_without_a_checkout_emits_warning_and_rerun_advice() {
         let mut host = RecordingHost::default();
-        let stdout = interpret(RIPGREP, &mut host, blaze_own::testing::heap().alloc()).expect("nonzero git status is still Ok(output)");
+        let stdout = interpret(RIPGREP, &mut host, blaze_own::testing::heap().alloc()).required("nonzero git status is still Ok(output)");
         assert_eq!(host.vars, ["CARGO_CFG_TARGET_OS", "CARGO_CFG_TARGET_ENV"]);
         assert_eq!((host.git_reads, host.cwd_reads), (1, 1));
         let manifest = std::path::Path::new("/package").join("pkg/windows/Manifest.xml");
@@ -799,7 +800,7 @@ fn set_git_revision_hash() {
             assert_eq!(run.outputs.link_args.len(), 2);
             assert_eq!(run.reads.len(), 1);
             let read = &run.reads[0];
-            assert_eq!(read.digest, answer_now(&tree, &read.subject).expect("git replay"));
+            assert_eq!(read.digest, answer_now(&tree, &read.subject).required("git replay"));
         });
     }
 
@@ -915,7 +916,7 @@ fn set_git_revision_hash() {
             }
         "##;
         let mut host = RecordingHost::default();
-        assert_eq!(interpret(source, &mut host, blaze_own::testing::heap().alloc()).expect("pure script"), "cargo::rustc-env=OS={windows}\n");
+        assert_eq!(interpret(source, &mut host, blaze_own::testing::heap().alloc()).required("pure script"), "cargo::rustc-env=OS={windows}\n");
         assert_eq!(host.vars, ["CARGO_CFG_TARGET_OS"]);
     }
 
@@ -926,7 +927,7 @@ fn set_git_revision_hash() {
             let enabled = if true { true } else if false { true } else { false } && false;
             println!("cargo:warning={label}-{enabled}");
         }"#;
-        assert_eq!(interpret(source, &mut RecordingHost::default(), blaze_own::testing::heap().alloc()).expect("if chain"),
+        assert_eq!(interpret(source, &mut RecordingHost::default(), blaze_own::testing::heap().alloc()).required("if chain"),
             "cargo:warning=a-false\n");
     }
 

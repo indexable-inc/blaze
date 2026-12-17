@@ -66,8 +66,17 @@ pub use crate::wire::{WireError, WireWhy};
 pub const FORMATS: [(&str, &[u8; 4]); 1] = [("record", record::MAGIC)];
 
 #[cfg(test)]
+#[track_caller]
+fn ok<T, E: core::fmt::Debug>(result: Result<T, E>) -> T {
+    match result {
+        Ok(value) => value,
+        Err(error) => panic!("expected Ok, got Err({error:?})"),
+    }
+}
+
+#[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{FORMATS, WireWhy, record};
 
     #[test]
     fn earlier_answer_formats_are_rejected() {

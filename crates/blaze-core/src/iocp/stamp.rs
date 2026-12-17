@@ -359,17 +359,22 @@ fn list(dir: &Path, name: &crate::DirName, buffer: &mut [u64]) -> io::Result<cra
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        CHUNK, EPOCH, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_READONLY,
+        FILE_ATTRIBUTE_REPARSE_POINT, Stamp, entry, sweepers, unnameable,
+    };
 
     fn listing_entry(next: u32, name: &str, attributes: u32, tag: u32, id: i64) -> Vec<u8> {
         let wide: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let Ok(epoch) = i64::try_from(EPOCH) else { panic!("epoch outside i64") };
+        let Ok(len) = u32::try_from(wide.len()) else { panic!("listing name too long") };
         let mut bytes = vec![0u8; 104];
         bytes[0..4].copy_from_slice(&next.to_le_bytes());
-        bytes[24..32].copy_from_slice(&(i64::try_from(EPOCH).unwrap() + 30).to_le_bytes());
-        bytes[32..40].copy_from_slice(&(i64::try_from(EPOCH).unwrap() + 40).to_le_bytes());
+        bytes[24..32].copy_from_slice(&(epoch + 30).to_le_bytes());
+        bytes[32..40].copy_from_slice(&(epoch + 40).to_le_bytes());
         bytes[40..48].copy_from_slice(&7i64.to_le_bytes());
         bytes[56..60].copy_from_slice(&attributes.to_le_bytes());
-        bytes[60..64].copy_from_slice(&u32::try_from(wide.len()).unwrap().to_le_bytes());
+        bytes[60..64].copy_from_slice(&len.to_le_bytes());
         bytes[64..68].copy_from_slice(&tag.to_le_bytes());
         bytes[96..104].copy_from_slice(&id.to_le_bytes());
         bytes.extend(wide);
@@ -379,7 +384,7 @@ mod tests {
     #[test]
     fn an_entry_is_read_from_its_fields() {
         let bytes = listing_entry(0, "lib.rs", FILE_ATTRIBUTE_READONLY, 0, 42);
-        let (name, stamp) = entry(&bytes).unwrap();
+        let Some((name, stamp)) = entry(&bytes) else { panic!("invalid listing entry") };
         assert_eq!(name, "lib.rs".encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>());
         assert_eq!(
             stamp,
@@ -393,7 +398,7 @@ mod tests {
         let symlink = 0xA000_000C;
         let cloud = 0x9000_001A;
         let link = listing_entry(0, "l", FILE_ATTRIBUTE_REPARSE_POINT, symlink, 1);
-        assert!(entry(&link).unwrap().1.is_link());
+        assert!(entry(&link).is_some_and(|(_, stamp)| stamp.is_link()));
         let junction = listing_entry(
             0,
             "j",
@@ -401,12 +406,12 @@ mod tests {
             0xA000_0003,
             1,
         );
-        assert!(entry(&junction).unwrap().1.is_link());
+        assert!(entry(&junction).is_some_and(|(_, stamp)| stamp.is_link()));
         let placeholder = listing_entry(0, "c", FILE_ATTRIBUTE_REPARSE_POINT, cloud, 1);
-        assert!(entry(&placeholder).unwrap().1.is_file());
+        assert!(entry(&placeholder).is_some_and(|(_, stamp)| stamp.is_file()));
         // The size of extended attributes is not a tag where there is no reparse point.
         let plain = listing_entry(0, "p", 0, symlink, 1);
-        assert!(entry(&plain).unwrap().1.is_file());
+        assert!(entry(&plain).is_some_and(|(_, stamp)| stamp.is_file()));
     }
 
     /// A sweep takes a thread per 2,048 names, never more than the cores and never none; the

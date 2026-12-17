@@ -773,7 +773,15 @@ impl fmt::Debug for Frodo976Ciphertext {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        B_MATRIX_LEN, FRODO976_CT_LEN, FRODO976_ENCAPS_SEED_LEN, FRODO976_KEYGEN_SEED_LEN,
+        FRODO976_PK_LEN, FRODO976_SK_LEN, FRODO976_SS_LEN, Frodo976Ciphertext, Frodo976PublicKey,
+        Frodo976SecretKey, FrodoError, LEN_K, LEN_MU, LEN_SEED_SE, SK_PKH_OFFSET, SK_PK_OFFSET,
+        SK_S_OFFSET, Shake256, ct_eq_packed_u16_mask, decapsulate_internal, decapsulate_into,
+        decapsulate_ss32,
+        decode, derive_seed_se_and_k, encapsulate_into, encode, expand_ss24_to_ss32, keygen_into,
+        shake256,
+    };
 
     #[test]
     fn unsalted_seed_and_key_split_at_192_bits() {
@@ -904,7 +912,7 @@ mod tests {
             assert_eq!(ss32_enc, expand_ss24_to_ss32(&ss_enc));
 
             // Wrapper from_slice / from_bytes roundtrip and invalid-length checks.
-            let pk_copy = Frodo976PublicKey::from_slice(pk.as_bytes()).expect("valid pk");
+            let pk_copy = crate::ok(Frodo976PublicKey::from_slice(pk.as_bytes()), "valid pk");
             assert_eq!(pk_copy, pk);
             assert_eq!(Frodo976PublicKey::from_bytes(pk.as_bytes()), pk);
             assert_eq!(
@@ -912,7 +920,7 @@ mod tests {
                 Err(FrodoError::InvalidLength { expected: FRODO976_PK_LEN, got: 32 })
             );
 
-            let ct_copy = Frodo976Ciphertext::from_slice(ct.as_bytes()).expect("valid ct");
+            let ct_copy = crate::ok(Frodo976Ciphertext::from_slice(ct.as_bytes()), "valid ct");
             assert_eq!(ct_copy, ct);
             assert_eq!(Frodo976Ciphertext::from_bytes(ct.as_bytes()), ct);
             assert_eq!(
@@ -920,7 +928,7 @@ mod tests {
                 Err(FrodoError::InvalidLength { expected: FRODO976_CT_LEN, got: 16 })
             );
 
-            let sk_copy = Frodo976SecretKey::from_slice(sk.as_bytes()).expect("valid sk");
+            let sk_copy = crate::ok(Frodo976SecretKey::from_slice(sk.as_bytes()), "valid sk");
             assert_eq!(sk_copy.as_bytes(), sk.as_bytes());
             assert_eq!(
                 Frodo976SecretKey::from_slice(&[0u8; 16]).unwrap_err(),

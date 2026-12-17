@@ -176,7 +176,7 @@ impl Packages {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Edition, Members, Path, PathBuf, names_files, picks_edition};
 
     fn words(text: &str) -> Vec<String> {
         text.split_whitespace().map(str::to_owned).collect()
@@ -205,13 +205,19 @@ mod tests {
         assert!(!names_files(&[]));
         let line = words("--check a.rs --config x=1 b.rs -- c.rs -d.rs");
         let schema = crate::cli::make_opts();
-        let parsed = schema.parse(line).unwrap();
+        let Ok(parsed) = schema.parse(line) else {
+            panic!("valid formatter arguments");
+        };
         assert_eq!(parsed.free, ["a.rs", "b.rs", "c.rs", "-d.rs"]);
         let line = words("--config-path config.rs a.rs build -- --check");
-        let parsed = schema.parse(line).unwrap();
+        let Ok(parsed) = schema.parse(line) else {
+            panic!("valid formatter arguments");
+        };
         assert_eq!(parsed.opt_str("config-path").as_deref(), Some("config.rs"));
         assert_eq!(parsed.free, ["a.rs", "build", "--check"]);
-        let parsed = schema.parse(words("-h config a.rs")).unwrap();
+        let Ok(parsed) = schema.parse(words("-h config a.rs")) else {
+            panic!("valid formatter arguments");
+        };
         assert_eq!(parsed.opt_str("h").as_deref(), Some("config"));
         assert_eq!(parsed.free, ["a.rs"]);
     }

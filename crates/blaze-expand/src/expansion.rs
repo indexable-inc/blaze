@@ -801,8 +801,8 @@ mod hold_tests {
         let alloc = blaze_own::testing::heap().alloc();
         let held = |predicate: &str| {
             let mut reads = Reads::new_in(alloc);
-            reads.push(ReadKind::Cfg, predicate, ReadAnswer::Bool(true)).expect("fits");
-            reads.hold(&NoCx, Edition::E2021, alloc).expect("the host answers")
+            crate::ok(reads.push(ReadKind::Cfg, predicate, ReadAnswer::Bool(true)));
+            crate::ok(reads.hold(&NoCx, Edition::E2021, alloc))
         };
         assert_eq!(held("\"unterminated"), Held::Unreadable { read: 0 });
         assert_eq!(held("unix"), Held::Moved { read: 0 });

@@ -844,7 +844,12 @@ pub(crate) fn sleep_until(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::ok;
+    use super::{
+        AtomicU64, Clock, Deadline, Duration, Errno, FUTEX2_U32_PRIVATE, Futex, Futexes, Global,
+        Monotonic, Ordering, RING, Timespec, WAITING_MASK, WaitArg, WaitArgKind, WaitRing, Waited,
+        inline_wait, linux, sleep_until, wait_arg_of, wait_shared,
+    };
     use crate::atomic::AtomicU32;
     use std::sync::Arc;
 
@@ -891,8 +896,7 @@ mod tests {
         }
         let clock = Monotonic::new();
         let began = clock.now();
-        sleep_until("a test's sleep", Deadline::after(began, Duration::from_millis(30)), &clock)
-            .expect("the ring sleeps");
+        ok(sleep_until("a test's sleep", Deadline::after(began, Duration::from_millis(30)), &clock));
         let slept = clock.now().saturating_sub(began);
         assert!(slept >= Duration::from_millis(30), "slept {slept:?}");
         assert!(slept < Duration::from_secs(5), "slept {slept:?}");
@@ -908,9 +912,9 @@ mod tests {
         let clock = Monotonic::new();
         let word = AtomicU32::new(0);
         let began = clock.now();
-        let waited = Futexes
-            .wait("a test's park", &word, 0, Some(Deadline::after(began, Duration::from_millis(30))), &clock)
-            .expect("the ring waits");
+        let waited = ok(Futexes.wait(
+            "a test's park", &word, 0, Some(Deadline::after(began, Duration::from_millis(30))), &clock,
+        ));
         assert_eq!(waited, Waited::Deadline);
 
         let word = Arc::new_in(AtomicU32::new(0), Global);
@@ -924,12 +928,12 @@ mod tests {
             })
         };
         let began = clock.now();
-        let waited = Futexes
-            .wait("a test's park", &word, 0, Some(Deadline::after(began, Duration::from_secs(5))), &clock)
-            .expect("the ring waits");
+        let waited = ok(Futexes.wait(
+            "a test's park", &word, 0, Some(Deadline::after(began, Duration::from_secs(5))), &clock,
+        ));
         assert_eq!(waited, Waited::Ready(()));
         assert!(clock.now().saturating_sub(began) < Duration::from_secs(5));
-        waker.join().expect("the waker");
+        ok(waker.join());
     }
 
     /// Exercises the inline `io_uring_getevents_arg` path directly even on Linux 6.13+ kernels
@@ -940,30 +944,26 @@ mod tests {
         if !uring_available() {
             return;
         }
-        let mut ring = WaitRing::new_with_override(Some(WaitArgKind::Inline))
-            .expect("inline wait ring setup");
+        let mut ring = ok(WaitRing::new_with_override(Some(WaitArgKind::Inline)));
         assert!(matches!(ring.arg, WaitArg::Inline));
 
         let clock = Monotonic::new();
         let began = clock.now();
-        ring.sleep_until("inline ring sleep", Deadline::after(began, Duration::from_millis(25)), &clock)
-            .expect("inline ring sleep");
+        ok(ring.sleep_until("inline ring sleep", Deadline::after(began, Duration::from_millis(25)), &clock));
         let slept = clock.now().saturating_sub(began);
         assert!(slept >= Duration::from_millis(25), "slept {slept:?}");
         assert!(slept < Duration::from_secs(5), "slept {slept:?}");
 
         let word = AtomicU32::new(0);
         let began = clock.now();
-        let waited = ring
-            .futex_wait(
-                "inline ring futex wait",
-                word.as_ptr(),
-                FUTEX2_U32_PRIVATE,
-                0,
-                Some(Deadline::after(began, Duration::from_millis(25))),
-                &clock,
-            )
-            .expect("inline ring futex wait");
+        let waited = ok(ring.futex_wait(
+            "inline ring futex wait",
+            word.as_ptr(),
+            FUTEX2_U32_PRIVATE,
+            0,
+            Some(Deadline::after(began, Duration::from_millis(25))),
+            &clock,
+        ));
         assert_eq!(waited, Waited::Deadline);
     }
 
@@ -1072,17 +1072,16 @@ mod tests {
                 // Force `RING` initialization on this thread so glibc destroys it during
                 // `__call_tls_dtors()` strictly before running `on_pthread_exit`.
                 let clock = Monotonic::new();
-                sleep_until(
+                ok(sleep_until(
                     "init-ring-before-teardown",
                     Deadline::after(clock.now(), Duration::from_millis(1)),
                     &clock,
-                )
-                .expect("init ring before teardown");
+                ));
                 // SAFETY: `key` is live and `state_addr` outlives `scope`.
                 let set_rc = unsafe { pthread_setspecific(key, state_addr as *const c_void) };
                 assert_eq!(set_rc, 0, "pthread_setspecific failed: {set_rc}");
             });
-            handle.join().expect("thread exits cleanly without TLS AccessError abort");
+            ok(handle.join());
         });
 
         // SAFETY: no thread holds a value under `key` once `scope` joined the worker thread.

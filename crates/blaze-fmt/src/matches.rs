@@ -13,7 +13,7 @@ use crate::comment::{
     CharClasses, combine_strs_with_missing_comments, contains_comment,
     recover_missing_comment_in_span, rewrite_comment,
 };
-use crate::config::lists::*;
+use crate::config::lists::SeparatorTactic;
 use crate::config::{Config, ControlBraceStyle, IndentStyle, MatchArmLeadingPipe, StyleEdition};
 use crate::expr::{
     ExprType, RhsTactics, format_expr, is_empty_block, is_simple_block, is_unsafe_block,

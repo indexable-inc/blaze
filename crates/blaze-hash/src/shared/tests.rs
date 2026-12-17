@@ -69,7 +69,10 @@ mod threads {
         name: &str,
         work: impl FnOnce() -> R + Send + 'static,
     ) -> thread::JoinHandle<R> {
-        thread::Builder::new().name(name.into()).spawn(work).expect("a test thread")
+        match thread::Builder::new().name(name.into()).spawn(work) {
+            Ok(handle) => handle,
+            Err(error) => panic!("cannot spawn {name}: {error}"),
+        }
     }
 
     /// Counts its drops, so a test sees every value dropped exactly once.
@@ -137,7 +140,7 @@ mod threads {
             }
             pin.insert(0, Counted(2, Arc::clone(&drops)));
             pin.remove(&1u64);
-            let held = pin.get(&0u64).unwrap();
+            let Some(held) = pin.get(&0u64) else { panic!("missing key 0") };
             pin.clear();
             assert!(pin.is_empty());
             assert_eq!(pin.approx_len(), 0);
@@ -330,7 +333,9 @@ mod threads {
             })
             .collect();
         for worker in workers {
-            worker.join().expect("a writer ended");
+            if let Err(payload) = worker.join() {
+                std::panic::resume_unwind(payload);
+            }
         }
         let pinned = map.pin();
         assert_eq!(map.len(), THREADS * EACH / 2);
@@ -377,7 +382,10 @@ mod threads {
                 spawn("shared map test racer", move || *map.pin().get_or_insert(7, t))
             })
             .collect();
-        let got: Vec<usize> = workers.into_iter().map(|it| it.join().expect("a racer ended")).collect();
+        let got: Vec<usize> = workers.into_iter().map(|it| match it.join() {
+            Ok(value) => value,
+            Err(payload) => std::panic::resume_unwind(payload),
+        }).collect();
         assert!(got.iter().all(|it| *it == got[0]), "{got:?}");
         assert_eq!(map.pin().get(&7), Some(&got[0]));
     }
@@ -403,7 +411,7 @@ mod checked {
                 let pin = map.pin();
                 pin.insert(1, 10);
                 pin.insert(2, 20);
-                let value = pin.get(&1u32).unwrap();
+                let Some(value) = pin.get(&1u32) else { panic!("missing key 1") };
                 pin.clear();
                 assert_eq!(*value, 10);
                 assert_eq!(crate::shared::lock(shard).limbo.len(), 1);
@@ -427,14 +435,16 @@ mod checked {
                 })
             };
             let pinned = map.pin();
-            let lent = pinned.get(&1).expect("the key is always held");
+            let Some(lent) = pinned.get(&1) else { panic!("the key is always held") };
             // The reader's use of the lent value, later than its lookup: what a free under the
             // pin would leave it reading.
             blaze_check::cell::read(core::ptr::from_ref(lent).cast(), size_of::<u64>());
             let seen = *lent;
             drop(pinned);
             assert!(seen == 10 || seen == 20, "{seen}");
-            writer.join().expect("the writer ended");
+            if let Err(error) = writer.join() {
+                panic!("writer failed: {error:?}");
+            }
             assert_eq!(map.pin().get(&1), Some(&20));
         });
     }
@@ -469,7 +479,9 @@ mod checked {
             };
             map.pin().insert(2, 2);
             let found = map.pin().get(&1).copied();
-            other.join().expect("the other writer ended");
+            if let Err(error) = other.join() {
+                panic!("other writer failed: {error:?}");
+            }
             assert!(found.is_none() || found == Some(1));
             assert_eq!(map.pin().get(&1), Some(&1));
             assert_eq!(map.pin().get(&2), Some(&2));

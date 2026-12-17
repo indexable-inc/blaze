@@ -363,6 +363,7 @@ pub unsafe fn mbind(at: NonNull<u8>, len: usize, policy: MemPolicy, nodes: &[u64
 
 #[cfg(test)]
 mod advice_tests {
+    use crate::test_support::ok;
     use super::{
         Advice, MapFlags, MemPolicy, PIDFD_SELF_THREAD_GROUP, Prot, madvise, mbind, mmap, munmap, process_madvise,
     };
@@ -372,8 +373,8 @@ mod advice_tests {
     /// this process's pages and a policy on node 0 each work where the kernel has them.
     #[test]
     fn advice_policies_and_batched_advice() {
-        assert_eq!(Advice::PopulateWrite.raw(), usize::try_from(libc::MADV_POPULATE_WRITE).unwrap());
-        assert_eq!(Advice::Collapse.raw(), usize::try_from(libc::MADV_COLLAPSE).unwrap());
+        assert_eq!(Advice::PopulateWrite.raw(), ok(usize::try_from(libc::MADV_POPULATE_WRITE)));
+        assert_eq!(Advice::Collapse.raw(), ok(usize::try_from(libc::MADV_COLLAPSE)));
         for (ours, theirs) in [
             (MemPolicy::Default, libc::MPOL_DEFAULT),
             (MemPolicy::Preferred, libc::MPOL_PREFERRED),
@@ -381,14 +382,13 @@ mod advice_tests {
             (MemPolicy::Interleave, libc::MPOL_INTERLEAVE),
             (MemPolicy::Local, libc::MPOL_LOCAL),
         ] {
-            assert_eq!(ours.raw(), usize::try_from(theirs).unwrap());
+            assert_eq!(ours.raw(), ok(usize::try_from(theirs)));
         }
         const LEN: usize = 1 << 16; // whole pages on 4, 16 and 64 KiB kernels
         // SAFETY: a new anonymous mapping the kernel places; nothing else uses it.
-        let at = unsafe {
+        let at = ok(unsafe {
             mmap(None, LEN, Prot::READ | Prot::WRITE, MapFlags::PRIVATE | MapFlags::ANONYMOUS, None, 0)
-        }
-        .unwrap();
+        });
         // SAFETY: the mapping above, whose bytes no one needs.
         match unsafe { madvise(at, LEN, Advice::PopulateWrite) } {
             Ok(()) | Err(Errno::Inval) => {}
@@ -408,7 +408,7 @@ mod advice_tests {
             Err(other) => panic!("mbind: {other}"),
         }
         // SAFETY: the mapping above; nothing uses it now.
-        unsafe { munmap(at, LEN) }.unwrap();
+        ok(unsafe { munmap(at, LEN) });
     }
 }
 

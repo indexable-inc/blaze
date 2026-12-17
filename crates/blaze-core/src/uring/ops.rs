@@ -510,7 +510,8 @@ mod tests {
     use blaze_hash::{FixedState, Map, MapOpts};
     use std::alloc::Global;
 
-    use super::*;
+    use super::{Cold, Hot, Id, Kind, Ops, Paths, TURN, Tag};
+    use crate::{ok, some};
 
     /// The columns hold what was put in a slot, with the hot record, and a removed slot's
     /// buffer and cold record go with it, over random starts and ends of many seeds.
@@ -518,7 +519,7 @@ mod tests {
     fn columns_move_with_their_slot() {
         for seed in 0..32 {
             let mut rng = crate::sim::Rng::new(seed);
-            let mut ops = Ops::new(1 << 12).unwrap();
+            let mut ops = ok(Ops::new(1 << 12));
             let mut model: Map<u64, (Id, u64, Vec<u8>, u64), FixedState, Global> =
                 Map::new(MapOpts { hasher: FixedState, alloc: Global, capacity: None });
             for next in 0..2_000u64 {
@@ -529,17 +530,17 @@ mod tests {
                         ops.insert(Hot::new(Tag(next), Kind::Read, next * 5), bytes.clone(), cold);
                     model.insert(next, (id, next * 5, bytes, next * 3));
                 } else {
-                    let index = usize::try_from(rng.below(crate::wide_len(model.len()))).unwrap();
-                    let key = *model.keys().nth(index).unwrap();
-                    let (id, of, bytes, at) = model.remove(&key).unwrap();
-                    let (hot, buf, cold) = ops.remove(id).expect("live");
+                    let index = ok(usize::try_from(rng.below(crate::wide_len(model.len()))));
+                    let key = *some(model.keys().nth(index));
+                    let (id, of, bytes, at) = some(model.remove(&key));
+                    let (hot, buf, cold) = some(ops.remove(id));
                     assert_eq!((hot.tag, hot.of, buf, cold.at), (Tag(key), of, bytes, at));
                     assert!(ops.get(id).is_none() && ops.remove(id).is_none());
                 }
                 assert_eq!(ops.len(), model.len());
             }
             for (key, (id, of, bytes, at)) in &model {
-                let hot = ops.get(*id).expect("live");
+                let hot = some(ops.get(*id));
                 assert_eq!(
                     (hot.tag, hot.of, ops.buf(*id), ops.cold(*id).map(|cold| cold.at)),
                     (Tag(*key), *of, Some(bytes), Some(*at))
@@ -552,19 +553,19 @@ mod tests {
     /// once the current one is past its turn and the other is free.
     #[test]
     fn names_take_turns() {
-        let mut names = Paths::new().unwrap();
+        let mut names = ok(Paths::new());
         let first = names.begin();
-        names.arena(first).extend(b"a\0").unwrap();
+        ok(names.arena(first).extend(b"a\0"));
         names.hold(first);
-        let start = names.at(first, 0).unwrap();
+        let start = some(names.at(first, 0));
         assert!(names.at(first, 2).is_none());
         assert_eq!(names.begin(), first);
-        names.arena(first).extend(&[1; TURN]).unwrap();
+        ok(names.arena(first).extend(&[1; TURN]));
         assert_eq!(names.at(first, 0), Some(start), "growth moved a live name");
         let second = names.begin();
         assert_ne!(first, second, "past its turn, with the other free");
         assert_eq!(names.arena(second).len(), 0);
-        names.arena(second).extend(b"a\0").unwrap();
+        ok(names.arena(second).extend(b"a\0"));
         names.hold(second);
         assert_eq!(names.begin(), second, "the first is still held");
         names.release(first);

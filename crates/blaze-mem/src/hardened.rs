@@ -1036,7 +1036,7 @@ mod tests {
     };
     #[cfg(any(unix, windows))]
     use super::{protect_guard_pages, unprotect_guard_pages};
-    use crate::Tag;
+    use crate::{Tag, ok, some};
 
     /// Reads a single byte at `base + idx` via volatile read.
     ///
@@ -1058,7 +1058,7 @@ mod tests {
     fn zeroize_bytes_wipes_secret_buffer_and_handles_empty() {
         let mut secret = [0xDEu8; 64];
         for (i, slot) in secret.iter_mut().enumerate() {
-            *slot = u8::try_from(i).expect("64-byte buffer").wrapping_mul(37).wrapping_add(1);
+            *slot = ok(u8::try_from(i)).wrapping_mul(37).wrapping_add(1);
         }
         // SAFETY: `secret` is a live, exclusively owned 64-byte buffer.
         unsafe { zeroize_bytes(secret.as_mut_ptr(), secret.len()) };
@@ -1084,7 +1084,7 @@ mod tests {
         assert_eq!(cfg, HardenedConfig::default());
         assert_eq!(cfg.expected_freed_byte(), None);
 
-        let layout = RedzoneLayout::for_payload(48, cfg).expect("off layout");
+        let layout = ok(RedzoneLayout::for_payload(48, cfg));
         assert_eq!(layout.redzone_len, 0);
         assert_eq!(layout.payload_offset, 0);
         assert_eq!(layout.payload_len, 48);
@@ -1097,14 +1097,14 @@ mod tests {
             assert_eq!(read_byte_volatile(&buf, i), 0x5A, "OFF scrub must not touch memory");
         }
 
-        let ptr = NonNull::new(buf.as_mut_ptr()).expect("non-null stack ptr");
+        let ptr = some(NonNull::new(buf.as_mut_ptr()));
         let entry = QuarantineEntry::new(ptr, buf.len(), Tag::Other);
         let mut ring = QuarantineRing::<8>::new(cfg);
         assert_eq!(ring.capacity(), 0);
         assert!(ring.is_empty());
 
         // SAFETY: `buf` outlives `ring` and is exclusively owned by this test.
-        let returned = unsafe { ring.retire(entry) }.expect("OFF retire passthrough");
+        let returned = ok(unsafe { ring.retire(entry) });
         assert_eq!(returned, Some(entry));
         assert!(ring.is_empty());
         for i in 0..buf.len() {
@@ -1115,7 +1115,7 @@ mod tests {
     #[test]
     fn redzone_detects_head_underflow_and_tail_overflow() {
         let cfg = HardenedConfig::STRICT;
-        let layout = RedzoneLayout::for_payload(32, cfg).expect("strict layout");
+        let layout = ok(RedzoneLayout::for_payload(32, cfg));
         assert_eq!(layout.redzone_len, REDZONE_BYTES);
         assert_eq!(layout.payload_offset, REDZONE_BYTES);
         assert_eq!(layout.tail_offset, REDZONE_BYTES + 32);
@@ -1126,7 +1126,7 @@ mod tests {
         unsafe { write_redzones(backing.as_mut_ptr(), layout, Tag::Store) };
         backing[layout.payload_offset..layout.tail_offset].fill(0x77);
         // SAFETY: redzones were initialized above.
-        unsafe { check_redzones(backing.as_ptr(), layout, Tag::Store) }.expect("intact redzones");
+        ok(unsafe { check_redzones(backing.as_ptr(), layout, Tag::Store) });
 
         // Corrupt a byte in the head redzone (buffer underflow).
         let orig_head = backing[3];
@@ -1168,14 +1168,14 @@ mod tests {
         let mut bufs = [[0x11u8; 24], [0x22u8; 24], [0x33u8; 24], [0x44u8; 24], [0x55u8; 24]];
         let mut entries = [QuarantineEntry::new(NonNull::dangling(), 0, Tag::Other); 5];
         for (i, buf) in bufs.iter_mut().enumerate() {
-            let ptr = NonNull::new(buf.as_mut_ptr()).expect("non-null");
+            let ptr = some(NonNull::new(buf.as_mut_ptr()));
             entries[i] = QuarantineEntry::new(ptr, buf.len(), Tag::Frames);
         }
 
         // First 3 frees fill the ring without evicting and immediately zeroize each buffer.
         for (i, entry) in entries.iter().copied().enumerate().take(3) {
             // SAFETY: `bufs[i]` remains live and exclusively owned for the entire test.
-            let evicted = unsafe { ring.retire(entry) }.expect("retire into non-full ring");
+            let evicted = ok(unsafe { ring.retire(entry) });
             assert_eq!(evicted, None);
             assert_eq!(ring.len(), i + 1);
             for b in 0..24 {
@@ -1191,7 +1191,7 @@ mod tests {
 
         // 4th free evicts entry 0 (FIFO).
         // SAFETY: all buffers remain live and untouched while quarantined.
-        let ev0 = unsafe { ring.retire(entries[3]) }.expect("evict #0");
+        let ev0 = ok(unsafe { ring.retire(entries[3]) });
         assert_eq!(ev0, Some(entries[0]));
         assert_eq!(ring.len(), 3);
         for b in 0..24 {
@@ -1202,7 +1202,7 @@ mod tests {
 
         // 5th free evicts entry 1 (FIFO).
         // SAFETY: all buffers remain live and untouched while quarantined.
-        let ev1 = unsafe { ring.retire(entries[4]) }.expect("evict #1");
+        let ev1 = ok(unsafe { ring.retire(entries[4]) });
         assert_eq!(ev1, Some(entries[1]));
         assert_eq!(ring.len(), 3);
 
@@ -1212,7 +1212,7 @@ mod tests {
         // SAFETY: all quarantined buffers remain live.
         unsafe {
             ring.flush(|res| {
-                let entry = res.expect("intact quarantined entry");
+                let entry = ok(res);
                 drained[count] = Some(entry);
                 count += 1;
             });
@@ -1230,7 +1230,7 @@ mod tests {
             guard_pages: true,
             quarantine_cap: 2,
         };
-        let layout = RedzoneLayout::for_payload(24, cfg).expect("layout");
+        let layout = ok(RedzoneLayout::for_payload(24, cfg));
         let mut ring = QuarantineRing::<4>::new(cfg);
 
         const TOTAL: usize = 24 + 2 * REDZONE_BYTES;
@@ -1238,18 +1238,17 @@ mod tests {
         let mut entries = [QuarantineEntry::new(NonNull::dangling(), 0, Tag::Other); 3];
         for (i, buf) in bufs.iter_mut().enumerate() {
             buf[layout.payload_offset..layout.tail_offset].fill(0x99);
-            let ptr = NonNull::new(buf.as_mut_ptr()).expect("non-null");
+            let ptr = some(NonNull::new(buf.as_mut_ptr()));
             // SAFETY: `ptr` points to `buf` which has exact length `layout.total_size`.
             unsafe { write_redzones(ptr.as_ptr(), layout, Tag::Io) };
-            entries[i] = QuarantineEntry::with_redzones(ptr, 24, Tag::Io, REDZONE_BYTES)
-                .expect("redzoned entry");
+            entries[i] = ok(QuarantineEntry::with_redzones(ptr, 24, Tag::Io, REDZONE_BYTES));
         }
 
         // Retire #0 and #1 into quarantine.
         // SAFETY: distinct live buffers have initialized redzones and exclusive payloads.
-        assert_eq!(unsafe { ring.retire(entries[0]) }.expect("retire #0"), None);
+        assert_eq!(ok(unsafe { ring.retire(entries[0]) }), None);
         // SAFETY: entry 1 has its own initialized guards and entry 0 remains scrubbed.
-        assert_eq!(unsafe { ring.retire(entries[1]) }.expect("retire #1"), None);
+        assert_eq!(ok(unsafe { ring.retire(entries[1]) }), None);
 
         // Verify payload was scrubbed to poison byte after zeroization (using the raw pointer so
         // provenance stays valid under Stacked Borrows).
@@ -1280,13 +1279,13 @@ mod tests {
         // Also verify immediate redzone corruption detection on retire while still wiping secrets.
         let mut bad_buf = [0u8; TOTAL];
         bad_buf[layout.payload_offset..layout.tail_offset].fill(0xAB);
-        let bad_ptr = NonNull::new(bad_buf.as_mut_ptr()).expect("non-null");
+        let bad_ptr = some(NonNull::new(bad_buf.as_mut_ptr()));
         // SAFETY: `bad_ptr` points to `bad_buf` which has exact length `layout.total_size`.
         unsafe { write_redzones(bad_ptr.as_ptr(), layout, Tag::Io) };
         bad_buf[layout.tail_offset + 1] ^= 0x01;
-        let bad_ptr = NonNull::new(bad_buf.as_mut_ptr()).expect("non-null");
+        let bad_ptr = some(NonNull::new(bad_buf.as_mut_ptr()));
         let bad_entry =
-            QuarantineEntry::with_redzones(bad_ptr, 24, Tag::Io, REDZONE_BYTES).expect("entry");
+            ok(QuarantineEntry::with_redzones(bad_ptr, 24, Tag::Io, REDZONE_BYTES));
         // SAFETY: bad_buf is disjoint and exclusive, with both guards initialized.
         // The two queued allocations retain their initialized guards and poison.
         let rz_err = unsafe { ring.retire(bad_entry) }
@@ -1305,7 +1304,7 @@ mod tests {
         // SAFETY: both live buffers remain exclusive with initialized guards and poison.
         unsafe {
             ring.flush(|res| {
-                let evicted = res.expect("remaining quarantined entries intact");
+                let evicted = ok(res);
                 assert_eq!(evicted.tag(), Tag::Io);
                 ok_count += 1;
             });
@@ -1316,7 +1315,7 @@ mod tests {
     #[test]
     fn quarantine_ring_zero_const_n_scrubs_without_panicking() {
         let mut buf = [0xCCu8; 16];
-        let ptr = NonNull::new(buf.as_mut_ptr()).expect("non-null");
+        let ptr = some(NonNull::new(buf.as_mut_ptr()));
         let entry = QuarantineEntry::new(ptr, buf.len(), Tag::Other);
         let cfg = HardenedConfig {
             zero_on_free: true,
@@ -1327,7 +1326,7 @@ mod tests {
         let mut ring = QuarantineRing::<0>::new(cfg);
         assert_eq!(ring.capacity(), 0);
         // SAFETY: `buf` is live and exclusively owned.
-        let out = unsafe { ring.retire(entry) }.expect("N=0 passthrough after scrub");
+        let out = ok(unsafe { ring.retire(entry) });
         assert_eq!(out, Some(entry));
         for i in 0..buf.len() {
             assert_eq!(read_byte_volatile(&buf, i), 0);
@@ -1347,8 +1346,7 @@ mod tests {
             validate_page_range(unaligned, crate::page_size()),
             Err(HardenedError::UnalignedRange { .. })
         ));
-        let aligned = NonNull::new(core::ptr::without_provenance_mut(crate::page_size()))
-            .expect("page size is nonzero");
+        let aligned = some(NonNull::new(core::ptr::without_provenance_mut(crate::page_size())));
         assert!(matches!(
             validate_page_range(aligned, 1),
             Err(HardenedError::UnalignedRange { .. })
@@ -1359,7 +1357,7 @@ mod tests {
     #[test]
     fn guarded_span_brackets_usable_pages_and_supports_protect_cycle() {
         let page = crate::page_size();
-        let mut span = GuardedSpan::allocate(128, HardenedConfig::STRICT).expect("guarded span");
+        let mut span = ok(GuardedSpan::allocate(128, HardenedConfig::STRICT));
         assert_eq!(span.requested_len(), 128);
         assert_eq!(span.usable_len(), page);
         assert_eq!(span.guard_page_size(), page);
@@ -1375,15 +1373,15 @@ mod tests {
         assert_eq!(span.as_slice()[page - 1], 0xA5);
 
         // Protect and unprotect the committed usable page cleanly via the OS seam.
-        let usable_ptr = NonNull::new(span.as_ptr()).expect("non-null usable ptr");
+        let usable_ptr = some(NonNull::new(span.as_ptr()));
         // A protection failure may unwind with the page inaccessible. Release the mapping
         // without touching the test bytes on that path.
         span.zero_on_free = false;
         // SAFETY: this owned, committed page is aligned and unborrowed. Even on unwind
         // no access takes place before protection is restored.
-        unsafe { protect_guard_pages(usable_ptr, page) }.expect("protect_guard_pages");
+        ok(unsafe { protect_guard_pages(usable_ptr, page) });
         // SAFETY: same committed page-aligned span restored to RW.
-        unsafe { unprotect_guard_pages(usable_ptr, page) }.expect("unprotect_guard_pages");
+        ok(unsafe { unprotect_guard_pages(usable_ptr, page) });
         span.zero_on_free = true;
         assert_eq!(span.as_slice()[0], 0x5A);
         assert_eq!(span.as_slice()[page - 1], 0xA5);

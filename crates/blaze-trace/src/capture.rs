@@ -792,7 +792,11 @@ impl<C: Clock, A: Allocator + Copy + Send + Sync> Sink for Capture<C, A> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use core::sync::atomic::{AtomicU64, Ordering};
+
+    use super::{Capture, Clock, Counter, fresh_id};
+    use crate::tests::some;
+    use crate::{Attributes, Id, Level, Metadata, Parent, Record, Sink};
 
     static SPAN: Metadata<'static> = Metadata::new(
         "span", "capture", Level::INFO, None, None, None,
@@ -808,7 +812,7 @@ mod tests {
         let span = cap.new_span(&Attributes::new(&SPAN, Parent::Root, &[]));
         cap.clock.0.store(0, Ordering::Relaxed);
         assert!(cap.try_close(span));
-        let kept = cap.named("span").unwrap();
+        let kept = some(cap.named("span"));
         assert_eq!(kept.start, u64::MAX);
         assert_eq!(kept.end, Some(kept.start));
     }
@@ -828,7 +832,7 @@ mod tests {
         cap.exit(&outer);
         assert!(cap.try_close(outer));
         let records = cap.records();
-        assert_eq!(records.as_slice().last().unwrap().parent, Some(outer.into_u64()));
+        assert_eq!(some(records.as_slice().last()).parent, Some(outer.into_u64()));
     }
 
     #[test]
@@ -837,7 +841,7 @@ mod tests {
         let attrs = Attributes::new(&SPAN, Parent::Current, &[]);
         let first = cap.new_span(&attrs);
         assert!(cap.try_close(first));
-        let field = SPAN.fields().field("value").unwrap();
+        let field = some(SPAN.fields().field("value"));
         for id in [first, Id::from_u64(2)] {
             cap.enter(&id);
             cap.record(&id, &Record::new(field, crate::Value::U64(42)));

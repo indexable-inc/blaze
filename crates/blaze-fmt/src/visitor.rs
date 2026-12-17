@@ -11,7 +11,7 @@ use crate::ast::{self, token::Delimiter, visit};
 use crate::span::{BytePos, Ident, Pos, Span, symbol};
 use blaze_trace::debug;
 
-use crate::attr::*;
+use crate::attr::{filter_inline_attrs, get_attrs_from_stmt, get_span_without_attrs};
 use crate::comment::{
     CodeCharKind, CommentCodeSlices, contains_comment, recover_comment_removed, rewrite_comment,
 };
@@ -680,7 +680,7 @@ impl<'b, 'a: 'b> FmtVisitor<'a> {
     }
 
     fn visit_assoc_item(&mut self, ai: &ast::AssocItem, visitor_kind: ItemVisitorKind) {
-        use ItemVisitorKind::*;
+        use ItemVisitorKind::{AssocImplItem, AssocTraitItem, ForeignItem, Item};
         let assoc_ctxt = match visitor_kind {
             AssocTraitItem => visit::AssocCtxt::Trait,
             // There is no difference between trait and inherent assoc item formatting

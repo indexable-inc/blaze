@@ -825,16 +825,16 @@ fn recv_into(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{At, Batch, Control, Ecn, Fd, Options, Slots, SocketAddr, bind, c_int, c_uint, decode, io, net, recv, send};
 
     #[test]
     fn stream_and_datagram_sockets_are_close_on_exec() {
         use std::os::fd::AsRawFd as _;
 
-        let tcp = crate::net::stream_socket(net::AF_INET).unwrap();
-        let udp = bind("127.0.0.1:0".parse().unwrap(), Options::default()).unwrap();
+        let tcp = crate::ok(crate::net::stream_socket(net::AF_INET));
+        let udp = crate::ok(bind(crate::ok("127.0.0.1:0".parse()), Options::default()));
         for raw in [tcp.as_raw_fd(), udp.as_raw_fd()] {
-            assert!(blaze_sys::posix::io::close_on_exec(Fd::new(raw)).unwrap());
+            assert!(crate::ok(blaze_sys::posix::io::close_on_exec(Fd::new(raw))));
         }
     }
 
@@ -856,17 +856,17 @@ mod tests {
     /// codepoint and the address it arrived at.
     #[test]
     fn a_batch_crosses_loopback_with_its_codepoints_and_addresses() {
-        let at: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let at: SocketAddr = crate::ok("127.0.0.1:0".parse());
         let options = Options { ecn: true, local_address: true, ..Options::default() };
-        let (send_sock, recv_sock) = (bind(at, options).unwrap(), bind(at, options).unwrap());
-        let to = recv_sock.local_addr().unwrap();
+        let (send_sock, recv_sock) = (crate::ok(bind(at, options)), crate::ok(bind(at, options)));
+        let to = crate::ok(recv_sock.local_addr());
         let mut batch = Batch::new();
         for n in 0..8u8 {
             batch.push(to, Ecn::Ect0, &[n; 100]);
         }
         let mut at = At::default();
         while !at.done(&batch) {
-            at = send(&send_sock, false, &batch, at).unwrap();
+            at = crate::ok(send(&send_sock, false, &batch, at));
         }
         let mut got = Batch::new();
         let mut seen = 0u8;
@@ -900,7 +900,7 @@ mod tests {
         let mut control = Control::ZERO;
         let mut msg = net::msghdr::ZERO;
         msg.msg_control = control.0.as_mut_ptr().cast();
-        msg.msg_controllen = size_of::<net::cmsghdr>().try_into().unwrap();
+        msg.msg_controllen = crate::ok(size_of::<net::cmsghdr>().try_into());
         // Zero-length IP_TOS payload: must not read past the header.
         // SAFETY: `control` is zeroed and aligned for `cmsghdr`, and `msg_controllen` covers the header.
         unsafe {
@@ -908,7 +908,7 @@ mod tests {
             assert!(!cmsg.is_null());
             (*cmsg).cmsg_level = net::IPPROTO_IP;
             (*cmsg).cmsg_type = net::IP_TOS;
-            (*cmsg).cmsg_len = net::CMSG_LEN(0).try_into().unwrap();
+            (*cmsg).cmsg_len = crate::ok(net::CMSG_LEN(0).try_into());
         }
         let said = decode(&msg);
         assert_eq!(said.ecn, None);
@@ -918,14 +918,14 @@ mod tests {
         // short after 4 payload bytes (simulating `MSG_CTRUNC`).
         control = Control::ZERO;
         msg.msg_control = control.0.as_mut_ptr().cast();
-        msg.msg_controllen = net::CMSG_LEN(4).try_into().unwrap();
+        msg.msg_controllen = crate::ok(net::CMSG_LEN(4).try_into());
         // SAFETY: `control` is large enough for the header + 4 bytes; `decode` must clamp to `msg_controllen`.
         unsafe {
             let cmsg = net::CMSG_FIRSTHDR(&msg);
             assert!(!cmsg.is_null());
             (*cmsg).cmsg_level = net::IPPROTO_IPV6;
             (*cmsg).cmsg_type = net::IPV6_PKTINFO;
-            (*cmsg).cmsg_len = net::CMSG_LEN(c_uint::try_from(size_of::<net::in6_pktinfo>()).unwrap()).try_into().unwrap();
+            (*cmsg).cmsg_len = crate::ok(net::CMSG_LEN(crate::ok(c_uint::try_from(size_of::<net::in6_pktinfo>()))).try_into());
         }
         let truncated = decode(&msg);
         assert_eq!(truncated.local, None);
@@ -933,14 +933,14 @@ mod tests {
         // Truncated 4-byte IPV6_TCLASS cut down to 1 available byte: must NOT be misread as valid ECN.
         control = Control::ZERO;
         msg.msg_control = control.0.as_mut_ptr().cast();
-        msg.msg_controllen = net::CMSG_LEN(1).try_into().unwrap();
+        msg.msg_controllen = crate::ok(net::CMSG_LEN(1).try_into());
         // SAFETY: `control` holds header + 1 byte; `cmsg_len` claims a full `c_int`.
         unsafe {
             let cmsg = net::CMSG_FIRSTHDR(&msg);
             assert!(!cmsg.is_null());
             (*cmsg).cmsg_level = net::IPPROTO_IPV6;
             (*cmsg).cmsg_type = net::IPV6_TCLASS;
-            (*cmsg).cmsg_len = net::CMSG_LEN(c_uint::try_from(size_of::<c_int>()).unwrap()).try_into().unwrap();
+            (*cmsg).cmsg_len = crate::ok(net::CMSG_LEN(crate::ok(c_uint::try_from(size_of::<c_int>()))).try_into());
             *net::CMSG_DATA(cmsg) = Ecn::Ect0.bits();
         }
         let truncated_tclass = decode(&msg);
@@ -949,14 +949,14 @@ mod tests {
         // Valid 1-byte IP_TOS payload (`ECT(0)` = 0x02).
         control = Control::ZERO;
         msg.msg_control = control.0.as_mut_ptr().cast();
-        msg.msg_controllen = net::CMSG_SPACE(1).try_into().unwrap();
+        msg.msg_controllen = crate::ok(net::CMSG_SPACE(1).try_into());
         // SAFETY: `control` holds `CMSG_SPACE(1)` bytes.
         unsafe {
             let cmsg = net::CMSG_FIRSTHDR(&msg);
             assert!(!cmsg.is_null());
             (*cmsg).cmsg_level = net::IPPROTO_IP;
             (*cmsg).cmsg_type = net::IP_TOS;
-            (*cmsg).cmsg_len = net::CMSG_LEN(1).try_into().unwrap();
+            (*cmsg).cmsg_len = crate::ok(net::CMSG_LEN(1).try_into());
             *net::CMSG_DATA(cmsg) = Ecn::Ect0.bits();
         }
         let valid = decode(&msg);

@@ -153,7 +153,7 @@ impl Barrier {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{At, Barrier, Decision, Tag};
 
     const J: u64 = 0x1d9_0000;
 

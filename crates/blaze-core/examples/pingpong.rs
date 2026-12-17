@@ -39,7 +39,9 @@ fn spun(a: usize, b: usize, rounds: u64) -> Duration {
         let line = &line;
         scope.spawn(move || {
             pin(b);
-            ready.send(()).expect("the timing thread is waiting");
+            if let Err(error) = ready.send(()) {
+                panic!("the timing thread is waiting: {error:?}");
+            }
             for round in 0..rounds {
                 while line.0.load(Ordering::Acquire) != 2 * round + 1 {
                     core::hint::spin_loop();
@@ -47,7 +49,9 @@ fn spun(a: usize, b: usize, rounds: u64) -> Duration {
                 line.0.store(2 * round + 2, Ordering::Release);
             }
         });
-        started.recv().expect("worker failed to pin");
+        if let Err(error) = started.recv() {
+            panic!("worker failed to pin: {error:?}");
+        }
         let start = Instant::now();
         for round in 0..rounds {
             line.0.store(2 * round + 1, Ordering::Release);
@@ -74,8 +78,12 @@ fn slept(a: usize, b: usize, rounds: u64) -> Duration {
         });
         let start = Instant::now();
         for round in 0..rounds {
-            there.send(round).expect("the other thread is there");
-            from_there.recv().expect("the other thread answers");
+            if let Err(error) = there.send(round) {
+                panic!("the other thread is there: {error:?}");
+            }
+            if let Err(error) = from_there.recv() {
+                panic!("the other thread answers: {error:?}");
+            }
         }
         let took = start.elapsed();
         drop(there);
@@ -93,7 +101,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if !(1..=u64::MAX / 2).contains(&rounds) {
         return Err("ROUNDS must be positive and fit two handoffs per round".into());
     }
-    let per = |took: Duration, rounds: u64| took.as_nanos() as f64 / rounds as f64;
+    // One nanosecond per round makes the ratio the average round trip in nanoseconds.
+    let per = |took: Duration, rounds: u64| took.div_duration_f64(Duration::from_nanos(rounds));
     let spin = per(spun(a, b, rounds), rounds);
     let sleep_rounds = (rounds / 10).max(1);
     let sleep = per(slept(a, b, sleep_rounds), sleep_rounds);

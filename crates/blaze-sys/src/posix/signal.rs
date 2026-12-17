@@ -1628,7 +1628,33 @@ mod tests {
     use crate::posix::same_shape;
     use core::sync::atomic::{AtomicI32, Ordering};
 
-    use super::*;
+    use super::{
+        Errno, SA_NOCLDSTOP, SA_NODEFER, SA_ONSTACK, SA_RESETHAND, SA_RESTART, SA_SIGINFO, SIGABRT,
+        SIGALRM, SIGBUS, SIGCHLD, SIGCONT, SIGFPE, SIGHUP, SIGILL, SIGINT, SIGKILL, SIGPIPE,
+        SIGPROF, SIGQUIT, SIGSEGV, SIGSET_EMPTY, SIGSTKSZ, SIGSTOP, SIGSYS, SIGTERM, SIGTRAP,
+        SIGUSR1, SIGUSR2, SIGWINCH, SIGXCPU, SIG_BLOCK, SIG_DFL, SIG_ERR, SIG_IGN, SIG_SETMASK,
+        SIG_UNBLOCK, SS_DISABLE, add_to_set, alt_stack, full_set, get_action, raise_signal,
+        set_action, set_alt_stack, set_mask, sigaction, siginfo_t, sigset_t, sigval, stack_t,
+    };
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
+    use super::mcontext_t;
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    use super::{GREGS_BY_ENCODING, REG_EFL, REG_RAX, REG_RBP, REG_RIP};
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    use super::{
+        __darwin_arm_exception_state64, __darwin_arm_neon_state64, __darwin_arm_thread_state64,
+        __darwin_mcontext64,
+    };
+    #[cfg(any(target_arch = "aarch64", all(target_os = "linux", target_arch = "x86_64")))]
+    use super::ucontext_t;
+    #[cfg(target_os = "linux")]
+    use super::{
+        C_LIBRARY_SIGNALS, SIGEV_THREAD_ID, __errno_location, exit, reset_default, sigevent,
+        sigrtmin,
+    };
+    #[cfg(target_os = "macos")]
+    use super::{SIGINFO, __error, errno, errno_ptr, ffi, raise, set_errno, sighandler_t, signal};
+    use crate::test_support::ok;
 
     /// `set` as a `libc::sigset_t`: the same value on macOS; on Linux the kernel's word put in
     /// glibc's first word, the rest clear (signals 65 to 1024, which no kernel has).
@@ -2000,12 +2026,12 @@ mod tests {
     #[test]
     fn an_action_round_trips_through_libc() {
         extern "C" fn nothing(_: c_int, _: *mut siginfo_t, _: *mut c_void) {}
-        let before = get_action(SIGUSR2).expect("a read of SIGUSR2's action");
+        let before = ok(get_action(SIGUSR2));
         let mut ours = sigaction::DEFAULT;
         ours.sa_sigaction = siginfo_address(nothing);
         ours.sa_flags = SA_SIGINFO;
         // SAFETY: `nothing` is async-signal-safe and lives as long as the process.
-        let was = unsafe { set_action(SIGUSR2, &ours) }.expect("SIGUSR2's action set");
+        let was = ok(unsafe { set_action(SIGUSR2, &ours) });
         assert_eq!(was.sa_sigaction, before.sa_sigaction);
         // SAFETY: an all-zero `sigaction` is a valid value of the C struct.
         let mut theirs: libc::sigaction = unsafe { core::mem::zeroed() };
@@ -2021,7 +2047,7 @@ mod tests {
             assert!(theirs.sa_restorer.is_some_and(|it| core::ptr::fn_addr_eq(it, restorer)));
         }
         // SAFETY: SIGUSR2 is reserved for this test and its original disposition remains valid.
-        unsafe { set_action(SIGUSR2, &before) }.expect("SIGUSR2's action put back");
+        ok(unsafe { set_action(SIGUSR2, &before) });
     }
 
     /// A handler installed here runs on a raise and returns (on Linux, through this crate's
@@ -2037,11 +2063,11 @@ mod tests {
         ours.sa_sigaction = siginfo_address(mark);
         ours.sa_flags = SA_SIGINFO;
         // SAFETY: `mark` is async-signal-safe (one atomic store) and lives as long as the process.
-        let before = unsafe { set_action(signal, &ours) }.expect("the handler set");
-        raise_signal(signal).expect("the signal raised");
+        let before = ok(unsafe { set_action(signal, &ours) });
+        ok(raise_signal(signal));
         assert_eq!(RAN.load(Ordering::SeqCst), signal);
         // SAFETY: the private signal's original disposition remains valid throughout this test.
-        unsafe { set_action(signal, &before) }.expect("the action put back");
+        ok(unsafe { set_action(signal, &before) });
     }
 
     /// The two-libraries case: an action glibc installed (with glibc's restorer), read here,
@@ -2064,7 +2090,7 @@ mod tests {
         let mut before: libc::sigaction = unsafe { core::mem::zeroed() };
         // SAFETY: live locals; `glibcs` is async-signal-safe and lives as long as the process.
         assert_eq!(unsafe { libc::sigaction(signal, &theirs, &mut before) }, 0);
-        let read = get_action(signal).expect("glibc's action read");
+        let read = ok(get_action(signal));
         assert_eq!(read.sa_sigaction, theirs.sa_sigaction);
         // On x86_64 glibc always installs its own `__restore_rt` trampoline (`SA_RESTORER`);
         // on aarch64 glibc relies on the kernel vDSO `__kernel_rt_sigreturn` and leaves
@@ -2079,10 +2105,10 @@ mod tests {
             assert!(!read.sa_restorer.is_some_and(|it| core::ptr::fn_addr_eq(it, ours)));
         }
         // SAFETY: glibc's action, its handler as above.
-        unsafe { set_action(signal, &read) }.expect("glibc's action put back here");
-        let installed = get_action(signal).expect("read again").sa_restorer;
+        ok(unsafe { set_action(signal, &read) });
+        let installed = ok(get_action(signal)).sa_restorer;
         assert!(installed.is_some_and(|it| core::ptr::fn_addr_eq(it, ours)));
-        raise_signal(signal).expect("the signal raised");
+        ok(raise_signal(signal));
         assert_eq!(RAN.load(Ordering::SeqCst), signal);
         // SAFETY: the action before the test, put back by glibc.
         assert_eq!(unsafe { libc::sigaction(signal, &before, core::ptr::null_mut()) }, 0);
@@ -2104,7 +2130,7 @@ mod tests {
         let base = (crate::linux::signal::restore_rt as *const ()).addr();
         let remote = RemoteSlice { base, len: expected.len() };
         let mut ours = [0u8; 9];
-        let read = process_vm_readv(getpid(), &mut [IoSliceMut::new(&mut ours)], &[remote]).expect("read restorer");
+        let read = ok(process_vm_readv(getpid(), &mut [IoSliceMut::new(&mut ours)], &[remote]));
         assert_eq!(&ours[..read], expected);
     }
 
@@ -2127,7 +2153,7 @@ mod tests {
     #[test]
     fn sets_are_libcs() {
         let mut set = SIGSET_EMPTY;
-        add_to_set(&mut set, SIGUSR1).expect("SIGUSR1 added");
+        ok(add_to_set(&mut set, SIGUSR1));
         let theirs = as_libcs(&set);
         // SAFETY: a live set.
         assert_eq!(unsafe { libc::sigismember(&theirs, libc::SIGUSR1) }, 1);
@@ -2162,10 +2188,10 @@ mod tests {
     fn a_mask_set_here_is_libcs() {
         let signal = private_signal(0);
         let mut set = SIGSET_EMPTY;
-        add_to_set(&mut set, signal).expect("the signal added");
+        ok(add_to_set(&mut set, signal));
         #[cfg(target_os = "linux")]
         let set = crate::linux::SigSet(set.0 | C_LIBRARY_SIGNALS);
-        let before = set_mask(SIG_BLOCK, &set).expect("the signal blocked");
+        let before = ok(set_mask(SIG_BLOCK, &set));
         let mut now = as_libcs(&SIGSET_EMPTY);
         // SAFETY: a read of the calling thread's mask into a live local.
         assert_eq!(unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, core::ptr::null(), &mut now) }, 0);
@@ -2182,14 +2208,14 @@ mod tests {
     /// back after.
     #[test]
     fn an_alt_stack_set_here_is_libcs() {
-        let before = alt_stack().expect("the thread's alternate stack");
+        let before = ok(alt_stack());
         let mut memory = std::vec![0u8; SIGSTKSZ * 2];
         let stack = stack_t { ss_sp: memory.as_mut_ptr().cast(), ss_flags: 0, ss_size: memory.len() };
         // SAFETY: a null base and zero size and flags are valid stack_t field values.
         let mut theirs: libc::stack_t = unsafe { core::mem::zeroed() };
         // SAFETY: memory is private to this thread and left untouched until restoration.
         // No assertion can unwind while it is installed.
-        unsafe { set_alt_stack(&stack) }.expect("the stack set");
+        ok(unsafe { set_alt_stack(&stack) });
         // SAFETY: null input queries only, and theirs is exclusively writable for the call.
         let status = unsafe { libc::sigaltstack(core::ptr::null(), &mut theirs) };
         let read = alt_stack();
@@ -2201,7 +2227,7 @@ mod tests {
         }
         assert_eq!(status, 0);
         assert_eq!((theirs.ss_sp.cast::<c_void>(), theirs.ss_size), (stack.ss_sp, stack.ss_size));
-        let read = read.expect("read again");
+        let read = ok(read);
         assert_eq!((read.ss_sp, read.ss_size), (stack.ss_sp, stack.ss_size));
     }
 }

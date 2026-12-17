@@ -6,6 +6,7 @@
 //! of a fetched package: a git commit's record whole, each gitlink filled from the record of its
 //! own commit, never from another's, and never an empty folder in place of a missing one.
 
+use crate::TestValue;
 use std::sync::Arc;
 
 use blaze_build_script::key::{CMode, RunLimits};
@@ -80,7 +81,7 @@ fn read(sandbox: &mut ScriptSandbox, path: &str) -> Result<Result<Vec<u8>, Errno
 /// root"): remove the git root and the effect goes. Prints nothing; passes.
 #[test]
 fn a_git_dependency_s_script_reads_its_repository_above_its_package() {
-    let root = ScriptRoot::git("crates/flecs-c").expect("a plain dir");
+    let root = ScriptRoot::git("crates/flecs-c").required("a plain dir");
     let manifest_dir = root.seen().to_string();
     assert_eq!(manifest_dir, "/repo/crates/flecs-c");
     let mut git = sandbox(mem_tree(repo_files(), "", None), root);
@@ -106,7 +107,7 @@ fn a_git_dependency_s_script_is_refused_what_leaves_its_repository() {
     let mut files = repo_files();
     // Were the sandbox to serve the tree's root for a path out of `/repo`, this would answer.
     files.push(("etc/passwd", SECRET));
-    let root = ScriptRoot::git("crates/flecs-c").expect("a plain dir");
+    let root = ScriptRoot::git("crates/flecs-c").required("a plain dir");
     let mut git = sandbox(mem_tree(files, "", None), root);
     for (path, words) in [
         ("/repo/crates/flecs-c/../../../etc/passwd", "outside /repo and OUT_DIR"),
@@ -122,7 +123,7 @@ fn a_git_dependency_s_script_is_refused_what_leaves_its_repository() {
         let stopped = read(&mut git, path).expect_err(path);
         assert!(stopped.contains(words), "{path}: {stopped}");
     }
-    let mut git = sandbox(mem_tree(repo_files(), "", None), ScriptRoot::git("crates/flecs-c").expect("a plain dir"));
+    let mut git = sandbox(mem_tree(repo_files(), "", None), ScriptRoot::git("crates/flecs-c").required("a plain dir"));
     assert_eq!(read(&mut git, "/repo/vendor/escape/passwd"), Ok(Err(Errno::NOENT)), "a link out is not followed");
     assert_eq!(read(&mut git, "/repo/etc/passwd"), Ok(Err(Errno::NOENT)));
 }
@@ -133,13 +134,13 @@ fn record(source: [u8; 20], files: &[(&str, Mode, &[u8])]) -> Vec<u8> {
     let alloc = blaze_own::testing::heap().alloc();
     let mut digest = [0u8; 32];
     digest[..20].copy_from_slice(&source);
-    let total: u64 = files.iter().map(|(_, _, bytes)| u64::try_from(bytes.len()).expect("file length")).sum();
+    let total: u64 = files.iter().map(|(_, _, bytes)| u64::try_from(bytes.len()).required("file length")).sum();
     let limits = Limits { most_files: 64, most_bytes: 1 << 20, most_path: 256 };
-    let mut builder = Builder::new(Kind::Git, digest, limits, total, alloc).expect("a builder");
+    let mut builder = Builder::new(Kind::Git, digest, limits, total, alloc).required("a builder");
     for &(path, mode, bytes) in files {
-        builder.file(path, mode, bytes).expect("a row");
+        builder.file(path, mode, bytes).required("a row");
     }
-    builder.finish().expect("a record").as_slice().to_vec()
+    builder.finish().required("a record").as_slice().to_vec()
 }
 
 const SUPER: [u8; 20] = [0x95; 20];
@@ -165,29 +166,29 @@ fn superproject() -> Vec<u8> {
 fn a_git_dependency_s_tree_is_its_repository_with_each_submodule_at_its_gitlink() {
     let alloc = blaze_own::testing::heap().alloc();
     let (super_bytes, flecs_bytes, other_bytes) = (superproject(), record(FLECS, &[("distr/flecs.c", Mode::File, FLECS_C)]), record(OTHER, &[("distr/flecs.c", Mode::File, SECRET)]));
-    let view = PackView::open(&super_bytes).expect("the superproject's record");
+    let view = PackView::open(&super_bytes).required("the superproject's record");
     let commit = Some(blaze_build_script::git::Oid(SUPER));
-    let flecs = Populated { path: "vendor/flecs", view: PackView::open(&flecs_bytes).expect("flecs's record") };
+    let flecs = Populated { path: "vendor/flecs", view: PackView::open(&flecs_bytes).required("flecs's record") };
 
-    let (tree, root) = fetched_tree(&view, "crates/flecs-c", commit, &[flecs], alloc).expect("the repository's tree");
+    let (tree, root) = fetched_tree(&view, "crates/flecs-c", commit, &[flecs], alloc).required("the repository's tree");
     assert_eq!(root.seen().to_string(), "/repo/crates/flecs-c");
-    assert_eq!(tree.file_bytes("vendor/flecs/distr/flecs.c").expect("vendor source").as_deref(), Some(FLECS_C));
-    assert_eq!(tree.file_bytes("crates/flecs-c/build.rs").expect("member script").as_deref(), Some(b"fn main() {}\n".as_slice()));
+    assert_eq!(tree.file_bytes("vendor/flecs/distr/flecs.c").required("vendor source").as_deref(), Some(FLECS_C));
+    assert_eq!(tree.file_bytes("crates/flecs-c/build.rs").required("member script").as_deref(), Some(b"fn main() {}\n".as_slice()));
 
-    let other = Populated { path: "vendor/flecs", view: PackView::open(&other_bytes).expect("another record") };
-    let refused = fetched_tree(&view, "crates/flecs-c", commit, &[other], alloc).err().expect("another commit's record");
+    let other = Populated { path: "vendor/flecs", view: PackView::open(&other_bytes).required("another record") };
+    let refused = fetched_tree(&view, "crates/flecs-c", commit, &[other], alloc).err().required("another commit's record");
     assert!(matches!(&refused, FetchedTreeError::SubmoduleCommit { path, gitlink } if path == "vendor/flecs" && *gitlink == FLECS), "{refused}");
 
-    let (unfilled, _) = fetched_tree(&view, "crates/flecs-c", commit, &[], alloc).expect("the repository's tree");
-    let mut script = sandbox(unfilled, ScriptRoot::git("crates/flecs-c").expect("a plain dir"));
+    let (unfilled, _) = fetched_tree(&view, "crates/flecs-c", commit, &[], alloc).required("the repository's tree");
+    let mut script = sandbox(unfilled, ScriptRoot::git("crates/flecs-c").required("a plain dir"));
     let stopped = read(&mut script, "/repo/vendor/flecs/distr/flecs.c").expect_err("an unpopulated submodule");
     assert!(stopped.contains("unpopulated git submodule `vendor/flecs`"), "{stopped}");
 
-    let stray = Populated { path: "vendor/none", view: PackView::open(&flecs_bytes).expect("flecs's record") };
-    let refused = fetched_tree(&view, "crates/flecs-c", commit, &[flecs, stray], alloc).err().expect("a record no gitlink names");
+    let stray = Populated { path: "vendor/none", view: PackView::open(&flecs_bytes).required("flecs's record") };
+    let refused = fetched_tree(&view, "crates/flecs-c", commit, &[flecs, stray], alloc).err().required("a record no gitlink names");
     assert!(matches!(&refused, FetchedTreeError::SubmoduleUnlinked { path } if path == "vendor/none"), "{refused}");
 
-    let (crate_tree, crate_root) = fetched_tree(&view, "", None, &[], alloc).expect("a crate's tree");
+    let (crate_tree, crate_root) = fetched_tree(&view, "", None, &[], alloc).required("a crate's tree");
     assert_eq!(crate_root, ScriptRoot::package());
-    assert!(crate_tree.file_bytes("crates/flecs-c/build.rs").expect("crate script").is_some());
+    assert!(crate_tree.file_bytes("crates/flecs-c/build.rs").required("crate script").is_some());
 }

@@ -22,7 +22,7 @@ const SEEDS: u64 = 64;
 const KEPT: &[u8] = b"synced bytes, synced name, in a directory whose own name was not";
 
 fn name(it: &str) -> FileName {
-    FileName::new(it).unwrap()
+    crate::some(FileName::new(it))
 }
 
 /// A simulation on `seed` with no faults injected, `plant` planted.

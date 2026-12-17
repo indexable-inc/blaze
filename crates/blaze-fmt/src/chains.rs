@@ -929,8 +929,9 @@ fn chain_width_and_nested_method_arguments_are_stable() {
         let mut config = crate::Config::default();
         config.set().max_width(width);
         for input in [src, want] {
-            let formatted = crate::format_code_block(input, &config, false)
-                .expect("the chain parses and fits");
+            let Some(formatted) = crate::format_code_block(input, &config, false) else {
+                panic!("the chain parses and fits");
+            };
             assert_eq!(formatted.snippet, want);
         }
     }

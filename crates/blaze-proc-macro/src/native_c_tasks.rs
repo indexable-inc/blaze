@@ -1617,6 +1617,7 @@ fn inject_linux_clang_override<'a>(
 
 #[cfg(test)]
 mod tree_spelling_tests {
+    use crate::TestValue as _;
     use super::{
         CTasksSetting, ContentId, Digest, Duration, GuestRoots, Laid, LinuxClangLink, Mount,
         PREFIX_MAP_FLAG_VARS, Root, RootId, RootKind, Roots, Shelf, ShelfTree, Sysroot, TREE_RUNNER, TreeTools,
@@ -1643,7 +1644,7 @@ mod tree_spelling_tests {
         }
         let roots = GuestRoots { package: "/pkg", out: "/out", builds: "/builds", deps: "/deps", sysroot: "/sdk" };
         let snapshot = |header, names, paths: &[u8]| {
-            super::compile_inputs(&roots, &["/deps/lib/include"], paths, &Phase { header, names }).unwrap()
+            super::compile_inputs(&roots, &["/deps/lib/include"], paths, &Phase { header, names }).required("compile inputs")
         };
         let reads = b"/pkg/src.c\0/pkg/new.h\0";
         let before = snapshot(1, 1, reads);
@@ -1856,7 +1857,7 @@ mod tree_spelling_tests {
             "/nix/store/d-extra/lib",
         ];
         let sim_io = bstd::io::Io::sim(1);
-        let sim_root = sim_io.need_fs().expect("sim fs").root();
+        let sim_root = sim_io.need_fs().required("sim fs").root();
         let setting = CTasksSetting {
             clang: "/h/shelf/bin/clang-23",
             shelf,
@@ -1912,13 +1913,13 @@ mod tree_spelling_tests {
                 "/h/work with spaces/trees/k",
                 ContentId([0xaa; 32]),
             )
-            .expect("build_tree_mounts")
+            .required("build_tree_mounts")
         };
         assert!(
             mounts.iter().any(|m| m.spelling == b"/run/user/1000/blaze-tree-cfg-123"),
             "external_cfg_dir must be mounted as a read-only root"
         );
-        let roots = Roots::new(&root_list).expect("valid roots");
+        let roots = Roots::new(&root_list).required("valid roots");
         assert!(
             blaze_roots::Mounts::new(&mounts, Some(b"/h/work with spaces/trees/k"), &roots).is_ok(),
             "deduplicated read_roots + external_cfg_dir must pass Mounts::new"
@@ -1940,7 +1941,7 @@ mod tree_spelling_tests {
             "/usr/lib/gcc/aarch64-linux-gnu/14",
         ];
         let sim_io = bstd::io::Io::sim(2);
-        let sim_root = sim_io.need_fs().expect("sim fs").root();
+        let sim_root = sim_io.need_fs().required("sim fs").root();
         let setting = CTasksSetting {
             clang: "/h/shelf/bin/clang-23",
             shelf,
@@ -1990,9 +1991,9 @@ mod tree_spelling_tests {
 
         let (root_list, mounts, _output) = with alloc = alloc {
             build_tree_mounts(read_roots.as_slice(), None, "/h/work/trees/k", ContentId([0; 32]))
-                .expect("build_tree_mounts")
+                .required("build_tree_mounts")
         };
-        let roots = Roots::new(&root_list).expect("valid roots");
+        let roots = Roots::new(&root_list).required("valid roots");
         assert!(blaze_roots::Mounts::new(&mounts, Some(b"/h/work/trees/k"), &roots).is_ok(), "FHS file-level read_roots must pass Mounts::new");
     }
 
@@ -2014,18 +2015,18 @@ mod tree_spelling_tests {
                 "/h/work/trees/many",
                 ContentId([0x5a; 32]),
             )
-            .expect("300 folders + external cfg + output must succeed")
+            .required("300 folders + external cfg + output must succeed")
         };
         assert!(root_list.len() == 302);
         assert!(mounts.len() == 302);
         assert!(output.index() == 301);
-        let roots = Roots::new(&root_list).expect("Roots::new must accept >255 roots");
+        let roots = Roots::new(&root_list).required("Roots::new must accept >255 roots");
         let mounted = blaze_roots::Mounts::new(&mounts, Some(b"/h/work/trees/many"), &roots)
-            .expect("Mounts::new must accept >255 mounts");
+            .required("Mounts::new must accept >255 mounts");
         // Mounts::resolve requires an allocator-bearing output vector.
         let mut rel = blaze_own::Vec::new_in(alloc);
         let resolved = mounted.resolve(b"/sysroot/dir-0299/header.h", 4096, &mut rel)
-            .expect("resolve 300th folder");
+            .required("resolve 300th folder");
         assert!(resolved.index() == 299);
         assert!(rel.as_slice() == b"header.h");
 

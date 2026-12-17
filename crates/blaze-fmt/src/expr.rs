@@ -17,7 +17,7 @@ use crate::comment::{
     recover_comment_removed, rewrite_comment, rewrite_missing_comment,
 };
 use crate::config::{Config, ControlBraceStyle, HexLiteralCase, IndentStyle, StyleEdition};
-use crate::config::{FloatLiteralTrailingZero, lists::*};
+use crate::config::{FloatLiteralTrailingZero, lists::{ListTactic, SeparatorPlace, SeparatorTactic}};
 use crate::lists::{
     ListFormatting, Separator, definitive_tactic, itemize_list, shape_for_tactic,
     struct_lit_formatting, struct_lit_shape, struct_lit_tactic, write_list,
@@ -94,6 +94,90 @@ pub(crate) fn float_lit_ends_in_dot(
     }
 }
 
+// A slash exposed in a cast type can reparse as division, even inside generic arguments.
+fn ty_ends_in_bare_fn_effects(ty: &ast::Ty) -> bool {
+    use crate::ast::TyKind;
+
+    fn output_has_effects(output: &ast::FnRetTy) -> bool {
+        match output {
+            ast::FnRetTy::Ty(ty) => ty_ends_in_bare_fn_effects(ty),
+            ast::FnRetTy::Default(..) => false,
+        }
+    }
+
+    fn args_have_effects(args: &ast::GenericArgs) -> bool {
+        use crate::ast::{AngleBracketedArg, AssocItemConstraintKind, GenericArg, Term};
+
+        match args {
+            ast::GenericArgs::Parenthesized(args) => {
+                args.effects.is_some() || output_has_effects(&args.output)
+            }
+            ast::GenericArgs::ParenthesizedElided(..) => false,
+            ast::GenericArgs::AngleBracketed(args) => args.args.iter().any(|arg| match arg {
+                AngleBracketedArg::Arg(GenericArg::Type(ty)) => ty_ends_in_bare_fn_effects(ty),
+                AngleBracketedArg::Arg(GenericArg::Lifetime(_) | GenericArg::Const(_)) => false,
+                AngleBracketedArg::Constraint(item) => {
+                    item.gen_args.as_ref().is_some_and(args_have_effects)
+                        || match &item.kind {
+                            AssocItemConstraintKind::Equality { term: Term::Ty(ty) } => {
+                                ty_ends_in_bare_fn_effects(ty)
+                            }
+                            AssocItemConstraintKind::Equality { term: Term::Const(_) } => false,
+                            AssocItemConstraintKind::Bound { bounds } => {
+                                bounds_have_effects(bounds)
+                            }
+                        }
+                }
+            }),
+        }
+    }
+
+    fn path_has_effects(path: &ast::Path) -> bool {
+        path.segments
+            .iter()
+            .any(|segment| segment.args.as_deref().is_some_and(args_have_effects))
+    }
+
+    fn bounds_have_effects(bounds: &ast::GenericBounds) -> bool {
+        bounds.iter().any(|bound| match bound {
+            ast::GenericBound::Trait(bound) => path_has_effects(&bound.trait_ref.path),
+            ast::GenericBound::Outlives(_) | ast::GenericBound::Use(..) => false,
+        })
+    }
+
+    match &ty.kind {
+        TyKind::Ptr(inner, _) | TyKind::Ref(_, inner, _) | TyKind::PinnedRef(_, inner, _) => {
+            ty_ends_in_bare_fn_effects(inner)
+        }
+        TyKind::UnsafeBinder(binder) => ty_ends_in_bare_fn_effects(&binder.inner_ty),
+        TyKind::FnPtr(bare) => bare.decl.effects.is_some() || output_has_effects(&bare.decl.output),
+        TyKind::Path(qself, path) => {
+            qself
+                .as_ref()
+                .is_some_and(|q| ty_ends_in_bare_fn_effects(&q.ty))
+                || path_has_effects(path)
+        }
+        TyKind::TraitObject(bounds, _) | TyKind::ImplTrait(_, bounds) => {
+            bounds_have_effects(bounds)
+        }
+        TyKind::Slice(..)
+        | TyKind::Array(..)
+        | TyKind::Never
+        | TyKind::Tup(..)
+        | TyKind::Paren(..)
+        | TyKind::Infer
+        | TyKind::ImplicitSelf
+        | TyKind::MacCall(..)
+        | TyKind::CVarArgs
+        | TyKind::Pat(..)
+        | TyKind::FieldOf(..)
+        | TyKind::View(..)
+        | TyKind::GcaMacro(..)
+        | TyKind::Dummy
+        | TyKind::Err(..) => false,
+    }
+}
+
 pub(crate) fn format_expr(
     expr: &ast::Expr,
     expr_type: ExprType,
@@ -102,7 +186,8 @@ pub(crate) fn format_expr(
 ) -> RewriteResult {
     context.check_file_lines(expr.span)?;
 
-    if contains_skip(&*expr.attrs) {
+    let (_, value_attrs) = expr.split_argument_attrs();
+    if contains_skip(value_attrs) {
         return Ok(context.snippet(expr.span()).to_owned());
     }
     let shape = if expr_type == ExprType::Statement && semicolon_for_expr(context, expr) {
@@ -183,7 +268,7 @@ pub(crate) fn format_expr(
                 qself,
                 fields,
                 rest,
-                &expr.attrs,
+                value_attrs,
                 expr.span,
                 shape,
             )
@@ -211,7 +296,7 @@ pub(crate) fn format_expr(
                     } else {
                         shape
                     };
-                    rewrite_block(block, Some(&expr.attrs), opt_label, context, shape)?
+                    rewrite_block(block, Some(value_attrs), opt_label, context, shape)?
                 }
                 E::Array(..) | E::ConstBlock(..) | E::Call(..) | E::MethodCall(..) | E::Tup(..)
                 | E::Binary(..) | E::Unary(..) | E::Move(..) | E::Lit(..) | E::Cast(..)
@@ -231,9 +316,9 @@ pub(crate) fn format_expr(
             match expr_type {
                 ExprType::Statement => {
                     if is_unsafe_block(block) {
-                        rewrite_block(block, Some(&expr.attrs), opt_label, context, shape)
+                        rewrite_block(block, Some(value_attrs), opt_label, context, shape)
                     } else if let Some(rw) =
-                        rewrite_empty_block(context, block, Some(&expr.attrs), opt_label, "", shape)
+                        rewrite_empty_block(context, block, Some(value_attrs), opt_label, "", shape)
                     {
                         // Rewrite block without trying to put it in a single line.
                         Ok(rw)
@@ -244,7 +329,7 @@ pub(crate) fn format_expr(
                             context,
                             &prefix,
                             block,
-                            Some(&expr.attrs),
+                            Some(value_attrs),
                             opt_label,
                             shape,
                             true,
@@ -252,12 +337,12 @@ pub(crate) fn format_expr(
                     }
                 }
                 ExprType::SubExpression => {
-                    rewrite_block(block, Some(&expr.attrs), opt_label, context, shape)
+                    rewrite_block(block, Some(value_attrs), opt_label, context, shape)
                 }
             }
         }
         ast::ExprKind::Match(ref cond, ref arms, kind) => {
-            rewrite_match(context, cond, arms, shape, expr.span, &expr.attrs, kind)
+            rewrite_match(context, cond, arms, shape, expr.span, value_attrs, kind)
         }
         ast::ExprKind::Path(ref qself, ref path) => {
             rewrite_path(context, PathContext::Expr, qself, path, shape)
@@ -343,14 +428,24 @@ pub(crate) fn format_expr(
         ast::ExprKind::AddrOf(borrow_kind, mutability, ref expr) => {
             rewrite_expr_addrof(context, borrow_kind, mutability, expr, shape)
         }
-        ast::ExprKind::Cast(ref expr, ref ty) => rewrite_pair(
-            &**expr,
-            &**ty,
-            PairParts::infix(" as "),
-            context,
-            shape,
-            SeparatorPlace::Front,
-        ),
+        ast::ExprKind::Cast(ref expr, ref ty) => {
+            // Block indentation carries the shape's RHS overhead across a line break.
+            let (infix, suffix) = if !context.inside_macro() && ty_ends_in_bare_fn_effects(ty) {
+                (" as (", ")")
+            } else {
+                (" as ", "")
+            };
+            let mut cast = rewrite_pair(
+                &**expr,
+                &**ty,
+                PairParts::infix(infix),
+                context,
+                shape.sub_width(suffix.len(), ty.span)?,
+                SeparatorPlace::Front,
+            )?;
+            cast.push_str(suffix);
+            Ok(cast)
+        }
         ast::ExprKind::Index(ref expr, ref index, _) => {
             rewrite_index(&**expr, &**index, context, shape)
         }
@@ -376,7 +471,7 @@ pub(crate) fn format_expr(
         ast::ExprKind::InlineAsm(..) => Ok(context.snippet(expr.span).to_owned()),
         ast::ExprKind::TryBlock(ref block, None) => {
             if let rw @ Ok(_) =
-                rewrite_single_line_block(context, "try ", block, Some(&expr.attrs), None, shape)
+                rewrite_single_line_block(context, "try ", block, Some(value_attrs), None, shape)
             {
                 rw
             } else {
@@ -388,7 +483,7 @@ pub(crate) fn format_expr(
                     "try ",
                     rewrite_block(
                         block,
-                        Some(&expr.attrs),
+                        Some(value_attrs),
                         None,
                         context,
                         Shape::legacy(budget, shape.indent)
@@ -406,7 +501,7 @@ pub(crate) fn format_expr(
             let ty_str = ty.rewrite_result(context, ty_shape)?;
             let prefix = format!("{keyword}{ty_str} ");
             if let rw @ Ok(_) =
-                rewrite_single_line_block(context, &prefix, block, Some(&expr.attrs), None, shape)
+                rewrite_single_line_block(context, &prefix, block, Some(value_attrs), None, shape)
             {
                 rw
             } else {
@@ -415,7 +510,7 @@ pub(crate) fn format_expr(
                     "{prefix}{}",
                     rewrite_block(
                         block,
-                        Some(&expr.attrs),
+                        Some(value_attrs),
                         None,
                         context,
                         Shape::legacy(budget, shape.indent)
@@ -433,7 +528,7 @@ pub(crate) fn format_expr(
                 context,
                 format!("{kind} {mover}").as_str(),
                 block,
-                Some(&expr.attrs),
+                Some(value_attrs),
                 None,
                 shape,
             ) {
@@ -445,7 +540,7 @@ pub(crate) fn format_expr(
                     "{kind} {mover}{}",
                     rewrite_block(
                         block,
-                        Some(&expr.attrs),
+                        Some(value_attrs),
                         None,
                         context,
                         Shape::legacy(budget, shape.indent)
@@ -472,7 +567,7 @@ pub(crate) fn format_expr(
     expr_rw
         .map(|expr_str| recover_comment_removed(expr_str, expr.span, context))
         .and_then(|expr_str| {
-            let attrs = outer_attributes(&expr.attrs);
+            let attrs = outer_attributes(value_attrs);
             let attrs_str = attrs.rewrite_result(context, shape)?;
             let span = mk_sp(
                 attrs.last().map_or(expr.span.lo(), |attr| attr.span.hi()),
@@ -1717,7 +1812,10 @@ fn nested_parentheses_keep_each_line_comment() {
     let config = crate::Config::default();
     let src = format!("{}x{}", "(// keep\n".repeat(16), ")".repeat(16));
     let format = |code: &str| {
-        crate::format_code_block(code, &config, false).expect("nested comments fit").snippet
+        let Some(block) = crate::format_code_block(code, &config, false) else {
+            panic!("nested comments did not fit");
+        };
+        block.snippet
     };
     let out = format(&src);
     assert_eq!(out.matches("// keep").count(), 16);

@@ -296,7 +296,7 @@ fn display_eq(value: &impl core::fmt::Display, expected: &str) -> bool {
 }
 
 /// Streaming SHA-256 hasher for [`files_digest`]: feeds each `(path, bytes)` entry in sorted
-/// byte order of `path` as `path || 0u8 || (bytes.len() as u64).to_le_bytes() || bytes` without
+/// byte order of `path` as `path || 0u8 || le64(bytes.len()) || bytes` without
 /// concatenating file contents into a buffer.
 pub struct FilesHasher {
     hasher: blaze_sha256::Sha256,
@@ -1113,7 +1113,14 @@ mod header_tests {
     #[cfg(unix)]
     use std::{ffi::OsStr, os::unix::ffi::OsStrExt as _};
 
-    use super::*;
+    use crate::TestValue as _;
+    use super::{
+        CrateId, ErrorKind, FilesHasher, MODULE_HEADER, ModuleError, NATIVE_MODULE_FILE, Path,
+        Source, files_digest, find_module, identity, module_key, package_files,
+        package_files_digest_in, read_module, sha256_hex, stream_file_into_hasher,
+    };
+    #[cfg(feature = "runtime")]
+    use super::{Alloc, ClosureError, Lock, deps_with_unit_features};
 
     #[test]
     fn proc_macro_module_identity_uses_native_form_1_and_misses_stale_wasm_store_entries() {
@@ -1157,14 +1164,14 @@ mod header_tests {
         let store = env::temp_dir().join(format!("blaze-pm-module-native1-test-{}", process::id()));
         let _ = fs::remove_dir_all(&store);
         let write_entry = |dir: &Path, id_text: &str, digest_file: &str, digest: &str, macros: &str| {
-            fs::create_dir_all(dir).expect("create module dir");
+            fs::create_dir_all(dir).required("create module dir");
             for (name, body) in [
                 ("identity", id_text),
                 (digest_file, digest),
                 ("macros", macros),
                 ("decls", "__rustc_proc_macro_decls_blaze__\n"),
             ] {
-                fs::write(dir.join(name), body).expect(name);
+                fs::write(dir.join(name), body).required(name);
             }
         };
         for (i, (stale_key, stale_identity)) in stale_entries.iter().enumerate() {
@@ -1179,10 +1186,10 @@ mod header_tests {
         let native_dir = store.join("proc-macro/modules").join(&native_key);
         write_entry(&native_dir, &native_identity, "module-sha256", "cafebabe\n", "0 derive Demo\n");
 
-        let (found_key, digest) = find_module(&store, &id).expect("find native v1 module");
+        let (found_key, digest) = find_module(&store, &id).required("find native v1 module");
         assert_eq!(found_key, native_key);
         assert_eq!(digest, "cafebabe");
-        let rec = read_module(&store, &id).expect("read native v1 module");
+        let rec = read_module(&store, &id).required("read native v1 module");
         assert_eq!(rec.key, native_key);
         assert_eq!(rec.wasm_sha256, "cafebabe");
         assert_eq!(rec.module_path(), native_dir.join(NATIVE_MODULE_FILE));
@@ -1218,14 +1225,14 @@ mod header_tests {
         let store = env::temp_dir().join(format!("blaze-pm-module-compiler-id-test-{}", process::id()));
         let _ = fs::remove_dir_all(&store);
         let old_dir = store.join("proc-macro/modules").join(&old_key);
-        fs::create_dir_all(&old_dir).expect("create old module dir");
+        fs::create_dir_all(&old_dir).required("create old module dir");
         for (name, body) in [
             ("identity", old_identity.as_str()),
             ("module-sha256", "deadbeef\n"),
             ("macros", "0 bang all_tuples\n"),
             ("decls", "__rustc_proc_macro_decls_blaze__\n"),
         ] {
-            fs::write(old_dir.join(name), body).expect(name);
+            fs::write(old_dir.join(name), body).required(name);
         }
 
         assert!(find_module(&store, &base).is_ok(), "old compiler hits its own cached module");
@@ -1249,7 +1256,7 @@ mod header_tests {
         let lock_text = "version = 4\n\n\
             [[package]]\nname = \"demo_pm\"\nversion = \"0.1.0\"\ndependencies = [\"dep_helper\"]\n\n\
             [[package]]\nname = \"dep_helper\"\nversion = \"0.1.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"1111111111111111111111111111111111111111111111111111111111111111\"\n";
-        let lock = Lock::read(lock_text.as_bytes(), alloc).expect("lock");
+        let lock = Lock::read(lock_text.as_bytes(), alloc).required("lock");
 
         let graph = {
             let mut pm_deps = graph_column(alloc);
@@ -1262,7 +1269,7 @@ mod header_tests {
                 kind: UnitKind::ProcMacro,
                 for_host: true,
                 feature_side: blaze_unit_graph::HostFeatureSide::Host,
-                edition: edition::PackageEdition::of_manifest("2021").expect("2021"),
+                edition: edition::PackageEdition::of_manifest("2021").required("2021"),
                 crate_name: Text::from_str_in("demo_pm", alloc),
                 root: Text::from_str_in("src/lib.rs", alloc),
                 features: graph_column(alloc),
@@ -1278,7 +1285,7 @@ mod header_tests {
                 kind: UnitKind::Lib,
                 for_host: true,
                 feature_side: blaze_unit_graph::HostFeatureSide::Host,
-                edition: edition::PackageEdition::of_manifest("2021").expect("2021"),
+                edition: edition::PackageEdition::of_manifest("2021").required("2021"),
                 crate_name: Text::from_str_in("dep_helper", alloc),
                 root: Text::from_str_in("src/lib.rs", alloc),
                 features: graph_column(alloc),
@@ -1299,12 +1306,12 @@ mod header_tests {
         use blaze_manifest::lock::LockId;
         let alloc = blaze_own::testing::heap().alloc();
         let (lock, mut graph) = demo_graph(alloc);
-        let d_off = deps_with_unit_features("same-lock-closure", &lock, &graph, LockId(0), &[] as &[&str], |_| None::<&str>, alloc).expect("d_off");
+        let d_off = deps_with_unit_features("same-lock-closure", &lock, &graph, LockId(0), &[] as &[&str], |_| None::<&str>, alloc).required("d_off");
         graph.units[1].features.push(blaze_unit_graph::Text::from_str_in("extra_feat", alloc));
-        let d_on = deps_with_unit_features("same-lock-closure", &lock, &graph, LockId(0), &[] as &[&str], |_| None::<&str>, alloc).expect("d_on");
+        let d_on = deps_with_unit_features("same-lock-closure", &lock, &graph, LockId(0), &[] as &[&str], |_| None::<&str>, alloc).required("d_on");
         assert_ne!(d_on.as_str(), d_off.as_str(), "proc-macro deps digest must change when a dep feature toggles");
         graph.units[1].cfg.push(blaze_unit_graph::CfgAtom::flag("debug_assertions", alloc));
-        let changed = deps_with_unit_features("same-lock-closure", &lock, &graph, LockId(0), &[] as &[&str], |_| None::<&str>, alloc).expect("cfg");
+        let changed = deps_with_unit_features("same-lock-closure", &lock, &graph, LockId(0), &[] as &[&str], |_| None::<&str>, alloc).required("cfg");
         assert_ne!(changed.as_str(), d_on.as_str());
         graph.units[0].deps[0].unit = blaze_unit_graph::UnitId(u32::MAX);
         assert!(deps_with_unit_features("same-lock-closure", &lock, &graph, LockId(0), &[] as &[&str], |_| None::<&str>, alloc).is_err());
@@ -1320,7 +1327,7 @@ mod header_tests {
         let keys = |graph: &UnitGraph<'_>| {
             let deps = deps_with_unit_features(
                 "same-lock-closure", &lock, graph, LockId(0), &[] as &[&str], |_| None::<&str>, alloc,
-            ).expect("demo host closure");
+            ).required("demo host closure");
             let key = module_key(&CrateId {
                 name: "demo_pm",
                 version: "0.1.0",
@@ -1338,7 +1345,7 @@ mod header_tests {
             let (deps, key) = keys(&graph);
             for index in [0, 1] {
                 let old = graph.units[index].edition;
-                graph.units[index].edition = edition::PackageEdition::of_manifest("2024").expect("2024");
+                graph.units[index].edition = edition::PackageEdition::of_manifest("2024").required("2024");
                 let (changed_deps, changed_key) = keys(&graph);
                 assert_ne!(deps.as_str(), changed_deps.as_str(), "unit {index}, superset {superset}");
                 assert_ne!(key, changed_key, "unit {index}, superset {superset}");
@@ -1361,7 +1368,7 @@ mod header_tests {
             [[package]]\nname = \"demo_pm\"\nversion = \"0.1.0\"\ndependencies = [\n \"dup 0.1.0 (registry+https://github.com/rust-lang/crates.io-index)\",\n \"dup 0.1.0 (git+https://example.com/dup.git#aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa)\",\n]\n\n\
             [[package]]\nname = \"dup\"\nversion = \"0.1.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"1111111111111111111111111111111111111111111111111111111111111111\"\n\n\
             [[package]]\nname = \"dup\"\nversion = \"0.1.0\"\nsource = \"git+https://example.com/dup.git#aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n";
-        let lock = Lock::read(lock_text.as_bytes(), alloc).expect("lock");
+        let lock = Lock::read(lock_text.as_bytes(), alloc).required("lock");
 
         let mk_unit_graph = |feats_reg: &[&str], feats_git: &[&str]| {
             let mut pm_deps = graph_column(alloc);
@@ -1382,7 +1389,7 @@ mod header_tests {
                 kind: UnitKind::ProcMacro,
                 for_host: true,
                 feature_side: blaze_unit_graph::HostFeatureSide::Host,
-                edition: edition::PackageEdition::of_manifest("2021").expect("2021"),
+                edition: edition::PackageEdition::of_manifest("2021").required("2021"),
                 crate_name: Text::from_str_in("demo_pm", alloc),
                 root: Text::from_str_in("src/lib.rs", alloc),
                 features: graph_column(alloc),
@@ -1398,7 +1405,7 @@ mod header_tests {
                 kind: UnitKind::Lib,
                 for_host: true,
                 feature_side: blaze_unit_graph::HostFeatureSide::Host,
-                edition: edition::PackageEdition::of_manifest("2021").expect("2021"),
+                edition: edition::PackageEdition::of_manifest("2021").required("2021"),
                 crate_name: Text::from_str_in("dup", alloc),
                 root: Text::from_str_in("src/lib.rs", alloc),
                 features: mk_feats(feats_reg),
@@ -1414,7 +1421,7 @@ mod header_tests {
                 kind: UnitKind::Lib,
                 for_host: true,
                 feature_side: blaze_unit_graph::HostFeatureSide::Host,
-                edition: edition::PackageEdition::of_manifest("2021").expect("2021"),
+                edition: edition::PackageEdition::of_manifest("2021").required("2021"),
                 crate_name: Text::from_str_in("dup", alloc),
                 root: Text::from_str_in("src/lib.rs", alloc),
                 features: mk_feats(feats_git),
@@ -1428,8 +1435,8 @@ mod header_tests {
 
         let ug_ab = mk_unit_graph(&["feat_a"], &["feat_b"]);
         let ug_ba = mk_unit_graph(&["feat_b"], &["feat_a"]);
-        let d_ab = deps_with_unit_features("same-lock-closure", &lock, &ug_ab, LockId(0), &[] as &[&str], |_| None::<&str>, alloc).expect("d_ab");
-        let d_ba = deps_with_unit_features("same-lock-closure", &lock, &ug_ba, LockId(0), &[] as &[&str], |_| None::<&str>, alloc).expect("d_ba");
+        let d_ab = deps_with_unit_features("same-lock-closure", &lock, &ug_ab, LockId(0), &[] as &[&str], |_| None::<&str>, alloc).required("d_ab");
+        let d_ba = deps_with_unit_features("same-lock-closure", &lock, &ug_ba, LockId(0), &[] as &[&str], |_| None::<&str>, alloc).required("d_ba");
         assert_ne!(
             d_ab.as_str(),
             d_ba.as_str(),
@@ -1452,7 +1459,7 @@ mod header_tests {
             [[package]]\nname = \"demo_pm\"\nversion = \"0.1.0\"\ndependencies = [\"dep_lib\"]\n\n\
             [[package]]\nname = \"dep_lib\"\nversion = \"0.1.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"1111111111111111111111111111111111111111111111111111111111111111\"\ndependencies = [\"bs_helper\"]\n\n\
             [[package]]\nname = \"bs_helper\"\nversion = \"0.1.0\"\n";
-        let lock = Lock::read(lock_text.as_bytes(), alloc).expect("lock");
+        let lock = Lock::read(lock_text.as_bytes(), alloc).required("lock");
 
         let mk_unit = |pkg: u32, name: &str, kind: UnitKind<'static>, feats: &[&str], deps: &[(&str, u32)], bs: Option<u32>| {
             let mut d = graph_column(alloc);
@@ -1471,7 +1478,7 @@ mod header_tests {
                 kind,
                 for_host: true,
                 feature_side: blaze_unit_graph::HostFeatureSide::Host,
-                edition: edition::PackageEdition::of_manifest("2021").expect("2021"),
+                edition: edition::PackageEdition::of_manifest("2021").required("2021"),
                 crate_name: Text::from_str_in(name, alloc),
                 root: Text::from_str_in(root, alloc),
                 features: f,
@@ -1505,19 +1512,19 @@ mod header_tests {
 
         // 2. Reachable dep's `build_script` path build-dep MUST enter and invalidate the key.
         let d_v1 = deps_with_unit_features("base", &lock, &ug, LockId(0), &["feat_a"], |id| (id == LockId(2)).then_some("helper-v1"), alloc)
-            .expect("d_v1");
+            .required("d_v1");
         let d_v2 = deps_with_unit_features("base", &lock, &ug, LockId(0), &["feat_a"], |id| (id == LockId(2)).then_some("helper-v2"), alloc)
-            .expect("d_v2");
+            .required("d_v2");
         assert_ne!(
             d_v1.as_str(),
             d_v2.as_str(),
             "editing a dependency build-script's path helper must move the proc-macro key"
         );
         let original = ug.units[2].edition;
-        ug.units[2].edition = edition::PackageEdition::of_manifest("2024").expect("2024");
+        ug.units[2].edition = edition::PackageEdition::of_manifest("2024").required("2024");
         let script_changed = deps_with_unit_features(
             "base", &lock, &ug, LockId(0), &["feat_a"], |id| (id == LockId(2)).then_some("helper-v1"), alloc,
-        ).expect("changed build-script edition");
+        ).required("changed build-script edition");
         assert_ne!(d_v1.as_str(), script_changed.as_str(), "linked build-script edition must enter the digest");
         ug.units[2].edition = original;
         for owner in [0, 1] {
@@ -1548,7 +1555,7 @@ mod header_tests {
         let ug_sup = UnitGraph { units: ug_sup_units, resolver: Resolver::V2, meta: graph_column(alloc), left_out: graph_column(alloc) };
 
         let d_sup = deps_with_unit_features("base", &lock, &ug_sup, LockId(0), &["feat_a"], |id| (id == LockId(2)).then_some("helper-v1"), alloc)
-            .expect("unique feature superset must succeed");
+            .required("unique feature superset must succeed");
         assert_ne!(
             d_sup.as_str(),
             d_v1.as_str(),
@@ -1580,7 +1587,7 @@ mod header_tests {
         let dir = env::temp_dir().join(format!("blaze-module-streaming-digest-test-{}", process::id()));
         let _ = fs::remove_dir_all(&dir);
         for sub in ["src/nested", "target/ignored"] {
-            fs::create_dir_all(dir.join(sub)).expect("mkdir");
+            fs::create_dir_all(dir.join(sub)).required("mkdir");
         }
         for (rel, body) in [
             ("Cargo.toml", &b"[package]\nname = \"demo\"\n"[..]),
@@ -1588,7 +1595,7 @@ mod header_tests {
             ("src/nested/mod.rs", &b"pub const X: &[u8] = b\"\x00\xff\";\n"[..]),
             ("target/ignored/out.bin", &b"must be excluded"[..]),
         ] {
-            fs::write(dir.join(rel), body).expect("write");
+            fs::write(dir.join(rel), body).required("write");
         }
 
         // Reference oracle using explicit `path || 0u8 || len_le64 || bytes` concatenation.
@@ -1603,7 +1610,7 @@ mod header_tests {
             for (path, bytes) in &expected_entries {
                 wire.extend_from_slice(path.as_bytes());
                 wire.push(0);
-                wire.extend_from_slice(&u64::try_from(bytes.len()).expect("fixture byte count").to_le_bytes());
+                wire.extend_from_slice(&u64::try_from(bytes.len()).required("fixture byte count").to_le_bytes());
                 wire.extend_from_slice(bytes);
             }
             wire
@@ -1619,7 +1626,7 @@ mod header_tests {
         assert_eq!(files_digest(&mut unsorted), oracle);
 
         // `package_files` + `files_digest` must match oracle.
-        let mut collected = with alloc = alloc { package_files(&dir).expect("package_files") };
+        let mut collected = with alloc = alloc { package_files(&dir).required("package_files") };
         assert_eq!(files_digest(collected.as_mut_slice()), oracle);
 
         // `FilesHasher::finish_hex_in` and `package_files_digest_in` must match oracle as well.
@@ -1628,7 +1635,7 @@ mod header_tests {
             hasher.update_file(path, bytes);
         }
         assert_eq!(hasher.finish_hex_in(alloc).as_str(), oracle);
-        assert_eq!(package_files_digest_in(&dir, alloc).expect("package_files_digest_in").as_str(), oracle);
+        assert_eq!(package_files_digest_in(&dir, alloc).required("package_files_digest_in").as_str(), oracle);
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1639,11 +1646,11 @@ mod header_tests {
         let alloc = blaze_own::testing::heap().alloc();
         let dir = env::temp_dir().join(format!("blaze-module-non-utf8-order-test-{}", process::id()));
         let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("mkdir");
+        fs::create_dir_all(&dir).required("mkdir");
         // Both filenames collapse to `bad_\u{FFFD}.rs` under `to_string_lossy()`, so raw byte
         // ordering (`0xfe < 0xff`) must distinguish and order them deterministically.
         for (raw, body) in [(&b"bad_\xff.rs"[..], &b"ff-bytes"[..]), (&b"bad_\xfe.rs"[..], &b"fe-bytes"[..])] {
-            fs::write(dir.join(OsStr::from_bytes(raw)), body).expect("write non-utf8");
+            fs::write(dir.join(OsStr::from_bytes(raw)), body).required("write non-utf8");
         }
 
         let wire = with alloc = alloc {
@@ -1651,14 +1658,14 @@ mod header_tests {
             for (rel, bytes) in [(&b"bad_\xfe.rs"[..], &b"fe-bytes"[..]), (&b"bad_\xff.rs"[..], &b"ff-bytes"[..])] {
                 wire.extend_from_slice(rel);
                 wire.push(0);
-                wire.extend_from_slice(&u64::try_from(bytes.len()).expect("fixture byte count").to_le_bytes());
+                wire.extend_from_slice(&u64::try_from(bytes.len()).required("fixture byte count").to_le_bytes());
                 wire.extend_from_slice(bytes);
             }
             wire
         };
         let oracle = sha256_hex(wire.as_slice());
         assert_eq!(
-            package_files_digest_in(&dir, alloc).expect("digest").as_str(),
+            package_files_digest_in(&dir, alloc).required("digest").as_str(),
             oracle,
             "package_files_digest_in must sort and hash colliding non-UTF-8 names by raw relative bytes"
         );
@@ -1675,7 +1682,7 @@ mod header_tests {
             payload.extend_from_iter((0..200_000usize).map(|i| i.wrapping_mul(31).to_le_bytes()[0]));
             payload
         };
-        let payload_len = u64::try_from(payload.len()).expect("fixture byte count");
+        let payload_len = u64::try_from(payload.len()).required("fixture byte count");
         let mut expected = FilesHasher::new();
         expected.update_file_bytes(b"assets/large.bin", payload.as_slice());
 
@@ -1683,7 +1690,7 @@ mod header_tests {
         let mut small_chunk = [0u8; 4096];
         let mut cursor = payload.as_slice();
         stream_file_into_hasher(&mut streamed, b"assets/large.bin", &mut cursor, payload_len, &mut small_chunk)
-            .expect("chunked streaming must succeed when observed length matches expected_len");
+            .required("chunked streaming must succeed when observed length matches expected_len");
         assert_eq!(streamed.finish(), expected.finish(), "chunked streaming digest must match update_file_bytes bit-for-bit");
 
         // Negative control 1: file grew beyond declared metadata length.

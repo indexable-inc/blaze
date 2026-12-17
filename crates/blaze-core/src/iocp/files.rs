@@ -145,13 +145,14 @@ fn remove_incomplete(path: &Path, error: io::Error) -> io::Error {
 }
 
 #[test]
-fn a_failed_exclusive_create_leaves_the_existing_temporary_alone() {
+fn a_failed_exclusive_create_leaves_the_existing_temporary_alone() -> io::Result<()> {
     let root = crate::temp::TempDir::for_test("blaze-iocp-collision-");
     let temporary = root.join("taken");
-    std::fs::write(&temporary, b"other writer").unwrap();
+    std::fs::write(&temporary, b"other writer")?;
     let error = with_temporary(&temporary, |_| panic!("opened an existing file")).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
-    assert_eq!(std::fs::read(&temporary).unwrap().as_slice(), b"other writer");
+    assert_eq!(std::fs::read(&temporary)?.as_slice(), b"other writer");
+    Ok(())
 }
 
 /// `bytes` as the whole of `path`: a temporary file next to it, written and flushed, moved

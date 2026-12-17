@@ -175,7 +175,7 @@ fn diagnostic_budget_counts_only_the_exact_pass_twice() {
         let mut budget = Budget { steps: STEP_BOUND - 5 - left };
         let track = Tracker::new(budget.steps);
         for _ in 0..5 {
-            budget.step().unwrap();
+            crate::ok(budget.step());
         }
         let charged = track.charge_replay(&mut budget);
         if left < 5 {

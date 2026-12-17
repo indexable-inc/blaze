@@ -1630,7 +1630,9 @@ impl core::fmt::Display for Alignment {
 mod tests {
     #![forbid(unsafe_code)]
 
-    use super::*;
+    use core::fmt;
+
+    use super::{Alignment, ByteLen, ByteOffset, ByteSpan, Count, Newtype, Port, TextLen, TextOffset};
 
     struct Label;
     type NonEmptyLabel = Newtype<&'static str, Label>;

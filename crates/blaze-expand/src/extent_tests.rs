@@ -20,7 +20,7 @@ fn alloc() -> Alloc<'static> {
 }
 
 fn tokens(text: &str) -> TokenStream<'static> {
-    lex(text, Edition::E2021, alloc()).expect("the test's text lexes")
+    crate::ok(lex(text, Edition::E2021, alloc()))
 }
 
 /// The tokens `range` of `stream`, one space between two: punctuation and delimiters by their
@@ -54,13 +54,13 @@ fn text(stream: &TokenStream<'_>, range: Range<usize>) -> String {
 #[test]
 fn a_field_default_with_a_comma_is_one_field() {
     let item = tokens("struct S { f: u8 = g::<A, B>(), h: u8 }");
-    let adt = adt::read(&item, alloc()).expect("the struct reads");
+    let adt = crate::ok(adt::read(&item, alloc()));
     assert_eq!(adt.fields().len(), 2);
     assert!(adt.fields()[0].defaulted && !adt.fields()[1].defaulted);
     assert_eq!(text(&item, adt.fields()[0].ty.clone()), "u8");
     assert_eq!(text(&item, adt.fields()[1].ty.clone()), "u8");
     let closure = tokens("struct S { f: fn(u8, u8) -> u8 = |a, b| a, h: HashMap<u8, u16> }");
-    let adt = adt::read(&closure, alloc()).expect("the struct reads");
+    let adt = crate::ok(adt::read(&closure, alloc()));
     assert_eq!(adt.fields().len(), 2);
     assert_eq!(text(&closure, adt.fields()[1].ty.clone()), "HashMap < u8 , u16 >");
     // The negative twin: a field with no type is refused naming the field.
@@ -78,7 +78,7 @@ fn a_field_default_with_a_comma_is_one_field() {
 #[test]
 fn generic_params_are_the_parsers() {
     let item = tokens("struct S<'a: 'b, T: Clone + Tr<A, B> = HashMap<K, V>, const N: usize = 3, U> { t: T }");
-    let adt = adt::read(&item, alloc()).expect("the struct reads");
+    let adt = crate::ok(adt::read(&item, alloc()));
     assert_eq!(adt.params().len(), 4);
     assert_eq!(adt.params()[0].kind, ParamKind::Lifetime);
     assert_eq!(text(&item, adt.params()[0].decl.clone()), "' a : ' b");
@@ -101,7 +101,7 @@ fn generic_params_are_the_parsers() {
 #[test]
 fn a_discriminant_with_a_comma_is_one_variant() {
     let item = tokens("enum E { A = f::<u8, u16>(), B(u8, HashMap<u8, u16>), #[default] C { c: u8 } }");
-    let adt = adt::read(&item, alloc()).expect("the enum reads");
+    let adt = crate::ok(adt::read(&item, alloc()));
     assert_eq!(adt.variants().len(), 3);
     assert_eq!(adt.variants()[1].kind, FieldsKind::Tuple);
     assert_eq!(adt.variants()[1].fields.len(), 2);
@@ -120,7 +120,7 @@ fn a_discriminant_with_a_comma_is_one_variant() {
 #[test]
 fn a_tuple_field_visibility_is_the_parsers() {
     let item = tokens("struct S(pub (crate::A), pub(crate) u8);");
-    let adt = adt::read(&item, alloc()).expect("the struct reads");
+    let adt = crate::ok(adt::read(&item, alloc()));
     assert_eq!(adt.fields().len(), 2);
     assert_eq!(text(&item, adt.fields()[0].ty.clone()), "( crate : : A )");
     assert_eq!(text(&item, adt.fields()[1].ty.clone()), "u8");
@@ -133,7 +133,7 @@ fn a_tuple_field_visibility_is_the_parsers() {
 #[test]
 fn associated_path_types_are_rustcs() {
     let item = tokens("struct S<T, const N: usize> { a: T::A::B, b: Vec<T::C<T::D>>, c: <T as Tr>::E, d: ::T::F, e: N::G }");
-    let adt = adt::read(&item, alloc()).expect("the struct reads");
+    let adt = crate::ok(adt::read(&item, alloc()));
     let assoc: Vec<_> = adt.assoc().iter().map(|r| text(&item, r.clone())).collect();
     assert_eq!(assoc, ["T : : A : : B", "T : : C < T : : D >", "T : : D"]);
 }
@@ -144,7 +144,7 @@ fn associated_path_types_are_rustcs() {
 fn an_expression_list_is_the_parsers() {
     let stream = tokens("f::<A, B>(), |a, b| a, x < y,");
     let words = Words::new(&stream, alloc());
-    let list = with alloc = alloc() { words.list(Prefix::Expr, 0..stream.len()).expect("the list reads") };
+    let list = with alloc = alloc() { crate::ok(words.list(Prefix::Expr, 0..stream.len())) };
     let pieces = list.0.iter().map(|r| text(&stream, r.clone()));
     assert!(pieces.eq(["f : : < A , B > ( )", "| a , b | a", "x < y"]));
     let unseparated = tokens("a b");
@@ -230,8 +230,8 @@ fn args_of(stream: &TokenStream<'static>, name: &str) -> TokenStream<'static> {
                 && matches!(list[at + 1].kind, TokenKind::Punct { char: '!', .. })
         })
         .unwrap_or_else(|| panic!("no call of `{name}!` in {}", text(stream, 0..stream.len())));
-    let close = stream.close_of(at + 2).expect("the call's arguments close");
-    let mut args = stream.copy_in(at + 3..close, alloc()).expect("the arguments copy");
+    let close = crate::some(stream.close_of(at + 2));
+    let mut args = crate::ok(stream.copy_in(at + 3..close, alloc()));
     let mut key = [0u8; 32];
     for (byte, from) in key.iter_mut().zip(name.bytes().cycle()) {
         *byte = from;
@@ -294,19 +294,17 @@ fn a_struct_written_from_fragments_is_one_item() {
     let invisible = item.tokens().iter().filter(|t| t.kind == TokenKind::Open(Delim::Invisible)).count();
     assert!(invisible >= 4, "the item is written from fragments: {}", text(&item, 0..item.len()));
     let mut unix = |name: &str, _: Option<&str>| Ok::<bool, ()>(name == "unix");
-    let derives = crate::ItemAttrs::new(item)
-        .derives(&mut unix)
-        .expect("the item's attributes apply")
-        .expect("the item is configured in");
+    let derives = crate::some(crate::ok(crate::ItemAttrs::new(item)
+        .derives(&mut unix)));
     assert_eq!(derives.uses.len(), 3, "Clone, Copy and Debug");
     assert_eq!(derives.facts(&derives.uses[0]).copy, crate::AlsoCopy::Yes);
     let input = text(&derives.input, 0..derives.input.len());
     assert!(input.contains("repr ( align ( 8 ) )"), "the `cfg_attr` applied: {input}");
     assert!(!input.contains("cfg") && !input.contains("st_gone"), "the `cfg`s applied: {input}");
-    let adt = adt::read(&derives.input, alloc()).expect("the struct reads");
+    let adt = crate::ok(adt::read(&derives.input, alloc()));
     let tys: Vec<_> = adt.fields().iter().map(|f| text(&derives.input, f.ty.clone())).collect();
     assert_eq!(tys, ["~ dev_t ~", "~ crate : : uid_t ~", "~ [ i64 ; 2 ] ~"]);
-    let names: Vec<_> = adt.fields().iter().map(|f| derives.input.text_at(f.name.expect("a named field"))).collect();
+    let names: Vec<_> = adt.fields().iter().map(|f| derives.input.text_at(crate::some(f.name))).collect();
     assert_eq!(names, ["st_dev", "st_uid", "st_qspare"]);
 }
 
@@ -402,10 +400,8 @@ fn child_nodes(stream: &TokenStream<'_>, kind: SyntaxKind) -> Vec<String> {
 fn derive_input(rules: &str, args: &str) -> TokenStream<'static> {
     let item = expand_rules(rules, 1, &tokens(args));
     let mut none = |_: &str, _: Option<&str>| Ok::<bool, ()>(false);
-    let derives = crate::ItemAttrs::new(item)
-        .derives(&mut none)
-        .expect("the item's attributes apply")
-        .expect("the item has no `cfg`");
+    let derives = crate::some(crate::ok(crate::ItemAttrs::new(item)
+        .derives(&mut none)));
     derives.input
 }
 
@@ -490,7 +486,7 @@ fn chained_tuple_field_indices_parse_in_extent_and_assert() {
     let list_stream = tokens(r#"literal.3.2.is_some(), "missing""#);
     let words = Words::new(&list_stream, alloc());
     let list = with alloc = alloc() {
-        words.list(Prefix::Expr, 0..list_stream.len()).expect("list accepts chained tuple index")
+        crate::ok(words.list(Prefix::Expr, 0..list_stream.len()))
     };
     let pieces = list.0.iter().map(|r| text(&list_stream, r.clone()));
     assert!(pieces.eq(["literal . 3.2 . is_some ( )", "missing"]));

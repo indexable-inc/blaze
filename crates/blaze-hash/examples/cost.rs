@@ -95,7 +95,7 @@ fn digest_of(at: u64) -> Digest {
 fn id_of(at: u64) -> Id {
     let mut cell = [0u8; 16];
     cell[..8].copy_from_slice(&(at % 64).to_le_bytes());
-    let kind = u8::try_from(at % 3).expect("a remainder of three fits a byte");
+    let kind = (at % 3).to_le_bytes()[0];
     Id { kind, subject: digest_of(at / 64), cell }
 }
 
@@ -122,6 +122,9 @@ fn shuffled<'a, T: Copy>(items: &[T], alloc: Alloc<'a>) -> Vec<T, Alloc<'a>> {
 fn ns_each<T>(keys: &[T], mut look: impl FnMut(&T) -> bool) -> f64 {
     assert!(!keys.is_empty(), "a lookup pass needs keys");
     let passes = ((1usize << 22) / keys.len()).max(1);
+    let Ok(calls) = u32::try_from(passes * keys.len()) else {
+        panic!("lookup count exceeds u32");
+    };
     let mut best = f64::MAX;
     for _ in 0..5 {
         let start = Instant::now();
@@ -132,8 +135,7 @@ fn ns_each<T>(keys: &[T], mut look: impl FnMut(&T) -> bool) -> f64 {
             }
         }
         black_box(found);
-        let calls = (passes * keys.len()) as f64;
-        best = best.min(start.elapsed().as_nanos() as f64 / calls);
+        best = best.min(start.elapsed().as_secs_f64() * 1e9 / f64::from(calls));
     }
     best
 }
@@ -142,11 +144,10 @@ fn main() {
     let heap = Heap::process();
     let alloc = heap.alloc();
     println!("entries | key | table on | ns a hit | ns a hash");
-    for n in [1_000u64, 100_000, 1_000_000] {
-        let len = usize::try_from(n).expect("a size fits a usize");
+    for len in [1_000usize, 100_000, 1_000_000] {
         let mut digests = Vec::with_capacity_in(len, alloc);
         let mut ids = Vec::with_capacity_in(len, alloc);
-        for at in 0..n {
+        for at in (0u64..).take(len) {
             digests.push(digest_of(at));
             ids.push(id_of(at));
         }
@@ -194,7 +195,7 @@ fn main() {
             ),
         ];
         for (key, table, hit, hash) in rows {
-            println!("{n:>9} | {key:<6} | {table:<28} | {hit:>7.2} | {hash:>6.2}");
+            println!("{len:>9} | {key:<6} | {table:<28} | {hit:>7.2} | {hash:>6.2}");
         }
     }
 }

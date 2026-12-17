@@ -485,8 +485,8 @@ mod tests {
         check(SimConfig::cases(500), |tape| {
             let mut table: Table<u32, u32, Alloc<'static>> = Table::new_in(blaze_own::testing::heap().alloc());
             let mut model = BTreeMap::new();
-            for step in 0..u32::try_from(tape.index(400, "steps")).expect("under 400 steps") {
-                let key = u32::try_from(tape.index(64, "key")).expect("under 64 keys");
+            for step in 0..crate::ok(u32::try_from(tape.index(400, "steps"))) {
+                let key = crate::ok(u32::try_from(tape.index(64, "key")));
                 match tape.one_in(3, "remove") {
                     true => {
                         if table.remove(&key) != model.remove(&key) {

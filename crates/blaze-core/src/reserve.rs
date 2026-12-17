@@ -274,23 +274,24 @@ impl Reserve {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Done, Effect, FileName, Next, Plant, Reserve, Share, Tag, Why};
     use crate::{
         Completion, run_until_idle,
         sim::{Faults, Sim},
     };
 
     fn name(it: &str) -> FileName {
-        FileName::new(it).expect("a test's name")
+        crate::some(FileName::new(it))
     }
 
     /// One effect run to its completion in `driver`.
     fn ask(driver: &mut impl crate::Driver, effect: Effect) -> Done {
         let mut effects = vec![effect];
         let mut got = None;
-        run_until_idle(driver, &mut effects, |Completion { done, .. }, _| got = Some(done))
-            .expect("the effect ends");
-        got.expect("one completion")
+        crate::ok(run_until_idle(driver, &mut effects, |Completion { done, .. }, _| {
+            got = Some(done);
+        }));
+        crate::some(got)
     }
 
     /// The whole protocol on this machine's driver: the record is under its key, the
@@ -299,16 +300,17 @@ mod tests {
     #[test]
     fn a_record_written_in_place_is_stored_on_the_native_driver() {
         let root = crate::temp::TempDir::for_test("blaze-core-reserve-");
-        std::fs::create_dir_all(root.path().join("records")).expect("records/");
-        let mut driver = crate::native(root.path(), 2).expect("the native driver");
-        let record: Vec<u8> = (0..300_000u32).map(|i| u8::try_from(i % 251).unwrap()).collect();
+        crate::ok(std::fs::create_dir_all(root.path().join("records")));
+        let mut driver = crate::ok(crate::native(root.path(), 2));
+        let record: Vec<u8> = (0..300_000u32).map(|i| crate::ok(u8::try_from(i % 251))).collect();
         let (mut reserve, first) = Reserve::new(name("records/k9"), 1 << 20, Tag(3));
         let mut next = ask(&mut driver, first);
         loop {
             next = match reserve.answer(next) {
                 Ok(Next::Write(mut mapping)) => {
                     mapping.bytes_mut()[..record.len()].copy_from_slice(&record);
-                    let effect = reserve.finish(mapping, u64::try_from(record.len()).unwrap()).expect("finish");
+                    let len = crate::ok(u64::try_from(record.len()));
+                    let effect = crate::ok(reserve.finish(mapping, len));
                     ask(&mut driver, effect)
                 }
                 Ok(Next::Ask(effect)) => ask(&mut driver, effect),
@@ -318,7 +320,7 @@ mod tests {
             };
         }
         assert!(!root.path().join("records/k9.part-3").exists(), "the scratch file is left");
-        let stored = std::fs::read(root.path().join("records/k9")).expect("the record");
+        let stored = crate::ok(std::fs::read(root.path().join("records/k9")));
         assert!(stored == record, "{} bytes stored, {} written", stored.len(), record.len());
     }
 
@@ -339,7 +341,7 @@ mod tests {
         // Rooms around a sector and a page, and up to a few of them.
         let room = 1 + sim.rng().below(40_000);
         let len = sim.rng().below(room + 1);
-        let fill = u8::try_from(sim.rng().below(255)).unwrap() + 1;
+        let fill = crate::ok(u8::try_from(sim.rng().below(255))) + 1;
         let record: Vec<u8> = (0..len).map(|i| fill.wrapping_add(i.to_le_bytes()[0])).collect();
         let crash_after = sim.rng().below(8);
         let (mut reserve, first) = Reserve::new(key.share(), room, Tag(7));
@@ -424,7 +426,7 @@ mod tests {
         let done = ask(&mut sim, first);
         let Ok(Next::Write(mut mapping)) = reserve.answer(done) else { panic!("no mapping") };
         mapping.bytes_mut().fill(9);
-        let remove = reserve.abandon(Some(mapping)).expect("a remove");
+        let remove = crate::some(reserve.abandon(Some(mapping)));
         let done = ask(&mut sim, remove);
         assert!(matches!(reserve.answer(done), Ok(Next::Abandoned)));
         assert!(!sim.exists(&tmp) && !sim.exists(&name("records/k3")));

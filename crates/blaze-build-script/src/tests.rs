@@ -17,6 +17,29 @@ use crate::outputs::{FileError, FileLimits, FileMode, NoteKind, OutFileRef, Outp
 use crate::probe::{self, Table};
 use crate::probe_ask::Ask;
 
+pub(crate) trait Required<T> {
+    #[track_caller]
+    fn required(self, context: &str) -> T;
+}
+
+impl<T, E: core::fmt::Debug> Required<T> for Result<T, E> {
+    fn required(self, context: &str) -> T {
+        match self {
+            Ok(value) => value,
+            Err(error) => panic!("{context}: {error:?}"),
+        }
+    }
+}
+
+impl<T> Required<T> for Option<T> {
+    fn required(self, context: &str) -> T {
+        match self {
+            Some(value) => value,
+            None => panic!("{context}: missing value"),
+        }
+    }
+}
+
 fn instr(line: &str) -> Instr<'_> {
     match parse(line.as_bytes()) {
         Line::Instr(_, instr) => instr,
@@ -116,7 +139,7 @@ fn cfg_escapes_use_the_literal_grammar_and_preserve_spelling() {
     for value in [r#""\q""#, r#""\x80""#, r#""\u{D800}""#, r#""x" "y""#] {
         assert!(matches!(parse(format!("cargo::rustc-cfg=k={value}").as_bytes()), Line::Malformed { why: Malformed::Cfg, .. }));
     }
-    let out = Outputs::read(br#"cargo:rustc-cfg=k="a\"=\x41\u{df}""#, OUT, OutputLimits::DEFAULT, Alloc::global()).expect("valid cfg");
+    let out = Outputs::read(br#"cargo:rustc-cfg=k="a\"=\x41\u{df}""#, OUT, OutputLimits::DEFAULT, Alloc::global()).required("valid cfg");
     assert_eq!(out.cfgs[0].1.as_ref().map(|value| value.as_str()), Some(r#"a\"=\x41\u{df}"#));
     round_trip(&out);
 }
@@ -135,7 +158,7 @@ fn library_shape_is_shared_by_directives_and_flags() {
         assert_eq!(flags(bad).next(), Some(Err(Malformed::Flags)), "{bad}");
     }
     assert_eq!(flags("-L\u{a0} -lz").next(), Some(Err(Malformed::LinkSearch)));
-    let out = Outputs::read(b"cargo:rustc-flags=-lz -lstatic=\ncargo::rustc-link-lib=static=", OUT, OutputLimits::DEFAULT, Alloc::global()).expect("diagnostics");
+    let out = Outputs::read(b"cargo:rustc-flags=-lz -lstatic=\ncargo::rustc-link-lib=static=", OUT, OutputLimits::DEFAULT, Alloc::global()).required("diagnostics");
     assert_eq!(out.link_libs.len(), 1);
     assert_eq!(out.errors.len(), 2);
     round_trip(&out);
@@ -154,7 +177,7 @@ fn directive_limit_counts_expanded_flags_but_ignores_plain_output() {
     let mut bytes = GuardedVec::new_in(alloc);
     Outputs::new_in(OUT, alloc).encode_into(&mut bytes);
     let at = 8 + 4 + OUT.len();
-    let count = u32::try_from(limit + 1).expect("wire count");
+    let count = u32::try_from(limit + 1).required("wire count");
     bytes[at..at + 4].copy_from_slice(&count.to_le_bytes());
     assert_eq!(OutputsRef::open(&bytes).err(), Some(RecordError::Length { at, value: u64::from(count) }));
 }
@@ -319,7 +342,7 @@ fn the_record_round_trips_byte_for_byte() {
 fn records_reject_fields_that_cannot_come_from_directives() {
     let alloc = Alloc::global();
     let mut out = Outputs::read(b"cargo:rustc-cfg=k=\"v\"\ncargo:rustc-link-lib=z\ncargo:rustc-link-search=/o\ncargo:rustc-link-arg-bin=b=-x", OUT, OutputLimits::DEFAULT, alloc)
-        .expect("valid directives");
+        .required("valid directives");
     let refused = |out: &Outputs<'_>| {
         let mut bytes = GuardedVec::new_in(alloc);
         out.encode_into(&mut bytes);
@@ -539,7 +562,7 @@ fn a_native_input_s_variable_is_its_guest_path_and_never_overwrites() {
     let given = given_env(&features, &cfg, &[]);
     let plain = env(&given, alloc);
     let mut given_cef = plain.clone();
-    given_cef.give_native("CEF_PATH", "/native/cef", alloc).expect("unset before");
+    given_cef.give_native("CEF_PATH", "/native/cef", alloc).required("unset before");
     assert_eq!(given_cef.get("CEF_PATH"), Some("/native/cef"));
     assert!(given_cef.vars.windows(2).all(|w| w[0].0.as_str() < w[1].0.as_str()), "still sorted, each once");
     let (mut a, mut b) = (GuardedVec::new_in(alloc), GuardedVec::new_in(alloc));
@@ -576,7 +599,7 @@ fn the_environment_of_a_unit() {
     assert_eq!(get("CARGO_MANIFEST_DIR"), "/package");
     assert_eq!(get("CARGO_MANIFEST_PATH"), "/package/Cargo.toml");
     // D96 (3): a member's sees its dir under its workspace.
-    let member = Given { seen: SeenRoot::member("crates/zstd").expect("a plain dir"), ..given };
+    let member = Given { seen: SeenRoot::member("crates/zstd").required("a plain dir"), ..given };
     assert_eq!(crate::env::env(&member, alloc).get("CARGO_MANIFEST_DIR"), Some("/workspace/crates/zstd"));
     assert_eq!(get("CARGO_MANIFEST_LINKS"), "zstd");
     assert_eq!(get("CARGO_FEATURE_ZDICT_BUILDER"), "1");
@@ -635,7 +658,7 @@ fn script_jobs_are_told_to_the_run_and_never_keyed() {
     let fifo = fifo_owned.as_str();
     let want_flags = std::format!("-j --jobserver-fds=fifo:{fifo} --jobserver-auth=fifo:{fifo}");
     assert_eq!(makeflags(fifo, alloc).as_str(), want_flags.as_str());
-    let shared = |n: u32| Jobs::Shared { workers: core::num::NonZeroU32::new(n).expect("a count"), fifo };
+    let shared = |n: u32| Jobs::Shared { workers: core::num::NonZeroU32::new(n).required("a count"), fifo };
     let native = keyed.for_run(shared(12), alloc);
     assert_eq!(native.get("NUM_JOBS"), Some("12"));
     assert_eq!(native.get("CARGO_MAKEFLAGS"), Some(makeflags(fifo, alloc).as_str()));
@@ -736,7 +759,7 @@ fn a_row_changed_only_in_runs_out_dir_changes_the_key() {
     let features = [blaze_unit_graph::Text::from_str_in("std", alloc)];
     let e = env(&given_env(&features, &[], &[]), alloc);
     let key_of = |text: &str| -> ContentId {
-        let tools = crate::host_tools::host_tools(text, "t", alloc).expect("a whole row");
+        let tools = crate::host_tools::host_tools(text, "t", alloc).required("a whole row");
         let keys = [crate::key::HostToolKey::of(&tools[0], "sh", [8; 32])];
         let inputs = KeyInputs {
             module: [1; 32],

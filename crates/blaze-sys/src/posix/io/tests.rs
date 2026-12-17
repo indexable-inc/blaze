@@ -6,7 +6,29 @@ use core::ffi::{c_int, c_void};
 use core::mem::offset_of;
 use std::vec::Vec;
 
-use super::*;
+use super::{
+    Advice, CLOCK_MONOTONIC, CLOCK_MONOTONIC_RAW, CLOCK_PROCESS_CPUTIME_ID, CLOCK_REALTIME,
+    CLOCK_THREAD_CPUTIME_ID, CWD, ClockId, FIONBIO, GETENTROPY_MAX, IoSlice, IoSliceMut, MapFlags,
+    MsyncFlags, O_ACCMODE, OpenFlags, PollEvents, PollFd, Prot, Timespec, Timeval, Whence,
+    clock_gettime, close, close_on_exec, dup_at_least, fd, fionbio, getentropy, madvise, mincore,
+    mmap_anonymous, mprotect, munmap, nanosleep, openat, pipe, poll, pread, pread_uninit, preadv,
+    pwrite, pwritev, read, set_close_on_exec, set_nonblocking, status_flags, write,
+};
+#[cfg(target_os = "linux")]
+use super::{
+    CLOCK_BOOTTIME, CLOCK_MONOTONIC_COARSE, EventFlags, FallocateFlags, InotifyFlags, InotifyMask,
+    MemfdFlags, Seals, add_seals, dup, dup2, dup3, fallocate, ftruncate, memfd_create, mmap, msync,
+};
+#[cfg(target_os = "macos")]
+use super::{
+    AllocateFlags, CLOCK_MONOTONIC_RAW_APPROX, CLOCK_UPTIME_RAW, CLOCK_UPTIME_RAW_APPROX,
+    F_GETPATH, Filter, Fstore, IoPolicy, IoScope, Kevent, KeventFlags, NoteFlags, PosMode,
+    Radvisory, TimeValue, Tm, event, fcntl_getpath, get_io_policy, kevent, kqueue, localtime,
+    read_advise, set_global_no_cache, set_io_policy, set_read_ahead,
+};
+#[cfg(target_os = "macos")]
+use super::{fd::sys_fd, mem::on_macos::sys_mem};
+use crate::test_support::{ok, some};
 use crate::Fd;
 use crate::posix::{abi_number, same_shape};
 
@@ -249,19 +271,19 @@ fn the_declarations_are_libcs() {
 /// and polled for and read, a copy above 10.
 #[test]
 fn a_pipe_takes_the_fcntl_operations() {
-    let (read_end, write_end) = pipe().expect("a pipe");
+    let (read_end, write_end) = ok(pipe());
     let (r, w) = (read_end.fd(), write_end.fd());
-    assert!(!status_flags(r).unwrap().contains(OpenFlags::NONBLOCK));
-    set_nonblocking(r, true).unwrap();
-    assert!(status_flags(r).unwrap().contains(OpenFlags::NONBLOCK));
+    assert!(!ok(status_flags(r)).contains(OpenFlags::NONBLOCK));
+    ok(set_nonblocking(r, true));
+    assert!(ok(status_flags(r)).contains(OpenFlags::NONBLOCK));
     // SAFETY: an open descriptor; F_GETFL takes nothing.
     assert_ne!(unsafe { libc::fcntl(r.raw(), libc::F_GETFL) } & libc::O_NONBLOCK, 0, "libc sees it too");
     let mut nothing = [0u8; 1];
     assert_eq!(read(r, &mut nothing), Err(crate::Errno::Again));
-    set_nonblocking(r, false).unwrap();
-    assert!(!close_on_exec(w).unwrap());
-    set_close_on_exec(w, true).unwrap();
-    assert!(close_on_exec(w).unwrap());
+    ok(set_nonblocking(r, false));
+    assert!(!ok(close_on_exec(w)));
+    ok(set_close_on_exec(w, true));
+    assert!(ok(close_on_exec(w)));
     assert_eq!(write(w, b"x"), Ok(1));
     let mut fds = [PollFd::new(r, PollEvents::IN)];
     assert_eq!(poll(&mut fds, Some(Timespec { sec: 1, nsec: 0 })), Ok(1));
@@ -269,11 +291,11 @@ fn a_pipe_takes_the_fcntl_operations() {
     let mut byte = [0u8; 1];
     assert_eq!(read(r, &mut byte), Ok(1));
     assert_eq!(&byte, b"x");
-    let copy = dup_at_least(w, 10, true).unwrap();
-    assert!(copy.fd().raw() >= 10 && close_on_exec(copy.fd()).unwrap());
-    fionbio(copy.fd(), true).unwrap();
-    assert!(status_flags(w).unwrap().contains(OpenFlags::NONBLOCK), "one open file, one status");
-    close(copy).unwrap();
+    let copy = ok(dup_at_least(w, 10, true));
+    assert!(copy.fd().raw() >= 10 && ok(close_on_exec(copy.fd())));
+    ok(fionbio(copy.fd(), true));
+    assert!(ok(status_flags(w)).contains(OpenFlags::NONBLOCK), "one open file, one status");
+    ok(close(copy));
     // A number no descriptor has: the check of whether one is open.
     assert_eq!(close_on_exec(Fd::new(1 << 20)), Err(crate::Errno::BadF));
     // An empty poll times out: 0 ready.
@@ -291,37 +313,37 @@ fn a_mapping_maps_and_unmaps() {
         MapFlags::PRIVATE.with(MapFlags::ANONYMOUS).with(MapFlags::NO_RESERVE),
     );
     // SAFETY: a new private anonymous mapping, not fixed.
-    let at = unsafe { mmap_anonymous(None, len, Prot::READ.with(Prot::WRITE), flags) }.unwrap();
+    let at = ok(unsafe { mmap_anonymous(None, len, Prot::READ.with(Prot::WRITE), flags) });
     // SAFETY: the mapping is `len` bytes, writable.
     unsafe { at.as_ptr().write(7) };
     let mut held = [0u8; 64];
     // SAFETY: 64 bytes cover 64 KiB at the smallest page of either system (4 KiB: 16 pages).
-    unsafe { mincore(at, len, &mut held) }.unwrap();
+    ok(unsafe { mincore(at, len, &mut held) });
     assert_eq!(held[0] & 1, 1, "the page written is resident");
     // SAFETY: nothing else uses the mapping; read-only is taken away below by the unmap.
-    unsafe { mprotect(at, len, Prot::READ) }.unwrap();
+    ok(unsafe { mprotect(at, len, Prot::READ) });
     // SAFETY: this page-aligned mapping is still live and private to the test.
-    unsafe { madvise(at, len, Advice::WillNeed) }.unwrap();
+    ok(unsafe { madvise(at, len, Advice::WillNeed) });
     // SAFETY: nothing uses the mapping after.
-    unsafe { munmap(at, len) }.unwrap();
+    ok(unsafe { munmap(at, len) });
 }
 
 /// The clock goes forward across a sleep; entropy fills and refuses more than 256 bytes; the
 /// epoch's local time is in 1969 or 1970.
 #[test]
 fn clocks_sleeps_and_entropy() {
-    let before = clock_gettime(ClockId::Monotonic).unwrap();
-    nanosleep(Timespec { sec: 0, nsec: 2_000_000 }).unwrap();
-    let after = clock_gettime(ClockId::Monotonic).unwrap();
+    let before = ok(clock_gettime(ClockId::Monotonic));
+    ok(nanosleep(Timespec { sec: 0, nsec: 2_000_000 }));
+    let after = ok(clock_gettime(ClockId::Monotonic));
     assert!(after > before);
     assert_eq!(nanosleep(Timespec { sec: 0, nsec: 1_000_000_000 }), Err(crate::Errno::Inval));
     let mut seed = [0u8; 32];
-    getentropy(&mut seed).unwrap();
+    ok(getentropy(&mut seed));
     assert_ne!(seed, [0u8; 32]);
     assert_eq!(getentropy(&mut [0u8; 257]), Err(crate::Errno::Inval));
     #[cfg(target_os = "macos")]
     {
-        let epoch = localtime(0).unwrap();
+        let epoch = ok(localtime(0));
         assert!(epoch.year == 69 || epoch.year == 70);
     }
 }
@@ -332,7 +354,7 @@ fn clocks_sleeps_and_entropy() {
 #[cfg(target_os = "linux")]
 #[test]
 fn the_raw_descriptor_calls_answer_as_libcs() {
-    let file = memfd_create(crate::Path::new(c"blaze-sys-fdctl"), MemfdFlags::CLOSE_ON_EXEC).unwrap();
+    let file = ok(memfd_create(crate::Path::new(c"blaze-sys-fdctl"), MemfdFlags::CLOSE_ON_EXEC));
     let fd = file.fd();
     let raw: c_int = fd.raw();
     assert_eq!(pwrite(fd, b"hello world", 0), Ok(11));
@@ -348,14 +370,14 @@ fn the_raw_descriptor_calls_answer_as_libcs() {
     assert_eq!(dup3(fd, fd, false), Err(crate::Errno::Inval), "dup3 refuses the same number");
 
     // dup, then dup2 onto that copy's number: the copy is of the same open file.
-    let copy = dup(fd).unwrap();
-    assert!(!close_on_exec(copy.fd()).unwrap());
+    let copy = ok(dup(fd));
+    assert!(!ok(close_on_exec(copy.fd())));
     assert_eq!(dup2(fd, copy.fd()).map(Fd::raw), Ok(copy.fd().raw()));
-    close(copy).unwrap();
+    ok(close(copy));
 
     // preadv from offset 2 into 3 + 5 bytes, against libc's on the same file.
     let (mut a, mut b) = ([0u8; 3], [0u8; 5]);
-    let read = preadv(fd, &mut [IoSliceMut::new(&mut a), IoSliceMut::new(&mut b)], 2).unwrap();
+    let read = ok(preadv(fd, &mut [IoSliceMut::new(&mut a), IoSliceMut::new(&mut b)], 2));
     let (mut la, mut lb) = ([0u8; 3], [0u8; 5]);
     let iov = [
         libc::iovec { iov_base: la.as_mut_ptr().cast::<c_void>(), iov_len: la.len() },
@@ -363,26 +385,26 @@ fn the_raw_descriptor_calls_answer_as_libcs() {
     ];
     // SAFETY: the two iovecs cover distinct writable arrays kept live through preadv.
     let libcs = unsafe { libc::preadv(raw, iov.as_ptr(), 2, 2) };
-    assert_eq!(isize::try_from(read).expect("read count"), libcs);
+    assert_eq!(ok(isize::try_from(read)), libcs);
     assert_eq!((&a, &b), (&la, &lb));
     assert_eq!((&a, &b), (b"llo", b" worl"));
     assert_eq!(preadv(fd, &mut [IoSliceMut::new(&mut a)], u64::MAX), Err(crate::Errno::Inval));
 
     // fallocate keeping the size, then a shared mapping written, synced and resident.
-    fallocate(fd, FallocateFlags::KEEP_SIZE, 0, 8192).unwrap();
+    ok(fallocate(fd, FallocateFlags::KEEP_SIZE, 0, 8192));
     let len = 4096;
     // SAFETY: the test owns the memfd and maps it without MAP_FIXED or concurrent access.
-    let at = unsafe { mmap(None, len, Prot::READ.with(Prot::WRITE), MapFlags::SHARED, Some(fd), 0) }.unwrap();
+    let at = ok(unsafe { mmap(None, len, Prot::READ.with(Prot::WRITE), MapFlags::SHARED, Some(fd), 0) });
     // SAFETY: byte zero is writable and within the 11 bytes stored before KEEP_SIZE.
     unsafe { at.as_ptr().write(b'H') };
     // SAFETY: the range is this mapping, page-aligned.
-    unsafe { msync(at, len, MsyncFlags::SYNC) }.unwrap();
+    ok(unsafe { msync(at, len, MsyncFlags::SYNC) });
     let mut held = [0u8; 1];
     // SAFETY: one byte covers one page.
-    unsafe { mincore(at, len, &mut held) }.unwrap();
+    ok(unsafe { mincore(at, len, &mut held) });
     assert_eq!(held[0] & 1, 1, "the page written is resident");
     // SAFETY: nothing uses the mapping after.
-    unsafe { munmap(at, len) }.unwrap();
+    ok(unsafe { munmap(at, len) });
     let mut first = [0u8; 1];
     assert_eq!(pread(fd, &mut first, 0), Ok(1));
     assert_eq!(&first, b"H", "the mapping's write reached the file");
@@ -392,7 +414,7 @@ fn the_raw_descriptor_calls_answer_as_libcs() {
 #[cfg(target_os = "macos")]
 #[test]
 fn a_kqueue_fires_a_user_event() {
-    let kq = kqueue().unwrap();
+    let kq = ok(kqueue());
     let add = Kevent { ident: 7, filter: Filter::USER, flags: KeventFlags::ADD.with(KeventFlags::CLEAR), fflags: NoteFlags::NONE, data: 0, udata: 42 };
     assert_eq!(kevent(kq.fd(), &[add], &mut [], None), Ok(0));
     let fire = Kevent { flags: KeventFlags::NONE, fflags: NoteFlags::TRIGGER, ..add };
@@ -410,13 +432,13 @@ fn a_kqueue_fires_a_user_event() {
 #[test]
 fn evtonly_vnode_watch_reports_mutations() {
     let dir = std::env::temp_dir().join(format!("blaze-sys-evtonly-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    ok(std::fs::create_dir_all(&dir));
     let path = dir.join("watched.txt");
-    std::fs::write(&path, b"a").unwrap();
-    let cpath = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+    ok(std::fs::write(&path, b"a"));
+    let cpath = ok(std::ffi::CString::new(some(path.to_str())));
 
-    let vnode = openat(CWD, crate::Path::new(&cpath), OpenFlags::EVTONLY.with(OpenFlags::CLOSE_ON_EXEC), 0).unwrap();
-    let kq = kqueue().unwrap();
+    let vnode = ok(openat(CWD, crate::Path::new(&cpath), OpenFlags::EVTONLY.with(OpenFlags::CLOSE_ON_EXEC), 0));
+    let kq = ok(kqueue());
     let all_notes = NoteFlags::DELETE
         .with(NoteFlags::WRITE)
         .with(NoteFlags::EXTEND)
@@ -425,7 +447,7 @@ fn evtonly_vnode_watch_reports_mutations() {
         .with(NoteFlags::RENAME)
         .with(NoteFlags::REVOKE);
     let add = Kevent {
-        ident: usize::try_from(vnode.fd().raw()).expect("fd"),
+        ident: ok(usize::try_from(vnode.fd().raw())),
         filter: Filter::VNODE,
         flags: KeventFlags::ADD.with(KeventFlags::CLEAR),
         fflags: all_notes,
@@ -435,7 +457,7 @@ fn evtonly_vnode_watch_reports_mutations() {
     assert_eq!(kevent(kq.fd(), &[add], &mut [], None), Ok(0));
 
     // Extending the file synchronously triggers WRITE | EXTEND.
-    std::fs::write(&path, b"abcdef").unwrap();
+    ok(std::fs::write(&path, b"abcdef"));
     let mut out = [add; 1];
     assert_eq!(kevent(kq.fd(), &[], &mut out, Some(Timespec::ZERO)), Ok(1));
     let got = out[0];
@@ -445,12 +467,12 @@ fn evtonly_vnode_watch_reports_mutations() {
     assert!(fflags.contains(NoteFlags::EXTEND), "expected NOTE_EXTEND, got {fflags:?}");
 
     // Unlinking the file synchronously triggers DELETE.
-    std::fs::remove_file(&path).unwrap();
+    ok(std::fs::remove_file(&path));
     assert_eq!(kevent(kq.fd(), &[], &mut out, Some(Timespec::ZERO)), Ok(1));
     let fflags = out[0].fflags;
     assert!(fflags.contains(NoteFlags::DELETE), "expected NOTE_DELETE, got {fflags:?}");
 
-    std::fs::remove_dir_all(&dir).expect("clean test directory");
+    ok(std::fs::remove_dir_all(&dir));
 }
 
 /// `poll`'s milliseconds round up and cap.
@@ -468,9 +490,9 @@ fn poll_millis_rounds_up() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_memfd_takes_seals() {
-    let file = memfd_create(crate::Path::new(c"blaze-sys-io"), MemfdFlags::CLOSE_ON_EXEC.with(MemfdFlags::ALLOW_SEALING)).unwrap();
-    ftruncate(file.fd(), 4096).unwrap();
-    add_seals(file.fd(), Seals::GROW.with(Seals::SHRINK)).unwrap();
+    let file = ok(memfd_create(crate::Path::new(c"blaze-sys-io"), MemfdFlags::CLOSE_ON_EXEC.with(MemfdFlags::ALLOW_SEALING)));
+    ok(ftruncate(file.fd(), 4096));
+    ok(add_seals(file.fd(), Seals::GROW.with(Seals::SHRINK)));
     assert_eq!(ftruncate(file.fd(), 8192), Err(crate::Errno::Perm));
 }
 
@@ -478,9 +500,9 @@ fn a_memfd_takes_seals() {
 #[cfg(target_os = "macos")]
 #[test]
 fn fcntl_getpath_reads_open_file_path() {
-    let file = openat(CWD, crate::Path::new(c"/bin/sh"), OpenFlags::READ.with(OpenFlags::CLOSE_ON_EXEC), 0).unwrap();
+    let file = ok(openat(CWD, crate::Path::new(c"/bin/sh"), OpenFlags::READ.with(OpenFlags::CLOSE_ON_EXEC), 0));
     let mut buf = [0u8; crate::u32_to_usize(crate::posix::proc::PATH_MAX.unsigned_abs())];
-    let len = fcntl_getpath(file.fd(), &mut buf).unwrap();
+    let len = ok(fcntl_getpath(file.fd(), &mut buf));
     assert!(len > 0 && buf[len] == 0);
     assert!(buf[..len].ends_with(b"/bin/sh"), "unexpected path: {:?}", core::str::from_utf8(&buf[..len]));
 }
@@ -488,11 +510,11 @@ fn fcntl_getpath_reads_open_file_path() {
 /// `pread_uninit` reads the same bytes as `pread` into an uninitialized buffer.
 #[test]
 fn pread_uninit_reads_into_uninit_buffer() {
-    let file = openat(CWD, crate::Path::new(c"/bin/sh"), OpenFlags::READ.with(OpenFlags::CLOSE_ON_EXEC), 0).unwrap();
+    let file = ok(openat(CWD, crate::Path::new(c"/bin/sh"), OpenFlags::READ.with(OpenFlags::CLOSE_ON_EXEC), 0));
     let mut init_buf = [0u8; 16];
-    let n_init = pread(file.fd(), &mut init_buf, 0).unwrap();
+    let n_init = ok(pread(file.fd(), &mut init_buf, 0));
     let mut uninit_buf = [core::mem::MaybeUninit::<u8>::uninit(); 16];
-    let n_uninit = pread_uninit(file.fd(), &mut uninit_buf, 0).unwrap();
+    let n_uninit = ok(pread_uninit(file.fd(), &mut uninit_buf, 0));
     assert_eq!(n_init, n_uninit);
     assert!(n_uninit > 0);
     for i in 0..n_uninit {
@@ -505,7 +527,7 @@ fn reset_test_dir(dir: &std::path::Path) {
     if let Err(error) = std::fs::remove_dir_all(dir) {
         assert_eq!(error.kind(), std::io::ErrorKind::NotFound, "{error}");
     }
-    std::fs::create_dir_all(dir).expect("create test directory");
+    ok(std::fs::create_dir_all(dir));
 }
 
 /// `pwritev` and `preadv` round-trip scattered buffers at explicit offsets on both macOS and Linux.
@@ -514,13 +536,13 @@ fn pwritev_and_preadv_round_trip() {
     let dir = std::env::temp_dir().join(format!("blaze-sys-pwritev-{}", std::process::id()));
     reset_test_dir(&dir);
     let path = dir.join("vec.bin");
-    let cpath = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+    let cpath = ok(std::ffi::CString::new(some(path.to_str())));
 
     let flags = OpenFlags::READ_WRITE
         .with(OpenFlags::CREATE)
         .with(OpenFlags::TRUNCATE)
         .with(OpenFlags::CLOSE_ON_EXEC);
-    let file = openat(CWD, crate::Path::new(&cpath), flags, 0o600).unwrap();
+    let file = ok(openat(CWD, crate::Path::new(&cpath), flags, 0o600));
 
     assert_eq!(pwritev(file.fd(), &[IoSlice::new(b"hello "), IoSlice::new(b"world!")], 0), Ok(12));
     assert_eq!(pwritev(file.fd(), &[IoSlice::new(b"bl"), IoSlice::new(b"aze!")], 6), Ok(6));
@@ -531,7 +553,7 @@ fn pwritev_and_preadv_round_trip() {
     assert_eq!((&a, &b), (b"hello ", b"blaze!"));
 
     drop(file);
-    std::fs::remove_dir_all(&dir).expect("clean test directory");
+    ok(std::fs::remove_dir_all(&dir));
 }
 
 /// `rename_at_ex` enforces `EXCL` (refusing an existing target) and atomically swaps with `SWAP`.
@@ -544,38 +566,37 @@ fn rename_at_ex_excl_and_swap() {
     let a = dir.join("a");
     let b = dir.join("b");
     let c = dir.join("c");
-    std::fs::write(&a, b"alpha").unwrap();
-    std::fs::write(&b, b"beta").unwrap();
+    ok(std::fs::write(&a, b"alpha"));
+    ok(std::fs::write(&b, b"beta"));
 
-    let cdir = std::ffi::CString::new(dir.to_str().unwrap()).unwrap();
-    let dir_fd = openat(
+    let cdir = ok(std::ffi::CString::new(some(dir.to_str())));
+    let dir_fd = ok(openat(
         CWD,
         crate::Path::new(&cdir),
         OpenFlags::READ.with(OpenFlags::DIRECTORY).with(OpenFlags::CLOSE_ON_EXEC),
         0,
-    )
-    .unwrap();
+    ));
 
     // EXCL refuses to overwrite an existing destination.
     assert_eq!(
         rename_at_ex(dir_fd.fd(), crate::Path::new(c"a"), dir_fd.fd(), crate::Path::new(c"b"), RenameFlags::EXCL),
         Err(crate::Errno::Exist)
     );
-    assert_eq!(std::fs::read(&a).unwrap(), b"alpha");
-    assert_eq!(std::fs::read(&b).unwrap(), b"beta");
+    assert_eq!(ok(std::fs::read(&a)), b"alpha");
+    assert_eq!(ok(std::fs::read(&b)), b"beta");
 
     // SWAP atomically exchanges both names.
-    rename_at_ex(dir_fd.fd(), crate::Path::new(c"a"), dir_fd.fd(), crate::Path::new(c"b"), RenameFlags::SWAP).unwrap();
-    assert_eq!(std::fs::read(&a).unwrap(), b"beta");
-    assert_eq!(std::fs::read(&b).unwrap(), b"alpha");
+    ok(rename_at_ex(dir_fd.fd(), crate::Path::new(c"a"), dir_fd.fd(), crate::Path::new(c"b"), RenameFlags::SWAP));
+    assert_eq!(ok(std::fs::read(&a)), b"beta");
+    assert_eq!(ok(std::fs::read(&b)), b"alpha");
 
     // EXCL succeeds when the destination does not exist.
-    rename_at_ex(dir_fd.fd(), crate::Path::new(c"a"), dir_fd.fd(), crate::Path::new(c"c"), RenameFlags::EXCL).unwrap();
+    ok(rename_at_ex(dir_fd.fd(), crate::Path::new(c"a"), dir_fd.fd(), crate::Path::new(c"c"), RenameFlags::EXCL));
     assert!(!a.exists());
-    assert_eq!(std::fs::read(&c).unwrap(), b"beta");
+    assert_eq!(ok(std::fs::read(&c)), b"beta");
 
     drop(dir_fd);
-    std::fs::remove_dir_all(&dir).expect("clean test directory");
+    ok(std::fs::remove_dir_all(&dir));
 }
 
 /// macOS `set_read_ahead`, `set_global_no_cache`, `read_advise`, `get_io_policy`/`set_io_policy`,
@@ -588,43 +609,42 @@ fn macos_fcntl_cache_read_ahead_and_io_policy() {
     let dir = std::env::temp_dir().join(format!("blaze-sys-macos-io-{}", std::process::id()));
     reset_test_dir(&dir);
     let src = dir.join("src.bin");
-    let csrc = std::ffi::CString::new(src.to_str().unwrap()).unwrap();
-    let cdir = std::ffi::CString::new(dir.to_str().unwrap()).unwrap();
+    let csrc = ok(std::ffi::CString::new(some(src.to_str())));
+    let cdir = ok(std::ffi::CString::new(some(dir.to_str())));
 
     let flags = OpenFlags::READ_WRITE
         .with(OpenFlags::CREATE)
         .with(OpenFlags::TRUNCATE)
         .with(OpenFlags::CLOSE_ON_EXEC);
-    let file = openat(CWD, crate::Path::new(&csrc), flags, 0o600).unwrap();
+    let file = ok(openat(CWD, crate::Path::new(&csrc), flags, 0o600));
     let payload = [0x5au8; 4096];
     assert_eq!(pwrite(file.fd(), &payload, 0), Ok(payload.len()));
 
-    set_read_ahead(file.fd(), false).unwrap();
-    set_read_ahead(file.fd(), true).unwrap();
-    set_global_no_cache(file.fd(), true).unwrap();
-    set_global_no_cache(file.fd(), false).unwrap();
-    read_advise(file.fd(), 0, u32::try_from(payload.len()).expect("payload size")).unwrap();
+    ok(set_read_ahead(file.fd(), false));
+    ok(set_read_ahead(file.fd(), true));
+    ok(set_global_no_cache(file.fd(), true));
+    ok(set_global_no_cache(file.fd(), false));
+    ok(read_advise(file.fd(), 0, ok(u32::try_from(payload.len()))));
 
-    let prev = get_io_policy(IoScope::Thread).unwrap();
-    set_io_policy(IoScope::Thread, IoPolicy::Throttle).unwrap();
+    let prev = ok(get_io_policy(IoScope::Thread));
+    ok(set_io_policy(IoScope::Thread, IoPolicy::Throttle));
     assert_eq!(get_io_policy(IoScope::Thread), Ok(IoPolicy::Throttle));
-    set_io_policy(IoScope::Thread, prev).unwrap();
+    ok(set_io_policy(IoScope::Thread, prev));
     assert_eq!(get_io_policy(IoScope::Thread), Ok(prev));
 
-    let dir_fd = openat(
+    let dir_fd = ok(openat(
         CWD,
         crate::Path::new(&cdir),
         OpenFlags::READ.with(OpenFlags::DIRECTORY).with(OpenFlags::CLOSE_ON_EXEC),
         0,
-    )
-    .unwrap();
+    ));
     match fclonefile_at(file.fd(), dir_fd.fd(), crate::Path::new(c"cloned.bin"), CloneFlags::NONE) {
-        Ok(()) => assert_eq!(std::fs::read(dir.join("cloned.bin")).unwrap(), payload),
+        Ok(()) => assert_eq!(ok(std::fs::read(dir.join("cloned.bin"))), payload),
         Err(crate::Errno::NotSup | crate::Errno::OpNotSupp) => {}
         Err(other) => panic!("fclonefile_at failed unexpectedly: {other}"),
     }
 
     drop(dir_fd);
     drop(file);
-    std::fs::remove_dir_all(&dir).expect("clean test directory");
+    ok(std::fs::remove_dir_all(&dir));
 }

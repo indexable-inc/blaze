@@ -72,7 +72,7 @@ pub fn a_timer_never_fires_early(now: u64, after: u64, reading: u64, later: u64)
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Clock, a_timer_never_fires_early};
 
     /// The theorem's function, run where it is stated, on the edges: the start, a wait that
     /// does not fit, the same reading twice.

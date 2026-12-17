@@ -434,7 +434,11 @@ impl HybridVerifyingKey {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        HybridSignError, HybridSignature, HybridVerifyingKey, MLKEM768_CT_LEN, MLKEM768_EK_LEN,
+        Psk, SharedSecret, XWING_CT_LEN, XWING_PK_LEN, XWING_SEED_LEN, XWingCiphertext,
+        XWingError, XWingKeyPair, XWingPublicKey, XWingSecretKey, hybrid_sign_digest, mix_psk,
+    };
     use crate::slh_dsa::SlhDsaShake128sKeyPair;
 
     #[test]
@@ -450,7 +454,7 @@ mod tests {
         let seed = [0x42u8; XWING_SEED_LEN];
         let kp = XWingKeyPair::generate(seed);
 
-        let pk = XWingPublicKey::from_bytes(kp.public_key().as_bytes()).expect("valid pk");
+        let pk = crate::ok(XWingPublicKey::from_bytes(kp.public_key().as_bytes()), "valid pk");
         let sk = XWingSecretKey::from_seed(seed);
 
         let mut rand = [0u8; 64];
@@ -458,17 +462,17 @@ mod tests {
             *slot = u8::try_from(i).unwrap_or(0).wrapping_add(1);
         }
 
-        let (ct, ss_enc) = pk.encapsulate(rand).expect("encaps");
-        let ct_rt = XWingCiphertext::from_bytes(ct.as_bytes()).expect("valid ct");
-        let ss_dec = sk.decapsulate(&ct_rt).expect("decaps");
+        let (ct, ss_enc) = crate::ok(pk.encapsulate(rand), "encaps");
+        let ct_rt = crate::ok(XWingCiphertext::from_bytes(ct.as_bytes()), "valid ct");
+        let ss_dec = crate::ok(sk.decapsulate(&ct_rt), "decaps");
         assert_eq!(ss_enc, ss_dec);
-        assert_eq!(kp.secret_key().decapsulate(&ct_rt).expect("kp decaps"), ss_enc);
+        assert_eq!(crate::ok(kp.secret_key().decapsulate(&ct_rt), "kp decaps"), ss_enc);
 
         // Corrupting the ML-KEM half yields a distinct secret (implicit rejection + combiner).
         let mut bad_mlkem_ct = *ct.as_bytes();
         bad_mlkem_ct[0] ^= 0x01;
-        let bad_ct1 = XWingCiphertext::from_bytes(&bad_mlkem_ct).expect("len");
-        let ss_bad1 = sk.decapsulate(&bad_ct1).expect("decaps bad mlkem");
+        let bad_ct1 = crate::ok(XWingCiphertext::from_bytes(&bad_mlkem_ct), "len");
+        let ss_bad1 = crate::ok(sk.decapsulate(&bad_ct1), "decaps bad mlkem");
         assert_ne!(ss_bad1, ss_enc);
 
         // Corrupting the X25519 half to all-zero low-order share is explicitly rejected.
@@ -476,12 +480,12 @@ mod tests {
         for b in &mut bad_x25519_ct[MLKEM768_CT_LEN..XWING_CT_LEN] {
             *b = 0;
         }
-        let bad_ct2 = XWingCiphertext::from_bytes(&bad_x25519_ct).expect("len");
+        let bad_ct2 = crate::ok(XWingCiphertext::from_bytes(&bad_x25519_ct), "len");
         assert_eq!(sk.decapsulate(&bad_ct2).err(), Some(XWingError::WeakClassicalShare));
 
         let mut weak_pk = *pk.as_bytes();
         weak_pk[MLKEM768_EK_LEN..].fill(0);
-        let weak = XWingPublicKey::from_bytes(&weak_pk).expect("valid ML-KEM part");
+        let weak = crate::ok(XWingPublicKey::from_bytes(&weak_pk), "valid ML-KEM part");
         assert_eq!(weak.encapsulate([7; 64]).err(), Some(XWingError::WeakClassicalShare));
 
         // Corrupting embedded ML-KEM ek coefficient >= 3329 is rejected in XWingPublicKey::from_bytes.
@@ -514,7 +518,7 @@ mod tests {
         let ctx = b"blaze-release-v1";
         let msg = b"payload";
         let digest = hybrid_sign_digest(ctx, msg);
-        let slh_sig = slh_kp.secret_key().sign(&digest, ctx, None).expect("slh sign");
+        let slh_sig = crate::ok(slh_kp.secret_key().sign(&digest, ctx, None), "slh sign");
 
         let vk = HybridVerifyingKey {
             ed25519: [0u8; 32],

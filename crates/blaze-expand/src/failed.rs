@@ -176,7 +176,7 @@ impl fmt::Display for Failed<'_> {
 mod tests {
     extern crate alloc;
     use self::alloc::string::ToString;
-    use super::*;
+    use super::{Diagnostic, Expansion, Failed, RecordColumn, RecordError, TokenOrigin};
 
     #[test]
     fn crossed_invisible_groups_cannot_be_restored_or_projected() {
@@ -188,7 +188,7 @@ mod tests {
             TokenKind::Open(Delim::Paren), TokenKind::Open(Delim::Invisible),
             TokenKind::Close(Delim::Paren), TokenKind::Close(Delim::Invisible),
         ] {
-            stream.push(kind, "", ctx).unwrap();
+            crate::ok(stream.push(kind, "", ctx));
         }
         let bytes = stream.write_record(arena.alloc());
         assert_eq!(stream.close_of(0), None);
@@ -207,19 +207,19 @@ mod tests {
         let arena = blaze_own::testing::arena();
         let mut expansion = Expansion::new_in(arena.alloc());
         let name = "projection_witness";
-        expansion.tokens.ident(name, Ctx::root(Edition::E2024)).unwrap();
+        crate::ok(expansion.tokens.ident(name, Ctx::root(Edition::E2024)));
         expansion.origins.push(TokenOrigin::Made(Transparency::Transparent));
-        let mut bytes = expansion.write_record(arena, &crate::OriginMaps::NONE).unwrap();
+        let mut bytes = crate::ok(expansion.write_record(arena, &crate::OriginMaps::NONE));
         let place = blaze_format::Aligned::copy_from(&bytes);
-        Expansion::read_record(&place, arena.alloc()).expect("the two views agree");
+        crate::ok(Expansion::read_record(&place, arena.alloc()));
         let asked = crate::kept::Asked::new_in(arena.alloc());
-        let mut entry = crate::kept::write_entry(arena, &asked, &expansion, &crate::OriginMaps::NONE).unwrap();
-        crate::kept::KeptEntry::open(&entry).unwrap().expansion(arena.alloc()).unwrap();
-        let at = entry.windows(name.len()).position(|s| s == name.as_bytes()).unwrap();
+        let mut entry = crate::ok(crate::kept::write_entry(arena, &asked, &expansion, &crate::OriginMaps::NONE));
+        crate::ok(crate::ok(crate::kept::KeptEntry::open(&entry)).expansion(arena.alloc()));
+        let at = crate::some(entry.windows(name.len()).position(|s| s == name.as_bytes()));
         entry[at] = b'x';
-        assert!(matches!(crate::kept::KeptEntry::open(&entry).unwrap().expansion(arena.alloc()),
+        assert!(matches!(crate::ok(crate::kept::KeptEntry::open(&entry)).expansion(arena.alloc()),
             Err(RecordError::Invalid { column: RecordColumn::Tokens, .. })));
-        let at = bytes.windows(name.len()).position(|s| s == name.as_bytes()).unwrap();
+        let at = crate::some(bytes.windows(name.len()).position(|s| s == name.as_bytes()));
         bytes[at] = b'x';
         let place = blaze_format::Aligned::copy_from(&bytes);
         assert!(matches!(Expansion::read_record(&place, arena.alloc()),
@@ -235,10 +235,10 @@ mod tests {
         let erased = blaze_own::Erased::new(&inline);
         let bump = erased.bump();
         let mut expansion = Expansion::new_in(bump.alloc());
-        let expected = expansion.note("`$cx:tt :`").expect("a note");
-        let token = expansion.note(")").expect("a note");
+        let expected = crate::ok(expansion.note("`$cx:tt :`"));
+        let token = crate::ok(expansion.note(")"));
         expansion.diagnostics.push(Diagnostic::NoRuleMatched { rules: 1, closest: None, token: Some(token), expected, at: Some(TokenOrigin::Input(3)) });
-        let failed = Failed::of(&expansion, bump).expect("an error diagnostic is a failure");
+        let failed = crate::some(Failed::of(&expansion, bump));
         drop(expansion);
         let shown = failed.to_string();
         assert!(shown.contains("the closest expected `$cx:tt :` and found `)`"), "{shown}");
@@ -255,14 +255,14 @@ mod tests {
         let erased = blaze_own::Erased::new(&inline);
         let bump = erased.bump();
         let mut expansion = Expansion::new_in(arena.alloc());
-        let expected = expansion.note("`)`").expect("a note");
-        let token = expansion.note("x").expect("a note");
+        let expected = crate::ok(expansion.note("`)`"));
+        let token = crate::ok(expansion.note("x"));
         expansion.diagnostics.push(Diagnostic::NoRuleMatched { rules: 3, closest: Some(1), token: Some(token), expected, at: Some(TokenOrigin::Input(4)) });
-        let failed = Failed::of(&expansion, bump).expect("an error diagnostic is a failure");
+        let failed = crate::some(Failed::of(&expansion, bump));
         let bytes = failed.write_record(arena);
         // The record is read in place, 16-aligned: copy it to an aligned buffer first.
         let place = blaze_format::Aligned::copy_from(&bytes);
-        let back = Failed::read_record(&place, bump).expect("its own record reads back");
+        let back = crate::ok(Failed::read_record(&place, bump));
         assert_eq!(back, failed);
         assert_eq!(back.to_string(), failed.to_string());
         assert_eq!(failed.write_record(arena)[..], bytes[..], "equal failures write equal bytes");

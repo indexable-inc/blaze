@@ -262,7 +262,7 @@ mod tests {
     use core::fmt::Write as _;
     use core::hash::Hasher as _;
 
-    use super::*;
+    use super::{FNV64_OFFSET, FNV64_PRIME, Fnv1a32, Fnv1a64, fnv1a_32, fnv1a_64};
 
     /// The vectors of draft-eastlake-fnv's test suite (section 7, "FNV1a" rows) and of Noll's
     /// `test_fnv.c`.
@@ -351,7 +351,7 @@ mod tests {
     #[test]
     fn formatted_text_hashes_as_its_bytes() {
         let mut hasher = Fnv1a64::new();
-        write!(hasher, "{}{}", "foo", 42).unwrap();
+        assert_eq!(write!(hasher, "{}{}", "foo", 42), Ok(()));
         assert_eq!(hasher.get(), fnv1a_64(b"foo42"));
     }
 }

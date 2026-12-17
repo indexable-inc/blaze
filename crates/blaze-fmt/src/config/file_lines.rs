@@ -323,12 +323,14 @@ impl JsonSpan {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{FileLines, FileName, HashMap, Range, TWO_LINES};
 
     #[test]
     fn spans_read_from_json_merge_per_file() {
-        let read: FileLines =
-            r#"[{"file":"stdin","range":[1,3]},{"file":"stdin","range":[4,6]}]"#.parse().unwrap();
+        let source = r#"[{"file":"stdin","range":[1,3]},{"file":"stdin","range":[4,6]}]"#;
+        let Ok(read) = source.parse::<FileLines>() else {
+            panic!("invalid FileLines fixture");
+        };
         assert_eq!(read, FileLines::from_ranges(HashMap::from([(FileName::Stdin, vec![Range::new(1, 6)])])));
     }
 

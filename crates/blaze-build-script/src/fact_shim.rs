@@ -789,6 +789,7 @@ pub fn decode_probe_rpc_response(bytes: &[u8]) -> Result<ProbeRpcResponse<'_>, S
 
 #[cfg(test)]
 mod tests {
+    use crate::tests::Required;
     use crate::guarded::{GuardedString, GuardedVec};
 
     use super::{PROGRAMS, REFUSED_CODE, ShimError, ask, decode_pins, encode_pins, log_entries, log_entry};
@@ -833,7 +834,7 @@ mod tests {
         let mut log = GuardedVec::new_in(alloc);
         log_entry(&reply, &mut log);
         log_entry(&refused, &mut log);
-        let entries = log_entries(&log, alloc).expect("a whole log");
+        let entries = log_entries(&log, alloc).required("a whole log");
         assert_eq!(&*entries, &[(true, "sw_vers\n-productVersion"), (false, "sw_vers\n-productVersion")]);
         assert_eq!(log_entries(b"xsw_vers\0", alloc).err(), Some(ShimError::LogEntry { at: 0 }));
         assert!(matches!(
@@ -940,7 +941,7 @@ mod tests {
         // Round-trip probe table encoding/decoding (and reject truncated/corrupt payloads).
         let mut encoded = GuardedVec::new_in(alloc);
         super::encode_probes(HOST, &table, &mut encoded);
-        let (decoded_host, decoded_rows) = (with alloc = alloc { super::decode_probes(encoded.as_slice()) }).expect("decode probes");
+        let (decoded_host, decoded_rows) = (with alloc = alloc { super::decode_probes(encoded.as_slice()) }).required("decode probes");
         assert_eq!(decoded_host, HOST);
         assert_eq!(decoded_rows.len(), table.rows.len());
         assert_eq!((with alloc = alloc { super::decode_probes(&encoded.as_slice()[..encoded.len() - 1]) }).err(), Some(ShimError::Probes));
@@ -1042,12 +1043,12 @@ mod tests {
 
         // 2. Doorbell round-trip (Probe + Quit) + path-traversal id rejected.
         let mut db_buf = GuardedVec::new_in(alloc);
-        super::encode_rpc_doorbell(&token, "1234-0", &mut db_buf).expect("encode probe doorbell");
+        super::encode_rpc_doorbell(&token, "1234-0", &mut db_buf).required("encode probe doorbell");
         assert!(db_buf.len() < 512, "doorbell must stay strictly under POSIX PIPE_BUF");
         db_buf.push(super::DOORBELL_QUIT);
-        let (msg1, used1) = super::decode_rpc_doorbell(db_buf.as_slice()).expect("decode probe").expect("complete");
+        let (msg1, used1) = super::decode_rpc_doorbell(db_buf.as_slice()).required("decode probe").required("complete");
         assert_eq!(msg1, super::RpcDoorbell::Probe { token, id: "1234-0" });
-        let (msg2, used2) = super::decode_rpc_doorbell(&db_buf.as_slice()[used1..]).expect("decode quit").expect("complete");
+        let (msg2, used2) = super::decode_rpc_doorbell(&db_buf.as_slice()[used1..]).required("decode quit").required("complete");
         assert_eq!(msg2, super::RpcDoorbell::Quit);
         assert_eq!(used1 + used2, db_buf.len());
         assert_eq!(super::decode_rpc_doorbell(&db_buf.as_slice()[..used1 - 1]), Ok(None));
@@ -1059,8 +1060,8 @@ mod tests {
         let env = [("RUSTC_BOOTSTRAP", "-1")];
         let snippet = b"#![feature(error_generic_member_access)]\n";
         let mut req_buf = GuardedVec::new_in(alloc);
-        super::encode_probe_rpc_request(&token, false, &args, &env, snippet, &mut req_buf).expect("encode request");
-        let req = super::decode_probe_rpc_request(req_buf.as_slice(), alloc).expect("decode request");
+        super::encode_probe_rpc_request(&token, false, &args, &env, snippet, &mut req_buf).required("encode request");
+        let req = super::decode_probe_rpc_request(req_buf.as_slice(), alloc).required("decode request");
         assert_eq!(req.token, token);
         assert!(!req.stdout_read);
         assert_eq!(req.args.as_slice(), &args);
@@ -1081,8 +1082,8 @@ mod tests {
             stderr: b"error[E0554]: `#![feature]` may not be used on the stable release channel\n",
         };
         let mut res_buf = GuardedVec::new_in(alloc);
-        super::encode_probe_rpc_response(&resp_in, &mut res_buf).expect("encode response");
-        let resp_out = super::decode_probe_rpc_response(res_buf.as_slice()).expect("decode response");
+        super::encode_probe_rpc_response(&resp_in, &mut res_buf).required("encode response");
+        let resp_out = super::decode_probe_rpc_response(res_buf.as_slice()).required("decode response");
         assert_eq!(resp_out, resp_in);
         assert_eq!(super::decode_probe_rpc_response(&res_buf.as_slice()[..res_buf.len() - 1]), Err(ShimError::RpcResponse));
     }

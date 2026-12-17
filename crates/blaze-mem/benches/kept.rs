@@ -94,7 +94,11 @@ fn timed(threads: usize, run: fn(Layout, usize) -> usize, layout: Layout) -> f64
                         barrier.wait();
                         let start = Instant::now();
                         let completed = run(layout, pairs);
-                        start.elapsed().as_nanos() as f64 / completed as f64
+                        let elapsed = start.elapsed();
+                        let Ok(completed) = u32::try_from(completed) else {
+                            panic!("completed pair count exceeds u32");
+                        };
+                        elapsed.as_secs_f64() * 1e9 / f64::from(completed)
                     };
                     thread::Builder::new().spawn_scoped(scope, worker).unwrap_or_else(|err| {
                         // Returning from the scope would join workers waiting for this one.
@@ -103,7 +107,13 @@ fn timed(threads: usize, run: fn(Layout, usize) -> usize, layout: Layout) -> f64
                     })
                 })
                 .collect();
-            workers.into_iter().map(|worker| worker.join().expect("a worker")).fold(0.0, f64::max)
+            workers
+                .into_iter()
+                .map(|worker| match worker.join() {
+                    Ok(ns) => ns,
+                    Err(payload) => std::panic::resume_unwind(payload),
+                })
+                .fold(0.0, f64::max)
         });
         best = best.min(ns);
     }
@@ -113,13 +123,13 @@ fn timed(threads: usize, run: fn(Layout, usize) -> usize, layout: Layout) -> f64
 fn main() -> std::io::Result<()> {
     let threads = thread::available_parallelism()?.get().min(8);
     for size in [64, 1000, 4096] {
-        let layout = Layout::from_size_align(size, 8).expect("a layout");
+        let layout = Layout::from_size_align(size, 8).map_err(std::io::Error::other)?;
         println!("pair  {size:>5} B, 1 thread:  {:.2} ns", timed(1, pairs, layout));
         println!("pair  {size:>5} B, {threads} threads: {:.2} ns", timed(threads, pairs, layout));
         println!("batch {size:>5} B, 1 thread:  {:.2} ns", timed(1, batches, layout));
         println!("batch {size:>5} B, {threads} threads: {:.2} ns", timed(threads, batches, layout));
     }
-    let layout = Layout::from_size_align(1000, 8).expect("a layout");
+    let layout = Layout::from_size_align(1000, 8).map_err(std::io::Error::other)?;
     println!("past keep  1000 B, 1 thread:  {:.2} ns", timed(1, batches_past_keep, layout));
     Ok(())
 }

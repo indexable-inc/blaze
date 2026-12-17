@@ -490,7 +490,11 @@ mod theorems {
 
     use blaze_sim::{Broke, Config, Tape, check};
 
-    use super::*;
+    use super::{
+        Answer, Answers, Blocking, Deadline, Duration, Ended, FUEL, Plant, Retry, Waited,
+        a_retry_waits_what_is_left, a_stopped_clock_ends_the_wait, a_wait_ends_by_its_deadline,
+        drive, ends, steps, waits,
+    };
 
     fn ns(n: u64) -> Duration {
         Duration::from_nanos(n)

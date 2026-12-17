@@ -6,7 +6,40 @@
 use core::ffi::{c_char, c_int};
 use core::mem::offset_of;
 
-use super::*;
+use super::{
+    DT_DIR, DT_UNKNOWN, PATH_MAX, PRIO_PROCESS, P_PID, RenameFlags, STDOUT_FILENO, S_IFBLK,
+    S_IFCHR, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK, WEXITED, WEXITSTATUS, WIFEXITED,
+    WIFSIGNALED, WNOHANG, WNOWAIT, WTERMSIG, WaitFlags, WaitStatus, fork, getpriority, major,
+    makedev, minor, pause, realpath, sched_yield, stat, stat_at, stat_fd, statfs, unsetenv,
+    wait_pid,
+};
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+use super::{
+    HWCAP_AES, HWCAP_ASIMD, HWCAP_ATOMICS, HWCAP_CRC32, HWCAP_PMULL, HWCAP_SHA1, HWCAP_SHA2,
+    HWCAP_SHA3, HWCAP_SHA512, HWCAP_SVE,
+};
+#[cfg(target_os = "linux")]
+use super::{
+    AT_NULL, CLONE_NEWNET, CLONE_NEWUSER, CLONE_PIDFD, CLONE_VFORK, CLONE_VM, Elf64_Phdr,
+    FileAdvice, MNT_DETACH, MountFlags, Namespaces, PF_R, PF_X, POSIX_FADV_WILLNEED, PT_LOAD,
+    PriorityOf, RealPathError, RemoteSlice, Sysinfo, UnmountFlags, XattrFlags, getenv,
+    load_average,
+};
+#[cfg(target_os = "macos")]
+use super::{
+    ATTR_BIT_MAP_COUNT, ATTR_CMN_ACCESSMASK, ATTR_CMN_CHGTIME, ATTR_CMN_DEVID, ATTR_CMN_FILEID,
+    ATTR_CMN_MODTIME, ATTR_CMN_NAME, ATTR_CMN_OBJTYPE, ATTR_CMN_RETURNED_ATTRS,
+    ATTR_DIR_DATALENGTH, ATTR_FILE_DATALENGTH, MACH_TASK_BASIC_INFO, MACH_TASK_BASIC_INFO_COUNT,
+    MNT_IGNORE_OWNERSHIP, MNT_LOCAL, POSIX_SPAWN_SETSIGDEF, POSIX_SPAWN_SETSIGMASK,
+    PROC_PIDLISTFDS, PROC_PIDTASKINFO, PROX_FDTYPE_SOCKET, PROX_FDTYPE_VNODE, QOS_CLASS_BACKGROUND,
+    QOS_CLASS_DEFAULT, QOS_CLASS_UNSPECIFIED, QOS_CLASS_USER_INITIATED, QOS_CLASS_USER_INTERACTIVE,
+    QOS_CLASS_UTILITY, THREAD_BASIC_INFO, THREAD_BASIC_INFO_COUNT, TH_STATE_RUNNING,
+    VM_FLAGS_SUPERPAGE_SIZE_2MB, XATTR_CREATE, XATTR_REPLACE, attrlist, chdir, clonefile, execv,
+    execve, fchown, fstore_t, getloadavg, mkfifo, posix_spawn_file_actions_adddup2,
+    posix_spawn_file_actions_t, posix_spawnattr_t, priority_which_t, radvisory, removexattr,
+    setpriority, waitpid,
+};
+use crate::test_support::{ok, some};
 use crate::Errno;
 
 use crate::posix::{abi_number, same_shape};
@@ -202,8 +235,10 @@ fn the_constants_are_libcs() {
         assert_eq!(abi_number(PROX_FDTYPE_VNODE), abi_number(libc::PROX_FDTYPE_VNODE), "PROX_FDTYPE_VNODE");
         assert_eq!(abi_number(PROX_FDTYPE_SOCKET), abi_number(libc::PROX_FDTYPE_SOCKET), "PROX_FDTYPE_SOCKET");
         assert_eq!(abi_number(VM_FLAGS_SUPERPAGE_SIZE_2MB), abi_number(libc::VM_FLAGS_SUPERPAGE_SIZE_2MB), "VM_FLAGS_SUPERPAGE_SIZE_2MB");
-        // libc 0.2.191 defines a repr(u32) enum without From. Compare its actual discriminants.
-        let qos = |class: libc::qos_class_t| class as i64;
+        let qos = |class: libc::qos_class_t| {
+            // SAFETY: libc::qos_class_t is a fieldless #[repr(u32)] enum and every u32 bit pattern is valid.
+            i64::from(unsafe { core::mem::transmute::<libc::qos_class_t, u32>(class) })
+        };
         assert_eq!(abi_number(QOS_CLASS_USER_INTERACTIVE), qos(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE), "QOS_CLASS_USER_INTERACTIVE");
         assert_eq!(abi_number(QOS_CLASS_USER_INITIATED), qos(libc::qos_class_t::QOS_CLASS_USER_INITIATED), "QOS_CLASS_USER_INITIATED");
         assert_eq!(abi_number(QOS_CLASS_DEFAULT), qos(libc::qos_class_t::QOS_CLASS_DEFAULT), "QOS_CLASS_DEFAULT");
@@ -251,13 +286,13 @@ fn the_error_numbers_are_libcs() {
     ];
     for &(ours, theirs) in pairs {
         assert_eq!(c_int::from(ours.raw()), theirs, "{}", ours.name());
-        assert_eq!(Errno::from_raw(u16::try_from(theirs).expect("errno")), ours, "{}", ours.name());
+        assert_eq!(Errno::from_raw(ok(u16::try_from(theirs))), ours, "{}", ours.name());
     }
     #[cfg(target_os = "linux")]
     {
         assert_eq!(c_int::from(Errno::NoNet.raw()), libc::ENONET);
         // Linux's ENOTSUP is EOPNOTSUPP's number: it reads as `OpNotSupp`.
-        assert_eq!(Errno::from_raw(u16::try_from(libc::ENOTSUP).expect("errno")), Errno::OpNotSupp);
+        assert_eq!(Errno::from_raw(ok(u16::try_from(libc::ENOTSUP))), Errno::OpNotSupp);
         assert_eq!(c_int::from(crate::linux::ETIME.raw()), libc::ETIME);
     }
     #[cfg(target_os = "macos")]
@@ -342,7 +377,7 @@ fn the_kernel_calls_answer_as_libcs() {
     };
     assert_eq!(getpriority(PriorityOf::Process, 0), Ok(theirs));
 
-    let ours = load_average().expect("sysinfo");
+    let ours = some(load_average());
     let mut theirs = [0.0f64; 3];
     // SAFETY: three live doubles.
     assert_eq!(unsafe { libc::getloadavg(theirs.as_mut_ptr(), 3) }, 3);
@@ -352,12 +387,12 @@ fn the_kernel_calls_answer_as_libcs() {
 
     for path in [c"/proc/self/..", c"/", c"/proc/self/fd/.."] {
         let mut room = [0u8; 4096];
-        let ours = realpath(crate::Path::new(path), &mut room).expect("realpath");
+        let ours = ok(realpath(crate::Path::new(path), &mut room));
         let mut resolved = [0u8; crate::u32_to_usize(libc::PATH_MAX.unsigned_abs())];
         // SAFETY: a NUL-terminated path and `PATH_MAX` bytes of room.
         let got = unsafe { libc::realpath(path.as_ptr(), resolved.as_mut_ptr().cast()) };
         assert!(!got.is_null(), "libc's realpath");
-        let theirs = core::ffi::CStr::from_bytes_until_nul(&resolved).expect("terminated realpath");
+        let theirs = ok(core::ffi::CStr::from_bytes_until_nul(&resolved));
         assert_eq!(ours, theirs.to_bytes(), "{path:?}");
     }
     assert_eq!(
@@ -365,7 +400,7 @@ fn the_kernel_calls_answer_as_libcs() {
         Err(RealPathError::Path(Errno::NoEnt)),
     );
 
-    let ours = statfs(crate::Path::new(c"/")).expect("statfs");
+    let ours = ok(statfs(crate::Path::new(c"/")));
     // SAFETY: zero bytes are a valid `libc::statfs`, which the call writes.
     let mut theirs: libc::statfs = unsafe { core::mem::zeroed() };
     // SAFETY: a NUL-terminated path and a live `statfs`.
@@ -381,7 +416,7 @@ fn the_kernel_calls_answer_as_libcs() {
 unsafe fn forked() -> Option<libc::pid_t> {
     // SAFETY: the caller restricts the child to async-signal-safe calls until exit.
     #[cfg(target_os = "linux")]
-    return match unsafe { fork() }.expect("fork") {
+    return match ok(unsafe { fork() }) {
         crate::linux::Cloned::Child => None,
         crate::linux::Cloned::Parent(pid) => Some(pid),
     };
@@ -399,7 +434,7 @@ fn reap(child: libc::pid_t) -> (libc::pid_t, WaitStatus) {
     loop {
         match wait_pid(child, WaitFlags::NONE) {
             Err(Errno::Intr) => {}
-            result => return result.expect("waitpid").expect("a child"),
+            result => return some(ok(result)),
         }
     }
 }
@@ -446,15 +481,15 @@ fn a_child_is_waited_for() {
 fn stat_fd_is_libcs_fstat() {
     use crate::posix::io::{CWD, OpenFlags, openat};
     let flags = OpenFlags::READ.with(OpenFlags::DIRECTORY).with(OpenFlags::CLOSE_ON_EXEC);
-    let dir = openat(CWD, crate::Path::new(c"/"), flags, 0).expect("open /");
-    let ours = stat_fd(dir.fd()).expect("fstat");
+    let dir = ok(openat(CWD, crate::Path::new(c"/"), flags, 0));
+    let ours = ok(stat_fd(dir.fd()));
     // SAFETY: zero bytes are a valid `libc::stat`, which the call writes.
     let mut theirs: libc::stat = unsafe { core::mem::zeroed() };
     // SAFETY: an open descriptor and a live `stat`.
     assert_eq!(unsafe { libc::fstat(dir.fd().raw(), &raw mut theirs) }, 0);
     assert_eq!((ours.st_dev, ours.st_ino, ours.st_mode), (theirs.st_dev, theirs.st_ino, theirs.st_mode));
     assert_eq!(ours.st_mode & S_IFMT, S_IFDIR);
-    let at = stat_at(dir.fd(), crate::Path::new(c"."), 0).expect("fstatat");
+    let at = ok(stat_at(dir.fd(), crate::Path::new(c"."), 0));
     assert_eq!(at.st_ino, ours.st_ino);
 }
 

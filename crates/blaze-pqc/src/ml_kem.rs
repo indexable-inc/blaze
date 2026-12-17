@@ -1167,7 +1167,14 @@ pub(crate) fn encapsulate_768_prevalidated(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        MLKEM1024_CT_LEN, MLKEM1024_DK_LEN, MLKEM1024_EK_LEN, MLKEM768_CT_LEN, MLKEM768_DK_LEN,
+        MLKEM768_EK_LEN, MlKem1024Ciphertext, MlKem1024DecapKey, MlKem1024EncapKey,
+        MlKem1024KeyPair, MlKem768Ciphertext, MlKem768DecapKey, MlKem768EncapKey, MlKem768KeyPair,
+        MlKemError, N, Poly, Q, SHARED_SECRET_LEN, Sha3_512, SharedSecret, add_mod, compress_d,
+        encapsulate_768_prevalidated, hash_j, mlkem_decaps, mlkem_keygen, mul_mod, multiply_ntts,
+        sha3_256, sub_mod,
+    };
 
     #[test]
     fn kem_scratch_wipes_preserve_only_the_result() {
@@ -1241,8 +1248,8 @@ mod tests {
 
         let kp = MlKem768KeyPair::generate(d, z);
         // Key serialization round-trip validates cleanly.
-        let ek = MlKem768EncapKey::from_bytes(kp.encap_key().as_bytes()).expect("valid ek");
-        let dk = MlKem768DecapKey::from_bytes(kp.decap_key().as_bytes()).expect("valid dk");
+        let ek = crate::ok(MlKem768EncapKey::from_bytes(kp.encap_key().as_bytes()), "valid ek");
+        let dk = crate::ok(MlKem768DecapKey::from_bytes(kp.decap_key().as_bytes()), "valid dk");
 
         // FIPS 203 §7.3 layout check: dk[1152..2336] == ek, dk[2336..2368] == H(ek), dk[2368..2400] == z.
         assert_eq!(&dk.as_bytes()[1152..2336], ek.as_bytes().as_slice());
@@ -1250,14 +1257,14 @@ mod tests {
         assert_eq!(&dk.as_bytes()[2368..2400], &z);
 
         let (ct, ss_enc) = ek.encapsulate(m);
-        let ct_rt = MlKem768Ciphertext::from_bytes(ct.as_bytes()).expect("valid ct");
+        let ct_rt = crate::ok(MlKem768Ciphertext::from_bytes(ct.as_bytes()), "valid ct");
         let ss_dec = dk.decapsulate(&ct_rt);
         assert_eq!(ss_enc, ss_dec);
 
         // Corrupted ciphertext must yield pseudorandom implicit-rejection secret J(z || ct_bad).
         let mut bad_ct_bytes = *ct.as_bytes();
         bad_ct_bytes[0] ^= 0x01;
-        let bad_ct = MlKem768Ciphertext::from_bytes(&bad_ct_bytes).expect("bad ct len");
+        let bad_ct = crate::ok(MlKem768Ciphertext::from_bytes(&bad_ct_bytes), "bad ct len");
         let ss_rej = dk.decapsulate(&bad_ct);
         assert_ne!(ss_rej, ss_enc);
         let expected_rej = hash_j(&z, &bad_ct_bytes);
@@ -1276,8 +1283,8 @@ mod tests {
         let m = [0x66u8; 32];
 
         let kp = MlKem1024KeyPair::generate(d, z);
-        let ek = MlKem1024EncapKey::from_bytes(kp.encap_key().as_bytes()).expect("valid ek");
-        let dk = MlKem1024DecapKey::from_bytes(kp.decap_key().as_bytes()).expect("valid dk");
+        let ek = crate::ok(MlKem1024EncapKey::from_bytes(kp.encap_key().as_bytes()), "valid ek");
+        let dk = crate::ok(MlKem1024DecapKey::from_bytes(kp.decap_key().as_bytes()), "valid dk");
 
         // FIPS 203 §7.3 layout check: dk[1536..3104] == ek, dk[3104..3136] == H(ek), dk[3136..3168] == z.
         assert_eq!(&dk.as_bytes()[1536..3104], ek.as_bytes().as_slice());
@@ -1290,7 +1297,7 @@ mod tests {
 
         let mut bad_ct_bytes = *ct.as_bytes();
         bad_ct_bytes[MLKEM1024_CT_LEN - 1] ^= 0x80;
-        let bad_ct = MlKem1024Ciphertext::from_bytes(&bad_ct_bytes).expect("bad ct len");
+        let bad_ct = crate::ok(MlKem1024Ciphertext::from_bytes(&bad_ct_bytes), "bad ct len");
         let ss_rej = dk.decapsulate(&bad_ct);
         assert_ne!(ss_rej, ss_enc);
         assert_eq!(ss_rej.as_bytes(), &hash_j(&z, &bad_ct_bytes));

@@ -256,6 +256,7 @@
     "Full 48-file sweep completed with zero remaining in-crate P0/P1 findings; preserves #![no_std], both default and runner feature sets, and Stage-0 compatibility (#3941).",
     "Native FileArea content rehashing, native directory listing subtrees, direct directory runner workspace read tracking, and CMode::Built base-key wiring live in crates/blaze-proc-macro (native_c.rs, native_script.rs, script.rs, native_unit.rs), outside blaze-build-script (#3941).",
     "Cross-crate seam with blaze-pack verified: git object identity, symlink/gitlink tree invariants, framed cache-key inputs, source pins, native depfiles, and bzbsout9 output path rules align cleanly (#3973).",
-    "H316 static audit of default and runner production paths found no remaining violations of the six requested rules. Public signatures are unchanged. Test-only code and literal compiler probe sources are excluded. No compilation or tests ran."
+    "H316 static audit of default and runner production paths found no remaining violations of the six requested rules. Public signatures are unchanged. Test-only code and literal compiler probe sources are excluded. No compilation or tests ran.",
+    "H523 LLM-first whole-port: glob imports 3->0, format_into! 1->0 migrated to blaze_own::text::format_into, unwrap/expect 296->0, numeric as casts 6->0, finite-enum wildcards ->0 (probe fixtures preserved; examples/census.rs mmap gated on 64-bit unix). Static review only; no builds or tests run."
   ]
 }

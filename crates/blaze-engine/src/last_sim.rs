@@ -11,6 +11,7 @@
 //! [`rows_touched_by_one_edit`] is the cost claim: one edit to a 2,000-task answer asks for a
 //! twentieth of its rows or fewer.
 
+use crate::test_support::Require;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use ::alloc::collections::{BTreeMap, BTreeSet};
 use ::alloc::format;
@@ -120,8 +121,8 @@ impl SimLast {
         }
         let names: StdVec<Name> = names.into_iter().collect();
         let cells: StdVec<CellId> = cells.into_iter().collect();
-        let task = |name: &Name| names.binary_search(name).map(|at| u32::try_from(at).expect("dictionary index fits u32")).expect("every name is in the dictionary");
-        let cell = |id: &CellId| cells.binary_search(id).map(|at| u32::try_from(at).expect("dictionary index fits u32")).expect("every cell is in the dictionary");
+        let task = |name: &Name| names.binary_search(name).map(|at| u32::try_from(at).require("dictionary index fits u32")).require("every name is in the dictionary");
+        let cell = |id: &CellId| cells.binary_search(id).map(|at| u32::try_from(at).require("dictionary index fits u32")).require("every cell is in the dictionary");
         let rows = answer
             .rows
             .iter()
@@ -297,7 +298,7 @@ impl LastAnswer for SimLast {
     }
 
     fn task(&self, name: &Name) -> Option<u32> {
-        self.names.binary_search(name).ok().map(|at| u32::try_from(at).expect("dictionary index fits u32"))
+        self.names.binary_search(name).ok().map(|at| u32::try_from(at).require("dictionary index fits u32"))
     }
 
     fn name(&self, task: u32) -> Option<Name> {
@@ -305,7 +306,7 @@ impl LastAnswer for SimLast {
     }
 
     fn cell(&self, id: &CellId) -> Option<u32> {
-        self.cells.binary_search(id).ok().map(|at| u32::try_from(at).expect("dictionary index fits u32"))
+        self.cells.binary_search(id).ok().map(|at| u32::try_from(at).require("dictionary index fits u32"))
     }
 
     fn cell_id(&self, cell: u32) -> Option<CellId> {
@@ -349,8 +350,8 @@ impl LastAnswer for SimLast {
             source,
             flags: Flags(flags),
             findings: row.findings,
-            reads: u32::try_from(row.reads.len()).expect("row count fits u32"),
-            defines: u32::try_from(row.defines.len()).expect("row count fits u32"),
+            reads: u32::try_from(row.reads.len()).require("row count fits u32"),
+            defines: u32::try_from(row.defines.len()).require("row count fits u32"),
         }))
     }
 
@@ -384,7 +385,7 @@ impl LastAnswer for SimLast {
         let plan = self.owed_of(task).copied().unwrap_or(Planned {
             name, phase: row.phase, file: row.file, source: row.source,
         });
-        self.touched_reads.fetch_add(u64::try_from(row.reads.len()).expect("bounded read count"), Ordering::Relaxed);
+        self.touched_reads.fetch_add(u64::try_from(row.reads.len()).require("bounded read count"), Ordering::Relaxed);
         Ok(BatchReads::Seen(plan, row.reads.iter().copied()))
     }
 
@@ -507,7 +508,7 @@ fn twin(tape: &Tape, plant: Plant) -> Result<(), Broke> {
     let mut mem = Answer::new_in(alloc());
     let mut sim = Answer::new_in(alloc());
     let mut last_plans: BTreeMap<Name, StdVec<Planned>> = BTreeMap::new();
-    for serial in 0..2 + u32::try_from(tape.below(9, "requests")).expect("fewer than nine requests") {
+    for serial in 0..2 + u32::try_from(tape.below(9, "requests")).require("fewer than nine requests") {
         if serial > 0 {
             world = edit(tape, &world);
         }
@@ -651,10 +652,10 @@ fn lazy_cells_reconcile_definitions_and_the_immutable_root_generation() {
         defines: Vec::from_slice_in(&[(id.cell, digest), (sparse.cell, other)], a),
         reads: Vec::new_in(a), by_cell: Vec::new_in(a),
     });
-    let encoded = encode(&kept, None, a).expect("sparse answer");
-    let key = *encoded.pages.first().expect("content key");
-    let (_, bytes) = encoded.puts.iter().find(|(k, _)| *k == key).expect("content page");
-    let content = VerifiedPage::open(Sealed::hashed(key, bytes).expect("sealed"), 0, encoded.bits).expect("content");
+    let encoded = encode(&kept, None, a).require("sparse answer");
+    let key = *encoded.pages.first().require("content key");
+    let (_, bytes) = encoded.puts.iter().find(|(k, _)| *k == key).require("content page");
+    let content = VerifiedPage::open(Sealed::hashed(key, bytes).require("sealed"), 0, encoded.bits).require("content");
     let stored = DagPage { content: Some(content), readers: None, headers: BTreeMap::new() };
     let current = Answer::from_pages(&stored, moved, a);
     assert_eq!(current.content(id), digest);
@@ -673,12 +674,12 @@ fn lazy_cells_reconcile_definitions_and_the_immutable_root_generation() {
     // CELLS stores a dictionary index immediately before the movement stamp.
     // Point it at another valid digest and reseal the page.
     let mut bad = StdVec::from(bytes.as_slice());
-    let at = bad.windows(8).position(|window| window == moved.0.to_le_bytes()).expect("movement stamp");
-    let index = bad.get_mut(at - 4..at).expect("digest index");
-    let old_index = u32::from_le_bytes((&*index).try_into().expect("u32"));
+    let at = bad.windows(8).position(|window| window == moved.0.to_le_bytes()).require("movement stamp");
+    let index = bad.get_mut(at - 4..at).require("digest index");
+    let old_index = u32::from_le_bytes((&*index).try_into().require("u32"));
     index.copy_from_slice(&u32::from(old_index == 0).to_le_bytes());
-    let sealed = Sealed::hashed(blaze_drive::key::content_key(&bad), &bad).expect("resealed");
-    let content = VerifiedPage::open(sealed, 0, encoded.bits).expect("valid dictionary index");
+    let sealed = Sealed::hashed(blaze_drive::key::content_key(&bad), &bad).require("resealed");
+    let content = VerifiedPage::open(sealed, 0, encoded.bits).require("valid dictionary index");
     let stored = DagPage { content: Some(content), readers: None, headers: BTreeMap::new() };
     let wrong = Answer::from_pages(&stored, moved, a);
     assert!(wrong.has_cell(&id).is_err());
@@ -814,7 +815,7 @@ fn paged_dag(tape: &Tape) -> Result<(), Broke> {
             format!("DAG mask {mask:#b}: scope output {:?} -> {:?}, entry {scope_entry:?}", old[0], values[0])
         })?;
         let (next, (next_headers, writes)) = {
-            let bytes = |key: Key| page_bytes.get(&key).expect("every live page and root is in store").as_slice();
+            let bytes = |key: Key| page_bytes.get(&key).require("every live page and root is in store").as_slice();
             // Each record hashed against its key (no store proves them here), then each page and
             // shard walked whole: the simulation reads in verify mode.
             fn sealed(key: Key, bytes: &[u8]) -> Result<Sealed<'_>, Broke> {
@@ -968,15 +969,15 @@ fn encode_changes_repages_when_growing_from_small_base() {
     let mut small_plans = StdVec::from([plan(outline, Stage::Outlines), plan(scope, Stage::Names)]);
     small_plans[0].source = dag_outline_source(0, &values);
     small_plans.push(Planned { source: dag_body_source(0, &small_readers[0]), ..plan(dag_body(0), Stage::Bodies) });
-    let base_res = dag_request(Answer::new_in(alloc()), &[(outline, &small_plans)], outline, scope, &values, &small_readers).expect("small base");
+    let base_res = dag_request(Answer::new_in(alloc()), &[(outline, &small_plans)], outline, scope, &values, &small_readers).require("small base");
     let base_kept = Kept::after(crate::SMap::new_in(alloc()), base_res.answer, &base_res.causes, crate::SMap::new_in(alloc()));
-    let base_encoded = encode(&base_kept, None, alloc()).expect("encode whole answer");
+    let base_encoded = encode(&base_kept, None, alloc()).require("encode whole answer");
     assert_eq!(base_encoded.bits, 1, "small base fits on bits=1 (page 0 content, page 1 readers)");
     let mut base_bytes: crate::SMap<'_, Key, crate::SVec<'_, u8>> = crate::SMap::new_in(alloc());
     for (k, v) in base_encoded.puts.iter() {
         base_bytes.insert(*k, crate::SVec::from_slice_in(v, alloc()));
     }
-    let base_root = decode_root(Sealed::hashed(base_encoded.root, &base_bytes[&base_encoded.root]).expect("base root"), alloc()).expect("decode base root");
+    let base_root = decode_root(Sealed::hashed(base_encoded.root, &base_bytes[&base_encoded.root]).require("base root"), alloc()).require("decode base root");
     let base_content_key = base_root.pages[0];
     let base_readers_key = base_root.pages[1];
 
@@ -989,22 +990,22 @@ fn encode_changes_repages_when_growing_from_small_base() {
         big_readers.push(sels);
     }
     let big_files = [(outline, big_plans.as_slice())];
-    let eager = dag_request(base_kept.answer, &big_files, outline, scope, &values, &big_readers).expect("eager big");
+    let eager = dag_request(base_kept.answer, &big_files, outline, scope, &values, &big_readers).require("eager big");
     let repaged = {
         let content = (base_content_key != Key::default()).then(|| {
-            VerifiedPage::open(Sealed::hashed(base_content_key, &base_bytes[&base_content_key]).expect("content page"), 0, 1).expect("open content page")
+            VerifiedPage::open(Sealed::hashed(base_content_key, &base_bytes[&base_content_key]).require("content page"), 0, 1).require("open content page")
         });
         let readers = (base_readers_key != Key::default()).then(|| {
-            VerifiedPage::open(Sealed::hashed(base_readers_key, &base_bytes[&base_readers_key]).expect("readers page"), 1, 1).expect("open readers page")
+            VerifiedPage::open(Sealed::hashed(base_readers_key, &base_bytes[&base_readers_key]).require("readers page"), 1, 1).require("open readers page")
         });
         let stored = SmallBase { content, readers };
-        let paged = dag_request(Answer::from_pages(&stored, base_root.serial, alloc()), &big_files, outline, scope, &values, &big_readers).expect("paged big");
+        let paged = dag_request(Answer::from_pages(&stored, base_root.serial, alloc()), &big_files, outline, scope, &values, &big_readers).require("paged big");
         assert_eq!(&eager.entered[..], &paged.entered[..], "same tasks entered on paged vs in-memory base");
         let paged_kept = Kept::after(crate::SMap::new_in(alloc()), paged.answer, &paged.causes, crate::SMap::new_in(alloc()));
-        encode_changes(&paged_kept, &base_root, alloc(), |k| base_bytes.get(&k).map(|b| Sealed::hashed(k, b))).expect("repage encode_changes")
+        encode_changes(&paged_kept, &base_root, alloc(), |k| base_bytes.get(&k).map(|b| Sealed::hashed(k, b))).require("repage encode_changes")
     };
     let mem_kept = Kept::after(base_kept.causes, eager.answer, &eager.causes, base_kept.records);
-    let expected = encode(&mem_kept, Some(&base_root), alloc()).expect("encode whole answer");
+    let expected = encode(&mem_kept, Some(&base_root), alloc()).require("encode whole answer");
 
     assert!(repaged.bits > base_root.bits, "growing from tiny base must increase bits: {} -> {}", base_root.bits, repaged.bits);
     assert_eq!(repaged.bits, expected.bits, "repaged bits match full encode");

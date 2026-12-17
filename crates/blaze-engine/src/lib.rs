@@ -34,6 +34,37 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
+#[cfg(test)]
+mod test_support {
+    pub(crate) trait Require<T>: Sized {
+        #[track_caller]
+        fn require(self, message: &str) -> T;
+
+        #[track_caller]
+        fn checked_value(self) -> T {
+            self.require("expected a value")
+        }
+    }
+
+    impl<T, E: core::fmt::Debug> Require<T> for Result<T, E> {
+        fn require(self, message: &str) -> T {
+            match self {
+                Ok(value) => value,
+                Err(error) => panic!("{message}: {error:?}"),
+            }
+        }
+    }
+
+    impl<T> Require<T> for Option<T> {
+        fn require(self, message: &str) -> T {
+            match self {
+                Some(value) => value,
+                None => panic!("{message}: got None"),
+            }
+        }
+    }
+}
+
 pub mod action_sched;
 pub mod cell_table;
 pub mod code_pool;

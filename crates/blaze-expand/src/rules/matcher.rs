@@ -1241,14 +1241,14 @@ mod tests {
             ("($($l:literal,)* -)=>{}; (-)=>{}", "-"),
             ("($($v:vis struct $n:ident;)* $i:ident)=>{}; (x)=>{}", "x"),
         ] {
-            let input = lex(source, Edition::E2021, alloc).expect("input");
+            let input = crate::ok(lex(source, Edition::E2021, alloc));
             let out = check(body, &input, None);
             let [Diagnostic::Binding { message, .. }] = &out.diagnostics[..] else {
                 panic!("expected ambiguity, got {:?}", out.diagnostics)
             };
             assert!(out.note_text(*message).contains("local ambiguity"));
         }
-        let input = lex("x +", Edition::E2021, alloc).expect("input");
+        let input = crate::ok(lex("x +", Edition::E2021, alloc));
         check("($e:expr)=>{}; (x +)=>{}", &input, Some(1));
         check("($($l:literal,)* x +)=>{}; (x +)=>{}", &input, Some(0));
         check("($v:vis $i:ident +)=>{$v $i}", &input, Some(0));
@@ -1264,7 +1264,7 @@ mod tests {
             ("($l:literal)=>{$l}", "-1", "(-1)=>{}; ($l:literal)=>{$l}"),
             ("($l:literal)=>{$l}", "true", "(true)=>{}; ($l:literal)=>{$l}"),
         ] {
-            let input = lex(source, Edition::E2021, alloc).expect("fragment");
+            let input = crate::ok(lex(source, Edition::E2021, alloc));
             let mut first = check(capture, &input, Some(0));
             first.tokens.seal(blaze_id::ContentId([1; 32]));
             let via_tt = check("($t:tt)=>{$t}", &first.tokens, Some(0));
@@ -1286,7 +1286,7 @@ mod tests {
             ("($l:literal)=>{}; ($i:ident)=>{}", "true", 0),
             ("($l:literal)=>{}; ($i:ident)=>{}", "false", 0),
         ] {
-            let input = lex(input, Edition::E2021, alloc).expect("identifier");
+            let input = crate::ok(lex(input, Edition::E2021, alloc));
             check(body, &input, Some(arm));
         }
     }
@@ -1298,28 +1298,28 @@ mod tests {
         let ctx = Ctx::root(ed);
         for (name, source, arm) in [("sep", "a 'sep b", 0), ("r#sep", "a 'r#sep b", 1)] {
             let mut input = TokenStream::new_in(alloc);
-            input.ident("a", ctx).unwrap();
-            input.ident(name, ctx).unwrap();
-            input.ident("b", ctx).unwrap();
+            crate::ok(input.ident("a", ctx));
+            crate::ok(input.ident(name, ctx));
+            crate::ok(input.ident("b", ctx));
             check("($($i:ident)sep*)=>{}; ($($i:ident)r#sep*)=>{}", &input, Some(arm));
 
             let mut lifetime = TokenStream::new_in(alloc);
-            lifetime.ident("a", ctx).unwrap();
-            lifetime.punct('\'', Spacing::Joint, ctx).unwrap();
-            lifetime.ident(name, ctx).unwrap();
-            lifetime.ident("b", ctx).unwrap();
-            let lexed = lex(source, ed, alloc).expect("lifetime separator");
+            crate::ok(lifetime.ident("a", ctx));
+            crate::ok(lifetime.punct('\'', Spacing::Joint, ctx));
+            crate::ok(lifetime.ident(name, ctx));
+            crate::ok(lifetime.ident("b", ctx));
+            let lexed = crate::ok(lex(source, ed, alloc));
             assert_eq!(lexed, lifetime);
             check("($($i:ident)'sep*)=>{}; ($($i:ident)'r#sep*)=>{}", &lifetime, Some(arm));
         }
-        let input = lex("a true b", ed, alloc).expect("boolean separator");
+        let input = crate::ok(lex("a true b", ed, alloc));
         check("($($i:ident)\"true\"*)=>{}; ($($t:tt)*)=>{}", &input, Some(1));
     }
 
     #[test]
     fn lifetime_diagnostic_preserves_both_raw_prefixes() {
         let alloc = blaze_own::testing::heap().alloc();
-        let input = lex("a 'r#found b", Edition::E2021, alloc).expect("lifetime separator");
+        let input = crate::ok(lex("a 'r#found b", Edition::E2021, alloc));
         let out = check("($($i:ident)'r#wanted*)=>{}", &input, None);
         let [Diagnostic::NoRuleMatched { token: Some(token), expected, .. }] = &out.diagnostics[..]
         else {

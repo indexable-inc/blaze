@@ -14,6 +14,8 @@
 #[path = "rules_compare/compare.rs"]
 mod compare;
 
+use compare::{count, ok, wide};
+
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -38,7 +40,7 @@ static BYTES: AtomicU64 = AtomicU64::new(0);
 // uses only non-allocating, non-panicking atomic operations.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        BYTES.fetch_add(layout.size() as u64, Ordering::Relaxed);
+        BYTES.fetch_add(u64::try_from(layout.size()).unwrap_or(u64::MAX), Ordering::Relaxed);
         // SAFETY: forward the caller's valid nonzero layout and return System's pointer unchanged.
         unsafe { System.alloc(layout) }
     }
@@ -47,12 +49,12 @@ unsafe impl GlobalAlloc for Counting {
         unsafe { System.dealloc(ptr, layout) }
     }
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        BYTES.fetch_add(layout.size() as u64, Ordering::Relaxed);
+        BYTES.fetch_add(u64::try_from(layout.size()).unwrap_or(u64::MAX), Ordering::Relaxed);
         // SAFETY: System zeroes the caller's valid nonzero layout on success.
         unsafe { System.alloc_zeroed(layout) }
     }
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        BYTES.fetch_add(new_size.saturating_sub(layout.size()) as u64, Ordering::Relaxed);
+        BYTES.fetch_add(u64::try_from(new_size.saturating_sub(layout.size())).unwrap_or(u64::MAX), Ordering::Relaxed);
         // SAFETY: System owns the live allocation. Its original layout and the
         // caller's valid nonzero replacement size are passed through unchanged.
         unsafe { System.realloc(ptr, layout, new_size) }
@@ -139,8 +141,8 @@ enum Baseline {
 fn last_ident(stream: &TokenStream<'_>, start: u32, end: u32) -> Option<String> {
     (start..end)
         .rev()
-        .find(|&at| matches!(stream.tokens()[at as usize].kind, TokenKind::Ident { .. }))
-        .map(|at| stream.text_at(at as usize).to_owned())
+        .find(|&at| matches!(stream.tokens()[wide(at)].kind, TokenKind::Ident { .. }))
+        .map(|at| stream.text_at(wide(at)).to_owned())
 }
 
 fn leak<T>(value: T) -> &'static T {
@@ -152,7 +154,7 @@ fn main() {
     // taken from the OS here, kept for the process's life since the leaked rows below hold
     // what it made, and handed down.
     let frame: &'static blaze_mem::Frame =
-        leak(blaze_mem::Frame::with_reserve(1 << 36, blaze_mem::Tag::Expand).expect("the entry's frame"));
+        leak(ok(blaze_mem::Frame::with_reserve(1 << 36, blaze_mem::Tag::Expand)));
     let erased: &'static blaze_own::Erased<&'static blaze_mem::Frame> = leak(blaze_own::Erased::new(frame));
     let alloc: Alloc<'static> = erased.handle();
     // The panic and its frames on stdout, which the run prints whole.
@@ -203,18 +205,16 @@ fn main() {
             let stream: &'static TokenStream<'static> = leak(stream);
             let file = paths.len();
             paths.push(path);
-            let found = find_calls(stream, alloc).expect("the calls are listed");
+            let found = ok(find_calls(stream, alloc));
             for call in found.iter() {
                 let inner = call.inner();
-                let input = stream
-                    .copy_in(inner.start as usize..inner.end as usize, alloc)
-                    .expect("a call's input copies");
+                let input = ok(stream.copy_in(wide(inner.start)..wide(inner.end), alloc));
                 match call.kind {
                     NestedKind::MacroRules => {
                         let Some(name_at) = call.name else { continue };
                         let at = DefAt {
                             site: DefSite {
-                                krate: CrateItemKey(ContentId([u8::try_from(krate + 1).expect("three crates"); 32])),
+                                krate: CrateItemKey(ContentId([ok(u8::try_from(krate + 1)); 32])),
                                 module: None,
                             },
                             edition: Edition::E2024,
@@ -226,7 +226,7 @@ fn main() {
                         match prepare(def) {
                             Ok(prepared) => defs.push(Def {
                                 krate,
-                                name: stream.text_at(name_at as usize).to_owned(),
+                                name: stream.text_at(wide(name_at)).to_owned(),
                                 prepared,
                             }),
                             Err(_) => refused_defs += 1,
@@ -307,7 +307,7 @@ fn main() {
                     let Some(name) = last_ident(&exp.tokens, nested.path.start, nested.path.end) else { continue };
                     let inner = nested.inner();
                     let Ok(mut input) =
-                        exp.tokens.copy_in(inner.start as usize..inner.end as usize, alloc)
+                        exp.tokens.copy_in(wide(inner.start)..wide(inner.end), alloc)
                     else {
                         continue;
                     };
@@ -341,11 +341,11 @@ fn main() {
         }
         match mode {
             Baseline::Record => {
-                std::fs::write(path, &lines).expect("the baseline is written");
+                ok(std::fs::write(path, &lines));
                 println!("rules_core: recorded {} definitions' digests in {}", defs.len(), path.display());
             }
             Baseline::Check => {
-                let recorded = std::fs::read_to_string(path).expect("the baseline is read");
+                let recorded = ok(std::fs::read_to_string(path));
                 let differ: Vec<(&str, &str)> = recorded
                     .lines()
                     .zip(lines.lines())
@@ -392,7 +392,7 @@ fn main() {
         }
         let secs = start.elapsed().as_secs_f64().max(1e-9);
         let bytes = BYTES.load(Ordering::Relaxed).wrapping_sub(bytes0);
-        (n as f64 / secs, bytes as f64 / n as f64, secs)
+        (count(n) / secs, count(bytes) / count(n), secs)
     };
     if only {
         // For a sampling profiler: the expansions alone.
@@ -439,8 +439,8 @@ fn main() {
             Ok(Expanded::NeedsExpanded(_)) | Err(_) => 0,
         })
         .sum();
-    let floor_bytes = exact as f64 / results.len() as f64;
-    let floor_rate = n as f64 / floor_secs;
+    let floor_bytes = count(exact) / count(results.len());
+    let floor_rate = count(n) / floor_secs;
     println!("rules_core cost over {} calls x {reps}:", pairs.len());
     println!("  expand: {rate:.0} expansions/s, {bytes:.0} bytes allocated a call ({secs:.2} s)");
     println!(

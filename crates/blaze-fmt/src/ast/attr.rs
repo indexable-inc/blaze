@@ -697,31 +697,55 @@ pub trait AttributeExt: Debug + 'static {
 }
 
 // The inherent API mirrors AttributeExt except for the boolean doc comment query.
-macro_rules! forward_attribute {
-    ($($(#[$attr:meta])* $name:ident($($arg:ident: $ty:ty),*) -> $ret:ty;)+) => {
-        $(
-            $(#[$attr])*
-            pub fn $name(&self, $($arg: $ty),*) -> $ret {
-                AttributeExt::$name(self, $($arg),*)
-            }
-        )+
-    };
-}
-
 impl Attribute {
-    forward_attribute! {
-        name() -> Option<Symbol>;
-        meta_item_list() -> Option<ThinVec<MetaItemInner>>;
-        value_str() -> Option<Symbol>;
-        value_span() -> Option<Span>;
-        path_matches(name: &[Symbol]) -> bool;
-        #[inline] has_name(name: Symbol) -> bool;
-        #[inline] has_any_name(names: &[Symbol]) -> bool;
-        is_word() -> bool;
-        path() -> Vec<Symbol>;
-        doc_str() -> Option<Symbol>;
-        is_proc_macro_attr() -> bool;
-        doc_str_and_fragment_kind() -> Option<(Symbol, DocFragmentKind, Span)>;
+    pub fn name(&self) -> Option<Symbol> {
+        AttributeExt::name(self)
+    }
+
+    pub fn meta_item_list(&self) -> Option<ThinVec<MetaItemInner>> {
+        AttributeExt::meta_item_list(self)
+    }
+
+    pub fn value_str(&self) -> Option<Symbol> {
+        AttributeExt::value_str(self)
+    }
+
+    pub fn value_span(&self) -> Option<Span> {
+        AttributeExt::value_span(self)
+    }
+
+    pub fn path_matches(&self, name: &[Symbol]) -> bool {
+        AttributeExt::path_matches(self, name)
+    }
+
+    #[inline]
+    pub fn has_name(&self, name: Symbol) -> bool {
+        AttributeExt::has_name(self, name)
+    }
+
+    #[inline]
+    pub fn has_any_name(&self, names: &[Symbol]) -> bool {
+        AttributeExt::has_any_name(self, names)
+    }
+
+    pub fn is_word(&self) -> bool {
+        AttributeExt::is_word(self)
+    }
+
+    pub fn path(&self) -> Vec<Symbol> {
+        AttributeExt::path(self)
+    }
+
+    pub fn doc_str(&self) -> Option<Symbol> {
+        AttributeExt::doc_str(self)
+    }
+
+    pub fn is_proc_macro_attr(&self) -> bool {
+        AttributeExt::is_proc_macro_attr(self)
+    }
+
+    pub fn doc_str_and_fragment_kind(&self) -> Option<(Symbol, DocFragmentKind, Span)> {
+        AttributeExt::doc_str_and_fragment_kind(self)
     }
 
     pub fn is_doc_comment(&self) -> bool {

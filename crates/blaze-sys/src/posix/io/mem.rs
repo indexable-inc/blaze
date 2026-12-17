@@ -54,7 +54,10 @@ pub use crate::linux::MapFlags;
 pub use crate::linux::Advice;
 
 #[cfg(target_os = "macos")]
-pub use on_macos::*;
+pub use on_macos::{
+    Advice, MapFlags, MapFlagsDomain, MsyncFlags, MsyncFlagsDomain, Prot, ProtDomain, madvise,
+    mmap, mmap_anonymous, mprotect, munmap,
+};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 impl MapFlags {

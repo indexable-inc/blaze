@@ -377,6 +377,7 @@ mod tests {
     use core::mem::MaybeUninit;
     use std::vec::Vec;
 
+    use crate::test_support::ok;
     use super::{ChildEntry, MIN_STACK, StartFailed, start_on_stack};
     use crate::Path;
     use crate::linux::probe::KernelFacts;
@@ -414,7 +415,7 @@ mod tests {
     /// written, its mask as before, and the exit status by the pidfd.
     #[test]
     fn every_form_runs_the_entry_on_its_stack() {
-        let facts = KernelFacts::probe().unwrap();
+        let facts = ok(KernelFacts::probe());
         let mut ran = 0;
         for form in StartProcess::ALL {
             if !form.available(&facts) {
@@ -426,11 +427,11 @@ mod tests {
             for (entry, code, value) in cases {
                 let mut stack = stack();
                 let mut record = Record { value: 0 };
-                let mask = rt_sigprocmask(MaskHow::Block, SigSet::EMPTY).unwrap();
+                let mask = ok(rt_sigprocmask(MaskHow::Block, SigSet::EMPTY));
                 // SAFETY: both tiny entries fit the 64 KiB stack, write only a u64,
                 // leave signals blocked and exit via the raw syscall or trampoline.
-                let launched = unsafe { start_on_stack(form, &mut stack, entry, &mut record) }.unwrap();
-                assert_eq!(rt_sigprocmask(MaskHow::Block, SigSet::EMPTY).unwrap(), mask, "{form:?}: mask restored");
+                let launched = ok(unsafe { start_on_stack(form, &mut stack, entry, &mut record) });
+                assert_eq!(ok(rt_sigprocmask(MaskHow::Block, SigSet::EMPTY)), mask, "{form:?}: mask restored");
                 assert_eq!(record.value, value, "{form:?}: the child's write");
                 let waited = waitid(Children::Pidfd(launched.pidfd.fd()), WaitOptions::EXITED);
                 assert_eq!(waited, Ok(Some(Waited { pid: launched.pid, ended: Ended::Exited(code) })), "{form:?}");
@@ -461,7 +462,7 @@ mod tests {
     /// Every form's child can exec a program, whose status the parent waits for.
     #[test]
     fn every_form_execs_a_program() {
-        let facts = KernelFacts::probe().unwrap();
+        let facts = ok(KernelFacts::probe());
         let argv = [Arg::new(c"/bin/sh"), Arg::new(c"-c"), Arg::new(c"exit 0"), Arg::END];
         let envp = [Arg::END];
         for form in StartProcess::ALL {
@@ -470,10 +471,10 @@ mod tests {
                 continue;
             }
             let mut stack = stack();
-            let mut exec = Exec { argv: Args::new(&argv).unwrap(), envp: Args::new(&envp).unwrap(), errno: 0 };
+            let mut exec = Exec { argv: ok(Args::new(&argv)), envp: ok(Args::new(&envp)), errno: 0 };
             // SAFETY: exec_sh fits the 64 KiB stack and keeps signals blocked. It
             // only reads live argv/envp, calls raw execveat and stores a u16 on error.
-            let launched = unsafe { start_on_stack(form, &mut stack, exec_sh, &mut exec) }.unwrap();
+            let launched = ok(unsafe { start_on_stack(form, &mut stack, exec_sh, &mut exec) });
             let waited = waitid(Children::Pidfd(launched.pidfd.fd()), WaitOptions::EXITED);
             assert_eq!(exec.errno, 0, "{form:?}: the exec was refused");
             assert_eq!(waited, Ok(Some(Waited { pid: launched.pid, ended: Ended::Exited(0) })), "{form:?}");

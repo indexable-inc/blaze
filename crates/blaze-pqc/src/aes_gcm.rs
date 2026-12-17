@@ -647,8 +647,10 @@ impl Aes128Gcm {
         aad: &[u8],
         buf: &mut [u8],
     ) -> [u8; AES_GCM_TAG_LEN] {
-        self.try_seal_in_place(nonce, aad, buf)
-            .expect("GCM length limit exceeded")
+        match self.try_seal_in_place(nonce, aad, buf) {
+            Ok(tag) => tag,
+            Err(error) => panic!("GCM length limit exceeded: {error:?}"),
+        }
     }
 
     /// Seal with a unique nonce. Reject oversized inputs before modifying `buf`.
@@ -719,8 +721,10 @@ impl Aes256Gcm {
         aad: &[u8],
         buf: &mut [u8],
     ) -> [u8; AES_GCM_TAG_LEN] {
-        self.try_seal_in_place(nonce, aad, buf)
-            .expect("GCM length limit exceeded")
+        match self.try_seal_in_place(nonce, aad, buf) {
+            Ok(tag) => tag,
+            Err(error) => panic!("GCM length limit exceeded: {error:?}"),
+        }
     }
 
     /// Seal with a unique nonce. Reject oversized inputs before modifying `buf`.
@@ -1051,8 +1055,10 @@ impl ChaCha20Poly1305 {
     /// 2^32 − 1 ChaCha20 blocks are needed.
     #[must_use]
     pub fn seal_in_place(&self, nonce: [u8; 12], aad: &[u8], buf: &mut [u8]) -> [u8; 16] {
-        self.try_seal_in_place(nonce, aad, buf)
-            .expect("ChaCha20-Poly1305 length limit exceeded")
+        match self.try_seal_in_place(nonce, aad, buf) {
+            Ok(tag) => tag,
+            Err(error) => panic!("ChaCha20-Poly1305 length limit exceeded: {error:?}"),
+        }
     }
 
     /// Seal with a unique nonce. Reject oversized inputs before modifying `buf`.
@@ -1215,7 +1221,10 @@ mod tests {
     use std::format;
     use std::vec::Vec;
 
-    use super::*;
+    use super::{
+        Aes128Gcm, Aes256Gcm, AesGcmAuthError, CascadedAead, ChaCha20Poly1305, TagLengths,
+        sub_bytes, verify_tag,
+    };
     use crate::decode_hex;
 
     #[test]
@@ -1243,7 +1252,9 @@ mod tests {
     #[test]
     fn aead_counter_and_aad_limits() {
         let max = (1usize << 36) - 32;
-        let lengths = TagLengths::gcm(max - 16, max, 16).unwrap();
+        let Ok(lengths) = TagLengths::gcm(max - 16, max, 16) else {
+            panic!("maximum GCM lengths rejected");
+        };
         assert_eq!(lengths.aad, ((1u64 << 39) - 256).to_be_bytes());
         assert_eq!(lengths.text, lengths.aad);
         assert!(TagLengths::gcm(max - 15, 0, 16).is_err());
@@ -1465,7 +1476,9 @@ mod tests {
                 .map(|i| u8::try_from((i * 31 + 7) & 0xff).unwrap_or(0))
                 .collect();
             let mut buf = pt.clone();
-            let tag = aead.try_seal_in_place(nonce, aad, &mut buf).expect("valid input lengths");
+            let Ok(tag) = aead.try_seal_in_place(nonce, aad, &mut buf) else {
+                panic!("valid input length {len} rejected");
+            };
             if len > 0 {
                 assert_ne!(buf, pt);
             }
@@ -1524,7 +1537,9 @@ mod tests {
         let pt = b"confidential cascaded payload";
 
         let mut ct = *pt;
-        let tag = aead.try_seal_in_place(nonce, aad, &mut ct).expect("valid input lengths");
+        let Ok(tag) = aead.try_seal_in_place(nonce, aad, &mut ct) else {
+            panic!("valid input lengths rejected");
+        };
 
         // 1. Tamper outer tag only: honest code rejects; skipping outer check lets inner succeed!
         let mut bad_outer = tag;
@@ -1547,7 +1562,9 @@ mod tests {
         let mut forged_inner = [0u8; 16];
         forged_inner.copy_from_slice(&tag[..16]);
         forged_inner[0] ^= 0x01;
-        let lengths = TagLengths::gcm(aad.len(), ct.len(), 16).unwrap();
+        let Ok(lengths) = TagLengths::gcm(aad.len(), ct.len(), 16) else {
+            panic!("valid GCM lengths rejected");
+        };
         let matching_outer = aead.aes.state.compute_tag(nonce, Some(&forged_inner), aad, &ct, lengths);
         let mut forged_tag = [0u8; 32];
         forged_tag[..16].copy_from_slice(&forged_inner);

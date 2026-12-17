@@ -284,21 +284,19 @@ pub(crate) fn each_fd(
 mod tests {
     use std::os::unix::fs::MetadataExt as _;
 
-    use super::*;
+    use super::{DirName, FileName, Meta, Path, Stamp, each, entries};
+    use crate::{ok, some};
 
     // That `getattrlistbulk` resolves at run time is `raw`'s test, beside the call.
 
     /// The listing by `readdir` and one `lstat` per name: what the bulk call must equal.
     fn by_stat(dir: &Path, name: &FileName) -> Vec<(FileName, Stamp)> {
         let ns = crate::fs::stamp_ns;
-        let mut found: Vec<_> = std::fs::read_dir(dir)
-            .unwrap()
+        let mut found: Vec<_> = ok(std::fs::read_dir(dir))
             .map(|entry| {
-                let entry = entry.unwrap();
-                let meta = std::fs::symlink_metadata(entry.path()).unwrap();
-                let file =
-                    FileName::new(&format!("{name}/{}", entry.file_name().to_str().unwrap()))
-                        .unwrap();
+                let entry = ok(entry);
+                let meta = ok(std::fs::symlink_metadata(entry.path()));
+                let file = some(FileName::new(&format!("{name}/{}", some(entry.file_name().to_str()))));
                 let stamp = Stamp {
                     ino: meta.ino(),
                     size: meta.size(),
@@ -322,33 +320,31 @@ mod tests {
         use std::os::unix::fs::PermissionsExt as _;
         let root = crate::temp::TempDir::for_test("blaze-fs-bulk-");
         let dir = root.join("listed");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("empty"), b"").unwrap();
-        std::fs::write(dir.join("small.rs"), b"fn f() {}").unwrap();
-        std::fs::write(dir.join("large"), vec![7; 300_000]).unwrap();
-        std::fs::write(dir.join("sealed"), b"sealed").unwrap();
-        std::fs::set_permissions(dir.join("sealed"), std::fs::Permissions::from_mode(0o444))
-            .unwrap();
-        std::fs::write(dir.join("run.sh"), b"#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(dir.join("run.sh"), std::fs::Permissions::from_mode(0o755))
-            .unwrap();
-        std::fs::create_dir(dir.join("none")).unwrap();
-        std::fs::create_dir(dir.join("some")).unwrap();
+        ok(std::fs::create_dir_all(&dir));
+        ok(std::fs::write(dir.join("empty"), b""));
+        ok(std::fs::write(dir.join("small.rs"), b"fn f() {}"));
+        ok(std::fs::write(dir.join("large"), vec![7; 300_000]));
+        ok(std::fs::write(dir.join("sealed"), b"sealed"));
+        ok(std::fs::set_permissions(dir.join("sealed"), std::fs::Permissions::from_mode(0o444)));
+        ok(std::fs::write(dir.join("run.sh"), b"#!/bin/sh\n"));
+        ok(std::fs::set_permissions(dir.join("run.sh"), std::fs::Permissions::from_mode(0o755)));
+        ok(std::fs::create_dir(dir.join("none")));
+        ok(std::fs::create_dir(dir.join("some")));
         for n in 0..5 {
-            std::fs::write(dir.join("some").join(format!("f{n}")), b"x").unwrap();
+            ok(std::fs::write(dir.join("some").join(format!("f{n}")), b"x"));
         }
-        std::os::unix::fs::symlink("small.rs", dir.join("link")).unwrap();
-        std::os::unix::fs::symlink("nowhere/at/all", dir.join("dangling")).unwrap();
+        ok(std::os::unix::fs::symlink("small.rs", dir.join("link")));
+        ok(std::os::unix::fs::symlink("nowhere/at/all", dir.join("dangling")));
         // std's `mkfifo` is unstable, and this module makes no raw calls.
         let fifo = dir.join("fifo");
-        assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+        assert!(ok(std::process::Command::new("mkfifo").arg(&fifo).status()).success());
         // More than one buffer's worth: some 100 bytes an entry with a name this long.
         for n in 0..1500 {
             let long = format!("a-name-long-enough-to-fill-the-buffer-sooner-{n:05}.rs");
-            std::fs::write(dir.join(long), b"").unwrap();
+            ok(std::fs::write(dir.join(long), b""));
         }
-        let name = FileName::new("listed").unwrap();
-        let bulk = entries(&dir, &name.clone().into()).unwrap();
+        let name = some(FileName::new("listed"));
+        let bulk = ok(entries(&dir, &name.clone().into()));
         let stat = by_stat(&dir, &name);
         assert_eq!(bulk.len(), stat.len(), "the listings name different numbers of entries");
         for (at, stat) in stat.iter().enumerate() {
@@ -359,20 +355,20 @@ mod tests {
                 stat.0
             );
         }
-        let of = |leaf: &str| bulk.stamp(bulk.find(leaf).unwrap());
+        let of = |leaf: &str| bulk.stamp(some(bulk.find(leaf)));
         assert!(of("small.rs").is_file() && of("small.rs").size == 9);
         assert!(of("some").is_dir() && of("link").is_link() && of("dangling").is_link());
 
         // The walk of `Effect::List`, a bulk call per directory, says of each name what an
         // `lstat` says, the device the bulk call returns included, through the nested files.
-        let listed = super::super::list(&dir, &DirName::Named(name.clone())).unwrap();
+        let listed = ok(super::super::list(&dir, &DirName::Named(name.clone())));
         let mut walked = stat.clone();
-        walked.extend(by_stat(&dir.join("some"), &FileName::new("listed/some").unwrap()));
+        walked.extend(by_stat(&dir.join("some"), &some(FileName::new("listed/some"))));
         walked.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         assert_eq!(listed.len(), walked.len(), "the walk names different numbers of entries");
         for ((file, meta), (want, stamp)) in listed.iter().zip(&walked) {
             assert_eq!(file, want);
-            let lstat = std::fs::symlink_metadata(dir.join(&file.as_str()["listed/".len()..])).unwrap();
+            let lstat = ok(std::fs::symlink_metadata(dir.join(&file.as_str()["listed/".len()..])));
             assert_eq!(*meta, Meta::of(stamp, lstat.dev()), "the walk and lstat disagree on {file}");
             assert_ne!(meta.dev, 0, "no device for {file}");
         }
@@ -390,44 +386,42 @@ mod tests {
     fn listing_cost() {
         let pairs = |dir: &Path, name: &FileName| -> Vec<(FileName, Stamp)> {
             let mut found = Vec::new();
-            each(dir, |leaf, stamp, _| {
+            ok(each(dir, |leaf, stamp, _| {
                 found.push((super::super::child_name(name, leaf, || dir.join(leaf))?, stamp));
                 Ok(())
-            })
-            .unwrap();
+            }));
             found.sort_unstable_by(|a, b| a.0.cmp(&b.0));
             found
         };
         let best = |f: &mut dyn FnMut()| {
-            (0..20)
+            some((0..20)
                 .map(|_| {
                     let start = std::time::Instant::now();
                     f();
                     start.elapsed()
                 })
-                .min()
-                .unwrap()
+                .min())
         };
         let root = crate::temp::TempDir::for_test("blaze-fs-bulk-cost-");
         for n in [1_000, 10_000] {
             let dir = root.join(format!("d{n}"));
-            std::fs::create_dir_all(&dir).unwrap();
+            ok(std::fs::create_dir_all(&dir));
             // Created in an order that is not the sorted one.
             for at in 0..n {
-                std::fs::write(dir.join(format!("{:05}-file.rs", (at * 7919) % n)), b"").unwrap();
+                ok(std::fs::write(dir.join(format!("{:05}-file.rs", (at * 7919) % n)), b""));
             }
-            let name = FileName::new(&format!("d{n}")).unwrap();
+            let name = some(FileName::new(&format!("d{n}")));
             let listed: DirName = name.clone().into();
             // Interleaved, so the three see one state of the caches and the clock.
             let most = core::time::Duration::MAX;
             let (mut floor, mut columns, mut old) = (most, most, most);
             for _ in 0..5 {
-                floor = floor.min(best(&mut || each(&dir, |_, _, _| Ok(())).unwrap()));
-                columns = columns.min(best(&mut || drop(entries(&dir, &listed).unwrap())));
+                floor = floor.min(best(&mut || ok(each(&dir, |_, _, _| Ok(())))));
+                columns = columns.min(best(&mut || drop(ok(entries(&dir, &listed)))));
                 old = old.min(best(&mut || drop(pairs(&dir, &name))));
             }
-            let ((), floor_used) = blaze_alloc_count::measure(|| each(&dir, |_, _, _| Ok(())).unwrap());
-            let (listing, columns_used) = blaze_alloc_count::measure(|| entries(&dir, &listed).unwrap());
+            let ((), floor_used) = blaze_alloc_count::measure(|| ok(each(&dir, |_, _, _| Ok(()))));
+            let (listing, columns_used) = blaze_alloc_count::measure(|| ok(entries(&dir, &listed)));
             let (old_pairs, old_used) = blaze_alloc_count::measure(|| pairs(&dir, &name));
             assert_eq!(listing.len(), old_pairs.len());
             for (at, (file, stamp)) in old_pairs.iter().enumerate() {

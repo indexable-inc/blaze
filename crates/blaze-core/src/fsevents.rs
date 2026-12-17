@@ -1645,10 +1645,17 @@ pub(crate) fn fseventsd_keeps(long: Duration) {
 mod tests {
     use std::{
         collections::BTreeSet,
+        path::{Path, PathBuf},
         time::{Duration, Instant},
     };
 
-    use super::*;
+    use super::{
+        COOKIE_AREA, CORE_FOUNDATION, Frameworks, MAX_FSEVENTS_EXCLUSIONS, Started, Traced,
+        Watch, after_place, collect_exclusion_paths, fseventsd_keeps, is_under, open,
+        owner_is_dead, started, sweep_dead, symbol,
+    };
+    use crate::{ok, some};
+    use crate::{Completion, Cursor, DirName, Done, FileName, Journaled, Lost, Tag};
 
     /// The sweep of dead owners' cookie folders against the real kernel: this process's folder
     /// (its pid and its start) is kept; the same pid named with another start (a reused pid's
@@ -1658,7 +1665,7 @@ mod tests {
     fn a_dead_owners_cookie_folder_is_swept_and_a_live_ones_kept() {
         let root = root("sweep");
         let area = root.join(COOKIE_AREA);
-        let pid = u32::try_from(blaze_sys::posix::thread::getpid()).unwrap();
+        let pid = ok(u32::try_from(blaze_sys::posix::thread::getpid()));
         let Started::At(start) = started(pid) else { panic!("this process has no start") };
         let names = [
             (format!("{pid}-{start}-0"), true),
@@ -1668,7 +1675,7 @@ mod tests {
             ("12-ab-3".to_owned(), true),
         ];
         for (name, _) in &names {
-            std::fs::create_dir_all(area.join(name)).unwrap();
+            ok(std::fs::create_dir_all(area.join(name)));
         }
         for (name, _) in &names {
             assert!(area.join(name).exists(), "the control: {name} made");
@@ -1706,8 +1713,8 @@ mod tests {
     /// The guard removes it when the test ends.
     fn root(what: &str) -> crate::temp::TempDir {
         let root = crate::temp::TempDir::for_test(&format!("blaze-fsevents-{what}-"));
-        std::fs::create_dir_all(root.join("src")).unwrap();
-        std::fs::create_dir_all(root.join("target")).unwrap();
+        ok(std::fs::create_dir_all(root.join("src")));
+        ok(std::fs::create_dir_all(root.join("target")));
         root
     }
 
@@ -1718,7 +1725,7 @@ mod tests {
 
     fn watch(root: &Path) -> (Watch<Sink>, Heard) {
         let (send, heard) = crate::chan::bounded(1024);
-        (Watch::new(send, root).unwrap(), heard)
+        (ok(Watch::new(send, root)), heard)
     }
 
     /// Every symbol the driver finds at first use is in this OS's frameworks (rule 45): a
@@ -1752,11 +1759,11 @@ mod tests {
     fn hear_written(root: &Path, file: &str, heard: &Heard, tag: Tag) -> BTreeSet<FileName> {
         let mut files = BTreeSet::new();
         let deadline = Instant::now() + Duration::from_secs(10);
-        let wanted = FileName::new(file).unwrap();
+        let wanted = some(FileName::new(file));
         while !files.contains(&wanted) && Instant::now() < deadline {
-            std::fs::write(root.join("target/out"), b"not watched").unwrap();
-            std::fs::create_dir_all(root.join(file).parent().unwrap()).unwrap();
-            std::fs::write(root.join(file), b"fn f() {}").unwrap();
+            ok(std::fs::write(root.join("target/out"), b"not watched"));
+            ok(std::fs::create_dir_all(some(root.join(file).parent())));
+            ok(std::fs::write(root.join(file), b"fn f() {}"));
             while let Ok(completion) = heard.recv_timeout(Duration::from_millis(100)) {
                 assert_eq!(completion.tag, tag);
                 let Done::Changed { files: batch, .. } = completion.done else {
@@ -1778,18 +1785,18 @@ mod tests {
     fn a_file_written_under_the_watched_directory_is_heard_and_one_outside_is_not() {
         let root = root("watch");
         let (mut watch, heard) = watch(&root);
-        let dir = FileName::new("src").unwrap();
-        watch.start(&root, DirName::Named(dir.clone()), Tag(4)).unwrap();
+        let dir = some(FileName::new("src"));
+        ok(watch.start(&root, DirName::Named(dir.clone()), Tag(4)));
         let files = hear_written(&root, "src/deep/lib.rs", &heard, Tag(4));
         watch.stop(|tag| panic!("no flush was asked: {tag:?}"));
         assert!(files.iter().all(|it| it.is_under(&dir)), "{files:?}");
         // Nothing is told once it has stopped.
-        std::fs::write(root.join("src/after"), b"late").unwrap();
+        ok(std::fs::write(root.join("src/after"), b"late"));
         while let Ok(completion) = heard.recv_timeout(Duration::from_millis(200)) {
             let Done::Changed { files, .. } = completion.done else { panic!() };
-            assert!(!files.contains(&FileName::new("src/after").unwrap()), "{files:?}");
+            assert!(!files.contains(&some(FileName::new("src/after"))), "{files:?}");
         }
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     /// A watch stopped and started again, on another directory with another tag, hears that
@@ -1797,20 +1804,20 @@ mod tests {
     #[test]
     fn a_watch_started_again_hears_its_new_directory() {
         let root = root("again");
-        std::fs::create_dir_all(root.join("other")).unwrap();
+        ok(std::fs::create_dir_all(root.join("other")));
         let (mut watch, heard) = watch(&root);
-        watch.start(&root, DirName::Named(FileName::new("src").unwrap()), Tag(1)).unwrap();
+        ok(watch.start(&root, DirName::Named(some(FileName::new("src"))), Tag(1)));
         hear_written(&root, "src/a.rs", &heard, Tag(1));
         watch.stop(|_| {});
         while heard.try_recv().is_ok() {}
-        let other = FileName::new("other").unwrap();
-        watch.start(&root, DirName::Named(other.clone()), Tag(2)).unwrap();
+        let other = some(FileName::new("other"));
+        ok(watch.start(&root, DirName::Named(other.clone()), Tag(2)));
         let files = hear_written(&root, "other/b.rs", &heard, Tag(2));
         assert!(files.iter().all(|it| it.is_under(&other)), "{files:?}");
-        watch.flush(Tag(3)).unwrap();
+        ok(watch.flush(Tag(3)));
         watch.stop(|tag| assert_eq!(tag, Tag(3)));
         assert!(watch.flush(Tag(4)).is_err(), "a flush of a stopped watch");
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     /// The callback reads the watch's `Shared` at an address of its own, so a running watch
@@ -1819,15 +1826,15 @@ mod tests {
     fn a_running_watch_moved_goes_on_hearing() {
         let root = root("moved");
         let (mut watch, heard) = watch(&root);
-        watch.start(&root, DirName::Named(FileName::new("src").unwrap()), Tag(7)).unwrap();
+        ok(watch.start(&root, DirName::Named(some(FileName::new("src"))), Tag(7)));
         hear_written(&root, "src/before.rs", &heard, Tag(7));
         let mut moved = vec![watch];
         moved.reserve(64);
         hear_written(&root, "src/after.rs", &heard, Tag(7));
-        let mut watch = moved.pop().unwrap();
+        let mut watch = some(moved.pop());
         watch.stop(|_| {});
         drop(watch);
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     /// After a first stream has grown its buffers, a second stream's batches allocate nothing
@@ -1836,22 +1843,22 @@ mod tests {
     fn a_warm_watch_batch_allocates_only_its_payload() {
         let root = root("budget");
         let (mut watch, heard) = watch(&root);
-        watch.start(&root, DirName::Named(FileName::new("src").unwrap()), Tag(1)).unwrap();
+        ok(watch.start(&root, DirName::Named(some(FileName::new("src"))), Tag(1)));
         hear_written(&root, "src/warm.rs", &heard, Tag(1));
         watch.stop(|_| {});
         watch.take_overhead();
-        watch.start(&root, DirName::Named(FileName::new("src").unwrap()), Tag(1)).unwrap();
+        ok(watch.start(&root, DirName::Named(some(FileName::new("src"))), Tag(1)));
         hear_written(&root, "src/warm.rs", &heard, Tag(1));
         watch.stop(|_| {});
         assert_eq!(watch.take_overhead(), 0, "a warm batch allocates beyond its payload");
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     #[test]
     fn a_name_is_under_a_dir_as_file_name_is_under_says() {
-        let dir = FileName::new("src").unwrap();
+        let dir = some(FileName::new("src"));
         for name in ["src", "src/a", "srca", "sr", "src/a/b", "other/src"] {
-            let it = FileName::new(name).unwrap();
+            let it = some(FileName::new(name));
             assert_eq!(is_under(name, dir.as_str()), it.is_under(&dir), "{name:?}");
         }
     }
@@ -1881,7 +1888,7 @@ mod tests {
         tag: Tag,
     ) -> Option<Journaled> {
         let mut first = None;
-        watch.journal(root, DirName::Named(dir.clone()), since, tag, |it| first = Some(it)).unwrap();
+        ok(watch.journal(root, DirName::Named(dir.clone()), since, tag, |it| first = Some(it)));
         first
     }
 
@@ -1896,7 +1903,7 @@ mod tests {
         flush: Tag,
         mut last: Cursor,
     ) -> (BTreeSet<FileName>, Cursor, Vec<u64>) {
-        watch.flush(flush).unwrap();
+        ok(watch.flush(flush));
         let deadline = Instant::now() + Duration::from_secs(10);
         let mut told = BTreeSet::new();
         let mut cursors = Vec::new();
@@ -1994,20 +2001,20 @@ mod tests {
 
     fn resumed_after(what: &str, change: impl FnOnce(&Path)) -> Resumed {
         let root = root(what);
-        std::fs::create_dir_all(root.join("other")).unwrap();
-        let dir = FileName::new("src").unwrap();
+        ok(std::fs::create_dir_all(root.join("other")));
+        let dir = some(FileName::new("src"));
         let (mut watch, heard) = watch(&root);
         let first = journal(&mut watch, &root, &dir, Cursor::None, Tag(1));
         // The first batch comes at once, before any the stream hears.
-        let first = first.expect("the first batch, at once");
+        let Some(first) = first else { panic!("the first batch, at once") };
         assert_eq!((first.files.len(), first.lost.len(), first.caught_up), (0, 0, false));
         let (start, volume) = event(first.cursor);
-        let last = until_caught_up(&heard, Tag(1)).last().unwrap().cursor;
+        let last = some(until_caught_up(&heard, Tag(1)).last()).cursor;
         // The place is taken behind a barrier (`Journal`'s rule): a flush asked after the write
         // is told after the write's event, so the cursor of the batches before it is at or after
         // that event's ID. A cursor read from the last batch heard by some timeout may lag it.
-        let before = FileName::new("src/before.rs").unwrap();
-        std::fs::write(root.join("src/before.rs"), b"fn f() {}").unwrap();
+        let before = some(FileName::new("src/before.rs"));
+        ok(std::fs::write(root.join("src/before.rs"), b"fn f() {}"));
         let (live_told, place, cursors) = flushed(&watch, &heard, Tag(1), Tag(9), last);
         watch.stop(|_| {});
         let live = watch.take_trace();
@@ -2030,7 +2037,7 @@ mod tests {
         watch.stop(|_| {});
         evidence.push_str(&format!("\n  the resumed stream heard:{}\n  its batches: {batches:?}", traced(&watch.take_trace())));
         // The history, told up to and with the batch of HistoryDone, which may hold some of it.
-        let (done, history) = batches.split_last().unwrap();
+        let (done, history) = some(batches.split_last());
         assert!(done.caught_up && history.iter().all(|it| !it.caught_up), "{evidence}");
         assert!(batches.iter().all(|it| it.lost.is_empty() && it.whole.is_none()), "{evidence}");
         assert!(batches.iter().flat_map(|it| &it.files).all(|it| it.is_under(&dir) && *it != dir), "{evidence}");
@@ -2042,7 +2049,7 @@ mod tests {
             assert_eq!(sorted, batch.files, "{evidence}");
         }
         let told = batches.iter().flat_map(|it| it.files.iter().cloned()).collect();
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
         Resumed { told, place, evidence }
     }
 
@@ -2109,7 +2116,7 @@ mod tests {
 
     /// Of `told`, the judged names, in order.
     fn judged(told: &BTreeSet<FileName>) -> Vec<&'static str> {
-        JUDGED.into_iter().filter(|it| told.contains(&FileName::new(it).expect("a name"))).collect()
+        JUDGED.into_iter().filter(|it| told.contains(&some(FileName::new(it)))).collect()
     }
 
     /// The case on fseventsd: `resumed_after` writes `src/before.rs` before the place (the one
@@ -2119,8 +2126,8 @@ mod tests {
         let resumed = resumed_after(&format!("journal-{}", case.what), |root| {
             for change in case.changes {
                 match *change {
-                    Change::Write(file) => std::fs::write(root.join(file), file.as_bytes()).unwrap(),
-                    Change::MakeDir(dir) => std::fs::create_dir_all(root.join(dir)).unwrap(),
+                    Change::Write(file) => ok(std::fs::write(root.join(file), file.as_bytes())),
+                    Change::MakeDir(dir) => ok(std::fs::create_dir_all(root.join(dir))),
                 }
             }
         });
@@ -2225,7 +2232,7 @@ mod tests {
         (events, cookie)
     }
 
-    /// The case on [`Journal`]'s rule over a model of fseventsd: the command sees `seen`
+    /// The case on [`super::Journal`]'s rule over a model of fseventsd: the command sees `seen`
     /// written (it read the files after them), asks a flush (the cookie, its own event after
     /// them) and saves the place the batches before `Flushed` reached. A resume from the place
     /// is told, as FullHistory does, every event of the store's chunk that holds the place, from
@@ -2247,7 +2254,7 @@ mod tests {
             .iter()
             .filter(|(id, _)| plant == ResumePlant::Unfiltered || after_place(place, *id))
             .filter(|(_, name)| name.starts_with("src/"))
-            .map(|(_, name)| FileName::new(name).expect("a name"))
+            .map(|(_, name)| some(FileName::new(name)))
             .collect();
         let told = judged(&told);
         if let Some(file) = told.iter().copied().find(|it| !case.told.contains(it)) {
@@ -2310,10 +2317,10 @@ mod tests {
     #[test]
     fn a_cursor_of_another_store_or_past_now_is_lost_as_reset() {
         let root = root("reset");
-        let dir = FileName::new("src").unwrap();
+        let dir = some(FileName::new("src"));
         let (mut watch, _heard) = watch(&root);
         let first = journal(&mut watch, &root, &dir, Cursor::None, Tag(1));
-        let (now, volume) = event(first.unwrap().cursor);
+        let (now, volume) = event(some(first).cursor);
         watch.stop(|_| {});
         let cursors = [
             Cursor::FsEvents { event: 1, volume: [0xab; 16] },
@@ -2325,32 +2332,31 @@ mod tests {
             let tag = Tag(10 + crate::wide_len(n));
             let first = journal(&mut watch, &root, &dir, since, tag);
             watch.stop(|_| {});
-            let first = first.expect("the first batch, at once");
+            let Some(first) = first else { panic!("the first batch, at once") };
             assert_eq!((first.lost.as_slice(), first.whole), (&[][..], Some(Lost::Reset)), "{since:?}");
             assert!(first.files.is_empty() && !first.caught_up);
             let (event, of) = event(first.cursor);
             assert!(event >= now && event < u64::MAX - 1, "{since:?}: {event}");
             assert_eq!(of, volume);
         }
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     #[test]
     fn exclusion_paths_skip_cookies_respect_limit_and_include_gitignore_dirs() {
         let root = root("exclusions");
-        std::fs::create_dir_all(root.join("node_modules")).unwrap();
-        std::fs::create_dir_all(root.join(".venv")).unwrap();
-        std::fs::create_dir_all(root.join("dist")).unwrap();
-        std::fs::create_dir_all(root.join("extra1")).unwrap();
-        std::fs::create_dir_all(root.join("extra2")).unwrap();
-        std::fs::create_dir_all(root.join("extra3")).unwrap();
+        ok(std::fs::create_dir_all(root.join("node_modules")));
+        ok(std::fs::create_dir_all(root.join(".venv")));
+        ok(std::fs::create_dir_all(root.join("dist")));
+        ok(std::fs::create_dir_all(root.join("extra1")));
+        ok(std::fs::create_dir_all(root.join("extra2")));
+        ok(std::fs::create_dir_all(root.join("extra3")));
         let cookies_in_blaze = root.join(COOKIE_AREA).join("owner");
-        std::fs::create_dir_all(&cookies_in_blaze).unwrap();
-        std::fs::write(
+        ok(std::fs::create_dir_all(&cookies_in_blaze));
+        ok(std::fs::write(
             root.join(".gitignore"),
             "# comment\n!keep/\n*.log\nnode_modules/\n.venv/\ndist/\nextra1/\nextra2/\nextra3/\n",
-        )
-        .unwrap();
+        ));
 
         let excl = collect_exclusion_paths(&root, &cookies_in_blaze);
         assert!(excl.len() <= MAX_FSEVENTS_EXCLUSIONS, "must respect macOS 8-path cap: {excl:?}");
@@ -2371,36 +2377,40 @@ mod tests {
         let excl_outside = collect_exclusion_paths(&root, &cookies_outside);
         assert!(excl_outside.contains(&root.join(".blaze")), "when cookies are outside .blaze, exclude .blaze whole");
 
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     blaze_sim::kind_test! {
         process fn fsevents_exclusion_paths_suppress_target_and_git_events_while_keeping_src_and_cookies() {
             let root = root("excl-live");
-            std::fs::create_dir_all(root.join("src")).unwrap();
-            std::fs::create_dir_all(root.join("target/debug")).unwrap();
-            std::fs::create_dir_all(root.join(".git/objects")).unwrap();
+            ok(std::fs::create_dir_all(root.join("src")));
+            ok(std::fs::create_dir_all(root.join("target/debug")));
+            ok(std::fs::create_dir_all(root.join(".git/objects")));
 
             let (mut watch, heard) = watch(&root);
-            watch.start(&root, DirName::Root, Tag(1)).unwrap();
-            watch.flush(Tag(2)).unwrap();
+            ok(watch.start(&root, DirName::Root, Tag(1)));
+            ok(watch.flush(Tag(2)));
             loop {
-                let c = heard.recv_timeout(Duration::from_secs(5)).expect("initial flush timed out");
+                let c = match heard.recv_timeout(Duration::from_secs(5)) {
+                    Ok(completion) => completion,
+                    Err(error) => panic!("initial flush timed out: {error:?}"),
+                };
                 if c.tag == Tag(2) && matches!(c.done, Done::Flushed) {
                     break;
                 }
             }
 
-            std::fs::write(root.join("target/debug/noise.o"), b"noise").unwrap();
-            std::fs::write(root.join(".git/objects/noise"), b"git-noise").unwrap();
-            std::fs::write(root.join("src/lib.rs"), b"pub fn kept() {}\n").unwrap();
+            ok(std::fs::write(root.join("target/debug/noise.o"), b"noise"));
+            ok(std::fs::write(root.join(".git/objects/noise"), b"git-noise"));
+            ok(std::fs::write(root.join("src/lib.rs"), b"pub fn kept() {}\n"));
 
-            watch.flush(Tag(3)).unwrap();
+            ok(watch.flush(Tag(3)));
             let mut seen = Vec::new();
             loop {
-                let c = heard
-                    .recv_timeout(Duration::from_secs(5))
-                    .expect("second flush timed out (cookie suppressed?)");
+                let c = match heard.recv_timeout(Duration::from_secs(5)) {
+                    Ok(completion) => completion,
+                    Err(error) => panic!("second flush timed out (cookie suppressed?): {error:?}"),
+                };
                 if let Done::Changed { files, .. } = c.done {
                     for f in files {
                         seen.push(f.as_str().to_owned());
@@ -2418,7 +2428,7 @@ mod tests {
                 !seen.iter().any(|p| p.starts_with("target/") || p.starts_with(".git/")),
                 "FSEventStreamSetExclusionPaths MUST suppress target/ and .git/ events: {seen:?}"
             );
-            std::fs::remove_dir_all(root).unwrap();
+            ok(std::fs::remove_dir_all(root));
         }
     }
 }

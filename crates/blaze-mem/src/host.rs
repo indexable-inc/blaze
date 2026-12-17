@@ -206,7 +206,7 @@ mod tests {
                 };
                 let advise = cfg!(target_os = "linux") && available && safe;
                 let expected = if advise { Pages::Transparent } else { Pages::Base };
-                assert_eq!(pages_for(&host).expect("transparent policy"), expected, "{enabled} {defrag:?}");
+                assert_eq!(crate::ok(pages_for(&host)), expected, "{enabled} {defrag:?}");
             }
         }
     }
@@ -234,7 +234,7 @@ mod tests {
                     thp,
                     huge_pool_2m,
                 };
-                let pages = pages_for(&host).expect("`off` is honored on every host");
+                let pages = crate::ok(pages_for(&host));
                 assert_eq!(pages, Pages::Base, "{host:?}");
                 assert!(!pages.is_huge(), "{host:?}");
             }
@@ -246,7 +246,7 @@ mod tests {
             huge_pool_2m: None,
         };
         let expected = if cfg!(target_os = "linux") { Pages::Transparent } else { Pages::Base };
-        assert_eq!(pages_for(&offered).expect("the default"), expected);
+        assert_eq!(crate::ok(pages_for(&offered)), expected);
         assert_eq!(HugeChoice::from_setting("off"), Some(HugeChoice::Never));
         assert_eq!(HugeChoice::from_setting("always"), None);
     }

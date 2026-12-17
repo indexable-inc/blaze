@@ -222,40 +222,42 @@ fn name_of(pid: u32, n: u64, into: &mut [u8; 48]) -> &str {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{RunDirs, name_of};
 
     #[test]
-    fn a_run_directory_is_named_as_before_and_removed_with_what_is_in_it() {
+    fn a_run_directory_is_named_as_before_and_removed_with_what_is_in_it() -> std::io::Result<()> {
         let mut into = [0u8; 48];
         assert_eq!(name_of(4242, 7, &mut into), "4242-7");
         assert_eq!(name_of(u32::MAX, u64::MAX, &mut into), format!("{}-{}", u32::MAX, u64::MAX));
         assert_eq!(name_of(0, 0, &mut into), "0-0");
         let root = crate::temp::TempDir::for_test("blaze-iocp-rundirs-");
-        let mut dirs = RunDirs::new(root.path()).unwrap();
-        let made = dirs.make(3).unwrap();
+        let mut dirs = RunDirs::new(root.path())?;
+        let made = dirs.make(3)?;
         assert_eq!(made, root.join(".blaze-spawn").join(format!("{}-3", std::process::id())));
-        std::fs::create_dir_all(made.join("deep/er")).unwrap();
-        std::fs::write(made.join("deep/er/f"), b"x").unwrap();
-        std::fs::write(made.join("record"), b"read").unwrap();
-        let mut readonly = std::fs::metadata(made.join("record")).unwrap().permissions();
+        std::fs::create_dir_all(made.join("deep/er"))?;
+        std::fs::write(made.join("deep/er/f"), b"x")?;
+        std::fs::write(made.join("record"), b"read")?;
+        let mut readonly = std::fs::metadata(made.join("record"))?.permissions();
         readonly.set_readonly(true);
-        std::fs::set_permissions(made.join("record"), readonly).unwrap();
+        std::fs::set_permissions(made.join("record"), readonly)?;
         // Left over: made again, empty.
-        let again = dirs.make(3).unwrap();
+        let again = dirs.make(3)?;
         assert_eq!(again, made);
-        assert_eq!(std::fs::read_dir(&again).unwrap().count(), 0);
-        std::fs::write(again.join("report"), b"r").unwrap();
+        assert_eq!(std::fs::read_dir(&again)?.count(), 0);
+        std::fs::write(again.join("report"), b"r")?;
         dirs.remove(again);
         assert!(!made.exists());
-        assert_eq!(std::fs::read_dir(root.join(".blaze-spawn")).unwrap().count(), 0);
+        assert_eq!(std::fs::read_dir(root.join(".blaze-spawn"))?.count(), 0);
         // A warm make and remove: the path given back is the next one's.
         for n in 0..4 {
-            let ((), used) = blaze_alloc_count::measure(|| {
-                let dir = dirs.make(10 + n).unwrap();
+            let (result, used) = blaze_alloc_count::measure(|| {
+                let dir = dirs.make(10 + n)?;
                 dirs.remove(dir);
+                Ok::<_, std::io::Error>(())
             });
+            result?;
             assert_eq!(used.allocations, 0, "a warm run directory's make and remove");
         }
-        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(root)
     }
 }

@@ -24,7 +24,7 @@
 //! # The error numbers
 //!
 //! Each `libc::E*` constant is a variant of [`crate::Errno`] (a `libc::c_int` compared with one
-//! is `Errno::from_raw(code as u16)`):
+//! is `Errno::from_raw(u16::try_from(code)?)`):
 //!
 //! - replaces libc::EPERM: [`Errno::Perm`]; replaces libc::ENOENT: [`Errno::NoEnt`];
 //!   replaces libc::ESRCH: [`Errno::Srch`]; replaces libc::EINTR: [`Errno::Intr`];
@@ -77,7 +77,7 @@
 //!   replaces libc::EISCONN (blaze_sys::Errno::IsConn)
 //!   replaces libc::ECONNREFUSED (blaze_sys::Errno::ConnRefused)
 //!   replaces libc::EDQUOT (blaze_sys::Errno::DQuot)
-//!   A `libc::c_int` compared with one is `Errno::from_raw(code as u16)`.
+//!   A `libc::c_int` compared with one is `Errno::from_raw(u16::try_from(code)?)`.
 //!
 //! [`Errno::Perm`]: crate::Errno::Perm
 //! [`Errno::NoEnt`]: crate::Errno::NoEnt
@@ -135,7 +135,7 @@ use crate::Errno;
 
 mod exec;
 mod sched;
-// Not `stat`: the module would shadow the `stat` struct its glob re-exports.
+// Not `stat`: the module would shadow the `stat` struct it re-exports.
 mod status;
 mod wait;
 
@@ -145,13 +145,73 @@ mod elf;
 mod mach;
 
 #[cfg(target_os = "linux")]
-pub use elf::*;
-pub use exec::*;
+pub use elf::{
+    AT_NULL, Elf64_Addr, Elf64_Off, Elf64_Phdr, Elf64_Word, Elf64_Xword, PF_R, PF_X, PT_LOAD,
+    prctl_get_auxv,
+};
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub use elf::{
+    HWCAP_AES, HWCAP_ASIMD, HWCAP_ATOMICS, HWCAP_CRC32, HWCAP_PMULL, HWCAP_SHA1, HWCAP_SHA2,
+    HWCAP_SHA3, HWCAP_SHA512, HWCAP_SVE,
+};
+pub use exec::{change_dir, chdir, execve, fork, fork_atomic_swap, getenv, pause, unsetenv};
+#[cfg(target_os = "linux")]
+pub use exec::{
+    CLONE_NEWNET, CLONE_NEWUSER, CLONE_PIDFD, CLONE_VFORK, CLONE_VM, Namespaces, RemoteSlice,
+    execve_raw, process_vm_readv, unshare, unshare_namespaces,
+};
 #[cfg(target_os = "macos")]
-pub use mach::*;
-pub use sched::*;
-pub use status::*;
-pub use wait::*;
+pub use exec::{
+    POSIX_SPAWN_SETSIGDEF, POSIX_SPAWN_SETSIGMASK, SpawnActions, SpawnAttr, _NSGetArgc, _NSGetArgv,
+    _NSGetEnviron, execv, posix_spawn, posix_spawn_file_actions_adddup2,
+    posix_spawn_file_actions_destroy, posix_spawn_file_actions_init, posix_spawn_file_actions_t,
+    posix_spawnattr_destroy, posix_spawnattr_init, posix_spawnattr_setflags,
+    posix_spawnattr_setsigdefault, posix_spawnattr_setsigmask, posix_spawnattr_t,
+};
+#[cfg(target_os = "macos")]
+pub use mach::{
+    INI_IPV4, INI_IPV6, MACH_TASK_BASIC_INFO, MACH_TASK_BASIC_INFO_COUNT, PROC_PIDFDSOCKETINFO,
+    PROC_PIDFDVNODEPATHINFO, PROC_PIDLISTFDS, PROC_PIDTASKINFO, PROX_FDTYPE_SOCKET,
+    PROX_FDTYPE_VNODE, QOS_CLASS_BACKGROUND, QOS_CLASS_DEFAULT, QOS_CLASS_UNSPECIFIED,
+    QOS_CLASS_USER_INITIATED, QOS_CLASS_USER_INTERACTIVE, QOS_CLASS_UTILITY, SOCKINFO_IN,
+    SOCKINFO_TCP, THREAD_BASIC_INFO, THREAD_BASIC_INFO_COUNT, TH_STATE_RUNNING,
+    VM_FLAGS_SUPERPAGE_SIZE_2MB, VREG, kern_return_t, natural_t, qos_class_t,
+};
+pub use sched::{
+    PRIO_PROCESS, getpriority, load_average, priority_which_t, sched_yield, set_nice, setpriority,
+};
+#[cfg(target_os = "linux")]
+pub use sched::{PriorityOf, Sysinfo, sysinfo};
+#[cfg(target_os = "macos")]
+pub use sched::getloadavg;
+pub use status::{
+    AT_SYMLINK_NOFOLLOW, DT_DIR, DT_UNKNOWN, PATH_MAX, RenameFlags, RenameFlagsDomain,
+    STDOUT_FILENO, S_IFBLK, S_IFCHR, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK, Unlink,
+    change_mode, change_mode_at, change_owner, fchown, fgetxattr, fstat, fstatat, fstatfs, link_at,
+    major, make_dir_mode, make_fifo, makedev, minor, mkfifo, realpath, realpath_into, removexattr,
+    rename_at, rename_at_ex, setxattr, stat, stat_at, stat_fd, statfs, unlink_at,
+};
+#[cfg(target_os = "linux")]
+pub use status::{
+    FallocateFlags, FileAdvice, MNT_DETACH, MountFlags, POSIX_FADV_WILLNEED, RealPathError,
+    UnmountFlags, XattrFlags, advise_will_need, allocate, fadvise64, fallocate, fchownat, mknodat,
+    mount, umount2,
+};
+#[cfg(target_os = "macos")]
+pub use status::{
+    ATTR_BIT_MAP_COUNT, ATTR_CMN_ACCESSMASK, ATTR_CMN_CHGTIME, ATTR_CMN_DEVID, ATTR_CMN_FILEID,
+    ATTR_CMN_MODTIME, ATTR_CMN_NAME, ATTR_CMN_OBJTYPE, ATTR_CMN_RETURNED_ATTRS,
+    ATTR_DIR_DATALENGTH, ATTR_FILE_DATALENGTH, CloneFlags, CloneFlagsDomain, MNT_IGNORE_OWNERSHIP,
+    MNT_LOCAL, XATTR_CREATE, XATTR_REPLACE, attrgroup_t, attrlist, clone_file, clonefile, fchmod,
+    fchmodat, fclonefile_at, fclonefileat, fstore_t, getattrlistbulk, mkdir, radvisory, renameat,
+    stat_fs_fd, unlink, unlinkat, utimensat,
+};
+pub use wait::{
+    Ended, P_PID, WEXITED, WEXITSTATUS, WIFEXITED, WIFSIGNALED, WNOHANG, WNOWAIT, WTERMSIG,
+    WaitFlags, WaitFlagsDomain, WaitStatus, Waited, idtype_t, wait_id, wait_pid, waitpid,
+};
+#[cfg(target_os = "macos")]
+pub use wait::{wait4, wait_usage, waitid};
 
 /// A C call's `int` result: [`Errno`] (read from `errno`) where it is -1, the value otherwise.
 /// macOS: on Linux nothing here calls the C library, so there is no `errno` to read.

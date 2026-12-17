@@ -1087,7 +1087,7 @@ mod tests {
         DirectNetBackend, DirectNetHandler, DirectNetHandlerError, InMemoryDirectNet,
         NativeDirectNet,
     };
-    use crate::Address;
+    use crate::{Address, ok, some};
     use crate::handle::{Conn as ConnHandle, ExitKind, HandleError, LeakedHandles, TaskId};
     use crate::request::net::{
         Accept, CloseConn, Connect, ConnectOpts, Listen, ListenOpts, NetError, RecvInto,
@@ -1101,19 +1101,17 @@ mod tests {
         expected_len: usize,
         alloc: Alloc<'static>,
     ) -> DmaBuf<'static> {
-        let mut out = DmaBuf::with_capacity_in(ByteLen(u32::try_from(expected_len).unwrap()), alloc);
+        let mut out = DmaBuf::with_capacity_in(ByteLen(ok(u32::try_from(expected_len))), alloc);
         let mut buf = DmaBuf::with_capacity_in(ByteLen(64), alloc);
         while out.len() < expected_len {
             let remaining = (expected_len - out.len()).min(64);
             buf.resize_zero(remaining);
-            let filled = handler
+            let filled = ok(ok(handler
                 .perform(conn.recv_into(RecvIntoOpts { buf }), |p| {
                     let Perform::Answered(res) = p else { unreachable!() };
                     res
-                })
-                .unwrap()
-                .unwrap();
-            let n = usize::try_from(filled.filled.0).unwrap();
+                })));
+            let n = ok(usize::try_from(filled.filled.0));
             assert!(n > 0, "unexpected EOF after {} of {expected_len} bytes", out.len());
             out.append(&filled.buf.as_slice()[..n]);
             buf = filled.buf;
@@ -1131,19 +1129,17 @@ mod tests {
         with_brand(|brand| {
             let mut handler = DirectNetHandler::new(backend, TaskId(801), brand, alloc);
 
-            let listener = handler
+            let listener = ok(ok(handler
                 .perform(
                     Listen::new(ListenOpts {
-                        addr: Address::Tcp("127.0.0.1:0".parse().unwrap()),
+                        addr: Address::Tcp(ok("127.0.0.1:0".parse())),
                     }),
                     |p| {
                         let Perform::Answered(res) = p else { unreachable!() };
                         res
                     },
-                )
-                .unwrap()
-                .unwrap();
-            let bound_addr = handler.listener_addr(&listener).unwrap().clone();
+                )));
+            let bound_addr = ok(handler.listener_addr(&listener)).clone();
             match &bound_addr {
                 Address::Tcp(sock) => assert_ne!(sock.port(), 0, "ephemeral port must be non-zero"),
                 Address::Unix(_) | Address::Inherited { .. } => {
@@ -1151,23 +1147,19 @@ mod tests {
                 }
             }
 
-            let client = handler
+            let client = ok(ok(handler
                 .perform(Connect::new(ConnectOpts { addr: bound_addr }), |p| {
                     let Perform::Answered(res) = p else { unreachable!() };
                     res
-                })
-                .unwrap()
-                .unwrap();
-            let server = handler
+                })));
+            let server = ok(ok(handler
                 .perform(listener.accept(), |p| {
                     let Perform::Answered(res) = p else { unreachable!() };
                     res
-                })
-                .unwrap()
-                .unwrap();
+                })));
 
             // Client -> Server
-            let sent_req = handler
+            let sent_req = ok(ok(handler
                 .perform(
                     client.send_from(SendFromOpts {
                         buf: DmaBuf::from_slice_in(request_payload, alloc),
@@ -1176,15 +1168,13 @@ mod tests {
                         let Perform::Answered(res) = p else { unreachable!() };
                         res
                     },
-                )
-                .unwrap()
-                .unwrap();
+                )));
             sent_req.release();
 
             let server_got = recv_exact(&mut handler, &server, request_payload.len(), alloc);
 
             // Server -> Client reply
-            let sent_reply = handler
+            let sent_reply = ok(ok(handler
                 .perform(
                     server.send_from(SendFromOpts {
                         buf: DmaBuf::from_slice_in(reply_payload, alloc),
@@ -1193,24 +1183,21 @@ mod tests {
                         let Perform::Answered(res) = p else { unreachable!() };
                         res
                     },
-                )
-                .unwrap()
-                .unwrap();
+                )));
             sent_reply.release();
 
             let client_got = recv_exact(&mut handler, &client, reply_payload.len(), alloc);
 
             // Close client first and verify server observes clean EOF (0 bytes).
             assert_eq!(
-                handler
+                ok(handler
                     .perform(client.close(), |p| {
                         let Perform::Answered(res) = p else { unreachable!() };
                         res
-                    })
-                    .unwrap(),
+                    })),
                 Ok(())
             );
-            let eof = handler
+            let eof = ok(ok(handler
                 .perform(
                     server.recv_into(RecvIntoOpts {
                         buf: DmaBuf::with_capacity_in(ByteLen(16), alloc),
@@ -1219,30 +1206,26 @@ mod tests {
                         let Perform::Answered(res) = p else { unreachable!() };
                         res
                     },
-                )
-                .unwrap()
-                .unwrap();
+                )));
             assert_eq!(eof.filled, ByteLen(0));
             assert!(eof.buf.is_empty());
             eof.buf.release();
 
             // Close server and unlisten.
             assert_eq!(
-                handler
+                ok(handler
                     .perform(server.close(), |p| {
                         let Perform::Answered(res) = p else { unreachable!() };
                         res
-                    })
-                    .unwrap(),
+                    })),
                 Ok(())
             );
             assert_eq!(
-                handler
+                ok(handler
                     .perform(listener.unlisten(), |p| {
                         let Perform::Answered(res) = p else { unreachable!() };
                         res
-                    })
-                    .unwrap(),
+                    })),
                 Ok(())
             );
             assert_eq!(handler.finish_checked(), Ok(()));
@@ -1257,23 +1240,23 @@ mod tests {
         with_brand(|brand| {
             let task = TaskId(804);
             let mut handler = DirectNetHandler::new(&mut backend, task, brand, h.alloc());
-            let listener = handler.exec_listen(Listen::new(ListenOpts {
-                addr: Address::Tcp("127.0.0.1:0".parse().unwrap()),
-            })).unwrap().unwrap();
-            let addr = handler.listener_addr(&listener).unwrap().clone();
-            let client = handler.exec_connect(Connect::new(ConnectOpts { addr })).unwrap().unwrap();
-            let server = handler.exec_accept(listener.accept()).unwrap().unwrap();
+            let listener = ok(ok(handler.exec_listen(Listen::new(ListenOpts {
+                addr: Address::Tcp(ok("127.0.0.1:0".parse())),
+            }))));
+            let addr = ok(handler.listener_addr(&listener)).clone();
+            let client = ok(ok(handler.exec_connect(Connect::new(ConnectOpts { addr }))));
+            let server = ok(ok(handler.exec_accept(listener.accept())));
             let client_id = client.into_id();
-            let client_token = *handler.conns.get(client_id).unwrap();
-            let listener_token = *handler.listeners.get(listener.into_id()).unwrap();
+            let client_token = *ok(handler.conns.get(client_id));
+            let listener_token = *ok(handler.listeners.get(listener.into_id()));
             _ = server.into_id();
-            handler.backend_mut().close_conn(client_token).unwrap();
-            handler.backend_mut().unlisten(listener_token).unwrap();
+            ok(handler.backend_mut().close_conn(client_token));
+            ok(handler.backend_mut().unlisten(listener_token));
             // The backend token is gone. A zero-room receive only validates the handle.
-            let empty = handler.exec_recv_into(RecvInto {
+            let empty = ok(ok(handler.exec_recv_into(RecvInto {
                 conn: client_id,
                 buf: DmaBuf::with_capacity_in(ByteLen(0), h.alloc()),
-            }).unwrap().unwrap();
+            })));
             assert_eq!(empty.filled, ByteLen(0));
             empty.buf.release();
             assert_eq!(
@@ -1291,14 +1274,14 @@ mod tests {
         let mut backend = InMemoryDirectNet::new(h.alloc());
         with_brand(|brand| {
             let mut handler = DirectNetHandler::new(&mut backend, TaskId(803), brand, h.alloc());
-            let listener = handler.exec_listen(Listen::new(ListenOpts {
-                addr: Address::Tcp("127.0.0.1:0".parse().unwrap()),
-            })).unwrap().unwrap();
-            let addr = handler.listener_addr(&listener).unwrap().clone();
+            let listener = ok(ok(handler.exec_listen(Listen::new(ListenOpts {
+                addr: Address::Tcp(ok("127.0.0.1:0".parse())),
+            }))));
+            let addr = ok(handler.listener_addr(&listener)).clone();
             for _ in 0..256 {
-                let client = handler.exec_connect(Connect::new(ConnectOpts {
+                let client = ok(ok(handler.exec_connect(Connect::new(ConnectOpts {
                     addr: addr.clone(),
-                })).unwrap().unwrap();
+                }))));
                 _ = client.into_id();
             }
             assert!(matches!(
@@ -1321,26 +1304,26 @@ mod tests {
     fn unread_tail_does_not_retain_all_preceding_traffic() {
         let h = heap();
         let mut backend = InMemoryDirectNet::new(h.alloc());
-        let (listener, addr) = backend.listen(&Address::Tcp("127.0.0.1:0".parse().unwrap())).unwrap();
-        let client = backend.connect(&addr).unwrap();
-        let (server, _) = backend.accept(listener).unwrap();
+        let (listener, addr) = ok(backend.listen(&Address::Tcp(ok("127.0.0.1:0".parse()))));
+        let client = ok(backend.connect(&addr));
+        let (server, _) = ok(backend.accept(listener));
         assert_eq!(backend.send(client, &[0]), Ok(1));
         for byte in 1u8..=64 {
             assert_eq!(backend.send(client, &[byte]), Ok(1));
             let mut dst = [0];
             assert_eq!(backend.recv(server, &mut dst), Ok(1));
             assert_eq!(dst, [byte - 1]);
-            assert_eq!(backend.conns[backend.find_conn_idx(server).unwrap()].inbox.len(), 1);
+            assert_eq!(backend.conns[some(backend.find_conn_idx(server))].inbox.len(), 1);
         }
-        backend.close_conn(client).unwrap();
-        backend.close_conn(server).unwrap();
-        backend.unlisten(listener).unwrap();
+        ok(backend.close_conn(client));
+        ok(backend.close_conn(server));
+        ok(backend.unlisten(listener));
     }
 
     #[test]
     fn native_capacity_is_reserved_before_connect() {
         let mut native = NativeDirectNet::with_limits(1, 0);
-        let addr = Address::Tcp("127.0.0.1:0".parse().unwrap());
+        let addr = Address::Tcp(ok("127.0.0.1:0".parse()));
         assert!(matches!(
             native.connect(&addr),
             Err(NetError::Io { message, .. }) if message.contains("connection table full")
@@ -1397,48 +1380,41 @@ mod tests {
         with_brand(|brand| {
             let mut handler = DirectNetHandler::new(&mut in_mem, TaskId(802), brand, h.alloc());
 
-            let listener = handler
+            let listener = ok(ok(handler
                 .perform(
                     Listen::new(ListenOpts {
-                        addr: Address::Tcp("127.0.0.1:0".parse().unwrap()),
+                        addr: Address::Tcp(ok("127.0.0.1:0".parse())),
                     }),
                     |p| {
                         let Perform::Answered(res) = p else { unreachable!() };
                         res
                     },
-                )
-                .unwrap()
-                .unwrap();
-            let bound_addr = handler.listener_addr(&listener).unwrap().clone();
+                )));
+            let bound_addr = ok(handler.listener_addr(&listener)).clone();
 
-            let client = handler
+            let client = ok(ok(handler
                 .perform(Connect::new(ConnectOpts { addr: bound_addr }), |p| {
                     let Perform::Answered(res) = p else { unreachable!() };
                     res
-                })
-                .unwrap()
-                .unwrap();
-            let server = handler
+                })));
+            let server = ok(ok(handler
                 .perform(listener.accept(), |p| {
                     let Perform::Answered(res) = p else { unreachable!() };
                     res
-                })
-                .unwrap()
-                .unwrap();
+                })));
 
             // Close `client` cleanly, then verify stale handle reuse is rejected across Send/Recv/Close.
             let stale_conn = client.id();
             assert_eq!(
-                handler
+                ok(handler
                     .perform(client.close(), |p| {
                         let Perform::Answered(res) = p else { unreachable!() };
                         res
-                    })
-                    .unwrap(),
+                    })),
                 Ok(())
             );
 
-            let stale_send = handler
+            let stale_send = ok(handler
                 .perform(
                     SendFrom {
                         conn: stale_conn,
@@ -1448,8 +1424,7 @@ mod tests {
                         let Perform::Answered(res) = p else { unreachable!() };
                         res
                     },
-                )
-                .unwrap();
+                ));
             match stale_send {
                 Err(be) => {
                     assert!(matches!(be.error, NetError::StaleHandle(HandleError::Stale { .. })));
@@ -1461,7 +1436,7 @@ mod tests {
                 }
             }
 
-            let stale_recv = handler
+            let stale_recv = ok(handler
                 .perform(
                     RecvInto {
                         conn: stale_conn,
@@ -1471,8 +1446,7 @@ mod tests {
                         let Perform::Answered(res) = p else { unreachable!() };
                         res
                     },
-                )
-                .unwrap();
+                ));
             match stale_recv {
                 Err(be) => {
                     assert!(matches!(be.error, NetError::StaleHandle(HandleError::Stale { .. })));
@@ -1484,31 +1458,28 @@ mod tests {
                 }
             }
 
-            let stale_close = handler
+            let stale_close = ok(handler
                 .perform(CloseConn { conn: stale_conn }, |p| {
                     let Perform::Answered(res) = p else { unreachable!() };
                     res
-                })
-                .unwrap();
+                }));
             assert!(matches!(stale_close, Err(NetError::StaleHandle(HandleError::Stale { .. }))));
 
             // Close `listener` cleanly and verify stale Accept is rejected.
             let stale_listener = listener.id();
             assert_eq!(
-                handler
+                ok(handler
                     .perform(listener.unlisten(), |p| {
                         let Perform::Answered(res) = p else { unreachable!() };
                         res
-                    })
-                    .unwrap(),
+                    })),
                 Ok(())
             );
-            let stale_accept = handler
+            let stale_accept = ok(handler
                 .perform(Accept { listener: stale_listener }, |p| {
                     let Perform::Answered(res) = p else { unreachable!() };
                     res
-                })
-                .unwrap();
+                }));
             match stale_accept {
                 Err(NetError::StaleHandle(HandleError::Stale { .. })) => {}
                 Ok(conn) => {

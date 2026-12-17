@@ -147,10 +147,12 @@ pub enum X86Trap {
 
 /// Decodes x86-64 `ud2` (`0x0f 0x0b`) or `int3` (`0xcc`) from instruction bytes.
 pub const fn decode_x86_trap(bytes: [u8; 2]) -> Option<X86Trap> {
-    match bytes {
-        [0x0f, 0x0b] => Some(X86Trap::Ud2),
-        [0xcc, _] => Some(X86Trap::Int3),
-        _ => None,
+    if let [0x0f, 0x0b] = bytes {
+        Some(X86Trap::Ud2)
+    } else if let [0xcc, _] = bytes {
+        Some(X86Trap::Int3)
+    } else {
+        None
     }
 }
 
@@ -684,7 +686,11 @@ impl FaultReport {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        DecodedTrap, FaultContext, FaultLine, MAX_FAULT_FRAMES, TRAP_OUT_OF_FUEL, TRAP_UNREACHABLE,
+        TrapCode, X86Trap, decode_aarch64_brk, decode_x86_signal_trap, decode_x86_trap,
+        format_fault_line, trap_reason_name, walk_fault_frames,
+    };
 
     #[cfg(target_os = "macos")]
     #[test]
@@ -790,7 +796,7 @@ mod tests {
         };
         let mut line = FaultLine::new();
         format_fault_line(&mut line, &ctx);
-        let text = core::str::from_utf8(line.as_bytes()).expect("valid utf-8");
+        let text = crate::ok(core::str::from_utf8(line.as_bytes()));
         assert_eq!(
             text,
             "blaze fatal signal SIGTRAP pc=0x100001234 lr=0x100004200 sp=0x16fd00000 x0=0x2a si_addr=0x100001234 [brk #0xff02 UNREACHABLE] frames=[0x100004200, 0x100008800]\n"
@@ -804,7 +810,7 @@ mod tests {
         };
         let mut line = FaultLine::new();
         format_fault_line(&mut line, &fuel);
-        let text = core::str::from_utf8(line.as_bytes()).expect("valid utf-8");
+        let text = crate::ok(core::str::from_utf8(line.as_bytes()));
         assert!(text.contains("[brk #0xfe12 OUT_OF_FUEL]"));
     }
 

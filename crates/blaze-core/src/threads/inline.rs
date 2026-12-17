@@ -385,7 +385,8 @@ mod tests {
     const NAMES: [&str; 4] = ["a", "b", "d/c", "missing"];
 
     fn name(it: &str) -> FileName {
-        FileName::new(it).expect("a test's name is plain")
+        let Some(name) = FileName::new(it) else { panic!("a test's name is plain") };
+        name
     }
 
     /// One step: an effect of the table's inline set, and for a write, whether the inline side

@@ -348,16 +348,16 @@ mod tests {
     /// The planner's scenario: two owners of kind 0 claim at 0; A publishes at 5 ms, B never
     /// does. Returns what the ticks at 49, 50 and 60 ms named.
     fn two_owners(plant: WatchPlant) -> [std::vec::Vec<Hung>; 3] {
-        let mut watch = ClaimWatch::planted_in(4, plant, TestHeap).expect("a small watch");
+        let mut watch = crate::ok(ClaimWatch::planted_in(4, plant, TestHeap));
         let (a, b) = (At(3), At(11));
-        watch.claimed(a, TaskId(0), 0, Nanos(0)).expect("A claims");
-        watch.claimed(b, TaskId(1), 0, Nanos(0)).expect("B claims");
-        watch.published(a).expect("A publishes at 5 ms");
+        crate::ok(watch.claimed(a, TaskId(0), 0, Nanos(0)));
+        crate::ok(watch.claimed(b, TaskId(1), 0, Nanos(0)));
+        crate::ok(watch.published(a));
         [49 * MS, 50 * MS, 60 * MS].map(|now| {
             let alloc = heap().alloc();
             let mut out = LinearGuard::new(cap::Vec::<Hung>::new(), |v| v.drop_with(alloc));
             with alloc = alloc {
-                watch.tick(Nanos(now), deadline, &mut out).expect("a tick");
+                crate::ok(watch.tick(Nanos(now), deadline, &mut out));
             }
             out.as_slice().to_vec()
         })
@@ -365,13 +365,13 @@ mod tests {
 
     #[test]
     fn tick_commits_the_deadline_it_reserved_for() {
-        let mut watch = ClaimWatch::new_in(1, TestHeap).unwrap();
-        watch.claimed(At(0), TaskId(0), 0, Nanos(0)).unwrap();
+        let mut watch = crate::ok(ClaimWatch::new_in(1, TestHeap));
+        crate::ok(watch.claimed(At(0), TaskId(0), 0, Nanos(0)));
         let calls = core::cell::Cell::new(0u64);
         let alloc = heap().alloc();
         let mut out = LinearGuard::new(cap::Vec::<Hung>::new(), |v| v.drop_with(alloc));
         with alloc = alloc {
-            watch.tick(Nanos(0), |_| Nanos(calls.replace(calls.get() + 1)), &mut out).unwrap();
+            crate::ok(watch.tick(Nanos(0), |_| Nanos(calls.replace(calls.get() + 1)), &mut out));
         }
         assert_eq!(calls.get(), 1);
         assert_eq!(out.len(), 1);

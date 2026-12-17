@@ -2897,23 +2897,32 @@ unsafe impl blaze_own::BumpAlloc for SharedBump {}
 
 #[cfg(all(test, not(blaze_check)))]
 mod tests {
-    use super::*;
+    use core::{
+        mem::size_of,
+        ptr::NonNull,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    use super::{ExtentNode, LargeState, Root, RootOpts};
+    #[cfg(any(unix, windows))]
+    use super::{LARGE_WARM_BUDGET, LiveAtDrop, Tag};
+    use crate::{ok, some};
 
     #[test]
     fn leak_after_use_keeps_free_extent_separate_from_root() {
-        let root = Root::new(RootOpts { reserve: 1 << 20, ..RootOpts::TEST }).expect("root");
+        let root = ok(Root::new(RootOpts { reserve: 1 << 20, ..RootOpts::TEST }));
         let unit = 64 << 10;
-        let first = root.large_alloc(unit, unit).expect("first");
-        let pin = root.large_alloc(unit, unit).expect("pin");
+        let first = ok(root.large_alloc(unit, unit));
+        let pin = ok(root.large_alloc(unit, unit));
         root.large_dealloc(first, unit);
-        let leaked = Root::leak(root).expect("leak after use");
+        let leaked = ok(Root::leak(root));
         // The free extent at zero stays available. Neither it nor the next carve
         // may overlap the permanently borrowed Root object.
         let at = leaked.large_block_at(NonNull::from(leaked).cast::<u8>());
         assert_eq!(at, pin + unit);
-        let reused = leaked.large_alloc(unit, unit).expect("reuse");
+        let reused = ok(leaked.large_alloc(unit, unit));
         assert_eq!(reused, first);
-        let next = leaked.large_alloc(unit, unit).expect("next");
+        let next = ok(leaked.large_alloc(unit, unit));
         assert!(next >= at + size_of::<Root>());
         leaked.large_dealloc(next, unit);
         leaked.large_dealloc(reused, unit);
@@ -2927,7 +2936,7 @@ mod tests {
         let mut nodes = [ExtentNode::EMPTY; 5];
         let mut state = LargeState::empty();
         state.meta_base = NonNull::new(nodes.as_mut_ptr());
-        state.node_cap = u32::try_from(nodes.len()).expect("small metadata array");
+        state.node_cap = ok(u32::try_from(nodes.len()));
         for idx in 0..state.node_cap {
             state.free_node(idx);
         }
@@ -2937,8 +2946,8 @@ mod tests {
         state.insert_extent(2 * UNIT, UNIT, 1);
         assert!(state.has_node_capacity(2));
 
-        let first = state.avl_find_by_start(UNIT).expect("warm neighbor");
-        let second = state.avl_find_by_start(2 * UNIT).expect("purged neighbor");
+        let first = some(state.avl_find_by_start(UNIT));
+        let second = some(state.avl_find_by_start(2 * UNIT));
         let warm = state.detach_extent(first);
         let cold = state.detach_extent(second);
         let retained = [first, second, state.alloc_node()];
@@ -2964,7 +2973,7 @@ mod tests {
         assert_eq!((state.warm_free_bytes, state.cold_free_bytes), (2 * UNIT, UNIT));
         assert_eq!((state.carved, carved.load(Ordering::Acquire)), (5 * UNIT, 5 * UNIT));
         for (start, flag) in [(UNIT, 0), (2 * UNIT, 1), (3 * UNIT, 0)] {
-            let node = state.node(state.avl_find_by_start(start).expect("restored piece"));
+            let node = state.node(some(state.avl_find_by_start(start)));
             assert_eq!((node.len, node.purged), (UNIT, flag));
         }
     }
@@ -2972,17 +2981,16 @@ mod tests {
     #[cfg(any(unix, windows))]
     #[test]
     fn grow_releases_all_slots_after_reusing_purged_neighbor() {
-        let root = Root::new(RootOpts {
+        let root = ok(Root::new(RootOpts {
             reserve: 4 * LARGE_WARM_BUDGET,
             tag: Tag::Other,
             live_at_drop: LiveAtDrop::Refused,
-        })
-        .expect("root");
+        }));
         let unit = 64 << 10;
-        let at = root.large_alloc(unit, unit).expect("live block");
-        let warm = root.large_alloc(unit, unit).expect("warm neighbor");
-        let cold = root.large_alloc(LARGE_WARM_BUDGET, unit).expect("purgeable neighbor");
-        let pin = root.large_alloc(unit, unit).expect("pin");
+        let at = ok(root.large_alloc(unit, unit));
+        let warm = ok(root.large_alloc(unit, unit));
+        let cold = ok(root.large_alloc(LARGE_WARM_BUDGET, unit));
+        let pin = ok(root.large_alloc(unit, unit));
         root.large_dealloc(cold, LARGE_WARM_BUDGET);
         assert_eq!(root.purged(), LARGE_WARM_BUDGET);
         root.large_dealloc(warm, unit);
@@ -3007,6 +3015,7 @@ mod magazine_tests {
     use blaze_own::{DropWith, LinearGuard, cap};
 
     use super::{LiveAtDrop, Root, RootOpts, SHARDS, Shard, Tag};
+    use crate::{ok, some};
 
     #[test]
     fn root_sharded_magazines_multithread_alloc_cross_free_and_drop() {
@@ -3014,7 +3023,7 @@ mod magazine_tests {
         assert_eq!(align_of::<Shard>(), 128);
         assert!(size_of::<Root>() <= 64 << 10);
 
-        let root = Root::new(RootOpts::TEST).expect("test root");
+        let root = ok(Root::new(RootOpts::TEST));
         let shared = root.shared();
         const WORKERS: usize = 16;
         const ITERS: usize = 256;
@@ -3028,9 +3037,9 @@ mod magazine_tests {
                     let mut held = LinearGuard::new(items, |items| items.drop_with(local));
                     for round in 0..5usize {
                         let sz = [16usize, 64, 256, 512, 1024, 2048, 4096][(tid + round) % 7];
-                        let layout = Layout::from_size_align(sz, 16).expect("layout");
+                        let layout = ok(Layout::from_size_align(sz, 16));
                         for i in 0..96usize {
-                            let ptr = shared.allocate(layout).expect("alloc").cast::<u8>();
+                            let ptr = ok(shared.allocate(layout)).cast::<u8>();
                             let fill = u8::try_from((tid.wrapping_add(i).wrapping_add(round)) & 0xff).unwrap_or(0);
                             // SAFETY: `ptr` is uniquely owned and `sz` bytes long.
                             unsafe { core::ptr::write_bytes(ptr.as_ptr(), fill, sz) };
@@ -3049,9 +3058,9 @@ mod magazine_tests {
                         held.clear();
                     }
                     // Also churn short-lived allocations.
-                    let small = Layout::from_size_align(48, 16).expect("layout");
+                    let small = ok(Layout::from_size_align(48, 16));
                     for _ in 0..ITERS {
-                        let ptr = shared.allocate(small).expect("alloc").cast::<u8>();
+                        let ptr = ok(shared.allocate(small)).cast::<u8>();
                         // SAFETY: allocated above with `small`.
                         unsafe { shared.deallocate(ptr, small) };
                     }
@@ -3068,17 +3077,17 @@ mod magazine_tests {
         let (tx, rx) = mpsc::channel::<(core::sync::atomic::AtomicPtr<u8>, Layout)>();
         thread::scope(|scope| {
             let producer = scope.spawn(move || {
-                let layout = Layout::from_size_align(64, 16).expect("layout");
+                let layout = ok(Layout::from_size_align(64, 16));
                 for i in 0..200u8 {
-                    let ptr = shared.allocate(layout).expect("alloc").cast::<u8>();
+                    let ptr = ok(shared.allocate(layout)).cast::<u8>();
                     // SAFETY: live 64-byte block owned by producer until sent.
                     unsafe { core::ptr::write_bytes(ptr.as_ptr(), i, 64) };
-                    tx.send((core::sync::atomic::AtomicPtr::new(ptr.as_ptr()), layout)).expect("send");
+                    ok(tx.send((core::sync::atomic::AtomicPtr::new(ptr.as_ptr()), layout)));
                 }
             });
             let consumer = scope.spawn(move || {
                 for (expected, (sent, layout)) in rx.into_iter().enumerate() {
-                    let ptr = core::ptr::NonNull::new(sent.into_inner()).expect("non-null");
+                    let ptr = some(core::ptr::NonNull::new(sent.into_inner()));
                     let byte = u8::try_from(expected & 0xff).unwrap_or(0);
                     // SAFETY: receive synchronizes with the producer's full initialization and
                     // transfers its only pointer. The slice ends before deallocation.
@@ -3088,8 +3097,8 @@ mod magazine_tests {
                     unsafe { shared.deallocate(ptr, layout) };
                 }
             });
-            producer.join().expect("producer");
-            consumer.join().expect("consumer");
+            ok(producer.join());
+            ok(consumer.join());
         });
 
         let end = root.used();
@@ -3097,14 +3106,13 @@ mod magazine_tests {
         drop(root);
 
         // 3. Dropping a second Root while threads are still alive succeeds with zero TLS races.
-        let root2 = Root::new(RootOpts {
+        let root2 = ok(Root::new(RootOpts {
             reserve: 2 << 20,
             tag: Tag::Other,
             live_at_drop: LiveAtDrop::Refused,
-        })
-        .expect("root2");
-        let l = Layout::from_size_align(64, 16).expect("layout");
-        let p = root2.alloc().allocate(l).expect("alloc").cast::<u8>();
+        }));
+        let l = ok(Layout::from_size_align(64, 16));
+        let p = ok(root2.alloc().allocate(l)).cast::<u8>();
         // SAFETY: live block from `root2`.
         unsafe { root2.alloc().deallocate(p, l) };
         drop(root2);

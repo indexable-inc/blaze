@@ -189,7 +189,7 @@ impl Drop for Lowered {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{AFTER_ANSWER, Lowered, Qos, set_this_thread, this_thread};
 
     /// The after-answer class is `utility` (0x11); an unspecified thread is given back `default`.
     #[test]
@@ -209,32 +209,32 @@ mod tests {
     #[test]
     fn a_lowered_stretch_gives_back_the_class_on_every_way_out() {
         std::thread::scope(|scope| {
-            scope
+            let joined = scope
                 .spawn(|| {
-                    set_this_thread(Qos::UserInitiated, 0).unwrap();
+                    crate::ok(set_this_thread(Qos::UserInitiated, 0));
                     {
-                        let lowered = Lowered::at_most(Qos::Utility).unwrap();
+                        let lowered = crate::ok(Lowered::at_most(Qos::Utility));
                         assert_eq!(lowered.was(), Some(Qos::UserInitiated));
-                        assert_eq!(this_thread().unwrap().0, Qos::Utility, "lowered inside the stretch");
+                        assert_eq!(crate::ok(this_thread()).0, Qos::Utility, "lowered inside the stretch");
                     }
-                    assert_eq!(this_thread().unwrap().0, Qos::UserInitiated, "given back on a return");
+                    assert_eq!(crate::ok(this_thread()).0, Qos::UserInitiated, "given back on a return");
                     let unwound = std::panic::catch_unwind(|| {
-                        let _lowered = Lowered::at_most(Qos::Utility).unwrap();
-                        assert_eq!(this_thread().unwrap().0, Qos::Utility);
+                        let _lowered = crate::ok(Lowered::at_most(Qos::Utility));
+                        assert_eq!(crate::ok(this_thread()).0, Qos::Utility);
                         panic!("a job that fails inside the stretch");
                     });
                     assert!(unwound.is_err());
-                    assert_eq!(this_thread().unwrap().0, Qos::UserInitiated, "given back on a panic");
-                    set_this_thread(Qos::Background, 0).unwrap();
+                    assert_eq!(crate::ok(this_thread()).0, Qos::UserInitiated, "given back on a panic");
+                    crate::ok(set_this_thread(Qos::Background, 0));
                     {
-                        let lowered = Lowered::at_most(Qos::Utility).unwrap();
+                        let lowered = crate::ok(Lowered::at_most(Qos::Utility));
                         assert_eq!(lowered.was(), None);
-                        assert_eq!(this_thread().unwrap().0, Qos::Background, "never raised");
+                        assert_eq!(crate::ok(this_thread()).0, Qos::Background, "never raised");
                     }
-                    assert_eq!(this_thread().unwrap().0, Qos::Background);
+                    assert_eq!(crate::ok(this_thread()).0, Qos::Background);
                 })
-                .join()
-                .unwrap();
+                .join();
+            crate::ok(joined);
         });
     }
 }

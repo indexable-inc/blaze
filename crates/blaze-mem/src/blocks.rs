@@ -1206,17 +1206,18 @@ mod tests;
 #[test]
 fn kept_grow_zeroed_clears_the_entire_class_tail() {
     use core::alloc::{Allocator, Layout};
+    use crate::ok;
 
     let kept = Kept(Tag::Other);
-    let old = Layout::from_size_align(17, 8).unwrap();
+    let old = ok(Layout::from_size_align(17, 8));
     for size in [31, old.size()] {
-        let new = Layout::from_size_align(size, old.align()).unwrap();
-        let block = kept.allocate(old).unwrap();
+        let new = ok(Layout::from_size_align(size, old.align()));
+        let block = ok(kept.allocate(old));
         let ptr = block.cast::<u8>();
         // SAFETY: we own the full block, and both requests fit the smallest class.
         let grown = unsafe {
             ptr.write_bytes(0xaa, block.len());
-            kept.grow_zeroed(ptr, old, new).unwrap()
+            ok(kept.grow_zeroed(ptr, old, new))
         };
         assert_eq!(grown.cast::<u8>(), ptr);
         assert!(grown.len() > new.size());
@@ -1231,10 +1232,11 @@ fn kept_grow_zeroed_clears_the_entire_class_tail() {
 
 #[cfg(all(test, not(blaze_check)))]
 mod vm_perf_tests {
-    use super::*;
+    use super::{AT_ONCE, Class, Fill, Free, KEEP, NonNull, Ordering, PURGE_BATCH, Tag, cold_bytes, tag};
+    use crate::ok;
 
-    /// Owned handle to a block in a stack-local [`Class`] (no `Box::leak`), mirroring [`Owned`]'s
-    /// take/give/fold path so tests leave zero leaked reservations or stale [`COLD_BYTES`].
+    /// Owned handle to a block in a stack-local [`Class`] (no `Box::leak`), mirroring [`super::Owned`]'s
+    /// take/give/fold path so tests leave zero leaked reservations or stale [`super::COLD_BYTES`].
     struct LocalOwned<'a> {
         at: NonNull<u8>,
         class: &'a Class,
@@ -1242,7 +1244,7 @@ mod vm_perf_tests {
 
     impl<'a> LocalOwned<'a> {
         fn take(class: &'a Class, fill: Fill) -> Self {
-            let (at, warm) = class.take_raw(fill).expect("a block");
+            let (at, warm) = ok(class.take_raw(fill));
             if warm {
                 class.fold(Free::Warm, -1, true);
             }
@@ -1286,7 +1288,7 @@ mod vm_perf_tests {
         assert_eq!(KEEP, 4 << 20);
 
         for size in [256 << 10, 512 << 10, 1 << 20, 2 << 20] {
-            let class = Class::new(size, 16 << 20, None, Tag::Chunks).expect("a test class");
+            let class = ok(Class::new(size, 16 << 20, None, Tag::Chunks));
             let keep_blocks = KEEP / size;
             assert!(keep_blocks >= 2, "class {size} should keep at least 2 warm blocks");
 
@@ -1309,7 +1311,7 @@ mod vm_perf_tests {
                 for block in &mut blocks {
                     block.fill(marker);
                 }
-                assert_eq!(class.carved(), u32::try_from(keep_blocks).unwrap(), "reused without carving");
+                assert_eq!(class.carved(), ok(u32::try_from(keep_blocks)), "reused without carving");
                 drop(blocks);
 
                 let counters = class.counters();
@@ -1339,14 +1341,14 @@ mod vm_perf_tests {
             // Re-taking all blocks drains both warm and cold without carving more.
             let again: Vec<LocalOwned<'_>> =
                 (0..keep_blocks + 1).map(|_| LocalOwned::take(&class, Fill::Zeroed)).collect();
-            assert_eq!(class.carved(), u32::try_from(keep_blocks + 1).unwrap());
+            assert_eq!(class.carved(), ok(u32::try_from(keep_blocks + 1)));
             let after = class.counters();
             assert_eq!((after.warm, after.cold), (0, 0), "{after:?}");
             drop(again);
         }
     }
 
-    /// [`Class::trim_to`] batches purgeable contiguous runs through [`Region::purge_batch`] across
+    /// [`Class::trim_to`] batches purgeable contiguous runs through [`crate::Region::purge_batch`] across
     /// multiple [`PURGE_BATCH`] chunks without touching neighboring live pages, and leaves runs
     /// covering no whole page on the warm stack.
     #[test]
@@ -1357,12 +1359,11 @@ mod vm_perf_tests {
         {
             let disjoint = PURGE_BATCH + 64;
             let total = disjoint * 2;
-            let class =
-                Class::new(page, (total + 4) * page, None, Tag::Chunks).expect("a page class");
+            let class = ok(Class::new(page, (total + 4) * page, None, Tag::Chunks));
             let mut live: Vec<(usize, LocalOwned<'_>)> = Vec::with_capacity(total);
             for i in 0..total {
                 let mut block = LocalOwned::take(&class, Fill::Any);
-                block.fill(u8::try_from((i % 251) + 1).unwrap());
+                block.fill(ok(u8::try_from((i % 251) + 1)));
                 live.push((i, block));
             }
             // Hold off automatic trim while setting up all 320 disjoint runs (5 MiB > KEEP on
@@ -1385,7 +1386,7 @@ mod vm_perf_tests {
                 "{counters:?}"
             );
             for (i, block) in &odd {
-                let want = u8::try_from((i % 251) + 1).unwrap();
+                let want = ok(u8::try_from((i % 251) + 1));
                 assert!(
                     block.bytes().iter().all(|&b| b == want),
                     "live neighbor block {i} stayed intact"
@@ -1394,13 +1395,13 @@ mod vm_perf_tests {
 
             let retaken: Vec<LocalOwned<'_>> =
                 (0..disjoint).map(|_| LocalOwned::take(&class, Fill::Zeroed)).collect();
-            assert_eq!(class.carved(), u32::try_from(total).unwrap(), "every cold block recycled");
+            assert_eq!(class.carved(), ok(u32::try_from(total)), "every cold block recycled");
             assert_eq!(class.counters().cold, 0);
             for block in &retaken {
                 assert!(block.bytes().iter().all(|&b| b == 0), "zeroed on retake");
             }
             for (i, block) in &odd {
-                let want = u8::try_from((i % 251) + 1).unwrap();
+                let want = ok(u8::try_from((i % 251) + 1));
                 assert!(block.bytes().iter().all(|&b| b == want));
             }
             drop(retaken);
@@ -1412,12 +1413,11 @@ mod vm_perf_tests {
             let size = 64;
             let per_page = page / size;
             let total = 6 * per_page;
-            let class = Class::new(size, (total + per_page) * size, None, Tag::Chunks)
-                .expect("a 64B class");
+            let class = ok(Class::new(size, (total + per_page) * size, None, Tag::Chunks));
             let blocks: Vec<LocalOwned<'_>> = (0..total)
                 .map(|i| {
                     let mut block = LocalOwned::take(&class, Fill::Any);
-                    block.fill(u8::try_from((i % 251) + 1).unwrap());
+                    block.fill(ok(u8::try_from((i % 251) + 1)));
                     block
                 })
                 .collect();
@@ -1452,13 +1452,13 @@ mod vm_perf_tests {
                 "{counters:?}"
             );
             for (i, block) in &kept_live {
-                let want = u8::try_from((i % 251) + 1).unwrap();
+                let want = ok(u8::try_from((i % 251) + 1));
                 assert!(block.bytes().iter().all(|&b| b == want), "kept block {i} untouched");
             }
 
             let retaken: Vec<LocalOwned<'_>> =
                 (0..freed_count).map(|_| LocalOwned::take(&class, Fill::Any)).collect();
-            assert_eq!(class.carved(), u32::try_from(total).unwrap(), "no block lost or duplicated");
+            assert_eq!(class.carved(), ok(u32::try_from(total)), "no block lost or duplicated");
             let after = class.counters();
             assert_eq!((after.warm, after.cold), (0, 0), "{after:?}");
             let mut addrs: Vec<usize> = retaken
@@ -1480,7 +1480,7 @@ mod vm_perf_tests {
     fn cold_bytes_and_snapshot_purged_account_for_cold_blocks() {
         // Large (>= AT_ONCE) blocks purge immediately on drop into cold_bytes and Snapshot::purged.
         {
-            let class = Class::new(AT_ONCE, 4 * AT_ONCE, None, Tag::Chunks).expect("4 MiB class");
+            let class = ok(Class::new(AT_ONCE, 4 * AT_ONCE, None, Tag::Chunks));
             let mut a = LocalOwned::take(&class, Fill::Any);
             let mut b = LocalOwned::take(&class, Fill::Any);
             a.fill(0xAA);
@@ -1515,7 +1515,7 @@ mod vm_perf_tests {
         // Trimmed smaller-class blocks also contribute to cold_bytes and Snapshot::purged.
         {
             let size = 256 << 10;
-            let class = Class::new(size, 4 << 20, None, Tag::Chunks).expect("256 KiB class");
+            let class = ok(Class::new(size, 4 << 20, None, Tag::Chunks));
             let mut blocks: Vec<LocalOwned<'_>> =
                 (0..4).map(|_| LocalOwned::take(&class, Fill::Any)).collect();
             for block in &mut blocks {

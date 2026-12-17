@@ -409,7 +409,8 @@ mod tests;
 
 #[cfg(test)]
 mod into_present_tests {
-    use super::*;
+    use super::{CellId, CellTable, guarded_column};
+    use crate::test_support::Require;
     use blaze_drive::cells::Cell;
     use blaze_drive::key::{Kind, Name};
     use blaze_id::ContentId;
@@ -480,7 +481,7 @@ mod into_present_tests {
                 let mut src: CellTable<'_, Option<(ContentId, Gen)>> = CellTable::new_in(alloc);
                 let mut reference: CellTable<'_, (ContentId, Gen)> = CellTable::new_in(alloc);
                 let mut probes = guarded_column(size + 2, alloc.local());
-                let count = u64::try_from(size).expect("simulation size fits u64");
+                let count = u64::try_from(size).require("simulation size fits u64");
                 for i in 0..count {
                     let id = make_key(seed, i);
                     let val = (ContentId::of("val", &i.to_le_bytes()), Gen(i + 1));
@@ -497,7 +498,7 @@ mod into_present_tests {
                 let orig_order_ptr = src.order.as_ptr();
                 let orig_order_len = src.order.len();
 
-                let dense = src.into_present().expect("compact all present cells");
+                let dense = src.into_present().require("compact all present cells");
                 if size > 0 {
                     oracle_msg(
                         dense.slots.as_ptr() == orig_slots_ptr && dense.slots.len() == orig_slots_len,
@@ -522,7 +523,7 @@ mod into_present_tests {
         check(Config::cases(32), |tape: &Tape| -> Result<(), Broke> {
             let seed = tape.next_u64("seed");
             let size = tape.index(260, "table size");
-            let count = u64::try_from(size).expect("simulation size fits u64");
+            let count = u64::try_from(size).require("simulation size fits u64");
             let mode = tape.index(4, "tombstone density");
             let finish_first = tape.coin("finish order before into_present");
             let mut src: CellTable<'_, Option<(ContentId, Gen)>> = CellTable::new_in(alloc);
@@ -548,7 +549,7 @@ mod into_present_tests {
                 src.finish_order();
             }
             let had_order = src.order.len() == src.len();
-            let mut dense = src.into_present().expect("compact cells with tombstones");
+            let mut dense = src.into_present().require("compact cells with tombstones");
             if had_order {
                 oracle_msg(
                     dense.order.len() == dense.len(),

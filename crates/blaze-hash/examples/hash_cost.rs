@@ -27,6 +27,14 @@ use std::{
 
 use blaze_hash::{HashMap, PlainKey};
 
+#[track_caller]
+fn ok<T, E: core::fmt::Debug>(result: Result<T, E>) -> T {
+    match result {
+        Ok(value) => value,
+        Err(error) => panic!("benchmark size or index out of range: {error:?}"),
+    }
+}
+
 /// A 32-byte digest, uniform, as `blaze_ids::ContentId` is.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(transparent)]
@@ -56,7 +64,7 @@ impl Key for u32 {
     const NAME: &'static str = "u32";
     const SEQUENTIAL: bool = true;
     fn make(word: u64) -> u32 {
-        u32::try_from(word).expect("sequential benchmark keys fit in u32")
+        ok(u32::try_from(word))
     }
 }
 
@@ -103,8 +111,9 @@ fn splitmix(word: u64) -> u64 {
 /// keys remain distinct without pinning the low hash bit of every held digest.
 fn keys<K: Key>(n: usize) -> (Vec<K>, Vec<K>) {
     let word = |at: u64| if K::SEQUENTIAL { at } else { splitmix(at ^ 0x5eed) };
-    let held = (0..n as u64).map(|at| K::make(word(2 * at))).collect();
-    let missed = (0..n as u64).map(|at| K::make(word(2 * at + 1))).collect();
+    let n = ok(u64::try_from(n));
+    let held = (0..n).map(|at| K::make(word(2 * at))).collect();
+    let missed = (0..n).map(|at| K::make(word(2 * at + 1))).collect();
     (held, missed)
 }
 
@@ -120,7 +129,7 @@ fn time(count: usize, mut look: impl FnMut(usize) -> bool) -> f64 {
         }
     }
     black_box(found);
-    start.elapsed().as_nanos() as f64 / (rounds * count) as f64
+    start.elapsed().as_secs_f64() * 1e9 / f64::from(ok(u32::try_from(rounds * count)))
 }
 
 /// Hit and miss ns of a table that `contains` asks.
@@ -170,11 +179,12 @@ fn row<K: Key + Hash>(n: usize) {
 fn best_ns<T>(count: usize, mut pass: impl FnMut() -> T) -> f64 {
     assert!(count > 0, "a measurement needs lookups");
     const ROUNDS: usize = 7;
+    let calls = f64::from(ok(u32::try_from(count)));
     let mut best = f64::INFINITY;
     for _ in 0..ROUNDS {
         let start = Instant::now();
         black_box(pass());
-        best = best.min(start.elapsed().as_nanos() as f64 / count as f64);
+        best = best.min(start.elapsed().as_secs_f64() * 1e9 / calls);
     }
     assert!(best > 0.0, "measurement below clock resolution");
     best
@@ -187,23 +197,24 @@ fn best_ns<T>(count: usize, mut pass: impl FnMut() -> T) -> f64 {
 fn miss_costs(words: usize) -> (f64, f64) {
     assert!(words > 0, "a chase needs at least one word");
     // Sattolo's shuffle: one cycle through every word, so the chase visits them all.
-    let mut next: Vec<u64> = (0..words as u64).collect();
+    let word_count = ok(u64::try_from(words));
+    let mut next: Vec<u64> = (0..word_count).collect();
     let mut state = 0x5eed;
     for at in (1..words).rev() {
         state = splitmix(state);
-        let to = usize::try_from(state % at as u64).expect("index below at");
+        let to = ok(usize::try_from(state % ok(u64::try_from(at))));
         next.swap(at, to);
     }
     let steps = 2_000_000;
     let latency = best_ns(steps, || {
         let mut at = 0usize;
         for _ in 0..steps {
-            at = usize::try_from(next[at]).expect("permutation of word indices");
+            at = ok(usize::try_from(next[at]));
         }
         at
     });
     let picks: Vec<usize> = (0..1u64 << 20)
-        .map(|at| usize::try_from(splitmix(at ^ 0xfeed) % words as u64).expect("index below words"))
+        .map(|at| ok(usize::try_from(splitmix(at ^ 0xfeed) % word_count)))
         .collect();
     let gather = best_ns(picks.len(), || {
         let mut sum = 0u64;
@@ -247,7 +258,7 @@ fn finish(shape: Shape, records: &[[u64; 4]], key: u64, value: Option<&u32>) -> 
     match (shape, value) {
         (Shape::Tight, value) => u64::from(value.is_some()),
         (Shape::Work, value) => work(key) ^ u64::from(value.copied().unwrap_or(0)),
-        (Shape::TwoStep, Some(&id)) => records[id as usize][0],
+        (Shape::TwoStep, Some(&id)) => records[ok(usize::try_from(id))][0],
         (Shape::TwoStep, None) => 0,
     }
 }
@@ -278,7 +289,7 @@ fn shape_batched<const B: usize>(
             let values = map.get_many(keys);
             if shape == Shape::TwoStep {
                 for &id in values.iter().flatten() {
-                    blaze_swiss::prefetch(records.as_ptr().wrapping_add(*id as usize));
+                    blaze_swiss::prefetch(records.as_ptr().wrapping_add(ok(usize::try_from(*id))));
                 }
             }
             for (&key, value) in chunk.iter().zip(values) {
@@ -313,11 +324,12 @@ fn batch_rows() {
         let (held, missed) = keys::<u64>(n);
         let mut map: HashMap<u64, u32, Global> = HashMap::with_capacity_in(n, Global);
         map.extend(held.iter().copied().zip(0u32..));
-        let records: Vec<[u64; 4]> = (0..n as u64).map(|at| [at; 4]).collect();
+        let entries = ok(u64::try_from(n));
+        let records: Vec<[u64; 4]> = (0..entries).map(|at| [at; 4]).collect();
         let pick = |from: &[u64], salt: u64| -> Vec<u64> {
             (0..1u64 << 20)
                 .map(|at| {
-                    let index = usize::try_from(splitmix(at ^ salt) % n as u64).expect("index below n");
+                    let index = ok(usize::try_from(splitmix(at ^ salt) % entries));
                     from[index]
                 })
                 .collect()
@@ -370,9 +382,10 @@ fn owned_key_rows() {
     let names: Vec<String> = (0..100_000u64).map(|at| format!("name-{}", splitmix(at))).collect();
     let mut map: HashMap<String, u32, Global> = HashMap::new_in(Global);
     map.extend(names.iter().cloned().zip(0u32..));
+    let name_count = ok(u64::try_from(names.len()));
     let queries: Vec<&str> = (0..1u64 << 20)
         .map(|at| {
-            let index = usize::try_from(splitmix(at ^ 4) % names.len() as u64).expect("name index");
+            let index = ok(usize::try_from(splitmix(at ^ 4) % name_count));
             names[index].as_str()
         })
         .collect();

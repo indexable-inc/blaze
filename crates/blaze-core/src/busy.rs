@@ -152,7 +152,10 @@ pub fn while_busy<T>(mut start: impl FnMut() -> io::Result<T>) -> io::Result<T> 
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        CAP_NS, FIRST_NS, MOST_NS, bounded, doubling, next, next_is_bounded,
+        next_is_the_doubling_schedule, same,
+    };
 
     /// A wait that runs past the bound, where the schedule cuts its last wait to end on it:
     /// [`bounded`] refuses it, so [`next_is_bounded`] is not true of every schedule.

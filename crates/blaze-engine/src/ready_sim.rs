@@ -35,6 +35,7 @@
 //! is a refusal (K1). The host's read list, not `work`'s, is the result's (K1). The same kinds,
 //! the same request and the same tables are shell_sim.rs's reference.
 
+use crate::test_support::Require;
 use core::fmt;
 use ::alloc::collections::{BTreeMap, BTreeSet};
 use ::alloc::format;
@@ -676,13 +677,13 @@ fn timer_expires_at_saturated_deadline() {
     let engine = Engine::new_in(
         Tools([sim::TOOL; key::KINDS]), Answer::new_in(alloc()), &edit,
         crate::engine::Everything, EnginePlant::None, alloc(),
-    ).expect("one outline");
-    let kinds = KindTable::new(&[KindFacts { kind: name.kind, stage: phase.stage, grows_into: None }]).expect("kind");
+    ).require("one outline");
+    let kinds = KindTable::new(&[KindFacts { kind: name.kind, stage: phase.stage, grows_into: None }]).require("kind");
     let options = Options { alloc: alloc(), workers: 1, kinds, limits: Limits::SHIPPED };
-    let ready = Ready::new(engine, options, ReadyPlant::None).expect("ready");
+    let ready = Ready::new(engine, options, ReadyPlant::None).require("ready");
     let mut actions = guard_column(CapVec::new(), alloc().local());
     let started = with alloc = alloc().local() { ready.step(Time(u64::MAX - 1), Event::Start, &mut actions) };
-    let Stepped::Going(ready) = started.expect("start") else {
+    let Stepped::Going(ready) = started.require("start") else {
         panic!("the outline must be running");
     };
     let tick = with alloc = alloc().local() { ready.step(Time(u64::MAX), Event::Tick, &mut actions) };
@@ -714,17 +715,17 @@ fn outline_driver(last: Answer<'static>, plan: &[Planned]) -> Ready<'static, cra
     let edit = Edit { files: &[(Name::units(), plan)] };
     let engine = Engine::new_in(
         Tools([sim::TOOL; key::KINDS]), last, &edit, crate::Everything, EnginePlant::None, alloc(),
-    ).expect("outline edit");
-    let kinds = KindTable::new(&[KindFacts { kind: Kind::FileItems, stage: Stage::Outlines, grows_into: None }]).expect("kind");
+    ).require("outline edit");
+    let kinds = KindTable::new(&[KindFacts { kind: Kind::FileItems, stage: Stage::Outlines, grows_into: None }]).require("kind");
     let limits = Limits { tick: 2, ..Limits::SHIPPED };
-    Ready::new(engine, Options { alloc: alloc(), workers: 2, kinds, limits }, ReadyPlant::None).expect("ready")
+    Ready::new(engine, Options { alloc: alloc(), workers: 2, kinds, limits }, ReadyPlant::None).require("ready")
 }
 
 fn wait_for(worker: usize, reader: Name, producer: Name) -> Event<'static, 'static> {
     let id = CellId { of: producer, cell: Cell([0; 16]) };
     Event::Ran(Returned {
         worker: Worker(worker), name: reader,
-        ran: Ran::Need(crate::kinds::Needs::new(id, alloc()).expect("one need")),
+        ran: Ran::Need(crate::kinds::Needs::new(id, alloc()).require("one need")),
         out: Out::new_in(alloc()), took: Time(1), learned: Learned::nothing(alloc()),
     })
 }
@@ -754,7 +755,7 @@ fn cached_read_closes_a_new_wait_cycle() {
     let ready = outline_driver(last, &[a]);
     let mut actions = guard_column(CapVec::new(), alloc().local());
     let start = with alloc = alloc().local() { ready.step(Time(0), Event::Start, &mut actions) };
-    let Stepped::Going(ready) = start.expect("start A") else { panic!("A must run") };
+    let Stepped::Going(ready) = start.require("start A") else { panic!("A must run") };
     let event = wait_for(0, a.name, b.name);
     let result = with alloc = alloc().local() { ready.step(Time(1), event, &mut actions) };
     assert!(matches!(result, Err(Error::Cycle { names }) if names.as_slice() == &[a.name]));
@@ -766,12 +767,12 @@ fn next_tick_workers_ignore_completion_order() {
     for order in [[(0, a), (1, b)], [(1, b), (0, a)]] {
         let ready = outline_driver(Answer::new_in(alloc()), &[d, b, a, c]);
         let mut actions = guard_column(CapVec::new(), alloc().local());
-        let mut step = with alloc = alloc().local() { ready.step(Time(0), Event::Start, &mut actions) }.expect("start");
+        let mut step = with alloc = alloc().local() { ready.step(Time(0), Event::Start, &mut actions) }.require("start");
         actions.clear();
         for (worker, reader) in order {
             let Stepped::Going(ready) = step else { panic!("two ticks") };
             let event = wait_for(worker, reader.name, c.name);
-            step = with alloc = alloc().local() { ready.step(Time(1), event, &mut actions) }.expect("park");
+            step = with alloc = alloc().local() { ready.step(Time(1), event, &mut actions) }.require("park");
         }
         assert!(matches!(actions.as_slice(), [
             Action::Run { worker: Worker(0), task: first },

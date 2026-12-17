@@ -699,7 +699,10 @@ pub(crate) fn zeroize_i32(buf: &mut [i32]) {
 mod tests {
     use std::format;
 
-    use super::*;
+    use super::{
+        Choice, Secret, ct_eq_bytes, zeroize_bytes, zeroize_i16, zeroize_i32, zeroize_u128,
+        zeroize_u16, zeroize_u32, zeroize_u64,
+    };
 
     #[test]
     fn choice_predicates_and_logic() {

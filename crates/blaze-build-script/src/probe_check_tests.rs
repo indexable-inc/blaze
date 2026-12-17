@@ -5,6 +5,7 @@
 //! share a key; a flag blaze does not model is refused by name; an answer is stored once and
 //! read by the next script; an `Unknown` stops the script and is never stored as a failure.
 
+use crate::tests::Required;
 use core::cell::Cell;
 
 use blaze_ids::ContentId;
@@ -238,9 +239,9 @@ fn probe_check_a_flag_not_understood_is_refused_by_name() {
     let checker = FakeChecker { id: id(), rows: &rows, calls: Cell::new(0) };
     let mut records = MemRecords::new(alloc);
     for args in [&["--edition=2017", "--crate-type=lib", "-"][..], &["--crate-name=a-b", "--crate-type=lib", "-"][..]] {
-        let p = asked(args, "", &QUIET, alloc).expect("a line rustc refuses itself");
+        let p = asked(args, "", &QUIET, alloc).required("a line rustc refuses itself");
         assert!(matches!(p, Probe::Rejected { .. }), "{args:?}: {p:?}");
-        let exit = answer(&p, &checker, &mut records, alloc).expect("answered from the line");
+        let exit = answer(&p, &checker, &mut records, alloc).required("answered from the line");
         assert_eq!(exit.code, 1);
         assert!(exit.stderr.starts_with(b"error"), "{args:?}");
     }
@@ -264,8 +265,8 @@ fn probe_check_an_answer_is_stored_once_and_read_by_the_next_script() {
     let checker = FakeChecker { id: id(), rows: &rows, calls: Cell::new(0) };
     let mut records = MemRecords::new(alloc);
     let ask = |args: &[&str], source: &str, records: &mut MemRecords<'_>| {
-        let p = asked(args, source, &QUIET, alloc).expect("a question");
-        answer(&p, &checker, records, alloc).expect("answered")
+        let p = asked(args, source, &QUIET, alloc).required("a question");
+        answer(&p, &checker, records, alloc).required("answered")
     };
     let first = ask(INDEXMAP, INDEXMAP_SNIPPET, &mut records);
     assert_eq!((first.code, &first.stdout[..], &first.stderr[..]), (0, &b""[..], &b""[..]));
@@ -300,14 +301,14 @@ fn probe_check_unknown_stops_the_script_and_is_not_stored() {
     let gap = [FakeRow { source: PROC_MACRO2_SNIPPET.as_bytes(), target: WASM, verdict: FakeVerdict::Incomplete }];
     let checker = FakeChecker { id: id(), rows: &gap, calls: Cell::new(0) };
     let mut records = MemRecords::new(alloc);
-    let p = asked(PROC_MACRO2, PROC_MACRO2_SNIPPET, &QUIET, alloc).expect("a question");
+    let p = asked(PROC_MACRO2, PROC_MACRO2_SNIPPET, &QUIET, alloc).required("a question");
     let Err(Stop::Unknown { key, cause: Cause::Incomplete { .. } }) = answer(&p, &checker, &mut records, alloc) else { panic!("an incomplete check answered") };
     assert_eq!(records.writes, 0, "an unknown was stored");
     assert_eq!(records.get(&key, alloc).map(|found| found.is_none()), Ok(true));
 
     let fixed = [FakeRow { source: PROC_MACRO2_SNIPPET.as_bytes(), target: WASM, verdict: FakeVerdict::Accepted }];
     let fixed = FakeChecker { id: id(), rows: &fixed, calls: Cell::new(0) };
-    let exit = answer(&p, &fixed, &mut records, alloc).expect("answered once the checker can");
+    let exit = answer(&p, &fixed, &mut records, alloc).required("answered once the checker can");
     assert_eq!(exit.code, 0);
     assert_eq!((fixed.calls.get(), records.writes), (1, 1));
 
@@ -318,11 +319,11 @@ fn probe_check_unknown_stops_the_script_and_is_not_stored() {
         FakeRow { source: INDEXMAP_SNIPPET.as_bytes(), target: HOST, verdict: FakeVerdict::ReadsEnv("RUSTC_BOOTSTRAP") },
     ];
     let reader = FakeChecker { id: id(), rows: &reads, calls: Cell::new(0) };
-    let p = asked(INDEXMAP, built, &QUIET, alloc).expect("a question");
+    let p = asked(INDEXMAP, built, &QUIET, alloc).required("a question");
     let Err(Stop::Unknown { cause: Cause::EnvOutsideKey { name }, .. }) = answer(&p, &reader, &mut records, alloc) else { panic!("a read outside the key answered") };
     assert_eq!(name.as_str(), "CARGO_PKG_NAME");
-    let p = asked(INDEXMAP, INDEXMAP_SNIPPET, &QUIET, alloc).expect("a question");
-    assert_eq!(answer(&p, &reader, &mut records, alloc).expect("RUSTC_BOOTSTRAP is keyed on its own").code, 0);
+    let p = asked(INDEXMAP, INDEXMAP_SNIPPET, &QUIET, alloc).required("a question");
+    assert_eq!(answer(&p, &reader, &mut records, alloc).required("RUSTC_BOOTSTRAP is keyed on its own").code, 0);
     assert_eq!(records.writes, 2);
     println!("probe_check: unknown stops, never stored");
 }
@@ -357,8 +358,8 @@ fn stored_answer_must_match_the_question_kind() {
     let mut records = MemRecords::new(alloc);
     let args = ["--print=cfg"];
     let key = key_of(&args, "", &QUIET, &checker.id, alloc);
-    records.put(&key, &encode(&Stored::Accepted, alloc)).expect("planted compile record");
-    let print = asked(&args, "", &QUIET, alloc).expect("print probe");
+    records.put(&key, &encode(&Stored::Accepted, alloc)).required("planted compile record");
+    let print = asked(&args, "", &QUIET, alloc).required("print probe");
     assert!(matches!(answer(&print, &checker, &mut records, alloc), Err(Stop::Malformed { at: 0, .. })));
     assert_eq!(checker.calls.get(), 0);
 }

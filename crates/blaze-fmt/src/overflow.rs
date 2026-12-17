@@ -12,8 +12,8 @@ use crate::iter::IterExt;
 use blaze_trace::debug;
 
 use crate::closures;
-use crate::config::StyleEdition;
-use crate::config::{Config, lists::*};
+use crate::config::lists::{DefinitiveListTactic, ListTactic, SeparatorTactic};
+use crate::config::{Config, StyleEdition};
 use crate::expr::{
     can_be_overflowed_expr, is_every_expr_simple, is_method_call, is_nested_call, is_simple_expr,
     rewrite_cond,
@@ -29,7 +29,8 @@ use crate::source_map::SpanUtils;
 use crate::spanned::Spanned;
 use crate::types::{SegmentParam, can_be_overflowed_type};
 use crate::utils::{
-    count_newlines, extra_offset, first_line_width, last_line_width, mk_sp, unicode_str_width,
+    count_newlines, extra_offset, first_line_width, last_line_used_width, last_line_width, mk_sp,
+    unicode_str_width,
 };
 
 /// A list of `format!`-like macros, that take a long format string and a list of arguments to
@@ -78,52 +79,209 @@ const SPECIAL_CASE_ATTR: &[(&str, usize)] = &[
     ("fail", 0),
 ];
 
-// Keep variants, conversions and dispatch exhaustive from one type list.
-macro_rules! overflowable_items {
-    ($lt:lifetime, $($variant:ident: $ty:ty),+ $(,)?) => {
-        #[derive(Debug)]
-        pub(crate) enum OverflowableItem<$lt> {
-            $($variant(&$lt $ty),)+
-        }
-
-        $(
-            impl<$lt> IntoOverflowableItem<$lt> for $ty {
-                fn into_overflowable_item(&$lt self) -> OverflowableItem<$lt> {
-                    OverflowableItem::$variant(self)
-                }
-            }
-        )+
-
-        impl<$lt> Rewrite for OverflowableItem<$lt> {
-            fn rewrite_result(&self, context: &RewriteContext<'_>, shape: Shape) -> RewriteResult {
-                match *self {
-                    $(Self::$variant(item) => Rewrite::rewrite_result(item, context, shape),)+
-                }
-            }
-        }
-
-        impl<$lt> Spanned for OverflowableItem<$lt> {
-            fn span(&self) -> Span {
-                match *self {
-                    $(Self::$variant(item) => Spanned::span(item),)+
-                }
-            }
-        }
-    };
+#[derive(Debug)]
+pub(crate) enum OverflowableItem<'a> {
+    Expr(&'a ast::Expr),
+    GenericParam(&'a ast::GenericParam),
+    MacroArg(&'a MacroArg),
+    MetaItemInner(&'a ast::MetaItemInner),
+    SegmentParam(&'a SegmentParam<'a>),
+    FieldDef(&'a ast::FieldDef),
+    TuplePatField(&'a TuplePatField<'a>),
+    Ty(&'a ast::Ty),
+    Pat(&'a ast::Pat),
+    PreciseCapturingArg(&'a ast::PreciseCapturingArg),
 }
 
-overflowable_items! {
-    'a,
-    Expr: ast::Expr,
-    GenericParam: ast::GenericParam,
-    MacroArg: MacroArg,
-    MetaItemInner: ast::MetaItemInner,
-    SegmentParam: SegmentParam<'a>,
-    FieldDef: ast::FieldDef,
-    TuplePatField: TuplePatField<'a>,
-    Ty: ast::Ty,
-    Pat: ast::Pat,
-    PreciseCapturingArg: ast::PreciseCapturingArg,
+impl<'a> IntoOverflowableItem<'a> for ast::Expr {
+    fn into_overflowable_item(&'a self) -> OverflowableItem<'a> {
+        OverflowableItem::Expr(self)
+    }
+}
+
+impl<'a> IntoOverflowableItem<'a> for ast::GenericParam {
+    fn into_overflowable_item(&'a self) -> OverflowableItem<'a> {
+        OverflowableItem::GenericParam(self)
+    }
+}
+
+impl<'a> IntoOverflowableItem<'a> for MacroArg {
+    fn into_overflowable_item(&'a self) -> OverflowableItem<'a> {
+        OverflowableItem::MacroArg(self)
+    }
+}
+
+impl<'a> IntoOverflowableItem<'a> for ast::MetaItemInner {
+    fn into_overflowable_item(&'a self) -> OverflowableItem<'a> {
+        OverflowableItem::MetaItemInner(self)
+    }
+}
+
+impl<'a> IntoOverflowableItem<'a> for SegmentParam<'a> {
+    fn into_overflowable_item(&'a self) -> OverflowableItem<'a> {
+        OverflowableItem::SegmentParam(self)
+    }
+}
+
+impl<'a> IntoOverflowableItem<'a> for ast::FieldDef {
+    fn into_overflowable_item(&'a self) -> OverflowableItem<'a> {
+        OverflowableItem::FieldDef(self)
+    }
+}
+
+impl<'a> IntoOverflowableItem<'a> for TuplePatField<'a> {
+    fn into_overflowable_item(&'a self) -> OverflowableItem<'a> {
+        OverflowableItem::TuplePatField(self)
+    }
+}
+
+impl<'a> IntoOverflowableItem<'a> for ast::Ty {
+    fn into_overflowable_item(&'a self) -> OverflowableItem<'a> {
+        OverflowableItem::Ty(self)
+    }
+}
+
+impl<'a> IntoOverflowableItem<'a> for ast::Pat {
+    fn into_overflowable_item(&'a self) -> OverflowableItem<'a> {
+        OverflowableItem::Pat(self)
+    }
+}
+
+impl<'a> IntoOverflowableItem<'a> for ast::PreciseCapturingArg {
+    fn into_overflowable_item(&'a self) -> OverflowableItem<'a> {
+        OverflowableItem::PreciseCapturingArg(self)
+    }
+}
+
+impl Rewrite for OverflowableItem<'_> {
+    fn rewrite_result(&self, context: &RewriteContext<'_>, shape: Shape) -> RewriteResult {
+        match *self {
+            Self::Expr(item) => {
+                if let Some(label) = item.label {
+                    let (attrs, _) = item.split_argument_attrs();
+                    if crate::utils::contains_skip(attrs) {
+                        return Ok(context.snippet(self.span()).to_owned());
+                    }
+                    let mut prefix = context.snippet(label.span).to_owned();
+                    let gap = mk_sp(label.span.hi(), item.span().lo());
+                    let colon_lo = context.snippet_provider.span_before(gap, ":");
+                    let colon_hi = context.snippet_provider.span_after(gap, ":");
+                    let tab_spaces = context.config.tab_spaces();
+                    let used = |s: &str| last_line_used_width(s, shape.used_width(), tab_spaces);
+                    let before = crate::comment::recover_missing_comment_in_span(
+                        mk_sp(gap.lo(), colon_lo),
+                        shape,
+                        context,
+                        used(&prefix),
+                    )?;
+                    prefix.push_str(&before);
+                    if crate::utils::last_line_contains_single_line_comment(&before) {
+                        prefix.push_str(&shape.indent.to_string_with_newline(context.config));
+                    }
+                    prefix.push(':');
+                    let after = crate::comment::recover_missing_comment_in_span(
+                        mk_sp(colon_hi, gap.hi()),
+                        shape,
+                        context,
+                        used(&prefix),
+                    )?;
+                    prefix.push_str(&after);
+                    let next_line = || shape.block_left(tab_spaces, item.span());
+                    let next = if crate::utils::last_line_contains_single_line_comment(&after) {
+                        Some(next_line()?)
+                    } else {
+                        let prefix_width = used(&prefix)
+                            .saturating_sub(shape.used_width())
+                            .saturating_add(1);
+                        let inline = shape.offset_left(prefix_width, item.span());
+                        let inline_width = inline.as_ref().map_or(0, |s| s.width);
+                        // A second traversal doubles the work at each nested named call.
+                        let nested = || matches!(&item.kind, ast::ExprKind::Call(_, args)
+                            if args.iter().any(|a| a.label.is_some()))
+                            || matches!(&item.kind, ast::ExprKind::MethodCall(mc)
+                                if mc.args.iter().any(|a| a.label.is_some()));
+                        let inline_attempted = inline.is_ok();
+                        match inline
+                            .map_err(RewriteError::from)
+                            .and_then(|s| item.rewrite_result(context, s))
+                        {
+                            Ok(rhs) => {
+                                if first_line_width(&rhs) > inline_width && !nested()
+                                    && let Ok(next) = next_line()
+                                    && next.width > inline_width
+                                {
+                                    Some(next)
+                                } else {
+                                    prefix.push(' ');
+                                    prefix.push_str(&rhs);
+                                    None
+                                }
+                            }
+                            Err(err @ RewriteError::ExceedsMaxWidth { .. }) => {
+                                if inline_attempted && nested() {
+                                    return Err(err);
+                                }
+                                let next = next_line()?;
+                                if next.width <= inline_width {
+                                    return Err(err);
+                                }
+                                Some(next)
+                            }
+                            Err(err) => return Err(err),
+                        }
+                    };
+                    if let Some(next) = next {
+                        prefix.push_str(&next.indent.to_string_with_newline(context.config));
+                        prefix.push_str(&item.rewrite_result(context, next)?);
+                    }
+                    if let Some(last) = attrs.last() {
+                        return crate::comment::combine_strs_with_missing_comments(
+                            context,
+                            &attrs.rewrite_result(context, shape)?,
+                            &prefix,
+                            mk_sp(last.span.hi(), label.span.lo()),
+                            shape,
+                            true,
+                        );
+                    }
+                    return Ok(prefix);
+                }
+                item.rewrite_result(context, shape)
+            }
+            Self::GenericParam(item) => Rewrite::rewrite_result(item, context, shape),
+            Self::MacroArg(item) => Rewrite::rewrite_result(item, context, shape),
+            Self::MetaItemInner(item) => Rewrite::rewrite_result(item, context, shape),
+            Self::SegmentParam(item) => Rewrite::rewrite_result(item, context, shape),
+            Self::FieldDef(item) => Rewrite::rewrite_result(item, context, shape),
+            Self::TuplePatField(item) => Rewrite::rewrite_result(item, context, shape),
+            Self::Ty(item) => Rewrite::rewrite_result(item, context, shape),
+            Self::Pat(item) => Rewrite::rewrite_result(item, context, shape),
+            Self::PreciseCapturingArg(item) => Rewrite::rewrite_result(item, context, shape),
+        }
+    }
+}
+
+impl Spanned for OverflowableItem<'_> {
+    fn span(&self) -> Span {
+        match *self {
+            Self::Expr(item) => item.label.map_or_else(
+                || item.span(),
+                |label| {
+                    let (attrs, _) = item.split_argument_attrs();
+                    attrs.first().map_or(label.span, |attr| attr.span).to(item.span)
+                },
+            ),
+            Self::GenericParam(item) => Spanned::span(item),
+            Self::MacroArg(item) => Spanned::span(item),
+            Self::MetaItemInner(item) => Spanned::span(item),
+            Self::SegmentParam(item) => Spanned::span(item),
+            Self::FieldDef(item) => Spanned::span(item),
+            Self::TuplePatField(item) => Spanned::span(item),
+            Self::Ty(item) => Spanned::span(item),
+            Self::Pat(item) => Spanned::span(item),
+            Self::PreciseCapturingArg(item) => Spanned::span(item),
+        }
+    }
 }
 
 impl<'a> OverflowableItem<'a> {
@@ -413,6 +571,9 @@ impl<'a> Context<'a> {
     ) -> Option<String> {
         let last_item = self.last_item()?;
         let rewrite = match last_item {
+            OverflowableItem::Expr(expr) if expr.label.is_some() => {
+                last_item.rewrite(self.context, shape)
+            }
             OverflowableItem::Expr(expr) => {
                 match expr.kind {
                     // When overflowing the closure which consists of a single control flow
@@ -483,7 +644,9 @@ impl<'a> Context<'a> {
             self.items.as_slice(),
             [item] if item.is_expr() && !item.has_attrs()
         ) && unicode_str_width(self.ident) < self.context.config.tab_spaces();
-        let overflow_last = combine_arg_with_callee || can_be_overflowed(self.context, &self.items);
+        let overflow_last = (combine_arg_with_callee || can_be_overflowed(self.context, &self.items))
+            && !(matches!(self.last_item(), Some(OverflowableItem::Expr(expr)) if expr.label.is_some())
+                && list_items.iter().any(|li| li.has_comment()));
 
         // Replace the last item with its first line to see if it fits with
         // first arguments.
@@ -548,7 +711,7 @@ impl<'a> Context<'a> {
                 // (e.g., `foo() as u32`), this budget reduction may produce poorly
                 // formatted code, where a prefix or a suffix being left on its own
                 // line. Here we explicitly check those cases.
-                if count_newlines(overflowed) == 1 {
+                if count_newlines(overflowed) == 1 && !matches!(self.items.last(), Some(OverflowableItem::Expr(expr)) if expr.label.is_some()) {
                     let rw = self
                         .items
                         .last()

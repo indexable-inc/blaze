@@ -43,6 +43,7 @@
 //! `Plant::OwedRowCertified` ("certified while holding"), `Plant::PushedOwedLeftStanding` ("the
 //! owed tasks").
 
+use crate::test_support::Require;
 use ::alloc::collections::{BTreeMap, BTreeSet};
 use ::alloc::format;
 use ::alloc::string::String;
@@ -109,7 +110,7 @@ impl World {
             n if n == F => self.fetch,
             n if n == R0 => self.readers[0],
             n if n == R1 => self.readers[1],
-            _ => self.readers[2],
+            Name { .. } => self.readers[2],
         }
     }
 
@@ -207,7 +208,7 @@ fn work<L: LastAnswer>(world: &World, view: View<'_, 'static, L>, task: &Task, b
         }
         n if n == R0 => read(whole(S0), &mut parts),
         n if n == R1 => read(whole(S1), &mut parts),
-        _ => {
+        Name { .. } => {
             read(whole(S0), &mut parts);
             read(whole(S1), &mut parts);
             read(whole(U), &mut parts);
@@ -242,7 +243,7 @@ fn seen(answer: &Answer<'_>) -> BTreeMap<Name, Seen> {
 /// The answer and its stored pages' root (pages.rs), the answer handed back for the next request.
 fn stored(answer: Answer<'static>, causes: &[Entered]) -> (Answer<'static>, Key) {
     let kept = Kept::after(blaze_own::BTreeMap::new_in(alloc()), answer, causes, blaze_own::BTreeMap::new_in(alloc()));
-    let root = crate::pages::encode(&kept, None, alloc()).expect("encode whole answer").root;
+    let root = crate::pages::encode(&kept, None, alloc()).require("encode whole answer").root;
     (kept.answer, root)
 }
 
@@ -271,7 +272,7 @@ impl Model {
             // A fault and a refusal read nothing; else it read `U`.
             n if n == F => ran.fault || ran.refuses() || ran.units == world.units,
             // A reader owed by its own key's history: its reads are not modelled.
-            _ => false,
+            Name { .. } => false,
         }
     }
 
@@ -285,7 +286,7 @@ impl Model {
                     n if n == S0 => world.asks(0),
                     n if n == S1 => world.asks(1),
                     n if n == F => world.fault,
-                    _ => false,
+                    Name { .. } => false,
                 };
                 match owed {
                     true => self.owed.insert(name),

@@ -505,7 +505,9 @@ pub(super) fn duplicate_handle(source: Handle, inherit: bool) -> Result<super::O
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        ERROR_HANDLE_EOF, ERROR_IO_PENDING, ERROR_OPERATION_ABORTED, STATUS_COMMITMENT_LIMIT, WAIT_FAILED,
+    };
 
     /// winerror.h's values for the codes the IOCP driver tells apart.
     #[test]

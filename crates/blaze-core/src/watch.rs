@@ -1322,7 +1322,13 @@ pub(crate) const BUFFER: usize = 64 << 10;
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    use super::{
+        Batch, Begun, Done, FileName, FixedState, Global, Map, MapOpts, Room, Span, Spare, Strings, Tree,
+        Visit, Walker,
+    };
+    use crate::{ok, some};
 
     /// Names pushed and let go, squeezed whenever holes are most of the column, read back as
     /// a map of owned strings beside them has them, over many seeds.
@@ -1330,19 +1336,19 @@ mod tests {
     fn strings_squeezed_keep_every_name_kept() {
         for seed in 0..32 {
             let mut rng = crate::sim::Rng::new(seed);
-            let mut strings = Strings::new().unwrap();
+            let mut strings = ok(Strings::new());
             let mut ours: Map<u32, Span, FixedState, Global> = Map::new(MapOpts { hasher: FixedState, alloc: Global, capacity: None });
             let mut theirs: Map<u32, String, FixedState, Global> = Map::new(MapOpts { hasher: FixedState, alloc: Global, capacity: None });
             for step in 0..4_000u32 {
-                let key = u32::try_from(rng.below(64)).unwrap();
+                let key = ok(u32::try_from(rng.below(64)));
                 if rng.below(3) == 0 {
                     if let Some(span) = ours.remove(&key) {
                         strings.free(span);
                     }
                     theirs.remove(&key);
                 } else {
-                    let name = format!("dir/{step}/{}", "x".repeat(usize::try_from(rng.below(40)).unwrap()));
-                    if let Some(span) = ours.insert(key, strings.push(&[], name.as_bytes()).unwrap()) {
+                    let name = format!("dir/{step}/{}", "x".repeat(ok(usize::try_from(rng.below(40)))));
+                    if let Some(span) = ours.insert(key, ok(strings.push(&[], name.as_bytes()))) {
                         strings.free(span);
                     }
                     theirs.insert(key, name);
@@ -1373,9 +1379,9 @@ mod tests {
     #[test]
     fn a_start_with_an_inotify_spare_is_inotify_s_and_allocates_nothing() {
         let root = crate::temp::TempDir::for_test("blaze-watch-spare-");
-        std::fs::create_dir_all(root.join("src")).unwrap();
-        let src = FileName::new("src").unwrap();
-        let mut room = Room::new().unwrap();
+        ok(std::fs::create_dir_all(root.join("src")));
+        let src = some(FileName::new("src"));
+        let mut room = ok(Room::new());
         // The name's room, as a watch's before it ended has.
         room.top.push_str("src");
         let begun = blaze_alloc_count::assert_at_most(0, "a start with an inotify spare", || {
@@ -1383,7 +1389,7 @@ mod tests {
         });
         assert!(matches!(begun, Ok(Begun::Walk(ref walk)) if walk.dir() == "src"));
         drop(begun);
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     /// A batch tells each valid name once, sorted, and allocates the names and their vector
@@ -1416,32 +1422,30 @@ mod tests {
         let root = crate::temp::TempDir::for_test("blaze-walk-");
         for file in ["top/a", "top/b/c", "top/b/d/e", "top/f/g"] {
             let path = root.join(file);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, file).unwrap();
+            ok(std::fs::create_dir_all(some(path.parent())));
+            ok(std::fs::write(path, file));
         }
-        std::os::unix::fs::symlink("b", root.join("top/link")).unwrap();
+        ok(std::os::unix::fs::symlink("b", root.join("top/link")));
         let base = root.as_os_str().as_bytes();
         let mut walker = Walker::default();
         let (mut dirs, mut files) = (Vec::new(), Vec::new());
-        walker
-            .walk(
-                base,
-                "top",
-                |path, rel, first| {
-                    assert_eq!(first, rel == "top");
-                    assert_eq!(path.to_bytes(), root.join(rel).as_os_str().as_bytes());
-                    dirs.push(rel.to_owned());
-                    Ok(Visit::List(None))
-                },
-                |file| files.push(file.to_owned()),
-            )
-            .unwrap();
+        ok(walker.walk(
+            base,
+            "top",
+            |path, rel, first| {
+                assert_eq!(first, rel == "top");
+                assert_eq!(path.to_bytes(), root.join(rel).as_os_str().as_bytes());
+                dirs.push(rel.to_owned());
+                Ok(Visit::List(None))
+            },
+            |file| files.push(file.to_owned()),
+        ));
         dirs.sort();
         files.sort();
         assert_eq!(dirs, ["top", "top/b", "top/b/d", "top/f"]);
         assert_eq!(files, ["top/a", "top/b/c", "top/b/d/e", "top/f/g", "top/link"]);
         let (mut visited, mut found) = (0, 0);
-        blaze_alloc_count::assert_at_most(0, "a warm walk", || {
+        ok(blaze_alloc_count::assert_at_most(0, "a warm walk", || {
             walker.walk(
                 base,
                 "top",
@@ -1451,10 +1455,9 @@ mod tests {
                 },
                 |_| found += 1,
             )
-        })
-        .unwrap();
+        }));
         assert_eq!((visited, found), (4, 5));
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     /// A directory the walk cannot open (planted: mode 000) ends it with an error naming the
@@ -1469,9 +1472,9 @@ mod tests {
             return;
         }
         let root = crate::temp::TempDir::for_test("blaze-walk-shut-");
-        std::fs::create_dir_all(root.join("top/shut")).unwrap();
-        std::fs::create_dir_all(root.join("top/gone")).unwrap();
-        std::fs::set_permissions(root.join("top/shut"), std::fs::Permissions::from_mode(0o000)).unwrap();
+        ok(std::fs::create_dir_all(root.join("top/shut")));
+        ok(std::fs::create_dir_all(root.join("top/gone")));
+        ok(std::fs::set_permissions(root.join("top/shut"), std::fs::Permissions::from_mode(0o000)));
         let base = root.as_os_str().as_bytes();
         let gone = root.join("top/gone");
         let error = Walker::default()
@@ -1480,7 +1483,7 @@ mod tests {
                 "top",
                 |_, rel, _| {
                     if rel == "top/gone" {
-                        std::fs::remove_dir(&gone).unwrap();
+                        ok(std::fs::remove_dir(&gone));
                     }
                     Ok(Visit::List(None))
                 },
@@ -1488,7 +1491,7 @@ mod tests {
             )
             .expect_err("a directory of mode 000 cannot be listed");
         assert!(error.to_string().contains("top/shut"), "{error}");
-        std::fs::set_permissions(root.join("top/shut"), std::fs::Permissions::from_mode(0o755)).unwrap();
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::set_permissions(root.join("top/shut"), std::fs::Permissions::from_mode(0o755)));
+        ok(std::fs::remove_dir_all(root));
     }
 }

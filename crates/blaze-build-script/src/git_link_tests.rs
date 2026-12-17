@@ -8,6 +8,7 @@
 //! Each test passes as `test git_link_tests::<name> ... ok`. Without the link comparison (the
 //! old `SymlinkNotBuilt` refusal) the first fails with that refusal at its `unwrap`.
 
+use crate::tests::Required;
 use blaze_git_fetch::{Kind, Oid, oid_of};
 use blaze_own::Alloc;
 use blaze_own::cap::Vec;
@@ -63,21 +64,21 @@ impl<'a> Served<'a> {
         let mut index = Scratch::new();
         index.extend_from_slice(b"DIRC");
         index.extend_from_slice(&2u32.to_be_bytes());
-        index.extend_from_slice(&u32::try_from(nodes.len()).expect("Git fixture u32").to_be_bytes());
+        index.extend_from_slice(&u32::try_from(nodes.len()).required("Git fixture u32").to_be_bytes());
         for (at, (path, node)) in nodes.iter().enumerate() {
             let start = index.len();
             let mode = match node {
                 Node::File(_) => 0o100644,
                 Node::Link(_) => 0o120000,
             };
-            let size = u32::try_from(node.blob().len()).expect("Git fixture u32");
-            let time = u32::try_from(NODE_TIME).expect("index timestamp");
-            let ino = u32::try_from(at + 1).expect("index inode");
+            let size = u32::try_from(node.blob().len()).required("Git fixture u32");
+            let time = u32::try_from(NODE_TIME).required("index timestamp");
+            let ino = u32::try_from(at + 1).required("index inode");
             for field in [time, 0, time, 0, 0, ino, mode, 0, 0, size] {
                 index.extend_from_slice(&field.to_be_bytes());
             }
             index.extend_from_slice(&oid_of(Kind::Blob, node.blob()).0);
-            index.extend_from_slice(&u16::try_from(path.len()).expect("Git fixture u16").to_be_bytes());
+            index.extend_from_slice(&u16::try_from(path.len()).required("Git fixture u16").to_be_bytes());
             index.extend_from_slice(path.as_bytes());
             let length = index.len() - start;
             for _ in 0..(length + 8) / 8 * 8 - length {
@@ -86,7 +87,7 @@ impl<'a> Served<'a> {
         }
         let root_line: &[u8] = b"\x003 0\n";
         index.extend_from_slice(b"TREE");
-        index.extend_from_slice(&u32::try_from(root_line.len() + TREE.0.len()).expect("Git fixture u32").to_be_bytes());
+        index.extend_from_slice(&u32::try_from(root_line.len() + TREE.0.len()).required("Git fixture u32").to_be_bytes());
         index.extend_from_slice(root_line);
         index.extend_from_slice(&TREE.0);
         let sum = blaze_sha1::digest(&index);
@@ -174,14 +175,14 @@ fn porcelain(files: &mut impl GitFiles, alloc: Alloc<'_>) -> Result<std::string:
 fn a_copied_link_is_compared_by_its_target_text() {
     let alloc = blaze_own::testing::heap().alloc();
     let mut copy = with alloc = alloc { Served::new(TEMPO_LIKE, 100) };
-    assert_eq!(porcelain(&mut copy, alloc).unwrap(), "");
+    assert_eq!(porcelain(&mut copy, alloc).required("Git status"), "");
     copy.nodes[1].1 = Node::Link(b"README.md");
-    assert_eq!(porcelain(&mut copy, alloc).unwrap(), " M CLAUDE.md\n");
+    assert_eq!(porcelain(&mut copy, alloc).required("Git status"), " M CLAUDE.md\n");
     // Same length, other bytes: the comparison is of the text, not the size.
     copy.nodes[1].1 = Node::Link(b"AGENTS.mD");
-    assert_eq!(porcelain(&mut copy, alloc).unwrap(), " M CLAUDE.md\n");
+    assert_eq!(porcelain(&mut copy, alloc).required("Git status"), " M CLAUDE.md\n");
     let mut original = with alloc = alloc { Served::new(TEMPO_LIKE, 0) };
-    assert_eq!(porcelain(&mut NoLinks(&mut original), alloc).unwrap(), "");
+    assert_eq!(porcelain(&mut NoLinks(&mut original), alloc).required("Git status"), "");
 }
 
 /// A link replaced by a file keeps git's own answer refused by name (a type change).
@@ -209,11 +210,11 @@ fn a_sibling_before_the_slash_cannot_hide_a_changed_subtree() {
     with alloc = alloc {
         let mut files = Served::new(nodes, 100);
         let start = Gen { journal: [0; 24], at: 1 };
-        let old = status_after(None, None, false, false, ".git", ".git", "", |_, _| Ok(TREE), start, &mut files, StatusPlant::None).unwrap();
+        let old = status_after(None, None, false, false, ".git", ".git", "", |_, _| Ok(TREE), start, &mut files, StatusPlant::None).required("status after changes");
         files.nodes[1].1 = Node::File(b"changed");
         let covered = CoveredSince::replayed(start, &["a"]);
         let now = Gen { at: 2, ..start };
-        let new = status_after(Some(&old.answer), Some(&covered), false, false, ".git", ".git", "", |_, _| Ok(TREE), now, &mut files, StatusPlant::None).unwrap();
+        let new = status_after(Some(&old.answer), Some(&covered), false, false, ".git", ".git", "", |_, _| Ok(TREE), now, &mut files, StatusPlant::None).required("status after changes");
         assert_eq!(new.made, Made::Incremental { regions: 1 });
         assert_eq!(new.answer.text.as_str(), " M a/c\n");
     }

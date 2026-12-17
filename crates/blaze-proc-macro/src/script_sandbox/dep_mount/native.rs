@@ -247,6 +247,7 @@ pub fn lay_with_area<'a>(
 
 #[cfg(test)]
 mod tests {
+    use crate::TestValue;
     use std::sync::Arc;
 
     use blaze_build_script::outputs::{FileLimits, OutputsRef};
@@ -314,33 +315,33 @@ mod tests {
 
         let root = std::env::temp_dir().join(format!("blaze-xp-lay-{}", std::process::id()));
         _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).expect("the work folder");
-        let work = root.canonicalize().expect("its real path");
-        let (_work_io, work_dir) = crate::record::native_world(&work).expect("work native world");
-        let work = work.to_str().expect("a UTF-8 temp path").to_owned();
+        std::fs::create_dir_all(&root).required("the work folder");
+        let work = root.canonicalize().required("its real path");
+        let (_work_io, work_dir) = crate::record::native_world(&work).required("work native world");
+        let work = work.to_str().required("a UTF-8 temp path").to_owned();
         for invalid in ["", "../deps", "/deps", "deps/../key", "a\nb", "C:dir"] {
             assert!(matches!(lay(&work_dir, &work, invalid, &producers, &served.deps, alloc.clone()), Err(super::LayError::Files { .. })));
         }
         #[cfg(unix)]
         {
-            let mut producer = served.producers.first().expect("lz4").1.clone();
+            let mut producer = served.producers.first().required("lz4").1.clone();
             let digest = blaze_sha256::digest(HEADER);
             let area = std::path::Path::new(&work).join("area");
-            std::fs::create_dir(&area).expect("file area");
+            std::fs::create_dir(&area).required("file area");
             let source = area.join(blaze_hex::Hex(&digest).to_string());
             producer.stored = Arc::new(vec!["lib/nested/file".to_owned()]);
             producer.stored_files = Arc::new(vec![("lib/nested/file".to_owned(), digest)]);
             let mount = |rel: &str| super::lay_with_area(&work_dir, &work, rel, Some(&area), &[("lz4", &producer)], &served.deps, alloc);
-            std::fs::write(&source, HEADER).expect("stored bytes");
-            mount("deps/good").expect("verified stored file");
+            std::fs::write(&source, HEADER).required("stored bytes");
+            mount("deps/good").required("verified stored file");
             let laid_file = |key: &str| format!("{work}/deps/{key}/lz4/out/lib/nested/file");
-            std::fs::write(&source, b"changed").expect("change store");
-            assert_eq!(std::fs::read(laid_file("good")).expect("private copy").as_slice(), HEADER);
+            std::fs::write(&source, b"changed").required("change store");
+            assert_eq!(std::fs::read(laid_file("good")).required("private copy").as_slice(), HEADER);
             assert!(mount("deps/bad").is_err());
             assert!(!std::path::Path::new(&laid_file("bad")).exists());
-            std::fs::remove_file(&source).expect("remove stored file");
-            std::fs::write(area.join("other"), HEADER).expect("same bytes");
-            std::os::unix::fs::symlink("other", &source).expect("link");
+            std::fs::remove_file(&source).required("remove stored file");
+            std::fs::write(area.join("other"), HEADER).required("same bytes");
+            std::os::unix::fs::symlink("other", &source).required("link");
             assert!(mount("deps/link").is_err());
         }
         let laid = lay(&work_dir, &work, "deps/k", &producers, &served.deps, alloc.clone());

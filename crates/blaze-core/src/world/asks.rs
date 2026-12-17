@@ -757,8 +757,11 @@ pub fn a_synced_append_survives_a_crash(
 mod tests {
     use blaze_sim::{Broke, Config, Tape, check};
 
-    use super::*;
-    use crate::world::disk::{Kept, Torn, tests as disks};
+    use super::{
+        Ask, Between, Global, Landing, Told, World, a_synced_append_survives_a_crash, copy_disk,
+        synced_append,
+    };
+    use crate::world::disk::{Crash, Disk, Kept, Torn, tests as disks};
 
     /// What is asked and answered while the sync is in flight, drawn: appends that end done
     /// or part way, and syncs told a count near what the file has not synced.
@@ -852,7 +855,7 @@ mod tests {
 
     /// The cause removed (test-the-cause): the same run with the sync still in flight at the
     /// crash. The world then allows a cut that keeps none of the file's changes, the append
-    /// is gone, and [`survives`] says so; told, the sync covers the append and the same cut
+    /// is gone, and [`super::survives`] says so; told, the sync covers the append and the same cut
     /// is one the world refuses.
     #[test]
     fn the_oracle_catches_an_append_lost_before_its_sync_was_told() {

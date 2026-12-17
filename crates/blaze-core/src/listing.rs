@@ -479,10 +479,11 @@ impl fmt::Debug for DebugEntries<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{DirName, FileName, Kind, ListingBuilder, ListingError, MOST_ENTRIES, MOST_NAME_BYTES, Stamp};
+    use crate::{ok, some};
 
     fn dir() -> DirName {
-        FileName::new("src").unwrap().into()
+        some(FileName::new("src")).into()
     }
 
     fn file(size: u64) -> Stamp {
@@ -507,12 +508,12 @@ mod tests {
                 }
             }
             let mut builder = ListingBuilder::new(dir());
-            builder.push(b".", file(0)).unwrap();
+            ok(builder.push(b".", file(0)));
             for (at, name) in (0u64..).zip(&names) {
-                builder.push(name.as_bytes(), file(at)).unwrap();
+                ok(builder.push(name.as_bytes(), file(at)));
             }
-            builder.push(b"..", file(0)).unwrap();
-            let listing = builder.finish().unwrap();
+            ok(builder.push(b"..", file(0)));
+            let listing = ok(builder.finish());
             let mut sorted: Vec<(&str, u64)> =
                 (0u64..).zip(&names).map(|(at, it)| (it.as_str(), at)).collect();
             sorted.sort_unstable_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
@@ -542,9 +543,9 @@ mod tests {
         assert_eq!(refused, ListingError::NotUtf8 { dir: dir(), name: "caf\\xe9".into() });
         assert_eq!(refused.to_string(), "src/caf\\xe9: a name that is not UTF-8; blaze's names are text, rename it");
         let mut twice = ListingBuilder::new(dir());
-        twice.push(b"b", file(0)).unwrap();
-        twice.push(b"a", file(0)).unwrap();
-        twice.push(b"b", file(1)).unwrap();
+        ok(twice.push(b"b", file(0)));
+        ok(twice.push(b"a", file(0)));
+        ok(twice.push(b"b", file(1)));
         assert_eq!(twice.finish().unwrap_err(), ListingError::Twice { dir: dir(), name: "b".into() });
     }
 
@@ -556,7 +557,7 @@ mod tests {
         // pushed again fills them.
         let mut many = ListingBuilder::new(dir());
         for _ in 0..MOST_ENTRIES {
-            many.push(b"a", file(0)).unwrap();
+            ok(many.push(b"a", file(0)));
         }
         assert_eq!(
             many.push(b"one-more", file(0)),
@@ -564,7 +565,7 @@ mod tests {
         );
         let mut long = ListingBuilder::new(dir());
         for _ in 0..MOST_NAME_BYTES / 256 {
-            long.push(&[b'a'; 256], file(0)).unwrap();
+            ok(long.push(&[b'a'; 256], file(0)));
         }
         assert_eq!(
             long.push(b"x", file(0)),
@@ -577,9 +578,9 @@ mod tests {
     fn retain_keeps_the_columns_together() {
         let mut builder = ListingBuilder::new(dir());
         for (at, name) in (0u64..).zip(["d", "a", "c", "b"]) {
-            builder.push(name.as_bytes(), file(at)).unwrap();
+            ok(builder.push(name.as_bytes(), file(at)));
         }
-        let mut listing = builder.finish().unwrap();
+        let mut listing = ok(builder.finish());
         listing.retain(|leaf, _| leaf.as_str() != "b");
         let got: Vec<_> = listing.iter().map(|(leaf, stamp)| (leaf.as_str(), stamp.size)).collect();
         assert_eq!(got, [("a", 1), ("c", 2), ("d", 0)]);

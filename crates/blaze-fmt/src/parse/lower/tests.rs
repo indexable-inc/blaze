@@ -16,10 +16,18 @@ use crate::parse::stream::parse_ra;
 use crate::span::BytePos;
 use crate::span::edition::Edition;
 
+#[track_caller]
+fn ok<T, E: core::fmt::Debug>(result: Result<T, E>) -> T {
+    match result {
+        Ok(value) => value,
+        Err(error) => panic!("unexpected error: {error:?}"),
+    }
+}
+
 /// The `.rs` files under `dir`, sorted.
 fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
-    for entry in std::fs::read_dir(dir).expect("the crate's sources are readable") {
-        let path = entry.expect("a directory entry").path();
+    for entry in ok(std::fs::read_dir(dir)) {
+        let path = ok(entry).path();
         if path.is_dir() {
             sources(&path, out);
         } else if path.extension().is_some_and(|e| e == "rs") {
@@ -38,7 +46,7 @@ fn lowered(src: &str) -> Result<ast::Crate, String> {
     let delims = DelimIndex::new(&stream);
     let parse = parse_ra(src, edition.to_ra(), parser::TopEntryPoint::SourceFile)
         .map_err(|(at, message)| format!("parse: {message} at {at}"))?;
-    let file = ra::SourceFile::cast(parse.root()).expect("a source file parses to one");
+    let file = ra::SourceFile::cast(parse.root()).ok_or("expected a source file")?;
     let lower = Lower::new(BytePos(0), edition, &delims);
     let krate = lower.krate(file);
     lower
@@ -55,16 +63,16 @@ fn every_source_file_lowers_as_recorded() {
     let mut record = String::new();
     let mut failed = String::new();
     for path in &files {
-        let rel = path.strip_prefix(root).expect("under the crate").display();
-        let src = std::fs::read_to_string(path).expect("a source file is UTF-8");
+        let rel = ok(path.strip_prefix(root)).display();
+        let src = ok(std::fs::read_to_string(path));
         match lowered(&src) {
             Ok(krate) => {
                 // FNV-1a over the `Debug` text: a hash that no toolchain bump changes.
                 let mut hash = blaze_hash::Fnv1a64::new();
-                write!(hash, "{krate:?}").expect("hashing does not fail");
-                writeln!(record, "{rel} {} {:016x}", krate.items.len(), hash.get()).unwrap();
+                ok(write!(hash, "{krate:?}"));
+                ok(writeln!(record, "{rel} {} {:016x}", krate.items.len(), hash.get()));
             }
-            Err(why) => writeln!(failed, "{rel}: {why}").unwrap(),
+            Err(why) => ok(writeln!(failed, "{rel}: {why}")),
         }
     }
     assert!(failed.is_empty(), "files that did not lower:\n{failed}");
@@ -75,11 +83,9 @@ fn every_source_file_lowers_as_recorded() {
 /// segments' names.
 fn paths(src: &str) -> Vec<(Option<usize>, Vec<String>)> {
     let edition = Edition::Edition2024;
-    let stream = lexer::lex_token_trees(src, BytePos(0), edition, StripTokens::Nothing)
-        .expect("the test source lexes");
+    let stream = ok(lexer::lex_token_trees(src, BytePos(0), edition, StripTokens::Nothing));
     let delims = DelimIndex::new(&stream);
-    let parse = parse_ra(src, edition.to_ra(), parser::TopEntryPoint::SourceFile)
-        .expect("the test source parses");
+    let parse = ok(parse_ra(src, edition.to_ra(), parser::TopEntryPoint::SourceFile));
     let lower = Lower::new(BytePos(0), edition, &delims);
     let found = parse
         .root()
@@ -121,9 +127,10 @@ fn formatted_twice(src: &str, width: usize) -> String {
     let mut config = crate::Config::default();
     config.set().max_width(width);
     let format = |code: &str| {
-        crate::format_code_block(code, &config, false)
-            .expect("the block parses and fits the configured width")
-            .snippet
+        let Some(block) = crate::format_code_block(code, &config, false) else {
+            panic!("block failed to parse or fit in {width} columns: {code}");
+        };
+        block.snippet
     };
     let first = format(src);
     assert_eq!(format(&first), first, "second pass changed {src}");
@@ -135,22 +142,25 @@ fn chain_spans_share_the_receiver_start_but_not_the_rhs() {
     let src = "源.read().match{} /* keep */ |> f(a) |> g(b)";
     let base = BytePos(37);
     let edition = Edition::Edition2024;
-    let stream = lexer::lex_token_trees(src, base, edition, StripTokens::Nothing)
-        .expect("the mixed chain lexes");
+    let stream = ok(lexer::lex_token_trees(src, base, edition, StripTokens::Nothing));
     let delims = DelimIndex::new(&stream);
-    let parse = parse_ra(src, edition.to_ra(), parser::TopEntryPoint::Expr)
-        .expect("the mixed chain parses");
+    let parse = ok(parse_ra(src, edition.to_ra(), parser::TopEntryPoint::Expr));
     let lower = Lower::new(base, edition, &delims);
-    let root = lower.expr(ra::Expr::cast(parse.root()).expect("an expression"));
+    let Some(expr) = ra::Expr::cast(parse.root()) else {
+        panic!("expected an expression");
+    };
+    let root = lower.expr(expr);
     assert!(lower.finish().is_ok());
     let mut link = &*root;
     for rhs in ["g(b)", "f(a)"] {
         let ast::ExprKind::Binary(_, left, right) = &link.kind else {
             panic!("expected a pipe");
         };
-        let start = src.find(rhs).expect("pipe stage");
-        assert_eq!(right.span.lo(), base.checked_add(start).unwrap());
-        assert_eq!(right.span.hi(), base.checked_add(start + rhs.len()).unwrap());
+        let Some(start) = src.find(rhs) else {
+            panic!("missing pipe stage {rhs}");
+        };
+        assert_eq!(Some(right.span.lo()), base.checked_add(start));
+        assert_eq!(Some(right.span.hi()), base.checked_add(start + rhs.len()));
         assert_eq!(left.span.lo(), base);
         link = left;
     }
@@ -158,7 +168,81 @@ fn chain_spans_share_the_receiver_start_but_not_the_rhs() {
         panic!("expected a postfix match");
     };
     assert_eq!(receiver.span.lo(), base);
-    assert_eq!(receiver.span.hi(), base.checked_add("源.read()".len()).unwrap());
+    assert_eq!(Some(receiver.span.hi()), base.checked_add("源.read()".len()));
+}
+
+#[test]
+fn named_arguments_preserve_expressions_and_wrap_as_units() {
+    assert_eq!(
+        formatted_twice("foo(offset:bar(len:n/2),path::x,a=b)", 100),
+        "foo(offset: bar(len: n / 2), path::x, a = b)",
+    );
+    assert_eq!(
+        formatted_twice("buf.read(offset :x+1,len: size::MAX)", 100),
+        "buf.read(offset: x + 1, len: size::MAX)",
+    );
+    assert_eq!(
+        formatted_twice("read(offset:start_position,len:bytes_remaining,)", 36),
+        "read(\n    offset: start_position,\n    len: bytes_remaining,\n)",
+    );
+}
+
+#[test]
+fn borrowed_closure_parameters_keep_their_types_in_named_arguments() {
+    for src in [
+        "foo(cb: &|x: i32, y: i32| x + y)",
+        "foo(cb: &mut |x: i32, y: i32| x + y, len: n)",
+    ] {
+        assert_eq!(formatted_twice(src, 100), src);
+    }
+}
+
+#[test]
+fn large_argument_lists_keep_every_label() {
+    let args = (0..70).map(|i| format!("arg{i}:v")).collect::<Vec<_>>().join(",");
+    let formatted = formatted_twice(&format!("foo({args})"), 100);
+    for i in 0..70 {
+        assert!(formatted.contains(&format!("arg{i}: v")), "{formatted}");
+    }
+}
+
+#[test]
+fn rust_macros_and_division_keep_their_syntax_during_recovery() {
+    use syntax::SyntaxKind;
+
+    for (src, expected) in [
+        ("fn f() -> m! { Ty } { loop {} }", SyntaxKind::MACRO_TYPE),
+        ("fn f() -> m! { Ty } { loop {} } fn g() { h(x: y); }", SyntaxKind::MACRO_TYPE),
+        ("fn f() -> m! { Ty } { loop {} } fn g() { h(#[attr] x: y); }", SyntaxKind::MACRO_TYPE),
+        ("fn f() -> m ! { Ty } { loop {} }", SyntaxKind::MACRO_TYPE),
+        ("fn f() { let _ = g as fn() / divisor; h(x: y); }", SyntaxKind::BIN_EXPR),
+    ] {
+        let parse = ok(parse_ra(src, Edition::Edition2024.to_ra(), parser::TopEntryPoint::SourceFile));
+        assert!(parse.root().descendants().any(|n| n.kind() == expected), "{src}");
+        assert!(!parse.root().descendants().any(|n| n.kind() == SyntaxKind::EFFECT_ROW), "{src}");
+        ok(lowered(src));
+    }
+}
+
+#[test]
+fn effect_rows_use_slashes_on_functions_and_function_pointers() {
+    for (src, want) in [
+        ("fn f()!Io{}", "fn f() / Io {}"),
+        ("fn f()/Io{}", "fn f() / Io {}"),
+        ("fn f()->T /Io{}", "fn f() -> T / Io {}"),
+        ("fn f()/{}{}", "fn f() / {} {}"),
+        ("fn f()->T /{Alloc,Fs}{}", "fn f() -> T / {Alloc, Fs} {}"),
+        ("fn f()->T /{Alloc|E}{}", "fn f() -> T / {Alloc | E} {}"),
+        ("fn f()->T /{Alloc,..E}{}", "fn f() -> T / {Alloc | E} {}"),
+        ("fn f()!{Alloc|E}{}", "fn f() / {Alloc | E} {}"),
+        ("type F=fn()->T /Io;", "type F = fn() -> T / Io;"),
+        ("type F=fn(u32)->u32 /Io;", "type F = fn(u32) -> u32 / Io;"),
+        ("type F=fn()!{Alloc,Net};", "type F = fn() / {Alloc, Net};"),
+        ("type F=fn()!{Alloc,..E};", "type F = fn() / {Alloc | E};"),
+        ("type F=fn()->T /{Alloc,Net};", "type F = fn() -> T / {Alloc, Net};"),
+    ] {
+        assert_eq!(formatted_twice(src, 100), want);
+    }
 }
 
 #[test]

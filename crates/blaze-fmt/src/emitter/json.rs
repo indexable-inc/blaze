@@ -6,7 +6,8 @@ use blaze_data::{Map, ToValue, Value};
 use blaze_json::{BytesAs, KeyOrder, Style, WriteOptions};
 use blaze_own::Alloc;
 
-use super::*;
+use std::io::{self, Write};
+use crate::FileName;
 use crate::rustfmt_diff::{DiffLine, Mismatch};
 
 /// rustfmt's JSON (serde_json's `to_writer` over serde's derive): one line, no blanks, each

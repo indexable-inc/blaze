@@ -183,11 +183,11 @@ mod tests {
         // SAFETY: `getpid` and `getpgrp` take no pointers and cannot fail.
         let (pid, pgrp) = unsafe { (libc::getpid(), libc::getpgrp()) };
         let mut buf = [0i32; 64];
-        let count = super::group_pids(pgrp, &mut buf).expect("proc_listpgrppids for own group");
+        let count = crate::test_support::ok(super::group_pids(pgrp, &mut buf));
         assert!(count >= 1, "expected at least one PID in own process group {pgrp}");
         assert!(buf[..count].contains(&pid), "expected own pid {pid} in {:?}", &buf[..count]);
 
-        let empty = super::group_pids(i32::MAX, &mut buf).expect("missing group returns 0");
+        let empty = crate::test_support::ok(super::group_pids(i32::MAX, &mut buf));
         assert_eq!(empty, 0);
 
         let mut info = crate::macos::RusageInfoV4 { uuid: [0; 16], words: [0; 35] };

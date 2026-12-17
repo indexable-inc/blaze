@@ -5,6 +5,7 @@
 //! check skipped): `a_member_whose_bytes_differ_is_refused` fails at "nothing placed", because
 //! the member is placed (`put` is called with it). Put it back.
 
+use crate::tests::Required;
 use crate::host_tools::{HostToolError, Place, host_tools};
 use crate::shelf_pins::{PinnedMember, PlaceError, ShelfPinError, ShelfPlacer, place_member, shelf_program, shelf_programs};
 use blaze_pins::CLANG_JSON as PIN;
@@ -20,7 +21,7 @@ fn every_shelf_lookup_binds_a_unique_name_to_its_member() {
     }
     let duplicate = PIN.replace("lld llvm-ar llvm-nm", "lld llvm-ar llvm-nm llvm-nm");
     assert!(matches!(shelf_program(&duplicate, MAC, "llvm-nm"), Err(ShelfPinError::Malformed { field: "names", .. })));
-    let mut row = shelf_program(PIN, MAC, "llvm-nm").expect("pinned member");
+    let mut row = shelf_program(PIN, MAC, "llvm-nm").required("pinned member");
     row.shelf_path = "bin/lld";
     assert!(matches!(
         crate::shelf_pins::check_member(MAC, row, row.sha256),
@@ -52,12 +53,12 @@ impl ShelfPlacer for Fake {
 #[test]
 fn the_table_pins_the_five_programs() {
     let alloc = blaze_own::testing::heap().alloc();
-    let rows = shelf_programs(PIN, MAC, alloc).expect("the macOS rows");
+    let rows = shelf_programs(PIN, MAC, alloc).required("the macOS rows");
     let names: std::vec::Vec<&str> = rows.iter().map(|r| r.name).collect();
     assert_eq!(names, ["clang-23", "libclang.dylib", "lld", "llvm-ar", "llvm-nm"]);
     let places: std::vec::Vec<&str> = rows.iter().map(|r| r.shelf_path).collect();
     assert_eq!(places, ["bin/clang-23", "lib/libclang.dylib", "bin/lld", "bin/llvm-ar", "bin/llvm-nm"]);
-    let nm = shelf_program(PIN, MAC, "llvm-nm").expect("llvm-nm's row");
+    let nm = shelf_program(PIN, MAC, "llvm-nm").required("llvm-nm's row");
     assert_eq!(nm.member, NM_MEMBER);
     assert_eq!(nm.sha256[..4], [0xcf, 0x4c, 0x3e, 0x2d]);
     assert_eq!(nm.sha256[28..], [0x89, 0x0b, 0x0d, 0x0b]);
@@ -75,12 +76,12 @@ fn the_table_pins_the_five_linux_programs() {
         ("aarch64-unknown-linux-gnu", "LLVM-23.1.4-Linux-ARM64/lib/libclang.so", [0xaf, 0x19, 0x07, 0xfd], [0xfb, 0x39, 0x0c, 0x4b]),
         ("x86_64-unknown-linux-gnu", "LLVM-23.1.4-Linux-X64/lib/libclang.so", [0x8a, 0x03, 0xb2, 0x01], [0x91, 0x88, 0x2b, 0xf7]),
     ] {
-        let rows = shelf_programs(PIN, target, alloc).expect("the Linux rows");
+        let rows = shelf_programs(PIN, target, alloc).required("the Linux rows");
         assert_eq!(rows.len(), want_names.len());
         for (row, (name, place)) in rows.iter().zip(want_names.into_iter().zip(want_places)) {
             assert_eq!((row.name, row.shelf_path), (name, place));
         }
-        let libclang = shelf_program(PIN, target, "libclang.so").expect("libclang.so row");
+        let libclang = shelf_program(PIN, target, "libclang.so").required("libclang.so row");
         assert_eq!(libclang.member, member);
         assert_eq!(libclang.sha256[..4], head);
         assert_eq!(libclang.sha256[28..], tail);
@@ -92,7 +93,7 @@ fn the_table_pins_the_five_linux_programs() {
 /// Prints "differs: LLVM-23.1.4-macOS-ARM64/bin/llvm-nm refused, nothing placed; pinned: placed at bin/llvm-nm".
 #[test]
 fn a_member_whose_bytes_differ_is_refused() {
-    let want = shelf_program(PIN, MAC, "llvm-nm").expect("llvm-nm's row").sha256;
+    let want = shelf_program(PIN, MAC, "llvm-nm").required("llvm-nm's row").sha256;
     let mut other = want;
     other[0] ^= 1;
     let mut tampered = Fake { digest: other, put: std::vec::Vec::new() };
@@ -106,7 +107,7 @@ fn a_member_whose_bytes_differ_is_refused() {
     assert!(tampered.put.is_empty(), "nothing placed: {:?}", tampered.put);
 
     let mut whole = Fake { digest: want, put: std::vec::Vec::new() };
-    let pinned = place_member(PIN, MAC, NM_MEMBER, &mut whole).expect("the pinned bytes are placed");
+    let pinned = place_member(PIN, MAC, NM_MEMBER, &mut whole).required("the pinned bytes are placed");
     assert_eq!(pinned.row().shelf_path, "bin/llvm-nm");
     assert_eq!(whole.put, [(std::string::String::from(NM_MEMBER), std::string::String::from("bin/llvm-nm"))]);
     println!("differs: {NM_MEMBER} refused, nothing placed; pinned: placed at {}", pinned.row().shelf_path);
@@ -130,8 +131,8 @@ fn a_member_with_no_row_is_refused() {
 #[test]
 fn a_tool_with_no_row_cannot_be_granted() {
     let alloc = blaze_own::testing::heap().alloc();
-    let mac = host_tools(PIN, MAC, alloc).expect("the macOS row");
-    let nm = *mac.iter().find(|t| t.name == "nm").expect("nm's row");
+    let mac = host_tools(PIN, MAC, alloc).required("the macOS row");
+    let nm = *mac.iter().find(|t| t.name == "nm").required("nm's row");
     assert_eq!((nm.place, nm.path), (Place::Shelf, "bin/llvm-nm"));
     let table = |shelf: &str| {
         let mut text = blaze_own::String::new_in(alloc);
@@ -142,7 +143,7 @@ fn a_tool_with_no_row_cannot_be_granted() {
     };
     let refused = Some(HostToolError::Malformed { target: "t", tool: "nm", field: "shelf" });
     let pinned = table("llvm-nm");
-    assert_eq!(host_tools(pinned.as_str(), "t", alloc).expect("a pinned row")[0].path, "bin/llvm-nm");
+    assert_eq!(host_tools(pinned.as_str(), "t", alloc).required("a pinned row")[0].path, "bin/llvm-nm");
     let no_row = table("llvm-objdump");
     assert_eq!(host_tools(no_row.as_str(), "t", alloc).err(), refused);
     let not_program = table("libclang.dylib");

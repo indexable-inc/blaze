@@ -395,7 +395,10 @@ pub fn x25519_checked(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        Fe, MASK51, RADIX, WeakSharedSecret, X25519_BASEPOINT, ladder, x25519, x25519_checked,
+        x25519_public_key,
+    };
     use crate::decode_hex;
 
     #[test]

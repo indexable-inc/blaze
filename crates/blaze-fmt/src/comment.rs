@@ -1072,7 +1072,9 @@ fn unicode_match_comments_fit_at_the_column_limit() {
         let mut config = Config::default();
         let width = unicode_str_width(src) + config.tab_spaces();
         config.set().max_width(width);
-        let formatted = crate::format_code_block(src, &config, false).expect("match fits");
+        let Some(formatted) = crate::format_code_block(src, &config, false) else {
+            panic!("match fits");
+        };
         assert_eq!(formatted.snippet, src);
     }
 }

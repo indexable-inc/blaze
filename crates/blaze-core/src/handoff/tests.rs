@@ -32,7 +32,7 @@ mod threads {
             })
             .collect();
         for thread in threads {
-            thread.join().unwrap();
+            crate::ok(thread.join());
         }
         assert!(taken.iter().all(|it| it.load(Ordering::Relaxed) == 1));
         assert_eq!(last.load(Ordering::Relaxed), 1);
@@ -81,7 +81,8 @@ mod theorems {
         );
         match (sent, drained) {
             (Ended::Done(must), Ended::Done(seen)) => seen == 1 || must,
-            _ => true,
+            (Ended::Done(_), Ended::Running | Ended::Asleep)
+            | (Ended::Running | Ended::Asleep, Ended::Done(_) | Ended::Running | Ended::Asleep) => true,
         }
     }
 
@@ -174,13 +175,13 @@ mod checked {
                     while let Some(chunk) = claims.claim() {
                         taken[chunk].fetch_add(1, Ordering::Relaxed);
                         cell::write(bytes.as_ptr().wrapping_add(chunk), 1);
-                        values[chunk].store(u32::try_from(chunk).unwrap() + 1, Ordering::Relaxed);
+                        values[chunk].store(crate::ok(u32::try_from(chunk)) + 1, Ordering::Relaxed);
                         if claims.finish() {
                             cell::read(bytes.as_ptr(), CHUNKS);
                             for (at, value) in values.iter().enumerate() {
                                 assert_eq!(
                                     value.load(Ordering::Relaxed),
-                                    u32::try_from(at).unwrap() + 1,
+                                    crate::ok(u32::try_from(at)) + 1,
                                     "chunk {at} unseen"
                                 );
                             }
@@ -192,7 +193,7 @@ mod checked {
             let threads: Vec<_> = (0..2).map(|_| thread::spawn(work.clone())).collect();
             work();
             for thread in threads {
-                thread.join().unwrap();
+                crate::ok(thread.join());
             }
             for (at, taken) in taken.iter().enumerate() {
                 assert_eq!(taken.load(Ordering::Relaxed), 1, "chunk {at} claimed other than once");
@@ -233,7 +234,7 @@ mod checked {
                 seen = slots.iter().filter(|it| it.load(Ordering::Relaxed) == 1).count();
             }
             for sender in senders {
-                sender.join().unwrap();
+                crate::ok(sender.join());
             }
             assert!(posted.load(Ordering::Relaxed) <= SENDERS);
         });

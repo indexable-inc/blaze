@@ -587,7 +587,9 @@ mod tests {
                 _ => match map.entry(key) {
                     Entry::Occupied(mut held) => {
                         *held.get_mut() += value;
-                        let want = model.get_mut(&key).expect("the model holds an occupied key");
+                        let Some(want) = model.get_mut(&key) else {
+                            panic!("model missing occupied key {key:?}");
+                        };
                         *want += value;
                         assert_eq!(*held.get(), *want, "entry {key:?}");
                     }

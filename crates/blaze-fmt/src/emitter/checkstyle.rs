@@ -1,7 +1,8 @@
 // Follows `src/tools/rustfmt/src/emitter/checkstyle.rs` at rust-lang/rust 12433c307 (MIT or Apache-2.0).
 
 use self::xml::XmlEscaped;
-use super::*;
+use std::io::{self, Write};
+use crate::FileName;
 use crate::rustfmt_diff::{DiffLine, Mismatch};
 
 mod xml;

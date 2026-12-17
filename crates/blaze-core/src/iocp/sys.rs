@@ -620,13 +620,13 @@ pub(super) unsafe fn post_head(port: Handle, head: *mut OVERLAPPED) -> io::Resul
 mod tests {
     use core::time::Duration;
 
-    use super::*;
+    use super::{Deadline, KEY_IO, KEY_WAKE, OVERLAPPED_ENTRY, OsStr, Port, WideName, io, wide};
     use crate::wait::Clock as _;
 
     /// A name made on the stack is what `format!` and [`wide`] make of the same parts, and
     /// allocates nothing.
     #[test]
-    fn a_wide_name_is_the_formatted_one() {
+    fn a_wide_name_is_the_formatted_one() -> io::Result<()> {
         let mut rng = crate::sim::Rng::new(7);
         for _ in 0..1000 {
             let [a, b, c, d, ..] = rng.next_u64().to_le_bytes();
@@ -645,33 +645,35 @@ mod tests {
             });
             assert_eq!(used.allocations, 0);
             let wanted =
-                wide(OsStr::new(&format!(r"\\.\pipe\blaze-{pid}-{n}-out-{count}"))).unwrap();
+                wide(OsStr::new(&format!(r"\\.\pipe\blaze-{pid}-{n}-out-{count}")))?;
             // SAFETY: the name's units, NUL-terminated within its room.
             let made = unsafe { core::slice::from_raw_parts(name.as_ptr(), wanted.len()) };
             assert_eq!(made, &wanted[..]);
         }
+        Ok(())
     }
 
     /// Safe `post` refuses the one key whose packet the driver reads through, and posts the
     /// others as numbers, which come back as they were sent.
     #[test]
-    fn a_posted_packet_never_carries_an_overlapped() {
-        let port = Port::new().unwrap();
+    fn a_posted_packet_never_carries_an_overlapped() -> io::Result<()> {
+        let port = Port::new()?;
         let refused = port.post(KEY_IO, 0, 0x1000).unwrap_err();
         assert_eq!(refused.kind(), io::ErrorKind::InvalidInput);
-        port.post(KEY_WAKE, 3, 7).unwrap();
+        port.post(KEY_WAKE, 3, 7)?;
         // SAFETY: all zeros is an `OVERLAPPED_ENTRY` of no packet: integers and a null pointer.
         let mut entries = [unsafe { core::mem::zeroed::<OVERLAPPED_ENTRY>() }; 2];
         let clock = crate::wait::Monotonic::new();
         let soon = Some(Deadline::after(clock.now(), Duration::from_millis(100)));
-        assert_eq!(port.take(&mut entries, soon, &clock).unwrap(), 1);
+        assert_eq!(port.take(&mut entries, soon, &clock)?, 1);
         assert_eq!(entries[0].lpCompletionKey, KEY_WAKE);
         assert_eq!(entries[0].lpOverlapped as usize, 7);
         assert_eq!(entries[0].dwNumberOfBytesTransferred, 3);
         assert_eq!(
-            port.take(&mut entries, Some(Deadline::PASSED), &clock).unwrap(),
+            port.take(&mut entries, Some(Deadline::PASSED), &clock)?,
             0,
             "the refused packet was posted"
         );
+        Ok(())
     }
 }

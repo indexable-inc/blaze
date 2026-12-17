@@ -5,7 +5,7 @@ use crate::span::{BytePos, Pos, Span, symbol::kw};
 use blaze_trace::debug;
 
 use crate::comment::{combine_strs_with_missing_comments, contains_comment};
-use crate::config::lists::*;
+use crate::config::lists::{DefinitiveListTactic, ListTactic, SeparatorPlace, SeparatorTactic};
 use crate::config::{IndentStyle, StyleEdition, TypeDensity};
 use crate::expr::{
     ExprType, format_expr, rewrite_assign_rhs, rewrite_tuple, rewrite_unary_prefix,
@@ -306,6 +306,7 @@ fn rewrite_segment(
 fn format_function_type(
     inputs: &[ast::Param],
     output: &FnRetTy,
+    effects: Option<&ast::EffectRow>,
     variadic: bool,
     span: Span,
     context: &RewriteContext<'_>,
@@ -313,15 +314,29 @@ fn format_function_type(
 ) -> RewriteResult {
     debug!("format_function_type {:#?}", shape);
 
-    let ty_shape = match context.config.indent_style() {
-        // 4 = " -> "
-        IndentStyle::Block => shape.offset_left(4, span)?,
-        IndentStyle::Visual => shape.block_left(4, span)?,
+    let full_shape = shape;
+    let shape = match effects {
+        Some(row) => shape.sub_width(row.first_line_width(context) + 1, row.span)?,
+        None => shape,
     };
+    let output_hi = output.span().hi();
     let output = match *output {
         FnRetTy::Ty(ref ty) => {
+            let (prefix, suffix) = if effects.is_some()
+                && !context.inside_macro()
+                && crate::items::ends_in_callable_without_effects(ty)
+            {
+                (" -> (", ")")
+            } else {
+                (" -> ", "")
+            };
+            let ty_shape = match context.config.indent_style() {
+                IndentStyle::Block => shape.offset_left(prefix.len(), span)?,
+                IndentStyle::Visual => shape.block_left(prefix.len(), span)?,
+            }
+            .sub_width(suffix.len(), span)?;
             let type_str = ty.rewrite_result(context, ty_shape)?;
-            format!(" -> {type_str}")
+            format!("{prefix}{type_str}{suffix}")
         }
         FnRetTy::Default(..) => String::new(),
     };
@@ -406,18 +421,29 @@ fn format_function_type(
             shape.block().indent.to_string_with_newline(context.config),
         )
     };
-    if output.is_empty()
+    let signature = if output.is_empty()
         || last_line_width(&args, context.config.tab_spaces()) + first_line_width(&output)
             <= shape.width
     {
-        Ok(format!("{args}{output}"))
+        format!("{args}{output}")
     } else {
-        Ok(format!(
+        format!(
             "{}\n{}{}",
             args,
             list_shape.indent.to_string(context.config),
             output.trim_start()
-        ))
+        )
+    };
+    match effects {
+        Some(row) => combine_strs_with_missing_comments(
+            context,
+            &signature,
+            &row.indented(full_shape.indent, context),
+            mk_sp(output_hi, row.span.lo()),
+            full_shape,
+            true,
+        ),
+        None => Ok(signature),
     }
 }
 
@@ -547,9 +573,15 @@ fn rewrite_generic_args(
                 overflow::rewrite_with_angle_brackets(context, "", args.iter(), shape, span)
             }
         }
-        ast::GenericArgs::Parenthesized(data) => {
-            format_function_type(&data.inputs, &data.output, false, data.span, context, shape)
-        }
+        ast::GenericArgs::Parenthesized(data) => format_function_type(
+            &data.inputs,
+            &data.output,
+            data.effects.as_ref(),
+            false,
+            data.span,
+            context,
+            shape,
+        ),
         ast::GenericArgs::ParenthesizedElided(..) => Ok("(..)".to_owned()),
     }
 }
@@ -1069,6 +1101,7 @@ fn rewrite_fn_ptr(
     let rewrite = format_function_type(
         &fn_ptr.decl.inputs,
         &fn_ptr.decl.output,
+        fn_ptr.decl.effects.as_ref(),
         fn_ptr.decl.c_variadic(),
         fn_ptr.decl_span,
         context,
@@ -1076,7 +1109,6 @@ fn rewrite_fn_ptr(
     )?;
 
     result.push_str(&rewrite);
-
     Ok(result)
 }
 

@@ -389,8 +389,9 @@ pub fn apply_rule_to_file_in<A: Allocator + Copy>(
             RuleKind::RenamePath { from, to } => {
                 let path_pat = parse_path_pattern(from, to)?;
                 let tokens = tokenize_source(src, grant)?;
+                let labels = argument_labels(src, tokens.as_slice(), grant)?;
                 find_rename_path_edits(
-                    src, tokens.as_slice(), &path_pat, to.trim(), &mut edits, output,
+                    src, tokens.as_slice(), labels.as_slice(), &path_pat, to.trim(), &mut edits, output,
                 )?;
             }
             RuleKind::StringLiteral { match_kind, replace_expr, skip_attrs } => {
@@ -405,8 +406,9 @@ pub fn apply_rule_to_file_in<A: Allocator + Copy>(
             }
             RuleKind::Builtin(BuiltinRule::MigrateUsingAlloc) => {
                 let tokens = tokenize_source(src, grant)?;
+                let labels = argument_labels(src, tokens.as_slice(), grant)?;
                 find_migrate_using_alloc_edits_depth(
-                    src, tokens.as_slice(), 0, tokens.len(), 0, &mut edits, output,
+                    src, tokens.as_slice(), labels.as_slice(), 0, tokens.len(), 0, &mut edits, output,
                 )?;
             }
         }
@@ -576,7 +578,11 @@ impl SignificantToken {
     }
 }
 
-type LexTok = SignificantToken;
+// Private rewrite metadata indexed alongside the public token slice.
+#[derive(Clone, Copy)]
+struct LexTok {
+    is_argument_label: bool,
+}
 
 /// One byte-span replacement to splice into a source string via [`splice_span_edits`].
 pub struct SpanEdit<A: Allocator> {
@@ -763,7 +769,11 @@ fn splice_range<'a, A: Allocator + Copy, E>(
 
 /// Splits the interior of a balanced delimiter pair (`(...)`, `[...]`, `{...}`) at
 /// `open_delim_idx` into comma-separated [`ArgSpan`]s, respecting nested delimiters and ignoring
-/// trailing commas.
+/// trailing commas. A named argument includes its label. Generic arguments introduced by
+/// `::<` and braced effect rows stay inside the enclosing argument.
+/// This token-only splitter treats `|` after an identifier as bitwise OR. Distinguishing
+/// `move |a, b|` and `&mut |a, b|` from `mask | a, b | c` and `&abc | x, y | z` requires
+/// source text via [`split_delimited_args_in`].
 ///
 /// Fails with [`CodemodError::UnbalancedDelimiters`] if `open_delim_idx` does not point to a
 /// balanced opening delimiter in `tokens`.
@@ -772,11 +782,31 @@ pub fn split_delimited_args<'a>(
     open_delim_idx: usize,
     alloc: Alloc<'a>,
 ) -> Result<LinearGuard<Vec<ArgSpan>, impl FnOnce(Vec<ArgSpan>) + 'a>, CodemodError> {
+    split_delimited_args_impl(None, tokens, open_delim_idx, alloc)
+}
+
+/// Like [`split_delimited_args`], using the source of `tokens` to recognize
+/// `move |a, b|` and `&mut |a, b|` closures.
+pub fn split_delimited_args_in<'a>(
+    src: &str,
+    tokens: &[SignificantToken],
+    open_delim_idx: usize,
+    alloc: Alloc<'a>,
+) -> Result<LinearGuard<Vec<ArgSpan>, impl FnOnce(Vec<ArgSpan>) + 'a>, CodemodError> {
+    split_delimited_args_impl(Some(src), tokens, open_delim_idx, alloc)
+}
+
+fn split_delimited_args_impl<'a>(
+    src: Option<&str>,
+    tokens: &[SignificantToken],
+    open_delim_idx: usize,
+    alloc: Alloc<'a>,
+) -> Result<LinearGuard<Vec<ArgSpan>, impl FnOnce(Vec<ArgSpan>) + 'a>, CodemodError> {
     let Some(&open_tok) = tokens.get(open_delim_idx) else {
         return Err(CodemodError::UnbalancedDelimiters { token_index: open_delim_idx });
     };
     let close = checked_close(tokens, open_delim_idx, open_tok, tokens.len())?;
-    split_top_level_commas(tokens, open_delim_idx + 1, close, false, alloc)
+    split_commas(tokens, open_delim_idx + 1, close, false, src, alloc)
 }
 
 // Public callers can supply their own tokens, including indices into a different slice.
@@ -802,14 +832,97 @@ fn closes_angle(tokens: &[SignificantToken], i: usize) -> bool {
             .is_some_and(|prev| matches!(prev.kind, TokenKind::Minus | TokenKind::Eq | TokenKind::Or))))
 }
 
+fn allows_expression_after(prev: &SignificantToken) -> bool {
+    (prev.kind == TokenKind::Dot && prev.joint_with_prev)
+        || (prev.in_attr && (prev.kind == TokenKind::CloseBracket || is_doc_comment(prev.kind)))
+        || matches!(prev.kind,
+        TokenKind::Colon | TokenKind::Eq | TokenKind::Lt | TokenKind::And | TokenKind::Or
+        | TokenKind::Bang | TokenKind::Plus | TokenKind::Minus | TokenKind::Star
+        | TokenKind::Slash | TokenKind::Percent | TokenKind::Caret
+        | TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace | TokenKind::Semi)
+}
+
+fn is_expr_prefix_keyword(word: &str) -> bool {
+    matches!(
+        word,
+        "move" | "async" | "static" | "const" | "return" | "break" | "yield"
+            | "match" | "if" | "while" | "in" | "become" | "box"
+    )
+}
+
+fn allows_expression_before(before: &[SignificantToken], src: Option<&str>) -> bool {
+    let Some((prev, prefix)) = before.split_last() else { return true };
+    (prev.kind == TokenKind::Ident && src.is_some_and(|s| {
+        let word = prev.text(s);
+        is_expr_prefix_keyword(word)
+            || (word == "mut" && prefix.last().is_some_and(|t| t.kind == TokenKind::And))
+    }))
+        || (matches!(prev.kind, TokenKind::Lifetime { .. } | TokenKind::RawLifetime)
+            && src.is_some_and(|s| {
+                prefix.last().is_some_and(|t| t.kind == TokenKind::Ident && t.text(s) == "break")
+            }))
+        || (prev.kind == TokenKind::Gt && prev.joint_with_prev
+            && prefix.last().is_some_and(|t| matches!(t.kind, TokenKind::Eq | TokenKind::Or)))
+        || allows_expression_after(prev)
+}
+
+// Find a complete parameter list before suppressing any argument separators.
+fn closure_end(
+    tokens: &[SignificantToken],
+    start: usize,
+    pipe: usize,
+    end: usize,
+    src: Option<&str>,
+    after_closure: bool,
+) -> Option<(usize, bool)> {
+    let before = tokens.get(start..pipe)?;
+    if (!after_closure && tokens.get(pipe)?.joint_with_prev) || !allows_expression_before(before, src) {
+        return None;
+    }
+    let mut i = pipe + 1;
+    while i < end {
+        let tok = *tokens.get(i)?;
+        if tok.kind == TokenKind::Or {
+            let (body, rest) = tokens.get(i + 1..end)?.split_first()?;
+            if matches!(body.kind, TokenKind::Comma | TokenKind::Semi) {
+                return None;
+            }
+            let arrow = body.kind == TokenKind::Minus
+                && rest.first().is_some_and(|t| t.kind == TokenKind::Gt && t.joint_with_prev);
+            return Some((if arrow { i + 3 } else { i + 1 }, arrow));
+        }
+        if tok.kind == TokenKind::Semi || is_close_delim(tok.kind) {
+            return None;
+        }
+        if close_for_open(tok.kind).is_some() {
+            // Leave malformed groups to the outer scan for diagnostics.
+            let Ok(close) = checked_close(tokens, i, tok, end) else { return None };
+            i = close;
+        }
+        i += 1;
+    }
+    None
+}
+
 /// Splits `tokens[start_idx..end_idx]` by top-level `,` tokens, skipping nested `()`, `[]`, `{}`
-/// groups (and optionally `<...>` generic angle brackets when `track_angles` is `true`).
+/// groups, closure parameters and optionally `<...>` generics when `track_angles` is `true`.
 /// Trailing commas do not emit an empty trailing [`ArgSpan`].
 pub fn split_top_level_commas<'a>(
     tokens: &[SignificantToken],
     start_idx: usize,
     end_idx: usize,
     track_angles: bool,
+    alloc: Alloc<'a>,
+) -> Result<LinearGuard<Vec<ArgSpan>, impl FnOnce(Vec<ArgSpan>) + 'a>, CodemodError> {
+    split_commas(tokens, start_idx, end_idx, track_angles, None, alloc)
+}
+
+fn split_commas<'a>(
+    tokens: &[SignificantToken],
+    start_idx: usize,
+    end_idx: usize,
+    track_angles: bool,
+    src: Option<&str>,
     alloc: Alloc<'a>,
 ) -> Result<LinearGuard<Vec<ArgSpan>, impl FnOnce(Vec<ArgSpan>) + 'a>, CodemodError> {
     let mut args = scratch(alloc);
@@ -830,9 +943,18 @@ pub fn split_top_level_commas<'a>(
     let mut seg_start = start_idx;
     let mut i = start_idx;
     let mut angle_depth = 0usize;
+    let mut angle_fuel = (end_idx - start_idx).saturating_mul(2);
+    let mut just_closed_angle = false;
+    let mut just_closed_closure = false;
+    let mut return_type = false;
 
     while i < end_idx {
+        let after_angle = core::mem::take(&mut just_closed_angle);
+        let after_closure = core::mem::take(&mut just_closed_closure);
         let tok = *tokens.get(i).ok_or(CodemodError::UnbalancedDelimiters { token_index: i })?;
+        if angle_depth == 0 && tok.kind == TokenKind::OpenBrace {
+            return_type = false;
+        }
         if close_for_open(tok.kind).is_some() {
             i = checked_close(tokens, i, tok, end_idx)? + 1;
             continue;
@@ -840,7 +962,10 @@ pub fn split_top_level_commas<'a>(
         if is_close_delim(tok.kind) {
             return Err(CodemodError::UnbalancedDelimiters { token_index: i });
         }
-        if track_angles {
+        // In an expression, distinguish turbofish and qualified paths from comparisons.
+        if track_angles || return_type || angle_depth != 0
+            || (tok.kind == TokenKind::Lt && i >= start_idx + 2 && is_double_colon(tokens, i - 2))
+        {
             if tok.kind == TokenKind::Lt {
                 angle_depth = angle_depth.saturating_add(1);
                 i += 1;
@@ -849,11 +974,34 @@ pub fn split_top_level_commas<'a>(
             if closes_angle(tokens, i) {
                 angle_depth = angle_depth.checked_sub(1)
                     .ok_or(CodemodError::UnbalancedDelimiters { token_index: i })?;
+                just_closed_angle = true;
                 i += 1;
                 continue;
             }
+        } else if tok.kind == TokenKind::Lt
+            && !tok.joint_with_prev
+            && !tokens.get(i + 1).is_some_and(|next| next.joint_with_prev
+                && matches!(next.kind, TokenKind::Eq | TokenKind::Minus))
+            && let Some(before) = tokens.get(seg_start..i)
+            && (allows_expression_before(before, src)
+                || before.last().is_some_and(|prev| matches!(prev.kind, TokenKind::Comma | TokenKind::Gt)))
+            && let Some(gt) = find_matching_gt(tokens, i, end_idx, &mut angle_fuel)?
+            && gt + 2 < end_idx && is_double_colon(tokens, gt + 1)
+        {
+            just_closed_angle = true;
+            i = gt + 1;
+            continue;
+        }
+        if angle_depth == 0 && tok.kind == TokenKind::Or && !after_angle
+            && let Some((next, arrow)) = closure_end(tokens, seg_start, i, end_idx, src, after_closure)
+        {
+            just_closed_closure = !arrow;
+            return_type = arrow;
+            i = next;
+            continue;
         }
         if tok.kind == TokenKind::Comma && angle_depth == 0 {
+            return_type = false;
             if i > seg_start {
                 with alloc = alloc { args.try_push(segment(seg_start, i)?) }.map_err(|r| r.why)?;
             }
@@ -1005,7 +1153,7 @@ fn tokenize_at<'a>(
     if u32::try_from(src.len()).is_err() {
         return Err(CodemodError::InputTooLong { bytes: src.len() });
     }
-    let mut out = scratch::<LexTok>(alloc);
+    let mut out = scratch::<SignificantToken>(alloc);
     let mut open_stack = scratch(alloc);
     let mut operator_start = offset;
 
@@ -1035,7 +1183,7 @@ fn tokenize_at<'a>(
             operator_start = start;
         }
         with alloc = alloc {
-            out.try_push(LexTok {
+            out.try_push(SignificantToken {
                 kind: tok.kind,
                 start,
                 end,
@@ -1093,7 +1241,7 @@ fn tokenize_at<'a>(
 }
 
 #[inline]
-fn tok_str<'s>(src: &'s str, tok: LexTok) -> &'s str {
+fn tok_str<'s>(src: &'s str, tok: SignificantToken) -> &'s str {
     src.get(tok.start..tok.end).unwrap_or("")
 }
 
@@ -1103,11 +1251,147 @@ fn is_ident_tok(kind: TokenKind) -> bool {
 }
 
 #[inline]
-fn is_double_colon(tokens: &[LexTok], idx: usize) -> bool {
+fn is_double_colon(tokens: &[SignificantToken], idx: usize) -> bool {
     let (Some(a), Some(b)) = (tokens.get(idx), tokens.get(idx + 1)) else {
         return false;
     };
-    a.kind == TokenKind::Colon && b.kind == TokenKind::Colon && b.start == a.end
+    a.kind == TokenKind::Colon && b.kind == TokenKind::Colon && b.joint_with_prev
+}
+
+fn is_call_paren(src: &str, before: &[SignificantToken]) -> bool {
+    let Some((&callee, prefix)) = before.split_last() else { return false };
+    if is_ident_tok(callee.kind) {
+        let prefix = match prefix {
+            [.., dollar, name]
+                if dollar.kind == TokenKind::Dollar && name.kind == TokenKind::Ident => return false,
+            [.., dollar, name, colon]
+                if dollar.kind == TokenKind::Dollar
+                    && is_ident_tok(name.kind)
+                    && colon.kind == TokenKind::Colon => return false,
+            [rest @ .., SignificantToken { kind: TokenKind::Dollar, .. }] => rest,
+            _ => prefix,
+        };
+        return !matches!(callee.text(src), "fn" | "if" | "while" | "for" | "match" | "return"
+            | "break" | "yield" | "where" | "let" | "as" | "in" | "type" | "impl")
+            && !prefix.last().is_some_and(|t| is_decl_keyword(t.text(src)));
+    }
+    // A generic call uses `f::<T>(...)`. A declaration uses `fn f<T>(...)`.
+    if closes_angle(before, prefix.len()) {
+        let mut depth = 1usize;
+        let mut groups = 0usize;
+        for (i, tok) in prefix.iter().enumerate().rev() {
+            // Array lengths, function types and const blocks can contain
+            // semicolons or comparisons unrelated to the enclosing generics.
+            if is_close_delim(tok.kind) {
+                groups += 1;
+            } else if close_for_open(tok.kind).is_some() {
+                if groups == 0 || tok.matching_close >= prefix.len() {
+                    return false;
+                }
+                groups -= 1;
+            } else if groups != 0 {
+                continue;
+            } else if tok.kind == TokenKind::Semi {
+                return false;
+            } else if closes_angle(prefix, i) {
+                depth += 1;
+            } else if tok.kind == TokenKind::Lt {
+                depth -= 1;
+                if depth == 0 {
+                    return i >= 2 && is_double_colon(prefix, i - 2);
+                }
+            }
+        }
+    }
+    is_close_delim(callee.kind) || callee.kind == TokenKind::Question
+}
+
+// Visit each list's direct tokens once. Nested calls get their own scan, so a
+// comma in a record, closure parameter list or turbofish cannot start a label.
+fn argument_labels<'a>(
+    src: &str,
+    tokens: &[SignificantToken],
+    alloc: Alloc<'a>,
+) -> Result<LinearGuard<Vec<LexTok>, impl FnOnce(Vec<LexTok>) + 'a>, CodemodError> {
+    let mut labels = scratch::<LexTok>(alloc);
+    with alloc = alloc { labels.try_resize(tokens.len(), LexTok { is_argument_label: false }) }?;
+    let mut open = 0usize;
+    while let Some(&paren) = tokens.get(open) {
+        // Matchers and templates can look like calls before macro expansion.
+        if paren.kind == TokenKind::Ident && paren.text(src) == "macro_rules"
+            && let Some([bang, name, body, ..]) = tokens.get(open + 1..)
+            && bang.kind == TokenKind::Bang && name.kind == TokenKind::Ident
+            && close_for_open(body.kind).is_some() && body.has_matching_close()
+        {
+            open = body.matching_close + 1;
+            continue;
+        }
+        if paren.kind != TokenKind::OpenParen || paren.in_attr || !paren.has_matching_close() {
+            open += 1;
+            continue;
+        }
+        let mut confirmed_call = false;
+        let mut i = open + 1;
+        let mut start = i;
+        let mut angles = 0usize;
+        let mut just_closed_angle = false;
+        let mut just_closed_closure = false;
+        let mut return_type = false;
+        while i < paren.matching_close {
+            let after_angle = core::mem::take(&mut just_closed_angle);
+            let after_closure = core::mem::take(&mut just_closed_closure);
+            let Some(&tok) = tokens.get(i) else { break };
+            if angles == 0 && tok.kind == TokenKind::OpenBrace {
+                return_type = false;
+            }
+            if tok.has_matching_close() {
+                i = tok.matching_close + 1;
+                continue;
+            }
+            if tok.kind == TokenKind::Lt && (return_type || angles != 0 || i >= 2 && is_double_colon(tokens, i - 2)) {
+                angles += 1;
+            } else if angles != 0 && closes_angle(tokens, i) {
+                angles -= 1;
+                just_closed_angle = true;
+            } else if angles == 0 && tok.kind == TokenKind::Or && !after_angle
+                && let Some((next, arrow)) =
+                    closure_end(tokens, start, i, paren.matching_close, Some(src), after_closure)
+            {
+                just_closed_closure = !arrow;
+                return_type = arrow;
+                i = next;
+                continue;
+            }
+            if angles == 0 && tok.kind == TokenKind::Comma {
+                return_type = false;
+                start = i + 1;
+            } else if i == start && is_ident_tok(tok.kind)
+                && tokens.get(i + 1).is_some_and(|next| next.kind == TokenKind::Colon)
+                && !is_double_colon(tokens, i + 1)
+            {
+                if !confirmed_call {
+                    let after = paren.matching_close + 1;
+                    if let Some(next) = tokens.get(after)
+                        && ((next.kind == TokenKind::Ident && next.text(src) == "where")
+                            || (next.kind == TokenKind::Minus
+                                && tokens.get(after + 1).is_some_and(|t| t.kind == TokenKind::Gt && t.joint_with_prev)))
+                    {
+                        break;
+                    }
+                    if !tokens.get(..open).is_some_and(|before| is_call_paren(src, before)) {
+                        break;
+                    }
+                    confirmed_call = true;
+                }
+                if let Some(label) = labels.as_mut_slice().get_mut(i) {
+                    label.is_argument_label = true;
+                }
+            }
+            i += 1;
+        }
+        open += 1;
+    }
+    Ok(labels)
 }
 
 // ---------------------------------------------------------------------------
@@ -1163,7 +1447,7 @@ fn is_joint_punct_pair(left: &str, right: &str) -> bool {
 // and literals never become placeholders. None denotes an escaped dollar.
 fn placeholder<'a>(
     text: &'a str,
-    tokens: &[LexTok],
+    tokens: &[SignificantToken],
     i: &mut usize,
 ) -> Result<Option<(&'a str, CaptureKind)>, CodemodError> {
     let dollar = *tokens.get(*i).ok_or(CodemodError::InvalidMetavar { byte_offset: text.len() })?;
@@ -1202,7 +1486,7 @@ fn rule_tokens<'a>(
     text: &str,
     replacement: bool,
     alloc: Alloc<'a>,
-) -> Result<LinearGuard<Vec<LexTok>, impl FnOnce(Vec<LexTok>) + 'a>, CodemodError> {
+) -> Result<LinearGuard<Vec<SignificantToken>, impl FnOnce(Vec<SignificantToken>) + 'a>, CodemodError> {
     let tokens = tokenize_significant(text, alloc)?;
     let bad = CodemodError::UnbalancedPatternDelimiters;
     let mut end = 0usize;
@@ -1443,7 +1727,7 @@ fn separate_token_edges<A: Allocator + Copy>(
 // Include the whole gap so a line comment retains its terminating newline.
 fn preserve_comments<A: Allocator>(
     src: &str,
-    matched: &[LexTok],
+    matched: &[SignificantToken],
     bindings: &mut [Binding],
     replacement: &mut String<A>,
 ) -> Result<(), CodemodError> {
@@ -1474,7 +1758,7 @@ fn preserve_comments<A: Allocator>(
 
 fn find_token_pattern_edits<A: Allocator + Copy>(
     src: &str,
-    tokens: &[LexTok],
+    tokens: &[SignificantToken],
     compiled: &CompiledPattern<'_>,
     edits: &mut Vec<Edit<A>>,
     output: A,
@@ -1552,7 +1836,7 @@ fn find_token_pattern_edits<A: Allocator + Copy>(
 
 fn match_pattern_at(
     src: &str,
-    tokens: &[LexTok],
+    tokens: &[SignificantToken],
     pat: &[PatElem<'_>],
     start: usize,
     bindings: &mut Vec<Binding>,
@@ -1627,7 +1911,7 @@ fn match_pattern_at(
 }
 
 fn capture_end(
-    tokens: &[LexTok],
+    tokens: &[SignificantToken],
     kind: CaptureKind,
     choice: Choice,
     choices: &mut Vec<Choice>,
@@ -1693,7 +1977,7 @@ fn capture_end(
 struct PathPattern<'a> {
     leading_colons: bool,
     segments: Vec<&'a str>,
-    replacement: Vec<LexTok>,
+    replacement: Vec<SignificantToken>,
 }
 
 fn parse_path_pattern<'p, 'a>(
@@ -1729,7 +2013,7 @@ using alloc: Alloc<'a> {
     }))
 }
 
-fn path_start(slice: &[LexTok]) -> Result<usize, CodemodError> {
+fn path_start(slice: &[SignificantToken]) -> Result<usize, CodemodError> {
     let start = if is_double_colon(slice, 0) { 2 } else { 0 };
     let mut pos = start;
     loop {
@@ -1754,7 +2038,8 @@ fn path_start(slice: &[LexTok]) -> Result<usize, CodemodError> {
 
 fn find_rename_path_edits<A: Allocator + Copy>(
     src: &str,
-    tokens: &[LexTok],
+    tokens: &[SignificantToken],
+    labels: &[LexTok],
     pat: &PathPattern<'_>,
     to: &str,
     edits: &mut Vec<Edit<A>>,
@@ -1781,7 +2066,7 @@ fn find_rename_path_edits<A: Allocator + Copy>(
             && matches!(tok_str(src, current),
                 "block" | "expr" | "expr_2021" | "ident" | "item" | "lifetime" | "literal"
                 | "meta" | "pat" | "pat_param" | "path" | "stmt" | "tt" | "ty" | "vis");
-        if field || fragment || (i >= 2 && is_double_colon(tokens, i - 2))
+        if field || fragment || labels.get(i).is_some_and(|t| t.is_argument_label) || (i >= 2 && is_double_colon(tokens, i - 2))
             || prev.is_some_and(|p| p.kind == TokenKind::Dollar)
         {
             i += 1;
@@ -1889,7 +2174,7 @@ fn find_rename_path_edits<A: Allocator + Copy>(
 
 fn find_string_literal_edits<A: Allocator + Copy>(
     src: &str,
-    tokens: &[LexTok],
+    tokens: &[SignificantToken],
     match_kind: StringMatch<'_>,
     replace_expr: &str,
     skip_attrs: bool,
@@ -2359,12 +2644,12 @@ fn contains_top_level_use<A: Allocator + Copy>(
 
 fn use_tree_imports(
     src: &str,
-    tree: &[LexTok],
+    tree: &[SignificantToken],
     target_src: &str,
-    target: &[LexTok],
+    target: &[SignificantToken],
     alloc: Alloc<'_>,
 ) -> Result<bool, CodemodError> {
-    let same = |a: &[LexTok], b: &[LexTok]| {
+    let same = |a: &[SignificantToken], b: &[SignificantToken]| {
         a.len() == b.len() && a.iter().zip(b).all(|(&x, &y)| {
             x.kind == y.kind && tok_str(src, x) == tok_str(target_src, y)
         })
@@ -2374,9 +2659,12 @@ fn use_tree_imports(
     }
     // `a::b::{self as C}` imports `a::b as C`. A self leaf replaces
     // the group's final separator, leaving the alias to compare separately.
-    let path_len = match target {
-        [path @ .., keyword, _] if tok_str(target_src, *keyword) == "as" => path.len(),
-        _ => target.len(),
+    let path_len = if let [path @ .., keyword, _] = target
+        && tok_str(target_src, *keyword) == "as"
+    {
+        path.len()
+    } else {
+        target.len()
     };
 
     // Each group remembers how many target tokens its parent matched. A
@@ -2918,11 +3206,8 @@ fn find_matching_gt(
     while i < clamped {
         *fuel = fuel.checked_sub(1).ok_or(CodemodError::MigrationLimit)?;
         let tok = *tokens.get(i).ok_or(CodemodError::UnbalancedDelimiters { token_index: i })?;
-        if close_for_open(tok.kind).is_some()
-            && tok.has_matching_close()
-            && tok.matching_close < clamped
-        {
-            i = tok.matching_close + 1;
+        if close_for_open(tok.kind).is_some() {
+            i = checked_close(tokens, i, tok, end_idx)? + 1;
             continue;
         }
         if tok.kind == TokenKind::Lt {
@@ -2945,6 +3230,7 @@ fn find_matching_gt(
 fn rewrite_migrate_subrange<A: Allocator + Copy>(
     src: &str,
     tokens: &[SignificantToken],
+    labels: &[LexTok],
     tok_start: usize,
     tok_end: usize,
     byte_start: usize,
@@ -2959,6 +3245,7 @@ fn rewrite_migrate_subrange<A: Allocator + Copy>(
     find_migrate_using_alloc_edits_depth(
         src,
         tokens,
+        labels,
         tok_start,
         tok_end,
         depth + 1,
@@ -3003,6 +3290,7 @@ fn append_migration_comments<A: Allocator>(
 fn find_migrate_using_alloc_edits_depth<A: Allocator + Copy>(
     src: &str,
     tokens: &[SignificantToken],
+    labels: &[LexTok],
     start_idx: usize,
     end_idx: usize,
     depth: usize,
@@ -3047,10 +3335,11 @@ fn find_migrate_using_alloc_edits_depth<A: Allocator + Copy>(
                 return None;
             }
             let rule = lookup_call_in(table, name.text(src))?;
-            Some((open_idx, open.matching_close, rule))
+            Some((open_idx, open, rule))
         });
-        if let Some((open_idx, close_idx, rule)) = rewrite {
-            let args = split_delimited_args(tokens, open_idx, alloc)?;
+        if let Some((open_idx, open, rule)) = rewrite {
+            let close_idx = checked_close(tokens, open_idx, open, clamped_end)?;
+            let args = split_commas(tokens, open_idx + 1, close_idx, false, Some(src), alloc)?;
             // Never erase an expression with possible side effects. Only the
             // final, bare allocator binding is eligible for this migration.
             if let Some(last) = args.as_slice().last().filter(|arg| {
@@ -3066,7 +3355,7 @@ fn find_migrate_using_alloc_edits_depth<A: Allocator + Copy>(
                 // Keep one contiguous argument list. Internal commas in
                 // closures and turbofish syntax are not argument boundaries.
                 let kept = rewrite_migrate_subrange(
-                    src, tokens, open_idx + 1, kept_end, name.end,
+                    src, tokens, labels, open_idx + 1, kept_end, name.end,
                     tokens.get(kept_end).ok_or(invalid)?.start, depth, output,
                 )?;
                 repl.try_push_str(kept.as_str())?;
@@ -3116,7 +3405,7 @@ fn find_migrate_using_alloc_edits_depth<A: Allocator + Copy>(
         if let Some(spec) = is_ident_tok(tok.kind).then(|| tok.text(src)).and_then(lookup_legacy_type)
         {
             let preceded_by_decl = prev.is_some_and(|p| is_ident_tok(p.kind) && is_decl_keyword(p.text(src)));
-            if !preceded_by_dot && !preceded_by_decl {
+            if !preceded_by_dot && !preceded_by_decl && !labels.get(i).is_some_and(|t| t.is_argument_label) {
                 // Check for turbofish `::<...>` or generic `<...>`.
                 let (turbofish, lt_opt) = if i + 3 < clamped_end
                     && is_double_colon(tokens, i + 1)
@@ -3184,6 +3473,7 @@ fn find_migrate_using_alloc_edits_depth<A: Allocator + Copy>(
                             let rewritten = rewrite_migrate_subrange(
                                 src,
                                 tokens,
+                                labels,
                                 arg.tok_start,
                                 arg.tok_end,
                                 arg.byte_start,
@@ -3271,22 +3561,249 @@ fn write_json_str(out: &mut impl fmt::Write, parts: &[&str]) -> fmt::Result {
 
 #[cfg(test)]
 mod tests {
-    use blaze_own::{Alloc, String};
+    use blaze_lex::TokenKind;
+    use blaze_own::{Alloc, DropWith, LinearGuard, String, cap};
 
-    use super::*;
+    use super::{
+        BuiltinRule, CodemodError, RuleKind, SpanEdit, StringMatch, add_use_idempotent,
+        apply_migrate_using_alloc_in, apply_rule_to_file_in, builtin_rule, expand_string_rest_template,
+        find_use_insertion_point, format_plan_json_into, format_plan_text_into, has_top_level_use,
+        splice_borrowed_edits, splice_span_edits, split_delimited_args, split_delimited_args_in,
+        split_top_level_commas, tokenize_significant, validate_rule,
+    };
+
+    #[track_caller]
+    fn ok<T, E: core::fmt::Debug>(result: Result<T, E>) -> T {
+        match result {
+            Ok(value) => value,
+            Err(error) => panic!("unexpected error: {error:?}"),
+        }
+    }
+
+    #[track_caller]
+    fn some<T>(value: Option<T>) -> T {
+        match value {
+            Some(value) => value,
+            None => panic!("expected a value"),
+        }
+    }
 
     fn heap() -> Alloc<'static> {
         blaze_own::testing::heap().alloc()
     }
 
     #[test]
+    fn rename_only_protects_direct_call_labels() {
+        let a = heap();
+        let rule = RuleKind::RenamePath { from: "old", to: "new" };
+        for (src, expected) in [
+            ("obj.f::<[u8; 4]>(old: old)", "obj.f::<[u8; 4]>(old: new)"),
+            ("foo(arg: bar(old: old))", "foo(arg: bar(old: new))"),
+            ("{ f }(old: old)", "{ f }(old: new)"),
+            ("(f)(old: old)", "(f)(old: new)"),
+            ("f(|x| |y: T, old: T| old, tail)", "f(|x| |y: T, new: T| new, tail)"),
+            (
+                "f(|x: i32||y: i32, old: i32| old, tail)",
+                "f(|x: i32||y: i32, new: i32| new, tail)",
+            ),
+            ("f(flags | |x: T, old: T| old)", "f(flags | |x: T, new: T| new)"),
+            ("f(cond || |x: T, old: T| old)", "f(cond || |x: T, new: T| new)"),
+            ("f(a |> |x: T, old: T| old)", "f(a |> |x: T, new: T| new)"),
+            (
+                "f(break 'outer |x: i32, old: i32| old)",
+                "f(break 'outer |x: i32, new: i32| new)",
+            ),
+            (
+                "f(match a { _ => |x: T, old: T| old })",
+                "f(match a { _ => |x: T, new: T| new })",
+            ),
+            ("f(a << |x: T, old: T| old)", "f(a << |x: T, new: T| new)"),
+            (
+                "f(match |x: T, old: T| old { _ => 1 })",
+                "f(match |x: T, new: T| new { _ => 1 })",
+            ),
+            (
+                "f::<([u8; 4], T), { let x = 1; x < 2 }>(old: old)",
+                "f::<([u8; 4], T), { let x = 1; x < 2 }>(old: new)",
+            ),
+            ("fn f(old: u32) -> u32 { old }", "fn f(new: u32) -> u32 { new }"),
+            (
+                "macro_rules! m { (fn $name:ident(old: u32)) => {} }",
+                "macro_rules! m { (fn $name:ident(new: u32)) => {} }",
+            ),
+            (
+                "macro_rules! make { ($name:ident) => { fn $name(old: i32) -> i32 { old } } }",
+                "macro_rules! make { ($name:ident) => { fn $name(new: i32) -> i32 { new } } }",
+            ),
+            (
+                "macro_rules! make { ($kw:tt) => { $kw foo(old: i32) -> i32 { old } }; }",
+                "macro_rules! make { ($kw:tt) => { $kw foo(new: i32) -> i32 { new } }; }",
+            ),
+            (
+                "macro_rules! make { ($($kw:tt)*) => { $($kw)* foo(old: i32) { drop(old); } }; }",
+                "macro_rules! make { ($($kw:tt)*) => { $($kw)* foo(new: i32) { drop(new); } }; }",
+            ),
+            (
+                "fn f<T>(x: T, old: T) where T: Trait, old: Trait {}",
+                "fn f<T>(x: T, new: T) where T: Trait, new: Trait {}",
+            ),
+            (
+                "struct S { x: T, old: T } enum E { V { x: T, old: T } }",
+                "struct S { x: T, new: T } enum E { V { x: T, new: T } }",
+            ),
+            (
+                "obj.f::<T>(callback: |x: T, old: T| old, old: foo(old: old))",
+                "obj.f::<T>(callback: |x: T, new: T| new, old: foo(old: new))",
+            ),
+        ] {
+            let plan = some(ok(apply_rule_to_file_in("labels.rs", src, &rule, None, a)));
+            assert_eq!(plan.rewritten.as_str(), expected);
+        }
+        for from in ["offset", "len"] {
+            let rule = RuleKind::RenamePath { from, to: "new" };
+            assert!(ok(apply_rule_to_file_in("labels.rs", "foo(offset: x, len: y)", &rule, None, a)).is_none());
+        }
+    }
+
+    #[test]
+    fn split_attribute_arguments_keeps_bitwise_or_expressions_separate() {
+        let a = heap();
+        let src = "#[attr(1 | 2, 3 | 4)]";
+        let tokens = ok(tokenize_significant(src, a));
+        let args = ok(split_delimited_args(tokens.as_slice(), 3, a));
+        let [first, second] = args.as_slice() else { panic!("expected two arguments in {src}") };
+        assert_eq!(first.text(src), "1 | 2");
+        assert_eq!(second.text(src), "3 | 4");
+    }
+
+    #[test]
+    fn split_arguments_distinguishes_closure_parameters_from_bitwise_or() {
+        let a = heap();
+        for (src, left, right) in [
+            ("foo(callback: |x: T, y: T| x, len: n)", "callback: |x: T, y: T| x", "len: n"),
+            ("f(|x| |y: T, old: T| old, tail)", "|x| |y: T, old: T| old", "tail"),
+            (
+                "f(|x: i32||y: i32, old: i32| old, tail)",
+                "|x: i32||y: i32, old: i32| old",
+                "tail",
+            ),
+            ("f(flags | |x: T, old: T| old, tail)", "flags | |x: T, old: T| old", "tail"),
+            ("f(cond || |x: T, old: T| old, tail)", "cond || |x: T, old: T| old", "tail"),
+            ("f(a | <T as Trait<A, B>>::VALUE, tail)", "a | <T as Trait<A, B>>::VALUE", "tail"),
+            ("foo(a | b, c | d)", "a | b", "c | d"),
+            ("foo(mask | b, c | d)", "mask | b", "c | d"),
+            ("f(x as Mask<u8> | b, c | d)", "x as Mask<u8> | b", "c | d"),
+            ("f(x as Mask<Vec<u8>> | b, c | d)", "x as Mask<Vec<u8>> | b", "c | d"),
+            ("foo(value::<T> | b, c | d)", "value::<T> | b", "c | d"),
+            ("foo(value::<Vec<T>> | b, c | d)", "value::<Vec<T>> | b", "c | d"),
+            ("foo(a |> |x, y| x, tail)", "a |> |x, y| x", "tail"),
+            ("foo(<T as Trait<A, B>>::make(), tail)", "<T as Trait<A, B>>::make()", "tail"),
+            ("f(a > <T as Trait<A, B>>::VALUE, tail)", "a > <T as Trait<A, B>>::VALUE", "tail"),
+            (
+                "f(<<T as A>::X as Trait<U, V>>::make(), tail)",
+                "<<T as A>::X as Trait<U, V>>::make()",
+                "tail",
+            ),
+            ("foo(a || b, c)", "a || b", "c"),
+            ("f(0..|x, y| x + y, tail)", "0..|x, y| x + y", "tail"),
+            ("foo(&abc | x, y | z)", "&abc | x", "y | z"),
+            ("foo(|x| -> Result<A, B> { body(x) }, tail)", "|x| -> Result<A, B> { body(x) }", "tail"),
+            ("foo(|x; b, c)", "|x; b", "c"),
+        ] {
+            let tokens = ok(tokenize_significant(src, a));
+            let args = ok(split_delimited_args(tokens.as_slice(), 1, a));
+            let [first, second] = args.as_slice() else { panic!("expected two arguments in {src}") };
+            assert_eq!(first.text(src), left);
+            assert_eq!(second.text(src), right);
+        }
+
+        let src = "f(a << b, a << b, a << b, a << b, a << b, a << b)";
+        let tokens = ok(tokenize_significant(src, a));
+        let args = ok(split_delimited_args(tokens.as_slice(), 1, a));
+        assert_eq!(args.len(), 6);
+        assert!(args.as_slice().iter().all(|arg| arg.text(src) == "a << b"));
+
+        for (src, left, right) in [
+            ("foo(move |x, y| x, n)", "move |x, y| x", "n"),
+            ("foo(&mut |x, y| x, n)", "&mut |x, y| x", "n"),
+            (
+                "f(&mut <T as Trait<A, B>>::make(), tail)",
+                "&mut <T as Trait<A, B>>::make()",
+                "tail",
+            ),
+            ("f(gen | b, c | d)", "gen | b", "c | d"),
+            (
+                "f(if <T as Trait<A, B>>::FLAG { 1 } else { 0 }, tail)",
+                "if <T as Trait<A, B>>::FLAG { 1 } else { 0 }",
+                "tail",
+            ),
+        ] {
+            let tokens = ok(tokenize_significant(src, a));
+            let args = ok(split_delimited_args_in(src, tokens.as_slice(), 1, a));
+            assert_eq!(args.len(), 2);
+            assert_eq!(args.as_slice().first().map(|arg| arg.text(src)), Some(left));
+            assert_eq!(args.as_slice().last().map(|arg| arg.text(src)), Some(right));
+        }
+    }
+
+    #[test]
+    fn named_arguments_keep_labels_and_nested_effect_rows() {
+        let a = heap();
+        let src = "foo(offset: make::<fn(u32) -> u32 / {Alloc, Fs | E}, T>(x, y), len: n / 2, flag: x < y,)";
+        let tokens = ok(tokenize_significant(src, a));
+        let args = ok(split_delimited_args(tokens.as_slice(), 1, a));
+        let [offset, len, flag] = args.as_slice() else { panic!("expected three arguments") };
+        assert_eq!(offset.text(src), "offset: make::<fn(u32) -> u32 / {Alloc, Fs | E}, T>(x, y)");
+        assert_eq!(len.text(src), "len: n / 2");
+        assert_eq!(flag.text(src), "flag: x < y");
+
+        let src = "foo(old: old::x, len: old); foo(old::x, old: ::old)";
+        let rule = RuleKind::RenamePath { from: "old", to: "new" };
+        let plan = some(ok(apply_rule_to_file_in("calls.rs", src, &rule, None, a)));
+        assert_eq!(plan.rewritten.as_str(), "foo(old: new::x, len: new); foo(new::x, old: ::old)");
+
+        let src = "obj.put(CapVec: CapVec::new_in(alloc))";
+        let plan = some(ok(apply_migrate_using_alloc_in("calls.rs", src, a)));
+        assert_eq!(plan.rewritten.as_str(), "obj.put(CapVec: Vec::new())");
+    }
+
+    #[test]
+    fn patterns_rewrite_named_arguments_and_effect_rows_as_whole_tokens() {
+        let a = heap();
+        for (src, pattern, replace, expected) in [
+            (
+                "foo(offset:x,len:2); obj.foo(offset: ::base, len: n); foo(offset::x, len: n)",
+                "foo(offset: $x, len: $y)",
+                "read(start:$x, count: $y)",
+                "read(start:x, count: 2); obj.read(start: ::base, count: n); foo(offset::x, len: n)",
+            ),
+            (
+                "fn read() -> T/{Alloc,Fs|E} {}",
+                "fn $name() -> $ty / {Alloc, Fs | $tail}",
+                "fn $name() -> $ty / {Alloc, Net | $tail}",
+                "fn read() -> T / {Alloc, Net | E} {}",
+            ),
+            (
+                "type F = fn(u32) -> u32 / Io; x /= Io; // / Io",
+                "/ Io",
+                "/ {Alloc, Io}",
+                "type F = fn(u32) -> u32 / {Alloc, Io}; x /= Io; // / Io",
+            ),
+        ] {
+            let rule = RuleKind::TokenPattern { pattern, replace };
+            let plan = some(ok(apply_rule_to_file_in("effects.rs", src, &rule, None, a)));
+            assert_eq!(plan.rewritten.as_str(), expected);
+        }
+    }
+
+    #[test]
     fn comma_split_rejects_invalid_groups_and_skips_return_arrows() {
         let a = heap();
-        let malformed = tokenize_significant("([)])", a).expect("tokens");
+        let malformed = ok(tokenize_significant("([)])", a));
         assert!(!malformed[0].has_matching_close());
         assert!(!malformed[1].has_matching_close());
 
-        let mut forged = tokenize_significant("(())", a).expect("tokens");
+        let mut forged = ok(tokenize_significant("(())", a));
         forged[1].matching_close = 0;
         assert_eq!(
             split_delimited_args(forged.as_slice(), 0, a).map(|_| ()),
@@ -3298,10 +3815,16 @@ mod tests {
             Err(CodemodError::UnbalancedDelimiters { token_index: 0 })
         );
 
+        let mut qualified = ok(tokenize_significant("<(T)>::x", a));
+        some(qualified.as_mut_slice().get_mut(3)).kind = TokenKind::CloseBracket;
+        assert_eq!(
+            split_top_level_commas(qualified.as_slice(), 0, qualified.len(), false, a).map(|_| ()),
+            Err(CodemodError::UnbalancedDelimiters { token_index: 1 })
+        );
+
         let src = "Map<fn() -> A, B>, C";
-        let tokens = tokenize_significant(src, a).expect("tokens");
-        let args = split_top_level_commas(tokens.as_slice(), 0, tokens.len(), true, a)
-            .expect("split generic arguments");
+        let tokens = ok(tokenize_significant(src, a));
+        let args = ok(split_top_level_commas(tokens.as_slice(), 0, tokens.len(), true, a));
         assert_eq!(args.len(), 2);
         assert_eq!(args[0].text(src), "Map<fn() -> A, B>");
         assert_eq!(
@@ -3315,9 +3838,8 @@ mod tests {
             );
         }
         let src = "x |> f(), Map<A, B>, y => z";
-        let tokens = tokenize_significant(src, a).expect("tokens");
-        let args = split_top_level_commas(tokens.as_slice(), 0, tokens.len(), true, a)
-            .expect("split across pipes and arrows");
+        let tokens = ok(tokenize_significant(src, a));
+        let args = ok(split_top_level_commas(tokens.as_slice(), 0, tokens.len(), true, a));
         assert_eq!(args.len(), 3);
     }
 
@@ -3331,15 +3853,14 @@ mod tests {
             "/// \"β\"\n",
             "#[cfg_attr(any(test, feature = \"β\"), doc = \"β\")]\n",
         );
-        let mut src = String::try_from_str_in(header, a).expect("header");
-        src.try_push_str("const V: &str = \"β\";").expect("body");
+        let mut src = ok(String::try_from_str_in(header, a));
+        ok(src.try_push_str("const V: &str = \"β\";"));
         let rule = RuleKind::StringLiteral {
             match_kind: StringMatch::Exact("β"),
             replace_expr: "VALUE",
             skip_attrs: true,
         };
-        let plan = apply_rule_to_file_in("script.rs", src.as_str(), &rule, None, a)
-            .expect("rewrite").expect("one match");
+        let plan = some(ok(apply_rule_to_file_in("script.rs", src.as_str(), &rule, None, a)));
         assert_eq!(plan.matches.as_slice().len(), 1);
         assert_eq!(plan.rewritten.as_str().strip_prefix(header), Some("const V: &str = VALUE;"));
     }
@@ -3372,8 +3893,7 @@ mod tests {
             ("f!('a, b'x'); f!('b, 'β')", "f!('a, $lit)", "g!($lit)", "g!(b'x'); f!('b, 'β')"),
         ] {
             let rule = RuleKind::TokenPattern { pattern, replace };
-            let plan = apply_rule_to_file_in("demo.rs", src, &rule, None, a)
-                .expect("rewrite").expect("match");
+            let plan = some(ok(apply_rule_to_file_in("demo.rs", src, &rule, None, a)));
             assert_eq!(plan.rewritten.as_str(), expected);
         }
         for (pattern, replace) in [("f($x)", "$y"), ("f $...xs", "g")] {
@@ -3386,20 +3906,18 @@ mod tests {
     fn doc_attributes_are_not_trivia_or_variadic_filler() {
         let a = heap();
         let src = "/// outer\r\n/*! inner */ /* ordinary */ r#type";
-        let tokens = tokenize_significant(src, a).expect("tokens");
+        let tokens = ok(tokenize_significant(src, a));
         assert_eq!(tokens.len(), 3);
         assert!(tokens[0].in_attr && tokens[1].in_attr);
         assert_eq!(tokens[2].text(src), "r#type");
         let rule = RuleKind::TokenPattern { pattern: "m!($...x fn)", replace: "gone" };
         let src = "m!(/// item\nfn); m!({/** item */} fn); m!(fn)";
-        let plan = apply_rule_to_file_in("doc.rs", src, &rule, None, a)
-            .expect("rewrite").expect("plain match");
+        let plan = some(ok(apply_rule_to_file_in("doc.rs", src, &rule, None, a)));
         assert_eq!(plan.rewritten.as_str(), "m!(/// item\nfn); m!({/** item */} fn); gone");
 
         let rule = RuleKind::TokenPattern { pattern: "m!($...x)", replace: "g($...x)" };
         let src = "m!(/// doc\nfn g(){m!(x);})";
-        let plan = apply_rule_to_file_in("doc.rs", src, &rule, None, a)
-            .expect("rewrite").expect("nested match");
+        let plan = some(ok(apply_rule_to_file_in("doc.rs", src, &rule, None, a)));
         assert_eq!(plan.rewritten.as_str(), "m!(/// doc\nfn g(){g(x);})");
     }
 
@@ -3407,7 +3925,7 @@ mod tests {
     fn generated_import_keeps_bom_docs_and_crlf() {
         let a = heap();
         let src = "\u{feff}//! β\r\n\r\n/// item\r\nfn f() {}\r\n";
-        let (out, inserted) = add_use_idempotent(src, "a::B", a).expect("insert");
+        let (out, inserted) = ok(add_use_idempotent(src, "a::B", a));
         assert!(inserted);
         assert_eq!(out.as_str(), "\u{feff}//! β\r\n\r\nuse a::B;\r\n\r\n/// item\r\nfn f() {}\r\n");
     }
@@ -3428,9 +3946,7 @@ fn demo(alloc: Alloc) {
             pattern: "Csr::new($a)",
             replace: "Lists::new($a)",
         };
-        let plan = apply_rule_to_file_in("src/demo.rs", src, &rule, None, a)
-            .expect("rule succeeds")
-            .expect("matches found");
+        let plan = some(ok(apply_rule_to_file_in("src/demo.rs", src, &rule, None, a)));
 
         assert_eq!(plan.matches.as_slice().len(), 3);
         assert!(!plan.added_use);
@@ -3453,9 +3969,7 @@ fn demo(alloc: Alloc) {
             pattern: "foo($...args)",
             replace: "bar(ctx, $...args)",
         };
-        let plan_var = apply_rule_to_file_in("src/call.rs", src_var, &rule_var, None, a)
-            .expect("variadic rule succeeds")
-            .expect("variadic matches found");
+        let plan_var = some(ok(apply_rule_to_file_in("src/call.rs", src_var, &rule_var, None, a)));
 
         assert_eq!(plan_var.matches.as_slice().len(), 2);
         assert!(plan_var.rewritten.as_str().contains("// foo(1, 2)"));
@@ -3469,9 +3983,7 @@ fn demo(alloc: Alloc) {
             pattern: "take($lit)",
             replace: "take_const($lit)",
         };
-        let plan_lit = apply_rule_to_file_in("src/lit.rs", src_lit, &rule_lit, None, a)
-            .expect("lit rule succeeds")
-            .expect("lit match");
+        let plan_lit = some(ok(apply_rule_to_file_in("src/lit.rs", src_lit, &rule_lit, None, a)));
         assert_eq!(plan_lit.matches.as_slice().len(), 1);
         assert_eq!(plan_lit.rewritten.as_str(), "fn f() { take_const(42); take(var); }\n");
     }
@@ -3494,9 +4006,7 @@ fn f() {
             from: "blaze_own::Csr",
             to: "blaze_own::Lists",
         };
-        let plan = apply_rule_to_file_in("src/path.rs", src, &rule, None, a)
-            .expect("rename succeeds")
-            .expect("matches found");
+        let plan = some(ok(apply_rule_to_file_in("src/path.rs", src, &rule, None, a)));
 
         assert_eq!(plan.matches.as_slice().len(), 3);
         let out = plan.rewritten.as_str();
@@ -3523,8 +4033,7 @@ fn f() {
              "f(x.old, ::old, crate::old, self::old, super::old, new);"),
         ] {
             let rule = RuleKind::RenamePath { from, to };
-            let plan = apply_rule_to_file_in("path.rs", src, &rule, None, a)
-                .expect("rename succeeds").expect("path found");
+            let plan = some(ok(apply_rule_to_file_in("path.rs", src, &rule, None, a)));
             assert_eq!(plan.rewritten.as_str(), expected);
         }
     }
@@ -3533,7 +4042,7 @@ fn f() {
     fn cooked_continuation_preserves_leading_spaces_in_rest() {
         let a = heap();
         for template in ["\"dir/\\\n  $rest\"", "\"dir/\\\r\n\t$rest\""] {
-            let out = expand_string_rest_template(template, "  β\"\\", a).expect("expand");
+            let out = ok(expand_string_rest_template(template, "  β\"\\", a));
             assert_eq!(out.as_str(), "\"dir/  β\\\"\\\\\"");
         }
     }
@@ -3547,8 +4056,7 @@ fn f() {
             replace_expr: r##"g($rest, r#"$rest"#, "$rest_more")"##,
             skip_attrs: true,
         };
-        let plan = apply_rule_to_file_in("demo.rs", src, &rule, None, a)
-            .expect("rewrite").expect("match");
+        let plan = some(ok(apply_rule_to_file_in("demo.rs", src, &rule, None, a)));
         assert_eq!(plan.matches.as_slice().len(), 1);
         assert_eq!(
             plan.rewritten.as_str(),
@@ -3576,9 +4084,7 @@ fn paths() {
             replace_expr: "acme_paths::home::TOOLCHAIN",
             skip_attrs: true,
         };
-        let exact_plan = apply_rule_to_file_in("src/paths.rs", src, &exact_rule, None, a)
-            .expect("exact rule succeeds")
-            .expect("exact match");
+        let exact_plan = some(ok(apply_rule_to_file_in("src/paths.rs", src, &exact_rule, None, a)));
         assert_eq!(exact_plan.matches.as_slice().len(), 1);
         let exact_out = exact_plan.rewritten.as_str();
         assert!(exact_out.contains("#![doc = \".acme/v2/toolchain\"]"));
@@ -3592,9 +4098,7 @@ fn paths() {
             replace_expr: "acme_paths::root_join(\"$rest\")",
             skip_attrs: true,
         };
-        let prefix_plan = apply_rule_to_file_in("src/paths.rs", src, &prefix_rule, None, a)
-            .expect("prefix rule succeeds")
-            .expect("prefix matches");
+        let prefix_plan = some(ok(apply_rule_to_file_in("src/paths.rs", src, &prefix_rule, None, a)));
         assert_eq!(prefix_plan.matches.as_slice().len(), 3);
         let prefix_out = prefix_plan.rewritten.as_str();
         assert!(prefix_out.contains("#![doc = \".acme/v2/toolchain\"]"));
@@ -3612,12 +4116,12 @@ fn paths() {
             "use x::Z; /* outer\n /* inner */ end */ // reason\n",
             "use x::Z; // reason\n",
         ] {
-            let mut src = String::try_from_str_in(header, a).expect("header");
-            src.try_push_str("/// doc\nfn f() {}").expect("item");
-            let (out, inserted) = add_use_idempotent(src.as_str(), "a::B", a).expect("insert");
+            let mut src = ok(String::try_from_str_in(header, a));
+            ok(src.try_push_str("/// doc\nfn f() {}"));
+            let (out, inserted) = ok(add_use_idempotent(src.as_str(), "a::B", a));
             assert!(inserted);
             assert_eq!(out.as_str().strip_prefix(header), Some("use a::B;\n/// doc\nfn f() {}"));
-            assert!(!add_use_idempotent(out.as_str(), "a::B", a).expect("repeat").1);
+            assert!(!ok(add_use_idempotent(out.as_str(), "a::B", a)).1);
         }
     }
 
@@ -3625,9 +4129,9 @@ fn paths() {
     fn grouped_self_aliases_are_distinct_imports() {
         let a = heap();
         let src = "use a::{b::{self as C, D}, z};";
-        assert!(!add_use_idempotent(src, "a::b as C", a).expect("alias").1);
+        assert!(!ok(add_use_idempotent(src, "a::b as C", a)).1);
         for path in ["a::b", "a::b as Other", "a::z as C"] {
-            assert!(!has_top_level_use(src, path, a).expect("different alias"));
+            assert!(!ok(has_top_level_use(src, path, a)));
         }
     }
 
@@ -3639,10 +4143,10 @@ fn paths() {
         }
         let grouped = "use a::{z::{C}, b::{self, C, D as Other}};";
         for path in ["a::b", "a::b::C", "a::z::C"] {
-            assert!(has_top_level_use(grouped, path, a).expect("nested group"));
+            assert!(ok(has_top_level_use(grouped, path, a)));
         }
         for path in ["a", "a::z", "a::b::D", "a::C"] {
-            assert!(!has_top_level_use(grouped, path, a).expect("distinct import"));
+            assert!(!ok(has_top_level_use(grouped, path, a)));
         }
         let src = "//! Module doc.\n#![no_std]\n\nfn run() {\n    let _ = Csr::new(a);\n}\n";
         let rule = RuleKind::TokenPattern {
@@ -3650,9 +4154,7 @@ fn paths() {
             replace: "Lists::new($x)",
         };
 
-        let first = apply_rule_to_file_in("src/lib.rs", src, &rule, Some("blaze_own::Lists"), a)
-            .expect("first run succeeds")
-            .expect("first run matches");
+        let first = some(ok(apply_rule_to_file_in("src/lib.rs", src, &rule, Some("blaze_own::Lists"), a)));
         assert!(first.added_use);
         assert_eq!(
             first.rewritten.as_str(),
@@ -3662,9 +4164,7 @@ fn paths() {
         // Already-imported file (both direct and grouped) does not duplicate `use`.
         let with_use = "#![no_std]\n\nuse blaze_own::{Alloc, Lists};\n\nfn run() { Csr::new(a); }\n";
         let second =
-            apply_rule_to_file_in("src/lib.rs", with_use, &rule, Some("blaze_own::Lists"), a)
-                .expect("second run succeeds")
-                .expect("second run matches");
+            some(ok(apply_rule_to_file_in("src/lib.rs", with_use, &rule, Some("blaze_own::Lists"), a)));
         assert!(!second.added_use);
         assert_eq!(
             second.rewritten.as_str(),
@@ -3680,30 +4180,25 @@ fn paths() {
             from: "blaze_own::Csr",
             to: "blaze_own::Lists",
         };
-        let none = apply_rule_to_file_in("src/clean.rs", no_match_src, &rule, Some("blaze_own::Lists"), a)
-            .expect("zero match succeeds");
+        let none = ok(apply_rule_to_file_in("src/clean.rs", no_match_src, &rule, Some("blaze_own::Lists"), a));
         assert!(none.is_none());
 
         let hit_src = "fn hit() { let _ = blaze_own::Csr::new(); }\n";
-        let p1 = apply_rule_to_file_in("src/hit.rs", hit_src, &rule, None, a)
-            .expect("run 1")
-            .expect("match 1");
-        let p2 = apply_rule_to_file_in("src/hit.rs", hit_src, &rule, None, a)
-            .expect("run 2")
-            .expect("match 2");
+        let p1 = some(ok(apply_rule_to_file_in("src/hit.rs", hit_src, &rule, None, a)));
+        let p2 = some(ok(apply_rule_to_file_in("src/hit.rs", hit_src, &rule, None, a)));
         assert_eq!(p1, p2);
 
         let plans = [p1];
 
         let mut text_out = String::new_in(a);
-        format_plan_text_into(&plans, false, &mut text_out).expect("text format");
+        ok(format_plan_text_into(&plans, false, &mut text_out));
         assert!(text_out.as_str().contains("src/hit.rs:1"));
         assert!(text_out.as_str().contains("  - fn hit() { let _ = blaze_own::Csr::new(); }"));
         assert!(text_out.as_str().contains("  + fn hit() { let _ = blaze_own::Lists::new(); }"));
         assert!(text_out.as_str().contains("dry-run: 1 match across 1 file (pass --apply to write)"));
 
         let mut json_out = String::new_in(a);
-        format_plan_json_into(&plans, true, &mut json_out).expect("json format");
+        ok(format_plan_json_into(&plans, true, &mut json_out));
         assert!(json_out.as_str().contains("\"mode\":\"apply\""));
         assert!(json_out.as_str().contains("\"files_matched\":1"));
         assert!(json_out.as_str().contains("\"total_matches\":1"));
@@ -3716,19 +4211,18 @@ fn paths() {
 
         // 1. `tokenize_significant` + `split_delimited_args` with nested delimiters & trailing comma.
         let call_src = "fn demo() { invoke(alpha, bar(1, 2), [3, 4], { let x = 5; x }, ); }\n";
-        let toks = tokenize_significant(call_src, a).expect("tokenize");
-        let open_idx = toks
+        let toks = ok(tokenize_significant(call_src, a));
+        let open_idx = some(toks
             .as_slice()
             .iter()
             .enumerate()
             .find_map(|(idx, t)| {
                 (t.kind == TokenKind::OpenParen && idx > 0 && toks[idx - 1].text(call_src) == "invoke")
                     .then_some(idx)
-            })
-            .expect("invoke open paren");
+            }));
         assert!(toks[open_idx].has_matching_close());
 
-        let args = split_delimited_args(toks.as_slice(), open_idx, a).expect("split args");
+        let args = ok(split_delimited_args(toks.as_slice(), open_idx, a));
         assert_eq!(args.len(), 4);
         assert_eq!(args[0].text(call_src), "alpha");
         assert_eq!(args[1].text(call_src), "bar(1, 2)");
@@ -3737,13 +4231,12 @@ fn paths() {
 
         // Empty arg list returns 0 args; non-delimiter index returns UnbalancedDelimiters.
         let empty_src = "fn empty() {}";
-        let empty_toks = tokenize_significant(empty_src, a).expect("tokenize empty");
-        let empty_open = empty_toks
+        let empty_toks = ok(tokenize_significant(empty_src, a));
+        let empty_open = some(empty_toks
             .as_slice()
             .iter()
-            .position(|t| t.kind == TokenKind::OpenParen)
-            .expect("empty open");
-        assert!(split_delimited_args(empty_toks.as_slice(), empty_open, a).expect("empty args").is_empty());
+            .position(|t| t.kind == TokenKind::OpenParen));
+        assert!(ok(split_delimited_args(empty_toks.as_slice(), empty_open, a)).is_empty());
         assert_eq!(
             split_delimited_args(empty_toks.as_slice(), 0, a).map(|_| ()),
             Err(CodemodError::UnbalancedDelimiters { token_index: 0 })
@@ -3751,29 +4244,28 @@ fn paths() {
 
         // `split_top_level_commas` with `track_angles = true` handles generic parameter lists.
         let gen_src = "fn poly<T: Map<u32, u64>, U>(x: T) {}";
-        let gen_toks = tokenize_significant(gen_src, a).expect("tokenize gen");
-        let lt_idx = gen_toks.as_slice().iter().position(|t| t.kind == TokenKind::Lt).expect("lt");
-        let paren_idx = gen_toks.as_slice().iter().position(|t| t.kind == TokenKind::OpenParen).expect("paren");
-        let gen_params = split_top_level_commas(gen_toks.as_slice(), lt_idx + 1, paren_idx - 1, true, a)
-            .expect("generic params");
+        let gen_toks = ok(tokenize_significant(gen_src, a));
+        let lt_idx = some(gen_toks.as_slice().iter().position(|t| t.kind == TokenKind::Lt));
+        let paren_idx = some(gen_toks.as_slice().iter().position(|t| t.kind == TokenKind::OpenParen));
+        let gen_params = ok(split_top_level_commas(gen_toks.as_slice(), lt_idx + 1, paren_idx - 1, true, a));
         assert_eq!(gen_params.len(), 2);
         assert_eq!(gen_params[0].text(gen_src), "T: Map<u32, u64>");
         assert_eq!(gen_params[1].text(gen_src), "U");
 
         // 2. `has_top_level_use` + `add_use_idempotent` + `find_use_insertion_point`.
         let mod_src = "//! Header\n#![no_std]\n\nfn main() {}\n";
-        assert!(!has_top_level_use(mod_src, "blaze_own::Vec", a).expect("has_use 1"));
+        assert!(!ok(has_top_level_use(mod_src, "blaze_own::Vec", a)));
         let ins = find_use_insertion_point(mod_src);
         assert!(ins.offset > 0);
-        let (with_use, inserted) = add_use_idempotent(mod_src, "blaze_own::Vec", a).expect("add_use 1");
+        let (with_use, inserted) = ok(add_use_idempotent(mod_src, "blaze_own::Vec", a));
         assert!(inserted);
         assert_eq!(
             with_use.as_str(),
             "//! Header\n#![no_std]\n\nuse blaze_own::Vec;\n\nfn main() {}\n"
         );
-        assert!(has_top_level_use(with_use.as_str(), "blaze_own::Vec", a).expect("has_use 2"));
+        assert!(ok(has_top_level_use(with_use.as_str(), "blaze_own::Vec", a)));
         let (again, inserted_again) =
-            add_use_idempotent(with_use.as_str(), "blaze_own::Vec", a).expect("add_use 2");
+            ok(add_use_idempotent(with_use.as_str(), "blaze_own::Vec", a));
         assert!(!inserted_again);
         assert_eq!(again.as_str(), with_use.as_str());
 
@@ -3782,7 +4274,7 @@ fn paths() {
             (args[0].byte_start, args[0].byte_end, "ctx, alpha"),
             (args[2].byte_start, args[2].byte_end, "[30, 40]"),
         ];
-        let spliced = splice_borrowed_edits(call_src, &edits, a).expect("splice borrowed");
+        let spliced = ok(splice_borrowed_edits(call_src, &edits, a));
         assert_eq!(
             spliced.as_str(),
             "fn demo() { invoke(ctx, alpha, bar(1, 2), [30, 40], { let x = 5; x }, ); }\n"
@@ -3791,9 +4283,9 @@ fn paths() {
         let owned_edits = [SpanEdit {
             byte_start: args[1].byte_start,
             byte_end: args[1].byte_end,
-            replacement: String::try_from_str_in("baz(9)", a).expect("str"),
+            replacement: ok(String::try_from_str_in("baz(9)", a)),
         }];
-        let outcome = splice_span_edits(call_src, &owned_edits, a).expect("splice owned");
+        let outcome = ok(splice_span_edits(call_src, &owned_edits, a));
         assert_eq!(outcome.hunks.as_slice().len(), 1);
         assert_eq!(outcome.hunks.as_slice().first().map(|hunk| hunk.line), Some(1));
         assert!(outcome.rewritten.as_str().contains("baz(9)"));
@@ -3812,13 +4304,13 @@ fn paths() {
         let src = "aβ\r\nz!";
         let edits = [(5, 6, "Z"), (1, 3, "B"), (1, 1, "+"), (7, 7, "?"), (1, 1, "=")];
         let expected = "a+=B\r\nZ!?";
-        assert_eq!(splice_borrowed_edits(src, &edits, a).expect("borrowed").as_str(), expected);
+        assert_eq!(ok(splice_borrowed_edits(src, &edits, a)).as_str(), expected);
         let owned = edits.map(|(byte_start, byte_end, text)| SpanEdit {
             byte_start,
             byte_end,
-            replacement: String::try_from_str_in(text, a).expect("replacement"),
+            replacement: ok(String::try_from_str_in(text, a)),
         });
-        let outcome = splice_span_edits(src, &owned, a).expect("owned");
+        let outcome = ok(splice_span_edits(src, &owned, a));
         assert_eq!(outcome.rewritten.as_str(), expected);
         let mut previews = outcome.hunks.previews().map(|(hunk, old, parts)| (hunk.line, old, parts));
         assert_eq!(previews.next(), Some((1, "aβ", ["a", "+", "β"])));
@@ -3843,8 +4335,7 @@ fn paths() {
     #[test]
     fn migration_preserves_docs_inside_dropped_allocator_arguments() {
         let src = "type T = HashSet<K, /** block */ /// line\r\nAlloc>;";
-        let plan = apply_migrate_using_alloc_in("items.rs", src, heap())
-            .expect("rewrite").expect("removed allocator");
+        let plan = some(ok(apply_migrate_using_alloc_in("items.rs", src, heap())));
         assert_eq!(plan.rewritten.as_str(), "type T = Set<K>/** block */ /// line\r\n;");
     }
 
@@ -3863,12 +4354,11 @@ fn paths() {
                     src.push_str(family);
                     src.push_str(args);
                     src.push(';');
-                    let plan = apply_migrate_using_alloc_in("items.rs", src.as_str(), a)
-                        .expect("rewrite source");
+                    let plan = ok(apply_migrate_using_alloc_in("items.rs", src.as_str(), a));
                     if prefix == "B" && family == "Soa" {
                         assert!(plan.is_none());
                     } else {
-                        let plan = plan.expect("known allocator prefix");
+                        let plan = some(plan);
                         assert_eq!(plan.matches.as_slice().len(), 1);
                         let rewritten = plan.rewritten.as_str()
                             .strip_prefix("type Items = ")
@@ -3925,15 +4415,11 @@ fn build(alloc: Alloc<'_>) {
 }
 "#;
 
-        let rule = builtin_rule("migrate-using-alloc").expect("builtin rule");
-        validate_rule(&rule, None, a).expect("validate builtin rule");
+        let rule = ok(builtin_rule("migrate-using-alloc"));
+        ok(validate_rule(&rule, None, a));
 
-        let plan1 = apply_migrate_using_alloc_in("src/state.rs", src, a)
-            .expect("run 1 succeeds")
-            .expect("matches found");
-        let plan2 = apply_rule_to_file_in("src/state.rs", src, &rule, None, a)
-            .expect("run 2 succeeds")
-            .expect("matches found");
+        let plan1 = some(ok(apply_migrate_using_alloc_in("src/state.rs", src, a)));
+        let plan2 = some(ok(apply_rule_to_file_in("src/state.rs", src, &rule, None, a)));
         assert_eq!(plan1, plan2, "rewrite must be 100% deterministic");
 
         let out = plan1.rewritten.as_str();
@@ -3975,7 +4461,7 @@ fn build(alloc: Alloc<'_>) {
         assert!(out.contains("nested.push(String::from_str(\"hi\"));"));
 
         // Idempotence: running `migrate-using-alloc` a second time produces zero edits.
-        let again = apply_migrate_using_alloc_in("src/state.rs", out, a).expect("second pass");
+        let again = ok(apply_migrate_using_alloc_in("src/state.rs", out, a));
         assert!(again.is_none(), "second pass must be a no-op (idempotent)");
     }
 
@@ -4035,13 +4521,11 @@ struct State<'a, 'id> {
 }
 "#;
 
-        let plan = apply_migrate_using_alloc_in("src/state.rs", src, a)
-            .expect("first pass succeeds")
-            .expect("matches found");
+        let plan = some(ok(apply_migrate_using_alloc_in("src/state.rs", src, a)));
         let out = plan.rewritten.as_str();
         assert_eq!(out, expected);
 
-        let again = apply_migrate_using_alloc_in("src/state.rs", out, a).expect("second pass");
+        let again = ok(apply_migrate_using_alloc_in("src/state.rs", out, a));
         assert!(again.is_none(), "second pass must be a no-op (idempotent)");
     }
 }

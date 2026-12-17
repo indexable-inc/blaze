@@ -49,6 +49,7 @@
     "Markdown delimiter/URL parsing uses bounded storage, diagnostic line classification handles location-first/Windows/badge/note formats, and summary counts are overflow-safe (#3895).",
     "Zero open P0/P1 findings verified at Wave-2 sign-off (#3895, #3906).",
     "H201 static review covered durability, denial of service from preallocation, Stage-0 compatibility and wildcard matches. Confirmed #![forbid(unsafe_code)]. No code changes needed.",
-    "H316 static sign-off. All six safe-by-default rules passed in production. Reservations are constant and the wildcard matches a byte slice. No source changes, builds or tests."
+    "H316 static sign-off. All six safe-by-default rules passed in production. Reservations are constant and the wildcard matches a byte slice. No source changes, builds or tests.",
+    "H523 LLM-first whole-port: glob imports 1->0; zero unwrap/expect/macros/casts/allows/finite-enum wildcards. Static review only; no builds or tests run."
   ]
 }

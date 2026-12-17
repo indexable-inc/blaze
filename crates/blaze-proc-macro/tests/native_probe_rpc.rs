@@ -85,22 +85,22 @@ fn hermetic_native_anyhow_probe_rpc_answers_caches_and_refuses_unknown() {
     let alloc = blaze_own::testing::heap().alloc();
     let root = std::env::temp_dir().join(format!("blaze-int-probe-rpc-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(&root).expect("temp dir");
+    std::fs::create_dir_all(&root).unwrap_or_else(|e| panic!("temp dir: {e:?}"));
     let fake_shim = root.join("blaze-fact-shim");
-    std::fs::write(&fake_shim, b"#!/bin/sh\n").expect("fake shim");
+    std::fs::write(&fake_shim, b"#!/bin/sh\n").unwrap_or_else(|e| panic!("fake shim: {e:?}"));
     let work = root.join("work");
-    std::fs::create_dir_all(&work).expect("work");
+    std::fs::create_dir_all(&work).unwrap_or_else(|e| panic!("work: {e:?}"));
 
     let run = prepare_with_probes(
-        fake_shim.to_str().expect("utf8"),
-        work.to_str().expect("utf8"),
+        fake_shim.to_str().unwrap_or_else(|| panic!("utf8")),
+        work.to_str().unwrap_or_else(|| panic!("utf8")),
         "anyhow-e2e",
         None,
         HOST,
         &Table::EMPTY,
         alloc,
     )
-    .expect("prepare_with_probes");
+    .unwrap_or_else(|e| panic!("prepare_with_probes: {e:?}"));
 
     let checker = Arc::new(AnyhowTestChecker {
         id: CheckerId(ContentId([0x44; 32])),
@@ -113,9 +113,11 @@ fn hermetic_native_anyhow_probe_rpc_answers_caches_and_refuses_unknown() {
     };
 
     let server = ProbeRpcServer::start(&run, HOST, probes, Duration::from_secs(30))
-        .expect("start ProbeRpcServer");
+        .unwrap_or_else(|e| panic!("start ProbeRpcServer: {e:?}"));
     let folder = Path::new(&run.folder);
-    let ready = load_rpc_ready(folder).expect("load ready").expect("rpc/ready present");
+    let ready = load_rpc_ready(folder)
+        .unwrap_or_else(|e| panic!("load ready: {e:?}"))
+        .unwrap_or_else(|| panic!("rpc/ready present"));
 
     let anyhow_args = [
         "--cfg=anyhow_build_probe",
@@ -161,16 +163,18 @@ fn hermetic_native_anyhow_probe_rpc_answers_caches_and_refuses_unknown() {
     for reply in [&r1, &r2, &r3, &r4] {
         fact_shim::log_entry(reply, &mut log_bytes);
     }
-    std::fs::write(format!("{}/{LOG_FILE}", run.log_dir), log_bytes.as_slice()).expect("write log");
+    std::fs::write(format!("{}/{LOG_FILE}", run.log_dir), log_bytes.as_slice())
+        .unwrap_or_else(|e| panic!("write log: {e:?}"));
 
-    let report = server.finish().expect("finish server");
+    let report = server.finish().unwrap_or_else(|e| panic!("finish server: {e:?}"));
     assert!(report.refused.is_empty(), "unexpected refusals: {:?}", report.refused);
     assert_eq!(report.answered.len(), 4);
     assert_eq!(report.answered.iter().map(|p| p.code).collect::<std::vec::Vec<_>>(), [0, 0, 1, 0]);
     assert_eq!(report.answered[0].key, report.answered[1].key);
     assert_eq!(report.answered[0].digest, report.answered[1].digest);
 
-    let asked = reads_with_rpc(&run, None, Some(&report), alloc).expect("reads_with_rpc");
+    let asked = reads_with_rpc(&run, None, Some(&report), alloc)
+        .unwrap_or_else(|e| panic!("reads_with_rpc: {e:?}"));
     assert!(asked.refused.is_empty());
     assert_eq!(asked.probes.len(), 4);
     assert_eq!(asked.reads.len(), 1);
@@ -180,28 +184,31 @@ fn hermetic_native_anyhow_probe_rpc_answers_caches_and_refuses_unknown() {
     // 5. CONTROL (Rule 3): ProbeAnswer::Unknown exits 127 and records refused + digest: None even
     //    if the build script cleared/ignored the log file.
     let run2 = prepare_with_probes(
-        fake_shim.to_str().expect("utf8"),
-        work.to_str().expect("utf8"),
+        fake_shim.to_str().unwrap_or_else(|| panic!("utf8")),
+        work.to_str().unwrap_or_else(|| panic!("utf8")),
         "anyhow-e2e-unk",
         None,
         HOST,
         &Table::EMPTY,
         alloc,
     )
-    .expect("prepare_with_probes unk");
+    .unwrap_or_else(|e| panic!("prepare_with_probes unk: {e:?}"));
     let probes2 = ScriptProbes {
         checker: Arc::clone(&checker) as _,
         records: Arc::clone(&store) as _,
     };
     let server2 = ProbeRpcServer::start(&run2, HOST, probes2, Duration::from_secs(30))
-        .expect("start server2");
+        .unwrap_or_else(|e| panic!("start server2: {e:?}"));
     let folder2 = Path::new(&run2.folder);
-    let ready2 = load_rpc_ready(folder2).expect("load ready2").expect("ready2");
+    let ready2 = load_rpc_ready(folder2)
+        .unwrap_or_else(|e| panic!("load ready2: {e:?}"))
+        .unwrap_or_else(|| panic!("ready2"));
     let r_unk = rpc_ask_rustc_probe(folder2, &ready2, &anyhow_args, UNKNOWN_SNIPPET, alloc);
     assert_eq!((r_unk.code, r_unk.answered), (REFUSED_CODE, false));
-    let report2 = server2.finish().expect("finish server2");
+    let report2 = server2.finish().unwrap_or_else(|e| panic!("finish server2: {e:?}"));
     assert_eq!(report2.refused.len(), 1);
-    let asked2 = reads_with_rpc(&run2, None, Some(&report2), alloc).expect("reads_with_rpc unk");
+    let asked2 = reads_with_rpc(&run2, None, Some(&report2), alloc)
+        .unwrap_or_else(|e| panic!("reads_with_rpc unk: {e:?}"));
     assert!(!asked2.refused.is_empty());
     assert!(
         asked2
@@ -213,7 +220,7 @@ fn hermetic_native_anyhow_probe_rpc_answers_caches_and_refuses_unknown() {
     );
 
     // 6. Verify `native_facts::reads` (without RPC) stays backward-clean for empty logs.
-    let empty_asked = native_facts::reads(&run2, None, alloc).expect("reads empty");
+    let empty_asked = native_facts::reads(&run2, None, alloc).unwrap_or_else(|e| panic!("reads empty: {e:?}"));
     assert_eq!(empty_asked.reads.len(), 1);
     assert_eq!(empty_asked.reads[0].subject, IMAGE_SUBJECT);
 

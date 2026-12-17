@@ -30,6 +30,7 @@
 //! 938-item crate, committed by the ready writer, and the next edit read over the absent index,
 //! touches only the pages of the names the request is about, and no shard.
 
+use crate::test_support::Require;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use ::alloc::collections::{BTreeMap, BTreeSet};
 use ::alloc::format;
@@ -349,7 +350,7 @@ fn histories(tape: &Tape, plant: HeadersPlant) -> Result<(), Broke> {
             oracle(step.shard_puts == 0, || format!("request {serial}: a ready commit put {} shards", step.shard_puts))?;
         }
         if step.committed.is_some() {
-            let after = &history.store.pointer.as_ref().expect("just committed").headers;
+            let after = &history.store.pointer.as_ref().require("just committed").headers;
             // The index's states: a cold write is current; a ready commit over any index leaves
             // it absent since its first such request; a phase commit keeps an absent one absent.
             let expected_absent = match (&step.read_headers, step.committed) {
@@ -416,26 +417,26 @@ fn a_ready_edit_reads_no_shard_and_pages_its_names_alone() {
     }
     let world = World { crates: StdVec::from([StdVec::new()]), files, next_id: next };
     let mut history = History::new(world, HeadersPlant::None);
-    let cold = history.request(0, Writer::Phases, None).expect("the cold request");
+    let cold = history.request(0, Writer::Phases, None).require("the cold request");
     assert_eq!(cold.committed, Some(Writer::Phases));
-    let before = history.held(0, &BTreeSet::new()).expect("the cold answer holds");
+    let before = history.held(0, &BTreeSet::new()).require("the cold answer holds");
     history.world.files[40].1[3].body = 2;
-    let ready = history.request(1, Writer::Ready, None).expect("the ready edit");
+    let ready = history.request(1, Writer::Ready, None).require("the ready edit");
     assert_eq!(ready.shard_puts, 0, "a ready commit writes no shard");
-    let before = history.held(1, &before).expect("the ready commit holds");
+    let before = history.held(1, &before).require("the ready commit holds");
     assert!(matches!(history.store.pointer.as_ref().map(|pointer| &pointer.headers), Some(Headers::Absent { since: Gen(_) })));
     // The last answer, whole, for the bound.
     let records = &history.store.records;
-    let last_root = history.store.pointer.as_ref().expect("committed").root;
-    let last = decode(last_root, |key| records.get(&key).map(|bytes| Sealed::hashed(key, bytes)), alloc()).expect("the last answer reads");
+    let last_root = history.store.pointer.as_ref().require("committed").root;
+    let last = decode(last_root, |key| records.get(&key).map(|bytes| Sealed::hashed(key, bytes)), alloc()).require("the last answer reads");
     let last_plans = history.last_plans.clone();
     history.world.files[90].1[5].body = 3;
     let plans = history.world.plans();
-    let step = history.request(2, Writer::Ready, None).expect("the edit over the absent index");
+    let step = history.request(2, Writer::Ready, None).require("the edit over the absent index");
     assert_eq!(step.shard_reads, 0, "an absent index is asked no shard");
     assert_eq!(step.shard_puts, 0, "a ready commit writes no shard");
-    history.held(2, &before).expect("the second ready commit holds");
-    let fresh = request(&history.world, Answer::new_in(alloc()), &plans, history.scope(), Plant::None, Pools::One).expect("a fresh build");
+    history.held(2, &before).require("the second ready commit holds");
+    let fresh = request(&history.world, Answer::new_in(alloc()), &plans, history.scope(), Plant::None, Pools::One).require("a fresh build");
     // The request's names, and the bound's pages.
     let mut names: BTreeSet<Name> = BTreeSet::new();
     for (file, plan) in plans.iter().filter(|(file, plan)| last_plans.get(*file) != Some(*plan)) {

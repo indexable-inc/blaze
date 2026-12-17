@@ -160,7 +160,7 @@ impl Args<'_> {
                 };
                 Atom::Lit { kind, text: self.stream.text_of(number), suffix_len, negative: true, at: range.start + 1 }
             }
-            _ => Atom::Other { at: range.start },
+            [] | [_, _] | [_, _, _, ..] => Atom::Other { at: range.start },
         }
     }
 }
@@ -529,7 +529,7 @@ fn env(
     let (name_range, message_range) = match pieces.0.as_slice() {
         [name] => (name, None),
         [name, message] if optional == Optional::No => (name, Some(message)),
-        _ => {
+        [] | [_, _] | [_, _, _, ..] => {
             let message = if optional == Optional::Yes {
                 "`option_env!` takes 1 argument"
             } else {
@@ -1326,9 +1326,9 @@ fn test_builtin(which: BuiltinFn, alloc: Alloc<'_>) -> crate::MacroDefinition<'_
 #[test]
 fn stringify_normalizes_only_identifiers_and_retains_rawness() {
     let alloc = blaze_own::testing::heap().alloc();
-    let input = crate::lex("cafe\u{301} r#e\u{301} \"e\u{301}\"e\u{301}", crate::Edition::E2021, alloc).expect("input");
+    let input = crate::ok(crate::lex("cafe\u{301} r#e\u{301} \"e\u{301}\"e\u{301}", crate::Edition::E2021, alloc));
     let mut text = Buf::new_in(alloc);
-    stringified(&input, alloc, &mut text).expect("stringify");
+    crate::ok(stringified(&input, alloc, &mut text));
     assert_eq!(text.as_str(), "café r#é \"e\u{301}\"é");
     assert_eq!(input.text_at(0), "cafe\u{301}");
 }
@@ -1343,11 +1343,11 @@ fn concat_bytes_charges_the_escaped_repeat_and_prior_arguments() {
     let def = test_builtin(BuiltinFn::ConcatBytes, alloc);
     // A zero byte spells four bytes. The repeat alone would fit exactly.
     let mut source = Buf::new_in(alloc);
-    source.format_output(format_args!("b'A', [0; {}]", crate::limit::OUTPUT_BYTES / 4)).expect("repeat");
-    let input = crate::lex(source.as_str(), edition, alloc).expect("arguments lex");
+    crate::ok(source.format_output(format_args!("b'A', [0; {}]", crate::limit::OUTPUT_BYTES / 4)));
+    let input = crate::ok(crate::lex(source.as_str(), edition, alloc));
     let call = Call::fn_like(&input, CallSite::root(edition));
     let mut out = Out { exp: Expansion::new_in(alloc), def: &def, call: &call, alloc };
-    concat_bytes(&Args { stream: &input, from: None }, &mut out).expect("reports the limit");
+    crate::ok(concat_bytes(&Args { stream: &input, from: None }, &mut out));
     assert!(out.exp.tokens.is_empty());
     assert!(matches!(out.exp.diagnostics.as_slice(), [Diagnostic::Builtin { at: Some(_), .. }]));
 }
@@ -1373,10 +1373,10 @@ fn concat_bytes_consumes_many_distinct_array_trees() {
         source.push_str("[65, b'B'], [], [67u8; 2usize], b'D', ");
         expected.push_str("ABCCD");
     }
-    let input = crate::lex(source.as_str(), edition, alloc).expect("arguments lex");
+    let input = crate::ok(crate::lex(source.as_str(), edition, alloc));
     let call = Call::fn_like(&input, CallSite::root(edition));
     let mut out = Out { exp: Expansion::new_in(alloc), def: &def, call: &call, alloc };
-    concat_bytes(&Args { stream: &input, from: None }, &mut out).expect("concatenates");
+    crate::ok(concat_bytes(&Args { stream: &input, from: None }, &mut out));
     assert!(out.exp.diagnostics.is_empty());
     assert_eq!(out.exp.tokens.text_at(0), expected.as_str());
 
@@ -1384,10 +1384,10 @@ fn concat_bytes_consumes_many_distinct_array_trees() {
         "[1; 2bogus]", "[1; 2f32]", "[1; -1]", "[1; 2 + 1]", "[1; 340282366920938463463374607431768211456]",
         "[-1]", "[1i8]", "[1 + 2 + 3 + 4 + 5 + 6 + 7 + 8 + 9 + 10], b'a'",
     ] {
-        let input = crate::lex(rejected, edition, alloc).expect("arguments lex");
+        let input = crate::ok(crate::lex(rejected, edition, alloc));
         let call = Call::fn_like(&input, CallSite::root(edition));
         let mut out = Out { exp: Expansion::new_in(alloc), def: &def, call: &call, alloc };
-        concat_bytes(&Args { stream: &input, from: None }, &mut out).expect("reports invalid argument");
+        crate::ok(concat_bytes(&Args { stream: &input, from: None }, &mut out));
         assert!(matches!(out.exp.diagnostics[..], [Diagnostic::Builtin { .. }]), "{rejected}");
     }
 }
@@ -1407,8 +1407,8 @@ fn include_preserves_inner_attributes_after_a_bom() {
         "\u{feff}#!/bin/blaze\n#! /* comment */ [test]\nfn f() {}",
     ] {
         let mut out = Out { exp: Expansion::new_in(alloc), def: &def, call: &call, alloc };
-        included_tokens(&mut out, "m.rs", source).expect("include expands");
-        let expected = crate::lex("#! /* comment */ [test]\nfn f() {}", edition, alloc).expect("item");
+        crate::ok(included_tokens(&mut out, "m.rs", source));
+        let expected = crate::ok(crate::lex("#! /* comment */ [test]\nfn f() {}", edition, alloc));
         assert_eq!(out.exp.tokens, expected);
         assert_eq!(out.exp.tokens.text_at(3), "test");
     }

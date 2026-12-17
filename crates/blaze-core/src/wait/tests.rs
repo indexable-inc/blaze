@@ -49,6 +49,7 @@
 //! the kernel's, and each fault comes back as the error the kernel returns (`EINTR`,
 //! `ETIMEDOUT`). The same oracles hold, and the same plants are caught through it.
 
+use crate::{ok, some};
 use std::{
     cell::Cell,
     convert::Infallible,
@@ -138,7 +139,7 @@ fn a_heartbeat_shares_its_start_with_the_meter() {
     let parker = super::Parker::new();
     parker.unpark();
     let waited = parker.park_for("a heartbeat with a token", Duration::from_secs(1), &clock);
-    assert_eq!(waited.unwrap(), Waited::Ready(()));
+    assert_eq!(ok(waited), Waited::Ready(()));
     assert_eq!(clock.0.get(), 2, "only the meter's start and end");
 }
 
@@ -151,7 +152,7 @@ fn an_early_timeout_retries_only_the_remaining_time() {
         assert_eq!(left, Some(us(3 - calls)));
         Ok(Once::<()>::TimedOut)
     });
-    assert_eq!(waited.unwrap(), Waited::Deadline);
+    assert_eq!(ok(waited), Waited::Deadline);
     assert_eq!(calls, 2);
     assert_eq!(clock.0.get(), 3, "one initial read and one per timeout");
 }
@@ -204,14 +205,14 @@ fn an_expired_poll_preserves_readiness_and_errors() {
         assert_eq!(left, Some(Duration::ZERO));
         Ok(Once::Ready(17))
     });
-    assert_eq!(ready.unwrap(), Waited::Ready(17));
+    assert_eq!(ok(ready), Waited::Ready(17));
     let failed = super::unlisted::<()>("failed poll", &clock, deadline, |left| {
         assert_eq!(left, Some(Duration::ZERO));
         Err(io::Error::from(io::ErrorKind::InvalidInput))
     });
     let error = failed.unwrap_err();
     assert_eq!(error.what(), "failed poll");
-    assert_eq!(error.io_error().unwrap().kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(some(error.io_error()).kind(), io::ErrorKind::InvalidInput);
     assert_eq!(clock.0.get(), 2);
 }
 
@@ -237,7 +238,7 @@ fn a_sim_under_interruption(tape: &Tape) {
         effects.push(Effect::Timer { after: us(tape.int_in(0..=300_000u64, "timer after us")), tag: Tag(n) });
     }
     for n in 0..writes {
-        let file = FileName::new(&format!("f{n}")).unwrap();
+        let file = some(FileName::new(&format!("f{n}")));
         effects.push(Effect::Write { file, bytes: b"x".to_vec(), tag: Tag(100 + n) });
     }
     let wanted = effects.len();
@@ -334,7 +335,7 @@ fn park_plan(tape: &Tape) -> ParkPlan {
             // gets one, or it would wait forever, as it should.
             let unpark = match (deadline, tape.int_in(0..=2u64, "unpark kind")) {
                 (Some(_), 0) => None,
-                _ => Some(Duration::from_nanos(tape.int_in(0..=300_000u64, "unpark ns"))),
+                (None, _) | (Some(_), 1..) => Some(Duration::from_nanos(tape.int_in(0..=300_000u64, "unpark ns"))),
             };
             // A stray one in six, never at the calm 0.
             Round { deadline, unpark, stray: tape.int_in(0..=5u64, "stray") == 5 }
@@ -794,7 +795,7 @@ fn run_reaps(tape: &Tape, plan: &ReapPlan, plant: ReapPlant) -> Result<(), Strin
     let bound = plan.faults.bound();
     let what = "a simulated child's exit";
     for (n, kid) in plan.kids.iter().enumerate() {
-        let pid = 100 + i32::try_from(n).expect("simulated child index");
+        let pid = 100 + ok(i32::try_from(n));
         let start = now.get();
         let exits = start + kid.exits;
         sim.kids
@@ -959,7 +960,7 @@ fn block_on_ends_a_woken_future_and_times_out_one_never_woken() {
     left.lock().take();
 
     let (setter_set, setter_left, setter_told) = (Arc::clone(&set), Arc::clone(&left), Arc::clone(&told));
-    let setter = std::thread::Builder::new()
+    let setter = ok(std::thread::Builder::new()
         .name("test: wakes block_on's future".to_owned())
         .spawn(move || {
             let clock = Monotonic::new();
@@ -976,9 +977,8 @@ fn block_on_ends_a_woken_future_and_times_out_one_never_woken() {
                     Ok(Waited::Deadline) | Err(_) => return false,
                 }
             }
-        })
-        .unwrap();
+        }));
     let woken = block_on("a future another thread wakes", Some(Duration::from_secs(10)), future(set, left, told));
-    assert_eq!(woken.unwrap(), 7);
-    assert!(setter.join().unwrap(), "the setter found the future's waker");
+    assert_eq!(ok(woken), 7);
+    assert!(ok(setter.join()), "the setter found the future's waker");
 }

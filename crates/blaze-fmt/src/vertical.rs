@@ -9,7 +9,7 @@ use crate::span::Span;
 use crate::iter::IterExt;
 
 use crate::comment::{combine_strs_with_missing_comments, find_comment_end};
-use crate::config::lists::*;
+use crate::config::lists::{DefinitiveListTactic, ListTactic, SeparatorTactic};
 use crate::expr::rewrite_field;
 use crate::items::{rewrite_struct_field, rewrite_struct_field_prefix};
 use crate::lists::{

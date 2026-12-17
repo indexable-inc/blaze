@@ -17,6 +17,8 @@
 #[path = "rules_compare/compare.rs"]
 mod compare;
 
+use compare::{count, ok, wide};
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -103,8 +105,8 @@ fn files(dir: &Path, out: &mut Vec<PathBuf>) {
 fn last_ident(stream: &TokenStream<'_>, start: u32, end: u32) -> Option<String> {
     (start..end)
         .rev()
-        .find(|&at| matches!(stream.tokens()[at as usize].kind, TokenKind::Ident { .. }))
-        .map(|at| stream.text_at(at as usize).to_owned())
+        .find(|&at| matches!(stream.tokens()[wide(at)].kind, TokenKind::Ident { .. }))
+        .map(|at| stream.text_at(wide(at)).to_owned())
 }
 
 fn leak<T>(value: T) -> &'static T {
@@ -116,7 +118,7 @@ fn main() {
     // taken from the OS here, kept for the process's life since the leaked rows below hold
     // what it made, and handed down.
     let frame: &'static blaze_mem::Frame =
-        leak(blaze_mem::Frame::with_reserve(1 << 36, blaze_mem::Tag::Expand).expect("the entry's frame"));
+        leak(ok(blaze_mem::Frame::with_reserve(1 << 36, blaze_mem::Tag::Expand)));
     let erased: &'static blaze_own::Erased<&'static blaze_mem::Frame> = leak(blaze_own::Erased::new(frame));
     let alloc: Alloc<'static> = erased.handle();
     let mut args = std::env::args().skip(1);
@@ -158,12 +160,10 @@ fn main() {
         let Ok(text) = std::fs::read_to_string(path) else { continue };
         let Ok(stream) = lex(&text, Edition::E2021, alloc) else { continue };
         let stream: &'static TokenStream<'static> = leak(stream);
-        let found = find_calls(stream, alloc).expect("the calls are listed");
+        let found = ok(find_calls(stream, alloc));
         for call in found.iter() {
             let inner = call.inner();
-            let input = stream
-                .copy_in(inner.start as usize..inner.end as usize, alloc)
-                .expect("a call's input copies");
+            let input = ok(stream.copy_in(wide(inner.start)..wide(inner.end), alloc));
             match call.kind {
                 NestedKind::MacroRules => {
                     let Some(name_at) = call.name else { continue };
@@ -176,7 +176,7 @@ fn main() {
                     };
                     let def: &'static MacroDefinition<'static> = leak(MacroDefinition::rules(input, at));
                     match prepare(def) {
-                        Ok(prepared) => defs.push(Def { name: stream.text_at(name_at as usize).to_owned(), prepared }),
+                        Ok(prepared) => defs.push(Def { name: stream.text_at(wide(name_at)).to_owned(), prepared }),
                         Err(_) => refused_defs += 1,
                     }
                 }
@@ -236,7 +236,7 @@ fn main() {
                     }
                     let Some(name) = last_ident(&exp.tokens, nested.path.start, nested.path.end) else { continue };
                     let inner = nested.inner();
-                    let Ok(mut input) = exp.tokens.copy_in(inner.start as usize..inner.end as usize, alloc) else {
+                    let Ok(mut input) = exp.tokens.copy_in(wide(inner.start)..wide(inner.end), alloc) else {
                         continue;
                     };
                     input.seal(key.0);
@@ -298,12 +298,11 @@ fn main() {
         };
         // For the sampling profiler: the chosen macros' expansions alone, for `secs` seconds.
         let pid = std::process::id().to_string();
-        let mut child = std::process::Command::new("/usr/bin/sample")
+        let mut child = ok(std::process::Command::new("/usr/bin/sample")
             .args([pid.as_str(), &secs.to_string(), "-file", file.as_str()])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
-            .spawn()
-            .expect("`sample` starts");
+            .spawn());
         let start = Instant::now();
         let mut rounds = 0u64;
         while start.elapsed() < duration {
@@ -312,7 +311,7 @@ fn main() {
             }
             rounds += 1;
         }
-        let status = child.wait().expect("`sample` ends");
+        let status = ok(child.wait());
         println!("rules_libc: {rounds} rounds while sampled into {file} ({status})");
         return;
     }
@@ -328,7 +327,7 @@ fn main() {
             for _ in 0..reps {
                 once(&row.calls);
             }
-            start.elapsed().as_nanos() as f64 / reps as f64
+            count(start.elapsed().as_nanos()) / count(reps)
         };
         let _warm = pass();
         let ns = pass();
@@ -348,18 +347,18 @@ fn main() {
                 }
             }
         }
-        let floor = start.elapsed().as_nanos() as f64 / reps as f64;
+        let floor = count(start.elapsed().as_nanos()) / count(reps);
         let n = row.calls.len();
         println!(
             "  {}!: {n} calls, {} input tokens ({:.1} a call), {} output tokens: {:.2} us a call, {:.1} ns an input token, {:.1} ns an output token; floor {:.2} us a call ({:.2}x)",
             defs[idx].name,
             row.input,
-            row.input as f64 / n as f64,
+            count(row.input) / count(n),
             row.output,
-            ns / n as f64 / 1e3,
-            ns / row.input.max(1) as f64,
-            ns / row.output.max(1) as f64,
-            floor / n as f64 / 1e3,
+            ns / count(n) / 1e3,
+            ns / count(row.input.max(1)),
+            ns / count(row.output.max(1)),
+            floor / count(n) / 1e3,
             ns / floor.max(1.0),
         );
         all_ns += ns;
@@ -370,9 +369,9 @@ fn main() {
     println!(
         "  all {} macros: {all_calls} calls: {:.2} us a call, {:.1} ns an input token; floor {:.2} us a call ({:.2}x)",
         chosen.len(),
-        all_ns / all_calls.max(1) as f64 / 1e3,
-        all_ns / all_in.max(1) as f64,
-        all_floor / all_calls.max(1) as f64 / 1e3,
+        all_ns / count(all_calls.max(1)) / 1e3,
+        all_ns / count(all_in.max(1)),
+        all_floor / count(all_calls.max(1)) / 1e3,
         all_ns / all_floor.max(1.0),
     );
     // `--oracle`: both matchers on every arm tried; a difference fails the run.

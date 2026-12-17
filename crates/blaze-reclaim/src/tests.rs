@@ -7,7 +7,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::*;
+use super::{
+    Cell, Grace, Guard, Horizon, LATE, Limbo, Local, ManuallyDrop, OUT, PhantomData, SLOTS, begin,
+    blocks, claim, enter, in_task, joined, leave, oldest, park, pinned, ptr, scans, unpark,
+};
 
 /// Drops set their flag.
 struct Dropped(Arc<AtomicBool>);
@@ -173,7 +176,7 @@ fn a_value_is_kept_while_a_task_that_began_before_its_grace_runs() {
     }
     assert!(!dropped.load(Ordering::SeqCst), "freed under a task that could read it");
     leave.wait();
-    reader.join().unwrap();
+    joined(reader.join());
     collect_all(&mut limbo);
     assert!(dropped.load(Ordering::SeqCst));
 }
@@ -197,7 +200,7 @@ fn a_task_that_begins_after_a_grace_does_not_hold_it() {
     collect_all(&mut limbo);
     assert!(dropped.load(Ordering::SeqCst), "a later task held an earlier grace");
     leave.wait();
-    reader.join().unwrap();
+    joined(reader.join());
 }
 
 #[test]
@@ -244,30 +247,28 @@ fn a_late_tls_destructor_can_nest_and_start_another_task() {
     }
     let done = flag();
     let finished = Arc::clone(&done);
-    thread::spawn(move || {
+    let worker = thread::spawn(move || {
         // Register LAST first so reverse-order teardown destroys LOCAL first.
         LAST.with(|last| last.0.set(Some((enter(), finished))));
-    })
-    .join()
-    .unwrap();
+    });
+    joined(worker.join());
     assert!(done.load(Ordering::Acquire));
 }
 
 #[test]
 fn a_task_resumed_on_another_thread_keeps_its_original_epoch() {
-    let (word, slot, epoch) = thread::spawn(|| {
+    let worker = thread::spawn(|| {
         let guard = enter();
         let slot = guard.slot;
         let epoch = slot.since.load(Ordering::SeqCst);
         // SAFETY: no protected borrows exist. Join transfers the sole guard's
         // slot and park word together for a single resume.
-        let word = unsafe { park() }.expect("active task");
+        let Some(word) = (unsafe { park() }) else { panic!("active task") };
         std::mem::forget(guard);
         assert!(!in_task());
         (word, slot, epoch)
-    })
-    .join()
-    .expect("park task");
+    });
+    let (word, slot, epoch) = joined(worker.join());
 
     let mut limbo = Limbo::new();
     limbo.retire(());
@@ -296,16 +297,15 @@ fn a_task_resumed_on_another_thread_keeps_its_original_epoch() {
 /// passes. Before, the panic came first and the slot pinned that epoch for the process's life.
 #[test]
 fn a_parked_task_a_busy_thread_refuses_is_ended_not_left_pinning() {
-    let parked = thread::spawn(|| {
+    let worker = thread::spawn(|| {
         let guard = enter();
         // SAFETY: the only guard is abandoned, and join transfers the word once.
-        let parked = unsafe { park() }.expect("a thread in a task parks it");
+        let Some(parked) = (unsafe { park() }) else { panic!("a thread in a task parks it") };
         // The guard went with the task: a job's guard stays on its fiber, never dropped here.
         std::mem::forget(guard);
         parked
-    })
-    .join()
-    .unwrap();
+    });
+    let parked = joined(worker.join());
     let grace = Grace::start();
     let busy = enter();
     // SAFETY: this is the unique word from join; no guard or borrow will be reused.
@@ -327,15 +327,14 @@ fn simultaneous_claims_link_and_pin_an_overflow_block() {
     let mut locals: Vec<_> = (0..=SLOTS)
         .map(|_| Local { slot: Cell::new(Some(claim())), depth: Cell::new(0) })
         .collect();
-    let index = locals
-        .iter()
-        .position(|local| {
-            let slot = local.slot.get().expect("claimed slot");
-            blocks().skip(1).any(|block| block.slots.iter().any(|s| ptr::eq(s, slot)))
-        })
-        .expect("more live claims than inline slots");
+    let Some(index) = locals.iter().position(|local| {
+        let Some(slot) = local.slot.get() else { panic!("claimed slot") };
+        blocks().skip(1).any(|block| block.slots.iter().any(|s| ptr::eq(s, slot)))
+    }) else {
+        panic!("more live claims than inline slots");
+    };
     let overflow = locals.swap_remove(index);
-    let slot = overflow.slot.get().expect("claimed overflow slot");
+    let Some(slot) = overflow.slot.get() else { panic!("claimed overflow slot") };
     drop(locals);
 
     // A concurrent test's older pin must not mask a scan that skips overflow.
@@ -373,7 +372,7 @@ fn simultaneous_claims_link_and_pin_an_overflow_block() {
 #[test]
 fn a_thread_that_ends_gives_its_slot_back() {
     for _ in 0..(SLOTS * 3) {
-        thread::spawn(|| drop(enter())).join().unwrap();
+        joined(thread::spawn(|| drop(enter())).join());
     }
     let taken: usize = blocks()
         .map(|block| block.slots.iter().filter(|it| it.taken.load(Ordering::SeqCst)).count())
@@ -453,7 +452,7 @@ fn readers_never_see_a_node_freed_under_them() {
     }
     drop(stop_readers);
     for reader in readers {
-        reader.join().unwrap();
+        joined(reader.join());
     }
     let mut limbo = ManuallyDrop::into_inner(limbo);
     let linked = ManuallyDrop::into_inner(linked);

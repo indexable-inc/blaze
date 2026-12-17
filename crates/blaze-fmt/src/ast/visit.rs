@@ -2,7 +2,10 @@
 //! Apache-2.0) rustfmt uses: the kinds of function it formats, and a visitor that finds the macro
 //! calls written as items, where `cfg_if!` and `cfg_select!` declare modules.
 
-use crate::ast::*;
+use crate::ast::{
+    ClosureBinder, CoroutineMarker, Expr, Fn, FnDecl, FnHeader, Item, ItemKind, MacCall, Visibility,
+};
+use crate::span::Ident;
 
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub enum AssocCtxt {

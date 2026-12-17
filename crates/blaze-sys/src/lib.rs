@@ -59,6 +59,25 @@
 #[macro_use]
 extern crate std;
 
+#[cfg(test)]
+mod test_support {
+    #[track_caller]
+    pub(crate) fn ok<T, E: core::fmt::Debug>(result: Result<T, E>) -> T {
+        match result {
+            Ok(value) => value,
+            Err(error) => panic!("expected Ok, got Err({error:?})"),
+        }
+    }
+
+    #[track_caller]
+    pub(crate) fn some<T>(option: Option<T>) -> T {
+        match option {
+            Some(value) => value,
+            None => panic!("expected Some, got None"),
+        }
+    }
+}
+
 /// Implementation source bytes of OS process-launch and confinement syscalls, hashed into
 /// content-addressed runner keys (AGENTS.md rule 69).
 pub const CONFINEMENT_SOURCE: &[&[u8]] = &[

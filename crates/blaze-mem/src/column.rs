@@ -298,11 +298,11 @@ fn column_drop_resumes_past_a_panicking_value_and_an_unfilled_claim() {
     }
 
     let counts = [Cell::new(0), Cell::new(0), Cell::new(0)];
-    let column = Column::new(4, Tag::Other).expect("reserve");
-    column.push(Value(&counts[0], 0)).expect("first");
-    column.push(Value(&counts[1], 1)).expect("second");
-    column.claim(1).expect("unfilled");
-    column.push(Value(&counts[2], 2)).expect("last");
+    let column = crate::ok(Column::new(4, Tag::Other));
+    crate::ok(column.push(Value(&counts[0], 0)));
+    crate::ok(column.push(Value(&counts[1], 1)));
+    crate::ok(column.claim(1));
+    crate::ok(column.push(Value(&counts[2], 2)));
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(column)));
     assert!(result.is_err());
     assert_eq!(counts.map(Cell::into_inner), [1, 1, 1]);

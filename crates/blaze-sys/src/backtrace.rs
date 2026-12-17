@@ -137,13 +137,13 @@ pub fn capture(stack: StackRange, into: &mut [usize]) -> Captured {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Captured, Stack, StackRange, Stop, capture, read_frame};
 
     /// The calling thread's stack by the oracle: macOS's own call; on Linux glibc's record
     /// through the `libc` dev-dependency (`pthread_getattr_np`).
     fn own_stack() -> StackRange {
         #[cfg(target_os = "macos")]
-        return crate::posix::thread::this_thread_stack().expect("this_thread_stack");
+        return crate::test_support::ok(crate::posix::thread::this_thread_stack());
         #[cfg(target_os = "linux")]
         {
             let mut attr = core::mem::MaybeUninit::<libc::pthread_attr_t>::uninit();

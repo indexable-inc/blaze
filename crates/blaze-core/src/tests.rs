@@ -7,15 +7,16 @@ use std::{
 };
 
 use crate::{
-    Completion, Done, Driver, Effect, FileName, Tag, run_until_idle,
+    Completion, Done, Driver, Effect, FileName, Tag, ok, run_until_idle,
     sim::{Faults, Sim},
+    some,
     temp::TempDir,
     threads::Threads,
     wait::Deadline,
 };
 
 fn name(it: &str) -> FileName {
-    FileName::new(it).unwrap()
+    some(FileName::new(it))
 }
 
 #[test]
@@ -65,7 +66,7 @@ fn script(driver: &mut impl Driver) -> BTreeMap<u64, String> {
         bytes: b"compiled".to_vec(),
         tag: Tag(1),
     }];
-    run_until_idle(driver, &mut effects, |done, effects| {
+    ok(run_until_idle(driver, &mut effects, |done, effects| {
         let shown = match &done.done {
             Done::Failed(why) if done.tag == Tag(3) && why.0.contains("does not copy") => {
                 "refused".to_owned()
@@ -144,7 +145,7 @@ fn script(driver: &mut impl Driver) -> BTreeMap<u64, String> {
             _ => return,
         };
         effects.push(next);
-    }).expect("the effects end");
+    }));
     seen
 }
 
@@ -160,14 +161,14 @@ fn every_driver_ends_the_script_the_same() {
     {
         let root = dir("kqueue");
         let root = root.path();
-        let kqueue = script(&mut crate::kqueue::Kqueue::new(&root, 2).unwrap());
+        let kqueue = script(&mut ok(crate::kqueue::Kqueue::new(&root, 2)));
         assert_eq!(simulated, kqueue);
     }
     #[cfg(windows)]
     {
         let root = dir("iocp");
         let root = root.path();
-        let iocp = script(&mut crate::iocp::Iocp::new(&root, 2).unwrap());
+        let iocp = script(&mut ok(crate::iocp::Iocp::new(&root, 2)));
         assert_eq!(simulated, iocp);
     }
     assert_eq!(simulated[&5], format!("{:?}", Done::Read(b"again".to_vec())));
@@ -196,7 +197,7 @@ fn every_driver_ends_the_script_the_same() {
     {
         let root = dir("uring");
         let root = root.path();
-        let ring = script(&mut crate::uring::Uring::new(&root).unwrap());
+        let ring = script(&mut ok(crate::uring::Uring::new(&root)));
         assert_eq!(simulated, ring);
     }
 }
@@ -212,7 +213,7 @@ fn unsynced_script(driver: &mut impl Driver) -> BTreeMap<u64, String> {
         bytes: b"first".to_vec(),
         tag: Tag(1),
     }];
-    run_until_idle(driver, &mut effects, |done, effects| {
+    ok(run_until_idle(driver, &mut effects, |done, effects| {
         let shown = match &done.done {
             Done::Failed(_) => "failed".to_owned(),
             // A file's time is the file system's.
@@ -236,8 +237,7 @@ fn unsynced_script(driver: &mut impl Driver) -> BTreeMap<u64, String> {
             _ => return,
         };
         effects.push(next);
-    })
-    .expect("the effects end");
+    }));
     seen
 }
 
@@ -255,21 +255,21 @@ fn every_driver_writes_and_renames_without_a_sync_the_same() {
     {
         let root = dir("unsynced-kqueue");
         let root = root.path();
-        let kqueue = unsynced_script(&mut crate::kqueue::Kqueue::new(&root, 2).unwrap());
+        let kqueue = unsynced_script(&mut ok(crate::kqueue::Kqueue::new(&root, 2)));
         assert_eq!(simulated, kqueue);
     }
     #[cfg(windows)]
     {
         let root = dir("unsynced-iocp");
         let root = root.path();
-        let iocp = unsynced_script(&mut crate::iocp::Iocp::new(&root, 2).unwrap());
+        let iocp = unsynced_script(&mut ok(crate::iocp::Iocp::new(&root, 2)));
         assert_eq!(simulated, iocp);
     }
     #[cfg(target_os = "linux")]
     {
         let root = dir("unsynced-uring");
         let root = root.path();
-        let ring = unsynced_script(&mut crate::uring::Uring::new(&root).unwrap());
+        let ring = unsynced_script(&mut ok(crate::uring::Uring::new(&root)));
         assert_eq!(simulated, ring);
     }
     assert_eq!(simulated[&3], format!("{:?}", Done::Read(vec![7; 70_000])));
@@ -287,7 +287,7 @@ fn above_script(driver: &mut impl Driver, most: u8) -> Vec<String> {
     let mut seen = Vec::new();
     let mut ancestors = None;
     let mut effects = vec![Effect::Ancestors { most, tag: Tag(1) }];
-    run_until_idle(driver, &mut effects, |done, effects| {
+    ok(run_until_idle(driver, &mut effects, |done, effects| {
         let shown = match done.done {
             Done::Ancestors(answered) => {
                 let shown = format!("depth {}", answered.depth());
@@ -303,7 +303,7 @@ fn above_script(driver: &mut impl Driver, most: u8) -> Vec<String> {
         };
         seen.push(shown);
         let Some(ancestors) = &ancestors else { return };
-        let above = |up, rest: Option<&str>| ancestors.above(up, rest.map(name)).expect("a name above, granted");
+        let above = |up, rest: Option<&str>| ok(ancestors.above(up, rest.map(name)));
         let next = match done.tag.0 {
             1 if ancestors.depth() >= 2 => Effect::Above { op: crate::AboveOp::Stat, name: above(2, Some("Cargo.toml")), tag: Tag(2) },
             2 => Effect::Above { op: crate::AboveOp::Read, name: above(2, Some("Cargo.toml")), tag: Tag(3) },
@@ -312,8 +312,7 @@ fn above_script(driver: &mut impl Driver, most: u8) -> Vec<String> {
             _ => return,
         };
         effects.push(next);
-    })
-    .expect("the effects end");
+    }));
     seen
 }
 
@@ -323,9 +322,9 @@ fn above_script(driver: &mut impl Driver, most: u8) -> Vec<String> {
 fn every_driver_reads_above_its_root_the_same() {
     let top = dir("above");
     let start = top.path().join("ws/crate");
-    std::fs::create_dir_all(&start).unwrap();
-    std::fs::write(top.path().join("Cargo.toml"), b"[workspace]").unwrap();
-    std::fs::create_dir(top.path().join("docs")).unwrap();
+    ok(std::fs::create_dir_all(&start));
+    ok(std::fs::write(top.path().join("Cargo.toml"), b"[workspace]"));
+    ok(std::fs::create_dir(top.path().join("docs")));
     let mut sim = Sim::new(1, Faults::default());
     sim.set_above(vec![
         crate::sim::SimAbove { toward: "crate".into(), files: Vec::new() },
@@ -348,19 +347,18 @@ fn every_driver_reads_above_its_root_the_same() {
         ]
     );
     #[cfg(target_os = "macos")]
-    assert_eq!(above_script(&mut crate::kqueue::Kqueue::new(&start, 2).unwrap(), 2), simulated);
+    assert_eq!(above_script(&mut ok(crate::kqueue::Kqueue::new(&start, 2)), 2), simulated);
     // Granted one folder: the answer is cut there, and two up is past the top.
     let one = above_script(&mut sim, 1);
     assert_eq!(one, ["depth 1"]);
     let mut effects = vec![Effect::Ancestors { most: 1, tag: Tag(1) }];
     let mut answered = None;
-    run_until_idle(&mut sim, &mut effects, |done, _| {
+    ok(run_until_idle(&mut sim, &mut effects, |done, _| {
         if let Done::Ancestors(it) = done.done {
             answered = Some(it);
         }
-    })
-    .unwrap();
-    let answered = answered.unwrap();
+    }));
+    let answered = some(answered);
     assert_eq!(answered.above(2, None), Err(crate::AboveRefused::PastTop { up: 2, depth: 1 }));
     assert_eq!(answered.above(0, None), Err(crate::AboveRefused::Root));
     assert_eq!(
@@ -382,10 +380,10 @@ fn entries_script(driver: &mut impl Driver) -> Vec<String> {
         .map(|(at, it)| Effect::Write {
             file: name(it),
             bytes: vec![b'x'; at],
-            tag: Tag(u64::try_from(at).expect("file number")),
+            tag: Tag(ok(u64::try_from(at))),
         })
         .collect();
-    run_until_idle(&mut *driver, &mut effects, |_, _| {}).unwrap();
+    ok(run_until_idle(&mut *driver, &mut effects, |_, _| {}));
     let mut seen = Vec::new();
     let mut effects = vec![
         // The root itself, which holds `src` alone.
@@ -395,14 +393,11 @@ fn entries_script(driver: &mut impl Driver) -> Vec<String> {
         Effect::Entries { dir: name("src/z").into(), tag: Tag(102) },
     ];
     let mut done = BTreeMap::new();
-    run_until_idle(&mut *driver, &mut effects, |it, _| _ = done.insert(it.tag, it.done)).unwrap();
+    ok(run_until_idle(&mut *driver, &mut effects, |it, _| _ = done.insert(it.tag, it.done)));
     for (tag, done) in done {
         match done {
             Done::Entries(listing) => {
-                let want = match tag {
-                    Tag(99) => crate::DirName::Root,
-                    _ => name("src").into(),
-                };
+                let want = if tag == Tag(99) { crate::DirName::Root } else { name("src").into() };
                 assert_eq!(listing.dir(), &want);
                 if tag == Tag(99) {
                     assert_eq!((listing.find_file("src"), listing.file(0)), (Some(0), name("src")));
@@ -412,7 +407,8 @@ fn entries_script(driver: &mut impl Driver) -> Vec<String> {
                     assert_eq!(listing.find(leaf.as_str()), Some(at), "found by name");
                     let len = match kind {
                         crate::Kind::File => stamp.size.to_string(),
-                        _ => "-".into(),
+                        crate::Kind::Dir | crate::Kind::Link | crate::Kind::Other
+                        | crate::Kind::Gone | crate::Kind::Unknown => "-".into(),
                     };
                     seen.push(format!("{leaf} {kind:?} {len}"));
                 }
@@ -442,12 +438,12 @@ fn every_driver_lists_one_level_the_same() {
     #[cfg(target_os = "macos")]
     {
         let root = dir("entries-kqueue");
-        assert_eq!(entries_script(&mut crate::kqueue::Kqueue::new(root.path(), 2).unwrap()), simulated);
+        assert_eq!(entries_script(&mut ok(crate::kqueue::Kqueue::new(root.path(), 2))), simulated);
     }
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     {
         let root = dir("entries-native");
-        assert_eq!(entries_script(&mut crate::native(root.path(), 2).unwrap()), simulated);
+        assert_eq!(entries_script(&mut ok(crate::native(root.path(), 2))), simulated);
     }
 }
 
@@ -460,7 +456,7 @@ fn stamps_script(driver: &mut impl Driver) -> Vec<String> {
         Effect::Write { file: name("s/a.rs"), bytes: vec![b'x'; 3], tag: Tag(1) },
         Effect::Write { file: name("s/sub/b.rs"), bytes: vec![b'y'; 5], tag: Tag(2) },
     ];
-    run_until_idle(&mut *driver, &mut effects, |_, _| {}).unwrap();
+    ok(run_until_idle(&mut *driver, &mut effects, |_, _| {}));
     let rows = ["s/a.rs", "s/sub/b.rs", "s/sub", "s/missing", "s/a.rs/under", "s/a.rs"];
     let mut column = crate::Names::with_capacity(rows.len(), 64);
     for it in rows {
@@ -476,7 +472,7 @@ fn stamps_script(driver: &mut impl Driver) -> Vec<String> {
         Effect::Stamp { files: std::sync::Arc::new(over), tag: Tag(12) },
     ];
     let mut done = BTreeMap::new();
-    run_until_idle(&mut *driver, &mut effects, |it, _| _ = done.insert(it.tag, it.done)).unwrap();
+    ok(run_until_idle(&mut *driver, &mut effects, |it, _| _ = done.insert(it.tag, it.done)));
     let mut seen = Vec::new();
     for (tag, done) in done {
         match done {
@@ -515,7 +511,7 @@ fn every_driver_stamps_a_column_the_same() {
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     {
         let root = dir("stamps-native");
-        assert_eq!(stamps_script(&mut crate::native(root.path(), 2).unwrap()), simulated);
+        assert_eq!(stamps_script(&mut ok(crate::native(root.path(), 2))), simulated);
     }
 }
 
@@ -524,8 +520,8 @@ fn every_driver_stamps_a_column_the_same() {
 fn roots_asked(driver: &mut impl Driver) -> Result<usize, Vec<String>> {
     let mut effects = vec![Effect::Roots { cert_file: None, cert_dir: None, tag: Tag(1) }];
     let mut told = None;
-    run_until_idle(driver, &mut effects, |it, _| told = Some(it.done)).unwrap();
-    match told.expect("the roots' completion") {
+    ok(run_until_idle(driver, &mut effects, |it, _| told = Some(it.done)));
+    match some(told) {
         Done::Roots(roots) => Ok(roots.len()),
         Done::Untrusted(error) => Err(error.looked.iter().map(|it| format!("{:?}: {:?}", it.place, it.why)).collect()),
         other => panic!("Effect::Roots ended {other:?}"),
@@ -542,16 +538,16 @@ fn roots_are_the_worlds_and_each_ask_is_counted() {
     let none = roots_asked(&mut sim).unwrap_err();
     assert!(none.len() == 1 && none[0].contains("Sim::roots never called"), "{none:?}");
     let mut roots = crate::trust::Roots::new_in(std::alloc::Global);
-    roots.add(b"one root's DER").unwrap();
-    roots.add(b"another").unwrap();
+    ok(roots.add(b"one root's DER"));
+    ok(roots.add(b"another"));
     sim.roots(roots);
     assert_eq!(roots_asked(&mut sim), Ok(2));
     assert_eq!(sim.roots_read(), 2);
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         let root = dir("roots-native");
-        let native = roots_asked(&mut crate::native(root.path(), 2).unwrap()).unwrap();
-        let threads = roots_asked(&mut Threads::new(root.path(), 2)).unwrap();
+        let native = ok(roots_asked(&mut ok(crate::native(root.path(), 2))));
+        let threads = ok(roots_asked(&mut Threads::new(root.path(), 2)));
         assert!(native > 0 && native == threads, "the machine's roots: native {native}, threads {threads}");
     }
 }
@@ -563,8 +559,8 @@ fn roots_are_the_worlds_and_each_ask_is_counted() {
 fn a_name_that_is_not_utf8_fails_its_listing_naming_it() {
     use std::os::unix::ffi::OsStrExt as _;
     let root = dir("entries-not-utf8");
-    std::fs::create_dir(root.path().join("src")).unwrap();
-    std::fs::write(root.path().join("src").join(std::ffi::OsStr::from_bytes(b"caf\xe9")), b"").unwrap();
+    ok(std::fs::create_dir(root.path().join("src")));
+    ok(std::fs::write(root.path().join("src").join(std::ffi::OsStr::from_bytes(b"caf\xe9")), b""));
     let list = |driver: &mut dyn FnMut(&mut Vec<Effect>, &mut Vec<Done>)| {
         let mut done = Vec::new();
         driver(&mut vec![Effect::Entries { dir: name("src").into(), tag: Tag(1) }], &mut done);
@@ -572,10 +568,10 @@ fn a_name_that_is_not_utf8_fails_its_listing_naming_it() {
     };
     for done in [
         list(&mut |effects, done| {
-            run_until_idle(&mut Threads::new(root.path(), 2), effects, |it, _| done.push(it.done)).unwrap()
+            ok(run_until_idle(&mut Threads::new(root.path(), 2), effects, |it, _| done.push(it.done)))
         }),
         list(&mut |effects, done| {
-            run_until_idle(&mut crate::native(root.path(), 2).unwrap(), effects, |it, _| done.push(it.done)).unwrap()
+            ok(run_until_idle(&mut ok(crate::native(root.path(), 2)), effects, |it, _| done.push(it.done)))
         }),
     ] {
         assert!(
@@ -595,13 +591,13 @@ fn the_native_driver_runs_the_shared_script_as_threads_does() {
     let threads = script(&mut Threads::new(&root, 2));
     let root = dir("native-script-native");
     let root = root.path();
-    assert_eq!(script(&mut crate::native(&root, 2).unwrap()), threads);
+    assert_eq!(script(&mut ok(crate::native(&root, 2))), threads);
 }
 
 /// What a pack of the store's pool holds in the script below: three whole blocks, then a tail
 /// past the last whole one.
 fn pack_bytes() -> Vec<u8> {
-    let block = usize::try_from(crate::DIRECT_ALIGN).expect("block size");
+    let block = ok(usize::try_from(crate::DIRECT_ALIGN));
     let mut bytes = Vec::new();
     for fill in [b'a', b'b', b'c'] {
         bytes.extend(core::iter::repeat(fill).take(block));
@@ -613,10 +609,10 @@ fn pack_bytes() -> Vec<u8> {
 /// Memory for the script below, 8 blocks, registered for reads into and writes from it.
 #[expect(unsafe_code, reason = "test memory: the script reads it only between effects, once each completed")]
 fn script_memory() -> crate::Memory {
-    let size = usize::try_from(8 * crate::DIRECT_ALIGN).expect("eight blocks");
+    let size = ok(usize::try_from(8 * crate::DIRECT_ALIGN));
     // SAFETY: `memory_script` reads and writes the memory only while no effect on it is in
     // flight: each step runs to its completion before the next.
-    unsafe { crate::Memory::new("the drivers' memory script", size) }.expect("a free region")
+    ok(unsafe { crate::Memory::new("the drivers' memory script", size) })
 }
 
 /// Reads into memory of the asker's and writes from it, each step run to its end before the
@@ -631,7 +627,7 @@ fn script_memory() -> crate::Memory {
 fn memory_script(driver: &mut impl Driver) -> Vec<String> {
     use crate::{Cache, Priority};
     let block = crate::DIRECT_ALIGN;
-    let span_len = u32::try_from(block).expect("block size");
+    let span_len = ok(u32::try_from(block));
     let mut memory = script_memory();
     let pack = name("pool/pack-1");
     let missing = name("pool/missing");
@@ -659,7 +655,7 @@ fn memory_script(driver: &mut impl Driver) -> Vec<String> {
         // Memory written with `w` first, below.
         write(&pack, block, memory.span(4 * block, span_len)),
         Effect::Sync { file: pack.clone(), tag: Tag(3) },
-        write(&pack, u64::try_from(pack_bytes().len()).expect("pack length"), memory.span(4 * block, 100)),
+        write(&pack, ok(u64::try_from(pack_bytes().len())), memory.span(4 * block, 100)),
         Effect::ReadAll { file: pack.clone(), tag: Tag(4) },
         read(&missing, 0, memory.span(0, 16), Cache::Kept),
         write(&missing, 0, memory.span(0, 16)),
@@ -677,25 +673,18 @@ fn memory_script(driver: &mut impl Driver) -> Vec<String> {
     for (n, effect) in steps.into_iter().enumerate() {
         if n == 4 {
             let size = span_len.to_usize();
-            memory.write(4 * size, &vec![b'w'; size]).expect("seed the block at offset four");
+            ok(memory.write(4 * size, &vec![b'w'; size]));
         }
-        let into = match &effect {
-            Effect::ReadInto { into, .. } => Some(*into),
-            _ => None,
-        };
+        let into = if let Effect::ReadInto { into, .. } = &effect { Some(*into) } else { None };
         let mut ended = None;
-        run_until_idle(driver, &mut vec![effect], |done, _| ended = Some(done.done))
-            .expect("the effects end");
-        let ended = ended.expect("the step ended");
+        ok(run_until_idle(driver, &mut vec![effect], |done, _| ended = Some(done.done)));
+        let ended = some(ended);
         if let Some(into) = into {
-            let read = match ended {
-                Done::ReadInto { len } => u64::from(len),
-                _ => 0,
-            };
-            let left = usize::try_from(u64::from(into.len) - read).expect("unread span");
-            let end = usize::try_from(into.end()).expect("span end");
+            let read = if let Done::ReadInto { len } = ended { u64::from(len) } else { 0 };
+            let left = ok(usize::try_from(u64::from(into.len) - read));
+            let end = ok(usize::try_from(into.end()));
             if end <= memory.len() {
-                memory.fill(end - left, left, 0).expect("clear the unread span");
+                ok(memory.fill(end - left, left, 0));
             }
         }
         let shown = match ended {
@@ -708,7 +697,7 @@ fn memory_script(driver: &mut impl Driver) -> Vec<String> {
             other => format!("{other:?}"),
         };
         let mut held = vec![0; memory.len()];
-        memory.read(0, &mut held).expect("read script memory");
+        ok(memory.read(0, &mut held));
         seen.push(format!("{shown}; memory {:?}", digest(&held)));
     }
     seen
@@ -732,11 +721,11 @@ fn every_driver_reads_into_and_writes_from_memory_the_same() {
     assert_eq!(simulated, threads);
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     {
-        let native = memory_script(&mut crate::native(dir("memory-native").path(), 2).unwrap());
+        let native = memory_script(&mut ok(crate::native(dir("memory-native").path(), 2)));
         assert_eq!(simulated, native);
     }
     // The read cut at the end of the file says how far it read.
-    let block = u32::try_from(crate::DIRECT_ALIGN).expect("block size");
+    let block = ok(u32::try_from(crate::DIRECT_ALIGN));
     let tail = format!("{:?}", Done::ReadInto { len: block + 100 });
     assert!(simulated[2].starts_with(&tail), "{simulated:?}");
     assert!(simulated[8].starts_with("failed") && simulated[9].starts_with("failed"));
@@ -757,33 +746,31 @@ fn a_read_around_the_page_cache_reads_the_file() {
     use crate::{Cache, Priority};
     let block = crate::DIRECT_ALIGN;
     let root = dir("memory-bypassed");
-    let mut driver = crate::native(root.path(), 2).unwrap();
+    let mut driver = ok(crate::native(root.path(), 2));
     let mut memory = script_memory();
-    memory.fill(0, memory.len(), 0xEE).expect("initialize script memory");
+    ok(memory.fill(0, memory.len(), 0xEE));
     let pack = name("pool/pack-2");
-    run_until_idle(
+    ok(run_until_idle(
         &mut driver,
         &mut vec![Effect::Write { file: pack.clone(), bytes: pack_bytes(), tag: Tag(0) }],
         |_, _| {},
-    )
-    .expect("the effects end");
+    ));
     let mut ended = None;
     let mut effects = vec![Effect::ReadInto {
         file: pack.clone(),
         at: 0,
-        into: memory.span(0, u32::try_from(4 * block).expect("four blocks")),
+        into: memory.span(0, ok(u32::try_from(4 * block))),
         cache: Cache::Bypassed,
         priority: Priority::Demand,
         tag: Tag(1),
     }];
-    run_until_idle(&mut driver, &mut effects, |done, _| ended = Some(done.done))
-        .expect("the effects end");
-    match ended.expect("the read ended") {
+    ok(run_until_idle(&mut driver, &mut effects, |done, _| ended = Some(done.done)));
+    match some(ended) {
         Done::ReadInto { len } => {
             // Three whole blocks, and the tail of 100 bytes, which ends short of a block.
             assert_eq!(u64::from(len), 3 * block + 100);
             let mut held = vec![0; len.to_usize()];
-            memory.read(0, &mut held).expect("read script memory");
+            ok(memory.read(0, &mut held));
             assert_eq!(held, pack_bytes());
         }
         Done::Failed(why) => {
@@ -808,8 +795,7 @@ fn locks(driver: &mut impl Driver) -> Vec<Done> {
     ];
     let mut seen = Vec::new();
     for step in steps {
-        run_until_idle(driver, &mut vec![step], |done, _| seen.push(done.done))
-        .expect("the effects end");
+        ok(run_until_idle(driver, &mut vec![step], |done, _| seen.push(done.done)));
     }
     seen
 }
@@ -822,7 +808,7 @@ fn a_lock_excludes_another_until_it_is_let_go_of() {
     let want = vec![Done::Locked, Done::Contended, Done::Unlocked, Done::Locked, Done::Unlocked];
     assert_eq!(locks(&mut Sim::new(1, Faults::default())), want, "simulated");
     assert_eq!(locks(&mut Threads::new(dir("locks-threads").path(), 1)), want, "threads");
-    assert_eq!(locks(&mut crate::native(dir("locks-native").path(), 1).unwrap()), want, "native");
+    assert_eq!(locks(&mut ok(crate::native(dir("locks-native").path(), 1))), want, "native");
 }
 
 /// A lock let go of is free at once though another descriptor of its open file is still open,
@@ -837,15 +823,15 @@ fn a_lock_let_go_of_is_free_though_a_copy_of_its_descriptor_is_open() {
     let root = root.path();
     let file = name("history/lock");
     let mut locks = crate::locks::Locks::new();
-    let taken = locks.lock(&root, &file, crate::LockMode::Exclusive, Tag(1)).unwrap();
+    let taken = ok(locks.lock(&root, &file, crate::LockMode::Exclusive, Tag(1)));
     assert_eq!(taken, Done::Locked);
     // What a fork gives the child: a second descriptor of the same open file.
-    let copy = locks.copy_of(Tag(1)).expect("the lock's file is copied");
-    assert_eq!(locks.unlock(Tag(1)).unwrap(), Done::Unlocked);
-    let again = locks.lock(&root, &file, crate::LockMode::Exclusive, Tag(2)).unwrap();
+    let copy = ok(locks.copy_of(Tag(1)));
+    assert_eq!(ok(locks.unlock(Tag(1))), Done::Unlocked);
+    let again = ok(locks.lock(&root, &file, crate::LockMode::Exclusive, Tag(2)));
     assert_eq!(again, Done::Locked, "the lock is free while the copy is open");
     drop(copy);
-    assert_eq!(locks.unlock(Tag(2)).unwrap(), Done::Unlocked);
+    assert_eq!(ok(locks.unlock(Tag(2))), Done::Unlocked);
 }
 
 /// A time with nanoseconds below the second, and a whole number of NTFS's 100 ns, so every
@@ -863,7 +849,7 @@ fn times(driver: &mut impl Driver) -> BTreeMap<u64, String> {
         bytes: b"cargo::rerun-if-changed=build.rs\n".to_vec(),
         tag: Tag(1),
     }];
-    run_until_idle(driver, &mut effects, |done, effects| {
+    ok(run_until_idle(driver, &mut effects, |done, effects| {
         let shown = match &done.done {
             // A directory's own length is the file system's.
             Done::Stat(Some(meta)) if meta.dir => format!("stat a directory {}", meta.modified_ns),
@@ -903,7 +889,7 @@ fn times(driver: &mut impl Driver) -> BTreeMap<u64, String> {
             _ => return,
         };
         effects.push(next);
-    }).expect("the effects end");
+    }));
     seen
 }
 
@@ -926,19 +912,19 @@ fn every_driver_sets_a_files_times_as_asked() {
     assert_eq!(times(&mut Threads::new(&root, 2)), simulated, "threads");
     #[cfg(target_os = "linux")]
     assert_eq!(
-        times(&mut crate::uring::Uring::new(dir("times-uring").path()).unwrap()),
+        times(&mut ok(crate::uring::Uring::new(dir("times-uring").path()))),
         simulated,
         "io_uring"
     );
     #[cfg(target_os = "macos")]
     assert_eq!(
-        times(&mut crate::kqueue::Kqueue::new(dir("times-kqueue").path(), 2).unwrap()),
+        times(&mut ok(crate::kqueue::Kqueue::new(dir("times-kqueue").path(), 2))),
         simulated,
         "kqueue"
     );
     #[cfg(windows)]
     assert_eq!(
-        times(&mut crate::iocp::Iocp::new(dir("times-iocp").path(), 2).unwrap()),
+        times(&mut ok(crate::iocp::Iocp::new(dir("times-iocp").path(), 2))),
         simulated,
         "IOCP"
     );
@@ -976,8 +962,7 @@ fn a_warm_times_set_allocates_nothing() {
     fn write(driver: &mut impl Driver) {
         let mut effects =
             vec![Effect::Write { file: name("f"), bytes: b"bytes".to_vec(), tag: Tag(1) }];
-        run_until_idle(driver, &mut effects, |it, _| assert_eq!(it.done, Done::Written))
-        .expect("the effects end");
+        ok(run_until_idle(driver, &mut effects, |it, _| assert_eq!(it.done, Done::Written)));
     }
     let mut sim = Sim::new(15, Faults::default());
     write(&mut sim);
@@ -1004,12 +989,12 @@ fn a_warm_times_set_allocates_nothing() {
     #[cfg(unix)]
     assert_eq!(threads.off_thread(), (0, 0), "threads: the file thread's utimensat");
     drop(threads);
-    std::fs::remove_dir_all(root).unwrap();
+    ok(std::fs::remove_dir_all(root));
     #[cfg(target_os = "linux")]
     {
         let root = dir("budget-times-uring");
         let root = root.path();
-        let mut ring = crate::uring::Uring::new(&root).unwrap();
+        let mut ring = ok(crate::uring::Uring::new(&root));
         write(&mut ring);
         times_rounds(&mut ring, WARM);
         assert_eq!(
@@ -1018,13 +1003,13 @@ fn a_warm_times_set_allocates_nothing() {
             "io_uring: {ROUNDS} warm sets of times, its utimensat inline"
         );
         drop(ring);
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
     #[cfg(windows)]
     {
         let root = dir("budget-times-iocp");
         let root = root.path();
-        let mut iocp = crate::iocp::Iocp::new(&root, 1).unwrap();
+        let mut iocp = ok(crate::iocp::Iocp::new(&root, 1));
         write(&mut iocp);
         times_rounds(&mut iocp, WARM);
         assert_eq!(
@@ -1033,7 +1018,7 @@ fn a_warm_times_set_allocates_nothing() {
             "IOCP: {ROUNDS} warm sets of times, SetFileTime inline"
         );
         drop(iocp);
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 }
 
@@ -1047,7 +1032,7 @@ fn every_driver_fires_timers_in_their_order() {
             .enumerate()
             .map(|(n, it)| Effect::Timer {
                 after: Duration::from_millis(3 * it),
-                tag: Tag(u64::try_from(n).expect("timer number")),
+                tag: Tag(ok(u64::try_from(n))),
             })
             .collect();
         effects.push(Effect::Timer { after: Duration::from_secs(1 << 40), tag: Tag(99) });
@@ -1071,11 +1056,11 @@ fn every_driver_fires_timers_in_their_order() {
     assert_eq!(run(&mut Sim::new(3, Faults::default())), want);
     assert_eq!(run(&mut Threads::new(dir("timers-threads").path(), 1)), want);
     #[cfg(target_os = "macos")]
-    assert_eq!(run(&mut crate::kqueue::Kqueue::new(dir("timers-kqueue").path(), 1).unwrap()), want);
+    assert_eq!(run(&mut ok(crate::kqueue::Kqueue::new(dir("timers-kqueue").path(), 1))), want);
     #[cfg(windows)]
-    assert_eq!(run(&mut crate::iocp::Iocp::new(dir("timers-iocp").path(), 1).unwrap()), want);
+    assert_eq!(run(&mut ok(crate::iocp::Iocp::new(dir("timers-iocp").path(), 1))), want);
     #[cfg(target_os = "linux")]
-    assert_eq!(run(&mut crate::uring::Uring::new(dir("timers-uring").path()).unwrap()), want);
+    assert_eq!(run(&mut ok(crate::uring::Uring::new(dir("timers-uring").path()))), want);
 }
 
 /// Polls until a flush of `watch` asked now is answered, handing every other completion to
@@ -1092,10 +1077,12 @@ fn in_place(driver: &mut impl Driver, watch: Tag, tag: Tag, mut other: impl FnMu
         driver.poll(&mut done, Deadline::after(driver.now(), Duration::from_millis(50)));
         let mut flushed = false;
         for it in done.drain(..) {
-            match it.done {
-                Done::Flushed if it.tag == tag => flushed = true,
-                Done::Failed(why) if it.tag == tag => panic!("confirming {watch:?}: {why}"),
-                _ => other(it),
+            if it.tag == tag && matches!(it.done, Done::Flushed) {
+                flushed = true;
+            } else if let (true, Done::Failed(why)) = (it.tag == tag, &it.done) {
+                panic!("confirming {watch:?}: {why}");
+            } else {
+                other(it);
             }
         }
         if flushed {
@@ -1116,7 +1103,7 @@ fn the_threads_driver_holds_a_look_under_a_starting_watch() {
     fn in_place_at_stat(holds_nothing: bool) -> bool {
         let root = dir(&format!("threads-starting-{holds_nothing}"));
         let root = root.path();
-        std::fs::create_dir_all(root.join("src/deep")).unwrap();
+        ok(std::fs::create_dir_all(root.join("src/deep")));
         let mut driver = Threads::new(root, 2);
         let (open, gate) = crate::chan::unbounded();
         driver.gate_walks(gate);
@@ -1130,7 +1117,7 @@ fn the_threads_driver_holds_a_look_under_a_starting_watch() {
         // through. A stat not held is answered with the gate shut, so before the start.
         let held = driver.is_held(Tag(2));
         if held {
-            open.send(()).unwrap();
+            ok(open.send(()));
         }
         let (mut out, mut at_stat) = (Vec::new(), None);
         let deadline = Instant::now() + Duration::from_secs(30);
@@ -1148,16 +1135,15 @@ fn the_threads_driver_holds_a_look_under_a_starting_watch() {
         drop(open);
         crate::watch::HOLDS_NOTHING.set(false);
         let mut ended = false;
-        run_until_idle(&mut driver, &mut vec![Effect::Unwatch { tag: Tag(1) }], |it, _| {
+        ok(run_until_idle(&mut driver, &mut vec![Effect::Unwatch { tag: Tag(1) }], |it, _| {
             match (it.tag.0, it.done) {
                 (1, Done::Unwatched) => ended = true,
                 (1, Done::Changed { .. }) => {}
                 other => panic!("{other:?}"),
             }
-        })
-        .expect("the effects end");
+        }));
         assert!(ended && driver.in_flight() == 0);
-        at_stat.expect("polled until the stat came")
+        some(at_stat)
     }
     assert!(in_place_at_stat(false), "the stat was answered before the watch was in place");
     assert!(!in_place_at_stat(true), "the control was not caught");
@@ -1170,7 +1156,7 @@ fn watches_hear_a_file_written_under_them() {
     fn run(driver: &mut impl Driver, root: Option<&std::path::Path>) -> Vec<FileName> {
         let mut effects =
             vec![Effect::Write { file: name("src/keep"), bytes: Vec::new(), tag: Tag(1) }];
-        run_until_idle(driver, &mut effects, |_, _| {}).expect("the effects end");
+        ok(run_until_idle(driver, &mut effects, |_, _| {}));
         driver.submit(&mut vec![Effect::Watch { dir: name("src"), tag: Tag(7) }]);
         let mut heard = Vec::new();
         let mut ended = false;
@@ -1186,7 +1172,7 @@ fn watches_hear_a_file_written_under_them() {
         let mut asked_end = false;
         // A write by someone else, as an editor's.
         if let Some(root) = root {
-            std::fs::write(root.join("src/keep"), b"edited").unwrap();
+            ok(std::fs::write(root.join("src/keep"), b"edited"));
         }
         let mut done = Vec::new();
         // The write's own completion too: a watch may hear the file, and end, before the
@@ -1197,12 +1183,14 @@ fn watches_hear_a_file_written_under_them() {
             driver.submit(&mut effects);
             driver.poll(&mut done, Deadline::after(driver.now(), Duration::from_millis(50)));
             for it in done.drain(..) {
-                match it.done {
-                    Done::Changed { files, .. } => heard.extend(files),
-                    Done::Unwatched => ended = true,
-                    Done::Written if it.tag == Tag(2) => written = true,
-                    Done::Failed(why) => panic!("{why}"),
-                    _ => {}
+                if let Done::Changed { files, .. } = it.done {
+                    heard.extend(files);
+                } else if let Done::Unwatched = it.done {
+                    ended = true;
+                } else if it.tag == Tag(2) && matches!(it.done, Done::Written) {
+                    written = true;
+                } else if let Done::Failed(why) = it.done {
+                    panic!("{why}");
                 }
             }
             if !asked_end && heard.contains(&name("src/deep/lib.rs")) {
@@ -1221,7 +1209,7 @@ fn watches_hear_a_file_written_under_them() {
     assert!(heard.contains(&name("src/keep")), "{heard:?}");
     let root = dir("watch-uring");
     let root = root.path();
-    let heard = run(&mut crate::uring::Uring::new(root).unwrap(), Some(root));
+    let heard = run(&mut ok(crate::uring::Uring::new(root)), Some(root));
     assert!(heard.contains(&name("src/keep")), "{heard:?}");
 }
 
@@ -1231,7 +1219,7 @@ fn watches_hear_a_file_written_under_them() {
 fn flushes_follow_the_changes_before_them(driver: &mut impl Driver, root: &std::path::Path) {
     let mut effects =
         vec![Effect::Write { file: name("src/keep"), bytes: Vec::new(), tag: Tag(1) }];
-    run_until_idle(driver, &mut effects, |_, _| {}).expect("the effects end");
+    ok(run_until_idle(driver, &mut effects, |_, _| {}));
     driver.submit(&mut vec![Effect::Watch { dir: name("src"), tag: Tag(7) }]);
     in_place(driver, Tag(7), Tag(6), |it| match it.done {
         Done::Changed { .. } => {}
@@ -1240,8 +1228,8 @@ fn flushes_follow_the_changes_before_them(driver: &mut impl Driver, root: &std::
     let mut done = Vec::new();
     for round in 0..50u64 {
         let file = format!("src/deep/edit-{round}");
-        std::fs::create_dir_all(root.join("src/deep")).unwrap();
-        std::fs::write(root.join(&file), b"edited").unwrap();
+        ok(std::fs::create_dir_all(root.join("src/deep")));
+        ok(std::fs::write(root.join(&file), b"edited"));
         // Two flushes at once: each comes after the change.
         let (one, two) = (Tag(1000 + 2 * round), Tag(1001 + 2 * round));
         driver.submit(&mut vec![
@@ -1272,12 +1260,12 @@ fn flushes_follow_the_changes_before_them(driver: &mut impl Driver, root: &std::
     let mut effects =
         vec![Effect::Flush { watch: Tag(8), tag: Tag(9) }, Effect::Unwatch { tag: Tag(7) }];
     let (mut refused, mut ended) = (false, false);
-    run_until_idle(driver, &mut effects, |it, _| match (it.tag.0, it.done) {
+    ok(run_until_idle(driver, &mut effects, |it, _| match (it.tag.0, it.done) {
         (9, Done::Failed(_)) => refused = true,
         (7, Done::Changed { .. }) => {}
         (7, Done::Unwatched) => ended = true,
         other => panic!("{other:?}"),
-    }).expect("the effects end");
+    }));
     assert!(refused && ended);
     assert_eq!(driver.in_flight(), 0);
 }
@@ -1293,7 +1281,7 @@ fn every_watching_driver_tells_a_flush_after_the_changes_before_it() {
         let root = dir("flush-uring");
         let root = root.path();
         flushes_follow_the_changes_before_them(
-            &mut crate::uring::Uring::new(&root).unwrap(),
+            &mut ok(crate::uring::Uring::new(&root)),
             &root,
         );
     }
@@ -1323,7 +1311,7 @@ fn processes_and_sockets(driver: &mut impl Driver) -> Vec<String> {
     let (mut client, mut server, mut got) = (None, None, Vec::new());
     let mut ended_after_hangup = false;
     let mut next = 100;
-    run_until_idle(driver, &mut effects, |done, effects| {
+    ok(run_until_idle(driver, &mut effects, |done, effects| {
         next += 1;
         match (done.tag.0, done.done) {
             (1, Done::Written) => {
@@ -1362,15 +1350,15 @@ fn processes_and_sockets(driver: &mut impl Driver) -> Vec<String> {
             (_, Done::Read(mut bytes)) => {
                 got.extend_from_slice(&bytes);
                 bytes.clear();
-                let conn = server.expect("accepted");
+                let conn = some(server);
                 if got.len() == 4 {
-                    effects.push(Effect::Hangup { conn: client.expect("connected"), tag: Tag(7) });
+                    effects.push(Effect::Hangup { conn: some(client), tag: Tag(7) });
                 }
                 effects.push(Effect::Recv { conn, most: 16, into: bytes, tag: Tag(next) });
             }
             (tag, other) => seen.push(format!("{tag}: {other:?}")),
         }
-    }).expect("the effects end");
+    }));
     assert!(ended_after_hangup, "{seen:?}");
     assert_eq!(driver.in_flight(), 0);
     seen.sort();
@@ -1412,14 +1400,14 @@ fn every_driver_runs_processes_and_sockets_the_same() {
     {
         let root = socket_dir("uring-processes");
         let root = root.path();
-        let ring = processes_and_sockets(&mut crate::uring::Uring::new(&root).unwrap());
+        let ring = processes_and_sockets(&mut ok(crate::uring::Uring::new(&root)));
         assert_eq!(simulated, ring);
     }
     #[cfg(target_os = "macos")]
     {
         let root = socket_dir("kqueue-processes");
         let root = root.path();
-        let kqueue = processes_and_sockets(&mut crate::kqueue::Kqueue::new(&root, 2).unwrap());
+        let kqueue = processes_and_sockets(&mut ok(crate::kqueue::Kqueue::new(&root, 2)));
         assert_eq!(simulated, kqueue);
     }
 }
@@ -1477,16 +1465,15 @@ fn a_sandbox_is_made_by_the_confine_or_refused() {
     fn run(driver: &mut impl Driver) -> Done {
         let mut effects = vec![Effect::Spawn { command: command(), tag: Tag(1) }];
         let mut done = None;
-        run_until_idle(driver, &mut effects, |it, _| done = Some(it.done))
-        .expect("the effects end");
-        done.expect("the spawn ended")
+        ok(run_until_idle(driver, &mut effects, |it, _| done = Some(it.done)));
+        some(done)
     }
     let check = |root: &std::path::Path, refused: Done, confined: Done| {
         assert!(matches!(&refused, Done::Failed(why) if why.0.contains("Confine")), "{refused:?}");
         let Done::Exited(exit) = confined else { panic!("{confined:?}") };
         assert_eq!((exit.code, exit.stdout.as_slice()), (Some(0), &b"confined ok\n"[..]));
         assert_eq!(
-            exit.traced.expect("traced").env(),
+            some(exit.traced).env(),
             vec![(std::ffi::OsString::from("HOME"), None)],
         );
         assert!(!root.join(".blaze-spawn").read_dir().is_ok_and(|mut it| it.next().is_some()));
@@ -1504,8 +1491,8 @@ fn a_sandbox_is_made_by_the_confine_or_refused() {
         let root = root.path();
         check(
             &root,
-            run(&mut crate::uring::Uring::new(&root).unwrap()),
-            run(&mut crate::uring::Uring::new(&root).unwrap().confined(Arc::new(Shell))),
+            run(&mut ok(crate::uring::Uring::new(&root))),
+            run(&mut ok(crate::uring::Uring::new(&root)).confined(Arc::new(Shell))),
         );
     }
     #[cfg(target_os = "macos")]
@@ -1514,8 +1501,8 @@ fn a_sandbox_is_made_by_the_confine_or_refused() {
         let root = root.path();
         check(
             &root,
-            run(&mut crate::kqueue::Kqueue::new(&root, 1).unwrap()),
-            run(&mut crate::kqueue::Kqueue::new(&root, 1).unwrap().confined(Arc::new(Shell))),
+            run(&mut ok(crate::kqueue::Kqueue::new(&root, 1))),
+            run(&mut ok(crate::kqueue::Kqueue::new(&root, 1)).confined(Arc::new(Shell))),
         );
     }
 }
@@ -1587,8 +1574,7 @@ fn a_mapping_is_the_file() {
         },
     ];
     let mut seen = std::collections::BTreeMap::new();
-    run_until_idle(&mut sim, &mut effects, |done, _| _ = seen.insert(done.tag.0, done.done))
-        .expect("the effects end");
+    ok(run_until_idle(&mut sim, &mut effects, |done, _| _ = seen.insert(done.tag.0, done.done)));
     match &seen[&1] {
         Done::Mapped(it) => assert_eq!(it.bytes(), b"packed"),
         other => panic!("{other:?}"),
@@ -1609,7 +1595,7 @@ fn a_mapping_is_the_file() {
 /// a read of `want` bytes.
 fn read_often(driver: &mut impl Driver, memory: &crate::Memory, file: &FileName, n: usize, want: u32) {
     use crate::{Cache, Priority};
-    for at in 0..u64::try_from(n).expect("read count") {
+    for at in 0..ok(u64::try_from(n)) {
         let mut effects = vec![Effect::ReadInto {
             file: file.clone(),
             at: at % 4,
@@ -1619,8 +1605,7 @@ fn read_often(driver: &mut impl Driver, memory: &crate::Memory, file: &FileName,
             tag: Tag(at),
         }];
         let mut ended = None;
-        run_until_idle(driver, &mut effects, |done, _| ended = Some(done.done))
-            .expect("the effects end");
+        ok(run_until_idle(driver, &mut effects, |done, _| ended = Some(done.done)));
         assert_eq!(ended, Some(Done::ReadInto { len: want }), "read {at} of {file}");
     }
 }
@@ -1638,11 +1623,11 @@ fn a_thousand_reads_open_a_file_once() {
 
     let often_threads = dir("often-threads");
     let mut threads = Threads::new(often_threads.path(), 1);
-    run_until_idle(&mut threads, &mut write(), |_, _| {}).expect("the effects end");
+    ok(run_until_idle(&mut threads, &mut write(), |_, _| {}));
     read_often(&mut threads, &memory, &pack, 1000, 16);
     assert_eq!(threads.opens(), crate::Opens { opened: 1, closed: 0 });
     // The driver's own write changes the file: its kept descriptor closes.
-    run_until_idle(&mut threads, &mut write(), |_, _| {}).expect("the effects end");
+    ok(run_until_idle(&mut threads, &mut write(), |_, _| {}));
     assert_eq!(threads.opens(), crate::Opens { opened: 1, closed: 1 });
     read_often(&mut threads, &memory, &pack, 10, 16);
     assert_eq!(threads.opens().opened, 2, "a read after the write opens the file anew");
@@ -1651,7 +1636,7 @@ fn a_thousand_reads_open_a_file_once() {
     let often_bypassed = dir("often-bypassed");
     let mut bypassed = Threads::new(often_bypassed.path(), 1);
     bypassed.descriptors().bypass();
-    run_until_idle(&mut bypassed, &mut write(), |_, _| {}).expect("the effects end");
+    ok(run_until_idle(&mut bypassed, &mut write(), |_, _| {}));
     read_often(&mut bypassed, &memory, &pack, 1000, 16);
     assert_eq!(bypassed.opens().opened, 1000, "the planted bug is caught");
 
@@ -1664,8 +1649,8 @@ fn a_thousand_reads_open_a_file_once() {
     #[cfg(target_os = "macos")]
     {
         let often_kqueue = dir("often-kqueue");
-        let mut kqueue = crate::kqueue::Kqueue::new(often_kqueue.path(), 1).unwrap();
-        run_until_idle(&mut kqueue, &mut write(), |_, _| {}).expect("the effects end");
+        let mut kqueue = ok(crate::kqueue::Kqueue::new(often_kqueue.path(), 1));
+        ok(run_until_idle(&mut kqueue, &mut write(), |_, _| {}));
         read_often(&mut kqueue, &memory, &pack, 1000, 16);
         assert_eq!(kqueue.opens(), crate::Opens { opened: 1, closed: 0 });
     }
@@ -1677,16 +1662,15 @@ fn a_thousand_reads_open_a_file_once() {
 fn batch_script(driver: &mut impl Driver) -> Vec<String> {
     use crate::{Cache, Got, Priority, ReadPart};
     let block = crate::DIRECT_ALIGN;
-    let span_len = u32::try_from(block).expect("block size");
+    let span_len = ok(u32::try_from(block));
     let memory = script_memory();
     let pack = name("pool/pack-3");
     let missing = name("pool/missing");
-    run_until_idle(
+    ok(run_until_idle(
         driver,
         &mut vec![Effect::Write { file: pack.clone(), bytes: pack_bytes(), tag: Tag(0) }],
         |_, _| {},
-    )
-    .expect("the effects end");
+    ));
     let parts = vec![
         ReadPart::asked(pack.clone(), 0, memory.span(0, span_len)),
         ReadPart::asked(pack.clone(), block, memory.span(3 * block, span_len)),
@@ -1698,7 +1682,7 @@ fn batch_script(driver: &mut impl Driver) -> Vec<String> {
     let mut effects =
         vec![Effect::ReadMany { parts, cache: Cache::Kept, priority: Priority::Demand, tag: Tag(5) }];
     let mut ended = Vec::new();
-    run_until_idle(driver, &mut effects, |done, _| ended.push(done)).expect("the effects end");
+    ok(run_until_idle(driver, &mut effects, |done, _| ended.push(done)));
     let [ended] = ended.as_slice() else { panic!("one completion for the batch: {ended:?}") };
     assert_eq!(ended.tag, Tag(5));
     let Done::ReadMany(parts) = &ended.done else { panic!("{:?}", ended.done) };
@@ -1711,9 +1695,9 @@ fn batch_script(driver: &mut impl Driver) -> Vec<String> {
                 // The bytes landed where the part asked, and are the file's at its offset.
                 let len = len.to_usize();
                 let mut held = vec![0; len];
-                let offset = usize::try_from(part.into.offset).expect("span offset");
-                memory.read(offset, &mut held).expect("read the completed part");
-                let at = usize::try_from(part.at).expect("file offset");
+                let offset = ok(usize::try_from(part.into.offset));
+                ok(memory.read(offset, &mut held));
+                let at = ok(usize::try_from(part.at));
                 assert_eq!(held, file[at..at + len], "{} at {}", part.file, part.at);
                 format!("read {len}")
             }
@@ -1748,7 +1732,7 @@ fn a_batchs_parts_land_where_asked_and_fail_alone() {
     assert_eq!(batch_script(&mut Sim::new(9, Faults::default())), want, "simulated");
     assert_eq!(batch_script(&mut Threads::new(dir("batch-threads").path(), 2)), want, "threads");
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-    assert_eq!(batch_script(&mut crate::native(dir("batch-native").path(), 2).unwrap()), want, "native");
+    assert_eq!(batch_script(&mut ok(crate::native(dir("batch-native").path(), 2))), want, "native");
 }
 
 /// The simulation's table at its bound closes the least recently read descriptor, never
@@ -1778,12 +1762,12 @@ fn the_simulated_table_closes_past_its_bound_and_never_fails_a_read() {
     sim.delete(&files[4]);
     read_often(&mut sim, &memory, &files[4], 1, 16);
     let mut held = vec![0; 16];
-    memory.read(0, &mut held).expect("read script memory");
+    ok(memory.read(0, &mut held));
     assert_eq!(held, pack_bytes()[..16], "the unlinked file's bytes, through its descriptor");
 
     // The driver's own Remove closes its descriptor: a read after finds no file.
     let mut effects = vec![Effect::Remove { file: files[3].clone(), tag: Tag(1) }];
-    run_until_idle(&mut sim, &mut effects, |_, _| {}).expect("the effects end");
+    ok(run_until_idle(&mut sim, &mut effects, |_, _| {}));
     let mut effects = vec![Effect::ReadInto {
         file: files[3].clone(),
         at: 0,
@@ -1793,8 +1777,7 @@ fn the_simulated_table_closes_past_its_bound_and_never_fails_a_read() {
         tag: Tag(2),
     }];
     let mut ended = None;
-    run_until_idle(&mut sim, &mut effects, |done, _| ended = Some(done.done))
-        .expect("the effects end");
+    ok(run_until_idle(&mut sim, &mut effects, |done, _| ended = Some(done.done)));
     assert!(matches!(ended, Some(Done::Failed(_))), "{ended:?}");
 }
 
@@ -1857,8 +1840,7 @@ fn a_warm_file_cycle_allocates_only_the_reads_bytes() {
     fn write(driver: &mut impl Driver) {
         let mut effects =
             vec![Effect::Write { file: name("f"), bytes: b"bytes".to_vec(), tag: Tag(1) }];
-        run_until_idle(driver, &mut effects, |it, _| assert_eq!(it.done, Done::Written))
-        .expect("the effects end");
+        ok(run_until_idle(driver, &mut effects, |it, _| assert_eq!(it.done, Done::Written)));
     }
     let mut sim = Sim::new(11, Faults::default());
     write(&mut sim);
@@ -1883,7 +1865,7 @@ fn a_warm_file_cycle_allocates_only_the_reads_bytes() {
         off - payload
     );
     drop(threads);
-    std::fs::remove_dir_all(root).unwrap();
+    ok(std::fs::remove_dir_all(root));
 }
 
 /// `rounds` of a timer armed and fired: what they allocated on the polling thread.
@@ -1920,7 +1902,7 @@ fn a_warm_timer_arm_and_fire_allocates_nothing() {
     assert_eq!(timer_rounds(&mut threads, 10 * ROUNDS), 0, "threads: warm timers armed and fired");
     assert_eq!(threads.off_thread(), (0, 0), "threads: a timer is the polling thread's alone");
     drop(threads);
-    std::fs::remove_dir_all(root).unwrap();
+    ok(std::fs::remove_dir_all(root));
 }
 
 /// `rounds` of a watch of `src` added, a change under it (`edit`, the world's, not counted)
@@ -1984,9 +1966,9 @@ fn a_warm_watch_add_change_and_remove_allocates_only_the_changes() {
     {
         let root = dir("budget-watch");
         let root = root.path();
-        std::fs::create_dir_all(root.join("src")).unwrap();
+        ok(std::fs::create_dir_all(root.join("src")));
         let path = root.join("src/edit");
-        let edit = |_: &mut Threads| std::fs::write(&path, b"edited").unwrap();
+        let edit = |_: &mut Threads| ok(std::fs::write(&path, b"edited"));
         let mut threads = Threads::new(&root, 1);
         watch_rounds(&mut threads, 2, edit);
         threads.off_thread();
@@ -2002,7 +1984,7 @@ fn a_warm_watch_add_change_and_remove_allocates_only_the_changes() {
             "threads: the watch's errand or callbacks made {off} allocations, {payload} of them the changes' names"
         );
         drop(threads);
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 }
 
@@ -2031,7 +2013,7 @@ fn connected(
             other => panic!("{other:?}"),
         }
     }
-    (server.expect("accepted"), client.expect("connected"))
+    (some(server), some(client))
 }
 
 /// `rounds` of "ping" sent on `client` and received on `server`, the send's buffer and the
@@ -2128,8 +2110,7 @@ fn hung_up_conns_name_nothing(
         Effect::Unlisten { tag: Tag(1) },
     ]);
     let mut done = BTreeMap::new();
-    run_until_idle(driver, &mut effects, |it, _| _ = done.insert(it.tag.0, it.done))
-    .expect("the effects end");
+    ok(run_until_idle(driver, &mut effects, |it, _| _ = done.insert(it.tag.0, it.done)));
     assert_eq!(
         done,
         BTreeMap::from([(1, Done::Unlistened), (40, Done::HungUp), (41, Done::HungUp)])
@@ -2167,7 +2148,7 @@ fn a_warm_send_and_receive_allocates_nothing() {
     );
     hung_up_conns_name_nothing(&mut threads, &at, conns);
     drop(threads);
-    std::fs::remove_dir_all(root).unwrap();
+    ok(std::fs::remove_dir_all(root));
 }
 
 /// A mapping copied reads as the file mapped with the same bytes, on a sixteen-byte boundary
@@ -2180,8 +2161,8 @@ fn a_copied_mapping_reads_as_the_file_mapped() {
     for len in [0usize, 1, 15, 16, 17, 31, 4097] {
         let bytes: Vec<u8> = (0..len).map(|at| (at * 7 + 3).to_le_bytes()[0]).collect();
         let path = root.join(len.to_string());
-        std::fs::write(&path, &bytes).unwrap();
-        let file = crate::fs::map(&path).unwrap();
+        ok(std::fs::write(&path, &bytes));
+        let file = ok(crate::fs::map(&path));
         let copied = crate::Mapping::copy(&bytes);
         assert_eq!((file.bytes(), copied.bytes()), (&bytes[..], &bytes[..]), "{len} bytes");
         assert!(copied.bytes().as_ptr().align_offset(16) == 0, "{len} bytes");
@@ -2189,7 +2170,7 @@ fn a_copied_mapping_reads_as_the_file_mapped() {
         assert!(!file.same(&copied) && file.same(&file.clone()) && copied.same(&copied.clone()));
         assert!(!copied.same(&crate::Mapping::copy(&bytes)));
     }
-    std::fs::remove_dir_all(root).unwrap();
+    ok(std::fs::remove_dir_all(root));
 }
 
 /// An asker names a file in each effect it makes of it (a journal's appends and syncs, the
@@ -2218,7 +2199,7 @@ fn a_file_name_cloned_into_effects_allocates_nothing() {
 /// a directory made twice and removed twice, and one whose parent is not there; an empty write
 /// of the standard error and a read of none of the standard input, which end at once.
 fn host(driver: &mut impl Driver, real: bool) -> BTreeMap<u64, String> {
-    let loopback: core::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let loopback: core::net::SocketAddr = ok("127.0.0.1:0".parse());
     let made = || name("made");
     let options = crate::dgram::Options::default();
     let mut effects = vec![
@@ -2244,7 +2225,7 @@ fn host(driver: &mut impl Driver, real: bool) -> BTreeMap<u64, String> {
         for Completion { tag, done } in out.drain(..) {
             let shown = match done {
                 Done::Bound { sock, local, .. } => {
-                    bound[usize::try_from(tag.0).expect("bind tag") - 1] = Some((sock, local));
+                    bound[ok(usize::try_from(tag.0)) - 1] = Some((sock, local));
                     "bound".to_owned()
                 }
                 Done::Datagrams(batch) => match batch.each().next() {
@@ -2260,9 +2241,8 @@ fn host(driver: &mut impl Driver, real: bool) -> BTreeMap<u64, String> {
                 Done::Wall(wall) => {
                     let near = match real {
                         true => {
-                            let system = std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .unwrap();
+                            let system = ok(std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH));
                             wall.abs_diff(system) < Duration::from_secs(60)
                         }
                         false => wall > Duration::from_secs(1_600_000_000),
@@ -2357,19 +2337,19 @@ fn every_driver_runs_the_host_s_effects_or_refuses_them_naming_why() {
     );
     #[cfg(target_os = "macos")]
     assert_eq!(
-        host(&mut crate::kqueue::Kqueue::new(dir("host-kqueue").path(), 2).unwrap(), true),
+        host(&mut ok(crate::kqueue::Kqueue::new(dir("host-kqueue").path(), 2)), true),
         host_wanted(true),
         "kqueue"
     );
     #[cfg(target_os = "linux")]
     assert_eq!(
-        host(&mut crate::uring::Uring::new(dir("host-uring").path()).unwrap(), true),
+        host(&mut ok(crate::uring::Uring::new(dir("host-uring").path())), true),
         host_wanted(true),
         "io_uring"
     );
     #[cfg(windows)]
     assert_eq!(
-        host(&mut crate::iocp::Iocp::new(dir("host-iocp").path(), 2).unwrap(), true),
+        host(&mut ok(crate::iocp::Iocp::new(dir("host-iocp").path(), 2)), true),
         host_wanted(false),
         "iocp"
     );
@@ -2381,12 +2361,12 @@ fn every_driver_runs_the_host_s_effects_or_refuses_them_naming_why() {
 #[test]
 fn a_host_effect_that_fails_names_what_it_is_about() {
     let root = dir("host-errors");
-    let mut driver = crate::native(root.path(), 1).unwrap();
-    let loopback: core::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let mut driver = ok(crate::native(root.path(), 1));
+    let loopback: core::net::SocketAddr = ok("127.0.0.1:0".parse());
     let mut answers = Vec::new();
     let options = crate::dgram::Options::default();
     let mut effects = vec![Effect::Bind { at: loopback, options, tag: Tag(1) }];
-    run_until_idle(&mut driver, &mut effects, |it, _| answers.push(it.done)).unwrap();
+    ok(run_until_idle(&mut driver, &mut effects, |it, _| answers.push(it.done)));
     let local = match answers.pop() {
         Some(Done::Bound { local, .. }) => local,
         Some(Done::Failed(error)) if cfg!(windows) => {
@@ -2396,7 +2376,7 @@ fn a_host_effect_that_fails_names_what_it_is_about() {
         other => panic!("a bind at {loopback} ended {other:?}"),
     };
     let mut effects = vec![Effect::Bind { at: local, options, tag: Tag(2) }];
-    run_until_idle(&mut driver, &mut effects, |it, _| answers.push(it.done)).unwrap();
+    ok(run_until_idle(&mut driver, &mut effects, |it, _| answers.push(it.done)));
     match answers.pop() {
         Some(Done::Failed(error)) => assert!(error.0.contains(&local.to_string()), "{error:?}"),
         other => panic!("a second bind at {local} ended {other:?}"),
@@ -2408,8 +2388,7 @@ fn a_host_effect_that_fails_names_what_it_is_about() {
 fn run_storage_primitives(driver: &mut impl Driver) {
     let mut run_one = |effect: Effect| -> Done {
         let mut seen = Vec::new();
-        run_until_idle(&mut *driver, &mut vec![effect], |it, _| seen.push(it.done))
-            .expect("storage primitive ends");
+        ok(run_until_idle(&mut *driver, &mut vec![effect], |it, _| seen.push(it.done)));
         let [done] = &seen[..] else { panic!("expected 1 completion, got {seen:?}") };
         done.clone()
     };
@@ -2513,7 +2492,7 @@ fn storage_primitives_work_on_sim_and_native_drivers() {
     #[cfg(target_os = "macos")]
     {
         let root = dir("storage-kqueue");
-        let mut kq = crate::kqueue::Kqueue::new(root.path(), 2).unwrap();
+        let mut kq = ok(crate::kqueue::Kqueue::new(root.path(), 2));
         run_storage_primitives(&mut kq);
     }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -2524,7 +2503,7 @@ fn storage_primitives_work_on_sim_and_native_drivers() {
     #[cfg(target_os = "linux")]
     {
         let root = dir("storage-uring");
-        let mut ring = crate::uring::Uring::new(root.path()).unwrap();
+        let mut ring = ok(crate::uring::Uring::new(root.path()));
         run_storage_primitives(&mut ring);
     }
 }

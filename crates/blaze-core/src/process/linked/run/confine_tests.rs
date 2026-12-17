@@ -13,7 +13,7 @@ use blaze_sys::linux::{
     landlock_add_rule_path, landlock_create_ruleset, openat,
 };
 
-use super::*;
+use super::{Command, Exit, Input, LinkError, LinkOp, Output, ParentDeath, RunLink, Sandbox, Streams, start_run};
 use crate::{linked::Waited, wait::Deadline};
 
 /// Folders `sh` and `cat` are read from: the loader, the libraries, the binaries.
@@ -46,20 +46,20 @@ fn exit_of(command: &Command, confine: &ChildConfine<'_>) -> Result<Exit, LinkEr
 fn the_child_enters_its_confinement_before_its_program() {
     let base = std::env::temp_dir().join(format!("blaze-d177-core-{}", std::process::id()));
     _ = std::fs::remove_dir_all(&base);
-    std::fs::create_dir_all(base.join("inside")).unwrap();
-    std::fs::write(base.join("inside/in.txt"), b"in").unwrap();
-    std::fs::write(base.join("beside.txt"), b"beside").unwrap();
-    let base = std::fs::canonicalize(&base).unwrap();
+    crate::ok(std::fs::create_dir_all(base.join("inside")));
+    crate::ok(std::fs::write(base.join("inside/in.txt"), b"in"));
+    crate::ok(std::fs::write(base.join("beside.txt"), b"beside"));
+    let base = crate::ok(std::fs::canonicalize(&base));
 
     let attr = RulesetAttr { handled_access_fs: AccessFs::READ_FILE.bits(), handled_access_net: 0, scoped: 0 };
-    let ruleset = landlock_create_ruleset(&attr).expect("Landlock (ABI 1 or later)");
-    let inside = std::ffi::CString::new(base.join("inside").into_os_string().into_encoded_bytes()).unwrap();
+    let ruleset = crate::ok(landlock_create_ruleset(&attr));
+    let inside = crate::ok(std::ffi::CString::new(base.join("inside").into_os_string().into_encoded_bytes()));
     let mut held = Vec::new();
     for path in SYSTEM.iter().copied().chain([inside.as_c_str()]) {
         // A folder the host lacks (`/lib64` on aarch64) is no rule.
         let Ok(fd) = openat(CWD, blaze_sys::Path::new(path), OpenFlags::PATH.with(OpenFlags::CLOSE_ON_EXEC), 0) else { continue };
         let rule = PathBeneath { allowed_access: AccessFs::READ_FILE.bits(), parent_fd: fd.fd().raw() };
-        landlock_add_rule_path(ruleset.fd(), &rule).expect("a rule");
+        crate::ok(landlock_add_rule_path(ruleset.fd(), &rule));
         held.push(fd);
     }
     let mut filter = [SockFilter { code: 0, jt: 0, jf: 0, k: 0 }; MOST_FILTER];
@@ -69,7 +69,7 @@ fn the_child_enters_its_confinement_before_its_program() {
 
     // `cat` of the inside file succeeds (3 otherwise); of the file beside it fails (4 otherwise).
     let script = "cat inside/in.txt >/dev/null || exit 3; cat beside.txt >/dev/null 2>&1 && exit 4; exit 0";
-    assert_eq!(exit_of(&sh(script, &base), &confine).expect("the confined start"), Exit::Exited(0));
+    assert_eq!(crate::ok(exit_of(&sh(script, &base), &confine)), Exit::Exited(0));
 
     // Unconfined, the same script reads the file beside it: the confinement is the cause.
     let unconfined = RunLink {
@@ -80,8 +80,8 @@ fn the_child_enters_its_confinement_before_its_program() {
         parent_death: ParentDeath::Kernel,
         confine: None,
     };
-    let started = start_run(&sh(script, &base), &unconfined).expect("the plain start");
-    match started.child.wait_until(Deadline::at(Duration::from_secs(20))).expect("a wait") {
+    let started = crate::ok(start_run(&sh(script, &base), &unconfined));
+    match crate::ok(started.child.wait_until(Deadline::at(Duration::from_secs(20)))) {
         Waited::Ended(exit) => assert_eq!(exit, Exit::Exited(4)),
         Waited::Running(_) => panic!("still running at the test's bound"),
     }

@@ -1066,7 +1066,11 @@ pub const fn ordered_first(reach: usize, last: usize, whole: usize, covers: usiz
 pub(crate) mod tests {
     use blaze_sim::{Broke, Config, Tape, check};
 
-    use super::*;
+    use super::{
+        Crash, Disk, Global, Kept, SECTOR, Torn, a_crash_keeps_a_synced_file,
+        a_crash_keeps_what_a_barrier_ordered, a_crash_keeps_what_was_synced_of_an_appended_file,
+        keeps_what_was_synced, kept, ordered_first, sectors,
+    };
 
     /// A disk a run of drawn completions leaves: three names, small changes, syncs and
     /// barriers that cover all or a part, the writes and renames that wait for no sync.
@@ -1220,7 +1224,7 @@ pub(crate) mod tests {
             // clone: the test's copy of the bytes
             ordered.append(later, bytes.clone());
             let drawn = cut(tape, &ordered);
-            let appended = ordered.find(later).expect("appended to");
+            let appended = crate::some(ordered.find(later));
             if !ordered.allows(&drawn) {
                 tape.reached("a cut the barriers refuse");
             }
@@ -1247,7 +1251,7 @@ pub(crate) mod tests {
         let mut disk = Disk::new();
         disk.write(1, b"synced".to_vec());
         disk.append(1, b"-not".to_vec());
-        let read = disk.contents(1).expect("there");
+        let read = crate::some(disk.contents(1));
         let none = crash(&[Kept { whole: 0, torn: Torn::Nothing }], &[]);
         assert!(disk.allows(&none));
         disk.crash(&none);
@@ -1268,7 +1272,7 @@ pub(crate) mod tests {
         disk.write(1, b"durable".to_vec());
         disk.append(1, b"-more".to_vec());
         assert!(disk.write_at(1, 0, b"DUR".to_vec()));
-        let read = disk.contents(1).expect("there");
+        let read = crate::some(disk.contents(1));
         // The append kept whole and the write at the start landed.
         let torn = crash(&[Kept { whole: 1, torn: Torn::Sectors { upto: 2, len: 12, landed: vec![true] } }], &[]);
         assert!(disk.allows(&torn));
@@ -1285,7 +1289,7 @@ pub(crate) mod tests {
         let mut disk = Disk::new();
         disk.write(1, Vec::new());
         disk.append(1, vec![7; 2 * SECTOR]);
-        let read = disk.contents(1).expect("there");
+        let read = crate::some(disk.contents(1));
         let hole = crash(&[Kept { whole: 0, torn: Torn::Sectors { upto: 1, len: 2 * SECTOR, landed: vec![false, true] } }], &[]);
         assert!(disk.allows(&hole));
         // A length past what was written, and a mask for another length, are no tear of it.
@@ -1297,7 +1301,7 @@ pub(crate) mod tests {
             assert!(!disk.allows(&crash(&[Kept { whole: 0, torn: refused.clone() }], &[])), "{refused:?}");
         }
         disk.crash(&hole);
-        let left = disk.contents(1).expect("there");
+        let left = crate::some(disk.contents(1));
         assert!(left[..SECTOR].iter().all(|it| *it == 0) && left[SECTOR..].iter().all(|it| *it == 7));
         assert!(keeps_what_was_synced(b"", &read, &Some(left)));
     }

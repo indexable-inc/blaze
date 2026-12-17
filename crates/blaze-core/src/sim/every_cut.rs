@@ -1070,12 +1070,15 @@ fn enumerate(moment: &Moment) -> Result<Vec<(CrashPoint, AfterCrash)>, Refused> 
 mod tests {
     use blaze_sim::{Broke, Config, check};
 
-    use super::*;
+    use super::{
+        AfterCrash, Deadline, Done, Driver, Duration, Effect, FileName, Plant, Refused, Rng,
+        Share, Sim, Sweep, Swept, Tag, UnknownKind, enumerate, every_cut, record,
+    };
     use crate::sim::Faults;
     use crate::{Address, DirName, run_until_idle};
 
     fn name(it: &str) -> FileName {
-        FileName::new(it).expect("a name")
+        crate::some(FileName::new(it))
     }
 
     /// FNV-1a over a record's length and payload: odd for every input (an odd start times an
@@ -1086,7 +1089,7 @@ mod tests {
 
     /// A record: its payload's length, its checksum, then the payload.
     fn record_of(payload: &[u8]) -> Vec<u8> {
-        let len = u32::try_from(payload.len()).expect("test payload fits the header");
+        let len = crate::ok(u32::try_from(payload.len()));
         let mut bytes = Vec::new();
         bytes.extend_from_slice(&len.to_le_bytes());
         bytes.extend_from_slice(&checksum(len, payload).to_le_bytes());
@@ -1140,8 +1143,8 @@ mod tests {
         let mut records = Vec::new();
         let mut at = 0usize;
         while at + 8 <= bytes.len() {
-            let len = u32::from_le_bytes(bytes[at..at + 4].try_into().expect("four bytes"));
-            let sum = u32::from_le_bytes(bytes[at + 4..at + 8].try_into().expect("four bytes"));
+            let len = u32::from_le_bytes(crate::ok(bytes[at..at + 4].try_into()));
+            let sum = u32::from_le_bytes(crate::ok(bytes[at + 4..at + 8].try_into()));
             let Some(end) = (at + 8).checked_add(blaze_own::blaze_int::idx(len)) else { break };
             if end > bytes.len() {
                 break;
@@ -1203,7 +1206,7 @@ mod tests {
                 sim.plant(Plant::SyncCoversLess);
             }
             let file = name("log");
-            let swept = every_cut(
+            let swept = crate::ok(every_cut(
                 &mut sim,
                 Sweep { cap: 64, recovery_seed: 2 },
                 |steps| {
@@ -1219,8 +1222,7 @@ mod tests {
                     }
                     Ok(())
                 },
-            )
-            .expect("one byte fits the sweep");
+            ));
             assert_eq!(swept.failures().len(), usize::from(plant));
         }
     }
@@ -1266,7 +1268,7 @@ mod tests {
             let mut sim = Sim::new(seed, Faults::default());
             for (_, effect) in wal_steps().into_iter().take(crash_after) {
                 let mut effects = vec![effect];
-                run_until_idle(&mut sim, &mut effects, |_, _| {}).expect("the effect ends");
+                crate::ok(run_until_idle(&mut sim, &mut effects, |_, _| {}));
             }
             sim.crash();
             if recover_wal(&mut sim, acknowledged(crash_after), true).is_err() {
@@ -1471,11 +1473,11 @@ mod tests {
     /// takes one receive as the frame is wrong exactly when this is short.
     fn one_receive(seed: u64, kinds: &[&'static str]) -> Vec<u8> {
         let mut sim = Sim::new(seed, Faults::default());
-        sim.inject(kinds).expect("known kinds");
+        crate::ok(sim.inject(kinds));
         let at = Address::Unix(name("frames.sock"));
         let mut effects = vec![Effect::Listen { at: at.clone(), options: crate::sockopt::Tcp::DEFAULT, tag: Tag(1) }];
         sim.submit(&mut effects);
-        let outside = sim.dial(&at).expect("the listen is up");
+        let outside = crate::ok(sim.dial(&at));
         sim.peer_send(outside, FRAME);
         let mut out = Vec::new();
         for _ in 0..64 {
@@ -1486,7 +1488,22 @@ mod tests {
                         effects.push(Effect::Recv { conn, most: 64, into: Vec::new(), tag: Tag(2) })
                     }
                     Done::Read(bytes) if completion.tag == Tag(2) => return bytes,
-                    _ => {}
+                    Done::Read(_) | Done::ReadInto { .. } | Done::ReadMany(_) | Done::Appended
+                    | Done::Synced | Done::Ordered | Done::WrittenBack | Done::Truncated
+                    | Done::Written | Done::Listed(_) | Done::Renamed | Done::Moded
+                    | Done::Private(_) | Done::Timed | Done::Cloned | Done::Copied { .. }
+                    | Done::Prewarmed { .. } | Done::Linked | Done::Stat(_) | Done::Removed
+                    | Done::Locked | Done::Contended | Done::Unlocked | Done::Changed { .. }
+                    | Done::Journaled(_) | Done::Stamped(_) | Done::Entries(_) | Done::Unwatched
+                    | Done::Pressed { .. } | Done::Flushed | Done::Fired | Done::Mapped(_)
+                    | Done::MappedWrite(_) | Done::Exited(_) | Done::Connected { .. }
+                    | Done::Unlistened | Done::Sent(_) | Done::HungUp | Done::Broken { .. }
+                    | Done::Bound { .. } | Done::Datagrams(_) | Done::SentDatagrams(_)
+                    | Done::DatagramsFailed { .. } | Done::Unbound | Done::Resolved(_)
+                    | Done::Unresolved(_) | Done::Wall(_) | Done::Random(_) | Done::Roots(_)
+                    | Done::Untrusted(_) | Done::MadeDir | Done::RemovedDir | Done::Ancestors(_)
+                    | Done::Allocated | Done::Discarded | Done::Advised | Done::Swapped
+                    | Done::WrittenMany { .. } | Done::Failed(_) => {}
                 }
             }
             sim.submit(&mut effects);
@@ -1509,10 +1526,10 @@ mod tests {
     /// How long a 1 ms timer took to fire, on the virtual clock.
     fn timer_took(seed: u64, kinds: &[&'static str]) -> Duration {
         let mut sim = Sim::new(seed, Faults::default());
-        sim.inject(kinds).expect("known kinds");
+        crate::ok(sim.inject(kinds));
         let start = sim.now();
         let mut effects = vec![Effect::Timer { after: Duration::from_millis(1), tag: Tag(1) }];
-        run_until_idle(&mut sim, &mut effects, |_, _| {}).expect("the timer fires");
+        crate::ok(run_until_idle(&mut sim, &mut effects, |_, _| {}));
         sim.now() - start
     }
 

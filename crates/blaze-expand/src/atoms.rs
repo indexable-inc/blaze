@@ -733,15 +733,15 @@ mod tests {
     fn a_wrong_table_is_refused_by_name() {
         let alloc = blaze_own::testing::heap().alloc();
         let mut builder = AtomsBuilder::new_in(alloc, 7);
-        let a = builder.intern(TokenKind::Ident { raw: Raw::No, spacing: Spacing::Alone }, "caf\u{e9}").expect("interned");
-        let b = builder.intern(TokenKind::Punct { char: '+', spacing: Spacing::Joint }, "").expect("interned");
+        let a = crate::ok(builder.intern(TokenKind::Ident { raw: Raw::No, spacing: Spacing::Alone }, "caf\u{e9}"));
+        let b = crate::ok(builder.intern(TokenKind::Punct { char: '+', spacing: Spacing::Joint }, ""));
         assert_eq!(builder.intern(TokenKind::Ident { raw: Raw::No, spacing: Spacing::Alone }, "caf\u{e9}"), Ok(a));
         let built = builder.finish();
         let mut rows = guard(CapVec::<u8>::new(), alloc);
         with alloc = alloc {
             built.rows(&[a, b, a], &mut rows.0);
         }
-        let atoms = Atoms::of(&built.atoms, &built.text).expect("the table is one");
+        let atoms = crate::ok(Atoms::of(&built.atoms, &built.text));
         assert_eq!(atoms.len(), 2);
         assert_eq!(atoms.atom(built.ids[0]), Some((TokenKind::Ident { raw: Raw::No, spacing: Spacing::Alone }, "caf\u{e9}")));
         assert_eq!(atoms.atom(2), None);
@@ -754,7 +754,7 @@ mod tests {
             longer.0.push(b'x');
         }
         assert_eq!(Atoms::of(&built.atoms, &longer.0).err(), Some(AtomsError::TextLeft { end: 5, len: 6 }));
-        let ident = usize::try_from(built.ids[0]).expect("an id fits") * super::ATOM;
+        let ident = crate::ok(usize::try_from(built.ids[0])) * super::ATOM;
         let mut word = copy(&built.atoms);
         word.0[ident] = 7;
         assert!(matches!(Atoms::of(&word.0, &built.text).err(), Some(AtomsError::Word { .. })));

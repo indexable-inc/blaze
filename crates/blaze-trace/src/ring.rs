@@ -787,15 +787,16 @@ mod tests {
     #[test]
     fn last_partial_block_drains_without_wrapping() {
         use super::Cells;
-        let emitter = Emitter::<_, 4>::new_in(1, 64, blaze_own::testing::heap().shared()).unwrap();
+        use crate::tests::ok;
+        let emitter = ok(Emitter::<_, 4>::new_in(1, 64, blaze_own::testing::heap().shared()));
         let lane = Lane(0);
         let from = u64::MAX - 1;
         emitter.cells().store(emitter.ring(lane).head(), from, Ordering::Release);
-        let mut producer = emitter.claim().unwrap();
+        let mut producer = ok(emitter.claim());
         let words = [1, 2, 3];
         assert_eq!(producer.push(&words), from);
         let mut got = None;
-        let next = emitter.drain(lane, from, |entry| got = Some(entry)).unwrap();
+        let next = ok(emitter.drain(lane, from, |entry| got = Some(entry)));
         assert_eq!(got, Some(Got::Entry { n: from, words }));
         assert_eq!(next, u64::MAX);
     }

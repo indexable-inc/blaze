@@ -162,6 +162,7 @@
     "Zero open P0/P1 issues remain after Wave-2 hardening and cross-crate seam audit (#3912, #3936).",
     "H312 safe-by-default audit hardened 12 crypto modules and wired fallible AEAD sealing into channel.rs with zero Stage-0 traps (static review only).",
     "H373 consolidated the wipe loop while preserving all seven typed entry points.",
-    "H441 found no public Vec APIs, numeric casts or remaining macro_rules definitions. Aes128Gcm, Aes256Gcm and ChaCha20Poly1305 retain panicking seal_in_place length checks because blaze-tls record.rs and quic_keys.rs consume infallible tags. These three methods block the edition change."
+    "H441 found no public Vec APIs, numeric casts or remaining macro_rules definitions. Aes128Gcm, Aes256Gcm and ChaCha20Poly1305 retain panicking seal_in_place length checks because blaze-tls record.rs and quic_keys.rs consume infallible tags. These three methods block the edition change.",
+    "H523 LLM-first whole-port: glob imports 16->0, unwrap/expect 117->0, finite-enum wildcards ->0 (preserving seal_in_place public API for blaze-std/blaze-tls). Static review only; no builds or tests run."
   ]
 }

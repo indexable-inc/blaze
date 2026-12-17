@@ -2957,7 +2957,13 @@ const _: () = assert!(mem::size_of::<Marker>() <= 2 * mem::size_of::<usize>() + 
 mod tests {
     use std::panic;
 
-    use super::*;
+    use super::{
+        Abandoned, CHUNK, Describe, FRAME_RESERVE, Frame, HEADER, LOWEST, Layout, Ordering,
+        SPAN_POOL, SPAN_POOL_NONEMPTY, SPAN_POOL_SHARDS, SPAN_WARM, STACK, ShelfSize, Tag,
+        UNSEALED, check_outer_address, cool_span_pool, header, in_task, pooled_span_bytes,
+        ptr, put_current, tag, take_current, task, trim_span_pool,
+    };
+    use crate::{ok, some};
 
     #[test]
     #[should_panic(expected = "a marker of another frame")]
@@ -2979,7 +2985,7 @@ mod tests {
         let got = panic::catch_unwind(|| task(Tag::Other, |_| ()));
         STACK.with(|stack| stack.current.set(before));
         let payload = got.expect_err("a task inside a frame that is not live panics");
-        payload.downcast_ref::<String>().cloned().expect("the panic's text is formatted")
+        some(payload.downcast_ref::<String>().cloned())
     }
 
     #[test]
@@ -3012,7 +3018,7 @@ mod tests {
             let addr = at.addr();
             let payload = panic::catch_unwind(|| check_outer_address(ptr::without_provenance(addr), 7))
                 .expect_err("invalid frame address");
-            payload.downcast_ref::<String>().cloned().expect("formatted diagnostic")
+            some(payload.downcast_ref::<String>().cloned())
         };
         for at in [0x8usize, 0x40, LOWEST - 1] {
             let text = rejected(ptr::without_provenance(at));
@@ -3026,15 +3032,14 @@ mod tests {
     #[test]
     fn a_dropped_frame_seal_carried_across_a_switch_fails_at_the_switch() {
         task(Tag::Other, |frame| {
-            let taken = take_current().expect("a task's frame is taken");
+            let taken = some(take_current());
             // Simulate the seal written by Drop while keeping the frame alive.
             let seal = frame.seal.replace(UNSEALED);
             // SAFETY: this task just took its own live frame and resumes here only once.
             let got = panic::catch_unwind(|| unsafe { put_current(taken) });
             frame.seal.set(seal);
             let payload = got.expect_err("a dropped frame seal must be rejected");
-            let text =
-                payload.downcast_ref::<String>().cloned().expect("the panic's text is formatted");
+            let text = some(payload.downcast_ref::<String>().cloned());
             assert!(
                 text.contains(&format!("a job switched in carrying the frame at {frame:p}")),
                 "{text}"
@@ -3048,7 +3053,7 @@ mod tests {
     fn a_live_frame_carried_across_a_switch_is_current_again() {
         task(Tag::Other, |frame| {
             let at: *const Frame = frame;
-            let taken = take_current().expect("a task's frame is taken");
+            let taken = some(take_current());
             assert!(!in_task());
             // SAFETY: this task just took its own live frame and resumes here only once.
             unsafe { put_current(taken) };
@@ -3067,17 +3072,17 @@ mod tests {
 
     #[test]
     fn an_exhaustion_is_taken_once_and_reset_clears_it() {
-        let mut frame = Frame::with_reserve(64, Tag::Other).expect("a small frame");
-        let fitting = Layout::from_size_align(32, 1).expect("a layout");
-        let too_large = Layout::from_size_align(40, 1).expect("a layout");
+        let mut frame = ok(Frame::with_reserve(64, Tag::Other));
+        let fitting = ok(Layout::from_size_align(32, 1));
+        let too_large = ok(Layout::from_size_align(40, 1));
         assert!(frame.try_alloc_layout(fitting).is_ok());
         assert_eq!(frame.take_refusal(), None, "a fitting allocation leaves no exhaustion");
 
         let used = frame.used();
         assert!(frame.try_alloc_layout(too_large).is_err(), "the frame refuses past its reserve");
         assert_eq!(frame.used(), used, "a refused allocation does not advance the frame");
-        let seen = Describe::refusal(&frame).expect("the account is there to read");
-        let full = frame.take_refusal().expect("the refused allocation records its use");
+        let seen = some(Describe::refusal(&frame));
+        let full = some(frame.take_refusal());
         assert_eq!(seen, full, "reading the account does not take it");
         assert_eq!((full.used, full.wanted, full.bound), (used, 40, 64), "its use, what it wanted, its bound");
         assert_eq!((full.who.name, full.who.parent), (Tag::Other.name(), None), "a root named by its tag");
@@ -3097,7 +3102,7 @@ mod tests {
             .map(|tid| {
                 std::thread::spawn(move || {
                     for round in 0..4u8 {
-                        let frame = Frame::with_reserve(16 << 20, Tag::Other).expect("non-task frame");
+                        let frame = ok(Frame::with_reserve(16 << 20, Tag::Other));
                         let slice = frame.alloc_slice_fill_with(3 << 20, |i| {
                             u8::try_from((i.wrapping_add(tid).wrapping_add(usize::from(round))) & 0xff).unwrap_or(0)
                         });
@@ -3107,7 +3112,7 @@ mod tests {
             })
             .collect();
         for h in handles {
-            h.join().expect("worker joined");
+            ok(h.join());
         }
         let pooled = pooled_span_bytes();
         assert!(pooled > 0, "concurrent non-task frames populate sharded span pool");
@@ -3139,20 +3144,20 @@ mod tests {
 
     #[test]
     fn span_change_reconciles_after_reentry_and_unwind() {
-        let mut frame = Frame::new(Tag::Other).expect("a frame");
+        let mut frame = ok(Frame::new(Tag::Other));
         let _ = frame.alloc_uninit_slice::<u8>(3 << 20);
         frame.reset();
         let span = frame.current.get();
         let unwound = panic::catch_unwind(panic::AssertUnwindSafe(|| {
             frame.change_span(span, |region| {
-                region.discard_after(HEADER).expect("discard unused span tail");
+                ok(region.discard_after(HEADER));
                 frame.alloc(1u8);
                 panic!("meter unwound after reentering the frame");
             });
         }));
         assert!(unwound.is_err());
         assert_ne!(frame.current.get(), span);
-        let remaining = header(span).span.as_deref().expect("restored span").committed();
+        let remaining = some(header(span).span.as_deref()).committed();
         assert_eq!(frame.committed(), remaining + CHUNK);
         assert_eq!(frame.end.get(), frame.bound_end());
         frame.reset();
@@ -3211,7 +3216,7 @@ mod tests {
     fn a_frame_shared_bump_and_local_give_working_arenas() {
         use blaze_own::{DropWith, LinearGuard, cap};
 
-        let frame = Frame::new(Tag::Other).expect("a frame");
+        let frame = ok(Frame::new(Tag::Other));
         let arena = frame.arena();
         with alloc = arena.alloc() {
             let mut v = LinearGuard::new(cap::Vec::<u64>::new(), |v| v.drop_with(arena));
@@ -3223,11 +3228,11 @@ mod tests {
         };
         let text = arena.put_str("in the frame");
         assert_eq!(&*text, "in the frame");
-        let who = Describe::who(&arena.alloc()).expect("a frame's handle says who it is");
+        let who = some(Describe::who(&arena.alloc()));
         assert_eq!(who.name, Frame::who(&frame).name);
         assert_eq!(who.at, Frame::who(&frame).at, "where it was made");
 
-        let shared = crate::SharedBump::new(1 << 20, Tag::Other).expect("a shared bump");
+        let shared = ok(crate::SharedBump::new(1 << 20, Tag::Other));
         let shared_arena = shared.arena();
         with alloc = shared_arena.alloc() {
             let mut s = LinearGuard::new(cap::String::new(), |s| s.drop_with(shared_arena));
@@ -3244,7 +3249,7 @@ mod tests {
 
     #[test]
     fn make_room_splices_reused_span_ahead_and_preserves_tail_and_rollback() {
-        let mut frame = Frame::with_reserve(256 << 20, Tag::Other).expect("a frame");
+        let mut frame = ok(Frame::with_reserve(256 << 20, Tag::Other));
         // Cycle 1: 3 chunks followed by 1 span (4 blocks total).
         for _ in 0..3 {
             let s = frame.alloc_slice_fill_with(1 << 20, |_| 0x11u8);
@@ -3288,7 +3293,7 @@ mod tests {
     #[test]
     fn abandoned_telemetry_flows_to_tag_counters_and_flags_high_waste() {
         let before = tag::snapshot().get(Tag::Fuzz);
-        let mut frame = Frame::with_reserve(64 << 20, Tag::Fuzz).expect("a frame");
+        let mut frame = ok(Frame::with_reserve(64 << 20, Tag::Fuzz));
         use blaze_own::{DropWith, LinearGuard, cap};
 
         let arena = frame.arena();

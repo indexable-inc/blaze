@@ -635,7 +635,10 @@ pub fn split_trailing_source_tag(body: &str) -> (&str, Option<&str>) {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        ClassifiedLine, DiagSeverity, MdInline, classify_line, looks_like_diagnostic_output,
+        looks_like_file_path, looks_like_inline_location, parse_inline_markdown_in, split_trailing_source_tag,
+    };
 
     fn assert_spans(input: &str, expected: &[(&str, &str, &str)]) {
         with alloc = blaze_own::testing::heap().alloc() {

@@ -20,6 +20,7 @@
 //! Expected from `lanecheck.sh blaze-build-script test facts`:
 //! `test blaze-build-script: exit 0; 15 passed, 0 failed`.
 
+use crate::tests::Required;
 use blaze_own::Alloc;
 
 use crate::guarded::GuardedString;
@@ -49,8 +50,8 @@ fn message(module: &str) -> GuardedString<'static> {
 }
 
 fn ask<'s>(program: &'s str, args: &'s [&'s str]) -> FactAnswer<'static> {
-    let fact = question(program, args).expect("a derived fact");
-    answer(&fact, &PINS, Alloc::global()).expect("answered")
+    let fact = question(program, args).required("a derived fact");
+    answer(&fact, &PINS, Alloc::global()).required("answered")
 }
 
 /// libusb1-sys 0.7.0's build.rs, in order: `pkg-config --libs --cflags libusb-1.0` (with
@@ -102,13 +103,13 @@ fn facts_pkg_config_version() {
 #[test]
 fn facts_pkg_config_unknown_flag_is_refused_by_name() {
     let args: &[&str] = &["--frobnicate", "libusb-1.0"];
-    let fact = question("pkg-config", args).expect("pkg-config is always a fact question");
+    let fact = question("pkg-config", args).required("pkg-config is always a fact question");
     let refused = answer(&fact, &PINS, Alloc::global()).expect_err("refused");
     assert_eq!(refused, FactRefused::PkgConfigArgs { arg: GuardedString::from_str_in("--frobnicate", Alloc::global()) });
 }
 
 fn refuse(args: &[&str]) -> FactRefused<'static> {
-    let fact = question("pkg-config", args).expect("pkg-config is always a fact question");
+    let fact = question("pkg-config", args).required("pkg-config is always a fact question");
     answer(&fact, &PINS, Alloc::global()).expect_err("refused")
 }
 
@@ -301,7 +302,7 @@ fn facts_pkg_config_newlines_refused_by_name() {
 fn facts_preserve_host_abi_and_reject_ambiguous_targets() {
     let pins = Pins { clang_version_text: "Target: x86_64-unknown-linux-gnux32\n", ..PINS };
     let fact = Fact::RustcVersion { verbose: true };
-    let got = answer(&fact, &pins, Alloc::global()).expect("host with an ABI suffix");
+    let got = answer(&fact, &pins, Alloc::global()).required("host with an ABI suffix");
     assert!(got.stdout.as_str().contains("host: x86_64-unknown-linux-gnux32\n"));
     let ambiguous = Pins { clang_version_text: "Target: aarch64-apple-darwin\nTarget: x86_64-unknown-linux-gnu\n", ..PINS };
     assert_eq!(answer(&fact, &ambiguous, Alloc::global()), Err(FactRefused::RustcNoHost));
@@ -318,7 +319,7 @@ fn fact_shim_requires_searchable_probe_rows() {
     let alloc = Alloc::global();
     let mut empty = GuardedVec::new_in(alloc);
     encode_probes("", &Table::EMPTY, &mut empty);
-    let (host, rows) = (with alloc = alloc { decode_probes(empty.as_slice()) }).expect("no-probe run");
+    let (host, rows) = (with alloc = alloc { decode_probes(empty.as_slice()) }).required("no-probe run");
     assert!(host.is_empty() && rows.is_empty());
     let first = Row { key: blaze_ids::ContentId([1; 32]), accepted: true };
     for second in [
@@ -339,7 +340,7 @@ fn fact_shim_over_limit_request_leaves_the_existing_frame_unchanged() {
     out.push(42u8);
     // The payload alone fills the cap, before length words and the header.
     let data = [b'x'; MAX_RPC_REQ_BYTES / MAX_RPC_ARGS];
-    let arg = core::str::from_utf8(&data).expect("ASCII");
+    let arg = core::str::from_utf8(&data).required("ASCII");
     let args = [arg; MAX_RPC_ARGS];
     let result = encode_probe_rpc_request(&[0; RPC_TOKEN_LEN], false, &args, &[], b"", &mut out);
     assert_eq!(result, Err(ShimError::RpcRequest));
@@ -363,11 +364,11 @@ fn facts_sw_vers_answers_the_pins() {
     };
     for opt in ["-productVersion", "-buildVersion", "-productName"] {
         let args = [opt];
-        let fact = question("sw_vers", &args).expect("a derived fact");
+        let fact = question("sw_vers", &args).required("a derived fact");
         assert_eq!(answer(&fact, &linux_pins, Alloc::global()), Err(FactRefused::NoAppleUserland));
     }
-    let cc = question("cc", &["--version"]).expect("a derived fact");
-    assert_eq!(answer(&cc, &linux_pins, Alloc::global()).expect("answered").stdout.as_str(), linux_pins.clang_version_text);
+    let cc = question("cc", &["--version"]).required("a derived fact");
+    assert_eq!(answer(&cc, &linux_pins, Alloc::global()).required("answered").stdout.as_str(), linux_pins.clang_version_text);
 }
 
 /// `clang --version` is the pin's text exactly; `cc -dumpversion` is the pinned LLVM's version;
@@ -446,7 +447,7 @@ fn facts_rustc_print_target_features_cpufeatures() {
     assert!(has_feature(host_only.stdout.as_str(), "neon"));
 
     // Controls: unknown target refused loudly; unknown --print not claimed as a derived fact.
-    let bad_target = question("rustc", &["--print", "target-features", "--target", "mysteryarch-unknown-none"]).expect("recognized form");
+    let bad_target = question("rustc", &["--print", "target-features", "--target", "mysteryarch-unknown-none"]).required("recognized form");
     assert!(matches!(answer(&bad_target, &PINS, Alloc::global()), Err(FactRefused::RustcTargetFeatures { .. })));
     assert_eq!(question("rustc", &["--print", "unknown-kind"]), None);
 }

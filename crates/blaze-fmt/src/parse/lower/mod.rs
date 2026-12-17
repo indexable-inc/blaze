@@ -32,14 +32,32 @@ use crate::span::{AttrId, BytePos, Ident, Span, Symbol, kw, sym};
 /// Reject these at the tree sink. Typed iterators such as `args()` and `stmts()`
 /// skip children that have no counterpart in the formatter's AST.
 pub(super) fn unsupported_syntax(kind: SyntaxKind) -> bool {
-    use SyntaxKind::*;
+    // Legacy ergonomic sugars (QUESTION_COLON and F_STRING) are unsupported
+    // in LLM-first blaze-2026.11. Neither has a formatting rule.
     matches!(
         kind,
-        SPEC_CLAUSE | USING_CLAUSE | EFFECT_ROW | IMPL_DELEGATE | MACHINE_DEF
-            | REGION_STMT | DEFER_EXPR | ERRDEFER_EXPR | DO_EXPR | WITH_EXPR
-            | IN_REGION_TYPE | REFINED_TYPE | UNION_TYPE | RECORD_TYPE | REGEX_PAT
-            | COMPTIME_KW | INLINE_KW | SPEC_KW | PROOF_KW | GHOST_KW
-            | QUESTION_COLON | REGEX_STRING | F_STRING
+        SyntaxKind::SPEC_CLAUSE
+            | SyntaxKind::USING_CLAUSE
+            | SyntaxKind::IMPL_DELEGATE
+            | SyntaxKind::MACHINE_DEF
+            | SyntaxKind::REGION_STMT
+            | SyntaxKind::DEFER_EXPR
+            | SyntaxKind::ERRDEFER_EXPR
+            | SyntaxKind::DO_EXPR
+            | SyntaxKind::WITH_EXPR
+            | SyntaxKind::IN_REGION_TYPE
+            | SyntaxKind::REFINED_TYPE
+            | SyntaxKind::UNION_TYPE
+            | SyntaxKind::RECORD_TYPE
+            | SyntaxKind::REGEX_PAT
+            | SyntaxKind::COMPTIME_KW
+            | SyntaxKind::INLINE_KW
+            | SyntaxKind::SPEC_KW
+            | SyntaxKind::PROOF_KW
+            | SyntaxKind::GHOST_KW
+            | SyntaxKind::QUESTION_COLON
+            | SyntaxKind::REGEX_STRING
+            | SyntaxKind::F_STRING
     )
 }
 
@@ -584,7 +602,7 @@ impl<'a> Lower<'a> {
         let args = if let Some(list) = seg.generic_arg_list() {
             Some(Box::new(self.angle_args(list)))
         } else if let Some(list) = seg.parenthesized_arg_list() {
-            Some(Box::new(self.paren_args(ident, list, seg.ret_type())))
+            Some(Box::new(self.paren_args(ident, list, seg.ret_type(), seg.effect_row())))
         } else if let Some(rts) = seg.return_type_syntax() {
             let span = self.nsp(rts.syntax());
             Some(Box::new(ast::GenericArgs::ParenthesizedElided(span)))
@@ -653,7 +671,8 @@ impl<'a> Lower<'a> {
         } else if let Some(list) = a.syntax().children().find_map(ra::ParenthesizedArgList::cast) {
             // The path grammar emits a PARENTHESIZED_ARG_LIST for `Item(T): Bound`,
             // not the PARAM_LIST sought by AssocTypeArg::param_list.
-            Some(self.paren_args(ident, list, a.ret_type()))
+            let effects = a.syntax().children().find_map(ra::EffectRow::cast);
+            Some(self.paren_args(ident, list, a.ret_type(), effects))
         } else {
             a.return_type_syntax()
                 .map(|rts| ast::GenericArgs::ParenthesizedElided(self.nsp(rts.syntax())))
@@ -699,6 +718,7 @@ impl<'a> Lower<'a> {
         ident: Ident,
         list: ra::ParenthesizedArgList<'_>,
         ret: Option<ra::RetType<'_>>,
+        effects: Option<ra::EffectRow<'_>>,
     ) -> ast::GenericArgs {
         let inputs_span = match (list.l_paren_token(), list.r_paren_token()) {
             (Some(l), Some(r)) => self.tsp(l).to(self.tsp(r)),
@@ -718,15 +738,14 @@ impl<'a> Lower<'a> {
             })
             .collect();
         let output = self.ret_ty(ret, inputs_span);
-        let hi = match &output {
-            ast::FnRetTy::Ty(ty) => ty.span,
-            ast::FnRetTy::Default(_) => inputs_span,
-        };
+        let effects = effects.map(|row| self.effect_row(row));
+        let hi = effects.as_ref().map_or(output.span(), |row| row.span);
         ast::GenericArgs::Parenthesized(ast::ParenthesizedArgs {
             span: ident.span.to(hi),
             inputs,
             inputs_span,
             output,
+            effects,
         })
     }
 
@@ -989,6 +1008,7 @@ impl<'a> Lower<'a> {
                 "a function without parameters rust-analyzer could parse",
             );
             return ast::FnDecl {
+                effects: None,
                 inputs: ThinVec::new(),
                 output: ast::FnRetTy::Default(owner),
             };
@@ -1007,7 +1027,7 @@ impl<'a> Lower<'a> {
         }
         let params_span = self.nsp(params.syntax());
         let output = self.ret_ty(ret, params_span);
-        ast::FnDecl { inputs, output }
+        ast::FnDecl { inputs, output, effects: None }
     }
 
     /// rustc's `parse_param_general`: the span starts before the parameter's attributes.
@@ -1221,6 +1241,9 @@ impl<'a> Lower<'a> {
 
     pub(crate) fn mac_call(&self, mc: ra::MacroCall<'_>) -> Box<ast::MacCall> {
         let span = self.nsp(mc.syntax());
+        if mc.syntax().child_token(SyntaxKind::SLASH).is_some() {
+            self.unsupported(span, "invalid effect row after the return type");
+        }
         let path = match mc.path() {
             Some(path) => self.plain_path(path),
             None => self.err_path(span),

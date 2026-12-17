@@ -1,13 +1,15 @@
 // Shared by the test modules of kqueue and IOCP. Each imports its driver as NativeDriver.
 
 fn name(it: &str) -> FileName {
-    FileName::new(it).unwrap()
+    crate::some(FileName::new(it))
 }
 
 fn run(driver: &mut impl Driver, mut effects: Vec<Effect>) -> BTreeMap<u64, Done> {
     let mut seen = BTreeMap::new();
-    run_until_idle(driver, &mut effects, |done, _| _ = seen.insert(done.tag.0, done.done))
-        .expect("the effects end");
+    crate::ok(run_until_idle(driver, &mut effects, |done, _| {
+        _ = seen.insert(done.tag.0, done.done);
+    }));
+
     assert_eq!(driver.in_flight(), 0);
     seen
 }
@@ -24,13 +26,13 @@ fn a_unix_socket_round_trip() {
     let root = dir("unix");
     round_trip(&root, Address::Unix(name("s")));
     assert!(!root.join("s").exists());
-    std::fs::remove_dir_all(root).unwrap();
+    crate::ok(std::fs::remove_dir_all(root));
 }
 
 #[test]
 fn what_names_nothing_fails() {
     let root = dir("nothing");
-    let mut driver = NativeDriver::new(&root, 1).unwrap();
+    let mut driver = crate::ok(NativeDriver::new(&root, 1));
     let seen = run(
         &mut driver,
         vec![
@@ -53,29 +55,29 @@ fn what_names_nothing_fails() {
         "{seen:?}"
     );
     drop(driver);
-    std::fs::remove_dir_all(root).unwrap();
+    crate::ok(std::fs::remove_dir_all(root));
 }
 
 #[test]
 fn timers_fire_in_their_order() {
     let root = dir("timers");
-    let mut driver = NativeDriver::new(root.path(), 1).unwrap();
+    let mut driver = crate::ok(NativeDriver::new(root.path(), 1));
     let mut effects: Vec<Effect> = (0..3)
         .map(|n| Effect::Timer { after: Duration::from_millis(10 * (3 - n)), tag: Tag(n) })
         .collect();
     effects.push(Effect::Timer { after: Duration::ZERO, tag: Tag(3) });
     let mut fired = Vec::new();
-    run_until_idle(&mut driver, &mut effects, |done, _| {
+    crate::ok(run_until_idle(&mut driver, &mut effects, |done, _| {
         assert_eq!(done.done, Done::Fired);
         fired.push(done.tag.0);
-    }).expect("the effects end");
+    }));
     assert_eq!(fired, [3, 2, 1, 0]);
 }
 
 #[test]
 fn a_wait_ends_at_its_time() {
     let root = dir("wait");
-    let mut driver = NativeDriver::new(root.path(), 1).unwrap();
+    let mut driver = crate::ok(NativeDriver::new(root.path(), 1));
     driver.submit(&mut vec![Effect::Timer { after: Duration::from_secs(60), tag: Tag(1) }]);
     let began = Instant::now();
     let mut out = Vec::new();
@@ -92,7 +94,7 @@ fn a_wait_ends_at_its_time() {
 #[test]
 fn a_mapping_is_the_file() {
     let root = dir("map");
-    let mut driver = NativeDriver::new(&root, 2).unwrap();
+    let mut driver = crate::ok(NativeDriver::new(&root, 2));
     let file = name("store/pack");
     let seen = run(
         &mut driver,
@@ -113,13 +115,13 @@ fn a_mapping_is_the_file() {
     assert!(matches!(seen[&3], Done::Failed(_)));
     drop(seen);
     drop(driver);
-    std::fs::remove_dir_all(root).unwrap();
+    crate::ok(std::fs::remove_dir_all(root));
 }
 
 fn exchange(driver: &mut impl Driver, mut effects: Vec<Effect>, kept: &[u8]) {
     let (mut server, mut client) = (None, None);
     let mut ends = Vec::new();
-    run_until_idle(driver, &mut effects, |done, effects| match (done.tag.0, done.done) {
+    crate::ok(run_until_idle(driver, &mut effects, |done, effects| match (done.tag.0, done.done) {
         (1, Done::Accepted { conn }) => {
             server = Some(conn);
             effects.push(Effect::Recv { conn, most: 64, into: Vec::new(), tag: Tag(3) });
@@ -130,7 +132,7 @@ fn exchange(driver: &mut impl Driver, mut effects: Vec<Effect>, kept: &[u8]) {
         }
         (3, Done::Read(bytes)) => {
             assert_eq!(bytes, b"ping");
-            let (server, client) = (server.unwrap(), client.unwrap());
+            let (server, client) = (crate::some(server), crate::some(client));
             effects.push(Effect::Send { conn: server, bytes: b"pong".to_vec(), tag: Tag(5) });
             effects.push(Effect::Recv {
                 conn: client,
@@ -141,9 +143,9 @@ fn exchange(driver: &mut impl Driver, mut effects: Vec<Effect>, kept: &[u8]) {
         }
         (6, Done::Read(bytes)) => {
             assert_eq!(bytes, b"pong");
-            effects.push(Effect::Hangup { conn: client.unwrap(), tag: Tag(7) });
+            effects.push(Effect::Hangup { conn: crate::some(client), tag: Tag(7) });
             effects.push(Effect::Recv {
-                conn: server.unwrap(),
+                conn: crate::some(server),
                 most: 64,
                 into: kept.to_vec(),
                 tag: Tag(8),
@@ -151,13 +153,13 @@ fn exchange(driver: &mut impl Driver, mut effects: Vec<Effect>, kept: &[u8]) {
         }
         (8, Done::Read(bytes)) => {
             assert_eq!(bytes, kept, "nothing appended once the peer hung up");
-            effects.push(Effect::Hangup { conn: server.unwrap(), tag: Tag(9) });
+            effects.push(Effect::Hangup { conn: crate::some(server), tag: Tag(9) });
             effects.push(Effect::Unlisten { tag: Tag(1) });
         }
         (tag @ (4 | 5), Done::Sent(bytes)) if bytes.is_empty() => ends.push(tag),
         (tag @ (7 | 9), Done::HungUp) | (tag @ 1, Done::Unlistened) => ends.push(tag),
         (tag, other) => panic!("{tag}: {other:?}"),
-    }).expect("the effects end");
+    }));
     ends.sort();
     assert_eq!(ends, [1, 4, 5, 7, 9]);
     assert_ne!(server, client);
@@ -168,7 +170,7 @@ fn file_script(driver: &mut impl Driver, file: &FileName) -> Vec<String> {
     let mut effects =
         vec![Effect::Write { file: file.clone(), bytes: b"one".to_vec(), tag: Tag(1) }];
     let mut seen = Vec::new();
-    run_until_idle(driver, &mut effects, |done, effects| {
+    crate::ok(run_until_idle(driver, &mut effects, |done, effects| {
         seen.push(match done.done {
             Done::Stat(Some(meta)) => format!("stat {} {}", meta.len, meta.dir),
             Done::Listed(entries) => {
@@ -218,6 +220,6 @@ fn file_script(driver: &mut impl Driver, file: &FileName) -> Vec<String> {
             _ => return,
         };
         effects.push(next);
-    }).expect("the effects end");
+    }));
     seen
 }

@@ -1116,7 +1116,18 @@ pub use self::fault::{
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{By, InterruptCore, InterruptGlobal, SignalDecision, SignalEvent, SignalMode};
+    #[cfg(unix)]
+    use super::{
+        COMMAND_MODE, CommandInterrupt, CommandInterruptOpts, EMERGENCY_TTY_RESTORE, FOREGROUND_MODE,
+        ForegroundGuard, INTERRUPT, Readers, Requests, native, pin_active_wake_fd,
+    };
+    #[cfg(unix)]
+    use core::sync::atomic::{AtomicU64, Ordering};
+    #[cfg(unix)]
+    use std::os::fd::{AsFd, AsRawFd};
+    #[cfg(unix)]
+    use crate::{ok, some};
     #[cfg(unix)]
     use crate::raw::retry_intr;
     #[cfg(unix)]
@@ -1135,9 +1146,9 @@ mod tests {
         use blaze_sys::{Errno, Fd, posix::io};
 
         let state = InterruptGlobal::new();
-        let (read, write) = crate::raw::pipe().expect("self-pipe");
+        let (read, write) = ok(crate::raw::pipe());
         let reader = Fd::new(read.as_raw_fd());
-        retry_intr(|| io::set_nonblocking(reader, true)).expect("nonblocking reader");
+        ok(retry_intr(|| io::set_nonblocking(reader, true)));
         state.wake_write_fd.store(write.as_raw_fd(), Ordering::SeqCst);
         state.ring_wake();
         assert_eq!(retry_intr(|| io::read(reader, &mut [0])), Ok(1));
@@ -1153,27 +1164,27 @@ mod tests {
         use blaze_sys::posix::io::{self, PollEvents, PollFd};
         use blaze_sys::Fd;
 
-        let command = CommandInterrupt::install().expect("install for pin");
+        let command = ok(CommandInterrupt::install());
         let token = command.token();
-        let pin = token.pin_wake_fd().expect("pin active pipe");
+        let pin = some(token.pin_wake_fd());
         assert_eq!(pin.as_raw_fd(), command.wake_fd());
-        assert_eq!(pin.as_fd().as_raw_fd(), command.wake_borrowed_fd().unwrap().as_raw_fd());
+        assert_eq!(pin.as_fd().as_raw_fd(), some(command.wake_borrowed_fd()).as_raw_fd());
         assert_eq!(INTERRUPT.wake_readers.0.load(Ordering::SeqCst), 1);
         // The pin stays live until poll returns. Waiting for it before
         // closing the writer would force poll to run out its deadline.
         let poller = std::thread::spawn(move || {
             let reader = Fd::new(pin.fd());
             let mut fds = [PollFd::new(reader, PollEvents::IN)];
-            assert_eq!(crate::raw::poll(&mut fds, 2000).expect("poll wake pipe"), 1);
+            assert_eq!(ok(crate::raw::poll(&mut fds, 2000)), 1);
             assert!(fds[0].found().contains(PollEvents::HUP));
             assert_eq!(retry_intr(|| io::read(reader, &mut [0])), Ok(0));
             drop(pin);
         });
         drop(command);
-        poller.join().expect("wake reader observed EOF");
+        ok(poller.join());
         assert_eq!(INTERRUPT.wake_readers.0.load(Ordering::SeqCst), 0);
         assert!(pin_active_wake_fd().is_none());
-        let next = CommandInterrupt::install().expect("reinstall for pin");
+        let next = ok(CommandInterrupt::install());
         assert!(next.token().wake_generation > token.wake_generation);
         assert!(token.pin_wake_fd().is_none());
         assert_eq!(pin_active_wake_fd().map(|guard| guard.fd()), Some(next.wake_fd()));
@@ -1194,8 +1205,8 @@ mod tests {
     fn signal_restores_errno_after_failed_wake() {
         use blaze_sys::{Errno, Fd, posix::{io, signal as sig}};
 
-        let _command = CommandInterrupt::install().expect("install for errno");
-        let mut foreground = ForegroundGuard::enter().expect("catch SIGWINCH");
+        let _command = ok(CommandInterrupt::install());
+        let mut foreground = ok(ForegroundGuard::enter());
         let writer = Fd::new(INTERRUPT.wake_write_fd.load(Ordering::SeqCst));
         // Fill even the last partial page so the handler's one-byte write
         // must fail with EAGAIN and clobber errno without the guard.
@@ -1231,10 +1242,10 @@ mod tests {
     fn draining_one_request_preserves_a_pending_foreground_wake() {
         use blaze_sys::{Fd, posix::io};
         let state = InterruptGlobal::new();
-        let (read, write) = crate::raw::pipe().unwrap();
+        let (read, write) = ok(crate::raw::pipe());
         let reader = Fd::new(read.as_raw_fd());
-        retry_intr(|| io::set_nonblocking(reader, true)).unwrap();
-        retry_intr(|| io::set_nonblocking(Fd::new(write.as_raw_fd()), true)).unwrap();
+        ok(retry_intr(|| io::set_nonblocking(reader, true)));
+        ok(retry_intr(|| io::set_nonblocking(Fd::new(write.as_raw_fd()), true)));
         state.wake_read_fd.store(read.as_raw_fd(), Ordering::SeqCst);
         state.wake_write_fd.store(write.as_raw_fd(), Ordering::SeqCst);
         assert!(!state.request_foreground(InterruptGlobal::TERMINATE));
@@ -1336,8 +1347,7 @@ mod tests {
         //    and sends SIGTERM to registered own_group child PGID.
         // -----------------------------------------------------------------
         {
-            let guard = CommandInterrupt::install_with(CommandInterruptOpts { tty_restore: Some(false) })
-                .expect("install CommandInterrupt");
+            let guard = ok(CommandInterrupt::install_with(CommandInterruptOpts { tty_restore: Some(false) }));
             assert_eq!(
                 CommandInterrupt::install().map(drop),
                 Err(SignalError::AlreadyHeld),
@@ -1345,7 +1355,7 @@ mod tests {
             );
             let token = guard.token();
             assert!(!token.is_cancelled());
-            let wake_fd = token.wake_fd().expect("self-pipe wake_fd");
+            let wake_fd = some(token.wake_fd());
 
             // Start a real child in its own process group (`own_group: true`, auto-registered!).
             let sh = Command {
@@ -1357,7 +1367,7 @@ mod tests {
                 sandbox: Sandbox::Off,
                 memory: None,
             };
-            let started = start_run(
+            let started = ok(start_run(
                 &sh,
                 &RunLink {
                     inherit: &[],
@@ -1367,8 +1377,7 @@ mod tests {
                     parent_death: ParentDeath::DropOnly,
                     confine: None,
                 },
-            )
-            .expect("spawn child");
+            ));
 
             let clock = Monotonic::new();
             // Warm up `wait::readable` (Ready path), `on_signal`, `Requests::ask_stop`,
@@ -1394,15 +1403,14 @@ mod tests {
             });
 
             let mut poll = [PollFd::new(Fd::new(wake_fd), PollEvents::IN)];
-            let waited = crate::wait::readable(
+            let waited = ok(crate::wait::readable(
                 "interrupt wake_fd test",
                 &mut poll,
                 Deadline::after(clock.now(), Duration::from_secs(2)).finite(),
                 &clock,
-            )
-            .expect("poll wake_fd");
+            ));
             let woke_ns = u64::try_from(clock.now().as_nanos()).unwrap_or(u64::MAX);
-            sender.join().expect("sender join");
+            ok(sender.join());
             let sent_at = sent_ns.load(Ordering::Acquire);
             let wake_latency = Duration::from_nanos(woke_ns.saturating_sub(sent_at));
 
@@ -1418,10 +1426,9 @@ mod tests {
             token.drain_wake();
 
             // Child PGID must have received SIGTERM from the 1st SIGINT handler and exited!
-            let child_exit = started
+            let child_exit = ok(started
                 .child
-                .wait_until(Deadline::after(clock.now(), Duration::from_secs(2)))
-                .expect("wait child");
+                .wait_until(Deadline::after(clock.now(), Duration::from_secs(2))));
             match child_exit {
                 Waited::Ended(Exit::Signaled(s)) => assert_eq!(s, sig::SIGTERM, "child must end via SIGTERM"),
                 Waited::Ended(exit) => panic!("expected child PGID terminated by SIGTERM, got {exit:?}"),
@@ -1432,10 +1439,9 @@ mod tests {
         // 1b. Warm 1st SIGINT wake latency measurement (after JIT stubs are compiled):
         //     must be strictly < 50 ms (typically < 1 ms)!
         {
-            let guard = CommandInterrupt::install_with(CommandInterruptOpts { tty_restore: Some(false) })
-                .expect("install warm CommandInterrupt");
+            let guard = ok(CommandInterrupt::install_with(CommandInterruptOpts { tty_restore: Some(false) }));
             let token = guard.token();
-            let wake_fd = token.wake_fd().expect("self-pipe wake_fd");
+            let wake_fd = some(token.wake_fd());
             let clock = Monotonic::new();
             let sent_ns = std::sync::Arc::new(core::sync::atomic::AtomicU64::new(0));
             let sent_ns_sender = std::sync::Arc::clone(&sent_ns);
@@ -1447,15 +1453,14 @@ mod tests {
                 let _ = sig::kill(self_pid, sig::SIGINT);
             });
             let mut poll = [PollFd::new(Fd::new(wake_fd), PollEvents::IN)];
-            let waited = crate::wait::readable(
+            let waited = ok(crate::wait::readable(
                 "interrupt warm wake_fd test",
                 &mut poll,
                 Deadline::after(clock.now(), Duration::from_secs(2)).finite(),
                 &clock,
-            )
-            .expect("poll warm wake_fd");
+            ));
             let woke_ns = u64::try_from(clock.now().as_nanos()).unwrap_or(u64::MAX);
-            sender.join().expect("warm sender join");
+            ok(sender.join());
             let wake_latency = Duration::from_nanos(woke_ns.saturating_sub(sent_ns.load(Ordering::Acquire)));
             assert!(matches!(waited, crate::wait::Waited::Ready(_)));
             assert!(poll[0].found().contains(PollEvents::IN));
@@ -1473,12 +1478,11 @@ mod tests {
         //    children while waking poll() on SIGTERM and restoring Command mode on drop.
         // -----------------------------------------------------------------
         {
-            let guard = CommandInterrupt::install_with(CommandInterruptOpts { tty_restore: Some(false) })
-                .expect("reinstall CommandInterrupt");
+            let guard = ok(CommandInterrupt::install_with(CommandInterruptOpts { tty_restore: Some(false) }));
             let token = guard.token();
-            let wake_fd = token.wake_fd().expect("wake_fd");
+            let wake_fd = some(token.wake_fd());
             {
-                let mut fg = ForegroundGuard::enter().expect("enter foreground mode");
+                let mut fg = ok(ForegroundGuard::enter());
                 assert_eq!(sig::raise_signal(sig::SIGINT), Ok(()));
                 assert_eq!(sig::raise_signal(sig::SIGQUIT), Ok(()));
                 assert!(!token.is_cancelled(), "SIGINT in foreground mode must not cancel parent");
@@ -1487,13 +1491,12 @@ mod tests {
                 assert_eq!(sig::raise_signal(sig::SIGTERM), Ok(()));
                 let clock = Monotonic::new();
                 let mut poll = [PollFd::new(Fd::new(wake_fd), PollEvents::IN)];
-                let waited = crate::wait::readable(
+                let waited = ok(crate::wait::readable(
                     "foreground SIGTERM wake_fd",
                     &mut poll,
                     Deadline::after(clock.now(), Duration::from_millis(100)).finite(),
                     &clock,
-                )
-                .expect("poll");
+                ));
                 assert!(matches!(waited, crate::wait::Waited::Ready(_)), "SIGTERM in foreground mode must ring wake_fd");
                 assert!(fg.take_terminate(Duration::ZERO), "foreground SIGTERM taken");
                 assert!(!fg.take_terminate(Duration::ZERO), "foreground SIGTERM cleared");
@@ -1509,8 +1512,8 @@ mod tests {
         //    EMERGENCY_TTY_RESTORE to stderr, and SIGKILLs tracked child PGIDs!
         // -----------------------------------------------------------------
         {
-            let (ready_r, ready_w) = crate::raw::pipe().expect("ready pipe");
-            let (err_r, err_w) = crate::raw::pipe().expect("stderr pipe");
+            let (ready_r, ready_w) = ok(crate::raw::pipe());
+            let (err_r, err_w) = ok(crate::raw::pipe());
 
             // Spawn a grandchild BEFORE fork that traps SIGTERM so ONLY SIGKILL kills it!
             let trapped_sh = Command {
@@ -1522,7 +1525,7 @@ mod tests {
                 sandbox: Sandbox::Off,
                 memory: None,
             };
-            let grandchild = start_run(
+            let grandchild = ok(start_run(
                 &trapped_sh,
                 &RunLink {
                     inherit: &[],
@@ -1532,15 +1535,14 @@ mod tests {
                     parent_death: ParentDeath::DropOnly,
                     confine: None,
                 },
-            )
-            .expect("spawn trapped grandchild")
+            ))
             .child;
-            let grandchild_pgid = i32::try_from(grandchild.pid()).unwrap();
+            let grandchild_pgid = ok(i32::try_from(grandchild.pid()));
 
             // Warm up every helper the forked child and its 2nd-SIGINT handler call so zero
             // first-call JIT compilation is needed after `fork()` (blaze-launcher does not serve
             // a forked child).
-            let (warm_r, warm_w) = crate::raw::pipe().expect("warm pipe");
+            let (warm_r, warm_w) = ok(crate::raw::pipe());
             let _ = blaze_sys::posix::io::dup2(Fd::new(warm_w.as_raw_fd()), Fd::new(warm_w.as_raw_fd()));
             native::write_all_async_safe(Fd::new(warm_w.as_raw_fd()), b"W");
             let mut wb = [0u8; 1];
@@ -1559,8 +1561,7 @@ mod tests {
             // SIGTERM-trapping grandchild PGID BEFORE `fork()`, so the forked child inherits the
             // installed handlers and table with zero post-fork setup; parent drops its own guard
             // immediately after `fork()`.
-            let pre_fork_guard = CommandInterrupt::install_with(CommandInterruptOpts { tty_restore: Some(true) })
-                .expect("install pre-fork CommandInterrupt");
+            let pre_fork_guard = ok(CommandInterrupt::install_with(CommandInterruptOpts { tty_restore: Some(true) }));
             let pre_fork_pgid = pre_fork_guard.token().register_child_pgid(grandchild_pgid);
             INTERRUPT.signal_all_children(0);
 
@@ -1609,25 +1610,22 @@ mod tests {
             drop(ready_w);
             drop(err_w);
             let mut rb = [0u8; 1];
-            let got = retry_intr(|| blaze_sys::posix::io::read(Fd::new(ready_r.as_raw_fd()), &mut rb))
-                .expect("read ready");
+            let got = ok(retry_intr(|| blaze_sys::posix::io::read(Fd::new(ready_r.as_raw_fd()), &mut rb)));
             assert_eq!(got, 1);
             assert_eq!(rb[0], b'R');
 
             // 1st SIGINT: child is in a stuck loop, so it must still be alive briefly.
-            sig::kill(forked_pid, sig::SIGINT).expect("1st SIGINT");
+            ok(sig::kill(forked_pid, sig::SIGINT));
             std::thread::sleep(Duration::from_millis(20));
 
             // 2nd SIGINT: must immediately force-abort child via SIGINT, restore TTY, and SIGKILL
             // the SIGTERM-trapping grandchild!
             let t_abort = Instant::now();
-            sig::kill(forked_pid, sig::SIGINT).expect("2nd SIGINT");
+            ok(sig::kill(forked_pid, sig::SIGINT));
 
-            let (_, status) = retry_intr(|| {
+            let (_, status) = some(ok(retry_intr(|| {
                 blaze_sys::posix::proc::wait_pid(forked_pid, blaze_sys::posix::proc::WaitFlags::NONE)
-            })
-            .expect("waitpid forked child")
-            .expect("child exited");
+            })));
             let abort_elapsed = t_abort.elapsed();
             assert!(
                 abort_elapsed < Duration::from_secs(2),
@@ -1635,8 +1633,7 @@ mod tests {
             );
             // Read stderr pipe BEFORE asserting so any child diagnostic is visible on failure.
             let mut err_buf = [0u8; 512];
-            let n = retry_intr(|| blaze_sys::posix::io::read(Fd::new(err_r.as_raw_fd()), &mut err_buf))
-                .expect("read child's stderr");
+            let n = ok(retry_intr(|| blaze_sys::posix::io::read(Fd::new(err_r.as_raw_fd()), &mut err_buf)));
             let err_bytes = &err_buf[..n];
             assert_eq!(
                 status.signal(),
@@ -1652,9 +1649,8 @@ mod tests {
 
             // Verify SIGTERM-trapping grandchild was SIGKILLed by the 2nd SIGINT handler!
             let gc_clock = Monotonic::new();
-            let gc_exit = grandchild
-                .wait_until(Deadline::after(gc_clock.now(), Duration::from_secs(2)))
-                .expect("reap grandchild");
+            let gc_exit = ok(grandchild
+                .wait_until(Deadline::after(gc_clock.now(), Duration::from_secs(2))));
             match gc_exit {
                 Waited::Ended(Exit::Signaled(s)) => assert_eq!(s, sig::SIGKILL, "grandchild must die from SIGKILL"),
                 Waited::Ended(exit) => panic!("expected grandchild SIGKILLed on 2nd SIGINT, got {exit:?}"),

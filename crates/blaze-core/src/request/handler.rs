@@ -1677,7 +1677,7 @@ impl<'a, 'io, 'd, D: Driver> Handler<Chain<WriteFrom<'io, 'a>, Flush<'io>>>
     type Error = DriverHandlerError;
 
     fn discard(&mut self, #[blaze::consumes] req: Chain<WriteFrom<'io, 'a>, Flush<'io>>) -> Result<(), Self::Error> {
-        let (WriteFrom { buf, .. }, flush) = req.split();
+        let (WriteFrom { file: _, at: _, buf }, flush) = req.split();
         buf.release();
         self.discard(flush)
     }
@@ -2119,7 +2119,13 @@ impl<'a, 'io, 'd, D: Driver> Handler<IoRequest<'io, 'a>> for DriverHandler<'io, 
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        Address, ByteLen, ByteOffset, Completion, DmaBuf, Done, Driver, DriverHandlerError,
+        DriverVec, ExitKind, FileName, FsError, FsRequest, Handler, IoRequest, LeakedHandles,
+        Listen, NetError, RawConn, RecvInto, Share, Sim, SimHandler, Sleep, Tag, TaskId,
+        share_address,
+    };
+    use crate::{ok, some};
     use crate::request::{ListenOpts, OpenOpts, ReadOpts, SleepOpts, TruncateOpts, WriteFromOpts};
     use crate::sim::Faults;
     use blaze_own::{testing::heap, with_brand};
@@ -2132,14 +2138,14 @@ mod tests {
         with_brand(|brand| {
             let mut handler = SimHandler::new(&mut sim, TaskId(1), brand, h.alloc());
             let root = handler.root();
-            let path = FileName::new("discard.txt").unwrap();
+            let path = some(FileName::new("discard.txt"));
             let open = root.open_write(OpenOpts { path: path.share(), create: true, truncate: true });
-            let file = handler.exec_open_write(open).unwrap().unwrap();
-            handler.discard(FsRequest::Flush(file.flush())).unwrap();
+            let file = ok(ok(handler.exec_open_write(open)));
+            ok(handler.discard(FsRequest::Flush(file.flush())));
 
             let open = root.narrow_read_only().open_read(path);
-            let file = handler.exec_open_read(open).unwrap().unwrap();
-            handler.discard(IoRequest::Close(file.close())).unwrap();
+            let file = ok(ok(handler.exec_open_read(open)));
+            ok(handler.discard(IoRequest::Close(file.close())));
             assert_eq!(handler.finish_task(ExitKind::Normal), Ok(0));
         });
     }
@@ -2148,7 +2154,7 @@ mod tests {
     fn directory_name_cannot_classify_an_open_error() {
         let h = heap();
         let mut sim = Sim::new(42, Faults::default());
-        let path = FileName::new("not found").unwrap();
+        let path = some(FileName::new("not found"));
         sim.mkdir(&path);
         with_brand(|brand| {
             let mut handler = SimHandler::new(&mut sim, TaskId(1), brand, h.alloc());
@@ -2165,22 +2171,22 @@ mod tests {
         with_brand(|brand| {
             let mut handler = SimHandler::new(&mut sim, TaskId(1), brand, h.alloc());
             let root = handler.root();
-            let path = FileName::new("full_name.txt").unwrap();
+            let path = some(FileName::new("full_name.txt"));
             let req = root.open_write(OpenOpts { path: path.share(), create: true, truncate: true });
-            let file = handler.exec_open_write(req).unwrap().unwrap();
-            handler.exec_remove(root.remove(path.share())).unwrap().unwrap();
+            let file = ok(ok(handler.exec_open_write(req)));
+            ok(ok(handler.exec_remove(root.remove(path.share()))));
             let truncate = file.truncate(TruncateOpts { len: ByteOffset(1) });
             assert_eq!(
-                handler.exec_truncate(truncate).unwrap(),
+                ok(handler.exec_truncate(truncate)),
                 Err(FsError::NotFound { path: path.share() }),
             );
-            let (file, error) = match handler.exec_flush(file.flush()).unwrap() {
+            let (file, error) = match ok(handler.exec_flush(file.flush())) {
                 Err(failure) => failure,
                 Ok(_) => panic!("flush recreated a removed file"),
             };
             assert_eq!(error, FsError::NotFound { path: path.share() });
-            handler.exec_close(file.close()).unwrap().unwrap();
-            assert!(handler.exec_stat(root.stat(path)).unwrap().unwrap().is_none());
+            ok(ok(handler.exec_close(file.close())));
+            assert!(ok(ok(handler.exec_stat(root.stat(path)))).is_none());
             assert_eq!(handler.finish_task(ExitKind::Normal), Ok(0));
         });
     }
@@ -2192,24 +2198,24 @@ mod tests {
         with_brand(|brand| {
             let mut handler = SimHandler::new(&mut sim, TaskId(1), brand, h.alloc());
             let root = handler.root();
-            let path = FileName::new("positional").unwrap();
+            let path = some(FileName::new("positional"));
             for truncate in [false, true] {
                 let req = root.open_write(OpenOpts { path: path.share(), create: false, truncate });
                 assert!(matches!(handler.exec_open_write(req), Ok(Err(FsError::NotFound { .. }))));
             }
             for payload in [&b"abcd"[..], &b"xy"[..]] {
                 let req = root.open_write(OpenOpts { path: path.share(), create: true, truncate: false });
-                let file = handler.exec_open_write(req).unwrap().unwrap();
+                let file = ok(ok(handler.exec_open_write(req)));
                 let buf = DmaBuf::from_slice_in(payload, h.alloc());
                 let write = file.write_from(WriteFromOpts { at: ByteOffset(0), buf });
-                handler.exec_write_from(write).unwrap().unwrap().release();
-                handler.exec_close(file.close()).unwrap().unwrap();
+                ok(ok(handler.exec_write_from(write))).release();
+                ok(ok(handler.exec_close(file.close())));
             }
             let req = root.open_write(OpenOpts { path, create: false, truncate: false });
-            let file = handler.exec_open_write(req).unwrap().unwrap();
+            let file = ok(ok(handler.exec_open_write(req)));
             let read = file.read(ReadOpts { at: ByteOffset(0), len: ByteLen(8) });
-            assert_eq!(handler.exec_read(read).unwrap().unwrap(), b"xycd");
-            handler.exec_close(file.close()).unwrap().unwrap();
+            assert_eq!(ok(ok(handler.exec_read(read))), b"xycd");
+            ok(ok(handler.exec_close(file.close())));
             assert_eq!(handler.finish_task(ExitKind::Normal), Ok(0));
         });
     }
@@ -2219,12 +2225,12 @@ mod tests {
         let h = heap();
         let mut sim = Sim::new(42, Faults::default());
         sim.give_wakers();
-        sim.waker().unwrap().wake();
+        some(sim.waker()).wake();
         with_brand(|brand| {
             let mut handler = SimHandler::new(&mut sim, TaskId(1), brand, h.alloc());
             let after = Duration::from_millis(25);
             let start = handler.driver().now();
-            handler.exec_sleep(Sleep::new(SleepOpts { after })).unwrap();
+            ok(handler.exec_sleep(Sleep::new(SleepOpts { after })));
             assert!(handler.driver().now().saturating_sub(start) >= after);
             assert_eq!(handler.driver().in_flight(), 0);
         });
@@ -2237,10 +2243,10 @@ mod tests {
         with_brand(|brand| {
             let task = TaskId(1);
             let mut handler = SimHandler::new(&mut sim, task, brand, h.alloc());
-            let conn = handler.conns.insert(task, RawConn(7)).unwrap();
+            let conn = ok(handler.conns.insert(task, RawConn(7)));
             let next = handler.next_tag;
             let buf = DmaBuf::with_capacity_in(ByteLen(0), h.alloc());
-            let empty = handler.exec_recv_into(RecvInto { conn, buf }).unwrap().unwrap();
+            let empty = ok(ok(handler.exec_recv_into(RecvInto { conn, buf })));
             assert_eq!(empty.filled, ByteLen(0));
             empty.buf.release();
             assert_eq!(handler.next_tag, next);
@@ -2250,16 +2256,16 @@ mod tests {
             bytes.extend_from_slice(b"ab");
             handler.buffers.enqueue(Completion { tag: Tag(next), done: Done::Read(bytes) });
             let buf = DmaBuf::from_slice_in(b"x", h.alloc());
-            let failure = handler.exec_recv_into(RecvInto { conn, buf }).unwrap().unwrap_err();
+            let failure = ok(handler.exec_recv_into(RecvInto { conn, buf })).unwrap_err();
             assert!(matches!(failure.error, NetError::Io { .. }));
             assert_eq!(failure.buf.as_slice(), b"x");
             failure.buf.release();
             // Drain Sim's own response for the synthetic connection.
             assert!(matches!(handler.wait_for_tag(Tag(next)), Ok(Done::Broken { .. })));
-            let _ = handler.conns.remove(conn, task).unwrap();
+            let _ = ok(handler.conns.remove(conn, task));
 
             let buf = DmaBuf::with_capacity_in(ByteLen(0), h.alloc());
-            let stale = handler.exec_recv_into(RecvInto { conn, buf }).unwrap().unwrap_err();
+            let stale = ok(handler.exec_recv_into(RecvInto { conn, buf })).unwrap_err();
             assert!(matches!(stale.error, NetError::StaleHandle(_)));
             stale.buf.release();
         });
@@ -2272,17 +2278,17 @@ mod tests {
         with_brand(|brand| {
             let task = TaskId(1);
             let mut handler = SimHandler::new(&mut sim, task, brand, h.alloc());
-            let addr = Address::Unix(FileName::new("cleanup.sock").unwrap());
+            let addr = Address::Unix(some(FileName::new("cleanup.sock")));
             let listen = Listen::new(ListenOpts { addr: share_address(&addr) });
-            let listener = handler.exec_listen(listen).unwrap().unwrap();
+            let listener = ok(ok(handler.exec_listen(listen)));
             let id = listener.into_id();
-            let tag = handler.listeners.get(id).unwrap().tag;
+            let tag = ok(handler.listeners.get(id)).tag;
             // Sim rejects three unknown connections. Count both failed accepts separately.
-            let _ = handler.conns.insert(task, RawConn(7)).unwrap();
+            let _ = ok(handler.conns.insert(task, RawConn(7)));
             for conn in [RawConn(8), RawConn(9)] {
                 handler.buffers.enqueue(Completion { tag, done: Done::Accepted { conn } });
             }
-            let peer = handler.sim_mut().dial(&addr).unwrap();
+            let peer = ok(handler.sim_mut().dial(&addr));
             assert_eq!(
                 handler.finish_task(ExitKind::Cancelled),
                 Err(DriverHandlerError::LeakedHandles(LeakedHandles { task, count: 3 }))
@@ -2303,12 +2309,12 @@ mod tests {
             for conn in [RawConn(7), RawConn(8)] {
                 handler.buffers.enqueue(Completion { tag, done: Done::Accepted { conn } });
             }
-            let addr = Address::Unix(FileName::new("fifo.sock").unwrap());
-            let listener = handler.exec_listen(Listen::new(ListenOpts { addr })).unwrap().unwrap();
+            let addr = Address::Unix(some(FileName::new("fifo.sock")));
+            let listener = ok(ok(handler.exec_listen(Listen::new(ListenOpts { addr }))));
             for conn in [RawConn(7), RawConn(8)] {
                 assert_eq!(handler.take_buffered(tag), Some(Done::Accepted { conn }));
             }
-            handler.exec_unlisten(listener.unlisten()).unwrap().unwrap();
+            ok(ok(handler.exec_unlisten(listener.unlisten())));
             assert_eq!(handler.finish_task(ExitKind::Normal), Ok(0));
         });
     }

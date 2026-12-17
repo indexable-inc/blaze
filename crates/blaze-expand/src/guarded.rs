@@ -157,7 +157,7 @@ fn guard_can_shorten_both_lifetimes_and_release_storage() {
         guard(Column { name: "name", bytes: Vec::<u8>::from_slice(b"name") }, storage.handle())
     };
     let bytes = *b"name";
-    let name = core::str::from_utf8(&bytes).expect("ASCII");
+    let name = crate::ok(core::str::from_utf8(&bytes));
     let borrowed = shorten(column, name);
     assert_eq!(borrowed.0.name, name);
     assert_eq!(borrowed.0.bytes.as_slice(), name.as_bytes());

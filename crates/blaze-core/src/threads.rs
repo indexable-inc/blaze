@@ -2122,13 +2122,13 @@ fn failed_watch_replacement_releases_looks_and_ends_each_flush_once() {
     let mut driver = Threads::new(root.path(), 1);
     let (open, gate) = crate::chan::unbounded();
     driver.gate_walks(gate);
-    let name = || crate::FileName::new("missing").unwrap();
+    let name = || crate::some(crate::FileName::new("missing"));
     driver.submit(&mut vec![
         Effect::Watch { dir: name(), tag: Tag(1) },
         Effect::Stat { file: name(), tag: Tag(2) },
         Effect::Flush { watch: Tag(1), tag: Tag(3) },
     ]);
-    let watch = driver.watches.id(Tag(1)).unwrap();
+    let watch = crate::some(driver.watches.id(Tag(1)));
     assert!(driver.is_held(Tag(2)));
     // The unsupported root fails synchronously, like failing to allocate
     // the replacement's control. No later start can release the stat.
@@ -2143,15 +2143,14 @@ fn failed_watch_replacement_releases_looks_and_ends_each_flush_once() {
     driver.started(watch, Err(io::Error::other("old walk failed")));
     drop(open);
     let mut seen = Vec::new();
-    crate::run_until_idle(&mut driver, &mut Vec::new(), |completion, _| {
+    crate::ok(crate::run_until_idle(&mut driver, &mut Vec::new(), |completion, _| {
         if completion.tag == Tag(2) {
             assert!(matches!(completion.done, Done::Stat(None)));
         } else {
             assert!(matches!(completion.done, Done::Failed(_)));
         }
         seen.push(completion.tag.0);
-    })
-    .unwrap();
+    }));
     seen.sort_unstable();
     assert_eq!(seen, [1, 2, 3]);
 }
@@ -2161,7 +2160,7 @@ fn failed_watch_replacement_releases_looks_and_ends_each_flush_once() {
 fn dropping_a_starting_watch_does_not_resubmit_held_looks() {
     let root = crate::temp::TempDir::for_test("threads-drop-watch-");
     let mut driver = Threads::new(root.path(), 1);
-    let name = || crate::FileName::new("missing").unwrap();
+    let name = || crate::some(crate::FileName::new("missing"));
     driver.submit(&mut vec![
         Effect::Watch { dir: name(), tag: Tag(1) },
         Effect::Stat { file: name(), tag: Tag(2) },

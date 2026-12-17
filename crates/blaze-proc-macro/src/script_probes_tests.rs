@@ -16,6 +16,7 @@ use blaze_ids::ContentId;
 use blaze_mem::{Frame, Tag};
 use blaze_own::{Alloc, Erased};
 
+use crate::TestValue;
 use crate::comptime_script::{ComptimeScriptError, TracedDriver, TracedGrantBacking, TracedGrantSlices};
 use crate::script_probes::{MemProbeStore, ProbeReply, ScriptProbes, answer_probe};
 use crate::script_sandbox::{Refusal, Script, ScriptRoot, ScriptSandbox, SpawnRefusal, Tree, dep_mount::DepViews};
@@ -80,12 +81,12 @@ fn spawn(script: &Arc<Script>, argv: &[&str], stdin: &[u8]) -> Result<(i32, Stri
     match sandbox.spawn(&shim(argv, false, &[], None, stdin, [2, 2])) {
         Ok(()) => {
             let reply = &sandbox.reply;
-            let code = i32::from_le_bytes(reply[..4].try_into().expect("the reply's code"));
-            let out_len = usize::try_from(u32::from_le_bytes(reply[4..8].try_into().expect("stdout's length")))
-                .expect("stdout length fits usize");
+            let code = i32::from_le_bytes(reply[..4].try_into().required("the reply's code"));
+            let out_len = usize::try_from(u32::from_le_bytes(reply[4..8].try_into().required("stdout's length")))
+                .required("stdout length fits usize");
             let err_at = 8 + out_len;
-            let err_len = usize::try_from(u32::from_le_bytes(reply[err_at..err_at + 4].try_into().expect("stderr's length")))
-                .expect("stderr length fits usize");
+            let err_len = usize::try_from(u32::from_le_bytes(reply[err_at..err_at + 4].try_into().required("stderr's length")))
+                .required("stderr length fits usize");
             Ok((code, String::from_utf8_lossy(&reply[err_at + 4..err_at + 4 + err_len]).into_owned()))
         }
         Err(stop) => Err((stop.0, sandbox.refused.take())),
@@ -172,7 +173,7 @@ fn traced_driver_answers_unpinned_probe_via_script_probes_and_caches_it() {
     // Direct `answer_probe` check (shared driver seam): accepted probe hits checker once, then
     // hits `MemProbeStore` deterministically on second identical ask (even with renamed crate).
     let args1 = &BIGDECIMAL[1..];
-    let reply1 = answer_probe(&probes, args1, BIGDECIMAL_SNIPPET, HOST, &[], false).expect("accepted");
+    let reply1 = answer_probe(&probes, args1, BIGDECIMAL_SNIPPET, HOST, &[], false).required("accepted");
     assert_eq!(reply1, ProbeReply { code: 0, stdout: Vec::new(), stderr: Vec::new() });
     assert_eq!((checker.calls(), store.len()), (1, 1));
 
@@ -184,12 +185,12 @@ fn traced_driver_answers_unpinned_probe_via_script_probes_and_caches_it() {
         "--target", HOST,
         "-",
     ];
-    let reply2 = answer_probe(&probes, &renamed, BIGDECIMAL_SNIPPET, HOST, &[], false).expect("cached");
+    let reply2 = answer_probe(&probes, &renamed, BIGDECIMAL_SNIPPET, HOST, &[], false).required("cached");
     assert_eq!(reply2, reply1);
     assert_eq!((checker.calls(), store.len()), (1, 1), "renamed autocfg crate hits same CAS key");
 
     // Drive `TracedDriver` through `Effect::Spawn` with a file-based probe not in the empty table.
-    let frame = Frame::new(Tag::Other).expect("frame");
+    let frame = Frame::new(Tag::Other).required("frame");
     let erased = Erased::new(&frame);
     let alloc = erased.handle();
     let files = Arc::new(vec![
@@ -248,13 +249,13 @@ fn traced_driver_answers_unpinned_probe_via_script_probes_and_caches_it() {
                 &mut hello_buf,
                 WireLimits::SHIPPED,
             )
-            .expect("encode hello");
+            .required("encode hello");
             hello_buf
         };
         let (hello_body, _) = blaze_comptime::wire::split_frame(&hello_buf, WireLimits::SHIPPED)
-            .expect("split hello")
-            .expect("hello body");
-        host.step(Nanos(1), Event::Frame(hello_body)).expect("step hello");
+            .required("split hello")
+            .required("hello body");
+        host.step(Nanos(1), Event::Frame(hello_body)).required("step hello");
         driver.drain_effects(&mut host, Nanos(2), alloc, |_| Ok(()))?;
 
         let args_buf = encode_probe_args_words(probe_file, alloc);
@@ -263,20 +264,20 @@ fn traced_driver_answers_unpinned_probe_via_script_probes_and_caches_it() {
             blaze_comptime::wire::write_call(
                 &Call::Spawn {
                     program: b"rustc",
-                    args: Words::new(args_buf.as_slice()).expect("args words"),
+                    args: Words::new(args_buf.as_slice()).required("args words"),
                     env: Words::EMPTY,
                     cwd: b"/package",
                 },
                 &mut frame_buf,
                 WireLimits::SHIPPED,
             )
-            .expect("encode spawn");
+            .required("encode spawn");
             frame_buf
         };
         let (spawn_body, _) = blaze_comptime::wire::split_frame(&frame_buf, WireLimits::SHIPPED)
-            .expect("split spawn")
-            .expect("spawn body");
-        host.step(Nanos(3), Event::Frame(spawn_body)).expect("step frame");
+            .required("split spawn")
+            .required("spawn body");
+        host.step(Nanos(3), Event::Frame(spawn_body)).required("step frame");
         let mut reply_status = None;
         driver.drain_effects(&mut host, Nanos(4), alloc, |sent| {
             if let Ok(Some((body, _))) = blaze_comptime::wire::split_frame(sent, WireLimits::SHIPPED) {
@@ -286,11 +287,11 @@ fn traced_driver_answers_unpinned_probe_via_script_probes_and_caches_it() {
             }
             Ok(())
         })?;
-        Ok(reply_status.expect("spawn reply status"))
+        Ok(reply_status.required("spawn reply status"))
     };
 
     // With `probes: Some(&probes)`: file probe hits the CAS cache populated above (0 extra calls).
-    assert_eq!(run_one_spawn("probe_ok.rs", Some(&probes)).expect("ok"), 0);
+    assert_eq!(run_one_spawn("probe_ok.rs", Some(&probes)).required("ok"), 0);
     assert_eq!(checker.calls(), 1, "file probe reused CAS record from stdin probe of same snippet");
 
     // Unknown probe stops cleanly with `SpawnRefused` (Rule 3) and does not write a cache entry.
@@ -309,16 +310,16 @@ fn traced_driver_answers_unpinned_probe_via_script_probes_and_caches_it() {
 
     // Verify `DirStore::probes` writes and reads sealed CAS records under `<store>/probes/`.
     let io = bstd::io::Io::simulated(bstd::io::SimWorld::new(1, bstd::io::Limits::USUAL));
-    let dir_store = crate::record::DirStore::probes(io.spawner(), io.boot().ok(), &io.need_fs().expect("fs").root());
+    let dir_store = crate::record::DirStore::probes(io.spawner(), io.boot().ok(), &io.need_fs().required("fs").root());
     let key = ProbeKey(ContentId([0x55; 32]));
-    assert!(crate::script_probes::ProbeStore::get(&dir_store, &key, alloc).expect("get empty").is_none());
-    crate::script_probes::ProbeStore::put(&dir_store, &key, &[0]).expect("put once");
+    assert!(crate::script_probes::ProbeStore::get(&dir_store, &key, alloc).required("get empty").is_none());
+    crate::script_probes::ProbeStore::put(&dir_store, &key, &[0]).required("put once");
     assert_eq!(
-        crate::script_probes::ProbeStore::get(&dir_store, &key, alloc).expect("get hit").as_deref(),
+        crate::script_probes::ProbeStore::get(&dir_store, &key, alloc).required("get hit").as_deref(),
         Some(&[0u8][..])
     );
     // Putting identical bytes is idempotent; differing bytes under same key is refused (Rule 21).
-    crate::script_probes::ProbeStore::put(&dir_store, &key, &[0]).expect("put idempotent");
+    crate::script_probes::ProbeStore::put(&dir_store, &key, &[0]).required("put idempotent");
     assert!(
         crate::script_probes::ProbeStore::put(&dir_store, &key, &[1, 0, 0, 0, 0]).is_err(),
         "differing bytes under one ProbeKey must be refused (Rule 21)"

@@ -15,7 +15,7 @@ use crate::comment::{
     FindUncommented, combine_strs_with_missing_comments, contains_comment, is_last_comment_block,
     recover_comment_removed, recover_missing_comment_in_span, rewrite_missing_comment,
 };
-use crate::config::lists::*;
+use crate::config::lists::{DefinitiveListTactic, ListTactic, SeparatorTactic};
 use crate::config::{BraceStyle, Config, IndentStyle, StyleEdition};
 use crate::expr::{
     RhsTactics, is_empty_block, is_simple_block_stmt, rewrite_assign_rhs,
@@ -33,7 +33,14 @@ use crate::source_map::SpanUtils;
 use crate::spanned::Spanned;
 use crate::stmt::Stmt;
 use crate::types::opaque_ty;
-use crate::utils::*;
+use crate::utils::{
+    colon_spaces, contains_skip, first_line_contains_single_line_comment, first_line_width,
+    format_auto, format_constness, format_coro, format_defaultness, format_extern,
+    format_impl_restriction, format_mut_restriction, format_mutability, format_safety,
+    format_visibility, inner_attributes, is_attributes_extendable, is_single_line,
+    last_line_contains_single_line_comment, last_line_used_width, last_line_width, mk_sp,
+    rewrite_ident, starts_with_newline, trimmed_last_line_width,
+};
 use crate::vertical::rewrite_with_alignment;
 use crate::visitor::FmtVisitor;
 
@@ -664,7 +671,7 @@ impl<'a> FmtVisitor<'a> {
     fn visit_impl_items(&mut self, items: &[Box<ast::AssocItem>]) {
         if self.get_context().config.reorder_impl_items() {
             type TyOpt = Option<Box<ast::Ty>>;
-            use crate::ast::AssocItemKind::*;
+            use crate::ast::AssocItemKind::{Const, Delegation, DelegationMac, Fn, MacCall, Type};
             let is_type = |ty: &TyOpt| opaque_ty(ty).is_none();
             let is_opaque = |ty: &TyOpt| opaque_ty(ty).is_some();
             let both_type = |l: &TyOpt, r: &TyOpt| is_type(l) && is_type(r);
@@ -1063,7 +1070,7 @@ impl<'a> StructParts<'a> {
 }
 
 fn enum_variant_span(variant: &ast::Variant, context: &RewriteContext<'_>) -> Span {
-    use ast::VariantData::*;
+    use ast::VariantData::{Struct, Tuple, Unit};
     if let Some(ref anon_const) = variant.disr_expr {
         let span_before_consts = variant.span.until(anon_const.value.span);
         let hi = match &variant.data {
@@ -1642,7 +1649,7 @@ pub(crate) fn rewrite_type_alias<'a>(
     visitor_kind: ItemVisitorKind,
     span: Span,
 ) -> RewriteResult {
-    use ItemVisitorKind::*;
+    use ItemVisitorKind::{AssocImplItem, AssocTraitItem, ForeignItem, Item};
 
     let ast::TyAlias {
         defaultness,
@@ -2078,34 +2085,131 @@ impl<'a> Rewrite for OpaqueType<'a> {
     }
 }
 
-impl Rewrite for ast::FnRetTy {
-    fn rewrite_result(&self, context: &RewriteContext<'_>, shape: Shape) -> RewriteResult {
-        match *self {
-            ast::FnRetTy::Default(_) => Ok(String::new()),
-            ast::FnRetTy::Ty(ref ty) => {
-                let arrow_width = "-> ".len();
-                if context.config.style_edition() <= StyleEdition::Edition2021
-                    || context.config.indent_style() == IndentStyle::Visual
-                {
-                    let inner_width = shape
-                        .width
-                        .checked_sub(arrow_width)
-                        .max_width_error(shape.width, self.span())?;
-                    return ty
-                        .rewrite_result(
-                            context,
-                            Shape::legacy(inner_width, shape.indent + arrow_width),
-                        )
-                        .map(|r| format!("-> {}", r));
-                }
+impl ast::EffectRow {
+    fn macro_snippet<'a>(&self, context: &'a RewriteContext<'_>) -> Option<&'a str> {
+        // Literal macro matchers can distinguish equivalent effect spellings.
+        context.inside_macro().then(|| context.snippet(self.span))
+    }
 
-                let shape = shape.offset_left(arrow_width, self.span())?;
+    pub(crate) fn first_line_width(&self, context: &RewriteContext<'_>) -> usize {
+        first_line_width(self.macro_snippet(context).unwrap_or(&self.text))
+    }
 
-                ty.rewrite_result(context, shape)
-                    .map(|s| format!("-> {}", s))
+    pub(crate) fn indented<'a>(
+        &'a self,
+        indent: Indent,
+        context: &'a RewriteContext<'_>,
+    ) -> Cow<'a, str> {
+        if let Some(snippet) = self.macro_snippet(context) {
+            return Cow::Borrowed(snippet);
+        }
+        let Some((first, rest)) = self.text.split_once('\n') else {
+            return Cow::Borrowed(&self.text);
+        };
+        let config = context.config;
+        let base = indent.to_string_with_newline(config);
+        let inner = indent.block_indent(config).to_string_with_newline(config);
+        let mut result = first.to_owned();
+        for line in rest.split('\n').map(str::trim_start) {
+            if line.is_empty() {
+                result.push('\n');
+            } else {
+                result.push_str(if line.starts_with('}') { &base } else { &inner });
+                result.push_str(line);
             }
         }
+        Cow::Owned(result)
     }
+}
+
+impl Rewrite for ast::FnRetTy {
+    fn rewrite_result(&self, context: &RewriteContext<'_>, shape: Shape) -> RewriteResult {
+        self.rewrite_return_type(context, shape, false)
+    }
+}
+
+impl ast::FnRetTy {
+    pub(crate) fn rewrite_return_type(
+        &self,
+        context: &RewriteContext<'_>,
+        shape: Shape,
+        effects_follow: bool,
+    ) -> RewriteResult {
+        let ast::FnRetTy::Ty(ty) = self else {
+            return Ok(String::new());
+        };
+        let (prefix, suffix) = if effects_follow
+            && !context.inside_macro()
+            && ends_in_callable_without_effects(ty)
+        {
+            ("-> (", ")")
+        } else {
+            ("-> ", "")
+        };
+        let shape = shape.sub_width(suffix.len(), self.span())?;
+        let inner = if context.config.style_edition() <= StyleEdition::Edition2021
+            || context.config.indent_style() == IndentStyle::Visual
+        {
+            let inner_width = shape
+                .width
+                .checked_sub(prefix.len())
+                .max_width_error(shape.width, self.span())?;
+            Shape::legacy(inner_width, shape.indent + prefix.len())
+        } else {
+            shape.offset_left(prefix.len(), self.span())?
+        };
+        ty.rewrite_result(context, inner)
+            .map(|s| format!("{prefix}{s}{suffix}"))
+    }
+}
+
+/// A following slash would become the trailing callable's own effect row.
+pub(crate) fn ends_in_callable_without_effects(ty: &ast::Ty) -> bool {
+    use crate::ast::TyKind;
+
+    match &ty.kind {
+        TyKind::FnPtr(ptr) => ptr.decl.effects.is_none(),
+        TyKind::Ptr(inner, ..) | TyKind::Ref(_, inner, _) | TyKind::PinnedRef(_, inner, _) => {
+            ends_in_callable_without_effects(inner)
+        }
+        TyKind::UnsafeBinder(binder) => ends_in_callable_without_effects(&binder.inner_ty),
+        TyKind::Path(_, path) => path_is_callable_without_effects(path),
+        TyKind::TraitObject(bounds, _) | TyKind::ImplTrait(_, bounds) => {
+            bounds_end_in_callable_without_effects(bounds)
+        }
+        TyKind::Slice(..)
+        | TyKind::Array(..)
+        | TyKind::Never
+        | TyKind::Tup(..)
+        | TyKind::Paren(..)
+        | TyKind::Infer
+        | TyKind::ImplicitSelf
+        | TyKind::MacCall(..)
+        | TyKind::CVarArgs
+        | TyKind::Pat(..)
+        | TyKind::FieldOf(..)
+        | TyKind::View(..)
+        | TyKind::GcaMacro(..)
+        | TyKind::Dummy
+        | TyKind::Err(..) => false,
+    }
+}
+
+fn bounds_end_in_callable_without_effects(bounds: &[ast::GenericBound]) -> bool {
+    matches!(
+        bounds.last(),
+        Some(ast::GenericBound::Trait(bound))
+            if path_is_callable_without_effects(&bound.trait_ref.path)
+    )
+}
+
+fn path_is_callable_without_effects(path: &ast::Path) -> bool {
+    matches!(
+        path.segments
+            .last()
+            .and_then(|segment| segment.args.as_deref()),
+        Some(ast::GenericArgs::Parenthesized(args)) if args.effects.is_none()
+    )
 }
 
 fn is_empty_infer(ty: &ast::Ty, pat_span: Span) -> bool {
@@ -2382,21 +2486,30 @@ fn rewrite_fn_base(
         .last()
         .map_or(false, |l| l.trim_start().len() == 1);
 
-    // Note that the width and indent don't really matter, we'll re-layout the
-    // return type later anyway.
-    let ret_str = fd
-        .output
-        .rewrite_result(context, Shape::indented(indent, context.config))?;
-
+    // Moving an effect row across `where` can attach it to a returned fn pointer.
+    let (before_where, after_where) = match fd.effects.as_ref() {
+        Some(row) if where_clause.has_where_token && row.span.lo() >= where_clause.span.lo() => {
+            (None, Some(row))
+        }
+        Some(row) => (Some(row), None),
+        None => (None, None),
+    };
+    let rewrite_output =
+        |shape| fd.output.rewrite_return_type(context, shape, before_where.is_some());
+    let ret_str = rewrite_output(Shape::indented(indent, context.config))?;
     let multi_line_ret_str = ret_str.contains('\n');
     let ret_str_len = if multi_line_ret_str { 0 } else { ret_str.len() };
+    let suffix_len = ret_str_len
+        + before_where.map_or(0, |row| {
+            row.first_line_width(context) + usize::from(ret_str_len != 0)
+        });
 
     // Params.
     let (one_line_budget, multi_line_budget, mut param_indent) = compute_budgets_for_params(
         context,
         &result,
         indent,
-        ret_str_len,
+        suffix_len,
         fn_brace_style,
         multi_line_ret_str,
     );
@@ -2494,7 +2607,7 @@ fn rewrite_fn_base(
                 // If the return type would push over the max width, then put the return type on
                 // a new line. With the +1 for the signature length an additional space between
                 // the closing parenthesis of the param and the arrow '->' is considered.
-                let mut sig_length = result.len() + indent.width() + ret_str_len + 1;
+                let mut sig_length = result.len() + indent.width() + suffix_len + 1;
 
                 // If there is no where-clause, take into account the space after the return type
                 // and the brace.
@@ -2562,15 +2675,33 @@ fn rewrite_fn_base(
         {
             // Now that we know the proper indent and width, we need to
             // re-layout the return type.
-            let ret_str = fd.output.rewrite_result(context, ret_shape)?;
+            let ret_str = rewrite_output(ret_shape)?;
             result.push_str(&ret_str);
         } else {
             result.push_str(&ret_str);
         }
+    }
 
-        // Comment between return type and the end of the decl.
-        let snippet_lo = fd.output.span().hi();
-        if where_clause.predicates.is_empty() {
+    let mut pos_before_where = match fd.output {
+        ast::FnRetTy::Default(..) => params_span.hi(),
+        ast::FnRetTy::Ty(ref ty) => ty.span.hi(),
+    };
+    if let Some(row) = before_where {
+        result = combine_strs_with_missing_comments(
+            context,
+            &result,
+            &row.indented(indent, context),
+            mk_sp(pos_before_where, row.span.lo()),
+            Shape::indented(indent, context.config),
+            true,
+        )?;
+        pos_before_where = row.span.hi();
+    }
+
+    if let ast::FnRetTy::Ty(..) = fd.output {
+        // Comment between the signature and the end of the decl.
+        let snippet_lo = pos_before_where;
+        if where_clause.predicates.is_empty() && after_where.is_none() {
             let snippet_hi = span.hi();
             let snippet = context.snippet(mk_sp(snippet_lo, snippet_hi));
             // Try to preserve the layout of the original snippet.
@@ -2591,11 +2722,6 @@ fn rewrite_fn_base(
         }
     }
 
-    let pos_before_where = match fd.output {
-        ast::FnRetTy::Default(..) => params_span.hi(),
-        ast::FnRetTy::Ty(ref ty) => ty.span.hi(),
-    };
-
     let is_params_multi_lined = param_str.contains('\n');
 
     let space = if put_params_in_block && ret_str.is_empty() {
@@ -2603,10 +2729,18 @@ fn rewrite_fn_base(
     } else {
         WhereClauseSpace::Newline
     };
-    let mut option = WhereClauseOption::new(fn_brace_style == FnBraceStyle::None, space);
+    let mut option = WhereClauseOption::new(
+        fn_brace_style == FnBraceStyle::None || after_where.is_some(),
+        space,
+    );
     if is_params_multi_lined {
         option.veto_single_line();
     }
+    let where_end = if after_where.is_some() {
+        where_clause.span.hi()
+    } else {
+        span.hi()
+    };
     let where_clause_str = rewrite_where_clause(
         context,
         &where_clause,
@@ -2614,17 +2748,17 @@ fn rewrite_fn_base(
         Shape::indented(indent, context.config),
         true,
         "{",
-        Some(span.hi()),
+        Some(where_end),
         pos_before_where,
         option,
     )?;
     // If there are neither where-clause nor return type, we may be missing comments between
     // params and `{`.
-    if where_clause_str.is_empty() {
-        if let ast::FnRetTy::Default(ret_span) = fd.output {
+    if where_clause_str.is_empty() && after_where.is_none() {
+        if let ast::FnRetTy::Default(..) = fd.output {
             match recover_missing_comment_in_span(
                 // from after the closing paren to right before block or semicolon
-                mk_sp(ret_span.lo(), span.hi()),
+                mk_sp(pos_before_where, span.hi()),
                 shape,
                 context,
                 last_line_width(&result, context.config.tab_spaces()),
@@ -2639,6 +2773,46 @@ fn rewrite_fn_base(
     }
 
     result.push_str(&where_clause_str);
+    if let Some(row) = after_where {
+        let row_shape = Shape::indented(indent, context.config);
+        if where_clause.predicates.is_empty() {
+            // Even an empty `where` separates the row from a callable return type.
+            result = combine_strs_with_missing_comments(
+                context,
+                &result,
+                "where",
+                mk_sp(pos_before_where, where_clause.span.lo()),
+                row_shape,
+                true,
+            )?;
+        }
+        // Dropping a trailing `+` from `where T: Fn() + / Io` would let
+        // the callable consume the function's row. Separate it with a comma.
+        let needs_comma = matches!(
+            where_clause.predicates.last().map(|pred| &pred.kind),
+            Some(ast::WherePredicateKind::BoundPredicate(pred))
+                if bounds_end_in_callable_without_effects(&pred.bounds)
+        );
+        if !result.trim_end().ends_with(',')
+            && (needs_comma || context.snippet(where_clause.span).ends_with(','))
+        {
+            result.push(',');
+        }
+        result = combine_strs_with_missing_comments(
+            context,
+            &result,
+            &row.indented(row_shape.indent, context),
+            mk_sp(where_end, row.span.lo()),
+            row_shape,
+            !last_line_contains_single_line_comment(&result),
+        )?;
+        result.push_str(&recover_missing_comment_in_span(
+            mk_sp(row.span.hi(), span.hi()),
+            row_shape,
+            context,
+            last_line_width(&result, context.config.tab_spaces()),
+        )?);
+    }
 
     let ends_with_comment = last_line_contains_single_line_comment(&result);
     force_new_line_for_brace |= ends_with_comment;

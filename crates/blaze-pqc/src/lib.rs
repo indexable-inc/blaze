@@ -89,6 +89,24 @@ pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     ct::ct_eq_bytes(a, b).declassify_bool()
 }
 
+#[cfg(test)]
+#[track_caller]
+pub(crate) fn some<T>(value: Option<T>, context: &str) -> T {
+    match value {
+        Some(value) => value,
+        None => panic!("{context}"),
+    }
+}
+
+#[cfg(test)]
+#[track_caller]
+pub(crate) fn ok<T, E: core::fmt::Debug>(value: Result<T, E>, context: &str) -> T {
+    match value {
+        Ok(value) => value,
+        Err(error) => panic!("{context}: {error:?}"),
+    }
+}
+
 /// Constant-time hex decode helper shared across unit tests.
 #[cfg(test)]
 pub(crate) fn decode_hex<const N: usize>(hex: &[u8]) -> [u8; N] {

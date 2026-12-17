@@ -2012,7 +2012,12 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
 
 #[cfg(test)]
 mod cold_apply_tests {
-    use super::*;
+    use super::{
+        ABSENT, Alloc, Answer, BTreeMap, Cell, CellDelta, CellId, CellTable, ContentId, EngineError, Fold,
+        Gen, Key, Kind, LastAnswer, LastError, ModBloom, Name, Overlay, Phase, Plant, ReadAudit,
+        ReadAuditRecord, Row, SMap, SVec, SharedAlloc, Stage, Vec, Work, sat_u64,
+    };
+    use crate::test_support::Require;
     use blaze_sim::{Broke, Config, Tape, check, control};
     use crate::engine::by_cell;
     use crate::readers::{Mapped, Paired, ReaderIndex};
@@ -2033,7 +2038,7 @@ mod cold_apply_tests {
         reads: SVec<'a, (CellId, ContentId)>,
         alloc: SharedAlloc<'a>,
     ) -> Row<'a> {
-        let by = by_cell(name, &reads, alloc).expect("distinct reads in test row");
+        let by = by_cell(name, &reads, alloc).require("distinct reads in test row");
         Row {
             key: Key(ContentId::of("row key", &name.subject.0)),
             phase: Phase::new(stage, 0),
@@ -2180,7 +2185,7 @@ mod cold_apply_tests {
     fn apply_reference<'a>(work: Work<'a>, answer: &mut Answer<'a>) {
         let alloc = work.alloc;
         let mut audit = ReadAudit::from_answer(answer, alloc);
-        audit.advance(answer, &work).expect("consistent reference counts");
+        audit.advance(answer, &work).require("consistent reference counts");
         answer.serial = work.serial;
         for (name, row) in work.rows.into_iter() {
             match row {
@@ -2275,11 +2280,11 @@ mod cold_apply_tests {
             let work = build_cold_work(seed, true, alloc).map_err(|e| broke_harness(format_args!("cold work: {e}")))?;
             let mut audit_ref = ReadAudit::from_answer(&empty, alloc);
             let mut audit_cold = ReadAudit::from_answer(&empty, alloc);
-            audit_ref.advance(&empty, &work).expect("consistent reference counts");
+            audit_ref.advance(&empty, &work).require("consistent reference counts");
             if skip_cell_check {
-                audit_cold.advance_cold_impl::<true>(&work).expect("consistent cold counts");
+                audit_cold.advance_cold_impl::<true>(&work).require("consistent cold counts");
             } else {
-                audit_cold.advance_cold_impl::<false>(&work).expect("consistent cold counts");
+                audit_cold.advance_cold_impl::<false>(&work).require("consistent cold counts");
             }
             if audit_ref.heads == audit_cold.heads
                 && audit_ref.signatures == audit_cold.signatures
@@ -2414,7 +2419,7 @@ mod cold_apply_tests {
             answer
         };
         let answer = fresh();
-        let view = crate::DeltaAnswerView::open(&answer, &[], Alloc::from(alloc)).expect("delta view allocation");
+        let view = crate::DeltaAnswerView::open(&answer, &[], Alloc::from(alloc)).require("delta view allocation");
         assert_eq!(view.refusal(), None);
         assert_eq!(view.stands(reader), None);
         blaze_own::DropWith::drop_with(view, Alloc::from(alloc));
@@ -2422,11 +2427,11 @@ mod cold_apply_tests {
         assert!(matches!(answer.saw(reader, id), Err(LastError::Pages(_))));
         assert_eq!(answer.stands(reader), None);
         assert!(!answer.content_eq(id, &ABSENT));
-        let overlay = Overlay::new_in(fresh(), Gen(2), Plant::None, alloc).expect("open overlay");
-        let key = overlay.row(reader).expect("owned header").expect("reader").key;
+        let overlay = Overlay::new_in(fresh(), Gen(2), Plant::None, alloc).require("open overlay");
+        let key = overlay.row(reader).require("owned header").require("reader").key;
         assert_eq!(crate::View::from_overlay(&overlay).hit(reader, key), None);
         assert!(matches!(overlay.first_moved(reader, false), Err(EngineError::Last { .. })));
-        let mut overlay = Overlay::new_in(fresh(), Gen(2), Plant::None, alloc).expect("open overlay");
+        let mut overlay = Overlay::new_in(fresh(), Gen(2), Plant::None, alloc).require("open overlay");
         assert!(matches!(overlay.saw(reader, id, ABSENT), Err(EngineError::Last { .. })));
         let reads = Vec::from_slice_in(&[(id, ABSENT)], alloc);
         overlay.put_row(reader, mk_row(reader, Stage::Bodies, file, reads, alloc));

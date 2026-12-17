@@ -16,6 +16,25 @@ impl Lower<'_> {
         self.expr_with(e, ThinVec::new(), None)
     }
 
+    fn call_arg(&self, arg: ra::CallArg<'_>) -> Box<ast::Expr> {
+        match arg {
+            ra::CallArg::Positional(expr) => self.expr(expr),
+            ra::CallArg::Named(field) => {
+                let (Some(name), Some(expr)) = (field.name_ref(), field.expr()) else {
+                    return self.expr_err(self.nsp(field.syntax()));
+                };
+                let mut value = self.expr(expr);
+                // Field attributes precede the label, even for binary values
+                // whose own attributes may belong to their left operand.
+                let mut attrs = self.outer_attrs(field.syntax());
+                attrs.extend(value.attrs);
+                value.attrs = attrs;
+                value.label = Some(self.name_ref(name));
+                value
+            }
+        }
+    }
+
     /// `form` at `span`, which the formatter cannot format yet: refused, an error expression.
     fn comptime_unsupported(&self, span: Span, form: &str) -> Box<ast::Expr> {
         // alloc: the refusal's message, an error path
@@ -46,6 +65,7 @@ impl Lower<'_> {
         attrs: ast::AttrVec,
     ) -> Box<ast::Expr> {
         Box::new(ast::Expr {
+            label: None,
             id: DUMMY_NODE_ID,
             kind,
             span,
@@ -130,7 +150,7 @@ impl Lower<'_> {
             ra::Expr::CallExpr(c) => {
                 let args = c
                     .arg_list()
-                    .map(|l| l.args().map(|a| self.expr(a)).collect())
+                    .map(|l| l.call_args().map(|arg| self.call_arg(arg)).collect())
                     .unwrap_or_default();
                 ast::ExprKind::Call(self.opt_expr(c.expr(), span), args)
             }
@@ -266,7 +286,7 @@ impl Lower<'_> {
                 let receiver = self.opt_expr(m.receiver(), span);
                 let list = m.arg_list();
                 let call_args = list
-                    .map(|l| l.args().map(|a| self.expr(a)).collect())
+                    .map(|l| l.call_args().map(|arg| self.call_arg(arg)).collect())
                     .unwrap_or_default();
                 let hi = list.map(|l| self.nsp(l.syntax())).unwrap_or(span);
                 ast::ExprKind::MethodCall(Box::new(ast::MethodCall {
@@ -663,10 +683,8 @@ impl Lower<'_> {
         let fn_arg_span = self.nsp(params.syntax());
         let inputs = params.params().map(|p| self.closure_param(p)).collect();
         let output = self.ret_ty(c.ret_type(), fn_arg_span);
-        let decl_hi = match &output {
-            ast::FnRetTy::Ty(ty) => ty.span,
-            ast::FnRetTy::Default(_) => fn_arg_span,
-        };
+        let effects = c.effect_row().map(|row| self.effect_row(row));
+        let decl_hi = effects.as_ref().map_or(output.span(), |row| row.span);
         let body = self.opt_expr(c.body(), span);
         let closure_span = lo.to(body.span);
         let closure = ast::Closure {
@@ -675,7 +693,7 @@ impl Lower<'_> {
             constness,
             coroutine_marker,
             movability,
-            fn_decl: Box::new(ast::FnDecl { inputs, output }),
+            fn_decl: Box::new(ast::FnDecl { inputs, output, effects }),
             body,
             fn_decl_span: lo.to(decl_hi),
             fn_arg_span,
@@ -1003,7 +1021,10 @@ pub(super) fn range_op(node: ra::Node<'_>) -> Option<ra::Token<'_>> {
 }
 
 fn bin_op(op: ra::BinaryOp) -> Option<ast::BinOpKind> {
-    use ast::BinOpKind::*;
+    use ast::BinOpKind::{
+        Add, And, BitAnd, BitOr, BitXor, Div, Eq, Ge, Gt, Le, Lt, Mul, Ne, Or, Pipe, Rem, Shl,
+        Shr, Sub,
+    };
     use ra::{ArithOp, BinaryOp, CmpOp, LogicOp, Ordering};
     Some(match op {
         BinaryOp::ArithOp(ArithOp::Add) => Add,
@@ -1030,7 +1051,10 @@ fn bin_op(op: ra::BinaryOp) -> Option<ast::BinOpKind> {
 }
 
 fn assign_op(op: ra::ArithOp) -> ast::AssignOpKind {
-    use ast::AssignOpKind::*;
+    use ast::AssignOpKind::{
+        AddAssign, BitAndAssign, BitOrAssign, BitXorAssign, DivAssign, MulAssign, RemAssign,
+        ShlAssign, ShrAssign, SubAssign,
+    };
     use ra::ArithOp;
     match op {
         ArithOp::Add => AddAssign,

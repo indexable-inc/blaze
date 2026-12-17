@@ -323,7 +323,7 @@ impl NoteKind {
     }
 
     fn from_code(code: u8) -> Option<NoteKind> {
-        use Malformed::*;
+        use Malformed::{Cfg, Control, Env, Flags, LinkArgBin, LinkLib, LinkSearch, Metadata, NoValue, NotUtf8, RerunPath};
         const ALL: [Malformed; 11] = [NoValue, NotUtf8, Cfg, Env, LinkSearch, LinkLib, LinkArgBin, Metadata, Flags, Control, RerunPath];
         match code {
             0 => Some(NoteKind::Unknown),

@@ -14,6 +14,7 @@ use blaze_build_script::key::CMode;
 use blaze_own::cap::String as CapString;
 use blaze_record::Digest;
 
+use crate::TestValue;
 use crate::{
     fact_pins::{FactNow, UserlandText, command_spawn_setting, fact_now, linux_pinned_setting, pinned_setting, read_now},
     guarded::{format_scratch, guard},
@@ -37,10 +38,10 @@ fn setting(product_version: &str, build_version: &str, darwin_release: &str) -> 
 /// The reply the shim reads back: code, stdout, stderr.
 fn reply(bytes: &[u8]) -> (i32, Vec<u8>, Vec<u8>) {
     let word = |at: usize| {
-        let value = u32::from_le_bytes(bytes[at..at + 4].try_into().expect("four bytes"));
-        usize::try_from(value).expect("word fits usize")
+        let value = u32::from_le_bytes(bytes[at..at + 4].try_into().required("four bytes"));
+        usize::try_from(value).required("word fits usize")
     };
-    let code = i32::from_le_bytes(bytes[0..4].try_into().expect("four bytes"));
+    let code = i32::from_le_bytes(bytes[0..4].try_into().required("four bytes"));
     let out_len = word(4);
     let stdout = bytes[8..8 + out_len].to_vec();
     let err_len = word(8 + out_len);
@@ -57,11 +58,11 @@ fn fact_pins_libusb1_sys_pkg_config_is_answered_with_pins() {
     let mut sandbox = ScriptSandbox::new(std::sync::Arc::clone(&script));
     sandbox.spawn(&shim(&LIBUSB, false, &[], None, b"", [2, 2])).unwrap_or_else(|stop| panic!("refused: {}", stop.0));
     let (code, stdout, stderr) = reply(&sandbox.reply);
-    let stderr = String::from_utf8(stderr).expect("utf-8");
+    let stderr = String::from_utf8(stderr).required("utf-8");
     assert_eq!((code, stdout.as_slice()), (1, &b""[..]));
     assert!(stderr.starts_with("Package libusb-1.0 was not found in the pkg-config search path.\n"), "{stderr}");
     assert!(stderr.ends_with("Package 'libusb-1.0', required by 'virtual:world', not found\n"), "{stderr}");
-    let read = sandbox.reads.iter().find(|read| read.subject == LIBUSB_SUBJECT).expect("the fact is in the read list");
+    let read = sandbox.reads.iter().find(|read| read.subject == LIBUSB_SUBJECT).required("the fact is in the read list");
     assert_eq!(FactNow::Answer(read.digest), fact_now(LIBUSB_SUBJECT, script.spawn_setting.pins.as_ref(), blaze_own::testing::heap().alloc()));
 }
 
@@ -90,8 +91,8 @@ fn fact_pins_reads_are_answered_again_under_todays_pins() {
     sandbox.spawn(&shim(&["sw_vers", "-productVersion"], false, &[], None, b"", [2, 2])).unwrap_or_else(|stop| panic!("refused: {}", stop.0));
     assert_eq!(reply(&sandbox.reply).1, b"27.0.1\n");
     let subject = "sw_vers\n-productVersion";
-    let read = sandbox.reads.iter().find(|read| read.subject == subject).expect("the fact is in the read list");
-    let recorded = read.digest.expect("an answered fact has a digest");
+    let read = sandbox.reads.iter().find(|read| read.subject == subject).required("the fact is in the read list");
+    let recorded = read.digest.required("an answered fact has a digest");
 
     let tree = Tree::Mem { files: std::sync::Arc::new(Vec::new()), submodules: std::sync::Arc::from([]), git: None };
     assert_eq!(read_now(&tree, subject, today.pins.as_ref(), alloc), Some(Digest::Is(recorded)));
@@ -112,7 +113,7 @@ fn linux_arm64_command_spawn_setting_answers_cc_and_pkg_config_and_refuses_sw_ve
 
     sandbox.spawn(&shim(&["cc", "--version"], false, &[], None, b"", [2, 2])).unwrap_or_else(|stop| panic!("refused: {}", stop.0));
     let (code, stdout, _) = reply(&sandbox.reply);
-    let stdout = String::from_utf8(stdout).expect("utf-8");
+    let stdout = String::from_utf8(stdout).required("utf-8");
     assert_eq!(code, 0);
     assert!(stdout.contains("Target: aarch64-unknown-linux-gnu\n"), "{stdout}");
 

@@ -18,6 +18,7 @@ use blaze_ids::ContentId;
 use blaze_own::testing::Counting;
 use blaze_own::{Alloc, Erased, SharedAlloc};
 
+use crate::TestValue;
 use super::{answer_len, list_pieces, open, produced_of, row_bytes};
 use crate::record::{DirStore, native_world};
 
@@ -32,10 +33,10 @@ fn counting() -> &'static Erased<Counting<SharedAlloc<'static>>> {
 /// A run's answer with every part a row holds: tokens with origins, two reads, both kinds of
 /// diagnostic and their text, in `alloc`.
 fn produced(alloc: Alloc<'static>) -> Produced<'static> {
-    let tokens = lex("struct S { a: u32, b: (u8, [u16; 4]) } impl S { fn f() {} }", EDITION, alloc).expect("lexes");
+    let tokens = lex("struct S { a: u32, b: (u8, [u16; 4]) } impl S { fn f() {} }", EDITION, alloc).required("lexes");
     let mut reads = Reads::new_in(alloc);
-    reads.push(ReadKind::Env, "CARGO_PKG_NAME", ReadAnswer::Digest(ContentId::of("table once test", b"name"))).expect("a read");
-    reads.push(ReadKind::Env, "ABSENT", ReadAnswer::Absent).expect("a read");
+    reads.push(ReadKind::Env, "CARGO_PKG_NAME", ReadAnswer::Digest(ContentId::of("table once test", b"name"))).required("a read");
+    reads.push(ReadKind::Env, "ABSENT", ReadAnswer::Absent).required("a read");
     let text: &[u8] = b"a note on S; the macro panicked";
     let mut out = with alloc = alloc { crate::record::new_produced(tokens, reads) };
     for at in 0..out.tokens.len() {
@@ -53,7 +54,7 @@ fn table_once_a_row_is_two_blocks_of_their_own_length() {
     let produced = produced(alloc);
     let dir = std::env::temp_dir().join(std::format!("blaze-proc-macro-table-once-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("a temporary folder");
+    std::fs::create_dir_all(&dir).required("a temporary folder");
     let (io, root) = native_world(&dir).unwrap_or_else(|error| panic!("the world over {}: {error}", dir.display()));
     let store = DirStore::expansions(io.spawner(), io.boot().ok(), &root);
     let counting = counting();
@@ -75,7 +76,7 @@ fn table_once_a_row_is_two_blocks_of_their_own_length() {
     let live = counting.inner().live() - live_before;
     let bytes = counting.inner().live_bytes() - bytes_before;
     let mut list_len = 0usize;
-    list_pieces(&produced.reads, |piece| list_len += piece.len()).expect("keepable");
+    list_pieces(&produced.reads, |piece| list_len += piece.len()).required("keepable");
     let floor = list_len + answer_len(&produced);
     assert_eq!(made, 2, "a row's parts were grown, not made once");
     assert_eq!(live, 2, "a row is two blocks held until the keep");
@@ -83,12 +84,12 @@ fn table_once_a_row_is_two_blocks_of_their_own_length() {
 
     // Oracle: the pending row's bytes are the one encoding's, and decode back to the run.
     let pending = results.pending(&store).unwrap_or_else(|error| panic!("pending: {error}"));
-    let row = pending.rows.0.iter().find(|row| row.key == base).expect("the row is pending");
-    let whole = row_bytes(&produced).expect("keepable");
+    let row = pending.rows.0.iter().find(|row| row.key == base).required("the row is pending");
+    let whole = row_bytes(&produced).required("keepable");
     let (list, answer) = whole.split_at(row.list.0.len());
     assert!(list == row.list.0.as_slice() && answer == row.answer.0.as_slice(), "the row's bytes are not row_bytes'");
-    let back = produced_of(row.list.0.as_slice(), row.answer.0.as_slice(), EDITION, alloc).expect("the row decodes");
-    assert_eq!(row_bytes(&back).expect("keepable"), whole, "the row decoded and encoded again is other bytes");
+    let back = produced_of(row.list.0.as_slice(), row.answer.0.as_slice(), EDITION, alloc).required("the row decodes");
+    assert_eq!(row_bytes(&back).required("keepable"), whole, "the row decoded and encoded again is other bytes");
     drop(pending);
     let _ = std::fs::remove_dir_all(&dir);
 }

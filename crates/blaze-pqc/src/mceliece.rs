@@ -1075,7 +1075,7 @@ mod tests {
 
     fn alloc_pk() -> Box<[u8; MCELIECE_348864_PK_LEN]> {
         let slice = vec![0u8; MCELIECE_348864_PK_LEN].into_boxed_slice();
-        slice.try_into().expect("exact pk length")
+        crate::ok(slice.try_into(), "exact pk length")
     }
 
     fn expected_reject_secret(
@@ -1140,7 +1140,7 @@ mod tests {
             reader.read(&mut beta_bytes);
             let mut beta = [0u16; MCELIECE_348864_T];
             for (dst, chunk) in beta.iter_mut().zip(beta_bytes.chunks_exact(2)) {
-                let pair: [u8; 2] = chunk.try_into().expect("2-byte chunk");
+                let pair: [u8; 2] = crate::ok(chunk.try_into(), "2-byte chunk");
                 *dst = u16::from_le_bytes(pair) & GF_MASK;
             }
 
@@ -1183,12 +1183,12 @@ mod tests {
         let mut sk = McEliece348864SecretKey::zeroed();
         let seed = [0x42u8; 32];
 
-        keygen_into(&seed, &mut pk, &mut sk, &mut scratch).expect("keygen succeeds");
+        crate::ok(keygen_into(&seed, &mut pk, &mut sk, &mut scratch), "keygen succeeds");
         assert!(pk.iter().any(|&b| b != 0), "public key should be nonzero");
         assert_eq!(format!("{sk:?}"), "McEliece348864SecretKey([REDACTED])");
 
         // Secret key serialization round-trip and length error checks.
-        let sk_rt = McEliece348864SecretKey::from_bytes(sk.as_bytes()).expect("valid sk bytes");
+        let sk_rt = crate::ok(McEliece348864SecretKey::from_bytes(sk.as_bytes()), "valid sk bytes");
         for offset in [super::SK_G_OFFSET + 1, MCELIECE_348864_SK_LEN - 1] {
             let mut malformed = *sk.as_bytes();
             malformed[offset] |= 0x10;
@@ -1212,7 +1212,7 @@ mod tests {
         assert_ne!(ct1, ct2);
         assert_ne!(ss_enc1, ss_enc2);
 
-        let ct1_rt = McEliece348864Ciphertext::from_bytes(ct1.as_bytes()).expect("valid ct bytes");
+        let ct1_rt = crate::ok(McEliece348864Ciphertext::from_bytes(ct1.as_bytes()), "valid ct bytes");
         let ss_dec1 = decapsulate(&sk_rt, &ct1_rt);
         let ss_dec2 = decapsulate(&sk_rt, &ct2);
         assert_eq!(ss_enc1, ss_dec1);
@@ -1224,7 +1224,7 @@ mod tests {
         let mut scratch = Box::<KeygenScratch>::default();
         let mut pk = alloc_pk();
         let mut sk = McEliece348864SecretKey::zeroed();
-        keygen_into(&[0x7au8; 32], &mut pk, &mut sk, &mut scratch).expect("keygen succeeds");
+        crate::ok(keygen_into(&[0x7au8; 32], &mut pk, &mut sk, &mut scratch), "keygen succeeds");
 
         let (ct, ss_enc) = encapsulate(&pk, &[0x99u8; 32]);
         assert_eq!(decapsulate(&sk, &ct), ss_enc);
@@ -1232,7 +1232,7 @@ mod tests {
         // Flip 1 bit in the 96-byte ciphertext -> deterministic implicit rejection != ss_enc.
         let mut bad_bytes_a = *ct.as_bytes();
         bad_bytes_a[0] ^= 0x01;
-        let bad_ct_a = McEliece348864Ciphertext::from_bytes(&bad_bytes_a).expect("valid ct len");
+        let bad_ct_a = crate::ok(McEliece348864Ciphertext::from_bytes(&bad_bytes_a), "valid ct len");
         let ss_rej_a1 = decapsulate(&sk, &bad_ct_a);
         let ss_rej_a2 = decapsulate(&sk, &bad_ct_a);
         assert_ne!(ss_rej_a1, ss_enc);
@@ -1242,7 +1242,7 @@ mod tests {
         // Flipping a different bit must yield a distinct deterministic rejection secret.
         let mut bad_bytes_b = *ct.as_bytes();
         bad_bytes_b[MCELIECE_348864_CT_LEN - 1] ^= 0x80;
-        let bad_ct_b = McEliece348864Ciphertext::from_bytes(&bad_bytes_b).expect("valid ct len");
+        let bad_ct_b = crate::ok(McEliece348864Ciphertext::from_bytes(&bad_bytes_b), "valid ct len");
         let ss_rej_b = decapsulate(&sk, &bad_ct_b);
         assert_ne!(ss_rej_b, ss_enc);
         assert_ne!(ss_rej_b, ss_rej_a1);
@@ -1254,12 +1254,12 @@ mod tests {
         let mut scratch = Box::<KeygenScratch>::default();
         let mut pk = alloc_pk();
         let mut sk = McEliece348864SecretKey::zeroed();
-        keygen_into(&[0xc3u8; 32], &mut pk, &mut sk, &mut scratch).expect("keygen succeeds");
+        crate::ok(keygen_into(&[0xc3u8; 32], &mut pk, &mut sk, &mut scratch), "keygen succeeds");
 
         let (ct, _ss_enc) = encapsulate(&pk, &[0x5du8; 32]);
         let mut bad_bytes = *ct.as_bytes();
         bad_bytes[17] ^= 0x04;
-        let bad_ct = McEliece348864Ciphertext::from_bytes(&bad_bytes).expect("valid ct len");
+        let bad_ct = crate::ok(McEliece348864Ciphertext::from_bytes(&bad_bytes), "valid ct len");
 
         let expected_rej = expected_reject_secret(&sk, &bad_ct);
         let honest = decapsulate(&sk, &bad_ct);
@@ -1275,7 +1275,7 @@ mod tests {
         );
 
         let zero_ct =
-            McEliece348864Ciphertext::from_bytes(&[0u8; MCELIECE_348864_CT_LEN]).expect("zero ct");
+            crate::ok(McEliece348864Ciphertext::from_bytes(&[0u8; MCELIECE_348864_CT_LEN]), "zero ct");
         let zero_expected_rej = expected_reject_secret(&sk, &zero_ct);
         assert_eq!(decapsulate(&sk, &zero_ct).as_bytes(), &zero_expected_rej);
         let planted_zero = decapsulate_inner(&sk, &zero_ct, true);

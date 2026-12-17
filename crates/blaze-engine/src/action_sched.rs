@@ -2276,7 +2276,14 @@ mod tests {
     use blaze_own::testing::heap;
     use blaze_sim::{Broken, Config as SimConfig, Tape, check, controls};
 
-    use super::*;
+    use super::{
+        ActionExecutor, ActionFailCode, ActionGraph, ActionGraphBuilder, ActionId, ActionKind, ActionNode,
+        ActionScheduler, Alloc, AtomicBool, AtomicU32, AtomicU64, BridgePlan, ChaseLevDeque, Clock,
+        DeltaEntry, DropWith, FinalizedDeltas, Ordering, ParallelScope, PayloadSlice, ResultDigest,
+        SchedConfig, SchedError, SchedPlant, SharedAlloc, Steal, Vec, WorkerDeltaSlab, WorkerPicker,
+        YieldPolicy, ZeroClock, hint, init_run_state,
+    };
+    use crate::test_support::Require;
 
     struct StdThreadScope;
 
@@ -2325,7 +2332,7 @@ mod tests {
 
     fn action_digest(kind: ActionKind, item_idx: u32) -> ResultDigest {
         let mut buf = [0u8; 8];
-        buf[0] = u8::try_from(kind.index()).expect("kind index fits u8");
+        buf[0] = u8::try_from(kind.index()).require("kind index fits u8");
         buf[4..8].copy_from_slice(&item_idx.to_le_bytes());
         key::digest("action_sched_test_digest", &buf)
     }
@@ -2338,23 +2345,23 @@ mod tests {
         with alloc = alloc {
             let mut b = ActionGraphBuilder::new();
             let items: u32 = 200;
-            let mut outlines = StdVec::with_capacity(usize::try_from(items).expect("fits"));
-            let mut heads = StdVec::with_capacity(usize::try_from(items).expect("fits"));
-            let mut bodies = StdVec::with_capacity(usize::try_from(items).expect("fits"));
+            let mut outlines = StdVec::with_capacity(usize::try_from(items).require("fits"));
+            let mut heads = StdVec::with_capacity(usize::try_from(items).require("fits"));
+            let mut bodies = StdVec::with_capacity(usize::try_from(items).require("fits"));
 
             for i in 0..items {
                 let partition = i % partition_count;
                 let tag = (u64::from(partition) << 32) | u64::from(i);
                 let weight = 512u32.saturating_add((i.wrapping_mul(97)) % 8192);
-                let o = b.add_action(ActionKind::OutlineChunk, weight, tag).expect("o");
-                let r = b.add_action(ActionKind::ResolveItem, weight / 2 + 1, tag).expect("r");
-                let h = b.add_action(ActionKind::CheckHead, weight / 2 + 1, tag).expect("h");
-                let bd = b.add_action(ActionKind::CheckBody, weight, tag).expect("bd");
-                let em = b.add_action(ActionKind::EmitCode, weight * 2, tag).expect("em");
-                b.add_dep(o, r).expect("o->r");
-                b.add_dep(r, h).expect("r->h");
-                b.add_dep(h, bd).expect("h->bd");
-                b.add_dep(bd, em).expect("bd->em");
+                let o = b.add_action(ActionKind::OutlineChunk, weight, tag).require("o");
+                let r = b.add_action(ActionKind::ResolveItem, weight / 2 + 1, tag).require("r");
+                let h = b.add_action(ActionKind::CheckHead, weight / 2 + 1, tag).require("h");
+                let bd = b.add_action(ActionKind::CheckBody, weight, tag).require("bd");
+                let em = b.add_action(ActionKind::EmitCode, weight * 2, tag).require("em");
+                b.add_dep(o, r).require("o->r");
+                b.add_dep(r, h).require("r->h");
+                b.add_dep(h, bd).require("h->bd");
+                b.add_dep(bd, em).require("bd->em");
                 outlines.push(o);
                 heads.push(h);
                 bodies.push(bd);
@@ -2362,18 +2369,18 @@ mod tests {
 
             // Cross-item dependencies (item i's body depends on item (i - 1)'s head and
             // item (i / 2)'s head) plus a fan-out root edge from outline 0 to force stealing!
-            for i in 1..usize::try_from(items).expect("fits") {
-                b.add_dep(heads[i - 1], bodies[i]).expect("cross head->body");
+            for i in 1..usize::try_from(items).require("fits") {
+                b.add_dep(heads[i - 1], bodies[i]).require("cross head->body");
                 if i >= 2 {
-                    b.add_dep(heads[i / 2], bodies[i]).expect("tree head->body");
+                    b.add_dep(heads[i / 2], bodies[i]).require("tree head->body");
                 }
                 // Concentrate wake fan-out on outline 0 so worker 0 pushes a burst and idle
                 // peers deterministically steal from its deque.
                 if i < 64 {
-                    b.add_dep(outlines[0], outlines[i]).expect("burst root");
+                    b.add_dep(outlines[0], outlines[i]).require("burst root");
                 }
             }
-            b.build().expect("valid 1000-action DAG")
+            b.build().require("valid 1000-action DAG")
         }
     }
 
@@ -2399,11 +2406,11 @@ mod tests {
             payload_out: &mut Vec<u8>,
             alloc: Alloc<'_>,
         ) -> Result<ResultDigest, ActionFailCode> {
-            let idx = usize::try_from(node.id.0).expect("fits");
+            let idx = usize::try_from(node.id.0).require("fits");
             self.seen_counts[idx].fetch_add(1, Ordering::AcqRel);
             // Semantic identity depends ONLY on `(kind, item_idx)` (low 32 bits of tag),
             // never on which crate/file partition hosted the item!
-            let item_idx = u32::try_from(node.payload_tag & 0xFFFF_FFFF).expect("masked u32");
+            let item_idx = u32::try_from(node.payload_tag & 0xFFFF_FFFF).require("masked u32");
             let digest = action_digest(node.kind, item_idx);
             // Small deterministic spin so multi-threaded peers overlap and steal work reliably.
             let mut acc = u64::from(item_idx).wrapping_mul(0x9E37_79B9_7F4A_7C15);
@@ -2510,21 +2517,21 @@ mod tests {
             panic!("split action index build must succeed");
         };
         for id in 0..1000usize {
-            let m_ref = mega_idx[id].expect("mega action indexed");
-            let s_ref = split_idx[id].expect("split action indexed");
-            let m_entry = mega_out.deltas.entry_by_ref(m_ref).expect("mega entry");
-            let s_entry = split_out.deltas.entry_by_ref(s_ref).expect("split entry");
+            let m_ref = mega_idx[id].require("mega action indexed");
+            let s_ref = split_idx[id].require("split action indexed");
+            let m_entry = mega_out.deltas.entry_by_ref(m_ref).require("mega entry");
+            let s_entry = split_out.deltas.entry_by_ref(s_ref).require("split entry");
             assert_eq!(m_entry.action, s_entry.action);
             assert_eq!(m_entry.kind.index(), s_entry.kind.index());
             assert_eq!(m_entry.digest, s_entry.digest, "action {id} digest must be partition-invariant");
             let m_bytes = mega_out
                 .deltas
-                .payload_of(usize::try_from(m_ref.worker_id).expect("fits"), m_entry.payload)
-                .expect("mega payload");
+                .payload_of(usize::try_from(m_ref.worker_id).require("fits"), m_entry.payload)
+                .require("mega payload");
             let s_bytes = split_out
                 .deltas
-                .payload_of(usize::try_from(s_ref.worker_id).expect("fits"), s_entry.payload)
-                .expect("split payload");
+                .payload_of(usize::try_from(s_ref.worker_id).require("fits"), s_entry.payload)
+                .require("split payload");
             assert_eq!(m_bytes, s_bytes, "action {id} payload bytes must be partition-invariant");
         }
 
@@ -2567,7 +2574,7 @@ mod tests {
                 self.fast_emit_done.fetch_add(1, Ordering::AcqRel);
             }
 
-            let digest = action_digest(node.kind, u32::try_from(chain).expect("small chain"));
+            let digest = action_digest(node.kind, u32::try_from(chain).require("small chain"));
             with alloc = alloc {
                 payload_out.try_extend_from_slice(&digest.0[..4])
             }
@@ -2585,14 +2592,14 @@ mod tests {
             let mut plan = BridgePlan::new();
             for chain in 0u64..8 {
                 let w = if chain == 0 { 100_000 } else { 1_000 };
-                let o = plan.add_outline_chunk(chain, w).expect("o");
-                let r = plan.add_resolve_item(chain, o, w).expect("r");
-                let h = plan.add_check_head(chain, r, w).expect("h");
-                let b = plan.add_check_body(chain, h, w).expect("b");
-                let l = plan.add_lower_air(chain, b, w).expect("l");
-                let _e = plan.add_emit_code(chain, l, w).expect("e");
+                let o = plan.add_outline_chunk(chain, w).require("o");
+                let r = plan.add_resolve_item(chain, o, w).require("r");
+                let h = plan.add_check_head(chain, r, w).require("h");
+                let b = plan.add_check_body(chain, h, w).require("b");
+                let l = plan.add_lower_air(chain, b, w).require("l");
+                let _e = plan.add_emit_code(chain, l, w).require("e");
             }
-            plan.into_graph().expect("valid 8-chain graph")
+            plan.into_graph().require("valid 8-chain graph")
         };
         assert_eq!(graph.len(), 48);
 
@@ -2641,7 +2648,7 @@ mod tests {
             panic!("deque allocation must succeed");
         };
 
-        let mut claims = StdVec::with_capacity(usize::try_from(TOTAL_ITEMS).expect("fits"));
+        let mut claims = StdVec::with_capacity(usize::try_from(TOTAL_ITEMS).require("fits"));
         for _ in 0..TOTAL_ITEMS {
             claims.push(AtomicU32::new(0));
         }
@@ -2660,7 +2667,7 @@ mod tests {
         thread::scope(|s| {
             let _done = OwnerDone(&owner_done);
             // Guarantee both paths even if the owner runs uninterrupted.
-            deque.push(ActionId(0)).expect("initial slot");
+            deque.push(ActionId(0)).require("initial slot");
             assert_eq!(deque.pop(), Some(ActionId(0)));
             claims[0].fetch_add(1, Ordering::AcqRel);
             owner_pops.fetch_add(1, Ordering::Relaxed);
@@ -2671,7 +2678,7 @@ mod tests {
                     loop {
                         match deque.steal() {
                             Steal::Success(id) => {
-                                let idx = usize::try_from(id.0).expect("fits");
+                                let idx = usize::try_from(id.0).require("fits");
                                 claims[idx].fetch_add(1, Ordering::AcqRel);
                                 thief_steals.fetch_add(1, Ordering::Relaxed);
                             }
@@ -2682,7 +2689,7 @@ mod tests {
                                 if owner_done.load(Ordering::Acquire) && deque.is_approx_empty() {
                                     match deque.steal() {
                                         Steal::Success(id) => {
-                                            let idx = usize::try_from(id.0).expect("fits");
+                                            let idx = usize::try_from(id.0).require("fits");
                                             claims[idx].fetch_add(1, Ordering::AcqRel);
                                             thief_steals.fetch_add(1, Ordering::Relaxed);
                                             continue;
@@ -2710,7 +2717,7 @@ mod tests {
                     let id = ActionId(next);
                     while deque.push(id).is_err() {
                         if let Some(popped) = deque.pop() {
-                            let idx = usize::try_from(popped.0).expect("fits");
+                            let idx = usize::try_from(popped.0).require("fits");
                             claims[idx].fetch_add(1, Ordering::AcqRel);
                             owner_pops.fetch_add(1, Ordering::Relaxed);
                         } else {
@@ -2720,18 +2727,18 @@ mod tests {
                     next += 1;
                 }
                 if let Some(popped) = deque.pop() {
-                    let idx = usize::try_from(popped.0).expect("fits");
+                    let idx = usize::try_from(popped.0).require("fits");
                     claims[idx].fetch_add(1, Ordering::AcqRel);
                     owner_pops.fetch_add(1, Ordering::Relaxed);
                 }
             }
             while let Some(popped) = deque.pop() {
-                let idx = usize::try_from(popped.0).expect("fits");
+                let idx = usize::try_from(popped.0).require("fits");
                 claims[idx].fetch_add(1, Ordering::AcqRel);
                 owner_pops.fetch_add(1, Ordering::Relaxed);
             }
             // Only thieves can claim this item, published before OwnerDone's release.
-            deque.push(ActionId(TOTAL_ITEMS - 1)).expect("drained deque");
+            deque.push(ActionId(TOTAL_ITEMS - 1)).require("drained deque");
         });
 
         for (i, claim) in claims.iter().enumerate() {
@@ -2820,7 +2827,7 @@ mod tests {
             payload_out: &mut Vec<u8>,
             alloc: Alloc<'_>,
         ) -> Result<ResultDigest, ActionFailCode> {
-            let idx = usize::try_from(node.id.0).expect("fits");
+            let idx = usize::try_from(node.id.0).require("fits");
             let seq = self.order_seq.fetch_add(1, Ordering::AcqRel);
             self.exec_order[idx].store(seq, Ordering::Release);
             self.exec_count[idx].fetch_add(1, Ordering::AcqRel);
@@ -2849,7 +2856,7 @@ mod tests {
         // Draw small-to-medium random DAGs (at least 4 nodes with >= 1 edge so every planted
         // control always triggers a `1 -> 0` wake transition).
         let n_u64 = 4 + tape.below(24, "action count");
-        let n = usize::try_from(n_u64).expect("small");
+        let n = usize::try_from(n_u64).require("small");
         let workers = 1 + tape.index(5, "workers");
         // Tiny hostile deque capacities (2 or 4) force GlobalInjector spilling every seed!
         let deque_cap = if tape.coin("tiny hostile deque cap") { 2 } else { 4 };
@@ -2859,23 +2866,23 @@ mod tests {
             let mut b = ActionGraphBuilder::new();
             for i in 0..n {
                 let kind = ALL_KINDS[tape.index(ALL_KINDS.len(), "action kind")];
-                let weight = u32::try_from(1 + tape.below(4096, "weight")).expect("small");
-                b.add_action(kind, weight, u64::try_from(i).expect("fits"))
-                    .expect("add_action");
+                let weight = u32::try_from(1 + tape.below(4096, "weight")).require("small");
+                b.add_action(kind, weight, u64::try_from(i).require("fits"))
+                    .require("add_action");
             }
             // Guarantee at least one forward edge 0 -> 1 so planted controls always fire.
-            b.add_dep(ActionId(0), ActionId(1)).expect("guaranteed edge");
+            b.add_dep(ActionId(0), ActionId(1)).require("guaranteed edge");
             // Add random forward edges `u < v` (guaranteed acyclic).
             for v in 1..n {
                 let fan_in = tape.index(3.min(v) + 1, "fan-in");
                 for _ in 0..fan_in {
                     let u = tape.index(v, "producer");
-                    let pu = ActionId(u32::try_from(u).expect("fits"));
-                    let cv = ActionId(u32::try_from(v).expect("fits"));
-                    b.add_dep(pu, cv).expect("add_dep");
+                    let pu = ActionId(u32::try_from(u).require("fits"));
+                    let cv = ActionId(u32::try_from(v).require("fits"));
+                    b.add_dep(pu, cv).require("add_dep");
                 }
             }
-            b.build().expect("acyclic graph")
+            b.build().require("acyclic graph")
         };
 
         let cfg = SchedConfig { workers, deque_capacity: deque_cap, seed, max_idle_rounds: 64 };
@@ -2933,9 +2940,9 @@ mod tests {
         // 2. Causal topological order: every producer finished strictly before every consumer.
         for u in 0..n {
             let u_seq = exec.exec_order[u].load(Ordering::Acquire);
-            let u_id = ActionId(u32::try_from(u).expect("fits"));
+            let u_id = ActionId(u32::try_from(u).require("fits"));
             for &dep in graph.dependents_of(u_id) {
-                let v = usize::try_from(dep.0).expect("fits");
+                let v = usize::try_from(dep.0).require("fits");
                 let v_seq = exec.exec_order[v].load(Ordering::Acquire);
                 if u_seq >= v_seq {
                     out.drop_with(alloc);
@@ -2973,8 +2980,8 @@ mod tests {
                     text: format!("action {i} missing from finalized delta index"),
                 }));
             };
-            let entry = out.deltas.entry_by_ref(dref).expect("valid delta ref");
-            let expected = action_digest(graph.nodes()[i].kind, u32::try_from(i).expect("fits"));
+            let entry = out.deltas.entry_by_ref(dref).require("valid delta ref");
+            let expected = action_digest(graph.nodes()[i].kind, u32::try_from(i).require("fits"));
             if entry.digest != expected {
                 index.drop_with(alloc);
                 out.drop_with(alloc);
@@ -3007,11 +3014,11 @@ mod tests {
         with alloc = alloc {
             let mut builder = ActionGraphBuilder::new();
             for weight in [3, 9, 9, 1, 2, 4] {
-                builder.add_action(ActionKind::OutlineChunk, weight, 0).expect("root");
+                builder.add_action(ActionKind::OutlineChunk, weight, 0).require("root");
             }
-            let graph = builder.build().expect("roots");
+            let graph = builder.build().require("roots");
             let cfg = SchedConfig { deque_capacity: 2, ..SchedConfig::new(2) };
-            let (state, slots) = init_run_state(&graph, cfg).expect("queues");
+            let (state, slots) = init_run_state(&graph, cfg).require("queues");
             for (deque, (first, second)) in state.deques.as_slice().iter().zip([(1, 5), (2, 0)]) {
                 assert_eq!(deque.pop(), Some(ActionId(first)));
                 assert_eq!(deque.pop(), Some(ActionId(second)));
@@ -3031,9 +3038,9 @@ mod tests {
         with alloc = alloc {
             let mut plan = BridgePlan::new();
             assert_eq!(plan.add_resolve_item(1, ActionId(0), 1), Err(SchedError::SelfLoop { action: ActionId(0) }));
-            let outline = plan.add_outline_chunk(2, 1).expect("outline");
+            let outline = plan.add_outline_chunk(2, 1).require("outline");
             assert_eq!(outline, ActionId(0));
-            let graph = plan.into_graph().expect("recovered plan");
+            let graph = plan.into_graph().require("recovered plan");
             assert_eq!(graph.len(), 1);
             graph.drop_with(alloc);
         }
@@ -3059,7 +3066,7 @@ mod tests {
                 slabs.drop_with_alloc_elems(alloc);
                 panic!("slab allocation failed");
             }
-            let deltas = FinalizedDeltas::finalize(slabs).expect("slabs");
+            let deltas = FinalizedDeltas::finalize(slabs).require("slabs");
             for (count, expected) in [
                 (1, SchedError::InvalidDelta { action: ActionId(1), action_count: 1 }),
                 (2, SchedError::DuplicateDelta { action: ActionId(1) }),
@@ -3083,7 +3090,7 @@ mod tests {
 
         let self_loop_res = with alloc = alloc {
             let mut b = ActionGraphBuilder::new();
-            let a = b.add_action(ActionKind::OutlineChunk, 64, 0).expect("a");
+            let a = b.add_action(ActionKind::OutlineChunk, 64, 0).require("a");
             let res = b.add_dep(a, a);
             b.drop_with(alloc);
             res
@@ -3092,12 +3099,12 @@ mod tests {
 
         let cycle_res = with alloc = alloc {
             let mut b = ActionGraphBuilder::new();
-            let a = b.add_action(ActionKind::OutlineChunk, 64, 0).expect("a");
-            let c = b.add_action(ActionKind::ResolveItem, 64, 1).expect("c");
-            let d = b.add_action(ActionKind::CheckHead, 64, 2).expect("d");
-            b.add_dep(a, c).expect("a->c");
-            b.add_dep(c, d).expect("c->d");
-            b.add_dep(d, a).expect("d->a");
+            let a = b.add_action(ActionKind::OutlineChunk, 64, 0).require("a");
+            let c = b.add_action(ActionKind::ResolveItem, 64, 1).require("c");
+            let d = b.add_action(ActionKind::CheckHead, 64, 2).require("d");
+            b.add_dep(a, c).require("a->c");
+            b.add_dep(c, d).require("c->d");
+            b.add_dep(d, a).require("d->a");
             b.build()
         };
         match cycle_res {

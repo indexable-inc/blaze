@@ -938,7 +938,11 @@ impl core::fmt::Debug for SlhDsaShake128sKeyPair {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        N, SLH_DSA_SHAKE_128S_SEED_LEN, SLH_DSA_SHAKE_128S_SIG_LEN, SlhDsaError,
+        SlhDsaShake128sKeyPair, SlhDsaShake128sPublicKey, SlhDsaShake128sSecretKey,
+        SlhDsaShake128sSignature,
+    };
 
     #[test]
     fn slh_dsa_shake_128s_round_trip_and_tamper_rejection() {
@@ -947,20 +951,20 @@ mod tests {
             *slot = u8::try_from(i).unwrap_or(0).wrapping_mul(7).wrapping_add(3);
         }
         let kp = SlhDsaShake128sKeyPair::generate(seed);
-        let pk = SlhDsaShake128sPublicKey::from_bytes(kp.public_key().as_bytes()).expect("pk");
-        let sk = SlhDsaShake128sSecretKey::from_bytes(kp.secret_key().as_bytes()).expect("sk");
+        let pk = crate::ok(SlhDsaShake128sPublicKey::from_bytes(kp.public_key().as_bytes()), "pk");
+        let sk = crate::ok(SlhDsaShake128sSecretKey::from_bytes(kp.secret_key().as_bytes()), "sk");
         assert_eq!(sk.public_key(), pk);
 
         let msg = b"blaze post-quantum hash-based signature test";
         let ctx = b"blaze-ctx-v1";
-        let sig = sk.sign(msg, ctx, None).expect("sign");
-        let sig_rt = SlhDsaShake128sSignature::from_bytes(sig.as_bytes()).expect("sig");
+        let sig = crate::ok(sk.sign(msg, ctx, None), "sign");
+        let sig_rt = crate::ok(SlhDsaShake128sSignature::from_bytes(sig.as_bytes()), "sig");
 
         // Valid verification succeeds.
         assert_eq!(pk.verify(msg, ctx, &sig_rt), Ok(()));
 
         // Hedged (randomized) signing produces a different signature that also verifies.
-        let sig_hedged = sk.sign(msg, ctx, Some([0x5au8; 16])).expect("hedged sign");
+        let sig_hedged = crate::ok(sk.sign(msg, ctx, Some([0x5au8; 16])), "hedged sign");
         assert_ne!(sig_hedged.as_bytes(), sig.as_bytes());
         assert_eq!(pk.verify(msg, ctx, &sig_hedged), Ok(()));
 
@@ -995,14 +999,14 @@ mod tests {
         for pos in [0usize, 16, 1000, 3000, SLH_DSA_SHAKE_128S_SIG_LEN - 1] {
             let mut tampered = *sig_rt.as_bytes();
             tampered[pos] ^= 0x01;
-            let bad_sig = SlhDsaShake128sSignature::from_bytes(&tampered).expect("len");
+            let bad_sig = crate::ok(SlhDsaShake128sSignature::from_bytes(&tampered), "len");
             assert_eq!(pk.verify(msg, ctx, &bad_sig), Err(SlhDsaError::VerificationFailed));
         }
 
         // Wrong public key fails.
         let mut wrong_pk_bytes = *pk.as_bytes();
         wrong_pk_bytes[31] ^= 0x01;
-        let wrong_pk = SlhDsaShake128sPublicKey::from_bytes(&wrong_pk_bytes).expect("wrong pk");
+        let wrong_pk = crate::ok(SlhDsaShake128sPublicKey::from_bytes(&wrong_pk_bytes), "wrong pk");
         assert_eq!(wrong_pk.verify(msg, ctx, &sig_rt), Err(SlhDsaError::VerificationFailed));
     }
 }

@@ -562,7 +562,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{DiffLine, LineDiff, Mismatch, ModifiedLines, diff_lines, make_diff};
 
     #[test]
     fn modified_lines_rejects_malformed_chunks() {

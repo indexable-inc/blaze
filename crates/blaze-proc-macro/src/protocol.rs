@@ -134,8 +134,9 @@ impl Method {
 
     #[cfg(test)]
     pub(crate) fn tag(self) -> u8 {
-        let index = METHODS.iter().position(|entry| entry.0 == self).expect("bridge method has a tag");
-        u8::try_from(index).expect("bridge tag fits one byte")
+        use crate::TestValue as _;
+        let index = METHODS.iter().position(|entry| entry.0 == self).required("bridge method has a tag");
+        u8::try_from(index).required("bridge tag fits one byte")
     }
 
     pub fn of(tag: u8) -> Option<Method> {
@@ -145,18 +146,23 @@ impl Method {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{METHODS, Method, SOURCES};
+    use crate::TestValue as _;
+
+    fn source(name: &str) -> &'static str {
+        SOURCES.iter().find(|it| it.0 == name).required(name).1
+    }
 
     /// The names in `with_api!`, in order, from the bridge's `mod.rs`.
     fn api_names() -> impl Iterator<Item = &'static str> {
-        let module = SOURCES.iter().find(|it| it.0 == "mod.rs").unwrap().1;
-        let start = module.find("macro_rules! with_api").unwrap();
+        let module = source("mod.rs");
+        let start = module.find("macro_rules! with_api").required("with_api definition");
         let body = &module[start..];
-        let end = body.find("\n    };\n}").unwrap();
+        let end = body.find("\n    };\n}").required("with_api terminator");
         body[..end]
             .lines()
             .filter_map(|line| line.trim().strip_prefix("fn "))
-            .map(|rest| &rest[..rest.find('(').unwrap()])
+            .map(|rest| &rest[..rest.find('(').required("method arguments")])
     }
 
     #[test]
@@ -167,16 +173,16 @@ mod tests {
             assert_eq!(usize::from(method.tag()), tag);
             assert_eq!(Method::of(method.tag()), Some(*method));
         }
-        assert_eq!(Method::of(u8::try_from(METHODS.len()).unwrap()), None);
+        assert_eq!(Method::of(u8::try_from(METHODS.len()).required("tag fits one byte")), None);
     }
 
     #[test]
     fn the_encodings_the_server_assumes_are_the_bridges() {
-        let module = SOURCES.iter().find(|it| it.0 == "mod.rs").unwrap().1;
-        let rpc = SOURCES.iter().find(|it| it.0 == "rpc.rs").unwrap().1;
-        let client = SOURCES.iter().find(|it| it.0 == "client.rs").unwrap().1;
-        let buffer = SOURCES.iter().find(|it| it.0 == "buffer.rs").unwrap().1;
-        let closure = SOURCES.iter().find(|it| it.0 == "closure.rs").unwrap().1;
+        let module = source("mod.rs");
+        let rpc = source("rpc.rs");
+        let client = source("client.rs");
+        let buffer = source("buffer.rs");
+        let closure = source("closure.rs");
         // `wire.rs`'s tags.
         assert!(module.contains("enum Option<T> {\n        Some(t),\n        None,\n    }"));
         assert!(module.contains("enum Result<T, E> {\n        Ok(t),\n        Err(e),\n    }"));

@@ -6,7 +6,35 @@
 use core::ffi::{c_char, c_int, c_long, c_void};
 use core::mem::offset_of;
 
-use super::*;
+use super::{
+    Dl_info, PTHREAD_COND_INITIALIZER, PTHREAD_MUTEX_INITIALIZER, RLIMIT_NOFILE, RLIM_INFINITY,
+    RTLD_DEFAULT, RUSAGE_SELF, _SC_GETPW_R_SIZE_MAX, _SC_NPROCESSORS_ONLN, _SC_PAGESIZE, dlclose,
+    dlerror, dlopen, geteuid, getpid, getppid, getsid, getuid, passwd, pthread_attr_t,
+    pthread_cond_t, pthread_getspecific, pthread_key_delete, pthread_key_t, pthread_mutex_t,
+    pthread_setspecific, pthread_t, resource_limit, rlim_t, rlimit, rusage, sysconf, system_name,
+    this_thread_stack, thread_id, utsname,
+};
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+use super::pthread_self;
+#[cfg(target_os = "linux")]
+use super::{
+    CPU_SETSIZE, RTLD_GLOBAL, RTLD_LAZY, RTLD_LOCAL, RTLD_NOLOAD, RTLD_NOW, affinity, cpu_set_t,
+    dl_phdr_info, dlsym, set_affinity, set_process_group,
+};
+#[cfg(target_os = "macos")]
+use super::{
+    AT_FDCWD, AT_REMOVEDIR, AT_SYMLINK_FOLLOW, AT_SYMLINK_NOFOLLOW, KERN_SUCCESS, RUSAGE_INFO_V4,
+    RtldFlags, _CS_DARWIN_USER_TEMP_DIR, _SC_CLK_TCK, address_info, key_create, key_delete,
+    mach_msg_type_number_t, mach_port_t, mach_task_basic_info, mach_task_self,
+    proc_fd_list_capacity, proc_fd_socket_info, proc_fd_vnode_path, proc_fdinfo, proc_list_fds,
+    proc_task_info, proc_taskinfo, rusage_info_v4, set_specific, setsid, symbol, sysctl_bytes,
+    thread_basic_info, thread_flavor_t, vinfo_stat, vnode_info, vnode_info_path,
+};
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+use super::{pthread_mach_thread_np, task_basic_info_self, thread_basic_info_of};
+use crate::test_support::ok;
+#[cfg(target_os = "macos")]
+use crate::test_support::some;
 
 use crate::posix::same_shape;
 
@@ -261,7 +289,7 @@ fn this_process_lists_its_own_socket_and_file() {
     use crate::posix::proc::{PROX_FDTYPE_SOCKET, PROX_FDTYPE_VNODE, VREG};
     use crate::{Errno, Path};
 
-    let raw = socket(AF_INET, SOCK_STREAM, 0).unwrap();
+    let raw = ok(socket(AF_INET, SOCK_STREAM, 0));
     // SAFETY: `socket` just returned this descriptor to this test alone.
     let listener = unsafe { OwnedFd::from_raw(raw.raw()) };
     let loopback = sockaddr_in {
@@ -275,36 +303,36 @@ fn this_process_lists_its_own_socket_and_file() {
     // SAFETY: storage is exclusive, large and aligned enough for the padding-free IPv4
     // record. Every bit pattern is valid for the underlying integer fields.
     unsafe { core::ptr::from_mut(&mut at).cast::<sockaddr_in>().write(loopback) };
-    bind(listener.fd(), &at, 16).unwrap();
-    listen(listener.fd(), 1).unwrap();
-    let (bound, len) = getsockname(listener.fd()).unwrap();
-    assert_eq!(usize::try_from(len).expect("socklen"), size_of::<sockaddr_in>());
+    ok(bind(listener.fd(), &at, 16));
+    ok(listen(listener.fd(), 1));
+    let (bound, len) = ok(getsockname(listener.fd()));
+    assert_eq!(ok(usize::try_from(len)), size_of::<sockaddr_in>());
     assert_eq!(c_int::from(bound.ss_family), AF_INET);
     // SAFETY: bound contains a complete IPv4 address and storage is aligned for sockaddr_in.
     let port = u16::from_be(unsafe { core::ptr::from_ref(&bound).cast::<sockaddr_in>().read() }.sin_port);
-    let file = openat(CWD, Path::new(c"/bin/sh"), OpenFlags::READ, 0).unwrap();
+    let file = ok(openat(CWD, Path::new(c"/bin/sh"), OpenFlags::READ, 0));
     let pid = getpid();
 
-    let capacity = proc_fd_list_capacity(pid).unwrap();
+    let capacity = ok(proc_fd_list_capacity(pid));
     let mut fds = [proc_fdinfo::default(); 4096];
     assert!(capacity <= fds.len(), "{capacity} descriptors");
-    let listed = proc_list_fds(pid, &mut fds).unwrap();
+    let listed = ok(proc_list_fds(pid, &mut fds));
     let fds = &fds[..listed];
-    let socket = fds.iter().find(|fd| fd.proc_fd == listener.fd().raw()).expect("the listener is listed");
+    let socket = some(fds.iter().find(|fd| fd.proc_fd == listener.fd().raw()));
     assert_eq!(socket.proc_fdtype, PROX_FDTYPE_SOCKET);
-    let held = fds.iter().find(|fd| fd.proc_fd == file.fd().raw()).expect("the file is listed");
+    let held = some(fds.iter().find(|fd| fd.proc_fd == file.fd().raw()));
     assert_eq!(held.proc_fdtype, PROX_FDTYPE_VNODE);
 
-    let info = proc_fd_socket_info(pid, listener.fd().raw()).unwrap();
-    let tcp = info.psi.tcp().expect("a TCP socket");
+    let info = ok(proc_fd_socket_info(pid, listener.fd().raw()));
+    let tcp = some(info.psi.tcp());
     assert_eq!(tcp.tcpsi_state, 1, "TCPS_LISTEN");
-    assert_eq!(u16::from_be(u16::try_from(tcp.tcpsi_ini.insi_lport).expect("port")), port);
+    assert_eq!(u16::from_be(ok(u16::try_from(tcp.tcpsi_ini.insi_lport))), port);
     assert_ne!(tcp.tcpsi_ini.insi_vflag & crate::posix::proc::INI_IPV4, 0);
     assert_eq!(tcp.tcpsi_ini.insi_laddr[12..], [127, 0, 0, 1]);
     assert_eq!(info.psi.soi_protocol, 6, "IPPROTO_TCP");
     assert_eq!(info.psi.soi_family, AF_INET);
 
-    let vnode = proc_fd_vnode_path(pid, file.fd().raw()).unwrap();
+    let vnode = ok(proc_fd_vnode_path(pid, file.fd().raw()));
     assert_eq!(vnode.pvip.vip_vi.vi_type, VREG);
     assert_eq!(vnode.pvip.path(), b"/bin/sh");
 
@@ -349,7 +377,7 @@ fn the_constants_are_libcs() {
 #[test]
 fn the_linux_constants_are_libcs() {
     use crate::linux::host::Resource;
-    assert_eq!(CPU_SETSIZE, usize::try_from(libc::CPU_SETSIZE).expect("CPU count"));
+    assert_eq!(CPU_SETSIZE, ok(usize::try_from(libc::CPU_SETSIZE)));
     assert_eq!(RTLD_LAZY, libc::RTLD_LAZY);
     assert_eq!(RTLD_NOW, libc::RTLD_NOW);
     assert_eq!(RTLD_NOLOAD, libc::RTLD_NOLOAD);
@@ -359,15 +387,15 @@ fn the_linux_constants_are_libcs() {
     // The `*at` numbers blaze-sys's Linux wrappers already carry.
     assert_eq!(crate::linux::CWD.raw(), libc::AT_FDCWD);
     let resources: &[(Resource, u32, &str)] = &[
-        (Resource::CPU, u32::try_from(libc::RLIMIT_CPU).expect("resource"), "RLIMIT_CPU"),
-        (Resource::FSIZE, u32::try_from(libc::RLIMIT_FSIZE).expect("resource"), "RLIMIT_FSIZE"),
-        (Resource::DATA, u32::try_from(libc::RLIMIT_DATA).expect("resource"), "RLIMIT_DATA"),
-        (Resource::STACK, u32::try_from(libc::RLIMIT_STACK).expect("resource"), "RLIMIT_STACK"),
-        (Resource::CORE, u32::try_from(libc::RLIMIT_CORE).expect("resource"), "RLIMIT_CORE"),
-        (Resource::NPROC, u32::try_from(libc::RLIMIT_NPROC).expect("resource"), "RLIMIT_NPROC"),
-        (Resource::NOFILE, u32::try_from(libc::RLIMIT_NOFILE).expect("resource"), "RLIMIT_NOFILE"),
-        (Resource::MEMLOCK, u32::try_from(libc::RLIMIT_MEMLOCK).expect("resource"), "RLIMIT_MEMLOCK"),
-        (Resource::AS, u32::try_from(libc::RLIMIT_AS).expect("resource"), "RLIMIT_AS"),
+        (Resource::CPU, ok(u32::try_from(libc::RLIMIT_CPU)), "RLIMIT_CPU"),
+        (Resource::FSIZE, ok(u32::try_from(libc::RLIMIT_FSIZE)), "RLIMIT_FSIZE"),
+        (Resource::DATA, ok(u32::try_from(libc::RLIMIT_DATA)), "RLIMIT_DATA"),
+        (Resource::STACK, ok(u32::try_from(libc::RLIMIT_STACK)), "RLIMIT_STACK"),
+        (Resource::CORE, ok(u32::try_from(libc::RLIMIT_CORE)), "RLIMIT_CORE"),
+        (Resource::NPROC, ok(u32::try_from(libc::RLIMIT_NPROC)), "RLIMIT_NPROC"),
+        (Resource::NOFILE, ok(u32::try_from(libc::RLIMIT_NOFILE)), "RLIMIT_NOFILE"),
+        (Resource::MEMLOCK, ok(u32::try_from(libc::RLIMIT_MEMLOCK)), "RLIMIT_MEMLOCK"),
+        (Resource::AS, ok(u32::try_from(libc::RLIMIT_AS)), "RLIMIT_AS"),
     ];
     for &(ours, libcs, name) in resources {
         assert_eq!(ours.0, libcs, "{name}");
@@ -440,12 +468,12 @@ fn the_calls_agree_with_libcs() {
 
         let mut theirs: libc::rlimit = core::mem::zeroed();
         assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut theirs), 0);
-        let ours = resource_limit(RLIMIT_NOFILE).unwrap();
+        let ours = ok(resource_limit(RLIMIT_NOFILE));
         assert_eq!((ours.rlim_cur, ours.rlim_max), (theirs.rlim_cur, theirs.rlim_max));
 
         let mut theirs: libc::utsname = core::mem::zeroed();
         assert_eq!(libc::uname(&raw mut theirs), 0);
-        let ours = system_name().unwrap();
+        let ours = ok(system_name());
         // Linux's fields are bytes, libc's `c_char` (signed on x86-64): compared as bytes.
         assert_eq!(ours.sysname.map(|c| c.to_ne_bytes()), theirs.sysname.map(|c| c.to_ne_bytes()));
         assert_eq!(ours.release.map(|c| c.to_ne_bytes()), theirs.release.map(|c| c.to_ne_bytes()));
@@ -463,12 +491,12 @@ fn the_linux_calls_agree_with_libcs() {
         assert_eq!(host::getpgid(0), Ok(libc::getpgid(0)));
         assert_eq!(host::getsid(0), Ok(libc::getsid(0)));
     }
-    let (cpu, _node) = host::getcpu().expect("getcpu");
-    assert!(usize::try_from(cpu).expect("CPU") < CPU_SETSIZE);
+    let (cpu, _node) = ok(host::getcpu());
+    assert!(ok(usize::try_from(cpu)) < CPU_SETSIZE);
     // A negative group is refused before anything changes, the same as glibc's `setpgid`.
     assert_eq!(set_process_group(0, -1), Err(Errno::Inval));
     // A limit set to what it already is changes nothing and reads back the same.
-    let now = host::prlimit64(0, host::Resource::NOFILE, None).unwrap();
+    let now = ok(host::prlimit64(0, host::Resource::NOFILE, None));
     assert_eq!(host::prlimit64(0, host::Resource::NOFILE, Some(&now)), Ok(now));
     assert_eq!(resource_limit(-1), Err(Errno::Inval));
 }
@@ -477,7 +505,7 @@ fn the_linux_calls_agree_with_libcs() {
 #[test]
 fn a_key_holds_this_threads_value() {
     assert_eq!(key_delete(pthread_key_t::MAX), Err(crate::Errno::Inval));
-    let key = key_create(None).unwrap();
+    let key = ok(key_create(None));
     let local = 0x5eed_usize;
     let value = core::ptr::from_ref(&local).cast::<c_void>();
     // SAFETY: `key` is live, and has no destructor to be called with `value`.
@@ -488,17 +516,17 @@ fn a_key_holds_this_threads_value() {
         // SAFETY: the key remains allocated until after join. This thread has no value.
         unsafe { pthread_getspecific(key) }.is_null()
     }).map(|thread| thread.join());
-    key_delete(key).unwrap();
-    set.unwrap();
+    ok(key_delete(key));
+    ok(set);
     assert_eq!(current, value);
-    assert!(other.unwrap().unwrap());
+    assert!(ok(ok(other)));
 }
 
 #[test]
 fn the_stack_holds_a_local() {
     let local = 0u8;
     let at = (&raw const local).addr();
-    let stack = this_thread_stack().unwrap();
+    let stack = ok(this_thread_stack());
     assert!(stack.low < at && at < stack.high, "{at:#x} outside {stack:x?}");
 }
 
@@ -506,7 +534,7 @@ fn the_stack_holds_a_local() {
 fn the_thread_id_is_the_systems() {
     #[cfg(target_os = "linux")]
     // SAFETY: `gettid` takes nothing and cannot fail.
-    let theirs = u64::try_from(unsafe { libc::gettid() }).expect("thread id");
+    let theirs = ok(u64::try_from(unsafe { libc::gettid() }));
     #[cfg(target_os = "macos")]
     let theirs = {
         let mut id = 0u64;
@@ -521,20 +549,20 @@ fn the_thread_id_is_the_systems() {
 #[test]
 fn the_loader_finds_what_is_loaded() {
     // SAFETY: `RTLD_DEFAULT` is a handle every system has.
-    let found = unsafe { symbol(RTLD_DEFAULT, c"getpid") }.expect("getpid in some image");
-    let info = address_info(found.as_ptr()).expect("getpid's address in an image");
+    let found = some(unsafe { symbol(RTLD_DEFAULT, c"getpid") });
+    let info = some(address_info(found.as_ptr()));
     assert!(!info.dli_fname.is_null());
     // SAFETY: RTLD_DEFAULT is valid for lookups even when the symbol does not exist.
     assert!(unsafe { symbol(RTLD_DEFAULT, c"blaze_sys_no_such_symbol") }.is_none());
     static IMAGE_MARKER: u8 = 1;
-    let here = address_info(core::ptr::from_ref(&IMAGE_MARKER).cast()).expect("this test's own image");
+    let here = some(address_info(core::ptr::from_ref(&IMAGE_MARKER).cast()));
     assert!(!here.dli_fbase.is_null());
 }
 
 #[cfg(target_os = "linux")]
 #[test]
 fn the_affinity_is_libcs() {
-    let ours = affinity().unwrap();
+    let ours = ok(affinity());
     assert!(ours.count() > 0);
     // SAFETY: zero initializes an empty bitset. The call receives exclusive storage of
     // the stated size and must succeed before we read it.
@@ -549,10 +577,10 @@ fn the_affinity_is_libcs() {
         assert_eq!(ours.contains(cpu), libc_has, "cpu {cpu}");
     }
     // SAFETY: `theirs` is an initialized `cpu_set_t`.
-    assert_eq!(ours.count(), u32::try_from(unsafe { libc::CPU_COUNT(&theirs) }).expect("CPU count"));
+    assert_eq!(ours.count(), ok(u32::try_from(unsafe { libc::CPU_COUNT(&theirs) })));
     // Setting the set it has changes nothing.
-    set_affinity(&ours).unwrap();
-    assert_eq!(affinity().unwrap(), ours);
+    ok(set_affinity(&ours));
+    assert_eq!(ok(affinity()), ours);
     let mut set = cpu_set_t::EMPTY;
     assert!(set.insert(3));
     assert!(!set.insert(CPU_SETSIZE));
@@ -565,18 +593,18 @@ fn the_affinity_is_libcs() {
 fn the_task_answers_are_the_kernels() {
     // SAFETY: libc's reads the same `mach_task_self_`, set before `main`.
     assert_eq!(mach_task_self(), unsafe { libc::mach_task_self() });
-    let task = proc_task_info(getpid()).unwrap();
+    let task = ok(proc_task_info(getpid()));
     assert!(task.pti_resident_size > 0);
     #[cfg(target_arch = "aarch64")]
     {
-        let basic = task_basic_info_self().unwrap();
+        let basic = ok(task_basic_info_self());
         assert!({ basic.resident_size } > 0);
         // SAFETY: pthread_self identifies the live caller. Its Mach port is borrowed.
         let me = unsafe { pthread_mach_thread_np(pthread_self()) };
-        let thread = thread_basic_info_of(me).unwrap();
+        let thread = ok(thread_basic_info_of(me));
         assert_eq!(thread.suspend_count, 0);
     }
     let mut buf = [0u8; 1024];
-    assert!(sysctl_bytes(c"kern.ostype", &mut buf).unwrap().is_some_and(|len| len > 1));
-    assert_eq!(sysctl_bytes(c"blaze.no.such.name", &mut buf).unwrap(), None);
+    assert!(ok(sysctl_bytes(c"kern.ostype", &mut buf)).is_some_and(|len| len > 1));
+    assert_eq!(ok(sysctl_bytes(c"blaze.no.such.name", &mut buf)), None);
 }

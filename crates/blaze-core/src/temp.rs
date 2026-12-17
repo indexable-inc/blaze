@@ -208,28 +208,30 @@ fn named(path: &Path, what: &str, e: io::Error) -> io::Error {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{TempDir, io};
+    use crate::ok;
+    #[cfg(unix)]
+    use crate::some;
 
     #[test]
     fn a_collision_leaves_the_existing_directory_intact() {
         let root = TempDir::for_test("temp-collision-");
         let base = root.join("nested/base");
-        let first = TempDir::new_in_with_nonce(&base, "dir-", false, || Ok((1, 1))).unwrap();
+        let first = ok(TempDir::new_in_with_nonce(&base, "dir-", false, || Ok((1, 1))));
         let marker = first.join("marker");
-        std::fs::write(&marker, b"keep").unwrap();
+        ok(std::fs::write(&marker, b"keep"));
         let mut attempt = 0;
-        let sibling = TempDir::new_in_with_nonce(&base, "dir-", false, || {
+        let sibling = ok(TempDir::new_in_with_nonce(&base, "dir-", false, || {
             attempt += 1;
             Ok((attempt, attempt))
-        })
-        .unwrap();
+        }));
         assert_eq!(attempt, 2);
         assert_ne!(first.path(), sibling.path());
         assert_eq!(sibling.path().parent(), Some(base.as_path()));
         drop(sibling);
         let exhausted = TempDir::new_in_with_nonce(&base, "dir-", false, || Ok((1, 1))).unwrap_err();
         assert_eq!(exhausted.kind(), io::ErrorKind::AlreadyExists);
-        assert_eq!(std::fs::read(marker).unwrap(), b"keep");
+        assert_eq!(ok(std::fs::read(marker)), b"keep");
     }
 
     #[test]
@@ -238,7 +240,7 @@ mod tests {
         let err = TempDir::new_in_with_nonce(root.path(), "dir-", false, || Err(io::Error::other("rng")))
             .unwrap_err();
         assert_eq!(err.to_string(), "rng");
-        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+        assert_eq!(ok(std::fs::read_dir(root.path())).count(), 0);
     }
 
     #[test]
@@ -254,9 +256,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn socket_names_are_compact_and_leave_room_for_a_filename() {
-        let dir = TempDir::for_socket("sock-").unwrap();
-        let name = dir.file_name().unwrap().to_str().unwrap();
-        let (counter, random) = name.strip_prefix("sock-").unwrap().split_once('-').unwrap();
+        let dir = ok(TempDir::for_socket("sock-"));
+        let name = some(some(dir.file_name()).to_str());
+        let (counter, random) = some(some(name.strip_prefix("sock-")).split_once('-'));
         assert!((1..=16).contains(&counter.len()));
         assert_eq!(random.len(), 8);
         assert!(counter.bytes().chain(random.bytes()).all(|b| b.is_ascii_hexdigit()));
@@ -270,7 +272,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let dir = TempDir::for_test("temp-private-");
-        assert_eq!(dir.path().metadata().unwrap().permissions().mode() & 0o077, 0);
+        assert_eq!(ok(dir.path().metadata()).permissions().mode() & 0o077, 0);
     }
 
     /// Invariant: a `TempDir` is a new empty directory of its own, and is gone, with what
@@ -281,9 +283,9 @@ mod tests {
         let second = TempDir::for_test("blaze-core-temp-");
         assert_ne!(first.path(), second.path());
         assert!(first.path().is_dir());
-        assert_eq!(std::fs::read_dir(first.path()).unwrap().count(), 0);
-        std::fs::create_dir_all(first.join("a/b")).unwrap();
-        std::fs::write(first.join("a/b/c"), b"x").unwrap();
+        assert_eq!(ok(std::fs::read_dir(first.path())).count(), 0);
+        ok(std::fs::create_dir_all(first.join("a/b")));
+        ok(std::fs::write(first.join("a/b/c"), b"x"));
         let path = first.path().to_path_buf();
         drop(first);
         assert!(!path.exists(), "{} outlived its TempDir", path.display());

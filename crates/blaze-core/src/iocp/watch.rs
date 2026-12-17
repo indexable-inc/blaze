@@ -274,14 +274,15 @@ fn walk(path: &Path, name: &FileName, files: &mut Vec<FileName>) -> io::Result<(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{FILE_ACTION_ADDED, parse};
 
     fn record(next: u32, action: u32, name: &str) -> Vec<u8> {
         let wide: Vec<u8> = name.encode_utf16().flat_map(u16::to_ne_bytes).collect();
         let mut bytes = Vec::new();
         bytes.extend(next.to_ne_bytes());
         bytes.extend(action.to_ne_bytes());
-        bytes.extend(u32::try_from(wide.len()).unwrap().to_ne_bytes());
+        let Ok(len) = u32::try_from(wide.len()) else { panic!("watch name too long") };
+        bytes.extend(len.to_ne_bytes());
         bytes.extend(wide);
         while bytes.len() % 4 != 0 {
             bytes.push(0);
@@ -301,7 +302,7 @@ mod tests {
     fn records_are_read_to_their_end() {
         let first = record(0, FILE_ACTION_ADDED, "deep\\lib.rs");
         let mut bytes = record(0, 3, "keep");
-        let next = u32::try_from(bytes.len()).unwrap();
+        let Ok(next) = u32::try_from(bytes.len()) else { panic!("watch record too long") };
         bytes.splice(0..4, next.to_ne_bytes());
         bytes.extend(first);
         let (records, lost) = records(&bytes);
@@ -324,7 +325,7 @@ mod tests {
     #[test]
     fn a_name_that_is_not_unicode_loses_the_rest() {
         let mut bytes = record(0, 3, "keep");
-        let next = u32::try_from(bytes.len()).unwrap();
+        let Ok(next) = u32::try_from(bytes.len()) else { panic!("watch record too long") };
         bytes.splice(0..4, next.to_ne_bytes());
         let mut bad = record(0, 3, "x");
         bad[12..14].copy_from_slice(&0xD800u16.to_ne_bytes());

@@ -70,7 +70,7 @@ impl<T> Wheel<T> {
         let deadline = deadline.max(self.now);
         let index = match self.free {
             NIL => {
-                let index = u32::try_from(self.links.len()).expect("fewer than 2^32 timers");
+                let index = crate::ok(u32::try_from(self.links.len()));
                 self.links.push(Link { deadline, prev: NIL, next: NIL, generation: 0, slot: NIL });
                 self.values.push(Some(value));
                 index
@@ -116,7 +116,7 @@ impl<T> Wheel<T> {
         if let Some(soonest) = self.soonest {
             return Some(soonest);
         }
-        let (level, slot) = self.first().expect("a timer is in the wheel");
+        let (level, slot) = crate::some(self.first());
         let soonest = match level {
             0 => self.start(0, slot),
             _ => {
@@ -175,9 +175,9 @@ impl<T> Wheel<T> {
     }
 
     fn start(&self, level: usize, slot: usize) -> u64 {
-        let shift = BITS * u32::try_from(level).expect("eleven levels");
+        let shift = BITS * crate::ok(u32::try_from(level));
         let above = u64::MAX.checked_shl(shift + BITS).unwrap_or(0);
-        (self.now & above) | (u64::try_from(slot).expect("64 slots") << shift)
+        (self.now & above) | (crate::ok(u64::try_from(slot)) << shift)
     }
 
     fn place(&mut self, index: u32) {
@@ -185,14 +185,14 @@ impl<T> Wheel<T> {
         let mask = (1u64 << BITS) - 1;
         let differ = (self.now ^ deadline) | mask;
         let level = (63 - differ.leading_zeros()) / BITS;
-        let slot = usize::try_from((deadline >> (BITS * level)) & mask).expect("six-bit slot");
+        let slot = crate::ok(usize::try_from((deadline >> (BITS * level)) & mask));
         let level = level.to_usize();
         let at = level * SLOTS + slot;
         let tail = self.slots[at].tail;
         let link = &mut self.links[index.to_usize()];
         link.prev = tail;
         link.next = NIL;
-        link.slot = u32::try_from(at).expect("eleven levels of 64 slots");
+        link.slot = crate::ok(u32::try_from(at));
         match tail {
             NIL => self.slots[at].head = index,
             tail => self.links[tail.to_usize()].next = index,
@@ -224,6 +224,6 @@ impl<T> Wheel<T> {
         link.next = self.free;
         self.free = index;
         self.len -= 1;
-        self.values[index.to_usize()].take().expect("a timer in the wheel has its value")
+        crate::some(self.values[index.to_usize()].take())
     }
 }

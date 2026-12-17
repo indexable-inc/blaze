@@ -354,7 +354,15 @@ pub fn parse_linux_proc_meminfo(data: &[u8]) -> HostMemTelemetry {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{HostMemTelemetry, parse_linux_proc_meminfo, parse_linux_proc_pid_start_ns};
+    #[cfg(any(
+        target_os = "macos",
+        all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
+    ))]
+    use super::{
+        current_pid_ppid, display_clock_hms, load_x100, process_identity_matches, process_is_alive,
+        process_start_time_ns, sample_host_mem, sample_load_avg_x100, wall_clock_ms,
+    };
 
     #[cfg(any(
         target_os = "macos",
@@ -426,17 +434,17 @@ mod tests {
         assert!(!process_is_alive(u32::MAX));
         assert!(process_is_alive(pid));
 
-        let start_ns = process_start_time_ns(pid).expect("self start_time_ns");
+        let start_ns = crate::test_support::some(process_start_time_ns(pid));
         assert!(start_ns > 0);
         assert!(process_identity_matches(pid, start_ns));
         assert!(process_identity_matches(pid, 0));
         assert!(!process_identity_matches(pid, start_ns ^ 1));
 
-        let mem = sample_host_mem().expect("sample_host_mem");
+        let mem = crate::test_support::ok(sample_host_mem());
         assert!(mem.total_bytes >= 512 * 1024 * 1024);
         assert!(mem.used_bytes > 0 && mem.used_bytes <= mem.total_bytes);
 
-        let load = sample_load_avg_x100().expect("sample_load_avg_x100");
+        let load = crate::test_support::some(sample_load_avg_x100());
         assert!(load[0] < 1_000_000);
 
         let ms = wall_clock_ms();

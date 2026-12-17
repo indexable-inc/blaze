@@ -19,7 +19,7 @@
 //!
 //! Owned text takes its allocator too ([`text`]): [`String<A>`](String), and on unix
 //! [`OsString<A>`](OsString) and [`PathBuf<A>`](PathBuf), each over a `Vec<u8, A>`, with
-//! [`format_in!`] for `format!`; `String<&Frame>` is a task's text.
+//! [`text::format`] for formatting into a task's `String<&Frame>`.
 //!
 //! Every allocator is tagged with its subsystem ([`Tag`]); [`tag`] keeps live bytes, the
 //! high-water mark and the bytes handed out per tag, which memory admission and the agent API
@@ -162,6 +162,24 @@ pub unsafe fn decommit_zeroed(slice: &mut [u8]) -> Result<(), i32> {
 #[cfg(all(test, not(blaze_check)))]
 #[global_allocator]
 static ALLOC: blaze_alloc_count::Counting = blaze_alloc_count::Counting;
+
+#[cfg(test)]
+#[track_caller]
+fn ok<T, E: core::fmt::Debug>(result: Result<T, E>) -> T {
+    match result {
+        Ok(value) => value,
+        Err(error) => panic!("expected Ok, got Err({error:?})"),
+    }
+}
+
+#[cfg(test)]
+#[track_caller]
+fn some<T>(value: Option<T>) -> T {
+    match value {
+        Some(value) => value,
+        None => panic!("expected Some, got None"),
+    }
+}
 
 #[cfg(all(test, not(blaze_check)))]
 mod tests;

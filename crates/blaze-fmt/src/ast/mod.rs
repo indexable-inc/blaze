@@ -23,11 +23,11 @@
 use core::{cmp, fmt};
 use std::borrow::Cow;
 
-pub use GenericArgs::*;
-pub use UnsafeSource::*;
+pub use GenericArgs::{AngleBracketed, Parenthesized, ParenthesizedElided};
+pub use UnsafeSource::{CompilerGenerated, UserProvided};
 pub use ir::{FloatTy, IntTy, Movability, Mutability, Pinnedness, UintTy};
 
-pub use self::stubs::*;
+pub use self::stubs::{ByteSymbol, CfgEntry, ErrorGuaranteed, FormatArgs, Pu128};
 use self::token::{CommentKind, Delimiter};
 use self::tokenstream::{DelimSpan, LazyAttrTokenStream, TokenStream};
 pub use crate::span::AttrId;
@@ -291,12 +291,12 @@ impl From<ParenthesizedArgs> for Box<GenericArgs> {
     }
 }
 
-/// A path like `Foo(A, B) -> C`.
+/// A path like `Foo(A, B) -> C / Io`.
 #[derive(Clone, Debug)]
 pub struct ParenthesizedArgs {
     /// ```text
-    /// Foo(A, B) -> C
-    /// ^^^^^^^^^^^^^^
+    /// Foo(A, B) -> C / Io
+    /// ^^^^^^^^^^^^^^^^^^^
     /// ```
     pub span: Span,
 
@@ -311,6 +311,9 @@ pub struct ParenthesizedArgs {
 
     /// `C`
     pub output: FnRetTy,
+
+    /// `/ Io`
+    pub effects: Option<EffectRow>,
 }
 
 impl ParenthesizedArgs {
@@ -1007,27 +1010,26 @@ pub enum BinOpKind {
 
 impl BinOpKind {
     pub fn as_str(&self) -> &'static str {
-        use BinOpKind::*;
         match self {
-            Pipe => "|>",
-            Add => "+",
-            Sub => "-",
-            Mul => "*",
-            Div => "/",
-            Rem => "%",
-            And => "&&",
-            Or => "||",
-            BitXor => "^",
-            BitAnd => "&",
-            BitOr => "|",
-            Shl => "<<",
-            Shr => ">>",
-            Eq => "==",
-            Lt => "<",
-            Le => "<=",
-            Ne => "!=",
-            Ge => ">=",
-            Gt => ">",
+            Self::Pipe => "|>",
+            Self::Add => "+",
+            Self::Sub => "-",
+            Self::Mul => "*",
+            Self::Div => "/",
+            Self::Rem => "%",
+            Self::And => "&&",
+            Self::Or => "||",
+            Self::BitXor => "^",
+            Self::BitAnd => "&",
+            Self::BitOr => "|",
+            Self::Shl => "<<",
+            Self::Shr => ">>",
+            Self::Eq => "==",
+            Self::Lt => "<",
+            Self::Le => "<=",
+            Self::Ne => "!=",
+            Self::Ge => ">=",
+            Self::Gt => ">",
         }
     }
 
@@ -1036,10 +1038,10 @@ impl BinOpKind {
     }
 
     pub fn is_comparison(self) -> bool {
-        use BinOpKind::*;
         match self {
-            Eq | Ne | Lt | Le | Gt | Ge => true,
-            Pipe | Add | Sub | Mul | Div | Rem | And | Or | BitXor | BitAnd | BitOr | Shl | Shr => false,
+            Self::Eq | Self::Ne | Self::Lt | Self::Le | Self::Gt | Self::Ge => true,
+            Self::Pipe | Self::Add | Self::Sub | Self::Mul | Self::Div | Self::Rem | Self::And
+            | Self::Or | Self::BitXor | Self::BitAnd | Self::BitOr | Self::Shl | Self::Shr => false,
         }
     }
 
@@ -1097,18 +1099,17 @@ pub enum AssignOpKind {
 
 impl AssignOpKind {
     pub fn as_str(&self) -> &'static str {
-        use AssignOpKind::*;
         match self {
-            AddAssign => "+=",
-            SubAssign => "-=",
-            MulAssign => "*=",
-            DivAssign => "/=",
-            RemAssign => "%=",
-            BitXorAssign => "^=",
-            BitAndAssign => "&=",
-            BitOrAssign => "|=",
-            ShlAssign => "<<=",
-            ShrAssign => ">>=",
+            Self::AddAssign => "+=",
+            Self::SubAssign => "-=",
+            Self::MulAssign => "*=",
+            Self::DivAssign => "/=",
+            Self::RemAssign => "%=",
+            Self::BitXorAssign => "^=",
+            Self::BitAndAssign => "&=",
+            Self::BitOrAssign => "|=",
+            Self::ShlAssign => "<<=",
+            Self::ShrAssign => ">>=",
         }
     }
 
@@ -1357,6 +1358,8 @@ pub struct AnonConst {
 /// An expression.
 #[derive(Clone, Debug)]
 pub struct Expr {
+    /// Only set on the outermost value of a named call argument.
+    pub label: Option<Ident>,
     pub id: NodeId,
     pub kind: ExprKind,
     pub span: Span,
@@ -1559,6 +1562,7 @@ impl Expr {
     pub fn dummy() -> Expr {
         Expr {
             id: DUMMY_NODE_ID,
+            label: None,
             kind: ExprKind::Dummy,
             span: DUMMY_SP,
             attrs: ThinVec::new(),
@@ -2867,6 +2871,12 @@ impl Param {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct EffectRow {
+    pub text: String,
+    pub span: Span,
+}
+
 /// A signature (not the body) of a function declaration.
 ///
 /// E.g., `fn foo(bar: baz)`.
@@ -2875,6 +2885,7 @@ impl Param {
 /// which contains metadata about function safety, asyncness, constness and ABI.
 #[derive(Clone, Debug)]
 pub struct FnDecl {
+    pub effects: Option<EffectRow>,
     pub inputs: ThinVec<Param>,
     pub output: FnRetTy,
 }

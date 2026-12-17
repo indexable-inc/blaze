@@ -2006,6 +2006,7 @@ pub(crate) fn c_inputs<'a>(sandbox: &ScriptSandbox, outputs: &mut Outputs<'a>, a
 
 #[cfg(all(test, unix))]
 mod pinned_rustc_tests {
+    use crate::TestValue as _;
     use std::{
         fs,
         os::unix::fs::{MetadataExt as _, PermissionsExt as _},
@@ -2039,8 +2040,8 @@ mod pinned_rustc_tests {
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!("blaze-pinned-rustc-{tag}-{}-{n}", std::process::id()));
         let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).expect("create test dir");
-        TempDirGuard(fs::canonicalize(&path).expect("resolve test dir"))
+        fs::create_dir_all(&path).required("create test dir");
+        TempDirGuard(fs::canonicalize(&path).required("resolve test dir"))
     }
 
     fn test_script(env: Vec<(String, String)>) -> Arc<Script> {
@@ -2076,13 +2077,13 @@ mod pinned_rustc_tests {
             ("CARGO_CFG_TARGET_ARCH", "wasm32"), ("CARGO_CFG_TARGET_FEATURE", "simd128,bulk-memory"),
         ];
         let cfg = |requested: Option<&str>| super::answer_rustc_print("cfg", requested, host, target, &env, &[]);
-        let native = cfg(None).expect("native default");
-        assert_eq!(native, cfg(Some(host)).expect("explicit host"));
+        let native = cfg(None).required("native default");
+        assert_eq!(native, cfg(Some(host)).required("explicit host"));
         assert!(native.contains("target_arch=\"aarch64\"\n"));
         assert!(!native.contains("simd128"));
-        let served = cfg(Some(target)).expect("served cfg");
+        let served = cfg(Some(target)).required("served cfg");
         assert_eq!(served, super::answer_rustc_print("cfg", None, host, target, &env,
-            &["--target", target, "--print=cfg"]).expect("raw --target"));
+            &["--target", target, "--print=cfg"]).required("raw --target"));
         assert!(super::answer_rustc_print("cfg", Some(host), host, target, &env,
             &["--target=wasm32-wasip1"]).is_err());
         for line in ["target_arch=\"wasm32\"", "target_os=\"wasi\"", "target_env=\"p1\"",
@@ -2091,7 +2092,7 @@ mod pinned_rustc_tests {
             assert!(served.lines().any(|s| s == line), "{line} absent from {served}");
         }
         assert!(!served.contains("crt-static"));
-        let other = cfg(Some("x86_64-unknown-linux-gnu")).expect("other target");
+        let other = cfg(Some("x86_64-unknown-linux-gnu")).required("other target");
         assert!(other.contains("target_feature=\"sse2\"\n"));
         assert!(!other.contains("simd128"));
         assert!(cfg(Some("")).is_err());
@@ -2110,12 +2111,12 @@ mod pinned_rustc_tests {
         let store = base.0.join("store");
         let manifest = base.0.join("pkg");
         let out_dir = base.0.join("out");
-        fs::create_dir_all(&store).expect("create store");
-        fs::create_dir_all(&manifest).expect("create manifest");
-        fs::create_dir_all(&out_dir).expect("create out_dir");
+        fs::create_dir_all(&store).required("create store");
+        fs::create_dir_all(&manifest).required("create manifest");
+        fs::create_dir_all(&out_dir).required("create out_dir");
 
-        let (_world, fs_root) = crate::record::native_fs_root_for_test(&out_dir).expect("native fs root");
-        let rt = ScriptRuntime::new(&store, blaze_own::Share::share(&fs_root)).expect("ScriptRuntime::new");
+        let (_world, fs_root) = crate::record::native_fs_root_for_test(&out_dir).required("native fs root");
+        let rt = ScriptRuntime::new(&store, blaze_own::Share::share(&fs_root)).required("ScriptRuntime::new");
         let script = test_script(vec![
             ("CARGO_CFG_TARGET_ARCH".to_owned(), "aarch64".to_owned()),
             ("CARGO_CFG_TARGET_OS".to_owned(), "macos".to_owned()),
@@ -2125,12 +2126,12 @@ mod pinned_rustc_tests {
             ("RUSTC".to_owned(), "rustc".to_owned()),
         ]);
 
-        let shim = rt.stage_pinned_rustc_shim("demo 0.1.0", &script).expect("stage pinned-rustc shim");
-        let shim_name = shim.file_name().and_then(|n| n.to_str()).expect("shim filename");
+        let shim = rt.stage_pinned_rustc_shim("demo 0.1.0", &script).required("stage pinned-rustc shim");
+        let shim_name = shim.file_name().and_then(|n| n.to_str()).required("shim filename");
         assert!(shim_name.starts_with("pinned-rustc-") && shim_name.ends_with(".sh"), "unexpected shim name: {shim_name}");
-        assert_eq!(fs::metadata(&shim).expect("shim meta").mode() & 0o777, 0o755);
+        assert_eq!(fs::metadata(&shim).required("shim meta").mode() & 0o777, 0o755);
         assert_eq!(
-            rt.stage_pinned_rustc_shim("demo 0.1.0", &script).expect("second stage hits cache"),
+            rt.stage_pinned_rustc_shim("demo 0.1.0", &script).required("second stage hits cache"),
             shim
         );
 
@@ -2185,8 +2186,8 @@ if [ -f "$OUT_DIR/probe.rmeta" ]; then
     printf 'cargo::rustc-cfg=has_probe_out\n'
 fi
 "#;
-        fs::write(&build_script, probe_body).expect("write test build script");
-        fs::set_permissions(&build_script, fs::Permissions::from_mode(0o755)).expect("chmod build script");
+        fs::write(&build_script, probe_body).required("write test build script");
+        fs::set_permissions(&build_script, fs::Permissions::from_mode(0o755)).required("chmod build script");
 
         let shim_str = shim.to_string_lossy().into_owned();
         let res = run_native_build_script(
@@ -2199,7 +2200,7 @@ fi
             &[("RUSTC", shim_str.as_str())],
             Duration::from_secs(15),
         )
-        .expect("pinned-rustc.sh must run cleanly inside run_native_build_script");
+        .required("pinned-rustc.sh must run cleanly inside run_native_build_script");
 
         assert_eq!(res.exit_code, 0, "stderr: {}\nstdout: {}", res.stderr, res.stdout);
         assert!(
@@ -2228,7 +2229,7 @@ fi
         }
 
         // Also verify `ScriptRuntime::fresh` injects `RUSTC` even when `script.env` omits it.
-        let loaded = rt.load("demo 0.1.0", probe_body).expect("load script");
+        let loaded = rt.load("demo 0.1.0", probe_body).required("load script");
         let script_no_rustc = test_script(vec![
             ("CARGO_CFG_TARGET_ARCH".to_owned(), "aarch64".to_owned()),
             ("CARGO_CFG_TARGET_OS".to_owned(), "macos".to_owned()),
@@ -2238,7 +2239,7 @@ fi
         let alloc = blaze_own::testing::heap().alloc();
         let env = blaze_build_script::Env { vars: blaze_build_script::guarded::GuardedVec::new_in(alloc) };
         let base = rt.base(&loaded, &script_no_rustc, &env, alloc);
-        let other = ScriptRuntime::new(&manifest, blaze_own::Share::share(&fs_root)).expect("other store");
+        let other = ScriptRuntime::new(&manifest, blaze_own::Share::share(&fs_root)).required("other store");
         assert_ne!(base, other.base(&loaded, &script_no_rustc, &env, alloc));
         let alias = super::LoadedScript { program: manifest.join("other"), sha256: loaded.sha256, compiled: false };
         assert_ne!(base, rt.base(&alias, &script_no_rustc, &env, alloc));
@@ -2254,13 +2255,13 @@ fi
         assert!(matches!(rt.fresh(&loaded, Arc::new(changed), base, alloc),
             Err(super::ScriptError { why: super::ScriptWhy::Refused(super::Refusal::Path(_)), .. })));
         let occupied = store.join("build-script/work").join(format!("direct-{}", blaze_hex::Hex(&base.0)));
-        fs::create_dir(&occupied).expect("simulate interrupted run");
+        fs::create_dir(&occupied).required("simulate interrupted run");
         assert!(matches!(rt.fresh(&loaded, Arc::clone(&script_no_rustc), base, alloc),
             Err(super::ScriptError { why: super::ScriptWhy::Load(_), .. })));
-        fs::remove_dir(&occupied).expect("a failed claim leaves the previous directory intact");
+        fs::remove_dir(&occupied).required("a failed claim leaves the previous directory intact");
         let ran = rt
             .fresh(&loaded, script_no_rustc, base, alloc)
-            .expect("ScriptRuntime::fresh must inject pinned RUSTC shim even when omitted");
+            .required("ScriptRuntime::fresh must inject pinned RUSTC shim even when omitted");
         assert!(
             ran.outputs.env.iter().any(|(k, v)| k.as_str() == "PINNED_V" && v.as_str() == blaze_pins::RUSTC_V),
             "expected PINNED_V={} from ScriptRuntime::fresh, got {:?}",
@@ -2289,9 +2290,9 @@ fi
         let sdk_dir = base.0.join("sdk");
         let sdk_include = sdk_dir.join("include");
         for dir in [&files_dir, &pkg_dir, &out_dir, &shelf_dir, &sdk_dir, &sdk_include] {
-            fs::create_dir_all(dir).expect("create test dir");
+            fs::create_dir_all(dir).required("create test dir");
         }
-        let canon = |p: &std::path::Path| fs::canonicalize(p).expect("canonicalize").to_str().expect("UTF-8").to_owned();
+        let canon = |p: &std::path::Path| fs::canonicalize(p).required("canonicalize").to_str().required("UTF-8").to_owned();
         let files = canon(&files_dir);
         let package = canon(&pkg_dir);
         let out = canon(&out_dir);
@@ -2316,8 +2317,8 @@ case "$cfg" in
     *'target_arch="aarch64"'*) printf 'cargo::rustc-cfg=has_cfg\n' ;;
 esac
 "#;
-        fs::write(&script_bin, body).expect("write script.bin");
-        fs::set_permissions(&script_bin, fs::Permissions::from_mode(0o755)).expect("chmod script.bin");
+        fs::write(&script_bin, body).required("write script.bin");
+        fs::set_permissions(&script_bin, fs::Permissions::from_mode(0o755)).required("chmod script.bin");
         let program = canon(&script_bin);
 
         let alloc = blaze_own::testing::heap().alloc();
@@ -2350,7 +2351,7 @@ esac
             seen: blaze_expand::seen::SeenRoot::Package,
             macos_min: "11.0",
         };
-        let (_fs_io, fs_root) = crate::record::native_fs_root_for_test(super::Path::new(&out)).expect("native fs root");
+        let (_fs_io, fs_root) = crate::record::native_fs_root_for_test(super::Path::new(&out)).required("native fs root");
         let native = NativeScript {
             key: ContentId([9; 32]),
             program: &program,
@@ -2367,7 +2368,7 @@ esac
             files: &files,
             fs_root: &fs_root,
         };
-        let ran = run_script(&native, alloc).expect("confined native_script::run_script must answer $RUSTC --version");
+        let ran = run_script(&native, alloc).required("confined native_script::run_script must answer $RUSTC --version");
         assert!(
             ran.outputs.env.iter().any(|(k, v)| k.as_str() == "LIBC_RUSTC_V" && v.as_str() == blaze_pins::RUSTC_V),
             "expected LIBC_RUSTC_V={}, got {:?}",
@@ -2385,7 +2386,7 @@ esac
             ran.outputs.cfgs
         );
         let staged_shim = fs::read_dir(&store_bs)
-            .expect("read store/build-script")
+            .required("read store/build-script")
             .filter_map(Result::ok)
             .find(|entry| {
                 entry
@@ -2393,8 +2394,8 @@ esac
                     .to_str()
                     .is_some_and(|n| n.starts_with("pinned-rustc-") && n.ends_with(".sh"))
             })
-            .expect("pinned-rustc-<sha256>.sh must be staged under <store>/build-script/");
-        assert_eq!(fs::metadata(staged_shim.path()).expect("shim meta").mode() & 0o777, 0o755);
+            .required("pinned-rustc-<sha256>.sh must be staged under <store>/build-script/");
+        assert_eq!(fs::metadata(staged_shim.path()).required("shim meta").mode() & 0o777, 0o755);
     }
 
     #[test]
@@ -2409,16 +2410,16 @@ esac
         let manifest = root.join("pkg");
         let out = root.join("out");
         let bin = root.join("script.sh");
-        fs::create_dir_all(&manifest).expect("mkdir manifest");
-        fs::create_dir_all(&out).expect("mkdir out");
+        fs::create_dir_all(&manifest).required("mkdir manifest");
+        fs::create_dir_all(&out).required("mkdir out");
         fs::write(
             &bin,
             "#!/bin/sh\necho \"cargo:rustc-env=DET=${LANG}:${LC_ALL}:${SOURCE_DATE_EPOCH}:${TZ}:${ZERO_AR_DATE}\"\n",
         )
-        .expect("write script");
-        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).expect("chmod script");
+        .required("write script");
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).required("chmod script");
 
-        let (_world, fs_root) = crate::record::native_fs_root_for_test(&out).expect("native fs root");
+        let (_world, fs_root) = crate::record::native_fs_root_for_test(&out).required("native fs root");
         for name in ["TZ", "SOURCE_DATE_EPOCH", "OUT_DIR", "TMPDIR"] {
             let result = run_native_build_script(
                 &fs_root, &bin, None, &manifest, &out, &[], &[(name, "conflict")], Duration::from_secs(30),
@@ -2426,7 +2427,7 @@ esac
             assert!(matches!(result, Err(why) if why.contains("conflicting") && why.contains(name)));
         }
         let res = run_native_build_script(&fs_root, &bin, None, &manifest, &out, &[], &[], Duration::from_secs(30))
-            .expect("run_native_build_script");
+            .required("run_native_build_script");
         assert_eq!(res.exit_code, 0, "stderr: {}", res.stderr);
         assert!(
             res.rustc_envs.iter().any(|(k, v)| k == "DET" && v == "C:C:0:UTC0:1"),

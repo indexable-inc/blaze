@@ -18,7 +18,7 @@ mod threads {
         name: &str,
         work: impl FnOnce() -> R + Send + 'static,
     ) -> thread::JoinHandle<R> {
-        thread::Builder::new().name(name.to_owned()).spawn(work).expect("a test thread")
+        crate::ok(thread::Builder::new().name(name.to_owned()).spawn(work))
     }
 
     /// `SENDERS` senders and two receivers: each value arrives once, each sender's in order.
@@ -32,7 +32,7 @@ mod threads {
                 let send = send.clone();
                 spawn("chan test sender", move || {
                     for at in 0..EACH {
-                        send.send(me * EACH + at).expect("a receiver is there");
+                        crate::ok(send.send(me * EACH + at));
                     }
                 })
             })
@@ -56,10 +56,10 @@ mod threads {
             .collect();
         drop(recv);
         for sender in senders {
-            sender.join().expect("a sender ends");
+            crate::ok(sender.join());
         }
         let mut all: Vec<usize> =
-            receivers.into_iter().flat_map(|it| it.join().expect("a receiver ends")).collect();
+            receivers.into_iter().flat_map(|it| crate::ok(it.join())).collect();
         all.sort_unstable();
         assert!(all.iter().copied().eq(0..SENDERS * EACH), "a value lost or received twice");
     }
@@ -88,7 +88,7 @@ mod threads {
     #[test]
     fn chan_full_and_disconnected_sends_give_the_value_back() {
         let (send, recv) = bounded(1);
-        send.send(1).expect("room");
+        crate::ok(send.send(1));
         assert_eq!(send.try_send(2), Err(TrySendError::Full(2)));
         assert_eq!(
             send.send_timeout(3, Duration::from_millis(10)),
@@ -111,9 +111,9 @@ mod threads {
                 let first = recv.recv();
                 (first, recv.recv())
             });
-            send.send(7).expect("a receiver");
+            crate::ok(send.send(7));
             drop(send);
-            let (first, second) = waiter.join().expect("the receiver ends");
+            let (first, second) = crate::ok(waiter.join());
             assert_eq!(first, Ok(7));
             assert!(second.is_err(), "disconnected after the last value");
         }
@@ -140,7 +140,7 @@ mod threads {
             let what = "the test's named value";
             assert_eq!(recv.recv_timeout_named(what, Duration::from_millis(5)), Err(RecvTimeoutError::Timeout));
             if cap != Some(0) {
-                send.send(3).expect("room");
+                crate::ok(send.send(3));
                 assert_eq!(recv.recv_timeout_named(what, Duration::from_secs(5)), Ok(3));
             }
             drop(send);
@@ -172,15 +172,14 @@ mod threads {
         );
 
         let receiver = spawn("chan rendezvous recv after timeout", move || {
-            let first = recv.recv().expect("first delivered value");
-            let second = recv.recv_timeout(Duration::from_secs(2)).expect("second delivered value");
+            let first = crate::ok(recv.recv());
+            let second = crate::ok(recv.recv_timeout(Duration::from_secs(2)));
             (first, second)
         });
 
-        send.send_timeout(10, Duration::from_secs(2))
-            .expect("rendezvous send after prior timeouts must succeed");
-        send.send(20).expect("blocking rendezvous send after prior timeouts must succeed");
-        assert_eq!(receiver.join().expect("receiver joins cleanly"), (10, 20));
+        crate::ok(send.send_timeout(10, Duration::from_secs(2)));
+        crate::ok(send.send(20));
+        assert_eq!(crate::ok(receiver.join()), (10, 20));
         assert_eq!(
             send.send_timeout(30, Duration::MAX),
             Err(SendTimeoutError::Disconnected(30))
@@ -201,12 +200,12 @@ mod checked {
         model(move || {
             let (send, recv) = unbounded::<u32>();
             let sender = thread::spawn(move || {
-                send.send_with(7, plant).expect("a receiver");
+                crate::ok(send.send_with(7, plant));
                 // Kept alive so that only the notify, never the disconnect, can wake it.
                 send
             });
             assert_eq!(recv.recv(), Ok(7));
-            drop(sender.join().unwrap());
+            drop(crate::ok(sender.join()));
         });
     }
 
@@ -231,11 +230,11 @@ mod checked {
         model(|| {
             let (send, recv) = bounded::<u32>(1);
             let sender = thread::spawn(move || {
-                send.send(1).expect("a receiver");
-                send.send(2).expect("a receiver");
+                crate::ok(send.send(1));
+                crate::ok(send.send(2));
             });
-            assert_eq!([recv.recv().unwrap(), recv.recv().unwrap()], [1, 2]);
-            sender.join().unwrap();
+            assert_eq!([crate::ok(recv.recv()), crate::ok(recv.recv())], [1, 2]);
+            crate::ok(sender.join());
         });
     }
 
@@ -246,7 +245,7 @@ mod checked {
             let (send, recv) = bounded::<u32>(1);
             let sender = thread::spawn(move || send.drop_planted(plant));
             assert!(recv.recv().is_err(), "disconnected");
-            sender.join().unwrap();
+            crate::ok(sender.join());
         });
     }
 
@@ -268,8 +267,8 @@ mod checked {
         model(|| {
             let (send, recv) = bounded::<u32>(0);
             let receiver = thread::spawn(move || recv.recv());
-            send.send(3).expect("a receiver");
-            assert_eq!(receiver.join().unwrap(), Ok(3));
+            crate::ok(send.send(3));
+            assert_eq!(crate::ok(receiver.join()), Ok(3));
         });
     }
 }

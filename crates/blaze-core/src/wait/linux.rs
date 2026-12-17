@@ -131,7 +131,7 @@ pub fn sleep_until(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{WAITING_MASK, bit, signal};
 
     /// The mask the io_uring wait runs under lets the stop and fault signals through and
     /// blocks the profile sampler's real-time signals and SIGCHLD.

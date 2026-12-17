@@ -191,7 +191,7 @@ fn parse_cfg_select_arms_inner(psess: &ParseSess, ts: &TokenStream) -> Option<Ve
             CfgSelectFormatPredicate::Cfg(meta_item)
         };
 
-        if let Err(e) = parser.expect(Exp::Tok(TokenKind::FatArrow)) {
+        if let Err(e) = parser.require_token(Exp::Tok(TokenKind::FatArrow)) {
             e.cancel();
             debug!("Expected to find a `=>` after cfg_select! predicate.");
             return None;

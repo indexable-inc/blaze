@@ -5,6 +5,8 @@
 
 use core::fmt::Write as _;
 
+#[cfg(test)]
+use crate::TestValue;
 use super::{NO_EMITTED_CFGS, PATCH_REGISTRY, PatchEntry, PatchKind, parse_version, registry_entry};
 
 pub struct BuildScriptPatchInput<'a> {
@@ -670,10 +672,10 @@ fn main() {
         features: &[],
         has_custom_env_override: false,
     };
-    let audited = try_patch_build_script(&input).expect("audited release");
+    let audited = try_patch_build_script(&input).required("audited release");
     input.version = "0.9.13";
     assert_eq!(try_patch_build_script(&input), None);
-    let bumped = try_patch_source(&input, source, |_| None).expect("identical source");
+    let bumped = try_patch_source(&input, source, |_| None).required("identical source");
     assert_eq!(bumped, audited);
     assert_eq!(bumped.rerun_if_changed, ["build.rs"]);
     assert_eq!(bumped.to_cargo_instructions(),
@@ -689,13 +691,13 @@ fn source_recipe_uses_the_incoming_patch_number_for_private_modules() {
     for name in ["serde", "serde_core"] {
         let (_, hash, _) = AUDITED_SOURCES.iter()
             .find(|&&(krate, _, version)| krate == name && version == "1.0.229")
-            .expect("audited source");
-        let digest = blaze_hex::decode_array::<32>(hash.as_bytes()).expect("SHA-256");
+            .required("audited source");
+        let digest = blaze_hex::decode_array::<32>(hash.as_bytes()).required("SHA-256");
         let input = BuildScriptPatchInput {
             crate_name: name, version: "1.0.999", rustc_minor: 101, is_nightly: true,
             target: "aarch64-apple-darwin", features: &[], has_custom_env_override: false,
         };
-        let output = try_patch_digest(&input, &digest, |_| None).expect("same recipe");
+        let output = try_patch_digest(&input, &digest, |_| None).required("same recipe");
         assert_eq!(output.files.len(), 1);
         assert_eq!(output.files[0].0, "private.rs");
         assert!(output.files[0].1.contains("pub mod __private999 {"));
@@ -705,12 +707,12 @@ fn source_recipe_uses_the_incoming_patch_number_for_private_modules() {
     let entry = PATCH_REGISTRY.iter().find(|entry| {
         entry.kind == PatchKind::BuildScript && entry.crate_name == "thiserror"
             && entry.semver.matches("2.0.21")
-    }).expect("thiserror 2 recipe");
+    }).required("thiserror 2 recipe");
     let mut input = BuildScriptPatchInput {
         crate_name: "thiserror", version: "2.1.999", rustc_minor: 101, is_nightly: true,
         target: "aarch64-apple-darwin", features: &[], has_custom_env_override: false,
     };
-    let output = emit(&input, entry).expect("same recipe");
+    let output = emit(&input, entry).required("same recipe");
     assert!(output.files[0].1.contains("pub mod __private999 {"));
     input.version = "1.0.999";
     assert_eq!(emit(&input, entry), None);
@@ -725,7 +727,7 @@ fn crossbeam_23_only_reuses_the_recipe_on_audited_targets() {
         crate_name: "crossbeam-utils", version: "0.8.23", rustc_minor: 101, is_nightly: true,
         target: "x86_64-unknown-linux-gnu", features: &[], has_custom_env_override: false,
     };
-    let output = try_patch_build_script(&input).expect("audited release");
+    let output = try_patch_build_script(&input).required("audited release");
     assert_eq!(output.to_cargo_instructions(), concat!(
         "cargo:rerun-if-changed=no_atomic.rs\n",
         "cargo:rustc-check-cfg=cfg(crossbeam_no_atomic,crossbeam_sanitize_thread)\n",

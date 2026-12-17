@@ -2370,7 +2370,15 @@ fn take_delta_row(bytes: &[u8], cursor: &mut usize, alloc: Alloc<'_>) -> Result<
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        ABSENT, AnswerCommitMode, CELL_ID_BYTES, CHECKSUM_BYTES, CapVec, Cell, CellDigest, CellId,
+        ContentId, DELTA_CHECKSUM_DOMAIN, DELTA_ROW_MIN_BYTES, DeltaAnswerView, DeltaCell, DeltaCodecError,
+        DeltaCommitOutcome, DeltaEdit, DeltaJournal, DeltaRecord, DeltaRow, DropWith, Flags,
+        FullCommitReason, HEADER_BYTES, Key, Kind, LastAnswer, LastError, LinearGuard, MAX_DELTA_DEPTH,
+        NAME_BYTES, Name, Phase, Serial, Stage, guard_column, put_cell_id, take_cell_id,
+        try_guarded_column,
+    };
+    use crate::test_support::Require;
     use blaze_own::testing::heap;
     use crate::engine::{Answer, Gen, Row, by_cell};
 
@@ -2394,7 +2402,7 @@ mod tests {
         let h = heap();
         let alloc = h.alloc();
         for kind in Kind::ALL {
-            let mut bytes = try_guarded_column::<u8>(CELL_ID_BYTES, alloc).expect("cell bytes");
+            let mut bytes = try_guarded_column::<u8>(CELL_ID_BYTES, alloc).require("cell bytes");
             let of = Name::new(kind, ContentId([0x5a; 32]));
             let id = CellId { of, cell: test_cell(17) };
             with alloc = alloc { put_cell_id(&mut bytes, &id); }
@@ -2415,7 +2423,9 @@ mod tests {
     #[test]
     #[cfg(target_pointer_width = "64")]
     fn bed8_row_counts_reject_overflow_before_allocation() {
-        let max = usize::try_from(u32::MAX).expect("64-bit usize");
+        use super::row_counts;
+
+        let max = usize::try_from(u32::MAX).require("64-bit usize");
         assert_eq!(row_counts(max, max), Ok((u32::MAX, u32::MAX)));
         assert_eq!(row_counts(max + 1, 0), Err(DeltaCodecError::CountOverflow { what: "row defines", count: max + 1 }));
         assert_eq!(row_counts(0, max + 1), Err(DeltaCodecError::CountOverflow { what: "row reads", count: max + 1 }));
@@ -2440,7 +2450,7 @@ mod tests {
             let mut defines = blaze_own::Vec::with_capacity_in(1, shared);
             defines.push((cell, out));
             let reads = blaze_own::Vec::new_in(shared);
-            let order = by_cell(name, reads.as_slice(), shared).expect("valid empty reads");
+            let order = by_cell(name, reads.as_slice(), shared).require("valid empty reads");
 
             answer.cells.insert(cell_id, (out, Gen(10)));
             answer.rows.insert(
@@ -2484,7 +2494,7 @@ mod tests {
             Ok(out) => out.drop_with(alloc),
             Err(error) => panic!("commit failed: {error}"),
         }
-        let view = LinearGuard::new(journal.view(&base, alloc).expect("allocate delta view"), |v: DeltaAnswerView<'_, Answer<'_>>| v.drop_with(alloc));
+        let view = LinearGuard::new(journal.view(&base, alloc).require("allocate delta view"), |v: DeltaAnswerView<'_, Answer<'_>>| v.drop_with(alloc));
         assert!(matches!(view.refusal(), Some(LastError::Answer(blaze_answer::AnswerError::Unsorted {
             section: "BED8 missing cell tombstone", ..
         }))));
@@ -2495,7 +2505,7 @@ mod tests {
         assert_eq!(view.content(id), ABSENT);
         assert_eq!(view.stands(name), None);
         let tail = LinearGuard::new(
-            DeltaAnswerView::open(&base, &journal.deltas()[1..], alloc).expect("allocate delta view"),
+            DeltaAnswerView::open(&base, &journal.deltas()[1..], alloc).require("allocate delta view"),
             |v: DeltaAnswerView<'_, Answer<'_>>| v.drop_with(alloc),
         );
         assert!(matches!(tail.refusal(), Some(LastError::Answer(blaze_answer::AnswerError::Unsorted {
@@ -2518,7 +2528,7 @@ mod tests {
         journal.commit_delta(edit, alloc)?.drop_with(alloc);
         let view = LinearGuard::new(journal.view(&base, alloc)?, |v: DeltaAnswerView<'_, Answer<'_>>| v.drop_with(alloc));
         assert_eq!(view.refusal(), None);
-        assert!(view.row(name).expect("plan").is_some());
+        assert!(view.row(name).require("plan").is_some());
         assert!(view.reads(name).is_none());
         assert!(view.defines(name).is_none());
         assert!(view.seen(name).is_none());
@@ -2723,16 +2733,16 @@ mod tests {
         // Verify exact LastAnswer lookup parity across updated, retired, and unchanged rows.
         {
             let view = LinearGuard::new(
-                journal.view(&base_answer, alloc).expect("allocate delta view"),
+                journal.view(&base_answer, alloc).require("allocate delta view"),
                 |v: DeltaAnswerView<'_, Answer<'_>>| v.drop_with(alloc),
             );
             assert_eq!(view.serial(), Serial(11));
 
             for &idx in &updated_ids {
                 let name = test_name("base_row", idx);
-                let members = guard_column(with alloc = alloc { view.file_tasks(test_file(idx % 64)) }.expect("file members"), alloc);
+                let members = guard_column(with alloc = alloc { view.file_tasks(test_file(idx % 64)) }.require("file members"), alloc);
                 assert!(members.as_slice() == [name]);
-                let got = view.row(name).expect("row lookup").expect("updated row present");
+                let got = view.row(name).require("row lookup").require("updated row present");
                 assert_eq!(got.serial, Serial(11));
                 assert_eq!(got.out, ContentId::of("updated_out", &idx.to_le_bytes()));
                 assert_eq!(got.findings, 1);
@@ -2744,9 +2754,9 @@ mod tests {
 
             for &idx in &retired_ids {
                 let name = test_name("base_row", idx);
-                let members = guard_column(with alloc = alloc { view.file_tasks(test_file(idx % 64)) }.expect("file members"), alloc);
+                let members = guard_column(with alloc = alloc { view.file_tasks(test_file(idx % 64)) }.require("file members"), alloc);
                 assert!(members.is_empty());
-                assert_eq!(view.row(name).expect("retired lookup"), None);
+                assert_eq!(view.row(name).require("retired lookup"), None);
                 assert_eq!(view.stands(name), None);
                 let cell_id = CellId { of: name, cell: test_cell(idx) };
                 assert_eq!(view.content(cell_id), ABSENT);
@@ -2755,7 +2765,7 @@ mod tests {
 
             for unchanged_idx in [0u32, 1u32, 999u32, 49_999u32] {
                 let name = test_name("base_row", unchanged_idx);
-                let got = view.row(name).expect("unchanged lookup").expect("unchanged row present");
+                let got = view.row(name).require("unchanged lookup").require("unchanged row present");
                 assert_eq!(got.serial, Serial(10));
                 assert_eq!(got.out, ContentId::of("base_out", &unchanged_idx.to_le_bytes()));
                 let cell_id = CellId { of: name, cell: test_cell(unchanged_idx) };
@@ -2881,7 +2891,7 @@ mod tests {
         // Applying full rollup resets delta depth to 0 cleanly.
         let new_base = ContentId::of("bep9 rolled-up root", b"v2").0;
         let DeltaCommitOutcome::RequiresFullRollup { folded, .. } = &*rollup else { panic!("expected fold") };
-        journal.record_full_rollup(folded, new_base, BASE_ROWS_USIZE - 2, BASE_BYTES, alloc).expect("confirm fold");
+        journal.record_full_rollup(folded, new_base, BASE_ROWS_USIZE - 2, BASE_BYTES, alloc).require("confirm fold");
         assert!(matches!(
             journal.record_full_rollup(folded, [0; 32], 0, 0, alloc),
             Err(DeltaCodecError::ChainParentMismatch { .. })

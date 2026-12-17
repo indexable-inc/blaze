@@ -845,7 +845,13 @@ impl Calls for Trap {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    #[cfg(target_arch = "aarch64")]
+    use super::Trap;
+    use super::{
+        AtomicU32, Calls, Entry, Errno, Fd, KERNEL_ENTRIES, Kernel, MacFacts, MachTime, NonZeroU32,
+        OpenFlags, OwnedFd, Path, Public, Timebase, find, stat,
+    };
+    use crate::test_support::{ok, some};
 
     /// Every entry the Kernel strategy uses is one this macOS exports (rule 45), and says why;
     /// the table's rows are in [`Entry::ALL`]'s order.
@@ -884,27 +890,27 @@ mod tests {
     const BYTES: &[u8] = b"blaze-sys macos_kernel: one file read by three strategies";
 
     fn observe<C: Calls>(calls: &C, dir: &std::path::Path) -> Seen {
-        let path = std::ffi::CString::new(dir.join(C::NAME).into_os_string().into_encoded_bytes()).unwrap();
+        let path = ok(std::ffi::CString::new(dir.join(C::NAME).into_os_string().into_encoded_bytes()));
         let path = Path::new(&path);
         let made = OpenFlags::WRITE.with(OpenFlags::CREATE).with(OpenFlags::TRUNCATE).with(OpenFlags::CLOSE_ON_EXEC);
-        let out = calls.open(path, made, 0o600).expect("create the temp file");
-        let written = calls.write(out.fd(), BYTES).expect("write");
-        calls.close(out).expect("close after write");
+        let out = ok(calls.open(path, made, 0o600));
+        let written = ok(calls.write(out.fd(), BYTES));
+        ok(calls.close(out));
 
-        let file = calls.open(path, OpenFlags::READ, 0).expect("open to read");
+        let file = ok(calls.open(path, OpenFlags::READ, 0));
         let mut eight = [0u8; 8];
-        let got = calls.pread(file.fd(), &mut eight, 10).expect("pread");
-        let size = calls.fstat(file.fd()).expect("fstat").st_size;
-        let access = calls.status_flags(file.fd()).expect("fcntl F_GETFL").bits() & 0x3;
-        calls.close(file).expect("close");
+        let got = ok(calls.pread(file.fd(), &mut eight, 10));
+        let size = ok(calls.fstat(file.fd())).st_size;
+        let access = ok(calls.status_flags(file.fd())).bits() & 0x3;
+        ok(calls.close(file));
 
-        let zero = calls.open(Path::new(c"/dev/zero"), OpenFlags::READ, 0).expect("open /dev/zero");
+        let zero = ok(calls.open(Path::new(c"/dev/zero"), OpenFlags::READ, 0));
         let mut one = [0xffu8; 1];
-        let n = calls.read(zero.fd(), &mut one).expect("read /dev/zero");
-        calls.close(zero).expect("close /dev/zero");
+        let n = ok(calls.read(zero.fd(), &mut one));
+        ok(calls.close(zero));
 
         let word = AtomicU32::new(7);
-        let wake_alone = calls.wake(&word).expect("a wake with no waiter");
+        let wake_alone = ok(calls.wake(&word));
         let soon = MachTime::now().after(1_000_000_000, facts().timebase);
         let wait_differs = calls.wait(&word, 8, soon).is_ok();
         let timed_out = calls.wait(&word, 7, MachTime::now().after(1_000_000, facts().timebase)) == Err(Errno::TimedOut);
@@ -923,12 +929,12 @@ mod tests {
     }
 
     fn facts() -> MacFacts {
-        MacFacts::probe().expect("this Mac's facts")
+        ok(MacFacts::probe())
     }
 
     fn temp(tag: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("blaze-sys-macos-kernel-{tag}-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        ok(std::fs::create_dir_all(&dir));
         dir
     }
 
@@ -945,16 +951,16 @@ mod tests {
         assert_eq!(public.zero, (1, 0));
         assert_eq!(public.written, BYTES.len());
         assert_eq!(&public.pread.1, &BYTES[10..18]);
-        assert_eq!(public.size, i64::try_from(BYTES.len()).unwrap());
+        assert_eq!(public.size, ok(i64::try_from(BYTES.len())));
         assert!(!public.wake_alone && public.wait_differs && public.timed_out, "{public:?}");
-        let kernel = Kernel::new(&facts).expect("the Kernel strategy on this Mac");
+        let kernel = ok(Kernel::new(&facts));
         assert_eq!(observe(&kernel, &dir), public, "Kernel against Public");
         #[cfg(target_arch = "aarch64")]
         {
-            let trap = Trap::new(&facts).expect("the Trap strategy on this Mac");
+            let trap = ok(Trap::new(&facts));
             assert_eq!(observe(&trap, &dir), public, "Trap against Public, on {facts}");
         }
-        std::fs::remove_dir_all(&dir).unwrap();
+        ok(std::fs::remove_dir_all(&dir));
     }
 
     /// The clocks: each monotonic, and the three within a millisecond of each other read back
@@ -962,18 +968,18 @@ mod tests {
     #[test]
     fn the_clocks_agree() {
         let facts = facts();
-        let kernel = Kernel::new(&facts).unwrap();
-        let a = Public.now_ns().unwrap();
-        let b = kernel.now_ns().unwrap();
-        let c = Public.now_ns().unwrap();
-        let d = kernel.now_ns().unwrap();
+        let kernel = ok(Kernel::new(&facts));
+        let a = ok(Public.now_ns());
+        let b = ok(kernel.now_ns());
+        let c = ok(Public.now_ns());
+        let d = ok(kernel.now_ns());
         assert!(a <= c && b <= d, "monotonic: {a} {c}, {b} {d}");
         assert!(b.abs_diff(a) < 1_000_000 && d.abs_diff(c) < 1_000_000, "close: {a} {b} {c} {d}");
         #[cfg(target_arch = "aarch64")]
         {
-            let trap = Trap::new(&facts).unwrap();
-            let e = trap.now_ns().unwrap();
-            assert!(e >= d && e.abs_diff(Public.now_ns().unwrap()) < 1_000_000);
+            let trap = ok(Trap::new(&facts));
+            let e = ok(trap.now_ns());
+            assert!(e >= d && e.abs_diff(ok(Public.now_ns())) < 1_000_000);
         }
     }
 
@@ -981,7 +987,7 @@ mod tests {
     fn zero_deadline_is_already_expired() {
         let word = AtomicU32::new(7);
         assert_eq!(Public.wait(&word, 7, MachTime(0)), Err(Errno::TimedOut));
-        let kernel = Kernel::new(&facts()).unwrap();
+        let kernel = ok(Kernel::new(&facts()));
         assert_eq!(kernel.wait(&word, 7, MachTime(0)), Err(Errno::TimedOut));
     }
 
@@ -990,7 +996,7 @@ mod tests {
     #[test]
     fn errors_agree() {
         let facts = facts();
-        let kernel = Kernel::new(&facts).unwrap();
+        let kernel = ok(Kernel::new(&facts));
         let bad = Fd::new(1_000_000);
         let mut one = [0u8; 1];
         assert_eq!(Public.read(bad, &mut one), Err(Errno::BadF));
@@ -998,7 +1004,7 @@ mod tests {
         assert_eq!(kernel.pread(bad, &mut one, 0), Err(Errno::BadF));
         #[cfg(target_arch = "aarch64")]
         {
-            let trap = Trap::new(&facts).unwrap();
+            let trap = ok(Trap::new(&facts));
             assert_eq!(trap.read(bad, &mut one), Err(Errno::BadF));
             assert_eq!(trap.pread(bad, &mut one, 0), Err(Errno::BadF));
             assert_eq!(trap.write(bad, &one), Err(Errno::BadF));
@@ -1020,7 +1026,7 @@ mod tests {
             }
             fn pread(&self, fd: Fd, into: &mut [u8], at: u64) -> Result<usize, Errno> {
                 let len = into.len().saturating_sub(1);
-                Public.pread(fd, into.get_mut(..len).unwrap(), at)
+                Public.pread(fd, some(into.get_mut(..len)), at)
             }
             fn write(&self, fd: Fd, bytes: &[u8]) -> Result<usize, Errno> {
                 Public.write(fd, bytes)
@@ -1049,16 +1055,16 @@ mod tests {
         }
         let dir = temp("planted");
         assert_ne!(observe(&Short, &dir), observe(&Public, &dir));
-        std::fs::remove_dir_all(&dir).unwrap();
+        ok(std::fs::remove_dir_all(&dir));
     }
 
     /// The timebase's conversions are exact inverses on whole ticks, and agree with 128-bit
     /// arithmetic.
     #[test]
     fn the_timebase_converts_exactly() {
-        let base = Timebase { numer: NonZeroU32::new(125).unwrap(), denom: NonZeroU32::new(3).unwrap() };
+        let base = Timebase { numer: some(NonZeroU32::new(125)), denom: some(NonZeroU32::new(3)) };
         for ticks in [0u64, 1, 2, 3, 24_000_000, 1 << 40, u64::MAX / 200] {
-            let wide = u64::try_from(u128::from(ticks) * 125 / 3).unwrap();
+            let wide = ok(u64::try_from(u128::from(ticks) * 125 / 3));
             assert_eq!(base.nanos(ticks), wide, "{ticks}");
             assert!(base.ticks(base.nanos(ticks)).abs_diff(ticks) <= 1, "{ticks}");
         }

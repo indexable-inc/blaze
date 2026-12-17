@@ -142,7 +142,7 @@ impl<'a> Parser<'a> {
         self.eat(exp)
     }
 
-    pub(crate) fn expect(&mut self, exp: Exp) -> PResult<()> {
+    pub(crate) fn require_token(&mut self, exp: Exp) -> PResult<()> {
         if self.eat(exp) {
             Ok(())
         } else {
@@ -282,26 +282,39 @@ impl<'a> Parser<'a> {
             self.remaining_bytes.set(remaining);
             let lexed = LexedStr::new(ra_edition, text);
             let input = lexed.to_input(ra_edition);
-            let output = prefix.parse(&input);
-            let mut consumed = 0usize;
-            let mut failure = None;
-            for step in output.iter() {
-                match step {
-                    Step::Token { n_input_tokens, .. } => consumed += usize::from(n_input_tokens),
-                    Step::FloatSplit { .. } => consumed += 1,
-                    Step::Error { msg } => {
-                        failure.get_or_insert(msg);
+            let parse_prefix = |input: &parser::Input| {
+                let mut consumed = 0usize;
+                let mut failure = None;
+                for step in prefix.parse(input).iter() {
+                    match step {
+                        Step::Token { n_input_tokens, .. } => consumed += usize::from(n_input_tokens),
+                        Step::FloatSplit { .. } => consumed += 1,
+                        Step::Error { msg } => {
+                            failure.get_or_insert_with(|| msg.to_owned());
+                        }
+                        Step::Enter { .. } | Step::Exit => {}
                     }
-                    Step::Enter { .. } | Step::Exit => {}
                 }
-            }
-            if width < tokens.len() && input.len().saturating_sub(consumed) < parser::Tokens::PAD {
+                // A truncated named call may reach the window boundary only
+                // on retry. Get real lookahead before reporting an error.
+                if width < tokens.len()
+                    && input.len().saturating_sub(consumed) < parser::Tokens::PAD
+                {
+                    Ok(None)
+                } else if let Some(reason) = failure {
+                    Err(reason)
+                } else {
+                    Ok(Some(consumed))
+                }
+            };
+            let parsed = parse_prefix(&input).or_else(|reason| {
+                let next = named_argument_input(&input)?;
+                parse_prefix(&next).map_err(|_| reason)
+            });
+            let Some(consumed) = parsed.map_err(|reason| self.err(reason))? else {
                 width = tokens.len().min(width.saturating_mul(2));
                 continue;
-            }
-            if let Some(reason) = failure {
-                return Err(self.err(reason.to_owned()));
-            }
+            };
             if consumed == 0 {
                 return Err(self.err("a fragment rust-analyzer could not parse"));
             }
@@ -380,7 +393,7 @@ impl<'a> Parser<'a> {
                     self.bump();
                 }
                 let path = self.parse_mod_path()?;
-                self.expect(Exp::Tok(TokenKind::CloseParen))?;
+                self.require_token(Exp::Tok(TokenKind::CloseParen))?;
                 let kind = ast::VisibilityKind::Restricted {
                     path: Box::new(path),
                     id: ast::DUMMY_NODE_ID,
@@ -498,7 +511,7 @@ impl<'a> Parser<'a> {
                     break;
                 }
             }
-            self.expect(Exp::Tok(TokenKind::CloseParen))?;
+            self.require_token(Exp::Tok(TokenKind::CloseParen))?;
             ast::MetaItemKind::List(items)
         } else {
             ast::MetaItemKind::Word
@@ -527,6 +540,22 @@ fn flatten(stream: &TokenStream, out: &mut Vec<Token>) {
     }
 }
 
+/// Named arguments need a nonempty extension set. SCHEDULE satisfies that
+/// check without changing the meaning of calls such as `&uniq(x)`.
+fn named_argument_input(input: &parser::Input) -> Result<parser::Input, String> {
+    let mut next = parser::Input::with_capacity(input.len());
+    for word in input.words().iter().take(input.len()) {
+        let from = next.len();
+        next.extend_from_words(core::slice::from_ref(word))
+            .map_err(|cause| format!("invalid formatter token {from}: {cause:?}"))?;
+        // at_ret_effect_bang checks the bang itself. Preserve return-type macros.
+        if parser::word_kind(*word) != parser::SyntaxKind::BANG {
+            next.mark_extensions(from, parser::Extensions::SCHEDULE);
+        }
+    }
+    Ok(next)
+}
+
 /// rust-analyzer's tree of `text` parsed from `entry`, to be walked through [`Parse::root`], or
 /// the first error its lexer or parser reports, with its offset in `text`. Its validation pass is
 /// not run: what that flags (`self` inside a path, inner attributes on a block in expression
@@ -544,6 +573,7 @@ pub(crate) fn parse_ra(
         text: &'a str,
         builder: SyntaxTreeBuilder,
         error: Option<(usize, String)>,
+        parse_error: bool,
         offset: usize,
         depth: usize,
         saw_root: bool,
@@ -609,19 +639,32 @@ pub(crate) fn parse_ra(
             self.error.get_or_insert_with(|| (offset, format!("a lazy {kind:?} in a full parse")));
         }
         fn error(&mut self, msg: parser::Message, pos: usize) {
+            self.parse_error = true;
             self.error.get_or_insert_with(|| (pos, msg.into_owned())); // alloc: the first error, reported
         }
     }
     let input = lexed.to_input(edition);
-    let mut sink = FmtSink {
+    let make_sink = || FmtSink {
         text,
         builder: SyntaxTreeBuilder::default(),
         error: None,
+        parse_error: false,
         offset: 0,
         depth: 0,
         saw_root: false,
     };
-    let complete = entry.parse_into_tree(&input, &lexed, false, &mut sink);
+    let mut sink = make_sink();
+    let mut complete = entry.parse_into_tree(&input, &lexed, false, &mut sink);
+    // Blaze extensions can change the meaning of valid Rust return-type macros.
+    // Retry only grammar errors and keep the Rust diagnostic if both parses fail.
+    if sink.parse_error && let Some(error) = sink.error.take() {
+        let next = named_argument_input(&input).map_err(|cause| (0, cause))?;
+        sink = make_sink();
+        complete = entry.parse_into_tree(&next, &lexed, false, &mut sink);
+        if sink.parse_error {
+            return Err(error);
+        }
+    }
     match sink.error {
         Some(error) => Err(error),
         None if !complete || !sink.saw_root || sink.offset != text.len() || sink.depth != 0 => {

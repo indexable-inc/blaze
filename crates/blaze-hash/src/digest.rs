@@ -257,7 +257,7 @@ mod tests {
             Family::High => Id { kind: 1, subject, cell: cell_of(0, at) },
             Family::Subjects => Id { kind: 1, subject: digest_of(seed, at), cell: cell_of(7, 0) },
             Family::Kinds => Id {
-                kind: u8::try_from(at % 256).expect("a remainder of 256 fits a byte"),
+                kind: at.to_le_bytes()[0],
                 subject,
                 cell: cell_of(at / 256, 0),
             },

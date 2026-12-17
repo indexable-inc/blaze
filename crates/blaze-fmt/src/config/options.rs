@@ -5,15 +5,13 @@ use core::fmt;
 use std::path::{Path, PathBuf};
 use core::str::FromStr;
 
-use crate::config::config_type_macro::config_type;
+use crate::config::config_type_macro::ConfigEnum;
 use crate::iter::IterExt;
 
 use crate::config::Config;
-use crate::config::file_lines::FileLines;
-use crate::config::lists::*;
-use crate::config::macro_names::MacroSelectors;
+use crate::config::lists::ListTactic;
 
-config_type! {
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub enum NewlineStyle {
     /// Auto-detect based on the raw source input.
     Auto,
@@ -24,10 +22,44 @@ pub enum NewlineStyle {
     /// `\r\n` in Windows, `\n` on other platforms.
     Native,
 }
+
+impl ConfigEnum for NewlineStyle {
+    const INPUTS: &'static [Self] = &[
+        Self::Auto,
+        Self::Windows,
+        Self::Unix,
+        Self::Native,
+    ];
+    const HINT: &'static str = "[Auto|Windows|Unix|Native]";
+
+    fn spelling(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Windows => "Windows",
+            Self::Unix => "Unix",
+            Self::Native => "Native",
+        }
+    }
 }
 
-config_type! {
+impl fmt::Display for NewlineStyle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.spelling())
+    }
+}
+
+impl FromStr for NewlineStyle {
+    type Err = &'static str;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        Self::parse(text).ok_or(
+            "Bad variant, expected one of: `Auto` `Windows` `Unix` `Native`",
+        )
+    }
+}
+
 /// Where to put the opening brace of items (`fn`, `impl`, etc.).
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub enum BraceStyle {
     /// Put the opening brace on the next line.
     AlwaysNextLine,
@@ -37,10 +69,42 @@ pub enum BraceStyle {
     /// case force the brace to be put on the next line.
     SameLineWhere,
 }
+
+impl ConfigEnum for BraceStyle {
+    const INPUTS: &'static [Self] = &[
+        Self::AlwaysNextLine,
+        Self::PreferSameLine,
+        Self::SameLineWhere,
+    ];
+    const HINT: &'static str = "[AlwaysNextLine|PreferSameLine|SameLineWhere]";
+
+    fn spelling(self) -> &'static str {
+        match self {
+            Self::AlwaysNextLine => "AlwaysNextLine",
+            Self::PreferSameLine => "PreferSameLine",
+            Self::SameLineWhere => "SameLineWhere",
+        }
+    }
 }
 
-config_type! {
+impl fmt::Display for BraceStyle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.spelling())
+    }
+}
+
+impl FromStr for BraceStyle {
+    type Err = &'static str;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        Self::parse(text).ok_or(
+            "Bad variant, expected one of: `AlwaysNextLine` `PreferSameLine` `SameLineWhere`",
+        )
+    }
+}
+
 /// Where to put the opening brace of conditional expressions (`if`, `match`, etc.).
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub enum ControlBraceStyle {
     /// K&R style, Rust community default
     AlwaysSameLine,
@@ -49,10 +113,42 @@ pub enum ControlBraceStyle {
     /// Allman style
     AlwaysNextLine,
 }
+
+impl ConfigEnum for ControlBraceStyle {
+    const INPUTS: &'static [Self] = &[
+        Self::AlwaysSameLine,
+        Self::ClosingNextLine,
+        Self::AlwaysNextLine,
+    ];
+    const HINT: &'static str = "[AlwaysSameLine|ClosingNextLine|AlwaysNextLine]";
+
+    fn spelling(self) -> &'static str {
+        match self {
+            Self::AlwaysSameLine => "AlwaysSameLine",
+            Self::ClosingNextLine => "ClosingNextLine",
+            Self::AlwaysNextLine => "AlwaysNextLine",
+        }
+    }
 }
 
-config_type! {
+impl fmt::Display for ControlBraceStyle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.spelling())
+    }
+}
+
+impl FromStr for ControlBraceStyle {
+    type Err = &'static str;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        Self::parse(text).ok_or(
+            "Bad variant, expected one of: `AlwaysSameLine` `ClosingNextLine` `AlwaysNextLine`",
+        )
+    }
+}
+
 /// How to indent.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub enum IndentStyle {
     /// First line on the same line as the opening brace, all lines aligned with
     /// the first line.
@@ -60,11 +156,41 @@ pub enum IndentStyle {
     /// First line is on a new line and all lines align with **block** indent.
     Block,
 }
+
+impl ConfigEnum for IndentStyle {
+    const INPUTS: &'static [Self] = &[
+        Self::Visual,
+        Self::Block,
+    ];
+    const HINT: &'static str = "[Visual|Block]";
+
+    fn spelling(self) -> &'static str {
+        match self {
+            Self::Visual => "Visual",
+            Self::Block => "Block",
+        }
+    }
 }
 
-config_type! {
+impl fmt::Display for IndentStyle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.spelling())
+    }
+}
+
+impl FromStr for IndentStyle {
+    type Err = &'static str;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        Self::parse(text).ok_or(
+            "Bad variant, expected one of: `Visual` `Block`",
+        )
+    }
+}
+
 /// How to place a list-like items.
 /// FIXME: Issue-3581: this should be renamed to ItemsLayout when publishing 2.0
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub enum Density {
     /// Fit as much on one line as possible.
     Compressed,
@@ -73,22 +199,84 @@ pub enum Density {
     /// Place every item on a separate line.
     Vertical,
 }
+
+impl ConfigEnum for Density {
+    const INPUTS: &'static [Self] = &[
+        Self::Compressed,
+        Self::Tall,
+        Self::Vertical,
+    ];
+    const HINT: &'static str = "[Compressed|Tall|Vertical]";
+
+    fn spelling(self) -> &'static str {
+        match self {
+            Self::Compressed => "Compressed",
+            Self::Tall => "Tall",
+            Self::Vertical => "Vertical",
+        }
+    }
 }
 
-config_type! {
+impl fmt::Display for Density {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.spelling())
+    }
+}
+
+impl FromStr for Density {
+    type Err = &'static str;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        Self::parse(text).ok_or(
+            "Bad variant, expected one of: `Compressed` `Tall` `Vertical`",
+        )
+    }
+}
+
 /// Spacing around type combinators.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub enum TypeDensity {
     /// No spaces around "=" and "+"
     Compressed,
     /// Spaces around " = " and " + "
     Wide,
 }
+
+impl ConfigEnum for TypeDensity {
+    const INPUTS: &'static [Self] = &[
+        Self::Compressed,
+        Self::Wide,
+    ];
+    const HINT: &'static str = "[Compressed|Wide]";
+
+    fn spelling(self) -> &'static str {
+        match self {
+            Self::Compressed => "Compressed",
+            Self::Wide => "Wide",
+        }
+    }
 }
 
-config_type! {
+impl fmt::Display for TypeDensity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.spelling())
+    }
+}
+
+impl FromStr for TypeDensity {
+    type Err = &'static str;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        Self::parse(text).ok_or(
+            "Bad variant, expected one of: `Compressed` `Wide`",
+        )
+    }
+}
+
 /// Heuristic settings that can be used to simply
 /// the configuration of the granular width configurations
 /// like `struct_lit_width`, `array_width`, etc.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub enum Heuristics {
     /// Turn off any heuristics
     Off,
@@ -97,11 +285,43 @@ pub enum Heuristics {
     /// Use scaled values based on the value of `max_width`
     Default,
 }
+
+impl ConfigEnum for Heuristics {
+    const INPUTS: &'static [Self] = &[
+        Self::Off,
+        Self::Max,
+        Self::Default,
+    ];
+    const HINT: &'static str = "[Off|Max|Default]";
+
+    fn spelling(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Max => "Max",
+            Self::Default => "Default",
+        }
+    }
 }
 
-config_type! {
+impl fmt::Display for Heuristics {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.spelling())
+    }
+}
+
+impl FromStr for Heuristics {
+    type Err = &'static str;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        Self::parse(text).ok_or(
+            "Bad variant, expected one of: `Off` `Max` `Default`",
+        )
+    }
+}
+
 /// Heuristic settings for doc comments. Same as `Heuristics`, but `Inherit` will inherit the value
 /// from the top-level configuration.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub enum DocCodeHeuristics {
     /// Inherit from the top-level configuration
     Inherit,
@@ -112,6 +332,40 @@ pub enum DocCodeHeuristics {
     /// Use scaled values based on the value of `max_width`
     Default,
 }
+
+impl ConfigEnum for DocCodeHeuristics {
+    const INPUTS: &'static [Self] = &[
+        Self::Inherit,
+        Self::Off,
+        Self::Max,
+        Self::Default,
+    ];
+    const HINT: &'static str = "[Inherit|Off|Max|Default]";
+
+    fn spelling(self) -> &'static str {
+        match self {
+            Self::Inherit => "Inherit",
+            Self::Off => "Off",
+            Self::Max => "Max",
+            Self::Default => "Default",
+        }
+    }
+}
+
+impl fmt::Display for DocCodeHeuristics {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.spelling())
+    }
+}
+
+impl FromStr for DocCodeHeuristics {
+    type Err = &'static str;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        Self::parse(text).ok_or(
+            "Bad variant, expected one of: `Inherit` `Off` `Max` `Default`",
+        )
+    }
 }
 
 impl DocCodeHeuristics {
@@ -142,8 +396,8 @@ impl Density {
     }
 }
 
-config_type! {
 /// Configuration for import groups, i.e. sets of imports separated by newlines.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub enum GroupImportsTactic {
     /// Keep groups as they are.
     Preserve,
@@ -155,10 +409,42 @@ pub enum GroupImportsTactic {
     /// Discard existing groups, and create a single group for everything
     One,
 }
+
+impl ConfigEnum for GroupImportsTactic {
+    const INPUTS: &'static [Self] = &[
+        Self::Preserve,
+        Self::StdExternalCrate,
+        Self::One,
+    ];
+    const HINT: &'static str = "[Preserve|StdExternalCrate|One]";
+
+    fn spelling(self) -> &'static str {
+        match self {
+            Self::Preserve => "Preserve",
+            Self::StdExternalCrate => "StdExternalCrate",
+            Self::One => "One",
+        }
+    }
 }
 
-config_type! {
+impl fmt::Display for GroupImportsTactic {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.spelling())
+    }
+}
+
+impl FromStr for GroupImportsTactic {
+    type Err = &'static str;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        Self::parse(text).ok_or(
+            "Bad variant, expected one of: `Preserve` `StdExternalCrate` `One`",
+        )
+    }
+}
+
 /// How to merge imports.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub enum ImportGranularity {
     /// Do not merge imports.
     Preserve,
@@ -171,10 +457,46 @@ pub enum ImportGranularity {
     /// Use one `use` statement including all items.
     One,
 }
+
+impl ConfigEnum for ImportGranularity {
+    const INPUTS: &'static [Self] = &[
+        Self::Preserve,
+        Self::Crate,
+        Self::Module,
+        Self::Item,
+        Self::One,
+    ];
+    const HINT: &'static str = "[Preserve|Crate|Module|Item|One]";
+
+    fn spelling(self) -> &'static str {
+        match self {
+            Self::Preserve => "Preserve",
+            Self::Crate => "Crate",
+            Self::Module => "Module",
+            Self::Item => "Item",
+            Self::One => "One",
+        }
+    }
 }
 
-config_type! {
+impl fmt::Display for ImportGranularity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.spelling())
+    }
+}
+
+impl FromStr for ImportGranularity {
+    type Err = &'static str;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        Self::parse(text).ok_or(
+            "Bad variant, expected one of: `Preserve` `Crate` `Module` `Item` `One`",
+        )
+    }
+}
+
 /// Controls how rustfmt should handle case in hexadecimal literals.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub enum HexLiteralCase {
     /// Leave the literal as-is
     Preserve,
@@ -183,10 +505,42 @@ pub enum HexLiteralCase {
     /// Ensure all literals use lowercase lettering
     Lower,
 }
+
+impl ConfigEnum for HexLiteralCase {
+    const INPUTS: &'static [Self] = &[
+        Self::Preserve,
+        Self::Upper,
+        Self::Lower,
+    ];
+    const HINT: &'static str = "[Preserve|Upper|Lower]";
+
+    fn spelling(self) -> &'static str {
+        match self {
+            Self::Preserve => "Preserve",
+            Self::Upper => "Upper",
+            Self::Lower => "Lower",
+        }
+    }
 }
 
-config_type! {
+impl fmt::Display for HexLiteralCase {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.spelling())
+    }
+}
+
+impl FromStr for HexLiteralCase {
+    type Err = &'static str;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        Self::parse(text).ok_or(
+            "Bad variant, expected one of: `Preserve` `Upper` `Lower`",
+        )
+    }
+}
+
 /// How to treat trailing zeros in floating-point literals.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub enum FloatLiteralTrailingZero {
     /// Leave the literal as-is.
     Preserve,
@@ -199,11 +553,45 @@ pub enum FloatLiteralTrailingZero {
     /// period is also removed.
     Never,
 }
+
+impl ConfigEnum for FloatLiteralTrailingZero {
+    const INPUTS: &'static [Self] = &[
+        Self::Preserve,
+        Self::Always,
+        Self::IfNoPostfix,
+        Self::Never,
+    ];
+    const HINT: &'static str = "[Preserve|Always|IfNoPostfix|Never]";
+
+    fn spelling(self) -> &'static str {
+        match self {
+            Self::Preserve => "Preserve",
+            Self::Always => "Always",
+            Self::IfNoPostfix => "IfNoPostfix",
+            Self::Never => "Never",
+        }
+    }
 }
 
-config_type! {
+impl fmt::Display for FloatLiteralTrailingZero {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.spelling())
+    }
+}
+
+impl FromStr for FloatLiteralTrailingZero {
+    type Err = &'static str;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        Self::parse(text).ok_or(
+            "Bad variant, expected one of: `Preserve` `Always` `IfNoPostfix` `Never`",
+        )
+    }
+}
+
 /// What Rustfmt should emit. Mostly corresponds to the `--emit` command line
 /// option.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub enum EmitMode {
     /// Emits to files.
     Files,
@@ -224,10 +612,50 @@ pub enum EmitMode {
     /// non-standard code formatting. Used for `--check`.
     Diff,
 }
+
+impl ConfigEnum for EmitMode {
+    const INPUTS: &'static [Self] = &[
+        Self::Files,
+        Self::Stdout,
+        Self::Coverage,
+        Self::Checkstyle,
+        Self::Json,
+        Self::ModifiedLines,
+        Self::Diff,
+    ];
+    const HINT: &'static str = "[Files|Stdout|Coverage|Checkstyle|Json|ModifiedLines|Diff]";
+
+    fn spelling(self) -> &'static str {
+        match self {
+            Self::Files => "Files",
+            Self::Stdout => "Stdout",
+            Self::Coverage => "Coverage",
+            Self::Checkstyle => "Checkstyle",
+            Self::Json => "Json",
+            Self::ModifiedLines => "ModifiedLines",
+            Self::Diff => "Diff",
+        }
+    }
 }
 
-config_type! {
+impl fmt::Display for EmitMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.spelling())
+    }
+}
+
+impl FromStr for EmitMode {
+    type Err = &'static str;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        Self::parse(text).ok_or(
+            "Bad variant, expected one of: `Files` `Stdout` `Coverage` `Checkstyle` `Json` `ModifiedLines` `Diff`",
+        )
+    }
+}
+
 /// Client-preference for coloured output.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub enum Color {
     /// Always use color, whether it is a piped or terminal output
     Always,
@@ -236,16 +664,90 @@ pub enum Color {
     /// Automatically use color, if supported by terminal
     Auto,
 }
+
+impl ConfigEnum for Color {
+    const INPUTS: &'static [Self] = &[
+        Self::Always,
+        Self::Never,
+        Self::Auto,
+    ];
+    const HINT: &'static str = "[Always|Never|Auto]";
+
+    fn spelling(self) -> &'static str {
+        match self {
+            Self::Always => "Always",
+            Self::Never => "Never",
+            Self::Auto => "Auto",
+        }
+    }
 }
 
-config_type! {
+impl Color {
+    pub(crate) fn parse_variant(text: &str) -> Option<Self> {
+        Self::parse(text)
+    }
+}
+
+impl fmt::Display for Color {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.spelling())
+    }
+}
+
+impl FromStr for Color {
+    type Err = &'static str;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        Self::parse(text).ok_or(
+            "Bad variant, expected one of: `Always` `Never` `Auto`",
+        )
+    }
+}
+
 /// rustfmt format style version.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub enum Version {
     /// 1.x.y. When specified, rustfmt will format in the same style as 1.0.0.
     One,
     /// 2.x.y. When specified, rustfmt will format in the latest style.
     Two,
 }
+
+impl ConfigEnum for Version {
+    const INPUTS: &'static [Self] = &[
+        Self::One,
+        Self::Two,
+    ];
+    const HINT: &'static str = "[One|Two]";
+
+    fn spelling(self) -> &'static str {
+        match self {
+            Self::One => "One",
+            Self::Two => "Two",
+        }
+    }
+}
+
+impl Version {
+    pub(crate) fn parse_variant(text: &str) -> Option<Self> {
+        Self::parse(text)
+    }
+}
+
+impl fmt::Display for Version {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.spelling())
+    }
+}
+
+impl FromStr for Version {
+    type Err = &'static str;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        Self::parse(text).ok_or(
+            "Bad variant, expected one of: `One` `Two`",
+        )
+    }
 }
 
 impl Color {
@@ -258,8 +760,8 @@ impl Color {
     }
 }
 
-config_type! {
 /// How chatty should Rustfmt be?
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub enum Verbosity {
     /// Emit more.
     Verbose,
@@ -268,6 +770,38 @@ pub enum Verbosity {
     /// Emit as little as possible.
     Quiet,
 }
+
+impl ConfigEnum for Verbosity {
+    const INPUTS: &'static [Self] = &[
+        Self::Verbose,
+        Self::Normal,
+        Self::Quiet,
+    ];
+    const HINT: &'static str = "[Verbose|Normal|Quiet]";
+
+    fn spelling(self) -> &'static str {
+        match self {
+            Self::Verbose => "Verbose",
+            Self::Normal => "Normal",
+            Self::Quiet => "Quiet",
+        }
+    }
+}
+
+impl fmt::Display for Verbosity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.spelling())
+    }
+}
+
+impl FromStr for Verbosity {
+    type Err = &'static str;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        Self::parse(text).ok_or(
+            "Bad variant, expected one of: `Verbose` `Normal` `Quiet`",
+        )
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -454,26 +988,58 @@ pub trait CliOptions {
     fn version(&self) -> Option<Version>;
 }
 
-config_type! {
 /// The edition of the syntax and semantics of code (RFC 2052).
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub enum Edition {
-    #[value = "2015"]
-    #[doc_hint = "2015"]
     /// Edition 2015.
     Edition2015,
-    #[value = "2018"]
-    #[doc_hint = "2018"]
     /// Edition 2018.
     Edition2018,
-    #[value = "2021"]
-    #[doc_hint = "2021"]
     /// Edition 2021.
     Edition2021,
-    #[value = "2024"]
-    #[doc_hint = "2024"]
     /// Edition 2024.
     Edition2024,
 }
+
+impl ConfigEnum for Edition {
+    const INPUTS: &'static [Self] = &[
+        Self::Edition2015,
+        Self::Edition2018,
+        Self::Edition2021,
+        Self::Edition2024,
+    ];
+    const HINT: &'static str = "[2015|2018|2021|2024]";
+
+    fn spelling(self) -> &'static str {
+        match self {
+            Self::Edition2015 => "2015",
+            Self::Edition2018 => "2018",
+            Self::Edition2021 => "2021",
+            Self::Edition2024 => "2024",
+        }
+    }
+}
+
+impl Edition {
+    pub(crate) fn parse_variant(text: &str) -> Option<Self> {
+        Self::parse(text)
+    }
+}
+
+impl fmt::Display for Edition {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.spelling())
+    }
+}
+
+impl FromStr for Edition {
+    type Err = &'static str;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        Self::parse(text).ok_or(
+            "Bad variant, expected one of: `Edition2015` `Edition2018` `Edition2021` `Edition2024`",
+        )
+    }
 }
 
 impl Default for Edition {
@@ -505,8 +1071,8 @@ impl PartialOrd for Edition {
     }
 }
 
-config_type! {
 /// Controls how rustfmt should handle leading pipes on match arms.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub enum MatchArmLeadingPipe {
     /// Place leading pipes on all match arms
     Always,
@@ -515,37 +1081,104 @@ pub enum MatchArmLeadingPipe {
     /// Preserve any existing leading pipes
     Preserve,
 }
+
+impl ConfigEnum for MatchArmLeadingPipe {
+    const INPUTS: &'static [Self] = &[
+        Self::Always,
+        Self::Never,
+        Self::Preserve,
+    ];
+    const HINT: &'static str = "[Always|Never|Preserve]";
+
+    fn spelling(self) -> &'static str {
+        match self {
+            Self::Always => "Always",
+            Self::Never => "Never",
+            Self::Preserve => "Preserve",
+        }
+    }
 }
 
-config_type! {
+impl fmt::Display for MatchArmLeadingPipe {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.spelling())
+    }
+}
+
+impl FromStr for MatchArmLeadingPipe {
+    type Err = &'static str;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        Self::parse(text).ok_or(
+            "Bad variant, expected one of: `Always` `Never` `Preserve`",
+        )
+    }
+}
+
 /// Defines the default values for each config according to the edition of the
 /// [Style Guide] as per [RFC 3338]. Rustfmt output may differ between Style editions.
 ///
 /// [Style Guide]: https://doc.rust-lang.org/nightly/style-guide/
 /// [RFC 3338]: https://rust-lang.github.io/rfcs/3338-style-evolution.html
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub enum StyleEdition {
-    #[value = "2015"]
-    #[doc_hint = "2015"]
     /// [Edition 2015]()
     Edition2015,
-    #[value = "2018"]
-    #[doc_hint = "2018"]
     /// [Edition 2018]()
     Edition2018,
-    #[value = "2021"]
-    #[doc_hint = "2021"]
     /// [Edition 2021]()
     Edition2021,
-    #[value = "2024"]
-    #[doc_hint = "2024"]
     /// [Edition 2024]().
     Edition2024,
-    #[value = "2027"]
-    #[doc_hint = "2027"]
-    #[unstable_variant]
     /// [Edition 2027]().
     Edition2027,
 }
+
+impl ConfigEnum for StyleEdition {
+    const INPUTS: &'static [Self] = &[
+        Self::Edition2015,
+        Self::Edition2018,
+        Self::Edition2021,
+        Self::Edition2024,
+        Self::Edition2027,
+    ];
+    const HINT: &'static str = "[2015|2018|2021|2024|2027 (unstable)]";
+
+    fn spelling(self) -> &'static str {
+        match self {
+            Self::Edition2015 => "2015",
+            Self::Edition2018 => "2018",
+            Self::Edition2021 => "2021",
+            Self::Edition2024 => "2024",
+            Self::Edition2027 => "2027",
+        }
+    }
+
+    fn stable(self) -> bool {
+        self != Self::Edition2027
+    }
+}
+
+impl StyleEdition {
+    pub(crate) fn parse_variant(text: &str) -> Option<Self> {
+        Self::parse(text)
+    }
+}
+
+impl fmt::Display for StyleEdition {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.spelling())
+    }
+}
+
+impl FromStr for StyleEdition {
+    type Err = &'static str;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        Self::parse(text).ok_or(
+            "Bad variant, expected one of: `Edition2015` `Edition2018` `Edition2021` `Edition2024` `Edition2027`",
+        )
+    }
 }
 
 impl From<StyleEdition> for crate::span::edition::Edition {
@@ -575,154 +1208,6 @@ impl PartialOrd for StyleEdition {
         }
     }
 }
-
-/// Defines unit structs to implement `StyleEditionDefault` for.
-#[macro_export]
-macro_rules! config_option_with_style_edition_default {
-    ($name:ident, $config_ty:ty, _ => $default:expr) => {
-        pub struct $name;
-        $crate::style_edition_default!($name, $config_ty, _ => $default);
-    };
-    ($name:ident, $config_ty:ty, Edition2024 => $default_2024:expr, _ => $default_2015:expr) => {
-        pub struct $name;
-        $crate::style_edition_default!(
-            $name,
-            $config_ty,
-            Edition2024 => $default_2024,
-            _ => $default_2015
-        );
-    };
-    (
-        $($name:ident, $config_ty:ty, $(Edition2024 => $default_2024:expr,)? _ => $default:expr);*
-        $(;)*
-    ) => {
-        $(
-            config_option_with_style_edition_default!(
-                $name, $config_ty, $(Edition2024 => $default_2024,)? _ => $default
-            );
-        )*
-    };
-}
-
-// TODO(ytmimi) Some of the configuration values have a `Config` suffix, while others don't.
-// I chose to add a `Config` suffix in cases where a type for the config option was already
-// defined. For example, `NewlineStyle` and `NewlineStyleConfig`. There was some discussion
-// about using the `Config` suffix more consistently.
-config_option_with_style_edition_default!(
-    // Fundamental stuff
-    MaxWidth, usize, _ => 100;
-    HardTabs, bool, _ => false;
-    TabSpaces, usize, _ => 4;
-    NewlineStyleConfig, NewlineStyle, _ => NewlineStyle::Auto;
-    IndentStyleConfig, IndentStyle, _ => IndentStyle::Block;
-
-    // Width Heuristics
-    UseSmallHeuristics, Heuristics, _ => Heuristics::Default;
-    WidthHeuristicsConfig, WidthHeuristics, _ => WidthHeuristics::scaled(100);
-    FnCallWidth, usize, _ => 60;
-    AttrFnLikeWidth, usize, _ => 70;
-    StructLitWidth, usize, _ => 18;
-    StructVariantWidth, usize, _ => 35;
-    ArrayWidth, usize, _ => 60;
-    ChainWidth, usize, _ => 60;
-    SingleLineIfElseMaxWidth, usize, _ => 50;
-    SingleLineLetElseMaxWidth, usize, _ => 50;
-
-    // Comments. macros, and strings
-    WrapComments, bool, _ => false;
-    FormatCodeInDocComments, bool, _ => false;
-    DocCommentCodeBlockWidth, usize, _ => 100;
-    DocUseSmallHeuristics, DocCodeHeuristics, _ => DocCodeHeuristics::Inherit;
-    CommentWidth, usize, _ => 80;
-    NormalizeComments, bool, _ => false;
-    NormalizeDocAttributes, bool, _ => false;
-    FormatStrings, bool, _ => false;
-    FormatMacroMatchers, bool, _ => false;
-    FormatMacroBodies, bool, _ => true;
-    SkipMacroInvocations, MacroSelectors, _ => MacroSelectors::default();
-    HexLiteralCaseConfig, HexLiteralCase, _ => HexLiteralCase::Preserve;
-    FloatLiteralTrailingZeroConfig, FloatLiteralTrailingZero, _ =>
-        FloatLiteralTrailingZero::Preserve;
-
-    // Single line expressions and items
-    EmptyItemSingleLine, bool, _ => true;
-    StructLitSingleLine, bool, _ => true;
-    FnSingleLine, bool, _ => false;
-    WhereSingleLine, bool, _ => false;
-
-    // Imports
-    ImportsIndent, IndentStyle, _ => IndentStyle::Block;
-    ImportsLayout, ListTactic, _ => ListTactic::Mixed;
-    ImportsGranularityConfig, ImportGranularity, _ => ImportGranularity::Preserve;
-    GroupImportsTacticConfig, GroupImportsTactic, _ => GroupImportsTactic::Preserve;
-    MergeImports, bool, _ => false;
-
-    // Ordering
-    ReorderImports, bool, _ => true;
-    ReorderModules, bool, _ => true;
-    ReorderImplItems, bool, _ => false;
-
-    // Spaces around punctuation
-    TypePunctuationDensity, TypeDensity, _ => TypeDensity::Wide;
-    SpaceBeforeColon, bool, _ => false;
-    SpaceAfterColon, bool, _ => true;
-    SpacesAroundRanges, bool, _ => false;
-    BinopSeparator, SeparatorPlace, _ => SeparatorPlace::Front;
-
-    // Misc.
-    RemoveNestedParens, bool, _ => true;
-    CombineControlExpr, bool, _ => true;
-    ShortArrayElementWidthThreshold, usize, _ => 10;
-    OverflowDelimitedExpr, bool, _ => false;
-    StructFieldAlignThreshold, usize, _ => 0;
-    EnumDiscrimAlignThreshold, usize, _ => 0;
-    MatchArmBlocks, bool, _ => true;
-    MatchArmLeadingPipeConfig, MatchArmLeadingPipe, _ => MatchArmLeadingPipe::Never;
-    MatchArmIndent, bool, _ => true;
-    ForceMultilineBlocks, bool, _ => false;
-    FnArgsLayout, Density, _ => Density::Tall;
-    FnParamsLayout, Density, _ => Density::Tall;
-    BraceStyleConfig, BraceStyle, _ => BraceStyle::SameLineWhere;
-    ControlBraceStyleConfig, ControlBraceStyle, _ => ControlBraceStyle::AlwaysSameLine;
-    TrailingSemicolon, bool, _ => true;
-    TrailingComma, SeparatorTactic, _ => SeparatorTactic::Vertical;
-    MatchBlockTrailingComma, bool, _ => false;
-    BlankLinesUpperBound, usize, _ => 1;
-    BlankLinesLowerBound, usize, _ => 0;
-    EditionConfig, Edition, _ => Edition::Edition2015;
-    StyleEditionConfig, StyleEdition,
-        Edition2024 => StyleEdition::Edition2024, _ => StyleEdition::Edition2015;
-    VersionConfig, Version, Edition2024 => Version::Two, _ => Version::One;
-    InlineAttributeWidth, usize, _ => 0;
-    FormatGeneratedFiles, bool, _ => true;
-    GeneratedMarkerLineSearchLimit, usize, _ => 5;
-
-    // Options that can change the source code beyond whitespace/blocks (somewhat linty things)
-    MergeDerives, bool, _ => true;
-    UseTryShorthand, bool, _ => false;
-    UseFieldInitShorthand, bool, _ => false;
-    ForceExplicitAbi, bool, _ => true;
-    CondenseWildcardSuffixes, bool, _ => false;
-
-    // Control options (changes the operation of rustfmt, rather than the formatting)
-    ColorConfig, Color, _ => Color::Auto;
-    RequiredVersion, String, _ => crate::RUSTFMT_VERSION.to_owned();
-    UnstableFeatures, bool, _ => false;
-    DisableAllFormatting, bool, _ => false;
-    SkipChildren, bool, _ => false;
-    HideParseErrors, bool, _ => false;
-    ShowParseErrors, bool, _ => true;
-    ErrorOnLineOverflow, bool, _ => false;
-    ErrorOnUnformatted, bool, _ => false;
-    Ignore, IgnoreList, _ => IgnoreList::default();
-
-    // Not user-facing
-    Verbose, Verbosity, _ => Verbosity::Normal;
-    FileLinesConfig, FileLines, _ => FileLines::all();
-    EmitModeConfig, EmitMode, _ => EmitMode::Files;
-    MakeBackup, bool, _ => false;
-    PrintMisformattedFileNames, bool, _ => false;
-);
 
 #[test]
 fn style_edition_comparisons() {

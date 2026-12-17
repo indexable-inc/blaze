@@ -194,7 +194,7 @@ impl Candidates<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Arm, Def, First, Ident, Index, Key, Style, View, index};
     use crate::rules::DefTok;
     use crate::{Call, CallSite, Edition, lex};
 
@@ -202,16 +202,16 @@ mod tests {
     fn colliding_spellings_keep_distinct_ordered_postings() {
         let alloc = blaze_own::testing::heap().alloc();
         let edition = Edition::E2021;
-        let body = lex("a b c d e f g h i", edition, alloc).expect("nine identifiers");
+        let body = crate::ok(lex("a b c d e f g h i", edition, alloc));
         let def = Def { body: &body, params: None };
         let style = Style::FnLike;
         // Four arms use eight slots. Nine distinct spellings force a probe collision.
         let mut seen = [None; 8];
-        let (a, b) = (0..body.len()).find_map(|idx| {
+        let (a, b) = crate::some((0..body.len()).find_map(|idx| {
             let key = Key::Ident(Ident(body.text_at(idx)));
-            let slot = usize::try_from(key.hash(style) & 7).expect("three-bit slot");
+            let slot = crate::ok(usize::try_from(key.hash(style) & 7));
             seen[slot].replace(idx).map(|prev| (prev, idx))
-        }).expect("more keys than slots");
+        }));
         let arm = |first| Arm {
             style, locs: 0, ops: 0, ops_end: 0, binders: 0, names: 0, first,
         };
@@ -223,9 +223,9 @@ mod tests {
         assert!(!table.has(Style::Derive));
         crate::frame::task(crate::frame::Tag::Expand, |frame| {
             for (at, expected) in [(a, &[0, 1, 3][..]), (b, &[1, 2][..])] {
-                let input = lex(body.text_at(at), edition, alloc).expect("identifier");
+                let input = crate::ok(lex(body.text_at(at), edition, alloc));
                 let call = Call::fn_like(&input, CallSite::root(edition));
-                let view = View::new_in(&call, frame).expect("balanced input");
+                let view = crate::ok(View::new_in(&call, frame));
                 let mut candidates = table.candidates(def, &arms, style, &view);
                 for &idx in expected {
                     assert_eq!(candidates.next(), Some(idx));

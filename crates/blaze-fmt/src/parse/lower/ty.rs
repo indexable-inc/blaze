@@ -1,6 +1,6 @@
 //! Types, with rustc's `parse_ty_common` span: the type's first token to its last.
 
-use syntax::SyntaxKind;
+use syntax::{NodeOrToken, SyntaxKind};
 use syntax::view::{self as ra, AstNode};
 
 use super::Lower;
@@ -127,6 +127,50 @@ impl Lower<'_> {
         ast::TyKind::Err(ast::ErrorGuaranteed::unchecked_error_guaranteed())
     }
 
+    /// Walk the row's tokens to preserve comments between names and separators.
+    pub(super) fn effect_row(&self, row: ra::EffectRow<'_>) -> ast::EffectRow {
+        let row = row.syntax();
+        let mut text = String::new();
+        let mut comma = false;
+        for token in row.descendants_with_tokens().filter_map(NodeOrToken::into_token) {
+            let kind = token.kind();
+            if matches!(kind, SyntaxKind::BANG | SyntaxKind::SLASH) {
+                text.push_str("/ ");
+            } else if kind == SyntaxKind::L_CURLY {
+                text.push('{');
+            } else if kind == SyntaxKind::R_CURLY {
+                text.push('}');
+            } else if kind == SyntaxKind::COMMA {
+                // Delay separators so a trailing comma or a comma before a tail disappears.
+                comma = true;
+            } else if matches!(kind, SyntaxKind::PIPE | SyntaxKind::DOT2) {
+                if !text.ends_with(['{', ' ', '\n']) {
+                    text.push(' ');
+                }
+                text.push_str("| ");
+                comma = false;
+            } else if kind == SyntaxKind::IDENT {
+                if comma {
+                    text.push_str(", ");
+                }
+                text.push_str(token.text());
+                comma = false;
+            } else if kind == SyntaxKind::COMMENT {
+                if comma {
+                    text.push_str(", ");
+                    comma = false;
+                } else if !text.ends_with(['{', ' ', '\n']) {
+                    text.push(' ');
+                }
+                text.push_str(token.text());
+                text.push(if token.text().starts_with("//") { '\n' } else { ' ' });
+            } else if kind != SyntaxKind::WHITESPACE {
+                self.unsupported(self.tsp(token), "an unexpected token in an effect row");
+            }
+        }
+        ast::EffectRow { text, span: self.nsp(row) }
+    }
+
     /// rustc's `parse_ty_fn_ptr`: `decl_span` runs from the qualifiers (after any `for<..>`)
     /// through the return type.
     fn fn_ptr(
@@ -140,7 +184,8 @@ impl Lower<'_> {
             None => ast::Safety::Default,
         };
         let ext = self.abi(t.abi());
-        let decl = Box::new(self.fn_decl(t.param_list(), t.ret_type(), decl_span));
+        let mut decl = Box::new(self.fn_decl(t.param_list(), t.ret_type(), decl_span));
+        decl.effects = t.effect_row().map(|row| self.effect_row(row));
         if let Some(c) = t.const_token().or(t.async_token()) {
             self.unsupported(self.tsp(c), "a `const` or `async` function pointer");
         }

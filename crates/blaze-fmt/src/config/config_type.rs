@@ -21,8 +21,7 @@ pub(crate) trait ConfigType: Sized {
 
     /// Return `true` if the variant (i.e. value of this type) is stable.
     ///
-    /// By default, return true for all values. Enums annotated with `#[config_type]`
-    /// are automatically implemented, based on the `#[unstable_variant]` annotation.
+    /// Enums can opt out for individual experimental variants.
     fn stable_variant(&self) -> bool {
         true
     }
@@ -61,7 +60,7 @@ pub(crate) struct OptionRefusal {
 }
 
 impl OptionRefusal {
-    fn new(item: Item<'_, '_, '_>, what: Refusal) -> OptionRefusal {
+    pub(super) fn new(item: Item<'_, '_, '_>, what: Refusal) -> OptionRefusal {
         OptionRefusal {
             at: item.span().start,
             below: String::new(),
@@ -69,7 +68,7 @@ impl OptionRefusal {
         }
     }
 
-    fn expected(item: Item<'_, '_, '_>, expected: &'static str) -> OptionRefusal {
+    pub(super) fn expected(item: Item<'_, '_, '_>, expected: &'static str) -> OptionRefusal {
         OptionRefusal::new(
             item,
             Refusal::Expected {
@@ -305,97 +304,133 @@ impl ConfigType for MacroSelectors {
     }
 }
 
-// The same fields, in diagnostic and serialization order, drive the TOML codec
-// and updates to the individual widths in Config.
-macro_rules! width_options {
-    ($($key:ident),+ $(,)?) => {
-        impl ConfigType for WidthHeuristics {
-            fn doc_hint() -> String {
-                String::new()
-            }
+impl ConfigType for WidthHeuristics {
+    fn doc_hint() -> String {
+        String::new()
+    }
 
-            fn from_toml(item: Item<'_, '_, '_>) -> Result<Self, OptionRefusal> {
-                if !item.is_table() {
-                    return Err(OptionRefusal::expected(item, "a table"));
-                }
-                $(let mut $key = None;)+
-                for field in item.children() {
-                    let slot = match field.key() {
-                        $(stringify!($key) => &mut $key,)+
-                        name => return Err(OptionRefusal::new(
-                            field,
-                            Refusal::UnknownField(name.to_owned()),
-                        )),
-                    };
-                    *slot = Some(usize::from_toml(field)
-                        .map_err(|refusal| refusal.under(format_args!(".{}", field.key())))?);
-                }
-                Ok(Self {
-                    $($key: $key.ok_or_else(|| {
-                        OptionRefusal::new(item, Refusal::MissingField(stringify!($key)))
-                    })?,)+
-                })
-            }
-
-            fn to_toml<'a>(&self, alloc: Alloc<'a>) -> Result<Value<Alloc<'a>>, NoTomlForm> {
-                let mut map = Map::new_in(alloc);
-                $(
-                    map.insert(
-                        blaze_own::String::from_str_in(stringify!($key), alloc),
-                        self.$key.to_toml(alloc)?,
-                    );
-                )+
-                Ok(Value::Map(map))
-            }
+    fn from_toml(item: Item<'_, '_, '_>) -> Result<Self, OptionRefusal> {
+        if !item.is_table() {
+            return Err(OptionRefusal::expected(item, "a table"));
         }
-
-        impl super::Config {
-            pub(super) fn refresh_option(&mut self, key: &str) {
-                match key {
-                    "max_width" | "use_small_heuristics" $(| stringify!($key))+ => self.set_heuristics(),
-                    "merge_imports" => self.set_merge_imports(),
-                    "fn_args_layout" => self.set_fn_args_layout(),
-                    "hide_parse_errors" => self.set_hide_parse_errors(),
-                    "version" => self.set_version(),
-                    _ => (),
-                }
-            }
-
-            pub(super) fn adjust_max_width(&mut self, delta: isize) {
-                $(self.$key.2 = self.$key.2.saturating_add_signed(delta);)+
-                self.max_width.2 = self.max_width.2.saturating_add_signed(delta);
-                self.set_heuristics();
-            }
-
-            pub(super) fn set_width_heuristics(&mut self, heuristics: WidthHeuristics) {
-                let max_width = self.max_width.2;
-                $(
-                    if !self.was_set().$key() {
-                        self.$key.2 = heuristics.$key;
-                    } else if self.$key.2 > max_width {
-                        eprintln!(
-                            "`{0}` cannot have a value that exceeds `max_width`. \
-                            `{0}` will be set to the same value as `max_width`",
-                            stringify!($key),
-                        );
-                        self.$key.2 = max_width;
-                    }
-                )+
-            }
+        let mut fn_call_width = None;
+        let mut attr_fn_like_width = None;
+        let mut struct_lit_width = None;
+        let mut struct_variant_width = None;
+        let mut array_width = None;
+        let mut chain_width = None;
+        let mut single_line_if_else_max_width = None;
+        let mut single_line_let_else_max_width = None;
+        for field in item.children() {
+            let slot = match field.key() {
+                "fn_call_width" => &mut fn_call_width,
+                "attr_fn_like_width" => &mut attr_fn_like_width,
+                "struct_lit_width" => &mut struct_lit_width,
+                "struct_variant_width" => &mut struct_variant_width,
+                "array_width" => &mut array_width,
+                "chain_width" => &mut chain_width,
+                "single_line_if_else_max_width" => &mut single_line_if_else_max_width,
+                "single_line_let_else_max_width" => &mut single_line_let_else_max_width,
+                name => return Err(OptionRefusal::new(
+                    field,
+                    Refusal::UnknownField(name.to_owned()),
+                )),
+            };
+            *slot = Some(usize::from_toml(field)
+                .map_err(|refusal| refusal.under(format_args!(".{}", field.key())))?);
         }
-    };
+        let missing = |key| OptionRefusal::new(item, Refusal::MissingField(key));
+        Ok(Self {
+            fn_call_width: fn_call_width.ok_or_else(|| missing("fn_call_width"))?,
+            attr_fn_like_width: attr_fn_like_width.ok_or_else(|| missing("attr_fn_like_width"))?,
+            struct_lit_width: struct_lit_width.ok_or_else(|| missing("struct_lit_width"))?,
+            struct_variant_width: struct_variant_width.ok_or_else(|| missing("struct_variant_width"))?,
+            array_width: array_width.ok_or_else(|| missing("array_width"))?,
+            chain_width: chain_width.ok_or_else(|| missing("chain_width"))?,
+            single_line_if_else_max_width: single_line_if_else_max_width.ok_or_else(|| missing("single_line_if_else_max_width"))?,
+            single_line_let_else_max_width: single_line_let_else_max_width.ok_or_else(|| missing("single_line_let_else_max_width"))?,
+        })
+    }
+
+    fn to_toml<'a>(&self, alloc: Alloc<'a>) -> Result<Value<Alloc<'a>>, NoTomlForm> {
+        let mut map = Map::new_in(alloc);
+        for (name, width) in [
+            ("fn_call_width", self.fn_call_width),
+            ("attr_fn_like_width", self.attr_fn_like_width),
+            ("struct_lit_width", self.struct_lit_width),
+            ("struct_variant_width", self.struct_variant_width),
+            ("array_width", self.array_width),
+            ("chain_width", self.chain_width),
+            ("single_line_if_else_max_width", self.single_line_if_else_max_width),
+            ("single_line_let_else_max_width", self.single_line_let_else_max_width),
+        ] {
+            map.insert(blaze_own::String::from_str_in(name, alloc), width.to_toml(alloc)?);
+        }
+        Ok(Value::Map(map))
+    }
 }
 
-width_options!(
-    fn_call_width,
-    attr_fn_like_width,
-    struct_lit_width,
-    struct_variant_width,
-    array_width,
-    chain_width,
-    single_line_if_else_max_width,
-    single_line_let_else_max_width,
-);
+impl super::Config {
+    pub(super) fn refresh_option(&mut self, key: &str) {
+        match key {
+            "max_width" | "use_small_heuristics"
+            | "fn_call_width"
+            | "attr_fn_like_width"
+            | "struct_lit_width"
+            | "struct_variant_width"
+            | "array_width"
+            | "chain_width"
+            | "single_line_if_else_max_width"
+            | "single_line_let_else_max_width" => self.set_heuristics(),
+            "merge_imports" => self.set_merge_imports(),
+            "fn_args_layout" => self.set_fn_args_layout(),
+            "hide_parse_errors" => self.set_hide_parse_errors(),
+            "version" => self.set_version(),
+            _ => (),
+        }
+    }
+
+    pub(super) fn adjust_max_width(&mut self, delta: isize) {
+        for width in [
+            &mut self.fn_call_width,
+            &mut self.attr_fn_like_width,
+            &mut self.struct_lit_width,
+            &mut self.struct_variant_width,
+            &mut self.array_width,
+            &mut self.chain_width,
+            &mut self.single_line_if_else_max_width,
+            &mut self.single_line_let_else_max_width,
+            &mut self.max_width,
+        ] {
+            width.value = width.value.saturating_add_signed(delta);
+        }
+        self.set_heuristics();
+    }
+
+    pub(super) fn set_width_heuristics(&mut self, heuristics: WidthHeuristics) {
+        let max_width = self.max_width.value;
+        for (key, slot, width) in [
+            ("fn_call_width", &mut self.fn_call_width, heuristics.fn_call_width),
+            ("attr_fn_like_width", &mut self.attr_fn_like_width, heuristics.attr_fn_like_width),
+            ("struct_lit_width", &mut self.struct_lit_width, heuristics.struct_lit_width),
+            ("struct_variant_width", &mut self.struct_variant_width, heuristics.struct_variant_width),
+            ("array_width", &mut self.array_width, heuristics.array_width),
+            ("chain_width", &mut self.chain_width, heuristics.chain_width),
+            ("single_line_if_else_max_width", &mut self.single_line_if_else_max_width, heuristics.single_line_if_else_max_width),
+            ("single_line_let_else_max_width", &mut self.single_line_let_else_max_width, heuristics.single_line_let_else_max_width),
+        ] {
+            if !slot.explicit && !slot.cli {
+                slot.value = width;
+            } else if slot.value > max_width {
+                eprintln!(
+                    "`{key}` cannot have a value that exceeds `max_width`. \
+                    `{key}` will be set to the same value as `max_width`",
+                );
+                slot.value = max_width;
+            }
+        }
+    }
+}
 
 impl ConfigType for IgnoreList {
     fn doc_hint() -> String {
@@ -421,503 +456,6 @@ impl ConfigType for IgnoreList {
             .collect::<Result<_, _>>()?; // alloc: the paths as text, written once
         Ok(paths.as_slice().to_value(alloc))
     }
-}
-
-macro_rules! create_config {
-    // Options passed into the macro.
-    //
-    // - $i: the ident name of the option
-    // - $ty: the type of the option value
-    // - $stb: true if the option is stable
-    // - $dstring: description of the option
-    ($($i:ident: $ty:ty, $stb:expr, $( $dstring:expr ),+ );+ $(;)*) => (
-        use std::io::Write;
-
-        use $crate::config::style_edition::StyleEditionDefault;
-
-        #[derive(Clone)]
-        pub struct Config {
-            // For each config item, we store:
-            //
-            // - 0: true if the value has been access
-            // - 1: true if the option was manually initialized
-            // - 2: the option value
-            // - 3: true if the option is unstable
-            // - 4: true if the option was set manually from a CLI flag
-            // FIXME: 4 is probably unnecessary and duplicative
-            // https://github.com/rust-lang/rustfmt/issues/6252
-            $($i: (Cell<bool>, bool, <$ty as StyleEditionDefault>::ConfigType, bool, bool)),+
-        }
-
-        // Just like the Config struct but with each property wrapped
-        // as Option<T>. This is used to parse a rustfmt.toml that doesn't
-        // specify all properties of `Config`.
-        // We first parse into `PartialConfig`, then create a default `Config`
-        // and overwrite the properties with corresponding values from `PartialConfig`.
-        #[derive(Clone)]
-        pub struct PartialConfig {
-            $(pub $i: Option<<$ty as StyleEditionDefault>::ConfigType>),+
-        }
-
-        impl PartialConfig {
-            /// The options of the rustfmt.toml `file`, whose text `text` is and whose root table
-            /// `root` is, each read by its type's `ConfigType::from_toml`. Every key is an option:
-            /// `refused_options` refuses the file otherwise, before this runs.
-            fn read_toml(
-                root: ::blaze_toml::Item<'_, '_, '_>,
-                text: &str,
-                file: &Path,
-            ) -> Result<PartialConfig, ConfigError> {
-                let mut parsed = PartialConfig { $($i: None),+ };
-                for item in root.children() {
-                    match item.key() {
-                        $(
-                            stringify!($i) => {
-                                let value = <<$ty as StyleEditionDefault>::ConfigType as
-                                    $crate::config::config_type::ConfigType>::from_toml(item)
-                                    .map_err(|refusal| {
-                                        ConfigError::option(file, text, stringify!($i), refusal)
-                                    })?;
-                                value.validate(stringify!($i)).map_err(|what| {
-                                    ConfigError::option(file, text, stringify!($i), OptionRefusal {
-                                        at: item.span().start,
-                                        below: String::new(),
-                                        what,
-                                    })
-                                })?;
-                                parsed.$i = Some(value);
-                            }
-                        )+
-                        key => {
-                            let (line, column) =
-                                ::blaze_toml::line_col(text, item.key_span().start);
-                            return Err(ConfigError::Refused {
-                                file: file.to_owned(),
-                                options: vec![format!(
-                                    "  `{key}` (line {line}, column {column}): not an option of \
-                                     rustfmt {} (the pinned nightly's)",
-                                    $crate::RUSTFMT_VERSION
-                                )],
-                            });
-                        }
-                    }
-                }
-                Ok(parsed)
-            }
-
-            /// The options that are set, as one TOML table in `alloc`, in the order they are
-            /// declared.
-            fn toml_map<'a>(
-                &self,
-                alloc: ::blaze_own::Alloc<'a>,
-            ) -> Result<::blaze_data::Map<::blaze_own::Alloc<'a>>, ToTomlError<'a>> {
-                let mut map = ::blaze_data::Map::new_in(alloc);
-                $(
-                    if let Some(value) = &self.$i {
-                        let value = $crate::config::config_type::ConfigType::to_toml(value, alloc)
-                            .map_err(|why| ToTomlError::NoTomlForm {
-                                option: stringify!($i),
-                                why,
-                            })?;
-                        map.insert(
-                            ::blaze_own::String::from_str_in(stringify!($i), alloc),
-                            value,
-                        );
-                    }
-                )+
-                Ok(map)
-            }
-        }
-
-        // Macro hygiene won't allow us to make `set_$i()` methods on Config
-        // for each item, so this struct is used to give the API to set values:
-        // `config.set().option(false)`. It's pretty ugly. Consider replacing
-        // with `config.set_option(false)` if we ever get a stable/usable
-        // `concat_idents!()`.
-        pub struct ConfigSetter<'a>(&'a mut Config);
-
-        impl<'a> ConfigSetter<'a> {
-            $(
-            pub fn $i(&mut self, value: <$ty as StyleEditionDefault>::ConfigType) {
-                if value.validate(stringify!($i)).is_err() {
-                    return;
-                }
-                (self.0).$i.2 = value;
-                self.0.refresh_option(stringify!($i));
-            }
-            )+
-        }
-
-        pub struct CliConfigSetter<'a>(&'a mut Config);
-
-        impl<'a> CliConfigSetter<'a> {
-            $(
-            pub fn $i(&mut self, value: <$ty as StyleEditionDefault>::ConfigType) {
-                if value.validate(stringify!($i)).is_err() {
-                    return;
-                }
-                (self.0).$i.2 = value;
-                (self.0).$i.4 = true;
-                self.0.refresh_option(stringify!($i));
-            }
-            )+
-        }
-
-        // Query each option, returns true if the user set the option, false if
-        // a default was used.
-        pub struct ConfigWasSet<'a>(&'a Config);
-
-        impl<'a> ConfigWasSet<'a> {
-            $(
-            pub fn $i(&self) -> bool {
-                (self.0).$i.1
-            }
-            )+
-        }
-
-        // Query each option, returns true if the user set the option via a CLI flag,
-        // false if a default was used.
-        pub struct CliConfigWasSet<'a>(&'a Config);
-
-        impl<'a> CliConfigWasSet<'a> {
-            $(
-            pub fn $i(&self) -> bool {
-                (self.0).$i.4
-            }
-            )+
-        }
-
-        impl Config {
-            $(
-            pub fn $i(&self) -> <$ty as StyleEditionDefault>::ConfigType {
-                self.$i.0.set(true);
-                self.$i.2.clone()
-            }
-            )+
-
-            pub(super) fn default_with_style_edition(style_edition: StyleEdition) -> Config {
-                Config {
-                    $(
-                        $i: (
-                                Cell::new(false),
-                                false,
-                                <$ty as StyleEditionDefault>::style_edition_default(
-                                    style_edition
-                                ),
-                                $stb,
-                                false,
-                            ),
-                    )+
-                }
-            }
-
-            pub fn set(&mut self) -> ConfigSetter<'_> {
-                ConfigSetter(self)
-            }
-
-            pub fn set_cli(&mut self) -> CliConfigSetter<'_> {
-                CliConfigSetter(self)
-            }
-
-            pub fn was_set(&self) -> ConfigWasSet<'_> {
-                ConfigWasSet(self)
-            }
-
-            pub fn was_set_cli(&self) -> CliConfigWasSet<'_> {
-                CliConfigWasSet(self)
-            }
-
-            pub fn was_option_set(&self, key: &str) -> bool {
-                match key {
-                    $(
-                        stringify!($i) => {
-                            ConfigWasSet(self).$i()
-                        }
-                    )+
-                    _ => false
-                }
-            }
-
-            fn fill_from_parsed_config(mut self, parsed: PartialConfig, dir: &Path) -> Config {
-            $(
-                if let Some(option_value) = parsed.$i {
-                    let option_stable = self.$i.3;
-                    if $crate::config::config_type::is_stable_option_and_value(
-                        stringify!($i), option_stable, &option_value
-                    ) {
-                        self.$i.1 = true;
-                        self.$i.2 = option_value;
-                    }
-                }
-            )+
-                self.set_heuristics();
-                self.set_ignore(dir);
-                self.set_merge_imports();
-                self.set_fn_args_layout();
-                self.set_hide_parse_errors();
-                self.set_version();
-                self
-            }
-
-            pub(crate) fn is_valid_name(name: &str) -> bool {
-                match name {
-                    $(
-                        stringify!($i) => true,
-                    )+
-                        _ => false,
-                }
-            }
-
-            pub fn is_valid_key_val(key: &str, val: &str) -> bool {
-                match key {
-                    $(
-                        stringify!($i) => {
-                            <<$ty as StyleEditionDefault>::ConfigType>::parse_override(key, val).is_some()
-                        }
-                    )+
-                        _ => false,
-                }
-            }
-
-            /// Keep options read before a reload in `--print-config minimal`
-            /// without replacing the new configuration's values.
-            pub(crate) fn inherit_usage(&self, previous: &Self) {
-                $(
-                    self.$i.0.set(self.$i.0.get() || previous.$i.0.get());
-                )+
-            }
-
-            pub fn used_options(&self) -> PartialConfig {
-                PartialConfig {
-                    $(
-                        $i: if self.$i.0.get() {
-                                Some(self.$i.2.clone())
-                            } else {
-                                None
-                            },
-                    )+
-                }
-            }
-
-            pub fn all_options(&self) -> PartialConfig {
-                PartialConfig {
-                    $(
-                        $i: Some(self.$i.2.clone()),
-                    )+
-                }
-            }
-
-            /// Invalid overrides leave the configuration unchanged. Call
-            /// `is_valid_key_val` first when a diagnostic is needed.
-            pub fn override_value(&mut self, key: &str, val: &str)
-            {
-                match key {
-                    $(
-                        stringify!($i) => {
-                            let Some(value) = <<$ty as StyleEditionDefault>::ConfigType>::parse_override(key, val) else {
-                                return;
-                            };
-
-                            // Users are currently allowed to set unstable
-                            // options/variants via the `--config` options override.
-                            //
-                            // There is ongoing discussion about how to move forward here:
-                            // https://github.com/rust-lang/rustfmt/pull/5379
-                            //
-                            // For now, do not validate whether the option or value is stable,
-                            // just always set it.
-                            self.$i.1 = true;
-                            self.$i.2 = value;
-                        }
-                    )+
-                    _ => return,
-                }
-
-                self.refresh_option(key);
-            }
-
-            pub fn is_hidden_option(name: &str) -> bool {
-                const HIDE_OPTIONS: [&str; 7] = [
-                    "verbose",
-                    "verbose_diff",
-                    "file_lines",
-                    "width_heuristics",
-                    "merge_imports",
-                    "fn_args_layout",
-                    "hide_parse_errors"
-                ];
-                HIDE_OPTIONS.contains(&name)
-            }
-
-            pub fn print_docs(out: &mut impl Write, include_unstable: bool) -> std::io::Result<()> {
-                let style_edition = StyleEdition::Edition2015;
-                use core::cmp;
-                let max = 0;
-                $( let max = cmp::max(max, stringify!($i).len()+1); )+
-                let space_str = " ".repeat(max);
-                writeln!(out, "Configuration Options:")?;
-                $(
-                    if $stb || include_unstable {
-                        let name_raw = stringify!($i);
-
-                        if !Config::is_hidden_option(name_raw) {
-                            let mut name_out = String::with_capacity(max);
-                            for _ in name_raw.len()..max-1 {
-                                name_out.push(' ')
-                            }
-                            name_out.push_str(name_raw);
-                            name_out.push(' ');
-                            let default_value = <$ty as StyleEditionDefault>::style_edition_default(
-                                style_edition
-                            );
-                            let mut default_str = format!("{}", default_value);
-                            if default_str.is_empty() {
-                                default_str = String::from("\"\"");
-                            }
-                            writeln!(out,
-                                    "{}{} Default: {}{}",
-                                    name_out,
-                                    <<$ty as StyleEditionDefault>::ConfigType>::doc_hint(),
-                                    default_str,
-                                    if !$stb { " (unstable)" } else { "" })?;
-                            $(
-                                writeln!(out, "{}{}", space_str, $dstring)?;
-                            )+
-                            writeln!(out)?;
-                        }
-                    }
-                )+
-                Ok(())
-            }
-
-            /// Reduces the maximum width of the configuration.
-            ///
-            /// This method is intended to be used when creating a forked
-            /// configuration for a particular formatting context in which the
-            /// total available width needs to be reduced. This reduces the
-            /// size of max_width, and all other properties affected by small
-            /// heuristics, without treating those adjustments as overrides.
-            ///
-            /// As an example use case, this method is used when formatting
-            /// arms within a declarative macro.
-            pub fn reduce_max_width(&mut self, delta: usize) {
-                self.adjust_max_width(-isize::try_from(delta).unwrap_or(isize::MAX));
-            }
-
-            /// Increases the maximum width of the configuration.
-            ///
-            /// This method is intended to be used when creating a forked
-            /// configuration for a particular formatting context in which the
-            /// total available width needs to be increased. This increases the
-            /// size of max_width, and all other properties affected by small
-            /// heuristics, without treating those adjustments as overrides.
-            ///
-            /// As an example use case, this method is used when formatting
-            /// arms within a declarative macro.
-            pub fn increase_max_width(&mut self, delta: usize) {
-                self.adjust_max_width(isize::try_from(delta).unwrap_or(isize::MAX));
-            }
-
-            fn set_heuristics(&mut self) {
-                let max_width = self.max_width.2;
-                match self.use_small_heuristics.2 {
-                    Heuristics::Default =>
-                        self.set_width_heuristics(WidthHeuristics::scaled(max_width)),
-                    Heuristics::Max => self.set_width_heuristics(WidthHeuristics::set(max_width)),
-                    Heuristics::Off => self.set_width_heuristics(WidthHeuristics::null()),
-                };
-            }
-
-            fn set_ignore(&mut self, dir: &Path) {
-                self.ignore.2.add_prefix(dir);
-            }
-
-            fn set_merge_imports(&mut self) {
-                if self.was_set().merge_imports() {
-                    eprintln!(
-                        "Warning: the `merge_imports` option is deprecated. \
-                        Use `imports_granularity=\"Crate\"` instead"
-                    );
-                    if !self.was_set().imports_granularity() {
-                        self.imports_granularity.2 = if self.merge_imports() {
-                            ImportGranularity::Crate
-                        } else {
-                            ImportGranularity::Preserve
-                        };
-                    }
-                }
-            }
-
-            fn set_fn_args_layout(&mut self) {
-                if self.was_set().fn_args_layout() {
-                    eprintln!(
-                        "Warning: the `fn_args_layout` option is deprecated. \
-                        Use `fn_params_layout`. instead"
-                    );
-                    if !self.was_set().fn_params_layout() {
-                        self.fn_params_layout.2 = self.fn_args_layout();
-                    }
-                }
-            }
-
-            fn set_hide_parse_errors(&mut self) {
-                if self.was_set().hide_parse_errors() {
-                    eprintln!(
-                        "Warning: the `hide_parse_errors` option is deprecated. \
-                        Use `show_parse_errors` instead"
-                    );
-                    if !self.was_set().show_parse_errors() {
-                        self.show_parse_errors.2 = self.hide_parse_errors();
-                    }
-                }
-            }
-
-            fn set_version(&mut self) {
-                if !self.was_set().version() {
-                    return;
-                }
-
-                eprintln!(
-                    "Warning: the `version` option is deprecated. \
-                    Use `style_edition=\"{0}\"` instead.",
-                    match self.version.2 {
-                        Version::One => "2015",
-                        Version::Two => "2024",
-                    }
-                );
-
-                if self.was_set().style_edition() || self.was_set_cli().style_edition() {
-                    eprintln!(
-                        "Warning: the deprecated `version` option was \
-                        used in conjunction with the `style_edition` \
-                        option which takes precedence. \
-                        The value of the `version` option will be ignored."
-                    );
-                }
-            }
-
-            /// Returns `true` if the config key was explicitly set and is the default value.
-            pub fn is_default(&self, key: &str) -> bool {
-                let style_edition = StyleEdition::Edition2015;
-                $(
-                    let default_value = <$ty as StyleEditionDefault>::style_edition_default(
-                        style_edition
-                    );
-                    if let stringify!($i) = key {
-                        return self.$i.1 && self.$i.2 == default_value;
-                    }
-                 )+
-                false
-            }
-        }
-
-        // Template for the default configuration
-        impl Default for Config {
-            fn default() -> Config {
-                Config::default_with_style_edition(StyleEdition::Edition2015)
-            }
-        }
-    )
 }
 
 pub(crate) fn is_stable_option_and_value<T>(

@@ -297,7 +297,12 @@ fn unlock(_file: &File) {}
 mod tests {
     use blaze_sim::{Broke, Config, Tape, check, control, points};
 
-    use super::*;
+    use super::{
+        CpuSlotPlanner, CpuSlotPlant, SlotBackend, SlotBackendError, SlotLimits, SlotTry,
+        acquire_slots_with_backend, io, PathBuf,
+    };
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    use super::MachineCpuSlots;
 
     #[derive(Default)]
     struct Script {
@@ -337,7 +342,7 @@ mod tests {
     fn returns_partial_capacity_without_waiting_for_more() {
         let limits = SlotLimits { max_slots: 3, max_poll_rounds: 2 };
         let mut backend = Script::default();
-        let count = acquire_slots_with_backend(&mut backend, limits, CpuSlotPlant::None).unwrap();
+        let count = crate::ok(acquire_slots_with_backend(&mut backend, limits, CpuSlotPlant::None));
         assert_eq!(count.get(), 2);
         assert_eq!(backend.held, [0, 2]);
         assert!(backend.sleeps.is_empty());
@@ -347,7 +352,7 @@ mod tests {
     fn retries_only_when_empty_and_stops_at_the_bound() {
         let limits = SlotLimits { max_slots: 2, max_poll_rounds: 2 };
         let mut backend = Script { ready_after: 2, ..Script::default() };
-        let count = acquire_slots_with_backend(&mut backend, limits, CpuSlotPlant::None).unwrap();
+        let count = crate::ok(acquire_slots_with_backend(&mut backend, limits, CpuSlotPlant::None));
         assert_eq!(count.get(), 1);
         assert_eq!(backend.attempts, [0, 1, 0, 1, 0, 1]);
         assert_eq!(backend.sleeps, [1, 2]);
@@ -381,14 +386,14 @@ mod tests {
     fn kernel_guard_excludes_separate_opens_and_releases_on_drop() {
         let home = crate::temp::TempDir::for_test("blaze-cpu-slots-");
         let limits = SlotLimits { max_slots: 2, max_poll_rounds: 0 };
-        let guard = MachineCpuSlots::acquire(home.path(), limits).unwrap();
+        let guard = crate::ok(MachineCpuSlots::acquire(home.path(), limits));
         assert_eq!(guard.count().get(), 2);
         assert!(matches!(
             MachineCpuSlots::acquire(home.path(), limits),
             Err(SlotBackendError::Busy { max_slots: 2, poll_rounds: 0 }),
         ));
         drop(guard);
-        assert_eq!(MachineCpuSlots::acquire(home.path(), limits).unwrap().count().get(), 2);
+        assert_eq!(crate::ok(MachineCpuSlots::acquire(home.path(), limits)).count().get(), 2);
     }
 
     points! {
@@ -407,7 +412,7 @@ mod tests {
 
     impl SlotBackend for SimBackend<'_> {
         fn try_lock_slot(&mut self, slot: u32) -> Result<SlotTry, SlotBackendError> {
-            let owner = &mut self.owners[usize::try_from(slot).unwrap()];
+            let owner = &mut self.owners[crate::ok(usize::try_from(slot))];
             if owner.is_some() {
                 self.tape.reach(SlotPoint::Contention);
                 return Ok(SlotTry::Contended);
@@ -417,7 +422,7 @@ mod tests {
         }
 
         fn unlock_slot(&mut self, slot: u32) {
-            let owner = &mut self.owners[usize::try_from(slot).unwrap()];
+            let owner = &mut self.owners[crate::ok(usize::try_from(slot))];
             if *owner == Some(self.process) {
                 *owner = None;
             }
@@ -433,9 +438,9 @@ mod tests {
         let limits =
             SlotLimits { max_slots: tape.tiny_cap(1u32, 4, "machine slots"), max_poll_rounds: 2 };
         let mut owners = [None; 4];
-        let owners = &mut owners[..usize::try_from(limits.max_slots).unwrap()];
+        let owners = &mut owners[..crate::ok(usize::try_from(limits.max_slots))];
         let mut planners: [Option<CpuSlotPlanner>; PROCESSES] =
-            core::array::from_fn(|_| Some(CpuSlotPlanner::new(limits, plant).unwrap()));
+            core::array::from_fn(|_| Some(crate::ok(CpuSlotPlanner::new(limits, plant))));
         let mut grants = [0; PROCESSES];
 
         // Fill the machine and contend once before drawing an interleaved schedule. This
@@ -454,7 +459,7 @@ mod tests {
                     }
                 }
                 grants[process] = 0;
-                planners[process] = Some(CpuSlotPlanner::new(limits, plant).unwrap());
+                planners[process] = Some(crate::ok(CpuSlotPlanner::new(limits, plant)));
             } else if let Some(planner) = &mut planners[process] {
                 let mut backend = SimBackend { owners: &mut *owners, process, tape };
                 match planner.step(&mut backend) {
@@ -464,7 +469,7 @@ mod tests {
                     }
                     Ok(None) => {}
                     Err(SlotBackendError::Busy { .. }) => {
-                        planners[process] = Some(CpuSlotPlanner::new(limits, plant).unwrap());
+                        planners[process] = Some(crate::ok(CpuSlotPlanner::new(limits, plant)));
                     }
                     Err(error) => return Err(Broke::Harness(error.to_string())),
                 }
@@ -473,7 +478,7 @@ mod tests {
                 return Err(Broke::oracle(OVER_CAP));
             }
             for (id, &grant) in grants.iter().enumerate() {
-                let held = u32::try_from(owners.iter().filter(|&&owner| owner == Some(id)).count()).unwrap();
+                let held = crate::ok(u32::try_from(owners.iter().filter(|&&owner| owner == Some(id)).count()));
                 if grant > held {
                     return Err(Broke::oracle(
                         "granted a CPU slot without holding its kernel lock",

@@ -19,6 +19,7 @@
 //! read in the boot of the last one to hash nothing. The control plants the boot ignored (a
 //! proof of an earlier boot taken as this one's): a torn page is then accepted, and caught.
 
+use crate::test_support::Require;
 use ::alloc::collections::{BTreeMap, BTreeSet};
 use ::alloc::format;
 use ::alloc::vec::Vec as StdVec;
@@ -293,14 +294,14 @@ fn answer(rows: &BTreeMap<u64, u64>, seed: u64, serial: u64) -> Kept<'static> {
         let me = name(Kind::ModuleScope, seed, i);
         let file = name(Kind::FileItems, seed, i % 7);
         let mut defines: crate::engine::SVec<'static, (Cell, ContentId)> = Vec::new_in(a);
-        for c in 0..u8::try_from(version % 3).expect("three fixture cells") {
+        for c in 0..u8::try_from(version % 3).require("three fixture cells") {
             defines.push((Cell([c; 16]), id(seed ^ version, i, c)));
             kept.answer.cells.insert(CellId { of: me, cell: Cell([c; 16]) }, (id(seed ^ version, i, c), Gen(serial)));
         }
         let mut reads: crate::engine::SVec<'static, (CellId, ContentId)> = Vec::new_in(a);
         let mut read_ids: StdVec<CellId> = (0..(version % 4))
             .map(|k| {
-                let at = usize::try_from(i + k * 13).expect("fixture name index") % names.len();
+                let at = usize::try_from(i + k * 13).require("fixture name index") % names.len();
                 CellId { of: name(Kind::ModuleScope, seed, names[at]), cell: Cell([0; 16]) }
             })
             .collect();
@@ -314,12 +315,12 @@ fn answer(rows: &BTreeMap<u64, u64>, seed: u64, serial: u64) -> Kept<'static> {
         if findings > 0 {
             kept.answer.with_findings.insert(me);
         }
-        let by_cell = crate::engine::by_cell(me, &reads, a).expect("the fixture's reads are sorted and each once");
+        let by_cell = crate::engine::by_cell(me, &reads, a).require("the fixture's reads are sorted and each once");
         kept.answer.rows.insert(
             me,
             Row {
                 key: Key(id(seed, version, 1)),
-                phase: Phase::new(Stage::Names, u16::try_from(i % 3).expect("three phases")),
+                phase: Phase::new(Stage::Names, u16::try_from(i % 3).require("three phases")),
                 file,
                 source: id(seed, version, 2),
                 out: id(seed, version, 3),
@@ -340,8 +341,8 @@ fn answer(rows: &BTreeMap<u64, u64>, seed: u64, serial: u64) -> Kept<'static> {
         let at = i % 7;
         kept.places.insert(file, crate::pages::FilePlace {
             unit: name(Kind::FileItems, seed, 0),
-            edition: u8::try_from(at % 3).expect("three editions"),
-            flags: u8::try_from(at % 4).expect("four flags"),
+            edition: u8::try_from(at % 3).require("three editions"),
+            flags: u8::try_from(at % 4).require("four flags"),
         });
         let cause = match version % 3 {
             0 => Cause::New,
@@ -366,7 +367,7 @@ fn whole_publication_rejects_poison_and_future_or_misnamed_entries() {
     kept.answer.serial = Gen(1);
     assert!(matches!(encode(&kept), Err(PagesError::Total { field: "future generation", .. })));
     kept.answer.serial = Gen(2);
-    let row = kept.answer.rows.get(&task).expect("one row");
+    let row = kept.answer.rows.get(&task).require("one row");
     let plan = crate::RowFacts::of(row).planned(task);
     kept.answer.owed_tasks.insert(name(Kind::ModuleScope, 7, 1), plan);
     assert!(matches!(encode(&kept), Err(PagesError::Total { field: "owed task name", .. })));
@@ -378,15 +379,15 @@ fn exhaustive_restore_rejects_mixed_directories_and_missing_absent_wakeups() {
     // must still wake this task even though no cell record exists yet.
     let mut kept = answer(&BTreeMap::from([(0, 9)]), 7, 2);
     let task = name(Kind::ModuleScope, 7, 0);
-    kept.answer.rows.get_mut(&task).expect("one row").reads[0].1 = blaze_drive::key::ABSENT;
+    kept.answer.rows.get_mut(&task).require("one row").reads[0].1 = blaze_drive::key::ABSENT;
     for compact in [false, true] {
         let encoded = if compact {
             crate::pages::encode_compact(&kept, &mut crate::TaskTable::new_in(alloc()), None, alloc())
         } else {
             crate::pages::encode(&kept, None, alloc())
-        }.expect("two live pages");
+        }.require("two live pages");
         let get = |key| encoded.puts.iter().find(|p| p.0 == key).map(|p| Sealed::hashed(key, &p.1));
-        let mut root = crate::pages::decode_root(get(encoded.root).expect("root").expect("seal"), alloc()).expect("directory");
+        let mut root = crate::pages::decode_root(get(encoded.root).require("root").require("seal"), alloc()).require("directory");
         let restore = |root: &crate::pages::Root<'_>| crate::pages::decode_at(root, get, alloc());
         assert!(restore(&root).is_ok());
         root.serial = Gen(1);
@@ -405,10 +406,10 @@ fn exhaustive_restore_rejects_mixed_directories_and_missing_absent_wakeups() {
         assert!(matches!(restore(&root), Err(PagesError::Total { field: "file directory", .. })));
         root.files.remove(&task);
         let file = name(Kind::FileItems, 7, 0);
-        let original = root.files.insert(file, None).expect("one file");
+        let original = root.files.insert(file, None).require("one file");
         assert!(matches!(restore(&root), Err(PagesError::Total { field: "file directory", .. })));
         root.files.insert(file, original);
-        let readers = get(root.pages[1]).expect("readers").expect("seal");
+        let readers = get(root.pages[1]).require("readers").require("seal");
         root.pages[1] = Key::default();
         root.live_pages -= 1;
         root.bytes -= sat_u64(readers.bytes().len());
@@ -428,7 +429,7 @@ fn restore_checks_individual_file_claims_even_without_a_directory_digest() {
     let mut kept = answer(&BTreeMap::from([(0, 4), (7, 4)]), 7, 2);
     let file = name(Kind::FileItems, 7, 0);
     let owed = name(Kind::ModuleScope, 7, 7);
-    let plan = crate::RowFacts::of(kept.answer.rows.get(&owed).expect("member")).planned(owed);
+    let plan = crate::RowFacts::of(kept.answer.rows.get(&owed).require("member")).planned(owed);
     kept.answer.owed_tasks.insert(owed, plan);
     for compact in [false, true] {
         let mut table = crate::TaskTable::new_in(alloc());
@@ -436,16 +437,16 @@ fn restore_checks_individual_file_claims_even_without_a_directory_digest() {
             crate::pages::encode_compact(&kept, &mut table, None, alloc())
         } else {
             crate::pages::encode(&kept, None, alloc())
-        }.expect("partial file");
+        }.require("partial file");
         let get = |key| encoded.puts.iter().find(|p| p.0 == key).map(|p| Sealed::hashed(key, &p.1));
-        let mut root = crate::pages::decode_root(get(encoded.root).expect("root").expect("seal"), alloc()).expect("directory");
+        let mut root = crate::pages::decode_root(get(encoded.root).require("root").require("seal"), alloc()).require("directory");
         assert_eq!(root.files.get(&file), Some(&None));
-        let original = get(root.pages[0]).expect("content").expect("seal");
-        let page = crate::pages::VerifiedPage::open(original, 0, root.bits).expect("page");
+        let original = get(root.pages[0]).require("content").require("seal");
+        let page = crate::pages::VerifiedPage::open(original, 0, root.bits).require("page");
         let tasks = compact.then_some(&table);
-        let members = page.try_file_members(file, tasks).expect("members").expect("file");
+        let members = page.try_file_members(file, tasks).require("members").require("file");
         let mut bad = Vec::from_slice_in(original.bytes(), alloc());
-        let start = bad.windows(members.len()).position(|window| window == members).expect("members on page");
+        let start = bad.windows(members.len()).position(|window| window == members).require("members on page");
         // Change only the standing member's wave, keeping the row and file summary intact.
         let width = members.len() / 2;
         let standing = if members[4] == 1 { start } else { start + width };
@@ -464,19 +465,19 @@ fn compact_encoding_cannot_certify_a_stale_observation() {
     let mut kept = answer(&BTreeMap::from([(0, 1)]), 7, 2);
     let task = name(Kind::ModuleScope, 7, 0);
     let id = CellId { of: task, cell: Cell([0; 16]) };
-    let (current, moved) = *kept.answer.cells.get(&id).expect("defined cell");
+    let (current, moved) = *kept.answer.cells.get(&id).require("defined cell");
     let mut tasks = crate::TaskTable::new_in(alloc());
     assert!(matches!(
         crate::pages::encode_compact(&kept, &mut tasks, None, alloc()),
         Err(PagesError::Total { field: "stale compact observation", .. })
     ));
     assert_eq!((tasks.total_slots(), tasks.cell_count()), (0, 0));
-    kept.answer.rows.get_mut(&task).expect("one row").serial = Gen(1);
-    let encoded = crate::pages::encode_compact(&kept, &mut tasks, None, alloc()).expect("move after observation");
+    kept.answer.rows.get_mut(&task).require("one row").serial = Gen(1);
+    let encoded = crate::pages::encode_compact(&kept, &mut tasks, None, alloc()).require("move after observation");
     let get = |key| encoded.puts.iter().find(|p| p.0 == key).map(|p| Sealed::hashed(key, &p.1));
-    let restored = decode(encoded.root, get, alloc()).expect("restore debt");
+    let restored = decode(encoded.root, get, alloc()).require("restore debt");
     assert!(restored.answer.owed_tasks.contains_key(&task));
-    let row = kept.answer.rows.get_mut(&task).expect("one row");
+    let row = kept.answer.rows.get_mut(&task).require("one row");
     row.serial = moved;
     row.reads[0].1 = current;
     assert!(crate::pages::encode_compact(&kept, &mut tasks, None, alloc()).is_ok());
@@ -487,15 +488,15 @@ fn sparse_definitions_need_move_stamps_only_when_observed() {
     let mut kept = answer(&BTreeMap::from([(0, 4)]), 7, 2);
     let task = name(Kind::ModuleScope, 7, 0);
     let id = CellId { of: task, cell: Cell([0; 16]) };
-    let (digest, _) = kept.answer.cells.remove(&id).expect("one definition");
+    let (digest, _) = kept.answer.cells.remove(&id).require("one definition");
     for compact in [false, true] {
         let encoded = if compact {
             crate::pages::encode_compact(&kept, &mut crate::TaskTable::new_in(alloc()), None, alloc())
         } else {
             crate::pages::encode(&kept, None, alloc())
-        }.expect("sparse producer");
+        }.require("sparse producer");
         let get = |key| encoded.puts.iter().find(|p| p.0 == key).map(|p| Sealed::hashed(key, &p.1));
-        let restored = decode(encoded.root, get, alloc()).expect("unobserved cell");
+        let restored = decode(encoded.root, get, alloc()).require("unobserved cell");
         assert_eq!(restored.answer.cells.get(&id), Some(&(digest, Gen(2))));
     }
     kept.answer.readers.insert(id, task);
@@ -644,36 +645,36 @@ fn the_oracle_catches_the_boot_ignored() {
 fn a_page_is_hashed_once_a_boot_by_its_segment_and_a_torn_one_is_refused_by_name() {
     let rows: BTreeMap<u64, u64> = (0..900).map(|i| (i, i)).collect();
     let kept = answer(&rows, 5, 1);
-    let encoded = crate::pages::encode(&kept, None, alloc()).expect("encode whole answer");
+    let encoded = crate::pages::encode(&kept, None, alloc()).require("encode whole answer");
     let mut store = Store::default();
     for (key, bytes) in encoded.puts.iter() {
         store.pending.insert(*key, bytes.iter().copied().collect());
     }
     store.pending_roots.insert(ROOT_NAME, encoded.pins().collect());
     store.commit();
-    let whole = |outcome: &Outcome| matches!(outcome, Outcome::Whole(read) if crate::pages::encode(read, None, alloc()).expect("encode whole answer").root == encoded.root);
+    let whole = |outcome: &Outcome| matches!(outcome, Outcome::Whole(read) if crate::pages::encode(read, None, alloc()).require("encode whole answer").root == encoded.root);
     // The boot that wrote it: proved by its manifest row.
-    let (outcome, written) = store.read(Plant::None).expect("the oracle holds");
+    let (outcome, written) = store.read(Plant::None).require("the oracle holds");
     assert!(whole(&outcome), "the answer reads back whole");
     assert!(written.pages > 1 && written.hashed == 0, "{}", written.line());
     // A reboot with the segment unsealed and whole: checked once, then never again this boot.
     store.boot += 1;
-    let (outcome, first) = store.read(Plant::None).expect("the oracle holds");
+    let (outcome, first) = store.read(Plant::None).require("the oracle holds");
     assert!(whole(&outcome));
     let segment_bytes = sat_u64(store.segments[0].bytes.len());
     assert_eq!(first.hashed, segment_bytes, "the first read after a reboot checks the segment whole, once: {}", first.line());
-    let (outcome, again) = store.read(Plant::None).expect("the oracle holds");
+    let (outcome, again) = store.read(Plant::None).require("the oracle holds");
     assert!(whole(&outcome));
     assert_eq!(again.hashed, 0, "a second read of the boot hashes nothing: {}", again.line());
     // Sealed by the exit tail: a reboot checks nothing.
     store.seal_all();
     store.boot += 1;
-    let (_, sealed) = store.read(Plant::None).expect("the oracle holds");
+    let (_, sealed) = store.read(Plant::None).require("the oracle holds");
     assert_eq!(sealed.hashed, 0, "a sealed segment is proved by its seal: {}", sealed.line());
     // Unsealed, torn by a crash in the page past the root: refused by name; with the boot
     // ignored, the torn page is accepted and the oracle says so.
     store.segments[0].sealed = false;
-    let page = *encoded.pages.iter().find(|key| **key != Key::default()).expect("a page");
+    let page = *encoded.pages.iter().find(|key| **key != Key::default()).require("a page");
     let (_, at, len) = store.records[&page];
     store.tear(0, at + len / 2);
     store.boot += 1;
@@ -681,13 +682,13 @@ fn a_page_is_hashed_once_a_boot_by_its_segment_and_a_torn_one_is_refused_by_name
     planted.segments.push(Segment { bytes: store.segments[0].bytes.clone(), digest: store.segments[0].digest, sealed: false, proved: store.segments[0].proved, refused: false });
     planted.records = store.records.clone();
     planted.roots = store.roots.clone();
-    match store.read(Plant::None).expect("the oracle holds") {
+    match store.read(Plant::None).require("the oracle holds") {
         (Outcome::Refused { segment: 0 }, counts) => assert_eq!(counts.hashed, segment_bytes, "{}", counts.line()),
         (Outcome::Nothing | Outcome::Whole(_) | Outcome::Refused { .. } | Outcome::Pages(_), _) => {
             panic!("a torn segment of an earlier boot is refused by name")
         }
     }
-    let caught = planted.read(Plant::BootIgnored).err().expect("the boot ignored reads a torn page, and the oracle catches it");
+    let caught = planted.read(Plant::BootIgnored).err().require("the boot ignored reads a torn page, and the oracle catches it");
     assert!(format!("{caught:?}").contains("its bytes are not its key's"), "{caught:?}");
 }
 
@@ -705,18 +706,18 @@ fn file_places_are_in_the_root_and_read_back_equal() {
     let rows: BTreeMap<u64, u64> = (0..300).map(|i| (i, i)).collect();
     let kept = answer(&rows, 5, 1);
     assert_eq!(kept.places.len(), 7, "the fixture places each of its seven files");
-    let encoded = crate::pages::encode(&kept, None, alloc()).expect("encode whole answer");
+    let encoded = crate::pages::encode(&kept, None, alloc()).require("encode whole answer");
     let records: BTreeMap<Key, StdVec<u8>> = encoded.puts.iter().map(|(key, bytes)| (*key, bytes.iter().copied().collect())).collect();
-    let back = decode(encoded.root, |key| records.get(&key).map(|bytes| Sealed::hashed(key, bytes)), alloc()).expect("the answer reads back");
+    let back = decode(encoded.root, |key| records.get(&key).map(|bytes| Sealed::hashed(key, bytes)), alloc()).require("the answer reads back");
     assert!(back.places.iter().eq(kept.places.iter()), "every place reads back as written");
-    assert_eq!(crate::pages::encode(&back, None, alloc()).expect("encode whole answer").root, encoded.root, "a restore equals the write in bytes (rule 26)");
+    assert_eq!(crate::pages::encode(&back, None, alloc()).require("encode whole answer").root, encoded.root, "a restore equals the write in bytes (rule 26)");
     let mut moved = answer(&rows, 5, 1);
-    let first = *moved.places.keys().next().expect("a place");
-    moved.places.insert(first, crate::pages::FilePlace { edition: 9, ..*kept.places.get(&first).expect("its place") });
-    assert_ne!(crate::pages::encode(&moved, None, alloc()).expect("encode whole answer").root, encoded.root, "CONTROL: a moved place moves the root, or the round trip sees no place");
+    let first = *moved.places.keys().next().require("a place");
+    moved.places.insert(first, crate::pages::FilePlace { edition: 9, ..*kept.places.get(&first).require("its place") });
+    assert_ne!(crate::pages::encode(&moved, None, alloc()).require("encode whole answer").root, encoded.root, "CONTROL: a moved place moves the root, or the round trip sees no place");
     let mut stray = answer(&rows, 5, 1);
     stray.places.insert(name(Kind::FileItems, 5, 999), crate::pages::FilePlace { unit: name(Kind::FileItems, 5, 0), edition: 0, flags: 0 });
-    assert_eq!(crate::pages::encode(&stray, None, alloc()).expect("encode whole answer").root, encoded.root, "a place of no planned file is not written");
+    assert_eq!(crate::pages::encode(&stray, None, alloc()).require("encode whole answer").root, encoded.root, "a place of no planned file is not written");
 }
 
 /// A flipped bit or a cut page is a typed refusal naming the page, never an answer.
@@ -724,22 +725,22 @@ fn file_places_are_in_the_root_and_read_back_equal() {
 fn a_flipped_or_cut_page_is_refused_by_name() {
     let rows: BTreeMap<u64, u64> = (0..900).map(|i| (i, i)).collect();
     let kept = answer(&rows, 3, 1);
-    let encoded = crate::pages::encode(&kept, None, alloc()).expect("encode whole answer");
+    let encoded = crate::pages::encode(&kept, None, alloc()).require("encode whole answer");
     assert!(encoded.bits > 0, "the fixture pages by more than one page");
     let records: BTreeMap<Key, StdVec<u8>> = encoded.puts.iter().map(|(key, bytes)| (*key, bytes.iter().copied().collect())).collect();
-    let back = decode(encoded.root, |key| records.get(&key).map(|bytes| Sealed::hashed(key, bytes)), alloc()).expect("the answer reads back");
-    assert_eq!(crate::pages::encode(&back, None, alloc()).expect("encode whole answer").root, encoded.root, "a restore equals the write in bytes (rule 26)");
-    let page = *encoded.pages.iter().find(|key| **key != Key::default()).expect("a page");
-    let index = sat_u32(encoded.pages.iter().position(|key| *key == page).expect("its index"));
+    let back = decode(encoded.root, |key| records.get(&key).map(|bytes| Sealed::hashed(key, bytes)), alloc()).require("the answer reads back");
+    assert_eq!(crate::pages::encode(&back, None, alloc()).require("encode whole answer").root, encoded.root, "a restore equals the write in bytes (rule 26)");
+    let page = *encoded.pages.iter().find(|key| **key != Key::default()).require("a page");
+    let index = sat_u32(encoded.pages.iter().position(|key| *key == page).require("its index"));
     // A flipped bit.
     let mut flipped = records.clone();
-    flipped.get_mut(&page).expect("the page")[40] ^= 1;
+    flipped.get_mut(&page).require("the page")[40] ^= 1;
     match decode(encoded.root, |key| flipped.get(&key).map(|bytes| Sealed::hashed(key, bytes)), alloc()) {
         Err(PagesError::Digest { page: at, .. }) => assert_eq!(at, index),
         other @ (Ok(_) | Err(_)) => panic!("a flipped page read as {:?}", other.map(|_| ())),
     }
     // A cut page whose key is its own bytes' (so the form's own checks are what refuse it).
-    let mut cut = records.get(&page).expect("the page").clone();
+    let mut cut = records.get(&page).require("the page").clone();
     cut.truncate(cut.len() - 5);
     assert!(cut.starts_with(PAGE_MAGIC));
     let error = crate::pages::decode_page_for_test(&cut, index, encoded.bits).expect_err("a cut page is refused");
@@ -763,7 +764,7 @@ fn previous_root_magic_ber4_is_rejected() {
         let key = content_key(&old);
         let err = crate::pages::decode_root_hashed(key, &old, alloc())
             .err()
-            .expect("previous root magic must be rejected");
+            .require("previous root magic must be rejected");
         assert_eq!(err, PagesError::Magic { page: crate::pages::ROOT_PAGE });
     }
 }
@@ -776,7 +777,7 @@ fn previous_page_magic_bep5_is_rejected() {
         old_page.push(1); // bits
         old_page.extend_from_slice(&0u32.to_le_bytes()); // index
         old_page.extend_from_slice(&[0u8; 4 * 12]); // header counts + start[0]
-        let sealed = Sealed::hashed(content_key(&old_page), &old_page).expect("hashed");
+        let sealed = Sealed::hashed(content_key(&old_page), &old_page).require("hashed");
         assert_eq!(
             crate::pages::VerifiedPage::open(sealed, 0, 1).err(),
             Some(PagesError::Magic { page: 0 }),
@@ -796,7 +797,7 @@ fn previous_page_magic_bep5_is_rejected() {
 #[test]
 fn bep7_compact_soa_page_density_and_task_table() {
     let kept = answer(&(0..600).map(|i| (i, i)).collect(), 11, 1);
-    let encoded = crate::pages::encode(&kept, None, alloc()).expect("encode whole answer");
+    let encoded = crate::pages::encode(&kept, None, alloc()).require("encode whole answer");
     let task_puts = sat_usize(encoded.task_puts);
     assert!(task_puts > 0);
     for (key, bytes) in encoded.puts.iter().take(task_puts) {
@@ -812,14 +813,14 @@ fn bep7_compact_soa_page_density_and_task_table() {
         copy.extend_from_slice(b);
         store.insert(*k, copy);
     }
-    let back = decode(encoded.root, |k| store.get(&k).map(|b| Sealed::hashed(k, b)), a).expect("decode BEP7");
-    assert_eq!(crate::pages::encode(&back, None, a).expect("encode whole answer").root, encoded.root);
+    let back = decode(encoded.root, |k| store.get(&k).map(|b| Sealed::hashed(k, b)), a).require("decode BEP7");
+    assert_eq!(crate::pages::encode(&back, None, a).require("encode whole answer").root, encoded.root);
 
     // Realistic workspace fixture: 400 body tasks in 4 files sharing 16 common cells and `Cause::New`.
     let mut ws = Kept::new_in(a);
     ws.answer.serial = Gen(1);
     let shared_cells: StdVec<(CellId, ContentId)> = (0..16u64)
-        .map(|k| (CellId { of: name(Kind::CrateScope, 7, k / 4), cell: Cell([u8::try_from(k).expect("16 shared cells"); 16]) }, id(7, k, 1)))
+        .map(|k| (CellId { of: name(Kind::CrateScope, 7, k / 4), cell: Cell([u8::try_from(k).require("16 shared cells"); 16]) }, id(7, k, 1)))
         .collect();
     for &(cid, dig) in shared_cells.iter() {
         ws.answer.cells.insert(cid, (dig, Gen(1)));
@@ -834,7 +835,7 @@ fn bep7_compact_soa_page_density_and_task_table() {
             ws_reader_pairs.push((cid, me));
         }
         reads.sort_unstable_by_key(|(c, _)| *c);
-        let by_cell = crate::engine::by_cell(me, &reads, a).expect("sorted reads");
+        let by_cell = crate::engine::by_cell(me, &reads, a).require("sorted reads");
         ws.answer.rows.insert(
             me,
             Row {
@@ -860,7 +861,7 @@ fn bep7_compact_soa_page_density_and_task_table() {
     for members in ws.answer.by_file.values_mut() {
         members.sort_unstable();
     }
-    let ws_enc = crate::pages::encode(&ws, None, a).expect("encode whole answer");
+    let ws_enc = crate::pages::encode(&ws, None, a).require("encode whole answer");
     let bep5_lower_bound = 932_400u64;
     assert!(
         ws_enc.bytes * 11 <= bep5_lower_bound * 4,
@@ -871,7 +872,7 @@ fn bep7_compact_soa_page_density_and_task_table() {
 
     // Compact TaskTable SoA BEP7/BER7 mode: ZERO per-page names_dict, 4 B/read, 4 B/edge READERS!
     let mut tasks = crate::TaskTable::new_in(a);
-    let compact_enc = crate::pages::encode_compact(&ws, &mut tasks, None, a).expect("encode_compact");
+    let compact_enc = crate::pages::encode_compact(&ws, &mut tasks, None, a).require("encode_compact");
     assert!(!compact_enc.task_chunks.is_empty(), "compact BER7 must emit BEXT TaskTable chunks");
     let mut compact_store: blaze_own::BTreeMap<Key, blaze_own::Vec<u8, _>, _> = blaze_own::BTreeMap::new_in(a);
     for (k, b) in compact_enc.puts.iter() {
@@ -880,11 +881,11 @@ fn bep7_compact_soa_page_density_and_task_table() {
         compact_store.insert(*k, copy);
     }
     let compact_root = crate::pages::decode_root_with(
-        Sealed::hashed(compact_enc.root, &compact_store[&compact_enc.root]).expect("compact root"),
+        Sealed::hashed(compact_enc.root, &compact_store[&compact_enc.root]).require("compact root"),
         |k| compact_store.get(&k).map(|b| Sealed::hashed(k, b)),
         a,
     )
-    .expect("decode compact root");
+    .require("decode compact root");
     assert!(compact_root.is_compact());
     let mut checked_pages = 0usize;
     for (idx, &pk) in compact_root.pages.iter().enumerate() {
@@ -892,12 +893,12 @@ fn bep7_compact_soa_page_density_and_task_table() {
             continue;
         }
         let vp = crate::pages::VerifiedPage::open_whole_compact(
-            Sealed::hashed(pk, &compact_store[&pk]).expect("compact page"),
+            Sealed::hashed(pk, &compact_store[&pk]).require("compact page"),
             u32::try_from(idx).unwrap_or(u32::MAX),
             compact_root.bits,
             &tasks,
         )
-        .expect("open_whole_compact");
+        .require("open_whole_compact");
         assert!(vp.is_compact(), "page {idx} must set PAGE_FLAG_COMPACT");
         assert_eq!(vp.names_dict_len(), 0, "compact page {idx} must have ZERO names_dict entries (100% dedup)");
         assert_eq!(vp.cells_dict_len(), 0, "compact page {idx} must have ZERO cells_dict entries (100% dedup)");
@@ -919,12 +920,12 @@ fn bep7_compact_soa_page_density_and_task_table() {
     );
     let (decoded_ws, decoded_tasks) =
         crate::pages::decode_compact(compact_enc.root, |k| compact_store.get(&k).map(|b| Sealed::hashed(k, b)), a)
-            .expect("decode_compact");
+            .require("decode_compact");
     assert_eq!(decoded_ws.answer.rows.len(), ws.answer.rows.len());
     assert_eq!(decoded_ws.answer.readers.edges(), ws.answer.readers.edges());
     assert_eq!(decoded_tasks.live_count(), tasks.live_count());
     for (&cid, &(full_dig, gen_at)) in ws.answer.cells.iter() {
-        let (got_dig, got_gen) = decoded_ws.answer.cells.get(&cid).copied().expect("decoded cell");
+        let (got_dig, got_gen) = decoded_ws.answer.cells.get(&cid).copied().require("decoded cell");
         assert_eq!(&got_dig.0[..16], &crate::pages::digest_prefix16(&full_dig)[..]);
         assert_eq!(got_gen, gen_at);
     }
@@ -935,8 +936,8 @@ fn bep7_compact_soa_page_density_and_task_table() {
         copy.extend_from_slice(b);
         ws_store.insert(*k, copy);
     }
-    let ws_back = decode(ws_enc.root, |k| ws_store.get(&k).map(|b| Sealed::hashed(k, b)), a).expect("decode ws BEP7");
-    assert_eq!(crate::pages::encode(&ws_back, None, a).expect("encode whole answer").root, ws_enc.root);
+    let ws_back = decode(ws_enc.root, |k| ws_store.get(&k).map(|b| Sealed::hashed(k, b)), a).require("decode ws BEP7");
+    assert_eq!(crate::pages::encode(&ws_back, None, a).require("encode whole answer").root, ws_enc.root);
 }
 
 struct MapStored<'a> {
@@ -990,35 +991,35 @@ fn retiring_two_paged_producers_opens_their_shared_reader_once() {
     // Version 4 defines one cell and has no reads. Give row zero both other cells.
     let mut kept = answer(&BTreeMap::from([(0, 4), (1, 4), (2, 4)]), 11, 1);
     let reader = name(Kind::ModuleScope, 11, 0);
-    let row = kept.answer.rows.get_mut(&reader).expect("shared reader");
+    let row = kept.answer.rows.get_mut(&reader).require("shared reader");
     for (&cell, &(digest, _)) in kept.answer.cells.iter() {
         if cell.of != reader {
             row.reads.push((cell, digest));
         }
     }
     assert_eq!(row.reads.len(), 2);
-    row.by_cell = crate::engine::by_cell(reader, &row.reads, alloc()).expect("reader index");
+    row.by_cell = crate::engine::by_cell(reader, &row.reads, alloc()).require("reader index");
     kept.answer.readers = crate::engine::Readers::from_rows(&kept.answer.rows, alloc());
     let files: [(Name, &[crate::Planned]); 2] = [1, 2].map(|i| (name(Kind::FileItems, 11, i), &[][..]));
     for compact in [false, true] {
         let mut tasks = crate::TaskTable::new_in(alloc());
         let encoded = if compact {
-            crate::pages::encode_compact(&kept, &mut tasks, None, alloc()).expect("compact answer")
+            crate::pages::encode_compact(&kept, &mut tasks, None, alloc()).require("compact answer")
         } else {
-            crate::pages::encode(&kept, None, alloc()).expect("encode whole answer")
+            crate::pages::encode(&kept, None, alloc()).require("encode whole answer")
         };
         let mut pages = BTreeMap::new();
         for (index, &key) in (0u32..).zip(encoded.pages.iter()) {
             if key == Key::default() {
                 continue;
             }
-            let (_, bytes) = encoded.puts.iter().find(|(k, _)| *k == key).expect("cold page");
-            let sealed = Sealed::hashed(key, bytes).expect("page digest");
+            let (_, bytes) = encoded.puts.iter().find(|(k, _)| *k == key).require("cold page");
+            let sealed = Sealed::hashed(key, bytes).require("page digest");
             let page = if compact {
                 crate::pages::VerifiedPage::open_whole_compact(sealed, index, encoded.bits, &tasks)
             } else {
                 crate::pages::VerifiedPage::open_whole(sealed, index, encoded.bits)
-            }.expect("verified page");
+            }.require("verified page");
             pages.insert(index, page);
         }
         let stored = MapStored {
@@ -1029,7 +1030,7 @@ fn retiring_two_paged_producers_opens_their_shared_reader_once() {
         let prior = crate::Answer::from_pages(&stored, Gen(1), alloc());
         let mut engine = crate::Engine::new_in(
             tools, prior, &crate::Edit { files: &files }, crate::Everything, crate::Plant::None, alloc(),
-        ).expect("retirement");
+        ).require("retirement");
         let mut candidates = StdVec::new();
         engine.take_candidates(|name| candidates.push(name));
         assert_eq!(candidates, [reader]);
@@ -1069,7 +1070,7 @@ fn radix_65536_page_root_round_trips_and_four_page_edit_writes_under_45kb_metada
         cold.places.insert(fl, crate::pages::FilePlace { unit: name(Kind::Units, 99, 0), edition: 3, flags: 1 });
     }
     for i in 0..320u64 {
-        let fl = all_files[usize::try_from(i).expect("fixture file index") % all_files.len()];
+        let fl = all_files[usize::try_from(i).require("fixture file index") % all_files.len()];
         let tn = name(Kind::BodyCheck, 99, i);
         file_tasks.entry(fl).or_default().push(tn);
         cold.answer.rows.insert(tn, Row {
@@ -1094,7 +1095,7 @@ fn radix_65536_page_root_round_trips_and_four_page_edit_writes_under_45kb_metada
     let mut store: BTreeMap<Key, StdVec<u8>> = encoded.puts.iter().map(|(k, b)| (*k, b.iter().copied().collect())).collect();
 
     // Full decode round-trip matches cold encode bit-for-bit.
-    let decoded = decode(encoded.root, |key| store.get(&key).map(|bytes| Sealed::hashed(key, bytes)), alloc()).expect("radix decode");
+    let decoded = decode(encoded.root, |key| store.get(&key).map(|bytes| Sealed::hashed(key, bytes)), alloc()).require("radix decode");
     assert_eq!(
         crate::pages::encode_at_bits(&decoded, 16, alloc()).root,
         encoded.root,
@@ -1104,7 +1105,7 @@ fn radix_65536_page_root_round_trips_and_four_page_edit_writes_under_45kb_metada
     // `decode_root_with` reads ONLY the top root + directory sub-records, ZERO `BEX1` leaf shards.
     let mut leaf_reads_at_open = 0usize;
     let root_v1 = crate::pages::decode_root_with(
-        Sealed::hashed(encoded.root, &store[&encoded.root]).expect("root sealed"),
+        Sealed::hashed(encoded.root, &store[&encoded.root]).require("root sealed"),
         |key| {
             let bytes = store.get(&key)?;
             if bytes.starts_with(crate::pages::RADIX_SHARD_MAGIC) {
@@ -1114,7 +1115,7 @@ fn radix_65536_page_root_round_trips_and_four_page_edit_writes_under_45kb_metada
         },
         alloc(),
     )
-    .expect("decode radix root");
+    .require("decode radix root");
     assert_eq!(leaf_reads_at_open, 0, "opening radix root must read 0 page leaf shards");
     assert!(root_v1.pages.is_empty(), "radix Root does not materialize 65,536 flat keys");
     assert_eq!(root_v1.page_shards.len(), 256);
@@ -1151,20 +1152,20 @@ fn radix_65536_page_root_round_trips_and_four_page_edit_writes_under_45kb_metada
             return;
         }
         let shard = crate::pages::decode_radix_shard(
-            Sealed::hashed(shard_key, &store[&shard_key]).expect("shard"),
+            Sealed::hashed(shard_key, &store[&shard_key]).require("shard"),
             sat_u32(shard_idx),
             root_v1.bits,
             alloc(),
         )
-        .expect("decode shard");
+        .require("decode shard");
         let page_key = shard.keys[slot_idx];
         if page_key != Key::default() {
             let vp = crate::pages::VerifiedPage::open(
-                Sealed::hashed(page_key, &store[&page_key]).expect("page"),
+                Sealed::hashed(page_key, &store[&page_key]).require("page"),
                 p_idx,
                 root_v1.bits,
             )
-            .expect("open page");
+            .require("open page");
             preloaded_pages.insert(p_idx, vp);
         }
     };
@@ -1186,8 +1187,8 @@ fn radix_65536_page_root_round_trips_and_four_page_edit_writes_under_45kb_metada
     }
     members.sort_unstable_by_key(|p| p.name);
     let edit = crate::Edit { files: &[(chosen_file, &members)] };
-    let mut eng = crate::Engine::new_in(tools, crate::Answer::from_pages(&stored_view, Gen(1), alloc()), &edit, crate::Everything, crate::Plant::None, alloc()).expect("engine");
-    assert_eq!(eng.next_phase().expect("phase"), Some(phase));
+    let mut eng = crate::Engine::new_in(tools, crate::Answer::from_pages(&stored_view, Gen(1), alloc()), &edit, crate::Everything, crate::Plant::None, alloc()).require("engine");
+    assert_eq!(eng.next_phase().require("phase"), Some(phase));
     assert_eq!(eng.tasks().len(), 3);
     let mut batch = crate::Buffer::new_in(alloc());
     let mut payloads = blaze_own::BTreeMap::new_in(alloc());
@@ -1199,9 +1200,9 @@ fn radix_65536_page_root_round_trips_and_four_page_edit_writes_under_45kb_metada
         });
         payloads.insert(task.planned.name, new_rec);
     }
-    eng.merge(core::slice::from_mut(&mut batch)).expect("merge");
-    assert_eq!(eng.next_phase().expect("settled"), None);
-    let crate::Finished { answer: edit_answer, causes: edit_causes, .. } = eng.finish().expect("finish");
+    eng.merge(core::slice::from_mut(&mut batch)).require("merge");
+    assert_eq!(eng.next_phase().require("settled"), None);
+    let crate::Finished { answer: edit_answer, causes: edit_causes, .. } = eng.finish().require("finish");
     let edit_kept = Kept::after(blaze_own::BTreeMap::new_in(alloc()), edit_answer, &edit_causes, payloads);
 
     let mut shards_fetched = 0usize;
@@ -1224,7 +1225,7 @@ fn radix_65536_page_root_round_trips_and_four_page_edit_writes_under_45kb_metada
             out
         },
     )
-    .expect("incremental radix encode");
+    .require("incremental radix encode");
 
     assert_eq!(shards_fetched, 4, "4-page edit across 4 shards must fetch only those 4 leaf shards");
     assert_eq!(edited.task_puts, 4, "only the 4 changed task pages (3 tasks + 1 file) were written");
@@ -1247,7 +1248,7 @@ fn radix_65536_page_root_round_trips_and_four_page_edit_writes_under_45kb_metada
     for (k, b) in edited.puts.iter() {
         store.insert(*k, b.iter().copied().collect());
     }
-    let restored = decode(edited.root, |key| store.get(&key).map(|bytes| Sealed::hashed(key, bytes)), alloc()).expect("decode edited radix answer");
+    let restored = decode(edited.root, |key| store.get(&key).map(|bytes| Sealed::hashed(key, bytes)), alloc()).require("decode edited radix answer");
     assert_eq!(
         crate::pages::encode_at_bits(&restored, 16, alloc()).root,
         edited.root,
@@ -1402,7 +1403,7 @@ fn compact_bep7_dst(tape: &Tape, bug: CompactBug) -> Result<(), Broke> {
             }
             let mut reads = Vec::new_in(a);
             reads.push((mod_cell, seen_dig));
-            let by_cell = crate::engine::by_cell(rname, &reads, a).expect("single read");
+            let by_cell = crate::engine::by_cell(rname, &reads, a).require("single read");
             kept.answer.rows.insert(
                 rname,
                 Row {
@@ -1455,7 +1456,7 @@ fn compact_bep7_dst(tape: &Tape, bug: CompactBug) -> Result<(), Broke> {
             for (k, bytes) in encoded.puts.iter().take(cut) {
                 store.insert(*k, bytes.iter().copied().collect());
             }
-            let prev_key = last_root_key.expect("checked Some");
+            let prev_key = last_root_key.require("checked Some");
             let (_prev_kept, _prev_tasks) = crate::pages::decode_compact(
                 prev_key,
                 |k| store.get(&k).map(|b| Sealed::hashed(k, b)),
@@ -1475,7 +1476,7 @@ fn compact_bep7_dst(tape: &Tape, bug: CompactBug) -> Result<(), Broke> {
 
         // 5. Decode compact root + TaskTable + pages and verify every invariant against the oracle!
         let root_decoded = crate::pages::decode_root_with(
-            Sealed::hashed(encoded.root, &store[&encoded.root]).expect("sealed compact root"),
+            Sealed::hashed(encoded.root, &store[&encoded.root]).require("sealed compact root"),
             |k| store.get(&k).map(|b| Sealed::hashed(k, b)),
             a,
         )
@@ -1513,7 +1514,7 @@ fn compact_bep7_dst(tape: &Tape, bug: CompactBug) -> Result<(), Broke> {
         let cell_page_idx = crate::pages::content_page_of(mod_cell.of, root_decoded.bits);
         let cell_page_key = root_decoded.pages[sat_usize(cell_page_idx)];
         let cell_vp = crate::pages::VerifiedPage::open_whole_compact(
-            Sealed::hashed(cell_page_key, &store[&cell_page_key]).expect("cell page"),
+            Sealed::hashed(cell_page_key, &store[&cell_page_key]).require("cell page"),
             cell_page_idx,
             root_decoded.bits,
             &decoded_tasks,
@@ -1543,7 +1544,7 @@ fn compact_bep7_dst(tape: &Tape, bug: CompactBug) -> Result<(), Broke> {
         let rpage_idx = crate::pages::readers_page_of(&mod_cell, root_decoded.bits);
         let rpage_key = root_decoded.pages[sat_usize(rpage_idx)];
         let rpage = crate::pages::VerifiedPage::open_whole_compact(
-            Sealed::hashed(rpage_key, &store[&rpage_key]).expect("readers page"),
+            Sealed::hashed(rpage_key, &store[&rpage_key]).require("readers page"),
             rpage_idx,
             root_decoded.bits,
             &decoded_tasks,
@@ -1624,7 +1625,7 @@ fn bench_compact_answer_scale() {
     let n_tasks: u64 = 10_000;
     let cells_per_task: u64 = 4;
     let reads_per_task: usize = 300;
-    let n_cells = usize::try_from(n_tasks * cells_per_task).expect("fixture cell count"); // 40,000 unique cells
+    let n_cells = usize::try_from(n_tasks * cells_per_task).require("fixture cell count"); // 40,000 unique cells
 
     let mut kept = Kept::new_in(a);
     kept.answer.serial = Gen(1);
@@ -1638,13 +1639,13 @@ fn bench_compact_answer_scale() {
             raw[..8].copy_from_slice(&sat_u64(ti).to_le_bytes());
             raw[8..].copy_from_slice(&c.to_le_bytes());
             let cid = CellId { of: tn, cell: Cell(raw) };
-            let dig = id(42, sat_u64(ti), u8::try_from(c).expect("four cells per task") + 10);
+            let dig = id(42, sat_u64(ti), u8::try_from(c).require("four cells per task") + 10);
             all_cells.push((cid, dig));
             kept.answer.cells.insert(cid, (dig, Gen(1)));
         }
     }
 
-    let cells_per_task = usize::try_from(cells_per_task).expect("four cells per task");
+    let cells_per_task = usize::try_from(cells_per_task).require("four cells per task");
     let mut reader_pairs: Vec<(CellId, Name), _> = Vec::with_capacity_in(tasks_names.len() * reads_per_task, a);
     for (ti, &tn) in tasks_names.iter().enumerate() {
         let file = files[ti % files.len()];
@@ -1673,7 +1674,7 @@ fn bench_compact_answer_scale() {
         }
         reads.sort_unstable_by_key(|(c, _)| *c);
         reads.dedup_by_key(|(c, _)| *c);
-        let by_cell = crate::engine::by_cell(tn, &reads, a).expect("sorted reads");
+        let by_cell = crate::engine::by_cell(tn, &reads, a).require("sorted reads");
 
         // Sparse ModBlooms: 2% of hot cells, 15% of their readers have non-ALL blooms.
         if ti % 7 == 0 {
@@ -1718,7 +1719,7 @@ fn bench_compact_answer_scale() {
     }
 
     let mut tasks = crate::TaskTable::new_in(a);
-    let encoded = crate::pages::encode_compact(&kept, &mut tasks, None, a).expect("encode_compact");
+    let encoded = crate::pages::encode_compact(&kept, &mut tasks, None, a).require("encode_compact");
 
     let total_put_bytes: u64 = encoded.puts.iter().map(|(_, b)| sat_u64(b.len())).sum();
     let chunk_bytes: u64 = encoded

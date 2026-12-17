@@ -193,7 +193,11 @@ impl Auxv {
 /// libc's. Dev-only: deleted with the `libc` dev-dependency.
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::test_support::ok;
+    use super::{
+        AT_CLKTCK, AT_HWCAP, AT_HWCAP2, AT_NULL, AT_PAGESZ, AT_PHDR, AT_PHNUM, AT_RANDOM,
+        AT_SYSINFO_EHDR, Auxv, AuxvError, CAP,
+    };
 
     #[test]
     fn the_constants_are_libcs() {
@@ -216,7 +220,7 @@ mod tests {
 
     #[test]
     fn the_proc_files_vector_is_getauxvals() {
-        let table = Auxv::from_bytes(&std::fs::read("/proc/self/auxv").unwrap()).unwrap();
+        let table = ok(Auxv::from_bytes(&ok(std::fs::read("/proc/self/auxv"))));
         // glibc on x86-64 answers `AT_HWCAP` with its own `dl_hwcap` (`HWCAP_X86_64`), not the
         // kernel's word, so that key is not compared there.
         let keys: &[u64] = if cfg!(target_arch = "x86_64") {
@@ -246,20 +250,20 @@ mod tests {
         torn.extend_from_slice(&[0; 8]);
         assert_eq!(Auxv::from_bytes(&torn), Err(AuxvError::Malformed));
         let full: std::vec::Vec<(u64, u64)> = (0..super::super::raw::wide(CAP)).map(|at| (at + 100, at)).chain([(AT_NULL, 0)]).collect();
-        assert_eq!(Auxv::from_bytes(&bytes_of(&full)).unwrap().pairs().len(), CAP);
+        assert_eq!(ok(Auxv::from_bytes(&bytes_of(&full))).pairs().len(), CAP);
         let over: std::vec::Vec<(u64, u64)> = (0..=super::super::raw::wide(CAP)).map(|at| (at + 100, at)).chain([(AT_NULL, 0)]).collect();
         assert_eq!(Auxv::from_bytes(&bytes_of(&over)), Err(AuxvError::TooLong));
         // Bytes past the end are not read.
         let mut tail = bytes_of(&[(AT_PAGESZ, 4096), (AT_NULL, 0)]);
         tail.extend_from_slice(&[0xff; 5]);
-        assert_eq!(Auxv::from_bytes(&tail).unwrap().get(AT_PAGESZ), Some(4096));
+        assert_eq!(ok(Auxv::from_bytes(&tail)).get(AT_PAGESZ), Some(4096));
     }
 
     #[test]
     fn the_memory_form_reads_to_the_end() {
         let words = [AT_PAGESZ, 4096, AT_CLKTCK, 100, AT_NULL, 0, 0xdead, 0xbeef];
         // SAFETY: `words` is aligned, readable and has its end at its third pair.
-        let table = unsafe { Auxv::from_vector(words.as_ptr()) }.unwrap();
+        let table = ok(unsafe { Auxv::from_vector(words.as_ptr()) });
         assert_eq!(table.pairs(), &[(AT_PAGESZ, 4096), (AT_CLKTCK, 100)]);
         let words = [AT_PAGESZ; 2 * (CAP + 1)];
         // SAFETY: `words` is aligned and readable for `CAP + 1` pairs.

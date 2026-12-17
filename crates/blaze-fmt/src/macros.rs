@@ -27,7 +27,7 @@ use crate::comment::{
     CharClasses, FindUncommented, FullCodeCharKind, LineClasses, contains_comment,
 };
 use crate::config::StyleEdition;
-use crate::config::lists::*;
+use crate::config::lists::SeparatorTactic;
 use crate::expr::{rewrite_array, rewrite_assign_rhs};
 use crate::header::{HeaderPart, format_header};
 use crate::is_nightly_channel;
@@ -1230,6 +1230,7 @@ pub(crate) fn convert_try_mac(
     let path = &pprust::path_to_string(&mac.path);
     if path == "try" || path == "r#try" {
         Some(ast::Expr {
+            label: None,
             id: ast::NodeId::root(), // dummy value
             kind: ast::ExprKind::Try(parse_expr(context, &mac.args.tokens)?),
             span: mac.span(), // incorrect span, but shouldn't matter too much

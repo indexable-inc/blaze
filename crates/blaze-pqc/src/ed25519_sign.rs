@@ -402,7 +402,7 @@ impl Ed25519SigningKey {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::Ed25519SigningKey;
     use crate::decode_hex;
 
     #[test]
@@ -477,7 +477,7 @@ mod tests {
             0x04, 0x20,
         ]);
         der[16..].copy_from_slice(&seed);
-        let sk = Ed25519SigningKey::from_pkcs8_der(&der).expect("valid pkcs8 v1");
+        let sk = crate::ok(Ed25519SigningKey::from_pkcs8_der(&der), "valid pkcs8 v1");
         let mut v2 = [0u8; 83];
         v2[..48].copy_from_slice(&der);
         v2[1] = 81;

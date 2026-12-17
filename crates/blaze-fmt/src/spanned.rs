@@ -30,22 +30,88 @@ fn span_with_attrs(attrs: &[ast::Attribute], lo: BytePos, hi: BytePos) -> Span {
     mk_sp(first.map_or(lo, |attr| attr.span.lo()), hi)
 }
 
-macro_rules! implement_spanned {
-    ($this:ident => $span:expr; $($node:ident),+) => {
-        $(
-            impl Spanned for ast::$node {
-                fn span(&$this) -> Span {
-                    $span
-                }
-            }
-        )+
-    };
+impl Spanned for ast::AssocItem {
+    fn span(&self) -> Span {
+        span_with_attrs(&self.attrs, self.span.lo(), self.span.hi())
+    }
 }
 
-implement_spanned!(self => span_with_attrs(&self.attrs, self.span.lo(), self.span.hi());
-    AssocItem, Expr, ExprField, ForeignItem, Item, Local, WherePredicate);
-implement_spanned!(self => self.span; Pat, Ty);
-implement_spanned!(self => self.span(); FnRetTy, GenericBound, MetaItemInner);
+impl ast::Expr {
+    /// Named arguments store the field's outer attributes before the value's own attributes.
+    pub(crate) fn split_argument_attrs(&self) -> (&[ast::Attribute], &[ast::Attribute]) {
+        let count = self.label.map_or(0, |label| {
+            self.attrs.partition_point(|attr| attr.span.hi() <= label.span.lo())
+        });
+        self.attrs.split_at(count)
+    }
+}
+
+impl Spanned for ast::Expr {
+    fn span(&self) -> Span {
+        let (_, value_attrs) = self.split_argument_attrs();
+        span_with_attrs(value_attrs, self.span.lo(), self.span.hi())
+    }
+}
+
+impl Spanned for ast::ExprField {
+    fn span(&self) -> Span {
+        span_with_attrs(&self.attrs, self.span.lo(), self.span.hi())
+    }
+}
+
+impl Spanned for ast::ForeignItem {
+    fn span(&self) -> Span {
+        span_with_attrs(&self.attrs, self.span.lo(), self.span.hi())
+    }
+}
+
+impl Spanned for ast::Item {
+    fn span(&self) -> Span {
+        span_with_attrs(&self.attrs, self.span.lo(), self.span.hi())
+    }
+}
+
+impl Spanned for ast::Local {
+    fn span(&self) -> Span {
+        span_with_attrs(&self.attrs, self.span.lo(), self.span.hi())
+    }
+}
+
+impl Spanned for ast::WherePredicate {
+    fn span(&self) -> Span {
+        span_with_attrs(&self.attrs, self.span.lo(), self.span.hi())
+    }
+}
+
+impl Spanned for ast::Pat {
+    fn span(&self) -> Span {
+        self.span
+    }
+}
+
+impl Spanned for ast::Ty {
+    fn span(&self) -> Span {
+        self.span
+    }
+}
+
+impl Spanned for ast::FnRetTy {
+    fn span(&self) -> Span {
+        self.span()
+    }
+}
+
+impl Spanned for ast::GenericBound {
+    fn span(&self) -> Span {
+        self.span()
+    }
+}
+
+impl Spanned for ast::MetaItemInner {
+    fn span(&self) -> Span {
+        self.span()
+    }
+}
 
 impl Spanned for ast::Stmt {
     fn span(&self) -> Span {

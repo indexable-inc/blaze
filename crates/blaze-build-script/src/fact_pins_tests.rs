@@ -11,6 +11,7 @@
 //! Expected from `lanecheck.sh blaze-build-script test fact_pins`:
 //! `test blaze-build-script: exit 0; 4 passed, 0 failed`.
 
+use crate::tests::Required;
 use crate::{
     fact_pins::{AppleUserland, CLANG_GUEST_DIR, FactPinsError, UserlandError, apple_userland, fact_pins, linux_fact_pins},
     facts::{FactRefused, answer, question},
@@ -36,7 +37,7 @@ fn fact_pins_userland_is_read_from_its_text() {
 #[test]
 fn fact_pins_clang_version_text_is_composed_from_the_pin() {
     let alloc = blaze_own::testing::heap().alloc();
-    let pins = fact_pins(PIN, "aarch64-apple-darwin", &USERLAND, CLANG_GUEST_DIR, alloc).expect("pins from the checked-in table");
+    let pins = fact_pins(PIN, "aarch64-apple-darwin", &USERLAND, CLANG_GUEST_DIR, alloc).required("pins from the checked-in table");
     assert_eq!(
         pins.clang_version_text.as_str(),
         "clang version 23.1.4 (https://github.com/llvm/llvm-project 7a941dfb2877a0b8cf30323fefa85ad019e0b0f5)\nTarget: arm64-apple-darwin27.0.0\nThread model: posix\nInstalledDir: /usr/bin\n"
@@ -44,7 +45,7 @@ fn fact_pins_clang_version_text_is_composed_from_the_pin() {
     assert_eq!((pins.macos_product_version.as_str(), pins.macos_build_version.as_str()), ("27.0.1", "26A434"));
     // Another userland gives another text: the pins carry it (rule 21), the shelf's path never.
     let other = AppleUserland { darwin_release: "25.1.0", ..USERLAND };
-    let moved = fact_pins(PIN, "aarch64-apple-darwin", &other, CLANG_GUEST_DIR, alloc).expect("pins");
+    let moved = fact_pins(PIN, "aarch64-apple-darwin", &other, CLANG_GUEST_DIR, alloc).required("pins");
     assert!(moved.clang_version_text.as_str().contains("Target: arm64-apple-darwin25.1.0\n"));
     assert!(!pins.clang_version_text.as_str().contains(".blaze"), "no host path in the pins");
 }
@@ -70,12 +71,12 @@ fn fact_pins_refuse_by_name() {
 #[test]
 fn fact_pins_answer_libusb1_sys() {
     let alloc = blaze_own::testing::heap().alloc();
-    let owned = fact_pins(PIN, "aarch64-apple-darwin", &USERLAND, CLANG_GUEST_DIR, alloc).expect("pins");
+    let owned = fact_pins(PIN, "aarch64-apple-darwin", &USERLAND, CLANG_GUEST_DIR, alloc).required("pins");
     let pins = owned.pins();
-    let sw_vers = question("sw_vers", &["-productVersion"]).expect("a fact");
-    assert_eq!(answer(&sw_vers, &pins, alloc).expect("answered").stdout.as_str(), "27.0.1\n");
-    let pkg = question("pkg-config", &["--libs", "--cflags", "libusb-1.0"]).expect("a fact");
-    let got = answer(&pkg, &pins, alloc).expect("answered");
+    let sw_vers = question("sw_vers", &["-productVersion"]).required("a fact");
+    assert_eq!(answer(&sw_vers, &pins, alloc).required("answered").stdout.as_str(), "27.0.1\n");
+    let pkg = question("pkg-config", &["--libs", "--cflags", "libusb-1.0"]).required("a fact");
+    let got = answer(&pkg, &pins, alloc).required("answered");
     assert_eq!(got.code, 1);
     assert!(got.stdout.as_str().is_empty());
     assert!(got.stderr.as_str().starts_with("Package libusb-1.0 was not found in the pkg-config search path.\n"), "{}", got.stderr.as_str());
@@ -84,20 +85,20 @@ fn fact_pins_answer_libusb1_sys() {
 #[test]
 fn linux_fact_pins_answers_clang_and_pkg_config_and_refuses_sw_vers() {
     let alloc = blaze_own::testing::heap().alloc();
-    let owned = linux_fact_pins(PIN, "aarch64-unknown-linux-gnu", CLANG_GUEST_DIR, alloc).expect("linux pins");
+    let owned = linux_fact_pins(PIN, "aarch64-unknown-linux-gnu", CLANG_GUEST_DIR, alloc).required("linux pins");
     assert_eq!(
         owned.clang_version_text.as_str(),
         "clang version 23.1.4 (https://github.com/llvm/llvm-project 7a941dfb2877a0b8cf30323fefa85ad019e0b0f5)\nTarget: aarch64-unknown-linux-gnu\nThread model: posix\nInstalledDir: /usr/bin\n"
     );
     assert_eq!((owned.macos_product_version.as_str(), owned.macos_build_version.as_str()), ("", ""));
     let pins = owned.pins();
-    let cc = question("cc", &["--version"]).expect("a fact");
-    assert_eq!(answer(&cc, &pins, alloc).expect("answered").stdout.as_str(), owned.clang_version_text.as_str());
-    let pkg = question("pkg-config", &["--libs", "--cflags", "zlib"]).expect("a fact");
-    assert_eq!(answer(&pkg, &pins, alloc).expect("answered").code, 1);
-    let sw = question("sw_vers", &["-productVersion"]).expect("a fact");
+    let cc = question("cc", &["--version"]).required("a fact");
+    assert_eq!(answer(&cc, &pins, alloc).required("answered").stdout.as_str(), owned.clang_version_text.as_str());
+    let pkg = question("pkg-config", &["--libs", "--cflags", "zlib"]).required("a fact");
+    assert_eq!(answer(&pkg, &pins, alloc).required("answered").code, 1);
+    let sw = question("sw_vers", &["-productVersion"]).required("a fact");
     assert_eq!(answer(&sw, &pins, alloc), Err(FactRefused::NoAppleUserland));
-    let x64 = linux_fact_pins(PIN, "x86_64-unknown-linux-gnu", CLANG_GUEST_DIR, alloc).expect("linux x86_64 pins");
+    let x64 = linux_fact_pins(PIN, "x86_64-unknown-linux-gnu", CLANG_GUEST_DIR, alloc).required("linux x86_64 pins");
     assert_eq!(
         x64.clang_version_text.as_str(),
         "clang version 23.1.4 (https://github.com/llvm/llvm-project 7a941dfb2877a0b8cf30323fefa85ad019e0b0f5)\nTarget: x86_64-unknown-linux-gnu\nThread model: posix\nInstalledDir: /usr/bin\n"

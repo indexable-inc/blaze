@@ -2,7 +2,11 @@
 //! producers whose planner consumes an owned row carry its observation lists.
 //! Offsets are relative to the payload after the sorted table.
 
-use super::*;
+use super::{
+    CapVec, FAILED, Gen, ID, INLINE, Kept, Key, Kind, LinearGuard, NAME, Name, PagesError, ROOT_PAGE, ROW_FIXED, Rd,
+    Row, SVec, Sealed, SharedAlloc, StoredRow, Vec, VerifiedPage, bep7, changes, content_key, guarded_column,
+    job_buffer, page_of, put_id, put_name, put_phase, put_row, view,
+};
 use crate::RowFacts;
 
 const MAGIC: &[u8; 4] = b"BEH1";
@@ -753,17 +757,25 @@ fn put_header(table: &mut SVec<'_, u8>, name: Name, header: Header, start: usize
 
 #[cfg(test)]
 mod cold_fast_path_tests {
-    use super::*;
+    use super::{
+        ENTRY, Gen, HeaderChange, HeaderPages, HeaderShardJob, Headers, ID, IndexedHeaders, Kept, Key, Kind,
+        LinearGuard, MAGIC, Name, PagesError, ROW_FIXED, Row, SVec, Sealed, SharedAlloc, bep7, content_key,
+        guarded_column,
+    };
+    use crate::pages::{
+        Cell, ContentId, NAME, Phase, Stage,
+    };
+    use crate::test_support::Require;
 
     #[test]
     fn head_only_open_checks_the_requested_entry_and_planner_payload() {
         let alloc = blaze_own::testing::heap().shared();
         let name = Name::new(Kind::Units, ContentId([0; 32]));
-        let index = HeaderPages::slot(name).expect("units shard");
+        let index = HeaderPages::slot(name).require("units shard");
         let payload = 9 + ENTRY * 2;
         let mut bytes = [0u8; 9 + ENTRY * 2 + ROW_FIXED * 2];
         bytes[..4].copy_from_slice(MAGIC);
-        bytes[4] = u8::try_from(index).expect("shard index");
+        bytes[4] = u8::try_from(index).require("shard index");
         bytes[5..9].copy_from_slice(&2u32.to_le_bytes());
         let file = NAME + ID + 3;
         for (i, kind) in [Kind::Units, Kind::UnitGraph].into_iter().enumerate() {
@@ -771,13 +783,13 @@ mod cold_fast_path_tests {
             let start = i * ROW_FIXED;
             bytes[at] = kind.wire_byte();
             bytes[at + file] = Kind::FileItems.wire_byte();
-            bytes[at + ENTRY - 8..at + ENTRY - 4].copy_from_slice(&u32::try_from(start).unwrap().to_le_bytes());
-            bytes[at + ENTRY - 4..at + ENTRY].copy_from_slice(&u32::try_from(ROW_FIXED).unwrap().to_le_bytes());
+            bytes[at + ENTRY - 8..at + ENTRY - 4].copy_from_slice(&u32::try_from(start).checked_value().to_le_bytes());
+            bytes[at + ENTRY - 4..at + ENTRY].copy_from_slice(&u32::try_from(ROW_FIXED).checked_value().to_le_bytes());
             bytes.copy_within(at..at + ROW_FIXED, payload + start);
         }
-        let sealed = Sealed::hashed(content_key(&bytes), &bytes).expect("sealed headers");
-        let valid = IndexedHeaders::open_whole(sealed, index).expect("valid headers");
-        assert!(valid.try_planner_row(name, alloc).expect("valid planner row").is_some());
+        let sealed = Sealed::hashed(content_key(&bytes), &bytes).require("sealed headers");
+        let valid = IndexedHeaders::open_whole(sealed, index).require("valid headers");
+        assert!(valid.try_planner_row(name, alloc).require("valid planner row").is_some());
         let mut keys = HeaderPages::default();
         keys.keys[index] = Key(ContentId([7; 32]));
         let stale = Headers::Current(keys);
@@ -793,7 +805,7 @@ mod cold_fast_path_tests {
         ] {
             let mut bad = bytes;
             bad[at] = byte;
-            let sealed = Sealed::hashed(content_key(&bad), &bad).expect("sealed malformed table");
+            let sealed = Sealed::hashed(content_key(&bad), &bad).require("sealed malformed table");
             assert!(IndexedHeaders::open(sealed, index).is_err());
         }
         for (at, byte) in [
@@ -805,8 +817,8 @@ mod cold_fast_path_tests {
         ] {
             let mut bad = bytes;
             bad[at] = byte;
-            let sealed = Sealed::hashed(content_key(&bad), &bad).expect("sealed malformed headers");
-            let shard = IndexedHeaders::open(sealed, index).expect("head still valid");
+            let sealed = Sealed::hashed(content_key(&bad), &bad).require("sealed malformed headers");
+            let shard = IndexedHeaders::open(sealed, index).require("head still valid");
             assert!(shard.try_planner_row(name, alloc).is_err());
             assert!(shard.try_get(name).is_err());
             assert!(shard.validate_rows().is_err());
@@ -901,8 +913,8 @@ mod cold_fast_path_tests {
             kept.records.insert(ghost, Key(ContentId::of("hdr ghost rec", &orphan.to_le_bytes())));
         }
 
-        let (ref_pages, ref_puts) = encode_cold_reference(&kept, None, alloc).expect("reference");
-        let (fast_pages, fast_puts) = HeaderPages::encode(&kept, None, |_| Ok(None), alloc).expect("fast");
+        let (ref_pages, ref_puts) = encode_cold_reference(&kept, None, alloc).require("reference");
+        let (fast_pages, fast_puts) = HeaderPages::encode(&kept, None, |_| Ok(None), alloc).require("fast");
         let fast_puts: ::alloc::vec::Vec<_> = fast_puts.collect();
         let mut stale = SVec::new_in(alloc);
         HeaderPages::encode_with(&kept, None, |_| Ok(None), alloc, |jobs| {
@@ -912,7 +924,7 @@ mod cold_fast_path_tests {
                 out.push(job.run(alloc));
             }
             out
-        }).expect("first batch");
+        }).require("first batch");
         assert!(matches!(
             HeaderPages::encode_with(&kept, None, |_| Ok(None), alloc, |_| stale),
             Err(PagesError::Total { field: "completed header jobs", .. })
@@ -942,9 +954,9 @@ mod cold_fast_path_tests {
             if key == Key::default() {
                 continue;
             }
-            let (_, bytes) = fast_puts.iter().find(|(k, _)| *k == key).expect("shard bytes");
-            let sealed = Sealed::hashed(key, bytes.as_slice()).expect("sealed shard");
-            let opened = IndexedHeaders::open_whole(sealed, index).expect("open_whole");
+            let (_, bytes) = fast_puts.iter().find(|(k, _)| *k == key).require("shard bytes");
+            let sealed = Sealed::hashed(key, bytes.as_slice()).require("sealed shard");
+            let opened = IndexedHeaders::open_whole(sealed, index).require("open_whole");
             assert_eq!(opened.key, key);
         }
 
@@ -963,13 +975,13 @@ mod cold_fast_path_tests {
             }
             out
         })
-        .expect("encode_with crc");
+        .require("encode_with crc");
         assert_eq!(with_crc_pages, ref_pages);
         assert_eq!(with_crc_puts.len(), ref_puts.len());
         for (k, bytes, crc) in &with_crc_puts {
             assert_eq!(*crc, Some(synthetic_crc(&k.0.0, bytes.as_slice())));
         }
-        let (unchanged_pages, unchanged_puts) = HeaderPages::encode(&kept, Some(&fast_pages), |_| Ok(None), alloc).expect("unchanged");
+        let (unchanged_pages, unchanged_puts) = HeaderPages::encode(&kept, Some(&fast_pages), |_| Ok(None), alloc).require("unchanged");
         assert_eq!(unchanged_pages, fast_pages);
         assert_eq!(unchanged_puts.len(), 0, "cold encode with identical `last` must emit zero shard puts");
     }

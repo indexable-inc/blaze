@@ -64,7 +64,7 @@ pub(crate) fn read_der_uint_bytes<const MAX: usize>(input: &[u8]) -> Option<(&[u
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{read_der_uint_bytes, read_pkcs8};
 
     #[test]
     fn der_lengths_and_unsigned_integers_are_minimal() {

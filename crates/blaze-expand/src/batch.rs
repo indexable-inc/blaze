@@ -68,7 +68,10 @@ pub fn expand_batch_prepared_with_plant<'a, C: ExpandCx + Sync, P: BatchPar, A: 
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        Alloc, BatchCall, BatchPar, BatchPlant, Call, ExpandCx, Expanded, SerialPar, Vec,
+        expand_batch_prepared, expand_batch_prepared_with_plant, guard,
+    };
     use crate::{
         BuiltinDerive, BuiltinFn, CallSite, DefAt, DefSite, Edition, Export,
         HostError, IncludeAs, Included, ItemAttrs, LocalInner, MacroDefinition, Place, PlaceOf,
@@ -98,14 +101,14 @@ mod tests {
             let mut slots = guard(Vec::<Option<T>>::with_capacity(n), alloc);
             slots.0.extend_from_iter((0..n).map(|_| None));
             for remaining in (1..=n).rev() {
-                let bound = u64::try_from(remaining).expect("worker count");
-                let selected = usize::try_from(self.0.below(bound, "next worker index")).expect("index below worker count");
+                let bound = crate::ok(u64::try_from(remaining));
+                let selected = crate::ok(usize::try_from(self.0.below(bound, "next worker index")));
                 order.0.swap(selected, remaining - 1);
                 let index = order.0[remaining - 1];
                 slots.0[index] = Some(f(index));
             }
             for slot in slots.0.iter_mut() {
-                out.push(blaze_own::take_option(slot).expect("every index completes"));
+                out.push(crate::some(blaze_own::take_option(slot)));
             }
         }
     }
@@ -121,13 +124,11 @@ mod tests {
             transparency: None,
         };
         let source = "#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)] struct Value(u8);";
-        let mut derives = ItemAttrs::new(lex(source, edition, alloc).expect("item"))
-            .derives(&mut |_, _| Ok::<_, core::convert::Infallible>(false))
-            .expect("derive attributes")
-            .expect("item retained");
-        let rules = lex("{ ($name:ident) => { struct $name; }; }", edition, alloc).expect("rules");
-        let rule_input = lex_inside("Made", edition, alloc).expect("rules input");
-        let builtin_input = lex_inside(r#""hello", " world""#, edition, alloc).expect("builtin input");
+        let mut derives = crate::some(crate::ok(ItemAttrs::new(crate::ok(lex(source, edition, alloc)))
+            .derives(&mut |_, _| Ok::<_, core::convert::Infallible>(false))));
+        let rules = crate::ok(lex("{ ($name:ident) => { struct $name; }; }", edition, alloc));
+        let rule_input = crate::ok(lex_inside("Made", edition, alloc));
+        let builtin_input = crate::ok(lex_inside(r#""hello", " world""#, edition, alloc));
         let defs = [
             MacroDefinition::builtin_derive(BuiltinDerive::Debug, at, alloc),
             MacroDefinition::builtin_derive(BuiltinDerive::Clone, at, alloc),
@@ -141,8 +142,8 @@ mod tests {
             MacroDefinition::rules(rules, at),
             MacroDefinition::builtin_fn(BuiltinFn::Concat, at, alloc),
         ];
-        let prepared: [_; 11] = core::array::from_fn(|i| prepare(&defs[i]).expect("prepare"));
-        let sites: [CallSite; 9] = core::array::from_fn(|i| derives.call_site(i, edition).expect("derive site"));
+        let prepared: [_; 11] = core::array::from_fn(|i| crate::ok(prepare(&defs[i])));
+        let sites: [CallSite; 9] = core::array::from_fn(|i| crate::ok(derives.call_site(i, edition)));
         let calls: [Call<'_>; 11] = core::array::from_fn(|i| match i {
             9 => Call::fn_like(&rule_input, CallSite::root(edition)),
             10 => Call::fn_like(&builtin_input, CallSite::root(edition)),
@@ -159,8 +160,9 @@ mod tests {
             if !exp.tokens.is_empty() && !exp.diagnostics.iter().any(|diag| diag.is_error()))));
         actual.len() == serial.len() && serial.iter().zip(actual.iter()).all(|(expected, got)| {
             match (expected, got) {
-                (Ok(Expanded::Expansion(expected)), Ok(Expanded::Expansion(got))) => expected == got,
-                _ => false,
+                (Ok(Expanded::Expansion(a)), Ok(Expanded::Expansion(b))) => a == b,
+                (Err(_) | Ok(Expanded::NeedsExpanded(_)), _)
+                | (Ok(Expanded::Expansion(_)), Err(_) | Ok(Expanded::NeedsExpanded(_))) => false,
             }
         })
     }

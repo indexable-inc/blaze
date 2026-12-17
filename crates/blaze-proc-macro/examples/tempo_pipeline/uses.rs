@@ -164,7 +164,10 @@ mod tests {
             macro_rules! m { () => { use $crate::x; } }
             mod inner { use other::select; }
         ";
-        let uses = Uses::of(text, blaze_surface::Edition::E2021, blaze_own::testing::heap().alloc()).expect("the text lexes");
+        let uses = match Uses::of(text, blaze_surface::Edition::E2021, blaze_own::testing::heap().alloc()) {
+            Ok(uses) => uses,
+            Err(error) => panic!("the text lexes: {error:?}"),
+        };
         assert_eq!(uses.get("mpsc").cloned(), path("tokio::sync::mpsc"));
         assert_eq!(uses.get("cselect").cloned(), path("commonware_macros::select"));
         assert_eq!(uses.get("a").cloned(), path("a"));

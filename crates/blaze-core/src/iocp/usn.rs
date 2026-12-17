@@ -592,7 +592,7 @@ impl Volume {
             // clone: a name the batch owns.
             [] => return Found::Under(self.dir.clone()),
             [first, rest @ ..] if *first == BACKSLASH => rest,
-            _ => return Found::Outside,
+            [_, ..] => return Found::Outside,
         };
         let text = &mut self.text;
         text.clear();
@@ -1116,10 +1116,16 @@ impl Journal {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        FILE_ATTRIBUTE_DIRECTORY, FileName, FixedState, Found, Global, How, Lost, Map, Names,
+        Record, System, USN_REASON_BASIC_INFO_CHANGE, USN_REASON_CLOSE, USN_REASON_DATA_EXTEND,
+        USN_REASON_DATA_OVERWRITE, USN_REASON_FILE_CREATE, USN_REASON_FILE_DELETE,
+        USN_REASON_HARD_LINK_CHANGE, USN_REASON_RENAME_NEW_NAME, USN_REASON_RENAME_OLD_NAME, parse,
+    };
 
     fn name(it: &str) -> FileName {
-        FileName::new(it).unwrap()
+        let Some(name) = FileName::new(it) else { panic!("invalid test name {it:?}") };
+        name
     }
 
     /// A volume as a map of where each reference number is now.
@@ -1367,13 +1373,15 @@ mod tests {
         let wide: Vec<u8> = leaf.encode_utf16().flat_map(u16::to_le_bytes).collect();
         let len = crate::chunks_for(60 + wide.len(), 8) * 8;
         let mut bytes = vec![0u8; len];
-        bytes[0..4].copy_from_slice(&u32::try_from(len).unwrap().to_le_bytes());
+        let Ok(size) = u32::try_from(len) else { panic!("journal record too long") };
+        let Ok(name_len) = u16::try_from(wide.len()) else { panic!("journal name too long") };
+        bytes[0..4].copy_from_slice(&size.to_le_bytes());
         bytes[4..6].copy_from_slice(&2u16.to_le_bytes());
         bytes[8..16].copy_from_slice(&id.to_le_bytes());
         bytes[16..24].copy_from_slice(&parent.to_le_bytes());
         bytes[40..44].copy_from_slice(&reason.to_le_bytes());
         bytes[52..56].copy_from_slice(&attributes.to_le_bytes());
-        bytes[56..58].copy_from_slice(&u16::try_from(wide.len()).unwrap().to_le_bytes());
+        bytes[56..58].copy_from_slice(&name_len.to_le_bytes());
         bytes[58..60].copy_from_slice(&60u16.to_le_bytes());
         bytes[60..60 + wide.len()].copy_from_slice(&wide);
         bytes
@@ -1394,7 +1402,7 @@ mod tests {
     fn records_of_both_versions_are_read_to_the_end() {
         let mut bytes = 777i64.to_le_bytes().to_vec();
         bytes.extend(v2(5, 1, USN_REASON_FILE_CREATE, DIR, "src"));
-        let second = bytes.len();
+        let Ok(second) = u32::try_from(bytes.len()) else { panic!("journal offset too large") };
         bytes.extend(v3(1 << 70, 5, USN_REASON_DATA_EXTEND));
         let mut records = Vec::new();
         assert_eq!(parse(&bytes, &mut records), Ok(777));
@@ -1413,7 +1421,7 @@ mod tests {
                     parent: 5,
                     reason: USN_REASON_DATA_EXTEND,
                     attributes: 0,
-                    name: (u32::try_from(second).unwrap() + 76, 0)
+                    name: (second + 76, 0)
                 },
             ]
         );

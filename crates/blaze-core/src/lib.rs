@@ -2824,6 +2824,24 @@ pub fn own_footprint() -> Option<(u64, u64)> {
 }
 
 #[cfg(test)]
+#[track_caller]
+fn ok<T, E: core::fmt::Debug>(result: Result<T, E>) -> T {
+    match result {
+        Ok(value) => value,
+        Err(error) => panic!("expected Ok, got Err({error:?})"),
+    }
+}
+
+#[cfg(test)]
+#[track_caller]
+fn some<T>(option: Option<T>) -> T {
+    match option {
+        Some(value) => value,
+        None => panic!("expected Some, got None"),
+    }
+}
+
+#[cfg(test)]
 mod tests;
 
 /// Counts each test thread's allocations, for the allocation-budget tests

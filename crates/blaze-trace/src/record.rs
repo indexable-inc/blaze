@@ -952,6 +952,7 @@ mod tests {
         Clock, Entry, Parent, Raw, RingConfig, Rings, TraceLimits, decode, head, kind, parent_tag, parent_word, tag,
     };
     use crate::ring::{Got, Lane};
+    use crate::tests::ok;
     use crate::{Id, Value};
     use core::fmt;
 
@@ -989,7 +990,7 @@ mod tests {
         ));
         let alloc = blaze_own::testing::heap().shared();
         let rings: &'static Rings =
-            blaze_own::Box::leak_static(blaze_own::Box::new_in(Rings::new_in(1, 8, alloc).unwrap(), alloc));
+            blaze_own::Box::leak_static(blaze_own::Box::new_in(ok(Rings::new_in(1, 8, alloc)), alloc));
         let config = RingConfig {
             rings,
             wants: |_| true,
@@ -1070,10 +1071,10 @@ mod tests {
             }
         }
 
-        std::thread::spawn(|| {
+        ok(std::thread::spawn(|| {
             let alloc = blaze_own::testing::heap().shared();
             let rings: &'static Rings =
-                blaze_own::Box::leak_static(blaze_own::Box::new_in(Rings::new_in(1, 8, alloc).unwrap(), alloc));
+                blaze_own::Box::leak_static(blaze_own::Box::new_in(ok(Rings::new_in(1, 8, alloc)), alloc));
             let config = RingConfig {
                 rings,
                 wants: |_| true,
@@ -1082,13 +1083,13 @@ mod tests {
             };
             super::event(&config, 1, Parent::Root, &[Some(Value::Display(&Nested(&config)))]);
             let mut entries = [None; 3];
-            let next = rings.drain::<3>(Lane(0), 0, |got| match got {
-                Got::Entry { n, words } => entries[usize::try_from(n).expect("entry index")] = Some(decode(words)),
+            let next = ok(rings.drain::<3>(Lane(0), 0, |got| match got {
+                Got::Entry { n, words } => entries[ok(usize::try_from(n))] = Some(decode(words)),
                 Got::Lost { .. } => panic!("three entries fit in eight slots"),
-            }).unwrap();
+            }));
             assert_eq!(next, 3);
             assert_eq!(entries[1], Some(Entry::Text { len: 16, bytes: *b"0123456789abcdef" }));
             assert_eq!(entries[2], Some(Entry::Field { index: 0, value: Raw::Text { kept: 16, cut: 3 } }));
-        }).join().unwrap();
+        }).join());
     }
 }

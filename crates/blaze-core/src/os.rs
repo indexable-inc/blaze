@@ -129,9 +129,9 @@ mod tests {
     #[test]
     fn a_native_driver_is_made_through_the_root() {
         let dir = std::env::temp_dir().join(format!("blaze-core-os-root-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("a fresh directory under the system's temp dir");
+        crate::ok(std::fs::create_dir_all(&dir));
         let made = super::native_in(testing::os(), &dir, 1);
         let _ = std::fs::remove_dir_all(&dir);
-        made.expect("a native driver over a fresh directory, made through the root");
+        crate::ok(made);
     }
 }

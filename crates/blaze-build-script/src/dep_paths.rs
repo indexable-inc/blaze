@@ -228,7 +228,7 @@ fn under<'w>(path: &'w str, root: &str) -> Option<&'w str> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{DepMetadata, DepMount, DepPathError, GuardedString, Producer, SeenRoot, plan};
 
     const ZSTD_OUT: &str = "/target/debug/build/zstd-sys-0123456789abcdef/out";
 

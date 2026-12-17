@@ -831,7 +831,16 @@ pub const fn eval_seccomp_bpf(prog: &BpfProgram, arch_word: u32, nr: u32) -> Bpf
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        AUDIT_ARCH_AARCH64, BPF_JMP_JEQ_K, BPF_LD_W_ABS, BPF_RET_K, BpfInsn, BpfProgram,
+        BpfVerdict, DomainMask, LINUX_SYSCALL_TABLE, MAX_BPF_INSNS, PolicyPlant,
+        SECCOMP_DATA_NR_OFFSET, SECCOMP_RET_ALLOW, SeccompArch, audit_arch, compile_seccomp_bpf,
+        compile_seccomp_bpf_with, denied_linux_syscalls, denied_linux_syscalls_with, eval_seccomp_bpf,
+        is_linux_syscall_allowed, is_linux_syscall_allowed_with, linux_syscall_nr,
+        synthesize_seatbelt_sbpl, synthesize_seatbelt_sbpl_with, synthesize_windows_policy_with,
+    };
+    use core::fmt;
+    use crate::test_support::{ok, some};
 
     /// Zero-allocation stack buffer for testing `fmt::Write` synthesizers in `#![no_std]`.
     struct StackBuf<const N: usize> {
@@ -845,7 +854,7 @@ mod tests {
         }
 
         fn as_str(&self) -> &str {
-            core::str::from_utf8(&self.bytes[..self.len]).expect("UTF-8 written by fmt::Write")
+            ok(core::str::from_utf8(&self.bytes[..self.len]))
         }
     }
 
@@ -959,7 +968,7 @@ mod tests {
     #[test]
     fn empty_domain_mask_denies_all_sensitive_syscalls_and_emits_minimal_sbpl() {
         let mut sbpl = StackBuf::<1024>::new();
-        synthesize_seatbelt_sbpl(DomainMask::EMPTY, &mut sbpl).expect("sbpl fits");
+        ok(synthesize_seatbelt_sbpl(DomainMask::EMPTY, &mut sbpl));
         let text = sbpl.as_str();
         assert!(text.starts_with("(version 1)\n(deny default)\n"));
         assert!(!text.contains("network*"));
@@ -970,9 +979,9 @@ mod tests {
         assert!(!text.contains("sysctl-read"));
 
         for arch in [SeccompArch::Aarch64, SeccompArch::X86_64] {
-            let socket_nr = linux_syscall_nr("socket", arch).expect("socket in table");
-            let execve_nr = linux_syscall_nr("execve", arch).expect("execve in table");
-            let openat_nr = linux_syscall_nr("openat", arch).expect("openat in table");
+            let socket_nr = some(linux_syscall_nr("socket", arch));
+            let execve_nr = some(linux_syscall_nr("execve", arch));
+            let openat_nr = some(linux_syscall_nr("openat", arch));
 
             assert!(!is_linux_syscall_allowed(socket_nr, DomainMask::EMPTY, arch));
             assert!(!is_linux_syscall_allowed(execve_nr, DomainMask::EMPTY, arch));
@@ -997,17 +1006,17 @@ mod tests {
         assert!(!DomainMask::TAIL_RESUMPTIVE.requires_suspend());
 
         let mut sbpl = StackBuf::<1024>::new();
-        synthesize_seatbelt_sbpl(policy, &mut sbpl).expect("sbpl fits");
+        ok(synthesize_seatbelt_sbpl(policy, &mut sbpl));
         let text = sbpl.as_str();
         assert!(text.contains("(allow file-read* file-write*)"));
         assert!(!text.contains("network*"));
         assert!(!text.contains("process-fork"));
 
         for arch in [SeccompArch::Aarch64, SeccompArch::X86_64] {
-            let openat = linux_syscall_nr("openat", arch).expect("openat");
-            let clock = linux_syscall_nr("clock_gettime", arch).expect("clock_gettime");
-            let socket = linux_syscall_nr("socket", arch).expect("socket");
-            let execve = linux_syscall_nr("execve", arch).expect("execve");
+            let openat = some(linux_syscall_nr("openat", arch));
+            let clock = some(linux_syscall_nr("clock_gettime", arch));
+            let socket = some(linux_syscall_nr("socket", arch));
+            let execve = some(linux_syscall_nr("execve", arch));
 
             assert!(is_linux_syscall_allowed(openat, policy, arch));
             assert!(is_linux_syscall_allowed(clock, policy, arch));
@@ -1055,7 +1064,7 @@ mod tests {
         );
         // Verify seccomp layer specifically catches LeakNetIntoPure on both architectures.
         for arch in [SeccompArch::Aarch64, SeccompArch::X86_64] {
-            let socket = linux_syscall_nr("socket", arch).expect("socket");
+            let socket = some(linux_syscall_nr("socket", arch));
             assert!(is_linux_syscall_allowed_with(
                 socket,
                 DomainMask::EMPTY,
@@ -1071,7 +1080,7 @@ mod tests {
             "oracle must catch PolicyPlant::LeakProcIntoFsOnly"
         );
         for arch in [SeccompArch::Aarch64, SeccompArch::X86_64] {
-            let execve = linux_syscall_nr("execve", arch).expect("execve");
+            let execve = some(linux_syscall_nr("execve", arch));
             assert!(is_linux_syscall_allowed_with(execve, fs_only, arch, PolicyPlant::LeakProcIntoFsOnly));
         }
     }
@@ -1158,7 +1167,7 @@ mod tests {
             let arch_word = audit_arch(arch);
 
             // Planted bug 1: LeakNetIntoPure must be caught on `socket`.
-            let socket_nr = linux_syscall_nr("socket", arch).expect("socket");
+            let socket_nr = some(linux_syscall_nr("socket", arch));
             let honest_pure = compile_seccomp_bpf(DomainMask::EMPTY, arch);
             let leaked_pure =
                 compile_seccomp_bpf_with(DomainMask::EMPTY, arch, PolicyPlant::LeakNetIntoPure);
@@ -1167,7 +1176,7 @@ mod tests {
 
             // Planted bug 2: LeakProcIntoFsOnly must be caught on `execve`.
             let fs_only = DomainMask::FS.union(DomainMask::CLOCK);
-            let execve_nr = linux_syscall_nr("execve", arch).expect("execve");
+            let execve_nr = some(linux_syscall_nr("execve", arch));
             let honest_fs = compile_seccomp_bpf(fs_only, arch);
             let leaked_fs =
                 compile_seccomp_bpf_with(fs_only, arch, PolicyPlant::LeakProcIntoFsOnly);
@@ -1263,7 +1272,7 @@ mod tests {
             ("clock_nanosleep", nr::CLOCK_NANOSLEEP),
         ];
         for &(name, nr_val) in expected {
-            assert_eq!(linux_syscall_nr(name, arch), Some(u32::try_from(nr_val).unwrap()), "mismatch for {name}");
+            assert_eq!(linux_syscall_nr(name, arch), Some(ok(u32::try_from(nr_val))), "mismatch for {name}");
         }
     }
 }

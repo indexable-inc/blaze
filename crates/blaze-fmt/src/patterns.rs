@@ -5,7 +5,7 @@ use crate::span::Span;
 
 use crate::comment::{combine_strs_with_missing_comments, contains_comment};
 use crate::config::StyleEdition;
-use crate::config::lists::*;
+use crate::config::lists::{DefinitiveListTactic, ListTactic, SeparatorTactic};
 use crate::expr::{can_be_overflowed_expr, rewrite_unary_prefix, wrap_struct_field};
 use crate::lists::{
     ListFormatting, ListItem, Separator, definitive_tactic, itemize_list, shape_for_tactic,
