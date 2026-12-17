@@ -47,7 +47,8 @@ pub(crate) const BLAZE_OWN: u16 = 1 << 14;
 pub(crate) const ALLOW_TRANSMUTE: u16 = 1 << 13;
 pub(crate) const ALLOW_SYMBOL_STRIP: u16 = 1 << 12;
 pub(crate) const SYMBOL_CONTEXT: u16 = 1 << 11;
-const _: () = assert!(ALLOWED_STATICS.len() <= 11, "the allowed statics fit Scope::statics");
+pub(crate) const ALLOW_PARTIAL_SORT: u16 = 1 << 10;
+const _: () = assert!(ALLOWED_STATICS.len() <= 10, "the allowed statics fit Scope::statics");
 
 /// Whether `path` (relative to the workspace's root) belongs to `bstd::procs::hermetic`, the one
 /// module allowed to invoke the OS's `sandbox-exec` binary directly (`Rule::RawSandboxExec`).

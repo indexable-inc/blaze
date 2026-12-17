@@ -24,6 +24,7 @@ fn lint_ids_are_dense_and_round_trip() {
         let id = LintId::of(lint);
         assert_eq!(usize::from(id.0), at, "{}", lint.name);
         assert_eq!(id.index(), at, "{}", lint.name);
+        assert_eq!(LintId::from_bit(at), Some(id), "{}", lint.name);
         assert_eq!(lint.id(), id, "{}", lint.name);
         assert!(core::ptr::eq(id.lint(), lint), "{}", lint.name);
         assert!(core::ptr::eq(id.alone()[0], lint), "{}", lint.name);
@@ -68,8 +69,8 @@ fn blaze_is_a_tool_with_its_lints_and_group() {
     let lint = lint("blaze::const_impure").expect("blaze's lint");
     assert_eq!(lint.default_level, Level::Warn);
     // Pin the registered tool lint count independently of the generated index.
-    assert_eq!(blaze_lints().len(), 349);
-    assert_eq!(index::LINT_COUNT, 1462);
+    assert_eq!(blaze_lints().len(), 350);
+    assert_eq!(index::LINT_COUNT, 1463);
     assert_eq!(core::mem::size_of::<LintSet>(), 23 * 8);
     assert_eq!(blaze_phf::slots(index::LINT_COUNT), 4096);
     assert_eq!(groups().len(), 32);
@@ -86,7 +87,7 @@ fn blaze_is_a_tool_with_its_lints_and_group() {
         ["blaze::const_impure", "blaze::dead", "blaze::test_only", "blaze::cfg_only", "blaze::vecreport"]
     );
     let general = group("blaze::general").expect("blaze's general group");
-    assert_eq!(general.lints.len(), 125);
+    assert_eq!(general.lints.len(), 126);
     let internal = group("blaze::internal").expect("blaze's internal group");
     let pedantic = group("blaze::pedantic_perf").expect("blaze's pedantic_perf group");
     let edition = group("blaze::edition").expect("blaze's edition group");
@@ -178,6 +179,7 @@ fn blaze_is_a_tool_with_its_lints_and_group() {
         "blaze::unchecked_slice_copy_cast",
         "blaze::unchecked_symbol_underscore_strip",
         "blaze::transmute_lifetime_extend",
+        "blaze::unchecked_nan_partial_cmp_sort",
         // A dependency doing what the workspace did not grant it.
         "blaze::dependency_capability",
         "blaze::dependency_unsafe",
@@ -833,7 +835,7 @@ fn every_name_is_found_as_by_a_scan() {
         let name = name.as_str();
         assert_eq!(lint(name).map(|it| it.name), by_scan::lint(name).map(|it| it.name), "{name:?}");
         assert!(
-            lint(name).zip(by_scan::lint(name)).is_none_or(|(a, b)| core::ptr::eq(a, b)),
+            lint(name).zip(by_scan::lint(name)).map_or(true, |(a, b)| core::ptr::eq(a, b)),
             "{name:?}"
         );
         assert_eq!(
@@ -842,13 +844,13 @@ fn every_name_is_found_as_by_a_scan() {
             "{name:?}"
         );
         assert!(
-            declared(name).zip(by_scan::declared(name)).is_none_or(|(a, b)| core::ptr::eq(a, b)),
+            declared(name).zip(by_scan::declared(name)).map_or(true, |(a, b)| core::ptr::eq(a, b)),
             "{name:?}"
         );
         let group = group(name);
         assert_eq!(group.map(|it| it.name), by_scan::group(name).map(|it| it.name), "{name:?}");
         assert!(
-            group.zip(by_scan::group(name)).is_none_or(|(a, b)| core::ptr::eq(a, b)),
+            group.zip(by_scan::group(name)).map_or(true, |(a, b)| core::ptr::eq(a, b)),
             "{name:?}"
         );
         assert_eq!(named(name), by_scan::named(name), "{name:?}");
@@ -1053,13 +1055,11 @@ fn level_attrs_are_as_matched() {
 }
 
 #[test]
-#[should_panic(expected = "bit outside the lint registry")]
 fn bit_index_cannot_forge_an_unregistered_lint_id() {
-    use blaze_ids::bits::BitIndex;
-
-    let last = LintId::from_bit(index::LINT_COUNT - 1);
+    let last = LintId::from_bit(index::LINT_COUNT - 1).expect("last registered bit");
     assert_eq!(last.lint().id(), last);
-    let _ = LintId::from_bit(index::LINT_COUNT);
+    assert_eq!(LintId::from_bit(index::LINT_COUNT), None);
+    assert_eq!(LintId::from_bit(usize::MAX), None);
 }
 
 #[test]
@@ -1205,6 +1205,7 @@ fn high_perf_warn_by_default_lints_are_registered_in_general() {
         "unchecked_slice_copy_cast",
         "unchecked_symbol_underscore_strip",
         "transmute_lifetime_extend",
+        "unchecked_nan_partial_cmp_sort",
     ] {
         let full = format!("blaze::{short}");
         let entry = lint(&full).unwrap_or_else(|| panic!("missing lint `{full}`"));
@@ -1217,7 +1218,7 @@ fn high_perf_warn_by_default_lints_are_registered_in_general() {
 
 #[test]
 fn correctness_lint_ids_round_trip_through_the_store() {
-    const IDS: [LintId; 9] = [
+    const IDS: [LintId; 10] = [
         LintId::named("blaze::fail_open_budget_break"),
         LintId::named("blaze::bool_state_across_try"),
         LintId::named("blaze::lossy_io_in_digest"),
@@ -1227,6 +1228,7 @@ fn correctness_lint_ids_round_trip_through_the_store() {
         LintId::named("blaze::unchecked_slice_copy_cast"),
         LintId::named("blaze::unchecked_symbol_underscore_strip"),
         LintId::named("blaze::transmute_lifetime_extend"),
+        LintId::named("blaze::unchecked_nan_partial_cmp_sort"),
     ];
     let store = Store::default();
     for id in IDS {

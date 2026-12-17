@@ -49,7 +49,7 @@ pub(crate) fn check_at(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize, s
     let Some(close) = view.closing(open) else { return };
     *skip_until = close + 1;
     let mut worst = None;
-    lint_attrs(view, open + 1, close, |expect, from, to| {
+    lint_attrs(view, open + 1, close, false, |expect, from, to| {
         if !expect {
             worst = Some(USE_EXPECT);
         } else if worst.is_none() && !has_non_empty_reason(view, from, to) {

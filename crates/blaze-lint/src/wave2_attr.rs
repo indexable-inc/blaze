@@ -179,8 +179,8 @@ fn next_item_after_blank_line(v: Tokens<'_>, end: usize) -> bool {
     {
         return false;
     }
-    let gap = &v.text.as_bytes()[v.toks[end].end as usize..v.toks[end + 1].start as usize];
-    matches!(gap, b"\n\n" | b"\r\n\r\n")
+    let gap = v.text.get(v.toks[end].end as usize..v.toks[end + 1].start as usize);
+    matches!(gap, Some("\n\n" | "\r\n\r\n"))
 }
 
 fn proven_invalid_version(literal: &str) -> bool {

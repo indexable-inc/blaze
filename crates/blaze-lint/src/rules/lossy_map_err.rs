@@ -126,11 +126,11 @@ impl<'u> Bindings<'u> {
             End::Block(depth) => closing && self.depth == depth,
             End::Expression(depth) => (closing || separator) && self.depth == depth,
         }) {
-            let binding = self.stack.pop().expect("active binding");
+            let Some(binding) = self.stack.pop() else { break };
             if let Some(previous) = binding.previous {
-                *self.names.get_mut(binding.name).expect("shadowed binding") = previous;
+                let _ = self.names.insert(binding.name, previous);
             } else {
-                self.names.remove(binding.name).expect("active name");
+                let _ = self.names.remove(binding.name);
             }
         }
         if !self.active() {
@@ -140,7 +140,7 @@ impl<'u> Bindings<'u> {
         }
         if closing || tok.k == K::P(b';') {
             while self.locals.last().is_some_and(|&(depth, _)| depth == self.depth) {
-                let (depth, name) = self.locals.pop().expect("pending local");
+                let Some((depth, name)) = self.locals.pop() else { break };
                 if !closing {
                     self.bind(name, i + 1, End::Block(depth), None);
                 }
@@ -159,9 +159,9 @@ impl<'u> Bindings<'u> {
             if i < self.stack[index].body {
                 return;
             }
-            if v.is_ident(i - 1, "let") || (i >= 2 && v.is_ident(i - 2, "let") && v.is_ident(i - 1, "mut")) {
+            if (i > 0 && v.is_ident(i - 1, "let")) || (i >= 2 && v.is_ident(i - 2, "let") && v.is_ident(i - 1, "mut")) {
                 self.locals.push((self.depth, name));
-            } else if v.punct(i - 1, b'|') && (v.punct(i + 1, b'|') || v.punct(i + 1, b':'))
+            } else if i >= 2 && v.punct(i - 1, b'|') && (v.punct(i + 1, b'|') || v.punct(i + 1, b':'))
                 && (matches!(v.kind(i - 2), Some(K::P(b'(' | b',' | b'=' | b'{' | b'|'))) || v.is_ident(i - 2, "move"))
             {
                 self.bind(name, i + 2, End::Expression(self.depth), None);
@@ -184,10 +184,12 @@ impl<'u> Bindings<'u> {
                 continue;
             }
             let Some(end) = tail.find(['{', ':', '}']) else { break };
-            if tail.as_bytes()[end] != b'{' {
-                self.read(&tail[..end], i);
+            // `find` returned the byte offset of an ASCII delimiter.
+            let (name, suffix) = tail.split_at(end);
+            if !suffix.starts_with('{') {
+                self.read(name, i);
             }
-            rest = &tail[end..];
+            rest = suffix;
         }
     }
 

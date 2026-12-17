@@ -11,7 +11,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::UncheckedAlignRound,
     name: "unchecked-align-round",
     lint: "unchecked_align_round",
-    version: 1,
+    version: 2,
     exempt: TestBits::NONE,
     kinds: &[Kind {
         name: "unchecked-align-round",
@@ -66,7 +66,7 @@ fn primitive_integer(name: &str) -> bool {
 
 fn parse_uint_lit_u128(raw: &str) -> Option<u128> {
     let digits = match raw.find(['u', 'i']) {
-        Some(i) if primitive_integer(&raw[i..]) => &raw[..i],
+        Some(i) if primitive_integer(raw.get(i..)?) => raw.get(..i)?,
         Some(_) => return None,
         None => raw,
     };
@@ -123,27 +123,34 @@ fn matching_base(view: &View<'_, '_>, sum: Range<usize>, mask: Range<usize>) -> 
     let partial = before_minus_one(view, sum.clone());
     let subtracted = partial.is_some();
     let (base, delta) = split(view, partial.unwrap_or(sum), b'+')?;
+    // Either operand can supply the alignment, including in `a + x - 1`.
+    if matches_delta(view, delta.clone(), mask.clone(), subtracted) {
+        return Some(base);
+    }
+    matches_delta(view, base, mask, subtracted).then_some(delta)
+}
+
+fn matches_delta(view: &View<'_, '_>, delta: Range<usize>, mask: Range<usize>, subtracted: bool) -> bool {
     let added = if subtracted { Some(delta.clone()) } else { before_minus_one(view, delta.clone()) };
     let align = before_minus_one(view, mask.clone());
-    if let (Some(a), Some(b)) = (&added, &align) {
-        if same(view, path_operand(view, a.clone()), path_operand(view, b.clone())) {
-            return Some(base);
-        }
-    }
     let bits = |value: &Range<usize>, minus_one: Option<Range<usize>>| match minus_one {
         Some(n) => literal(view, &n)?.checked_sub(1),
         None => literal(view, value),
     };
-    if let Some(n) = bits(&mask, align) {
-        return (n != 0 && n & n.wrapping_add(1) == 0 && bits(&delta, added) == Some(n)).then_some(base);
+    if let Some(n) = bits(&mask, align.clone()) {
+        // `x + (1 - 1)` is a no-op, but `x + 1 - 1` can overflow.
+        return (n != 0 || subtracted) && n & n.wrapping_add(1) == 0 && bits(&delta, added) == Some(n);
+    }
+    if let (Some(a), Some(b)) = (&added, &align) {
+        return same(view, path_operand(view, a.clone()), path_operand(view, b.clone()));
     }
     if added.is_some() {
-        return None;
+        return false;
     }
     let mask = path_operand(view, mask);
-    let name = view.path_ident(mask.end.checked_sub(1)?)?;
+    let Some(name) = mask.end.checked_sub(1).and_then(|i| view.path_ident(i)) else { return false };
     let named = matches!(name, "mask" | "MASK") || name.ends_with("_mask") || name.ends_with("_MASK");
-    (named && same(view, path_operand(view, delta), mask)).then_some(base)
+    named && same(view, path_operand(view, delta), mask)
 }
 
 fn constant(view: &View<'_, '_>, expr: Range<usize>) -> bool {
@@ -250,7 +257,12 @@ mod tests {
     fn matches_both_associations_and_casts() {
         for expr in [
             "(x + (a - 1)) & !(a - 1)",
+            "((a - 1) + x) & !(a - 1)",
+            "(7 + x) & !7",
+            "(mask + *ptr) & !mask",
             "(x + a - 1) & !(a - 1)",
+            "(a + x - 1) & !(a - 1)",
+            "(x + 1 - 1) & !(1 - 1)",
             "((x + a) - 1) & !(a - 1)",
             "(x + ((self.align as usize) - 1)) & !(self.align - 1)",
             "((x as usize) + mask) & !mask",
@@ -296,6 +308,8 @@ mod tests {
             "(x + 7) & !7 << shift",
             "(x + a - 1) & !a - 1",
             "(x + 6) & !6",
+            "(x + (1 - 1)) & !(1 - 1)",
+            "(x + (7 - 1)) & !(7 - 1)",
             "(x + 7) & !15",
             "(x + (a - 1)) & !(b - 1)",
             "(x + amount) & !amount",

@@ -768,4 +768,6 @@ pub(super) const BLAZE: &[Lint] = &[
         .externally_loaded(),
     l("blaze::transmute_lifetime_extend", Deny, "detects using transmute to extend a lifetime to 'static")
         .externally_loaded(),
+    l("blaze::unchecked_nan_partial_cmp_sort", Deny, "detects unwrapping partial comparisons in sort comparators that may encounter NaN")
+        .externally_loaded(),
 ];

@@ -17,6 +17,7 @@
 
 use blaze_lex::{Cpu, FrontmatterAllowed, TokenKind, tokenize};
 use blaze_own::{Alloc, cap::Vec};
+use bstd::int::Int as _;
 use crate::{LintOutput, Span};
 
 /// One extracted function item with its alpha-normalized BLAKE3 fingerprint and 5-gram shingles.
@@ -132,8 +133,16 @@ impl Tok {
     }
 }
 
+// Keep source offsets valid in the original file even if the span limit
+// falls inside a code point. Each token consumes at least one byte.
+fn source_prefix(text: &str, limit: u32) -> &str {
+    &text[..text.floor_char_boundary(limit.widen_to::<usize>())]
+}
+
 fn lex(text: &str) -> Vec<Tok> using alloc: Alloc<'_> {
-    let mut toks = Vec::with_capacity(text.len() / 5 + 8);
+    let text = source_prefix(text, u32::MAX);
+    // A large comment may produce no tokens at all.
+    let mut toks = Vec::with_capacity((text.len() / 5 + 8).min(64 * 1024));
     let mut pos = 0;
     for t in tokenize(text, FrontmatterAllowed::No, Cpu::BASELINE) {
         let start = pos;
@@ -267,6 +276,8 @@ fn mix64(mut x: u64) -> u64 {
 
 /// Extracts alpha-normalized function fingerprints from `text` (`file_id`) for functions with at
 /// least `min_tokens` non-trivia body tokens.
+/// For input larger than `u32::MAX` bytes, only complete functions in the
+/// longest UTF-8 prefix fitting that byte limit are fingerprinted.
 pub fn fingerprint_file<'a>(file_id: u32, text: &str, min_tokens: u32, alloc: Alloc<'a>) -> LintOutput<'a, Vec<FnFingerprint>> {
     with alloc = alloc {
         let mut out = LintOutput::keep(Vec::new(), alloc);
@@ -543,6 +554,8 @@ fn follows_if(prefix: &[Tok], text: &str) -> bool {
 
 /// Scans `text` in a single pass for maintainability smells: deep brace nesting, high-complexity
 /// god functions, and redundant boolean `if cond { true } else { false }` branches.
+/// For input larger than `u32::MAX` bytes, findings cover only the longest
+/// UTF-8 prefix fitting that byte limit.
 /// Free the returned vector with the same allocator.
 pub fn analyze_health(text: &str, limits: HealthLimits) -> Vec<HealthFinding> using alloc: Alloc<'_> {
     let mut out = Vec::new();
@@ -634,4 +647,28 @@ pub fn analyze_health(text: &str, limits: HealthLimits) -> Vec<HealthFinding> us
     toks.free();
     out.sort_unstable_by(|a, b| a.range.start.cmp(&b.range.start).then_with(|| a.kind.cmp(&b.kind)));
     out
+}
+
+#[cfg(test)]
+#[test]
+fn span_limit_keeps_complete_functions_and_health_findings() {
+    let first = "fn f() { if x { true } else { false } }";
+    let src = "fn f() { if x { true } else { false } }β fn g() {}";
+    let end = u32::try_from(first.len()).unwrap();
+    assert_eq!(source_prefix(src, end), first);
+    assert_eq!(source_prefix(src, end + 2), &src[..first.len() + 2]);
+    assert_eq!(source_prefix(src, u32::MAX), src);
+    let prefix = source_prefix(src, end + 1);
+    assert_eq!(prefix, first);
+    let alloc = blaze_own::testing::heap().alloc();
+    with alloc = alloc {
+        let fps = fingerprint_file(0, prefix, 1, alloc);
+        assert_eq!(fps.len(), 1);
+        assert_eq!(fps[0].range.of(src), first);
+        let health = analyze_health(prefix, HealthLimits::DEFAULT);
+        assert_eq!(health.len(), 1);
+        assert_eq!(health[0].kind, HealthKind::RedundantBoolIf);
+        assert_eq!(health[0].range.of(src), "{ true } else { false }");
+        health.free();
+    }
 }

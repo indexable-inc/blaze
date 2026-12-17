@@ -472,7 +472,11 @@ impl LintId {
     pub const MISSING_DOCS: LintId = LintId::named("missing_docs");
     pub const LONG_RUNNING_CONST_EVAL: LintId = LintId::named("long_running_const_eval");
 
-    /// The registered builtin, Blaze or Clippy lint named `name`, usable in constants.
+    /// Resolve a registry constant. Use [`crate::lint`] for names from source or command lines.
+    ///
+    /// # Panics
+    /// An unknown constant is a registry error. Declare these IDs in const contexts
+    /// so a typo fails during compilation.
     pub const fn named(name: &str) -> LintId {
         match index::scan(name, CLIPPY_END) {
             Some(at) => LintId(low_u16(at)),

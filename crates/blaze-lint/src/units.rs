@@ -79,9 +79,10 @@ pub fn real_place(holes: impl IntoIterator<Item = Span>, own: u32) -> Option<u32
     // Today's place minus the own place, for the marks passed so far.
     let mut shift = 0i64;
     for hole in holes {
-        let mark = i64::from(hole.start) - shift;
-        if own >= mark + i64::from(HOLE_MARK_LEN) {
-            shift += i64::from(hole.end) - i64::from(hole.start) - i64::from(HOLE_MARK_LEN);
+        let width = hole.end.checked_sub(hole.start)?;
+        let mark = i64::from(hole.start).checked_sub(shift)?;
+        if own >= mark.checked_add(i64::from(HOLE_MARK_LEN))? {
+            shift = shift.checked_add(i64::from(width) - i64::from(HOLE_MARK_LEN))?;
             continue;
         }
         if own > mark {
@@ -89,7 +90,7 @@ pub fn real_place(holes: impl IntoIterator<Item = Span>, own: u32) -> Option<u32
         }
         break;
     }
-    u32::try_from(own + shift).ok()
+    u32::try_from(own.checked_add(shift)?).ok()
 }
 
 /// [`real_place`] of both ends of `own`.
@@ -260,18 +261,25 @@ impl<'a> Units<'a> {
         }
     }
 
+    /// Missing units or stale column ranges have no readable holes.
     pub fn holes_of(&self, unit: usize) -> &[Span] {
-        &self.holes[self.list[unit].children.range()]
+        self.list.get(unit).map_or(&[], |plan| holes_in(*plan, &self.holes))
     }
 
+    /// Missing units or stale column ranges have no readable children.
     pub fn children_of(&self, unit: usize) -> &[u32] {
-        &self.children[self.list[unit].children.range()]
+        self.list.get(unit).and_then(|plan| self.children.get(plan.children.range())).unwrap_or(&[])
     }
 
     /// Unit `at` of `text` (the file the units were planned from), in `scope`.
-    pub fn unit<'t>(&'t self, at: usize, text: &'t str, scope: Scope) -> Unit<'t> {
-        let plan = self.list[at];
-        Unit { text: &text[plan.base as usize..plan.end as usize], holes: self.holes_of(at), scope }
+    pub fn unit<'t>(&'t self, at: usize, text: &'t str, scope: Scope) -> Result<Unit<'t>, LintError> {
+        let bad = LintError::BadZirUnit { unit: at };
+        let plan = self.list.get(at).ok_or(bad)?;
+        Ok(Unit {
+            text: text.get(plan.base as usize..plan.end as usize).ok_or(bad)?,
+            holes: self.holes.get(plan.children.range()).ok_or(bad)?,
+            scope,
+        })
     }
 
     /// Unit `at`'s own text ([`OwnUnit`]) of `text` (the file the units were planned from), in
@@ -289,7 +297,10 @@ impl<'a> Units<'a> {
     pub fn parent_of(items: &[Item], at: usize) -> Option<usize> {
         match at.checked_sub(1) {
             None => None,
-            Some(entry) => Some(items[entry].parent.map_or(0, |up| up.at() + 1)),
+            Some(entry) => match items.get(entry)?.parent {
+                None => Some(0),
+                Some(up) => up.at().checked_add(1),
+            },
         }
     }
 }
@@ -314,7 +325,7 @@ fn zir_unit_span(view: ZirView<'_>, unit: usize) -> Result<Span, LintError> {
 /// The children of the unit `plan` among a file's units' `holes` ([`Units::holes`]): what
 /// [`Units::holes_of`] answers, from the columns alone (borrowed slices a worker can share).
 pub fn holes_in<'h>(plan: UnitPlan, holes: &'h [Span]) -> &'h [Span] {
-    &holes[plan.children.from as usize..plan.children.to as usize]
+    holes.get(plan.children.range()).unwrap_or(&[])
 }
 
 /// The own text ([`OwnUnit`]) of the unit `plan` of `text` with children `holes`
@@ -428,11 +439,7 @@ impl<'a> Units<'a> {
         for at in 0..self.list.len() {
             let plan = self.list[at];
             let bad = LintError::BadZirUnit { unit: at };
-            let mut unit = Unit {
-                text: text.get(plan.base as usize..plan.end as usize).ok_or(bad)?,
-                holes: self.holes.get(plan.children.range()).ok_or(bad)?,
-                scope: scratch[at],
-            };
+            let mut unit = self.unit(at, text, scratch[at])?;
             let children = self.children.get(plan.children.range()).ok_or(bad)?;
             let done = if let Some(view) = view {
                 if zir_unit_span(view, at)? != Span::new(plan.base, plan.end) {
@@ -478,6 +485,12 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
         let units = Units::plan(&[], 1, alloc).expect("plan single byte");
         let file = Scope::file(TestBits::NONE, false, false);
+        assert!(matches!(units.unit(0, "π", file), Err(LintError::BadZirUnit { unit: 0 })));
+        assert!(matches!(units.unit(1, "x", file), Err(LintError::BadZirUnit { unit: 1 })));
+        assert!(units.holes_of(usize::MAX).is_empty());
+        assert!(units.children_of(usize::MAX).is_empty());
+        assert_eq!(Units::parent_of(&[], usize::MAX), None);
+        assert_eq!(real_place([Span::new(2, 1)], 5), None);
         let mut out = Findings::new_in(alloc);
         let mut scratch = Vec::new();
         for text in ["π", "ab", ""] {

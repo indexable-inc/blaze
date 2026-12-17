@@ -73,7 +73,7 @@ impl<'u> Bindings<'u> {
                 self.functions.pop();
             }
             while self.restore.last().is_some_and(|&(end, _, _)| end <= at) {
-                let (_, name, previous) = self.restore.pop().expect("expired binding");
+                let Some((_, name, previous)) = self.restore.pop() else { break };
                 if let Some(old) = previous {
                     self.active.insert(name, old);
                 } else {

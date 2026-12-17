@@ -709,7 +709,7 @@ fn receiver_key<'u>(view: &View<'u, '_>, end: usize, floor: usize) -> Option<&'u
     }
     let start_byte = view.tok(cur)?.start as usize;
     let end_byte = view.tok(end)?.end as usize;
-    Some(&view.text[start_byte..end_byte])
+    view.text.get(start_byte..end_byte)
 }
 
 #[inline]

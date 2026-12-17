@@ -31,8 +31,13 @@ pub(crate) fn index(view: &View<'_, '_>, masks: &mut Vec<u128>) using alloc: All
                 break;
             };
             i = close + 1;
+            // Like RootMarks, we have no active cfg set. Leave conditional
+            // payloads to policy lints instead of granting a suppression.
+            if view.tok(open + 1).is_some_and(|tok| tok.word() == W_CFG_ATTR) {
+                continue;
+            }
             let mut bits = 0;
-            lint_attrs(view, open + 1, close, |expect, from, to| {
+            lint_attrs(view, open + 1, close, false, |expect, from, to| {
                 let documented = expect && from == open + 3 && has_non_empty_reason(view, from, to);
                 let mut j = from;
                 while j < to {
@@ -90,7 +95,9 @@ pub(crate) fn index(view: &View<'_, '_>, masks: &mut Vec<u128>) using alloc: All
 
 /// Visit direct lint attributes and cfg_attr payloads in token order. Skip each
 /// predicate and unrelated meta item as a group. Nested cfg_attr needs no recursion.
-pub(crate) fn lint_attrs(view: &View<'_, '_>, mut at: usize, end: usize, mut visit: impl FnMut(bool, usize, usize)) {
+pub(crate) fn lint_attrs(
+    view: &View<'_, '_>, mut at: usize, end: usize, skip_test: bool, mut visit: impl FnMut(bool, usize, usize),
+) {
     while at < end {
         let Some(tok) = view.tok(at) else { break };
         let word = tok.word();
@@ -98,8 +105,12 @@ pub(crate) fn lint_attrs(view: &View<'_, '_>, mut at: usize, end: usize, mut vis
             let Some(close) = view.closing(at + 1).filter(|&close| close < end) else { break };
             if word == W_CFG_ATTR {
                 at += 2;
+                let predicate = at;
                 while at < close && !view.punct(at, b',') {
                     at = view.closing(at).unwrap_or(at) + 1;
+                }
+                if skip_test && at == predicate + 1 && view.is_ident(predicate, "test") {
+                    at = close;
                 }
             } else {
                 visit(word == W_EXPECT, at + 2, close);
@@ -259,7 +270,7 @@ pub(crate) fn is_method_at(view: &View<'_, '_>, i: usize) -> bool {
 /// Walks backward across `ident::` segments ending at `i`, returning the first token index of the path.
 pub(crate) fn path_start(view: &View<'_, '_>, mut i: usize) -> usize {
     // Bounded: `i` strictly decreases by 3 each step.
-    while i >= 3 && view.colons(i - 2) && view.ident(i - 3).is_some() {
+    while i >= 3 && view.colons(i - 2) && view.path_ident(i - 3).is_some() {
         i -= 3;
     }
     i
@@ -306,6 +317,21 @@ pub(crate) fn is_decl_name(view: &View<'_, '_>, i: usize) -> bool {
 mod tests {
     use crate::Rule;
     use crate::rules::tests::{FILE, found};
+
+    #[test]
+    fn conditional_attributes_do_not_grant_unconditional_suppressions() {
+        let rule = Rule::UncheckedNanPartialCmpSort;
+        for src in [
+            "#[cfg_attr(test, allow(blaze::unchecked_nan_partial_cmp_sort))]
+             fn f(xs: &mut [f64]) { xs.sort_by(|a,b| a.partial_cmp(b).unwrap()); }",
+            "#![cfg_attr(any(), expect(blaze::unchecked_nan_partial_cmp_sort))]
+             fn f(xs: &mut [f64]) { xs.sort_by(|a,b| a.partial_cmp(b).unwrap()); }",
+            "#[cfg_attr(feature = \"x\", cfg_attr(test, allow(blaze::unchecked_nan_partial_cmp_sort)))]
+             fn f(xs: &mut [f64]) { xs.sort_by(|a,b| a.partial_cmp(b).unwrap()); }",
+        ] {
+            assert_eq!(found(rule, src, FILE), [("unchecked-nan-partial-cmp-sort", "sort_by")], "{src}");
+        }
+    }
 
     #[test]
     fn suppressions_require_a_real_lint_attribute_and_end_at_the_target() {

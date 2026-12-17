@@ -166,8 +166,10 @@ fn attr_end(toks: &[Tok], matches: &[u32], i: usize, tok: Tok) -> Option<usize> 
 /// Checks if the token at `start` is immediately preceded by any attribute `#[...]` containing
 /// one of `skip_words` (e.g. `cfg`, `allow`, `expect`).
 fn has_leading_attr(text: &str, toks: &[Tok], match_pos: &[u32], start: usize, skip_words: &[&str]) -> bool {
-    // Callers supply fixed attribute lists of at most five keywords.
-    assert!(skip_words.len() <= 5);
+    // Bound the per-token lookup. Decline the fix if a caller exceeds it.
+    if skip_words.len() > 5 {
+        return true;
+    }
     let mut cur = start;
     // Walk backwards over contiguous outer attributes `#[...]`.
     // Bounded: `cur` strictly decreases on every iteration.

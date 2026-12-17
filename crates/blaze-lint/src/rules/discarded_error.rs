@@ -145,7 +145,7 @@ pub(crate) fn check_word(v: &View<'_, '_>, i: usize, word_id: u16, brace: Option
 
 /// The name of the call whose `)` is at `close`: the identifier before its `(`, a turbofish
 /// (`f::<T>(`) passed over.
-fn callee<'u>(v: &View<'u, '_>, close: usize) -> Option<&'u str> {
+pub(super) fn callee<'u>(v: &View<'u, '_>, close: usize) -> Option<&'u str> {
     let open = v.opening(close)?;
     let mut at = open.checked_sub(1)?;
     if v.punct(at, b'>') {

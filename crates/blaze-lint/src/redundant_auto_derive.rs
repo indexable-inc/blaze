@@ -165,7 +165,7 @@ pub(crate) fn check_at(
         }
         let attr_span = view.span(hash_idx, close);
         if kept.is_empty() {
-            let del_span = full_attr_delete_span(view.text, attr_span);
+            let Some(del_span) = full_attr_delete_span(view.text, attr_span) else { continue };
             cands.push(Cand {
                 template: Template::RedundantAutoDerive,
                 range: attr_span,
@@ -483,10 +483,11 @@ fn auto_trait_bit(name: &str) -> u8 {
 ///   (leading indentation + attribute + trailing horizontal whitespace + `\r?\n`).
 /// - Otherwise, if immediately followed by horizontal spaces/tabs (inline attribute before another
 ///   attribute or `pub struct`), deletes the attribute plus those trailing spaces/tabs.
-fn full_attr_delete_span(text: &str, attr_span: Span) -> Span {
+fn full_attr_delete_span(text: &str, attr_span: Span) -> Option<Span> {
     let bytes = text.as_bytes();
-    let start = usize::try_from(attr_span.start).unwrap_or(0);
-    let end = usize::try_from(attr_span.end).unwrap_or(bytes.len()).min(bytes.len());
+    let start = attr_span.start as usize;
+    let end = attr_span.end as usize;
+    text.get(start..end)?;
 
     // Scan backward to the beginning of the line to check if only horizontal whitespace precedes `#`.
     let mut line_start = start;
@@ -503,13 +504,13 @@ fn full_attr_delete_span(text: &str, attr_span: Span) -> Span {
 
     if only_ws_before {
         if after < bytes.len() && bytes[after] == b'\n' {
-            return Span::new(line_start as u32, (after + 1) as u32);
+            return Some(Span::new(line_start as u32, (after + 1) as u32));
         }
         if after + 1 < bytes.len() && bytes[after] == b'\r' && bytes[after + 1] == b'\n' {
-            return Span::new(line_start as u32, (after + 2) as u32);
+            return Some(Span::new(line_start as u32, (after + 2) as u32));
         }
     }
-    Span::new(attr_span.start, after as u32)
+    Some(Span::new(attr_span.start, after as u32))
 }
 
 #[cfg(test)]

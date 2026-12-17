@@ -77,6 +77,7 @@ mod branded_alloc_new;
 pub(crate) mod unchecked_slice_copy_cast;
 pub(crate) mod unchecked_symbol_underscore_strip;
 pub(crate) mod transmute_lifetime_extend;
+pub(crate) mod unchecked_nan_partial_cmp_sort;
 pub(crate) mod no_expect_many_args;
 pub(crate) mod non_linear_transfer;
 pub(crate) mod parallel_buckets;
@@ -168,6 +169,7 @@ pub(crate) const MODULES: &[&Module] = &[
     &unchecked_slice_copy_cast::RULE,
     &unchecked_symbol_underscore_strip::RULE,
     &transmute_lifetime_extend::RULE,
+    &unchecked_nan_partial_cmp_sort::RULE,
 ];
 
 /// Precomputed bitmask of every module rule in [`RuleSet::enabled`].
@@ -341,7 +343,7 @@ impl<'u, 't> View<'u, 't> {
     #[inline]
     pub(crate) fn str_at(&self, i: usize) -> &'u str {
         match self.toks.get(i) {
-            Some(t) => &self.text[t.start as usize..t.end as usize],
+            Some(t) => self.text.get(t.start as usize..t.end as usize).unwrap_or(""),
             None => "",
         }
     }
@@ -596,7 +598,7 @@ pub(crate) fn path_end(view: &View<'_, '_>, mut at: usize) -> Option<(usize, usi
     }
 }
 
-const STREAM_TEMPLATES: [Template; 32] = [
+const STREAM_TEMPLATES: [Template; 33] = [
     Template::QueryOption,
     Template::RawKeyBytes,
     Template::FreestandingBound,
@@ -629,13 +631,16 @@ const STREAM_TEMPLATES: [Template; 32] = [
     Template::UncheckedSliceCopyCast,
     Template::UncheckedSymbolUnderscoreStrip,
     Template::TransmuteLifetimeExtend,
+    Template::UncheckedNanPartialCmpSort,
 ];
 
 const STREAM_MASK: u128 = {
     let mut mask = 0;
     let mut i = 0;
     while i < STREAM_TEMPLATES.len() {
-        mask |= STREAM_TEMPLATES[i].rule().bit();
+        let bit = STREAM_TEMPLATES[i].rule().bit();
+        assert!(mask & bit == 0, "a streaming rule has exactly one bucket");
+        mask |= bit;
         i += 1;
     }
     mask
@@ -777,7 +782,7 @@ impl<'u> Stream<'u> {
             && view.scope.statics & crate::allowed::ALLOW_SYMBOL_STRIP == 0 && !tok.in_attr()
         {
             self.symbols.observe(view, i);
-            if tok.after_dot() && i >= self.attr_skip_until
+            if (tok.after_dot() || tok.after_colons()) && i >= self.attr_skip_until
                 && matches!(view.path_ident(i), Some("strip_prefix" | "trim_start_matches"))
             {
                 self.symbols.check_at(
@@ -791,6 +796,15 @@ impl<'u> Stream<'u> {
         {
             self.transmutes.check_at(
                 view, &mut self.findings.sink(Template::TransmuteLifetimeExtend, alloc), i,
+            );
+        }
+        if i >= self.macro_skip_until && i >= self.attr_skip_until && tok.after_dot() && !tok.in_attr()
+            && rules.runs(Rule::UncheckedNanPartialCmpSort)
+            && view.scope.statics & crate::allowed::ALLOW_PARTIAL_SORT == 0
+            && matches!(view.path_ident(i), Some("sort_by" | "sort_unstable_by"))
+        {
+            unchecked_nan_partial_cmp_sort::check_at(
+                view, &mut self.findings.sink(Template::UncheckedNanPartialCmpSort, alloc), i,
             );
         }
         if i >= self.macro_skip_until && rules.runs(Rule::NestedLinearScan) {

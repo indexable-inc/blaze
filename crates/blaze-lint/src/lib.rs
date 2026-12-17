@@ -122,20 +122,20 @@ impl Span {
         Span { start, end }
     }
 
-    /// The text of `self` in `text`, which it is a range of.
+    /// The selected text, empty for reversed, out-of-bounds or non-UTF-8 boundaries.
     #[inline]
     pub fn of<'t>(self, text: &'t str) -> &'t str {
-        &text[self.start as usize..self.end as usize]
+        text.get(self.start as usize..self.end as usize).unwrap_or("")
     }
 
     #[inline]
     pub const fn len(self) -> u32 {
-        self.end - self.start
+        self.end.saturating_sub(self.start)
     }
 
     #[inline]
     pub const fn is_empty(self) -> bool {
-        self.start == self.end
+        self.start >= self.end
     }
 }
 
@@ -149,12 +149,12 @@ pub struct Run {
 impl Run {
     #[inline]
     pub const fn len(self) -> usize {
-        (self.to - self.from) as usize
+        self.to.saturating_sub(self.from) as usize
     }
 
     #[inline]
     pub const fn is_empty(self) -> bool {
-        self.from == self.to
+        self.from >= self.to
     }
 
     #[inline]
@@ -614,6 +614,8 @@ pub enum Rule {
     UncheckedSymbolUnderscoreStrip = 125,
     /// A transmute gives borrowed storage a static lifetime.
     TransmuteLifetimeExtend = 126,
+    /// A sort comparator assumes partial comparisons always succeed.
+    UncheckedNanPartialCmpSort = 127,
 }
 
 impl Rule {
@@ -861,7 +863,7 @@ impl Rule {
             | Rule::SilentStoreErrorDrop | Rule::IncompleteKeyHashDestructure | Rule::LossyMapErr
             | Rule::FailOpenBudgetBreak | Rule::BoolStateAcrossTry | Rule::LossyIoInDigest | Rule::NestedLinearScan
             | Rule::UncheckedAlignRound | Rule::BrandedAllocNew | Rule::UncheckedSliceCopyCast
-            | Rule::UncheckedSymbolUnderscoreStrip | Rule::TransmuteLifetimeExtend => {
+            | Rule::UncheckedSymbolUnderscoreStrip | Rule::TransmuteLifetimeExtend | Rule::UncheckedNanPartialCmpSort => {
                 let Some(module) = rules::module(self) else { panic!("module rule missing from MODULES") };
                 (module.name, Some(module.lint), module.version, module.exempt)
             }
@@ -1240,6 +1242,7 @@ pub enum Template {
     UncheckedSliceCopyCast = 1124,
     UncheckedSymbolUnderscoreStrip = 1125,
     TransmuteLifetimeExtend = 1126,
+    UncheckedNanPartialCmpSort = 1127,
 }
 
 impl Template {
@@ -1377,7 +1380,7 @@ impl Template {
             | Template::FailOpenBudgetBreak | Template::BoolStateAcrossTry | Template::LossyIoInDigest
             | Template::NestedLinearScan
             | Template::UncheckedAlignRound | Template::BrandedAllocNew | Template::UncheckedSliceCopyCast
-            | Template::UncheckedSymbolUnderscoreStrip | Template::TransmuteLifetimeExtend => {
+            | Template::UncheckedSymbolUnderscoreStrip | Template::TransmuteLifetimeExtend | Template::UncheckedNanPartialCmpSort => {
                 let Some(module) = rules::by_template(self) else { panic!("template missing from MODULES") };
                 (module.rule, module.name)
             }
@@ -1503,16 +1506,17 @@ impl<'a> Findings<'a> {
         columns.text.clear();
     }
 
+    /// As with text runs, invalid column ranges select no entries.
     pub fn args_of(&self, finding: &Finding) -> &[Arg] {
-        &self.args[finding.args.range()]
+        self.args.get(finding.args.range()).unwrap_or(&[])
     }
 
     pub fn fixes_of(&self, finding: &Finding) -> &[Fix] {
-        &self.fixes[finding.fixes.range()]
+        self.fixes.get(finding.fixes.range()).unwrap_or(&[])
     }
 
     pub fn edits_of(&self, fix: &Fix) -> &[Edit] {
-        &self.edits[fix.edits.range()]
+        self.edits.get(fix.edits.range()).unwrap_or(&[])
     }
 
     /// The replacement text of `edit`.
@@ -1679,7 +1683,7 @@ pub struct Scope {
     /// The IO module names the file makes its own ([`OwnHeads`]): a bare head of one (`io::x`)
     /// is the crate's module there, which `sans-io-core` does not report.
     pub own_heads: OwnHeads,
-    /// Bits 0..11 select [`ALLOWED_STATICS`], bits 11..14 carry inherited symbol context and lint exemptions,
+    /// Bits 0..10 select [`ALLOWED_STATICS`], bits 10..14 carry inherited symbol context and lint exemptions,
     /// and bit 14 identifies the implementation of branded allocation.
     pub statics: u16,
     /// An ancestor item carries `#[blaze::lock_exception(..)]` (D179): the locks the item
@@ -2107,7 +2111,7 @@ impl RuleSet {
     /// the wrong width (rule 21).
     pub fn id(&self) -> [u8; 32] {
         // Shared token and suppression semantics affect partial rule sets too.
-        let mut hasher = blaze_blake3::Hasher::new_derive_key("blaze-lint rule set 6");
+        let mut hasher = blaze_blake3::Hasher::new_derive_key("blaze-lint rule set 7");
         hasher.update(&(Rule::COUNT as u32).to_le_bytes());
         for rule in Rule::ALL {
             if self.runs(rule) {
@@ -2203,7 +2207,7 @@ impl Step {
         Rule::ManualOptionResultCombinator,
     ];
     /// The rules of [`Step::Edition`].
-    pub const EDITION: [Rule; 56] = [
+    pub const EDITION: [Rule; 57] = [
         Rule::UnsafeComment,
         Rule::Untyped,
         Rule::Recursion,
@@ -2260,6 +2264,7 @@ impl Step {
         Rule::UncheckedSliceCopyCast,
         Rule::UncheckedSymbolUnderscoreStrip,
         Rule::TransmuteLifetimeExtend,
+        Rule::UncheckedNanPartialCmpSort,
     ];
 
     /// The step as configuration writes it (`rust`, `suggest`, `edition`, `strict`).
@@ -2332,7 +2337,8 @@ impl Step {
                 .with(Rule::BrandedAllocNew)
                 .with(Rule::UncheckedSliceCopyCast)
                 .with(Rule::UncheckedSymbolUnderscoreStrip)
-                .with(Rule::TransmuteLifetimeExtend),
+                .with(Rule::TransmuteLifetimeExtend)
+                .with(Rule::UncheckedNanPartialCmpSort),
         }
     }
 
@@ -2364,6 +2370,7 @@ impl Step {
             .with(Rule::UncheckedSliceCopyCast, edition_error)
             .with(Rule::UncheckedSymbolUnderscoreStrip, edition_error)
             .with(Rule::TransmuteLifetimeExtend, edition_error)
+            .with(Rule::UncheckedNanPartialCmpSort, edition_error)
             .with(Rule::CostContract, Level::Error)
             .with(Rule::CapabilityInSansIo, Level::Error)
             .with(Rule::LocalBorrowAcrossDo, Level::Error)
@@ -2650,7 +2657,7 @@ pub fn unused_imports_for_range<'a>(
     };
     linted.cost.add_all(&done.cost);
     let map_span = |s: Span| -> Option<Span> {
-        if s.start < base || s.end > end {
+        if s.start < base || s.end < s.start || s.end > end {
             return None;
         }
         Some(Span::new(s.start - base, s.end - base))

@@ -16,6 +16,8 @@ pub enum FixError {
     OutOfRange { range: Span },
     /// An edit's range splits a character at byte `at`.
     NotCharBoundary { at: u32 },
+    /// The combined output cannot fit in a single string allocation.
+    OutputTooLarge,
 }
 
 /// `text` with every edit of `edits` (an item-relative range and its replacement) made at once.
@@ -50,8 +52,15 @@ fn apply_edits(text: &str, edits: &[(Span, &str)]) -> Result<String, FixError> u
             return Err(FixError::Overlap { first, second });
         }
     }
-    let grows: usize = edits.iter().map(|(_, new)| new.len()).sum();
-    let mut out = String::with_capacity(text.len() + grows);
+    // The ranges are disjoint. Subtract all removed bytes first, since
+    // replacement strings can share storage and their lengths can overflow.
+    let retained = edits.iter().fold(text.len(), |len, (range, _)| len - range.len() as usize);
+    let size = edits.iter().try_fold(retained, |len, (_, new)| len.checked_add(new.len()));
+    let Some(size) = size.filter(|&len| len <= isize::MAX as usize) else {
+        order.free();
+        return Err(FixError::OutputTooLarge);
+    };
+    let mut out = String::with_capacity(size);
     let mut at = 0usize;
     for index in order.iter() {
         let (range, new) = edits[*index];

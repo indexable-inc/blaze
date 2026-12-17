@@ -96,11 +96,11 @@ impl<'u> Stream<'u> {
 
     pub(crate) fn token(&mut self, v: &View<'u, '_>, i: usize) using alloc: Alloc<'_> {
         while self.shadowed.last().is_some_and(|&(end, _, _)| end < i) {
-            let (_, key, previous) = self.shadowed.pop().expect("active type binding");
+            let Some((_, key, previous)) = self.shadowed.pop() else { break };
             if let Some(ty) = previous {
                 self.types.insert(key, ty);
             } else {
-                self.types.remove(&key).expect("active type");
+                let _ = self.types.remove(&key);
             }
         }
         while self.active.last().is_some_and(|&id| self.bodies[id].end < i) {
@@ -113,7 +113,7 @@ impl<'u> Stream<'u> {
             self.loops.pop();
         }
         while self.pending.last().is_some_and(|entry| entry.open <= i) {
-            let entry = self.pending.pop().expect("pending loop");
+            let Some(entry) = self.pending.pop() else { break };
             if entry.close > i {
                 self.loops.push(entry);
             }
@@ -447,8 +447,9 @@ fn ufcs_start(v: &View<'_, '_>, i: usize) -> Option<usize> {
 }
 
 fn justified(v: &View<'_, '_>, i: usize) -> bool {
-    let start = if i == 0 { 0 } else { v.toks[i - 1].end as usize };
-    let Some(gap) = v.text.get(start..v.toks[i].start as usize) else { return false };
+    let Some(tok) = v.tok(i) else { return false };
+    let start = i.checked_sub(1).and_then(|prev| v.tok(prev)).map_or(0, |prev| prev.end as usize);
+    let Some(gap) = v.text.get(start..tok.start as usize) else { return false };
     gap.lines().any(|line| line.trim_start().strip_prefix("//").is_some_and(|comment| {
         let text = comment.trim_start();
         text.starts_with("complexity-proof:") || text.starts_with("nested-linear-scan:")

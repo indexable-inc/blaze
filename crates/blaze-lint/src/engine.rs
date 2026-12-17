@@ -560,7 +560,11 @@ fn run<'a>(
     scratch.clear();
     // Sized by the unit's own bytes (about one token per five), not its children's; only grows
     // when a unit exceeds the high-water mark already held by `scratch`.
-    let need_toks = own_bytes(unit) / 5 + 8;
+    // Every real token consumes a byte or more, but an empty hole also gets
+    // a token. Keep even its index below the u32::MAX delimiter sentinel.
+    let bytes = own_bytes(unit);
+    count(bytes.checked_add(unit.holes.len()).ok_or(LintError::TooMany)?)?;
+    let need_toks = bytes / 5 + 8;
     if scratch.toks.capacity() < need_toks {
         scratch.toks.reserve(need_toks);
     }
@@ -1708,6 +1712,9 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                         }
                         if *mask & Rule::TransmuteLifetimeExtend.bit() != 0 {
                             inherited |= crate::allowed::ALLOW_TRANSMUTE;
+                        }
+                        if *mask & Rule::UncheckedNanPartialCmpSort.bit() != 0 {
+                            inherited |= crate::allowed::ALLOW_PARTIAL_SORT;
                         }
                     }
                     self.hole(t, inherited);
@@ -5816,7 +5823,8 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                             if let Some(previous) = binding.previous {
                                 state.names.insert(name, previous);
                             } else {
-                                state.names.remove(name).expect("active binding");
+                                // No shadowed binding to restore. Only absence matters.
+                                let _ = state.names.remove(name);
                             }
                             self.finish_mut_borrow(binding);
                         }
@@ -7176,7 +7184,7 @@ fn expects_implicit_allocator(rest: &str) -> Option<usize> {
     while let Some(n) = inside[from..].find(LINT) {
         let at = from + n;
         let end = at + LINT.len();
-        if starts_word(at) && bytes.get(end).is_none_or(|b| !is_word_byte(*b)) {
+        if starts_word(at) && bytes.get(end).map_or(true, |b| !is_word_byte(*b)) {
             return Some(1 + skip + 1 + close.min(r.len()) + usize::from(close < r.len()));
         }
         from = at + 1;
@@ -7329,6 +7337,29 @@ fn is_sandbox_exec_program(inner: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use crate::{Findings, Rule, RuleSet, Scope, TestBits, Unit, lint};
+
+    #[test]
+    fn invalid_public_ranges_select_nothing() {
+        use crate::{Finding, Fix, Run, Span, Template};
+
+        let reversed = Span::new(2, 1);
+        assert!(reversed.is_empty());
+        assert_eq!(reversed.len(), 0);
+        assert_eq!(reversed.of("abc"), "");
+        assert_eq!(Span::new(1, 2).of("é"), "");
+        assert_eq!(Span::new(0, 2).of("é"), "é");
+        assert_eq!(Span::new(0, u32::MAX).of("abc"), "");
+
+        let args = Run { from: 1, to: 0 };
+        let fixes = Run { from: 0, to: u32::MAX };
+        assert!(args.is_empty());
+        assert_eq!(args.len(), 0);
+        let finding = Finding { template: Template::StopExpect, range: reversed, args, fixes };
+        let out = Findings::new_in(blaze_own::testing::heap().alloc());
+        assert!(out.args_of(&finding).is_empty());
+        assert!(out.fixes_of(&finding).is_empty());
+        assert!(out.edits_of(&Fix { edits: fixes }).is_empty());
+    }
 
     #[test]
     fn generic_argument_comma_does_not_authorize_prefix_fix() {

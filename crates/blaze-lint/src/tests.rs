@@ -819,10 +819,13 @@ fn new_rules_are_off_until_named() {
     }
     assert!(Rule::HOUSE.iter().all(|rule| Step::Strict.rules().runs(*rule)));
     assert_eq!(Rule::from_name("no_async"), None);
-    assert_eq!(Rule::COUNT, 126);
-    assert_eq!(Step::EDITION.len(), 56);
+    assert_eq!(Rule::COUNT, 127);
+    assert_eq!(crate::rules::MODULES.len(), 64);
+    assert_eq!(RuleSet::only(&Rule::ALL).enabled_bits(), u128::MAX - 1);
+    assert_eq!(Step::EDITION.len(), 57);
     assert_eq!(Rule::UncheckedSymbolUnderscoreStrip.bit(), 1u128 << 125);
     assert_eq!(Rule::TransmuteLifetimeExtend.bit(), 1u128 << 126);
+    assert_eq!(Rule::UncheckedNanPartialCmpSort.bit(), 1u128 << 127);
     assert_eq!(Rule::ALL.len(), Rule::COUNT);
     assert!(Rule::ALL.iter().enumerate().all(|(at, rule)| rule.id() as usize == at + 1));
 }
@@ -917,6 +920,8 @@ fn edition_module_rules_follow_step_and_file_levels() {
             "unchecked-symbol-underscore-strip", "unchecked_symbol_underscore_strip"),
         (Rule::TransmuteLifetimeExtend, Template::TransmuteLifetimeExtend, 126,
             "transmute-lifetime-extend", "transmute_lifetime_extend"),
+        (Rule::UncheckedNanPartialCmpSort, Template::UncheckedNanPartialCmpSort, 127,
+            "unchecked-nan-partial-cmp-sort", "unchecked_nan_partial_cmp_sort"),
     ] {
         assert_eq!(rule.id(), id);
         assert_eq!(template as u16, crate::TEMPLATE_BASE + id);
@@ -927,7 +932,7 @@ fn edition_module_rules_follow_step_and_file_levels() {
         assert_eq!(Rule::from_name(name), Some(rule));
         assert_eq!(Rule::from_lint(lint_name), Some(rule));
         let safety = matches!(rule, Rule::UncheckedAlignRound | Rule::BrandedAllocNew | Rule::UncheckedSliceCopyCast);
-        let version_one = safety || matches!(rule, Rule::UncheckedSymbolUnderscoreStrip | Rule::TransmuteLifetimeExtend);
+        let version_one = rule == Rule::UncheckedNanPartialCmpSort;
         assert_eq!(rule.version(), if version_one { 1 } else { 2 });
         assert_eq!(rule.exempt(), if safety { TestBits::NONE } else { TestBits::ANY });
         assert!(!rule.typed());
@@ -1000,6 +1005,12 @@ fn edition_module_diagnostics_pin_ranges_kinds_and_advice() {
             "fn resolve_symbol(name: &str) { name.strip_prefix('_'); }",
             "fn resolve_symbol(name: &str) { if is_macho { name.strip_prefix('_'); } }",
             "unchecked-symbol-underscore-strip", "strip_prefix", "Mach-O",
+        ),
+        (
+            Template::UncheckedNanPartialCmpSort,
+            "fn sort(xs: &mut [f64]) { xs.sort_by(|a, b| a.partial_cmp(b).unwrap()); }",
+            "fn sort(xs: &mut [f64]) { xs.sort_by(f64::total_cmp); }",
+            "unchecked-nan-partial-cmp-sort", "sort_by", "total_cmp",
         ),
         (
             Template::TransmuteLifetimeExtend,
@@ -2233,6 +2244,7 @@ fn zir_tokens_match_text_lint_around_item_holes() {
         "    fn round(x: usize) -> usize { (x + 15) & !15 }\n",
         "    fn make() { BrandedAlloc::new(a, brand); }\n",
         "    fn lookup() { sym.trim_start_matches('_'); }\n",
+        "    fn sort(xs: &mut [f32]) { xs.sort_by(|a, b| a.partial_cmp(b).unwrap()); }\n",
         "    fn extend() { unsafe { mem::transmute::<_, &'static str>(s) } }\n",
         "    fn read<T: Copy>(b: &[u8]) -> &[T] { unsafe { slice::from_raw_parts(b.as_ptr().cast(), 1) } }\n",
         "    use blake3::Hasher;\n",
@@ -2248,7 +2260,7 @@ fn zir_tokens_match_text_lint_around_item_holes() {
         Rule::EagerOkOrConstruct, Rule::LargeResultErr,
         Rule::FailOpenBudgetBreak, Rule::BoolStateAcrossTry, Rule::LossyIoInDigest, Rule::NestedLinearScan,
         Rule::UncheckedAlignRound, Rule::BrandedAllocNew, Rule::UncheckedSliceCopyCast,
-        Rule::UncheckedSymbolUnderscoreStrip, Rule::TransmuteLifetimeExtend,
+        Rule::UncheckedSymbolUnderscoreStrip, Rule::TransmuteLifetimeExtend, Rule::UncheckedNanPartialCmpSort,
     ]);
     let mut scratch = Vec::new();
     let mut expected = Findings::new_in(alloc);
@@ -2266,7 +2278,7 @@ fn zir_tokens_match_text_lint_around_item_holes() {
         Template::EagerOkOrConstruct, Template::LargeResultErr,
         Template::FailOpenBudgetBreak, Template::BoolStateAcrossTry, Template::LossyIoInDigest, Template::NestedLinearScan,
         Template::UncheckedAlignRound, Template::BrandedAllocNew, Template::UncheckedSliceCopyCast,
-        Template::UncheckedSymbolUnderscoreStrip, Template::TransmuteLifetimeExtend,
+        Template::UncheckedSymbolUnderscoreStrip, Template::TransmuteLifetimeExtend, Template::UncheckedNanPartialCmpSort,
     ] {
         assert_eq!(expected.list.iter().filter(|finding| finding.template == template).count(), 1, "{template:?}");
     }
@@ -2795,8 +2807,9 @@ fn symbol_context_survives_item_holes_and_stops_at_branch_boundaries() {
 }
 
 #[test]
-fn symbol_and_lifetime_context_has_distinct_scope_key_bits() {
+fn inherited_rule_context_has_distinct_scope_key_bits() {
     for (flag, shift) in [
+        (crate::allowed::ALLOW_PARTIAL_SORT, 54),
         (crate::allowed::SYMBOL_CONTEXT, 55),
         (crate::allowed::ALLOW_SYMBOL_STRIP, 56),
         (crate::allowed::ALLOW_TRANSMUTE, 57),
@@ -2808,13 +2821,16 @@ fn symbol_and_lifetime_context_has_distinct_scope_key_bits() {
 }
 
 #[test]
-fn symbol_and_lifetime_exemptions_stop_at_item_boundaries() {
+fn inherited_rule_exemptions_stop_at_item_boundaries() {
     let alloc = blaze_own::testing::heap().alloc();
     for (template, text, method) in [
         (Template::UncheckedSymbolUnderscoreStrip,
             "mod a { #![allow(blaze::unchecked_symbol_underscore_strip)] fn f() { sym.strip_prefix('_'); } }
              #[cfg(target_os = \"macos\")] mod b { fn f() { sym.strip_prefix('_'); } }
              fn g() { sym.strip_prefix('_'); }", "strip_prefix"),
+        (Template::UncheckedNanPartialCmpSort,
+            "mod a { #![allow(blaze::unchecked_nan_partial_cmp_sort)] fn f() { xs.sort_by(|a,b| a.partial_cmp(b).unwrap()); } }
+             fn g() { xs.sort_by(|a,b| a.partial_cmp(b).unwrap()); }", "sort_by"),
         (Template::TransmuteLifetimeExtend,
             "mod a { #![expect(blaze::transmute_lifetime_extend)] fn f() { transmute::<_, &'static T>(x); } }
              fn g() { transmute::<_, &'static T>(x); }", "transmute"),
