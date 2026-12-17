@@ -1410,19 +1410,23 @@ version = "2.0.0"
 [[package]]
 name = "only"
 version = "1.0.0"
-[[package]]
-name = "duplicate"
-version = "1.0.0"
-[[package]]
-name = "duplicate"
-version = "1.0.0"
 "#, alloc).unwrap();
     assert_eq!(find_path_lock_id(&lock, "demo", Some("2.0.0"), alloc).unwrap(), LockId(2));
     assert_eq!(find_path_lock_id(&lock, "only", None, alloc).unwrap(), LockId(3));
     assert!(find_path_lock_id(&lock, "demo", None, alloc).is_err());
-    assert!(find_path_lock_id(&lock, "duplicate", Some("1.0.0"), alloc).is_err());
     assert!(find_path_lock_id(&lock, "only", Some("2.0.0"), alloc).is_err());
     assert!(find_path_lock_id(&lock, "missing", None, alloc).is_err());
+
+    // Identical path identities are rejected before the selector sees a lock.
+    assert!(Lock::read(br#"
+version = 4
+[[package]]
+name = "duplicate"
+version = "1.0.0"
+[[package]]
+name = "duplicate"
+version = "1.0.0"
+"#, alloc).is_err());
 }
 
 #[cfg(test)]

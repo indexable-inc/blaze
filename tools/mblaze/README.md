@@ -254,7 +254,7 @@ compiler at `OUT` and leaves `<OUT>_<crate>.c` and `<OUT>_<crate>.o` for inspect
 ## Implemented Subset (Stage 0 + M2 + Rung 1..3 + Waves D–K)
 
 - **Wired Engines & Runtime Shims (Waves F–K):**
-  - **40 Real Crates (`39/39` full `.o` + `blaze_sys` PAL; `29/72` = 40.3% of slimmed `blaze-bootstrap`) + 37 Live ASan+UBSan Execution (Waves H–K):** **39/39** complete unmodified real Blaze crates compile to strict ISO C99 `.o` (**37 executing live under ASan+UBSan, 82/82 DDC SHA-256 verified**), including `blaze-own` (55 files / 56.6K LOC / 205 `using` clauses), `blaze-text` (55.7K C99 lines + compile-time 128-bit Ryu `POW5`/`POW5_INV` tables), `blaze-tar` (66.6K C99 lines), `blaze-cond` (77.0K C99 lines BDD/cfg solver), `blaze-data` (39.3K C99 lines), `blaze-zstd`, `blaze-deflate`, `blaze-regex`, `blaze-roots`, `blaze-meter`, `blaze-reclaim`, `blaze-trace`, `blaze-machine`, `blaze-units`, `blaze-semver`, and `blaze-queue` — with zero duplicate `--extern` or `mb_lib_keep_*` linker symbols and full Linux 8 MB ASan stack + strict C99 `posix_madvise` cleanliness! Wave K added `#[rustc_comptime]` body stubbing, `const_eval` `&mut self` writeback + 128-bit static table emission, `dyn Trait` vtable/coercion/DST fixes, trait-vs-trait and trait-vs-inherent `__t__<Trait>` method disambiguation, `ManuallyDrop<T>` auto-deref, `#[derive(Default)]` `T::default()`, `RangeBounds`, `MbUtf8Chunks`/`MbUtf8Chunk`, `Iter::try_fold`/`skip_while`/`flatten`, `FilterIter::all`/`any`, `iter::from_fn` `.any()`/`.all()`, `slice::binary_search`/`sort_unstable_by_key`, `Reverse<T>`, and iterative `else if` flattening in `resolve.c`/`emit_c99.c`.
+  - **40 Real Crates (`39/39` full `.o` + `blaze_sys` PAL) + 37 Live ASan+UBSan Execution (Waves H–K):** **39/39** complete unmodified real Blaze crates compile to strict ISO C99 `.o` (**37 executing live under ASan+UBSan, 82/82 DDC SHA-256 verified**), including `blaze-own` (55 files / 56.6K LOC / 205 `using` clauses), `blaze-text` (55.7K C99 lines + compile-time 128-bit Ryu `POW5`/`POW5_INV` tables), `blaze-tar` (66.6K C99 lines), `blaze-cond` (77.0K C99 lines BDD/cfg solver), `blaze-data` (39.3K C99 lines), `blaze-zstd`, `blaze-deflate`, `blaze-regex`, `blaze-roots`, `blaze-meter`, `blaze-reclaim`, `blaze-trace`, `blaze-machine`, `blaze-units`, `blaze-semver`, and `blaze-queue` — with zero duplicate `--extern` or `mb_lib_keep_*` linker symbols and full Linux 8 MB ASan stack + strict C99 `posix_madvise` cleanliness! Wave K added `#[rustc_comptime]` body stubbing, `const_eval` `&mut self` writeback + 128-bit static table emission, `dyn Trait` vtable/coercion/DST fixes, trait-vs-trait and trait-vs-inherent `__t__<Trait>` method disambiguation, `ManuallyDrop<T>` auto-deref, `#[derive(Default)]` `T::default()`, `RangeBounds`, `MbUtf8Chunks`/`MbUtf8Chunk`, `Iter::try_fold`/`skip_while`/`flatten`, `FilterIter::all`/`any`, `iter::from_fn` `.any()`/`.all()`, `slice::binary_search`/`sort_unstable_by_key`, `Reverse<T>`, and iterative `else if` flattening in `resolve.c`/`emit_c99.c`.
   - `src/core_prelude.{h,c}` wired into `resolve.c` (58 built-in `core::`/`alloc::` types including
     `Location`, `Allocator`, `NonZero*`, `Ordering`, `Pin`, `Layout`, `ManuallyDrop`, `Simd`; 69
     built-in traits; 393 methods).
@@ -529,7 +529,10 @@ They identify the evaluating body (when known) and the requested item by
 hex key, with names and source anchors when available. `unindexed` means
 the bootstrap item index has no entry for that key.
 
-Stage-0 lists the 49 bootstrap crates in `$OUT.stage1/graph.mk.raw`. Make
+Stage-0 lists the bootstrap libraries in `$OUT.stage1/graph.mk.raw`.
+The Makefile checks the row count from `--workspace crates/blaze-bootstrap --print-graph`.
+Count each reachable manifest once, including the root library. The separate
+`main.rs` entry point and two host shims add no graph rows. Make
 refreshes the graph when Stage-0, a tracked manifest or the lockfile changes.
 It uses `fd` to track files and directories in those crates’ `src/` trees.
 Editing only the CLI or ECS reuses Stage-1. The two host shim objects

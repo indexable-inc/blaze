@@ -7,7 +7,7 @@
  * Standalone, zero-allocation, read-only lookup tables covering the canonical
  * Rust core:: and alloc:: types (Rank #6), traits + associated types (Rank #7),
  * and inherent/trait built-in methods + C99 lowering specs (Rank #5) needed
- * across the 83-crate blaze-bootstrap sweep.
+ * across the blaze-bootstrap dependency graph.
  *
  * Design guarantees:
  *   - Strict ISO C99 (-std=c99 -Wall -Wextra -Werror -Wpedantic -Wconversion
