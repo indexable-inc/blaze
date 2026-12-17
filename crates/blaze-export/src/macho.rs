@@ -593,12 +593,15 @@ fn chained_fixups_par<'n, F: Sync, R: ExportRunner>(
     blob.try_resize(cursor, 0)
         .map_err(|cause| ChainError::Allocation { what: "chained page starts", cause })?;
     if !seg_plans.is_empty() {
-        let mut seg_done = LinearGuard::new(CapVec::<Option<bool>>::from_elem(None, seg_plans.len()), move |v| v.drop_with(alloc));
+        let results = CapVec::<Option<Option<()>>>::try_from_elem(None, seg_plans.len()).map_err(|_| ChainTooLarge {
+            what: "allocating chained page results", len: usize_to_u64(seg_plans.len()), ..alignment
+        })?;
+        let mut seg_done = LinearGuard::new(results, move |v| v.drop_with(alloc));
         let seg_plans_slice = seg_plans.as_slice();
         let seg_splits_slice = seg_splits.as_slice();
         let slots_slice = slots.as_slice();
         if let Some(region) = blob.get_mut(segs_region_start..cursor) {
-            runner.try_map_splits_mut(region, seg_splits_slice, seg_done.as_mut_slice(), |part_idx, slice| {
+            runner.try_map_splits_mut(region, seg_splits_slice, seg_done.as_mut_slice(), |part_idx, slice| -> Option<()> {
                 let plan = seg_plans_slice.get(part_idx)?;
                 let dst = slice.get_mut(plan.pad_lead..)?;
                 let pages = u16::try_from(plan.pages).ok()?;
@@ -898,7 +901,7 @@ fn chained_par<'n, R: ExportRunner>(
     let row_of_slice = row_of.as_slice();
     let direct_of_slice = direct_of.as_slice();
     let mut prog_chains = LinearGuard::new(
-        CapVec::try_from_elem(Err(ExportError::IncompleteWorker { what: "Mach-O program fixups" }), prog_fixups.len())
+        CapVec::<Result<(u64, Chain), ExportError>>::try_from_elem(Err(ExportError::IncompleteWorker { what: "Mach-O program fixups" }), prog_fixups.len())
             .map_err(|cause| ExportError::Allocation { what: "Mach-O program fixups", cause })?,
         move |v| v.drop_with(alloc),
     );
@@ -1604,7 +1607,7 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
     // `sort_unstable + dedup_by_key` byte-for-byte — Rule 25) and resolve in placement order.
     let mut local_syms = LinearGuard::new(CapVec::new(), move |v| v.drop_with(alloc));
     if !symbol_names.is_empty() {
-        let sanitized = CapVec::try_from_elem(None, symbol_names.len())
+        let sanitized = CapVec::<Option<(usize, bool)>>::try_from_elem(None, symbol_names.len())
             .map_err(|cause| ExportError::Allocation { what: "Mach-O symbol names", cause })?;
         let mut sanitized = LinearGuard::new(sanitized, move |v| v.drop_with(alloc));
         runner.try_for_each_chunk_mut(sanitized.as_mut_slice(), 512, |start, chunk| {
@@ -1713,7 +1716,7 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
             for row in (0..total_syms).step_by(512) {
                 splits.push(row * 16);
             }
-            let mut done = LinearGuard::new(CapVec::try_from_elem(None, splits.len()).map_err(|cause| ExportError::Allocation { what: "Mach-O worker results", cause })?, move |v| v.drop_with(alloc));
+            let mut done = LinearGuard::new(CapVec::<Option<bool>>::try_from_elem(None, splits.len()).map_err(|cause| ExportError::Allocation { what: "Mach-O worker results", cause })?, move |v| v.drop_with(alloc));
             splits.push(nlist_bytes);
             runner.try_map_splits_mut(nlist_region, splits.as_slice(), done.as_mut_slice(), |part, chunk| -> bool {
                 for (i, slot) in chunk.chunks_exact_mut(16).enumerate() {
@@ -1804,10 +1807,10 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
             splits.push(off);
         }
         splits.push(local_strtab_end.saturating_sub(2));
-        let mut done = LinearGuard::new(CapVec::try_from_elem(None, num_chunks).map_err(|cause| ExportError::Allocation { what: "Mach-O worker results", cause })?, move |v| v.drop_with(alloc));
+        let mut done = LinearGuard::new(CapVec::<Option<Option<()>>>::try_from_elem(None, num_chunks).map_err(|cause| ExportError::Allocation { what: "Mach-O worker results", cause })?, move |v| v.drop_with(alloc));
         let local_syms_slice = local_syms.as_slice();
         if let Some(region) = link.get_mut(strtab_start + 2..strtab_start + local_strtab_end) {
-            runner.try_map_splits_mut(region, splits.as_slice(), done.as_mut_slice(), |part_idx, slice| {
+            runner.try_map_splits_mut(region, splits.as_slice(), done.as_mut_slice(), |part_idx, slice| -> Option<()> {
                 let lo = part_idx.checked_mul(STRTAB_CHUNK_SYMS)?;
                 let hi = lo.saturating_add(STRTAB_CHUNK_SYMS).min(n_local);
                 let mut pos = 0usize;

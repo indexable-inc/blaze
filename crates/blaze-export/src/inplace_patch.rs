@@ -960,7 +960,7 @@ fn plan<'a, R: ExportRunner>(
             })?;
         let digest = hash_fn_code(code);
         fill_traps(out.get_mut(len..).ok_or(Refusal::ImageMismatch)?, x86);
-        Ok::<_, Failure>(digest)
+        Ok::<[u8; 32], Failure>(digest)
     }).map_err(|error| ExportError::Runner { what: "relocate patch functions", error })?;
     link_times.reloc_ns = runner.now_ns().saturating_sub(reloc_started);
     for ((&(idx, at, cap), edit), result) in placements.iter().zip(edits.iter()).zip(results.iter()) {

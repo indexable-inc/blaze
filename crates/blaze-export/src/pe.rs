@@ -422,6 +422,11 @@ impl Arm64Saves {
         self.mask().count_ones()
     }
 
+    fn code_bytes(self, chained: bool) -> u32 {
+        let pairs = self.count();
+        u32::from(chained) + 3 + u32::from(pairs != 0) + 2 * pairs
+    }
+
     fn pop_fp_lr(self) -> u32 {
         match self {
             Self::Pairs(_) => blaze_code::a64::LDP_FP_LR,
@@ -497,15 +502,17 @@ impl Arm64Unwind {
         arch: PeArch,
         mut range: PeUnwindEntry,
         entries: &mut Vec<PlannedUnwind>,
-    ) using alloc: Alloc<'_> {
+    ) -> Result<(), PeEmitError> using alloc: Alloc<'_> {
         let end = range.end_offset;
         while arch == PeArch::Aarch64 && end - range.begin_offset > Self::MAX_BYTES {
             range.end_offset = range.begin_offset + Self::MAX_BYTES;
-            entries.push(PlannedUnwind { range, arm64: Self::EndOnly });
+            entries.try_push(PlannedUnwind { range, arm64: Self::EndOnly })
+                .map_err(|error| PeEmitError::Alloc(error.why))?;
             range.begin_offset = range.end_offset;
         }
         range.end_offset = end;
-        entries.push(PlannedUnwind { range, arm64: Self::EndOnly });
+        entries.try_push(PlannedUnwind { range, arm64: Self::EndOnly })
+            .map_err(|error| PeEmitError::Alloc(error.why))
     }
 
     fn frame(member: &Member<'_>, may_protect: bool) -> Result<Option<Arm64Saves>, PeEmitError> {
@@ -619,7 +626,7 @@ impl Arm64Unwind {
                     let skip = if restore { 0 } else if pair_bytes == 0 { 1 } else { 2 };
                     let index = u32::from(chained) + skip;
                     let offset = u32::try_from((end - start) / 4).map_err(|_| PeEmitError::ImageTooLarge)?;
-                    scopes.push(offset | (index << 22));
+                    scopes.try_push(offset | (index << 22)).map_err(|error| PeEmitError::Alloc(error.why))?;
                     count += 1;
                 }
                 end = next;
@@ -630,9 +637,9 @@ impl Arm64Unwind {
             if let Some(h) = &mut handler {
                 h.write_fragment(range.begin_offset - begin, range.end_offset - begin, scopes)?;
             }
-            entries.push(PlannedUnwind {
+            entries.try_push(PlannedUnwind {
                 range, arm64: Self::Frame { first, count, chained, saves, protected: handler.is_some() },
-            });
+            }).map_err(|error| PeEmitError::Alloc(error.why))?;
             start = end;
         }
         Ok(())
@@ -652,7 +659,7 @@ impl Arm64Unwind {
         let start = u32_to_usize(first);
         let exits = &scopes[start..start + usize::from(count)];
         let pairs = saves.count();
-        let code_bytes = u32::from(chained) + 3 + u32::from(pairs != 0) + 2 * pairs;
+        let code_bytes = saves.code_bytes(chained);
         let code_words = (code_bytes + 3) / 4;
         // E=1 omits the scope word only when a single epilogue ends the range.
         let mut packed = false;
@@ -803,7 +810,7 @@ fn arm64_jit_table(
     {
         return Err(PeEmitError::UnwindOverlap);
     }
-    out.extend_from_slice(&xdata);
+    out.try_extend_from_slice(&xdata).map_err(PeEmitError::Alloc)?;
     Ok(count)
 }
 
@@ -821,6 +828,7 @@ impl Arm64Handler<'_> {
     fn write_fragment(&mut self, start: u32, end: u32, out: &mut Vec<u32>) -> Result<(), PeEmitError>
     using alloc: Alloc<'_> {
         let rva = |offset| self.function.checked_add(offset).ok_or(PeEmitError::UnwindOutOfBounds);
+        out.try_reserve(2).map_err(PeEmitError::Alloc)?;
         out.push(self.personality);
         let count = out.len();
         out.push(0);
@@ -831,6 +839,7 @@ impl Arm64Handler<'_> {
             if row.start >= end { break; }
             let first = row.start.max(start);
             let past = row.start + row.len; // validated by RecordView::unwind
+            out.try_reserve(4).map_err(PeEmitError::Alloc)?;
             out.push(rva(first)?);
             out.push(past.min(end) - first);
             out.push(if row.landing == 0 { 0 } else { rva(row.landing)? });
@@ -1044,6 +1053,8 @@ fn write_data_directories(
     import: (u32, u32),
     exception: (u32, u32),
     reloc: (u32, u32),
+    debug: (u32, u32),
+    tls: (u32, u32),
     iat: (u32, u32),
 ) using alloc: Alloc<'_> {
     for index in 0..NUM_DATA_DIRECTORIES {
@@ -1052,6 +1063,8 @@ fn write_data_directories(
             DIR_IMPORT => import,
             DIR_EXCEPTION => exception,
             DIR_BASERELOC => reloc,
+            DIR_DEBUG => debug,
+            DIR_TLS => tls,
             DIR_IAT => iat,
             _ => (0, 0),
         };
@@ -1208,11 +1221,11 @@ fn plan_and_emit_pe32plus<'a, R: ExportRunner, S: EmitSink>(
         if spec.arch == PeArch::Aarch64 && (((u.begin_offset & 3) != 0) || ((u.end_offset & 3) != 0)) {
             return Err(PeEmitError::UnwindMisaligned);
         }
-        Arm64Unwind::plan_leaf(spec.arch, u, &mut sorted_unwind);
+        Arm64Unwind::plan_leaf(spec.arch, u, &mut sorted_unwind)?;
     }
-    sorted_unwind.sort_unstable_by_key(|entry| entry.begin_offset);
+    sorted_unwind.sort_unstable_by_key(|row| row.range.begin_offset);
     for (prev, next) in sorted_unwind.iter().zip(sorted_unwind.iter().skip(1)) {
-        if next.begin_offset < prev.end_offset {
+        if next.range.begin_offset < prev.range.end_offset {
             return Err(PeEmitError::UnwindOverlap);
         }
     }
@@ -1631,6 +1644,8 @@ fn plan_and_emit_pe32plus<'a, R: ExportRunner, S: EmitSink>(
         (idt_rva, idt_size),
         (pdata_rva, pdata_size),
         (reloc_rva, reloc_size),
+        (0, 0),
+        (0, 0),
         (iat_rva, iat_size),
     );
     // Sanity invariant: opt header is exactly 240 bytes and checksum is at opt_start + 64.
@@ -2051,8 +2066,22 @@ fn build_unwind_tables(
         .map_err(|cause| PeEmitError::Integer { what: ".xdata size", cause })?;
     xdata_rva.checked_add(xdata_size).ok_or(PeEmitError::ImageTooLarge)?;
     pdata_out.try_reserve_exact(pdata_len).map_err(PeEmitError::Alloc)?;
-    xdata_out.try_reserve_exact(xdata_len).map_err(PeEmitError::Alloc)?;
-    for &u in sorted_unwind {
+    // ARM64's eight bytes cover one header and one code word. Reserve all
+    // scope and handler words, even if a final epilogue packs into the header.
+    let mut capacity = xdata_len;
+    if arch == PeArch::Aarch64 {
+        let mut extra_words = scopes.len();
+        for row in sorted_unwind {
+            if let Arm64Unwind::Frame { count, chained, saves, .. } = row.arm64 {
+                let extra = (saves.code_bytes(chained) - 1) / 4 + u32::from(count > 31);
+                extra_words = extra_words.checked_add(u32_to_usize(extra)).ok_or(PeEmitError::ImageTooLarge)?;
+            }
+        }
+        capacity = extra_words.checked_mul(4).and_then(|n| n.checked_add(capacity))
+            .ok_or(PeEmitError::ImageTooLarge)?;
+    }
+    xdata_out.try_reserve_exact(capacity).map_err(PeEmitError::Alloc)?;
+    for &PlannedUnwind { range: u, arm64 } in sorted_unwind {
         let begin_rva = text_rva
             .checked_add(u.begin_offset)
             .ok_or(PeEmitError::ImageTooLarge)?;
@@ -2092,6 +2121,9 @@ fn build_unwind_tables(
             }
         }
     }
+    let written = u32::try_from(xdata_out.len())
+        .map_err(|cause| PeEmitError::Integer { what: ".xdata size", cause })?;
+    xdata_rva.checked_add(written).ok_or(PeEmitError::ImageTooLarge)?;
     Ok(())
 }
 
@@ -2441,17 +2473,27 @@ pub fn verify_pe32plus_with_imports(
     let directory = |index: usize| dirs.get(index).copied()
         .ok_or(PeVerifyError::Bounds { what: "data_dir", at: opt_off });
 
-    // 7. Verify Import Directory + ILT + IAT integrity.
-    let (import_dll_count, import_symbol_count) = verify_imports(file, secs, directory(DIR_IMPORT)?, directory(DIR_IAT)?)?;
+    // The records exporter emits one CodeView entry. Raw PE inputs can omit the section.
+    if read_u64(file, sec_table_off, "section.name")? == u64::from_le_bytes(*b".buildid") {
+        let section = secs.first().copied()
+            .ok_or(PeVerifyError::Bounds { what: "section_headers", at: sec_table_off })?;
+        verify_build_id(file, section, directory(DIR_DEBUG)?)?;
+    }
 
-    // 8. Verify Export Directory integrity.
+    // 7. Validate unwind tables before examining the locations the loader updates.
+    let (unwind_count, arm64) = verify_exceptions(file, secs, arch, directory(DIR_EXCEPTION)?)?;
+
+    // 8. Verify Import Directory + ILT + IAT integrity.
+    let (import_dll_count, import_symbol_count) =
+        verify_imports(file, secs, directory(DIR_IMPORT)?, directory(DIR_IAT)?, &arm64, visit)?;
+
+    // 9. Verify Export Directory integrity.
     let export_count = verify_exports(file, secs, directory(DIR_EXPORT)?, size_of_image)?;
 
-    // 9. Verify Exception Directory (.pdata / .xdata) integrity.
-    let unwind_count = verify_exceptions(file, secs, arch, directory(DIR_EXCEPTION)?)?;
-
     // 10. Verify Base Relocation Table parity.
-    let (reloc_block_count, reloc_dir64_count) = verify_relocs(file, secs, directory(DIR_BASERELOC)?, size_of_image)?;
+    let (reloc_block_count, reloc_dir64_count) =
+        verify_relocs(file, secs, directory(DIR_BASERELOC)?, size_of_image, &arm64)?;
+    verify_tls(file, secs, directory(DIR_TLS)?, image_base)?;
 
     // 11. Verify PE32+ Checksum.
     let checksum_off = usize::try_from(add_u32(opt_off, 64, "opt.checksum")?)
@@ -2479,7 +2521,7 @@ pub fn verify_pe32plus_with_imports(
         section_count,
         import_dll_count,
         import_symbol_count,
-        has_delay_imports: dirs[DIR_DELAY_IMPORT].1 != 0,
+        has_delay_imports: directory(DIR_DELAY_IMPORT)?.1 != 0,
         export_count,
         unwind_count,
         reloc_block_count,
@@ -3195,6 +3237,9 @@ fn verify_relocs(
                     }
                     *low |= lo;
                     *high |= hi;
+                    if arm64.overlaps(target_rva, target_rva + 8) {
+                        return Err(PeVerifyError::InvalidReloc { what: "reloc_overwrites_arm64_unwind", at: target_rva });
+                    }
                     dir64_count += 1;
                 }
                 _ => {
@@ -3692,7 +3737,7 @@ fn write_laid_image_par_into_sink<R: ExportRunner, S: EmitSink>(
     };
     // Build sorted `.pdata`/`.xdata` unwind entries for every non-folded placed function.
     let mut unwind_entries = LinearGuard::new(
-        Vec::<PeUnwindEntry>::try_with_capacity(laid.placed.len())
+        Vec::<PlannedUnwind>::try_with_capacity(laid.placed.len())
             .map_err(|cause| ExportError::PeEmit(PeEmitError::Alloc(cause)))?,
         move |v| v.drop_with(alloc),
     );
@@ -3714,7 +3759,7 @@ fn write_laid_image_par_into_sink<R: ExportRunner, S: EmitSink>(
             Arm64Unwind::plan_frame(code, saves, range.begin_offset, None, &mut unwind_entries, &mut arm64_scopes)
                 .map_err(ExportError::PeEmit)?;
         } else {
-            Arm64Unwind::plan_leaf(arch, range, &mut unwind_entries);
+            Arm64Unwind::plan_leaf(arch, range, &mut unwind_entries).map_err(ExportError::PeEmit)?;
         }
     }
     for (i, p) in laid.placed.iter().enumerate() {
@@ -3764,11 +3809,13 @@ fn write_laid_image_par_into_sink<R: ExportRunner, S: EmitSink>(
             }
         }
         let range = PeUnwindEntry { begin_offset, end_offset, prolog_size: 0 };
-        Arm64Unwind::plan_leaf(arch, range, &mut unwind_entries);
+        Arm64Unwind::plan_leaf(arch, range, &mut unwind_entries).map_err(ExportError::PeEmit)?;
     }
-    unwind_entries.sort_unstable_by_key(|entry| entry.begin_offset);
+    // Input order follows the program, not necessarily the final code layout.
+    // A self-hosted build can have hundreds of thousands of these records.
+    unwind_entries.sort_unstable_by_key(|row| row.range.begin_offset);
     for (prev, next) in unwind_entries.iter().zip(unwind_entries.iter().skip(1)) {
-        if next.begin_offset < prev.end_offset {
+        if next.range.begin_offset < prev.range.end_offset {
             return Err(ExportError::PeEmit(PeEmitError::UnwindOverlap));
         }
     }
@@ -3931,7 +3978,7 @@ fn write_laid_image_par_into_sink<R: ExportRunner, S: EmitSink>(
     bytes::set32(&mut build_id, 24, debug_file + DEBUG_DIRECTORY_SIZE);
     build_id[28..32].copy_from_slice(b"RSDS");
     bytes::set32(&mut build_id, 48, 1); // Age
-    sections[sec_cursor] = PlannedSection {
+    *sections.get_mut(sec_cursor).ok_or(ExportError::PeEmit(PeEmitError::ImageTooLarge))? = PlannedSection {
         name: *b".buildid",
         virtual_size: BUILD_ID_SIZE,
         virtual_address: debug_rva,
@@ -4262,9 +4309,11 @@ fn write_laid_image_par_into_sink<R: ExportRunner, S: EmitSink>(
 
     let mut size_of_init_data: u32 = 0;
     let sections = sections.get(..sec_cursor).ok_or(ExportError::PeEmit(PeEmitError::ImageTooLarge))?;
-    for sec in sections.iter().skip(1) {
-        size_of_init_data = size_of_init_data.checked_add(sec.size_of_raw_data)
-            .ok_or(ExportError::PeEmit(PeEmitError::ImageTooLarge))?;
+    for sec in sections {
+        if sec.characteristics & IMAGE_SCN_CNT_INITIALIZED_DATA != 0 {
+            size_of_init_data = size_of_init_data.checked_add(sec.size_of_raw_data)
+                .ok_or(ExportError::PeEmit(PeEmitError::ImageTooLarge))?;
+        }
     }
 
     let total_file_usize = usize::try_from(next_file)
@@ -4325,12 +4374,19 @@ fn write_laid_image_par_into_sink<R: ExportRunner, S: EmitSink>(
     bytes::u32(out, 0);
     bytes::u32(out, NUM_DATA_DIRECTORIES_U32);
 
+    let tls = if let Some(rva) = text_plan.windows_tls_directory_rva() {
+        (u32::try_from(rva).map_err(|_| ExportError::PeEmit(PeEmitError::ImageTooLarge))?, 40)
+    } else {
+        (0, 0)
+    };
     write_data_directories(
         out,
         (edata_rva, edata_size),
         (idt_rva, idt_size),
         (pdata_rva, pdata_size),
         (reloc_rva, reloc_size),
+        (debug_rva, DEBUG_DIRECTORY_SIZE),
+        tls,
         (iat_rva, iat_size),
     );
     if out.len() - opt_start != OPTIONAL_HEADER_LEN || checksum_offset - opt_start != CHECKSUM_OPT_OFFSET {
@@ -5148,7 +5204,7 @@ mod tests {
         with alloc = alloc {
             let mut rows = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
             let range = PeUnwindEntry { begin_offset: 16, end_offset: 16 + (1 << 20), prolog_size: 0 };
-            Arm64Unwind::plan_leaf(PeArch::Aarch64, range, &mut rows);
+            ok(Arm64Unwind::plan_leaf(PeArch::Aarch64, range, &mut rows), "plan ARM64 leaf");
             assert_eq!(rows.len(), 2);
             assert_eq!(rows[0].range.begin_offset, 16);
             assert_eq!(rows[0].range.end_offset, range.end_offset - 4);
@@ -5468,7 +5524,7 @@ mod tests {
                 "plan protected fragments");
             bytes::u32(&mut file, blaze_code::a64::RET);
             let leaf = PeUnwindEntry { begin_offset: len, end_offset: len + 4, prolog_size: 0 };
-            Arm64Unwind::plan_leaf(PeArch::Aarch64, leaf, &mut entries);
+            ok(Arm64Unwind::plan_leaf(PeArch::Aarch64, leaf, &mut entries), "plan ARM64 leaf");
             ok(build_unwind_tables(PeArch::Aarch64, 0x1000, 0x400000, &entries, &scopes, &mut pdata, &mut xdata),
                 "emit protected fragments");
             assert_eq!(pdata.len(), 32);

@@ -1145,13 +1145,13 @@ fn lay_out_const_and_data<'r>(
     // The const region: the writer's head, the GOT, optional initializer array, TLS index words,
     // TLS `VarRow` table, relro parts, read-only data and TLS templates.
     let const_at = image_end(text_end, tail, page)?;
-    // Pre-compute exact `konst` and `data` byte sizes so neither vector reallocates on large binaries.
+    // Pre-compute capacity bounds so neither vector reallocates on large binaries.
     let got_len = usize_to_u64(imports_len).saturating_add(usize_to_u64(fn_got_count)).saturating_mul(8);
     if got_len > IMAGE_LIMIT.saturating_sub(const_at) {
         return Err(ExportError::TooLarge { what: "the GOT", len: got_len });
     }
-    // Track absolute const addresses. Data starts on a page boundary, so every
-    // datum alignment validated by check_data also divides the data base.
+    // Track absolute const addresses. Ordinary data alignments divide the page size.
+    // Windows TLS may need extra padding once the writable base is known.
     let got_start = image_end(const_at, plan.const_head, 8)?;
     let inits_start = image_end(got_start, got_len, 1)?;
     let mut est_konst = image_end(inits_start, total_inits_bytes, 1)?;
@@ -1161,6 +1161,9 @@ fn lay_out_const_and_data<'r>(
         est_konst = image_end(est_konst, 0, 16)?;
     }
     // TLS_CAP bounds both table sizes.
+    let static_tls = init_plan.platform == Platform::WindowsArm64 && tls_plan.is_some();
+    let tls_row_bytes = if static_tls { 8 } else { TLS_ROW_BYTES };
+    let tls_rows_len = tls_targets.len() * tls_row_bytes;
     est_konst = image_end(est_konst, tls_count * 8 + usize_to_u64(tls_rows_len), 1)?;
     for (pos, &i) in order.iter().enumerate() {
         if to_idx(*layout_row(rep, pos, "representative")?) != pos {
@@ -1182,6 +1185,24 @@ fn lay_out_const_and_data<'r>(
             continue;
         }
         let datum = layout_row(data, idx, "datum")?;
+        // Compute offsets once in symbol order. Once the writable region is placed, data_home
+        // becomes an RVA again so pointers inside the template use the usual datum fixups.
+        if static_tls && datum.target.space == Space::Tls {
+            template_align = template_align.max(datum.align);
+            let len = match datum.place {
+                DataPlace::Zeroed { len } => len,
+                DataPlace::ReadOnly | DataPlace::Writable => usize_to_u64(datum.bytes.len()),
+            };
+            let align = if datum.words.is_empty() { datum.align } else { datum.align.max(8) };
+            let offset = image_end(template_len, 0, u64::from(align))?;
+            *layout_row_mut(&mut data_home, idx, "Windows TLS offset")? = offset;
+            template_len = offset.checked_add(len)
+                .ok_or(ExportError::TooLarge { what: "Windows TLS template", len: u64::MAX })?;
+            if template_len >= IMAGE_LIMIT {
+                return Err(ExportError::TooLarge { what: "Windows TLS template", len: template_len });
+            }
+            continue;
+        }
         let in_const = match datum.target.space {
             Space::Tls => !matches!(datum.place, DataPlace::Zeroed { .. }) && !datum.bytes.is_empty(),
             Space::Static | Space::Vtable => datum.place == DataPlace::ReadOnly,
@@ -1239,7 +1260,6 @@ fn lay_out_const_and_data<'r>(
     pad_to(&mut konst, const_at, 8)?;
     let got_len = usize::try_from(got_len).map_err(|cause| ExportError::Integer { cause, what: "the GOT", len: got_len })?;
     extend_zeros(&mut konst, got_len)?;
-    let mut data_home = LinearGuard::new(CapVec::from_elem(0, data.len()), move |v| v.drop_with(alloc));
     let fixed_bytes = init_plan.fixed_slot_bytes();
     let tls_init_at = init_plan.tls_init_fn.map(|_| inits_start);
     let bootstrap_init_at = init_plan.bootstrap_init_fn.map(|_| inits_start + (fixed_bytes - 8));
@@ -1360,6 +1380,15 @@ fn lay_out_const_and_data<'r>(
     }
     // Windows uses an offset per index. Runtime-managed TLS uses a full VarRow per index.
     for (k, &(_, d)) in tls_targets.iter().enumerate() {
+        // TLS_CAP bounds k and the full table already fits the const region.
+        let start = tls_rows_offset + k * tls_row_bytes;
+        let dst = konst.get_mut(start..).and_then(|tail| tail.get_mut(..tls_row_bytes))
+            .ok_or(ExportError::TooLarge { what: "TLS row offset", len: usize_to_u64(start) })?;
+        if static_tls {
+            let offset = *layout_row(&data_home, to_idx(d), "Windows TLS offset")?;
+            dst.copy_from_slice(&offset.to_le_bytes());
+            continue;
+        }
         let datum = layout_row(data, to_idx(d), "TLS row datum")?;
         let (size, init_len) = match datum.place {
             DataPlace::Zeroed { len } => (len, 0u64),
@@ -1371,10 +1400,6 @@ fn lay_out_const_and_data<'r>(
         // At least 8-byte alignment: macOS `aligned_alloc` refuses smaller alignments.
         let align = u64::from(datum.align).max(8);
         let row = tls_var_row(size, align, 0, init_len);
-        // TLS_CAP bounds k and the full table already fits the const region.
-        let start = tls_rows_offset + k * TLS_ROW_BYTES;
-        let dst = konst.get_mut(start..).and_then(|tail| tail.get_mut(..TLS_ROW_BYTES))
-            .ok_or(ExportError::TooLarge { what: "TLS row offset", len: usize_to_u64(start) })?;
         dst.copy_from_slice(&row);
     }
     // The data region: writable data, optional TLS `Desc`, then zeroed data with no file bytes.
@@ -1404,25 +1429,28 @@ fn lay_out_const_and_data<'r>(
             let at = data_at + usize_to_u64(bytes.len());
             // The loader writes a DWORD at the descriptor. The pointer at +8 addresses
             // the offset table. IMAGE_TLS_DIRECTORY64 immediately follows both slots.
-            extend_zeros(&mut bytes, 16);
+            extend_zeros(&mut bytes, 16)?;
             let directory = data_at + usize_to_u64(bytes.len());
             // Three rebased pointers, null callbacks and zero SizeOfZeroFill.
-            extend_zeros(&mut bytes, 36);
+            extend_zeros(&mut bytes, 36)?;
             let characteristics = (template_align.trailing_zeros() + 1) << 20;
             bytes.extend_from_slice(&characteristics.to_le_bytes());
             pad_to(&mut bytes, data_at, u64::from(template_align))?;
             let start = data_at + usize_to_u64(bytes.len());
             let template = bytes.len();
             extend_zeros(&mut bytes, usize::try_from(template_len)
-                .map_err(|_| ExportError::TooLarge { what: "Windows TLS template", len: template_len })?);
+                .map_err(|cause| ExportError::Integer { cause, what: "Windows TLS template", len: template_len })?)?;
             for &(_, d) in tls_targets.iter() {
                 let idx = to_idx(d);
-                let datum = &data[idx];
-                let offset = data_home[idx];
-                let pos = template + usize::try_from(offset)
-                    .map_err(|_| ExportError::TooLarge { what: "Windows TLS offset", len: offset })?;
-                bytes[pos..pos + datum.bytes.len()].copy_from_slice(datum.bytes);
-                data_home[idx] = start + offset;
+                let datum = layout_row(data, idx, "Windows TLS datum")?;
+                let home = layout_row_mut(&mut data_home, idx, "Windows TLS offset")?;
+                let offset = usize::try_from(*home)
+                    .map_err(|cause| ExportError::Integer { cause, what: "Windows TLS offset", len: *home })?;
+                let dst = bytes.get_mut(template..).and_then(|tail| tail.get_mut(offset..))
+                    .and_then(|tail| tail.get_mut(..datum.bytes.len()))
+                    .ok_or(ExportError::TooLarge { what: "Windows TLS offset", len: *home })?;
+                dst.copy_from_slice(datum.bytes);
+                *home += start;
             }
             windows_tls = Some(WindowsTls { directory, start, end: start + template_len });
             Some((t.descriptor, at))
@@ -2936,6 +2964,12 @@ impl<'id> TextEmitPlan<'id> {
         self.windows_tls_directory_rva
     }
 
+    fn arm64_runtime_offset(&self) -> Result<usize, ExportError> {
+        let len = self.arm64_runtime.code.len();
+        self.total_text_len.checked_sub(len)
+            .ok_or(ExportError::TooLarge { what: "ARM64 runtime code", len: usize_to_u64(len) })
+    }
+
     /// Returns the `.text` RVA of the direct-branch / IAT-jump stub for import `index`, if one was
     /// allocated.
     pub(crate) fn import_stub_at(&self, index: usize) -> Option<u64> {
@@ -3102,7 +3136,7 @@ impl<'id> TextEmitPlan<'id> {
         }
         let runtime = self.arm64_runtime.code.as_slice();
         if !runtime.is_empty() {
-            writer.write_slice_at(text_at + usize_to_u64(self.total_text_len - runtime.len()), runtime)
+            writer.write_slice_at(text_at + usize_to_u64(self.arm64_runtime_offset()?), runtime)
                 .map_err(EmitError::Storage)?;
         }
         let len = usize::try_from(self.overflow_len)
@@ -3219,7 +3253,9 @@ impl<'id> TextEmitPlan<'id> {
         }
 
         let runtime = self.arm64_runtime.code.as_slice();
-        text[self.total_text_len - runtime.len()..].copy_from_slice(runtime);
+        text.get_mut(self.arm64_runtime_offset()?..)
+            .ok_or(ExportError::TooLarge { what: "ARM64 runtime code", len: usize_to_u64(runtime.len()) })?
+            .copy_from_slice(runtime);
         // Write direct-branch PLT stubs in the tail of `text`.
         for (k, (imp, &at)) in imports.iter().zip(self.stub_at.as_slice().iter()).enumerate() {
             if at == NO_STUB {
