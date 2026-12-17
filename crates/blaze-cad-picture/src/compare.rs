@@ -57,7 +57,7 @@ pub fn diff_pictures<'a>(
     let total_pixels = u64::from(w) * u64::from(h);
     let count = f64::from(w) * f64::from(h);
     let needed_bytes = n * 4;
-    if previous.pixels.len() < needed_bytes || current.pixels.len() < needed_bytes {
+    if previous.pixels().len() < needed_bytes || current.pixels().len() < needed_bytes {
         return Err(PictureError::DimensionMismatch { left: (w, h), right: (w, h) });
     }
 
@@ -69,7 +69,7 @@ pub fn diff_pictures<'a>(
     let mut max_channel_delta = 0u8;
     let mut changed_pixels = 0u32;
 
-    for (i, (a, b)) in previous.pixels.chunks_exact(4).zip(current.pixels.chunks_exact(4)).take(n).enumerate() {
+    for (i, (a, b)) in previous.pixels().chunks_exact(4).zip(current.pixels().chunks_exact(4)).take(n).enumerate() {
         let (&[ar, ag, ab, aa], &[br, bg, bb, ba]) = (a, b) else {
             return Err(PictureError::Unbounded);
         };
@@ -105,7 +105,7 @@ pub fn diff_pictures<'a>(
         };
 
         with alloc = alloc { pixels.try_extend_from_slice(&rgba) }?;
-        let d = current.depth.get(i).copied().unwrap_or(f64::INFINITY);
+        let d = current.depth().get(i).copied().unwrap_or(f64::INFINITY);
         with alloc = alloc { depth.try_push(d) }.map_err(|r| r.why)?;
     }
 
@@ -158,7 +158,7 @@ pub fn compose_grid<'a>(
     }
     for p in panels {
         let needed = crate::frame_pixels(p.width, p.height, MAX_FRAME_PIXELS)? * 4;
-        if p.pixels.len() < needed {
+        if p.pixels().len() < needed {
             return Err(PictureError::Empty { width: p.width, height: p.height });
         }
     }
@@ -269,9 +269,9 @@ pub fn compose_grid<'a>(
                 for py in 0..panel.height {
                     let src_row = crate::idx(py) * pw;
                     let dst_row = crate::idx(iy + py) * out_w_us + crate::idx(ix);
-                    let src_bytes = panel.pixels.get(src_row * 4..(src_row + pw) * 4).ok_or(PictureError::Unbounded)?;
+                    let src_bytes = panel.pixels().get(src_row * 4..(src_row + pw) * 4).ok_or(PictureError::Unbounded)?;
                     pixels.get_mut(dst_row * 4..(dst_row + pw) * 4).ok_or(PictureError::Unbounded)?.copy_from_slice(src_bytes);
-                    if let Some(src_depth) = panel.depth.get(src_row..src_row + pw) {
+                    if let Some(src_depth) = panel.depth().get(src_row..src_row + pw) {
                         depth.get_mut(dst_row..dst_row + pw).ok_or(PictureError::Unbounded)?.copy_from_slice(src_depth);
                     }
                 }

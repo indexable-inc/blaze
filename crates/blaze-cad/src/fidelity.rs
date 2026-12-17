@@ -751,7 +751,7 @@ pub fn check_mesh_fidelity_report_planted<'a, K: Ex, P: Planted<CadPlant>>(
                 .map_err(crate::push_failure("fidelity feature targets"))?;
         }
     }
-    let feature_index = crate::check::spatial_index(feat_accs.iter().map(|fa| fa.target.region.aabb()), s)?;
+    let feature_index = crate::check::spatial_index(feat_accs.as_slice().iter().map(|fa| fa.target.region.aabb()), s)?;
     let mut active_feats: VecGuard<'_, usize> = VecGuard::new(s);
 
     let mut max_outside = 0.0f64;
@@ -807,10 +807,10 @@ pub fn check_mesh_fidelity_report_planted<'a, K: Ex, P: Planted<CadPlant>>(
         let mut tri_surf_bound = surf_tol;
         let mut tri_min_edge = min_edge;
         let mut tri_min_cos_norm = cos_max_norm;
-        if !feat_accs.is_empty() {
+        if !feat_accs.as_slice().is_empty() {
             let mut radius = 0.0;
-            crate::check::visit_parts(&feature_index, &tri_aabb(a, b, c), &mut radius, &mut |fi, _| {
-                let fa = feat_accs.get_mut(fi).ok_or(invalid_feature)?;
+            crate::check::visit_parts(feature_index.as_slice(), &tri_aabb(a, b, c), &mut radius, &mut |fi, _| {
+                let fa = feat_accs.as_mut_slice().get_mut(fi).ok_or(invalid_feature)?;
                 if fa.target.region.intersects_triangle(a, b, c) {
                     fa.triangles = fa.triangles.checked_add(1).ok_or(ModelError::Argument {
                         function: "check_mesh_fidelity", arg: "feature triangles", accepted: "a 32-bit triangle count",
@@ -843,8 +843,8 @@ pub fn check_mesh_fidelity_report_planted<'a, K: Ex, P: Planted<CadPlant>>(
                     worst_clip = Some((centroid, depth));
                 }
             }
-            for &fi in active_feats.iter() {
-                let fa = feat_accs.get_mut(fi).ok_or(invalid_feature)?;
+            for &fi in active_feats.as_slice().iter() {
+                let fa = feat_accs.as_mut_slice().get_mut(fi).ok_or(invalid_feature)?;
                 if fa.target.region.contains(centroid) {
                     record_feature_pos(fa, centroid, f_c);
                 }
@@ -870,8 +870,8 @@ pub fn check_mesh_fidelity_report_planted<'a, K: Ex, P: Planted<CadPlant>>(
                         worst_bevel = Some((centroid, confirmed_ang, f_c.abs()));
                     }
                 }
-                for &fi in active_feats.iter() {
-                    let fa = feat_accs.get_mut(fi).ok_or(invalid_feature)?;
+                for &fi in active_feats.as_slice().iter() {
+                    let fa = feat_accs.as_mut_slice().get_mut(fi).ok_or(invalid_feature)?;
                     if fa.target.region.contains(centroid) {
                         record_feature_norm(fa, centroid, confirmed_ang, f_c.abs());
                     }
@@ -889,7 +889,7 @@ pub fn check_mesh_fidelity_report_planted<'a, K: Ex, P: Planted<CadPlant>>(
         // bound! (Skip early-out only if a marked feature overlaps a large triangle needing finer
         // normal checks inside that feature.)
         let r_tri = tri_radius(a, b, c, centroid);
-        if active_feats.is_empty() && f_c.is_finite() && f_c + r_tri <= tri_pos_bound && f_c - r_tri >= -tri_surf_bound {
+        if active_feats.as_slice().is_empty() && f_c.is_finite() && f_c + r_tri <= tri_pos_bound && f_c - r_tri >= -tri_surf_bound {
             continue;
         }
 
@@ -897,7 +897,7 @@ pub fn check_mesh_fidelity_report_planted<'a, K: Ex, P: Planted<CadPlant>>(
         // missed critical feature hides anywhere inside even a giant wall triangle.
         let tri_box = tri_aabb(a, b, c);
         let (iv, _) = eval_box_with(&tape, &tri_box, &mut sc, NoPlant)?;
-        if active_feats.is_empty() && iv.hi() <= tri_pos_bound && iv.lo() >= -tri_surf_bound {
+        if active_feats.as_slice().is_empty() && iv.hi() <= tri_pos_bound && iv.lo() >= -tri_surf_bound {
             continue;
         }
         let max_e = max_tri_edge(a, b, c);
@@ -921,8 +921,8 @@ pub fn check_mesh_fidelity_report_planted<'a, K: Ex, P: Planted<CadPlant>>(
                 let mut sub_surf_bound = surf_tol;
                 let mut sub_min_edge = min_edge;
                 let mut sub_min_cos = cos_max_norm;
-                for &fi in active_feats.iter() {
-                    let fa = feat_accs.get(fi).ok_or(invalid_feature)?;
+                for &fi in active_feats.as_slice().iter() {
+                    let fa = feat_accs.as_slice().get(fi).ok_or(invalid_feature)?;
                     if fa.target.region.intersects_aabb(&sb) {
                         sub_has_feat = true;
                         sub_pos_bound = sub_pos_bound.min(fa.max_err_m * 0.5);
@@ -959,8 +959,8 @@ pub fn check_mesh_fidelity_report_planted<'a, K: Ex, P: Planted<CadPlant>>(
                         }
                     }
                     let mut in_any_feat = false;
-                    for &fi in active_feats.iter() {
-                        let fa = feat_accs.get_mut(fi).ok_or(invalid_feature)?;
+                    for &fi in active_feats.as_slice().iter() {
+                        let fa = feat_accs.as_mut_slice().get_mut(fi).ok_or(invalid_feature)?;
                         if fa.target.region.contains(mid) {
                             in_any_feat = true;
                             record_feature_pos(fa, mid, f_m);
@@ -996,8 +996,8 @@ pub fn check_mesh_fidelity_report_planted<'a, K: Ex, P: Planted<CadPlant>>(
                                     }
                                 }
                                 if in_any_feat {
-                                    for &fi in active_feats.iter() {
-                                        let fa = feat_accs.get_mut(fi).ok_or(invalid_feature)?;
+                                    for &fi in active_feats.as_slice().iter() {
+                                        let fa = feat_accs.as_mut_slice().get_mut(fi).ok_or(invalid_feature)?;
                                         if fa.target.region.contains(mid) {
                                             record_feature_norm(fa, mid, confirmed_ang, f_m.abs());
                                         }
@@ -1026,8 +1026,8 @@ pub fn check_mesh_fidelity_report_planted<'a, K: Ex, P: Planted<CadPlant>>(
                 let max_e = e01.max(e12).max(e20);
                 let sb = tri_aabb(p0, p1, p2);
                 let mut local_min_edge = min_edge;
-                for &fi in active_feats.iter() {
-                    let fa = feat_accs.get(fi).ok_or(invalid_feature)?;
+                for &fi in active_feats.as_slice().iter() {
+                    let fa = feat_accs.as_slice().get(fi).ok_or(invalid_feature)?;
                     if fa.target.region.intersects_aabb(&sb) {
                         local_min_edge = local_min_edge.min(fa.min_edge_m);
                     }
@@ -1062,12 +1062,12 @@ pub fn check_mesh_fidelity_report_planted<'a, K: Ex, P: Planted<CadPlant>>(
     // Build per-feature reports and find the first missed critical feature.
     let mut feature_reports = VecGuard::new(alloc);
     feature_reports
-        .try_reserve(feat_accs.len())
+        .try_reserve(feat_accs.as_slice().len())
         .map_err(crate::allocation("fidelity feature reports"))?;
     let mut features_failed = 0u32;
     let mut first_feature_missed: Option<FidelityFinding> = None;
 
-    for fa in feat_accs.iter() {
+    for fa in feat_accs.as_slice().iter() {
         let max_err = checked_m(fa.max_err_m)?;
         let max_norm = Angle::radians(fa.max_norm_rad);
         let meas_out = checked_m(fa.max_outside)?;
@@ -1147,7 +1147,7 @@ pub fn check_mesh_fidelity_report_planted<'a, K: Ex, P: Planted<CadPlant>>(
         bevel_retention,
         bridged_void_samples,
         bevel_violation_samples,
-        features_checked: u32::try_from(feat_accs.len()).map_err(crate::out_of_range(ModelError::Argument {
+        features_checked: u32::try_from(feat_accs.as_slice().len()).map_err(crate::out_of_range(ModelError::Argument {
             function: "check_mesh_fidelity", arg: "features", accepted: "at most u32::MAX entries",
         }))?,
         features_failed,

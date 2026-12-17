@@ -138,8 +138,8 @@ impl<'a> MeshCollider<'a> {
         let mut centroids = crate::Scratch::new(alloc);
         let mut tri_boxes = crate::Scratch::new(alloc);
 
-        for (ti, &[ia, ib, ic]) in tri_copy.iter().enumerate() {
-            let point = |i| pos_copy.get(idx(i)).copied().ok_or(ClothError::Invalid("collider triangle index"));
+        for (ti, &[ia, ib, ic]) in tri_copy.as_slice().iter().enumerate() {
+            let point = |i| pos_copy.as_slice().get(idx(i)).copied().ok_or(ClothError::Invalid("collider triangle index"));
             let a = point(ia)?;
             let b = point(ib)?;
             let c = point(ic)?;
@@ -156,7 +156,7 @@ impl<'a> MeshCollider<'a> {
                 let ang_b = corner_angle(a - b, bc);
                 let ang_c = corner_angle(a - c, b - c);
                 for (i, angle) in [(ia, ang_a), (ib, ang_b), (ic, ang_c)] {
-                    let n = vert_normals.get_mut(idx(i)).ok_or(INVALID_BVH)?;
+                    let n = vert_normals.as_mut_slice().get_mut(idx(i)).ok_or(INVALID_BVH)?;
                     *n = *n + fnrm * angle;
                 }
             }
@@ -166,7 +166,7 @@ impl<'a> MeshCollider<'a> {
             let hi = Vec3::new(a.x.max(b.x).max(c.x), a.y.max(b.y).max(c.y), a.z.max(b.z).max(c.z));
             push(&mut tri_boxes, Aabb3::new(lo, hi))?;
         }
-        for n in vert_normals.iter_mut() {
+        for n in vert_normals.as_mut_slice().iter_mut() {
             let l = n.length();
             *n = if l > 1e-12 { *n * (1.0 / l) } else { Vec3::new(0.0, 1.0, 0.0) };
         }
@@ -174,7 +174,7 @@ impl<'a> MeshCollider<'a> {
         let mut nodes = crate::Scratch::new(alloc);
         if n_tris > 0 {
             // Iterative (non-recursive, Blaze rule 18) top-down median-split BVH construction.
-            let root_box = range_bounds(&tri_order, &tri_boxes, 0, n_tris)?;
+            let root_box = range_bounds(tri_order.as_slice(), tri_boxes.as_slice(), 0, n_tris)?;
             push(&mut nodes, BvhNode { bounds: root_box, first: 0, count: bvh_id(n_tris)? })?;
 
             let mut stack = crate::Scratch::new(alloc);
@@ -186,7 +186,7 @@ impl<'a> MeshCollider<'a> {
                 let Some((node_idx, start, end)) = stack.pop() else { break };
                 let count = end - start;
                 if count <= LEAF_TRIS {
-                    let leaf = nodes.get_mut(node_idx).ok_or(INVALID_BVH)?;
+                    let leaf = nodes.as_mut_slice().get_mut(node_idx).ok_or(INVALID_BVH)?;
                     leaf.first = bvh_id(start)?;
                     leaf.count = bvh_id(count)?;
                     continue;
@@ -194,9 +194,9 @@ impl<'a> MeshCollider<'a> {
                 // Compute centroid bounds to choose longest axis deterministically.
                 let mut cmin = Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
                 let mut cmax = Vec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
-                let slice = tri_order.get_mut(start..end).ok_or(INVALID_BVH)?;
+                let slice = tri_order.as_mut_slice().get_mut(start..end).ok_or(INVALID_BVH)?;
                 for &ti in slice.iter() {
-                    let c = *centroids.get(idx(ti)).ok_or(INVALID_BVH)?;
+                    let c = *centroids.as_slice().get(idx(ti)).ok_or(INVALID_BVH)?;
                     cmin = Vec3::new(cmin.x.min(c.x), cmin.y.min(c.y), cmin.z.min(c.z));
                     cmax = Vec3::new(cmax.x.max(c.x), cmax.y.max(c.y), cmax.z.max(c.z));
                 }
@@ -209,21 +209,21 @@ impl<'a> MeshCollider<'a> {
                     2
                 };
                 // Every centroid in this slice was checked above.
-                let component = |i| centroids.get(idx(i)).map(|&c| axis_val(c, axis)).unwrap_or(f64::INFINITY);
+                let component = |i| centroids.as_slice().get(idx(i)).map(|&c| axis_val(c, axis)).unwrap_or(f64::INFINITY);
                 slice.sort_unstable_by(|&a, &b| component(a).total_cmp(&component(b)).then_with(|| a.cmp(&b)));
                 let mid = start + count / 2;
-                let left_box = range_bounds(&tri_order, &tri_boxes, start, mid)?;
-                let right_box = range_bounds(&tri_order, &tri_boxes, mid, end)?;
+                let left_box = range_bounds(tri_order.as_slice(), tri_boxes.as_slice(), start, mid)?;
+                let right_box = range_bounds(tri_order.as_slice(), tri_boxes.as_slice(), mid, end)?;
                 let left_idx = nodes.len();
                 push(&mut nodes, BvhNode { bounds: left_box, first: bvh_id(start)?, count: bvh_id(mid - start)? })?;
                 push(&mut nodes, BvhNode { bounds: right_box, first: bvh_id(mid)?, count: bvh_id(end - mid)? })?;
-                let parent = nodes.get_mut(node_idx).ok_or(INVALID_BVH)?;
+                let parent = nodes.as_mut_slice().get_mut(node_idx).ok_or(INVALID_BVH)?;
                 parent.first = bvh_id(left_idx)?;
                 parent.count = 0;
                 push(&mut stack, (left_idx + 1, mid, end))?;
                 push(&mut stack, (left_idx, start, mid))?;
             }
-            if !stack.is_empty() {
+            if !stack.as_slice().is_empty() {
                 return Err(ClothError::Invalid("collider BVH exceeded node limit"));
             }
         }

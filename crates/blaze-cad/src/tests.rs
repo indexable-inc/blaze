@@ -27,7 +27,6 @@
 
 use core::f64::consts::PI;
 use core::fmt;
-use std::{format, string::String};
 
 use blaze_cad_field::{
     Axis, BoxOpts, CompileOpts, ConeOpts, CylinderOpts, Detail, Graph, GraphOpts, GyroidOpts, Inside, Name, Placement, RepeatOpts,
@@ -35,7 +34,7 @@ use blaze_cad_field::{
 };
 use blaze_cad_picture::{PictureOpts, Projection, View};
 use blaze_math::Vec3;
-use blaze_own::{Alloc, DropWith, LinearGuard};
+use blaze_own::{Alloc, DropWith, FixedString, LinearGuard};
 use blaze_sim::{Broken, Config, NoPlant, Planted, Tape, check, controls};
 use blaze_units::{Angle, Density, Length};
 
@@ -46,8 +45,15 @@ fn heap() -> Alloc<'static> {
     blaze_own::testing::heap().alloc()
 }
 
+// The simulator chooses the harness message type. Local diagnostics use fixed buffers.
+pub(super) fn test_text<T: Default + fmt::Write>(args: fmt::Arguments<'_>) -> T {
+    let mut text = T::default();
+    fmt::write(&mut text, args).expect("test diagnostic must fit");
+    text
+}
+
 fn harness(e: impl fmt::Debug) -> Broken<CadBroken> {
-    Broken::Harness(format!("{e:?}"))
+    Broken::Harness(test_text(format_args!("{e:?}")))
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -61,23 +67,24 @@ enum CadBroken {
     /// A mass property is off.
     MassWrong { what: &'static str, got: f64, want: f64, bound: f64 },
     /// A wall check's verdict disagrees with the plate's thickness.
-    WallWrong { thin: bool, verdict: String },
+    WallWrong { thin: bool, verdict: Verdict<ThinWall> },
     /// A wall check left places unsettled on a part where every place settles.
-    WallOpen { verdict: String },
+    WallOpen { verdict: Verdict<ThinWall> },
     /// A wall check made more field evaluations than its bound for its samples.
     WallCost { points: u64, samples: u64, bound: u64 },
     /// An interference verdict disagrees with the true gap.
-    InterferenceWrong { gap: f64, clearance: f64, verdict: String },
+    InterferenceWrong { gap: f64, clearance: f64, verdict: Verdict<Interference> },
     /// A fit verdict disagrees with the boxes.
-    FitWrong { inside: bool, verdict: String },
+    FitWrong { inside: bool, verdict: Verdict<Overhang> },
     /// An overhang DFM verdict disagrees with the geometry.
-    OverhangWrong { should_fail: bool, verdict: String },
+    OverhangWrong { should_fail: bool, verdict: Verdict<OverhangFace> },
     /// A draft-angle DFM verdict disagrees with the geometry.
-    DraftWrong { should_fail: bool, verdict: String },
+    DraftWrong { should_fail: bool, verdict: Verdict<DraftFace> },
     /// A mesh fidelity check missed a lost hole or lost bevel (or falsely rejected a good mesh).
-    FidelityWrong { what: &'static str, verdict: String },
+    FidelityWrong { what: &'static str, verdict: Verdict<FidelityFinding> },
     /// Strict export validation or the publish gate silently accepted an invalid/failing export.
-    PublishWrong { what: &'static str, got: String },
+    UnknownPartResult { got: Result<u32, ModelError> },
+    PublishWrong { what: &'static str, got: Result<PublishProof, PublishFailure> },
 }
 
 impl fmt::Display for CadBroken {
@@ -86,22 +93,81 @@ impl fmt::Display for CadBroken {
     }
 }
 
-blaze_sim::plants! {
-    impl FidelityPlant breaks CadBroken {
-        None,
-        SkipVoidSubdivision => CadBroken::FidelityWrong { what: "off-center lost hole", .. },
-        IgnoreNormalDeviation => CadBroken::FidelityWrong { what: "lost bevel", .. },
-        IgnoreFeatureTargets => CadBroken::FidelityWrong { what: "critical feature target", .. },
+impl blaze_sim::Plant<CadBroken> for FidelityPlant {
+    const NONE: Self = Self::None;
+    const ALL: &'static [Self] = &[
+        Self::SkipVoidSubdivision,
+        Self::IgnoreNormalDeviation,
+        Self::IgnoreFeatureTargets,
+    ];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::SkipVoidSubdivision => "SkipVoidSubdivision",
+            Self::IgnoreNormalDeviation => "IgnoreNormalDeviation",
+            Self::IgnoreFeatureTargets => "IgnoreFeatureTargets",
+        }
+    }
+
+    fn breaks(self) -> blaze_sim::Expect<CadBroken> {
+        match self {
+            Self::None => blaze_sim::Expect::new("no invariant", |_| false),
+            Self::SkipVoidSubdivision => blaze_sim::Expect::new(
+                stringify!(CadBroken::FidelityWrong { what: "off-center lost hole", .. }),
+                |broken| matches!(broken, CadBroken::FidelityWrong { what: "off-center lost hole", .. }),
+            ),
+            Self::IgnoreNormalDeviation => blaze_sim::Expect::new(
+                stringify!(CadBroken::FidelityWrong { what: "lost bevel", .. }),
+                |broken| matches!(broken, CadBroken::FidelityWrong { what: "lost bevel", .. }),
+            ),
+            Self::IgnoreFeatureTargets => blaze_sim::Expect::new(
+                stringify!(CadBroken::FidelityWrong { what: "critical feature target", .. }),
+                |broken| matches!(broken, CadBroken::FidelityWrong { what: "critical feature target", .. }),
+            ),
+        }
     }
 }
 
-blaze_sim::plants! {
-    impl PublishPlant breaks CadBroken {
-        None,
-        IgnoreUnknownFeaturePart => CadBroken::PublishWrong { what: "unknown feature part", .. },
-        AllowPartialFeatures => CadBroken::PublishWrong { what: "partial features", .. },
-        AllowFailedFeature => CadBroken::PublishWrong { what: "failed feature", .. },
-        AllowOverBudget => CadBroken::PublishWrong { what: "over budget", .. },
+impl blaze_sim::Plant<CadBroken> for PublishPlant {
+    const NONE: Self = Self::None;
+    const ALL: &'static [Self] = &[
+        Self::IgnoreUnknownFeaturePart,
+        Self::AllowPartialFeatures,
+        Self::AllowFailedFeature,
+        Self::AllowOverBudget,
+    ];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::IgnoreUnknownFeaturePart => "IgnoreUnknownFeaturePart",
+            Self::AllowPartialFeatures => "AllowPartialFeatures",
+            Self::AllowFailedFeature => "AllowFailedFeature",
+            Self::AllowOverBudget => "AllowOverBudget",
+        }
+    }
+
+    fn breaks(self) -> blaze_sim::Expect<CadBroken> {
+        match self {
+            Self::None => blaze_sim::Expect::new("no invariant", |_| false),
+            Self::IgnoreUnknownFeaturePart => blaze_sim::Expect::new(
+                stringify!(CadBroken::UnknownPartResult { .. }),
+                |broken| matches!(broken, CadBroken::UnknownPartResult { .. }),
+            ),
+            Self::AllowPartialFeatures => blaze_sim::Expect::new(
+                stringify!(CadBroken::PublishWrong { what: "partial features", .. }),
+                |broken| matches!(broken, CadBroken::PublishWrong { what: "partial features", .. }),
+            ),
+            Self::AllowFailedFeature => blaze_sim::Expect::new(
+                stringify!(CadBroken::PublishWrong { what: "failed feature", .. }),
+                |broken| matches!(broken, CadBroken::PublishWrong { what: "failed feature", .. }),
+            ),
+            Self::AllowOverBudget => blaze_sim::Expect::new(
+                stringify!(CadBroken::PublishWrong { what: "over budget", .. }),
+                |broken| matches!(broken, CadBroken::PublishWrong { what: "over budget", .. }),
+            ),
+        }
     }
 }
 
@@ -158,10 +224,25 @@ fn part_case(tape: &Tape, plant: impl Planted<PartPlant> + Copy) -> Result<(), B
     Ok(())
 }
 
-blaze_sim::plants! {
-    impl PartPlant breaks CadBroken {
-        None,
-        PlacementKept => CadBroken::KeyMoved { .. },
+impl blaze_sim::Plant<CadBroken> for PartPlant {
+    const NONE: Self = Self::None;
+    const ALL: &'static [Self] = &[Self::PlacementKept];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::PlacementKept => "PlacementKept",
+        }
+    }
+
+    fn breaks(self) -> blaze_sim::Expect<CadBroken> {
+        match self {
+            Self::None => blaze_sim::Expect::new("no invariant", |_| false),
+            Self::PlacementKept => blaze_sim::Expect::new(
+                stringify!(CadBroken::KeyMoved { .. }),
+                |broken| matches!(broken, CadBroken::KeyMoved { .. }),
+            ),
+        }
     }
 }
 
@@ -214,10 +295,25 @@ fn round_case(tape: &Tape, plant: impl Planted<RoundPlant> + Copy) -> Result<(),
     Ok(())
 }
 
-blaze_sim::plants! {
-    impl RoundPlant breaks CadBroken {
-        None,
-        GrowShort => CadBroken::RoundWrong { .. },
+impl blaze_sim::Plant<CadBroken> for RoundPlant {
+    const NONE: Self = Self::None;
+    const ALL: &'static [Self] = &[Self::GrowShort];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::GrowShort => "GrowShort",
+        }
+    }
+
+    fn breaks(self) -> blaze_sim::Expect<CadBroken> {
+        match self {
+            Self::None => blaze_sim::Expect::new("no invariant", |_| false),
+            Self::GrowShort => blaze_sim::Expect::new(
+                stringify!(CadBroken::RoundWrong { .. }),
+                |broken| matches!(broken, CadBroken::RoundWrong { .. }),
+            ),
+        }
     }
 }
 
@@ -280,10 +376,25 @@ fn mass_case(tape: &Tape, plant: impl Planted<MassPlant> + Copy) -> Result<(), B
     Ok(())
 }
 
-blaze_sim::plants! {
-    impl MassPlant breaks CadBroken {
-        None,
-        InertiaUnscaled => CadBroken::MassWrong { .. },
+impl blaze_sim::Plant<CadBroken> for MassPlant {
+    const NONE: Self = Self::None;
+    const ALL: &'static [Self] = &[Self::InertiaUnscaled];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::InertiaUnscaled => "InertiaUnscaled",
+        }
+    }
+
+    fn breaks(self) -> blaze_sim::Expect<CadBroken> {
+        match self {
+            Self::None => blaze_sim::Expect::new("no invariant", |_| false),
+            Self::InertiaUnscaled => blaze_sim::Expect::new(
+                stringify!(CadBroken::MassWrong { .. }),
+                |broken| matches!(broken, CadBroken::MassWrong { .. }),
+            ),
+        }
     }
 }
 
@@ -354,8 +465,8 @@ fn wall_case(tape: &Tape, plant: impl Planted<WallPlant> + Copy) -> Result<(), B
             // A found wall is at least the thinnest the part has, and under the wall.
             (true, Verdict::Found(f)) if f.thickness.as_m() * 1000.0 >= least - 0.01 && f.thickness.as_m() * 1000.0 < w => {}
             (false, Verdict::Pass) => {}
-            (_, v @ Verdict::Unknown(_)) => return Err(Broken::Oracle(CadBroken::WallOpen { verdict: format!("{v:?}") })),
-            (_, v) => return Err(Broken::Oracle(CadBroken::WallWrong { thin, verdict: format!("{v:?}") })),
+            (_, v @ Verdict::Unknown(_)) => return Err(Broken::Oracle(CadBroken::WallOpen { verdict: *v })),
+            (_, v) => return Err(Broken::Oracle(CadBroken::WallWrong { thin, verdict: *v })),
         }
         let bound = POINTS_PER_SAMPLE * got.samples.max(1);
         if got.points > bound {
@@ -365,11 +476,30 @@ fn wall_case(tape: &Tape, plant: impl Planted<WallPlant> + Copy) -> Result<(), B
     Ok(())
 }
 
-blaze_sim::plants! {
-    impl WallPlant breaks CadBroken {
-        None,
-        TangentBall => CadBroken::WallWrong { thin: false, .. },
-        NoBracket => CadBroken::WallOpen { .. },
+impl blaze_sim::Plant<CadBroken> for WallPlant {
+    const NONE: Self = Self::None;
+    const ALL: &'static [Self] = &[Self::TangentBall, Self::NoBracket];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::TangentBall => "TangentBall",
+            Self::NoBracket => "NoBracket",
+        }
+    }
+
+    fn breaks(self) -> blaze_sim::Expect<CadBroken> {
+        match self {
+            Self::None => blaze_sim::Expect::new("no invariant", |_| false),
+            Self::TangentBall => blaze_sim::Expect::new(
+                stringify!(CadBroken::WallWrong { thin: false, .. }),
+                |broken| matches!(broken, CadBroken::WallWrong { thin: false, .. }),
+            ),
+            Self::NoBracket => blaze_sim::Expect::new(
+                stringify!(CadBroken::WallOpen { .. }),
+                |broken| matches!(broken, CadBroken::WallOpen { .. }),
+            ),
+        }
     }
 }
 
@@ -415,14 +545,29 @@ fn interference_case(tape: &Tape, plant: impl Planted<InterferencePlant> + Copy)
     if right {
         Ok(())
     } else {
-        Err(Broken::Oracle(CadBroken::InterferenceWrong { gap, clearance: c, verdict: format!("{:?}", got.verdict) }))
+        Err(Broken::Oracle(CadBroken::InterferenceWrong { gap, clearance: c, verdict: got.verdict }))
     }
 }
 
-blaze_sim::plants! {
-    impl InterferencePlant breaks CadBroken {
-        None,
-        UnknownPasses => CadBroken::InterferenceWrong { .. },
+impl blaze_sim::Plant<CadBroken> for InterferencePlant {
+    const NONE: Self = Self::None;
+    const ALL: &'static [Self] = &[Self::UnknownPasses];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::UnknownPasses => "UnknownPasses",
+        }
+    }
+
+    fn breaks(self) -> blaze_sim::Expect<CadBroken> {
+        match self {
+            Self::None => blaze_sim::Expect::new("no invariant", |_| false),
+            Self::UnknownPasses => blaze_sim::Expect::new(
+                stringify!(CadBroken::InterferenceWrong { .. }),
+                |broken| matches!(broken, CadBroken::InterferenceWrong { .. }),
+            ),
+        }
     }
 }
 
@@ -456,13 +601,28 @@ fn fit_case(tape: &Tape, plant: impl Planted<FitPlant> + Copy) -> Result<(), Bro
         Verdict::Found(_) => !inside,
         Verdict::Unknown(_) => !inside && !outside,
     };
-    if right { Ok(()) } else { Err(Broken::Oracle(CadBroken::FitWrong { inside, verdict: format!("{:?}", got.verdict) })) }
+    if right { Ok(()) } else { Err(Broken::Oracle(CadBroken::FitWrong { inside, verdict: got.verdict })) }
 }
 
-blaze_sim::plants! {
-    impl FitPlant breaks CadBroken {
-        None,
-        Reversed => CadBroken::FitWrong { inside: true, .. },
+impl blaze_sim::Plant<CadBroken> for FitPlant {
+    const NONE: Self = Self::None;
+    const ALL: &'static [Self] = &[Self::Reversed];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::Reversed => "Reversed",
+        }
+    }
+
+    fn breaks(self) -> blaze_sim::Expect<CadBroken> {
+        match self {
+            Self::None => blaze_sim::Expect::new("no invariant", |_| false),
+            Self::Reversed => blaze_sim::Expect::new(
+                stringify!(CadBroken::FitWrong { inside: true, .. }),
+                |broken| matches!(broken, CadBroken::FitWrong { inside: true, .. }),
+            ),
+        }
     }
 }
 
@@ -784,7 +944,7 @@ fn no_interference_assembly_prunes_broad_phase_and_finds_witness_pair() {
             assert_eq!(f.pair, [1, 3], "expected witness pair (1, 3), got {:?}", f.pair);
             assert_eq!(f.names, [Name::new("p1"), Name::new("p3")]);
             assert!(f.gap[1] < Length::mm(5.0));
-            let msg = format!("{}", Shown(&res_bad.verdict));
+            let msg: FixedString<1024> = test_text(format_args!("{}", Shown(&res_bad.verdict)));
             assert!(msg.contains("p1 and p3"), "unexpected Show message: {msg}");
         }
         Verdict::Pass | Verdict::Unknown(_) => {
@@ -818,7 +978,7 @@ fn overhang_check_cube_passes_and_t_overhang_fails() {
         Verdict::Found(f) => {
             assert!(f.angle.as_degrees() >= 85.0, "expected ~90 deg overhang, got {}", f.angle.as_degrees());
             assert!((f.at[2].as_mm() - 20.0).abs() <= 0.5, "expected witness at z ≈ 20 mm, got {:?}", f.at);
-            let msg = format!("{}", Shown(&res_tee.verdict));
+            let msg: FixedString<1024> = test_text(format_args!("{}", Shown(&res_tee.verdict)));
             assert!(msg.contains("overhang of 90 deg"), "unexpected Show output: {msg}");
         }
         Verdict::Pass | Verdict::Unknown(_) => {
@@ -868,14 +1028,29 @@ fn overhang_case(tape: &Tape, plant: impl Planted<OverhangPlant> + Copy) -> Resu
     match (has_overhang, &got.verdict) {
         (true, Verdict::Found(f)) if f.angle.as_degrees() > 45.0 => Ok(()),
         (false, Verdict::Pass) => Ok(()),
-        (_, v) => Err(Broken::Oracle(CadBroken::OverhangWrong { should_fail: has_overhang, verdict: format!("{v:?}") })),
+        (_, v) => Err(Broken::Oracle(CadBroken::OverhangWrong { should_fail: has_overhang, verdict: *v })),
     }
 }
 
-blaze_sim::plants! {
-    impl OverhangPlant breaks CadBroken {
-        None,
-        FlippedBuildDir => CadBroken::OverhangWrong { .. },
+impl blaze_sim::Plant<CadBroken> for OverhangPlant {
+    const NONE: Self = Self::None;
+    const ALL: &'static [Self] = &[Self::FlippedBuildDir];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::FlippedBuildDir => "FlippedBuildDir",
+        }
+    }
+
+    fn breaks(self) -> blaze_sim::Expect<CadBroken> {
+        match self {
+            Self::None => blaze_sim::Expect::new("no invariant", |_| false),
+            Self::FlippedBuildDir => blaze_sim::Expect::new(
+                stringify!(CadBroken::OverhangWrong { .. }),
+                |broken| matches!(broken, CadBroken::OverhangWrong { .. }),
+            ),
+        }
     }
 }
 
@@ -931,7 +1106,7 @@ fn draft_angle_check_cone_passes_box_and_undercut_fail() {
         Verdict::Found(f) => {
             assert!(!f.undercut, "vertical wall is 0 deg draft, not undercut");
             assert!(f.angle.as_degrees().abs() < 0.5, "expected ~0 deg draft, got {}", f.angle.as_degrees());
-            let msg = format!("{}", Shown(&fail_box.verdict));
+            let msg: FixedString<1024> = test_text(format_args!("{}", Shown(&fail_box.verdict)));
             assert!(msg.contains("insufficient draft"), "unexpected Show output: {msg}");
         }
         Verdict::Pass | Verdict::Unknown(_) => {
@@ -950,7 +1125,7 @@ fn draft_angle_check_cone_passes_box_and_undercut_fail() {
         Verdict::Found(f) => {
             assert!(f.undercut, "inverted cone must be flagged as undercut");
             assert!(f.angle.as_degrees() < -8.0, "expected negative undercut angle, got {}", f.angle.as_degrees());
-            let msg = format!("{}", Shown(&fail_uc.verdict));
+            let msg: FixedString<1024> = test_text(format_args!("{}", Shown(&fail_uc.verdict)));
             assert!(msg.contains("undercut of"), "unexpected Show output: {msg}");
         }
         Verdict::Pass | Verdict::Unknown(_) => {
@@ -998,14 +1173,29 @@ fn draft_case(tape: &Tape, plant: impl Planted<DraftPlant> + Copy) -> Result<(),
     match (should_fail, &got.verdict) {
         (true, Verdict::Found(_)) => Ok(()),
         (false, Verdict::Pass) => Ok(()),
-        (_, v) => Err(Broken::Oracle(CadBroken::DraftWrong { should_fail, verdict: format!("{v:?}") })),
+        (_, v) => Err(Broken::Oracle(CadBroken::DraftWrong { should_fail, verdict: *v })),
     }
 }
 
-blaze_sim::plants! {
-    impl DraftPlant breaks CadBroken {
-        None,
-        IgnoreUndercutSign => CadBroken::DraftWrong { should_fail: true, .. },
+impl blaze_sim::Plant<CadBroken> for DraftPlant {
+    const NONE: Self = Self::None;
+    const ALL: &'static [Self] = &[Self::IgnoreUndercutSign];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::IgnoreUndercutSign => "IgnoreUndercutSign",
+        }
+    }
+
+    fn breaks(self) -> blaze_sim::Expect<CadBroken> {
+        match self {
+            Self::None => blaze_sim::Expect::new("no invariant", |_| false),
+            Self::IgnoreUndercutSign => blaze_sim::Expect::new(
+                stringify!(CadBroken::DraftWrong { should_fail: true, .. }),
+                |broken| matches!(broken, CadBroken::DraftWrong { should_fail: true, .. }),
+            ),
+        }
     }
 }
 
@@ -1049,10 +1239,10 @@ fn gyroid_booleans_and_picture_studio() {
 
     assert!(classic.stats.hits > 50, "expected solid hits in classic render, got {}", classic.stats.hits);
     assert!(studio1.stats.hits > 50, "expected solid hits in studio render, got {}", studio1.stats.hits);
-    assert_eq!(studio1.pixels.as_slice(), studio2.pixels.as_slice(), "picture_studio must be deterministic");
+    assert_eq!(studio1.pixels(), studio2.pixels(), "picture_studio must be deterministic");
     assert_ne!(
-        classic.pixels.as_slice(),
-        studio1.pixels.as_slice(),
+        classic.pixels(),
+        studio1.pixels(),
         "Studio shading + 2x2 supersampling should differ from classic Lambertian"
     );
 }
@@ -1143,7 +1333,7 @@ fn fidelity_case(tape: &Tape, plant: impl Planted<FidelityPlant> + Copy) -> Resu
     if !matches!(res_hole.verdict, Verdict::Found(FidelityFinding::LostHole { .. })) {
         return Err(Broken::Oracle(CadBroken::FidelityWrong {
             what: "off-center lost hole",
-            verdict: format!("{:?}", res_hole.verdict),
+            verdict: res_hole.verdict,
         }));
     }
 
@@ -1181,7 +1371,7 @@ fn fidelity_case(tape: &Tape, plant: impl Planted<FidelityPlant> + Copy) -> Resu
     if !matches!(res_bevel.verdict, Verdict::Found(FidelityFinding::LostBevel { .. })) {
         return Err(Broken::Oracle(CadBroken::FidelityWrong {
             what: "lost bevel",
-            verdict: format!("{:?}", res_bevel.verdict),
+            verdict: res_bevel.verdict,
         }));
     }
 
@@ -1220,7 +1410,7 @@ fn fidelity_case(tape: &Tape, plant: impl Planted<FidelityPlant> + Copy) -> Resu
     if !matches!(res_feat.verdict, Verdict::Found(FidelityFinding::FeatureMissed { .. })) {
         return Err(Broken::Oracle(CadBroken::FidelityWrong {
             what: "critical feature target",
-            verdict: format!("{:?}", res_feat.verdict),
+            verdict: res_feat.verdict,
         }));
     }
     Ok(())
@@ -1349,10 +1539,10 @@ fn game_asset_workflow_budgets_fidelity_report_and_mesh_preview() {
     let prefab = asset.export_flecs_prefab(&materials, &[], blaze_cad_out::FlecsOpts {
         prefab_name: "Cabin", asset_uri: "cabin.glb", alloc: heap(), scratch: heap(), ..
     }).expect("prefab");
-    let roof_ref = format!("node: \"roof\", mesh_index: {roof_index} }}");
+    let roof_ref: FixedString<64> = test_text(format_args!("node: \"roof\", mesh_index: {roof_index} }}"));
     assert!(core::str::from_utf8(&prefab).expect("UTF-8").contains(roof_ref.as_str()));
 
-    let report_text = format!("{}", Shown(&asset.report));
+    let report_text: FixedString<8192> = test_text(format_args!("{}", Shown(&asset.report)));
     assert!(report_text.contains("walls") && report_text.contains("roof") && report_text.contains("chimney"));
     assert!(report_text.contains("TOTAL (3 parts)"));
     assert!(report_text.contains("fidelity=PASS"));
@@ -1382,7 +1572,7 @@ fn game_asset_workflow_budgets_fidelity_report_and_mesh_preview() {
     let part_col = asset
         .preview_part_colors(view, MeshPictureOpts { alloc: heap(), scratch: heap(), .. })
         .expect("preview part colors");
-    assert_ne!(preview.pixels[..], part_col.pixels[..], "material+wireframe preview must differ from part-color preview");
+    assert_ne!(preview.pixels(), part_col.pixels(), "material+wireframe preview must differ from part-color preview");
 }
 
 #[test]
@@ -1476,7 +1666,7 @@ fn per_feature_fidelity_targets_preserve_geometry_report_and_highlight_misses() 
         None,
     )
     .expect("build protected asset");
-    let text = format!("{}", Shown(&asset.report));
+    let text: FixedString<8192> = test_text(format_args!("{}", Shown(&asset.report)));
     assert!(asset.report.budget_passed, "budget must pass:\n{text}");
     assert!(asset.report.fidelity_passed, "fidelity must pass:\n{text}");
     assert_eq!(asset.report.parts[0].holes, Some(1), "keyhole genus must stay 1:\n{text}");
@@ -1534,8 +1724,8 @@ fn per_feature_fidelity_targets_preserve_geometry_report_and_highlight_misses() 
     )
     .expect("plain mesh preview");
     assert_ne!(
-        auto_pic.pixels[..],
-        plain_pic.pixels[..],
+        auto_pic.pixels(),
+        plain_pic.pixels(),
         "auto-highlighted export preview must visibly highlight the missed feature"
     );
 }
@@ -1572,9 +1762,8 @@ fn publish_validation_case(tape: &Tape, plant: impl Planted<PublishPlant> + Copy
         plant,
     );
     if !matches!(typo_res, Err(ModelError::UnknownFeaturePart { .. })) {
-        return Err(Broken::Oracle(CadBroken::PublishWrong {
-            what: "unknown feature part",
-            got: format!("{:?}", typo_res.map(|a| a.report.checked_features)),
+        return Err(Broken::Oracle(CadBroken::UnknownPartResult {
+            got: typo_res.map(|a| a.report.checked_features),
         }));
     }
 
@@ -1606,7 +1795,7 @@ fn publish_validation_case(tape: &Tape, plant: impl Planted<PublishPlant> + Copy
     if !matches!(partial_res, Err(PublishFailure::FeatureTargetMismatch { requested: 1, checked: 0, passed: 0 })) {
         return Err(Broken::Oracle(CadBroken::PublishWrong {
             what: "partial features",
-            got: format!("{partial_res:?}"),
+            got: partial_res,
         }));
     }
 
@@ -1646,7 +1835,7 @@ fn publish_validation_case(tape: &Tape, plant: impl Planted<PublishPlant> + Copy
     if !matches!(fail_res, Err(PublishFailure::FeatureFailed { .. })) {
         return Err(Broken::Oracle(CadBroken::PublishWrong {
             what: "failed feature",
-            got: format!("{fail_res:?}"),
+            got: fail_res,
         }));
     }
 
@@ -1682,7 +1871,7 @@ fn publish_validation_case(tape: &Tape, plant: impl Planted<PublishPlant> + Copy
     if !matches!(over_res, Err(PublishFailure::BudgetExceeded { .. })) {
         return Err(Broken::Oracle(CadBroken::PublishWrong {
             what: "over budget",
-            got: format!("{over_res:?}"),
+            got: over_res,
         }));
     }
 
@@ -1772,7 +1961,7 @@ fn strict_export_validation_and_publish_gate_enforce_all_requested_targets() {
     assert_eq!(proof.requested_features(), 1);
     assert_eq!(proof.passed_features(), 1);
     assert_eq!(asset.publish_glb(proof).len(), asset.glb.len());
-    let rep_text = format!("{}", Shown(&asset.report));
+    let rep_text: FixedString<8192> = test_text(format_args!("{}", Shown(&asset.report)));
     assert!(rep_text.contains("features=1/1"), "report must show passed/requested features:\n{rep_text}");
 
     // 5) `require_non_empty_features` blocks publishing when no targets were declared.
@@ -1861,10 +2050,10 @@ fn camera_fidelity_checks_silhouette_seams_decals_and_catches_plants() {
 
     let clean = check_camera_fidelity(&tape, &part.placement, &[coarse.mesh.view()], opts).expect("clean check");
     assert!(!clean.passed, "coarse mesh with sub-pixel seam/decal must fail camera fidelity");
-    assert!(!clean.silhouette_issues.is_empty(), "must flag silhouette shift");
-    assert!(clean.seam_checks.iter().any(|s| !s.visible), "must flag disappearing seam");
-    assert!(clean.decal_checks.iter().any(|d| !d.legible), "must flag illegible decal");
-    let shown = format!("{}", Shown(&clean));
+    assert!(!clean.rows().silhouette_issues.is_empty(), "must flag silhouette shift");
+    assert!(clean.rows().seam_checks.iter().any(|s| !s.visible), "must flag disappearing seam");
+    assert!(clean.rows().decal_checks.iter().any(|d| !d.legible), "must flag illegible decal");
+    let shown: FixedString<8192> = test_text(format_args!("{}", Shown(&clean)));
     assert!(shown.contains("inspect"), "Shown report must name camera:\n{shown}");
 
     // Planted bug controls: each plant hides its own defect class.
@@ -1876,7 +2065,7 @@ fn camera_fidelity_checks_silhouette_seams_decals_and_catches_plants() {
         CameraFidelityPlant::IgnoreSilhouetteShift,
     )
     .expect("plant sil");
-    assert!(p_sil.silhouette_issues.is_empty(), "IgnoreSilhouetteShift must drop silhouette issues");
+    assert!(p_sil.rows().silhouette_issues.is_empty(), "IgnoreSilhouetteShift must drop silhouette issues");
 
     let p_seam = check_camera_fidelity_planted(
         &tape,
@@ -1886,7 +2075,7 @@ fn camera_fidelity_checks_silhouette_seams_decals_and_catches_plants() {
         CameraFidelityPlant::IgnoreSeamLoss,
     )
     .expect("plant seam");
-    assert!(p_seam.seam_checks.iter().all(|s| s.visible), "IgnoreSeamLoss must falsely mark seams visible");
+    assert!(p_seam.rows().seam_checks.iter().all(|s| s.visible), "IgnoreSeamLoss must falsely mark seams visible");
 
     let p_decal = check_camera_fidelity_planted(
         &tape,
@@ -1896,7 +2085,7 @@ fn camera_fidelity_checks_silhouette_seams_decals_and_catches_plants() {
         CameraFidelityPlant::IgnoreDecalBreakup,
     )
     .expect("plant decal");
-    assert!(p_decal.decal_checks.iter().all(|d| d.legible), "IgnoreDecalBreakup must falsely mark decals legible");
+    assert!(p_decal.rows().decal_checks.iter().all(|d| d.legible), "IgnoreDecalBreakup must falsely mark decals legible");
 }
 
 #[test]
@@ -2467,18 +2656,26 @@ fn game_asset_pbr_cc0_sdf_bake_flecs_v42_and_pbr_preview_end_to_end() {
     let pbr = PbrOpts { ao_steps: 4, shadow_samples: 2, ..PbrOpts::STUDIO };
     let pic_a = asset.preview_pbr(&materials, &looks, view, pbr, 1, alloc, alloc).expect("pbr preview a");
     let pic_b = asset.preview_pbr(&materials, &looks, view, pbr, 1, alloc, alloc).expect("pbr preview b");
-    assert_eq!(&*pic_a.pixels, &*pic_b.pixels, "PBR+GI preview must be bit-for-bit deterministic");
+    assert_eq!(pic_a.pixels(), pic_b.pixels(), "PBR+GI preview must be bit-for-bit deterministic");
     assert!(pic_a.stats.hits > 100, "preview must hit the asset: {}", pic_a.stats.hits);
 
     let prepared = asset.prepare_pbr_scene(&materials, alloc, alloc).expect("prepare_pbr_scene");
     let scene_ref = prepared.as_ref();
     let params = blaze_cad_picture::PbrRenderParams { material_looks: &looks, supersample: 1, .. };
     let n = usize::try_from(u64::from(view.width) * u64::from(view.height)).expect("pixel count");
-    let mut hdr = std::vec![[0.0f64; 3]; n];
-    let mut gbuf = std::vec![blaze_cad_picture::GBufferPixel::SKY; n];
-    let mut depth = std::vec![f64::INFINITY; n];
+    let mut hdr = LinearGuard::new(Vec::new(), |v| v.drop_with(alloc));
+    let mut gbuf = LinearGuard::new(Vec::new(), |v| v.drop_with(alloc));
+    let mut depth = LinearGuard::new(Vec::new(), |v| v.drop_with(alloc));
+    with alloc = alloc {
+        hdr.try_resize(n, [0.0f64; 3]).expect("HDR buffer");
+        gbuf.try_resize(n, blaze_cad_picture::GBufferPixel::SKY).expect("G-buffer");
+        depth.try_resize(n, f64::INFINITY).expect("depth buffer");
+    }
     let st = scene_ref
-        .render_pbr_rows(view, &params, &pbr, 0, view.height, &mut hdr, &mut gbuf, &mut depth)
+        .render_pbr_rows(
+            view, &params, &pbr, 0, view.height,
+            hdr.as_mut_slice(), gbuf.as_mut_slice(), depth.as_mut_slice(),
+        )
         .expect("render_pbr_rows");
     assert_eq!(st.hits, pic_a.stats.hits, "PreparedMeshScene ray hits must match preview_pbr");
 }

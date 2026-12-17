@@ -10,7 +10,6 @@
 //!   past the thin wall, or stops short of a surface), caught as `Inside` or `FarHit`.
 
 use core::fmt;
-use std::{format, string::String};
 
 use blaze_cad_field::{BoxOpts, CompileOpts, Graph, GraphOpts, Outside, Placement, Scratch, Solid, SphereOpts, compile, eval_point};
 use blaze_own::Alloc;
@@ -25,7 +24,9 @@ fn heap() -> Alloc<'static> {
 }
 
 fn harness(e: impl fmt::Debug) -> Broken<PictureBroken> {
-    Broken::Harness(format!("{e:?}"))
+    let mut message = Default::default();
+    fmt::write(&mut message, format_args!("{e:?}")).expect("format harness error");
+    Broken::Harness(message)
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -34,7 +35,12 @@ enum PictureBroken {
     Inside { x: u32, y: u32, t: f64, hit: f64 },
     /// The field at a hit is farther than the bound.
     FarHit { x: u32, y: u32, value: f64, bound: f64 },
-    Wrong { why: String },
+    Wrong { why: &'static str },
+    WrongLengths { bytes: usize, depths: usize },
+    PngHeader { head: Option<[u8; 8]> },
+    RayCount { tiled: u64, untiled: u64 },
+    DepthMismatch { x: u32, y: u32, tiled: f64, untiled: f64, tolerance: f64, field: Option<f64> },
+    CenterDepth { got: f64, want: f64 },
 }
 
 impl fmt::Display for PictureBroken {
@@ -43,10 +49,25 @@ impl fmt::Display for PictureBroken {
     }
 }
 
-blaze_sim::plants! {
-    impl PicturePlant breaks PictureBroken {
-        None,
-        PointStep => PictureBroken::Inside { .. } | PictureBroken::FarHit { .. },
+impl blaze_sim::Plant<PictureBroken> for PicturePlant {
+    const NONE: Self = Self::None;
+    const ALL: &'static [Self] = &[Self::PointStep];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::PointStep => "PointStep",
+        }
+    }
+
+    fn breaks(self) -> blaze_sim::Expect<PictureBroken> {
+        match self {
+            Self::None => blaze_sim::Expect::new("no invariant", |_| false),
+            Self::PointStep => blaze_sim::Expect::new(
+                stringify!(PictureBroken::Inside { .. } | PictureBroken::FarHit { .. }),
+                |broken| matches!(broken, PictureBroken::Inside { .. } | PictureBroken::FarHit { .. }),
+            ),
+        }
     }
 }
 
@@ -115,14 +136,14 @@ fn silhouette_case(tape: &Tape, plant: impl Planted<PicturePlant>) -> Result<(),
     let cam = Camera::new(&v).map_err(harness)?;
     let mut sc = Scratch::new(heap());
     let (w, h) = (v.width, v.height);
-    if pic.pixels.len() != crate::idx(w * h * 4) || pic.depth.len() != crate::idx(w * h) {
-        return Err(Broken::Oracle(PictureBroken::Wrong { why: format!("{} bytes, {} depths", pic.pixels.len(), pic.depth.len()) }));
+    if pic.pixels().len() != crate::idx(w * h * 4) || pic.depth().len() != crate::idx(w * h) {
+        return Err(Broken::Oracle(PictureBroken::WrongLengths { bytes: pic.pixels().len(), depths: pic.depth().len() }));
     }
 
     // (b) every hit is near the surface.
     for y in 0..h {
         for x in 0..w {
-            let hit = pic.depth[crate::idx(y * w + x)];
+            let hit = pic.depth()[crate::idx(y * w + x)];
             if !hit.is_finite() {
                 continue;
             }
@@ -142,7 +163,7 @@ fn silhouette_case(tape: &Tape, plant: impl Planted<PicturePlant>) -> Result<(),
     let spacing = thinnest / 4.0;
     for _ in 0..8 {
         let (x, y) = (tape.int_in(0..=w - 1, "x"), tape.int_in(0..=h - 1, "y"));
-        let hit = pic.depth[crate::idx(y * w + x)];
+        let hit = pic.depth()[crate::idx(y * w + x)];
         let (origin, dir) = cam.ray(x, y);
         let Some((t0, t1)) = crate::slab(&box_, origin, dir) else { continue };
         let end = if hit.is_finite() { hit } else { t1 };
@@ -188,13 +209,13 @@ fn render_is_deterministic() {
         let o = PictureOpts { alloc: heap(), scratch: heap(), .. };
         let a = render(&t, v, o).map_err(harness)?;
         let b = render(&t, v, o).map_err(harness)?;
-        if a.pixels[..] != b.pixels[..] {
-            return Err(Broken::Oracle(PictureBroken::Wrong { why: String::from("two renders differ") }));
+        if a.pixels() != b.pixels() {
+            return Err(Broken::Oracle(PictureBroken::Wrong { why: "two renders differ" }));
         }
         let png = a.png(png_opts()).map_err(harness)?;
-        let head = png.get(..8);
-        if head != Some(&b"\x89PNG\r\n\x1a\n"[..]) {
-            return Err(Broken::Oracle(PictureBroken::Wrong { why: format!("png head {head:?}") }));
+        let head = png.get(..8).map(|bytes| <[u8; 8]>::try_from(bytes).expect("eight-byte prefix"));
+        if head != Some(*b"\x89PNG\r\n\x1a\n") {
+            return Err(Broken::Oracle(PictureBroken::PngHeader { head }));
         }
         Ok(())
     });
@@ -218,21 +239,19 @@ fn tiled_matches_untiled_parity() {
         let untiled = render_untiled(&t, v, o).map_err(harness)?;
         let cam = Camera::new(&v).map_err(harness)?;
         if tiled.stats.rays != untiled.stats.rays {
-            return Err(Broken::Oracle(PictureBroken::Wrong {
-                why: format!("ray count mismatch: tiled={} untiled={}", tiled.stats.rays, untiled.stats.rays),
-            }));
+            return Err(Broken::Oracle(PictureBroken::RayCount { tiled: tiled.stats.rays, untiled: untiled.stats.rays }));
         }
         let mut sc = Scratch::new(heap());
         for y in 0..v.height {
             for x in 0..v.width {
                 let idx = crate::idx(y * v.width + x);
-                let (dt, du) = (tiled.depth[idx], untiled.depth[idx]);
+                let (dt, du) = (tiled.depth()[idx], untiled.depth()[idx]);
                 match (dt.is_finite(), du.is_finite()) {
                     (true, true) => {
                         let tol = 2.0 * cam.tolerance_at(dt.max(du), o.pixel_fraction);
                         if (dt - du).abs() > tol {
-                            return Err(Broken::Oracle(PictureBroken::Wrong {
-                                why: format!("pixel ({x},{y}) depth diff: tiled={dt} untiled={du} tol={tol}"),
+                            return Err(Broken::Oracle(PictureBroken::DepthMismatch {
+                                x, y, tiled: dt, untiled: du, tolerance: tol, field: None,
                             }));
                         }
                     }
@@ -245,8 +264,8 @@ fn tiled_matches_untiled_parity() {
                         let val = eval_point(&t, origin + dir * d, &mut sc).map_err(harness)?;
                         let tol = 4.0 * cam.tolerance_at(d, o.pixel_fraction);
                         if !(val.abs() <= tol) {
-                            return Err(Broken::Oracle(PictureBroken::Wrong {
-                                why: format!("pixel ({x},{y}) hit/miss mismatch: tiled={dt} untiled={du} f={val} tol={tol}"),
+                            return Err(Broken::Oracle(PictureBroken::DepthMismatch {
+                                x, y, tiled: dt, untiled: du, tolerance: tol, field: Some(val),
                             }));
                         }
                     }
@@ -319,7 +338,7 @@ fn thin_wall_never_skipped_by_stride_acceleration() {
         let cam = Camera::new(&v).expect("cam");
         // Centre pixel must hit the front face of the thin wall at x = +0.025 mm, never the box at x = -20 mm.
         let (cx, cy) = (v.width / 2, v.height / 2);
-        let d = pic.depth[crate::idx(cy * v.width + cx)];
+        let d = pic.depth()[crate::idx(cy * v.width + cx)];
         assert!(d.is_finite(), "centre ray must hit the thin wall");
         let (o, dir) = cam.ray(cx, cy);
         let p = o + dir * d;
@@ -363,7 +382,7 @@ fn studio_ao_darkens_concave_corner() {
     for y in 0..v.height {
         for x in 0..v.width {
             let idx = crate::idx(y * v.width + x);
-            let d = with_ao.depth[idx];
+            let d = with_ao.depth()[idx];
             if !d.is_finite() {
                 continue;
             }
@@ -371,8 +390,8 @@ fn studio_ao_darkens_concave_corner() {
             let p = o + dir * d;
             // Floor pixels (`z ≈ 0`): compare near the vertical wall (`x ∈ 1..8 mm`) vs exposed (`x > 55 mm`).
             if p.z.abs() < 0.001 && p.y.abs() < 0.02 {
-                let l_off = luma(&no_ao.pixels[idx * 4..idx * 4 + 4]);
-                let l_on = luma(&with_ao.pixels[idx * 4..idx * 4 + 4]);
+                let l_off = luma(&no_ao.pixels()[idx * 4..idx * 4 + 4]);
+                let l_on = luma(&with_ao.pixels()[idx * 4..idx * 4 + 4]);
                 let delta = l_off - l_on;
                 if p.x > 0.001 && p.x < 0.008 {
                     corner_hits += 1;
@@ -424,8 +443,8 @@ fn studio_soft_shadows_darken_occluded_floor() {
 
     // Centre pixel hits `(0, 0, 0)` on the floor directly beneath the key-light occluder.
     let centre_idx = crate::idx((v.height / 2) * v.width + (v.width / 2));
-    let l_unshadowed = luma(&unshadowed.pixels[centre_idx * 4..centre_idx * 4 + 4]);
-    let l_shadowed = luma(&shadowed.pixels[centre_idx * 4..centre_idx * 4 + 4]);
+    let l_unshadowed = luma(&unshadowed.pixels()[centre_idx * 4..centre_idx * 4 + 4]);
+    let l_shadowed = luma(&shadowed.pixels()[centre_idx * 4..centre_idx * 4 + 4]);
     assert!(
         l_unshadowed - l_shadowed > 25.0,
         "occluded floor pixel should be much darker with shadows enabled: unshadowed={l_unshadowed}, shadowed={l_shadowed}"
@@ -433,9 +452,9 @@ fn studio_soft_shadows_darken_occluded_floor() {
 
     // An unoccluded floor pixel on the far right should match closely.
     let lit_idx = crate::idx((v.height / 2) * v.width + (v.width - 8));
-    assert!(shadowed.depth[lit_idx].is_finite(), "far-right pixel should hit floor");
-    let l_lit_off = luma(&unshadowed.pixels[lit_idx * 4..lit_idx * 4 + 4]);
-    let l_lit_on = luma(&shadowed.pixels[lit_idx * 4..lit_idx * 4 + 4]);
+    assert!(shadowed.depth()[lit_idx].is_finite(), "far-right pixel should hit floor");
+    let l_lit_off = luma(&unshadowed.pixels()[lit_idx * 4..lit_idx * 4 + 4]);
+    let l_lit_on = luma(&shadowed.pixels()[lit_idx * 4..lit_idx * 4 + 4]);
     assert!(
         (l_lit_off - l_lit_on).abs() < 2.0,
         "unoccluded floor pixel should stay bright: off={l_lit_off}, on={l_lit_on}"
@@ -472,7 +491,7 @@ fn supersample_2x2_smooths_silhouettes() {
     assert_eq!(s2.stats.rays, 4 * u64::from(v.width * v.height));
 
     let intermediate = |p: &Picture<'_>| {
-        p.pixels.chunks_exact(4).filter(|px| px[0] >= 60 && px[0] <= 240).count()
+        p.pixels().chunks_exact(4).filter(|px| px[0] >= 60 && px[0] <= 240).count()
     };
     assert_eq!(intermediate(&s1), 0, "1x1 classic render of dark solid on white bg has no blended silhouette pixels");
     assert!(intermediate(&s2) >= 20, "2x2 RGSS should produce smooth intermediate silhouette pixels, got {}", intermediate(&s2));
@@ -483,9 +502,9 @@ fn supersample_2x2_smooths_silhouettes() {
     let transparent = render(&tape, v, PictureOpts {
         alloc: heap(), scratch: heap(), background: clear, colour: [0; 3], supersample: 2, ..
     }).expect("transparent silhouette");
-    assert_eq!(&transparent.pixels[..4], &clear);
+    assert_eq!(&transparent.pixels()[..4], &clear);
     let mut edges = 0;
-    for px in transparent.pixels.chunks_exact(4) {
+    for px in transparent.pixels().chunks_exact(4) {
         if px[3] > 0 && px[3] < 255 {
             assert_eq!(&px[..3], &[0, 0, 0]);
             edges += 1;
@@ -523,30 +542,30 @@ fn normals_depth_and_matcap_modes() {
 
     let normals = render(&tape, v, PictureOpts { alloc: heap(), scratch: heap(), background: bg, mode: RenderMode::Normals, .. }).expect("normals");
     let c = crate::idx((v.height / 2) * v.width + (v.width / 2));
-    let cpx = &normals.pixels[c * 4..c * 4 + 4];
+    let cpx = &normals.pixels()[c * 4..c * 4 + 4];
     // Front of sphere faces +X -> RGB ≈ [255, 128, 128, 255].
     assert!(cpx[0] >= 250, "front normal R should be ~255, got {}", cpx[0]);
     assert!((i32::from(cpx[1]) - 128).abs() <= 8, "front normal G should be ~128, got {}", cpx[1]);
     assert!((i32::from(cpx[2]) - 128).abs() <= 8, "front normal B should be ~128, got {}", cpx[2]);
-    assert_eq!(&normals.pixels[0..4], &bg, "background pixel must stay background");
+    assert_eq!(&normals.pixels()[0..4], &bg, "background pixel must stay background");
 
     let depth = render(&tape, v, PictureOpts { alloc: heap(), scratch: heap(), background: bg, mode: RenderMode::Depth, .. }).expect("depth");
     assert_eq!(depth.stats.grads, 0, "depth mode should not evaluate gradients");
-    let near_val = depth.pixels[c * 4];
+    let near_val = depth.pixels()[c * 4];
     // Find a hit pixel farther from centre (greater depth -> darker).
     let mut far_val = near_val;
     for x in 0..v.width / 2 {
         let idx = crate::idx((v.height / 2) * v.width + x);
-        if depth.depth[idx].is_finite() {
-            far_val = depth.pixels[idx * 4];
+        if depth.depth()[idx].is_finite() {
+            far_val = depth.pixels()[idx * 4];
             break;
         }
     }
     assert!(near_val > far_val + 30, "nearer sphere centre ({near_val}) must be brighter than limb ({far_val})");
 
     let matcap = render(&tape, v, PictureOpts { alloc: heap(), scratch: heap(), background: bg, mode: RenderMode::Matcap, .. }).expect("matcap");
-    assert_eq!(&matcap.pixels[0..4], &bg);
-    assert_ne!(&matcap.pixels[c * 4..c * 4 + 4], &bg);
+    assert_eq!(&matcap.pixels()[0..4], &bg);
+    assert_ne!(&matcap.pixels()[c * 4..c * 4 + 4], &bg);
 }
 
 /// Studio shading with 2×2 RGSS and all render modes are strictly bit-for-bit deterministic.
@@ -579,21 +598,53 @@ fn studio_and_modes_are_bit_deterministic() {
         let o = PictureOpts { alloc: heap(), scratch: heap(), mode, shading, supersample, .. };
         let a = render(&tape, v, o).expect("render a");
         let b = render(&tape, v, o).expect("render b");
-        assert_eq!(a.pixels[..], b.pixels[..], "pixels differ for {mode:?}");
+        assert_eq!(a.pixels(), b.pixels(), "pixels differ for {mode:?}");
         assert_eq!(a.stats, b.stats, "stats differ for {mode:?}");
-        for (da, db) in a.depth.iter().zip(b.depth.iter()) {
+        for (da, db) in a.depth().iter().zip(b.depth().iter()) {
             assert_eq!(da.to_bits(), db.to_bits(), "depth bits differ for {mode:?}");
         }
     }
 }
 
-blaze_sim::plants! {
-    impl MeshPicturePlant breaks PictureBroken {
-        None,
-        IgnoreTransform => PictureBroken::Wrong { .. },
-        FlatOnly => PictureBroken::Wrong { .. },
-        IgnoreHighlights => PictureBroken::Wrong { .. },
-        IgnoreTextures => PictureBroken::Wrong { .. },
+impl blaze_sim::Plant<PictureBroken> for MeshPicturePlant {
+    const NONE: Self = Self::None;
+    const ALL: &'static [Self] = &[
+        Self::IgnoreTransform,
+        Self::FlatOnly,
+        Self::IgnoreHighlights,
+        Self::IgnoreTextures,
+    ];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::IgnoreTransform => "IgnoreTransform",
+            Self::FlatOnly => "FlatOnly",
+            Self::IgnoreHighlights => "IgnoreHighlights",
+            Self::IgnoreTextures => "IgnoreTextures",
+        }
+    }
+
+    fn breaks(self) -> blaze_sim::Expect<PictureBroken> {
+        match self {
+            Self::None => blaze_sim::Expect::new("no invariant", |_| false),
+            Self::IgnoreTransform => blaze_sim::Expect::new(
+                stringify!(PictureBroken::Wrong { .. } | PictureBroken::CenterDepth { .. }),
+                |broken| matches!(broken, PictureBroken::Wrong { .. } | PictureBroken::CenterDepth { .. }),
+            ),
+            Self::FlatOnly => blaze_sim::Expect::new(
+                stringify!(PictureBroken::Wrong { .. }),
+                |broken| matches!(broken, PictureBroken::Wrong { .. }),
+            ),
+            Self::IgnoreHighlights => blaze_sim::Expect::new(
+                stringify!(PictureBroken::Wrong { .. }),
+                |broken| matches!(broken, PictureBroken::Wrong { .. }),
+            ),
+            Self::IgnoreTextures => blaze_sim::Expect::new(
+                stringify!(PictureBroken::Wrong { .. }),
+                |broken| matches!(broken, PictureBroken::Wrong { .. }),
+            ),
+        }
     }
 }
 
@@ -666,22 +717,20 @@ fn mesh_preview_case(tape: &Tape, plant: impl Planted<MeshPicturePlant>) -> Resu
     .map_err(harness)?;
 
     let center = 16usize * 32 + 16;
-    if !shaded.depth[center].is_finite() {
+    if !shaded.depth()[center].is_finite() {
         return Err(Broken::Oracle(PictureBroken::Wrong {
-            why: String::from("center ray missed shifted sphere"),
+            why: "center ray missed shifted sphere",
         }));
     }
     let want_t = (140.0 - radius_mm) / 1000.0;
-    let got_t = shaded.depth[center];
+    let got_t = shaded.depth()[center];
     if (got_t - want_t).abs() > 0.005 {
-        return Err(Broken::Oracle(PictureBroken::Wrong {
-            why: format!("center hit depth {got_t} far from {want_t} m"),
-        }));
+        return Err(Broken::Oracle(PictureBroken::CenterDepth { got: got_t, want: want_t }));
     }
     // Smooth shading normals must differ from flat geometric triangle normals on a coarse sphere.
-    if shaded.pixels[..] == flat.pixels[..] {
+    if shaded.pixels() == flat.pixels() {
         return Err(Broken::Oracle(PictureBroken::Wrong {
-            why: String::from("Shading normals matched Geometric normals on sphere"),
+            why: "Shading normals matched Geometric normals on sphere",
         }));
     }
 
@@ -710,9 +759,9 @@ fn mesh_preview_case(tape: &Tape, plant: impl Planted<MeshPicturePlant>) -> Resu
         plant,
     )
     .map_err(harness)?;
-    if highlighted.pixels[..] == shaded.pixels[..] {
+    if highlighted.pixels() == shaded.pixels() {
         return Err(Broken::Oracle(PictureBroken::Wrong {
-            why: String::from("missed-feature highlight left rendered pixels unchanged"),
+            why: "missed-feature highlight left rendered pixels unchanged",
         }));
     }
 
@@ -779,9 +828,9 @@ fn mesh_preview_case(tape: &Tape, plant: impl Planted<MeshPicturePlant>) -> Resu
         plant,
     )
     .map_err(harness)?;
-    if textured.pixels[..] == untextured.pixels[..] {
+    if textured.pixels() == untextured.pixels() {
         return Err(Broken::Oracle(PictureBroken::Wrong {
-            why: String::from("material_maps left rendered pixels unchanged"),
+            why: "material_maps left rendered pixels unchanged",
         }));
     }
     Ok(())
@@ -829,14 +878,14 @@ fn mesh_preview_matches_sdf_silhouette_and_draws_wireframe() {
     };
     let mesh_pic1 = preview(2, Wireframe::Off).expect("mesh render 1");
     let mesh_pic2 = preview(2, Wireframe::Off).expect("mesh render 2");
-    assert_eq!(mesh_pic1.pixels[..], mesh_pic2.pixels[..], "mesh preview must be bit-deterministic");
+    assert_eq!(mesh_pic1.pixels(), mesh_pic2.pixels(), "mesh preview must be bit-deterministic");
 
     // Silhouette hit agreement with the exact SDF render (interior pixels agree within tolerance).
     let mut both_hit = 0usize;
     for i in 0..(48 * 48) {
-        if sdf_pic.depth[i].is_finite() && mesh_pic1.depth[i].is_finite() {
+        if sdf_pic.depth()[i].is_finite() && mesh_pic1.depth()[i].is_finite() {
             both_hit += 1;
-            let diff = (sdf_pic.depth[i] - mesh_pic1.depth[i]).abs();
+            let diff = (sdf_pic.depth()[i] - mesh_pic1.depth()[i]).abs();
             assert!(diff < 0.008, "pixel {i} depth diff {diff} too large");
         }
     }
@@ -845,7 +894,7 @@ fn mesh_preview_matches_sdf_silhouette_and_draws_wireframe() {
     // Wireframe overlay must visibly alter pixels relative to solid shading.
     let wire_pic = preview(1, Wireframe::Overlay { width_px: 1.2, colour: [20, 20, 25] }).expect("wireframe render");
     let solid_1x = preview(1, Wireframe::Off).expect("solid 1x");
-    assert_ne!(wire_pic.pixels[..], solid_1x.pixels[..], "wireframe overlay must draw visible triangle edges");
+    assert_ne!(wire_pic.pixels(), solid_1x.pixels(), "wireframe overlay must draw visible triangle edges");
 }
 
 /// Zebra reflection stripes produce smooth alternating bands on a curved sphere, shift with phase,
@@ -880,7 +929,7 @@ fn zebra_mode_shows_smooth_stripes_on_sphere_and_kink_on_creased_box() {
     };
     let z_sphere_1 = stripes(&sphere_tape, zebra).expect("zebra sphere 1");
     let z_sphere_2 = stripes(&sphere_tape, zebra).expect("zebra sphere 2");
-    assert_eq!(z_sphere_1.pixels[..], z_sphere_2.pixels[..], "SDF zebra render must be bit-deterministic");
+    assert_eq!(z_sphere_1.pixels(), z_sphere_2.pixels(), "SDF zebra render must be bit-deterministic");
 
     // Across the sphere's centre row, reflection stripes must alternate between dark and light bands.
     let row_y = v.height / 2;
@@ -890,10 +939,10 @@ fn zebra_mode_shows_smooth_stripes_on_sphere_and_kink_on_creased_box() {
     let mut max_luma = 0.0f64;
     for x in 0..v.width {
         let idx = crate::idx(row_y * v.width + x);
-        if !z_sphere_1.depth[idx].is_finite() {
+        if !z_sphere_1.depth()[idx].is_finite() {
             continue;
         }
-        let l = luma(&z_sphere_1.pixels[idx * 4..idx * 4 + 4]);
+        let l = luma(&z_sphere_1.pixels()[idx * 4..idx * 4 + 4]);
         min_luma = min_luma.min(l);
         max_luma = max_luma.max(l);
         let bright = l > 128.0;
@@ -907,11 +956,11 @@ fn zebra_mode_shows_smooth_stripes_on_sphere_and_kink_on_creased_box() {
 
     // Shifting phase or switching to world space must visibly move the reflected stripes.
     let z_shifted = stripes(&sphere_tape, ZebraOpts { phase: 0.35, ..zebra }).expect("zebra shifted");
-    assert_ne!(z_shifted.pixels[..], z_sphere_1.pixels[..], "zebra phase shift must roll stripes");
+    assert_ne!(z_shifted.pixels(), z_sphere_1.pixels(), "zebra phase shift must roll stripes");
 
     let z_world = stripes(&sphere_tape, ZebraOpts { stripes: 12.0, axis: [0.0, 0.0, 1.0], world_space: true, .. })
         .expect("zebra world");
-    assert_ne!(z_world.pixels[..], z_sphere_1.pixels[..], "world-space zebra axis must differ from camera-space");
+    assert_ne!(z_world.pixels(), z_sphere_1.pixels(), "world-space zebra axis must differ from camera-space");
 
     // Creased sharp box: the -Y face (left of centre) and +X face (right of centre) have opposite
     // reflection projections along camera-right, creating a sharp 1-pixel discontinuity at the crease.
@@ -920,8 +969,8 @@ fn zebra_mode_shows_smooth_stripes_on_sphere_and_kink_on_creased_box() {
     let mut prev_hit_luma: Option<f64> = None;
     for x in 0..v.width {
         let idx = crate::idx(row_y * v.width + x);
-        if z_box.depth[idx].is_finite() {
-            let l = luma(&z_box.pixels[idx * 4..idx * 4 + 4]);
+        if z_box.depth()[idx].is_finite() {
+            let l = luma(&z_box.pixels()[idx * 4..idx * 4 + 4]);
             if let Some(pl) = prev_hit_luma {
                 max_crease_jump = max_crease_jump.max((l - pl).abs());
             }
@@ -950,13 +999,13 @@ fn zebra_mode_shows_smooth_stripes_on_sphere_and_kink_on_creased_box() {
     };
     let mesh_z1 = mesh_stripes().expect("mesh zebra 1");
     let mesh_z2 = mesh_stripes().expect("mesh zebra 2");
-    assert_eq!(mesh_z1.pixels[..], mesh_z2.pixels[..], "mesh zebra render must be bit-deterministic");
+    assert_eq!(mesh_z1.pixels(), mesh_z2.pixels(), "mesh zebra render must be bit-deterministic");
 
     let mut mesh_min = f64::INFINITY;
     let mut mesh_max = 0.0f64;
     for i in 0..crate::idx(v.width * v.height) {
-        if mesh_z1.depth[i].is_finite() {
-            let l = luma(&mesh_z1.pixels[i * 4..i * 4 + 4]);
+        if mesh_z1.depth()[i].is_finite() {
+            let l = luma(&mesh_z1.pixels()[i * 4..i * 4 + 4]);
             mesh_min = mesh_min.min(l);
             mesh_max = mesh_max.max(l);
         }
@@ -985,7 +1034,7 @@ fn strip_lights_add_grazing_reflection_ribbons_deterministically() {
     };
     let base_sdf = sdf(StudioOpts::DEFAULT).expect("base sdf");
     let explicit_none = sdf(StudioOpts { strip_lights: [None; 4], .. }).expect("explicit none");
-    assert_eq!(base_sdf.pixels[..], explicit_none.pixels[..], "all-None strip lights must be bit-identical to default");
+    assert_eq!(base_sdf.pixels(), explicit_none.pixels(), "all-None strip lights must be bit-identical to default");
 
     // Overhead horizontal strip light vs grazing side strip light on SDF.
     let strip_horiz_opts = StudioOpts {
@@ -999,16 +1048,16 @@ fn strip_lights_add_grazing_reflection_ribbons_deterministically() {
 
     let horiz_1 = sdf(strip_horiz_opts).expect("horiz 1");
     let horiz_2 = sdf(strip_horiz_opts).expect("horiz 2");
-    assert_eq!(horiz_1.pixels[..], horiz_2.pixels[..], "strip light render must be bit-deterministic");
+    assert_eq!(horiz_1.pixels(), horiz_2.pixels(), "strip light render must be bit-deterministic");
 
     let side_sdf = sdf(strip_side_opts).expect("side sdf");
-    assert_ne!(horiz_1.pixels[..], side_sdf.pixels[..], "repositioning strip light must move the reflection ribbon");
+    assert_ne!(horiz_1.pixels(), side_sdf.pixels(), "repositioning strip light must move the reflection ribbon");
 
     let max_hit_delta = |a: &Picture<'_>, b: &Picture<'_>| -> f64 {
         let mut best = 0.0f64;
         for i in 0..crate::idx(v.width * v.height) {
-            if a.depth[i].is_finite() {
-                let d = luma(&b.pixels[i * 4..i * 4 + 4]) - luma(&a.pixels[i * 4..i * 4 + 4]);
+            if a.depth()[i].is_finite() {
+                let d = luma(&b.pixels()[i * 4..i * 4 + 4]) - luma(&a.pixels()[i * 4..i * 4 + 4]);
                 best = best.max(d);
             }
         }
@@ -1033,7 +1082,7 @@ fn strip_lights_add_grazing_reflection_ribbons_deterministically() {
     let base_mesh = preview(StudioOpts::DEFAULT).expect("base mesh");
     let strip_mesh_1 = preview(strip_side_opts).expect("strip mesh 1");
     let strip_mesh_2 = preview(strip_side_opts).expect("strip mesh 2");
-    assert_eq!(strip_mesh_1.pixels[..], strip_mesh_2.pixels[..], "mesh strip light render must be bit-deterministic");
+    assert_eq!(strip_mesh_1.pixels(), strip_mesh_2.pixels(), "mesh strip light render must be bit-deterministic");
 
     let mesh_boost = max_hit_delta(&base_mesh, &strip_mesh_1);
     assert!(mesh_boost > 30.0, "grazing strip light should create bright ribbon on metallic mesh, got max delta={mesh_boost}");
@@ -1126,14 +1175,14 @@ fn mesh_renderer_samples_baked_base_roughness_and_normal_maps_and_catches_plant(
     let left_idx = (16 * 32 + 6) * 4;
     let right_idx = (16 * 32 + 25) * 4;
     assert!(
-        pic_base.pixels[left_idx] > pic_base.pixels[left_idx + 2] + 80,
+        pic_base.pixels()[left_idx] > pic_base.pixels()[left_idx + 2] + 80,
         "left half should sample red texels, got {:?}",
-        &pic_base.pixels[left_idx..left_idx + 4]
+        &pic_base.pixels()[left_idx..left_idx + 4]
     );
     assert!(
-        pic_base.pixels[right_idx + 2] > pic_base.pixels[right_idx] + 80,
+        pic_base.pixels()[right_idx + 2] > pic_base.pixels()[right_idx] + 80,
         "right half should sample blue texels, got {:?}",
-        &pic_base.pixels[right_idx..right_idx + 4]
+        &pic_base.pixels()[right_idx..right_idx + 4]
     );
 
     // 2. Tangent-space normal map sampling (visualized directly via RenderMode::Normals).
@@ -1150,8 +1199,8 @@ fn mesh_renderer_samples_baked_base_roughness_and_normal_maps_and_catches_plant(
         MeshPictureOpts { alloc: heap(), scratch: heap(), mode: RenderMode::Normals, material_maps: &normal_maps, .. },
     )
     .expect("normal map render");
-    let left_nx = pic_norm.pixels[left_idx];
-    let right_nx = pic_norm.pixels[right_idx];
+    let left_nx = pic_norm.pixels()[left_idx];
+    let right_nx = pic_norm.pixels()[right_idx];
     assert!(
         right_nx > left_nx + 80,
         "tangent-space normal map should tilt left normal -X ({left_nx}) and right normal +X ({right_nx})"
@@ -1189,8 +1238,8 @@ fn mesh_renderer_samples_baked_base_roughness_and_normal_maps_and_catches_plant(
         MeshPictureOpts { alloc: heap(), scratch: heap(), shading: Shading::Studio(mr_studio), material_maps: &mr_maps, .. },
     )
     .expect("metallic_roughness render");
-    let top_luma = luma(&pic_mr.pixels[(6 * 32 + 16) * 4..(6 * 32 + 16) * 4 + 4]);
-    let bot_luma = luma(&pic_mr.pixels[(25 * 32 + 16) * 4..(25 * 32 + 16) * 4 + 4]);
+    let top_luma = luma(&pic_mr.pixels()[(6 * 32 + 16) * 4..(6 * 32 + 16) * 4 + 4]);
+    let bot_luma = luma(&pic_mr.pixels()[(25 * 32 + 16) * 4..(25 * 32 + 16) * 4 + 4]);
     assert!(
         (bot_luma - top_luma).abs() > 25.0,
         "metallic-roughness map must produce distinct shading on top ({top_luma}) vs bottom ({bot_luma})"
@@ -1226,8 +1275,8 @@ fn mesh_renderer_samples_baked_base_roughness_and_normal_maps_and_catches_plant(
         MeshPictureOpts { alloc: heap(), scratch: heap(), .. },
     )
     .expect("no maps");
-    assert_eq!(planted.pixels[..], no_maps.pixels[..], "IgnoreTextures plant should match untextured render");
-    assert_ne!(unplanted.pixels[..], planted.pixels[..], "baked PBR maps must alter output vs IgnoreTextures plant");
+    assert_eq!(planted.pixels(), no_maps.pixels(), "IgnoreTextures plant should match untextured render");
+    assert_ne!(unplanted.pixels(), planted.pixels(), "baked PBR maps must alter output vs IgnoreTextures plant");
 
     // HDR previews use the same maps. Inspect the G-buffer before lighting or
     // tone mapping can hide an inverted axis, a dropped map or a channel swap.
@@ -1273,9 +1322,9 @@ fn mesh_renderer_samples_baked_base_roughness_and_normal_maps_and_catches_plant(
     };
     let rgba = render_mesh_scene(&scene_parts, &MAT, wide, MeshPictureOpts { supersample: 2, ..opts })
         .expect("transparent HDR");
-    assert_eq!(&rgba.pixels[..4], &opts.background);
-    assert_eq!(rgba.pixels[7], 64, "one of four rotated samples hits the quad");
-    assert_eq!(rgba.pixels[5 * 4 + 3], 255);
+    assert_eq!(&rgba.pixels()[..4], &opts.background);
+    assert_eq!(rgba.pixels()[7], 64, "one of four rotated samples hits the quad");
+    assert_eq!(rgba.pixels()[5 * 4 + 3], 255);
 
     // The same quad spans 10 nanometres after scaling. Its face area is
     // below 1e-15 m², yet it still covers the entire camera aperture.
@@ -1359,11 +1408,11 @@ fn compare_diff_and_compose_side_by_side_and_grid() {
     assert!(edited.changed_pixels > 20, "expected many changed pixels, got {}", edited.changed_pixels);
     assert!(edited.changed_fraction > 0.03 && edited.changed_fraction < 1.0);
     // Corner (0, 0) is background in both renders -> muted dark slate in heatmap.
-    let bg_hm = &edited.heatmap.pixels[0..4];
+    let bg_hm = &edited.heatmap.pixels()[0..4];
     assert!(bg_hm[0] < 60 && bg_hm[1] < 70 && bg_hm[2] < 85 && bg_hm[3] == 255, "unchanged pixel should be dark slate: {bg_hm:?}");
     let hot_pixels = edited
         .heatmap
-        .pixels
+        .pixels()
         .chunks_exact(4)
         .filter(|px| px[0] > 150 && px[0] > px[2] + 80)
         .count();
@@ -1392,7 +1441,7 @@ fn compare_diff_and_compose_side_by_side_and_grid() {
 
     let px_at = |pic: &Picture<'_>, x: u32, y: u32| -> [u8; 4] {
         let off = crate::idx((y * pic.width + x) * 4);
-        [pic.pixels[off], pic.pixels[off + 1], pic.pixels[off + 2], pic.pixels[off + 3]]
+        [pic.pixels()[off], pic.pixels()[off + 1], pic.pixels()[off + 2], pic.pixels()[off + 3]]
     };
     for y in 0..24 {
         for x in 0..24 {
@@ -1490,17 +1539,22 @@ fn pbr_shading_with_cc0_textures_smart_wear_and_ground_is_deterministic() {
     };
     let p1 = render_hull(PbrOpts::HANGAR).expect("pbr render 1");
     let p2 = render_hull(PbrOpts::HANGAR).expect("pbr render 2");
-    assert_eq!(p1.pixels[..], p2.pixels[..], "PBR render must be byte-for-byte deterministic");
+    assert_eq!(p1.pixels(), p2.pixels(), "PBR render must be byte-for-byte deterministic");
 
     let p_clean = render_hull(PbrOpts { instance_wear: 0.0, ..PbrOpts::HANGAR }).expect("pbr clean");
-    assert_ne!(p1.pixels[..], p_clean.pixels[..], "SDF smart-material wear must visibly modulate shaded pixels");
+    assert_ne!(p1.pixels(), p_clean.pixels(), "SDF smart-material wear must visibly modulate shaded pixels");
 }
 
 #[test]
 fn prepared_scene_tiled_bands_match_full_frame_bit_for_bit() {
     use blaze_cad_mesh::{MeshOpts, mesh};
     use blaze_cad_out::Material;
-    use blaze_own::Vec as OwnVec;
+
+    fn plane<T: Copy + 'static>(n: usize, value: T) -> LinearGuard<cap::Vec<T>, impl FnOnce(cap::Vec<T>)> {
+        let mut data = work_vec(n, heap()).expect("reserve frame plane");
+        with alloc = heap() { data.try_resize(n, value) }.expect("fill frame plane");
+        data
+    }
 
     let mut g = Graph::new(GraphOpts { alloc: heap(), .. });
     let cube = g.cuboid(BoxOpts { size: [Length::mm(70.0); 3], round: Length::mm(8.0), .. }).expect("cube");
@@ -1535,24 +1589,20 @@ fn prepared_scene_tiled_bands_match_full_frame_bit_for_bit() {
     let pbr = PbrOpts { aperture_radius_mm: 2.5, denoise: true, ao_steps: 4, shadow_samples: 2, ..PbrOpts::STUDIO };
     let n = crate::idx(view.width * view.height);
 
-    let mut hdr_full = std::vec![[0.0f64; 3]; n];
-    let mut gbuf_full = std::vec![GBufferPixel::SKY; n];
-    let mut depth_full = std::vec![f64::INFINITY; n];
+    let mut hdr_full = plane(n, [0.0f64; 3]);
+    let mut gbuf_full = plane(n, GBufferPixel::SKY);
+    let mut depth_full = blaze_own::Vec::from_elem_in(f64::INFINITY, n, heap());
     let st_full = scene_ref
         .render_pbr_rows(view, &params, &pbr, 0, view.height, &mut hdr_full, &mut gbuf_full, &mut depth_full)
         .expect("full band");
-    let mut d_full_own = OwnVec::try_with_capacity_in(n, heap()).unwrap();
-    for d in depth_full {
-        d_full_own.try_push(d).unwrap();
-    }
-    let pic_full = finish_pbr_frame(&mut hdr_full, &gbuf_full, d_full_own, view.width, view.height, &pbr, st_full, heap(), heap())
+    let pic_full = finish_pbr_frame(&mut hdr_full, &gbuf_full, depth_full, view.width, view.height, &pbr, st_full, heap(), heap())
         .expect("finish full");
 
     let mid = view.height / 2;
     let split = crate::idx(mid * view.width);
-    let mut hdr_tiled = std::vec![[0.0f64; 3]; n];
-    let mut gbuf_tiled = std::vec![GBufferPixel::SKY; n];
-    let mut depth_tiled = std::vec![f64::INFINITY; n];
+    let mut hdr_tiled = plane(n, [0.0f64; 3]);
+    let mut gbuf_tiled = plane(n, GBufferPixel::SKY);
+    let mut depth_tiled = blaze_own::Vec::from_elem_in(f64::INFINITY, n, heap());
     let (h0, h1) = hdr_tiled.split_at_mut(split);
     let (g0, g1) = gbuf_tiled.split_at_mut(split);
     let (d0, d1) = depth_tiled.split_at_mut(split);
@@ -1561,14 +1611,10 @@ fn prepared_scene_tiled_bands_match_full_frame_bit_for_bit() {
     let mut st_sum = st0;
     st_sum.rays += st1.rays;
     st_sum.hits += st1.hits;
-    let mut d_tiled_own = OwnVec::try_with_capacity_in(n, heap()).unwrap();
-    for d in depth_tiled {
-        d_tiled_own.try_push(d).unwrap();
-    }
-    let pic_tiled = finish_pbr_frame(&mut hdr_tiled, &gbuf_tiled, d_tiled_own, view.width, view.height, &pbr, st_sum, heap(), heap())
+    let pic_tiled = finish_pbr_frame(&mut hdr_tiled, &gbuf_tiled, depth_tiled, view.width, view.height, &pbr, st_sum, heap(), heap())
         .expect("finish tiled");
 
-    assert_eq!(pic_full.pixels[..], pic_tiled.pixels[..], "tiled parallel bands must match full frame bit-for-bit");
+    assert_eq!(pic_full.pixels(), pic_tiled.pixels(), "tiled parallel bands must match full frame bit-for-bit");
 }
 
 #[test]
@@ -1604,7 +1650,7 @@ fn quad_preview_deterministic_and_ink_overlay() {
     let expected_dim = 2 * (48 + 2 * PANEL_BORDER_PX) + 6;
     assert_eq!(pic_a.width, expected_dim);
     assert_eq!(pic_a.height, expected_dim);
-    assert_eq!(&*pic_a.pixels, &*pic_b.pixels, "quad_preview must be byte-for-byte deterministic");
+    assert_eq!(pic_a.pixels(), pic_b.pixels(), "quad_preview must be byte-for-byte deterministic");
 
     let png_a = pic_a.png(png_opts()).expect("encode png a");
     let png_b = pic_b.png(png_opts()).expect("encode png b");

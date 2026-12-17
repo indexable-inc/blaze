@@ -110,7 +110,7 @@ pub fn subdivide_cloth_loop<'a>(
             push(&mut half_edges, HalfEdge { r_lo, r_hi, raw_lo, raw_hi, r_opp: ropp, tri: ti, fab })?;
         }
     }
-    half_edges.sort_unstable_by(|x, y| {
+    half_edges.as_mut_slice().sort_unstable_by(|x, y| {
         (x.r_lo, x.r_hi, x.raw_lo, x.raw_hi, x.tri).cmp(&(y.r_lo, y.r_hi, y.raw_lo, y.raw_hi, y.tri))
     });
 
@@ -159,8 +159,8 @@ pub fn subdivide_cloth_loop<'a>(
         remaining = remaining.get(n..).ok_or(ClothError::Invalid("Loop welded edge tail"))?;
         let r_lo = idx(e0.r_lo);
         let r_hi = idx(e0.r_hi);
-        *at_mut(&mut is_cloth_root, r_lo)? = true;
-        *at_mut(&mut is_cloth_root, r_hi)? = true;
+        *at_mut(is_cloth_root.as_mut_slice(), r_lo)? = true;
+        *at_mut(is_cloth_root.as_mut_slice(), r_hi)? = true;
 
         let p_lo = at(&mesh.positions, r_lo)?;
         let p_hi = at(&mesh.positions, r_hi)?;
@@ -169,7 +169,7 @@ pub fn subdivide_cloth_loop<'a>(
 
         // Only a pair of faces with matching material and sufficiently close normals can be smooth.
         let smooth_opposites = if let [left, right] = group {
-            let dot_n = at(&face_nrm, left.tri)?.dot(at(&face_nrm, right.tri)?);
+            let dot_n = at(face_nrm.as_slice(), left.tri)?.dot(at(face_nrm.as_slice(), right.tri)?);
             (left.fab == right.fab && dot_n >= crease_cos_threshold).then_some((left.r_opp, right.r_opp))
         } else {
             None
@@ -185,13 +185,13 @@ pub fn subdivide_cloth_loop<'a>(
 
         // Each degree is bounded by the number of half-edges (at most MAX_ELEMENTS).
         for (root, neighbor) in [(r_lo, p_hi), (r_hi, p_lo)] {
-            let sum = at_mut(&mut smooth_sum, root)?;
+            let sum = at_mut(smooth_sum.as_mut_slice(), root)?;
             *sum = *sum + neighbor;
-            *at_mut(&mut smooth_deg, root)? += 1;
+            *at_mut(smooth_deg.as_mut_slice(), root)? += 1;
             if smooth_opposites.is_none() {
-                let crease = at_mut(&mut crease_sum, root)?;
+                let crease = at_mut(crease_sum.as_mut_slice(), root)?;
                 *crease = *crease + neighbor;
-                *at_mut(&mut crease_deg, root)? += 1;
+                *at_mut(crease_deg.as_mut_slice(), root)? += 1;
             }
         }
 
@@ -231,25 +231,25 @@ pub fn subdivide_cloth_loop<'a>(
             push(&mut edge_table, EdgeInfo { lo: es.raw_lo, hi: es.raw_hi, mid_vert })?;
         }
     }
-    edge_table.sort_unstable_by(|a, b| (a.lo, a.hi).cmp(&(b.lo, b.hi)));
+    edge_table.as_mut_slice().sort_unstable_by(|a, b| (a.lo, a.hi).cmp(&(b.lo, b.hi)));
 
     // 4. Update even (original) cloth vertices on canonical welded roots using Loop smooth /
     //    crease / corner rules, then synchronize every UV-split seam twin bit-for-bit!
     for i in 0..n_verts {
         let r = mesh.weld_rep.get(i).copied().map(idx).unwrap_or(i);
-        if r != i || !at(&is_cloth_root, r)? || at(&mesh.rigid_anchor, r)?.is_some() {
+        if r != i || !at(is_cloth_root.as_slice(), r)? || at(&mesh.rigid_anchor, r)?.is_some() {
             continue;
         }
         let p = at(&mesh.positions, r)?;
-        let cdeg = at(&crease_deg, r)?;
+        let cdeg = at(crease_deg.as_slice(), r)?;
         if cdeg == 0 {
-            let n = at(&smooth_deg, r)?;
+            let n = at(smooth_deg.as_slice(), r)?;
             if n >= 3 {
                 let beta = if n == 3 { 3.0 / 16.0 } else { 3.0 / (8.0 * f64::from(n)) };
-                *at_mut(&mut out.columns_mut().positions, r)? = p * (1.0 - f64::from(n) * beta) + at(&smooth_sum, r)? * beta;
+                *at_mut(&mut out.columns_mut().positions, r)? = p * (1.0 - f64::from(n) * beta) + at(smooth_sum.as_slice(), r)? * beta;
             }
         } else if cdeg == 2 {
-            *at_mut(&mut out.columns_mut().positions, r)? = p * 0.75 + at(&crease_sum, r)? * 0.125;
+            *at_mut(&mut out.columns_mut().positions, r)? = p * 0.75 + at(crease_sum.as_slice(), r)? * 0.125;
         }
     }
     for i in 0..n_verts {
@@ -262,10 +262,10 @@ pub fn subdivide_cloth_loop<'a>(
     let find_mid = |u: u32, v: u32| -> Result<u32, ClothError> {
         let (lo, hi) = if u < v { (u, v) } else { (v, u) };
         let key = (lo, hi);
-        let Ok(pos) = edge_table.binary_search_by(|e| (e.lo, e.hi).cmp(&key)) else {
+        let Ok(pos) = edge_table.as_slice().binary_search_by(|e| (e.lo, e.hi).cmp(&key)) else {
             return Err(ClothError::Invalid("missing Loop edge midpoint"));
         };
-        Ok(at(&edge_table, pos)?.mid_vert)
+        Ok(at(edge_table.as_slice(), pos)?.mid_vert)
     };
 
     // 5. Emit 4 subdivided triangles per cloth triangle, and pass hardware triangles straight through.

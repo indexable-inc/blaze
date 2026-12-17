@@ -155,7 +155,7 @@ impl MeshDigest {
         }
         let mut tris: V<'_, [u8; 32]> = V::try_with_capacity_in(view.triangles().len(), scratch)?;
         for ((tri, part), role) in view.triangles().iter().zip(view.parts()).zip(view.roles()) {
-            let h = rows3(&vertex_hash, *tri)?;
+            let h = rows3(vertex_hash.as_slice(), *tri)?;
             let mut f = Feed::keyed(&tri_key);
             for corner in crate::weld::least_first(h) {
                 f.bytes(&corner);
@@ -164,21 +164,21 @@ impl MeshDigest {
             f.u32(role.0);
             push(&mut tris, f.finish())?;
         }
-        tris.sort_unstable();
+        tris.as_mut_slice().sort_unstable();
         let mut creases: V<'_, [[u8; 32]; 2]> = V::try_with_capacity_in(view.creases().len(), scratch)?;
         for edge in view.creases() {
-            let a = item(&vertex_hash, edge.lo().index())?;
-            let b = item(&vertex_hash, edge.hi().index())?;
+            let a = item(vertex_hash.as_slice(), edge.lo().index())?;
+            let b = item(vertex_hash.as_slice(), edge.hi().index())?;
             push(&mut creases, if a <= b { [a, b] } else { [b, a] })?;
         }
-        creases.sort_unstable();
+        creases.as_mut_slice().sort_unstable();
         let mut f = Feed::new(UNORDERED);
         f.u64(count(tris.len()));
-        for h in tris.iter() {
+        for h in tris.as_slice().iter() {
             f.bytes(h);
         }
         f.u64(count(creases.len()));
-        for hash in creases.iter().flatten() {
+        for hash in creases.as_slice().iter().flatten() {
             f.bytes(hash);
         }
         Ok(MeshDigest(f.finish()))

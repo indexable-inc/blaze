@@ -177,7 +177,7 @@ fn simulate_weld_clearance_determinism_glb_and_preview() {
     assert!(svg_str.contains("<svg") && svg_str.contains("front") && svg_str.contains("back"));
 
     let (cyl_p, cyl_t) = make_cylinder_mesh(0.062, -0.05, 0.35, alloc);
-    let cyl_col = MeshCollider::build(&cyl_p, &cyl_t, false, alloc).unwrap();
+    let cyl_col = MeshCollider::build(cyl_p.as_slice(), cyl_t.as_slice(), false, alloc).unwrap();
     let meshes = [&cyl_col];
     let offsets = [0.001];
     let unified = UnifiedCollider { meshes: &meshes, cad_tapes: &[], mesh_offsets: &offsets };
@@ -221,8 +221,8 @@ fn simulate_weld_clearance_determinism_glb_and_preview() {
 
     // Render deterministic studio preview PNG via blaze-cad-picture!
     let png_bytes = render_studio_preview_png(
-        &cyl_p,
-        &cyl_t,
+        cyl_p.as_slice(),
+        cyl_t.as_slice(),
         &[],
         &[],
         &garment,
@@ -268,7 +268,7 @@ fn c_ipc_barrier_math_and_vt_repulsion() {
     for &p in mesh.pos.iter() {
         crate::push(&mut prev, p).unwrap();
     }
-    let stats = project_ipc_barriers(&mut mesh, &prev, IpcOpts { d_hat: Length::mm(4.0), .. }, alloc).unwrap();
+    let stats = project_ipc_barriers(&mut mesh, prev.as_slice(), IpcOpts { d_hat: Length::mm(4.0), .. }, alloc).unwrap();
     assert!(stats.vt_contacts > 0, "expected active VT barrier contacts, got {stats:?}");
     let z_a = mesh.pos[0].z;
     let z_b = mesh.pos[blaze_int::idx(mesh.panels[1].vert_start)].z;
@@ -391,8 +391,8 @@ fn adaptive_remesh_and_internal_seam_and_cad_gear_and_morph_glb() {
         crate::push(&mut d_crouch, Vec3::new(0.0, -0.001, 0.0005)).unwrap();
     }
     let morphs = [
-        MorphTarget { name: "rifle_aim", position_deltas: &d_rifle },
-        MorphTarget { name: "crouch", position_deltas: &d_crouch },
+        MorphTarget { name: "rifle_aim", position_deltas: d_rifle.as_slice() },
+        MorphTarget { name: "crouch", position_deltas: d_crouch.as_slice() },
     ];
     let glb1 = write_skinned_glb_with_morphs(&garment, &ps.fabrics, &[], &[], &[], &morphs, alloc, alloc).unwrap();
     let glb2 = write_skinned_glb_with_morphs(&garment, &ps.fabrics, &[], &[], &[], &morphs, alloc, alloc).unwrap();
@@ -412,7 +412,7 @@ fn garment_integrity_passes_subdivided_seams_and_catches_planted_tears_and_spike
 
     let patterns = make_test_tube_pattern(alloc, false);
     let (cyl_p, cyl_t) = make_cylinder_mesh(0.062, -0.05, 0.35, alloc);
-    let cyl_col = MeshCollider::build(&cyl_p, &cyl_t, false, alloc).unwrap();
+    let cyl_col = MeshCollider::build(cyl_p.as_slice(), cyl_t.as_slice(), false, alloc).unwrap();
     let meshes = [&cyl_col];
     let offsets = [0.001];
     let unified = UnifiedCollider { meshes: &meshes, cad_tapes: &[], mesh_offsets: &offsets };
@@ -444,8 +444,8 @@ fn garment_integrity_passes_subdivided_seams_and_catches_planted_tears_and_spike
     for _ in 0..subdiv.positions.len() {
         crate::push(&mut bad_deltas, Vec3::ZERO).unwrap();
     }
-    bad_deltas[twin] = Vec3::new(0.0, 0.002, 0.0);
-    let err_morph = verify_garment_integrity(&subdiv, None, &[&bad_deltas], GarmentIntegrityOpts::default());
+    bad_deltas.as_mut_slice()[twin] = Vec3::new(0.0, 0.002, 0.0);
+    let err_morph = verify_garment_integrity(&subdiv, None, &[bad_deltas.as_slice()], GarmentIntegrityOpts::default());
     assert!(matches!(err_morph, Err(GarmentIntegrityFinding::SeamMorphSplit { .. })), "expected SeamMorphSplit, got {err_morph:?}");
 
     // 4. Plant a 140 mm stray vertex spike -> MUST FAIL with MeshSpikeDetected!
@@ -696,12 +696,12 @@ fn pose_sweep_flags_first_lining_breakthrough_and_pocket_pull_away_and_catches_p
     for (ti, &[a, b, c]) in garment.triangles.iter().enumerate() {
         if garment.tri_panel[ti] == inner_pid {
             for v in [blaze_int::idx(a), blaze_int::idx(b), blaze_int::idx(c)] {
-                is_inner_vert[v] = true;
+                is_inner_vert.as_mut_slice()[v] = true;
             }
         }
         if garment.tri_panel[ti] == pocket_pid {
             for v in [blaze_int::idx(a), blaze_int::idx(b), blaze_int::idx(c)] {
-                is_pocket_vert[v] = true;
+                is_pocket_vert.as_mut_slice()[v] = true;
             }
         }
     }
@@ -717,8 +717,8 @@ fn pose_sweep_flags_first_lining_breakthrough_and_pocket_pull_away_and_catches_p
 
     // 2. Planted lining breakthrough: inner undershirt pushes outward -Z by 24 mm * phase
     //    (10 mm gap -> frame 3 = 9.0 mm still inside, frame 4 = 12.0 mm -> +2.0 mm breakthrough!).
-    let bt_deltas = panel_deltas(&is_inner_vert, -0.024);
-    let rep_bt = sweep(&[SweepMotion::Sitting], &[(&bt_deltas, 1.0)]);
+    let bt_deltas = panel_deltas(is_inner_vert.as_slice(), -0.024);
+    let rep_bt = sweep(&[SweepMotion::Sitting], &[(bt_deltas.as_slice(), 1.0)]);
     assert!(!rep_bt.passed, "expected LayerBreakthrough failure");
     let hit_bt = rep_bt.first_failure.expect("first breakthrough hit");
     assert_eq!(hit_bt.motion, SweepMotion::Sitting);
@@ -743,13 +743,13 @@ fn pose_sweep_flags_first_lining_breakthrough_and_pocket_pull_away_and_catches_p
         }
     }
     // Plant control: IgnoreLayerBreakthrough MUST miss this planted breakthrough!
-    let planted_bt = planted(SweepMotion::Sitting, &bt_deltas, PoseSweepPlant::IgnoreLayerBreakthrough);
+    let planted_bt = planted(SweepMotion::Sitting, bt_deltas.as_slice(), PoseSweepPlant::IgnoreLayerBreakthrough);
     assert!(planted_bt.passed, "IgnoreLayerBreakthrough control should mask breakthrough");
 
     // 3. Planted pocket pull-away: pocket pulls outward -Z by 9.6 mm * phase
     //    (max_pocket_pull_away = 2.5 mm -> frame 2 = 2.4 mm clean, frame 3 = 3.6 mm fails!).
-    let pk_deltas = panel_deltas(&is_pocket_vert, -0.0096);
-    let rep_pk = sweep(&[SweepMotion::Reaching], &[(&pk_deltas, 1.0)]);
+    let pk_deltas = panel_deltas(is_pocket_vert.as_slice(), -0.0096);
+    let rep_pk = sweep(&[SweepMotion::Reaching], &[(pk_deltas.as_slice(), 1.0)]);
     assert!(!rep_pk.passed, "expected PocketPullAway failure");
     let hit_pk = rep_pk.first_failure.expect("first pocket pull-away hit");
     assert_eq!(hit_pk.motion, SweepMotion::Reaching);
@@ -771,13 +771,13 @@ fn pose_sweep_flags_first_lining_breakthrough_and_pocket_pull_away_and_catches_p
         }
     }
     // Plant control: IgnorePocketPullAway MUST miss this planted pull-away!
-    let planted_pk = planted(SweepMotion::Reaching, &pk_deltas, PoseSweepPlant::IgnorePocketPullAway);
+    let planted_pk = planted(SweepMotion::Reaching, pk_deltas.as_slice(), PoseSweepPlant::IgnorePocketPullAway);
     assert!(planted_pk.passed, "IgnorePocketPullAway control should mask pull-away");
 
     // 4. Planted body penetration: inner undershirt pushes inward +Z by 28 mm * phase
     //    (12 mm clearance -> frame 3 = 10.5 mm clean, frame 4 = 14.0 mm -> 2.0 mm penetration!).
-    let pen_deltas = panel_deltas(&is_inner_vert, 0.028);
-    let rep_pen = sweep(&[SweepMotion::Crouching], &[(&pen_deltas, 1.0)]);
+    let pen_deltas = panel_deltas(is_inner_vert.as_slice(), 0.028);
+    let rep_pen = sweep(&[SweepMotion::Crouching], &[(pen_deltas.as_slice(), 1.0)]);
     assert!(!rep_pen.passed, "expected BodyPenetration failure");
     let hit_pen = rep_pen.first_failure.expect("first penetration hit");
     assert_eq!(hit_pen.motion, SweepMotion::Crouching);
@@ -787,7 +787,7 @@ fn pose_sweep_flags_first_lining_breakthrough_and_pocket_pull_away_and_catches_p
         SweepFailureKind::BodyPenetration { panel_id, .. } if panel_id == inner_pid
     ));
     // Plant control: IgnoreBodyPenetration MUST miss this planted penetration!
-    let planted_pen = planted(SweepMotion::Crouching, &pen_deltas, PoseSweepPlant::IgnoreBodyPenetration);
+    let planted_pen = planted(SweepMotion::Crouching, pen_deltas.as_slice(), PoseSweepPlant::IgnoreBodyPenetration);
     assert!(planted_pen.passed, "IgnoreBodyPenetration control should mask body penetration");
 }
 
@@ -855,16 +855,16 @@ fn named_panels_ray_click_inspector_and_glb_round_trip() {
     for (ti, &[a, b, c]) in garment.triangles.iter().enumerate() {
         if garment.tri_panel[ti] == inner_pid {
             for v in [blaze_int::idx(a), blaze_int::idx(b), blaze_int::idx(c)] {
-                if !moved[v] {
-                    moved[v] = true;
-                    posed[v].z -= 0.014; // -0.072 -> -0.086 (4 mm in front of -0.082 jacket!)
+                if !moved.as_slice()[v] {
+                    moved.as_mut_slice()[v] = true;
+                    posed.as_mut_slice()[v].z -= 0.014; // -0.072 -> -0.086 (4 mm in front of -0.082 jacket!)
                 }
             }
         }
     }
     let click_inv = guarded(inspect_garment_ray(
         &garment,
-        Some(&posed),
+        Some(posed.as_slice()),
         &ps.fabrics,
         Vec3::new(0.0, 0.08, -0.50),
         Vec3::new(0.0, 0.0, 1.0),
@@ -948,10 +948,10 @@ fn fabric_grain_rest_strain_independent_of_texture_uvs_and_knee_gather() {
     // Build bent knee body cylinder collider (radius = 0.052 m) and bent trouser positions.
     let (raw_body_p, body_t) = make_cylinder_mesh(0.052, 0.0, 0.32, alloc);
     let mut bent_body_p = crate::Scratch::new(alloc);
-    for &p in raw_body_p.iter() {
+    for &p in raw_body_p.as_slice().iter() {
         crate::push(&mut bent_body_p, bend_knee(p, 0.0)).unwrap();
     }
-    let bent_body_col = MeshCollider::build(&bent_body_p, &body_t, false, alloc).unwrap();
+    let bent_body_col = MeshCollider::build(bent_body_p.as_slice(), body_t.as_slice(), false, alloc).unwrap();
 
     let mut bent_pos = crate::Scratch::new(alloc);
     for &p in garment.positions.iter() {
@@ -959,7 +959,7 @@ fn fabric_grain_rest_strain_independent_of_texture_uvs_and_knee_gather() {
     }
 
     // 1. Measure baseline cloth strain from grain-aligned physical `rest_pos_m`.
-    let rep1 = guarded(measure_cloth_strain(&garment, Some(&bent_pos), 1.03, 0.95, alloc).unwrap(), alloc);
+    let rep1 = guarded(measure_cloth_strain(&garment, Some(bent_pos.as_slice()), 1.03, 0.95, alloc).unwrap(), alloc);
     assert!(rep1.taut_count > 0, "expected taut front-of-knee triangles, got {rep1:?}", rep1 = (rep1.taut_count, rep1.max_warp_stretch));
     assert!(rep1.compressed_count > 0, "expected compressed rear-of-knee triangles");
     assert!(rep1.max_warp_stretch > 1.05, "expected taut warp_stretch > 1.05, got {}", rep1.max_warp_stretch);
@@ -980,7 +980,7 @@ fn fabric_grain_rest_strain_independent_of_texture_uvs_and_knee_gather() {
         [1.25, -0.75],
     )
     .unwrap();
-    let rep2 = guarded(measure_cloth_strain(&garment, Some(&bent_pos), 1.03, 0.95, alloc).unwrap(), alloc);
+    let rep2 = guarded(measure_cloth_strain(&garment, Some(bent_pos.as_slice()), 1.03, 0.95, alloc).unwrap(), alloc);
     assert_eq!(rep1.triangles.len(), rep2.triangles.len());
     assert_eq!(rep1.taut_count, rep2.taut_count);
     assert_eq!(rep1.compressed_count, rep2.compressed_count);
@@ -1001,7 +1001,7 @@ fn fabric_grain_rest_strain_independent_of_texture_uvs_and_knee_gather() {
     // 3. Planted-bug control: `GrainPlant::UseTextureUvsInsteadOfRest` MUST be caught!
     let rep_planted = guarded(measure_cloth_strain_planted(
         &garment,
-        Some(&bent_pos),
+        Some(bent_pos.as_slice()),
         1.03,
         0.95,
         alloc,
@@ -1024,7 +1024,7 @@ fn fabric_grain_rest_strain_independent_of_texture_uvs_and_knee_gather() {
     // 5. Verify `relax_compression_zones` reduces rear-knee bulk while keeping front taut & body-clear!
     let relaxed = guarded(relax_compression_zones(
         &garment,
-        &bent_pos,
+        bent_pos.as_slice(),
         Some(&bent_body_col),
         KneeGatherOpts {
             iterations: 14,
@@ -1040,7 +1040,7 @@ fn fabric_grain_rest_strain_independent_of_texture_uvs_and_knee_gather() {
     for i in 0..garment.positions.len() {
         let p0 = garment.positions[i];
         if p0.z > 0.04 && (p0.y - 0.16).abs() < 0.06 {
-            before_rear_bulk += bent_body_col.query(bent_pos[i]).signed_dist;
+            before_rear_bulk += bent_body_col.query(bent_pos.as_slice()[i]).signed_dist;
             after_rear_bulk += bent_body_col.query(relaxed[i]).signed_dist;
             rear_cnt += 1;
         }

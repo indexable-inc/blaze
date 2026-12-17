@@ -315,7 +315,7 @@ pub struct Meshed<'a> {
 impl Meshed<'_> {
     /// Piece keys in canonical order and whether the run recomputed each piece.
     pub fn keys(&self) -> &[(RegionKey, bool)] {
-        &self.keys
+        self.keys.as_slice()
     }
 
     /// The mesh with its proof, or the original verified geometry if the public mesh
@@ -647,7 +647,7 @@ fn zone_index<'s>(zones: &[FeatureZone], s: Alloc<'s>) -> Result<V<'s, ZoneNode>
     // Every partition consumes exactly one pivot.
     for _ in 0..zones.len() {
         let Some((lo, hi)) = ranges.pop() else { break };
-        let range = ids.get_mut(lo..hi).ok_or(MeshError::OutOfRange)?;
+        let range = ids.as_mut_slice().get_mut(lo..hi).ok_or(MeshError::OutOfRange)?;
         let (&first, rest) = range.split_first().ok_or(MeshError::OutOfRange)?;
         let mut bounds = zones.get(first).ok_or(MeshError::OutOfRange)?.region.aabb();
         for &id in rest {
@@ -797,7 +797,7 @@ fn contour<'a>(
         if stats.boxes >= o.most_cells {
             return Err(MeshError::TooManyCells { most: o.most_cells });
         }
-        let cur = if tidx == 0 { t } else { tapes.get(tidx - 1).ok_or(MeshError::OutOfRange)? };
+        let cur = if tidx == 0 { t } else { tapes.as_slice().get(tidx - 1).ok_or(MeshError::OutOfRange)? };
         count_evals(&mut stats.boxes, &mut stats.work, 1, eval_count(cur.len())?)?;
         let (iv, ch_e) = eval_box_with(cur, &cell_box(c, sh, 0), &mut sc, NoPlant)?;
         if spans_zero(iv) {
@@ -847,9 +847,9 @@ fn contour<'a>(
         Ok(())
     };
 
-    for &rc in root_cells.iter() {
+    for &rc in root_cells.as_slice() {
         visit(rc, root, 0, &mut stack)?;
-        while let Some(top) = stack.last_mut() {
+        while let Some(top) = stack.as_mut_slice().last_mut() {
             if top.next_child == 8 {
                 stack.pop();
                 continue;
@@ -862,14 +862,14 @@ fn contour<'a>(
             visit(c, child_shift, tidx, &mut stack)?;
         }
     }
-    kept_pieces.sort_unstable_by_key(|&(c, _)| c);
+    kept_pieces.as_mut_slice().sort_unstable_by_key(|&(c, _)| c);
     let mut cells: V<'_, [i64; 3]> = V::try_with_capacity_in(kept_pieces.len(), s)?;
     let mut region_tidx: V<'_, usize> = V::try_with_capacity_in(kept_pieces.len(), s)?;
     let mut region_digests: V<'_, Digest> = V::try_with_capacity_in(kept_pieces.len(), s)?;
-    for &(c, tidx) in kept_pieces.iter() {
+    for &(c, tidx) in kept_pieces.as_slice() {
         push(&mut cells, c)?;
         push(&mut region_tidx, tidx)?;
-        let rt = if tidx == 0 { t } else { tapes.get(tidx - 1).ok_or(MeshError::OutOfRange)? };
+        let rt = if tidx == 0 { t } else { tapes.as_slice().get(tidx - 1).ok_or(MeshError::OutOfRange)? };
         push(&mut region_digests, rt.digest())?;
     }
     let grid = Grid { leaf, piece, feature };
@@ -892,41 +892,41 @@ fn contour<'a>(
     let mut hits: V<'_, usize> = V::try_with_capacity_in(o.zones.len().min(ZONE_RESERVE), s)?;
     let mut piece_digests: V<'_, Digest> = V::try_with_capacity_in(cells.len(), s)?;
     let mut piece_has_zone: V<'_, bool> = V::try_with_capacity_in(cells.len(), s)?;
-    for (n, &p) in cells.iter().enumerate() {
+    for (n, &p) in cells.as_slice().iter().enumerate() {
         let mut touched = false;
         if !o.zones.is_empty() {
             let pbox = cell_box(p, piece, leaf_nm);
             let mut zh = Hasher::new();
-            zh.update(region_digests.get(n).ok_or(MeshError::OutOfRange)?);
+            zh.update(region_digests.as_slice().get(n).ok_or(MeshError::OutOfRange)?);
             if leaf != base_leaf {
                 zh.update(&base_leaf.to_le_bytes());
             }
             // At most one visit per zone.
             hits.clear();
-            visit_zones(&zone_nodes, o.zones, &pbox, |zi| push(&mut hits, zi).map_err(MeshError::Alloc))?;
-            hits.sort_unstable();
-            for &zi in hits.iter() {
+            visit_zones(zone_nodes.as_slice(), o.zones, &pbox, |zi| push(&mut hits, zi).map_err(MeshError::Alloc))?;
+            hits.as_mut_slice().sort_unstable();
+            for &zi in hits.as_slice() {
                 let z = o.zones.get(zi).ok_or(MeshError::OutOfRange)?;
                 touched = true;
-                let (zf, zl) = item(&zone_shifts, zi)?;
+                let (zf, zl) = item(zone_shifts.as_slice(), zi)?;
                 hash_zone_into(&mut zh, z, zf, zl);
             }
             if touched || leaf != base_leaf {
                 push(&mut piece_digests, zh.finalize())?;
             } else {
-                push(&mut piece_digests, item(&region_digests, n)?)?;
+                push(&mut piece_digests, item(region_digests.as_slice(), n)?)?;
             }
         } else {
-            push(&mut piece_digests, item(&region_digests, n)?)?;
+            push(&mut piece_digests, item(region_digests.as_slice(), n)?)?;
         }
         push(&mut piece_has_zone, touched)?;
     }
     let key_without_tol = plant.has(ContourPlant::KeyWithoutTolerance);
     let uniform = plant.has(ContourPlant::NoResidualTest);
     let own = |n: usize| -> Result<RegionKey, MeshError> {
-        let [x, y, z] = item(&cells, n)?;
+        let [x, y, z] = item(cells.as_slice(), n)?;
         Ok(RegionKey {
-            tape: item(&piece_digests, n)?,
+            tape: item(piece_digests.as_slice(), n)?,
             cell: [x << piece, y << piece, z << piece, (x + 1) << piece, (y + 1) << piece, (z + 1) << piece],
             // Every piece in this contour run bisects shared boundary crossings at `leaf_nm`, so
             // `RegionKey.leaf_nm` must record `leaf_nm` (never a coarser local settle leaf) so
@@ -945,24 +945,24 @@ fn contour<'a>(
     let mut tree_stack: V<'_, Cell> = V::new_in(s);
     let mut spans: V<'_, (usize, usize)> = V::try_with_capacity_in(cells.len(), s)?;
     let base_grid = Grid { leaf: base_leaf, piece, feature };
-    for (n, &p) in cells.iter().enumerate() {
+    for (n, &p) in cells.as_slice().iter().enumerate() {
         let key = own(n)?;
         let start = tree.len();
         if let Some(kept) = cache.as_deref().and_then(|c| c.tree(&key)) {
             extend(&mut tree, kept)?;
             stats.trees_reused += 1;
         } else {
-            let tidx = item(&region_tidx, n)?;
-            let rt = if tidx == 0 { t } else { tapes.get(tidx - 1).ok_or(MeshError::OutOfRange)? };
-            let zones_slice: &[FeatureZone] = if item(&piece_has_zone, n)? { o.zones } else { &[] };
-            let nodes: &[ZoneNode] = if item(&piece_has_zone, n)? { &zone_nodes } else { &[] };
+            let tidx = item(region_tidx.as_slice(), n)?;
+            let rt = if tidx == 0 { t } else { tapes.as_slice().get(tidx - 1).ok_or(MeshError::OutOfRange)? };
+            let zones_slice: &[FeatureZone] = if item(piece_has_zone.as_slice(), n)? { o.zones } else { &[] };
+            let nodes: &[ZoneNode] = if item(piece_has_zone.as_slice(), n)? { zone_nodes.as_slice() } else { &[] };
             piece_tree(
                 rt,
                 p,
                 &base_grid,
                 zones_slice,
                 nodes,
-                &zone_shifts,
+                zone_shifts.as_slice(),
                 uniform,
                 &mut tree,
                 &mut tree_stack,
@@ -971,7 +971,7 @@ fn contour<'a>(
                 o.most_cells,
             )?;
             if let Some(c) = cache.as_deref_mut() {
-                if !c.put_tree(key, tree.get(start..).ok_or(MeshError::OutOfRange)?)? {
+                if !c.put_tree(key, tree.as_slice().get(start..).ok_or(MeshError::OutOfRange)?)? {
                     stats.not_stored += 1;
                 }
             }
@@ -986,8 +986,8 @@ fn contour<'a>(
     let mut stopped: V<'_, Cell> = V::new_in(s);
     let mut ps = PieceScratch::new(s);
     let mut far = 0.0f64;
-    for (n, &p) in cells.iter().enumerate() {
-        let (around_digest, nb_indices, nb_count) = around_and_neighbours(&cells, &piece_digests, p)?;
+    for (n, &p) in cells.as_slice().iter().enumerate() {
+        let (around_digest, nb_indices, nb_count) = around_and_neighbours(cells.as_slice(), piece_digests.as_slice(), p)?;
         let key = RegionKey { around: around_digest, ..own(n)? };
         stats.pieces += 1;
         if let Some((tris, piece_far)) = cache.as_deref().and_then(|c| c.piece(&key)) {
@@ -1000,8 +1000,8 @@ fn contour<'a>(
         }
         stopped.clear();
         ps.local_splits.clear();
-        let (a, z) = item(&spans, n)?;
-        for tc in tree.get(a..z).ok_or(MeshError::OutOfRange)? {
+        let (a, z) = item(spans.as_slice(), n)?;
+        for tc in tree.as_slice().get(a..z).ok_or(MeshError::OutOfRange)? {
             if tc.split {
                 push(&mut ps.local_splits, tc.cell)?;
             } else {
@@ -1009,24 +1009,24 @@ fn contour<'a>(
             }
         }
         for &nb in nb_indices.get(..nb_count).ok_or(MeshError::OutOfRange)? {
-            let (na, nz) = item(&spans, nb)?;
-            for tc in tree.get(na..nz).ok_or(MeshError::OutOfRange)? {
+            let (na, nz) = item(spans.as_slice(), nb)?;
+            for tc in tree.as_slice().get(na..nz).ok_or(MeshError::OutOfRange)? {
                 if tc.split {
                     push(&mut ps.local_splits, tc.cell)?;
                 }
             }
         }
-        ps.local_splits.sort_unstable();
+        ps.local_splits.as_mut_slice().sort_unstable();
         stats.leaves = stats.leaves.checked_add(eval_count(stopped.len())?).ok_or(MeshError::OutOfRange)?;
         let start = soup.len();
-        let tidx = item(&region_tidx, n)?;
-        let rt = if tidx == 0 { t } else { tapes.get(tidx - 1).ok_or(MeshError::OutOfRange)? };
-        let piece_far = piece_triangles(rt, &stopped, &grid, &mut soup, most_triangles, &mut ps, &mut sc, &mut stats)?;
+        let tidx = item(region_tidx.as_slice(), n)?;
+        let rt = if tidx == 0 { t } else { tapes.as_slice().get(tidx - 1).ok_or(MeshError::OutOfRange)? };
+        let piece_far = piece_triangles(rt, stopped.as_slice(), &grid, &mut soup, most_triangles, &mut ps, &mut sc, &mut stats)?;
         far = far.max(piece_far);
         stats.recomputed += 1;
         push(&mut keys, (key, true))?;
         if let Some(c) = cache.as_deref_mut() {
-            if !c.put(key, soup.get(start..).ok_or(MeshError::OutOfRange)?, piece_far)? {
+            if !c.put(key, soup.as_slice().get(start..).ok_or(MeshError::OutOfRange)?, piece_far)? {
                 stats.not_stored += 1;
             }
         }
@@ -1036,7 +1036,7 @@ fn contour<'a>(
     let parts = filled(soup.len(), PartId(0), s)?;
     let roles = filled(soup.len(), MaterialRole(0), s)?;
     let welded = weld(
-        Soup { corners: &soup, parts: &parts, roles: &roles },
+        Soup { corners: soup.as_slice(), parts: parts.as_slice(), roles: roles.as_slice() },
         WeldOpts { twins: Twins::Keep, limits: o.limits, alloc: o.alloc, scratch: s },
     )
     .map_err(MeshError::Weld)?;
@@ -1664,7 +1664,7 @@ fn resolve_crossings_batch(
     let leaf = grid_float(leaf_nm);
     ps.c_states.clear();
     ps.c_active.clear();
-    for (i, sg) in ps.segs.iter().enumerate() {
+    for (i, sg) in ps.segs.as_slice().iter().enumerate() {
         let e = sg.p.iter().zip(&sg.q).position(|(a, b)| a != b).ok_or(MeshError::OutOfRange)?;
         let st = CrossingState::new(sg.p, e, item(&sg.q, e)? - item(&sg.p, e)?, sg.vp, sg.vq)?;
         if st.x1 - st.x0 > leaf {
@@ -1678,8 +1678,8 @@ fn resolve_crossings_batch(
         ps.ys.clear();
         ps.zs.clear();
         ps.out.clear();
-        for &i in ps.c_active.iter() {
-            let st = ps.c_states.get_mut(i).ok_or(MeshError::OutOfRange)?;
+        for &i in ps.c_active.as_slice() {
+            let st = ps.c_states.as_mut_slice().get_mut(i).ok_or(MeshError::OutOfRange)?;
             let p = st.candidate(round)?;
             let [px, py, pz] = p;
             push(&mut ps.xs, px)?;
@@ -1687,15 +1687,15 @@ fn resolve_crossings_batch(
             push(&mut ps.zs, pz)?;
             push(&mut ps.out, 0.0)?;
         }
-        eval_simd(r, &ps.xs, &ps.ys, &ps.zs, &mut ps.out, None, sc)?;
+        eval_simd(r, ps.xs.as_slice(), ps.ys.as_slice(), ps.zs.as_slice(), ps.out.as_mut_slice(), None, sc)?;
         count_evals(&mut stats.points, &mut stats.work, eval_count(ps.c_active.len())?, instrs)?;
         ps.c_squeeze.clear();
         ps.xs.clear();
         ps.ys.clear();
         ps.zs.clear();
-        for (k, &i) in ps.c_active.iter().enumerate() {
-            let st = ps.c_states.get_mut(i).ok_or(MeshError::OutOfRange)?;
-            if let Some(p) = st.squeeze(item(&ps.out, k)?, round, leaf) {
+        for (k, &i) in ps.c_active.as_slice().iter().enumerate() {
+            let st = ps.c_states.as_mut_slice().get_mut(i).ok_or(MeshError::OutOfRange)?;
+            if let Some(p) = st.squeeze(item(ps.out.as_slice(), k)?, round, leaf) {
                 let [px, py, pz] = p;
                 push(&mut ps.xs, px)?;
                 push(&mut ps.ys, py)?;
@@ -1705,16 +1705,16 @@ fn resolve_crossings_batch(
         }
         if !ps.c_squeeze.is_empty() {
             ps.out.truncate(ps.c_squeeze.len());
-            eval_simd(r, &ps.xs, &ps.ys, &ps.zs, &mut ps.out, None, sc)?;
+            eval_simd(r, ps.xs.as_slice(), ps.ys.as_slice(), ps.zs.as_slice(), ps.out.as_mut_slice(), None, sc)?;
             count_evals(&mut stats.points, &mut stats.work, eval_count(ps.c_squeeze.len())?, instrs)?;
-            for (k, &i) in ps.c_squeeze.iter().enumerate() {
-                let st = ps.c_states.get_mut(i).ok_or(MeshError::OutOfRange)?;
-                st.update(item(&ps.out, k)?);
+            for (k, &i) in ps.c_squeeze.as_slice().iter().enumerate() {
+                let st = ps.c_states.as_mut_slice().get_mut(i).ok_or(MeshError::OutOfRange)?;
+                st.update(item(ps.out.as_slice(), k)?);
             }
         }
         ps.c_next.clear();
-        for &i in ps.c_active.iter() {
-            let state = ps.c_states.get(i).ok_or(MeshError::OutOfRange)?;
+        for &i in ps.c_active.as_slice() {
+            let state = ps.c_states.as_slice().get(i).ok_or(MeshError::OutOfRange)?;
             if state.x1 - state.x0 > leaf {
                 push(&mut ps.c_next, i)?;
             }
@@ -1728,7 +1728,7 @@ fn resolve_crossings_batch(
     ps.out.clear();
     ps.grads.clear();
     ps.positions.clear();
-    for st in ps.c_states.iter() {
+    for st in ps.c_states.as_slice() {
         let p = st.finish(leaf);
         push(&mut ps.positions, p)?;
         let [px, py, pz] = p;
@@ -1738,11 +1738,11 @@ fn resolve_crossings_batch(
         push(&mut ps.out, 0.0)?;
         push(&mut ps.grads, Vec3::ZERO)?;
     }
-    eval_simd(r, &ps.xs, &ps.ys, &ps.zs, &mut ps.out, Some(&mut ps.grads), sc)?;
+    eval_simd(r, ps.xs.as_slice(), ps.ys.as_slice(), ps.zs.as_slice(), ps.out.as_mut_slice(), Some(ps.grads.as_mut_slice()), sc)?;
     count_evals(&mut stats.grads, &mut stats.work, eval_count(n)?, instrs)?;
     for i in 0..n {
-        let gr = item(&ps.grads, i)?;
-        push(&mut ps.cross, (item(&ps.positions, i)?, unit([gr.x, gr.y, gr.z])))?;
+        let gr = item(ps.grads.as_slice(), i)?;
+        push(&mut ps.cross, (item(ps.positions.as_slice(), i)?, unit([gr.x, gr.y, gr.z])))?;
     }
     Ok(())
 }
@@ -1916,7 +1916,7 @@ fn cuts_on(splits: &[Cell], g: &Grid, from: [i64; 3], e: usize, len: i64, cuts: 
         }
     }
     if cuts.len() > 1 {
-        cuts.sort_unstable();
+        cuts.as_mut_slice().sort_unstable();
         cuts.dedup();
     }
     Ok(())
@@ -1940,12 +1940,12 @@ fn border(splits: &[Cell], g: &Grid, lo: [i64; 3], k: usize, j: u32, walk: &mut 
         push(walk, first)?;
         let mut p = from;
         if forward {
-            for &x in cuts.iter() {
+            for &x in cuts.as_slice() {
                 *slot(&mut p, along)? = x;
                 push(walk, p)?;
             }
         } else {
-            for &x in cuts.iter().rev() {
+            for &x in cuts.as_slice().iter().rev() {
                 *slot(&mut p, along)? = x;
                 push(walk, p)?;
             }
@@ -2158,7 +2158,7 @@ fn piece_triangles(
                     *slot(&mut q, k)? = if high { w } else { w - 1 };
                     *slot(&mut q, a)? = qa;
                     *slot(&mut q, b)? = qb;
-                    if locate(&ps.local_splits, g, q).shift < j {
+                    if locate(ps.local_splits.as_slice(), g, q).shift < j {
                         remaining = remaining.checked_sub(1).ok_or(MeshError::OutOfRange)?;
                         let h = 1i64 << (j - 1);
                         for (da, db) in [(1i64, 1i64), (0, 1), (1, 0), (0, 0)] {
@@ -2172,7 +2172,7 @@ fn piece_triangles(
                 *slot(&mut lo, a)? = qa;
                 *slot(&mut lo, b)? = qb;
                 let start = ps.walk.len();
-                border(&ps.local_splits, g, lo, k, j, &mut ps.walk, &mut ps.cuts)?;
+                border(ps.local_splits.as_slice(), g, lo, k, j, &mut ps.walk, &mut ps.cuts)?;
                 push(&mut ps.facets, Facet { k, high, lo, shift: j, start, end: ps.walk.len() })?;
             }
         }
@@ -2181,8 +2181,8 @@ fn piece_triangles(
 
     // A value at every border point, each point once, evaluated in 8-wide SIMD chunks.
     ps.pts.clear();
-    extend(&mut ps.pts, &ps.walk)?;
-    ps.pts.sort_unstable();
+    extend(&mut ps.pts, ps.walk.as_slice())?;
+    ps.pts.as_mut_slice().sort_unstable();
     ps.pts.dedup();
     let n_pts = ps.pts.len();
     ps.vals.clear();
@@ -2197,7 +2197,7 @@ fn piece_triangles(
     while off < n_pts {
         let len = (n_pts - off).min(64);
         for k in 0..len {
-            let p = item(&ps.pts, off + k)?;
+            let p = item(ps.pts.as_slice(), off + k)?;
             let [px, py, pz] = p;
             *slot(&mut cxs, k)? = m(px);
             *slot(&mut cys, k)? = m(py);
@@ -2208,7 +2208,7 @@ fn piece_triangles(
             cxs.get(..len).ok_or(MeshError::OutOfRange)?,
             cys.get(..len).ok_or(MeshError::OutOfRange)?,
             czs.get(..len).ok_or(MeshError::OutOfRange)?,
-            ps.vals.get_mut(off..off + len).ok_or(MeshError::OutOfRange)?,
+            ps.vals.as_mut_slice().get_mut(off..off + len).ok_or(MeshError::OutOfRange)?,
             None,
             sc,
         )?;
@@ -2217,9 +2217,9 @@ fn piece_triangles(
     count_evals(&mut stats.points, &mut stats.work, eval_count(n_pts)?, instrs)?;
     ps.wv.clear();
     ps.wv.try_reserve(ps.walk.len())?;
-    for p in ps.walk.iter() {
-        match ps.pts.binary_search(p) {
-            Ok(i) => push(&mut ps.wv, item(&ps.vals, i)?)?,
+    for p in ps.walk.as_slice() {
+        match ps.pts.as_slice().binary_search(p) {
+            Ok(i) => push(&mut ps.wv, item(ps.vals.as_slice(), i)?)?,
             Err(_) => return Err(MeshError::Unpaired { cell: *p, shift: g.leaf }),
         }
     }
@@ -2227,15 +2227,15 @@ fn piece_triangles(
     // A crossing on every grid segment of a border whose ends differ, each segment once,
     // resolved in lockstep 8-wide SIMD bisection + a single 8-wide `eval_grads` batch.
     ps.segs.clear();
-    for f in ps.facets.iter() {
+    for f in ps.facets.as_slice() {
         let len = f.end - f.start;
         for n in 0..len {
             let (i, j) = (f.start + n, f.start + (n + 1) % len);
-            let (vi, vj) = (item(&ps.wv, i)?, item(&ps.wv, j)?);
+            let (vi, vj) = (item(ps.wv.as_slice(), i)?, item(ps.wv.as_slice(), j)?);
             if inside(vi) == inside(vj) {
                 continue;
             }
-            let (a, b) = (item(&ps.walk, i)?, item(&ps.walk, j)?);
+            let (a, b) = (item(ps.walk.as_slice(), i)?, item(ps.walk.as_slice(), j)?);
             let seg = if a < b {
                 Seg { p: a, q: b, vp: vi, vq: vj }
             } else {
@@ -2244,7 +2244,7 @@ fn piece_triangles(
             push(&mut ps.segs, seg)?;
         }
     }
-    ps.segs.sort_unstable_by(|x, y| (x.p, x.q).cmp(&(y.p, y.q)));
+    ps.segs.as_mut_slice().sort_unstable_by(|x, y| (x.p, x.q).cmp(&(y.p, y.q)));
     ps.segs.dedup_by_key(|x| (x.p, x.q));
     resolve_crossings_batch(r, leaf_nm, ps, sc, stats)?;
 
@@ -2254,43 +2254,43 @@ fn piece_triangles(
     for (ci, c) in cells.iter().enumerate() {
         let bug = MeshError::Unpaired { cell: c.i, shift: c.shift };
         ps.links.clear();
-        let (f0, f1) = item(&ps.ranges, ci)?;
+        let (f0, f1) = item(ps.ranges.as_slice(), ci)?;
         for fi in f0..f1 {
-            let f = item(&ps.facets, fi)?;
+            let f = item(ps.facets.as_slice(), fi)?;
             ps.marks.clear();
             let len = f.end - f.start;
             for n in 0..len {
                 let (i, j) = (f.start + n, f.start + (n + 1) % len);
-                if inside(item(&ps.wv, i)?) == inside(item(&ps.wv, j)?) {
+                if inside(item(ps.wv.as_slice(), i)?) == inside(item(ps.wv.as_slice(), j)?) {
                     continue;
                 }
-                let (a, b) = (item(&ps.walk, i)?, item(&ps.walk, j)?);
+                let (a, b) = (item(ps.walk.as_slice(), i)?, item(ps.walk.as_slice(), j)?);
                 let key = if a < b { (a, b) } else { (b, a) };
-                let Ok(id) = ps.segs.binary_search_by(|x| (x.p, x.q).cmp(&key)) else {
+                let Ok(id) = ps.segs.as_slice().binary_search_by(|x| (x.p, x.q).cmp(&key)) else {
                     return Err(bug);
                 };
                 // An ENTRY when the walk goes into the inside.
-                push(&mut ps.marks, (id, inside(item(&ps.wv, j)?)))?;
+                push(&mut ps.marks, (id, inside(item(ps.wv.as_slice(), j)?)))?;
             }
             if ps.marks.is_empty() {
                 continue;
             }
             let count = ps.marks.len();
-            let Some(first) = ps.marks.iter().position(|&(_, entry)| entry) else { return Err(bug) };
+            let Some(first) = ps.marks.as_slice().iter().position(|&(_, entry)| entry) else { return Err(bug) };
             if count % 2 != 0 {
                 return Err(bug);
             }
             let pairs = count / 2;
             for n in 0..pairs {
-                let (en, is_entry) = item(&ps.marks, (first + 2 * n) % count)?;
-                let (ex, is_exit_entry) = item(&ps.marks, (first + 2 * n + 1) % count)?;
+                let (en, is_entry) = item(ps.marks.as_slice(), (first + 2 * n) % count)?;
+                let (ex, is_exit_entry) = item(ps.marks.as_slice(), (first + 2 * n + 1) % count)?;
                 if !is_entry || is_exit_entry {
                     return Err(bug);
                 }
                 let (from, to) = if f.high { (en, ex) } else { (ex, en) };
                 // The two cells sharing the facet ask with the ends swapped: order them by
                 // position, so both compute the same bits.
-                let (a, b) = (item(&ps.cross, en)?, item(&ps.cross, ex)?);
+                let (a, b) = (item(ps.cross.as_slice(), en)?, item(ps.cross.as_slice(), ex)?);
                 let (u, v) = if a.0 < b.0 { (a, b) } else { (b, a) };
                 let mid = if pairs == 1 { facet_point(r, &f, u, v, leaf_nm, sc, stats)? } else { None };
                 push(&mut ps.links, Link { from, to, mid })?;
@@ -2299,8 +2299,8 @@ fn piece_triangles(
         if ps.links.is_empty() {
             continue;
         }
-        ps.links.sort_unstable_by_key(|l| l.from);
-        if ps.links.windows(2).any(|w| matches!(w, [a, b] if a.from == b.from)) {
+        ps.links.as_mut_slice().sort_unstable_by_key(|l| l.from);
+        if ps.links.as_slice().windows(2).any(|w| matches!(w, [a, b] if a.from == b.from)) {
             return Err(bug);
         }
         ps.seen.clear();
@@ -2311,24 +2311,24 @@ fn piece_triangles(
         ps.poly_n.clear();
         ps.cycles.clear();
         for start in 0..ps.links.len() {
-            if item(&ps.seen, start)? {
+            if item(ps.seen.as_slice(), start)? {
                 continue;
             }
             let p0 = ps.all_poly.len();
             let mut at = start;
             for _ in 0..ps.links.len() {
-                if item(&ps.seen, at)? {
+                if item(ps.seen.as_slice(), at)? {
                     return Err(bug);
                 }
-                *slot(&mut ps.seen, at)? = true;
-                let l = item(&ps.links, at)?;
-                push(&mut ps.all_poly, item(&ps.cross, l.from)?.0)?;
-                push(&mut ps.poly_n, item(&ps.cross, l.from)?.1)?;
+                *slot(ps.seen.as_mut_slice(), at)? = true;
+                let l = item(ps.links.as_slice(), at)?;
+                push(&mut ps.all_poly, item(ps.cross.as_slice(), l.from)?.0)?;
+                push(&mut ps.poly_n, item(ps.cross.as_slice(), l.from)?.1)?;
                 if let Some(mp) = l.mid {
                     push(&mut ps.all_poly, mp)?;
                     push(&mut ps.poly_n, None)?;
                 }
-                let Ok(next) = ps.links.binary_search_by_key(&l.to, |x| x.from) else {
+                let Ok(next) = ps.links.as_slice().binary_search_by_key(&l.to, |x| x.from) else {
                     return Err(bug);
                 };
                 at = next;
@@ -2342,20 +2342,20 @@ fn piece_triangles(
             push(&mut ps.cycles, (p0, ps.all_poly.len()))?;
         }
         // A cycle of two points cuts nothing off.
-        let live = ps.cycles.iter().filter(|&&(p0, p1)| p1 - p0 >= 3).count();
+        let live = ps.cycles.as_slice().iter().filter(|&&(p0, p1)| p1 - p0 >= 3).count();
         if live == 0 {
             continue;
         }
         let side = 1i64 << c.shift;
         let lo = c.i.map(|v| v << c.shift);
         let (blo, bhi) = shrunk(lo, side, leaf_nm);
-        for &(p0, p1) in ps.cycles.iter() {
+        for &(p0, p1) in ps.cycles.as_slice() {
             if p1 - p0 < 3 {
                 continue;
             }
-            let ring = ps.all_poly.get(p0..p1).ok_or(MeshError::OutOfRange)?;
+            let ring = ps.all_poly.as_slice().get(p0..p1).ok_or(MeshError::OutOfRange)?;
             let x0 = if live == 1 {
-                place(ring, ps.poly_n.get(p0 - poly_base..p1 - poly_base).ok_or(MeshError::OutOfRange)?, mean_of(ring))
+                place(ring, ps.poly_n.as_slice().get(p0 - poly_base..p1 - poly_base).ok_or(MeshError::OutOfRange)?, mean_of(ring))
             } else {
                 mean_of(ring)
             };
@@ -2372,7 +2372,7 @@ fn piece_triangles(
         ps.zs.clear();
         ps.out.clear();
         ps.grads.clear();
-        for job in ps.jobs.iter() {
+        for job in ps.jobs.as_slice() {
             let [px, py, pz] = job.x;
             push(&mut ps.xs, px)?;
             push(&mut ps.ys, py)?;
@@ -2380,11 +2380,11 @@ fn piece_triangles(
             push(&mut ps.out, 0.0)?;
             push(&mut ps.grads, Vec3::ZERO)?;
         }
-        eval_simd(r, &ps.xs, &ps.ys, &ps.zs, &mut ps.out, Some(&mut ps.grads), sc)?;
+        eval_simd(r, ps.xs.as_slice(), ps.ys.as_slice(), ps.zs.as_slice(), ps.out.as_mut_slice(), Some(ps.grads.as_mut_slice()), sc)?;
         count_evals(&mut stats.grads, &mut stats.work, eval_count(nj)?, instrs)?;
-        for (i, job) in ps.jobs.iter_mut().enumerate() {
-            job.v = item(&ps.out, i)?;
-            job.gr = item(&ps.grads, i)?;
+        for (i, job) in ps.jobs.as_mut_slice().iter_mut().enumerate() {
+            job.v = item(ps.out.as_slice(), i)?;
+            job.gr = item(ps.grads.as_slice(), i)?;
         }
         for _ in 0..2 {
             ps.c_active.clear();
@@ -2392,7 +2392,7 @@ fn piece_triangles(
             ps.xs.clear();
             ps.ys.clear();
             ps.zs.clear();
-            for (i, job) in ps.jobs.iter_mut().enumerate() {
+            for (i, job) in ps.jobs.as_mut_slice().iter_mut().enumerate() {
                 if !job.active {
                     continue;
                 }
@@ -2413,23 +2413,23 @@ fn piece_triangles(
             }
             eval_simd(
                 r,
-                &ps.xs,
-                &ps.ys,
-                &ps.zs,
-                ps.out.get_mut(..na).ok_or(MeshError::OutOfRange)?,
-                Some(ps.grads.get_mut(..na).ok_or(MeshError::OutOfRange)?),
+                ps.xs.as_slice(),
+                ps.ys.as_slice(),
+                ps.zs.as_slice(),
+                ps.out.as_mut_slice().get_mut(..na).ok_or(MeshError::OutOfRange)?,
+                Some(ps.grads.as_mut_slice().get_mut(..na).ok_or(MeshError::OutOfRange)?),
                 sc,
             )?;
             count_evals(&mut stats.grads, &mut stats.work, eval_count(na)?, instrs)?;
-            for (k, &ji) in ps.c_active.iter().enumerate() {
-                let job = ps.jobs.get_mut(ji).ok_or(MeshError::OutOfRange)?;
-                let w = item(&ps.out, k)?;
+            for (k, &ji) in ps.c_active.as_slice().iter().enumerate() {
+                let job = ps.jobs.as_mut_slice().get_mut(ji).ok_or(MeshError::OutOfRange)?;
+                let w = item(ps.out.as_slice(), k)?;
                 if !(w.abs() < job.v.abs()) {
                     job.active = false;
                 } else {
-                    job.x = item(&ps.cands, k)?;
+                    job.x = item(ps.cands.as_slice(), k)?;
                     job.v = w;
-                    job.gr = item(&ps.grads, k)?;
+                    job.gr = item(ps.grads.as_slice(), k)?;
                 }
             }
         }
@@ -2438,14 +2438,14 @@ fn piece_triangles(
     // Emit each cycle's fan in canonical cell & cycle order.
     ps.centres.clear();
     let mut far = 0.0f64;
-    for (i, job) in ps.jobs.iter().enumerate() {
+    for (i, job) in ps.jobs.as_slice().iter().enumerate() {
         far = far.max(job.v.abs());
         let cx = narrow(job.x);
         push(&mut ps.centres, cx)?;
-        if ps.jobs.get(i + 1).map_or(true, |next| next.cell_idx != job.cell_idx) {
+        if ps.jobs.as_slice().get(i + 1).map_or(true, |next| next.cell_idx != job.cell_idx) {
             // Sort a copy of the centres only, preserving canonical triangle order.
-            ps.centres.sort_unstable_by_key(|p| p.map(|x| if x == 0.0 { 0 } else { x.to_bits() }));
-            if ps.centres.windows(2).any(|w| matches!(w, [a, b] if a == b)) {
+            ps.centres.as_mut_slice().sort_unstable_by_key(|p| p.map(|x| if x == 0.0 { 0 } else { x.to_bits() }));
+            if ps.centres.as_slice().windows(2).any(|w| matches!(w, [a, b] if a == b)) {
                 let c = item(cells, job.cell_idx)?;
                 return Err(MeshError::CoincidentCentres { cell: c.i, shift: c.shift });
             }
@@ -2454,7 +2454,7 @@ fn piece_triangles(
         check_soup_size(soup.len(), job.p1 - job.p0, most_triangles)?;
         for n in job.p0..job.p1 {
             let next = if n + 1 == job.p1 { job.p0 } else { n + 1 };
-            push(soup, [cx, narrow(item(&ps.all_poly, n)?), narrow(item(&ps.all_poly, next)?)])?;
+            push(soup, [cx, narrow(item(ps.all_poly.as_slice(), n)?), narrow(item(ps.all_poly.as_slice(), next)?)])?;
         }
     }
     Ok(far)
@@ -2594,10 +2594,15 @@ fn exact_subvoxel_edt3(
     }
     let max_dim = nx.max(ny).max(nz);
     let mut buf2 = filled(n_total, f64::INFINITY, s)?;
+    let buf2 = buf2.as_mut_slice();
     let mut line_in = filled(max_dim, f64::INFINITY, s)?;
+    let line_in = line_in.as_mut_slice();
     let mut line_out = filled(max_dim, f64::INFINITY, s)?;
+    let line_out = line_out.as_mut_slice();
     let mut env_v = filled(max_dim, 0usize, s)?;
+    let env_v = env_v.as_mut_slice();
     let mut env_z = filled(max_dim, 0.0f64, s)?;
+    let env_z = env_z.as_mut_slice();
 
     // 1. X-crossings: 1D scan along X into `out`, then FH along Y in-place on `out`.
     for iz in 0..nz {
@@ -2609,17 +2614,17 @@ fn exact_subvoxel_edt3(
         for ix in 0..nx {
             let col = z_off + ix;
             for iy in 0..ny {
-                *slot(&mut line_in, iy)? = item(out, col + iy * nx)?;
+                *slot(line_in, iy)? = item(out, col + iy * nx)?;
             }
             edt_1d(
                 line_in.get(..ny).ok_or(MeshError::OutOfRange)?,
                 line_out.get_mut(..ny).ok_or(MeshError::OutOfRange)?,
                 cut_sq,
-                &mut env_v,
-                &mut env_z,
+                env_v,
+                env_z,
             )?;
             for iy in 0..ny {
-                *slot(out, col + iy * nx)? = item(&line_out, iy)?;
+                *slot(out, col + iy * nx)? = item(line_out, iy)?;
             }
         }
     }
@@ -2631,7 +2636,7 @@ fn exact_subvoxel_edt3(
             let col = z_off + ix;
             scan_line_crossings(ny, |iy| Ok(item(vals, col + iy * nx)?), line_out.get_mut(..ny).ok_or(MeshError::OutOfRange)?)?;
             for iy in 0..ny {
-                *slot(&mut buf2, col + iy * nx)? = item(&line_out, iy)?;
+                *slot(buf2, col + iy * nx)? = item(line_out, iy)?;
             }
         }
         for iy in 0..ny {
@@ -2640,11 +2645,11 @@ fn exact_subvoxel_edt3(
                 buf2.get(row..row + nx).ok_or(MeshError::OutOfRange)?,
                 line_out.get_mut(..nx).ok_or(MeshError::OutOfRange)?,
                 cut_sq,
-                &mut env_v,
-                &mut env_z,
+                env_v,
+                env_z,
             )?;
             for ix in 0..nx {
-                *slot(out, row + ix)? = item(out, row + ix)?.min(item(&line_out, ix)?);
+                *slot(out, row + ix)? = item(out, row + ix)?.min(item(line_out, ix)?);
             }
         }
     }
@@ -2655,17 +2660,17 @@ fn exact_subvoxel_edt3(
         for ix in 0..nx {
             let base = y_off + ix;
             for iz in 0..nz {
-                *slot(&mut line_in, iz)? = item(out, base + iz * stride_z)?;
+                *slot(line_in, iz)? = item(out, base + iz * stride_z)?;
             }
             edt_1d(
                 line_in.get(..nz).ok_or(MeshError::OutOfRange)?,
                 line_out.get_mut(..nz).ok_or(MeshError::OutOfRange)?,
                 cut_sq,
-                &mut env_v,
-                &mut env_z,
+                env_v,
+                env_z,
             )?;
             for iz in 0..nz {
-                *slot(out, base + iz * stride_z)? = item(&line_out, iz)?;
+                *slot(out, base + iz * stride_z)? = item(line_out, iz)?;
             }
         }
     }
@@ -2677,7 +2682,7 @@ fn exact_subvoxel_edt3(
             let base = y_off + ix;
             scan_line_crossings(nz, |iz| Ok(item(vals, base + iz * stride_z)?), line_out.get_mut(..nz).ok_or(MeshError::OutOfRange)?)?;
             for iz in 0..nz {
-                *slot(&mut buf2, base + iz * stride_z)? = item(&line_out, iz)?;
+                *slot(buf2, base + iz * stride_z)? = item(line_out, iz)?;
             }
         }
     }
@@ -2689,25 +2694,25 @@ fn exact_subvoxel_edt3(
                 buf2.get(row..row + nx).ok_or(MeshError::OutOfRange)?,
                 line_out.get_mut(..nx).ok_or(MeshError::OutOfRange)?,
                 cut_sq,
-                &mut env_v,
-                &mut env_z,
+                env_v,
+                env_z,
             )?;
             buf2.get_mut(row..row + nx).ok_or(MeshError::OutOfRange)?.copy_from_slice(line_out.get(..nx).ok_or(MeshError::OutOfRange)?);
         }
         for ix in 0..nx {
             let col = z_off + ix;
             for iy in 0..ny {
-                *slot(&mut line_in, iy)? = item(&buf2, col + iy * nx)?;
+                *slot(line_in, iy)? = item(buf2, col + iy * nx)?;
             }
             edt_1d(
                 line_in.get(..ny).ok_or(MeshError::OutOfRange)?,
                 line_out.get_mut(..ny).ok_or(MeshError::OutOfRange)?,
                 cut_sq,
-                &mut env_v,
-                &mut env_z,
+                env_v,
+                env_z,
             )?;
             for iy in 0..ny {
-                *slot(out, col + iy * nx)? = item(out, col + iy * nx)?.min(item(&line_out, iy)?);
+                *slot(out, col + iy * nx)? = item(out, col + iy * nx)?.min(item(line_out, iy)?);
             }
         }
     }
@@ -2782,11 +2787,13 @@ pub fn solve_redistance_planted<P: Planted<CadPlant>>(
     let n_total = usize::try_from(n).map_err(grid_overflow)?;
     let mut sc = Scratch::new(s);
     let mut vals = filled(n_total, 0.0f64, s)?;
+    let vals = vals.as_mut_slice();
 
     // Sample the entire 3D grid in 8-wide SIMD batches (64 points per batch).
     let mut px_table = filled(nx, 0.0f64, s)?;
+    let px_table = px_table.as_mut_slice();
     for ix in 0..nx {
-        *slot(&mut px_table, ix)? = m(ox + step * i64::try_from(ix).map_err(grid_overflow)?);
+        *slot(px_table, ix)? = m(ox + step * i64::try_from(ix).map_err(grid_overflow)?);
     }
     let mut cxs = [0.0f64; 64];
     let mut cys = [0.0f64; 64];
@@ -2798,7 +2805,7 @@ pub fn solve_redistance_planted<P: Planted<CadPlant>>(
         for iy in 0..ny {
             let py = m(oy + step * i64::try_from(iy).map_err(grid_overflow)?);
             for ix in 0..nx {
-                *slot(&mut cxs, batch_len)? = item(&px_table, ix)?;
+                *slot(&mut cxs, batch_len)? = item(px_table, ix)?;
                 *slot(&mut cys, batch_len)? = py;
                 *slot(&mut czs, batch_len)? = pz;
                 batch_len += 1;
@@ -2836,15 +2843,16 @@ pub fn solve_redistance_planted<P: Planted<CadPlant>>(
     let band_steps = grid_float(band) / grid_float(step) + 1.0;
     let cut_sq = band_steps * band_steps;
     let mut out = filled(n_total, f64::INFINITY, s)?;
-    exact_subvoxel_edt3(&vals, nx, ny, nz, cut_sq, &mut out, s)?;
+    let out = out.as_mut_slice();
+    exact_subvoxel_edt3(vals, nx, ny, nz, cut_sq, out, s)?;
     let unsigned = plant.has(RedistancePlant::Unsigned);
     for (here, o) in out.iter_mut().enumerate() {
         let d = if o.is_finite() { (blaze_math::sqrt((*o).max(0.0)) * step_m).min(band_m) } else { band_m };
-        *o = if inside(item(&vals, here)?) && !unsigned { -d } else { d };
+        *o = if inside(item(vals, here)?) && !unsigned { -d } else { d };
     }
     g.attach_grid(
         r,
-        GridOpts { origin: origin.map(Length::nm), step: o.step, dims, values: &out, band: o.band, .. },
+        GridOpts { origin: origin.map(Length::nm), step: o.step, dims, values: out, band: o.band, .. },
     )
     .map_err(MeshError::Graph)
 }

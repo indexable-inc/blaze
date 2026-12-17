@@ -1,6 +1,8 @@
 {
   "crate": "blaze-cad-poly",
   "status": "clean",
+  "edition_2026_11_ready": true,
+  "edition_2026_11_blockers": [],
   "wave": 7,
   "last_pr": 4083,
   "fixed": [
@@ -87,6 +89,17 @@
         "crates/blaze-cad-poly/src/tests.rs",
         "crates/blaze-cad-poly/src/vec3.rs"
       ]
+    },
+    {
+      "pr": 0,
+      "lane": "H431",
+      "severity": "P1",
+      "summary": "Fix the add_caps result type and remove the unused test-only std import.",
+      "mechanism": "Propagate the top face insertion error and return unit on success instead of forwarding its u32 face ID. The test fixtures already use blaze_own::testing and LinearGuard, so the test module needs no explicit std linkage.",
+      "files": [
+        "crates/blaze-cad-poly/src/lib.rs",
+        "crates/blaze-cad-poly/src/mesh.rs"
+      ]
     }
   ],
   "open": [
@@ -110,6 +123,7 @@
     "notes": "Polyhedral B-Rep topology, selectors, booleans, and modeling ops form one cohesive #![no_std] #![forbid(unsafe_code)] kernel; triangulation and spatial indexing can split internally."
   },
   "conclusions": [
+    "H431 found no remaining blaze-2026.11 package blockers by static inspection. The manifest has no example targets or std dependency. Reviewed #4262 fallible ID allocation, CompactVec ownership, guarded test fixtures and mesh weld/check calls. No external poly callers were found. Compilation and tests were not run.",
     "Adjacency is validated against its owning mesh before dependent operations; failed triangulation and incomplete T-junction resolution propagate PolyError (#3916).",
     "Boolean classification and welding use spatial acceleration; lattice validation checks all 27 Bernstein Jacobian coefficients (#3916).",
     "Zero open P0/P1 issues remain after static audit and adversarial diff review (#3916).",

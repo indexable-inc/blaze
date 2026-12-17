@@ -189,13 +189,13 @@ impl PlaneRange {
         }
         push(nodes, node)?;
         if end - start > 8 && depth < u32::BITS {
-            nodes.get_mut(root).ok_or(invalid)?.leaf = 0..0;
+            nodes.as_mut_slice().get_mut(root).ok_or(invalid)?.leaf = 0..0;
             let mid = start + (end - start) / 2;
             Self::build(nodes, faces, start, mid, depth + 1, invalid)?;
             Self::build(nodes, faces, mid, end, depth + 1, invalid)?;
         }
         let after = nodes.len();
-        nodes.get_mut(root).ok_or(invalid)?.after = after;
+        nodes.as_mut_slice().get_mut(root).ok_or(invalid)?.after = after;
         Ok(())
     }
 
@@ -223,7 +223,7 @@ impl State<'_, '_> {
     }
 
     fn height(&self, f: u32, p: u32) -> Option<f64> {
-        let face = self.faces.get(at(f))?;
+        let face = self.faces.as_slice().get(at(f))?;
         Some(dot(face.n, self.p(p)?) - face.d)
     }
 
@@ -240,8 +240,8 @@ impl State<'_, '_> {
         for f in faces {
             let h = self.height(f, p)?;
             if h > self.eps {
-                let face = self.faces.get_mut(at(f))?;
-                *self.next.get_mut(at(p))? = face.first;
+                let face = self.faces.as_mut_slice().get_mut(at(f))?;
+                *self.next.as_mut_slice().get_mut(at(p))? = face.first;
                 face.first = p;
                 if face.far == NONE || h > face.far_dist || (h == face.far_dist && p < face.far) {
                     face.far = p;
@@ -303,7 +303,7 @@ pub fn convex_hull_planted<'a>(
         push(&mut st.faces, f)?;
     }
     link(&mut st.faces, 0..4, s, HullError::Numerical { step: 0, eye: i3 })?;
-    if st.faces.iter().any(|f| f.nbr.contains(&NONE)) {
+    if st.faces.as_slice().iter().any(|f| f.nbr.contains(&NONE)) {
         return Err(HullError::Numerical { step: 0, eye: i3 });
     }
     let mut skipped = false;
@@ -327,10 +327,10 @@ pub fn convex_hull_planted<'a>(
     let mut ranges = V::new_in(s);
     let mut step = 0u32;
     loop {
-        while st.faces.get(at(cursor)).is_some_and(|f| !f.alive || f.first == NONE) {
+        while st.faces.as_slice().get(at(cursor)).is_some_and(|f| !f.alive || f.first == NONE) {
             cursor = cursor.checked_add(1).ok_or(HullError::TooManyFaces)?;
         }
-        let Some(face) = st.faces.get(at(cursor)) else {
+        let Some(face) = st.faces.as_slice().get(at(cursor)) else {
             break;
         };
         let eye = face.far;
@@ -351,27 +351,27 @@ pub fn convex_hull_planted<'a>(
         visible.clear();
         stack.clear();
         push(&mut stack, cursor)?;
-        *stamp.get_mut(at(cursor)).ok_or(invalid)? = step;
+        *stamp.as_mut_slice().get_mut(at(cursor)).ok_or(invalid)? = step;
         while let Some(f) = stack.pop() {
             if visible.len() >= st.faces.len() {
                 return Err(invalid);
             }
             push(&mut visible, f)?;
-            for g in st.faces.get(at(f)).ok_or(invalid)?.nbr {
-                let mark = stamp.get_mut(at(g)).ok_or(invalid)?;
+            for g in st.faces.as_slice().get(at(f)).ok_or(invalid)?.nbr {
+                let mark = stamp.as_mut_slice().get_mut(at(g)).ok_or(invalid)?;
                 if *mark != step && st.height(g, eye).ok_or(invalid)? > eps {
                     *mark = step;
                     push(&mut stack, g)?;
                 }
             }
         }
-        visible.sort_unstable();
+        visible.as_mut_slice().sort_unstable();
         horizon.clear();
-        for &f in visible.iter() {
-            let face = st.faces.get(at(f)).ok_or(invalid)?;
+        for &f in visible.as_slice().iter() {
+            let face = st.faces.as_slice().get(at(f)).ok_or(invalid)?;
             let [a, b, c] = face.v;
             for ((u, v), g) in [(a, b), (b, c), (c, a)].into_iter().zip(face.nbr) {
-                if *stamp.get(at(g)).ok_or(invalid)? != step {
+                if *stamp.as_slice().get(at(g)).ok_or(invalid)? != step {
                     push(&mut horizon, (u, v, g))?;
                 }
             }
@@ -384,18 +384,18 @@ pub fn convex_hull_planted<'a>(
             return Err(HullError::TooManyFaces);
         };
         let new_start = len32(st.faces.len());
-        for &(a, b, g) in horizon.iter() {
+        for &(a, b, g) in horizon.as_slice().iter() {
             let Some(mut f) = st.face([a, b, eye]) else {
                 return Err(invalid);
             };
             let id = len32(st.faces.len());
-            let slot = outgoing.get_mut(at(a)).ok_or(invalid)?;
+            let slot = outgoing.as_mut_slice().get_mut(at(a)).ok_or(invalid)?;
             if *slot != NONE {
                 return Err(invalid);
             }
             *slot = id;
             f.nbr = [g, NONE, NONE];
-            let old = st.faces.get_mut(at(g)).ok_or(invalid)?;
+            let old = st.faces.as_mut_slice().get_mut(at(g)).ok_or(invalid)?;
             let [x, y, z] = old.v;
             let k = [(x, y), (y, z), (z, x)].iter().position(|&edge| edge == (b, a)).ok_or(invalid)?;
             *old.nbr.get_mut(k).ok_or(invalid)? = id;
@@ -406,15 +406,15 @@ pub fn convex_hull_planted<'a>(
         // Consume each outgoing edge exactly once, in a single loop.
         let mut id = new_start;
         for _ in 0..horizon.len() {
-            let face = st.faces.get_mut(at(id)).ok_or(invalid)?;
+            let face = st.faces.as_mut_slice().get_mut(at(id)).ok_or(invalid)?;
             let [a, b, _] = face.v;
-            let other = core::mem::replace(outgoing.get_mut(at(b)).ok_or(invalid)?, NONE);
+            let other = core::mem::replace(outgoing.as_mut_slice().get_mut(at(b)).ok_or(invalid)?, NONE);
             if other == NONE {
                 return Err(invalid);
             }
             let [_, next, _] = &mut face.nbr;
             *next = other;
-            let [_, _, prev] = &mut st.faces.get_mut(at(other)).ok_or(invalid)?.nbr;
+            let [_, _, prev] = &mut st.faces.as_mut_slice().get_mut(at(other)).ok_or(invalid)?.nbr;
             *prev = id;
             if a == b {
                 return Err(invalid);
@@ -426,12 +426,12 @@ pub fn convex_hull_planted<'a>(
         }
         ranges.clear();
         if horizon.len() > 8 {
-            PlaneRange::build(&mut ranges, &st.faces, new_start, end, 0, invalid)?;
+            PlaneRange::build(&mut ranges, st.faces.as_slice(), new_start, end, 0, invalid)?;
         }
         // Outside lists are disjoint, even when points are reassigned.
         let mut remaining = n;
-        for &f in visible.iter() {
-            let face = st.faces.get_mut(at(f)).ok_or(invalid)?;
+        for &f in visible.as_slice().iter() {
+            let face = st.faces.as_mut_slice().get_mut(at(f)).ok_or(invalid)?;
             face.alive = false;
             let mut p = face.first;
             while p != NONE {
@@ -439,14 +439,14 @@ pub fn convex_hull_planted<'a>(
                     return Err(invalid);
                 }
                 remaining -= 1;
-                let next = *st.next.get(at(p)).ok_or(invalid)?;
+                let next = *st.next.as_slice().get(at(p)).ok_or(invalid)?;
                 if p != eye {
                     if ranges.is_empty() {
                         st.assign(p, new_start..end).ok_or(invalid)?;
                     } else {
                         let q = st.p(p).ok_or(invalid)?;
                         let mut i = 0;
-                        while let Some(node) = ranges.get(i) {
+                        while let Some(node) = ranges.as_slice().get(i) {
                             if node.upper(q) <= eps {
                                 i = node.after;
                             } else if st.assign(p, node.leaf.clone()).ok_or(invalid)? {
@@ -529,16 +529,16 @@ fn simplex(st: &State<'_, '_>, n: u32) -> Result<[u32; 4], HullError> {
 fn link(faces: &mut V<'_, Face>, ids: core::ops::Range<u32>, s: Alloc<'_>, invalid: HullError) -> Result<(), HullError> {
     let mut edges: V<'_, (u32, u32, u32, u32)> = V::new_in(s);
     for f in ids {
-        let [a, b, c] = faces.get(at(f)).ok_or(invalid)?.v;
+        let [a, b, c] = faces.as_slice().get(at(f)).ok_or(invalid)?.v;
         for (k, (u, v)) in (0u32..3).zip([(a, b), (b, c), (c, a)]) {
             push(&mut edges, (u, v, f, k))?;
         }
     }
-    edges.sort_unstable();
-    for &(a, b, f, k) in edges.iter() {
-        if let Ok(j) = edges.binary_search_by(|e| (e.0, e.1).cmp(&(b, a))) {
-            let face = faces.get_mut(at(f)).ok_or(invalid)?;
-            *face.nbr.get_mut(at(k)).ok_or(invalid)? = edges.get(j).ok_or(invalid)?.2;
+    edges.as_mut_slice().sort_unstable();
+    for &(a, b, f, k) in edges.as_slice().iter() {
+        if let Ok(j) = edges.as_slice().binary_search_by(|e| (e.0, e.1).cmp(&(b, a))) {
+            let face = faces.as_mut_slice().get_mut(at(f)).ok_or(invalid)?;
+            *face.nbr.get_mut(at(k)).ok_or(invalid)? = edges.as_slice().get(j).ok_or(invalid)?.2;
         }
     }
     Ok(())
@@ -547,25 +547,25 @@ fn link(faces: &mut V<'_, Face>, ids: core::ops::Range<u32>, s: Alloc<'_>, inval
 fn output<'a>(st: &State<'_, '_>, alloc: Alloc<'a>, s: Alloc<'_>, step: u32) -> Result<Hull, HullError> {
     let n = len32(st.pts.len());
     let mut new_index = filled(at(n), NONE, s)?;
-    for f in st.faces.iter().filter(|f| f.alive) {
+    for f in st.faces.as_slice().iter().filter(|f| f.alive) {
         for &v in &f.v {
-            *new_index.get_mut(at(v)).ok_or(HullError::Numerical { step, eye: v })? = 0;
+            *new_index.as_mut_slice().get_mut(at(v)).ok_or(HullError::Numerical { step, eye: v })? = 0;
         }
     }
     let mut hull = crate::vecs::guard(
         Hull { points: Vec::new(), sources: Vec::new(), triangles: Vec::new(), tolerance: st.eps },
         alloc,
     );
-    for (v, (index, &point)) in new_index.iter_mut().zip(st.pts).enumerate() {
+    for (v, (index, &point)) in new_index.as_mut_slice().iter_mut().zip(st.pts).enumerate() {
         if *index == 0 {
             *index = len32(hull.points.len());
             crate::vecs::append(alloc, &mut hull.points, point)?;
             crate::vecs::append(alloc, &mut hull.sources, len32(v))?;
         }
     }
-    for f in st.faces.iter().filter(|f| f.alive) {
+    for f in st.faces.as_slice().iter().filter(|f| f.alive) {
         let [a, b, c] = f.v;
-        let index = |v| new_index.get(at(v)).copied().ok_or(HullError::Numerical { step, eye: v });
+        let index = |v| new_index.as_slice().get(at(v)).copied().ok_or(HullError::Numerical { step, eye: v });
         crate::vecs::append(alloc, &mut hull.triangles, least_first([index(a)?, index(b)?, index(c)?]))?;
     }
     hull.triangles.sort_unstable();

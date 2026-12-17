@@ -43,9 +43,6 @@
 #![deny(blaze::process_static)]
 #![forbid(unsafe_code)]
 
-#[cfg(test)]
-extern crate std;
-
 use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap};
 
 fn guard<'a, T: DropWith<Alloc<'a>> + 'a>(

@@ -66,9 +66,6 @@
 #![deny(blaze::process_static)]
 #![forbid(unsafe_code)]
 
-#[cfg(test)]
-extern crate std;
-
 use blaze_own::AllocFailure;
 
 #[inline]

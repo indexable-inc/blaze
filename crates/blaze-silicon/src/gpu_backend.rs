@@ -423,7 +423,7 @@ impl GpuBackend for MetalGpuBackend {
             state.last_error = Some(error);
             GpuError::BufferHostBorrowed { buf_id: id }
         })?;
-        dst.copy_from_slice(bytes);
+        dst.as_mut().copy_from_slice(bytes);
         Ok(())
     }
 

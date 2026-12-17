@@ -482,19 +482,19 @@ fn rasterize<'a, T: Copy>(
                 let n_local = unit(interpolate(normals)).ok_or(BakeError::InvalidParameter { arg: "interpolated normal" })?;
                 let rgba = sample(p_local, n_local, data, [w0, w1, w2])?;
                 let idx = at(py) * at(width) + at(px);
-                let state = mask.get_mut(idx).ok_or(PIXEL_ERROR)?;
+                let state = mask.as_mut_slice().get_mut(idx).ok_or(PIXEL_ERROR)?;
                 if *state == 0 {
                     *state = 1;
                     covered += 1;
                 }
                 let off = idx * 4;
-                pixels.get_mut(off..off + 4).ok_or(PIXEL_ERROR)?.copy_from_slice(&rgba);
+                pixels.as_mut_slice().get_mut(off..off + 4).ok_or(PIXEL_ERROR)?.copy_from_slice(&rgba);
             }
         }
     }
 
     if !plant.has(BakePlant::SkipDilation) {
-        dilate_rgba8(&mut pixels, &mut mask, width, height, gutter_px, scratch)?;
+        dilate_rgba8(pixels.as_mut_slice(), mask.as_mut_slice(), width, height, gutter_px, scratch)?;
     }
 
     Ok(BakedImage { width, height, pixels: pixels.into_vec(), covered_texels: covered })
@@ -737,7 +737,7 @@ fn dilate_rgba8(
             break;
         }
         // All new pixels read the previous layer. Publish their colours together.
-        for &index in queue.get(start..end).ok_or(PIXEL_ERROR)? {
+        for &index in queue.as_slice().get(start..end).ok_or(PIXEL_ERROR)? {
             let i = at(index);
             let mut sum = [0u32; 4];
             let mut count = 0u32;
@@ -764,7 +764,7 @@ fn dilate_rgba8(
             break;
         }
         for slot in start..end {
-            let i = at(*queue.get(slot).ok_or(PIXEL_ERROR)?);
+            let i = at(*queue.as_slice().get(slot).ok_or(PIXEL_ERROR)?);
             *mask.get_mut(i).ok_or(PIXEL_ERROR)? = 1;
             for j in neighbours(i, w, h) {
                 let state = mask.get_mut(j).ok_or(PIXEL_ERROR)?;

@@ -74,7 +74,7 @@ impl DropWith<Alloc<'_>> for Components {
 pub fn components<'a>(view: &MeshView<'_>, alloc: Alloc<'a>) -> Result<Components, AllocFailure> {
     let spots = crate::vecs::guard(spots(view.positions(), alloc)?, alloc);
     let halves = halves(view.triangles(), &spots.of_vertex, alloc)?;
-    components_from(&halves, view.triangle_count(), alloc)
+    components_from(halves.as_slice(), view.triangle_count(), alloc)
 }
 
 pub(crate) fn components_from<'a>(halves: &[Half], triangles: u32, alloc: Alloc<'a>) -> Result<Components, AllocFailure> {
@@ -90,9 +90,9 @@ pub(crate) fn components_from<'a>(halves: &[Half], triangles: u32, alloc: Alloc<
     let mut number: V<'_, u32> = filled(at(triangles), u32::MAX, alloc)?;
     let mut of_triangle = filled(at(triangles), 0u32, alloc)?;
     let mut count = 0u32;
-    for (t, component) in of_triangle.iter_mut().enumerate() {
+    for (t, component) in of_triangle.as_mut_slice().iter_mut().enumerate() {
         let root = dsu.find(len32(t));
-        let id = slot(&mut number, at(root))?;
+        let id = slot(number.as_mut_slice(), at(root))?;
         if *id == u32::MAX {
             *id = count;
             count += 1;
@@ -210,14 +210,14 @@ pub fn topology(view: &MeshView<'_>, scratch: Alloc<'_>) -> Result<Topology, All
     let mut used = filled(at(sp.count()), false, scratch)?;
     for tri in view.triangles() {
         for &v in tri {
-            *slot(&mut used, at(item(&sp.of_vertex, at(v))?))? = true;
+            *slot(used.as_mut_slice(), at(item(&sp.of_vertex, at(v))?))? = true;
         }
     }
-    let vertices = len32(used.iter().filter(|&&u| u).count());
+    let vertices = len32(used.as_slice().iter().filter(|&&u| u).count());
     let mut edges = 0u32;
     let mut open_edges = 0u32;
     let mut non_manifold_edges = 0u32;
-    for (start, end) in edge_runs(&hs) {
+    for (start, end) in edge_runs(hs.as_slice()) {
         edges += 1;
         let deg = end - start;
         if deg == 1 {
@@ -226,7 +226,7 @@ pub fn topology(view: &MeshView<'_>, scratch: Alloc<'_>) -> Result<Topology, All
             non_manifold_edges += 1;
         }
     }
-    let comps = crate::vecs::guard(components_from(&hs, triangles, scratch)?, scratch);
+    let comps = crate::vecs::guard(components_from(hs.as_slice(), triangles, scratch)?, scratch);
     let euler = i64::from(vertices) - i64::from(edges) + i64::from(triangles);
     let genus = if open_edges == 0 && non_manifold_edges == 0 {
         let two_g = 2 * i64::from(comps.count) - euler;
@@ -307,7 +307,7 @@ pub fn crease_profile(view: &MeshView<'_>, o: CreaseProfileOpts<'_>) -> Result<C
     let position = |i| -> Result<D3, AllocFailure> {
         Ok(wide(item(view.positions(), at(item(&sp.first, at(i))?))?))
     };
-    for ((&raw, area), normal) in view.triangles().iter().zip(areas.iter_mut()).zip(normals.iter_mut()) {
+    for ((&raw, area), normal) in view.triangles().iter().zip(areas.as_mut_slice().iter_mut()).zip(normals.as_mut_slice().iter_mut()) {
         let [a, b, c] = least_first(rows3(&sp.of_vertex, raw)?);
         let n = tri_normal(position(a)?, position(b)?, position(c)?);
         *area = length(n) * 0.5;
@@ -323,14 +323,14 @@ pub fn crease_profile(view: &MeshView<'_>, o: CreaseProfileOpts<'_>) -> Result<C
     let mut sharp_len = 0.0f64;
     let mut on_bevel = filled(at(tris), false, s)?;
 
-    for (start, end) in edge_runs(&hs) {
+    for (start, end) in edge_runs(hs.as_slice()) {
         if end - start != 2 {
             continue;
         }
-        let h0 = item(&hs, start)?;
-        let h1 = item(&hs, start + 1)?;
-        let Some(n0) = item(&normals, at(h0.tri))? else { continue };
-        let Some(n1) = item(&normals, at(h1.tri))? else { continue };
+        let h0 = item(hs.as_slice(), start)?;
+        let h1 = item(hs.as_slice(), start + 1)?;
+        let Some(n0) = item(normals.as_slice(), at(h0.tri))? else { continue };
+        let Some(n1) = item(normals.as_slice(), at(h1.tri))? else { continue };
         let c = dot(n0, n1);
         let elen = distance(position(h0.lo)?, position(h0.hi)?);
         if c <= cos_sharp {
@@ -339,15 +339,15 @@ pub fn crease_profile(view: &MeshView<'_>, o: CreaseProfileOpts<'_>) -> Result<C
         } else if c <= cos_bevel {
             bevel_edges += 1;
             bevel_len += elen;
-            *slot(&mut on_bevel, at(h0.tri))? = true;
-            *slot(&mut on_bevel, at(h1.tri))? = true;
+            *slot(on_bevel.as_mut_slice(), at(h0.tri))? = true;
+            *slot(on_bevel.as_mut_slice(), at(h1.tri))? = true;
         } else {
             smooth_edges += 1;
         }
     }
 
     let mut band_area = 0.0f64;
-    for (&bevel, &area) in on_bevel.iter().zip(areas.iter()) {
+    for (&bevel, &area) in on_bevel.as_slice().iter().zip(areas.as_slice().iter()) {
         if bevel {
             band_area += area;
         }

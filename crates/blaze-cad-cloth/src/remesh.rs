@@ -150,7 +150,7 @@ fn recompute_rest_mechanics_preserving_pins(
     }
     for (&mass, &root) in mesh.inv_mass.iter().zip(mesh.weld_rep.iter()) {
         if mass <= 0.0 {
-            *at_mut(&mut root_pinned, idx(root))? = true;
+            *at_mut(root_pinned.as_mut_slice(), idx(root))? = true;
         }
     }
 
@@ -164,7 +164,7 @@ fn recompute_rest_mechanics_preserving_pins(
         let v_mass = mesh.append_rest_triangle(ti, patterns, alloc)?;
         for vertex in [a, b, c] {
             let root = at(&mesh.weld_rep, idx(vertex))?;
-            let mass = at_mut(&mut root_mass, idx(root))?;
+            let mass = at_mut(root_mass.as_mut_slice(), idx(root))?;
             *mass += v_mass;
             if !mass.is_finite() {
                 return Err(Mesh2DError::InvalidInput { what: "welded remesh mass" });
@@ -173,8 +173,8 @@ fn recompute_rest_mechanics_preserving_pins(
     }
 
     for (inv, &root) in mesh.inv_mass.iter_mut().zip(mesh.weld_rep.iter()) {
-        let mass = at(&root_mass, idx(root))?;
-        *inv = if at(&root_pinned, idx(root))? || mass <= 1e-12 { 0.0 } else { 1.0 / mass };
+        let mass = at(root_mass.as_slice(), idx(root))?;
+        *inv = if at(root_pinned.as_slice(), idx(root))? || mass <= 1e-12 { 0.0 } else { 1.0 / mass };
     }
     Ok(())
 }
@@ -213,11 +213,11 @@ pub fn flip_fold_edges(
     }
 
     let mut flipped = 0u32;
-    for (e0, e1) in manifold_pairs(&edges) {
+    for (e0, e1) in manifold_pairs(edges.as_slice()) {
         let t0 = idx(e0.tri);
         let t1 = idx(e1.tri);
-        if !at(&tri_touched, t0)?
-            && !at(&tri_touched, t1)?
+        if !at(tri_touched.as_slice(), t0)?
+            && !at(tri_touched.as_slice(), t1)?
             && e0.v0 == e1.v1
             && e0.v1 == e1.v0
             && e0.opp != e1.opp
@@ -230,7 +230,7 @@ pub fn flip_fold_edges(
             let v3 = e1.opp;
 
             // Never introduce a duplicate edge that already exists in the mesh.
-            if !raw_edge_exists(&edges, v2, v3) {
+            if !raw_edge_exists(edges.as_slice(), v2, v3) {
                 let u0 = at(&mesh.rest_uv_m, idx(v0))?;
                 let u1 = at(&mesh.rest_uv_m, idx(v1))?;
                 let u2 = at(&mesh.rest_uv_m, idx(v2))?;
@@ -266,8 +266,8 @@ pub fn flip_fold_edges(
                             let mesh = mesh.columns_mut();
                             *at_mut(&mut mesh.triangles, t0)? = [v0, v3, v2];
                             *at_mut(&mut mesh.triangles, t1)? = [v1, v2, v3];
-                            *at_mut(&mut tri_touched, t0)? = true;
-                            *at_mut(&mut tri_touched, t1)? = true;
+                            *at_mut(tri_touched.as_mut_slice(), t0)? = true;
+                            *at_mut(tri_touched.as_mut_slice(), t1)? = true;
                             flipped += 1;
                         }
                     }
@@ -329,7 +329,7 @@ pub fn adaptive_refine_cloth(
 
         let mut candidates = Scratch::<SplitCandidate>::new(scratch);
 
-        for (e0, e1) in manifold_pairs(&half_edges) {
+        for (e0, e1) in manifold_pairs(half_edges.as_slice()) {
             // Only split interior manifold intra-panel edges (preserves 1-to-1 welded seam pairs
             // and open border grid loops without T-junctions).
             let t0 = idx(e0.tri);
@@ -367,11 +367,11 @@ pub fn adaptive_refine_cloth(
         }
 
         // Deterministic sort: highest score first, ties broken canonically by (lo, hi).
-        candidates.sort_unstable_by(|a, b| b.score.total_cmp(&a.score).then_with(|| (a.lo, a.hi).cmp(&(b.lo, b.hi))));
+        candidates.as_mut_slice().sort_unstable_by(|a, b| b.score.total_cmp(&a.score).then_with(|| (a.lo, a.hi).cmp(&(b.lo, b.hi))));
         let split_count = candidates.len().min(idx(opts.max_splits));
         candidates.truncate(split_count);
 
-        if !candidates.is_empty() {
+        if !candidates.as_slice().is_empty() {
             // One midpoint and exactly two additional faces per selected manifold edge.
             let splits = u32::try_from(split_count)?;
             let added = splits.checked_mul(2).ok_or(Mesh2DError::SizeOverflow)?;
@@ -402,20 +402,20 @@ pub fn adaptive_refine_cloth(
                 mesh.tri_rest_area.try_reserve(idx(added))?;
             }
             // Sort selected edges by (lo, hi) for deterministic O(log E) binary lookup.
-            candidates.sort_unstable_by(|a, b| (a.lo, a.hi).cmp(&(b.lo, b.hi)));
+            candidates.as_mut_slice().sort_unstable_by(|a, b| (a.lo, a.hi).cmp(&(b.lo, b.hi)));
 
             // Plan child faces against virtual midpoints before publishing any vertex.
             let rest_uv = |id: u32| -> Result<Vec2, Mesh2DError> {
                 if id < orig_verts {
                     at(&mesh.rest_uv_m, idx(id))
                 } else {
-                    let edge = at(&candidates, idx(id - orig_verts))?;
+                    let edge = at(candidates.as_slice(), idx(id - orig_verts))?;
                     Ok((at(&mesh.rest_uv_m, idx(edge.lo))? + at(&mesh.rest_uv_m, idx(edge.hi))?) * 0.5)
                 }
             };
             let find_mid = |u: u32, v: u32| -> Result<Option<u32>, Mesh2DError> {
                 let key = if u < v { (u, v) } else { (v, u) };
-                match candidates.binary_search_by(|e| (e.lo, e.hi).cmp(&key)) {
+                match candidates.as_slice().binary_search_by(|e| (e.lo, e.hi).cmp(&key)) {
                     Ok(i) => {
                         let offset = u32::try_from(i)?;
                         Ok(Some(orig_verts.checked_add(offset).ok_or(Mesh2DError::SizeOverflow)?))
@@ -491,7 +491,7 @@ pub fn adaptive_refine_cloth(
             }
 
             // Create midpoint vertices cleanly interpolating all ClothMesh vertex attributes.
-            for cand in candidates.iter() {
+            for cand in candidates.as_slice().iter() {
                 let lo = idx(cand.lo);
                 let hi = idx(cand.hi);
                 let r_lo = idx(at(&mesh.weld_rep, lo)?);
@@ -531,7 +531,7 @@ pub fn adaptive_refine_cloth(
             for panel in mesh.panels.iter_mut() {
                 panel.tri_count = 0;
             }
-            for ((&tri, &panel), &fabric) in out_tris.iter().zip(out_panel.iter()).zip(out_fabric.iter()) {
+            for ((&tri, &panel), &fabric) in out_tris.as_slice().iter().zip(out_panel.as_slice().iter()).zip(out_fabric.as_slice().iter()) {
                 push_in(&mut mesh.triangles, tri, alloc)?;
                 push_in(&mut mesh.tri_panel, panel, alloc)?;
                 push_in(&mut mesh.tri_fabric, fabric, alloc)?;

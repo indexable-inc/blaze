@@ -186,7 +186,7 @@ pub fn inspect_garment_ray<'a>(
     // Sort deterministically front-to-back by (depth_m, tri), then collapse shared-edge/vertex
     // double hits on the same panel sheet (within 1 µm) while preserving distinct panels even at
     // zero separation and genuine self-folds > 1 µm apart.
-    hits.sort_unstable_by(|x, y| x.depth_m.total_cmp(&y.depth_m).then_with(|| x.tri.cmp(&y.tri)));
+    hits.as_mut_slice().sort_unstable_by(|x, y| x.depth_m.total_cmp(&y.depth_m).then_with(|| x.tri.cmp(&y.tri)));
     const SAME_SHEET_EPS_M: f64 = 1e-6;
     let mut previous = None;
     hits.0.0.retain_mut(|hit| {
@@ -199,8 +199,8 @@ pub fn inspect_garment_ray<'a>(
         !duplicate
     });
 
-    let visible = hits.first().copied();
-    let underneath = hits.get(1).copied();
+    let visible = hits.as_slice().first().copied();
+    let underneath = hits.as_slice().get(1).copied();
     // Length stores signed integer nanometres. A separation outside this grid has no value.
     let layers = visible.zip(underneath);
     let separation = layers.and_then(|(vis, under)| {

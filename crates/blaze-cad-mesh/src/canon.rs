@@ -67,31 +67,31 @@ pub(crate) fn vertex_order(view: &MeshView<'_>, a: u32, b: u32) -> Ordering {
 pub fn canonical<'a>(view: &MeshView<'_>, opts: CanonOpts<'a, '_>) -> Result<Mesh<'a>, CanonError> {
     let scratch = opts.scratch;
     let mut order = counting(view.vertex_count(), scratch)?;
-    order.sort_unstable_by(|&a, &b| vertex_order(view, a, b).then(a.cmp(&b)));
+    order.as_mut_slice().sort_unstable_by(|&a, &b| vertex_order(view, a, b).then(a.cmp(&b)));
     let mut new_index = filled(order.len(), 0u32, scratch)?;
     let mut out: MeshVecs<'a> = MeshVecs::new(opts.alloc);
     let mut last: Option<u32> = None;
-    for &v in order.iter() {
+    for &v in order.as_slice().iter() {
         if last.map_or(true, |l| vertex_order(view, l, v).is_ne()) {
             last = Some(v);
             out.copy_vertex(view, VertexId(v))?;
         }
-        *slot(&mut new_index, at(v))? = len32(out.data.positions.len()) - 1;
+        *slot(new_index.as_mut_slice(), at(v))? = len32(out.data.positions.len()) - 1;
     }
     let mut tris: V<'_, ([u32; 3], u32, u32)> = V::try_with_capacity_in(view.triangles().len(), scratch)?;
     for (t, tri) in view.triangles().iter().enumerate() {
-        let v = crate::vecs::rows3(&new_index, *tri)?;
+        let v = crate::vecs::rows3(new_index.as_slice(), *tri)?;
         let turned = least_first(v);
         push(&mut tris, (turned, item(view.parts(), t)?.0, item(view.roles(), t)?.0))?;
     }
-    tris.sort_unstable();
-    for &(tri, part, role) in tris.iter() {
+    tris.as_mut_slice().sort_unstable();
+    for &(tri, part, role) in tris.as_slice().iter() {
         crate::vecs::append(out.alloc, &mut out.data.triangles, tri)?;
         crate::vecs::append(out.alloc, &mut out.data.parts, crate::ids::PartId(part))?;
         crate::vecs::append(out.alloc, &mut out.data.roles, crate::ids::MaterialRole(role))?;
     }
     for edge in view.creases() {
-        let (a, b) = (item(&new_index, edge.lo().index())?, item(&new_index, edge.hi().index())?);
+        let (a, b) = (item(new_index.as_slice(), edge.lo().index())?, item(new_index.as_slice(), edge.hi().index())?);
         if a != b {
             crate::vecs::append(out.alloc, &mut out.data.creases, VertexPair::new(VertexId(a), VertexId(b)))?;
         }

@@ -177,14 +177,14 @@ pub fn check<'a>(view: MeshView<'a>, opts: CheckOpts<'_>) -> Result<Verified<'a>
     duplicates(&view, spot, scratch)?;
     let halves = halves(tris, spot, scratch)?;
     let position = |i| view.get_position(VertexId(item(&spots.first, at(i))?)).ok_or(Defect::Empty);
-    for (start, end) in edge_runs(&halves) {
-        let h = item(&halves, start)?;
+    for (start, end) in edge_runs(halves.as_slice()) {
+        let h = item(halves.as_slice(), start)?;
         let segment = || -> Result<[P3; 2], Defect> { Ok([position(h.lo)?, position(h.hi)?]) };
         let count = len32(end - start);
         if count == 1 {
             return Err(Defect::OpenEdge { tri: TriId(h.tri), at: segment()? });
         }
-        let other = item(&halves, start + 1)?;
+        let other = item(halves.as_slice(), start + 1)?;
         if count > 2 {
             return Err(Defect::NonManifoldEdge {
                 tris: [TriId(h.tri), TriId(other.tri)],
@@ -199,13 +199,13 @@ pub fn check<'a>(view: MeshView<'a>, opts: CheckOpts<'_>) -> Result<Verified<'a>
             });
         }
     }
-    fans(&view, spot, &spots.first, &halves, scratch)?;
-    let components = crate::vecs::guard(components_from(&halves, triangles, scratch)?, scratch);
+    fans(&view, spot, &spots.first, halves.as_slice(), scratch)?;
+    let components = crate::vecs::guard(components_from(halves.as_slice(), triangles, scratch)?, scratch);
     // Use each shell's own first corner as origin. A distant shell (or an unused vertex)
     // must not erase this shell's dimensions when we subtract the origin.
     let mut volumes = filled(at(components.count), (u32::MAX, 0.0f64), scratch)?;
     for (t, &component) in components.of_triangle.iter().enumerate() {
-        let (first, volume) = slot(&mut volumes, at(component))?;
+        let (first, volume) = slot(volumes.as_mut_slice(), at(component))?;
         if *first == u32::MAX {
             *first = len32(t);
         }
@@ -214,7 +214,7 @@ pub fn check<'a>(view: MeshView<'a>, opts: CheckOpts<'_>) -> Result<Verified<'a>
         let [a, b, cc] = view.get_corners(TriId(len32(t))).ok_or(Defect::Empty)?.map(|p| sub(wide(p), o));
         *volume += dot(a, cross(b, cc)) / 6.0;
     }
-    for (component, &(first, v)) in volumes.iter().enumerate() {
+    for (component, &(first, v)) in volumes.as_slice().iter().enumerate() {
         if !v.is_finite() || v <= 0.0 {
             return Err(Defect::InsideOut { component: len32(component), tri: TriId(first), volume: v });
         }
@@ -235,8 +235,8 @@ fn duplicates(view: &MeshView<'_>, spot: &[u32], scratch: Alloc<'_>) -> Result<(
         s.sort_unstable();
         push(&mut keyed, (s, len32(t)))?;
     }
-    keyed.sort_unstable();
-    for pair in keyed.windows(2) {
+    keyed.as_mut_slice().sort_unstable();
+    for pair in keyed.as_slice().windows(2) {
         let [left, right] = pair else { return Err(Defect::Empty) };
         if left.0 == right.0 {
             let (a, b) = (TriId(left.1), TriId(right.1));
@@ -276,9 +276,9 @@ fn fans(view: &MeshView<'_>, spot: &[u32], first: &[u32], halves: &[crate::vecs:
             push(&mut pairs, (item(spot, at(v))?, dsu.find(corner)))?;
         }
     }
-    pairs.sort_unstable();
+    pairs.as_mut_slice().sort_unstable();
     pairs.dedup();
-    let mut roots = pairs.iter().peekable();
+    let mut roots = pairs.as_slice().iter().peekable();
     while let Some(&(id, _)) = roots.next() {
         if roots.peek().is_some_and(|next| next.0 == id) {
             let fans = len32(1 + roots.take_while(|next| next.0 == id).count());

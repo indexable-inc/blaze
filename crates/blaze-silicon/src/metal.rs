@@ -2140,13 +2140,8 @@ impl<T: Pod + core::fmt::Debug> core::fmt::Debug for MetalSliceGuard<'_, T> {
     }
 }
 
-impl<T: Pod> core::ops::Deref for MetalSliceMutGuard<'_, T> {
-    type Target = [T];
-    fn deref(&self) -> &[T] { self.slice }
-}
-
 impl<T: Pod> AsRef<[T]> for MetalSliceMutGuard<'_, T> {
-    fn as_ref(&self) -> &[T] { self }
+    fn as_ref(&self) -> &[T] { self.slice }
 }
 
 impl<T: Pod + PartialEq> PartialEq<[T]> for MetalSliceMutGuard<'_, T> {
@@ -2171,12 +2166,8 @@ impl<T: Pod + core::fmt::Debug> core::fmt::Debug for MetalSliceMutGuard<'_, T> {
     }
 }
 
-impl<T: Pod> core::ops::DerefMut for MetalSliceMutGuard<'_, T> {
-    fn deref_mut(&mut self) -> &mut [T] { self.slice }
-}
-
 impl<T: Pod> AsMut<[T]> for MetalSliceMutGuard<'_, T> {
-    fn as_mut(&mut self) -> &mut [T] { self }
+    fn as_mut(&mut self) -> &mut [T] { self.slice }
 }
 
 impl<T: Pod> MetalBuf<T> {

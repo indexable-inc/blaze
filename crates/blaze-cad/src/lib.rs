@@ -55,9 +55,6 @@
 #![deny(blaze::process_static)]
 #![forbid(unsafe_code)]
 
-#[cfg(test)]
-extern crate std;
-
 mod asset;
 mod camera_fidelity;
 mod check;
@@ -190,7 +187,6 @@ impl<T: core::fmt::Debug> core::fmt::Debug for Owned<'_, T> {
 
 mod scratch {
     use blaze_own::{Alloc, AllocFailure, DropWith, Refused, cap::Vec, replace_linear};
-    use core::ops::{Deref, DerefMut};
 
     /// Keep the growth and release grant paired across early returns. Only
     /// expose slices so callers cannot swap buffers between different grants.
@@ -242,20 +238,6 @@ mod scratch {
 
         pub(super) fn as_mut_slice(&mut self) -> &mut [T] {
             self.values.as_mut_slice()
-        }
-    }
-
-    impl<T> Deref for VecGuard<'_, T> {
-        type Target = [T];
-
-        fn deref(&self) -> &[T] {
-            self.as_slice()
-        }
-    }
-
-    impl<T> DerefMut for VecGuard<'_, T> {
-        fn deref_mut(&mut self) -> &mut [T] {
-            self.as_mut_slice()
         }
     }
 
@@ -345,6 +327,7 @@ pub enum ModelError {
     Bake(BakeError),
     Picture(PictureError),
     Glb(GlbError),
+    GlbRead { function: &'static str, cause: GlbReadError },
     Flecs(FlecsError),
     Stl(StlError),
     Svg(SvgError),
@@ -375,29 +358,152 @@ fn part_number(index: usize) -> Result<u32, ModelError> {
 }
 
 // `?` on a layer's error gives the model's: one error type for an author to match.
-blaze_own::enum_from!(ModelError {
-    Cad(CadError),
-    Compile(CompileError),
-    Eval(EvalError),
-    Inspect(InspectError),
-    Mesh(MeshError),
-    Picture(PictureError),
-    Decimate(DecimateError),
-    Cache(CacheError),
-    Lod(LodError),
-    Hull(HullError),
-    Decompose(DecomposeError),
-    Shape(ShapeError),
-    Uv(UvError),
-    ProjectUv(ProjectUvError),
-    Bake(BakeError),
-    Flecs(FlecsError),
-    Glb(GlbError),
-    Stl(StlError),
-    Svg(SvgError),
-    Png(PngError),
-    PublishRejected(PublishFailure),
-});
+impl From<CadError> for ModelError {
+    #[inline]
+    fn from(cause: CadError) -> Self {
+        Self::Cad(cause)
+    }
+}
+
+impl From<CompileError> for ModelError {
+    #[inline]
+    fn from(cause: CompileError) -> Self {
+        Self::Compile(cause)
+    }
+}
+
+impl From<EvalError> for ModelError {
+    #[inline]
+    fn from(cause: EvalError) -> Self {
+        Self::Eval(cause)
+    }
+}
+
+impl From<InspectError> for ModelError {
+    #[inline]
+    fn from(cause: InspectError) -> Self {
+        Self::Inspect(cause)
+    }
+}
+
+impl From<MeshError> for ModelError {
+    #[inline]
+    fn from(cause: MeshError) -> Self {
+        Self::Mesh(cause)
+    }
+}
+
+impl From<PictureError> for ModelError {
+    #[inline]
+    fn from(cause: PictureError) -> Self {
+        Self::Picture(cause)
+    }
+}
+
+impl From<DecimateError> for ModelError {
+    #[inline]
+    fn from(cause: DecimateError) -> Self {
+        Self::Decimate(cause)
+    }
+}
+
+impl From<CacheError> for ModelError {
+    #[inline]
+    fn from(cause: CacheError) -> Self {
+        Self::Cache(cause)
+    }
+}
+
+impl From<LodError> for ModelError {
+    #[inline]
+    fn from(cause: LodError) -> Self {
+        Self::Lod(cause)
+    }
+}
+
+impl From<HullError> for ModelError {
+    #[inline]
+    fn from(cause: HullError) -> Self {
+        Self::Hull(cause)
+    }
+}
+
+impl From<DecomposeError> for ModelError {
+    #[inline]
+    fn from(cause: DecomposeError) -> Self {
+        Self::Decompose(cause)
+    }
+}
+
+impl From<ShapeError> for ModelError {
+    #[inline]
+    fn from(cause: ShapeError) -> Self {
+        Self::Shape(cause)
+    }
+}
+
+impl From<UvError> for ModelError {
+    #[inline]
+    fn from(cause: UvError) -> Self {
+        Self::Uv(cause)
+    }
+}
+
+impl From<ProjectUvError> for ModelError {
+    #[inline]
+    fn from(cause: ProjectUvError) -> Self {
+        Self::ProjectUv(cause)
+    }
+}
+
+impl From<BakeError> for ModelError {
+    #[inline]
+    fn from(cause: BakeError) -> Self {
+        Self::Bake(cause)
+    }
+}
+
+impl From<FlecsError> for ModelError {
+    #[inline]
+    fn from(cause: FlecsError) -> Self {
+        Self::Flecs(cause)
+    }
+}
+
+impl From<GlbError> for ModelError {
+    #[inline]
+    fn from(cause: GlbError) -> Self {
+        Self::Glb(cause)
+    }
+}
+
+impl From<StlError> for ModelError {
+    #[inline]
+    fn from(cause: StlError) -> Self {
+        Self::Stl(cause)
+    }
+}
+
+impl From<SvgError> for ModelError {
+    #[inline]
+    fn from(cause: SvgError) -> Self {
+        Self::Svg(cause)
+    }
+}
+
+impl From<PngError> for ModelError {
+    #[inline]
+    fn from(cause: PngError) -> Self {
+        Self::Png(cause)
+    }
+}
+
+impl From<PublishFailure> for ModelError {
+    #[inline]
+    fn from(cause: PublishFailure) -> Self {
+        Self::PublishRejected(cause)
+    }
+}
 
 /// [`Part::new`]'s planted bug.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

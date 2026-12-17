@@ -26,7 +26,7 @@
 use blaze_cad_field::{Name, Placement, Scratch, Tape, eval_point};
 use blaze_cad_mesh::{FeatureRegion, MeshView};
 use blaze_cad_out::glb_read::{GlbWithMaterials, read_glb_with_materials};
-use blaze_cad_out::{GlbReadError, GlbReadOpts, Limits, Material, Matrix, PngOpts, Transform, Up, png_planted};
+use blaze_cad_out::{GlbReadOpts, Limits, Material, Matrix, PngOpts, Transform, Up, png_planted};
 use blaze_cad_picture::{
     Camera, MaterialMaps, MeshPictureOpts, MeshScenePart, Picture, PictureError, Projection, RenderMode, Shading, StripLight,
     StudioOpts, TextureMap, View, ZebraOpts, compose_grid, compose_side_by_side, diff_pictures, render_mesh_scene,
@@ -220,10 +220,8 @@ impl DropWith<Alloc<'_>> for CameraFidelityRows {
     }
 }
 
-impl core::ops::Deref for CameraFidelityReport<'_> {
-    type Target = CameraFidelityRows;
-
-    fn deref(&self) -> &Self::Target {
+impl CameraFidelityReport<'_> {
+    pub fn rows(&self) -> &CameraFidelityRows {
         &self.rows
     }
 }
@@ -231,7 +229,7 @@ impl core::ops::Deref for CameraFidelityReport<'_> {
 impl Show for CameraFidelityReport<'_> {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         out.put_str("camera\tlod\ttris\tmax_sil_px\tseams_lost\tdecals_broken\tstatus\n");
-        for row in self.lod_reports.iter() {
+        for row in self.rows().lod_reports.iter() {
             out.put_str(row.camera.as_str());
             out.put_byte(b'\t');
             out.int(row.lod);
@@ -246,7 +244,7 @@ impl Show for CameraFidelityReport<'_> {
             out.put_byte(b'\t');
             out.put_str(if row.passed { "pass\n" } else { "fail\n" });
         }
-        for s in self.seam_checks.iter() {
+        for s in self.rows().seam_checks.iter() {
             if !s.visible {
                 out.put_str("seam_lost\t");
                 out.put_str(s.camera.as_str());
@@ -261,7 +259,7 @@ impl Show for CameraFidelityReport<'_> {
                 out.put_byte(b'\n');
             }
         }
-        for d in self.decal_checks.iter() {
+        for d in self.rows().decal_checks.iter() {
             if !d.legible {
                 out.put_str("decal_broken\t");
                 out.put_str(d.camera.as_str());
@@ -281,13 +279,13 @@ impl Show for CameraFidelityReport<'_> {
             }
         }
         out.put_str("summary\tviews=");
-        out.int(self.lod_reports.len());
+        out.int(self.rows().lod_reports.len());
         out.put_str("\tsil_issues=");
-        out.int(self.silhouette_issues.len());
+        out.int(self.rows().silhouette_issues.len());
         out.put_str("\tseams=");
-        out.int(self.seam_checks.len());
+        out.int(self.rows().seam_checks.len());
         out.put_str("\tdecals=");
-        out.int(self.decal_checks.len());
+        out.int(self.rows().decal_checks.len());
         out.put_byte(b'\t');
         out.put_str(if self.passed { "pass\n" } else { "fail\n" });
     }
@@ -601,12 +599,12 @@ pub fn check_camera_fidelity_planted<'a>(
         let pos = mesh.positions();
         let tris = mesh.triangles();
         if !o.seams.is_empty() {
-            let base = seam_tri_counts.len();
+            let base = seam_tri_counts.as_slice().len();
             for _ in o.seams {
                 seam_tri_counts.try_push(0)
                     .map_err(crate::push_failure("camera fidelity seam triangle counts"))?;
             }
-            let counts = seam_tri_counts.get_mut(base..).ok_or(invalid_seam)?;
+            let counts = seam_tri_counts.as_mut_slice().get_mut(base..).ok_or(invalid_seam)?;
             for &tri in tris {
                 let [a, b, c] = triangle_values(pos, tri)?.map(to_v3);
                 if (b - a).cross(c - a).length() == 0.0 {
@@ -614,7 +612,7 @@ pub fn check_camera_fidelity_planted<'a>(
                 }
                 let mut radius = 0.0;
                 let bounds = crate::fidelity::tri_aabb(a, b, c);
-                crate::check::visit_parts(&seam_index, &bounds, &mut radius, &mut |si, _| {
+                crate::check::visit_parts(seam_index.as_slice(), &bounds, &mut radius, &mut |si, _| {
                     if o.seams.get(si).ok_or(invalid_seam)?.region.intersects_triangle(a, b, c) {
                         let count = counts.get_mut(si).ok_or(invalid_seam)?;
                         *count = count.checked_add(1).ok_or(invalid_seam)?;
@@ -625,7 +623,7 @@ pub fn check_camera_fidelity_planted<'a>(
         }
     }
 
-    for frame in frames.iter() {
+    for frame in frames.as_slice().iter() {
         for (lod_idx, mesh) in lod_meshes.iter().enumerate() {
             let lod_u32 = u32::try_from(lod_idx).map_err(crate::out_of_range(ModelError::Argument {
                 function: "check_camera_fidelity", arg: "lod_meshes", accepted: "32-bit LOD indices",
@@ -672,7 +670,7 @@ pub fn check_camera_fidelity_planted<'a>(
                     }
                 }
 
-                half_edges.sort_unstable_by(|a, b| (a.lo, a.hi, a.tri).cmp(&(b.lo, b.hi, b.tri)));
+                half_edges.as_mut_slice().sort_unstable_by(|a, b| (a.lo, a.hi, a.tri).cmp(&(b.lo, b.hi, b.tri)));
 
                 let invalid_edge = ModelError::Argument {
                     function: "check_camera_fidelity", arg: "edge adjacency", accepted: "an edge of an existing triangle",
@@ -693,7 +691,7 @@ pub fn check_camera_fidelity_planted<'a>(
                     };
 
                     let is_silhouette = if run.len() == 1 {
-                        let Some(n0) = *tri_normals.get(first.tri).ok_or(invalid_edge)? else {
+                        let Some(n0) = *tri_normals.as_slice().get(first.tri).ok_or(invalid_edge)? else {
                             continue;
                         };
                         // Visible or grazing open boundary edge.
@@ -704,7 +702,7 @@ pub fn check_camera_fidelity_planted<'a>(
                         let mut min_abs = f64::INFINITY;
                         let mut valid = false;
                         for he in run {
-                            if let Some(n) = *tri_normals.get(he.tri).ok_or(invalid_edge)? {
+                            if let Some(n) = *tri_normals.as_slice().get(he.tri).ok_or(invalid_edge)? {
                                 let d = n.dot(vdir);
                                 min_dot = min_dot.min(d);
                                 max_dot = max_dot.max(d);
@@ -762,7 +760,7 @@ pub fn check_camera_fidelity_planted<'a>(
                             worst_sil = Some(shift);
                         }
                         if shift.shift_px > o.max_silhouette_shift_px {
-                            if silhouette_issues.len() >= MAX_TABLE_BYTES / core::mem::size_of::<SilhouetteShift>() {
+                            if silhouette_issues.as_slice().len() >= MAX_TABLE_BYTES / core::mem::size_of::<SilhouetteShift>() {
                                 return Err(ModelError::Alloc { what: "camera fidelity silhouette issues" });
                             }
                             silhouette_issues
@@ -776,8 +774,8 @@ pub fn check_camera_fidelity_planted<'a>(
             // 2. Seam visibility across this camera & LOD.
             let mut seams_lost = 0u32;
             let seam_base = lod_idx.checked_mul(o.seams.len()).ok_or(invalid_seam)?;
-            let counts = seam_tri_counts.get(seam_base..).ok_or(invalid_seam)?;
-            for (si, (seam, &world_c)) in o.seams.iter().zip(seam_world_centers.iter()).enumerate() {
+            let counts = seam_tri_counts.as_slice().get(seam_base..).ok_or(invalid_seam)?;
+            for (si, (seam, &world_c)) in o.seams.iter().zip(seam_world_centers.as_slice().iter()).enumerate() {
                 let Some((_, _, depth)) = frame.project_screen(world_c) else {
                     continue;
                 };
@@ -811,7 +809,7 @@ pub fn check_camera_fidelity_planted<'a>(
 
             // 3. Decal & marking legibility across this camera & LOD.
             let mut decals_broken = 0u32;
-            for (decal, &(world_c, world_n)) in o.decals.iter().zip(decal_world.iter()) {
+            for (decal, &(world_c, world_n)) in o.decals.iter().zip(decal_world.as_slice().iter()) {
                 let Some(vdir) = frame.view_dir_from(world_c) else {
                     continue;
                 };
@@ -1146,7 +1144,7 @@ fn build_scene_bindings<'m, 's>(source: &'m GlbWithMaterials<'_>, scratch: Alloc
                     function: "build_scene_bindings", arg: "parent", accepted: "a preceding scene node",
                 };
                 let at = usize::try_from(index).map_err(crate::out_of_range(invalid_parent))?;
-                let parent = worlds.get(at).ok_or(invalid_parent)?;
+                let parent = worlds.as_slice().get(at).ok_or(invalid_parent)?;
                 parent.compose(local)
             }
         };
@@ -1226,7 +1224,7 @@ pub fn render_glb_views<'a>(
     }
 
     let loaded = read_glb_with_materials(glb_bytes, preview_read_opts(&o))
-        .map_err(|e| map_glb_read_err("render_glb_views", e))?;
+        .map_err(|cause| ModelError::GlbRead { function: "render_glb_views", cause })?;
     let loaded = LinearGuard::new(loaded, |scene| scene.drop_with(o.scratch));
     let bindings = build_scene_bindings(&loaded, o.scratch)?;
     let shading = effective_shading(&o.shading, &o.strip_lights);
@@ -1237,15 +1235,15 @@ pub fn render_glb_views<'a>(
     for &(preset, named_cam) in views {
         let mode = mode_for_preset(preset);
         let picture = render_mesh_scene(
-            &bindings.parts,
-            &bindings.materials,
+            bindings.parts.as_slice(),
+            bindings.materials.as_slice(),
             preview_view(named_cam.view, o.up)?,
             MeshPictureOpts {
                 alloc: o.alloc,
                 scratch: o.scratch,
                 shading,
                 mode,
-                material_maps: &bindings.material_maps,
+                material_maps: bindings.material_maps.as_slice(),
                 supersample: o.supersample,
                 ..
             },
@@ -1258,14 +1256,14 @@ pub fn render_glb_views<'a>(
 
     let mut panel_refs: VecGuard<'_, &Picture<'a>> = VecGuard::new(o.scratch);
     panel_refs
-        .try_reserve(rendered.len())
+        .try_reserve(rendered.as_slice().len())
         .map_err(crate::allocation("glb contact sheet panels"))?;
-    for v in rendered.iter() {
+    for v in rendered.as_slice().iter() {
         panel_refs
             .try_push(&v.picture)
             .map_err(crate::push_failure("glb contact sheet panels"))?;
     }
-    let contact_sheet = compose_grid(&panel_refs, 2, CONTACT_SHEET_GAP_PX, CONTACT_SHEET_BG, o.alloc)?;
+    let contact_sheet = compose_grid(panel_refs.as_slice(), 2, CONTACT_SHEET_GAP_PX, CONTACT_SHEET_BG, o.alloc)?;
     drop(panel_refs);
     let contact_sheet_png = o.encode(&contact_sheet)?;
 
@@ -1290,10 +1288,10 @@ pub fn compare_glb_revisions<'a>(
     }
 
     let prev_loaded = read_glb_with_materials(previous_glb, preview_read_opts(&o))
-        .map_err(|e| map_glb_read_err("compare_glb_revisions", e))?;
+        .map_err(|cause| ModelError::GlbRead { function: "compare_glb_revisions", cause })?;
     let prev_loaded = LinearGuard::new(prev_loaded, |scene| scene.drop_with(o.scratch));
     let curr_loaded = read_glb_with_materials(current_glb, preview_read_opts(&o))
-        .map_err(|e| map_glb_read_err("compare_glb_revisions", e))?;
+        .map_err(|cause| ModelError::GlbRead { function: "compare_glb_revisions", cause })?;
     let curr_loaded = LinearGuard::new(curr_loaded, |scene| scene.drop_with(o.scratch));
     let prev_scene = build_scene_bindings(&prev_loaded, o.scratch)?;
     let curr_scene = build_scene_bindings(&curr_loaded, o.scratch)?;
@@ -1306,29 +1304,29 @@ pub fn compare_glb_revisions<'a>(
         let mode = mode_for_preset(preset);
         let view = preview_view(named_cam.view, o.up)?;
         let prev_pic = render_mesh_scene(
-            &prev_scene.parts,
-            &prev_scene.materials,
+            prev_scene.parts.as_slice(),
+            prev_scene.materials.as_slice(),
             view,
             MeshPictureOpts {
                 alloc: o.scratch,
                 scratch: o.scratch,
                 shading,
                 mode,
-                material_maps: &prev_scene.material_maps,
+                material_maps: prev_scene.material_maps.as_slice(),
                 supersample: o.supersample,
                 ..
             },
         )?;
         let curr_pic = render_mesh_scene(
-            &curr_scene.parts,
-            &curr_scene.materials,
+            curr_scene.parts.as_slice(),
+            curr_scene.materials.as_slice(),
             view,
             MeshPictureOpts {
                 alloc: o.scratch,
                 scratch: o.scratch,
                 shading,
                 mode,
-                material_maps: &curr_scene.material_maps,
+                material_maps: curr_scene.material_maps.as_slice(),
                 supersample: o.supersample,
                 ..
             },
@@ -1355,14 +1353,14 @@ pub fn compare_glb_revisions<'a>(
 
     let mut row_refs: VecGuard<'_, &Picture<'a>> = VecGuard::new(o.scratch);
     row_refs
-        .try_reserve(compared.len())
+        .try_reserve(compared.as_slice().len())
         .map_err(crate::allocation("glb revision comparison sheet panels"))?;
-    for v in compared.iter() {
+    for v in compared.as_slice().iter() {
         row_refs
             .try_push(&v.side_by_side)
             .map_err(crate::push_failure("glb revision comparison sheet panels"))?;
     }
-    let sheet = compose_grid(&row_refs, 1, CONTACT_SHEET_GAP_PX, CONTACT_SHEET_BG, o.alloc)?;
+    let sheet = compose_grid(row_refs.as_slice(), 1, CONTACT_SHEET_GAP_PX, CONTACT_SHEET_BG, o.alloc)?;
     drop(row_refs);
     let sheet_png = o.encode(&sheet)?;
 
@@ -1468,30 +1466,6 @@ fn perspective_view(
     let view = View { eye: checked_point(eye)?, target: checked_point(target)?, up, projection: Projection::Perspective { fov }, width, height };
     let _cam = Camera::new(&view)?;
     Ok(view)
-}
-
-fn map_glb_read_err(function: &'static str, err: GlbReadError) -> ModelError {
-    match err {
-        GlbReadError::Alloc(cause) => crate::allocation("glb reader")(cause),
-        GlbReadError::Shape(e) => ModelError::Shape(e),
-        GlbReadError::Png { error, .. } => ModelError::Png(error),
-        GlbReadError::TooShort { .. }
-        | GlbReadError::BadMagic
-        | GlbReadError::UnsupportedVersion { .. }
-        | GlbReadError::LengthMismatch { .. }
-        | GlbReadError::BadChunk { .. }
-        | GlbReadError::Json { .. }
-        | GlbReadError::InvalidStructure { .. }
-        | GlbReadError::OutOfRange { .. }
-        | GlbReadError::TooManyParts { .. }
-        | GlbReadError::TooLarge { .. }
-        | GlbReadError::BadAccessor { .. }
-        | GlbReadError::BadMesh { .. } => ModelError::Argument {
-            function,
-            arg: "glb",
-            accepted: "a valid glTF 2.0 binary (.glb)",
-        },
-    }
 }
 
 fn put_fixed<P: Put + ?Sized>(out: &mut P, value: f64, places: u8) {

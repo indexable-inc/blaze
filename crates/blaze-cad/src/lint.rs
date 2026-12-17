@@ -445,7 +445,7 @@ pub fn lint_model_planted<P: Planted<CadPlant>>(
         most_boxes: o.most_boxes,
     };
     validate_contact_opts(opts)?;
-    let tree = spatial_index(tapes.iter().map(|t| t.aabb()), scratch)?;
+    let tree = spatial_index(tapes.as_slice().iter().map(|t| t.aabb()), scratch)?;
     let mut comp = VecGuard::new(scratch);
     let mut nearest = VecGuard::new(scratch);
     for i in 0..n {
@@ -459,8 +459,8 @@ pub fn lint_model_planted<P: Planted<CadPlant>>(
         contact_pair(
             parts.get(i).ok_or(ModelError::NoPart { id: first })?,
             parts.get(j).ok_or(ModelError::NoPart { id: second })?,
-            tapes.get(i).ok_or(ModelError::NoPart { id: first })?,
-            tapes.get(j).ok_or(ModelError::NoPart { id: second })?,
+            tapes.as_slice().get(i).ok_or(ModelError::NoPart { id: first })?,
+            tapes.as_slice().get(j).ok_or(ModelError::NoPart { id: second })?,
             [first, second], opts, &mut sc,
         )
     };
@@ -470,10 +470,10 @@ pub fn lint_model_planted<P: Planted<CadPlant>>(
     let invalid_index = || ModelError::Argument {
         function: "lint_model", arg: "parts", accepted: "valid contact component indices",
     };
-    for (i, tape) in tapes.iter().enumerate() {
+    for (i, tape) in tapes.as_slice().iter().enumerate() {
         candidates.clear();
         let mut radius = limit;
-        visit_parts(&tree, &tape.aabb(), &mut radius, &mut |j, _| {
+        visit_parts(tree.as_slice(), &tape.aabb(), &mut radius, &mut |j, _| {
             if j > i {
                 candidates.try_push(j).map_err(crate::push_failure("lint contact candidates"))?;
             }
@@ -484,13 +484,13 @@ pub fn lint_model_planted<P: Planted<CadPlant>>(
             let cp = pair(i, j)?;
             let d = cp.distance.as_m();
             for index in [i, j] {
-                let distance = nearest.get_mut(index).ok_or_else(invalid_index)?;
+                let distance = nearest.as_mut_slice().get_mut(index).ok_or_else(invalid_index)?;
                 *distance = (*distance).min(d);
             }
             if cp.distance <= o.max_float_gap {
-                let a = uf_find(&mut comp, i)?;
-                let b = uf_find(&mut comp, j)?;
-                *comp.get_mut(a.max(b)).ok_or_else(invalid_index)? = a.min(b);
+                let a = uf_find(comp.as_mut_slice(), i)?;
+                let b = uf_find(comp.as_mut_slice(), j)?;
+                *comp.as_mut_slice().get_mut(a.max(b)).ok_or_else(invalid_index)? = a.min(b);
             }
             if cp.kind == ContactKind::Intersecting && !plant.has(LintPlant::SkipSelfOverlap) {
                 let [part, other] = cp.names;
@@ -506,16 +506,16 @@ pub fn lint_model_planted<P: Planted<CadPlant>>(
         }
     }
     if !plant.has(LintPlant::SkipFloatingShell) {
-        let root = uf_find(&mut comp, 0)?;
+        let root = uf_find(comp.as_mut_slice(), 0)?;
         for (i, part) in parts.iter().enumerate() {
-            if uf_find(&mut comp, i)? == root {
+            if uf_find(comp.as_mut_slice(), i)? == root {
                 continue;
             }
-            let mut best = *nearest.get(i).ok_or_else(invalid_index)?;
+            let mut best = *nearest.as_slice().get(i).ok_or_else(invalid_index)?;
             if best > o.max_float_gap.as_m() {
                 let mut radius = best + 1e-9;
-                let tape = tapes.get(i).ok_or_else(invalid_index)?;
-                visit_parts(&tree, &tape.aabb(), &mut radius, &mut |j, bound| {
+                let tape = tapes.as_slice().get(i).ok_or_else(invalid_index)?;
+                visit_parts(tree.as_slice(), &tape.aabb(), &mut radius, &mut |j, bound| {
                     if j != i {
                         best = best.min(pair(i, j)?.distance.as_m());
                         *bound = best + 1e-9;
@@ -527,7 +527,7 @@ pub fn lint_model_planted<P: Planted<CadPlant>>(
                 kind: LintKind::FloatingShell,
                 part: part.name,
                 other: None,
-                at: checked_point(bounds_list.get(i).ok_or_else(invalid_index)?.center())?,
+                at: checked_point(bounds_list.as_slice().get(i).ok_or_else(invalid_index)?.center())?,
                 measured: best * 1_000.0,
                 limit: o.max_float_gap.as_mm(),
             });

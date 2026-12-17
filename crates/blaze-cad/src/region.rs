@@ -707,7 +707,7 @@ pub fn project_curve_to_surface<'a>(
         let guess = frame.unproject_world(u_m, v_m, *prev_n);
         let (pt, nrm) = snap_to_surface(tape, guess, &mut sc)?;
         *prev_n = (pt - frame.origin).dot(frame.normal);
-        if points.last().is_some_and(|last| (pt - last.point).length() < 1e-6) {
+        if points.as_slice().last().is_some_and(|last| (pt - last.point).length() < 1e-6) {
             return Ok(());
         }
         points
@@ -766,21 +766,21 @@ pub fn project_curve_to_surface<'a>(
         }
     }
 
-    if o.closed && points.len() >= 2 {
-        let first = points.first().ok_or(invalid_curve)?;
-        let last = points.last().ok_or(invalid_curve)?;
+    if o.closed && points.as_slice().len() >= 2 {
+        let first = points.as_slice().first().ok_or(invalid_curve)?;
+        let last = points.as_slice().last().ok_or(invalid_curve)?;
         if (last.point - first.point).length() < 1e-6 {
             points.pop();
         }
     }
-    if points.len() < min_pts {
+    if points.as_slice().len() < min_pts {
         return Err(invalid_curve);
     }
 
     // Accumulate lengths and orthogonalize finite differences in one pass. Only
     // closed curves wrap the neighbors at the endpoints.
-    let first = points.first().ok_or(invalid_curve)?.point;
-    let last = points.last().ok_or(invalid_curve)?.point;
+    let first = points.as_slice().first().ok_or(invalid_curve)?.point;
+    let last = points.as_slice().last().ok_or(invalid_curve)?.point;
     let mut accum_m = 0.0f64;
     let mut prev = first;
     let mut samples = points.as_mut_slice().iter_mut().enumerate().peekable();
@@ -951,7 +951,7 @@ pub fn sweep_on_surface<P: Planted<CadPlant>>(
     }
 
     let solid = g.sweep_frames(SweepFramesOpts {
-        frames: &frames,
+        frames: frames.as_slice(),
         section: o.section,
         closed: curve.closed,
         smooth_join: o.smooth_join,
@@ -1145,7 +1145,7 @@ pub fn fill_region_pattern<K: Ex + Weakens<Bound>, P: Planted<CadPlant>>(
                     if !keep {
                         continue;
                     }
-                    if elements.len() >= usize::from(MAX_PATTERN_ELEMENTS) {
+                    if elements.as_slice().len() >= usize::from(MAX_PATTERN_ELEMENTS) {
                         return Err(ModelError::Argument {
                             function: "fill_region_pattern",
                             arg: "pitch_u",
@@ -1161,13 +1161,13 @@ pub fn fill_region_pattern<K: Ex + Weakens<Bound>, P: Planted<CadPlant>>(
         }
     }
 
-    let element_count = u32::try_from(elements.len()).unwrap_or(u32::MAX);
-    if elements.is_empty() {
+    let element_count = u32::try_from(elements.as_slice().len()).unwrap_or(u32::MAX);
+    if elements.as_slice().is_empty() {
         let empty: Solid<Bound> = g.empty()?.weaken();
         return Ok(PatternResult { solid: empty, element_count: 0, feature });
     }
 
-    let raw_pattern = g.union_all(&elements)?;
+    let raw_pattern = g.union_all(elements.as_slice())?;
     let trimmed_local = match o.trim {
         TrimMode::Clip => g.intersect(raw_pattern, eroded_local)?,
         TrimMode::CompleteOnly => raw_pattern,
@@ -1672,7 +1672,7 @@ fn append_rib_family<P: Planted<CadPlant>>(
             let count = usize::try_from(2 * k_max + 1).map_err(crate::out_of_range(ModelError::Argument {
                 function: "fill_region_pattern", arg: "pitch", accepted: "a representable rib count",
             }))?;
-            if elements.len().saturating_add(count) > usize::from(MAX_PATTERN_ELEMENTS) {
+            if elements.as_slice().len().saturating_add(count) > usize::from(MAX_PATTERN_ELEMENTS) {
                 return Err(ModelError::Argument {
                     function: "fill_region_pattern",
                     arg: "pitch",
@@ -1775,7 +1775,7 @@ fn push_complete_rib<P: Planted<CadPlant>>(
     if len_m < width.as_m() {
         return Ok(());
     }
-    if elements.len() >= usize::from(MAX_PATTERN_ELEMENTS) {
+    if elements.as_slice().len() >= usize::from(MAX_PATTERN_ELEMENTS) {
         return Err(ModelError::Argument {
             function: "fill_region_pattern",
             arg: "pitch",

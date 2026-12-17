@@ -50,9 +50,6 @@
 #![deny(blaze::process_static)]
 #![forbid(unsafe_code)]
 
-#[cfg(test)]
-extern crate std;
-
 mod compare;
 mod mesh;
 mod quad;
@@ -103,7 +100,7 @@ use blaze_cad_field::{EvalError, Lanes, Points, Scratch, Tape, eval_box_with, ev
 use blaze_cad_out::{Image, PngError, PngKind, PngOpts};
 use blaze_math::{Aabb3, Vec3};
 use blaze_own::planted::{NoPlant, Planted, Plants};
-use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, Vec, cap};
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap};
 use blaze_units::{Angle, Length};
 
 use crate::shade::{RGSS_2X2, ShadeContext, resolve_samples, shade_classic_u8, shade_hit_sample, validate_shading};
@@ -561,11 +558,9 @@ fn release<T: for<'a> DropWith<Alloc<'a>>>(#[blaze::consumes] owned: (T, Alloc<'
 /// The two planes of a rendered picture. Shared access keeps the allocations
 /// together and prevents swapping planes between unrelated allocators.
 #[derive(Debug)]
-pub struct PictureBuffers {
-    /// RGBA8, rows from the top, each left to right.
-    pub pixels: cap::Vec<u8>,
-    /// Each pixel's hit, metres along its ray ([`Camera::ray`]); `+∞` where it hits nothing.
-    pub depth: cap::Vec<f64>,
+struct PictureBuffers {
+    pixels: cap::Vec<u8>,
+    depth: cap::Vec<f64>,
 }
 
 impl DropWith<Alloc<'_>> for PictureBuffers {
@@ -582,20 +577,13 @@ pub struct Picture<'a> {
     pub stats: PictureStats,
 }
 
-impl core::ops::Deref for Picture<'_> {
-    type Target = PictureBuffers;
-    fn deref(&self) -> &PictureBuffers {
-        &self.buffers.0
-    }
-}
-
 impl core::fmt::Debug for Picture<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Picture")
             .field("width", &self.width)
             .field("height", &self.height)
-            .field("pixels", &self.pixels)
-            .field("depth", &self.depth)
+            .field("pixels", &self.pixels())
+            .field("depth", &self.depth())
             .field("stats", &self.stats)
             .finish()
     }
@@ -624,14 +612,26 @@ impl<'a> Picture<'a> {
         Ok(picture)
     }
 
+    /// RGBA8, rows from the top, each left to right.
+    pub fn pixels(&self) -> &[u8] {
+        &self.buffers.0.pixels
+    }
+
+    /// Each pixel's hit in metres along its ray ([`Camera::ray`]), or `+∞` for a miss.
+    pub fn depth(&self) -> &[f64] {
+        &self.buffers.0.depth
+    }
+
     /// The pixels as blaze-cad-out's image.
     pub fn image(&self) -> Image<'_> {
-        Image { width: self.width, height: self.height, kind: PngKind::Rgba8, pixels: &self.pixels }
+        Image { width: self.width, height: self.height, kind: PngKind::Rgba8, pixels: self.pixels() }
     }
 
     /// The picture as a PNG file's bytes.
-    pub fn png<'b>(&self, o: PngOpts<'b, '_>) -> Result<Vec<u8, Alloc<'b>>, PngError> {
-        blaze_cad_out::png(self.image(), o)
+    pub fn png<'b>(&self, o: PngOpts<'b, '_>) -> Result<LinearGuard<cap::Vec<u8>, impl FnOnce(cap::Vec<u8>) + use<'b>>, PngError> {
+        let alloc = o.alloc;
+        let bytes = blaze_cad_out::png_planted(self.image(), o, NoPlant)?;
+        Ok(LinearGuard::new(bytes, move |bytes| bytes.drop_with(alloc)))
     }
 }
 

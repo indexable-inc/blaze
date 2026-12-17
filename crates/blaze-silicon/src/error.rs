@@ -8,7 +8,6 @@ use blaze_text::Put;
 use bstd::int::Int;
 use bstd::safety::truncate_utf8;
 use core::fmt::{self, Write as _};
-use core::ops::Deref;
 
 /// Fixed UTF-8 byte capacity of [`ErrorMsg`].
 pub const ERROR_MSG_CAP: usize = 512;
@@ -193,15 +192,6 @@ impl Default for ErrorMsg {
     #[inline]
     fn default() -> Self {
         Self::new()
-    }
-}
-
-impl Deref for ErrorMsg {
-    type Target = str;
-
-    #[inline]
-    fn deref(&self) -> &Self::Target {
-        self.as_str()
     }
 }
 

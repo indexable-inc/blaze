@@ -255,16 +255,12 @@ pub struct MeshColumnMut<'a, T> {
     alloc: Alloc<'a>,
 }
 
-impl<T> core::ops::Deref for MeshColumnMut<'_, T> {
-    type Target = [T];
-
-    fn deref(&self) -> &[T] {
+impl<T> MeshColumnMut<'_, T> {
+    pub fn as_slice(&self) -> &[T] {
         self.data.as_slice()
     }
-}
 
-impl<T> core::ops::DerefMut for MeshColumnMut<'_, T> {
-    fn deref_mut(&mut self) -> &mut [T] {
+    pub fn as_mut_slice(&mut self) -> &mut [T] {
         self.data.as_mut_slice()
     }
 }

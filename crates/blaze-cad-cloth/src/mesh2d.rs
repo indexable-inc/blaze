@@ -315,7 +315,7 @@ pub fn build_cloth_mesh<'a>(
         {
             return Err(Mesh2DError::InvalidInput { what: "panel fabric" });
         }
-        *selected.last_mut().ok_or(Mesh2DError::InvalidTopology)? = Some(mesh.panels.len());
+        *selected.as_mut_slice().last_mut().ok_or(Mesh2DError::InvalidTopology)? = Some(mesh.panels.len());
         add_panel(mesh, panel, alloc)?;
     }
 
@@ -334,7 +334,7 @@ pub fn build_cloth_mesh<'a>(
     for (seam_idx, seam) in patterns.seams.iter().enumerate() {
         let pa = resolve(seam.panel_a)?;
         let pb = resolve(seam.panel_b)?;
-        let (Some(a), Some(b)) = (at(&selected, pa)?, at(&selected, pb)?) else { continue };
+        let (Some(a), Some(b)) = (at(selected.as_slice(), pa)?, at(selected.as_slice(), pb)?) else { continue };
         let (pa_slice, pb_slice) = (at(&mesh.panels, a)?, at(&mesh.panels, b)?);
         let (side_a, off_a, ea) = index.edge(pa, seam.edge_a)
             .ok_or(Mesh2DError::MissingEdge { panel: seam.panel_a, edge: seam.edge_a })?;
@@ -375,7 +375,7 @@ pub fn build_cloth_mesh<'a>(
     for ispec in patterns.internal_seams.iter() {
         let host = resolve(ispec.host_panel)?;
         let sub = resolve(ispec.sub_panel)?;
-        let (Some(h), Some(s)) = (at(&selected, host)?, at(&selected, sub)?) else { continue };
+        let (Some(h), Some(s)) = (at(selected.as_slice(), host)?, at(selected.as_slice(), sub)?) else { continue };
         let (host_slice, sub_slice) = (at(&mesh.panels, h)?, at(&mesh.panels, s)?);
         let (sub_side, sub_off, sub_edge) = index.edge(sub, ispec.sub_edge)
             .ok_or(Mesh2DError::MissingEdge { panel: ispec.sub_panel, edge: ispec.sub_edge })?;
@@ -414,7 +414,7 @@ pub fn build_cloth_mesh<'a>(
     // 5. Resolve pins and elastics.
     for pin in patterns.pins.iter() {
         let panel = resolve(pin.panel)?;
-        let Some(p) = at(&selected, panel)? else { continue };
+        let Some(p) = at(selected.as_slice(), panel)? else { continue };
         let pslice = at(&mesh.panels, p)?;
         let (side, off, edge) = index.edge(panel, pin.edge)
             .ok_or(Mesh2DError::MissingEdge { panel: pin.panel, edge: pin.edge })?;
@@ -438,7 +438,7 @@ pub fn build_cloth_mesh<'a>(
 
     for el in patterns.elastics.iter() {
         let panel = resolve(el.panel)?;
-        let Some(p) = at(&selected, panel)? else { continue };
+        let Some(p) = at(selected.as_slice(), panel)? else { continue };
         let pslice = at(&mesh.panels, p)?;
         let (side, off, edge) = index.edge(panel, el.edge)
             .ok_or(Mesh2DError::MissingEdge { panel: el.panel, edge: el.edge })?;
@@ -515,21 +515,21 @@ fn add_panel(mesh: &mut ClothColumns, panel: &PanelSpec<'_>, alloc: Alloc<'_>) -
     let t_pts = panel.sample_side(Side::Top, alloc)?;
     let l_pts = panel.sample_side(Side::Left, alloc)?;
     let r_pts = panel.sample_side(Side::Right, alloc)?;
-    let p00 = at(&b_pts, 0)?;
-    let p10 = at(&b_pts, idx(nu))?;
-    let p01 = at(&t_pts, 0)?;
-    let p11 = at(&t_pts, idx(nu))?;
+    let p00 = at(b_pts.as_slice(), 0)?;
+    let p10 = at(b_pts.as_slice(), idx(nu))?;
+    let p01 = at(t_pts.as_slice(), 0)?;
+    let p11 = at(t_pts.as_slice(), idx(nu))?;
 
     for j in 0..=nv {
         let t = f64::from(j) / f64::from(nv);
         let omt = 1.0 - t;
-        let lj = at(&l_pts, idx(j))?;
-        let rj = at(&r_pts, idx(j))?;
+        let lj = at(l_pts.as_slice(), idx(j))?;
+        let rj = at(r_pts.as_slice(), idx(j))?;
         for i in 0..=nu {
             let s = f64::from(i) / f64::from(nu);
             let oms = 1.0 - s;
-            let bi = at(&b_pts, idx(i))?;
-            let ti = at(&t_pts, idx(i))?;
+            let bi = at(b_pts.as_slice(), idx(i))?;
+            let ti = at(t_pts.as_slice(), idx(i))?;
             // Exact curvilinear Coons patch transfinite interpolation.
             let uv = bi * omt + ti * t + lj * oms + rj * s
                 - (p00 * (oms * omt) + p10 * (s * omt) + p01 * (oms * t) + p11 * (s * t));
@@ -734,7 +734,7 @@ pub(crate) fn collect_half_edges<'s>(
             push(&mut edges, HalfEdge { lo, hi, v0, v1, opp, tri })?;
         }
     }
-    edges.sort_unstable_by(|x, y| (x.lo, x.hi, x.tri).cmp(&(y.lo, y.hi, y.tri)));
+    edges.as_mut_slice().sort_unstable_by(|x, y| (x.lo, x.hi, x.tri).cmp(&(y.lo, y.hi, y.tri)));
     Ok(edges)
 }
 
@@ -774,8 +774,8 @@ pub fn rebuild_bending_hinges(mesh: &mut ClothMesh<'_>, patterns: &PatternSet<'_
             push(&mut folds, (at(&mesh.weld_rep, idx(pair.a))?, pair.seam_idx))?;
         }
     }
-    folds.sort_unstable();
-    for (e0, e1) in manifold_pairs(&edges) {
+    folds.as_mut_slice().sort_unstable();
+    for (e0, e1) in manifold_pairs(edges.as_slice()) {
         if e0.opp != e1.opp {
             let fab0 = usize::from(at(&mesh.tri_fabric, idx(e0.tri))?);
             let fab1 = usize::from(at(&mesh.tri_fabric, idx(e1.tri))?);
@@ -786,7 +786,7 @@ pub fn rebuild_bending_hinges(mesh: &mut ClothMesh<'_>, patterns: &PatternSet<'_
             }
             let stiffness = 0.5 * k0 + 0.5 * k1;
             let (v0, v1, v2, v3) = (e0.v0, e0.v1, e0.opp, e1.opp);
-            let rest_angle = lookup_seam_fold_angle(&folds, patterns, e0.lo, e0.hi)?;
+            let rest_angle = lookup_seam_fold_angle(folds.as_slice(), patterns, e0.lo, e0.hi)?;
             push_in(&mut mesh.hinges, BendingHinge { v0, v1, v2, v3, rest_angle, stiffness }, alloc)?;
         }
     }

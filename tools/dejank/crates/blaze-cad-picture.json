@@ -83,18 +83,31 @@
         "crates/blaze-cad-picture/src/shade.rs",
         "crates/blaze-cad-picture/src/tests.rs"
       ]
+    },
+    {
+      "pr": 0,
+      "lane": "H431",
+      "severity": "P2",
+      "summary": "Expose Picture planes as slices, guard PNG bytes and remove test std imports.",
+      "mechanism": "Picture::pixels() and depth() replace Deref. Picture::png guards cap bytes from png_planted with the output allocator. The band test guards HDR and G-buffer planes and fills the exact depth input required by finish_pbr_frame. Typed simulation failures preserve diagnostics without std formatting. Explicit blaze_sim::Plant implementations for PicturePlant and MeshPicturePlant replace the imported plants! macro.",
+      "files": [
+        "crates/blaze-cad-picture/src/compare.rs",
+        "crates/blaze-cad-picture/src/lib.rs",
+        "crates/blaze-cad-picture/src/quad.rs",
+        "crates/blaze-cad-picture/src/tests.rs"
+      ]
     }
   ],
   "open": [
     {
-      "lane": "H399",
+      "lane": "H431",
       "severity": "P2",
-      "summary": "finish_pbr_frame still accepts a legacy depth vector and copies its validated prefix into cap storage. Picture::png still returns the legacy byte vector from blaze_cad_out::png.",
+      "summary": "finish_pbr_frame accepts an owned legacy depth vector and copies its validated prefix to cap storage.",
       "files": [
         "crates/blaze-cad-picture/src/mesh.rs",
-        "crates/blaze-cad-picture/src/lib.rs"
+        "crates/blaze-cad-picture/src/tests.rs"
       ],
-      "blocked_by": "Multi-crate whole-port with examples outside src. finish_pbr_frame is called by crates/blaze-cad/examples/pbr_hero.rs:157. Picture::png is called by crates/blaze-cad-picture/examples/cost.rs:68 and crates/blaze-cad/examples/{cabin.rs:180,hull.rs:125,mirror.rs:313/320/368,pbr_hero.rs:67,power_cell.rs:556}. blaze-std/src/cad.rs only re-exports the crate."
+      "blocked_by": "The unowned crates/blaze-cad/examples/pbr_hero.rs:157 passes a legacy depth vector by value."
     },
     {
       "severity": "P2",
@@ -133,6 +146,11 @@
     "H326 (#4160) Checked ray packets, texture reads, frame writes and BVH traversal, bounded scene reservations and replaced narrowing pixel, channel and sample conversions. Six-rule static audit only. No builds or tests ran.",
     "H345 Static verification found no production casts flagged by blaze_edition_as_cast. No compilation or tests ran.",
     "H364 Static review only. No builds or tests ran. No macro_rules! or allow attributes remain in src, and production has no wildcard map_err closures, let _ bindings or as casts.",
-    "H399 Static inspection only. No builds, compiler checks or tests ran. Production has no explicit unwrap, expect, panic or assert calls. Pack 1-4 FiniteF32 and FiniteF64 validation awaits dependency wiring. blaze-std already re-exports this crate through its CAD feature, so wiring must avoid a dependency cycle."
+    "H399 Static inspection only. No builds, compiler checks or tests ran. Production has no explicit unwrap, expect, panic or assert calls. Pack 1-4 FiniteF32 and FiniteF64 validation awaits dependency wiring. blaze-std already re-exports this crate through its CAD feature, so wiring must avoid a dependency cycle.",
+    "H431 static audit of #4262 found no outstanding signature or teardown mismatches. CAD and cloth use explicit picture access. Example callers read guarded PNGs by length or slice. The cost example blocks the package edition change. Migrating the owned depth vector in finish_pbr_frame remains a follow-up with pbr_hero.rs. LegacyVecInBlazeEdition does not match plain Vec. No builds or tests ran."
+  ],
+  "edition_2026_11_ready": false,
+  "edition_2026_11_blockers": [
+    "examples/cost.rs uses std::time::Instant and std::error::Error (lines 10, 17, 35), formats and prints through std, and casts counters to f64 with as (lines 56, 63, 64)."
   ]
 }

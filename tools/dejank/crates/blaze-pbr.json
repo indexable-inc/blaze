@@ -1,5 +1,9 @@
 {
   "crate": "blaze-pbr",
+  "edition_2026_11_ready": false,
+  "edition_2026_11_blockers": [
+    "src/cc0.rs:72 implements Deref for SynthesizedPack. crates/blaze-cad/examples/pbr_hero.rs:971-979 and 1174-1182 borrow albedo, normal and orm pixel fields through that implementation."
+  ],
   "status": "clean",
   "wave": 7,
   "last_pr": 4083,
@@ -103,6 +107,16 @@
         "crates/blaze-pbr/src/lib.rs",
         "crates/blaze-pbr/src/texture.rs"
       ]
+    },
+    {
+      "pr": 0,
+      "lane": "H431",
+      "severity": "P3",
+      "summary": "Remove the test-only std import and use core float math for the GGX sample sequence.",
+      "mechanism": "Use core::f64::math::floor as in CC0 synthesis and texture sampling so the test needs no std float methods.",
+      "files": [
+        "crates/blaze-pbr/src/lib.rs"
+      ]
     }
   ],
   "open": [
@@ -131,6 +145,7 @@
     "notes": "BRDF math, IBL sampling, procedural CC0/smart materials, and HDR post-processing belong together in one reusable #![no_std] rendering crate."
   },
   "conclusions": [
+    "H431 static review found no #4262 signature mismatch. The picture renderer transfers HDR output into Picture with its original allocator. The CAD hero example still requires SynthesizedPack field access through Deref. No builds or tests ran.",
     "Bloom and denoising perform bounded linear work in pixel count; texture reads follow validated RGBA bounds (#3916).",
     "Procedural material enums are matched exhaustively and CAD-facing public signatures are preserved (#3916).",
     "Cross-crate CAD/PBR seam audit fixed AgX inverse transpose, Y-up environment/reflection basis, linear-light sRGB texture filtering, hex/triplanar normal frames, and CC0 defaults with zero remaining P0/P1 findings after adversarial diff review (#3954).",
