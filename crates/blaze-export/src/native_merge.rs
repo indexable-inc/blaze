@@ -199,7 +199,7 @@ impl Merged<'_> {
         self.fixups.free();
         self.direct.free();
         self.imports.free();
-        self.libraries.free_with_each(alloc);
+        self.libraries.drop_with_alloc_elems(alloc);
         self.code.free();
         self.data.free();
     }
@@ -311,7 +311,7 @@ impl MergedElf<'_> {
         self.imports.free();
         self.relative.free();
         self.other.free();
-        self.libraries.free_with_each(alloc);
+        self.libraries.drop_with_alloc_elems(alloc);
     }
 
     /// The image's external import symbols.
@@ -353,7 +353,7 @@ pub fn libraries(image: &Image<'_>) -> Result<Vec<String>, MergeError> using all
         NativePlatform::LinuxArm64 | NativePlatform::LinuxX86_64 => &[elf::LIBC, elf::LIBM, elf::LIBGCC_S],
     };
     let mut seen = LinearGuard::new(Map::<&str, ()>::new(), |m| m.free());
-    let mut paths = LinearGuard::new(Vec::<String>::new(), |v| v.free_with_each(alloc));
+    let mut paths = LinearGuard::new(Vec::<String>::new(), |v| v.drop_with_alloc_elems(alloc));
     for (k, library) in image.libraries.iter().enumerate() {
         if library.platform() != image.platform {
             return Err(MergeError::Library { library: u32_of_usize(k, "a library index")? });
@@ -495,7 +495,10 @@ fn resolve_words(
     for (k, &word) in image.words.iter().enumerate() {
         let missing = MergeError::RustWordMissing { word: u32_of_usize(k, "a word index")? };
         let name = if strip_underscore { word.strip_prefix(b"_").ok_or(missing)? } else { word };
-        let i = exports.binary_search_by(|e| e.name.cmp(name)).map_err(|_| missing)?;
+        let i = match exports.binary_search_by(|e| e.name.cmp(name)) {
+            Ok(i) => i,
+            Err(_insertion_point) => return Err(missing),
+        };
         let symbol = exports.get(i).ok_or(missing)?.symbol;
         let at = if multiple {
             homes.get(&symbol).copied().flatten()
@@ -548,7 +551,7 @@ pub fn merge<'i>(
     exports: &[CExport<'_>],
     libraries: Vec<String>,
 ) -> Result<Merged<'i>, MergeError> using alloc: Alloc<'_> {
-    let libraries = LinearGuard::new(libraries, |v| v.free_with_each(alloc));
+    let libraries = LinearGuard::new(libraries, |v| v.drop_with_alloc_elems(alloc));
     if image.platform != NativePlatform::MacosArm64 {
         return Err(MergeError::Platform);
     }
@@ -683,7 +686,7 @@ pub fn merge_elf<'i>(
     exports: &[CExport<'_>],
     libraries: Vec<String>,
 ) -> Result<MergedElf<'i>, MergeError> using alloc: Alloc<'_> {
-    let libraries = LinearGuard::new(libraries, |v| v.free_with_each(alloc));
+    let libraries = LinearGuard::new(libraries, |v| v.drop_with_alloc_elems(alloc));
     if !image.platform.is_linux() {
         return Err(MergeError::Platform);
     }

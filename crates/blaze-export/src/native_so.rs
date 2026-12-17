@@ -395,7 +395,9 @@ pub fn write<'a>(image: &Image<'a>, soname: &str, out: &mut Vec<u8>) -> Result<(
     }
     // The tables' indices: `.rela.dyn`, `.gnu.hash`, `.dynsym`, `.dynstr`, `.dynamic` follow.
     let section_limit = SoError::TooLarge { what: "the dynamic section indices", len: usize_to_u64(sections.len()) };
-    let dynsym_index = u32::try_from(sections.len()).map_err(|_| section_limit)?.checked_add(2).ok_or(section_limit)?;
+    let dynsym_index = u32::try_from(sections.len()).map_err(|cause| SoError::Integer {
+        what: "the dynamic section indices", len: usize_to_u64(sections.len()), at: None, cause,
+    })?.checked_add(2).ok_or(section_limit)?;
     let dynstr_index = dynsym_index.checked_add(1).ok_or(section_limit)?;
 
     // `.dynstr` and `.dynsym`: imports, then exports in bucket order.

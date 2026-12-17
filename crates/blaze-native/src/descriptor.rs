@@ -185,8 +185,10 @@ fn truncated(what: &'static str, at: usize) -> DescriptorError {
 }
 
 fn field<const N: usize>(file: &[u8], at: usize, what: &'static str) -> Result<[u8; N], DescriptorError> {
-    let err = truncated(what, at);
-    file.get(at..).and_then(|tail| tail.get(..N)).ok_or(err)?.try_into().map_err(|_| err)
+    let bytes = file.get(at..).and_then(|tail| tail.get(..N)).ok_or_else(|| truncated(what, at))?;
+    let mut field = [0; N];
+    field.copy_from_slice(bytes);
+    Ok(field)
 }
 
 fn u32_at(b: &[u8], at: usize, what: &'static str) -> Result<u32, DescriptorError> {
@@ -194,7 +196,15 @@ fn u32_at(b: &[u8], at: usize, what: &'static str) -> Result<u32, DescriptorErro
 }
 
 fn index_at(b: &[u8], at: usize, what: &'static str) -> Result<usize, DescriptorError> {
-    usize::try_from(u32_at(b, at, what)?).map_err(|_| truncated(what, at))
+    let Ok(i) = usize::try_from(u32_at(b, at, what)?) else { return Err(truncated(what, at)) };
+    Ok(i)
+}
+
+fn index(at: u64, what: &'static str) -> Result<usize, DescriptorError> {
+    match usize::try_from(at) {
+        Ok(i) => Ok(i),
+        Err(_out_of_range) => Err(DescriptorError::Truncated { what, at }),
+    }
 }
 
 fn u64_at(b: &[u8], at: usize, what: &'static str) -> Result<u64, DescriptorError> {
@@ -285,9 +295,9 @@ fn locate_macho(file: &[u8]) -> Result<Data, DescriptorError> {
     if at != commands.len() {
         return Err(DescriptorError::NotDylib);
     }
-    let past_file = DescriptorError::Truncated { what: "the Mach-O segment extent", at: file_end };
-    if usize::try_from(file_end).map_err(|_| past_file)? > file.len() {
-        return Err(past_file);
+    let what = "the Mach-O segment extent";
+    if index(file_end, what)? > file.len() {
+        return Err(DescriptorError::Truncated { what, at: file_end });
     }
     data.ok_or(DescriptorError::NoData)
 }
@@ -296,8 +306,8 @@ fn locate_macho(file: &[u8]) -> Result<Data, DescriptorError> {
 /// pair bounds the remaining file-backed bytes, even on a narrower host.
 fn segment_range(file: &[u8], base: u64, size: u64, delta: u64, what: &'static str) -> Result<(usize, usize), DescriptorError> {
     let err = DescriptorError::Truncated { what, at: base };
-    let end = usize::try_from(base.checked_add(size).ok_or(err)?).map_err(|_| err)?;
-    let off = usize::try_from(base.checked_add(delta).ok_or(err)?).map_err(|_| err)?;
+    let end = index(base.checked_add(size).ok_or(err)?, what)?;
+    let off = index(base.checked_add(delta).ok_or(err)?, what)?;
     if off >= end || end > file.len() {
         return Err(truncated(what, off));
     }
@@ -311,7 +321,7 @@ pub fn read(file: &[u8], platform: Platform) -> Result<(Descriptor, Names<'_>), 
         Platform::LinuxArm64 | Platform::LinuxX86_64 => so::locate(file)?,
     };
     let section_err = truncated("the descriptor section", off);
-    let remaining = u64::try_from(end.checked_sub(off).ok_or(section_err)?).map_err(|_| section_err)?;
+    let Ok(remaining) = u64::try_from(end.checked_sub(off).ok_or(section_err)?) else { return Err(section_err) };
     if size < LEN || size > remaining || address % 8 != 0 {
         return Err(section_err);
     }
@@ -332,13 +342,14 @@ pub fn read(file: &[u8], platform: Platform) -> Result<(Descriptor, Names<'_>), 
         return Err(bad);
     }
     let names_off = off.checked_add(DESCRIPTOR_BYTES).ok_or(bad)?;
-    let names_end = off.checked_add(usize::try_from(d.pointer_at - address).map_err(|_| bad)?).ok_or(bad)?;
+    let Ok(names_span) = usize::try_from(d.pointer_at - address) else { return Err(bad) };
+    let names_end = off.checked_add(names_span).ok_or(bad)?;
     let table = file.get(names_off..names_end).ok_or(bad)?;
     let rows_err = truncated("the names table rows", names_off);
-    let count = usize::try_from(d.words).map_err(|_| rows_err)?;
-    if count > table.len() / NAME_ROW_BYTES {
-        return Err(rows_err);
-    }
+    let count = match usize::try_from(d.words) {
+        Ok(n) if n <= table.len() / NAME_ROW_BYTES => n,
+        Ok(_) | Err(_) => return Err(rows_err),
+    };
     let names = Names { table, count };
     // The writer packs the strings after the rows. Reject aliases that would
     // multiply the bytes hashed by consumers of the name list.

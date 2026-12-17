@@ -1052,7 +1052,7 @@ fn plan<'a, R: ExportRunner>(
             let offset = usize_to_u64(page).checked_mul(usize_to_u64(sign::HASH))
                 .and_then(|delta| sig.hash_table_offset.checked_add(delta)).ok_or(Refusal::ImageMismatch)?;
             let dst = append_span(batch, offset, usize_to_u64(sign::HASH), image.len(), alloc)?;
-            *<&mut [u8; sign::HASH]>::try_from(dst).map_err(|_| Refusal::ImageMismatch)? = hash;
+            dst.copy_from_slice(&hash);
         }
         ops.rehashed_pages = pages.len();
         link_times.sign_ns = runner.now_ns().saturating_sub(started);

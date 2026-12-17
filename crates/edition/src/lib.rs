@@ -415,7 +415,10 @@ impl BlazeEdition {
     /// Deprecated: use [`BlazeEdition::of_manifest`]. Its one caller today: blaze-new (lib.rs,
     /// which drops the error).
     pub fn from_manifest(written: &str) -> Result<Option<BlazeEdition>, UnknownBlazeEdition<'_>> {
-        BlazeEdition::of_manifest(written).map_err(|_| UnknownBlazeEdition { written })
+        match BlazeEdition::of_manifest(written) {
+            Ok(edition) => Ok(edition),
+            Err(NoEdition::UnknownBlaze | NoEdition::Unknown) => Err(UnknownBlazeEdition { written }),
+        }
     }
 }
 

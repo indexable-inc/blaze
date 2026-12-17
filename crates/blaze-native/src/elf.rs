@@ -219,7 +219,8 @@ pub fn read_for<'a>(platform: Platform, bytes: &'a [u8]) -> Result<Object<'a>, R
     let mut symtab: Option<usize> = None;
     let mut ranges = LinearGuard::new(Vec::new(), |v| v.drop_with(alloc));
     push(&mut ranges, (0, 64, 0))?;
-    let table_end = u64::try_from(table_end).map_err(|_| ReadError::Truncated { at: 40 })?;
+    let table_end = u64::try_from(table_end)
+        .map_err(|cause| ReadError::Integer { what: "section table end", at: 40, cause })?;
     push(&mut ranges, (table_start, table_end, 40))?;
     for (n, h) in headers.iter().enumerate() {
         let name = names.at(index(u64::from(h.name), h.at)?, h.at)?;
@@ -230,13 +231,15 @@ pub fn read_for<'a>(platform: Platform, bytes: &'a [u8]) -> Result<Object<'a>, R
             SHT_GROUP | SHT_SYMTAB_SHNDX => 4,
             _ => 0,
         };
-        let stride = u64::try_from(stride).map_err(|_| ReadError::Truncated { at: at32(h.at + 56) })?;
+        let stride = u64::try_from(stride)
+            .map_err(|cause| ReadError::Integer { what: "sh_entsize", at: at32(h.at + 56), cause })?;
         if stride != 0 && u64_at(bytes, h.at + 56)? != stride {
             return Err(ReadError::Malformed { what: "incorrect sh_entsize for elf table", at: at32(h.at + 56) });
         }
         let align_log2 = match h.align {
             0 | 1 => 0,
-            a if a.is_power_of_two() => u8::try_from(a.trailing_zeros()).map_err(|_| ReadError::Truncated { at: at32(h.at + 48) })?,
+            a if a.is_power_of_two() => u8::try_from(a.trailing_zeros())
+                .map_err(|cause| ReadError::Integer { what: "sh_addralign exponent", at: at32(h.at + 48), cause })?,
             _ => return Err(ReadError::Malformed { what: "an elf section's sh_addralign is not a power of two", at: at32(h.at + 48) }),
         };
         let section_bytes: &[u8] = if h.kind == SHT_NOBITS || h.kind == SHT_NULL { &[] } else { contents(bytes, h)? };
@@ -278,7 +281,8 @@ pub fn read_for<'a>(platform: Platform, bytes: &'a [u8]) -> Result<Object<'a>, R
             return Err(ReadError::Malformed { what: "SHT_SYMTAB's size is not a multiple of sizeof(Elf64_Sym)", at: at32(h.at + 32) });
         }
         let mut extended = None;
-        let table_number = u32::try_from(table).map_err(|_| ReadError::Truncated { at: at32(h.at) })?;
+        let table_number = u32::try_from(table)
+            .map_err(|cause| ReadError::Integer { what: "symbol table index", at: at32(h.at), cause })?;
         for x in headers.iter().filter(|x| x.kind == SHT_SYMTAB_SHNDX && x.link == table_number) {
             let indices = contents(bytes, x)?;
             if extended.is_some() || indices.len() != entries.len() / SYM_LEN * 4 {
@@ -428,7 +432,8 @@ fn read_symbol<'a>(bytes: &'a [u8], at: usize, n: usize, strings: &Names<'a>, ex
         SHN_COMMON => {
             let align_log2 = match value {
                 0 | 1 => 0,
-                a if a.is_power_of_two() => u8::try_from(a.trailing_zeros()).map_err(|_| ReadError::Truncated { at: at32(at + 8) })?,
+                a if a.is_power_of_two() => u8::try_from(a.trailing_zeros())
+                    .map_err(|cause| ReadError::Integer { what: "SHN_COMMON alignment exponent", at: at32(at + 8), cause })?,
                 _ => return Err(ReadError::Malformed { what: "an SHN_COMMON symbol's alignment (st_value) is not a power of two", at: at32(at + 8) }),
             };
             Def::Common { size, align_log2 }

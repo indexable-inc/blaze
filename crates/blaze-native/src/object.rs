@@ -221,6 +221,8 @@ pub enum ReadError {
     WrongFormat { want: Platform },
     /// A read at `at` runs past the end (`u32::MAX` when the offset is itself past 4 GiB).
     Truncated { at: u32 },
+    /// A field or derived index does not fit its destination integer.
+    Integer { what: &'static str, at: u32, cause: core::num::TryFromIntError },
     /// The relocation at file offset `at` reads past the section bytes at offset `place`.
     TruncatedPlace { at: u32, place: u32 },
     /// A form the reader does not handle, named by `what`, with its value.
@@ -277,7 +279,9 @@ pub(crate) fn u8_at(bytes: &[u8], at: usize) -> Result<u8, ReadError> {
 }
 
 fn field<const N: usize>(bytes: &[u8], at: usize) -> Result<[u8; N], ReadError> {
-    slice(bytes, at, N)?.try_into().map_err(|_| ReadError::Truncated { at: at32(at) })
+    let mut field = [0; N];
+    field.copy_from_slice(slice(bytes, at, N)?);
+    Ok(field)
 }
 
 pub(crate) fn u16_at(bytes: &[u8], at: usize) -> Result<u16, ReadError> {
@@ -294,7 +298,7 @@ pub(crate) fn u64_at(bytes: &[u8], at: usize) -> Result<u64, ReadError> {
 
 /// A file offset or size read from a field, as `usize`; `field_at` is where the field is.
 pub(crate) fn index(value: u64, field_at: usize) -> Result<usize, ReadError> {
-    usize::try_from(value).map_err(|_| ReadError::Truncated { at: at32(field_at) })
+    usize::try_from(value).map_err(|cause| ReadError::Integer { what: "file offset or size", at: at32(field_at), cause })
 }
 
 /// `a + b * c` for offsets computed from fields, refused as truncated at `field_at` on overflow.
@@ -351,7 +355,8 @@ pub(crate) fn finish_relocs(relocs: &mut [Reloc], sections: &mut [Section<'_>], 
     let mut next = 0usize;
     for (number, section) in sections.iter_mut().enumerate() {
         let start = next;
-        let number = u32::try_from(number).map_err(|_| ReadError::Malformed { what: "too many sections", at: 0 })?;
+        let number = u32::try_from(number)
+            .map_err(|cause| ReadError::Integer { what: "section index", at: 0, cause })?;
         while matches!(relocs.get(next), Some(r) if r.section == number) {
             next += 1;
         }
@@ -366,7 +371,8 @@ pub(crate) fn finish_relocs(relocs: &mut [Reloc], sections: &mut [Section<'_>], 
 
 /// Checks a relocation's place lies inside its section.
 pub(crate) fn place_fits(offset: u64, kind: RelocKind, size: u64, at: usize, platform: Platform) -> Result<u32, ReadError> {
-    let len = u64::try_from(width(kind, platform)).map_err(|_| ReadError::Truncated { at: at32(at) })?;
+    let len = u64::try_from(width(kind, platform))
+        .map_err(|cause| ReadError::Integer { what: "relocation width", at: at32(at), cause })?;
     let end = offset.checked_add(len);
     match (u32::try_from(offset), end) {
         (Ok(offset), Some(end)) if end <= size => Ok(offset),

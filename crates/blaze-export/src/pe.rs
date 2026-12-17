@@ -3252,10 +3252,8 @@ fn write_laid_image_par_into_sink<R: ExportRunner, S: EmitSink>(
         }
     }
     let full_id = id_hasher.finish().0;
-    let identity_bytes = full_id.get(..16)
-        .ok_or(ExportError::PeEmit(PeEmitError::ImageTooLarge))?;
-    let identity = <[u8; 16]>::try_from(identity_bytes)
-        .map_err(|_| ExportError::PeEmit(PeEmitError::ImageTooLarge))?;
+    let mut identity = [0; 16];
+    identity.copy_from_slice(full_id.get(..16).ok_or(ExportError::PeEmit(PeEmitError::ImageTooLarge))?);
 
     let unwind_count = u32::try_from(unwind_entries.len())
         .map_err(|cause| ExportError::PeEmit(PeEmitError::Integer { what: "unwind entry count", cause }))?;

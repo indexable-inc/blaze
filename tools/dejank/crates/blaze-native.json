@@ -226,7 +226,8 @@
     "H294 reviewed all 12 source files against origin/main. No API mismatch found for blaze-own, blaze-hash, blaze-code, blaze-coff, blaze-tbd or blaze-unwind. The archive reader has no local dependencies. ELF and Mach-O use the object model without root re-exports. No unsafe code found in src. Static review only, without compilation or tests.",
     "H324 audited production code in all 12 source files and included inline tests in the Stage-0 scan. Allocation sizes are bounded by validated tables, input lengths or the initialized-image budget. Map iteration does not determine symbol indices. Remaining wildcard arms handle numeric fields or byte strings. Static review only, without compilation or tests.",
     "H354 removed the remaining integer casts from descriptor tests. Production vectors already use cap::Vec with explicit allocator teardown. Public APIs and the archive, ELF and Mach-O reader boundaries are unchanged. No compilation or tests ran.",
-    "H379 audited 130 wildcard map_err sites and corrected 82 lossy mappings, including 65 allocation paths. One let _ binding held a u32 symbol index and was removed. There were no ignored Results, macro definitions, macro exports or allow/expect attributes. Workspace source searches found no external uses of the four formerly unit Alloc variants or exhaustive matches requiring changes. No builds or tests ran."
+    "H379 audited 130 wildcard map_err sites and corrected 82 lossy mappings, including 65 allocation paths. One let _ binding held a u32 symbol index and was removed. There were no ignored Results, macro definitions, macro exports or allow/expect attributes. Workspace source searches found no external uses of the four formerly unit Alloc variants or exhaustive matches requiring changes. No builds or tests ran.",
+    "H403 preserved integer conversion causes and field context. DescriptorError retains its existing variants and fields because blaze-launch-rt matches it exhaustively and blaze-export tests construct exact truncation errors."
   ],
   "extraction_readiness": {
     "ar": {
@@ -342,6 +343,30 @@
       "extraction_unit": "blaze-native-object (object, elf, macho together)",
       "recipe": "Move object.rs, elf.rs and macho.rs together into blaze-native-object with the same no_std, forbid(unsafe_code) and Blaze tool attributes. Declare all three modules public, alias blaze_ar as ar at the new root, expose object::width for layout, and re-export blaze_native_object::{object, elf, macho} from blaze-native, retaining pub use object::Platform."
     }
+  },
+  "h403_audit": {
+    "wildcard_map_err": 58,
+    "wildcard_map_err_after": 0,
+    "wildcard_map_err_by_file": {
+      "ar.rs": 2,
+      "descriptor.rs": 8,
+      "descriptor/so.rs": 3,
+      "elf.rs": 5,
+      "layout.rs": 23,
+      "macho.rs": 3,
+      "object.rs": 4,
+      "resolve.rs": 10
+    },
+    "legacy_production_vec": 0,
+    "layout_test_fixture": {
+      "std_vec_references_before": 27,
+      "std_string_references_before": 2,
+      "std_vec_references_after": 0,
+      "std_string_references_after": 0,
+      "migration": "The ELF fixture uses cap::Vec with LinearGuard cleanup and borrows symbol names."
+    },
+    "extraction_crate_or_super_refs_added": 0,
+    "verification": "static only"
   },
   "h379_audit": {
     "wildcard_map_err": 130,
