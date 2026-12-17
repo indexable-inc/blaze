@@ -2138,7 +2138,7 @@ fn layout_row_mut<'a, T>(rows: &'a mut [T], index: usize, what: &'static str) ->
 }
 
 #[inline]
-fn to_idx(v: u32) -> usize {
+pub(super) fn to_idx(v: u32) -> usize {
     usize::try_from(v).unwrap_or(usize::MAX)
 }
 

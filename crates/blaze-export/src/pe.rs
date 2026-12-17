@@ -25,7 +25,7 @@ use blaze_own::cap::Vec;
 use crate::bytes;
 use crate::error::ExportError;
 use crate::input::Platform;
-use crate::layout::{FixTo, Laid, Member, Plan, TextEmitPlan};
+use crate::layout::{FixTo, Laid, Member, Plan, TextEmitPlan, to_idx as u32_to_usize};
 
 mod float_to_wide;
 pub mod ucrt;
