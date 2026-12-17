@@ -62,7 +62,8 @@ pub struct CrateMapping {
     pub bstd_feature: BstdFeature,
     /// Short rationale shown in reports and decision prompts.
     pub summary: &'static str,
-    /// Suggested code-level rewrite hints `(old_path_prefix, new_path_prefix)`.
+    /// Automatic `(old_path_prefix, new_path_prefix)` edits. List only compatible
+    /// items. An empty list keeps referenced dependencies for manual migration.
     pub path_rewrites: &'static [(&'static str, &'static str)],
 }
 
@@ -77,7 +78,8 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
         extra_blaze_crate: None,
         bstd_feature: BstdFeature::Core,
         summary: "Zero-copy reference-counted byte slices live in `bstd::bytes::Bytes` (`blaze-bytes`).",
-        path_rewrites: &[("bytes::Bytes", "bstd::bytes::Bytes"), ("bytes::", "bstd::bytes::")],
+        // BytesMut and copy_from_slice have no direct equivalent.
+        path_rewrites: &[],
     },
     CrateMapping {
         package: "rustc-hash",
@@ -87,11 +89,8 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
         extra_blaze_crate: None,
         bstd_feature: BstdFeature::Core,
         summary: "Fast non-cryptographic maps live in `bstd::map::Map` with `bstd::hash::FixedState`.",
-        path_rewrites: &[
-            ("rustc_hash::FxHashMap", "bstd::map::HashMap"),
-            ("rustc_hash::FxHashSet", "bstd::set::HashSet"),
-            ("rustc_hash::FxHasher", "bstd::hash::FixedHasher"),
-        ],
+        // FixedHasher changes the hash algorithm. Map and set aliases need allocators.
+        path_rewrites: &[],
     },
     CrateMapping {
         package: "foldhash",
@@ -101,7 +100,8 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
         extra_blaze_crate: None,
         bstd_feature: BstdFeature::Core,
         summary: "`bstd::hash` already ships foldhash as `FixedState` / `FixedHasher`.",
-        path_rewrites: &[("foldhash::fast::FixedState", "bstd::hash::FixedState"), ("foldhash::", "bstd::hash::")],
+        // The bstd unit struct lacks foldhash's seeded state constructors.
+        path_rewrites: &[],
     },
     CrateMapping {
         package: "hashbrown",
@@ -111,10 +111,8 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
         extra_blaze_crate: None,
         bstd_feature: BstdFeature::Core,
         summary: "`bstd::map::Map` / `bstd::set::Set` wrap `blaze-swiss` directly.",
-        path_rewrites: &[
-            ("hashbrown::HashMap", "bstd::map::HashMap"),
-            ("hashbrown::HashSet", "bstd::set::HashSet"),
-        ],
+        // The third HashMap parameter is a hasher here and an allocator in bstd.
+        path_rewrites: &[],
     },
     CrateMapping {
         package: "equivalent",
@@ -134,10 +132,8 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
         extra_blaze_crate: None,
         bstd_feature: BstdFeature::Core,
         summary: "Insertion-ordered hash maps/sets live in `bstd::map::OrderMap` / `bstd::set::OrderSet`.",
-        path_rewrites: &[
-            ("indexmap::IndexMap", "bstd::map::OrderMap"),
-            ("indexmap::IndexSet", "bstd::set::OrderSet"),
-        ],
+        // OrderMap and OrderSet require an explicit hasher and allocator.
+        path_rewrites: &[],
     },
     CrateMapping {
         package: "smallvec",
@@ -158,10 +154,8 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
         extra_blaze_crate: None,
         bstd_feature: BstdFeature::Core,
         summary: "Fixed-capacity inline vectors/strings live in `bstd::vec::FixedVec` / `bstd::text::FixedString`.",
-        path_rewrites: &[
-            ("arrayvec::ArrayVec", "bstd::vec::FixedVec"),
-            ("arrayvec::ArrayString", "bstd::text::FixedString"),
-        ],
+        // FixedVec::push returns a Result and FixedString has no push method.
+        path_rewrites: &[],
     },
     CrateMapping {
         package: "blake3",
@@ -171,11 +165,8 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
         extra_blaze_crate: None,
         bstd_feature: BstdFeature::Core,
         summary: "BLAKE3 hashing is built into `bstd::digest::{Blake3, blake3}`.",
-        path_rewrites: &[
-            ("blake3::Hasher", "bstd::digest::Blake3"),
-            ("blake3::hash", "bstd::digest::blake3"),
-            ("blake3::OUT_LEN", "bstd::digest::BLAKE3_LEN"),
-        ],
+        // hash returns a different type. Only lower direct byte extraction.
+        path_rewrites: &[("blake3::OUT_LEN", "bstd::digest::BLAKE3_LEN")],
     },
     CrateMapping {
         package: "sha2",
@@ -185,7 +176,8 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
         extra_blaze_crate: None,
         bstd_feature: BstdFeature::Core,
         summary: "SHA-256 is built into `bstd::digest::{Sha256, sha256}`.",
-        path_rewrites: &[("sha2::Sha256", "bstd::digest::Sha256")],
+        // Sha256 does not implement the external Digest trait.
+        path_rewrites: &[],
     },
     CrateMapping {
         package: "rand",
@@ -195,7 +187,8 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
         extra_blaze_crate: None,
         bstd_feature: BstdFeature::Core,
         summary: "Explicit seeded RNG lives in `bstd::rng::Rng` (no ambient `thread_rng`).",
-        path_rewrites: &[("rand::Rng", "bstd::rng::Rng"), ("rand::", "bstd::rng::")],
+        // The bstd Rng is a capability, not a trait or ambient random source.
+        path_rewrites: &[],
     },
     CrateMapping {
         package: "fastrand",
@@ -205,7 +198,8 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
         extra_blaze_crate: None,
         bstd_feature: BstdFeature::Core,
         summary: "Explicit seeded RNG lives in `bstd::rng::Rng`.",
-        path_rewrites: &[("fastrand::Rng", "bstd::rng::Rng")],
+        // Obtaining a bstd Rng requires a capability.
+        path_rewrites: &[],
     },
     CrateMapping {
         package: "rayon",
@@ -215,7 +209,8 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
         extra_blaze_crate: None,
         bstd_feature: BstdFeature::Core,
         summary: "Deterministic chunked data parallelism lives in `bstd::par::{for_each, map_into, reduce}`.",
-        path_rewrites: &[("rayon::", "bstd::par::")],
+        // bstd::par has no parallel-iterator prelude.
+        path_rewrites: &[],
     },
     CrateMapping {
         package: "tracing",
@@ -225,7 +220,8 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
         extra_blaze_crate: None,
         bstd_feature: BstdFeature::Core,
         summary: "Spans and events go through `cx: &bstd::Cx` and `bstd::trace` (no ambient global subscriber).",
-        path_rewrites: &[("tracing::", "bstd::trace::")],
+        // Events require a context, not ambient logging macros.
+        path_rewrites: &[],
     },
     CrateMapping {
         package: "log",
@@ -235,20 +231,19 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
         extra_blaze_crate: None,
         bstd_feature: BstdFeature::Core,
         summary: "Structured events go through `bstd::trace` via `Cx`.",
-        path_rewrites: &[("log::", "bstd::trace::")],
+        // Events require a context, not ambient logging macros.
+        path_rewrites: &[],
     },
     CrateMapping {
         package: "parking_lot",
         rust_ident: "parking_lot",
         disposition: DepDisposition::DirectBstd,
-        target: "bstd::sync::{Lock, ReadLock}",
+        target: "bstd::sync::{Lock, RwLock}",
         extra_blaze_crate: None,
         bstd_feature: BstdFeature::Core,
-        summary: "Named, ranked locks live in `bstd::sync::{Lock, ReadLock}`.",
-        path_rewrites: &[
-            ("parking_lot::Mutex", "bstd::sync::Lock"),
-            ("parking_lot::RwLock", "bstd::sync::ReadLock"),
-        ],
+        summary: "Named, ranked locks live in `bstd::sync::{Lock, RwLock}`.",
+        // Lock construction needs a name and acquisition needs a context.
+        path_rewrites: &[],
     },
     CrateMapping {
         package: "crossbeam-channel",
@@ -281,10 +276,8 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
         extra_blaze_crate: Some("blaze-data"),
         bstd_feature: BstdFeature::Core,
         summary: "Replace `Serialize`/`Deserialize` derives with `blaze_data::{FromValue, ToValue}` or `bstd::record` / comptime reflection, or keep `serde` for external wire types.",
-        path_rewrites: &[
-            ("serde::Serialize", "blaze_data::ToValue"),
-            ("serde::Deserialize", "blaze_data::FromValue"),
-        ],
+        // Allocator-parametric value traits cannot stand in for serde traits or derives.
+        path_rewrites: &[],
     },
     CrateMapping {
         package: "serde_ignored",
@@ -315,7 +308,8 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
         extra_blaze_crate: Some("blaze-toml"),
         bstd_feature: BstdFeature::Core,
         summary: "Use `blaze_toml::Document` for parsing. Enable the `data` feature for `blaze_toml::Edit`.",
-        path_rewrites: &[("toml_edit::DocumentMut", "blaze_toml::Document")],
+        // Document parsing needs explicit limits and allocation.
+        path_rewrites: &[],
     },
     CrateMapping {
         package: "base64",
@@ -325,7 +319,8 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
         extra_blaze_crate: Some("blaze-base64"),
         bstd_feature: BstdFeature::Core,
         summary: "Zero-dep base64 encode/decode lives in `blaze-base64`.",
-        path_rewrites: &[("base64::", "blaze_base64::")],
+        // The encoding and decoding methods require an output buffer or allocator.
+        path_rewrites: &[],
     },
     CrateMapping {
         package: "ureq",
@@ -335,7 +330,8 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
         extra_blaze_crate: None,
         bstd_feature: BstdFeature::Requests,
         summary: "Replace blocking `ureq` HTTP calls with sans-IO `bstd::requests::Http` / `bstd::http::Client`.",
-        path_rewrites: &[("ureq::", "bstd::requests::")],
+        // Http requests require explicit capabilities.
+        path_rewrites: &[],
     },
     CrateMapping {
         package: "reqwest",
@@ -345,7 +341,8 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
         extra_blaze_crate: None,
         bstd_feature: BstdFeature::Net,
         summary: "Replace `reqwest` with sans-IO `bstd::requests::Http` / `bstd::http::Client`.",
-        path_rewrites: &[("reqwest::", "bstd::requests::")],
+        // Http requests require explicit capabilities.
+        path_rewrites: &[],
     },
     CrateMapping {
         package: "url",
@@ -355,7 +352,8 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
         extra_blaze_crate: None,
         bstd_feature: BstdFeature::Core,
         summary: "Checked URLs and origins live in `bstd::url::{Url, Origin}`.",
-        path_rewrites: &[("url::Url", "bstd::url::Url")],
+        // scheme() and origin() return different types and join() is absent.
+        path_rewrites: &[],
     },
     CrateMapping {
         package: "anyhow",
@@ -386,7 +384,8 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
         extra_blaze_crate: None,
         bstd_feature: BstdFeature::Core,
         summary: "CLI arguments are a capability (`bstd::args::Args`) parsed without external crates.",
-        path_rewrites: &[("pico_args::Arguments", "bstd::args::Args")],
+        // Args is a capability, not an argument parser.
+        path_rewrites: &[],
     },
     CrateMapping {
         package: "clap",
@@ -406,7 +405,8 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
         extra_blaze_crate: Some("blaze-deflate"),
         bstd_feature: BstdFeature::Image,
         summary: "Zero-dep inflate/deflate/zlib lives in `blaze-deflate`.",
-        path_rewrites: &[("flate2::", "blaze_deflate::")],
+        // The codecs use buffers instead of std::io readers and writers.
+        path_rewrites: &[],
     },
     CrateMapping {
         package: "miniz_oxide",
@@ -416,7 +416,8 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
         extra_blaze_crate: Some("blaze-deflate"),
         bstd_feature: BstdFeature::Image,
         summary: "Zero-dep inflate/deflate lives in `blaze-deflate`.",
-        path_rewrites: &[("miniz_oxide::", "blaze_deflate::")],
+        // The inflate and deflate functions require allocators.
+        path_rewrites: &[],
     },
     CrateMapping {
         package: "libdeflater",
@@ -426,7 +427,8 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
         extra_blaze_crate: Some("blaze-deflate"),
         bstd_feature: BstdFeature::Image,
         summary: "Replace C `libdeflater` with pure-Rust `blaze-deflate` (0 deps), or keep if peak C throughput is benchmark-critical.",
-        path_rewrites: &[("libdeflater::", "blaze_deflate::")],
+        // The compressor and decompressor APIs differ.
+        path_rewrites: &[],
     },
     CrateMapping {
         package: "zlib-rs",
@@ -446,7 +448,8 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
         extra_blaze_crate: Some("blaze-tar"),
         bstd_feature: BstdFeature::Core,
         summary: "Zero-dep ustar archive reader/writer lives in `blaze-tar`.",
-        path_rewrites: &[("tar::", "blaze_tar::")],
+        // Reader and Writer are not Archive and Builder.
+        path_rewrites: &[],
     },
     CrateMapping {
         package: "bitflags",
@@ -466,7 +469,17 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
         extra_blaze_crate: Some("blaze-memchr"),
         bstd_feature: BstdFeature::Core,
         summary: "Zero-dep SIMD/SWAR byte search lives in `blaze-memchr`.",
-        path_rewrites: &[("memchr::", "blaze_memchr::")],
+        // Memchr lacks new(). Keep finder and iterator types together with
+        // their constructors so annotated results retain their original types.
+        path_rewrites: &[
+            ("memchr::memchr", "blaze_memchr::memchr"),
+            ("memchr::memchr2", "blaze_memchr::memchr2"),
+            ("memchr::memchr3", "blaze_memchr::memchr3"),
+            ("memchr::memrchr", "blaze_memchr::memrchr"),
+            ("memchr::memrchr2", "blaze_memchr::memrchr2"),
+            ("memchr::memrchr3", "blaze_memchr::memrchr3"),
+            ("memchr::memmem::find", "blaze_memchr::memmem::find"),
+        ],
     },
     CrateMapping {
         package: "semver",
@@ -476,7 +489,8 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
         extra_blaze_crate: Some("blaze-semver"),
         bstd_feature: BstdFeature::Core,
         summary: "Zero-dep SemVer parser lives in `blaze-semver`.",
-        path_rewrites: &[("semver::", "blaze_semver::")],
+        // Version and VersionReq require allocator type parameters.
+        path_rewrites: &[],
     },
     CrateMapping {
         package: "glob",
@@ -486,7 +500,8 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
         extra_blaze_crate: Some("blaze-glob"),
         bstd_feature: BstdFeature::Core,
         summary: "Zero-dep glob matcher lives in `blaze-glob`.",
-        path_rewrites: &[("glob::", "blaze_glob::")],
+        // Pattern requires a lifetime and an allocator.
+        path_rewrites: &[],
     },
     CrateMapping {
         package: "bytemuck",
@@ -496,7 +511,8 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
         extra_blaze_crate: None,
         bstd_feature: BstdFeature::Core,
         summary: "Safe POD casts (`Pod`, `Zeroable`, `CheckedBitPattern`) live in `bstd::pod`.",
-        path_rewrites: &[("bytemuck::", "bstd::pod::")],
+        // Derived Pod proofs do not transfer, and bstd cast_slice returns Result.
+        path_rewrites: &[],
     },
     CrateMapping {
         package: "zerocopy",
@@ -506,7 +522,8 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
         extra_blaze_crate: None,
         bstd_feature: BstdFeature::Core,
         summary: "Safe POD casts live in `bstd::pod` (`blaze-cast`).",
-        path_rewrites: &[("zerocopy::", "bstd::pod::")],
+        // The validity traits and derives differ from bstd::pod.
+        path_rewrites: &[],
     },
     CrateMapping {
         package: "hex",
@@ -536,7 +553,8 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
         extra_blaze_crate: None,
         bstd_feature: BstdFeature::Core,
         summary: "Zero-copy on-disk/wire records live in `bstd::record` (`blaze-format`), or keep `rkyv` if binary format compatibility is frozen.",
-        path_rewrites: &[("rkyv::", "bstd::record::")],
+        // The archive traits and derive macros differ from bstd::record.
+        path_rewrites: &[],
     },
     CrateMapping {
         package: "hegeltest",
@@ -546,7 +564,8 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
         extra_blaze_crate: None,
         bstd_feature: BstdFeature::SimDraws,
         summary: "`bstd::test` (`blaze-sim`) replaces `hegeltest` with deterministic tape-shrinking simulation tests.",
-        path_rewrites: &[("hegeltest::", "bstd::test::")],
+        // Simulation requires a tape and a test harness.
+        path_rewrites: &[],
     },
     CrateMapping {
         package: "proptest",
@@ -566,7 +585,8 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
         extra_blaze_crate: None,
         bstd_feature: BstdFeature::Core,
         summary: "Lift `async fn` / `tokio::*` IO into explicit sans-IO state machines driven by `bstd::Net`/`bstd::task::Scope`, or keep `tokio` in the binary driver shell.",
-        path_rewrites: &[("tokio::net::TcpStream", "bstd::net::Conn")],
+        // Conn is obtained from Net, not TcpStream::connect.
+        path_rewrites: &[],
     },
     CrateMapping {
         package: "mio",
@@ -576,7 +596,8 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
         extra_blaze_crate: None,
         bstd_feature: BstdFeature::Core,
         summary: "Split `mio::Poll` / `mio::net::TcpStream` loops into a sans-IO protocol core + thin `bstd::net` driver.",
-        path_rewrites: &[("mio::net::TcpStream", "bstd::net::Conn")],
+        // Conn is obtained from Net, not TcpStream::connect.
+        path_rewrites: &[],
     },
 
     // --- Architectural decisions needed ---

@@ -28,20 +28,44 @@ pub fn compile_struct_sm(cand: &StructSmCandidate) -> String {
     );
     let _ = writeln!(out, "// Core state machine is `#![blaze::sans_io]`: owns zero sockets, files, or clocks.\n");
 
-    let _ = writeln!(out, "#[derive(Debug, Clone, PartialEq)]");
-    let _ = writeln!(out, "pub enum {name}State {{");
+    // The generated sibling module cannot see private aliases, source
+    // lifetimes or generic parameters. Let the caller supply those types.
+    let mut params = Vec::new();
+    let field_type = |ty: &str, params: &mut Vec<String>| {
+        if matches!(ty, "bool" | "char" | "u8" | "u16" | "u32" | "u64" | "u128" | "usize"
+            | "i8" | "i16" | "i32" | "i64" | "i128" | "isize" | "f32" | "f64")
+        {
+            return String::from(ty);
+        }
+        let param = format!("T{}", params.len());
+        params.push(param.clone());
+        param
+    };
+    let mut active = String::new();
+    for (field, ty) in &cand.phase_fields {
+        let _ = writeln!(active, "        {field}: {}, // {}", field_type(ty, &mut params), comment_text(ty));
+    }
+    for (field, ty) in &cand.option_fields {
+        let inner = ty.strip_prefix("Option<").and_then(|s| s.strip_suffix('>')).unwrap_or(ty);
+        let _ = writeln!(active, "        {field}: Option<{}>, // {}", field_type(inner, &mut params), comment_text(ty));
+    }
+    let generics = |names: &[String]| {
+        if names.is_empty() { String::new() } else { format!("<{}>", names.join(", ")) }
+    };
+    let state = generics(&params);
+    let mut fields = String::new();
+    for (field, ty) in &cand.other_fields {
+        let _ = writeln!(fields, "    pub {field}: {}, // {}", field_type(ty, &mut params), comment_text(ty));
+    }
+    let core = generics(&params);
+    let _ = writeln!(out, "pub enum {name}State{state} {{");
     let _ = writeln!(out, "    Init,");
     if !cand.phase_fields.is_empty() || !cand.bool_flag_fields.is_empty() || !cand.option_fields.is_empty() {
         let _ = writeln!(out, "    Active {{");
-        for (fname, fty) in &cand.phase_fields {
-            let _ = writeln!(out, "        {fname}: {fty},");
-        }
+        out.push_str(&active);
         for bname in &cand.bool_flag_fields {
             let _ = writeln!(out, "        // Fold `{bname}: bool` into distinct enum variants where illegal mixes exist.");
             let _ = writeln!(out, "        {bname}: bool,");
-        }
-        for (oname, oty) in &cand.option_fields {
-            let _ = writeln!(out, "        {oname}: {oty},");
         }
         let _ = writeln!(out, "    }},");
     }
@@ -50,9 +74,17 @@ pub fn compile_struct_sm(cand: &StructSmCandidate) -> String {
 
     let _ = writeln!(out, "#[derive(Debug)]");
     let _ = writeln!(out, "pub enum {name}Effect {{");
+    let mut used = BTreeSet::new();
+    let mut variants = Vec::new();
     for (fname, fty) in &cand.io_fields {
+        let mut variant = to_pascal_case(fname);
+        if !used.insert(variant.clone()) {
+            // Pascal conversion never emits underscores.
+            variant = format!("{variant}_{}", variants.len());
+        }
         let _ = writeln!(out, "    /// Driven by `{fname}: {}` in the thin bstd driver.", comment_text(fty));
-        let _ = writeln!(out, "    Io_{}(Vec<u8>),", to_pascal_case(fname));
+        let _ = writeln!(out, "    Io{variant}(alloc::vec::Vec<u8>),");
+        variants.push(variant);
     }
     let _ = writeln!(out, "    ScheduleTimer {{ at_ns: u64 }},");
     let _ = writeln!(out, "}}\n");
@@ -60,30 +92,26 @@ pub fn compile_struct_sm(cand: &StructSmCandidate) -> String {
     let _ = writeln!(out, "#[derive(Debug)]");
     let _ = writeln!(out, "pub enum {name}Event {{");
     let _ = writeln!(out, "    Tick {{ now_ns: u64 }},");
-    for (fname, _) in &cand.io_fields {
-        let _ = writeln!(out, "    On{}(Vec<u8>),", to_pascal_case(fname));
+    for variant in &variants {
+        let _ = writeln!(out, "    On{variant}(alloc::vec::Vec<u8>),");
     }
     let _ = writeln!(out, "    Close,");
     let _ = writeln!(out, "}}\n");
 
-    let _ = writeln!(out, "#[derive(Debug)]");
-    let _ = writeln!(out, "pub struct {name}Core {{");
-    let _ = writeln!(out, "    pub state: {name}State,");
-    for (fname, fty) in &cand.other_fields {
-        let _ = writeln!(out, "    pub {fname}: {fty},");
-    }
+    let _ = writeln!(out, "pub struct {name}Core{core} {{");
+    let _ = writeln!(out, "    pub state: {name}State{state},");
+    out.push_str(&fields);
     let _ = writeln!(out, "}}\n");
 
-    let _ = writeln!(out, "impl {name}Core {{");
-    let _ = writeln!(out, "    pub fn step(&mut self, event: {name}Event, out: &mut Vec<{name}Effect>) {{");
+    let _ = writeln!(out, "impl{core} {name}Core{core} {{");
+    let _ = writeln!(out, "    pub fn step(&mut self, event: {name}Event, out: &mut alloc::vec::Vec<{name}Effect>) {{");
     let _ = writeln!(out, "        match event {{");
     let _ = writeln!(out, "            {name}Event::Close => self.state = {name}State::Closed,");
     let _ = writeln!(out, "            {name}Event::Tick {{ now_ns }} => {{ let _ = (now_ns, out); }}");
-    for (fname, _) in &cand.io_fields {
+    for variant in &variants {
         let _ = writeln!(
             out,
-            "            {name}Event::On{}(bytes) => {{ let _ = (bytes, out); }}",
-            to_pascal_case(fname)
+            "            {name}Event::On{variant}(bytes) => {{ let _ = (bytes, out); }}"
         );
     }
     let _ = writeln!(out, "        }}");
@@ -92,11 +120,19 @@ pub fn compile_struct_sm(cand: &StructSmCandidate) -> String {
 
     if !cand.io_fields.is_empty() {
         let _ = writeln!(out, "/// Thin `bstd` driver owning only the live IO handles separated from `{name}Core`.");
-        let _ = writeln!(out, "pub struct {name}Driver {{");
-        let _ = writeln!(out, "    pub core: {name}Core,");
-        for (fname, fty) in &cand.io_fields {
+        // Keep the original handle spelling as guidance only. The source
+        // socket/file types can be std-only or depend on private imports.
+        let handles: Vec<String> = (0..cand.io_fields.len()).map(|i| format!("H{i}")).collect();
+        params.extend(handles.iter().cloned());
+        let _ = writeln!(out, "pub struct {name}Driver{} {{", generics(&params));
+        let mut core_field = String::from("core");
+        while cand.io_fields.iter().any(|(field, _)| field.trim_start_matches("r#") == core_field.as_str()) {
+            core_field.push('_');
+        }
+        let _ = writeln!(out, "    pub {core_field}: {name}Core{core},");
+        for ((fname, fty), handle) in cand.io_fields.iter().zip(handles) {
             let _ = writeln!(out, "    // Migrate `{}` to its `bstd` handle (`bstd::net::Conn`, `bstd::clock::Instant`, `bstd::fs::File`).", comment_text(fty));
-            let _ = writeln!(out, "    pub {fname}: {fty},");
+            let _ = writeln!(out, "    pub {fname}: {handle},");
         }
         let _ = writeln!(out, "}}");
     }
@@ -122,7 +158,7 @@ pub fn generate_comptime_scaffold(crate_name: &str, entries: &[ProcMacroEntry]) 
     let _ = writeln!(out, "#![no_std]");
     let _ = writeln!(out, "#![feature(type_info)]");
     let _ = writeln!(out, "#![forbid(unsafe_code)]\n");
-    let _ = writeln!(out, "use core::mem::type_info::{{Type, TypeKind}};\n");
+    let _ = writeln!(out, "use core::mem::type_info::{{self, Type, TypeKind}};\n");
 
     let _ = writeln!(out, "/// Field descriptor computed purely at compile time from `Type::of::<T>()`.");
     let _ = writeln!(out, "#[derive(Debug, Clone, Copy, PartialEq, Eq)]");
@@ -133,10 +169,10 @@ pub fn generate_comptime_scaffold(crate_name: &str, entries: &[ProcMacroEntry]) 
 
     let _ = writeln!(out, "/// Compile-time field count of any struct `T` with zero proc macros.");
     let _ = writeln!(out, "pub const fn field_count<T: 'static>() -> usize {{");
-    let _ = writeln!(out, "    let TypeKind::Struct(s) = Type::of::<T>().kind else {{");
-    let _ = writeln!(out, "        panic!(\"expected a struct type for comptime reflection\")");
-    let _ = writeln!(out, "    }};");
-    let _ = writeln!(out, "    s.fields.len()");
+    let _ = writeln!(out, "    const {{\n        let TypeKind::Struct = Type::of::<T>().kind else {{");
+    let _ = writeln!(out, "            panic!(\"expected a struct type for comptime reflection\")");
+    let _ = writeln!(out, "        }};");
+    let _ = writeln!(out, "        type_info::of::<T>().fields(0)\n    }}");
     let _ = writeln!(out, "}}\n");
 
     for entry in entries {
@@ -311,7 +347,7 @@ pub fn generate_c_interop_scaffold(crate_name: &str, info: &CInteropInfo) -> Str
 }
 
 /// Write a `#![no_std]` `src/newtypes.rs` module promoting bare domain primitives (`offset`/`len`,
-/// `*_id`, `port`, `*_ms`, `align`) into explicit `bstd::newtype!` / `bstd::id::id!` types
+/// `*_id`, `port`, `*_ms`, `align`) into explicit `bstd::newtype::newtype!` / `bstd::id::id!` types
 /// (affine `Offset`/`Len` algebra, zero blanket `Deref`, composable with `bstd::TypeSet!`).
 pub fn write_newtypes_scaffold(
     crate_name: &str,
@@ -321,7 +357,7 @@ pub fn write_newtypes_scaffold(
     let crate_name = comment_text(crate_name);
     let _ = writeln!(
         out,
-        "//! Explicit zero-cost domain newtypes for `{crate_name}` (`bstd::newtype!`, rules 76 & 85)."
+        "//! Explicit zero-cost domain newtypes for `{crate_name}` (`bstd::newtype::newtype!`, rules 76 & 85)."
     );
     let _ = writeln!(
         out,
@@ -384,7 +420,7 @@ pub fn write_newtypes_scaffold(
     }
 
     for (id_name, raw_ty) in &id_opaque_decls {
-        let _ = writeln!(out, "bstd::newtype! {{");
+        let _ = writeln!(out, "bstd::newtype::newtype! {{");
         let _ = writeln!(out, "    opaque pub struct {id_name}({raw_ty});");
         let _ = writeln!(out, "}}\n");
     }

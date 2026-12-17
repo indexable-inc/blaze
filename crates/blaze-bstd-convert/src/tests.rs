@@ -135,6 +135,9 @@ pub enum Phase { Connecting, Play }
 
 pub struct Bot {
     sock: TcpStream,
+    core: TcpStream,
+    core_: TcpStream,
+    core_handle: TcpStream,
     phase: Phase,
     started: Instant,
     joined: bool,
@@ -217,7 +220,17 @@ pub fn derive_component(input: TokenStream) -> TokenStream {
     assert_eq!(conv.total_external_edges_before, 6);
     assert_eq!(conv.total_external_edges_after, 0);
     assert!(conv.files.contains_key("crates/demo-derive/src/comptime_migration.rs"));
-    assert!(conv.files.contains_key("crates/demo-bot/src/sans_io_machines.rs"));
+    let machines = &conv.files["crates/demo-bot/src/sans_io_machines.rs"];
+    assert_eq!(machines.matches("extern crate alloc;").count(), 1);
+    assert!(machines.contains("phase: T0,"), "{machines}");
+    assert!(machines.contains("pub core__: BotCore<"), "{machines}");
+    assert_eq!(machines.matches("pub core_handle:").count(), 1);
+    assert_eq!(machines.matches("OnCore(").count(), 2);
+    assert_eq!(machines.matches("OnCore_2(").count(), 2);
+    assert!(!machines.contains("pub sock: TcpStream"), "{machines}");
+    let bot = &conv.files["crates/demo-bot/src/lib.rs"];
+    assert!(bot.contains("bstd::digest::blake3(b)"), "{bot}");
+    assert!(!bot.contains(".as_bytes()"), "{bot}");
 }
 
 #[test]
@@ -335,6 +348,7 @@ fn f(alloc: bstd::mem::Alloc<'_>) {
     assert!(rewritten.contains("bstd::digest::blake3"));
     assert!(rewritten.contains("bstd::vec::Vec::new_in(alloc)"));
     assert!(rewritten.contains("bstd::map::MapOpts"));
+    assert!(rewritten.contains("m: bstd::map::Map<u32, u32, bstd::hash::FixedState, bstd::mem::Alloc<'_>>"), "{rewritten}");
 
     let parsed = SourceFile::parse(&rewritten, Edition::CURRENT);
     assert!(parsed.errors().is_empty(), "rewritten rust had parse errors: {:?}", parsed.errors());
@@ -457,6 +471,7 @@ pub fn record_metric(label: &str) -> u64 {
     assert!(rewritten.contains("alloc: bstd::mem::Alloc<'_>"), "alloc param threaded:\n{rewritten}");
     assert!(rewritten.contains("clock: &bstd::clock::Clock"), "clock capability threaded:\n{rewritten}");
     assert!(rewritten.contains("clock.now()"), "Instant::now rewritten to clock.now():\n{rewritten}");
+    assert!(rewritten.contains("clock.now().since_start().saturating_sub(now.since_start())"), "{rewritten}");
     assert!(rewritten.contains("bstd::mem::format_in!(alloc,"), "format! rewritten to format_in!:\n{rewritten}");
     assert!(
         rewritten.contains("bstd::vec::Vec::with_capacity_in(8, alloc)"),
@@ -972,6 +987,7 @@ edition = "2024"
     assert!(nt_rs.contains("bstd::id::id!"), "u32 peer_id -> bstd::id::id!:\n{nt_rs}");
     assert!(nt_rs.contains("pub struct PeerId;"), "PeerId declared:\n{nt_rs}");
     assert!(nt_rs.contains("opaque pub struct SessionId(u64);"), "u64 session_id -> opaque newtype:\n{nt_rs}");
+    assert!(nt_rs.contains("bstd::newtype::newtype! {"), "{nt_rs}");
     let p = SourceFile::parse(nt_rs, Edition::CURRENT);
     assert!(p.errors().is_empty(), "newtypes.rs parse errors: {:?}\n{nt_rs}", p.errors());
 }
@@ -1156,4 +1172,90 @@ fn an_unsupported_policy_never_selects_a_different_hasher() {
     let result = convert_workspace(&snapshot, &analysis, &decisions, None, heap());
     assert_eq!(result.files, snapshot.files);
     assert!(result.crate_summaries.is_empty());
+}
+
+#[test]
+fn frame_owned_results_borrow_the_context() {
+    let src = "fn out() -> Vec<u8> { vec![1] }";
+    let (code, _, remaining) = rewrite_rust_source(src, &[], AllocStrategy::CxFrameScratch);
+    assert!(!remaining, "{code}");
+    assert!(code.contains("fn out<'a>(cx: &'a bstd::Cx) -> bstd::vec::Vec<u8, bstd::mem::Alloc<'a>>"), "{code}");
+    assert!(code.contains("bstd::vec::vec_in![bstd::mem::Alloc::of(cx.frame()); 1]"), "{code}");
+    assert_eq!(rewrite_rust_source(&code, &[], AllocStrategy::CxFrameScratch).0, code);
+}
+
+#[test]
+fn qualified_alloc_macros_and_std_only_apis_are_distinguished() {
+    use crate::rewrite::rewrite_rust_no_std_core;
+    let src = r#"fn f() { let _ = std::vec![1]; let _ = std::format!("ok"); }"#;
+    let (code, _, remaining, alloc) = rewrite_rust_no_std_core(src);
+    assert!(alloc && !remaining, "{code}");
+    assert!(code.contains("alloc::vec![1]") && code.contains("alloc::format!"), "{code}");
+    let system = "use std::alloc::System;";
+    let (code, _, remaining, _) = rewrite_rust_no_std_core(system);
+    assert!(remaining && code == system, "{code}");
+    let locks = "use std::sync::{Mutex, RwLock};";
+    let (code, _, remaining) = rewrite_rust_source(locks, &[], AllocStrategy::ExplicitAllocHandle);
+    assert!(remaining && code == locks, "{code}");
+}
+
+#[test]
+fn incompatible_third_party_paths_keep_their_dependency() {
+    let mut snap = WorkspaceSnapshot::default();
+    snap.files.insert("Cargo.toml".to_owned(),
+        "[package]\nname = \"buf\"\nversion = \"0.1.0\"\n[dependencies]\nbytes = \"1\"\n".to_owned());
+    let src = "pub fn make() -> bytes::BytesMut { bytes::BytesMut::new() }";
+    snap.files.insert("src/lib.rs".to_owned(), src.to_owned());
+    let analysis = analyze_workspace(&snap, heap());
+    let out = convert_workspace(&snap, &analysis, &Decisions::default(), None, heap());
+    assert!(out.files["src/lib.rs"].contains(src));
+    assert!(out.files["Cargo.toml"].contains("bytes = \"1\""));
+    assert_eq!(out.total_external_edges_after, 1);
+}
+
+#[test]
+fn automatic_rewrites_preserve_api_specific_results() {
+    let mut snap = WorkspaceSnapshot::default();
+    snap.files.insert("Cargo.toml".to_owned(),
+        "[package]\nname = \"digest\"\nversion = \"0.1.0\"\n[dependencies]\nblake3 = \"1\"\nmemchr = \"2\"\n".to_owned());
+    snap.files.insert("src/lib.rs".to_owned(), r#"
+pub fn inspect(b: &[u8]) {
+    let _ = blake3::hash(b).to_hex();
+    let _ = *blake3::hash(b).as_bytes();
+    let _ = memchr::Memchr::new(0, b);
+}
+"#.to_owned());
+    let analysis = analyze_workspace(&snap, heap());
+    let out = convert_workspace(&snap, &analysis, &Decisions::default(), None, heap());
+    let code = &out.files["src/lib.rs"];
+    assert!(code.contains("blake3::hash(b).to_hex()"), "{code}");
+    assert!(code.contains("let _ = bstd::digest::blake3(b);"), "{code}");
+    assert!(code.contains("memchr::Memchr::new(0, b)"), "{code}");
+    assert!(!out.files["Cargo.toml"].contains("blaze-memchr"));
+    assert_eq!(out.total_external_edges_after, 2);
+}
+
+#[test]
+fn plain_alloc_lifts_get_one_module_prelude() {
+    let mut snap = WorkspaceSnapshot::default();
+    snap.files.insert("Cargo.toml".to_owned(),
+        "[package]\nname = \"reader\"\nversion = \"0.1.0\"\n".to_owned());
+    snap.files.insert("src/lib.rs".to_owned(), r#"
+pub fn read(path: &str) -> Result<String, String> {
+    println!("reading");
+    let text = std::fs::read_to_string(path)?;
+    Ok(text)
+}
+"#.to_owned());
+    let mut decisions = Decisions::default();
+    decisions.answers.insert("alloc:strategy".to_owned(), "keep_alloc_for_now".to_owned());
+    let analysis = analyze_workspace(&snap, heap());
+    let out = convert_workspace(&snap, &analysis, &decisions, None, heap());
+    let code = &out.files["src/sans_io_machines.rs"];
+    for line in ["extern crate alloc;", "use self::alloc::string::String;",
+        "use self::alloc::string::ToString;", "use self::alloc::format;"]
+    {
+        assert_eq!(code.matches(line).count(), 1, "{code}");
+    }
+    assert!(SourceFile::parse(code, Edition::CURRENT).errors_with_bodies().is_empty(), "{code}");
 }

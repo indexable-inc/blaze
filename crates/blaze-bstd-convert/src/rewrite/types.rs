@@ -272,10 +272,16 @@ pub(super) fn rewrite_owned_type(ty_text: &str, lt: &str, shadowed: &BTreeSet<St
         let (target, hash) = match (head, arity) {
             ("Vec" | "std::vec::Vec" | "alloc::vec::Vec", 1) => ("bstd::vec::Vec", ""),
             ("Box" | "std::boxed::Box" | "alloc::boxed::Box", 1) => ("bstd::boxed::Box", ""),
-            ("Arc" | "std::sync::Arc" | "alloc::sync::Arc", 1) => ("bstd::boxed::Arc", ""),
-            ("Rc" | "std::rc::Rc" | "alloc::rc::Rc", 1) => ("bstd::boxed::Rc", ""),
-            ("BTreeMap" | "std::collections::BTreeMap" | "alloc::collections::BTreeMap", 2) => ("bstd::map::BTreeMap", ""),
-            ("BTreeSet" | "std::collections::BTreeSet" | "alloc::collections::BTreeSet", 1) => ("bstd::set::BTreeSet", ""),
+            // Pass A may already have mapped the qualified type. Match only
+            // the original arity so an explicit allocator is never duplicated.
+            ("Arc" | "std::sync::Arc" | "alloc::sync::Arc" | "bstd::boxed::Arc", 1) => ("bstd::boxed::Arc", ""),
+            ("Rc" | "std::rc::Rc" | "alloc::rc::Rc" | "bstd::boxed::Rc", 1) => ("bstd::boxed::Rc", ""),
+            ("BTreeMap" | "std::collections::BTreeMap" | "alloc::collections::BTreeMap" | "bstd::map::BTreeMap", 2) => {
+                ("bstd::map::BTreeMap", "")
+            }
+            ("BTreeSet" | "std::collections::BTreeSet" | "alloc::collections::BTreeSet" | "bstd::set::BTreeSet", 1) => {
+                ("bstd::set::BTreeSet", "")
+            }
             ("HashMap" | "std::collections::HashMap" | "FxHashMap" | "bstd::map::HashMap", 2) => {
                 ("bstd::map::Map", "bstd::hash::FixedState, ")
             }

@@ -8,7 +8,7 @@ use alloc::{
     vec::Vec,
 };
 use core::fmt::Write as _;
-use syntax::{AstNode, Edition, SourceFile, SyntaxKind, ast};
+use syntax::{AstNode, Edition, LexedStr, SourceFile, SyntaxKind, ast};
 
 use crate::catalog::EffectKind;
 use super::{BlockId, EffectCall, LivenessInfo, SmAllocMode, SmCfg, Terminator, UnwrapMode};
@@ -19,34 +19,7 @@ fn alloc_type(ty: &str, mode: SmAllocMode) -> String {
     if mode == SmAllocMode::PlainAlloc {
         return ty.to_owned();
     }
-    let mut t = ty.trim();
-    let mut out = String::new();
-    let mut suffix = String::new();
-    while t != "Vec<u8>" && t != "Vec<String>" {
-        let Some(inner) = t.strip_prefix("Vec<").and_then(|s| s.strip_suffix('>')) else {
-            break;
-        };
-        out.push_str("bstd::vec::Vec<");
-        suffix.push_str(", bstd::mem::Alloc<'a>>");
-        t = inner.trim();
-    }
-    let inner = match t {
-        "String" => "bstd::mem::String<bstd::mem::Alloc<'a>>".to_owned(),
-        "Vec<u8>" => "bstd::vec::Vec<u8, bstd::mem::Alloc<'a>>".to_owned(),
-        "Vec<String>" => "bstd::vec::Vec<bstd::mem::String<bstd::mem::Alloc<'a>>, bstd::mem::Alloc<'a>>".to_owned(),
-        "Result<String, String>" => "Result<bstd::mem::String<bstd::mem::Alloc<'a>>, bstd::mem::String<bstd::mem::Alloc<'a>>>".to_owned(),
-        "Result<Vec<u8>, String>" => "Result<bstd::vec::Vec<u8, bstd::mem::Alloc<'a>>, bstd::mem::String<bstd::mem::Alloc<'a>>>".to_owned(),
-        "Result<(), String>" => "Result<(), bstd::mem::String<bstd::mem::Alloc<'a>>>".to_owned(),
-        "Result<Vec<String>, String>" => "Result<bstd::vec::Vec<bstd::mem::String<bstd::mem::Alloc<'a>>, bstd::mem::Alloc<'a>>, bstd::mem::String<bstd::mem::Alloc<'a>>>".to_owned(),
-        "Result<u32, String>" => "Result<u32, bstd::mem::String<bstd::mem::Alloc<'a>>>".to_owned(),
-        "Result<u64, String>" => "Result<u64, bstd::mem::String<bstd::mem::Alloc<'a>>>".to_owned(),
-        "Result<usize, String>" => "Result<usize, bstd::mem::String<bstd::mem::Alloc<'a>>>".to_owned(),
-        "Result<(i32, Vec<u8>), String>" => "Result<(i32, bstd::vec::Vec<u8, bstd::mem::Alloc<'a>>), bstd::mem::String<bstd::mem::Alloc<'a>>>".to_owned(),
-        _ => t.to_owned(),
-    };
-    out.push_str(&inner);
-    out.push_str(&suffix);
-    out
+    crate::rewrite::rewrite_return_type_with_alloc(ty, "'a").unwrap_or_else(|| ty.to_owned())
 }
 
 pub(super) fn emit_sans_io_machine(
@@ -398,6 +371,49 @@ pub(super) fn emit_sans_io_machine(
     crate::source_fits(&out).then_some(out)
 }
 
+// Lifted statements, argument expressions and macro bodies can retain source
+// operations. Check the final tokens after lowering (e.g. unwrap on a lifted
+// read has already become an explicit effect failure). Ignore trivia and
+// ordinary literals, including format strings that quote Rust code.
+pub(super) fn portable_machine(code: &str) -> bool {
+    if !crate::source_fits(code) {
+        return false;
+    }
+    let lex = LexedStr::new(Edition::CURRENT, code);
+    let mut tokens = (0..lex.len()).filter(|&i| !lex.kind(i).is_trivia());
+    let (mut qualifier, mut before, mut prev) = ("", "", "");
+    while let Some(i) = tokens.next() {
+        let word = lex.text(i).trim_start_matches("r#");
+        let mut ahead = tokens.clone().map(|j| lex.text(j));
+        let next = ahead.next();
+        let path = next == Some("::") || (next == Some(":") && ahead.next() == Some(":"));
+        let qualified = prev == "::" || (before == ":" && prev == ":");
+        if lex.error(i).is_some() || lex.kind(i) == SyntaxKind::C_STRING
+            || word == "unsafe"
+            || (word == "std" && (path || prev == "crate"))
+            || (word == "allow" && prev == "[" && matches!(before, "#" | "!"))
+            || (word == "noop" && qualified && (qualifier == "Waker" || before == "Waker"))
+            || word == "LazyLock"
+            || (word == "repeat_n" && (qualified || path || next == Some("(")))
+            || ((prev == "." || qualified) && (next == Some("(") || path)
+                && matches!(word,
+                    "unwrap" | "each_ref" | "chunk_by" | "inspect_err" | "as_flattened"
+                    | "extract_if" | "floor_char_boundary" | "ceil_char_boundary"
+                    | "midpoint" | "div_ceil" | "next_multiple_of"
+                    | "is_sorted" | "is_sorted_by" | "is_sorted_by_key" | "is_none_or"
+                    | "is_multiple_of" | "cast_signed" | "cast_unsigned" | "split_at_checked"
+                    | "split_at_mut_checked"))
+        {
+            return false;
+        }
+        qualifier = before;
+        before = prev;
+        prev = word;
+    }
+    drop(lex);
+    SourceFile::parse(code, Edition::CURRENT).errors_with_bodies().is_empty()
+}
+
 // Parse a statement in block context. Only complete, unqualified expressions
 // own replacements. Macro token trees, comments and literals are opaque.
 fn explicit_alloc_stmt(code: &str) -> Option<String> {
@@ -417,8 +433,19 @@ fn explicit_alloc_stmt(code: &str) -> Option<String> {
         let start = usize::from(range.start());
         let end = usize::from(range.end());
         let original = text.get(start..end)?;
-        let (len, replacement) = if node.kind() == SyntaxKind::MACRO_CALL && original.starts_with("format!(") {
-            ("format!(".len(), "bstd::mem::format_in!(alloc, ")
+        let (len, replacement) = if let Some(call) = ast::MacroCall::cast(node.clone()) {
+            if call.path()?.syntax().text().to_string() != "format" {
+                continue;
+            }
+            let delimiter = usize::from(call.token_tree()?.syntax().text_range().start());
+            let open = text.get(delimiter..)?.chars().next()?;
+            let replacement = match open {
+                '(' => "bstd::mem::format_in!(alloc, ",
+                '[' => "bstd::mem::format_in![alloc, ",
+                '{' => "bstd::mem::format_in!{alloc, ",
+                _ => return None,
+            };
+            (delimiter.checked_sub(start)?.checked_add(1)?, replacement)
         } else if node.kind() == SyntaxKind::CALL_EXPR && original == "Vec::new()" {
             (original.len(), "bstd::vec::Vec::new_in(alloc)")
         } else if node.kind() == SyntaxKind::CALL_EXPR && original == "String::new()" {
@@ -545,6 +572,13 @@ fn emit_block_transition(
             }
             Terminator::Goto(target) => pending.push(Action::Block(*target, inner_indent)),
             Terminator::Return(expr) => {
+                let rewritten;
+                let expr = if alloc_mode == SmAllocMode::BstdExplicitAlloc {
+                    rewritten = explicit_alloc_stmt(expr)?;
+                    &rewritten
+                } else {
+                    expr
+                };
                 let _ = writeln!(out, "{ipad}self.state = {done_val};");
                 let _ = writeln!(out, "{ipad}return {p}Step::Done({expr});");
             }
@@ -647,6 +681,11 @@ fn format_effect_ctor(
             format!("{pascal}Effect::{stem}")
         }
         EffectKind::Sleep => {
+            let arg0 = arg0.strip_prefix("std::time::Duration::")
+                .or_else(|| arg0.strip_prefix("::std::time::Duration::"))
+                .or_else(|| arg0.strip_prefix("Duration::"))
+                .map(|method| format!("core::time::Duration::{method}"))
+                .unwrap_or_else(|| arg0.to_owned());
             format!("{pascal}Effect::Sleep {{ duration_ms: u64::try_from(({arg0}).as_millis()).expect(\"sleep duration exceeds u64 milliseconds\") }}")
         }
         EffectKind::NetConnect | EffectKind::NetListen => {

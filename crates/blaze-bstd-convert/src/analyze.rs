@@ -258,11 +258,11 @@ impl CInteropInfo {
 pub enum NewtypeKind {
     /// Affine `Offset` + `Len` pair (`Offset + Len -> Offset`, `Offset - Offset -> Len`, `Offset + Offset` forbidden).
     AffineOffsetLen,
-    /// Opaque typed id (`*_id: u32/u64/usize` -> `bstd::id::id!` or `bstd::newtype! { opaque ... }`).
+    /// Opaque typed id (`*_id: u32/u64/usize` -> `bstd::id::id!` or `bstd::newtype::newtype! { opaque ... }`).
     TypedId,
     /// Network port (`port: u16` -> `bstd::newtype::Port`).
     OpaquePort,
-    /// Bare time duration (`*_ms` / `*_ns` / `*_us` / `*_secs` -> `bstd::clock::Duration`).
+    /// Bare time duration (`*_ms` / `*_ns` / `*_us` / `*_secs` -> `core::time::Duration`).
     DurationUnit,
     /// Bare alignment (`align` / `alignment` -> `bstd::newtype::Alignment`, validated power of two).
     AlignmentPow2,
@@ -369,7 +369,7 @@ pub struct WorkspaceAnalysis {
     pub total_proc_macro_crates: usize,
     /// Total crates using C/C++ build scripts or binding generators (`bindgen`/`cc`/`cmake`/`cxx`/`pkg-config`).
     pub total_c_interop_crates: usize,
-    /// Total primitive-obsession sites recommended for `bstd::newtype!` / `bstd::id::id!`.
+    /// Total primitive-obsession sites recommended for `bstd::newtype::newtype!` / `bstd::id::id!`.
     pub total_newtype_candidates: usize,
 }
 
@@ -1360,7 +1360,7 @@ fn is_bare_int_type(ty: &str) -> bool {
 }
 
 /// Detect primitive-obsession parameters and struct fields (`offset`+`len` pairs, `*_id`, `port`,
-/// `*_ms`/`*_ns`, `align`) that should become explicit `bstd::newtype!` / `bstd::id::id!` types.
+/// `*_ms`/`*_ns`, `align`) that should become explicit `bstd::newtype::newtype!` / `bstd::id::id!` types.
 fn analyze_newtype_candidates_in_file(
     file_path: &str,
     root: &SourceFile,
@@ -1452,7 +1452,7 @@ fn classify_primitive_pairs(
             let suggestion = if ty == "u32" {
                 format!("bstd::id::id! {{ pub struct {pascal}; }}")
             } else {
-                format!("bstd::newtype! {{ opaque pub struct {pascal}({ty}); }}")
+                format!("bstd::newtype::newtype! {{ opaque pub struct {pascal}({ty}); }}")
             };
             emit(NewtypeCandidate {
                 file: file_path.to_owned(),
