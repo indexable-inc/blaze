@@ -19,6 +19,7 @@
 use blaze_hash::HashMap;
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
 use blaze_ids::{Domain, Hasher};
+use blaze_own::blaze_int::idx;
 use blaze_own::cap::Vec;
 use blaze_own::{Alloc, Bump};
 use blaze_surface::{Binding, BindingState, Def, DefKind, Edition, Namespace, Visibility};
@@ -61,6 +62,19 @@ pub enum Kind {
 }
 
 impl Kind {
+    fn byte(self) -> u8 {
+        match self {
+            Kind::Name => 0,
+            Kind::Globs => 1,
+            Kind::TextualEntry => 2,
+            Kind::TextualOut => 3,
+            Kind::Macro => 4,
+            Kind::Lookup => 5,
+            Kind::Shadow => 6,
+            Kind::Crate => 7,
+        }
+    }
+
     const ALL: [Kind; 8] = [Kind::Name, Kind::Globs, Kind::TextualEntry, Kind::TextualOut, Kind::Macro, Kind::Lookup, Kind::Shadow, Kind::Crate];
 }
 
@@ -173,7 +187,7 @@ impl<'a> Asked<'a> {
 /// A hasher in [`ANSWER`] with the question's kind byte fed.
 fn answer_hasher(kind: Kind) -> Hasher {
     let mut h = Hasher::of(&ANSWER);
-    h.update(&[kind as u8]);
+    h.update(&[kind.byte()]);
     h
 }
 
@@ -395,7 +409,7 @@ fn encode_in<'b>(here: CrateItemKey, handed: &[(CrateItemKey, ContentId)], asked
     }
     out.extend_from_slice(&n_asked.to_le_bytes());
     for q in asked.iter() {
-        out.extend_from_slice(&[q.kind as u8, q.ns, 0, 0]);
+        out.extend_from_slice(&[q.kind.byte(), q.ns, 0, 0]);
         let Ok(len) = u32::try_from(q.name.len()) else { return GuardedVec::new_in(alloc) };
         out.extend_from_slice(&len.to_le_bytes());
         out.extend_from_slice(&q.module.0.0);
@@ -464,7 +478,7 @@ impl<'s> Bytes<'s> {
 
     fn u32(&mut self, what: &'static str) -> Result<usize, ReadListError> {
         let b = self.take(4, what)?;
-        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize)
+        Ok(idx(u32::from_le_bytes([b[0], b[1], b[2], b[3]])))
     }
 
     fn id(&mut self, what: &'static str) -> Result<ContentId, ReadListError> {
@@ -483,7 +497,7 @@ pub(crate) fn check<'a>(bytes: &'a [u8], now: &dyn Fn(CrateItemKey) -> Option<Op
         return Err(ReadListError::NotThisRecord);
     }
     let version = r.u32("the version")?;
-    if version != 2 && version != VERSION as usize {
+    if version != 2 && version != idx(VERSION) {
         return Err(ReadListError::NotThisRecord);
     }
     let here = CrateItemKey(r.id("the crate's key")?);
@@ -515,7 +529,7 @@ pub(crate) fn check<'a>(bytes: &'a [u8], now: &dyn Fn(CrateItemKey) -> Option<Op
     }
     // Version 2 has the same layout but used the miss tag for a failed Lookup.
     // Replay those questions once even if every handed digest stayed the same.
-    if moved.is_empty() && version == VERSION as usize {
+    if moved.is_empty() && version == idx(VERSION) {
         return Ok(None);
     }
     let built = Built { crates: &slots, by_prefix: &by_prefix, asked: None };
@@ -523,7 +537,7 @@ pub(crate) fn check<'a>(bytes: &'a [u8], now: &dyn Fn(CrateItemKey) -> Option<Op
     for _ in 0..n {
         let at = r.at;
         let head = r.take(4, "a question's kind")?;
-        let kind = *Kind::ALL.get(head[0] as usize).ok_or(ReadListError::BadByte { at, what: "a byte that is no question kind" })?;
+        let kind = *Kind::ALL.get(usize::from(head[0])).ok_or(ReadListError::BadByte { at, what: "a byte that is no question kind" })?;
         let ns_at = at + 1;
         let ns_byte = head[1];
         let len = r.u32("a question's name length")?;

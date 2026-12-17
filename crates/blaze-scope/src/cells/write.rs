@@ -19,7 +19,7 @@
 
 use blaze_hash::HashMap;
 use blaze_id::ItemKey;
-use blaze_own::{ABTreeMap, Alloc};
+use blaze_own::{ABTreeMap, Alloc, blaze_int::idx};
 use blaze_own::cap::Vec;
 use blaze_surface::{AnonImport, Binding, GlobEdge, Path, ScopeBuilder, ScopeEntry, ScopeError, Site, TextualDef, TextualMark, Unresolved, UseSite};
 
@@ -51,21 +51,21 @@ struct ModuleDiagnostics<'a, N> {
 impl<'a, N: crate::Name> Cells<'a, N> {
     /// Fragment depth narrowed to the `u16` expansion depth stored in scope records.
     pub(super) fn depth_u16(&self, f: FragId) -> u16 {
-        u16::try_from(self.frags[f as usize].depth).unwrap_or(u16::MAX)
+        u16::try_from(self.frags[idx(f)].depth).unwrap_or(u16::MAX)
     }
 
     /// A `#[macro_export]` macro of the root that the record writer publishes after the solve
     /// (task/exports.rs): one an expansion wrote, or one in the text of a module an expansion
     /// or a block made. The root's own scope is written without it, as the old core's is.
     pub(super) fn published_later(&self, origin: Origin, frag: FragId) -> bool {
-        origin == Origin::MacroExport && (self.frags[frag as usize].depth > 0 || self.frags[frag as usize].module >= self.walked)
+        origin == Origin::MacroExport && (self.frags[idx(frag)].depth > 0 || self.frags[idx(frag)].module >= self.walked)
     }
 
     /// Write directly into a fresh surface builder. Return the module and count of unknown named
     /// imports and globs, or `None` for a missing, foreign or unread module.
     pub(super) fn written(&self, out: &mut ScopeBuilder<N>) -> Option<(ModId, u32)> using alloc: Alloc<'_> {
         let &m = self.by_key.get(&out.module)?;
-        let md = &self.modules[m as usize];
+        let md = &self.modules[idx(m)];
         if md.foreign || md.unread || md.text == FragId::MAX {
             return None;
         }
@@ -82,7 +82,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         for (&name, imports) in md.named.iter() {
             let mut bound: [Option<Binding>; 3] = [None; 3];
             for &j in imports.iter() {
-                let it = &self.items[j as usize];
+                let it = &self.items[idx(j)];
                 match it.outcome {
                     Some(Outcome::Named(b)) => {
                         for ns in NAMESPACES {
@@ -110,7 +110,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         globs.reserve_exact(md.edges.len());
         let mut by_source: HashMap<ItemKey, usize, Alloc<'_>> = HashMap::with_capacity_in(md.edges.len(), self.alloc);
         for &j in md.glob_items.iter() {
-            let it = &self.items[j as usize];
+            let it = &self.items[idx(j)];
             let Some(&(source, vis)) = md.edges.get(&it.index) else {
                 if !matches!(it.outcome, Some(Outcome::Failed(_))) {
                     unknown = unknown.saturating_add(1);
@@ -118,8 +118,8 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                 continue;
             };
             // An enum's edge names the enum (its variants are the names it brings).
-            let kind = if self.modules[source as usize].is_enum { DefKind::Enum } else { DefKind::Module };
-            let source = self.modules[source as usize].key;
+            let kind = if self.modules[idx(source)].is_enum { DefKind::Enum } else { DefKind::Module };
+            let source = self.modules[idx(source)].key;
             let expansion = self.depth_u16(it.at);
             let i = *by_source.entry(source).or_insert(globs.len());
             if i == globs.len() {
@@ -202,8 +202,8 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         }
         for (i, it) in self.items.iter().enumerate() {
             match (it.call, it.expansion) {
-                (None, _) => ix.uses[it.at as usize].push(ItemId::try_from(i).map_err(|_| self.modules[it.module as usize].key)?),
-                (Some(at), Some(f)) => ix.call[f as usize] = Some(at.key),
+                (None, _) => ix.uses[idx(it.at)].push(ItemId::try_from(i).map_err(|_| self.modules[idx(it.module)].key)?),
+                (Some(at), Some(f)) => ix.call[idx(f)] = Some(at.key),
                 (Some(_), None) => {}
             }
         }
@@ -211,7 +211,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         for md in self.modules.iter().filter(|md| md.answered == super::Answered::Text) {
             for (&(ns, name), &(def, _, origin, frag)) in md.explicit.iter() {
                 if origin != Origin::MacroExport {
-                    ix.explicit[frag as usize].push((ns, name, def));
+                    ix.explicit[idx(frag)].push((ns, name, def));
                 }
             }
         }
@@ -234,7 +234,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             }
         };
         let path = |i: ItemId| {
-            let it = &self.items[i as usize];
+            let it = &self.items[idx(i)];
             Path { kind: it.kind, segments: Vec::from_slice(&it.segments) }
         };
         if let Some(rows) = ix.diagnostics.get(&m) {
@@ -248,21 +248,21 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         let mut stack: GuardedVec<'_, (FragId, usize, usize, bool)> = GuardedVec::new_in(self.alloc);
         // Only the expansion-order test needs scratch. Keep text order within a fragment.
         let mut by_frag = GuardedVec::<(FragId, usize, TextualDef<N>)>::new_in(self.alloc);
-        let text = self.modules[m as usize].text;
+        let text = self.modules[idx(m)].text;
         stack.push((text, 0, 0, true));
-        for &(ns, name, def) in ix.explicit.get(text as usize)?.iter() {
+        for &(ns, name, def) in ix.explicit.get(idx(text))?.iter() {
             bind(ns, name, def, out);
         }
         while let Some(&(f, si, ui, own)) = stack.last() {
-            let frag = &self.frags[f as usize];
+            let frag = &self.frags[idx(f)];
             let next_slot = frag.slots.get(si).copied();
-            let next_use = if own { ix.uses[f as usize].get(ui).copied() } else { None };
+            let next_use = if own { ix.uses[idx(f)].get(ui).copied() } else { None };
             let take_use = match (next_slot, next_use) {
                 (None, None) => {
                     stack.pop();
                     continue;
                 }
-                (Some((pos, _)), Some(i)) => self.items[i as usize].pos < pos,
+                (Some((pos, _)), Some(i)) => self.items[idx(i)].pos < pos,
                 (None, Some(_)) => true,
                 (Some(_), None) => false,
             };
@@ -270,8 +270,8 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             if take_use {
                 stack[top].2 += 1;
                 let Some(i) = next_use else { continue };
-                let it = &self.items[i as usize];
-                let site = UseSite { expansion: ix.call[f as usize], index: u32::try_from(ui).ok()? };
+                let it = &self.items[idx(i)];
+                let site = UseSite { expansion: ix.call[idx(f)], index: u32::try_from(ui).ok()? };
                 // R6: the use's first segment took one candidate and an expansion not enclosing
                 // it wrote another. Its error stands in for a later segment's failure: that path
                 // read an ambiguous first segment, so the failure says nothing (r6e, D56).
@@ -339,7 +339,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                     }
                 }
                 Slot::Mod(child, macro_use) => {
-                    let c = &self.modules[child as usize];
+                    let c = &self.modules[idx(child)];
                     if own {
                         let Ok(len) = u32::try_from(out.textual.len()) else {
                             return Some((storage, u32::MAX));
@@ -358,7 +358,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                     }
                 }
                 Slot::Call(c) => {
-                    let it = &self.items[c as usize];
+                    let it = &self.items[idx(c)];
                     if own && it.deep {
                         if let Some(at) = it.call {
                             out.errors.push(ScopeError::RecursionLimit { call: at.key });
@@ -389,7 +389,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                     if let Some(e) = it.expansion {
                         stack.push((e, 0, 0, own));
                         if own {
-                            for &(ns, name, def) in ix.explicit[e as usize].iter() {
+                            for &(ns, name, def) in ix.explicit[idx(e)].iter() {
                                 bind(ns, name, def, out);
                             }
                             // R8: a root `extern crate .. as n;` this expansion wrote beside a

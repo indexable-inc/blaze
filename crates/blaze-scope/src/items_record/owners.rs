@@ -18,6 +18,7 @@
 //! which is what a reader filling a map from every owner's list in key order answered.
 
 use blaze_id::ItemKey;
+use blaze_own::blaze_int::idx;
 use blaze_surface::RecordBytes;
 
 use super::{ItemsRecord, ItemsRecordError, LoadItems, RecordItems, T_MEMBERS, T_OWNERS, key_at, le32, pad, put32, u32_of};
@@ -49,11 +50,11 @@ impl<'a> ItemsRecord<'a> {
     /// How many rows the member owners section has: one per named member of the crate's
     /// traits and impls.
     pub fn owned_members(&self) -> usize {
-        self.field(F_OWNED_COUNT) as usize
+        idx(self.field(F_OWNED_COUNT))
     }
 
     fn owned_section(&self) -> Result<(usize, usize), ItemsRecordError> {
-        let (base, count) = (self.field(F_OWNED_AT) as usize, self.owned_members());
+        let (base, count) = (idx(self.field(F_OWNED_AT)), self.owned_members());
         if count.checked_mul(OWNED_ROW).and_then(|len| base.checked_add(len)).map_or(true, |end| end > self.bytes.len()) {
             return Err(ItemsRecordError::Short { what: "the member owners section", at: base });
         }

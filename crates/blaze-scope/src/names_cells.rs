@@ -48,8 +48,9 @@ use blaze_hash::cap::{Map, Set as CapSet};
 use blaze_hash::{FixedState, Set, SetOpts};
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
 use blaze_ids::{Domain, Hasher};
+use blaze_own::blaze_int::idx;
 use blaze_own::cap::Vec;
-use blaze_own::{Alloc, Bump};
+use blaze_own::{Alloc, Bump, Int};
 use blaze_surface::{Binding, CrateRootHead, CrateRootView, DefKind, Globs, ItemKind, MacroShapes, Namespace, RefusedWhy, ScopeView};
 
 use crate::cell_key::{BindingKey, BindingKeys, cell_key};
@@ -109,7 +110,7 @@ fn span_text<'a>(h: &mut Hasher, items: &ItemsRecord<'a>, span: Option<TextSpan>
         }
         Some(span) => {
             let text = items.slice(span, read)?;
-            h.update(&[1]).std(&span.at).update(&(text.len() as u64).to_le_bytes()).update(text.as_bytes());
+            h.update(&[1]).std(&span.at).part(text.as_bytes());
         }
     }
     Ok(())
@@ -159,7 +160,7 @@ fn item_rows_digest<'a>(items: &ItemsRecord<'a>, item: Option<ItemRow<'a>>, modu
                         }
                     };
                     let tag = u8::try_from(byte).map_err(|_| ItemsRecordError::TooBig { what: "attribute tags" })?;
-                    h.update(&[6, tag, state]).update(&(text.len() as u64).to_le_bytes()).update(text.as_bytes());
+                    h.update(&[6, tag, state]).part(text.as_bytes());
                 }
             }
             if row.kind == ItemKind::Module {
@@ -172,7 +173,7 @@ fn item_rows_digest<'a>(items: &ItemsRecord<'a>, item: Option<ItemRow<'a>>, modu
                     }
                     Some(span) => {
                         let head = module_head(items.slice(span, read)?);
-                        h.update(&[2]).std(&span.at).update(&(head.len() as u64).to_le_bytes()).update(head.as_bytes());
+                        h.update(&[2]).std(&span.at).part(head.as_bytes());
                     }
                 }
             } else {
@@ -264,7 +265,7 @@ pub fn module_head(text: &str) -> &str {
 /// What `Members(owner)` holds: each member's meaning and text, in order.
 fn members_digest<'a>(items: &ItemsRecord<'a>, members: Members<'_, 'a>, read: ReadText<'_, 'a>) -> Result<ContentId, ItemsRecordError> {
     let mut h = Hasher::of(&DIGESTS);
-    h.update(&[6]).update(&(members.len() as u64).to_le_bytes());
+    h.update(&[6]).update(&members.len().widen_to::<u64>().to_le_bytes());
     for member in members.iter() {
         let member = member?;
         h.id(&member.key.0).std(&member.name).std(&member.kind).update(&[u8::from(member.body_holds_items)]).std(&member.written_by);
@@ -311,7 +312,7 @@ fn lang_digest(items: &ItemsRecord<'_>) -> Result<Option<ContentId>, ItemsRecord
         return Ok(None);
     }
     let mut h = Hasher::of(&DIGESTS);
-    h.update(&[12]).update(&(items.langs() as u64).to_le_bytes());
+    h.update(&[12]).update(&items.langs().widen_to::<u64>().to_le_bytes());
     for i in 0..items.langs() {
         let (name, key) = items.lang_at(i)?.ok_or(ItemsRecordError::Short { what: "the lang rows", at: i })?;
         h.part(name.as_bytes()).id(&key.0);
@@ -623,7 +624,7 @@ fn take_beginning(first: [u8; 16], lists: &mut [&[ItemKey]; 3]) -> Option<Conten
         let (run, rest) = (*list).split_at(len);
         *list = rest;
         any |= !run.is_empty();
-        h.update(&(run.len() as u64).to_le_bytes());
+        h.update(&run.len().widen_to::<u64>().to_le_bytes());
         for key in run {
             h.id(&key.0);
         }
@@ -642,7 +643,7 @@ fn take_ordinals(list: &[ItemKey], cursor: &mut usize, key: ItemKey) -> core::op
 
 /// What `Whole(section)` holds: the digest of the section's bytes as the record holds them.
 pub fn whole_digest(section: Section, bytes: &[u8]) -> ContentId {
-    norm_digest(Hasher::of(&DIGESTS).update(&[8, section as u8]).part(bytes).finish())
+    norm_digest(Hasher::of(&DIGESTS).update(&[8, section.byte()]).part(bytes).finish())
 }
 
 fn binding_digest(binding: Binding) -> ContentId {
@@ -661,15 +662,15 @@ fn root_digest(record: &NamesRecord<'_>) -> ContentId {
     let root = record.crate_root();
     let mut h = Hasher::of(&DIGESTS);
     h.update(&[3]).std(&walked_head(CrateRootView::head(&root)));
-    h.update(&(root.externs().len() as u64).to_le_bytes());
+    h.update(&root.externs().len().widen_to::<u64>().to_le_bytes());
     for extern_crate in root.externs() {
         h.std(&extern_crate);
     }
-    h.update(&(root.deps().len() as u64).to_le_bytes());
+    h.update(&root.deps().len().widen_to::<u64>().to_le_bytes());
     for dep in root.deps() {
         h.std(&dep);
     }
-    h.update(&(root.macro_use_entries().len() as u64).to_le_bytes());
+    h.update(&root.macro_use_entries().len().widen_to::<u64>().to_le_bytes());
     for (key, only) in root.macro_use_entries() {
         h.id(&key.0);
         match only {
@@ -682,7 +683,7 @@ fn root_digest(record: &NamesRecord<'_>) -> ContentId {
             }
         }
     }
-    h.update(&(root.macro_exports().len() as u64).to_le_bytes());
+    h.update(&root.macro_exports().len().widen_to::<u64>().to_le_bytes());
     for export in root.macro_exports() {
         h.std(&export);
     }
@@ -693,7 +694,7 @@ fn root_digest(record: &NamesRecord<'_>) -> ContentId {
 }
 
 fn names<'x>(h: &mut Hasher, list: impl ExactSizeIterator<Item = &'x str>) {
-    h.update(&(list.len() as u64).to_le_bytes());
+    h.update(&list.len().widen_to::<u64>().to_le_bytes());
     for name in list {
         h.std(name);
     }
@@ -831,12 +832,12 @@ fn textual_cell_digest(view: ScopeView<'_>) -> ContentId {
     h.update(&[14]);
     // The inherent reads, named, as in [`module_digest`].
     let defs = ScopeView::textual(&view);
-    h.update(&(defs.len() as u64).to_le_bytes());
+    h.update(&defs.len().widen_to::<u64>().to_le_bytes());
     for def in defs {
         h.std(&def);
     }
     let marks = view.marks();
-    h.update(&(marks.len() as u64).to_le_bytes());
+    h.update(&marks.len().widen_to::<u64>().to_le_bytes());
     for mark in marks {
         h.std(&mark);
     }
@@ -883,7 +884,7 @@ where
     items.use_solved_texts(names, bump);
     let read = |of: TextOf<'_>| -> Option<&'i str> {
         match of {
-            TextOf::File { index, .. } => names.files.get(index as usize).map(|file| file.text),
+            TextOf::File { index, .. } => names.files.get(idx(index)).map(|file| file.text),
             TextOf::Expansion { call } => names.expansions.get(&call).and_then(|expansion| expansion.made).map(|made| made.text),
         }
     };
@@ -1401,7 +1402,7 @@ fn beginning_by_record(items: &ItemsRecord<'_>, first: [u8; 16]) -> Result<Optio
             end += 1;
         }
         any |= end > lo;
-        h.update(&((end - lo) as u64).to_le_bytes());
+        h.update(&(end - lo).widen_to::<u64>().to_le_bytes());
         for i in lo..end {
             h.id(&key_at(i)?.0);
         }

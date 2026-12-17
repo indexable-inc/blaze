@@ -42,7 +42,7 @@ use blaze_hash::HashMap;
 use blaze_hash::cap::{Map, Set};
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
 use blaze_own::cap::Vec;
-use blaze_own::{Alloc, Arena, Bump, replace_linear};
+use blaze_own::{Alloc, Arena, Bump, FrameVecIdx, replace_linear};
 pub use blaze_own::found::{Found, Unread};
 use blaze_surface::{
     Binding, BindingState, BuildError, BuiltinFn, CallShape, CrateRootBuilder, CrateRootView,
@@ -1879,7 +1879,7 @@ pub fn record_files_from_text<'a, 's>(
         *slot = load(i)?;
     }
     let file = load(last)?;
-    let snapshot = Some((files.as_ptr() as usize, count));
+    let snapshot = Some((files.as_ptr().addr(), count));
     file.record_paths = Some(alloc.alloc_val(RecordPaths { snapshot, index }));
     *files.last_mut().ok_or("missing final record file")? = file;
     Ok(files)
@@ -1891,7 +1891,7 @@ fn record_paths<'a>(files: &'a [&'a SourceFile<'a>], bump: Bump<'a>) -> Result<&
     // An arbitrary slice may reorder or subset the same files. Only reuse
     // the index for the precise, immutable snapshot that owns it.
     if let Some(paths) = files.last().and_then(|file| file.record_paths).filter(|paths| match paths.snapshot {
-        Some(identity) => identity == (files.as_ptr() as usize, files.len()),
+        Some(identity) => identity == (files.as_ptr().addr(), files.len()),
         None => files.len() == 1,
     }) {
         return Ok(&paths.index);
@@ -1972,13 +1972,14 @@ pub fn aligned<'a>(bytes: &[u8], alloc: Bump<'a>) -> &'a [u8] {
     // A slice spans at most isize::MAX bytes. ALIGN is 16, so adding
     // the maximum byte padding cannot overflow usize.
     let capacity = bytes.len() + (ALIGN - 1);
-    let mut buf = blaze_own::Vec::<u8, _>::with_capacity_in(capacity, alloc);
-    let pad = buf.as_ptr().align_offset(ALIGN);
+    let arena = Arena::of(alloc);
+    let mut buf = FrameVecIdx::<u8, usize>::with_capacity_in(&arena, capacity);
+    let pad = buf.as_mut_ptr().align_offset(ALIGN);
     // A byte pointer needs at most ALIGN - 1 bytes of padding, so neither
     // operation can grow the buffer and invalidate the measured offset.
-    buf.resize(pad, 0);
-    buf.extend_from_slice(bytes);
-    let (_, aligned) = buf.into_bump_slice().split_at(pad);
+    buf.resize(&arena, pad, 0);
+    buf.extend_from_slice(&arena, bytes);
+    let (_, aligned) = buf.into_slice().split_at(pad);
     aligned
 }
 

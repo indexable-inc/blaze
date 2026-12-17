@@ -39,7 +39,8 @@ use blaze_zir::body_paths::{InputMark, UseBinding, WrittenPath, call_path, input
 use blaze_zir::nested::{MacroEffect, Nested, NestedCall, NestedKind, scan};
 use blaze_id::ItemKey;
 use blaze_ids::{ContentId, Hasher};
-use blaze_own::Alloc;
+use blaze_own::blaze_int::idx;
+use blaze_own::{Alloc, Int};
 use blaze_surface::{Namespace, PathKind, Range};
 
 use crate::guarded::GuardedVec;
@@ -227,7 +228,7 @@ pub fn surface_key_placed(root: ItemKey, text: &str, bodies: &[PlacedBodyAt]) ->
 }
 
 fn key_for(root: ItemKey, text: &str, bodies: impl ExactSizeIterator<Item = (BodyAt, Option<BodyPlacement>)>, mut h: Hasher) -> ContentId {
-    h.update(&root.0.0).update(&(bodies.len() as u64).to_le_bytes());
+    h.update(&root.0.0).update(&bodies.len().widen_to::<u64>().to_le_bytes());
     for (b, placement) in bodies {
         h.update(&b.module.0.0);
         match placement {
@@ -236,8 +237,8 @@ fn key_for(root: ItemKey, text: &str, bodies: impl ExactSizeIterator<Item = (Bod
             Some(BodyPlacement::Owner(owner)) => { h.update(&[1]).update(&owner.0.0); }
             Some(BodyPlacement::Cut(cut)) => { h.update(&[2]).update(&cut.to_le_bytes()); }
         }
-        if let Some(own) = text.get(b.range.start as usize..b.range.end as usize) {
-            h.update(&[1]).update(&(own.len() as u64).to_le_bytes()).update(own.as_bytes());
+        if let Some(own) = b.range.get(text) {
+            h.update(&[1]).part(own.as_bytes());
         } else {
             // An unreadable range is part of the resulting diagnostic.
             h.update(&[0]).update(&b.range.start.to_le_bytes()).update(&b.range.end.to_le_bytes());
@@ -287,7 +288,7 @@ fn walk_surface<'a, 'o, N: BodyNames<'a>, B: Copy + Into<PlacedBodyAt>>(names: &
         for (i, &input) in bodies.iter().enumerate() {
             let PlacedBodyAt { body: b, placement } = input.into();
             let body = u32::try_from(i).unwrap_or(u32::MAX);
-            let Some(own) = text.get(b.range.start as usize..b.range.end as usize) else {
+            let Some(own) = b.range.get(text) else {
                 rows.push(SurfaceRow { body, why: SurfaceWhy::NotRead { call: b.range } });
                 continue;
             };
@@ -506,7 +507,7 @@ enum LocalName<'t> {
 }
 
 fn item_text<'t>(text: &'t str, range: Range) -> Option<&'t str> {
-    text.get(range.start as usize..range.end as usize)
+    range.get(text)
 }
 
 /// Index each frame once. Re-lexing all local items for every call makes a
@@ -589,7 +590,7 @@ impl<'t, 's> Locals<'t, 's> {
         // Block numbers increase inward. Textual definitions enter at their
         // end, path bindings at the opening brace (even for a later use).
         let mut add = |name: LocalName<'t>, b: u32, from: Option<u32>| {
-            let block = &nested.blocks[b as usize];
+            let block = &nested.blocks[idx(b)];
             out.active.push((name, from.unwrap_or(block.open), Some(b)));
             out.active.push((name, block.close, None));
         };
@@ -810,7 +811,7 @@ impl<'a, 'p, 'r, 'o, N: BodyNames<'a>> Pass<'p, 'r, 'o, N> {
             let Some(&f) = frames.get(p.frame) else { break };
             let mut block = p.block;
             while let Some(start) = block {
-                let pos = f.nested.blocks[start as usize].open;
+                let pos = f.nested.blocks[idx(start)].open;
                 let named = f.locals.nearest(name, pos);
                 let glob = f.locals.nearest(LocalName::Glob, pos);
                 let Some(b) = named.max(glob).max(f.locals.nearest(LocalName::Unread, pos)) else { break };
@@ -822,7 +823,7 @@ impl<'a, 'p, 'r, 'o, N: BodyNames<'a>> Pass<'p, 'r, 'o, N> {
                         if misses > MAX_USE_DEPTH {
                             return MacroEffect::ANY;
                         }
-                        block = f.nested.blocks[b as usize].parent;
+                        block = f.nested.blocks[idx(b)].parent;
                     }
                     Binding::Some(effect) => {
                         found = Some(effect);

@@ -20,7 +20,7 @@ use core::cell::RefCell;
 
 use blaze_hash::HashMap;
 use blaze_id::{ContentId, ItemKey};
-use blaze_own::Alloc;
+use blaze_own::{Alloc, blaze_int::idx};
 use blaze_surface::ScopeBuilder;
 
 use super::edit::MemberRefusal;
@@ -321,10 +321,10 @@ impl<N: crate::Name> Cells<'_, N> {
         let mut queries: GuardedVec<'_, (FragId, u32, usize)> = GuardedVec::with_capacity_in(at.len(), self.alloc);
         for (i, &(owner, pos)) in at.iter().enumerate() {
             let f = match self.by_key.get(&owner) {
-                Some(&m) => self.modules[m as usize].text,
+                Some(&m) => self.modules[idx(m)].text,
                 None => {
                     let Some(&j) = self.call_ids.get(&owner) else { continue };
-                    let Some(expansion) = self.items[j as usize].expansion else { continue };
+                    let Some(expansion) = self.items[idx(j)].expansion else { continue };
                     expansion
                 }
             };
@@ -342,8 +342,8 @@ impl<N: crate::Name> Cells<'_, N> {
         // record invalidates the rest of every active module, but earlier cuts stand.
         let mut totals: HashMap<ModId, Option<u32>, Alloc<'_>> = HashMap::new_in(self.alloc);
         for &(target, _, _) in queries.iter() {
-            let module = self.frags[target as usize].module;
-            let root = self.modules[module as usize].text;
+            let module = self.frags[idx(target)].module;
+            let root = self.modules[idx(module)].text;
             if root == FragId::MAX || totals.contains_key(&module) {
                 continue;
             }
@@ -351,10 +351,10 @@ impl<N: crate::Name> Cells<'_, N> {
             stack.clear();
             stack.push(enter(root, 0));
             while let Some(frame) = stack.last_mut() {
-                let frag = &self.frags[frame.frag as usize];
+                let frag = &self.frags[idx(frame.frag)];
                 // MAX encodes a missing cut in both held-body and body-scope records.
                 let add = |a: u32, b: u32| a.checked_add(b).filter(|&n| n != u32::MAX)
-                    .ok_or_else(|| self.modules[module as usize].key);
+                    .ok_or_else(|| self.modules[idx(module)].key);
                 let next = frag.slots.get(frame.slot).copied();
                 while let Some(&(f, pos, i)) = queries.get(frame.query) {
                     if f != frame.frag || next.map_or(false, |(p, _)| p <= pos) {
@@ -385,7 +385,7 @@ impl<N: crate::Name> Cells<'_, N> {
                     }
                     Slot::Mod(_, false) => {}
                     Slot::Mod(child, true) => {
-                        let c = &self.modules[child as usize];
+                        let c = &self.modules[idx(child)];
                         if c.foreign || c.unread {
                             continue;
                         }
@@ -402,7 +402,7 @@ impl<N: crate::Name> Cells<'_, N> {
                         }
                     }
                     Slot::Call(j) => {
-                        if let Some(e) = self.items.get(j as usize).and_then(|it| it.expansion) {
+                        if let Some(e) = self.items.get(idx(j)).and_then(|it| it.expansion) {
                             let count = frame.count;
                             stack.push(enter(e, count));
                         }

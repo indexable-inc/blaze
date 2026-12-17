@@ -9,6 +9,7 @@
 //! names.rs by the wiring.
 
 use blaze_id::ItemKey;
+use blaze_own::blaze_int::idx;
 use blaze_surface::{
     Binding, CrateRootBuilder, CrateRootHead, CrateRootView, DefKind, Globs, MacroShapes, Namespace, RefusedWhy, ScopeBuilder,
     ScopeError, ScopeView, Visibility,
@@ -103,7 +104,7 @@ impl<'w, N: Name> ScopeRead<'w, N> for &'w ScopeBuilder<N> {
     fn textual(self, child: Option<ItemKey>, name: N) -> Option<(ItemKey, MacroShapes)> {
         let end = match child {
             None => self.textual.len(),
-            Some(c) => self.mark(c).map_or(0, |len| len as usize),
+            Some(c) => self.mark(c).map_or(0, idx),
         };
         self.textual[..end.min(self.textual.len())].iter().rev().find(|d| d.name == name).map(|d| (d.def, d.shapes))
     }
@@ -113,7 +114,7 @@ impl<'w, N: Name> ScopeRead<'w, N> for &'w ScopeBuilder<N> {
     }
 
     fn textual_prefix(self, len: u32, name: N) -> Option<Option<(ItemKey, MacroShapes)>> {
-        let prefix = self.textual.get(..len as usize)?;
+        let prefix = self.textual.get(..idx(len))?;
         Some(prefix.iter().rev().find(|d| d.name == name).map(|d| (d.def, d.shapes)))
     }
 
@@ -152,10 +153,10 @@ impl<'w, N: Name> ScopeRead<'w, N> for ScopeView<'w> {
 
     fn textual_prefix(self, len: u32, name: N) -> Option<Option<(ItemKey, MacroShapes)>> {
         let defs = ScopeView::textual(&self);
-        if len as usize > defs.len() {
+        if idx(len) > defs.len() {
             return None;
         }
-        Some(defs.take(len as usize).filter(|d| d.name == name.as_ref()).last().map(|d| (d.def, d.shapes)))
+        Some(defs.take(idx(len)).filter(|d| d.name == name.as_ref()).last().map(|d| (d.def, d.shapes)))
     }
 
     fn each_trait(self, each: &mut dyn FnMut(TraitEntry<'w>)) {

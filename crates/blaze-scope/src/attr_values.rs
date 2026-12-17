@@ -39,6 +39,7 @@ use blaze_expand::{
 };
 use blaze_hash::HashSet;
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
+use blaze_own::blaze_int::idx;
 use blaze_own::cap::String;
 use blaze_own::{Alloc, Bump};
 use crate::guarded::{GuardedString, GuardedVec, guard};
@@ -281,7 +282,7 @@ pub(crate) fn value_rows<'a, C: ExpandCx>(
 /// One site's row.
 fn value_of<'a, C: ExpandCx>(own: &CrateNames<'a>, built: &Built<'_, 'a>, cuts: &[((ItemKey, u32), u32)], cx: &C, site: ValueSite<'a>, alloc: Bump<'a>) -> ValueRow<'a> {
     let cut = cuts.binary_search_by_key(&site.place, |c| c.0).ok().map(|i| cuts[i].1);
-    let Some(cut) = cut.filter(|&len| own.done.get(&site.module).map_or(false, |m| len as usize <= m.scope.0.textual.len())) else {
+    let Some(cut) = cut.filter(|&len| own.done.get(&site.module).map_or(false, |m| idx(len) <= m.scope.0.textual.len())) else {
         let why = ValueRefused { item: site.item, attr: site.attr, why: ValueWhy::NoCut, form: site.value };
         return ValueRow { item: site.item, attr: site.attr, value: Err(why), reads: &[] };
     };

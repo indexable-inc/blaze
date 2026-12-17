@@ -31,6 +31,7 @@
 
 use core::fmt;
 
+use blaze_own::blaze_int::idx;
 use blaze_own::cap::Vec;
 use blaze_own::{ABTreeSet, Alloc};
 use blaze_surface::Edition;
@@ -48,7 +49,7 @@ pub struct CrateId(pub u32);
 
 impl CrateId {
     pub fn index(self) -> usize {
-        self.0 as usize
+        idx(self.0)
     }
 }
 
@@ -289,7 +290,7 @@ impl<'a, N: Name> CrateGraph<'a, N> {
             }
             stack.0.push(s.0);
             while let Some(c) = stack.0.pop() {
-                let Some((bits, source)) = built_from.get_mut(c as usize).zip(crates.get(c as usize)) else {
+                let Some((bits, source)) = built_from.get_mut(idx(c)).zip(crates.get(idx(c))) else {
                     return Err(GraphError::NoSuchSysrootCrate { index: c });
                 };
                 if *bits & (1 << bit) != 0 {
@@ -323,7 +324,7 @@ impl<'a, N: Name> CrateGraph<'a, N> {
         let mut wave: GuardedVec<'a, u32> = GuardedVec::with_capacity_in(n, alloc);
         wave.resize(n, 0);
         for &(_, dependent) in edges.0.iter() {
-            left.0[dependent as usize] += 1;
+            left.0[idx(dependent)] += 1;
         }
         let mut order: GuardedVec<'a, CrateId> = GuardedVec::with_capacity_in(n, alloc);
         let mut current = guard(Vec::new(), alloc);
@@ -336,12 +337,12 @@ impl<'a, N: Name> CrateGraph<'a, N> {
         while !current.0.is_empty() {
             let mut next = guard(Vec::new(), alloc);
             for &c in current.0.iter() {
-                wave[c as usize] = depth;
+                wave[idx(c)] = depth;
                 order.push(CrateId(c));
                 let start = edges.0.partition_point(|e| e.0 < c);
                 for &(_, dependent) in edges.0.iter().skip(start).take_while(|e| e.0 == c) {
-                    left.0[dependent as usize] -= 1;
-                    if left.0[dependent as usize] == 0 {
+                    left.0[idx(dependent)] -= 1;
+                    if left.0[idx(dependent)] == 0 {
                         next.0.push(dependent);
                     }
                 }
@@ -473,7 +474,7 @@ impl<'a, N: Name> CrateGraph<'a, N> {
 /// driver that resolves one crate at a time (blaze-cli names/scope.rs) gives each crate the
 /// sysroot crates by this one rule.
 pub fn sysroot_before(built_from: u8, bit: usize) -> bool {
-    bit < built_from.trailing_zeros() as usize
+    bit < idx(built_from.trailing_zeros())
 }
 
 /// The module of Rust's standard prelude of `edition`, under `prelude`.

@@ -40,7 +40,8 @@
 
 use blaze_id::{ContentId, ItemKey};
 use blaze_ids::{Domain, Hasher};
-use blaze_own::Alloc;
+use blaze_own::blaze_int::idx;
+use blaze_own::{Alloc, Arena, FrameVecIdx};
 use blaze_own::cap::Vec;
 use crate::guarded::{GuardedVec, guard};
 
@@ -182,10 +183,10 @@ fn decode_col_delta<'s>(src: &[u8], want_col_len: usize, scratch: ScratchBump<'s
     if expected != want_col_len || src.len() < marks_end || row_count > (src.len() - marks_end) / 5 {
         return Err(short());
     }
-    let mut rebuilt = blaze_own::Vec::try_with_capacity_in(want_col_len, scratch.0)
-        .map_err(|err| ExpansionRecordsError::Zstd(blaze_zstd::ZstdError::Alloc(err)))?;
-    rebuilt.resize(want_col_len, 0u8);
-    let dst = rebuilt.as_mut_slice();
+    let arena = Arena::of(scratch.0);
+    let dst = FrameVecIdx::<u8, usize>::try_from_elem_in(&arena, 0, want_col_len)
+        .map_err(|err| ExpansionRecordsError::Zstd(blaze_zstd::ZstdError::Alloc(err)))?
+        .into_slice();
     if let (Some(head_src), Some(head_dst)) = (src.get(..marks_end), dst.get_mut(..marks_end)) {
         head_dst.copy_from_slice(head_src);
     } else {
@@ -248,7 +249,7 @@ fn decode_col_delta<'s>(src: &[u8], want_col_len: usize, scratch: ScratchBump<'s
     if at != src.len() {
         return Err(short());
     }
-    Ok(rebuilt.into_bump_slice())
+    Ok(dst)
 }
 
 /// The directory's form: 5 deduplicates `record_keys` into a table right after the header and
@@ -639,7 +640,7 @@ impl<'n, 'a> Prepared<'n, 'a> {
                 if prior == key {
                     let representative = |slot: usize| {
                         self.call_to_unique.iter().zip(self.calls.iter())
-                            .find(|&(&index, _)| index as usize == slot)
+                            .find(|&(&index, _)| idx(index) == slot)
                             .map(|(_, call)| call.call)
                             .ok_or(ExpansionRecordsError::Short { what: "expansion representatives", len: slot, want: n_rec })
                     };
@@ -671,7 +672,7 @@ impl<'n, 'a> Prepared<'n, 'a> {
         let mut at = 0u32;
         for (c, &u) in self.calls.iter().zip(self.call_to_unique.iter()) {
             directory.extend_from_slice(&c.call.0.0);
-            let r = *rank.get(u as usize).ok_or(ExpansionRecordsError::RecordIndex {
+            let r = *rank.get(idx(u)).ok_or(ExpansionRecordsError::RecordIndex {
                 call: c.call, index: u, records: rec_count,
             })?;
             directory.extend_from_slice(&r.to_le_bytes());
@@ -915,7 +916,7 @@ impl<'s> Entry<'s> {
     }
 
     fn check(&self, record: &ExpansionRecord<'_>) -> Result<(), ExpansionRecordsError> {
-        if record.text.len() != self.text_len as usize || record.column.len() != self.column_len as usize {
+        if record.text.len() != idx(self.text_len) || record.column.len() != idx(self.column_len) {
             return Err(ExpansionRecordsError::NotItsRecord { call: self.call, key: self.record });
         }
         Ok(())
@@ -944,9 +945,9 @@ impl<'s> Directory<'s> {
         if found != DIRECTORY_FORM {
             return Err(ExpansionRecordsError::OldForm { what: "an expansions directory", found });
         }
-        let count = u32_at(bytes, 0) as usize;
+        let count = idx(u32_at(bytes, 0));
         let records = u32_at(bytes, 8);
-        let record_count = records as usize;
+        let record_count = idx(records);
         if record_count > count {
             return Err(ExpansionRecordsError::Short { what: "calls for distinct expansion records", len: count, want: record_count });
         }
@@ -986,18 +987,18 @@ impl<'s> Directory<'s> {
                     if (len == 0) != (column_len == 0) {
                         return Err(ExpansionRecordsError::Origins { call: call(), error: OriginsError::Head { what: "column length inconsistent with call part", word: column_len } });
                     }
-                    end = start.checked_add(len).filter(|&next| start == end && next as usize <= blob.len())
+                    end = start.checked_add(len).filter(|&next| start == end && idx(next) <= blob.len())
                         .ok_or_else(|| ExpansionRecordsError::Range { call: call(), start, len })?;
                 }
-                let bit = (index as usize).wrapping_sub(first);
+                let bit = idx(index).wrapping_sub(first);
                 if bit < slots {
                     seen[bit / 64] |= 1u64 << (bit % 64);
                 }
             }
-            if end as usize != blob.len() {
-                return Err(ExpansionRecordsError::Short { what: "a crate's call parts", len: blob.len(), want: end as usize });
+            if idx(end) != blob.len() {
+                return Err(ExpansionRecordsError::Short { what: "a crate's call parts", len: blob.len(), want: idx(end) });
             }
-            let used: usize = seen[..blaze_ids::bits::words_for(slots)].iter().map(|word| word.count_ones() as usize).sum();
+            let used: usize = seen[..blaze_ids::bits::words_for(slots)].iter().map(|word| idx(word.count_ones())).sum();
             if used != slots {
                 return Err(ExpansionRecordsError::Short { what: "referenced expansion record keys in window", len: used, want: slots });
             }
@@ -1036,12 +1037,12 @@ impl<'s> Directory<'s> {
         let r = i * DIRECTORY_ROW;
         let call = key_at(self.rows, r);
         let rec_idx = u32_at(self.rows, r + 32);
-        let rk = rec_idx as usize * 32; // open checked every record index and blob range
+        let rk = idx(rec_idx) * 32; // open checked every record index and blob range
         let mut record = [0u8; 32];
         record.copy_from_slice(&self.record_keys[rk..rk + 32]);
         let (text_len, column_len) = (u32_at(self.rows, r + 36), u32_at(self.rows, r + 40));
         let (start, len) = (u32_at(self.rows, r + 44), u32_at(self.rows, r + 48));
-        let call_part = &self.blob[start as usize..(start + len) as usize];
+        let call_part = &self.blob[idx(start)..idx(start + len)];
         Ok(Entry { call, record: ContentId(record), text_len, column_len, call_part })
     }
 

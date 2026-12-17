@@ -4,6 +4,7 @@
 //! a reference and two numbers.
 
 use blaze_id::ItemKey;
+use blaze_own::blaze_int::idx;
 use blaze_surface::{ItemIndex, ItemKind};
 
 use super::{
@@ -87,7 +88,7 @@ impl<'a> ItemsRecord<'a> {
 
     fn members_at(&self, i: usize) -> Result<Members<'_, 'a>, ItemsRecordError> {
         let r = self.row(T_OWNERS, i);
-        let (first, count) = (le32(self.bytes, r + 32) as usize, le32(self.bytes, r + 36) as usize);
+        let (first, count) = (idx(le32(self.bytes, r + 32)), idx(le32(self.bytes, r + 36)));
         if first.checked_add(count).map_or(true, |end| end > self.counts[T_MEMBERS]) {
             return Err(ItemsRecordError::Short { what: "an owner's member rows", at: first });
         }

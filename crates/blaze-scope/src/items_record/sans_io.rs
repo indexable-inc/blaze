@@ -10,7 +10,7 @@ use super::{CrateNames, Guarded, guard, has_leading_inner_sans_io, module_parent
 use crate::task::skip_attr_token_or_comment;
 
 const OUTSIDE: u8 = 64;
-pub(super) const DEPTH_LIMIT: usize = OUTSIDE as usize;
+pub(super) const DEPTH_LIMIT: usize = blaze_own::blaze_int::Cast::<u8, usize>::widen(OUTSIDE);
 
 pub(super) fn first_marker_end(text: &str) -> Option<usize> {
     let end = text.find("sans_io").map(|start| start + "sans_io".len());

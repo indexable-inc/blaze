@@ -41,6 +41,7 @@
 //! a function of the impl table and the names: any worker writes equal bytes.
 
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
+use blaze_own::blaze_int::idx;
 use blaze_own::Alloc;
 use blaze_own::cap::{Soa, Vec};
 use crate::guarded::{GuardedVec, guard};
@@ -65,7 +66,7 @@ pub(crate) const F_UNFILED_AT: usize = 34;
 pub(crate) const UNFILED_ROW: usize = 8;
 const KEY_LEN: u8 = 68;
 /// A whole bucket key: kind 1, trait key 32, head code 1, arity 2, head key 32.
-pub const KEY: usize = KEY_LEN as usize;
+pub const KEY: usize = blaze_own::blaze_int::Cast::<u8, usize>::widen(KEY_LEN);
 /// A key's prefix naming every head of one trait: kind and trait key.
 const TRAIT_PREFIX: u8 = 33;
 
@@ -219,6 +220,22 @@ pub const NOT_FILED: [&str; 11] = [
 ];
 
 impl NotFiled {
+    pub(crate) const fn byte(self) -> u8 {
+        match self {
+            Self::HeaderUnread => 0,
+            Self::TraitNotPath => 1,
+            Self::TraitNotRead => 2,
+            Self::TraitNotFound => 3,
+            Self::TraitNotTrait => 4,
+            Self::SelfOther => 5,
+            Self::SelfNotPath => 6,
+            Self::SelfNotRead => 7,
+            Self::SelfAlias => 8,
+            Self::SelfKindNotHeld => 9,
+            Self::RefusedCall => 10,
+        }
+    }
+
     fn from_byte(byte: u8) -> Option<NotFiled> {
         Some(match byte {
             0 => NotFiled::HeaderUnread,
@@ -257,7 +274,7 @@ pub trait HeadNames {
 fn kind_in(c: &CrateNames<'_>, key: ItemKey) -> Option<ItemKind> {
     let (it, at) = c.tables.texts.get(&key)?;
     let (_, outline) = c.outline_at(*at)?;
-    Some(outline.items().get(it.item.0 as usize)?.detail.kind())
+    Some(outline.items().get(it.item.at())?.detail.kind())
 }
 
 /// The names of every crate of the graph: every path is walked to its end.
@@ -586,7 +603,7 @@ pub(super) fn append(out: &mut RecordBytes<'_>, filings: &[Filing]) -> Result<()
     let at = u32_of(out.len(), "the unfiled list")?;
     for (row, why) in not.iter() {
         put32(out, *row);
-        out.extend_from_slice(&[*why as u8, 0, 0, 0]);
+        out.extend_from_slice(&[why.byte(), 0, 0, 0]);
     }
     patch_dir(out, 8 + 4 * F_UNFILED_COUNT, [u32_of(not.len(), "the unfiled list's rows")?, at])?;
     Ok(())
@@ -612,7 +629,7 @@ pub struct BucketImpl {
 impl<'a> ItemsRecord<'a> {
     /// A fixed-width table of this section: its offset and row count, checked to lie in the record.
     fn bucket_table(&self, what: &'static str, at: usize, count: usize, width: usize) -> Result<(usize, usize), ItemsRecordError> {
-        let (base, count) = (self.field(at) as usize, self.field(count) as usize);
+        let (base, count) = (idx(self.field(at)), idx(self.field(count)));
         if count.checked_mul(width).and_then(|len| base.checked_add(len)).map_or(true, |end| end > self.bytes.len()) {
             return Err(ItemsRecordError::Short { what, at: base });
         }
@@ -684,7 +701,7 @@ impl<'a> ItemsRecord<'a> {
 
     /// How many impls the writer filed under no bucket.
     pub fn unfiled(&self) -> usize {
-        self.field(F_UNFILED_COUNT) as usize
+        idx(self.field(F_UNFILED_COUNT))
     }
 
     /// Row `i` of the unfiled list: the impl and why the writer did not file it.
@@ -695,7 +712,7 @@ impl<'a> ItemsRecord<'a> {
         }
         let r = base + i * UNFILED_ROW;
         let why = NotFiled::from_byte(self.bytes[r + 4]).ok_or(ItemsRecordError::Byte { what: "why an impl is unfiled", byte: self.bytes[r + 4] })?;
-        Ok(Some((self.filed_impl("an unfiled row's impl row", le32(self.bytes, r) as usize)?, why)))
+        Ok(Some((self.filed_impl("an unfiled row's impl row", idx(le32(self.bytes, r)))?, why)))
     }
 
     /// The digest of the unfiled list (each impl's key and why): part of every question the
@@ -705,7 +722,7 @@ impl<'a> ItemsRecord<'a> {
         let mut i = 0;
         while let Some((it, why)) = self.unfiled_at(i)? {
             bytes.extend_from_slice(&it.key.0.0);
-            bytes.push(why as u8);
+            bytes.push(why.byte());
             i += 1;
         }
         Ok(ContentId::of(UNFILED_DOMAIN, &bytes))

@@ -38,7 +38,7 @@ use blaze_format::FormatError;
 use blaze_hash::HashMap;
 use blaze_id::{CrateItemKey, ItemKey};
 use crate::guarded::GuardedVec;
-use blaze_own::{Alloc, Arena, Bump};
+use blaze_own::{Alloc, Arena, Bump, Int, blaze_int::idx};
 use blaze_surface::{Edition, ScopeBuilder, ScopeView};
 
 use super::edit::{MemberRefusal, MemberRefusalOf, Members, OneGroup, OneGroupRefusal, Solved};
@@ -198,7 +198,7 @@ struct Sink<'a> {
 impl WantSink for Sink<'_> {
     fn want(&self, krate: u32, module: Option<ItemKey>, walk: bool) {
         let mut w = self.wants.borrow_mut();
-        let e = w.entry(krate).or_insert_with(|| Want { krate: krate as usize, modules: GuardedVec::new_in(self.alloc), walk: false });
+        let e = w.entry(krate).or_insert_with(|| Want { krate: idx(krate), modules: GuardedVec::new_in(self.alloc), walk: false });
         e.walk |= walk;
         if let Some(m) = module {
             e.modules.push(m);
@@ -322,7 +322,11 @@ impl core::fmt::Display for OnDemandCounts<'_> {
                 f.write_str("; ")?;
             }
             first = false;
-            let mb = *bytes as f64 / 1e6;
+            // Convert each half exactly so only the sum rounds before scaling.
+            let [b0, b1, b2, b3, b4, b5, b6, b7] = bytes.widen_to::<u64>().to_le_bytes();
+            let lo = u32::from_le_bytes([b0, b1, b2, b3]);
+            let hi = u32::from_le_bytes([b4, b5, b6, b7]);
+            let mb = (f64::from(hi) * 4_294_967_296.0 + f64::from(lo)) / 1e6;
             write!(f, "{}: {solves} one-group ({voided} voided), {walks} walk(s), {reads} tree reads of {mb:.1} MB", self.names[k])?;
         }
         Ok(())

@@ -38,8 +38,9 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use blaze_format::FormatError;
 use blaze_hash::cap::Map;
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
+use blaze_own::blaze_int::idx as wide;
 use blaze_own::cap::Vec;
-use blaze_own::{Alloc, Arena, Bump};
+use blaze_own::{Alloc, Arena, Bump, Erased};
 use blaze_surface::{BuildError, CrateRootView, RecordBytes, ScopeView};
 #[cfg(test)]
 use blaze_surface::ScopeBuilder;
@@ -516,7 +517,7 @@ fn encode_in<'b>(arena: Arena<'b>, names: &CrateNames<'_>) -> Result<RecordBytes
     let mut head = [0u8; HEADER];
     head[0..4].copy_from_slice(&MAGIC);
     let fields = [
-        (VERSION as usize, "version"),
+        (wide(VERSION), "version"),
         (modules.len(), "names modules"),
         (chain_keys, "names chains"),
         (owners.len(), "names enums"),
@@ -629,7 +630,7 @@ impl Head {
         if bytes.len() < HEADER || bytes[..4] != MAGIC || le32(bytes, 4) != VERSION {
             return Err(NamesRecordError::NotThisRecord);
         }
-        let f = |i: usize| le32(bytes, 8 + 4 * i) as usize;
+        let f = |i: usize| wide(le32(bytes, 8 + 4 * i));
         let head = Head {
             key: CrateItemKey(key_at(bytes, HEADER - 64).0),
             root_module: key_at(bytes, HEADER - 32),
@@ -666,11 +667,11 @@ impl Head {
         if head.failed_len < ALIGN
             || head.failed_at + head.failed_len != bytes.len()
             || head.failed_at % ALIGN != 0
-            || (le32(bytes, head.failed_at) as usize).checked_mul(FAILED_ROW).map_or(true, |rows| head.failed_len - ALIGN < rows)
+            || wide(le32(bytes, head.failed_at)).checked_mul(FAILED_ROW).map_or(true, |rows| head.failed_len - ALIGN < rows)
         {
             return Err(NamesRecordError::Short { what: "failed call rows", at: head.failed_at });
         }
-        let failed = le32(bytes, head.failed_at) as usize;
+        let failed = wide(le32(bytes, head.failed_at));
         for (what, at, count, width) in [
             ("module rows", HEADER, head.modules, ROW),
             ("enum rows", head.enums_at, head.enums, ENUM_ROW),
@@ -690,7 +691,7 @@ impl Head {
         if bytes[v + 40] > 1 {
             return Err(NamesRecordError::VariantFlag { owner, at: v + 40 });
         }
-        let (at, len) = (le32(bytes, v + 32) as usize, le32(bytes, v + 36) as usize);
+        let (at, len) = (wide(le32(bytes, v + 32)), wide(le32(bytes, v + 36)));
         if at.checked_add(len).map_or(true, |end| end > self.root_at - self.strings_at) {
             return Err(NamesRecordError::Short { what: "a variant name", at: v });
         }
@@ -731,7 +732,7 @@ pub(crate) fn verify_module<T>(
     let _guard = {
         use crate::sync_shim::Lock;
         static GATES: [Lock<()>; 128] = [const { Lock::new("scope module validation", ()) }; 128];
-        let slot = (word as *const AtomicU64 as usize / core::mem::size_of::<AtomicU64>()) ^ index;
+        let slot = (core::ptr::from_ref(word).addr() / core::mem::size_of::<AtomicU64>()) ^ index;
         GATES[slot % GATES.len()].lock()
     };
     #[cfg(feature = "parallel")]
@@ -748,27 +749,54 @@ pub(crate) fn verify_module<T>(
 /// and whether the stricter exports-only checks apply.
 #[derive(Debug)]
 pub struct VerifiedModules<'m, A: Allocator> {
-    words: blaze_own::Vec<AtomicU64, A>,
+    words: VerificationWords<A>,
     bytes_addr: usize,
     bytes_len: usize,
     key: CrateItemKey,
     _borrow: PhantomData<&'m [u8]>,
 }
 
+// Teardown depends on A alone. Keep the record borrow out of the destructor.
+struct VerificationWords<A: Allocator> {
+    bits: Vec<AtomicU64>,
+    alloc: A,
+}
+
+impl<A: Allocator> core::fmt::Debug for VerificationWords<A> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Debug::fmt(self.bits.as_slice(), f)
+    }
+}
+
+impl<A: Allocator> Drop for VerificationWords<A> {
+    fn drop(&mut self) {
+        // Borrow the original allocator only for this operation. The cache can
+        // move between construction and drop, so never retain a handle into it.
+        let owner = Erased::new(&self.alloc);
+        with alloc = owner.handle() { self.bits.clear_and_free(); }
+    }
+}
+
 impl<'m, A: Allocator> VerifiedModules<'m, A> {
     pub(crate) fn new(bytes: &'m [u8], key: CrateItemKey, modules: usize, alloc: A) -> Self {
         let count = blaze_ids::bits::words_for(modules);
-        let mut words = blaze_own::Vec::with_capacity_in(count, alloc);
-        words.resize_with(count, || AtomicU64::new(0));
-        Self { words, bytes_addr: bytes.as_ptr() as usize, bytes_len: bytes.len(), key, _borrow: PhantomData }
+        let mut words = VerificationWords { bits: Vec::new(), alloc };
+        {
+            let owner = Erased::new(&words.alloc);
+            with alloc = owner.handle() {
+                words.bits.reserve_exact(count);
+                words.bits.extend_from_iter((0..count).map(|_| AtomicU64::new(0)));
+            }
+        }
+        Self { words, bytes_addr: bytes.as_ptr().addr(), bytes_len: bytes.len(), key, _borrow: PhantomData }
     }
 
     /// # Safety
     /// Keep these writable words private to the matching record. Only publish a
     /// bit after validating that row's exact scope, module and exports policy.
     pub(crate) unsafe fn for_record(&self, bytes: &[u8], key: CrateItemKey) -> Option<&[AtomicU64]> {
-        (self.bytes_addr == bytes.as_ptr() as usize && self.bytes_len == bytes.len() && self.key == key)
-            .then_some(self.words.as_slice())
+        (self.bytes_addr == bytes.as_ptr().addr() && self.bytes_len == bytes.len() && self.key == key)
+            .then_some(self.words.bits.as_slice())
     }
 }
 
@@ -850,7 +878,7 @@ impl<'m> Verified<'m> {
             let module = key_at(bytes, row);
             let at = le32(bytes, row + 32);
             if at != NONE {
-                let (start, len) = (at as usize, le32(bytes, row + 36) as usize);
+                let (start, len) = (wide(at), wide(le32(bytes, row + 36)));
                 if start.checked_add(len).map_or(true, |end| end > head.blob_len) {
                     return Err(NamesRecordError::Short { what: "a module scope", at: head.blob_at.saturating_add(start) });
                 }
@@ -860,14 +888,14 @@ impl<'m> Verified<'m> {
                     return Err(NamesRecordError::NotItsScope { module, found: view.module() });
                 }
                 let len = view.textual().len();
-                if view.marks().any(|mark| mark.len as usize > len) {
+                if view.marks().any(|mark| wide(mark.len) > len) {
                     return Err(NamesRecordError::Short { what: "a textual prefix", at: start });
                 }
             }
             let first = le32(bytes, row + 40);
             if first != NONE {
                 let len = usize::from(le16(bytes, row + 44));
-                if (first as usize).checked_add(len).map_or(true, |end| end > head.chain_keys) {
+                if wide(first).checked_add(len).map_or(true, |end| end > head.chain_keys) {
                     return Err(NamesRecordError::Short { what: "a module's chain", at: row });
                 }
             }
@@ -876,7 +904,7 @@ impl<'m> Verified<'m> {
         for i in 0..head.enums {
             let row = head.enums_at + i * ENUM_ROW;
             let owner = key_at(bytes, row);
-            let (first, count) = (le32(bytes, row + 32) as usize, le32(bytes, row + 36) as usize);
+            let (first, count) = (wide(le32(bytes, row + 32)), wide(le32(bytes, row + 36)));
             if first != variant_end {
                 return Err(NamesRecordError::VariantPartition { row: i });
             }
@@ -897,23 +925,23 @@ impl<'m> Verified<'m> {
         // words in UTF-8, or a failure's record, read when asked ([`NamesRecord::failed`],
         // blaze-expand's check of its record).
         let s = &bytes[head.failed_at..head.failed_at + head.failed_len];
-        let count = le32(s, 0) as usize;
+        let count = wide(le32(s, 0));
         let texts_at = ALIGN + count * FAILED_ROW;
         let text = |at: usize, len: usize| texts_at.checked_add(at).and_then(|start| Some(start..start.checked_add(len)?)).and_then(|r| s.get(r));
         for i in 0..count {
             let row = ALIGN + i * FAILED_ROW;
             let call = key_at(s, row);
-            let path = text(le32(s, row + 32) as usize, le32(s, row + 36) as usize);
+            let path = text(wide(le32(s, row + 32)), wide(le32(s, row + 36)));
             let path = path.ok_or(NamesRecordError::Short { what: "a failed call's path", at: head.failed_at + row })?;
             core::str::from_utf8(path).map_err(|_| NamesRecordError::FailedPath { call })?;
-            let file = text(le32(s, row + 52) as usize, le32(s, row + 56) as usize);
+            let file = text(wide(le32(s, row + 52)), wide(le32(s, row + 56)));
             let file = file.ok_or(NamesRecordError::Short { what: "a failed call's file", at: head.failed_at + row })?;
             core::str::from_utf8(file).map_err(|_| NamesRecordError::FailedPath { call })?;
             // A derive's item name: right after the file's text.
-            let on = (le32(s, row + 52) as usize).checked_add(le32(s, row + 56) as usize).and_then(|at| text(at, le32(s, row + 60) as usize));
+            let on = wide(le32(s, row + 52)).checked_add(wide(le32(s, row + 56))).and_then(|at| text(at, wide(le32(s, row + 60))));
             let on = on.ok_or(NamesRecordError::Short { what: "a failed derive's item name", at: head.failed_at + row })?;
             core::str::from_utf8(on).map_err(|_| NamesRecordError::FailedPath { call })?;
-            let (record_at, record_len) = (le32(s, row + 40) as usize, le32(s, row + 44) as usize);
+            let (record_at, record_len) = (wide(le32(s, row + 40)), wide(le32(s, row + 44)));
             let Some(record) = record_at.checked_add(record_len).and_then(|end| s.get(record_at..end)) else {
                 return Err(NamesRecordError::Short { what: "a failed call's record", at: head.failed_at + row });
             };
@@ -1036,7 +1064,7 @@ impl<'m> NamesRecord<'m> {
             CheckMode::Lazy(words) => verify_module(words, idx, || {
                 let Ok(view) = ScopeView::read(part) else { return None };
                 let len = view.textual().len();
-                (view.module() == module && view.marks().all(|mark| mark.len as usize <= len)).then_some(view)
+                (view.module() == module && view.marks().all(|mark| wide(mark.len) <= len)).then_some(view)
             }, reopen),
         }
     }
@@ -1235,8 +1263,8 @@ impl<'m> Variants<'m> {
 
     fn name_bytes(&self, row: &[u8; VARIANT_ROW]) -> &'m [u8] {
         let bytes: &'m [u8] = self.bytes;
-        let start = self.strings_at + le32(row, 32) as usize;
-        &bytes[start..start + le32(row, 36) as usize]
+        let start = self.strings_at + wide(le32(row, 32));
+        &bytes[start..start + wide(le32(row, 36))]
     }
 
     /// Variant `i`.
