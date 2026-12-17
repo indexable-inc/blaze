@@ -500,9 +500,10 @@ fn a_dictionary_filter_cannot_hide_a_stored_task() {
 // ---------------------------------------------------------------------------------------------
 // Rows.
 
-pub(crate) fn valid_flags(flags: Flags) -> bool {
+pub(crate) fn valid_flags(flags: Flags, reads: usize, defines: usize) -> bool {
     flags.0 & !(Flags::FAILED | Flags::OWED | Flags::INLINE | Flags::UNMADE) == 0
-        && (flags.0 & Flags::UNMADE == 0 || flags.0 & Flags::OWED != 0)
+        && (flags.0 & Flags::UNMADE == 0 || (flags.0 & Flags::OWED != 0 && reads == 0))
+        && (flags.0 & (Flags::UNMADE | Flags::FAILED) == 0 || defines == 0)
 }
 
 /// A row's fixed and cold fields, as a builder takes them.
@@ -737,11 +738,6 @@ impl<'a> RowsView<'a> {
         let mut read_count = 0usize;
         let mut last_define = 0usize;
         for i in 0..n {
-            let flags = bytes.get(at.phase + 4 * i + 1)
-                .ok_or(AnswerError::Bounds { segment, section: "row flags", at: i })?;
-            if !valid_flags(Flags(*flags)) {
-                return Err(AnswerError::Bounds { segment, section: "row flags", at: i });
-            }
             if u64_at(bytes, at.serial + 8 * i) > serial.0 {
                 return Err(AnswerError::Bounds { segment, section: "row serial", at: i });
             }
@@ -768,6 +764,11 @@ impl<'a> RowsView<'a> {
             let define_end = count(bytes, at.defines_end + 4 * i);
             if define_end < last_define || define_end > d {
                 return Err(AnswerError::Bounds { segment, section: "defines", at: i });
+            }
+            let flags = bytes.get(at.phase + 4 * i + 1)
+                .ok_or(AnswerError::Bounds { segment, section: "row flags", at: i })?;
+            if !valid_flags(Flags(*flags), reads, define_end - last_define) {
+                return Err(AnswerError::Bounds { segment, section: "row flags", at: i });
             }
             last_define = define_end;
         }
@@ -1365,9 +1366,29 @@ mod tests {
         bytes[at.reads + 4] |= 4;
         assert!(RowsView::open(&bytes, 0).is_err());
         bytes[at.reads + 4] = 2;
-        for flags in [Flags::UNMADE, 0x80] {
+        for flags in [Flags::UNMADE, Flags::UNMADE | Flags::OWED, 0x80] {
             bytes[at.phase + 1] = flags;
             assert!(RowsView::open(&bytes, 0).is_err());
+        }
+    }
+
+    #[test]
+    fn failed_or_unmade_rows_cannot_publish_definitions() {
+        let mut bytes = [0u8; ROWS_HEAD + crate::ROW_FIXED_BYTES + crate::ROW_COLD_BYTES + 4 + crate::DEFINE_BYTES];
+        bytes[..4].copy_from_slice(&SEGMENT_MAGIC);
+        bytes[4..8].copy_from_slice(&FORMAT.to_le_bytes());
+        bytes[8] = SegmentKind::Rows.as_u8();
+        bytes[16] = 1;
+        bytes[HEAD] = 1;
+        bytes[HEAD + 8] = 4;
+        bytes[HEAD + 12] = 1;
+        let at = rows_layout(1, 0, 4, 1).unwrap();
+        bytes[at.defines_end] = 1;
+        bytes[at.def_digest] = 1;
+        assert!(RowsView::open(&bytes, 0).is_ok());
+        for flags in [Flags::FAILED, Flags::UNMADE | Flags::OWED] {
+            bytes[at.phase + 1] = flags;
+            assert_eq!(RowsView::open(&bytes, 0).err(), Some(AnswerError::Bounds { segment: 0, section: "row flags", at: 0 }));
         }
     }
 

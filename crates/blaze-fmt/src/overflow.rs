@@ -28,7 +28,9 @@ use crate::shape::Shape;
 use crate::source_map::SpanUtils;
 use crate::spanned::Spanned;
 use crate::types::{SegmentParam, can_be_overflowed_type};
-use crate::utils::{count_newlines, extra_offset, first_line_width, last_line_width, mk_sp};
+use crate::utils::{
+    count_newlines, extra_offset, first_line_width, last_line_width, mk_sp, unicode_str_width,
+};
 
 /// A list of `format!`-like macros, that take a long format string and a list of arguments to
 /// format.
@@ -480,7 +482,7 @@ impl<'a> Context<'a> {
         let combine_arg_with_callee = matches!(
             self.items.as_slice(),
             [item] if item.is_expr() && !item.has_attrs()
-        ) && self.ident.len() < self.context.config.tab_spaces();
+        ) && unicode_str_width(self.ident) < self.context.config.tab_spaces();
         let overflow_last = combine_arg_with_callee || can_be_overflowed(self.context, &self.items);
 
         // Replace the last item with its first line to see if it fits with
@@ -707,9 +709,10 @@ impl<'a> Context<'a> {
             !self.context.use_block_indent() || (is_extendable && extend_width <= shape.width)
         } else {
             // 2 = `()`
-            let fits_one_line = items_str.len() + 2 <= shape.width;
             !self.context.use_block_indent()
-                || (self.context.inside_macro() && !items_str.contains('\n') && fits_one_line)
+                || (self.context.inside_macro()
+                    && !items_str.contains('\n')
+                    && unicode_str_width(items_str).saturating_add(2) <= shape.width)
                 || (is_extendable && extend_width <= shape.width)
         };
         if force_single_line {
@@ -769,11 +772,10 @@ fn last_item_shape(
     let offset = items
         .iter()
         .dropping_back(1)
-        .map(|i| {
-            // 2 = ", "
-            2 + i.inner_as_ref().len()
-        })
-        .sum();
+        .try_fold(0usize, |offset, item| {
+            // Match the horizontal list's comment and separator budget.
+            offset.checked_add(crate::lists::total_item_width(item))?.checked_add(2)
+        })?;
     Shape {
         width: min(args_max_width, shape.width),
         ..shape
@@ -804,7 +806,17 @@ fn shape_from_indent_style(
 
 fn no_long_items(list: &[ListItem], short_array_element_width_threshold: usize) -> bool {
     list.iter()
-        .all(|item| item.inner_as_ref().len() <= short_array_element_width_threshold)
+        .all(|item| unicode_str_width(item.inner_as_ref()) <= short_array_element_width_threshold)
+}
+
+#[test]
+fn unicode_arguments_use_columns_for_overflow_and_short_items() {
+    let items = [ListItem::from_str("é界"), ListItem::from_str("x")];
+    assert!(no_long_items(&items, 3));
+    assert!(!no_long_items(&items, 2));
+    let shape = Shape::legacy(6, crate::shape::Indent::empty());
+    // "é界, " leaves exactly one column for the final argument.
+    assert_eq!(last_item_shape(&[], &items, shape, 6).map(|s| s.width), Some(1));
 }
 
 fn args_around_format<T>(args: &[T], offset: usize) -> Option<(&[T], &[T])> {

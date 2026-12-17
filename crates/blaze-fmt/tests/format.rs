@@ -104,6 +104,63 @@ fn a_syntax_error_is_refused() {
     assert!(refused);
 }
 
+#[test]
+fn unsupported_blaze_nodes_and_incomplete_pipes_emit_no_partial_file() {
+    for item in [
+        "comptime fn Pair(T: type, U: type) -> type { T }",
+        "fn f() using alloc: Alloc {}",
+        "fn f() { inline for x in r { g(x); } }",
+        "machine Conn { #[entry] state Idle { on Close => Closed, } state Closed; }",
+        "fn f() { x |> }",
+    ] {
+        let (out, refused) = format(&format!("fn before(){{}}\n{item}\n"), &[]);
+        assert!(refused && out.is_empty(), "{item} produced {out:?}");
+    }
+}
+
+#[test]
+fn match_headers_keep_comments_before_the_open_brace() {
+    for (src, header) in [
+        ("x.match/* { α */{_=>y}", "x.match /* { α */ {"),
+        ("x|>match// note\n{}", "x |> match // note\n    {}"),
+        ("match x/* keep */{_=>y}", "match x /* keep */ {"),
+    ] {
+        let (out, refused) = format(&format!("fn f(){{{src}}}\n"), &[]);
+        assert!(!refused && out.contains(header), "{out}");
+        assert_eq!(out.matches('/').count(), 2, "{out}");
+        formats_as(&out, &[], &out);
+    }
+}
+
+#[test]
+fn nested_postfix_match_headers_stay_on_the_arm_line() {
+    let depth = 14;
+    let src = format!("fn f(){{{}y{}}}", "x.match{_=>".repeat(depth), "}".repeat(depth));
+    let (out, refused) = format(&src, &[]);
+    assert!(!refused, "{out}");
+    assert_eq!(out.matches("_ => x.match {").count(), depth - 1, "{out}");
+    formats_as(&out, &[], &out);
+}
+
+#[test]
+fn wrapped_match_arms_respect_trailing_comma_never() {
+    for blocks in ["match_arm_blocks=false", "match_arm_blocks=true"] {
+        let options = [
+            blocks, "match_block_trailing_comma=true", "trailing_comma=Never", "max_width=40",
+        ];
+        for src in [
+            "fn f(){x.match{LongPatternName=>long_result_name,}}\n",
+            "fn f(){x.match{_=>// keep\nlong_result_name,}}\n",
+        ] {
+            let (out, refused) = format(src, &options);
+            assert!(!refused && out.contains("\n            long_result_name\n"), "{out}");
+            assert_eq!(out.contains("// keep"), src.contains("// keep"), "{out}");
+            assert!(!out.contains(','), "{out}");
+            formats_as(&out, &options, &out);
+        }
+    }
+}
+
 // rustc's parser takes a prefix range as the end of a range, and leaves a misplaced `self` to
 // name resolution.
 #[test]

@@ -92,6 +92,74 @@ fn every_documented_instruction_in_both_syntaxes() {
 }
 
 #[test]
+fn directive_keys_and_required_values_are_checked_in_both_syntaxes() {
+    for prefix in ["cargo:", "cargo::"] {
+        for rest in [
+            " =x", "rustc-env =K=v", "rustc-env= =x", "rustc-check-cfg= ",
+            "rustc-link-arg-bin=bin=", "rustc-link-arg-bin= =flag", "rustc-link-arg=",
+            "rustc-cdylib-link-arg=\t", "rustc-link-arg-cdylib=", "rustc-link-search==/lib",
+            "rerun-if-env-changed=", "rerun-if-env-changed=FOO=bar", "rerun-if-changed= ",
+            "rustc-env=K=v\r\r", "rustc-env=K=v\nnext", "metadata=x\0y",
+        ] {
+            assert!(matches!(parse(format!("{prefix}{rest}").as_bytes()), Line::Malformed { .. }), "{rest}");
+        }
+        assert_eq!(instr(&format!("{prefix}rustc-link-search=native=/lib a=b\r")), Instr::LinkSearch { kind: SearchKind::Native, path: "/lib a=b" });
+        assert_eq!(instr(&format!("{prefix}rustc-link-arg-bin=tool=-Wl,a=b")), Instr::LinkArg { to: LinkTo::Bin("tool"), arg: "-Wl,a=b" });
+    }
+    assert!(matches!(parse(b"cargo::metadata= =value"), Line::Malformed { why: Malformed::Metadata, .. }));
+    assert_eq!(instr("cargo::metadata=k=a=b"), Instr::Metadata { key: "k", value: "a=b" });
+    assert_eq!(instr("cargo:k="), Instr::Metadata { key: "k", value: "" });
+}
+
+#[test]
+fn cfg_escapes_use_the_literal_grammar_and_preserve_spelling() {
+    for value in [r#""\q""#, r#""\x80""#, r#""\u{D800}""#, r#""x" "y""#] {
+        assert!(matches!(parse(format!("cargo::rustc-cfg=k={value}").as_bytes()), Line::Malformed { why: Malformed::Cfg, .. }));
+    }
+    let out = Outputs::read(br#"cargo:rustc-cfg=k="a\"=\x41\u{df}""#, OUT, OutputLimits::DEFAULT, Alloc::global()).expect("valid cfg");
+    assert_eq!(out.cfgs[0].1.as_ref().map(|value| value.as_str()), Some(r#"a\"=\x41\u{df}"#));
+    round_trip(&out);
+}
+
+#[test]
+fn library_shape_is_shared_by_directives_and_flags() {
+    for bad in ["=x", "static=", "bad=x", "static==x", "static:=x", "static:+bundle,-bundle=x",
+                "dylib:+whole-archive=x", "static:bundle=x", "x:", ":x", "x:y:z"] {
+        for prefix in ["cargo:", "cargo::"] {
+            assert!(matches!(parse(format!("{prefix}rustc-link-lib={bad}").as_bytes()), Line::Malformed { why: Malformed::LinkLib, .. }), "{bad}");
+        }
+        assert_eq!(flags(&format!("-l{bad}")).next(), Some(Err(Malformed::LinkLib)), "{bad}");
+    }
+    assert_eq!(flags("-lstatic:+bundle,-verbatim=z:alias").next(), Some(Ok(Instr::LinkLib("static:+bundle,-verbatim=z:alias"))));
+    for bad in ["", "\t", "-l-O", "-L\"path with space\"", "-l'z'", "-Ldir\\ name"] {
+        assert_eq!(flags(bad).next(), Some(Err(Malformed::Flags)), "{bad}");
+    }
+    assert_eq!(flags("-L\u{a0} -lz").next(), Some(Err(Malformed::LinkSearch)));
+    let out = Outputs::read(b"cargo:rustc-flags=-lz -lstatic=\ncargo::rustc-link-lib=static=", OUT, OutputLimits::DEFAULT, Alloc::global()).expect("diagnostics");
+    assert_eq!(out.link_libs.len(), 1);
+    assert_eq!(out.errors.len(), 2);
+    round_trip(&out);
+}
+
+#[test]
+fn directive_limit_counts_expanded_flags_but_ignores_plain_output() {
+    let limit = crate::outputs::MAX_DIRECTIVES;
+    let mut printed = "cargo:rerun-if-changed=x\n".repeat(limit - 1);
+    printed.push_str("plain\ncargo::rustc-flags=-lz");
+    let alloc = Alloc::global();
+    assert!(Outputs::read(printed.as_bytes(), OUT, OutputLimits::DEFAULT, alloc).is_ok());
+    printed.push_str(" -Lm");
+    assert_eq!(Outputs::read(printed.as_bytes(), OUT, OutputLimits::DEFAULT, alloc).err(), Some(OutputError::TooManyDirectives { line: limit + 1, limit }));
+
+    let mut bytes = GuardedVec::new_in(alloc);
+    Outputs::new_in(OUT, alloc).encode_into(&mut bytes);
+    let at = 8 + 4 + OUT.len();
+    let count = u32::try_from(limit + 1).expect("wire count");
+    bytes[at..at + 4].copy_from_slice(&count.to_le_bytes());
+    assert_eq!(OutputsRef::open(&bytes).err(), Some(RecordError::Length { at, value: u64::from(count) }));
+}
+
+#[test]
 fn rustc_flags_carry_only_l_and_big_l() {
     let got: std::vec::Vec<_> = flags("-l z -lssl -L native=/o -L/p").collect();
     assert_eq!(
@@ -258,18 +326,25 @@ fn records_reject_fields_that_cannot_come_from_directives() {
         assert!(matches!(OutputsRef::open(&bytes), Err(RecordError::Kind { .. })));
     };
     round_trip(&out);
+    out.cfgs[0].1 = Some(GuardedString::from_str_in(r"\q", alloc));
+    refused(&out);
     out.cfgs[0].1 = Some(GuardedString::from_str_in("v\\", alloc));
     refused(&out);
     out.cfgs[0].1 = None;
     out.cfgs[0].0 = GuardedString::from_str_in("1k", alloc);
     refused(&out);
     out.cfgs.clear();
+    out.link_libs[0] = GuardedString::from_str_in("static=", alloc);
+    refused(&out);
     out.link_libs[0].truncate(0);
     refused(&out);
     out.link_libs.clear();
     out.link_search[0].1.truncate(0);
     refused(&out);
     out.link_search.clear();
+    out.link_args[0].arg.truncate(0);
+    refused(&out);
+    out.link_args[0].arg.push('x');
     out.link_args[0].bin.push('=');
     refused(&out);
 }

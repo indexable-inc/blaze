@@ -697,7 +697,8 @@ impl<'a> ChainFormatter<'a> {
         let extendable = may_extend && last_line_extendable(root);
         let prev_last_line_width = last_line_width(root, context.config.tab_spaces());
 
-        // Total of all items excluding the last.
+        // ChainItem reserves and prints its own trailing '?'s. The last
+        // rewrite's measured width therefore already includes them.
         let almost_total = if extendable {
             prev_last_line_width
         } else {
@@ -705,8 +706,7 @@ impl<'a> ChainFormatter<'a> {
                 .iter()
                 .map(|rw| utils::unicode_str_width(rw))
                 .sum()
-        }
-        .saturating_add(last.tries);
+        };
         let one_line_budget = if self.child_count == 1 {
             shape.width
         } else {
@@ -717,11 +717,11 @@ impl<'a> ChainFormatter<'a> {
         let all_in_one_line = !self.children.iter().any(ChainItem::is_comment)
             && self.rewrites.iter().all(|s| !s.contains('\n'))
             && one_line_budget > 0;
-        let overhead = shape.rhs_overhead(context.config).saturating_add(last.tries);
+        let overhead = shape.rhs_overhead(context.config);
         let last_shape = if all_in_one_line {
-            shape.sub_width(last.tries, last.span)?
+            shape
         } else if extendable {
-            child_shape.sub_width(last.tries, last.span)?
+            child_shape
         } else {
             child_shape.sub_width(overhead, last.span)?
         };
@@ -745,7 +745,9 @@ impl<'a> ChainFormatter<'a> {
                     // 2. `last_child_str.lines().count() >= 5`.
                     let line_count = rw.lines().count();
                     let could_fit_single_line = first_line_width(&rw) <= one_line_budget;
-                    if could_fit_single_line && line_count >= 5 {
+                    // A vertical retry cannot improve a one-line child. Repeating
+                    // it at every nested method argument multiplies the work.
+                    if could_fit_single_line && (line_count == 1 || line_count >= 5) {
                         last_subexpr_str = Some(rw);
                         self.fits_single_line = all_in_one_line;
                     } else {
@@ -775,14 +777,17 @@ impl<'a> ChainFormatter<'a> {
             }
         }
 
-        let last_shape = if context.use_block_indent() {
-            last_shape
-        } else {
-            child_shape.sub_width(overhead, last.span)?
+        let last_subexpr_str = match last_subexpr_str {
+            Some(rewrite) => rewrite,
+            None => {
+                let fallback = if context.use_block_indent() {
+                    last_shape
+                } else {
+                    child_shape.sub_width(overhead, last.span)?
+                };
+                last.rewrite_result(context, fallback)?
+            }
         };
-
-        let last_subexpr_str =
-            last_subexpr_str.unwrap_or(last.rewrite_result(context, last_shape)?);
         self.rewrites.push(last_subexpr_str);
         Ok(())
     }
@@ -836,14 +841,18 @@ impl<'a> ChainFormatter<'a> {
         let mut root_ends_with_block = parent.kind.is_block_like(context, &root_rewrite);
         let tab_width = context.config.tab_spaces().saturating_sub(shape.offset);
 
-        while root_rewrite.len() <= tab_width && !root_rewrite.contains('\n') {
+        let mut root_width = first_line_width(&root_rewrite);
+        while root_width <= tab_width && !root_rewrite.contains('\n') {
             let Some((item, rest)) = self.children.split_first() else { break };
             if let ChainItemKind::Comment(..) = item.kind {
                 break;
             }
-            let shape = shape.offset_left(root_rewrite.len(), item.span)?;
+            let shape = shape.offset_left(root_width, item.span)?;
             match &item.rewrite_result(context, shape) {
-                Ok(rewrite) => root_rewrite.push_str(rewrite),
+                Ok(rewrite) => {
+                    root_width = root_width.saturating_add(first_line_width(rewrite));
+                    root_rewrite.push_str(rewrite);
+                }
                 Err(_) => break,
             }
 
@@ -901,6 +910,29 @@ impl<'a> ChainFormatter<'a> {
 
         self.rewrites.push(root_rewrite);
         Ok(RootLayout::Visual { offset })
+    }
+}
+
+#[test]
+fn chain_width_and_nested_method_arguments_are_stable() {
+    let exact = "receiver.result?";
+    for (src, width, want) in [
+        // The enclosing function adds four columns.
+        (exact, exact.len() + 4, exact),
+        ("ééé.data.processing_result", 26, "ééé.data\n    .processing_result"),
+        (
+            "outer.call(outer.call(outer.call(outer.call(outer.call(x)))))",
+            100,
+            "outer.call(outer.call(outer.call(outer.call(outer.call(x)))))",
+        ),
+    ] {
+        let mut config = crate::Config::default();
+        config.set().max_width(width);
+        for input in [src, want] {
+            let formatted = crate::format_code_block(input, &config, false)
+                .expect("the chain parses and fits");
+            assert_eq!(formatted.snippet, want);
+        }
     }
 }
 

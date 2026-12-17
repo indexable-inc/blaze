@@ -230,29 +230,45 @@ pub(crate) struct ExtentLoc {
 /// Check the envelope of an already proved BLPS record. This touches only the
 /// prefix and padding. The immutable payload was verified at admission.
 pub(super) fn checked_record(seg: &Segment, entry: Entry, record: &[u8]) -> Option<ExtentLoc> {
-    let start = HEADER.widen_to::<u64>();
-    let end = entry.at.checked_add(u64::from(entry.len))?;
-    if entry.tag != EXTENT_TAG || entry.len.widen_to::<usize>() != record.len()
-        || entry.at < start || end > seg.index_at || seg.index_at > SEGMENT_MOST || seg.count == 0
-        || (seg.count == 1 && (entry.at != start || format::aligned(end) != seg.index_at))
-        || (seg.count > 1 && (seg.index_at - start) % STORE_EXTENT_ALIGNMENT != 0)
-    {
+    if entry.tag != EXTENT_TAG || entry.len.widen_to::<usize>() != record.len() {
         return None;
     }
     let (spec, key) = ExtentSpec::parse(record.get(..PREFIX)?)?;
     let payload_len = spec.extent.len;
     let payload_at = entry.at.checked_add(EXTENT_ENVELOPE_HEAD_LEN.widen_to::<u64>())?;
     let tail = record_len(payload_len, false)?.widen_to::<usize>();
-    if entry.key != key.0 || !spec.extent.is_store_aligned(payload_at) || entry.len != record_len(payload_len, seg.count > 1)?
+    let loc = ExtentLoc { segment: seg.id, segment_digest: seg.digest, record_at: entry.at, payload_at, payload_len, spec };
+    if entry.key != key.0 || entry.len != loc.record_len_in(seg)?
         || record.get(PREFIX..EXTENT_ENVELOPE_HEAD_LEN)?.iter().any(|&b| b != 0)
         || record.get(tail..)?.iter().any(|&b| b != 0)
     {
         return None;
     }
-    Some(ExtentLoc { segment: seg.id, segment_digest: seg.digest, record_at: entry.at, payload_at, payload_len, spec })
+    Some(loc)
 }
 
 impl ExtentLoc {
+    /// Directory rows omit physical padding. Check the entire stride against
+    /// the live index boundary and leave a minimum stride for every other row.
+    pub(super) fn record_len_in(&self, seg: &Segment) -> Option<u32> {
+        let start = HEADER.widen_to::<u64>();
+        let others = seg.count.checked_sub(1)?;
+        let len = record_len(self.payload_len, others != 0)?;
+        let end = self.record_at.checked_add(u64::from(len))?;
+        if self.record_at < start || end > seg.index_at || seg.index_at > SEGMENT_MOST
+            || !self.spec.extent.is_store_aligned(self.payload_at)
+            || self.record_at.checked_add(EXTENT_ENVELOPE_HEAD_LEN.widen_to::<u64>())? != self.payload_at
+        {
+            return None;
+        }
+        if others == 0 {
+            return (self.record_at == start && format::aligned(end) == seg.index_at).then_some(len);
+        }
+        let body = seg.index_at - start;
+        (body % STORE_EXTENT_ALIGNMENT == 0
+            && body >= u64::from(len) + u64::from(others) * STORE_EXTENT_ALIGNMENT).then_some(len)
+    }
+
     pub(super) fn from_record(seg: &Segment, entry: Entry, record: &[u8]) -> Result<Self, ExtentError> {
         checked_record(seg, entry, record).ok_or_else(|| ExtentError::CorruptEnvelope)
     }

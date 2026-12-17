@@ -169,6 +169,9 @@ impl Codec {
     }
 
     fn check_lengths(self, mode: Mode, stored: u64, raw: u64) -> Result<usize, PackRefused> {
+        if mode == Mode::Link && raw == 0 {
+            return Err(PackRefused::Form { why: "empty link target" });
+        }
         if mode == Mode::Link && raw > u64::from(u16::MAX) {
             return Err(PackRefused::PathOver { most: u16::MAX });
         }
@@ -478,7 +481,8 @@ pub struct Builder<'a, S: Sink = Vec<u8, Alloc<'a>>> {
 
 impl<'a> Builder<'a> {
     /// Reserve up to 1 MiB from the caller's estimate, which may come from a gzip trailer.
-    /// Grow the record as bytes arrive.
+    /// Grow the record as bytes arrive. For Git only the first 20 source bytes
+    /// identify the commit. The writer supplies the twelve zero padding bytes.
     pub fn new(kind: Kind, source: [u8; 32], limits: Limits, data: u64, alloc: Alloc<'a>) -> Result<Builder<'a>, PackRefused> {
         Builder::with_sink(kind, source, limits, data, Vec::new_in(alloc), alloc)
     }
@@ -505,6 +509,10 @@ impl<'a, S: Sink> Builder<'a, S> {
     ) -> Result<Builder<'a, S>, PackRefused> {
         if out.len() != 0 {
             return Err(PackRefused::Form { why: "pack sink is not empty" });
+        }
+        let mut source = source;
+        if kind == Kind::Git {
+            source.get_mut(20..).ok_or(PackRefused::Form { why: "short git source" })?.fill(0);
         }
         let requested = if size_from_wire_plant { data } else { data.min(limits.most_bytes) };
         let room = usize::try_from(requested).map_err(|cause| PackRefused::Integer { field: "pack reservation", cause })?;
@@ -1138,6 +1146,9 @@ impl<'b> PackView<'b> {
         let (paths, fields) = split_field::<8>(fields).ok_or_else(short)?;
         let (data, fields) = split_field::<8>(fields).ok_or_else(short)?;
         let (source, fields) = split_field::<32>(fields).ok_or_else(short)?;
+        if kind == Kind::Git && !source.ends_with(&[0; 12]) {
+            return Err(form("nonzero git source padding"));
+        }
         let (tree, _) = split_field::<32>(fields).ok_or_else(short)?;
         let n = u64::from(u32::from_le_bytes(*count));
         let paths = u64::from_le_bytes(*paths);
@@ -1473,6 +1484,38 @@ mod bl_source_tests {
     use crate::{Blake3, Cut, tree::TreeProblem};
 
     const SMALL: Limits = Limits { most_files: 8, most_bytes: 256, most_path: 128 };
+
+    #[test]
+    fn git_source_padding_is_canonical_even_with_a_valid_footer() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut record = Builder::new(Kind::Git, [7; 32], SMALL, 0, alloc)
+            .expect("builder").finish().expect("record");
+        let view = PackView::open(&record).expect("canonical Git header");
+        assert!(view.source().starts_with(&[7; 20]));
+        assert!(view.source().ends_with(&[0; 12]));
+        record[52] = 1;
+        let footer_at = record.len() - FOOTER;
+        let (body, footer) = record.as_mut_slice().split_at_mut(footer_at);
+        footer.copy_from_slice(&Blake3::of(body).0);
+        assert!(matches!(PackView::open(&record), Err(PackRefused::Form { .. })));
+        assert!(matches!(PackView::open_verified(&record), Err(PackRefused::Form { .. })));
+        for kind in [Kind::Crate, Kind::Tree] {
+            let record = Builder::new(kind, [7; 32], SMALL, 0, alloc)
+                .expect("builder").finish().expect("record");
+            assert_eq!(PackView::open(&record).expect("full digest").source(), &[7; 32]);
+        }
+    }
+
+    #[test]
+    fn verified_rows_refuse_empty_links_before_reading_payloads() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut builder = Builder::new(Kind::Tree, [0; 32], SMALL, 0, alloc).expect("builder");
+        builder.file("a", Mode::File, b"").expect("empty file");
+        let mut record = builder.finish().expect("record");
+        let row = PackView::open_verified(&record).expect("valid empty file").rows_at;
+        record[row + 6] = super::mode_byte(Mode::Link);
+        assert!(matches!(PackView::open_verified(&record), Err(PackRefused::Form { why: "empty link target" })));
+    }
 
     #[test]
     fn fixed_refuses_overflow_without_changing_the_prefix() {

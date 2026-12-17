@@ -30,7 +30,7 @@ pub trait Clock: Sync {
     fn ticks(&self) -> u64;
 }
 
-/// A clock that counts: each read is one tick after the last, from 1. Deterministic, so two
+/// A clock that counts from 1, saturating at the last representable tick. Deterministic, so two
 /// runs of one test capture equal records.
 pub struct Counter(AtomicU64);
 
@@ -48,7 +48,10 @@ impl Default for Counter {
 
 impl Clock for Counter {
     fn ticks(&self) -> u64 {
-        self.0.fetch_add(1, Ordering::Relaxed).wrapping_add(1)
+        match self.0.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |tick| tick.checked_add(1)) {
+            Ok(previous) => previous + 1,
+            Err(last) => last,
+        }
     }
 }
 
@@ -106,7 +109,8 @@ pub struct Captured<A: Allocator> {
     /// Returned records own their fields and can outlive the capture.
     pub fields: Vec<(&'static str, Kept<A>), A>,
     pub start: u64,
-    /// When its last handle dropped (an event's is its start); `None` while open.
+    /// Last handle drop, clamped to the start if the clock regresses. An event ends
+    /// at its start. Open spans have no end.
     pub end: Option<u64>,
     /// How many times it was entered.
     pub entered: u32,
@@ -564,7 +568,7 @@ impl<C: Clock, A: Allocator + Copy> Capture<C, A> {
                 }
                 Op::Close { id, tick } => {
                     if let Some(Some(kept)) = slots.get_mut(id_to_idx(*id)) {
-                        kept.end = Some(*tick);
+                        kept.end = Some((*tick).max(kept.start));
                     }
                 }
             }
@@ -597,9 +601,17 @@ impl<C: Clock, A: Allocator + Copy> Capture<C, A> {
         self.records().into_iter().find(|it| it.name == name)
     }
 
-    fn parent(lane: &LocalLane<'_, A>, parent: Parent) -> Option<u64> {
+    fn parent(&self, lane: &LocalLane<'_, A>, parent: Parent) -> Option<u64> {
         match parent {
-            Parent::Current => lane.current_entered(),
+            Parent::Current => loop {
+                let id = lane.current_entered()?;
+                if self.live_span(id) {
+                    return Some(id);
+                }
+                // A direct sink caller can close a span without sending its exit.
+                // Its final handle may have dropped on a different thread.
+                lane.pop_entered(id);
+            },
             Parent::Root => None,
             Parent::Explicit(id) => (id.into_u64() != 0).then_some(id.into_u64()),
         }
@@ -627,7 +639,7 @@ impl<C: Clock, A: Allocator + Copy> Capture<C, A> {
             let Some(count) = self.handle_count(id, true) else { return 0 };
             count.store(1, Ordering::Release);
         }
-        let parent = Capture::<C, A>::parent(&lane, parent);
+        let parent = self.parent(&lane, parent);
         let captured = Captured {
             id,
             name: meta.name(),
@@ -642,6 +654,11 @@ impl<C: Clock, A: Allocator + Copy> Capture<C, A> {
         };
         lane.push(Op::Create(captured), self.alloc);
         id
+    }
+
+    // Events share the ID sequence but never own a live span handle.
+    fn live_span(&self, id: u64) -> bool {
+        matches!(self.handle_count(id, false), Some(count) if count.load(Ordering::Acquire) != 0)
     }
 
     fn gather(&self) -> Gather<A> {
@@ -705,7 +722,7 @@ impl<C: Clock, A: Allocator + Copy + Send + Sync> Sink for Capture<C, A> {
     }
 
     fn record(&self, span: &Id, values: &Record<'_>) {
-        if span.into_u64() == 0 {
+        if !self.live_span(span.into_u64()) {
             return;
         }
         let mut fields = self.gather();
@@ -731,7 +748,7 @@ impl<C: Clock, A: Allocator + Copy + Send + Sync> Sink for Capture<C, A> {
             }
         }
         let id = span.into_u64();
-        if id == 0 {
+        if !self.live_span(id) {
             return;
         }
         let Some(lane) = self.lane() else { return };
@@ -776,6 +793,65 @@ impl<C: Clock, A: Allocator + Copy + Send + Sync> Sink for Capture<C, A> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    static SPAN: Metadata<'static> = Metadata::new(
+        "span", "capture", Level::INFO, None, None, None,
+        crate::field::FieldSet::new(&["value"]), crate::Kind::SPAN,
+    );
+
+    #[test]
+    fn counter_saturates_and_regressing_close_has_zero_duration() {
+        let clock = Counter(AtomicU64::new(u64::MAX - 1));
+        assert_eq!(clock.ticks(), u64::MAX);
+        assert_eq!(clock.ticks(), u64::MAX);
+        let cap = Capture::new(clock, blaze_own::testing::heap().shared());
+        let span = cap.new_span(&Attributes::new(&SPAN, Parent::Root, &[]));
+        cap.clock.0.store(0, Ordering::Relaxed);
+        assert!(cap.try_close(span));
+        let kept = cap.named("span").unwrap();
+        assert_eq!(kept.start, u64::MAX);
+        assert_eq!(kept.end, Some(kept.start));
+    }
+
+    #[test]
+    fn missing_exit_does_not_hide_the_live_outer_span() {
+        let cap = Capture::new(Counter::new(), blaze_own::testing::heap().shared());
+        let attrs = Attributes::new(&SPAN, Parent::Current, &[]);
+        let outer = cap.new_span(&attrs);
+        cap.enter(&outer);
+        let inner = cap.new_span(&attrs);
+        cap.enter(&inner);
+        assert!(cap.try_close(inner));
+        let next = cap.new_span(&attrs);
+        assert!(cap.try_close(next));
+        cap.exit(&inner);
+        cap.exit(&outer);
+        assert!(cap.try_close(outer));
+        let records = cap.records();
+        assert_eq!(records.as_slice().last().unwrap().parent, Some(outer.into_u64()));
+    }
+
+    #[test]
+    fn stale_and_future_ids_cannot_parent_or_edit_records() {
+        let cap = Capture::new(Counter::new(), blaze_own::testing::heap().shared());
+        let attrs = Attributes::new(&SPAN, Parent::Current, &[]);
+        let first = cap.new_span(&attrs);
+        assert!(cap.try_close(first));
+        let field = SPAN.fields().field("value").unwrap();
+        for id in [first, Id::from_u64(2)] {
+            cap.enter(&id);
+            cap.record(&id, &Record::new(field, crate::Value::U64(42)));
+        }
+        let second = cap.new_span(&attrs);
+        assert!(cap.try_close(second));
+        let records = cap.records();
+        assert_eq!(records.len(), 2);
+        for span in records.iter() {
+            assert_eq!(span.parent, None);
+            assert_eq!(span.entered, 0);
+            assert!(span.fields.is_empty());
+        }
+    }
 
     #[test]
     fn cache_ids_never_wrap() {

@@ -1,6 +1,6 @@
 {
   "crate": "blaze-db",
-  "lane": "H460",
+  "lane": "H493",
   "edition_2026_11_ready": true,
   "zero_as_cast": true,
   "status": "clean",
@@ -119,6 +119,21 @@
       "mechanism": "The test harness uses core, blaze_own and bstd directly. Remove the redundant extern crate and obsolete cast documentation.",
       "files": [
         "crates/blaze-db/src/lib.rs"
+      ]
+    },
+    {
+      "lane": "H493",
+      "pr": null,
+      "severity": "P1",
+      "summary": "Reject inconsistent CoW generations, invalid tree and catalog state, and incomplete index backfills",
+      "mechanism": "Reject shrinking volume bounds, retained previous bitmap pages and duplicate retirement. Check leaf depth across visited branches and validate the exposed sibling edge before removing a separator. Reserve distinct byte budgets for catalog records, reject duplicate column names during registration and enforce non-null primary keys. Require rollback after failed index backfill and refuse to overwrite live index roots. Added regression tests, reviewed statically only.",
+      "files": [
+        "crates/blaze-db/src/btree.rs",
+        "crates/blaze-db/src/catalog.rs",
+        "crates/blaze-db/src/exec.rs",
+        "crates/blaze-db/src/pager.rs",
+        "crates/blaze-db/src/record.rs",
+        "crates/blaze-db/src/tests.rs"
       ]
     }
   ],

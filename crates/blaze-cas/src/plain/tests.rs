@@ -1728,6 +1728,40 @@ fn concurrent_root_commits_rebase_by_reading_only_the_winning_delta() {
 }
 
 #[test]
+fn live_writer_refuses_a_regressed_head_or_torn_foreign_manifest() {
+    for foreign in [false, true] {
+        let root = test_root();
+        let mut sim = Sim::new(57, Faults::default());
+        let mut writer = [Actor::new(cfg(0, 1, true, &root), &root, Plant::None)];
+        settle(&mut sim, &mut writer);
+        let mut ledger = Ledger::default();
+        commit_local(&mut sim, &mut writer, 1..2, &mut ledger);
+        let head = FileName::new("plain/head").unwrap();
+        if foreign {
+            let mut winner = [Actor::new(cfg(1, 1, true, &root), &root, Plant::None)];
+            settle(&mut sim, &mut winner);
+            commit_local(&mut sim, &mut winner, 2..3, &mut ledger);
+            let tip = newest_slot(&sim);
+            sim.rot(&manifest_log(tip), tip.manifest_at, b"!");
+        } else {
+            commit_local(&mut sim, &mut writer, 2..3, &mut ledger);
+            let tip = newest_slot(&sim);
+            assert_eq!(tip.generation, 2);
+            sim.rot(&head, format::SLOT_AT[0], &[0; format::SLOT]);
+        }
+        let disk = sim.contents(&head).to_vec();
+        let before = writer[0].store.manifest_for_test().clone();
+        let actor = &mut writer[0];
+        actor.store.root("pending", &[key(1)]).unwrap();
+        actor.store.commit(&[], sim.wall_ns(), &mut actor.effects).unwrap();
+        settle(&mut sim, &mut writer);
+        assert!(matches!(writer[0].store.take_committed(), Some(Err(StoreError::Manifest { .. }))));
+        assert_eq!(writer[0].store.manifest_for_test(), &before);
+        assert_eq!(sim.contents(&head).to_vec(), disk);
+    }
+}
+
+#[test]
 fn refused_rebase_keeps_the_readable_snapshot_and_retries_the_pending_root() {
     let root = test_root();
     let mut sim = Sim::new(56, Faults::default());

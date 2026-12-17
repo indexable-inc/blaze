@@ -475,7 +475,7 @@ fn format_code_block(
         }
         let trimmed_line: &str = if !is_indented {
             line
-        } else if line.len() > config.max_width() {
+        } else if crate::utils::last_line_width(line, config.tab_spaces()) > config.max_width() {
             // If there are lines that are larger than max width, we cannot tell
             // whether we have succeeded but have some comments or strings that
             // are too long, or we have failed to format code block. We will be

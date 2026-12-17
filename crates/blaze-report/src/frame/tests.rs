@@ -183,6 +183,20 @@ fn draw(case: &Case, caps: Caps, plant: Plant) -> String {
 }
 
 #[test]
+fn fix_preview_keeps_a_bare_cr_and_consumes_inserted_crlf() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let sources = [Source { shown: "a", absolute: "", text: b"a\rb\r\n", first_line: 0 }];
+    let edits = [Edit { start: 2, end: 3, insert: "x\r\ny" }];
+    let base = finding(Severity::Error, "", "message", Mark { start: 2, end: 3, label: "" });
+    let findings = [Finding { fix: &edits, ..base }];
+    let input = Input { findings: &findings, sources: &sources, link: LINK_FILE, fixes: Fixes::ByHand, ids: &[] };
+    let mut out = Buffer::new(alloc);
+    render(&mut out, &input, Caps::FRAMES, alloc).expect("valid replacement");
+    assert!(out.as_str().contains("a␍[-b-]{+x\n"), "{out}");
+    assert!(out.as_str().contains("y+}"), "{out}");
+}
+
+#[test]
 fn overlapping_and_unsorted_edits_fail_before_output() {
     let alloc = blaze_own::testing::heap().alloc();
     let sources = [Source { shown: "a", absolute: "", text: b"abcd", first_line: 0 }];
@@ -726,6 +740,25 @@ fn the_owners_case_says_why_b_and_draws_the_line_before_and_after() {
                 1 - fn add(a: u32, b: u32) -> u32 { a + c }\n\
                 1 + fn add(a: u32, b: u32) -> u32 { a + b }\n";
     assert_eq!(out.as_str(), want, "\n{}", out.as_str());
+}
+
+#[test]
+fn help_checks_both_sides_of_a_single_line_edit_before_writing() {
+    use super::{HelpError, help_into};
+    let mut out = Buffer::new(blaze_own::testing::heap().alloc());
+    let text = "a\r\né\r\n".as_bytes();
+    for (start, end, insert) in [(3, 5, "x\ny"), (5, 6, ""), (6, 6, "x")] {
+        let edit = Edit { start, end, insert };
+        assert_eq!(help_into(&mut out, "edit", text, Some(edit), Caps::FRAMES),
+            Err(HelpError::NotOneLine { start, end, len: text.len() }));
+    }
+    let split = Edit { start: 4, end: 4, insert: "x" };
+    assert_eq!(help_into(&mut out, "edit", text, Some(split), Caps::FRAMES),
+        Err(HelpError::NotText { line: 2 }));
+    assert!(out.as_str().is_empty());
+    let edit = Edit { start: 3, end: 5, insert: "x" };
+    help_into(&mut out, "edit", text, Some(edit), Caps::FRAMES).expect("one line");
+    assert_eq!(out.as_str(), "help: edit\n2 - é\n2 + x\n");
 }
 
 #[test]

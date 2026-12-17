@@ -817,18 +817,18 @@ pub(crate) fn total_item_width(item: &ListItem) -> usize {
 }
 
 fn comment_len(comment: Option<&str>) -> usize {
-    match comment {
-        Some(s) => {
-            let text_len = s.trim().len();
-            if text_len > 0 {
-                // We'll put " /*" before and " */" after inline comments.
-                text_len + 6
-            } else {
-                text_len
-            }
-        }
-        None => 0,
-    }
+    // Extracted comments already include their delimiters. Horizontal layout
+    // adds just one space between the comment and the item.
+    comment.map(str::trim).filter(|s| !s.is_empty())
+        .map_or(0, |s| unicode_str_width(s).saturating_add(1))
+}
+
+#[test]
+fn inline_comment_width_counts_delimiters_once() {
+    let mut item = ListItem::from_str("x");
+    item.pre_comment = Some("/* é */".to_owned());
+    item.post_comment = Some("/* 界 */".to_owned());
+    assert_eq!(total_item_width(&item), unicode_str_width("/* é */ x /* 界 */"));
 }
 
 // Compute horizontal and vertical shapes for a struct-lit-like thing.

@@ -171,6 +171,9 @@ pub fn check_in<'a>(entries: &[TreeEntry<'_>], alloc: Alloc<'a>) -> Result<(), T
     let mut previous = None;
     for entry in entries {
         let why = bad_path(entry.path).or_else(|| {
+            (entry.kind == Kind::Link && entry.len == 0)
+                .then_some("is a link with an empty target")
+        }).or_else(|| {
             (entry.kind == Kind::Submodule && entry.len != 20)
                 .then_some("is a submodule whose length is not 20 bytes")
         }).or_else(|| {
@@ -405,6 +408,15 @@ mod tests {
         assert_eq!(parsed.as_slice(), &entries[..]);
         assert!(bytes.as_slice().as_ptr_range().contains(&parsed[0].path.as_ptr()));
         assert_eq!(listing_in(&mut parsed, alloc).unwrap().as_slice(), bytes.as_slice());
+    }
+
+    #[test]
+    fn empty_link_targets_cannot_be_listed_or_parsed() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut entries = [TreeEntry { kind: Kind::Link, ..file("l") }];
+        assert!(matches!(listing_in(&mut entries, alloc), Err(TreeProblem::Path { .. })));
+        let bytes = listing(&[("link", "0 l\n")]);
+        assert!(matches!(parse_in(bytes.as_bytes(), alloc), Err(ParseProblem::Tree(TreeProblem::Path { .. }))));
     }
 
     #[test]

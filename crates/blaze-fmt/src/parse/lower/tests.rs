@@ -131,6 +131,47 @@ fn formatted_twice(src: &str, width: usize) -> String {
 }
 
 #[test]
+fn chain_spans_share_the_receiver_start_but_not_the_rhs() {
+    let src = "源.read().match{} /* keep */ |> f(a) |> g(b)";
+    let base = BytePos(37);
+    let edition = Edition::Edition2024;
+    let stream = lexer::lex_token_trees(src, base, edition, StripTokens::Nothing)
+        .expect("the mixed chain lexes");
+    let delims = DelimIndex::new(&stream);
+    let parse = parse_ra(src, edition.to_ra(), parser::TopEntryPoint::Expr)
+        .expect("the mixed chain parses");
+    let lower = Lower::new(base, edition, &delims);
+    let root = lower.expr(ra::Expr::cast(parse.root()).expect("an expression"));
+    assert!(lower.finish().is_ok());
+    let mut link = &*root;
+    for rhs in ["g(b)", "f(a)"] {
+        let ast::ExprKind::Binary(_, left, right) = &link.kind else {
+            panic!("expected a pipe");
+        };
+        let start = src.find(rhs).expect("pipe stage");
+        assert_eq!(right.span.lo(), base.checked_add(start).unwrap());
+        assert_eq!(right.span.hi(), base.checked_add(start + rhs.len()).unwrap());
+        assert_eq!(left.span.lo(), base);
+        link = left;
+    }
+    let ast::ExprKind::Match(receiver, ..) = &link.kind else {
+        panic!("expected a postfix match");
+    };
+    assert_eq!(receiver.span.lo(), base);
+    assert_eq!(receiver.span.hi(), base.checked_add("源.read()".len()).unwrap());
+}
+
+#[test]
+fn excessive_chains_and_delimiters_are_refused_before_lowering() {
+    for suffix in [".read()", ".match{}", " |> f()"] {
+        let src = format!("fn f() {{ x{} }}", suffix.repeat(600));
+        assert!(lowered(&src).is_err(), "accepted excessive {suffix} nesting");
+    }
+    let src = format!("fn f() {{ {}x{} }}", "(".repeat(300), ")".repeat(300));
+    assert!(lowered(&src).is_err());
+}
+
+#[test]
 fn short_pipes_preserve_arguments_and_grouping() {
     for (src, want) in [
         ("x|>f(a)", "x |> f(a)"),

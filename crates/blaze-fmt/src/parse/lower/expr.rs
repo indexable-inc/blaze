@@ -9,11 +9,11 @@ use syntax::{NodeOrToken, T};
 use super::Lower;
 use crate::ast::token::Delimiter;
 use crate::ast::{self, DUMMY_NODE_ID, ThinVec};
-use crate::span::{Ident, Span, Spanned, sym};
+use crate::span::{BytePos, Ident, Span, Spanned, sym};
 
 impl Lower<'_> {
     pub(crate) fn expr(&self, e: ra::Expr<'_>) -> Box<ast::Expr> {
-        self.expr_with(e, ThinVec::new())
+        self.expr_with(e, ThinVec::new(), None)
     }
 
     /// `form` at `span`, which the formatter cannot format yet: refused, an error expression.
@@ -56,17 +56,37 @@ impl Lower<'_> {
 
     fn opt_expr(&self, e: Option<ra::Expr<'_>>, span: Span) -> Box<ast::Expr> {
         match e {
-            Some(e) => self.expr(e),
+            Some(e) => self.expr_with(e, ThinVec::new(), Some(span.lo())),
             None => self.expr_err(span),
         }
     }
 
     /// `inherited` are outer attributes rustc gives this expression although rust-analyzer
     /// hangs them on an enclosing binary expression.
-    fn expr_with(&self, e: ra::Expr<'_>, inherited: ast::AttrVec) -> Box<ast::Expr> {
+    fn expr_with(
+        &self,
+        e: ra::Expr<'_>,
+        inherited: ast::AttrVec,
+        parent_lo: Option<BytePos>,
+    ) -> Box<ast::Expr> {
         let mut attrs = inherited;
         let own = self.outer_attrs(e.syntax());
-        let span = self.nsp(e.syntax());
+        // Only the leading operand can contain the parent's first non-attribute
+        // token. Reuse it down a pipe or postfix chain instead of walking the
+        // whole left spine again at every link.
+        let node = e.syntax();
+        let span = match parent_lo {
+            Some(lo) if {
+                let range = self.sp(node.text_range());
+                range.lo() <= lo && lo < range.hi()
+            } => {
+                let Some(last) = super::last_token(node) else {
+                    return self.expr_err(self.sp(node.text_range()));
+                };
+                self.tsp(last).with_lo(lo)
+            }
+            Some(_) | None => self.nsp(node),
+        };
         attrs.extend(own);
         let kind = match e {
             ra::Expr::ArrayExpr(a) => match a.kind() {
@@ -286,7 +306,7 @@ impl Lower<'_> {
                         self.rustc_rejects(span, "comparison operators cannot be chained");
                     }
                 }
-                let (lhs, lo) = self.binary_lhs(left, attrs);
+                let (lhs, lo) = self.binary_lhs(left, attrs, span.lo());
                 let rhs = self.opt_expr(b.rhs(), span);
                 let op_span = self.tsp(token);
                 let full = lo.to(op_span).to(rhs.span);
@@ -310,7 +330,7 @@ impl Lower<'_> {
                 let (Some(left), Some(token)) = (c.expr(), c.as_token()) else {
                     return self.expr_err(span);
                 };
-                let (lhs, lo) = self.binary_lhs(left, attrs);
+                let (lhs, lo) = self.binary_lhs(left, attrs, span.lo());
                 let ty = self.opt_ty(c.ty(), span);
                 let full = lo.to(self.tsp(token)).to(ty.span);
                 return self.mk_expr(full, ast::ExprKind::Cast(lhs, ty), ThinVec::new());
@@ -332,7 +352,7 @@ impl Lower<'_> {
                     {
                         self.rustc_rejects(span, "ranges cannot be chained");
                     }
-                    let (lhs, lo) = self.binary_lhs(left, attrs);
+                    let (lhs, lo) = self.binary_lhs(left, attrs, span.lo());
                     let end = r.end().map(|e| self.expr(e));
                     let op_span = self.tsp(token);
                     let hi = end.as_ref().map_or(op_span, |e| e.span);
@@ -405,8 +425,13 @@ impl Lower<'_> {
 
     /// `a op b`, `a = b`, `a op= b`, `a as T`, `a..b`: the attributes rust-analyzer puts on the
     /// whole expression belong to the left operand, and the span starts at the first of them.
-    fn binary_lhs(&self, left: ra::Expr<'_>, attrs: ast::AttrVec) -> (Box<ast::Expr>, Span) {
-        let lhs = self.expr_with(left, attrs);
+    fn binary_lhs(
+        &self,
+        left: ra::Expr<'_>,
+        attrs: ast::AttrVec,
+        parent_lo: BytePos,
+    ) -> (Box<ast::Expr>, Span) {
+        let lhs = self.expr_with(left, attrs, Some(parent_lo));
         let lo = lhs
             .attrs
             .iter()

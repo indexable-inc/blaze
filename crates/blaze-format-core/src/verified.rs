@@ -387,8 +387,8 @@ impl<O: Offset> Text<O> {
 }
 
 impl Text {
-    /// [`Text::between_as`] for the default `i32` offset: a plain value; panics as
-    /// [`Slice::between`] does.
+    /// [`Text::between_as`] for the default `i32` offset. [`Slice::between`] encodes
+    /// an unrepresentable edge as a forward reference that verification rejects.
     pub fn between(field_at: u64, target_at: u64, len: usize) -> Text {
         Text { bytes: Slice::between(field_at, target_at, len) }
     }

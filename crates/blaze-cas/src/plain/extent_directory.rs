@@ -153,15 +153,23 @@ impl<A: Allocator + Clone> ExtentDirectory<A> {
         }
     }
 
+    fn restore_location(&mut self, manifest: &Manifest, key: Key, loc: ExtentLoc) {
+        // Retired segments and out-of-bounds hints must not displace a
+        // usable location or survive into the next directory checkpoint.
+        if self.row(manifest, loc).and_then(|row| manifest.segments.get(row))
+            .and_then(|seg| loc.record_len_in(seg)).is_some()
+        {
+            self.insert(key, loc, false);
+        }
+    }
+
     pub(super) fn restore_delta(&mut self, manifest: &Manifest, delta: &[u8]) -> bool {
         let Some(prev) = self.synced_head else {
             return false;
         };
         let checksum = manifest.segment_set_checksum();
         let ok = extent_frames::replay_delta(delta, prev, manifest.generation, checksum, |key, loc| {
-            if self.row(manifest, loc).is_some() {
-                self.insert(key, loc, false);
-            }
+            self.restore_location(manifest, key, loc);
         });
         if ok {
             self.synced_head = Some((manifest.generation, checksum));
@@ -174,9 +182,7 @@ impl<A: Allocator + Clone> ExtentDirectory<A> {
         self.bytes = bytes.len();
         let checksum = manifest.segment_set_checksum();
         let ok = extent_frames::replay(bytes, manifest.generation, checksum, |key, loc| {
-            if self.row(manifest, loc).is_some() {
-                self.insert(key, loc, false);
-            }
+            self.restore_location(manifest, key, loc);
         });
         self.repair = !ok;
         self.synced_head = if ok { Some((manifest.generation, checksum)) } else { None };
@@ -238,4 +244,51 @@ fn moved_keys_survive_retirement_but_a_matching_file_name_is_not_a_proof() {
     assert_eq!(directory.local_row(&manifest, new.id, new.digest), None);
     directory.retire(new.digest);
     assert!(!directory.active());
+}
+
+#[cfg(test)]
+#[test]
+fn directory_replay_cannot_replace_a_live_extent_with_an_out_of_bounds_stride() {
+    use blaze_ids::extent::{ExtentRef, STORE_EXTENT_ALIGNMENT};
+    use super::{Described, ExtentFamily, ExtentSpec, Namespace, test_root};
+
+    let root = test_root();
+    let mut directory = ExtentDirectory::new(&root);
+    let mut manifest = Manifest::default();
+    manifest.generation = 1;
+    let seg = Segment::of(&Described {
+        namespace: Namespace::LOCAL, count: 2, index_at: 32896, digest: ContentId([1; 32]),
+    }, 33040);
+    manifest.push_segment(seg);
+    directory.position_from(&manifest, 0);
+    let family = ExtentFamily::ApiShard;
+    let spec = ExtentSpec {
+        family, schema: seg.digest, logical: seg.digest,
+        extent: ExtentRef::new(family.kind(), STORE_EXTENT_ALIGNMENT, b"x"),
+    };
+    let key = spec.key().unwrap();
+    let loc = ExtentLoc {
+        segment: seg.id, segment_digest: seg.digest, record_at: 128,
+        payload_at: STORE_EXTENT_ALIGNMENT, payload_len: 1, spec,
+    };
+    let checksum = manifest.segment_set_checksum();
+    let mut log = extent_frames::encode(1, checksum, core::iter::once((key, loc)));
+    directory.restore(&manifest, &log);
+    assert_eq!(directory.lookup(&manifest, key).unwrap().1.loc, loc);
+
+    manifest.generation = 2;
+    let bad = ExtentLoc { record_at: seg.index_at, payload_at: 3 * STORE_EXTENT_ALIGNMENT, ..loc };
+    let delta = extent_frames::try_encode_delta(
+        2, manifest.segment_set_checksum(), Some((1, checksum)), core::iter::once((key, bad)),
+    ).unwrap();
+    assert!(directory.restore_delta(&manifest, &delta));
+    assert_eq!(directory.lookup(&manifest, key).unwrap().1.loc, loc);
+    log.extend(delta);
+    directory.restore(&manifest, &log);
+    assert_eq!(directory.lookup(&manifest, key).unwrap().1.loc, loc);
+
+    // A two-stride record fits the body alone, but overlaps the second record.
+    let extent = ExtentRef::new(family.kind(), STORE_EXTENT_ALIGNMENT, &[0; 129]);
+    let wide = ExtentLoc { payload_len: extent.len, spec: ExtentSpec { extent, ..spec }, ..loc };
+    assert_eq!(wide.record_len_in(&seg), None);
 }

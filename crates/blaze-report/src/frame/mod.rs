@@ -789,12 +789,21 @@ pub(crate) fn help_into(out: &mut dyn Output<'_>, words: &str, text: &[u8], fix:
     if let Some(e) = fix {
         let bad = HelpError::NotOneLine { start: e.start, end: e.end, len: text.len() };
         let (s, x) = (index_of(e.start), index_of(e.end));
-        if text.get(s..x).ok_or(bad)?.contains(&b'\n') {
+        if text.get(s..x).ok_or(bad)?.contains(&b'\n') || e.insert.contains('\n') {
             return Err(bad);
         }
         let prefix = text.get(..s).ok_or(bad)?;
         let first = prefix.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
         let last = text.get(x..).ok_or(bad)?.iter().position(|&b| b == b'\n').map_or(text.len(), |i| x + i);
+        // A CR is part of the line ending only when immediately followed by LF.
+        let last = if last < text.len() && last > first && text.get(last - 1) == Some(&b'\r') {
+            last - 1
+        } else {
+            last
+        };
+        if x > last {
+            return Err(bad);
+        }
         let number = frame_size(prefix.iter().filter(|&&b| b == b'\n').count()).saturating_add(1);
         let invalid = HelpError::NotText { line: number };
         let line = core::str::from_utf8(text.get(first..last).ok_or(bad)?)

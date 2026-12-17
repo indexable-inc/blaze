@@ -409,6 +409,9 @@ impl<P: Planted<TarPlant>> ReaderState<P> {
                     return Err(if kind == b'L' { Why::Path(why) } else { Why::Target(why) });
                 }
                 let pad = u64::from(padding(size));
+                self.entry_at.checked_add(BLOCK.widen_to::<u64>() + pad)
+                    .and_then(|offset| offset.checked_add(size))
+                    .ok_or(Why::Number(Field::Size))?;
                 // Grow only as bytes arrive. A truncated header alone must
                 // never allocate its entire claimed payload.
                 self.meta.clear();
@@ -432,6 +435,9 @@ impl<P: Planted<TarPlant>> ReaderState<P> {
         if !overrides.path {
             self.raw.clear();
             if !prefix.is_empty() {
+                if name.first() == Some(&b'/') {
+                    return Err(Why::Path(PathWhy::Absolute));
+                }
                 self.raw.try_extend_from_slice(prefix).map_err(Why::Alloc)?;
                 self.raw.try_extend_from_slice(b"/").map_err(Why::Alloc)?;
             }

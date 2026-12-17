@@ -1280,16 +1280,14 @@ pub(crate) fn last_token(node: ra::Node<'_>) -> Option<ra::Token<'_>> {
 /// leading its first child: rust-analyzer may hang a statement's attributes on the innermost
 /// expression of a method chain, where rustc's span leaves them out.
 pub(crate) fn first_token_after_attrs(node: ra::Node<'_>) -> Option<ra::Token<'_>> {
-    for child in node.children_with_tokens() {
+    let mut walk = node.preorder_with_tokens();
+    while let Some(event) = walk.next() {
+        let syntax::WalkEvent::Enter(child) = event else { continue };
         match child {
             NodeOrToken::Token(t) if is_trivia(t.kind()) => continue,
             NodeOrToken::Token(t) => return Some(t),
-            NodeOrToken::Node(n) if is_attr_node(n.kind()) => continue,
-            NodeOrToken::Node(n) => {
-                if let Some(t) = first_token_after_attrs(n) {
-                    return Some(t);
-                }
-            }
+            NodeOrToken::Node(n) if n != node && is_attr_node(n.kind()) => walk.skip_subtree(),
+            NodeOrToken::Node(_) => {}
         }
     }
     None

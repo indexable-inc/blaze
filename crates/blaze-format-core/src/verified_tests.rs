@@ -931,6 +931,19 @@ fn a_narrow_reference_is_refused_past_its_width() {
 }
 
 #[test]
+fn an_invalid_text_edge_cannot_be_read_as_empty_text() {
+    let mut out = out_of(Text::<i32>::SCHEMA);
+    let at = out.next::<Text>();
+    assert_eq!(
+        Text::<i32>::between_as(at, at + 1, 0),
+        Err(Unfit::Forward { field_at: at, target_at: at + 1 })
+    );
+    out.push(&Text::between(at, at + 1, 0));
+    let buffer = Aligned::of(out.finish(at).as_slice());
+    assert_eq!(open::<Text>(buffer.bytes()).err(), Some(FormatError::OutOfBounds { at }));
+}
+
+#[test]
 fn a_narrow_reference_at_its_edge_opens_and_reads() {
     // A `Rel<u32, i8>` exactly 128 bytes back, the farthest an `i8` reaches.
     record! {

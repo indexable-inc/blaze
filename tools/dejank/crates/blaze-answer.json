@@ -77,6 +77,18 @@
         "crates/blaze-answer/src/commit.rs",
         "crates/blaze-answer/src/segment.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H493",
+      "severity": "P1",
+      "summary": "Reject references to future dictionary IDs and impossible row lists, and permit retries after rejected writes",
+      "mechanism": "Check each segment against the dictionary available at its request serial. Reject definitions on failed or unmade rows and reads on unmade rows during commit and open. Mark a task touched only after validation succeeds for its row or tombstone. Regression tests added and reviewed without execution.",
+      "files": [
+        "crates/blaze-answer/src/answer.rs",
+        "crates/blaze-answer/src/commit.rs",
+        "crates/blaze-answer/src/segment.rs"
+      ]
     }
   ],
   "open": [],

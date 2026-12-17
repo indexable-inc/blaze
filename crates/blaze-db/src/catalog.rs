@@ -225,6 +225,8 @@ impl<A: Allocator + Copy> Catalog<A> {
             };
             with (alloc = heap.handle()) { entry.columns.try_push(column)?; }
         }
+        // Reject ambiguous lookups before create_schema loses its rollback point.
+        unique_names(entry.columns.as_slice(), |c| c.name.as_str(), heap.handle())?;
         let idx = self.tables.len();
         let owner = Erased::new(self.alloc);
         with (alloc = owner.handle()) { self.tables.try_push(entry)?; }
@@ -614,15 +616,26 @@ fn decode_catalog_stream<A: Allocator + Copy>(
     let i_count = read_u32_le(bytes, 10)?.widen_to::<usize>();
     let mut cursor = 14usize;
     let remaining_after_hdr = bytes.len().saturating_sub(cursor);
-    // Empty names and zero columns give the minimum record sizes.
-    if t_count > remaining_after_hdr / (21 + PageRef::LEN) {
+    // Empty names and zero columns give the minimum record sizes. Never
+    // count the same bytes toward reservations for multiple record kinds.
+    const TABLE_MIN: usize = 21 + PageRef::LEN;
+    const INDEX_MIN: usize = 13 + PageRef::LEN;
+    if t_count > remaining_after_hdr / TABLE_MIN {
         return Err(DbError::CorruptCatalog { reason: "table count exceeds catalog stream size" });
     }
+    if i_count > (remaining_after_hdr - t_count * TABLE_MIN) / INDEX_MIN {
+        return Err(DbError::CorruptCatalog { reason: "index count exceeds remaining catalog bytes" });
+    }
+    let mut tail_min = t_count * TABLE_MIN + i_count * INDEX_MIN;
 
     let heap = Erased::new(alloc);
     let mut catalog = Catalog::empty(alloc);
     with (alloc = heap.handle()) { catalog.tables.try_reserve_exact(t_count)?; }
     for _ in 0..t_count {
+        tail_min -= TABLE_MIN;
+        // Leave enough room for later tables and indexes, including when
+        // the current table claims an oversized name or column count.
+        let (bytes, _) = bytes.split_at(bytes.len() - tail_min);
         let name = read_str(bytes, &mut cursor, alloc)?;
         let root_pba = read_tree_root(bytes, &mut cursor, catalog_txg)?;
         let next_rowid = i64::from_le_bytes(read_u64_le(bytes, cursor)?.to_le_bytes());
@@ -676,11 +689,6 @@ fn decode_catalog_stream<A: Allocator + Copy>(
         with (alloc = heap.handle()) { catalog.tables.try_push(table)?; }
     }
 
-    // Variable-width tables can consume the entire stream. Only bytes still
-    // available here can back an index reservation.
-    if i_count > bytes.len().saturating_sub(cursor) / (13 + PageRef::LEN) {
-        return Err(DbError::CorruptCatalog { reason: "index count exceeds remaining catalog bytes" });
-    }
     with (alloc = heap.handle()) { catalog.indexes.try_reserve_exact(i_count)?; }
     for _ in 0..i_count {
         let name = read_str(bytes, &mut cursor, alloc)?;
@@ -887,6 +895,39 @@ mod tests {
     use super::*;
     use blaze_own::testing::TestHeap;
     use blaze_sql::schema::Column;
+
+    #[test]
+    fn ambiguous_columns_roll_back_schema_registration() {
+        let mut cat = Catalog::empty(TestHeap);
+        let existing = Table { name: "existing", columns: &[] };
+        cat.create_table(&existing, TestHeap).unwrap();
+        let column = Column {
+            name: "id", storage: Storage::Integer, rust: Storage::Integer.plain(),
+            nullable: false, primary_key: false,
+        };
+        let good = Table { name: "good", columns: &[column] };
+        let bad = Table { name: "bad", columns: &[column, Column { name: "ID", ..column }] };
+        assert_eq!(
+            cat.create_schema(&Schema { tables: &[&good, &bad] }, TestHeap),
+            Err(DbError::CorruptCatalog { reason: "duplicate catalog name" }),
+        );
+        assert_eq!(cat.tables.len(), 1);
+        assert!(cat.find_table("existing").is_some());
+    }
+
+    #[test]
+    fn column_reservation_cannot_borrow_the_next_table_header() {
+        let mut cat = Catalog::empty(TestHeap);
+        for name in ["a", "b"] {
+            cat.create_table(&Table { name, columns: &[] }, TestHeap).unwrap();
+        }
+        let heap = Erased::new(TestHeap);
+        let mut stream = with (alloc = heap.handle()) { encode_catalog_stream(&cat).unwrap() };
+        let first_column_count = 14 + 4 + 1 + PageRef::LEN + 8 + 5;
+        stream[first_column_count] = 1;
+        assert!(matches!(decode_catalog_stream(stream.as_slice(), 1, TestHeap, |_| Ok(())),
+            Err(DbError::CorruptCatalog { reason: "column count exceeds remaining catalog bytes" })));
+    }
 
     #[test]
     fn catalog_refuses_tree_roots_on_metadata_or_free_pages() {

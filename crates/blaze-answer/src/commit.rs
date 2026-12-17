@@ -4,7 +4,7 @@
 use blaze_drive::cells::Cell;
 use blaze_drive::key::{Key, Name};
 use blaze_id::ContentId;
-use blaze_own::{ABTreeMap, ABTreeSet, Alloc, BTreeMap, BTreeSet, DropWith, LenIdx, LinearGuard, cap::Vec, replace_linear, swap_linear};
+use blaze_own::{ABTreeMap, Alloc, BTreeMap, DropWith, LenIdx, LinearGuard, cap::Vec, replace_linear, swap_linear};
 
 use crate::answer::{AnswerView, SegmentRef, encode_root};
 use crate::bytes::{bits, len64, pack, packed_bytes};
@@ -169,9 +169,10 @@ pub struct Commit<'v, 'a, 'm> {
     buffers: LinearGuard<CommitBuffers<'m>, for<'b> fn(CommitBuffers<'b>)>,
     new_tasks: ABTreeMap<'m, Name, TaskId>,
     new_cells: ABTreeMap<'m, (TaskId, [u8; 16]), CellNo>,
-    touched: ABTreeSet<'m, TaskId>,
     moved: ABTreeMap<'m, u32, u64>,
     /// Whether each task this request put or retired is owed from now on.
+    /// Every successful row or tombstone inserts a key, even when its value
+    /// is false. Key presence therefore rules out a second value for the task.
     owed: ABTreeMap<'m, u32, bool>,
 }
 
@@ -216,7 +217,6 @@ impl<'v, 'a, 'm> Commit<'v, 'a, 'm> {
             buffers: LinearGuard::new(buffers, release),
             new_tasks: BTreeMap::new_in(alloc),
             new_cells: BTreeMap::new_in(alloc),
-            touched: BTreeSet::new_in(alloc),
             moved: BTreeMap::new_in(alloc),
             owed: BTreeMap::new_in(alloc),
         }
@@ -345,11 +345,11 @@ impl<'v, 'a, 'm> Commit<'v, 'a, 'm> {
         }
     }
 
-    fn give_value(&mut self, task: TaskId) -> Result<(), AnswerError> {
+    fn check_value(&self, task: TaskId) -> Result<(), AnswerError> {
         self.known_task(task)?;
-        match self.touched.insert(task) {
-            true => Ok(()),
-            false => Err(AnswerError::TwoValues { task }),
+        match self.owed.contains_key(&task.0) {
+            true => Err(AnswerError::TwoValues { task }),
+            false => Ok(()),
         }
     }
 
@@ -379,10 +379,10 @@ impl<'v, 'a, 'm> Commit<'v, 'a, 'm> {
         if from > self.serial {
             return Err(AnswerError::RowSerial { task, serial: from });
         }
-        if !crate::segment::valid_flags(row.flags) {
+        if !crate::segment::valid_flags(row.flags, reads.len(), defines.len()) {
             return Err(AnswerError::Bounds { segment: crate::ROOT, section: "row flags", at: task.0.to_usize() });
         }
-        self.give_value(task)?;
+        self.check_value(task)?;
         self.known_task(row.file)?;
         let read_count = u32::from_usize(reads.len())
             .filter(|count| count.to_usize() <= MAX_READS_PER_ROW)
@@ -407,6 +407,11 @@ impl<'v, 'a, 'm> Commit<'v, 'a, 'm> {
                 return Err(AnswerError::NotDefiner { task, cell });
             }
         }
+        let name = if task.0 < self.buffers.dict.first_task {
+            self.last.name(task).ok_or(AnswerError::UnknownTask { task })?
+        } else {
+            self.buffers.dict.name(task).ok_or(AnswerError::UnknownTask { task })?
+        };
         let last = self.last;
         let old = last.row(task);
         self.replace_reads(task, old, reads)?;
@@ -451,11 +456,6 @@ impl<'v, 'a, 'm> Commit<'v, 'a, 'm> {
         with alloc = alloc {
             self.buffers.rows.push(head, meta, &packed, sorted.iter().map(|(cell, digest)| (cell.0, digest.0)));
         }
-        let name = if task.0 < self.buffers.dict.first_task {
-            self.last.name(task).ok_or(AnswerError::UnknownTask { task })?
-        } else {
-            self.buffers.dict.name(task).ok_or(AnswerError::UnknownTask { task })?
-        };
         with alloc = alloc {
             if row.record != Key::default() {
                 self.buffers.records.push((name, row.record));
@@ -467,7 +467,7 @@ impl<'v, 'a, 'm> Commit<'v, 'a, 'm> {
 
     /// Retire `task` with a tombstone, remove its reader postings and move its defines to absent.
     pub fn retire(&mut self, task: TaskId) -> Result<(), AnswerError> {
-        self.give_value(task)?;
+        self.check_value(task)?;
         let last = self.last;
         let Some(old) = last.row(task) else { return Err(AnswerError::NoRow { task }) };
         self.replace_reads(task, Some(old), &[])?;
@@ -728,6 +728,44 @@ mod tests {
             findings: 0,
             record: Key(ContentId([4; 32])),
         }
+    }
+
+    #[test]
+    fn rejected_values_leave_the_task_available_for_retry() {
+        let heap = blaze_own::testing::heap();
+        let empty = AnswerView::empty(Plant::None, heap.shared());
+        let mut commit = Commit::new(&empty, Plant::None, heap.alloc());
+        let task = commit.task(Name { kind: Kind::BodyCheck, subject: ContentId([1; 32]) }).unwrap();
+        let cell = commit.cell(task, Cell([2; 16])).unwrap();
+        let row = input(task);
+        let define = (cell, CellDigest::of(&row.out));
+        assert_eq!(commit.retire(task), Err(AnswerError::NoRow { task }));
+        assert_eq!(commit.put_row(task, &input(TaskId(1)), &[], &[]), Err(AnswerError::UnknownTask { task: TaskId(1) }));
+        assert_eq!(commit.put_row(task, &row, &[CellNo(1)], &[]), Err(AnswerError::UnknownCell { cell: CellNo(1) }));
+        assert_eq!(commit.put_row(task, &row, &[], &[define, define]), Err(AnswerError::DefinedTwice { task, cell }));
+        commit.put_row(task, &row, &[cell], &[define]).unwrap();
+        assert_eq!(commit.retire(task), Err(AnswerError::TwoValues { task }));
+        let effects = commit.finish(&TreeDigest::default(), &[], &LinesKey::default()).unwrap();
+        let view = AnswerView::open(effects.root(), |at| segment(&effects, at.id), Plant::None, heap.shared()).unwrap();
+        assert_eq!(view.digest(cell), define.1);
+        assert_eq!(view.readers(cell, heap.alloc()).unwrap().as_slice(), &[task]);
+    }
+
+    #[test]
+    fn failed_rows_cannot_define_and_unmade_rows_cannot_read_or_define() {
+        let heap = blaze_own::testing::heap();
+        let empty = AnswerView::empty(Plant::None, heap.shared());
+        let mut commit = Commit::new(&empty, Plant::None, heap.alloc());
+        let task = commit.task(Name { kind: Kind::BodyCheck, subject: ContentId([1; 32]) }).unwrap();
+        let cell = commit.cell(task, Cell([2; 16])).unwrap();
+        let failed = RowIn { flags: Flags(Flags::FAILED), ..input(task) };
+        let unmade = RowIn { flags: Flags(Flags::UNMADE | Flags::OWED), ..input(task) };
+        let defines = [(cell, CellDigest::of(&failed.out))];
+        let invalid = Err(AnswerError::Bounds { segment: crate::ROOT, section: "row flags", at: 0 });
+        assert_eq!(commit.put_row(task, &failed, &[], &defines), invalid);
+        assert_eq!(commit.put_row(task, &unmade, &[], &defines), invalid);
+        assert_eq!(commit.put_row(task, &unmade, &[cell], &[]), invalid);
+        commit.put_row(task, &failed, &[cell], &[]).unwrap();
     }
 
     #[test]

@@ -150,9 +150,12 @@ pub(crate) fn format_expr(
         ast::ExprKind::Paren(ref subexpr) => rewrite_paren(context, subexpr, shape, expr.span),
         ast::ExprKind::Binary(op, ref lhs, ref rhs) => {
             rewrite_all_pairs(expr, shape, context).or_else(|err| {
-                // The generic pair layout emits only the infix token between operands.
-                if op.node == ast::BinOpKind::Pipe
-                    && contains_comment(context.snippet(lhs.span.between(rhs.span)))
+                // Retrying every shorter prefix of a failed chain would flatten
+                // and rewrite the same operands quadratically. The generic pair
+                // layout also cannot emit comments around a pipe.
+                if matches!(&lhs.kind, ast::ExprKind::Binary(inner, ..) if inner.node == op.node)
+                    || (op.node == ast::BinOpKind::Pipe
+                        && contains_comment(context.snippet(lhs.span.between(rhs.span))))
                 {
                     return Err(err);
                 }
@@ -1697,15 +1700,28 @@ pub(crate) fn rewrite_paren(
         break;
     }
 
-    // 1 = `(` and `)`
-    let sub_shape = shape.offset_left(1, span)?.sub_width(1, span)?;
-    let subexpr_str = subexpr.rewrite_result(context, sub_shape)?;
     let fits_single_line = !pre_comment.contains("//") && !post_comment.contains("//");
     if fits_single_line {
+        // 1 = `(` and `)`. Line comments force the nested layout, so
+        // only descend here when the inline result can actually be used.
+        let sub_shape = shape.offset_left(1, span)?.sub_width(1, span)?;
+        let subexpr_str = subexpr.rewrite_result(context, sub_shape)?;
         Ok(format!("({pre_comment}{subexpr_str}{post_comment})"))
     } else {
         rewrite_paren_in_multi_line(context, subexpr, shape, pre_span, post_span)
     }
+}
+
+#[test]
+fn nested_parentheses_keep_each_line_comment() {
+    let config = crate::Config::default();
+    let src = format!("{}x{}", "(// keep\n".repeat(16), ")".repeat(16));
+    let format = |code: &str| {
+        crate::format_code_block(code, &config, false).expect("nested comments fit").snippet
+    };
+    let out = format(&src);
+    assert_eq!(out.matches("// keep").count(), 16);
+    assert_eq!(format(&out), out);
 }
 
 fn rewrite_paren_in_multi_line(

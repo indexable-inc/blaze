@@ -166,7 +166,11 @@ pub fn parse_inline_markdown_in<'a>(
             if let Some((inner, _)) = input
                 .get(start..)
                 .and_then(|rest| rest.split_once(delimiter))
-                .filter(|(text, _)| !text.is_empty())
+                // A lone unmatched star must not steal the first star of
+                // **bold**. A triple run can close italic and open bold.
+                .filter(|(text, rest)| {
+                    !text.is_empty() && (bold || !rest.starts_with('*') || rest.starts_with("**"))
+                })
             {
                 if !inner.starts_with(char::is_whitespace) && !inner.ends_with(char::is_whitespace) {
                     flush_plain(&mut out);
@@ -193,13 +197,32 @@ pub fn parse_inline_markdown_in<'a>(
 
 /// True when an inline code token looks like a source file path or `file:line:col` reference.
 pub fn looks_like_file_path(s: &str) -> bool {
-    if (s.contains('/') || s.contains('\\')) && !s.starts_with("http") && s.len() >= 3 {
+    let base = location_path(s).unwrap_or(s);
+    is_source_path(base)
+}
+
+fn is_source_path(base: &str) -> bool {
+    if base.contains("://") {
+        return false;
+    }
+    if let Some((prefix, tail)) = base.rsplit_once(':') {
+        // A malformed coordinate after a source extension must not turn
+        // into part of the filename just because a directory is present.
+        if has_source_extension(prefix)
+            && !tail.contains('/')
+            && !tail.contains('\\')
+            && !has_source_extension(tail)
+        {
+            return false;
+        }
+    }
+    if (base.contains('/') || base.contains('\\')) && base.len() >= 3 {
         return true;
     }
-    let base = match s.split_once(':') {
-        Some((base, _)) => base,
-        None => s,
-    };
+    has_source_extension(base)
+}
+
+fn has_source_extension(base: &str) -> bool {
     matches!(
         base.rsplit('.').next(),
         Some(
@@ -283,36 +306,28 @@ fn is_blaze_diag_id(s: &str) -> bool {
         && !s.contains(':')
 }
 
-/// True when a token looks like `path/file.rs:42:1` or `Cargo.toml:69:1`.
+/// Strip one or two decimal coordinates from the right. Coordinates are
+/// displayed verbatim, so no machine-sized integer conversion is needed.
+fn location_path(tok: &str) -> Option<&str> {
+    let decimal = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let (prefix, last) = tok.rsplit_once(':')?;
+    if !decimal(last) {
+        return None;
+    }
+    let file = match prefix.rsplit_once(':') {
+        Some((file, line)) if decimal(line) => file,
+        Some(_) | None => prefix,
+    };
+    if let Some((_, tail)) = file.rsplit_once(':') {
+        if tail.is_empty() || decimal(tail) {
+            return None;
+        }
+    }
+    Some(file)
+}
+
 fn looks_like_inline_location(tok: &str) -> bool {
-    let tok = match tok.as_bytes() {
-        [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic() => {
-            let Some(path) = tok.get(2..) else {
-                return false;
-            };
-            path
-        }
-        _ => tok,
-    };
-    let mut parts = tok.split(':');
-    let Some(file) = parts.next() else {
-        return false;
-    };
-    let Some(line) = parts.next() else {
-        return false;
-    };
-    if line.is_empty() || !line.bytes().all(|b| b.is_ascii_digit()) {
-        return false;
-    }
-    if let Some(col) = parts.next() {
-        if col.is_empty() || !col.bytes().all(|b| b.is_ascii_digit()) {
-            return false;
-        }
-    }
-    if parts.next().is_some() {
-        return false;
-    }
-    looks_like_file_path(file)
+    location_path(tok).is_some_and(is_source_path)
 }
 
 fn parse_severity_token(tok: &str) -> Option<DiagSeverity> {
@@ -460,7 +475,11 @@ fn parse_summary_line(trimmed: &str) -> Option<ClassifiedLine<'_>> {
 
 fn looks_like_code_frame(raw: &str) -> bool {
     let trimmed = raw.trim_start();
-    if trimmed.starts_with('|') || trimmed.starts_with("...") {
+    if trimmed.starts_with('|')
+        || trimmed
+            .strip_prefix("...")
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+    {
         return true;
     }
     if let Some((num, _)) = trimmed.split_once('|') {
@@ -552,7 +571,14 @@ pub fn classify_line(raw: &str, exit_code: i32) -> ClassifiedLine<'_> {
                 || head.eq_ignore_ascii_case("suggestion")
             {
                 Some(DiagSeverity::Help)
-            } else if is_short_tool_prefix(head) && exit_code != 0 {
+            } else if is_short_tool_prefix(head)
+                && exit_code != 0
+                && !trimmed.get(head.len()..).is_some_and(|suffix| {
+                    suffix.starts_with("://")
+                        || (head.len() == 1 && (suffix.starts_with(":/") || suffix.starts_with(":\\")))
+                })
+                && (trimmed.contains(char::is_whitespace) || !looks_like_inline_location(trimmed))
+            {
                 Some(DiagSeverity::Error)
             } else {
                 None
@@ -673,6 +699,12 @@ mod tests {
     }
 
     #[test]
+    fn unmatched_italic_does_not_split_bold() {
+        assert_spans("*α**β**", &[("text", "*α", ""), ("bold", "β", "")]);
+        assert_spans("*α***β**", &[("italic", "α", ""), ("bold", "β", "")]);
+    }
+
+    #[test]
     fn unmatched_brackets_do_not_capture_a_later_link() {
         assert_spans("[wiki](a(b)c)", &[("link", "wiki", "a(b)c")]);
         assert_spans("[wiki](a(b)", &[("text", "[wiki](a(b)", "")]);
@@ -754,6 +786,47 @@ mod tests {
             "2 errors, many warnings",
         ] {
             assert_eq!(classify_line(line, 0), ClassifiedLine::Plain(line));
+        }
+    }
+
+    #[test]
+    fn location_suffix_preserves_colons_and_wide_coordinates() {
+        let location = "gen:β.rs:18446744073709551616:999999999999999999999";
+        assert!(looks_like_file_path(location));
+        assert_eq!(
+            classify_line("error gen:β.rs:18446744073709551616:999999999999999999999 bad", 1),
+            ClassifiedLine::Header {
+                severity: DiagSeverity::Error,
+                badge: "error",
+                id: None,
+                location: Some(location),
+                body: "bad",
+            }
+        );
+        assert_eq!(
+            classify_line(".../src:gen/a.rs:3: warning: bad", 1),
+            ClassifiedLine::Header {
+                severity: DiagSeverity::Warning,
+                badge: "warning",
+                id: None,
+                location: Some(".../src:gen/a.rs:3"),
+                body: "bad",
+            }
+        );
+        for bad in ["src/a.rs::2", "src/a.rs:1:", "src/a.rs:1:2:3", "a.rs:bad:2", "src/a.rs:bad:2"] {
+            assert!(!looks_like_inline_location(bad));
+        }
+    }
+
+    #[test]
+    fn drive_paths_urls_and_coordinates_are_not_tool_errors() {
+        for line in [r"C:\src\β.rs:1:2", "a.rs:3", "https://host/path.rs"] {
+            assert_eq!(classify_line(line, 1), ClassifiedLine::Plain(line));
+        }
+        assert!(!looks_like_file_path("https://host/path.rs"));
+        assert!(looks_like_file_path("http/src"));
+        for line in ["rg: src/a.rs:3", "git: https://host/path.rs"] {
+            assert!(looks_like_diagnostic_output(&[(0, line)], 1));
         }
     }
 

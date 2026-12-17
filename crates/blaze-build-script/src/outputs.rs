@@ -11,7 +11,7 @@
 //! u64  LAYOUT
 //! out-dir     the `OUT_DIR` the script ran with
 //! then twelve sections, each a u32 count and its entries:
-//!   cfgs        name, u8 has-value, [value]
+//!   cfgs        name, u8 has-value, [quoted value]
 //!   check-cfgs  spec
 //!   env         name, value
 //!   link-libs   lib
@@ -92,11 +92,15 @@ use crate::instr::{self, Instr, Line, LinkTo, Malformed, OutputError, OutputLimi
 /// The record's layout word: `bzbsout` and the layout's number. `bzbsout5` added the stored
 /// files, `bzbsout6` the C inputs, `bzbsout7` the process trees' folder and environment
 /// ([`CTree`]), `bzbsout8` the control-byte note and stricter directive parsing, and
-/// `bzbsout9` rejects backslashes, CR, LF and drive-qualified components in output names.
+/// `bzbsout9` rejected backslashes, CR, LF and drive-qualified components in output names.
+/// `bzbsoutA` preserves cfg quotes for lexer validation and tightens directive checks.
 /// Earlier records have another layout ([`RecordError::Layout`]) and the run key
 /// holds this word (`key.rs`), so an old home's records are never found and are made again
 /// (rule 26).
-pub const LAYOUT: u64 = u64::from_le_bytes(*b"bzbsout9");
+pub const LAYOUT: u64 = u64::from_le_bytes(*b"bzbsoutA");
+
+/// Bound the number of owned strings even when every directive is tiny.
+pub(crate) const MAX_DIRECTIVES: usize = 1 << 16;
 
 /// The domain of [`snap_digest`].
 pub const SNAP_DOMAIN: &str = "blaze build-script c input 1";
@@ -448,6 +452,7 @@ impl<'a> Outputs<'a> {
 
     fn parse_output(output: &[u8], out_dir: &str, limits: OutputLimits) -> Result<Self, OutputError> using alloc: Alloc<'a> {
         let mut out = Self::empty(out_dir);
+        let mut remaining = MAX_DIRECTIVES;
         for (at, line) in instr::lines(output, limits)? {
             // Dropping a damaged directive as a note could suppress a cargo::error.
             if matches!(line, Line::Malformed { why: Malformed::Control, .. }) {
@@ -456,12 +461,20 @@ impl<'a> Outputs<'a> {
             if matches!(line, Line::Malformed { why: Malformed::NotUtf8, .. }) {
                 return Err(OutputError::NotUtf8 { line: at });
             }
+            let mut charge = || {
+                remaining = remaining.checked_sub(1).ok_or(OutputError::TooManyDirectives { line: at, limit: MAX_DIRECTIVES })?;
+                Ok::<(), OutputError>(())
+            };
+            if !matches!(line, Line::Plain | Line::Flags(..)) {
+                charge()?;
+            }
             let at = u32::try_from(at).unwrap_or(u32::MAX);
             match line {
                 Line::Plain => {}
                 Line::Instr(_, instr) => out.take(instr),
                 Line::Flags(_, value) => {
                     for flag in instr::flags(value) {
+                        charge()?;
                         match flag {
                             Ok(instr) => out.take(instr),
                             Err(why) => {
@@ -475,7 +488,12 @@ impl<'a> Outputs<'a> {
                     }
                 }
                 Line::Unknown { key } => out.notes.push(Note { line: at, kind: NoteKind::Unknown, key: GuardedString::from_str(key) }),
-                Line::Malformed { key, why } => out.notes.push(Note { line: at, kind: NoteKind::Malformed(why), key: GuardedString::from_str(key) }),
+                Line::Malformed { key, why } => {
+                    out.notes.push(Note { line: at, kind: NoteKind::Malformed(why), key: GuardedString::from_str(key) });
+                    if why == Malformed::LinkLib {
+                        out.errors.push(GuardedString::from_str("invalid rustc-link-lib directive"));
+                    }
+                }
             }
         }
         Ok(out)
@@ -629,7 +647,10 @@ impl<'a> Outputs<'a> {
             match value {
                 Some(value) => {
                     out(&[1]);
-                    text(out, value);
+                    count(out, value.len().saturating_add(2));
+                    out(b"\"");
+                    out(value.as_bytes());
+                    out(b"\"");
                 }
                 None => out(&[0]),
             }
@@ -862,28 +883,28 @@ pub(crate) fn entry<'b>(section: usize, cur: &mut Cursor<'b>) -> Result<Entry<'b
             let at = cur.at;
             let value = match cur.u8()? {
                 0 => None,
-                1 => Some(cur.field()?),
+                1 => Some(instr::cfg_value(cur.field()?).ok_or(RecordError::Kind { at })?),
                 _ => return Err(RecordError::Kind { at }),
             };
-            if !instr::valid_cfg(name, value) {
+            if !instr::valid_cfg_name(name) {
                 return Err(RecordError::Kind { at });
             }
             Entry::Cfg(name, value)
         }
-        1 | 7 | 8 => Entry::Text(cur.field()?),
-        3 => {
+        7 | 8 => Entry::Text(cur.field()?),
+        1 | 3 => {
             let at = cur.at;
-            let library = cur.field()?;
-            if library.is_empty() {
+            let value = cur.field()?;
+            if value.trim().is_empty() || (section == 3 && !instr::valid_library(value)) {
                 return Err(RecordError::Kind { at });
             }
-            Entry::Text(library)
+            Entry::Text(value)
         }
         11 => Entry::Text(cur.text()?),
         2 | 6 => {
             let at = cur.at;
             let name = cur.field()?;
-            if name.is_empty() || name.contains('=') {
+            if !instr::valid_key(name) {
                 return Err(RecordError::Kind { at });
             }
             Entry::Pair(name, cur.field()?)
@@ -892,7 +913,11 @@ pub(crate) fn entry<'b>(section: usize, cur: &mut Cursor<'b>) -> Result<Entry<'b
             let at = cur.at;
             let kind = SearchKind::from_u8(cur.u8()?).ok_or(RecordError::Kind { at })?;
             let path = cur.field()?;
-            if !instr::valid_guest_path(path) {
+            let valid = match kind {
+                SearchKind::Unspecified => instr::search(path) == Some((kind, path)),
+                SearchKind::Dependency | SearchKind::Crate | SearchKind::Native | SearchKind::Framework | SearchKind::All => instr::valid_guest_path(path),
+            };
+            if !valid || path.trim().is_empty() {
                 return Err(RecordError::Kind { at });
             }
             Entry::Search(kind, path)
@@ -901,10 +926,11 @@ pub(crate) fn entry<'b>(section: usize, cur: &mut Cursor<'b>) -> Result<Entry<'b
             let at = cur.at;
             let to = cur.u8()?;
             let bin = cur.field()?;
-            if to > 6 || (to == 3) == bin.is_empty() || bin.contains('=') {
+            let arg = cur.field()?;
+            if to > 6 || (to == 3 && !instr::valid_key(bin)) || (to != 3 && !bin.is_empty()) || arg.trim().is_empty() {
                 return Err(RecordError::Kind { at });
             }
-            Entry::Arg(to, bin, cur.field()?)
+            Entry::Arg(to, bin, arg)
         }
         9 => {
             let line = cur.u32()?;
@@ -929,8 +955,17 @@ impl<'b> OutputsRef<'b> {
             return Err(RecordError::OutDir { at });
         }
         let mut sections: [(&[u8], u32); SECTIONS] = [(&[], 0); SECTIONS];
+        let mut remaining = MAX_DIRECTIVES;
         for (section, body) in sections.iter_mut().enumerate() {
+            let at = cur.at;
             let n = cur.u32()?;
+            // A malformed directive may emit both a note and an error. Bound
+            // notes separately so those diagnostics can always round-trip.
+            if section <= 9 {
+                let count = usize::try_from(n).map_err(|_| RecordError::Length { at, value: u64::from(n) })?;
+                let budget = if section == 9 { MAX_DIRECTIVES } else { remaining };
+                remaining = budget.checked_sub(count).ok_or(RecordError::Length { at, value: u64::from(n) })?;
+            }
             let start = cur.at;
             let mut previous: Option<&str> = None;
             for _ in 0..n {

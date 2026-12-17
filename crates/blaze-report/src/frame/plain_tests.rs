@@ -168,6 +168,24 @@ fn the_default_view_follows_the_terminal() {
 }
 
 #[test]
+fn both_machine_views_reject_stale_locations_and_edits_without_source() {
+    use super::plain::PlainError;
+    let mut out = Buffer::new(blaze_own::testing::heap().alloc());
+    for (start, end) in [(1, 0), (0, 2), (u32::MAX, u32::MAX)] {
+        let plain = Plain { text: Some(b"x"), start, end, ..syntax() };
+        let bad = PlainError::OutOfText { start, end, len: 1 };
+        assert_eq!(agent(&mut out, &plain), Err(bad));
+        assert_eq!(json(&mut out, &plain), Err(bad));
+    }
+    let fix = Some((Edit { start: 0, end: 0, insert: "x" }, "insert"));
+    let plain = Plain { text: None, start: 0, end: 0, fix, ..syntax() };
+    let bad = PlainError::OutOfText { start: 0, end: 0, len: 0 };
+    assert_eq!(agent(&mut out, &plain), Err(bad));
+    assert_eq!(json(&mut out, &plain), Err(bad));
+    assert!(out.as_str().is_empty());
+}
+
+#[test]
 fn insertions_must_not_split_a_scalar() {
     let mut out = Buffer::new(blaze_own::testing::heap().alloc());
     for start in 1..4 {

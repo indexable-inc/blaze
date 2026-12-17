@@ -13307,7 +13307,7 @@ impl<A: Allocator + Clone> Plain<A> {
         result
     }
 
-    /// A row proof checks the length. Other maps need a full check before use.
+    /// A row proof checks framing and index. Other maps need a full check before use.
     fn on_map_par<P: Par>(&mut self, index: u32, done: Done, par: &P) -> Result<(), StoreError> {
         let row = index.widen_to::<usize>();
         let is_carry_probe = matches!(self.phase, Phase::Mapping { then: Then::RetryCarryProbe, .. });
@@ -13342,22 +13342,23 @@ impl<A: Allocator + Clone> Plain<A> {
         };
         let unverified = Unverified::new(seg, file, map);
         let proved = match Verified::from_row(unverified, self.boot) {
-            Ok(proved) => Ok(proved),
-            Err(it) if kind == ProofKind::Recorded => {
-                if it.len() == seg.file_len() {
-                    return Err(it.length_error(kind));
-                }
+            Err(why @ StoreError::Layout { .. }) if kind == ProofKind::Sealed => {
+                Err((seg, self.segment_file(seg.id), why))
+            }
+            Err(why) => return Err(why),
+            Ok(Ok(proved)) => Ok(proved),
+            Ok(Err(it)) if kind == ProofKind::Recorded => {
                 return Err(StoreError::Changed { segment: seg.id, generation, len: it.len(), named: seg.file_len() });
             }
-            Err(it) if kind == ProofKind::Sealed => {
+            Ok(Err(it)) if kind == ProofKind::Sealed => {
                 let why = it.length_error(kind);
                 Err((seg, it.into_file(), why))
             }
             // A probe's map: length checked and parked; the full check waits for its first hit.
-            Err(unverified) if self.parks() => return self.park(unverified),
+            Ok(Err(unverified)) if self.parks() => return self.park(unverified),
             #[cfg(test)]
-            Err(unverified) if self.plant() == Plant::TrustBoot => Ok(self.trust_for_a_plant(unverified)),
-            Err(unverified) => self.check_map_par(unverified, par),
+            Ok(Err(unverified)) if self.plant() == Plant::TrustBoot => Ok(self.trust_for_a_plant(unverified)),
+            Ok(Err(unverified)) => self.check_map_par(unverified, par),
         };
         let proved = match proved {
             Ok(proved) => proved,
@@ -14805,6 +14806,22 @@ impl<A: Allocator + Clone> Plain<A> {
             }
             Ctx::Flip => {
                 let flip = self.flip_parked.take().ok_or(StoreError::Unfinished { what: "missing parked flip" })?;
+                // Only an open that reported the torn manifest can repair it. A live
+                // writer rebasing on an older slot would silently reuse a generation
+                // and drop every intervening commit, including its own mapped rows.
+                let generation = base.manifest.generation;
+                if generation < self.manifest.generation
+                    || (generation == self.manifest.generation && base.slot != self.slot)
+                    || (fell_back && (!self.torn_stamp || base.slot != self.slot || base.chain != self.chain))
+                {
+                    let why = StoreError::Manifest {
+                        generation,
+                        what: "head regressed or manifest recovery required under the flip lock",
+                        at: base.slot.map_or(0, |slot| slot.manifest_at),
+                    };
+                    self.refuse_built(flip, None, why, effects);
+                    return Ok(());
+                }
                 self.phase = Phase::Flipping(flip);
                 self.build(base, false, fresh, now_ns, effects);
             }
@@ -14872,12 +14889,11 @@ impl<A: Allocator + Clone> Plain<A> {
         };
         let seg = writing.seg;
         let unverified = Unverified::new(seg, writing.file.share(), map);
-        let mapped = match Verified::from_row(unverified, self.boot) {
+        let mapped = match Verified::from_row(unverified, self.boot)? {
             Ok(mapped) => mapped,
             Err(it) if self.boot.proof(&seg) == ProofKind::Check => {
                 self.check_map_par(it, par).map_err(|(_, _, why)| why)?
             }
-            Err(it) if it.len() == seg.file_len() => return Err(it.length_error(self.boot.proof(&seg))),
             Err(it) => return Err(StoreError::Changed {
                 segment: seg.id, generation: self.manifest.generation, len: it.len(), named: seg.file_len(),
             }),

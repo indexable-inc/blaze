@@ -9,11 +9,11 @@
 //!   another wrote it in this boot (the page cache holds what a write handed it, and a process
 //!   crash loses none of it), or an open of this boot checked it in full and recorded the
 //!   boot by a flip, or a fetch of this boot checked its statement and digest before writing
-//!   it and adopted it with this boot. Only the index spans need checking.
+//!   it and adopted it with this boot. The framing and index still need checking.
 //! - [`ProofKind::Sealed`]: a segment of an earlier boot its row names sealed: a barrier
 //!   covered its file before the flip that said so (the exit tail, store-next.md), so the
 //!   generation that names it is proof its bytes reached the media first. As with a
-//!   recorded segment, the index spans still have to fit the mapping.
+//!   recorded segment, the framing must match the row and the index must be valid.
 //! - [`Verified::check`]: a segment of an earlier boot not sealed, checked in full once (its length, its
 //!   layout, the BLAKE3 digest of every byte, the digest, namespace and count its row names),
 //!   consuming the [`Unverified`]. The open's next flip records the boot, so no later process
@@ -32,7 +32,7 @@ use core::alloc::Allocator;
 
 use blaze_core::{FileName, Mapping};
 use blaze_int::Int;
-use blaze_keyed::store::{ALIGN, ENTRY, Generation, HEADER, SegmentId, SegmentProof, StoreError};
+use blaze_keyed::store::{ALIGN, ENTRY, FOOTER, Generation, HEADER, SegmentId, SegmentProof, StoreError};
 use blaze_own::Share;
 
 use super::extent::{ExtentError, ExtentLend, ExtentLoc, checked_record};
@@ -126,13 +126,6 @@ impl Unverified {
     }
 
     pub(crate) fn length_error(&self, kind: ProofKind) -> StoreError {
-        if self.len() == self.seg.file_len() {
-            return StoreError::Layout {
-                segment: SegmentId(self.seg.digest),
-                what: "invalid index or record placement in the mapped segment",
-                at: self.seg.index_at,
-            };
-        }
         let what = match kind {
             ProofKind::Sealed => "it is sealed, and its file's length is not the one its generation names",
             ProofKind::Recorded | ProofKind::Check => "its file's length is not the one its generation names",
@@ -194,24 +187,26 @@ impl Verified {
         Self { seg: it.seg, file: it.file, map: it.map, boot }
     }
 
-    /// The generation proves this file only if its length matches, index spans fit
-    /// the mapping and the row records a known current boot or a local seal.
-    pub(crate) fn from_row(it: Unverified, boot: Boot) -> Result<Verified, Unverified> {
+    /// A recorded boot or local seal can skip payload hashing. Return an unproved
+    /// mapping for length recovery or a full check, and propagate validation errors.
+    pub(crate) fn from_row(it: Unverified, boot: Boot) -> Result<Result<Verified, Unverified>, StoreError> {
         if boot.proof(&it.seg) == ProofKind::Check || it.len() != it.seg.file_len() {
-            return Err(it);
+            return Ok(Err(it));
         }
-        // A same-length file can have a rotted offset. Reject framing and index
-        // bytes as payloads before lending the mapping. Scrub checks the CRC.
+        // Equal lengths do not rule out a swapped file or a damaged index.
+        // Bind both ends to the manifest before trusting its index geometry.
         let bytes = it.map.bytes();
+        let claimed = SegmentId(it.seg.digest);
+        let described = bytes.get(..HEADER).zip(bytes.get(bytes.len().saturating_sub(FOOTER)..))
+            .and_then(|(head, foot)| format::describe(head, foot, it.len()));
         let run = it.seg.run(bytes);
-        if run.len() / ENTRY != it.seg.count.widen_to::<usize>() || run.chunks_exact(ENTRY).any(|row| {
-            let Ok(entry) = Entry::decode(row) else { return true };
-            // A 40-bit place in units of ALIGN plus a u32 length fits in u64.
-            entry.at < HEADER.widen_to::<u64>() || entry.at + u64::from(entry.len) > it.seg.index_at
-        }) {
-            return Err(it);
+        if described != Some(format::Described {
+            digest: it.seg.digest, namespace: it.seg.namespace, count: it.seg.count, index_at: it.seg.index_at,
+        }) || format::temperature(bytes) != Some(it.seg.temperature) || run.len() / ENTRY != it.seg.count.widen_to::<usize>() {
+            return Err(StoreError::Layout { segment: claimed, what: "mapped segment framing disagrees with its manifest row", at: 0 });
         }
-        Ok(Self::from_proof(it, boot))
+        format::check_index(run, it.seg.index_at, claimed, &Serial, SIDECAR_ALLOC)?;
+        Ok(Ok(Self::from_proof(it, boot)))
     }
 
     /// The one full check of a segment of an earlier boot: its length, layout and the digest of
@@ -393,5 +388,41 @@ impl Verified {
             });
         }
         entry.len
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use blaze_ids::ContentId;
+    use blaze_keyed::{exec::RecordRef, kind::{Namespace, Tag}};
+
+    #[test]
+    fn recorded_and_sealed_rows_reject_substituted_files_and_damaged_indexes() {
+        let first = RecordRef { key: ContentId([1; 32]), tag: Tag(1) };
+        let second = RecordRef { key: ContentId([2; 32]), tag: Tag(1) };
+        let mut bytes = Vec::new_in(SIDECAR_ALLOC);
+        let desc = format::seal_segment(Namespace::LOCAL, &[(first, b"a"), (second, b"b")], &mut bytes).unwrap();
+        let mut seg = Segment::of(&desc, u64::try_from(bytes.len()).unwrap());
+        seg.boot = 1;
+        seg.sealed = true;
+        let mut swapped = Vec::new_in(SIDECAR_ALLOC);
+        format::seal_segment(Namespace::LOCAL, &[(first, b"x"), (second, b"y")], &mut swapped).unwrap();
+        assert_eq!(bytes.len(), swapped.len());
+        let at = usize::try_from(desc.index_at).unwrap();
+        let mut duplicate = bytes.clone();
+        duplicate.copy_within(at..at + 32, at + ENTRY);
+        let mut overlap = bytes.clone();
+        overlap.copy_within(at + 32..at + 40, at + ENTRY + 32);
+        for boot in [Boot(1), Boot(2)] {
+            let prove = |data: &[u8]| {
+                let file = FileName::new("seg").unwrap();
+                Verified::from_row(Unverified::new(seg, file, Mapping::copy(data)), boot)
+            };
+            assert!(matches!(prove(&bytes), Ok(Ok(_))));
+            for bad in [&swapped, &duplicate, &overlap] {
+                assert!(matches!(prove(bad), Err(StoreError::Layout { .. })));
+            }
+        }
     }
 }

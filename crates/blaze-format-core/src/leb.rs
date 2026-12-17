@@ -340,13 +340,26 @@ pub fn read_i64(bytes: &[u8], at: &mut usize) -> Result<i64, LebError> {
     Ok(value)
 }
 
+/// A fifth continuation byte already proves overflow, even without a terminator.
+#[inline]
+fn decode_32<T>(
+    bytes: &[u8],
+    at: usize,
+    decode: impl FnOnce(&[u8]) -> Result<(T, usize), LebError>,
+) -> Result<(T, usize), LebError> {
+    let rest = bytes.get(at..).ok_or(LebError::Truncated)?;
+    match decode(rest) {
+        Err(LebError::Truncated) if rest.len() >= PADDED => Err(LebError::Overflow),
+        Ok((_, len)) if len > PADDED => Err(LebError::Overflow),
+        Err(error) => Err(error),
+        Ok(decoded) => Ok(decoded),
+    }
+}
+
 /// Reads an unsigned value of at most 5 bytes and 32 bits, as wasm's `u32`.
 #[inline]
 pub fn read_u32(bytes: &[u8], at: &mut usize) -> Result<u32, LebError> {
-    let (value, len) = decode_u64(bytes.get(*at..).ok_or(LebError::Truncated)?)?;
-    if len > PADDED {
-        return Err(LebError::Overflow);
-    }
+    let (value, len) = decode_32(bytes, *at, decode_u64)?;
     let value = u32::try_from(value)?;
     *at += len;
     Ok(value)
@@ -355,10 +368,7 @@ pub fn read_u32(bytes: &[u8], at: &mut usize) -> Result<u32, LebError> {
 /// Reads a signed value of at most 5 bytes and 32 bits, as wasm's `i32`.
 #[inline]
 pub fn read_i32(bytes: &[u8], at: &mut usize) -> Result<i32, LebError> {
-    let (value, len) = decode_i64(bytes.get(*at..).ok_or(LebError::Truncated)?)?;
-    if len > PADDED {
-        return Err(LebError::Overflow);
-    }
+    let (value, len) = decode_32(bytes, *at, decode_i64)?;
     let value = i32::try_from(value)?;
     *at += len;
     Ok(value)
@@ -383,6 +393,22 @@ pub fn skip(bytes: &[u8], at: &mut usize) -> Result<(), LebError> {
     };
     *at += len;
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn continuation_past_bit_31_is_overflow_without_a_terminator() {
+    let bytes = [0x80; MAX_LEN];
+    for count in 1..MAX_LEN {
+        let mut at = 1;
+        let error = if count < PADDED { LebError::Truncated } else { LebError::Overflow };
+        assert_eq!(read_u32(&bytes[..=count], &mut at), Err(error));
+        assert_eq!(at, 1);
+        assert_eq!(read_i32(&bytes[..=count], &mut at), Err(error));
+        assert_eq!(at, 1);
+    }
+    assert_eq!(read_u32(&padded_u32(1), &mut 0), Ok(1));
+    assert_eq!(read_i32(&padded_i32(-1), &mut 0), Ok(-1));
 }
 
 #[cfg(test)]
