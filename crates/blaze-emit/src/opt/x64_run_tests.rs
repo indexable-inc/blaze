@@ -472,6 +472,32 @@ fn x64_float_predicates_match_lir_on_ordered_and_unordered_inputs() {
 
 #[test]
 fn x64_scalar_minmax_quiets_signaling_nans() {
+    fn exercise<F: Copy + From<f32>, B: Eq + core::fmt::Debug>(
+        run: extern "C" fn(F, F) -> F,
+        op: Op,
+        tier: OptTier,
+        snan: F,
+        bits: fn(F) -> B,
+        quiet: fn(F) -> bool,
+    ) {
+        let ty = core::any::type_name::<F>();
+        for rhs in [snan, F::from(f32::NAN)] {
+            assert!(quiet(run(snan, rhs)), "{op:?} {ty} {tier:?}");
+        }
+        let (zero, neg_zero) = (F::from(0.0), F::from(-0.0));
+        for result in [run(snan, neg_zero), run(neg_zero, snan)] {
+            if matches!(op, Op::FminNum | Op::FmaxNum) {
+                assert_eq!(bits(result), bits(neg_zero));
+            } else {
+                assert!(quiet(result));
+            }
+        }
+        let expected = if matches!(op, Op::Fminimum | Op::FminNum) { neg_zero } else { zero };
+        for result in [run(zero, neg_zero), run(neg_zero, zero)] {
+            assert_eq!(bits(result), bits(expected), "{op:?} {ty} {tier:?}");
+        }
+    }
+
     let alloc = test_alloc();
     for ty in [Ty::F32, Ty::F64] {
         for op in [Op::FminNum, Op::FmaxNum, Op::Fminimum, Op::Fmaximum] {
@@ -490,33 +516,15 @@ fn x64_scalar_minmax_quiets_signaling_nans() {
                     f.verified(), &NoNames, LINUX_X64, tier, CallMode::GotSlot, alloc,
                 ).unwrap();
                 let exec = place_x64(&code).unwrap();
-                macro_rules! exercise {
-                    ($float:ty, $quiet:expr) => {{
-                        // SAFETY: the placed SysV function takes two scalars and returns the same type.
-                        let run: extern "C" fn($float, $float) -> $float = unsafe { exec.as_fn() };
-                        let snan = <$float>::from_bits(<$float>::INFINITY.to_bits() | 1);
-                        for rhs in [snan, <$float>::NAN] {
-                            let result = run(snan, rhs);
-                            assert!(result.is_nan() && result.to_bits() & $quiet != 0, "{op:?} {ty:?} {tier:?}");
-                        }
-                        let neg_zero: $float = -0.0;
-                        for result in [run(snan, neg_zero), run(neg_zero, snan)] {
-                            if matches!(op, Op::FminNum | Op::FmaxNum) {
-                                assert_eq!(result.to_bits(), neg_zero.to_bits());
-                            } else {
-                                assert!(result.is_nan() && result.to_bits() & $quiet != 0);
-                            }
-                        }
-                        let expected: $float = if matches!(op, Op::Fminimum | Op::FminNum) { -0.0 } else { 0.0 };
-                        for result in [run(0.0, -0.0), run(-0.0, 0.0)] {
-                            assert_eq!(result.to_bits(), expected.to_bits(), "{op:?} {ty:?} {tier:?}");
-                        }
-                    }};
-                }
+                // SAFETY: the SysV signature has two parameters and a result of exactly ty.
                 if ty == Ty::F32 {
-                    exercise!(f32, 1u32 << 22);
+                    let run: extern "C" fn(f32, f32) -> f32 = unsafe { exec.as_fn() };
+                    exercise(run, op, tier, f32::from_bits(f32::INFINITY.to_bits() | 1),
+                        f32::to_bits, |v| v.is_nan() && v.to_bits() & (1 << 22) != 0);
                 } else {
-                    exercise!(f64, 1u64 << 51);
+                    let run: extern "C" fn(f64, f64) -> f64 = unsafe { exec.as_fn() };
+                    exercise(run, op, tier, f64::from_bits(f64::INFINITY.to_bits() | 1),
+                        f64::to_bits, |v| v.is_nan() && v.to_bits() & (1 << 51) != 0);
                 }
             }
         }
@@ -525,11 +533,40 @@ fn x64_scalar_minmax_quiets_signaling_nans() {
 
 #[test]
 fn x64_unary_rounding_matches_ieee_at_ties_and_adjacent_values() {
+    fn check<F: Copy + core::ops::Neg<Output = F> + core::fmt::LowerExp, B: Eq>(
+        run: extern "C" fn(F) -> F,
+        round: fn(F) -> F,
+        op: Op,
+        features: u64,
+        bits: fn(F) -> B,
+        is_nan: fn(F) -> bool,
+        magnitudes: [F; 13],
+    ) {
+        let ty = core::any::type_name::<F>();
+        for magnitude in magnitudes {
+            for v in [magnitude, -magnitude] {
+                let want = round(v);
+                let got = run(v);
+                assert!(
+                    bits(got) == bits(want) || (is_nan(got) && is_nan(want)),
+                    "{op:?}({v:e}) {ty} features={features:#x}: {got:e} vs {want:e}",
+                );
+            }
+        }
+    }
+
+    let ops: [(Op, fn(f32) -> f32, fn(f64) -> f64); 5] = [
+        (Op::Fround, f32::round, f64::round),
+        (Op::Floor, f32::floor, f64::floor),
+        (Op::Ceil, f32::ceil, f64::ceil),
+        (Op::Ftrunc, f32::trunc, f64::trunc),
+        (Op::Nearest, f32::round_ties_even, f64::round_ties_even),
+    ];
     let alloc = test_alloc();
     for features in [0, Machine::AVX2] {
         let machine = Machine { features, ..LINUX_X64 };
         for ty in [Ty::F32, Ty::F64] {
-            for op in [Op::Fround, Op::Floor, Op::Ceil, Op::Ftrunc, Op::Nearest] {
+            for (op, round32, round64) in ops {
                 let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
                 let sig = b.sig(Conv::C, Variadic::No, &[Param::of(ty)], &[Param::of(ty)]);
                 b.set_signature(sig);
@@ -551,43 +588,25 @@ fn x64_unary_rounding_matches_ieee_at_ties_and_adjacent_values() {
                         continue;
                     }
                     let exec = place_x64(&code).unwrap();
-                    macro_rules! check {
-                        ($float:ty, $integral:expr) => {{
-                            // SAFETY: the placed SysV function takes and returns this exact scalar type.
-                            let run: extern "C" fn($float) -> $float = unsafe { exec.as_fn() };
-                            let half: $float = 0.5;
-                            let integral: $float = $integral;
-                            for magnitude in [
-                                0.0, <$float>::from_bits(1), half.next_down(), half, half.next_up(),
-                                1.5, 2.5, 3.75, integral.next_down(), integral, <$float>::MAX,
-                                <$float>::INFINITY, <$float>::NAN,
-                            ] {
-                                for v in [magnitude, -magnitude] {
-                                    let want = if op == Op::Fround {
-                                        v.round()
-                                    } else if op == Op::Floor {
-                                        v.floor()
-                                    } else if op == Op::Ceil {
-                                        v.ceil()
-                                    } else if op == Op::Ftrunc {
-                                        v.trunc()
-                                    } else {
-                                        assert_eq!(op, Op::Nearest);
-                                        v.round_ties_even()
-                                    };
-                                    let got = run(v);
-                                    assert!(
-                                        got.to_bits() == want.to_bits() || (got.is_nan() && want.is_nan()),
-                                        "{op:?}({v:e}) {ty:?} features={features:#x}: {got:e} vs {want:e}",
-                                    );
-                                }
-                            }
-                        }};
-                    }
+                    // SAFETY: the placed SysV function takes and returns exactly ty.
                     if ty == Ty::F64 {
-                        check!(f64, 4503599627370496.0);
+                        let run: extern "C" fn(f64) -> f64 = unsafe { exec.as_fn() };
+                        let half = 0.5_f64;
+                        let integral = 4503599627370496.0_f64;
+                        check(run, round64, op, features, f64::to_bits, f64::is_nan, [
+                            0.0, f64::from_bits(1), half.next_down(), half, half.next_up(),
+                            1.5, 2.5, 3.75, integral.next_down(), integral, f64::MAX,
+                            f64::INFINITY, f64::NAN,
+                        ]);
                     } else {
-                        check!(f32, 8388608.0);
+                        let run: extern "C" fn(f32) -> f32 = unsafe { exec.as_fn() };
+                        let half = 0.5_f32;
+                        let integral = 8388608.0_f32;
+                        check(run, round32, op, features, f32::to_bits, f32::is_nan, [
+                            0.0, f32::from_bits(1), half.next_down(), half, half.next_up(),
+                            1.5, 2.5, 3.75, integral.next_down(), integral, f32::MAX,
+                            f32::INFINITY, f32::NAN,
+                        ]);
                     }
                 }
             }

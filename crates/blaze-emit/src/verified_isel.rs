@@ -49,7 +49,8 @@ pub struct VerifiedIselSpec {
 
 /// Authoritative 21-rule table matching `BlazeSemantics.TransVal.verifiedIselRules` 1-to-1
 /// (`verifiedIselRules_count : verifiedIselRules.length = 21`).
-pub const VERIFIED_AARCH64_ISEL_RULES: &[VerifiedIselSpec] = &[
+pub const VERIFIED_AARCH64_ISEL_RULES: &[VerifiedIselSpec] = &RULES;
+const RULES: [VerifiedIselSpec; VerifiedIselRuleId::COUNT] = [
     VerifiedIselSpec {
         name: "mov_reg",
         air_pattern: "assign dst (var x)",
@@ -233,13 +234,62 @@ impl VerifiedIselRuleId {
     /// Index into [`VERIFIED_AARCH64_ISEL_RULES`] (`0..21`).
     #[inline]
     pub const fn index(self) -> usize {
-        self as usize
+        self.entry().0
     }
 
     /// Declarative spec and Lean theorem provenance.
     #[inline]
     pub const fn spec(self) -> &'static VerifiedIselSpec {
-        &VERIFIED_AARCH64_ISEL_RULES[self as usize]
+        self.entry().1
+    }
+
+    const fn entry(self) -> (usize, &'static VerifiedIselSpec) {
+        let [
+            mov_reg,
+            const_u16,
+            add_reg,
+            add_imm12,
+            add_nuw_reg,
+            sub_reg,
+            sub_imm12,
+            mul_reg,
+            and_reg,
+            or_reg,
+            xor_reg,
+            shl_reg,
+            shl_const,
+            lshr_reg,
+            lshr_const,
+            ashr_reg,
+            udiv_reg,
+            cmp_csel,
+            load64_base,
+            store64_base,
+            assume_erase,
+        ] = &RULES;
+        match self {
+            Self::MovReg => (0, mov_reg),
+            Self::ConstU16 => (1, const_u16),
+            Self::AddReg => (2, add_reg),
+            Self::AddImm12 => (3, add_imm12),
+            Self::AddNuwReg => (4, add_nuw_reg),
+            Self::SubReg => (5, sub_reg),
+            Self::SubImm12 => (6, sub_imm12),
+            Self::MulReg => (7, mul_reg),
+            Self::AndReg => (8, and_reg),
+            Self::OrReg => (9, or_reg),
+            Self::XorReg => (10, xor_reg),
+            Self::ShlReg => (11, shl_reg),
+            Self::ShlConst => (12, shl_const),
+            Self::LshrReg => (13, lshr_reg),
+            Self::LshrConst => (14, lshr_const),
+            Self::AshrReg => (15, ashr_reg),
+            Self::UdivReg => (16, udiv_reg),
+            Self::CmpCsel => (17, cmp_csel),
+            Self::Load64Base => (18, load64_base),
+            Self::Store64Base => (19, store64_base),
+            Self::AssumeErase => (20, assume_erase),
+        }
     }
 
     /// Canonical rule name.
@@ -300,29 +350,28 @@ const _: () = {
         if a.len() != b.len() {
             return false;
         }
-        let mut i = 0;
-        while i < a.len() {
-            if a[i] != b[i] {
+        let (mut left, mut right) = (a, b);
+        while let (Some((x, xs)), Some((y, ys))) = (left.split_first(), right.split_first()) {
+            if *x != *y {
                 return false;
             }
-            i += 1;
+            left = xs;
+            right = ys;
         }
         true
     }
 
-    assert!(VERIFIED_AARCH64_ISEL_RULES.len() == VerifiedIselRuleId::COUNT);
-    let mut i = 0;
-    while i < VERIFIED_AARCH64_ISEL_RULES.len() {
-        let r = &VERIFIED_AARCH64_ISEL_RULES[i];
+    let mut rules = VERIFIED_AARCH64_ISEL_RULES;
+    while let Some((r, rest)) = rules.split_first() {
         assert!(!r.name.is_empty());
-        assert!((r.word_count as usize) <= MAX_WORDS_PER_RULE);
+        assert!(blaze_own::blaze_int::Cast::<u8, usize>::widen(r.word_count) <= MAX_WORDS_PER_RULE);
         assert!(bytes_eq(r.lean_proof.as_bytes(), MASTER_LOWERING_THEOREM.as_bytes()));
-        let mut j = i + 1;
-        while j < VERIFIED_AARCH64_ISEL_RULES.len() {
-            assert!(!bytes_eq(r.name.as_bytes(), VERIFIED_AARCH64_ISEL_RULES[j].name.as_bytes()));
-            j += 1;
+        let mut others = rest;
+        while let Some((other, tail)) = others.split_first() {
+            assert!(!bytes_eq(r.name.as_bytes(), other.name.as_bytes()));
+            others = tail;
         }
-        i += 1;
+        rules = rest;
     }
 };
 
@@ -356,24 +405,34 @@ pub enum VerifiedIselShape {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VerifiedIselWords {
     pub rule: VerifiedIselRuleId,
-    words: [u32; MAX_WORDS_PER_RULE],
-    len: u8,
+    words: Encoding,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Encoding {
+    Empty,
+    One([u32; 1]),
+    Two([u32; 2]),
 }
 
 impl VerifiedIselWords {
     #[inline]
-    pub fn as_slice(&self) -> &[u32] {
-        &self.words[..usize::from(self.len)]
+    pub const fn as_slice(&self) -> &[u32] {
+        match &self.words {
+            Encoding::Empty => &[],
+            Encoding::One(words) => words,
+            Encoding::Two(words) => words,
+        }
     }
 
     #[inline]
     pub const fn len(&self) -> usize {
-        self.len as usize
+        self.as_slice().len()
     }
 
     #[inline]
     pub const fn is_empty(&self) -> bool {
-        self.len == 0
+        self.as_slice().is_empty()
     }
 }
 
@@ -401,7 +460,7 @@ impl fmt::Display for VerifiedIselError {
 #[inline]
 const fn check_gpr(reg: u8) -> Result<enc::Reg, VerifiedIselError> {
     if reg <= MAX_VERIFIED_GPR {
-        Ok(reg as enc::Reg)
+        Ok(blaze_own::blaze_int::Cast::<u8, u32>::widen(reg))
     } else {
         Err(VerifiedIselError::InvalidRegister { reg })
     }
@@ -410,7 +469,7 @@ const fn check_gpr(reg: u8) -> Result<enc::Reg, VerifiedIselError> {
 #[inline]
 const fn check_any_reg(reg: u8) -> Result<enc::Reg, VerifiedIselError> {
     if reg <= 31 {
-        Ok(reg as enc::Reg)
+        Ok(blaze_own::blaze_int::Cast::<u8, u32>::widen(reg))
     } else {
         Err(VerifiedIselError::InvalidRegister { reg })
     }
@@ -513,11 +572,11 @@ pub const fn select_verified_rule_for_lir_op(
 /// Called live by [`crate::opt::emit_with_opt_tier`] to report verified ISel coverage telemetry.
 pub fn count_verified_isel_ops(view: View<'_>) -> u32 {
     let mut matched = 0u32;
-    for inst in 0..view.len() {
+    for (id, inst) in (0u32..).zip(0..view.len()) {
         let op = view.op(inst);
         // Register and immediate forms both count. Only Iconst and Select
         // require a particular operand shape to have any matching rule.
-        let small = op == Op::Iconst && view.data[inst] <= u32::from(u16::MAX);
+        let small = op == Op::Iconst && view.data.get(inst).is_some_and(|&v| v <= u32::from(u16::MAX));
         let cmp = op == Op::Select && view.op(view.operands(inst).value().index()) == Op::Icmp;
         let Some(rule) = select_verified_rule_for_lir_op(op, view.flags(inst), false, small, cmp) else {
             continue;
@@ -527,7 +586,7 @@ pub fn count_verified_isel_ops(view: View<'_>) -> u32 {
             Rule::AssumeErase => true,
             Rule::Load64Base | Rule::Store64Base => {
                 let mut operands = view.operands(inst);
-                let value = if rule == Rule::Store64Base { operands.value() } else { Value(inst as u32) };
+                let value = if rule == Rule::Store64Base { operands.value() } else { Value(id) };
                 let _ptr = operands.value();
                 let ty = view.ty(value);
                 ty.is_scalar() && ty.bits(view.head.ptr_bits) == 64 && operands.offset() == 0
@@ -536,7 +595,7 @@ pub fn count_verified_isel_ops(view: View<'_>) -> u32 {
             | Rule::SubReg | Rule::SubImm12 | Rule::MulReg | Rule::AndReg | Rule::OrReg | Rule::XorReg
             | Rule::ShlReg | Rule::ShlConst | Rule::LshrReg | Rule::LshrConst | Rule::AshrReg
             | Rule::UdivReg | Rule::CmpCsel => {
-                let ty = view.ty(Value(inst as u32));
+                let ty = view.ty(Value(id));
                 ty.is_scalar() && ty.is_int() && ty.bits(view.head.ptr_bits) == 64
             }
         };
@@ -557,13 +616,11 @@ pub fn emit_verified_a64_words(
 ) -> Result<VerifiedIselWords, VerifiedIselError> {
     let one = |rule: VerifiedIselRuleId, w0: u32| VerifiedIselWords {
         rule,
-        words: [w0, 0],
-        len: 1,
+        words: Encoding::One([w0]),
     };
     let two = |rule: VerifiedIselRuleId, w0: u32, w1: u32| VerifiedIselWords {
         rule,
-        words: [w0, w1],
-        len: 2,
+        words: Encoding::Two([w0, w1]),
     };
 
     match shape {
@@ -690,8 +747,7 @@ pub fn emit_verified_a64_words(
         )),
         VerifiedIselShape::AssumeErase => Ok(VerifiedIselWords {
             rule: VerifiedIselRuleId::AssumeErase,
-            words: [0, 0],
-            len: 0,
+            words: Encoding::Empty,
         }),
     }
 }
@@ -751,14 +807,10 @@ pub fn emit_verified_sequence(
     let mut pos = 0usize;
     for &shape in shapes {
         let emitted = emit_verified_a64_words(shape)?;
-        debug_assert_eq!(emitted.len(), usize::from(emitted.rule.word_count()));
-        if pos + emitted.len() > out.len() {
-            return Err(VerifiedIselError::OutputBufferFull { limit: out.len() });
-        }
-        for &w in emitted.as_slice() {
-            out[pos] = w;
-            pos += 1;
-        }
+        let end = pos + emitted.len();
+        let full = VerifiedIselError::OutputBufferFull { limit: out.len() };
+        out.get_mut(pos..end).ok_or(full)?.copy_from_slice(emitted.as_slice());
+        pos = end;
     }
     Ok(pos)
 }

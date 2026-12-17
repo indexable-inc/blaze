@@ -8,7 +8,7 @@ use blaze_lir::{
     Block, Op, Ty, View,
     func::{Conv, ParamKind, Sig, SigId},
 };
-use blaze_own::{Alloc, Vec};
+use blaze_own::{Alloc, BrandedAlloc, LinearGuard, Vec, cap::BrandedVec};
 
 use super::{
     lir_helpers::{for_each_edge, for_each_succ},
@@ -20,96 +20,121 @@ fn frame_address(op: Op) -> bool {
 }
 
 /// Extend a set of blocks to all their successors, including unwind, asm labels and switch cases.
-fn flood_blocks(view: &View<'_>, marked: &mut [bool], work: &mut Vec<usize, Alloc<'_>>) {
+fn flood_blocks<'id>(
+    view: &View<'_>,
+    marked: &mut [bool],
+    work: &mut BrandedVec<'id, usize>,
+    cx: &BrandedAlloc<'id, Alloc<'_>>,
+) -> Option<()> {
     while let Some(block) = work.pop() {
+        let mut complete = Some(());
         for_each_succ(view, block, |next| {
-            if !marked[next] {
-                marked[next] = true;
-                work.push(next);
+            let Some(mark) = marked.get_mut(next) else {
+                complete = None;
+                return;
+            };
+            if !*mark {
+                *mark = true;
+                work.push(cx, next);
             }
         });
+        complete?;
     }
+    Some(())
 }
 
 /// Mark where a frame pointer may have escaped by the end of a block. Implicit candidates
 /// are immediately followed by a return of just the call result (or nothing), so this includes
 /// escapes in the call itself and cannot include an unrelated later use in the same block.
 fn frame_escape_blocks<'a>(view: &View<'_>, alloc: Alloc<'a>) -> Vec<bool, Alloc<'a>> {
-    let mut reachable = Vec::from_elem_in(false, view.blocks(), alloc);
-    let mut work = Vec::new_in(alloc);
-    reachable[0] = true;
-    work.push(0);
-    flood_blocks(view, &mut reachable, &mut work);
+    // Any incomplete traversal disables implicit tail calls for the entire function.
+    BrandedAlloc::scope(alloc, |cx| {
+        let mut reachable = LinearGuard::new(BrandedVec::from_elem_in(cx, false, view.blocks()), |v| v.free(cx));
+        let mut work = LinearGuard::new(BrandedVec::new(), |v| v.free(cx));
+        *reachable.first_mut()? = true;
+        work.push(cx, 0);
+        flood_blocks(view, &mut reachable, &mut work, cx)?;
 
-    // Index only provenance-preserving uses. Each edge is visited at most once, even for
-    // loop-carried block arguments or a definition laid out after its uses.
-    let mut taint = Vec::from_elem_in(false, view.len(), alloc);
-    let mut head = Vec::from_elem_in(usize::MAX, view.len(), alloc);
-    let mut edges: Vec<(usize, usize), Alloc<'a>> = Vec::new_in(alloc);
-    let mut link = |from: usize, to: usize| {
-        edges.push((to, head[from]));
-        head[from] = edges.len() - 1;
-    };
-    let mut escaped = Vec::from_elem_in(false, view.blocks(), alloc);
-    for b in 0..view.blocks() {
-        if !reachable[b] {
-            continue;
-        }
-        for inst in view.block(Block(u32_of(b))) {
-            let op = view.op(inst);
-            if frame_address(op) {
-                taint[inst] = true;
-                work.push(inst);
-            } else if matches!(op, Op::PtrAdd | Op::PtrWithAddr | Op::Freeze) {
-                link(view.operands(inst).value().index(), inst);
-            } else if op == Op::Select {
-                let mut args = view.operands(inst);
-                args.value();
-                link(args.value().index(), inst);
-                link(args.value().index(), inst);
-            } else if matches!(op, Op::Jump | Op::Br | Op::Switch) {
-                for_each_edge(view, inst, |to, at, n| {
-                    let first = view.block(Block(to)).start;
-                    for k in 0..n {
-                        link(idx(view.extra[at + k]), first + k);
+        // Index only provenance-preserving uses. Each edge is visited at most once, even for
+        // loop-carried block arguments or a definition laid out after its uses.
+        let mut taint = LinearGuard::new(BrandedVec::from_elem_in(cx, false, view.len()), |v| v.free(cx));
+        let mut head = LinearGuard::new(BrandedVec::from_elem_in(cx, usize::MAX, view.len()), |v| v.free(cx));
+        let mut edges = LinearGuard::new(BrandedVec::new(), |v| v.free(cx));
+        let mut link = |from: usize, to: usize| {
+            let slot = head.get_mut(from)?;
+            let next = edges.len();
+            edges.push(cx, (to, *slot));
+            *slot = next;
+            Some(())
+        };
+        let mut escaped = Vec::from_elem_in(false, view.blocks(), alloc);
+        for (b, (&reach, escape)) in reachable.iter().zip(escaped.iter_mut()).enumerate() {
+            if !reach {
+                continue;
+            }
+            for inst in view.block(Block(u32_of(b))) {
+                let op = view.op(inst);
+                if frame_address(op) {
+                    *taint.get_mut(inst)? = true;
+                    work.push(cx, inst);
+                } else if matches!(op, Op::PtrAdd | Op::PtrWithAddr | Op::Freeze) {
+                    link(view.operands(inst).value().index(), inst)?;
+                } else if op == Op::Select {
+                    let mut args = view.operands(inst);
+                    args.value();
+                    link(args.value().index(), inst)?;
+                    link(args.value().index(), inst)?;
+                } else if matches!(op, Op::Jump | Op::Br | Op::Switch) {
+                    let mut complete = Some(());
+                    for_each_edge(view, inst, |to, at, n| {
+                        let first = view.block(Block(to)).start;
+                        complete = complete.and_then(|()| {
+                            let args = view.extra.get(at..at.checked_add(n)?)?;
+                            for (k, &value) in args.iter().enumerate() {
+                                link(idx(value), first.checked_add(k)?)?;
+                            }
+                            Some(())
+                        });
+                    });
+                    complete?;
+                } else if matches!(op, Op::Asm | Op::AsmBr) {
+                    // Assembly can publish SP or FP without an explicit pointer operand.
+                    *escape = true;
+                } else if op == Op::TargetIntrinsic {
+                    // va_start can publish a pointer into the register save area without
+                    // taking a SlotAddr operand.
+                    let name = view.intrinsic_name(view.operands(inst).intrinsic());
+                    if name == b"blaze.va_start"
+                        || name == b"blaze.va_start_aapcs64"
+                        || name == b"blaze.va_start_sysv64"
+                    {
+                        *escape = true;
                     }
-                });
-            } else if matches!(op, Op::Asm | Op::AsmBr) {
-                // Assembly can publish SP or FP without an explicit pointer operand.
-                escaped[b] = true;
-            } else if op == Op::TargetIntrinsic {
-                // va_start can publish a pointer into the register save area without
-                // taking a SlotAddr operand.
-                let name = view.intrinsic_name(view.operands(inst).intrinsic());
-                if name == b"blaze.va_start"
-                    || name == b"blaze.va_start_aapcs64"
-                    || name == b"blaze.va_start_sysv64"
-                {
-                    escaped[b] = true;
                 }
             }
         }
-    }
-    while let Some(value) = work.pop() {
-        let mut edge = head[value];
-        while let Some(&(to, next)) = edges.get(edge) {
-            if !taint[to] {
-                taint[to] = true;
-                work.push(to);
+        while let Some(value) = work.pop() {
+            let mut edge = *head.get(value)?;
+            while let Some(&(to, next)) = edges.get(edge) {
+                let mark = taint.get_mut(to)?;
+                if !*mark {
+                    *mark = true;
+                    work.push(cx, to);
+                }
+                edge = next;
             }
-            edge = next;
         }
-    }
 
-    // Seed the flood at the escaping use, not the address definition or phi edge.
-    for b in 0..view.blocks() {
-        if reachable[b] && (escaped[b] || view.block(Block(u32_of(b))).any(|i| escapes_frame(view, i, &taint))) {
-            escaped[b] = true;
-            work.push(b);
+        // Seed the flood at the escaping use, not the address definition or phi edge.
+        for (b, (&reach, escape)) in reachable.iter().zip(escaped.iter_mut()).enumerate() {
+            if reach && (*escape || view.block(Block(u32_of(b))).any(|i| escapes_frame(view, i, &taint))) {
+                *escape = true;
+                work.push(cx, b);
+            }
         }
-    }
-    flood_blocks(view, &mut escaped, &mut work);
-    escaped
+        flood_blocks(view, &mut escaped, &mut work, cx)?;
+        Some(escaped)
+    }).unwrap_or_else(|| Vec::from_elem_in(true, view.blocks(), alloc))
 }
 
 fn escapes_frame(view: &View<'_>, inst: usize, taint: &[bool]) -> bool {
@@ -121,20 +146,20 @@ fn escapes_frame(view: &View<'_>, inst: usize, taint: &[bool]) -> bool {
         // Storing the pointer itself escapes, even into another local slot. Merely
         // accessing memory through it does not. Branch arguments propagate above.
         Op::Store | Op::AtomicStore | Op::MaskedStore | Op::Select | Op::Br | Op::Switch => {
-            taint[args.value().index()]
+            taint.get(args.value().index()).copied().unwrap_or(true)
         }
         Op::PtrAdd | Op::PtrWithAddr => {
             args.value();
-            taint[args.value().index()]
+            taint.get(args.value().index()).copied().unwrap_or(true)
         }
         Op::Memcpy | Op::Memmove | Op::Memcmp => {
             args.value();
             args.value();
-            taint[args.value().index()]
+            taint.get(args.value().index()).copied().unwrap_or(true)
         }
         Op::Memset => {
             args.value();
-            taint[args.value().index()] || taint[args.value().index()]
+            taint.get(args.value().index()).copied().unwrap_or(true) || taint.get(args.value().index()).copied().unwrap_or(true)
         }
         // Conservatively treat all remaining uses as escapes, including exposure,
         // casts, calls (also indirect callees), invokes, atomics, asm and returns.
@@ -159,7 +184,7 @@ fn escapes_frame(view: &View<'_>, inst: usize, taint: &[bool]) -> bool {
         | Op::SubgroupOp | Op::GpuBuiltin | Op::GpuDiscard | Op::GpuDeriv | Op::TexSample | Op::RayQuery
         | Op::StackRestore | Op::DynAlloca => {
             let mut escapes = false;
-            view.each_value(inst, |v| escapes |= taint[idx(v)]);
+            view.each_value(inst, |v| escapes |= taint.get(idx(v)).copied().unwrap_or(true));
             escapes
         }
     }
@@ -384,10 +409,12 @@ fn tail_call_sites<'a>(
         if !returns_call {
             continue;
         }
-        if may_escape && escaped.get_or_insert_with(|| frame_escape_blocks(view, alloc))[b] {
+        if may_escape && escaped.get_or_insert_with(|| frame_escape_blocks(view, alloc)).get(b).copied().unwrap_or(true) {
             continue;
         }
-        is_tail[prev] = true;
+        if let Some(site) = is_tail.get_mut(prev) {
+            *site = true;
+        }
     }
     is_tail
 }

@@ -80,25 +80,29 @@ fn float_comparisons_follow_nan() {
 /// out of range saturates; integer to float is the closest float; `f64` to `f32` the closest.
 #[test]
 fn float_casts_saturate_and_round() {
-    macro_rules! to_int {
-        ($t:ty, $ty:expr, $op:expr, $ext:expr) => {{
-            let ret = blaze_lir::builder::Param { ext: $ext, ..blaze_lir::builder::Param::of($ty) };
-            let f = place(&one(&[Ty::F64], ret, |b, v| b.convert($op, Flags::NONE, $ty, v[0])));
-            // SAFETY: an emitted C function of this signature, mapped while `f` lives.
-            let g = unsafe { f.as_fn::<extern "C" fn(f64) -> $t>() };
-            for a in SAMPLES {
-                assert_eq!(g(a), a as $t, "{a} as {}", stringify!($t));
-            }
-        }};
+    use blaze_lir::func::Ext;
+
+    // T must have the C return convention selected by ty and ext.
+    unsafe fn to_int<T: Eq + core::fmt::Debug>(ty: Ty, op: Op, ext: Ext, cast: fn(f64) -> T) {
+        let ret = blaze_lir::builder::Param { ext, ..blaze_lir::builder::Param::of(ty) };
+        let f = place(&one(&[Ty::F64], ret, |b, v| b.convert(op, Flags::NONE, ty, v[0])));
+        // SAFETY: the caller supplies the return type and f lives through every call.
+        let g = unsafe { f.as_fn::<extern "C" fn(f64) -> T>() };
+        for a in SAMPLES {
+            assert_eq!(g(a), cast(a), "{a} as {}", core::any::type_name::<T>());
+        }
     }
-    to_int!(i8, Ty::I8, Op::FptoSi, blaze_lir::func::Ext::Sext);
-    to_int!(u8, Ty::I8, Op::FptoUi, blaze_lir::func::Ext::Zext);
-    to_int!(i16, Ty::I16, Op::FptoSi, blaze_lir::func::Ext::Sext);
-    to_int!(u16, Ty::I16, Op::FptoUi, blaze_lir::func::Ext::Zext);
-    to_int!(i32, Ty::I32, Op::FptoSi, blaze_lir::func::Ext::None);
-    to_int!(u32, Ty::I32, Op::FptoUi, blaze_lir::func::Ext::None);
-    to_int!(i64, Ty::I64, Op::FptoSi, blaze_lir::func::Ext::None);
-    to_int!(u64, Ty::I64, Op::FptoUi, blaze_lir::func::Ext::None);
+    // SAFETY: each Rust cast witnesses the result width and signedness of its LIR conversion.
+    unsafe {
+        to_int(Ty::I8, Op::FptoSi, Ext::Sext, |a| a as i8);
+        to_int(Ty::I8, Op::FptoUi, Ext::Zext, |a| a as u8);
+        to_int(Ty::I16, Op::FptoSi, Ext::Sext, |a| a as i16);
+        to_int(Ty::I16, Op::FptoUi, Ext::Zext, |a| a as u16);
+        to_int(Ty::I32, Op::FptoSi, Ext::None, |a| a as i32);
+        to_int(Ty::I32, Op::FptoUi, Ext::None, |a| a as u32);
+        to_int(Ty::I64, Op::FptoSi, Ext::None, |a| a as i64);
+        to_int(Ty::I64, Op::FptoUi, Ext::None, |a| a as u64);
+    }
     let from = place(&one(&[Ty::I64], Ty::F64, |b, v| b.convert(Op::SitoFp, Flags::NONE, Ty::F64, v[0])));
     let ufrom = place(&one(&[Ty::I32], Ty::F32, |b, v| b.convert(Op::UitoFp, Flags::NONE, Ty::F32, v[0])));
     let narrow = place(&one(&[Ty::F64], Ty::F32, |b, v| b.convert(Op::Fptrunc, Flags::NONE, Ty::F32, v[0])));
@@ -124,7 +128,7 @@ fn float_casts_saturate_and_round() {
 const WIDE: [u128; 8] = [
     0,
     1,
-    u64::MAX as u128,
+    (1 << 64) - 1,
     1 << 64,
     u128::MAX,
     1 << 127,
@@ -147,7 +151,7 @@ fn i128_arithmetic_crosses_in_even_register_pairs() {
         (Op::Xor, |a, b| a ^ b),
         (Op::Shl, |a, b| a << (b & 127)),
         (Op::Lshr, |a, b| a >> (b & 127)),
-        (Op::Ashr, |a, b| ((a as i128) >> (b & 127)) as u128),
+        (Op::Ashr, |a, b| (a.cast_signed() >> (b & 127)).cast_unsigned()),
     ];
     for (op, rust) in ops {
         let f = place(&one(&[Ty::I128, Ty::I64, Ty::I128], Ty::I128, |b, v| b.binary(op, Flags::NONE, v[0], v[2])));
@@ -168,9 +172,9 @@ fn i128_compares_and_casts() {
         (IntCond::Eq, |a, b| a == b),
         (IntCond::Ult, |a, b| a < b),
         (IntCond::Ugt, |a, b| a > b),
-        (IntCond::Sle, |a, b| (a as i128) <= (b as i128)),
-        (IntCond::Sge, |a, b| (a as i128) >= (b as i128)),
-        (IntCond::Slt, |a, b| (a as i128) < (b as i128)),
+        (IntCond::Sle, |a, b| a.cast_signed() <= b.cast_signed()),
+        (IntCond::Sge, |a, b| a.cast_signed() >= b.cast_signed()),
+        (IntCond::Slt, |a, b| a.cast_signed() < b.cast_signed()),
     ];
     for (cond, rust) in conds {
         let f = place(&one(&[Ty::I128, Ty::I128], Ty::I8, |b, v| {
@@ -197,7 +201,7 @@ fn i128_compares_and_casts() {
         )
     };
     assert_eq!(sext(-5), -5i128);
-    assert_eq!(trunc(WIDE[6]), WIDE[6] as u64);
+    assert_eq!(trunc(WIDE[6]), 0xfedc_ba98_7654_3210);
     assert_eq!(big(), WIDE[6]);
 }
 
@@ -207,7 +211,7 @@ const WIDE_OVERFLOW: [u128; 14] = [
     0,
     1,
     3,
-    u64::MAX as u128,
+    (1 << 64) - 1,
     1 << 63,
     1 << 64,
     (1 << 64) + 1,
@@ -226,16 +230,16 @@ const WIDE_OVERFLOW_OPS: [(Op, fn(u128, u128) -> (u128, bool)); 6] = [
     (Op::UsubOverflow, u128::overflowing_sub),
     (Op::UmulOverflow, u128::overflowing_mul),
     (Op::SaddOverflow, |a, b| {
-        let (value, overflow) = (a as i128).overflowing_add(b as i128);
-        (value as u128, overflow)
+        let (value, overflow) = a.cast_signed().overflowing_add(b.cast_signed());
+        (value.cast_unsigned(), overflow)
     }),
     (Op::SsubOverflow, |a, b| {
-        let (value, overflow) = (a as i128).overflowing_sub(b as i128);
-        (value as u128, overflow)
+        let (value, overflow) = a.cast_signed().overflowing_sub(b.cast_signed());
+        (value.cast_unsigned(), overflow)
     }),
     (Op::SmulOverflow, |a, b| {
-        let (value, overflow) = (a as i128).overflowing_mul(b as i128);
-        (value as u128, overflow)
+        let (value, overflow) = a.cast_signed().overflowing_mul(b.cast_signed());
+        (value.cast_unsigned(), overflow)
     }),
 ];
 
@@ -362,8 +366,8 @@ fn i128_saturating_and_bit_operations_match_rust() {
     let sat: [(Op, fn(u128, u128) -> u128); 4] = [
         (Op::UaddSat, |a, b| a.saturating_add(b)),
         (Op::UsubSat, |a, b| a.saturating_sub(b)),
-        (Op::SaddSat, |a, b| (a as i128).saturating_add(b as i128) as u128),
-        (Op::SsubSat, |a, b| (a as i128).saturating_sub(b as i128) as u128),
+        (Op::SaddSat, |a, b| a.cast_signed().saturating_add(b.cast_signed()).cast_unsigned()),
+        (Op::SsubSat, |a, b| a.cast_signed().saturating_sub(b.cast_signed()).cast_unsigned()),
     ];
     for (op, rust) in sat {
         let exec = place(&one(&[Ty::I128, Ty::I128], Ty::I128, |b, v| b.binary(op, Flags::NONE, v[0], v[1])));

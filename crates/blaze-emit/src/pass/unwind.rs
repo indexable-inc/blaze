@@ -58,12 +58,12 @@ pub(crate) struct Rows<A: Allocator> {
     cleanup: Vec<bool>,
     /// The resolved rows, in the order of their calls.
     rows: Vec<Row>,
-    alloc: Erased<A>,
+    pub(super) alloc: Erased<A>,
     /// The block being lowered ([`Pass::block_entry`]).
     current: usize,
 }
 
-impl<A: Allocator + Clone> Rows<A> {
+impl<A: Allocator> Rows<A> {
     pub(crate) fn new_in(alloc: A) -> Rows<A> {
         Rows { calls: Vec::new(), cleanup: Vec::new(), rows: Vec::new(), alloc: Erased::new(alloc), current: 0 }
     }
@@ -82,7 +82,10 @@ impl<A: Allocator> Rows<A> {
 
 /// Writes the frame word and the rows into `record` (emit_record's one hook).
 pub(crate) fn into_record<A: Allocator>(rows: &Rows<A>, record: &mut Emitted<'_>) -> Result<(), EmitError> using alloc: blaze_own::Alloc<'_> {
-    record.frame = Frame::PLAIN.word().map_err(|_| EmitError::Record { why: "the frame word of the plain frame" })?;
+    let Ok(word) = Frame::PLAIN.word() else {
+        return Err(EmitError::Record { why: "the plain frame sets unused register-pair bits in its unwind word" });
+    };
+    record.frame = word;
     record.unwind_frame = Some(Frame::PLAIN);
     for &row in rows.rows.iter() {
         record.unwind.push(row);
@@ -97,12 +100,14 @@ impl<A: Allocator> Pass<'_, '_, A> {
     pub(super) fn unwind_begin(&mut self) -> Result<(), EmitError> {
         let view = self.view;
         let blocks = view.blocks();
-        let landing = (0..blocks).find(|&b| view.block_kind(Block(b as u32)).is_landing());
+        let Ok(count) = u32::try_from(blocks) else {
+            return Err(EmitError::TooLarge { what: "the unwind block count (u32)" });
+        };
         let Some(rows) = self.record.as_deref_mut().map(|form| &mut form.unwind) else {
-            return match landing {
+            return match (0..count).map(Block).find(|&b| view.block_kind(b).is_landing()) {
                 None => Ok(()),
                 Some(b) => {
-                    let inst = view.block(Block(b as u32)).start;
+                    let inst = view.block(b).start;
                     Err(unsupported(inst, view.op(inst), "unwinding in the literal-word form (the record form carries landing pads)"))
                 }
             };
@@ -113,21 +118,27 @@ impl<A: Allocator> Pass<'_, '_, A> {
         let mut todo = blaze_own::LinearGuard::new(blaze_own::cap::Vec::<Block>::new(), |v| {
             with alloc = scratch { v.free(); }
         });
-        for b in 0..blocks {
-            if matches!(view.block_kind(Block(b as u32)), BlockKind::Cleanup | BlockKind::Terminate) {
-                rows.cleanup[b] = true;
-                with alloc = scratch { todo.push(Block(b as u32)); }
+        for (block, cleanup) in (0..count).map(Block).zip(rows.cleanup.iter_mut()) {
+            if matches!(view.block_kind(block), BlockKind::Cleanup | BlockKind::Terminate) {
+                *cleanup = true;
+                with alloc = scratch { todo.push(block); }
             }
         }
         while let Some(block) = todo.pop() {
+            let mut successors = Ok(());
             blaze_lir::cfg::for_each_succ(&view, block.0, |to| {
                 let next = Block(to);
                 // Verified LIR reserves landing blocks for unwind edges.
-                if !rows.cleanup[next.index()] && !view.block_kind(next).is_landing() {
-                    rows.cleanup[next.index()] = true;
+                let Some(cleanup) = rows.cleanup.get_mut(next.index()) else {
+                    successors = Err(EmitError::Record { why: "cleanup successor outside the function" });
+                    return;
+                };
+                if !*cleanup && !view.block_kind(next).is_landing() {
+                    *cleanup = true;
                     with alloc = scratch { todo.push(next); }
                 }
             });
+            successors?;
         }
         Ok(())
     }
@@ -163,11 +174,18 @@ impl<A: Allocator> Pass<'_, '_, A> {
     pub(super) fn call_row(&mut self, at: u32, blocks: Option<(Block, Block)>) {
         let Some(form) = self.record.as_deref_mut() else { return };
         let rows = &mut form.unwind;
-        with alloc = rows.alloc.handle() { match blocks {
-            Some((_, landing)) => rows.calls.push(Call { at, landing: Some(landing) }),
-            None if rows.cleanup.get(rows.current).copied().unwrap_or(false) => {}
-            None => rows.calls.push(Call { at, landing: None }),
-        } }
+        let landing = match blocks {
+            Some((_, landing)) => Some(landing),
+            None => match rows.cleanup.get(rows.current) {
+                Some(true) => return,
+                Some(false) => None,
+                None => {
+                    self.fail(EmitError::Record { why: "call outside the unwind block table" });
+                    return;
+                }
+            },
+        };
+        with alloc = rows.alloc.handle() { rows.calls.push(Call { at, landing }); }
     }
 
     /// After an `invoke`'s call and its results: the edge to the block it returns to.
@@ -215,7 +233,8 @@ impl<A: Allocator> Pass<'_, '_, A> {
                             return Err(EmitError::Record { why: "an unwind edge to a block that is not a landing block" });
                         }
                     };
-                    let landing = self.block_at[block.index()];
+                    let &landing = self.block_at.get(block.index())
+                        .ok_or(EmitError::Record { why: "unwind landing block outside the function" })?;
                     if landing == blaze_lir::func::NONE {
                         return Err(EmitError::Record { why: "an unwind edge to a block never placed" });
                     }

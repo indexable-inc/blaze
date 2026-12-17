@@ -40,7 +40,7 @@ use blaze_code::unwind::Frame;
 use blaze_lir::cfg::CfgAnalysis;
 use blaze_lir::func::{Conv, NONE, ParamKind, RefKind, SigId, SigRec};
 use blaze_lir::{Block, BlockKind, Flags, Op, Ty, View};
-use blaze_own::{Alloc, DropWith, Vec};
+use blaze_own::{Alloc, DropWith};
 
 use crate::{ScratchVecGuard, guard_scratch};
 use crate::scalar::{align_u32, ceil_usize, to_idx, trunc_u32, u32_of};
@@ -61,6 +61,9 @@ const CYCLE_TMP: Reg = X15;
 /// Dedicated far-SP addressing scratch register (`X16`, `IP0`).
 const FAR_TMP: Reg = X16;
 
+const INVALID_SLOT: TierError = TierError::Refused {
+    tier: TierName::Fast, inst: None, what: "TPDE register or parallel-copy slot outside its table",
+};
 /// Sentinel for "no register assigned".
 const NONE_REG: u8 = u8::MAX;
 
@@ -157,7 +160,8 @@ pub fn supports_tpde_stream(view: View<'_>) -> bool {
     let mut uses_local_data = false;
     for inst in 0..view.len() {
         let op = view.op(inst);
-        let res_ty = Ty(view.tys[inst]);
+        let Some(&ty) = view.tys.get(inst) else { return false };
+        let res_ty = Ty(ty);
         let pair = matches!(op, Op::UaddOverflow | Op::SaddOverflow | Op::UsubOverflow | Op::SsubOverflow);
         if !pair && !res_ty.is_none() && !is_tpde_scalar_ty(res_ty) {
             return false;
@@ -369,7 +373,7 @@ pub fn supports_tpde_stream(view: View<'_>) -> bool {
         view.datas.iter().all(|row| row.align <= u32::from(blaze_code::record::MOST_PART_ALIGN))
         && view.data_relocs.iter().all(|reloc| {
             reloc.offset % 8 == 0
-                && RefKind::from_word(view.refs[to_idx(reloc.target)].kind) != Some(RefKind::Tls)
+                && view.refs.get(to_idx(reloc.target)).is_some_and(|r| RefKind::from_word(r.kind) != Some(RefKind::Tls))
         })
     )
 }
@@ -803,25 +807,23 @@ impl<'a> TpdeLivenessPlan<'a> {
             let mut rpo_order = cap::Vec::with_capacity(cfg.rpo.len());
             let mut visited = cap::Vec::from_elem(0u8, blocks);
             let mut stack = cap::Vec::with_capacity(blocks);
-            if blocks > 0 {
-                visited[0] = 1;
+            if let Some(root) = visited.first_mut() {
+                *root = 1;
                 stack.push((0, 0));
                 while let Some((b, step)) = stack.pop() {
                     let succs = cfg.succs(b);
                     // A switch may have thousands of successors. Walk its operand order
                     // once, retaining the loop-depth preference only for binary branches.
-                    let next_succ = if succs.len() != 2 {
-                        succs.get(step).copied()
-                    } else {
-                        let (s0, s1) = (succs[0], succs[1]);
+                    let next_succ = if let &[s0, s1] = succs {
                         let swap = usize::from(loops.depth(s0) > loops.depth(s1));
                         succs.get(step ^ swap).copied()
+                    } else {
+                        succs.get(step).copied()
                     };
                     if let Some(s) = next_succ {
                         stack.push((b, step + 1));
                         let si = to_idx(s);
-                        if si < blocks && visited[si] == 0 {
-                            visited[si] = 1;
+                        if visited.get_mut(si).is_some_and(|slot| core::mem::replace(slot, 1) == 0) {
                             stack.push((s, 0));
                         }
                     } else {
@@ -840,9 +842,9 @@ impl<'a> TpdeLivenessPlan<'a> {
         let mut block_loop_depth = with alloc = alloc { cap::Vec::from_elem(0u32, blocks) };
         for (rank, &b) in rpo_order.iter().enumerate() {
             let bi = to_idx(b);
-            rpo_rank[bi] = u32::try_from(rank).unwrap_or(0);
-            block_preds[bi] = u32::try_from(cfg.preds(b).len()).unwrap_or(u32::MAX);
-            block_loop_depth[bi] = loops.depth(b);
+            crate::scalar::set_at(&mut rpo_rank, bi, crate::scalar::u32_or_max(rank));
+            crate::scalar::set_at(&mut block_preds, bi, crate::scalar::u32_or_max(cfg.preds(b).len()));
+            crate::scalar::set_at(&mut block_loop_depth, bi, loops.depth(b));
         }
 
         // Kohn-style coarse `[first_rpo, last_rpo]` liveness + reachable use counts.
@@ -853,32 +855,34 @@ impl<'a> TpdeLivenessPlan<'a> {
         let mut is_loop_phi = with alloc = alloc { cap::Vec::from_elem(0u8, num_vals) };
 
         for (rank_usize, &b) in rpo_order.iter().enumerate() {
-            let r = u32::try_from(rank_usize).unwrap_or(0);
+            let r = crate::scalar::u32_or_max(rank_usize);
             let b_depth = loops.depth(b);
             let b_is_hdr = loops.is_header(b);
             let blk = Block(b);
             let param_end = view.params(blk).end;
             for inst in view.block(blk) {
-                if first_rpo[inst] == NONE || r < first_rpo[inst] {
-                    first_rpo[inst] = r;
+                if let Some(first) = first_rpo.get_mut(inst) {
+                    *first = (*first).min(r);
                 }
-                if last_rpo[inst] < r {
-                    last_rpo[inst] = r;
+                if let Some(last) = last_rpo.get_mut(inst) {
+                    *last = (*last).max(r);
                 }
                 if b_is_hdr && inst < param_end {
-                    is_loop_phi[inst] = 1;
-                    max_loop_depth[inst] = max_loop_depth[inst].max(b_depth.max(1));
+                    crate::scalar::set_at(&mut is_loop_phi, inst, 1);
+                    if let Some(depth) = max_loop_depth.get_mut(inst) {
+                        *depth = (*depth).max(b_depth.max(1));
+                    }
                 }
                 view.each_value(inst, |u| {
                     let ui = to_idx(u);
-                    if ui < num_vals {
-                        use_count[ui] = use_count[ui].saturating_add(1);
-                        if last_rpo[ui] < r {
-                            last_rpo[ui] = r;
-                        }
-                        if max_loop_depth[ui] < b_depth {
-                            max_loop_depth[ui] = b_depth;
-                        }
+                    if let Some(count) = use_count.get_mut(ui) {
+                        *count = count.saturating_add(1);
+                    }
+                    if let Some(last) = last_rpo.get_mut(ui) {
+                        *last = (*last).max(r);
+                    }
+                    if let Some(depth) = max_loop_depth.get_mut(ui) {
+                        *depth = (*depth).max(b_depth);
                     }
                 });
             }
@@ -886,14 +890,14 @@ impl<'a> TpdeLivenessPlan<'a> {
             // the end of predecessor `b` (at RPO rank `r` and loop depth `b_depth`).
             for &succ in cfg.succs(b) {
                 for p in view.params(Block(succ)) {
-                    if first_rpo[p] == NONE || r < first_rpo[p] {
-                        first_rpo[p] = r;
+                    if let Some(first) = first_rpo.get_mut(p) {
+                        *first = (*first).min(r);
                     }
-                    if last_rpo[p] < r {
-                        last_rpo[p] = r;
+                    if let Some(last) = last_rpo.get_mut(p) {
+                        *last = (*last).max(r);
                     }
-                    if max_loop_depth[p] < b_depth {
-                        max_loop_depth[p] = b_depth;
+                    if let Some(depth) = max_loop_depth.get_mut(p) {
+                        *depth = (*depth).max(b_depth);
                     }
                 }
             }
@@ -902,13 +906,15 @@ impl<'a> TpdeLivenessPlan<'a> {
         // Extend live intervals across loop back-edges in linear time.
         let mut max_latch_rpo = with alloc = alloc { cap::Vec::from_elem(NONE, rpo_order.len()) };
         for (rank_usize, &b) in rpo_order.iter().enumerate() {
-            let r = u32::try_from(rank_usize).unwrap_or(0);
+            let r = crate::scalar::u32_or_max(rank_usize);
             for &s in cfg.succs(b) {
-                let sr = rpo_rank[to_idx(s)];
+                let sr = crate::scalar::at(&rpo_rank, to_idx(s), NONE);
                 if sr != NONE && sr <= r {
                     let sri = to_idx(sr);
-                    if max_latch_rpo[sri] == NONE || max_latch_rpo[sri] < r {
-                        max_latch_rpo[sri] = r;
+                    if let Some(latch) = max_latch_rpo.get_mut(sri) {
+                        if *latch == NONE || *latch < r {
+                            *latch = r;
+                        }
                     }
                 }
             }
@@ -923,9 +929,11 @@ impl<'a> TpdeLivenessPlan<'a> {
             }
             *latch = furthest;
         }
-        for v in 0..num_vals {
-            if first_rpo[v] < last_rpo[v] || is_loop_phi[v] != 0 {
-                last_rpo[v] = last_rpo[v].max(max_latch_rpo[to_idx(last_rpo[v])]);
+        for ((&first, last), &phi) in first_rpo.iter().zip(last_rpo.iter_mut()).zip(is_loop_phi.iter()) {
+            if first < *last || phi != 0 {
+                if let Some(&latch) = max_latch_rpo.get(to_idx(*last)) {
+                    *last = (*last).max(latch);
+                }
             }
         }
 
@@ -933,7 +941,7 @@ impl<'a> TpdeLivenessPlan<'a> {
         rpo_rank.drop_with(alloc);
 
         let eligible = |v: usize| -> bool {
-            let ty = Ty(view.tys[v]);
+            let Some(ty) = view.tys.get(v).copied().map(Ty) else { return false };
             !ty.is_none()
                 && ty.is_scalar()
                 && !ty.is_float()
@@ -1060,21 +1068,22 @@ fn select_pinned_regs(
 ) -> (cap::Vec<u8>, u8, u32) {
     let mut candidates: cap::Vec<PinCandidate> =
         with alloc = alloc { cap::Vec::with_capacity(PIN_POOL.len()) };
-    for v in 0..num_vals {
-        if use_count[v] == 0 || first_rpo[v] == NONE || !eligible(v) {
+    let ranges = first_rpo.iter().zip(last_rpo);
+    let hotness = use_count.iter().zip(loop_depth).zip(is_loop_phi);
+    for (v, ((&first, &last), ((&count, &depth), &is_phi))) in ranges.zip(hotness).take(num_vals).enumerate() {
+        if count == 0 || first == NONE || !eligible(v) {
             continue;
         }
-        let phi = is_loop_phi[v] != 0;
-        let depth = loop_depth[v];
-        let crosses = last_rpo[v] > first_rpo[v];
+        let phi = is_phi != 0;
+        let crosses = last > first;
         if !phi && !(crosses && depth > 0) {
             continue;
         }
         // Prioritize innermost loop-header φs first, then inner-loop invariants / cross-block defs.
         let tier_bonus: u64 = if phi { 1u64 << 48 } else { 0 };
         let depth_score: u64 = u64::from(depth.min(64)) << 32;
-        let span = u64::from(last_rpo[v].saturating_sub(first_rpo[v]));
-        let uses = u64::from(use_count[v].min(1 << 20));
+        let span = u64::from(last.saturating_sub(first));
+        let uses = u64::from(count.min(1 << 20));
         let priority = tier_bonus | depth_score | (uses.saturating_mul(16).saturating_add(span));
         if let Ok(val) = u32::try_from(v) {
             // A fixed eight-element leaderboard keeps ties in value order.
@@ -1086,7 +1095,9 @@ fn select_pinned_regs(
                 with alloc = alloc {
                     candidates.push(PinCandidate { val, is_loop_phi: phi, priority });
                 };
-                candidates.as_mut_slice()[pos..].rotate_right(1);
+                if let Some(tail) = candidates.as_mut_slice().get_mut(pos..) {
+                    tail.rotate_right(1);
+                }
             }
         }
     }
@@ -1094,8 +1105,8 @@ fn select_pinned_regs(
     let mut pinned_reg = with alloc = alloc { cap::Vec::from_elem(NONE_REG, num_vals) };
     let mut pinned_count: usize = 0;
     let mut pinned_loop_phis: u32 = 0;
-    for cand in candidates.iter().take(PIN_POOL.len()) {
-        pinned_reg[to_idx(cand.val)] = PIN_POOL[pinned_count];
+    for (cand, reg) in candidates.iter().zip(PIN_POOL) {
+        crate::scalar::set_at(&mut pinned_reg, to_idx(cand.val), reg);
         pinned_count += 1;
         if cand.is_loop_phi {
             pinned_loop_phis = pinned_loop_phis.saturating_add(1);
@@ -1333,17 +1344,17 @@ impl<'a> DirectEncodeSink<'a> {
         self.ensure_vreg_slot(v);
         let vi = to_idx(v.0);
         let src_enc = self.check_phys_gpr(in_reg, Reg31::Zr)?;
-        let pinned = self.pinned_reg.0[vi];
+        let pinned = *self.pinned_reg.0.get(vi).ok_or(INVALID_SLOT)?;
         if pinned != NONE_REG {
             let dst = u32::from(pinned);
             if dst != src_enc {
                 self.put(enc::mov(dst, src_enc));
             }
         } else if !force_spill && pool_gpr(in_reg).is_some() {
-            self.bind_local(src_enc, v.0, true);
+            self.bind_local(src_enc, v.0, true)?;
         } else {
             let off = self.ensure_spill_slot(vi)?;
-            self.st_sp(src_enc, off, FAR_TMP);
+            self.st_sp(src_enc, off, FAR_TMP)?;
         }
         Ok(())
     }
@@ -1353,7 +1364,7 @@ impl<'a> DirectEncodeSink<'a> {
     #[inline]
     pub fn flush_entry_locals(&mut self) -> Result<(), TierError> {
         self.flush_dirty_live_locals(0)?;
-        self.clear_local_regs();
+        self.clear_local_regs()?;
         Ok(())
     }
 
@@ -1365,13 +1376,13 @@ impl<'a> DirectEncodeSink<'a> {
         }
         let out = &mut self.out;
 
-        let read_word = |code: &[u8], at: u32| -> u32 {
-            let i = to_idx(at);
-            u32::from_le_bytes([code[i], code[i + 1], code[i + 2], code[i + 3]])
+        let patch_error = TierError::Refused {
+            tier: TierName::Fast, inst: None, what: "TPDE word patch outside the code buffer",
         };
-        let write_word = |code: &mut [u8], at: u32, word: u32| {
-            let i = to_idx(at);
-            code[i..i + 4].copy_from_slice(&word.to_le_bytes());
+        let write_word = |code: &mut [u8], at: u32, word: u32| -> Result<(), TierError> {
+            let dst = code.get_mut(to_idx(at)..).and_then(|tail| tail.first_chunk_mut::<4>()).ok_or(patch_error)?;
+            *dst = word.to_le_bytes();
+            Ok(())
         };
 
         let frame_size = self.spill_base
@@ -1389,9 +1400,9 @@ impl<'a> DirectEncodeSink<'a> {
                 // out of line so no block offset, relocation or trap anchor moves.
                 // The frame record is already established. X17 is caller-saved.
                 let error = TierError::TooLarge { tier: TierName::Fast, what: "stack probe branch" };
-                let delta = i64::try_from(out.code.len()).map_err(|_| error)? - i64::from(self.frame_patch_at);
+                let delta = i64::from(u32_of(out.code.len()).ok_or(TierError::TooLarge { tier: TierName::Fast, what: "TPDE code bytes" })?) - i64::from(self.frame_patch_at);
                 let jump = Field::Imm26.patch(enc::b(0), delta).ok_or(error)?;
-                write_word(out.code.as_mut_slice(), self.frame_patch_at, jump);
+                write_word(out.code.as_mut_slice(), self.frame_patch_at, jump)?;
                 for word in [
                     enc::movz(VAL_TMP, hi, 0),
                     enc::sub_imm(SP, SP, 1, true),
@@ -1403,9 +1414,9 @@ impl<'a> DirectEncodeSink<'a> {
                 }
                 if lo != 0 {
                     with alloc = out.allocator() { out.code.extend_from_slice(&enc::sub_imm(SP, SP, lo, false).to_le_bytes()); }
-                    write_word(out.code.as_mut_slice(), self.frame_patch_at + 4, enc::str(Size::X, ZR, SP, 0));
+                    write_word(out.code.as_mut_slice(), self.frame_patch_at + 4, enc::str(Size::X, ZR, SP, 0))?;
                 }
-                let resume = i64::from(self.frame_patch_at) + 4 - i64::try_from(out.code.len()).map_err(|_| error)?;
+                let resume = i64::from(self.frame_patch_at) + 4 - i64::from(u32_of(out.code.len()).ok_or(TierError::TooLarge { tier: TierName::Fast, what: "TPDE code bytes" })?);
                 let back = Field::Imm26.patch(enc::b(0), resume).ok_or(error)?;
                 with alloc = out.allocator() { out.code.extend_from_slice(&back.to_le_bytes()); }
             } else if lo != 0 {
@@ -1413,9 +1424,9 @@ impl<'a> DirectEncodeSink<'a> {
                     out.code.as_mut_slice(),
                     self.frame_patch_at,
                     enc::sub_imm(SP, SP, lo, false),
-                );
+                )?;
                 if total_drop > crate::pass::probe::PROBE_STEP {
-                    write_word(out.code.as_mut_slice(), self.frame_patch_at + 4, enc::str(Size::X, ZR, SP, 0));
+                    write_word(out.code.as_mut_slice(), self.frame_patch_at + 4, enc::str(Size::X, ZR, SP, 0))?;
                 }
             }
             let x_pairs = if self.saved_pairs == 0 { 0u8 } else { (1u8 << self.saved_pairs) - 1 };
@@ -1439,12 +1450,13 @@ impl<'a> DirectEncodeSink<'a> {
                     what: "DirectEncodeSink branch to unemitted block",
                 })?;
             let delta = i64::from(target_at) - i64::from(fix.at);
-            let word = read_word(out.code.as_slice(), fix.at);
+            let bytes = out.code.as_slice().get(to_idx(fix.at)..).and_then(|tail| tail.first_chunk::<4>()).ok_or(patch_error)?;
+            let word = u32::from_le_bytes(*bytes);
             let patched = fix.field.patch(word, delta).ok_or(TierError::TooLarge {
                 tier: TierName::Fast,
                 what: "DirectEncodeSink branch displacement",
             })?;
-            write_word(out.code.as_mut_slice(), fix.at, patched);
+            write_word(out.code.as_mut_slice(), fix.at, patched)?;
         }
 
         let code_words = u32_of(out.code.len() / 4).ok_or(TierError::TooLarge {
@@ -1589,18 +1601,24 @@ impl<'a> DirectEncodeSink<'a> {
         })
     }
 
-    fn st_sp(&mut self, rt: Reg, off: u32, scratch: Reg) {
-        debug_assert_ne!(rt, scratch);
+    fn st_sp(&mut self, rt: Reg, off: u32, scratch: Reg) -> Result<(), TierError> {
+        if rt == scratch {
+            return Err(TierError::Refused {
+                tier: TierName::Fast, inst: None, what: "TPDE spill scratch aliases its source",
+            });
+        }
         if off / 8 < 4096 {
             self.put(enc::str(Size::X, rt, SP, off / 8));
         } else {
             self.sp_addr(scratch, off);
             self.put(enc::str(Size::X, rt, scratch, 0));
         }
+        Ok(())
     }
 
     fn ensure_spill_slot(&mut self, vi: usize) -> Result<u32, TierError> {
-        let existing = self.spill_off.0[vi];
+        let slot = self.spill_off.0.get_mut(vi).ok_or(INVALID_SLOT)?;
+        let existing = *slot;
         if existing != NONE {
             return Ok(existing);
         }
@@ -1612,32 +1630,33 @@ impl<'a> DirectEncodeSink<'a> {
             return Err(TierError::TooLarge { tier: TierName::Fast, what: "the frame (16 MiB)" });
         }
         self.spill_count = self.spill_count.saturating_add(1);
-        self.spill_off.0[vi] = off;
+        *slot = off;
         Ok(off)
     }
 
-    fn clear_local_regs(&mut self) {
+    fn clear_local_regs(&mut self) -> Result<(), TierError> {
         for &r in &ALLOC_POOL {
             let ri = usize::from(r);
-            let v = self.regs[ri].val;
+            let v = self.regs.get(ri).ok_or(INVALID_SLOT)?.val;
             if v != NONE {
-                self.val_reg.0[to_idx(v)] = NONE_REG;
-                self.regs[ri] = RegSlot::EMPTY;
+                *self.val_reg.0.get_mut(to_idx(v)).ok_or(INVALID_SLOT)? = NONE_REG;
+                *self.regs.get_mut(ri).ok_or(INVALID_SLOT)? = RegSlot::EMPTY;
             }
         }
+        Ok(())
     }
 
     fn flush_dirty_live_locals(&mut self, lock: u32) -> Result<(), TierError> {
         for &r in &ALLOC_POOL {
             let ri = usize::from(r);
-            let slot = self.regs[ri];
+            let slot = *self.regs.get(ri).ok_or(INVALID_SLOT)?;
             if slot.val != NONE && slot.dirty {
                 let vi = to_idx(slot.val);
-                if self.rem_uses.0[vi] > 0 {
+                if *self.rem_uses.0.get(vi).ok_or(INVALID_SLOT)? > 0 {
                     let off = self.ensure_spill_slot(vi)?;
-                    self.st_sp(u32::from(r), off, Self::spill_scratch(off, lock)?);
+                    self.st_sp(u32::from(r), off, Self::spill_scratch(off, lock)?)?;
                 }
-                self.regs[ri].dirty = false;
+                self.regs.get_mut(ri).ok_or(INVALID_SLOT)?.dirty = false;
             }
         }
         Ok(())
@@ -1647,34 +1666,35 @@ impl<'a> DirectEncodeSink<'a> {
     /// overwritten by an explicit physical-register destination (preserving `r`'s current value).
     fn preserve_clobbered_phys(&mut self, p: PReg, lock: u32) -> Result<(), TierError> {
         if let Some(r) = pool_gpr(p) {
-            let slot = self.regs[usize::from(r)];
+            let slot = *self.regs.get(usize::from(r)).ok_or(INVALID_SLOT)?;
             if slot.val != NONE && slot.dirty {
                 let vi = to_idx(slot.val);
-                if self.rem_uses.0[vi] > 0 {
+                if *self.rem_uses.0.get(vi).ok_or(INVALID_SLOT)? > 0 {
                     let off = self.ensure_spill_slot(vi)?;
-                    self.st_sp(u32::from(r), off, Self::spill_scratch(off, lock)?);
+                    self.st_sp(u32::from(r), off, Self::spill_scratch(off, lock)?)?;
                 }
-                self.regs[usize::from(r)].dirty = false;
+                self.regs.get_mut(usize::from(r)).ok_or(INVALID_SLOT)?.dirty = false;
             }
         }
         Ok(())
     }
 
-    fn clear_phys_binding(&mut self, p: PReg) {
+    fn clear_phys_binding(&mut self, p: PReg) -> Result<(), TierError> {
         if let Some(r) = pool_gpr(p) {
             let ri = usize::from(r);
-            let v = self.regs[ri].val;
+            let v = self.regs.get(ri).ok_or(INVALID_SLOT)?.val;
             if v != NONE {
-                self.val_reg.0[to_idx(v)] = NONE_REG;
-                self.regs[ri] = RegSlot::EMPTY;
+                *self.val_reg.0.get_mut(to_idx(v)).ok_or(INVALID_SLOT)? = NONE_REG;
+                *self.regs.get_mut(ri).ok_or(INVALID_SLOT)? = RegSlot::EMPTY;
             }
         }
+        Ok(())
     }
 
     /// Reserve the whole instruction before any reload or eviction. Resolving
     /// operands left to right can otherwise overwrite a later input or output.
     #[inline]
-    fn operand_locks(&self, operands: &[MReg]) -> u32 {
+    fn operand_locks(&self, operands: &[MReg]) -> Result<u32, TierError> {
         let mut mask = 0u32;
         for &operand in operands {
             let r = match operand {
@@ -1685,8 +1705,8 @@ impl<'a> DirectEncodeSink<'a> {
                     if vi >= self.vreg_count {
                         NONE_REG
                     } else {
-                        let pinned = self.pinned_reg.0[vi];
-                        if pinned != NONE_REG { pinned } else { self.val_reg.0[vi] }
+                        let pinned = *self.pinned_reg.0.get(vi).ok_or(INVALID_SLOT)?;
+                        if pinned != NONE_REG { pinned } else { *self.val_reg.0.get(vi).ok_or(INVALID_SLOT)? }
                     }
                 }
             };
@@ -1694,10 +1714,10 @@ impl<'a> DirectEncodeSink<'a> {
                 mask |= 1u32 << r;
             }
         }
-        mask
+        Ok(mask)
     }
 
-    fn memory_locks(&self, data: MReg, addr: AddrMode) -> u32 {
+    fn memory_locks(&self, data: MReg, addr: AddrMode) -> Result<u32, TierError> {
         match addr {
             AddrMode::BaseOff { base, .. }
             | AddrMode::PreIdx { base, .. }
@@ -1712,7 +1732,7 @@ impl<'a> DirectEncodeSink<'a> {
             if (lock_mask & (1u32 << r)) != 0 {
                 continue;
             }
-            if self.regs[usize::from(r)].val == NONE {
+            if self.regs.get(usize::from(r)).ok_or(INVALID_SLOT)?.val == NONE {
                 return Ok(u32::from(r));
             }
         }
@@ -1722,7 +1742,7 @@ impl<'a> DirectEncodeSink<'a> {
             if (lock_mask & (1u32 << r)) != 0 {
                 continue;
             }
-            let slot = self.regs[usize::from(r)];
+            let slot = *self.regs.get(usize::from(r)).ok_or(INVALID_SLOT)?;
             if best_r == NONE_REG || slot.last_touch < best_tick {
                 best_r = r;
                 best_tick = slot.last_touch;
@@ -1734,31 +1754,32 @@ impl<'a> DirectEncodeSink<'a> {
             });
         }
         let victim_ri = usize::from(best_r);
-        let victim = self.regs[victim_ri];
+        let victim = *self.regs.get(victim_ri).ok_or(INVALID_SLOT)?;
         if victim.val != NONE {
             let vi = to_idx(victim.val);
-            if victim.dirty && self.rem_uses.0[vi] > 0 {
+            if victim.dirty && *self.rem_uses.0.get(vi).ok_or(INVALID_SLOT)? > 0 {
                 let off = self.ensure_spill_slot(vi)?;
-                self.st_sp(u32::from(best_r), off, Self::spill_scratch(off, lock_mask)?);
+                self.st_sp(u32::from(best_r), off, Self::spill_scratch(off, lock_mask)?)?;
             }
-            self.val_reg.0[vi] = NONE_REG;
-            self.regs[victim_ri] = RegSlot::EMPTY;
+            *self.val_reg.0.get_mut(vi).ok_or(INVALID_SLOT)? = NONE_REG;
+            *self.regs.get_mut(victim_ri).ok_or(INVALID_SLOT)? = RegSlot::EMPTY;
         }
         Ok(u32::from(best_r))
     }
 
     #[inline]
-    fn bind_local(&mut self, reg: Reg, v: u32, dirty: bool) {
+    fn bind_local(&mut self, reg: Reg, v: u32, dirty: bool) -> Result<(), TierError> {
         if let Some(r_u8) = u8::try_from(reg).ok().and_then(|r| pool_gpr(PReg::Gpr(r))) {
             let ri = usize::from(r_u8);
-            let old = self.regs[ri].val;
+            let old = self.regs.get(ri).ok_or(INVALID_SLOT)?.val;
             if old != NONE && old != v {
-                self.val_reg.0[to_idx(old)] = NONE_REG;
+                *self.val_reg.0.get_mut(to_idx(old)).ok_or(INVALID_SLOT)? = NONE_REG;
             }
             self.tick = self.tick.wrapping_add(1);
-            self.regs[ri] = RegSlot { val: v, dirty, last_touch: self.tick };
-            self.val_reg.0[to_idx(v)] = r_u8;
+            *self.regs.get_mut(ri).ok_or(INVALID_SLOT)? = RegSlot { val: v, dirty, last_touch: self.tick };
+            *self.val_reg.0.get_mut(to_idx(v)).ok_or(INVALID_SLOT)? = r_u8;
         }
+        Ok(())
     }
 
     fn check_phys_gpr(&self, p: PReg, mode: Reg31) -> Result<Reg, TierError> {
@@ -1779,25 +1800,25 @@ impl<'a> DirectEncodeSink<'a> {
     fn use_vreg(&mut self, v: VReg, lock_mask: u32) -> Result<Reg, TierError> {
         self.ensure_vreg_slot(v);
         let vi = to_idx(v.0);
-        if self.rem_uses.0[vi] == 0 {
+        if *self.rem_uses.0.get(vi).ok_or(INVALID_SLOT)? == 0 {
             return Err(TierError::Refused {
                 tier: TierName::Fast, inst: None, what: "TPDE use after last use",
             });
         }
-        let pinned = self.pinned_reg.0[vi];
+        let pinned = *self.pinned_reg.0.get(vi).ok_or(INVALID_SLOT)?;
         if pinned != NONE_REG {
             return Ok(u32::from(pinned));
         }
-        let cur = self.val_reg.0[vi];
+        let cur = *self.val_reg.0.get(vi).ok_or(INVALID_SLOT)?;
         if cur != NONE_REG {
             self.tick = self.tick.wrapping_add(1);
-            self.regs[usize::from(cur)].last_touch = self.tick;
+            self.regs.get_mut(usize::from(cur)).ok_or(INVALID_SLOT)?.last_touch = self.tick;
             return Ok(u32::from(cur));
         }
         let reg = self.alloc_local_reg(lock_mask)?;
         let off = self.ensure_spill_slot(vi)?;
         self.ld_sp(reg, off);
-        self.bind_local(reg, v.0, false);
+        self.bind_local(reg, v.0, false)?;
         Ok(reg)
     }
 
@@ -1819,7 +1840,7 @@ impl<'a> DirectEncodeSink<'a> {
                 GprRole::Use => self.use_vreg(v, *lock)?,
                 GprRole::Def => {
                     self.ensure_vreg_slot(v);
-                    let pinned = self.pinned_reg.0[to_idx(v.0)];
+                    let pinned = *self.pinned_reg.0.get(to_idx(v.0)).ok_or(INVALID_SLOT)?;
                     if pinned != NONE_REG {
                         u32::from(pinned)
                     } else {
@@ -1834,37 +1855,42 @@ impl<'a> DirectEncodeSink<'a> {
         Ok(r)
     }
 
-    fn finish_use(&mut self, m: MReg) {
+    fn finish_use(&mut self, m: MReg) -> Result<(), TierError> {
         if let MReg::V(v) = m {
             let vi = to_idx(v.0);
-            if vi < self.vreg_count && self.rem_uses.0[vi] != u32::MAX {
-                self.rem_uses.0[vi] = self.rem_uses.0[vi].saturating_sub(1);
-                if self.rem_uses.0[vi] == 0 && self.pinned_reg.0[vi] == NONE_REG {
-                    let r = self.val_reg.0[vi];
+            let uses = self.rem_uses.0.get_mut(vi).ok_or(INVALID_SLOT)?;
+            if *uses != u32::MAX {
+                *uses = uses.checked_sub(1).ok_or(TierError::Refused {
+                    tier: TierName::Fast, inst: None, what: "TPDE operand read after last use",
+                })?;
+                if *uses == 0 && *self.pinned_reg.0.get(vi).ok_or(INVALID_SLOT)? == NONE_REG {
+                    let r = *self.val_reg.0.get(vi).ok_or(INVALID_SLOT)?;
                     if r != NONE_REG {
-                        self.regs[usize::from(r)] = RegSlot::EMPTY;
-                        self.val_reg.0[vi] = NONE_REG;
+                        *self.regs.get_mut(usize::from(r)).ok_or(INVALID_SLOT)? = RegSlot::EMPTY;
+                        *self.val_reg.0.get_mut(vi).ok_or(INVALID_SLOT)? = NONE_REG;
                     }
                 }
             }
         }
+        Ok(())
     }
 
-    fn finish_def(&mut self, m: MReg, reg: Reg) {
+    fn finish_def(&mut self, m: MReg, reg: Reg) -> Result<(), TierError> {
         match m {
-            MReg::P(p) => self.clear_phys_binding(p),
+            MReg::P(p) => self.clear_phys_binding(p)?,
             MReg::V(v) => {
                 let vi = to_idx(v.0);
-                if self.pinned_reg.0[vi] == NONE_REG && self.rem_uses.0[vi] > 0 {
+                if *self.pinned_reg.0.get(vi).ok_or(INVALID_SLOT)? == NONE_REG && *self.rem_uses.0.get(vi).ok_or(INVALID_SLOT)? > 0 {
                     // Release any stale local slot previously holding `v`.
-                    let prev = self.val_reg.0[vi];
+                    let prev = *self.val_reg.0.get(vi).ok_or(INVALID_SLOT)?;
                     if prev != NONE_REG && u32::from(prev) != reg {
-                        self.regs[usize::from(prev)] = RegSlot::EMPTY;
+                        *self.regs.get_mut(usize::from(prev)).ok_or(INVALID_SLOT)? = RegSlot::EMPTY;
                     }
-                    self.bind_local(reg, v.0, true);
+                    self.bind_local(reg, v.0, true)?;
                 }
             }
         }
+        Ok(())
     }
 
     fn current_loc(&mut self, m: MReg) -> Result<MoveLoc, TierError> {
@@ -1873,11 +1899,11 @@ impl<'a> DirectEncodeSink<'a> {
             MReg::V(v) => {
                 self.ensure_vreg_slot(v);
                 let vi = to_idx(v.0);
-                let pinned = self.pinned_reg.0[vi];
+                let pinned = *self.pinned_reg.0.get(vi).ok_or(INVALID_SLOT)?;
                 if pinned != NONE_REG {
                     return Ok(MoveLoc::Reg(u32::from(pinned)));
                 }
-                let cur = self.val_reg.0[vi];
+                let cur = *self.val_reg.0.get(vi).ok_or(INVALID_SLOT)?;
                 if cur != NONE_REG {
                     return Ok(MoveLoc::Reg(u32::from(cur)));
                 }
@@ -1886,51 +1912,55 @@ impl<'a> DirectEncodeSink<'a> {
         }
     }
 
-    fn emit_single_move(&mut self, dst: MoveLoc, src: MoveLoc) {
+    fn emit_single_move(&mut self, dst: MoveLoc, src: MoveLoc) -> Result<(), TierError> {
         if dst == src {
-            return;
+            return Ok(());
         }
         match (dst, src) {
             (MoveLoc::Reg(d), MoveLoc::Reg(s)) => self.put(enc::mov(d, s)),
             (MoveLoc::Reg(d), MoveLoc::Spill(off)) => self.ld_sp(d, off),
-            (MoveLoc::Spill(off), MoveLoc::Reg(s)) => self.st_sp(s, off, FAR_TMP),
+            (MoveLoc::Spill(off), MoveLoc::Reg(s)) => self.st_sp(s, off, FAR_TMP)?,
             (MoveLoc::Spill(d_off), MoveLoc::Spill(s_off)) => {
                 self.ld_sp(VAL_TMP, s_off);
-                self.st_sp(VAL_TMP, d_off, FAR_TMP);
+                self.st_sp(VAL_TMP, d_off, FAR_TMP)?;
             }
         }
+        Ok(())
     }
 
-    fn emit_parallel_moves(&mut self) {
+    fn emit_parallel_moves(&mut self) -> Result<(), TierError> {
         // Drain chains starting at unread destinations, following each source
         // just as its last reader disappears. What remains is disjoint cycles.
         let base = self.spill_base;
         for cycles in [false, true] {
             for i in 0..self.moves.0.len() {
-                let start = self.moves.0[i];
-                let state = self.copy_locations.0[start.index(base)];
+                let start = *self.moves.0.get(i).ok_or(INVALID_SLOT)?;
+                let state = *self.copy_locations.0.get(start.index(base)).ok_or(INVALID_SLOT)?;
                 if state.source.is_none() || (!cycles && state.readers != 0) {
                     continue;
                 }
                 if cycles {
-                    self.emit_single_move(MoveLoc::Reg(CYCLE_TMP), start);
+                    self.emit_single_move(MoveLoc::Reg(CYCLE_TMP), start)?;
                 }
                 let mut dst = start;
-                while let Some(src) = self.copy_locations.0[dst.index(base)].source.take() {
+                while let Some(src) = self.copy_locations.0.get_mut(dst.index(base)).ok_or(INVALID_SLOT)?.source.take() {
                     let si = src.index(base);
-                    self.copy_locations.0[si].readers -= 1;
+                    let source = self.copy_locations.0.get_mut(si).ok_or(INVALID_SLOT)?;
+                    source.readers = source.readers.checked_sub(1).ok_or(INVALID_SLOT)?;
+                    let readers = source.readers;
                     if cycles && src == start {
-                        self.emit_single_move(dst, MoveLoc::Reg(CYCLE_TMP));
+                        self.emit_single_move(dst, MoveLoc::Reg(CYCLE_TMP))?;
                         break;
                     }
-                    self.emit_single_move(dst, src);
-                    if !cycles && self.copy_locations.0[si].readers != 0 {
+                    self.emit_single_move(dst, src)?;
+                    if !cycles && readers != 0 {
                         break;
                     }
                     dst = src;
                 }
             }
         }
+        Ok(())
     }
 
     fn record_notes(&mut self, at: u32, notes: &[MNoteKind]) {
@@ -1955,12 +1985,12 @@ impl<'a> DirectEncodeSink<'a> {
         match base {
             MReg::P(p) => {
                 self.preserve_clobbered_phys(p, lock)?;
-                self.clear_phys_binding(p);
+                self.clear_phys_binding(p)?;
             }
             MReg::V(v) => {
-                let r = self.val_reg.0[to_idx(v.0)];
+                let r = *self.val_reg.0.get(to_idx(v.0)).ok_or(INVALID_SLOT)?;
                 if r != NONE_REG {
-                    self.regs[usize::from(r)].dirty = true;
+                    self.regs.get_mut(usize::from(r)).ok_or(INVALID_SLOT)?.dirty = true;
                 }
             }
         }
@@ -2043,7 +2073,7 @@ impl<'a> DirectEncodeSink<'a> {
                             tier: TierName::Fast, inst: None, what: "far address aliases X16",
                         });
                     }
-                    self.emit_mov_imm(FAR_TMP, i64::from(off) as u64, true);
+                    self.emit_mov_imm(FAR_TMP, i64::from(off).cast_unsigned(), true);
                     // Extended ADD with UXTX reads SP for Rn=31; shifted ADD reads XZR.
                     self.put(enc::add_uxtb(FAR_TMP, rn, FAR_TMP) | (0b011 << 13));
                     if is_load { enc::ldr(enc_sz, rt, FAR_TMP, 0) } else { enc::str(enc_sz, rt, FAR_TMP, 0) }
@@ -2133,8 +2163,8 @@ impl<'a> MInstSink<'a> for DirectEncodeSink<'a> {
         if let MReg::V(v) = reg {
             self.ensure_vreg_slot(v);
             let vi = to_idx(v.0);
-            if self.rem_uses.0[vi] != u32::MAX {
-                self.rem_uses.0[vi] = self.rem_uses.0[vi].saturating_add(extra);
+            if let Some(uses) = self.rem_uses.0.get_mut(vi) {
+                *uses = uses.saturating_add(extra);
             }
         }
     }
@@ -2163,7 +2193,8 @@ impl<'a> MInstSink<'a> for DirectEncodeSink<'a> {
                 self.put(enc::nop());
             }
         }
-        self.block_at.0[bi] = self.here();
+        let here = self.here();
+        *self.block_at.0.get_mut(bi).ok_or(INVALID_SLOT)? = here;
         self.cur_block = Some(block);
         Ok(())
     }
@@ -2171,7 +2202,7 @@ impl<'a> MInstSink<'a> for DirectEncodeSink<'a> {
     fn end_block(&mut self) -> Result<(), Self::Error> {
         if self.cur_block.take().is_some() {
             self.flush_dirty_live_locals(0)?;
-            self.clear_local_regs();
+            self.clear_local_regs()?;
         }
         Ok(())
     }
@@ -2188,8 +2219,12 @@ impl<'a> MInstSink<'a> for DirectEncodeSink<'a> {
         for &(_, src) in pairs {
             if let MReg::V(v) = src {
                 let vi = to_idx(v.0);
-                if vi < self.vreg_count && self.rem_uses.0[vi] != u32::MAX {
-                    self.rem_uses.0[vi] = self.rem_uses.0[vi].checked_sub(1).ok_or(TierError::Refused {
+                if vi < self.vreg_count {
+                    let uses = self.rem_uses.0.get_mut(vi).ok_or(INVALID_SLOT)?;
+                    if *uses == u32::MAX {
+                        continue;
+                    }
+                    *uses = uses.checked_sub(1).ok_or(TierError::Refused {
                         tier: TierName::Fast, inst: None, what: "TPDE parallel copy after last use",
                     })?;
                 }
@@ -2205,7 +2240,7 @@ impl<'a> MInstSink<'a> for DirectEncodeSink<'a> {
                 MReg::V(v) => {
                     self.ensure_vreg_slot(v);
                     let vi = to_idx(v.0);
-                    let pinned = self.pinned_reg.0[vi];
+                    let pinned = *self.pinned_reg.0.get(vi).ok_or(INVALID_SLOT)?;
                     if pinned != NONE_REG {
                         MoveLoc::Reg(u32::from(pinned))
                     } else {
@@ -2229,38 +2264,39 @@ impl<'a> MInstSink<'a> for DirectEncodeSink<'a> {
                 }
                 self.moves.0.push(dst_loc);
             };
-            if self.copy_locations.0[di].source.is_some() {
+            if self.copy_locations.0.get(di).ok_or(INVALID_SLOT)?.source.is_some() {
                 return Err(TierError::Refused {
                     tier: TierName::Fast, inst: None, what: "parallel copy repeats destination",
                 });
             }
-            self.copy_locations.0[di].source = Some(src_loc);
-            self.copy_locations.0[si].readers += 1;
+            self.copy_locations.0.get_mut(di).ok_or(INVALID_SLOT)?.source = Some(src_loc);
+            let source = self.copy_locations.0.get_mut(si).ok_or(INVALID_SLOT)?;
+            source.readers = source.readers.checked_add(1).ok_or(INVALID_SLOT)?;
         }
-        self.emit_parallel_moves();
+        self.emit_parallel_moves()?;
 
         // Invalidate stale caller-saved bindings overwritten by physical or spilled destinations,
         // and immediately reclaim caller-saved regs held by dying source VRegs.
         for &(dst, src) in pairs {
             if let MReg::V(v) = src {
                 let vi = to_idx(v.0);
-                if vi < self.vreg_count && self.rem_uses.0[vi] == 0 && self.pinned_reg.0[vi] == NONE_REG {
-                    let r = self.val_reg.0[vi];
+                if vi < self.vreg_count && *self.rem_uses.0.get(vi).ok_or(INVALID_SLOT)? == 0 && *self.pinned_reg.0.get(vi).ok_or(INVALID_SLOT)? == NONE_REG {
+                    let r = *self.val_reg.0.get(vi).ok_or(INVALID_SLOT)?;
                     if r != NONE_REG {
-                        self.regs[usize::from(r)] = RegSlot::EMPTY;
-                        self.val_reg.0[vi] = NONE_REG;
+                        *self.regs.get_mut(usize::from(r)).ok_or(INVALID_SLOT)? = RegSlot::EMPTY;
+                        *self.val_reg.0.get_mut(vi).ok_or(INVALID_SLOT)? = NONE_REG;
                     }
                 }
             }
             match dst {
-                MReg::P(p) => self.clear_phys_binding(p),
+                MReg::P(p) => self.clear_phys_binding(p)?,
                 MReg::V(v) => {
                     let vi = to_idx(v.0);
-                    if self.pinned_reg.0[vi] == NONE_REG {
-                        let r = self.val_reg.0[vi];
+                    if *self.pinned_reg.0.get(vi).ok_or(INVALID_SLOT)? == NONE_REG {
+                        let r = *self.val_reg.0.get(vi).ok_or(INVALID_SLOT)?;
                         if r != NONE_REG {
-                            self.regs[usize::from(r)] = RegSlot::EMPTY;
-                            self.val_reg.0[vi] = NONE_REG;
+                            *self.regs.get_mut(usize::from(r)).ok_or(INVALID_SLOT)? = RegSlot::EMPTY;
+                            *self.val_reg.0.get_mut(vi).ok_or(INVALID_SLOT)? = NONE_REG;
                         }
                     }
                 }
@@ -2288,14 +2324,14 @@ impl<'a> MInstSink<'a> for DirectEncodeSink<'a> {
         }
         match op {
             MOp::Mov { dst, src, wide } => {
-                let mut lock = self.operand_locks(&[src, dst]);
+                let mut lock = self.operand_locks(&[src, dst])?;
                 let rm = self.gpr(src, GprRole::Use, Reg31::Zr, &mut lock)?;
                 // If `src` is a dying local VReg already sitting in physical `dst`, skip spilling
                 // `dst` before overwriting it (common for return values already in `X0`).
                 let dying_in_place = matches!((dst, src),
                     (MReg::P(p), MReg::V(v))
-                        if pool_gpr(p).is_some_and(|r| self.regs[usize::from(r)].val == v.0)
-                            && self.rem_uses.0[to_idx(v.0)] == 1
+                        if pool_gpr(p).and_then(|r| self.regs.get(usize::from(r))).is_some_and(|slot| slot.val == v.0)
+                            && *self.rem_uses.0.get(to_idx(v.0)).ok_or(INVALID_SLOT)? == 1
                 );
                 let rd = if dying_in_place {
                     rm
@@ -2307,29 +2343,29 @@ impl<'a> MInstSink<'a> for DirectEncodeSink<'a> {
                     self.put(enc::sf(wide, enc::mov(rd, rm)));
                 }
                 self.record_notes(at, notes);
-                self.finish_use(src);
-                self.finish_def(dst, rd);
+                self.finish_use(src)?;
+                self.finish_def(dst, rd)?;
             }
             MOp::MovImm { dst, imm, wide } => {
-                let mut lock = self.operand_locks(&[dst]);
+                let mut lock = self.operand_locks(&[dst])?;
                 let rd = self.gpr(dst, GprRole::Def, Reg31::Zr, &mut lock)?;
                 let at = self.here();
                 self.emit_mov_imm(rd, imm, wide);
                 self.record_notes(at, notes);
-                self.finish_def(dst, rd);
+                self.finish_def(dst, rd)?;
             }
             MOp::MovSp { dst, src } => {
-                let mut lock = self.operand_locks(&[src, dst]);
+                let mut lock = self.operand_locks(&[src, dst])?;
                 let rn = self.gpr(src, GprRole::Use, Reg31::Sp, &mut lock)?;
                 let rd = self.gpr(dst, GprRole::Def, Reg31::Sp, &mut lock)?;
                 let at = self.here();
                 self.put(enc::add_imm(rd, rn, 0, false));
                 self.record_notes(at, notes);
-                self.finish_use(src);
-                self.finish_def(dst, rd);
+                self.finish_use(src)?;
+                self.finish_def(dst, rd)?;
             }
             MOp::AddImm { dst, rn, imm12, shift12, wide, sets_flags } => {
-                let mut lock = self.operand_locks(&[rn, dst]);
+                let mut lock = self.operand_locks(&[rn, dst])?;
                 let n = self.gpr(rn, GprRole::Use, Reg31::Sp, &mut lock)?;
                 let mode = Reg31::add_sub_dst(sets_flags);
                 let rd = self.gpr(dst, GprRole::Def, mode, &mut lock)?;
@@ -2338,11 +2374,11 @@ impl<'a> MInstSink<'a> for DirectEncodeSink<'a> {
                 let word = if sets_flags { base | (1u32 << 29) } else { base };
                 self.put(enc::sf(wide, word));
                 self.record_notes(at, notes);
-                self.finish_use(rn);
-                self.finish_def(dst, rd);
+                self.finish_use(rn)?;
+                self.finish_def(dst, rd)?;
             }
             MOp::SubImm { dst, rn, imm12, shift12, wide, sets_flags } => {
-                let mut lock = self.operand_locks(&[rn, dst]);
+                let mut lock = self.operand_locks(&[rn, dst])?;
                 let n = self.gpr(rn, GprRole::Use, Reg31::Sp, &mut lock)?;
                 let mode = Reg31::add_sub_dst(sets_flags);
                 let rd = self.gpr(dst, GprRole::Def, mode, &mut lock)?;
@@ -2354,11 +2390,11 @@ impl<'a> MInstSink<'a> for DirectEncodeSink<'a> {
                 };
                 self.put(enc::sf(wide, word));
                 self.record_notes(at, notes);
-                self.finish_use(rn);
-                self.finish_def(dst, rd);
+                self.finish_use(rn)?;
+                self.finish_def(dst, rd)?;
             }
             MOp::AddReg { dst, rn, rm, shift, wide, sets_flags } => {
-                let mut lock = self.operand_locks(&[rn, rm, dst]);
+                let mut lock = self.operand_locks(&[rn, rm, dst])?;
                 let n = self.gpr(rn, GprRole::Use, Reg31::Zr, &mut lock)?;
                 let m = self.gpr(rm, GprRole::Use, Reg31::Zr, &mut lock)?;
                 let rd = self.gpr(dst, GprRole::Def, Reg31::Zr, &mut lock)?;
@@ -2366,12 +2402,12 @@ impl<'a> MInstSink<'a> for DirectEncodeSink<'a> {
                 let base = if sets_flags { enc::adds(rd, n, m) } else { enc::add(rd, n, m) };
                 self.put(enc::sf(wide, base | shift_bits(shift)));
                 self.record_notes(at, notes);
-                self.finish_use(rn);
-                self.finish_use(rm);
-                self.finish_def(dst, rd);
+                self.finish_use(rn)?;
+                self.finish_use(rm)?;
+                self.finish_def(dst, rd)?;
             }
             MOp::SubReg { dst, rn, rm, shift, wide, sets_flags } => {
-                let mut lock = self.operand_locks(&[rn, rm, dst]);
+                let mut lock = self.operand_locks(&[rn, rm, dst])?;
                 let n = self.gpr(rn, GprRole::Use, Reg31::Zr, &mut lock)?;
                 let m = self.gpr(rm, GprRole::Use, Reg31::Zr, &mut lock)?;
                 let rd = self.gpr(dst, GprRole::Def, Reg31::Zr, &mut lock)?;
@@ -2379,12 +2415,12 @@ impl<'a> MInstSink<'a> for DirectEncodeSink<'a> {
                 let base = if sets_flags { enc::subs(rd, n, m) } else { enc::sub(rd, n, m) };
                 self.put(enc::sf(wide, base | shift_bits(shift)));
                 self.record_notes(at, notes);
-                self.finish_use(rn);
-                self.finish_use(rm);
-                self.finish_def(dst, rd);
+                self.finish_use(rn)?;
+                self.finish_use(rm)?;
+                self.finish_def(dst, rd)?;
             }
             MOp::AddExt { dst, rn, rm, ext, wide, sets_flags } => {
-                let mut lock = self.operand_locks(&[rn, rm, dst]);
+                let mut lock = self.operand_locks(&[rn, rm, dst])?;
                 let n = self.gpr(rn, GprRole::Use, Reg31::Sp, &mut lock)?;
                 let m = self.gpr(rm, GprRole::Use, Reg31::Zr, &mut lock)?;
                 let mode = Reg31::add_sub_dst(sets_flags);
@@ -2399,12 +2435,12 @@ impl<'a> MInstSink<'a> for DirectEncodeSink<'a> {
                 let word = if sets_flags { base | (1u32 << 29) } else { base };
                 self.put(enc::sf(wide, word));
                 self.record_notes(at, notes);
-                self.finish_use(rn);
-                self.finish_use(rm);
-                self.finish_def(dst, rd);
+                self.finish_use(rn)?;
+                self.finish_use(rm)?;
+                self.finish_def(dst, rd)?;
             }
             MOp::SubExt { dst, rn, rm, ext, wide, sets_flags } => {
-                let mut lock = self.operand_locks(&[rn, rm, dst]);
+                let mut lock = self.operand_locks(&[rn, rm, dst])?;
                 let n = self.gpr(rn, GprRole::Use, Reg31::Sp, &mut lock)?;
                 let m = self.gpr(rm, GprRole::Use, Reg31::Zr, &mut lock)?;
                 let mode = Reg31::add_sub_dst(sets_flags);
@@ -2419,12 +2455,12 @@ impl<'a> MInstSink<'a> for DirectEncodeSink<'a> {
                 let word = if sets_flags { base | (1u32 << 29) } else { base };
                 self.put(enc::sf(wide, word));
                 self.record_notes(at, notes);
-                self.finish_use(rn);
-                self.finish_use(rm);
-                self.finish_def(dst, rd);
+                self.finish_use(rn)?;
+                self.finish_use(rm)?;
+                self.finish_def(dst, rd)?;
             }
             MOp::LogicalImm { dst, rn, imm, kind, wide } => {
-                let mut lock = self.operand_locks(&[rn, dst]);
+                let mut lock = self.operand_locks(&[rn, dst])?;
                 let n = self.gpr(rn, GprRole::Use, Reg31::Zr, &mut lock)?;
                 let mode = match kind {
                     LogicalKind::Ands => Reg31::Zr,
@@ -2449,11 +2485,11 @@ impl<'a> MInstSink<'a> for DirectEncodeSink<'a> {
                 };
                 self.put(enc::sf(wide, word));
                 self.record_notes(at, notes);
-                self.finish_use(rn);
-                self.finish_def(dst, rd);
+                self.finish_use(rn)?;
+                self.finish_def(dst, rd)?;
             }
             MOp::LogicalReg { dst, rn, rm, shift, invert_rm, kind, wide } => {
-                let mut lock = self.operand_locks(&[rn, rm, dst]);
+                let mut lock = self.operand_locks(&[rn, rm, dst])?;
                 let n = self.gpr(rn, GprRole::Use, Reg31::Zr, &mut lock)?;
                 let m = self.gpr(rm, GprRole::Use, Reg31::Zr, &mut lock)?;
                 let rd = self.gpr(dst, GprRole::Def, Reg31::Zr, &mut lock)?;
@@ -2470,12 +2506,12 @@ impl<'a> MInstSink<'a> for DirectEncodeSink<'a> {
                 };
                 self.put(enc::sf(wide, base | shift_bits(shift)));
                 self.record_notes(at, notes);
-                self.finish_use(rn);
-                self.finish_use(rm);
-                self.finish_def(dst, rd);
+                self.finish_use(rn)?;
+                self.finish_use(rm)?;
+                self.finish_def(dst, rd)?;
             }
             MOp::Mvn { dst, rm, shift, wide } => {
-                let mut lock = self.operand_locks(&[rm, dst]);
+                let mut lock = self.operand_locks(&[rm, dst])?;
                 let m = self.gpr(rm, GprRole::Use, Reg31::Zr, &mut lock)?;
                 let rd = self.gpr(dst, GprRole::Def, Reg31::Zr, &mut lock)?;
                 let (sk, amt) = match shift {
@@ -2485,11 +2521,11 @@ impl<'a> MInstSink<'a> for DirectEncodeSink<'a> {
                 let at = self.here();
                 self.put(enc::mvn_shifted(wide, rd, m, sk, amt));
                 self.record_notes(at, notes);
-                self.finish_use(rm);
-                self.finish_def(dst, rd);
+                self.finish_use(rm)?;
+                self.finish_def(dst, rd)?;
             }
             MOp::ShiftVar { dst, rn, rm, kind, wide } => {
-                let mut lock = self.operand_locks(&[rn, rm, dst]);
+                let mut lock = self.operand_locks(&[rn, rm, dst])?;
                 let n = self.gpr(rn, GprRole::Use, Reg31::Zr, &mut lock)?;
                 let m = self.gpr(rm, GprRole::Use, Reg31::Zr, &mut lock)?;
                 let rd = self.gpr(dst, GprRole::Def, Reg31::Zr, &mut lock)?;
@@ -2502,12 +2538,12 @@ impl<'a> MInstSink<'a> for DirectEncodeSink<'a> {
                 };
                 self.put(enc::sf(wide, base));
                 self.record_notes(at, notes);
-                self.finish_use(rn);
-                self.finish_use(rm);
-                self.finish_def(dst, rd);
+                self.finish_use(rn)?;
+                self.finish_use(rm)?;
+                self.finish_def(dst, rd)?;
             }
             MOp::Ubfm { dst, rn, immr, imms, wide } => {
-                let mut lock = self.operand_locks(&[rn, dst]);
+                let mut lock = self.operand_locks(&[rn, dst])?;
                 let n = self.gpr(rn, GprRole::Use, Reg31::Zr, &mut lock)?;
                 let rd = self.gpr(dst, GprRole::Def, Reg31::Zr, &mut lock)?;
                 let at = self.here();
@@ -2518,11 +2554,11 @@ impl<'a> MInstSink<'a> for DirectEncodeSink<'a> {
                 };
                 self.put(word);
                 self.record_notes(at, notes);
-                self.finish_use(rn);
-                self.finish_def(dst, rd);
+                self.finish_use(rn)?;
+                self.finish_def(dst, rd)?;
             }
             MOp::Sbfm { dst, rn, immr, imms, wide } => {
-                let mut lock = self.operand_locks(&[rn, dst]);
+                let mut lock = self.operand_locks(&[rn, dst])?;
                 let n = self.gpr(rn, GprRole::Use, Reg31::Zr, &mut lock)?;
                 let rd = self.gpr(dst, GprRole::Def, Reg31::Zr, &mut lock)?;
                 let at = self.here();
@@ -2533,11 +2569,11 @@ impl<'a> MInstSink<'a> for DirectEncodeSink<'a> {
                 };
                 self.put(word);
                 self.record_notes(at, notes);
-                self.finish_use(rn);
-                self.finish_def(dst, rd);
+                self.finish_use(rn)?;
+                self.finish_def(dst, rd)?;
             }
             MOp::Bfxil { dst, rn, lsb, width, wide } => {
-                let mut lock = self.operand_locks(&[rn, dst]);
+                let mut lock = self.operand_locks(&[rn, dst])?;
                 // `bfxil` is read-modify-write on `dst`: preserve `dst`'s existing bits first.
                 let n = self.gpr(rn, GprRole::Use, Reg31::Zr, &mut lock)?;
                 if let MReg::P(p) = dst {
@@ -2547,11 +2583,11 @@ impl<'a> MInstSink<'a> for DirectEncodeSink<'a> {
                 let at = self.here();
                 self.put(enc::bfxil(wide, rd, n, u32::from(lsb), u32::from(width)));
                 self.record_notes(at, notes);
-                self.finish_use(rn);
-                self.finish_def(dst, rd);
+                self.finish_use(rn)?;
+                self.finish_def(dst, rd)?;
             }
             MOp::Extr { dst, rn, rm, lsb, wide } => {
-                let mut lock = self.operand_locks(&[rn, rm, dst]);
+                let mut lock = self.operand_locks(&[rn, rm, dst])?;
                 let n = self.gpr(rn, GprRole::Use, Reg31::Zr, &mut lock)?;
                 let m = self.gpr(rm, GprRole::Use, Reg31::Zr, &mut lock)?;
                 let rd = self.gpr(dst, GprRole::Def, Reg31::Zr, &mut lock)?;
@@ -2563,54 +2599,54 @@ impl<'a> MInstSink<'a> for DirectEncodeSink<'a> {
                 };
                 self.put(word);
                 self.record_notes(at, notes);
-                self.finish_use(rn);
-                self.finish_use(rm);
-                self.finish_def(dst, rd);
+                self.finish_use(rn)?;
+                self.finish_use(rm)?;
+                self.finish_def(dst, rd)?;
             }
             MOp::Rbit { dst, rn, wide } => {
-                let mut lock = self.operand_locks(&[rn, dst]);
+                let mut lock = self.operand_locks(&[rn, dst])?;
                 let n = self.gpr(rn, GprRole::Use, Reg31::Zr, &mut lock)?;
                 let rd = self.gpr(dst, GprRole::Def, Reg31::Zr, &mut lock)?;
                 let at = self.here();
                 self.put(enc::sf(wide, enc::rbit(rd, n)));
                 self.record_notes(at, notes);
-                self.finish_use(rn);
-                self.finish_def(dst, rd);
+                self.finish_use(rn)?;
+                self.finish_def(dst, rd)?;
             }
             MOp::Clz { dst, rn, wide } => {
-                let mut lock = self.operand_locks(&[rn, dst]);
+                let mut lock = self.operand_locks(&[rn, dst])?;
                 let n = self.gpr(rn, GprRole::Use, Reg31::Zr, &mut lock)?;
                 let rd = self.gpr(dst, GprRole::Def, Reg31::Zr, &mut lock)?;
                 let at = self.here();
                 self.put(enc::sf(wide, enc::clz(rd, n)));
                 self.record_notes(at, notes);
-                self.finish_use(rn);
-                self.finish_def(dst, rd);
+                self.finish_use(rn)?;
+                self.finish_def(dst, rd)?;
             }
             MOp::Rev { dst, rn, wide } => {
-                let mut lock = self.operand_locks(&[rn, dst]);
+                let mut lock = self.operand_locks(&[rn, dst])?;
                 let n = self.gpr(rn, GprRole::Use, Reg31::Zr, &mut lock)?;
                 let rd = self.gpr(dst, GprRole::Def, Reg31::Zr, &mut lock)?;
                 let at = self.here();
                 self.put(if wide { enc::rev(rd, n) } else { enc::rev_w(rd, n) });
                 self.record_notes(at, notes);
-                self.finish_use(rn);
-                self.finish_def(dst, rd);
+                self.finish_use(rn)?;
+                self.finish_def(dst, rd)?;
             }
             MOp::Mul { dst, rn, rm, wide } => {
-                let mut lock = self.operand_locks(&[rn, rm, dst]);
+                let mut lock = self.operand_locks(&[rn, rm, dst])?;
                 let n = self.gpr(rn, GprRole::Use, Reg31::Zr, &mut lock)?;
                 let m = self.gpr(rm, GprRole::Use, Reg31::Zr, &mut lock)?;
                 let rd = self.gpr(dst, GprRole::Def, Reg31::Zr, &mut lock)?;
                 let at = self.here();
                 self.put(enc::sf(wide, enc::mul(rd, n, m)));
                 self.record_notes(at, notes);
-                self.finish_use(rn);
-                self.finish_use(rm);
-                self.finish_def(dst, rd);
+                self.finish_use(rn)?;
+                self.finish_use(rm)?;
+                self.finish_def(dst, rd)?;
             }
             MOp::Madd { dst, rn, rm, ra, wide } => {
-                let mut lock = self.operand_locks(&[rn, rm, ra, dst]);
+                let mut lock = self.operand_locks(&[rn, rm, ra, dst])?;
                 let n = self.gpr(rn, GprRole::Use, Reg31::Zr, &mut lock)?;
                 let m = self.gpr(rm, GprRole::Use, Reg31::Zr, &mut lock)?;
                 let a = self.gpr(ra, GprRole::Use, Reg31::Zr, &mut lock)?;
@@ -2618,13 +2654,13 @@ impl<'a> MInstSink<'a> for DirectEncodeSink<'a> {
                 let at = self.here();
                 self.put(enc::sf(wide, enc::madd(rd, n, m, a)));
                 self.record_notes(at, notes);
-                self.finish_use(rn);
-                self.finish_use(rm);
-                self.finish_use(ra);
-                self.finish_def(dst, rd);
+                self.finish_use(rn)?;
+                self.finish_use(rm)?;
+                self.finish_use(ra)?;
+                self.finish_def(dst, rd)?;
             }
             MOp::Msub { dst, rn, rm, ra, wide } => {
-                let mut lock = self.operand_locks(&[rn, rm, ra, dst]);
+                let mut lock = self.operand_locks(&[rn, rm, ra, dst])?;
                 let n = self.gpr(rn, GprRole::Use, Reg31::Zr, &mut lock)?;
                 let m = self.gpr(rm, GprRole::Use, Reg31::Zr, &mut lock)?;
                 let a = self.gpr(ra, GprRole::Use, Reg31::Zr, &mut lock)?;
@@ -2632,37 +2668,37 @@ impl<'a> MInstSink<'a> for DirectEncodeSink<'a> {
                 let at = self.here();
                 self.put(enc::sf(wide, enc::msub(rd, n, m, a)));
                 self.record_notes(at, notes);
-                self.finish_use(rn);
-                self.finish_use(rm);
-                self.finish_use(ra);
-                self.finish_def(dst, rd);
+                self.finish_use(rn)?;
+                self.finish_use(rm)?;
+                self.finish_use(ra)?;
+                self.finish_def(dst, rd)?;
             }
             MOp::Umulh { dst, rn, rm } => {
-                let mut lock = self.operand_locks(&[rn, rm, dst]);
+                let mut lock = self.operand_locks(&[rn, rm, dst])?;
                 let n = self.gpr(rn, GprRole::Use, Reg31::Zr, &mut lock)?;
                 let m = self.gpr(rm, GprRole::Use, Reg31::Zr, &mut lock)?;
                 let rd = self.gpr(dst, GprRole::Def, Reg31::Zr, &mut lock)?;
                 let at = self.here();
                 self.put(enc::umulh(rd, n, m));
                 self.record_notes(at, notes);
-                self.finish_use(rn);
-                self.finish_use(rm);
-                self.finish_def(dst, rd);
+                self.finish_use(rn)?;
+                self.finish_use(rm)?;
+                self.finish_def(dst, rd)?;
             }
             MOp::Smulh { dst, rn, rm } => {
-                let mut lock = self.operand_locks(&[rn, rm, dst]);
+                let mut lock = self.operand_locks(&[rn, rm, dst])?;
                 let n = self.gpr(rn, GprRole::Use, Reg31::Zr, &mut lock)?;
                 let m = self.gpr(rm, GprRole::Use, Reg31::Zr, &mut lock)?;
                 let rd = self.gpr(dst, GprRole::Def, Reg31::Zr, &mut lock)?;
                 let at = self.here();
                 self.put(enc::smulh(rd, n, m));
                 self.record_notes(at, notes);
-                self.finish_use(rn);
-                self.finish_use(rm);
-                self.finish_def(dst, rd);
+                self.finish_use(rn)?;
+                self.finish_use(rm)?;
+                self.finish_def(dst, rd)?;
             }
             MOp::CarryAddSub { dst, rn, rm, is_sub, sets_flags } => {
-                let mut lock = self.operand_locks(&[rn, rm, dst]);
+                let mut lock = self.operand_locks(&[rn, rm, dst])?;
                 let n = self.gpr(rn, GprRole::Use, Reg31::Zr, &mut lock)?;
                 let m = self.gpr(rm, GprRole::Use, Reg31::Zr, &mut lock)?;
                 let rd = self.gpr(dst, GprRole::Def, Reg31::Zr, &mut lock)?;
@@ -2675,39 +2711,39 @@ impl<'a> MInstSink<'a> for DirectEncodeSink<'a> {
                 };
                 self.put(word);
                 self.record_notes(at, notes);
-                self.finish_use(rn);
-                self.finish_use(rm);
-                self.finish_def(dst, rd);
+                self.finish_use(rn)?;
+                self.finish_use(rm)?;
+                self.finish_def(dst, rd)?;
             }
             MOp::Udiv { dst, rn, rm, wide } => {
-                let mut lock = self.operand_locks(&[rn, rm, dst]);
+                let mut lock = self.operand_locks(&[rn, rm, dst])?;
                 let n = self.gpr(rn, GprRole::Use, Reg31::Zr, &mut lock)?;
                 let m = self.gpr(rm, GprRole::Use, Reg31::Zr, &mut lock)?;
                 let rd = self.gpr(dst, GprRole::Def, Reg31::Zr, &mut lock)?;
                 let at = self.here();
                 self.put(enc::sf(wide, enc::udiv(rd, n, m)));
                 self.record_notes(at, notes);
-                self.finish_use(rn);
-                self.finish_use(rm);
-                self.finish_def(dst, rd);
+                self.finish_use(rn)?;
+                self.finish_use(rm)?;
+                self.finish_def(dst, rd)?;
             }
             MOp::Sdiv { dst, rn, rm, wide } => {
-                let mut lock = self.operand_locks(&[rn, rm, dst]);
+                let mut lock = self.operand_locks(&[rn, rm, dst])?;
                 let n = self.gpr(rn, GprRole::Use, Reg31::Zr, &mut lock)?;
                 let m = self.gpr(rm, GprRole::Use, Reg31::Zr, &mut lock)?;
                 let rd = self.gpr(dst, GprRole::Def, Reg31::Zr, &mut lock)?;
                 let at = self.here();
                 self.put(enc::sf(wide, enc::sdiv(rd, n, m)));
                 self.record_notes(at, notes);
-                self.finish_use(rn);
-                self.finish_use(rm);
-                self.finish_def(dst, rd);
+                self.finish_use(rn)?;
+                self.finish_use(rm)?;
+                self.finish_def(dst, rd)?;
             }
             MOp::Umin { dst, rn, rm, wide }
             | MOp::Umax { dst, rn, rm, wide }
             | MOp::Smin { dst, rn, rm, wide }
             | MOp::Smax { dst, rn, rm, wide } => {
-                let mut lock = self.operand_locks(&[rn, rm, dst]);
+                let mut lock = self.operand_locks(&[rn, rm, dst])?;
                 let n = self.gpr(rn, GprRole::Use, Reg31::Zr, &mut lock)?;
                 let m = self.gpr(rm, GprRole::Use, Reg31::Zr, &mut lock)?;
                 let rd = self.gpr(dst, GprRole::Def, Reg31::Zr, &mut lock)?;
@@ -2716,30 +2752,30 @@ impl<'a> MInstSink<'a> for DirectEncodeSink<'a> {
                 let at = self.here();
                 self.put(enc::sf(wide, enc::cssc_minmax(unsigned, is_min, rd, n, m)));
                 self.record_notes(at, notes);
-                self.finish_use(rn);
-                self.finish_use(rm);
-                self.finish_def(dst, rd);
+                self.finish_use(rn)?;
+                self.finish_use(rm)?;
+                self.finish_def(dst, rd)?;
             }
             MOp::CmpImm { rn, imm12, shift12, wide } => {
-                let mut lock = self.operand_locks(&[rn]);
+                let mut lock = self.operand_locks(&[rn])?;
                 let n = self.gpr(rn, GprRole::Use, Reg31::Sp, &mut lock)?;
                 let at = self.here();
                 self.put(enc::sf(wide, enc::subs_imm(ZR, n, u32::from(imm12), shift12)));
                 self.record_notes(at, notes);
-                self.finish_use(rn);
+                self.finish_use(rn)?;
             }
             MOp::CmpReg { rn, rm, shift, wide } => {
-                let mut lock = self.operand_locks(&[rn, rm]);
+                let mut lock = self.operand_locks(&[rn, rm])?;
                 let n = self.gpr(rn, GprRole::Use, Reg31::Zr, &mut lock)?;
                 let m = self.gpr(rm, GprRole::Use, Reg31::Zr, &mut lock)?;
                 let at = self.here();
                 self.put(enc::sf(wide, enc::cmp(n, m) | shift_bits(shift)));
                 self.record_notes(at, notes);
-                self.finish_use(rn);
-                self.finish_use(rm);
+                self.finish_use(rn)?;
+                self.finish_use(rm)?;
             }
             MOp::TstImm { rn, imm, wide } => {
-                let mut lock = self.operand_locks(&[rn]);
+                let mut lock = self.operand_locks(&[rn])?;
                 let n = self.gpr(rn, GprRole::Use, Reg31::Zr, &mut lock)?;
                 let width = if wide { 64 } else { 32 };
                 let Some(raw_nrs) = enc::logical_imm(imm, width) else {
@@ -2752,20 +2788,20 @@ impl<'a> MInstSink<'a> for DirectEncodeSink<'a> {
                 let at = self.here();
                 self.put(enc::sf(wide, enc::ands_imm(ZR, n, trunc_u32(raw_nrs))));
                 self.record_notes(at, notes);
-                self.finish_use(rn);
+                self.finish_use(rn)?;
             }
             MOp::TstReg { rn, rm, wide } => {
-                let mut lock = self.operand_locks(&[rn, rm]);
+                let mut lock = self.operand_locks(&[rn, rm])?;
                 let n = self.gpr(rn, GprRole::Use, Reg31::Zr, &mut lock)?;
                 let m = self.gpr(rm, GprRole::Use, Reg31::Zr, &mut lock)?;
                 let at = self.here();
                 self.put(enc::sf(wide, enc::ands(ZR, n, m)));
                 self.record_notes(at, notes);
-                self.finish_use(rn);
-                self.finish_use(rm);
+                self.finish_use(rn)?;
+                self.finish_use(rm)?;
             }
             MOp::CcmpImm { rn, imm5, nzcv, cond, wide } => {
-                let mut lock = self.operand_locks(&[rn]);
+                let mut lock = self.operand_locks(&[rn])?;
                 let n = self.gpr(rn, GprRole::Use, Reg31::Zr, &mut lock)?;
                 let at = self.here();
                 self.put(enc::sf(
@@ -2773,23 +2809,23 @@ impl<'a> MInstSink<'a> for DirectEncodeSink<'a> {
                     enc::ccmp_imm(n, u32::from(imm5), u32::from(nzcv), cond.to_enc()),
                 ));
                 self.record_notes(at, notes);
-                self.finish_use(rn);
+                self.finish_use(rn)?;
             }
             MOp::CcmpReg { rn, rm, nzcv, cond, wide } => {
-                let mut lock = self.operand_locks(&[rn, rm]);
+                let mut lock = self.operand_locks(&[rn, rm])?;
                 let n = self.gpr(rn, GprRole::Use, Reg31::Zr, &mut lock)?;
                 let m = self.gpr(rm, GprRole::Use, Reg31::Zr, &mut lock)?;
                 let at = self.here();
                 self.put(enc::sf(wide, enc::ccmp_reg(n, m, u32::from(nzcv), cond.to_enc())));
                 self.record_notes(at, notes);
-                self.finish_use(rn);
-                self.finish_use(rm);
+                self.finish_use(rn)?;
+                self.finish_use(rm)?;
             }
             MOp::Csel { dst, rn, rm, cond, wide }
             | MOp::Csinc { dst, rn, rm, cond, wide }
             | MOp::Csinv { dst, rn, rm, cond, wide }
             | MOp::Csneg { dst, rn, rm, cond, wide } => {
-                let mut lock = self.operand_locks(&[rn, rm, dst]);
+                let mut lock = self.operand_locks(&[rn, rm, dst])?;
                 let n = self.gpr(rn, GprRole::Use, Reg31::Zr, &mut lock)?;
                 let m = self.gpr(rm, GprRole::Use, Reg31::Zr, &mut lock)?;
                 let rd = self.gpr(dst, GprRole::Def, Reg31::Zr, &mut lock)?;
@@ -2806,12 +2842,12 @@ impl<'a> MInstSink<'a> for DirectEncodeSink<'a> {
                 };
                 self.put(enc::sf(wide, word));
                 self.record_notes(at, notes);
-                self.finish_use(rn);
-                self.finish_use(rm);
-                self.finish_def(dst, rd);
+                self.finish_use(rn)?;
+                self.finish_use(rm)?;
+                self.finish_def(dst, rd)?;
             }
             MOp::Ldr { dst, addr, size, signed } => {
-                let mut lock = self.memory_locks(dst, addr);
+                let mut lock = self.memory_locks(dst, addr)?;
                 // Resolve address uses BEFORE allocating `dst` so `dst` never evicts or aliases `addr`.
                 let (resolved, used, wb_base) = self.resolve_addr(addr, &mut lock)?;
                 let rd = self.gpr(dst, GprRole::Def, Reg31::Zr, &mut lock)?;
@@ -2828,12 +2864,12 @@ impl<'a> MInstSink<'a> for DirectEncodeSink<'a> {
                 self.put(word);
                 self.record_notes(at, notes);
                 for u in used.into_iter().flatten() {
-                    self.finish_use(u);
+                    self.finish_use(u)?;
                 }
-                self.finish_def(dst, rd);
+                self.finish_def(dst, rd)?;
             }
             MOp::Str { src, addr, size } => {
-                let mut lock = self.memory_locks(src, addr);
+                let mut lock = self.memory_locks(src, addr)?;
                 let rt = self.gpr(src, GprRole::Use, Reg31::Zr, &mut lock)?;
                 let (resolved, used, wb_base) = self.resolve_addr(addr, &mut lock)?;
                 let word = self.encode_mem_word(rt, resolved, size, false, false)?;
@@ -2843,9 +2879,9 @@ impl<'a> MInstSink<'a> for DirectEncodeSink<'a> {
                 let at = self.here();
                 self.put(word);
                 self.record_notes(at, notes);
-                self.finish_use(src);
+                self.finish_use(src)?;
                 for u in used.into_iter().flatten() {
-                    self.finish_use(u);
+                    self.finish_use(u)?;
                 }
             }
             MOp::Ldp { dst0, dst1, base, off, size, post_idx, pre_idx } => {
@@ -2854,7 +2890,7 @@ impl<'a> MInstSink<'a> for DirectEncodeSink<'a> {
                         tier: TierName::Fast, inst: None, what: "Ldp destination registers alias",
                     });
                 }
-                let mut lock = self.operand_locks(&[base, dst0, dst1]);
+                let mut lock = self.operand_locks(&[base, dst0, dst1])?;
                 let rn = self.gpr(base, GprRole::Use, Reg31::Sp, &mut lock)?;
                 let r0 = self.gpr(dst0, GprRole::Def, Reg31::Zr, &mut lock)?;
                 let r1 = self.gpr(dst1, GprRole::Def, Reg31::Zr, &mut lock)?;
@@ -2888,12 +2924,12 @@ impl<'a> MInstSink<'a> for DirectEncodeSink<'a> {
                 let at = self.here();
                 self.put(word);
                 self.record_notes(at, notes);
-                self.finish_use(base);
-                self.finish_def(dst0, r0);
-                self.finish_def(dst1, r1);
+                self.finish_use(base)?;
+                self.finish_def(dst0, r0)?;
+                self.finish_def(dst1, r1)?;
             }
             MOp::Stp { src0, src1, base, off, size, post_idx, pre_idx } => {
-                let mut lock = self.operand_locks(&[src0, src1, base]);
+                let mut lock = self.operand_locks(&[src0, src1, base])?;
                 let r0 = self.gpr(src0, GprRole::Use, Reg31::Zr, &mut lock)?;
                 let r1 = self.gpr(src1, GprRole::Use, Reg31::Zr, &mut lock)?;
                 let rn = self.gpr(base, GprRole::Use, Reg31::Sp, &mut lock)?;
@@ -2920,12 +2956,12 @@ impl<'a> MInstSink<'a> for DirectEncodeSink<'a> {
                 let at = self.here();
                 self.put(word);
                 self.record_notes(at, notes);
-                self.finish_use(src0);
-                self.finish_use(src1);
-                self.finish_use(base);
+                self.finish_use(src0)?;
+                self.finish_use(src1)?;
+                self.finish_use(base)?;
             }
             MOp::Adrp { dst } => {
-                let mut lock = self.operand_locks(&[dst]);
+                let mut lock = self.operand_locks(&[dst])?;
                 // No spill may split a pinned ADRP pair or the GOT call recognizer's
                 // contiguous ADRP, LDR and BLR. A clean victim needs no store.
                 if notes.iter().any(|n| matches!(n, MNoteKind::Reloc {
@@ -2937,97 +2973,97 @@ impl<'a> MInstSink<'a> for DirectEncodeSink<'a> {
                 let at = self.here();
                 self.put(enc::adrp(rd, 0));
                 self.record_notes(at, notes);
-                self.finish_def(dst, rd);
+                self.finish_def(dst, rd)?;
             }
             MOp::AddLo12 { dst, rn } => {
-                let mut lock = self.operand_locks(&[rn, dst]);
+                let mut lock = self.operand_locks(&[rn, dst])?;
                 let n = self.gpr(rn, GprRole::Use, Reg31::Sp, &mut lock)?;
                 let rd = self.gpr(dst, GprRole::Def, Reg31::Sp, &mut lock)?;
                 let at = self.here();
                 self.put(enc::add_imm(rd, n, 0, false));
                 self.record_notes(at, notes);
-                self.finish_use(rn);
-                self.finish_def(dst, rd);
+                self.finish_use(rn)?;
+                self.finish_def(dst, rd)?;
             }
             MOp::Bl => {
                 self.flush_dirty_live_locals(0)?;
                 let at = self.here();
                 self.put(enc::bl(0));
                 self.record_notes(at, notes);
-                self.clear_local_regs();
+                self.clear_local_regs()?;
             }
             MOp::BExt => {
                 self.flush_dirty_live_locals(0)?;
                 let at = self.here();
                 self.put(enc::b(0));
                 self.record_notes(at, notes);
-                self.clear_local_regs();
+                self.clear_local_regs()?;
             }
             MOp::Blr { target } => {
-                let mut lock = self.operand_locks(&[target]);
+                let mut lock = self.operand_locks(&[target])?;
                 let rt = self.gpr(target, GprRole::Use, Reg31::Zr, &mut lock)?;
-                self.finish_use(target);
+                self.finish_use(target)?;
                 self.flush_dirty_live_locals(lock)?;
                 let at = self.here();
                 self.put(enc::blr(rt));
                 self.record_notes(at, notes);
-                self.clear_local_regs();
+                self.clear_local_regs()?;
             }
             MOp::Br { target } => {
-                let mut lock = self.operand_locks(&[target]);
+                let mut lock = self.operand_locks(&[target])?;
                 let rt = self.gpr(target, GprRole::Use, Reg31::Zr, &mut lock)?;
-                self.finish_use(target);
+                self.finish_use(target)?;
                 self.flush_dirty_live_locals(lock)?;
                 let at = self.here();
                 self.put(enc::br(rt));
                 self.record_notes(at, notes);
-                self.clear_local_regs();
+                self.clear_local_regs()?;
             }
             MOp::B { target } => {
                 self.flush_dirty_live_locals(0)?;
                 self.emit_branch_to(enc::b(0), Field::Imm26, target);
-                self.clear_local_regs();
+                self.clear_local_regs()?;
             }
             MOp::BCond { cond, target } => {
                 // `str` / `add_imm` (non-S) never modify NZCV flags!
                 self.flush_dirty_live_locals(0)?;
                 if matches!(cond, MCond::Al | MCond::Nv) {
                     self.emit_branch_to(enc::b(0), Field::Imm26, target);
-                    self.clear_local_regs();
+                    self.clear_local_regs()?;
                 } else {
                     self.emit_branch_to(enc::b_cond(cond.to_enc(), 0), Field::Imm19, target);
                 }
             }
             MOp::Cbz { rt, target, wide } => {
-                let mut lock = self.operand_locks(&[rt]);
+                let mut lock = self.operand_locks(&[rt])?;
                 let r = self.gpr(rt, GprRole::Use, Reg31::Zr, &mut lock)?;
-                self.finish_use(rt);
+                self.finish_use(rt)?;
                 self.flush_dirty_live_locals(lock)?;
                 self.emit_branch_to(enc::sf(wide, enc::cbz(r, 0)), Field::Imm19, target);
             }
             MOp::Cbnz { rt, target, wide } => {
-                let mut lock = self.operand_locks(&[rt]);
+                let mut lock = self.operand_locks(&[rt])?;
                 let r = self.gpr(rt, GprRole::Use, Reg31::Zr, &mut lock)?;
-                self.finish_use(rt);
+                self.finish_use(rt)?;
                 self.flush_dirty_live_locals(lock)?;
                 self.emit_branch_to(enc::sf(wide, enc::cbnz(r, 0)), Field::Imm19, target);
             }
             MOp::Tbz { rt, bit, target } => {
-                let mut lock = self.operand_locks(&[rt]);
+                let mut lock = self.operand_locks(&[rt])?;
                 let r = self.gpr(rt, GprRole::Use, Reg31::Zr, &mut lock)?;
-                self.finish_use(rt);
+                self.finish_use(rt)?;
                 self.flush_dirty_live_locals(lock)?;
                 self.emit_branch_to(enc::tbz(r, u32::from(bit), 0), Field::Imm14, target);
             }
             MOp::Tbnz { rt, bit, target } => {
-                let mut lock = self.operand_locks(&[rt]);
+                let mut lock = self.operand_locks(&[rt])?;
                 let r = self.gpr(rt, GprRole::Use, Reg31::Zr, &mut lock)?;
-                self.finish_use(rt);
+                self.finish_use(rt)?;
                 self.flush_dirty_live_locals(lock)?;
                 self.emit_branch_to(enc::tbnz(r, u32::from(bit), 0), Field::Imm14, target);
             }
             MOp::Ret => {
-                self.clear_local_regs();
+                self.clear_local_regs()?;
                 if self.emit_frame {
                     self.emit_epilogue();
                 } else {
@@ -3035,13 +3071,13 @@ impl<'a> MInstSink<'a> for DirectEncodeSink<'a> {
                 }
             }
             MOp::Brk { imm } => {
-                self.clear_local_regs();
+                self.clear_local_regs()?;
                 let at = self.here();
                 self.put(enc::brk(u32::from(imm)));
                 self.record_notes(at, notes);
             }
             MOp::Udf => {
-                self.clear_local_regs();
+                self.clear_local_regs()?;
                 let at = self.here();
                 self.put(0);
                 self.record_notes(at, notes);
@@ -3056,19 +3092,19 @@ impl<'a> MInstSink<'a> for DirectEncodeSink<'a> {
             MOp::FpAlu {
                 op: crate::opt::mfunc::FpAluOp::MovFromGpr, dst, rn, rm: None, ra: None, double,
             } if dst == MReg::vec(30) => {
-                let mut lock = self.operand_locks(&[rn]);
+                let mut lock = self.operand_locks(&[rn])?;
                 let src = self.gpr(rn, GprRole::Use, Reg31::Zr, &mut lock)?;
                 // The S write clears the upper four bytes before CNT reads all eight.
                 self.put(if double { enc::fmov_to_d(30, src) } else { enc::fmov_to_s(30, src) });
-                self.finish_use(rn);
+                self.finish_use(rn)?;
             }
             MOp::FpAlu {
                 op: crate::opt::mfunc::FpAluOp::MovToGpr, dst, rn, rm: None, ra: None, double: true,
             } if rn == MReg::vec(30) => {
-                let mut lock = self.operand_locks(&[dst]);
+                let mut lock = self.operand_locks(&[dst])?;
                 let rd = self.gpr(dst, GprRole::Def, Reg31::Zr, &mut lock)?;
                 self.put(enc::fmov_from_d(rd, 30));
-                self.finish_def(dst, rd);
+                self.finish_def(dst, rd)?;
             }
             MOp::RawWord { word, .. } if word == enc::cnt_8b(30, 30) || word == enc::addv_8b(30, 30) => {
                 let at = self.here();
@@ -3375,11 +3411,11 @@ mod tests {
         sink.bind_entry_vreg(spilled, PReg::X0, true).unwrap();
         // Every register holds a dirty live value. X9 is the oldest binding.
         let resident = sink.alloc_temp_vreg(VRegClass::Gpr64, 1);
-        sink.bind_local(9, resident.0, true);
+        sink.bind_local(9, resident.0, true).expect("bind local register");
         for &r in &super::ALLOC_POOL {
             if r != 9 {
                 let other = sink.alloc_temp_vreg(VRegClass::Gpr64, 1);
-                sink.bind_local(u32::from(r), other.0, true);
+                sink.bind_local(u32::from(r), other.0, true).expect("bind local register");
             }
         }
         let at = sink.out.code.len();
@@ -3824,6 +3860,7 @@ mod tests {
     #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
     mod live_exec {
         use blaze_code::image::ImageError;
+        use blaze_own::Int;
         use blaze_code::place::{At, Words};
         use blaze_code::record::{Space, Symbol, Target};
         use blaze_launch_rt::exec::Executable;
@@ -3871,7 +3908,7 @@ mod tests {
             let mut done = Ok(());
             let exec = Executable::written(view.code().len(), 16, |code, relro_buf| {
                 let relro = &mut relro_buf[..view.relro().len()];
-                let at = At { code: code.as_ptr() as u64, relro: relro.as_ptr() as u64 };
+                let at = At { code: code.as_ptr().addr().widen_to::<u64>(), relro: relro.as_ptr().addr().widen_to::<u64>() };
                 let mut words = NoWords;
                 done = place(&view, sym, at, &mut words, code, relro);
             })
@@ -4168,7 +4205,7 @@ mod tests {
             assert!(out.stats.stack_slots >= 4, "must allocate canonical spill slots + local stack");
             let exec = place_sealed(&out.sealed);
             for (x, y) in [(10u64, 3u64), (3, 10), (7, 7), (100, 25)] {
-                let arm = if (x as i64) > (y as i64) {
+                let arm = if x.cast_signed() > y.cast_signed() {
                     x.wrapping_sub(y)
                 } else {
                     y.wrapping_mul(x)
@@ -4305,13 +4342,13 @@ mod tests {
             let fn_sym = Symbol::of_name("tpde_stream_call_loop");
             let mut done = Ok(());
             let exec = Executable::written(rec_view.code().len(), 64, |code, data| {
-                let skip = (8 - (data.as_ptr() as usize % 8)) % 8;
+                let skip = (8 - (data.as_ptr().addr() % 8)) % 8;
                 let slot_bytes = &mut data[skip..skip + 8];
-                let callee_addr = u64::try_from(tpde_stream_combine as *const () as usize).unwrap_or(0);
+                let callee_addr = (tpde_stream_combine as *const ()).addr().widen_to::<u64>();
                 slot_bytes.copy_from_slice(&callee_addr.to_le_bytes());
-                let slot_addr = slot_bytes.as_ptr() as u64;
+                let slot_addr = slot_bytes.as_ptr().addr().widen_to::<u64>();
                 let relro = &mut data[skip + 8..skip + 8 + rec_view.relro().len()];
-                let at = At { code: code.as_ptr() as u64, relro: relro.as_ptr() as u64 };
+                let at = At { code: code.as_ptr().addr().widen_to::<u64>(), relro: relro.as_ptr().addr().widen_to::<u64>() };
                 let mut words = SlotWord { symbol: sym, slot_addr };
                 done = place(&rec_view, fn_sym, at, &mut words, code, relro);
             })

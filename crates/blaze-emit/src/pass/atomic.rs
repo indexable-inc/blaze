@@ -40,7 +40,8 @@ impl<A: Allocator> Pass<'_, '_, A> {
         let flags = self.view.flags(inst);
         let ordering = flags.ordering().ok_or(unsupported(inst, op, "an ordering that is none of the five"))?;
         let (acq, rel) = sides(ordering);
-        if self.atomic_is_wide(inst, kind) {
+        let result = super::inst_value(inst)?;
+        if self.atomic_is_wide(inst, kind, result) {
             return self.atomic_wide(inst, kind, acq, rel);
         }
         let mut o = self.view.operands(inst);
@@ -56,13 +57,13 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 }
             }
             AtomicOp::Load => {
-                let size = self.atomic_size(inst, op, Value(inst as u32))?;
+                let size = self.atomic_size(inst, op, result)?;
                 self.ld(X9, o.value());
                 self.put(match acq {
                     true => enc::ldar(size, X9, X9),
                     false => enc::ldr(size, X9, X9, 0),
                 });
-                if self.view.ty(Value(inst as u32)) == blaze_lir::Ty::I1 {
+                if self.view.ty(result) == blaze_lir::Ty::I1 {
                     self.narrow(X9, 1);
                 }
                 self.st(X9, inst);
@@ -106,7 +107,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
             AtomicOp::Cmpxchg => {
                 let (ptr, expected, new) = (o.value(), o.value(), o.value());
                 let size = self.atomic_size(inst, op, expected)?;
-                if !self.is_pair(self.view.ty(Value(inst as u32))) {
+                if !self.is_pair(self.view.ty(result)) {
                     return Err(unsupported(inst, op, "a cmpxchg whose result is not a pair"));
                 }
                 let failure = flags.failure().ok_or(unsupported(inst, op, "a failure ordering that is none of the five"))?;
@@ -155,14 +156,14 @@ impl<A: Allocator> Pass<'_, '_, A> {
 
     /// Whether the atomic at `inst` is of an `i128` (its loaded, stored, combined or compared
     /// value): [`Self::atomic_wide`]'s.
-    fn atomic_is_wide(&self, inst: usize, kind: AtomicOp) -> bool {
+    fn atomic_is_wide(&self, inst: usize, kind: AtomicOp, result: Value) -> bool {
         #[cfg(test)]
         if WIDE_OFF.with(core::cell::Cell::get) {
             return false;
         }
         let mut o = self.view.operands(inst);
         let value = match kind {
-            AtomicOp::Load | AtomicOp::Rmw => Value(inst as u32),
+            AtomicOp::Load | AtomicOp::Rmw => result,
             AtomicOp::Store => o.value(),
             AtomicOp::Cmpxchg => {
                 let _ = o.value();
@@ -225,7 +226,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 self.st2(X2, X3, inst);
             }
             AtomicOp::Cmpxchg => {
-                let side = self.wide_pair_at[inst];
+                let side = self.wide_pair_at.get(inst).copied().unwrap_or(NONE);
                 if side == NONE {
                     return Err(unsupported(inst, op, "a 128-bit cmpxchg whose result is not `{i128, i1}`"));
                 }

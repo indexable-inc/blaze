@@ -40,6 +40,8 @@ pub enum Table {
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum ViewError {
     Format(FormatError),
+    NameUtf8 { row: usize, error: core::str::Utf8Error },
+    TypeResolution { table: Table, row: usize, error: crate::ModelError },
     /// Row `row` of `table` is not a row of a record [`crate::canon::encode`] writes.
     Invalid { table: Table, row: u32, what: &'static str },
 }
@@ -162,7 +164,7 @@ impl<'b> DeclsView<'b> {
             let end = at(*end);
             let bytes = self.name_bytes.get(start..end)
                 .ok_or_else(|| bad(Table::Names, k, "an end outside the bytes or before the start"))?;
-            let text = core::str::from_utf8(bytes).map_err(|_| bad(Table::Names, k, "not UTF-8"))?;
+            let text = core::str::from_utf8(bytes).map_err(|error| ViewError::NameUtf8 { row: k, error })?;
             if !is_c_identifier(text) {
                 return Err(bad(Table::Names, k, "not a C identifier"));
             }
@@ -255,7 +257,11 @@ impl<'b> DeclsView<'b> {
                 let unit_ok = match field.bitfield {
                     0 => {
                         let field_ty = TypeRow::resolved(self.types, self.typedefs, crate::TypeId(field.ty))
-                            .map_err(|_| bad(Table::Fields, at(row.fields_start) + j, "invalid field type"))?;
+                            .map_err(|error| ViewError::TypeResolution {
+                                table: Table::Fields,
+                                row: at(row.fields_start) + j,
+                                error,
+                            })?;
                         field.unit == NONE && field.width == 0
                             && RecordRow::valid_field(row.kind, row.size, field.offset_bits, field_ty, j, fields.len())
                     }
@@ -288,7 +294,7 @@ impl<'b> DeclsView<'b> {
             }
             if row.underlying != NONE {
                 let base = TypeRow::resolved(self.types, self.typedefs, crate::TypeId(row.underlying))
-                    .map_err(|_| bad(Table::Enums, k, "invalid enum base typedef"))?;
+                    .map_err(|error| ViewError::TypeResolution { table: Table::Enums, row: k, error })?;
                 if base.kind != tag::INT || consts.iter().any(|c| !name(c.name) || !base.fits_enumerator(c.value)) {
                     return Err(bad(Table::Enums, k, "invalid enum base, constant name or value"));
                 }

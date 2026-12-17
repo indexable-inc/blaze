@@ -1,7 +1,7 @@
 //! Post-allocation AArch64 edge-move hoisting and diamond lowering.
 
 use blaze_lir::cfg::CfgAnalysis;
-use blaze_own::{Alloc, Vec};
+use blaze_own::{Alloc, BrandedAlloc, LinearGuard, Vec, cap::BrandedVec};
 use blaze_tier::CallClobbers;
 
 use crate::scalar::{at, set_at};
@@ -55,8 +55,8 @@ fn movable(func: &MFunc<'_>, i: usize) -> bool {
 
 fn call_clobbers(func: &MFunc<'_>, i: usize) -> u64 {
     let mut head = func.note_idx.get(i).copied().unwrap_or(NO_NOTE);
-    for _ in 0..func.notes.len() {
-        let Some(note) = func.notes.get(to_idx(head)) else { break };
+    for _ in 0..func.notes().len() {
+        let Some(note) = func.notes().get(to_idx(head)) else { break };
         if let MNoteKind::CallClobbers { mask } = note.kind {
             return mask | (1 << 30);
         }
@@ -67,62 +67,59 @@ fn call_clobbers(func: &MFunc<'_>, i: usize) -> u64 {
 
 fn live_in<'a>(func: &MFunc<'_>, alloc: Alloc<'a>) -> Vec<(u64, u64), Alloc<'a>> {
     let n_blocks = func.block_insts.len();
-    let mut gen_kill = Vec::with_capacity_in(n_blocks, alloc);
-    let mut live = Vec::with_capacity_in(n_blocks, alloc);
-    let mut worklist: Vec<MBlock, Alloc<'a>> = Vec::with_capacity_in(n_blocks, alloc);
-    let mut in_queue: Vec<bool, Alloc<'a>> = Vec::with_capacity_in(n_blocks, alloc);
-    for _ in 0..n_blocks {
-        gen_kill.push((0, 0));
-        live.push((0, 0));
-        in_queue.push(false);
-    }
-    for &block in &func.block_order {
-        let mut incoming = 0;
-        let mut kill = 0;
-        for i in func.block_inst_range(block).rev() {
-            let Some(op) = func.ops.get(i) else { continue };
-            let (mut uses, mut defs) = explicit_phys_masks(op, &func.copy_pairs);
-            if matches!(op, MOp::Ret) {
-                uses |= CALLEE_SAVED | u64::from(func.ret_live_gprs) | (0xffu64 << 32);
-            } else if matches!(op, MOp::Bl | MOp::Blr { .. }) {
-                uses |= CALL_ARGS | preg_mask(PReg::Sp);
-                defs |= call_clobbers(func, i);
-            } else if matches!(op, MOp::BExt | MOp::Br { .. }) {
-                uses |= CALL_ARGS | CALLEE_SAVED;
+    BrandedAlloc::scope(alloc, |cx| {
+        let mut gen_kill = LinearGuard::new(BrandedVec::from_elem_in(cx, (0u64, 0u64), n_blocks), |v| v.free(cx));
+        let mut worklist = LinearGuard::new(BrandedVec::with_capacity_in(cx, n_blocks), |v| v.free(cx));
+        let mut in_queue = LinearGuard::new(BrandedVec::from_elem_in(cx, false, n_blocks), |v| v.free(cx));
+        let mut live = Vec::from_elem_in((0u64, 0u64), n_blocks, alloc);
+        for &block in &func.block_order {
+            let mut incoming = 0;
+            let mut kill = 0;
+            for i in func.block_inst_range(block).rev() {
+                let Some(op) = func.ops.get(i) else { continue };
+                let (mut uses, mut defs) = explicit_phys_masks(op, &func.copy_pairs);
+                if matches!(op, MOp::Ret) {
+                    uses |= CALLEE_SAVED | u64::from(func.ret_live_gprs) | (0xffu64 << 32);
+                } else if matches!(op, MOp::Bl | MOp::Blr { .. }) {
+                    uses |= CALL_ARGS | preg_mask(PReg::Sp);
+                    defs |= call_clobbers(func, i);
+                } else if matches!(op, MOp::BExt | MOp::Br { .. }) {
+                    uses |= CALL_ARGS | CALLEE_SAVED;
+                }
+                incoming = uses | (incoming & !defs);
+                kill |= defs;
             }
-            incoming = uses | (incoming & !defs);
-            kill |= defs;
+            let id = to_idx(block.0);
+            if let Some(slot) = gen_kill.get_mut(id) {
+                *slot = (incoming, kill);
+                worklist.push(cx, block);
+                set_at(&mut in_queue, id, true);
+            }
         }
-        let id = to_idx(block.0);
-        if let Some(slot) = gen_kill.get_mut(id) {
-            *slot = (incoming, kill);
-            worklist.push(block);
-            set_at(&mut in_queue, id, true);
-        }
-    }
-    // Pop in reverse layout order initially. Only live-in propagates across an edge.
-    while let Some(block) = worklist.pop() {
-        let id = to_idx(block.0);
-        set_at(&mut in_queue, id, false);
-        let out = func.block_succs(block).iter().fold(0, |mask, succ| {
-            mask | live.get(to_idx(succ.0)).map_or(u64::MAX, |&(ins, _)| ins)
-        });
-        let (incoming, kill): (u64, u64) = at(&gen_kill, id, (u64::MAX, 0));
-        let ins = incoming | (out & !kill);
-        let prev_in: u64 = at(&live, id, (u64::MAX, 0)).0;
-        set_at(&mut live, id, (ins, out));
-        if ins != prev_in {
-            for &pred in func.block_preds(block) {
-                if let Some(queued) = in_queue.get_mut(to_idx(pred.0)) {
-                    if !*queued {
-                        *queued = true;
-                        worklist.push(pred);
+        // Pop in reverse layout order initially. Only live-in propagates across an edge.
+        while let Some(block) = worklist.pop() {
+            let id = to_idx(block.0);
+            set_at(&mut in_queue, id, false);
+            let out = func.block_succs(block).iter().fold(0, |mask, succ| {
+                mask | live.get(to_idx(succ.0)).map_or(u64::MAX, |&(ins, _)| ins)
+            });
+            let (incoming, kill): (u64, u64) = at(&gen_kill, id, (u64::MAX, 0));
+            let ins = incoming | (out & !kill);
+            let prev_in: u64 = at(&live, id, (u64::MAX, 0)).0;
+            set_at(&mut live, id, (ins, out));
+            if ins != prev_in {
+                for &pred in func.block_preds(block) {
+                    if let Some(queued) = in_queue.get_mut(to_idx(pred.0)) {
+                        if !*queued {
+                            *queued = true;
+                            worklist.push(cx, pred);
+                        }
                     }
                 }
             }
         }
-    }
-    live
+        live
+    })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -362,9 +359,7 @@ fn rewrite<'a>(func: &mut MFunc<'a>, br: &Branch, replacement: &Replacement, all
     for &align in &func.block_align16 {
         out.new_block(align);
     }
-    out.notes.extend_from_slice(&func.notes);
-    out.vreg_class.extend_from_slice(&func.vreg_class);
-    out.copy_pairs.extend_from_slice(&func.copy_pairs);
+    out.copy_metadata_from(func);
     let next = func
         .block_order
         .iter()
@@ -437,7 +432,7 @@ pub fn optimize_edge_csel_post_ra<'a>(func: &mut MFunc<'a>, alloc: Alloc<'a>) ->
     if func.is_ssa
         || func.ops.is_empty()
         || func.block_order.len() < 2
-        || func.notes.iter().any(|note| {
+        || func.notes().iter().any(|note| {
             matches!(note.kind, MNoteKind::JumpTableAnchor { .. } | MNoteKind::Unwind { .. })
         })
         || func.ops.iter().enumerate().any(|(i, op)| {

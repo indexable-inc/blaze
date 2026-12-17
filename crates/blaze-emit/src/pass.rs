@@ -4,7 +4,7 @@
 
 use core::alloc::Allocator;
 use alloc::vec::Vec;
-use blaze_own::{LinearGuard, cap};
+use blaze_own::{Int, LinearGuard, blaze_int::{Cast, idx}, cap};
 
 use blaze_lir::{
     Block, Flags, IntCond, Op, Scalar, Ty, Value, View,
@@ -167,7 +167,7 @@ const MOST_SLOT_ALIGN: u8 = 12;
 /// rows' alignments of placement: [`crate::Code::align`] in the literal-word form, the
 /// record's `code_align` and `relro_align` in the record form (pass/sites.rs, and the Fast
 /// tier's compose/emit.rs `place_rows`).
-pub(crate) const MOST_DATA_ALIGN: u32 = blaze_code::record::MOST_PART_ALIGN as u32;
+pub(crate) const MOST_DATA_ALIGN: u32 = Cast::<u8, u32>::widen(blaze_code::record::MOST_PART_ALIGN);
 /// The refusal of a row aligned past [`MOST_DATA_ALIGN`].
 pub(crate) const DATA_ALIGN_PAST: &str = "data aligned past a 4 KiB page (the most a code record's part asks of its placement)";
 
@@ -221,7 +221,27 @@ fn word_key(to: RelocTo) -> u64 {
         RelocTo::Code(p) => (3, p),
         RelocTo::Func(p) => (4, p),
         RelocTo::SlotStub(p) => (5, p),
-        RelocTo::Routine(r) => (6, r as u32),
+        RelocTo::Routine(r) => (6, match r {
+            crate::Routine::Memcpy => 0,
+            crate::Routine::Memmove => 1,
+            crate::Routine::Memset => 2,
+            crate::Routine::Memcmp => 3,
+            crate::Routine::Fmod => 4,
+            crate::Routine::Fmodf => 5,
+            crate::Routine::Udivti3 => 6,
+            crate::Routine::Umodti3 => 7,
+            crate::Routine::Divti3 => 8,
+            crate::Routine::Modti3 => 9,
+            crate::Routine::Floattidf => 10,
+            crate::Routine::Floatuntidf => 11,
+            crate::Routine::Floattisf => 12,
+            crate::Routine::Floatuntisf => 13,
+            crate::Routine::Fixdfti => 14,
+            crate::Routine::Fixunsdfti => 15,
+            crate::Routine::Fixsfti => 16,
+            crate::Routine::Fixunssfti => 17,
+            crate::Routine::UnwindResume => 18,
+        }),
         RelocTo::TlsDesc => (7, 0),
         RelocTo::TlsGetter => (8, 0),
         RelocTo::TlsIndex(p) => (9, p),
@@ -231,6 +251,7 @@ fn word_key(to: RelocTo) -> u64 {
 
 struct Pass<'a, 'c, A: Allocator> {
     view: View<'a>,
+    deferred: core::cell::Cell<Option<EmitError>>,
     scratch: blaze_own::Alloc<'c>,
     via: &'a [Via],
     isa: Isa,
@@ -308,7 +329,7 @@ fn integer_constant(view: View<'_>, value: Value) -> Option<u64> {
     let mut o = view.operands(value.index());
     let op = view.op(value.index());
     if op == Op::Iconst {
-        Some(i64::from(o.imm() as i32) as u64)
+        Some(i64::from(o.imm().cast_signed()).cast_unsigned())
     } else if op == Op::IconstWide {
         let words = o.constant();
         Some(u64::from(*words.first()?) | (u64::from(*words.get(1).unwrap_or(&0)) << 32))
@@ -335,8 +356,9 @@ fn tbi_mem_operand(view: View<'_>, inst: usize) -> Option<(Value, Value, i32)> {
         base = add.value();
         let by = add.value();
         let shift = 64u32.checked_sub(view.ty(by).bits(64))?;
-        let delta = ((integer_constant(view, by)? << shift) as i64) >> shift;
-        off = i32::try_from(i64::from(off).checked_add(delta)?).ok()?;
+        let delta = (integer_constant(view, by)? << shift).cast_signed() >> shift;
+        let Ok(combined) = i32::try_from(i64::from(off).checked_add(delta)?) else { return None };
+        off = combined;
     }
     if view.op(base.index()) != Op::FromExposed {
         return None;
@@ -365,9 +387,20 @@ fn tbi_mem_operand(view: View<'_>, inst: usize) -> Option<(Value, Value, i32)> {
 /// selectors consume these same operand columns so their liveness analysis sees the raw base.
 /// This view is internal to machine lowering and is never published as verified LIR.
 pub(crate) struct A64MemOperands<'a> {
-    ops: Vec<u8, blaze_own::Alloc<'a>>,
-    data: Vec<u32, blaze_own::Alloc<'a>>,
-    extra: Vec<u32, blaze_own::Alloc<'a>>,
+    ops: cap::Vec<u8>,
+    data: cap::Vec<u32>,
+    extra: cap::Vec<u32>,
+    alloc: blaze_own::Alloc<'a>,
+}
+
+impl Drop for A64MemOperands<'_> {
+    fn drop(&mut self) {
+        with alloc = self.alloc {
+            self.ops.clear_and_free();
+            self.data.clear_and_free();
+            self.extra.clear_and_free();
+        }
+    }
 }
 
 impl<'a> A64MemOperands<'a> {
@@ -377,49 +410,62 @@ impl<'a> A64MemOperands<'a> {
         });
         let first = matches.next()?;
         let mut rewrites = Self {
-            ops: Vec::new_in(alloc),
-            data: Vec::new_in(alloc),
-            extra: Vec::new_in(alloc),
+            ops: cap::Vec::new(),
+            data: cap::Vec::new(),
+            extra: cap::Vec::new(),
+            alloc,
         };
-        rewrites.ops.extend_from_slice(view.ops);
-        rewrites.data.extend_from_slice(view.data);
-        rewrites.extra.extend_from_slice(view.extra);
-        let mut uses = Vec::new_in(alloc);
-        uses.resize(view.len(), 0usize);
+        with alloc = alloc {
+            rewrites.ops.extend_from_slice(view.ops);
+            rewrites.data.extend_from_slice(view.data);
+            rewrites.extra.extend_from_slice(view.extra);
+        }
+        let mut uses = with alloc = alloc { scratch_vec(cap::Vec::from_elem(0usize, view.len())) };
         for inst in 0..view.len() {
-            view.each_value(inst, |v| uses[v as usize] += 1);
+            let mut counted = Some(());
+            view.try_each_value(inst, |v| {
+                counted = counted.and_then(|()| {
+                    *uses.get_mut(idx(v))? += 1;
+                    Some(())
+                });
+            })?;
+            counted?;
         }
         for &v in kept_values {
-            if let Some(uses) = uses.get_mut(v as usize) {
+            if let Some(uses) = uses.get_mut(idx(v)) {
                 *uses += 1;
             }
         }
+        let mut pending = with alloc = alloc { scratch_vec(cap::Vec::new()) };
         for (inst, (old, raw, off)) in core::iter::once(first).chain(matches) {
             let Ok(start) = u32::try_from(rewrites.extra.len()) else { break };
-            rewrites.data[inst] = start;
-            if view.op(inst) == Op::Store {
-                rewrites.extra.push(view.operands(inst).value().0);
+            *rewrites.data.get_mut(inst)? = start;
+            with alloc = alloc {
+                if view.op(inst) == Op::Store {
+                    rewrites.extra.push(view.operands(inst).value().0);
+                }
+                rewrites.extra.push(raw.0);
+                rewrites.extra.push(off.cast_unsigned());
             }
-            rewrites.extra.push(raw.0);
-            rewrites.extra.push(off as u32);
-            uses[raw.index()] += 1;
-            rewrites.remove_use(view, &mut uses, old);
+            *uses.get_mut(raw.index())? += 1;
+            // A long chain of dead pointer arithmetic must not recurse on the host stack.
+            with alloc = alloc { pending.push(old); }
+            while let Some(value) = pending.pop() {
+                let index = value.index();
+                let count = uses.get_mut(index)?;
+                *count = count.checked_sub(1)?;
+                if *count == 0 && matches!(
+                    view.op(index),
+                    Op::PtrAdd | Op::FromExposed | Op::And | Op::PtrAddr | Op::Iconst | Op::IconstWide
+                ) {
+                    *rewrites.ops.get_mut(index)? = Op::Uninit.to_byte();
+                    view.try_each_value(index, |v| {
+                        with alloc = alloc { pending.push(Value(v)); }
+                    })?;
+                }
+            }
         }
         Some(rewrites)
-    }
-
-    fn remove_use(&mut self, view: View<'_>, uses: &mut [usize], value: Value) {
-        let inst = value.index();
-        uses[inst] -= 1;
-        if uses[inst] == 0
-            && matches!(
-                view.op(inst),
-                Op::PtrAdd | Op::FromExposed | Op::And | Op::PtrAddr | Op::Iconst | Op::IconstWide
-            )
-        {
-            self.ops[inst] = Op::Uninit as u8;
-            view.each_value(inst, |v| self.remove_use(view, uses, Value(v)));
-        }
     }
 
     pub(crate) fn view<'v>(&'v self, view: View<'v>) -> View<'v> {
@@ -463,7 +509,7 @@ pub(crate) fn run<A: Allocator>(
     if view.head.ptr_bits != 64 {
         return Err(EmitError::Signature { why: "a target whose pointers are not 64 bits" });
     }
-    let Some(&sig_rec) = usize::try_from(view.head.sig).ok().and_then(|i| view.sigs.get(i)) else {
+    let Some(&sig_rec) = view.sigs.get(idx(view.head.sig)) else {
         return Err(EmitError::Signature { why: "no signature row" });
     };
     let sig = view.sig(SigId(view.head.sig));
@@ -512,12 +558,13 @@ pub(crate) fn run<A: Allocator>(
     if staging_at >= FRAME_LIMIT {
         return Err(frame_error);
     }
-    let staging_at = u32::try_from(staging_at).map_err(|_| frame_error)?;
+    let staging_at = staging_at.truncate_to::<u32>();
     let most_align = slots.most_align;
     let sole_switch_default = frame::sole_switch_defaults(view, scratch);
 
     let mut guarded_pass = LinearGuard::new(Pass {
         view,
+        deferred: core::cell::Cell::new(None),
         scratch,
         via,
         isa,
@@ -563,7 +610,7 @@ pub(crate) fn run<A: Allocator>(
         // for the `noreturn` LIR terminator, and no unreachable post-`noreturn` dead blocks
         // (`dead_block()` in `blaze-build` may place a dummy `uninit` coercion value there).
         pass.reach_point()?;
-        pass.block_at[0] = pass.here();
+        *pass.block_at.first_mut().ok_or(EmitError::Signature { why: "a naked function without an entry block" })? = pass.here();
         pass.block = Block(0);
         let range = view.block(Block(0));
         for inst in view.params(Block(0)).end..range.end {
@@ -600,7 +647,7 @@ pub(crate) fn run<A: Allocator>(
     // Linux AAPCS64 C-variadic definition: save incoming `x0..x7` (64 B) and `q0..q7` (128 B)
     // before the parameter loop so `blaze.va_start_aapcs64` can point `gr_top`/`vr_top` at them.
     if let Some(save_at) = va_save_at {
-        let off = save_at as u32;
+        let off = save_at.truncate_to::<u32>();
         let (hi, lo) = (off >> 12, off & 0xfff);
         match hi {
             0 => pass.put(enc::add_imm(X10, SP, lo, false)),
@@ -627,8 +674,8 @@ pub(crate) fn run<A: Allocator>(
     let mut regs = Regs::new(isa.os);
     let mut nsaa = stack::Nsaa::new(isa.os);
     for (inst, param) in view.params(Block(0)).zip(sig.params) {
-        let ty = view.ty(Value(inst as u32));
-        let reg = match param.kind == ParamKind::Sret as u8 {
+        let ty = view.ty(inst_value(inst)?);
+        let reg = match ParamKind::from_byte(param.kind) == Some(ParamKind::Sret) {
             true => X8,
             false => match regs.next(ty) {
                 Some(Loc::X(r)) => r,
@@ -663,11 +710,11 @@ pub(crate) fn run<A: Allocator>(
         let stack_off = 16 + variadic::slots_base(nsaa.end());
         pass.va_start = Some(match va_save_at {
             Some(save_at) => {
-                let ngrn = regs.x.min(8) as i32;
-                let nsrn = regs.v.min(8) as i32;
+                let ngrn = regs.x.min(8).cast_signed();
+                let nsrn = regs.v.min(8).cast_signed();
                 VaStart::Aapcs64 {
                     stack_off,
-                    save_at: save_at as u32,
+                    save_at: save_at.truncate_to::<u32>(),
                     gr_offs: -((8 - ngrn) * 8),
                     vr_offs: -((8 - nsrn) * 16),
                 }
@@ -681,13 +728,16 @@ pub(crate) fn run<A: Allocator>(
         // A safe point before each block and each instruction: an island goes here when a
         // short field's reach would lapse before the next one (pass/reach.rs).
         pass.reach_point()?;
-        pass.block_at[block] = pass.here();
-        pass.block = Block(block as u32);
-        pass.block_entry(Block(block as u32));
-        let next = (block + 1 < view.blocks()).then_some(block as u32 + 1);
-        let range = view.block(Block(block as u32));
-        for inst in view.params(Block(block as u32)).end..range.end {
-            if view.ops[inst] != original.ops[inst] {
+        let bounds = EmitError::TooLarge { what: "a block outside the function" };
+        *pass.block_at.get_mut(block).ok_or(bounds)? = pass.here();
+        let Ok(id) = u32::try_from(block) else { return Err(bounds) };
+        let block_id = Block(id);
+        pass.block = block_id;
+        pass.block_entry(block_id);
+        let next = if block + 1 < view.blocks() { Some(id.checked_add(1).ok_or(bounds)?) } else { None };
+        let range = view.block(block_id);
+        for inst in view.params(block_id).end..range.end {
+            if view.ops.get(inst).ok_or(bounds)? != original.ops.get(inst).ok_or(bounds)? {
                 continue;
             }
             pass.reach_point()?;
@@ -718,20 +768,20 @@ fn check_return_widths(rets: &[ParamRec]) -> Result<(), &'static str> {
 
 /// Why a signature is outside the subset, if it is.
 fn check_sig(view: View<'_>, isa: Isa, rec: SigRec, params: &[ParamRec], rets: &[ParamRec]) -> Result<(), &'static str> {
-    if rec.conv != Conv::C as u8 {
+    if Conv::from_byte(rec.conv) != Some(Conv::C) {
         return Err("a calling convention other than the target's C one");
     }
     // A variadic signature's `params` are its declared ones, checked below as any; a call's
     // values past them are placed by pass/variadic.rs; a variadic definition is refused in
     // `emit` (`variadic::VARIADIC_DEFINITION`).
-    let srets = params.iter().filter(|it| it.kind == ParamKind::Sret as u8).count();
+    let srets = params.iter().filter(|it| ParamKind::from_byte(it.kind) == Some(ParamKind::Sret)).count();
     if srets > 1 {
         return Err("more than one `sret` parameter");
     }
     // Past the registers, the stacked area (pass/stack.rs), bounded by one `sub sp` pair.
     let mut regs = Regs::new(isa.os);
     let mut nsaa = stack::Nsaa::new(isa.os);
-    for param in params.iter().filter(|it| it.kind != ParamKind::Sret as u8) {
+    for param in params.iter().filter(|it| ParamKind::from_byte(it.kind) != Some(ParamKind::Sret)) {
         if regs.next(Ty(param.ty)).is_none() && nsaa.place(Ty(param.ty)).is_none() {
             return Err("a stacked parameter that is not a scalar");
         }
@@ -763,7 +813,7 @@ fn check_sig(view: View<'_>, isa: Isa, rec: SigRec, params: &[ParamRec], rets: &
             None => return Err("an unknown parameter kind"),
         }
     }
-    if rets.iter().any(|it| it.kind != ParamKind::Value as u8) {
+    if rets.iter().any(|it| ParamKind::from_byte(it.kind) != Some(ParamKind::Value)) {
         return Err("a return passed other than by value");
     }
     for param in params.iter().chain(rets) {
@@ -856,8 +906,27 @@ fn byval_of(view: View<'_>, param: &ParamRec) -> Result<(u32, u8), &'static str>
     Ok((facts.size, facts.align))
 }
 
+fn inst_value(inst: usize) -> Result<Value, EmitError> {
+    let Ok(id) = u32::try_from(inst) else {
+        return Err(EmitError::TooLarge { what: "an instruction index outside the u32 range" });
+    };
+    Ok(Value(id))
+}
+
+const fn size_bits(size: Size) -> u32 {
+    match size {
+        Size::B => 0,
+        Size::H => 1,
+        Size::W => 2,
+        Size::X => 3,
+    }
+}
+
 fn unsupported(inst: usize, op: Op, why: &'static str) -> EmitError {
-    EmitError::Unsupported { inst: inst as u32, op, why }
+    match inst_value(inst) {
+        Ok(Value(inst)) => EmitError::Unsupported { inst, op, why },
+        Err(error) => error,
+    }
 }
 
 /// The access size of an integer of `width` bits, if it is whole bytes.
@@ -891,27 +960,48 @@ pub(crate) const fn is_signed(cond: IntCond) -> bool {
 }
 
 impl<A: Allocator> Pass<'_, '_, A> {
+    // Leaf encoders cannot return errors. Retain the first failure and reject
+    // the entire buffer before either form of the pass can publish its output.
+    fn fail(&self, error: EmitError) {
+        if self.deferred.get().is_none() {
+            self.deferred.set(Some(error));
+        }
+    }
+
+    fn offset(&self, n: usize, what: &'static str) -> u32 {
+        match u32::try_from(n) {
+            Ok(offset) => offset,
+            Err(_) => {
+                self.fail(EmitError::TooLarge { what });
+                0
+            }
+        }
+    }
+
     fn here(&self) -> u32 {
-        self.code.len() as u32
+        self.offset(self.code.len(), "a code offset outside the u32 range")
     }
 
     fn put(&mut self, word: u32) {
         self.code.extend_from_slice(&word.to_le_bytes());
     }
 
-    fn word_at(&self, at: u32) -> u32 {
-        let at = at as usize;
-        u32::from_le_bytes([self.code[at], self.code[at + 1], self.code[at + 2], self.code[at + 3]])
+    fn word_at(&self, at: u32) -> Result<u32, EmitError> {
+        let bytes = self.code.get(idx(at)..).and_then(|tail| tail.first_chunk::<4>())
+            .ok_or(EmitError::TooLarge { what: "an instruction read outside the code buffer" })?;
+        Ok(u32::from_le_bytes(*bytes))
     }
 
-    fn set(&mut self, at: u32, word: u32) {
-        let at = at as usize;
-        self.code[at..at + 4].copy_from_slice(&word.to_le_bytes());
+    fn set(&mut self, at: u32, word: u32) -> Result<(), EmitError> {
+        let bytes = self.code.get_mut(idx(at)..).and_then(|tail| tail.first_chunk_mut::<4>())
+            .ok_or(EmitError::TooLarge { what: "an instruction patch outside the code buffer" })?;
+        *bytes = word.to_le_bytes();
+        Ok(())
     }
 
     /// `word`, its `field` patched to reach `to` once that is placed.
     fn put_to(&mut self, word: u32, field: Field, to: Label) {
-        let index = self.patches.len() as u32;
+        let index = self.offset(self.patches.len(), "an index outside the u32 range in patches");
         with alloc = self.scratch { self.patches.push(Patch { at: self.here(), field, to }); }
         // A short field whose target is not placed yet waits for its block or an island.
         self.note_pending(index, field, to);
@@ -921,9 +1011,9 @@ impl<A: Allocator> Pass<'_, '_, A> {
     /// Points the forward branch at `at` (an `Imm19` field) here.
     fn land(&mut self, at: u32) -> Result<(), EmitError> {
         let word = Field::Imm19
-            .patch(self.word_at(at), i64::from(self.here()) - i64::from(at))
+            .patch(self.word_at(at)?, i64::from(self.here()) - i64::from(at))
             .ok_or(EmitError::TooLarge { what: "a branch inside one instruction's code (1 MiB)" })?;
-        self.set(at, word);
+        self.set(at, word)?;
         Ok(())
     }
 
@@ -960,12 +1050,12 @@ impl<A: Allocator> Pass<'_, '_, A> {
     }
 
     fn result_width(&self, inst: usize, op: Op) -> Result<u32, EmitError> {
-        self.width_of(inst, op, Value(inst as u32))
+        self.width_of(inst, op, inst_value(inst)?)
     }
 
     /// `rd = value`, in the fewest `movz`/`movn` and `movk`.
     fn mov_imm(&mut self, rd: Reg, value: u64) {
-        let chunk = |hw: u32| ((value >> (16 * hw)) & 0xffff) as u32;
+        let chunk = |hw: u32| ((value >> (16 * hw)) & 0xffff).truncate_to::<u32>();
         let ones = (0..4).filter(|&hw| chunk(hw) == 0xffff).count();
         let zeros = (0..4).filter(|&hw| chunk(hw) == 0).count();
         let (skip, inverted) = match ones > zeros {
@@ -1025,7 +1115,10 @@ impl<A: Allocator> Pass<'_, '_, A> {
     /// Stores `rt` (`xzr` for 31) to the 8 bytes at `sp + off` (a multiple of 8); past the
     /// scaled immediate's reach through [`FAR`], which never holds the value stored.
     fn st_sp(&mut self, rt: Reg, off: u32) {
-        debug_assert_ne!(rt, FAR, "a value stored from the far-address register (pass.rs `FAR`)");
+        if rt == FAR {
+            self.fail(EmitError::Record { why: "a stack store uses the reserved address register" });
+            return;
+        }
         match off / 8 < 4096 {
             true => self.put(enc::str(Size::X, rt, SP, off / 8)),
             false => {
@@ -1046,7 +1139,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
         let first = self.view.block(self.block).start == inst;
         let sole = self.sole_switch_default.get(self.block.index()).copied().unwrap_or(NONE);
         match first && sole != NONE {
-            true => blaze_code::record::Held::Reg(X9 as u8),
+            true => blaze_code::record::Held::Reg(X9.truncate_to::<u8>()),
             false => blaze_code::record::Held::Unknown,
         }
     }
@@ -1054,9 +1147,13 @@ impl<A: Allocator> Pass<'_, '_, A> {
     /// Byte offset from `sp` of value `value`'s cell.
     #[inline]
     pub(super) fn cell_of(&self, value: usize) -> u32 {
-        let off = self.cell_at.get(value).copied().unwrap_or(NONE);
-        debug_assert_ne!(off, NONE, "cell accessed for Ty::NONE instruction {value}");
-        off
+        match self.cell_at.get(value).copied() {
+            Some(NONE) | None => {
+                self.fail(EmitError::Record { why: "a value has no stack cell" });
+                0
+            }
+            Some(off) => off,
+        }
     }
 
     /// Loads `value`'s cell.
@@ -1092,20 +1189,20 @@ impl<A: Allocator> Pass<'_, '_, A> {
 
     /// A load (`load`) or store of `size` between `rt` and `rn + off`.
     fn mem(&mut self, load: bool, size: Size, rt: Reg, rn: Reg, off: i32) {
-        let bytes = 1i32 << size as u32;
+        let bytes = 1i32 << size_bits(size);
         if (-256..256).contains(&off) {
             self.put(match load {
                 true => enc::ldur(size, rt, rn, off),
                 false => enc::stur(size, rt, rn, off),
             });
         } else if off >= 0 && off % bytes == 0 && off / bytes < 4096 {
-            let imm = (off / bytes) as u32;
+            let imm = (off / bytes).cast_unsigned();
             self.put(match load {
                 true => enc::ldr(size, rt, rn, imm),
                 false => enc::str(size, rt, rn, imm),
             });
         } else {
-            self.mov_imm(FAR, i64::from(off) as u64);
+            self.mov_imm(FAR, i64::from(off).cast_unsigned());
             self.put(enc::add(FAR, rn, FAR));
             self.put(match load {
                 true => enc::ldr(size, rt, FAR, 0),
@@ -1115,16 +1212,17 @@ impl<A: Allocator> Pass<'_, '_, A> {
     }
 
     /// Data row `row`'s index among the rows placed after the code, placed once.
-    fn place_data(&mut self, row: u32) -> u32 {
-        match self.data_index[row as usize] {
-            NONE => {
-                with alloc = self.scratch { self.placed.push(row); }
-                let index = self.placed.len() as u32 - 1;
-                self.data_index[row as usize] = index;
-                index
-            }
-            index => index,
+    fn place_data(&mut self, row: u32) -> Result<u32, EmitError> {
+        let entry = self.data_index.get_mut(idx(row))
+            .ok_or(EmitError::Data { row, why: "a row outside the data table" })?;
+        if *entry == NONE {
+            let Ok(index) = u32::try_from(self.placed.len()) else {
+                return Err(EmitError::TooLarge { what: "a data index outside the u32 range" });
+            };
+            with alloc = self.scratch { self.placed.push(row); }
+            *entry = index;
         }
+        Ok(*entry)
     }
 
     /// First use reserves the next index in the caller's output vector. Indices
@@ -1135,11 +1233,15 @@ impl<A: Allocator> Pass<'_, '_, A> {
             let mut node = 0;
             let mut bits = key;
             loop {
-                let entry = &mut self.pool[node];
+                let Some(entry) = self.pool.get_mut(node) else {
+                    self.fail(EmitError::Record { why: "a child outside the literal pool" });
+                    return next;
+                };
                 if entry.key == key {
                     return entry.index;
                 }
-                let child = &mut entry.children[(bits & 1) as usize];
+                let [left, right] = &mut entry.children;
+                let child = if bits & 1 == 0 { left } else { right };
                 if *child == 0 {
                     *child = fresh;
                     break;
@@ -1157,12 +1259,12 @@ impl<A: Allocator> Pass<'_, '_, A> {
     /// The literal word of function reference `r`, made once per place, and how it is called.
     fn literal(&mut self, inst: usize, op: Op, r: RefId) -> Result<(u32, Via), EmitError> {
         let rec = self.view.reference(r);
-        if rec.kind != RefKind::Func as u32 {
+        if RefKind::from_word(rec.kind) != Some(RefKind::Func) {
             return Err(unsupported(inst, op, "a reference to a static or thread-local (only functions are reached by literal words)"));
         }
         let place = rec.place;
-        let via = *self.via.get(place as usize).ok_or(EmitError::NoVia { place })?;
-        let next = self.fixups.len() as u32;
+        let via = *self.via.get(idx(place)).ok_or(EmitError::NoVia { place })?;
+        let next = self.offset(self.fixups.len(), "an index outside the u32 range in fixups");
         let index = self.pool_index(u64::from(place), next);
         if index == next {
             self.fixups.push(Fixup { at: 0, place });
@@ -1176,7 +1278,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
             // The record form: the word is `to`'s import word, loaded by a site.
             return self.import_load(rt, to);
         }
-        let next = self.words.len() as u32;
+        let next = self.offset(self.words.len(), "an index outside the u32 range in words");
         let index = self.pool_index(word_key(to), next);
         if index == next {
             with alloc = self.scratch { self.words.push(to); }
@@ -1208,7 +1310,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
     fn words_of(&self, value: Value) -> u32 {
         let ty = self.view.ty(value);
         match ty.compound_row() {
-            Some(_) if self.wide_pair_at[value.index()] != NONE => 3,
+            Some(_) if self.wide_pair(value.index()).is_some() => 3,
             Some(_) => frame::float_compound_bytes(self.view, ty).map_or(2, |b| b / 8),
             None if Self::is_wide(ty) => 2,
             None => FloatWidth::of(ty).map_or(1, FloatWidth::words),
@@ -1219,10 +1321,22 @@ impl<A: Allocator> Pass<'_, '_, A> {
     /// words of a multi-float HFA compound) in its cell; word 2 of a wide pair at
     /// `wide_pair_at[value]`.
     fn value_word_at(&self, value: usize, w: u32) -> u32 {
-        match w {
-            0 | 1 => self.cell_of(value) + 8 * w,
-            _ if self.wide_pair_at[value] != NONE => self.wide_pair_at[value],
-            _ => self.cell_of(value) + 8 * w,
+        if w > 1 {
+            if let Some(off) = self.wide_pair(value) {
+                return off;
+            }
+        }
+        self.cell_of(value) + 8 * w
+    }
+
+    fn wide_pair(&self, value: usize) -> Option<u32> {
+        match self.wide_pair_at.get(value).copied() {
+            None => {
+                self.fail(EmitError::Record { why: "a value outside the wide pair table" });
+                None
+            }
+            Some(NONE) => None,
+            Some(off) => Some(off),
         }
     }
 
@@ -1235,24 +1349,27 @@ impl<A: Allocator> Pass<'_, '_, A> {
         // once per function, then touch only words named by this edge.
         if !to.args.is_empty() && self.edge_writes.is_empty() {
             let bytes_per_chunk = 8 * 64;
-            let chunks = (self.cells_end / bytes_per_chunk + u64::from(self.cells_end % bytes_per_chunk != 0)) as usize;
+            let Ok(chunks) = usize::try_from(self.cells_end.div_ceil(bytes_per_chunk)) else {
+                return Err(EmitError::TooLarge { what: "an edge bitmap outside the host address space" });
+            };
             with alloc = self.scratch { self.edge_writes.resize(chunks, 0); }
         }
+        let bounds = EmitError::TooLarge { what: "an edge copy outside the stack cells" };
         let mut clobbered = false;
         for (k, arg) in to.args.iter().enumerate() {
             for w in 0..self.words_of(arg) {
                 let src = self.value_word_at(arg.index(), w) / 8;
                 let dst = self.value_word_at(start + k, w) / 8;
                 if src != dst {
-                    clobbered |= self.edge_writes[(src / 64) as usize] & (1u64 << (src % 64)) != 0;
-                    self.edge_writes[(dst / 64) as usize] |= 1u64 << (dst % 64);
+                    clobbered |= *self.edge_writes.get(idx(src / 64)).ok_or(bounds)? & (1u64 << (src % 64)) != 0;
+                    *self.edge_writes.get_mut(idx(dst / 64)).ok_or(bounds)? |= 1u64 << (dst % 64);
                 }
             }
         }
         for (k, arg) in to.args.iter().enumerate() {
             for w in 0..self.words_of(arg) {
                 let dst = self.value_word_at(start + k, w) / 8;
-                self.edge_writes[(dst / 64) as usize] = 0;
+                *self.edge_writes.get_mut(idx(dst / 64)).ok_or(bounds)? = 0;
             }
         }
         // A pair moves both of its words, a wide pair all three; a parameter has its
@@ -1304,7 +1421,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
 
     /// Instruction `inst`, not a parameter. `next` is the block placed after this one.
     fn lower(&mut self, inst: usize, next: Option<u32>) -> Result<(), EmitError> {
-        let value = Value(u32::try_from(inst).map_err(|_| EmitError::TooLarge { what: "an instruction index" })?);
+        let value = inst_value(inst)?;
         let view = self.view;
         let op = view.op(inst);
         let flags = view.flags(inst);
@@ -1418,17 +1535,20 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 let word = o.imm();
                 let value = match width {
                     ..=32 => u64::from(word) & mask(width),
-                    _ => i64::from(word as i32) as u64,
+                    _ => i64::from(word.cast_signed()).cast_unsigned(),
                 };
                 self.constant(inst, value);
             }
             Op::IconstWide => {
                 let width = self.result_width(inst, op)?;
                 let words = o.constant();
-                if width != 64 || words.len() != 2 {
+                let &[lo, hi] = words else {
+                    return Err(unsupported(inst, op, "a wide constant without two words"));
+                };
+                if width != 64 {
                     return Err(unsupported(inst, op, "a wide constant of other than 64 bits"));
                 }
-                self.constant(inst, u64::from(words[0]) | (u64::from(words[1]) << 32));
+                self.constant(inst, u64::from(lo) | (u64::from(hi) << 32));
             }
             Op::Null => {
                 self.result_width(inst, op)?;
@@ -1440,7 +1560,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 if op == Op::And && width == 64 {
                     if let Some((src, nrs)) = [(a, b), (b, a)].into_iter().find_map(|(src, imm)| {
                         enc::logical_imm(integer_constant(view, imm)?, 64)
-                            .map(|nrs| (src, nrs as u32))
+                            .map(|nrs| (src, nrs.truncate_to::<u32>()))
                     }) {
                         self.ld(X9, src);
                         self.put(enc::and_imm_nrs(X9, X9, nrs));
@@ -1504,7 +1624,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
                         64 => i64::MIN,
                         width => -(1i64 << (width - 1)),
                     };
-                    self.mov_imm(X11, min as u64);
+                    self.mov_imm(X11, min.cast_unsigned());
                     self.put(enc::cmp(X9, X11));
                     let not_min = self.here();
                     self.put(enc::b_cond(Cond::Ne, 0));
@@ -1527,7 +1647,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 // The amount is taken modulo the width, a power of two; at 1 bit it is 0.
                 if width > 1 {
                     if let Some(shift) = integer_constant(view, b) {
-                        let shift = (shift as u32) & (width - 1);
+                        let shift = shift.truncate_to::<u32>() & (width - 1);
                         if shift != 0 {
                             if op == Op::Shl {
                                 self.put(enc::lsl_imm(X9, X9, shift));
@@ -1603,7 +1723,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
             }
             Op::Project => {
                 let (pair, k) = (o.value(), o.imm());
-                if self.wide_pair_at[pair.index()] != NONE {
+                if self.wide_pair(pair.index()).is_some() {
                     return self.wide_project(inst, pair, k);
                 }
                 if let Some((member_off, w)) = frame::float_compound_member(view, view.ty(pair), k) {
@@ -1676,7 +1796,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
             Op::SlotAddr => {
                 self.result_width(inst, op)?;
                 let slot: SlotId = o.slot();
-                self.sp_addr(X9, self.slot_at[slot.index()]);
+                self.sp_addr(X9, *self.slot_at.get(slot.index()).ok_or(unsupported(inst, op, "an unknown stack slot"))?);
                 self.st(X9, inst);
             }
             // A slot's bytes are its own from the prologue to the epilogue.
@@ -1712,27 +1832,27 @@ impl<A: Allocator> Pass<'_, '_, A> {
             Op::DataAddr => {
                 self.result_width(inst, op)?;
                 let rec = view.reference(o.reference());
-                if rec.kind == RefKind::Static as u32 {
+                if RefKind::from_word(rec.kind) == Some(RefKind::Static) {
                     // A static's address is a literal word placement fills (`Reloc`).
                     self.ld_word(X9, RelocTo::Static(rec.place));
                     self.st(X9, inst);
                     return Ok(());
                 }
-                if rec.kind == RefKind::Vtable as u32 {
+                if RefKind::from_word(rec.kind) == Some(RefKind::Vtable) {
                     // A vtable's address is a literal word placement fills, as a static's.
                     self.ld_word(X9, RelocTo::Vtable(rec.place));
                     self.st(X9, inst);
                     return Ok(());
                 }
-                if rec.kind != RefKind::Data as u32 {
+                if RefKind::from_word(rec.kind) != Some(RefKind::Data) {
                     return Err(unsupported(inst, op, "`data_addr` of other than a static, a vtable or the function's own data"));
                 }
                 let row = rec.place;
-                let data = view.datas[row as usize];
+                let data = view.datas.get(idx(row)).ok_or(unsupported(inst, op, "an unknown data row"))?;
                 if data.align > MOST_DATA_ALIGN {
                     return Err(unsupported(inst, op, DATA_ALIGN_PAST));
                 }
-                let index = self.place_data(row);
+                let index = self.place_data(row)?;
                 if self.in_record() && !view.data_relocs_of(DataId(row)).is_empty() {
                     // The record form: a row holding an address lives in the relro part.
                     self.relro_addr(X9, index);
@@ -1751,7 +1871,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
                     // The record form: the function's import word holds its address.
                     let place = self.func_place(inst, op, reference)?;
                     self.import_load(X9, RelocTo::Func(place));
-                } else if self.via.get(place as usize) == Some(&Via::Slot) {
+                } else if self.via.get(idx(place)) == Some(&Via::Slot) {
                     // A slot function's address is its slot stub's, stable across patches.
                     self.ld_word(X9, RelocTo::SlotStub(place));
                 } else {
@@ -1787,11 +1907,11 @@ impl<A: Allocator> Pass<'_, '_, A> {
                         // A safe point between cases (pass/reach.rs): an island's fall-through
                         // `b` leaves `x9` and `x11`, the scrutinee halves, as they are.
                         self.reach_point()?;
-                        if words.len() != 4 {
+                        let &[a, b, c, d] = words else {
                             return Err(unsupported(inst, op, "a 128-bit switch case of other than four words"));
-                        }
-                        let lo = u64::from(words[0]) | (u64::from(words[1]) << 32);
-                        let hi = u64::from(words[2]) | (u64::from(words[3]) << 32);
+                        };
+                        let lo = u64::from(a) | (u64::from(b) << 32);
+                        let hi = u64::from(c) | (u64::from(d) << 32);
                         let lo_diff = match lo {
                             0 => X9,
                             _ => {
@@ -1831,7 +1951,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
                         self.reach_point()?;
                         let value = words.iter().rev().fold(0u64, |it, &word| (it << 32) | u64::from(word));
                         match value < 4096 {
-                            true => self.put(enc::cmp_imm(X9, value as u32)),
+                            true => self.put(enc::cmp_imm(X9, value.truncate_to::<u32>())),
                             false => {
                                 self.mov_imm(X10, value);
                                 self.put(enc::cmp(X9, X10));
@@ -1874,7 +1994,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
                     let width = self.width_of(inst, op, value)?;
                     self.ld(reg, value);
                     // Apple's convention: a sub-32-bit return is extended as the signature says.
-                    if ret.ext == Ext::Sext as u8 {
+                    if Ext::from_byte(ret.ext) == Some(Ext::Sext) {
                         self.widen_signed(reg, width);
                     }
                 }
@@ -1895,7 +2015,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 if self.record.is_some() {
                     let held = self.held_at_unreachable(inst);
                     if let Some(form) = self.record.as_deref_mut() {
-                        form.unreachables.push((at, held));
+                        form.unreachable(at, held);
                     }
                 }
             }
@@ -2023,7 +2143,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
         let mut copies = with alloc = scratch { scratch_vec(cap::Vec::<u32>::new()) };
         let mut area = 0u32;
         for (arg, param) in args.iter().zip(sig.params) {
-            if param.kind != ParamKind::Byval as u8 {
+            if ParamKind::from_byte(param.kind) != Some(ParamKind::Byval) {
                 continue;
             }
             let (size, align) = byval_of(view, param).map_err(|why| unsupported(inst, op, why))?;
@@ -2057,7 +2177,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
             let Some(at) = regs.next(Ty(param.ty)) else {
                 // Past the registers: stored once the area is open (pass/stack.rs).
                 let slot = nsaa.place(Ty(param.ty)).ok_or(unsupported(inst, op, "a stacked argument that is not a scalar"))?;
-                let sext = match param.ext == Ext::Sext as u8 && byval.is_none() {
+                let sext = match Ext::from_byte(param.ext) == Some(Ext::Sext) && byval.is_none() {
                     true => self.width_of(inst, op, arg)?,
                     false => 0,
                 };
@@ -2071,7 +2191,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 }
                 (None, Loc::X(gpr)) => {
                     self.ld(gpr, arg);
-                    if param.ext == Ext::Sext as u8 {
+                    if Ext::from_byte(param.ext) == Some(Ext::Sext) {
                         let width = self.width_of(inst, op, arg)?;
                         self.widen_signed(gpr, width);
                     }
@@ -2086,8 +2206,8 @@ impl<A: Allocator> Pass<'_, '_, A> {
         // has nothing between its words (pass/sites.rs, `import_callee`). While the area is
         // open every cell is `area` bytes higher above `sp`.
         let extra = match variadic {
-            true => &args.0[sig.params.len()..],
-            false => &[][..],
+            true => args.0.get(sig.params.len()..).ok_or(unsupported(inst, op, "missing named call arguments"))?,
+            false => &[],
         };
         let area = self.place_varargs(inst, op, regs, blaze_lir::op::Values(extra), &stacked, nsaa.end())?;
         self.load_callee(op, callee, area);
@@ -2204,8 +2324,9 @@ impl<A: Allocator> Pass<'_, '_, A> {
             let from_u32 = 16u32
                 .checked_add(sarg.slot.at)
                 .ok_or(EmitError::TooLarge { what: "a stacked tail-call argument's offset" })?;
-            let from = i32::try_from(from_u32)
-                .map_err(|_| EmitError::TooLarge { what: "a stacked tail-call argument's offset" })?;
+            let Ok(from) = i32::try_from(from_u32) else {
+                return Err(EmitError::TooLarge { what: "a stacked tail-call argument's offset exceeds i32" });
+            };
             let cell = self.cell_of(sarg.value.index());
             if sarg.slot.bytes == 16 {
                 let from_hi = from
@@ -2262,7 +2383,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
     /// Bound the whole region before forming any of its 32-bit offsets.
     fn code_end(&self, extra: usize) -> Result<usize, EmitError> {
         self.code.len().checked_add(extra)
-            .filter(|&end| end <= u32::MAX as usize / 2)
+            .filter(|&end| end <= idx(u32::MAX) / 2)
             .ok_or(EmitError::TooLarge { what: "the code (2 GiB)" })
     }
 
@@ -2279,6 +2400,9 @@ impl<A: Allocator> Pass<'_, '_, A> {
         // The last island, after the last instruction and the tail: the short fields to the
         // literal words and the data after the code, when those may lie past their reach.
         self.reach_end()?;
+        if let Some(error) = self.deferred.get() {
+            return Err(error);
+        }
         if self.in_record() {
             // The record form places no literal word (pass/sites.rs).
             return self.finish_record();
@@ -2289,8 +2413,8 @@ impl<A: Allocator> Pass<'_, '_, A> {
             .ok_or(EmitError::TooLarge { what: "the literal pool" })?;
         let pool_end = self.code_end(pool_bytes)?;
         let literals_at = self.here();
-        for at in 0..self.fixups.len() {
-            self.fixups[at].at = self.here();
+        for (offset, fixup) in (literals_at..).step_by(8).zip(self.fixups.iter_mut()) {
+            fixup.at = offset;
             self.code.extend_from_slice(&[0; 8]);
         }
         // The literal words' copies the islands placed, after the pool's (whose index is a
@@ -2299,8 +2423,8 @@ impl<A: Allocator> Pass<'_, '_, A> {
             self.fixups.push(fixup);
         }
         let words_at = self.here();
-        for (i, &to) in self.words.iter().enumerate() {
-            self.relocs.push(Reloc { at: words_at + 8 * i as u32, to, addend: 0 });
+        for (at, &to) in (words_at..).step_by(8).zip(self.words.iter()) {
+            self.relocs.push(Reloc { at, to, addend: 0 });
         }
         self.code.resize(pool_end, 0);
         // Data rows, then the rows their relocations reach (the list grows as it is walked).
@@ -2309,14 +2433,13 @@ impl<A: Allocator> Pass<'_, '_, A> {
         // (word, index of the data row it reaches, addend), resolved once every row is placed.
         let mut inner = with alloc = scratch { scratch_vec(cap::Vec::<(u32, u32, i64)>::new()) };
         let mut at = 0;
-        while at < self.placed.len() {
-            let row = self.placed[at];
-            let rec = self.view.datas[row as usize];
+        while let Some(&row) = self.placed.get(at) {
+            let rec = self.view.datas.get(idx(row)).ok_or(EmitError::Data { row, why: "an unknown placed row" })?;
             if rec.align > MOST_DATA_ALIGN {
                 return Err(EmitError::Data { row, why: DATA_ALIGN_PAST });
             }
             self.pad_to(8usize.max(1 << rec.align));
-            self.code_end(rec.bytes_len as usize)?;
+            self.code_end(idx(rec.bytes_len))?;
             let start = self.here();
             with alloc = scratch { data_at.push(start); }
             self.code.extend_from_slice(self.view.data_bytes_of(DataId(row)));
@@ -2329,7 +2452,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 };
                 let at = start + p.offset;
                 // Placement writes the field: the code's bytes there are zero whatever the row held.
-                self.code[at as usize..at as usize + 4].fill(0);
+                self.set(at, 0)?;
                 self.positions.push(PositionFix { at, item: p.item_key(), site: p.site, field });
             }
             for r in self.view.data_relocs_of(DataId(row)) {
@@ -2342,11 +2465,11 @@ impl<A: Allocator> Pass<'_, '_, A> {
                     Some(RefKind::Static) => RelocTo::Static(target.place),
                     Some(RefKind::Vtable) => RelocTo::Vtable(target.place),
                     Some(RefKind::Data) => {
-                        let index = self.place_data(target.place);
+                        let index = self.place_data(target.place)?;
                         with alloc = scratch { inner.push((word, index, r.addend)); }
                         continue;
                     }
-                    Some(RefKind::Func) => match self.via.get(target.place as usize) {
+                    Some(RefKind::Func) => match self.via.get(idx(target.place)) {
                         Some(Via::Address) => RelocTo::Func(target.place),
                         // A function pointer to program code is its slot stub's address.
                         Some(Via::Slot) => RelocTo::SlotStub(target.place),
@@ -2361,7 +2484,9 @@ impl<A: Allocator> Pass<'_, '_, A> {
             at += 1;
         }
         for &(word, index, addend) in inner.iter() {
-            self.relocs.push(Reloc { at: word, to: RelocTo::Code(data_at[index as usize]), addend });
+            let &offset = data_at.get(idx(index))
+                .ok_or(EmitError::TooLarge { what: "an unknown data relocation target" })?;
+            self.relocs.push(Reloc { at: word, to: RelocTo::Code(offset), addend });
         }
         self.settle(literals_at, words_at, &data_at)
     }
@@ -2379,25 +2504,24 @@ impl<A: Allocator> Pass<'_, '_, A> {
         };
         for patch in patches.iter() {
             let to = match patch.to {
-                Label::Block(block) => self.block_at[block as usize],
+                Label::Block(block) => *self.block_at.get(idx(block)).filter(|&&at| at != NONE).ok_or(too_far)?,
                 Label::Literal(index) => literals_at + 8 * index,
-                Label::Data(index) => data_at[index as usize],
+                Label::Data(index) => *data_at.get(idx(index)).ok_or(too_far)?,
                 Label::Word(index) => words_at + 8 * index,
                 Label::At(at) => at,
             };
             if patch.field == Field::Far32 {
                 // The far own-data form: its two offset words after the `adr` (pass/reach.rs).
                 let (lo, hi) = enc::far32_words(i64::from(to) - i64::from(patch.at)).ok_or(too_far)?;
-                self.set(patch.at + 4, lo);
-                self.set(patch.at + 8, hi);
+                self.set(patch.at + 4, lo)?;
+                self.set(patch.at + 8, hi)?;
                 continue;
             }
             let word = patch
                 .field
-                .patch(self.word_at(patch.at), i64::from(to) - i64::from(patch.at))
+                .patch(self.word_at(patch.at)?, i64::from(to) - i64::from(patch.at))
                 .ok_or(too_far)?;
-            let at = patch.at as usize;
-            self.code[at..at + 4].copy_from_slice(&word.to_le_bytes());
+            self.set(patch.at, word)?;
         }
         Ok(())
     }
@@ -2599,7 +2723,7 @@ mod tests {
             let mut regs = Regs::new(os);
             let mut nsaa = stack::Nsaa::new(os);
             for x in 0..7 {
-                assert_eq!(regs.next(params[x]), Some(Loc::X(x as u32)));
+                assert_eq!(regs.next(params[x]), Some(Loc::X(u32::try_from(x).unwrap())));
             }
             assert_eq!(regs.next(params[7]), Some(Loc::X(7)));
 
@@ -2617,7 +2741,7 @@ mod tests {
             for (ty, at) in params[8..].iter().zip([0, 8, 16]) {
                 assert_eq!(regs.next(*ty), None);
                 assert_eq!(nsaa.place(*ty), Some(stack::Stacked { at, bytes: 8 }));
-                assert!(incoming.any(|w| w == enc::ldur(Size::X, X9, FP, 16 + at as i32)));
+                assert!(incoming.any(|w| w == enc::ldur(Size::X, X9, FP, 16 + at.cast_signed())));
                 assert!(outgoing.any(|w| w == enc::str(Size::X, X9, SP, at / 8)));
             }
             assert_eq!(nsaa.end(), 24);

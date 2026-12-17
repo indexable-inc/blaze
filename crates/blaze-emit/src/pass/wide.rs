@@ -38,7 +38,7 @@ pub(super) fn is_wide_pair(view: View<'_>, ty: Ty) -> bool {
     }
     let members = view.members(ty);
     let narrow = |t: Ty| t.is_scalar() && matches!(t.elem(), Scalar::I1 | Scalar::I8 | Scalar::I16 | Scalar::I32 | Scalar::I64);
-    members.len() == 2 && Ty(members[0]) == Ty::I128 && narrow(Ty(members[1]))
+    matches!(members, &[first, second] if Ty(first) == Ty::I128 && narrow(Ty(second)))
 }
 
 const X3: Reg = 3;
@@ -72,18 +72,17 @@ impl<A: Allocator> Pass<'_, '_, A> {
         let mut o = view.operands(inst);
         match kind {
             WideOp::Iconst => {
-                let v = i64::from(o.imm() as i32);
-                self.mov_imm(X0, v as u64);
-                self.mov_imm(X1, (v >> 63) as u64);
+                let v = i64::from(o.imm().cast_signed());
+                self.mov_imm(X0, v.cast_unsigned());
+                self.mov_imm(X1, (v >> 63).cast_unsigned());
                 self.st2(X0, X1, inst);
             }
             WideOp::IconstWide => {
-                let w = o.constant();
-                if w.len() != 4 {
+                let &[a, b, c, d] = o.constant() else {
                     return Err(unsupported(inst, op, "a 128-bit constant of other than four words"));
-                }
-                self.mov_imm(X0, u64::from(w[0]) | (u64::from(w[1]) << 32));
-                self.mov_imm(X1, u64::from(w[2]) | (u64::from(w[3]) << 32));
+                };
+                self.mov_imm(X0, u64::from(a) | (u64::from(b) << 32));
+                self.mov_imm(X1, u64::from(c) | (u64::from(d) << 32));
                 self.st2(X0, X1, inst);
             }
             WideOp::Alu(alu) => {
@@ -240,9 +239,9 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 let (ptr, off) = (o.value(), o.offset());
                 self.ld(X2, ptr);
                 let imm = if off >= 0 && off % 16 == 0 && off / 16 < 4096 {
-                    off as u32 / 16
+                    off.cast_unsigned() / 16
                 } else {
-                    self.mov_imm(X3, i64::from(off) as u64);
+                    self.mov_imm(X3, i64::from(off).cast_unsigned());
                     self.put(enc::add(X2, X2, X3));
                     0
                 };
@@ -346,7 +345,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 self.put(enc::add(X0, X2, X3));
             }
         }
-        let result = self.view.ty(Value(inst as u32));
+        let result = self.view.ty(super::inst_value(inst)?);
         match Self::is_wide(result) {
             true => self.st2(X0, enc::ZR, inst),
             // At most 128: it fits any integer result of 8 bits or more.
@@ -365,7 +364,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
     /// third word.
     pub(super) fn wide_overflow(&mut self, inst: usize, kind: OverflowOp) -> Result<(), EmitError> {
         let op = self.view.op(inst);
-        let side = self.wide_pair_at[inst];
+        let side = self.wide_pair_at.get(inst).copied().unwrap_or(NONE);
         if side == NONE {
             return Err(unsupported(inst, op, "a 128-bit overflow operation whose result is not `{i128, i1}`"));
         }
@@ -458,14 +457,16 @@ impl<A: Allocator> Pass<'_, '_, A> {
     /// `project` of a wide pair: member 0 the `i128` in its cell, member 1 the narrow integer
     /// in its third word.
     pub(super) fn wide_project(&mut self, inst: usize, pair: Value, k: u32) -> Result<(), EmitError> {
-        let result = self.view.ty(Value(inst as u32));
+        let result = self.view.ty(super::inst_value(inst)?);
         match k {
             0 if Self::is_wide(result) => {
                 self.ld2(X0, X1, pair);
                 self.st2(X0, X1, inst);
             }
             1 if self.width(result).is_some() => {
-                self.ld_sp(X9, self.wide_pair_at[pair.index()]);
+                let side = self.wide_pair_at.get(pair.index()).copied().filter(|&off| off != NONE)
+                    .ok_or(unsupported(inst, Op::Project, "missing wide pair storage"))?;
+                self.ld_sp(X9, side);
                 self.st(X9, inst);
             }
             _ => {

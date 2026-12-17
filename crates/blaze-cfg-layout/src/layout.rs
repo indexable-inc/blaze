@@ -43,11 +43,11 @@ use core::cmp::Reverse;
 
 use blaze_bpg2::{Bpg2BodyKey, Bpg2View};
 use blaze_lir::{Block, BlockKind, Flags, Op, View, cfg::CfgAnalysis};
-use blaze_own::{Alloc, BrandedAlloc, LinearGuard, Vec, soa};
+use blaze_own::{Alloc, BrandedAlloc, LinearGuard, cap::{BrandedVec, Vec}, soa};
 
 use crate::scalar::{
     at_bool, at_u8, at_u32, at_u64, at_u128, at_usize, has_flag, set_at, set_flag, to_idx,
-    u32_or_max as u32_of,
+    u32_or_max,
 };
 
 /// Maximum hot block count for full Newell–Pupyrev Ext-TSP chain merging; mega-functions above
@@ -122,7 +122,7 @@ pub fn for_each_succ(view: &View<'_>, block: usize, mut f: impl FnMut(usize)) {
     let Ok(src) = u32::try_from(block) else { return };
     blaze_lir::cfg::for_each_succ(view, src, |dst| {
         // The CFG walker only visits successors below view.blocks().
-        f(dst as usize);
+        f(to_idx(dst));
     });
 }
 
@@ -154,52 +154,119 @@ pub fn view_has_loops<A: Allocator>(view: View<'_>, alloc: &A) -> bool {
         return false;
     }
     let blocks = view.blocks();
-    let mut incoming = Vec::from_elem_in(0usize, blocks, alloc);
-    for block in 0..blocks {
-        for_each_succ(&view, block, |to| incoming[to] += 1);
-    }
-    let mut ready = Vec::with_capacity_in(blocks, alloc);
-    for (block, &count) in incoming.iter().enumerate() {
-        if count == 0 {
-            ready.push(block);
+    BrandedAlloc::scope(alloc, |cx| {
+        let mut incoming = LinearGuard::new(BrandedVec::from_elem_in(cx, 0usize, blocks), |v| v.free(cx));
+        for block in 0..blocks {
+            for_each_succ(&view, block, |to| {
+                if let Some(count) = incoming.get_mut(to) {
+                    *count += 1;
+                }
+            });
         }
-    }
-    let mut remaining = blocks;
-    while let Some(block) = ready.pop() {
-        remaining -= 1;
-        for_each_succ(&view, block, |to| {
-            incoming[to] -= 1;
-            if incoming[to] == 0 {
-                ready.push(to);
+        let mut ready = LinearGuard::new(BrandedVec::with_capacity_in(cx, blocks), |v| v.free(cx));
+        for (block, &count) in incoming.iter().enumerate() {
+            if count == 0 {
+                ready.push(cx, block);
             }
-        });
-    }
-    remaining != 0
+        }
+        let mut remaining = blocks;
+        while let Some(block) = ready.pop() {
+            remaining -= 1;
+            for_each_succ(&view, block, |to| {
+                if let Some(count) = incoming.get_mut(to) {
+                    *count -= 1;
+                    if *count == 0 {
+                        ready.push(cx, to);
+                    }
+                }
+            });
+        }
+        remaining != 0
+    })
 }
 
 /// Unified basic-block emission order, loop/cold metadata, block frequencies, and flat CSR edge
 /// weights produced by [`compute_block_layout`] / [`compute_block_layout_with_pgo`].
 pub struct BlockLayout<'a> {
-    pub order: Vec<usize, Alloc<'a>>,
-    pub loop_depth: Vec<u32, Alloc<'a>>,
-    pub is_loop_hdr: Vec<bool, Alloc<'a>>,
-    pub is_cold: Vec<bool, Alloc<'a>>,
-    pub is_terminal_exit: Vec<bool, Alloc<'a>>,
-    pub block_freq: Vec<u64, Alloc<'a>>,
-    /// Flat CSR of outgoing edge weights per block (indexed by `edge_off[b]..edge_off[b+1]`).
-    pub edge_off: Vec<usize, Alloc<'a>>,
-    pub edge_dst: Vec<usize, Alloc<'a>>,
-    pub edge_weight: Vec<u64, Alloc<'a>>,
+    // Only slices escape. Growth and destruction use this one capability for every column.
+    alloc: Alloc<'a>,
+    order: Vec<usize>,
+    loop_depth: Vec<u32>,
+    is_loop_hdr: Vec<bool>,
+    is_cold: Vec<bool>,
+    is_terminal_exit: Vec<bool>,
+    freq: FreqInfo,
+}
+
+impl Drop for BlockLayout<'_> {
+    fn drop(&mut self) {
+        with alloc = self.alloc {
+            self.order.clear_and_free();
+            self.loop_depth.clear_and_free();
+            self.is_loop_hdr.clear_and_free();
+            self.is_cold.clear_and_free();
+            self.is_terminal_exit.clear_and_free();
+            self.freq.block_freq.clear_and_free();
+            self.freq.edge_off.clear_and_free();
+            self.freq.edge_dst.clear_and_free();
+            self.freq.edge_weight.clear_and_free();
+        }
+    }
 }
 
 impl<'a> BlockLayout<'a> {
+    fn new(alloc: Alloc<'a>) -> Self {
+        Self {
+            alloc,
+            order: Vec::new(),
+            loop_depth: Vec::new(),
+            is_loop_hdr: Vec::new(),
+            is_cold: Vec::new(),
+            is_terminal_exit: Vec::new(),
+            freq: FreqInfo {
+                block_freq: Vec::new(),
+                edge_off: Vec::new(),
+                edge_dst: Vec::new(),
+                edge_weight: Vec::new(),
+            },
+        }
+    }
+
+    pub fn order(&self) -> &[usize] {
+        &self.order
+    }
+
+    pub fn order_mut(&mut self) -> &mut [usize] {
+        &mut self.order
+    }
+
+    pub fn loop_depth(&self) -> &[u32] {
+        &self.loop_depth
+    }
+
+    pub fn is_loop_hdr(&self) -> &[bool] {
+        &self.is_loop_hdr
+    }
+
+    pub fn is_cold(&self) -> &[bool] {
+        &self.is_cold
+    }
+
+    pub fn is_terminal_exit(&self) -> &[bool] {
+        &self.is_terminal_exit
+    }
+
+    pub fn block_freq(&self) -> &[u64] {
+        &self.freq.block_freq
+    }
+
     /// Returns the total solved edge weight from `src` to `dst` (`0` if no edge or out of bounds).
     #[inline]
     pub fn edge_weight_between(&self, src: usize, dst: usize) -> u64 {
-        let (Some(&start), Some(&end)) = (self.edge_off.get(src), self.edge_off.get(src.saturating_add(1))) else {
+        let (Some(&start), Some(&end)) = (self.freq.edge_off.get(src), self.freq.edge_off.get(src.saturating_add(1))) else {
             return 0;
         };
-        let (Some(dsts), Some(weights)) = (self.edge_dst.get(start..end), self.edge_weight.get(start..end)) else {
+        let (Some(dsts), Some(weights)) = (self.freq.edge_dst.get(start..end), self.freq.edge_weight.get(start..end)) else {
             return 0;
         };
         let mut total = 0u64;
@@ -264,70 +331,56 @@ pub fn compute_block_layout_with_bpg2<'a>(
 /// Ext-TSP chain merging while preserving entry block `0` first and exact block coverage.
 pub fn compute_fast_block_layout<'a>(view: &View<'_>, alloc: Alloc<'a>) -> BlockLayout<'a> {
     let blocks = view.blocks();
-    if blocks == 0 {
-        let mut edge_off = Vec::with_capacity_in(1, alloc);
-        edge_off.push(0);
-        return BlockLayout {
-            order: Vec::new_in(alloc),
-            loop_depth: Vec::new_in(alloc),
-            is_loop_hdr: Vec::new_in(alloc),
-            is_cold: Vec::new_in(alloc),
-            is_terminal_exit: Vec::new_in(alloc),
-            block_freq: Vec::new_in(alloc),
-            edge_off,
-            edge_dst: Vec::new_in(alloc),
-            edge_weight: Vec::new_in(alloc),
-        };
-    }
-
-    let mut dfs_state: Vec<u8, Alloc<'a>> = Vec::from_elem_in(0, blocks, alloc);
-    let mut order: Vec<usize, Alloc<'a>> = Vec::with_capacity_in(blocks, alloc);
-    let mut dfs_stack: Vec<usize, Alloc<'a>> = Vec::with_capacity_in(blocks.min(1024), alloc);
-    dfs_stack.push(0);
-    while let Some(b) = dfs_stack.pop() {
-        let st = at_u8(&dfs_state, b);
-        if st == 0 {
-            set_at(&mut dfs_state, b, 1);
-            dfs_stack.push(b);
-            for_each_succ(view, b, |t| {
-                if at_u8(&dfs_state, t) == 0 {
-                    dfs_stack.push(t);
-                }
-            });
-        } else if st == 1 {
-            set_at(&mut dfs_state, b, 2);
-            order.push(b);
+    let mut layout = BlockLayout::new(alloc);
+    with alloc = alloc {
+        layout.freq.edge_off.resize(blocks + 1, 0);
+        if blocks == 0 {
+            return layout;
         }
-    }
-    order.reverse();
-    for b in 0..blocks {
-        if at_u8(&dfs_state, b) != 2 {
-            order.push(b);
+
+        let mut dfs_state = LinearGuard::new(Vec::from_elem(0u8, blocks), |v| v.free());
+        let order = &mut layout.order;
+        order.reserve(blocks);
+        let mut dfs_stack = LinearGuard::new(Vec::<usize>::with_capacity(blocks.min(1024)), |v| v.free());
+        dfs_stack.push(0);
+        while let Some(b) = dfs_stack.pop() {
+            let st = at_u8(&dfs_state, b);
+            if st == 0 {
+                set_at(&mut dfs_state, b, 1);
+                dfs_stack.push(b);
+                for_each_succ(view, b, |t| {
+                    if at_u8(&dfs_state, t) == 0 {
+                        dfs_stack.push(t);
+                    }
+                });
+            } else if st == 1 {
+                set_at(&mut dfs_state, b, 2);
+                order.push(b);
+            }
         }
-    }
+        order.reverse();
+        for b in 0..blocks {
+            if at_u8(&dfs_state, b) != 2 {
+                order.push(b);
+            }
+        }
 
-    let mut is_cold: Vec<bool, Alloc<'a>> = Vec::with_capacity_in(blocks, alloc);
-    for b in 0..blocks {
-        let kind = view.block_kind(Block(u32_of(b)));
-        let top = view.op(view.terminator(Block(u32_of(b))));
-        let cold = b != 0
-            && (kind == BlockKind::Cold
-                || kind.is_landing()
-                || matches!(top, Op::Trap | Op::Unreachable | Op::Resume));
-        is_cold.push(cold);
-    }
+        layout.is_cold.reserve(blocks);
+        for b in 0..blocks {
+            let kind = view.block_kind(Block(u32_or_max(b)));
+            let top = view.op(view.terminator(Block(u32_or_max(b))));
+            let cold = b != 0
+                && (kind == BlockKind::Cold
+                    || kind.is_landing()
+                    || matches!(top, Op::Trap | Op::Unreachable | Op::Resume));
+            layout.is_cold.push(cold);
+        }
 
-    BlockLayout {
-        order,
-        loop_depth: Vec::from_elem_in(0, blocks, alloc),
-        is_loop_hdr: Vec::from_elem_in(false, blocks, alloc),
-        is_cold,
-        is_terminal_exit: Vec::from_elem_in(false, blocks, alloc),
-        block_freq: Vec::new_in(alloc),
-        edge_off: Vec::from_elem_in(0, blocks + 1, alloc),
-        edge_dst: Vec::new_in(alloc),
-        edge_weight: Vec::new_in(alloc),
+        layout.loop_depth.resize(blocks, 0);
+        layout.is_loop_hdr.resize(blocks, false);
+        layout.is_terminal_exit.resize(blocks, false);
     }
+    layout
 }
 
 /// Computes the unified `BlockFreq` + Newell–Pupyrev `Ext-TSP` basic-block layout with optional
@@ -338,78 +391,57 @@ pub fn compute_block_layout_with_pgo<'a>(
     alloc: Alloc<'a>,
 ) -> BlockLayout<'a> {
     let blocks = view.blocks();
-    if blocks == 0 {
-        let mut edge_off = Vec::with_capacity_in(1, alloc);
-        edge_off.push(0);
-        return BlockLayout {
-            order: Vec::new_in(alloc),
-            loop_depth: Vec::new_in(alloc),
-            is_loop_hdr: Vec::new_in(alloc),
-            is_cold: Vec::new_in(alloc),
-            is_terminal_exit: Vec::new_in(alloc),
-            block_freq: Vec::new_in(alloc),
-            edge_off,
-            edge_dst: Vec::new_in(alloc),
-            edge_weight: Vec::new_in(alloc),
-        };
+    let mut layout = BlockLayout::new(alloc);
+    with alloc = alloc {
+        if blocks == 0 {
+            layout.freq.edge_off.push(0);
+            return layout;
+        }
+
+        // Stage 1: Exact RPO, cold/exit classification, natural loop headers & depths.
+        BrandedAlloc::scope(alloc, |balloc| {
+            let mut cfg = LinearGuard::new(
+                analyze_cfg(view, balloc, alloc),
+                |c| {
+                    c.data.free(balloc);
+                    c.rpo.free(balloc);
+                },
+            );
+
+            // Stage 2: Principled BlockFreq & flat CSR edge-weight solver.
+            let freq = &mut layout.freq;
+            solve_frequencies_and_edges(view, &cfg, branch_weights, freq);
+
+            // Stage 3: Newell–Pupyrev Ext-TSP basic-block chain merging (with O(V log V + E) fallback).
+            let order = &mut layout.order;
+            order.reserve(blocks);
+            if cfg.hot_reachable_count <= MAX_EXT_TSP_BLOCKS
+                // Each merge candidate rescans its chains' edges. Bound dense switches
+                // by the same edge budget as a full graph of binary branches.
+                && freq.edge_dst.len() <= 2 * MAX_EXT_TSP_BLOCKS
+            {
+                ext_tsp_order(&cfg, freq, order)
+            } else {
+                greedy_trace_order(&cfg, freq, order)
+            };
+
+            // Post-condition: mark any multi-pred (`>= 3` preds) bottom-tested `Op::Br` loop latch that
+            // Ext-TSP rotated immediately before its header (`pos(l) + 1 == pos(h)` with strictly shallower
+            // predecessor) in `is_loop_hdr` so the emitter 16B-aligns the rotated latch cleanly.
+            mark_rotated_multi_pred_latches(order, &mut cfg);
+
+            layout.loop_depth.extend_from_slice(cfg.data.loop_depth());
+            layout.is_loop_hdr.reserve(blocks);
+            layout.is_cold.reserve(blocks);
+            layout.is_terminal_exit.reserve(blocks);
+            for &fl in cfg.data.flags() {
+                layout.is_loop_hdr.push((fl & CFG_IS_LOOP_HDR) != 0);
+                layout.is_cold.push((fl & CFG_IS_COLD) != 0);
+                layout.is_terminal_exit.push((fl & CFG_IS_TERMINAL_EXIT) != 0);
+            }
+        });
     }
-
-    // Stage 1: Exact RPO, cold/exit classification, natural loop headers & depths.
-    BrandedAlloc::scope(alloc, |balloc| {
-    let mut cfg = LinearGuard::new(
-        analyze_cfg(view, balloc, alloc),
-        |c| c.data.free(balloc),
-    );
-
-    // Stage 2: Principled BlockFreq & flat CSR edge-weight solver.
-    let freq = solve_frequencies_and_edges(view, &cfg, branch_weights, alloc);
-
-    // Stage 3: Newell–Pupyrev Ext-TSP basic-block chain merging (with O(V log V + E) fallback).
-    let order = if cfg.hot_reachable_count <= MAX_EXT_TSP_BLOCKS
-        // Each merge candidate rescans its chains' edges. Bound dense switches
-        // by the same edge budget as a full graph of binary branches.
-        && freq.edge_dst.len() <= 2 * MAX_EXT_TSP_BLOCKS
-    {
-        ext_tsp_order(&cfg, &freq, alloc)
-    } else {
-        greedy_trace_order(&cfg, &freq, alloc)
-    };
-
-    // Post-condition: mark any multi-pred (`>= 3` preds) bottom-tested `Op::Br` loop latch that
-    // Ext-TSP rotated immediately before its header (`pos(l) + 1 == pos(h)` with strictly shallower
-    // predecessor) in `is_loop_hdr` so the emitter 16B-aligns the rotated latch cleanly.
-    mark_rotated_multi_pred_latches(&order, &mut cfg);
-
-    assert_eq!(order.len(), blocks, "compute_block_layout must emit every block exactly once");
-    assert_eq!(
-        order.first().copied(),
-        Some(0),
-        "compute_block_layout must keep entry block 0 first"
-    );
-
-    let mut loop_depth: Vec<u32, Alloc<'a>> = Vec::with_capacity_in(blocks, alloc);
-    loop_depth.extend_from_slice(cfg.data.loop_depth());
-    let mut is_loop_hdr: Vec<bool, Alloc<'a>> = Vec::with_capacity_in(blocks, alloc);
-    let mut is_cold: Vec<bool, Alloc<'a>> = Vec::with_capacity_in(blocks, alloc);
-    let mut is_terminal_exit: Vec<bool, Alloc<'a>> = Vec::with_capacity_in(blocks, alloc);
-    for &fl in cfg.data.flags() {
-        is_loop_hdr.push((fl & CFG_IS_LOOP_HDR) != 0);
-        is_cold.push((fl & CFG_IS_COLD) != 0);
-        is_terminal_exit.push((fl & CFG_IS_TERMINAL_EXIT) != 0);
-    }
-
-    BlockLayout {
-        order,
-        loop_depth,
-        is_loop_hdr,
-        is_cold,
-        is_terminal_exit,
-        block_freq: freq.block_freq,
-        edge_off: freq.edge_off,
-        edge_dst: freq.edge_dst,
-        edge_weight: freq.edge_weight,
-    }
-    })
+    layout
 }
 
 /// Counts material instructions (excluding `Param`/`Iconst`/`IconstWide`), estimates emitted
@@ -420,7 +452,7 @@ fn analyze_block_body(view: &View<'_>, block: usize) -> (u32, u32, bool) {
     let mut est_code_insts: u32 = 0;
     let mut has_call = false;
     let inst_count = view.len();
-    for inst in view.block(Block(u32_of(block))) {
+    for inst in view.block(Block(u32_or_max(block))) {
         let op = view.op(inst);
         if matches!(
             op,
@@ -503,14 +535,14 @@ soa! {
 }
 
 /// Stage-1 CFG, loop-nest, cold/exit, and block-size analysis results (single-slab SoA).
-struct CfgInfo<'id, 'a> {
+struct CfgInfo<'id> {
     blocks: usize,
     hot_reachable_count: usize,
-    rpo: Vec<usize, Alloc<'a>>,
+    rpo: BrandedVec<'id, usize>,
     data: CfgBlocks<'id>,
 }
 
-impl CfgInfo<'_, '_> {
+impl CfgInfo<'_> {
     #[inline]
     fn flag(&self, b: usize, bit: u8) -> bool {
         has_flag(self.data.flags(), b, bit)
@@ -609,14 +641,14 @@ fn analyze_cfg<'id, 'a>(
     view: &View<'_>,
     balloc: &BrandedAlloc<'id, Alloc<'a>>,
     alloc: Alloc<'a>,
-) -> CfgInfo<'id, 'a> {
+) -> CfgInfo<'id> {
     let blocks = view.blocks();
 
     // 1. Canonical flat CSR CFG, iterative-DFS RPO, and reachability (entry `0` first; unreachable appended).
     let cfg = CfgAnalysis::build(view, alloc);
-    let mut rpo: Vec<usize, Alloc<'a>> = Vec::with_capacity_in(blocks, alloc);
+    let mut rpo = LinearGuard::new(BrandedVec::with_capacity_in(balloc, blocks), |v| v.free(balloc));
     for &b in cfg.rpo.iter() {
-        rpo.push(to_idx(b));
+        rpo.push(balloc, to_idx(b));
     }
 
     let mut data = LinearGuard::new(
@@ -658,11 +690,11 @@ fn analyze_cfg<'id, 'a>(
         ) = data.columns_mut();
 
         for b in 0..blocks {
-            let is_reach = cfg.is_reachable(u32_of(b));
+            let is_reach = cfg.is_reachable(u32_or_max(b));
             if is_reach {
                 set_flag(flags, b, CFG_REACHABLE, true);
             } else {
-                rpo.push(b);
+                rpo.push(balloc, b);
             }
         }
         for (rank, &b) in rpo.iter().enumerate() {
@@ -671,8 +703,8 @@ fn analyze_cfg<'id, 'a>(
 
         // 2. Direct cold / direct exit classification + per-block material size, call flags, & jump target.
         for b in 0..blocks {
-            let kind = view.block_kind(Block(u32_of(b)));
-            let term = view.terminator(Block(u32_of(b)));
+            let kind = view.block_kind(Block(u32_or_max(b)));
+            let term = view.terminator(Block(u32_or_max(b)));
             let top = view.op(term);
             let cold = b != 0
                 && (kind == BlockKind::Cold
@@ -709,7 +741,7 @@ fn analyze_cfg<'id, 'a>(
                 continue;
             }
             let b_rank = at_usize(rpo_rank, b);
-            let succs = cfg.succs(u32_of(b));
+            let succs = cfg.succs(u32_or_max(b));
             let mut all_cold = !succs.is_empty();
             for &t_u32 in succs {
                 let t = to_idx(t_u32);
@@ -726,7 +758,7 @@ fn analyze_cfg<'id, 'a>(
         // 3. Exact natural loop headers & depths via `CfgAnalysis::loops` (coarse fallback above 4096).
         let loops = cfg.loops(alloc);
         for b in 0..blocks {
-            let b_u32 = u32_of(b);
+            let b_u32 = u32_or_max(b);
             let direct_exit = has_flag(flags, b, CFG_IS_DIRECT_EXIT);
             let hdr = !direct_exit && (loops.is_header(b_u32) || loops.is_irreducible(b_u32));
             if hdr {
@@ -814,8 +846,8 @@ fn analyze_cfg<'id, 'a>(
         //    `Op::Br` loop latches (`pred_count >= 3`, call-free, `material_insts <= 4`, exits loop
         //    on other arm).
         for b in 0..blocks {
-            let b_u32 = u32_of(b);
-            set_at(distinct_preds, b, u32_of(cfg.preds(b_u32).len()));
+            let b_u32 = u32_or_max(b);
+            set_at(distinct_preds, b, u32_or_max(cfg.preds(b_u32).len()));
             if !has_flag(flags, b, CFG_REACHABLE) {
                 continue;
             }
@@ -839,7 +871,7 @@ fn analyze_cfg<'id, 'a>(
             {
                 continue;
             }
-            let term = view.terminator(Block(u32_of(b)));
+            let term = view.terminator(Block(u32_or_max(b)));
             if view.op(term) != Op::Jump {
                 continue;
             }
@@ -865,7 +897,7 @@ fn analyze_cfg<'id, 'a>(
             if s_depth == 0 {
                 continue;
             }
-            let term = view.terminator(Block(u32_of(s)));
+            let term = view.terminator(Block(u32_or_max(s)));
             if view.op(term) != Op::Br {
                 continue;
             }
@@ -904,7 +936,7 @@ fn analyze_cfg<'id, 'a>(
             if l_depth == 0 {
                 continue;
             }
-            let term = view.terminator(Block(u32_of(l)));
+            let term = view.terminator(Block(u32_or_max(l)));
             if view.op(term) != Op::Br {
                 continue;
             }
@@ -944,20 +976,20 @@ fn analyze_cfg<'id, 'a>(
         }
     }
 
-    CfgInfo { blocks, hot_reachable_count, rpo, data: LinearGuard::dismiss(data) }
+    CfgInfo { blocks, hot_reachable_count, rpo: LinearGuard::dismiss(rpo), data: LinearGuard::dismiss(data) }
 }
 
 /// Stage-2 solved block frequencies and flat CSR edge weights.
-struct FreqInfo<'a> {
-    block_freq: Vec<u64, Alloc<'a>>,
-    edge_off: Vec<usize, Alloc<'a>>,
-    edge_dst: Vec<usize, Alloc<'a>>,
-    edge_weight: Vec<u64, Alloc<'a>>,
+struct FreqInfo {
+    block_freq: Vec<u64>,
+    edge_off: Vec<usize>,
+    edge_dst: Vec<usize>,
+    edge_weight: Vec<u64>,
 }
 
 /// Computes scaled `(then_prob, else_prob)` summing to [`PROB_SCALE`] for an `Op::Br` at block `b`.
 fn branch_probs(
-    cfg: &CfgInfo<'_, '_>,
+    cfg: &CfgInfo<'_>,
     b: usize,
     fl: Flags,
     t: usize,
@@ -1163,16 +1195,16 @@ fn branch_probs(
 
 /// Collects coalesced `(dst, prob)` outgoing edges for `block` into `out` (in deterministic
 /// first-seen order), using `edge_slot` as an O(out_degree) deduplication scratch table.
-fn collect_block_edge_probs<'a>(
+fn collect_block_edge_probs(
     view: &View<'_>,
-    cfg: &CfgInfo<'_, '_>,
+    cfg: &CfgInfo<'_>,
     block: usize,
     branch_weights: Option<&dyn Fn(usize, usize) -> Option<(u64, u64)>>,
     edge_slot: &mut [usize],
-    out: &mut Vec<(usize, u64), Alloc<'a>>,
-) {
+    out: &mut Vec<(usize, u64)>,
+) using alloc: Alloc<'_> {
     out.clear();
-    let term = view.terminator(Block(u32_of(block)));
+    let term = view.terminator(Block(u32_or_max(block)));
     let op = view.op(term);
     // The canonical CFG walker visits arms in operand order, including repeated
     // destinations. Aggregate counts before rounding to fixed-point probabilities.
@@ -1232,22 +1264,23 @@ fn collect_block_edge_probs<'a>(
 
 /// Stage 2: Solves per-block execution frequencies in a single O(V + E) RPO forward pass and builds
 /// the flat CSR of outgoing edge weights `(edge_off, edge_dst, edge_weight)`.
-fn solve_frequencies_and_edges<'a>(
+fn solve_frequencies_and_edges(
     view: &View<'_>,
-    cfg: &CfgInfo<'_, '_>,
+    cfg: &CfgInfo<'_>,
     branch_weights: Option<&dyn Fn(usize, usize) -> Option<(u64, u64)>>,
-    alloc: Alloc<'a>,
-) -> FreqInfo<'a> {
+    freq: &mut FreqInfo,
+) using alloc: Alloc<'_> {
     let blocks = cfg.blocks;
 
     // 1. Build coalesced outgoing edge probabilities in CSR order `0..blocks` directly in
     //    `edge_weight` and convert probabilities to solved weights in-place in pass 2.
-    let mut edge_off: Vec<usize, Alloc<'a>> = Vec::with_capacity_in(blocks + 1, alloc);
-    let mut edge_dst: Vec<usize, Alloc<'a>> = Vec::with_capacity_in(blocks.saturating_mul(2), alloc);
-    let mut edge_weight: Vec<u64, Alloc<'a>> = Vec::with_capacity_in(blocks.saturating_mul(2), alloc);
+    let FreqInfo { edge_off, edge_dst, edge_weight, block_freq } = freq;
+    edge_off.reserve(blocks + 1);
+    edge_dst.reserve(blocks.saturating_mul(2));
+    edge_weight.reserve(blocks.saturating_mul(2));
 
-    let mut edge_slot: Vec<usize, Alloc<'a>> = Vec::from_elem_in(usize::MAX, blocks, alloc);
-    let mut tmp_edges: Vec<(usize, u64), Alloc<'a>> = Vec::new_in(alloc);
+    let mut edge_slot = LinearGuard::new(Vec::from_elem(usize::MAX, blocks), |v| v.free());
+    let mut tmp_edges = LinearGuard::new(Vec::<(usize, u64)>::new(), |v| v.free());
 
     for b in 0..blocks {
         edge_off.push(edge_dst.len());
@@ -1262,7 +1295,7 @@ fn solve_frequencies_and_edges<'a>(
             &mut edge_slot,
             &mut tmp_edges,
         );
-        for &(dst, prob) in &tmp_edges {
+        for &(dst, prob) in tmp_edges.iter() {
             edge_dst.push(dst);
             edge_weight.push(prob);
         }
@@ -1275,45 +1308,45 @@ fn solve_frequencies_and_edges<'a>(
     //      (`10`), clamped safely at `MAX_FREQ` (`1 << 40`) so `u64` never overflows.
     //    - Forward edges propagate `(freq[u] * prob) / 1024` (at least `1` for hot edges, `0` for
     //      cold edges); back-edges record their exact `edge_weight` without re-adding to headers.
-    let mut block_freq: Vec<u64, Alloc<'a>> = Vec::from_elem_in(0, blocks, alloc);
-    set_at(&mut block_freq, 0, ENTRY_FREQ);
+    block_freq.resize(blocks, 0);
+    set_at(block_freq, 0, ENTRY_FREQ);
 
-    for &b in &cfg.rpo {
+    for &b in cfg.rpo.iter() {
         if !cfg.reachable(b) {
             continue;
         }
         let b_cold = cfg.is_cold(b);
-        let mut f = at_u64(&block_freq, b);
-        let start = at_usize(&edge_off, b);
-        let end = at_usize(&edge_off, b + 1);
+        let mut f = at_u64(block_freq, b);
+        let start = at_usize(edge_off, b);
+        let end = at_usize(edge_off, b + 1);
         if b_cold {
             f = f.min(10);
-            set_at(&mut block_freq, b, f);
+            set_at(block_freq, b, f);
             for ei in start..end {
-                set_at(&mut edge_weight, ei, 0);
+                set_at(edge_weight, ei, 0);
             }
             continue;
         }
         if cfg.is_loop_hdr(b) {
             f = f.max(1).saturating_mul(LOOP_TRIP_MULT).min(MAX_FREQ);
-            set_at(&mut block_freq, b, f);
+            set_at(block_freq, b, f);
         } else if f > MAX_FREQ {
             f = MAX_FREQ;
-            set_at(&mut block_freq, b, f);
+            set_at(block_freq, b, f);
         }
 
         let b_rank = cfg.rpo_rank(b);
         for ei in start..end {
-            let dst = at_usize(&edge_dst, ei);
+            let dst = at_usize(edge_dst, ei);
             if cfg.is_cold(dst) {
-                set_at(&mut edge_weight, ei, 0);
+                set_at(edge_weight, ei, 0);
                 continue;
             }
-            let prob = at_u64(&edge_weight, ei);
+            let prob = at_u64(edge_weight, ei);
             let w_raw = u64::try_from((u128::from(f) * u128::from(prob)) / u128::from(PROB_SCALE))
                 .unwrap_or(MAX_FREQ);
             let w = w_raw.clamp(1, MAX_FREQ);
-            set_at(&mut edge_weight, ei, w);
+            set_at(edge_weight, ei, w);
 
             // Propagate only across forward RPO edges so back-edges do not double-count headers.
             if cfg.rpo_rank(dst) > b_rank {
@@ -1323,8 +1356,6 @@ fn solve_frequencies_and_edges<'a>(
             }
         }
     }
-
-    FreqInfo { block_freq, edge_off, edge_dst, edge_weight }
 }
 
 /// Newell–Pupyrev 10-way split/rotate chain-merge candidates for an edge `(u -> v)` connecting
@@ -1371,11 +1402,11 @@ struct EdgeCand {
 }
 
 /// Materializes an intrusive linked chain starting at `head` into `out`.
-fn materialize_chain<'a>(
+fn materialize_chain(
     head: usize,
     next_blk: &[usize],
-    out: &mut Vec<usize, Alloc<'a>>,
-) {
+    out: &mut Vec<usize>,
+) using alloc: Alloc<'_> {
     out.clear();
     let mut cur = head;
     let limit = next_blk.len();
@@ -1414,25 +1445,17 @@ fn merge_mode_valid(
 }
 
 /// Builds the merged block sequence for `mode` into `cand`.
-fn build_merge_cand<'a>(
+fn build_merge_cand(
     mode: MergeMode,
     bx: &[usize],
     by: &[usize],
     split_x: usize,
     split_y: usize,
-    cand: &mut Vec<usize, Alloc<'a>>,
-) {
+    cand: &mut Vec<usize>,
+) using alloc: Alloc<'_> {
     cand.clear();
-    let (x1, x2) = if split_x <= bx.len() {
-        bx.split_at(split_x)
-    } else {
-        (bx, &[][..])
-    };
-    let (y1, y2) = if split_y <= by.len() {
-        by.split_at(split_y)
-    } else {
-        (by, &[][..])
-    };
+    let (x1, x2) = bx.split_at(split_x.min(bx.len()));
+    let (y1, y2) = by.split_at(split_y.min(by.len()));
     match mode {
         MergeMode::XY => {
             cand.extend_from_slice(bx);
@@ -1489,8 +1512,8 @@ fn build_merge_cand<'a>(
 /// using reusable scratch arrays `block_pos` (restored to `usize::MAX` on exit) and `block_off`.
 fn score_sequence(
     seq: &[usize],
-    cfg: &CfgInfo<'_, '_>,
-    freq: &FreqInfo<'_>,
+    cfg: &CfgInfo<'_>,
+    freq: &FreqInfo,
     block_pos: &mut [usize],
     block_off: &mut [u64],
 ) -> u128 {
@@ -1561,18 +1584,18 @@ fn score_sequence(
 
 /// Evaluates all valid Ext-TSP merge modes for a cross-chain edge and returns the highest
 /// `(delta_score, best_mode)` (with `delta_score <= 0` when no positive-gain merge exists).
-fn evaluate_edge_merge<'a>(
+fn evaluate_edge_merge(
     bx: &[usize],
     by: &[usize],
     split_x: usize,
     split_y: usize,
     base_score: u128,
-    cfg: &CfgInfo<'_, '_>,
-    freq: &FreqInfo<'_>,
-    cand: &mut Vec<usize, Alloc<'a>>,
+    cfg: &CfgInfo<'_>,
+    freq: &FreqInfo,
+    cand: &mut Vec<usize>,
     block_pos: &mut [usize],
     block_off: &mut [u64],
-) -> (i128, MergeMode) {
+) -> (i128, MergeMode) using alloc: Alloc<'_> {
     let x_has_entry = bx.first().copied() == Some(0);
     let y_has_entry = by.first().copied() == Some(0);
     let has_split_x = split_x > 0 && split_x < bx.len();
@@ -1622,11 +1645,11 @@ soa! {
 
 /// Stage 3 (primary): Newell–Pupyrev Ext-TSP basic-block chain merging for functions with at most
 /// [`MAX_EXT_TSP_BLOCKS`] hot reachable blocks.
-fn ext_tsp_order<'a>(
-    cfg: &CfgInfo<'_, '_>,
-    freq: &FreqInfo<'_>,
-    alloc: Alloc<'a>,
-) -> Vec<usize, Alloc<'a>> {
+fn ext_tsp_order(
+    cfg: &CfgInfo<'_>,
+    freq: &FreqInfo,
+    order: &mut Vec<usize>,
+) using alloc: Alloc<'_> {
     let blocks = cfg.blocks;
 
     // Initialize flat single-slab SoA intrusive singleton chains + scoring scratch for every block.
@@ -1684,7 +1707,7 @@ fn ext_tsp_order<'a>(
     // Collect active cross-chain hot edges, deferring edges into depth-0 direct function exits
     // when the function contains a loop so `ret` epilogues are never interleaved into loop bodies.
     let has_any_loop = (0..blocks).any(|b| cfg.loop_depth(b) > 0);
-    let mut active_edges: Vec<EdgeCand, Alloc<'a>> = Vec::with_capacity_in(freq.edge_dst.len(), alloc);
+    let mut active_edges = LinearGuard::new(Vec::<EdgeCand>::with_capacity(freq.edge_dst.len()), |v| v.free());
     for u in 0..blocks {
         if at_usize(chain_of, u) == usize::MAX {
             continue;
@@ -1721,9 +1744,9 @@ fn ext_tsp_order<'a>(
         }
     }
 
-    let mut buf_x: Vec<usize, Alloc<'a>> = Vec::with_capacity_in(blocks.min(128), alloc);
-    let mut buf_y: Vec<usize, Alloc<'a>> = Vec::with_capacity_in(blocks.min(128), alloc);
-    let mut cand: Vec<usize, Alloc<'a>> = Vec::with_capacity_in(blocks.min(256), alloc);
+    let mut buf_x = LinearGuard::new(Vec::<usize>::with_capacity(blocks.min(128)), |v| v.free());
+    let mut buf_y = LinearGuard::new(Vec::<usize>::with_capacity(blocks.min(128)), |v| v.free());
+    let mut cand = LinearGuard::new(Vec::<usize>::with_capacity(blocks.min(256)), |v| v.free());
 
     for _round in 0..MAX_MERGES {
         let mut best_edge_idx = usize::MAX;
@@ -1843,7 +1866,7 @@ fn ext_tsp_order<'a>(
     // 4. Unreachable non-cold blocks in RPO order.
     // 5. Cold blocks in RPO order.
     let entry_chain = at_usize(chain_of, 0);
-    let mut rem_chains: Vec<usize, Alloc<'a>> = Vec::new_in(alloc);
+    let mut rem_chains = LinearGuard::new(Vec::<usize>::new(), |v| v.free());
     for c in 0..blocks {
         if c != entry_chain && at_usize(chain_head, c) != usize::MAX {
             rem_chains.push(c);
@@ -1858,11 +1881,7 @@ fn ext_tsp_order<'a>(
         )
     });
 
-    let mut order: Vec<usize, Alloc<'a>> = Vec::with_capacity_in(blocks, alloc);
-
-    let emit_chain = |c: usize,
-                      order: &mut Vec<usize, Alloc<'a>>,
-                      flags_col: &mut [u8]| {
+    let emit_chain = |c: usize, order: &mut Vec<usize>, flags_col: &mut [u8]| {
         let mut cur = at_usize(chain_head, c);
         let mut steps = 0usize;
         while cur != usize::MAX && steps < blocks {
@@ -1876,38 +1895,35 @@ fn ext_tsp_order<'a>(
     };
 
     if entry_chain != usize::MAX {
-        emit_chain(entry_chain, &mut order, chain_flags);
+        emit_chain(entry_chain, order, chain_flags);
     }
-    for &c in &rem_chains {
-        emit_chain(c, &mut order, chain_flags);
+    for &c in rem_chains.iter() {
+        emit_chain(c, order, chain_flags);
     }
-    for &b in &cfg.rpo {
+    for &b in cfg.rpo.iter() {
         if !has_flag(chain_flags, b, CHAIN_PLACED) && !cfg.is_cold(b) {
             set_flag(chain_flags, b, CHAIN_PLACED, true);
             order.push(b);
         }
     }
-    for &b in &cfg.rpo {
+    for &b in cfg.rpo.iter() {
         if !has_flag(chain_flags, b, CHAIN_PLACED) {
             set_flag(chain_flags, b, CHAIN_PLACED, true);
             order.push(b);
         }
     }
-
-    order
     })
 }
 
 /// Stage 3 (large or dense CFG fallback): deterministic
 /// `O(V log V + E)` frequency-weighted greedy trace layout.
-fn greedy_trace_order<'a>(
-    cfg: &CfgInfo<'_, '_>,
-    freq: &FreqInfo<'_>,
-    alloc: Alloc<'a>,
-) -> Vec<usize, Alloc<'a>> {
+fn greedy_trace_order(
+    cfg: &CfgInfo<'_>,
+    freq: &FreqInfo,
+    order: &mut Vec<usize>,
+) using alloc: Alloc<'_> {
     let blocks = cfg.blocks;
-    let mut placed: Vec<bool, Alloc<'a>> = Vec::from_elem_in(false, blocks, alloc);
-    let mut order: Vec<usize, Alloc<'a>> = Vec::with_capacity_in(blocks, alloc);
+    let mut placed = LinearGuard::new(Vec::<bool>::from_elem(false, blocks), |v| v.free());
 
     let pick_next = |u: usize, placed: &[bool]| -> Option<usize> {
         let u_depth = cfg.loop_depth(u);
@@ -1939,7 +1955,7 @@ fn greedy_trace_order<'a>(
         best
     };
 
-    let extend_trace = |seed: usize, placed: &mut [bool], order: &mut Vec<usize, Alloc<'a>>| {
+    let extend_trace = |seed: usize, placed: &mut [bool], order: &mut Vec<usize>| {
         let mut cur = Some(seed);
         while let Some(b) = cur {
             if at_bool(placed, b) {
@@ -1952,11 +1968,11 @@ fn greedy_trace_order<'a>(
     };
 
     // 1. Entry trace starting from block `0`.
-    extend_trace(0, &mut placed, &mut order);
+    extend_trace(0, &mut placed, order);
 
     // 2. Remaining hot reachable seeds ordered by `(is_pure_term_exit, Reverse(block_freq), rpo)`.
-    let mut seeds: Vec<usize, Alloc<'a>> = Vec::with_capacity_in(cfg.hot_reachable_count, alloc);
-    for &b in &cfg.rpo {
+    let mut seeds = LinearGuard::new(Vec::<usize>::with_capacity(cfg.hot_reachable_count), |v| v.free());
+    for &b in cfg.rpo.iter() {
         if cfg.reachable(b) && !cfg.is_cold(b) && !at_bool(&placed, b) {
             seeds.push(b);
         }
@@ -1969,33 +1985,31 @@ fn greedy_trace_order<'a>(
             b,
         )
     });
-    for &seed in &seeds {
+    for &seed in seeds.iter() {
         if !at_bool(&placed, seed) {
-            extend_trace(seed, &mut placed, &mut order);
+            extend_trace(seed, &mut placed, order);
         }
     }
 
     // 3. Remaining unreachable non-cold blocks, then cold blocks in deterministic RPO order.
-    for &b in &cfg.rpo {
+    for &b in cfg.rpo.iter() {
         if !at_bool(&placed, b) && !cfg.is_cold(b) {
             set_at(&mut placed, b, true);
             order.push(b);
         }
     }
-    for &b in &cfg.rpo {
+    for &b in cfg.rpo.iter() {
         if !at_bool(&placed, b) {
             set_at(&mut placed, b, true);
             order.push(b);
         }
     }
-
-    order
 }
 
 /// Post-condition: if Ext-TSP rotated a multi-pred (`>= 3` preds) bottom-tested `Op::Br` loop
 /// latch `l` immediately before its loop header `h` (`pos(l) + 1 == pos(h)` and `prev(l)` has
 /// strictly shallower loop depth), mark `is_loop_hdr[l] = true` so `isel` 16B-aligns `l`.
-fn mark_rotated_multi_pred_latches(order: &[usize], cfg: &mut CfgInfo<'_, '_>) {
+fn mark_rotated_multi_pred_latches(order: &[usize], cfg: &mut CfgInfo<'_>) {
     if order.len() < 3 {
         return;
     }
@@ -2072,8 +2086,14 @@ mod tests {
         let erased = Erased::new(&counting);
         {
             let layout = compute_block_layout(&func.view(), erased.handle());
-            assert_eq!(layout.order.as_slice(), &[idx_of(entry), idx_of(exit)]);
+            assert_eq!(layout.order(), &[idx_of(entry), idx_of(exit)]);
             assert!(counting.frees() > 0);
+        }
+        counting.assert_empty();
+        {
+            let layout = super::compute_fast_block_layout(&func.view(), erased.handle());
+            assert_eq!(layout.order(), &[idx_of(entry), idx_of(exit)]);
+            assert!(layout.block_freq().is_empty());
         }
         counting.assert_empty();
     }
@@ -2297,7 +2317,7 @@ mod tests {
             layout.order
         );
         assert!(
-            layout.block_freq[idx_of(inner_scan_hdr)] > layout.block_freq[idx_of(outer_hdr)],
+            layout.block_freq()[idx_of(inner_scan_hdr)] > layout.block_freq()[idx_of(outer_hdr)],
             "depth-2 inner_scan frequency must exceed depth-1 outer_hdr frequency"
         );
     }
@@ -2399,7 +2419,7 @@ mod tests {
             layout.order
         );
         assert_eq!(
-            layout.block_freq[idx_of(header)],
+            layout.block_freq()[idx_of(header)],
             10_240,
             "depth-1 header with unconditional entry 1024 must have block_freq 10_240"
         );
@@ -2462,9 +2482,9 @@ mod tests {
         assert_valid_permutation(&static_layout.order, view.blocks());
         assert!(static_layout.is_cold[idx_of(cold_trap)]);
         assert!(
-            static_layout.block_freq[idx_of(cold_trap)] <= 10,
+            static_layout.block_freq()[idx_of(cold_trap)] <= 10,
             "cold block frequency must be <= 10, got {}",
-            static_layout.block_freq[idx_of(cold_trap)]
+            static_layout.block_freq()[idx_of(cold_trap)]
         );
         assert_eq!(
             static_layout.order.last().copied(),

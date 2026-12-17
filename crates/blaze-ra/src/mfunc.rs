@@ -13,7 +13,7 @@ use core::ops::Range;
 
 use blaze_cfg_layout::scalar::{ceil_usize, to_idx, trunc_u32, u32_of};
 use blaze_enc_a64::enc::{self, Cond, Lse, Size};
-use blaze_own::{Alloc, DropWith, Vec, cap};
+use blaze_own::{Alloc, DropWith, Vec, blaze_int::{Cast, idx}, cap};
 use blaze_tier::{Os, RelocKind};
 
 /// Sentinel `vflag_def` / `vflag_use` value meaning "no virtual flag".
@@ -79,8 +79,7 @@ pub mod a64_abi {
 
     #[inline]
     const fn u32_to_u64(v: u32) -> u64 {
-        let b = v.to_le_bytes();
-        u64::from_le_bytes([b[0], b[1], b[2], b[3], 0, 0, 0, 0])
+        super::Cast::<u32, u64>::widen(v)
     }
 
     /// True if GPR hardware number `r` is callee-saved (`X19..=X28`, plus `X29`/`X30` if `include_fp_lr`).
@@ -103,13 +102,12 @@ pub mod a64_abi {
     /// True if `(hi, lo)` matches one of ARM64's canonical compact-unwind GPR pairs.
     #[inline]
     pub const fn is_canonical_unwind_x_pair(hi: u8, lo: u8) -> bool {
-        let mut i = 0;
-        while i < UNWIND_X_PAIRS.len() {
-            let (p_lo, p_hi) = UNWIND_X_PAIRS[i];
+        let mut pairs = UNWIND_X_PAIRS.as_slice();
+        while let Some((&(p_lo, p_hi), rest)) = pairs.split_first() {
             if lo == p_lo && hi == p_hi {
                 return true;
             }
-            i += 1;
+            pairs = rest;
         }
         false
     }
@@ -117,52 +115,49 @@ pub mod a64_abi {
     /// True if `(hi, lo)` matches one of ARM64's canonical compact-unwind FP pairs.
     #[inline]
     pub const fn is_canonical_unwind_d_pair(hi: u8, lo: u8) -> bool {
-        let mut i = 0;
-        while i < UNWIND_D_PAIRS.len() {
-            let (p_lo, p_hi) = UNWIND_D_PAIRS[i];
+        let mut pairs = UNWIND_D_PAIRS.as_slice();
+        while let Some((&(p_lo, p_hi), rest)) = pairs.split_first() {
             if lo == p_lo && hi == p_hi {
                 return true;
             }
-            i += 1;
+            pairs = rest;
         }
         false
     }
 
     const _: () = {
         let mut gpr_bits = 0u32;
-        let mut i = 0;
-        while i < CALLEE_SAVED_GPRS.len() {
-            gpr_bits |= 1u32 << CALLEE_SAVED_GPRS[i];
-            i += 1;
+        let mut registers = CALLEE_SAVED_GPRS.as_slice();
+        while let Some((&reg, rest)) = registers.split_first() {
+            gpr_bits |= 1u32 << reg;
+            registers = rest;
         }
         assert!(gpr_bits | (1u32 << 29) == CALLEE_SAVED_GPR_MASK);
         assert!(gpr_bits | (1u32 << 29) | (1u32 << 30) == CALLEE_SAVED_GPR_LEAF_LR_MASK);
 
         let mut pair_gpr_bits = 0u32;
-        let mut p = 0;
-        while p < UNWIND_X_PAIRS.len() {
-            let (lo, hi) = UNWIND_X_PAIRS[p];
+        let mut pairs = UNWIND_X_PAIRS.as_slice();
+        while let Some((&(lo, hi), rest)) = pairs.split_first() {
             assert!(hi == lo + 1);
             pair_gpr_bits |= (1u32 << lo) | (1u32 << hi);
-            p += 1;
+            pairs = rest;
         }
         assert!(pair_gpr_bits == gpr_bits);
 
         let mut fp_bits = 0u32;
-        let mut j = 0;
-        while j < CALLEE_SAVED_FPS.len() {
-            fp_bits |= 1u32 << CALLEE_SAVED_FPS[j];
-            j += 1;
+        let mut registers = CALLEE_SAVED_FPS.as_slice();
+        while let Some((&reg, rest)) = registers.split_first() {
+            fp_bits |= 1u32 << reg;
+            registers = rest;
         }
         assert!(fp_bits == CALLEE_SAVED_FP_MASK);
 
         let mut pair_fp_bits = 0u32;
-        let mut q = 0;
-        while q < UNWIND_D_PAIRS.len() {
-            let (lo, hi) = UNWIND_D_PAIRS[q];
+        let mut pairs = UNWIND_D_PAIRS.as_slice();
+        while let Some((&(lo, hi), rest)) = pairs.split_first() {
             assert!(hi == lo + 1);
             pair_fp_bits |= (1u32 << lo) | (1u32 << hi);
-            q += 1;
+            pairs = rest;
         }
         assert!(pair_fp_bits == fp_bits);
         assert!((super::DEFAULT_RET_LIVE_GPRS & CALLEE_SAVED_GPR_LEAF_LR_MASK) == CALLEE_SAVED_GPR_LEAF_LR_MASK);
@@ -185,8 +180,7 @@ pub const fn chunk16(v: u64, hw: u32) -> u32 {
         return 0;
     }
     let shifted = v >> (hw * 16);
-    let b = shifted.to_le_bytes();
-    u32::from_le_bytes([b[0], b[1], 0, 0])
+    trunc_u32(shifted) & 0xffff
 }
 
 // -----------------------------------------------------------------------------
@@ -1132,20 +1126,20 @@ impl MOp {
                 facts.max_fp_uses = 2;
             }
             Self::FpAlu { rm, ra, .. } => {
-                facts.max_fp_uses = 1 + (rm.is_some() as usize) + (ra.is_some() as usize);
+                facts.max_fp_uses = 1 + if rm.is_some() { 1 } else { 0 } + if ra.is_some() { 1 } else { 0 };
             }
             Self::VecAlu { op, rm, .. } => {
                 if !matches!(op, VecAluOp::Zero | VecAluOp::MoviImm { .. }) {
-                    facts.max_fp_uses = (op.is_rmw() as usize) + 1 + (rm.is_some() as usize);
+                    facts.max_fp_uses = 1 + if op.is_rmw() { 1 } else { 0 } + if rm.is_some() { 1 } else { 0 };
                 }
             }
             Self::Stp { size, .. } => facts.max_fp_uses = if size.is_fp_or_vec() { 2 } else { 0 },
-            Self::Str { size, .. } => facts.max_fp_uses = size.is_fp_or_vec() as usize,
+            Self::Str { size, .. } => facts.max_fp_uses = if size.is_fp_or_vec() { 1 } else { 0 },
             Self::RawWord { word, writes_flags, reads_flags, uses_fp, .. } => {
                 facts.writes_flags = writes_flags;
                 facts.reads_flags = reads_flags;
                 facts.is_unconditional_terminator = enc::is_unconditional_terminator(word);
-                facts.max_fp_uses = uses_fp.count_ones() as usize;
+                facts.max_fp_uses = idx(uses_fp.count_ones());
             }
             Self::Mov { .. }
             | Self::MovSp { .. }
@@ -1409,13 +1403,32 @@ pub struct MFuncOpts<'a> {
     pub alloc: Alloc<'a>,
 }
 
+/// Read-only metadata columns. Only their owner can grow or replace them.
+struct MFuncMetadata<'a> {
+    alloc: Alloc<'a>,
+    /// Side-band metadata pool (relocs, traps, unwind rows, volatile markers, jump-table anchors).
+    notes: cap::Vec<MNote>,
+    /// Register class for each [`VReg`] (index = `VReg.0`).
+    vreg_class: cap::Vec<VRegClass>,
+}
+
+impl Drop for MFuncMetadata<'_> {
+    fn drop(&mut self) {
+        with alloc = self.alloc {
+            self.notes.clear_and_free();
+            self.vreg_class.clear_and_free();
+        }
+    }
+}
+
 /// Flat Structure-of-Arrays (SoA) AArch64 Machine IR function.
 ///
-/// The infallible builders reserve `u32::MAX` for missing IDs. They panic if
-/// a new register, block, instruction or note would exhaust that ID space,
-/// or if a block cursor exceeds `u32` after direct edits to `ops`.
+/// Builders reserve `u32::MAX` for missing IDs. On exhaustion they latch
+/// [`MVerifyError::BuilderLimit`] for verification and both allocation paths.
 /// A parallel copy must fit a `u16` pair count and a `u32` end offset.
 pub struct MFunc<'a> {
+    metadata: MFuncMetadata<'a>,
+    build_error: Option<MVerifyError>,
     /// Typed machine operations (index = [`MInst`]).
     pub ops: Vec<MOp, Alloc<'a>>,
     /// Per-instruction attribute flags (parallel to `ops`).
@@ -1426,10 +1439,6 @@ pub struct MFunc<'a> {
     pub vflag_use: Vec<u32, Alloc<'a>>,
     /// Per-instruction head index into `notes`, or [`NO_NOTE`] (parallel to `ops`).
     pub note_idx: Vec<u32, Alloc<'a>>,
-    /// Side-band metadata pool (relocs, traps, unwind rows, volatile markers, jump-table anchors).
-    pub notes: Vec<MNote, Alloc<'a>>,
-    /// Register class for each [`VReg`] (index = `VReg.0`).
-    pub vreg_class: Vec<VRegClass, Alloc<'a>>,
     /// Per-block half-open instruction range `(start, end)` into `ops` (index = [`MBlock`]).
     pub block_insts: Vec<(u32, u32), Alloc<'a>>,
     /// Physical layout order of blocks for code emission.
@@ -1460,6 +1469,42 @@ pub struct MFunc<'a> {
 }
 
 impl<'a> MFunc<'a> {
+    /// Side-band metadata shared by the per-instruction note chains.
+    pub fn notes(&self) -> &cap::Vec<MNote> {
+        &self.metadata.notes
+    }
+
+    /// Register classes in virtual register ID order.
+    pub fn vreg_class(&self) -> &[VRegClass] {
+        self.metadata.vreg_class.as_slice()
+    }
+
+    pub(crate) fn check_build(&self) -> Result<(), MVerifyError> {
+        match self.build_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    /// Copy shared tables before appending the source's instructions.
+    pub fn copy_metadata_from(&mut self, src: &MFunc<'_>) {
+        self.build_error = self.build_error.or(src.build_error);
+        with alloc = self.metadata.alloc {
+            self.metadata.notes.extend_from_slice(src.notes());
+            self.metadata.vreg_class.extend_from_slice(src.vreg_class());
+        }
+        self.copy_pairs.extend_from_slice(&src.copy_pairs);
+    }
+
+    /// Append an existing note, preserving its chain link during a rebuild.
+    pub fn push_note(&mut self, note: MNote) {
+        if self.notes().len() >= idx(NO_NOTE) {
+            self.build_error = Some(MVerifyError::BuilderLimit);
+            return;
+        }
+        with alloc = self.metadata.alloc { self.metadata.notes.push(note); }
+    }
+
     /// Declared ABI result registers, excluding callee-saved live-outs.
     pub fn ret_live_phys(&self) -> u64 {
         (u64::from(self.ret_live_gprs) | (u64::from(self.ret_live_fps) << 32)) & a64_abi::RET_VAL_PHYS_MASK
@@ -1493,8 +1538,12 @@ impl<'a> MFunc<'a> {
             vflag_def: Vec::with_capacity_in(inst_cap, a),
             vflag_use: Vec::with_capacity_in(inst_cap, a),
             note_idx: Vec::with_capacity_in(inst_cap, a),
-            notes: Vec::with_capacity_in(note_cap, a),
-            vreg_class: Vec::with_capacity_in(vreg_cap, a),
+            metadata: with alloc = a {
+                let notes = crate::scratch_vec(cap::Vec::with_capacity(note_cap));
+                let vreg_class = cap::Vec::with_capacity(vreg_cap);
+                MFuncMetadata { alloc: a, notes: notes.into_vec(), vreg_class }
+            },
+            build_error: None,
             block_insts: Vec::with_capacity_in(block_cap, a),
             block_order: Vec::with_capacity_in(block_cap, a),
             block_align16: Vec::with_capacity_in(block_cap, a),
@@ -1531,10 +1580,11 @@ impl<'a> MFunc<'a> {
             },
             src.ops.len().saturating_add(extra_insts),
             src.block_align16.len().saturating_add(extra_blocks),
-            src.notes.len(),
-            src.vreg_class.len(),
+            src.notes().len(),
+            src.vreg_class().len(),
             src.copy_pairs.len(),
         );
+        rebuilt.build_error = src.build_error;
         rebuilt.ret_live_fps = src.ret_live_fps;
         rebuilt.entry_live_phys = src.entry_live_phys;
         rebuilt
@@ -1567,19 +1617,21 @@ impl<'a> MFunc<'a> {
     /// Allocates a new virtual register of `class`.
     #[inline]
     pub fn alloc_vreg(&mut self, class: VRegClass) -> VReg {
-        let id = u32_of(self.vreg_class.len())
-            .filter(|&id| id != u32::MAX)
-            .expect("MFunc virtual register IDs exhausted");
-        self.vreg_class.push(class);
+        let Some(id) = u32_of(self.vreg_class().len()).filter(|&id| id != u32::MAX) else {
+            self.build_error = Some(MVerifyError::BuilderLimit);
+            return VReg(u32::MAX);
+        };
+        with alloc = self.metadata.alloc { self.metadata.vreg_class.push(class); }
         VReg(id)
     }
 
     /// Allocates a new basic block with empty range `(0, 0)` and alignment preference `align16`.
     #[inline]
     pub fn new_block(&mut self, align16: bool) -> MBlock {
-        let id = u32_of(self.block_insts.len())
-            .filter(|&id| id != u32::MAX)
-            .expect("MFunc block IDs exhausted");
+        let Some(id) = u32_of(self.block_insts.len()).filter(|&id| id != u32::MAX) else {
+            self.build_error = Some(MVerifyError::BuilderLimit);
+            return MBlock(u32::MAX);
+        };
         self.block_insts.push((0, 0));
         self.block_align16.push(align16);
         MBlock(id)
@@ -1588,7 +1640,10 @@ impl<'a> MFunc<'a> {
     /// Marks the start of `block` at the current instruction cursor and appends it to `block_order`.
     #[inline]
     pub fn begin_block(&mut self, block: MBlock) {
-        let cur = u32_of(self.ops.len()).expect("MFunc block start exceeds u32");
+        let Some(cur) = u32_of(self.ops.len()) else {
+            self.build_error = Some(MVerifyError::BuilderLimit);
+            return;
+        };
         if let Some(slot) = self.block_insts.get_mut(to_idx(block.0)) {
             *slot = (cur, cur);
         }
@@ -1598,7 +1653,10 @@ impl<'a> MFunc<'a> {
     /// Closes `block` at the current instruction cursor.
     #[inline]
     pub fn end_block(&mut self, block: MBlock) {
-        let cur = u32_of(self.ops.len()).expect("MFunc block end exceeds u32");
+        let Some(cur) = u32_of(self.ops.len()) else {
+            self.build_error = Some(MVerifyError::BuilderLimit);
+            return;
+        };
         if let Some(slot) = self.block_insts.get_mut(to_idx(block.0)) {
             slot.1 = cur;
         }
@@ -1607,7 +1665,10 @@ impl<'a> MFunc<'a> {
     /// Appends one machine instruction to all SoA columns in lockstep.
     #[inline]
     pub fn push_inst(&mut self, op: MOp, flags: MInstFlags) -> MInst {
-        self.try_push_inst(op, flags).expect("MFunc instruction IDs exhausted")
+        self.try_push_inst(op, flags).unwrap_or_else(|| {
+            self.build_error = Some(MVerifyError::BuilderLimit);
+            MInst(u32::MAX)
+        })
     }
 
     #[inline]
@@ -1644,17 +1705,20 @@ impl<'a> MFunc<'a> {
             return;
         };
         let next = *head;
-        let idx = u32_of(self.notes.len())
-            .filter(|&idx| idx != NO_NOTE)
-            .expect("MFunc note IDs exhausted");
-        self.notes.push(MNote { kind, next });
+        let Some(idx) = u32_of(self.metadata.notes.len()).filter(|&idx| idx != NO_NOTE) else {
+            self.build_error = Some(MVerifyError::BuilderLimit);
+            return;
+        };
+        with alloc = self.metadata.alloc { self.metadata.notes.push(MNote { kind, next }); }
         *head = idx;
     }
 
     /// Appends a [`MOp::ParallelCopy`] instruction with `pairs` copied into `copy_pairs`.
     pub fn push_parallel_copy(&mut self, pairs: &[(MReg, MReg)], flags: MInstFlags) -> MInst {
-        self.try_push_parallel_copy(pairs, flags)
-            .expect("MFunc parallel copy exceeds instruction, offset or pair count limits")
+        self.try_push_parallel_copy(pairs, flags).unwrap_or_else(|| {
+            self.build_error = Some(MVerifyError::BuilderLimit);
+            MInst(u32::MAX)
+        })
     }
 
     /// Check the complete range and instruction ID before extending either column.
@@ -1839,6 +1903,8 @@ pub enum OperandRole {
 /// Typed structural verification error returned by [`mverify`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum MVerifyError {
+    /// A builder exceeded its register, instruction, note, block or copy range.
+    BuilderLimit,
     /// One of the parallel SoA arrays does not match `ops.len()` or `block_insts.len()`.
     ColumnLengthMismatch,
     /// `block_order` is empty.
@@ -1896,6 +1962,7 @@ impl fmt::Display for MVerifyError {
 /// Verifies structural, ISA operand, register-class, platform-ABI, and single-live-`VFlag`
 /// invariants of `func` (works both pre-RA `is_ssa == true` and post-RA `is_ssa == false`).
 pub fn mverify(func: &MFunc<'_>) -> Result<(), MVerifyError> {
+    func.check_build()?;
     let n_ops = func.ops.len();
     let n_blocks = func.block_insts.len();
 
@@ -1928,10 +1995,12 @@ pub fn mverify(func: &MFunc<'_>) -> Result<(), MVerifyError> {
     let mut local = [0u64; 64];
     let mut large;
     let seen = if n_blocks <= 4096 {
-        &mut local[..]
+        local.as_mut_slice()
     } else {
         let words = ceil_usize(n_blocks, 64);
-        large = Vec::from_elem_in(0u64, words, *func.block_order.allocator());
+        large = with alloc = func.metadata.alloc {
+            crate::scratch_vec(cap::Vec::from_elem(0u64, words))
+        };
         large.as_mut_slice()
     };
     for &blk in func.block_order.iter() {
@@ -1939,7 +2008,7 @@ pub fn mverify(func: &MFunc<'_>) -> Result<(), MVerifyError> {
         if idx >= n_blocks {
             return Err(MVerifyError::BlockOutOfBounds { block: blk });
         }
-        let slot = &mut seen[idx >> 6];
+        let slot = seen.get_mut(idx >> 6).ok_or(MVerifyError::BlockOutOfBounds { block: blk })?;
         let bit = 1u64 << (idx & 63);
         if (*slot & bit) != 0 {
             return Err(MVerifyError::DuplicateBlockInOrder { block: blk });
@@ -1952,13 +2021,13 @@ pub fn mverify(func: &MFunc<'_>) -> Result<(), MVerifyError> {
     verify_csr(&func.block_succs_off, &func.block_succs_data, n_blocks)?;
 
     // 5. Validate note chains for all instructions.
-    let n_notes = func.notes.len();
+    let n_notes = func.notes().len();
     for (i, &head) in func.note_idx.iter().enumerate() {
         let mut cur = head;
         let mut steps: usize = 0;
         while cur != NO_NOTE {
             let ci = to_idx(cur);
-            let Some(note) = func.notes.get(ci).filter(|_| steps < n_notes) else {
+            let Some(note) = func.notes().get(ci).filter(|_| steps < n_notes) else {
                 return Err(MVerifyError::InvalidNoteChain {
                     inst: MInst(u32_of(i).unwrap_or(u32::MAX)),
                     note: cur,
@@ -1997,7 +2066,7 @@ pub fn mverify(func: &MFunc<'_>) -> Result<(), MVerifyError> {
             }
             if let Some(target) = op.branch_target() {
                 let idx = to_idx(target.0);
-                if idx >= n_blocks || seen[idx >> 6] & (1u64 << (idx & 63)) == 0 {
+                if idx >= n_blocks || seen.get(idx >> 6).is_none_or(|word| word & (1u64 << (idx & 63)) == 0) {
                     return Err(MVerifyError::InvalidBranchTarget { inst, target });
                 }
             }
@@ -2090,7 +2159,7 @@ fn verify_reg(func: &MFunc<'_>, inst: MInst, reg: MReg, role: OperandRole) -> Re
             if !func.is_ssa {
                 return Err(MVerifyError::UnloweredVReg { inst, vreg });
             }
-            let Some(&actual) = func.vreg_class.get(to_idx(vreg.0)) else {
+            let Some(&actual) = func.vreg_class().get(to_idx(vreg.0)) else {
                 return Err(MVerifyError::VRegOutOfBounds { inst, vreg });
             };
             let ok = match role {
@@ -2514,7 +2583,7 @@ fn verify_copy_reg(func: &MFunc<'_>, inst: MInst, reg: MReg) -> Result<(), MVeri
             if !func.is_ssa {
                 return Err(MVerifyError::UnloweredVReg { inst, vreg });
             }
-            let Some(&cls) = func.vreg_class.get(to_idx(vreg.0)) else {
+            let Some(&cls) = func.vreg_class().get(to_idx(vreg.0)) else {
                 return Err(MVerifyError::VRegOutOfBounds { inst, vreg });
             };
             if cls.is_flags() {

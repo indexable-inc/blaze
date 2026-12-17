@@ -111,7 +111,7 @@ fn self_loop_preserves_scratch_read_on_the_next_iteration() {
 /// and full coalescing `allocate_mfunc` for bit-identical execution & compile-time comparison.
 fn clone_mfunc(src: &MFunc<'static>, alloc: Alloc<'static>) -> MFunc<'static> {
     let mut dst = MFunc::with_rebuild_capacity(src, src.is_ssa, 0, 0, alloc);
-    for &cls in src.vreg_class.iter() {
+    for &cls in src.vreg_class().iter() {
         dst.alloc_vreg(cls);
     }
     for &align in src.block_align16.iter() {

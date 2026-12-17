@@ -1845,8 +1845,8 @@ impl Preprocessor {
         self.reads_left = self.reads_left.checked_sub(1).ok_or(SourceError::TooManyFiles)?;
         self.pending.clear();
         let name = self.root_headers.get(at(index)).ok_or(PlaceError::Empty)?;
-        let _ = RelPath::new(name)?;
-        self.pending.name.try_push_str(name)?;
+        let path = RelPath::new(name)?;
+        self.pending.name.try_push_str(path.as_str())?;
         self.pending.push_dir(Dir { root: Root::Package, path: None })?;
         self.pending.kind = PendingKind::RootHeader { index };
         Ok(())
@@ -2587,9 +2587,8 @@ impl Preprocessor {
             CompactString::new(),
             move |s: CompactString| s.drop_with(alloc),
         );
-        normalize_include_name(header_name_buf.as_str(), &mut norm_name)?;
-
-        let lookup_key = self.include_lookup_key(norm_name.as_str(), angled, is_next);
+        let path = normalize_include_name(header_name_buf.as_str(), &mut norm_name)?;
+        let lookup_key = self.include_lookup_key(path, angled, is_next);
 
         // If we already resolved this exact lookup key and the target is `#pragma once` or its
         // include-guard macro is still defined, skip without re-reading!
@@ -2601,7 +2600,7 @@ impl Preprocessor {
 
         // Populate pending search request.
         self.prepare_include_search(
-            norm_name.as_str(),
+            path,
             angled,
             is_next,
             PendingKind::Include { span: hash_span, angled, is_next, key: lookup_key },
@@ -2611,13 +2610,13 @@ impl Preprocessor {
 
     fn prepare_include_search(
         &mut self,
-        name: &str,
+        path: RelPath<'_>,
         angled: bool,
         is_next: bool,
         kind: PendingKind,
     ) -> Result<(), PpError> using alloc: Alloc<'_> {
         self.reads_left = self.reads_left.checked_sub(1).ok_or(SourceError::TooManyFiles)?;
-        let _ = RelPath::new(name)?;
+        let name = path.as_str();
         let limit = PpError::InputLimitExceeded { span: Span::SYNTHETIC };
         self.input_bytes_left = self.input_bytes_left.checked_sub(name.len()).ok_or(limit)?;
         self.pending.clear();
@@ -2680,7 +2679,7 @@ impl Preprocessor {
         Ok(Some(index))
     }
 
-    fn include_lookup_key(&self, name: &str, angled: bool, is_next: bool) -> ContentId {
+    fn include_lookup_key(&self, path: RelPath<'_>, angled: bool, is_next: bool) -> ContentId {
         let mut h = blaze_ids::Hasher::new("blaze-c-front include key");
         h.update(&[u8::from(angled), u8::from(is_next)]);
         if let Some(f) = self.frames.last() {
@@ -2697,7 +2696,7 @@ impl Preprocessor {
                 }
             }
         }
-        h.part(name.as_bytes());
+        h.part(path.as_str().as_bytes());
         h.finish()
     }
 
@@ -3923,8 +3922,8 @@ impl Preprocessor {
                     CompactString::new(),
                     move |s: CompactString| s.drop_with(alloc),
                 );
-                normalize_include_name(name_buf.as_str(), &mut norm)?;
-                let key = self.include_lookup_key(norm.as_str(), angled, is_next);
+                let path = normalize_include_name(name_buf.as_str(), &mut norm)?;
+                let key = self.include_lookup_key(path, angled, is_next);
                 if let Some(present) = self
                     .lookup_has_include(key)
                     .or_else(|| self.lookup_resolved_include(key).map(|_| true))
@@ -3941,7 +3940,7 @@ impl Preprocessor {
                 }
                 // Not yet probed: yield a sans-IO read and resume this exact `#if` line once answered!
                 self.prepare_include_search(
-                    norm.as_str(),
+                    path,
                     angled,
                     is_next,
                     PendingKind::HasInclude { key, resume_offset: line_start_offset },
@@ -4468,17 +4467,15 @@ impl<'src> OffsetLexer<'src> {
 
 /// Normalizes an `#include` path's `./` segments and duplicate `/` while strictly refusing
 /// absolute paths, `\` separators, NUL bytes, or `..` escapes above root (validates as `RelPath`).
-fn normalize_include_name(
-    raw: &str,
-    out: &mut CompactString,
-) -> Result<(), PpError> using alloc: Alloc<'_> {
+/// Borrow canonical input directly. Only rewritten paths need the caller's empty buffer.
+fn normalize_include_name<'a>(
+    raw: &'a str,
+    out: &'a mut CompactString,
+) -> Result<RelPath<'a>, PpError> using alloc: Alloc<'_> {
     // Validate the original prefix before cancelling components. Otherwise
     // "C:/../local.h" could silently turn into a package-relative request.
     match RelPath::new(raw) {
-        Ok(path) => {
-            out.try_push_str(path.as_str())?;
-            return Ok(());
-        }
+        Ok(path) => return Ok(path),
         Err(PlaceError::Parent { .. } | PlaceError::NotCanonical { .. }) => {}
         Err(e) => return Err(PpError::Path(e)),
     }
@@ -4519,8 +4516,7 @@ fn normalize_include_name(
         }
         out.try_push_str(part)?;
     }
-    let _ = RelPath::new(out.as_str())?;
-    Ok(())
+    Ok(RelPath::new(out.as_str())?)
 }
 
 /// Formats `val` in base-10 ASCII into `buf` without allocation.

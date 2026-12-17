@@ -822,6 +822,6 @@ pub(crate) fn emit_reaching<A: Allocator>(
     // row rather than the placed ones: a row the code never reaches only over-aligns it.
     // A row past a page was refused by the pass if placed, and is capped if not.
     let page = blaze_code::record::MOST_PART_ALIGN;
-    out.align = func.datas.iter().fold(CODE_ALIGN, |most, d| most.max(d.align.min(u32::from(page)) as u8));
+    out.align = func.datas.iter().fold(CODE_ALIGN, |most, d| most.max(scalar::u8_or_max(d.align).min(page)));
     Ok(called)
 }

@@ -36,12 +36,12 @@ const V2: u32 = 2;
 /// FP data-processing (1 source): `opcode` 000001 FABS, 000011 FSQRT, 001000 FRINTN,
 /// 001001 FRINTP, 001010 FRINTM, 001011 FRINTZ, 001100 FRINTA.
 pub(crate) const fn fone(opcode: u32, double: bool, rd: Reg, rn: Reg) -> u32 {
-    0x1e20_4000 | ((double as u32) << 22) | (opcode << 15) | (rn << 5) | rd
+    0x1e20_4000 | (if double { 1 << 22 } else { 0 }) | (opcode << 15) | (rn << 5) | rd
 }
 
 /// FP data-processing (3 source), FMADD: `rd = rn * rm + ra`, rounded once.
 pub(crate) const fn fmadd(double: bool, rd: Reg, rn: Reg, rm: Reg, ra: Reg) -> u32 {
-    0x1f00_0000 | ((double as u32) << 22) | (rm << 16) | (ra << 10) | (rn << 5) | rd
+    0x1f00_0000 | (if double { 1 << 22 } else { 0 }) | (rm << 16) | (ra << 10) | (rn << 5) | rd
 }
 
 /// `lsr xd, xn, #shift` (UBFM xd, xn, #shift, #63).

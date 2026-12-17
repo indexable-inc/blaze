@@ -58,7 +58,7 @@ pub struct MFuncSummary {
     pub sp_stores: u32,
     /// Register-to-register move instructions (`mov`, `mov sp`, `fmov` reg, `mov v.16b`).
     pub movs: u32,
-    /// Total allocated virtual registers (`func.vreg_class.len()`).
+    /// Total allocated virtual registers (`func.vreg_class().len()`).
     pub vregs: u32,
 }
 
@@ -66,7 +66,7 @@ pub struct MFuncSummary {
 pub fn summarize_mfunc(func: &MFunc<'_>) -> MFuncSummary {
     let mut summary = MFuncSummary {
         blocks: u32_of(func.block_order.len()),
-        vregs: u32_of(func.vreg_class.len()),
+        vregs: u32_of(func.vreg_class().len()),
         ..MFuncSummary::default()
     };
 
@@ -382,7 +382,7 @@ fn write_reg<W: fmt::Write>(
 ) -> fmt::Result {
     match reg {
         MReg::V(VReg(id)) => {
-            let tag = match func.vreg_class.get(to_idx(id)) {
+            let tag = match func.vreg_class().get(to_idx(id)) {
                 Some(&class) => vreg_class_tag(class),
                 None => "?",
             };
@@ -628,11 +628,11 @@ fn format_annotations<W: fmt::Write>(
         out.write_str("barrier")?;
     }
 
-    let max_notes = func.notes.len();
+    let max_notes = func.notes().len();
     let mut visited: usize = 0;
     let mut cur = func.note_idx.get(idx).copied().unwrap_or(NO_NOTE);
     while cur != NO_NOTE && visited < max_notes {
-        let Some(&note) = func.notes.get(to_idx(cur)) else {
+        let Some(&note) = func.notes().get(to_idx(cur)) else {
             break;
         };
         visited += 1;
@@ -1642,7 +1642,7 @@ fn format_vec_alu<W: fmt::Write>(
             out.write_str(if signed { "s" } else { "u" })?;
             out.write_str(if accumulate { "mlal" } else { "mull" })?;
             out.write_str(if high { "2 " } else { " " })?;
-            let src = if high { arr } else { ["8b", "4h", "2s"][usize::from(elem_size)] };
+            let src = if high { arr } else { *["8b", "4h", "2s"].get(usize::from(elem_size)).ok_or(fmt::Error)? };
             write_vec_reg(func, dst, vec_arr_str(elem_size + 1), out)?;
             out.write_str(", ")?;
             write_vec_reg(func, rn, src, out)?;

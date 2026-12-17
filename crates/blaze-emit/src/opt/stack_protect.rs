@@ -106,10 +106,10 @@ pub(super) fn stack_protector_policy(view: &View<'_>, mode: StackProtectorMode) 
                 }
                 let mut operand = 0;
                 view.each_value(inst, |value| {
-                    let producer = value as usize;
+                    let producer = blaze_own::blaze_int::idx(value);
                     if view.op(producer) == Op::SlotAddr {
                         let slot = view.slots.get(view.operands(producer).slot().index());
-                        if let Some(slot) = slot.filter(|s| s.kind != SlotKind::WorkgroupShared as u8) {
+                        if let Some(slot) = slot.filter(|s| SlotKind::from_byte(s.kind) != Some(SlotKind::WorkgroupShared)) {
                             max_slot_bytes = max_slot_bytes.max(slot.size);
                             let direct_access = (operand == 0 && matches!(op, Op::Load | Op::AtomicLoad))
                                 || (operand == 1 && matches!(op, Op::Store | Op::AtomicStore));
@@ -176,9 +176,9 @@ fn a64_access(code: &mut Vec<u32>, load: bool, reg: enc::Reg, base: enc::Reg, sc
         });
     } else if offset <= 255 {
         code.push(if load {
-            enc::ldur(enc::Size::X, reg, base, offset as i32)
+            enc::ldur(enc::Size::X, reg, base, offset.cast_signed())
         } else {
-            enc::stur(enc::Size::X, reg, base, offset as i32)
+            enc::stur(enc::Size::X, reg, base, offset.cast_signed())
         });
     } else {
         code.push(enc::movz(scratch, offset & 0xffff, 0));
@@ -238,7 +238,7 @@ pub fn finish_aarch64_canary_branches(
         }
     }
     for &branch in branches {
-        code[branch] = enc::b((cold - branch) as i32);
+        *code.get_mut(branch)? = enc::b(i32::try_from(cold.checked_sub(branch)?).ok()?);
     }
     emit_aarch64_fail_block(code, relocs);
     Some(())
@@ -389,7 +389,7 @@ mod tests {
         code.windows(check.len() + 4).enumerate().any(|(at, bytes)| {
             let (prefix, delta) = bytes.split_at(check.len());
             let delta = i32::from_le_bytes(delta.try_into().unwrap());
-            prefix == check && (at + bytes.len()).checked_add_signed(delta as isize) == Some(cold)
+            prefix == check && (at + bytes.len()).checked_add_signed(isize::try_from(delta).expect("branch delta")) == Some(cold)
         })
     }
 
@@ -409,8 +409,8 @@ mod tests {
         assert_eq!(emitted.relocs.len(), 1);
         let reloc = emitted.relocs[0];
         assert_eq!(reloc.kind, RelocKind::GotPc32);
-        assert_eq!(emitted.targets[reloc.target as usize].symbol, blaze_code::record::Symbol::of_name(STACK_CHK_FAIL));
-        let cold = reloc.at as usize - 2;
+        assert_eq!(emitted.targets[crate::scalar::to_idx(reloc.target)].symbol, blaze_code::record::Symbol::of_name(STACK_CHK_FAIL));
+        let cold = crate::scalar::to_idx(reloc.at) - 2;
         assert_eq!(&emitted.code[cold..], &[0xff, 0x15, 0, 0, 0, 0, 0x0f, 0x0b]);
         assert!(checked_return(&emitted.code, 0xf8, cold));
         let at = emitted.code.windows(4).position(|bytes| bytes == [0x4c, 0x8b, 0x5d, 0xf8]).unwrap();
