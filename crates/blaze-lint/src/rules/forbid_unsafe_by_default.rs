@@ -8,7 +8,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::ForbidUnsafeByDefault,
     name: "forbid-unsafe-by-default",
     lint: "forbid_unsafe_by_default",
-    version: 12,
+    version: 13,
     exempt: TestBits::NONE,
     kinds: &[Kind {
         name: "forbid-unsafe-by-default",
@@ -20,8 +20,9 @@ pub(crate) const RULE: Module = Module {
 pub(super) fn is_site(view: &View<'_, '_>, i: usize) -> bool {
     let mut at = i + 1;
     if view.punct(at, b'(') {
-        // Blaze scopes unsafe operations to capabilities, e.g. unsafe(raw_ptr) { ... }.
-        return view.closing(at).is_some_and(|close| view.punct(close + 1, b'{'));
+        // A capability list can qualify either a block or a declaration.
+        let Some(close) = view.closing(at) else { return false };
+        at = close + 1;
     }
     while view.ident(at).is_some_and(|word| word == "auto" || crate::engine::is_fn_modifier(word)) {
         at += 1;
@@ -53,6 +54,10 @@ mod tests {
         let text = "pub comptime unsafe fn f() -> type { unsafe { T } }
             unsafe comptime fn g() -> type { T }";
         assert_eq!(found(rule, text, scope).len(), 3);
+        let scoped = "unsafe(ptr) fn f() { unsafe(ptr) {} }
+            unsafe(ptr) trait T {} unsafe(ptr) impl T for X {}";
+        assert_eq!(found(rule, scoped, scope).len(), 4);
+        assert!(found(rule, "type F = unsafe(ptr) fn(u8);", scope).is_empty());
         let local = r#"#[expect(blaze::forbid_unsafe_by_default, reason = "audited")]
             #[blaze::pure] pub comptime unsafe fn f() -> type { unsafe { T } }
             comptime fn g() -> type { unsafe { U } }"#;

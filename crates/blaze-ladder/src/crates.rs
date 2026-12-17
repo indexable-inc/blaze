@@ -13,16 +13,16 @@
 use core::cell::RefCell;
 use core::fmt;
 
-use blaze_fetch::{FileBytes, PackView};
+use blaze_fetch::{FileBytes, Mode, PackView};
 use blaze_id::{ContentId, CrateItemKey};
 use blaze_mem::{Arena, Frame, Tag};
 use blaze_own::{Alloc, Bump, Erased};
 use blaze_scope::graph::{CrateId, Sysroot};
-use blaze_scope::resolve::{CrateInput, Names, NamesError, SourceTexts, resolve_crates};
+use blaze_scope::resolve::{CrateInput, Found, Names, NamesError, SourceTexts, Unread, resolve_crates};
 use blaze_scope::task::{Par, Scratch, Serial};
 use blaze_scope::units::{edition_of, toolchain_edition, toolchain_unit_hasher};
 use blaze_surface::Edition;
-use blaze_toolchain::{Role, Shelf, ToolchainError, ToolchainId, ToolchainView, UnitKind};
+use blaze_toolchain::{ImplicitSysroot, Role, Shelf, ToolchainError, ToolchainId, ToolchainView, UnitKind};
 use blaze_unit_graph::{Implicit, implicit};
 use edition::PackageEdition;
 
@@ -88,8 +88,8 @@ impl Shelf for DirShelf {
 #[derive(Debug)]
 pub enum CratesError {
     Toolchain(ToolchainError),
-    /// The manifest has no sysroot for [`TRIPLE`].
-    NoTarget,
+    /// The manifest has no sysroot for the requested target.
+    NoTarget { triple: String },
     /// A pack opened and verified but is no pack form (cannot happen after `open_pack`).
     Pack { krate: String },
     /// A toolchain crate's edition is neither a Rust edition (2015..2024) nor a Blaze edition.
@@ -102,7 +102,7 @@ impl fmt::Display for CratesError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             CratesError::Toolchain(e) => write!(f, "{e}"),
-            CratesError::NoTarget => write!(f, "the toolchain holds no sysroot for `{TRIPLE}`"),
+            CratesError::NoTarget { triple } => write!(f, "the toolchain holds no sysroot for `{triple}`"),
             CratesError::Pack { krate } => write!(f, "the toolchain's pack of `{krate}` is no pack"),
             CratesError::Edition { krate, written } => write!(f, "the toolchain crate `{krate}` has the edition `{written}`, neither a Rust edition nor a Blaze edition"),
             CratesError::DependencyNotKept { krate, dep, kind, for_host } => {
@@ -182,8 +182,9 @@ impl Toolchain {
         });
         let bad_unit = || refused(blaze_toolchain::record::RecordRefused::Form { why: "unit index outside target" });
         let view = ToolchainView::open(manifest.as_ref(), id).map_err(refused)?;
-        let sys = blaze_toolchain::sysroot(&view, triple, false).ok_or(CratesError::NoTarget)?;
-        let all: Vec<_> = view.units(triple).ok_or(CratesError::NoTarget)?.collect();
+        let no_target = || CratesError::NoTarget { triple: triple.to_owned() };
+        let sys = blaze_toolchain::sysroot(&view, triple, false).ok_or_else(no_target)?;
+        let all: Vec<_> = view.units(triple).ok_or_else(no_target)?.collect();
         // The closure of bstd, core, alloc, Rust's std and proc_macro over dependencies, by a work
         // list: std because Rust-edition crates name it implicitly, proc_macro for self-compiled proc-macros.
         let mut keep = vec![false; all.len()];
@@ -209,7 +210,7 @@ impl Toolchain {
         }
         let mut cfg: Vec<(String, Option<String>)> = view
             .cfg(triple)
-            .ok_or(CratesError::NoTarget)?
+            .ok_or_else(no_target)?
             .map(|(n, v)| (n.to_owned(), v.map(str::to_owned)))
             .collect();
         cfg.sort_unstable();
@@ -226,22 +227,29 @@ impl Toolchain {
                 .map_err(|_| CratesError::Edition { krate: krate.name.into(), written: krate.edition.into() })?;
             let pack = blaze_toolchain::shelf::open_pack(shelf, id, &krate).map_err(CratesError::Toolchain)?;
             let base = format!("/toolchain/{u}/");
-            let root = if krate.dir.is_empty() || row.root.starts_with(krate.dir) {
-                format!("{base}{}", row.root)
-            } else {
-                format!("{base}{}/{}", krate.dir, row.root)
+            let relative = pack_root(krate.dir, row.root);
+            let identity = UnitIdentity {
+                triple,
+                name: krate.name,
+                version: krate.version,
+                lib: krate.lib,
+                root: &relative,
+                role: krate.role,
+                sysroot: row.sysroot,
+                for_host: row.for_host,
             };
+            let key = unit_key(identity, &krate.pack, row.kind, krate.edition, row.features(), cfg.iter().map(|(n, v)| (n.as_str(), v.as_deref())));
             *slot = units.len();
             units.push(Unit {
                 name: krate.lib.into(),
                 edition,
-                root,
+                root: format!("{base}{relative}"),
                 shown_from: base,
                 features: row.features().map(str::to_owned).collect(),
                 // A proc macro's dependencies are the host's, not in this graph.
                 deps: if proc_macro { Vec::new() } else { row.deps().map(|(n, d)| (n.to_owned(), blaze_own::blaze_int::idx(d))).collect() },
                 implicit,
-                key: CrateItemKey(unit_key(&krate.pack, row.kind, krate.edition, row.features(), cfg.iter().map(|(n, v)| (n.as_str(), v.as_deref())))),
+                key: CrateItemKey(key),
                 pack,
                 role: krate.role,
             });
@@ -267,19 +275,40 @@ impl Toolchain {
     }
 }
 
-/// [`TRIPLE`]'s cfg atoms with no toolchain record open: blaze-scope's target list
-/// (`Cfg::of(&Target::AARCH64_APPLE_DARWIN, ..)`, crates/blaze-scope/src/task/lower.rs), the
-/// one list that names every target atom (`target_pointer_width`, `target_os`, ..). Asserted
-/// equal in triple by the constant's name: [`TRIPLE`] is `aarch64-apple-darwin`.
+/// The host target's cfg atoms when there is no toolchain record open.
 fn target_cfg(alloc: Alloc<'_>) -> Vec<(String, Option<String>)> {
     let target = blaze_scope::task::Target::host();
     let cfg = blaze_scope::task::Cfg::of(&target, &[], alloc);
     cfg.atoms().iter().map(|&(n, v)| (n.to_owned(), v.map(str::to_owned))).collect()
 }
 
+/// Normalize a package-relative or already pack-relative manifest root.
+pub fn pack_root(dir: &str, root: &str) -> String {
+    if dir.is_empty() || root.strip_prefix(dir).is_some_and(|tail| tail.is_empty() || tail.starts_with('/')) {
+        root.to_owned()
+    } else {
+        format!("{dir}/{root}")
+    }
+}
+
+/// A pack can contain many crates. The unit's mount index is local to the
+/// manifest, so only its path within the pack enters the key.
+#[derive(Clone, Copy)]
+struct UnitIdentity<'a> {
+    triple: &'a str,
+    name: &'a str,
+    version: &'a str,
+    lib: &'a str,
+    root: &'a str,
+    role: Role,
+    sysroot: ImplicitSysroot,
+    for_host: bool,
+}
+
 /// A unit's key combines its toolchain identity with its sorted target cfg
 /// (Rule 21: covers `ToolchainView::cfg`).
 fn unit_key<'f, 'c>(
+    unit: UnitIdentity<'_>,
     pack: &[u8; 32],
     kind: UnitKind,
     written: &str,
@@ -287,18 +316,20 @@ fn unit_key<'f, 'c>(
     cfg: impl Iterator<Item = (&'c str, Option<&'c str>)>,
 ) -> ContentId {
     let mut hasher = toolchain_unit_hasher(pack, kind, written, features);
-    hasher.update(&[0xff]);
+    hasher.update(&[0xfe, unit.role.byte(), unit.sysroot.byte(), u8::from(unit.for_host)]);
+    for field in [unit.triple, unit.name, unit.version, unit.lib, unit.root] {
+        hasher.part(field.as_bytes());
+    }
     for (name, value) in cfg {
-        hasher.update(name.as_bytes());
+        hasher.part(name.as_bytes());
         match value {
             Some(val) => {
-                hasher.update(&[1]).update(val.as_bytes());
+                hasher.update(&[1]).part(val.as_bytes());
             }
             None => {
                 hasher.update(&[0]);
             }
         }
-        hasher.update(&[0]);
     }
     hasher.finish()
 }
@@ -322,25 +353,131 @@ impl<T> core::ops::Deref for Shared<'_, T> {
 /// The texts `resolve_crates` reads: the program's files, then each unit's pack.
 pub struct Texts<'t> {
     user: &'t [(String, String)],
-    packs: Shared<'t, PackView<'t>>,
+    packs: Shared<'t, (&'t str, PackView<'t>)>,
     arena: &'t Arena,
+    // The item include host still takes Option. Keep its first read failure
+    // until the enclosing solve can return a typed SourceUnread.
+    failed: std::sync::OnceLock<(usize, String, String)>,
+}
+
+impl<'t> Texts<'t> {
+    fn resolving<T>(&'t self, crates: &[CrateInput<'t>], solve: impl FnOnce(&Self) -> T) -> Result<T, NamesError<'t>> {
+        // A speculative or concurrent solve must not poison any other solve.
+        let texts = Texts { user: self.user, packs: Shared::Borrowed(&self.packs), arena: self.arena, failed: std::sync::OnceLock::new() };
+        let result = solve(&texts);
+        if let Some((index, path, why)) = texts.failed.into_inner() {
+            let krate = crates.get(index).map_or("<unknown crate>", |input| input.name);
+            return Err(NamesError::SourceUnread { krate, error: self.unread(&path, &why) });
+        }
+        Ok(result)
+    }
+
+    fn table_read<T>(&self, krate: usize, found: Found<T, Unread<'t>>) -> Option<T> {
+        match found.known() {
+            Ok(value) => value,
+            Err(error) => {
+                self.failed.get_or_init(|| (krate, error.path.to_owned(), error.why.to_string()));
+                None
+            }
+        }
+    }
+
+    fn unread(&self, path: &str, message: &str) -> Unread<'t> {
+        let local = self.arena.local();
+        let why: &'t str = local.alloc_str(message);
+        Unread { path: local.alloc_str(path), why: local.alloc(why) }
+    }
+
+    fn user_text(&self, path: &str) -> Found<&'t str, Unread<'t>> {
+        Found::of_table(self.user.iter().find(|(p, _)| p == path).map(|(_, t)| t.as_str()))
+    }
 }
 
 impl<'t> SourceTexts<'t> for Texts<'t> {
-    fn read(&self, krate: usize, path: &str) -> Option<&'t str> {
-        if krate == 0 {
-            return self.user.iter().find(|(p, _)| p == path).map(|(_, t)| t.as_str());
-        }
-        let rest = path.strip_prefix("/toolchain/")?;
-        let (_, inner) = rest.split_once('/')?;
-        let entry = self.packs.get(krate - 1)?.find_entry(inner)?;
+    fn dir_modules(&self, krate: usize, root: &str) -> Result<Option<&'t [&'t str]>, Unread<'t>> {
         let local = self.arena.local();
-        match entry.read_in(&local).ok()? {
-            FileBytes::Borrowed(bytes) => core::str::from_utf8(bytes).ok(),
-            FileBytes::Owned(bytes) => {
-                let text = core::str::from_utf8(bytes.as_slice()).ok()?;
-                Some(local.alloc_str(text))
+        let mut files: Vec<&'t str> = Vec::new();
+        let (prefix, entry) = root.split_at(root.rfind('/').map_or(0, |at| at + 1));
+        let mut add = |path: &str| {
+            if path != entry && path.ends_with(".rs") {
+                // Discovery strips one layout prefix, even for a literal child named src.
+                files.push(local.alloc_str(&format!("src/{path}")));
             }
+        };
+        if krate == 0 {
+            for (path, _) in self.user {
+                if let Some(relative) = path.strip_prefix(prefix) {
+                    add(relative);
+                }
+            }
+        } else {
+            let Some((mount, view)) = self.packs.get(krate - 1) else {
+                return Err(self.unread(root, "no pack for crate"));
+            };
+            let prefix = prefix.strip_prefix(*mount).ok_or_else(|| self.unread(root, "root outside crate mount"))?;
+            // A shared tree pack can contain the whole toolchain. Seek to the
+            // first row of this directory and visit just its metadata.
+            let row = |at| view.try_entry(at).map_err(|err| self.unread(root, &format!("pack entry {at}: {err:?}")));
+            let mut low = 0;
+            let mut high = view.len();
+            while low < high {
+                let mid = low + (high - low) / 2;
+                if row(mid)?.path < prefix {
+                    low = mid + 1;
+                } else {
+                    high = mid;
+                }
+            }
+            for at in low..view.len() {
+                let file = row(at)?;
+                let Some(path) = file.path.strip_prefix(prefix) else { break };
+                match file.mode {
+                    Mode::File | Mode::Exec => add(path),
+                    Mode::Link | Mode::Submodule => {}
+                }
+            }
+        }
+        Ok(Some(local.alloc_slice_copy(&files)))
+    }
+
+    fn read(&self, krate: usize, path: &str) -> Option<&'t str> {
+        self.table_read(krate, self.source(krate, path))
+    }
+
+    fn read_data(&self, krate: usize, from: &str, path: &str) -> Option<&'t [u8]> {
+        self.table_read(krate, self.source_data(krate, from, path))
+    }
+
+    fn source(&self, krate: usize, path: &str) -> Found<&'t str, Unread<'t>> {
+        if krate == 0 {
+            return self.user_text(path);
+        }
+        match self.source_data(krate, path, path) {
+            Found::Known(bytes) => match core::str::from_utf8(bytes) {
+                Ok(text) => Found::Known(text),
+                Err(err) => Found::Unknown(self.unread(path, &err.to_string())),
+            },
+            Found::Absent => Found::Absent,
+            Found::Unknown(err) => Found::Unknown(err),
+        }
+    }
+
+    fn source_data(&self, krate: usize, _from: &str, path: &str) -> Found<&'t [u8], Unread<'t>> {
+        if krate == 0 {
+            return self.user_text(path).map(str::as_bytes);
+        }
+        let Some((mount, view)) = self.packs.get(krate - 1) else {
+            return Found::Unknown(self.unread(path, "no pack for crate"));
+        };
+        let Some(inner) = path.strip_prefix(*mount) else { return Found::Absent };
+        let local = self.arena.local();
+        match view.read(inner, &local) {
+            Ok(Some(file)) => match file.bytes {
+                FileBytes::Borrowed(bytes) => Found::Known(bytes),
+                FileBytes::Owned(bytes) => Found::Known(local.alloc_slice_copy(bytes.as_slice())),
+            },
+            Ok(None) => Found::Absent,
+            Err(err) => Found::Unknown(self.unread(path, &format!("{err:?}"))),
         }
     }
 }
@@ -387,7 +524,8 @@ impl<'t> Inputs<'t> {
     pub fn new(user: &'t UserCrate<'t>, tc: &'t Toolchain) -> Result<Inputs<'t>, CratesError> {
         let mut packs = Vec::with_capacity(tc.units.len());
         for u in &tc.units {
-            packs.push(PackView::open_verified(u.pack.as_ref()).map_err(|_| CratesError::Pack { krate: u.name.clone() })?);
+            let pack = PackView::open_verified(u.pack.as_ref()).map_err(|_| CratesError::Pack { krate: u.name.clone() })?;
+            packs.push((u.shown_from.as_str(), pack));
         }
         let role = |r: Role| {
             tc.units
@@ -413,7 +551,7 @@ impl<'t> Inputs<'t> {
         // The program crate's `cfg(panic)` is its inputs' strategy; the toolchain's crates keep
         // the strategy their records were cut under (the target list's), as Rust does with std.
         Ok(Inputs {
-            texts: Texts { user: user.files, packs: Shared::Owned(packs), arena: &tc.arena },
+            texts: Texts { user: user.files, packs: Shared::Owned(packs), arena: &tc.arena, failed: std::sync::OnceLock::new() },
             program_cfg: Shared::Owned(tc.program_cfg(user.panic)),
             features: Shared::Owned(features),
             cfgs: Shared::Owned(cfgs),
@@ -475,13 +613,14 @@ impl<'t> Inputs<'t> {
     /// [`Inputs::resolve`] under the caller's `par` (one that asks for each crate's names
     /// groups, `Par::names_groups`).
     pub fn resolve_with<P: blaze_scope::task::Par>(&'t self, crates: &[CrateInput<'t>], par: &P, bump: Bump<'t>) -> Result<Names<'t>, NamesError<'t>> {
-        resolve_crates(crates, self.sysroot, &self.texts, par, bump)
+        self.texts.resolving(crates, |texts| resolve_crates(crates, self.sysroot, texts, par, bump))?
     }
 
     /// The names with `roots` (crate indices) solved whole and every other crate's groups on
     /// demand (E13, blaze-scope cells/lazy_deps.rs).
     pub fn names_on_demand(&'t self, crates: &[CrateInput<'t>], roots: &[usize], bump: Bump<'t>) -> Result<blaze_scope::NamesOnDemand<'t>, blaze_scope::NamesOnDemandError<'t>> {
-        blaze_scope::names_on_demand(crates, self.sysroot, &self.texts, roots, bump)
+        self.texts.resolving(crates, |texts| blaze_scope::names_on_demand(crates, self.sysroot, texts, roots, bump))
+            .map_err(blaze_scope::NamesOnDemandError::Names)?
     }
 }
 
@@ -550,11 +689,45 @@ impl Par for ScratchSerial {
 #[cfg(test)]
 mod tests {
     use blaze_own::cap::Vec;
-    use blaze_toolchain::{ToolchainView, UnitKind};
+    use blaze_scope::resolve::{Found, SourceTexts};
+    use blaze_toolchain::{ImplicitSysroot, Role, ToolchainView, UnitKind};
     use blaze_toolchain::record::{TargetIn, write};
 
-    use super::unit_key;
+    use super::{UnitIdentity, pack_root, unit_key};
     use crate::guarded::{dedup_sorted, guard};
+
+    const CORE: UnitIdentity<'static> = UnitIdentity {
+        triple: "aarch64-apple-darwin",
+        name: "core",
+        version: "0.0.0",
+        lib: "core",
+        root: "core/src/lib.rs",
+        role: Role::Core,
+        sysroot: ImplicitSysroot::None,
+        for_host: false,
+    };
+
+    #[test]
+    fn shared_pack_distinguishes_units_even_with_identical_cfg_and_features() {
+        let key = |unit| unit_key(unit, &[42; 32], UnitKind::Lib, "2024", core::iter::empty(), core::iter::empty());
+        let alloc = UnitIdentity { name: "alloc", lib: "alloc", root: "alloc/src/lib.rs", role: Role::Alloc, sysroot: ImplicitSysroot::Core, ..CORE };
+        for other in [
+            alloc,
+            UnitIdentity { triple: "aarch64-unknown-linux-gnu", ..CORE },
+            UnitIdentity { name: alloc.name, ..CORE },
+            UnitIdentity { version: "0.0.1", ..CORE },
+            UnitIdentity { lib: alloc.lib, ..CORE },
+            UnitIdentity { root: alloc.root, ..CORE },
+            UnitIdentity { role: alloc.role, ..CORE },
+            UnitIdentity { sysroot: alloc.sysroot, ..CORE },
+            UnitIdentity { for_host: true, ..CORE },
+        ] {
+            assert_ne!(key(CORE), key(other));
+        }
+        assert_eq!(pack_root("core", CORE.root), CORE.root);
+        assert_eq!(pack_root("core", "src/lib.rs"), CORE.root);
+        assert_eq!(pack_root("core", "core2/lib.rs"), "core/core2/lib.rs");
+    }
 
     #[test]
     fn unit_key_covers_edition_kind_and_target_cfg() -> Result<(), &'static str> {
@@ -584,9 +757,9 @@ mod tests {
 
         let mac_atoms = sorted_cfg("aarch64-apple-darwin")?;
         let linux_atoms = sorted_cfg("aarch64-unknown-linux-gnu")?;
-        let mac = |kind, written: &str| unit_key(&pack, kind, written, feats.iter().copied(), mac_atoms.0.iter().copied());
+        let mac = |kind, written: &str| unit_key(CORE, &pack, kind, written, feats.iter().copied(), mac_atoms.0.iter().copied());
         let mac_key = mac(UnitKind::Lib, "2024");
-        let linux_key = unit_key(&pack, UnitKind::Lib, "2024", feats.iter().copied(), linux_atoms.0.iter().copied());
+        let linux_key = unit_key(CORE, &pack, UnitKind::Lib, "2024", feats.iter().copied(), linux_atoms.0.iter().copied());
 
         // Deterministic for identical inputs.
         assert_eq!(mac_key, mac(UnitKind::Lib, "2024"));
@@ -596,9 +769,49 @@ mod tests {
         assert_ne!(mac_key, linux_key, "target cfg must enter Toolchain unit_key");
         // Flag (`None`) vs empty value (`Some("")`) hash distinctly.
         assert_ne!(
-            unit_key(&pack, UnitKind::Lib, "2024", feats.iter().copied(), [("custom_flag", None)].into_iter()),
-            unit_key(&pack, UnitKind::Lib, "2024", feats.iter().copied(), [("custom_flag", Some(""))].into_iter()),
+            unit_key(CORE, &pack, UnitKind::Lib, "2024", feats.iter().copied(), [("custom_flag", None)].into_iter()),
+            unit_key(CORE, &pack, UnitKind::Lib, "2024", feats.iter().copied(), [("custom_flag", Some(""))].into_iter()),
         );
+        Ok(())
+    }
+
+    #[test]
+    fn directory_inventory_stays_under_the_root_and_data_preserves_non_utf8() -> Result<(), &'static str> {
+        let alloc = blaze_own::testing::heap().alloc();
+        let limits = blaze_fetch::pack::Limits { most_files: 16, most_bytes: 1 << 16, most_path: 128 };
+        let mut builder = blaze_fetch::pack::Builder::new(blaze_fetch::pack::Kind::Tree, [3; 32], limits, 0, alloc).map_err(|_| "pack builder")?;
+        for path in ["before.rs", "src/lib.rs", "src/src/nested.rs", "src2/other.rs"] {
+            builder.file(path, blaze_fetch::Mode::File, b"").map_err(|_| "pack source")?;
+        }
+        builder.file("src/data.bin", blaze_fetch::Mode::File, &[0xff]).map_err(|_| "pack data")?;
+        builder.file("src/vendor", blaze_fetch::Mode::Submodule, &[7; 20]).map_err(|_| "pack submodule")?;
+        let bytes = builder.finish().map_err(|_| "pack finish")?;
+        let pack = blaze_fetch::PackView::open(bytes.as_slice()).map_err(|_| "pack open")?;
+        let packs = [("/toolchain/5/", pack)];
+        let user = [
+            ("/p/src/main.rs".to_owned(), String::new()),
+            ("/p/src/child.rs".to_owned(), String::new()),
+            ("/p/src2/other.rs".to_owned(), String::new()),
+        ];
+        let arena = super::Arena::new(super::Tag::Other);
+        let texts = super::Texts { user: &user, packs: super::Shared::Borrowed(&packs), arena: &arena, failed: std::sync::OnceLock::new() };
+        let root = "/toolchain/5/src/lib.rs";
+        let data = "/toolchain/5/src/data.bin";
+        let inventory = texts.dir_modules(0, "/p/src/main.rs").map_err(|_| "user inventory")?.ok_or("missing user inventory")?;
+        assert_eq!(inventory, &["src/child.rs"]);
+        let inventory = texts.dir_modules(1, root).map_err(|_| "pack inventory")?.ok_or("missing pack inventory")?;
+        assert_eq!(inventory, &["src/src/nested.rs"]);
+        assert!(matches!(texts.source(1, data), Found::Unknown(err) if err.path == data));
+        assert!(matches!(texts.source_data(1, root, data), Found::Known(bytes) if bytes == &[0xff]));
+        let unread = "/toolchain/5/src/vendor/item.rs";
+        assert!(matches!(texts.source_data(1, root, unread), Found::Unknown(err) if err.path == unread));
+        assert!(matches!(texts.source(1, unread), Found::Unknown(err) if err.path == unread));
+        assert!(matches!(texts.source(1, "/toolchain/5/src/missing.rs"), Found::Absent));
+        assert!(matches!(texts.resolving(&[], |files| files.read(1, data)),
+            Err(super::NamesError::SourceUnread { error, .. }) if error.path == data));
+        assert!(matches!(texts.resolving(&[], |files| files.read_data(1, root, unread)),
+            Err(super::NamesError::SourceUnread { error, .. }) if error.path == unread));
+        assert!(matches!(texts.resolving(&[], |files| files.read(1, "/toolchain/5/src/missing.rs")), Ok(None)));
         Ok(())
     }
 
@@ -665,8 +878,13 @@ mod tests {
 
         let ok_id = write_manifest("blaze-2026.11")?;
         let mut shelf = super::DirShelf::new(dir.to_string_lossy().into_owned());
+        let missing = super::Toolchain::open_target(&mut shelf, ok_id, "other-target").err().ok_or("missing target must fail")?;
+        assert_eq!(missing.to_string(), "the toolchain holds no sysroot for `other-target`");
         let tc = super::Toolchain::open_target(&mut shelf, ok_id, "aarch64-unknown-linux-gnu")
             .map_err(|_| "blaze-2026.11 toolchain crate must open")?;
+        let core = tc.units.iter().find(|u| u.name == "core").ok_or("core unit missing")?;
+        let alloc = tc.units.iter().find(|u| u.name == "alloc").ok_or("alloc unit missing")?;
+        assert_ne!(core.key, alloc.key, "shared pack must not alias crates");
         let ecs = tc.units.iter().find(|u| u.name == "blaze_ecs").ok_or("blaze_ecs unit missing")?;
         assert_eq!(ecs.edition, blaze_surface::Edition::E2024);
         assert!(matches!(ecs.implicit.prelude, blaze_unit_graph::Prelude::Blaze(_)));

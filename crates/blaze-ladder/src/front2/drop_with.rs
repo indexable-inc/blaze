@@ -29,9 +29,6 @@ pub const MAX_DELEGATES: usize = 8;
 /// Maximum recursion depth for composite `DropWith` wrappers (`Option<T>`, `Result<T, E>`, `(T, U)`).
 const MAX_DELEGATE_DEPTH: u32 = 8;
 
-/// Maximum recursion depth for structural composite auto-`DropWith` elaboration.
-const MAX_STRUCTURAL_DEPTH: u32 = 16;
-
 /// Maximum recursion depth for structural `PTy` unification / comparison.
 const MAX_TY_DEPTH: u32 = 64;
 
@@ -67,9 +64,8 @@ pub struct ImplPattern {
     pub self_ty: tc::PTy,
     /// The impl's `C` argument in `DropWith<C>`, in `store_tys`.
     pub ctx_ty: tc::PTy,
-    /// When `ctx_ty` is a bare `PNode::Param(c)` (e.g. `impl<T: DropWith<C>, C> DropWith<C> for
-    /// Option<T>`), up to [`MAX_DELEGATES`] inner delegated types (`T`, `U`, ...) from
-    /// `where Inner: DropWith<C>` clauses, in `store_tys`.
+    /// Every `Inner` in a `where Inner: DropWith<C>` clause sharing the header's context.
+    /// Extraction rejects a header whose obligations do not fit.
     pub delegates: [Option<tc::PTy>; MAX_DELEGATES],
 }
 
@@ -118,26 +114,36 @@ pub fn extract_pattern(
     self_ty: tc::PTy,
     trait_args: tc::ArgsAfterSelf,
     clauses: &[tc::PClause],
-) -> Option<ImplPattern> {
-    let args = store_tys.list(trait_args.list()).ok()?;
-    let &ctx_ty = args.first()?;
+) -> Result<ImplPattern, tc::CheckError> {
+    let malformed = |column: &'static str, list: tc::List| tc::CheckError::Malformed(tc::Malformed::List {
+        column, start: list.start, len: list.len,
+    });
+    let args = trait_args.list();
+    let &[ctx_ty] = store_tys.list(args)? else {
+        return Err(malformed("DropWith context", args));
+    };
     let mut delegates = [None; MAX_DELEGATES];
-    let mut count = 0usize;
+    let mut slots = delegates.iter_mut();
     for clause in clauses {
-        if let tc::PClause::Trait { trait_, args: cargs } = *clause {
-            if trait_ == drop_with_tr {
-                if let Ok(&[inner, context, ..]) = store_tys.list(cargs) {
-                    if ptys_equal(store_tys, context, store_tys, ctx_ty, 0) {
-                        if let Some(slot) = delegates.get_mut(count) {
-                            *slot = Some(inner);
-                            count += 1;
-                        }
-                    }
-                }
-            }
+        let tc::PClause::Trait { trait_, args } = *clause else { continue };
+        if trait_ != drop_with_tr {
+            continue;
+        }
+        let &[inner, context] = store_tys.list(args)? else {
+            return Err(malformed("DropWith delegate arguments", args));
+        };
+        if context == ctx_ty || ptys_equal(store_tys, context, store_tys, ctx_ty, 0) {
+            let Some(slot) = slots.next() else {
+                return Err(tc::CheckError::Malformed(tc::Malformed::List {
+                    column: "DropWith delegates",
+                    start: u32::try_from(MAX_DELEGATES).map_err(|_| tc::CheckError::Limit(tc::Limit::Table))?,
+                    len: 1,
+                }));
+            };
+            *slot = Some(inner);
         }
     }
-    Some(ImplPattern { generics, self_ty, ctx_ty, delegates })
+    Ok(ImplPattern { generics, self_ty, ctx_ty, delegates })
 }
 
 /// The impl-bucket [`tc::Shape`] of `ty` in `tys`, if `ty` can have a `DropWith` impl.
@@ -170,7 +176,162 @@ pub fn peel_binding_ty(tys: tc::PTys<'_>, ty: tc::PTy) -> (tc::PTy, BindingForm)
     }
 }
 
-/// Structural equality between two `PTy` handles in `tys_a` and `tys_b`.
+/// Compare node identity and pair children in structural order. Both unification and
+/// instantiated equality use the same headers (including record schemas, fn ABI and safety).
+fn compare_nodes(
+    left: &tc::PTys<'_>,
+    a: tc::PNode,
+    right: &tc::PTys<'_>,
+    b: tc::PNode,
+    mut child: impl FnMut(tc::PTy, tc::PTy) -> bool,
+) -> bool {
+    use tc::PNode as N;
+    if tc::node_shape(a) != tc::node_shape(b) {
+        return false;
+    }
+    let (la, lb) = match (a, b) {
+        (N::Ref(_, x), N::Ref(_, y)) | (N::Ptr(_, x), N::Ptr(_, y))
+        | (N::OutRef(x), N::OutRef(y)) | (N::Slice(x), N::Slice(y))
+        | (N::ConstValue { ty: x, .. }, N::ConstValue { ty: y, .. }) => return child(x, y),
+        (N::Array(x, n), N::Array(y, m)) => return child(x, y) && child(n, m),
+        (N::Tuple(x), N::Tuple(y)) | (N::Adt(_, x), N::Adt(_, y))
+        | (N::Record(_, x), N::Record(_, y)) | (N::Union(x), N::Union(y))
+        | (N::FnPtr(x, _), N::FnPtr(y, _)) | (N::Opaque(_, x), N::Opaque(_, y)) => (x, y),
+        (N::Bool | N::Char | N::Str | N::Never | N::Int(_) | N::Uint(_)
+        | N::Float(_) | N::Param(_) | N::ConstParam(_), _) => return true,
+        (N::Tuple(..) | N::Record(..) | N::Union(..) | N::Ref(..) | N::OutRef(..)
+        | N::Ptr(..) | N::Array(..) | N::Slice(..) | N::Pat(..) | N::Adt(..)
+        | N::FnDef(..) | N::FnPtr(..) | N::Closure { .. } | N::Future(..)
+        | N::Coroutine { .. } | N::Alias { .. } | N::Opaque(..) | N::Infer | N::Error
+        | N::ConstValue { .. } | N::Dynamic(..) | N::ExTrait(..) | N::ExProj { .. }
+        | N::ExAuto(..) | N::Foreign(..), _) => return false,
+    };
+    let (Ok(xs), Ok(ys)) = (left.list(la), right.list(lb)) else { return false };
+    xs.iter().zip(ys).all(|(&x, &y)| child(x, y))
+}
+
+/// A parameter of an impl belongs to that impl's own environment. After substitution
+/// a parameter in the replacement belongs to the body and must never be substituted again.
+#[derive(Clone, Copy)]
+struct Env<'a> {
+    tys: &'a tc::PTys<'a>,
+    subst: Option<(&'a tc::PTys<'a>, &'a [Option<tc::PTy>; MAX_IMPL_PARAMS])>,
+}
+
+impl<'a> Env<'a> {
+    fn read(self, ty: tc::PTy) -> Option<(Self, tc::PNode)> {
+        let node = *self.tys.get(ty)?;
+        if let Some((body, subst)) = self.subst {
+            if let tc::PNode::Param(i) | tc::PNode::ConstParam(i) = node {
+                if let Some(bound) = *subst.get(blaze_own::blaze_int::idx(i))? {
+                    return Some((Self { tys: body, subst: None }, *body.get(bound)?));
+                }
+            }
+        }
+        Some((self, node))
+    }
+
+    fn equal(
+        self, a: tc::PTy, other: Self, b: tc::PTy, depth: u32,
+        renaming: &mut [Option<u32>; MAX_IMPL_PARAMS],
+    ) -> bool {
+        use tc::PNode::{ConstParam, Param};
+        if depth > MAX_TY_DEPTH {
+            return false;
+        }
+        let (Some((left, x)), Some((right, y))) = (self.read(a), other.read(b)) else {
+            return false;
+        };
+        // Free impl parameters can have different ordinals. Keep their correspondence
+        // one-to-one so Ctx<A, A> never compares equal to Ctx<B, C> or a body parameter.
+        if left.subst.is_some() && matches!(x, Param(_) | ConstParam(_))
+            || right.subst.is_some() && matches!(y, Param(_) | ConstParam(_))
+        {
+            if left.subst.is_none() || right.subst.is_none() {
+                return false;
+            }
+            let ((Param(i), Param(j)) | (ConstParam(i), ConstParam(j))) = (x, y) else {
+                return false;
+            };
+            let index = blaze_own::blaze_int::idx(i);
+            let already_used = renaming.contains(&Some(j));
+            let Some(slot) = renaming.get_mut(index) else { return false };
+            if already_used || slot.is_some() {
+                return *slot == Some(j);
+            }
+            *slot = Some(j);
+            return true;
+        }
+        compare_nodes(left.tys, x, right.tys, y, |p, q| left.equal(p, right, q, depth + 1, renaming))
+    }
+}
+
+impl MatchedNeed {
+    // Keep this need if it is an instance of the other pattern. Captures are
+    // store handles in this need's environment, never body substitutions.
+    fn refine(
+        &mut self, a: tc::PTy, other: &Self, b: tc::PTy,
+        store: tc::PTys<'_>, body: tc::PTys<'_>,
+        captures: &mut [Option<tc::PTy>; MAX_IMPL_PARAMS], depth: u32,
+    ) -> bool {
+        use tc::PNode::{ConstParam, Param};
+        if depth > MAX_TY_DEPTH {
+            return false;
+        }
+        let (Some(&x), Some(&y)) = (store.get(a), store.get(b)) else { return false };
+        if let Param(i) | ConstParam(i) = y {
+            let index = blaze_own::blaze_int::idx(i);
+            let Some(bound) = other.subst.get(index) else { return false };
+            if let Some(value) = *bound {
+                return unify_pattern(store, a, body, value, &mut self.subst, depth);
+            }
+            let Some(slot) = captures.get_mut(index) else { return false };
+            if let Some(prev) = *slot {
+                // Repeated captures refer to the same impl, so renaming must be identity.
+                let env = Env { tys: &store, subst: Some((&body, &self.subst)) };
+                let mut ordinals = 0u32..;
+                let mut identity = core::array::from_fn(|_| ordinals.next());
+                return env.equal(prev, env, a, depth, &mut identity);
+            }
+            *slot = Some(a);
+            return true;
+        }
+        if matches!(x, Param(_) | ConstParam(_)) {
+            let left = Env { tys: &store, subst: Some((&body, &self.subst)) };
+            let right = Env { tys: &store, subst: Some((&body, &other.subst)) };
+            return left.equal(a, right, b, depth, &mut [None; MAX_IMPL_PARAMS]);
+        }
+        compare_nodes(&store, x, &store, y, |p, q| {
+            self.refine(p, other, q, store, body, captures, depth + 1)
+        })
+    }
+
+    pub(super) fn same_context(&self, other: &Self, store: tc::PTys<'_>, body: tc::PTys<'_>) -> bool {
+        if self.kind != other.kind {
+            return false;
+        }
+        let left = Env { tys: &store, subst: Some((&body, &self.subst)) };
+        let right = Env { tys: &store, subst: Some((&body, &other.subst)) };
+        left.equal(self.base_pat, right, other.base_pat, 0, &mut [None; MAX_IMPL_PARAMS])
+    }
+
+    // Intersection is stricter than choosing a compatible pair. Keep the more
+    // specific bound so a later delegate or lexical binding must still satisfy it.
+    fn intersect(self, other: Self, store: tc::PTys<'_>, body: tc::PTys<'_>) -> Option<Self> {
+        if self.kind != other.kind {
+            return None;
+        }
+        for (mut need, pattern) in [(self, other), (other, self)] {
+            let mut captures = [None; MAX_IMPL_PARAMS];
+            if need.refine(need.base_pat, &pattern, pattern.base_pat, store, body, &mut captures, 0) {
+                return Some(need);
+            }
+        }
+        None
+    }
+}
+
+/// Structural equality between two portable type tables.
 pub fn ptys_equal(
     tys_a: tc::PTys<'_>,
     a: tc::PTy,
@@ -178,85 +339,12 @@ pub fn ptys_equal(
     b: tc::PTy,
     depth: u32,
 ) -> bool {
-    if depth > MAX_TY_DEPTH {
-        return false;
-    }
-    let (Ok(na), Ok(nb)) = (tys_a.node(a), tys_b.node(b)) else {
-        return false;
-    };
-    match (na, nb) {
-        (tc::PNode::Bool, tc::PNode::Bool)
-        | (tc::PNode::Char, tc::PNode::Char)
-        | (tc::PNode::Str, tc::PNode::Str)
-        | (tc::PNode::Never, tc::PNode::Never) => true,
-        (tc::PNode::Int(x), tc::PNode::Int(y)) => x == y,
-        (tc::PNode::Uint(x), tc::PNode::Uint(y)) => x == y,
-        (tc::PNode::Float(x), tc::PNode::Float(y)) => x == y,
-        (tc::PNode::Param(x), tc::PNode::Param(y)) => x == y,
-        (tc::PNode::ConstParam(x), tc::PNode::ConstParam(y)) => x == y,
-        (
-            tc::PNode::ConstValue { ty: ta, bits: ba },
-            tc::PNode::ConstValue { ty: tb, bits: bb },
-        ) => ba == bb && ptys_equal(tys_a, ta, tys_b, tb, depth + 1),
-        (tc::PNode::Ref(ma, ia), tc::PNode::Ref(mb, ib))
-        | (tc::PNode::Ptr(ma, ia), tc::PNode::Ptr(mb, ib)) => {
-            ma == mb && ptys_equal(tys_a, ia, tys_b, ib, depth + 1)
-        }
-        (tc::PNode::Slice(ia), tc::PNode::Slice(ib)) => ptys_equal(tys_a, ia, tys_b, ib, depth + 1),
-        (tc::PNode::Array(ea, ca), tc::PNode::Array(eb, cb)) => {
-            ptys_equal(tys_a, ea, tys_b, eb, depth + 1)
-                && ptys_equal(tys_a, ca, tys_b, cb, depth + 1)
-        }
-        (tc::PNode::Adt(ka, la), tc::PNode::Adt(kb, lb)) => {
-            if ka != kb {
-                return false;
-            }
-            let (Ok(sa), Ok(sb)) = (tys_a.list(la), tys_b.list(lb)) else {
-                return false;
-            };
-            sa.len() == sb.len()
-                && sa
-                    .iter()
-                    .zip(sb.iter())
-                    .all(|(&x, &y)| ptys_equal(tys_a, x, tys_b, y, depth + 1))
-        }
-        (tc::PNode::Tuple(la), tc::PNode::Tuple(lb)) => {
-            let (Ok(sa), Ok(sb)) = (tys_a.list(la), tys_b.list(lb)) else {
-                return false;
-            };
-            sa.len() == sb.len()
-                && sa
-                    .iter()
-                    .zip(sb.iter())
-                    .all(|(&x, &y)| ptys_equal(tys_a, x, tys_b, y, depth + 1))
-        }
-        (tc::PNode::Opaque(ka, la), tc::PNode::Opaque(kb, lb)) => {
-            if ka != kb {
-                return false;
-            }
-            let (Ok(sa), Ok(sb)) = (tys_a.list(la), tys_b.list(lb)) else {
-                return false;
-            };
-            sa.len() == sb.len()
-                && sa
-                    .iter()
-                    .zip(sb.iter())
-                    .all(|(&x, &y)| ptys_equal(tys_a, x, tys_b, y, depth + 1))
-        }
-        (tc::PNode::Bool | tc::PNode::Char | tc::PNode::Int(..) | tc::PNode::Uint(..)
-        | tc::PNode::Float(..) | tc::PNode::Str | tc::PNode::Never | tc::PNode::Tuple(..)
-        | tc::PNode::Record(..) | tc::PNode::Union(..) | tc::PNode::Ref(..) | tc::PNode::OutRef(..)
-        | tc::PNode::Ptr(..) | tc::PNode::Array(..) | tc::PNode::Slice(..) | tc::PNode::Pat(..)
-        | tc::PNode::Adt(..) | tc::PNode::FnDef(..) | tc::PNode::FnPtr(..) | tc::PNode::Closure { .. }
-        | tc::PNode::Future(..) | tc::PNode::Coroutine { .. } | tc::PNode::Param(..) | tc::PNode::Alias { .. }
-        | tc::PNode::Opaque(..) | tc::PNode::Infer | tc::PNode::Error | tc::PNode::ConstValue { .. }
-        | tc::PNode::ConstParam(..) | tc::PNode::Dynamic(..) | tc::PNode::ExTrait(..) | tc::PNode::ExProj { .. }
-        | tc::PNode::ExAuto(..) | tc::PNode::Foreign(..), _) => false,
-    }
+    let left = Env { tys: &tys_a, subst: None };
+    let right = Env { tys: &tys_b, subst: None };
+    left.equal(a, right, b, depth, &mut [None; MAX_IMPL_PARAMS])
 }
 
-/// Unifies pattern `pat` (in `pat_tys`, where `PNode::Param(i)` / `PNode::ConstParam(i)` are
-/// pattern variables) against `val` (in `val_tys`), recording bindings in `subst`.
+/// Bind impl parameters to body types, requiring each repeated occurrence to agree.
 pub fn unify_pattern(
     pat_tys: tc::PTys<'_>,
     pat: tc::PTy,
@@ -268,79 +356,18 @@ pub fn unify_pattern(
     if depth > MAX_TY_DEPTH {
         return false;
     }
-    let Ok(pn) = pat_tys.node(pat) else {
-        return false;
-    };
-    match pn {
-        tc::PNode::Param(i) | tc::PNode::ConstParam(i) => {
-            let Some(slot) = subst.get_mut(blaze_own::blaze_int::idx(i)) else {
-                return false;
-            };
-            match *slot {
-                Some(prev) => ptys_equal(val_tys, prev, val_tys, val, depth + 1),
-                None => {
-                    *slot = Some(val);
-                    true
-                }
-            }
+    let (Some(&pn), Some(&vn)) = (pat_tys.get(pat), val_tys.get(val)) else { return false };
+    if let tc::PNode::Param(i) | tc::PNode::ConstParam(i) = pn {
+        let Some(slot) = subst.get_mut(blaze_own::blaze_int::idx(i)) else { return false };
+        if let Some(prev) = *slot {
+            return ptys_equal(val_tys, prev, val_tys, val, depth + 1);
         }
-        tc::PNode::Bool => matches!(val_tys.node(val), Ok(tc::PNode::Bool)),
-        tc::PNode::Char => matches!(val_tys.node(val), Ok(tc::PNode::Char)),
-        tc::PNode::Str => matches!(val_tys.node(val), Ok(tc::PNode::Str)),
-        tc::PNode::Never => matches!(val_tys.node(val), Ok(tc::PNode::Never)),
-        tc::PNode::Int(x) => matches!(val_tys.node(val), Ok(tc::PNode::Int(y)) if x == y),
-        tc::PNode::Uint(x) => matches!(val_tys.node(val), Ok(tc::PNode::Uint(y)) if x == y),
-        tc::PNode::Float(x) => matches!(val_tys.node(val), Ok(tc::PNode::Float(y)) if x == y),
-        tc::PNode::ConstValue { ty: ta, bits: ba } => {
-            matches!(val_tys.node(val), Ok(tc::PNode::ConstValue { ty: tb, bits: bb }) if ba == bb && unify_pattern(pat_tys, ta, val_tys, tb, subst, depth + 1))
-        }
-        tc::PNode::Ref(mp, ip) => {
-            matches!(val_tys.node(val), Ok(tc::PNode::Ref(mv, iv)) if mp == mv && unify_pattern(pat_tys, ip, val_tys, iv, subst, depth + 1))
-        }
-        tc::PNode::Ptr(mp, ip) => {
-            matches!(val_tys.node(val), Ok(tc::PNode::Ptr(mv, iv)) if mp == mv && unify_pattern(pat_tys, ip, val_tys, iv, subst, depth + 1))
-        }
-        tc::PNode::Slice(ip) => {
-            matches!(val_tys.node(val), Ok(tc::PNode::Slice(iv)) if unify_pattern(pat_tys, ip, val_tys, iv, subst, depth + 1))
-        }
-        tc::PNode::Array(ep, cp) => {
-            matches!(val_tys.node(val), Ok(tc::PNode::Array(ev, cv)) if unify_pattern(pat_tys, ep, val_tys, ev, subst, depth + 1) && unify_pattern(pat_tys, cp, val_tys, cv, subst, depth + 1))
-        }
-        tc::PNode::Adt(kp, lp) => {
-            let Ok(tc::PNode::Adt(kv, lv)) = val_tys.node(val) else {
-                return false;
-            };
-            if kp != kv {
-                return false;
-            }
-            let (Ok(sp), Ok(sv)) = (pat_tys.list(lp), val_tys.list(lv)) else {
-                return false;
-            };
-            sp.len() == sv.len()
-                && sp
-                    .iter()
-                    .zip(sv.iter())
-                    .all(|(&x, &y)| unify_pattern(pat_tys, x, val_tys, y, subst, depth + 1))
-        }
-        tc::PNode::Tuple(lp) => {
-            let Ok(tc::PNode::Tuple(lv)) = val_tys.node(val) else {
-                return false;
-            };
-            let (Ok(sp), Ok(sv)) = (pat_tys.list(lp), val_tys.list(lv)) else {
-                return false;
-            };
-            sp.len() == sv.len()
-                && sp
-                    .iter()
-                    .zip(sv.iter())
-                    .all(|(&x, &y)| unify_pattern(pat_tys, x, val_tys, y, subst, depth + 1))
-        }
-        tc::PNode::Record(..) | tc::PNode::Union(..) | tc::PNode::OutRef(..) | tc::PNode::Pat(..)
-        | tc::PNode::FnDef(..) | tc::PNode::FnPtr(..) | tc::PNode::Closure { .. } | tc::PNode::Future(..)
-        | tc::PNode::Coroutine { .. } | tc::PNode::Alias { .. } | tc::PNode::Opaque(..) | tc::PNode::Infer
-        | tc::PNode::Error | tc::PNode::Dynamic(..) | tc::PNode::ExTrait(..) | tc::PNode::ExProj { .. }
-        | tc::PNode::ExAuto(..) | tc::PNode::Foreign(..) => false,
+        *slot = Some(val);
+        return true;
     }
+    compare_nodes(&pat_tys, pn, &val_tys, vn, |x, y| {
+        unify_pattern(pat_tys, x, val_tys, y, subst, depth + 1)
+    })
 }
 
 /// Collects ALL matching [`MatchedNeed`]s for `self_ty` (in `body_tys`) across all `DropWith<C>`
@@ -352,147 +379,117 @@ pub fn unify_pattern(
 pub fn resolve_all_needs<'p, F>(
     lookup_impls: &F,
     store_tys: tc::PTys<'_>,
-    body_tys: tc::PTys<'_>,
+    body_tys: &mut tc::PortableTys<'_>,
     self_ty: tc::PTy,
     out: &mut Vec<MatchedNeed>,
-) using alloc: Alloc<'_>
+) -> Result<(), tc::CheckError> using alloc: Alloc<'_>
 where
     F: Fn(tc::Shape) -> &'p [ImplPattern],
 {
-    resolve_all_needs_depth(lookup_impls, store_tys, body_tys, self_ty, out, 0);
+    resolve_all_needs_depth(lookup_impls, store_tys, body_tys, self_ty, out, 0)
 }
 
-fn push_unique(out: &mut Vec<MatchedNeed>, store_tys: tc::PTys<'_>, need: MatchedNeed) using alloc: Alloc<'_> {
-    if out.iter().any(|prev| {
-        prev.kind == need.kind
-            && ptys_equal(store_tys, prev.base_pat, store_tys, need.base_pat, 0)
-            && prev.subst == need.subst
-    }) {
-        return;
+fn push_unique(
+    out: &mut Vec<MatchedNeed>,
+    store_tys: tc::PTys<'_>,
+    body_tys: tc::PTys<'_>,
+    need: MatchedNeed,
+) using alloc: Alloc<'_> {
+    if !out.iter().any(|prev| prev.same_context(&need, store_tys, body_tys)) {
+        out.push(need);
     }
-    out.push(need);
 }
 
 fn resolve_all_needs_depth<'p, F>(
     lookup_impls: &F,
     store_tys: tc::PTys<'_>,
-    body_tys: tc::PTys<'_>,
+    body_tys: &mut tc::PortableTys<'_>,
     self_ty: tc::PTy,
     out: &mut Vec<MatchedNeed>,
     depth: u32,
-) using alloc: Alloc<'_>
+) -> Result<(), tc::CheckError> using alloc: Alloc<'_>
 where
     F: Fn(tc::Shape) -> &'p [ImplPattern],
 {
     if depth > MAX_DELEGATE_DEPTH {
-        return;
+        return Err(tc::CheckError::Limit(tc::Limit::Solver));
     }
-    let Some(shape) = shape_of(body_tys, self_ty) else {
-        return;
+    let Some(shape) = shape_of(body_tys.view(), self_ty) else {
+        return Ok(());
     };
-    for pat in lookup_impls(shape) {
+    'patterns: for pat in lookup_impls(shape) {
         let mut subst = [None; MAX_IMPL_PARAMS];
-        if !unify_pattern(store_tys, pat.self_ty, body_tys, self_ty, &mut subst, 0) {
+        if !unify_pattern(store_tys, pat.self_ty, body_tys.view(), self_ty, &mut subst, 0) {
             continue;
         }
-        // If `ctx_ty` is a bare `Param(c)` delegated via `where Inner: DropWith<C>` (e.g.
-        // `Option<T>`, `Result<T, E>`, `(T, U)`), resolve through all delegated inner types and
-        // intersect their candidate needs.
-        if matches!(store_tys.node(pat.ctx_ty), Ok(tc::PNode::Param(_))) {
-            let mut acc = guard(Vec::<MatchedNeed>::new(), alloc);
-            let mut first = true;
-            let mut ok = false;
-            for del_pat in pat.delegates.into_iter().flatten() {
-                let Ok(tc::PNode::Param(p_idx)) = store_tys.node(del_pat) else {
-                    ok = false;
-                    break;
+        // A concrete header seeds the intersection. For an abstract C the first
+        // delegate supplies the candidates, and every subsequent bound narrows them.
+        let ctx_node = store_tys.node(pat.ctx_ty)?;
+        let mut common = guard(Vec::<MatchedNeed>::new(), alloc);
+        let mut base_subst = subst;
+        let context = if let tc::PNode::Param(i) = ctx_node {
+            let Some(slot) = base_subst.get_mut(blaze_own::blaze_int::idx(i)) else {
+                continue;
+            };
+            // Self may already fix C to a reference. Peel only the binding
+            // pattern, leaving the original C intact for compound delegates.
+            (*slot).map(|bound| {
+                let (base, form) = peel_binding_ty(body_tys.view(), bound);
+                *slot = Some(base);
+                (pat.ctx_ty, form)
+            })
+        } else {
+            Some(peel_binding_ty(store_tys, pat.ctx_ty))
+        };
+        if let Some((base_pat, form)) = context {
+            let kind = match form {
+                BindingForm::SharedRef => NeedKind::Shared,
+                BindingForm::MutRef => NeedKind::Exclusive,
+                BindingForm::Owned => NeedKind::ByValue,
+            };
+            let need = MatchedNeed { kind, base_pat, subst: base_subst };
+            if pat.delegates.iter().all(Option::is_none) {
+                push_unique(out, store_tys, body_tys.view(), need);
+                continue;
+            }
+            common.0.push(need);
+        }
+        for del_pat in pat.delegates.into_iter().flatten() {
+            let inner_ty = if let tc::PNode::Param(i) = store_tys.node(del_pat)? {
+                let Some(bound) = subst.get(blaze_own::blaze_int::idx(i)).copied().flatten() else {
+                    continue 'patterns;
                 };
-                let Some(inner_ty) = subst.get(blaze_own::blaze_int::idx(p_idx)).copied().flatten() else {
-                    ok = false;
-                    break;
-                };
-                let mut inner_needs = guard(Vec::new(), alloc);
-                resolve_all_needs_depth(
-                    lookup_impls,
-                    store_tys,
-                    body_tys,
-                    inner_ty,
-                    &mut inner_needs.0,
-                    depth + 1,
-                );
-                if inner_needs.0.is_empty() {
-                    ok = false;
-                    break;
-                }
-                if first {
-                    acc = inner_needs;
-                    first = false;
-                    ok = true;
-                } else {
-                    acc.0.retain_mut(|a| {
-                        inner_needs.0.iter().any(|b| {
-                            a.kind == b.kind
-                                && ptys_equal(store_tys, a.base_pat, store_tys, b.base_pat, 0)
-                        })
-                    });
-                    if acc.0.is_empty() {
-                        ok = false;
-                        break;
+                bound
+            } else {
+                // copy_from checks every referenced replacement against the body
+                // table. A sparse substitution's vacant ordinal can never be a PTy.
+                let args = subst.map(|arg| arg.unwrap_or(tc::PTy(u32::MAX)));
+                body_tys.copy_from(store_tys, del_pat, Some(&args))?
+            };
+            let mut inner = guard(Vec::new(), alloc);
+            resolve_all_needs_depth(lookup_impls, store_tys, body_tys, inner_ty, &mut inner.0, depth + 1)?;
+            if common.0.is_empty() {
+                common = inner;
+            } else {
+                let mut narrowed = guard(Vec::new(), alloc);
+                for &a in common.0.iter() {
+                    for &b in inner.0.iter() {
+                        if let Some(need) = a.intersect(b, store_tys, body_tys.view()) {
+                            push_unique(&mut narrowed.0, store_tys, body_tys.view(), need);
+                        }
                     }
                 }
+                common = narrowed;
             }
-            if ok {
-                for n in acc.0.iter().copied() {
-                    push_unique(out, store_tys, n);
-                }
-            }
-            continue;
-        }
-        let Ok(ctx_node) = store_tys.node(pat.ctx_ty) else {
-            continue;
-        };
-        let (kind, base_pat) = if let tc::PNode::Ref(mutability, inner) = ctx_node {
-            match mutability {
-                tc::Mutbl::Not => (NeedKind::Shared, inner),
-                tc::Mutbl::Mut => (NeedKind::Exclusive, inner),
-            }
-        } else {
-            (NeedKind::ByValue, pat.ctx_ty)
-        };
-        // If this concrete-context impl carries `where T: DropWith<ctx_ty>` delegate bounds
-        // (e.g. `impl<'a, T: DropWith<&'a Ctx>> DropWith<&'a Ctx> for Vec<T>`), verify every
-        // delegated inner type also resolves a compatible need.
-        let mut delegates_ok = true;
-        for del_pat in pat.delegates.into_iter().flatten() {
-            let Ok(tc::PNode::Param(p_idx)) = store_tys.node(del_pat) else {
-                delegates_ok = false;
-                break;
-            };
-            let Some(inner_ty) = subst.get(usize::try_from(p_idx).unwrap_or(usize::MAX)).copied().flatten() else {
-                delegates_ok = false;
-                break;
-            };
-            let mut inner_needs = guard(Vec::new(), alloc);
-            resolve_all_needs_depth(
-                lookup_impls,
-                store_tys,
-                body_tys,
-                inner_ty,
-                &mut inner_needs.0,
-                depth + 1,
-            );
-            let matched_inner = inner_needs.0.iter().any(|n| {
-                n.kind == kind && ptys_equal(store_tys, n.base_pat, store_tys, base_pat, 0)
-            });
-            if !matched_inner {
-                delegates_ok = false;
-                break;
+            if common.0.is_empty() {
+                continue 'patterns;
             }
         }
-        if delegates_ok {
-            push_unique(out, store_tys, MatchedNeed { kind, base_pat, subst });
+        for need in common.0.iter().copied() {
+            push_unique(out, store_tys, body_tys.view(), need);
         }
     }
+    Ok(())
 }
 
 const MATCH_TY: TyId = TyId(1);
@@ -770,7 +767,8 @@ mod tests {
 
         let mut needs = guard(Vec::new(), alloc);
         with alloc = alloc {
-            resolve_all_needs(&lookup, store.view(), store.view(), dual_buf, &mut needs.0);
+            let mut body = crate::must_ok(tc::PortableTys::over(&store, alloc), "body types");
+            crate::must_ok(resolve_all_needs(&lookup, store.view(), &mut body, dual_buf, &mut needs.0), "dual buffer");
         }
         assert_eq!(needs.0.len(), 2, "must collect ALL matching DropWith<C> impls, not stop at first");
 
@@ -831,16 +829,207 @@ mod tests {
             tc::PClause::Trait { trait_: dw_tr, args: crate::must_ok(store.intern_list(&[p2, pc]), "intern delegate arguments") },
             tc::PClause::Trait { trait_: dw_tr, args: crate::must_ok(store.intern_list(&[p3, pc]), "intern delegate arguments") },
         ];
-        let pat = crate::must_some(
+        let pat = crate::must_ok(
             extract_pattern(dw_tr, store.view(), 5, self_ty, trait_args, &clauses),
             "extract_pattern succeeds",
         );
         let extracted: usize = pat.delegates.iter().flatten().count();
         assert_eq!(extracted, 4, "must extract all 4 delegate clauses");
-        assert_eq!(pat.delegates[0], Some(p0));
-        assert_eq!(pat.delegates[1], Some(p1));
-        assert_eq!(pat.delegates[2], Some(p2));
-        assert_eq!(pat.delegates[3], Some(p3));
+        assert!(pat.delegates.starts_with(&[Some(p0), Some(p1), Some(p2), Some(p3)]));
+
+        let [first, ..] = clauses;
+        assert!(extract_pattern(dw_tr, store.view(), 5, self_ty, trait_args, &[first; MAX_DELEGATES]).is_ok());
+        assert!(matches!(
+            extract_pattern(dw_tr, store.view(), 5, self_ty, trait_args, &[first; MAX_DELEGATES + 1]),
+            Err(tc::CheckError::Malformed(tc::Malformed::List { column: "DropWith delegates", .. }))
+        ));
+    }
+
+    #[test]
+    fn context_equality_substitutes_each_side_once_and_checks_structural_headers() {
+        use tc::{FnPtrHeader, List, PNode, PTy, PTys, RecordSchema, Safety};
+        let field = List { start: 0, len: 1 };
+        let io = List { start: 1, len: 1 };
+        let members = List { start: 2, len: 2 };
+        let nodes = [
+            PNode::Param(0),
+            PNode::Record(RecordSchema(1), field),
+            PNode::FnPtr(io, FnPtrHeader::RUST),
+            PNode::Union(members),
+            PNode::Record(RecordSchema(2), field),
+            PNode::FnPtr(io, FnPtrHeader { safety: Safety::Unsafe, ..FnPtrHeader::RUST }),
+            PNode::Param(1),
+            PNode::Record(RecordSchema(1), List { start: 4, len: 1 }),
+        ];
+        let lists = [PTy(0), PTy(1), PTy(1), PTy(2), PTy(6)];
+        let store = PTys::flat(&nodes, &lists);
+        let body = PTys::flat(&[PNode::Bool, PNode::Char, PNode::Param(0)], &[]);
+        let need = |base_pat, first, second| {
+            let mut subst = [None; super::MAX_IMPL_PARAMS];
+            let [a, b, ..] = &mut subst;
+            *a = Some(first);
+            *b = Some(second);
+            super::MatchedNeed { kind: super::NeedKind::Shared, base_pat, subst }
+        };
+        let union = need(PTy(3), PTy(0), PTy(1));
+        assert!(union.same_context(&need(PTy(3), PTy(0), PTy(0)), store, body));
+        assert!(!union.same_context(&need(PTy(3), PTy(1), PTy(0)), store, body));
+        let record = need(PTy(1), PTy(2), PTy(0));
+        assert!(record.same_context(&need(PTy(7), PTy(1), PTy(2)), store, body));
+        assert!(!record.same_context(&need(PTy(4), PTy(2), PTy(0)), store, body));
+        assert!(!super::ptys_equal(store, PTy(2), store, PTy(5), 0));
+    }
+
+    #[test]
+    fn pair_delegates_must_agree_on_the_instantiated_context() {
+        use tc::{ItemKey, List, PNode, PTy, PTys, Shape};
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let leaf = ItemKey(17);
+        let one = List { start: 0, len: 1 };
+        let store_nodes = [
+            PNode::Param(0), PNode::Param(1), PNode::Param(2),
+            PNode::Adt(leaf, one), PNode::Adt(ItemKey(18), one),
+            PNode::Tuple(List { start: 0, len: 2 }),
+            PNode::Ref(tc::Mutbl::Not, PTy(1)),
+        ];
+        let store = PTys::flat(&store_nodes, &[PTy(0), PTy(1)]);
+        let body_nodes = [
+            PNode::Bool, PNode::Char,
+            PNode::Adt(leaf, one), PNode::Adt(leaf, List { start: 1, len: 1 }),
+            PNode::Tuple(List { start: 2, len: 2 }), PNode::Tuple(List { start: 3, len: 2 }),
+        ];
+        let body = PTys::flat(&body_nodes, &[PTy(0), PTy(1), PTy(2), PTy(2), PTy(3)]);
+        let leaves = [ImplPattern {
+            generics: 1, self_ty: PTy(3), ctx_ty: PTy(4), delegates: [None; MAX_DELEGATES],
+        }];
+        let mut delegates = [None; MAX_DELEGATES];
+        let [a, b, ..] = &mut delegates;
+        *a = Some(PTy(0));
+        *b = Some(PTy(1));
+        let pairs = [ImplPattern { generics: 3, self_ty: PTy(5), ctx_ty: PTy(2), delegates }];
+        let lookup = |shape| -> &[ImplPattern] {
+            if shape == Shape::Adt(leaf) { &leaves } else if shape == Shape::Tuple(2) { &pairs } else { &[] }
+        };
+        let mut needs = guard(Vec::new(), alloc);
+        with alloc = alloc {
+            let mut work = tc::PortableTys::new_in(alloc);
+            let mixed = crate::must_ok(work.copy_from(body, PTy(5), None), "mixed pair");
+            let same = crate::must_ok(work.copy_from(body, PTy(4), None), "same pair");
+            crate::must_ok(resolve_all_needs(&lookup, store, &mut work, mixed, &mut needs.0), "mixed pair");
+            assert!(needs.0.is_empty());
+            crate::must_ok(resolve_all_needs(&lookup, store, &mut work, same, &mut needs.0), "same pair");
+            assert_eq!(needs.0.len(), 1);
+
+            // impl<T, C> DropWith<&C> for Leaf<T>. Each leaf has its own C.
+            let generic = [ImplPattern {
+                generics: 2, self_ty: PTy(3), ctx_ty: PTy(6), delegates: [None; MAX_DELEGATES],
+            }];
+            let generic_lookup = |shape| -> &[ImplPattern] {
+                if shape == Shape::Adt(leaf) { &generic } else { lookup(shape) }
+            };
+            needs.0.clear();
+            crate::must_ok(resolve_all_needs(&generic_lookup, store, &mut work, mixed, &mut needs.0), "generic pair");
+            assert_eq!(needs.0.len(), 1);
+            for need in needs.0.iter() {
+                assert_eq!(need.kind, super::NeedKind::Shared);
+                assert!(super::binding_matches(need, store, work.view(), same));
+            }
+        }
+    }
+
+    #[test]
+    fn nested_free_context_survives_delegation_until_binding() -> Result<(), tc::CheckError> {
+        use tc::{ItemKey, List, Mutbl, PNode, PTy, PTys, Shape};
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let (leaf, wrap, ctx) = (ItemKey(20), ItemKey(21), ItemKey(22));
+        // impl<A> DropWith<&Ctx<A>> for Leaf
+        // impl<T: DropWith<&Ctx<A>>, A> DropWith<&Ctx<A>> for Wrap<T>
+        let first = List { start: 0, len: 1 };
+        let nodes = [
+            PNode::Param(0), PNode::Param(1),
+            PNode::Adt(leaf, List::EMPTY), PNode::Adt(wrap, first),
+            PNode::Adt(ctx, first), PNode::Adt(ctx, List { start: 1, len: 1 }),
+            PNode::Ref(Mutbl::Not, PTy(4)), PNode::Ref(Mutbl::Not, PTy(5)),
+        ];
+        let store = PTys::flat(&nodes, &[PTy(0), PTy(1)]);
+        let leaves = [ImplPattern {
+            generics: 1, self_ty: PTy(2), ctx_ty: PTy(6), delegates: [None; MAX_DELEGATES],
+        }];
+        let mut delegates = [None; MAX_DELEGATES];
+        let [inner, ..] = &mut delegates;
+        *inner = Some(PTy(0));
+        let wrappers = [ImplPattern { generics: 2, self_ty: PTy(3), ctx_ty: PTy(7), delegates }];
+        let lookup = |shape| -> &[ImplPattern] {
+            if shape == Shape::Adt(leaf) { &leaves } else if shape == Shape::Adt(wrap) { &wrappers } else { &[] }
+        };
+        let mut body = tc::PortableTys::new_in(alloc);
+        let value = body.intern(PNode::Adt(leaf, List::EMPTY))?;
+        let args = body.intern_list(&[value])?;
+        let root = body.intern(PNode::Adt(wrap, args))?;
+        let byte = body.intern(PNode::Uint(tc::UintTy::U8))?;
+        let args = body.intern_list(&[byte])?;
+        let base_ty = body.intern(PNode::Adt(ctx, args))?;
+        let candidate = CandidateBinding {
+            local: 1, base_ty, form: BindingForm::SharedRef,
+            initialized: true, borrow: BorrowState::Unborrowed,
+        };
+        let mut needs = guard(Vec::new(), alloc);
+        let mut scratch = guard(Vec::new(), alloc);
+        with alloc = alloc {
+            resolve_all_needs(&lookup, store, &mut body, root, &mut needs.0)?;
+            assert_eq!(needs.0.len(), 1);
+            assert_eq!(
+                select_need_for_candidates(&needs.0, &[candidate], store, body.view(), &mut scratch.0),
+                MultiResolveOutcome::Resolved { need_idx: 0, local: 1 }
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn self_bound_context_intersects_compound_delegate() -> Result<(), tc::CheckError> {
+        use tc::{ItemKey, List, Mutbl, PNode, PTy, PTys, Shape};
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let option = ItemKey(19);
+        // impl<T, C> DropWith<C> for (T, C) where Option<T>: DropWith<C>
+        // impl<T> DropWith<&T> for Option<T>
+        let nodes = [
+            PNode::Param(0), PNode::Param(1),
+            PNode::Tuple(List { start: 0, len: 2 }),
+            PNode::Adt(option, List { start: 0, len: 1 }),
+            PNode::Ref(Mutbl::Not, PTy(0)),
+        ];
+        let store = PTys::flat(&nodes, &[PTy(0), PTy(1)]);
+        let mut delegates = [None; MAX_DELEGATES];
+        let [first, ..] = &mut delegates;
+        *first = Some(PTy(3));
+        let pair = [ImplPattern { generics: 2, self_ty: PTy(2), ctx_ty: PTy(1), delegates }];
+        let inner = [ImplPattern {
+            generics: 1, self_ty: PTy(3), ctx_ty: PTy(4), delegates: [None; MAX_DELEGATES],
+        }];
+        let lookup = |shape| -> &[ImplPattern] {
+            if shape == Shape::Tuple(2) { &pair } else if shape == Shape::Adt(option) { &inner } else { &[] }
+        };
+        let mut work = tc::PortableTys::new_in(alloc);
+        let t = work.intern(PNode::Bool)?;
+        let other = work.intern(PNode::Char)?;
+        let mut needs = guard(Vec::new(), alloc);
+        for base in [other, t] {
+            let ctx = work.intern(PNode::Ref(Mutbl::Not, base))?;
+            let args = work.intern_list(&[t, ctx])?;
+            let root = work.intern(PNode::Tuple(args))?;
+            with alloc = alloc { resolve_all_needs(&lookup, store, &mut work, root, &mut needs.0) }?;
+            assert_eq!(needs.0.len(), usize::from(base == t));
+        }
+        for need in needs.0.iter() {
+            assert_eq!(need.kind, super::NeedKind::Shared);
+            assert!(super::binding_matches(need, store, work.view(), t));
+            assert!(!super::binding_matches(need, store, work.view(), other));
+        }
+        Ok(())
     }
 
     #[test]
@@ -872,7 +1061,7 @@ mod tests {
         // impl<'a> DropWith<&'a Ctx> for Buf
         let buf_with_self = crate::must_ok(store.intern_list(&[buf_ty, ref_ctx]), "intern buf_with_self");
         let buf_args = crate::must_ok(tc::ArgsAfterSelf::split(store.view(), buf_with_self, buf_ty), "split Self from trait arguments");
-        let buf_pat = crate::must_some(
+        let buf_pat = crate::must_ok(
             extract_pattern(dw_tr, store.view(), 0, buf_ty, buf_args, &[]),
             "Buf pattern",
         );
@@ -882,7 +1071,7 @@ mod tests {
         let vec_args = crate::must_ok(tc::ArgsAfterSelf::split(store.view(), vec_with_self, vec_p0), "split Self from trait arguments");
         let vec_clause_args = crate::must_ok(store.intern_list(&[p0, ref_ctx]), "intern vec_clause_args");
         let vec_clauses = [tc::PClause::Trait { trait_: dw_tr, args: vec_clause_args }];
-        let vec_pat = crate::must_some(
+        let vec_pat = crate::must_ok(
             extract_pattern(dw_tr, store.view(), 1, vec_p0, vec_args, &vec_clauses),
             "Vec<T> pattern",
         );
@@ -902,15 +1091,16 @@ mod tests {
 
         let mut needs = guard(Vec::new(), alloc);
         with alloc = alloc {
-            resolve_all_needs(&lookup, store.view(), store.view(), vec_buf, &mut needs.0);
+            let mut body = crate::must_ok(tc::PortableTys::over(&store, alloc), "body types");
+            crate::must_ok(resolve_all_needs(&lookup, store.view(), &mut body, vec_buf, &mut needs.0), "Vec<Buf>");
             assert_eq!(needs.0.len(), 1, "Vec<Buf> must resolve DropWith<&Ctx>");
 
             needs.0.clear();
-            resolve_all_needs(&lookup, store.view(), store.view(), vec_vec_buf, &mut needs.0);
+            crate::must_ok(resolve_all_needs(&lookup, store.view(), &mut body, vec_vec_buf, &mut needs.0), "Vec<Vec<Buf>>");
             assert_eq!(needs.0.len(), 1, "nested Vec<Vec<Buf>> must resolve DropWith<&Ctx>");
 
             needs.0.clear();
-            resolve_all_needs(&lookup, store.view(), store.view(), vec_txn, &mut needs.0);
+            crate::must_ok(resolve_all_needs(&lookup, store.view(), &mut body, vec_txn, &mut needs.0), "Vec<Txn>");
             assert!(needs.0.is_empty(), "Vec<Txn> (no DropWith on Txn) must NOT match");
         }
     }

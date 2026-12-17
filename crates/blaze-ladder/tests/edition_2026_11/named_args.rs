@@ -79,6 +79,25 @@ fn label_errors_come_from_the_resolved_signature() {
 }
 
 #[test]
+fn invalid_required_method_default_points_to_its_declaration() {
+    let source = r#"#![feature(no_core, lang_items)]
+#![no_core]
+#![no_main]
+#[lang = "sized"] trait Sized {}
+#[lang = "copy"] trait Copy {}
+trait Read { fn read(&self, offset: i32 = false) -> i32; }
+fn caller<T: Read>(value: &T) -> i32 { value.read(0) }
+"#;
+    check(BLAZE, source, "caller", |verdict| {
+        let Some(diag) = verdict.diagnostics.iter().find(|d| d.text.contains("parameter default")) else {
+            panic!("missing default diagnostic in {verdict:?}")
+        };
+        assert_eq!((diag.start, diag.end), (0, 0));
+        assert!(diag.text.contains("declared in `read`") && diag.text.contains("bytes "), "{diag:?}");
+    });
+}
+
+#[test]
 fn named_calls_evaluate_in_source_order_and_borrow_by_parameter() {
     let source = r#"#![feature(no_core, lang_items)]
 #![no_core]
@@ -90,6 +109,15 @@ fn escapes(long: &'static u8) -> &'static u8 { let local = 1u8; first(b: long, a
 fn stays(long: &'static u8) -> &'static u8 {
     let local = 1u8;
     first(a: first(b: &local, a: long), b: &local)
+}
+fn pick<'a, 'b>(pad: i32 = 0, a: &'a u8, b: &'b u8, tail: i32 = 1) -> &'a u8 { a }
+fn omitted_escapes(long: &'static u8) -> &'static u8 {
+    let local = 1u8;
+    pick(b: long, a: &local)
+}
+fn omitted_stays(long: &'static u8) -> &'static u8 {
+    let local = 1u8;
+    pick(b: &local, a: long)
 }
 struct Token;
 fn inspect(x: &Token) {}
@@ -103,6 +131,8 @@ fn borrowed(x: Token) { hold(b: &x, a: x); }
     check_borrows(BLAZE, source, &[
         ("escapes", Some("E0515")),
         ("stays", None),
+        ("omitted_escapes", Some("E0515")),
+        ("omitted_stays", None),
         ("moved", Some("E0382")),
         ("read_first", None),
         ("borrowed", Some("E0505")),
@@ -120,4 +150,27 @@ fn named_values_reach_free_and_method_parameters() -> Result<(), blaze_ladder::r
     assert!(matches!(&result, Err(error) if format!("{error:?}").contains("execution of reordered named arguments")),
         "{result:?}");
     Ok(())
+}
+
+#[test]
+fn defaults_have_independent_type_and_value_imports() {
+    let source = r#"#![feature(no_core, lang_items)]
+#![no_core]
+#![no_main]
+#[lang = "sized"] trait Sized {}
+#[lang = "copy"] trait Copy {}
+struct A;
+struct B;
+struct C;
+fn defaults(
+    first: A = { use crate::A as Local; let value: Local = Local; value },
+    second: B = { use crate::B as Local; let value: Local = Local; value },
+) -> C {
+    use crate::C as Local;
+    Local
+}
+"#;
+    check(BLAZE, source, "defaults", |verdict| {
+        assert!(verdict.reads.is_some() && verdict.is_clean(), "{verdict:?}");
+    });
 }

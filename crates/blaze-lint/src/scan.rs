@@ -58,6 +58,45 @@ fn source_tokens(text: &str) -> Vec<SourceToken> using alloc: Alloc<'_> {
     toks
 }
 
+/// Both scanners use pre-paired groups. Descend only through positive conjunctions,
+/// skipping entire `not` and `any` inputs. Nested `all` needs no recursion or stack.
+pub(crate) fn test_attribute<'a>(
+    mut head: usize,
+    close: usize,
+    inner: bool,
+    token: impl Fn(usize) -> Option<&'a str>,
+    closing: impl Fn(usize) -> Option<usize>,
+) -> Option<crate::TestBits> {
+    if head >= close {
+        return None;
+    }
+    if token(head) == Some("cfg") && token(head + 1) == Some("(") && closing(head + 1) == Some(close - 1) {
+        let mut at = head + 2;
+        while at < close - 1 {
+            match token(at)? {
+                "test" if matches!(token(at + 1), Some("," | ")")) => return Some(crate::TestBits::CFG),
+                "all" if token(at + 1) == Some("(") => at += 2,
+                "," | ")" => at += 1,
+                _ => {
+                    // Skip the whole predicate, including key/value pairs and subgroups.
+                    while at < close - 1 && !matches!(token(at), Some("," | ")")) {
+                        at = closing(at).unwrap_or(at) + 1;
+                    }
+                }
+            }
+        }
+        return None;
+    }
+    if inner {
+        return None;
+    }
+    while head + 2 < close && token(head + 1) == Some(":") && token(head + 2) == Some(":") {
+        head += 3;
+    }
+    (token(head) == Some("test") && (head + 1 == close || token(head + 1) == Some("(")))
+        .then_some(crate::TestBits::ATTR)
+}
+
 /// Pure-syntax scanner for `core::fmt` usage outside `crates/blaze-text/src/adapt*`
 /// (replaces the standalone tokenizer formerly in `scripts/src/bin/fmts.rs`).
 pub mod core_fmt {
@@ -248,10 +287,11 @@ pub mod core_fmt {
         })
     }
 
-    fn names_fmt(text: &str, toks: &[Tok], i: usize) -> bool {
+    fn names_fmt(text: &str, toks: &[Tok], start: usize, i: usize) -> bool {
         let mut count = 0usize;
         let mut j = i;
-        while j >= 2 && is(toks, j - 1, TokKind::Path) {
+        // A leading `::` cannot reach back through the header to consume `impl`.
+        while j >= start + 2 && is(toks, j - 1, TokKind::Path) {
             let Some(seg) = word(text, toks, j - 2) else { break };
             match count {
                 0 if seg == "fmt" => {}
@@ -347,14 +387,14 @@ pub mod core_fmt {
                             Some("Debug") => Some(CoreFmtKind::DebugImpl),
                             None | Some(_) => None,
                         };
-                        if let Some(kind) = kind.filter(|_| names_fmt(text, slice, at)) {
+                        if let Some(kind) = kind.filter(|_| names_fmt(text, slice, i + 1, at)) {
                             out.push(CoreFmtHit { byte, kind });
                         }
                     }
                 }
                 "derive" if is(slice, i + 1, TokKind::Punct(b'(')) => {
                     for j in children(slice, i + 1) {
-                        if word(text, slice, j) == Some("Debug") && names_fmt(text, slice, j) {
+                        if word(text, slice, j) == Some("Debug") && names_fmt(text, slice, i + 2, j) {
                             out.push(CoreFmtHit { byte: slice[j].start, kind: CoreFmtKind::DebugDerive });
                         }
                     }
@@ -528,45 +568,15 @@ pub mod magic {
         }
     }
 
-    fn is_test_attr(toks: &[SourceToken], text: &str, attr_open: usize, attr_close: usize) -> bool {
-        let Some(slice) = toks.get(attr_open + 1..attr_close) else { return false };
-        let Some(&first_tok) = slice.first() else { return false };
-        let first = tok_text(text, first_tok);
-        if first == "test" && slice.len() == 1 {
-            return true;
-        }
-        if slice.last().is_some_and(|&t| tok_text(text, t) == "test")
-            && slice.len() >= 3
-            && slice.iter().any(|&t| tok_text(text, t) == ":")
-        {
-            return true;
-        }
-        if first == "cfg" && slice.get(1).is_some_and(|&t| tok_text(text, t) == "(") {
-            let mut idx = 2usize;
-            if slice.get(idx).is_some_and(|&t| tok_text(text, t) == "test") {
-                return true;
+    /// An inner attribute applies through the containing block or the end of the file.
+    fn after_scope(toks: &[SourceToken], mut at: usize) -> usize {
+        while let Some(t) = toks.get(at) {
+            if t.kind == TokenKind::CloseBrace {
+                return at + 1;
             }
-            if slice.get(idx).is_some_and(|&t| tok_text(text, t) == "all")
-                && slice.get(idx + 1).is_some_and(|&t| tok_text(text, t) == "(")
-            {
-                idx += 2;
-                while let Some(&t) = slice.get(idx) {
-                    let s = tok_text(text, t);
-                    if s == "test" {
-                        return true;
-                    }
-                    // Only a positive conjunct proves the item is test-only.
-                    // In particular, any(test, feature = "...") can ship.
-                    if s != "all" {
-                        if let Some(c) = slice.get(idx + 1).and_then(|t| t.close) {
-                            idx = c - (attr_open + 1);
-                        }
-                    }
-                    idx += 1;
-                }
-            }
+            at = t.close.unwrap_or(at) + 1;
         }
-        false
+        at
     }
 
     fn skip_item(toks: &[SourceToken], text: &str, start: usize) -> usize {
@@ -582,8 +592,13 @@ pub mod magic {
         while let Some(&t) = toks.get(k) {
             match tok_text(text, t) {
                 ";" => return k + 1,
-                "{" => return t.close.map_or(toks.len(), |c| c + 1),
-                "(" | "[" => {
+                // Effect and capability groups belong to the signature.
+                "{" if k == start || !toks.get(k - 1)
+                    .is_some_and(|&prev| matches!(tok_text(text, prev), "/" | "using")) =>
+                {
+                    return t.close.map_or(toks.len(), |c| c + 1);
+                }
+                "(" | "[" | "{" => {
                     k = t.close.map_or(toks.len(), |c| c + 1);
                     continue;
                 }
@@ -643,12 +658,22 @@ pub mod magic {
         while let Some(&tok) = slice.get(i) {
             let s = tok_text(text, tok);
             if s == "#" {
-                if let Some(attr_end) = slice.get(i + 1)
+                let inner = slice.get(i + 1).is_some_and(|t| t.kind == TokenKind::Bang);
+                let open = i + 1 + usize::from(inner);
+                if let Some(attr_end) = slice.get(open)
                     .filter(|t| t.kind == TokenKind::OpenBracket)
                     .and_then(|t| t.close)
                 {
-                    i = if is_test_attr(slice, text, i + 1, attr_end) {
-                        skip_item(slice, text, attr_end + 1)
+                    i = if super::test_attribute(
+                        open + 1, attr_end, inner,
+                        |at| slice.get(at).map(|&t| tok_text(text, t)),
+                        |at| slice.get(at).and_then(|t| t.close),
+                    ).is_some() {
+                        if inner {
+                            after_scope(slice, attr_end + 1)
+                        } else {
+                            skip_item(slice, text, attr_end + 1)
+                        }
                     } else {
                         attr_end + 1
                     };
@@ -927,6 +952,14 @@ fn p() { panic!("bare"); panic!("x = {x}"); }
     }
 
     #[test]
+    fn absolute_fmt_impl_stops_at_the_header_boundary() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let src = "impl ::core::fmt::Debug for X {} impl ::other::fmt::Debug for Y {}";
+        let hits = core_fmt::scan(src, alloc);
+        assert!(hits.iter().filter(|h| h.kind == core_fmt::CoreFmtKind::DebugImpl).map(|h| h.byte).eq([0]));
+    }
+
+    #[test]
     fn nested_groups_do_not_duplicate_or_mask_fmt_sites() {
         let alloc = blaze_own::testing::heap().alloc();
         let src = r#"derive(derive(Debug)) panic!(panic!("{}", x)) impl<T: Fn() -> X> Display for Y<T> {}"#;
@@ -948,6 +981,33 @@ fn p() { panic!("bare"); panic!("x = {x}"); }
         assert_eq!(out.hits[0].byte, "/* π */ ".len());
         assert_eq!(out.bytes_of(out.hits[1]), b"BZAA");
         assert_eq!(out.bytes_of(out.hits[2]), b"BLZ00");
+    }
+
+    #[test]
+    fn inner_test_gate_ends_at_the_containing_scope() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let src = r#"
+mod tests {
+    #![cfg(all(unix, all(test, debug_assertions)))]
+    fn f() { let x = b"BZAA"; }
+    const B: &[u8] = b"BZBB";
+}
+const C: &[u8] = b"BZCC";
+"#;
+        assert_eq!(magic::scan(src, alloc).data.as_slice(), b"BZCC");
+        assert!(magic::scan(r#"#![cfg(test)] const A: &[u8] = b"BZAA";"#, alloc).hits.is_empty());
+    }
+
+    #[test]
+    fn magic_skips_test_bodies_after_signature_groups() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let src = r#"
+#[cfg(test)] fn f() / {block} { let x = b"BZAA"; }
+#[test] fn g() using {fs} { let y = b"BZBB"; }
+#[cfg(test)] fn h() using {fs} / {block} { let z = b"BZCC"; }
+fn production() { let x = b"BZDD"; }
+"#;
+        assert_eq!(magic::scan(src, alloc).data.as_slice(), b"BZDD");
     }
 
     #[test]

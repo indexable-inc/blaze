@@ -3,7 +3,7 @@ use blaze_own::{Alloc, cap::Vec};
 
 use super::{Kind, Module, View, decl_ident, modified_fn, parameter_list, scope_track};
 use crate::engine::{Cand, K, Plan};
-use crate::{Arg, Rule, Template, TestBits};
+use crate::{Arg, LintError, Rule, Template, TestBits};
 
 pub(crate) const RULE: Module = Module {
     rule: Rule::LegacyProofSyntax,
@@ -28,25 +28,26 @@ pub(super) fn check_at(
     view: &View<'_, '_>,
     cands: &mut Vec<Cand>,
     i: usize,
-) using alloc: Alloc<'_> {
+) -> Result<(), LintError> using alloc: Alloc<'_> {
     if !view.scope.blaze_edition || !matches!(view.ident(i), Some("law" | "spec")) {
-        return;
+        return Ok(());
     }
-    let Some(tok) = view.tok(i) else { return };
+    let Some(tok) = view.tok(i) else { return Ok(()) };
     if tok.after_dot() || tok.after_colons() || view.safety_allowed(i, RULE.rule) {
-        return;
+        return Ok(());
     }
     let (range, kind) = if view.is_ident(i, "law") {
         if law_terminator(view, i).is_none() {
-            return;
+            return Ok(());
         }
         (view.span(i, i + 1), 0)
     } else {
-        let Some(fn_at) = modified_fn(view, i) else { return };
+        let Some(fn_at) = modified_fn(view, i) else { return Ok(()) };
         // Only the author knows whether this helper should be executable.
         (view.span(i, fn_at + 1), 1)
     };
-    cands.push(Cand { template: RULE.template, range, arg: Some(Arg::Int(kind)), plan: Plan::None });
+    cands.try_push(Cand { template: RULE.template, range, arg: Some(Arg::Int(kind)), plan: Plan::None })?;
+    Ok(())
 }
 
 /// Diagnostics and outer attributes must agree on the semicolon belonging to this law.

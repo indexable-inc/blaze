@@ -376,14 +376,14 @@ fn has_direct_entry(view: &View<'_, '_>, mut i: usize, end: usize, matches: impl
 // ---- zero-alloc scope-fact scanners for item-grain linting ----------------------------------
 
 /// Significant tokens of a slice (whitespace and comments skipped), yielding `(kind, start, text)`.
-struct Sig<'t> {
+pub(crate) struct Sig<'t> {
     text: &'t str,
     pos: usize,
     tokens: Tokens<'t>,
 }
 
 impl<'t> Sig<'t> {
-    fn new(text: &'t str) -> Sig<'t> {
+    pub(crate) fn new(text: &'t str) -> Sig<'t> {
         Sig { text, pos: 0, tokens: tokenize(text, FrontmatterAllowed::No, Cpu::BASELINE) }
     }
 }
@@ -415,7 +415,7 @@ impl<'t> Iterator for Sig<'t> {
 
 /// Skips one balanced bracketed group (`[...]`, `(...)`, `{...}`) whose opening token was just
 /// consumed.
-fn skip_balanced(sig: &mut Peekable<Sig<'_>>, open: TokenKind, close: TokenKind) {
+pub(crate) fn skip_balanced(sig: &mut Peekable<Sig<'_>>, open: TokenKind, close: TokenKind) {
     let mut depth = 1usize;
     // Bounded: consumes tokens until depth returns to 0 or EOF.
     while depth > 0 {
@@ -632,13 +632,51 @@ impl crate::Scope {
     }
 }
 
-/// Non-recursive, zero-alloc scanner for the body of one `use ...;` statement starting
-/// immediately after the `use` keyword. Stop before a second import on malformed
-/// input so the file scanner can still process its bindings.
 fn scan_use_after_keyword(
     sig: &mut Peekable<Sig<'_>>,
     imports: &mut ScopeImports,
 ) -> u128 {
+    let mut bound = 0u128;
+    walk_use_after_keyword(sig, |event| {
+        let name = match event {
+            UseEvent::Ident(word) => {
+                imports.has_digest_context |= digest_name(word);
+                return;
+            }
+            UseEvent::Root(word) => word,
+            UseEvent::Binding { root, module, name } => {
+                imports.bind(root, module, name);
+                name
+            }
+            UseEvent::Glob { root, module, direct } => {
+                imports.parse_glob(root, module);
+                if root == "bstd" && module == "bstd" && direct {
+                    bound |= BSTD_GLOB;
+                }
+                return;
+            }
+        };
+        if let Some(idx) = lookup_external_crate_index(name) {
+            bound |= 1u128 << idx;
+        }
+    });
+    bound
+}
+
+pub(crate) enum UseEvent<'t> {
+    Ident(&'t str),
+    Root(&'t str),
+    Binding { root: &'t str, module: &'t str, name: &'t str },
+    Glob { root: &'t str, module: &'t str, direct: bool },
+}
+
+/// Non-recursive, zero-alloc scanner for the body of one `use ...;` statement starting
+/// immediately after the `use` keyword. Stop before a second import on malformed
+/// input so the file scanner can still process its bindings.
+pub(crate) fn walk_use_after_keyword<'t>(
+    sig: &mut Peekable<Sig<'t>>,
+    mut visit: impl FnMut(UseEvent<'t>),
+) {
     let mut root = "";
     // The last path segment applies only to the current entry. Anonymous
     // braces inherit their parent without occupying a slot.
@@ -647,7 +685,6 @@ fn scan_use_after_keyword(
     let mut parents = [(0usize, 0usize, ""); 64];
     let mut saved = 0;
     let mut overflow = None;
-    let mut bound = 0u128;
     let mut depth = 0usize;
     let mut root_depth = 0usize;
     let mut at_root = true;
@@ -657,7 +694,7 @@ fn scan_use_after_keyword(
             break;
         }
         if matches!(kind, TokenKind::Ident | TokenKind::RawIdent) {
-            imports.has_digest_context |= digest_name(word);
+            visit(UseEvent::Ident(word));
         }
         if at_root {
             if kind == TokenKind::Colon {
@@ -672,7 +709,7 @@ fn scan_use_after_keyword(
             root = word;
             segment = None;
             segments = 0;
-            let external = if matches!(kind, TokenKind::Ident | TokenKind::RawIdent) && matches!(
+            if matches!(kind, TokenKind::Ident | TokenKind::RawIdent) && matches!(
                     sig.peek(),
                     None | Some(&(
                         TokenKind::Colon
@@ -683,13 +720,7 @@ fn scan_use_after_keyword(
                         _,
                     )) | Some(&(TokenKind::Ident, _, "as"))
                 ) {
-                lookup_external_crate_index(word)
-            } else {
-                None
-            };
-            if let Some(idx) = external {
-                bound |= 1u128 << idx;
-                // Its leaves may also bind aliases of other battery names.
+                visit(UseEvent::Root(word));
             }
         }
         if kind == TokenKind::OpenBrace {
@@ -729,11 +760,8 @@ fn scan_use_after_keyword(
         let parent = if overflow.is_none() && saved > 0 { parents[saved - 1].2 } else { "" };
         let module = segment.unwrap_or(parent);
         if kind == TokenKind::Star {
-            imports.parse_glob(root, module);
             let total_named = (if saved > 0 { parents[saved - 1].1 } else { 0 }) + segments;
-            if overflow.is_none() && root == "bstd" && module == "bstd" && total_named == 1 {
-                bound |= BSTD_GLOB;
-            }
+            visit(UseEvent::Glob { root, module, direct: overflow.is_none() && total_named == 1 });
         } else if matches!(kind, TokenKind::Ident | TokenKind::RawIdent) {
             if matches!(sig.peek(), Some(&(TokenKind::Colon, _, _))) {
                 segment = Some(word);
@@ -745,11 +773,8 @@ fn scan_use_after_keyword(
                 }
                 if let Some(&(TokenKind::Ident | TokenKind::RawIdent, _, alias)) = sig.peek() {
                     sig.next();
-                    imports.has_digest_context |= digest_name(alias);
-                    imports.bind(root, module, alias);
-                    if let Some(idx) = lookup_external_crate_index(alias) {
-                        bound |= 1u128 << idx;
-                    }
+                    visit(UseEvent::Ident(alias));
+                    visit(UseEvent::Binding { root, module, name: alias });
                 }
             } else if word == "self" {
                 if depth > 0
@@ -758,10 +783,7 @@ fn scan_use_after_keyword(
                         Some(&(TokenKind::Colon, _, _)) | Some(&(TokenKind::Ident, _, "as"))
                     )
                 {
-                    imports.bind(root, module, module);
-                    if let Some(idx) = lookup_external_crate_index(module) {
-                        bound |= 1u128 << idx;
-                    }
+                    visit(UseEvent::Binding { root, module, name: module });
                 }
             } else if word != "crate" && word != "super" {
                 if matches!(sig.peek(), Some(&(TokenKind::Colon, _, _))) {
@@ -777,15 +799,11 @@ fn scan_use_after_keyword(
                         _,
                     ))
                 ) {
-                    imports.bind(root, module, word);
-                    if let Some(idx) = lookup_external_crate_index(word) {
-                        bound |= 1u128 << idx;
-                    }
+                    visit(UseEvent::Binding { root, module, name: word });
                 }
             }
         }
     }
-    bound
 }
 
 /// Scans `extern crate <name> [as <alias>];` starting immediately after `extern`.

@@ -320,6 +320,9 @@ impl fmt::Display for EffectCheckError {
 /// diagnostic formatting.
 pub(crate) trait EffectProvider {
     fn drop_with_method(&self) -> Option<ItemKey>;
+    /// Only the sysroot's range and resolved iterator method with the scanner's Option tags.
+    fn is_range_adt(&self, adt: ItemKey) -> bool;
+    fn is_range_next(&self, caller: EffectInst, method: ItemKey, args: List) -> bool;
     /// Function effect summary for `key`, or `None` if `key` has no function head.
     fn fn_summary(&self, key: ItemKey) -> Result<Answer<Option<FnEffectSummary<'_>>, EffectNeed>, EffectDriverError>;
 
@@ -482,6 +485,8 @@ pub(crate) enum Callback {
 }
 
 pub(crate) struct EffectAir<'a> {
+    /// The defining body's target travels with its AIR, including cached callees.
+    pub layout: blaze_ty::TargetLayout,
     pub air: crate::guarded::Covariant<'a, blaze_build::LoweredAir<Alloc<'a>>>,
     pub ground: blaze_typeck::PortableTys<'a>,
     pub calls: Covariant<'a, CapVec<(Range, List)>>,
@@ -491,6 +496,7 @@ pub(crate) struct EffectAir<'a> {
 
 #[derive(Clone, Copy)]
 pub(crate) struct EffectAirView<'a> {
+    pub layout: blaze_ty::TargetLayout,
     pub body: VerifiedAirBody<'a>,
     pub ground: PTys<'a>,
     pub ground_types: &'a [PTy],
@@ -502,6 +508,7 @@ pub(crate) struct EffectAirView<'a> {
 impl EffectAir<'_> {
     pub fn view(&self) -> Result<EffectAirView<'_>, blaze_typeck::typed_body::BodyError> {
         Ok(EffectAirView {
+            layout: self.layout,
             body: self.air.body.verify()?,
             ground: self.ground.view(),
             ground_types: &self.air.ground_types,
@@ -579,6 +586,14 @@ impl<'b, 's, 'p, P: EffectProvider> CheckedEffectFacts<'b, 's, 'p, P> {
 
     fn ground_ty(&self, ty: AirTy) -> Result<PTy, EffectDriverError> {
         self.air.ground_types.get(ty.index()).copied().ok_or(EffectDriverError::MissingAirType(ty))
+    }
+
+    fn scalar_node(&self, ty: AirTy) -> Option<(PNode, u8)> {
+        let Ok((_, _, node)) = self.ground_ty(ty).and_then(|ty| self.resolve_in(TySpace::Body, ty, &[])) else {
+            return None;
+        };
+        let Ok(bits) = u8::try_from(self.air.layout.ptr_bits()) else { return None };
+        Some((node, bits))
     }
 
     fn node(&self, ty: PTy) -> Result<PNode, EffectDriverError> {
@@ -1314,21 +1329,28 @@ impl<P: EffectProvider> EffectFacts for CheckedEffectFacts<'_, '_, '_, P> {
         Ok(Answer::Have(summary.arg_bound(arg, key)?))
     }
 
+    fn is_finite_iterator(&self, ty: AirTy) -> bool {
+        // A user-defined Step can leave the lower bound unchanged.
+        let Ok((space, _, PNode::Adt(key, args))) =
+            self.ground_ty(ty).and_then(|ty| self.resolve_in(TySpace::Body, ty, &[]))
+        else { return false };
+        let Ok(&[step]) = self.list_in(space, args) else { return false };
+        self.provider.is_range_adt(key)
+            && matches!(self.resolve_in(space, step, &[]), Ok((_, _, PNode::Int(_) | PNode::Uint(_) | PNode::Char)))
+    }
+
+    fn is_iterator_next(&self, callee: Callee) -> bool {
+        let Ok(EffectCallee::Method { key, args }) = self.call_target(callee) else {
+            return false;
+        };
+        self.provider.is_range_next(self.inst, key, args)
+    }
+
     fn int_width(&self, ty: AirTy) -> Option<(bool, u32)> {
-        let (_, node) = self.resolve_param_ty(self.ground_ty(ty).ok()?).ok()?;
+        let (node, bits) = self.scalar_node(ty)?;
         match node {
-            PNode::Int(blaze_typeck::IntTy::I8) => Some((true, 8)),
-            PNode::Int(blaze_typeck::IntTy::I16) => Some((true, 16)),
-            PNode::Int(blaze_typeck::IntTy::I32) => Some((true, 32)),
-            PNode::Int(blaze_typeck::IntTy::I64 | blaze_typeck::IntTy::Isize) => Some((true, 64)),
-            PNode::Int(blaze_typeck::IntTy::I128) => Some((true, 128)),
-            PNode::Int(blaze_typeck::IntTy::Bits(w)) => Some((true, u32::from(w.get()))),
-            PNode::Uint(blaze_typeck::UintTy::U8) => Some((false, 8)),
-            PNode::Uint(blaze_typeck::UintTy::U16) => Some((false, 16)),
-            PNode::Uint(blaze_typeck::UintTy::U32) => Some((false, 32)),
-            PNode::Uint(blaze_typeck::UintTy::U64 | blaze_typeck::UintTy::Usize) => Some((false, 64)),
-            PNode::Uint(blaze_typeck::UintTy::U128) => Some((false, 128)),
-            PNode::Uint(blaze_typeck::UintTy::Bits(w)) => Some((false, u32::from(w.get()))),
+            PNode::Int(int) => Some((true, u32::from(int.bit_width(bits)))),
+            PNode::Uint(uint) => Some((false, u32::from(uint.bit_width(bits)))),
             PNode::Bool | PNode::Char | PNode::Float(..) | PNode::Str | PNode::Never | PNode::Tuple(..)
             | PNode::Record(..) | PNode::Union(..) | PNode::Ref(..) | PNode::OutRef(..)
             | PNode::Ptr(..) | PNode::Array(..) | PNode::Slice(..) | PNode::Pat(..) | PNode::Adt(..)
@@ -1351,20 +1373,13 @@ impl<P: EffectProvider> EffectFacts for CheckedEffectFacts<'_, '_, '_, P> {
     }
 
     fn type_size(&self, ty: AirTy) -> Option<u64> {
-        let (_, _, node) = self.resolve_in(TySpace::Body, self.ground_ty(ty).ok()?, &[]).ok()?;
+        let (node, bits) = self.scalar_node(ty)?;
         match node {
-            PNode::Bool | PNode::Int(blaze_typeck::IntTy::I8) | PNode::Uint(blaze_typeck::UintTy::U8) => Some(1),
-            PNode::Int(blaze_typeck::IntTy::I16) | PNode::Uint(blaze_typeck::UintTy::U16) => Some(2),
-            PNode::Char
-            | PNode::Int(blaze_typeck::IntTy::I32)
-            | PNode::Uint(blaze_typeck::UintTy::U32)
-            | PNode::Float(blaze_typeck::FloatTy::F32) => Some(4),
-            PNode::Int(blaze_typeck::IntTy::I64 | blaze_typeck::IntTy::Isize)
-            | PNode::Uint(blaze_typeck::UintTy::U64 | blaze_typeck::UintTy::Usize)
-            | PNode::Float(blaze_typeck::FloatTy::F64) => Some(8),
-            PNode::Int(blaze_typeck::IntTy::I128) | PNode::Uint(blaze_typeck::UintTy::U128) => Some(16),
-            PNode::Int(blaze_typeck::IntTy::Bits(w)) => Some(u64::from(blaze_typeck::IntTy::Bits(w).storage_bytes(64))),
-            PNode::Uint(blaze_typeck::UintTy::Bits(w)) => Some(u64::from(blaze_typeck::UintTy::Bits(w).storage_bytes(64))),
+            PNode::Bool => Some(1),
+            PNode::Int(int) => Some(u64::from(int.storage_bytes(bits))),
+            PNode::Uint(uint) => Some(u64::from(uint.storage_bytes(bits))),
+            PNode::Char | PNode::Float(blaze_typeck::FloatTy::F32) => Some(4),
+            PNode::Float(blaze_typeck::FloatTy::F64) => Some(8),
             PNode::Float(blaze_typeck::FloatTy::F16 | blaze_typeck::FloatTy::F128)
             | PNode::Str | PNode::Never | PNode::Tuple(..) | PNode::Record(..) | PNode::Union(..) | PNode::Ref(..)
             | PNode::OutRef(..) | PNode::Ptr(..) | PNode::Array(..) | PNode::Slice(..) | PNode::Pat(..)
@@ -1874,6 +1889,14 @@ mod unmarked_tests {
     struct NoCallees;
 
     impl EffectProvider for NoCallees {
+        fn is_range_adt(&self, _: ItemKey) -> bool {
+            false
+        }
+
+        fn is_range_next(&self, _: EffectInst, _: ItemKey, _: blaze_typeck::List) -> bool {
+            false
+        }
+
         fn drop_with_method(&self) -> Option<ItemKey> {
             None
         }
@@ -1916,6 +1939,52 @@ mod unmarked_tests {
         }
     }
 
+    #[test]
+    fn pointer_integer_facts_follow_each_scanned_body() {
+        use blaze_effects::facts::EffectFacts;
+        use blaze_ty::{PtrBytes, TargetLayout};
+        use blaze_typeck::{IntTy, List, PNode, UintTy};
+
+        let alloc = Alloc::global();
+        with alloc = alloc {
+            let mut types = PortableTys::new();
+            let unit = types.push(PortableTy::Unit);
+            let signed = types.push(PortableTy::Isize);
+            let unsigned = types.push(PortableTy::Usize);
+            let fixed = types.push(PortableTy::U64);
+            let mut builder = AirBodyBuilder::new(types);
+            builder.locals.push(LocalDecl {
+                ty: unit, kind: LocalKind::Return, mutable: false, drop_context: None, region_alloc: false,
+            });
+            builder.places.push(Place { local: Local(0), ty: unit, parent: None, projection: None });
+            builder.statements.push(Statement { kind: StmtKind::Return, span: SITE });
+            builder.blocks.push(BlockDecl { stmts: Range { start: 0, end: 1 }, kind: BlockKind::Normal });
+            let body = Covariant::new(builder.finish(), alloc);
+            let mut ground = blaze_typeck::PortableTys::new_in(alloc);
+            let ground_types = [
+                PNode::Tuple(List::EMPTY), PNode::Int(IntTy::Isize),
+                PNode::Uint(UintTy::Usize), PNode::Uint(UintTy::U64),
+            ].map(|node| crate::must_ok(ground.intern(node), "effect scalar type"));
+            let summary = FnEffectSummary::unmarked(&[], ground.view());
+            for (width, bits, bytes) in [(PtrBytes::B4, 32, 4), (PtrBytes::B8, 64, 8)] {
+                let view = EffectAirView {
+                    layout: TargetLayout::new(width),
+                    body: crate::must_ok(body.verify(), "verify effect scalar fixture"),
+                    ground: ground.view(),
+                    ground_types: &ground_types,
+                    calls: &[], callbacks: &[], drops: &[],
+                };
+                let facts = super::CheckedEffectFacts::from_parts(view, EffectInst::item(OWNER), summary, &NoCallees);
+                assert_eq!(facts.int_width(signed), Some((true, bits)));
+                assert_eq!(facts.int_width(unsigned), Some((false, bits)));
+                assert_eq!(facts.type_size(signed), Some(bytes));
+                assert_eq!(facts.type_size(unsigned), Some(bytes));
+                assert_eq!(facts.int_width(fixed), Some((false, 64)));
+                assert_eq!(facts.type_size(fixed), Some(8));
+            }
+        }
+    }
+
     fn check_unmarked(kind: StmtKind, edition: Option<BlazeEdition>) -> (EffectCheckOutcome<'static>, bool) {
         let alloc = Alloc::global();
         with alloc = alloc {
@@ -1930,6 +1999,7 @@ mod unmarked_tests {
             builder.blocks.push(BlockDecl { stmts: Range { start: 0, end: 1 }, kind: BlockKind::Normal });
             let body = Covariant::new(builder.finish(), alloc);
             let view = EffectAirView {
+                layout: blaze_ty::TargetLayout::new(blaze_ty::PtrBytes::B8),
                 body: crate::must_ok(body.verify(), "verify single-block effect fixture"),
                 ground: PTys::EMPTY,
                 ground_types: &[],

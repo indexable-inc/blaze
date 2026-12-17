@@ -826,18 +826,8 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
         if !lowered.typeck.inline_fors.is_empty() {
             if let Err(err) = super::inline_for::expand_concrete_body(&mut r, prepared, &mut lowered) {
                 match err {
-                    CheckFail::Diags { diags, .. } => {
-                        for (code, at, about) in diags.iter() {
-                            with alloc = alloc {
-                                verdict.diagnostics.push(BodyDiagnostic {
-                                    code: code.code(),
-                                    text: Covariant::new(String::from_str(about), alloc),
-                                    start: at.start,
-                                    end: at.end,
-                                    notes: Covariant::new(Vec::new(), alloc),
-                                });
-                            }
-                        }
+                    CheckFail::Diags { owner, diags, filed } => {
+                        with alloc = alloc { check_diagnostics(&r, &lowered, owner, &diags, &filed, &mut verdict); }
                     }
                     CheckFail::Gap { gaps, .. } => {
                         for g in gaps {
@@ -895,7 +885,7 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
             Ok(BodyReads { rows, reach: Reach::Whole })
         };
         verdict.facts = match (&checked, &asked.finished) {
-            (Ok((_, filed)), _) => whole(&filed.reads),
+            (Ok((_, filed)), _) => whole(&filed.reads.body),
             (Err(_), Some(list)) => whole(list),
             (Err(_), None) => match buckets {
                 Some(b) => seen.and_then(|seen| super::reads::facts_with_buckets(&asked.questions, None, module, written.paths, written.segments, Some((b, seen)), alloc)),
@@ -903,6 +893,9 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
             }
             .map(|rows| BodyReads { rows, reach: Reach::Asked }),
         };
+        if let Ok((_, filed)) = &checked {
+            super::borrow_reads::file_borrow_reads(&mut verdict, &filed.reads.defaults, alloc);
+        }
         if let Ok(list) = &verdict.facts {
             if list.reach == Reach::Whole && matches!(checked, Ok(_) | Err(CheckFail::Diags { .. })) {
                 verdict.reads = Some(list.digest(alloc));
@@ -950,18 +943,8 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
                 }
                 then(&mut r, &*lowered, &done);
             }
-            Err(CheckFail::Diags { diags, .. }) => {
-                for (code, at, about) in diags.iter() {
-                    with alloc = alloc {
-                        verdict.diagnostics.push(BodyDiagnostic {
-                            code: code.code(),
-                            text: Covariant::new(String::from_str(about), alloc),
-                            start: at.start,
-                            end: at.end,
-                            notes: Covariant::new(Vec::new(), alloc),
-                        });
-                    }
-                }
+            Err(CheckFail::Diags { owner, diags, filed }) => {
+                with alloc = alloc { check_diagnostics(&r, &lowered, owner, &diags, &filed, &mut verdict); }
             }
             Err(CheckFail::Gap { gaps, .. }) => {
                 for g in gaps {
@@ -1087,6 +1070,51 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
         then(&mut r, &lowered, checked);
         verdict.diagnostics.sort_by_key(|d| (d.start, d.end, d.code));
         Some(verdict)
+    }
+}
+
+/// A bodyless method's defaults can fail while checking another item. Its
+/// ranges belong to the declaration. Anchor the verdict at the caller's
+/// start and keep the declaration and expansion location in the message.
+fn check_diagnostics<'a, 'n, S: NamesSource<'n>>(
+    r: &Records<'_, 'n, S>, body: &Body<'_>, owner: Ck,
+    diags: &[(blaze_typeck::DiagCode, blaze_typeck::Range, std::boxed::Box<str>)],
+    filed: &[super::expansion_origin::Filed], verdict: &mut BodyVerdict<'a>,
+) using alloc: Alloc<'a> {
+    let declaration = (owner != body.owner).then(|| super::check::item_shown(r, owner));
+    let file_start = declaration.as_ref().and_then(|_| {
+        let head = r.store.fns.get(&owner)?;
+        let place = r.names.place_of(head.lib)?;
+        let (blaze_scope::resolve::At::File(file), start) = r.names.item_start(head.lib)? else { return None };
+        let offset = if head.container.is_some() {
+            every_body::offset_in(r.names.text_of(head.lib)?.text, head.text)?
+        } else {
+            0
+        };
+        Some((r.names.file_shown(place.krate, file)?, start.checked_add(offset)?))
+    });
+    for (i, (code, at, about)) in diags.iter().enumerate() {
+        let (start, end, mut text) = match &declaration {
+            None => (at.start, at.end, Covariant::new(String::from_str(about), alloc)),
+            Some(name) => {
+                let text = match file_start {
+                    Some((path, base)) => format_covariant(alloc, format_args!(
+                        "{about}\n  declared in `{name}` at {path} bytes {}..{}",
+                        u64::from(base) + u64::from(at.start), u64::from(base) + u64::from(at.end),
+                    )),
+                    None => format_covariant(alloc, format_args!(
+                        "{about}\n  declared in `{name}` at item bytes {}..{}", at.start, at.end,
+                    )),
+                };
+                (0, 0, text)
+            }
+        };
+        if let Some(place) = filed.get(i).filter(|p| !matches!(p, super::expansion_origin::Filed::Own)) {
+            blaze_own::text::format_into(&mut text, format_args!("\n  {place}"));
+        }
+        verdict.diagnostics.push(BodyDiagnostic {
+            code: code.code(), text, start, end, notes: Covariant::new(Vec::new(), alloc),
+        });
     }
 }
 
@@ -1601,6 +1629,14 @@ struct ProjectEffectProvider<'p, 'r, 'n, S: NamesSource<'n>> {
 }
 
 impl<'n, S: NamesSource<'n>> ProjectEffectProvider<'_, '_, 'n, S> {
+    /// Only the solved graph certifies sysroot identity. A no-core crate can
+    /// supply its own lang items without implementing core's progress laws.
+    fn sysroot_lang(&self, item: blaze_typeck::LangItem) -> Option<LibKey> {
+        let core = self.r.names.solved()?.graph().sysroot().core?;
+        let key = self.r.index.lang(super::langs::lang_name(item)?)?;
+        (self.r.names.crate_of(key)? == core.index()).then_some(key)
+    }
+
     fn allocator_contract(&self, key: blaze_typeck::ItemKey) -> Option<(CapSet, EffectSet)> {
         if blaze_build::synthetic_item::is_synthetic_item_key(key) {
             return None;
@@ -1966,6 +2002,51 @@ where
 }
 
 impl<'n, S: NamesSource<'n>> super::effects_driver::EffectProvider for ProjectEffectProvider<'_, '_, 'n, S> {
+    fn is_range_adt(&self, adt: Ck) -> bool {
+        self.sysroot_lang(blaze_typeck::LangItem::Range).map(checker_of) == Some(adt)
+    }
+
+    fn is_range_next(&self, caller: EffectInst, callee: Ck, args: blaze_typeck::List) -> bool {
+        use blaze_typeck::LangItem;
+        let Some(entry) = self.resolved_calls.get(&ResolvedCallKey { caller, callee, args, is_method: true }) else {
+            return false;
+        };
+        // Shape-only selection carries no concrete arguments. Require the
+        // actual sysroot impl specialized to one primitive Step type.
+        let (true, Some(selected)) = (entry.resolved_method, entry.args) else { return false };
+        let tys = self.r.store.tys.view();
+        let Ok(&[step]) = tys.list(selected) else { return false };
+        if !matches!(tys.get(step), Some(PNode::Int(_) | PNode::Uint(_) | PNode::Char)) {
+            return false;
+        }
+        let Some((trait_key, name)) = effect_trait_member(self.r, callee) else { return false };
+        let Some(owner) = self.r.keys.library_in(self.r.names, trait_key) else { return false };
+        let Some(next) = self.sysroot_lang(LangItem::IteratorNext) else { return false };
+        let mut exact = false;
+        if !self.r.names.each_member(owner, &mut |member| {
+            exact |= member.key == next && member.name == Some(name);
+        }) || !exact {
+            return false;
+        }
+        let Some(impl_key) = self.r.store.fns.get(&entry.item).and_then(|head| head.container) else {
+            return false;
+        };
+        let Some(imp) = self.r.store.impls.get(&impl_key) else { return false };
+        if imp.trait_ != Some(trait_key)
+            || !self.r.keys.library_in(self.r.names, impl_key).is_some_and(|lib| self.is_in_core(lib))
+            || !matches!(tys.get(imp.self_ty), Some(PNode::Adt(key, _)) if self.is_range_adt(*key))
+        {
+            return false;
+        }
+        // The AIR scanner follows 0 out of the loop and 1 into the body.
+        let (Some(none), Some(some)) = (self.sysroot_lang(LangItem::OptionNone), self.sysroot_lang(LangItem::OptionSome))
+        else { return false };
+        let Some(ctor) = self.r.store.ctors.get(&checker_of(some)) else { return false };
+        let Some(option) = self.r.store.adts.get(&ctor.adt) else { return false };
+        let [empty, full] = option.variants.as_slice() else { return false };
+        empty.key == checker_of(none) && full.key == checker_of(some) && option.discrs.as_slice() == [0, 1]
+    }
+
     fn drop_with_method(&self) -> Option<Ck> {
         let tr = super::langs::find(
             self.r.index,
@@ -2538,13 +2619,14 @@ fn ensure_lang_trait_fn<'n, S: NamesSource<'n>>(
 /// No statement moves, so argument evaluation and unwind edges stay in source order.
 fn project_effect_operands<'a>(
     air: &mut blaze_build::LoweredAir<Alloc<'a>>,
+    ground: &mut blaze_typeck::PortableTys<'a>,
     bounds: &[(u32, EffectSet)],
-    orders: &[(blaze_typeck::Range, Ck, crate::guarded::OwnedVec<'_, usize>)],
+    orders: &[(blaze_typeck::Range, Ck, crate::guarded::OwnedVec<'_, Option<usize>>)],
     scratch: Alloc<'_>,
     output: Alloc<'a>,
 ) -> Result<crate::guarded::OwnedVec<'a, (blaze_typeck::typed_body::AirTy, Callback)>, blaze_build::BuildError> {
-    use blaze_typeck::typed_body::{AirBodyBuilder, AirTy, CastKind, LocalKind, Operand,
-        PortableTy, PortableTys, StmtKind, Value};
+    use blaze_typeck::typed_body::{AirBodyBuilder, AirTy, CastKind, ConstDecl, ConstId,
+        ConstKind, LocalKind, Operand, PortableTy, PortableTys, StmtKind, Value};
     use blaze_own::{DropWith, LinearGuard};
     use crate::guarded::OwnedVec;
     use blaze_build::BuildError;
@@ -2723,6 +2805,7 @@ fn project_effect_operands<'a>(
         place.ty = ty;
         local.ty = ty;
     }
+    let mut omitted = None;
     for stmt in b.statements.as_mut_slice() {
         if orders.is_empty() || stmt.span.hi != u32::MAX { continue; }
         let index = usize::try_from(stmt.span.lo).map_err(|_| bad())?;
@@ -2730,15 +2813,41 @@ fn project_effect_operands<'a>(
         stmt.span.lo = span.start;
         stmt.span.hi = span.end;
         let (StmtKind::CallPoly { callee, args, .. } | StmtKind::TailCall { callee, args }
-            | StmtKind::Intrinsic { callee, args, .. }) = stmt.kind else { continue };
+            | StmtKind::Intrinsic { callee, args, .. }) = &mut stmt.kind else { continue };
         // Synthesized calls such as Provide::provide inherit the enclosing expression's span.
         let target = air.callees.get(callee.index()).ok_or_else(bad)?;
         let blaze_build::CalleeTarget::Direct(instance) = target else { continue };
-        if instance.item != *expected || args.range().len() != order.len() { continue; }
+        if instance.item != *expected { continue; }
         let source = view.operands.get(args.range()).ok_or_else(bad)?;
+        if source.len() != order.iter().flatten().count() { return Err(bad()); }
+        // call_events numbers explicit operands consecutively for bounds,
+        // substitutions and recursion. Reserve each hole in this scan-only
+        // range with a unit constant. It carries no pointer or decrease facts
+        // and cannot certify an unknown default callback as pure.
+        if order.len() != source.len() {
+            let padding = if let Some(op) = omitted {
+                op
+            } else {
+                let unit = ground.intern(PNode::Tuple(blaze_typeck::List::EMPTY)).map_err(BuildError::Erasure)?;
+                let ty = with alloc = output { b.tys.push(PortableTy::Unit) };
+                if ty.index() != air.ground_types.len() { return Err(bad()); }
+                air.ground_types.push(unit);
+                let id = ConstId(u32::try_from(b.consts.len()).map_err(|_| bad())?);
+                with alloc = output { b.consts.push(ConstDecl { ty, kind: ConstKind::Scalar { bits: 0 } }); }
+                omitted = Some(Operand::Const(id));
+                Operand::Const(id)
+            };
+            args.start = u32::try_from(b.operands.len()).map_err(|_| bad())?;
+            args.end = args.start.checked_add(u32::try_from(order.len()).map_err(|_| bad())?).ok_or_else(bad)?;
+            with alloc = output { b.operands.try_resize(args.range().end, padding) }.map_err(|cause| {
+                BuildError::Erasure(blaze_typeck::CheckError::Limit(blaze_typeck::Limit::Allocation(cause)))
+            })?;
+        }
         let formal = b.operands.as_mut_slice().get_mut(args.range()).ok_or_else(bad)?;
-        for (dest, &index) in formal.iter_mut().zip(order.iter()) {
-            *dest = *source.get(index).ok_or_else(bad)?;
+        for (dest, &slot) in formal.iter_mut().zip(order.iter()) {
+            if let Some(index) = slot {
+                *dest = *source.get(index).ok_or_else(bad)?;
+            }
         }
     }
     let mut projected = LinearGuard::dismiss(builder).0.finish();
@@ -2792,6 +2901,8 @@ fn lower_effect_ir_in<'n, 'a, S: NamesSource<'n>>(
     fn_trait_methods: [Option<Ck>; 3],
     drop: Option<Ck>,
 ) -> Result<EffectAir<'a>, EffectLowerError> {
+    let layout = super::types::target_layout(r.names, body.module)
+        .map_err(|what| blaze_build::BuildError::Malformed { what })?;
     let lview = body.lowered.view();
     let t = body.typeck.view(blaze_typeck::PTys::EMPTY);
     let done_tys = done.types.view();
@@ -2932,9 +3043,13 @@ fn lower_effect_ir_in<'n, 'a, S: NamesSource<'n>>(
             let index = u32::try_from(orders.len()).map_err(|_| bad())?;
             let receiver = usize::from(matches!(view.exprs.get(call.ix()), Some(blaze_typeck::Expr::MethodCall { .. })));
             let mut order = crate::guarded::OwnedVec::new_in(alloc);
-            order.extend_in(0..receiver);
+            order.extend_in((0..receiver).map(Some));
             for &source in plan.param_to_source.iter() {
-                order.push_in(receiver.checked_add(source).ok_or_else(bad)?);
+                order.push_in(if source == usize::MAX {
+                    None
+                } else {
+                    Some(receiver.checked_add(source).ok_or_else(bad)?)
+                });
             }
             orders.push_in((*range, key, order));
             *range = blaze_typeck::Range { start: index, end: u32::MAX };
@@ -2956,7 +3071,7 @@ fn lower_effect_ir_in<'n, 'a, S: NamesSource<'n>>(
         }?;
         let mut air = Covariant::new(air, output);
         let bounds = if closure.is_none() { head.fn_ptr_effects.as_slice() } else { &[] };
-        let callbacks = project_effect_operands(&mut air, bounds, orders.as_slice(), alloc, output)?;
+        let callbacks = project_effect_operands(&mut air, &mut ground, bounds, orders.as_slice(), alloc, output)?;
         let verified = air.body.verify().map_err(blaze_build::BuildError::AirBody)?;
         let view = verified.view();
         use blaze_typeck::typed_body::{Callee, StmtKind};
@@ -2985,7 +3100,7 @@ fn lower_effect_ir_in<'n, 'a, S: NamesSource<'n>>(
                 with alloc = output { drops.push(((place, context), args)); }
             }
         }
-        Ok(EffectAir { air, ground, calls, drops, callbacks })
+        Ok(EffectAir { layout, air, ground, calls, drops, callbacks })
     })()
 }
 

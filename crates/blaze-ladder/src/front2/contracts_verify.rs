@@ -17,55 +17,12 @@ use super::body::Body;
 /// separators, optional integer type suffix like `usize`/`i64`/`u32`) into a signed `i64`.
 pub fn parse_int_literal(raw: &str) -> Option<i64> {
     let s = raw.trim();
-    if s.is_empty() {
+    // ZIR validates the entire suffix, including arbitrary-width integers.
+    let blaze_zir::body::form::Lit::Int(_) = blaze_zir::body::lit::lit_of(parser::SyntaxKind::INT_NUMBER, s)? else {
         return None;
-    }
-    let (radix, rest) = if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-        (16u128, hex)
-    } else if let Some(bin) = s.strip_prefix("0b").or_else(|| s.strip_prefix("0B")) {
-        (2u128, bin)
-    } else if let Some(oct) = s.strip_prefix("0o").or_else(|| s.strip_prefix("0O")) {
-        (8u128, oct)
-    } else {
-        (10u128, s)
     };
-
-    // Strip optional integer suffix (`u8`, `u16`, `u32`, `u64`, `u128`, `usize`, `i8`, ..., `isize`).
-    let bytes = rest.as_bytes();
-    let mut end = bytes.len();
-    for (idx, &b) in bytes.iter().enumerate() {
-        if b == b'u' || b == b'i' {
-            end = idx;
-            break;
-        }
-    }
-    let digits = bytes.get(..end)?;
-    if digits.is_empty() {
-        return None;
-    }
-
-    let mut acc: u128 = 0;
-    let mut saw_digit = false;
-    for &b in digits {
-        if b == b'_' {
-            continue;
-        }
-        let d = match b {
-            b'0'..=b'9' => u128::from(b - b'0'),
-            b'a'..=b'f' if radix == 16 => u128::from(b - b'a' + 10),
-            b'A'..=b'F' if radix == 16 => u128::from(b - b'A' + 10),
-            _ => return None,
-        };
-        if d >= radix {
-            return None;
-        }
-        saw_digit = true;
-        acc = acc.checked_mul(radix)?.checked_add(d)?;
-    }
-    if !saw_digit {
-        return None;
-    }
-    i64::try_from(acc).ok()
+    let digits = s.split_once(['i', 'u']).map_or(s, |(digits, _)| digits);
+    i64::try_from(crate::front_words::int_value(digits)?).ok()
 }
 
 /// Checks all `requires(...)` / `ensures(...)` refinement contracts on `body` via `blaze-typeck`
@@ -118,6 +75,12 @@ mod tests {
         assert_eq!(parse_int_literal("1_024u64"), Some(1024));
         assert_eq!(parse_int_literal("0x10u32"), Some(16));
         assert_eq!(parse_int_literal("0b1010_i64"), Some(10));
+        assert_eq!(parse_int_literal("0xffi56"), Some(255));
+        assert_eq!(parse_int_literal("1u32junk"), None);
+        assert_eq!(parse_int_literal("2i"), None);
+        assert_eq!(parse_int_literal("3u129"), None);
+        assert_eq!(parse_int_literal("4usize << 2"), None);
+        assert_eq!(parse_int_literal("5f64"), None);
         assert_eq!(parse_int_literal("not_a_num"), None);
     }
 

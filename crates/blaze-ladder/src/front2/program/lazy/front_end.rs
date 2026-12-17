@@ -964,16 +964,15 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
         for &imp in keys.iter() {
             if let Some(h) = self.store.impls.get(&imp) {
                 let clauses = self.store.preds.get(&imp).map_or([].as_slice(), |p| p.clauses.as_slice());
-                if let Some(pat) = crate::front2::drop_with::extract_pattern(
+                let pat = crate::front2::drop_with::extract_pattern(
                     drop_with_trait,
                     tys,
                     h.generics,
                     h.self_ty,
                     h.trait_args,
                     clauses,
-                ) {
-                    out.push_in(pat);
-                }
+                )?;
+                out.push_in(pat);
             }
         }
         Ok(out)

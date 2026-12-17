@@ -45,7 +45,7 @@ pub fn library_of(files: &[SourceFile<'_>], root: &str, new: NewFront<'_>, panic
     }
     let file = files.iter().find(|f| f.path == root).ok_or(RunError::NoMain)?;
     let edition = edition::PackageEdition::of_manifest(new.edition).map_err(|_| RunError::Edition { written: new.edition.into() })?;
-    let target = blaze_scope::task::Target::AARCH64_APPLE_DARWIN;
+    let target = blaze_scope::task::Target::host();
     let target_cfg = blaze_scope::task::Cfg::of(&target, &[], alloc);
     let mut atoms: Vec<(&str, Option<&str>)> = target_cfg.atoms().to_vec();
     crate::panic_strategy::derive_cfg(&mut atoms, panic);
@@ -103,7 +103,8 @@ mod tests {
         assert_eq!(of("#![feature(no_core, lang_items)]\n#![no_core]\n#[lang = \"sized\"] trait Sized {}\nfn main() {}\n", shelf), Library::None);
         assert_eq!(of("fn main() {}\n", shelf), Library::Shelf);
         assert_eq!(of("#![no_core]\nextern crate core;\nfn main() {}\n", shelf), Library::Shelf);
-        assert_eq!(of("#![cfg_attr(target_os = \"macos\", no_core)]\nfn main() {}\n", shelf), Library::None);
+        let expected = if blaze_scope::task::Target::host().os == "macos" { Library::None } else { Library::Shelf };
+        assert_eq!(of("#![cfg_attr(target_os = \"macos\", no_core)]\nfn main() {}\n", shelf), expected);
         assert_eq!(of("fn main() {}\n", None), Library::None);
     }
 }

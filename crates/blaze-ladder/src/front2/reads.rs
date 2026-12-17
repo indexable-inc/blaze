@@ -324,6 +324,23 @@ impl<'a> Asked<'a> {
     }
 }
 
+/// Questions that cannot be prefetched or replayed in a caller's world.
+pub(super) fn declaration_only(q: &Question) -> bool {
+    matches!(q, Question::Path(..) | Question::TraitsInScope(_) | Question::MemberVisible(..)
+        | Question::MemberUnstable(..) | Question::ConstCall(_) | Question::SameCrate(_)
+        | Question::ImplsOf(..))
+}
+
+/// Anonymous scopes are numbered separately in every default. Trait impl
+/// answers also depend on the declaration's visible crates. Keep actual
+/// crate-bucket facts unchanged so their keys still identify the records.
+pub(super) fn at_default(owner: tc::ItemKey, slot: usize, mut row: Read) -> Read {
+    if matches!(row.fact.kind, FactKind::Name | FactKind::TraitsInScope | FactKind::ImplBucket) {
+        row.fact.detail = part(&("parameter default", owner, slot, row.fact.detail));
+    }
+    row
+}
+
 /// A hasher of a question's part through its derived `Hash`, every integer at a fixed width
 /// and little-endian (an enum's discriminant is hashed as an `isize`: 8 bytes here on any
 /// machine), into the checker's stable hasher.
@@ -525,6 +542,11 @@ pub fn facts_with_buckets<'a>(
             | Question::AdtHeader(_) | Question::ConstCall(_) | Question::SameCrate(_) => {}
         }
     }
+    canonicalize(&mut rows)?;
+    Ok(rows)
+}
+
+pub(super) fn canonicalize(rows: &mut Vec<Read>) -> Result<(), ReadsError> {
     rows.sort_unstable();
     let mut previous: Option<Read> = None;
     let mut conflict = None;
@@ -545,7 +567,7 @@ pub fn facts_with_buckets<'a>(
     if let Some(error) = conflict {
         return Err(error);
     }
-    Ok(rows)
+    Ok(())
 }
 
 #[cfg(test)]

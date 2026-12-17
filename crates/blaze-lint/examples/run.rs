@@ -14,8 +14,11 @@
 use core::{fmt::{self, Write}, num::{NonZeroU32, NonZeroUsize}};
 
 use blaze_hash::cap::{Map, Set};
-use blaze_lint::{Findings, Rule, RuleSet, Scope, Span, TestBits, Unit, UnitPlan, Units, Variants, holes_in, lex_floor, lint_in};
-use blaze_own::{Alloc, DropWith, LinearGuard, cap::{BTreeMap, String, Vec}, format_in, replace_linear};
+use blaze_lint::{
+    Findings, ModuleBindings, Rule, RuleSet, Run, Scope, Span, TestBits, Unit, UnitPlan, Units, Variants,
+    holes_in, lex_floor, lint_file_imports, lint_in, module_bindings_zir,
+};
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap::{BTreeMap, String, Vec}, format_in, replace_linear};
 use blaze_zir::{Edition, ItemKind, detect_blaze_extensions, lower_file};
 use bstd::{
     Cx,
@@ -36,7 +39,7 @@ struct File {
     path: String,
     parts: Vec<String>,
     text: String,
-    units: Vec<UnitPlan>,
+    units: Vec<(UnitPlan, Option<ModuleBindings>)>,
     holes: Vec<Span>,
     children: Vec<u32>,
     /// The closing brace of a leaf function selected for the edit benchmark.
@@ -62,12 +65,19 @@ impl<'a> DropWith<Alloc<'a>> for File {
 }
 
 /// A borrowed string and its allocator for one formatting call.
-struct WriteText<'s, 'a>(&'s mut String, Alloc<'a>);
+struct WriteText<'s, 'a> {
+    text: &'s mut String,
+    alloc: Alloc<'a>,
+    refusal: Option<AllocFailure>,
+}
 
 impl fmt::Write for WriteText<'_, '_> {
     fn write_str(&mut self, text: &str) -> fmt::Result {
-        with alloc = self.1 { self.0.push_str(text); }
-        Ok(())
+        let result = with alloc = self.alloc { self.text.try_push_str(text) };
+        result.map_err(|error| {
+            self.refusal = Some(error);
+            fmt::Error
+        })
     }
 }
 
@@ -98,22 +108,30 @@ fn plan(cx: &Cx, parts: Vec<String>, text: String) -> Result<File, Error> using 
     let view = zir.view();
     let planned = Units::plan_zir(view, alloc)
         .map_err(|error| Error::new(format_in!(cx.frame(), "{}: {error:?}", path.as_str()).as_str()))?;
-    let units = Vec::from_slice(&planned.list);
-    let holes = Vec::from_slice(&planned.holes);
-    let children = Vec::from_slice(&planned.children);
+    let mut units = LinearGuard::new(Vec::try_with_capacity(planned.list.len())?, move |v| v.drop_with(alloc));
+    for (at, &unit) in planned.list.iter().enumerate() {
+        let module = at == 0 || view.item_kind.get(at - 1) == Some(&ItemKind::Mod.byte());
+        let bindings = module.then(|| module_bindings_zir(view, at));
+        units.try_push((unit, bindings)).map_err(|refused| refused.why)?;
+    }
     let mut leaves = view.item_kind.iter().enumerate().filter(|&(item, &kind)| {
-        kind == ItemKind::Fn as u8
+        kind == ItemKind::Fn.byte()
             && !view.item_body_range[item].is_empty()
-            && units[item + 1].children.is_empty()
+            && units[item + 1].0.children.is_empty()
     });
     let middle = leaves.clone().count() / 2;
-    let edit_at = leaves.nth(middle).and_then(|(item, _)| {
-        let close = units[item + 1].end.checked_sub(1)? as usize;
-        (text.as_bytes().get(close) == Some(&b'}')).then_some(close)
-    });
+    let edit_at = match leaves.nth(middle).and_then(|(item, _)| units[item + 1].0.end.checked_sub(1)) {
+        Some(end) => {
+            let close = usize::try_from(end)?;
+            (text.as_bytes().get(close) == Some(&b'}')).then_some(close)
+        }
+        None => None,
+    };
+    let holes = Vec::from_slice(&planned.holes);
+    let children = Vec::from_slice(&planned.children);
     let mut mods = Vec::new();
     for (item, &kind) in view.item_kind.iter().enumerate() {
-        if kind == ItemKind::Mod as u8 && view.item_body_range[item].is_empty() {
+        if kind == ItemKind::Mod.byte() && view.item_body_range[item].is_empty() {
             let name = view.item_name_text(item).trim_start_matches("r#");
             mods.push((item + 1, String::from_str(name)));
         }
@@ -126,11 +144,11 @@ fn plan(cx: &Cx, parts: Vec<String>, text: String) -> Result<File, Error> using 
         [.., up, _, name] if name == "main.rs" && BIN_DIRS.contains(&up.as_str()) => true,
         [.., dir, name] if name == "main.rs" && dir == "src" => true,
         [.., dir, _] => BIN_DIRS.contains(&dir.as_str()),
-        _ => false,
+        [] | [_] => false,
     };
     Ok(File {
         path: LinearGuard::dismiss(path), parts: LinearGuard::dismiss(parts), text: LinearGuard::dismiss(text),
-        units, holes, children, edit_at, mods, bin_root, build_script, test,
+        units: LinearGuard::dismiss(units), holes, children, edit_at, mods, bin_root, build_script, test,
     })
 }
 
@@ -139,48 +157,73 @@ impl File {
         Scope::file(if self.test { TestBits::CFG } else { TestBits::NONE }, self.bin_root, self.build_script)
     }
 
-    fn children(&self, unit: UnitPlan) -> &[u32] {
-        &self.children[unit.children.from as usize..unit.children.to as usize]
+    fn children(&self, unit: UnitPlan) -> Result<&[u32], Error> {
+        let range = usize::try_from(unit.children.from)?..usize::try_from(unit.children.to)?;
+        self.children.as_slice().get(range).ok_or_else(|| Error::new("run: invalid child range"))
+    }
+
+    // Keep inherited scopes unmodified so an edit can replace a module's own bindings.
+    fn unit(&self, at: usize, inherited: Scope, rules: &RuleSet) -> Result<Unit<'_>, Error> {
+        let (plan, bindings) = self.units[at];
+        let scope = match bindings {
+            Some(names) if rules.reads_module_bindings() && inherited.test == TestBits::NONE => {
+                inherited.with_module_bindings(names, at != 0)
+            }
+            Some(_) | None => inherited,
+        };
+        let range = usize::try_from(plan.base)?..usize::try_from(plan.end)?;
+        let text = self.text.as_str().get(range).ok_or_else(|| Error::new("run: invalid unit range"))?;
+        Ok(Unit { text, holes: holes_in(plan, &self.holes), scope })
+    }
+
+    fn imports<'a>(&self, out: &mut Findings<'a>, alloc: Alloc<'a>) -> Result<Run, Error> {
+        lint_file_imports(&self.text, self.scope(), alloc, out)
+            .map_err(|error| Error::new(format_in!(alloc, "{}: imports: {error:?}", self.path.as_str()).as_str()))
     }
 
     // The benchmark lints source slices. Comments, whitespace and child boundaries are
     // observable to its rules, so normalized item keys cannot stand for this input.
-    fn lint_bytes_key(&self, unit: UnitPlan) -> [u8; 32] {
+    fn lint_bytes_key(input: &Unit<'_>) -> [u8; 32] {
         let mut key = blaze_blake3::Hasher::new_derive_key("blaze lint run unit bytes 1");
-        key.update(&unit.children.len().to_le_bytes());
-        for hole in holes_in(unit, &self.holes) {
+        key.update(&input.holes.len().to_le_bytes());
+        for hole in input.holes {
             key.update(&hole.start.to_le_bytes());
             key.update(&hole.end.to_le_bytes());
         }
-        key.update(&self.text.as_bytes()[unit.base as usize..unit.end as usize]);
+        key.update(input.text.as_bytes());
         key.finalize()
     }
 
-    /// Lints every unit in order; `each` sees each unit's index, scope and the findings it
-    /// pushed. Returns the units' scopes.
+    /// The whole-file import pass has no unit index and is never cached as a unit.
+    /// Returns the inherited scopes, before adding each module's own bindings.
     fn lint_all<'a>(
         &self,
         rules: &RuleSet,
         out: &mut Findings<'a>,
-        mut each: impl FnMut(usize, Scope, &Findings<'a>, blaze_lint::Run, blaze_lint::TestBits),
+        mut each: impl FnMut(Option<usize>, &Unit<'_>, &Findings<'a>, Run, TestBits) -> Result<(), Error>,
     ) -> Result<Vec<Scope>, Error> using alloc: Alloc<'a> {
-        let mut scopes = LinearGuard::new(Vec::from_elem(self.scope(), self.units.len()), move |v| v.drop_with(alloc));
+        let mut scopes = LinearGuard::new(Vec::try_from_elem(self.scope(), self.units.len())?, move |v| v.drop_with(alloc));
         // `variant-count`'s fact of the file, gathered once (one lex where the file has `enum`).
         let variants = match rules.runs(Rule::VariantCount) {
             true => Variants::gather(&self.text, alloc)
                 .map_err(|error| Error::new(format_in!(alloc, "{}: {error:?}", self.path.as_str()).as_str()))?,
             false => Variants::new_in(alloc),
         };
-        for (at, &unit) in self.units.iter().enumerate() {
-            let input = Unit { text: &self.text[unit.base as usize..unit.end as usize], holes: holes_in(unit, &self.holes), scope: scopes[at] };
+        for (at, &(unit, _)) in self.units.iter().enumerate() {
+            let input = self.unit(at, scopes[at], rules)?;
             let linted = match lint_in(rules, &input, &variants, unit.base, alloc, out) {
                 Ok(linted) => linted,
                 Err(error) => return Err(Error::new(format_in!(alloc, "{}: unit {at}: {error:?}", self.path.as_str()).as_str())),
             };
-            for (&child, scope) in self.children(unit).iter().zip(linted.children.iter()) {
-                scopes[child as usize] = *scope;
+            for (&child, scope) in self.children(unit)?.iter().zip(linted.children.iter()) {
+                scopes[usize::try_from(child)?] = *scope;
             }
-            each(at, scopes[at], out, linted.findings, linted.test_at_end);
+            each(Some(at), &input, out, linted.findings, linted.test_at_end)?;
+        }
+        if rules.runs(Rule::UnusedImport) {
+            let imports = self.imports(out, alloc)?;
+            let file = Unit { text: &self.text, holes: &[], scope: self.scope() };
+            each(None, &file, out, imports, file.scope.test)?;
         }
         Ok(LinearGuard::dismiss(scopes))
     }
@@ -315,7 +358,7 @@ fn timed(cx: &Cx, clock: &Clock, files: &[File], one: bool, work: &(dyn Fn(&File
 fn lint_file(file: &File, heap: Heap, rules: &RuleSet) -> Result<usize, Error> {
     let alloc = heap.alloc();
     let mut out = Findings::new_in(alloc);
-    with alloc = alloc { file.lint_all(rules, &mut out, |_, _, _, _, _| {})?.free(); }
+    with alloc = alloc { file.lint_all(rules, &mut out, |_, _, _, _, _| Ok(()))?.free(); }
     Ok(out.list.len())
 }
 
@@ -351,10 +394,12 @@ fn mark_test_modules(files: &mut [File], none: &RuleSet) -> Result<(), Error> us
         for (i, file) in files.iter().enumerate() {
             found.clear();
             test_mods.clear();
-            file.lint_all(none, &mut found, |at, scope, _, _, at_end| {
-                if tests[i] || scope.test != TestBits::NONE || at_end != TestBits::NONE {
+            file.lint_all(none, &mut found, |at, input, _, _, at_end| {
+                let Some(at) = at else { return Ok(()) };
+                if tests[i] || input.scope.test != TestBits::NONE || at_end != TestBits::NONE {
                     test_mods.insert(at);
                 }
+                Ok(())
             })?.free();
             for (at, name) in file.mods.iter() {
                 if test_mods.contains(at) {
@@ -424,9 +469,11 @@ fn run(cx: &Cx, out: Out, args: Args, clock: Clock, heap: Heap, root: Dir<ReadWr
         units += file.units.len();
         let mut found = Findings::new_in(alloc);
         file.lint_all(&RuleSet::ALL, &mut found, |at, _, found, run, _| {
-            let base = file.units[at].base as usize;
-            for finding in &found.list[run.from as usize..run.to as usize] {
-                let prefix = &file.text.as_bytes()[..base + finding.range.start as usize];
+            let base = at.map_or(0, |i| file.units[i].0.base);
+            let range = usize::try_from(run.from)?..usize::try_from(run.to)?;
+            for finding in &found.list[range] {
+                let start = base.checked_add(finding.range.start).ok_or_else(|| Error::new("run: finding offset overflow"))?;
+                let prefix = file.text.as_bytes().get(..usize::try_from(start)?).ok_or_else(|| Error::new("run: finding outside file"))?;
                 let line = blaze_memchr::memchr_iter(b'\n', prefix).count();
                 let rule = finding.rule();
                 let key = (rule.id(), rule.name(), finding.template.kind());
@@ -439,10 +486,15 @@ fn run(cx: &Cx, out: Out, args: Args, clock: Clock, heap: Heap, root: Dir<ReadWr
                 }
                 fixes += found.fixes_of(finding).len();
                 if let Some(dump) = dump.as_mut() {
-                    writeln!(WriteText(dump, alloc), "{} {} {} {}", rule.name(), finding.template.kind(), file.path.as_str(), line + 1)
-                        .expect("writing to a string cannot fail");
+                    let mut writer = WriteText { text: dump, alloc, refusal: None };
+                    writeln!(writer, "{} {} {} {}", rule.name(), finding.template.kind(), file.path.as_str(), line + 1)
+                        .map_err(|error| match writer.refusal {
+                            Some(cause) => Error::from(cause),
+                            None => Error::from(error),
+                        })?;
                 }
             }
+            Ok(())
         })?.free();
     }
     drop(seen_lines);
@@ -486,14 +538,17 @@ fn run(cx: &Cx, out: Out, args: Args, clock: Clock, heap: Heap, root: Dir<ReadWr
     let Some(at) = largest.edit_at else {
         return Ok(());
     };
-    let mut kept = LinearGuard::new(Vec::with_capacity(largest.units.len()), move |kept| kept.drop_with(alloc));
+    let mut kept = LinearGuard::new(Vec::try_with_capacity(largest.units.len())?, move |kept| kept.drop_with(alloc));
     let mut found = Findings::new_in(alloc);
     let old_variants = Variants::gather(&largest.text, alloc)
         .map_err(|error| Error::new(format_in!(cx.frame(), "{}: {error:?}", largest.path.as_str()).as_str()))?;
-    let scopes = largest.lint_all(&RuleSet::ALL, &mut found, |u, scope, _, findings, _| {
-        let unit = largest.units[u];
-        let reads = old_variants.unit_key(unit.base, unit.end - unit.base, holes_in(unit, &largest.holes));
-        kept.push(((largest.lint_bytes_key(unit), scope.key(), reads), findings.len()));
+    let scopes = largest.lint_all(&RuleSet::ALL, &mut found, |u, input, _, findings, _| {
+        let Some(u) = u else { return Ok(()) };
+        let unit = largest.units[u].0;
+        let reads = old_variants.unit_key(unit.base, unit.end - unit.base, input.holes);
+        kept.try_push(((File::lint_bytes_key(input), input.scope.key(), reads), findings.len()))
+            .map_err(|refused| refused.why)?;
+        Ok(())
     })?;
     let mut scopes = LinearGuard::new(scopes, move |scopes| scopes.drop_with(alloc));
     let mut edited = String::new();
@@ -505,7 +560,8 @@ fn run(cx: &Cx, out: Out, args: Args, clock: Clock, heap: Heap, root: Dir<ReadWr
     for part in largest.parts.iter() {
         parts.push(String::from_str(part.as_str()));
     }
-    let after = LinearGuard::new(plan(cx, parts, edited)?, move |file| file.drop_with(alloc));
+    let mut after = LinearGuard::new(plan(cx, parts, edited)?, move |file| file.drop_with(alloc));
+    after.test = largest.test;
     let outlined = seconds_since(&clock, start)?;
     let mut found = Findings::new_in(alloc);
     // The edit adds no item, so unit `u` is the same entry before and after: a hit's children
@@ -519,26 +575,26 @@ fn run(cx: &Cx, out: Out, args: Args, clock: Clock, heap: Heap, root: Dir<ReadWr
     if after.units.len() != kept.len() {
         return Err(Error::new("run: the benchmark edit changed the number of lint units"));
     }
-    for (u, &unit) in after.units.iter().enumerate() {
-        let holes = holes_in(unit, &after.holes);
-        let reads = variants.unit_key(unit.base, unit.end - unit.base, holes);
+    for (u, &(unit, _)) in after.units.iter().enumerate() {
+        let input = after.unit(u, scopes[u], &RuleSet::ALL)?;
+        let reads = variants.unit_key(unit.base, unit.end - unit.base, input.holes);
         let (key, count) = kept[u];
-        if key == (after.lint_bytes_key(unit), scopes[u].key(), reads) {
+        if key == (File::lint_bytes_key(&input), input.scope.key(), reads) {
             // A hit: its findings and its children's scopes are the record's.
             reused_findings += count;
             continue;
         }
         relinted += 1;
-        let input = Unit { text: &after.text[unit.base as usize..unit.end as usize], holes, scope: scopes[u] };
         match lint_in(&RuleSet::ALL, &input, &variants, unit.base, alloc, &mut found) {
             Ok(linted) => {
-                for (&child, scope) in after.children(unit).iter().zip(linted.children.iter()) {
-                    scopes[child as usize] = *scope;
+                for (&child, scope) in after.children(unit)?.iter().zip(linted.children.iter()) {
+                    scopes[usize::try_from(child)?] = *scope;
                 }
             }
             Err(error) => return Err(Error::new(format_in!(cx.frame(), "{}: unit {u}: {error:?}", after.path.as_str()).as_str())),
         }
     }
+    after.imports(&mut found, alloc)?;
     let relint = seconds_since(&clock, start)?;
     out.line(
         cx,

@@ -157,6 +157,35 @@ pub(super) fn callee_index(v: &View<'_, '_>, close: usize) -> Option<usize> {
 
 /// The last path segment before an argument list or the end of a bare pipe target.
 pub(super) fn segment_before(v: &View<'_, '_>, open: usize) -> Option<usize> {
+    segment_name(v, before_arguments(v, open)?)
+}
+
+/// A type-qualified associated call starts at the outer '<' even when
+/// the method owner is a nested path. Do not interpret a trait in
+/// `<T as Trait>` as the type, or change ordinary callee recognition.
+pub(super) fn associated_owner(v: &View<'_, '_>, separator: usize) -> Option<(usize, usize)> {
+    let at = before_arguments(v, separator)?;
+    if v.punct(at, b'<') && !(at >= 2 && v.colons(at - 2)) {
+        let (owner, end) = super::path_end(v, at + 1)?;
+        return (end + 1 == separator).then_some((owner, at));
+    }
+    let name = segment_name(v, at)?;
+    Some((name, name))
+}
+
+fn segment_name(v: &View<'_, '_>, mut at: usize) -> Option<usize> {
+    if v.punct(at, b'<') {
+        at = at.checked_sub(3)?;
+        if !v.colons(at + 1) {
+            return None;
+        }
+    }
+    v.path_ident(at).map(|_| at)
+}
+
+/// Return the last token before a call or separator, backing up to the
+/// opening angle if it ends with generic arguments or a qualified type.
+fn before_arguments(v: &View<'_, '_>, open: usize) -> Option<usize> {
     let mut at = open.checked_sub(1)?;
     if v.punct(at, b'>') {
         // `name::<..>(`: back over the generic arguments to the `::`.
@@ -186,12 +215,8 @@ pub(super) fn segment_before(v: &View<'_, '_>, open: usize) -> Option<usize> {
             }
             at = at.checked_sub(1)?;
         }
-        at = at.checked_sub(3)?;
-        if !v.colons(at + 1) {
-            return None;
-        }
     }
-    v.path_ident(at).map(|_| at)
+    Some(at)
 }
 
 /// Whether the call ending at `close` is one whose `Err` is no error.

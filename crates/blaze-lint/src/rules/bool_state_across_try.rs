@@ -2,7 +2,7 @@
 //! propagate an error out of the method, but cannot supply its parent's reset.
 
 use blaze_hash::cap::Map;
-use blaze_own::{Alloc, cap::Vec};
+use blaze_own::{Alloc, AllocFailure, cap::Vec};
 
 use super::{Kind, Module, Sink, View, closure_end, find_fn_parts, nested_item_end, scope_track::is_locally_allowed};
 use crate::engine::K;
@@ -91,15 +91,17 @@ fn async_end(v: &View<'_, '_>, j: usize) -> Option<usize> {
 // Handlers are visited in reverse call order, but each body in source order.
 // Credit only direct resets that cannot be bypassed by an earlier exit. A
 // later write in the same handler can invalidate that credit, even in a branch.
-fn count_handler<'u>(v: &View<'u, '_>, pipe: usize, limit: usize, site: usize, guards: &mut Guards<'u>) using alloc: Alloc<'_> {
-    let Some(end) = closure_end(v, pipe, limit) else { return };
+fn count_handler<'u>(v: &View<'u, '_>, pipe: usize, limit: usize, site: usize, guards: &mut Guards<'u>)
+    -> Result<(), AllocFailure> using alloc: Alloc<'_>
+{
+    let Some(end) = closure_end(v, pipe, limit) else { return Ok(()) };
     let mut j = pipe + 1;
     while j < end && !v.punct(j, b'|') {
         j = v.closing(j).unwrap_or(j) + 1;
     }
     j += 1;
     if v.pair(j, b'-', b'>') {
-        let Some(open) = v.opening(end) else { return };
+        let Some(open) = v.opening(end) else { return Ok(()) };
         j = open;
     }
     if v.punct(j, b'{') {
@@ -124,16 +126,19 @@ fn count_handler<'u>(v: &View<'u, '_>, pipe: usize, limit: usize, site: usize, g
         } else if v.is_ident(j, "return") || v.punct(j, b'?') {
             may_exit = true;
         } else if let Some(field) = assigned_field(v, j) {
-            let guard = guards.get_or_insert_with(field, |_| (field, Guard::default()));
+            let guard = guards.try_get_or_insert_with(field, |_| (field, Guard::default()))?;
             let value = literal_value(v, j + 4, end).map(|(value, _)| value);
             let direct = j == start || matches!(v.kind(j - 1), Some(K::P(b';' | b'}') | K::Hole));
             guard.observe(site, pipe, value, !may_exit && depth == 0 && direct);
         }
         j += 1;
     }
+    Ok(())
 }
 
-fn count_guards<'u>(v: &View<'u, '_>, mut at: usize, site: usize, guards: &mut Guards<'u>) using alloc: Alloc<'_> {
+fn count_guards<'u>(v: &View<'u, '_>, mut at: usize, site: usize, guards: &mut Guards<'u>)
+    -> Result<(), AllocFailure> using alloc: Alloc<'_>
+{
     // Follow error handlers through calls that preserve an error. Stop at
     // any unrelated call, even if another argument has a matching reset.
     while at > 0 && v.punct(at - 1, b')') {
@@ -150,9 +155,10 @@ fn count_guards<'u>(v: &View<'u, '_>, mut at: usize, site: usize, guards: &mut G
             break;
         }
         let Some((operator, pipe)) = super::lossy_map_err::handler_start(v, open - 1) else { break };
-        count_handler(v, pipe, at - 1, site, guards);
+        count_handler(v, pipe, at - 1, site, guards)?;
         at = operator;
     }
+    Ok(())
 }
 
 struct Write {
@@ -198,14 +204,17 @@ pub(crate) fn check_fn(v: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize) {
                         continue;
                     }
                 }
-                blocks.push(j);
+                let Some(()) = sink.record(blocks.try_push(j)) else { break };
             } else if v.punct(j, b'}') {
                 let _ = blocks.pop();
             } else if v.punct(j, b'?') && !writes.is_empty() && !v.toks[j].in_attr()
                 && matches!(v.kind(j - 1), Some(K::Ident | K::Raw | K::Int | K::P(b')' | b']' | b'}' | b'?')))
             {
                 sites += 1;
-                count_guards(v, j, sites, &mut guards);
+                if let Err(why) = count_guards(v, j, sites, &mut guards) {
+                    sink.refused.get_or_insert(why);
+                    break;
+                }
             } else if (matches!(v.kind(j - 1), Some(K::P(b'{' | b'}' | b';') | K::Hole)) || v.toks[j - 1].in_attr())
                 && !v.toks[j].in_attr()
             {
@@ -220,7 +229,7 @@ pub(crate) fn check_fn(v: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize) {
                     j += 1;
                     continue;
                 };
-                let mut previous = latest.insert((block, field), writes.len());
+                let Some(mut previous) = sink.record(latest.try_insert((block, field), writes.len())) else { break };
                 let unguarded_for = |reset: bool| sites - guards.get(field).map_or(0, |g| g.counts[usize::from(reset)]);
                 if previous.is_some_and(|index| writes[index].value != value) {
                     let now = unguarded_for(value);
@@ -231,7 +240,8 @@ pub(crate) fn check_fn(v: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize) {
                         previous = write.previous;
                     }
                 }
-                writes.push(Write { at: j, last, value, unguarded: unguarded_for(!value), previous, report: false });
+                let write = Write { at: j, last, value, unguarded: unguarded_for(!value), previous, report: false };
+                let Some(()) = sink.record(writes.try_push(write)) else { break };
             }
             j += 1;
         }

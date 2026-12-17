@@ -220,47 +220,32 @@ pub fn parse_max_complexity_attr(body: &str) -> Option<ComplexityClass> {
     let trimmed = body.trim();
     let rest = trimmed.strip_prefix('O').or_else(|| trimmed.strip_prefix('o'))?.trim_start();
     let inner = rest.strip_prefix('(')?.strip_suffix(')')?.trim();
-    if inner.is_empty() {
+    if inner == "1" {
+        return Some(ComplexityClass::O1);
+    }
+    let tail = inner.strip_prefix('N').or_else(|| inner.strip_prefix('n'))?;
+    if tail.is_empty() {
+        return Some(ComplexityClass::ON);
+    }
+    // Require a separator after N. A single star is legal only at this boundary.
+    let trimmed = tail.trim_start();
+    let factor = if let Some(rest) = trimmed.strip_prefix('*') {
+        rest
+    } else if trimmed.len() < tail.len() {
+        trimmed
+    } else {
+        return None;
+    };
+    let mut words = factor.split_ascii_whitespace();
+    let log = words.next()?;
+    if log.eq_ignore_ascii_case("log") {
+        if !words.next()?.eq_ignore_ascii_case("n") {
+            return None;
+        }
+    } else if !log.eq_ignore_ascii_case("logn") {
         return None;
     }
-    let mut parts = [""; 4];
-    let mut count = 0usize;
-    let bytes = inner.as_bytes();
-    let mut i = 0usize;
-    // Bounded: advances `i` monotonically over `bytes.len()`.
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b.is_ascii_whitespace() || b == b'*' {
-            i += 1;
-            continue;
-        }
-        if !b.is_ascii_alphanumeric() {
-            return None;
-        }
-        let start = i;
-        while i < bytes.len() && bytes[i].is_ascii_alphanumeric() {
-            i += 1;
-        }
-        if count >= parts.len() {
-            return None;
-        }
-        parts[count] = &inner[start..i];
-        count += 1;
-    }
-    match count {
-        1 if parts[0] == "1" => Some(ComplexityClass::O1),
-        1 if parts[0].eq_ignore_ascii_case("n") => Some(ComplexityClass::ON),
-        2 if parts[0].eq_ignore_ascii_case("n") && parts[1].eq_ignore_ascii_case("logn") => {
-            Some(ComplexityClass::ONLogN)
-        }
-        3 if parts[0].eq_ignore_ascii_case("n")
-            && parts[1].eq_ignore_ascii_case("log")
-            && parts[2].eq_ignore_ascii_case("n") =>
-        {
-            Some(ComplexityClass::ONLogN)
-        }
-        _ => None,
-    }
+    words.next().is_none().then_some(ComplexityClass::ONLogN)
 }
 
 /// Analyzes `text` using [`ComplexityConfig::DEFAULT`].
@@ -616,9 +601,16 @@ fn comment_has_complexity_proof(comment: &str) -> bool {
 }
 
 #[inline]
+fn uint_token(text: &str, tok: Tok) -> Option<u64> {
+    if tok.kind() != K::Int {
+        return None;
+    }
+    parse_uint_lit(tok_str(text, tok))
+}
+
+#[inline]
 fn is_zero_int_tok(text: &str, tok: Tok) -> bool {
-    matches!(tok.kind, TokenKind::Literal { kind: LiteralKind::Int { .. }, .. })
-        && parse_uint_lit(tok_str(text, tok)) == Some(0)
+    uint_token(text, tok) == Some(0)
 }
 
 /// Analyzes `text` for bump-arena interleaved pushes, quadratic loop operations, and
@@ -923,7 +915,7 @@ fn item_body_open(
             let prev = tok_str(text, *toks.get(j - 1)?);
             let type_name = j >= item + 3 && (is_double_colon(toks, j - 3)
                 || (toks.get(j - 3)?.kind == TokenKind::Minus && toks.get(j - 2)?.kind == TokenKind::Gt));
-            if type_name || !(function && prev == "using" || matches!(prev, "const" | "comptime")) {
+            if !crate::rules::signature_group(function, prev, type_name) {
                 return Some(j);
             }
         }
@@ -1731,7 +1723,7 @@ fn small_count(text: &str, tok: Tok, limit: u64, locals: &Locals<'_>) -> bool {
         return locals.lookup(tok_str(text, tok))
             .is_some_and(|idx| matches!(locals.stack[idx].kind, LocalKind::SmallCount | LocalKind::CheckedCount));
     }
-    parse_uint_lit(tok_str(text, tok)).is_some_and(|n| n <= limit)
+    uint_token(text, tok).is_some_and(|n| n <= limit)
 }
 
 fn len_call(text: &str, toks: &[Tok]) -> bool {
@@ -2281,8 +2273,8 @@ fn is_small_const_iter(
         && toks[start + 1].end == toks[start + 2].start
     {
         if let (Some(lo), Some(hi)) = (
-            parse_uint_lit(tok_str(text, toks[start])),
-            parse_uint_lit(tok_str(text, toks[start + 3])),
+            uint_token(text, toks[start]),
+            uint_token(text, toks[start + 3]),
         ) {
             return hi.saturating_sub(lo) <= config.small_const_loop_bound;
         }
@@ -2297,8 +2289,8 @@ fn is_small_const_iter(
         && toks[start + 2].end == toks[start + 3].start
     {
         if let (Some(lo), Some(hi)) = (
-            parse_uint_lit(tok_str(text, toks[start])),
-            parse_uint_lit(tok_str(text, toks[start + 4])),
+            uint_token(text, toks[start]),
+            uint_token(text, toks[start + 4]),
         ) {
             // Compare the distance directly. A full inclusive u64 range has 2^64 trips.
             return hi < lo || hi - lo < config.small_const_loop_bound;
@@ -3157,7 +3149,7 @@ mod tests {
     #[test]
     fn signature_groups_do_not_hide_loops_or_leak_nested_bodies() {
         let src = "fn outer(xs: &[u8]) {
-            fn inner(xs: &[u8]) using { alloc: Bump<'_> } -> usize {
+            fn inner(xs: &[u8]) using { alloc: Bump<'_> } -> usize / {block} {
                 let mut a = Vec::new(); let mut b = Vec::new();
                 for &x in xs { a.push(x); b.push(x); xs.contains(&x); }
                 a.len()
@@ -3905,8 +3897,21 @@ mod tests {
         assert_eq!(parse_max_complexity_attr("O(n)"), Some(ComplexityClass::ON));
         assert_eq!(parse_max_complexity_attr("O(N log N)"), Some(ComplexityClass::ONLogN));
         assert_eq!(parse_max_complexity_attr("O(N * log N)"), Some(ComplexityClass::ONLogN));
+        assert_eq!(parse_max_complexity_attr("O(n*logn)"), Some(ComplexityClass::ONLogN));
+        for bad in ["O(*1*)", "O(*N)", "O(N*)", "O(N ** log N)", "O(N log*N)"] {
+            assert_eq!(parse_max_complexity_attr(bad), None, "{bad}");
+        }
         assert_eq!(parse_max_complexity_attr("O(N^2)"), None);
         assert_eq!(parse_max_complexity_attr(""), None);
+    }
+
+    #[test]
+    fn identifiers_are_not_constant_range_bounds() {
+        let found = run("#[blaze::max_complexity(O(1))] fn f(_1: usize) {
+            for i in 0.._1 {} for j in _1..=2 {} for k in 0..1_0 {}
+        }");
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(found.iter().all(|f| f.kind == ComplexityLintKind::MaxComplexityDepth));
     }
 
     #[test]

@@ -72,6 +72,61 @@ impl fmt::Display for NotItsCfg {
     }
 }
 
+enum InvalidRow {
+    MetadataOrder,
+    OmissionOrder,
+    EmptyOmission,
+}
+
+impl InvalidRow {
+    fn at(self, at: usize) -> RecordRefused {
+        let why = match self {
+            Self::MetadataOrder => "package metadata not strictly by id",
+            Self::OmissionOrder => "left-out targets not strictly by (package, kind, name)",
+            Self::EmptyOmission => "a target left out with no feature off",
+        };
+        RecordRefused { at, why }
+    }
+}
+
+impl From<InvalidRow> for NotItsCfg {
+    fn from(error: InvalidRow) -> Self {
+        match error {
+            InvalidRow::MetadataOrder | InvalidRow::OmissionOrder | InvalidRow::EmptyOmission => RECORD_FAILURE,
+        }
+    }
+}
+
+/// Validate each ordered column while streaming it, so both readers can reject
+/// an invalid key before allocating or visiting the rest of its row.
+#[derive(Default)]
+struct RecordOrder<'a> {
+    meta: Option<LockId>,
+    left: Option<(LockId, LeftOutKind, &'a str)>,
+}
+
+impl<'a> RecordOrder<'a> {
+    fn metadata(&mut self, id: LockId) -> Result<(), InvalidRow> {
+        if self.meta.is_some_and(|last| last >= id) {
+            return Err(InvalidRow::MetadataOrder);
+        }
+        self.meta = Some(id);
+        Ok(())
+    }
+
+    fn omitted(&mut self, package: LockId, kind: LeftOutKind, name: &'a str, off: usize) -> Result<(), InvalidRow> {
+        if off == 0 {
+            return Err(InvalidRow::EmptyOmission);
+        }
+        let key = (package, kind, name);
+        if self.left.is_some_and(|last| last >= key) {
+            return Err(InvalidRow::OmissionOrder);
+        }
+        self.left = Some(key);
+        Ok(())
+    }
+}
+
 /// The graph's bytes. Each unit's cfg set is not written: it is its platform's atoms (the two
 /// platforms are written once), its features and its kind's flags, remade on decode; a unit
 /// whose cfg is other than that is [`NotItsCfg`].
@@ -93,6 +148,11 @@ pub fn encode<'g, 'r>(graph: &UnitGraph<'g>, target: &TargetDesc<'g>, host: &Tar
         }
     }
     w.count(graph.units.len())?;
+    // The same walk as decode checks bounds on both dependency and script
+    // edges before following them, including the reserved no-script sentinel.
+    if crate::cycle(graph.units.as_slice(), alloc)?.is_some() {
+        return Err(refused);
+    }
     // count has already established that every position fits a non-sentinel UnitId.
     for (at, unit) in (0..u32::MAX).zip(graph.units.iter()) {
         let desc = if unit.for_host { host } else { target };
@@ -124,6 +184,10 @@ pub fn encode<'g, 'r>(graph: &UnitGraph<'g>, target: &TargetDesc<'g>, host: &Tar
         w.u8(u8::from(unit.for_host) | (u8::from(unit.feature_side == HostFeatureSide::Host) << 1))?;
         match unit.edition.blaze {
             Some(blaze) => {
+                // The manifest spelling alone determines syntax on decode.
+                if unit.edition.syntax != blaze.rust() {
+                    return Err(refused);
+                }
                 w.u8(1)?;
                 w.text(blaze.manifest())?;
             }
@@ -143,14 +207,8 @@ pub fn encode<'g, 'r>(graph: &UnitGraph<'g>, target: &TargetDesc<'g>, host: &Tar
         }
         w.count(unit.deps.len())?;
         for dep in unit.deps.iter() {
-            if dep.unit.index() >= graph.units.len() {
-                return Err(refused);
-            }
             w.text(&dep.name)?;
             w.u32(dep.unit.0)?;
-        }
-        if unit.build_script.is_some_and(|id| id.index() >= graph.units.len()) {
-            return Err(refused);
         }
         w.u32(unit.build_script.map_or(u32::MAX, |id| id.0))?;
         match &unit.links {
@@ -162,8 +220,10 @@ pub fn encode<'g, 'r>(graph: &UnitGraph<'g>, target: &TargetDesc<'g>, host: &Tar
         }
     }
     // Each package's metadata (`CARGO_PKG_*`), by id: what a crate's environment reads.
+    let mut order = RecordOrder::default();
     w.count(graph.meta.len())?;
     for (id, meta) in graph.meta.iter() {
+        order.metadata(*id)?;
         w.u32(id.0)?;
         for value in meta.values() {
             w.text(value)?;
@@ -172,6 +232,7 @@ pub fn encode<'g, 'r>(graph: &UnitGraph<'g>, target: &TargetDesc<'g>, host: &Tar
     // The targets left out by `required-features`, in the graph's order.
     w.count(graph.left_out.len())?;
     for left in graph.left_out.iter() {
+        order.omitted(left.package, left.kind, left.name.as_str(), left.off.len())?;
         w.u32(left.package.0)?;
         w.text(&left.package_name)?;
         w.u8(match left.kind {
@@ -335,7 +396,8 @@ pub fn decode<'a>(bytes: &[u8], alloc: Alloc<'a>) -> Result<Decoded<'a>, RecordR
         }
         let edition = r.edition_ref()?;
         let crate_name = r.text()?;
-        let root = String::try_from_str_in(r.root()?, alloc).map_err(|error| r.allocation(error, "cannot allocate record text"))?;
+        let root = r.root()?;
+        let root = r.owned(root)?;
         let nf = r.count(4)?;
         let mut features: Scratch<'a, Text<'a>> = r.column(nf)?;
         for _ in 0..nf {
@@ -380,13 +442,12 @@ pub fn decode<'a>(bytes: &[u8], alloc: Alloc<'a>) -> Result<Decoded<'a>, RecordR
             links,
         });
     }
+    let mut order = RecordOrder::default();
     let nm = r.count(36)?;
     let mut meta: Scratch<'a, (LockId, PackageMeta<'a>)> = r.column(nm)?;
     for _ in 0..nm {
         let id = LockId(r.u32()?);
-        if meta.as_slice().last().is_some_and(|(last, _)| *last >= id) {
-            return r.refuse("package metadata not strictly by id");
-        }
+        order.metadata(id).map_err(|error| error.at(r.at))?;
         let mut values: [Text<'a>; 8] = core::array::from_fn(|_| String::new_in(alloc));
         for value in values.iter_mut() {
             *value = r.text()?;
@@ -405,17 +466,13 @@ pub fn decode<'a>(bytes: &[u8], alloc: Alloc<'a>) -> Result<Decoded<'a>, RecordR
             3 => LeftOutKind::Bench,
             _ => return r.refuse("no such left-out target kind"),
         };
-        let name = r.text()?;
+        let name = r.str_ref()?;
         let no = r.count(4)?;
-        if no == 0 {
-            return r.refuse("a target left out with no feature off");
-        }
+        order.omitted(package, kind, name, no).map_err(|error| error.at(r.at))?;
+        let name = r.owned(name)?;
         let mut off: Scratch<'a, Text<'a>> = r.column(no)?;
         for _ in 0..no {
             off.push(r.text()?);
-        }
-        if left_out.as_slice().last().is_some_and(|last: &LeftOut<'a>| (last.package, last.kind, last.name.as_str()) >= (package, kind, name.as_str())) {
-            return r.refuse("left-out targets not strictly by (package, kind, name)");
         }
         left_out.push(LeftOut { package, package_name, kind, name, off });
     }
@@ -585,19 +642,15 @@ pub fn scan_units<'b, 'a>(bytes: &'b [u8], alloc: Alloc<'a>) -> Result<Scratch<'
         units.push(ScannedUnit { index, name, version, kind, for_host, edition, crate_name, root, has_test_cfg, has_build_script });
     }
     let nm = r.count(36)?;
-    let mut last_meta: Option<LockId> = None;
+    let mut order = RecordOrder::default();
     for _ in 0..nm {
         let id = LockId(r.u32()?);
-        if last_meta.is_some_and(|last| last >= id) {
-            return r.refuse("package metadata not strictly by id");
-        }
-        last_meta = Some(id);
+        order.metadata(id).map_err(|error| error.at(r.at))?;
         for _ in 0..8 {
             r.str_ref()?;
         }
     }
     let nl = r.count(21)?;
-    let mut last_left: Option<(LockId, LeftOutKind, &'b str)> = None;
     for _ in 0..nl {
         let package = LockId(r.u32()?);
         let _package_name = r.str_ref()?;
@@ -610,16 +663,10 @@ pub fn scan_units<'b, 'a>(bytes: &'b [u8], alloc: Alloc<'a>) -> Result<Scratch<'
         };
         let name = r.str_ref()?;
         let no = r.count(4)?;
-        if no == 0 {
-            return r.refuse("a target left out with no feature off");
-        }
+        order.omitted(package, kind, name, no).map_err(|error| error.at(r.at))?;
         for _ in 0..no {
             r.str_ref()?;
         }
-        if last_left.is_some_and(|last| last >= (package, kind, name)) {
-            return r.refuse("left-out targets not strictly by (package, kind, name)");
-        }
-        last_left = Some((package, kind, name));
     }
     if r.at != bytes.len() {
         return r.refuse("bytes after the record");
@@ -877,6 +924,10 @@ impl<'b, 'a> Reader<'b, 'a> {
 
     fn text(&mut self) -> Result<Text<'a>, RecordRefused> {
         let s = self.str_ref()?;
+        self.owned(s)
+    }
+
+    fn owned(&self, s: &str) -> Result<Text<'a>, RecordRefused> {
         String::try_from_str_in(s, self.alloc).map_err(|error| self.allocation(error, "cannot allocate record text"))
     }
 
@@ -963,11 +1014,91 @@ impl<'b, 'a> Reader<'b, 'a> {
 mod scan_tests {
     use blaze_manifest::lock::LockId;
     use blaze_own::String;
-    use edition::{Edition, PackageEdition};
+    use edition::{BlazeEdition, Edition, PackageEdition};
 
     use super::{RecordRefused, ScannedKind, decode, encode, scan_units};
     use crate::resolve::unit_cfg;
-    use crate::{CfgAtom, ExtraUnit, HostFeatureSide, Resolver, TargetDesc, Unit, UnitDep, UnitGraph, UnitId, UnitKind, scratch};
+    use crate::{CfgAtom, ExtraUnit, HostFeatureSide, LeftOut, LeftOutKind, PackageMeta, Resolver, TargetDesc, Unit, UnitDep, UnitGraph, UnitId, UnitKind, scratch};
+
+    #[test]
+    fn encode_refuses_invalid_edges_and_inconsistent_editions() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let s = |v: &str| String::from_str_in(v, alloc);
+        let desc = TargetDesc { triple: s("aarch64-apple-darwin"), cfg: scratch(alloc) };
+        let make = |edition, dep, build_script| {
+            let mut deps = scratch(alloc);
+            if let Some(dep) = dep {
+                deps.push(dep);
+            }
+            let mut units = scratch(alloc);
+            units.push(Unit {
+                package: LockId(0),
+                name: s("app"),
+                version: s("1.0.0"),
+                kind: UnitKind::Lib,
+                for_host: false,
+                feature_side: HostFeatureSide::Target,
+                edition,
+                crate_name: s("app"),
+                root: s("src/lib.rs"),
+                features: scratch(alloc),
+                cfg: crate::must_ok(
+                    unit_cfg(&desc, &[], test: false, unwinds: false, proc_macro: false, alloc: alloc),
+                    "lib cfg",
+                ),
+                deps,
+                build_script,
+                links: None,
+            });
+            let graph = UnitGraph { units, resolver: Resolver::V3, meta: scratch(alloc), left_out: scratch(alloc) };
+            encode(&graph, target: &desc, host: &desc, alloc: alloc)
+        };
+        for blaze in BlazeEdition::ALL {
+            let edition = PackageEdition { syntax: blaze.rust(), blaze: Some(blaze) };
+            let bytes = crate::must_ok(make(edition, None, None), "consistent edition");
+            let back = crate::must_ok(decode(bytes.as_slice(), alloc), "consistent graph");
+            assert_eq!(back.graph.units.get(0).map(|unit| unit.edition), Some(edition));
+            assert!(make(PackageEdition { syntax: Edition::Edition2021, ..edition }, None, None).is_err());
+            // Self-cycle, one past the last unit, and the absent-script marker as a real ID.
+            for id in [UnitId(0), UnitId(1), UnitId(u32::MAX)] {
+                let dep = UnitDep { name: s("dep"), unit: id };
+                assert!(make(edition, Some(dep), None).is_err());
+                assert!(make(edition, None, Some(id)).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn encode_requires_ordered_metadata_and_justified_omissions() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let s = |v: &str| String::from_str_in(v, alloc);
+        let desc = TargetDesc { triple: s("aarch64-apple-darwin"), cfg: scratch(alloc) };
+        let mut graph = UnitGraph { units: scratch(alloc), resolver: Resolver::V3, meta: scratch(alloc), left_out: scratch(alloc) };
+        for second in [LockId(0), LockId(1), LockId(2)] {
+            graph.meta.clear();
+            graph.meta.push((LockId(1), PackageMeta::unstated(alloc)));
+            graph.meta.push((second, PackageMeta::unstated(alloc)));
+            assert_eq!(encode(&graph, target: &desc, host: &desc, alloc: alloc).is_ok(), second > LockId(1));
+        }
+        let omitted = |name: &str, features: &[&str]| {
+            let mut off = scratch(alloc);
+            for &feature in features {
+                off.push(s(feature));
+            }
+            LeftOut { package: LockId(1), package_name: s("app"), kind: LeftOutKind::Bin, name: s(name), off }
+        };
+        graph.left_out.push(omitted("a", &[]));
+        assert!(encode(&graph, target: &desc, host: &desc, alloc: alloc).is_err());
+        for second in ["a", "b", "c"] {
+            graph.left_out.clear();
+            graph.left_out.push(omitted("b", &["feature"]));
+            graph.left_out.push(omitted(second, &["feature"]));
+            assert_eq!(encode(&graph, target: &desc, host: &desc, alloc: alloc).is_ok(), second > "b");
+        }
+        let bytes = crate::must_ok(encode(&graph, target: &desc, host: &desc, alloc: alloc), "ordered rows");
+        assert!(decode(bytes.as_slice(), alloc).is_ok());
+        assert!(scan_units(bytes.as_slice(), alloc).is_ok());
+    }
 
     #[test]
     fn record_text_identifies_the_first_invalid_byte() {

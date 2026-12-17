@@ -202,7 +202,7 @@ fn header(toks: &[Tok], text: &str, i: usize) -> Option<Header> {
                         (toks.get(j - 3)?.kind, toks.get(j - 2)?.kind),
                         (TokenKind::Colon, TokenKind::Colon) | (TokenKind::Minus, TokenKind::Gt)
                     );
-                    if type_name || !matches!(prev.spelling(text), "using" | "const" | "comptime") {
+                    if !crate::rules::signature_group(true, prev.spelling(text), type_name) {
                         return Some(Header { params: params?, open: j });
                     }
                 }
@@ -741,6 +741,7 @@ fn signature_comparisons_leave_the_function_body_visible() {
             "fn f() -> (r: usize) ensures r >= 1 { if ready() { 1 } else { 2 } }",
             "fn f() -> using { if ready() { a() } else { b() } }",
             "fn f() -> types::using { if ready() { a() } else { b() } }",
+            "fn f() / {block} { if ready() { work(); } }",
         ] {
             let fps = fingerprint_file(0, src, 1, alloc);
             assert_eq!(fps.first().map(|fp| fp.range.of(src)), Some(src));

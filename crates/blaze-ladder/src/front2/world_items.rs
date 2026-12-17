@@ -548,6 +548,7 @@ impl<'w, 'n, S: NamesSource<'n>> BodyWorld<'w, 'n, S> {
             || self.store.inline_for_probe
             || self.keys.local_kind(self.owner).is_some()
             || self.keys.source_local_body(self.owner).is_some()
+            || self.spell.default_paths().is_some()
             || self.store.locals.body(self.owner).is_some_and(|body| !body.rows.is_empty())
         {
             return None;
@@ -595,6 +596,11 @@ impl<'w, 'n, S: NamesSource<'n>> BodyWorld<'w, 'n, S> {
     ///   is `w`'s need asked once on the store's board ([`super::asks::ask_seed`]); made, the
     ///   question is asked again at once; failed, the round's fill; refused, a gap naming it.
     pub(super) fn store_want<T>(&self, w: Want) -> Fetch<T> {
+        // A default holds a PortableTys overlay lease. Import only after the
+        // lease is dropped so appending to stable columns cannot renumber it.
+        if self.spell.default_paths().is_some() {
+            return self.fill(Fill::Store(w));
+        }
         if let Some(seeds) = self.store.seeds {
             if self.store.asks.once() {
                 use super::asks::Imported;
@@ -637,6 +643,9 @@ impl<'w, 'n, S: NamesSource<'n>> BodyWorld<'w, 'n, S> {
     ///   which meets the same seed or refusal and names it there (rule 3: nothing is dropped;
     ///   the fill repeats the work through `&mut`, where the refusal is kept).
     fn impl_question<T>(&self, fill: Fill) -> Fetch<T> {
+        if self.spell.default_paths().is_some() {
+            return self.fill(fill);
+        }
         let (Some(seeds), Some(b)) = (self.store.seeds, self.buckets) else { return self.fill(fill) };
         use super::check::{BuildOrder, Importing, Made, inherent_question, trait_question};
         let mut heads = Importing { keys: self.keys, store: self.store, seeds };
@@ -809,6 +818,30 @@ impl<'n, S: NamesSource<'n>> World for BodyWorld<'_, 'n, S> {
     // have a signature but no source parameter column.
     fn fn_param_names(&self, _: Seal, item: ItemKey) -> Fetch<Option<&[Option<Name>]>> {
         Ok(self.store.fns.get(&item).map(|head| head.front_function().fn_param_names()))
+    }
+
+    fn fn_unsafe_hazards(&self, _: Seal, item: ItemKey) -> Fetch<Option<blaze_zir::UnsafeHazards>> {
+        Ok(self.store.fns.get(&item).and_then(|head| head.unsafe_hazards))
+    }
+
+    fn intrinsic_name(&self, _: Seal, item: ItemKey) -> Fetch<Option<Name>> {
+        let Some(head) = self.store.fns.get(&item) else { return Ok(None) };
+        if head.qualifiers.typing().0 & TypeAttrs::INTRINSIC == 0 {
+            return Ok(None);
+        }
+        match super::consts::written_name(self.names, head.lib) {
+            Some(name) => Ok(Some(Name::of(name))),
+            None => self.gap(Gap::Fill(FillError::NoDetail(head.lib))),
+        }
+    }
+
+    fn fn_param_defaults(&self, _: Seal, item: ItemKey) -> Fetch<&[bool]> {
+        Ok(self.store.fns.get(&item).map(|head| head.param_defaults.as_slice()).unwrap_or_default())
+    }
+
+    fn fn_param_callables(&self, _: Seal, item: ItemKey) -> Fetch<&[Option<tc::effect_row::Callable>]> {
+        // Heads already apply the defining edition. Explicit legacy rows survive here.
+        Ok(self.store.fns.get(&item).map(|head| head.param_callables.as_slice()).unwrap_or_default())
     }
 
     fn fn_param_positional_opt_out(&self, _: Seal, item: ItemKey) -> Fetch<Option<&[bool]>> {
@@ -1348,7 +1381,8 @@ impl<'n, S: NamesSource<'n>> BodyWorld<'_, 'n, S> {
     /// in more ([`super::block_traits`]); a block whose imports are not known is the gap
     /// naming the import.
     fn traits_in_scope_once(&self, scope: ScopeId) -> Fetch<&[ItemKey]> {
-        match self.blocks.at(scope.0) {
+        let blocks = self.spell.default_paths().map_or(self.blocks, |site| &site.blocks);
+        match blocks.at(scope.0) {
             super::block_traits::InScope::Module => Ok(self.traits),
             super::block_traits::InScope::Traits(t) => Ok(t),
             super::block_traits::InScope::Refused(gap) => self.gap(Gap::Local(gap)),

@@ -117,7 +117,7 @@ pub use region_lattice::{
     RegionLattice, RegionLatticeError, RegionName, RegionParseError, RegionTier,
     StaticUsageContext,
 };
-pub use tys::{AliasKind, ConstKind, FnHeader, PredKind, RegionKind, TyKind, Tys};
+pub use tys::{AliasKind, BoundVarsOverflow, ConstKind, FnHeader, PredKind, RegionKind, TyKind, Tys};
 pub use canonical::TyRemap;
 pub use impl_index::{
     FlatImplSlice, ImplId, ImplIds, ImplIndexError, ImplSlice, SelfShapeKey, TraitId,
@@ -128,7 +128,7 @@ pub use properties::{Prop, PropConflict, PropState, TyPropsView};
 pub use snapshot::{SnapshotError, SnapshotWords, TySnapshot, TySnapshotView};
 pub use unified::{
     ConstListId, ConstValId, ConstValRef, InternId, InternPool, InternPoolView, InternTag,
-    MonoKeyId, MonoKeyRef, PoolSnapshotError, PoolTyId, PoolTyListId, PoolTyRef,
+    MonoKeyId, MonoKeyRef, PoolSnapshotError, PoolTyId, PoolTyList, PoolTyListId, PoolTyRef,
 };
 /// Each worker owns one arena. Merge handles through the returned remapping.
 pub type TyInterner<'a> = Tys<'a>;

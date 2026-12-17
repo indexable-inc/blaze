@@ -27,7 +27,7 @@ use crate::loop_tokens::{
 };
 use crate::rules::{View, find_fn_parts, scope_track::is_locally_allowed};
 use crate::sequences::{W_FN, W_FOR, W_LET, W_MUT, W_UNIQ};
-use crate::{Rule, Span, Template};
+use crate::{LintError, Rule, Span, Template};
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum LocalKind {
@@ -223,7 +223,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
     /// Uses lex-time `TF_IN_LOOP` / `TF_AFTER_DOT` / `TF_IN_ATTR` flags + O(1) `match_pos` +
     /// shared `is_locally_allowed` so non-method / non-loop tokens take a single bit test.
     pub(crate) fn linear_method_event(&mut self, i: usize, tok: Tok, state: &mut LinearMethods<'u>)
-    using alloc: Alloc<'_> {
+    -> Result<(), LintError> using alloc: Alloc<'_> {
         match tok.k {
             K::Ident if tok.word() == W_FN && !tok.after_dot() && !tok.in_attr() => {
                 let view = View {
@@ -235,7 +235,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     scope: self.scope,
                 };
                 if let Some((_, _, _, close)) = find_fn_parts(&view, i) {
-                    state.functions.push(close);
+                    state.functions.try_push(close)?;
                 }
             }
             K::P(b'}') if state.functions.last() == Some(&i) => {
@@ -244,15 +244,16 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             K::Ident if tok.in_attr() || tok.in_comptime() => {}
             K::Ident => {
                 if tok.in_loop() && tok.after_dot() && !tok.in_attr() {
-                    self.check_linear_method(i, tok, tok_str(self.text, tok), state);
+                    self.check_linear_method(i, tok, tok_str(self.text, tok), state)?;
                 }
                 if let Some(kind) = binding_kind(self.text, self.toks, self.match_pos, i) {
                     let key = (tok_str(self.text, tok), kind, state.function());
-                    let _previous = state.evidence.insert(key, ());
+                    let _previous = state.evidence.try_insert(key, ())?;
                 }
             }
             K::Raw | K::Life | K::Int | K::Float | K::Lit | K::P(_) | K::Hole | K::Other => {}
         }
+        Ok(())
     }
 
     #[inline]
@@ -273,8 +274,8 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
 
     /// Checks a method call token `tok` (`w`, preceded by a single `.`) inside a loop.
     fn check_linear_method(&mut self, i: usize, tok: Tok, w: &str, state: &LinearMethods<'u>)
-    using alloc: Alloc<'_> {
-        let Some(dot_idx) = i.checked_sub(1) else { return };
+    -> Result<(), LintError> using alloc: Alloc<'_> {
+        let Some(dot_idx) = i.checked_sub(1) else { return Ok(()) };
         let dot = self.toks[dot_idx];
         let next_open = self.toks.get(i + 1).is_some_and(|n| is_punct(*n, b'('));
 
@@ -282,51 +283,51 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             // Unambiguous O(N) shift methods on contiguous Blaze collections.
             "insert_shift" | "try_insert_shift" | "remove_shift" | "insert_slice_shift" | "try_insert_slice_shift" if next_open => {
                 if self.linear_in_loop_allowed(i) {
-                    return;
+                    return Ok(());
                 }
                 self.cost.add(Rule::LinearInLoop);
-                self.cands.push(Cand {
+                self.cands.try_push(Cand {
                     template: Template::LinearShiftInLoop,
                     range: Span::new(dot.start, tok.end),
                     arg: None,
                     plan: Plan::None,
-                });
+                })?;
             }
             // `.insert(0, ..)` on non-Map/Set receivers.
             "insert" if next_open => {
-                let Some(&arg0) = self.toks.get(i + 2) else { return };
-                let Some(&comma) = self.toks.get(i + 3) else { return };
+                let Some(&arg0) = self.toks.get(i + 2) else { return Ok(()) };
+                let Some(&comma) = self.toks.get(i + 3) else { return Ok(()) };
                 if arg0.k == K::Int && is_punct(comma, b',')
                     && match_delim(self.match_pos, i + 1).is_some_and(|close| i + 4 < close)
                     && parse_uint_lit(tok_str(self.text, arg0)) == Some(0)
                 {
                     if self.receiver_is_map_or_set(dot_idx, state) || self.linear_in_loop_allowed(i) {
-                        return;
+                        return Ok(());
                     }
                     self.cost.add(Rule::LinearInLoop);
-                    self.cands.push(Cand {
+                    self.cands.try_push(Cand {
                         template: Template::LinearShiftInLoop,
                         range: Span::new(dot.start, comma.end),
                         arg: None,
                         plan: Plan::None,
-                    });
+                    })?;
                 }
             }
             // `.remove(0)` (literal `0`, never `&0`) on non-Map/Set receivers.
             "remove" if next_open => {
-                let Some(&arg0) = self.toks.get(i + 2) else { return };
-                let Some(&close) = self.toks.get(i + 3) else { return };
+                let Some(&arg0) = self.toks.get(i + 2) else { return Ok(()) };
+                let Some(&close) = self.toks.get(i + 3) else { return Ok(()) };
                 if arg0.k == K::Int && is_punct(close, b')') && parse_uint_lit(tok_str(self.text, arg0)) == Some(0) {
                     if self.receiver_is_map_or_set(dot_idx, state) || self.linear_in_loop_allowed(i) {
-                        return;
+                        return Ok(());
                     }
                     self.cost.add(Rule::LinearInLoop);
-                    self.cands.push(Cand {
+                    self.cands.try_push(Cand {
                         template: Template::LinearShiftInLoop,
                         range: Span::new(dot.start, close.end),
                         arg: None,
                         plan: Plan::None,
-                    });
+                    })?;
                 }
             }
             // find_map and all occur in existing core loops (expand/extent and launch/record).
@@ -334,7 +335,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             "any" | "all" | "find" | "find_map" | "rfind" | "position" | "rposition" if next_open => {
                 let Some(root) = preceding_iter_chain_dot(self.text, self.toks, self.match_pos, dot_idx, false)
                 else {
-                    return;
+                    return Ok(());
                 };
                 if match_delim(self.match_pos, i + 1).is_some_and(|close| close > i + 2)
                     && !receiver_is_small_array(
@@ -343,41 +344,42 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     && !self.linear_in_loop_allowed(root + 1)
                 {
                     self.cost.add(Rule::LinearInLoop);
-                    self.cands.push(Cand {
+                    self.cands.try_push(Cand {
                         template: Template::LinearScanInLoop,
                         range: Span::new(self.toks[root].start, tok.end),
                         arg: None,
                         plan: Plan::None,
-                    });
+                    })?;
                 }
             }
             // Blaze-own's explicit linear scan `.scan_for(..)`.
             "scan_for" if next_open => {
                 if self.linear_in_loop_allowed(i) {
-                    return;
+                    return Ok(());
                 }
                 self.cost.add(Rule::LinearInLoop);
-                self.cands.push(Cand {
+                self.cands.try_push(Cand {
                     template: Template::LinearScanInLoop,
                     range: Span::new(dot.start, tok.end),
                     arg: None,
                     plan: Plan::None,
-                });
+                })?;
             }
             // `.contains(..)` ONLY when the receiver is provably a local Vec/slice (never Map/Set/unknown).
             "contains" if next_open => {
                 if self.receiver_is_proven_linear_seq(dot_idx, state) && !self.linear_in_loop_allowed(i) {
                     self.cost.add(Rule::LinearInLoop);
-                    self.cands.push(Cand {
+                    self.cands.try_push(Cand {
                         template: Template::LinearScanInLoop,
                         range: Span::new(dot.start, tok.end),
                         arg: None,
                         plan: Plan::None,
-                    });
+                    })?;
                 }
             }
             _ => {}
         }
+        Ok(())
     }
 
     /// True when the receiver immediately before `dot_idx` is a local binding provably typed or

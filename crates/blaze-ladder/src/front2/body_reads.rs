@@ -34,9 +34,49 @@ use blaze_typeck::{ItemKey, ReadList};
 use super::body::Body;
 use super::check::{BodyScope, CheckFail, Records};
 use super::source::NamesSource;
-use crate::guarded::{Covariant, ExtendScratch, guard};
+use crate::guarded::{Covariant, ExtendScratch, OwnedVec, guard};
+use super::reads::Read;
 
 const READS_DOMAIN: &str = "blaze-ladder checked body read list 1";
+
+/// Anonymous defaults have their own path tables and visibility. Their
+/// questions have already been resolved to facts by the time we file them.
+pub struct FiledList<'a> {
+    pub body: ReadList<'a>,
+    pub defaults: OwnedVec<'a, Read>,
+}
+
+impl FiledList<'_> {
+    fn len(&self) -> usize {
+        self.body.questions().len().saturating_add(self.defaults.len())
+    }
+}
+
+impl<'a> core::ops::Deref for FiledList<'a> {
+    type Target = ReadList<'a>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.body
+    }
+}
+
+/// The checker's filed rows plus the facts checked at declaration sites.
+pub struct Filed {
+    pub reads: FiledList<'static>,
+    pub needs: tc::Needs<'static>,
+    live_bytes: usize,
+}
+
+impl Filed {
+    fn new(raw: tc::Filed<'static>, defaults: OwnedVec<'static, Read>) -> Self {
+        let live_bytes = raw.live_bytes().saturating_add(defaults.capacity().saturating_mul(core::mem::size_of::<Read>()));
+        Self { reads: FiledList { body: raw.reads, defaults }, needs: raw.needs, live_bytes }
+    }
+
+    pub fn live_bytes(&self) -> usize {
+        self.live_bytes
+    }
+}
 
 /// The digest of one body's read list: each question (sorted, as the checker keeps them, its
 /// derived `Hash` written at fixed widths, `code_records::Fixed`) with its answer's hash, and
@@ -46,17 +86,17 @@ pub struct ReadsDigest(pub ContentId);
 
 impl ReadsDigest {
     /// The digest of `list`; `scratch` holds one question's bytes at a time.
-    pub fn of(list: &ReadList<'_>, scratch: Alloc<'_>) -> ReadsDigest {
+    pub fn of(list: &FiledList<'_>, scratch: Alloc<'_>) -> ReadsDigest {
         digest_rows(list, scratch, None)
     }
 }
 
 /// The digest of `list` ([`ReadsDigest::of`]); with `keep`, also each row's [`KeptRow`]
 /// pushed there, in the list's (sorted) order.
-fn digest_rows(list: &ReadList<'_>, scratch: Alloc<'_>, mut keep: Option<&mut Covariant<'_, CapVec<KeptRow>>>) -> ReadsDigest {
+fn digest_rows(list: &FiledList<'_>, scratch: Alloc<'_>, mut keep: Option<&mut Covariant<'_, CapVec<KeptRow>>>) -> ReadsDigest {
     let mut h = Hasher::new(READS_DOMAIN);
-    let questions = list.questions();
-    let answers = list.rows.column::<1>();
+    let questions = list.body.questions();
+    let answers = list.body.rows.column::<1>();
     h.update(&u64::try_from(questions.len()).unwrap_or(u64::MAX).to_le_bytes());
     let mut bytes = Covariant::new(CapVec::new(), scratch);
     for (q, answer) in questions.iter().zip(answers) {
@@ -67,6 +107,19 @@ fn digest_rows(list: &ReadList<'_>, scratch: Alloc<'_>, mut keep: Option<&mut Co
         if let Some(keep) = keep.as_deref_mut() {
             with alloc = keep.get().1 {
                 keep.push(KeptRow { question: question_print(&bytes), answer: *answer });
+            }
+        }
+    }
+    if !list.defaults.is_empty() {
+        h.part(b"parameter defaults");
+        for row in list.defaults.iter() {
+            let fact = row.fact.bytes();
+            let answer = row.answer.unwrap_or(0);
+            h.part(&fact);
+            h.update(&[u8::from(row.answer.is_some())]);
+            h.update(&answer.to_le_bytes());
+            if let Some(keep) = keep.as_deref_mut() {
+                keep.push_in(KeptRow { question: question_print(&fact), answer });
             }
         }
     }
@@ -121,6 +174,7 @@ pub struct ReadsDiff {
     /// now, and the first check's answer to the same question (`None`: not asked then). At
     /// most [`MOST_DIFF_ROWS`].
     pub second_only: SharedVec<(tc::Question, u64, Option<u64>), Global>,
+    pub changed_defaults: SharedVec<Read, Global>,
     /// How many rows of the second check differ in all (`second_only` holds the first ones).
     pub second_differ: u32,
     /// How many of the first check's questions the second did not ask.
@@ -179,6 +233,9 @@ impl core::fmt::Display for ReadsDiff {
                 write!(f, " [{item}]")?;
             }
         }
+        for row in self.changed_defaults.iter() {
+            write!(f, "; parameter default read {row:?}")?;
+        }
         Ok(())
     }
 }
@@ -206,8 +263,8 @@ impl Digests {
     /// a list of at most [`MOST_KEPT_ROWS`]); `scratch` holds one question's bytes at a time.
     /// A digest already filed for `owner` must be the same: another is
     /// [`CheckFail::ReadsDiffer`], naming the rows that differ, and the first stays.
-    pub fn file(&mut self, owner: ItemKey, list: &ReadList<'_>, scratch: Alloc<'_>) -> Result<(), CheckFail> {
-        let count = list.questions().len();
+    pub fn file(&mut self, owner: ItemKey, list: &FiledList<'_>, scratch: Alloc<'_>) -> Result<(), CheckFail> {
+        let count = list.len();
         if let Some(had) = self.by_owner.get().0.get(&owner).copied() {
             if had.digest == ReadsDigest::of(list, scratch) {
                 return Ok(());
@@ -226,12 +283,12 @@ impl Digests {
     }
 
     /// How `list` differs from the first check's rows `had`.
-    fn diff(&self, had: FiledReads, list: &ReadList<'_>, scratch: Alloc<'_>) -> ReadsDiff {
-        let questions = list.questions();
-        let mut diff = ReadsDiff { first_rows: had.count, second_rows: u32::try_from(questions.len()).unwrap_or(u32::MAX), first_kept: false, second_only: SharedVec::new_in(Global), second_differ: 0, first_only: 0, shown: SharedVec::new_in(Global) };
+    fn diff(&self, had: FiledReads, list: &FiledList<'_>, scratch: Alloc<'_>) -> ReadsDiff {
+        let questions = list.body.questions();
+        let mut diff = ReadsDiff { first_rows: had.count, second_rows: u32::try_from(list.len()).unwrap_or(u32::MAX), first_kept: false, second_only: SharedVec::new_in(Global), changed_defaults: SharedVec::new_in(Global), second_differ: 0, first_only: 0, shown: SharedVec::new_in(Global) };
         let Some(first) = had.kept.and_then(|(start, end)| self.rows.as_slice().get(start..end)) else { return diff };
         diff.first_kept = true;
-        let mut now = Covariant::new(with alloc = scratch { CapVec::with_capacity(questions.len()) }, scratch);
+        let mut now = OwnedVec::with_capacity_in(list.len(), scratch);
         let _ = digest_rows(list, scratch, Some(&mut now));
         for (&question, row) in questions.iter().zip(now.iter()) {
             let then = first.iter().find(|r| r.question == row.question);
@@ -241,6 +298,14 @@ impl Digests {
             diff.second_differ = diff.second_differ.saturating_add(1);
             if diff.second_only.len() < MOST_DIFF_ROWS {
                 diff.second_only.push_in((question, row.answer, then.map(|t| t.answer)));
+            }
+        }
+        for (&site, row) in list.defaults.iter().zip(now.iter().skip(questions.len())) {
+            if !first.contains(row) {
+                diff.second_differ = diff.second_differ.saturating_add(1);
+                if diff.changed_defaults.len() < MOST_DIFF_ROWS {
+                    diff.changed_defaults.push_in(site);
+                }
             }
         }
         diff.first_only = u32::try_from(first.iter().filter(|t| !now.iter().any(|r| r.question == t.question)).count()).unwrap_or(u32::MAX);
@@ -449,7 +514,7 @@ pub(crate) fn check_body_keyed<'n, S: NamesSource<'n>>(
     // matching `ProjectWorld::check` and `ProjectWorld::check_borrows`. `check_counted` has no
     // deferring entry and keeps `Stalls::Gap`.
     let stalls = if count.is_none() { super::stalled_goals::Stalls::Decide } else { super::stalled_goals::Stalls::Gap };
-    let (mut done, report) = super::check::check_rounds_as(r, body, scope, count, asked, stalls, root_keys)?;
+    let (mut done, report, defaults) = super::check::check_rounds_with_defaults(r, body, scope, count, asked, stalls, root_keys)?;
     let scratch = r.store.work_alloc();
     let owner = body.typeck.owner;
     let mut used_provisional = false;
@@ -507,7 +572,7 @@ pub(crate) fn check_body_keyed<'n, S: NamesSource<'n>>(
             }
         }
     }
-    let filed = done.file_out();
+    let filed = Filed::new(done.file_out(), defaults);
     // A check that read a provisional impl header during constant evaluation does not file its
     // read-list digest: once the impl's associated types finish, subsequent checks read the
     // complete `ImplHead` and file its one canonical digest.
@@ -535,7 +600,7 @@ pub fn check_body_filed<'n, S: NamesSource<'n>>(
     scope: &BodyScope<'_>,
     count: Option<(&mut tc::Tally, &dyn tc::Clock)>,
     asked: Option<&mut super::reads::Asked<'_>>,
-) -> Result<(tc::Checked<'static>, tc::Filed<'static>), CheckFail> {
+) -> Result<(tc::Checked<'static>, Filed), CheckFail> {
     check_body_filed_as(r, body, scope, count, asked, super::stalled_goals::Stalls::Gap)
 }
 
@@ -548,11 +613,11 @@ pub fn check_body_filed_as<'n, S: NamesSource<'n>>(
     count: Option<(&mut tc::Tally, &dyn tc::Clock)>,
     asked: Option<&mut super::reads::Asked<'_>>,
     stalls: super::stalled_goals::Stalls,
-) -> Result<(tc::Checked<'static>, tc::Filed<'static>), CheckFail> {
-    let (mut done, _) = super::check::check_rounds_as(r, body, scope, count, asked, stalls, None)?;
+) -> Result<(tc::Checked<'static>, Filed), CheckFail> {
+    let (mut done, _, defaults) = super::check::check_rounds_with_defaults(r, body, scope, count, asked, stalls, None)?;
     // Runtime closures and opaque types use the same projected ordinals.
     super::opaque_auto::file(r, body, &done)?;
-    let filed = done.file_out();
+    let filed = Filed::new(done.file_out(), defaults);
     Ok((done, filed))
 }
 
@@ -561,14 +626,35 @@ mod tests {
     use blaze_own::Soa;
     use blaze_typeck::{ItemKey, LangItem, Question, ReadList};
 
-    use super::{CheckFail, Digests};
+    use super::{CheckFail, Digests, FiledList, OwnedVec};
 
-    fn list<'a>(rows: &[(Question, u64)], alloc: blaze_own::Alloc<'a>) -> ReadList<'a> {
+    fn list<'a>(rows: &[(Question, u64)], alloc: blaze_own::Alloc<'a>) -> FiledList<'a> {
         let mut out = Soa::new_in(alloc);
         for &row in rows {
             out.push(row);
         }
-        ReadList { rows: out }
+        FiledList { body: ReadList { rows: out }, defaults: OwnedVec::new_in(alloc) }
+    }
+
+    #[test]
+    fn a_default_answer_alone_changes_the_filed_digest() {
+        use crate::front2::reads::{Fact, FactKind, Read};
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut digests = Digests::new_in(alloc);
+        let mut rows = list(&[], alloc);
+        let owner = ItemKey(7);
+        let fact = Fact { kind: FactKind::Name, key: 8, detail: 9 };
+        rows.defaults.push_in(Read { fact, answer: Some(1) });
+        crate::must_ok(digests.file(owner, &rows, alloc), "initial default");
+        rows.defaults.clear();
+        let changed = Read { fact, answer: Some(2) };
+        rows.defaults.push_in(changed);
+        let Err(CheckFail::ReadsDiffer { diff, .. }) = digests.file(owner, &rows, alloc) else {
+            panic!("changed default answer was not detected")
+        };
+        assert_eq!(diff.second_differ, 1);
+        assert!(diff.changed_defaults.contains(&changed));
     }
 
     /// One owner filed twice: the same list is one digest; a list that answers one question

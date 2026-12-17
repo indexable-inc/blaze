@@ -8,7 +8,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::UnwrapExpectInProd,
     name: "unwrap-expect-in-prod",
     lint: "unwrap_expect_in_prod",
-    version: 13,
+    version: 14,
     exempt: TestBits::NONE,
     kinds: &[Kind {
         name: "unwrap-expect-in-prod",
@@ -23,9 +23,9 @@ pub(super) fn is_call(view: &View<'_, '_>, i: usize) -> bool {
     // A bare pipe target is itself a call. Elsewhere require parentheses,
     // so taking Result::unwrap as a function value stays quiet.
     let owner = i.checked_sub(2).filter(|&at| view.colons(at))
-        .and_then(|at| super::discarded_error::segment_before(view, at))
-        .filter(|&at| matches!(view.path_ident(at), Some("Option" | "Result")));
-    let piped = owner.map_or_else(|| view.after_pipe(i), |at| super::scope_track::piped_path(view, at));
+        .and_then(|at| super::discarded_error::associated_owner(view, at))
+        .filter(|&(at, _)| matches!(view.path_ident(at), Some("Option" | "Result")));
+    let piped = owner.map_or_else(|| view.after_pipe(i), |(_, start)| super::scope_track::piped_path(view, start));
     (piped && !view.colons(i + 1) && super::macro_input_end(view, i + 1).is_none())
         || (view.punct(i + 1, b'(') && (owner.is_some() || view.tok(i).is_some_and(|t| t.after_dot())))
 }
@@ -47,6 +47,11 @@ mod tests {
             [(rule.name(), "unwrap")]);
         let generic = "fn g() { r |> core::result::Result::<Vec<u8>, E>::unwrap; Option::<T>::expect(o, msg); }";
         assert_eq!(found(rule, generic, scope), [(rule.name(), "unwrap"), (rule.name(), "expect")]);
+        let qualified = "fn g() { <Option<T>>::unwrap(o); <core::result::Result<Vec<T>, E>>::expect_err(r, msg);
+            r |> <Result<T, E>>::unwrap_err; }";
+        assert_eq!(found(rule, qualified, scope).len(), 3);
+        let values = "fn g() { let f = <Option<T>>::unwrap; <Other<Result<T, E>>>::unwrap(o); }";
+        assert!(found(rule, values, scope).is_empty());
         assert_eq!(found(rule, "fn g() { r |> ::core::result::Result::unwrap; }", scope),
             [(rule.name(), "unwrap")]);
         assert!(found(rule, text, FILE).is_empty());

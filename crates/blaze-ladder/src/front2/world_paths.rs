@@ -115,12 +115,19 @@ impl<'n, S: super::source::NamesSource<'n>> BodyWorld<'_, 'n, S> {
         // item's name at its definition's module, `$crate` as its mark's crate, every other
         // path (a `macro_rules!` item name too) at the call, the body's module.
         let Ok(path) = usize::try_from(p.0) else { return self.gap(Gap::Site { path: p.0, why: None }) };
-        let Some(&mark) = self.path_marks.get(path) else { return self.gap(Gap::Site { path: p.0, why: None }) };
+        // Each default is an independent anonymous expression. Its path and
+        // block indices must never resolve against the executable body.
+        let block = Some(scope.0);
+        let (marks, namespaces, scope_owner) = match self.spell.default_paths() {
+            Some(site) => (site.marks, site.namespaces, site.scope_owner),
+            None => (self.path_marks, self.path_ns, self.owner),
+        };
+        let Some(&mark) = marks.get(path) else { return self.gap(Gap::Site { path: p.0, why: None }) };
         // The namespace the path's site resolves it in, parallel to its mark (blaze-zir
         // `TypeckBody::path_ns`): a struct expression's or pattern's path is a type's
         // (rustc `PathSource::Struct`), so `libc::flock { .. }` is `struct flock` beside
         // `fn flock`.
-        let Some(&ns) = self.path_ns.get(path) else { return self.gap(Gap::Site { path: p.0, why: None }) };
+        let Some(&ns) = namespaces.get(path) else { return self.gap(Gap::Site { path: p.0, why: None }) };
         let ns = match ns {
             blaze_typeck::zir::PathNs::Type => Ns::Type,
             blaze_typeck::zir::PathNs::Value => Ns::Value,
@@ -132,7 +139,7 @@ impl<'n, S: super::source::NamesSource<'n>> BodyWorld<'_, 'n, S> {
         let mut at_module = site.module;
         let mut local_type = None;
         let (found, via_glob) = match super::scope_table::value_prefix(
-            &self.resolver(), &self.store.locals, self.owner, self.module, Some(scope.0), first, written.len() == 1, ns, mark, self.store.work_alloc(),
+            &self.resolver(), &self.store.locals, scope_owner, self.module, block, first, written.len() == 1, ns, mark, self.store.work_alloc(),
         ) {
             Ok(prefix) => prefix,
             Err(gap) => return self.gap(Gap::Local(gap)),
@@ -224,7 +231,7 @@ impl<'n, S: super::source::NamesSource<'n>> BodyWorld<'_, 'n, S> {
         }
         let mut use_dollar = None;
         if let Some(row) = via_use {
-            let expanded = match expand_local_use(self.names, &self.store.locals, self.owner, self.module, row, written.get(1..).unwrap_or(&[]), alloc) {
+            let expanded = match expand_local_use(self.names, &self.store.locals, scope_owner, self.module, row, written.get(1..).unwrap_or(&[]), alloc) {
                 Ok(e) => e,
                 Err(gap) => return self.gap(Gap::Local(gap)),
             };
@@ -279,9 +286,9 @@ impl<'n, S: super::source::NamesSource<'n>> BodyWorld<'_, 'n, S> {
                     && via_glob.is_none()
                     && local_type.is_none()
                 {
-                    if let Some(row) = self.store.locals.find(self.owner, Some(scope.0), first, LocalNs::Value) {
+                    if let Some(row) = self.store.locals.find(scope_owner, block, first, LocalNs::Value) {
                         if row.kind == LocalKind::Use {
-                            if let Ok(expanded) = expand_local_use(self.names, &self.store.locals, self.owner, self.module, row, &[], alloc) {
+                            if let Ok(expanded) = expand_local_use(self.names, &self.store.locals, scope_owner, self.module, row, &[], alloc) {
                                 if let Ok(t) = self.resolver().path_with(expanded.module, expanded.dollar, expanded.abs, &expanded.segments, Ns::Type) {
                                     return Ok(Err(PathMiss::At { segment: 0, after: None, why: MissWhy::NotAValue(checker_of(t.key)) }));
                                 }

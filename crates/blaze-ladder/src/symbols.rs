@@ -37,7 +37,7 @@
 //!
 //! | tag | node | payload |
 //! |---|---|---|
-//! | 0..=6 | bool, char, `iN`, `uN`, `fN`, str, `!` | the scalar's index byte for 2, 3, 4 |
+//! | 0..=6 | bool, char, `iN`, `uN`, `fN`, str, `!` | the scalar's code byte for 2, 3, 4 |
 //! | 7, 10, 11, 15, 16 | tuple, array, slice, pattern type, `dyn` | none |
 //! | 8, 9 | `&`, `*` | the mutability byte |
 //! | 12, 13, 17, 19 | ADT, fn item, a `dyn`'s principal, auto trait | the item's key (16) |
@@ -45,7 +45,6 @@
 //! | 18 | a `dyn`'s projection | the trait's key (16), the name (8) |
 //! | 20 | closure | the owner's key (16), its ordinal (4) |
 //! | 21 | fn pointer | the header byte (`FnPtrHeader::bits`) |
-//! | 22 | async block's future | its ordinal (4) |
 //! | 23 | another body's future (`PNode::Coroutine`) | the owner's key (16), its ordinal (4) |
 //! | 24 | extern type (`PNode::Foreign`) | the item's key (16) |
 //!
@@ -79,9 +78,7 @@ const TLS_DESC_DOMAIN: &str = "blaze-ladder thread-local descriptor symbol 1";
 const TLS_GETTER_DOMAIN: &str = "blaze-ladder thread-local getter symbol 1";
 const ITEM_DOMAIN: &str = "blaze-ladder item identity 1";
 
-/// The scalar types by the index byte the name writes (their declaration order).
-const INTS: [IntTy; 6] = [IntTy::Isize, IntTy::I8, IntTy::I16, IntTy::I32, IntTy::I64, IntTy::I128];
-const UINTS: [UintTy; 6] = [UintTy::Usize, UintTy::U8, UintTy::U16, UintTy::U32, UintTy::U64, UintTy::U128];
+/// Floating types by the index byte the name writes.
 const FLOATS: [FloatTy; 4] = [FloatTy::F16, FloatTy::F32, FloatTy::F64, FloatTy::F128];
 const MUTBLS: [Mutbl; 2] = [Mutbl::Not, Mutbl::Mut];
 
@@ -680,6 +677,7 @@ fn intern_node(o: Open, kids: &[PTy], ground: &mut PortableTys<'_>) -> Result<PT
         Ok(*child)
     };
     let byte = |what: &'static str| SymbolError::BadByte { what };
+    let code = || u32::try_from(o.wide).map_err(|_| byte("integer code"));
     let index = || usize::try_from(o.wide).map_err(|_| byte("scalar index"));
     let mutbl = || MUTBLS.get(index()?).copied().ok_or(byte("mutability"));
     let node = match o.tag {
@@ -687,11 +685,11 @@ fn intern_node(o: Open, kids: &[PTy], ground: &mut PortableTys<'_>) -> Result<PT
         1 => exactly(0).map(|()| PNode::Char)?,
         2 => {
             exactly(0)?;
-            PNode::Int(INTS.get(index()?).copied().ok_or(byte("signed integer type"))?)
+            PNode::Int(IntTy::of_code(code()?).ok_or(byte("signed integer type"))?)
         }
         3 => {
             exactly(0)?;
-            PNode::Uint(UINTS.get(index()?).copied().ok_or(byte("unsigned integer type"))?)
+            PNode::Uint(UintTy::of_code(code()?).ok_or(byte("unsigned integer type"))?)
         }
         4 => {
             exactly(0)?;
@@ -970,7 +968,9 @@ mod tests {
         let owner_args = crate::must_ok(g.intern_list(&[t, u8_]), "owner args");
         let closure = crate::must_ok(g.intern(PNode::Closure { owner: OWNER, ordinal: 2, args: owner_args }), "closure");
         let r = crate::must_ok(g.intern(PNode::Ref(Mutbl::Mut, closure)), "ref");
-        let args = crate::must_ok(g.intern_list(&[r, t, u8_]), "args");
+        let i56 = crate::must_ok(g.intern(PNode::Int(crate::must_some(IntTy::bits(56), "i56"))), "i56");
+        let u17 = crate::must_ok(g.intern(PNode::Uint(crate::must_some(UintTy::bits(17), "u17"))), "u17");
+        let args = crate::must_ok(g.intern_list(&[r, t, u8_, i56, u17]), "args");
         let mut name = Covariant::new(CapVec::new(), alloc);
         with alloc = alloc {
             crate::must_ok(encode_instance_into(F, args, g.view(), &mut name), "a name");
@@ -985,6 +985,17 @@ mod tests {
         }
         assert_eq!(name.as_slice(), again.0.as_slice(), "equal bytes");
         assert_eq!(fn_symbol_of_name(&name), fn_symbol_of_name(&again.0));
+        // The item walk and the decoder must agree on the first node's tag.
+        let first = crate::must_some(again.0.get_mut(24), "first tag after the key and two counts");
+        *first = 22;
+        assert_eq!(
+            crate::body_ids::each_item(&again.0, |_| {}),
+            Err(crate::body_ids::NameError::Tag { tag: 22, at: 24 }),
+        );
+        assert_eq!(
+            decode_instance(&again.0, &mut fresh, alloc).map(|(k, _)| k),
+            Err(SymbolError::UnknownTag { tag: 22, at: 24 }),
+        );
         // At no argument: 20 bytes, and back.
         let mut bare = guard(CapVec::new(), alloc);
         with alloc = alloc {

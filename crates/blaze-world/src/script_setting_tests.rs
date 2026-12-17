@@ -298,6 +298,55 @@ fn library_features_record_that_does_not_read_is_refused_by_name() {
 }
 
 #[test]
+fn an_unreadable_candidate_beats_a_successful_alternate_and_is_never_cached() {
+    use blaze_fetch::pack::{Builder, Kind, Limits};
+    use blaze_fetch::{Mode, PackView};
+    use blaze_scope::resolve::SourceTexts;
+    use crate::{must_ok, must_some};
+
+    let mut w = hello(STAGED_STD);
+    let limits = Limits { most_files: 16, most_bytes: 4096, most_path: 128 };
+    let mut builder = must_ok(Builder::new(Kind::Tree, [7; 32], limits, 0, a()));
+    let files: &[(&str, &[u8])] = &[
+        ("before.rs", b""),
+        ("pkg/src/root.rs", b"#![feature(staged_api)]\nmod child;"),
+        ("pkg/src/child.bl", &[0xff]),
+        ("pkg/src/child.rs", b"pub struct Child;"),
+        ("pkg/src/child/mod.bl", &[0xfe]),
+        ("pkg/src/src/leaf.rs", b""),
+        ("pkg/src/notes.txt", b""),
+        ("pkg/src2/other.rs", b""),
+    ];
+    for &(path, bytes) in files {
+        must_ok(builder.file(path, Mode::File, bytes));
+    }
+    let bytes: &'static [u8] = b().alloc_slice_copy(&must_ok(builder.finish()).to_vec());
+    let pack = must_ok(PackView::open_verified(bytes));
+    let digest = must_some(blaze_toolchain::shelf::pack_digest(bytes));
+    w.texts.packs = b().alloc_slice_copy(&[pack]);
+    w.texts.origins = b().alloc_slice_copy(&[PackOrigin::Shelf { digest }]);
+    let core = must_some(w.crates.iter().position(|krate| krate.input.name == "core" && krate.side == Side::Target));
+    for krate in w.crates.iter_mut() {
+        krate.input.root = "/1/pkg/src/root.rs";
+    }
+    let shelf = crate::lib_features_record::ShelfTexts::new(&w.texts);
+    let paths = must_some(must_ok(shelf.dir_modules(core, "/1/pkg/src/root.rs")));
+    assert_eq!(paths, &["src/child.rs", "src/src/leaf.rs"]);
+    assert!(w.texts.dir_modules(core, "/2/pkg/src/root.rs").is_err());
+    assert!(must_ok(shelf.dir_modules(core, "/0/pkg/src/root.rs")).is_none());
+    let mut held = FeatureMemory::new(a());
+    for (root, expected) in [
+        ("/1/pkg/src/root.rs", "/1/pkg/src/child.bl"),
+        ("/1/pkg/src/child/mod.bl", "/1/pkg/src/child/mod.bl"),
+    ] {
+        must_some(w.crates.get_mut(core)).input.root = root;
+        let error = crate::must_err(feature_table(&w, Side::Target, TRIPLE, TOOL, &mut held, a()));
+        assert!(matches!(error, FeatureTableError::Unread(error) if error.path == expected));
+        assert_eq!(held.len(), 0);
+    }
+}
+
+#[test]
 fn a_missing_toolchain_root_never_publishes_a_negative_listing() {
     let mut w = hello(STAGED_STD);
     let Some(std) = w.crates.iter_mut().find(|krate| krate.input.name == "std" && krate.side == Side::Target) else { panic!("std") };

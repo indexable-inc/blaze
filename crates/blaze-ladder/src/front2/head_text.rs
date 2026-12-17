@@ -83,7 +83,7 @@ fn past_attribute(b: &[u8], open: usize) -> usize {
 }
 
 /// The index after the string literal whose opening quote is at `q`.
-fn past_string(b: &[u8], q: usize) -> usize {
+pub(super) fn past_string(b: &[u8], q: usize) -> usize {
     let mut i = q + 1;
     while let Some(&byte) = b.get(i) {
         match byte {
@@ -97,7 +97,7 @@ fn past_string(b: &[u8], q: usize) -> usize {
 
 /// The index after the raw string literal starting at `r` (`r"..."`, `r#"..."#`, ..); a bare
 /// `r#ident` (a raw identifier) is stepped over as one byte.
-fn past_raw_string(b: &[u8], r: usize) -> usize {
+pub(super) fn past_raw_string(b: &[u8], r: usize) -> usize {
     let mut hashes = 0;
     let mut i = r + 1;
     while b.get(i) == Some(&b'#') {

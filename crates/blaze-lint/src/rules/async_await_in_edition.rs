@@ -2,7 +2,7 @@ use blaze_own::{Alloc, cap::Vec};
 
 use super::{Kind, Module, View};
 use crate::engine::{Cand, K, Plan};
-use crate::{Arg, Rule, Template, TestBits};
+use crate::{Arg, LintError, Rule, Template, TestBits};
 
 pub(crate) const RULE: Module = Module {
     rule: Rule::AsyncAwaitInEdition,
@@ -35,11 +35,11 @@ pub(super) fn check_at(
     view: &View<'_, '_>,
     cands: &mut Vec<Cand>,
     i: usize,
-) using alloc: Alloc<'_> {
+) -> Result<(), LintError> using alloc: Alloc<'_> {
     if !view.scope.blaze_edition {
-        return;
+        return Ok(());
     }
-    let Some(tok) = view.tok(i) else { return };
+    let Some(tok) = view.tok(i) else { return Ok(()) };
     let (kind, range) = if view.is_ident(i, "await") {
         // In `x.0. 1. await` each field absorbs a dot. Trace the fields to
         // the explicit dot before the first index, keeping indices out of the span.
@@ -49,12 +49,12 @@ pub(super) fn check_at(
             let mut cursor = i;
             loop {
                 if cursor < 3 {
-                    return;
+                    return Ok(());
                 }
                 cursor -= 1;
-                let Some(field) = view.tok(cursor) else { return };
+                let Some(field) = view.tok(cursor) else { return Ok(()) };
                 if field.k != K::Float || !view.str_at(cursor).ends_with('.') {
-                    return;
+                    return Ok(());
                 }
                 if field.after_dot() {
                     break (cursor - 2, i);
@@ -64,7 +64,7 @@ pub(super) fn check_at(
         if !matches!(view.kind(receiver), Some(K::Ident | K::Raw | K::Int | K::Float | K::Lit
             | K::P(b')' | b']' | b'}' | b'?' | b'>')))
         {
-            return;
+            return Ok(());
         }
         (3, view.span(start, i))
     } else if view.is_ident(i, "async") && !tok.after_dot() && !tok.after_colons() {
@@ -80,16 +80,17 @@ pub(super) fn check_at(
             // list exceeds the bounded scan used to locate closure bodies.
             (2, view.span(i, body))
         } else {
-            let Some(at) = super::modified_fn(view, i) else { return };
+            let Some(at) = super::modified_fn(view, i) else { return Ok(()) };
             (0, view.span(i, at))
         }
     } else {
-        return;
+        return Ok(());
     };
     if !view.safety_allowed(i, RULE.rule) {
         // Syntax alone cannot prove a request operand or the enclosing effect.
-        cands.push(Cand { template: RULE.template, range, arg: Some(Arg::Int(kind)), plan: Plan::None });
+        cands.try_push(Cand { template: RULE.template, range, arg: Some(Arg::Int(kind)), plan: Plan::None })?;
     }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -91,21 +91,18 @@ pub fn parse_fn_cost(args: &str) -> CostContract {
     let mut space: Option<CostClass> = None;
     let mut sync: Option<SyncCost> = None;
     let mut trusted = false;
-    let mut saw_trusted = false;
 
     let bytes = inner.as_bytes();
     let mut start = 0usize;
     let mut i = 0usize;
     let mut paren = 0u32;
-    let mut in_str = false;
-    let mut escaped = false;
     let mut any_clause = false;
 
     loop {
         let at_end = i == bytes.len();
-        let at_comma = !in_str && paren == 0 && bytes.get(i) == Some(&b',');
+        let at_comma = paren == 0 && bytes.get(i) == Some(&b',');
         if at_end || at_comma {
-            if in_str || paren != 0 {
+            if paren != 0 {
                 return CostContract::INVALID;
             }
             let Some(clause) = inner.get(start..i).map(str::trim) else { return CostContract::INVALID };
@@ -117,10 +114,8 @@ pub fn parse_fn_cost(args: &str) -> CostContract {
                 return CostContract::INVALID;
             }
             any_clause = true;
-            if let Some(eq) = find_top_level_eq(clause) {
-                let (Some(key), Some(val)) = (clause.get(..eq), clause.get(eq + 1..)) else {
-                    return CostContract::INVALID;
-                };
+            // Only a named clause can contain '='. Any later '=' belongs to the value.
+            if let Some((key, val)) = clause.split_once('=') {
                 let (key, val) = (key.trim(), val.trim());
                 match key {
                     "time" => {
@@ -154,10 +149,9 @@ pub fn parse_fn_cost(args: &str) -> CostContract {
                         sync = Some(s);
                     }
                     "trusted" => {
-                        if saw_trusted || !is_nonempty_quoted_str(val) {
+                        if trusted || !blaze_effects::marks::is_valid_trusted_reason_literal(val) {
                             return CostContract::INVALID;
                         }
-                        saw_trusted = true;
                         trusted = true;
                     }
                     _ => return CostContract::INVALID,
@@ -201,26 +195,23 @@ pub fn parse_fn_cost(args: &str) -> CostContract {
             continue;
         }
         let Some(&b) = bytes.get(i) else { return CostContract::INVALID };
-        if in_str {
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == b'"' {
-                in_str = false;
+        match b {
+            b'"' => {
+                i = super::head_text::past_string(bytes, i);
+                continue;
             }
-        } else {
-            match b {
-                b'"' => in_str = true,
-                b'(' => paren += 1,
-                b')' => {
-                    let Some(next) = paren.checked_sub(1) else {
-                        return CostContract::INVALID;
-                    };
-                    paren = next;
-                }
-                _ => {}
+            b'r' => {
+                i = super::head_text::past_raw_string(bytes, i);
+                continue;
             }
+            b'(' => paren += 1,
+            b')' => {
+                let Some(next) = paren.checked_sub(1) else {
+                    return CostContract::INVALID;
+                };
+                paren = next;
+            }
+            _ => {}
         }
         i += 1;
     }
@@ -232,6 +223,38 @@ pub fn parse_fn_cost(args: &str) -> CostContract {
     let space_val = space.unwrap_or(time_val);
     let sync_val = sync.unwrap_or(SyncCost::None);
     CostContract::new(time_val, space_val, sync_val, trusted)
+}
+
+#[test]
+fn trusted_cost_scans_raw_reasons_as_one_literal() {
+    for args in [
+        r###"(trusted = r##"one "# inside"##, O(1))"###,
+        r###"(trusted = r##"one "#, ) = inside\"##, O(1))"###,
+        r#"(trusted = r"reason\", O(1))"#,
+        r#"(trusted = "escaped \", )", O(1))"#,
+    ] {
+        assert_eq!(
+            parse_fn_cost(args),
+            CostContract::new(CostClass::O1, CostClass::O1, SyncCost::None, true),
+            "{args}",
+        );
+    }
+    assert_eq!(parse_fn_cost(r###"(O(1), trusted = r##"one "#)"###), CostContract::INVALID);
+}
+
+#[test]
+fn trusted_cost_requires_decoded_content_and_valid_escapes() {
+    for args in [
+        r#"(O(1), trusted = "\n\t\u{2003}")"#,
+        r#"(O(1), trusted = "reason\q")"#,
+        r#"(O(1), trusted = "one", trusted = "two")"#,
+    ] {
+        assert_eq!(parse_fn_cost(args), CostContract::INVALID);
+    }
+    assert_eq!(
+        parse_fn_cost(r#"(O(1), trusted = "\x41")"#),
+        CostContract::new(CostClass::O1, CostClass::O1, SyncCost::None, true),
+    );
 }
 
 /// Parses one complexity class spelling (`O(1)`, `amortized O(1)`, `O(log)`, `O(log n)`, `O(n)`,
@@ -264,63 +287,6 @@ fn strip_big_o(s: &str) -> Option<&str> {
     let rest = s.strip_prefix('O')?.trim_start();
     let inner = rest.strip_prefix('(')?.strip_suffix(')')?;
     Some(inner.trim())
-}
-
-/// Finds the first `=` at paren depth 0 outside string literals.
-fn find_top_level_eq(s: &str) -> Option<usize> {
-    let mut paren = 0u32;
-    let mut in_str = false;
-    let mut escaped = false;
-    for (i, b) in s.bytes().enumerate() {
-        if in_str {
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == b'"' {
-                in_str = false;
-            }
-        } else {
-            match b {
-                b'"' => in_str = true,
-                b'(' => paren += 1,
-                b')' => paren = paren.saturating_sub(1),
-                b'=' if paren == 0 => return Some(i),
-                _ => {}
-            }
-        }
-    }
-    None
-}
-
-/// Whether `s` is a single Rust double-quoted string literal with non-whitespace content.
-fn is_nonempty_quoted_str(s: &str) -> bool {
-    let bytes = s.as_bytes();
-    if bytes.first() != Some(&b'"') {
-        return false;
-    }
-    let mut i = 1usize;
-    let mut has_non_ws = false;
-    while let Some(&b) = bytes.get(i) {
-        match b {
-            b'\\' => {
-                i += 1;
-                if i >= bytes.len() {
-                    return false;
-                }
-                has_non_ws = true;
-                i += 1;
-            }
-            b'"' => return i + 1 == bytes.len() && has_non_ws,
-            b => {
-                if !b.is_ascii_whitespace() {
-                    has_non_ws = true;
-                }
-                i += 1;
-            }
-        }
-    }
-    false
 }
 
 /// The typing attributes of the fn whose head is `f`, already read while that head was made

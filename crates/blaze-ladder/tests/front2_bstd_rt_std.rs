@@ -24,7 +24,9 @@ use assertions::{must_ok, must_some};
 
 use blaze_id::ItemKey;
 use blaze_ladder::Covariant;
-use blaze_ladder::crates::{DirShelf, Inputs, Toolchain, UserCrate};
+use blaze_ladder::crates::{DirShelf, Inputs, Toolchain, UserCrate, pack_root};
+use blaze_ladder::front2::keys::MemberKind;
+use blaze_ladder::front2::project::BodyRef;
 use blaze_ladder::front2::source::{Load, LoadedExpansion, Log, NamesSource, Records};
 use blaze_own::cap::Vec;
 use blaze_own::{Alloc, Arena};
@@ -134,7 +136,7 @@ fn check_rt(arena: Arena<'_>) using alloc: Alloc<'static> {
         let mut errors = Covariant::new(Vec::new(), alloc);
         errors.extend_from_iter(records.errors().iter().map(|e| e.to_string()));
         println!("records filed: {errors:?}");
-        assert!(solved.is_ok(), "the solved names resolve {segments:?} in bstd's rt: {solved:?}");
+        assert_eq!(must_ok(solved.as_ref(), "resolved path").1, segments.len(), "full path {segments:?}");
         assert_eq!(over_records, solved, "{segments:?} over records as over the solved names");
     }
 
@@ -153,21 +155,26 @@ fn check_rt(arena: Arena<'_>) using alloc: Alloc<'static> {
     lang.extend_from_iter((0..order.len()).filter(|&i| order[i] != 0));
     let mut world = blaze_ladder::front2::project::ProjectWorld::from_records(records, &world_frame, &lang, alloc)
         .unwrap_or_else(|e| panic!("bstd's world over records: {e}"));
+    // ProjectWorld lists only the owner at record index zero.
+    assert_eq!(NamesSource::crate_key(records, 0), Some(c.key));
     let bodies = world.bodies(alloc);
-    let named = |b: &blaze_ladder::front2::project::BodyRef<'_>| match b {
-        blaze_ladder::front2::project::BodyRef::Free(k) => NamesSource::name_of(records, *k).unwrap_or("?").to_string(),
-        blaze_ladder::front2::project::BodyRef::Member { name, .. } => name.to_string(),
-    };
-    for want in ["thread_mark", "hosted_root"] {
-        let Some((b, _)) = bodies.iter().find(|(b, _)| named(b) == want) else {
-            println!("body {want}: not listed");
-            continue;
-        };
-        let v = world.check(*b, alloc);
-        println!("body {want}: diagnostics {:?}, refused {:?}", v.diagnostics, v.refused.as_ref().map(|r| r.text()));
-        if want == "thread_mark" {
-            assert!(v.refused.is_none() && v.diagnostics.is_empty(), "thread_mark over records: {:?} {:?}", v.diagnostics, v.refused.as_ref().map(|r| r.text()));
-        }
+    let thread_mark = bodies.iter().find_map(|&(body, _)| {
+        let BodyRef::Free(key) = body else { return None };
+        let item = NamesSource::text_of(records, key)?;
+        (item.module == rt && item.name == Some("thread_mark")).then_some(body)
+    });
+    let hosted_root = bodies.iter().find_map(|&(body, _)| {
+        let BodyRef::Member { container, is_trait: false, kind: MemberKind::Fn, name: "hosted_root" } = body else { return None };
+        let header = NamesSource::text_of(records, container)?.impl_header?;
+        header.split_whitespace().eq(["impl", "Placed"]).then_some(body)
+    });
+    for (want, body) in [("rt::thread_mark", thread_mark), ("Placed::hosted_root", hosted_root)] {
+        let v = world.check(must_some(body, want), alloc);
+        assert!(
+            v.is_clean() && v.undecided.is_empty(),
+            "{want} over records: diagnostics {:?}, gaps {:?}, undecided {:?}, refusal {:?}",
+            v.diagnostics, v.gaps, v.undecided, v.refused.as_ref().map(|r| r.text()),
+        );
     }
     // The closure blaze-scope units.rs `toolchain_crates` keeps for a blaze-edition program
     // (no crate of it is Rust-std: `rust_std` false): core, alloc and bstd over the rows' edges.
@@ -245,12 +252,12 @@ fn check_shelf() using alloc: Alloc<'_> {
         let krate = view.krate(row.krate);
         let pack = blaze_toolchain::shelf::open_pack(&mut shelf, id, &krate).unwrap_or_else(|e| panic!("{}: {e}", krate.name));
         let pack = blaze_fetch::PackView::open_verified(pack.as_ref()).unwrap_or_else(|e| panic!("{}: {e:?}", krate.name));
-        let root = if krate.dir.is_empty() || row.root.starts_with(krate.dir) { row.root.to_string() } else { format!("{}/{}", krate.dir, row.root) };
+        let root = pack_root(krate.dir, row.root);
         let mut cfg = Covariant::new(Vec::with_capacity(target_cfg.len()), alloc);
         cfg.extend_from_slice(target_cfg.as_slice());
         cfg.extend_from_iter(row.features().map(|f| ("feature", Some(f))));
         let frame = must_ok(blaze_mem::Frame::new(blaze_mem::Tag::Other), "decode frame");
-        let file = |p: &str| pack.read_str_slice(p, &frame).ok().flatten();
+        let file = |p: &str| must_ok(pack.read_str_slice(p, &frame), p);
         match blaze_toolchain::implied::crate_facts(&root, file, &cfg, alloc) {
             Ok(facts) => {
                 read += 1;

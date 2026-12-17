@@ -209,6 +209,11 @@ impl Tok {
         (self.wf & TF_IN_ATTR) != 0
     }
 
+    /// Stops require executable syntax, including when delivered by the DFA.
+    fn stop_site(self, at: usize, quoted_until: usize) -> bool {
+        at >= quoted_until && !self.in_attr()
+    }
+
     #[inline(always)]
     pub(crate) const fn in_impl_hdr(self) -> bool {
         (self.wf & TF_IN_IMPL_HDR) != 0
@@ -766,7 +771,7 @@ fn own_bytes(unit: &Unit<'_>) -> usize {
 
 pub(crate) struct Pass<'u, 's, 'a> {
     /// Rule callbacks latch the first refusal until the walk releases its scratch state.
-    refused: Option<blaze_own::AllocFailure>,
+    pub(crate) refused: Option<blaze_own::AllocFailure>,
     line_comments: &'s mut Vec<Span>,
     line_cache: Option<(Span, crate::Context)>,
     /// First non-attribute token and byte end of the target of a stacked attribute list.
@@ -1706,7 +1711,10 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             delimiter_depth: 0, brace_depth: 0, active: Vec::new(), pending: Vec::new(),
         };
         let mutations = if (self.saw & SAW_MUT) != 0 && self.rules.runs(Rule::UnusedMut) {
-            Some(crate::autofix::Mutations::new(self.text, self.toks, self.match_pos))
+            let mut refused = self.refused;
+            let mutations = crate::autofix::Mutations::new(&self.token_view(), &mut refused);
+            self.refused = refused;
+            Some(mutations)
         } else {
             None
         };
@@ -1786,7 +1794,9 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 self.parallel_vecs_event(i, t, &mut vec_runs);
             }
             if run_linear {
-                self.linear_method_event(i, t, &mut linear_methods);
+                if let Err(error) = self.linear_method_event(i, t, &mut linear_methods) {
+                    break Err(error);
+                }
             }
             while self.cands.len() > before {
                 if let Some(cand) = self.cands.pop() {
@@ -1795,6 +1805,9 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     }
                 }
             }
+            // Snapshot before processing `!`. The bang can start a quoted input
+            // while the invocation itself (e.g. `todo!`) is executable.
+            let quoted_until = module_stream.quoted_until();
             let map_call = run_map_err && !t.in_attr()
                 && (t.word() == crate::sequences::W_MAP_ERR || (t.k == K::Raw && self.str_of(t) == "r#map_err"));
             let error_class = if t.k == K::Ident && t.word() != NO_WORD {
@@ -1912,7 +1925,9 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                                 if to != 0 {
                                     seq_state = to;
                                     if SEQ_DFA.has_match(to) {
-                                        self.fire_seq_matches::<WAVE1>(to, i, &mut std_table_at, wave1);
+                                        self.fire_seq_matches::<WAVE1>(
+                                            to, i, quoted_until, &mut std_table_at, wave1,
+                                        );
                                     }
                                 }
                             }
@@ -1924,7 +1939,9 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                             if to != 0 {
                                 seq_state = to;
                                 if SEQ_DFA.has_match(to) {
-                                    self.fire_seq_matches::<WAVE1>(to, i + width - 1, &mut std_table_at, wave1);
+                                    self.fire_seq_matches::<WAVE1>(
+                                        to, i + width - 1, quoted_until, &mut std_table_at, wave1,
+                                    );
                                 }
                             }
                         }
@@ -1935,7 +1952,9 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     seq_skip_until = i + width;
                     seq_state = if sym == OTHER { 0 } else { SEQ_DFA.step(seq_state, sym) };
                     if seq_state != 0 && SEQ_DFA.has_match(seq_state) {
-                        self.fire_seq_matches::<WAVE1>(seq_state, i + width - 1, &mut std_table_at, wave1);
+                        self.fire_seq_matches::<WAVE1>(
+                            seq_state, i + width - 1, quoted_until, &mut std_table_at, wave1,
+                        );
                     }
                 }
                 if t.k == K::Ident && usize::from(t.word()) < SEQ_WORD_COUNT
@@ -2010,7 +2029,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 K::P(b'(') => self.deeper(),
                 K::P(b'[') => {
                     self.deeper();
-                    if self.rules.runs(Rule::Stops)
+                    if self.rules.runs(Rule::Stops) && t.stop_site(i, quoted_until)
                         && !(self.scope.blaze_edition && self.rules.runs(Rule::UncheckedIndexInProd))
                     {
                         self.cost.add(Rule::Stops);
@@ -2242,8 +2261,10 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
     fn signature_group(&self, open: usize) -> bool {
         let Some(prev) = self.back(open, 1) else { return false };
         match prev.k {
-            K::Ident => prev.word() == W_CONST || (open >= 3 && self.str_of(prev) == "using"
-                && !self.colons_before(open - 1) && !self.arrow(open - 2)),
+            K::Ident | K::P(b'/') => crate::rules::signature_group(
+                true, self.str_of(prev),
+                open >= 3 && (self.colons_before(open - 1) || self.arrow(open - 2)),
+            ),
             K::P(b'!') => self.back(open, 2).is_some_and(|t| matches!(t.k, K::Ident | K::Raw)),
             K::P(b'<') => true,
             // Distinguish `T<A, {N}>` from `where A: Trait, { body }`.
@@ -2903,7 +2924,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                         }
                     }
                 }
-                W_UNWRAP | W_EXPECT if i >= quoted_until && rules.runs(Rule::Stops)
+                W_UNWRAP | W_EXPECT if t.stop_site(i, quoted_until) && rules.runs(Rule::Stops)
                     && !(self.scope.blaze_edition && rules.runs(Rule::UnwrapExpectInProd)) =>
                 {
                     self.cost.add(Rule::Stops);
@@ -3283,38 +3304,10 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         self.push_region(Span::new(t.start, region_end), flavor);
     }
 
-    /// Only a direct `test` predicate or a conjunct makes an item test-only.
-    /// Jump over nested predicates such as `not(test)` and `any(test, unix)`.
-    fn test_attribute(&self, mut head: usize, close: usize, inner: bool) -> Option<TestBits> {
-        if self.is_word(self.tok(head), "cfg") && self.toks[head + 1].k == K::P(b'(')
-            && self.closing(head + 1) == Some(close - 1)
-        {
-            let mut at = head + 2;
-            let mut end = close - 1;
-            if self.is_word(self.tok(at), "all") && self.toks[at + 1].k == K::P(b'(') {
-                end = self.closing(at + 1)?;
-                at += 2;
-            }
-            while at < end {
-                if self.is_word(self.tok(at), "test")
-                    && (at + 1 == end || self.toks[at + 1].k == K::P(b','))
-                {
-                    return Some(TestBits::CFG);
-                }
-                while at < end && self.toks[at].k != K::P(b',') {
-                    at = self.closing(at).unwrap_or(at) + 1;
-                }
-                at += 1;
-            }
-            return None;
-        }
-        if inner {
-            return None;
-        }
-        while head < close && self.toks[head].k == K::Ident && self.colons_at(head + 1) {
-            head += 3;
-        }
-        self.is_word(self.tok(head), "test").then_some(TestBits::ATTR)
+    fn test_attribute(&self, head: usize, close: usize, inner: bool) -> Option<TestBits> {
+        crate::scan::test_attribute(
+            head, close, inner, |i| self.tok(i).map(|t| self.str_of(t)), |i| self.closing(i),
+        )
     }
 
     /// The annotated item's body, semicolon or child hole. Nested groups have
@@ -4412,7 +4405,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
     fn stop(&mut self, i: usize, t: Tok, word_id: u16) {
         let next = self.tok(i + 1);
         let method = self.method(i);
-        if !t.in_attr() && (self.after_pipe(i)
+        if (self.after_pipe(i)
             || (self.colons_before(i) && matches!(self.word(self.back(i, 3)), Some("Result" | "Option"))))
             && self.piped_call(i)
         {
@@ -5608,6 +5601,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         &mut self,
         state: u16,
         last: usize,
+        quoted_until: usize,
         std_table_at: &mut usize,
         wave1: &mut crate::wave1::Stream<'_, '_>,
     ) {
@@ -5618,6 +5612,9 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             }
             let first = last + 1 - usize::from(SEQ_TOK_LEN[row]);
             let template = SEQS[row].template;
+            if template.rule() == Rule::Stops && !self.tok(first).is_some_and(|t| t.stop_site(first, quoted_until)) {
+                return;
+            }
             let covered = first == *std_table_at
                 && matches!(template, Template::ReadHashSeed | Template::HasherDefault);
             if !covered && self.on_sequence(row, first, last) && template == Template::HasherStd {
@@ -7673,6 +7670,25 @@ mod tests {
         assert!(out.args_of(&finding).is_empty());
         assert!(out.fixes_of(&finding).is_empty());
         assert!(out.edits_of(&Fix { edits: fixes }).is_empty());
+    }
+
+    #[test]
+    fn stops_only_observe_evaluated_production_tokens() {
+        for (text, count) in [
+            ("fn f() { stringify!(a[i], panic!(), todo!(), x.expect(msg)); todo!(); }", 1),
+            ("#[tool(a[i], panic!(), x.expect(msg))] fn f() { a[i]; }", 1),
+            ("#[cfg(all(unix, all(test, debug_assertions)))] fn f() { panic!(); }", 0),
+            ("#[cfg(test)] fn f() / {block} { panic!(); } fn g() { todo!(); }", 1),
+            ("#[cfg(all(unix, any(test, debug_assertions)))] fn f() { panic!(); }", 1),
+            ("mod m { #![cfg(test)] fn f() { panic!() } } fn g() { panic!() }", 1),
+        ] {
+            let alloc = blaze_own::testing::heap().alloc();
+            let mut out = Findings::new_in(alloc);
+            let unit = Unit { text, holes: &[], scope: Scope::file(TestBits::NONE, false, false) };
+            let rules = RuleSet::only(&[Rule::Stops]);
+            let Ok(_) = lint(&rules, &unit, alloc, &mut out) else { panic!("lint failed") };
+            assert_eq!(out.list.len(), count, "{text}");
+        }
     }
 
     #[test]

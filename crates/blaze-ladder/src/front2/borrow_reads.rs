@@ -28,7 +28,7 @@ use blaze_typeck::StableHasher;
 use blaze_typeck::borrow_air::{AdtFacts, BodyOut, CalleeFacts, FieldLead, FieldRegion, Region, RegionsUnread, SigLife, UnreadWhy, Variance};
 
 use super::project::BodyVerdict;
-use super::reads::{Fact, FactKind, Read, ReadsError};
+use super::reads::{Fact, FactKind, Read, canonicalize};
 use crate::guarded::guard;
 
 /// The domain of a [`FactKind::BorrowAdt`] answer.
@@ -777,22 +777,7 @@ pub fn file_borrow_reads<'a>(verdict: &mut BodyVerdict<'a>, rows: &[Read], alloc
     }
     let Ok(list) = &mut verdict.facts else { return };
     with alloc = list.rows.get().1 { list.rows.extend_from_slice(rows); }
-    list.rows.sort_unstable();
-    let mut two: Option<ReadsError> = None;
-    let mut previous: Option<Read> = None;
-    list.rows.retain_mut(|row| {
-        let Some(kept) = previous.filter(|kept| kept.fact == row.fact) else {
-            previous = Some(*row);
-            return true;
-        };
-        if let (Some(first), Some(second)) = (kept.answer, row.answer) {
-            if first != second && two.is_none() {
-                two = Some(ReadsError::TwoAnswers { fact: row.fact, first, second });
-            }
-        }
-        false
-    });
-    if let Some(why) = two {
+    if let Err(why) = canonicalize(&mut list.rows) {
         verdict.facts = Err(why);
         verdict.reads = None;
         return;

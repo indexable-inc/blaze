@@ -2060,7 +2060,7 @@ fn symbols_of<'n, S: super::source::NamesSource<'n>>(names: S, lib: LibKey, valu
                 }
             }
             "inline" => {
-                let args = v.text_at(a.args).map_or("", str::trim);
+                let args = v.text_at(a.args).map_err(|e| refuse(format!("{e:?}")))?.trim();
                 let inner = args.strip_prefix('(').and_then(|s| s.strip_suffix(')')).unwrap_or(args).trim();
                 let mode = match inner {
                     "always" => blaze_lir::func::Inline::Always,
@@ -2542,16 +2542,15 @@ impl FrontEnd for Front2Program<'_> {
         for &imp in keys.iter() {
             if let Some(h) = self.store.impls.get(&imp) {
                 let clauses = self.store.preds.get(&imp).map_or(&[] as &[tc::PClause], |p| p.clauses.as_slice());
-                if let Some(pat) = super::drop_with::extract_pattern(
+                let pat = super::drop_with::extract_pattern(
                     drop_with_trait,
                     tys,
                     h.generics,
                     h.self_ty,
                     h.trait_args,
                     clauses,
-                ) {
-                    out.push_in(pat);
-                }
+                )?;
+                out.push_in(pat);
             }
         }
         Ok(out)

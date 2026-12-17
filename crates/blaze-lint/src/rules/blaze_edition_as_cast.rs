@@ -5,7 +5,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::BlazeEditionAsCast,
     name: "blaze-edition-as-cast",
     lint: "blaze_edition_as_cast",
-    version: 12,
+    version: 13,
     exempt: TestBits::NONE,
     kinds: &[
         Kind {
@@ -56,11 +56,11 @@ pub(crate) fn check_at(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize, i
 
     // Qualified primitive cast: `expr as [::](core|std)::primitive::u32`.
     let qual_start = if view.colons(at) { at + 2 } else { at };
-    if matches!(view.ident(qual_start), Some("core" | "std"))
+    if matches!(view.path_ident(qual_start), Some("core" | "std"))
         && view.colons(qual_start + 1)
-        && view.is_ident(qual_start + 3, "primitive")
+        && view.path_ident(qual_start + 3) == Some("primitive")
         && view.colons(qual_start + 4)
-        && view.ident(qual_start + 6).is_some_and(|target| NUMERIC_TARGETS.contains(&target))
+        && view.path_ident(qual_start + 6).is_some_and(|target| NUMERIC_TARGETS.contains(&target))
         && !view.colons(qual_start + 7)
     {
         sink.report(view.span(i, span_end.unwrap_or(qual_start + 6)), 0);
@@ -68,7 +68,7 @@ pub(crate) fn check_at(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize, i
     }
 
     // Bare numeric / char primitive cast: `expr as u32`, `expr as f64`, `expr as char`, etc.
-    if view.ident(at).is_some_and(|target| NUMERIC_TARGETS.contains(&target)) && !view.colons(at + 1) {
+    if view.path_ident(at).is_some_and(|target| NUMERIC_TARGETS.contains(&target)) && !view.colons(at + 1) {
         sink.report(view.span(i, span_end.unwrap_or(at)), 0);
     }
 }
@@ -89,4 +89,6 @@ fn casts_skip_quoted_tokens_but_check_evaluated_arguments() {
         [("blaze-edition-as-cast", "as (((((((((((((((((u32)))))))))))))))))")],
     );
     assert!(found(Rule::BlazeEditionAsCast, "use m::N as u32;", FILE.in_blaze_edition()).is_empty());
+    let raw = "fn f() { x as r#u32; y as ::r#core::r#primitive::r#i64; }";
+    assert_eq!(found(Rule::BlazeEditionAsCast, raw, FILE.in_blaze_edition()).len(), 2);
 }

@@ -3,7 +3,7 @@ use blaze_own::{Alloc, cap::Vec};
 
 use super::{Kind, Module, View};
 use crate::engine::{Cand, K, Plan};
-use crate::{Arg, Rule, Template, TestBits};
+use crate::{Arg, LintError, Rule, Template, TestBits};
 
 pub(crate) const RULE: Module = Module {
     rule: Rule::GlobImport,
@@ -20,9 +20,9 @@ pub(crate) const RULE: Module = Module {
 
 pub(super) fn check_at(
     view: &View<'_, '_>, cands: &mut Vec<Cand>, i: usize,
-) using alloc: Alloc<'_> {
+) -> Result<(), LintError> using alloc: Alloc<'_> {
     if !view.is_ident(i, "use") || !view.scope.blaze_edition || view.safety_allowed(i, RULE.rule) {
-        return;
+        return Ok(());
     }
 
     let mut start = i + 1;
@@ -30,7 +30,7 @@ pub(super) fn check_at(
     let mut depth = 0usize;
     while let Some(tok) = view.tok(at) {
         if tok.in_attr() || view.is_ident(at, "use") {
-            return;
+            return Ok(());
         }
         if view.punct(at, b'{') {
             depth += 1;
@@ -41,21 +41,22 @@ pub(super) fn check_at(
             start = at + 1;
         } else if view.punct(at, b'*') {
             if at != start && (at < 2 || !view.colons(at - 2)) {
-                return;
+                return Ok(());
             }
             // A bare star in a group inherits the prefix of the use tree.
             let first = if at == start { i + 1 } else { start };
-            cands.push(Cand {
+            cands.try_push(Cand {
                 template: RULE.template,
                 range: view.span(first, at),
                 arg: Some(Arg::Int(0)),
                 plan: Plan::None,
-            });
+            })?;
         } else if !matches!(tok.k, K::Ident | K::Raw | K::P(b':')) {
-            return;
+            return Ok(());
         }
         at += 1;
     }
+    Ok(())
 }
 
 #[cfg(test)]

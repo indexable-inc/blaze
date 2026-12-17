@@ -10,12 +10,12 @@
 //! - [`Rule::UnusedMut`] (`blaze::unused_mut`): detects `let mut x = ...;` and `fn f(mut x: T)`
 //!   bindings that are never mutated in their scope and emits a mechanical fix removing `mut `.
 
-use blaze_own::Alloc;
-use blaze_own::cap::{BTreeMap, Vec};
+use blaze_own::{Alloc, AllocFailure, Refused};
+use blaze_own::cap::{BTreeMap, BTreeSet, Vec};
 
 use crate::engine::{Cand, K, Pass, Plan, Tok};
 use crate::loop_tokens::{is_double_colon, is_ident, is_pipe, is_punct, match_delim, text_slice, tok_str};
-use crate::sequences::{W_IF, W_LET, W_MATCH, W_MUT, W_PUB, W_ROOT, W_STD_VEC, W_USE, W_VEC, W_WHILE};
+use crate::sequences::{W_AS, W_IF, W_LET, W_MATCH, W_MUT, W_PUB, W_REF, W_ROOT, W_STD_VEC, W_TYPE, W_USE, W_VEC, W_WHILE};
 use crate::{Arg, Rule, Run, Span, Template};
 
 /// Maximum entries in one single-level braced `use` group analyzed without heap allocation.
@@ -124,6 +124,9 @@ pub(crate) struct Imports<'u> {
     attr_end: usize,
     ref_use: bool,
     ref_first: bool,
+    prefixed_until: usize,
+    last_dispatch: Option<usize>,
+    aliases: Option<BTreeSet<&'u str>>,
     last_hole: Option<usize>,
     current: Option<UseTree>,
     completed: Vec<UseTree>,
@@ -146,7 +149,8 @@ struct UseTree {
 impl<'u> Imports<'u> {
     pub(crate) const fn new(top_level: bool) -> Self {
         Self {
-            top_level, attr_end: 0, ref_use: false, ref_first: false, last_hole: None,
+            top_level, attr_end: 0, ref_use: false, ref_first: false, prefixed_until: 0,
+            last_dispatch: None, aliases: None, last_hole: None,
             current: None, completed: Vec::new(), references: BTreeMap::new(),
         }
     }
@@ -154,10 +158,18 @@ impl<'u> Imports<'u> {
     pub(crate) fn free(self) using alloc: Alloc<'_> {
         self.completed.free();
         self.references.free();
+        if let Some(aliases) = self.aliases {
+            aliases.free();
+        }
     }
 
-    fn used(&self, tree: &UseTree, name: &'u str) -> bool {
-        self.references.range((name, tree.scope_start)..(name, tree.start)).next().is_some()
+    fn used(&self, tree: &UseTree, name: &'u str, original: &str) -> bool {
+        // A trait can be imported as a lowercase alias (`Ext as ext`).
+        // Ordinary lowercase functions still need an explicit reference.
+        let trait_like = name.chars().next().is_some_and(char::is_uppercase)
+            || original.trim_start_matches("r#").chars().next().is_some_and(char::is_uppercase);
+        (trait_like && self.last_dispatch.is_some_and(|at| at >= tree.scope_start))
+            || self.references.range((name, tree.scope_start)..(name, tree.start)).next().is_some()
             || self.references.range((name, tree.semi + 1)..(name, tree.scope_end)).next().is_some()
     }
 }
@@ -313,6 +325,42 @@ fn conditional_let(toks: &[Tok], i: usize) -> bool {
     i > 0 && (matches!(toks[i - 1].word(), W_IF | W_WHILE) || is_punct(toks[i - 1], b'&'))
 }
 
+/// A by-value `mut` binding, guard or arm body does not borrow the matched place.
+fn match_borrows(view: &crate::rules::View<'_, '_>, open: usize) -> bool {
+    let mut borrowed = false;
+    crate::rules::capability_shadowed::each_arm_at_open(view, open, |from, to, _| {
+        borrowed |= (from..to.saturating_sub(1)).any(|i| {
+            view.toks[i].word() == W_REF && view.toks[i + 1].word() == W_MUT
+        });
+    });
+    borrowed
+}
+
+/// A pattern can borrow the scrutinee even when no arm writes its name.
+/// Check whole parenthesized places as well as bare identifiers. The reverse
+/// scans start at distinct equals signs and stop at the previous one.
+fn pattern_borrow(view: &crate::rules::View<'_, '_>, start: usize, end: usize) -> bool {
+    let toks = view.toks;
+    let Some(before) = start.checked_sub(1) else { return false };
+    if toks[before].word() == W_MATCH {
+        return toks.get(end + 1).is_some_and(|t| is_punct(*t, b'{'))
+            && match_borrows(view, end + 1);
+    }
+    if !is_punct(toks[before], b'=') {
+        return false;
+    }
+    for i in (0..before).rev() {
+        let t = toks[i];
+        if t.word() == W_LET || matches!(t.k, K::P(b'=' | b';')) {
+            break;
+        }
+        if t.word() == W_REF && toks[i + 1].word() == W_MUT {
+            return true;
+        }
+    }
+    false
+}
+
 /// The next statement boundary at one delimiter depth, read right to left.
 #[derive(Clone, Copy)]
 struct Statement {
@@ -330,18 +378,21 @@ pub(crate) struct Mutations<'u> {
 }
 
 impl<'u> Mutations<'u> {
-    pub(crate) fn new(text: &'u str, toks: &[Tok], matches: &[u32]) -> Self using alloc: Alloc<'_> {
+    pub(crate) fn new(
+        view: &crate::rules::View<'u, '_>, refused: &mut Option<AllocFailure>,
+    ) -> Self using alloc: Alloc<'_> {
+        let (text, toks, matches) = (view.text, view.toks, view.match_pos);
         let mut facts = Self { writes: BTreeMap::new(), bindings: BTreeMap::new() };
         let mut stack = Vec::new();
         let mut stmt = Statement { end: toks.len(), semi: None, eq: None, may_write: false };
-        // Right-to-left, the nearest `mut` suffices to conservatively keep
-        // scrutinees whose arms may borrow a payload with `ref mut`.
-        let mut next_mut = toks.len();
         for (i, &tok) in toks.iter().enumerate().rev() {
             match tok.k {
                 K::P(b'}' | b')' | b']') => {
                     if let Some(open) = match_delim(matches, i) {
-                        stack.push(stmt);
+                        if let Err(Refused { why, .. }) = stack.try_push(stmt) {
+                            refused.get_or_insert(why);
+                            break;
+                        }
                         let in_macro = open >= 2
                             && is_punct(toks[open - 1], b'!')
                             && matches!(toks[open - 2].k, K::Ident | K::Raw);
@@ -351,6 +402,7 @@ impl<'u> Mutations<'u> {
                             matches!(p.k, K::Ident | K::Raw | K::P(b')' | b']')) && p.word() != W_MUT
                         });
                         let may_write = stmt.may_write || in_macro
+                            || pattern_borrow(view, open, i)
                             || (is_assign_after(toks, i) && !prev.is_some_and(|p| p.word() == W_LET))
                             || (grouped && (prev.is_some_and(|p| p.word() == W_MUT)
                                 || toks.get(i + 1).is_some_and(|t| matches!(t.k, K::P(b'.' | b'[' | b'(')))));
@@ -370,14 +422,15 @@ impl<'u> Mutations<'u> {
                 }
                 K::P(b'=') => stmt.eq = Some(i),
                 K::Ident | K::Raw => {
-                    if tok.word() == W_MUT {
-                        next_mut = i;
-                    }
                     if tok.word() == W_LET && !conditional_let(toks, i) {
                         let pat = if toks.get(i + 1).is_some_and(|t| t.word() == W_MUT) { i + 2 } else { i + 1 };
                         if let Some(&name) = toks.get(pat) {
                             if name.k == K::Ident && toks.get(pat + 1).is_some_and(|t| matches!(t.k, K::P(b'=' | b':'))) {
-                                let _previous = facts.bindings.insert((stmt.end, tok_str(text, name), i), stmt);
+                                let key = (stmt.end, tok_str(text, name), i);
+                                if let Err(Refused { why, .. }) = facts.bindings.try_insert(key, stmt) {
+                                    refused.get_or_insert(why);
+                                    break;
+                                }
                             }
                         }
                     }
@@ -385,25 +438,29 @@ impl<'u> Mutations<'u> {
                     let borrowed = i > 0 && (toks[i - 1].word() == W_MUT || is_punct(toks[i - 1], b'*'));
                     // A postfix match reads its scrutinee. A bare pipe target
                     // can be a FnMut even without explicit call parentheses.
-                    let match_end = |keyword: usize| {
+                    let match_write = |keyword: usize| {
                         toks.get(keyword).filter(|t| t.word() == W_MATCH)?;
                         toks.get(keyword + 1).filter(|t| is_punct(**t, b'{'))?;
-                        match_delim(matches, keyword + 1)
+                        Some(match_borrows(view, keyword + 1))
                     };
                     let piped = i.checked_sub(2).is_some_and(|bar| is_pipe(toks, bar));
                     let accessed = piped || toks.get(i + 1).is_some_and(|t| match t.k {
                         K::P(b'[' | b'(') => true,
-                        K::P(b'.') => match_end(i + 2).map_or(true, |close| next_mut < close),
+                        K::P(b'.') => match_write(i + 2).unwrap_or(true),
                         K::P(b'|') => is_pipe(toks, i + 1)
-                            && match_end(i + 3).is_some_and(|close| next_mut < close),
+                            && match_write(i + 3) == Some(true),
                         K::Ident | K::Raw | K::Life | K::Int | K::Float | K::Lit | K::P(_) | K::Hole | K::Other => false,
                     });
                     if !tok.after_dot() && !tok.after_colons() && !label
-                        && (stmt.may_write || borrowed || accessed || is_assign_after(toks, i))
+                        && (stmt.may_write || borrowed || accessed || is_assign_after(toks, i)
+                            || pattern_borrow(view, i, i))
                     {
                         let spelling = tok_str(text, tok);
                         let name = if tok.k == K::Raw { spelling.get(2..).unwrap_or(spelling) } else { spelling };
-                        let _previous = facts.writes.insert((name, i), ());
+                        if let Err(Refused { why, .. }) = facts.writes.try_insert((name, i), ()) {
+                            refused.get_or_insert(why);
+                            break;
+                        }
                     }
                 }
                 K::Life | K::Int | K::Float | K::Lit | K::P(_) | K::Hole | K::Other => {}
@@ -433,12 +490,14 @@ impl<'u> Mutations<'u> {
 }
 
 impl<'u, 's, 'a> Pass<'u, 's, 'a> {
-    /// Appends `s` to `self.fix_buf` and returns its [`Run`].
-    fn push_fix_str(&mut self, s: &str) -> Run using alloc: Alloc<'_> {
-        let from = u32::try_from(self.fix_buf.len()).unwrap_or(u32::MAX);
-        self.fix_buf.extend_from_slice(s.as_bytes());
-        let to = u32::try_from(self.fix_buf.len()).unwrap_or(u32::MAX);
-        Run { from, to }
+    fn import_text(&mut self, pieces: &[&str]) -> Option<Run> using alloc: Alloc<'_> {
+        match crate::rules::buffered_text(self.fix_buf, pieces) {
+            Ok(run) => run,
+            Err(why) => {
+                self.refused.get_or_insert(why);
+                None
+            }
+        }
     }
 
     /// Rule [`Rule::IoRef`]: flags borrowed `&Io` / `&mut Io` / `&bstd::io::Io` outside tests.
@@ -524,7 +583,9 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                         let span = Span::new(tok.start, end);
                         if bare {
                             if !state.local_io {
-                                state.bare.push(span);
+                                if let Err(Refused { why, .. }) = state.bare.try_push(span) {
+                                    self.refused.get_or_insert(why);
+                                }
                             }
                         } else {
                             self.emit_io_ref(span);
@@ -536,7 +597,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
 
     fn emit_io_ref(&mut self, range: Span) using alloc: Alloc<'_> {
         self.cost.add(Rule::IoRef);
-        self.cands.push(Cand { template: Template::IoRef, range, arg: None, plan: Plan::None });
+        self.push_cand(Cand { template: Template::IoRef, range, arg: None, plan: Plan::None });
     }
 
     pub(crate) fn finish_io_refs(&mut self, state: IoRefs) using alloc: Alloc<'_> {
@@ -567,6 +628,16 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 state.ref_use = false;
                 state.ref_first = false;
                 false
+            } else if i < state.prefixed_until {
+                false
+            } else if matches!(tok.k, K::P(b'{' | b',')) {
+                // Anonymous groups introduce fresh path roots at every depth.
+                // A named prefix instead qualifies the entire nested group.
+                if is_punct(tok, b'{') && !state.ref_first {
+                    state.prefixed_until = match_delim(self.match_pos, i).unwrap_or(i);
+                }
+                state.ref_first = true;
+                false
             } else if state.ref_first && matches!(tok.k, K::Ident | K::Raw) {
                 state.ref_first = false;
                 true
@@ -577,7 +648,54 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 false
             }
         } else {
-            matches!(tok.k, K::Ident | K::Raw)
+            let ident = matches!(tok.k, K::Ident | K::Raw);
+            let method = ident && tok.after_dot() && (
+                self.toks.get(i + 1).is_some_and(|t| is_punct(*t, b'('))
+                || is_double_colon(self.toks, i + 1)
+            );
+            let associated = if !is_double_colon(self.toks, i + 1) {
+                false
+            } else if ident {
+                let spelling = tok_str(self.text, tok);
+                let name = spelling.strip_prefix("r#").unwrap_or(spelling);
+                // A later `type number = ...` or `use ... as number` can make
+                // `number::from_str` a trait call. Index both once on demand.
+                if state.aliases.is_none() {
+                    let mut aliases = BTreeSet::new();
+                    let mut in_use = false;
+                    for pair in self.toks.windows(2) {
+                        let [keyword, alias] = pair else { break };
+                        if keyword.in_attr() {
+                            continue;
+                        }
+                        if keyword.word() == W_USE {
+                            in_use = true;
+                        } else if is_punct(*keyword, b';') {
+                            in_use = false;
+                        }
+                        let binds_alias = keyword.word() == W_TYPE || (in_use && keyword.word() == W_AS);
+                        if binds_alias && matches!(alias.k, K::Ident | K::Raw) {
+                            let raw = tok_str(self.text, *alias);
+                            if let Err(Refused { why, .. }) = aliases.try_insert(raw.trim_start_matches("r#")) {
+                                self.refused.get_or_insert(why);
+                                aliases.free();
+                                return;
+                            }
+                        }
+                    }
+                    state.aliases = Some(aliases);
+                }
+                name.chars().next().is_some_and(char::is_uppercase)
+                    || state.aliases.as_ref().is_some_and(|aliases| aliases.contains(name))
+                    || crate::rules::primitive_integer(name)
+                    || matches!(name, "bool" | "char" | "str" | "f16" | "f32" | "f64" | "f128")
+            } else {
+                matches!(tok.k, K::P(b'>' | b']' | b')'))
+            };
+            if method || associated {
+                state.last_dispatch = Some(i);
+            }
+            ident
         };
         // A qualified attribute such as #[blaze::reflect] does not use an
         // imported `reflect`. Keep unqualified derives and attribute arguments.
@@ -586,7 +704,10 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         if reference && !qualified_attr {
             let raw = tok_str(self.text, tok);
             let name = raw.strip_prefix("r#").unwrap_or(raw);
-            let _previous = state.references.insert((name, i), ());
+            if let Err(Refused { why, .. }) = state.references.try_insert((name, i), ()) {
+                self.refused.get_or_insert(why);
+                return;
+            }
         }
 
         if let Some(tree) = &mut state.current {
@@ -615,7 +736,9 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 K::P(b';') if tree.group_depth == 0 => {
                     if let Some(mut done) = state.current.take() {
                         done.semi = i;
-                        state.completed.push(done);
+                        if let Err(Refused { why, .. }) = state.completed.try_push(done) {
+                            self.refused.get_or_insert(why);
+                        }
                     }
                 }
                 K::Ident | K::Raw | K::Life | K::Int | K::Float | K::Lit | K::P(_) | K::Hole | K::Other => {}
@@ -731,10 +854,15 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 }
                 let raw = tok_str(self.text, bound);
                 let name = raw.strip_prefix("r#").unwrap_or(raw);
-                if !name.starts_with('_') && !refs.used(&tree, name) {
+                let original = if semi_idx >= u_idx + 4 && is_ident(self.text, self.toks[semi_idx - 2], "as") {
+                    tok_str(self.text, self.toks[semi_idx - 3])
+                } else {
+                    raw
+                };
+                if !name.starts_with('_') && !refs.used(&tree, name, original) {
                     let del = line_delete_span(self.bytes, u_tok.start, semi_tok.end);
                     let name_span = Span::new(bound.start, bound.end);
-                    self.cands.push(Cand {
+                    self.push_cand(Cand {
                         template: Template::UnusedImport,
                         range: name_span,
                         arg: Some(Arg::Span(name_span)),
@@ -764,7 +892,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     };
                     let raw = text_slice(self.text, name_span);
                     let name = raw.strip_prefix("r#").unwrap_or(raw);
-                    e.used = (!e.is_self && name.starts_with('_')) || refs.used(&tree, name);
+                    e.used = (!e.is_self && name.starts_with('_')) || refs.used(&tree, name, text_slice(self.text, e.text));
                 }
 
                 if count == 0 {
@@ -787,23 +915,8 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     idx += 1;
                 }
 
-                // Case A: All entries used, but redundant single-item braces `use a::{X};` or `use a::{self};`!
-                if kept == count {
-                    if let Some(e) = only_kept.filter(|e| count == 1 && !e.is_anon) {
-                        let (replace_range, replace_run) = if e.is_self {
-                            (Span::new(colon1_tok.start, rbrace_tok.end), Run::default())
-                        } else {
-                            let s = text_slice(self.text, e.text);
-                            let run = self.push_fix_str(s);
-                            (Span::new(lbrace_tok.start, rbrace_tok.end), run)
-                        };
-                        self.cands.push(Cand {
-                            template: Template::UnusedImport,
-                            range: Span::new(lbrace_tok.start, rbrace_tok.end),
-                            arg: Some(Arg::Span(e.name)),
-                            plan: Plan::ReplaceBuf { range: replace_range, text: replace_run },
-                        });
-                    }
+                // A singleton group can still lose its braces without losing the binding.
+                if kept == count && (count != 1 || only_kept.is_some_and(|e| e.is_anon)) {
                     return;
                 }
 
@@ -811,7 +924,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 if kept == 0 {
                     let del = line_delete_span(self.bytes, u_tok.start, semi_tok.end);
                     let report = first_unused.map_or(Span::new(u_tok.start, semi_tok.end), |e| e.name);
-                    self.cands.push(Cand {
+                    self.push_cand(Cand {
                         template: Template::UnusedImport,
                         range: report,
                         arg: Some(Arg::Span(report)),
@@ -829,13 +942,13 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     } else {
                         // `use bstd::io::{Io, Missing};` -> `use bstd::io::Missing;`
                         let s = text_slice(self.text, e.text);
-                        let run = self.push_fix_str(s);
+                        let Some(run) = self.import_text(&[s]) else { return };
                         (Span::new(lbrace_tok.start, rbrace_tok.end), run)
                     };
-                    self.cands.push(Cand {
+                    self.push_cand(Cand {
                         template: Template::UnusedImport,
                         range: report,
-                        arg: Some(Arg::Span(report)),
+                        arg: Some(Arg::Span(first_unused.map_or(e.name, |u| u.name))),
                         plan: Plan::ReplaceBuf { range: replace_range, text: replace_run },
                     });
                     return;
@@ -843,29 +956,24 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
 
                 // Case D: 2+ entries kept -> rebuild minimal `{A, C}`!
                 let report = first_unused.map_or(Span::new(lbrace_tok.start, rbrace_tok.end), |u| u.name);
-                let from = u32::try_from(self.fix_buf.len()).unwrap_or(u32::MAX);
-                self.fix_buf.push(b'{');
-                let mut wrote = 0usize;
-                let mut j = 0usize;
-                while j < count {
-                    if let Some(e) = entries.get(j).filter(|e| e.used) {
-                        if wrote > 0 {
-                            self.fix_buf.extend_from_slice(b", ");
-                        }
-                        self.fix_buf.extend_from_slice(text_slice(self.text, e.text).as_bytes());
-                        wrote += 1;
-                    }
-                    j += 1;
+                // One prefix per kept name, plus the closing brace.
+                let mut pieces = [""; MAX_USE_GROUP * 2 + 1];
+                let mut slots = pieces.iter_mut();
+                for (j, e) in entries.iter().take(count).filter(|e| e.used).enumerate() {
+                    let (Some(prefix), Some(name)) = (slots.next(), slots.next()) else { return };
+                    *prefix = if j == 0 { "{" } else { ", " };
+                    *name = text_slice(self.text, e.text);
                 }
-                self.fix_buf.push(b'}');
-                let to = u32::try_from(self.fix_buf.len()).unwrap_or(u32::MAX);
-                self.cands.push(Cand {
+                let Some(close) = slots.next() else { return };
+                *close = "}";
+                let Some(text) = self.import_text(&pieces[..kept * 2 + 1]) else { return };
+                self.push_cand(Cand {
                     template: Template::UnusedImport,
                     range: report,
                     arg: Some(Arg::Span(report)),
                     plan: Plan::ReplaceBuf {
                         range: Span::new(lbrace_tok.start, rbrace_tok.end),
-                        text: Run { from, to },
+                        text,
                     },
                 });
             }
@@ -894,7 +1002,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         }
         self.cost.add(Rule::UnusedMut);
         if !mutations.may_mutate(name, semi + 1, end) {
-            self.cands.push(Cand {
+            self.push_cand(Cand {
                 template: Template::UnusedMut,
                 range: Span::new(mut_tok.start, mut_tok.end),
                 arg: Some(Arg::Span(Span::new(var_tok.start, var_tok.end))),
@@ -935,7 +1043,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                         if !var_name.starts_with('_') && var_name != "self" {
                             self.cost.add(Rule::UnusedMut);
                             if !mutations.may_mutate(var_name, open_b + 1, close_b) {
-                                self.cands.push(Cand {
+                                self.push_cand(Cand {
                                     template: Template::UnusedMut,
                                     range: Span::new(tk.start, tk.end),
                                     arg: Some(Arg::Span(Span::new(var_tok.start, var_tok.end))),
@@ -952,12 +1060,14 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             } else {
                 match tk.k {
                     K::P(b'(' | b'[' | b'{') => {
-                        let Some(close) = view.closing(q) else { return };
+                        let Some(close) = match_delim(self.match_pos, q) else { return };
                         q = close;
                         at_param_start = false;
                     }
                     K::P(b'<') => ad = ad.saturating_add(1),
-                    K::P(b'>') if !view.pair(q - 1, b'-', b'>') => ad = ad.saturating_sub(1),
+                    K::P(b'>') if !self.toks.get(q - 1).is_some_and(|prev| {
+                        is_punct(*prev, b'-') && prev.end == tk.start
+                    }) => ad = ad.saturating_sub(1),
                     K::P(b',') if ad == 0 => at_param_start = true,
                     K::Ident | K::Raw | K::Life | K::Int | K::Float | K::Lit | K::P(_) | K::Hole | K::Other => at_param_start = false,
                 }
@@ -986,7 +1096,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             };
             if let Some(start) = hit_start {
                 self.cost.add(Rule::HeapLeak);
-                self.cands.push(Cand {
+                self.push_cand(Cand {
                     template: Template::HeapLeak,
                     range: Span::new(start, tok.end),
                     arg: None,
@@ -1127,7 +1237,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
     fn finish_vec_run(&mut self, run: &mut VecRun) using alloc: Alloc<'_> {
         if run.count >= 3 {
             self.cost.add(Rule::ParallelVecs);
-            self.cands.push(Cand {
+            self.push_cand(Cand {
                 template: Template::ParallelVecs,
                 range: Span::new(run.start, run.end),
                 arg: Some(Arg::Int(run.count)),
@@ -1175,6 +1285,61 @@ fn unused_mut_uses_the_function_body_after_signature_groups() {
     assert_eq!(found(Rule::UnusedMut, source, FILE).len(), 1);
     let source = "fn f(mut x: T) { read(x).bump(); }";
     assert_eq!(found(Rule::UnusedMut, source, FILE).len(), 1);
+}
+
+#[test]
+fn prefix_patterns_preserve_required_mutability() {
+    use crate::rules::tests::{FILE, found};
+    for source in [
+        "fn f(mut x: u32) { match x { ref mut y => *y = 1 } }",
+        "fn f(mut x: T) { match x { None => {} Some(ref mut y) if ok(y) => edit(y) } }",
+        "fn f(mut x: T) { match ((x)) { Some(ref mut y) => edit(y), None => () } }",
+        "fn f() { let mut x = get(); if let Some(ref mut y) = x { edit(y); } }",
+        "fn f(mut x: T) { while let Some(ref mut y) = (x) { edit(y); } }",
+        "fn f(mut x: T) { let ref mut y = x; edit(y); }",
+    ] {
+        assert!(found(Rule::UnusedMut, source, FILE).is_empty(), "{source}");
+    }
+    for source in [
+        "fn f(mut x: T) { match x { Some(y) => read(y), None => () } }",
+        "fn f(mut x: T) { match x { Some(mut y) => y += 1, None => () } }",
+        "fn f(mut x: T) { match x { Some(y) => { let ref mut z = other; edit(z); }, None => () } }",
+        "fn f(mut x: T) { match x { Some(y) if let Some(ref mut z) = other => read(y), None => () } }",
+    ] {
+        assert_eq!(found(Rule::UnusedMut, source, FILE).len(), 1, "{source}");
+    }
+}
+
+#[test]
+fn import_dependencies_include_traits_and_anonymous_groups() {
+    use crate::rules::tests::FILE;
+    let alloc = blaze_own::testing::heap().alloc();
+    for src in [
+        "use blaze_text::{Put, Writes}; fn f<P: Put>(out: &mut P) { out.str(\"test\"); }",
+        "use tr::Ext as ext; fn f(x: T) { x.method::<T>(); }",
+        "use tr::Ext; fn f() { T::new(); }",
+        "use core::str::FromStr; fn f(s: &str) { u32::from_str(s); }",
+        "use core::str::FromStr; fn f() { number::from_str(\"1\"); } type number = u32;",
+        "use core::str::FromStr; use core::num::NonZeroU32 as n; fn f() { n::from_str(\"1\"); }",
+        "use tr::Ext; fn f() { f64::value(); }",
+        "use tr::Ext; fn f() { str::value(); }",
+        "use crate::m as mm; use {mm::T}; fn f(_: T) {}",
+        "use crate::m as mm; use {a::{A, B}, {mm::T}}; fn f(_: T) {}",
+    ] {
+        let mut out = crate::Findings::new_in(alloc);
+        assert!(crate::lint_file_imports(src, FILE, alloc, &mut out).is_ok());
+        assert!(out.list.is_empty(), "{src}");
+    }
+    for src in [
+        "use core::mem::size_of; fn f(s: &str) { s.len(); }",
+        "use core::mem::size_of; use core::num::NonZeroU32 as n; fn f() { n::new(1); }",
+        "use tr::{Ext as ext, size_of}; fn f(x: T) { x.method(); }",
+    ] {
+        let mut out = crate::Findings::new_in(alloc);
+        assert!(crate::lint_file_imports(src, FILE, alloc, &mut out).is_ok());
+        assert_eq!(out.list.len(), 1, "{src}");
+        assert_eq!(out.list.first().map(|f| f.range.of(src)), Some("size_of"));
+    }
 }
 
 #[test]

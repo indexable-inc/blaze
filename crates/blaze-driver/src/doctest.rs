@@ -1,6 +1,6 @@
 //! Lexical scanning, Markdown fences and source transforms for Rust doctests.
 
-use crate::source_scan::significant_tokens;
+use crate::source_scan::{MainScan, significant_tokens};
 use blaze_own::Alloc;
 use blaze_own::cap::String;
 use blaze_tool_rt::guarded::{Guarded, guard};
@@ -193,20 +193,8 @@ pub fn preprocess_hidden_lines<'a>(raw: &str) -> Guarded<'a, String> using alloc
 
 /// The lexer keeps each literal and lifetime intact, including quotes in character literals.
 pub fn contains_fn_main(code: &str) -> bool {
-    let mut prev = ("", "");
-    let mut depth = 0usize;
-    for (_, _, _, token) in significant_tokens(code) {
-        if depth == 0 && prev == ("fn", "main") && matches!(token, "(" | "<") {
-            return true;
-        }
-        if matches!(token, "{" | "(" | "[") {
-            depth += 1;
-        } else if matches!(token, "}" | ")" | "]") {
-            depth = depth.saturating_sub(1);
-        }
-        prev = (prev.1, token);
-    }
-    false
+    let mut main = MainScan::default();
+    significant_tokens(code).any(|(_, _, _, token)| main.push(token))
 }
 
 /// Consume one leading inner attribute, retaining the range inside its brackets.
@@ -406,6 +394,13 @@ mod tests {
         assert_eq!(skip_quoted_string(b"", usize::MAX, 1), (0, 1));
         assert_eq!(try_skip_char_literal("", usize::MAX, 1), None);
         assert_eq!(try_skip_raw_string(b"", usize::MAX, 1), None);
+    }
+
+    #[test]
+    fn raw_main_is_an_entry_point_but_raw_fn_is_not_a_keyword() {
+        assert!(contains_fn_main("fn r#main() {}"));
+        assert!(!contains_fn_main("mod inner { fn r#main() {} }"));
+        assert!(!contains_fn_main("r#fn main() {}"));
     }
 
     #[test]

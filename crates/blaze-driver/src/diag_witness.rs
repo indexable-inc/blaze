@@ -2,7 +2,7 @@
 //! Witnesses borrow the evidence so callers can inspect it without parsing text.
 
 use blaze_air::const_eval_seam::{
-    ConstPurityVerdict, ConstTryDischarge, ConstTryFailure, RequiresFailureWitness,
+    ConstPurityVerdict, ConstTryDischarge, ConstTryFailure, ConstUsingCaps, RequiresFailureWitness,
 };
 use blaze_effects::EffectSet;
 use blaze_lint::Rule;
@@ -109,7 +109,13 @@ impl fmt::Display for Witness<'_> {
                 ConstPurityVerdict::RejectedLegacyNotConst => f.write_str("this edition requires a const fn"),
                 ConstPurityVerdict::RejectedImpure { intrinsic_effect_bits, host_caps } => {
                     let effects = EffectSet::from_bits(intrinsic_effect_bits);
-                    write!(f, "constant evaluation denied for using ({host_caps}) {effects}")?;
+                    f.write_str("constant evaluation denied for using ")?;
+                    if host_caps == ConstUsingCaps::EMPTY {
+                        fmt::Display::fmt(&host_caps, f)?;
+                    } else {
+                        write!(f, "({host_caps})")?;
+                    }
+                    write!(f, " {effects}")?;
                     let unknown = intrinsic_effect_bits & !effects.bits();
                     if unknown != 0 {
                         write!(f, " with unknown effects {unknown:#x}")?;
@@ -162,6 +168,9 @@ mod tests {
         check(Witness::Requires(&requires),
             "compile-time requires(...) violated: predicate `positive` evaluated to false for (n = -1)");
         check(Witness::MissingEffect("panic"), "the caller's effect row does not permit `panic`");
+        check(Witness::Purity(ConstPurityVerdict::RejectedImpure {
+            intrinsic_effect_bits: EffectSet::STATE.bits(), host_caps: ConstUsingCaps::EMPTY,
+        }), "constant evaluation denied for using () / {state}");
         check(Witness::Purity(ConstPurityVerdict::RejectedImpure {
             intrinsic_effect_bits: EffectSet::STATE.bits(), host_caps: ConstUsingCaps::FS,
         }), "constant evaluation denied for using (fs) / {state}");

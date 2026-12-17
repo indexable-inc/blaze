@@ -38,7 +38,7 @@ const EDITION: &str = "blaze-2026.11";
 
 /// Five bodies that each read the library (a slice's `len`, `Clone`, `PartialOrd`, inherent
 /// integer methods, a closure): each has a read list of its own.
-const BODY: &str = "fn sorts(v: &[u32]) -> usize {\n    let f = |a: &u32| *a;\n    v.len() + f(&v[0]) as usize\n}\nfn copies(x: u32) -> u32 {\n    x.clone()\n}\nfn picks(a: u32, b: u32) -> u32 {\n    if a > b { a } else { b }\n}\nfn adds(a: u32, b: u32) -> u32 {\n    a.wrapping_add(b)\n}\nfn main() {}\n";
+const BODY: &str = "fn sorts(v: &[usize]) -> usize {\n    let f = |a: &usize| *a;\n    v.len() + f(&v[0])\n}\nfn seed() -> u32 { 1 }\nfn copies(x: u32 = seed()) -> u32 {\n    x.clone()\n}\nfn picks(a: u32, b: u32) -> u32 {\n    if a > b { a } else { b }\n}\nfn adds(a: u32, b: u32) -> u32 {\n    a.wrapping_add(b)\n}\nfn main() {}\n";
 
 const FNS: [&str; 5] = ["sorts", "copies", "picks", "adds", "main"];
 
@@ -97,6 +97,10 @@ fn kept_checks_hold_no_read_list() {
         assert!(filed.live_bytes() > 0, "`{name}`: its read list is empty, so the count above proves nothing");
         filed_bytes += filed.live_bytes();
         let digest = ReadsDigest::of(&filed.reads, Alloc::global());
+        if name == "copies" {
+            use blaze_ladder::front2::reads::FactKind;
+            assert!(filed.reads.defaults.iter().any(|row| row.fact.kind == FactKind::Name && row.answer.is_some()));
+        }
         assert_eq!(store.reads.get(*owner), Some(digest), "`{name}`: the digest filed is not its list's");
     }
     assert!(fresh.reads.is_empty(), "check_body_filed files nothing in the store: its caller holds the list");

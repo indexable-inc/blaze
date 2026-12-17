@@ -29,7 +29,7 @@ use blaze_build_script::probe_ask::{feature_rows, ships_rows};
 use blaze_id::ContentId;
 use blaze_own::{Alloc, cap::Vec};
 use blaze_scope::lib_features::{LibFeatures, LibFeaturesOpts, ScanError};
-use blaze_scope::resolve::SourceTexts;
+use blaze_scope::resolve::{SourceTexts, Unread};
 
 use crate::lib_features_record::{self, FeatureKeyError, FeatureRecordError, FeatureRecordWhy, FeatureRecords, Phase, PhaseListing, ShelfTexts, features_key};
 use crate::{Crate, Origin, Side, World};
@@ -87,6 +87,7 @@ impl core::error::Error for ProbeTableError<'_, '_> {}
 #[derive(Debug)]
 pub enum FeatureTableError<'w, 'a, E> {
     Key(FeatureKeyError<'w>),
+    Unread(Unread<'w>),
     Scan(ProbeTableError<'w, 'a>),
     Store { key: ContentId, why: E },
     Record(FeatureRecordError),
@@ -96,6 +97,7 @@ impl<E: fmt::Display> fmt::Display for FeatureTableError<'_, '_, E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             FeatureTableError::Key(error) => write!(f, "{error}"),
+            FeatureTableError::Unread(error) => write!(f, "library features: {error}"),
             FeatureTableError::Scan(error) => write!(f, "{error}"),
             FeatureTableError::Store { key, why } => write!(f, "the library-features record {key:x}: the store: {why}"),
             FeatureTableError::Record(error) => write!(f, "{error}"),
@@ -163,6 +165,7 @@ pub(crate) fn feature_table_by<'w, 'a, S: FeatureRecords>(
     let listed = match scan(&phases, alloc) {
         Ok(listed) => listed,
         Err(FeatureTableError::Key(why)) => return Err(FeatureTableError::Key(why)),
+        Err(FeatureTableError::Unread(why)) => return Err(FeatureTableError::Unread(why)),
         Err(FeatureTableError::Scan(why)) => return Err(FeatureTableError::Scan(why)),
         Err(FeatureTableError::Record(why)) => return Err(FeatureTableError::Record(why)),
         Err(FeatureTableError::Store { why, .. }) => match why {},
@@ -194,7 +197,8 @@ pub(crate) fn scan_phases<'w, 'a>(
             // refuses one elsewhere, E0734): the registry crates beneath std (libc, cfg-if,
             // hashbrown, ...) declare no feature and are not read.
             // A missing root must reach scan, which returns ScanError::Missing.
-            if matches!(texts.read(at, krate.input.root), Some(text) if !text.contains("staged_api")) {
+            let root = texts.source(at, krate.input.root).known().map_err(FeatureTableError::Unread)?;
+            if matches!(root, Some(text) if !text.contains("staged_api")) {
                 continue;
             }
             atoms.clear();
@@ -203,7 +207,10 @@ pub(crate) fn scan_phases<'w, 'a>(
                 atoms.extend_from_iter(krate.input.features.iter().map(|feature| ("feature", Some(*feature))));
             }
             let cfg = blaze_scope::task::Cfg::from_atoms(&atoms, alloc);
-            if let Err(why) = features.scan(&texts, at, krate.input.root, &cfg) {
+            let scan = features.scan(&texts, at, krate.input.root, &cfg);
+            // An unreadable probe takes precedence over a derived Missing or even success.
+            texts.check_reads().map_err(FeatureTableError::Unread)?;
+            if let Err(why) = scan {
                 return Err(FeatureTableError::Scan(ProbeTableError { triple, krate: krate.input.name, why }));
             }
         }

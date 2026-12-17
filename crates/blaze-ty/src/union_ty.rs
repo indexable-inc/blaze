@@ -100,7 +100,7 @@ pub enum WidenMode {
 /// Errors produced by union construction, widening, narrowing, impl checks, or branch inference.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum UnionError {
-    /// Union construction or tag remapping could not allocate its storage.
+    /// Construction, retagging, narrowing or match checking could not allocate storage.
     AllocationRefused(blaze_own::AllocFailure),
     /// The overlap walk exhausted its budget before reaching a decision.
     StepLimitExceeded,
@@ -209,6 +209,23 @@ pub struct MemberLayout {
     pub size: u32,
     pub align: u32,
     pub niche: NicheKind,
+}
+
+/// Failures specific to physical layout, separate from type-checking errors.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum UnionLayoutError {
+    AllocationRefused(blaze_own::AllocFailure),
+    InvalidAlignment { key: Ty, align: u32 },
+    MissingMember { key: Ty },
+    ConflictingMember { key: Ty },
+    Overflow,
+}
+
+/// A residual requires exactly one decision per canonical member.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum UnionMaskError {
+    Length { expected: usize, actual: usize },
+    AllocationRefused(blaze_own::AllocFailure),
 }
 
 /// Computed local-tag physical layout of a canonical [`UnionTy`].
@@ -374,11 +391,8 @@ pub fn check_branch_against_expected(
 }
 
 #[inline]
-fn align_up(value: u32, align: u32) -> u32 {
-    match value.checked_next_multiple_of(align) {
-        Some(aligned) => aligned,
-        None => panic!("union alignment padding exceeds u32"),
-    }
+fn align_up(value: u32, align: u32) -> Result<u32, UnionLayoutError> {
+    value.checked_next_multiple_of(align).ok_or(UnionLayoutError::Overflow)
 }
 
 /// Hard step budget for [`may_overlap`] so pathological or cyclic type graphs terminate (Rule 18).
@@ -996,17 +1010,18 @@ impl<'a> UnionTy<'a> {
         alloc: Alloc<'a>,
     ) -> Result<NarrowResult<'a>, UnionError> {
         let mut keep = guard(cap::Vec::new(), alloc);
-        with alloc = alloc { keep.0.resize(self.members.len(), true); }
+        with alloc = alloc { keep.0.try_resize(self.members.len(), true) }?;
 
         for &ty in matched {
             let key = erase_regions(cx, ty, alloc);
             let pos = self.member_index(key)?;
-            if !keep.0[pos] {
+            let slot = keep.0.get_mut_at(pos).ok_or(UnionError::UnknownMember { key })?;
+            if !*slot {
                 return Err(UnionError::RedundantArm { key });
             }
-            keep.0[pos] = false;
+            *slot = false;
         }
-        Ok(self.narrow_keep_mask(&keep.0, alloc))
+        self.retain_members(&keep.0, alloc).map_err(UnionError::AllocationRefused)
     }
 
     /// Computes the optimal local-tag layout for this union given `(size, align, niche)` for each
@@ -1016,14 +1031,21 @@ impl<'a> UnionTy<'a> {
     /// `NonZero`, or `Range` niche with enough unused bit patterns to encode all remaining
     /// zero-sized members with `tag_bytes == 0`).
     ///
-    /// Panics if an alignment is not a power of two or the layout cannot fit in u32.
+    /// Rejects non-power-of-two alignments and layouts that cannot fit in u32.
     pub fn compute_layout_with(
         &self,
         mut layout_of: impl FnMut(Ty) -> (u32, u32, NicheKind),
-    ) -> UnionLayout {
+    ) -> Result<UnionLayout, UnionLayoutError> {
+        self.layout_from(|key| Ok(layout_of(key)))
+    }
+
+    fn layout_from(
+        &self,
+        mut layout_of: impl FnMut(Ty) -> Result<(u32, u32, NicheKind), UnionLayoutError>,
+    ) -> Result<UnionLayout, UnionLayoutError> {
         let count = self.members.len();
         if count == 0 {
-            return UnionLayout {
+            return Ok(UnionLayout {
                 tag_bytes: 0,
                 payload_offset: 0,
                 payload_size: 0,
@@ -1031,7 +1053,7 @@ impl<'a> UnionTy<'a> {
                 align: 1,
                 niche_reused: false,
                 niche_member: None,
-            };
+            });
         }
 
         let mut max_payload_size = 0u32;
@@ -1040,8 +1062,10 @@ impl<'a> UnionTy<'a> {
         let mut sole_non_zst = None;
 
         for (idx, m) in self.members.iter().enumerate() {
-            let (sz, al, niche) = layout_of(m.key);
-            assert!(al.is_power_of_two(), "invalid union member alignment");
+            let (sz, al, niche) = layout_of(m.key)?;
+            if !al.is_power_of_two() {
+                return Err(UnionLayoutError::InvalidAlignment { key: m.key, align: al });
+            }
             max_payload_size = max_payload_size.max(sz);
             max_payload_align = max_payload_align.max(al);
             if sz > 0 {
@@ -1051,8 +1075,8 @@ impl<'a> UnionTy<'a> {
         }
 
         if count == 1 {
-            let size = align_up(max_payload_size, max_payload_align);
-            return UnionLayout {
+            let size = align_up(max_payload_size, max_payload_align)?;
+            return Ok(UnionLayout {
                 tag_bytes: 0,
                 payload_offset: 0,
                 payload_size: max_payload_size,
@@ -1060,14 +1084,12 @@ impl<'a> UnionTy<'a> {
                 align: max_payload_align,
                 niche_reused: false,
                 niche_member: None,
-            };
+            });
         }
 
         // Niche reuse: if at most one member is non-ZST and it has enough niche states to encode
         // every other (zero-sized) member, the tag is absorbed into the niche with 0 tag bytes.
-        let Ok(other_variants) = u32::try_from(count - 1) else {
-            panic!("union constructor bounds every tag");
-        };
+        let other_variants = u32::try_from(count - 1).map_err(|_| UnionLayoutError::Overflow)?;
         if non_zst_count == 1 {
             if let Some((idx, niche)) = sole_non_zst {
                 // The niche and at least one valid encoding must fit after its offset.
@@ -1079,15 +1101,15 @@ impl<'a> UnionTy<'a> {
                     }
                 };
                 if fits && niche.capacity() >= other_variants {
-                    return UnionLayout {
+                    return Ok(UnionLayout {
                         tag_bytes: 0,
                         payload_offset: 0,
                         payload_size: max_payload_size,
-                        size: align_up(max_payload_size, max_payload_align),
+                        size: align_up(max_payload_size, max_payload_align)?,
                         align: max_payload_align,
                         niche_reused: true,
-                        niche_member: Some(blaze_int::Cast::<usize, u32>::truncate(idx)),
-                    };
+                        niche_member: Some(u32::try_from(idx).map_err(|_| UnionLayoutError::Overflow)?),
+                    });
                 }
             }
         }
@@ -1096,12 +1118,10 @@ impl<'a> UnionTy<'a> {
         let tag_align = tag_bytes.max(1);
         let align = tag_align.max(max_payload_align);
 
-        let payload_offset = align_up(tag_bytes, max_payload_align);
-        let Some(end) = payload_offset.checked_add(max_payload_size) else {
-            panic!("union payload end exceeds u32");
-        };
-        let size = align_up(end, align);
-        UnionLayout {
+        let payload_offset = align_up(tag_bytes, max_payload_align)?;
+        let end = payload_offset.checked_add(max_payload_size).ok_or(UnionLayoutError::Overflow)?;
+        let size = align_up(end, align)?;
+        Ok(UnionLayout {
             tag_bytes,
             payload_offset,
             payload_size: max_payload_size,
@@ -1109,23 +1129,25 @@ impl<'a> UnionTy<'a> {
             align,
             niche_reused: false,
             niche_member: None,
-        }
+        })
     }
 
     /// Computes the optimal local-tag layout from a slice of [`MemberLayout`] descriptors (order
-    /// independent). Panics on missing or conflicting descriptors or invalid layout arithmetic.
-    pub fn compute_layout(&self, layouts: &[MemberLayout]) -> UnionLayout {
-        let mut ordered = guard(with alloc = self.alloc { cap::Vec::from_slice(layouts) }, self.alloc);
+    /// independent). Rejects missing or conflicting descriptors and invalid layout arithmetic.
+    pub fn compute_layout(&self, layouts: &[MemberLayout]) -> Result<UnionLayout, UnionLayoutError> {
+        let copy = with alloc = self.alloc { cap::Vec::try_from_slice(layouts) }
+            .map_err(UnionLayoutError::AllocationRefused)?;
+        let mut ordered = guard(copy, self.alloc);
         ordered.0.sort_unstable_by_key(|l| l.key);
-        for pair in ordered.0.windows(2) {
-            assert!(pair[0].key != pair[1].key || pair[0] == pair[1], "conflicting union member layouts");
+        for (a, b) in ordered.0.iter().zip(ordered.0.iter().skip(1)) {
+            if a.key == b.key && a != b {
+                return Err(UnionLayoutError::ConflictingMember { key: a.key });
+            }
         }
         let mut descriptors = ordered.0.iter();
-        self.compute_layout_with(|key| {
-            let Some(l) = descriptors.find(|l| l.key == key) else {
-                panic!("missing union member layout");
-            };
-            (l.size, l.align, l.niche)
+        self.layout_from(|key| {
+            let l = descriptors.find(|l| l.key == key).ok_or(UnionLayoutError::MissingMember { key })?;
+            Ok((l.size, l.align, l.niche))
         })
     }
 
@@ -1171,29 +1193,47 @@ impl<'a> UnionTy<'a> {
 
     /// Narrows `self` by retaining only the members whose corresponding slot in `keep` is `true`,
     /// preserving canonical sorted order and disjointness bounds in O(N) without re-sorting.
-    pub fn narrow_keep_mask<'b>(&self, keep: &[bool], alloc: Alloc<'b>) -> NarrowResult<'b> {
-        assert_eq!(keep.len(), self.len(), "union narrowing requires a complete member mask");
-        let remaining = keep.iter().filter(|&&slot| slot).count();
-        match remaining {
-            0 => NarrowResult::Empty,
-            1 => {
-                let Some(idx) = keep.iter().position(|&slot| slot) else {
-                    panic!("one retained member");
-                };
-                NarrowResult::Single(self.members[idx].ty)
-            }
-            _ => {
-                let mut residual = UnionTy::empty(alloc);
-                with alloc = alloc { residual.members.reserve(remaining); }
-                for (idx, m) in self.members.iter().enumerate() {
-                    if keep[idx] {
-                        with alloc = alloc { residual.members.push(*m); }
-                    }
-                }
-                with alloc = alloc { residual.disjoint_bounds.extend_from_slice(&self.disjoint_bounds); }
-                NarrowResult::Union(residual)
-            }
+    pub fn try_narrow_keep_mask<'b>(
+        &self,
+        keep: &[bool],
+        alloc: Alloc<'b>,
+    ) -> Result<NarrowResult<'b>, UnionMaskError> {
+        if keep.len() != self.len() {
+            return Err(UnionMaskError::Length { expected: self.len(), actual: keep.len() });
         }
+        self.retain_members(keep, alloc).map_err(UnionMaskError::AllocationRefused)
+    }
+
+    /// The type checker's test snapshots require a complete mask and successful allocation.
+    /// Panics if either condition fails. Use [`Self::try_narrow_keep_mask`] for fallible narrowing.
+    pub fn narrow_keep_mask<'b>(&self, keep: &[bool], alloc: Alloc<'b>) -> NarrowResult<'b> {
+        match self.try_narrow_keep_mask(keep, alloc) {
+            Ok(result) => result,
+            Err(error) => panic!("union narrowing failed: {error:?}"),
+        }
+    }
+
+    // Called only with a checked mask or one constructed at exactly self.len().
+    fn retain_members<'b>(
+        &self,
+        keep: &[bool],
+        alloc: Alloc<'b>,
+    ) -> Result<NarrowResult<'b>, blaze_own::AllocFailure> {
+        let mut retained = self.members.iter().zip(keep).filter_map(|(member, &yes)| yes.then_some(*member));
+        let Some(first) = retained.next() else {
+            return Ok(NarrowResult::Empty);
+        };
+        let Some(second) = retained.next() else {
+            return Ok(NarrowResult::Single(first.ty));
+        };
+        let mut residual = UnionTy::empty(alloc);
+        with alloc = alloc {
+            residual.members.try_reserve(2 + retained.clone().count())?;
+            residual.members.try_extend_from_slice(&[first, second])?;
+            residual.members.try_extend_from_iter(retained)?;
+            residual.disjoint_bounds.try_extend_from_slice(&self.disjoint_bounds)?;
+        }
+        Ok(NarrowResult::Union(residual))
     }
 }
 
@@ -1454,7 +1494,7 @@ pub fn check_match_exhaustiveness<A: Allocator>(
     let member_count = union_ty.members.len();
     let mut coverage = guard(cap::Vec::new(), scratch);
     let covered = &mut coverage.0;
-    with alloc = scratch { covered.resize(member_count, false); }
+    with alloc = scratch { covered.try_resize(member_count, false) }?;
     let mut remaining = member_count;
     let mut dead_arms = guard(cap::Vec::new(), scratch);
     let dead_scratch = &mut dead_arms.0;
@@ -1464,16 +1504,17 @@ pub fn check_match_exhaustiveness<A: Allocator>(
             MatchArmKind::Member(ty) => {
                 let key = erase_regions(cx, ty, scratch);
                 let pos = union_ty.member_index(key)?;
-                if covered[pos] {
-                    with alloc = scratch { dead_scratch.push(arm_idx); }
+                let slot = covered.get_mut_at(pos).ok_or(UnionError::UnknownMember { key })?;
+                if *slot {
+                    with alloc = scratch { dead_scratch.try_push(arm_idx) }?;
                 } else if !arm.guarded {
-                    covered[pos] = true;
+                    *slot = true;
                     remaining -= 1;
                 }
             }
             MatchArmKind::CatchAll => {
                 if remaining == 0 {
-                    with alloc = scratch { dead_scratch.push(arm_idx); }
+                    with alloc = scratch { dead_scratch.try_push(arm_idx) }?;
                 } else if !arm.guarded {
                     for slot in covered.iter_mut() {
                         *slot = true;
@@ -1485,18 +1526,18 @@ pub fn check_match_exhaustiveness<A: Allocator>(
     }
 
     if remaining > 0 {
-        let mut missing = Vec::with_capacity_in(remaining, alloc);
+        let mut missing = Vec::try_with_capacity_in(remaining, alloc)?;
         for (m, &is_cov) in union_ty.members.iter().zip(covered.iter()) {
             if !is_cov {
-                missing.push(m.ty);
+                missing.try_push(m.ty)?;
             }
         }
         return Ok(MatchExhaustiveness::MissingMembers(missing));
     }
 
     if !dead_scratch.is_empty() {
-        let mut dead = Vec::with_capacity_in(dead_scratch.len(), alloc);
-        dead.extend_from_slice(dead_scratch);
+        let mut dead = Vec::try_with_capacity_in(dead_scratch.len(), alloc)?;
+        dead.try_extend_from_slice(dead_scratch)?;
         return Ok(MatchExhaustiveness::DeadArm(dead));
     }
 
@@ -1629,7 +1670,8 @@ mod tests {
     use super::{
         AUTO_TRAITS, AutoTrait, BranchCheck, DisjointBound, DuplicatePolicy, ErrorSetInfer, InstMember,
         MatchArm, MatchExhaustiveness, MemberLayout, NarrowResult, NicheKind,
-        ParametricUnionTy, TryWidenPlan, Ty, TyCx, UnionError, UnionTy, WidenMode, cap,
+        ParametricUnionTy, TryWidenPlan, Ty, TyCx, UnionError, UnionLayout, UnionLayoutError,
+        UnionMaskError, UnionTy, WidenMode, cap,
         check_branch_against_expected, check_impl_allowed, check_match_exhaustiveness, erase_regions,
         guard, infer_branch_union, may_overlap, niche_for_ty, plan_try_widen, plan_try_widen_union,
     };
@@ -1664,19 +1706,64 @@ mod tests {
     }
 
     #[test]
+    fn narrowing_and_match_storage_propagate_refusals() -> Result<(), UnionError> {
+        let fail = blaze_own::testing::FailAt::never(blaze_own::testing::heap().alloc());
+        let owner = blaze_own::Erased::new(&fail);
+        let alloc = owner.handle();
+        let mut cx = TyCx::new_in(alloc);
+        let u = UnionTy::from_members(&mut cx, &[Ty::BOOL, Ty::CHAR, Ty::UNIT], alloc)?;
+
+        // The keep mask, then the retained members.
+        for offset in 0..2 {
+            fail.fail_at(fail.seen() + offset);
+            assert!(matches!(
+                u.narrow_remove_many(&mut cx, &[Ty::UNIT], alloc),
+                Err(UnionError::AllocationRefused(blaze_own::AllocFailure::Refused { .. }))
+            ));
+        }
+        // Coverage, scratch dead arms, then the owned dead-arm list.
+        let arms = [MatchArm::catch_all(), MatchArm::catch_all()];
+        for offset in 0..3 {
+            fail.fail_at(fail.seen() + offset);
+            assert!(matches!(
+                check_match_exhaustiveness(&mut cx, &u, &arms, alloc),
+                Err(UnionError::AllocationRefused(blaze_own::AllocFailure::Refused { .. }))
+            ));
+        }
+        // Coverage succeeds, but allocation of missing-member witnesses fails.
+        fail.fail_at(fail.seen() + 1);
+        assert!(matches!(
+            check_match_exhaustiveness(&mut cx, &u, &[], alloc),
+            Err(UnionError::AllocationRefused(blaze_own::AllocFailure::Refused { .. }))
+        ));
+        fail.fail_at(fail.seen());
+        assert!(matches!(
+            u.try_narrow_keep_mask(&[true, true, true], alloc),
+            Err(UnionMaskError::AllocationRefused(blaze_own::AllocFailure::Refused { .. }))
+        ));
+        fail.fail_at(fail.seen());
+        let layout = MemberLayout { key: Ty::BOOL, size: 1, align: 1, niche: NicheKind::Bool };
+        assert!(matches!(
+            u.compute_layout(&[layout]),
+            Err(UnionLayoutError::AllocationRefused(blaze_own::AllocFailure::Refused { .. }))
+        ));
+        Ok(())
+    }
+
+    #[test]
     fn tags_use_every_u16_value_once_after_deduplication() -> Result<(), UnionError> {
         let alloc = blaze_own::testing::heap().alloc();
         let mut cx = TyCx::new_in(alloc);
-        let mut storage = guard(with alloc = alloc { cap::Vec::with_capacity(65_538) }, alloc);
+        let mut storage = guard(with alloc = alloc { cap::Vec::try_with_capacity(65_538) }?, alloc);
         let raw = &mut storage.0;
         for id in 0..65_536u32 {
-            with alloc = alloc { raw.push(cx.tys.adt(Def(id), List::EMPTY)); }
+            with alloc = alloc { raw.try_push(cx.tys.adt(Def(id), List::EMPTY)) }?;
         }
         let last = raw[65_535];
-        with alloc = alloc { raw.push(last); }
+        with alloc = alloc { raw.try_push(last) }?;
         let full = UnionTy::from_members(&mut cx, raw, alloc)?;
         assert_eq!(full.tag_of_key(last), Some(u16::MAX));
-        with alloc = alloc { raw.push(cx.tys.adt(Def(65_536), List::EMPTY)); }
+        with alloc = alloc { raw.try_push(cx.tys.adt(Def(65_536), List::EMPTY)) }?;
         assert_eq!(
             UnionTy::from_members(&mut cx, raw, alloc).unwrap_err(),
             UnionError::TooManyMembers { count: 65_537 }
@@ -1690,7 +1777,7 @@ mod tests {
         let mut cx = TyCx::new_in(alloc);
         let u = UnionTy::from_members(&mut cx, &[Ty::BOOL, Ty::UNIT], alloc)?;
         let zsts = u.compute_layout_with(|_| (0, 8, NicheKind::Bool));
-        assert_eq!((zsts.tag_bytes, zsts.payload_offset, zsts.size), (1, 8, 8));
+        assert_eq!(zsts.map(|l| (l.tag_bytes, l.payload_offset, l.size)), Ok((1, 8, 8)));
         for niche in [
             NicheKind::Range { offset: 1, invalid_values: 1 },
             NicheKind::Range { offset: 0, invalid_values: 256 },
@@ -1698,80 +1785,59 @@ mod tests {
             let layout = u.compute_layout_with(|key| {
                 if key == Ty::BOOL { (1, 1, niche) } else { (0, 1, NicheKind::None) }
             });
-            assert_eq!(layout.tag_bytes, 1);
+            assert_eq!(layout.map(|l| l.tag_bytes), Ok(1));
         }
         let layout = u.compute_layout_with(|key| {
             if key == Ty::BOOL { (1, 1, NicheKind::Bool) } else { (0, 8, NicheKind::None) }
         });
-        assert_eq!((layout.tag_bytes, layout.align, layout.size), (0, 8, 8));
+        assert_eq!(layout.map(|l| (l.tag_bytes, l.align, l.size)), Ok((0, 8, 8)));
         Ok(())
     }
 
     #[test]
-    #[should_panic(expected = "invalid union member alignment")]
-    fn invalid_alignment() {
+    fn invalid_union_layouts_preserve_the_cause() -> Result<(), UnionError> {
         let alloc = blaze_own::testing::heap().alloc();
         let mut cx = TyCx::new_in(alloc);
-        let Ok(u) = UnionTy::from_members(&mut cx, &[Ty::BOOL], alloc) else {
-            panic!("invalid union fixture");
-        };
-        u.compute_layout_with(|_| (1, 3, NicheKind::None));
-    }
-
-    #[test]
-    #[should_panic(expected = "union alignment padding exceeds u32")]
-    fn padding_overflow() {
-        let alloc = blaze_own::testing::heap().alloc();
-        let mut cx = TyCx::new_in(alloc);
-        let Ok(u) = UnionTy::from_members(&mut cx, &[Ty::BOOL], alloc) else {
-            panic!("invalid union fixture");
-        };
-        u.compute_layout_with(|_| (u32::MAX, 2, NicheKind::None));
-    }
-
-    #[test]
-    #[should_panic(expected = "union payload end exceeds u32")]
-    fn tagged_payload_overflow() {
-        let alloc = blaze_own::testing::heap().alloc();
-        let mut cx = TyCx::new_in(alloc);
-        let Ok(u) = UnionTy::from_members(&mut cx, &[Ty::BOOL, Ty::UNIT], alloc) else {
-            panic!("invalid union fixture");
-        };
-        u.compute_layout_with(|_| (u32::MAX, 1, NicheKind::None));
-    }
-
-    #[test]
-    #[should_panic(expected = "missing union member layout")]
-    fn absent_layout_cannot_be_assumed_zero_sized() {
-        let alloc = blaze_own::testing::heap().alloc();
-        let mut cx = TyCx::new_in(alloc);
-        let Ok(u) = UnionTy::from_members(&mut cx, &[Ty::BOOL], alloc) else {
-            panic!("invalid union fixture");
-        };
-        u.compute_layout(&[]);
-    }
-
-    #[test]
-    #[should_panic(expected = "conflicting union member layouts")]
-    fn conflicting_layouts() {
-        let alloc = blaze_own::testing::heap().alloc();
-        let mut cx = TyCx::new_in(alloc);
-        let Ok(u) = UnionTy::from_members(&mut cx, &[Ty::BOOL], alloc) else {
-            panic!("invalid union fixture");
-        };
+        let u = UnionTy::from_members(&mut cx, &[Ty::BOOL], alloc)?;
+        for align in [0, 3] {
+            assert_eq!(
+                u.compute_layout_with(|_| (1, align, NicheKind::None)),
+                Err(UnionLayoutError::InvalidAlignment { key: Ty::BOOL, align })
+            );
+        }
+        assert_eq!(
+            u.compute_layout_with(|_| (u32::MAX, 2, NicheKind::None)),
+            Err(UnionLayoutError::Overflow)
+        );
+        let tagged = UnionTy::from_members(&mut cx, &[Ty::BOOL, Ty::UNIT], alloc)?;
+        assert_eq!(
+            tagged.compute_layout_with(|_| (u32::MAX, 1, NicheKind::None)),
+            Err(UnionLayoutError::Overflow)
+        );
+        assert_eq!(u.compute_layout(&[]), Err(UnionLayoutError::MissingMember { key: Ty::BOOL }));
         let l = MemberLayout { key: Ty::BOOL, size: 1, align: 1, niche: NicheKind::Bool };
-        u.compute_layout(&[l, MemberLayout { size: 2, ..l }]);
+        assert_eq!(
+            u.compute_layout(&[l, MemberLayout { size: 2, ..l }]),
+            Err(UnionLayoutError::ConflictingMember { key: Ty::BOOL })
+        );
+        assert_eq!(u.compute_layout(&[l, l]), u.compute_layout_with(|_| (1, 1, NicheKind::Bool)));
+        Ok(())
     }
 
     #[test]
-    #[should_panic(expected = "complete member mask")]
-    fn short_mask_cannot_discard_unseen_members() {
+    fn mask_length_must_match_the_union() -> Result<(), UnionError> {
         let alloc = blaze_own::testing::heap().alloc();
         let mut cx = TyCx::new_in(alloc);
-        let Ok(u) = UnionTy::from_members(&mut cx, &[Ty::BOOL], alloc) else {
-            panic!("invalid union fixture");
-        };
-        u.narrow_keep_mask(&[], alloc);
+        let u = UnionTy::from_members(&mut cx, &[Ty::BOOL], alloc)?;
+        for mask in [&[][..], &[true, false][..]] {
+            assert_eq!(
+                u.try_narrow_keep_mask(mask, alloc).err(),
+                Some(UnionMaskError::Length { expected: 1, actual: mask.len() })
+            );
+        }
+        assert!(matches!(u.try_narrow_keep_mask(&[false], alloc), Ok(NarrowResult::Empty)));
+        assert!(matches!(u.try_narrow_keep_mask(&[true], alloc), Ok(NarrowResult::Single(ty)) if ty == Ty::BOOL));
+        Ok(())
     }
 
     #[test]
@@ -2009,13 +2075,15 @@ mod tests {
             MemberLayout { key: u32_ty, size: 4, align: 4, niche: NicheKind::None },
             MemberLayout { key: i64_ty, size: 8, align: 8, niche: NicheKind::None },
         ]);
-        assert_eq!(lay.tag_bytes, 1);
-        assert_eq!(lay.payload_offset, 8);
-        assert_eq!(lay.payload_size, 8);
-        assert_eq!(lay.align, 8);
-        assert_eq!(lay.size, 16);
-        assert!(!lay.niche_reused);
-        assert_eq!(lay.niche_member, None);
+        assert_eq!(lay, Ok(UnionLayout {
+            tag_bytes: 1,
+            payload_offset: 8,
+            payload_size: 8,
+            align: 8,
+            size: 16,
+            niche_reused: false,
+            niche_member: None,
+        }));
 
         // 2. Niche reuse with `bool | () | UnitB`: 254 niche values absorb 2 ZST variants -> 1 byte total!
         let unit_b = cx.tys.adt(Def(99), List::EMPTY);
@@ -2025,11 +2093,10 @@ mod tests {
             MemberLayout { key: Ty::UNIT, size: 0, align: 1, niche: NicheKind::None },
             MemberLayout { key: unit_b, size: 0, align: 1, niche: NicheKind::None },
         ]);
-        assert!(bool_lay.niche_reused);
-        assert_eq!(bool_lay.tag_bytes, 0);
-        assert_eq!(bool_lay.payload_offset, 0);
-        assert_eq!(bool_lay.size, 1);
-        assert_eq!(bool_lay.align, 1);
+        assert_eq!(
+            bool_lay.map(|l| (l.niche_reused, l.tag_bytes, l.payload_offset, l.size, l.align)),
+            Ok((true, 0, 0, 1, 1))
+        );
 
         // 3. Niche reuse with `&str | ()` (NonZero niche): 16 bytes instead of 24!
         let opt_str = UnionTy::from_members(&mut cx, &[ref_str, Ty::UNIT], alloc)?;
@@ -2037,10 +2104,10 @@ mod tests {
             MemberLayout { key: ref_erased, size: 16, align: 8, niche: niche_for_ty(&cx.tys, ref_erased) },
             MemberLayout { key: Ty::UNIT, size: 0, align: 1, niche: NicheKind::None },
         ]);
-        assert!(opt_lay.niche_reused);
-        assert_eq!(opt_lay.tag_bytes, 0);
-        assert_eq!(opt_lay.size, 16);
-        assert_eq!(opt_lay.align, 8);
+        assert_eq!(
+            opt_lay.map(|l| (l.niche_reused, l.tag_bytes, l.size, l.align)),
+            Ok((true, 0, 16, 8))
+        );
 
         // 4. Tag width threshold: <= 256 members => u8 (1 byte), 257 members => u16 (2 bytes).
         assert_eq!(UnionTy::local_tag_bytes_for_count(1), 0);
@@ -2056,9 +2123,7 @@ mod tests {
         assert_eq!(big.len(), 257);
         assert_eq!(big.local_tag_bytes(), 2);
         let big_lay = big.compute_layout_with(|_| (4, 4, NicheKind::None));
-        assert_eq!(big_lay.tag_bytes, 2);
-        assert_eq!(big_lay.payload_offset, 4);
-        assert_eq!(big_lay.size, 8);
+        assert_eq!(big_lay.map(|l| (l.tag_bytes, l.payload_offset, l.size)), Ok((2, 4, 8)));
         Ok(())
     }
 

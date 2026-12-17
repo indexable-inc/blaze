@@ -218,39 +218,17 @@ pub(super) fn local_const_in_scope<'n, H: Heads + ?Sized, S: NamesSource<'n>>(
     name: &str,
     range: Range,
     site: ArrayLenSite,
-) -> Result<Option<u128>, Why> {
+) -> Result<Option<(u128, Option<PNode>)>, Why> {
     let Some(row) = locals.find(owner, Some(scope), name, LocalNs::Value) else { return Ok(None) };
+    let value = |key| {
+        let bits = const_item_bits(heads, key, name, range)?;
+        Ok(Some((bits, heads.const_ty(key))))
+    };
     let repeat = site == ArrayLenSite::Repeat;
     match row.kind {
-        LocalKind::Const => {
-            let bits = const_item_bits(heads, row.key, name, range)?;
-            if bits > u128::from(u64::MAX) {
-                return Err(Why::Unsupported(
-                    if repeat {
-                        "an array repeat length past `usize` (a constant declared in the body)"
-                    } else {
-                        "an array length past `usize` (a constant declared in the body)"
-                    },
-                    range,
-                ));
-            }
-            Ok(Some(bits))
-        }
+        LocalKind::Const => value(row.key),
         LocalKind::Use => match resolve_use_target(resolver, marks, locals, owner, module, view, scope, path, name, &row, Ns::Value, range)? {
-            Some(target) if target.kind == Kind::Const => {
-                let bits = const_item_bits(heads, target.key, name, range)?;
-                if bits > u128::from(u64::MAX) {
-                    return Err(Why::Unsupported(
-                        if repeat {
-                            "an array repeat length past `usize` (a constant named through a `use` declared in the body)"
-                        } else {
-                            "an array length past `usize` (a constant named through a `use` declared in the body)"
-                        },
-                        range,
-                    ));
-                }
-                Ok(Some(bits))
-            }
+            Some(target) if target.kind == Kind::Const => value(target.key),
             Some(_) => Err(Why::Unsupported(
                 if repeat {
                     "an array repeat length named through a `use` declared in the body that is not a constant"
@@ -286,7 +264,7 @@ pub(super) fn local_const_in_scope<'n, H: Heads + ?Sized, S: NamesSource<'n>>(
 /// `range`) when it is ONE name that a `const` or `use` item declared in the body takes
 /// ([`Locals::find`], from the block the name is written in outwards: a block's item shadows
 /// the module's and the fn's generic parameters, the Reference, "Names", "Scopes"): the
-/// constant's bits once evaluated, [`Why::NeedConst`] naming its key until then (the driver
+/// constant's bits and type once evaluated, [`Why::NeedConst`] naming its key until then (the driver
 /// evaluates it and converts the body again, as for a module's constant). `Ok(None)`: no item
 /// of the body has the name, and the caller reads it as before (a const parameter, the
 /// module's names). A body's item (or imported value) of that name that is no constant is
@@ -303,7 +281,7 @@ pub(super) fn local_const<'n, H: Heads + ?Sized, S: NamesSource<'n>>(
     len: ExprId,
     text: &str,
     range: Range,
-) -> Result<Option<u128>, Why> {
+) -> Result<Option<(u128, Option<PNode>)>, Why> {
     let mut name = text.trim();
     if let Some(inner) = name.strip_prefix('{').and_then(|t| t.strip_suffix('}')) {
         name = inner.trim();

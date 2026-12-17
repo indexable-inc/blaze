@@ -2,7 +2,7 @@ use blaze_own::{Alloc, cap::Vec};
 
 use super::{Kind, Module, View};
 use crate::engine::{Cand, K, Plan};
-use crate::{Arg, Rule, Template, TestBits};
+use crate::{Arg, LintError, Rule, Template, TestBits};
 
 pub(crate) const RULE: Module = Module {
     rule: Rule::ReversedSyntaxSugar,
@@ -62,9 +62,9 @@ pub(super) fn check_at(
     view: &View<'_, '_>,
     cands: &mut Vec<Cand>,
     i: usize,
-) using alloc: Alloc<'_> {
+) -> Result<(), LintError> using alloc: Alloc<'_> {
     if !view.scope.blaze_edition || !view.touching(i) {
-        return;
+        return Ok(());
     }
     let kind = if view.punct(i, b'.') && view.ident(i + 1)
         .is_some_and(|name| name.as_bytes().first().is_some_and(u8::is_ascii_uppercase))
@@ -80,13 +80,14 @@ pub(super) fn check_at(
         // The lexer maps UnknownPrefix to Other. ZIR can supply an identifier.
         2
     } else {
-        return;
+        return Ok(());
     };
     if view.safety_allowed(i, RULE.rule) {
-        return;
+        return Ok(());
     }
     let range = view.span(i, i + 1);
-    cands.push(Cand { template: RULE.template, range, arg: Some(Arg::Int(kind)), plan: Plan::None });
+    cands.try_push(Cand { template: RULE.template, range, arg: Some(Arg::Int(kind)), plan: Plan::None })?;
+    Ok(())
 }
 
 #[cfg(test)]

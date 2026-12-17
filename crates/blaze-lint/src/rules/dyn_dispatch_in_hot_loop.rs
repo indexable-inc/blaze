@@ -46,34 +46,6 @@ const DYN_IN_LOOP: u8 = 0;
 const DYN_IN_GPU_SHADER: u8 = 1;
 
 const MAX_DYN_VARS: usize = 16;
-const MAX_REPORTED: usize = 64;
-
-struct Reported {
-    idxs: [usize; MAX_REPORTED],
-    len: usize,
-}
-
-impl Reported {
-    const fn new() -> Reported {
-        Reported { idxs: [0; MAX_REPORTED], len: 0 }
-    }
-
-    fn record(&mut self, idx: usize) -> bool {
-        let mut k = 0;
-        // Bounded: at most `MAX_REPORTED` entries.
-        while k < self.len {
-            if self.idxs[k] == idx {
-                return false;
-            }
-            k += 1;
-        }
-        if self.len < MAX_REPORTED {
-            self.idxs[self.len] = idx;
-            self.len += 1;
-        }
-        true
-    }
-}
 
 struct Frame<'u> {
     sig_from: usize,
@@ -90,12 +62,11 @@ pub(crate) struct Stream<'u> {
     // (function, binding) -> (open, close). No scan through every nested
     // loop for each identifier. A nested same-name interval is redundant.
     loops: Map<(usize, &'u str), (usize, usize)>,
-    reported: Reported,
 }
 
 impl<'u> Stream<'u> {
     pub(crate) fn new() -> Self {
-        Self { frames: Vec::new(), loops: Map::new(), reported: Reported::new() }
+        Self { frames: Vec::new(), loops: Map::new() }
     }
 
     pub(crate) fn finish(self, alloc: Alloc<'_>) {
@@ -145,7 +116,8 @@ impl<'u> Stream<'u> {
                                         .is_some_and(|vars| iter_uses_dyn_var(view, i + 3, open, vars))
                                 {
                                     with alloc = sink.alloc {
-                                        let _previous = self.loops.insert(key, (open, close.min(frame.close)));
+                                        let bounds = (open, close.min(frame.close));
+                                        let Some(_previous) = sink.record(self.loops.try_insert(key, bounds)) else { return };
                                     }
                                 }
                             }
@@ -176,7 +148,7 @@ impl<'u> Stream<'u> {
             }
         }
         if let Some((kind, end)) = kind {
-            if !is_locally_allowed(view, i, "dyn_dispatch_in_hot_loop") && self.reported.record(i) {
+            if !is_locally_allowed(view, i, "dyn_dispatch_in_hot_loop") {
                 sink.report(view.span(i, end), kind);
             }
         }
@@ -186,7 +158,8 @@ impl<'u> Stream<'u> {
             let mut vars = [""; MAX_DYN_VARS];
             let vars_len = if gpu { 0 } else { collect_dyn_params(view, params_open + 1, params_close, &mut vars) };
             with alloc = sink.alloc {
-                self.frames.push(Frame { sig_from: params_open + 1, open, close, skip_to: 0, gpu, vars, vars_len });
+                let frame = Frame { sig_from: params_open + 1, open, close, skip_to: 0, gpu, vars, vars_len };
+                let _recorded = sink.record(self.frames.try_push(frame));
             }
         }
     }

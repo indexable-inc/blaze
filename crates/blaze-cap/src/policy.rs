@@ -1037,8 +1037,9 @@ impl HostPattern {
             }
             (Self::SuffixDomain(s), Self::LoopbackOnly)
             | (Self::LoopbackOnly, Self::SuffixDomain(s)) => {
-                if host_matches_suffix("localhost", s.as_str()) {
-                    FixedHost::from_host("localhost").ok().map(Self::ExactHost)
+                // A single DNS label has no proper suffix on a dot boundary.
+                if s.as_str() == "localhost" {
+                    Some(Self::ExactHost(*s))
                 } else {
                     None
                 }

@@ -677,7 +677,7 @@ pub(super) const BLAZE: &[Lint] = &[
         .externally_loaded(),
     l("blaze::manual_map_filter_push", Warn, "detects loops that push mapped or filtered values into a fresh vector and could use an iterator pipeline")
         .externally_loaded(),
-    l("blaze::manual_fold_reduce", Warn, "detects imperative scalar/monoid accumulator loops (excluding floats handled by `blaze::sequential_float_accum`) where `.iter().fold(...)` / `.sum()` / associative `reduce` exposes reduction semantics for vectorization")
+    l("blaze::manual_fold_reduce", Warn, "detects scalar accumulator loops that can be written as an ordered `.iter().fold(...)`, excluding floats handled by `blaze::sequential_float_accum`")
         .externally_loaded(),
     l("blaze::temp_vec_between_loops", Warn, "detects a temporary vector populated in one `for` loop and consumed once in the next loop, where a lazy iterator pipeline avoids the allocation")
         .externally_loaded(),

@@ -36,12 +36,24 @@ const INLINE_CAP: usize = 24;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Unspelled(pub Name);
 
+pub(super) struct DefaultSite<'b> {
+    pub scope_owner: blaze_typeck::ItemKey,
+    pub blocks: super::block_traits::BlockTraits,
+    pub spell: Spelling<'b>,
+    pub marks: &'b [Option<blaze_zir::body::mark_site::TextMark>],
+    pub namespaces: &'b [blaze_typeck::zir::PathNs],
+}
+
 enum Entries<'b> {
     Inline {
         entries: [(Name, &'b str); INLINE_CAP],
         len: usize,
     },
     Map(Covariant<'static, Map<Name, &'b str>>),
+    Defaults {
+        active: &'b core::sync::atomic::AtomicUsize,
+        sites: &'b [DefaultSite<'b>],
+    },
 }
 
 /// Each name of one body by its hash.
@@ -50,6 +62,20 @@ pub struct Spelling<'b> {
 }
 
 impl<'b> Spelling<'b> {
+    pub(super) fn defaults(
+        active: &'b core::sync::atomic::AtomicUsize,
+        sites: &'b [DefaultSite<'b>],
+    ) -> Self {
+        Self { entries: Entries::Defaults { active, sites } }
+    }
+
+    pub(super) fn default_paths(&self) -> Option<&'b DefaultSite<'b>> {
+        match &self.entries {
+            Entries::Defaults { active, sites } => sites.get(active.load(core::sync::atomic::Ordering::Relaxed)),
+            Entries::Map(_) | Entries::Inline { .. } => None,
+        }
+    }
+
     /// The names `view`'s lowering interned with a range (a synthetic name has an empty one
     /// and is one of [`FIXED`] or no path segment).
     pub fn of(view: &ZirBodyView<'b>) -> Result<Spelling<'b>, Why> {
@@ -112,6 +138,10 @@ impl<'b> Spelling<'b> {
         let found = match &self.entries {
             Entries::Inline { entries, len } => entries.get(..*len).unwrap_or(&[]).iter().rev().find(|(k, _)| *k == n).map(|&(_, s)| s),
             Entries::Map(by_name) => by_name.get().0.get(&n).copied(),
+            Entries::Defaults { active, sites } => {
+                let at = active.load(core::sync::atomic::Ordering::Relaxed);
+                return sites.get(at).ok_or(Unspelled(n))?.spell.get(n);
+            }
         };
         if let Some(s) = found {
             return Ok(s);

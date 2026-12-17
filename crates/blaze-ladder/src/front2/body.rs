@@ -482,6 +482,267 @@ impl<'n, S: NamesSource<'n>> blaze_zir::body::ValueNames for ModuleValues<'n, '_
     }
 }
 
+/// Default expressions have independent path and scope numbering. Keep their
+/// lowering and the pattern-resolution answers needed by typeck's own lowering.
+struct DefaultExpr<'n> {
+    scope_owner: ItemKey,
+    slot: usize,
+    lowered: ZirBody<'static, 'n>,
+}
+
+struct PatternAnswers<'a> {
+    values: &'a mut dyn blaze_zir::body::ValueNames,
+    answers: &'a mut OwnedVec<'static, (Name, Option<blaze_zir::body::ValueName>)>,
+}
+
+impl blaze_zir::body::ValueNames for PatternAnswers<'_> {
+    fn value_name(&mut self, name: &str) -> blaze_zir::body::ValueName {
+        let answer = self.values.value_name(name);
+        self.answers.push_in((Name::of(name), Some(answer)));
+        answer
+    }
+
+    fn value_name_by_uses(
+        &mut self, view: &ZirBodyView<'_>, name: &str,
+        uses: &[blaze_zir::body::block_uses::BlockUse<'_>], locals: &[&str],
+    ) -> Option<blaze_zir::body::ValueName> {
+        let answer = self.values.value_name_by_uses(view, name, uses, locals);
+        self.answers.push_in((Name::of(name), answer));
+        answer
+    }
+}
+
+struct Defaults<'n> {
+    exprs: OwnedVec<'static, DefaultExpr<'n>>,
+    answers: OwnedVec<'static, (Name, Option<blaze_zir::body::ValueName>)>,
+}
+
+struct ReplayPatterns<'a>(&'a [(Name, Option<blaze_zir::body::ValueName>)]);
+
+impl blaze_zir::body::ValueNames for ReplayPatterns<'_> {
+    fn value_name(&mut self, name: &str) -> blaze_zir::body::ValueName {
+        let Some(((key, Some(answer)), rest)) = self.0.split_first() else { return blaze_zir::body::ValueName::Need };
+        if *key != Name::of(name) {
+            return blaze_zir::body::ValueName::Need;
+        }
+        self.0 = rest;
+        *answer
+    }
+
+    fn value_name_by_uses(
+        &mut self, _: &ZirBodyView<'_>, name: &str, _: &[blaze_zir::body::block_uses::BlockUse<'_>], _: &[&str],
+    ) -> Option<blaze_zir::body::ValueName> {
+        let Some(((key, answer), rest)) = self.0.split_first() else { return Some(blaze_zir::body::ValueName::Need) };
+        if *key != Name::of(name) {
+            return Some(blaze_zir::body::ValueName::Need);
+        }
+        self.0 = rest;
+        *answer
+    }
+}
+
+/// Typeck owns default checking and calls back once per checked slot. Its
+/// anonymous bodies have independent name, path and type tables. Prepare
+/// those sites with the same converter before entering the checker.
+pub(super) fn check_defaults<'n, S: NamesSource<'n>>(
+    r: &mut super::check::Records<'_, 'n, S>, owner: ItemKey, signature: &ZirBodyView<'_>, subst: Option<&[PTy]>,
+    read_sites: &mut OwnedVec<'static, super::reads::Read>, reads: &mut OwnedVec<'static, (blaze_typeck::Question, u64)>,
+) -> Result<Option<(blaze_typeck::Needs<'static>, Vec<super::world_items::Fill, Global>)>, super::check::CheckFail> {
+    use super::check::CheckFail;
+    use blaze_typeck::ParamDefaultError;
+    let alloc = r.store.work_alloc();
+    let names = r.names;
+    let Some(head) = r.store.fns.get(&owner) else {
+        return Err(CheckFail::Check { owner, error: blaze_typeck::CheckError::Unported("missing parameter default signature") });
+    };
+    let (item, module, text) = (head.lib, head.module, head.text);
+    let fail = |why| CheckFail::Head { owner, error: HeadError::item(item, why) };
+    let bad = |reason: &str| fail(Why::Program(reason.into(), Range::new(0, 0)));
+    let Some(krate) = names.crate_of(module) else { return Err(bad("missing parameter default crate")) };
+    let Some(atoms) = names.cfg_atoms(krate) else { return Err(bad("missing parameter default cfg")) };
+    let Some(edition) = names.edition_of(krate) else { return Err(bad("missing parameter default edition")) };
+    let package = edition::PackageEdition {
+        syntax: match edition {
+            blaze_surface::Edition::E2015 => edition::Edition::Edition2015,
+            blaze_surface::Edition::E2018 => edition::Edition::Edition2018,
+            blaze_surface::Edition::E2021 => edition::Edition::Edition2021,
+            blaze_surface::Edition::E2024 => edition::Edition::Edition2024,
+        },
+        blaze: names.blaze_edition(krate),
+    };
+    let mut cfg = CrateCfg::of(names, krate, atoms).for_parser();
+    let mut defaults = Defaults { exprs: OwnedVec::new_in(alloc), answers: OwnedVec::new_in(alloc) };
+    let params = signature.fn_param_rows().ok_or_else(|| bad("missing parameter default rows"))?;
+    let mut values = ModuleValues {
+        names, module, store: r.store, keys: r.keys, failed: None, krate, item, owner, text, blocks: None,
+    };
+    for slot in 0..params.len {
+        let index = params.start.checked_add(slot).ok_or_else(|| bad("parameter row overflow"))?;
+        let Some(at) = signature.param_default(blaze_zir::body::RowIdx(index)) else { continue };
+        let range = signature.item_relative(at).ok_or_else(|| bad("parameter default in an expansion"))?;
+        let scope_owner = values.keys.member(owner, MemberKind::Anon, &format!("parameter default {slot}"))
+            .map_err(|clash| CheckFail::Head { owner, error: HeadError::key(clash) })?;
+        let mut patterns = PatternAnswers { values: &mut values, answers: &mut defaults.answers };
+        let expr = blaze_zir::body::lower_anon_const_with_extensions(
+            signature.item(), range, edition, package.default_extensions(), &mut cfg, &mut patterns, alloc,
+        );
+        match values.failed.take() {
+            Some(ValuesFail::Resolve(error)) => return Err(fail(Why::Resolve(error, range))),
+            Some(ValuesFail::Head(error)) => return Err(CheckFail::Head { owner, error }),
+            None => {}
+        }
+        let lowered = expr.map_err(|need| CheckFail::Head { owner, error: HeadError::lowering(item, need.atoms.as_slice()) })?;
+        let enclosing = Enclosing { owner: scope_owner, item, krate, module, text, marks: None };
+        values.store.locals.keep(names, values.keys, enclosing, &lowered.view(), alloc)
+            .map_err(|error| CheckFail::Head { owner, error })?;
+        defaults.exprs.push_in(DefaultExpr { scope_owner, slot: blaze_own::blaze_int::idx(slot), lowered });
+    }
+    drop(values);
+    let Some(first) = defaults.exprs.first() else { return Err(bad("missing declared parameter defaults")) };
+    let default_scope = core::cell::Cell::new(first.scope_owner);
+    let Some(head) = r.store.fns.get(&owner) else { return Err(bad("missing parameter default signature")) };
+    let traits = names.traits_in_scope(module, alloc).map_err(|error| bad(&format!("parameter default traits: {error:?}")))?;
+    let mut trait_keys = OwnedVec::new_in(alloc);
+    for &key in traits.iter() {
+        trait_keys.push_in(r.keys.item(key).map_err(|clash| CheckFail::Head { owner, error: HeadError::key(clash) })?);
+    }
+    trait_keys.sort_unstable();
+    trait_keys.dedup();
+    let mut tys = PortableTys::over(&r.store.tys, alloc).map_err(|error| CheckFail::Check { owner, error })?;
+    let mut misses = OwnedVec::new_in(alloc);
+    let mut region_needs = BodyNeeds::new(alloc);
+    let mut head_needs = BodyNeeds::new(alloc);
+    let mut types = BodyTypes {
+        default_scope: Some(&default_scope),
+        param_subst: subst,
+        mark_alloc: alloc,
+        builder: Builder {
+            resolver: Paths { names: r.names }, heads: &r.store.maps, marks: None, owner: None,
+            owner_key: None, macro_owner: item, expanded: None, expanded_marks: None,
+        },
+        env: Env {
+            module, params: &head.params, bounds: Bounds::Done(&head.bounds), self_: head.self_,
+            self_assoc: &head.self_assoc, anon: &[], consts: &head.consts,
+            body: Some(super::block_type_uses::BodyScope { locals: &r.store.locals, owner: first.scope_owner, module, alloc }),
+        },
+        failed: None, expanded_type: None, text: signature.item(), misses: &mut misses,
+        locals: &r.store.locals, owner, async_ret: None, legacy: &r.store.fns, self_given: SelfGiven::NONE,
+        region_needs: &mut region_needs, region_need_const: None, head_needs: &mut head_needs, batch_needs: false,
+    };
+    let mut lowered = OwnedVec::new_in(alloc);
+    for expr in &defaults.exprs {
+        default_scope.set(expr.scope_owner);
+        let converted = with alloc = alloc { to_typeck(&expr.lowered.view(), owner, &mut tys, &mut types) };
+        let converted = converted.map_err(|error| match types.failed.take() {
+            Some(why) => fail(why),
+            None => bad(&format!("parameter default {}: {error:?}", expr.slot)),
+        })?;
+        if let Some(gap) = converted.const_gaps.first() {
+            return Err(bad(&format!("parameter default {}: {gap:?}", expr.slot)));
+        }
+        lowered.push_in(converted);
+    }
+    if let Some(why) = types.region_need_const.take() {
+        return Err(fail(why));
+    }
+    if let Some(&item) = types.region_needs.order.first() {
+        return Err(fail(Why::Need(item)));
+    }
+    if !types.misses.is_empty() {
+        return Err(bad("unresolved written type in parameter default"));
+    }
+    let mut sites = OwnedVec::new_in(alloc);
+    for (expr, converted) in defaults.exprs.iter().zip(lowered.iter()) {
+        let spell = Spelling::of_in_typed(&expr.lowered.view(), alloc, item).map_err(fail)?;
+        let blocks = super::block_traits::of(names, &r.store.locals, expr.scope_owner, module, krate, &trait_keys, alloc);
+        sites.push_in(super::spell::DefaultSite {
+            scope_owner: expr.scope_owner, blocks,
+            spell, marks: &converted.path_marks, namespaces: &converted.path_ns,
+        });
+    }
+    default_scope.set(first.scope_owner);
+    let active = core::sync::atomic::AtomicUsize::new(0);
+    let spell = Spelling::defaults(&active, &sites);
+    let blocks = super::block_traits::BlockTraits::module(alloc);
+    let scope = BodyScope {
+        owner, module, params: &head.params, self_: &head.self_, spell: &spell, traits: &trait_keys,
+        blocks: &blocks, path_marks: &[], path_ns: &[],
+    };
+    let world = super::check::world_at(r, &scope);
+    let mut values = ReplayPatterns(&defaults.answers);
+    let mut checked = OwnedVec::new_in(alloc);
+    let result = with alloc = alloc {
+        blaze_typeck::named_args::check_zir_param_defaults_with_reads(
+            signature, owner, package, &world, &mut cfg, &mut values, &mut tys, &mut types,
+            |slot, list| {
+                checked.push_in((slot, list));
+                if let Some(next) = sites.as_slice().get(checked.len()) {
+                    default_scope.set(next.scope_owner);
+                }
+                active.store(checked.len(), core::sync::atomic::Ordering::Relaxed);
+            },
+        )
+    };
+    let gaps = world.gaps.into_inner();
+    if !gaps.is_empty() {
+        return Err(CheckFail::Gap { owner, gaps });
+    }
+    let flags = match result {
+        Err(ParamDefaultError::Need(mut needs)) => {
+            // The executable check must not prefetch in the caller's scope.
+            let shared = |q: &blaze_typeck::Question| !super::reads::declaration_only(q);
+            needs.questions.retain(shared);
+            needs.missing.retain(shared);
+            needs.first = needs.first.filter(shared).or_else(|| needs.missing.first().copied());
+            return Ok(Some((needs, world.fills.into_inner())));
+        }
+        Err(ParamDefaultError::Lower(error)) => return Err(bad(&format!("lowering parameter default: {error:?}"))),
+        Err(ParamDefaultError::Invalid { slot, checked }) => {
+            let diags = checked.diags.iter().map(|d| {
+                (d.code, d.at, format!("parameter default {slot}: {:?}", d.code).into_boxed_str())
+            }).collect();
+            return Err(super::check::said(r, owner, diags, alloc));
+        }
+        Ok(flags) => Covariant::new(flags, alloc),
+    };
+    if !values.0.is_empty() || checked.len() != defaults.exprs.len()
+        || head.param_defaults.as_slice().get(..flags.len()) != Some(flags.as_slice())
+        || head.param_defaults.iter().skip(flags.len()).any(|flag| *flag)
+    {
+        return Err(bad("parameter default flags disagree with the declaration"));
+    }
+    for (((slot, list), expr), converted) in checked.iter().zip(defaults.exprs.iter()).zip(lowered.iter()) {
+        if *slot != expr.slot {
+            return Err(bad("parameter default slot disagrees with the declaration"));
+        }
+        let mut questions = OwnedVec::new_in(alloc);
+        let mut answers = OwnedVec::new_in(alloc);
+        for (&q, &hash) in list.questions().iter().zip(list.rows.column::<1>()) {
+            if super::reads::declaration_only(&q) {
+                questions.push_in(q);
+                answers.push_in(hash);
+            } else {
+                reads.push_in((q, hash));
+            }
+        }
+        if !questions.is_empty() {
+            let buckets = match r.buckets.as_ref() {
+                Some(b) => {
+                    let seen = super::buckets::Seen::of_checked_body(names, module)
+                        .map_err(|error| bad(&format!("parameter default {slot}: {error:?}")))?;
+                    Some((b, seen))
+                }
+                None => None,
+            };
+            let rows = super::reads::facts_with_buckets(
+                &questions, Some(&answers), checker_of(module), &converted.paths, &converted.segments, buckets, alloc,
+            ).map_err(|error| bad(&format!("parameter default {slot}: {error:?}")))?;
+            read_sites.extend_in(rows.iter().map(|&row| super::reads::at_default(owner, *slot, row)));
+        }
+    }
+    Ok(None)
+}
+
 /// A fn's body converted for the checker, its types in the store's table.
 pub struct Body<'n> {
     pub item: LibKey,
@@ -639,6 +900,7 @@ impl BodyNeeds {
 /// A body's written types: built by [`Builder`] where its fn's names hold; the builder's
 /// reason kept, since `to_typeck`'s refusal has no room for it.
 struct BodyTypes<'b, S> {
+    default_scope: Option<&'b core::cell::Cell<ItemKey>>,
     param_subst: Option<&'b [PTy]>,
     builder: Builder<'b, Maps, S>,
     /// The check's allocator. A constant request survives this lowering round.
@@ -702,6 +964,22 @@ impl LegacyPositions for super::rows::Rows<ItemKey, FnHead<'_>, Alloc<'static>> 
     }
 }
 
+impl<'b, S> BodyTypes<'b, S> {
+    // Default expressions have their own block numbering on both conversion passes.
+    // Keep the function as the owner of the signature and generic parameters.
+    fn scope_owner(&self) -> ItemKey {
+        self.default_scope.map_or(self.owner, core::cell::Cell::get)
+    }
+
+    fn scope_env(&self) -> Env<'b> {
+        let mut env = self.env;
+        if let Some(body) = &mut env.body {
+            body.owner = self.scope_owner();
+        }
+        env
+    }
+}
+
 impl<'n, S: NamesSource<'n>> Types for BodyTypes<'_, S> {
     fn ty(&mut self, view: &ZirBodyView<'_>, t: lf::TypeId, tys: &mut PortableTys<'_>) -> Result<PTy, Refused> {
         if let Some((at, out)) = self.async_ret {
@@ -713,12 +991,12 @@ impl<'n, S: NamesSource<'n>> Types for BodyTypes<'_, S> {
             }
         }
         let range = view.type_range(t)?;
-        let mut env = self.env;
+        let mut env = self.scope_env();
         // A const expression or type macro that the builder reads as text still needs
         // the block containing that text. Only the item's own bytes index this table.
         // Each written path, including every path inside an expansion, has its own scope.
         if let Some(r) = view.item_relative(range) {
-            if let Some(body) = self.locals.body(self.owner) {
+            if let Some(body) = self.locals.body(self.scope_owner()) {
                 if let Some(block) = body.blocks.iter().rev().find(|b| b.open <= r.start && r.start < b.close) {
                     env.module = block.module;
                 }
@@ -736,7 +1014,7 @@ impl<'n, S: NamesSource<'n>> Types for BodyTypes<'_, S> {
                 // reads at one module) does not ask. Refused by that name, never as a
                 // program that names nothing (super::glob_uses, "Owed").
                 let why = match why {
-                    Why::Resolve(_, r) if super::glob_uses::any_glob(self.locals, self.owner) => Why::Unsupported(super::glob_uses::TYPE_THROUGH_GLOB, r),
+                    Why::Resolve(_, r) if super::glob_uses::any_glob(self.locals, self.scope_owner()) => Why::Unsupported(super::glob_uses::TYPE_THROUGH_GLOB, r),
                     why => why,
                 };
                 // A path the names library decided names nothing: the program's E0412, the type
@@ -780,16 +1058,10 @@ impl<'n, S: NamesSource<'n>> Types for BodyTypes<'_, S> {
         let at = view.expr_range(len)?;
         let range = view.site(at)?;
         let text = view.text_at(at)?.trim();
-        match self.builder.array_len(&self.env, text, range) {
-            Ok(n) => blaze_own::blaze_int::Cast::<u128, u64>::narrow(n).map_err(|cause| {
-                self.failed = Some(Why::Program(format!("array repeat length: {cause}").into_boxed_str(), range));
-                Refused::Form { what: "an array repeat length past `usize`", range }
-            }),
-            Err(why) => {
-                self.failed = Some(why);
-                Err(Refused::Form { what: "an array repeat length", range })
-            }
-        }
+        self.builder.array_len(&self.scope_env(), text, range).map_err(|why| {
+            self.failed = Some(why);
+            Refused::Form { what: "an array repeat length", range }
+        })
     }
 
     /// A const argument that is no literal, read by the one home for written constants
@@ -912,9 +1184,9 @@ impl<'n, S: NamesSource<'n>> Types for BodyTypes<'_, S> {
         let usize_node = blaze_typeck::PNode::Uint(blaze_typeck::UintTy::Usize);
         // A `const` item declared in the body comes first (`const MOST: usize = ..; [x; MOST]`:
         // front2/const_open.rs `local_const`): a block's item shadows the module's name.
-        let made = match super::const_open::local_const(&self.builder.resolver, self.builder.marks, self.locals, self.owner, self.env.module, self.builder.heads, view, len, text, range) {
-            Ok(Some(bits)) => match super::types::intern(tys, usize_node) {
-                Ok(ty) => super::types::intern(tys, blaze_typeck::PNode::ConstValue { ty, bits }),
+        let made = match super::const_open::local_const(&self.builder.resolver, self.builder.marks, self.locals, self.scope_owner(), self.env.module, self.builder.heads, view, len, text, range) {
+            Ok(Some(value)) => match super::types::intern(tys, usize_node) {
+                Ok(ty) => self.builder.evaluated_term(tys, self.env.module, text, value, ty, range),
                 Err(why) => Err(why),
             },
             Ok(None) => {
@@ -941,7 +1213,7 @@ impl<'n, S: NamesSource<'n>> Types for BodyTypes<'_, S> {
                 };
                 match local {
                     Some(made) => made,
-                    None => self.builder.const_term(tys, &self.env, text, range, &|tys| super::types::intern(tys, usize_node)),
+                    None => self.builder.const_term(tys, &self.scope_env(), text, range, &|tys| super::types::intern(tys, usize_node)),
                 }
             }
             Err(why) => Err(why),
@@ -968,7 +1240,7 @@ impl<'n, S: NamesSource<'n>> Types for BodyTypes<'_, S> {
         let range = view.site(view.type_range(t)?)?;
         // Its refusal (a local constant not evaluated yet, a local value that is no constant)
         // stands only once the name is known to be no type.
-        let local = super::const_open::local_arg(&self.builder.resolver, self.builder.marks, self.locals, self.owner, self.env.module, self.builder.heads, view, t, name, range);
+        let local = super::const_open::local_arg(&self.builder.resolver, self.builder.marks, self.locals, self.scope_owner(), self.env.module, self.builder.heads, view, t, name, range);
         if matches!(local, Ok(Some(LocalArg::Type))) {
             return Types::ty(self, view, t, tys).map(ConstTerm::Is);
         }
@@ -994,7 +1266,7 @@ impl<'n, S: NamesSource<'n>> Types for BodyTypes<'_, S> {
             Ok(Some(LocalArg::Const(bits, eval_ty))) => {
                 let node = eval_ty.unwrap_or(blaze_typeck::PNode::Infer);
                 let made = match super::types::intern(tys, node) {
-                    Ok(ty) => super::types::intern(tys, blaze_typeck::PNode::ConstValue { ty, bits }),
+                    Ok(ty) => self.builder.intern_value(tys, self.env.module, name, ty, bits, range),
                     Err(why) => Err(why),
                 };
                 return self.term(tys, made, name, "a const argument", range);
@@ -1014,7 +1286,7 @@ impl<'n, S: NamesSource<'n>> Types for BodyTypes<'_, S> {
                 Err(error) => return self.term(tys, Err(Why::Resolve(error, range)), name, "a const argument", range),
             }
         }
-        let made = self.builder.const_term(tys, &self.env, name, range, &|tys| super::types::intern(tys, blaze_typeck::PNode::Infer));
+        let made = self.builder.const_term(tys, &self.scope_env(), name, range, &|tys| super::types::intern(tys, blaze_typeck::PNode::Infer));
         self.term(tys, made, name, "a const argument", range)
     }
 
@@ -1032,7 +1304,7 @@ impl<'n, S: NamesSource<'n>> Types for BodyTypes<'_, S> {
         tys: &mut PortableTys<'_>,
         out: &mut dyn FnMut(blaze_typeck::PTy),
     ) -> Result<Option<u32>, Refused> {
-        let paths = super::world_paths::AliasPaths { builder: &self.builder, env: &self.env, locals: self.locals, owner: self.owner };
+        let paths = super::world_paths::AliasPaths { builder: &self.builder, env: &self.scope_env(), locals: self.locals, owner: self.scope_owner() };
         match paths.expand(view, path, ns, written, tys, out) {
             Ok(at) => Ok(at),
             Err(why) => {
@@ -1172,9 +1444,9 @@ impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
         out: &mut dyn FnMut(blaze_typeck::ClosureParamRegion),
     ) -> bool {
         let Ok(range) = view.type_range(t) else { return false };
-        let mut env = self.env;
+        let mut env = self.scope_env();
         if let Some(r) = view.item_relative(range) {
-            if let Some(body) = self.locals.body(self.owner) {
+            if let Some(body) = self.locals.body(self.scope_owner()) {
                 if let Some(block) = body.blocks.iter().rev().find(|b| b.open <= r.start && r.start < b.close) {
                     env.module = block.module;
                 }
@@ -1702,7 +1974,7 @@ impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
                 let local = self.body_anon(source, &marks, scope, node.unwrap_or(blaze_typeck::PNode::Infer), range, tys);
                 match local {
                     Some(made) => made,
-                    None => self.builder.const_term(tys, &self.env, text, range, &eval_want_ty),
+                    None => self.builder.const_term(tys, &self.scope_env(), text, range, &eval_want_ty),
                 }
             }
         };
@@ -1749,7 +2021,7 @@ impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
         let mut through = None;
         if !abs {
             let (row, hit) = super::scope_table::value_prefix(
-                &self.builder.resolver, self.locals, self.owner, self.env.module, scope.map(|s| s.0), first, false, crate::resolve::Ns::Value, mark, self.mark_alloc,
+                &self.builder.resolver, self.locals, self.scope_owner(), self.env.module, scope.map(|s| s.0), first, false, crate::resolve::Ns::Value, mark, self.mark_alloc,
             ).map_err(|gap| Why::Unsupported(gap.form, range))?;
             if let Some(hit) = hit {
                 let mut path = hit.path;
@@ -1777,7 +2049,7 @@ impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
     /// token, never an identifier); one that only a block's glob `use` gives is not seen.
     fn names_body_item(&self, edition: parser::Edition, text: &str, scope: u32) -> bool {
         use super::locals::LocalNs;
-        identifiers(edition, text).any(|ident| self.locals.find(self.owner, Some(scope), ident, LocalNs::Value).is_some() || self.locals.find(self.owner, Some(scope), ident, LocalNs::Type).is_some())
+        identifiers(edition, text).any(|ident| self.locals.find(self.scope_owner(), Some(scope), ident, LocalNs::Value).is_some() || self.locals.find(self.scope_owner(), Some(scope), ident, LocalNs::Type).is_some())
     }
 
     /// File a constant with its enclosing scope for block items, macro calls and
@@ -1825,11 +2097,11 @@ impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
         // `Self` where it is a ground type (`Self::BITS` in `impl DecodeValue for u128`) is no
         // parameter: the constant is filed with it in scope. A generic parameter, or a `Self`
         // that is not ground, leaves the expression with no value here.
-        let self_ = super::const_open::ground_self(tys.view(), &self.env, edition, text);
+        let self_ = super::const_open::ground_self(tys.view(), &self.scope_env(), edition, text);
         if self_.is_none() && super::anon::named(edition, text, self.env.params).any() {
             return Some(Err(Why::Unsupported("a constant expression over a generic parameter", range)));
         }
-        let Some(ask) = super::anon::Ask::in_body(self.env.module, ty, edition, text, self.owner, scope.0, self_) else {
+        let Some(ask) = super::anon::Ask::in_body(self.env.module, ty, edition, text, self.scope_owner(), scope.0, self_) else {
             // A type with no written name (not `bool`, `char` or an integer): no item text
             // can be made of it, refused by the expression's name.
             return Some(Err(Why::ConstPath(Box::from(text), range)));
@@ -1845,7 +2117,7 @@ impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
         } else {
             ty
         };
-        Some(super::types::intern(tys, val_ty).and_then(|t| super::types::intern(tys, blaze_typeck::PNode::ConstValue { ty: t, bits })))
+        Some(super::types::intern(tys, val_ty).and_then(|t| self.builder.intern_value(tys, self.env.module, text, t, bits, range)))
     }
 
     /// The free fn a call's plain-path callee `path` names, resolved as [`BodyTypes::arg_param`]
@@ -1863,10 +2135,10 @@ impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
         if self.env.params.iter().any(|(n, _)| *n == Name::of(first)) {
             return Ok(None);
         }
-        if self.locals.head(self.owner).is_some() {
+        if self.locals.head(self.scope_owner()).is_some() {
             return Ok(None);
         }
-        if let Some(b) = self.locals.body(self.owner) {
+        if let Some(b) = self.locals.body(self.scope_owner()) {
             if b.rows.iter().any(|r| r.name == first || r.name == super::glob_uses::GLOB) {
                 return Ok(None);
             }
@@ -1895,7 +2167,7 @@ impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
         // Both ArgAt and the GAT head number own parameters from zero and erase lifetimes.
         if let Some((path, name)) = gat_segment(view, at)? {
             let (abs, names, _, r) = super::types::path_texts(view, path)?;
-            let Bounded::Trait(owner) = self.builder.bound_target(&self.env, view, path, abs, &names, r)? else { return Ok(None) };
+            let Bounded::Trait(owner) = self.builder.bound_target(&self.scope_env(), view, path, abs, &names, r)? else { return Ok(None) };
             let heads = self.builder.heads;
             if !heads.trait_has_assoc(owner, name).ok_or(Why::Need(owner))? {
                 return Ok(None);
@@ -1917,9 +2189,9 @@ impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
         let Some(upto) = texts.get(..=seg) else { return Ok(None) };
         let ns = if seg + 1 == texts.len() { Ns::Value } else { Ns::Type };
         let mark = super::item_site::path_mark(self.builder.marks, view, at.path, range)?;
-        let (owner, scope) = match self.locals.scope_or_declared(self.owner, view.path(at.path)?.scope.map(|s| s.0)) {
+        let (owner, scope) = match self.locals.scope_or_declared(self.scope_owner(), view.path(at.path)?.scope.map(|s| s.0)) {
             Some((o, s)) => (o, Some(s)),
-            None => (self.owner, None),
+            None => (self.scope_owner(), None),
         };
         let Some(resolved) = super::world_paths::resolve_body_path(
             &self.builder.resolver,
@@ -2665,6 +2937,7 @@ fn lower_at<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys: &mu
             param_bounds: &given_param_bounds,
         };
         let mut types = BodyTypes {
+            default_scope: None,
             param_subst,
             mark_alloc: alloc,
             // Every word's mark is in the lowered record (`ZirBodyView::mark_of_path`): an expansion's

@@ -59,6 +59,10 @@ pub trait BodySources {
     fn read(&self, krate: usize, path: &str) -> Option<&str>;
     /// Bytes of a data include at `path`, with the calling file for the job's read list.
     fn read_data(&self, krate: usize, from: &str, path: &str) -> Option<&[u8]>;
+    /// Fallible sources keep an unread include distinct from an absent file.
+    fn source_data(&self, krate: usize, from: &str, path: &str) -> blaze_own::found::Found<&[u8], blaze_own::found::Unread<'_>> {
+        blaze_own::found::Found::of_table(self.read_data(krate, from, path))
+    }
     /// The variable `name` of the crate's environment: `Ok(None)` when it is unset; refused
     /// when the source has no environment for the crate or cargo sets it to a value not known.
     fn env(&self, krate: usize, name: &str) -> Result<Option<&str>, HostError>;
@@ -110,6 +114,10 @@ impl<'s, 'a: 's, S: SourceTexts<'a>> BodySources for Sourced<'s, S> {
 
     fn read_data(&self, krate: usize, from: &str, path: &str) -> Option<&[u8]> {
         self.0.read_data(krate, from, path)
+    }
+
+    fn source_data(&self, krate: usize, from: &str, path: &str) -> blaze_own::found::Found<&[u8], blaze_own::found::Unread<'_>> {
+        self.0.source_data(krate, from, path)
     }
 
     fn env(&self, krate: usize, name: &str) -> Result<Option<&str>, HostError> {
@@ -585,7 +593,8 @@ impl<'h, F: FnOnce() -> Option<FilePaths<'h>>, G: FnOnce() -> Option<Placed<'h>>
         // text, as blaze-scope's item host reads a body's `include!` (resolve.rs
         // `Host::include`). Read as a module text it was in no read list, and an edit of the
         // file left the body's check standing.
-        let bytes = sources.read_data(self.krate, from, &path);
+        let bytes = sources.source_data(self.krate, from, &path).known()
+            .map_err(|_| HostError { ask: HostAsk::Include, why: HostWhy::Unreadable })?;
         Ok(supply(&path, Some(package), bytes))
     }
 
@@ -665,6 +674,13 @@ mod tests {
         }
         fn read_data(&self, krate: usize, from: &str, path: &str) -> Option<&[u8]> {
             (krate == 0 && from == "/package/3/src/lib.rs" && path == "/package/3/src/abi.json").then_some(b"[]")
+        }
+        fn source_data(&self, krate: usize, from: &str, path: &str) -> blaze_own::found::Found<&[u8], blaze_own::found::Unread<'_>> {
+            const UNREAD: &str = "/package/3/src/unread";
+            if path == UNREAD {
+                return blaze_own::found::Found::Unknown(blaze_own::found::Unread { path: UNREAD, why: &"denied" });
+            }
+            blaze_own::found::Found::of_table(self.read_data(krate, from, path))
         }
         fn env(&self, krate: usize, name: &str) -> Result<Option<&str>, HostError> {
             match (krate, name) {
@@ -809,6 +825,8 @@ mod tests {
         assert_eq!(h.place(PlaceOf::File), Ok(Place::Text("tempo-node-1.0.0/src/lib.rs")));
         assert_eq!(h.place(PlaceOf::ModulePath), Ok(Place::Text("tempo_node::rpc")));
         assert_eq!(h.include("abi.json", IncludeAs::Str), Ok(Included::Bytes(&b"[]"[..])));
+        assert_eq!(h.include("unread", IncludeAs::Bytes), Err(HostError { ask: HostAsk::Include, why: HostWhy::Unreadable }));
+        assert_eq!(h.include("missing", IncludeAs::Bytes), Ok(Included::Missing));
         assert_eq!(h.include("../../outside.rs", IncludeAs::Str), Ok(Included::Outside));
         // D96 (4): `include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/abi.json"))` reads the
         // package's file; any other absolute path names the machine and stays outside.

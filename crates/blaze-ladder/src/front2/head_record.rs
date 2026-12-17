@@ -52,7 +52,9 @@ use blaze_zir::body::form as lf;
 use crate::guarded::OwnedVec;
 use blaze_own::{Alloc, cap::{Box as CapBox, Vec as CapVec}};
 use blaze_surface::RecordBytes;
+use blaze_ty::effect_ty::{CallableCapture, EffectRowSet, EffectVar, MAX_ROW_VARS};
 use blaze_typeck as tc;
+use blaze_zir::{UnsafeHazardSet, UnsafeHazards};
 use blaze_typeck::dyn_compat::{FnFacts, MemberFacts, MemberShape, Receiver, Unread};
 use blaze_typeck::region_facts::{
     ClauseRegions, ClauseView, ColView, HeadRegions, Outlives as ROutlives, ParamsView, RegionFacts, RegionsUnread, SigRegions, UnreadWhy,
@@ -258,7 +260,8 @@ const MAGIC: [u8; 4] = *b"BZHD";
 /// 71: the function prefix also carries the declared effect row, so BZHV can
 /// verify legacy packed capabilities alongside explicit using parameters.
 /// 72: preserve positional opt-outs alongside input names for named argument checks.
-pub const VERSION: u32 = 72;
+/// 73: preserve unsafe hazards, parameter defaults and callable capture/effect contracts.
+pub const VERSION: u32 = 73;
 /// The digest domains: the record's out digest, a fn text's check, the regions digest.
 const DIGEST_DOMAIN: &str = "blaze.head-record.v1";
 const TEXT_DOMAIN: &str = "blaze.head-record.text.v1";
@@ -355,7 +358,7 @@ pub enum HeadRecordError {
     /// Not `BZHD`.
     NotThisRecord,
     /// A head record of another version: rebuilt, never migrated.
-    Version { found: u32 },
+    Version { format: &'static str, expected: u32, found: u32 },
     /// The bytes end inside `what`, which starts at `at`.
     Short { what: &'static str, at: usize },
     /// A byte that is no value of its kind (`what`: a term's tag, a region's, a flag).
@@ -403,7 +406,7 @@ impl core::fmt::Display for HeadRecordError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             HeadRecordError::NotThisRecord => write!(f, "head record: not a head record (no `BZHD`)"),
-            HeadRecordError::Version { found } => write!(f, "head record: version {found}, this reader is {VERSION}: rebuild it"),
+            HeadRecordError::Version { format, expected, found } => write!(f, "{format} head record: version {found}, this reader is {expected}: rebuild it"),
             HeadRecordError::Short { what, at } => write!(f, "head record: the bytes end inside {what} (at byte {at})"),
             HeadRecordError::Byte { what, byte } => write!(f, "head record: {byte:#04x} is no value of {what}"),
             HeadRecordError::Order { what, node, child } => write!(f, "head record: {what}: term {node} names term {child}, not before it"),
@@ -697,18 +700,16 @@ impl<'h> HeadRef<'h, '_> {
 /// file heads, as [`FiledRegions`] is (a `Preds` is ~250 bytes, in five variants).
 pub type HeadPreds = blaze_own::Box<Preds, Mem>;
 
-/// The most bytes a [`Head`] takes inline (its largest variant's own rows; its clauses and
-/// regions are boxed). Every frame from `decode_retaining` up to `file_frozen` holds a few
-/// heads by value, so this bounds the stack a head costs there. By count (aarch64, 32-byte
-/// `LibKey`, 16-byte-aligned `u128`): the ADT and impl variants are ~520 bytes, the fn ~470,
-/// the trait ~460; with the clauses and regions inline the ADT was ~1.4 KB.
+/// Maximum stack footprint of a [`Head`] between `decode_retaining` and `file_frozen`.
+/// Function metadata, clauses and regions grow independently behind allocator-owned boxes.
 pub const HEAD_MOST: usize = 768;
 const _: () = assert!(size_of::<Head<'static>>() <= HEAD_MOST);
+const _: () = assert!(size_of::<blaze_own::Box<FnHead<'static>, Mem>>() <= 16);
 const _: () = assert!(size_of::<Option<HeadPreds>>() <= 16);
 
 /// One head, decoded: the store's own head types, so it is usable where a lowered one is.
 pub enum Head<'n> {
-    Fn { key: ItemKey, head: FnHead<'n>, preds: Option<HeadPreds>, static_: Option<tc::Mutbl>, regions: Option<FiledRegions>, misses: OwnedVec<'static, HeadMiss> },
+    Fn { key: ItemKey, head: blaze_own::Box<FnHead<'n>, Mem>, preds: Option<HeadPreds>, static_: Option<tc::Mutbl>, regions: Option<FiledRegions>, misses: OwnedVec<'static, HeadMiss> },
     Adt {
         key: LibKey,
         row: AdtRow,
@@ -1447,6 +1448,46 @@ fn encode_into_scratch<'b>(
             }
             for &flag in &head.positional_opt_out {
                 o.flag(flag);
+            }
+            o.opt(head.unsafe_hazards, |o, hazards| {
+                if head.header.safety != tc::Safety::Unsafe {
+                    return Err(E::Shape { what: "unsafe hazards on a safe fn" });
+                }
+                match hazards {
+                    UnsafeHazards::Unscoped => o.byte(0),
+                    UnsafeHazards::Invalid => o.byte(1),
+                    UnsafeHazards::Scoped(set) => {
+                        if set.is_empty() {
+                            return Err(E::Shape { what: "empty scoped unsafe hazards" });
+                        }
+                        o.byte(2);
+                        o.byte(set.bits());
+                    }
+                }
+                Ok(())
+            })?;
+            if head.param_defaults.len() != head.inputs.len() || head.param_callables.len() != head.inputs.len() {
+                return Err(E::Shape { what: "a fn's input contract count" });
+            }
+            for (&default, &callable) in head.param_defaults.iter().zip(&head.param_callables) {
+                o.flag(default);
+                o.opt(callable, |o, (capture, row)| {
+                    if row.base() != row.base().intrinsic_only() || !row.base().device_violations().is_pure() {
+                        return Err(E::Shape { what: "a callable's effect base" });
+                    }
+                    o.byte(match capture {
+                        CallableCapture::None => 0,
+                        CallableCapture::Ref => 1,
+                        CallableCapture::RefMut => 2,
+                        CallableCapture::Move => 3,
+                    });
+                    o.body.extend_from_slice(&row.base().bits().to_le_bytes());
+                    o.count(row.var_count(), "a callable's effect variables")?;
+                    for var in row.vars() {
+                        o.u32(var.0);
+                    }
+                    Ok(())
+                })?;
             }
             o.ty(head.output)?;
             o.flag(head.has_body);
@@ -2829,7 +2870,7 @@ pub fn decode_with_origins_boxed_inline<'n>(
     keep_text: &mut dyn FnMut(&str) -> &'n str,
     register: &mut dyn FnMut(ItemKey, OpaqueOrigin) -> Result<(), HeadRecordError>,
 ) -> Result<blaze_own::Box<Head<'n>, Mem>, HeadRecordError> {
-    let record = decode_retaining_with(bytes, text, tys, alloc, Some(keep_text), None)?;
+    let record = decode_retaining_with(bytes, ReadText::Source(text), tys, alloc, Some(keep_text), None)?;
     for &(key, origin) in record.origins.0.iter() {
         register(key, origin)?;
     }
@@ -2847,7 +2888,7 @@ pub fn decode_with_origins_boxed_inline_verified<'n>(
     verify_text: &mut dyn FnMut(ItemKey, u32, Option<u32>, [u8; 32], &'n str) -> bool,
     register: &mut dyn FnMut(ItemKey, OpaqueOrigin) -> Result<(), HeadRecordError>,
 ) -> Result<blaze_own::Box<Head<'n>, Mem>, HeadRecordError> {
-    let record = decode_retaining_with(bytes, text, tys, alloc, Some(keep_text), Some(verify_text))?;
+    let record = decode_retaining_with(bytes, ReadText::Source(text), tys, alloc, Some(keep_text), Some(verify_text))?;
     for &(key, origin) in record.origins.0.iter() {
         register(key, origin)?;
     }
@@ -2877,7 +2918,7 @@ impl<'n> DecodedHead<'n> {
 /// Open a head for standalone inspection or byte-exact rewriting. A store imports with
 /// [`decode_with_origins`] so it also has the routes when another type exposes an opaque.
 pub fn decode_retaining<'n>(bytes: &[u8], text: Option<&'n str>, tys: &PortableTys<'_>, alloc: Mem) -> Result<DecodedHead<'n>, HeadRecordError> {
-    decode_retaining_with(bytes, text, tys, alloc, None, None)
+    decode_retaining_with(bytes, ReadText::Source(text), tys, alloc, None, None)
 }
 
 /// Stack-inline `PTy` buffer used by [`In`] so decoding typical head records (<= 64 terms,
@@ -2962,9 +3003,16 @@ impl<'s, const N: usize> SmallPTys<'s, N> {
 const INLINE_DECODE_TERMS: usize = 64;
 const INLINE_DECODE_SCRATCH: usize = 16;
 
+enum ReadText<'n> {
+    Source(Option<&'n str>),
+    /// A view validates wire structure only. Its temporary head never escapes,
+    /// so it records the text extent for range checks without retaining text.
+    Embedded,
+}
+
 fn decode_retaining_body<'n, 's>(
     bytes: &[u8],
-    text: Option<&'n str>,
+    text: ReadText<'n>,
     tys: &PortableTys<'_>,
     alloc: Mem,
     scratch_alloc: Alloc<'s>,
@@ -2990,7 +3038,7 @@ fn decode_retaining_body<'n, 's>(
 
 fn decode_retaining_with<'n>(
     bytes: &[u8],
-    text: Option<&'n str>,
+    text: ReadText<'n>,
     tys: &PortableTys<'_>,
     alloc: Mem,
     keep_text: Option<&mut dyn FnMut(&str) -> &'n str>,
@@ -3021,8 +3069,7 @@ struct HeadPrefix {
     nodes_at: usize,
 }
 
-/// Both readers consume the same prefix. The extended view folds the
-/// parameters in place, without a type interner or the function's source text.
+/// Read the header and any function authority before the local term table.
 fn read_prefix(bytes: &[u8], mut visit: impl FnMut(tc::UsingParam)) -> Result<HeadPrefix, E> {
     let (magic, rest) = split_array::<4>(bytes).ok_or(E::Short { what: "the magic", at: 0 })?;
     if magic != MAGIC {
@@ -3031,7 +3078,7 @@ fn read_prefix(bytes: &[u8], mut visit: impl FnMut(tc::UsingParam)) -> Result<He
     let (version, rest) = split_array(rest).ok_or(E::Short { what: "the version", at: 4 })?;
     let found = u32::from_le_bytes(version);
     if found != VERSION {
-        return Err(E::Version { found });
+        return Err(E::Version { format: "BZHD", expected: VERSION, found });
     }
     let ([kind], rest) = split_array::<1>(rest).ok_or(E::Short { what: "the head's kind", at: 8 })?;
     let short_terms = || E::Short { what: "the term table", at: 9 };
@@ -3041,7 +3088,8 @@ fn read_prefix(bytes: &[u8], mut visit: impl FnMut(tc::UsingParam)) -> Result<He
         return Err(E::TooBig { what: "a head's terms" });
     }
     let terms = usize::try_from(terms).map_err(|_| E::TooBig { what: "a head's terms" })?;
-    if terms > rest.len() {
+    // Even a zero-term head needs a payload after its table.
+    if terms >= rest.len() {
         return Err(short_terms());
     }
     if kind != K_FN {
@@ -3132,7 +3180,7 @@ impl<'r> In<'r, '_, '_, '_> {
 
     fn read_head<'n>(
         &mut self,
-        text: Option<&'n str>,
+        text: ReadText<'n>,
         keep_text: Option<&mut dyn FnMut(&str) -> &'n str>,
         verify_text: Option<&mut dyn FnMut(ItemKey, u32, Option<u32>, [u8; 32], &'n str) -> bool>,
     ) -> Option<blaze_own::Box<Head<'n>, Mem>> {
@@ -3901,32 +3949,73 @@ impl<'r> In<'r, '_, '_, '_> {
         })
     }
 
+    fn callable(&mut self) -> Option<tc::effect_row::Callable> {
+        let capture = match self.u8("a callable's capture")? {
+            0 => CallableCapture::None,
+            1 => CallableCapture::Ref,
+            2 => CallableCapture::RefMut,
+            3 => CallableCapture::Move,
+            byte => return self.fail_byte("a callable's capture", byte),
+        };
+        let base = self.effect_bound("a callable's effect base")?;
+        if base != base.intrinsic_only() {
+            return self.fail(E::Shape { what: "a callable's effect base" });
+        }
+        let mut row = EffectRowSet::concrete(base);
+        let what = "a callable's effect variables";
+        let count = self.count(what)?;
+        if count > MAX_ROW_VARS {
+            return self.fail(E::TooBig { what });
+        }
+        for _ in 0..count {
+            let var = EffectVar(self.u32(what)?);
+            if row.vars().last().is_some_and(|&last| last >= var) {
+                return self.fail(E::Shape { what });
+            }
+            let Ok(next) = row.union(EffectRowSet::poly(blaze_effects::EffectSet::PURE, var)) else {
+                return self.fail(E::TooBig { what });
+            };
+            row = next;
+        }
+        Some((capture, row))
+    }
+
     #[inline(never)]
     fn fn_head<'n>(
         &mut self,
         key: ItemKey,
         effects: blaze_effects::ItemRow,
         using_params: UsingParams<'static>,
-        text: Option<&'n str>,
+        text: ReadText<'n>,
         keep_text: Option<&mut dyn FnMut(&str) -> &'n str>,
         verify_text: Option<&mut dyn FnMut(ItemKey, u32, Option<u32>, [u8; 32], &'n str) -> bool>,
     ) -> Option<blaze_own::Box<Head<'n>, Mem>> {
         let mode = self.u8("a fn text's mode")?;
-        let (text, text_prefix, text_inline) = match mode {
+        let (text, text_prefix, text_inline, text_len) = match mode {
             0 | 1 => {
                 let prefix = mode == 1;
                 let want_len = self.u32("a fn text's length")?;
                 let want: [u8; 32] = self.array("a fn text's digest")?;
-                let text = text.or_else(|| self.fail(E::NoText))?;
                 let text_prefix = prefix.then_some(want_len);
-                let ok = match verify_text {
-                    Some(check) => check(key, want_len, text_prefix, want, text),
-                    None => verify_fn_text(text, want_len, text_prefix, want),
-                };
-                if !ok {
-                    return self.fail(E::Text { key, want_len, got_len: text.len() });
+                match text {
+                    ReadText::Source(None) => return self.fail(E::NoText),
+                    ReadText::Source(Some(text)) => {
+                        let ok = match verify_text {
+                            Some(check) => check(key, want_len, text_prefix, want, text),
+                            None => verify_fn_text(text, want_len, text_prefix, want),
+                        };
+                        if !ok {
+                            return self.fail(E::Text { key, want_len, got_len: text.len() });
+                        }
+                        (text, text_prefix, false, text.len())
+                    }
+                    ReadText::Embedded => {
+                        let Ok(len) = usize::try_from(want_len) else {
+                            return self.fail(E::TooBig { what: "a fn's text" });
+                        };
+                        ("", text_prefix, false, len)
+                    }
                 }
-                (text, text_prefix, false)
             }
             2 => {
                 let len = usize::try_from(self.u32("a synthetic fn text's length")?)
@@ -3936,11 +4025,12 @@ impl<'r> In<'r, '_, '_, '_> {
                 let kept = match keep_text {
                     Some(keep) => keep(s),
                     None => match text {
-                        Some(given) if given == s => given,
-                        None | Some(_) => return self.fail(E::NoText),
+                        ReadText::Embedded => "",
+                        ReadText::Source(Some(given)) if given == s => given,
+                        ReadText::Source(_) => return self.fail(E::NoText),
                     },
                 };
-                (kept, None, true)
+                (kept, None, true, len)
             }
             byte => return self.fail_byte("a fn text's mode", byte),
         };
@@ -3959,6 +4049,26 @@ impl<'r> In<'r, '_, '_, '_> {
         let mut positional_opt_out = OwnedVec::with_capacity_in(inputs.len(), self.alloc);
         for _ in &inputs {
             positional_opt_out.push_in(self.flag("a fn's positional opt-out")?);
+        }
+        let unsafe_hazards = self.opt("a fn's unsafe hazards", |r| {
+            if header.safety != tc::Safety::Unsafe {
+                return r.fail(E::Shape { what: "unsafe hazards on a safe fn" });
+            }
+            match r.u8("unsafe hazard scope")? {
+                0 => Some(UnsafeHazards::Unscoped),
+                1 => Some(UnsafeHazards::Invalid),
+                2 => match r.u8("unsafe hazard bits")? {
+                    0 => r.fail(E::Shape { what: "empty scoped unsafe hazards" }),
+                    bits => Some(UnsafeHazards::Scoped(UnsafeHazardSet::from_bits_exact(bits))),
+                },
+                byte => r.fail_byte("unsafe hazard scope", byte),
+            }
+        })?;
+        let mut param_defaults = OwnedVec::with_capacity_in(inputs.len(), self.alloc);
+        let mut param_callables = OwnedVec::with_capacity_in(inputs.len(), self.alloc);
+        for _ in &inputs {
+            param_defaults.push_in(self.flag("a parameter default")?);
+            param_callables.push_in(self.opt("a parameter callable", Self::callable)?);
         }
         let output = self.ty("a fn's output")?;
         let has_body = self.flag("a fn's body flag")?;
@@ -4014,7 +4124,7 @@ impl<'r> In<'r, '_, '_, '_> {
         let self_assoc = self.named_tys_own("a fn's `Self` associated types")?;
         let preds = self.opt("a fn's where-clauses", |r| r.preds())?;
         let static_ = self.opt("a static's mutability", |r| r.tagged("a static's mutability", "a mutability", mutbl_of))?;
-        let misses = self.fn_head_misses(text.len())?;
+        let misses = self.fn_head_misses(text_len)?;
         let head = FnHead {
             lib,
             text,
@@ -4041,6 +4151,9 @@ impl<'r> In<'r, '_, '_, '_> {
             inputs,
             input_names,
             positional_opt_out,
+            unsafe_hazards,
+            param_defaults,
+            param_callables,
             output,
             return_regions,
             param_regions,
@@ -4052,6 +4165,7 @@ impl<'r> In<'r, '_, '_, '_> {
             self_,
             self_assoc,
         };
+        let head = blaze_own::Box::new_in(head, self.alloc);
         Some(self.box_head(Head::Fn { key, head, preds, static_, regions: None, misses }))
     }
 
@@ -4517,6 +4631,9 @@ fn same_parts(a: HeadRef<'_, '_>, b: HeadRef<'_, '_>, tys: PTys<'_>) -> Result<(
             require(h1.inputs[..] == h2.inputs[..], "a fn's inputs")?;
             require(h1.input_names.as_slice() == h2.input_names.as_slice(), "a fn's input names")?;
             require(h1.positional_opt_out.as_slice() == h2.positional_opt_out.as_slice(), "a fn's positional opt-outs")?;
+            require(h1.unsafe_hazards == h2.unsafe_hazards, "a fn's unsafe hazards")?;
+            require(h1.param_defaults.as_slice() == h2.param_defaults.as_slice(), "a fn's parameter defaults")?;
+            require(h1.param_callables.as_slice() == h2.param_callables.as_slice(), "a fn's callable contracts")?;
             require(h1.output == h2.output, "a fn's output")?;
             require(h1.has_body == h2.has_body, "a fn's body flag")?;
             require(h1.c_variadic == h2.c_variadic, "a fn's C-variadic flag")?;
@@ -4775,10 +4892,12 @@ struct FiledParts {
 pub const FILED_REGIONS_MOST: usize = 16;
 const _: () = assert!(size_of::<FiledRegions>() <= FILED_REGIONS_MOST);
 const _: () = assert!(size_of::<Option<FiledRegions>>() <= FILED_REGIONS_MOST);
-// CONTROL (rule 23): the inline form, the cause, passes neither bound. The largest variant
-// holds both a box of clauses and one of regions; with both inline it is past `HEAD_MOST`.
+// Negative controls use the inline payloads directly, independent of which variant is largest.
 const _: () = assert!(size_of::<FiledParts>() > FILED_REGIONS_MOST);
-const _: () = assert!(size_of::<Head<'static>>() - 2 * FILED_REGIONS_MOST + size_of::<FiledParts>() + size_of::<Preds>() > HEAD_MOST);
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(size_of::<FnHead<'static>>() > HEAD_MOST);
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(size_of::<(AdtRow, FiledParts, Preds)>() > HEAD_MOST);
 
 impl FiledRegions {
     /// `regions` as the producer made them, with `facts` the counts it laid them by (the same
@@ -5043,7 +5162,7 @@ pub fn regions_key(at: HeadAt) -> ItemKey {
 /// files, so a reader names the cause while the head is rebuilt.
 pub fn form_of(e: &HeadRecordError) -> Option<u32> {
     match *e {
-        E::Version { found } => Some(found),
+        E::Version { found, .. } => Some(found),
         E::NotThisRecord | E::Short { .. } | E::Byte { .. } | E::Order { .. } | E::Trailing { .. }
         | E::TooBig { .. } | E::Unencoded { .. } | E::Outside { .. } | E::Shape { .. } | E::NoText
         | E::Text { .. } | E::NotMade { .. } | E::MissingOpaqueOrigin { .. } | E::OpaqueOwner { .. }
@@ -5956,7 +6075,7 @@ pub struct AdtHeadInput<'a> {
 /// Zero-copy verified view over an mmap'd head record (`BZHD` or extended `BZHV` with
 /// [`DefOrigin`], 32-byte [`FnRowFacts`], [`ObjectTraitView`], and [`AdtHeadView`]).
 ///
-/// `Copy`, `Send + Sync`. Large ADTs use temporary scratch for key validation.
+/// `Copy`, `Send + Sync`. Opening uses temporary storage to validate the embedded head.
 #[derive(Clone, Copy, Debug)]
 pub struct HeadView<'m> {
     bytes: &'m [u8],
@@ -5990,7 +6109,7 @@ impl<'m> HeadView<'m> {
         let (version, hdr) = split_array(hdr).ok_or_else(short)?;
         let found = u32::from_le_bytes(version);
         if found != EXTENDED_HEAD_VERSION {
-            return Err(E::Version { found });
+            return Err(E::Version { format: "BZHV", expected: EXTENDED_HEAD_VERSION, found });
         }
         let (key_b, trailer) = split_array(hdr).ok_or_else(short)?;
         let key = ItemKey(u128::from_le_bytes(key_b));
@@ -6054,22 +6173,7 @@ impl<'m> HeadView<'m> {
         if flags & !0x1f != 0 {
             return Err(E::Byte { what: "BZHV flags", byte: flags });
         }
-        if let Some(facts) = fn_facts {
-            if kind != HeadViewKind::Fn {
-                return Err(E::Shape { what: "BZHV function facts on a non-function head" });
-            }
-            let mut caps = blaze_air::const_eval_seam::ConstUsingCaps::EMPTY;
-            let prefix = read_prefix(raw_bzhd, |param| {
-                caps = caps.union(blaze_driver::world_hooks::capability(param.name));
-            })?;
-            let (fn_key, effects) = prefix.function.ok_or(E::Shape {
-                what: "BZHV function facts require a BZHD function",
-            })?;
-            caps = caps.union(blaze_driver::world_hooks::declared_caps(effects));
-            if fn_key != key || facts.using_caps != caps.bits() {
-                return Err(E::Shape { what: "BZHV function key or using capabilities disagree with BZHD" });
-            }
-        }
+        check_embedded_head(raw_bzhd, key, kind, fn_facts)?;
         Ok(HeadView {
             bytes,
             key,
@@ -6135,8 +6239,28 @@ impl<'m> HeadView<'m> {
     }
 }
 
+/// Use the full reader even without a summary. The source digest of an external
+/// item is checked separately when that source is supplied to the store.
+fn check_embedded_head(bytes: &[u8], key: ItemKey, kind: HeadViewKind, facts: Option<FnRowFacts>) -> Result<(), E> {
+    let alloc = Alloc::global();
+    let tys = super::rows::stable_tys(alloc).map_err(E::table)?;
+    let decoded = decode_retaining_with(bytes, ReadText::Embedded, &tys, alloc, None, None)?;
+    if bytes.get(8).copied() != Some(bzhd_kind_of_view(kind)) {
+        return Err(E::Shape { what: "BZHV kind disagrees with BZHD" });
+    }
+    if let HeadRef::Fn { key: fn_key, head, .. } = decoded.as_ref() {
+        if fn_key != key || facts.is_some_and(|row| row.using_caps != head.authority.using_caps().bits()) {
+            return Err(E::Shape { what: "BZHV function key or using capabilities disagree with BZHD" });
+        }
+    } else if facts.is_some() {
+        return Err(E::Shape { what: "BZHV function facts on a non-function head" });
+    }
+    Ok(())
+}
+
 /// Encodes one extended zero-copy `BZHV` head record into `alloc`.
 pub fn encode_extended_head<'a>(input: &ExtendedHeadInput<'_>, alloc: Alloc<'a>) -> Result<RecordBytes<'a>, HeadRecordError> {
+    check_embedded_head(input.raw_bzhd, input.key, input.kind, input.fn_facts)?;
     let mut out = RecordBytes::new_in(alloc);
     let mut flags: u8 = 0;
     if input.fn_facts.is_some() {
@@ -7335,7 +7459,7 @@ mod region_tests {
         let t = tys();
         let mut effect_type_params = OwnedVec::new_in(a());
         effect_type_params.push_in((1u32, blaze_effects::ItemRow::Declared(blaze_effects::Declared::Bound(blaze_effects::EffectSet::PURE))));
-        let text = "fn demo<#[blaze::linear] T, #[blaze::pure] F>(#[blaze::consumes] _x: T, _f: F, a: fn(&u8) -> S / {}, b: fn(&u8) -> S / {diverge}) using fs: S {}";
+        let text = "unsafe fn demo<#[blaze::linear] T, #[blaze::pure] F>(#[blaze::consumes] _x: T, _f: F, a: fn(&u8) -> S / {}, b: fn(&u8) -> S / {diverge}) using fs: S {}";
         let fn_key = ItemKey(0xfeed_face);
         let lib_key = LibKey(ContentId([0x33; 32]));
         let head = FnHead {
@@ -7348,7 +7472,7 @@ mod region_tests {
             own: 2,
             declared: 2,
             self_param: false,
-            header: RUST,
+            header: FnPtrHeader { safety: Safety::Unsafe, ..RUST },
             c_variadic: false,
             qualifiers: crate::must_some(super::super::heads::FnQualifiers::from_bits(0), "empty function qualifiers"),
             const_unstable: None,
@@ -7376,6 +7500,14 @@ mod region_tests {
                 Some(Name::of("_x")), Some(Name::of("_f")), Some(Name::of("a")), Some(Name::of("b")), Some(Name::of("fs")),
             ], a()),
             positional_opt_out: OwnedVec::from_slice_in(&[true, true, false, false, false], a()),
+            unsafe_hazards: Some(super::UnsafeHazards::Scoped(super::UnsafeHazardSet::ALL)),
+            param_defaults: OwnedVec::from_slice_in(&[false, false, false, true, false], a()),
+            param_callables: OwnedVec::from_slice_in(&[
+                None, None,
+                Some((super::CallableCapture::None, super::EffectRowSet::PURE)),
+                Some((super::CallableCapture::Move, super::EffectRowSet::poly(blaze_effects::EffectSet::DIVERGE, super::EffectVar(7)))),
+                None,
+            ], a()),
             output: t.s,
             return_regions: OwnedVec::new_in(a()),
             param_regions: OwnedVec::new_in(a()),
@@ -7416,6 +7548,9 @@ mod region_tests {
         assert_eq!(inherited.effects(), head.authority.effects());
         assert_eq!(inherited.open_effect_base(), head.authority.open_effect_base());
         assert_eq!(back.positional_opt_out.as_slice(), head.positional_opt_out.as_slice());
+        assert_eq!(back.unsafe_hazards, head.unsafe_hazards);
+        assert_eq!(back.param_defaults.as_slice(), head.param_defaults.as_slice());
+        assert_eq!(back.param_callables.as_slice(), head.param_callables.as_slice());
         assert_eq!(back.authority.effects(), head.authority.effects());
         assert_eq!(back.authority.open_effect_base(), head.authority.open_effect_base());
         assert_eq!(back.linear_type_params, 0b01);
@@ -7423,11 +7558,47 @@ mod region_tests {
         assert_eq!(back.fn_ptr_effects.as_slice(), head.fn_ptr_effects.as_slice());
         assert_eq!(back.effect_type_params.as_slice(), head.effect_type_params.as_slice());
 
+        // Locate the unsafe header followed by the input count, and the five
+        // positional flags followed by scoped hazards and parameter contracts.
+        let signature = [head.header.bits(), 5, 0, 0, 0];
+        let header = crate::must_some(bzhd.windows(signature.len()).position(|w| w == signature), "fn header");
+        let contracts = [1, 1, 0, 0, 0, 1, 2, super::UnsafeHazardSet::ALL.bits(), 0, 0, 0, 0, 0, 1, 0, 0, 0];
+        let at = crate::must_some(bzhd.windows(contracts.len()).position(|w| w == contracts), "fn contracts");
+        let [_, fs] = blaze_effects::EffectSet::FS.bits().to_le_bytes();
+        for fn_facts in [Some(facts), None] {
+            let valid = ExtendedHeadInput { fn_facts, ..input };
+            for (offset, bad) in [
+                (header, RUST.bits()),
+                (at + 7, 0),  // empty scoped hazards
+                (at + 8, 2),  // invalid default flag
+                (at + 14, 4), // unknown capture
+                (at + 16, fs), // capability in the pure callable
+            ] {
+                let mut envelope = crate::must_ok(encode_extended_head(&valid, a()), "encode valid envelope");
+                let start = envelope.len() - bzhd.len();
+                *crate::must_some(envelope.get_mut(start + offset), "embedded field") = bad;
+                let raw_bzhd = crate::must_some(envelope.get(start..), "corrupt payload");
+                let corrupt = ExtendedHeadInput { raw_bzhd, ..valid };
+                assert!(decode(raw_bzhd, Some(text), &t.tys, a()).is_err());
+                assert!(encode_extended_head(&corrupt, a()).is_err());
+                assert!(HeadView::open(&envelope).is_err());
+            }
+        }
+
         // Keeping the using parameter alone would erase the legacy network requirement.
         facts.using_caps = ConstUsingCaps::FS.bits();
         let forged = ExtendedHeadInput { fn_facts: Some(facts), ..input };
-        let bytes = crate::must_ok(encode_extended_head(&forged, a()), "encode contradictory BZHV");
-        assert!(matches!(HeadView::open_extended(bytes.as_slice()), Err(E::Shape { .. })));
+        assert!(matches!(encode_extended_head(&forged, a()), Err(E::Shape { .. })));
+
+        let bare = ExtendedHeadInput { fn_facts: None, ..input };
+        let mut bytes = crate::must_ok(encode_extended_head(&bare, a()), "encode BZHV without summary");
+        let start = bytes.len() - bzhd.len();
+        let version = crate::must_some(bytes.get_mut(start + 4..start + 8), "embedded version");
+        version.copy_from_slice(&(super::VERSION - 1).to_le_bytes());
+        assert!(matches!(HeadView::open(&bytes), Err(E::Version { format: "BZHD", expected: super::VERSION, .. })));
+        let version = crate::must_some(bytes.get_mut(4..8), "envelope version");
+        version.copy_from_slice(&(super::EXTENDED_HEAD_VERSION - 1).to_le_bytes());
+        assert!(matches!(HeadView::open(&bytes), Err(E::Version { format: "BZHV", expected: super::EXTENDED_HEAD_VERSION, .. })));
     }
 
     /// Single-pass [`encode_with_digests_into`] reusing one [`EncodeScratch`] produces bytes,
@@ -7537,7 +7708,7 @@ mod region_tests {
     #[test]
     fn fn_head_multi_region_return_and_param_round_trip() {
         let t = tys();
-        let text = "fn pair(p: (u32 in r1, u32 in r2)) -> (u32 in r1, u32 in r2) { p }";
+        let text = "unsafe fn pair(p: (u32 in r1, u32 in r2)) -> (u32 in r1, u32 in r2) { p }";
         let fn_key = ItemKey(0x6606_6606);
         let lib_key = LibKey(ContentId([0x66; 32]));
         let r1 = Name(0x1111);
@@ -7558,7 +7729,7 @@ mod region_tests {
             own: 0,
             declared: 0,
             self_param: false,
-            header: RUST,
+            header: FnPtrHeader { safety: Safety::Unsafe, ..RUST },
             c_variadic: false,
             qualifiers: crate::must_some(super::super::heads::FnQualifiers::from_bits(0), "empty function qualifiers"),
             const_unstable: None,
@@ -7574,6 +7745,9 @@ mod region_tests {
             inputs: OwnedVec::from_slice_in(&[t.r], a()),
             input_names: OwnedVec::from_slice_in(&[Some(Name::of("p"))], a()),
             positional_opt_out: OwnedVec::from_slice_in(&[false], a()),
+            unsafe_hazards: None,
+            param_defaults: OwnedVec::from_slice_in(&[false], a()),
+            param_callables: OwnedVec::from_slice_in(&[None], a()),
             output: t.s,
             return_regions,
             param_regions,
@@ -7597,17 +7771,40 @@ mod region_tests {
         assert_eq!(back.param_regions.as_slice(), &[(0, r1), (0, r2)]);
 
         head.text_inline = false;
+        let external = HeadRef::Fn { key: fn_key, head: &head, preds: None, static_: None, regions: None, misses: &[] };
+        let payload = crate::must_ok(encode(external, t.tys.view(), a()), "encode externally sourced head");
+        crate::must_ok(super::check_embedded_head(&payload, fn_key, HeadViewKind::Fn, None), "validate external head");
+        assert!(matches!(decode(&payload, None, &t.tys, a()), Err(E::NoText)));
+        assert!(matches!(decode(&payload, Some(""), &t.tys, a()), Err(E::Text { .. })));
         let digest = |head: &FnHead<'_>| {
             let item = HeadRef::Fn { key: fn_key, head, preds: None, static_: None, regions: None, misses: &[] };
             crate::must_ok(reader_digest(item, t.tys.view(), a()), "parameter name digest")
         };
         let original = digest(&head);
+        head.unsafe_hazards = Some(super::UnsafeHazards::Unscoped);
+        assert_ne!(digest(&head), original);
+        head.header = RUST;
+        let safe = HeadRef::Fn { key: fn_key, head: &head, preds: None, static_: None, regions: None, misses: &[] };
+        assert!(matches!(encode(safe, t.tys.view(), a()), Err(E::Shape { what: "unsafe hazards on a safe fn" })));
+        head.header = FnPtrHeader { safety: Safety::Unsafe, ..RUST };
+        head.unsafe_hazards = None;
+        head.param_defaults = OwnedVec::from_slice_in(&[true], a());
+        assert_ne!(digest(&head), original);
+        head.param_defaults = OwnedVec::from_slice_in(&[false], a());
+        head.param_callables = OwnedVec::from_slice_in(&[Some((super::CallableCapture::Ref, super::EffectRowSet::PURE))], a());
+        assert_ne!(digest(&head), original);
+        for invalid in [blaze_effects::EffectSet::DEVICE.union(blaze_effects::EffectSet::BLOCK), blaze_effects::EffectSet::FS] {
+            head.param_callables = OwnedVec::from_slice_in(&[Some((super::CallableCapture::Ref, super::EffectRowSet::concrete(invalid)))], a());
+            let malformed = HeadRef::Fn { key: fn_key, head: &head, preds: None, static_: None, regions: None, misses: &[] };
+            assert!(matches!(encode(malformed, t.tys.view(), a()), Err(E::Shape { what: "a callable's effect base" })));
+        }
+        head.param_callables = OwnedVec::from_slice_in(&[None], a());
         head.positional_opt_out = OwnedVec::from_slice_in(&[true], a());
         assert_ne!(digest(&head), original);
         head.positional_opt_out = OwnedVec::from_slice_in(&[false], a());
-        head.text = "fn pair( p: (u32 in r1, u32 in r2)) -> (u32 in r1, u32 in r2) { p }";
+        head.text = "unsafe fn pair( p: (u32 in r1, u32 in r2)) -> (u32 in r1, u32 in r2) { p }";
         assert_eq!(digest(&head), original);
-        head.text = "fn pair( q: (u32 in r1, u32 in r2)) -> (u32 in r1, u32 in r2) { q }";
+        head.text = "unsafe fn pair( q: (u32 in r1, u32 in r2)) -> (u32 in r1, u32 in r2) { q }";
         head.input_names = OwnedVec::from_slice_in(&[Some(Name::of("q"))], a());
         assert_ne!(digest(&head), original);
 

@@ -53,7 +53,8 @@ use blaze_typeck::{ItemKey, Name, PNode, PTys, Shape};
 
 use super::anon::prim_name;
 use super::check::{Records, make_for};
-use super::consts::{ConstFail, Consts, int_of};
+use super::const_qpath::LeafTy;
+use super::consts::{ConstFail, Consts, defining_layout, int_of};
 use super::keys::{anon_const_key, checker_of};
 use super::source::NamesSource;
 use super::types::{Env, Heads, SelfTy};
@@ -78,7 +79,7 @@ pub enum State {
     /// Being answered now (a head made meanwhile that asks it again needs itself).
     Running,
     /// Answered: its bits are in `Maps::const_bits` under the need key, of this type.
-    Answered(PNode),
+    Answered(LeafTy),
     /// The type's inherent impls declare no constant of that name: no leaf; the text keeps it.
     NotLeaf,
     /// Refused: the typed refusal is kept in the table ([`refusal`]).
@@ -421,12 +422,12 @@ pub fn substitute_mapped<'a, H: Heads + ?Sized>(
         let need = need_key(adt, module, leaf_trait, name);
         let state = table.borrow().state(need);
         match state {
-            Some(State::Answered(ty)) => {
+            Some(State::Answered((ty, layout))) => {
                 let Some(bits) = heads.const_bits(need) else { continue };
                 let Some(before) = text.get(copied..c.start) else { return Ok(None) };
                 out.push_str(before);
                 let sub_start = out.len();
-                if !super::const_qpath::push_literal(&mut out, ty, bits) {
+                if !super::const_qpath::push_literal(&mut out, ty, bits, layout) {
                     return Ok(None);
                 }
                 let sub_end = out.len();
@@ -520,8 +521,8 @@ impl core::fmt::Display for InherentFail {
 /// Resolved associated constant leaf: either an inherent impl's constant or an in-scope trait
 /// impl's associated constant.
 enum FoundConst {
-    Inherent { constant: ItemKey, ty: PNode },
-    Trait { declared: ItemKey, self_node: PNode, ty: PNode },
+    Inherent { constant: ItemKey, ty: LeafTy },
+    Trait { declared: ItemKey, self_node: PNode, ty: LeafTy },
 }
 
 /// Whether `error` is a `ConstFail::Nested` wrapped in a `CheckFail::Const` (so the evaluator's
@@ -592,7 +593,8 @@ fn find<'n, S: NamesSource<'n>>(
         if prim_name(ty).is_none() {
             return Ok(None);
         }
-        return Ok(Some(FoundConst::Inherent { constant, ty }));
+        let layout = defining_layout(r, constant).map_err(|error| InherentFail::Eval { constant, error })?;
+        return Ok(Some(FoundConst::Inherent { constant, ty: (ty, layout) }));
     }
     // No inherent constant of that name: check if `e.adt` is an enum with a variant named `e.name`
     // (variants shadow trait associated items, and reading `names.variants` does not lower fields).
@@ -675,7 +677,9 @@ fn find<'n, S: NamesSource<'n>>(
     if non_prim_match && matched.is_none() {
         return Ok(None);
     }
-    Ok(matched.map(|(declared, ty)| FoundConst::Trait { declared, self_node, ty }))
+    let Some((declared, ty)) = matched else { return Ok(None) };
+    let layout = defining_layout(r, declared).map_err(|error| InherentFail::Eval { constant: declared, error })?;
+    Ok(Some(FoundConst::Trait { declared, self_node, ty: (ty, layout) }))
 }
 
 /// The most need/const-eval steps one waiting impl constant may take when remade after its
@@ -779,7 +783,7 @@ fn remake_waiting<'n, S: NamesSource<'n>>(
 fn file<'n, S: NamesSource<'n>>(
     r: &mut Records<'_, 'n, S>,
     need: LibKey,
-    out: Result<Option<(u128, PNode)>, InherentFail>,
+    out: Result<Option<(u128, LeafTy)>, InherentFail>,
     eval_const: &mut dyn FnMut(&mut Records<'_, 'n, S>, LibKey) -> Result<(), ConstFail>,
 ) -> Result<(), ConstFail> {
     let state = match out {
@@ -977,7 +981,7 @@ mod tests {
         maps.file_bits(need, 1);
         assert!(maps.inherents.get_mut().ask(Entry {
             need, adt, lib: Some(key), module, impl_trait: None, name: Name::of("N"),
-            state: State::Answered(PNode::Uint(blaze_typeck::UintTy::Usize)),
+            state: State::Answered((PNode::Uint(blaze_typeck::UintTy::Usize), blaze_ty::TargetLayout::new(blaze_ty::PtrBytes::B4))),
         }));
         let resolve = |_: bool, prefix: &[&str]| {
             assert_eq!(prefix, ["S"]);

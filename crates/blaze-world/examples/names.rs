@@ -1173,6 +1173,13 @@ impl blaze_scope::crate_scope::Kept for KeptDir<'_> {
 }
 
 impl SourceTexts<'static> for Timed<'_> {
+    fn dir_modules(&self, krate: usize, root: &str) -> Result<Option<&'static [&'static str]>, blaze_scope::resolve::Unread<'static>> {
+        let before = owners::set(owners::SOURCE);
+        let paths = self.inner.dir_modules(krate, root);
+        owners::set(before);
+        paths
+    }
+
     fn read_data(&self, krate: usize, from: &str, path: &str) -> Option<&'static [u8]> {
         let before = owners::set(owners::SOURCE);
         let data = self.inner.source_data(krate, from, path);

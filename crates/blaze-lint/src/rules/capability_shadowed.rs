@@ -35,7 +35,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::CapabilityShadowed,
     name: "capability-shadowed",
     lint: "capability_shadowed",
-    version: 14,
+    version: 15,
     exempt: TestBits::NONE,
     kinds: &[
         Kind { name: "let", message: "rebinds a capability of this function: after it the name means the new value, and a use that meant the capability takes it; name the binding apart" },
@@ -102,12 +102,16 @@ pub(crate) fn check_fn_at(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize
             if view.punct(start, b'(') || view.punct(start, b'{') {
                 let end = view.closing(start)?;
                 each_part(view, start + 1, end, |from, to| {
-                    if let Some(colon) = top_colon(view, from, to) {
+                    if to == from + 1 {
+                        if let Some(name) = view.path_ident(from) {
+                            caps.push(name);
+                        }
+                    } else if let Some(colon) = top_colon(view, from, to) {
                         each_binding(view, from, colon, |_, name| caps.push(name));
                     }
                 });
                 at = end;
-            } else if view.punct(start + 1, b':') && !view.colons(start + 1) {
+            } else if !view.colons(start + 1) {
                 if let Some(name) = view.path_ident(start) {
                     caps.push(name);
                 }
@@ -265,7 +269,7 @@ pub(super) fn prefixed_block_open(view: &View<'_, '_>, at: usize) -> Option<usiz
 }
 
 /// Visit each pattern and its exclusive arm end, including any guard in the scope.
-pub(super) fn each_arm(view: &View<'_, '_>, at: usize, to: usize, mut visit: impl FnMut(usize, usize, usize)) {
+pub(super) fn each_arm(view: &View<'_, '_>, at: usize, to: usize, visit: impl FnMut(usize, usize, usize)) {
     let open = if view.match_receiver_end(at).is_some() {
         at + 1
     } else {
@@ -273,6 +277,11 @@ pub(super) fn each_arm(view: &View<'_, '_>, at: usize, to: usize, mut visit: imp
         let Some(body) = find_loop_body_open(view, at + 1).filter(|&body| body < to) else { return };
         body
     };
+    each_arm_at_open(view, open, visit);
+}
+
+/// Visit arms from the opening brace, excluding guards from each pattern.
+pub(crate) fn each_arm_at_open(view: &View<'_, '_>, open: usize, mut visit: impl FnMut(usize, usize, usize)) {
     let Some(close) = view.closing(open) else { return };
     let mut k = open + 1;
     // Bounded: each turn passes one arm (its pattern, then its body).
@@ -519,6 +528,8 @@ mod tests {
     #[test]
     fn each_binding_form() {
         assert_eq!(kinds(R, "fn f() using alloc: Alloc<'_> { let alloc = 3; }"), ["let"]);
+        assert_eq!(kinds(R, "fn f() using alloc { let alloc = 3; }"), ["let"]);
+        assert_eq!(kinds(R, "fn f() using (alloc, out) { let alloc = 3; let out = 4; }"), ["let", "let"]);
         assert_eq!(kinds(R, "fn f() using (alloc: Alloc<'_>, clock: Clock) { for clock in xs {} }"), ["for"]);
         assert_eq!(kinds(R, "fn f(cx: &Cx) { let cx = 3; }"), ["let"]);
         assert_eq!(kinds(R, "fn f(out: &mut Out) { if let Some(out) = next() {} }"), ["let"]);

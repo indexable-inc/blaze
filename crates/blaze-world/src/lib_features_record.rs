@@ -31,13 +31,13 @@
 //! after its last name or is of another version is [`FeatureRecordError`], naming the record
 //! and the byte: never a quiet walk again (rule 3).
 
-use core::fmt;
+use core::{cell::Cell, fmt};
 
 use blaze_build_script::guarded::GuardedVec;
 use blaze_build_script::probe_ask::Needs;
 use blaze_id::ContentId;
 use blaze_own::{Alloc, BTreeMap, btree::Entry, cap::Vec};
-use blaze_scope::resolve::SourceTexts;
+use blaze_scope::resolve::{Found, SourceTexts, Unread};
 
 use crate::script_setting::toolchain_of;
 use crate::{Crate, PackOrigin, Side, Texts, World};
@@ -52,7 +52,8 @@ pub const PHASE_ROW: usize = 12;
 /// A listing has at most a phase per [`Needs`].
 const MOST_PHASES: u32 = 2;
 
-const KEY_DOMAIN: &str = "blaze-world library features key 2";
+// Older walks could publish an incomplete listing after an unreadable module probe.
+const KEY_DOMAIN: &str = "blaze-world library features key 3";
 const CORRECTED_DOMAIN: &str = "blaze-world library features corrected text 1";
 
 /// Where the records are kept: the store as the caller holds it (sans-IO; blaze-cli's command
@@ -207,25 +208,56 @@ pub struct PhaseListing<'n, 'a> {
 /// covers, [`features_key`]); a path into any other tree reads as no file.
 pub struct ShelfTexts<'r, 'w> {
     texts: &'r Texts<'w>,
+    // LibFeatures probes candidate paths through the Option-only read API.
+    // Retain the first refusal even if a later candidate succeeds.
+    unread: Cell<Option<Unread<'w>>>,
 }
 
 impl<'r, 'w> ShelfTexts<'r, 'w> {
     pub fn new(texts: &'r Texts<'w>) -> ShelfTexts<'r, 'w> {
-        ShelfTexts { texts }
+        ShelfTexts { texts, unread: Cell::new(None) }
+    }
+
+    pub(crate) fn check_reads(&self) -> Result<(), Unread<'w>> {
+        match self.unread.get() {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 }
 
 impl<'w> SourceTexts<'w> for ShelfTexts<'_, 'w> {
     fn read(&self, krate: usize, path: &str) -> Option<&'w str> {
-        shelf_tree(self.texts, path)?;
-        self.texts.read(krate, path)
+        match self.source(krate, path) {
+            Found::Known(text) => Some(text),
+            Found::Absent => None,
+            Found::Unknown(error) => {
+                if self.unread.get().is_none() {
+                    self.unread.set(Some(error));
+                }
+                None
+            }
+        }
+    }
+
+    fn source(&self, krate: usize, path: &str) -> Found<&'w str, Unread<'w>> {
+        if shelf_tree(self.texts, path).is_none() {
+            return Found::Absent;
+        }
+        self.texts.source(krate, path)
+    }
+
+    fn dir_modules(&self, krate: usize, root: &str) -> Result<Option<&'w [&'w str]>, Unread<'w>> {
+        if shelf_tree(self.texts, root).is_none() {
+            return Ok(None);
+        }
+        self.texts.dir_modules(krate, root)
     }
 }
 
 /// The tree `path` (`/<tree>/...`) is in, when that tree is a shelf pack's.
 fn shelf_tree(texts: &Texts<'_>, path: &str) -> Option<usize> {
-    let (tree, _) = path.strip_prefix('/')?.split_once('/')?;
-    let Ok(tree) = tree.parse::<usize>() else { return None };
+    let (tree, _) = crate::tree_path(path)?;
     match texts.origins().get(tree.checked_sub(1)?)? {
         PackOrigin::Shelf { .. } => Some(tree),
         PackOrigin::Source { .. } => None,

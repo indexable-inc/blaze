@@ -107,15 +107,9 @@ impl<'n, H: Heads, S: NamesSource<'n>> Builder<'_, H, S> {
             lf::TyPat::In(c) => format!("_ is in {}", v.text_at(v.const_range(c)?)?),
         };
         let text = parse_pattern_type(&written, r).map_err(|e| refused(format!("{e:?}"), r))?;
-        let names = self.resolver.names;
-        let krate = names.crate_of(env.module).ok_or_else(|| refused(format!("the crate of module {:x} is not read", env.module), r))?;
-        let atoms = names.cfg_atoms(krate).ok_or_else(|| refused(format!("the cfg of the crate of module {:x} is not read", env.module), r))?;
-        // The target's pointer width, from the crate's cfg (`target_pointer_width`).
-        let bits = atoms
-            .iter()
-            .find(|(n, _)| *n == "target_pointer_width")
-            .and_then(|(_, w)| w.and_then(|w| w.parse::<u32>().ok()))
-            .ok_or_else(|| refused(format!("the crate's cfg has no `target_pointer_width`"), r))?;
+        let bits = super::types::target_layout(self.resolver.names, env.module)
+            .map_err(|why| refused(String::from(why), r))?
+            .ptr_bits();
         // A path end (`HALF_USIZE` in core's `UsizeNoHighBit(usize is 0..=HALF_USIZE)`) is a
         // constant item's value, read as an array length's is: `Why::NeedConst` names it until
         // the evaluator has filled it (the caller's `eval_len` loop), then its value.

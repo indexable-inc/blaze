@@ -34,7 +34,8 @@ pub enum LevelSet {
 /// The lint levels a scope's inner attributes set, a [`Rule::bit`] mask per level: each rule in
 /// at most one mask (the last attribute that names it wins, as in Rust), none for a rule no
 /// attribute names. `refused`: the rules a `forbid` holds that a later or inner attribute tried
-/// to lower (Rust's E0453); the `forbid` stands for them.
+/// to lower (Rust's E0453). `attempted` retains every non-forbid directive, including
+/// those superseded by a local forbid before the enclosing scope is known.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Hash)]
 pub struct LintLevels {
     allow: RuleMask,
@@ -42,6 +43,7 @@ pub struct LintLevels {
     deny: RuleMask,
     forbid: RuleMask,
     refused: RuleMask,
+    attempted: RuleMask,
 }
 
 impl LintLevels {
@@ -52,15 +54,17 @@ impl LintLevels {
         deny: RuleMask::EMPTY,
         forbid: RuleMask::EMPTY,
         refused: RuleMask::EMPTY,
+        attempted: RuleMask::EMPTY,
     };
 
     /// `self` with `level` set for the rules of `bits`: each leaves the mask it was in. A rule
     /// `self` forbids keeps `forbid`, and an attempt to lower it is kept in `refused`.
     pub const fn set(self, bits: RuleMask, level: LevelSet) -> LintLevels {
-        let lowered = match level {
+        let attempted = match level {
             LevelSet::Forbid => RuleMask::EMPTY,
-            LevelSet::Allow | LevelSet::Warn | LevelSet::Deny => bits.intersect(self.forbid),
+            LevelSet::Allow | LevelSet::Warn | LevelSet::Deny => bits,
         };
+        let lowered = attempted.intersect(self.forbid);
         let bits = bits.without(lowered);
         let mut out = LintLevels {
             allow: self.allow.without(bits),
@@ -68,6 +72,7 @@ impl LintLevels {
             deny: self.deny.without(bits),
             forbid: self.forbid.without(bits),
             refused: self.refused.union(lowered),
+            attempted: self.attempted.union(attempted),
         };
         match level {
             LevelSet::Allow => out.allow = out.allow.union(bits),
@@ -81,8 +86,15 @@ impl LintLevels {
     /// The levels of an inner scope (`inner`, a module file's own top) under `self` (its crate
     /// root's): `inner`'s set over `self`'s, each rule's inner level winning but over a `forbid`.
     pub const fn under(self, inner: LintLevels) -> LintLevels {
-        let out = self.set(inner.allow, LevelSet::Allow).set(inner.warn, LevelSet::Warn).set(inner.deny, LevelSet::Deny).set(inner.forbid, LevelSet::Forbid);
-        LintLevels { refused: out.refused.union(inner.refused), ..out }
+        let out = self.set(inner.allow, LevelSet::Allow)
+            .set(inner.warn, LevelSet::Warn)
+            .set(inner.deny, LevelSet::Deny)
+            .set(inner.forbid, LevelSet::Forbid);
+        LintLevels {
+            refused: self.refused.union(inner.refused).union(self.forbid.intersect(inner.attempted)),
+            attempted: self.attempted.union(inner.attempted),
+            ..out
+        }
     }
 
     /// The level set for `rule`, if any attribute names it.
@@ -105,9 +117,10 @@ impl LintLevels {
         self.refused.contains(rule)
     }
 
-    /// The canonical bytes of the levels, for a key: the five masks in a fixed order.
+    /// The canonical bytes of the levels, including both history masks.
     pub const fn key(&self) -> [u8; LintLevels::KEY_BYTES] {
-        let masks = [self.allow, self.warn, self.deny, self.forbid, self.refused];
+        let masks: [RuleMask; Self::MASKS] =
+            [self.allow, self.warn, self.deny, self.forbid, self.refused, self.attempted];
         let mut out = [0u8; LintLevels::KEY_BYTES];
         let mut mask = 0;
         // Each mask is encoded low word first, little endian within each word.
@@ -129,7 +142,8 @@ impl LintLevels {
         out
     }
 
-    pub const KEY_BYTES: usize = 5 * (RuleMask::BITS / 8);
+    const MASKS: usize = 6;
+    pub const KEY_BYTES: usize = Self::MASKS * (RuleMask::BITS / 8);
 }
 
 /// What a module file is under ([`RootMarks::inherited`] of the file that declares it: its crate
@@ -478,19 +492,17 @@ impl OwnHeads {
 
     /// The IO module names `text` declares or imports as its own.
     pub fn read(text: &str) -> OwnHeads {
+        use crate::rules::prefer_bstd_battery::{Sig as ImportTokens, UseEvent, skip_balanced, walk_use_after_keyword};
+
         let mut bits = 0u8;
-        let mut sig = Sig { text, pos: 0, tokens: tokenize(text, FrontmatterAllowed::No, Cpu::BASELINE) }.peekable();
+        let mut sig = ImportTokens::new(text).peekable();
         let bit = |name: &str| crate::engine::IO_MODULES.iter().position(|m| *m == name).map_or(0, |at| 1u8 << at);
-        // Bounded: each turn takes one token of the text (a `use` reads to its `;`).
-        while let Some((kind, word)) = sig.next() {
+        while let Some((kind, _, word)) = sig.next() {
             // Tokens in attribute payloads never declare module bindings.
             if kind == TokenKind::Pound {
-                if peek_is(&mut sig, TokenKind::Bang) {
-                    let _bang = sig.next();
-                }
-                if peek_is(&mut sig, TokenKind::OpenBracket) {
-                    let _bracket = sig.next();
-                    close(&mut sig, 1);
+                sig.next_if(|t| t.0 == TokenKind::Bang);
+                if sig.next_if(|t| t.0 == TokenKind::OpenBracket).is_some() {
+                    skip_balanced(&mut sig, TokenKind::OpenBracket, TokenKind::CloseBracket);
                 }
             }
             if kind != TokenKind::Ident {
@@ -498,53 +510,22 @@ impl OwnHeads {
             }
             match word {
                 "mod" => {
-                    if let Some(&(TokenKind::Ident, name)) = sig.peek() {
+                    if let Some(&(TokenKind::Ident | TokenKind::RawIdent, _, name)) = sig.peek() {
                         bits |= bit(name);
                     }
                 }
-                "use" => bits |= own_imports(&mut sig, &bit),
+                "use" => walk_use_after_keyword(&mut sig, |event| {
+                    if let UseEvent::Binding { root, name, .. } = event {
+                        if root != "std" {
+                            bits |= bit(name);
+                        }
+                    }
+                }),
                 _ => {}
             }
         }
         OwnHeads(bits)
     }
-}
-
-/// A grouped import may mix roots. Remember the depth where each root starts,
-/// so a sibling of `std::fs` cannot make it a crate import. Only the local name
-/// after `as` is bound.
-fn own_imports(sig: &mut Peekable<Sig<'_>>, bit: &impl Fn(&str) -> u8) -> u8 {
-    let mut bits = 0u8;
-    let mut root: Option<(usize, bool)> = None;
-    let mut depth = 0usize;
-    let mut last: Option<&str> = None;
-    for (kind, word) in sig {
-        if matches!(kind, TokenKind::Comma | TokenKind::CloseBrace | TokenKind::Semi) {
-            if let Some((start, std)) = root {
-                if !std {
-                    if let Some(name) = last {
-                        bits |= bit(name);
-                    }
-                }
-                if start >= depth {
-                    root = None;
-                }
-            }
-            if kind == TokenKind::Semi {
-                break;
-            }
-        }
-        if kind == TokenKind::Ident && word != "as" {
-            if root.is_none() {
-                root = Some((depth, word == "std"));
-            }
-            last = Some(word);
-        } else {
-            last = None;
-        }
-        depth = depth_of(kind, depth);
-    }
-    bits
 }
 
 /// The significant tokens of a text: whitespace and comments passed over, each with its text.
@@ -751,6 +732,24 @@ mod tests {
     }
 
     #[test]
+    fn inherited_forbid_checks_even_superseded_directives() {
+        let rule = Rule::ForbidUnsafeByDefault;
+        let strict = RootMarks::read("#![forbid(unsafe_code)]");
+        for text in [
+            "#![allow(unsafe_code)] #![forbid(unsafe_code)]",
+            "#![warn(unsafe_code)] #![forbid(unsafe_code)]",
+            "#![deny(unsafe_code)] #![forbid(unsafe_code)]",
+        ] {
+            let local = RootMarks::read(text);
+            assert_eq!(local.levels.of(rule), Some(LevelSet::Forbid));
+            assert!(!local.levels.refused(rule));
+            assert_ne!(local.key(), strict.key());
+            assert!(strict.inherited().under(local).levels.refused(rule));
+            assert!(strict.inherited().under(RootMarks::NONE.join(local)).levels.refused(rule));
+        }
+    }
+
+    #[test]
     fn malformed_trust_never_grants_crate_wide_exemption() {
         for attr in [
             r#"#![blaze::trust(unsafe, unsafe, reason = "ffi")]"#,
@@ -779,5 +778,12 @@ mod tests {
         assert_eq!(OwnHeads::read("use crate::fs as local_fs;"), OwnHeads::NONE);
         assert_eq!(OwnHeads::read("use {crate::x, std::{fs, io}, core::net};"), OwnHeads::read("use core::net;"));
         assert_eq!(OwnHeads::read("use {std::fs, crate::local as io};"), OwnHeads::read("mod io;"));
+        assert_eq!(OwnHeads::read("use crate::io::{self, X};"), OwnHeads::read("mod io;"));
+        assert_eq!(OwnHeads::read("use std::io::{self, X};"), OwnHeads::NONE);
+        assert_eq!(OwnHeads::read("use crate::io::{self as fs, X};"), OwnHeads::read("mod fs;"));
+        assert_eq!(
+            OwnHeads::read("use {std::net::{self}, crate::io::{fs::{self}, self}};"),
+            OwnHeads::read("mod io; mod fs;"),
+        );
     }
 }

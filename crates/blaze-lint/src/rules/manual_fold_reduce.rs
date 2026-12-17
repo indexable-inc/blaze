@@ -1,8 +1,8 @@
-#![blaze::spelling_table = "integer, float, and monoid method spellings checked by manual-fold-reduce"]
-//! `manual-fold-reduce` (`blaze::manual_fold_reduce`): warns on imperative scalar/monoid
+#![blaze::spelling_table = "integer, float, and fold method spellings checked by manual-fold-reduce"]
+//! `manual-fold-reduce` (`blaze::manual_fold_reduce`): warns on imperative scalar
 //! accumulator loops (`let mut acc = init; for x in xs { acc += ...; }` /
-//! `acc = acc.max(...)` / `acc |= ...`), suggesting `.iter().fold(...)` / `.sum()` / associative
-//! `reduce`.
+//! `acc = acc.max(...)` / `acc |= ...`), suggesting an ordered fold. A method name alone
+//! cannot establish associativity, especially for signed saturating arithmetic.
 //!
 //! Carefully skips:
 //! - ALL floating-point accumulators (`0.0`, `f32`, `f64`, `f16`, `f128`, float literals or float
@@ -29,12 +29,12 @@ pub(crate) const RULE: Module = Module {
     template: Template::ManualFoldReduce,
     name: "manual-fold-reduce",
     lint: "manual_fold_reduce",
-    version: 13,
+    version: 14,
     exempt: TestBits::ANY,
     kinds: &[Kind {
         name: "manual-fold-reduce",
-        message: "imperative scalar/monoid accumulator loop: replace with `.iter().fold(init, |acc, x| ...)` / \
-                  `.sum()` / associative `reduce` to expose reduction semantics for vectorization \
+        message: "imperative scalar accumulator loop: preserve evaluation order with \
+                  `.iter().fold(init, |acc, x| ...)` \
                   (`#[allow(blaze::manual_fold_reduce)]` to silence)",
     }],
 };
@@ -47,7 +47,7 @@ const FLOAT_TYPES: [&str; 4] = ["f16", "f32", "f64", "f128"];
 const INT_TYPES: [&str; 12] = [
     "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize",
 ];
-const MONOID_METHODS: [&str; 9] = [
+const FOLD_METHODS: [&str; 9] = [
     "max",
     "min",
     "wrapping_add",
@@ -85,8 +85,8 @@ pub(super) fn check_for_loop(
         if range_mentions_ident(view, for_idx + 1, body_open, acc.name) {
             continue;
         }
-        let matched = matches_monoid_stmt(view, body_open + 1, body_close, acc.name)
-            || matches_if_monoid_stmt(view, body_open + 1, body_close, acc.name);
+        let matched = matches_fold_stmt(view, body_open + 1, body_close, acc.name)
+            || matches_if_fold_stmt(view, body_open + 1, body_close, acc.name);
         if !matched {
             continue;
         }
@@ -183,10 +183,10 @@ fn range_has_float_hint(view: &View<'_, '_>, from: usize, to: usize) -> bool {
     false
 }
 
-/// Matches a single pure monoid update statement across `from..to`:
+/// Matches a single pure fold update statement across `from..to`:
 /// - `<acc> += <rhs>[;]` (or `*=`, `|=`, `&=`, `^=`)
-/// - `<acc> = <acc>.<monoid_method>(<arg>)[;]`
-fn matches_monoid_stmt(view: &View<'_, '_>, from: usize, to: usize, acc: &str) -> bool {
+/// - `<acc> = <acc>.<fold_method>(<arg>)[;]`
+fn matches_fold_stmt(view: &View<'_, '_>, from: usize, to: usize, acc: &str) -> bool {
     if from + 3 >= to || !view.is_ident(from, acc) {
         return false;
     }
@@ -218,7 +218,7 @@ fn matches_monoid_stmt(view: &View<'_, '_>, from: usize, to: usize, acc: &str) -
         && !view.pair(from + 1, b'=', b'>')
         && view.is_ident(from + 2, acc)
         && view.punct(from + 3, b'.')
-        && view.ident(from + 4).is_some_and(|method| MONOID_METHODS.contains(&method))
+        && view.ident(from + 4).is_some_and(|method| FOLD_METHODS.contains(&method))
         && view.punct(from + 5, b'(')
     {
         let Some(close) = view.closing(from + 5) else { return false };
@@ -232,8 +232,8 @@ fn matches_monoid_stmt(view: &View<'_, '_>, from: usize, to: usize, acc: &str) -
     false
 }
 
-/// Matches `from..to` consisting solely of `if <pure_cond> { <monoid_stmt> }[;]` (no `else`).
-fn matches_if_monoid_stmt(view: &View<'_, '_>, from: usize, to: usize, acc: &str) -> bool {
+/// Matches `from..to` consisting solely of `if <pure_cond> { <fold_stmt> }[;]` (no `else`).
+fn matches_if_fold_stmt(view: &View<'_, '_>, from: usize, to: usize, acc: &str) -> bool {
     if view.is_ident(from + 1, "let") {
         return false;
     }
@@ -245,7 +245,7 @@ fn matches_if_monoid_stmt(view: &View<'_, '_>, from: usize, to: usize, acc: &str
     {
         return false;
     }
-    matches_monoid_stmt(view, then_open + 1, then_close, acc)
+    matches_fold_stmt(view, then_open + 1, then_close, acc)
 }
 
 #[cfg(test)]
@@ -286,7 +286,7 @@ mod tests {
     }
 
     #[test]
-    fn flags_integer_and_monoid_accumulator_loops() {
+    fn flags_integer_accumulator_loops() {
         assert!(
             found(
                 R,
@@ -331,6 +331,23 @@ mod tests {
         assert!(out.list.len() == 1);
         let msg = message(&only, src, &out, &out.list[0]);
         assert!(msg.as_str().contains(".iter().fold("), "msg: {}", msg.as_str());
+    }
+
+    #[test]
+    fn signed_saturation_requires_an_ordered_fold() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let only = RuleSet::only(&[R]);
+        for text in [
+            "fn f(xs: &[i8]) { let mut a = 0i8; for &x in xs { a = a.saturating_add(x); } }",
+            "fn f(xs: &[i8]) { let mut a = 1i8; for &x in xs { if x != 0 { a = a.saturating_mul(x); } } }",
+        ] {
+            let mut out = Findings::new_in(alloc);
+            assert!(lint(&only, &Unit { text, holes: &[], scope: FILE }, alloc, &mut out).is_ok());
+            let [finding] = out.list.as_slice() else { panic!("expected one fold for {text}") };
+            let msg = message(&only, text, &out, finding);
+            assert!(msg.as_str().contains(".iter().fold("));
+            assert!(!msg.as_str().contains("`reduce`"));
+        }
     }
 
     #[test]

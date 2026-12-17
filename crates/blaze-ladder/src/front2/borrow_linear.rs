@@ -273,7 +273,9 @@ impl LinearView<'_, '_> {
         }
         let lookup = |shape: tc::Shape| self.s.drop_with_for(shape);
         let mut needs = guard(Vec::new(), alloc);
-        drop_with::resolve_all_needs(&lookup, self.store_tys, work_tys.view(), ty, &mut needs.0);
+        let Ok(()) = drop_with::resolve_all_needs(&lookup, self.store_tys, work_tys, ty, &mut needs.0) else {
+            return None;
+        };
         if !needs.0.is_empty() {
             // Resolve each leaf separately. A blocked or moved inner binding still shadows.
             let mut binding = None;
@@ -336,12 +338,13 @@ impl LinearView<'_, '_> {
                         }
                         let root = core::cell::Cell::new(true);
                         needs.0.clear();
-                        drop_with::resolve_all_needs(
+                        let Ok(()) = drop_with::resolve_all_needs(
                             &|shape| if root.replace(false) { core::slice::from_ref(pattern) } else { lookup(shape) },
-                            self.store_tys, work_tys.view(), ty, &mut needs.0,
-                        );
-                        if needs.0.iter().any(|n| n.kind == selected.kind && n.subst == selected.subst
-                            && drop_with::ptys_equal(self.store_tys, n.base_pat, self.store_tys, selected.base_pat, 0))
+                            self.store_tys, work_tys, ty, &mut needs.0,
+                        ) else {
+                            return None;
+                        };
+                        if needs.0.iter().any(|n| n.same_context(&selected, self.store_tys, work_tys.view()))
                         {
                             return None;
                         }
@@ -809,16 +812,17 @@ pub(super) fn summaries<'n, 'a, S: NamesSource<'n>>(
                 for &imp in impl_keys.iter() {
                     if let Some(h) = r.store.impls.get(&imp).filter(|h| h.trait_ == Some(dw_tr)) {
                         let clauses = r.store.preds.get(&imp).map(|p| p.clauses.as_slice()).unwrap_or(&[]);
-                        if let Some(pat) = drop_with::extract_pattern(
+                        let pat = drop_with::extract_pattern(
                             dw_tr,
                             store_tys,
                             h.generics,
                             h.self_ty,
                             h.trait_args,
                             clauses,
-                        ) {
-                            g.s.drop_with_patterns.push(pat);
-                        }
+                        ).map_err(|error| FactUnread::Table {
+                            item: Some(imp), what: "DropWith pattern", error,
+                        })?;
+                        g.s.drop_with_patterns.push(pat);
                     }
                 }
                 let count = u32::try_from(g.s.drop_with_patterns.len()).map_err(|_| bound)? - start;
@@ -1556,9 +1560,10 @@ mod tests {
                     generics: 3, self_ty: pattern, ctx_ty: c, delegates,
                 });
             }
-            drop_with::resolve_all_needs(
-                &|shape| s.drop_with_for(shape), store.view(), store.view(), bad, &mut needs.0,
-            );
+            let mut work = crate::must_ok(tc::PortableTys::over(&store, alloc), "body types");
+            crate::must_ok(drop_with::resolve_all_needs(
+                &|shape| s.drop_with_for(shape), store.view(), &mut work, bad, &mut needs.0,
+            ), "resolve result delegates");
         }
         assert_eq!(!needs.0.is_empty(), direct);
         let view = LinearView { s: &s, regions: None, using_params: &[], store_tys: store.view(), resolution: RefCell::new(None) };

@@ -46,6 +46,7 @@ use blaze_id::ItemKey as LibKey;
 use blaze_ids::ContentId;
 use blaze_own::{Alloc, String};
 use crate::guarded::OwnedVec;
+use blaze_ty::TargetLayout;
 use blaze_typeck as tc;
 use blaze_typeck::{PNode, Shape};
 
@@ -414,12 +415,15 @@ pub fn need_key(trait_: LibKey, self_: QSelf, name: &str, scratch: Alloc<'_>) ->
     blaze_id::ItemKey(ContentId(bytes))
 }
 
+/// A leaf's bits must be interpreted at the declaration's pointer width.
+pub type LeafTy = (PNode, TargetLayout);
+
 /// The asked leaves and what was learned of them, kept with the heads (`Maps::qpaths`).
 pub struct Table {
     /// Every leaf asked, in asking order; one is asked once.
     asked: OwnedVec<'static, QAsk>,
     /// The type of each answered leaf's value (its bits are in `Maps::const_bits`).
-    tys: OwnedVec<'static, (LibKey, PNode)>,
+    tys: OwnedVec<'static, (LibKey, LeafTy)>,
     /// The leaves being answered now, outermost first.
     running: [Option<LibKey>; MOST_NESTED],
 }
@@ -447,7 +451,7 @@ impl Table {
     }
 
     /// The type of the answered leaf `need`.
-    pub fn ty(&self, need: LibKey) -> Option<PNode> {
+    pub fn ty(&self, need: LibKey) -> Option<LeafTy> {
         self.tys.as_slice().iter().find(|(k, _)| *k == need).map(|&(_, t)| t)
     }
 
@@ -524,8 +528,11 @@ fn push_dec(out: &mut String<Alloc<'_>>, mut v: u128) {
 /// holds them) as a typed literal expression: `4usize`, `true`, `'\u{41}'`, and a negative
 /// integer as `(-127i8 - 1i8)` (every literal in it is in range: the Reference, "Integer
 /// literal expressions"). `false` for a type that is not `bool`, `char` or an integer.
-pub(super) fn push_literal(out: &mut String<Alloc<'_>>, ty: PNode, bits: u128) -> bool {
+pub(super) fn push_literal(out: &mut String<Alloc<'_>>, ty: PNode, bits: u128, layout: TargetLayout) -> bool {
     let Some(prim) = prim_name(ty) else { return false };
+    if super::consts::is_pointer_int(ty) && bits >> layout.ptr_bits() != 0 {
+        return false;
+    }
     match ty {
         PNode::Bool => out.push_str(if bits & 1 == 1 { "true" } else { "false" }),
         PNode::Char => {
@@ -548,16 +555,8 @@ pub(super) fn push_literal(out: &mut String<Alloc<'_>>, ty: PNode, bits: u128) -
             out.push_str(prim);
         }
         PNode::Int(t) => {
-            let width = match t {
-                tc::IntTy::I8 => 8u32,
-                tc::IntTy::I16 => 16,
-                tc::IntTy::I32 => 32,
-                // `isize` is 64 bits on every target blaze builds for (types.rs `end_value`).
-                tc::IntTy::I64 | tc::IntTy::Isize => 64,
-                tc::IntTy::I128 => 128,
-                tc::IntTy::Bits(b) => u32::from(b.get()),
-            };
-            let shift = 128 - width;
+            let Ok(ptr_bits) = u8::try_from(layout.ptr_bits()) else { return false };
+            let shift = i128::BITS - u32::from(t.bit_width(ptr_bits));
             let value = i128::from_le_bytes((bits << shift).to_le_bytes()) >> shift;
             if value < 0 {
                 // -(|v| - 1) - 1: `|v| - 1` is at most the type's maximum.
@@ -580,6 +579,30 @@ pub(super) fn push_literal(out: &mut String<Alloc<'_>>, ty: PNode, bits: u128) -
         | PNode::Foreign(..) => return false,
     }
     true
+}
+
+#[cfg(test)]
+#[test]
+fn pointer_literals_use_the_declaration_width() {
+    use blaze_ty::PtrBytes;
+
+    let sign = 1u128 << 31;
+    let signed = PNode::Int(tc::IntTy::Isize);
+    let unsigned = PNode::Uint(tc::UintTy::Usize);
+    let narrow = TargetLayout::new(PtrBytes::B4);
+    let wide = TargetLayout::new(PtrBytes::B8);
+    for (layout, ty, want) in [
+        (narrow, signed, "(-2147483647isize - 1isize)"),
+        (wide, signed, "2147483648isize"),
+        (narrow, unsigned, "2147483648usize"),
+    ] {
+        let mut out = String::new_in(Alloc::global());
+        assert!(push_literal(&mut out, ty, sign, layout));
+        assert_eq!(out.as_str(), want);
+    }
+    let mut out = String::new_in(Alloc::global());
+    assert!(!push_literal(&mut out, unsigned, 1u128 << 32, narrow));
+    assert!(out.is_empty());
 }
 
 /// The ground `Self` a resolved type path names, if it is one a leaf is answered for.
@@ -653,11 +676,11 @@ pub fn substitute_mapped<'a, 'h, H: Heads + ?Sized>(
         };
         let need = need_key(tr.key, self_, leaf.name, alloc);
         if let Some(bits) = heads.const_bits(need) {
-            let Some(ty) = heads.qpath_ty(need) else { return Ok(None) };
+            let Some((ty, layout)) = heads.qpath_ty(need) else { return Ok(None) };
             let Some(before) = text.get(copied..leaf.start) else { return Ok(None) };
             out.push_str(before);
             let sub_start = out.len();
-            if !push_literal(&mut out, ty, bits) {
+            if !push_literal(&mut out, ty, bits, layout) {
                 return Ok(None);
             }
             let sub_end = out.len();
@@ -771,7 +794,7 @@ pub fn eval_asked<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, c: LibKey)
 
 /// Prepares the trait head, members, and impl candidates for one qualified leaf, returning
 /// `(declared_const_key, self_node, const_prim_ty)`.
-fn prepare_one<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, need_lib: LibKey, trait_lib: LibKey, self_: QSelf, name: &str) -> Result<(tc::ItemKey, PNode, PNode), ConstFail> {
+fn prepare_one<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, need_lib: LibKey, trait_lib: LibKey, self_: QSelf, name: &str) -> Result<(tc::ItemKey, PNode, LeafTy), ConstFail> {
     let need = checker_of(need_lib);
     let trait_ = r.keys.item(trait_lib).map_err(|clash| ConstFail::QPathKey { need, clash })?;
     let wrap = |error| ConstFail::Check { item: need, error };
@@ -807,11 +830,11 @@ fn prepare_one<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, need_lib: Lib
     // `Fill::Impls`), so the impls `impl_const` scans are the ones a body's goal would see.
     // A constant's value is evaluated at ground arguments: the whole program's impls.
     make_for(r, Fill::Impls(trait_, shape, super::buckets::Seen::Program), need).map_err(wrap)?;
-    Ok((declared, self_node, ty))
+    Ok((declared, self_node, (ty, super::consts::defining_layout(r, declared)?)))
 }
 
 /// Selects and evaluates one leaf: its value's bits and its type.
-fn eval_one<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, need_lib: LibKey, trait_lib: LibKey, self_: QSelf, name: &str) -> Result<(u128, PNode), ConstFail> {
+fn eval_one<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, need_lib: LibKey, trait_lib: LibKey, self_: QSelf, name: &str) -> Result<(u128, LeafTy), ConstFail> {
     let need = checker_of(need_lib);
     let (declared, self_node, ty) = prepare_one(r, need_lib, trait_lib, self_, name)?;
     let Some((consts, prepared)) = r.consts.take() else { return Err(ConstFail::Nested { item: need, shown: super::check::key_shown(r, need) }) };
