@@ -1,12 +1,12 @@
 //! corpus: pure-Blaze `tmpfs`-isolated crates.io corpus runner with resumable JSONL checkpointing,
 //! bounded `tmpfs` budget enforcement, and Pareto failure-cluster reporting.
 //!
-//! Workspaces and logs live under a dedicated scratch root. Named suites share the host Blaze
-//! store by default, while isolated runs keep their store inside tmpfs.
+//! Workspaces and logs live under a dedicated scratch root. Runs share the host Blaze
+//! store by default. Isolated runs keep their store inside tmpfs.
 //!
 //!     blaze run -q -p scripts --bin corpus -- '{"source": "harness", "blaze": "/tmp/inst/bin/blaze"}'
-//!     blaze run -q -p scripts --bin corpus -- --source top --limit 100 --jobs 8 --timeout-secs 60
-//!     blaze run -q -p scripts --bin corpus -- --source local-cache --limit 50 --kind check
+//!     blaze run -q -p scripts --bin corpus -- --source top
+//!     blaze run -q -p scripts --bin corpus -- --source local-cache --limit 50 --no-promote
 //!     blaze run -q -p scripts --bin corpus -- selftest
 
 // `#[expect(blaze::..)]` names a blaze lint; inert under rustc.
@@ -24,48 +24,61 @@ const DOC: &str = r#"corpus: Blaze ecosystem compatibility and blast-radius repo
 Typed JSON fields (rule 42, unknown fields refused) / equivalent CLI flags:
 
     source          "harness" | "top" | "local-cache" | "list" (default "harness", or "list" if list set)
-    limit           optional max crate count (default 100 for "top"/"local-cache", all for "harness"/"list")
+    limit           optional max crate count (default 500 for "top"/"local-cache", all for "harness"/"list")
     list            optional path to crate list file (JSON or `<name> <version>` lines; overrides `<root>/top-N.txt` cache)
     harness_path    path to harness corpus.json (default "harness/corpus.json"; CLI: --harness)
     local_cache     read-only registry/cache under CARGO_HOME or $HOME/.cargo (CLI: --local-cache)
-    kind            "check" | "test" (default "check"; CLI: --kind; "check" checks lib/bin bodies without #[cfg(test)]/dev-deps)
-    mode            "auto" | "wrapper" | "unpack" (default "auto"; CLI: --mode)
+    kind            "check" | "build" | "test" for single-stage runs (default "check", --kind)
+    order           "curriculum" (default, small leaves first) | "downloads" | "fastest" (--order)
+    promote         check, build, then test registry crates (default true, --promote | --no-promote)
+    hermetic_tests  prefer library tests, fail fast, skip network cases (default true,
+                    --hermetic-tests | --no-hermetic-tests)
+    mode            "auto" | "wrapper" | "unpack" (default "auto"; CLI: --mode). Wrappers stop at build.
     blaze           path to blaze binary (default "blaze"; CLI: --blaze)
     root            scratch root strictly under /tmp/ or /dev/shm/ (default "/tmp/blaze-corpus-run"; CLI: --root)
     jobs            concurrent crate workers 1..=64 (default 8; CLI: --jobs)
     blaze_workers   --workers per blaze subprocess 1..=64 (default 2; CLI: --blaze-workers)
     store_shards    number of sharded BLAZE_HOME stores 1..=64 (default 1; CLI: --store-shards)
-    timeout_secs    hard per-crate timeout in seconds 1..=3600 (default 60; CLI: --timeout-secs)
+    timeout_secs    time budget in seconds 1..=3600 (default 60, --timeout-secs)
+    stall_secs      kill after continuous inactivity for 2..=3600 seconds (default 15, --stall-secs)
+                    minimum allows for whole-second ps CPU time and sampling jitter
     max_tmpfs_gib   tmpfs budget ceiling in GiB 1..=120 before gc/halt (default 32; CLI: --max-tmpfs-gib)
-    checkpoint      resumable JSONL checkpoint path (default "<root>/checkpoint.jsonl"; CLI: --checkpoint)
+    checkpoint      flat JSONL results (--checkpoint). DAG runs resume from the ledger and can also export this file.
     report          optional Markdown Pareto report output path (CLI: --report)
     offline         pass --offline to blaze (default false; CLI: --offline)
-    warm_toolchain  run `blaze warm-toolchain` once before fanning out (default true; CLI: --no-warm)
+    warm_toolchain  warm the flat suite toolchain once before fanning out (default true; CLI: --no-warm)
     suite           optional "flagship" | "crater" | "rustc-suites" (CLI: --suite)
-    shared_store    default true for named suites, false otherwise (CLI: --shared-store | --isolated-store)
+    shared_store    reuse the host store (default true, --shared-store | --isolated-store)
     blaze_home      optional shared store home (default $BLAZE_HOME or $HOME/.blaze; CLI: --blaze-home)
     flagship_manifest path to pinned repos (default "tools/corpus-flagship.txt"; CLI: --flagship-manifest)
     fuel_limit      BLAZE_FUEL_LIMIT for child binaries that support it (default 1000000; CLI: --fuel)
     json_report     optional structured report path (CLI: --json-report)
-    baseline        optional previous JSON report to diff and use for scheduling (CLI: --baseline)
+    baseline        previous JSON report or DAG ledger JSONL for comparison (--baseline).
+                    DAG scheduling and checkpoint reuse use the run's ledger independently.
     rustc_repos_dir optional checkout directory (default "<root>/rustc-suites"; CLI: --rustc-repos-dir)
     only            array of names or exact name@version selectors (CLI: repeat --only)
-    iteration       "frontier" | "cluster" | "repros-only" | "full-sweep" (default "full-sweep";
-                    CLI: --frontier, --failed-only, --cluster <id>, --repros-only, --full-sweep)
+    dag             opt flagship or rustc-suites into DAG execution (--dag). Registry runs always use it.
+    rerun           retry failures and recheck passes if the compiler changed (default false, --rerun)
+    ratchet         regression summary path, JSON for .json or blaze-tab otherwise (--ratchet)
+                    --rerun and --ratchet fail on correctness regressions after writing reports
+    fix_queue       ranked fixes (default "<root>/fix-queue.json", --fix-queue)
+    clusters_tab    ranked clusters (default "<root>/clusters.tab", --clusters-tab)
+    iteration       "frontier" | "cluster" | "repros-only" | "full-sweep" (default frontier with history,
+                    full sweep otherwise). Use --frontier, --failed-only, --cluster <id>, --repros-only, --full-sweep.
     cluster         cluster ID, required for cluster iteration
     top             select the top N registry crates, 1..=5000 (CLI: --top)
     sync_mirror     populate missing archives in this directory (CLI: --sync-mirror)
     mirror          consult this archive and top-list cache first (CLI: --mirror)
-    ledger          JSONL history (default "<root>/ledger.jsonl" for iteration runs; CLI: --ledger)
-    target_layer    "l0" | "l1" | "l2" | "l3" | "l4" (default from kind; CLI: --target-layer)
+    ledger          JSONL history (default "<root>/ledger.jsonl" for DAG runs, --ledger)
+    target_layer    "l0" | "l1" | "l2" | "l3" | "l4" (default l4 for promotion, else from kind, --target-layer)
     max_ms_per_kloc, min_anomaly_ms, max_rss_mb_per_kloc, min_anomaly_rss_mb, timeout_ms
-                    anomaly thresholds and per-crate deadline (CLI: same names with hyphens)
-    shrink          minimize the highest blast-radius clusters (CLI: --shrink)
+                    anomaly thresholds and time budget (use hyphens in CLI flags)
+    shrink          minimize highest blast-radius clusters (default true, --shrink | --no-shrink)
     shrink_top      number of clusters to minimize (default 5; CLI: --shrink-top)
     repro_dir       source reproducer directory (default "tests/corpus_regressions"; CLI: --repro-dir)
     require_valid_rust  require syntax and, with ref_rustc, reference acceptance (default true;
                         CLI: --require-valid-rust | --no-require-valid-rust)
-    ref_rustc       optional reference compiler executable (CLI: --ref-rustc)
+    ref_rustc       optional reference compiler for self-contained crates (--ref-rustc)
 "#;
 
 use std::{
@@ -106,6 +119,16 @@ mod perses;
 mod scheduler;
 #[path = "corpus/driver.rs"]
 mod driver;
+#[path = "corpus/promotion.rs"]
+mod promotion;
+#[path = "corpus/watchdog.rs"]
+mod watchdog;
+#[path = "corpus/ratchet.rs"]
+mod ratchet;
+#[path = "corpus/rerun.rs"]
+mod rerun;
+#[path = "corpus/ladder_cases.rs"]
+mod ladder_cases;
 #[cfg(test)]
 #[path = "corpus/tests.rs"]
 mod harness_tests;
@@ -134,7 +157,7 @@ const DEFAULT_TIMEOUT_SECS: u64 = 60;
 const MAX_TIMEOUT_SECS: u64 = 3600;
 const DEFAULT_MAX_TMPFS_GIB: u64 = 32;
 const MAX_TMPFS_GIB: u64 = 120;
-const DEFAULT_TOP_LIMIT: usize = 100;
+const DEFAULT_TOP_LIMIT: usize = 500;
 const DEFAULT_FUEL_LIMIT: u64 = 1_000_000;
 const MAX_FUEL_LIMIT: u64 = 1_000_000_000;
 const DEFAULT_FLAGSHIP_MANIFEST: &str = "tools/corpus-flagship.txt";
@@ -196,13 +219,25 @@ impl Source {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Check,
+    Build,
     Test,
 }
 
 impl Kind {
+    fn from_target(layer: ledger::PassLayer) -> Self {
+        use ledger::PassLayer;
+        match layer {
+            PassLayer::None | PassLayer::L0ParseZir | PassLayer::L1ExpandResolve
+            | PassLayer::L2CheckTypeckBorrow => Self::Check,
+            PassLayer::L3Codegen => Self::Build,
+            PassLayer::L4TestParity => Self::Test,
+        }
+    }
+
     fn as_str(self) -> &'static str {
         match self {
             Kind::Check => "check",
+            Kind::Build => "build",
             Kind::Test => "test",
         }
     }
@@ -210,6 +245,7 @@ impl Kind {
     fn parse(s: &str) -> Option<Kind> {
         match s {
             "check" => Some(Kind::Check),
+            "build" => Some(Kind::Build),
             "test" => Some(Kind::Test),
             _ => None,
         }
@@ -321,7 +357,7 @@ impl Default for Args {
         Args {
             harness: driver::HarnessOptions::default(),
             suite: None,
-            shared_store: false,
+            shared_store: true,
             blaze_home: None,
             flagship_manifest: PathBuf::from(DEFAULT_FLAGSHIP_MANIFEST),
             fuel_limit: DEFAULT_FUEL_LIMIT,
@@ -379,6 +415,15 @@ impl Args {
 
 impl Input for Args {
     const FIELDS: &'static [&'static str] = &[
+        "dag",
+        "order",
+        "promote",
+        "hermetic_tests",
+        "rerun",
+        "ratchet",
+        "fix_queue",
+        "clusters_tab",
+        "stall_secs",
         "iteration",
         "cluster",
         "top",
@@ -464,7 +509,7 @@ impl Input for Args {
 
         let harness_path = PathBuf::from(f.str("harness_path", Some(DEFAULT_HARNESS_PATH))?);
         let local_cache = optional_input_path(f, "local_cache")?.unwrap_or_default();
-        let kind_raw = f.one_of("kind", &["check", "test"], Some("check"))?;
+        let kind_raw = f.one_of("kind", &["check", "build", "test"], Some("check"))?;
         let kind = Kind::parse(&kind_raw)
             .ok_or_else(|| InputError(format!("{} is invalid: {kind_raw}", f.at("kind"))))?;
         let mode_raw = f.one_of("mode", &["auto", "wrapper", "unpack"], Some("auto"))?;
@@ -510,11 +555,10 @@ impl Input for Args {
         let offline = f.bool("offline", Some(false))?;
         let warm_toolchain = f.bool("warm_toolchain", Some(true))?;
 
-        let default_shared = suite.is_some() || harness.prefers_shared_store();
         Ok(Args {
             harness,
             suite,
-            shared_store: f.bool("shared_store", Some(default_shared))?,
+            shared_store: f.bool("shared_store", Some(true))?,
             blaze_home: optional_input_path(f, "blaze_home")?,
             flagship_manifest: input_path(
                 f.str("flagship_manifest", Some(DEFAULT_FLAGSHIP_MANIFEST))?,
@@ -668,7 +712,6 @@ fn parse_cli_flags(argv: &[String]) -> Result<Args, String> {
     let mut args = Args::default();
     let mut source_set = false;
     let mut jobs_set = false;
-    let mut shared_store = None;
     let mut i = 0usize;
     while let Some(flag) = argv.get(i).map(String::as_str) {
         let next_val = |idx: &mut usize, name: &str| -> Result<String, String> {
@@ -681,8 +724,8 @@ fn parse_cli_flags(argv: &[String]) -> Result<Args, String> {
         }
         match flag {
             "--suite" => args.suite = Some(Suite::parse(&next_val(&mut i, flag)?)?),
-            "--shared-store" => shared_store = Some(true),
-            "--isolated-store" => shared_store = Some(false),
+            "--shared-store" => args.shared_store = true,
+            "--isolated-store" => args.shared_store = false,
             "--blaze-home" => args.blaze_home = Some(input_path(next_val(&mut i, flag)?, flag)?),
             "--flagship-manifest" => {
                 args.flagship_manifest = input_path(next_val(&mut i, flag)?, flag)?
@@ -725,7 +768,7 @@ fn parse_cli_flags(argv: &[String]) -> Result<Args, String> {
             "--kind" => {
                 let v = next_val(&mut i, "--kind")?;
                 args.kind = Kind::parse(&v)
-                    .ok_or_else(|| format!("--kind must be check|test, not {v:?}"))?;
+                    .ok_or_else(|| format!("--kind must be check|build|test, not {v:?}"))?;
             }
             "--mode" => {
                 let v = next_val(&mut i, "--mode")?;
@@ -799,8 +842,6 @@ fn parse_cli_flags(argv: &[String]) -> Result<Args, String> {
     if !jobs_set {
         args.jobs = suite_jobs(args.suite);
     }
-    args.shared_store =
-        shared_store.unwrap_or(args.suite.is_some() || args.harness.prefers_shared_store());
     args.root = validate_tmpfs_root(&args.root)?;
     if args.source == Source::List && args.list.is_none() {
         return Err("--list <path> is required when --source list is selected".to_owned());
@@ -921,6 +962,25 @@ impl CrateSpec {
         format!("{}@{}", self.name, self.version)
     }
 
+    /// Keep the compressed-size proxy out of measured LOC and resource reports.
+    /// Zero asks the scheduler to use the separate package weight.
+    fn schedule_loc(&self, prior_loc: u64) -> u64 {
+        if prior_loc != 0 {
+            return prior_loc;
+        }
+        let Some(path) = &self.tarball else { return 0 };
+        match std::fs::metadata(path) {
+            Ok(meta) => (meta.len() / 40).max(1),
+            Err(error) => {
+                write_stderr(&format!(
+                    "{SCRIPT}: cannot estimate size of {}: {error}, using package weight\n",
+                    path.display(),
+                ));
+                0
+            }
+        }
+    }
+
     fn registry(name: String, version: String, tarball: Option<PathBuf>) -> Self {
         Self {
             estimated_weight: estimate_crate_weight(&name),
@@ -1029,12 +1089,32 @@ fn load_flagship_manifest(path: &Path) -> Result<Vec<FlagshipRepo>, String> {
     parse_flagship_manifest(&text).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-fn schedule_lpt<T, W, K>(items: &mut [T], weight_of: W, tie_key: K)
-where
-    W: Fn(&T) -> u64,
-    K: Fn(&T) -> (&str, &str),
-{
-    items.sort_by(|a, b| weight_of(b).cmp(&weight_of(a)).then_with(|| tie_key(a).cmp(&tie_key(b))));
+fn schedule_flat(
+    pending: Vec<CrateSpec>,
+    order: scheduler::ScheduleOrder,
+    baseline: &[CrateResult],
+) -> Vec<CrateSpec> {
+    let prior: BTreeMap<_, _> = baseline
+        .iter()
+        .map(|row| ((row.name.as_str(), row.version.as_str()), row.wall_ms))
+        .collect();
+    // Enumerate before sorting to retain the source's download rank after checkpoint filtering.
+    let mut ranked: Vec<_> = pending
+        .into_iter()
+        .enumerate()
+        .map(|(download_rank, spec)| {
+            let meta = scheduler::CrateScheduleMeta {
+                loc: spec.schedule_loc(0),
+                prior_elapsed_ms: prior.get(&(spec.name.as_str(), spec.version.as_str())).copied()
+                    .filter(|ms| *ms != 0),
+                download_rank,
+                weight: spec.estimated_weight,
+            };
+            ((order.key(0, &meta), spec.id()), spec)
+        })
+        .collect();
+    ranked.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    ranked.into_iter().map(|(_, spec)| spec).collect()
 }
 
 fn estimate_crate_weight(name: &str) -> u64 {
@@ -1050,9 +1130,61 @@ fn estimate_crate_weight(name: &str) -> u64 {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Checkpoint {
+    kind: Kind,
+    blaze_binary_digest: String,
+    rev: String,
+    execution_profile: String,
+}
+
+impl Checkpoint {
+    fn profile(spec: &CrateSpec, args: &Args) -> String {
+        match &spec.project {
+            Some(Project::Flagship(repo)) => {
+                // Frame each field independently, retaining argument order and non-UTF8 values.
+                let mut hash = blaze_sha256::Sha256::new();
+                let mut field = |tag: u8, bytes: &[u8]| {
+                    hash.update(&[tag]).update(&bytes.len().to_le_bytes()).update(bytes);
+                };
+                field(0, repo.rev.as_bytes());
+                for arg in &repo.check_args {
+                    field(1, arg.as_bytes());
+                }
+                for (key, value) in &repo.env {
+                    field(2, key.as_bytes());
+                    field(3, value.as_encoded_bytes());
+                }
+                format!("{} flagship={}", driver::execution_profile(args), blaze_hex::Hex(&hash.finish()))
+            }
+            // Mutable local files and archives have no content proof.
+            Some(Project::Ui(_) | Project::Glacier(_) | Project::Perf(_)) => String::new(),
+            None if spec.tarball.is_some() || args.harness.mirror_dir().is_some()
+                || spec.version == "local" => String::new(),
+            None => driver::execution_profile(args),
+        }
+    }
+
+    fn new(spec: &CrateSpec, args: &Args, digest: &str) -> Self {
+        let rev = match &spec.project {
+            Some(Project::Flagship(repo)) => &repo.rev,
+            Some(Project::Ui(_) | Project::Glacier(_) | Project::Perf(_)) | None => &spec.version,
+        };
+        Self {
+            kind: Kind::from_target(driver::effective_target_layer(args)),
+            blaze_binary_digest: digest.to_owned(),
+            rev: rev.clone(),
+            execution_profile: Self::profile(spec, args),
+        }
+    }
+}
+
 /// One completed crate checkpoint row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CrateResult {
+    fail_kind: Option<ledger::FailKind>,
+    stages: Option<ledger::StageEvidence>,
+    checkpoint: Option<Checkpoint>,
     name: String,
     version: String,
     status: Status,
@@ -1065,6 +1197,11 @@ struct CrateResult {
 }
 
 impl CrateResult {
+    fn reusable_for(&self, identity: &Checkpoint) -> bool {
+        // A local checkout has no immutable revision.
+        !identity.execution_profile.is_empty() && self.checkpoint.as_ref() == Some(identity)
+    }
+
     fn to_json_line(&self) -> String {
         json::to_string(&self.to_json_value())
     }
@@ -1082,6 +1219,18 @@ impl CrateResult {
         obj.put("rss_bytes", json::of(&self.rss_bytes));
         obj.put("first_error", json::text(&self.first_error));
         obj.put("signature", json::text(&self.signature));
+        if let Some(failure) = &self.fail_kind {
+            obj.put("fail_kind", failure.to_json_value());
+        }
+        if let Some(stages) = self.stages {
+            stages.write(&mut obj);
+        }
+        if let Some(identity) = &self.checkpoint {
+            obj.put("kind", json::text(identity.kind.as_str()));
+            obj.put("blaze_binary_digest", json::text(&identity.blaze_binary_digest));
+            obj.put("rev", json::text(&identity.rev));
+            obj.put("execution_profile", json::text(&identity.execution_profile));
+        }
         Value::Map(obj)
     }
 
@@ -1124,7 +1273,22 @@ impl CrateResult {
         let rss_bytes = obj.get("rss_bytes").and_then(Value::as_u64).unwrap_or(0);
         let first_error = obj.get("first_error").and_then(Value::as_str).unwrap_or("").to_owned();
         let signature = obj.get("signature").and_then(Value::as_str).unwrap_or("").to_owned();
+        let checkpoint = obj.get("kind").and_then(Value::as_str).and_then(Kind::parse)
+            .map(|kind| {
+                let optional = |key: &str| {
+                    obj.get(key).and_then(Value::as_str).unwrap_or_default().to_owned()
+                };
+                Checkpoint {
+                    kind,
+                    blaze_binary_digest: optional("blaze_binary_digest"),
+                    rev: optional("rev"),
+                    execution_profile: optional("execution_profile"),
+                }
+            });
         Ok(CrateResult {
+            fail_kind: obj.get("fail_kind").map(ledger::FailKind::from_json_value).transpose()?,
+            stages: obj.get("pass_layer").map(|_| ledger::StageEvidence::read(obj)).transpose()?,
+            checkpoint,
             name,
             version,
             status,
@@ -1870,20 +2034,6 @@ fn parse_crate_tarball_filename(filename: &str) -> Option<(String, String)> {
     None
 }
 
-/// Simple numeric semver key for choosing the newest cached version per crate.
-fn semver_sort_key(ver: &str) -> (u64, u64, u64, bool, String) {
-    let (core, pre) = match ver.split_once('-') {
-        Some((c, p)) => (c, Some(p)),
-        None => (ver, None),
-    };
-    let mut parts = core.split('.');
-    let major = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-    let minor = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-    let patch = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-    // Stable releases sort after pre-releases of the same major.minor.patch.
-    (major, minor, patch, pre.is_none(), pre.unwrap_or("").to_owned())
-}
-
 /// Scans the local registry cache read-only for `*.crate` tarballs.
 fn load_local_cache_crates(
     cache_dir: &Path,
@@ -1916,8 +2066,8 @@ fn load_local_cache_crates(
                 };
                 let replace = match best.get(&name) {
                     None => true,
-                    Some((cur_ver, cur_path)) => semver_sort_key(&version)
-                        .cmp(&semver_sort_key(cur_ver))
+                    Some((cur_ver, cur_path)) => SemVer::parse(&version)
+                        .cmp(&SemVer::parse(cur_ver))
                         .then_with(|| cur_path.cmp(&path))
                         .is_gt(),
                 };
@@ -2053,7 +2203,26 @@ fn is_generic_summary_error(line: &str) -> bool {
 }
 
 fn is_fuel_exhaustion(lower: &str) -> bool {
-    lower.contains("fuel exhausted")
+    lower.lines().any(|line| {
+        !is_non_fatal_warning_line(line)
+            && (line.contains("fuel exhausted")
+                || line.contains("out of fuel")
+                || line.contains("exceeded fuel limit")
+                || line.contains("fuel limit exceeded"))
+    })
+}
+
+// A successful program may print arbitrary prose. Require a diagnostic prefix
+// on the same line, and never replace a terminating signal with a fuel error.
+fn fuel_failure(lower: &str, exit_code: i32) -> bool {
+    if exit_code < 0 || exit_code >= 128 {
+        return false;
+    }
+    lower.lines().map(str::trim_start).any(|line| {
+        (exit_code != 0 || line.starts_with("blaze:") || line.starts_with("error:")
+            || line.starts_with("error[") || line.starts_with("note:"))
+            && is_fuel_exhaustion(line)
+    })
 }
 
 /// Warnings that must never mask a compile or refusal error.
@@ -2094,7 +2263,7 @@ fn extract_first_error(combined: &str) -> String {
         if is_panic_or_crash_line(line) {
             if let Some(next) = signal_lines.get(idx + 1).filter(|next| {
                 line.contains("panicked at")
-                    && !next.starts_with("note:")
+                    && !ledger::is_diagnostic_note(next)
                     && !next.starts_with("stack backtrace:")
             }) {
                 return truncate_chars(
@@ -2168,6 +2337,10 @@ fn classify_status(ended: Ended, combined: &str, first_error: &str) -> (Status, 
         Ended::TimedOut { .. } => (Status::Timeout, -124),
         Ended::Exited(m) => {
             let clean = strip_ansi(combined);
+            let lower_all = clean.to_ascii_lowercase();
+            if fuel_failure(&lower_all, m.status) {
+                return (Status::CompileErr, m.status);
+            }
             if m.status == 0 {
                 return if clean.lines().any(is_panic_or_crash_line) {
                     (Status::CrashSignal, 0)
@@ -2175,11 +2348,7 @@ fn classify_status(ended: Ended, combined: &str, first_error: &str) -> (Status, 
                     (Status::Ok, 0)
                 };
             }
-            let lower_all = clean.to_ascii_lowercase();
-            let lower_first = first_error.to_ascii_lowercase();
-            if is_fuel_exhaustion(&lower_all) {
-                return (Status::Timeout, m.status);
-            }
+            let lower_first = first_error.lines().next().unwrap_or_default().trim().to_ascii_lowercase();
             if m.status < 0
                 || m.status >= 128
                 || is_panic_or_crash_line(first_error)
@@ -2190,10 +2359,17 @@ fn classify_status(ended: Ended, combined: &str, first_error: &str) -> (Status, 
             {
                 return (Status::CrashSignal, m.status);
             }
-            if is_fetch_error(&lower_first) || is_fetch_error(&lower_all) {
+            if ledger::has_compiler_error(&lower_all) || ledger::has_compiler_error(&lower_first)
+                || lower_first.starts_with("note:") || lower_first.starts_with("help:")
+            {
+                return (Status::CompileErr, m.status);
+            }
+            if is_fetch_error(&lower_first) {
                 return (Status::FetchErr, m.status);
             }
-            if is_platform_skip(&lower_first, &lower_all) {
+            if ledger::explicit_platform_error(&lower_first, std::env::consts::OS)
+                || is_platform_skip(&lower_first, std::env::consts::OS)
+            {
                 return (Status::SkippedPlatform, m.status);
             }
             (Status::CompileErr, m.status)
@@ -2202,38 +2378,32 @@ fn classify_status(ended: Ended, combined: &str, first_error: &str) -> (Status, 
 }
 
 fn is_fetch_error(lower: &str) -> bool {
-    lower.contains("failed to fetch")
-        || lower.contains("failed to download")
-        || lower.contains("sparse index")
-        || lower.contains("404 not found")
-        || lower.contains("connection refused")
-        || lower.contains("dns lookup")
-        || lower.contains("no matching package named")
-        || lower.contains("could not resolve")
-        || lower.contains("checksum mismatch")
-        || lower.contains("offline mode")
+    lower.contains("no matching package named")
+        || (lower.contains("failed to get") && lower.contains("as a dependency"))
+        || (["failed to fetch", "failed to download", "failed to update", "failed to clone",
+            "unable to update", "checksum mismatch", "offline mode"]
+            .iter().any(|marker| lower.contains(*marker))
+            && ["crates.io", "registry", "sparse index", "git repository", "git+", ".git",
+                "github.com/", "dependency", ".crate", "failed to download `"]
+                .iter().any(|source| lower.contains(*source)))
 }
 
-fn is_platform_skip(lower_first: &str, lower_all: &str) -> bool {
-    let has_compile_err_macro = lower_all.contains("compile_error!")
-        || lower_first.contains("only supported on")
-        || lower_first.contains("only compiles on")
-        || lower_first.contains("unsupported target")
-        || lower_first.contains("unsupported platform")
-        || lower_first.contains("unsupported os");
-    if !has_compile_err_macro {
-        return false;
-    }
-    lower_all.contains("windows")
-        || lower_all.contains("macos")
-        || lower_all.contains("darwin")
-        || lower_all.contains("wasm")
-        || lower_all.contains("redox")
-        || lower_all.contains("fuchsia")
-        || lower_all.contains("android")
-        || lower_all.contains("ios")
-        || lower_all.contains("target_os")
-        || lower_all.contains("target_arch")
+fn is_platform_skip(lower_first: &str, host_os: &str) -> bool {
+    // A foreign name in a crate or source path before the diagnostic is insufficient.
+    [
+        "only supported on",
+        "only compiles on",
+        "unsupported target",
+        "unsupported platform",
+        "unsupported os",
+    ]
+    .iter()
+    .any(|marker| {
+        lower_first.split_once(*marker).is_some_and(|(_, targets)| {
+            ledger::mentions_foreign_platform(targets, host_os)
+                && ledger::mentions_foreign_platform(lower_first, host_os)
+        })
+    })
 }
 
 /// Replaces path tokens, hex addresses, hashes, thread names, AST node indices, and backticked
@@ -2464,9 +2634,6 @@ fn normalize_signature(
 ) -> String {
     match status {
         Status::Ok => "ok".to_owned(),
-        Status::Timeout if is_fuel_exhaustion(&first_error.to_ascii_lowercase()) => {
-            "timeout: fuel exhausted".to_owned()
-        }
         Status::Timeout => format!("timeout: exceeded {timeout_secs}s"),
         Status::CrashSignal => {
             let norm = normalize_error_text(first_error);
@@ -2521,54 +2688,81 @@ struct SemVer {
 
 impl SemVer {
     fn parse(raw: &str) -> Option<SemVer> {
-        let no_build = raw.split_once('+').map_or(raw, |(a, _)| a);
+        let valid_identifiers = |text: &str, prerelease: bool| {
+            text.split('.').all(|id| {
+                !id.is_empty()
+                    && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                    && !(prerelease && id.len() > 1 && id.starts_with('0')
+                        && id.bytes().all(|b| b.is_ascii_digit()))
+            })
+        };
+        let no_build = match raw.split_once('+') {
+            Some((version, build)) if valid_identifiers(build, false) => version,
+            Some(_) => return None,
+            None => raw,
+        };
         let (core, pre) = match no_build.split_once('-') {
-            Some((c, p)) if !p.is_empty() => (c, Some(p.to_owned())),
-            Some(_) | None => (no_build, None),
+            Some((c, p)) if valid_identifiers(p, true) => (c, Some(p.to_owned())),
+            Some(_) => return None,
+            None => (no_build, None),
+        };
+        let number = |s: &str| {
+            if s.len() > 1 && s.starts_with('0') {
+                return None;
+            }
+            s.parse::<u64>().ok()
         };
         let mut parts = core.split('.');
-        let major = parts.next()?.parse::<u64>().ok()?;
-        let minor = parts.next().unwrap_or("0").parse::<u64>().ok()?;
-        let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+        let major = number(parts.next()?)?;
+        let minor = number(parts.next()?)?;
+        let patch = number(parts.next()?)?;
         if parts.next().is_some() {
             return None;
         }
         Some(SemVer { major, minor, patch, pre })
     }
 
-    fn cmp_tuple(&self) -> (u64, u64, u64, bool, &str) {
-        (self.major, self.minor, self.patch, self.pre.is_none(), self.pre.as_deref().unwrap_or(""))
-    }
-
     fn cmp_ver(&self, other: &SemVer) -> std::cmp::Ordering {
-        self.cmp_tuple().cmp(&other.cmp_tuple())
+        // Canonical numeric identifiers have no leading zeros. Compare by length
+        // then digits so even identifiers wider than u64 sort numerically.
+        fn key(id: &str) -> (bool, usize, &str) {
+            let numeric = id.bytes().all(|b| b.is_ascii_digit());
+            (!numeric, if numeric { id.len() } else { 0 }, id)
+        }
+        (self.major, self.minor, self.patch, self.pre.is_none())
+            .cmp(&(other.major, other.minor, other.patch, other.pre.is_none()))
+            .then_with(|| {
+                let a = self.pre.as_deref().unwrap_or("");
+                let b = other.pre.as_deref().unwrap_or("");
+                a.split('.').map(key).cmp(b.split('.').map(key))
+            })
+    }
+}
+
+impl Ord for SemVer {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.cmp_ver(other)
+    }
+}
+
+impl PartialOrd for SemVer {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
     }
 }
 
 /// Evaluates whether `ver` satisfies one Cargo SemVer requirement string (e.g. `^1.2`, `>=0.4, <2`, `~1.0.3`, `*`).
 fn semver_matches(req: &str, ver: &SemVer) -> bool {
-    let trimmed = req.trim();
-    if trimmed.is_empty() || trimmed == "*" {
-        return ver.pre.is_none();
-    }
-    let mut allow_pre = false;
-    let parts: Vec<&str> = trimmed.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
-    if parts.is_empty() {
-        return ver.pre.is_none();
-    }
-    for part in &parts {
-        if part.contains('-') {
-            allow_pre = true;
-        }
-    }
-    if ver.pre.is_some() && !allow_pre {
-        return false;
-    }
-    parts.iter().all(|part| comparator_matches(part, ver))
+    // Range membership and prerelease admission apply to the entire conjunction.
+    let mut admitted = ver.pre.is_none();
+    req.split(',')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .all(|part| comparator_matches(part, ver, &mut admitted))
+        && admitted
 }
 
-fn comparator_matches(raw: &str, ver: &SemVer) -> bool {
-    let s = raw.trim();
+fn comparator_matches(s: &str, ver: &SemVer, admitted: &mut bool) -> bool {
     if s == "*" {
         return true;
     }
@@ -2592,8 +2786,13 @@ fn comparator_matches(raw: &str, ver: &SemVer) -> bool {
 
     let no_build = rest.split_once('+').map_or(rest, |(a, _)| a);
     let (core, pre) = match no_build.split_once('-') {
-        Some((c, p)) if !p.is_empty() => (c, Some(p.to_owned())),
-        Some(_) | None => (no_build, None),
+        Some((core, _)) => {
+            let Some(target) = SemVer::parse(rest) else { return false };
+            *admitted |= (target.major, target.minor, target.patch)
+                == (ver.major, ver.minor, ver.patch);
+            (core, target.pre)
+        }
+        None => (no_build, None),
     };
     let nums: Vec<&str> = core.split('.').collect();
     let parse_num = |idx: usize| -> Option<u64> {
@@ -2678,6 +2877,7 @@ struct IndexDep {
     /// Actual crates.io package name.
     package: String,
     req: String,
+    target: Option<String>,
     optional: bool,
     default_features: bool,
     features: Vec<String>,
@@ -2745,6 +2945,7 @@ fn parse_sparse_index_ndjson(text: &str, expected: &str) -> Result<Vec<IndexVers
                     .unwrap_or(alias)
                     .to_owned();
                 let req = dm.get("req").and_then(Value::as_str).unwrap_or("*").to_owned();
+                let target = dm.get("target").and_then(Value::as_str).map(str::to_owned);
                 let optional = dm.get("optional").and_then(Value::as_bool).unwrap_or(false);
                 let default_features =
                     dm.get("default_features").and_then(Value::as_bool).unwrap_or(true);
@@ -2761,6 +2962,7 @@ fn parse_sparse_index_ndjson(text: &str, expected: &str) -> Result<Vec<IndexVers
                     alias: alias.to_owned(),
                     package,
                     req,
+                    target,
                     optional,
                     default_features,
                     features,
@@ -3910,7 +4112,7 @@ fn prepare_crate_workspace(
                     unpacked.display()
                 ));
             }
-            if kind == Kind::Check {
+            if kind != Kind::Test {
                 let raw_toml = std::fs::read_to_string(&manifest_path)
                     .map_err(|e| format!("failed to read {}: {e}", manifest_path.display()))?;
                 let stripped = strip_dev_and_extra_targets_from_toml(&raw_toml);
@@ -4299,7 +4501,9 @@ fn evaluate_ui_outcome(directives: &UiDirectives, ended: Ended, combined: &str) 
     }
     let first_error = extract_first_error(combined);
     let (status, code) = classify_status(ended, combined, &first_error);
-    if directives.expect_pass {
+    if directives.expect_pass
+        || (status == Status::CompileErr && fuel_failure(&strip_ansi(combined).to_ascii_lowercase(), code))
+    {
         return (status, code);
     }
     match status {
@@ -4320,7 +4524,9 @@ fn evaluate_ui_outcome(directives: &UiDirectives, ended: Ended, combined: &str) 
 
 fn evaluate_glacier_outcome(ended: Ended, combined: &str, first_error: &str) -> (Status, i32) {
     let (status, code) = classify_status(ended, combined, first_error);
-    if matches!(status, Status::CompileErr | Status::SkippedPlatform) {
+    if matches!(status, Status::CompileErr | Status::SkippedPlatform)
+        && !is_fuel_exhaustion(&first_error.to_ascii_lowercase())
+    {
         (Status::Ok, code)
     } else {
         (status, code)
@@ -4350,7 +4556,8 @@ fn rustc_suites_selftest() {
     );
     expect(
         SCRIPT,
-        evaluate_ui_outcome(&fail, ended(0), "") == (Status::CompileErr, 0),
+        evaluate_ui_outcome(&fail, ended(0), "") == (Status::CompileErr, 0)
+            && evaluate_ui_outcome(&fail, ended(0), "out of fuel") == (Status::CompileErr, 0),
         "UI unexpected pass",
     );
     let skipped = parse_ui_directives("//@ check-pass\n//@ aux-build: helper.rs");
@@ -4390,6 +4597,12 @@ fn rustc_suites_selftest() {
         SCRIPT,
         evaluate_glacier_outcome(ended(-1), "", "") == (Status::CrashSignal, -1),
         "Glacier reports signaled processes as failures",
+    );
+    let fuel = "error: out of fuel";
+    expect(
+        SCRIPT,
+        classify_status(ended(137), fuel, fuel) == (Status::CrashSignal, 137),
+        "shell-encoded SIGKILL takes precedence over fuel diagnostics",
     );
     expect(
         SCRIPT,
@@ -4630,10 +4843,38 @@ fn run_one_crate(
         }
         Some(project) => prepare_rustc_project(project, &crate_work),
         None => {
+            if let Some(reason) = ledger::check_host_env_prefilter(
+                &spec.name, std::env::consts::OS, std::env::consts::ARCH,
+            ) {
+                return (CrateResult {
+                    fail_kind: None,
+                    stages: None,
+                    checkpoint: None,
+                    name: spec.name.clone(),
+                    version: spec.version.clone(),
+                    status: Status::SkippedPlatform,
+                    exit_code: 0,
+                    wall_ms: 0,
+                    warm_ms: None,
+                    rss_bytes: 0,
+                    first_error: reason.to_owned(),
+                    signature: format!("platform: {reason}"),
+                }, driver::RunMetrics {
+                    outcome: Some(ledger::PromotionOutcome::UpstreamEnvFail),
+                    ..driver::RunMetrics::default()
+                });
+            }
+            // Only a direct test invocation needs dev-dependencies up front.
+            let kind = if args.harness.promote {
+                Kind::Check
+            } else {
+                Kind::from_target(driver::effective_target_layer(args))
+            };
             prepare_crate_workspace(
-                spec, &crate_work, args.kind, args.mode, args.offline, index, args.harness.mirror_dir(),
+                spec, &crate_work.join("initial"), kind, args.mode, args.offline, index,
+                args.harness.mirror_dir(),
             )
-                .map(|dir| (dir, None))
+            .map(|dir| (dir, None))
         }
     };
     let (project_dir, directives) = match prepared {
@@ -4641,32 +4882,26 @@ fn run_one_crate(
         Err(err) => {
             cleanup_crate_workspace(&crate_work);
             let wall_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-            let first_error = truncate_chars(&collapse_whitespace(&err), MAX_FIRST_ERROR_CHARS);
-            let status = if matches!(&spec.project, Some(Project::Flagship(_)))
-                || is_fetch_error(&first_error.to_ascii_lowercase())
-            {
-                Status::FetchErr
-            } else {
-                Status::CompileErr
-            };
-            let signature = normalize_signature(status, -1, &first_error, args.timeout_secs);
-            return (CrateResult {
-                name: spec.name.clone(),
-                version: spec.version.clone(),
-                status,
-                exit_code: -1,
-                wall_ms,
-                warm_ms: None,
-                rss_bytes: 0,
-                first_error,
-                signature,
-            }, driver::RunMetrics::default());
+            return promotion::preparation_failure(
+                spec, args, err, wall_ms, driver::RunMetrics::default(),
+            );
         }
     };
+
+    if spec.project.is_none() {
+        let result = promotion::run_prepared(
+            spec, args, &project_dir, child_env, &log_stem, Some((&crate_work, index)),
+        );
+        cleanup_crate_workspace(&crate_work);
+        return result;
+    }
 
     if directives.as_ref().is_some_and(|ui| ui.skip) {
         cleanup_crate_workspace(&crate_work);
         return (CrateResult {
+            fail_kind: None,
+            stages: None,
+            checkpoint: None,
             name: spec.name.clone(),
             version: spec.version.clone(),
             status: Status::SkippedPlatform,
@@ -4698,108 +4933,107 @@ fn run_one_crate(
                 .map(|(key, value)| (key.as_str(), value.clone())),
         );
     }
-    let limit = Duration::from_millis(args.harness.budgets.timeout_ms);
-    let loc = if measure { ledger::count_crate_rust_loc(&project_dir) } else { 0 };
-    let (ended, combined) = run_crate_check(&argv, &project_dir, &env, &log_stem, limit);
-    let profile = if measure {
-        driver::read_profile(&project_dir)
-    } else {
-        ledger::ProfileMetrics::default()
-    };
-    let mut warm_ms = None;
-    let mut warm_failure = None;
-    if matches!(&spec.project, Some(Project::Perf(_)))
-        && matches!(ended, Ok(Ended::Exited(m)) if m.status == 0)
-    {
-        let (warm, diagnostics) = run_crate_check(&argv, &project_dir, &env, &log_stem, limit);
-        match warm {
-            Ok(warm) => {
-                warm_ms = Some(ended_wall_ms(warm, args.timeout_secs));
-                let error = extract_first_error(&diagnostics);
-                let (status, code) = classify_status(warm, &diagnostics, &error);
-                if status != Status::Ok {
-                    warm_failure = Some((status, code, error));
-                }
-            }
-            Err(error) => warm_failure = Some((Status::CrashSignal, -1, error)),
+    let run_crate_check = || {
+        use watchdog::WatchedEnded;
+
+        let started = Instant::now();
+        let (ended, diagnostics) = watchdog::run_crate_watched(
+            &argv,
+            &project_dir,
+            &env,
+            &log_stem,
+            args.harness.budgets.timeout_ms,
+            args.harness.stall_secs,
+        );
+        let mut metrics = driver::RunMetrics { diagnostics, ..driver::RunMetrics::default() };
+        if measure {
+            metrics.profile = driver::read_profile(&project_dir);
+            metrics.loc = ledger::count_crate_rust_loc(&project_dir);
         }
-    }
-
-    cleanup_crate_workspace(&crate_work);
-
-    let result = match ended {
-        Ok(outcome) => {
-            let wall_ms = ended_wall_ms(outcome, args.timeout_secs);
-            let rss_bytes = match outcome {
-                Ended::Exited(m) => m.rss_bytes,
-                Ended::TimedOut { .. } => 0,
-            };
-            let mut first_error = if matches!(outcome, Ended::Exited(m) if m.status == 0)
-                && !combined.lines().any(is_panic_or_crash_line)
-            {
-                String::new()
-            } else if matches!(outcome, Ended::TimedOut { .. }) {
-                let tail = extract_first_error(&combined);
-                if tail.is_empty() {
-                    format!("timed out after {} ms", args.harness.budgets.timeout_ms)
+        let (status, exit_code, wall_ms, rss_bytes, first_error) = match ended {
+            Ok(WatchedEnded::Exited(m)) => {
+                let outcome = Ended::Exited(m);
+                let combined = &metrics.diagnostics;
+                let mut error = extract_first_error(combined);
+                let (status, code) = if let Some(ui) = &directives {
+                    evaluate_ui_outcome(ui, outcome, combined)
+                } else if matches!(&spec.project, Some(Project::Glacier(_))) {
+                    evaluate_glacier_outcome(outcome, combined, &error)
                 } else {
-                    truncate_chars(
-                        &format!("timed out after {} ms (last: {tail})", args.harness.budgets.timeout_ms),
-                        MAX_FIRST_ERROR_CHARS,
-                    )
+                    classify_status(outcome, combined, &error)
+                };
+                if status == Status::CompileErr && code == 0 && directives.is_some()
+                    && !fuel_failure(&strip_ansi(combined).to_ascii_lowercase(), code)
+                {
+                    error = "expected a compilation error, but check succeeded".to_owned();
+                } else if status == Status::Ok {
+                    error.clear();
                 }
-            } else {
-                extract_first_error(&combined)
-            };
-            let (mut status, mut exit_code) = if let Some(ui) = &directives {
-                evaluate_ui_outcome(ui, outcome, &combined)
-            } else if matches!(&spec.project, Some(Project::Glacier(_))) {
-                evaluate_glacier_outcome(outcome, &combined, &first_error)
-            } else {
-                classify_status(outcome, &combined, &first_error)
-            };
-            if let Some((warm_status, warm_code, error)) = warm_failure {
-                status = warm_status;
-                exit_code = warm_code;
-                first_error = error;
-            } else if status == Status::CompileErr && exit_code == 0 && directives.is_some() {
-                first_error = "expected a compilation error, but check succeeded".to_owned();
-            } else if status == Status::Ok {
-                first_error.clear();
+                (status, code, m.wall_ns / 1_000_000, m.rss_bytes, error)
             }
-            let signature = normalize_signature(status, exit_code, &first_error, args.timeout_secs);
-            CrateResult {
-                name: spec.name.clone(),
-                version: spec.version.clone(),
-                status,
-                exit_code,
-                wall_ms,
-                warm_ms,
-                rss_bytes,
-                first_error,
-                signature,
+            Ok(WatchedEnded::Stalled { stall_ms, wall_ms, rss_bytes, last_phase }) => {
+                let error = format!("stalled for {stall_ms} ms in {last_phase}");
+                metrics.profile.slowest_phase = Some(last_phase.clone());
+                metrics.failure = Some(ledger::FailKind::StallHang { stall_ms, wall_ms, last_phase });
+                (Status::Timeout, -124, wall_ms, rss_bytes, error)
             }
-        }
-        Err(spawn_err) => {
-            let wall_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-            let first_error =
-                truncate_chars(&collapse_whitespace(&spawn_err), MAX_FIRST_ERROR_CHARS);
-            let signature =
-                normalize_signature(Status::CrashSignal, -1, &first_error, args.timeout_secs);
-            CrateResult {
-                name: spec.name.clone(),
-                version: spec.version.clone(),
-                status: Status::CrashSignal,
-                exit_code: -1,
-                wall_ms,
-                warm_ms: None,
-                rss_bytes: 0,
-                first_error,
-                signature,
+            Ok(WatchedEnded::CeilingTimedOut { wall_ms, rss_bytes, last_phase }) => {
+                let error = format!("watchdog ceiling after {wall_ms} ms in {last_phase}");
+                metrics.profile.slowest_phase = Some(last_phase);
+                (Status::Timeout, -124, wall_ms, rss_bytes, error)
             }
-        }
+            Err(error) => {
+                let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                let reason = truncate_chars(&collapse_whitespace(&error), MAX_FIRST_ERROR_CHARS);
+                (Status::FetchErr, -1, elapsed, 0, reason)
+            }
+        };
+        let signature = normalize_signature(status, exit_code, &first_error, args.timeout_secs);
+        let result = CrateResult {
+            fail_kind: None,
+            stages: None,
+            checkpoint: None,
+            name: spec.name.clone(),
+            version: spec.version.clone(),
+            status,
+            exit_code,
+            wall_ms,
+            warm_ms: None,
+            rss_bytes,
+            first_error,
+            signature,
+        };
+        (result, metrics)
     };
-    (result, driver::RunMetrics { profile, loc, diagnostics: combined })
+    let (mut result, mut metrics) = run_crate_check();
+    if matches!(&spec.project, Some(Project::Perf(_))) && result.status == Status::Ok {
+        // A warm failure may exit before writing either measurement. Keep the
+        // incremental cache, but clear the cold telemetry in this scratch copy.
+        for file in [blaze_paths::checkout::PROFILE, blaze_paths::checkout::START] {
+            let path = project_dir.join(file);
+            if let Err(error) = std::fs::remove_file(&path)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                cleanup_crate_workspace(&crate_work);
+                return promotion::preparation_failure(
+                    spec, args, format!("clear {}: {error}", path.display()),
+                    result.wall_ms, driver::RunMetrics::default(),
+                );
+            }
+        }
+        let (warm, warm_metrics) = run_crate_check();
+        // Keep both timing columns, but classify failures using only the failing invocation.
+        let cold_ms = result.wall_ms;
+        let warm_ms = warm.wall_ms;
+        if warm.status != Status::Ok {
+            result = warm;
+            metrics = warm_metrics;
+        }
+        result.wall_ms = cold_ms;
+        result.warm_ms = Some(warm_ms);
+    }
+    cleanup_crate_workspace(&crate_work);
+    (result, metrics)
 }
 
 fn cleanup_crate_workspace(path: &Path) {
@@ -4816,23 +5050,10 @@ fn cleanup_log_file(path: &Path) {
     }
 }
 
-fn ended_wall_ms(ended: Ended, timeout_secs: u64) -> u64 {
-    match ended {
-        Ended::Exited(m) => m.wall_ns / 1_000_000,
-        Ended::TimedOut { after } => {
-            u64::try_from(after.as_millis()).unwrap_or(timeout_secs.saturating_mul(1000))
-        }
-    }
-}
-
-fn run_crate_check(
-    argv: &[String],
-    cwd: &Path,
-    env: &[(&str, OsString)],
+fn collect_diagnostics<T: std::fmt::Debug>(
+    mut ended: Result<T, String>,
     log: &Path,
-    limit: Duration,
-) -> (Result<Ended, String>, String) {
-    let mut ended = child::run_logged(argv, cwd, env, log, limit);
+) -> (Result<T, String>, String) {
     let mut combined = String::new();
     for extension in ["err", "out"] {
         let path = log.with_extension(extension);
@@ -4953,7 +5174,7 @@ fn repro_command(row: &CrateResult, args: &Args) -> String {
     for (flag, value) in [
         ("--only", format!("{}@{}", row.name, row.version)),
         ("--source", args.source.as_str().to_owned()),
-        ("--kind", args.kind.as_str().to_owned()),
+        ("--kind", driver::blaze_subcommand(args).to_owned()),
         ("--mode", args.mode.as_str().to_owned()),
         ("--blaze", args.blaze.clone()),
         ("--blaze-workers", args.blaze_workers.to_string()),
@@ -4999,6 +5220,7 @@ struct ClusterDelta {
 }
 
 struct ReportDiff {
+    ratchet: ratchet::RatchetReport,
     regressions: Vec<CrateResult>,
     fixes: Vec<CrateResult>,
     new_clusters: Vec<ClusterDelta>,
@@ -5008,23 +5230,27 @@ struct ReportDiff {
     pass_rate_delta_tenths: i32,
 }
 
-fn diff_reports(baseline: &[CrateResult], current: &[CrateResult]) -> ReportDiff {
-    let baseline_items: BTreeMap<_, _> =
-        baseline.iter().map(|r| ((r.name.as_str(), r.version.as_str()), r)).collect();
-    let mut regressions = Vec::new();
-    let mut fixes = Vec::new();
-    for row in current {
-        if let Some(previous) = baseline_items.get(&(row.name.as_str(), row.version.as_str())) {
-            if previous.status == Status::Ok && row.status.is_failure() {
-                regressions.push(row.clone());
-            } else if previous.status.is_failure() && row.status == Status::Ok {
-                fixes.push(row.clone());
-            }
-        }
-    }
-    for rows in [&mut regressions, &mut fixes] {
-        rows.sort_by(|a, b| (&a.name, &a.version).cmp(&(&b.name, &b.version)));
-    }
+fn diff_reports(
+    baseline: &[CrateResult],
+    baseline_kind: Kind,
+    current: &[CrateResult],
+    kind: Kind,
+) -> ReportDiff {
+    let ratchet = ratchet::RatchetReport::compare(
+        &ratchet::flat_entries(baseline, baseline_kind),
+        &ratchet::flat_entries(current, kind),
+    );
+    // Retain the full current diagnostics for consumers of the original flat JSON diff.
+    let rows: BTreeMap<_, _> = current
+        .iter()
+        .map(|row| (ledger::crate_id(&row.name, &row.version), row))
+        .collect();
+    let regressions = ratchet
+        .correctness_regressions
+        .iter()
+        .filter_map(|regression| rows.get(&regression.crate_id).copied().cloned())
+        .collect();
+    let fixes = ratchet.newly_fixed.iter().filter_map(|id| rows.get(id).copied().cloned()).collect();
     let baseline_groups = failure_groups(baseline);
     let current_groups = failure_groups(current);
     let cluster_changes = |groups: &[(&str, Vec<&CrateResult>)],
@@ -5048,6 +5274,7 @@ fn diff_reports(baseline: &[CrateResult], current: &[CrateResult]) -> ReportDiff
     let baseline_pass_rate_tenths = pass_rate(baseline);
     let current_pass_rate_tenths = pass_rate(current);
     ReportDiff {
+        ratchet,
         regressions,
         fixes,
         new_clusters: cluster_changes(&current_groups, &baseline_groups),
@@ -5120,7 +5347,7 @@ fn render_pareto_report(
     args: &Args,
     diff: Option<&ReportDiff>,
 ) -> String {
-    let mut out = String::new();
+    let mut out = diff.map(|d| d.ratchet.markdown()).unwrap_or_default();
     let total = results.len();
     let counts = outcome_counts(results);
     let [ok, _, _, _, _, skipped_platform] = counts;
@@ -5319,23 +5546,9 @@ fn render_markdown_diff(out: &mut String, diff: &ReportDiff) {
             delta_magnitude % 10
         ),
     );
-    for (label, rows) in [("Regressions", &diff.regressions), ("Fixes", &diff.fixes)] {
-        push_line(out, format_args!("- **{label} ({})**", rows.len()));
-        for row in rows {
-            push_line(
-                out,
-                format_args!(
-                    "  - {} → `{}`: {}",
-                    md_code(&format!("{}@{}", row.name, row.version)),
-                    row.status.as_str(),
-                    md_code(if row.first_error.is_empty() {
-                        &row.signature
-                    } else {
-                        &row.first_error
-                    })
-                ),
-            );
-        }
+    push_line(out, format_args!("- **Fixes ({})**", diff.fixes.len()));
+    for row in &diff.fixes {
+        push_line(out, format_args!("  - {}", md_code(&ledger::crate_id(&row.name, &row.version))));
     }
     for (label, clusters) in
         [("New Clusters", &diff.new_clusters), ("Resolved Clusters", &diff.resolved_clusters)]
@@ -5431,7 +5644,10 @@ fn render_json_report(
         report.put(field, value);
     }
     if let Some(diff) = diff {
+        report.put("regressions", diff.ratchet.regressions_json());
         report.put("diff", report_diff_json(diff));
+    } else {
+        report.put("regressions", ratchet::RatchetReport::default().regressions_json());
     }
     json::to_string_pretty(&Value::Map(report))
 }
@@ -5467,9 +5683,29 @@ fn report_diff_json(diff: &ReportDiff) -> Value {
     ])
 }
 
-fn parse_json_report_results(text: &str) -> Result<Vec<CrateResult>, String> {
+fn parse_report_kind(report: &Value) -> Result<Kind, String> {
+    let obj = report.as_map().ok_or_else(|| "JSON report must be an object".to_owned())?;
+    let kind = match obj.get("kind") {
+        None => Kind::Check,
+        Some(value) => value.as_str().and_then(Kind::parse)
+            .ok_or_else(|| "invalid baseline kind".to_owned())?,
+    };
+    // Older reports recorded the requested kind even for a synthetic probe.
+    if kind == Kind::Test && obj.get("mode").and_then(Value::as_str) == Some("wrapper")
+        && obj.get("suite").and_then(Value::as_str) != Some(Suite::Flagship.as_str())
+    {
+        return Ok(Kind::Build);
+    }
+    Ok(kind)
+}
+
+fn parse_json_report_results(text: &str) -> Result<(Kind, Vec<CrateResult>), String> {
     let report = json::parse(text).map_err(|e| format!("invalid JSON report: {e}"))?;
-    let Value::Map(ref report) = report else {
+    Ok((parse_report_kind(&report)?, parse_report_rows(&report)?))
+}
+
+fn parse_report_rows(report: &Value) -> Result<Vec<CrateResult>, String> {
+    let Value::Map(report) = report else {
         return Err("JSON report must be an object".to_owned());
     };
     if report.get("schema_version").and_then(Value::as_u64) != Some(1) {
@@ -5575,9 +5811,6 @@ fn run_corpus(mut args: Args) {
             .into_string()
             .unwrap_or_else(|_| fail(SCRIPT, "resolved Blaze executable path is not UTF-8"));
     }
-    if matches!(args.harness.iteration, Some(ledger::IterationMode::ReprosOnly)) {
-        args.shared_store = true;
-    }
     let host = HostEnv::capture().unwrap_or_else(|e| fail(SCRIPT, &e));
     let offline_cargo_home = std::env::var_os("CARGO_HOME")
         .filter(|v| !v.is_empty())
@@ -5637,9 +5870,14 @@ fn run_corpus(mut args: Args) {
         args.fuel_limit,
     );
     if matches!(args.harness.iteration, Some(ledger::IterationMode::ReprosOnly)) {
+        if let Some(source) = &toolchain_source {
+            seed_tmpfs_blaze_home(source, &isolated_home).unwrap_or_else(|e| fail(SCRIPT, &e));
+        }
         let repro_plan = ledger::CorpusLedger::new().plan_iteration(
             &[],
             &ledger::IterationMode::ReprosOnly,
+            "",
+            &BTreeMap::new(),
             driver::effective_target_layer(args),
             &scheduler::DepGraph::new(),
             Some(args.harness.repro_dir.as_path()),
@@ -5651,12 +5889,6 @@ fn run_corpus(mut args: Args) {
         }
         return;
     }
-    let baseline = args.baseline.as_deref().map(|path| {
-        let text = std::fs::read_to_string(path)
-            .unwrap_or_else(|e| fail(SCRIPT, &format!("read baseline {}: {e}", path.display())));
-        parse_json_report_results(&text)
-            .unwrap_or_else(|e| fail(SCRIPT, &format!("parse baseline {}: {e}", path.display())))
-    });
 
     let specs = load_suite_specs(args, &root, &child_env);
     let specs = match specs {
@@ -5672,7 +5904,7 @@ fn run_corpus(mut args: Args) {
             fail(SCRIPT, &format!("{} mirror downloads failed", stats.failed));
         }
     }
-    if args.harness.uses_dag_pipeline(&root) {
+    if args.harness.uses_dag_pipeline(args.suite, &root) {
         if let Some(source) = &toolchain_source {
             seed_tmpfs_blaze_home(source, &isolated_home).unwrap_or_else(|e| fail(SCRIPT, &e));
         }
@@ -5706,6 +5938,12 @@ fn run_corpus(mut args: Args) {
         return;
     }
 
+    let baseline = args.baseline.as_deref().map(|path| {
+        let text = std::fs::read_to_string(path)
+            .unwrap_or_else(|e| fail(SCRIPT, &format!("read baseline {}: {e}", path.display())));
+        parse_json_report_results(&text)
+            .unwrap_or_else(|e| fail(SCRIPT, &format!("parse baseline {}: {e}", path.display())))
+    });
     let checkpoint_path = args.checkpoint_path(&root);
     let checkpoint_enabled = args.only.is_empty() || args.checkpoint.is_some();
     let existing = if checkpoint_enabled {
@@ -5715,33 +5953,20 @@ fn run_corpus(mut args: Args) {
     };
 
     let mut pending = Vec::new();
+    let digest = rerun::compute_blaze_binary_digest(&args.blaze).unwrap_or_else(|e| fail(SCRIPT, &e));
     let mut resumed_results = Vec::new();
     for spec in &specs {
         let key = (spec.name.clone(), spec.version.clone());
-        if let Some(done) = existing.get(&key) {
+        let identity = Checkpoint::new(spec, args, &digest);
+        if let Some(done) = existing.get(&key).filter(|row| row.reusable_for(&identity)) {
             resumed_results.push(done.clone());
         } else {
             pending.push(spec.clone());
         }
     }
 
-    if args.suite.is_some() {
-        let prior: BTreeMap<_, _> = baseline
-            .iter()
-            .flatten()
-            .map(|r| ((r.name.as_str(), r.version.as_str()), r.wall_ms.max(1)))
-            .collect();
-        schedule_lpt(
-            &mut pending,
-            |spec| {
-                prior
-                    .get(&(spec.name.as_str(), spec.version.as_str()))
-                    .copied()
-                    .unwrap_or(spec.estimated_weight)
-            },
-            |spec| (&spec.name, &spec.version),
-        );
-    }
+    let prior: &[CrateResult] = baseline.as_ref().map_or(&[], |(_, rows)| rows.as_slice());
+    let pending = schedule_flat(pending, args.harness.order, prior);
 
     let worker_count = args.jobs.clamp(1, pending.len().max(1));
     let shard_count = if args.shared_store {
@@ -5771,7 +5996,7 @@ fn run_corpus(mut args: Args) {
     write_stderr(&format!(
         "{SCRIPT}: {blaze_version} · source={} kind={} mode={} · {} total ({} resumed, {} pending) · jobs={}×workers={} · shards={} · root={}\n",
         args.source.as_str(),
-        args.kind.as_str(),
+        driver::blaze_subcommand(args),
         args.mode.as_str(),
         specs.len(),
         resumed_results.len(),
@@ -5888,6 +6113,7 @@ fn run_corpus(mut args: Args) {
                 let next_idx_ref = &next_idx;
                 let results_buf_ref = &results_buf;
                 let progress_buf_ref = &progress_buf;
+                let digest = &digest;
 
                 let spawn_res = std::thread::Builder::new()
                     .name(format!("corpus-w{worker_id}"))
@@ -5900,7 +6126,7 @@ fn run_corpus(mut args: Args) {
                             let Some(spec) = pending_ref.get(idx) else {
                                 break;
                             };
-                            let (res, _) = run_one_crate(
+                            let (mut res, metrics) = run_one_crate(
                                 spec,
                                 args,
                                 work_root_ref,
@@ -5911,6 +6137,12 @@ fn run_corpus(mut args: Args) {
                                 repos_dir_ref,
                                 false,
                             );
+                            res.checkpoint = Some(Checkpoint::new(spec, args, digest));
+                            if metrics.stage.is_some() || res.status.is_failure() {
+                                let entry = driver::build_ledger_entry(&res, &metrics, args, "");
+                                res.stages = metrics.stage.map(|_| entry.stages());
+                                res.fail_kind = Some(entry.fail_kind);
+                            }
                             let (done_n, summary_line) = {
                                 let mut guard = state_ref
                                     .lock()
@@ -6040,7 +6272,7 @@ fn run_corpus(mut args: Args) {
     let meta = ReportMeta {
         blaze_version,
         source: args.source,
-        kind: if args.suite == Some(Suite::RustcSuites) { Kind::Check } else { args.kind },
+        kind: Kind::from_target(driver::effective_target_layer(args)),
         mode: args.mode,
         jobs: args.jobs,
         blaze_workers: args.blaze_workers,
@@ -6054,7 +6286,9 @@ fn run_corpus(mut args: Args) {
         halted_reason,
     };
 
-    let diff = baseline.as_deref().map(|previous| diff_reports(previous, &ordered));
+    let diff = baseline.as_ref().map(|(kind, previous)| {
+        diff_reports(previous, *kind, &ordered, meta.kind)
+    });
     let report_md = render_pareto_report(&ordered, &meta, args, diff.as_ref());
     if let Some(report_path) = &args.report {
         write_report(report_path, &report_md);
@@ -6218,8 +6452,36 @@ fn run_selftest_cases() {
     // 2. JSONL checkpoint write + resume + malformed-line refusal.
     let tmp = TempDir::new("blaze-corpus-selftest-")
         .unwrap_or_else(|e| fail(SCRIPT, &format!("TempDir failed: {e}")));
+    let binary = tmp.path().join("digest-fixture");
+    let bytes = vec![42_u8; 32_769];
+    std::fs::write(&binary, &bytes)
+        .unwrap_or_else(|e| fail(SCRIPT, &format!("write digest fixture: {e}")));
+    let path = binary.to_str().unwrap_or_else(|| fail(SCRIPT, "non-UTF8 fixture path"));
+    let digest = rerun::compute_blaze_binary_digest(path).unwrap_or_else(|e| fail(SCRIPT, &e));
+    check(
+        digest == blaze_hex::Hex(&blaze_sha256::digest(&bytes)).to_string(),
+        "compiler digest includes every chunk and the final partial read",
+    );
+    let small = tmp.path().join("tiny.crate");
+    std::fs::write(&small, [0_u8; 80])
+        .unwrap_or_else(|e| fail(SCRIPT, &format!("write size fixture: {e}")));
+    let large = CrateSpec::registry("large".to_owned(), "1".to_owned(), Some(binary));
+    let tiny = CrateSpec::registry("tiny".to_owned(), "1".to_owned(), Some(small));
+    check(
+        large.schedule_loc(37) == 37 && tiny.schedule_loc(0) == 2
+            && schedule_flat(vec![large, tiny], scheduler::ScheduleOrder::Curriculum, &[])
+                .first().is_some_and(|spec| spec.name == "tiny"),
+        "prior LOC takes precedence and cold crates of equal weight sort by archive size",
+    );
     let ckpt = tmp.path().join("checkpoint.jsonl");
+    let mut check_args = Args::default();
+    check_args.harness.promote = false;
+    let spec = CrateSpec::registry("serde".to_owned(), "1.0.219".to_owned(), None);
+    let identity = Checkpoint::new(&spec, &check_args, &digest);
     let row_ok = CrateResult {
+        fail_kind: None,
+        stages: None,
+        checkpoint: Some(identity.clone()),
         name: "serde".to_owned(),
         version: "1.0.219".to_owned(),
         status: Status::Ok,
@@ -6231,6 +6493,9 @@ fn run_selftest_cases() {
         signature: "ok".to_owned(),
     };
     let row_err = CrateResult {
+        fail_kind: None,
+        stages: None,
+        checkpoint: None,
         name: "tokio".to_owned(),
         version: "1.44.0".to_owned(),
         status: Status::CompileErr,
@@ -6252,6 +6517,44 @@ fn run_selftest_cases() {
             && loaded.get(&("serde".to_owned(), "1.0.219".to_owned())) == Some(&row_ok)
             && loaded.get(&("tokio".to_owned(), "1.44.0".to_owned())) == Some(&row_err),
         "checkpoint round-trips and resumes exact CrateResult rows",
+    );
+    let warm_entry = driver::build_ledger_entry(
+        &row_err, &driver::RunMetrics::default(), &check_args, "fixture",
+    );
+    check(
+        warm_entry.elapsed_ms == 200 && row_err.wall_ms == 1500 && row_err.warm_ms == Some(200),
+        "a warm failure is charged only for its own invocation",
+    );
+    let fuel_row = CrateResult {
+        fail_kind: Some(ledger::FailKind::PerfAnomaly {
+            slowest_phase: "check".to_owned(), ms_per_kloc: 10, fuel_exhausted: true,
+        }),
+        ..row_err.clone()
+    };
+    check(
+        CrateResult::from_json_line(&fuel_row.to_json_line()).is_ok_and(|row| {
+            ratchet::flat_entries(&[row], Kind::Check).values().any(|entry| {
+                entry.fuel_exhausted && Some(&entry.fail_kind) == fuel_row.fail_kind.as_ref()
+            })
+        }),
+        "flat checkpoint preserves fuel exhaustion even when the first error is unrelated",
+    );
+    let local = CrateSpec { project: Some(Project::Perf(tmp.path().to_owned())), ..spec.clone() };
+    let local_identity = Checkpoint::new(&local, &check_args, &digest);
+    let local_row = CrateResult { checkpoint: Some(local_identity.clone()), ..row_ok.clone() };
+    check(
+        local_identity.execution_profile.is_empty() && !local_row.reusable_for(&local_identity),
+        "an unhashed local path cannot establish a reusable pass",
+    );
+    let legacy = CrateResult { checkpoint: None, ..row_ok.clone() };
+    check(
+        row_ok.reusable_for(&identity) && !legacy.reusable_for(&identity)
+            && !row_ok.reusable_for(&Checkpoint { kind: Kind::Test, ..identity.clone() })
+            && !row_ok.reusable_for(&Checkpoint { rev: "changed".to_owned(), ..identity.clone() })
+            && !row_ok.reusable_for(&Checkpoint::new(&spec, &check_args, "changed"))
+            && ratchet::flat_entries(&[legacy], Kind::Check).get("serde@1.0.219")
+                .is_some_and(|row| row.check_passed && !row.build_passed && !row.test_passed),
+        "checkpoint reuse requires the same command, compiler and revision",
     );
     let bad_ckpt = tmp.path().join("bad.jsonl");
     check(
@@ -6284,6 +6587,9 @@ fn run_selftest_cases() {
     let cluster_rows = vec![
         row_ok.clone(),
         CrateResult {
+            fail_kind: None,
+            stages: None,
+            checkpoint: None,
             name: "a".to_owned(),
             version: "1.0.0".to_owned(),
             status: Status::CompileErr,
@@ -6295,6 +6601,9 @@ fn run_selftest_cases() {
             signature: sig_a.clone(),
         },
         CrateResult {
+            fail_kind: None,
+            stages: None,
+            checkpoint: None,
             name: "b".to_owned(),
             version: "2.0.0".to_owned(),
             status: Status::CompileErr,
@@ -6306,6 +6615,9 @@ fn run_selftest_cases() {
             signature: sig_b,
         },
         CrateResult {
+            fail_kind: None,
+            stages: None,
+            checkpoint: None,
             name: "c".to_owned(),
             version: "0.1.0".to_owned(),
             status: Status::Timeout,
@@ -6329,8 +6641,22 @@ fn run_selftest_cases() {
         parse_crate_tarball_filename("proc-macro2-1.0.94.crate")
             == Some(("proc-macro2".to_owned(), "1.0.94".to_owned()))
             && parse_crate_tarball_filename("rand_chacha-0.10.0-alpha.1.crate")
-                == Some(("rand_chacha".to_owned(), "0.10.0-alpha.1".to_owned())),
+                == Some(("rand_chacha".to_owned(), "0.10.0-alpha.1".to_owned()))
+            && parse_crate_tarball_filename("foo-2-1.0.0.crate")
+                == Some(("foo-2".to_owned(), "1.0.0".to_owned()))
+            && parse_crate_tarball_filename("foo-1.2.crate").is_none(),
         "parse_crate_tarball_filename splits hyphenated crate names and versions accurately",
+    );
+    let precedence = [
+        "1.0.0-rc", "1.0.0-rc.2", "1.0.0-rc.10", "1.0.0-rc.a", "1.0.0",
+    ];
+    check(
+        precedence.iter().zip(precedence.iter().skip(1)).all(|(a, b)| {
+            SemVer::parse(a).zip(SemVer::parse(b)).is_some_and(|(a, b)| a < b)
+        }) && SemVer::parse("1.0.0-rc.2+build.1")
+            .zip(SemVer::parse("1.0.0-rc.2+build.2"))
+            .is_some_and(|(a, b)| a == b),
+        "archive and dependency ordering share SemVer precedence and ignore build metadata",
     );
 
     let cli_args = parse_cli_flags(&[
@@ -6375,6 +6701,7 @@ fn run_selftest_cases() {
         .unwrap_or_else(|e| fail(SCRIPT, &format!("selftest bad json parse failed: {e}")));
     check(input::of::<Args>(&bad_json, "").is_err(), "strict JSON Input refuses unknown fields");
 
+    ladder_cases::run().unwrap_or_else(|e| fail(SCRIPT, &e));
     run_report_selftest_cases();
     run_suite_selftest_cases();
     rustc_suites_selftest();
@@ -6383,35 +6710,55 @@ fn run_selftest_cases() {
 
 fn run_suite_selftest_cases() {
     let check = |holds: bool, what: &str| expect(SCRIPT, holds, what);
-    let mut schedule = ["serde", "tokio", "bevy", "reth", "regex"];
-    schedule_lpt(&mut schedule, |name| estimate_crate_weight(name), |name| (*name, ""));
+    let schedule = ["tokio", "serde", "bevy", "reth", "regex"]
+        .map(|name| CrateSpec::registry(name.to_owned(), "1".to_owned(), None));
+    let ordered = schedule_flat(schedule.to_vec(), scheduler::ScheduleOrder::Curriculum, &[]);
     check(
-        schedule == ["reth", "bevy", "tokio", "regex", "serde"],
-        "LPT prioritizes heavy work and breaks ties by name",
+        ordered.iter().map(|spec| spec.name.as_str()).eq(["serde", "regex", "tokio", "bevy", "reth"]),
+        "flat curriculum starts small and breaks weight ties by input order",
+    );
+    check(
+        schedule_flat(schedule.to_vec(), scheduler::ScheduleOrder::Downloads, &[]) == schedule,
+        "flat downloads order preserves the source ranking",
     );
 
     let names =
         ["reth", "bevy", "helix", "freya", "tokio", "clap", "ripgrep", "just", "syn", "serde"];
     let mut manifest = String::from("# fixture\n\n");
     for (index, name) in names.iter().enumerate() {
-        let extra = if *name == "tokio" { "--allow-unsafe | BUILD=1,MODE=fast" } else { "- | -" };
+        let extra = if *name == "tokio" { "--offline | BUILD=1,MODE=fast" } else { "- | -" };
         push_line(
             &mut manifest,
             format_args!("{name} | example/{name} | v1 | {index:040x} | {} | {extra}", index + 1),
         );
     }
+    let repos = parse_flagship_manifest(&manifest).unwrap_or_else(|e| fail(SCRIPT, &e));
     check(
-        parse_flagship_manifest(&manifest).is_ok_and(|repos| {
-            repos.iter().map(|repo| repo.name.as_str()).eq(names)
-                && repos.get(4).is_some_and(|repo| {
-                    repo.weight == 5 && repo.check_args == ["--allow-unsafe"] && repo.env.len() == 2
-                })
-        }),
+        repos.iter().map(|repo| repo.name.as_str()).eq(names)
+            && repos.get(4).is_some_and(|repo| {
+                repo.weight == 5 && repo.check_args == ["--offline"] && repo.env.len() == 2
+            }),
         "flagship parses ten records, argument words and environment pairs",
     );
     check(
         parse_flagship_manifest("a | e/a | v1 | abcd | 1 | - | -").is_err(),
         "flagship rejects abbreviated pins",
+    );
+    let Some(repo) = repos.get(4) else { fail(SCRIPT, "missing flagship fixture") };
+    let profile = |repo: FlagshipRepo| {
+        let spec = CrateSpec {
+            name: repo.name.clone(), version: repo.tag.clone(), estimated_weight: repo.weight,
+            tarball: None, project: Some(Project::Flagship(repo)),
+        };
+        Checkpoint::new(&spec, &Args::default(), "fixture").execution_profile
+    };
+    let original = profile(repo.clone());
+    check(
+        !original.is_empty()
+            && original != profile(FlagshipRepo { rev: "f".repeat(40), ..repo.clone() })
+            && original != profile(FlagshipRepo { check_args: Vec::new(), ..repo.clone() })
+            && original != profile(FlagshipRepo { env: Vec::new(), ..repo.clone() }),
+        "flagship passes depend on the pin, command arguments and environment",
     );
     let on_disk = Path::new(DEFAULT_FLAGSHIP_MANIFEST);
     if on_disk.is_file() {
@@ -6546,13 +6893,28 @@ fn run_report_selftest_cases() {
     let fuel = "error: fuel exhausted after 1_000_000 operations (BLAZE_FUEL_LIMIT)";
     let ended = Ended::Exited(child::Measured { wall_ns: 10, rss_bytes: 0, cpu_ns: 0, status: 1 });
     let (status, exit_code) = classify_status(ended, fuel, &extract_first_error(fuel));
+    for mixed in [
+        "error[E0308]: mismatched types\nnote: could not resolve unsupported target windows",
+        "error: unknown failure\nnote: compile_error!(\"requires Windows\")",
+        "error: could not compile crate\nnote: failed to fetch dependency",
+    ] {
+        check(
+            classify_status(ended, mixed, &extract_first_error(mixed)).0 == Status::CompileErr,
+            "compiler diagnostics take precedence over incidental environment keywords",
+        );
+    }
     check(
-        status == Status::Timeout
-            && normalize_signature(status, exit_code, fuel, 60) == "timeout: fuel exhausted",
+        status == Status::CompileErr
+            && normalize_signature(status, exit_code, fuel, 60) == "fuel exhausted"
+            && evaluate_glacier_outcome(ended, fuel, fuel).0 == Status::CompileErr
+            && evaluate_ui_outcome(&parse_ui_directives("//@ check-fail"), ended, fuel).0 == Status::CompileErr,
         "fuel exhaustion becomes a bounded failure with a stable signature",
     );
 
     let row = |name: &str, wall_ms, status: Status, signature: &str| CrateResult {
+        fail_kind: None,
+        stages: None,
+        checkpoint: None,
         name: name.to_owned(),
         version: "1.0.0".to_owned(),
         status,
@@ -6587,6 +6949,21 @@ fn run_report_selftest_cases() {
     );
 
     let serde_ok = row("serde", 20, Status::Ok, "ok");
+    let wrapper = Args { kind: Kind::Test, mode: Mode::Wrapper, ..Args::default() };
+    let legacy = json::object([("kind", json::text("test")), ("mode", json::text("wrapper"))]);
+    let flagship = json::object([
+        ("kind", json::text("test")),
+        ("mode", json::text("wrapper")),
+        ("suite", json::text("flagship")),
+    ]);
+    check(parse_report_kind(&flagship) == Ok(Kind::Test), "flagship checkouts run real tests");
+    let probe_kind = Kind::from_target(driver::effective_target_layer(&wrapper));
+    check(
+        probe_kind == Kind::Build && parse_report_kind(&legacy) == Ok(probe_kind)
+            && ratchet::flat_entries(std::slice::from_ref(&serde_ok), probe_kind)
+                .get("serde@1.0.0").is_some_and(|entry| entry.build_passed && !entry.test_passed),
+        "synthetic probes report a library build even when the requested stage was test",
+    );
     let log_err = row("log", 20, Status::CompileErr, "old error");
     let mut bench = row("bench", 40, Status::Ok, "ok");
     bench.warm_ms = Some(8);
@@ -6599,7 +6976,7 @@ fn run_report_selftest_cases() {
         skipped,
         row("other", 30, Status::CompileErr, "new error"),
     ];
-    let diff = diff_reports(&baseline, &current);
+    let diff = diff_reports(&baseline, args.kind, &current, args.kind);
     check(
         current.get(..1) == Some(diff.regressions.as_slice())
             && current.get(1..2) == Some(diff.fixes.as_slice())
@@ -6629,10 +7006,43 @@ fn run_report_selftest_cases() {
     };
     let markdown = render_pareto_report(&current, &meta, &args, Some(&diff));
     check(
-        markdown.contains("**Cluster #1 [2 crates]** (`compile_err`): `new error`")
+        markdown.starts_with("## Regressions")
+            && markdown.contains("**Cluster #1 [2 crates]** (`compile_err`): `new error`")
             && markdown.contains("**Pass Rate:** 50.0% (2 / 4)")
             && markdown.contains("| bench | 40 | 8 |"),
         "Markdown renders blast radius, runnable pass rate, and both benchmark timings",
+    );
+    let specs = ["slow", "unknown", "quick"]
+        .map(|name| CrateSpec::registry(name.to_owned(), "1.0.0".to_owned(), None));
+    let mut old = [row("slow", 200, Status::Ok, "ok"), row("quick", 40, Status::Ok, "ok")];
+    let ordered = schedule_flat(specs.to_vec(), scheduler::ScheduleOrder::Fastest, &old);
+    check(
+        ordered.iter().map(|spec| spec.name.as_str()).eq(["quick", "slow", "unknown"]),
+        "flat fastest prefers prior latency and leaves unknown costs until last",
+    );
+    let [_, quick] = &mut old;
+    quick.rss_bytes = 16 * MIB_BYTES;
+    let mut changed = old.clone();
+    let [slow, quick] = &mut changed;
+    slow.wall_ms = 250;
+    quick.rss_bytes = 20 * MIB_BYTES;
+    let at_limit = diff_reports(&old, args.kind, &changed, args.kind);
+    check(
+        !render_pareto_report(&changed, &meta, &args, Some(&at_limit)).starts_with("## Regressions"),
+        "exactly 25% growth does not trip the flat ratchet",
+    );
+    let [slow, quick] = &mut changed;
+    slow.wall_ms = 251;
+    quick.rss_bytes = 21 * MIB_BYTES;
+    let over_limit = diff_reports(&old, args.kind, &changed, args.kind);
+    let markdown = render_pareto_report(&changed, &meta, &args, Some(&over_limit));
+    check(
+        markdown.split_once("# Blaze").is_some_and(|(header, _)| {
+            header.starts_with("## Regressions")
+                && header.contains("slow@1.0.0")
+                && header.contains("quick@1.0.0")
+        }),
+        "wall time and RSS regressions lead the flat report without a correctness failure",
     );
     let rendered = render_json_report(&current, &meta, &args, Some(&diff));
     let report = json::parse(&rendered)
@@ -6651,8 +7061,10 @@ fn run_report_selftest_cases() {
                 .get("clusters")
                 .and_then(Value::as_list)
                 .is_some_and(|clusters| clusters.len() == 1)
+            && report.get("regressions") == Some(&diff.ratchet.regressions_json())
             && report.get("diff") == Some(&report_diff_json(&diff))
-            && parse_json_report_results(&rendered).is_ok_and(|rows| rows.as_slice() == current),
+            && parse_json_report_results(&rendered)
+                .is_ok_and(|(kind, rows)| kind == meta.kind && rows.as_slice() == current),
         "JSON report round-trips counts, clusters, baseline diff, and exact rows with warm timings",
     );
 }
@@ -6752,6 +7164,9 @@ mod tests {
         let tmp = must_ok(TempDir::new("blaze-corpus-unit-ckpt-"), "tempdir");
         let ckpt = tmp.path().join("state.jsonl");
         let first = CrateResult {
+            fail_kind: None,
+            stages: None,
+            checkpoint: None,
             name: "alpha".to_owned(),
             version: "1.0.0".to_owned(),
             status: Status::Ok,
@@ -6763,6 +7178,9 @@ mod tests {
             signature: "ok".to_owned(),
         };
         let second = CrateResult {
+            fail_kind: None,
+            stages: None,
+            checkpoint: None,
             name: "beta".to_owned(),
             version: "2.1.0".to_owned(),
             status: Status::Timeout,
@@ -6793,13 +7211,16 @@ mod tests {
         let s2 = normalize_signature(Status::CompileErr, 1, &e2, 60);
         assert_eq!(s1, s2);
         assert!(s1.contains("E0277"));
-        assert!(s1.contains("<path>"));
+        assert!(s1.contains("<src>.rs:<line>"));
     }
 
     #[test]
     fn pareto_report_contains_metrics_and_clusters() {
         let rows = vec![
             CrateResult {
+                fail_kind: None,
+                stages: None,
+                checkpoint: None,
                 name: "itoa".to_owned(),
                 version: "1.0.18".to_owned(),
                 status: Status::Ok,
@@ -6811,6 +7232,9 @@ mod tests {
                 signature: "ok".to_owned(),
             },
             CrateResult {
+                fail_kind: None,
+                stages: None,
+                checkpoint: None,
                 name: "foo".to_owned(),
                 version: "0.1.0".to_owned(),
                 status: Status::CompileErr,
@@ -7051,8 +7475,7 @@ fn bare_unit_test() {}
         // Resume via load_top_crates reads the cached file directly and honours `limit`.
         let reloaded = must_ok(load_top_crates(2, Some(&cache)), "load cached top");
         assert_eq!(reloaded.len(), 2);
-        assert_eq!(reloaded[0], specs[0]);
-        assert_eq!(reloaded[1], specs[1]);
+        assert!(reloaded.iter().eq(specs.iter().take(2)));
     }
 
     #[test]
