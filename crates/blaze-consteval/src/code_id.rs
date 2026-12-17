@@ -329,7 +329,7 @@ pub fn macro_inputs<'t, 'a>(
             if part.starts_with('b') {
                 return None;
             }
-            let bytes = crate::lit::bytes(part, alloc).ok()?;
+            let bytes = crate::lit::bytes(part, alloc, false).ok()?;
             let decoded = core::str::from_utf8(&bytes).ok()?;
             with alloc = alloc { value.try_push_str(decoded) }.ok()?;
             if !concat {
@@ -355,7 +355,7 @@ pub fn macro_inputs<'t, 'a>(
                 if end.starts_with('b') {
                     return None;
                 }
-                crate::lit::bytes(end, alloc).ok()?;
+                crate::lit::bytes(end, alloc, false).ok()?;
                 end = tokens.next()?;
                 if end == "," {
                     end = tokens.next()?;

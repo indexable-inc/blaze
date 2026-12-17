@@ -192,7 +192,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
     /// past it, the refusal names the body recompiled.
     pub(super) fn charge_recompile(&mut self, item: ItemKey, ops: usize) -> R<'a, ()> {
         // The operation count is a host usize (at most 64 bits).
-        if let Err(stop) = self.charge_steps(ops as u64) {
+        if let Err(stop) = self.charge_steps(crate::host_count(ops)) {
             self.at = Some(At { body: item, range: Range::default() });
             return Err(stop);
         }

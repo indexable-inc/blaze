@@ -816,8 +816,7 @@ impl LaxFieldEval {
         );
 
         for (idx, node) in nodes.iter().enumerate() {
-            let raw_id = u32::try_from(idx).map_err(|_| LaxEvalError::InvalidGraph)?;
-            let id = ComputeNodeId(raw_id);
+            let id = ComputeNodeId(usize_to_u32(idx)?);
             if graph.is_dead(id) {
                 values.push(Vec::new());
                 continue;
@@ -1105,12 +1104,11 @@ impl LaxFieldEval {
                 move |v: Vec<Vec<LaxVal>>| v.drop_with_alloc_elems(alloc),
             );
             for (slot, &shape) in slot_shapes.iter().enumerate() {
-                let Ok(len) = usize::try_from(shape.elem_count()) else {
-                    return LaxVerifyResult::EvalFailed(LaxEvalError::InvalidGraph);
+                let len = match lax_input_len(shape) {
+                    Ok(len) => len,
+                    Err(error) => return LaxVerifyResult::EvalFailed(error),
                 };
-                let Ok(slot_u64) = u64::try_from(slot) else {
-                    return LaxVerifyResult::EvalFailed(LaxEvalError::InvalidGraph);
-                };
+                let slot_u64 = crate::numeric::usize_to_u64(slot);
                 let s_seed = trial_seed.wrapping_add(slot_u64.wrapping_mul(0xbf58_476d_1ce4_e5b9));
                 match Self::random_input(len, s_seed) {
                     Ok(input) => owned.push(input),
@@ -1184,12 +1182,22 @@ fn lax_set(slice: &mut [LaxVal], idx: usize, val: LaxVal) -> Result<(), LaxEvalE
 
 #[inline]
 fn u32_to_usize(v: u32) -> Result<usize, LaxEvalError> {
-    usize::try_from(v).map_err(|_| LaxEvalError::InvalidGraph)
+    let Ok(index) = usize::try_from(v) else { return Err(LaxEvalError::InvalidGraph) };
+    Ok(index)
 }
 
 #[inline]
 fn usize_to_u32(v: usize) -> Result<u32, LaxEvalError> {
-    u32::try_from(v).map_err(|_| LaxEvalError::InvalidGraph)
+    let Ok(index) = u32::try_from(v) else { return Err(LaxEvalError::InvalidGraph) };
+    Ok(index)
+}
+
+#[inline]
+fn lax_input_len(shape: Shape) -> Result<usize, LaxEvalError> {
+    let Ok(len) = usize::try_from(shape.elem_count()) else {
+        return Err(LaxEvalError::InvalidGraph);
+    };
+    Ok(len)
 }
 
 #[inline]
@@ -1329,8 +1337,7 @@ fn eval_abstract_expr_iter(
                         let idx = usize::from(slot);
                         let shape = *slot_shapes.get(idx).ok_or(LaxEvalError::InvalidGraph)?;
                         let slice = *inputs.get(idx).ok_or(LaxEvalError::InvalidGraph)?;
-                        let expected = usize::try_from(shape.elem_count())
-                            .map_err(|_| LaxEvalError::InvalidGraph)?;
+                        let expected = lax_input_len(shape)?;
                         let head = slice.get(..expected).ok_or(LaxEvalError::InvalidGraph)?;
                         let copy = Vec::try_from_slice(head).map_err(LaxEvalError::Allocation)?;
                         results.push((shape, guard(copy)));
@@ -1597,8 +1604,7 @@ fn build_seeded_lax_inputs_pair(
             let raw_id = usize_to_u32(idx)?;
             if let (false, ComputeOp::Input { slot, shape, .. }) = (g.is_dead(ComputeNodeId(raw_id)), node.op) {
                 let s = usize::from(slot);
-                let len =
-                    usize::try_from(shape.elem_count()).map_err(|_| LaxEvalError::InvalidGraph)?;
+                let len = lax_input_len(shape)?;
                 if let Some(cur) = slot_lens.get_mut(s) {
                     *cur = (*cur).max(len);
                 }
@@ -1611,7 +1617,7 @@ fn build_seeded_lax_inputs_pair(
         move |v: Vec<Vec<LaxVal>>| v.drop_with_alloc_elems(alloc),
     );
     for (slot, &len) in slot_lens.iter().enumerate() {
-        let slot_u64 = u64::try_from(slot).map_err(|_| LaxEvalError::InvalidGraph)?;
+        let slot_u64 = crate::numeric::usize_to_u64(slot);
         let s_seed = seed.wrapping_add(slot_u64.wrapping_mul(0xbf58_476d_1ce4_e5b9));
         owned.push(LaxFieldEval::random_input(len, s_seed)?);
     }
@@ -1627,8 +1633,7 @@ fn eval_lax_node(
 ) -> Result<Vec<LaxVal>, LaxEvalError> using alloc: Alloc<'_> {
     match node.op {
         ComputeOp::Input { slot, shape, .. } => {
-            let expected =
-                usize::try_from(shape.elem_count()).map_err(|_| LaxEvalError::InvalidGraph)?;
+            let expected = lax_input_len(shape)?;
             let slice = inputs.get(usize::from(slot)).ok_or(LaxEvalError::InvalidGraph)?;
             let head = slice.get(..expected).ok_or(LaxEvalError::InvalidGraph)?;
             Vec::try_from_slice(head).map_err(LaxEvalError::Allocation)

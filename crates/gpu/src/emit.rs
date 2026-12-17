@@ -524,7 +524,7 @@ pub fn emit_msl(module: &ShaderModule<'_>, out: &mut dyn Write) -> fmt::Result {
 
     for entry in module.entries {
         let d = entry.desc;
-        crate::entry::check(d).map_err(|_| fmt::Error)?;
+        let Ok(()) = crate::entry::check(d) else { return Err(fmt::Error) };
         inspect_body(entry.body, module.structs, Some(d.stage), MAX_IR_DEPTH, &mut 0)?;
         match d.stage {
             Stage::Vertex => {
@@ -1290,7 +1290,7 @@ fn emit_wgsl_inner(module: &ShaderModule<'_>, out: &mut dyn Write, unified_pipel
     let mut sizes_binding = None;
     for (entry_index, entry) in module.entries.iter().enumerate() {
         let d = entry.desc;
-        crate::entry::check(d).map_err(|_| fmt::Error)?;
+        let Ok(()) = crate::entry::check(d) else { return Err(fmt::Error) };
         if !unified_pipeline {
             next_binding = 0;
         }

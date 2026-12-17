@@ -46,9 +46,11 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
         let Expr::If { then, .. } = self.expr_c(cc, e)? else { return Err(malformed("an `if let` that is not an `if`")) };
         let dst = self.reg(cc, Kind::V);
         let fail = self.list(cc);
-        cc.tasks.push(C::IfLetEnd { e, dst, fail });
-        cc.tasks.push(C::Eval(then, Mode::Value));
-        cc.tasks.push(C::CondLink { e: cond, fail });
+        with alloc = self.alloc {
+            cc.tasks.try_push(C::IfLetEnd { e, dst, fail })?;
+            cc.tasks.try_push(C::Eval(then, Mode::Value))?;
+            cc.tasks.try_push(C::CondLink { e: cond, fail })?;
+        }
         Ok(())
     }
 
@@ -59,15 +61,19 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             C::CondLink { e, fail } => match self.expr_c(cc, e)? {
                 // Left before right: the right is pushed first, so it is taken after.
                 Expr::Binary { op: BinOp::And, lhs, rhs } => {
-                    cc.tasks.push(C::CondLink { e: rhs, fail });
-                    cc.tasks.push(C::CondLink { e: lhs, fail });
+                    with alloc = self.alloc {
+                        cc.tasks.try_push(C::CondLink { e: rhs, fail })?;
+                        cc.tasks.try_push(C::CondLink { e: lhs, fail })?;
+                    }
                 }
                 Expr::Let { pat, init } => {
                     // As a `match` scrutinee: a register local is matched through a copy unless
                     // the pattern binds by reference.
                     let mode = if !self.binds_by_ref(cc, pat) && self.reg_local(cc, init).is_some() { Mode::Value } else { Mode::Place };
-                    cc.tasks.push(C::CondLet { e, fail });
-                    cc.tasks.push(C::Eval(init, mode));
+                    with alloc = self.alloc {
+                        cc.tasks.try_push(C::CondLet { e, fail })?;
+                        cc.tasks.try_push(C::Eval(init, mode))?;
+                    }
                 }
                 Expr::Binary {
                     op: BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem
@@ -85,8 +91,10 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 | Expr::FormatArgs { .. } | Expr::Await(_) | Expr::Do(_) | Expr::Defer(_)
                 | Expr::AsyncBlock { .. } | Expr::Underscore | Expr::OffsetOf { .. } | Expr::RawRef { .. }
                 | Expr::OutRef { .. } | Expr::ConstBlock { .. } | Expr::Asm { .. } => {
-                    cc.tasks.push(C::CondBool { e, fail });
-                    cc.tasks.push(C::Eval(e, Mode::Value));
+                    with alloc = self.alloc {
+                        cc.tasks.try_push(C::CondBool { e, fail })?;
+                        cc.tasks.try_push(C::Eval(e, Mode::Value))?;
+                    }
                 }
             },
             C::CondLet { e, fail } => {
@@ -109,13 +117,17 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 self.patch(code, cc, fail)?;
                 match else_ {
                     Some(x) => {
-                        cc.tasks.push(C::IfElse { e, dst, jump: end });
-                        cc.tasks.push(C::Eval(x, Mode::Value));
+                        with alloc = self.alloc {
+                            cc.tasks.try_push(C::IfElse { e, dst, jump: end })?;
+                            cc.tasks.try_push(C::Eval(x, Mode::Value))?;
+                        }
                     }
                     None => {
                         self.emit_unit(code, cc, dst)?;
                         self.patch_one(code, end)?;
-                        cc.rs.push(dst);
+                        with alloc = self.alloc {
+                            cc.rs.try_push(dst)?;
+                        }
                     }
                 }
             }

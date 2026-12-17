@@ -64,7 +64,7 @@
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "The procedural macro boundary owns token parsing and code generation. Runtime layout traits belong in gpu."
+    "notes": "The procedural macro boundary owns token parsing and code generation. Runtime layout traits belong in gpu. H375 Array length validation stays in generated const code."
   },
   "conclusions": [
     "H89 source audit — ShaderStruct and Varyings metadata alone cannot establish byte validity for a Pod implementation.",
@@ -73,6 +73,7 @@
     "H237 source audit — No manifest dependencies. Checked generated paths against gpu entry and emit definitions. Expansion follows token order with no unordered hash iteration or listed Stage-0 forms. Non-vertex struct constructors still require fields in declaration order because their IR arguments are positional. No compilation or tests ran.",
     "H265 after #4098. Zero listed Stage-0 sites. Both source files use proc_macro and core or standard library interfaces. No drift found in generated entry traits, Pod bounds, stages, slot types, shader IR constructors, texture or ray calls against gpu. No source changes. Static source review against origin/main only. No compilation or tests ran.",
     "H298 static review. Macro output follows token and parameter order. No hash-backed iteration, generated GPU API mismatch or listed Stage-0 trap found. No compilation or tests ran.",
-    "H321 source audit of lib.rs and ir.rs found no violations of the six rules. Parser and expansion errors produce compile_error! tokens. Generated layout diagnostics are const-only, slot indices come from the same parameter list as PARAMS, and array lengths are range-checked before conversion. Both wildcard arms match strings. Token order is deterministic. No source changes, compilation or tests."
+    "H321 source audit of lib.rs and ir.rs found no violations of the six rules. Parser and expansion errors produce compile_error! tokens. Generated layout diagnostics are const-only, slot indices come from the same parameter list as PARAMS, and array lengths are range-checked before conversion. Both wildcard arms match strings. Token order is deterministic. No source changes, compilation or tests.",
+    "H375 static review. Replaced two generated array length casts with checked byte conversion, handled 25 error mappings and three ignored bindings, and preserved shader index widening as an IR identity. Proc-macro entry points are unchanged. No compilation or tests."
   ]
 }

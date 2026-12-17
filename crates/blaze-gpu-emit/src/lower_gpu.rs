@@ -635,9 +635,11 @@ fn emit_gpu(
     let root_params = module.region_params(root);
     // Both ABIs allocate at most one binding per parameter. The WGSL root
     // uniform replaces at least one scalar binding when present.
-    u32::try_from(root_params.len()).map_err(|_| LowerGpuError::UnsupportedOperation {
-        what: "AIR->GPU: parameter count exceeds 32-bit binding space",
-    })?;
+    if u32::try_from(root_params.len()).is_err() {
+        return Err(LowerGpuError::UnsupportedOperation {
+            what: "AIR->GPU: parameter count exceeds 32-bit binding space",
+        });
+    }
     let used_builtins = scan_used_gpu_builtins(module, root)?;
 
     // Kernel entry points return void. Tensor intermediates must reach an explicit Store;
@@ -4061,7 +4063,7 @@ mod tests {
             &[(AirGpuTy::F32, Uniformity::Uniform, EffectMask::PURE)],
         );
         let bx = m.region_params(bridge_r)[0];
-        let bridge_val = if use_softmax_bridge {
+        if use_softmax_bridge {
             let scale_c = m.push_node(
                 NodeKind::ConstF32(0.25_f32.to_bits()),
                 EffectMask::PURE,
@@ -4085,7 +4087,6 @@ mod tests {
             );
             let res = m.node_outputs(exp_n)[0];
             m.seal_region(bridge_r, &[scale_c, scaled, exp_n], &[res]);
-            res
         } else {
             let zero_c = m.push_node(
                 NodeKind::ConstF32(0.0_f32.to_bits()),
@@ -4103,9 +4104,7 @@ mod tests {
             );
             let res = m.node_outputs(relu_n)[0];
             m.seal_region(bridge_r, &[zero_c, relu_n], &[res]);
-            res
-        };
-        let _ = bridge_val;
+        }
 
         let bridge_map = m.push_node(
             NodeKind::Map { input: t0_out, body_region: bridge_r },

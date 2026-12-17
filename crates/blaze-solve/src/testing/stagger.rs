@@ -52,13 +52,13 @@ fn build(tys: &mut TestTys, obligations: u32, waves: u32, wave: &mut dyn FnMut(u
     }
     let mut goals = Vec::new();
     // The links, last first, so a pass in registration order sees each only after its input.
-    for k in (1..waves as usize).rev() {
+    for k in (1..crate::index(waves)).rev() {
         let l = tys.mk_list(&[vars[k - 1]])?;
         let alias = tys.mk(TyKind::Alias(Rigid::No, AliasKind::Projection, item, l))?;
         goals.push(Pred::Projection { alias, term: vars[k] });
     }
     for i in 0..obligations {
-        let v = vars[(wave(i) % waves) as usize];
+        let v = vars[crate::index(wave(i) % waves)];
         let l = tys.mk_list(&[v])?;
         let t = tys.mk(TyKind::Adt(w, l))?;
         let args = tys.mk_list(&[t])?;

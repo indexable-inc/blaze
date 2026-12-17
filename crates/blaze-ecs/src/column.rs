@@ -93,12 +93,12 @@ impl Storage {
             out.try_push(1u8).map_err(|r| EcsError::Alloc(r.why))?;
             (codec.encode)(val, out, alloc)?;
         } else if let Some(vtable) = reflect {
-            let rv = (vtable.to_value)(val, alloc).map_err(|_| {
-                self.invalid("failed to reflect component", "failed to reflect sparse component")
-            })?;
-            let json = blaze_json::to_string_in(&rv, JsonWriteOptions::COMPACT, alloc).map_err(|_| {
-                self.invalid("failed to encode reflected json", "failed to encode sparse reflected json")
-            })?;
+            let Ok(rv) = (vtable.to_value)(val, alloc) else {
+                return Err(self.invalid("failed to reflect component", "failed to reflect sparse component"));
+            };
+            let Ok(json) = blaze_json::to_string_in(&rv, JsonWriteOptions::COMPACT, alloc) else {
+                return Err(self.invalid("failed to encode reflected json", "failed to encode sparse reflected json"));
+            };
             out.try_push(2u8).map_err(|r| EcsError::Alloc(r.why))?;
             out.try_extend_from_slice(json.as_str().as_bytes())?;
         } else {
@@ -125,12 +125,12 @@ impl Storage {
             }
             2 => {
                 let Some(vtable) = reflect else { return Ok(false) };
-                let val = blaze_json::read_in(payload, JsonLimits::SHIPPED, alloc).map_err(|_| {
-                    self.invalid("invalid reflected json payload", "invalid sparse reflected json payload")
-                })?;
-                let item = (vtable.from_value)(&val, alloc).map_err(|_| {
-                    self.invalid("reflected component decode failed", "sparse reflected decode failed")
-                })?;
+                let Ok(val) = blaze_json::read_in(payload, JsonLimits::SHIPPED, alloc) else {
+                    return Err(self.invalid("invalid reflected json payload", "invalid sparse reflected json payload"));
+                };
+                let Ok(item) = (vtable.from_value)(&val, alloc) else {
+                    return Err(self.invalid("reflected component decode failed", "sparse reflected decode failed"));
+                };
                 insert(item)?;
             }
             _ => return Err(self.invalid("unknown component payload tag", "unknown sparse payload tag")),
@@ -151,8 +151,11 @@ pub(crate) fn snapshot_codec_vtable<T: SnapshotCodec>() -> BinaryCodec<T> {
     BinaryCodec { encode: enc::<T>, decode: T::decode_snapshot }
 }
 
-fn scalar_bytes<const N: usize>(bytes: &[u8], reason: &'static str) -> Result<[u8; N], EcsError> {
-    bytes.try_into().map_err(|_| EcsError::InvalidSnapshot { reason })
+pub(super) fn scalar_bytes<const N: usize>(bytes: &[u8], reason: &'static str) -> Result<[u8; N], EcsError> {
+    let Ok(arr) = bytes.try_into() else {
+        return Err(EcsError::InvalidSnapshot { reason });
+    };
+    Ok(arr)
 }
 
 impl SnapshotCodec for u32 {
@@ -223,9 +226,7 @@ impl SnapshotCodec for Entity {
         out.try_extend_from_slice(&self.raw().to_le_bytes()).map_err(EcsError::Alloc)
     }
     fn decode_snapshot(bytes: &[u8]) -> Result<Self, EcsError> {
-        let arr: [u8; 8] = bytes
-            .try_into()
-            .map_err(|_| EcsError::InvalidSnapshot { reason: "expected 8 bytes for Entity" })?;
+        let arr = scalar_bytes(bytes, "expected 8 bytes for Entity")?;
         Ok(Entity::from_raw(u64::from_le_bytes(arr)))
     }
 }

@@ -2373,7 +2373,8 @@ fn verify_events(
     let mut queue = LinearGuard::new(CompactVec::<u32>::new(), |v| v.drop_with(alloc));
     for (v, (&v_reg, &deg)) in node_region.iter().zip(in_deg.as_slice().iter()).enumerate() {
         if v_reg != u32::MAX && deg == 0 {
-            queue.try_push(u32::try_from(v).map_err(|_| invalid)?)
+            let Ok(node) = u32::try_from(v) else { return Err(invalid) };
+            queue.try_push(node)
                 .map_err(|r| GpuAirVerifyError::ScratchAllocation(r.why))?;
         }
     }
@@ -3012,11 +3013,11 @@ pub fn verify_safe_gpu_air(
         return Err(GpuAirVerifyError::ZeroLoopFuel);
     }
 
-    let checked_memory_ops = u32::try_from(checked_memory_ops).map_err(|_| {
-        GpuAirVerifyError::InvalidTypeOrTable {
+    let Ok(checked_memory_ops) = u32::try_from(checked_memory_ops) else {
+        return Err(GpuAirVerifyError::InvalidTypeOrTable {
             what: "GPU AIR memory operation count exceeds certificate width",
-        }
-    })?;
+        });
+    };
     let func_idx_u32 = usize_to_u32_sat(func_idx);
     let mut h = Hasher::on(Engine::SCALAR, Mode::Hash);
     h.update(b"blaze.air.gpu.safe.cert.v1");
@@ -3065,14 +3066,13 @@ pub(crate) fn add_shared_bytes(
     let sum = offset
         .checked_add(bytes)
         .ok_or(GpuAirVerifyError::SharedMemoryLimitExceeded { bytes: u32::MAX, limit })?;
-    if sum > u64::from(limit) {
-        return Err(GpuAirVerifyError::SharedMemoryLimitExceeded {
-            bytes: u32::try_from(sum).unwrap_or(u32::MAX),
-            limit,
-        });
+    let Ok(sum) = u32::try_from(sum) else {
+        return Err(GpuAirVerifyError::SharedMemoryLimitExceeded { bytes: u32::MAX, limit });
+    };
+    if sum > limit {
+        return Err(GpuAirVerifyError::SharedMemoryLimitExceeded { bytes: sum, limit });
     }
-    *total = u32::try_from(sum)
-        .map_err(|_| GpuAirVerifyError::SharedMemoryLimitExceeded { bytes: u32::MAX, limit })?;
+    *total = sum;
     Ok(())
 }
 

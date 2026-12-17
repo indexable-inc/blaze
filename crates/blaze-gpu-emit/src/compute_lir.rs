@@ -206,8 +206,9 @@ pub fn lower_graph_to_lir<A: Allocator + Clone>(
         } else {
             let bytes = node.shape.elem_count().max(1).checked_mul(4)
                 .ok_or(ComputeLirError::BufferSizeOverflow { node: id })?;
-            let size_u32 = u32::try_from(bytes)
-                .map_err(|_| ComputeLirError::BufferSizeOverflow { node: id })?;
+            let Ok(size_u32) = u32::try_from(bytes) else {
+                return Err(ComputeLirError::BufferSizeOverflow { node: id });
+            };
             let slot = b.slot(size_u32, 2, SlotKind::Temp);
             b.slot_addr(slot)
         });
@@ -1272,9 +1273,9 @@ pub fn lower_looplet_program_to_lir<A: Allocator + Copy>(
             max: MAX_LOWER_NODES,
         });
     }
-    let nodes_len_u32 = u32::try_from(nodes.len()).map_err(|_| {
-        ComputeLirError::CapacityExceeded { kind: "Looplet nodes", max: MAX_LOWER_NODES }
-    })?;
+    let Ok(nodes_len_u32) = u32::try_from(nodes.len()) else {
+        return Err(ComputeLirError::CapacityExceeded { kind: "Looplet nodes", max: MAX_LOWER_NODES });
+    };
     if root.index() >= nodes.len() {
         return Err(ComputeLirError::InvalidGraph(ComputeGraphError::InvalidNodeRef {
             consumer: None,

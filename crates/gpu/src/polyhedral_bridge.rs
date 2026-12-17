@@ -123,7 +123,7 @@ pub struct ProvenTilePlan {
     tiled_axes: [u8; 2],
     swizzle: Swizzle,
     target: TargetModel,
-    bounds_proofs: [Option<AffineBoundsProof>; MAX_BOUNDS_PROOFS as usize],
+    bounds_proofs: [Option<AffineBoundsProof>; crate::usize_from_u8(MAX_BOUNDS_PROOFS)],
     bounds_count: u8,
 }
 
@@ -164,7 +164,7 @@ impl ProvenTilePlan {
         self.target
     }
 
-    pub const fn bounds_proofs(&self) -> &[Option<AffineBoundsProof>; MAX_BOUNDS_PROOFS as usize] {
+    pub const fn bounds_proofs(&self) -> &[Option<AffineBoundsProof>; crate::usize_from_u8(MAX_BOUNDS_PROOFS)] {
         &self.bounds_proofs
     }
 
@@ -243,8 +243,8 @@ fn tile_plan(
     let tile_a_layout = verified_schedule.tile_a_layout();
     let tile_b_layout = verified_schedule.tile_b_layout();
     // Swizzling can extend the backing span beyond the logical element count.
-    let required = (tile_a_layout.span_elems() as u64)
-        .saturating_add(tile_b_layout.span_elems() as u64)
+    let required = crate::u64_from_usize(tile_a_layout.span_elems())
+        .saturating_add(crate::u64_from_usize(tile_b_layout.span_elems()))
         .saturating_mul(u64::from(schedule.elem_bytes))
         .saturating_mul(u64::from(schedule.pipeline_stages));
     if required > u64::from(target.shared_mem_bytes) {
@@ -270,7 +270,7 @@ fn tile_plan(
         tiled_axes,
         swizzle: schedule.swizzle,
         target: *target,
-        bounds_proofs: [None; MAX_BOUNDS_PROOFS as usize],
+        bounds_proofs: [None; crate::usize_from_u8(MAX_BOUNDS_PROOFS)],
         bounds_count: 0,
     })
 }

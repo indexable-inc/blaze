@@ -2,7 +2,10 @@
 //! keeps the literal's kind and suffix. The evaluator reads its value from the token text
 //! at the expression's item-relative range.
 
-use blaze_own::{Alloc, Vec};
+use blaze_own::{Alloc, LinearGuard, cap::Vec};
+
+use crate::Refusal;
+use crate::machine::{scratch_failure, scratch_vec};
 
 /// Why a literal's text gave no value. The checker has accepted the token, so each is a
 /// mismatch between the text and the body (a wrong range), or a form not built here.
@@ -97,109 +100,73 @@ pub(crate) fn char(text: &str) -> Result<u32, LitError> {
     Ok(c)
 }
 
-/// The bytes of a C string literal (`c"..."`, `cr#"..."#`) and the NUL that ends them: the
-/// Reference, "Tokens", "C string and raw C string literals": `\xNN` is that byte (any of
-/// 0x01..=0xFF), `\u{..}` and every other character its UTF-8, and no NUL may be inside.
-pub(crate) fn c_bytes<'a>(text: &str, alloc: Alloc<'a>) -> Result<Vec<u8, Alloc<'a>>, LitError> {
-    // Every diagnostic offset below points inside this token, including its prefix.
-    u32::try_from(text.len()).map_err(|_| LitError::TooLarge)?;
-    let rest = text.strip_prefix('c').ok_or(LitError::NotThatKind)?;
-    let mut out = Vec::new_in(alloc);
-    if let Some(raw) = rest.strip_prefix('r') {
-        let hashes = raw.bytes().take_while(|&b| b == b'#').count();
-        let body = raw.get(hashes..raw.len().saturating_sub(hashes)).ok_or(LitError::NotThatKind)?;
-        let body = body.strip_prefix('"').and_then(|b| b.strip_suffix('"')).ok_or(LitError::NotThatKind)?;
-        // The text before the body: `c`, `r`, the hashes and the quote.
-        let start = 3 + hashes;
-        if let Some(i) = body.bytes().position(|b| b == 0) {
-            return Err(LitError::InteriorNul { at: u32::try_from(start + i).map_err(|_| LitError::TooLarge)? });
-        }
-        out.extend_from_slice(body.as_bytes());
-        out.push(0);
-        return Ok(out);
+impl From<LitError> for Refusal<'_> {
+    fn from(error: LitError) -> Self {
+        Self::Literal(error)
     }
-    let body = rest.strip_prefix('"').and_then(|b| b.strip_suffix('"')).ok_or(LitError::NotThatKind)?.as_bytes();
-    // The text before the body: `c` and the quote.
-    let start = 2;
-    let mut at = 0;
-    while let Some(&current) = body.get(at) {
-        if current == b'\\' && body.get(at + 1) == Some(&b'\n') {
-            at += 2;
-            while matches!(body.get(at).copied(), Some(b' ' | b'\t' | b'\n' | b'\r')) {
-                at += 1;
-            }
-            continue;
-        }
-        let here = at;
-        if current == b'\\' && body.get(at + 1) == Some(&b'x') {
-            // A `\x` escape is one byte, past ASCII too.
-            let (c, used) = unescape_one(body.get(at..).ok_or(LitError::NotThatKind)?, true)?;
-            at += used;
-            if c == 0 {
-                return Err(LitError::InteriorNul { at: u32::try_from(start + here).map_err(|_| LitError::TooLarge)? });
-            }
-            out.push(u8::try_from(c).map_err(|_| LitError::NotThatKind)?);
-        } else if current == b'\\' {
-            let (c, used) = unescape_one(body.get(at..).ok_or(LitError::NotThatKind)?, false)?;
-            at += used;
-            if c == 0 {
-                return Err(LitError::InteriorNul { at: u32::try_from(start + here).map_err(|_| LitError::TooLarge)? });
-            }
-            let ch = core::char::from_u32(c).ok_or(LitError::NotThatKind)?;
-            let mut b = [0u8; 4];
-            out.extend_from_slice(ch.encode_utf8(&mut b).as_bytes());
-        } else {
-            if current == 0 {
-                return Err(LitError::InteriorNul { at: u32::try_from(start + here).map_err(|_| LitError::TooLarge)? });
-            }
-            out.push(current);
-            at += 1;
-        }
-    }
-    out.push(0);
-    Ok(out)
 }
 
-/// The bytes of a string or byte string literal (`"..."`, `r#"..."#`, `b"..."`, `br"..."`):
-/// UTF-8 for a string.
-pub(crate) fn bytes<'a>(text: &str, alloc: Alloc<'a>) -> Result<Vec<u8, Alloc<'a>>, LitError> {
-    let mut out = Vec::new_in(alloc);
-    let (byte, rest) = match text.strip_prefix('b') {
-        Some(r) => (true, r),
-        None => (false, text),
+/// String, byte string and C string tokens share raw bodies, continuations and escapes.
+/// In a C string, a hex escape denotes one byte, Unicode scalars use UTF-8, and only
+/// the terminator may be zero. Preserve its source offset even for escaped NULs.
+pub(crate) fn bytes<'a>(
+    text: &str, alloc: Alloc<'a>, c: bool,
+) -> Result<LinearGuard<Vec<u8>, impl FnOnce(Vec<u8>) + 'a>, Refusal<'a>> {
+    let (byte, rest) = if c {
+        u32::try_from(text.len()).map_err(|_| LitError::TooLarge)?;
+        (false, text.strip_prefix('c').ok_or(LitError::NotThatKind)?)
+    } else if let Some(rest) = text.strip_prefix('b') {
+        (true, rest)
+    } else {
+        (false, text)
     };
-    if let Some(raw) = rest.strip_prefix('r') {
-        let hashes = raw.bytes().take_while(|&b| b == b'#').count();
-        let body = raw.get(hashes..raw.len().saturating_sub(hashes)).ok_or(LitError::NotThatKind)?;
-        let body = body.strip_prefix('"').and_then(|b| b.strip_suffix('"')).ok_or(LitError::NotThatKind)?;
-        // A raw string's `\r\n` is kept as written: rustc refuses a bare CR in one.
-        out.extend_from_slice(body.as_bytes());
-        return Ok(out);
-    }
-    let body = rest.strip_prefix('"').and_then(|b| b.strip_suffix('"')).ok_or(LitError::NotThatKind)?.as_bytes();
-    let mut at = 0;
-    while let Some(&current) = body.get(at) {
-        if current == b'\\' && body.get(at + 1) == Some(&b'\n') {
-            // A line continuation: the newline and the whitespace after it are skipped.
-            at += 2;
-            while matches!(body.get(at).copied(), Some(b' ' | b'\t' | b'\n' | b'\r')) {
-                at += 1;
+    let mut out = scratch_vec::<u8>(alloc);
+    with alloc = alloc {
+        if let Some(raw) = rest.strip_prefix('r') {
+            let hashes = raw.bytes().take_while(|&b| b == b'#').count();
+            let body = raw.get(hashes..raw.len().saturating_sub(hashes)).ok_or(LitError::NotThatKind)?;
+            let body = body.strip_prefix('"').and_then(|b| b.strip_suffix('"')).ok_or(LitError::NotThatKind)?;
+            if c {
+                if let Some(i) = body.bytes().position(|b| b == 0) {
+                    let at = u32::try_from(3 + hashes + i).map_err(|_| LitError::TooLarge)?;
+                    return Err(Refusal::Literal(LitError::InteriorNul { at }));
+                }
             }
-            continue;
-        }
-        if current == b'\\' {
-            let (c, used) = unescape_one(body.get(at..).ok_or(LitError::NotThatKind)?, byte)?;
-            at += used;
-            if byte {
-                out.push(u8::try_from(c).map_err(|_| LitError::NotThatKind)?);
-            } else {
-                let ch = core::char::from_u32(c).ok_or(LitError::NotThatKind)?;
-                let mut b = [0u8; 4];
-                out.extend_from_slice(ch.encode_utf8(&mut b).as_bytes());
-            }
+            out.try_extend_from_slice(body.as_bytes()).map_err(scratch_failure)?;
         } else {
-            out.push(current);
-            at += 1;
+            let body = rest.strip_prefix('"').and_then(|b| b.strip_suffix('"')).ok_or(LitError::NotThatKind)?.as_bytes();
+            let mut at = 0;
+            while let Some(&current) = body.get(at) {
+                if current == b'\\' && body.get(at + 1) == Some(&b'\n') {
+                    at += 2;
+                    while matches!(body.get(at).copied(), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+                        at += 1;
+                    }
+                    continue;
+                }
+                let single = byte || (c && body.get(at + 1) == Some(&b'x'));
+                let (value, used) = if current == b'\\' {
+                    unescape_one(body.get(at..).ok_or(LitError::NotThatKind)?, single)?
+                } else {
+                    (u32::from(current), 1)
+                };
+                if c && value == 0 {
+                    let at = u32::try_from(2 + at).map_err(|_| LitError::TooLarge)?;
+                    return Err(Refusal::Literal(LitError::InteriorNul { at }));
+                }
+                if current != b'\\' || single {
+                    let b = u8::try_from(value).map_err(|_| LitError::NotThatKind)?;
+                    out.try_push(b).map_err(|error| scratch_failure(error.why))?;
+                } else {
+                    let ch = core::char::from_u32(value).ok_or(LitError::NotThatKind)?;
+                    let mut b = [0u8; 4];
+                    out.try_extend_from_slice(ch.encode_utf8(&mut b).as_bytes()).map_err(scratch_failure)?;
+                }
+                at += used;
+            }
+        }
+        if c {
+            out.try_push(0).map_err(|error| scratch_failure(error.why))?;
         }
     }
     Ok(out)

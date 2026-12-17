@@ -1,5 +1,5 @@
 use blaze_hash::{FixedState, HashMap, HashSet, MapOpts, SetOpts};
-use blaze_own::{Alloc, BTreeSet, CollectIn, String, Vec, format_in};
+use blaze_own::{Alloc, BTreeSet, CollectIn, String, format_in};
 
 use super::*;
 
@@ -163,20 +163,21 @@ fn perfect_hash_finds_each_name_and_nothing_else() {
         assert_eq!(TargetFeature::named(name), feature);
     }
     let fixed = ["", " ", "avx 2", "AVX2", "sse4", "v8.10a", "crt-static", "64bit"];
-    let mut others: Vec<String<Alloc<'static>>, Alloc<'static>> = Vec::new_in(a());
-    others.extend(fixed.iter().map(|it| String::from_str_in(it, a())));
+    let check = |other: &str| {
+        let linear = NAMES.iter().position(|it| *it == other);
+        assert_eq!(TargetFeature::from_name(other).map(TargetFeature::index), linear, "{other:?}");
+    };
+    for other in fixed {
+        check(other);
+    }
     for name in NAMES {
-        others.push(format_in!(a(), "{name}x"));
-        others.push(format_in!(a(), "+{name}"));
-        others.push(format_in!(a(), " {name}"));
-        others.push(String::from_str_in(&name[..name.len() - 1], a()));
+        check(format_in!(a(), "{name}x").as_str());
+        check(format_in!(a(), "+{name}").as_str());
+        check(format_in!(a(), " {name}").as_str());
+        check(&name[..name.len() - 1]);
         let mut upper = String::from_str_in(name, a());
         upper.as_mut_str().make_ascii_uppercase();
-        others.push(upper);
-    }
-    for other in &others {
-        let linear = NAMES.iter().position(|it| *it == other.as_str());
-        assert_eq!(TargetFeature::from_name(other).map(TargetFeature::index), linear, "{other:?}");
+        check(upper.as_str());
     }
 }
 

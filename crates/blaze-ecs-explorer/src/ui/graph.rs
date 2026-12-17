@@ -175,8 +175,6 @@ fn displayed_radius(radius: f32, selected: bool, hovered: bool) -> f32 {
 
 /// Advance the `World`-backed force-directed layout (or project live `SpatialBody` coordinates)
 /// and pack WebGPU instance buffers directly in WASM memory (zero unchecked indexing).
-// flat WASM viewport state avoids wrapper allocation
-#[allow(clippy::too_many_arguments)]
 pub fn step_and_pack(
     world: &mut World<'_>,
     entries: &[NodeEntry],
@@ -403,7 +401,10 @@ pub fn step_and_pack(
             } else {
                 (0.75, 0.74, 0.72, 0.05)
             };
-            push_edge(&mut out.edges, na.px, na.py, nb.px, nb.py, r, g, bl, al);
+            if out.edges.try_extend_from_slice(&[na.px, na.py, nb.px, nb.py, r, g, bl, al]).is_err() {
+                out.edges.clear();
+                return;
+            }
         }
     } else {
         for &(a, b, is_isa) in rel_edges.0.as_slice() {
@@ -416,7 +417,10 @@ pub fn step_and_pack(
                 } else {
                     (0.80, 0.79, 0.77, 0.14)
                 };
-                push_edge(&mut out.edges, na.px, na.py, nb.px, nb.py, r, g, bl, al);
+                if out.edges.try_extend_from_slice(&[na.px, na.py, nb.px, nb.py, r, g, bl, al]).is_err() {
+                    out.edges.clear();
+                    return;
+                }
             }
         }
         for s in sim.0.as_slice() {
@@ -428,7 +432,11 @@ pub fn step_and_pack(
                     && (sb.dx * sb.dx + sb.dy * sb.dy + sb.dz * sb.dz) > 0.001 {
                     let vx_end = s.px + (sb.dx * 2.4 + sb.dz * 0.65) * 1.4;
                     let vy_end = s.py + (-sb.dy * 2.4 - sb.dz * 0.45) * 1.4;
-                    push_edge(&mut out.edges, s.px, s.py, vx_end, vy_end, 0.878, 0.275, 0.102, 0.78);
+                    let edge = [s.px, s.py, vx_end, vy_end, 0.878, 0.275, 0.102, 0.78];
+                    if out.edges.try_extend_from_slice(&edge).is_err() {
+                        out.edges.clear();
+                        return;
+                    }
                 }
             }
         }
@@ -447,7 +455,9 @@ pub fn step_and_pack(
         sorted_hits.0.as_slice()
     };
     let mut lw = CapStringWriter::new(&mut out.labels, alloc);
-    let _ = lw.write_str("[");
+    // The writer retains the first allocation failure until finish(). Keep packing
+    // GPU records even when the optional label overlay runs out of memory.
+    let mut labels_ok = lw.write_str("[").is_ok();
     let mut first_label = true;
     for (s, entry) in sim.0.as_slice().iter().zip(entries.iter()) {
         if !s.visible {
@@ -489,19 +499,17 @@ pub fn step_and_pack(
             0.0
         };
 
-        let _ = out.nodes.try_push(s.px);
-        let _ = out.nodes.try_push(s.py);
-        let _ = out.nodes.try_push(s.radius);
-        let _ = out.nodes.try_push(flags);
-        let _ = out.nodes.try_push(r);
-        let _ = out.nodes.try_push(g);
-        let _ = out.nodes.try_push(b);
-        let _ = out.nodes.try_push(a);
-
-        if !first_label {
-            let _ = lw.write_str(",");
+        let node = [s.px, s.py, s.radius, flags, r, g, b, a];
+        if out.nodes.try_extend_from_slice(&node).is_err() {
+            out.nodes.clear();
+            out.edges.clear();
+            out.labels.clear();
+            return;
         }
-        first_label = false;
+
+        if !labels_ok {
+            continue;
+        }
         let label_flags: u8 = if is_sel {
             1
         } else if is_hov {
@@ -511,38 +519,17 @@ pub fn step_and_pack(
         } else {
             0
         };
-        let _ = write!(lw, "[{},{:.2},{:.2},\"", s.slot, s.px, s.py);
+        let separator = if first_label { "" } else { "," };
+        first_label = false;
         let label = entry_names.get(entry.name_start..entry.name_end).unwrap_or("");
-        write_json_escaped(&mut lw, label);
-        let _ = write!(lw, "\",{}]", label_flags);
+        labels_ok = write!(lw, "{separator}[{},{:.2},{:.2},\"", s.slot, s.px, s.py).is_ok()
+            && write_json_escaped(&mut lw, label).is_ok()
+            && write!(lw, "\",{}]", label_flags).is_ok();
     }
-    let _ = lw.write_str("]");
-    if lw.finish().is_err() {
+    let complete = labels_ok && lw.write_str("]").is_ok();
+    if lw.finish().is_err() || !complete {
         out.labels.clear();
     }
-}
-
-// flat 8-float WebGPU edge record
-#[allow(clippy::too_many_arguments)]
-fn push_edge(
-    edges: &mut CapVec<f32>,
-    x0: f32,
-    y0: f32,
-    x1: f32,
-    y1: f32,
-    r: f32,
-    g: f32,
-    b: f32,
-    a: f32,
-) using alloc: Alloc<'_> {
-    let _ = edges.try_push(x0);
-    let _ = edges.try_push(y0);
-    let _ = edges.try_push(x1);
-    let _ = edges.try_push(y1);
-    let _ = edges.try_push(r);
-    let _ = edges.try_push(g);
-    let _ = edges.try_push(b);
-    let _ = edges.try_push(a);
 }
 
 /// Hit-test graph nodes in world coordinates, returning the matching server entity slot.
@@ -627,32 +614,19 @@ pub fn fit_bounds(
     (cx, cy, w, h)
 }
 
-fn write_json_escaped<W: core::fmt::Write>(out: &mut W, s: &str) {
+fn write_json_escaped<W: core::fmt::Write>(out: &mut W, s: &str) -> core::fmt::Result {
     for ch in s.chars() {
         match ch {
-            '"' => {
-                let _ = out.write_str("\\\"");
-            }
-            '\\' => {
-                let _ = out.write_str("\\\\");
-            }
-            '\n' => {
-                let _ = out.write_str("\\n");
-            }
-            '\r' => {
-                let _ = out.write_str("\\r");
-            }
-            '\t' => {
-                let _ = out.write_str("\\t");
-            }
-            c if c >= ' ' => {
-                let _ = out.write_char(c);
-            }
-            c => {
-                let _ = write!(out, r"\u{:04x}", u32::from(c));
-            }
-        }
+            '"' => out.write_str("\\\""),
+            '\\' => out.write_str("\\\\"),
+            '\n' => out.write_str("\\n"),
+            '\r' => out.write_str("\\r"),
+            '\t' => out.write_str("\\t"),
+            c if c >= ' ' => out.write_char(c),
+            c => write!(out, r"\u{:04x}", u32::from(c)),
+        }?;
     }
+    Ok(())
 }
 
 #[cfg(test)]

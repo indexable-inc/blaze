@@ -693,8 +693,9 @@ impl ComputeGraph {
         if let Some(error) = self.mutation_error {
             return Err(error);
         }
-        let output_count = u32::try_from(self.outputs.len())
-            .map_err(|_| ComputeGraphError::InvalidBound { node: ComputeNodeId(u32::MAX) })?;
+        let Ok(output_count) = u32::try_from(self.outputs.len()) else {
+            return Err(ComputeGraphError::InvalidBound { node: ComputeNodeId(u32::MAX) });
+        };
         if self.outputs.is_empty() {
             return Err(ComputeGraphError::EmptyOutputs);
         }

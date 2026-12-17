@@ -104,7 +104,7 @@ pub fn reduce_tree<M: Monoid + Copy>(xs: &[M]) -> M {
 pub(crate) fn reduce_tree_iter<M: Monoid + Copy>(xs: impl ExactSizeIterator<Item = M>) -> M {
     // Each occupied level represents a set bit of the number of inputs consumed.
     // An exact-size iterator fits in usize, including for zero-sized elements.
-    let mut stack = [None; usize::BITS as usize];
+    let mut stack = [None; crate::usize_from_u32(usize::BITS)];
     for x in xs {
         let mut acc = x;
         for slot in &mut stack {

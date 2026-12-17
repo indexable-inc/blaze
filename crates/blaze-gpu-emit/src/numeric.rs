@@ -213,3 +213,24 @@ fn signed_truncated_integer(
     };
     if negative { -i128::from(magnitude) } else { i128::from(magnitude) }
 }
+
+// Round partial groups up without overflowing the numerator.
+#[inline]
+pub(crate) const fn ceil_div_u32(n: u32, d: u32) -> u32 {
+    n / d + if n % d == 0 { 0 } else { 1 }
+}
+
+#[inline]
+pub(crate) const fn ceil_div_usize(n: usize, d: usize) -> usize {
+    n / d + if n % d == 0 { 0 } else { 1 }
+}
+
+#[inline]
+pub(crate) const fn ceil_div_u64(n: u64, d: u64) -> u64 {
+    n / d + if n % d == 0 { 0 } else { 1 }
+}
+
+#[inline]
+pub(crate) const fn ceil_div_u128(n: u128, d: u128) -> u128 {
+    n / d + if n % d == 0 { 0 } else { 1 }
+}

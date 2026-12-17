@@ -149,6 +149,7 @@ impl Icon {
 }
 
 /// Write an inline `<svg class="ico ...">` into `out`.
+/// The renderer checks the first write failure at the enclosing CapStringWriter::finish.
 pub fn write_icon<W: core::fmt::Write>(out: &mut W, icon: Icon, size: u8, extra_cls: &str) {
     let _ = write!(
         out,

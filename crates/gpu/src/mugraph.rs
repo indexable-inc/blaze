@@ -13,8 +13,13 @@ pub const MERSENNE_P: u64 = (1u64 << 61) - 1;
 pub struct NodeId(pub u32);
 
 impl NodeId {
+    fn from_index(index: usize) -> Result<Self, MuGraphError> {
+        let Ok(raw) = u32::try_from(index) else { return Err(MuGraphError::TooManyNodes) };
+        Ok(Self(raw))
+    }
+
     fn index(self) -> usize {
-        usize::try_from(self.0).unwrap_or(usize::MAX)
+        crate::usize_from_u32(self.0)
     }
 }
 
@@ -26,11 +31,11 @@ pub struct TensorShape {
 
 impl TensorShape {
     pub const fn elems(self) -> u64 {
-        self.rows as u64 * self.cols as u64
+        crate::u64_from_u32(self.rows) * crate::u64_from_u32(self.cols)
     }
 
     pub const fn is_valid(self) -> bool {
-        self.rows != 0 && self.cols != 0 && self.elems() <= u32::MAX as u64
+        self.rows != 0 && self.cols != 0 && self.rows.checked_mul(self.cols).is_some()
     }
 
     pub const fn transposed(self) -> Self {
@@ -226,11 +231,15 @@ impl MuGraph {
     }
 
     fn reserve(&mut self, additional: usize) -> Result<(), MuGraphError> using alloc: Alloc<'_> {
-        self.ops.try_reserve(additional).map_err(|_| MuGraphError::Allocation)?;
-        self.shapes.try_reserve(additional).map_err(|_| MuGraphError::Allocation)?;
-        self.levels.try_reserve(additional).map_err(|_| MuGraphError::Allocation)?;
-        self.layouts.try_reserve(additional).map_err(|_| MuGraphError::Allocation)?;
-        self.degrees.try_reserve(additional).map_err(|_| MuGraphError::Allocation)
+        let Ok(()) = self.ops.try_reserve(additional)
+            .and_then(|()| self.shapes.try_reserve(additional))
+            .and_then(|()| self.levels.try_reserve(additional))
+            .and_then(|()| self.layouts.try_reserve(additional))
+            .and_then(|()| self.degrees.try_reserve(additional))
+        else {
+            return Err(MuGraphError::Allocation);
+        };
+        Ok(())
     }
 
     fn infer(&self, op: MuOp) -> Result<TensorShape, MuGraphError> {
@@ -314,7 +323,7 @@ impl MuGraph {
         level: MemLevel,
         layout: CuteLayout,
     ) -> Result<NodeId, MuGraphError> using alloc: Alloc<'_> {
-        let id = NodeId(u32::try_from(self.ops.len()).map_err(|_| MuGraphError::TooManyNodes)?);
+        let id = NodeId::from_index(self.ops.len())?;
         let shape = self.infer(op)?;
         if layout.size() == 0 || layout.span_elems() == 0 {
             return Err(MuGraphError::InvalidLayout);
@@ -337,11 +346,14 @@ impl MuGraph {
 
     pub fn clone_in(&self) -> Result<Self, MuGraphError> using alloc: Alloc<'_> {
         let mut copy = LinearGuard::new(Self::new(), |graph: Self| graph.drop_with(alloc));
-        copy.ops.try_extend_from_slice(self.ops.as_slice()).map_err(|_| MuGraphError::Allocation)?;
-        copy.shapes.try_extend_from_slice(self.shapes.as_slice()).map_err(|_| MuGraphError::Allocation)?;
-        copy.levels.try_extend_from_slice(self.levels.as_slice()).map_err(|_| MuGraphError::Allocation)?;
-        copy.layouts.try_extend_from_slice(self.layouts.as_slice()).map_err(|_| MuGraphError::Allocation)?;
-        copy.degrees.try_extend_from_slice(self.degrees.as_slice()).map_err(|_| MuGraphError::Allocation)?;
+        let Ok(()) = copy.ops.try_extend_from_slice(self.ops.as_slice())
+            .and_then(|()| copy.shapes.try_extend_from_slice(self.shapes.as_slice()))
+            .and_then(|()| copy.levels.try_extend_from_slice(self.levels.as_slice()))
+            .and_then(|()| copy.layouts.try_extend_from_slice(self.layouts.as_slice()))
+            .and_then(|()| copy.degrees.try_extend_from_slice(self.degrees.as_slice()))
+        else {
+            return Err(MuGraphError::Allocation);
+        };
         copy.output = self.output;
         Ok(LinearGuard::dismiss(copy))
     }
@@ -671,7 +683,7 @@ fn evaluate<A: TensorArithmetic>(
         if needed {
             *offsets.as_mut_slice().get_mut(i).ok_or(MuGraphError::ShapeMismatch)? = total;
             let shape = graph.shapes.get(i).ok_or(MuGraphError::ShapeMismatch)?;
-            let count = usize::try_from(shape.elems()).map_err(|_| MuGraphError::Allocation)?;
+            let Ok(count) = usize::try_from(shape.elems()) else { return Err(MuGraphError::Allocation) };
             total = total.checked_add(count).ok_or(MuGraphError::Allocation)?;
         }
     }
@@ -688,7 +700,7 @@ fn evaluate<A: TensorArithmetic>(
         }
         let (previous, out) = values.as_mut_slice().split_at_mut(offset);
         let previous: &[A::Value] = previous;
-        let count = usize::try_from(shape.elems()).map_err(|_| MuGraphError::Allocation)?;
+        let Ok(count) = usize::try_from(shape.elems()) else { return Err(MuGraphError::Allocation) };
         let out = out.get_mut(..count).ok_or(mismatch)?;
         let tensor = |id: NodeId| {
             let start = *offsets.get(id.index())?;
@@ -696,15 +708,14 @@ fn evaluate<A: TensorArithmetic>(
             let Ok(count) = usize::try_from(shape.elems()) else { return None };
             Some((previous.get(start..)?.get(..count)?, shape))
         };
-        let extent = |n: u32| usize::try_from(n).map_err(|_| mismatch);
         let singular = MuGraphError::SingularNormalization { trial };
         match *graph.ops.get(i).ok_or(mismatch)? {
             MuOp::Input { slot, .. } => arith.input(slot, out),
             MuOp::MatMul { lhs, rhs } => {
                 let (left, a) = tensor(lhs).ok_or(mismatch)?;
                 let (right, b) = tensor(rhs).ok_or(mismatch)?;
-                let width = extent(b.cols)?;
-                for (row, dst) in left.chunks_exact(extent(a.cols)?).zip(out.chunks_exact_mut(width)) {
+                let width = crate::usize_from_u32(b.cols);
+                for (row, dst) in left.chunks_exact(crate::usize_from_u32(a.cols)).zip(out.chunks_exact_mut(width)) {
                     for (c, value) in dst.iter_mut().enumerate() {
                         let col = right.iter().skip(c).step_by(width);
                         *value = row.iter().zip(col).fold(A::ZERO, |acc, (&x, &y)| A::add(acc, A::mul(x, y)));
@@ -740,8 +751,8 @@ fn evaluate<A: TensorArithmetic>(
             }
             MuOp::Reduce { kind, src, axis } => {
                 let (input, a) = tensor(src).ok_or(mismatch)?;
-                let cols = extent(a.cols)?;
-                let (len, stride) = if axis == 0 { (extent(a.rows)?, cols) } else { (cols, 1) };
+                let cols = crate::usize_from_u32(a.cols);
+                let (len, stride) = if axis == 0 { (crate::usize_from_u32(a.rows), cols) } else { (cols, 1) };
                 for (i, out) in out.iter_mut().enumerate() {
                     let start = if axis == 0 { i } else { i.checked_mul(cols).ok_or(mismatch)? };
                     let vals = input.iter().skip(start).step_by(stride).take(len).copied();
@@ -753,7 +764,7 @@ fn evaluate<A: TensorArithmetic>(
             }
             MuOp::SoftMax { src } => {
                 let (input, a) = tensor(src).ok_or(mismatch)?;
-                let width = extent(a.cols)?;
+                let width = crate::usize_from_u32(a.cols);
                 for (row, out) in input.chunks(width).zip(out.chunks_mut(width)) {
                     let max = maximum(row.iter().copied()).ok_or(mismatch)?;
                     let mut sum = A::ZERO;
@@ -770,15 +781,15 @@ fn evaluate<A: TensorArithmetic>(
             MuOp::OnlineSoftMaxMatMul { qk, v, tile_k } => {
                 let (scores, a) = tensor(qk).ok_or(mismatch)?;
                 let (v, b) = tensor(v).ok_or(mismatch)?;
-                let width = extent(b.cols)?;
-                for (row, out) in scores.chunks(extent(a.cols)?).zip(out.chunks_mut(width)) {
+                let width = crate::usize_from_u32(b.cols);
+                for (row, out) in scores.chunks(crate::usize_from_u32(a.cols)).zip(out.chunks_mut(width)) {
                     online_attention(arith, row, v, width, tile_k, out).ok_or(singular)?;
                 }
             }
             MuOp::Transpose { src } => {
                 let (input, a) = tensor(src).ok_or(mismatch)?;
-                let stride = extent(a.cols)?;
-                for (c, row) in out.chunks_exact_mut(extent(shape.cols)?).enumerate() {
+                let stride = crate::usize_from_u32(a.cols);
+                for (c, row) in out.chunks_exact_mut(crate::usize_from_u32(shape.cols)).enumerate() {
                     let col = input.iter().skip(c).step_by(stride);
                     for (dst, &value) in row.iter_mut().zip(col) {
                         *dst = value;
@@ -1272,7 +1283,7 @@ fn candidate(
     let old_output = graph.output.ok_or(MuGraphError::ShapeMismatch)?;
     let shape_of = |id| graph.shape(id).ok_or(MuGraphError::InvalidOperand(id));
     for (i, &original) in graph.ops().iter().enumerate() {
-        let id = NodeId(u32::try_from(i).map_err(|_| MuGraphError::TooManyNodes)?);
+        let id = NodeId::from_index(i)?;
         let mut level = graph.level(id).ok_or(MuGraphError::InvalidOperand(id))?;
         let mut layout = graph.layout(id).ok_or(MuGraphError::InvalidOperand(id))?;
         let shape = shape_of(id)?;
@@ -1418,7 +1429,7 @@ fn search(
             }
         });
         'nodes: for i in 0..best.ops.len() {
-            let node = NodeId(u32::try_from(i).map_err(|_| MuGraphError::TooManyNodes)?);
+            let node = NodeId::from_index(i)?;
             for rewrite in rewrites(&best, node, policy, target, plant)?.into_iter().flatten() {
                 if stats.candidates_explored == budget.max_candidates {
                     break 'nodes;

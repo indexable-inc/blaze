@@ -52,7 +52,7 @@ fn solve(goal: &str) -> (Answer, Vec<Read>, Option<Def>) {
         }
         let mut reads: blaze_own::Vec<Read, Alloc<'static>> = blaze_own::Vec::new_in(alloc);
         let env = solver.env(&mut tys, &world, &[], &mut reads).map_err(|s| format!("the env: {s:?}"))?;
-        let [c]: [Clause; 1] = cl.try_into().map_err(|_| format!("line {}: a goal is one predicate", g.line))?;
+        let [c] = cl.as_slice() else { return Err(format!("line {}: a goal is one predicate", g.line)) };
         let answer = solver
             .evaluate(&mut tys, &world, TypingMode::Analysis, Goal { env, pred: c.pred, bound: c.bound }, &mut reads)
             .map_err(|s| format!("line {}: the solve stopped: {s:?}", g.line))?;

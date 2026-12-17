@@ -62,6 +62,39 @@ const fn ceil_div(n: u32, d: u32) -> u32 {
     n / d + if n % d == 0 { 0 } else { 1 }
 }
 
+// From is unavailable in const functions. GPU hosts have 32- or 64-bit pointers.
+const fn u32_from_u8(value: u8) -> u32 {
+    u32::from_le_bytes([value, 0, 0, 0])
+}
+
+const fn usize_from_u8(value: u8) -> usize {
+    usize_from_u32(u32_from_u8(value))
+}
+
+const fn usize_from_u16(value: u16) -> usize {
+    let [a, b] = value.to_le_bytes();
+    usize_from_u32(u32::from_le_bytes([a, b, 0, 0]))
+}
+
+const fn usize_from_u32(value: u32) -> usize {
+    #[cfg(target_pointer_width = "32")]
+    { usize::from_le_bytes(value.to_le_bytes()) }
+    #[cfg(target_pointer_width = "64")]
+    { usize::from_le_bytes(u64_from_u32(value).to_le_bytes()) }
+}
+
+const fn u64_from_u32(value: u32) -> u64 {
+    let [a, b, c, d] = value.to_le_bytes();
+    u64::from_le_bytes([a, b, c, d, 0, 0, 0, 0])
+}
+
+const fn u64_from_usize(value: usize) -> u64 {
+    #[cfg(target_pointer_width = "32")]
+    { u64_from_u32(u32::from_le_bytes(value.to_le_bytes())) }
+    #[cfg(target_pointer_width = "64")]
+    { u64::from_le_bytes(value.to_le_bytes()) }
+}
+
 pub mod abi;
 pub mod compute;
 pub mod cpu;

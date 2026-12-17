@@ -15,11 +15,13 @@
 //! evaluates (normalizing the self type) constrain the frame, and those still pending are
 //! copied into every candidate's probe, as the reference's probes inherit `nested_goals`.
 
+use blaze_own::cap::Vec as CapVec;
 use blaze_own::{Alloc, Vec};
 
 use crate::error::{ParamHead, SolveError, Stop};
 use crate::facts::{AdtDef, Ask, AssocDef, FnSigDef, ImplHeader, ImplSet, OpaqueDef, Portable, Read, TraitDef, Facts};
 use crate::fold::{self, Inst, Scratch};
+use crate::guarded::{Guarded, guard};
 use crate::term::{Certainty, Def, GoalSource, Lang, List, Pred, Shape, Ty, TyKind, TypingMode, VarKind};
 use crate::tys::Tys;
 use crate::why_no::Reach;
@@ -168,7 +170,7 @@ pub struct Langs {
     pub(crate) digests: [u64; LANGS],
 }
 
-pub(crate) const LANGS: usize = Lang::Debug as usize + 1;
+pub(crate) const LANGS: usize = Lang::Debug.index() + 1;
 
 impl Langs {
     pub fn new() -> Langs {
@@ -183,14 +185,14 @@ impl Default for Langs {
 }
 
 /// Inline stack capacity for [`SmallTys`]: handles 99%+ of generic argument lists without a heap
-/// allocation, spilling to `Vec::new_in(alloc)` only when `len > 8`.
+/// allocation, spilling to the solver allocator only when `len > 8`.
 const SMALL_TYS: usize = 8;
 
 /// A small buffer of `Ty`s kept inline on the stack up to [`SMALL_TYS`] elements, spilling to
 /// the explicit solver allocator only when larger.
 pub(crate) enum SmallTys<'a> {
     Inline { buf: [Ty; SMALL_TYS], len: usize },
-    Heap(Vec<Ty, Alloc<'a>>),
+    Heap(Guarded<'a, CapVec<Ty>>),
 }
 
 impl<'a> SmallTys<'a> {
@@ -199,16 +201,16 @@ impl<'a> SmallTys<'a> {
         if len <= SMALL_TYS {
             SmallTys::Inline { buf: [Ty::NONE; SMALL_TYS], len }
         } else {
-            let mut v = Vec::with_capacity_in(len.min(crate::fold::MAX_WALK), alloc);
-            v.resize(len, Ty::NONE);
-            SmallTys::Heap(v)
+            with alloc = alloc {
+                SmallTys::Heap(guard(CapVec::from_elem(Ty::NONE, len), alloc))
+            }
         }
     }
 
     #[inline]
     pub(crate) fn from_list_range<T: Tys>(tys: &T, l: List, from: u32, to: u32, alloc: Alloc<'a>) -> Self {
         let to = to.min(l.len);
-        let len = to.saturating_sub(from) as usize;
+        let len = crate::index(to.saturating_sub(from));
         if len <= SMALL_TYS {
             let mut buf = [Ty::NONE; SMALL_TYS];
             for (slot, i) in buf.iter_mut().zip(from..to) {
@@ -216,11 +218,13 @@ impl<'a> SmallTys<'a> {
             }
             SmallTys::Inline { buf, len }
         } else {
-            let mut v = Vec::with_capacity_in(len.min(crate::fold::MAX_WALK), alloc);
-            for i in from..to {
-                v.push(tys.list_get(l, i));
+            with alloc = alloc {
+                let mut v = guard(CapVec::with_capacity(len.min(crate::fold::MAX_WALK)), alloc);
+                for i in from..to {
+                    v.0.push(tys.list_get(l, i));
+                }
+                SmallTys::Heap(v)
             }
-            SmallTys::Heap(v)
         }
     }
 
@@ -233,7 +237,7 @@ impl<'a> SmallTys<'a> {
     pub(crate) fn as_slice(&self) -> &[Ty] {
         match self {
             SmallTys::Inline { buf, len } => buf.get(..*len).unwrap_or_default(),
-            SmallTys::Heap(v) => v.as_slice(),
+            SmallTys::Heap(v) => v.0.as_slice(),
         }
     }
 
@@ -241,7 +245,7 @@ impl<'a> SmallTys<'a> {
     pub(crate) fn as_mut_slice(&mut self) -> &mut [Ty] {
         match self {
             SmallTys::Inline { buf, len } => buf.get_mut(..*len).unwrap_or_default(),
-            SmallTys::Heap(v) => v.as_mut_slice(),
+            SmallTys::Heap(v) => v.0.as_mut_slice(),
         }
     }
 }
@@ -267,7 +271,7 @@ pub struct Cx<'c, 'a, T: Tys, F: Facts> {
     pub(crate) ask: Ask<'c, F>,
     /// The solver's read log, its open segment the frame's.
     pub(crate) reads: &'c mut crate::readlog::ReadLog<'a>,
-    pub(crate) added: &'c mut Vec<Added, Alloc<'a>>,
+    pub(crate) added: &'c mut CapVec<Added>,
     pub(crate) deferred: &'c mut Vec<(Ty, Ty), Alloc<'a>>,
     pub(crate) scratch: &'c mut Scratch<'a>,
     pub(crate) langs: &'c mut Langs,
@@ -313,7 +317,7 @@ impl<'c, 'a, T: Tys, F: Facts> Cx<'c, 'a, T, F> {
     /// not a range to do arithmetic on: a sublist is read element by element and interned.
     pub fn list_range(&self, l: List, from: u32, to: u32) -> Vec<Ty, Alloc<'a>> {
         let to = to.min(l.len);
-        let mut v = Vec::with_capacity_in((to.saturating_sub(from) as usize).min(crate::fold::MAX_WALK), self.alloc);
+        let mut v = Vec::with_capacity_in(crate::index(to.saturating_sub(from)).min(crate::fold::MAX_WALK), self.alloc);
         for i in from..to {
             v.push(self.tys.list_get(l, i));
         }
@@ -354,7 +358,7 @@ impl<'c, 'a, T: Tys, F: Facts> Cx<'c, 'a, T, F> {
             return Err(Stop::Error(SolveError::Limit(crate::error::Limit::Arena)));
         }
         self.scratch.bound_vars.clear();
-        let mut buf = SmallTys::new_with_len(n as usize, self.alloc);
+        let mut buf = SmallTys::new_with_len(crate::index(n), self.alloc);
         for slot in buf.iter_mut() {
             *slot = self.tys.fresh(VarKind::Ty)?;
         }
@@ -382,7 +386,7 @@ impl<'c, 'a, T: Tys, F: Facts> Cx<'c, 'a, T, F> {
         }
         *self.universe = self.universe.checked_add(1).ok_or(SolveError::Limit(crate::error::Limit::Arena))?;
         let u = *self.universe;
-        let mut buf = SmallTys::new_with_len(n as usize, self.alloc);
+        let mut buf = SmallTys::new_with_len(crate::index(n), self.alloc);
         for (i, slot) in (0..n).zip(buf.iter_mut()) {
             *slot = self.tys.mk(TyKind::Placeholder(u, i))?;
         }
@@ -522,14 +526,7 @@ impl<'c, 'a, T: Tys, F: Facts> Cx<'c, 'a, T, F> {
                 VarKind::Ty
             };
             let fresh = self.tys.fresh(kind)?;
-            let reach = Reach::Nth(u32::try_from(self.added.len()).unwrap_or(u32::MAX));
-            self.added.push(Added {
-                source: GoalSource::TypeRelating,
-                pred: Pred::Projection { alias, term: fresh },
-                bound: 0,
-                via_only: false,
-                reach,
-            });
+            self.add(GoalSource::TypeRelating, Pred::Projection { alias, term: fresh });
             if !self.tys.unify(fresh, other, crate::tys::Relate::Lazy, self.deferred)? {
                 self.deferred.truncate(base);
                 return Ok(false);
@@ -563,25 +560,26 @@ impl<'c, 'a, T: Tys, F: Facts> Cx<'c, 'a, T, F> {
 
     /// Adds a nested goal of the frame's param env.
     pub fn add(&mut self, source: GoalSource, pred: Pred) {
-        let reach = Reach::Nth(u32::try_from(self.added.len()).unwrap_or(u32::MAX));
-        self.added.push(Added { source, pred, bound: 0, via_only: false, reach });
+        self.add_bound(source, pred, 0);
     }
 
     /// [`Cx::add`] saying what the goal is of the goal the rule runs for (`reach`): a
     /// where-clause's index, a field's (why_no.rs).
     pub fn add_from(&mut self, source: GoalSource, pred: Pred, reach: Reach) {
-        self.added.push(Added { source, pred, bound: 0, via_only: false, reach });
+        self.add_bound_from(source, pred, 0, reach);
     }
 
     /// [`Cx::add_from`] under `bound` higher-ranked bound variables (`for<'a, ..>`).
     pub fn add_bound_from(&mut self, source: GoalSource, pred: Pred, bound: u32, reach: Reach) {
-        self.added.push(Added { source, pred, bound, via_only: false, reach });
+        with alloc = self.alloc {
+            self.added.push(Added { source, pred, bound, via_only: false, reach });
+        }
     }
 
     /// Adds a nested goal under `bound` bound variables.
     pub fn add_bound(&mut self, source: GoalSource, pred: Pred, bound: u32) {
         let reach = Reach::Nth(u32::try_from(self.added.len()).unwrap_or(u32::MAX));
-        self.added.push(Added { source, pred, bound, via_only: false, reach });
+        self.add_bound_from(source, pred, bound, reach);
     }
 
     /// Adds a trait goal evaluated only to learn how it is proven: after `Step::Then`,
@@ -589,7 +587,9 @@ impl<'c, 'a, T: Tys, F: Facts> Cx<'c, 'a, T, F> {
     /// `TraitGoalProvenVia`).
     pub fn add_via(&mut self, pred: Pred) {
         let reach = Reach::Nth(u32::try_from(self.added.len()).unwrap_or(u32::MAX));
-        self.added.push(Added { source: GoalSource::Misc, pred, bound: 0, via_only: true, reach });
+        with alloc = self.alloc {
+            self.added.push(Added { source: GoalSource::Misc, pred, bound: 0, via_only: true, reach });
+        }
     }
 
     /// How the last `add_via` goal was proven.
@@ -653,7 +653,7 @@ impl<'c, 'a, T: Tys, F: Facts> Cx<'c, 'a, T, F> {
 
     /// The lang item `l`'s def, if the crates in scope define it.
     pub fn lang(&mut self, l: Lang) -> Result<Option<Def>, Stop> {
-        let i = l as usize;
+        let i = l.index();
         let bad = || SolveError::Malformed(crate::error::bad_pred());
         let state = self.langs.state.get_mut(i).ok_or_else(bad)?;
         let digest = self.langs.digests.get_mut(i).ok_or_else(bad)?;
@@ -781,22 +781,23 @@ pub fn filter_specialized_impls(
     // candidates incrementally, then compact once in original order. Both
     // strict inclusion and the response guard are transitive, so defeated
     // candidates never need revisiting. A specialization chain costs O(n).
-    let mut maximal: Vec<(usize, Def), Alloc<'_>> = Vec::new_in(*cands.allocator());
-    let mut keep = Vec::new_in(*cands.allocator());
     let may_drop = |a: &Done, b: &Done| {
         allow == InferenceConstraints::Allowed || m.vars_identity(a.resp) || m.equal(a.resp, b.resp)
     };
     if cands.iter().filter(|d| matches!(d.cand.source, Source::Impl(_))).nth(1).is_none() {
         return Ok(());
     }
+    let storage = *cands.allocator();
+    let mut maximal = guard(CapVec::<(usize, Def)>::new(), storage);
+    let mut keep = guard(CapVec::<bool>::new(), storage);
     for (i, row) in cands.iter().enumerate() {
         let Source::Impl(a) = row.cand.source else {
-            keep.push(true);
+            with alloc = storage { keep.0.push(true); }
             continue;
         };
         let mut retain = true;
         let mut j = 0;
-        while let Some(&(k, b)) = maximal.get(j) {
+        while let Some(&(k, b)) = maximal.0.get(j) {
             let other = cands.get(k).ok_or_else(|| SolveError::Malformed(crate::error::bad_pred()))?;
             let can_ab = may_drop(row, other);
             let can_ba = may_drop(other, row);
@@ -809,8 +810,8 @@ pub fn filter_specialized_impls(
                     (ba && specializes(a, b)?, ba)
                 };
                 if ab && !ba && can_ab {
-                    *keep.get_mut(k).ok_or_else(|| SolveError::Malformed(crate::error::bad_pred()))? = false;
-                    maximal.remove_swap(j);
+                    *keep.0.get_mut(k).ok_or_else(|| SolveError::Malformed(crate::error::bad_pred()))? = false;
+                    maximal.0.remove_swap(j);
                     continue;
                 }
                 if ba && !ab && can_ba {
@@ -820,12 +821,12 @@ pub fn filter_specialized_impls(
             }
             j += 1;
         }
-        keep.push(retain);
+        with alloc = storage { keep.0.push(retain); }
         if retain {
-            maximal.push((i, a));
+            with alloc = storage { maximal.0.push((i, a)); }
         }
     }
-    let mut flags = keep.iter();
+    let mut flags = keep.0.iter();
     cands.retain(|_| flags.next().copied().unwrap_or(true));
     Ok(())
 }
@@ -931,11 +932,12 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
         let world = crate::testing::world::World::build(&[]).expect("empty world");
         let mut universe = u32::MAX;
+        let mut added = guard(CapVec::new(), alloc);
         let mut cx = Cx {
             tys: &mut crate::testing::tys::TestTys::new(),
             ask: Ask::new(&world),
             reads: &mut crate::readlog::ReadLog::new_in(alloc),
-            added: &mut Vec::new_in(alloc),
+            added: &mut added.0,
             deferred: &mut Vec::new_in(alloc),
             scratch: &mut Scratch::new_in(alloc),
             langs: &mut Langs::new(),

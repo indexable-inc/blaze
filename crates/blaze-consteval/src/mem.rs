@@ -12,10 +12,11 @@ use core::alloc::Allocator;
 
 use blaze_build::InstanceKey;
 use blaze_ids::bits::words_for;
-use blaze_own::Vec;
+use blaze_own::{Alloc, AllocFailure, DropWith, Erased, cap::Vec, replace_linear};
 use blaze_typeck::{ItemKey, PTy};
 
 use crate::error::Refusal;
+use crate::{host_count, host_index};
 
 /// Default pointer width in bytes for standalone memory.
 pub const PTR: u64 = 8;
@@ -107,23 +108,44 @@ impl Allocation {
 /// grew before.
 pub struct Memory<A: Allocator + Clone> {
     pub(crate) ptr_bytes: u64,
-    pub(crate) allocs: Vec<Allocation, A>,
+    pub(crate) allocs: Vec<Allocation>,
     /// Each allocation's pointer slots, sorted by offset, by id. The vectors outlive
     /// [`Memory::reset`] with their room, so storing a pointer allocates nothing once warm.
-    relocs: Vec<Vec<(u64, AllocId), A>, A>,
-    heap: Vec<u8, A>,
+    relocs: Vec<Vec<(u64, AllocId)>>,
+    heap: Vec<u8>,
     /// Logical end of the heap (`0..heap_len` is active); `heap.len()` is the high-water mark so
     /// recycled regions never zero-fill `heap` again (unwritten reads are guarded by `init`).
     heap_len: usize,
     /// One bit per heap byte: written or not.
-    init: Vec<u64, A>,
+    init: Vec<u64>,
     /// The allocations with a region, in heap order.
-    regions: Vec<AllocId, A>,
+    regions: Vec<AllocId>,
     /// Pointer slots in transit (`copy`).
-    scratch: Vec<(u64, AllocId), A>,
+    scratch: Vec<(u64, AllocId)>,
     live_bytes: u64,
     limit: u64,
-    alloc: A,
+    // One allocator for the heap and all its tables. A handle borrows this
+    // header only for the duration of a growth or teardown operation.
+    alloc: Erased<A>,
+}
+
+impl<A: Allocator + Clone> Drop for Memory<A> {
+    fn drop(&mut self) {
+        let alloc = self.alloc.handle();
+        replace_linear(&mut self.scratch, Vec::new()).drop_with(alloc);
+        replace_linear(&mut self.regions, Vec::new()).drop_with(alloc);
+        replace_linear(&mut self.init, Vec::new()).drop_with(alloc);
+        replace_linear(&mut self.heap, Vec::new()).drop_with(alloc);
+        replace_linear(&mut self.relocs, Vec::new()).drop_with_alloc_elems(alloc);
+        replace_linear(&mut self.allocs, Vec::new()).drop_with(alloc);
+    }
+}
+
+fn memory_failure(error: AllocFailure, limit: u64) -> Refusal<'static> {
+    match error {
+        AllocFailure::CapacityOverflow { .. } => Refusal::Unsupported { what: "constant memory exceeds host capacity" },
+        AllocFailure::Refused { .. } => Refusal::MemoryLimit { limit },
+    }
 }
 
 fn heap_index(offset: u64) -> Result<usize, Refusal<'static>> {
@@ -139,17 +161,22 @@ impl<A: Allocator + Clone> Memory<A> {
     pub fn new_in(limit: u64, alloc: A) -> Memory<A> {
         Memory {
             ptr_bytes: PTR,
-            allocs: Vec::new_in(alloc.clone()),
-            relocs: Vec::new_in(alloc.clone()),
-            heap: Vec::new_in(alloc.clone()),
+            allocs: Vec::new(),
+            relocs: Vec::new(),
+            heap: Vec::new(),
             heap_len: 0,
-            init: Vec::new_in(alloc.clone()),
-            regions: Vec::new_in(alloc.clone()),
-            scratch: Vec::new_in(alloc.clone()),
+            init: Vec::new(),
+            regions: Vec::new(),
+            scratch: Vec::new(),
             live_bytes: 0,
             limit,
-            alloc,
+            alloc: Erased::new(alloc),
         }
+    }
+
+    /// The machine's persistent columns share the heap lifetime and allocator.
+    pub(crate) fn storage(&self) -> Alloc<'_> {
+        self.alloc.handle()
     }
 
     /// Empty, for a new evaluation under `limit`: no allocation is live and none is known.
@@ -210,11 +237,11 @@ impl<A: Allocator + Clone> Memory<A> {
 
     /// Bit zero belongs to byte zero of the allocation, regardless of its heap position.
     /// Called after `bytes` has checked that this is a live allocation.
-    pub(crate) fn init_mask<B: Allocator>(&self, id: AllocId, alloc: B) -> Result<Vec<u64, B>, Refusal<'static>> {
+    pub(crate) fn init_mask<B: Allocator>(&self, id: AllocId, alloc: B) -> Result<blaze_own::Vec<u64, B>, Refusal<'static>> {
         let a = self.get(id)?;
         let words = words_for(heap_index(a.len)?);
-        let mut mask = Vec::new_in(alloc);
-        mask.try_reserve(words).map_err(|_| Refusal::MemoryLimit { limit: self.limit })?;
+        let mut mask = blaze_own::Vec::try_with_capacity_in(words, alloc)
+            .map_err(|error| memory_failure(error, self.limit))?;
         mask.resize(words, 0u64);
         copy_init_bits(&self.init, a.start, &mut mask, 0, a.len)?;
         Ok(mask)
@@ -222,8 +249,8 @@ impl<A: Allocator + Clone> Memory<A> {
 
     /// Zeroes the bytes of `out` (a copy of allocation `id`'s) that were never written.
     pub fn zero_unwritten(&self, id: AllocId, out: &mut [u8]) {
-        let Some(a) = self.allocs.get(id.0 as usize) else { return };
-        let len = a.len.min(out.len() as u64);
+        let Some(a) = self.allocs.get(host_index(id.0)) else { return };
+        let len = a.len.min(host_count(out.len()));
         if self.all_init(a.start, a.start + len) {
             return;
         }
@@ -276,18 +303,19 @@ impl<A: Allocator + Clone> Memory<A> {
         let limit = self.limit;
         let live = self.live_bytes.checked_add(size).filter(|&n| n <= limit)
             .ok_or(Refusal::MemoryLimit { limit })?;
-        let start = self.heap_len as u64;
-        let end = start.checked_add(size).filter(|&n| n <= isize::MAX as u64)
+        let start = host_count(self.heap_len);
+        let end = start.checked_add(size).filter(|&n| n <= host_count(usize::MAX >> 1))
             .ok_or(Refusal::MemoryLimit { limit })?;
         let end = heap_index(end)?;
         let words = words_for(end);
         if end > self.heap.len() {
-            self.heap.try_reserve(end - self.heap.len()).map_err(|_| Refusal::MemoryLimit { limit })?;
-            self.init.try_reserve(words.saturating_sub(self.init.len())).map_err(|_| Refusal::MemoryLimit { limit })?;
-            self.heap.resize(end, 0u8);
-            self.init.resize(words, 0u64);
+            with alloc = self.alloc.handle() {
+                self.heap.try_reserve(end - self.heap.len()).map_err(|error| memory_failure(error, limit))?;
+                self.init.try_resize(words, 0u64).map_err(|error| memory_failure(error, limit))?;
+                self.heap.resize(end, 0u8);
+            }
         }
-        self.set_init(start, end as u64, false)?;
+        self.set_init(start, host_count(end), false)?;
         self.heap_len = end;
         self.live_bytes = live;
         Ok(start)
@@ -298,36 +326,40 @@ impl<A: Allocator + Clone> Memory<A> {
         if align_log2 >= 64 {
             return Err(Refusal::Malformed { what: "allocation alignment outside pointer width" });
         }
-        if self.allocs.len() >= INT_META as usize {
+        if self.allocs.len() >= host_index(INT_META) {
             return Err(Refusal::MemoryLimit { limit: self.limit });
         }
         let limit = self.limit;
-        self.allocs.try_reserve(1).map_err(|_| Refusal::MemoryLimit { limit })?;
-        self.regions.try_reserve(1).map_err(|_| Refusal::MemoryLimit { limit })?;
-        if self.relocs.len() == self.allocs.len() {
-            self.relocs.try_reserve(1).map_err(|_| Refusal::MemoryLimit { limit })?;
+        with alloc = self.alloc.handle() {
+            self.allocs.try_reserve(1).map_err(|error| memory_failure(error, limit))?;
+            self.regions.try_reserve(1).map_err(|error| memory_failure(error, limit))?;
+            if self.relocs.len() == self.allocs.len() {
+                self.relocs.try_reserve(1).map_err(|error| memory_failure(error, limit))?;
+            }
         }
         let id = AllocId(u32::try_from(self.allocs.len()).map_err(|_| Refusal::MemoryLimit { limit })?);
         let start = self.region(size)?;
-        self.allocs.push(Allocation {
-            start, len: size, align_log2, mutable, live: true, origin, loaded: true,
-            mut_static: false, record_mutable: false, shared_root: None, decoded_root: false,
-        });
-        if self.relocs.len() < self.allocs.len() {
-            self.relocs.push(Vec::new_in(self.alloc.clone()));
+        with alloc = self.alloc.handle() {
+            self.allocs.push(Allocation {
+                start, len: size, align_log2, mutable, live: true, origin, loaded: true,
+                mut_static: false, record_mutable: false, shared_root: None, decoded_root: false,
+            });
+            if self.relocs.len() < self.allocs.len() {
+                self.relocs.push(Vec::new());
+            }
+            self.regions.push(id);
         }
-        self.regions.push(id);
         Ok(id)
     }
 
     /// Ends an allocation: later uses of a pointer into it are `Dangling`. Dead regions at the
     /// heap's end go back to it without shrinking or zeroing the backing buffer.
     pub fn kill(&mut self, id: AllocId) {
-        if let Some(a) = self.allocs.get_mut(id.0 as usize) {
+        if let Some(a) = self.allocs.get_mut(host_index(id.0)) {
             if a.live {
                 self.live_bytes = self.live_bytes.saturating_sub(a.len);
                 a.live = false;
-                if let Some(r) = self.relocs.get_mut(id.0 as usize) {
+                if let Some(r) = self.relocs.get_mut(host_index(id.0)) {
                     r.clear();
                 }
             }
@@ -347,7 +379,7 @@ impl<A: Allocator + Clone> Memory<A> {
     pub fn relocs(&self, id: AllocId) -> Result<&[(u64, AllocId)], Refusal<'static>> {
         // The backing vectors survive reset, but their previous IDs do not.
         self.get(id)?;
-        self.relocs.get(id.0 as usize).map(|r| r.as_slice()).ok_or(Refusal::Malformed { what: "a pointer to no allocation" })
+        self.relocs.get(host_index(id.0)).map(|r| r.as_slice()).ok_or(Refusal::Malformed { what: "a pointer to no allocation" })
     }
 
     /// The bytes of a live allocation.
@@ -361,11 +393,11 @@ impl<A: Allocator + Clone> Memory<A> {
 
     /// Allocation `id`, live or ended.
     pub fn get(&self, id: AllocId) -> Result<&Allocation,Refusal<'static>> {
-        self.allocs.get(id.0 as usize).ok_or(Refusal::Malformed { what: "a pointer to no allocation" })
+        self.allocs.get(host_index(id.0)).ok_or(Refusal::Malformed { what: "a pointer to no allocation" })
     }
 
     pub(crate) fn get_mut(&mut self, id: AllocId) -> Result<&mut Allocation,Refusal<'static>> {
-        self.allocs.get_mut(id.0 as usize).ok_or(Refusal::Malformed { what: "a pointer to no allocation" })
+        self.allocs.get_mut(host_index(id.0)).ok_or(Refusal::Malformed { what: "a pointer to no allocation" })
     }
 
     /// The allocation `p` points into, checked live and holding `size` bytes at its offset.
@@ -399,7 +431,7 @@ impl<A: Allocator + Clone> Memory<A> {
             let first = (p.offset..end).find(|&i| !self.is_init(a.start + i)).unwrap_or(p.offset);
             return Err(Refusal::Uninit { offset: first });
         }
-        let r = self.relocs.get(p.alloc.0 as usize).ok_or(BAD_RELOC)?;
+        let r = self.relocs.get(host_index(p.alloc.0)).ok_or(BAD_RELOC)?;
         let mut ptr = None;
         if !r.is_empty() {
             let lo = r.partition_point(|&(at, _)| at.saturating_add(self.ptr_bytes) <= p.offset);
@@ -435,7 +467,7 @@ impl<A: Allocator + Clone> Memory<A> {
             let first = (p.offset..end).find(|&i| !self.is_init(a.start + i)).unwrap_or(p.offset);
             return Err(Refusal::Uninit { offset: first });
         }
-        let r = self.relocs.get(p.alloc.0 as usize).ok_or(BAD_RELOC)?;
+        let r = self.relocs.get(host_index(p.alloc.0)).ok_or(BAD_RELOC)?;
         if !r.is_empty() {
             let lo = r.partition_point(|&(at, _)| at.saturating_add(self.ptr_bytes) <= p.offset);
             if let Some(&(at, _)) = r.get(lo) {
@@ -456,18 +488,29 @@ impl<A: Allocator + Clone> Memory<A> {
         Ok(a.start)
     }
 
-    /// Return the slots to replace for a checked write to `p.offset..end`. Their
-    /// offsets cannot become ordinary integer bytes when provenance is removed.
-    /// With sorted, fixed-width slots only the outermost ends can leave fragments.
-    fn deinit_clobbered_reloc_fragments(&mut self, p: Pointer, end: u64) -> Result<(usize, usize), Refusal<'static>> {
-        let ix = p.alloc.0 as usize;
-        let r = self.relocs.get(ix).ok_or(BAD_RELOC)?;
-        if r.is_empty() || p.offset == end {
+    /// Reserve the replacement slots before mutating bytes or provenance.
+    fn prepare_relocs(&mut self, p: Pointer, end: u64, incoming: usize) -> Result<(usize, usize), Refusal<'static>> {
+        let limit = self.limit;
+        let r = self.relocs.get_mut(host_index(p.alloc.0)).ok_or(BAD_RELOC)?;
+        if p.offset == end {
             return Ok((0, 0));
         }
         let lo = r.partition_point(|&(at, _)| at.saturating_add(self.ptr_bytes) <= p.offset);
         let hi = lo + r.get(lo..).ok_or(BAD_RELOC)?.partition_point(|&(at, _)| at < end);
+        if incoming > hi - lo {
+            with alloc = self.alloc.handle() {
+                r.try_reserve(incoming - (hi - lo))
+                    .map_err(|error| memory_failure(error, limit))?;
+            }
+        }
+        Ok((lo, hi))
+    }
+
+    /// Fragments of overwritten pointers must not become initialized integers.
+    /// Only the outermost ends can leave fragments in sorted, fixed-width slots.
+    fn deinit_clobbered_reloc_fragments(&mut self, p: Pointer, end: u64, lo: usize, hi: usize) -> Result<(), Refusal<'static>> {
         if lo < hi {
+            let r = self.relocs.get(host_index(p.alloc.0)).ok_or(BAD_RELOC)?;
             let a = self.get(p.alloc)?;
             let start = a.start;
             let first = r.get(lo).ok_or(BAD_RELOC)?.0;
@@ -479,7 +522,7 @@ impl<A: Allocator + Clone> Memory<A> {
                 self.set_init(start + end, start + last_end, false)?;
             }
         }
-        Ok((lo, hi))
+        Ok(())
     }
 
     /// Writes scalar `v` in `size` bytes at `p`.
@@ -502,18 +545,16 @@ impl<A: Allocator + Clone> Memory<A> {
             }
         };
         let end = p.offset + size;
-        let (lo, hi) = self.deinit_clobbered_reloc_fragments(p, end)?;
-        let r = self.relocs.get_mut(p.alloc.0 as usize).ok_or(BAD_RELOC)?;
-        match v {
-            Scalar::Int(_) => splice_relocs_shifted(r, lo, hi, &[], p.offset)?,
-            Scalar::Ptr(q) => {
-                if r.is_empty() {
-                    r.push((p.offset, q.alloc));
-                } else if lo + 1 == hi {
+        let (lo, hi) = self.prepare_relocs(p, end, usize::from(matches!(v, Scalar::Ptr(_))))?;
+        self.deinit_clobbered_reloc_fragments(p, end, lo, hi)?;
+        let r = self.relocs.get_mut(host_index(p.alloc.0)).ok_or(BAD_RELOC)?;
+        with alloc = self.alloc.handle() {
+            match v {
+                Scalar::Int(_) => splice_relocs_shifted(r, lo, hi, &[], p.offset)?,
+                Scalar::Ptr(q) if lo + 1 == hi => {
                     *r.get_mut(lo).ok_or(BAD_RELOC)? = (p.offset, q.alloc);
-                } else {
-                    splice_relocs_shifted(r, lo, hi, &[(0, q.alloc)], p.offset)?;
                 }
+                Scalar::Ptr(q) => splice_relocs_shifted(r, lo, hi, &[(0, q.alloc)], p.offset)?,
             }
         }
         let dst = self.heap.get_mut(heap_index(start + p.offset)?..heap_index(start + end)?).ok_or(BAD_HEAP)?;
@@ -531,9 +572,10 @@ impl<A: Allocator + Clone> Memory<A> {
         }
         let start = self.writable(p, size)?;
         let end = p.offset + size;
-        let (lo, hi) = self.deinit_clobbered_reloc_fragments(p, end)?;
-        let r = self.relocs.get_mut(p.alloc.0 as usize).ok_or(BAD_RELOC)?;
-        splice_relocs_shifted(r, lo, hi, &[], p.offset)?;
+        let (lo, hi) = self.prepare_relocs(p, end, 0)?;
+        self.deinit_clobbered_reloc_fragments(p, end, lo, hi)?;
+        let r = self.relocs.get_mut(host_index(p.alloc.0)).ok_or(BAD_RELOC)?;
+        with alloc = self.alloc.handle() { splice_relocs_shifted(r, lo, hi, &[], p.offset)?; }
         self.set_init(start + p.offset, start + end, false)?;
         Ok(())
     }
@@ -546,12 +588,13 @@ impl<A: Allocator + Clone> Memory<A> {
         }
         let start = self.writable(p, size)?;
         let end = p.offset + size;
-        let alloc_ix = usize::try_from(p.alloc.0).map_err(|_| Refusal::Malformed { what: "allocation index" })?;
-        let (lo, hi) = self.deinit_clobbered_reloc_fragments(p, end)?;
+        let alloc_ix = host_index(p.alloc.0);
+        let (lo, hi) = self.prepare_relocs(p, end, 0)?;
+        self.deinit_clobbered_reloc_fragments(p, end, lo, hi)?;
         let r = self.relocs.get_mut(alloc_ix).ok_or(Refusal::Malformed { what: "allocation index" })?;
-        splice_relocs_shifted(r, lo, hi, &[], p.offset)?;
-        let lo = usize::try_from(start + p.offset).map_err(|_| Refusal::Malformed { what: "heap range" })?;
-        let hi = usize::try_from(start + end).map_err(|_| Refusal::Malformed { what: "heap range" })?;
+        with alloc = self.alloc.handle() { splice_relocs_shifted(r, lo, hi, &[], p.offset)?; }
+        let lo = heap_index(start + p.offset)?;
+        let hi = heap_index(start + end)?;
         let dst = self.heap.get_mut(lo..hi).ok_or(Refusal::Malformed { what: "heap range" })?;
         dst.fill(byte);
         self.set_init(start + p.offset, start + end, true)?;
@@ -567,7 +610,7 @@ impl<A: Allocator + Clone> Memory<A> {
         let from = self.checked(src, size)?.start + src.offset;
         self.scratch.clear();
         let src_end = src.offset + size;
-        let src_r = self.relocs.get(src.alloc.0 as usize).ok_or(BAD_RELOC)?;
+        let src_r = self.relocs.get(host_index(src.alloc.0)).ok_or(BAD_RELOC)?;
         if !src_r.is_empty() {
             let lo = src_r.partition_point(|&(at, _)| at.saturating_add(self.ptr_bytes) <= src.offset);
             for &(at, t) in src_r.iter().skip(lo) {
@@ -575,13 +618,17 @@ impl<A: Allocator + Clone> Memory<A> {
                     break;
                 }
                 if at >= src.offset && at + self.ptr_bytes <= src_end {
-                    self.scratch.push((at - src.offset, t));
+                    with alloc = self.alloc.handle() {
+                        self.scratch.try_push((at - src.offset, t))
+                            .map_err(|error| memory_failure(error.why, self.limit))?;
+                    }
                 } else {
                     return Err(Refusal::PartialPointer { offset: at });
                 }
             }
         }
         let to = self.writable(dst, size)? + dst.offset;
+        let (lo, hi) = self.prepare_relocs(dst, dst.offset + size, self.scratch.len())?;
         if from != to {
             let source = heap_index(from)?..heap_index(from + size)?;
             let dest = heap_index(to)?;
@@ -606,13 +653,9 @@ impl<A: Allocator + Clone> Memory<A> {
             }
         }
         // A destination fragment can be part of the source until the copy is complete.
-        let (lo, hi) = self.deinit_clobbered_reloc_fragments(dst, dst.offset + size)?;
-        let d = self.relocs.get_mut(dst.alloc.0 as usize).ok_or(BAD_RELOC)?;
-        if d.is_empty() {
-            for &(at, t) in self.scratch.iter() {
-                d.push((dst.offset + at, t));
-            }
-        } else {
+        self.deinit_clobbered_reloc_fragments(dst, dst.offset + size, lo, hi)?;
+        let d = self.relocs.get_mut(host_index(dst.alloc.0)).ok_or(BAD_RELOC)?;
+        with alloc = self.alloc.handle() {
             splice_relocs_shifted(d, lo, hi, &self.scratch, dst.offset)?;
         }
         Ok(())
@@ -621,7 +664,7 @@ impl<A: Allocator + Clone> Memory<A> {
     /// Each literal site has its own provenance. Unpack directly into its final
     /// allocation after checking the evaluation's byte limit.
     pub(crate) fn literal(&mut self, bytes: blaze_ty::unified::BytesRef<'_>) -> Result<AllocId, Refusal<'static>> {
-        let len = bytes.len() as u64;
+        let len = host_count(bytes.len());
         let id = self.allocate(len, 0, false, Origin::Data)?;
         let start = self.get(id)?.start;
         for (i, out) in self.heap.get_mut(heap_index(start)?..heap_index(start + len)?).ok_or(BAD_HEAP)?.iter_mut().enumerate() {
@@ -643,7 +686,7 @@ impl<A: Allocator + Clone> Memory<A> {
             return Err(Refusal::Malformed { what: "a record's initialization mask of the wrong length" });
         }
         let start = self.fill_data(id, bytes, relocs, Some(mask))?;
-        copy_init_bits(mask, 0, &mut self.init, start, bytes.len() as u64)?;
+        copy_init_bits(mask, 0, &mut self.init, start, host_count(bytes.len()))?;
         Ok(())
     }
 
@@ -652,13 +695,14 @@ impl<A: Allocator + Clone> Memory<A> {
         let start = if relocs.windows(2).all(|pair| matches!(pair, [a, b] if a.0 <= b.0)) {
             self.fill_data(id, bytes, relocs, None)?
         } else {
-            let mut sorted = Vec::new_in(self.alloc.clone());
-            sorted.try_reserve(relocs.len()).map_err(|_| Refusal::MemoryLimit { limit: self.limit })?;
-            sorted.extend_from_slice(relocs);
+            let mut sorted = with alloc = self.alloc.handle() { Vec::try_from_slice(relocs) }
+                .map_err(|error| memory_failure(error, self.limit))?;
             sorted.sort_unstable_by_key(|&(at, _)| at);
-            self.fill_data(id, bytes, &sorted, None)?
+            let result = self.fill_data(id, bytes, &sorted, None);
+            sorted.drop_with(self.alloc.handle());
+            result?
         };
-        self.set_init(start, start + bytes.len() as u64, true)?;
+        self.set_init(start, start + host_count(bytes.len()), true)?;
         Ok(())
     }
 
@@ -676,7 +720,7 @@ impl<A: Allocator + Clone> Memory<A> {
             }
             (a.start, a.len)
         };
-        if bytes.len() as u64 != len {
+        if host_count(bytes.len()) != len {
             return Err(Refusal::Malformed { what: "a record's allocation of another size than its type" });
         }
         let mut end = 0;
@@ -696,11 +740,13 @@ impl<A: Allocator + Clone> Memory<A> {
             }
         }
         let limit = self.limit;
-        let r = self.relocs.get_mut(id.0 as usize).ok_or(BAD_RELOC)?;
-        r.try_reserve(relocs.len().saturating_sub(r.len())).map_err(|_| Refusal::MemoryLimit { limit })?;
-        self.heap.get_mut(heap_index(start)?..heap_index(start + len)?).ok_or(BAD_HEAP)?.copy_from_slice(bytes);
-        r.clear();
-        r.extend_from_slice(relocs);
+        let r = self.relocs.get_mut(host_index(id.0)).ok_or(BAD_RELOC)?;
+        with alloc = self.alloc.handle() {
+            r.try_reserve(relocs.len().saturating_sub(r.len())).map_err(|error| memory_failure(error, limit))?;
+            self.heap.get_mut(heap_index(start)?..heap_index(start + len)?).ok_or(BAD_HEAP)?.copy_from_slice(bytes);
+            r.clear();
+            r.extend_from_slice(relocs);
+        }
         self.get_mut(id)?.loaded = true;
         Ok(start)
     }
@@ -714,12 +760,10 @@ impl<A: Allocator + Clone> Memory<A> {
         if a.loaded || a.len != 0 {
             return Err(Refusal::Malformed { what: "a static's allocation resized twice" });
         }
+        let i = self.regions.iter().rposition(|&r| r == id).ok_or(BAD_HEAP)?;
         let start = self.region(size)?;
         // Its region is now the heap's last: keep `regions` in heap order.
-        if let Some(i) = self.regions.iter().rposition(|&r| r == id) {
-            self.regions.remove_shift(i);
-        }
-        self.regions.push(id);
+        self.regions.get_mut(i..).ok_or(BAD_HEAP)?.rotate_left(1);
         let a = self.get_mut(id)?;
         a.start = start;
         a.len = size;
@@ -745,13 +789,13 @@ fn copy_init_bits(src: &[u64], mut from: u64, dst: &mut [u64], mut to: u64, mut 
 }
 
 /// Replaces `r[lo..hi]` with `src` (each offset shifted by `base`), preserving sorted order in O(N + M).
-fn splice_relocs_shifted<A: Allocator>(
-    r: &mut Vec<(u64, AllocId), A>,
+fn splice_relocs_shifted(
+    r: &mut Vec<(u64, AllocId)>,
     lo: usize,
     hi: usize,
     src: &[(u64, AllocId)],
     base: u64,
-) -> Result<(), Refusal<'static>> {
+) -> Result<(), Refusal<'static>> using alloc: Alloc<'_> {
     let old = r.get(lo..hi).ok_or(BAD_RELOC)?.len();
     let new = src.len();
     if old == 0 && new == 0 {
@@ -763,7 +807,12 @@ fn splice_relocs_shifted<A: Allocator>(
         r.truncate(len - (old - new));
     } else if new > old {
         let grow = new - old;
-        r.resize(len.checked_add(grow).ok_or(BAD_RELOC)?, (0, AllocId(0)));
+        let next = len.checked_add(grow).ok_or(BAD_RELOC)?;
+        // prepare_relocs reserved before any data or provenance changed.
+        if next > r.capacity() {
+            return Err(BAD_RELOC);
+        }
+        r.resize(next, (0, AllocId(0)));
         r.copy_within(hi..len, lo + new);
     }
     let slots = r.get_mut(lo..lo + new).ok_or(BAD_RELOC)?;

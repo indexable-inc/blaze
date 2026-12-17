@@ -24,10 +24,12 @@
 
 use core::cmp::Ordering;
 
-use blaze_own::{Alloc, Vec};
+use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};
 use blaze_typeck::FloatTy;
 
 use crate::lit::LitError;
+use crate::error::Refusal;
+use crate::machine::scratch_failure;
 
 /// The low `n` bits set, for `n` up to 128.
 const fn low(n: u32) -> u128 {
@@ -97,7 +99,7 @@ impl Format {
 
     /// The exponent of a subnormal's lowest bit, which is also the smallest normal's.
     const fn tiny(self) -> i32 {
-        1 - self.bias() - self.frac as i32
+        1 - self.bias() - i32::from_ne_bytes(self.frac.to_ne_bytes())
     }
 
     fn unpack(self, bits: u128) -> (bool, Class) {
@@ -114,7 +116,7 @@ impl Format {
                 // The widest exponent is binary128's 15-bit field.
                 let [lo, hi, ..] = b.to_le_bytes();
                 let biased = i32::from(u16::from_le_bytes([lo, hi]));
-                Class::Finite { m: f | (1 << self.frac), e: biased - self.bias() - self.frac as i32 }
+                Class::Finite { m: f | (1 << self.frac), e: biased - self.bias() - i32::from_ne_bytes(self.frac.to_ne_bytes()) }
             }
         };
         (negative, class)
@@ -126,7 +128,7 @@ impl Format {
 
     /// A key ordering every non-NaN value of the format, -0 and +0 equal.
     const fn key(self, bits: u128) -> i128 {
-        let magnitude = (bits & low(self.width() - 1)) as i128;
+        let magnitude = i128::from_ne_bytes((bits & low(self.width() - 1)).to_ne_bytes());
         match bits & self.sign() != 0 {
             true => -magnitude,
             false => magnitude,
@@ -157,7 +159,7 @@ impl Format {
                 // Three guard bits, the smaller aligned with what falls off jammed in. With an
                 // alignment of two or more the result keeps at least `frac + 3` bits, so the
                 // jam lies below the round bit; with less nothing is jammed and the sum is exact.
-                let (mx, my) = (mx << 3, shr_jam(my << 3, (ex - ey) as u32));
+                let (mx, my) = (mx << 3, shr_jam(my << 3, ex.abs_diff(ey)));
                 let m = match sx == sy {
                     true => mx + my,
                     false => mx - my,
@@ -195,7 +197,7 @@ impl Format {
                         // rest sticky.
                         let k = bit_len(hi);
                         let m = (lo >> k) | (hi << (128 - k));
-                        round_pack(self, negative, m, ea + eb + k as i32, lo & low(k) != 0)
+                        round_pack(self, negative, m, ea + eb + i32::from_ne_bytes(k.to_ne_bytes()), lo & low(k) != 0)
                     }
                 }
             }
@@ -230,7 +232,9 @@ impl Format {
                     }
                     r <<= 1;
                 }
-                let e = ea - sha as i32 - (eb - shb as i32) - (steps as i32 - 1);
+                let ea = ea - i32::from_ne_bytes(sha.to_ne_bytes());
+                let eb = eb - i32::from_ne_bytes(shb.to_ne_bytes());
+                let e = ea - eb - (i32::from_ne_bytes(steps.to_ne_bytes()) - 1);
                 round_pack(self, negative, q, e, r != 0)
             }
         }
@@ -253,7 +257,7 @@ impl Format {
                 // `ea >= eb` here. `(ma * 2^(ea-eb)) mod mb`, one doubling at a time;
                 // `r < mb < 2^113`, so `r << 1` never overflows.
                 let mut r = ma % mb;
-                for _ in 0..(ea - eb) as u32 {
+                for _ in 0..(ea - eb) {
                     r = (r << 1) % mb;
                 }
                 match r {
@@ -310,8 +314,8 @@ impl Format {
         let magnitude = match class {
             Class::Nan | Class::Zero => return 0,
             Class::Inf => None,
-            Class::Finite { m, e } if e >= 0 => match bit_len(m) + e as u32 <= 128 {
-                true => Some(m << e as u32),
+            Class::Finite { m, e } if e >= 0 => match bit_len(m) + e.unsigned_abs() <= 128 {
+                true => Some(m << e),
                 false => None,
             },
             Class::Finite { m, e } => Some(shr_round(m, e.unsigned_abs(), false).0),
@@ -338,7 +342,7 @@ impl Format {
     /// bits before scaling by a power of two. Negative exponents need at most 16,495
     /// factors of five, so even the longest midpoint has fewer than 12,000 significant
     /// decimal digits. A discarded nonzero tail can only break a tie upward.
-    pub(crate) fn parse(self, text: &str, alloc: Alloc<'_>) -> Result<u128, LitError> {
+    pub(crate) fn parse(self, text: &str, alloc: Alloc<'_>) -> Result<u128, Refusal<'static>> {
         let text = text.trim();
         // A float suffix, if any (none is a tail of another).
         let digits_text = ["f128", "f16", "f32", "f64"].iter().find_map(|s| text.strip_suffix(*s)).unwrap_or(text);
@@ -346,9 +350,9 @@ impl Format {
         // Source ranges are u32. All digit counts and signed exponents then fit i64.
         u32::try_from(bytes.len()).map_err(|_| LitError::TooLarge)?;
         if !bytes.first().is_some_and(u8::is_ascii_digit) {
-            return Err(LitError::NotThatKind);
+            return Err(Refusal::Literal(LitError::NotThatKind));
         }
-        let mut d = Big::new(alloc);
+        let mut d = LinearGuard::new(Big::new(), move |b| b.limbs.drop_with(alloc));
         // Significant digits in `d` (from the first nonzero one), and digits after the point.
         let mut digits: i64 = 0;
         let mut discarded = 0i64;
@@ -366,14 +370,16 @@ impl Format {
                         discarded += 1;
                         tail |= c != b'0';
                     } else if !(d.is_zero() && c == b'0') {
-                        d.mul_add_small(10, u32::from(c - b'0'));
+                        with alloc = alloc {
+                            d.mul_add_small(10, u32::from(c - b'0'))?;
+                        }
                         digits += 1;
                     }
                 }
                 b'_' => {}
                 b'.' if !point => point = true,
                 b'e' | b'E' => break,
-                _ => return Err(LitError::NotThatKind),
+                _ => return Err(Refusal::Literal(LitError::NotThatKind)),
             }
             i += 1;
         }
@@ -392,12 +398,12 @@ impl Format {
                         exp = (exp * 10 + i64::from(c - b'0')).min(EXP_CAP);
                     }
                     b'_' => {}
-                    _ => return Err(LitError::NotThatKind),
+                    _ => return Err(Refusal::Literal(LitError::NotThatKind)),
                 }
                 i += 1;
             }
             if !any {
-                return Err(LitError::NotThatKind);
+                return Err(Refusal::Literal(LitError::NotThatKind));
             }
             if negative {
                 exp = -exp;
@@ -415,7 +421,7 @@ impl Format {
         if total <= QUAD_UNDER {
             return Ok(0);
         }
-        let (q, k, sticky) = quotient(d, e10, alloc)?;
+        let (q, k, sticky) = with alloc = alloc { quotient(&mut d, e10) }?;
         // `|k|` is under 16,600 + 117 after the clamps above.
         let e = i32::try_from(-k).map_err(|_| LitError::TooLarge)?;
         Ok(round_pack(self, false, q, e, sticky || tail))
@@ -434,11 +440,11 @@ const fn shr_round(m: u128, s: u32, sticky: bool) -> (u128, bool, bool) {
 }
 
 /// `m >> s` with every bit shifted out jammed into the lowest bit.
-const fn shr_jam(m: u128, s: u32) -> u128 {
+fn shr_jam(m: u128, s: u32) -> u128 {
     match s {
         0 => m,
-        1..=127 => (m >> s) | (m & low(s) != 0) as u128,
-        _ => (m != 0) as u128,
+        1..=127 => (m >> s) | u128::from(m & low(s) != 0),
+        _ => u128::from(m != 0),
     }
 }
 
@@ -457,16 +463,17 @@ fn round_pack(format: Format, negative: bool, m: u128, e: i32, sticky: bool) -> 
     if n == 0 {
         return sign;
     }
-    let lead = e + n as i32 - 1;
+    let lead = e + i32::from_ne_bytes(n.to_ne_bytes()) - 1;
     let emin = 1 - format.bias();
     // The exponent of the result's lowest bit: the precision below the leading bit, or the
     // subnormals' fixed quantum.
-    let mut q = lead.max(emin) - format.frac as i32;
+    let frac = i32::from_ne_bytes(format.frac.to_ne_bytes());
+    let mut q = lead.max(emin) - frac;
     let (mut m, round, sticky) = match q > e {
-        true => shr_round(m, (q - e) as u32, sticky),
+        true => shr_round(m, q.abs_diff(e), sticky),
         false => {
             // At most `frac + 1` bits after the shift: `q >= lead - frac`.
-            (m << (e - q) as u32, false, sticky)
+            (m << (e - q), false, sticky)
         }
     };
     if round && (sticky || m & 1 == 1) {
@@ -481,11 +488,11 @@ fn round_pack(format: Format, negative: bool, m: u128, e: i32, sticky: bool) -> 
         // A subnormal, or zero: the exponent field is 0.
         return sign | m;
     }
-    let biased = q + format.frac as i32 + format.bias();
+    let biased = q + frac + format.bias();
     if biased >= (1i32 << format.exp) - 1 {
         return format.inf(negative);
     }
-    sign | ((biased as u128) << format.frac) | (m & low(format.frac))
+    sign | (u128::from(biased.unsigned_abs()) << format.frac) | (m & low(format.frac))
 }
 
 /// The product of two `u128`s as `(high, low)`.
@@ -514,15 +521,14 @@ const EXP_CAP: i64 = 5_000_000_000;
 
 /// `(q, k, sticky)` with `d * 10^e10 = (q + f) * 2^-k`, `0 <= f < 1`, `sticky` = `f != 0`,
 /// and `2^(Q_BITS - 2) <= q < 2^Q_BITS`. `d` is nonzero.
-fn quotient<'a>(d: Big<'a>, e10: i64, alloc: Alloc<'a>) -> Result<(u128, i64, bool), LitError> {
-    let mut n = d;
-    let mut m = Big::new(alloc);
-    m.mul_add_small(1, 1);
+fn quotient(n: &mut Big, e10: i64) -> Result<(u128, i64, bool), Refusal<'static>> using alloc: Alloc<'_> {
+    let mut m = LinearGuard::new(Big::new(), move |b| b.limbs.drop_with(alloc));
+    m.mul_add_small(1, 1)?;
     let power = u32::try_from(e10.unsigned_abs()).map_err(|_| LitError::TooLarge)?;
     if e10 >= 0 {
-        n.mul_pow10(power);
+        n.mul_pow10(power)?;
     } else {
-        m.mul_pow10(power);
+        m.mul_pow10(power)?;
     }
     // n / m lies in [2^(bn - bm - 1), 2^(bn - bm + 1)); scaled by 2^k it lies in
     // [2^(Q_BITS - 2), 2^Q_BITS).
@@ -537,7 +543,7 @@ fn quotient<'a>(d: Big<'a>, e10: i64, alloc: Alloc<'a>) -> Result<(u128, i64, bo
     m.shl(u64::from(Q_BITS - 1))?;
     let mut q = 0u128;
     for bit in (0..Q_BITS).rev() {
-        if n.cmp(&m) != Ordering::Less {
+        if Big::cmp(n, &m) != Ordering::Less {
             n.sub(&m);
             q |= 1u128 << bit;
         }
@@ -549,13 +555,13 @@ fn quotient<'a>(d: Big<'a>, e10: i64, alloc: Alloc<'a>) -> Result<(u128, i64, bo
 /// A nonnegative integer as little-endian 32-bit limbs, with no zero limb on top.
 /// After the decimal clamps, at most 12,000 + 4,966 digits and 16,834 shift bits,
 /// so limb counts and shift word counts fit even a 32-bit host.
-struct Big<'a> {
-    limbs: Vec<u32, Alloc<'a>>,
+struct Big {
+    limbs: Vec<u32>,
 }
 
-impl<'a> Big<'a> {
-    fn new(alloc: Alloc<'a>) -> Big<'a> {
-        Big { limbs: Vec::new_in(alloc) }
+impl Big {
+    fn new() -> Self {
+        Big { limbs: Vec::new() }
     }
 
     fn is_zero(&self) -> bool {
@@ -563,7 +569,7 @@ impl<'a> Big<'a> {
     }
 
     /// `self = self * mul + add` (`mul` nonzero).
-    fn mul_add_small(&mut self, mul: u32, add: u32) {
+    fn mul_add_small(&mut self, mul: u32, add: u32) -> Result<(), Refusal<'static>> using alloc: Alloc<'_> {
         let mut carry = add;
         for limb in self.limbs.iter_mut() {
             let x = u64::from(*limb) * u64::from(mul) + u64::from(carry);
@@ -572,24 +578,30 @@ impl<'a> Big<'a> {
             *limb = u32::from_le_bytes([a, b, c, d]);
             carry = u32::from_le_bytes([e, f, g, h]);
         }
+        self.push_carry(carry)
+    }
+
+    fn push_carry(&mut self, carry: u32) -> Result<(), Refusal<'static>> using alloc: Alloc<'_> {
         if carry != 0 {
-            self.limbs.push(carry);
+            self.limbs.try_push(carry).map_err(|error| scratch_failure(error.why))?;
         }
+        Ok(())
     }
 
     /// `self = self * 10^n`.
-    fn mul_pow10(&mut self, mut n: u32) {
+    fn mul_pow10(&mut self, mut n: u32) -> Result<(), Refusal<'static>> using alloc: Alloc<'_> {
         while n >= 9 {
-            self.mul_add_small(1_000_000_000, 0);
+            self.mul_add_small(1_000_000_000, 0)?;
             n -= 9;
         }
         if n > 0 {
-            self.mul_add_small(10u32.pow(n), 0); // 1 <= n < 9
+            self.mul_add_small(10u32.pow(n), 0)?; // 1 <= n < 9
         }
+        Ok(())
     }
 
     /// The number of significant bits (0 for zero).
-    fn bits(&self) -> Result<i64, LitError> {
+    fn bits(&self) -> Result<i64, Refusal<'static>> {
         match self.limbs.last() {
             None => Ok(0),
             Some(&top) => {
@@ -600,7 +612,7 @@ impl<'a> Big<'a> {
     }
 
     /// `self = self << n`.
-    fn shl(&mut self, n: u64) -> Result<(), LitError> {
+    fn shl(&mut self, n: u64) -> Result<(), Refusal<'static>> using alloc: Alloc<'_> {
         if self.is_zero() || n == 0 {
             return Ok(());
         }
@@ -612,14 +624,13 @@ impl<'a> Big<'a> {
                 *limb = (x << bits) | carry;
                 carry = x >> (32 - bits);
             }
-            if carry != 0 {
-                self.limbs.push(carry);
-            }
+            self.push_carry(carry)?;
         }
         let words = usize::try_from(n / 32).map_err(|_| LitError::TooLarge)?;
         if words != 0 {
             let old = self.limbs.len();
-            self.limbs.resize(old.checked_add(words).ok_or(LitError::TooLarge)?, 0);
+            let len = old.checked_add(words).ok_or(LitError::TooLarge)?;
+            self.limbs.try_resize(len, 0).map_err(scratch_failure)?;
             self.limbs.copy_within(0..old, words);
             self.limbs.get_mut(..words).ok_or(LitError::TooLarge)?.fill(0);
         }
@@ -639,7 +650,7 @@ impl<'a> Big<'a> {
         }
     }
 
-    fn cmp(&self, other: &Big<'_>) -> Ordering {
+    fn cmp(&self, other: &Big) -> Ordering {
         match self.limbs.len().cmp(&other.limbs.len()) {
             Ordering::Equal => {}
             unequal @ (Ordering::Less | Ordering::Greater) => return unequal,
@@ -654,7 +665,7 @@ impl<'a> Big<'a> {
     }
 
     /// `self = self - other`, where `other <= self`.
-    fn sub(&mut self, other: &Big<'_>) {
+    fn sub(&mut self, other: &Big) {
         let mut borrow = false;
         for (i, limb) in self.limbs.iter_mut().enumerate() {
             let b = other.limbs.get(i).copied().unwrap_or(0);
@@ -760,7 +771,7 @@ mod tests {
     fn casts_of_f16_and_f128() {
         assert_eq!(Q.to_int(parse(Q, "3.9"), 8, false), 3);
         assert_eq!(Q.to_int(parse(Q, "1.0") ^ Q.sign(), 8, false), 0);
-        assert_eq!(Q.to_int(0x7ffe_ffff_ffff_ffff_ffff_ffff_ffff_ffff, 32, true), i32::MAX as u128);
+        assert_eq!(Q.to_int(0x7ffe_ffff_ffff_ffff_ffff_ffff_ffff_ffff, 32, true), 0x7fff_ffff);
         assert_eq!(Q.to_int(0xffff << 112, 8, true), 0x80);
         assert_eq!(Q.to_int(Q.nan(), 32, true), 0);
         assert_eq!(H.from_int(false, 65504), 0x7bff);
@@ -783,7 +794,7 @@ mod tests {
                 let (a, b) = (u128::from(x.to_bits()), u128::from(y.to_bits()));
                 let same = |got: u128, want: f64, op: &str| {
                     if want.is_nan() {
-                        assert!(f64::from_bits(got as u64).is_nan(), "{x:e} {op} {y:e}: NaN wanted");
+                        assert!(f64::from_bits(u64::try_from(got).unwrap()).is_nan(), "{x:e} {op} {y:e}: NaN wanted");
                     } else {
                         assert_eq!(got, u128::from(want.to_bits()), "{x:e} {op} {y:e}");
                     }

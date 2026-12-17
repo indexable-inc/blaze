@@ -102,7 +102,7 @@ fn check_input(input: &TokenStream) -> Result<(), Error> {
     let mut stack = vec![input.clone().into_iter()];
     while let Some(iter) = stack.last_mut() {
         let Some(token) = iter.next() else {
-            let _ = stack.pop();
+            stack.pop().ok_or_else(|| Error::new(Span::call_site(), "missing GPU token frame"))?;
             continue;
         };
         remaining = remaining.checked_sub(1)
@@ -279,7 +279,7 @@ fn split_separator(tokens: &[TokenTree], separator: char) -> Option<(&[TokenTree
             (is_joint_punct(token, '-') && is_punct(next, '>'))
                 || (is_joint_punct(token, ':') && is_punct(next, ':'))
         }) {
-            let _ = iter.next();
+            iter.next()?;
             continue;
         }
         if is_punct(token, '<') {

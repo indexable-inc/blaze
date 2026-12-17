@@ -418,6 +418,11 @@ impl<'g, 'src> LowerCtx<'g, 'src> {
 // Token cursor over `&str`
 // ============================================================================
 
+fn number_at<T, E>(parsed: Result<T, E>, line: usize) -> Result<T, FrontendError> {
+    let Ok(value) = parsed else { return Err(FrontendError::InvalidNumber { line }) };
+    Ok(value)
+}
+
 #[derive(Clone, Copy)]
 struct Parser<'src> {
     src: &'src str,
@@ -595,13 +600,13 @@ impl<'src> Parser<'src> {
         if is_float {
             return Err(FrontendError::InvalidNumber { line });
         }
-        tok.parse::<u32>().map_err(|_| FrontendError::InvalidNumber { line })
+        number_at(tok.parse::<u32>(), line)
     }
 
     fn parse_f32(&mut self) -> Result<f32, FrontendError> {
         let line = self.line;
         let (tok, _) = self.parse_number_token()?;
-        tok.parse::<f32>().map_err(|_| FrontendError::InvalidNumber { line })
+        number_at(tok.parse::<f32>(), line)
     }
 
     fn parse_dim(&mut self, ctx: &LowerCtx<'_, 'src>) -> Result<u32, FrontendError> {
@@ -762,7 +767,7 @@ fn parse_with_numeric(p: &mut Parser<'_>) -> Result<NumericPolicy, FrontendError
                 } else {
                     p.parse_u32()?
                 };
-                fast_exp_ulp = u8::try_from(ulp_val).map_err(|_| FrontendError::InvalidNumber { line })?;
+                fast_exp_ulp = number_at(u8::try_from(ulp_val), line)?;
             }
             _ => return Err(FrontendError::UnknownNumericOption { line }),
         }
@@ -791,11 +796,9 @@ fn parse_const_decls<'src>(
         let line = p.line;
         let (tok, is_float) = p.parse_number_token()?;
         let val = if is_float {
-            let f = tok.parse::<f32>().map_err(|_| FrontendError::InvalidNumber { line })?;
-            ConstVal::Float(f)
+            ConstVal::Float(number_at(tok.parse::<f32>(), line)?)
         } else {
-            let n = tok.parse::<u32>().map_err(|_| FrontendError::InvalidNumber { line })?;
-            ConstVal::Int(n)
+            ConstVal::Int(number_at(tok.parse::<u32>(), line)?)
         };
         ctx.bind_const(name, val)?;
         if !p.eat_byte(b',') {
@@ -825,7 +828,9 @@ fn parse_input_decl<'src>(
             }
         }
         p.expect_byte(b']', "`]`")?;
-        let rank = u8::try_from(rank).map_err(|_| FrontendError::UnsupportedShape { line })?;
+        let Ok(rank) = u8::try_from(rank) else {
+            return Err(FrontendError::UnsupportedShape { line });
+        };
         Shape { dims, rank }
     } else {
         Shape::scalar()
@@ -932,7 +937,7 @@ fn parse_builtin_call<'src>(
                 if p.eat_kw("axis") {
                     p.expect_byte(b'=', "`=`")?;
                 }
-                u8::try_from(p.parse_u32()?).map_err(|_| FrontendError::InvalidNumber { line })?
+                number_at(u8::try_from(p.parse_u32()?), line)?
             } else {
                 default_axis
             };
@@ -955,7 +960,7 @@ fn parse_builtin_call<'src>(
                 if p.eat_kw("axis") {
                     p.expect_byte(b'=', "`=`")?;
                 }
-                u8::try_from(p.parse_u32()?).map_err(|_| FrontendError::InvalidNumber { line })?
+                number_at(u8::try_from(p.parse_u32()?), line)?
             } else {
                 default_axis
             };
@@ -979,14 +984,12 @@ fn parse_builtin_call<'src>(
                 }
                 if p.eat_kw("radius") {
                     p.expect_byte(b'=', "`=`")?;
-                    let r = p.parse_u32()?;
-                    radius = u8::try_from(r).map_err(|_| FrontendError::InvalidNumber { line })?;
+                    radius = number_at(u8::try_from(p.parse_u32()?), line)?;
                 } else if p.eat_kw("boundary") {
                     p.expect_byte(b'=', "`=`")?;
                     boundary = parse_boundary_mode(p)?;
                 } else if pos_idx == 0 && p.peek_number_start() {
-                    let r = p.parse_u32()?;
-                    radius = u8::try_from(r).map_err(|_| FrontendError::InvalidNumber { line })?;
+                    radius = number_at(u8::try_from(p.parse_u32()?), line)?;
                 } else {
                     boundary = parse_boundary_mode(p)?;
                 }
@@ -1095,7 +1098,8 @@ fn lower_grad_builtin(
         if let ComputeOp::Input { slot, .. } = node.op {
             let s = usize::from(slot);
             let entry = slot_to_existing.as_mut_slice().get_mut(s).ok_or(invalid)?;
-            *entry = Some(ComputeNodeId(u32::try_from(idx).map_err(|_| invalid)?));
+            let Ok(index) = u32::try_from(idx) else { return Err(invalid) };
+            *entry = Some(ComputeNodeId(index));
         }
     }
 

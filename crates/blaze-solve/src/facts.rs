@@ -312,7 +312,7 @@ impl ImplSet<'_> {
         crate::error::row(self.impls.len())?;
         let cols = self.columns;
         let absent = cols.len == 0 && cols.stride == 0 && cols.bytes.is_empty();
-        if !absent && (cols.len as usize != self.impls.len() || !cols.valid_layout()) {
+        if !absent && (crate::index(cols.len) != self.impls.len() || !cols.valid_layout()) {
             return Err(Stop::Error(crate::error::SolveError::Malformed(crate::error::bad_pred())));
         }
         Ok(self)
@@ -745,7 +745,11 @@ impl<'f, F: Facts> Ask<'f, F> {
         args: &[Ty],
     ) -> Result<ConstHolds, Stop> {
         let got = self.facts.const_holds(Self::seal(), cond, args);
-        Self::note(log, Question::ConstHolds(cond, list), got, |a| *a as u64)
+        Self::note(log, Question::ConstHolds(cond, list), got, |a| match a {
+            ConstHolds::True => 0,
+            ConstHolds::False => 1,
+            ConstHolds::Error => 2,
+        })
     }
 }
 

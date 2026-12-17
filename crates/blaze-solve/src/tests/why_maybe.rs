@@ -60,7 +60,7 @@ fn chain(text: &str) -> (Vec<Reached>, Leaf) {
         }
         let mut reads: blaze_own::Vec<Read, Alloc<'static>> = blaze_own::Vec::new_in(alloc);
         let env = solver.env(&mut tys, &world, &env_cl, &mut reads).map_err(|s| format!("the env: {s:?}"))?;
-        let [c]: [Clause; 1] = cl.try_into().map_err(|_| format!("line {}: a goal is one predicate", g.line))?;
+        let [c] = cl.as_slice() else { return Err(format!("line {}: a goal is one predicate", g.line)) };
         let why = solver
             .why_maybe(&mut tys, &mut Stopping(&world), TypingMode::Analysis, Goal { env, pred: c.pred, bound: c.bound }, &mut reads)
             .map_err(|s| format!("line {}: why_maybe stopped: {s:?}", g.line))?;

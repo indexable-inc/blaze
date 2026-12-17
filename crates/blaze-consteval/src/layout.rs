@@ -12,7 +12,7 @@
 use core::alloc::Allocator;
 
 pub use blaze_build::layout::{IntRepr, LayoutCx, LayoutFacts, Layouts, Missing, ReprAttrs, ValidRange};
-use blaze_own::{Alloc, Vec};
+use blaze_own::{Alloc, DropWith, cap::Vec};
 use blaze_typeck::{Adt, IntTy, ItemKey, List, PNode, PTy, PortableTys, UintTy};
 
 use crate::error::Refusal;
@@ -333,7 +333,7 @@ impl Tag {
             Decode::Single(v) => Ok(v),
             Decode::Direct { mask } => {
                 // Interpret the signed discriminant's two's-complement bits at the tag width.
-                let v = discrs.iter().position(|&d| (d as u128) & mask == bits & mask).ok_or(Refusal::InvalidTag { bits })?;
+                let v = discrs.iter().position(|&d| u128::from_ne_bytes(d.to_ne_bytes()) & mask == bits & mask).ok_or(Refusal::InvalidTag { bits })?;
                 u32::try_from(v).map_err(|_| NO_ROW)
             }
             Decode::Niche { untagged, first, last, start, mask } => {
@@ -490,11 +490,14 @@ pub(crate) fn ground_refusal(
 /// The ground type of field `field` (its row in `adt.fields`) of ADT `key` (`adt`) at `args`;
 /// a type with no ground form is refused naming the field ([`Refusal::FieldGround`]).
 pub(crate) fn field_ty(key: ItemKey, adt: &Adt<'_>, field: u32, args: List, ground: &mut PortableTys<'_>, scratch: Alloc<'_>, facts: &dyn LayoutFacts) -> Result<PTy, Refusal<'static>> {
-    let f = adt.fields.get(usize::try_from(field).map_err(|_| NO_ROW)?).ok_or(Refusal::Malformed { what: "a field past its ADT" })?;
-    let mut a: Vec<PTy, Alloc<'_>> = Vec::new_in(scratch);
-    a.extend_from_slice(ground.view().list(args).map_err(|_| bad())?);
-    blaze_build::ground(adt.types, f.ty, &a, ground, scratch, facts)
-        .map_err(|e| ground_refusal(&e, Some((key, field, f.name)), NO_ROW))
+    let f = adt.fields.get(crate::host_index(field)).ok_or(Refusal::Malformed { what: "a field past its ADT" })?;
+    // Grounding can move the type table that owns the argument list.
+    let source = ground.view().list(args).map_err(|_| bad())?;
+    let args = with alloc = scratch { Vec::try_from_slice(source) }
+        .map_err(crate::machine::scratch_failure)?;
+    let result = blaze_build::ground(adt.types, f.ty, args.as_slice(), ground, scratch, facts);
+    args.drop_with(scratch);
+    result.map_err(|e| ground_refusal(&e, Some((key, field, f.name)), NO_ROW))
 }
 
 #[cfg(test)]

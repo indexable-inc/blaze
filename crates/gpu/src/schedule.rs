@@ -8,6 +8,7 @@
 
 #![forbid(unsafe_code)]
 
+use crate::{u32_from_u8, u64_from_u32, u64_from_usize};
 use crate::layout::{
     BankConfig, BankConflict, CuteLayout, LayoutAlgebraError, LayoutConstraintKind, LayoutEdgeKind,
     LayoutGraph, LayoutInferError, LayoutNode, LayoutSolution, SpaceKind, Swizzle, TvLayout,
@@ -348,7 +349,7 @@ pub const fn verify_schedule(s: Schedule, target: &TargetModel) -> Result<Verifi
         return Err(ScheduleError::UnalignedToWarp);
     }
 
-    let warpgroups = (s.producer_warpgroups as u32).saturating_add(s.consumer_warpgroups as u32);
+    let warpgroups = u32_from_u8(s.producer_warpgroups).saturating_add(u32_from_u8(s.consumer_warpgroups));
     let Some(total_threads) = target.warp_size.checked_mul(warpgroups * WARPS_PER_WARPGROUP) else {
         return Err(ScheduleError::ExceedsMaxThreads {
             requested: u32::MAX,
@@ -362,10 +363,10 @@ pub const fn verify_schedule(s: Schedule, target: &TargetModel) -> Result<Verifi
         });
     }
 
-    let warp = target.warp_size as u64;
-    let mn = (s.tile_m as u64).saturating_mul(s.tile_n as u64);
-    let mk = (s.tile_m as u64).saturating_mul(s.tile_k as u64);
-    let kn = (s.tile_k as u64).saturating_mul(s.tile_n as u64);
+    let warp = u64_from_u32(target.warp_size);
+    let mn = u64_from_u32(s.tile_m).saturating_mul(u64_from_u32(s.tile_n));
+    let mk = u64_from_u32(s.tile_m).saturating_mul(u64_from_u32(s.tile_k));
+    let kn = u64_from_u32(s.tile_k).saturating_mul(u64_from_u32(s.tile_n));
     if mn % warp != 0 || mk % warp != 0 || kn % warp != 0 {
         return Err(ScheduleError::UnalignedToWarp);
     }
@@ -376,11 +377,11 @@ pub const fn verify_schedule(s: Schedule, target: &TargetModel) -> Result<Verifi
     let stage_elems = if s.swizzle.is_none() {
         mk.saturating_add(kn)
     } else {
-        (tile_a.span_elems() as u64).saturating_add(tile_b.span_elems() as u64)
+        u64_from_usize(tile_a.span_elems()).saturating_add(u64_from_usize(tile_b.span_elems()))
     };
     let required = stage_elems
-        .saturating_mul(s.elem_bytes as u64)
-        .saturating_mul(s.pipeline_stages as u64);
+        .saturating_mul(u64_from_u32(s.elem_bytes))
+        .saturating_mul(u64_from_u32(u32_from_u8(s.pipeline_stages)));
     // TryFrom is not const. Reject any nonzero upper bytes before decoding the low word.
     let [a, b, c, d, 0, 0, 0, 0] = required.to_le_bytes() else {
         return Err(ScheduleError::SharedMemExceeded { required, available: target.shared_mem_bytes });
@@ -521,9 +522,9 @@ impl StagedBuf {
         if span == 0 || self.elem_bytes == 0 || self.stages == 0 {
             return u64::MAX;
         }
-        (span as u64)
-            .saturating_mul(self.elem_bytes as u64)
-            .saturating_mul(self.stages as u64)
+        u64_from_usize(span)
+            .saturating_mul(u64_from_u32(self.elem_bytes))
+            .saturating_mul(u64_from_u32(u32_from_u8(self.stages)))
     }
 
     fn end_offset(&self, start: u64) -> u64 {
@@ -563,7 +564,7 @@ pub struct LoopCursor(pub u8);
 impl LoopCursor {
     #[inline]
     pub const fn index(self) -> usize {
-        self.0 as usize
+        crate::usize_from_u8(self.0)
     }
 }
 
@@ -1122,7 +1123,7 @@ impl ConfigSpace {
 
     #[inline]
     pub const fn len(&self) -> usize {
-        self.len as usize
+        crate::usize_from_u8(self.len)
     }
 
     #[inline]
@@ -1285,7 +1286,9 @@ pub fn bind_config(
 
     let tile_a = verified.tile_a_layout();
     let tile_b = verified.tile_b_layout();
-    let tv = verified.tv_layout().map_err(|_| ScheduleError::UnalignedToWarp)?;
+    let Ok(tv) = verified.tv_layout() else {
+        return Err(ScheduleError::UnalignedToWarp);
+    };
 
     Ok(BoundKernel {
         nest: *nest,

@@ -324,7 +324,7 @@ impl Bucket {
         // for oversized views before filtering, so never truncate their length.
         self.stride = u32::try_from(rows.len()).map_or(0, prefilter::stride_for);
         self.columns.clear();
-        self.columns.resize(WIDTH * self.stride as usize, 0);
+        self.columns.resize(WIDTH * crate::index(self.stride), 0);
         prefilter::write_columns(rows.iter().map(|row| &row.fingerprint), self.stride, self.columns.as_mut_slice());
         self.digest =
             prefilter::bucket_digest(rows.iter().map(|row| (row.impl_def, row.header_digest, &row.fingerprint)));
@@ -617,7 +617,7 @@ impl<'storage> DbspImplIndex<'storage> {
             .filter(|change| plant != DbspPlant::ForgetNegativeRetraction || change.weight >= 0);
         let batch = ZSet::consolidate(edits.map(ImplChange::entry))?;
         let batch = LinearGuard::new(batch, move |v: ZSet<ImplKey>| v.drop_with(alloc));
-        let applied = stats.delta_impls_applied.checked_add(batch.len() as u64).ok_or(ZSetError::DeltaCountOverflow)?;
+        let applied = stats.delta_impls_applied.checked_add(crate::len64(batch.len())).ok_or(ZSetError::DeltaCountOverflow)?;
         let mut retired = LinearGuard::new(OrderSet::<Def>::new(), move |v: OrderSet<Def>| v.drop_with(alloc));
         let mut added = LinearGuard::new(OrderSet::<Def>::new(), move |v: OrderSet<Def>| v.drop_with(alloc));
         for ZEntry { key, weight } in batch.entries() {
@@ -694,7 +694,7 @@ impl<'storage> DbspImplIndex<'storage> {
             }
         }
         stats.delta_impls_applied = applied;
-        stats.invalidated_goals = stats.invalidated_goals.saturating_add(invalid.len() as u64);
+        stats.invalidated_goals = stats.invalidated_goals.saturating_add(crate::len64(invalid.len()));
         Ok(LinearGuard::dismiss(invalid))
     }
 
@@ -826,9 +826,9 @@ fn sparse_join_counts_blankets_once_and_cancels_wide_products() {
         }
         let out = guard(bilinear_join(&old.0, &goals.0, &delta.0, &changes.0).unwrap(), alloc);
         assert_eq!(out.0.len(), 128);
-        for (i, entry) in out.0.entries().enumerate() {
+        for (i, entry) in (0u128..).zip(out.0.entries()) {
             let (a, b) = entry.key;
-            assert_eq!(b.goal_digest, i as u128);
+            assert_eq!(b.goal_digest, i);
             assert_eq!(a.trait_id, b.trait_id);
             assert_eq!(entry.weight, -1);
         }

@@ -123,6 +123,10 @@ const AIR_CAPACITY: ComputeAirLowerError =
         what: "cannot reserve compute AIR tables",
     });
 
+fn air_allocation(error: blaze_own::AllocFailure) -> ComputeAirLowerError {
+    ComputeAirLowerError::Verify(GpuAirVerifyError::ScratchAllocation(error))
+}
+
 fn lower_compute_body(
     graph: &ComputeGraph,
     func_name: &str,
@@ -154,7 +158,7 @@ fn lower_compute_body(
     let pointwise = matches!(out_node.op, ComputeOp::Input { .. } | ComputeOp::Map { .. });
     let mut stream_inputs = LinearGuard::new(
         BitCol::try_from_elem(false, if pointwise { 0 } else { n_count })
-            .map_err(|_| AIR_CAPACITY)?,
+            .map_err(air_allocation)?,
         |bits: BitCol| bits.drop_with(alloc),
     );
     // The fixed root, optional tile, output and pointwise loop need at most
@@ -211,8 +215,10 @@ fn lower_compute_body(
     }
 
     let to_tile = |extent: u32| {
-        u16::try_from(extent)
-            .map_err(|_| ComputeAirLowerError::UnsupportedNode { node: output_id })
+        let Ok(tile_extent) = u16::try_from(extent) else {
+            return Err(ComputeAirLowerError::UnsupportedNode { node: output_id });
+        };
+        Ok(tile_extent)
     };
     if tile.is_none() {
         if let Some(annotation) = graph.tile(output_id) {
@@ -252,14 +258,14 @@ fn lower_compute_body(
     // therefore fit without further allocation. Value slots include results
     // and loop init lists as well as formal parameters and node outputs.
     value_bound += param_slice.len();
-    module.nodes.try_reserve_exact(node_bound).map_err(|_| AIR_CAPACITY)?;
-    module.regions.try_reserve_exact(region_bound).map_err(|_| AIR_CAPACITY)?;
-    module.vals.try_reserve_exact(value_bound).map_err(|_| AIR_CAPACITY)?;
-    module.val_pool.try_reserve_exact(value_bound).map_err(|_| AIR_CAPACITY)?;
-    module.node_pool.try_reserve_exact(node_bound).map_err(|_| AIR_CAPACITY)?;
-    module.fused_stages.try_reserve_exact(stage_bound).map_err(|_| AIR_CAPACITY)?;
-    module.names.try_reserve(func_name.len()).map_err(|_| AIR_CAPACITY)?;
-    module.funcs.try_reserve(1).map_err(|_| AIR_CAPACITY)?;
+    module.nodes.try_reserve_exact(node_bound).map_err(air_allocation)?;
+    module.regions.try_reserve_exact(region_bound).map_err(air_allocation)?;
+    module.vals.try_reserve_exact(value_bound).map_err(air_allocation)?;
+    module.val_pool.try_reserve_exact(value_bound).map_err(air_allocation)?;
+    module.node_pool.try_reserve_exact(node_bound).map_err(air_allocation)?;
+    module.fused_stages.try_reserve_exact(stage_bound).map_err(air_allocation)?;
+    module.names.try_reserve(func_name.len()).map_err(air_allocation)?;
+    module.funcs.try_reserve(1).map_err(air_allocation)?;
     let root = module.create_region(RegionKind::FuncRoot, param_slice);
     let Some(&out_buf_val) = module.region_params(root).get(out_buf_param_idx) else {
         return Err(ComputeAirLowerError::TooManyInputs { max: MAX_INPUTS });
@@ -271,13 +277,13 @@ fn lower_compute_body(
 
     let mut root_nodes =
         LinearGuard::new(CompactVec::new(), |v: CompactVec<NodeId>| v.drop_with(alloc));
-    root_nodes.try_reserve_exact(node_bound).map_err(|_| AIR_CAPACITY)?;
+    root_nodes.try_reserve_exact(node_bound).map_err(air_allocation)?;
     let mut node_vals =
         LinearGuard::new(CompactVec::new(), |v: CompactVec<ValId>| v.drop_with(alloc));
-    node_vals.try_resize(n_count, ValId(u32::MAX)).map_err(|_| AIR_CAPACITY)?;
+    node_vals.try_resize(n_count, ValId(u32::MAX)).map_err(air_allocation)?;
     let mut node_buf_vals =
         LinearGuard::new(CompactVec::new(), |v: CompactVec<ValId>| v.drop_with(alloc));
-    node_buf_vals.try_resize(n_count, ValId(u32::MAX)).map_err(|_| AIR_CAPACITY)?;
+    node_buf_vals.try_resize(n_count, ValId(u32::MAX)).map_err(air_allocation)?;
 
     if pointwise {
         cur_state = build_pointwise_output(
@@ -298,8 +304,9 @@ fn lower_compute_body(
         }
         let policy = node.policy;
         let elem = node.ty;
-        let len = u32::try_from(node.shape.elem_count())
-            .map_err(|_| ComputeAirLowerError::UnsupportedNode { node: id })?;
+        let Ok(len) = u32::try_from(node.shape.elem_count()) else {
+            return Err(ComputeAirLowerError::UnsupportedNode { node: id });
+        };
 
         let read = |values: &[ValId], producer: ComputeNodeId| {
             values.get(producer.index()).copied()
@@ -403,8 +410,9 @@ fn lower_compute_body(
                 check_scalar_reduction(graph, id, input)?;
                 let src_buf = read(node_buf_vals.as_slice(), input)?;
                 let source = lookup(input)?;
-                let in_len = u32::try_from(source.shape.elem_count())
-                    .map_err(|_| ComputeAirLowerError::UnsupportedNode { node: id })?;
+                let Ok(in_len) = u32::try_from(source.shape.elem_count()) else {
+                    return Err(ComputeAirLowerError::UnsupportedNode { node: id });
+                };
                 let init_n = push_monoid_identity(&mut module, reduce_op, elem, policy)?;
                 root_nodes.push(init_n);
                 let init_v = *module.node_outputs(init_n).first().ok_or(AIR_PORT)?;
@@ -616,8 +624,9 @@ fn append_node<const N: usize>(
         (ty, Uniformity::Uniform, value_effects)
     });
     let node = module.push_node(kind, effects, Uniformity::Uniform, policy, &outputs);
-    nodes.try_push(node).map_err(|_| AIR_CAPACITY)?;
-    module.node_outputs(node).try_into().map_err(|_| AIR_PORT)
+    nodes.try_push(node).map_err(|refused| air_allocation(refused.why))?;
+    let Ok(outputs) = module.node_outputs(node).try_into() else { return Err(AIR_PORT) };
+    Ok(outputs)
 }
 
 fn append_for<const N: usize>(
@@ -637,14 +646,14 @@ fn append_for<const N: usize>(
 ) -> Result<[ValId; N], ComputeAirLowerError> using alloc: Alloc<'_> {
     let mut params = LinearGuard::new(CompactVec::new(), |v: CompactVec<_>| v.drop_with(alloc));
     params.try_reserve_exact(N.checked_add(1).ok_or(AIR_CAPACITY)?)
-        .map_err(|_| AIR_CAPACITY)?;
+        .map_err(air_allocation)?;
     params.push((AirGpuTy::U32, Uniformity::Uniform, EffectMask::PURE));
     for ty in types {
         params.push((ty, Uniformity::Uniform, EffectMask::PURE));
     }
     let body_region = module.create_region(RegionKind::ForBody, params.as_slice());
     let (&iv, tail) = module.region_params(body_region).split_first().ok_or(AIR_PORT)?;
-    let args = tail.try_into().map_err(|_| AIR_PORT)?;
+    let Ok(args) = tail.try_into() else { return Err(AIR_PORT) };
     let mut body_nodes =
         LinearGuard::new(CompactVec::new(), |v: CompactVec<_>| v.drop_with(alloc));
     let results = build_body(module, &mut body_nodes, iv, args)?;
@@ -676,10 +685,10 @@ fn build_pointwise_output(
         |idx| ComputeAirLowerError::UnsupportedNode { node: ComputeNodeId(usize_to_u32_sat(idx)) };
     let target = nodes.get(output).ok_or(unsupported(output))?;
     let policy = target.policy;
-    let len = u32::try_from(target.shape.elem_count()).map_err(|_| unsupported(output))?;
+    let Ok(len) = u32::try_from(target.shape.elem_count()) else { return Err(unsupported(output)) };
     let mut reachable =
         LinearGuard::new(CompactVec::new(), |v: CompactVec<bool>| v.drop_with(alloc));
-    reachable.try_resize(nodes.len(), false).map_err(|_| AIR_CAPACITY)?;
+    reachable.try_resize(nodes.len(), false).map_err(air_allocation)?;
     *reachable.as_mut_slice().get_mut(output).ok_or(unsupported(output))? = true;
     for (idx, node) in nodes.iter().enumerate().rev() {
         if !*reachable.as_slice().get(idx).ok_or(unsupported(idx))? {
@@ -744,7 +753,7 @@ fn build_pointwise_output(
         *slot = param;
     }
     let mut values = LinearGuard::new(CompactVec::new(), |v: CompactVec<ValId>| v.drop_with(alloc));
-    values.try_resize(nodes.len(), ValId(u32::MAX)).map_err(|_| AIR_CAPACITY)?;
+    values.try_resize(nodes.len(), ValId(u32::MAX)).map_err(air_allocation)?;
     let [state] = append_for(
         module,
         root_nodes,

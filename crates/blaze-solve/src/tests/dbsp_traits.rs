@@ -1,6 +1,7 @@
 //! Unit tests, Rule 23 causal work checks, and `blaze-sim` oracle-parity DST for
 //! [`crate::dbsp_traits`].
 
+use blaze_own::Int as _;
 use core::fmt;
 use std::collections::{BTreeMap, BTreeSet};
 use std::format;
@@ -315,14 +316,14 @@ fn zset_algebra_identities_and_bilinear_join() {
         let mut da_raw = Vec::new();
         let mut b_raw = Vec::new();
         let mut db_raw = Vec::new();
-        let n = 1 + t.below(8, "len") as usize;
+        let n = 1 + t.index(8, "len");
         for _ in 0..n {
-            let ka = t.below(5, "ka") as u32;
-            let kb = t.below(5, "kb") as u32;
-            a_raw.push((ka, t.below(7, "wa") as i32 - 3));
-            da_raw.push((ka, t.below(7, "dwa") as i32 - 3));
-            b_raw.push((kb, t.below(7, "wb") as i32 - 3));
-            db_raw.push((kb, t.below(7, "dwb") as i32 - 3));
+            let ka = t.below(5, "ka").truncate_to::<u32>();
+            let kb = t.below(5, "kb").truncate_to::<u32>();
+            a_raw.push((ka, t.below(7, "wa").truncate_to::<i32>() - 3));
+            da_raw.push((ka, t.below(7, "dwa").truncate_to::<i32>() - 3));
+            b_raw.push((kb, t.below(7, "wb").truncate_to::<i32>() - 3));
+            db_raw.push((kb, t.below(7, "dwb").truncate_to::<i32>() - 3));
         }
 
         with alloc = alloc {
@@ -963,7 +964,7 @@ fn run_dst(tape: &Tape, plant: TraitDbspPlant) -> Result<(), Broke> {
         let mut goals = Vec::new();
         let mut prev_answers = Vec::new();
         let mut goal_id = 0u64;
-        for t_idx in 0..DST_TRAITS as u128 {
+        for t_idx in 0..DST_TRAITS.widen_to::<u128>() {
             for head in dst_query_heads() {
                 let goal = GoalKey::new(goal_id, tr(t_idx), head);
                 let got = solver.0.register_goal(goal);
@@ -997,10 +998,10 @@ fn run_dst(tape: &Tape, plant: TraitDbspPlant) -> Result<(), Broke> {
             let op = tape.below(10, "step op");
             if op < 7 {
                 // Impl delta batch (1..=3 slot mutations, including multiplicity 2 -> 1 -> 0).
-                let batch_len = 1 + tape.below(3, "batch len") as usize;
+                let batch_len = 1 + tape.index(3, "batch len");
                 let mut changes = Vec::new();
                 for _ in 0..batch_len {
-                    let slot = tape.below(DST_SLOTS as u64, "impl slot") as usize;
+                    let slot = tape.index(DST_SLOTS, "impl slot");
                     if let Some((old, mult)) = slots[slot] {
                         if mult > 1 && tape.coin("decrement weight only") {
                             changes.push((old, -1));
@@ -1012,8 +1013,8 @@ fn run_dst(tape: &Tape, plant: TraitDbspPlant) -> Result<(), Broke> {
                             changes.push((old, -mult));
                             if tape.coin("replace vs remove impl") {
                                 let new_entry = ImplEntry::new(
-                                    imp(slot as u128),
-                                    tr(u128::from(tape.below(DST_TRAITS as u64, "trait"))),
+                                    imp(slot.widen_to::<u128>()),
+                                    tr(u128::from(tape.below(crate::len64(DST_TRAITS), "trait"))),
                                     dst_impl_head(tape.below(7, "head")),
                                     dst_polarity(tape.below(3, "polarity")),
                                     ImplFlags(if tape.coin("scoped") { ImplFlags::SCOPED } else { 0 }),
@@ -1029,8 +1030,8 @@ fn run_dst(tape: &Tape, plant: TraitDbspPlant) -> Result<(), Broke> {
                         }
                     } else {
                         let new_entry = ImplEntry::new(
-                            imp(slot as u128),
-                            tr(u128::from(tape.below(DST_TRAITS as u64, "trait"))),
+                            imp(slot.widen_to::<u128>()),
+                            tr(u128::from(tape.below(crate::len64(DST_TRAITS), "trait"))),
                             dst_impl_head(tape.below(7, "head")),
                             dst_polarity(tape.below(3, "polarity")),
                             ImplFlags(if tape.coin("scoped") { ImplFlags::SCOPED } else { 0 }),
@@ -1059,11 +1060,11 @@ fn run_dst(tape: &Tape, plant: TraitDbspPlant) -> Result<(), Broke> {
                 verify_parity(step, &solver.0, &reference, &goals, &mut prev_answers, &report.0)?;
             } else if op < 9 {
                 // Multi-edge supertrait delta batch (including diamonds, cycles, mixed +1/-1).
-                let edge_count = 1 + tape.below(2, "edge batch len") as usize;
+                let edge_count = 1 + tape.index(2, "edge batch len");
                 let mut changes = Vec::new();
                 for _ in 0..edge_count {
-                    let sub = tr(u128::from(tape.below(DST_TRAITS as u64, "sub trait")));
-                    let sup = tr(u128::from(tape.below(DST_TRAITS as u64, "super trait")));
+                    let sub = tr(u128::from(tape.below(crate::len64(DST_TRAITS), "sub trait")));
+                    let sup = tr(u128::from(tape.below(crate::len64(DST_TRAITS), "super trait")));
                     let edge = SuperTraitEdge::new(sub, sup);
                     let cur = reference.super_weights.get(&edge).copied().unwrap_or(0);
                     let w = if cur > 0 { -cur } else { 1 };
@@ -1080,7 +1081,7 @@ fn run_dst(tape: &Tape, plant: TraitDbspPlant) -> Result<(), Broke> {
                 verify_parity(step, &solver.0, &reference, &goals, &mut prev_answers, &report.0)?;
             } else {
                 // TraitMeta toggle (marker / coherent / intrinsic flags).
-                let trait_id = tr(u128::from(tape.below(DST_TRAITS as u64, "meta trait")));
+                let trait_id = tr(u128::from(tape.below(crate::len64(DST_TRAITS), "meta trait")));
                 let mut bits = 0u16;
                 if tape.coin("marker flag") {
                     bits |= TraitFlags::MARKER;

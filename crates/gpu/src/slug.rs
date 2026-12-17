@@ -234,7 +234,7 @@ pub fn slug_site_fs(
         }
         let hb: u32 = at_off + 2u32 * by;
         let vb: u32 = at_off + 2u32 * (max_h + 1u32 + bx);
-        if (vb + 1u32) as usize >= bands.len() {
+        if crate::usize_from_u32(vb + 1u32) >= bands.len() {
             return clear;
         }
 
@@ -247,13 +247,13 @@ pub fn slug_site_fs(
             return clear;
         }
         let hlist: u32 = at_off + hoff;
-        if hcount > 0xffffffffu32 - hlist || (hlist + hcount) as usize > bands.len() {
+        if hcount > 0xffffffffu32 - hlist || crate::usize_from_u32(hlist + hcount) > bands.len() {
             return clear;
         }
         let mut hi: u32 = 0u32;
         while hi < hcount {
             let slot: u32 = at(bands, hlist + hi);
-            if slot == 0xffffffffu32 || (slot + 1u32) as usize >= curves.len() {
+            if slot == 0xffffffffu32 || crate::usize_from_u32(slot + 1u32) >= curves.len() {
                 return clear;
             }
             let c0: Vec4 = at(curves, slot);
@@ -290,13 +290,13 @@ pub fn slug_site_fs(
             return clear;
         }
         let vlist: u32 = at_off + voff;
-        if vcount > 0xffffffffu32 - vlist || (vlist + vcount) as usize > bands.len() {
+        if vcount > 0xffffffffu32 - vlist || crate::usize_from_u32(vlist + vcount) > bands.len() {
             return clear;
         }
         let mut vi_idx: u32 = 0u32;
         while vi_idx < vcount {
             let slot: u32 = at(bands, vlist + vi_idx);
-            if slot == 0xffffffffu32 || (slot + 1u32) as usize >= curves.len() {
+            if slot == 0xffffffffu32 || crate::usize_from_u32(slot + 1u32) >= curves.len() {
                 return clear;
             }
             let c0: Vec4 = at(curves, slot);

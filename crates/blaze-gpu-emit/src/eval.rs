@@ -147,7 +147,8 @@ fn eval_graph(
     );
 
     for (idx, node) in nodes.iter().enumerate() {
-        let id = ComputeNodeId(u32::try_from(idx).map_err(|_| EvalError::ProofGraphMismatch)?);
+        let Ok(raw) = u32::try_from(idx) else { return Err(EvalError::ProofGraphMismatch) };
+        let id = ComputeNodeId(raw);
         if graph.is_dead(id) {
             values.push(Vec::new());
             continue;

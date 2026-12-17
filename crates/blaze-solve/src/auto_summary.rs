@@ -28,7 +28,10 @@
 //! it, and polymorphic recursion overflows where it did.
 
 use blaze_hash::{FixedState, Map, MapOpts};
-use blaze_own::{Alloc, Vec};
+use blaze_own::cap::Vec;
+use blaze_own::{Alloc, DropWith};
+
+use crate::guarded::{Guarded, guard};
 
 use crate::assembly::Cx;
 use crate::error::{Limit, SolveError, Stop};
@@ -51,12 +54,28 @@ struct Row {
 /// The summaries of one solver.
 pub struct Summaries<'a> {
     by: Map<(Def, Def), u32, FixedState, Alloc<'a>>,
-    rows: Vec<Row, Alloc<'a>>,
-    params: Vec<u32, Alloc<'a>>,
-    opaque: Vec<u32, Alloc<'a>>,
-    reads: Vec<u32, Alloc<'a>>,
+    columns: Guarded<'a, SummaryColumns>,
+}
+
+#[blaze::linear]
+struct SummaryColumns {
+    rows: Vec<Row>,
+    params: Vec<u32>,
+    opaque: Vec<u32>,
+    reads: Vec<u32>,
     /// The ADTs being summarized, outermost first.
-    stack: Vec<Def, Alloc<'a>>,
+    stack: Vec<Def>,
+}
+
+impl<'a> DropWith<Alloc<'a>> for SummaryColumns {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.rows.drop_with(alloc);
+        self.params.drop_with(alloc);
+        self.opaque.drop_with(alloc);
+        self.reads.drop_with(alloc);
+        self.stack.drop_with(alloc);
+    }
 }
 
 /// A summary, borrowed: see the module doc.
@@ -70,22 +89,24 @@ impl<'a> Summaries<'a> {
     pub fn new_in(alloc: Alloc<'a>) -> Summaries<'a> {
         Summaries {
             by: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
-            rows: Vec::new_in(alloc),
-            params: Vec::new_in(alloc),
-            opaque: Vec::new_in(alloc),
-            reads: Vec::new_in(alloc),
-            stack: Vec::new_in(alloc),
+            columns: guard(SummaryColumns {
+                rows: Vec::new(),
+                params: Vec::new(),
+                opaque: Vec::new(),
+                reads: Vec::new(),
+                stack: Vec::new(),
+            }, alloc),
         }
     }
 
     pub fn get(&self, row: u32) -> Option<Summary<'_>> {
-        let r = self.rows.get(row as usize)?;
+        let r = self.columns.0.rows.get(crate::index(row))?;
         // Both components are bounded by error::row (less than u32::MAX / 2).
-        let range = |(a, l): (u32, u32)| a as usize..(a + l) as usize;
+        let range = |(a, l): (u32, u32)| crate::index(a)..crate::index(a + l);
         Some(Summary {
-            params: self.params.get(range(r.params))?,
-            opaque: self.opaque.get(range(r.opaque))?,
-            reads: self.reads.get(range(r.reads))?,
+            params: self.columns.0.params.get(range(r.params))?,
+            opaque: self.columns.0.opaque.get(range(r.opaque))?,
+            reads: self.columns.0.reads.get(range(r.reads))?,
         })
     }
 }
@@ -100,31 +121,34 @@ pub fn summary<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, d: Def, trait_: Def)
         cx.reads.seg.extend(lo, cached.reads)?;
         return Ok(Some(row));
     }
-    if cx.scratch.auto.stack.contains(&d) || cx.scratch.auto.stack.len() >= MAX_NEST {
+    if cx.scratch.auto.columns.0.stack.contains(&d) || cx.scratch.auto.columns.0.stack.len() >= MAX_NEST {
         return Ok(None);
     }
     // The walk's reads in a segment of their own, folded into the caller's after.
     let outer = cx.reads.lo;
     let sub = crate::error::row(cx.reads.seg.len())?;
     cx.reads.lo = sub;
-    cx.scratch.auto.stack.push(d);
-    let mut params: Vec<u32, Alloc<'_>> = Vec::new_in(cx.alloc);
-    let mut opaque: Vec<u32, Alloc<'_>> = Vec::new_in(cx.alloc);
-    let r = walk_adt(cx, d, trait_, &mut params, &mut opaque);
-    cx.scratch.auto.stack.pop();
+    with alloc = cx.scratch.auto.columns.1 { cx.scratch.auto.columns.0.stack.push(d) };
+    let mut params = guard(Vec::new(), cx.alloc);
+    let mut opaque = guard(Vec::new(), cx.alloc);
+    let r = walk_adt(cx, d, trait_, &mut params.0, &mut opaque.0);
+    cx.scratch.auto.columns.0.stack.pop();
     let row = r.and_then(|()| {
-        params.sort_unstable();
-        params.dedup();
+        params.0.sort_unstable();
+        params.0.dedup();
         let a = &mut cx.scratch.auto;
-        let p = (crate::error::row(a.params.len())?, crate::error::row(params.len())?);
-        let o = (crate::error::row(a.opaque.len())?, crate::error::row(opaque.len())?);
-        let ids = cx.reads.seg.from(sub as usize);
-        let rd = (crate::error::row(a.reads.len())?, crate::error::row(ids.len())?);
-        let row = crate::error::row(a.rows.len())?;
-        a.params.extend_from_slice(&params);
-        a.opaque.extend_from_slice(&opaque);
-        a.reads.extend_from_slice(ids);
-        a.rows.push(Row { params: p, opaque: o, reads: rd });
+        let p = (crate::error::row(a.columns.0.params.len())?, crate::error::row(params.0.len())?);
+        let o = (crate::error::row(a.columns.0.opaque.len())?, crate::error::row(opaque.0.len())?);
+        let ids = cx.reads.seg.from(crate::index(sub));
+        let rd = (crate::error::row(a.columns.0.reads.len())?, crate::error::row(ids.len())?);
+        let row = crate::error::row(a.columns.0.rows.len())?;
+        with alloc = a.columns.1 {
+            let columns = &mut a.columns.0;
+            columns.params.extend_from_slice(&params.0);
+            columns.opaque.extend_from_slice(&opaque.0);
+            columns.reads.extend_from_slice(ids);
+            columns.rows.push(Row { params: p, opaque: o, reads: rd });
+        };
         a.by.insert((d, trait_), row);
         cx.scratch.stats.auto_summaries += 1;
         Ok(Some(row))
@@ -140,21 +164,21 @@ fn walk_adt<T: Tys, F: Facts>(
     cx: &mut Cx<'_, '_, T, F>,
     d: Def,
     trait_: Def,
-    params: &mut Vec<u32, Alloc<'_>>,
-    opaque: &mut Vec<u32, Alloc<'_>>,
+    params: &mut Vec<u32>,
+    opaque: &mut Vec<u32>,
 ) -> Result<(), Stop> {
     let adt = cx.adt(d)?;
     let lang = cx.trait_def(trait_)?.lang;
     let mut work = FieldWalk::new_in(cx.alloc);
-    let mut found: Vec<u32, Alloc<'_>> = Vec::new_in(cx.alloc);
+    let mut found = guard(Vec::new(), cx.alloc);
     for (j, &f) in adt.fields.iter().enumerate() {
         cx.scratch.stats.summary_fields += 1;
-        found.clear();
+        found.0.clear();
         work.field = crate::error::row(j)?;
-        if walk_field(cx, adt.portable, f, trait_, lang, &mut work, &mut found)? {
-            params.extend_from_slice(&found);
+        if walk_field(cx, adt.portable, f, trait_, lang, &mut work, &mut found.0)? {
+            with alloc = cx.alloc { params.extend_from_slice(&found.0) };
         } else {
-            opaque.push(work.field);
+            with alloc = cx.alloc { opaque.push(work.field) };
         }
     }
     Ok(())
@@ -174,7 +198,7 @@ enum State {
 }
 
 struct FieldWalk<'a> {
-    stack: Vec<Visit, Alloc<'a>>,
+    stack: Guarded<'a, Vec<Visit>>,
     seen: Map<Ty, State, FixedState, Alloc<'a>>,
     field: u32,
     fuel: usize,
@@ -183,7 +207,7 @@ struct FieldWalk<'a> {
 impl<'a> FieldWalk<'a> {
     fn new_in(alloc: Alloc<'a>) -> Self {
         Self {
-            stack: Vec::new_in(alloc),
+            stack: guard(Vec::new(), alloc),
             seen: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
             field: 0,
             fuel: 0,
@@ -192,12 +216,12 @@ impl<'a> FieldWalk<'a> {
 
     fn push(&mut self, t: Ty) -> Result<(), Stop> {
         self.fuel = self.fuel.checked_sub(1).ok_or(Stop::Error(SolveError::Limit(Limit::Walk)))?;
-        self.stack.push(Visit::Enter(t));
+        with alloc = self.stack.1 { self.stack.0.push(Visit::Enter(t)) };
         Ok(())
     }
 
     fn next_node(&mut self) -> Result<Option<Ty>, Stop> {
-        while let Some(visit) = self.stack.pop() {
+        while let Some(visit) = self.stack.0.pop() {
             match visit {
                 Visit::Exit(t) => {
                     self.seen.insert(t, State::Done(self.field));
@@ -207,7 +231,7 @@ impl<'a> FieldWalk<'a> {
                     Some(State::Done(j)) if j == self.field => {}
                     Some(State::Active(_) | State::Done(_)) | None => {
                         self.seen.insert(t, State::Active(self.field));
-                        self.stack.push(Visit::Exit(t));
+                        with alloc = self.stack.1 { self.stack.0.push(Visit::Exit(t)) };
                         return Ok(Some(t));
                     }
                 },
@@ -226,17 +250,17 @@ fn walk_field<T: Tys, F: Facts>(
     trait_: Def,
     lang: Option<Lang>,
     work: &mut FieldWalk<'_>,
-    found: &mut Vec<u32, Alloc<'_>>,
+    found: &mut Vec<u32>,
 ) -> Result<bool, Stop> {
-    work.stack.clear();
+    work.stack.0.clear();
     work.fuel = crate::fold::MAX_WALK;
     work.push(root)?;
-    let node = |t: Ty| p.nodes.get(t.0 as usize).copied();
-    let elem = |l: List, i: u32| p.lists.get(l.start.checked_add(i)? as usize).copied();
+    let node = |t: Ty| p.nodes.get(crate::index(t.0)).copied();
+    let elem = |l: List, i: u32| p.lists.get(crate::index(l.start.checked_add(i)?)).copied();
     while let Some(t) = work.next_node()? {
         let Some(k) = node(t) else { return Err(crate::builtin::malformed()) };
         if let TyKind::Param(i) = k {
-            found.push(i);
+            with alloc = cx.alloc { found.push(i) };
             continue;
         }
         // The shape's bucket: a step is taken only where the structural candidate is the
@@ -298,7 +322,7 @@ fn walk_field<T: Tys, F: Facts>(
                     return Ok(false);
                 }
                 // Param ordinals exclude lifetimes, just as when importing the field.
-                work.fuel = work.fuel.checked_sub(args.len as usize).ok_or(SolveError::Limit(Limit::Walk))?;
+                work.fuel = work.fuel.checked_sub(crate::index(args.len)).ok_or(SolveError::Limit(Limit::Walk))?;
                 let start = crate::fold::region_prefix(args.len, |i| elem(args, i).and_then(node))?;
                 for &i in s.params {
                     let i = start.checked_add(i).ok_or_else(crate::builtin::malformed)?;

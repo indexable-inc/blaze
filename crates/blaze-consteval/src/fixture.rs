@@ -8,7 +8,7 @@
 //! [`Layouts`](crate::Layouts) and ground table kept for every evaluation of the world.
 
 use blaze_ids::{ContentId, Hasher};
-use blaze_own::{CollectIn, format_in, vec_in};
+use blaze_own::{DropWith, cap, format_in, replace_linear};
 use blaze_zir::body::form::{
     ExprId as LExprId, Field as LField, Param, SegKind, Segment, SelfKind, Shape, TypeId, TypeRef, Variant as LVariant,
 };
@@ -21,7 +21,7 @@ use blaze_typeck::{
     Needs, PNode, PTy, PortableTys, UintTy, Variant, check, ExprId, PatId, Range,
 };
 
-use crate::machine::{Answer, Codes, Need, NeedKind, Settle};
+use crate::machine::{Answer, Codes, Need, NeedKind, Settle, scratch_vec};
 use crate::record::{ConstRecord, RecordKey};
 use crate::{ConstError, Refusal, ConstWorld, FnKind, FnTraitMethod, IntRepr, Intrinsic, LayoutFacts, Layouts, Limits, ReprAttrs, Typed, ValidRange};
 use blaze_build::instance_key;
@@ -115,8 +115,8 @@ impl Types for Names<'_> {
             FinishSlice,
             FinishFnPtr { count: usize, has_ret: bool, header: blaze_typeck::FnPtrHeader },
         }
-        let mut work = Vec::new_in(heap());
-        let mut vals: Vec<PTy> = Vec::new_in(heap());
+        let mut work = crate::machine::scratch_vec::<Step>(heap());
+        let mut vals = crate::machine::scratch_vec::<PTy>(heap());
         // Charge visits when scheduled so a cycle cannot grow the pending stack.
         // A lowered type tree has at most one visit per type row.
         let mut remaining = v.types.len();
@@ -125,7 +125,7 @@ impl Types for Names<'_> {
             Ok(())
         };
         charge(1)?;
-        work.push(Step::Visit(t));
+        with alloc = heap() { work.push(Step::Visit(t)); }
         while let Some(step) = work.pop() {
             match step {
                 Step::Visit(cur) => {
@@ -148,28 +148,28 @@ impl Types for Names<'_> {
                         }
                         TypeRef::Ref { mutbl, inner, .. } => {
                             charge(1)?;
-                            work.push(Step::FinishRef(mutbl));
-                            work.push(Step::Visit(inner));
+                            with alloc = heap() { work.push(Step::FinishRef(mutbl)); }
+                            with alloc = heap() { work.push(Step::Visit(inner)); }
                             continue;
                         }
                         TypeRef::OutRef { inner, .. } => {
                             charge(1)?;
-                            work.push(Step::FinishOutRef);
-                            work.push(Step::Visit(inner));
+                            with alloc = heap() { work.push(Step::FinishOutRef); }
+                            with alloc = heap() { work.push(Step::Visit(inner)); }
                             continue;
                         }
                         TypeRef::Ptr { mutbl, inner } => {
                             charge(1)?;
-                            work.push(Step::FinishPtr(mutbl));
-                            work.push(Step::Visit(inner));
+                            with alloc = heap() { work.push(Step::FinishPtr(mutbl)); }
+                            with alloc = heap() { work.push(Step::Visit(inner)); }
                             continue;
                         }
                         TypeRef::Tuple(l) => {
                             let ids = v.ids(l)?;
                             charge(ids.len())?;
-                            work.push(Step::FinishTuple(ids.len()));
+                            with alloc = heap() { work.push(Step::FinishTuple(ids.len())); }
                             for &i in ids.iter().rev() {
-                                work.push(Step::Visit(TypeId(i)));
+                                with alloc = heap() { work.push(Step::Visit(TypeId(i))); }
                             }
                             continue;
                         }
@@ -177,14 +177,14 @@ impl Types for Names<'_> {
                             let r = v.const_range(len)?;
                             let n = int_text(v.text_at(r)?).ok_or(refuse("an array length that is not a literal"))?;
                             charge(1)?;
-                            work.push(Step::FinishArray(n));
-                            work.push(Step::Visit(elem));
+                            with alloc = heap() { work.push(Step::FinishArray(n)); }
+                            with alloc = heap() { work.push(Step::Visit(elem)); }
                             continue;
                         }
                         TypeRef::Slice(e) => {
                             charge(1)?;
-                            work.push(Step::FinishSlice);
-                            work.push(Step::Visit(e));
+                            with alloc = heap() { work.push(Step::FinishSlice); }
+                            with alloc = heap() { work.push(Step::Visit(e)); }
                             continue;
                         }
                         TypeRef::Never => PNode::Never,
@@ -222,9 +222,9 @@ impl Types for Names<'_> {
                             }
                             let count = named + usize::from(ret.is_some());
                             charge(count)?;
-                            work.push(Step::FinishFnPtr { count, has_ret: ret.is_some(), header });
+                            with alloc = heap() { work.push(Step::FinishFnPtr { count, has_ret: ret.is_some(), header }); }
                             if let Some(r) = ret {
-                                work.push(Step::Visit(r));
+                                with alloc = heap() { work.push(Step::Visit(r)); }
                             }
                             for &n in rows.iter().rev() {
                                 let p = Param::decode(n)?;
@@ -232,7 +232,7 @@ impl Types for Names<'_> {
                                     continue;
                                 }
                                 let pt = p.ty.ok_or(refuse("a fn pointer parameter with no type"))?;
-                                work.push(Step::Visit(pt));
+                                with alloc = heap() { work.push(Step::Visit(pt)); }
                             }
                             continue;
                         }
@@ -241,47 +241,47 @@ impl Types for Names<'_> {
                         | TypeRef::Union(_) | TypeRef::InRegion { .. } | TypeRef::Refined { .. }
                         | TypeRef::Error => return Err(refuse("a written type the fixture does not resolve")),
                     };
-                    vals.push(tys.intern(leaf)?);
+                    with alloc = heap() { vals.push(tys.intern(leaf)?); }
                 }
                 Step::FinishRef(mutbl) => {
                     let inner = vals.pop().ok_or(refuse("type stack underflow"))?;
-                    vals.push(tys.intern(PNode::Ref(mutbl, inner))?);
+                    with alloc = heap() { vals.push(tys.intern(PNode::Ref(mutbl, inner))?); }
                 }
                 Step::FinishOutRef => {
                     let inner = vals.pop().ok_or(refuse("type stack underflow"))?;
-                    vals.push(tys.intern(PNode::OutRef(inner))?);
+                    with alloc = heap() { vals.push(tys.intern(PNode::OutRef(inner))?); }
                 }
                 Step::FinishPtr(mutbl) => {
                     let inner = vals.pop().ok_or(refuse("type stack underflow"))?;
-                    vals.push(tys.intern(PNode::Ptr(mutbl, inner))?);
+                    with alloc = heap() { vals.push(tys.intern(PNode::Ptr(mutbl, inner))?); }
                 }
                 Step::FinishTuple(len) => {
                     let start = vals.len().checked_sub(len).ok_or(refuse("type stack underflow"))?;
                     let slice = vals.get(start..).ok_or(refuse("type stack underflow"))?;
                     let list = tys.intern_list(slice)?;
                     vals.truncate(start);
-                    vals.push(tys.intern(PNode::Tuple(list))?);
+                    with alloc = heap() { vals.push(tys.intern(PNode::Tuple(list))?); }
                 }
                 Step::FinishArray(n) => {
                     let elem = vals.pop().ok_or(refuse("type stack underflow"))?;
                     let len = tys.usize_value(n)?;
-                    vals.push(tys.intern(PNode::Array(elem, len))?);
+                    with alloc = heap() { vals.push(tys.intern(PNode::Array(elem, len))?); }
                 }
                 Step::FinishSlice => {
                     let elem = vals.pop().ok_or(refuse("type stack underflow"))?;
-                    vals.push(tys.intern(PNode::Slice(elem))?);
+                    with alloc = heap() { vals.push(tys.intern(PNode::Slice(elem))?); }
                 }
                 Step::FinishFnPtr { count, has_ret, header } => {
                     if !has_ret {
                         let unit = tys.intern(PNode::Tuple(List::EMPTY))?;
-                        vals.push(unit);
+                        with alloc = heap() { vals.push(unit); }
                     }
                     let total = count + usize::from(!has_ret);
                     let start = vals.len().checked_sub(total).ok_or(refuse("type stack underflow"))?;
                     let slice = vals.get(start..).ok_or(refuse("type stack underflow"))?;
                     let list = tys.intern_list(slice)?;
                     vals.truncate(start);
-                    vals.push(tys.intern(PNode::FnPtr(list, header))?);
+                    with alloc = heap() { vals.push(tys.intern(PNode::FnPtr(list, header))?); }
                 }
             }
         }
@@ -317,7 +317,7 @@ fn constant_range_bound_requests_its_checked_instance() {
     world.build();
     // The fixture declares free constants. Supply the row an inherent constant
     // on a generic impl would have, then inspect the request before settlement.
-    let checked = &mut world.bodies.iter_mut().find(|b| b.key == item).unwrap().checked;
+    let checked = &mut world.tables.bodies.iter_mut().find(|b| b.key == item).unwrap().checked;
     let &[pat] = checked.pat_defs.column::<0>() else { panic!("expected one constant bound") };
     let arg = checked.types.intern(PNode::Bool).unwrap();
     let args = checked.types.intern_list(&[arg]).unwrap();
@@ -346,8 +346,18 @@ struct PendingBody {
 /// A body's literals' written texts, owned; lent as [`crate::Lits`].
 struct LitTable {
     text: String,
-    exprs: (Vec<ExprId>, Vec<Range>),
-    pats: (Vec<PatId>, Vec<Range>),
+    exprs: (cap::Vec<ExprId>, cap::Vec<Range>),
+    pats: (cap::Vec<PatId>, cap::Vec<Range>),
+}
+
+impl Drop for LitTable {
+    fn drop(&mut self) {
+        let alloc = heap();
+        replace_linear(&mut self.exprs.0, cap::Vec::new()).drop_with(alloc);
+        replace_linear(&mut self.exprs.1, cap::Vec::new()).drop_with(alloc);
+        replace_linear(&mut self.pats.0, cap::Vec::new()).drop_with(alloc);
+        replace_linear(&mut self.pats.1, cap::Vec::new()).drop_with(alloc);
+    }
 }
 
 impl LitTable {
@@ -356,8 +366,8 @@ impl LitTable {
     fn of(view: &View<'_>, body: &TypeckBody) -> Result<LitTable, Skip> {
         let mut t = LitTable {
             text: String::new_in(heap()),
-            exprs: (Vec::new_in(heap()), Vec::new_in(heap())),
-            pats: (Vec::new_in(heap()), Vec::new_in(heap())),
+            exprs: (cap::Vec::new(), cap::Vec::new()),
+            pats: (cap::Vec::new(), cap::Vec::new()),
         };
         let put = |text: &mut String, s: &str| -> Result<Range, Skip> {
             let start = u32::try_from(text.len()).map_err(|_| Skip::Open)?;
@@ -373,8 +383,8 @@ impl LitTable {
                 let range = view.expr_range(source).map_err(|e| Skip::Convert(Refused::Bad(e)))?;
                 let s = view.text_at(range).map_err(|e| Skip::Convert(Refused::Text(e)))?;
                 let r = put(&mut t.text, s)?;
-                t.exprs.0.push(id);
-                t.exprs.1.push(r);
+                with alloc = heap() { t.exprs.0.push(id); }
+                with alloc = heap() { t.exprs.1.push(r); }
             }
         }
         for (i, p) in body.pats.iter().enumerate() {
@@ -384,8 +394,8 @@ impl LitTable {
                 let range = view.pat_range(source).map_err(|e| Skip::Convert(Refused::Bad(e)))?;
                 let s = view.text_at(range).map_err(|e| Skip::Convert(Refused::Text(e)))?;
                 let r = put(&mut t.text, s)?;
-                t.pats.0.push(id);
-                t.pats.1.push(r);
+                with alloc = heap() { t.pats.0.push(id); }
+                with alloc = heap() { t.pats.1.push(r); }
             }
         }
         Ok(t)
@@ -399,31 +409,83 @@ impl LitTable {
 struct AdtRow {
     key: ItemKey,
     kind: AdtKind,
-    variants: Vec<Variant>,
-    fields: Vec<Field>,
+    variants: cap::Vec<Variant>,
+    fields: cap::Vec<Field>,
+}
+
+impl Drop for AdtRow {
+    fn drop(&mut self) {
+        replace_linear(&mut self.variants, cap::Vec::new()).drop_with(heap());
+        replace_linear(&mut self.fields, cap::Vec::new()).drop_with(heap());
+    }
+}
+
+/// Private ownership keeps the fixture's public fields independently movable.
+struct WorldTables {
+    names: cap::Vec<(String, ItemKey)>,
+    adt_names: cap::Vec<(String, ItemKey)>,
+    adts: cap::Vec<AdtRow>,
+    reprs: cap::Vec<(ItemKey, IntRepr)>,
+    packed: cap::Vec<ItemKey>,
+    discs: cap::Vec<((ItemKey, u32), ItemKey)>,
+    kinds: cap::Vec<(ItemKey, FnKind)>,
+    texts: cap::Vec<(ItemKey, String)>,
+    bodies: cap::Vec<Body>,
+    store: cap::Vec<ConstRecord<Alloc<'static>>>,
+    /// Attached ZIR converted to the checker form, with owned text and literal spellings.
+    lowered: cap::Vec<(ItemKey, Result<PendingBody, Skip>)>,
+    /// ADTs declared with a `Drop` impl ([`World::drop_impl_on`]).
+    drop_impls: cap::Vec<ItemKey>,
+    /// Trait-method resolution rows for [`ConstWorld::resolve`]: `(trait_fn, self_adt, impl_fn)`.
+    resolves: cap::Vec<(ItemKey, ItemKey, ItemKey)>,
+    /// The statics declared ([`ConstWorld::is_static`]).
+    statics: cap::Vec<ItemKey>,
+    /// The ADTs standing for core's `UnsafeCell` ([`World::unsafe_cell_is`]).
+    cells: cap::Vec<ItemKey>,
+    /// The text of each field and variant name declared by [`World::strukt`] and
+    /// [`World::enum_`]: what [`TypeNames`](blaze_build::type_name::TypeNames) gives.
+    name_texts: cap::Vec<(Name, String)>,
+    /// `#[rustc_const_unstable(feature = .., implied_by = ..)]` gates on callees.
+    const_unstable: cap::Vec<(ItemKey, Name, Option<Name>)>,
+    /// `#[rustc_allow_const_fn_unstable(..)]` allowances on caller bodies.
+    allow_const_fn_unstable: cap::Vec<(ItemKey, Name)>,
+    /// Crate-level `#![feature(..)]` names enabled in this world.
+    crate_features: cap::Vec<Name>,
+}
+
+impl Drop for WorldTables {
+    fn drop(&mut self) {
+        let alloc = heap();
+        replace_linear(&mut self.names, cap::Vec::new()).drop_with(alloc);
+        replace_linear(&mut self.adt_names, cap::Vec::new()).drop_with(alloc);
+        replace_linear(&mut self.adts, cap::Vec::new()).drop_with(alloc);
+        replace_linear(&mut self.reprs, cap::Vec::new()).drop_with(alloc);
+        replace_linear(&mut self.packed, cap::Vec::new()).drop_with(alloc);
+        replace_linear(&mut self.discs, cap::Vec::new()).drop_with(alloc);
+        replace_linear(&mut self.kinds, cap::Vec::new()).drop_with(alloc);
+        replace_linear(&mut self.texts, cap::Vec::new()).drop_with(alloc);
+        replace_linear(&mut self.bodies, cap::Vec::new()).drop_with(alloc);
+        replace_linear(&mut self.store, cap::Vec::new()).drop_with(alloc);
+        replace_linear(&mut self.lowered, cap::Vec::new()).drop_with(alloc);
+        replace_linear(&mut self.drop_impls, cap::Vec::new()).drop_with(alloc);
+        replace_linear(&mut self.resolves, cap::Vec::new()).drop_with(alloc);
+        replace_linear(&mut self.statics, cap::Vec::new()).drop_with(alloc);
+        replace_linear(&mut self.cells, cap::Vec::new()).drop_with(alloc);
+        replace_linear(&mut self.name_texts, cap::Vec::new()).drop_with(alloc);
+        replace_linear(&mut self.const_unstable, cap::Vec::new()).drop_with(alloc);
+        replace_linear(&mut self.allow_const_fn_unstable, cap::Vec::new()).drop_with(alloc);
+        replace_linear(&mut self.crate_features, cap::Vec::new()).drop_with(alloc);
+    }
 }
 
 /// The test world (see the module).
 pub struct World {
     pub fx: Fx,
+    tables: WorldTables,
     pub limits: Limits,
-    names: Vec<(String, ItemKey)>,
-    adt_names: Vec<(String, ItemKey)>,
-    adts: Vec<AdtRow>,
-    reprs: Vec<(ItemKey, IntRepr)>,
     failures: Vec<(ItemKey, Skip)>,
-    packed: Vec<ItemKey>,
-    discs: Vec<((ItemKey, u32), ItemKey)>,
-    kinds: Vec<(ItemKey, FnKind)>,
-    texts: Vec<(ItemKey, String)>,
-    bodies: Vec<Body>,
-    store: Vec<ConstRecord<Alloc<'static>>>,
     #[cfg(test)]
     pub(crate) record_lookups: core::cell::Cell<usize>,
-    /// Attached ZIR converted to the checker form, with owned text and literal spellings.
-    lowered: Vec<(ItemKey, Result<PendingBody, Skip>)>,
-    /// ADTs declared with a `Drop` impl ([`World::drop_impl_on`]).
-    drop_impls: Vec<ItemKey>,
     /// The ADT standing for core's `ManuallyDrop` ([`World::manually_drop_is`]).
     manually_drop: Option<ItemKey>,
     /// The fixture's answer for `FnOnce::call_once`.
@@ -431,26 +493,11 @@ pub struct World {
     /// The fixture's answer for `Deref::deref` and `DerefMut::deref_mut`.
     pub(crate) deref: FnTraitMethod,
     pub(crate) deref_mut: FnTraitMethod,
-    /// Trait-method resolution rows for [`ConstWorld::resolve`]: `(trait_fn, self_adt, impl_fn)`.
-    resolves: Vec<(ItemKey, ItemKey, ItemKey)>,
     /// The unit's ground table and layouts, kept between evaluations.
     unit: Option<(PortableTys<'static>, Layouts<Alloc<'static>>, Codes<Alloc<'static>>)>,
-    /// The statics declared ([`ConstWorld::is_static`]).
-    statics: Vec<ItemKey>,
-    /// The ADTs standing for core's `UnsafeCell` ([`World::unsafe_cell_is`]).
-    cells: Vec<ItemKey>,
-    /// The text of each field and variant name declared by [`World::strukt`] and
-    /// [`World::enum_`]: what [`TypeNames`](blaze_build::type_name::TypeNames) gives.
-    name_texts: Vec<(Name, String)>,
     /// Whether [`TypeNames::field_name`](blaze_build::type_name::TypeNames::field_name) answers
     /// (default `true`); `false` stands for a world that holds no field text.
     pub field_names_known: bool,
-    /// `#[rustc_const_unstable(feature = .., implied_by = ..)]` gates on callees.
-    const_unstable: Vec<(ItemKey, Name, Option<Name>)>,
-    /// `#[rustc_allow_const_fn_unstable(..)]` allowances on caller bodies.
-    allow_const_fn_unstable: Vec<(ItemKey, Name)>,
-    /// Crate-level `#![feature(..)]` names enabled in this world.
-    crate_features: Vec<Name>,
     /// Whether this fixture crate enables `#![feature(staged_api)]`.
     staged_api: bool,
 }
@@ -499,55 +546,57 @@ impl World {
     pub fn new() -> World {
         World {
             fx: Fx::new(),
+            tables: WorldTables {
+                names: cap::Vec::new(),
+                adt_names: cap::Vec::new(),
+                adts: cap::Vec::new(),
+                reprs: cap::Vec::new(),
+                packed: cap::Vec::new(),
+                discs: cap::Vec::new(),
+                kinds: cap::Vec::new(),
+                texts: cap::Vec::new(),
+                bodies: cap::Vec::new(),
+                store: cap::Vec::new(),
+                lowered: cap::Vec::new(),
+                drop_impls: cap::Vec::new(),
+                resolves: cap::Vec::new(),
+                statics: cap::Vec::new(),
+                cells: cap::Vec::new(),
+                name_texts: cap::Vec::new(),
+                const_unstable: cap::Vec::new(),
+                allow_const_fn_unstable: cap::Vec::new(),
+                crate_features: cap::Vec::new(),
+            },
             limits: Limits::DEFAULT,
-            names: Vec::new_in(heap()),
-            adt_names: Vec::new_in(heap()),
-            adts: Vec::new_in(heap()),
-            reprs: Vec::new_in(heap()),
             failures: Vec::new_in(heap()),
-            packed: Vec::new_in(heap()),
-            discs: Vec::new_in(heap()),
-            kinds: Vec::new_in(heap()),
-            texts: Vec::new_in(heap()),
-            bodies: Vec::new_in(heap()),
-            store: Vec::new_in(heap()),
             #[cfg(test)]
             record_lookups: core::cell::Cell::new(0),
-            lowered: Vec::new_in(heap()),
-            drop_impls: Vec::new_in(heap()),
             manually_drop: None,
             fn_once: FnTraitMethod::Absent,
             deref: FnTraitMethod::Absent,
             deref_mut: FnTraitMethod::Absent,
-            resolves: Vec::new_in(heap()),
             unit: None,
-            statics: Vec::new_in(heap()),
-            cells: Vec::new_in(heap()),
-            name_texts: Vec::new_in(heap()),
             field_names_known: true,
-            const_unstable: Vec::new_in(heap()),
-            allow_const_fn_unstable: Vec::new_in(heap()),
-            crate_features: Vec::new_in(heap()),
             staged_api: false,
         }
     }
 
     fn name_text_known(&mut self, text: &str) {
         let name = Name::of(text);
-        if !self.name_texts.iter().any(|(n, _)| *n == name) {
-            self.name_texts.push((name, String::from_str_in(text, heap())));
+        if !self.tables.name_texts.iter().any(|(n, _)| *n == name) {
+            with alloc = heap() { self.tables.name_texts.push((name, String::from_str_in(text, heap()))); }
         }
     }
 
     /// ADT `adt` has a `Drop` impl (`impl Drop for ADT`; by E0367 an impl for the ADT's
     /// generic parameters, so it applies at every argument).
     pub fn drop_impl_on(&mut self, adt: ItemKey) {
-        self.drop_impls.push(adt);
+        with alloc = heap() { self.tables.drop_impls.push(adt); }
     }
 
     /// Give a fixture struct byte-packed fields, as in core's unaligned pointer wrapper.
     pub fn packed_is(&mut self, adt: ItemKey) {
-        self.packed.push(adt);
+        with alloc = heap() { self.tables.packed.push(adt); }
     }
 
     /// ADT `adt` is core's `ManuallyDrop` (`#[lang = "manually_drop"]`) in this world.
@@ -557,20 +606,20 @@ impl World {
 
     /// Marks `callee` with `#[rustc_const_unstable(feature = feature, implied_by = implied_by)]`.
     pub fn set_const_unstable(&mut self, callee: ItemKey, feature: &str, implied_by: Option<&str>) {
-        self.const_unstable.retain(|(k, _, _)| *k != callee);
-        self.const_unstable.push((callee, Name::of(feature), implied_by.map(Name::of)));
+        self.tables.const_unstable.retain_mut(|(k, _, _)| *k != callee);
+        with alloc = heap() { self.tables.const_unstable.push((callee, Name::of(feature), implied_by.map(Name::of))); }
     }
 
     /// Adds `#[rustc_allow_const_fn_unstable(feature)]` to `caller`.
     pub fn allow_const_fn_unstable(&mut self, caller: ItemKey, feature: &str) {
-        self.allow_const_fn_unstable.push((caller, Name::of(feature)));
+        with alloc = heap() { self.tables.allow_const_fn_unstable.push((caller, Name::of(feature))); }
     }
 
     /// Enables `#![feature(feature)]` on this world's crate.
     pub fn enable_feature(&mut self, feature: &str) {
         let n = Name::of(feature);
-        if !self.crate_features.contains(&n) {
-            self.crate_features.push(n);
+        if !self.tables.crate_features.contains(&n) {
+            with alloc = heap() { self.tables.crate_features.push(n); }
         }
     }
 
@@ -582,7 +631,7 @@ impl World {
     /// ADT `adt` is core's `UnsafeCell` (`#[lang = "unsafe_cell"]`) in this world: its repr
     /// hides its field's niche, and a type holding it by value is not `Freeze`.
     pub fn unsafe_cell_is(&mut self, adt: ItemKey) {
-        self.cells.push(adt);
+        with alloc = heap() { self.tables.cells.push(adt); }
     }
 
     /// Item `item` is `FnOnce::call_once` in this world ([`ConstWorld::fn_trait_method`]).
@@ -600,12 +649,12 @@ impl World {
 
     /// Records that `trait_fn` resolved at `Self = self_adt` runs `impl_fn`.
     pub fn resolve_to(&mut self, trait_fn: ItemKey, self_adt: ItemKey, impl_fn: ItemKey) {
-        self.resolves.push((trait_fn, self_adt, impl_fn));
+        with alloc = heap() { self.tables.resolves.push((trait_fn, self_adt, impl_fn)); }
     }
 
     /// The item declared as `name`, or the invalid key zero (Fx assigns only positive keys).
     pub fn key(&self, name: &str) -> ItemKey {
-        self.names.iter().find(|(n, _)| n == name).map_or(ItemKey(0), |&(_, k)| k)
+        self.tables.names.iter().find(|(n, _)| n == name).map_or(ItemKey(0), |&(_, k)| k)
     }
 
     // Hand-written fixture builders retain their infallible signatures. Invalid declarations
@@ -634,7 +683,7 @@ impl World {
         let view = lowered.view();
         let mut tys = PortableTys::new_in(alloc);
         let body = with alloc = alloc {
-            to_typeck(&view, ItemKey(0), &mut tys, &mut Names { adts: &self.adt_names }).map_err(Skip::Convert)?
+            to_typeck(&view, ItemKey(0), &mut tys, &mut Names { adts: &self.tables.adt_names }).map_err(Skip::Convert)?
         };
         let t = body
             .stmts
@@ -648,7 +697,7 @@ impl World {
     }
 
     fn declare(&mut self, name: &str, k: ItemKey) {
-        self.names.push((String::from_str_in(name, heap()), k));
+        with alloc = heap() { self.tables.names.push((String::from_str_in(name, heap()), k)); }
     }
 
     /// `const NAME: TY = BODY;`
@@ -657,8 +706,8 @@ impl World {
         let k = self.fx.func(&format_in!(heap(), "const {name}"), 0, &[], t, no_clauses());
         self.fx.use_path(name, Def::Const(k));
         self.declare(name, k);
-        self.kinds.push((k, FnKind::NotConst));
-        self.texts.push((k, format_in!(heap(), "const {name}: {ty} = {body};")));
+        with alloc = heap() { self.tables.kinds.push((k, FnKind::NotConst)); }
+        with alloc = heap() { self.tables.texts.push((k, format_in!(heap(), "const {name}: {ty} = {body};"))); }
         k
     }
 
@@ -674,8 +723,8 @@ impl World {
         self.fx.use_path(param.0, Def::TyParam(0));
         self.fx.use_path(name, Def::Const(k));
         self.declare(name, k);
-        self.kinds.push((k, FnKind::NotConst));
-        self.texts.push((k, format_in!(heap(), "const {name}: {ty} = {body};")));
+        with alloc = heap() { self.tables.kinds.push((k, FnKind::NotConst)); }
+        with alloc = heap() { self.tables.texts.push((k, format_in!(heap(), "const {name}: {ty} = {body};"))); }
         k
     }
 
@@ -685,9 +734,9 @@ impl World {
         let k = self.fx.func(&format_in!(heap(), "static {name}"), 0, &[], t, no_clauses());
         self.fx.use_path(name, Def::Static(k, Mutbl::Not));
         self.declare(name, k);
-        self.statics.push(k);
-        self.kinds.push((k, FnKind::NotConst));
-        self.texts.push((k, format_in!(heap(), "static {name}: {ty} = {body};")));
+        with alloc = heap() { self.tables.statics.push(k); }
+        with alloc = heap() { self.tables.kinds.push((k, FnKind::NotConst)); }
+        with alloc = heap() { self.tables.texts.push((k, format_in!(heap(), "static {name}: {ty} = {body};"))); }
         k
     }
 
@@ -697,9 +746,9 @@ impl World {
         let k = self.fx.func(&format_in!(heap(), "static mut {name}"), 0, &[], t, no_clauses());
         self.fx.use_path(name, Def::Static(k, Mutbl::Mut));
         self.declare(name, k);
-        self.statics.push(k);
-        self.kinds.push((k, FnKind::NotConst));
-        self.texts.push((k, format_in!(heap(), "static mut {name}: {ty} = {body};")));
+        with alloc = heap() { self.tables.statics.push(k); }
+        with alloc = heap() { self.tables.kinds.push((k, FnKind::NotConst)); }
+        with alloc = heap() { self.tables.texts.push((k, format_in!(heap(), "static mut {name}: {ty} = {body};"))); }
         k
     }
 
@@ -714,11 +763,12 @@ impl World {
     }
 
     fn any_fn(&mut self, name: &str, params: &[(&str, &str)], out: &str, body: &str, kind: FnKind) -> ItemKey {
-        let inputs: Vec<PTy> = params.iter().map(|&(_, t)| self.ty(t)).collect_in(heap());
+        let mut inputs = scratch_vec(heap());
+        with alloc = heap() { inputs.extend_from_iter(params.iter().map(|&(_, t)| self.ty(t))); }
         let o = self.ty(out);
         let k = self.fx.func(name, 0, &inputs, o, no_clauses());
         self.declare(name, k);
-        self.kinds.push((k, kind));
+        with alloc = heap() { self.tables.kinds.push((k, kind)); }
         let c = if kind == FnKind::Const { "const " } else { "" };
         let mut text = format_in!(heap(), "{c}fn {name}(");
         for (i, &(n, t)) in params.iter().enumerate() {
@@ -726,7 +776,7 @@ impl World {
             blaze_own::format_into!(&mut text, "{sep}{n}: {t}");
         }
         blaze_own::format_into!(&mut text, ") -> {out} {body}");
-        self.texts.push((k, text));
+        with alloc = heap() { self.tables.texts.push((k, text)); }
         k
     }
 
@@ -741,9 +791,9 @@ impl World {
     /// The world now answers `name`'s kind as `kind` (a fact read after a first evaluation).
     pub fn set_kind(&mut self, name: &str, kind: FnKind) {
         let k = self.key(name);
-        match self.kinds.iter_mut().find(|(x, _)| *x == k) {
+        match self.tables.kinds.iter_mut().find(|(x, _)| *x == k) {
             Some(row) => row.1 = kind,
-            None => self.kinds.push((k, kind)),
+            None => with alloc = heap() { self.tables.kinds.push((k, kind)); },
         }
     }
 
@@ -751,7 +801,7 @@ impl World {
     pub fn intrinsic(&mut self, name: &str, own: u32, inputs: &[PTy], out: PTy, what: Intrinsic) -> ItemKey {
         let k = self.fx.func(name, own, inputs, out, no_clauses());
         self.declare(name, k);
-        self.kinds.push((k, FnKind::Intrinsic(what)));
+        with alloc = heap() { self.tables.kinds.push((k, FnKind::Intrinsic(what))); }
         k
     }
 
@@ -759,7 +809,7 @@ impl World {
     pub fn unknown_intrinsic(&mut self, name: &str, own: u32, inputs: &[PTy], out: PTy) -> ItemKey {
         let k = self.fx.func(name, own, inputs, out, no_clauses());
         self.declare(name, k);
-        self.kinds.push((k, FnKind::UnknownIntrinsic));
+        with alloc = heap() { self.tables.kinds.push((k, FnKind::UnknownIntrinsic)); }
         k
     }
 
@@ -770,13 +820,14 @@ impl World {
         let never = self.fx.ty(PNode::Never);
         let k = self.fx.func(name, 0, &[a], never, no_clauses());
         self.declare(name, k);
-        self.kinds.push((k, FnKind::Panic));
+        with alloc = heap() { self.tables.kinds.push((k, FnKind::Panic)); }
         k
     }
 
     /// `struct NAME { fields }`, fields as `(name, type)`.
     pub fn strukt(&mut self, name: &str, fields: &[(&str, &str)]) -> ItemKey {
-        let tys: Vec<(&str, PTy)> = fields.iter().map(|&(n, t)| (n, self.ty(t))).collect_in(heap());
+        let mut tys = scratch_vec(heap());
+        with alloc = heap() { tys.extend_from_iter(fields.iter().map(|&(n, t)| (n, self.ty(t)))); }
         self.strukt_typed(name, &tys).unwrap_or_else(|why| self.invalid_declaration(why))
     }
 
@@ -786,10 +837,14 @@ impl World {
         for &(n, _) in tys {
             self.name_text_known(n);
         }
-        let fs: Vec<Field> = tys.iter().map(|&(n, ty)| Field { name: Name::of(n), ty }).collect_in(heap());
         let v = Variant { key: k, name: Name::of(name), ctor: CtorKind::Braces, is_cold: false, fields: List { start: 0, len } };
-        self.adts.push(AdtRow { key: k, kind: AdtKind::Struct, variants: vec_in![heap(); v], fields: fs });
-        self.adt_names.push((String::from_str_in(name, heap()), k));
+        let mut row = AdtRow { key: k, kind: AdtKind::Struct, variants: cap::Vec::new(), fields: cap::Vec::new() };
+        with alloc = heap() {
+            row.fields.extend_from_iter(tys.iter().map(|&(n, ty)| Field { name: Name::of(n), ty }));
+            row.variants.push(v);
+            self.tables.adts.push(row);
+        }
+        with alloc = heap() { self.tables.adt_names.push((String::from_str_in(name, heap()), k)); }
         self.declare(name, k);
         Ok(k)
     }
@@ -797,28 +852,33 @@ impl World {
     /// `#[repr(REPR)] enum NAME { V(fields) = DISC, .. }`: each variant `(name, field types,
     /// explicit discriminant text)`.
     pub fn enum_(&mut self, name: &str, repr: Option<&str>, variants: &[(&str, &[&str], Option<&str>)]) -> ItemKey {
-        let mut tys: Vec<Vec<PTy>> = Vec::new_in(heap());
-        for (_, fs, _) in variants {
-            tys.push(fs.iter().map(|t| self.ty(t)).collect_in(heap()));
+        let mut shaped = scratch_vec(heap());
+        with alloc = heap() {
+            for &(n, fs, _) in variants {
+                let mut ts = scratch_vec(heap());
+                ts.extend_from_iter(fs.iter().map(|t| self.ty(t)));
+                shaped.push((n, ts));
+            }
         }
-        let shaped: Vec<(&str, Vec<PTy>)> = variants.iter().zip(tys).map(|(&(n, _, _), t)| (n, t)).collect_in(heap());
         let k = match repr.map(integer_repr).transpose().and_then(|r| self.enum_typed(name, r, &shaped)) {
             Ok(k) => k,
             Err(why) => return self.invalid_declaration(why),
         };
         // enum_typed checked the variant and flattened field counts.
-        for (i, &(vname, _, disc)) in variants.iter().enumerate() {
+        for (i, &(vname, _, disc)) in (0..u32::MAX).zip(variants) {
             if let Some(d) = disc {
                 let rt = repr.unwrap_or("isize");
                 let dk = self.konst(&format_in!(heap(), "{name}_{vname}_DISC"), rt, d);
-                self.discs.push(((k, i as u32), dk));
+                with alloc = heap() { self.tables.discs.push(((k, i), dk)); }
             }
         }
         k
     }
 
     /// An enum of variants `(name, field types)` (tuple variants), its `repr` integer.
-    fn enum_typed(&mut self, name: &str, repr: Option<IntRepr>, variants: &[(&str, Vec<PTy>)]) -> Result<ItemKey, Skip> {
+    fn enum_typed<T: core::ops::Deref<Target = cap::Vec<PTy>>>(
+        &mut self, name: &str, repr: Option<IntRepr>, variants: &[(&str, T)],
+    ) -> Result<ItemKey, Skip> {
         // Fx also uses u32 list coordinates. Bound both dimensions before handing it the rows.
         u32::try_from(variants.len()).map_err(|_| Skip::Signature("too many variants"))?;
         let mut count = 0u32;
@@ -826,30 +886,33 @@ impl World {
             let len = u32::try_from(ts.len()).map_err(|_| Skip::Signature("too many variant fields"))?;
             count = count.checked_add(len).ok_or(Skip::Signature("too many enum fields"))?;
         }
-        let shaped: Vec<(&str, &[PTy])> = variants.iter().map(|(n, t)| (*n, t.as_slice())).collect_in(heap());
+        let mut shaped = scratch_vec(heap());
+        with alloc = heap() { shaped.extend_from_iter(variants.iter().map(|(n, t)| (*n, t.as_slice()))); }
         let (k, vkeys) = self.fx.enum_(name, 0, &shaped);
-        let mut vs = Vec::new_in(heap());
-        let mut fields = Vec::new_in(heap());
+        let mut row = AdtRow { key: k, kind: AdtKind::Enum, variants: cap::Vec::new(), fields: cap::Vec::new() };
         if vkeys.len() != variants.len() {
             return Err(Skip::WorldMissed);
         }
-        for (i, ((vname, ts), key)) in variants.iter().zip(vkeys).enumerate() {
+        for (i, ((vname, ts), key)) in (0..u32::MAX).zip(variants.iter().zip(vkeys)) {
             self.name_text_known(vname);
-            let start = fields.len() as u32;
-            for (j, &ty) in ts.iter().enumerate() {
-                fields.push(Field { name: Name::of_index(j as u32), ty });
-            }
+            let Ok(start) = u32::try_from(row.fields.len()) else { return Err(Skip::Signature("too many enum fields")) };
+            let Ok(len) = u32::try_from(ts.len()) else { return Err(Skip::Signature("too many variant fields")) };
             let ctor = if ts.is_empty() { CtorKind::Unit } else { CtorKind::Tuple };
-            vs.push(Variant { key, name: Name::of(vname), ctor, is_cold: false, fields: List { start, len: ts.len() as u32 } });
+            with alloc = heap() {
+                for (j, &ty) in (0..len).zip(ts.iter()) {
+                    row.fields.push(Field { name: Name::of_index(j), ty });
+                }
+                row.variants.push(Variant { key, name: Name::of(vname), ctor, is_cold: false, fields: List { start, len } });
+            }
             if !ts.is_empty() {
-                self.kinds.push((key, FnKind::Ctor { adt: k, variant: i as u32 }));
+                with alloc = heap() { self.tables.kinds.push((key, FnKind::Ctor { adt: k, variant: i })); }
             }
         }
         if let Some(r) = repr {
-            self.reprs.push((k, r));
+            with alloc = heap() { self.tables.reprs.push((k, r)); }
         }
-        self.adts.push(AdtRow { key: k, kind: AdtKind::Enum, variants: vs, fields });
-        self.adt_names.push((String::from_str_in(name, heap()), k));
+        with alloc = heap() { self.tables.adts.push(row); }
+        with alloc = heap() { self.tables.adt_names.push((String::from_str_in(name, heap()), k)); }
         self.declare(name, k);
         Ok(k)
     }
@@ -868,7 +931,8 @@ impl World {
         self.fx.finish();
         let alloc = heap();
         let mut failed = core::mem::replace(&mut self.failures, Vec::new_in(alloc));
-        for (key, text) in core::mem::replace(&mut self.texts, Vec::new_in(alloc)) {
+        self.tables.texts.reverse();
+        while let Some((key, text)) = self.tables.texts.pop() {
             let checked = lower_body(&text, Edition::E2024, &mut NoCfg, &mut blaze_zir::body::NoModule, alloc)
                 .map_err(|_| Skip::Open)
                 .and_then(|lowered| self.check_body(key, &lowered.view()));
@@ -876,7 +940,8 @@ impl World {
                 failed.push((key, why));
             }
         }
-        for (key, pending) in core::mem::replace(&mut self.lowered, Vec::new_in(alloc)) {
+        self.tables.lowered.reverse();
+        while let Some((key, pending)) = self.tables.lowered.pop() {
             if let Err(why) = pending.and_then(|body| self.check_pending(key, body)) {
                 failed.push((key, why));
             }
@@ -894,7 +959,7 @@ impl World {
         let text = String::from_str_in(view.item(), alloc);
         let mut tys = PortableTys::new_in(alloc);
         let body = with alloc = alloc {
-            to_typeck(view, key, &mut tys, &mut Names { adts: &self.adt_names }).map_err(Skip::Convert)?
+            to_typeck(view, key, &mut tys, &mut Names { adts: &self.tables.adt_names }).map_err(Skip::Convert)?
         };
         let lits = LitTable::of(view, &body)?;
         Ok(PendingBody { text, body, tys, lits })
@@ -915,19 +980,19 @@ impl World {
         if let Some(d) = checked.diags.first() {
             return Err(Skip::Diag(d.code, d.at));
         }
-        self.bodies.push(Body { key, hash: hash_text(&text), text, body, tys, checked, lits });
+        with alloc = heap() { self.tables.bodies.push(Body { key, hash: hash_text(&text), text, body, tys, checked, lits }); }
         Ok(())
     }
 
     /// A type written in ZIR, in the world's table.
     fn written(&mut self, v: &View<'_>, t: TypeId) -> Result<PTy, Skip> {
         let mut tys = PortableTys::new_in(heap());
-        let p = Names { adts: &self.adt_names }.ty(v, t, &mut tys).map_err(Skip::Convert)?;
+        let p = Names { adts: &self.tables.adt_names }.ty(v, t, &mut tys).map_err(Skip::Convert)?;
         self.fx.t.copy_from(tys.view(), p, None).map_err(Skip::Check)
     }
 
     fn fresh(&self, name: &str) -> Result<(), Skip> {
-        if self.names.iter().any(|(n, _)| n == name) { Err(Skip::Duplicate) } else { Ok(()) }
+        if self.tables.names.iter().any(|(n, _)| n == name) { Err(Skip::Duplicate) } else { Ok(()) }
     }
 
     /// Declares the const or static whose lowered signature is `sig`: its value is attached
@@ -950,13 +1015,13 @@ impl World {
         };
         let k = self.fx.func(&format_in!(heap(), "{label} {name}"), 0, &[], t, no_clauses());
         if def.is_some() {
-            self.statics.push(k);
+            with alloc = heap() { self.tables.statics.push(k); }
         }
         if named {
             self.fx.use_path(name, def.map_or(Def::Const(k), |m| Def::Static(k, m)));
             self.declare(name, k);
         }
-        self.kinds.push((k, FnKind::NotConst));
+        with alloc = heap() { self.tables.kinds.push((k, FnKind::NotConst)); }
         Ok(k)
     }
 
@@ -964,9 +1029,9 @@ impl World {
     pub fn declare_anon(&mut self, ty: PNode) -> ItemKey {
         let t = self.fx.ty(ty);
         // Every anonymous constant contributes one kind row.
-        let n = self.kinds.len();
+        let n = self.tables.kinds.len();
         let k = self.fx.func(&format_in!(heap(), "anon const {n}"), 0, &[], t, no_clauses());
-        self.kinds.push((k, FnKind::NotConst));
+        with alloc = heap() { self.tables.kinds.push((k, FnKind::NotConst)); }
         k
     }
 
@@ -976,14 +1041,14 @@ impl World {
             return Err(Skip::Generic);
         }
         self.fresh(name)?;
-        let mut inputs = Vec::new_in(heap());
+        let mut inputs = scratch_vec(heap());
         for &row in sig.rows(sig.list(head::PARAMS)).map_err(|_| Skip::Open)? {
             let p = Param::decode(row).map_err(|_| Skip::Open)?;
             if p.self_kind != SelfKind::No {
                 return Err(Skip::Signature("a `self` parameter"));
             }
             let t = p.ty.ok_or(Skip::Signature("a parameter with no type"))?;
-            inputs.push(self.written(sig, t)?);
+            with alloc = heap() { inputs.push(self.written(sig, t)?); }
         }
         let out = match sig.head_opt(head::TY) {
             Some(t) => self.written(sig, TypeId(t))?,
@@ -995,7 +1060,7 @@ impl World {
         let konst = *sig.head.get(head::FLAGS).ok_or(Skip::Open)? & blaze_zir::body::machine::sig::CONST != 0;
         let k = self.fx.func(name, 0, &inputs, out, no_clauses());
         self.declare(name, k);
-        self.kinds.push((k, if konst { FnKind::Const } else { FnKind::NotConst }));
+        with alloc = heap() { self.tables.kinds.push((k, if konst { FnKind::Const } else { FnKind::NotConst })); }
         Ok(k)
     }
 
@@ -1010,17 +1075,18 @@ impl World {
         let bad = |_| Skip::Open;
         let rows = sig.rows(sig.list(head::FIELDS)).map_err(bad)?;
         if !is_enum {
-            let mut fs: Vec<(String, PTy)> = Vec::new_in(heap());
+            let mut fs = scratch_vec(heap());
             for (i, &row) in rows.iter().enumerate() {
                 let f = LField::decode(row).map_err(bad)?;
                 let n = match f.name {
                     Some(n) => String::from_str_in(sig.name_text(n).map_err(|_| Skip::Open)?, heap()),
                     None => format_in!(heap(), "{i}"),
                 };
-                fs.push((n, self.written(sig, f.ty)?));
+                with alloc = heap() { fs.push((n, self.written(sig, f.ty)?)); }
             }
-            let fs: Vec<(&str, PTy)> = fs.iter().map(|(n, t)| (n.as_str(), *t)).collect_in(heap());
-            self.strukt_typed(name, &fs)?;
+            let mut fields = scratch_vec(heap());
+            with alloc = heap() { fields.extend_from_iter(fs.iter().map(|(n, t)| (n.as_str(), *t))); }
+            self.strukt_typed(name, &fields)?;
             return Ok(Vec::new_in(heap()));
         }
         let repr = match sig.head_opt(head::REPR) {
@@ -1032,19 +1098,21 @@ impl World {
                 Some(integer_repr(inner)?)
             }
         };
-        let mut variants: Vec<(&str, Vec<PTy>)> = Vec::new_in(heap());
-        let mut discs = Vec::new_in(heap());
+        let mut variants = scratch_vec(heap());
+        let mut discs = scratch_vec(heap());
         for &row in rows {
             let v = LVariant::decode(row).map_err(bad)?;
             if v.shape == Shape::Record {
                 return Err(Skip::Signature("a variant with named fields"));
             }
-            let mut ts = Vec::new_in(heap());
+            let mut ts = scratch_vec(heap());
             for &f in sig.rows(v.fields).map_err(bad)? {
-                ts.push(self.written(sig, LField::decode(f).map_err(bad)?.ty)?);
+                with alloc = heap() { ts.push(self.written(sig, LField::decode(f).map_err(bad)?.ty)?); }
             }
-            variants.push((sig.name_text(v.name).map_err(|_| Skip::Open)?, ts));
-            discs.push(v.discriminant.map(|c| sig.const_range(c)));
+            with alloc = heap() {
+                variants.push((sig.name_text(v.name).map_err(|_| Skip::Open)?, ts));
+                discs.push(v.discriminant.map(|c| sig.const_range(c)));
+            }
         }
         let k = self.enum_typed(name, repr, &variants)?;
         let disc_ty = match repr.unwrap_or(IntRepr::Signed(IntTy::Isize)) {
@@ -1052,13 +1120,14 @@ impl World {
             IntRepr::Unsigned(u) => PNode::Uint(u),
         };
         let mut out = Vec::new_in(heap());
-        for (i, d) in discs.into_iter().enumerate() {
+        for (i, d) in discs.iter_mut().enumerate() {
+            let d = d.take();
             let Some(r) = d else { continue };
             // The range is given to `lower_anon_const` with the item's text: one of it, never of
             // an expansion (a signature expands nothing in place).
             let r = sig.item_relative(r.map_err(bad)?).ok_or(Skip::Signature("a discriminant made by a macro expansion"))?;
             let dk = self.declare_anon(disc_ty);
-            self.discs.push(((k, u32::try_from(i).map_err(|_| Skip::Open)?), dk));
+            with alloc = heap() { self.tables.discs.push(((k, u32::try_from(i).map_err(|_| Skip::Open)?), dk)); }
             out.push((r, dk));
         }
         Ok(out)
@@ -1068,7 +1137,7 @@ impl World {
     /// by the next [`World::try_build`].
     pub fn attach(&mut self, key: ItemKey, body: &View<'_>) {
         let pending = self.convert_body(key, body);
-        self.lowered.push((key, pending));
+        with alloc = heap() { self.tables.lowered.push((key, pending)); }
     }
 
     /// Evaluates `name` and everything it needs, storing each record: its record, or the
@@ -1106,9 +1175,9 @@ impl World {
         let (mut ground, mut layout, mut codes) =
             self.unit.take().unwrap_or_else(|| (PortableTys::new_in(alloc), Layouts::new_in(alloc), Codes::new_in(alloc)));
         let result = (|| {
-            let mut values = Vec::new_in(alloc);
+            let mut values = scratch_vec(alloc);
             for &n in usizes {
-                values.push(ground.usize_value(n).map_err(|_| malformed("fixture const argument"))?);
+                with alloc = alloc { values.push(ground.usize_value(n).map_err(|_| malformed("fixture const argument"))?); }
             }
             let args = ground.intern_list(&values).map_err(|_| malformed("fixture const argument list"))?;
             let mut settle = Settle::new(Need { kind: NeedKind::Value, item, args }, 64, alloc);
@@ -1122,8 +1191,8 @@ impl World {
                 match settle.evaluate(&*self, &mut layout, &mut codes, &mut ground, self.limits)? {
                     Answer::Done(rec) => {
                         let key = rec.key;
-                        if !self.store.iter().any(|r| r.key == key) {
-                            self.store.push(rec);
+                        if !self.tables.store.iter().any(|r| r.key == key) {
+                            with alloc = heap() { self.tables.store.push(rec); }
                         }
                         last = Some(key);
                         settle.done();
@@ -1135,7 +1204,7 @@ impl World {
         })();
         self.unit = Some((ground, layout, codes));
         let key = result?;
-        self.store.iter().find(|r| r.key == key).ok_or_else(|| malformed("missing settled fixture record"))
+        self.tables.store.iter().find(|r| r.key == key).ok_or_else(|| malformed("missing settled fixture record"))
     }
 
     /// Constant `name`'s record as code the builder emits reads it back (blaze-build's
@@ -1148,7 +1217,7 @@ impl World {
         let (mut ground, mut layouts, codes) = self.unit.take().expect("an evaluation made the unit");
         let g = blaze_build::ground(self.fx.t.view(), ty, &[], &mut ground, alloc, &*self).expect("a ground type");
         let got = {
-            let rec = self.store.iter().find(|r| r.key == key).expect("stored");
+            let rec = self.tables.store.iter().find(|r| r.key == key).expect("stored");
             let mut cx = blaze_build::layout::LayoutCx { ground: &mut ground, facts: &*self, scratch: alloc };
             blaze_build::read_back::read_back(g, &rec.data, &mut layouts, &mut cx)
         };
@@ -1158,14 +1227,14 @@ impl World {
 
     /// Forgets every record made (the next evaluation makes them again).
     pub fn clear_records(&mut self) {
-        self.store.clear();
+        self.tables.store.clear();
         // The layouts' proofs rest on records: a new unit.
         self.unit = None;
     }
 
     /// The records made so far.
     pub fn records(&self) -> usize {
-        self.store.len()
+        self.tables.store.len()
     }
 }
 
@@ -1184,7 +1253,7 @@ fn integer_bytes(bytes: &[u8]) -> u128 {
 
 impl LayoutFacts for World {
     fn adt(&self, key: ItemKey) -> Option<Adt<'_>> {
-        self.adts.iter().find(|a| a.key == key).map(|a| Adt {
+        self.tables.adts.iter().find(|a| a.key == key).map(|a| Adt {
             kind: a.kind,
             generics: 0,
             variants: &a.variants,
@@ -1194,9 +1263,9 @@ impl LayoutFacts for World {
     }
 
     fn repr(&self, key: ItemKey) -> Result<ReprAttrs, blaze_build::layout::Missing> {
-        let int = self.reprs.iter().find(|(k, _)| *k == key).map(|&(_, n)| n);
-        let packed = self.packed.contains(&key).then_some(0);
-        Ok(ReprAttrs { int, packed, hide_niche: self.cells.contains(&key), ..ReprAttrs::RUST })
+        let int = self.tables.reprs.iter().find(|(k, _)| *k == key).map(|&(_, n)| n);
+        let packed = self.tables.packed.contains(&key).then_some(0);
+        Ok(ReprAttrs { int, packed, hide_niche: self.tables.cells.contains(&key), ..ReprAttrs::RUST })
     }
 
     /// From the explicit discriminant's record (the machine makes it a need before it asks).
@@ -1205,7 +1274,7 @@ impl LayoutFacts for World {
         // The value read is the discriminant's: its item is the need.
         let missing = blaze_build::layout::Missing { item: d };
         let ik = instance_key(self.code_id(d), List::EMPTY, PTys::EMPTY, blaze_own::testing::heap().alloc()).map_err(|_| missing)?;
-        let r = self.store.iter().find(|r| r.key == RecordKey::of(ik)).ok_or(missing)?;
+        let r = self.tables.store.iter().find(|r| r.key == RecordKey::of(ik)).ok_or(missing)?;
         let bytes = &r.data.allocs.first().ok_or(missing)?.bytes;
         if !matches!(bytes.len(), 1 | 2 | 4 | 8 | 16) {
             return Err(missing);
@@ -1213,7 +1282,7 @@ impl LayoutFacts for World {
         let bits = 8 * bytes.len();
         let v = integer_bytes(bytes);
         let signed = !matches!(self.repr(key)?.int, Some(IntRepr::Unsigned(_)));
-        Ok(Some(if signed && bits < 128 { ((v << (128 - bits)) as i128) >> (128 - bits) } else { v as i128 }))
+        Ok(Some(if signed && bits < 128 { i128::from_ne_bytes((v << (128 - bits)).to_ne_bytes()) >> (128 - bits) } else { i128::from_ne_bytes(v.to_ne_bytes()) }))
     }
 
     fn valid_range(&self, _: ItemKey) -> Result<ValidRange, blaze_build::layout::Missing> {
@@ -1223,7 +1292,7 @@ impl LayoutFacts for World {
 
 impl World {
     fn lookup_name_text(&self, name: Name, out: &mut dyn FnMut(&str)) -> bool {
-        match self.name_texts.iter().find(|(n, _)| *n == name) {
+        match self.tables.name_texts.iter().find(|(n, _)| *n == name) {
             Some((_, text)) => {
                 out(text);
                 true
@@ -1237,7 +1306,7 @@ impl World {
 /// a variant's and a named field's text the one [`World::strukt`] or [`World::enum_`] wrote.
 impl blaze_build::type_name::TypeNames for World {
     fn item_path(&self, item: ItemKey, out: &mut dyn FnMut(&str)) -> bool {
-        match self.names.iter().find(|(_, k)| *k == item) {
+        match self.tables.names.iter().find(|(_, k)| *k == item) {
             Some((name, _)) => {
                 out(name);
                 true
@@ -1251,10 +1320,10 @@ impl blaze_build::type_name::TypeNames for World {
     }
 
     fn variant_name(&self, adt: ItemKey, variant: u32, out: &mut dyn FnMut(&str)) -> bool {
-        let Some(row) = self.adts.iter().find(|r| r.key == adt && r.kind == AdtKind::Enum) else {
+        let Some(row) = self.tables.adts.iter().find(|r| r.key == adt && r.kind == AdtKind::Enum) else {
             return false;
         };
-        let Some(v) = row.variants.get(variant as usize) else {
+        let Some(v) = row.variants.get(crate::host_index(variant)) else {
             return false;
         };
         self.lookup_name_text(v.name, out)
@@ -1264,17 +1333,17 @@ impl blaze_build::type_name::TypeNames for World {
         if !self.field_names_known {
             return false;
         }
-        let Some(row) = self.adts.iter().find(|r| r.key == adt) else {
+        let Some(row) = self.tables.adts.iter().find(|r| r.key == adt) else {
             return false;
         };
-        let Some(v) = row.variants.get(variant as usize) else {
+        let Some(v) = row.variants.get(crate::host_index(variant)) else {
             return false;
         };
         if v.ctor == CtorKind::Tuple || field >= v.fields.len {
             return false;
         }
         let Some(index) = v.fields.start.checked_add(field) else { return false };
-        let Some(f) = row.fields.get(index as usize) else {
+        let Some(f) = row.fields.get(crate::host_index(index)) else {
             return false;
         };
         self.lookup_name_text(f.name, out)
@@ -1287,19 +1356,19 @@ impl ConstWorld for World {
     }
 
     fn body(&self, item: ItemKey) -> Fetch<Option<Typed<'_>>> {
-        Ok(self.bodies.iter().find(|b| b.key == item).map(|b| Typed::new(b.body.view(b.tys.view()), &b.checked, &b.text, b.lits.lend(), b.hash)))
+        Ok(self.tables.bodies.iter().find(|b| b.key == item).map(|b| Typed::new(b.body.view(b.tys.view()), &b.checked, &b.text, b.lits.lend(), b.hash)))
     }
 
     fn fn_kind(&self, item: ItemKey) -> FnKind {
-        self.kinds.iter().find(|(k, _)| *k == item).map_or(FnKind::NotConst, |&(_, f)| f)
+        self.tables.kinds.iter().find(|(k, _)| *k == item).map_or(FnKind::NotConst, |&(_, f)| f)
     }
 
     fn const_unstable_denied(&self, caller: ItemKey, callee: ItemKey) -> Option<Name> {
-        let &(_, feat, implied) = self.const_unstable.iter().find(|(k, _, _)| *k == callee)?;
-        let allows_owner = self.allow_const_fn_unstable.contains(&(caller, feat))
-            || implied.is_some_and(|g| self.allow_const_fn_unstable.contains(&(caller, g)));
-        let allows_crate = self.crate_features.contains(&feat)
-            || implied.is_some_and(|g| self.crate_features.contains(&g));
+        let &(_, feat, implied) = self.tables.const_unstable.iter().find(|(k, _, _)| *k == callee)?;
+        let allows_owner = self.tables.allow_const_fn_unstable.contains(&(caller, feat))
+            || implied.is_some_and(|g| self.tables.allow_const_fn_unstable.contains(&(caller, g)));
+        let allows_crate = self.tables.crate_features.contains(&feat)
+            || implied.is_some_and(|g| self.tables.crate_features.contains(&g));
         if allows_owner || allows_crate || self.staged_api {
             None
         } else {
@@ -1314,24 +1383,24 @@ impl ConstWorld for World {
     fn code_id(&self, item: ItemKey) -> ContentId {
         let mut h = Hasher::new("blaze-consteval fixture item");
         h.update(&item.0.to_le_bytes());
-        if let Some(b) = self.bodies.iter().find(|b| b.key == item) {
+        if let Some(b) = self.tables.bodies.iter().find(|b| b.key == item) {
             h.id(&b.hash);
         }
         h.finish()
     }
 
     fn is_static(&self, item: ItemKey) -> bool {
-        self.statics.contains(&item)
+        self.tables.statics.contains(&item)
     }
 
     fn record(&self, key: RecordKey) -> Fetch<&ConstRecord<Alloc<'_>>> {
         #[cfg(test)]
         self.record_lookups.set(self.record_lookups.get() + 1);
-        self.store.iter().find(|r| r.key == key).ok_or(Missing)
+        self.tables.store.iter().find(|r| r.key == key).ok_or(Missing)
     }
 
     fn explicit_discriminant(&self, adt: ItemKey, variant: u32) -> Option<ItemKey> {
-        self.discs.iter().find(|(k, _)| *k == (adt, variant)).map(|&(_, d)| d)
+        self.tables.discs.iter().find(|(k, _)| *k == (adt, variant)).map(|&(_, d)| d)
     }
 
     /// The fixture builds no `drop` fn: the ADT's own key stands for it (only whether an impl
@@ -1340,7 +1409,7 @@ impl ConstWorld for World {
         let Ok(PNode::Adt(k, _)) = ground.view().node(ty) else {
             return Some(Err(blaze_build::BuildError::Malformed { what: "a `Drop` impl asked of a type that is not an ADT" }));
         };
-        Some(Ok(self.drop_impls.contains(&k).then_some(k)))
+        Some(Ok(self.tables.drop_impls.contains(&k).then_some(k)))
     }
 
     fn manually_drop(&self) -> Option<Option<ItemKey>> {
@@ -1365,7 +1434,7 @@ impl ConstWorld for World {
         if let Ok(list) = ground.view().list(args) {
             if let Some(&first) = list.first() {
                 if let Ok(PNode::Adt(adt, _)) = ground.view().node(first) {
-                    let resolved = self.resolves.iter().find(|&&(tr_fn, a, _)| tr_fn == item && a == adt);
+                    let resolved = self.tables.resolves.iter().find(|&&(tr_fn, a, _)| tr_fn == item && a == adt);
                     if let Some(&(_, _, impl_fn)) = resolved {
                         return Some((impl_fn, List::EMPTY));
                     }

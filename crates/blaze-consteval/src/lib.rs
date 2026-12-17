@@ -55,7 +55,9 @@ use blaze_typeck::{
 };
 
 pub use comptime_types::{
-    COMPTIME_TYPE_RECORD_DOMAIN, ComptimeTypeEvaluator, ConstTypeEvalResult,
+    COMPTIME_TYPE_RECORD_DOMAIN, ComptimeEnumBuilder, ComptimeStructBuilder, ComptimeTypeError,
+    ComptimeTypeEvaluator, ComptimeTypeExpr, ComptimeTypeLimits, ConstEnumEvalResult,
+    ConstTypeEvalResult, ConstVal, StructTransform,
     comptime_type_record_key,
 };
 pub use error::{At, ConstError, Op, PanicPart, Refusal};
@@ -396,4 +398,26 @@ pub struct Limits {
 impl Limits {
     /// The defaults: 20 million steps (about a second), 64 MiB, 512 calls deep.
     pub const DEFAULT: Limits = Limits { steps: 20_000_000, memory: 64 << 20, depth: 512 };
+}
+
+/// Widen host lengths to the fixed-width record format on supported hosts.
+pub(crate) const fn host_count(value: usize) -> u64 {
+    #[cfg(target_pointer_width = "64")]
+    { u64::from_le_bytes(value.to_le_bytes()) }
+    #[cfg(target_pointer_width = "32")]
+    {
+        let [a, b, c, d] = value.to_le_bytes();
+        u64::from_le_bytes([a, b, c, d, 0, 0, 0, 0])
+    }
+}
+
+/// Every 32-bit arena index fits on both supported host widths.
+pub(crate) const fn host_index(value: u32) -> usize {
+    #[cfg(target_pointer_width = "32")]
+    { usize::from_le_bytes(value.to_le_bytes()) }
+    #[cfg(target_pointer_width = "64")]
+    {
+        let [a, b, c, d] = value.to_le_bytes();
+        usize::from_le_bytes([a, b, c, d, 0, 0, 0, 0])
+    }
 }

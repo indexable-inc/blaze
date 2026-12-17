@@ -5259,7 +5259,7 @@ impl<'a> World<'a> {
         comp: ComponentId,
     ) -> Result<Option<Value<Alloc<'b>>>, ReflectError>
     using alloc: Alloc<'b> {
-        let slot = self.live_slot(entity).map_err(|_| ReflectError::EntityNotFound(entity))?;
+        let slot = self.live_slot(entity)?;
         let meta = self
             .component_meta(comp)
             .ok_or(ReflectError::Ecs(EcsError::UnknownComponent(comp)))?;
@@ -5289,7 +5289,7 @@ impl<'a> World<'a> {
         patch: &Value<Alloc<'b>>,
     ) -> Result<(), ReflectError>
     using alloc: Alloc<'b> {
-        let slot = self.live_slot(entity).map_err(|_| ReflectError::EntityNotFound(entity))?;
+        let slot = self.live_slot(entity)?;
         let tid = slot.table_id;
         let row = slot.row;
         let meta = self
@@ -5326,7 +5326,7 @@ impl<'a> World<'a> {
         patch: &Value<Alloc<'b>>,
     ) -> Result<(), ReflectError>
     using alloc: Alloc<'b> {
-        let _ = self.live_slot(entity).map_err(|_| ReflectError::EntityNotFound(entity))?;
+        self.live_slot(entity)?;
         let cid = self.unique_component_for_write(comp_name)?;
         self.patch_component_value(entity, cid, patch)
     }
@@ -5338,7 +5338,7 @@ impl<'a> World<'a> {
         val: &Value<Alloc<'a>>,
     ) -> Result<(), ReflectError>
     using alloc: Alloc<'a> {
-        let slot = self.live_slot(entity).map_err(|_| ReflectError::EntityNotFound(entity))?;
+        let slot = self.live_slot(entity)?;
         let src_tid = slot.table_id;
         let src_row = slot.row;
         let cid = self.unique_component_for_write(comp_name)?;
@@ -5435,7 +5435,7 @@ impl<'a> World<'a> {
         sparse_ids: impl Iterator<Item = Id>,
     ) -> Result<Value<Alloc<'b>>, ReflectError>
     using alloc: Alloc<'b> {
-        let slot = self.live_slot(entity).map_err(|_| ReflectError::EntityNotFound(entity))?;
+        let slot = self.live_slot(entity)?;
         let table = self.table(slot.table_id)?;
 
         let mut root = Map::new_in(alloc);
@@ -5723,6 +5723,7 @@ impl<'a> World<'a> {
             OwnString::try_from_str_in(name, alloc)
         } else {
             let mut out = OwnString::new_in(alloc);
+            // OwnString::write_str returns Ok and Entity only writes integers.
             let _ = write!(out, "{entity}");
             Ok(out)
         }
@@ -5750,6 +5751,7 @@ impl<'a> World<'a> {
         }
 
         {
+            // The writer retains the first allocation failure for finish() below.
             let mut w = CapStringWriter::new(&mut out.0, alloc);
             let _ = writeln!(
                 w,
@@ -5806,6 +5808,7 @@ impl<'a> World<'a> {
         Ok(dismiss(out))
     }
 
+    // OwnString never returns fmt::Error. CapStringWriter reports the cause at finish().
     fn write_id_label_fmt<W: core::fmt::Write>(&self, out: &mut W, id: Id) {
         match id {
             Id::Component(cid) => {

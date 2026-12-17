@@ -64,7 +64,7 @@ impl Columns<'_> {
     pub fn valid_layout(self) -> bool {
         self.stride >= self.len
             && self.stride % 32 == 0
-            && WIDTH.checked_mul(self.stride as usize) == Some(self.bytes.len())
+            && WIDTH.checked_mul(crate::index(self.stride)) == Some(self.bytes.len())
     }
 
     // Standalone filters have no error return. Without usable columns no
@@ -88,7 +88,7 @@ impl Columns<'_> {
 pub fn stride_for(len: u32) -> u32 {
     let Some(padded) = len.checked_add(31) else { return 0 };
     let stride = padded & !31;
-    if stride as usize > isize::MAX as usize / WIDTH { 0 } else { stride }
+    if crate::index(stride) > isize::MAX.cast_unsigned() / WIDTH { 0 } else { stride }
 }
 
 /// Writes the columns of `fps` into `out` (cleared), `stride_for(fps.len())` wide.
@@ -96,7 +96,7 @@ pub fn columns_of(fps: &[Fingerprint], out: &mut Vec<u8, Alloc<'_>>) -> u32 {
     out.clear();
     let Ok(len) = u32::try_from(fps.len()) else { return 0 };
     let stride = stride_for(len);
-    out.resize(WIDTH * stride as usize, 0);
+    out.resize(WIDTH * crate::index(stride), 0);
     write_columns(fps, stride, out);
     stride
 }
@@ -106,7 +106,7 @@ pub(crate) fn write_columns<'a>(fps: impl IntoIterator<Item = &'a Fingerprint>, 
     if stride == 0 {
         return;
     }
-    let stride = stride as usize;
+    let stride = crate::index(stride);
     for (i, fp) in fps.into_iter().take(stride).enumerate() {
         for (column, &byte) in out.chunks_exact_mut(stride).zip(fp) {
             let Some(slot) = column.get_mut(i) else { return };
@@ -136,15 +136,15 @@ fn head(k: TyKind, impl_side: bool) -> Option<u64> {
         TyKind::Char => (2, 0, 0),
         TyKind::Int(i) => (3, u64::from(i.code()), 0),
         TyKind::Uint(u) => (4, u64::from(u.code()), 0),
-        TyKind::Float(f) => (5, f as u64, 0),
+        TyKind::Float(f) => (5, u64::from(f.code()), 0),
         TyKind::Str => (6, 0, 0),
         TyKind::Never => (7, 0, 0),
         TyKind::Tuple(l) => (8, u64::from(l.len), 0),
         TyKind::Record(s, _, l) => (35, s, u64::from(l.len)),
         TyKind::Union(l) => (36, u64::from(l.len), 0),
-        TyKind::Ref(_, _, m) => (9, m as u64, 0),
+        TyKind::Ref(_, _, m) => (9, u64::from(m == crate::term::Mutbl::Mut), 0),
         TyKind::OutRef(..) => (39, 0, 0),
-        TyKind::RawPtr(_, m) => (10, m as u64, 0),
+        TyKind::RawPtr(_, m) => (10, u64::from(m == crate::term::Mutbl::Mut), 0),
         TyKind::Array(..) => (11, 0, 0),
         TyKind::Slice(_) => (12, 0, 0),
         TyKind::Pat(_, l) => (34, u64::from(l.len), 0),
@@ -365,9 +365,9 @@ pub fn fingerprint_goal<T: Tys>(tys: &T, args: List) -> Fingerprint {
 /// An impl's fingerprint over its header's arguments `args` (portable, over the impl's
 /// generics, which are wildcards).
 pub fn fingerprint_impl(p: Portable<'_>, args: List) -> Fingerprint {
-    let slot = |l: List, i: u32| -> Option<Ty> { p.lists.get(l.start.checked_add(i)? as usize).copied() };
+    let slot = |l: List, i: u32| -> Option<Ty> { p.lists.get(crate::index(l.start.checked_add(i)?)).copied() };
     let get = |l, i| slot(l, i).unwrap_or(Ty::NONE);
-    let kind = |t: Ty| -> Option<TyKind> { p.nodes.get(t.0 as usize).copied() };
+    let kind = |t: Ty| -> Option<TyKind> { p.nodes.get(crate::index(t.0)).copied() };
     let mut fp = [0u8; WIDTH];
     for (a, row) in (0..args.len.min(4)).zip(fp.chunks_exact_mut(4)) {
         let Some((first, rest)) = row.split_first_mut() else { break };
@@ -414,12 +414,12 @@ pub fn header_may_match<T: Tys>(
         let at = l.start.checked_add(i).ok_or(SolveError::Malformed(Malformed::PortableIndex {
             node: l.start, len,
         }))?;
-        p.lists.get(at as usize).copied().ok_or(SolveError::Malformed(Malformed::PortableIndex {
+        p.lists.get(crate::index(at)).copied().ok_or(SolveError::Malformed(Malformed::PortableIndex {
             node: at, len,
         }))
     };
     work.clear();
-    if goal.len as usize > crate::fold::MAX_WALK {
+    if crate::index(goal.len) > crate::fold::MAX_WALK {
         return Err(SolveError::Limit(Limit::Walk));
     }
     for i in 0..goal.len {
@@ -437,7 +437,7 @@ pub fn header_may_match<T: Tys>(
         if visited > 16 && !seen.insert((g, h)) {
             continue;
         }
-        let hk = *p.nodes.get(h.0 as usize).ok_or(SolveError::Malformed(Malformed::PortableIndex {
+        let hk = *p.nodes.get(crate::index(h.0)).ok_or(SolveError::Malformed(Malformed::PortableIndex {
             node: h.0, len: u32::try_from(p.nodes.len()).unwrap_or(u32::MAX),
         }))?;
         let Some(hh) = head(hk, true) else { continue };
@@ -468,7 +468,7 @@ pub fn header_may_match<T: Tys>(
             Children::List(b) => {
                 let Children::List(a) = children(gk) else { return Ok(false) };
                 let len = a.len.min(b.len);
-                if len as usize > remaining {
+                if crate::index(len) > remaining {
                     return Err(SolveError::Limit(Limit::Walk));
                 }
                 for i in 0..len {
@@ -478,7 +478,7 @@ pub fn header_may_match<T: Tys>(
             Children::ListThen(b, y) => {
                 let Children::ListThen(a, x) = children(gk) else { return Ok(false) };
                 let len = a.len.min(b.len);
-                if len as usize >= remaining {
+                if crate::index(len) >= remaining {
                     return Err(SolveError::Limit(Limit::Walk));
                 }
                 for i in 0..len {
@@ -515,7 +515,7 @@ pub fn filter_scalar(g: &Fingerprint, cols: Columns<'_>, out: &mut Vec<u32, Allo
                 continue;
             }
             // A missing comparison cannot rule out an impl.
-            let Some(&b) = cols.bytes.get(p * cols.stride as usize + i as usize) else { continue };
+            let Some(&b) = cols.bytes.get(p * crate::index(cols.stride) + crate::index(i)) else { continue };
             if b != gb && (b != 0 || drop_wild) {
                 continue 'impls;
             }
@@ -529,7 +529,7 @@ fn filter_n<const N: usize>(g: &Fingerprint, cols: Columns<'_>, out: &mut Vec<u3
         return;
     }
     let drop_wild = drops_wildcard();
-    let stride = cols.stride as usize;
+    let stride = crate::index(cols.stride);
     let zero = Simd::<u8, N>::splat(0);
     let full: u64 = if N == 64 { u64::MAX } else { (1u64 << N) - 1 };
     for base in (0..cols.len).step_by(N) {
@@ -538,7 +538,7 @@ fn filter_n<const N: usize>(g: &Fingerprint, cols: Columns<'_>, out: &mut Vec<u3
             if gb == 0 {
                 continue;
             }
-            let at = p * stride + base as usize;
+            let at = p * stride + crate::index(base);
             // As in the scalar filter, reject only on a known mismatch.
             let Some(lanes) = cols.bytes.get(at..at + N) else { continue };
             let v = Simd::<u8, N>::from_slice(lanes);
@@ -549,7 +549,7 @@ fn filter_n<const N: usize>(g: &Fingerprint, cols: Columns<'_>, out: &mut Vec<u3
                 break;
             }
         }
-        let rest = (cols.len - base) as usize;
+        let rest = crate::index(cols.len - base);
         if rest < N {
             mask &= (1u64 << rest) - 1;
         }
@@ -615,9 +615,9 @@ mod head_byte_tests {
         for i in 0..32u32 {
             let pair = arena.mk_list(&[g, g]).unwrap();
             g = arena.mk(TyKind::Tuple(pair)).unwrap();
-            lists[(2 * i) as usize] = Ty(i);
-            lists[(2 * i + 1) as usize] = Ty(i);
-            nodes[(i + 1) as usize] = TyKind::Tuple(List { start: 2 * i, len: 2 });
+            lists[crate::index(2 * i)] = Ty(i);
+            lists[crate::index(2 * i + 1)] = Ty(i);
+            nodes[crate::index(i + 1)] = TyKind::Tuple(List { start: 2 * i, len: 2 });
         }
         lists[64] = Ty(32);
         let p = Portable { nodes: &nodes, lists: &lists };
@@ -693,10 +693,10 @@ mod head_byte_tests {
             }
             let mut cur = uterm_idx;
             for &bit in bits.iter().rev() {
-                let start = lists.len() as u32;
+                let start = u32::try_from(lists.len()).unwrap();
                 lists.push(cur);
                 lists.push(if bit == 0 { b0_idx } else { b1_idx });
-                let ty = Ty(nodes.len() as u32);
+                let ty = Ty(u32::try_from(nodes.len()).unwrap());
                 nodes.push(TyKind::Adt(UINT, List { start, len: 2 }));
                 cur = ty;
             }
@@ -706,21 +706,21 @@ mod head_byte_tests {
         let mut impl_args = std::vec::Vec::new();
         for n in 0..650u32 {
             let self_ty = build_portable_uint(n, &mut nodes, &mut lists);
-            let start = lists.len() as u32;
+            let start = u32::try_from(lists.len()).unwrap();
             lists.push(self_ty);
             impl_args.push(List { start, len: 1 });
         }
         // Generic wildcard impl `impl<U, B> Trait for UInt<U, B>` at index 650.
-        let p0 = Ty(nodes.len() as u32);
+        let p0 = Ty(u32::try_from(nodes.len()).unwrap());
         nodes.push(TyKind::Param(0));
-        let p1 = Ty(nodes.len() as u32);
+        let p1 = Ty(u32::try_from(nodes.len()).unwrap());
         nodes.push(TyKind::Param(1));
-        let gstart = lists.len() as u32;
+        let gstart = u32::try_from(lists.len()).unwrap();
         lists.push(p0);
         lists.push(p1);
-        let generic_self = Ty(nodes.len() as u32);
+        let generic_self = Ty(u32::try_from(nodes.len()).unwrap());
         nodes.push(TyKind::Adt(UINT, List { start: gstart, len: 2 }));
-        let ga_start = lists.len() as u32;
+        let ga_start = u32::try_from(lists.len()).unwrap();
         lists.push(generic_self);
         impl_args.push(List { start: ga_start, len: 1 });
 
@@ -729,7 +729,7 @@ mod head_byte_tests {
         let alloc = blaze_own::testing::heap().alloc();
         let mut cols = blaze_own::Vec::new_in(alloc);
         let stride = columns_of(&fps, &mut cols);
-        let columns = Columns { bytes: &cols, stride, len: fps.len() as u32 };
+        let columns = Columns { bytes: &cols, stride, len: u32::try_from(fps.len()).unwrap() };
 
         // Construct goal `U512` in a solver TestTys arena.
         let mut arena = TestTys::new();

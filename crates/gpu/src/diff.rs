@@ -126,7 +126,7 @@ pub struct SymId(u16);
 impl SymId {
     #[inline]
     pub const fn index(self) -> usize {
-        self.0 as usize
+        crate::usize_from_u16(self.0)
     }
 }
 
@@ -355,7 +355,7 @@ fn swizzle_ty(field: &str) -> IrTy {
 }
 
 #[inline]
-fn comp_index(ch: u8) -> Option<usize> {
+fn comp_index(ch: u8) -> Option<u8> {
     match ch {
         b'x' | b'r' => Some(0),
         b'y' | b'g' => Some(1),
@@ -530,7 +530,8 @@ impl<'a> DiffArena<'a> {
         if max_child >= MAX_EXPR_DEPTH {
             return Err(DiffError::UnsupportedExpr("symbolic expression too deep"));
         }
-        let id = SymId(u16::try_from(self.len).map_err(|_| DiffError::ArenaFull)?);
+        let Ok(index) = u16::try_from(self.len) else { return Err(DiffError::ArenaFull) };
+        let id = SymId(index);
         *self.heights.get_mut(self.len).ok_or(DiffError::ArenaFull)? = max_child + 1;
         *self.nodes.get_mut(self.len).ok_or(DiffError::ArenaFull)? = node;
         *self.tys.get_mut(self.len).ok_or(DiffError::ArenaFull)? = ty;
@@ -549,8 +550,8 @@ impl<'a> DiffArena<'a> {
         for &id in slice {
             self.require_live(id)?;
         }
-        let off = u16::try_from(self.args_len).map_err(|_| DiffError::ArenaFull)?;
-        let count = u8::try_from(slice.len()).map_err(|_| DiffError::ArenaFull)?;
+        let Ok(off) = u16::try_from(self.args_len) else { return Err(DiffError::ArenaFull) };
+        let Ok(count) = u8::try_from(slice.len()) else { return Err(DiffError::ArenaFull) };
         let dest = self.args.get_mut(self.args_len..end).ok_or(DiffError::ArenaFull)?;
         dest.copy_from_slice(slice);
         self.args_len = end;
@@ -1038,7 +1039,7 @@ impl<'a> DiffArena<'a> {
             // turn even vec2(x).z into x and hide the invalid projection.
             for ch in name.bytes() {
                 let lane = comp_index(ch).ok_or(DiffError::UnsupportedExpr("swizzle"))?;
-                if lane >= usize::from(width) {
+                if lane >= width {
                     return Err(DiffError::UnsupportedExpr("swizzle out of range"));
                 }
             }
@@ -1054,7 +1055,7 @@ impl<'a> DiffArena<'a> {
                 .ok_or(DiffError::UnsupportedExpr("invalid swizzle length"))?;
             for (dest, ch) in extracted.iter_mut().zip(name.bytes()) {
                 let lane = comp_index(ch).ok_or(DiffError::UnsupportedExpr("swizzle"))?;
-                let index = if cnt == 1 { 0 } else { lane };
+                let index = if cnt == 1 { 0 } else { usize::from(lane) };
                 let Some(&arg) = args.get(index) else {
                     return self.push(SymNode::Field(base, name), fty);
                 };
@@ -1714,7 +1715,7 @@ impl<'a> DiffArena<'a> {
 
     /// Emits `id` as valid MSL or WGSL source code directly into `out`.
     pub fn emit_expr(&self, lang: DiffLang, id: SymId, out: &mut dyn Write) -> fmt::Result {
-        self.require_live(id).map_err(|_| fmt::Error)?;
+        let Ok(()) = self.require_live(id) else { return Err(fmt::Error) };
         match self.live_node(id) {
             SymNode::LitF32(v) => write_float_lit(lang, out, v),
             SymNode::LitBool(b) => out.write_str(if b { "true" } else { "false" }),
@@ -2104,8 +2105,7 @@ fn resolve_target<'a>(func: &IrFn<'a>, respect_to: &'a str) -> Result<DiffTarget
         let &[byte] = comp_str.as_bytes() else {
             return Err(DiffError::UnknownParam);
         };
-        let index = comp_index(byte).ok_or(DiffError::UnknownParam)?;
-        let comp = u8::try_from(index).map_err(|_| DiffError::UnknownParam)?;
+        let comp = comp_index(byte).ok_or(DiffError::UnknownParam)?;
         if comp >= n {
             return Err(DiffError::UnknownParam);
         }
@@ -2969,7 +2969,7 @@ fn write_tangent_decl(
 }
 
 fn write_ty(lang: DiffLang, out: &mut dyn Write, ty: IrTy) -> fmt::Result {
-    validate_type_depth(ty).map_err(|_| fmt::Error)?;
+    let Ok(()) = validate_type_depth(ty) else { return Err(fmt::Error) };
     write_validated_ty(lang, out, ty)
 }
 
@@ -4166,7 +4166,7 @@ impl<'a> PrimalTape<'a> {
     /// Number of recorded boolean branch predicates (`_c0, _c1, ...`).
     #[inline]
     pub const fn branch_count(&self) -> usize {
-        self.cond_count as usize
+        crate::usize_from_u16(self.cond_count)
     }
 
     #[inline]
@@ -4197,7 +4197,7 @@ impl<'a> PrimalTape<'a> {
         if self.slot_len >= MAX_TAPE_SLOTS {
             return Err(DiffError::TapeOverflow);
         }
-        let id = u16::try_from(self.slot_len).map_err(|_| DiffError::TapeOverflow)?;
+        let Ok(id) = u16::try_from(self.slot_len) else { return Err(DiffError::TapeOverflow) };
         *self.slots.get_mut(self.slot_len).ok_or(DiffError::TapeOverflow)? = TapeSlot { ty, param_name, hoisted };
         self.slot_len += 1;
         Ok(id)
@@ -4207,7 +4207,7 @@ impl<'a> PrimalTape<'a> {
         if self.stmt_len >= MAX_TAPE_STMTS {
             return Err(DiffError::TapeOverflow);
         }
-        let id = u16::try_from(self.stmt_len).map_err(|_| DiffError::TapeOverflow)?;
+        let Ok(id) = u16::try_from(self.stmt_len) else { return Err(DiffError::TapeOverflow) };
         *self.stmts.get_mut(self.stmt_len).ok_or(DiffError::TapeOverflow)? = stmt;
         *self.next.get_mut(self.stmt_len).ok_or(DiffError::TapeOverflow)? = TAPE_NONE;
         *self.prev.get_mut(self.stmt_len).ok_or(DiffError::TapeOverflow)? = block.tail;
@@ -4259,12 +4259,18 @@ impl<'a> PrimalTape<'a> {
             IrExpr::Var(name) => {
                 if let Some((val, ty)) = loop_consts.get(name) {
                     return match ty {
-                        IrTy::I32 => self.arena.lit_i32(
-                            i32::try_from(val).map_err(|_| DiffError::UnboundedReverseLoop)?,
-                        ),
-                        IrTy::U32 => self.arena.lit_u32(
-                            u32::try_from(val).map_err(|_| DiffError::UnboundedReverseLoop)?,
-                        ),
+                        IrTy::I32 => {
+                            let Ok(value) = i32::try_from(val) else {
+                                return Err(DiffError::UnboundedReverseLoop);
+                            };
+                            self.arena.lit_i32(value)
+                        }
+                        IrTy::U32 => {
+                            let Ok(value) = u32::try_from(val) else {
+                                return Err(DiffError::UnboundedReverseLoop);
+                            };
+                            self.arena.lit_u32(value)
+                        }
                         IrTy::Void | IrTy::Bool | IrTy::F32 | IrTy::Vec2
                         | IrTy::Vec3 | IrTy::Vec4 | IrTy::UVec2 | IrTy::UVec3 | IrTy::UVec4
                         | IrTy::IVec2 | IrTy::IVec3 | IrTy::IVec4 | IrTy::Mat2 | IrTy::Mat3
@@ -4444,23 +4450,23 @@ impl<'a> PrimalTape<'a> {
                         let val_id = self.lower_tape_expr_at(value, scope, loop_consts, next)?;
                         let prev_sym = self.slot_primal_sym(prev_slot)?;
                         let mut comps = [SymId(0); 4];
-                        for (i, slot_c) in comps.iter_mut().enumerate().take(n) {
-                            *slot_c = self.arena.field(prev_sym, comp_name(u8::try_from(i).map_err(|_| DiffError::TapeOverflow)?))?;
+                        for (i, slot_c) in (0u8..).zip(comps.iter_mut()).take(n) {
+                            *slot_c = self.arena.field(prev_sym, comp_name(i))?;
                         }
                         let bytes = field.as_bytes();
                         if bytes.is_empty() || bytes.len() > n {
                             return Err(DiffError::UnsupportedExpr("invalid assignment swizzle"));
                         }
-                        for (k, &ch) in bytes.iter().enumerate() {
+                        for (k, &ch) in (0u8..).zip(bytes) {
                             let ci = comp_index(ch)
                                 .ok_or(DiffError::UnsupportedExpr("invalid field assign"))?;
-                            if ci >= n {
+                            if usize::from(ci) >= n {
                                 return Err(DiffError::UnsupportedExpr("field out of bounds"));
                             }
-                            *comps.get_mut(ci).ok_or(DiffError::TapeOverflow)? = if bytes.len() == 1 {
+                            *comps.get_mut(usize::from(ci)).ok_or(DiffError::TapeOverflow)? = if bytes.len() == 1 {
                                 val_id
                             } else {
-                                self.arena.field(val_id, comp_name(u8::try_from(k).map_err(|_| DiffError::TapeOverflow)?))?
+                                self.arena.field(val_id, comp_name(k))?
                             };
                         }
                         let new_vec = self.arena.construct(vec_ty, comps.get(..n).ok_or(DiffError::TapeOverflow)?)?;
@@ -4524,7 +4530,7 @@ impl<'a> PrimalTape<'a> {
                         depth + 1,
                     )?;
 
-                    let phi_start = u16::try_from(self.phi_len).map_err(|_| DiffError::TapeOverflow)?;
+                    let Ok(phi_start) = u16::try_from(self.phi_len) else { return Err(DiffError::TapeOverflow) };
                     for ((entry, &(_, t_slot)), &(_, e_slot)) in scope.entries.iter_mut()
                         .zip(then_scope.entries.iter()).zip(else_scope.entries.iter()).take(outer_len)
                     {
@@ -4561,7 +4567,8 @@ impl<'a> PrimalTape<'a> {
                         }
                     };
 
-                    let phi_len = (u16::try_from(self.phi_len).map_err(|_| DiffError::TapeOverflow)?) - phi_start;
+                    let Ok(phi_end) = u16::try_from(self.phi_len) else { return Err(DiffError::TapeOverflow) };
+                    let phi_len = phi_end - phi_start;
                     self.push_stmt(
                         &mut block,
                         TapeStmt::Branch {
@@ -4590,8 +4597,9 @@ impl<'a> PrimalTape<'a> {
                         return Err(DiffError::UnboundedReverseLoop);
                     }
                     if e_val > s_val {
-                        let trips = usize::try_from(e_val.abs_diff(s_val))
-                            .map_err(|_| DiffError::UnboundedReverseLoop)?;
+                        let Ok(trips) = usize::try_from(e_val.abs_diff(s_val)) else {
+                            return Err(DiffError::UnboundedReverseLoop);
+                        };
                         if trips > MAX_UNROLL_ITERS {
                             return Err(DiffError::UnboundedReverseLoop);
                         }
@@ -4637,7 +4645,7 @@ impl<'a> PrimalTape<'a> {
                     return Ok((block, Some(slot)));
                 }
                 IrStmt::Expr(expr) => {
-                    let _ = self.lower_tape_expr_at(expr, scope, loop_consts, next)?;
+                    self.lower_tape_expr_at(expr, scope, loop_consts, next)?;
                 }
                 IrStmt::SharedArray { .. } => {
                     return Err(DiffError::UnsupportedExpr("workgroup shared array"));
@@ -5102,17 +5110,17 @@ fn pullback_sym<'a>(
                 | SymNode::Select { .. } => None,
             };
             if let Some(slot) = direct_slot.filter(|&s| tape.differentiable_slot(s)) {
-                for (k, &ch) in bytes.iter().enumerate() {
+                for (k, &ch) in (0u8..).zip(bytes) {
                     let ci = comp_index(ch).ok_or(DiffError::UnsupportedExpr("swizzle pullback"))?;
-                    if ci >= usize::from(n) {
+                    if ci >= n {
                         return Err(DiffError::UnsupportedExpr("swizzle out of range"));
                     }
                     let comp_adj = if bytes.len() == 1 {
                         adj
                     } else {
-                        scratch.field(adj, comp_name(u8::try_from(k).map_err(|_| DiffError::TapeOverflow)?))?
+                        scratch.field(adj, comp_name(k))?
                     };
-                    contribs.add_comp(slot, u8::try_from(ci).map_err(|_| DiffError::TapeOverflow)?, comp_adj, scratch)?;
+                    contribs.add_comp(slot, ci, comp_adj, scratch)?;
                 }
                 return Ok(());
             }
@@ -5121,17 +5129,17 @@ fn pullback_sym<'a>(
             for c in comps.iter_mut().take(usize::from(n)) {
                 *c = scratch.lit_f32(0.0)?;
             }
-            for (k, &ch) in bytes.iter().enumerate() {
+            for (k, &ch) in (0u8..).zip(bytes) {
                 let ci = comp_index(ch).ok_or(DiffError::UnsupportedExpr("swizzle pullback"))?;
-                if ci >= usize::from(n) {
+                if ci >= n {
                     return Err(DiffError::UnsupportedExpr("swizzle out of range"));
                 }
                 let comp_adj = if bytes.len() == 1 {
                     adj
                 } else {
-                    scratch.field(adj, comp_name(u8::try_from(k).map_err(|_| DiffError::TapeOverflow)?))?
+                    scratch.field(adj, comp_name(k))?
                 };
-                let value = comps.get_mut(ci).ok_or(DiffError::TapeOverflow)?;
+                let value = comps.get_mut(usize::from(ci)).ok_or(DiffError::TapeOverflow)?;
                 *value = scratch.add(*value, comp_adj)?;
             }
             let base_adj = scratch.construct(base_ty, comps.get(..usize::from(n)).ok_or(DiffError::TapeOverflow)?)?;
@@ -5153,7 +5161,8 @@ fn pullback_sym<'a>(
                 let aty = tape.arena.live_ty(a);
                 match vec_len(aty) {
                     None => {
-                        let comp_adj = scratch.field(adj, comp_name(u8::try_from(offset).map_err(|_| DiffError::TapeOverflow)?))?;
+                        let Ok(component) = u8::try_from(offset) else { return Err(DiffError::TapeOverflow) };
+                        let comp_adj = scratch.field(adj, comp_name(component))?;
                         pullback_sym(tape, a, comp_adj, None, scratch, contribs)?;
                         offset += 1;
                     }
@@ -6133,11 +6142,11 @@ fn emit_tape_backward_block<'a>(
                             scratch.emit_expr(lang, full_id, out)?;
                             writeln!(out, ";")?;
                         }
-                        for (c, opt_id) in entry.comps.iter().enumerate() {
+                        for (c, opt_id) in (0u8..).zip(&entry.comps) {
                             if let Some(cid) = (*opt_id).filter(|&id| !scratch.is_zero(id)) {
                                 write_indent(out, depth)?;
                                 write_slot_adj_name(tape, entry.slot, out)?;
-                                write!(out, ".{} += ", comp_name(u8::try_from(c).map_err(|_| DiffError::TapeOverflow)?))?;
+                                write!(out, ".{} += ", comp_name(c))?;
                                 scratch.emit_expr(lang, cid, out)?;
                                 writeln!(out, ";")?;
                             }
@@ -6350,13 +6359,13 @@ fn eval_tape_backward_block<'a>(
                             accum_eval_val(adj_vals.get_mut(usize::from(entry.slot)).ok_or(DiffError::TapeOverflow)?, delta)?;
                             *adj_active.get_mut(usize::from(entry.slot)).ok_or(DiffError::TapeOverflow)? = true;
                         }
-                        for (c, opt_id) in entry.comps.iter().enumerate() {
+                        for (c, opt_id) in (0u8..).zip(&entry.comps) {
                             if let Some(cid) = (*opt_id).filter(|&id| !scratch.is_zero(id)) {
                                 let delta = scratch
                                     .eval_with_tape(cid, tape, slot_vals, adj_vals)?
                                     .as_f32()
                                     .ok_or(DiffError::UnsupportedExpr("non-scalar comp delta"))?;
-                                accum_eval_comp(adj_vals.get_mut(usize::from(entry.slot)).ok_or(DiffError::TapeOverflow)?, u8::try_from(c).map_err(|_| DiffError::TapeOverflow)?, delta)?;
+                                accum_eval_comp(adj_vals.get_mut(usize::from(entry.slot)).ok_or(DiffError::TapeOverflow)?, c, delta)?;
                                 *adj_active.get_mut(usize::from(entry.slot)).ok_or(DiffError::TapeOverflow)? = true;
                             }
                         }

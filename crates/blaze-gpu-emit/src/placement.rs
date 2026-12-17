@@ -193,7 +193,7 @@ pub fn estimate_device_ns(flops: u64, hbm_bytes: u64, io_bytes: u64, dev: &Devic
     } else if dev.peak_gflops == 0 {
         u64::MAX / 4
     } else {
-        ceil_div!(flops, u64::from(dev.peak_gflops))
+        crate::numeric::ceil_div_u64(flops, u64::from(dev.peak_gflops))
     };
 
     let mem_ns = if hbm_bytes == 0 {
@@ -201,7 +201,7 @@ pub fn estimate_device_ns(flops: u64, hbm_bytes: u64, io_bytes: u64, dev: &Devic
     } else if dev.mem_bw_gb_s == 0 {
         u64::MAX / 4
     } else {
-        ceil_div!(hbm_bytes, u64::from(dev.mem_bw_gb_s))
+        crate::numeric::ceil_div_u64(hbm_bytes, u64::from(dev.mem_bw_gb_s))
     };
 
     let transfer_ns = if dev.unified_memory || io_bytes == 0 {
@@ -209,7 +209,7 @@ pub fn estimate_device_ns(flops: u64, hbm_bytes: u64, io_bytes: u64, dev: &Devic
     } else if dev.transfer_bw_gb_s == 0 {
         u64::MAX / 4
     } else {
-        ceil_div!(io_bytes, u64::from(dev.transfer_bw_gb_s))
+        crate::numeric::ceil_div_u64(io_bytes, u64::from(dev.transfer_bw_gb_s))
     };
 
     let roofline_ns = compute_ns.max(mem_ns);
@@ -227,7 +227,7 @@ pub fn estimate_energy_nj(est_ns: u64, power_mw: u32) -> u64 {
         return 0;
     }
     let pj = u128::from(est_ns).saturating_mul(u128::from(power_mw));
-    let nj = ceil_div!(pj, 1_000);
+    let nj = crate::numeric::ceil_div_u128(pj, 1_000);
     if nj >= u128::from(u64::MAX) { u64::MAX } else { low_u64_from_u128(nj) }
 }
 
@@ -240,7 +240,7 @@ pub fn estimate_npu_ns(flops: u64, hbm_bytes: u64, io_bytes: u64, npu: &NpuCostM
     } else if npu.peak_fp16_gflops == 0 {
         u64::MAX / 4
     } else {
-        ceil_div!(flops, u64::from(npu.peak_fp16_gflops))
+        crate::numeric::ceil_div_u64(flops, u64::from(npu.peak_fp16_gflops))
     };
 
     let mem_ns = if hbm_bytes == 0 {
@@ -248,10 +248,10 @@ pub fn estimate_npu_ns(flops: u64, hbm_bytes: u64, io_bytes: u64, npu: &NpuCostM
     } else if npu.mem_bw_gb_s == 0 {
         u64::MAX / 4
     } else {
-        ceil_div!(hbm_bytes, u64::from(npu.mem_bw_gb_s))
+        crate::numeric::ceil_div_u64(hbm_bytes, u64::from(npu.mem_bw_gb_s))
     };
 
-    let transfer_ns = if npu.unified_memory || io_bytes == 0 { 0 } else { ceil_div!(io_bytes, 32) };
+    let transfer_ns = if npu.unified_memory || io_bytes == 0 { 0 } else { crate::numeric::ceil_div_u64(io_bytes, 32) };
 
     let roofline_ns = compute_ns.max(mem_ns);
     npu.launch_overhead_ns.saturating_add(transfer_ns).saturating_add(roofline_ns)
@@ -594,7 +594,7 @@ impl SparsityEstimate {
         let m = u32_to_u128(PPM_ONE);
         let p = if self.nnz_ratio_ppm > PPM_ONE { m } else { u32_to_u128(self.nnz_ratio_ppm) };
         let prod = u64_to_u128(domain_elems).saturating_mul(p);
-        let est = ceil_div!(prod, m);
+        let est = crate::numeric::ceil_div_u128(prod, m);
         if est > u64_to_u128(domain_elems) { domain_elems } else { low_u64_from_u128(est) }
     }
 }

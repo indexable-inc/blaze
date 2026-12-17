@@ -183,7 +183,7 @@ pub fn ane_tensor_abi_for(shape: Shape) -> AneTensorAbi {
     let elems = rows.saturating_mul(u64::from(w));
     let fp16_bytes = u64::from(ANE_FP16_BYTES);
     let align = u64::from(ANE_IOSURFACE_ROW_ALIGN);
-    let stride = ceil_div!(u64::from(w) * fp16_bytes, align) * align;
+    let stride = crate::numeric::ceil_div_u64(u64::from(w) * fp16_bytes, align) * align;
     AneTensorAbi {
         slot: 0,
         n,
@@ -205,7 +205,9 @@ pub fn check_npu_eligible(
     if graph.outputs().is_empty() || graph.live_node_count() == 0 {
         return Err(NpuIneligibleReason::EmptyGraph);
     }
-    let verified = graph.verify().map_err(|_| NpuIneligibleReason::UnverifiedGraph)?;
+    let Ok(verified) = graph.verify() else {
+        return Err(NpuIneligibleReason::UnverifiedGraph);
+    };
     if graph.outputs().len() > usize::from(u16::MAX) + 1 {
         return Err(NpuIneligibleReason::AbiOverflow);
     }
@@ -215,7 +217,10 @@ pub fn check_npu_eligible(
     const SLOT_WORDS: usize = (1_usize << u16::BITS) / SLOT_WORD_BITS;
     let mut input_slots = [0u64; SLOT_WORDS];
     for (idx, node) in graph.nodes().iter().enumerate() {
-        let id = ComputeNodeId(u32::try_from(idx).map_err(|_| NpuIneligibleReason::AbiOverflow)?);
+        let Ok(raw_id) = u32::try_from(idx) else {
+            return Err(NpuIneligibleReason::AbiOverflow);
+        };
+        let id = ComputeNodeId(raw_id);
         if graph.is_dead(id) {
             continue;
         }
@@ -478,8 +483,10 @@ pub fn emit_ane_mil<W: Write>(
 
     // Emit every live compute node in topological order.
     for (idx, node) in graph.nodes().iter().enumerate() {
-        let id = ComputeNodeId(u32::try_from(idx)
-            .map_err(|_| AneEmitError::Ineligible(NpuIneligibleReason::AbiOverflow))?);
+        let Ok(raw_id) = u32::try_from(idx) else {
+            return Err(AneEmitError::Ineligible(NpuIneligibleReason::AbiOverflow));
+        };
+        let id = ComputeNodeId(raw_id);
         if graph.is_dead(id) {
             continue;
         }
@@ -515,8 +522,9 @@ pub fn ane_input_abi(
     require_matching_graph(graph, proof)?;
     for (index, (input, shape)) in live_inputs(graph).enumerate() {
         if input == graph_slot {
-            let slot = u16::try_from(index)
-                .map_err(|_| AneEmitError::Ineligible(NpuIneligibleReason::AbiOverflow))?;
+            let Ok(slot) = u16::try_from(index) else {
+                return Err(AneEmitError::Ineligible(NpuIneligibleReason::AbiOverflow));
+            };
             return Ok(ane_tensor_abi_for(shape).with_slot(slot));
         }
     }

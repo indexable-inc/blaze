@@ -152,7 +152,7 @@
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Keep host binding descriptions, CPU execution and shader entry interfaces in the public GPU crate."
+    "notes": "Keep host binding descriptions, CPU execution and shader entry interfaces in the public GPU crate. H375 Host index conversions stay private to gpu."
   },
   "conclusions": [
     "H89 source audit — The public Pod trait comes from blaze-silicon. Typed host uploads and readback must satisfy that same contract.",
@@ -166,6 +166,7 @@
     "H237 source audit — Checked blaze-gpu-emit, blaze-hw-probe, blaze-lir, blaze-own, blaze-silicon, gpu-macros and dev dependency blaze-sim. No direct source calls to declared dependencies blaze-cad-field or blaze-units were found. Binding and layout generation showed no unordered hash iteration. The X-only staging path rejects multi-axis workgroups. No compilation or tests ran.",
     "H265 after #4098. Replaced 12 unsigned div_ceil calls in compute, layout, emit, scheduling and mugraph. Preserved zero-axis handling and checked or saturating products. Qualified one size_of call. All 11 addr calls use blaze_silicon RootPtr and return GpuAddr. AIR lowering now propagates shared tile allocation errors and rejects missing region lists, loop inputs, functions or names before releasing the module. No signature drift found in GPU AIR, hardware profiles, silicon ABI, LIR, allocation, macros or simulation. Static source review against origin/main only. No compilation or tests ran.",
     "H298 static review. No hash-backed iteration found in shader emission, binding layout, scheduling or CPU evaluation. No mismatch found with GPU AIR, LIR, silicon or hardware schedules. No listed Stage-0 trap found. No compilation or tests ran.",
-    "H321 after H298 (#4152). Audited production sources against all six rules. Remaining integer casts widen on supported hosts or follow explicit bounds checks. Shader source strings are separate from Rust indexing. No unbounded capacity requests, unordered output iteration, partial comparison unwraps, finite-enum wildcard arms or listed Stage-0 traps found. Static review only. No compilation or tests ran."
+    "H321 after H298 (#4152). Audited production sources against all six rules. Remaining integer casts widen on supported hosts or follow explicit bounds checks. Shader source strings are separate from Rust indexing. No unbounded capacity requests, unordered output iteration, partial comparison unwraps, finite-enum wildcard arms or listed Stage-0 traps found. Static review only. No compilation or tests ran.",
+    "H375 static review. Removed 117 production casts, two vector macros and 52 lossy error mappings. The entries macro still needs the function address cast. Existing cap containers and allocator signatures are unchanged. No compilation or tests."
   ]
 }

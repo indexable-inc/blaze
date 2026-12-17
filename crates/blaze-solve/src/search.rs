@@ -4,7 +4,8 @@
 //! the stack entries carry. The stack itself is the engine's frames (eval.rs).
 
 use blaze_hash::{FixedState, Map, MapOpts};
-use blaze_own::{Alloc, Vec};
+use blaze_own::cap::Vec as CapVec;
+use blaze_own::{Alloc, DropWith, Vec, replace_linear};
 
 use crate::canon::RespId;
 use crate::error::SolveError;
@@ -28,7 +29,12 @@ impl PathKind {
     }
 
     pub fn bit(self) -> u8 {
-        1 << (self as u8)
+        match self {
+            Self::Inductive => 1,
+            Self::Unknown => 2,
+            Self::Coinductive => 4,
+            Self::ForcedAmbiguity => 8,
+        }
     }
 
     pub const ALL: [PathKind; 4] = [PathKind::Inductive, PathKind::Unknown, PathKind::Coinductive, PathKind::ForcedAmbiguity];
@@ -44,7 +50,7 @@ pub const MAX_DEPTH: u32 = 512;
 
 /// A set of stack indices: the cycle heads an entry depends on (`CycleHeads`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub struct Heads(pub [u64; (MAX_DEPTH / 64) as usize]);
+pub struct Heads(pub [u64; crate::index(MAX_DEPTH / 64)]);
 
 impl Heads {
     pub fn is_empty(&self) -> bool {
@@ -52,13 +58,13 @@ impl Heads {
     }
 
     pub fn insert(&mut self, i: u32) {
-        if let Some(word) = self.0.get_mut((i / 64) as usize) {
+        if let Some(word) = self.0.get_mut(crate::index(i / 64)) {
             *word |= 1 << (i % 64);
         }
     }
 
     pub fn remove(&mut self, i: u32) {
-        if let Some(word) = self.0.get_mut((i / 64) as usize) {
+        if let Some(word) = self.0.get_mut(crate::index(i / 64)) {
             *word &= !(1 << (i % 64));
         }
     }
@@ -144,13 +150,13 @@ pub const MAX_NESTED: usize = 4096;
 /// The canonical inputs, interned, with their caches.
 pub struct Inputs<'a> {
     pub words: Vec<u32, Alloc<'a>>,
-    rows: Vec<(u32, u32), Alloc<'a>>,
+    rows: CapVec<(u32, u32)>,
     /// Hash of the words to the first row with it; `next` chains rows of equal hash.
     map: Map<u64, u32, FixedState, Alloc<'a>>,
-    next: Vec<u32, Alloc<'a>>,
+    next: CapVec<u32>,
     /// Per input: its global cache entry.
     pub success: Vec<Option<Entry>, Alloc<'a>>,
-    answer_epoch: Vec<u64, Alloc<'a>>,
+    answer_epoch: CapVec<u64>,
     epoch: u64,
     pub overflow: Vec<OverflowEntry, Alloc<'a>>,
     overflow_index: Map<(u32, u32), u32, FixedState, Alloc<'a>>,
@@ -161,25 +167,25 @@ pub struct Inputs<'a> {
     pub reads_pool: Vec<u32, Alloc<'a>>,
     // Appended together with prov_depth/prov_next. Only the solver reads rows
     // directly, and push_at_depth validates the input before linking it.
-    pub(crate) prov: Vec<Prov, Alloc<'a>>,
+    pub(crate) prov: CapVec<Prov>,
     /// (available frames, deepest descendant distance) at the original solve.
-    prov_depth: Vec<(u32, u32), Alloc<'a>>,
+    prov_depth: CapVec<(u32, u32)>,
     /// Per input: `(head, tail)` indices into `prov` (or `(NONE, NONE)`), chained via `prov_next`
     /// in FIFO order so provisional lookup only inspects entries belonging to `input` and
     /// `push_provisional` appends in strict `O(1)`.
-    prov_ends: Vec<(u32, u32), Alloc<'a>>,
-    prov_next: Vec<u32, Alloc<'a>>,
+    prov_ends: CapVec<(u32, u32)>,
+    prov_next: CapVec<u32>,
     /// Maximum `p.highest` across all entries currently in `prov` (0 when `prov` is empty),
     /// enabling O(1) skip in `drop_provisional` when no entry depends on `>= head`.
     prov_max_highest: u32,
     /// Per input: next-iteration provisional seed for an inner cycle head belonging to an active
     /// outer SCC fixpoint (`None` when not seeded). Avoids nested 2^N fixpoint reruns when N
     /// mutually recursive goals form one SCC (#2964).
-    seed_val: Vec<Option<Ans>, Alloc<'a>>,
+    seed_val: CapVec<Option<Ans>>,
     /// Per input: lowest enclosing cycle-head stack index owning the seed, or `NONE`.
-    seed_scope: Vec<u32, Alloc<'a>>,
+    seed_scope: CapVec<u32>,
     /// Active seeded input ids, for O(|SCC|) cleanup when an SCC root finishes or unwinds.
-    seeded: Vec<u32, Alloc<'a>>,
+    seeded: CapVec<u32>,
     /// Upper bound on seed owners. Unrelated deeper frames never scan the seed list.
     seed_max: u32,
 }
@@ -200,29 +206,45 @@ pub(crate) fn finish_mix(mut h: u64) -> u64 {
     h ^ (h >> 29)
 }
 
+impl Drop for Inputs<'_> {
+    fn drop(&mut self) {
+        let alloc = *self.map.allocator();
+        replace_linear(&mut self.rows, CapVec::new()).drop_with(alloc);
+        replace_linear(&mut self.next, CapVec::new()).drop_with(alloc);
+        replace_linear(&mut self.answer_epoch, CapVec::new()).drop_with(alloc);
+        replace_linear(&mut self.prov, CapVec::new()).drop_with(alloc);
+        replace_linear(&mut self.prov_depth, CapVec::new()).drop_with(alloc);
+        replace_linear(&mut self.prov_ends, CapVec::new()).drop_with(alloc);
+        replace_linear(&mut self.prov_next, CapVec::new()).drop_with(alloc);
+        replace_linear(&mut self.seed_val, CapVec::new()).drop_with(alloc);
+        replace_linear(&mut self.seed_scope, CapVec::new()).drop_with(alloc);
+        replace_linear(&mut self.seeded, CapVec::new()).drop_with(alloc);
+    }
+}
+
 impl<'a> Inputs<'a> {
     pub fn new_in(alloc: Alloc<'a>) -> Inputs<'a> {
         Inputs {
             words: Vec::new_in(alloc),
-            rows: Vec::new_in(alloc),
+            rows: CapVec::new(),
             map: Map::new(MapOpts { hasher: FixedState, alloc: alloc, capacity: None }),
-            next: Vec::new_in(alloc),
+            next: CapVec::new(),
             success: Vec::new_in(alloc),
-            answer_epoch: Vec::new_in(alloc),
+            answer_epoch: CapVec::new(),
             epoch: 1,
             overflow: Vec::new_in(alloc),
             overflow_index: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
             on_stack: Vec::new_in(alloc),
             nested_pool: Vec::new_in(alloc),
             reads_pool: Vec::new_in(alloc),
-            prov: Vec::new_in(alloc),
-            prov_depth: Vec::new_in(alloc),
-            prov_ends: Vec::new_in(alloc),
-            prov_next: Vec::new_in(alloc),
+            prov: CapVec::new(),
+            prov_depth: CapVec::new(),
+            prov_ends: CapVec::new(),
+            prov_next: CapVec::new(),
             prov_max_highest: 0,
-            seed_val: Vec::new_in(alloc),
-            seed_scope: Vec::new_in(alloc),
-            seeded: Vec::new_in(alloc),
+            seed_val: CapVec::new(),
+            seed_scope: CapVec::new(),
+            seeded: CapVec::new(),
             seed_max: 0,
         }
     }
@@ -236,8 +258,8 @@ impl<'a> Inputs<'a> {
     }
 
     pub fn words_of(&self, id: u32) -> &[u32] {
-        let Some(&(s, l)) = self.rows.get(id as usize) else { return &[] };
-        self.words.get(s as usize..(s + l) as usize).unwrap_or(&[])
+        let Some(&(s, l)) = self.rows.get(crate::index(id)) else { return &[] };
+        self.words.get(crate::index(s)..crate::index(s + l)).unwrap_or(&[])
     }
 
     /// The id of the input `w`, interning it.
@@ -248,22 +270,24 @@ impl<'a> Inputs<'a> {
             if self.words_of(at) == w {
                 return Ok(at);
             }
-            at = *self.next.get(at as usize)
+            at = *self.next.get(crate::index(at))
                 .ok_or(SolveError::Malformed(crate::error::Malformed::Canonical { at }))?;
         }
         let id = crate::error::row(self.rows.len())?;
         let start = crate::error::row(self.words.len())?;
         let end = crate::error::row(self.words.len().saturating_add(w.len()))?;
         self.words.extend_from_slice(w);
-        self.rows.push((start, end - start));
-        let head = self.map.insert(h, id).unwrap_or(NONE);
-        self.next.push(head);
-        self.success.push(None);
-        self.answer_epoch.push(0);
-        self.on_stack.push(NONE);
-        self.prov_ends.push((NONE, NONE));
-        self.seed_val.push(None);
-        self.seed_scope.push(NONE);
+        with alloc = *self.map.allocator() {
+            self.rows.push((start, end - start));
+            let head = self.map.insert(h, id).unwrap_or(NONE);
+            self.next.push(head);
+            self.success.push(None);
+            self.answer_epoch.push(0);
+            self.on_stack.push(NONE);
+            self.prov_ends.push((NONE, NONE));
+            self.seed_val.push(None);
+            self.seed_scope.push(NONE);
+        }
         Ok(id)
     }
 
@@ -271,25 +295,25 @@ impl<'a> Inputs<'a> {
     /// (`GlobalCache::get` with `candidate_is_applicable`).
     pub fn lookup(&self, input: u32, depth: u32, stack_empty: bool) -> Option<Entry> {
         let applicable = |e: &Entry| -> bool {
-            if self.reads_of(e).len() != e.reads.1 as usize {
+            if self.reads_of(e).len() != crate::index(e.reads.1) {
                 return false;
             }
             if e.nested.1 == u32::MAX {
                 return stack_empty;
             }
-            self.nested_of(e).is_some_and(|ids| ids.iter().all(|&n| self.on_stack.get(n as usize) == Some(&NONE)))
+            self.nested_of(e).is_some_and(|ids| ids.iter().all(|&n| self.on_stack.get(crate::index(n)) == Some(&NONE)))
         };
         // depth counts available frames including this one. required_depth counts
         // edges, so even a leaf (zero edges) needs one available frame.
-        if *self.answer_epoch.get(input as usize)? == self.epoch {
-            if let Some(&Some(e)) = self.success.get(input as usize) {
+        if *self.answer_epoch.get(crate::index(input))? == self.epoch {
+            if let Some(&Some(e)) = self.success.get(crate::index(input)) {
                 if depth > e.required_depth && applicable(&e) {
                     return Some(e);
                 }
             }
         }
         let at = *self.overflow_index.get(&(input, depth))?;
-        let row = self.overflow.get(at as usize)?;
+        let row = self.overflow.get(crate::index(at))?;
         if (row.input, row.depth) != (input, depth) {
             return None;
         }
@@ -310,7 +334,7 @@ impl<'a> Inputs<'a> {
         reads: &[u32],
     ) -> Result<Entry, SolveError> {
         let (Some(epoch), Some(success)) =
-            (self.answer_epoch.get_mut(input as usize), self.success.get_mut(input as usize))
+            (self.answer_epoch.get_mut(crate::index(input)), self.success.get_mut(crate::index(input)))
         else {
             return Err(SolveError::Malformed(crate::error::Malformed::Canonical { at: input }));
         }
@@ -318,7 +342,7 @@ impl<'a> Inputs<'a> {
         let mut replacement = None;
         if overflow {
             if let Some(&at) = self.overflow_index.get(&(input, depth)) {
-                let slot = self.overflow.get_mut(at as usize)
+                let slot = self.overflow.get_mut(crate::index(at))
                     .filter(|row| (row.input, row.depth) == (input, depth))
                     .ok_or(SolveError::Malformed(crate::error::Malformed::Canonical { at }))?;
                 replacement = Some(slot);
@@ -355,8 +379,8 @@ impl<'a> Inputs<'a> {
     }
 
     pub fn reads_of(&self, e: &Entry) -> &[u32] {
-        self.reads_pool.get(e.reads.0 as usize..)
-            .and_then(|tail| tail.get(..e.reads.1 as usize)).unwrap_or(&[])
+        self.reads_pool.get(crate::index(e.reads.0)..)
+            .and_then(|tail| tail.get(..crate::index(e.reads.1))).unwrap_or(&[])
     }
 
     /// The canonical input identities survive a change of fact snapshot. Their answers and
@@ -377,19 +401,19 @@ impl<'a> Inputs<'a> {
         if e.nested.1 == u32::MAX {
             return None;
         }
-        self.nested_pool.get(e.nested.0 as usize..)?.get(..e.nested.1 as usize)
+        self.nested_pool.get(crate::index(e.nested.0)..)?.get(..crate::index(e.nested.1))
     }
 
     /// First provisional entry index for `input`, or `u32::MAX` when none exist.
     #[inline]
     pub fn prov_head(&self, input: u32) -> u32 {
-        self.prov_ends.get(input as usize).map_or(NONE, |&(head, _)| head)
+        self.prov_ends.get(crate::index(input)).map_or(NONE, |&(head, _)| head)
     }
 
     /// Next provisional entry index in the same input's chain, or `u32::MAX`.
     #[inline]
     pub fn prov_next(&self, idx: u32) -> u32 {
-        self.prov_next.get(idx as usize).copied().unwrap_or(NONE)
+        self.prov_next.get(crate::index(idx)).copied().unwrap_or(NONE)
     }
 
     /// Appends a provisional entry and links it at the tail of `p.input`'s chain in `O(1)`
@@ -400,13 +424,13 @@ impl<'a> Inputs<'a> {
     }
 
     pub(crate) fn provisional_requirement(&self, idx: u32, available: u32) -> Option<u32> {
-        let &(depth, required) = self.prov_depth.get(idx as usize)?;
-        let overflow = self.prov.get(idx as usize)?.overflow;
+        let &(depth, required) = self.prov_depth.get(crate::index(idx))?;
+        let overflow = self.prov.get(crate::index(idx))?.overflow;
         (available > required && (!overflow || available == depth)).then_some(required)
     }
 
     pub(crate) fn push_at_depth(&mut self, p: Prov, depth: u32, required: u32) {
-        let Some((head, tail)) = self.prov_ends.get_mut(p.input as usize) else { return };
+        let Some((head, tail)) = self.prov_ends.get_mut(crate::index(p.input)) else { return };
         let Ok(idx) = u32::try_from(self.prov.len()) else { return };
         if p.highest >= MAX_DEPTH || idx == NONE {
             return;
@@ -414,23 +438,25 @@ impl<'a> Inputs<'a> {
         if *head == NONE {
             *head = idx;
         } else {
-            let Some(next) = self.prov_next.get_mut(*tail as usize) else { return };
+            let Some(next) = self.prov_next.get_mut(crate::index(*tail)) else { return };
             *next = idx;
         }
         *tail = idx;
         if self.prov.is_empty() || p.highest > self.prov_max_highest {
             self.prov_max_highest = p.highest;
         }
-        self.prov.push(p);
-        self.prov_depth.push((depth, required));
-        self.prov_next.push(NONE);
+        with alloc = *self.map.allocator() {
+            self.prov.push(p);
+            self.prov_depth.push((depth, required));
+            self.prov_next.push(NONE);
+        }
     }
 
     /// Clears all provisional entries and unlinks their per-input heads/tails.
     #[blaze::max_complexity(O(N))]
     pub fn clear_provisional(&mut self) {
         for p in self.prov.iter() {
-            if let Some(ends) = self.prov_ends.get_mut(p.input as usize) {
+            if let Some(ends) = self.prov_ends.get_mut(crate::index(p.input)) {
                 *ends = (NONE, NONE);
             }
         }
@@ -465,7 +491,7 @@ impl<'a> Inputs<'a> {
         if self.seed_max >= head && !self.seeded.is_empty() {
             let mut max = 0;
             for &input in self.seeded.iter() {
-                let Some(scope) = self.seed_scope.get_mut(input as usize) else { return };
+                let Some(scope) = self.seed_scope.get_mut(crate::index(input)) else { return };
                 if *scope == head {
                     *scope = new_highest;
                 }
@@ -504,10 +530,10 @@ impl<'a> Inputs<'a> {
         }
         // Keep each depth paired with its original row during stable compaction.
         let mut rows = self.prov.iter();
-        self.prov_depth.retain(|_| rows.next().is_some_and(|p| p.highest < head));
+        self.prov_depth.retain_mut(|_| rows.next().is_some_and(|p| p.highest < head));
         let ends = &mut self.prov_ends;
-        self.prov.retain(|p| {
-            if let Some(pair) = ends.get_mut(p.input as usize) {
+        self.prov.retain_mut(|p| {
+            if let Some(pair) = ends.get_mut(crate::index(p.input)) {
                 *pair = (NONE, NONE);
             }
             p.highest < head
@@ -517,7 +543,7 @@ impl<'a> Inputs<'a> {
         // Prepend in reverse order to restore each input's FIFO chain.
         let Ok(len) = u32::try_from(self.prov.len()) else { return };
         for ((idx, p), next) in (0..len).zip(self.prov.iter()).zip(self.prov_next.iter_mut()).rev() {
-            let Some((first, last)) = ends.get_mut(p.input as usize) else { return };
+            let Some((first, last)) = ends.get_mut(crate::index(p.input)) else { return };
             *next = *first;
             if *last == NONE {
                 *last = idx;
@@ -530,23 +556,23 @@ impl<'a> Inputs<'a> {
     /// Current SCC fixpoint seed for `input`, if an active outer SCC iteration recorded one.
     #[inline]
     pub fn seed_of(&self, input: u32) -> Option<Ans> {
-        self.seed_val.get(input as usize).copied().flatten()
+        self.seed_val.get(crate::index(input)).copied().flatten()
     }
 
     pub(crate) fn seed_owner(&self, input: u32) -> Option<u32> {
-        self.seed_of(input).and_then(|_| self.seed_scope.get(input as usize).copied())
+        self.seed_of(input).and_then(|_| self.seed_scope.get(crate::index(input)).copied())
     }
 
     /// Records `ans` as the next-iteration provisional seed for inner cycle head `input`, scoped
     /// to enclosing cycle-head stack index `scope`.
     pub fn set_seed(&mut self, input: u32, scope: u32, ans: Ans) {
-        let idx = input as usize;
+        let idx = crate::index(input);
         if scope >= MAX_DEPTH {
             return;
         }
         let (Some(value), Some(owner)) = (self.seed_val.get_mut(idx), self.seed_scope.get_mut(idx)) else { return };
         if value.is_none() {
-            self.seeded.push(input);
+            with alloc = *self.map.allocator() { self.seeded.push(input); }
             *owner = scope;
         } else if scope < *owner {
             *owner = scope;
@@ -562,8 +588,8 @@ impl<'a> Inputs<'a> {
             return;
         }
         self.seed_max = 0;
-        self.seeded.retain(|&inp| {
-            let idx = inp as usize;
+        self.seeded.retain_mut(|&mut inp| {
+            let idx = crate::index(inp);
             let (Some(scope), Some(value)) = (self.seed_scope.get_mut(idx), self.seed_val.get_mut(idx)) else { return false };
             if *scope >= head {
                 *value = None;
@@ -680,7 +706,7 @@ mod tests {
             let mut out = blaze_own::FixedVec::new();
             let mut at = inp.prov_head(id);
             while at != NONE {
-                let p = inp.prov[at as usize];
+                let p = inp.prov[crate::index(at)];
                 assert_eq!(p.input, id);
                 out.push((p.highest, p.path)).expect("at most the four provisional entries pushed");
                 at = inp.prov_next(at);
@@ -741,14 +767,14 @@ mod tests {
         // Rebase head 3 onto outer head 1 via ForcedAmbiguity path with overflow=true.
         inputs.rebase_provisional(3, &heads_outer, 1, PathKind::ForcedAmbiguity, true);
         assert_eq!(inputs.prov.len(), 2);
-        let pa = inputs.prov[inputs.prov_head(a) as usize];
+        let pa = inputs.prov[crate::index(inputs.prov_head(a))];
         assert_eq!(pa.highest, 1);
         assert_eq!(pa.heads, heads_outer);
         assert_eq!(pa.path, PathKind::ForcedAmbiguity);
         assert!(pa.overflow);
 
         // Entry already at head 1 is untouched.
-        let pb = inputs.prov[inputs.prov_head(b) as usize];
+        let pb = inputs.prov[crate::index(inputs.prov_head(b))];
         assert_eq!(pb.highest, 1);
         assert_eq!(pb.path, PathKind::Coinductive);
         assert!(!pb.overflow);

@@ -1,5 +1,6 @@
 //! Revision simulation over the production incremental evaluator and an independent cold world.
 
+use blaze_own::Int as _;
 use core::fmt::{self, Debug, Write};
 use std::format;
 use std::string::String;
@@ -356,7 +357,7 @@ fn weighted_join_delta_equals_difference_of_cold_joins() {
             [false, false, true, false],
             [false, false, false, true],
         ];
-        let signed = || t.below(7, "signed relation weight") as i32 - 3;
+        let signed = || t.below(7, "signed relation weight").truncate_to::<i32>() - 3;
         // The first joined pair exercises all three cross terms on every tape. The remaining
         // weights vary through zero, positive and negative values on both sides.
         let a = [(2, -2), (signed(), signed()), (signed(), signed()), (signed(), signed())];
@@ -375,7 +376,7 @@ fn weighted_join_delta_equals_difference_of_cold_joins() {
         let bk = core::array::from_fn::<_, 4, _>(|i| GoalDepKey {
             trait_id: goals[i].0,
             head: SelfHeadKey(goals[i].1),
-            goal_digest: i as u128,
+            goal_digest: i.widen_to::<u128>(),
         });
         with alloc = alloc {
             let mut impls = guard(ZSet::new(), alloc);
@@ -436,7 +437,7 @@ fn parity(tape: &Tape, plant: DbspPlant) -> Result<(), Broke> {
         }
         // Every trace starts with a retraction, so the control is caught at the first edit.
         // Later choices can insert, modify, or remove any of the concrete or blanket impls.
-        let slot = if step == 0 { 0 } else { tape.below(CONSUMER as u64, "impl slot") as usize };
+        let slot = if step == 0 { 0 } else { tape.index(CONSUMER, "impl slot") };
         let before = initial_delta(&revision, &world)?;
         let mut edits = Vec::new();
         if revision.slots[slot].is_some() {
@@ -517,7 +518,7 @@ fn concrete_edit_only_invalidates_its_shape_and_trait() -> Result<(), Broke> {
     let new = state.stats();
     oracle(
         affected.0.len() == 1 && new.invalidated_goals == old.invalidated_goals + 1
-            && new.delta_impls_applied == old.delta_impls_applied + edits.len() as u64,
+            && new.delta_impls_applied == old.delta_impls_applied + crate::len64(edits.len()),
         || format!("a concrete header edit invalidated {} goals, counters {old:?} -> {new:?}", affected.0.len()),
     )?;
     let before = body.solver.stats();
@@ -529,7 +530,7 @@ fn concrete_edit_only_invalidates_its_shape_and_trait() -> Result<(), Broke> {
     let after = body.solver.stats();
     oracle(
         after.frames == before.frames
-            && after.shared_hits == before.shared_hits + (goals.len() - 1) as u64
+            && after.shared_hits == before.shared_hits + crate::len64(goals.len() - 1)
             && body.solver.dbsp_stats().congruence_hits == congruence_hits,
         || format!("disjoint goals did not reuse their exact cache keys: {before:?} -> {after:?}"),
     )?;
@@ -704,7 +705,7 @@ fn congruence_rollback_restores_existing_parent_classes() -> Result<(), Broke> {
 /// reused through that equality stays valid only while both the answer and the proof replay.
 fn projection(tape: &Tape, plant: CongruencePlant) -> Result<(), Broke> {
     let alloc = blaze_own::testing::heap().alloc();
-    let index = tape.below(ADTS as u64, "projected self type") as usize;
+    let index = tape.index(ADTS, "projected self type");
     let slot = PROJECT + index;
     let unrelated = (index + 1) % ADTS;
     let mut revision = Revision::initial();

@@ -43,7 +43,7 @@ use blaze_comptime::types::{
 };
 use blaze_own::cap::Vec as CapVec;
 use blaze_own::{
-    Alloc, AllocFailure, DropWith, LinearGuard, TextHead, swap_linear,
+    Alloc, AllocFailure, DropWith, LinearGuard, Refused, TextHead, swap_linear,
 };
 
 use super::error::EcsError;
@@ -167,6 +167,13 @@ impl From<AllocFailure> for EcsQueryError {
     #[inline]
     fn from(_: AllocFailure) -> Self {
         Self::AllocFailed
+    }
+}
+
+impl<T: Copy> From<Refused<T>> for EcsQueryError {
+    #[inline]
+    fn from(refused: Refused<T>) -> Self {
+        Self::from(refused.why)
     }
 }
 
@@ -663,7 +670,7 @@ impl<'a> DslCursor<'a> {
             if !is_ident_start_byte(u32::from(next)) {
                 return Err(self.unexpected_token("path segment immediately after `::`", seg_pos));
             }
-            let _ = self.parse_ident("path segment after `::`")?;
+            self.parse_ident("path segment after `::`")?;
         }
         let end = self.pos;
         let text = self.src.get(start..end).unwrap_or("");
@@ -746,12 +753,14 @@ using alloc: Alloc<'_> {
             continue;
         }
 
-        let first_idx = u32::try_from(ast.terms.len()).map_err(|_| EcsQueryError::AllocFailed)?;
+        let Ok(first_idx) = u32::try_from(ast.terms.len()) else {
+            return Err(EcsQueryError::AllocFailed);
+        };
         let first_term = parse_single_term(&mut cur)?;
         if ast.terms.len() >= MAX_DSL_TERMS {
             return Err(EcsQueryError::TooManyTerms { max: MAX_DSL_TERMS, span: first_term.span });
         }
-        ast.terms.try_push(first_term).map_err(|_| EcsQueryError::AllocFailed)?;
+        ast.terms.try_push(first_term)?;
 
         if cur.eat_two(b'|', b'|') {
             validate_or_branch(first_term)?;
@@ -776,19 +785,17 @@ using alloc: Alloc<'_> {
                         span: branch.span,
                     });
                 }
-                ast.terms.try_push(branch).map_err(|_| EcsQueryError::AllocFailed)?;
+                ast.terms.try_push(branch)?;
                 count = count.saturating_add(1);
                 if !cur.eat_two(b'|', b'|') {
                     break;
                 }
             }
             ast.clauses
-                .try_push(EcsQueryClause::OrGroup { start: first_idx, len: count })
-                .map_err(|_| EcsQueryError::AllocFailed)?;
+                .try_push(EcsQueryClause::OrGroup { start: first_idx, len: count })?;
         } else {
             ast.clauses
-                .try_push(EcsQueryClause::Single(first_idx))
-                .map_err(|_| EcsQueryError::AllocFailed)?;
+                .try_push(EcsQueryClause::Single(first_idx))?;
         }
 
         cur.finish_clause("`,` or `||` or end of query")?;
@@ -906,11 +913,10 @@ fn parse_single_term<'a>(cur: &mut DslCursor<'a>) -> Result<EcsQueryTerm<'a>, Ec
 
     // Optional `$var.Pred` subject prefix.
     if cur.peek() == Some(b'$') {
-        let (var_name, var_span) = cur.parse_var_name()?;
+        let (var_name, _) = cur.parse_var_name()?;
         cur.expect_byte(b'.', "`.` after subject variable `$var`")?;
         subject = if var_name == "this" { TermSubject::This } else { TermSubject::Var(var_name) };
         has_prefix_subject = true;
-        let _ = var_span;
     }
 
     cur.skip_ws_and_comments();
@@ -1226,10 +1232,14 @@ fn span_text(text: &[u8], span: TextSpan) -> &str {
 
 fn intern_text(text: &mut CapVec<u8>, s: &str) -> Result<TextSpan, EcsQueryError>
 using alloc: Alloc<'_> {
-    let start = u32::try_from(text.len()).map_err(|_| EcsQueryError::AllocFailed)?;
-    let len = u32::try_from(s.len()).map_err(|_| EcsQueryError::AllocFailed)?;
+    let Ok(start) = u32::try_from(text.len()) else {
+        return Err(EcsQueryError::AllocFailed);
+    };
+    let Ok(len) = u32::try_from(s.len()) else {
+        return Err(EcsQueryError::AllocFailed);
+    };
     start.checked_add(len).ok_or(EcsQueryError::AllocFailed)?;
-    text.try_extend_from_slice(s.as_bytes()).map_err(|_| EcsQueryError::AllocFailed)?;
+    text.try_extend_from_slice(s.as_bytes())?;
     Ok(TextSpan { start, len })
 }
 
@@ -1592,8 +1602,7 @@ using alloc: Alloc<'_> {
                                 span: term.span,
                             });
                         }
-                        vars.try_push(BoundVar { name: v, depth: next_depth })
-                            .map_err(|_| EcsQueryError::AllocFailed)?;
+                        vars.try_push(BoundVar { name: v, depth: next_depth })?;
                         progress = true;
                     }
                 }
@@ -1750,8 +1759,7 @@ using alloc: Alloc<'_> {
                             component: name,
                             mutable: is_mut,
                             span: term.span,
-                        })
-                        .map_err(|_| EcsQueryError::AllocFailed)?;
+                        })?;
                 }
             }
             TermPred::Pair { rel, target } => {
@@ -1889,9 +1897,7 @@ using alloc: Alloc<'_> {
         {
             continue;
         }
-        seen_comp_fields
-            .try_push((term.subject, comp_name))
-            .map_err(|_| EcsQueryError::AllocFailed)?;
+        seen_comp_fields.try_push((term.subject, comp_name))?;
 
         let lo = name_buf.len();
         push_component_field_name(&mut name_buf, term.subject, comp_name)?;
@@ -1909,8 +1915,7 @@ using alloc: Alloc<'_> {
                     mutable: term.access.is_mutable(),
                     optional,
                 },
-            })
-            .map_err(|_| EcsQueryError::AllocFailed)?;
+            })?;
     }
 
     for var in bound_vars.as_slice() {
@@ -1923,8 +1928,7 @@ using alloc: Alloc<'_> {
                 name_hi: hi,
                 span: DslSpan::EMPTY,
                 kind: PlannedRowFieldKind::VarEntity,
-            })
-            .map_err(|_| EcsQueryError::AllocFailed)?;
+            })?;
     }
 
     let buf_slice = name_buf.as_slice();
@@ -1980,9 +1984,7 @@ using alloc: Alloc<'_> {
                 }
             },
         };
-        descs
-            .try_push(ComptimeFieldDesc::new(fname, field_ty, FieldVis::Pub))
-            .map_err(|_| EcsQueryError::AllocFailed)?;
+        descs.try_push(ComptimeFieldDesc::new(fname, field_ty, FieldVis::Pub))?;
     }
 
     let schema_arg_ty = arena.named(schema.schema_key(), "EcsSchema")?;
@@ -1996,8 +1998,12 @@ using alloc: Alloc<'_> {
         .map(|entry| entry.key)
         .unwrap_or(SynthesizedStructKey([0u8; 32]));
 
-    let field_count = u32::try_from(descs.len()).map_err(|_| EcsQueryError::AllocFailed)?;
-    let var_count = u32::try_from(bound_vars.len()).map_err(|_| EcsQueryError::AllocFailed)?;
+    let Ok(field_count) = u32::try_from(descs.len()) else {
+        return Err(EcsQueryError::AllocFailed);
+    };
+    let Ok(var_count) = u32::try_from(bound_vars.len()) else {
+        return Err(EcsQueryError::AllocFailed);
+    };
 
     Ok(SynthesizedEcsQueryRow { row_ty, row_key, field_count, var_count })
 }
@@ -2013,12 +2019,12 @@ using alloc: Alloc<'_> {
         TermSubject::This => {}
         TermSubject::Var(v) => {
             push_snake_bytes(out, v)?;
-            out.try_push(b'_').map_err(|_| EcsQueryError::AllocFailed)?;
+            out.try_push(b'_')?;
         }
         TermSubject::Entity(e) => {
             let short_e = e.rsplit("::").next().unwrap_or(e);
             push_snake_bytes(out, short_e)?;
-            out.try_push(b'_').map_err(|_| EcsQueryError::AllocFailed)?;
+            out.try_push(b'_')?;
         }
     }
     // Use the trailing segment if `comp_name` is a `::`-scoped path.
@@ -2032,13 +2038,13 @@ using alloc: Alloc<'_> {
         .and_then(|bytes| core::str::from_utf8(bytes).ok())
         .unwrap_or("");
     if matches!(written, "crate" | "self" | "Self" | "super" | "_") {
-        out.try_extend_from_slice(b"_comp").map_err(|_| EcsQueryError::AllocFailed)?;
+        out.try_extend_from_slice(b"_comp")?;
     } else if is_rust_keyword(written) {
         let mut tmp = query_guard(CapVec::<u8>::new(), alloc);
-        tmp.try_extend_from_slice(b"r#").map_err(|_| EcsQueryError::AllocFailed)?;
-        tmp.try_extend_from_slice(written.as_bytes()).map_err(|_| EcsQueryError::AllocFailed)?;
+        tmp.try_extend_from_slice(b"r#")?;
+        tmp.try_extend_from_slice(written.as_bytes())?;
         out.truncate(start);
-        out.try_extend_from_slice(tmp.as_slice()).map_err(|_| EcsQueryError::AllocFailed)?;
+        out.try_extend_from_slice(tmp.as_slice())?;
     }
     Ok(())
 }
@@ -2050,14 +2056,13 @@ fn push_escaped_ident(
 ) -> Result<(), EcsQueryError>
 using alloc: Alloc<'_> {
     if matches!(ident, "crate" | "self" | "Self" | "super" | "_") {
-        out.try_extend_from_slice(ident.as_bytes()).map_err(|_| EcsQueryError::AllocFailed)?;
-        out.try_extend_from_slice(unescapable_suffix.as_bytes())
-            .map_err(|_| EcsQueryError::AllocFailed)?;
+        out.try_extend_from_slice(ident.as_bytes())?;
+        out.try_extend_from_slice(unescapable_suffix.as_bytes())?;
     } else if is_rust_keyword(ident) {
-        out.try_extend_from_slice(b"r#").map_err(|_| EcsQueryError::AllocFailed)?;
-        out.try_extend_from_slice(ident.as_bytes()).map_err(|_| EcsQueryError::AllocFailed)?;
+        out.try_extend_from_slice(b"r#")?;
+        out.try_extend_from_slice(ident.as_bytes())?;
     } else {
-        out.try_extend_from_slice(ident.as_bytes()).map_err(|_| EcsQueryError::AllocFailed)?;
+        out.try_extend_from_slice(ident.as_bytes())?;
     }
     Ok(())
 }
@@ -2075,12 +2080,12 @@ using alloc: Alloc<'_> {
                         || p.is_ascii_digit()
                         || (p.is_ascii_uppercase() && next.is_ascii_lowercase()));
                 if boundary {
-                    out.try_push(b'_').map_err(|_| EcsQueryError::AllocFailed)?;
+                    out.try_push(b'_')?;
                 }
             }
-            out.try_push(b.to_ascii_lowercase()).map_err(|_| EcsQueryError::AllocFailed)?;
+            out.try_push(b.to_ascii_lowercase())?;
         } else {
-            out.try_push(b).map_err(|_| EcsQueryError::AllocFailed)?;
+            out.try_push(b)?;
         }
         prev = Some(b);
     }
@@ -2448,11 +2453,13 @@ where
 
     for var in bound_vars.as_slice() {
         let span = intern_text(&mut plan.text, var.name)?;
-        plan.var_names.try_push(span).map_err(|_| EcsQueryError::AllocFailed)?;
+        plan.var_names.try_push(span)?;
     }
 
     for (clause_i, &clause) in ast.clauses().iter().enumerate() {
-        let clause_index = u32::try_from(clause_i).map_err(|_| EcsQueryError::AllocFailed)?;
+        let Ok(clause_index) = u32::try_from(clause_i) else {
+            return Err(EcsQueryError::AllocFailed);
+        };
         let (term_index, tier, join_depth) = match clause {
             EcsQueryClause::Single(t_idx) => {
                 let Some(&term) = ast.terms().get(u32_to_usize(t_idx)) else {
@@ -2495,8 +2502,7 @@ where
                 join_depth,
                 estimated_tables,
                 estimated_rows,
-            })
-            .map_err(|_| EcsQueryError::AllocFailed)?;
+            })?;
     }
 
     // Deterministic dependency-safe cost sort:
@@ -2569,6 +2575,14 @@ enum TraverseMode {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct PairBinding {
+    rel: CompiledPairElem,
+    target: CompiledPairElem,
+    any_only: bool,
+    rel_is_sparse: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum CompiledOp {
     NotId {
         subject: CompiledSubject,
@@ -2594,10 +2608,7 @@ enum CompiledOp {
     },
     BindPair {
         subject: CompiledSubject,
-        rel: CompiledPairElem,
-        target: CompiledPairElem,
-        any_only: bool,
-        rel_is_sparse: bool,
+        binding: PairBinding,
     },
     OrGroup {
         start: u32,
@@ -2852,8 +2863,7 @@ impl CachedDslQuery {
                 && table_passes_static_steps(table, &self.compiled, wildcard)
             {
                 self.matched_tables
-                    .try_push(table.id())
-                    .map_err(|_| EcsQueryError::AllocFailed)?;
+                    .try_push(table.id())?;
             }
             self.last_table_count += 1;
         }
@@ -3009,7 +3019,7 @@ using alloc: Alloc<'_> {
     for i in 0..plan.var_count() {
         if let Some(name) = plan.var_name(i) {
             let span = intern_text(&mut compiled.var_text, name)?;
-            compiled.var_names.try_push(span).map_err(|_| EcsQueryError::AllocFailed)?;
+            compiled.var_names.try_push(span)?;
         }
     }
 
@@ -3082,8 +3092,7 @@ using alloc: Alloc<'_> {
                                             can_write: false,
                                             optional: term.oper == TermOper::Optional,
                                             traversed_slot: Some(slot),
-                                        })
-                                        .map_err(|_| EcsQueryError::AllocFailed)?;
+                                        })?;
                                 }
 
                                 let mode = match term.oper {
@@ -3107,8 +3116,7 @@ using alloc: Alloc<'_> {
                                         estimated_tables: step.estimated_tables,
                                         estimated_rows: step.estimated_rows,
                                         op,
-                                    })
-                                    .map_err(|_| EcsQueryError::AllocFailed)?;
+                                    })?;
                             }
                             TermTraversal::SelfOnly | TermTraversal::Cascade { .. } => {
                                 if let (Id::Component(cid), true) =
@@ -3123,8 +3131,7 @@ using alloc: Alloc<'_> {
                                             can_write: term.access.is_mutable(),
                                             optional: term.oper == TermOper::Optional,
                                             traversed_slot: None,
-                                        })
-                                        .map_err(|_| EcsQueryError::AllocFailed)?;
+                                        })?;
                                 }
 
                                 let is_sparse_comp = match id {
@@ -3158,8 +3165,7 @@ using alloc: Alloc<'_> {
                                         estimated_tables: step.estimated_tables,
                                         estimated_rows: step.estimated_rows,
                                         op,
-                                    })
-                                    .map_err(|_| EcsQueryError::AllocFailed)?;
+                                    })?;
                             }
                         }
                     }
@@ -3230,10 +3236,12 @@ using alloc: Alloc<'_> {
                                 } else {
                                     CompiledOp::BindPair {
                                         subject,
-                                        rel: c_rel,
-                                        target: c_tgt,
-                                        any_only,
-                                        rel_is_sparse,
+                                        binding: PairBinding {
+                                            rel: c_rel,
+                                            target: c_tgt,
+                                            any_only,
+                                            rel_is_sparse,
+                                        },
                                     }
                                 }
                             }
@@ -3247,14 +3255,14 @@ using alloc: Alloc<'_> {
                                 estimated_tables: step.estimated_tables,
                                 estimated_rows: step.estimated_rows,
                                 op,
-                            })
-                            .map_err(|_| EcsQueryError::AllocFailed)?;
+                            })?;
                     }
                 }
             }
             EcsQueryClause::OrGroup { .. } => {
-                let start = u32::try_from(compiled.or_branches.len())
-                    .map_err(|_| EcsQueryError::AllocFailed)?;
+                let Ok(start) = u32::try_from(compiled.or_branches.len()) else {
+                    return Err(EcsQueryError::AllocFailed);
+                };
                 let mut len = 0u32;
                 let mut all_this_archetype = true;
 
@@ -3284,8 +3292,7 @@ using alloc: Alloc<'_> {
                                             can_write: false,
                                             optional: true,
                                             traversed_slot: None,
-                                        })
-                                        .map_err(|_| EcsQueryError::AllocFailed)?;
+                                        })?;
                                 }
                             }
                             let branch = match term.traversal {
@@ -3320,8 +3327,7 @@ using alloc: Alloc<'_> {
                             };
                             compiled
                                 .or_branches
-                                .try_push(branch)
-                                .map_err(|_| EcsQueryError::AllocFailed)?;
+                                .try_push(branch)?;
                             len = len.saturating_add(1);
                         }
                         TermPred::Pair { rel, target } => {
@@ -3359,8 +3365,7 @@ using alloc: Alloc<'_> {
                             };
                             compiled
                                 .or_branches
-                                .try_push(branch)
-                                .map_err(|_| EcsQueryError::AllocFailed)?;
+                                .try_push(branch)?;
                             len = len.saturating_add(1);
                         }
                     }
@@ -3374,8 +3379,7 @@ using alloc: Alloc<'_> {
                         estimated_tables: step.estimated_tables,
                         estimated_rows: step.estimated_rows,
                         op: CompiledOp::OrGroup { start, len, all_this_archetype },
-                    })
-                    .map_err(|_| EcsQueryError::AllocFailed)?;
+                    })?;
             }
         }
     }
@@ -3428,8 +3432,9 @@ fn resolve_compiled_subject(
             let idx = compiled
                 .var_index(name)
                 .ok_or_else(|| EcsQueryError::UnboundVar { var: TextHead::of(name), span })?;
-            let slot = u16::try_from(idx)
-                .map_err(|_| EcsQueryError::TooManyVars { max: MAX_DSL_VARS, span })?;
+            let Ok(slot) = u16::try_from(idx) else {
+                return Err(EcsQueryError::TooManyVars { max: MAX_DSL_VARS, span });
+            };
             Ok(CompiledSubject::Var(slot))
         }
         TermSubject::Entity(name) => {
@@ -3452,8 +3457,9 @@ fn resolve_compiled_pair_elem(
             let idx = compiled
                 .var_index(name)
                 .ok_or_else(|| EcsQueryError::UnboundVar { var: TextHead::of(name), span })?;
-            let slot = u16::try_from(idx)
-                .map_err(|_| EcsQueryError::TooManyVars { max: MAX_DSL_VARS, span })?;
+            let Ok(slot) = u16::try_from(idx) else {
+                return Err(EcsQueryError::TooManyVars { max: MAX_DSL_VARS, span });
+            };
             Ok(CompiledPairElem::Var(slot))
         }
         PairElem::Wildcard => Ok(CompiledPairElem::Wildcard),
@@ -3830,10 +3836,10 @@ impl<'a> World<'a> {
                 cur_vars.clear();
                 cur_trav.clear();
                 for _ in 0..var_count {
-                    cur_vars.try_push(Entity::NULL).map_err(|_| EcsQueryError::AllocFailed)?;
+                    cur_vars.try_push(Entity::NULL)?;
                 }
                 for _ in 0..trav_count {
-                    cur_trav.try_push(Entity::NULL).map_err(|_| EcsQueryError::AllocFailed)?;
+                    cur_trav.try_push(Entity::NULL)?;
                 }
                 let mut frame_count = 1usize;
 
@@ -3855,12 +3861,8 @@ impl<'a> World<'a> {
 
                         match step.op {
                             CompiledOp::OptionalCheck => {
-                                next_vars
-                                    .try_extend_from_slice(frame_v)
-                                    .map_err(|_| EcsQueryError::AllocFailed)?;
-                                next_trav
-                                    .try_extend_from_slice(frame_t)
-                                    .map_err(|_| EcsQueryError::AllocFailed)?;
+                                next_vars.try_extend_from_slice(frame_v)?;
+                                next_trav.try_extend_from_slice(frame_t)?;
                                 next_frame_count += 1;
                             }
                             CompiledOp::NotId {
@@ -3883,12 +3885,8 @@ impl<'a> World<'a> {
                                     is_transitive,
                                     wildcard,
                                 )? {
-                                    next_vars
-                                        .try_extend_from_slice(frame_v)
-                                        .map_err(|_| EcsQueryError::AllocFailed)?;
-                                    next_trav
-                                        .try_extend_from_slice(frame_t)
-                                        .map_err(|_| EcsQueryError::AllocFailed)?;
+                                    next_vars.try_extend_from_slice(frame_v)?;
+                                    next_trav.try_extend_from_slice(frame_t)?;
                                     next_frame_count += 1;
                                 }
                             }
@@ -3925,12 +3923,8 @@ impl<'a> World<'a> {
                                     false,
                                     wildcard,
                                 )? {
-                                    next_vars
-                                        .try_extend_from_slice(frame_v)
-                                        .map_err(|_| EcsQueryError::AllocFailed)?;
-                                    next_trav
-                                        .try_extend_from_slice(frame_t)
-                                        .map_err(|_| EcsQueryError::AllocFailed)?;
+                                    next_vars.try_extend_from_slice(frame_v)?;
+                                    next_trav.try_extend_from_slice(frame_t)?;
                                     next_frame_count += 1;
                                 }
                             }
@@ -3980,22 +3974,12 @@ impl<'a> World<'a> {
                                     }
                                 };
                                 if matched_id {
-                                    next_vars
-                                        .try_extend_from_slice(frame_v)
-                                        .map_err(|_| EcsQueryError::AllocFailed)?;
-                                    next_trav
-                                        .try_extend_from_slice(frame_t)
-                                        .map_err(|_| EcsQueryError::AllocFailed)?;
+                                    next_vars.try_extend_from_slice(frame_v)?;
+                                    next_trav.try_extend_from_slice(frame_t)?;
                                     next_frame_count += 1;
                                 }
                             }
-                            CompiledOp::BindPair {
-                                subject,
-                                rel,
-                                target,
-                                any_only,
-                                rel_is_sparse,
-                            } => {
+                            CompiledOp::BindPair { subject, binding } => {
                                 let Some(subj_ent) = resolve_live_subject(entity, subject, frame_v)
                                 else {
                                     continue;
@@ -4004,13 +3988,9 @@ impl<'a> World<'a> {
                                 let produced = eval_bind_pair_step(
                                     self,
                                     subj_ent,
-                                    rel,
-                                    target,
-                                    any_only,
-                                    rel_is_sparse,
+                                    binding,
                                     remaining,
-                                    frame_v,
-                                    frame_t,
+                                    (frame_v, frame_t),
                                     &mut next_vars,
                                     &mut next_trav,
                                 )?;
@@ -4032,12 +4012,8 @@ impl<'a> World<'a> {
                                     }
                                 }
                                 if any_ok {
-                                    next_vars
-                                        .try_extend_from_slice(frame_v)
-                                        .map_err(|_| EcsQueryError::AllocFailed)?;
-                                    next_trav
-                                        .try_extend_from_slice(frame_t)
-                                        .map_err(|_| EcsQueryError::AllocFailed)?;
+                                    next_vars.try_extend_from_slice(frame_v)?;
+                                    next_trav.try_extend_from_slice(frame_t)?;
                                     next_frame_count += 1;
                                 }
                             }
@@ -4068,13 +4044,9 @@ impl<'a> World<'a> {
                                 if !keep {
                                     continue;
                                 }
-                                next_vars
-                                    .try_extend_from_slice(frame_v)
-                                    .map_err(|_| EcsQueryError::AllocFailed)?;
+                                next_vars.try_extend_from_slice(frame_v)?;
                                 let out_t_start = next_trav.len();
-                                next_trav
-                                    .try_extend_from_slice(frame_t)
-                                    .map_err(|_| EcsQueryError::AllocFailed)?;
+                                next_trav.try_extend_from_slice(frame_t)?;
                                 if let Some(slot) = next_trav
                                     .get_mut(out_t_start.saturating_add(usize::from(traversed_slot)))
                                 {
@@ -4096,17 +4068,17 @@ impl<'a> World<'a> {
                     let t_lo = frame_idx.saturating_mul(trav_count);
                     let t_hi = t_lo.saturating_add(trav_count);
 
-                    let vars_start = u32::try_from(matched_vars.len())
-                        .map_err(|_| EcsQueryError::AllocFailed)?;
-                    let traversed_start = u32::try_from(matched_traversed.len())
-                        .map_err(|_| EcsQueryError::AllocFailed)?;
+                    let Ok(vars_start) = u32::try_from(matched_vars.len()) else {
+                        return Err(EcsQueryError::AllocFailed);
+                    };
+                    let Ok(traversed_start) = u32::try_from(matched_traversed.len()) else {
+                        return Err(EcsQueryError::AllocFailed);
+                    };
 
                     matched_vars
-                        .try_extend_from_slice(cur_vars.as_slice().get(v_lo..v_hi).unwrap_or(&[]))
-                        .map_err(|_| EcsQueryError::AllocFailed)?;
+                        .try_extend_from_slice(cur_vars.as_slice().get(v_lo..v_hi).unwrap_or(&[]))?;
                     matched_traversed
-                        .try_extend_from_slice(cur_trav.as_slice().get(t_lo..t_hi).unwrap_or(&[]))
-                        .map_err(|_| EcsQueryError::AllocFailed)?;
+                        .try_extend_from_slice(cur_trav.as_slice().get(t_lo..t_hi).unwrap_or(&[]))?;
 
                     let cascade_depth = match compiled.cascade_rel {
                         Some(rel) => self.hierarchy_depth(entity, rel, &mut depths, MAX_TRAVERSAL_DEPTH)?,
@@ -4140,8 +4112,7 @@ impl<'a> World<'a> {
                             traversed_start,
                             cascade_depth,
                             order_tick,
-                        })
-                        .map_err(|_| EcsQueryError::AllocFailed)?;
+                        })?;
                 }
             }
         }
@@ -4220,10 +4191,12 @@ fn table_passes_static_steps(
             }
             CompiledOp::BindPair {
                 subject: CompiledSubject::This,
-                rel: CompiledPairElem::Concrete(rel_ent),
-                target,
-                rel_is_sparse: false,
-                ..
+                binding: PairBinding {
+                    rel: CompiledPairElem::Concrete(rel_ent),
+                    target,
+                    rel_is_sparse: false,
+                    ..
+                },
             } => {
                 let tgt_pat = match target {
                     CompiledPairElem::Concrete(t) => t,
@@ -4444,21 +4417,17 @@ using alloc: Alloc<'_> {
 }
 
 // flat scratch buffers avoid intermediate heap structs
-#[allow(clippy::too_many_arguments)]
 fn eval_bind_pair_step(
     world: &World<'_>,
     subject: Entity,
-    rel_elem: CompiledPairElem,
-    target_elem: CompiledPairElem,
-    any_only: bool,
-    rel_is_sparse: bool,
+    binding: PairBinding,
     max_emit: usize,
-    frame_v: &[Entity],
-    frame_t: &[Entity],
+    (frame_v, frame_t): (&[Entity], &[Entity]),
     next_vars: &mut CapVec<Entity>,
     next_trav: &mut CapVec<Entity>,
 ) -> Result<usize, EcsQueryError>
 using alloc: Alloc<'_> {
+    let PairBinding { rel: rel_elem, target: target_elem, any_only, rel_is_sparse } = binding;
     let (tid, _) = world.entity_table(subject)?;
     let table = world.table(tid)?;
     let mut emitted = 0usize;
@@ -4514,8 +4483,8 @@ using alloc: Alloc<'_> {
         }
         let out_v_start = next_vars.len();
         with alloc = alloc {
-            next_vars.try_extend_from_slice(frame_v).map_err(|_| EcsQueryError::AllocFailed)?;
-            next_trav.try_extend_from_slice(frame_t).map_err(|_| EcsQueryError::AllocFailed)?;
+            next_vars.try_extend_from_slice(frame_v)?;
+            next_trav.try_extend_from_slice(frame_t)?;
         }
         for (idx, val) in [rel_bind, tgt_bind].into_iter().flatten() {
             let index = out_v_start.checked_add(idx).ok_or(EcsQueryError::AllocFailed)?;
@@ -4575,8 +4544,8 @@ fn find_component_up(
 using alloc: Alloc<'_> {
     let mut queue = query_guard(CapVec::<Entity>::new(), alloc);
     let mut visited = query_guard(blaze_own::cap::BTreeSet::new(), alloc);
-    let _ = visited.try_insert(start).map_err(|r| EcsError::Alloc(r.why))?;
-    queue.try_push(start).map_err(|_| EcsQueryError::AllocFailed)?;
+    visited.try_insert(start).map_err(|r| EcsError::Alloc(r.why))?;
+    queue.try_push(start)?;
     let step_cap = world.live_count().saturating_add(1).min(MAX_TRAVERSAL_DEPTH);
     let mut head = 0usize;
     let mut steps = 0usize;
@@ -4602,7 +4571,7 @@ using alloc: Alloc<'_> {
         let targets = query_guard(world.targets_of(cur, rel)?, alloc);
         for &next in targets.as_slice() {
             if visited.try_insert(next).map_err(|r| EcsError::Alloc(r.why))? {
-                queue.try_push(next).map_err(|_| EcsQueryError::AllocFailed)?;
+                queue.try_push(next)?;
             }
         }
     }

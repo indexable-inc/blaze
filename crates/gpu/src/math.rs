@@ -6,7 +6,7 @@
 
 #![forbid(unsafe_code)]
 
-use crate::vec::{Vec2, Vec3, Vec4};
+use crate::vec::Vec3;
 use core::f64::consts::{FRAC_2_PI, FRAC_PI_2, FRAC_PI_4, LN_2, LOG2_E, PI, SQRT_2};
 use core::ops::{Add, Mul, Neg, Sub};
 
@@ -23,27 +23,6 @@ pub trait FloatVec:
     fn length(self) -> f32;
     fn normalize(self) -> Self;
 }
-
-macro_rules! float_vec {
-    ($($v:ident),+) => {$(
-        impl FloatVec for $v {
-            const ZERO: Self = $v::splat(0.0);
-            #[inline]
-            fn dot(self, o: $v) -> f32 {
-                $v::dot(self, o)
-            }
-            #[inline]
-            fn length(self) -> f32 {
-                $v::length(self)
-            }
-            #[inline]
-            fn normalize(self) -> $v {
-                $v::normalize(self)
-            }
-        }
-    )+};
-}
-float_vec!(Vec2, Vec3, Vec4);
 
 #[inline]
 pub fn dot<V: FloatVec>(a: V, b: V) -> f32 {
