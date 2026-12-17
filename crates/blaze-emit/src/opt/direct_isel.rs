@@ -1701,7 +1701,7 @@ impl<'a> DirectFastIselSink<'a> {
         } else {
             x
         };
-        let result = expand_small_powi(exponent, Ok(x), Ok(one), |op, rn, rm| {
+        let result = expand_small_powi::<Result<MReg, &'static str>>(exponent, Ok(x), Ok(one), |op, rn, rm| {
             let (rn, rm) = (rn?, rm?);
             let op = if op == Op::Fmul {
                 FpAluOp::Mul

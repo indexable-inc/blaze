@@ -105,9 +105,9 @@ fn macho(name: &[u8]) -> Option<Synthetic<'_>> {
 
 /// `<segment>$<section>`, both non-empty (a segment name holds no `$`).
 fn section(rest: &[u8], end: bool) -> Option<Synthetic<'_>> {
-    let mut names = rest.splitn(2, |&b| b == b'$');
-    let segment = names.next()?;
-    let section = names.next()?;
+    let separator = rest.iter().position(|&b| b == b'$')?;
+    let segment = &rest[..separator];
+    let section = &rest[separator + 1..];
     (!segment.is_empty() && !section.is_empty()).then_some(Synthetic::Section { segment, section, end })
 }
 

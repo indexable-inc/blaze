@@ -1112,7 +1112,7 @@ impl<'s, 'a> Reader<'s, 'a> {
             ));
         }
         let mut kinds: Vec<ArtifactKind<'a>, Alloc<'a>> = Vec::new_in(self.alloc);
-        let mut seen = BTreeMap::new_in(self.alloc);
+        let mut seen: BTreeMap<&str, (), Alloc<'a>> = BTreeMap::new_in(self.alloc);
         let mut has_all_bins = false;
         let mut has_named_bin = false;
         for entry in item.children() {

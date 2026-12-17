@@ -753,20 +753,20 @@ impl<A: Allocator> Flow<A> {
     }
 
     /// Only the inputs of dereferences are loaded to compute a raw address.
-    pub(crate) fn deref_pointers(&self, mut p: Place) -> impl Iterator<Item = Place> + '_ {
-        core::iter::from_fn(move || loop {
+    pub(crate) fn next_deref_pointer(&self, p: &mut Place) -> Option<Place> {
+        loop {
             let row = self.places.get(p.index())?;
-            p = row.parent.filter(|&up| up < p)?;
+            *p = row.parent.filter(|&up| up < *p)?;
             if matches!(row.proj, Some(Proj::Deref | Proj::DerefBox)) {
-                return Some(p);
+                return Some(*p);
             }
-        })
+        }
     }
 
     /// Depth of the innermost dereference, or zero for inline storage.
     /// A shallower pointer load cannot observe a move behind this boundary.
-    pub(crate) fn last_deref_depth(&self, p: Place) -> u32 {
-        self.deref_pointers(p).next().map_or(0, |parent| self.place(parent).depth.saturating_add(1))
+    pub(crate) fn last_deref_depth(&self, mut p: Place) -> u32 {
+        self.next_deref_pointer(&mut p).map_or(0, |parent| self.place(parent).depth.saturating_add(1))
     }
 
     /// Whether the projections of `p` below depth `from` include a `Deref`.

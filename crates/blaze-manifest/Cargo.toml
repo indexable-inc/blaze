@@ -35,6 +35,8 @@ blaze-glob.workspace = true
 blaze-semver = { path = "../blaze-semver", default-features = false }
 # `names`: `XID_Start` and `XID_Continue`, the identifier rule of a package name.
 blaze-unicode.workspace = true
+# Bracketed IPv6 authorities in Git sources use the same host grammar as bstd.
+blaze-url.workspace = true
 # `native`: the native table and its pin files read strictly (an unknown key named), the pin as
 # JSON. The layout test's `expected.json` reads with them too.
 blaze-data = { workspace = true, optional = true }

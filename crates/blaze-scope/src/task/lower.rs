@@ -2904,7 +2904,7 @@ fn exports_entry(cfg: &Cfg<'_, '_>, outline: &Outline<'_>, text: &str, alloc: Al
                 _ => None,
             }
         });
-        matches!(exported, Some(HOSTED_START | "main")) && item_attrs(cfg, outline, item, text, alloc).cfg_ok
+        (exported == Some(HOSTED_START) || exported == Some("main")) && item_attrs(cfg, outline, item, text, alloc).cfg_ok
     })
 }
 

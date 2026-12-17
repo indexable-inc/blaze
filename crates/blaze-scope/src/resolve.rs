@@ -8483,7 +8483,8 @@ fn expand_call<'a, 'p: 'a, S: SourceTexts<'a>>(
                 None => Where::File(file),
                 Some(_) => Where::Expansion(Loc { file, offset: 0 }),
             };
-            (at, Some(containing_dir(source.path)), source.path, moved_copies.as_deref().map(|ranges| (0, ranges)))
+            let copies: Option<(u32, &[crate::crate_roots::Copied])> = moved_copies.as_deref().map(|ranges| (0u32, ranges));
+            (at, Some(containing_dir(source.path)), source.path, copies)
         }
         None => (Where::Expansion(src.loc), run.tables.included_dir(call), calling, None),
     };

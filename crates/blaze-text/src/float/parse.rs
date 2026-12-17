@@ -56,7 +56,8 @@ pub(crate) fn value<F: Float>(number: &Number<'_>) -> Option<F> {
     }
     if significant <= 19 {
         let exp10 = number.exp - number.frac.len().widen_to::<i128>();
-        if w <= F::FAST_MAX_MANTISSA && exp10.abs() <= i128::from(F::FAST_MAX_EXP10) {
+        let bound = i128::from(F::FAST_MAX_EXP10);
+        if w <= F::FAST_MAX_MANTISSA && -bound <= exp10 && exp10 <= bound {
             return Some(sign(F::fast(w, exp10.narrow_or_stop::<i64>())));
         }
     }

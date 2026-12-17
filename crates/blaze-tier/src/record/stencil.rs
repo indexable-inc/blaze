@@ -265,8 +265,9 @@ pub fn extract_stencil<'a>(
 }
 
 #[inline]
-fn normalize_stream_target<I: Copy + Eq + TryFrom<u32>>(
+fn normalize_stream_target<I: Copy + Eq>(
     remap: &mut [I], next: &mut u32, raw: u32, own_code: I, own_relro: I,
+    local_id: impl Fn(u32) -> Option<I>,
 ) -> Option<I> {
     match raw {
         OWN_CODE => Some(own_code),
@@ -275,9 +276,7 @@ fn normalize_stream_target<I: Copy + Eq + TryFrom<u32>>(
             let Ok(index) = usize::try_from(target) else { return None };
             let slot = remap.get_mut(index)?;
             if *slot == own_code {
-                let Ok(local) = I::try_from(*next) else {
-                    return None;
-                };
+                let local = local_id(*next)?;
                 if local == own_relro {
                     return None;
                 }

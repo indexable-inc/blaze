@@ -491,6 +491,9 @@ fn split<'a>(from: FlagsFrom, flags: &[Text<'_>], alloc: Alloc<'a>) -> Result<(V
     Ok((other, cfg))
 }
 
+const DECODED_BYTES: usize = 16_384;
+const CFG_ATOM_BYTES: usize = DECODED_BYTES + core::mem::size_of::<cfg::Op<'static>>() + core::mem::align_of::<cfg::Op<'static>>();
+
 /// The one `--cfg` parser: a spec `name` or `name = "value"` (rustc's `--cfg`, read by the cfg
 /// grammar), as its name and value. Escaped or otherwise transformed values support
 /// up to 16 KiB of decoded bytes, matching [`blaze_cond::cfg::holds`].
@@ -502,9 +505,7 @@ pub fn cfg_spec<'a>(spec: &str, alloc: Alloc<'a>) -> Result<(Text<'a>, Option<Te
         Ok(Some(atom)) => Ok(copy_atom(atom)),
         Ok(None) => Err(CfgSpecError::NotOneAtom),
         Err(error @ ParseError::NeedsArena { .. }) => {
-            const DECODED_BYTES: usize = 16_384;
-            const BYTES: usize = DECODED_BYTES + core::mem::size_of::<cfg::Op<'static>>() + core::mem::align_of::<cfg::Op<'static>>();
-            let buf = Inline::<BYTES>::new();
+            let buf = Inline::<CFG_ATOM_BYTES>::new();
             let erased = Erased::new(&buf);
             let expr = match cfg::parse_cfg(Arena::of_frame(&erased), spec) {
                 Ok(expr) => expr,

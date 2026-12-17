@@ -1228,7 +1228,7 @@ impl<'l, 'a, 'id> Passing<'l, 'a, 'id> {
                 // Siblings collapse to one parent. Re-expanding it once per child
                 // multiplies the frontier at every repeated `*/..`.
                 {
-                    let mut parents = BTreeMap::new_in(alloc);
+                    let mut parents: BTreeMap<&str, (), Alloc<'a>> = BTreeMap::new_in(alloc);
                     for dir in dirs.iter() {
                         let Some(up) = parent(dir) else { return Err(LayoutError::OutsideAnchor { at: span }) };
                         if parents.insert(up, ()).is_none() {

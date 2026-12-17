@@ -833,7 +833,7 @@ fn raw_string(
     };
     // The suffix is an identifier, so only bytes inside the quotes must be ASCII.
     if classes.bare_cr(bytes, open + 1..close)
-        || (kind == SyntaxKind::BYTE_STRING && !bytes[open + 1..close - 1 - n].is_ascii())
+        || (kind == SyntaxKind::BYTE_STRING && bytes[open + 1..close - 1 - n].iter().any(|&b| b >= 0x80))
     {
         return None;
     }

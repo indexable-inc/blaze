@@ -970,7 +970,7 @@ pub(crate) fn clone_slice_in<T: CloneIn<B>, B: Allocator + Clone>(values: &[T], 
     let base = out.buf.ptr();
     // SAFETY: `out` has room for `values.len()` values and holds none; it is a new block, apart
     // from `values`. Its length counts each copy as it lands, so a refusal drops those.
-    unsafe { crate::make::try_clone_slice_in(values, base, &mut out.len, &alloc)? };
+    unsafe { crate::make::try_clone_slice_in::<T, B>(values, base, &mut out.len, &alloc)? };
     Ok(out)
 }
 

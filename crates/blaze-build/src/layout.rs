@@ -2187,7 +2187,7 @@ impl<A: Allocator + Clone> Layouts<A> {
             return Ok(id);
         }
         let mut todo = with alloc = cx.scratch {
-            let mut todo = guard(CapVec::new(), cx.scratch);
+            let mut todo = guard(CapVec::<(PTy, Option<(usize, usize)>)>::new(), cx.scratch);
             todo.0.push((ty, None));
             todo
         };
@@ -2271,8 +2271,8 @@ impl<A: Allocator + Clone> Layouts<A> {
     /// TO BUILD when a static holds one.
     pub fn interior_mut(&mut self, ty: PTy, cx: &mut LayoutCx<'_, '_>) -> Result<bool, LayoutError> {
         let scratch = cx.scratch;
-        let mut todo = guard(CapVec::new(), scratch);
-        let mut seen = crate::instance::PtyMap::new_in(scratch);
+        let mut todo = guard(CapVec::<PTy>::new(), scratch);
+        let mut seen: crate::instance::PtyMap<(), Alloc<'_>> = crate::instance::PtyMap::new_in(scratch);
         with alloc = scratch {
             todo.0.push(ty);
         }
@@ -2891,7 +2891,7 @@ impl<A: Allocator + Clone> Layouts<A> {
         // while walking a deep struct chain like `crossbeam_epoch::Local`). Track visited `PTy`s
         // up to a generous depth bound so valid chains succeed regardless of initial table size
         // while malformed recursive tails are still rejected immediately.
-        let mut seen = crate::instance::PtyMap::new_in(cx.scratch);
+        let mut seen: crate::instance::PtyMap<(), Alloc<'_>> = crate::instance::PtyMap::new_in(cx.scratch);
         for _ in 0..MAX_TAIL_DEPTH {
             if seen.get(p).is_some() {
                 return Err(Refusal::Malformed("a pointee tail that does not end"));

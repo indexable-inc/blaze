@@ -1208,7 +1208,7 @@ fn apply_pat_ranges<'a, 'w>(
     // Replacing the layout with a restricted scalar loses structural flags
     // and marks every byte initialized. Neither is valid for e.g. a refined
     // pointer or a const set of padded structs.
-    if base_map.flags() != Default::default() || base_map.first_padding_hole().is_some() {
+    if base_map.flags() != blaze_ty::pod_ty::LayoutFlags::default() || base_map.first_padding_hole().is_some() {
         return Err(invalid());
     }
     let items = types.list_slice(ranges_list).ok_or(PodCheckError::InvalidRangeList(ranges_list))?;

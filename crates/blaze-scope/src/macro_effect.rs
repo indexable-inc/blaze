@@ -144,7 +144,7 @@ impl<'k> Effects<'k> {
     /// crate (what its `$crate` names). Not kept: it has no definition key; `def` names it on
     /// the walk only (a key derived from the body and the rules, unique to it).
     pub fn of_local<'a, N: EffectNames<'a>>(&mut self, names: &N, def: ItemKey, root: ItemKey, rules: &'a str, scratch: Alloc<'_>) -> MacroEffect {
-        let mut open = guard(Vec::new(), scratch);
+        let mut open = guard(Vec::<ItemKey>::new(), scratch);
         with alloc = scratch { self.walk(names, def, root, [rules, ""], &mut open.0).0 }
     }
 

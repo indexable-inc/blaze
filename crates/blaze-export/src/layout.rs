@@ -3040,7 +3040,10 @@ impl<'id> TextEmitPlan<'id> {
         let mut scratch = LinearGuard::new(
             alloc_zeroed(splits.last().copied().unwrap_or(0))?, move |v| v.drop_with(alloc),
         );
-        let mut results = LinearGuard::new(CapVec::with_capacity(parts.len()), move |v| v.drop_with(alloc));
+        let mut results = LinearGuard::new(
+            CapVec::<Option<Result<(), EmitError<W::Error>>>>::with_capacity(parts.len()),
+            move |v| v.drop_with(alloc),
+        );
         for _ in parts.iter() {
             results.push(None);
         }

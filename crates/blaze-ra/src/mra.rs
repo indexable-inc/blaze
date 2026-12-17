@@ -1367,8 +1367,8 @@ fn assign_virtuals(
     mut read: impl FnMut(VReg) -> Option<PReg>,
     mut write: impl FnMut(VReg) -> Option<PReg>,
 ) -> Result<MOp, MRaError> {
-    let missing = core::cell::Cell::new(None);
-    let assign = |v, reg| match reg {
+    let missing = core::cell::Cell::new(None::<VReg>);
+    let assign = |v: VReg, reg: Option<PReg>| match reg {
         Some(p) => MReg::P(p),
         None => {
             missing.set(Some(v));
