@@ -8,8 +8,54 @@
 #![register_tool(blaze)]
 #![deny(unsafe_code)]
 
+#[cfg(not(target_os = "windows"))]
 #[expect(unsafe_code, reason = "host executable mappings, guest entry and lazy ABI dispatch")]
 mod jit;
+#[cfg(all(mblaze, not(target_os = "windows")))]
+use jit as capture_host;
+#[cfg(all(mblaze, target_os = "windows"))]
+#[expect(unsafe_code, reason = "Stage 0 host file attributes and environment presence")]
+mod capture_host {
+    // Use the narrow strings used by the Stage 0 host for both reads.
+    // Its C headers supply the declarations and the Win32 calling convention.
+    unsafe extern "C" {
+        fn GetFileAttributesA(path: *const ()) -> u32;
+        fn mb_os_getenv(name: *const ()) -> *const ();
+    }
+
+    fn terminated(text: &str) -> Result<Vec<u8>, &'static str> {
+        if text.contains('\0') {
+            return Err("NUL in host input");
+        }
+        let mut bytes = text.as_bytes().to_vec();
+        bytes.push(0);
+        Ok(bytes)
+    }
+
+    pub(super) fn environment_absent(name: &str) -> Result<bool, &'static str> {
+        let key = terminated(name)?;
+        // SAFETY: key is NUL-terminated and lives through the call. Only test
+        // for presence in the same CRT environment read by mb_host_var.
+        Ok(unsafe { mb_os_getenv(key.as_ptr() as *const ()).is_null() })
+    }
+
+    pub(super) fn stage_is_directory(path: &str) -> Result<bool, &'static str> {
+        const DIRECTORY: u32 = 0x10;
+        const DEVICE: u32 = 0x40;
+        const REPARSE_POINT: u32 = 0x400;
+        let name = terminated(path)?;
+        // SAFETY: name is NUL-terminated and lives through the call. Query
+        // attributes before opening the input so directory links are refused.
+        let attrs = unsafe { GetFileAttributesA(name.as_ptr() as *const ()) };
+        if attrs == u32::MAX {
+            return Err("cannot read file attributes");
+        }
+        if attrs & (DEVICE | REPARSE_POINT) != 0 {
+            return Err("refusing links and special files");
+        }
+        Ok(attrs & DIRECTORY != 0)
+    }
+}
 mod output;
 #[expect(unsafe_code, reason = "scoped host threads for outlining, lowering, codegen and export")]
 mod workers;
@@ -30,7 +76,7 @@ use blaze_bootstrap::cache::{
 use blaze_bootstrap::cli::{BuildArgs, CliAction, RunArgs, USAGE, parse_args, parse_changes};
 use blaze_bootstrap::codegen::emit_and_link;
 use blaze_bootstrap::error::{BootstrapError, fmt_msg};
-use blaze_bootstrap::front::{CompiledProgram, compile_reachable};
+use blaze_bootstrap::front::compile_reachable;
 use blaze_bootstrap::graph::{
     ExtraCrateEnvs, StageEnvTable, WorkspaceFs, bin_name_of, bootstrap_crates, build_ask, compute_cli_stage_envs,
     find_path_lock_id, format_closure, format_missing_packages, join_script, script_directory,
@@ -141,6 +187,15 @@ fn drive<'a>(
             }
         }
     }
+    // The bootstrap runner relies on POSIX executable mappings and pthread TLS.
+    // Windows JIT execution lives in the Stage 2 CLI and its separate launcher.
+    #[cfg(target_os = "windows")]
+    if guest.is_some() {
+        return Err(BootstrapError::Target(fmt_msg(
+            format_args!("blaze-bootstrap run is unavailable on Windows. Use blaze-bootstrap build or the Stage 2 blaze run command."),
+            alloc,
+        )));
+    }
     let changes = if let Some(path) = args.check_changes.as_ref() {
         let manifest = path.as_str();
         let text = fs::read_to_string(Path::new(manifest)).map_err(|err| {
@@ -230,11 +285,14 @@ fn drive<'a>(
     let package = args.package.as_deref().or(member);
     // The Stage-0 Rust subset has no Instant. Mark phase boundaries for the
     // host to timestamp, including the start of a phase that later fails.
-    let trace = check_items.is_some() || (package == Some("blaze-cli") && !args.print_closure);
+    let trace = check_items.is_some() || fn_cache.is_some() || (package == Some("blaze-cli") && !args.print_closure);
     let phase = |name: &str| -> Result<(), BootstrapError<'a>> {
         if trace {
-            write_err(&format!("blaze-bootstrap: phase={name}\n"))
-                .map_err(|err| BootstrapError::Io(fmt_msg(format_args!("stderr: {err}"), alloc)))?;
+            write_err(&format!(
+                "blaze-bootstrap: phase={name}\nblaze-bootstrap: arena_used_bytes={} arena_held_bytes={}\n",
+                arena.used(), arena.held(),
+            ))
+            .map_err(|err| BootstrapError::Io(fmt_msg(format_args!("stderr: {err}"), alloc)))?;
         }
         Ok(())
     };
@@ -356,21 +414,26 @@ fn drive<'a>(
 
     // Stage 3: Offline sysroot toolchain shelf (`blaze-toolchain`) + `unit_crates`.
     phase("packs")?;
-    let sysroot_dir = resolve_sysroot_dir(args.sysroot.as_deref(), alloc)?;
-    let mut shelf = DirShelf { root: sysroot_dir };
-    let tc_id = PINNED;
-    let tc_manifest_raw = open_manifest(&mut shelf, tc_id).map_err(|err| {
-        BootstrapError::Toolchain(fmt_msg(
-            format_args!("offline sysroot at {}: {err}", shelf.root.display()),
-            alloc,
-        ))
-    })?;
-    let tc_manifest_bytes: &'a [u8] = bump.alloc_slice_copy(&tc_manifest_raw);
-    let tc_view = ToolchainView::open(tc_manifest_bytes, tc_id).map_err(|err| {
-        BootstrapError::Toolchain(fmt_msg(format_args!("{err}"), alloc))
-    })?;
-
-    let mut unit_crates_val = bootstrap_crates(graph, lock, members.as_slice(), tc_view, target.triple(), bump)?;
+    let mut installed: Option<(ToolchainView<'a>, DirShelf)> = None;
+    let mut unit_crates_val = if args.no_sysroot {
+        blaze_scope::units::freestanding_units(graph, lock, members.as_slice(), alloc)
+            .map_err(|err| BootstrapError::Units(fmt_msg(format_args!("{err}"), alloc)))?
+    } else {
+        let root = resolve_sysroot_dir(args.sysroot.as_deref(), alloc)?;
+        let mut shelf = DirShelf { root };
+        let raw = open_manifest(&mut shelf, PINNED).map_err(|err| {
+            BootstrapError::Toolchain(fmt_msg(
+                format_args!("offline sysroot at {}: {err}", shelf.root.display()),
+                alloc,
+            ))
+        })?;
+        let bytes: &'a [u8] = bump.alloc_slice_copy(&raw);
+        let view = ToolchainView::open(bytes, PINNED).map_err(|err| {
+            BootstrapError::Toolchain(fmt_msg(format_args!("{err}"), alloc))
+        })?;
+        installed = Some((view, shelf));
+        bootstrap_crates(graph, lock, members.as_slice(), view, target.triple(), bump)?
+    };
     // The scope include resolver derives a member's workspace by stripping its directory
     // from the package folder. UnitCrates initially gives every package a numbered root.
     let workspace = StageWorkspace { root: &workspace_root, bump };
@@ -388,6 +451,7 @@ fn drive<'a>(
     let build_root = Path::new(out_dir.unwrap_or("target/blaze-bootstrap"));
     let out_path = match args.out.as_ref() {
         Some(explicit) => PathBuf::from(explicit.as_str()),
+        None if target == TargetSpec::WindowsArm64 => build_root.join(format!("{bin_name}.exe")),
         None => build_root.join(bin_name),
     };
     let inputs = script_inputs(
@@ -472,12 +536,17 @@ fn drive<'a>(
         // supplies the package identity used by both file! and CARGO_PKG_*.
         let place = match c.origin {
             Origin::Toolchain { krate, .. } => {
-                if krate >= tc_view.crate_count() {
+                let Some((view, shelf)) = installed.as_mut() else {
+                    return Err(BootstrapError::Toolchain(fmt_msg(
+                        format_args!("toolchain crate {} in a --no-sysroot build", c.name), alloc,
+                    )));
+                };
+                if krate >= view.crate_count() {
                     return Err(BootstrapError::Toolchain(fmt_msg(
                         format_args!("{}: invalid toolchain crate {krate}", c.name), alloc,
                     )));
                 }
-                let row = tc_view.krate(krate);
+                let row = view.krate(krate);
                 let base: &'a CrateEnv<'a> = bump.alloc_val(env);
                 let mut facts = base.facts();
                 facts.package = Some((row.name, row.version));
@@ -487,7 +556,7 @@ fn drive<'a>(
                 let pack_view = if let Some(&cached) = loaded_packs.get(&krate) {
                     cached
                 } else {
-                    let raw = open_pack(&mut shelf, tc_id, &row).map_err(|err| {
+                    let raw = open_pack(shelf, PINNED, &row).map_err(|err| {
                         BootstrapError::Toolchain(fmt_msg(format_args!("{err}"), alloc))
                     })?;
                     let bytes: &'a [u8] = bump.alloc_slice_copy(&raw);
@@ -564,8 +633,19 @@ fn drive<'a>(
     let resolved = resolve_workspace(crates, &texts, &runner, bump);
     texts.check_reads()?;
     let names: &'a blaze_scope::resolve::Names<'a> = bump.alloc_val(resolved?);
+    if args.no_sysroot {
+        for krate in names.crates() {
+            if !krate.root_attrs.no_core {
+                return Err(BootstrapError::Toolchain(fmt_msg(
+                    format_args!("--no-sysroot requires #![no_core] in crate `{}`", krate.name),
+                    alloc,
+                )));
+            }
+        }
+    }
     let scope_summary = verify_workspace_scopes(names, crates, alloc)?;
     let bin_krate = crate_index_of_unit(crates, selected_unit, alloc)?;
+    #[cfg(not(target_os = "windows"))]
     if let Some(run) = guest {
         phase("jit")?;
         let result = blaze_bootstrap::front::with_lazy_front(
@@ -600,12 +680,10 @@ fn drive<'a>(
         return phase("done").map(|()| 0);
     };
 
-    // Stage 6: Native codegen + standalone Mach-O/ELF linking (`blaze-emit`, `blaze-tier`, `blaze-export`).
+    // Stage 6: Native codegen + standalone Mach-O/ELF/PE32+ linking.
     phase("emit")?;
-    let CompiledProgram { mut world, emit } = compiled;
-    let view = world.view().map_err(BootstrapError::World)?;
     let linked = emit_and_link(
-        &view, &emit, bin_name, target, alloc, trace, &mut progress,
+        compiled, bin_name, target, trace, &mut progress,
         heap, jobs, workers::run, &workers::BootstrapExportRunner { jobs },
         fn_cache,
     )?;
@@ -687,6 +765,10 @@ fn capture_exclusion<'a>(
     {
         let components = |path: &str| -> Buffer<'a, &'a str> {
             let mut parts: Buffer<'a, &'a str> = Buffer::new_in(bump.alloc());
+            #[cfg(target_os = "windows")]
+            let normalized = path.replace("\\", "/");
+            #[cfg(target_os = "windows")]
+            let path = normalized.as_str();
             for part in path.split('/') {
                 match part {
                     "" | "." => {}
@@ -750,6 +832,10 @@ fn capture_exclusion<'a>(
         let text = relative.to_str().ok_or_else(|| BootstrapError::Io(fmt_msg(
             format_args!("non-UTF-8 driver output {}", output.display()), bump.alloc(),
         )))?;
+        #[cfg(target_os = "windows")]
+        let normalized = text.replace('\\', "/");
+        #[cfg(target_os = "windows")]
+        let text = normalized.as_str();
         Ok(Some(bump.alloc_str(text)))
     }
 }
@@ -981,7 +1067,7 @@ fn require_stage_input(path: &Path, directory: bool) -> io::Result<()> {
 
 #[cfg(mblaze)]
 fn require_capture_input<'a>(path: &Path, directory: bool, alloc: Alloc<'a>) -> Result<(), BootstrapError<'a>> {
-    let is_dir = jit::stage_is_directory(path.as_os_str()).map_err(|why| BootstrapError::Io(fmt_msg(
+    let is_dir = capture_host::stage_is_directory(path.as_os_str()).map_err(|why| BootstrapError::Io(fmt_msg(
         format_args!("stage input {}: {why}", path.display()), alloc,
     )))?;
     if is_dir != directory {
@@ -1034,7 +1120,7 @@ fn read_capture<'a>(
     )))?;
     let mut key = Hasher::new("blaze-bootstrap capture 1");
     key.part(locator.as_bytes()).id(&inputs.digest).part(stdout.as_bytes());
-    for line in stdout.lines() {
+    for line in stdout.as_str().lines() {
         let Some(instruction) = line.strip_prefix("cargo::").or_else(|| line.strip_prefix("cargo:")) else {
             continue;
         };
@@ -1051,7 +1137,7 @@ fn read_capture<'a>(
             let value: Option<String> = match std::env::var(name) {
                 Ok(value) => Some(value),
                 Err(err) => {
-                    let absent = jit::environment_absent(name).map_err(|why| BootstrapError::Units(fmt_msg(
+                    let absent = capture_host::environment_absent(name).map_err(|why| BootstrapError::Units(fmt_msg(
                         format_args!("{}: cannot verify environment input {name}: {why}", path.display()), alloc,
                     )))?;
                     if !absent {
@@ -1100,12 +1186,12 @@ fn read_capture<'a>(
     let expected = stage_text(&manifest).map_err(|err| BootstrapError::Io(fmt_msg(
         format_args!("{}: {err}; current build.rs capture digest {hex}", manifest.display()), alloc,
     )))?;
-    if expected.trim() != hex.as_str() {
+    if expected.as_str().trim() != hex.as_str() {
         return Err(BootstrapError::Units(fmt_msg(
             format_args!("{}: stale build.rs capture (current digest {hex}); recapture output and out/", manifest.display()), alloc,
         )));
     }
-    Ok(Capture { output: bump.alloc_str(&stdout), files, digest })
+    Ok(Capture { output: bump.alloc_str(stdout.as_str()), files, digest })
 }
 
 struct StageWorkspace<'s, 'a> {
@@ -1173,7 +1259,7 @@ impl<'a> WorkspaceFs<'a> for StageWorkspace<'_, 'a> {
             #[cfg(mblaze)]
             let directory = {
                 let child = full.join(name);
-                jit::stage_is_directory(child.as_os_str()).map_err(|why| BootstrapError::Io(fmt_msg(
+                capture_host::stage_is_directory(child.as_os_str()).map_err(|why| BootstrapError::Io(fmt_msg(
                     format_args!("stage input {}: {why}", child.display()), self.bump.alloc(),
                 )))?
             };
@@ -1361,6 +1447,22 @@ fn resolve_unit_graph<'l, 'a>(
     )))
 }
 
+// Match the CLI's HOME override on Windows, where native shells usually set only USERPROFILE.
+fn user_home() -> Option<PathBuf> {
+    if let Ok(home) = std::env::var("HOME")
+        && !home.as_str().is_empty()
+    {
+        return Some(PathBuf::from(home));
+    }
+    #[cfg(target_os = "windows")]
+    if let Ok(home) = std::env::var("USERPROFILE")
+        && !home.as_str().is_empty()
+    {
+        return Some(PathBuf::from(home));
+    }
+    None
+}
+
 fn offline_records_dirs<'a>(out_dir: Option<&str>, alloc: Alloc<'a>) -> Buffer<'a, PathBuf> {
     let mut dirs: Buffer<'a, PathBuf> = Buffer::new_in(alloc);
     if let Some(out) = out_dir {
@@ -1369,8 +1471,8 @@ fn offline_records_dirs<'a>(out_dir: Option<&str>, alloc: Alloc<'a>) -> Buffer<'
     if let Ok(home) = std::env::var("BLAZE_HOME") {
         dirs.push(PathBuf::from(home).join("records"));
     }
-    if let Ok(home) = std::env::var("HOME") {
-        dirs.push(PathBuf::from(home).join(".blaze").join("records"));
+    if let Some(home) = user_home() {
+        dirs.push(home.join(".blaze").join("records"));
     }
     dirs
 }
@@ -1382,13 +1484,13 @@ fn resolve_sysroot_dir<'a>(
     if let Some(dir) = explicit {
         return Ok(PathBuf::from(dir));
     }
-    let home = std::env::var("HOME").map_err(|err| {
+    let home = user_home().ok_or_else(|| {
         BootstrapError::Toolchain(fmt_msg(
-            format_args!("--sysroot was not specified and HOME is unavailable: {}", err),
+            format_args!("--sysroot was not specified and the home directory is unavailable"),
             alloc,
         ))
     })?;
-    Ok(PathBuf::from(home).join(HOME_SHELF))
+    Ok(home.join(HOME_SHELF))
 }
 
 struct DiskFnCache {
@@ -1453,7 +1555,7 @@ impl DiskFnCache {
 }
 
 impl FnCodeCache for DiskFnCache {
-    fn get<'a>(&self, key: &FnCacheKey, alloc: Alloc<'a>) -> Option<Buffer<'a, u8>> {
+    fn get<'a>(&self, key: &FnCacheKey, alloc: Alloc<'a>) -> Option<(Buffer<'a, u8>, usize)> {
         let path = self.path(key);
         match fs::read(path.as_str()) {
             Ok(raw) => {
@@ -1720,7 +1822,7 @@ mod run_tests {
         let host = TargetSpec::host_default();
         let other = match host {
             TargetSpec::MacosArm64 => TargetSpec::LinuxArm64,
-            TargetSpec::LinuxArm64 | TargetSpec::LinuxX86_64 => TargetSpec::MacosArm64,
+            TargetSpec::LinuxArm64 | TargetSpec::LinuxX86_64 | TargetSpec::WindowsArm64 => TargetSpec::MacosArm64,
         };
         let CliAction::Run(command) = parse_args(&[
             "run", "--manifest-path", "nonexistent/Cargo.toml", "--target", other.triple(),
@@ -1780,6 +1882,7 @@ mod run_tests {
         assert!(matches!(capture_tree(&tree, None), Err(BootstrapError::Io(_))));
     }
 
+    #[cfg(not(target_os = "windows"))]
     #[test]
     fn lazy_run_reuses_disk_records_skips_cold_code_and_matches_native_status() {
         let root = std::env::temp_dir().join(format!("bootstrap-jit-{}", std::process::id()));

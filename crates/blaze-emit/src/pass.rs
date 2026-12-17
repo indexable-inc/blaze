@@ -195,8 +195,8 @@ struct Patch {
 /// How a C-variadic function's `va_start` initializes its `VaList` (pass/target.rs).
 #[derive(Clone, Copy)]
 pub(super) enum VaStart {
-    /// Apple arm64 (`Os::MacOs`): `blaze.va_start() -> ptr` returns `fp + stack_off`.
-    Apple { stack_off: u32 },
+    /// Apple and Windows ARM64: `blaze.va_start() -> ptr` returns `fp + stack_off`.
+    Ptr { stack_off: u32 },
     /// Linux AAPCS64 (`Os::Linux`): `blaze.va_start_aapcs64(dst: ptr)` populates the 32-byte
     /// `VaListInner` `{ stack, gr_top, vr_top, gr_offs, vr_offs }` from the prologue's 192-byte
     /// register save area at `sp + save_at`.
@@ -310,7 +310,9 @@ struct Pass<'a, 'c, A: Allocator> {
     /// For a C-variadic fn definition, how `blaze.va_start` / `blaze.va_start_aapcs64`
     /// initializes the trailing `VaList` (pass/target.rs). `None` for non-variadic functions.
     va_start: Option<VaStart>,
-    /// Exact byte length of this function's incoming stacked parameter area (`[fp + 16 ..]`),
+    /// Offset from FP to entry SP, including the saved FP/LR and any Windows register homes.
+    entry_sp: u32,
+    /// Exact byte length of this function's incoming stacked parameter area,
     /// computed from the prologue's `Nsaa` walk. A `tail_call` with stacked arguments reuses
     /// this caller-allocated area in place whenever `callee_nsaa.end() <= incoming_stack_bytes`.
     incoming_stack_bytes: u32,
@@ -503,12 +505,19 @@ pub(crate) fn run<A: Allocator>(
     if view.head.ptr_bits != 64 {
         return Err(EmitError::Signature { why: "a target whose pointers are not 64 bits" });
     }
+    if isa.os == crate::Os::Windows && isa.arch != crate::Arch::Arm64 {
+        return Err(EmitError::Signature { why: "Windows on a non-ARM64 target" });
+    }
     let Some(&sig_rec) = view.sigs.get(idx(view.head.sig)) else {
         return Err(EmitError::Signature { why: "no signature row" });
     };
     let sig = view.sig(SigId(view.head.sig));
     let is_naked = (view.head.attrs & blaze_lir::func::FnAttrs::NAKED) != 0;
     let is_variadic = sig_rec.bits & SigRec::VARIADIC != 0;
+    let windows_variadic = isa.os == crate::Os::Windows && is_variadic;
+    if is_naked && windows_variadic {
+        return Err(EmitError::Signature { why: "a naked Windows ARM64 variadic definition" });
+    }
     if !is_naked {
         check_sig(view, isa, sig_rec, sig.params, sig.rets)
             .map_err(|why| EmitError::Signature { why })?;
@@ -587,6 +596,7 @@ pub(crate) fn run<A: Allocator>(
         block: Block(0),
         far: reach::Far::new(reach, view, scratch),
         va_start: None,
+        entry_sp: if windows_variadic { 16 + 64 } else { 16 },
         incoming_stack_bytes: 0,
     }, Pass::free);
     let pass = &mut *guarded_pass;
@@ -623,8 +633,18 @@ pub(crate) fn run<A: Allocator>(
     }
 
     // The prologue; the frame's size is patched in at the end, when the staging is known.
-    pass.put(enc::stp_pre(FP, LR, SP, -16));
+    let entry_sp = pass.entry_sp;
+    pass.put(enc::stp_pre(FP, LR, SP, -(entry_sp as i32)));
     pass.put(enc::add_imm(FP, SP, 0, false));
+    if windows_variadic {
+        // Microsoft's ARM64 ABI, "Addendum: Variadic functions": the first 64 bytes
+        // of the argument sequence arrive in x0..x7. Save them immediately below the
+        // caller's SP so a single va_list pointer also reaches the stacked arguments.
+        pass.put(enc::stp_off(0, 1, FP, 16));
+        pass.put(enc::stp_off(2, 3, FP, 32));
+        pass.put(enc::stp_off(4, 5, FP, 48));
+        pass.put(enc::stp_off(6, 7, FP, 64));
+    }
     let frame_at = pass.here();
     pass.put(enc::sub_imm(SP, SP, 0, true));
     pass.put(enc::sub_imm(SP, SP, 0, false));
@@ -660,9 +680,8 @@ pub(crate) fn run<A: Allocator>(
     }
     // The parameters arrive in x0..x7, their bits above the width unspecified; an `sret`
     // pointer in x8, a `byval` one as the next integer parameter.
-    // A float in the next `v` register, an `i128` in an even pair (`Regs`); past the
-    // registers, the caller's stacked area at `x29 + 16` (pass/stack.rs).
-    let mut regs = Regs::new(isa.os);
+    // The caller's stacked area starts at `fp + entry_sp` (pass/stack.rs).
+    let mut regs = Regs::parameters(isa.os, is_variadic);
     let mut nsaa = stack::Nsaa::new(isa.os);
     for (inst, param) in view.params(Block(0)).zip(sig.params) {
         let ty = view.ty(inst_value(inst)?);
@@ -685,7 +704,7 @@ pub(crate) fn run<A: Allocator>(
                 }
             },
         };
-        let width = pass.width(ty).ok_or(EmitError::Signature {
+        let width = pass.cell_bits(ty).ok_or(EmitError::Signature {
             why: "an entry parameter that is not an integer, a pointer, an `f32`, an `f64` or an `i128`",
         })?;
         match width < 64 {
@@ -710,7 +729,8 @@ pub(crate) fn run<A: Allocator>(
                     vr_offs: -((8 - nsrn) * 16),
                 }
             }
-            None => VaStart::Apple { stack_off },
+            None if windows_variadic => VaStart::Ptr { stack_off: stack_off + 8 * regs.x.min(8) },
+            None => VaStart::Ptr { stack_off },
         });
     }
 
@@ -762,15 +782,18 @@ fn check_sig(view: View<'_>, isa: Isa, rec: SigRec, params: &[ParamRec], rets: &
     if Conv::from_byte(rec.conv) != Some(Conv::C) {
         return Err("a calling convention other than the target's C one");
     }
-    // A variadic signature's `params` are its declared ones, checked below as any; a call's
-    // values past them are placed by pass/variadic.rs; a variadic definition is refused in
-    // `emit` (`variadic::VARIADIC_DEFINITION`).
+    let variadic = rec.bits & SigRec::VARIADIC != 0;
+    if isa.os == crate::Os::Windows && variadic && params.iter().any(|p| {
+        ParamKind::from_byte(p.kind) == Some(ParamKind::Byval) || matches!(Ty(p.ty), Ty::F16 | Ty::F128)
+    }) {
+        return Err("a Windows ARM64 variadic signature with byval, f16 or f128 parameters");
+    }
     let srets = params.iter().filter(|it| ParamKind::from_byte(it.kind) == Some(ParamKind::Sret)).count();
     if srets > 1 {
         return Err("more than one `sret` parameter");
     }
     // Past the registers, the stacked area (pass/stack.rs), bounded by one `sub sp` pair.
-    let mut regs = Regs::new(isa.os);
+    let mut regs = Regs::parameters(isa.os, variadic);
     let mut nsaa = stack::Nsaa::new(isa.os);
     for param in params.iter().filter(|it| ParamKind::from_byte(it.kind) != Some(ParamKind::Sret)) {
         if regs.next(Ty(param.ty)).is_none() && nsaa.place(Ty(param.ty)).is_none() {
@@ -848,16 +871,22 @@ pub(crate) struct Regs {
     /// (measured: num_tests.rs, the host's `extern "C" fn(u128, u64, u128)` passes the second
     /// `u128` in `x3:x4` on macOS).
     even: bool,
+    /// Windows ARM64 variadic arguments, including named floats, use only x0..x7.
+    integer_only: bool,
 }
 
 impl Regs {
     pub(crate) fn new(os: crate::Os) -> Regs {
-        Regs { x: 0, v: 0, even: os != crate::Os::MacOs }
+        Self::parameters(os, false)
+    }
+
+    pub(crate) fn parameters(os: crate::Os, variadic: bool) -> Regs {
+        Regs { x: 0, v: 0, even: os != crate::Os::MacOs, integer_only: variadic && os == crate::Os::Windows }
     }
 
     /// The place of the next value of `ty`, or `None` past `x7` or `v7` (the stack).
     pub(crate) fn next(&mut self, ty: Ty) -> Option<Loc> {
-        if let Some(w) = FloatWidth::of(ty) {
+        if !self.integer_only && let Some(w) = FloatWidth::of(ty) {
             let v = self.v;
             self.v += 1;
             return (v < 8).then_some(Loc::V(v, w));
@@ -1419,6 +1448,13 @@ impl<A: Allocator> Pass<'_, '_, A> {
         let value = inst_value(inst)?;
         let view = self.view;
         let op = view.op(inst);
+        // Neither literal code nor Windows variadic records carry landing pads.
+        if self.isa.os == crate::Os::Windows
+            && matches!(op, Op::Invoke | Op::InvokeIndirect | Op::Resume)
+            && (!self.in_record() || self.va_start.is_some())
+        {
+            return Err(unsupported(inst, op, "Windows ARM64 unwinding requires a non-variadic record"));
+        }
         let flags = view.flags(inst);
         // Promises and hints only allow UB or say nothing, so they are dropped; a meaning must
         // be honoured. `volatile` on a load or store is: each is exactly one access of its
@@ -1994,7 +2030,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
                     }
                 }
                 self.put(enc::add_imm(SP, FP, 0, false));
-                self.put(enc::ldp_post(FP, LR, SP, 16));
+                self.put(enc::ldp_post(FP, LR, SP, self.entry_sp as i32));
                 self.put(enc::ret());
             }
             Op::Trap => {
@@ -2150,7 +2186,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
             area = copy.end;
         }
         self.byval_most = self.byval_most.max(area);
-        let mut regs = Regs::new(isa.os);
+        let mut regs = Regs::parameters(isa.os, variadic);
         let mut nsaa = stack::Nsaa::new(isa.os);
         let mut stacked = with alloc = scratch { scratch_vec(cap::Vec::<stack::StackedArg>::new()) };
         let mut copy = copies.as_slice().iter();
@@ -2195,8 +2231,8 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 (None, Loc::V(v, w)) => self.v_out(v, arg, w),
             }
         }
-        // The `...` values (pass/variadic.rs): on Linux into the registers after the named
-        // ones; on Apple (and on Linux past x7/v7) into the outgoing area, opened and filled
+        // The `...` values (pass/variadic.rs): on Linux and Windows into the registers after
+        // the named ones. On Apple or past the registers, into the outgoing area, opened and filled
         // HERE, before the callee is loaded: the record's call site `adrp x16; ldr x16; blr x16`
         // has nothing between its words (pass/sites.rs, `import_callee`). While the area is
         // open every cell is `area` bytes higher above `sp`.
@@ -2312,11 +2348,11 @@ impl<A: Allocator> Pass<'_, '_, A> {
             return Err(unsupported(inst, op, "a stacked tail-call argument"));
         }
         // Write stacked tail-call arguments into the caller's incoming stacked parameter area
-        // (`[fp + 16 + slot.at]`) BEFORE loading register arguments (`x0..x8`/`v0..v7`) or `x16`,
+        // (`[fp + entry_sp + slot.at]`) BEFORE loading register arguments (`x0..x8`/`v0..v7`) or `x16`,
         // because every caller parameter was copied to its own cell in the prologue (`sp < fp`)
         // and `x9`/`FAR` are free here.
         for sarg in stacked_args.as_slice().iter() {
-            let from_u32 = 16u32
+            let from_u32 = self.entry_sp
                 .checked_add(sarg.slot.at)
                 .ok_or(EmitError::TooLarge { what: "a stacked tail-call argument's offset" })?;
             let Ok(from) = i32::try_from(from_u32) else {
@@ -2362,7 +2398,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
         }
         self.load_callee(op, callee, 0);
         self.put(enc::add_imm(SP, FP, 0, false));
-        self.put(enc::ldp_post(FP, LR, SP, 16));
+        self.put(enc::ldp_post(FP, LR, SP, self.entry_sp as i32));
         self.put(enc::br(X16));
         Ok(())
     }

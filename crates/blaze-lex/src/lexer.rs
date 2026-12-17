@@ -147,7 +147,8 @@ impl Iterator for Tokens<'_> {
             }
         }
         let mut end = start.saturating_add(u32::MAX.widen_to::<usize>()).min(self.cursor.pos);
-        while !self.cursor.text.is_char_boundary(end) {
+        // A split can cross at most three UTF-8 continuation bytes.
+        while end > start && !self.cursor.text.is_char_boundary(end) {
             end -= 1;
         }
         let len = u32::try_from(end - start).unwrap_or(u32::MAX);

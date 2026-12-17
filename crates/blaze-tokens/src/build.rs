@@ -296,7 +296,10 @@ impl<'b> TokensBuilder<'b> {
             size_of_val(self.nodes.as_slice()),
             size_of_val(self.groups.as_slice()),
         ];
-        let payload = columns.iter().copied().fold(0usize, usize::saturating_add);
+        let mut payload = 0usize;
+        for &bytes in &columns {
+            payload = payload.saturating_add(bytes);
+        }
         let overhead = blaze_format_core::HEADER_LEN + size_of::<TokensRoot>()
             + (columns.len() + 1) * (blaze_format_core::ALIGN - 1);
         if payload > crate::form::at(i32::MIN.unsigned_abs())

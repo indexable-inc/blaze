@@ -71,41 +71,38 @@ fn slice_token_span<'a>(view: ZirView<'a>, first: usize, last: usize) -> Option<
     Some(text)
 }
 
-/// Reject truncated instruction columns and invalid parser words before reading a clause.
+/// Reject truncated instruction columns before reading clauses.
+fn clause_body(view: ZirView<'_>, item: ItemIdx, expected: ItemKind) -> Option<RangeU32> {
+    let idx = usize::try_from(item.0).ok()?;
+    if ItemKind::from_byte(*view.item_kind.get(idx)?) != Some(expected) {
+        return None;
+    }
+    let body = *view.item_body_range.get(idx)?;
+    let range = body.as_range();
+    view.tags.get(range.clone())?;
+    view.data.get(range.clone())?;
+    view.inst_item.get(range.clone())?;
+    view.inst_tokens.get(range)?;
+    Some(body)
+}
+
 /// The checked word slice bounds all subsequent cursor and depth increments.
-fn clauses<'a>(
-    view: ZirView<'a>, item: ItemIdx, expected: ItemKind,
-) -> impl Iterator<Item = (ZirInst, RangeU32, usize, &'a [u32])> {
-    let body = (|| {
-        let Ok(idx) = usize::try_from(item.0) else { return None };
-        if ItemKind::from_byte(*view.item_kind.get(idx)?) != Some(expected) {
-            return None;
-        }
-        let body = *view.item_body_range.get(idx)?;
-        let range = body.as_range();
-        view.tags.get(range.clone())?;
-        view.data.get(range.clone())?;
-        view.inst_item.get(range.clone())?;
-        view.inst_tokens.get(range)?;
-        Some(body.start..body.end)
-    })();
-    body.into_iter().flatten().filter_map(move |inst| {
-        let Ok(i) = usize::try_from(inst) else { return None };
-        if *view.inst_item.get(i)? != item.0
-            || ZirTag::from_byte(*view.tags.get(i)?) != Some(ZirTag::Syntax)
-            || *view.data.get(i)? & 0xffff != u64::from(u16::from(K::SPEC_CLAUSE))
-        {
-            return None;
-        }
-        let toks = *view.inst_tokens.get(i)?;
-        let range = toks.as_range();
-        let words = view.raw_tokens.get(range.clone())?;
-        view.token_ranges.get(range.clone())?;
-        if !words.iter().copied().all(crate::body::valid_word) {
-            return None;
-        }
-        Some((ZirInst(inst), toks, range.start, words))
-    })
+fn clause<'a>(view: ZirView<'a>, item: ItemIdx, inst: u32) -> Option<(ZirInst, RangeU32, usize, &'a [u32])> {
+    let i = usize::try_from(inst).ok()?;
+    if *view.inst_item.get(i)? != item.0
+        || ZirTag::from_byte(*view.tags.get(i)?) != Some(ZirTag::Syntax)
+        || *view.data.get(i)? & 0xffff != u64::from(u16::from(K::SPEC_CLAUSE))
+    {
+        return None;
+    }
+    let toks = *view.inst_tokens.get(i)?;
+    let range = toks.as_range();
+    let words = view.raw_tokens.get(range.clone())?;
+    view.token_ranges.get(range.clone())?;
+    if !words.iter().all(|&word| crate::body::valid_word(word)) {
+        return None;
+    }
+    Some((ZirInst(inst), toks, range.start, words))
 }
 
 /// Validates a qualified dotted Lean 4 theorem path (e.g. `BlazeLir.LawfulTraits.nat_ord_refl`),
@@ -146,8 +143,10 @@ pub fn extract_trait_laws<'a>(
     if view.extensions.is_none() {
         return CapVec::new();
     }
+    let Some(body) = clause_body(view, trait_item, ItemKind::Trait) else { return CapVec::new() };
     let mut out = crate::scratch::vector::<ZirTraitLaw<'a>>(alloc);
-    for (inst, toks, start, words) in clauses(view, trait_item, ItemKind::Trait) {
+    for row in body.start..body.end {
+        let Some((inst, toks, start, words)) = clause(view, trait_item, row) else { continue };
         let end = toks.as_range().end;
         if words.len() < 6 {
             continue;
@@ -258,8 +257,10 @@ pub fn extract_impl_proofs<'a>(
     if view.extensions.is_none() {
         return CapVec::new();
     }
+    let Some(body) = clause_body(view, impl_item, ItemKind::Impl) else { return CapVec::new() };
     let mut out = crate::scratch::vector::<ZirImplProof<'a>>(alloc);
-    for (inst, toks, start, words) in clauses(view, impl_item, ItemKind::Impl) {
+    for row in body.start..body.end {
+        let Some((inst, toks, start, words)) = clause(view, impl_item, row) else { continue };
         let end = toks.as_range().end;
         if words.len() < 5 {
             continue;

@@ -112,6 +112,7 @@ typedef struct MbClosureRec {
     size_t enclosing_using_count;
     bool shared_call;
     MbType *map_err_hint;
+    MbType *result_ok_hint;
     MbType *result_error_hint;
     bool synthesized;
 } MbClosureRec;
@@ -2365,6 +2366,7 @@ static MbType *specialize_param_type(MbArena *arena, const MbGenericParam *gp, M
         MbType *cp = (MbType *)mb_arena_alloc(arena, sizeof(MbType), 8u);
         *cp = *arg;
         cp->prim = gp->const_ty->prim;
+        cp->const_is_bool = cp->prim == MB_PRIM_BOOL;
         return cp;
     }
     return arg;
@@ -2818,7 +2820,9 @@ static int32_t instantiate_enum_inner(
             }
         } else if (bt->kind == MB_TY_SLICE && bt->inner != NULL) {
             int32_t vti = find_prelude_struct_tmpl(r, mb_str_from_cstr("Vec"));
-            cloned->variants[0].tuple_tys[0] = bt;
+            /* Borrowed stores &[T]. Matching &mut Cow must borrow the
+             * stored slice descriptor, so keep the outer reference. */
+            cloned->variants[0].tuple_tys[0] = make_slice_ty(r, bt->inner, false, use_span);
             if (vti >= 0) {
                 MbStr vname;
                 int32_t vsi = instantiate_struct(r, vti, &bt->inner, 1u, use_span, &vname);
@@ -3677,6 +3681,7 @@ static bool builtin_iterator_name(MbStr sn) {
         (sn.len > 9u && memcmp(sn.ptr, "IterMap__", 9u) == 0) ||
         (sn.len > 12u && memcmp(sn.ptr, "IterFilter__", 12u) == 0) ||
         (sn.len > 15u && memcmp(sn.ptr, "IterFilterMap__", 15u) == 0) ||
+        (sn.len > 14u && memcmp(sn.ptr, "IterMapWhile__", 14u) == 0) ||
         (sn.len > 15u && memcmp(sn.ptr, "IterEnumerate__", 15u) == 0) ||
         (sn.len > 10u && memcmp(sn.ptr, "IterTake__", 10u) == 0) ||
         (sn.len > 10u && memcmp(sn.ptr, "IterSkip__", 10u) == 0) ||
@@ -6368,6 +6373,16 @@ static int32_t lookup_method_opt_inner(
 
     r->block_imports = call_imports;
     r->block_import_owner = call_owner;
+
+    /* Indexing probes for container accessors without an explicit method
+       call. Only inherent accessors describe the container's storage. A
+       trait can offer an unrelated byte view, even one implemented by
+       indexing the receiver. Check this before reusing a cached method. */
+    if (call == NULL && qual == NULL && r->cur_trait_hint.len == 0u &&
+        !require_self && inherent_match_count == 0u &&
+        (mb_str_eq_cstr(method_name, "as_slice") || mb_str_eq_cstr(method_name, "as_mut_slice"))) {
+        return -1;
+    }
 
     /* Different contexts on one owner (Alloc/Bump/Arena) have the same
      * receiver and return type. Qualify before consulting the method cache,
@@ -9452,7 +9467,12 @@ static bool resolve_closure_body(MbResolver *r, int32_t closure_id, MbType *cons
         fn->ret_ty = ret_hint;
     } else if (ret_hint != NULL) {
         MbType *args[2];
-        if (enum_infer_args(r, ret_hint, args) == 2u) { cl->result_error_hint = args[1]; }
+        if (enum_infer_args(r, ret_hint, args) == 2u) {
+            /* or_else supplies an inference-owned Result. A plain success
+             * hint from ? must leave the closure's own branch join intact. */
+            if (enum_infer(r, ret_hint) != NULL) { cl->result_ok_hint = args[0]; }
+            cl->result_error_hint = args[1];
+        }
     }
 
     /* Wrapper block holds cloned closure body; captures bind directly to `self->cap` in resolve_fn_body */
@@ -9476,6 +9496,7 @@ static bool resolve_closure_body(MbResolver *r, int32_t closure_id, MbType *cons
     rec.mod_id = cl->mod_id;
     rec.self_ty = make_named_ty(r, st->name, cl->struct_idx, false, false, ce->span);
     rec.self_ty->closure_id = closure_id;
+    fn->impl_target_ty = rec.self_ty;
     rec.outer_self_ty = cl->outer_self_ty;
     rec.block_imports = cl->block_imports;
     rec.body_resolved = false;
@@ -13611,6 +13632,9 @@ static bool wrap_auto_deref(MbResolver *r, MbExpr *access, int32_t fi, bool rece
     call->is_auto_deref = true;
     if (!resolve_using_for_call(r, call, fn)) { return false; }
     access->lhs = call;
+    /* Retry lookup with the representation of the Deref result. A slice
+       is a value here even if the original receiver was a pointer. */
+    access->receiver_is_ptr = false;
     return true;
 }
 
@@ -15229,7 +15253,7 @@ static MbType *lookahead_expr_type(MbResolver *r, const MbExpr *e) {
                 return lookahead_expr_type(r, e->args[0]->lhs);
             }
             if ((mb_str_eq_cstr(e->name, "and_then") || mb_str_eq_cstr(e->name, "map") ||
-                 mb_str_eq_cstr(e->name, "map_err")) &&
+                 mb_str_eq_cstr(e->name, "map_err") || mb_str_eq_cstr(e->name, "or_else")) &&
                 e->arg_count == 1u) {
                 MbType *args[2];
                 bool map_err = mb_str_eq_cstr(e->name, "map_err");
@@ -15237,9 +15261,9 @@ static MbType *lookahead_expr_type(MbResolver *r, const MbExpr *e) {
                 bool array_map = array != NULL && array->kind == MB_TY_ARRAY && mb_str_eq_cstr(e->name, "map");
                 size_t arity = array_map ? 1u : enum_infer_args(r, base, args);
                 if (array_map) { args[0] = array->inner; }
-                /* The callback consumes Err for map_err and Ok for map. Keep
+                /* The callback consumes Err for map_err/or_else and Ok for map. Keep
                  * the untouched payload separate from its inferred result. */
-                if (map_err) {
+                if (map_err || mb_str_eq_cstr(e->name, "or_else")) {
                     if (arity != 2u) { return NULL; }
                     MbType *ok = args[0];
                     args[0] = args[1];
@@ -15485,6 +15509,7 @@ static MbType *lookahead_expr_type(MbResolver *r, const MbExpr *e) {
             if (e->lhs->kind == MB_EXPR_METHOD_CALL) {
                 const MbExpr *method = e->lhs;
                 if ((mb_str_eq_cstr(method->name, "map_err") ||
+                     mb_str_eq_cstr(method->name, "or_else") ||
                      mb_str_eq_cstr(method->name, "ok_or") ||
                      mb_str_eq_cstr(method->name, "ok_or_else")) && method->arg_count == 1u) {
                     MbType *args[2];
@@ -27763,10 +27788,10 @@ static MbType *resolve_call_expr(MbResolver *r, MbExpr *e, MbType *expected) {
                     lhs_expected = iterator_option_ty(r, args[0], e->span);
                 }
             }
-            if (mb_str_eq_cstr(e->name, "map_err")) {
+            if (mb_str_eq_cstr(e->name, "map_err") || mb_str_eq_cstr(e->name, "or_else")) {
                 MbType *args[2];
                 if (enum_infer_args(r, expected, args) == 2u && args[0] != NULL) {
-                    /* Mapping the error leaves the success payload unchanged. */
+                    /* Both methods leave the success payload unchanged. */
                     lhs_expected = result_success_hint(r, args[0], e->span);
                 }
             }
@@ -29505,9 +29530,13 @@ static MbType *resolve_call_expr(MbResolver *r, MbExpr *e, MbType *expected) {
                         callback = get_fn(r, (size_t)e->resolved_fn_idx)->item;
                         if (callback->param_count != 1u || !mb_type_eq(callback->params[0].ty, character) ||
                             !mb_type_eq(callback->ret_ty, boolean)) {
-                            r_error(r, e->args[0]->span, "str boundary predicate must take char and return bool");
+                            r_error(r, e->args[0]->span, "str pattern predicate must take char and return bool");
                             return NULL;
                         }
+                    } else if ((pattern->kind == MB_TY_ARRAY || pattern->kind == MB_TY_SLICE) &&
+                               !mb_type_eq(pattern->inner, character)) {
+                        r_error(r, e->args[0]->span, "str character set must contain char values");
+                        return NULL;
                     }
                     if (strip || split || find) {
                         MbType *payload = split ? iterator_pair(r, str_ref, str_ref, e->span) :
@@ -31444,21 +31473,42 @@ static MbType *resolve_call_expr(MbResolver *r, MbExpr *e, MbType *expected) {
                         e->resolved_enum_idx = e->resolved_ty->resolved_sym_idx;
                         return e->resolved_ty;
                     }
-                    if (mb_str_eq_cstr(e->name, "or") && e->arg_count == 1u) {
+                    if ((mb_str_eq_cstr(e->name, "or") || mb_str_eq_cstr(e->name, "or_else")) &&
+                        e->arg_count == 1u) {
+                        bool lazy = mb_str_eq_cstr(e->name, "or_else");
+                        MbType *ret;
                         MbType *args[2] = { NULL, NULL };
                         if (enum_infer_args(r, expected, args) != 2u) { args[1] = NULL; }
                         args[0] = ok_t;
                         MbType *hint = make_inferred_enum(r, NULL, find_prelude_enum_tmpl(r, mb_str_from_cstr("Result")),
                                                           args, 2u, e->span);
                         if (hint == NULL) { return NULL; }
-                        MbType *ret = resolve_expr(r, e->args[0], hint);
+                        if (lazy) {
+                            MbType *err = en->variants[1].tuple_tys[0];
+                            e->args[0] = wrap_callable_as_closure(r, e->args[0], 1u);
+                            MbType *callback = resolve_callback_expr(r, e->args[0], &err, 1u, hint);
+                            if (callback == NULL) { return NULL; }
+                            if (callback->closure_id < 0) {
+                                r_error(r, e->args[0]->span, "Result::or_else requires a callable");
+                                return NULL;
+                            }
+                            if (!synthesize_closure_fn_ret(r, callback->closure_id, &err, 1u, hint)) { return NULL; }
+                            MbClosureRec *closure = get_closure(r, (size_t)callback->closure_id);
+                            e->resolved_closure_call_id = closure->id;
+                            e->resolved_fn_idx = closure->fn_idx;
+                            ret = get_fn(r, (size_t)closure->fn_idx)->item->ret_ty;
+                        } else {
+                            ret = resolve_expr(r, e->args[0], hint);
+                        }
                         if (ret == NULL) { return NULL; }
                         if (enum_infer_args(r, ret, args) != 2u || args[0] == NULL ||
                             ret->resolved_sym_idx < 0 || !mb_type_eq(ok_t, args[0])) {
-                            r_error(r, e->args[0]->span, "Result::or requires a Result with the receiver's success type");
+                            r_error(r, e->args[0]->span, lazy
+                                ? "Result::or_else callback must return Result with the receiver's success type"
+                                : "Result::or requires a Result with the receiver's success type");
                             return NULL;
                         }
-                        e->rt_method = MB_RT_RES_OR;
+                        e->rt_method = lazy ? MB_RT_RES_OR_ELSE : MB_RT_RES_OR;
                         e->resolved_enum_idx = ret->resolved_sym_idx;
                         e->resolved_ty = ret;
                         return ret;
@@ -33889,7 +33939,8 @@ static MbType *resolve_call_expr(MbResolver *r, MbExpr *e, MbType *expected) {
                             return NULL;
                         }
                         cargs[0] = acc_t;
-                        cargs[1] = make_ref_ty(r, st->fields[0].ty->inner, false, e->span);
+                        cargs[1] = iter_type_is(st->name, "CopiedIter") ? el_inner
+                                   : make_ref_ty(r, el_inner, false, e->span);
                         if (!synthesize_closure_fn(r, ft->closure_id, cargs, 2u)) { return NULL; }
                         e->rt_method = MB_RT_ITER_FOLD;
                         e->resolved_closure_call_id = ft->closure_id;
@@ -38225,7 +38276,8 @@ static bool resolve_fn_body_inner(MbResolver *r, size_t fn_idx) {
     r->deferred_ret_none_count = 0u;
     r->cur_closure_inferred_err_ty = fn->is_closure_fn
         ? get_closure(r, (size_t)fn->closure_id)->result_error_hint : NULL;
-    r->cur_closure_inferred_ok_ty = NULL;
+    r->cur_closure_inferred_ok_ty = fn->is_closure_fn
+        ? get_closure(r, (size_t)fn->closure_id)->result_ok_hint : NULL;
     r->inferred_return = NULL;
     r->inferred_return_ctor = NULL;
     r->deferred_tries = NULL;
@@ -38304,11 +38356,19 @@ static bool resolve_fn_body_inner(MbResolver *r, size_t fn_idx) {
             MbExpr *ctor = NULL;
             unsigned kind = branch_enum_ctor(r, fn->body, &ctor);
             if (kind == 1u || kind == 2u) {
-                MbType *args[2] = { NULL, NULL };
+                MbType *args[2] = { r->cur_closure_inferred_ok_ty, NULL };
                 int32_t tmpl = find_enum_tmpl_in(r, 0, mb_str_from_cstr("Result"));
                 if (tmpl >= 0) {
                     body_hint = make_inferred_enum(r, NULL, tmpl, args, 2u, fn->span);
                     if (body_hint == NULL) { goto restore_fail; }
+                }
+            } else if (r->cur_closure_inferred_ok_ty != NULL) {
+                /* Only direct calls need the receiver hint for generic
+                 * constructors. Match and if infer a shared Result from their arms. */
+                const MbExpr *tail = fn->body;
+                while (tail != NULL && tail->kind == MB_EXPR_BLOCK) { tail = tail->tail; }
+                if (tail != NULL && (tail->kind == MB_EXPR_CALL || tail->kind == MB_EXPR_METHOD_CALL)) {
+                    body_hint = result_success_hint(r, r->cur_closure_inferred_ok_ty, fn->span);
                 }
             }
         }

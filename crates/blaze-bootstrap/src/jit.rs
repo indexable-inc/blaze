@@ -1555,7 +1555,7 @@ mod tests {
     }
 
     impl FnCodeCache for PausedCache {
-        fn get<'a>(&self, _key: &FnCacheKey, _alloc: Alloc<'a>) -> Option<Buffer<'a, u8>> {
+        fn get<'a>(&self, _key: &FnCacheKey, _alloc: Alloc<'a>) -> Option<(Buffer<'a, u8>, usize)> {
             if self.misses.fetch_add(1, Ordering::Relaxed) == 0 {
                 self.entered.send(()).unwrap();
                 // Let a lock regression fail the waiter assertion instead of

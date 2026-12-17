@@ -642,11 +642,11 @@ pub(crate) fn cycle(units: &[Unit<'_>], alloc: Alloc<'_>) -> Result<Option<UnitI
         Active,
         Done,
     }
-    let mut visits = try_scratch_capacity(units.len(), alloc)?;
+    let mut visits: Scratch<'_, Cell<Visit>> = try_scratch_capacity(units.len(), alloc)?;
     with alloc = alloc {
         visits.values_mut().try_resize(units.len(), Cell::new(Visit::Unseen))?;
     }
-    let mut stack = scratch(alloc);
+    let mut stack: Scratch<'_, (&Cell<Visit>, core::slice::Iter<'_, UnitDep<'_>>, Option<UnitId>)> = scratch(alloc);
     for (unit, root) in units.iter().zip(visits.iter()) {
         if matches!(root.get(), Visit::Done) {
             continue;

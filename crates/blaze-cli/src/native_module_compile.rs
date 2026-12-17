@@ -7640,7 +7640,7 @@ fn emit_native_from_records<'a, 'p>(
                 None => (!roots.is_empty()).then(|| roots.root(0).tabled),
             };
             let entry = entry_of_roots(&roots);
-            let personality = roots.head().personality;
+            let personality = roots.head().personality.map(|p| p.symbol());
             (entry, personality, maker_entry, roots.maker_start, None, None)
         }
         NativeArtifact::ProcMacro { shim: shim_crate, crate_key } => {

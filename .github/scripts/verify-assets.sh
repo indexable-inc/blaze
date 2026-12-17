@@ -12,7 +12,13 @@ for file in "${files[@]}"; do
   }
 done
 case "$1" in
-  release) count=50 ;;
+  release)
+    case "$RELEASE_WINDOWS_ARM64" in
+      false) count=50 ;;
+      true) count=61 ;;
+      *) exit 1 ;;
+    esac
+    ;;
   bootstrap) count=7 ;;
   *) exit 1 ;;
 esac

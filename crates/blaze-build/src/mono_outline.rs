@@ -220,7 +220,7 @@ pub(crate) fn lower_region<A: Allocator + Copy>(
         return Err(malformed("an outlined helper with generic arguments"));
     }
     if target.owner != body.owner
-        || !matches!(target.caps, UsingCapList::EMPTY | UsingCapList::CALLER_LOCATION)
+        || (target.caps != UsingCapList::EMPTY && target.caps != UsingCapList::CALLER_LOCATION)
         || (sig.tracks_caller() && !target.caps.tracks_caller())
     {
         return Err(malformed("an outlined helper with a mismatched owner or capability ABI"));

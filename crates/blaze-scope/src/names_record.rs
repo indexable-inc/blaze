@@ -1087,7 +1087,7 @@ impl<'m> NamesRecord<'m> {
         }
         let start = self.head.chains_at.checked_add(first.checked_mul(KEY)?)?;
         let slice = bytes.get(start..start.checked_add(len.checked_mul(KEY)?)?)?;
-        let words = blaze_own::pod::must_cast_slice(slice);
+        let words = blaze_own::pod::must_cast_slice::<u8, [u8; KEY]>(slice);
         Some((first, ItemKey::slice_of(words)))
     }
 

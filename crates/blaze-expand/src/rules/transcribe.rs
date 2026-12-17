@@ -737,8 +737,8 @@ fn repeat_len<B: Values>(
     ops: &[Op],
     concat: &[ConcatElem],
 ) -> Result<u32, CallError> {
-    let mut length = None;
-    let mut constrain = |binder, name| {
+    let mut length: Option<(DefTok, u32)> = None;
+    let mut constrain = |binder: u32, name: DefTok| -> Result<(), CallError> {
         if binder == NONE {
             return Ok(());
         }

@@ -933,7 +933,10 @@ pub(crate) fn by_item_key<'s, 'b, V>(
     map: &'s HashMap<ItemKey, V, Alloc<'_>>,
     alloc: Alloc<'b>,
 ) -> GuardedVec<'b, (&'s ItemKey, &'s V)> {
-    let mut rows = GuardedVec::from_iter_in(map.iter(), alloc);
+    let mut rows = GuardedVec::<(&ItemKey, &V)>::with_capacity_in(map.len(), alloc);
+    for row in map.iter() {
+        rows.push(row);
+    }
     rows.sort_unstable_by_key(|&(key, _)| *key);
     rows
 }
@@ -1101,6 +1104,32 @@ impl<'a> CrateNames<'a> {
             At::File(file) => self.files.get(u32_to_usize(file)).map(|f| (f.text, &f.outline)),
             At::Expansion(call) => self.expansions.get(&call).and_then(|e| e.made).map(|m| (m.text, &m.outline)),
         }
+    }
+
+    /// The extern block declaring an item, including one emitted by a macro call in the block.
+    /// ABI and link attributes are properties of the same block.
+    pub(crate) fn foreign_block_site(&self, mut at: At, mut idx: ItemIndex) -> Result<Option<(At, ItemIndex)>, &'static str> {
+        // Bounded by expansion count + 1 so even a malformed cycle cannot loop forever (rule 18).
+        for _ in 0..=self.expansions.len() {
+            let (_, outline) = self.outline_at(at).ok_or("missing enclosing declaration outline")?;
+            let entry = outline.items().get(idx.at()).ok_or("missing enclosing declaration outline")?;
+            if let Some(parent) = entry.parent {
+                let block = outline.items().get(parent.at()).ok_or("missing enclosing declaration outline")?;
+                return Ok(matches!(block.detail, blaze_surface::ItemDetail::ExternBlock { .. }).then_some((at, parent)));
+            }
+            let At::Expansion(call) = at else {
+                return Ok(None);
+            };
+            let Some(place) = self.tables.calls.get(&call).and_then(|src| src.place) else {
+                return Ok(None);
+            };
+            let Some(parent_at) = place.text else {
+                return Ok(None);
+            };
+            at = parent_at;
+            idx = place.item;
+        }
+        Ok(None)
     }
 
     /// The module path of `module` (`krate::a::b`), walked or made.
@@ -1293,7 +1322,11 @@ impl<'a> Names<'a> {
 
     /// Every item with text of `krate` in key order: its key, its module, its place.
     pub fn items(&self, krate: usize) -> impl Iterator<Item = (ItemKey, ItemKey, Place)> + '_ {
-        self.crates.get(krate).into_iter().flat_map(move |&c| by_item_key(&c.tables.texts, self.alloc))
+        let rows = match self.crates.get(krate) {
+            Some(c) => by_item_key(&c.tables.texts, self.alloc),
+            None => GuardedVec::<(&ItemKey, &(ItemText<'a>, At))>::new_in(self.alloc),
+        };
+        rows.into_iter()
             .map(move |(&key, (text, at))| (key, text.module, Place { krate, at: *at, item: text.item }))
     }
 
@@ -2101,7 +2134,7 @@ pub(crate) fn resolve_one_with<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
     par.stage(crate::task::Stage::Decls);
     let at = low.at.as_slice();
     let krate = input.key;
-    let validate = |i: usize, d: &DeclsBuilder<&'a str>, home: Bump<'a>| {
+    let validate = |i: usize, d: &DeclsBuilder<&'a str>, home: Bump<'a>| -> Result<ModuleInfo<&'a str>, RecordError> {
         let Some((module, info)) = module_info(krate, &tree, i) else {
             return Err(RecordError::NotRead(FormatError::Invalid { at: 0, what: "invalid module or parent index" }));
         };
@@ -2807,7 +2840,7 @@ pub fn solve_held_body_scratch<'a, S: SourceTexts<'a>>(
         let seen = |_: ItemKey, _: &str| {};
         let scratch = |_: &mut dyn FnMut(Arena<'_>)| crate::task::Scratch::Kept;
         let cx = FillCx { base: &base, run: &run, facts: Facts { base: &base, run: &run }, mark: &mark, part: &part, seen: &seen, scratch: &scratch };
-        make_blocks(&base, &run, core::slice::from_ref(&body.src), BlockSource::of(body.writer), alloc, None, None::<(&crate::task::Serial, _)>);
+        make_blocks(&base, &run, core::slice::from_ref(&body.src), BlockSource::of(body.writer), alloc, None, None::<(&crate::task::Serial, Bump<'_>)>);
         let mut outermost: GuardedVec<'a, ItemKey> = GuardedVec::new_in(alloc);
         run.block_places.for_each_entry(|&k, &p| {
             if p == body.src.place {
@@ -2836,7 +2869,7 @@ pub fn solve_held_body_scratch<'a, S: SourceTexts<'a>>(
                     macros_read.borrow_mut().push((def.key, crate::asked::macro_digest(Some(*src))));
                 }
             }
-            cx.expand_call(call, def, None::<(&crate::task::Serial, _)>);
+            cx.expand_call(call, def, None::<(&crate::task::Serial, Bump<'_>)>);
         };
         let enums = crate::cells::LoggedEnums::new(&cx.facts, alloc);
         let placed = match sources.reach_plant() {
@@ -3365,7 +3398,7 @@ pub fn solve_held_body_from_records<'a, S: SourceTexts<'a>>(
                     macros_read.borrow_mut().push((def.key, crate::asked::macro_digest(Some(src))));
                 }
             }
-            cx.expand_call(call, def, None::<(&crate::task::Serial, _)>);
+            cx.expand_call(call, def, None::<(&crate::task::Serial, Bump<'_>)>);
         };
         let record_enums = RecordEnumNames { names: host.names, run: &run };
         let enums = crate::cells::LoggedEnums::new(&record_enums, alloc);
@@ -4248,7 +4281,7 @@ fn bind_blaze_prelude<'a>(
         if !exported && tree.modules.iter().any(|m| m.parent == Some(0) && m.name == Some(source)) {
             pos = pos.checked_add(1).ok_or(TreeRecordError::TooLong { what: "Blaze prelude import position" })?;
             let path = crate::task::to_path(false, &["crate", source, name], krate, alloc);
-            let leaf = UseForm::Named { rename: Rename::Same, types_only: false };
+            let leaf: UseForm<&str> = UseForm::Named { rename: Rename::Same, types_only: false };
             with alloc = alloc {
                 decls.uses.push(UseDecl { path, leaf, vis: WrittenVis::Pub, pos });
             }
@@ -8314,7 +8347,8 @@ fn expand_call<'a, 'p: 'a, S: SourceTexts<'a>>(
                 None => Where::File(file),
                 Some(_) => Where::Expansion(Loc { file, offset: 0 }),
             };
-            (at, Some(containing_dir(source.path)), source.path, moved_copies.as_deref().map(|ranges| (0, ranges)))
+            let copies: Option<(u32, &[crate::crate_roots::Copied])> = moved_copies.as_deref().map(|ranges| (0u32, ranges));
+            (at, Some(containing_dir(source.path)), source.path, copies)
         }
         None => (Where::Expansion(src.loc), run.tables.included_dir(call), calling, None),
     };
@@ -8899,7 +8933,10 @@ impl<'a, 'w> EagerDriver<'_, 'a, 'w> {
                 (None, _, _) | (Some(_), Some(_), _) | (Some(_), None, Some(_)) => None,
             };
             let which = name.and_then(BuiltinFn::of_library);
-            let is_shadowed = which.is_some() && name.map_or(false, self.shadowed);
+            let is_shadowed = match (which, name) {
+                (Some(_), Some(name)) => (self.shadowed)(name),
+                _ => false,
+            };
             let which = match (which, is_shadowed) {
                 (Some(which), false) => which,
                 (why_which, _) if self.opaque_template => {

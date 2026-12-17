@@ -6,7 +6,7 @@
 use blaze_ids::ContentId;
 use blaze_own::{Alloc, cap::Vec};
 use blaze_surface::{
-    AttrKind, AttrSpan, ErrorOrigin, Item, ItemDetail, ItemFlags, ItemIndex, Range, Rename,
+    Attr, AttrKind, AttrSpan, ErrorOrigin, Item, ItemDetail, ItemFlags, ItemIndex, Range, Rename,
     SyntaxError, WrittenVis,
 };
 use parser::SyntaxKind::{
@@ -63,14 +63,14 @@ impl<'s> OutlineScratch<'s> {
     pub fn new_in(alloc: Alloc<'s>) -> OutlineScratch<'s> {
         OutlineScratch {
             out: Outline {
-                items: vector(alloc),
+                items: vector::<Item>(alloc),
                 topology: None,
-                attrs: vector(alloc),
+                attrs: vector::<Attr>(alloc),
                 file_attrs: AttrSpan::default(),
-                errors: vector(alloc),
-                messages: vector(alloc),
-                keys: vector(alloc),
-                names: vector(alloc),
+                errors: vector::<SyntaxError>(alloc),
+                messages: vector::<u8>(alloc),
+                keys: vector::<(ItemIndex, ContentId)>(alloc),
+                names: vector::<ContentId>(alloc),
                 file_names: crate::names_digest::file_names_digest("", &[]),
                 own_flags: ItemFlags::NONE,
                 flags: ItemFlags::NONE,

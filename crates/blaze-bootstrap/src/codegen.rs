@@ -1,5 +1,5 @@
 //! Native machine-code emission (`blaze-emit`), `bzcode10` sealing (`blaze-tier`), and
-//! standalone Mach-O/ELF linking + structural verification (`blaze-export`).
+//! standalone Mach-O/ELF/PE32+ linking + structural verification (`blaze-export`).
 
 use core::cell::RefCell;
 
@@ -32,7 +32,7 @@ use blaze_typeck::ItemKey;
 
 use crate::cache::{COMPILER_CODEGEN_VERSION, FnCodeCache, compute_fn_cache_key};
 use crate::error::{BootstrapError, fmt_msg};
-use crate::front::{Binding, CompiledFn, EmitData, EntryKind, HAS_TRAPS, LazyBody};
+use crate::front::{Binding, CompiledFn, CompiledProgram, EmitData, HAS_TRAPS, LazyBody};
 use crate::guarded::Buffer;
 use crate::target::TargetSpec;
 
@@ -260,11 +260,14 @@ impl BootstrapDeclares<'_, '_> {
 
     /// Finish the escape scan before interning even the first body. A later
     /// function, a promoted constant or a vtable can expose an earlier address.
-    fn plan_shapes(&mut self, target: TargetSpec) -> Option<()> using alloc: Alloc<'_> {
+    fn plan_shapes<'s>(
+        &mut self, target: TargetSpec, output: Alloc<'s>,
+    ) -> Option<Buffer<'s, Symbol>> using alloc: Alloc<'_> {
         let abi = match target {
             TargetSpec::MacosArm64 => TargetAbi::AppleArm64,
             TargetSpec::LinuxArm64 => TargetAbi::Aapcs64,
             TargetSpec::LinuxX86_64 => TargetAbi::SysV64,
+            TargetSpec::WindowsArm64 => TargetAbi::WindowsArm64,
         };
         let mut taken = LinearGuard::new(
             cap::Vec::from_elem(false, self.program.functions.len()),
@@ -304,12 +307,24 @@ impl BootstrapDeclares<'_, '_> {
                 }
             }
         }
+        // The entry stub refers to these roots by their original symbols.
+        let is_entry = |symbol: Symbol| match self.program.entry {
+            Entry::CMain { main } | Entry::RustMain { main } => symbol == main,
+            Entry::LangStart { main, lang_start } => symbol == main || symbol == lang_start,
+            Entry::Hosted { start } => symbol == start,
+        };
+        // PE uses compact layout. Keep the escaped symbols past the lifetime of
+        // declarations so that the linker's folding pass preserves them too.
+        let mut pinned: Buffer<'s, Symbol> = Buffer::new_in(output);
         let functions = &self.program.functions;
         for (i, &escaped) in taken.iter().enumerate() {
             let f = functions.get(i)?;
+            if target == TargetSpec::WindowsArm64 && (escaped || is_entry(f.symbol)) {
+                pinned.push(f.symbol);
+            }
             if escaped {
                 self.shapes.push(Err(Refusal::AddressTaken));
-            } else if f.export_c_name.is_some() || f.symbol == self.program.entry_symbol {
+            } else if f.export_c_name.is_some() || is_entry(f.symbol) {
                 self.shapes.push(Err(Refusal::ExternallyVisible));
             } else if !f.traps.is_empty() || !f.statics.is_empty() || !f.thread_locals.is_empty()
                 || !f.vtables.is_empty() || !f.foreign.is_empty()
@@ -325,7 +340,7 @@ impl BootstrapDeclares<'_, '_> {
                 });
             }
         }
-        Some(())
+        Some(pinned)
     }
 
     fn function(&self, body: BodyId) -> Option<WorldFnId> {
@@ -357,9 +372,9 @@ fn distinct_private_definitions_share_exact_lir_without_source_text() {
     let mut functions = Buffer::new_in(alloc);
     let mut items = Map::new(MapOpts { hasher: FixedState, alloc, capacity: None });
     // Only 1 and 2 may share. Caller 3 takes the address of 0 and calls 2.
-    // Other identities escape via static/vtable (4, 5), export (6), entry (7)
+    // Other identities escape via static/vtable (4, 5), export (6), entry (7, 9)
     // or a relocation in the caller's own constant (8).
-    for i in 0..9u32 {
+    for i in 0..10u32 {
         let symbol = Symbol([u8::try_from(i).unwrap(); 32]);
         let mut b = Builder::<_, Full>::new_in(64, alloc);
         let params = [Param::of(Ty::PTR)];
@@ -395,7 +410,7 @@ fn distinct_private_definitions_share_exact_lir_without_source_text() {
     }
     let mut statics = Buffer::new_in(alloc);
     for (space, index) in [(Space::Static, 4usize), (Space::Vtable, 5usize)] {
-        let symbol = Symbol([u8::try_from(index).unwrap() + 5; 32]);
+        let symbol = Symbol([u8::try_from(index).unwrap() + 6; 32]);
         let item = ItemKey(u128::try_from(index).unwrap());
         let target = Target { space: Space::Func, symbol: functions[index].symbol };
         let word = DataWord { at: 0, target: Some(target), addend: 0 };
@@ -408,7 +423,8 @@ fn distinct_private_definitions_share_exact_lir_without_source_text() {
     }
     let view = world.view().unwrap();
     let program = EmitData {
-        entry_symbol: functions[7].symbol, entry_kind: EntryKind::RustMain, functions,
+        entry: Entry::LangStart { main: functions[7].symbol, lang_start: functions[9].symbol },
+        functions,
         statics, files: Buffer::new_in(alloc),
         static_symbols: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
         vtable_symbols: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
@@ -418,18 +434,19 @@ fn distinct_private_definitions_share_exact_lir_without_source_text() {
         files: Buffer::new_in(alloc), items,
         descriptor: Symbol([11; 32]), getter: Symbol([12; 32]),
     };
-    with alloc = alloc { runtime.plan_shapes(TargetSpec::LinuxX86_64).unwrap(); }
+    let pinned = with alloc = alloc { runtime.plan_shapes(TargetSpec::WindowsArm64, alloc).unwrap() };
+    assert_eq!(pinned.as_slice(), &[0u8, 4, 5, 7, 8, 9].map(|i| Symbol([i; 32])));
     assert_eq!(runtime.canonical(0), Some(0));
     assert_eq!(runtime.canonical(1), Some(1));
     assert_eq!(runtime.canonical(2), Some(1));
-    for index in 3..9 {
+    for index in 3..10 {
         assert_eq!(runtime.canonical(index), Some(index));
     }
     let stats = runtime.shapes.stats();
-    assert_eq!((stats.nominal_instances, stats.canonical_shapes), (9, 8));
-    assert_eq!((stats.address_taken, stats.externally_visible), (4, 2));
-    assert_eq!(stats.ineligible, 7);
-    assert_eq!(stats.dedup_ratio(), 1.0 / 9.0);
+    assert_eq!((stats.nominal_instances, stats.canonical_shapes), (10, 9));
+    assert_eq!((stats.address_taken, stats.externally_visible), (4, 3));
+    assert_eq!(stats.ineligible, 8);
+    assert_eq!(stats.dedup_ratio(), 1.0 / 10.0);
     let deps = view.fn_emit_view(WorldFnId(3)).unwrap().air_deps;
     let names = BootstrapNames {
         refs: (&program.functions[3], deps), imports: &[], runtime: &runtime,
@@ -666,6 +683,13 @@ pub fn tls_descriptor() -> Symbol {
     Symbol(ContentId::of("blaze-bootstrap TLS runtime 1", b"descriptor").0)
 }
 
+fn target_tls_descriptor(target: TargetSpec) -> Symbol {
+    match target {
+        TargetSpec::WindowsArm64 => blaze_code::tls::windows_descriptor(),
+        TargetSpec::MacosArm64 | TargetSpec::LinuxArm64 | TargetSpec::LinuxX86_64 => tls_descriptor(),
+    }
+}
+
 pub fn tls_ender() -> Symbol {
     Symbol(ContentId::of("blaze-bootstrap TLS runtime 1", b"ender").0)
 }
@@ -872,7 +896,7 @@ pub fn tls_records<'a>(
 
 const EMIT_PROGRESS_INTERVAL: usize = 16_384;
 
-type Encoded<'a> = Result<(Buffer<'a, u8>, Tier), BootstrapError<'a>>;
+type Encoded<'a> = Result<(Buffer<'a, u8>, Tier, usize), BootstrapError<'a>>;
 
 /// One exclusive lane in a batch. The host joins every lane before returning.
 /// The shared declarations and all original bodies stay frozen for the batch.
@@ -1171,7 +1195,7 @@ fn check_midopt_wrapper(open: bool, sourced: bool, repeated: Option<blaze_lir::f
     }
     let view = world.view().unwrap();
     let program = EmitData {
-        entry_symbol: functions[0].symbol, entry_kind: EntryKind::RustMain, functions,
+        entry: Entry::RustMain { main: functions[0].symbol }, functions,
         statics: Buffer::new_in(alloc), files: Buffer::new_in(alloc),
         static_symbols: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
         vtable_symbols: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
@@ -1181,8 +1205,14 @@ fn check_midopt_wrapper(open: bool, sourced: bool, repeated: Option<blaze_lir::f
         view: &view, program: &program, files: Buffer::new_in(alloc), items,
         descriptor: Symbol([3; 32]), getter: Symbol([4; 32]),
     };
-    with alloc = alloc { runtime.plan_shapes(TargetSpec::LinuxArm64).unwrap(); }
     let caller = &program.functions[0];
+    let target = if sourced { TargetSpec::WindowsArm64 } else { TargetSpec::LinuxArm64 };
+    let pinned = with alloc = alloc { runtime.plan_shapes(target, alloc).unwrap() };
+    if sourced {
+        assert_eq!(pinned.as_slice(), &[caller.symbol]);
+    } else {
+        assert!(pinned.is_empty());
+    }
     let row = view.fn_emit_view(WorldFnId(0)).unwrap();
     assert_eq!(emission_tier(caller.func.view().head.attrs), Tier::Optimized);
     let (result, traps) = inline_mid(caller, &runtime, arena.bump()).unwrap();
@@ -1274,10 +1304,10 @@ fn emit_one<'a>(
         (original, compiled.traps)
     };
     let position = |item, site| source_position(view, &runtime.files, item, site);
-    let (bytes, _) = encode_function(
+    let (bytes, _, code_len) = encode_function(
         verified, &names, runtime, tier, traps, display_name, target, cache, position, scratch, alloc,
     )?;
-    Ok((bytes, tier))
+    Ok((bytes, tier, code_len))
 }
 
 /// Key the exact body and symbol directory consumed by the emitter, including
@@ -1294,7 +1324,7 @@ fn encode_function<'s, 'a>(
     mut position: impl FnMut(u128, u32) -> Result<(u32, u32), SiteGap>,
     scratch: Alloc<'s>,
     alloc: Alloc<'a>,
-) -> Result<(Buffer<'a, u8>, LazyEmitKind), BootstrapError<'a>> {
+) -> Result<(Buffer<'a, u8>, LazyEmitKind, usize), BootstrapError<'a>> {
     let mut tier = requested;
     let (emitted, kind, pending) = loop {
         let pending = if let Some(cache) = cache {
@@ -1303,7 +1333,7 @@ fn encode_function<'s, 'a>(
             ).map_err(|err| BootstrapError::Record(fmt_msg(
                 format_args!("function cache key for `{display_name}`: {err:?}"), alloc,
             )))?;
-            if let Some(hit) = cache.get(&key, alloc) {
+            if let Some((hit, code_len)) = cache.get(&key, alloc) {
                 // Sync covers the cache, not the allocator inside its result.
                 // Reject foreign storage here so it drops on the calling lane.
                 if !hit.allocator().same(alloc) {
@@ -1311,7 +1341,7 @@ fn encode_function<'s, 'a>(
                         format_args!("cache returned a record from a different allocator for `{display_name}`"), alloc,
                     )));
                 }
-                return Ok((hit, LazyEmitKind::CacheHit));
+                return Ok((hit, LazyEmitKind::CacheHit, code_len));
             }
             Some((cache, key))
         } else {
@@ -1356,7 +1386,7 @@ fn encode_function<'s, 'a>(
     if let Some((cache, key)) = pending {
         cache.put(&key, out.as_slice());
     }
-    Ok((out, kind))
+    Ok((out, kind, sealed.record().code.len()))
 }
 
 /// Only the current function's edges are needed. Place indices address these
@@ -1416,14 +1446,15 @@ pub fn emit_one_record<'a>(
             )));
         }
     }
-    let dir = LazyDirectory { body, items, getter: tls_getter(), descriptor: tls_descriptor() };
+    let dir = LazyDirectory { body, items, getter: tls_getter(), descriptor: target_tls_descriptor(target) };
     let f = &body.function;
     let verified = f.func.verified();
     let tier = if verified.view().head.attrs & FnAttrs::NAKED != 0 { Tier::Fast } else { requested };
     let position = |item, site| body.source_position(item, site);
-    encode_function(
+    let (bytes, kind, _) = encode_function(
         verified, &dir, &dir, tier, f.traps, f.display_name, target, cache, position, scratch, alloc,
-    )
+    )?;
+    Ok((bytes, kind))
 }
 
 #[cfg(test)]
@@ -1454,12 +1485,12 @@ mod cache_tests {
     struct MemoryCache(SpinMutex<Entry, Spin>);
 
     impl FnCodeCache for MemoryCache {
-        fn get<'a>(&self, key: &FnCacheKey, alloc: Alloc<'a>) -> Option<Buffer<'a, u8>> {
+        fn get<'a>(&self, key: &FnCacheKey, alloc: Alloc<'a>) -> Option<(Buffer<'a, u8>, usize)> {
             let mut entry = self.0.try_lock().unwrap();
             let hit = (0..2).find_map(|i| {
                 decode_cache_entry(key, &entry.frames[i][..entry.lengths[i]], alloc)
             });
-            if let Some(bytes) = &hit {
+            if let Some((bytes, _)) = &hit {
                 entry.hit_address = bytes.as_ptr().addr();
                 entry.stats.hits += 1;
             } else {
@@ -1483,8 +1514,8 @@ mod cache_tests {
         }
     }
 
-    // Rebuild the same world on every invocation. Only the literal can change.
-    fn emit<'a>(literal: u128, cache: Option<&dyn FnCodeCache>, out: Alloc<'a>) -> Buffer<'a, u8> {
+    // Rebuild the same world on every invocation, varying only the literal or target.
+    fn emit<'a>(target: TargetSpec, literal: u128, cache: Option<&dyn FnCodeCache>, out: Alloc<'a>) -> Buffer<'a, u8> {
         let arena = HeapArena::new();
         let alloc = arena.alloc();
         let mut world = CompiledWorldBuilder::new_in(alloc);
@@ -1511,7 +1542,7 @@ mod cache_tests {
             traps: &[], statics: &[], thread_locals: &[], vtables: &[], foreign: &[(0, "external")],
         });
         let program = EmitData {
-            entry_symbol: symbol, entry_kind: EntryKind::CMain, functions,
+            entry: blaze_export::Entry::CMain { main: symbol }, functions,
             statics: Buffer::new_in(alloc), files: Buffer::new_in(alloc),
             static_symbols: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
             vtable_symbols: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
@@ -1521,12 +1552,17 @@ mod cache_tests {
         let mut runtime = BootstrapDeclares {
             shapes: ShapeDeduper::new_in(alloc),
             view: &view, program: &program, files: Buffer::new_in(alloc), items,
-            descriptor: Symbol([2; 32]), getter: Symbol([3; 32]),
+            descriptor: target_tls_descriptor(target), getter: tls_getter(),
         };
-        let target = TargetSpec::LinuxArm64;
-        with alloc = alloc { runtime.plan_shapes(target).unwrap(); }
-        let (bytes, tier) = emit_one(&runtime, 0, target, arena.bump(), out, cache).unwrap();
+        let pinned = with alloc = alloc { runtime.plan_shapes(target, alloc).unwrap() };
+        if target == TargetSpec::WindowsArm64 {
+            assert_eq!(pinned.as_slice(), &[symbol]);
+        } else {
+            assert!(pinned.is_empty());
+        }
+        let (bytes, tier, code_len) = emit_one(&runtime, 0, target, arena.bump(), out, cache).unwrap();
         assert_eq!(tier, Tier::Optimized);
+        assert_eq!(code_len, read(bytes.as_slice()).unwrap().code().len());
         bytes
     }
 
@@ -1617,12 +1653,13 @@ mod cache_tests {
         b.ret(&[]);
         let f = b.finish_verified().unwrap();
         let names = TlsNames(&[]);
-        let (bytes, kind) = encode_function(
+        let (bytes, kind, code_len) = encode_function(
             f.verified(), &names, &names, Tier::Fast, &[], "loop", TargetSpec::LinuxArm64,
             None, |_, _| panic!("loop has no source positions"), alloc, alloc,
         ).unwrap();
         assert_eq!(kind, LazyEmitKind::FastEmit);
-        assert!(!read(bytes.as_slice()).unwrap().code().is_empty());
+        assert_eq!(code_len, read(bytes.as_slice()).unwrap().code().len());
+        assert_ne!(code_len, 0);
     }
 
     #[test]
@@ -1680,14 +1717,15 @@ mod cache_tests {
         let arena = HeapArena::new();
         let alloc = arena.alloc();
         let cache = memory_cache();
-        let cold = emit(2, Some(&cache), alloc);
+        let target = TargetSpec::LinuxArm64;
+        let cold = emit(target, 2, Some(&cache), alloc);
         assert_eq!(cache.stats(), FnCacheStats { hits: 0, misses: 1, stores: 1, corrupt: 0 });
-        let warm = emit(2, Some(&cache), alloc);
+        let warm = emit(target, 2, Some(&cache), alloc);
         assert_eq!(cache.stats(), FnCacheStats { hits: 1, misses: 1, stores: 1, corrupt: 0 });
         // A fresh encoding would have a different allocation in this live arena.
         assert_eq!(warm.as_ptr().addr(), cache.0.try_lock().unwrap().hit_address);
         assert_eq!(warm.as_slice(), cold.as_slice());
-        assert_eq!(warm.as_slice(), emit(2, None, alloc).as_slice());
+        assert_eq!(warm.as_slice(), emit(target, 2, None, alloc).as_slice());
         assert_eq!(&warm[..8], b"bzcode10");
         let a = read(cold.as_slice()).unwrap();
         let b = read(warm.as_slice()).unwrap();
@@ -1702,19 +1740,28 @@ mod cache_tests {
         for i in 0..a.unwind_rows() {
             assert_eq!(a.unwind_row(i), b.unwind_row(i));
         }
-        let edited = emit(3, Some(&cache), alloc);
+        let edited = emit(target, 3, Some(&cache), alloc);
         assert_ne!(a.code(), read(edited.as_slice()).unwrap().code());
         assert_eq!(cache.stats(), FnCacheStats { hits: 1, misses: 2, stores: 2, corrupt: 0 });
+
+        // The same LIR for a different ARM64 ABI must miss, then replay unchanged.
+        let windows = emit(TargetSpec::WindowsArm64, 3, Some(&cache), alloc);
+        assert_eq!(cache.stats(), FnCacheStats { hits: 1, misses: 3, stores: 3, corrupt: 0 });
+        let replay = emit(TargetSpec::WindowsArm64, 3, Some(&cache), alloc);
+        assert_eq!(cache.stats(), FnCacheStats { hits: 2, misses: 3, stores: 3, corrupt: 0 });
+        assert_eq!(windows.as_slice(), replay.as_slice());
     }
 
     #[test]
     fn rejects_torn_corrupt_and_misdirected_frames() {
         let arena = HeapArena::new();
         let alloc = arena.alloc();
-        let record = emit(2, None, alloc);
+        let record = emit(TargetSpec::LinuxArm64, 2, None, alloc);
         let key = FnCacheKey([7; 32]);
         let mut frame = encode_cache_entry(&key, record.as_slice(), alloc).unwrap();
-        assert_eq!(decode_cache_entry(&key, &frame, alloc).unwrap().as_slice(), record.as_slice());
+        let (decoded, code_len) = decode_cache_entry(&key, &frame, alloc).unwrap();
+        assert_eq!(decoded.as_slice(), record.as_slice());
+        assert_eq!(code_len, read(record.as_slice()).unwrap().code().len());
         let other = FnCacheKey([8; 32]);
         assert!(decode_cache_entry(&other, &frame, alloc).is_none());
         frame[8..40].copy_from_slice(&other.0);
@@ -1734,13 +1781,11 @@ mod cache_tests {
 }
 
 /// Emits every compiled LIR function to a sealed `bzcode10` record, links a standalone native
-/// Mach-O/ELF executable via `blaze-export`, and structurally verifies the resulting image.
+/// Mach-O/ELF/PE32+ executable via `blaze-export`, and structurally verifies the resulting image.
 pub fn emit_and_link<'a, R: ExportRunner>(
-    view: &CompiledWorldView<'_, ()>,
-    program: &EmitData<'a>,
+    compiled: CompiledProgram<'a>,
     bin_name: &str,
     target: TargetSpec,
-    alloc: Alloc<'a>,
     trace: bool,
     progress: &mut dyn FnMut(&str) -> Result<(), BootstrapError<'a>>,
     heap: &'a Heap,
@@ -1749,10 +1794,17 @@ pub fn emit_and_link<'a, R: ExportRunner>(
     runner: &R,
     cache: Option<&dyn FnCodeCache>,
 ) -> Result<LinkedBinary<'a>, BootstrapError<'a>> {
-    let has_tls = program.statics.iter().any(|st| st.space == Space::Tls);
-    let fn_count = program.functions.len() + if has_tls { 2 } else { 0 };
-    let mut encoded_records: Buffer<'a, (Buffer<'a, u8>, Tier)> = Buffer::with_capacity_in(fn_count, alloc);
-    let mut symbol_names: Buffer<'a, (Symbol, &str)> = Buffer::with_capacity_in(fn_count, alloc);
+    let alloc = heap.alloc();
+    let CompiledProgram { mut world, emit: program } = compiled;
+    let view = world.view().map_err(BootstrapError::World)?;
+    // PE supplies the per-thread template through the loader, without a getter or ender.
+    let indexed_runtime = target != TargetSpec::WindowsArm64
+        && program.statics.iter().any(|st| st.space == Space::Tls);
+    let fn_count = program.functions.len() + if indexed_runtime { 2 } else { 0 };
+    let mut encoded_records: Buffer<'a, (Symbol, Buffer<'a, u8>, Tier)> = Buffer::with_capacity_in(fn_count, alloc);
+    // Only Mach-O consumes the function name table. Names are interned in the build arena.
+    let named = target == TargetSpec::MacosArm64;
+    let mut symbol_names: Buffer<'a, (Symbol, &str)> = Buffer::with_capacity_in(if named { fn_count } else { 0 }, alloc);
     let mut exports: Buffer<'a, CExport<'_>> = Buffer::new_in(alloc);
 
     if crate::index(view.air_bodies().len()) != program.functions.len() {
@@ -1767,10 +1819,10 @@ pub fn emit_and_link<'a, R: ExportRunner>(
     }
     let mut runtime = BootstrapDeclares {
         shapes: ShapeDeduper::new_in(declarations.alloc()),
-        view,
-        program,
+        view: &view,
+        program: &program,
         files,
-        descriptor: tls_descriptor(),
+        descriptor: target_tls_descriptor(target),
         getter: tls_getter(),
         items: Map::new(MapOpts {
             hasher: FixedState,
@@ -1808,8 +1860,8 @@ pub fn emit_and_link<'a, R: ExportRunner>(
         }
     }
 
-    let planned = with alloc = declarations.alloc() { runtime.plan_shapes(target) };
-    planned.ok_or_else(|| BootstrapError::Emit(
+    let planned = with alloc = declarations.alloc() { runtime.plan_shapes(target, heap.alloc()) };
+    let pinned = planned.ok_or_else(|| BootstrapError::Emit(
         fmt_msg(format_args!("invalid function reference during address escape analysis"), alloc),
     ))?;
     let stats = runtime.shapes.stats();
@@ -1825,6 +1877,8 @@ pub fn emit_and_link<'a, R: ExportRunner>(
     // Bound temporary results by the progress interval. Striping distributes
     // adjacent bodies across lanes without a shared queue or atomic cursor.
     let mut base = 0usize;
+    let mut code_bytes = 0usize;
+    let mut encoded_bytes = 0usize;
     while base < program.functions.len() {
         let end = (base + EMIT_PROGRESS_INTERVAL).min(program.functions.len());
         let stride = jobs.max(1).min(end - base);
@@ -1859,11 +1913,16 @@ pub fn emit_and_link<'a, R: ExportRunner>(
                 .and_then(|lane| lane.records.get_mut(offset / stride))
                 .and_then(|slot| slot.take())
                 .ok_or_else(|| BootstrapError::Emit(fmt_msg(format_args!("missing emitted record {i}"), alloc)))?;
-            encoded_records.push(result?);
+            let (bytes, tier, code_len) = result?;
+            code_bytes += code_len;
+            encoded_bytes += bytes.len();
             let compiled = program.functions.get(i).ok_or_else(|| BootstrapError::Emit(fmt_msg(
                 format_args!("missing LIR function {i}"), alloc,
             )))?;
-            symbol_names.push((compiled.symbol, compiled.display_name));
+            encoded_records.push((compiled.symbol, bytes, tier));
+            if named {
+                symbol_names.push((compiled.symbol, compiled.display_name));
+            }
             if let Some(cname) = compiled.export_c_name {
                 exports.push(CExport { name: cname.as_bytes(), symbol: compiled.symbol });
             }
@@ -1871,7 +1930,7 @@ pub fn emit_and_link<'a, R: ExportRunner>(
         base = end;
         if trace {
             let line = fmt_msg(format_args!(
-                "blaze-bootstrap: {end}/{} functions processed, {} records encoded\n",
+                "blaze-bootstrap: {end}/{} functions processed, {} records encoded, code_bytes={code_bytes} encoded_bytes={encoded_bytes}\n",
                 program.functions.len(), encoded_records.len(),
             ), alloc);
             progress(line.as_str())?;
@@ -1888,13 +1947,15 @@ pub fn emit_and_link<'a, R: ExportRunner>(
         }
     }
 
-    let tls = if has_tls {
+    let tls = if indexed_runtime {
         let ender_symbol = tls_ender();
         let (getter, ender) = tls_records(target, alloc)?;
-        encoded_records.push((getter, Tier::Optimized));
-        symbol_names.push((runtime.getter, "tls_getter"));
-        encoded_records.push((ender, Tier::Optimized));
-        symbol_names.push((ender_symbol, "tls_ender"));
+        encoded_records.push((runtime.getter, getter, Tier::Optimized));
+        encoded_records.push((ender_symbol, ender, Tier::Optimized));
+        if named {
+            symbol_names.push((runtime.getter, "tls_getter"));
+            symbol_names.push((ender_symbol, "tls_ender"));
+        }
         Some(TlsRuntime { descriptor: runtime.descriptor, ender: ender_symbol })
     } else {
         None
@@ -1902,6 +1963,13 @@ pub fn emit_and_link<'a, R: ExportRunner>(
     drop(runtime);
     drop(declarations);
     let fn_count = encoded_records.len();
+    // The workers are joined and encoded records own their symbols. Let the process heap
+    // reclaim LIR and world storage before allocating the final image.
+    drop(world);
+    drop(program.functions);
+    drop(program.static_symbols);
+    drop(program.vtable_symbols);
+    drop(program.files);
     if trace {
         progress("blaze-bootstrap: phase=validate-records\n")?;
     }
@@ -1916,7 +1984,7 @@ pub fn emit_and_link<'a, R: ExportRunner>(
         let batch = encoded_records.get(first..end).ok_or_else(|| BootstrapError::Record(fmt_msg(
             format_args!("missing encoded records {first}..{end}"), alloc,
         )))?;
-        for (bytes, _) in batch {
+        for (_, bytes, _) in batch {
             checks.push((bytes.as_slice(), None));
         }
         runner.try_for_each_chunk_mut(checks.as_mut_slice(), 1, |_, chunk| {
@@ -1926,7 +1994,7 @@ pub fn emit_and_link<'a, R: ExportRunner>(
         }).map_err(|err| BootstrapError::Record(fmt_msg(
             format_args!("validating records {first}..{end}: {err}"), alloc,
         )))?;
-        for (offset, (slot, (_, tier))) in checks.iter_mut().zip(batch.iter()).enumerate() {
+        for (offset, (slot, (symbol, _, tier))) in checks.iter_mut().zip(batch.iter()).enumerate() {
             let idx = first + offset;
             let record = slot.1.take().ok_or_else(|| BootstrapError::Record(fmt_msg(
                 format_args!("missing validation for record {idx}"), alloc,
@@ -1936,10 +2004,7 @@ pub fn emit_and_link<'a, R: ExportRunner>(
                     alloc,
                 ))
             })?;
-            let symbol = symbol_names.get(idx).ok_or_else(|| BootstrapError::Record(fmt_msg(
-                format_args!("missing symbol for record {idx}"), alloc,
-            )))?.0;
-            record_fns.push(RecordFunction { symbol, record, tier: *tier });
+            record_fns.push(RecordFunction { symbol: *symbol, record, tier: *tier });
         }
         first = end;
     }
@@ -1974,16 +2039,11 @@ pub fn emit_and_link<'a, R: ExportRunner>(
         });
     }
 
-    let entry = match program.entry_kind {
-        EntryKind::RustMain => Entry::RustMain { main: program.entry_symbol },
-        EntryKind::CMain => Entry::CMain { main: program.entry_symbol },
-    };
-
     let program_in = RecordsProgramIn {
         name: bin_name,
         functions: &record_fns,
         data: &data_entries,
-        entry,
+        entry: program.entry,
         panic: Panic::Abort,
         personality: None,
         tls,
@@ -2000,15 +2060,16 @@ pub fn emit_and_link<'a, R: ExportRunner>(
     if trace {
         progress("blaze-bootstrap: phase=link\n")?;
     }
+    // PE keeps escaped and entry symbols distinct during compact folding.
     // Independent slots preserve escaped functions and prevent read-only
     // payload deduplication from aliasing distinct exported static objects.
-    let need_placements = stats.address_taken != 0 || data_exports != 0;
+    let need_placements = target != TargetSpec::WindowsArm64 && (stats.address_taken != 0 || data_exports != 0);
     let slots = need_placements
         .then_some(IncrementalLayoutConfig::padded_fixed(SlotPadding::None));
     let (mut exported, _, captured) = with alloc = alloc {
         export_records_par_vec(
             &program_in, &[], None, target.platform(), ElfLinkMode::DynamicGlibc,
-            &mut out_bytes, slots, runner,
+            &mut out_bytes, slots, pinned.as_slice(), runner,
         )
     }.map_err(|err| BootstrapError::Export(fmt_msg(format_args!("{err}"), alloc)))?;
     if need_placements {
@@ -2038,6 +2099,7 @@ pub fn emit_and_link<'a, R: ExportRunner>(
             let layout_error = |why: &'static str| BootstrapError::Export(fmt_msg(format_args!("{why}"), alloc));
             with alloc = alloc {
                 match target {
+                    TargetSpec::WindowsArm64 => return Err(layout_error("PE does not use native link slots")),
                     TargetSpec::MacosArm64 => {
                         let text = macho_data_symbols(&mut out_bytes, &rows, &exported.identity, bin_name)
                             .map_err(layout_error)?;
@@ -2059,9 +2121,7 @@ pub fn emit_and_link<'a, R: ExportRunner>(
     }
     drop(captured);
 
-    target
-        .verify_image(out_bytes.as_slice())
-        .map_err(|err| BootstrapError::Check(fmt_msg(format_args!("{err}"), alloc)))?;
+    target.verify_image(out_bytes.as_slice(), alloc)?;
 
     Ok(LinkedBinary {
         bytes: Buffer::from_cap(LinearGuard::dismiss(out_bytes), alloc),
@@ -2423,4 +2483,102 @@ fn macho_data_symbols(
     write_field(image, link + 48, &link_size.to_le_bytes())?;
     write_field(image, id, identity)?;
     Ok(text)
+}
+
+#[cfg(test)]
+#[test]
+fn windows_arm64_links_verified_lir_and_rejects_a_truncated_image_or_dll() {
+    use blaze_build::compiled_world::{AirRow, CheckedBodyRow, CompiledWorldBuilder, OutlineRow};
+    use blaze_export::{export_records, export_records_dylib};
+    use blaze_lir::builder::{Param, Variadic};
+    use blaze_lir::func::{BlockKind, Conv};
+    use blaze_lir::{Builder, Full, Ty};
+
+    let arena = HeapArena::new();
+    let alloc = arena.alloc();
+    let target = TargetSpec::parse("aarch64-pc-windows-msvc", alloc).unwrap();
+    let mut builder = Builder::<Alloc<'_>, Full>::new_in(64, alloc);
+    let params = [Param::of(Ty::I32), Param::of(Ty::PTR)];
+    let sig = builder.sig(Conv::C, Variadic::No, &params, &[Param::of(Ty::I32)]);
+    builder.set_signature(sig);
+    let entry = builder.create_block(BlockKind::Normal);
+    builder.begin(entry);
+    let _argc = builder.param(Ty::I32);
+    let _argv = builder.param(Ty::PTR);
+    let answer = builder.iconst(Ty::I32, 42);
+    builder.ret(&[answer]);
+    let func = builder.finish_verified().expect("verified C main");
+    let main = Symbol::of_name("main");
+    let mut world = CompiledWorldBuilder::new_in(alloc);
+    world.push_outline(OutlineRow { item_key: 1, parent_item: u32::MAX, ..OutlineRow::default() }).unwrap();
+    world.push_checked_body(CheckedBodyRow::default(), &[], &[], &[], &[], &[]).unwrap();
+    world.push_air(AirRow::default(), &[], &[]).unwrap();
+    let view = world.view().unwrap();
+    let mut functions = Buffer::new_in(alloc);
+    functions.push(CompiledFn {
+        symbol: main, display_name: "main",
+        export_c_name: None, func, traps: &[], statics: &[], thread_locals: &[], vtables: &[], foreign: &[],
+    });
+    let emit = EmitData {
+        entry: Entry::CMain { main }, functions, statics: Buffer::new_in(alloc),
+        static_symbols: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
+        vtable_symbols: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
+        files: Buffer::new_in(alloc),
+    };
+    let runtime = BootstrapDeclares {
+        shapes: ShapeDeduper::new_in(alloc),
+        view: &view, program: &emit, files: Buffer::new_in(alloc),
+        descriptor: target_tls_descriptor(target),
+        getter: tls_getter(),
+        items: Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(0) }),
+    };
+    let row = view.fn_emit_view(WorldFnId(0)).unwrap();
+    let body = &emit.functions[0];
+    let names = BootstrapNames { refs: (body, row.air_deps), imports: &[], runtime: &runtime };
+    assert_eq!(names.name(Outside::TlsDesc), Some(Named::Symbol(blaze_code::tls::windows_descriptor())));
+    let tier = emission_tier(body.func.view().head.attrs);
+    let emitted = emit_record(body.func.verified(), &names, tier, &[], target, alloc).unwrap();
+    let sealed = seal_record(emitted, &runtime, "main", target, alloc).unwrap();
+    let record = encoded(&sealed, alloc);
+    let functions = [RecordFunction { symbol: main, record: read(record.as_slice()).unwrap(), tier }];
+    let program = RecordsProgramIn {
+        name: "win_arm64",
+        functions: &functions,
+        data: &[],
+        entry: emit.entry,
+        panic: Panic::Abort,
+        personality: None,
+        tls: None,
+        profile: None,
+        natives: None,
+        exports: &[],
+        inits: &[],
+        bootstrap_init: None,
+        symbol_names: &[],
+        producer: None,
+    };
+    let mut image = LinearGuard::new(cap::Vec::<u8>::new(), move |v| v.drop_with(alloc));
+    with alloc = alloc { export_records(&program, target.platform(), &mut image) }.unwrap();
+    target.verify_image(image.as_slice(), alloc).unwrap();
+    assert!(target.verify_image(&image.as_slice()[..64], alloc).is_err());
+    with alloc = alloc {
+        export_records_dylib(&program, target.platform(), &[("main", main)], "example.dll", &mut image)
+    }.unwrap();
+    assert!(target.verify_image(image.as_slice(), alloc).is_err());
+
+    // The escaping instance has the same code as two private instances. Only
+    // the two whose addresses are unobserved may fold together.
+    let escaped = Symbol::of_name("escaped");
+    let copies = [main, escaped, Symbol::of_name("a"), Symbol::of_name("b")]
+        .map(|symbol| RecordFunction { symbol, ..functions[0] });
+    let twins = RecordsProgramIn { functions: &copies, ..program };
+    let (result, _, slots) = with alloc = alloc {
+        export_records_par_vec(
+            &twins, &[], None, target.platform(), ElfLinkMode::DynamicGlibc,
+            &mut image, None, &[escaped, main], &blaze_export::SequentialExportRunner,
+        )
+    }.unwrap();
+    assert!(slots.is_none());
+    assert_eq!(result.folded, 1);
+    assert_eq!(blaze_export::pe::verify_pe32plus(image.as_slice()).unwrap().export_count, 0);
 }

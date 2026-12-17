@@ -113,7 +113,7 @@ fn builder() -> Builder {
     Builder {
         isa: Isa { arch: blaze_emit::Arch::Arm64, os: Os::MacOs, lse: true },
         tier: TierName::Reference,
-        settings: Settings { overflow_checks: OverflowChecks::On, debug_assertions: false, panic: PanicStrategy::Unwind },
+        settings: Settings::baseline(OverflowChecks::On, blaze_ladder::run::Panic::Unwind),
         toolchain: ToolchainId([7; 32]),
         producer: Producers::for_tests(b"code store test builder").get::<CodeBuilder>(),
         edition,
@@ -137,6 +137,30 @@ fn reads(n: u32, v: u8) -> ReadsDigest {
 /// Model instance `n`'s own parts of its key.
 fn parts(n: u32) -> KeyParts {
     KeyParts { symbol: fn_symbol_of_name(&n.to_le_bytes()), body: body_digest(text(n).0.as_str(), Some(reads(n, 0))), ground: ContentId::of("code store test ground", &n.to_le_bytes()) }
+}
+
+#[test]
+fn windows_hosted_tls_separates_cached_code_from_pe_images() {
+    let mut base = builder();
+    base.settings.panic = PanicStrategy::Abort;
+    assert!(base.for_windows_hosted().is_none());
+    let pe = Builder { isa: Isa { os: Os::Windows, ..base.isa }, ..base };
+    let hosted = pe.for_windows_hosted().expect("scoped ARM64 guest");
+    assert!(!hosted.needs_indexed_tls());
+    let parts = parts(1);
+    assert_ne!(code_key(&parts, &pe), code_key(&parts, &hosted));
+    let body = BodyId { key: parts.body, reads: &[] };
+    let lazy = |builder: &Builder| record_key(parts.symbol, &body, &[], builder, &builder.producer);
+    assert_ne!(lazy(&pe), lazy(&hosted));
+    let mut unwind = pe;
+    unwind.settings.panic = PanicStrategy::Unwind;
+    let seh = unwind.for_windows_hosted().expect("scoped ARM64 guest with SEH");
+    assert_ne!(code_key(&parts, &unwind), code_key(&parts, &seh));
+    assert_ne!(code_key(&parts, &hosted), code_key(&parts, &seh));
+    assert_ne!(lazy(&unwind), lazy(&seh));
+    assert_ne!(lazy(&hosted), lazy(&seh));
+    let opt = Builder { tier: TierName::Optimizer, ..pe };
+    assert!(opt.for_windows_hosted().is_none());
 }
 
 /// Instance `n`'s one entry (rule 21): 1 to 300 bytes.
@@ -238,14 +262,20 @@ fn every_covered_input_moved_alone_is_a_miss() -> TestResult<()> {
     let base = builder();
     let with_parts = |p: KeyParts| code_key(&p, &base);
     let with_builder = |b: Builder| code_key(&base_parts, &b);
+    let mut overflow = base;
+    overflow.settings.overflow_checks = OverflowChecks::Off;
+    let mut debug = base;
+    debug.settings.debug_assertions = true;
+    let mut abort = base;
+    abort.settings.panic = PanicStrategy::Abort;
     let moved = [
         ("the body's text", with_parts(KeyParts { body: body_digest("fn f1() -> u32 { 2 }", Some(reads(1, 0))), ..base_parts })),
         ("a callee's signature (the check's read list)", with_parts(KeyParts { body: body_digest(text(1).0.as_str(), Some(reads(1, 1))), ..base_parts })),
         ("the ground facts", with_parts(KeyParts { ground: ContentId::of("code store test ground", b"moved"), ..base_parts })),
         ("the symbol", with_parts(KeyParts { symbol: fn_symbol_of_name(b"other ground arguments"), ..base_parts })),
-        ("overflow checks", with_builder(Builder { settings: Settings { overflow_checks: OverflowChecks::Off, ..base.settings }, ..base })),
-        ("debug assertions", with_builder(Builder { settings: Settings { debug_assertions: true, ..base.settings }, ..base })),
-        ("the panic strategy", with_builder(Builder { settings: Settings { panic: PanicStrategy::Abort, ..base.settings }, ..base })),
+        ("overflow checks", with_builder(overflow)),
+        ("debug assertions", with_builder(debug)),
+        ("the panic strategy", with_builder(abort)),
         ("the tier", with_builder(Builder { tier: TierName::Optimizer, ..base })),
         ("the toolchain", with_builder(Builder { toolchain: ToolchainId([8; 32]), ..base })),
         ("the target's LSE", with_builder(Builder { isa: Isa { lse: false, ..base.isa }, ..base })),
@@ -310,7 +340,8 @@ fn every_covered_input_moved_alone_is_a_miss() -> TestResult<()> {
 #[test]
 fn a_key_without_an_input_is_caught_by_the_two_values_refusal() -> TestResult<()> {
     let base = builder();
-    let release = Builder { settings: Settings { overflow_checks: OverflowChecks::Off, ..base.settings }, ..base };
+    let mut release = base;
+    release.settings.overflow_checks = OverflowChecks::Off;
     let optimized = Builder { tier: TierName::Optimizer, ..base };
     let caught = |plant: KeyPlant, other: Builder, seed: u64| -> TestResult<bool> {
         let lent = process(Sim::new(seed, Faults::default()), 1)?;

@@ -59,6 +59,9 @@ pub const SPAWN_SOURCE: &[&[u8]] = &[
     include_bytes!("process/spawn.rs"),
     include_bytes!("process/spawn/streams.rs"),
     include_bytes!("region_alloc.rs"),
+    include_bytes!("create_process.rs"),
+    include_bytes!("process/win_linked.rs"),
+    include_bytes!("process/win_channel.rs"),
     include_bytes!("uring.rs"),
     include_bytes!("uring/files.rs"),
     include_bytes!("uring/flight.rs"),
@@ -122,6 +125,9 @@ mod process;
 #[cfg(windows)]
 #[path = "process/win_linked.rs"]
 mod win_linked;
+#[cfg(all(windows, target_arch = "aarch64"))]
+#[path = "process/win_channel.rs"]
+mod win_channel;
 /// A process started linked to its parent: descriptors given, a group of its own, a wait by a
 /// deadline and a kill of the whole group ([`linked::start_linked`]).
 #[cfg(unix)]
@@ -139,10 +145,14 @@ pub mod linked {
             WakePipe, Write, whole_messages,
         };
         pub use crate::win_linked::DeadlinePipe;
+        #[cfg(target_arch = "aarch64")]
+        pub use crate::win_channel::{Channel, WINDOWS_CHANNEL_VAR};
     }
     pub mod run {
         pub use crate::linked_types::{Input, Output, ParentDeath, Streams};
         pub use crate::win_linked::{RunLink, start_detached, start_run};
+        #[cfg(target_arch = "aarch64")]
+        pub use crate::win_linked::{start_served, start_served_test};
     }
 }
 /// Platform-independent linked-child and channel types on non-Unix, non-Windows targets (one home:
@@ -762,8 +772,9 @@ pub enum Effect {
     /// that completed before this was asked for survives a crash once it completes. What a
     /// `_synced` remove, create or `sync_names` of bstd waits for; a file's bytes are
     /// [`Effect::Sync`]'s. Unix: `fsync` of the directory (Apple's: `F_FULLFSYNC`, through
-    /// `sync_all`). Windows has no such call yet and fails, naming that. A `dir` that is not
-    /// there fails. The root ([`DirName::Root`]) is synced as any directory. Completes with
+    /// `sync_all`). Windows uses `FlushFileBuffers` on a writable directory handle.
+    /// A missing directory or a filesystem that refuses the flush fails the effect.
+    /// The root ([`DirName::Root`]) is synced as any directory. Completes with
     /// [`Done::Synced`].
     SyncDir { dir: DirName, tag: Tag },
     /// The file cut to its first `len` bytes (made if missing); durable once a later sync
@@ -1049,10 +1060,10 @@ pub enum Effect {
     Unbind { sock: Dgram, tag: Tag },
     /// The addresses `name` resolves to, each with `port`: completes with [`Done::Resolved`],
     /// in the order the system gave them, or [`Done::Unresolved`] naming the name and why. A
-    /// name that is an address resolves to itself. Native drivers call `getaddrinfo` on a
-    /// thread of the host's, which fails the resolve once [`dgram::RESOLVE_WAIT`] passes; the
-    /// simulation answers from the names its test gave ([`sim::Sim::name`]). A name longer
-    /// than [`dgram::NAME_MOST`] or holding a NUL is refused naming it.
+    /// name that is an address resolves to itself. Unix drivers and Windows IOCP call
+    /// `getaddrinfo` on a separate thread and wait at most [`dgram::RESOLVE_WAIT`] for
+    /// its answer. They reject empty names, names longer than [`dgram::NAME_MOST`] and
+    /// names containing NUL. The simulation uses the names given to [`sim::Sim::name`].
     Resolve { name: String, port: u16, tag: Tag },
     /// What the process's standard input holds next, at most `most` bytes and at most
     /// [`RECV_MOST`], appended to `into` after what it holds, as [`Effect::Recv`] appends:
@@ -1072,13 +1083,12 @@ pub enum Effect {
     /// numbers): completes with [`Done::Random`]. More than [`RANDOM_MOST`] fails, naming
     /// both.
     Random { len: usize, tag: Tag },
-    /// The machine's TLS trust anchors, read now ([`trust`]): completes with [`Done::Roots`],
-    /// or [`Done::Untrusted`] naming every place looked and what each gave. `cert_file` and
-    /// `cert_dir` are the asker's `SSL_CERT_FILE` and `SSL_CERT_DIR` (rule 75: passed in, never
-    /// read here; Linux reads them, macOS reads its keychains). Text, not `OsString`, so
-    /// `#![no_std]` askers (bstd) can name it; an environment's values are text there already.
-    /// Asked on a client's first connection, never at start. Windows and WASI refuse it by
-    /// name. The simulation answers with the roots its world was given.
+    /// Read the machine's TLS trust anchors ([`trust`]) on a client's first connection.
+    /// Completes with [`Done::Roots`] or [`Done::Untrusted`] naming each place searched.
+    /// Linux uses the caller's `SSL_CERT_FILE` and `SSL_CERT_DIR` values, passed as text
+    /// in `cert_file` and `cert_dir` so `no_std` callers can supply them. macOS reads
+    /// its keychains and Windows reads the CryptoAPI `ROOT` store. WASI refuses the
+    /// request. The simulation returns the roots its world was given.
     Roots { cert_file: Option<String>, cert_dir: Option<String>, tag: Tag },
     /// `dir` made, empty: completes with [`Done::MadeDir`]. Its parent must be there (the
     /// root always is); a `dir` that is there already, as a file or a directory, fails, naming

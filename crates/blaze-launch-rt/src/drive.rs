@@ -254,6 +254,11 @@ impl DeferredCode {
         Code::map_with_data(len, data).map(Self::retiring)
     }
 
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    pub(crate) fn unpublished_run(len: usize, words_end: usize) -> Result<Self, crate::sys::SysError> {
+        Code::map_run(len, words_end).map(Self::retiring)
+    }
+
     pub(crate) fn code(&mut self) -> &mut Code {
         &mut self.0
     }

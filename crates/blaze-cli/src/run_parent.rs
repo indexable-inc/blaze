@@ -31,7 +31,7 @@
 //!   it (its data in one `Data`, then its `Publish`, through the one writer), and
 //!   [`Needs::first`] is this run's first-answer order with each answer's statics, the next list.
 //! - [`ahead_of`]: the program's personality routine named (its slot declared, then
-//!   `Down::Personality`, before any `Publish`: [`Needs::name_personality`]), today's start list
+//!   the matching personality message before any `Publish`: [`Needs::name_personality`]), today's start list
 //!   placed ([`Needs::place_ahead`]), each group whose record's or datum's file is not in the
 //!   folder, or that names a static no group kept before it sent, left out whole (rule 3:
 //!   nothing is published that is not there; it is resolved at its first call), and
@@ -55,7 +55,7 @@ use core::alloc::Allocator;
 use core::fmt;
 
 use blaze_code::record::{Space, Symbol as CodeSymbol};
-use blaze_emit::{Isa, Os};
+use blaze_emit::Isa;
 use blaze_hash::{BuildKeyHasher, ByHash, Set, SetOpts};
 use blaze_hex::Hex;
 use blaze_ids::producer::{CodeBuilder, ProducerId};
@@ -64,7 +64,7 @@ use blaze_ladder::code_records::{Builder, CodeKey, CodeRecordError, CodeStore, E
 use blaze_ladder::front2::program::WorldImage;
 use blaze_launch::wire::data::Datum;
 use blaze_ladder::run::make_one::{ByKind, LoweringCounts, MOST_WALKED, MakeSizes, MakeWatch, NamesRecords};
-use blaze_ladder::run::special::{self, Roots, RootsError, SpecialMade, StartHead, make_special, special_of};
+use blaze_ladder::run::special::{self, GuestPersonality, Roots, RootsError, SpecialMade, StartHead, make_special, special_of};
 use blaze_ladder::run::{OverflowChecks, RunError};
 use blaze_launch::wire::run::{BYTES_PART_MOST, Declared, Down, Failure, Needed, Symbol, Up};
 use blaze_launch::wire::{List, RecordId, WireError, split};
@@ -522,7 +522,7 @@ impl fmt::Display for ParentError {
             ParentError::OptStore(why) => write!(f, "{rule}: optimized record lookup failed: {why}"),
             ParentError::BootGroups { what } => write!(f, "{rule}: boot image disagrees with the start list: {what}"),
             ParentError::BootStatic(why) => write!(f, "{rule}: boot image static: {why}"),
-            ParentError::NoCodeTarget => write!(f, "{rule}: code records are made for arm64 and x86-64 Linux, and this machine is neither"),
+            ParentError::NoCodeTarget => write!(f, "{rule}: slot-based JIT execution is unsupported on this host"),
             ParentError::Path(why) => write!(f, "{rule}: a record's path: {why}"),
             ParentError::Fs(why) => write!(f, "{rule}: a code record's file: {why}"),
             ParentError::Home(why) => write!(f, "{rule}: the records folder `{RECORDS}`: {why}"),
@@ -550,23 +550,19 @@ impl From<WireError> for ParentError {
     }
 }
 
-/// The machine the records are made for: this one (the program runs on it).
+/// Slot-based JIT requires a launcher image for the host. A standalone PE's
+/// loader-managed TLS cannot be placed in a dynamically allocated code slot.
 pub(crate) fn isa() -> Result<Isa, ParentError> {
-    let arch = if cfg!(target_arch = "aarch64") {
-        blaze_emit::Arch::Arm64
-    } else if cfg!(all(target_arch = "x86_64", target_os = "linux")) {
-        blaze_emit::Arch::X86_64
-    } else {
+    let Some(host) = crate::graph::TargetTriple::host() else {
         return Err(ParentError::NoCodeTarget);
     };
-    Ok(Isa {
-        arch,
-        lse: arch == blaze_emit::Arch::Arm64,
-        os: match cfg!(target_os = "macos") {
-            true => Os::MacOs,
-            false => Os::Linux,
-        },
-    })
+    if crate::native_image::platform_for(host).is_none() {
+        return Err(ParentError::NoCodeTarget);
+    }
+    match host.emit_isa() {
+        Some(isa) => Ok(isa),
+        None => Err(ParentError::NoCodeTarget),
+    }
 }
 
 /// What the program's records are made for, the code key's builder half. THE COMMAND'S PANIC
@@ -589,6 +585,16 @@ pub(crate) fn builder_for(edition: &str, overflow: OverflowChecks, panic: blaze_
     }
     .emits()
     .map_err(ParentError::NotEmitting)
+}
+
+/// Only the runtime on this host can create a guest TLS descriptor. A
+/// Windows PE loader descriptor must never be treated as a JIT descriptor.
+pub(crate) fn run_tls_descriptor() -> [u8; 32] {
+    if cfg!(all(windows, target_arch = "aarch64")) {
+        blaze_code::tls::windows_hosted_descriptor().0
+    } else {
+        blaze_ladder::symbols::tls_desc_symbol().0
+    }
 }
 
 /// The launcher run mode's environment: the command's own (`env`, each pair in the world's
@@ -639,7 +645,9 @@ pub(crate) fn launch_env<'e>(
 /// How the child ended, as `blaze run`'s status.
 pub(crate) fn status_of(exit: Exit) -> u8 {
     match exit {
-        // A process's exit status is its low 8 bits (`_exit`): what the kernel reports.
+        // Windows reports all 32 bits. Preserve the low-byte convention, but
+        // never turn a failed child or an exception into CLI success.
+        Exit::Exited(status) if cfg!(windows) && status != 0 && status & 0xff == 0 => 1,
         Exit::Exited(status) => bstd::int::Cast::<i32, u8>::truncate(status),
         // The shell's form for an end by signal: 128 + its number.
         Exit::Signaled(signal) => 128u8.saturating_add(bstd::int::Cast::<i32, u8>::truncate(signal) & 0x7f),
@@ -1013,7 +1021,7 @@ const _: fn() = || {
 /// ([`ParentError::NoPersonality`]): `personality` is the run's head's; `function`, the record's
 /// fn (`None`: a special record). The same decoded record supplies the position values.
 fn prepare_publication<F: Front>(
-    front: &mut F, personality: Option<CodeSymbol>, function: Option<ItemKey>, symbol: [u8; 32],
+    front: &mut F, personality: Option<GuestPersonality>, function: Option<ItemKey>, symbol: [u8; 32],
     record: &[u8], proof: Option<VerifiedRecordBytes<'_>>, values: &mut Covariant<'_, CapVec<u8>>,
 ) -> Result<(), ParentError> {
     let needs_personality = match proof {
@@ -3774,7 +3782,7 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
 
         let mut avail_statics: Set<[u8; 32], BuildKeyHasher, Alloc<'g>> =
             Set::new(SetOpts { hasher: BuildKeyHasher::default(), alloc, capacity: Some(available_statics_in.len().saturating_add(16)) });
-        avail_statics.insert(blaze_ladder::symbols::tls_desc_symbol().0);
+        avail_statics.insert(run_tls_descriptor());
         for &st in available_statics_in {
             avail_statics.insert(st);
         }
@@ -4814,7 +4822,7 @@ pub(crate) fn opt_publication_verified<'b>(
     if !opt_functions_known(&view, function_known) {
         return Ok(None);
     }
-    let descriptor = blaze_ladder::symbols::tls_desc_symbol().0;
+    let descriptor = run_tls_descriptor();
     let mut ready = true;
     blaze_ladder::code_records::statics::each_code_static_named(&view, |target| {
         let symbol = Symbol(target.0);
@@ -5344,7 +5352,7 @@ fn place_groups<'b, F: Front, D: Folder, A: Allocator>(
     kept: &mut CapVec<TodayGroup<'b>>,
     out: &mut std::vec::Vec<u8, A>,
 ) -> Result<(), ParentError> {
-    let descriptor = blaze_ladder::symbols::tls_desc_symbol().0;
+    let descriptor = run_tls_descriptor();
     let alloc = lazy.alloc;
     let mut admitted: ByHash<[u8; 32], CodeKey, Alloc<'_>> = ByHash::new_in(alloc);
     let mut data_at: ByHash<[u8; 32], usize, Alloc<'_>> = ByHash::new_in(alloc);
@@ -5744,10 +5752,10 @@ impl<'a> Needs<'a> {
                     let id = self.id();
                     Down::Data { data: List::of(self.batch.as_slice()) }.encode(id, out)?;
                 }
-                // The thread-local descriptor is the child's own (its key and root are facts of
-                // that process): named once, with the key's destructor, before the first record
-                // naming it (wire/thread_locals.rs). Each thread-local's template went in `data`.
-                let descriptor = blaze_ladder::symbols::tls_desc_symbol().0;
+                // The child makes its descriptor once, before the first record
+                // naming it. The hosted Windows getter needs no ender and ignores
+                // that wire field. Each thread-local's template went in `data`.
+                let descriptor = run_tls_descriptor();
                 if named.iter().any(|it| it.0 == descriptor) && self.sent.insert(descriptor) {
                     let id = self.id();
                     let ender = Symbol(blaze_ladder::tls_index::tls_ender_symbol().0);
@@ -6105,7 +6113,7 @@ impl<'a> Needs<'a> {
             for &datum in filtered_data.iter() {
                 self.first_sent.insert(datum.symbol.0);
             }
-            let descriptor = blaze_ladder::symbols::tls_desc_symbol().0;
+            let descriptor = run_tls_descriptor();
             if direct_named.iter().any(|it| it.0 == descriptor) {
                 self.first_sent.insert(descriptor);
             }
@@ -6145,7 +6153,7 @@ impl<'a> Needs<'a> {
         for &datum in combined_data.iter() {
             self.first_sent.insert(datum.symbol.0);
         }
-        let descriptor = blaze_ladder::symbols::tls_desc_symbol().0;
+        let descriptor = run_tls_descriptor();
         if combined_named.iter().any(|it| it.0 == descriptor) {
             self.first_sent.insert(descriptor);
         }
@@ -6227,15 +6235,18 @@ impl<'a> Needs<'a> {
 
     /// The program's personality routine named before anything is published (UNWIND.md 3.3,
     /// piece P3; blaze-launch wire/personality.rs): its symbol's slot numbered and told in a
-    /// `Declare`, then `Down::Personality` naming that slot, once. The symbol is NOT resolved:
-    /// its record is made at the routine's first call (the first throw), like any fn's, through
-    /// the slot's thunk. `None` (built `panic = "abort"`) sends nothing.
-    pub(crate) fn name_personality<A: Allocator>(&mut self, personality: Option<CodeSymbol>, out: &mut std::vec::Vec<u8, A>) -> Result<(), ParentError> {
-        let Some(symbol) = personality else { return Ok(()) };
-        let slot = self.slot_of(Symbol(symbol.0))?;
+    /// `Declare`, then its ABI-specific message. Ordinary personalities
+    /// resolve on first call. ARM64 SEH uses the immutable entry address only
+    /// as a cookie for resident dispatch. Aborting runs send no message.
+    pub(crate) fn name_personality<A: Allocator>(&mut self, personality: Option<GuestPersonality>, out: &mut std::vec::Vec<u8, A>) -> Result<(), ParentError> {
+        let Some(personality) = personality else { return Ok(()) };
+        let slot = self.slot_of(Symbol(personality.symbol().0))?;
         self.declare(out)?;
-        let id = self.id();
-        Down::Personality { slot }.encode(id, out)?;
+        let message = match personality {
+            GuestPersonality::Routine(_) => Down::Personality { slot },
+            GuestPersonality::RustArm64SehV1(_) => Down::RustArm64SehV1 { slot },
+        };
+        message.encode(self.id(), out)?;
         Ok(())
     }
 

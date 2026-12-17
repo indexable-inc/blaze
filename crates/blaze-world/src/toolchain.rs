@@ -11,7 +11,7 @@ use blaze_build_script::guarded::GuardedString;
 use blaze_id::{ContentId, CrateItemKey};
 use blaze_own::cap::Vec;
 use blaze_own::{Alloc, Bump, DropWith, replace_linear};
-use blaze_scope::units::{toolchain_edition, toolchain_unit_hasher};
+use blaze_scope::units::{toolchain_edition, toolchain_features, toolchain_unit_hasher};
 use blaze_surface::Edition;
 use blaze_toolchain::record::RecordRefused;
 use blaze_toolchain::{Role, Shelf, ToolchainId, UnitKind};
@@ -394,7 +394,7 @@ impl<'w, B: AsRef<[u8]>> Toolchain<'w, B> {
             let strip_bt = !std_backtrace && krate.role == Role::Std;
             features.clear();
             features.extend_from_iter(
-                row.features()
+                toolchain_features(triple, &krate, row)
                     .filter(|f| !strip_bt || !STD_BACKTRACE_FEATURES.contains(f))
                     .map(|f| &*bump.alloc_str(f)),
             );
@@ -605,32 +605,40 @@ mod tests {
 
     #[test]
     fn windows_toolchain_opens_std_with_script_cfg() {
-        const WIN_CFG: &[(&str, Option<&str>)] = &[
-            ("target_arch", Some("x86_64")),
-            ("target_env", Some("msvc")),
-            ("target_family", Some("windows")),
-            ("target_os", Some("windows")),
-            ("windows", None),
-        ];
+        const fn windows_cfg(arch: &'static str) -> [(&'static str, Option<&'static str>); 5] {
+            [
+                ("target_arch", Some(arch)),
+                ("target_env", Some("msvc")),
+                ("target_family", Some("windows")),
+                ("target_os", Some("windows")),
+                ("windows", None),
+            ]
+        }
+        const X64: &[(&str, Option<&str>)] = &windows_cfg("x86_64");
+        const ARM64: &[(&str, Option<&str>)] = &windows_cfg("aarch64");
         let heap = blaze_own::testing::heap();
-        let (id, files) = crate::fixture::shelf("x86_64-pc-windows-msvc", crate::fixture::STD, WIN_CFG, heap.alloc());
-        let mut shelf = MemShelf(&files);
-        let bump = blaze_own::testing::bump();
-        let tc = match super::Toolchain::open(
-            &mut shelf,
-            id,
-            "x86_64-pc-windows-msvc",
-            super::Needs { std: true, bstd: false, proc_macro: false, test: false },
-            bump,
-        ) {
-            Ok(tc) => tc,
-            Err(err) => panic!("{}: {err:?}", "open x86_64-pc-windows-msvc toolchain"),
-        };
-        let Some(std_idx) = tc.std() else { panic!("std crate present") };
-        let std_crate = &tc.crates()[std_idx];
-        assert!(std_crate.cfg.contains(&("backtrace_in_libstd", None)));
-        assert!(std_crate.cfg.contains(&("target_os", Some("windows"))));
-        assert!(std_crate.cfg.contains(&("target_env", Some("msvc"))));
+        for (triple, cfg, raw) in [("x86_64-pc-windows-msvc", X64, false), ("aarch64-pc-windows-msvc", ARM64, true)] {
+            let (id, files) = crate::fixture::shelf(triple, crate::fixture::STD, cfg, heap.alloc());
+            let mut shelf = MemShelf(&files);
+            let bump = blaze_own::testing::bump();
+            let tc = match super::Toolchain::open(
+                &mut shelf,
+                id,
+                triple,
+                super::Needs { std: true, bstd: false, proc_macro: false, test: false },
+                bump,
+            ) {
+                Ok(tc) => tc,
+                Err(err) => panic!("open {triple} toolchain: {err:?}"),
+            };
+            let Some(std_idx) = tc.std() else { panic!("std crate present") };
+            let std_crate = &tc.crates()[std_idx];
+            assert!(std_crate.cfg.contains(&("backtrace_in_libstd", None)));
+            assert!(std_crate.cfg.contains(&("target_os", Some("windows"))));
+            assert!(std_crate.cfg.contains(&("target_env", Some("msvc"))));
+            assert_eq!(std_crate.features.contains(&"windows_raw_dylib"), raw);
+            assert_eq!(std_crate.cfg.contains(&("feature", Some("windows_raw_dylib"))), raw);
+        }
     }
 
     struct MemShelf<'a, S, B>(&'a [(S, B)]);

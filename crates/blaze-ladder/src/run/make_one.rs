@@ -115,7 +115,9 @@ pub(crate) mod session {
             match (arch, os) {
                 (Arch::Arm64, Os::MacOs) => Some(TargetAbi::AppleArm64),
                 (Arch::Arm64, Os::Linux) => Some(TargetAbi::Aapcs64),
+                (Arch::Arm64, Os::Windows) => Some(TargetAbi::WindowsArm64),
                 (Arch::X86_64, Os::Linux | Os::MacOs) => Some(TargetAbi::SysV64),
+                (Arch::X86_64, Os::Windows) => None,
                 (Arch::Nvptx64 | Arch::Amdgpu, _) | (_, Os::Device) => None,
             }
         }
@@ -162,18 +164,14 @@ pub(crate) mod session {
     }
 
     pub(super) fn hash_machine(h: &mut blaze_ids::Hasher, machine: blaze_tier::Machine, mode: Option<u8>) {
-        use blaze_tier::{Arch, Os};
+        use blaze_tier::Arch;
         let arch = match machine.arch {
             Arch::Arm64 => 1,
             Arch::X86_64 => 2,
             Arch::Nvptx64 => 3,
             Arch::Amdgpu => 4,
         };
-        let os = match machine.os {
-            Os::MacOs => 1,
-            Os::Linux => 2,
-            Os::Device => 3,
-        };
+        let os = machine.os.key_byte();
         match mode {
             Some(tag) => h.update(&[arch, os, tag]),
             None => h.update(&[arch, os]),
@@ -458,7 +456,8 @@ pub(crate) mod session {
                     EmitProfile::MidOpt => Optimizer { call_mode: CallMode::DirectBl, ..Optimizer::mid_opt() },
                     EmitProfile::Fast => Optimizer { call_mode: CallMode::DirectBl, ..Optimizer::fast() },
                 };
-                let routed = Routed { names: declarations.names, routines: *routines.places() }.indexed(scratch);
+                let routed = Routed { names: declarations.names, routines: *routines.places() }
+                    .indexed(scratch, crate::symbols::TlsAbi::for_machine(abi.machine));
                 let mut emitted = tier.emit(verified, &routed, abi.machine, scratch)
                     .map_err(tier_err_to_code_record)?;
                 let called = Self::x64_called(routines, emitted.targets.as_slice(), &mut declarations, scratch)?;
@@ -5862,7 +5861,7 @@ fn resolve_and_emit_phase<'a, 'f, P: FrontEnd, A: core::alloc::Allocator + Copy>
                 };
                 let (made, direct_attempt) = make_body_entry_with_vtables(
                     built.body, &names, &mut carried, routines, &mut declared, &read_list, built.traps,
-                    work.isa, fn_alloc,
+                    work.isa, work.builder_meta.as_ref().is_some_and(Builder::windows_hosted_tls), fn_alloc,
                 ).map_err(|error| RunError::CodeRecord { function: name(), error })?;
                 if work.isa.arch == blaze_emit::Arch::Arm64 {
                     work.direct_isel_stats.record(direct_attempt);

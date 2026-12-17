@@ -45,6 +45,21 @@ pub struct Modifiers { pub whole_archive: bool, pub verbatim: bool }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct LinkDecl<'a> { pub name: &'a str, pub kind: LinkKind, pub modifiers: Modifiers, pub block: ItemIndex }
 
+impl LinkDecl<'_> {
+    /// Only unmodified dynamic system libraries have a direct PE binding.
+    pub fn is_windows_system_library(&self) -> bool {
+        self.kind == LinkKind::Dylib && !self.modifiers.verbatim && !self.modifiers.whole_archive
+            && blaze_export::pe::is_windows_system_library(self.name)
+    }
+
+    /// MSVC's dynamic CRT selection as written by core::ffi. Without
+    /// +verbatim the name denotes a library, not a linker directive.
+    pub fn is_msvc_dynamic_crt(&self) -> bool {
+        self.kind == LinkKind::Dylib && self.modifiers.verbatim && !self.modifiers.whole_archive
+            && self.name == "/defaultlib:msvcrt"
+    }
+}
+
 /// What [`crate_links`] gives.
 pub struct CrateLinks<'a> {
     /// Source order (file order, then item order; expansions after the files, by call key).
@@ -616,6 +631,25 @@ pub(crate) fn values_key<'n, S: super::source::NamesSource<'n>>(names: S, store:
     body_twin(names, store, lib).unwrap_or(lib)
 }
 
+pub(super) fn windows_arm64(atoms: &[(&str, Option<&str>)]) -> bool {
+    atoms.contains(&("target_os", Some("windows"))) && atoms.contains(&("target_arch", Some("aarch64")))
+}
+
+/// A PE import names a specific DLL even when the program exports the same symbol.
+pub(crate) fn raw_dylib<'n, S: super::source::NamesSource<'n>>(
+    names: S, store: &super::heads::Store<'n>, key: blaze_typeck::ItemKey, lib: ItemKey,
+) -> Result<Option<&'n str>, &'static str> {
+    if let Some(local) = store.locals.foreign(key) {
+        return Ok(local.raw_dylib);
+    }
+    let atoms = names.crate_of(lib).and_then(|c| names.cfg_atoms(c)).ok_or("missing target cfg for foreign declaration")?;
+    if !windows_arm64(atoms) {
+        return Ok(None);
+    }
+    names.attr_value(lib, "raw_dylib").ok_or("missing extern block attributes")?
+        .transpose().map_err(|_| "invalid raw-dylib declaration")
+}
+
 /// [`values_key`]'s twin of the body's foreign declaration `lib`.
 fn body_twin<'n, S: super::source::NamesSource<'n>>(names: S, store: &super::heads::Store<'_>, lib: ItemKey) -> Option<ItemKey> {
     let ck = super::keys::checker_of(lib);
@@ -1140,9 +1174,21 @@ impl<'a, 'c> Gather<'a, 'c> {
             None | Some("dylib") => LinkKind::Dylib,
             Some("static") => LinkKind::Static,
             Some("framework") => LinkKind::Framework,
+            Some("raw-dylib") if windows_arm64(self.atoms) => {
+                // PE imports are carried by the foreign symbol, with no import library.
+                blaze_scope::attr_values::raw_dylib_name(Ok(inner), self.bump).map_err(|why| self.attr_err(at, why))?;
+                return Ok(None);
+            }
             Some("raw-dylib") => return Err(LinksError::RawDylib { krate: self.krate, at: self.at(at) }),
             Some(other) => return Err(LinksError::UnknownKind { krate: self.krate, kind: other }),
         };
+        // The serialized table omits disabled modifiers and as-needed. Reject
+        // these here before they become indistinguishable from a plain request.
+        if modifiers.is_some() && kind == LinkKind::Dylib && windows_arm64(self.atoms)
+            && blaze_export::pe::is_windows_system_library(name)
+        {
+            return Err(self.attr_err(at, "Windows ARM64 system import libraries require an unmodified dylib link"));
+        }
         let modifiers = match modifiers {
             None => Modifiers { whole_archive: false, verbatim: false },
             Some(list) => self.modifiers(list, kind, at)?,
@@ -1537,6 +1583,31 @@ mod tests {
         std::println!("links: llvm-intrinsic blocks declare no symbol; as \"C\" the same entries are read");
     }
 
+    #[test]
+    fn windows_system_libraries_are_global_and_unmodified() {
+        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the test's frame");
+        let erased = Erased::new(&frame);
+        let bump = erased.bump();
+        let win = &[("target_os", Some("windows")), ("target_arch", Some("aarch64")), ("windows", None)];
+        let source = r#"
+            #[link(name = "USER32")] extern "system" {}
+            #[link(name = "kernel32", kind = "static")] extern "C" {}
+            extern "system" { #[link_name = "GetSystemMetrics"] fn metric(index: i32) -> i32; }
+        "#;
+        let links = links_of(source, win, bump).unwrap_or_else(|e| panic!("refused: {e:?}"));
+        assert_eq!(links.foreign.as_slice(), ["GetSystemMetrics"]);
+        assert!(links.decls[0].is_windows_system_library());
+        assert!(!links.decls[1].is_windows_system_library());
+        for modified in [
+            r#"#[link(name = "user32", modifiers = "+verbatim")] extern "C" {}"#,
+            r#"#[link(name = "user32", modifiers = "-verbatim")] extern "C" {}"#,
+            r#"#[link(name = "user32", modifiers = "+as-needed")] extern "C" {}"#,
+        ] {
+            assert!(matches!(links_of(modified, win, bump), Err(LinksError::Attr { .. })));
+            assert!(links_of(modified, MAC, bump).is_ok());
+        }
+    }
+
     /// Reference, items.extern.attributes.link.raw-dylib: "raw-dylib ... This is only valid for
     /// Windows targets": refused by name, never linked as a dylib. And modifiers-syntax: "each
     /// modifier prefixed with either a + or -": `+whole-archive` is read, an unknown one refused.
@@ -1549,6 +1620,10 @@ mod tests {
         let bump = erased.bump();
         let raw = "#[link(name = \"x\", kind = \"raw-dylib\")] extern \"C\" { fn x(); }\n";
         assert_eq!(links_of(raw, MAC, bump).err(), Some(LinksError::RawDylib { krate: "t", at: ItemIndex(0) }));
+        let win = &[("target_os", Some("windows")), ("target_arch", Some("aarch64")), ("windows", None)];
+        let links = links_of(raw, win, bump).unwrap_or_else(|e| panic!("refused: {e:?}"));
+        assert!(links.decls.is_empty());
+        assert_eq!(links.foreign.as_slice(), ["x"]);
         let whole = "#[link(name = \"blst\", kind = \"static\", modifiers = \"+whole-archive,-bundle\")] extern \"C\" {}\n";
         let links = links_of(whole, MAC, bump).unwrap_or_else(|e| panic!("refused: {e:?}"));
         assert_eq!(

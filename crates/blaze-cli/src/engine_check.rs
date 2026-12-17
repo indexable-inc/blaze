@@ -1508,6 +1508,15 @@ fn tools_with_request_policy(
             }
         }
     }
+    // Keep older Windows graphs without an explicit SEH profile out of the
+    // cache lookup, including when Windows ARM64 is the host.
+    if crate::engine_start::defaults_to_abort(target) {
+        for kind in [Kind::Units, Kind::UnitGraph] {
+            if let Some(slot) = tools.0.get_mut(kind.index()) {
+                fold(slot, 0x42, &[target.as_str(), "default-abort+seh-v2"]);
+            }
+        }
+    }
     if !target.is_host() {
         let entries = [target.as_str()];
         for kind in [Kind::Units, Kind::UnitGraph, Kind::CrateScope, Kind::BodyCheck, Kind::Lint, Kind::Script] {
@@ -1515,6 +1524,19 @@ fn tools_with_request_policy(
                 fold(slot, 0x41, &entries);
             }
         }
+    }
+    tools
+}
+
+/// An exhaustive export can reuse the same whole-answer pointer as a dev check.
+/// A standing graph must still agree with the selected program's `cfg(panic)`,
+/// even if both profiles live in the same unchanged manifest.
+fn tools_with_program_panic(mut tools: blaze_engine::Tools, panic: blaze_manifest::layout::panic::ProfilePanic) -> blaze_engine::Tools {
+    for kind in [Kind::Units, Kind::UnitGraph] {
+        let slot = &mut tools.0[kind.index()];
+        let mut h = blaze_ids::Hasher::new("blaze-cli program panic cfg 1");
+        h.update(&slot.0.0).update(blaze_world::panic::cfg_value(panic).as_bytes());
+        *slot = blaze_drive::Tool(h.finish());
     }
     tools
 }
@@ -1686,7 +1708,7 @@ fn edge_at<'l, R>(
     let tools = crate::engine_scripts::tools_with_script_patch_policy(tools, flags.reflect_patches(), rustflags);
     phases.mark_cx(cx, "open checkout: the host's facts and the tools' producers", frame);
     // The fetch environment's facts, read at the edge as `check` reads them (main.rs).
-    let cargo_home = match (var("CARGO_HOME")?, var("HOME")?) {
+    let cargo_home = match (var("CARGO_HOME")?, user_home_dir) {
         (Some(cargo), _) => Some(blaze_own::text::format(frame, core::format_args!("{cargo}"))),
         (None, Some(home)) => Some(blaze_own::text::format(frame, core::format_args!("{}/.cargo", home.trim_end_matches('/')))),
         (None, None) => None,
@@ -1694,9 +1716,8 @@ fn edge_at<'l, R>(
     // The running blaze's own folder, as the host names its file (bstd `Host::exe`).
     let exe_dir = match host.exe() {
         Err(missing) => Err(crate::fetch::ExeDirWhy::Unknown(missing)),
-        Ok(exe) => match exe.rsplit_once('/') {
-            Some(("", _)) => Ok(blaze_own::text::format(frame, core::format_args!("/"))),
-            Some((dir, _)) => Ok(blaze_own::text::format(frame, core::format_args!("{dir}"))),
+        Ok(exe) => match executable_directory(&exe) {
+            Some(dir) => Ok(blaze_own::text::format(frame, core::format_args!("{dir}"))),
             None => Err(crate::fetch::ExeDirWhy::NotUtf8),
         },
     };
@@ -1756,6 +1777,7 @@ fn edge_at<'l, R>(
         lan_peer: crate::fetch::LanPeerConfig::from_env(var("BLAZE_NO_LAN_PEER")?),
         shelf_mode,
         target,
+        program_profile: None,
         target_given,
         target_sysroot_env,
         darwin_sysroot_env,
@@ -2232,7 +2254,20 @@ pub(crate) fn is_lazy_dep_bodies(scope: CheckScope<'_>, skip_lints: bool) -> boo
 pub(crate) enum StartScope<'a> {
     Bin(crate::run_package::Select<'a>),
     Export(crate::run_package::Select<'a>),
+    /// A temporary executable for a local run uses the dev profile.
+    RunExport(crate::run_package::Select<'a>),
     Test(crate::run_package::Select<'a>),
+}
+
+impl StartScope<'_> {
+    fn program_profile(self) -> Option<blaze_manifest::layout::profile::BuiltinProfile> {
+        use blaze_manifest::layout::profile::BuiltinProfile;
+        match self {
+            Self::Bin(_) | Self::RunExport(_) => Some(BuiltinProfile::Dev),
+            Self::Export(_) => Some(BuiltinProfile::Release),
+            Self::Test(_) => None,
+        }
+    }
 }
 
 /// Transitive unit closure in a `CrateList` for a scoped check: `allowed[at]` is `true` iff crate
@@ -3782,9 +3817,8 @@ pub(crate) fn open_pinned_standing<R>(
     // The running blaze's own folder, as the host names its file (bstd `Host::exe`).
     let exe_dir = match host.exe() {
         Err(missing) => Err(crate::fetch::ExeDirWhy::Unknown(missing)),
-        Ok(exe) => match exe.rsplit_once('/') {
-            Some(("", _)) => Ok(blaze_own::text::format(frame, core::format_args!("/"))),
-            Some((dir, _)) => Ok(blaze_own::text::format(frame, core::format_args!("{dir}"))),
+        Ok(exe) => match executable_directory(&exe) {
+            Some(dir) => Ok(blaze_own::text::format(frame, core::format_args!("{dir}"))),
             None => Err(crate::fetch::ExeDirWhy::NotUtf8),
         },
     };
@@ -3858,6 +3892,7 @@ pub(crate) fn open_pinned_standing<R>(
         lan_peer: crate::fetch::LanPeerConfig::from_env(var("BLAZE_NO_LAN_PEER")?),
         shelf_mode,
         target: pinned_target,
+        program_profile: None,
         target_given: false,
         target_sysroot_env: None,
         darwin_sysroot_env,
@@ -4906,7 +4941,16 @@ fn check_and_open<R>(
 ) -> Result<R, CliError> {
     let request = request_frame()?;
     edge(cx, fs, env, net, host, out, err, phases, heap, flags, None, &request, |edge, phases| {
-        let Edge { root, opts, mut shown, err, caps, shown_root, frame, place, lazy_sdk, workers, producers, member, is_remote, unsafe_policy, .. } = edge;
+        let Edge { root, opts, mut shown, err, caps, shown_root, frame, mut place, lazy_sdk, workers, producers, member, is_remote, unsafe_policy, .. } = edge;
+        // Validate the active profile before any cached graph can bypass the
+        // manifest read. Keep these exact settings for both cfg and emission.
+        if crate::engine_start::defaults_to_abort(place.target)
+            && let OpenMode::Start { scope, .. } = mode
+            && let Some(profile) = scope.program_profile()
+        {
+            let manifest = crate::units::active_root_manifest(frame);
+            place.program_profile = Some(crate::engine_start::profile_settings(cx, root, manifest, profile, Some(place.target), frame)?);
+        }
         let mut fixes_applied: u32 = 0;
         let mut files_fixed: u32 = 0;
         // One store open shared across pre-check warm selection, `check_live`, and `Standing`
@@ -4915,7 +4959,7 @@ fn check_and_open<R>(
         let mut local_store = None;
         let reused_store = shared_store.unwrap_or(&mut local_store);
         let (require_graph, check_scope, lints, picked, mut selected_packages, defer_all_packages) = match mode {
-            OpenMode::Start { quiet_when_clean, scope: StartScope::Bin(sel) | StartScope::Export(sel) } => {
+            OpenMode::Start { quiet_when_clean, scope: StartScope::Bin(sel) | StartScope::Export(sel) | StartScope::RunExport(sel) } => {
                 shown.quiet_when_clean = quiet_when_clean;
                 let raw_select = crate::run_package::Select { member, ..sel };
                 let (select, _) = expand_select(cx, root, raw_select, frame, heap.alloc())?;
@@ -4932,7 +4976,7 @@ fn check_and_open<R>(
                     None => crate::run_package::pick(cx, root, select, frame)?,
                 };
                 phases.mark_cx(cx, "package selected", frame);
-                let export = matches!(mode, OpenMode::Start { scope: StartScope::Export(_), .. });
+                let export = matches!(mode, OpenMode::Start { scope: StartScope::Export(_) | StartScope::RunExport(_), .. });
                 let (scope, lints) = program_check(picked, export, flags);
                 (true, scope, lints, Some(picked), None, false)
             }
@@ -5035,7 +5079,7 @@ fn check_and_open<R>(
             }
         };
         let starting = matches!(mode, OpenMode::Start { .. });
-        let program = matches!(mode, OpenMode::Start { scope: StartScope::Bin(_) | StartScope::Export(_), .. });
+        let program = picked.is_some();
         let skip_lints = lints == CheckLints::Skip;
         let command_probes = crate::scripts::SharedCommandProbes::new();
         #[cfg(test)]
@@ -5048,6 +5092,10 @@ fn check_and_open<R>(
         let mut start_first_missing: Option<crate::engine_answer::UnreadableKind> = None;
         loop {
             let mut attempt_opts = opts();
+            attempt_opts.place = place;
+            if let Some((panic, _)) = place.program_profile {
+                attempt_opts.tools = tools_with_program_panic(attempt_opts.tools, panic);
+            }
             attempt_opts.scope = check_scope;
             attempt_opts.skip_lints = skip_lints;
             let toolchain = attempt_opts.toolchain;
@@ -5381,6 +5429,28 @@ pub(crate) fn stats_line<'f>(checked: &Checked, in_main_ns: u64, frame: &'f Fram
     )
 }
 
+// Host::exe returns the host spelling, including drive roots and UNC shares.
+fn executable_directory(exe: &str) -> Option<&str> {
+    std::path::Path::new(exe).parent()?.to_str().filter(|dir| !dir.is_empty())
+}
+
+#[cfg(test)]
+#[test]
+fn executable_directory_preserves_host_roots() {
+    assert_eq!(executable_directory("blaze"), None);
+    #[cfg(windows)]
+    {
+        assert_eq!(executable_directory(r"C:\blaze.exe"), Some(r"C:\"));
+        assert_eq!(executable_directory(r"C:\tools\bin\blaze.exe"), Some(r"C:\tools\bin"));
+        assert_eq!(executable_directory(r"\\server\tools\bin\blaze.exe"), Some(r"\\server\tools\bin"));
+    }
+    #[cfg(unix)]
+    {
+        assert_eq!(executable_directory("/blaze"), Some("/"));
+        assert_eq!(executable_directory(r"/bin\with\backslash/blaze"), Some(r"/bin\with\backslash"));
+    }
+}
+
 /// Where the command runs and what the fetches and scripts read, each given by the edge (rule
 /// 75; main.rs `request`'s first argument). Copied, never re-read: `--fix`'s two checks take one.
 #[derive(Clone, Copy)]
@@ -5409,6 +5479,9 @@ pub(crate) struct Place<'f> {
     pub(crate) lan_peer: crate::fetch::LanPeerConfig,
     pub(crate) shelf_mode: blaze_proc_macro::clang_shelf::ShelfMode,
     pub(crate) target: crate::graph::TargetTriple,
+    /// A target requiring early profile validation carries the result through
+    /// check and export, so both phases use the same manifest snapshot.
+    pub(crate) program_profile: Option<crate::engine_start::ProfileSettings>,
     pub(crate) target_given: bool,
     pub(crate) target_sysroot_env: Option<&'f str>,
     pub(crate) darwin_sysroot_env: Option<&'f str>,
@@ -7866,7 +7939,15 @@ fn checking<'f, 's: 'f>(
                         Some(discovered) => discovered,
                         None => {
                             if let (Some(lockfile), Some(parts)) = (laid_here.lock.as_ref(), laid_here.parts.take()) {
-                                let program = crate::program::dev_profile_panic(cx, root, frame)?;
+                                let program = if let Some((panic, _)) = place.program_profile {
+                                    panic
+                                } else if crate::engine_start::defaults_to_abort(place.target) {
+                                    let manifest = crate::units::active_root_manifest(frame);
+                                    let dev = blaze_manifest::layout::profile::BuiltinProfile::Dev;
+                                    crate::engine_start::profile_settings(cx, root, manifest, dev, Some(place.target), frame)?.0
+                                } else {
+                                    crate::program::dev_profile_panic(cx, root, frame)?
+                                };
                                 // Each with the rustflags cargo gives its unit (graph.rs `target_of_for`): a `--cfg`
                                 // of the checkout's `.cargo/config.toml` reaches every unit's cfg, while
                                 // target units use the requested `--target` and host units (`BuildScript`,
@@ -19208,6 +19289,7 @@ mod r4_tests {
                 lan_peer: crate::fetch::LanPeerConfig::DISABLED,
                 shelf_mode: blaze_proc_macro::clang_shelf::ShelfMode::Offline,
                 target: crate::graph::TargetTriple::host().unwrap_or(crate::graph::TargetTriple::Aarch64AppleDarwin),
+                program_profile: None,
                 target_given: false,
                 target_sysroot_env: None,
                 darwin_sysroot_env: None,
@@ -20356,6 +20438,31 @@ mod scope_index_tests {
 
     use bstd::mem::Frame;
     use super::ScopeIndex;
+
+    #[test]
+    fn windows_arm64_uses_the_run_profile_for_both_run_paths_and_release_for_exports() {
+        use super::StartScope;
+        use blaze_manifest::layout::profile::BuiltinProfile;
+
+        let select = crate::run_package::Select::default();
+        assert!(StartScope::Bin(select).program_profile() == Some(BuiltinProfile::Dev));
+        assert!(StartScope::RunExport(select).program_profile() == Some(BuiltinProfile::Dev));
+        assert!(StartScope::Export(select).program_profile() == Some(BuiltinProfile::Release));
+        assert!(StartScope::Test(select).program_profile().is_none());
+
+        let producers = blaze_ids::producer::Producers::for_tests(b"windows-panic-policy");
+        let tools = crate::engine_store::tools(&crate::home::tools(&producers, crate::lints::Lints::NONE.rules));
+        let target = TargetTriple::Aarch64PcWindowsMsvc;
+        let checked = super::tools_with_request_policy(tools, crate::names::UnsafePolicy::Allow, None, target);
+        use blaze_manifest::layout::panic::ProfilePanic;
+        let abort = super::tools_with_program_panic(checked, ProfilePanic::Abort);
+        let unwind = super::tools_with_program_panic(checked, ProfilePanic::Unwind);
+        for kind in [Kind::Units, Kind::UnitGraph] {
+            assert_ne!(checked.0[kind.index()].0, tools.0[kind.index()].0);
+            assert_ne!(checked.0[kind.index()].0, abort.0[kind.index()].0);
+            assert_ne!(abort.0[kind.index()].0, unwind.0[kind.index()].0);
+        }
+    }
 
     fn test_name(kind: Kind, id: u8) -> Name {
         Name::new(kind, ContentId([id; 32]))

@@ -105,6 +105,65 @@ fn an_invoke_gets_a_cleanup_row_and_a_call_in_the_cleanup_none() {
     println!("unwind rows: {} rows (continue, cleanup, continue) for {blrs} calls; the landing stores x0 first", rows.rows());
 }
 
+#[test]
+fn windows_arm64_resume_raises_the_same_payload_and_continues() {
+    use blaze_code::record::Symbol;
+    use blaze_tier::{Emitted, RelocKind};
+    use crate::{enc, opt::{CallMode, misel::{MIseOpts, emit_mfunc_ssa_a64}, portable_machine}};
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let func = with_cleanup();
+    let verified = blaze_lir::verify(func.view()).expect("verified cleanup");
+    let isa = crate::Isa { os: crate::Os::Windows, ..ISA };
+    let check = |record: &Emitted<'_>, mode: CallMode| {
+        let raise = Symbol::of_name("kernel32.dll!RaiseException");
+        assert!(!record.targets.iter().any(|t| t.symbol == Symbol::of_name("_Unwind_Resume")));
+        let (kind, skip, branch) = match mode {
+            CallMode::DirectBl => (RelocKind::Branch26, 0, 0x9400_0000),
+            CallMode::GotSlot => (RelocKind::GotPage21, 8, BLR_X16),
+        };
+        let reloc = record.relocs.iter().find(|r| {
+            r.kind == kind && record.targets.get(r.target as usize).is_some_and(|t| t.symbol == raise)
+        }).expect("RaiseException call");
+        let at = reloc.at + skip;
+        assert_eq!(inst(&record.code, at), branch);
+        assert_eq!(inst(&record.code, at + 4), enc::brk(crate::pass::BRK_UNREACHABLE));
+        assert_eq!(record.unwind.len(), 3, "plain, invoke and resume have rows, dropper has none");
+        let resume = record.unwind.iter().find(|r| r.start == at).expect("resume row");
+        assert_eq!((resume.action, resume.landing, resume.len), (Action::Continue, 0, 4));
+        assert_eq!(record.unwind.iter().filter(|r| r.action == Action::Continue).count(), 2);
+        assert!(record.unwind.iter().any(|r| r.action == Action::Cleanup));
+        at
+    };
+
+    let (reference, _) = emit_record(verified, &ByPlace, &crate::RoutinePlaces::NONE, isa, alloc).unwrap();
+    let at = check(&reference, CallMode::GotSlot);
+    // Reference reloads the landing parameter into x3 and sets the three DWORD arguments
+    // immediately before the adrp/ldr/blr sequence.
+    let code = &reference.code;
+    assert_eq!(inst(code, at - 28) & 0xffc0_03ff, 0xf940_03e3, "ldr x3, [sp, #imm]");
+    assert_eq!(inst(code, at - 24), enc::movz(0, 0x4c5a, 0));
+    assert_eq!(inst(code, at - 20), enc::movk(0, 0xe042, 1));
+    assert_eq!(inst(code, at - 16), enc::movz(1, 1, 0));
+    assert_eq!(inst(code, at - 12), enc::movz(2, 2, 0));
+
+    for call_mode in [CallMode::DirectBl, CallMode::GotSlot] {
+        let opts = MIseOpts {
+            machine: portable_machine(isa),
+            call_mode,
+            scratch_gpr_order: None,
+            preserve_all_cold: false,
+            call_clobbers: &[],
+            internal_fast: false,
+            internal_fast_calls: &[],
+            fast_mode: false,
+            sfi: None,
+        };
+        let (record, _, _) = emit_mfunc_ssa_a64(verified, &ByPlace, opts, alloc).unwrap();
+        check(&record, call_mode);
+    }
+}
+
 /// Prints `unwind rows: the literal-word form refuses: ..`.
 #[test]
 fn the_literal_word_form_refuses_unwinding() {

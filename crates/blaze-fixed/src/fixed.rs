@@ -86,7 +86,7 @@ impl<T, const N: usize> FixedVec<T, N> {
     pub fn as_slice(&self) -> &[T] {
         let prefix = self.slots.get(..self.len).unwrap_or_default();
         // SAFETY: the first `len` slots hold initialized values.
-        unsafe { prefix.assume_init_ref() }
+        unsafe { slice::from_raw_parts(prefix.as_ptr().cast::<T>(), prefix.len()) }
     }
 
     /// Mutably borrows the initialized prefix as a slice.
@@ -95,7 +95,7 @@ impl<T, const N: usize> FixedVec<T, N> {
     pub fn as_mut_slice(&mut self) -> &mut [T] {
         let prefix = self.slots.get_mut(..self.len).unwrap_or_default();
         // SAFETY: the first `len` slots hold initialized values.
-        unsafe { prefix.assume_init_mut() }
+        unsafe { slice::from_raw_parts_mut(prefix.as_mut_ptr().cast::<T>(), prefix.len()) }
     }
 
     /// Appends `value` at the back, or hands it back in [`Full`] when all `N` slots are used.
@@ -202,7 +202,7 @@ impl<T, const N: usize> FixedVec<T, N> {
         if let Some(tail) = self.slots.get_mut(new_len..self.len) {
             self.len = new_len;
             // SAFETY: the tail held values the length no longer counts, dropped once.
-            unsafe { tail.assume_init_drop() };
+            unsafe { ptr::drop_in_place(ptr::slice_from_raw_parts_mut(tail.as_mut_ptr().cast::<T>(), tail.len())) };
         }
     }
 
@@ -392,7 +392,7 @@ impl<T, const N: usize> Drop for IntoIter<T, N> {
     fn drop(&mut self) {
         if let Some(left) = self.slots.get_mut(self.left.clone()) {
             // SAFETY: the slots in `left` hold values, dropped once.
-            unsafe { left.assume_init_drop() };
+            unsafe { ptr::drop_in_place(ptr::slice_from_raw_parts_mut(left.as_mut_ptr().cast::<T>(), left.len())) };
         }
     }
 }

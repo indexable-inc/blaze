@@ -183,7 +183,7 @@ impl<'t> ExpansionTokens<'t> {
     /// The Reference, "Macros By Example", "Hygiene": `$crate` names the crate of the macro that
     /// wrote it wherever its tokens end up.
     pub fn moved(&self, text: &'t str, copies: &[crate::crate_roots::Copied], alloc: Bump<'t>) -> ExpansionTokens<'t> {
-        let mut places = GuardedVec::new_in(alloc.alloc());
+        let mut places = GuardedVec::<(u32, u32, u32)>::new_in(alloc.alloc());
         for copy in copies {
             let end = copy.from.saturating_add(copy.len);
             let first = self.places.partition_point(|p| p.0 < copy.from);

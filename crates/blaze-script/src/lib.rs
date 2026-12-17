@@ -33,6 +33,7 @@
 
 // `#[expect(blaze::..)]` names a blaze lint; inert under rustc.
 #![feature(allocator_api, register_tool)]
+#![cfg_attr(windows, feature(windows_process_extensions_raw_attribute))]
 #![register_tool(blaze)]
 
 pub mod child;
@@ -292,6 +293,7 @@ pub fn universal_newlines(text: String) -> String {
 /// Where `shutil.which(name)` finds the program `name`: `name` itself when it has a `/`, else
 /// the first `<dir>/<name>` along `PATH` (the default path when it is unset) that is a file
 /// this process may execute.
+#[cfg(unix)]
 pub fn which(name: &str) -> Option<PathBuf> {
     let runnable = |at: &Path| {
         use std::os::unix::ffi::OsStrExt;
@@ -310,9 +312,30 @@ pub fn which(name: &str) -> Option<PathBuf> {
     std::env::split_paths(&dirs).map(|dir| dir.join(name)).find(|at| runnable(at))
 }
 
+/// Find a native executable, including a bare name such as `git` on PATH.
+/// Do not search the working directory implicitly or invoke command scripts.
+#[cfg(windows)]
+pub fn which(name: &str) -> Option<PathBuf> {
+    let candidate = |mut path: PathBuf| {
+        if path.extension().is_none() {
+            path.set_extension("exe");
+        }
+        (path.extension()?.eq_ignore_ascii_case("exe") && path.is_file()).then_some(path)
+    };
+    if Path::new(name).components().count() > 1 {
+        return candidate(name.into());
+    }
+    #[allow(clippy::disallowed_methods, reason = "which reads the harness's PATH")]
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path).filter(|dir| !dir.as_os_str().is_empty())
+        .find_map(|dir| candidate(dir.join(name)))
+}
+
+#[cfg(unix)]
 const X_OK: i32 = 1;
 
 // SAFETY: POSIX declares access as int access(const char *, int), with 32-bit int here.
+#[cfg(unix)]
 unsafe extern "C" {
     fn access(path: *const std::ffi::c_char, mode: i32) -> i32;
 }
@@ -371,6 +394,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_run_past_its_deadline_is_killed() {
         let here = Path::new(".");
@@ -397,6 +421,16 @@ mod tests {
         assert!(read_text_lossy(&dir.path().join("none")).is_err());
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn which_finds_windows_executables() {
+        let cmd = which("cmd").expect("cmd.exe on PATH");
+        assert!(cmd.ends_with("cmd.exe"));
+        assert_eq!(which(cmd.to_str().unwrap()), Some(cmd));
+        assert_eq!(which("no-such-program-blaze-script"), None);
+    }
+
+    #[cfg(unix)]
     #[test]
     fn which_finds_a_program_on_path() {
         let sh = which("sh").expect("sh is on PATH");

@@ -2153,6 +2153,9 @@ impl Optimizer {
         machine: Machine,
         alloc: Alloc<'a>,
     ) -> Result<(Emitted<'a>, MidendCounters, BackendMode), TierError> {
+        if machine.os == blaze_tier::Os::Windows && machine.arch != Arch::Arm64 {
+            return Err(TierError::Machine { tier: Self::NAME, machine });
+        }
         if self.profile == EmitProfile::Fast {
             let abi = OptRecordAbiOpts::for_machine_fast(machine);
             let streamed = match machine.arch {
@@ -3139,6 +3142,9 @@ fn emit_opt_record_planted_with_bpg2<'a>(
     alloc: Alloc<'a>,
 ) -> Result<OptRecordMade<'a>, RecordEmitError> {
     let machine = opts.machine;
+    if machine.os == blaze_tier::Os::Windows && machine.arch != Arch::Arm64 {
+        return Err(RecordEmitError::Emit(EmitError::Signature { why: "Windows on a non-ARM64 target" }));
+    }
     if machine.arch.is_gpu() {
         return Err(RecordEmitError::Emit(EmitError::Record {
             why: "GPU code (expected an AArch64 or x86-64 target)",
@@ -3215,10 +3221,7 @@ fn emit_opt_record_planted_with_bpg2<'a>(
     let isa = Isa {
         arch: crate::Arch::Arm64,
         lse: (machine.features & Machine::LSE) != 0,
-        os: match machine.os {
-            blaze_tier::Os::MacOs => crate::Os::MacOs,
-            blaze_tier::Os::Linux | blaze_tier::Os::Device => crate::Os::Linux,
-        },
+        os: misel::to_pass_os(machine.os),
     };
     let has_fast_abi_req = opts.internal_fast
         || !collect_misel_fast_calls(func.view(), opts.internal_fast_callees, alloc).is_empty();
@@ -3371,10 +3374,7 @@ pub fn portable_machine(isa: Isa) -> Machine {
         Arch::X86_64 => Machine::X64_LEVEL,
         Arch::Nvptx64 | Arch::Amdgpu => 0,
     };
-    let os = match isa.os {
-        crate::Os::MacOs => blaze_tier::Os::MacOs,
-        crate::Os::Linux => blaze_tier::Os::Linux,
-    };
+    let os = isa.os.tier();
     Machine { arch: isa.arch, os, features }
 }
 

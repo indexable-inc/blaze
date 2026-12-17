@@ -1837,7 +1837,7 @@ impl<'a> DirectFastIselSink<'a> {
         } else {
             x
         };
-        let result = expand_small_powi(exponent, Ok(x), Ok(one), |op, rn, rm| {
+        let result = expand_small_powi::<Result<MReg, &'static str>>(exponent, Ok(x), Ok(one), |op, rn, rm| {
             let (rn, rm) = (rn?, rm?);
             let op = if op == Op::Fmul {
                 FpAluOp::Mul
@@ -4457,8 +4457,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 let Some(res_v) = self.alloc_res_vreg(val, Ty::PTR) else {
                     return;
                 };
-                self.has_calls = true;
-                if let Err(e) = emit_tls_addr_raw(
+                match emit_tls_addr_raw(
                     &mut self.mfunc,
                     &mut self.cur_mblk,
                     &mut self.next_vflag,
@@ -4470,7 +4469,8 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                     ref_rec.place,
                     res_v,
                 ) {
-                    self.fail(DirectIselError::Tier(e));
+                    Ok(calls) => self.has_calls |= calls,
+                    Err(e) => self.fail(DirectIselError::Tier(e)),
                 }
             }
 
@@ -4886,7 +4886,7 @@ impl<'a> DirectFastIselSink<'a> {
         let mut mverify_runs: u32 = 0;
         let mra_opts = MRaOpts {
             // Dynamically aligned frames restore SP from X29 even in leaf functions.
-            allow_x29_leaf: !self.has_calls && !self.uses_fp && self.most_slot_align <= 16,
+            allow_x29_leaf: self.opts.machine.os != Os::Windows && !self.has_calls && !self.uses_fp && self.most_slot_align <= 16,
             scratch_gpr_order: self.opts.scratch_gpr_order,
             block_weights: &[],
             call_clobbers: mfunc_call_clobbers.as_slice(),
@@ -7534,22 +7534,24 @@ mod tests {
         assert_eq!(dir_lse.stats.lir_op_allocs, 0);
 
         // Verify `Op::TlsAddr` compiles cleanly with PostRa verification and emits expected targets.
-        let dir_tls = compile_via_direct_sink_with_machine(
-            MAC_A64,
-            CallMode::GotSlot,
-            |b| {
-                let sig = b.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::PTR)]);
-                b.set_signature(sig);
-                let tls_ref = b.reference(RefKind::Tls, 0);
-                let entry = b.create_block(BlockKind::Normal);
-                b.begin(entry);
-                let p = b.tls_addr(tls_ref);
-                b.ret(&[p]);
-            },
-            alloc,
-        );
+        fn emit_tls<A: Allocator + Clone, S: Sink<A>>(b: &mut Builder<A, S>) {
+            let sig = b.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::PTR)]);
+            b.set_signature(sig);
+            let tls_ref = b.reference(RefKind::Tls, 0);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let p = b.tls_addr(tls_ref);
+            b.ret(&[p]);
+        }
+        let dir_tls = compile_via_direct_sink_with_machine(MAC_A64, CallMode::GotSlot, emit_tls, alloc);
         assert_eq!(dir_tls.stats.lir_op_allocs, 0);
         assert_eq!(dir_tls.emitted.targets.len(), 3, "TlsAddr must intern TlsDesc, Tls(0), and TlsGetter");
+        let windows = Machine { os: Os::Windows, ..MAC_A64 };
+        let pe = compile_via_direct_sink_with_machine(windows, CallMode::GotSlot, emit_tls, alloc);
+        assert_eq!(pe.emitted.targets.len(), 2, "PE TLS uses the loader instead of TlsGetter");
+        assert!(pe.emitted.code.chunks_exact(4).any(|w| {
+            u32::from_le_bytes([w[0], w[1], w[2], w[3]]) & !31 == 0xf940_2e40
+        }));
 
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         #[expect(unsafe_code, reason = "native ARM64 JIT verification of LL/SC and FEAT_LSE atomics")]

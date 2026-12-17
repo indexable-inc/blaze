@@ -886,25 +886,30 @@ fn held<'w>(text: &str, ask: &NativeAsk<'w>) -> &'w str {
 }
 
 struct PreparedCrates<'r, 's> {
-    platform: Platform,
     sdk: Option<blaze_apple_sdk::Sdk<'r>>,
     crates: blaze_run::guarded::GuardedVec<'s, CrateIn<'s>>,
 }
 
-/// Gathers the program's link-closure crates in link order, runs any deferred C tasks on macOS,
+/// PE imports are carried by the emitted records. They do not need a separate native
+/// image or Unix SDK. A request for an actual native input is checked at export.
+#[derive(Clone, Copy)]
+enum NativePlan {
+    Image(Platform),
+    Arm64Pe,
+}
+
+/// Gathers the program's link-closure crates in link order, runs deferred C tasks for native images,
 /// and reads each crate's link table into `scratch`. Shared by [`image_for`] (`run`/`test`) and
 /// [`export_native_for`] (`export`).
 fn prepare_crates<'r, 'm: 's, 's>(
     cx: &Cx,
     standing: &mut Standing<'r, 'm>,
+    plan: NativePlan,
     closure: &[CrateAt],
     watch: &dyn blaze_screen::Watch,
     scratch: &'s Frame,
 ) -> Result<PreparedCrates<'r, 's>, NativeError<'r>> {
     let target = standing.target;
-    let Some(platform) = native_image::link_platform(target).native_platform() else {
-        return Err(NativeError::Platform { triple: target.as_str() });
-    };
     let Some(first) = closure.first() else { return Err(NativeError::NoProgram) };
     // macOS: each library's install name is the SDK's stub's, so resolve the SDK lazily on demand
     // here (at most once per command via `Standing::resolve_sdk`, reusing the open `~/.blaze` dir
@@ -915,30 +920,31 @@ fn prepare_crates<'r, 'm: 's, 's>(
             .place
             .darwin_sysroot_env
             .map_or(false, |v| !v.trim_end_matches('/').is_empty());
-    let (sdk, target_sdk) = match platform {
-        Platform::MacosArm64 => match standing.resolve_sdk(cx) {
+    let (sdk, target_sdk) = match plan {
+        NativePlan::Arm64Pe => (None, None),
+        NativePlan::Image(Platform::MacosArm64) => match standing.resolve_sdk(cx) {
             Ok(sdk) => {
                 let c_sdk = if use_pinned_darwin {
                     crate::native_runner_c::TargetSdk::PinnedDarwin(sdk, &standing.native.sdk_tree)
                 } else {
                     crate::native_runner_c::TargetSdk::Macos(sdk, &standing.native.sdk_tree)
                 };
-                (Some(sdk), c_sdk)
+                (Some(sdk), Some(c_sdk))
             }
             Err(why) => {
                 let ask = &standing.native;
                 return Err(NativeError::Sdk { words: held(blaze_own::text::format(scratch, core::format_args!("{why}")).as_str(), ask) });
             }
         },
-        Platform::LinuxArm64 | Platform::LinuxX86_64 => {
+        NativePlan::Image(Platform::LinuxArm64 | Platform::LinuxX86_64) => {
             if target.is_host() {
-                (None, crate::native_runner_c::TargetSdk::LinuxHost(standing.linux_sysroot_resolver()))
+                (None, Some(crate::native_runner_c::TargetSdk::LinuxHost(standing.linux_sysroot_resolver())))
             } else {
                 (
                     None,
-                    crate::native_runner_c::TargetSdk::PinnedCross {
+                    Some(crate::native_runner_c::TargetSdk::PinnedCross {
                         env_override: standing.place.target_sysroot_env,
-                    },
+                    }),
                 )
             }
         }
@@ -951,12 +957,12 @@ fn prepare_crates<'r, 'm: 's, 's>(
     // A crate whose script deferred C requests: run here, before the link (native_runner_c.rs),
     // on macOS (Apple SDK), Linux (host `/usr` sysroot + pinned clang shelf), and cross targets
     // (`Sysroot::Pinned` via `VerifiedPinnedSysroot`).
-    let mut c_tasks = Some(crate::native_runner_c::CTasks::new(
+    let mut c_tasks = target_sdk.map(|sdk| crate::native_runner_c::CTasks::new(
         ask.home,
         ask.home_root,
         checkout_root,
         target,
-        target_sdk,
+        sdk,
         &ask.fs,
         standing.workers.get(),
         standing.heap,
@@ -1100,7 +1106,7 @@ fn prepare_crates<'r, 'm: 's, 's>(
             groups: &groups,
         }));
     }
-    Ok(PreparedCrates { platform, sdk, crates })
+    Ok(PreparedCrates { sdk, crates })
 }
 
 /// THE CONTRACT OF E3: the native image of the program whose crates are `closure`, found by its
@@ -1134,7 +1140,10 @@ pub(crate) fn image_for_mode<'r>(
 ) -> Result<ProgramImage<'r>, NativeError<'r>> {
     let cx = cx.span("native: the program's image by key");
     let scratch = Frame::with_reserve(NATIVE_FRAME, bstd::mem::Tag::Other).map_err(|_| NativeError::Frame)?;
-    let prepared = prepare_crates(&cx, standing, closure, watch, &scratch)?;
+    let Some(platform) = native_image::link_platform(standing.target).native_platform() else {
+        return Err(NativeError::Platform { triple: standing.target.as_str() });
+    };
+    let prepared = prepare_crates(&cx, standing, NativePlan::Image(platform), closure, watch, &scratch)?;
     let ask = &standing.native;
     let store: &mut dyn Store<'_> = &mut *standing.store;
     let sdk = match prepared.sdk {
@@ -1146,12 +1155,40 @@ pub(crate) fn image_for_mode<'r>(
         }
         None => None,
     };
-    let (image, payload) = image_in_with_payload(&cx, &mut OnStore(store), &prepared.crates, prepared.platform, sdk, ask, need_send, need_send, &scratch)?;
+    let (image, payload) = image_in_with_payload(&cx, &mut OnStore(store), &prepared.crates, platform, sdk, ask, need_send, need_send, &scratch)?;
     let send = match payload {
-        Some(decoded) => send_of(&cx, image.key, decoded, &prepared.crates, prepared.platform, ask, &scratch)?,
+        Some(decoded) => send_of(&cx, image.key, decoded, &prepared.crates, platform, ask, &scratch)?,
         None => None,
     };
     Ok(ProgramImage { key: image.key, send })
+}
+
+/// Standalone PE can bind foreign symbols directly from emitted records. Never
+/// discard a library, initializer or deferred build-script input that needs an
+/// object linker. Ordinary build-script cfg and environment outputs are fine.
+fn pe_native_input<'a>(krate: &ProgramCrate<'a>) -> Option<(&'static str, &'a str)> {
+    // core::ffi selects the dynamic CRT with a /defaultlib directive. The PE
+    // writer already binds its CRT calls and known system APIs directly.
+    // Keep checking every other request, including the static CRT.
+    if let Some(decl) = krate.links.decls.iter().find(|decl| {
+        !decl.is_msvc_dynamic_crt() && !decl.is_windows_system_library()
+    }) {
+        return Some(("native library", decl.name));
+    }
+    if let Some(init) = krate.links.inits.first() {
+        return Some(("initializer section", init.section));
+    }
+    let (_, outputs) = krate.outputs?;
+    if outputs.c_requests().next().is_some() {
+        return Some(("deferred compilation", "C/C++"));
+    }
+    if let Some(name) = outputs.link_libs().next() {
+        return Some(("build-script library", name));
+    }
+    if let Some((_, path)) = outputs.link_search().next() {
+        return Some(("library search path", path));
+    }
+    outputs.link_args().next().map(|(_, _, arg)| ("linker argument", arg))
 }
 
 /// The laid-out native image (`blaze_native::image::Image`), sorted Rust C exports, and Rust
@@ -1165,7 +1202,13 @@ pub(crate) fn export_native_for<'r, 'm: 's, 's>(
     out_bump: blaze_own::Bump<'s>,
 ) -> Result<ExportNative<'s>, NativeError<'r>> {
     let cx = cx.span("native: layout for export");
-    let prepared = prepare_crates(&cx, standing, closure, watch, out_frame)?;
+    let link = native_image::link_platform(standing.target);
+    let plan = match link.native_platform() {
+        Some(platform) => NativePlan::Image(platform),
+        None if link == native_image::LinkPlatform::Pe32PlusArm64 => NativePlan::Arm64Pe,
+        None => return Err(NativeError::Platform { triple: standing.target.as_str() }),
+    };
+    let prepared = prepare_crates(&cx, standing, plan, closure, watch, out_frame)?;
     let ask = &standing.native;
     let alloc = out_bump.alloc();
     let crates = &prepared.crates;
@@ -1191,13 +1234,33 @@ pub(crate) fn export_native_for<'r, 'm: 's, 's>(
     let tables = tables.into_bump_slice();
     let outputs = outputs.into_bump_slice();
 
+    let mut linked = Vec::with_capacity_in(crates.len(), out_frame);
+    for (c, (table, output)) in crates.iter().zip(tables.iter().zip(outputs.iter().copied())) {
+        linked.push(ProgramCrate { package: c.package, outputs: output, links: table });
+    }
+    let linked: &'s [ProgramCrate<'s>] = linked.into_bump_slice();
+    let NativePlan::Image(platform) = plan else {
+        for krate in linked {
+            if let Some((kind, name)) = pe_native_input(krate) {
+                let words = bstd::mem::format_in!(out_frame, "Windows ARM64 cannot link {kind} `{name}` requested by `{}`", krate.package);
+                return Err(NativeError::Link { what: "the program's PE image", words: held(words.as_str(), ask) });
+            }
+        }
+        return Ok(ExportNative {
+            image: None,
+            exports: Covariant::new(CapVec::new(), alloc),
+            items: Covariant::new(CapVec::new(), alloc),
+            inits: Covariant::new(CapVec::new(), alloc),
+        });
+    };
+
     // Collect Rust initializer statics matching the target platform's section convention across
     // EVERY crate in the closure (even when the program links no native C objects, e.g. pure-Rust
     // `bstd` binaries on Linux that capture `(argc, argv, envp)` via `.init_array.00098`).
     let mut inits = Covariant::new(CapVec::new(), alloc);
     for table in tables.iter() {
         for init in table.inits.iter() {
-            let matches_platform = match prepared.platform {
+            let matches_platform = match platform {
                 Platform::LinuxArm64 | Platform::LinuxX86_64 => init.section == ".init_array" || init.section.starts_with(".init_array."),
                 Platform::MacosArm64 => {
                     init.section == "__DATA,__mod_init_func"
@@ -1213,18 +1276,13 @@ pub(crate) fn export_native_for<'r, 'm: 's, 's>(
     }
     sort_inits(&mut inits);
 
-    let mut linked = Vec::with_capacity_in(crates.len(), out_frame);
-    for (c, (table, output)) in crates.iter().zip(tables.iter().zip(outputs.iter().copied())) {
-        linked.push(ProgramCrate { package: c.package, outputs: output, links: table });
-    }
-    let linked: &'s [ProgramCrate<'s>] = linked.into_bump_slice();
     let producer: &'s ProducerId<Native> = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(ask.producer, out_frame));
-    let installs = match native_links::program_libraries(linked, prepared.platform, producer, alloc) {
+    let installs = match native_links::program_libraries(linked, platform, producer, alloc) {
         Ok(asked) => stubs_read(&cx, &asked, prepared.sdk, ask, out_frame)?.installs,
         Err(error) => return Err(NativeError::Link { what: "the program's libraries", words: held(blaze_own::text::format(out_frame, core::format_args!("{error:?}")).as_str(), ask) }),
     };
     let installs: &'s [Linked<'s>] = installs.into_bump_slice();
-    let image = match native_links::program_layout(linked, installs, prepared.platform, producer, blaze_hash::FixedState, out_bump) {
+    let image = match native_links::program_layout(linked, installs, platform, producer, blaze_hash::FixedState, out_bump) {
         Ok(image) => image,
         Err(error) => return Err(NativeError::Link { what: "the program's native image", words: held(blaze_own::text::format(out_frame, core::format_args!("{error:?}")).as_str(), ask) }),
     };
@@ -1916,6 +1974,55 @@ mod tests {
             Ok(Table::Links(links)) => assert_eq!(links.decls.iter().map(|d| d.name).collect::<std::vec::Vec<_>>(), ["z"]),
             Ok(Table::Refused(why)) => panic!("the fixture's links were refused: {why}"),
             Err(error) => panic!("cannot open the fixture's table: {error:?}"),
+        }
+    }
+
+    #[test]
+    fn pe_satisfies_only_the_dynamic_crt_directive_and_plain_system_libraries() {
+        let frame = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("a frame");
+        let erased = blaze_own::Erased::new(&frame);
+        const CRT: &str = "/defaultlib:msvcrt";
+        for (names, verbatim, refused) in [
+            (&[CRT][..], true, None),
+            (&[CRT][..], false, Some(CRT)),
+            (&["/defaultlib:libcmt"][..], true, Some("/defaultlib:libcmt")),
+            (&[CRT, "z"][..], true, Some("z")),
+            (&["KERNEL32", "User32", "synchronization"][..], false, None),
+            (&["user32", "z"][..], false, Some("z")),
+            (&["kernel32"][..], true, Some("kernel32")),
+            (&["../user32"][..], false, Some("../user32")),
+            (&["user32.lib"][..], false, Some("user32.lib")),
+        ] {
+            let bytes = table(names);
+            let Table::Links(mut links) = native_links::open_table(&bytes, erased.handle()).unwrap() else { panic!("link table") };
+            links.decls[0].modifiers.verbatim = verbatim;
+            let krate = ProgramCrate { package: "core", outputs: None, links: &links };
+            assert_eq!(pe_native_input(&krate), refused.map(|name| ("native library", name)));
+        }
+    }
+
+    #[test]
+    fn pe_accepts_rust_inputs_and_refuses_native_dependencies() {
+        let frame = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("a frame");
+        let erased = blaze_own::Erased::new(&frame);
+        let empty = table(&[]);
+        let declared = table(&["z"]);
+        let Table::Links(rust) = native_links::open_table(&empty, erased.handle()).unwrap() else { panic!("empty link table") };
+        let Table::Links(native) = native_links::open_table(&declared, erased.handle()).unwrap() else { panic!("native link table") };
+        let package = "app";
+        assert_eq!(pe_native_input(&ProgramCrate { package, outputs: None, links: &rust }), None);
+        assert_eq!(pe_native_input(&ProgramCrate { package, outputs: None, links: &native }), Some(("native library", "z")));
+        for (line, expected) in [
+            ("cargo::rustc-cfg=has_feature\n", None),
+            ("cargo::rustc-link-lib=static=z\n", Some(("build-script library", "static=z"))),
+            ("cargo::rustc-link-lib=user32\n", Some(("build-script library", "user32"))),
+            ("cargo::rustc-link-search=native=/out\n", Some(("library search path", "/out"))),
+            ("cargo::rustc-link-arg=x.obj\n", Some(("linker argument", "x.obj"))),
+        ] {
+            let payload = script_payload(line.as_bytes());
+            let (opened, _) = native_image::script_outputs(&payload, None).expect("script outputs");
+            let outputs = Some((ContentId([0; 32]), opened));
+            assert_eq!(pe_native_input(&ProgramCrate { package, outputs, links: &rust }), expected);
         }
     }
 

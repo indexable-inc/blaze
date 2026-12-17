@@ -328,10 +328,9 @@ pub struct Laid<'a, 'r> {
     /// When `Some(at)`, the image offset inside `inits` reserved for `native_merge::merge_elf` to
     /// redirect native C `Region::Inits` relocations into the single ELF `DT_INIT_ARRAY`.
     pub native_inits_at: Option<u64>,
-    /// Whether the program has a Rust thread-local runtime (`TlsRuntime`): Linux emits `PT_TLS`
-    /// for the per-thread `ROOT` slot.
+    /// Whether the image includes a thread-local descriptor (runtime-managed or Windows static TLS).
     pub has_tls: bool,
-    /// Number of Rust thread-local statics (`Space::Tls`) laid out in `DESC.vars`.
+    /// Number of Rust thread-local statics (`Space::Tls`) in the variable table.
     pub tls_count: u32,
     /// Number of synthesized 16-byte AArch64 `> 128 MiB` range-extension veneers emitted in
     /// `__text` (`0` when `.text <= 128 MiB` or on x86-64).
@@ -762,12 +761,25 @@ fn find_data(data: &[Data<'_>], by_target: &[u32], target: Target) -> Option<usi
 /// Thread-local layout inputs when the program uses Rust thread-locals (`Space::Tls`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct TlsPlan {
-    /// The `Space::Static` symbol of the 40-byte `Desc` synthesized in writable data.
+    /// The `Space::Static` symbol of the runtime descriptor or the Windows TLS index and offset table pointer.
     pub descriptor: Symbol,
     /// Initial value of `DESC.root`: `0` on macOS (written by `tls_init` at startup as
     /// `key * 8`); `TLS_ROOT_OFFSET | ROOT_OWN` on Linux (`PT_TLS` static TLS slot).
     pub initial_root: u64,
 }
+
+/// PE32+ uses absolute VAs in the TLS directory. Keep their RVAs until
+/// emitting the same rebase fixups as ordinary pointers in the template.
+#[derive(Clone, Copy)]
+struct WindowsTls {
+    directory: u64,
+    start: u64,
+    end: u64,
+}
+
+// IMAGE_TLS_DIRECTORY64.Characteristics uses IMAGE_SCN_ALIGN_1BYTES through
+// IMAGE_SCN_ALIGN_8192BYTES. The loader aligns each thread's copy independently.
+const WINDOWS_TLS_MAX_ALIGN: u32 = 8192;
 
 /// Initializer table and custom section layout inputs for [`lay_out_const_and_data`].
 #[derive(Clone, Copy, Debug)]
@@ -886,6 +898,7 @@ pub(crate) struct ConstAndData<'r> {
     pub(crate) tls_indices_at: u64,
     pub(crate) tls_rows_at: u64,
     pub(crate) tls_desc: Option<(Symbol, u64)>,
+    windows_tls: Option<WindowsTls>,
     /// Sorted by `Symbol`: `(symbol, datum_index)` for every `Space::Tls` datum; its position is
     /// the thread-local's 0-based index in `DESC.vars` and `tls_indices_at`.
     pub(crate) tls_targets: CapVec<(Symbol, u32)>,
@@ -1132,13 +1145,13 @@ fn lay_out_const_and_data<'r>(
     // The const region: the writer's head, the GOT, optional initializer array, TLS index words,
     // TLS `VarRow` table, relro parts, read-only data and TLS templates.
     let const_at = image_end(text_end, tail, page)?;
-    // Pre-compute exact `konst` and `data` byte sizes so neither vector reallocates on large binaries.
+    // Pre-compute capacity bounds so neither vector reallocates on large binaries.
     let got_len = usize_to_u64(imports_len).saturating_add(usize_to_u64(fn_got_count)).saturating_mul(8);
     if got_len > IMAGE_LIMIT.saturating_sub(const_at) {
         return Err(ExportError::TooLarge { what: "the GOT", len: got_len });
     }
-    // Track absolute const addresses. Data starts on a page boundary, so every
-    // datum alignment validated by check_data also divides the data base.
+    // Track absolute const addresses. Ordinary data alignments divide the page size.
+    // Windows TLS may need extra padding once the writable base is known.
     let got_start = image_end(const_at, plan.const_head, 8)?;
     let inits_start = image_end(got_start, got_len, 1)?;
     let mut est_konst = image_end(inits_start, total_inits_bytes, 1)?;
@@ -1148,7 +1161,9 @@ fn lay_out_const_and_data<'r>(
         est_konst = image_end(est_konst, 0, 16)?;
     }
     // TLS_CAP bounds both table sizes.
-    let tls_rows_len = tls_targets.len() * TLS_ROW_BYTES;
+    let static_tls = init_plan.platform == Platform::WindowsArm64 && tls_plan.is_some();
+    let tls_row_bytes = if static_tls { 8 } else { TLS_ROW_BYTES };
+    let tls_rows_len = tls_targets.len() * tls_row_bytes;
     est_konst = image_end(est_konst, tls_count * 8 + usize_to_u64(tls_rows_len), 1)?;
     for (pos, &i) in order.iter().enumerate() {
         if to_idx(*layout_row(rep, pos, "representative")?) != pos {
@@ -1161,12 +1176,33 @@ fn lay_out_const_and_data<'r>(
         }
     }
     let mut est_data = 0u64;
+    let mut template_len = 0u64;
+    let mut template_align = 16u32;
+    let mut data_home = LinearGuard::new(CapVec::from_elem(0, data.len()), move |v| v.drop_with(alloc));
     for &d in by_target.iter() {
         let idx = to_idx(d);
         if *layout_row(&is_init, idx, "initializer flag")? || *layout_row(&is_custom, idx, "custom section flag")? {
             continue;
         }
         let datum = layout_row(data, idx, "datum")?;
+        // Compute offsets once in symbol order. Once the writable region is placed, data_home
+        // becomes an RVA again so pointers inside the template use the usual datum fixups.
+        if static_tls && datum.target.space == Space::Tls {
+            template_align = template_align.max(datum.align);
+            let len = match datum.place {
+                DataPlace::Zeroed { len } => len,
+                DataPlace::ReadOnly | DataPlace::Writable => usize_to_u64(datum.bytes.len()),
+            };
+            let align = if datum.words.is_empty() { datum.align } else { datum.align.max(8) };
+            let offset = image_end(template_len, 0, u64::from(align))?;
+            *layout_row_mut(&mut data_home, idx, "Windows TLS offset")? = offset;
+            template_len = offset.checked_add(len)
+                .ok_or(ExportError::TooLarge { what: "Windows TLS template", len: u64::MAX })?;
+            if template_len >= IMAGE_LIMIT {
+                return Err(ExportError::TooLarge { what: "Windows TLS template", len: template_len });
+            }
+            continue;
+        }
         let in_const = match datum.target.space {
             Space::Tls => !matches!(datum.place, DataPlace::Zeroed { .. }) && !datum.bytes.is_empty(),
             Space::Static | Space::Vtable => datum.place == DataPlace::ReadOnly,
@@ -1188,7 +1224,13 @@ fn lay_out_const_and_data<'r>(
             est_data = append(est_data, u64::from(datum.align), usize_to_u64(datum.bytes.len()))?;
         }
     }
-    if tls_plan.is_some() {
+    if static_tls {
+        // Reserve a real slot even if every thread-local has size zero.
+        template_len = template_len.max(1);
+        // The data RVA is still unknown. Allow padding after the descriptor
+        // and directory even when the template needs more than a page.
+        est_data = append(est_data, 16, 56 + u64::from(template_align - 1) + template_len)?;
+    } else if tls_plan.is_some() {
         est_data = append(est_data, 8, usize_to_u64(blaze_code::tls::DESC_BYTES))?;
     }
     for g in custom_groups.iter() {
@@ -1218,7 +1260,6 @@ fn lay_out_const_and_data<'r>(
     pad_to(&mut konst, const_at, 8)?;
     let got_len = usize::try_from(got_len).map_err(|cause| ExportError::Integer { cause, what: "the GOT", len: got_len })?;
     extend_zeros(&mut konst, got_len)?;
-    let mut data_home = LinearGuard::new(CapVec::from_elem(0, data.len()), move |v| v.drop_with(alloc));
     let fixed_bytes = init_plan.fixed_slot_bytes();
     let tls_init_at = init_plan.tls_init_fn.map(|_| inits_start);
     let bootstrap_init_at = init_plan.bootstrap_init_fn.map(|_| inits_start + (fixed_bytes - 8));
@@ -1280,7 +1321,7 @@ fn lay_out_const_and_data<'r>(
         }
         let datum = layout_row(data, idx, "datum")?;
         let in_const = match datum.target.space {
-            Space::Tls => !matches!(datum.place, DataPlace::Zeroed { .. }) && !datum.bytes.is_empty(),
+            Space::Tls => !static_tls && !matches!(datum.place, DataPlace::Zeroed { .. }) && !datum.bytes.is_empty(),
             Space::Static | Space::Vtable => datum.place == DataPlace::ReadOnly,
             Space::Func | Space::Outside | Space::WeakOutside => false,
         };
@@ -1337,8 +1378,17 @@ fn lay_out_const_and_data<'r>(
             writable: false,
         });
     }
-    // Populate each TLS `VarRow` (32 bytes: size, align, init=0 rebased in `finish`, init_len).
+    // Windows uses an offset per index. Runtime-managed TLS uses a full VarRow per index.
     for (k, &(_, d)) in tls_targets.iter().enumerate() {
+        // TLS_CAP bounds k and the full table already fits the const region.
+        let start = tls_rows_offset + k * tls_row_bytes;
+        let dst = konst.get_mut(start..).and_then(|tail| tail.get_mut(..tls_row_bytes))
+            .ok_or(ExportError::TooLarge { what: "TLS row offset", len: usize_to_u64(start) })?;
+        if static_tls {
+            let offset = *layout_row(&data_home, to_idx(d), "Windows TLS offset")?;
+            dst.copy_from_slice(&offset.to_le_bytes());
+            continue;
+        }
         let datum = layout_row(data, to_idx(d), "TLS row datum")?;
         let (size, init_len) = match datum.place {
             DataPlace::Zeroed { len } => (len, 0u64),
@@ -1350,10 +1400,6 @@ fn lay_out_const_and_data<'r>(
         // At least 8-byte alignment: macOS `aligned_alloc` refuses smaller alignments.
         let align = u64::from(datum.align).max(8);
         let row = tls_var_row(size, align, 0, init_len);
-        // TLS_CAP bounds k and the full table already fits the const region.
-        let start = tls_rows_offset + k * TLS_ROW_BYTES;
-        let dst = konst.get_mut(start..).and_then(|tail| tail.get_mut(..TLS_ROW_BYTES))
-            .ok_or(ExportError::TooLarge { what: "TLS row offset", len: usize_to_u64(start) })?;
         dst.copy_from_slice(&row);
     }
     // The data region: writable data, optional TLS `Desc`, then zeroed data with no file bytes.
@@ -1376,7 +1422,39 @@ fn lay_out_const_and_data<'r>(
             bytes.extend_from_slice(datum.bytes);
         }
     }
+    let mut windows_tls = None;
     let tls_desc = match tls_plan {
+        Some(t) if static_tls => {
+            pad_to(&mut bytes, data_at, 16)?;
+            let at = data_at + usize_to_u64(bytes.len());
+            // The loader writes a DWORD at the descriptor. The pointer at +8 addresses
+            // the offset table. IMAGE_TLS_DIRECTORY64 immediately follows both slots.
+            extend_zeros(&mut bytes, 16)?;
+            let directory = data_at + usize_to_u64(bytes.len());
+            // Three rebased pointers, null callbacks and zero SizeOfZeroFill.
+            extend_zeros(&mut bytes, 36)?;
+            let characteristics = (template_align.trailing_zeros() + 1) << 20;
+            bytes.extend_from_slice(&characteristics.to_le_bytes());
+            pad_to(&mut bytes, data_at, u64::from(template_align))?;
+            let start = data_at + usize_to_u64(bytes.len());
+            let template = bytes.len();
+            extend_zeros(&mut bytes, usize::try_from(template_len)
+                .map_err(|cause| ExportError::Integer { cause, what: "Windows TLS template", len: template_len })?)?;
+            for &(_, d) in tls_targets.iter() {
+                let idx = to_idx(d);
+                let datum = layout_row(data, idx, "Windows TLS datum")?;
+                let home = layout_row_mut(&mut data_home, idx, "Windows TLS offset")?;
+                let offset = usize::try_from(*home)
+                    .map_err(|cause| ExportError::Integer { cause, what: "Windows TLS offset", len: *home })?;
+                let dst = bytes.get_mut(template..).and_then(|tail| tail.get_mut(offset..))
+                    .and_then(|tail| tail.get_mut(..datum.bytes.len()))
+                    .ok_or(ExportError::TooLarge { what: "Windows TLS offset", len: *home })?;
+                dst.copy_from_slice(datum.bytes);
+                *home += start;
+            }
+            windows_tls = Some(WindowsTls { directory, start, end: start + template_len });
+            Some((t.descriptor, at))
+        }
         Some(t) => {
             pad_to(&mut bytes, data_at, 8)?;
             let at = data_at + u64::try_from(bytes.len()).unwrap_or(u64::MAX);
@@ -1448,6 +1526,7 @@ fn lay_out_const_and_data<'r>(
         tls_indices_at,
         tls_rows_at,
         tls_desc,
+        windows_tls,
         tls_targets: LinearGuard::dismiss(tls_targets),
         relro_at: LinearGuard::dismiss(relro_at),
         data_home: LinearGuard::dismiss(data_home),
@@ -1751,6 +1830,7 @@ impl<'r> ConstAndData<'r> {
             tls_indices_at,
             tls_rows_at,
             tls_desc,
+            windows_tls,
             tls_targets,
             relro_at,
             data_home,
@@ -1804,8 +1884,13 @@ impl<'r> ConstAndData<'r> {
                 fixups.push(Fixup { at, to: FixTo::Rebase { target } });
             }
         }
-        // Emit `DESC.vars` and each `VarRow.init` rebase.
-        if let Some((_, desc_at)) = tls_desc.filter(|_| !tls_targets.is_empty()) {
+        // PE32+ uses absolute VAs for StartAddressOfRawData, EndAddressOfRawData and AddressOfIndex.
+        if let (Some((_, desc_at)), Some(tls)) = (tls_desc, windows_tls) {
+            fixups.push(Fixup { at: desc_at + 8, to: FixTo::Rebase { target: tls_rows_at } });
+            fixups.push(Fixup { at: tls.directory, to: FixTo::Rebase { target: tls.start } });
+            fixups.push(Fixup { at: tls.directory + 8, to: FixTo::Rebase { target: tls.end } });
+            fixups.push(Fixup { at: tls.directory + 16, to: FixTo::Rebase { target: desc_at } });
+        } else if let Some((_, desc_at)) = tls_desc.filter(|_| !tls_targets.is_empty()) {
             let desc_vars_off = u64::try_from(DESC_VARS).unwrap_or(0);
             fixups.push(Fixup { at: desc_at + desc_vars_off, to: FixTo::Rebase { target: tls_rows_at } });
             let row_init_off = u64::try_from(ROW_INIT).unwrap_or(0);
@@ -1998,7 +2083,7 @@ pub(crate) fn pad_to(bytes: &mut CapVec<u8>, region_at: u64, align: u64) -> Resu
 }
 
 /// Checks every datum's form and returns their indices sorted by target.
-pub(crate) fn check_data(data: &[Data<'_>], tls_desc: Option<Symbol>, page: u64) -> Result<CapVec<u32>, ExportError> using alloc: Alloc<'_> {
+pub(crate) fn check_data(data: &[Data<'_>], tls_desc: Option<Symbol>, page: u64, platform: Platform) -> Result<CapVec<u32>, ExportError> using alloc: Alloc<'_> {
     u32::try_from(data.len()).map_err(|cause| ExportError::Integer {
         cause, what: "datum count", len: usize_to_u64(data.len()),
     })?;
@@ -2015,7 +2100,12 @@ pub(crate) fn check_data(data: &[Data<'_>], tls_desc: Option<Symbol>, page: u64)
                 return Err(ExportError::TwoData { target: d.target });
             }
         }
-        if !d.align.is_power_of_two() || u64::from(d.align) > page {
+        let max_align = if d.target.space == Space::Tls && platform == Platform::WindowsArm64 {
+            u64::from(WINDOWS_TLS_MAX_ALIGN)
+        } else {
+            page
+        };
+        if !d.align.is_power_of_two() || u64::from(d.align) > max_align {
             return Err(ExportError::DataAlign { target: d.target, align: d.align });
         }
         if matches!(d.place, DataPlace::Zeroed { .. }) && (!d.bytes.is_empty() || !d.words.is_empty()) {
@@ -2066,7 +2156,7 @@ fn layout_row_mut<'a, T>(rows: &'a mut [T], index: usize, what: &'static str) ->
 }
 
 #[inline]
-fn to_idx(v: u32) -> usize {
+pub(super) fn to_idx(v: u32) -> usize {
     usize::try_from(v).unwrap_or(usize::MAX)
 }
 
@@ -2475,10 +2565,14 @@ fn fill_trap_chunk(bytes: &mut [u8], offset: usize, is_x86_64: bool) {
     if is_x86_64 {
         bytes.fill(0xCC);
     } else {
-        let trap = 0xD420_0000u32.to_le_bytes();
-        let phase = offset % trap.len();
-        for (byte, value) in bytes.iter_mut().zip(trap.iter().cycle().skip(phase)) {
-            *byte = *value;
+        let [a, b, c, d] = a64::brk(0).to_le_bytes();
+        for (i, byte) in bytes.iter_mut().enumerate() {
+            *byte = match offset.wrapping_add(i) & 3 {
+                0 => a,
+                1 => b,
+                2 => c,
+                _ => d,
+            };
         }
     }
 }
@@ -2820,10 +2914,12 @@ pub(crate) struct TextEmitPlan<'id> {
     tls_targets: CapVec<(Symbol, u32)>,
     tls_indices_at: u64,
     tls_desc: Option<(Symbol, u64)>,
+    windows_tls_directory_rva: Option<u64>,
     got_at: u64,
     text_at: u64,
     fns_text_len: usize,
     total_text_len: usize,
+    pub(crate) arm64_runtime: crate::pe::Arm64Runtime,
     is_x86_64: bool,
     incremental: IncrementalLayoutConfig,
     pub(crate) overflow_at: u64,
@@ -2846,6 +2942,7 @@ impl<'id> TextEmitPlan<'id> {
         self.tls_targets.free();
         self.stub_at.free();
         self.veneers.free();
+        self.arm64_runtime.free();
         self.indices.free();
     }
 
@@ -2865,6 +2962,16 @@ impl<'id> TextEmitPlan<'id> {
 
     pub(crate) fn tls_indices_at(&self) -> u64 {
         self.tls_indices_at
+    }
+
+    pub(crate) fn windows_tls_directory_rva(&self) -> Option<u64> {
+        self.windows_tls_directory_rva
+    }
+
+    fn arm64_runtime_offset(&self) -> Result<usize, ExportError> {
+        let len = self.arm64_runtime.code.len();
+        self.total_text_len.checked_sub(len)
+            .ok_or(ExportError::TooLarge { what: "ARM64 runtime code", len: usize_to_u64(len) })
     }
 
     /// Returns the `.text` RVA of the direct-branch / IAT-jump stub for import `index`, if one was
@@ -2964,7 +3071,10 @@ impl<'id> TextEmitPlan<'id> {
         let mut scratch = LinearGuard::new(
             alloc_zeroed(splits.last().copied().unwrap_or(0))?, move |v| v.drop_with(alloc),
         );
-        let mut results = LinearGuard::new(CapVec::with_capacity(parts.len()), move |v| v.drop_with(alloc));
+        let mut results = LinearGuard::new(
+            CapVec::<Option<Result<(), EmitError<W::Error>>>>::with_capacity(parts.len()),
+            move |v| v.drop_with(alloc),
+        );
         for _ in parts.iter() {
             results.push(None);
         }
@@ -3028,11 +3138,16 @@ impl<'id> TextEmitPlan<'id> {
             }
             writer.write_slice_at(text_at + (at - self.text_at), &bytes).map_err(EmitError::Storage)?;
         }
+        let runtime = self.arm64_runtime.code.as_slice();
+        if !runtime.is_empty() {
+            writer.write_slice_at(text_at + usize_to_u64(self.arm64_runtime_offset()?), runtime)
+                .map_err(EmitError::Storage)?;
+        }
         let len = usize::try_from(self.overflow_len)
             .map_err(|cause| ExportError::Integer { cause, what: "overflow arena size", len: self.overflow_len })?;
         for_each_job(runner, len / SLAB + usize::from(len % SLAB != 0), |job| {
             let start = job * SLAB;
-            let mut slab = [0; SLAB];
+            let mut slab = [0u8; SLAB];
             let bytes = slab.get_mut(..SLAB.min(len - start)).ok_or(ExportError::IncompleteWorker { what: "overflow slab" })?;
             fill_trap_chunk(bytes, start, self.is_x86_64);
             writer.write_slice_at(text_at + (self.overflow_at - self.text_at) + usize_to_u64(start), bytes)
@@ -3141,6 +3256,10 @@ impl<'id> TextEmitPlan<'id> {
             write32(text, x + 12, NOP);
         }
 
+        let runtime = self.arm64_runtime.code.as_slice();
+        text.get_mut(self.arm64_runtime_offset()?..)
+            .ok_or(ExportError::TooLarge { what: "ARM64 runtime code", len: usize_to_u64(runtime.len()) })?
+            .copy_from_slice(runtime);
         // Write direct-branch PLT stubs in the tail of `text`.
         for (k, (imp, &at)) in imports.iter().zip(self.stub_at.as_slice().iter()).enumerate() {
             if at == NO_STUB {
@@ -3497,7 +3616,7 @@ pub(crate) fn lay_out_plan_par<'a, 'r, 'id, R: ExportRunner>(
             return Err(ExportError::TwoRecords { symbol });
         }
     }
-    let by_target = LinearGuard::new(check_data(data, tls_plan.map(|t| t.descriptor), page)?, move |v| v.drop_with(alloc));
+    let by_target = LinearGuard::new(check_data(data, tls_plan.map(|t| t.descriptor), page, init_plan.platform)?, move |v| v.drop_with(alloc));
     let Some(entry_member) = find_member(members, &by_symbol, entry) else {
         return Err(ExportError::NoEntry { symbol: entry });
     };
@@ -3710,6 +3829,9 @@ pub(crate) fn lay_out_plan_par<'a, 'r, 'id, R: ExportRunner>(
             }
         }
     }
+    if init_plan.platform == Platform::WindowsArm64 {
+        crate::pe::Arm64Runtime::add_dependencies(&mut imports);
+    }
     dedup_imports(&mut imports);
     u32::try_from(imports.len()).map_err(|cause| ExportError::Integer {
         cause, what: "import count", len: usize_to_u64(imports.len()),
@@ -3845,6 +3967,11 @@ pub(crate) fn lay_out_plan_par<'a, 'r, 'id, R: ExportRunner>(
     };
     let veneer_count = u32::try_from(veneers.len())
         .map_err(|cause| ExportError::Integer { cause, what: "AArch64 range-extension veneers", len: usize_to_u64(veneers.len()) })?;
+    let arm64_runtime = LinearGuard::new(
+        crate::pe::Arm64Runtime::plan(init_plan.platform, &imports, plan.text_at + text_cursor),
+        move |runtime| { with alloc = alloc { runtime.free(); } },
+    );
+    text_cursor += usize_to_u64(arm64_runtime.code.len());
     let total_text_len = usize::try_from(text_cursor)
         .map_err(|cause| ExportError::Integer { cause, what: "the code region", len: text_cursor })?;
     let text_end = plan.text_at + text_cursor;
@@ -3871,7 +3998,11 @@ pub(crate) fn lay_out_plan_par<'a, 'r, 'id, R: ExportRunner>(
     for k in 0..imports.len() {
         let k_u64 = u64::try_from(k).map_err(|cause| ExportError::Integer { cause, what: "GOT import index", len: u64::MAX })?;
         let k_u32 = u32::try_from(k).map_err(|cause| ExportError::Integer { cause, what: "GOT import index", len: k_u64 })?;
-        fixups.push(Fixup { at: regions.got_at + 8 * k_u64, to: FixTo::Bind { import: k_u32 } });
+        let to = match arm64_runtime.address(k) {
+            Some(target) => FixTo::Rebase { target },
+            None => FixTo::Bind { import: k_u32 },
+        };
+        fixups.push(Fixup { at: regions.got_at + 8 * k_u64, to });
     }
     let fn_got_at = if fn_got_count > 0 {
         let start = regions.got_at + 8 * usize_to_u64(imports.len());
@@ -3940,6 +4071,7 @@ pub(crate) fn lay_out_plan_par<'a, 'r, 'id, R: ExportRunner>(
             }
         }
     }
+    let windows_tls_directory_rva = regions.windows_tls.map(|tls| tls.directory);
     let (mut laid, relro_at, data_home, tls_targets, tls_indices_at, tls_desc, got_at) = LinearGuard::dismiss(regions).finish_with_indices(
         members,
         &indices,
@@ -3974,10 +4106,12 @@ pub(crate) fn lay_out_plan_par<'a, 'r, 'id, R: ExportRunner>(
         tls_targets,
         tls_indices_at,
         tls_desc,
+        windows_tls_directory_rva,
         got_at,
         text_at: plan.text_at,
         fns_text_len,
         total_text_len,
+        arm64_runtime: LinearGuard::dismiss(arm64_runtime),
         is_x86_64,
         incremental,
         overflow_at,
@@ -4866,7 +5000,7 @@ impl<'a> SlotTable<'a> {
         mut read: impl FnMut(u64, &mut [u8]) -> Result<(), crate::par::EmitError<E>>,
     ) -> Result<SlotTable<'a>, crate::par::EmitError<E>> using alloc: Alloc<'a> {
         let text_len = usize_to_u64(text_plan.total_text_len());
-        let mut scratch = [0; 16 << 10];
+        let mut scratch = [0u8; 16 << 10];
         let text_end = laid.text_at.saturating_add(text_len);
         let functions_end = text_plan.stub_at.iter().copied()
             .filter(|&at| at != NO_STUB)
@@ -6879,6 +7013,95 @@ mod bolt_tests {
         }
         declare(&mut r, &TestDeclares).unwrap();
         encoded(&seal(r).unwrap(), alloc).into_vec()
+    }
+
+    #[test]
+    fn windows_arm64_tls_template_preserves_alignment_indices_and_rebases() {
+        use crate::input::{Data, DataPlace, DataWord, Platform};
+        use super::{FixTo, InitPlan, TlsPlan};
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let code = with alloc = alloc { make_fn(1, &[], &[], &[], false, 0) };
+        let entry = sym("entry");
+        let members = [Member { symbol: entry, record: read_v2(&code).unwrap(), tier: Some(Tier::Fast) }];
+        let descriptor = blaze_code::tls::windows_descriptor();
+        let tls = Some(TlsPlan { descriptor, initial_root: 0 });
+        let init = InitPlan { platform: Platform::WindowsArm64, ..InitPlan::default() };
+        let zero = Data {
+            target: Target { space: Space::Tls, symbol: Symbol([1; 32]) },
+            bytes: &[], align: 1, words: &[], outside: &[], place: DataPlace::Zeroed { len: 3 },
+        };
+        let words = [DataWord { at: 0, target: Some(func("entry")), addend: 0 }];
+        let value = Data {
+            target: Target { space: Space::Tls, symbol: Symbol([2; 32]) },
+            bytes: &[0, 0, 0, 0, 0, 0, 0, 0, 42], align: 16, words: &words, outside: &[], place: DataPlace::Writable,
+        };
+        let data = [value, zero];
+        let laid = with alloc = alloc {
+            super::lay_out_with_tls_par(
+                &members, &data, entry, None, crate::pe::plan_for(), 0, tls, init,
+                false, &super::SequentialExportRunner, &mut super::ExportLinkTimes::default(),
+            ).unwrap()
+        };
+        let rebase = |at| match laid.fixups.iter().find(|f| f.at == at).unwrap().to {
+            FixTo::Rebase { target } => target,
+            FixTo::Bind { .. } => panic!("expected an image-relative pointer"),
+        };
+        let key = laid.data_home(Target { space: Space::Static, symbol: descriptor }).unwrap();
+        let directory = key + 16;
+        let start = rebase(directory);
+        let end = rebase(directory + 8);
+        assert_eq!(rebase(directory + 16), key);
+        let dir = usize::try_from(directory - laid.data_at).unwrap();
+        assert_eq!(&laid.data[dir + 24..dir + 36], &[0; 12]);
+        assert_eq!(&laid.data[dir + 36..dir + 40], &0x0050_0000u32.to_le_bytes());
+        assert_eq!(start % 16, 0);
+        assert_eq!(end - start, 25);
+        assert_eq!(rebase(start + 16), laid.entry);
+        let rows = usize::try_from(rebase(key + 8) - laid.const_at).unwrap();
+        assert_eq!(&laid.konst[rows..rows + 8], &0u64.to_le_bytes());
+        assert_eq!(&laid.konst[rows + 8..rows + 16], &16u64.to_le_bytes());
+        let offset = usize::try_from(start - laid.data_at).unwrap();
+        assert_eq!(&laid.data[offset..offset + 16], &[0; 16]);
+        assert_eq!(laid.data[offset + 24], 42);
+        with alloc = alloc { laid.free(); }
+
+        let aligned = [Data { align: 8192, ..value }, zero];
+        let laid = with alloc = alloc {
+            super::lay_out_with_tls_par(
+                &members, &aligned, entry, None, crate::pe::plan_for(), 0, tls, init,
+                false, &super::SequentialExportRunner, &mut super::ExportLinkTimes::default(),
+            ).unwrap()
+        };
+        let key = laid.data_home(Target { space: Space::Static, symbol: descriptor }).unwrap();
+        let dir = usize::try_from(key + 16 - laid.data_at).unwrap();
+        assert_eq!(&laid.data[dir + 36..dir + 40], &0x00e0_0000u32.to_le_bytes());
+        let start = match laid.fixups.iter().find(|f| f.at == key + 16).unwrap().to {
+            FixTo::Rebase { target } => target,
+            FixTo::Bind { .. } => panic!("expected a rebased template"),
+        };
+        assert_eq!(start % 8192, 0);
+        assert!(laid.fixups.iter().any(|f| f.at == start + 8192));
+        let offset = usize::try_from(start - laid.data_at).unwrap();
+        assert_eq!(laid.data[offset + 8192 + 8], 42);
+        with alloc = alloc { laid.free(); }
+
+        let invalid = [Data { align: 16384, ..value }];
+        let result = with alloc = alloc {
+            super::lay_out_with_tls_par(
+                &members, &invalid, entry, None, crate::pe::plan_for(), 0, tls, init,
+                false, &super::SequentialExportRunner, &mut super::ExportLinkTimes::default(),
+            )
+        };
+        match result {
+            Err(super::ExportError::DataAlign { align: 16384, .. }) => {}
+            Err(error) => panic!("unexpected Windows TLS error {error}"),
+            Ok(laid) => {
+                with alloc = alloc { laid.free(); }
+                panic!("accepted Windows TLS alignment greater than 8192");
+            }
+        }
+        with alloc = alloc { code.free(); }
     }
 
     struct SynthGraph<'a> {

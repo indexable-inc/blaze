@@ -74,7 +74,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
     }
 
     /// Target intrinsic `inst`: `blaze.va_start` returns the address of the first stacked
-    /// variadic argument (`fp + stack_off` on Apple arm64); `blaze.va_start_aapcs64(dst)`
+    /// variadic argument (`fp + stack_off` on Apple and Windows ARM64). `blaze.va_start_aapcs64(dst)`
     /// initializes the 32-byte Linux AAPCS64 `VaListInner` at `dst`; every other entry takes one
     /// `iconst` immediate encoded into the instruction.
     pub(super) fn target_intrinsic(&mut self, inst: usize, op: Op) -> Result<(), EmitError> {
@@ -85,8 +85,8 @@ impl<A: Allocator> Pass<'_, '_, A> {
             if !args.is_empty() {
                 return Err(unsupported(inst, op, "`blaze.va_start` with arguments"));
             }
-            let Some(VaStart::Apple { stack_off }) = self.va_start else {
-                return Err(unsupported(inst, op, "`blaze.va_start` outside an Apple arm64 C-variadic function"));
+            let Some(VaStart::Ptr { stack_off }) = self.va_start else {
+                return Err(unsupported(inst, op, "`blaze.va_start` outside an Apple or Windows ARM64 C-variadic function"));
             };
             self.emit_add_off(X9, FP, stack_off);
             self.st(X9, inst);

@@ -157,7 +157,7 @@ pub struct IntVal(Bound);
 
 impl From<i128> for IntVal {
     fn from(value: i128) -> Self {
-        if value < 0 { Self(Bound::Negative(value)) } else { Self::from(value.unsigned_abs()) }
+        if value < 0 { Self(Bound::Negative(value)) } else { Self(Bound::Nonnegative(value.unsigned_abs())) }
     }
 }
 
@@ -330,7 +330,7 @@ fn remainder(kind: IntKind, lhs: IntInterval, rhs: IntInterval) -> Result<IntInt
     } else {
         IntVal::ZERO
     };
-    Ok(IntInterval { lo, hi: lhs.hi.max(IntVal::ZERO).min(limit.into()) })
+    Ok(IntInterval { lo, hi: lhs.hi.max(IntVal::ZERO).min(IntVal::from(limit)) })
 }
 
 fn shift(kind: IntKind, lhs: IntInterval, rhs: IntInterval, left: bool) -> Result<IntInterval, OverflowReason> {

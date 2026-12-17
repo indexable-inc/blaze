@@ -1378,7 +1378,7 @@ fn decode_dict_bitpack(
         what: "DictBitPack dictionary byte size overflow",
         at: 0,
     })?;
-    let mut dict_bytes = cap::Vec::try_with_capacity(dict_bytes_len)?;
+    let mut dict_bytes = cap::Vec::<u8>::try_with_capacity(dict_bytes_len)?;
     decode_fastlanes_u32(dict_wire, dict_bytes_len, &mut dict_bytes)?;
     // The decoded length is exactly dict_len * 4. Reuse the little-endian words directly.
     let dict = dict_bytes.as_slice().as_chunks::<4>().0;
@@ -1894,7 +1894,7 @@ fn lz_rans4_encode(
     let extra_cap = (input.len() / 16).saturating_add(16);
     let stream = |capacity: usize, small: usize| {
         cap::Vec::<u8>::try_with_capacity(capacity)
-            .or_else(|_| cap::Vec::try_with_capacity(capacity.min(small)))
+            .or_else(|_| cap::Vec::<u8>::try_with_capacity(capacity.min(small)))
     };
     let mut tokens = stream(tok_cap, 4096)?;
     let mut literals = stream(input.len(), 4096)?;

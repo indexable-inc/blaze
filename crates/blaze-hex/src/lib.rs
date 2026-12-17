@@ -182,7 +182,8 @@ fn encode_exact(bytes: &[u8], out: &mut [u8], upper: bool) {
         (rest, places.into_remainder())
     };
     for (&b, pair) in bytes.iter().zip(out.chunks_exact_mut(2)) {
-        pair.copy_from_slice(&if upper { byte_upper(b) } else { byte(b) });
+        let digits = if upper { byte_upper(b) } else { byte(b) };
+        pair.copy_from_slice(&digits);
     }
 }
 

@@ -223,9 +223,13 @@ fn run_events<'s>(
             continue;
         }
         spent += 1;
-        let mut out = BodyOut::new_in(alloc);
         // The body's cfg set answers the call's `cfg!`; it is back before the next step.
-        let cfg = m.lend_cfg();
+        let Some(cfg) = m.lend_cfg() else {
+            m.parse_error();
+            m.unexpanded(request, Why::ExpansionFailed);
+            continue;
+        };
+        let mut out = BodyOut::new_in(alloc);
         while locals.len() < m.local_macro_count() {
             let added = m.local_macro(locals.len(), &generated, &starts, &bytes);
             with alloc = scratch { locals.push(added) };
@@ -259,7 +263,7 @@ fn run_events<'s>(
                 };
                 if real != out.words.words.len()
                     || !words.get(real..).is_some_and(|pad| pad.iter().all(|&word| word == Tokens::EOF_WORD))
-                    || !words.iter().take(real).copied().all(valid_word)
+                    || !words.iter().take(real).all(|&word| valid_word(word))
                 {
                     m.unexpanded(request, Why::ExpansionFailed);
                     continue;
@@ -619,7 +623,7 @@ impl<'z> ZirFeed<'z, '_> {
                 } else {
                     let scratch = m.scratch_allocator();
                     if kind != SyntaxKind::BLOCK_EXPR
-                        || !tokens.raw.iter().copied().all(valid_word)
+                        || !tokens.raw.iter().all(|&word| valid_word(word))
                         || parser::word_kind(*tokens.raw.first()?) != SyntaxKind::L_CURLY
                         || parser::word_kind(*tokens.raw.last()?) != SyntaxKind::R_CURLY
                     {

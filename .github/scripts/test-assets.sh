@@ -50,6 +50,23 @@ tar -czf out/blaze-linux-x64.tar.gz stage4/blaze
 seed_digest
 roundtrip bootstrap
 mv out seed
+export RELEASE_WINDOWS_ARM64=false
+add_target() {
+  local target=$1 root ext name base
+  root=sysroot-$TAG-$target.bzex01
+  echo BZEX01 > "$root"
+  sha256sum "$root" > "$root.sha256"
+  ext=
+  if [[ "$target" == *windows* ]]; then ext=.exe; fi
+  for name in blaze blaze-launcher blaze-fact-shim; do
+    base=$name-$TAG-$target$ext
+    echo binary > "$base"
+    sha256sum "$base" > "$base.sha256"
+    gzip "$base"
+    sha256sum "$base.gz" > "$base.gz.sha256"
+    if [[ "$target" == wasm* ]]; then break; fi
+  done
+}
 mkdir out
 (
   cd out
@@ -57,19 +74,7 @@ mkdir out
   tar -cJf library-test.tar.xz source
   rm source
   for target in aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu aarch64-apple-darwin x86_64-pc-windows-msvc wasm32-unknown-unknown; do
-    root=sysroot-$TAG-$target.bzex01
-    echo BZEX01 > "$root"
-    sha256sum "$root" > "$root.sha256"
-    ext=
-    if [[ "$target" == *windows* ]]; then ext=.exe; fi
-    for name in blaze blaze-launcher blaze-fact-shim; do
-      base=$name-$TAG-$target$ext
-      echo binary > "$base"
-      sha256sum "$base" > "$base.sha256"
-      gzip "$base"
-      sha256sum "$base.gz" > "$base.gz.sha256"
-      if [[ "$target" == wasm* ]]; then break; fi
-    done
+    add_target "$target"
   done
 )
 BUILD_DIGEST=$(cd out && sha256sum library-* | sha256sum | cut -d' ' -f1)
@@ -78,5 +83,19 @@ cp "$sidecar" original
 printf '%064d  ../unexpected\n' 0 >> "$sidecar"
 reject release attest
 mv original "$sidecar"
+cp -R out canary
+roundtrip release
+mv out tested-canary
+mv canary out
+
+# Tagged and manual releases require Windows ARM64 and all its companions.
+export RELEASE_WINDOWS_ARM64=true
+reject release attest
+(cd out && add_target aarch64-pc-windows-msvc)
+RELEASE_WINDOWS_ARM64=false reject release attest
+sidecar=out/blaze-launcher-$TAG-aarch64-pc-windows-msvc.exe.sha256
+mv "$sidecar" out/unexpected.sha256
+reject release attest
+mv out/unexpected.sha256 "$sidecar"
 roundtrip release
 echo "Artifact validation passed"

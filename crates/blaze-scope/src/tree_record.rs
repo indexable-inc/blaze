@@ -268,7 +268,7 @@ impl<'r> TreeRecord<'r> {
         }
         let (no_std, no_core, arbitrary_ints) = (flag(&mut r)?, flag(&mut r)?, flag(&mut r)?);
         let recursion_limit = u32::from_le_bytes(*r.array::<4>().map_err(TreeRecordError::Short)?);
-        let (n, mut tools) = table(&mut r, 4, "tools", alloc)?;
+        let (n, mut tools) = table::<&'r str>(&mut r, 4, "tools", alloc)?;
         for _ in 0..n {
             tools.push(text(&mut r)?);
         }
@@ -307,11 +307,11 @@ impl<'r> TreeRecord<'r> {
             }
             let has_file_attrs = flag(&mut r)?;
             let (cfg_ok, nip, mu) = (flag(&mut r)?, flag(&mut r)?, flag(&mut r)?);
-            let (n, mut lines) = table(&mut r, 33, "module lines", alloc)?;
+            let (n, mut lines) = table::<(ItemKey, bool)>(&mut r, 33, "module lines", alloc)?;
             for _ in 0..n {
                 lines.push((key(&mut r)?, flag(&mut r)?));
             }
-            let (n, mut rows) = table(&mut r, 12, "walk rows", alloc)?;
+            let (n, mut rows) = table::<WalkRow<'r>>(&mut r, 12, "walk rows", alloc)?;
             for _ in 0..n {
                 let name = text(&mut r)?;
                 let (inline, no_implicit_prelude, row_macro_use, has_path) = (flag(&mut r)?, flag(&mut r)?, flag(&mut r)?, flag(&mut r)?);
@@ -346,7 +346,7 @@ impl<'r> TreeRecord<'r> {
             if idx(module) >= modules.len() {
                 return Err(TreeRecordError::Malformed { what: "enum module" });
             }
-            let (v, mut variants) = table(&mut r, 37, "variants", alloc)?;
+            let (v, mut variants) = table::<Variant<&'r str>>(&mut r, 37, "variants", alloc)?;
             for _ in 0..v {
                 let variant = key(&mut r)?;
                 let record = flag(&mut r)?;

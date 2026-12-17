@@ -333,7 +333,8 @@ fn put_rows<T: Record>(out: &mut impl Output, rows: &[T]) -> Result<()> {
 
 // A single aligned row, including record_at's required header space. The
 // previous row doubles as the delta predictor. No aligned input copy.
-const ROW: usize = blaze_format::HEADER_LEN.next_multiple_of(16);
+const ROW: usize = 64;
+const _: () = assert!(ROW == blaze_format::HEADER_LEN.next_multiple_of(16));
 #[repr(align(16))]
 struct Scratch([u8; ROW + 64]);
 

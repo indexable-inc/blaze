@@ -93,10 +93,10 @@ fn verification_mode(tokens: &mut impl Iterator<Item = blaze_zir::SyntaxKind>) -
     None
 }
 
-/// Return the erased mode and the remaining signature tokens after `fn`.
-pub(crate) fn verification_signature<'a>(
-    zir: blaze_zir::ZirView<'a>, item: usize,
-) -> Option<(FnMode, impl Iterator<Item = blaze_zir::SyntaxKind> + 'a)> {
+/// Return the erased mode and whether the signature after `fn` includes `ensures`.
+pub(crate) fn verification_signature(
+    zir: blaze_zir::ZirView<'_>, item: usize,
+) -> Option<(FnMode, bool)> {
     if zir.extensions.is_none() || *zir.item_kind.get(item)? != blaze_zir::ItemKind::Fn.byte() {
         return None;
     }
@@ -108,7 +108,8 @@ pub(crate) fn verification_signature<'a>(
             let Ok(kind) = u16::try_from(*zir.data.get(i)?) else { return None };
             Some(blaze_zir::syntax_kind(kind))
         });
-    Some((verification_mode(&mut tokens)?, tokens))
+    let mode = verification_mode(&mut tokens)?;
+    Some((mode, tokens.any(|kind| kind == blaze_zir::SyntaxKind::ENSURES_KW)))
 }
 
 /// Lowers one ZIR item's body and converts it with the caller's written-type adapter.
@@ -3370,8 +3371,14 @@ fn pat_end(text: &str) -> Option<PatEnd<'_>> {
     if digits.as_bytes().first().is_some_and(u8::is_ascii_digit) {
         return int_literal(digits).map(|(magnitude, _)| PatEnd::Int { neg, magnitude });
     }
-    let path_char = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == ':' || c == '$';
-    if !neg && !digits.is_empty() && digits.chars().all(path_char) {
+    // Expanded tokens may have spaces beside `::`. Keep the original text for
+    // resolution, but never accept separated identifiers as one segment.
+    let path_char = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$';
+    let path = digits.strip_prefix("::").unwrap_or(digits);
+    if !neg && path.split("::").all(|part| {
+        let part = part.trim();
+        !part.is_empty() && part.chars().all(path_char)
+    }) {
         return Some(PatEnd::Path(digits));
     }
     None

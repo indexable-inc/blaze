@@ -593,12 +593,15 @@ fn chained_fixups_par<'n, F: Sync, R: ExportRunner>(
     blob.try_resize(cursor, 0)
         .map_err(|cause| ChainError::Allocation { what: "chained page starts", cause })?;
     if !seg_plans.is_empty() {
-        let mut seg_done = LinearGuard::new(CapVec::from_elem(None, seg_plans.len()), move |v| v.drop_with(alloc));
+        let results = CapVec::<Option<Option<()>>>::try_from_elem(None, seg_plans.len()).map_err(|_| ChainTooLarge {
+            what: "allocating chained page results", len: usize_to_u64(seg_plans.len()), ..alignment
+        })?;
+        let mut seg_done = LinearGuard::new(results, move |v| v.drop_with(alloc));
         let seg_plans_slice = seg_plans.as_slice();
         let seg_splits_slice = seg_splits.as_slice();
         let slots_slice = slots.as_slice();
         if let Some(region) = blob.get_mut(segs_region_start..cursor) {
-            runner.try_map_splits_mut(region, seg_splits_slice, seg_done.as_mut_slice(), |part_idx, slice| {
+            runner.try_map_splits_mut(region, seg_splits_slice, seg_done.as_mut_slice(), |part_idx, slice| -> Option<()> {
                 let plan = seg_plans_slice.get(part_idx)?;
                 let dst = slice.get_mut(plan.pad_lead..)?;
                 let pages = u16::try_from(plan.pages).ok()?;
@@ -898,7 +901,7 @@ fn chained_par<'n, R: ExportRunner>(
     let row_of_slice = row_of.as_slice();
     let direct_of_slice = direct_of.as_slice();
     let mut prog_chains = LinearGuard::new(
-        CapVec::try_from_elem(Err(ExportError::IncompleteWorker { what: "Mach-O program fixups" }), prog_fixups.len())
+        CapVec::<Result<(u64, Chain), ExportError>>::try_from_elem(Err(ExportError::IncompleteWorker { what: "Mach-O program fixups" }), prog_fixups.len())
             .map_err(|cause| ExportError::Allocation { what: "Mach-O program fixups", cause })?,
         move |v| v.drop_with(alloc),
     );
@@ -1507,8 +1510,8 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
         }
         // Keep the command index even when VM order differs. End labels prefer
         // the first command ending there, but only when no section contains them.
-        let mut ranges = LinearGuard::new(CapVec::new(), move |v| v.drop_with(alloc));
-        let mut ends = LinearGuard::new(CapVec::new(), move |v| v.drop_with(alloc));
+        let mut ranges = LinearGuard::new(CapVec::<(u64, u64, usize)>::new(), move |v| v.drop_with(alloc));
+        let mut ends = LinearGuard::new(CapVec::<(u64, usize)>::new(), move |v| v.drop_with(alloc));
         for (index, &(start, size)) in sect_ranges.iter().enumerate() {
             let end = start.checked_add(size).ok_or(ExportError::TooLarge { what: "a dylib section end", len: start })?;
             if size != 0 {
@@ -1604,7 +1607,7 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
     // `sort_unstable + dedup_by_key` byte-for-byte — Rule 25) and resolve in placement order.
     let mut local_syms = LinearGuard::new(CapVec::new(), move |v| v.drop_with(alloc));
     if !symbol_names.is_empty() {
-        let sanitized = CapVec::try_from_elem(None, symbol_names.len())
+        let sanitized = CapVec::<Option<(usize, bool)>>::try_from_elem(None, symbol_names.len())
             .map_err(|cause| ExportError::Allocation { what: "Mach-O symbol names", cause })?;
         let mut sanitized = LinearGuard::new(sanitized, move |v| v.drop_with(alloc));
         runner.try_for_each_chunk_mut(sanitized.as_mut_slice(), 512, |start, chunk| {
@@ -1713,9 +1716,9 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
             for row in (0..total_syms).step_by(512) {
                 splits.push(row * 16);
             }
-            let mut done = LinearGuard::new(CapVec::try_from_elem(None, splits.len()).map_err(|cause| ExportError::Allocation { what: "Mach-O worker results", cause })?, move |v| v.drop_with(alloc));
+            let mut done = LinearGuard::new(CapVec::<Option<bool>>::try_from_elem(None, splits.len()).map_err(|cause| ExportError::Allocation { what: "Mach-O worker results", cause })?, move |v| v.drop_with(alloc));
             splits.push(nlist_bytes);
-            runner.try_map_splits_mut(nlist_region, splits.as_slice(), done.as_mut_slice(), |part, chunk| {
+            runner.try_map_splits_mut(nlist_region, splits.as_slice(), done.as_mut_slice(), |part, chunk| -> bool {
                 for (i, slot) in chunk.chunks_exact_mut(16).enumerate() {
                     let Some(idx) = part.checked_mul(512).and_then(|n| n.checked_add(i)) else { return false };
                     if idx < n_local {
@@ -1804,10 +1807,10 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
             splits.push(off);
         }
         splits.push(local_strtab_end.saturating_sub(2));
-        let mut done = LinearGuard::new(CapVec::try_from_elem(None, num_chunks).map_err(|cause| ExportError::Allocation { what: "Mach-O worker results", cause })?, move |v| v.drop_with(alloc));
+        let mut done = LinearGuard::new(CapVec::<Option<Option<()>>>::try_from_elem(None, num_chunks).map_err(|cause| ExportError::Allocation { what: "Mach-O worker results", cause })?, move |v| v.drop_with(alloc));
         let local_syms_slice = local_syms.as_slice();
         if let Some(region) = link.get_mut(strtab_start + 2..strtab_start + local_strtab_end) {
-            runner.try_map_splits_mut(region, splits.as_slice(), done.as_mut_slice(), |part_idx, slice| {
+            runner.try_map_splits_mut(region, splits.as_slice(), done.as_mut_slice(), |part_idx, slice| -> Option<()> {
                 let lo = part_idx.checked_mul(STRTAB_CHUNK_SYMS)?;
                 let hi = lo.saturating_add(STRTAB_CHUNK_SYMS).min(n_local);
                 let mut pos = 0usize;
@@ -2006,8 +2009,7 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
 
         let t_uuid = runner.now_ns();
         let digest = out.digest(UUID_DOMAIN, seed, code_limit_usize, runner)?;
-        let uuid: [u8; 16] = digest.get(..16).and_then(|bytes| bytes.try_into().ok())
-            .ok_or(ExportError::IncompleteWorker { what: "Mach-O UUID digest" })?;
+        let uuid = *digest.first_chunk::<16>().ok_or(ExportError::IncompleteWorker { what: "Mach-O UUID digest" })?;
         out.copy(usize_to_u64(uuid_at), &uuid, runner)?;
         times.uuid_ns = runner.now_ns().saturating_sub(t_uuid);
 
@@ -2659,7 +2661,7 @@ mod par_tests {
 
         let mut seq_out = LinearGuard::new(CapVec::new(), move |v| v.drop_with(alloc));
         let (seq_exp, _, _) = export_records_par_vec(
-            &prog, &[], None, Platform::MacosArm64, ElfLinkMode::DynamicGlibc, &mut seq_out, None, &SequentialExportRunner,
+            &prog, &[], None, Platform::MacosArm64, ElfLinkMode::DynamicGlibc, &mut seq_out, None, &[], &SequentialExportRunner,
         ).expect("sequential Mach-O export");
         check::macho(&seq_out).expect("sequential Mach-O validates");
 
@@ -2667,7 +2669,7 @@ mod par_tests {
             let mut par_out = LinearGuard::new(CapVec::new(), move |v| v.drop_with(alloc));
             let runner = ThreadExportRunner::new_forced(workers);
             let (par_exp, _, _) = export_records_par_vec(
-                &prog, &[], None, Platform::MacosArm64, ElfLinkMode::DynamicGlibc, &mut par_out, None, &runner,
+                &prog, &[], None, Platform::MacosArm64, ElfLinkMode::DynamicGlibc, &mut par_out, None, &[], &runner,
             ).expect("parallel Mach-O export");
             assert_eq!(par_exp, seq_exp, "Mach-O Exported metadata mismatch at {workers} workers");
             assert_eq!(

@@ -1188,6 +1188,56 @@ fn host_unseen_and_bound_marks_do_not_inject_device_effect() {
 }
 
 #[test]
+fn windows_foreign_effects_preserve_capabilities_and_callback_boundaries() {
+    use crate::{EffectSet, foreign_effect_row};
+
+    let state = EffectSet::STATE;
+    let blocking = state.union(EffectSet::BLOCK);
+    let fs = blocking.union(EffectSet::FS);
+    let net = blocking.union(EffectSet::NET);
+    for (symbol, row) in [
+        ("GetLastError", state),
+        ("WSAGetLastError", state),
+        ("QueryPerformanceCounter", state),
+        ("WakeByAddressSingle", state),
+        ("VirtualAlloc", state),
+        ("WaitOnAddress", blocking),
+        ("AcquireSRWLockExclusive", blocking),
+        ("CreateIoCompletionPort", blocking),
+        ("RtlAddFunctionTable", blocking),
+        ("WHvMapGpaRange", blocking),
+        ("WHvRunVirtualProcessor", blocking.union(EffectSet::DIVERGE)),
+        ("ExitProcess", blocking.union(EffectSet::DIVERGE)),
+        ("NtCreateFile", fs),
+        ("NtFlushBuffersFileEx", fs),
+        ("CreateFileW", fs),
+        ("CreateAppContainerProfile", fs),
+        ("WSASocketW", net),
+        ("ReadFile", fs.union(net)),
+        ("WriteFile", fs.union(net)),
+    ] {
+        assert_eq!(foreign_effect_row(symbol), Some(row), "{symbol}");
+    }
+
+    // An optional callback or alertable wait cannot be excluded from a symbol name.
+    for symbol in [
+        "ReadDirectoryChangesW",
+        "GetQueuedCompletionStatusEx",
+        "RegisterWaitForSingleObject",
+        "WSARecv",
+        "LoadLibraryW",
+        "LoadLibraryExW",
+        "FreeLibrary",
+        "createfilew",
+        "kernel32.dll!CreateFileW",
+        "WHvUnknown",
+        "NtCreateFileExtra",
+    ] {
+        assert_eq!(foreign_effect_row(symbol), None, "{symbol}");
+    }
+}
+
+#[test]
 fn foreign_and_core_arch_effect_tables_are_honest() {
     use crate::{EffectSet, core_arch_intrinsic_effect_row, foreign_effect_row};
 

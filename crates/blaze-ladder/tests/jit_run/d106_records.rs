@@ -931,8 +931,8 @@ fn the_personality_routine_is_a_root_over_names_records() {
     let got = run_roots(names.records, names.lang_crates, PanicStrategy::Unwind, &[], names.frame, alloc(), alloc()).unwrap_or_else(|e| panic!("the run's roots: {e}"));
     let last = got.root(got.len() - 1);
     assert_eq!(last.tabled, routine, "the last root row is not the routine");
-    assert_eq!(got.head().personality, Some(last.symbol), "the head does not name the routine's row");
-    assert_ne!(Some(got.head().line.symbol), got.head().personality, "the routine was named as the entry");
+    assert_eq!(got.head().personality, Some(blaze_ladder::run::special::GuestPersonality::Routine(last.symbol)), "the head does not name the routine's row");
+    assert_ne!(Some(got.head().line.symbol), got.head().personality.map(|p| p.symbol()), "the routine was named as the entry");
     let abort = run_roots(names.records, names.lang_crates, PanicStrategy::Abort, &[], names.frame, alloc(), alloc()).unwrap_or_else(|e| panic!("the run's roots, abort: {e}"));
     assert_eq!(abort.head().personality, None, "a program built to abort named a routine");
     assert_eq!(abort.len() + 1, got.len(), "built to abort, the routine is still a root");
@@ -993,7 +993,7 @@ fn an_export_only_c_calls_is_a_root_and_an_unexported_fn_is_not() {
     let at = tabled(&got, exported).unwrap_or_else(|| panic!("the export C calls is no root row"));
     let word = blaze_ladder::symbols::fn_symbol(exported, blaze_typeck::List::EMPTY, blaze_typeck::PTys::EMPTY, alloc()).must("the word's symbol");
     assert_eq!(got.root(at).symbol, word, "the export's row is not at the word's symbol");
-    assert_eq!(got.head().personality, Some(got.root(got.len() - 1).symbol), "the personality's row is no longer last");
+    assert_eq!(got.head().personality.map(|p| p.symbol()), Some(got.root(got.len() - 1).symbol), "the personality's row is no longer last");
     assert_eq!(tabled(&got, unexported), None, "an unexported fn no word names is a root");
     // An export handed twice (two crates' tables naming one fn) is one row.
     let twice = run_roots(names.records, names.lang_crates, PanicStrategy::Unwind, &[export, export], names.frame, alloc(), alloc()).unwrap_or_else(|e| panic!("the run's roots, twice: {e}"));
@@ -2140,7 +2140,7 @@ fn local_types_of_a_body_are_found_over_names_records() {
         }));
         let g = g.must("g");
         let text = records.text_of(g).must("text").text;
-        let nested = blaze_zir::nested::scan(text, alloc());
+        let nested = with alloc = alloc() { blaze_zir::nested::scan(text) };
         let modules = blaze_scope::blocks::block_modules(f.keys[0], g, &nested, alloc());
         let ms: Vec<_> = modules.iter().copied().flatten().collect();
         assert_eq!(ms.len(), 1, "g's body is one block module");

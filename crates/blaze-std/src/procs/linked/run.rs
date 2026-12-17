@@ -7,8 +7,8 @@
 //!   command's own terminal), pipes the caller reads by deadline ([`Pipes`], given once with the
 //!   child at its start, [`OutPipe::read`]) for a test, or `/dev/null`. Never a default inside.
 //! - **The channel** is a start of its own, not a flag: [`Spawner::start`] gives a [`Run`] with
-//!   none, [`Spawner::start_served`] a [`Served`], a run with a socket pair whose child end is its
-//!   descriptor [`CHILD_FD`] and whose parent end is read and written in whole length-prefixed
+//!   none, [`Spawner::start_served`] a [`Served`]. The child inherits a socket at [`CHILD_FD`] on
+//!   Unix or two private pipes on Windows ARM64. The parent reads and writes whole length-prefixed
 //!   messages by deadline ([`RunChild::recv_message`], [`RunChild::send`]). A channel step on a
 //!   run without one does not compile (the run-time `NoChannel` refusal is gone).
 //! - **Its end** is a fact of the type: [`RunChild::wait`] by a deadline takes the child and gives
@@ -16,7 +16,7 @@
 //!   the child, still running ([`Waited::Running`]); [`RunChild::kill`] takes it and gives its end.
 //!   Nothing is done to a child after its end; nothing says "ended" of a child still running.
 //! - **Never outliving the parent**: [`RunSpec::parent_death`] ([`ParentDeath::STRONGEST`]:
-//!   the kernel's kill on Linux, the channel's hang-up on macOS); on every return or unwind the
+//!   the kernel's kill on Linux, a job on Windows, the channel's hang-up on macOS); on every return or unwind the
 //!   drop kills and reaps it.
 //!
 //! [`RunChild`] is the seam a driver loop is written against: [`Served`] is the native one, a
@@ -37,6 +37,8 @@ pub use blaze_core::linked::{
 use blaze_core::linked::channel::{self, Channel, DeadlineFd};
 #[cfg(windows)]
 use blaze_core::linked::channel::DeadlinePipe;
+#[cfg(all(windows, target_arch = "aarch64"))]
+use blaze_core::linked::channel::Channel;
 #[cfg(any(unix, windows))]
 use blaze_core::{
     Command, Sandbox,
@@ -245,30 +247,28 @@ struct Rest {
 
 /// A run started with its channel ([`Spawner::start_served`]): the only child the channel steps
 /// are offered on.
-#[cfg(unix)]
+#[cfg(any(unix, all(windows, target_arch = "aarch64")))]
 pub struct Served {
     run: Run,
     channel: Channel,
 }
 
-/// Unconstructible served child on non-Unix targets until native served-process channels land
-/// (issue `#1389`).
-#[cfg(not(unix))]
+/// Unconstructible served child on targets without native served-process channels.
+#[cfg(not(any(unix, all(windows, target_arch = "aarch64"))))]
 pub struct Served {
     never: core::convert::Infallible,
 }
 
 /// What a served child leaves at its end: its channel's parent end, still read for what the
 /// child wrote before it ended (then [`Message::Closed`]), and the clock.
-#[cfg(unix)]
+#[cfg(any(unix, all(windows, target_arch = "aarch64")))]
 pub struct ServedEnd {
     channel: Channel,
     rest: Rest,
 }
 
-/// Unconstructible served-child end on non-Unix targets until native served-process channels land
-/// (issue `#1389`).
-#[cfg(not(unix))]
+/// Unconstructible served-child end on targets without native served-process channels.
+#[cfg(not(any(unix, all(windows, target_arch = "aarch64"))))]
 pub struct ServedEnd {
     never: core::convert::Infallible,
 }
@@ -348,6 +348,18 @@ impl Spawner {
     /// `spec` started natively on Windows via `CreateProcessW` + `CreatePipe` +
     /// `JobObject(KILL_ON_JOB_CLOSE)`: its streams as named, its group its own where asked.
     pub fn start(&self, cx: &Cx, spec: &RunSpec<'_>) -> Result<Started<Run>, RunError> {
+        let (started, ()) = self.start_windows(cx, spec, |command, link| {
+            start_run(&command, link).map(|child| (child, ()))
+        })?;
+        Ok(started)
+    }
+
+    fn start_windows<T>(
+        &self,
+        cx: &Cx,
+        spec: &RunSpec<'_>,
+        spawn: impl FnOnce(Command, &RunLink<'_>) -> Result<(blaze_core::linked::Started, T), LinkError>,
+    ) -> Result<(Started<Run>, T), RunError> {
         use blaze_own::Share as _;
         let refuse = |fault| RunError { step: RunStep::Start, proc: None, fault };
         let task = cx.deadline();
@@ -361,26 +373,46 @@ impl Spawner {
             arg0: spec.arg0.map(|it| it.as_ref()),
             parent_death: spec.parent_death,
         };
-        let started = start_run(&command, &link)
+        let (started, extra) = spawn(command, &link)
             .map_err(|error: LinkError| refuse(RunFault::Host { what: error.op.what(), os: error.os }))?;
         let proc = ProcId(started.child.pid());
         let stdout = started.stdout.map(|fd| OutPipe { fd, proc, io: self.io.share(), task });
         let stderr = started.stderr.map(|fd| OutPipe { fd, proc, io: self.io.share(), task });
         let rest = Rest { proc, io: self.io.share(), task };
-        Ok(Started {
+        Ok((Started {
             child: Run { child: started.child, own_group: spec.own_group, rest },
             pipes: Pipes { stdout, stderr },
-        })
+        }, extra))
     }
 
-    /// Refuses loudly on Windows: `start_served` uses the Unix FD-3/FD-4 socketpair protocol.
+    /// Start a child with a private duplex channel independent of its standard streams.
+    #[cfg(target_arch = "aarch64")]
+    pub fn start_served(&self, cx: &Cx, spec: &RunSpec<'_>) -> Result<Started<Served>, RunError> {
+        let (Started { child: run, pipes }, channel) =
+            self.start_windows(cx, spec, blaze_core::linked::run::start_served)?;
+        Ok(Started { child: Served { run, channel }, pipes })
+    }
+
+    /// Run one self-contained test in a fresh less privileged AppContainer without capabilities.
+    /// The caller provides a drive-absolute launcher and private working directory, a minimal
+    /// explicit environment and [`Streams::PIPED`]. No filesystem grants are added. A one-process
+    /// job bounds commit to 1 GiB and restricts UI. Failure to confine is a start error.
+    #[cfg(target_arch = "aarch64")]
+    pub fn start_served_test(&self, cx: &Cx, spec: &RunSpec<'_>) -> Result<Started<Served>, RunError> {
+        let (Started { child: run, pipes }, channel) =
+            self.start_windows(cx, spec, blaze_core::linked::run::start_served_test)?;
+        Ok(Started { child: Served { run, channel }, pipes })
+    }
+
+    /// Refuse where the native served channel is unavailable.
+    #[cfg(not(target_arch = "aarch64"))]
     pub fn start_served(&self, _cx: &Cx, _spec: &RunSpec<'_>) -> Result<Started<Served>, RunError> {
         Err(RunError {
             step: RunStep::Start,
             proc: None,
             fault: RunFault::Channel(ChannelError::Unsupported {
                 op: blaze_core::linked::channel::ChannelOp::Pair,
-                what: "bstd::procs::Spawner::start_served requires Unix FD-3/FD-4 socketpair protocol (unsupported on Windows, issue #1389)",
+                what: "bstd::procs::Spawner::start_served is unavailable on this Windows architecture",
             }),
         })
     }
@@ -532,7 +564,7 @@ impl Rest {
     }
 
     /// A read of `channel` by `deadline` (capped by the task's).
-    #[cfg(unix)]
+    #[cfg(any(unix, all(windows, target_arch = "aarch64")))]
     fn recv<A: Allocator>(&self, channel: &mut Channel, into: &mut blaze_own::Vec<u8, A>, most: u32, deadline: Deadline) -> Result<Message, RunError> {
         let (until, task_first) = self.capped(deadline);
         match channel.recv_message(into, most, until, &DriverClock(&self.io)) {
@@ -598,7 +630,7 @@ impl Run {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, all(windows, target_arch = "aarch64")))]
 impl Served {
     /// Its process id; also its group's where it leads one.
     pub fn id(&self) -> ProcId {
@@ -606,7 +638,7 @@ impl Served {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, all(windows, target_arch = "aarch64")))]
 impl RunChild for Served {
     type Left = ServedEnd;
 
@@ -705,7 +737,7 @@ impl RunChild for Served {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, all(windows, target_arch = "aarch64")))]
 impl ServedEnd {
     /// The ended child's id (its pid is reaped: nothing is sent to it).
     pub fn id(&self) -> ProcId {
@@ -756,23 +788,23 @@ impl fmt::Debug for Run {
 }
 
 impl fmt::Debug for Served {
-    fn fmt(&self, #[cfg_attr(not(unix), expect(unused_variables, reason = "Served is unconstructible off Unix"))] f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        #[cfg(unix)]
+    fn fmt(&self, #[cfg_attr(not(any(unix, all(windows, target_arch = "aarch64"))), expect(unused_variables, reason = "Served is unconstructible on unsupported targets"))] f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        #[cfg(any(unix, all(windows, target_arch = "aarch64")))]
         {
             write!(f, "Served({})", self.run.rest.proc)
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, all(windows, target_arch = "aarch64"))))]
         match self.never {}
     }
 }
 
 impl fmt::Debug for ServedEnd {
-    fn fmt(&self, #[cfg_attr(not(unix), expect(unused_variables, reason = "ServedEnd is unconstructible off Unix"))] f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        #[cfg(unix)]
+    fn fmt(&self, #[cfg_attr(not(any(unix, all(windows, target_arch = "aarch64"))), expect(unused_variables, reason = "ServedEnd is unconstructible on unsupported targets"))] f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        #[cfg(any(unix, all(windows, target_arch = "aarch64")))]
         {
             write!(f, "ServedEnd({})", self.rest.proc)
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, all(windows, target_arch = "aarch64"))))]
         match self.never {}
     }
 }
@@ -839,14 +871,14 @@ impl Run {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, all(windows, target_arch = "aarch64"))))]
 impl Served {
     pub fn id(&self) -> ProcId {
         match self.never {}
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, all(windows, target_arch = "aarch64"))))]
 impl RunChild for Served {
     type Left = ServedEnd;
 
@@ -909,7 +941,7 @@ impl RunChild for Served {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, all(windows, target_arch = "aarch64"))))]
 impl ServedEnd {
     pub fn id(&self) -> ProcId {
         match self.never {}
@@ -941,7 +973,7 @@ mod windows_tests {
     use super::*;
 
     #[test]
-    fn windows_host_spawner_runs_cmd_pipes_exit_codes_and_refuses_served() {
+    fn windows_host_spawner_runs_cmd_pipes_exit_codes_and_served() {
         let io = crate::test::native(crate::rt::start_dir()).expect("native Windows world");
         let spawner = io.need_host().and_then(|host| host.spawner()).expect("Host::spawner on Windows");
         let cx = io.cx(Duration::from_secs(30), crate::mem::TASK_FRAME).expect("task cx");
@@ -1003,12 +1035,21 @@ mod windows_tests {
         let pid = spawner.start_detached(&cx, &detached).expect("Spawner::start_detached");
         assert!(pid.0 > 0, "expected positive detached PID, got {pid}");
 
-        // 4. start_served returns typed ChannelError::Unsupported on Windows
-        let served_err = spawner.start_served(&cx, &hello_spec).err().expect("start_served must fail loudly on Windows");
-        assert!(
-            matches!(served_err.fault, RunFault::Channel(ChannelError::Unsupported { .. })),
-            "expected typed ChannelError::Unsupported, got {served_err:?}"
-        );
+        #[cfg(target_arch = "aarch64")]
+        {
+            let Started { child, pipes } = spawner.start_served(&cx, &hello_spec).expect("start_served");
+            let got = drain(&pipes.stdout.expect("stdout"), bound);
+            assert_eq!(core::str::from_utf8(&got).expect("utf8").trim(), "hello");
+            let Waited::Ended(reaped) = child.wait(bound).expect("served wait") else {
+                panic!("served cmd.exe still running");
+            };
+            assert_eq!(reaped.exit, Exit::Exited(0));
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let error = spawner.start_served(&cx, &hello_spec).err().expect("unsupported channel");
+            assert!(matches!(error.fault, RunFault::Channel(ChannelError::Unsupported { .. })));
+        }
     }
 
     #[test]

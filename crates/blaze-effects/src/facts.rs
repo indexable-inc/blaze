@@ -487,7 +487,7 @@ pub fn intrinsic_effect_row(name: &str) -> Option<EffectSet> {
     }
 }
 
-/// Effect row of a known foreign (`extern "C"` / `"system"`) libc, POSIX, Linux, or Darwin
+/// Effect row of a known foreign (`extern "C"` / `"system"`) libc, POSIX, Linux, Darwin, or Windows
 /// symbol by its declared name.
 ///
 /// Known host contracts include capability use independently of blocking and allocation.
@@ -508,6 +508,136 @@ pub fn foreign_effect_row(name: &str) -> Option<EffectSet> {
         | "memcpy"
         | "memmove"
         | "memset" => Some(EffectSet::PURE),
+
+        // Win32 process/thread metadata, clocks, error state, wakes and page mappings.
+        // As for mmap, OS-managed pages and handles do not call the Rust global allocator.
+        "GetLastError"
+        | "SetLastError"
+        | "WSAGetLastError"
+        | "RtlNtStatusToDosError"
+        | "GetCurrentProcess"
+        | "GetCurrentProcessId"
+        | "GetCurrentThreadId"
+        | "GetCurrentThreadStackLimits"
+        | "GetStdHandle"
+        | "GetSystemInfo"
+        | "IsProcessorFeaturePresent"
+        | "GetNumaHighestNodeNumber"
+        | "QueryPerformanceCounter"
+        | "QueryPerformanceFrequency"
+        | "GetSystemTimePreciseAsFileTime"
+        | "CertVerifyTimeValidity"
+        | "SwitchToThread"
+        | "WakeByAddressSingle"
+        | "WakeByAddressAll"
+        | "WakeConditionVariable"
+        | "ReleaseSRWLockExclusive"
+        | "VirtualAlloc"
+        | "VirtualAllocExNuma"
+        | "VirtualFree"
+        | "VirtualProtect"
+        | "FlushInstructionCache" => Some(EffectSet::STATE),
+
+        // Waits, synchronization, process and handle management. Include BLOCK for calls
+        // that may take loader locks, wait on another process or serialize kernel state.
+        "Sleep"
+        | "WaitForSingleObject"
+        | "WaitForMultipleObjects"
+        | "WaitOnAddress"
+        | "AcquireSRWLockExclusive"
+        | "SleepConditionVariableSRW"
+        | "CreateEventW"
+        | "SetEvent"
+        | "CreateIoCompletionPort"
+        | "PostQueuedCompletionStatus"
+        | "CreatePipe"
+        | "PeekNamedPipe"
+        | "SetNamedPipeHandleState"
+        | "GetConsoleMode"
+        | "SetConsoleMode"
+        | "GetConsoleScreenBufferInfo"
+        | "GetHandleInformation"
+        | "SetHandleInformation"
+        | "DuplicateHandle"
+        | "CloseHandle"
+        | "GetFileType"
+        | "GetModuleHandleW"
+        | "GetModuleFileNameW"
+        | "GetProcAddress"
+        | "K32EnumProcessModules"
+        | "K32GetProcessMemoryInfo"
+        | "RtlAddFunctionTable"
+        | "RtlDeleteFunctionTable"
+        | "ProcessPrng"
+        | "GetProcessTimes"
+        | "GetSystemTimes"
+        | "OpenProcess"
+        | "GetExitCodeProcess"
+        | "ResumeThread"
+        | "InitializeProcThreadAttributeList"
+        | "UpdateProcThreadAttribute"
+        | "DeleteProcThreadAttributeList"
+        | "CreateJobObjectW"
+        | "SetInformationJobObject"
+        | "AssignProcessToJobObject"
+        | "DeriveAppContainerSidFromAppContainerName"
+        | "FreeSid"
+        | "WHvGetCapability"
+        | "WHvCreatePartition"
+        | "WHvSetPartitionProperty"
+        | "WHvSetupPartition"
+        | "WHvDeletePartition"
+        | "WHvMapGpaRange"
+        | "WHvUnmapGpaRange"
+        | "WHvCreateVirtualProcessor"
+        | "WHvDeleteVirtualProcessor"
+        | "WHvGetVirtualProcessorRegisters"
+        | "WHvSetVirtualProcessorRegisters" => Some(blocking),
+
+        // Termination can target the current process. A guest CPU can run indefinitely.
+        "ExitProcess" | "TerminateProcess" | "TerminateJobObject" | "WHvRunVirtualProcessor" => {
+            Some(blocking.union(EffectSet::DIVERGE))
+        }
+
+        // File-backed mappings, directories, image launch and profile creation can all
+        // reach the filesystem. Even an overlapped operation can block at submission.
+        "NtCreateFile"
+        | "NtFlushBuffersFileEx"
+        | "CreateFileW"
+        | "DeleteFileW"
+        | "GetFileAttributesW"
+        | "GetFileInformationByHandle"
+        | "GetFileInformationByHandleEx"
+        | "GetFileSizeEx"
+        | "SetFileInformationByHandle"
+        | "MoveFileExW"
+        | "CreateDirectoryW"
+        | "RemoveDirectoryW"
+        | "GetTempPathW"
+        | "FlushFileBuffers"
+        | "LockFileEx"
+        | "UnlockFileEx"
+        | "CreateFileMappingW"
+        | "MapViewOfFile"
+        | "UnmapViewOfFile"
+        | "PrefetchVirtualMemory"
+        | "CreateProcessW"
+        | "CreateAppContainerProfile"
+        | "DeleteAppContainerProfile" => Some(fs),
+
+        "WSAStartup" | "WSASocketW" => Some(net),
+
+        // Generic I/O handles include sockets. Certificate stores may use local files
+        // or remote providers. Neither capability can be ruled out by the symbol alone.
+        "ReadFile"
+        | "WriteFile"
+        | "DeviceIoControl"
+        | "GetOverlappedResult"
+        | "CancelIoEx"
+        | "CertOpenStore"
+        | "CertEnumCertificatesInStore"
+        | "CertFreeCertificateContext"
+        | "CertCloseStore" => Some(io),
 
         // Thread, process and clock queries and nonblocking synchronization.
         "pthread_self"

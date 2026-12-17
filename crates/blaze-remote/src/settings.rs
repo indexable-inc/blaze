@@ -10,7 +10,7 @@
 //!   `{"enabled": true, "bucket": {"endpoint": "https://<account>.r2.cloudflarestorage.com",
 //!   "name": "<bucket>", "public_url": "https://<public host>", "cas": true}, "namespaces":
 //!   [{"name": "public", "anchors": ["<64 hex>"]}], "root": "main", "sample_per_1024": 64}`.
-//! - `<root>/remote-credentials.json`, owner-only (checked via mode bits on Unix), for a machine
+//! - `<root>/remote-credentials.json`, private (Unix mode 0600 or a restricted Windows ACL), for a machine
 //!   that writes: `{"access_key_id": ..., "secret_access_key": ..., "signing_seed": ...,
 //!   "key_list": "<path>"}`.
 //! - In CI the same come from the environment: `BLAZE_CACHE_ENDPOINT`, `BLAZE_CACHE_BUCKET`,
@@ -32,6 +32,8 @@ use core::fmt;
 use blaze_cas::plain::Namespace;
 use blaze_data::{Cursor, FromValue, ShapeError};
 use blaze_own::{Alloc, DropWith, EnvView, LinearGuard, OsStr, String, cap};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 
 use crate::{
     name::{self, BadName},
@@ -285,9 +287,19 @@ pub(crate) fn reject_symlinks(path: &std::path::Path) -> std::io::Result<()> {
 pub(crate) fn read_whole<'a>(
     path: &std::path::Path, most: u64, alloc: Alloc<'a>,
 ) -> Result<Option<Whole<impl FnOnce(cap::Vec<u8>) + use<'a>>>, FileWhy> {
+    read_file(path, most, alloc, false)
+}
+
+pub(crate) fn read_secret<'a>(
+    path: &std::path::Path, most: u64, alloc: Alloc<'a>,
+) -> Result<Option<Whole<impl FnOnce(cap::Vec<u8>) + use<'a>>>, FileWhy> {
+    read_file(path, most, alloc, true)
+}
+
+fn read_file<'a>(
+    path: &std::path::Path, most: u64, alloc: Alloc<'a>, _secret: bool,
+) -> Result<Option<Whole<impl FnOnce(cap::Vec<u8>) + use<'a>>>, FileWhy> {
     use std::io::Read;
-    #[cfg(unix)]
-    use std::os::unix::fs::PermissionsExt;
     reject_symlinks(path).map_err(FileWhy::Io)?;
     let file = match std::fs::File::open(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -297,6 +309,10 @@ pub(crate) fn read_whole<'a>(
     let metadata = file.metadata().map_err(FileWhy::Io)?;
     if !metadata.is_file() {
         return Err(FileWhy::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, "expected a regular cache file")));
+    }
+    #[cfg(windows)]
+    if _secret {
+        blaze_core::fs::check_secret_file(&file).map_err(FileWhy::Io)?;
     }
     #[cfg(unix)]
     let mode = metadata.permissions().mode();
@@ -687,7 +703,7 @@ impl<'a> Settings<'a> {
         };
         let configured = LinearGuard::new(form.namespaces, |v| v.drop_with(alloc));
         let cat = Place { dir: root, file: CREDENTIALS };
-        let creds: CredentialsForm<'a> = match read_whole(as_path(&joined(root, CREDENTIALS, alloc)), FILE_MOST, alloc) {
+        let creds: CredentialsForm<'a> = match read_secret(as_path(&joined(root, CREDENTIALS, alloc)), FILE_MOST, alloc) {
             Err(why) => return Err(SettingsError::File { at: cat, why }),
             Ok(None) => CredentialsForm::ABSENT,
             Ok(Some(file)) => {

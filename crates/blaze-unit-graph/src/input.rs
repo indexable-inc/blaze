@@ -192,12 +192,13 @@ impl<'a> Package<'a> {
         let relative = |root: &str| {
             let dir = member.dir.as_str();
             if dir.is_empty() {
-                return own(root);
-            }
-            match root.strip_prefix(dir).and_then(|r| r.strip_prefix('/')) {
-                Some(local) => own(local),
-                // A shared target can be outside the package but inside the layout anchor.
-                None => blaze_manifest::layout::meta::relative_to(root, dir, alloc),
+                own(root)
+            } else {
+                match root.strip_prefix(dir).and_then(|r| r.strip_prefix('/')) {
+                    Some(local) => own(local),
+                    // A shared target can be outside the package but inside the layout anchor.
+                    None => blaze_manifest::layout::meta::relative_to(root, dir, alloc),
+                }
             }
         };
         let lib = member.lib.as_ref().map(|lib| Lib { crate_name: own(&lib.name), root: relative(&lib.root), proc_macro: lib.proc_macro });

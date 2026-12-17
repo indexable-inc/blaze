@@ -440,7 +440,7 @@ fn context_digests<'a>(view: ZirView<'_>) -> Guarded<'a, Vec<[u8; 32]>> using al
     use blaze_tokens::MarkOf;
 
     if view.item_kind.is_empty() || view.token_contexts.is_empty() {
-        return crate::scratch::vector(alloc);
+        return crate::scratch::vector::<[u8; 32]>(alloc);
     }
     let roots = blaze_surface::Edition::ALL;
     let capacity = roots.len().saturating_add(view.hygiene.len()).min(INITIAL_ROWS);

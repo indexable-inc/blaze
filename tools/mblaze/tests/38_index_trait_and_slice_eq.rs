@@ -71,6 +71,15 @@ struct ReadOnlyArr {
     data: [u32; 4],
 }
 
+// A trait exposing an unrelated byte view must not redirect Index<usize>.
+trait ByteView {
+    fn as_slice(&self) -> &[u8];
+}
+
+impl ByteView for ReadOnlyArr {
+    fn as_slice(&self) -> &[u8] { b"view" }
+}
+
 impl Index<usize> for ReadOnlyArr {
     type Output = u32;
 
@@ -130,7 +139,28 @@ impl Deref for StrWrap {
 const MAGIC8: [u8; 8] = *b"BLAZE001";
 const MAGIC4: &[u8; 4] = b"HEAD";
 
+struct Wrapper<T, const EDIT: bool = true>(T);
+
+impl<T, const EDIT: bool> Deref for Wrapper<T, EDIT> {
+    type Target = T;
+    fn deref(&self) -> &T { &self.0 }
+}
+
+impl<T> DerefMut for Wrapper<T, true> {
+    fn deref_mut(&mut self) -> &mut T { &mut self.0 }
+}
+
+impl<T> Wrapper<T, true> {
+    fn freeze(self) -> Wrapper<T, false> { Wrapper(self.0) }
+}
+
+fn editable<T>(value: T) -> Wrapper<T> { Wrapper(value) }
+
 fn main() {
+    let mut wrapped = editable(Pair { a: 10, b: 30 });
+    wrapped.bump(2);
+    let frozen = wrapped.freeze();
+    assert!(frozen.sum() == 42);
     // 1. Custom Index + IndexMut + multiple Index impls (usize, SlotKey, Range<usize>)
     let mut tbl = Table {
         items: [Pair { a: 1, b: 2 }, Pair { a: 10, b: 20 }, Pair { a: 100, b: 200 }],
@@ -156,6 +186,8 @@ fn main() {
 
     // Read-only Index on a mutable local
     let mut ro = ReadOnlyArr { data: [5, 10, 15, 20] };
+    assert_eq!(ro.as_slice()[0], b'v');
+    assert_eq!(ro[0usize], 5u32);
     assert!(ro[2] == 15);
     ro.data[2] = 99;
     assert!(ro[2] == 99);
@@ -202,6 +234,25 @@ fn main() {
     assert!(&owned[0..5] == "hello");
     let sr2 = 6usize..11usize;
     assert!(&owned[sr2] == "world");
+
+    // Character sets and predicates match Unicode scalars, stopping at the first hit.
+    let text = "éλz";
+    let choices = ['x', 'λ'];
+    assert!(text.contains(choices));
+    assert!(text.contains(&choices[..]));
+    assert!(!text.contains(['x', 'y']));
+    assert!(text.starts_with(['a', 'é']));
+    assert!(!text.starts_with(choices));
+    assert!("zλ".ends_with(choices));
+    assert!("é".contains('é'));
+    assert!(!"é".contains('Ã'));
+    assert!(text.contains("λz") && text.contains(""));
+    let mut calls = 0usize;
+    let target = 'λ';
+    assert!(text.contains(|ch| { calls += 1; ch == target }));
+    assert_eq!(calls, 2usize);
+    assert!(!"".contains(|_: char| true));
+    assert!(!text.contains(|ch: char| ch.is_ascii_digit()));
 
     // 3. Nested ref indexing / range slicing (&&[u8], &&str, .windows(2), .iter())
     let parts: [&[u8]; 2] = [b"alpha", b"beta"];

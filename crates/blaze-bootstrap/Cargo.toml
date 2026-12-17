@@ -28,7 +28,7 @@ blaze-consteval.workspace = true
 blaze-emit = { path = "../blaze-emit", default-features = false }
 # Same expander and feature set used by blaze-scope and blaze-zir.
 blaze-expand = { path = "../blaze-expand", default-features = false }
-# Sans-IO standalone Mach-O arm64 / ELF64 arm64 & x86-64 linker and structural checker, without `blaze-native`.
+# Sans-IO Mach-O, ELF64 and PE32+ linker and structural checker without `blaze-native`.
 blaze-export = { path = "../blaze-export", default-features = false }
 # O(1) SwissTable maps in explicit caller allocators (without `shared` / `blaze-reclaim`).
 blaze-hash = { path = "../blaze-hash", default-features = false }
@@ -37,7 +37,8 @@ blaze-hex.workspace = true
 # Item-layer keys (`blaze_id::ItemKey`, `CrateItemKey`).
 blaze-id.workspace = true
 # Domain-separated BLAKE3 `Hasher` and `ContentId` (without `data`/`roots`/`radix`/`rng`/`meter`).
-blaze-ids = { path = "../blaze-ids", default-features = false }
+# The standalone bootstrap graph also compiles blaze-ids' fuse and many modules.
+blaze-ids = { path = "../blaze-ids", default-features = false, features = ["radix", "rng"] }
 # Impl bucket shapes and trait marks (`SelfShape`, `trait_mark`).
 blaze-impls.workspace = true
 # Verified LIR function views and errors.

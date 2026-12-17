@@ -248,18 +248,9 @@ fn two_returns_go_in_x0_and_x1_both_ways() {
     assert_eq!(f(0xffff_ffff, 0x1_0000_0102), Two(0x101, 0x02), "each narrowed to its type");
 }
 
-/// More than eight named integer arguments are built (pass/stack.rs; runs in stack_tests.rs:
-/// judge-changed 2026-11-17 by lane TE, it said "refused" while the stack was not built); a
-/// C-variadic DEFINITION stays refused by name; a
-/// C-variadic CALL is built (pass/variadic.rs; its words and a run against `snprintf` are in
-/// variadic_tests.rs). Judge-changed from "variadic calls are refused": that encoded the
-/// tier's old gap, not the convention: AAPCS64 places a variadic call's arguments by stage C
-/// as named ones, and Apple's arm64 ABI ("Writing ARM64 code for Apple platforms", "Update code
-/// that passes arguments to variadic functions") places the variable ones on the stack, so the
-/// call is defined on both. A definition (`unsafe extern "C" fn f(x: u64, mut args: ...)`, the
-/// unstable `c_variadic`) needs its `va_list` built per platform, which no rung does yet.
+/// Stacked arguments, a call with no unnamed arguments and each platform's `va_list` form.
 #[test]
-fn stack_arguments_and_variadic_definitions_are_refused() {
+fn stack_arguments_and_variadic_definitions_follow_the_target() {
     let nine = [Param::of(Ty::I64); 9];
     let (mut b, v) = begin(&[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
     let callee_sig = sig(&mut b, &nine, &[Param::of(Ty::I64)]);
@@ -280,9 +271,10 @@ fn stack_arguments_and_variadic_definitions_are_refused() {
     let func = must_ok_msg(b.finish_checked(), "builds");
     let built = emitted(func.view(), &[Via::Address]);
     assert!(built.is_ok(), "a variadic call is built: {:?}", built.err());
+    let windows = Isa { os: Os::Windows, ..crate::tests::ISA };
+    emitted_for(func.view(), &[Via::Address], windows).expect("Windows variadic call without extra arguments");
 
-    // A function whose own signature is variadic: built on Apple arm64 (variadic args sit on
-    // the caller's stack at `fp + 16 + nsaa`), refused on Linux (AAPCS64 register save area).
+    // The pointer va_list works on Apple and Windows. Linux uses the five-field form below.
     let mut b = Builder::<Global, Full>::new_in(64, Global);
     let own = b.sig(Conv::C, Variadic::Yes, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
     b.set_signature(own);
@@ -300,10 +292,11 @@ fn stack_arguments_and_variadic_definitions_are_refused() {
     b.ret(&[sum2]);
     let func = must_ok_msg(b.finish_checked(), "builds");
     let linux_isa = Isa { os: Os::Linux, ..crate::tests::ISA };
+    emitted_for(func.view(), &[], windows).expect("Windows pointer va_list");
     let refused = emitted_for(func.view(), &[Via::Address], linux_isa).err();
     assert!(
-        matches!(refused, Some(EmitError::Unsupported { why: "`blaze.va_start` outside an Apple arm64 C-variadic function", .. })),
-        "Apple-only `blaze.va_start` is refused on Linux: {refused:?}"
+        matches!(refused, Some(EmitError::Unsupported { why: "`blaze.va_start` outside an Apple or Windows ARM64 C-variadic function", .. })),
+        "pointer `blaze.va_start` is refused on Linux: {refused:?}"
     );
     let mac_code = must_ok_msg(emitted_for(func.view(), &[], Isa { os: Os::MacOs, ..crate::tests::ISA }), "Mac variadic definition emits");
     #[cfg(target_os = "macos")]

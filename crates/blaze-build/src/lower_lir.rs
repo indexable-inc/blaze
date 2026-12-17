@@ -880,6 +880,11 @@ pub trait StageBLowerCx {
         FnAttrs::default()
     }
 
+    /// Optional zero-argument `panic_cannot_unwind` lang item for a non-unwinding ABI boundary.
+    fn cannot_unwind_target(&mut self) -> Result<Option<u32>, StageBError> {
+        Ok(None)
+    }
+
     fn callee_abi(&mut self, _callee: CalleeId, conv: Conv) -> Result<CallAbi, StageBError> {
         Ok(CallAbi::rust(conv))
     }
@@ -1370,7 +1375,7 @@ fn compute_block_liveness(
             }
             Ok(())
         };
-        let mark_use_place = |mut place: PlaceId, use_bits: &mut [u64]| {
+        let mark_use_place = |mut place: PlaceId, use_bits: &mut [u64]| -> Result<(), StageBError> {
             for _ in 0..view.places.len() {
                 let row = row_of(place)?;
                 if let Some(Proj::Index(idx_local)) = row.projection {
@@ -1383,7 +1388,7 @@ fn compute_block_liveness(
             }
             Err(StageBError::Place { place })
         };
-        let mark_dest_write = |dest: PlaceId, use_bits: &mut [u64], def_bits: &mut [u64]| {
+        let mark_dest_write = |dest: PlaceId, use_bits: &mut [u64], def_bits: &mut [u64]| -> Result<(), StageBError> {
             let row = row_of(dest)?;
             if row.parent.is_some() {
                 return mark_use_place(dest, use_bits);
@@ -2731,7 +2736,14 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
         if let Some(block) = self.terminate {
             self.builder.begin(block);
             self.builder.param(Ty::PTR);
-            self.builder.trap(0xfe12);
+            if abi.nounwind && let Some(target) = self.cx.cannot_unwind_target()? {
+                let callee = self.builder.reference(RefKind::Func, target);
+                self.call_args.clear();
+                self.call_target(Target::Direct(callee), Conv::C, None);
+                self.builder.unreachable();
+            } else {
+                self.builder.trap(0xfe12);
+            }
         }
         Ok(())
     }
@@ -2773,12 +2785,16 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
                 }
                 Ok(false)
             }
-            StmtKind::LoadPlace { place, .. } | StmtKind::MovePlace { place, .. } => {
+            // A by-reference match (e.g. Result::as_ref) can borrow a field of an
+            // arm eliminated by monomorphization. That field has no address.
+            StmtKind::LoadPlace { place, .. }
+            | StmtKind::MovePlace { place, .. }
+            | StmtKind::BorrowPlace { place, .. }
+            | StmtKind::Assign { value: Value::RawAddress { place, .. }, .. } => {
                 self.place_uses_absent_single_variant(place)
             }
             StmtKind::Assign { .. }
             | StmtKind::Nop
-            | StmtKind::BorrowPlace { .. }
             | StmtKind::TwoPhaseActivate(_)
             | StmtKind::StorePlace { .. }
             | StmtKind::DropPlace { .. }
@@ -5945,10 +5961,11 @@ mod tests {
             } else if kind == PortableTy::Usize {
                 (8, 8, LayoutKind::Scalar(Ty::I64), &[][..])
             } else if let PortableTy::SharedRef(pointee) = kind {
-                if !matches!(tys.get(pointee), Some(PortableTy::Slice(_))) {
-                    return Err(StageBError::Layout { ty });
+                match tys.get(pointee) {
+                    Some(PortableTy::Slice(_)) => (16, 8, LayoutKind::WidePointer(Ty::I64), &[][..]),
+                    Some(_) => (8, 8, LayoutKind::Scalar(Ty::PTR), &[][..]),
+                    None => return Err(StageBError::Layout { ty }),
                 }
-                (16, 8, LayoutKind::WidePointer(Ty::I64), &[][..])
             } else if matches!(kind, PortableTy::RawConst(_)) {
                 (8, 8, LayoutKind::Scalar(Ty::PTR), &[][..])
             } else if matches!(kind, PortableTy::Closure { .. }) {
@@ -5980,6 +5997,56 @@ mod tests {
 
     const EMPTY: Range = Range { start: 0, end: 0 };
     const OPTS: StageBOpts = StageBOpts { ptr_bits: 64, conv: Conv::C, coroutine_ty: None };
+
+    #[test]
+    fn taking_the_address_of_an_absent_variant_field_is_unreachable() {
+        check_absent_variant_address(false);
+        check_absent_variant_address(true);
+    }
+
+    fn check_absent_variant_address(raw: bool) {
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            // The Some(ref x) arm of Option<Never>::as_ref after only None survived.
+            let mut types = PortableTys::new();
+            let never = types.push(PortableTy::Never);
+            let option = types.push(PortableTy::Adt { item: ItemId(0), args: EMPTY });
+            let input = types.push(PortableTy::SharedRef(option));
+            let output = types.push(if raw { PortableTy::RawConst(never) } else { PortableTy::SharedRef(never) });
+            let mut body = AirBodyBuilder::new(types);
+            body.refs.push(RefEntry {
+                key: [0; 4], name_start: 0, name_end: 0, arity: 0, kind: 0, flags: 0,
+            });
+            let dest = add_local(&mut body, output, LocalKind::Return);
+            let source = add_local(&mut body, input, LocalKind::Param(0));
+            body.places.extend_from_slice(&[
+                Place { local: Local(1), parent: Some(source), projection: Some(Proj::Deref), ty: option },
+                Place { local: Local(1), parent: Some(PlaceId(2)), projection: Some(Proj::Downcast(1)), ty: option },
+                Place { local: Local(1), parent: Some(PlaceId(3)), projection: Some(Proj::Field(0)), ty: never },
+            ]);
+            let place = PlaceId(4);
+            if raw {
+                let value = Value::RawAddress { place, mutable: false };
+                add_statement(&mut body, StmtKind::Assign { dest, value });
+            } else {
+                let kind = blaze_typeck::typed_body::BorrowKind::Shared;
+                body.origins = 1;
+                body.loans.push(blaze_typeck::typed_body::LoanDecl { place, kind, origin: 0, statement: 0 });
+                add_statement(&mut body, StmtKind::BorrowPlace { dest, place, kind, loan: 0 });
+            }
+            add_statement(&mut body, StmtKind::Return);
+            end_block(&mut body, 0);
+            let body = LinearGuard::new(body.finish(), |body| body.drop_with(alloc));
+            let tag = EnumTag::Single { variant: 0, discriminant: 0 };
+            let mut facts = DispatchFacts {
+                enum_: Some(EnumLayout { tag, variants: &[&[]] }), niche: false,
+                witness: WitnessPlan::Unavailable, captures: &[], coroutine: None,
+            };
+            let lowered = lower_stage_a_to_b(&body.verify().unwrap(), &mut facts, OPTS).unwrap();
+            let view = lowered.view();
+            assert!((0..view.ops.len()).any(|i| view.op(i) == Op::Unreachable));
+        }
+    }
 
     #[test]
     fn wide_pointer_comparisons_use_data_and_metadata() {

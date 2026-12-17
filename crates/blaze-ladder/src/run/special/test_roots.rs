@@ -128,10 +128,7 @@ pub fn test_roots<'n, 'a, S: NamesSource<'n>>(
         (EntryForm::Unit, sym)
     };
     super::push_exports(&mut table, exports, store.tys.view())?;
-    let personality = match crate::personality::personality_of(names, lang_crates, panic).map_err(RootsError::Personality)? {
-        None => None,
-        Some(routine) => Some(table.push("the personality routine", checker_of(routine), List::EMPTY, store.tys.view())?),
-    };
+    let personality = table.personality(names, lang_crates, panic, store.tys.view())?;
     // The maker builds for this entry (`MakerStart::Direct`), not by the run's start rule,
     // which would look for the crate's `fn main` (run_entry.rs `root_main`).
     Ok(Roots { start: StartOf::Direct, maker_start: MakerStart::Direct(test), form, entry, rows: table.rows, symbols: table.symbols, shim: false, personality })

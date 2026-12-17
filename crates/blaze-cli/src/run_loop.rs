@@ -4,10 +4,12 @@
 //! ([`crate::run_parent::Lazy`]: one step of the record walk, the record filed before it is
 //! published) ([`drive`]), until it ends; its status is `blaze run`'s ([`status_of`]).
 //!
-//! What the parent forwards: nothing but the answers. The program's standard input, output and
+//! For an ordinary run the parent forwards only the answers. Standard input, output and
 //! error are the command's own ([`Streams::INHERIT`]: `blaze run | consumer` sees the
 //! program's output with nothing between); signals from the terminal reach the program as
 //! under any shell (it stays in the command's process group: `own_group: false`).
+//! A confined Windows ARM64 guest instead has null input and separate output pipes.
+//! Each turn relays a bounded amount from each pipe before serving the channel.
 //!
 //! The loop, each turn: read the channel up to [`TICK`] for a whole message; serve every whole
 //! message there ([`Needs::serve`]) and write the answers by [`WRITE_BOUND`]; then look at the
@@ -91,6 +93,15 @@ pub(crate) struct Launch<'a> {
     pub dir: &'a str,
 }
 
+impl Launch<'_> {
+    fn spec(&self, streams: Streams, own_group: bool) -> RunSpec<'_> {
+        RunSpec {
+            program: self.launcher, arg0: Some(self.arg0), args: self.args, env: self.env,
+            dir: self.dir, streams, own_group, parent_death: ParentDeath::STRONGEST,
+        }
+    }
+}
+
 /// Why the loop stopped without the program's status.
 #[derive(Debug)]
 pub enum LoopError {
@@ -108,6 +119,14 @@ pub enum LoopError {
     Signals(SignalError),
     /// The split-pane PTY or terminal control syscall failed (Rule 3: no fallback).
     SplitPane(blaze_sys::tty::TtyError),
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    MissingPipe(&'static str),
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    ReadPipe(&'static str, RunError),
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    RelayOutput(bstd::out::OutError),
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    PipeStillOpen(&'static str),
 }
 
 impl fmt::Display for LoopError {
@@ -121,6 +140,14 @@ impl fmt::Display for LoopError {
             }
             LoopError::Signals(error) => write!(f, "blaze run: {error}; the program was killed"),
             LoopError::SplitPane(error) => write!(f, "blaze run: split-pane terminal setup failed: {error}"),
+            #[cfg(all(windows, target_arch = "aarch64"))]
+            LoopError::MissingPipe(stream) => write!(f, "blaze run: confined launcher supplied no {stream} pipe"),
+            #[cfg(all(windows, target_arch = "aarch64"))]
+            LoopError::ReadPipe(stream, why) => write!(f, "blaze run: reading confined {stream} failed: {why}"),
+            #[cfg(all(windows, target_arch = "aarch64"))]
+            LoopError::RelayOutput(why) => write!(f, "blaze run: forwarding confined output failed: {why}"),
+            #[cfg(all(windows, target_arch = "aarch64"))]
+            LoopError::PipeStillOpen(stream) => write!(f, "blaze run: confined {stream} pipe still open after exit"),
         }
     }
 }
@@ -159,16 +186,7 @@ pub(crate) fn run_program<'a, R: Resolve + ?Sized>(
     ahead: &[u8],
     alloc: Alloc<'a>,
 ) -> Result<Ran, LoopError> {
-    let spec = RunSpec {
-        program: launch.launcher,
-        arg0: Some(launch.arg0),
-        args: launch.args,
-        env: launch.env,
-        dir: launch.dir,
-        streams: Streams::INHERIT,
-        own_group: false,
-        parent_death: ParentDeath::STRONGEST,
-    };
+    let spec = launch.spec(Streams::INHERIT, false);
     // The live line erased before the program can write (blaze-screen run_line.rs).
     resolve.watch().see(Step::Started);
     // Inherited streams: no pipes are given.
@@ -185,6 +203,86 @@ pub(crate) fn run_program<'a, R: Resolve + ?Sized>(
     ran
 }
 
+/// Serve a single LPAC guest. The caller supplies the minimal environment and
+/// private working directory, and the command's stdout and stderr in that order.
+#[cfg(all(windows, target_arch = "aarch64"))]
+#[expect(clippy::too_many_arguments, reason = "run_program plus the two explicit output capabilities")]
+pub(crate) fn run_confined<'a, R: Resolve + ?Sized>(
+    cx: &Cx,
+    spawner: &Spawner,
+    launch: &Launch<'_>,
+    needs: &mut Needs<'a>,
+    resolve: &mut R,
+    ahead: &[u8],
+    alloc: Alloc<'a>,
+    streams: [&bstd::out::Out; 2],
+) -> Result<Ran, LoopError> {
+    let spec = launch.spec(Streams::PIPED, true);
+    resolve.watch().see(Step::Started);
+    let Started { child, pipes } = spawner.start_served_test(cx, &spec).map_err(LoopError::Start)?;
+    let mut held = ForegroundGuard::enter().map_err(LoopError::Signals)?;
+    let mut pipes = [pipes.stdout, pipes.stderr];
+    let names = ["stdout", "stderr"];
+    for (i, pipe) in pipes.iter().enumerate() {
+        if pipe.is_none() {
+            return Err(LoopError::MissingPipe(names[i]));
+        }
+    }
+    let mut pump = || relay_pipes(
+        &mut pipes,
+        |i, pipe, buf| pipe.read(buf, Deadline::PASSED).map_err(|why| LoopError::ReadPipe(names[i], why)),
+        |i, bytes| {
+            streams[i].write_all(cx, bytes).map_err(LoopError::RelayOutput)?;
+            streams[i].flush(cx).map_err(LoopError::RelayOutput)
+        },
+    );
+    // The channel cannot wait on anonymous output pipes. Bound idle latency
+    // even when a guest writes just after the previous peek.
+    let bounds = Bounds { tick: Duration::from_millis(5), ..Bounds::run() };
+    let mut inbox = blaze_own::Vec::new_in(alloc);
+    let mut out = std::vec::Vec::new_in(alloc);
+    let ran = drive_with(child, needs, resolve, ahead, &bounds, &mut held, &mut inbox, &mut out, Plant::None, &mut pump)?;
+    // The job permits only one process. It has been reaped, so after all
+    // buffered bytes both pipes must report EOF without any further wait.
+    while pump()? {}
+    for (i, pipe) in pipes.iter().enumerate() {
+        if pipe.is_some() {
+            return Err(LoopError::PipeStillOpen(names[i]));
+        }
+    }
+    Ok(ran)
+}
+
+/// One pipeful per stream per turn, even if a writer continually refills it.
+/// A productive turn should poll the protocol without sleeping.
+#[cfg(any(test, all(windows, target_arch = "aarch64")))]
+fn relay_pipes<P>(
+    pipes: &mut [Option<P>; 2],
+    mut read: impl FnMut(usize, &P, &mut [u8]) -> Result<bstd::procs::Read, LoopError>,
+    mut write: impl FnMut(usize, &[u8]) -> Result<(), LoopError>,
+) -> Result<bool, LoopError> {
+    use bstd::procs::Read;
+    let mut bytes = [0u8; 16 * 1024];
+    let mut active = false;
+    for (i, slot) in pipes.iter_mut().enumerate() {
+        for _ in 0..4 {
+            let Some(pipe) = slot.as_ref() else { break };
+            match read(i, pipe, &mut bytes)? {
+                Read::Bytes(0) | Read::Deadline => break,
+                Read::Bytes(n) => {
+                    write(i, &bytes[..n])?;
+                    active = true;
+                }
+                Read::Closed => {
+                    *slot = None;
+                    break;
+                }
+            }
+        }
+    }
+    Ok(active)
+}
+
 /// `child` served from `needs` (asking `resolve`) until it ends, `ahead` written first, the
 /// parent's SIGTERM read from `signals`: see the module's doc. The child is taken: its wait
 /// and its kill take it in turn, so nothing steps it after its end.
@@ -199,7 +297,7 @@ pub(crate) fn drive<C: RunChild, S: ParentSignals, R: Resolve + ?Sized, A: Alloc
     inbox: &mut blaze_own::Vec<u8, A>,
     out: &mut std::vec::Vec<u8, A>,
 ) -> Result<Ran, LoopError> {
-    drive_with(child, needs, resolve, ahead, bounds, signals, inbox, out, Plant::None)
+    drive_with(child, needs, resolve, ahead, bounds, signals, inbox, out, Plant::None, || Ok(false))
 }
 
 /// Outcome of one non-blocking [`OutFlush::flush`] attempt.
@@ -331,7 +429,7 @@ impl OutFlush {
     }
 }
 
-#[expect(clippy::too_many_arguments, reason = "`drive` and the test's plant")]
+#[expect(clippy::too_many_arguments, reason = "`drive` plus the test's plant and optional output relay")]
 fn drive_with<C: RunChild, S: ParentSignals, R: Resolve + ?Sized, A: Allocator>(
     mut child: C,
     needs: &mut Needs<'_>,
@@ -342,6 +440,7 @@ fn drive_with<C: RunChild, S: ParentSignals, R: Resolve + ?Sized, A: Allocator>(
     inbox: &mut blaze_own::Vec<u8, A>,
     out: &mut std::vec::Vec<u8, A>,
     plant: Plant,
+    mut pump: impl FnMut() -> Result<bool, LoopError>,
 ) -> Result<Ran, LoopError> {
     let mut open = true;
     let mut served = 0u64;
@@ -374,12 +473,13 @@ fn drive_with<C: RunChild, S: ParentSignals, R: Resolve + ?Sized, A: Allocator>(
             Plant::GraceUncapped => Deadline::NEVER,
             Plant::None | Plant::DropPartial | Plant::KillAtOnce => relay.bound(),
         };
+        let tick_span = if pump()? { Duration::ZERO } else { bounds.tick };
         if let FlushAct::Deadline(at) = out_flush.flush(&mut child, out, bounds, &mut open, true)? {
             let killed = child.kill().map_err(LoopError::Child)?;
             return Err(LoopError::Deadline { at, killed: killed.exit });
         }
         let write_bound = out_flush.write_bound(bounds.write);
-        let tick = Deadline::after(now, bounds.tick).min(bounds.until).min(grace_end).min(write_bound);
+        let tick = Deadline::after(now, tick_span).min(bounds.until).min(grace_end).min(write_bound);
         if open {
             let mut try_recv = true;
             let mut recv_deadline = tick;
@@ -435,7 +535,7 @@ fn drive_with<C: RunChild, S: ParentSignals, R: Resolve + ?Sized, A: Allocator>(
         // child's end is all that is left: wait for it a tick at a time, by the run's deadline.
         let look = match open {
             true => Deadline::PASSED,
-            false => Deadline::after(child.now(), bounds.tick).min(bounds.until).min(grace_end),
+            false => Deadline::after(child.now(), tick_span).min(bounds.until).min(grace_end),
         };
         child = match child.wait(look).map_err(LoopError::Child)? {
             Waited::Ended(ended) => return Ok(Ran { status: status_of(ended.exit), served, torn, terminated: relay.forwarded() }),
@@ -473,19 +573,23 @@ mod tests {
     //! pieces at seeded times, so each seed is another interleaving of the loop's reads and
     //! the child's writes.
 
+    #[cfg(unix)]
     use blaze_core::linked::channel::{self, Channel, DeadlineFd};
+    #[cfg(unix)]
     use blaze_core::wait::Clock;
     use blaze_ladder::code_records::CodeKey;
-    use blaze_launch::{Slot, Thread};
-    use blaze_launch::wire::{List, RecordId};
-    use blaze_launch::wire::run::{Declared, Down, Needed, Symbol, Up};
+    use blaze_launch::Thread;
+    use blaze_launch::wire::RecordId;
+    use blaze_launch::wire::run::{Needed, Symbol, Up};
     use bstd::procs::{Act, Arrived, OnTerminate, ProcId, Scripted, SimChild, TermChild};
 
     use super::{
-        Alloc, Allocator, Bounds, Deadline, Duration, Exit, GRACE, LoopError, Message, Needs,
-        ParentError, Plant, Ran, Resolve, RunChild, RunError, RunFault, RunStep, TICK, WRITE_BOUND,
-        Waited, Write, drive, drive_with,
+        Alloc, Bounds, Deadline, Duration, Exit, GRACE, LoopError, Needs, ParentError, Plant, Ran,
+        Resolve, TICK, WRITE_BOUND, drive_with, relay_pipes,
     };
+    #[cfg(unix)]
+    use super::{Allocator, Message, RunChild, RunError, RunFault, RunStep, Waited, Write, drive};
+    #[cfg(unix)]
     use crate::guarded::Scratch;
     use crate::run_parent::Resolved;
 
@@ -547,7 +651,7 @@ mod tests {
         let mut inbox = blaze_own::Vec::new_in(alloc);
         let mut out = std::vec::Vec::new_in(alloc);
         let mut signals = Scripted::new(&[]);
-        let ran = drive_with(&mut child, &mut needs, &mut index, &[], &bounds(until), &mut signals, &mut inbox, &mut out, plant);
+        let ran = drive_with(&mut child, &mut needs, &mut index, &[], &bounds(until), &mut signals, &mut inbox, &mut out, plant, || Ok(false));
         (ran, child.answers(), child.killed(), child.trace(), child.now())
     }
 
@@ -575,7 +679,7 @@ mod tests {
         let mut signals = Scripted::new(arrivals);
         let mut inbox = blaze_own::Vec::new_in(alloc);
         let mut out = std::vec::Vec::new_in(alloc);
-        let ran = drive_with(&mut child, &mut needs, &mut index, &[], bounds, &mut signals, &mut inbox, &mut out, plant);
+        let ran = drive_with(&mut child, &mut needs, &mut index, &[], bounds, &mut signals, &mut inbox, &mut out, plant, || Ok(false));
         Seen {
             ran,
             killed: child.inner().killed(),
@@ -771,8 +875,58 @@ mod tests {
         println!("run loop: SIGINT and SIGQUIT during the waits leave the program its own end");
     }
 
+    #[test]
+    fn confined_relay_yields_to_the_channel_and_drains_both_binary_tails() {
+        use bstd::procs::Read;
+        let mut pipes = [Some(()), Some(())];
+        let mut reads = [0usize; 2];
+        let mut read = |i: usize, _: &(), bytes: &mut [u8]| {
+            reads[i] += 1;
+            match (i, reads[i]) {
+                (0, 1..=7) => {
+                    bytes[..2].copy_from_slice(&[0, 0xff]);
+                    Ok(Read::Bytes(2))
+                }
+                (1, 1 | 3) => {
+                    bytes[0] = 0xfe;
+                    Ok(Read::Bytes(1))
+                }
+                (1, 2) => Ok(Read::Deadline),
+                _ => Ok(Read::Closed),
+            }
+        };
+        let mut sizes = [0usize; 2];
+        for (expected, busy) in [([8, 1], true), ([14, 2], true), ([14, 2], false)] {
+            let active = bstd::test::expect_ok(relay_pipes(&mut pipes, &mut read, |i, bytes| {
+                if i == 0 { assert_eq!(bytes, &[0, 0xff]); } else { assert_eq!(bytes, &[0xfe]); }
+                sizes[i] += bytes.len();
+                Ok(())
+            }));
+            assert_eq!(sizes, expected);
+            assert_eq!(active, busy);
+        }
+        assert_eq!(pipes, [None, None]);
+    }
+
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    #[test]
+    fn confined_relay_propagates_a_closed_stderr_sink() {
+        use bstd::out::{OutError, OutWhy, Stream};
+        let result = relay_pipes(
+            &mut [None, Some(())],
+            |_, _, _| Ok(bstd::procs::Read::Bytes(1)),
+            |i, _| {
+                assert_eq!(i, 1);
+                Err(LoopError::RelayOutput(OutError { stream: Stream::Err, why: OutWhy::Sink("closed") }))
+            },
+        );
+        assert!(matches!(result, Err(LoopError::RelayOutput(OutError { stream: Stream::Err, .. }))));
+    }
+
+    #[cfg(unix)]
     struct StepClock(core::cell::Cell<u64>);
 
+    #[cfg(unix)]
     impl Clock for StepClock {
         fn now(&self) -> Duration {
             let n = self.0.get();
@@ -781,6 +935,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     struct SocketChild<'a> {
         parent: Channel,
         peer: Option<Channel>,
@@ -791,6 +946,7 @@ mod tests {
         done: bool,
     }
 
+    #[cfg(unix)]
     impl SocketChild<'_> {
         fn pump_peer(&mut self, drain_all: bool) {
             let Some(peer) = self.peer.as_ref() else {
@@ -832,6 +988,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     impl RunChild for &mut SocketChild<'_> {
         type Left = ();
 
@@ -898,8 +1055,13 @@ mod tests {
     /// tuned 256 KiB kernel buffer by >4x) while the peer end has already written `Up::Need`
     /// requests before draining, proving `drive` interleaves `send_some`, `wait_ready`, and
     /// `recv_message` without deadlock.
+    #[cfg(unix)]
     #[test]
     fn large_ahead_across_real_channel_never_deadlocks() {
+        use blaze_launch::Slot;
+        use blaze_launch::wire::List;
+        use blaze_launch::wire::run::{Declared, Down};
+
         let frame = bstd::mem::Frame::with_reserve(1 << 23, bstd::mem::Tag::Other).expect("frame");
         let erased = blaze_own::Erased::new(&frame);
         let alloc = erased.handle();

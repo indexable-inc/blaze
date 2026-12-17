@@ -41,7 +41,7 @@ use crate::par::{
     OffsetSink, OutputImage, SequentialExportRunner, SliceOutputSink, VecImageSink, usize_to_u64,
 };
 use crate::plant::{NoPlant, Plant, Planted};
-use crate::start::{main_of, start_with_mode, tls_init_only};
+use crate::start::{WindowsExit, main_of, start_with_exit, tls_init_only};
 use crate::{elf, macho, pe};
 
 /// What a panic does in the exported file, said in its report. Unwind tables are written under
@@ -454,7 +454,7 @@ pub fn export_records_par_with_debug_lines<R: ExportRunner>(
     runner: &R,
 ) -> Result<(Exported, ExportLinkTimes), ExportError> using alloc: Alloc<'_> {
     with_export_output(out, |out| {
-        export_records_par_vec(program, &[], debug_lines, platform, ElfLinkMode::DynamicGlibc, out, None, runner)
+        export_records_par_vec(program, &[], debug_lines, platform, ElfLinkMode::DynamicGlibc, out, None, &[], runner)
             .map(|(exported, times, _)| (exported, times))
     })
 }
@@ -469,7 +469,7 @@ pub fn export_records_par_with_link_mode<R: ExportRunner>(
     runner: &R,
 ) -> Result<(Exported, ExportLinkTimes), ExportError> using alloc: Alloc<'_> {
     with_export_output(out, |out| {
-        export_records_par_vec(program, sections, None, platform, link_mode, out, None, runner)
+        export_records_par_vec(program, sections, None, platform, link_mode, out, None, &[], runner)
             .map(|(exported, times, _)| (exported, times))
     })
 }
@@ -496,7 +496,7 @@ pub fn export_records_par_with_slots<'a, R: ExportRunner>(
     with_export_output(out, |out| {
         export_records_par_vec(
             program, &[], None, platform, ElfLinkMode::DynamicGlibc, out,
-            (platform == Platform::MacosArm64).then_some(IncrementalLayoutConfig::COMPACT), runner,
+            (platform == Platform::MacosArm64).then_some(IncrementalLayoutConfig::COMPACT), &[], runner,
         )
     })
 }
@@ -516,7 +516,7 @@ pub fn export_records_par_with_padding<'a, R: ExportRunner>(
     with_export_output(out, |out| {
         let (exported, times, slots) = export_records_par_vec(
             program, &[], None, platform, link_mode, out,
-            Some(IncrementalLayoutConfig::padded_fixed(padding)), runner,
+            Some(IncrementalLayoutConfig::padded_fixed(padding)), &[], runner,
         )?;
         Ok((exported, times, slots.ok_or(ExportError::IncompleteWorker { what: "slot capture" })?))
     })
@@ -552,7 +552,7 @@ pub fn export_records_par_into_sink_with_slots_and_link_mode<'a, R: ExportRunner
 where S::Error: Send {
     with alloc = alloc {
         match export_records_par_inner(
-            program, sections, None, platform, link_mode, incremental, &mut ContiguousSink(sink), true, runner, NoPlant,
+            program, sections, None, platform, link_mode, incremental, &mut ContiguousSink(sink), true, &[], runner, NoPlant,
         ) {
             Ok(export) => Ok(Ok(export)),
             Err(EmitError::Export(error)) => Ok(Err(error)),
@@ -589,7 +589,7 @@ pub fn export_records_par_into_slices_with_slots_and_link_mode<'a, R: ExportRunn
 ) -> Result<Result<(Exported, ExportLinkTimes, Option<SlotTable<'a>>), ExportError>, S::Error> {
     with alloc = alloc {
         match export_records_par_inner(
-            program, sections, None, platform, link_mode, incremental, &mut OffsetSink(sink), true, runner, NoPlant,
+            program, sections, None, platform, link_mode, incremental, &mut OffsetSink(sink), true, &[], runner, NoPlant,
         ) {
             Ok(export) => Ok(Ok(export)),
             Err(EmitError::Export(error)) => Ok(Err(error)),
@@ -602,6 +602,7 @@ pub fn export_records_par_into_slices_with_slots_and_link_mode<'a, R: ExportRunn
 /// retains ownership on success and failure. A failed write can leave partial
 /// bytes in `out`. Supply `slots` to capture an incremental baseline on
 /// supported platforms. Windows uses compact layout without slot capture.
+/// Symbols in `pinned` retain distinct addresses without becoming public exports.
 pub fn export_records_par_vec<'a, R: ExportRunner>(
     program: &RecordsProgramIn<'_>,
     sections: &[SectionStatic<'_>],
@@ -610,9 +611,10 @@ pub fn export_records_par_vec<'a, R: ExportRunner>(
     link_mode: ElfLinkMode,
     out: &mut Vec<u8>,
     slots: Option<IncrementalLayoutConfig>,
+    pinned: &[Symbol],
     runner: &R,
 ) -> Result<(Exported, ExportLinkTimes, Option<SlotTable<'a>>), ExportError> using alloc: Alloc<'a> {
-    export_vec_with_plant(program, sections, debug_lines, platform, link_mode, out, slots, runner, NoPlant)
+    export_vec_with_plant(program, sections, debug_lines, platform, link_mode, out, slots, pinned, runner, NoPlant)
 }
 
 #[cfg(test)]
@@ -624,7 +626,7 @@ pub(crate) fn export_with_plant(
 ) -> Result<Exported, ExportError> using alloc: Alloc<'_> {
     with_export_output(out, |out| {
         export_vec_with_plant(
-            program, &[], None, platform, ElfLinkMode::DynamicGlibc, out, None, &SequentialExportRunner, plant,
+            program, &[], None, platform, ElfLinkMode::DynamicGlibc, out, None, &[], &SequentialExportRunner, plant,
         ).map(|(exported, _, _)| exported)
     })
 }
@@ -637,13 +639,14 @@ fn export_vec_with_plant<'a, R: ExportRunner>(
     link_mode: ElfLinkMode,
     out: &mut Vec<u8>,
     slots: Option<IncrementalLayoutConfig>,
+    pinned: &[Symbol],
     runner: &R,
     plant: impl Planted<Plant>,
 ) -> Result<(Exported, ExportLinkTimes, Option<SlotTable<'a>>), ExportError> using alloc: Alloc<'a> {
     let mut sink = ContiguousSink(VecImageSink::new(out, alloc));
     match export_records_par_inner(
         program, sections, debug_lines, platform, link_mode,
-        slots.unwrap_or(IncrementalLayoutConfig::COMPACT), &mut sink, slots.is_some(), runner, plant,
+        slots.unwrap_or(IncrementalLayoutConfig::COMPACT), &mut sink, slots.is_some(), pinned, runner, plant,
     ) {
         Ok(export) => Ok(export),
         Err(EmitError::Export(error)) => Err(error),
@@ -683,12 +686,20 @@ fn export_records_par_inner<'a, R: ExportRunner, S: EmitSink>(
     incremental: IncrementalLayoutConfig,
     sink: &mut S,
     capture_slots: bool,
+    pinned: &[Symbol],
     runner: &R,
     plant: impl Planted<Plant>,
 ) -> Result<(Exported, ExportLinkTimes, Option<SlotTable<'a>>), EmitError<S::Error>> using alloc: Alloc<'a> {
     let mut times = ExportLinkTimes::default();
     let capture_slots = capture_slots && !platform.is_windows();
     let incremental = if platform.is_windows() { IncrementalLayoutConfig::COMPACT } else { incremental };
+    // Only the executable containing its own Rust SEH personality can dispatch
+    // this private panic protocol. Aborting exports must still reject landing pads.
+    let arm64_personality = if platform == Platform::WindowsArm64 && program.panic == Panic::Unwind {
+        Some(program.personality.ok_or(ExportError::PeEmit(pe::PeEmitError::UnsupportedArm64PanicUnwind))?)
+    } else {
+        None
+    };
     if link_mode == ElfLinkMode::StaticPie && !platform.is_linux() {
         return Err(ExportError::StaticPieUnsupportedPlatform { platform }.into());
     }
@@ -709,11 +720,22 @@ fn export_records_par_inner<'a, R: ExportRunner, S: EmitSink>(
     if let Some(tls) = program.tls.filter(|tls| !has(tls.ender)) {
         return Err(ExportError::TlsEnderNotPlaced { ender: tls.ender }.into());
     }
-    let start = LinearGuard::new(start_with_mode(program.entry, program.tls, platform, link_mode)?, move |s| {
+    // ExitProcess bypasses the UCRT callback table. Only pull in the CRT when the
+    // program uses atexit, leaving freestanding Windows binaries independent of it.
+    let mut windows_exit = WindowsExit::Process;
+    if platform.is_windows() {
+        let atexit = Symbol::of_name("atexit");
+        if program.functions.iter().any(|f| f.record.name(atexit).is_some())
+            || program.data.iter().any(|d| d.outside.iter().any(|&(_, name)| name == "atexit"))
+        {
+            windows_exit = WindowsExit::Crt;
+        }
+    }
+    let start = LinearGuard::new(start_with_exit(program.entry, program.tls, platform, link_mode, windows_exit)?, move |s| {
         with alloc = alloc { s.free() }
     });
     let pinned_exports = LinearGuard::new(
-        sorted_export_symbols(program.exports, &[])?, move |v| v.drop_with(alloc),
+        sorted_pinned_symbols(program.exports, &[], pinned)?, move |v| v.drop_with(alloc),
     );
     let init_plan = InitPlan::for_export(program, start.tls_init, platform, sections, pinned_exports.as_slice())?;
     let mut members = LinearGuard::new(
@@ -789,7 +811,14 @@ fn export_records_par_inner<'a, R: ExportRunner, S: EmitSink>(
         }
         Platform::WindowsX86_64 | Platform::WindowsArm64 => (pe::plan_for(), 0u64, 0u64),
     };
-    let tls_plan = program.tls.map(|t| TlsPlan { descriptor: t.descriptor, initial_root });
+    // The Windows loader initializes static TLS for the executable and every new thread.
+    // Explicit runtime plans still go through start_with_exit, which refuses them on Windows.
+    let tls_plan = match program.tls {
+        None if platform == Platform::WindowsArm64 && program.data.iter().any(|d| d.target.space == Space::Tls) => {
+            Some(TlsPlan { descriptor: blaze_code::tls::windows_descriptor(), initial_root: 0 })
+        }
+        runtime => runtime.map(|t| TlsPlan { descriptor: t.descriptor, initial_root }),
+    };
     let t_eh_room = runner.now_ns();
     let room = eh_room_with_par(&members, program.personality, platform, program.natives, runner)?;
     times.eh_room_ns = runner.now_ns().saturating_sub(t_eh_room);
@@ -993,13 +1022,16 @@ fn export_records_par_inner<'a, R: ExportRunner, S: EmitSink>(
             #[cfg(feature = "native")]
             drop(natives);
             let arch = pe::PeArch::of_platform(platform).ok_or(ExportError::UnsupportedPlatform)?;
-            let bound = count_bound_imports(&laid, platform, false, &[], 0)?;
+            let bound = count_bound_imports(&laid, platform, false, &[], 0)?
+                .checked_sub(text_plan.arm64_runtime.len())
+                .ok_or(ExportError::PeEmit(pe::PeEmitError::RelocOutOfBounds))?;
             let mut observed = ObservedImageSink {
                 sink,
                 observe: |image: &OutputImage<'_, S::Error>, len| capture(image, len, [0; 32], bound, 0),
             };
             let (unwind_fns, identity) = pe::write_laid_par_into_sink(
                 arch,
+                arm64_personality,
                 &laid,
                 &members,
                 &text_plan,
@@ -1058,6 +1090,9 @@ pub(crate) fn export_records_dylib_inner<'a, R: ExportRunner>(
     runner: &R,
 ) -> Result<(Exported, ExportLinkTimes), ExportError> using alloc: Alloc<'a> {
     let mut times = ExportLinkTimes::default();
+    if platform == Platform::WindowsArm64 && program.panic == Panic::Unwind {
+        return Err(ExportError::PeEmit(pe::PeEmitError::UnsupportedArm64PanicUnwind));
+    }
     if install_name.is_empty() || install_name.as_bytes().contains(&0) {
         return Err(ExportError::InvalidExportName { what: "dylib install_name" });
     }
@@ -1087,7 +1122,7 @@ pub(crate) fn export_records_dylib_inner<'a, R: ExportRunner>(
     );
     let tls_init_sym = tls_init_rec.as_ref().map(|(sym, _)| *sym);
     let pinned_exports = LinearGuard::new(
-        sorted_export_symbols(program.exports, exported_symbols)?, move |v| v.drop_with(alloc),
+        sorted_pinned_symbols(program.exports, exported_symbols, &[])?, move |v| v.drop_with(alloc),
     );
     let init_plan = InitPlan::for_export(program, tls_init_sym, platform, sections, pinned_exports.as_slice())?;
     let layout_entry = exported_symbols
@@ -1413,7 +1448,9 @@ pub(crate) fn export_records_dylib_inner<'a, R: ExportRunner>(
                 runner,
                 &mut times,
             )?;
-            let bound = count_bound_imports(&laid, platform, true, &[], 0)?;
+            let bound = count_bound_imports(&laid, platform, true, &[], 0)?
+                .checked_sub(text_plan.arm64_runtime.len())
+                .ok_or(ExportError::PeEmit(pe::PeEmitError::RelocOutOfBounds))?;
             (unwind_fns, identity, bound)
         }
     };
@@ -1443,11 +1480,15 @@ fn combined_vec_rejects_count_and_allocation_overflow() {
     }
 }
 
-fn sorted_export_symbols(
+fn sorted_pinned_symbols(
     exports: &[CExport<'_>],
     exported_symbols: &[(&str, Symbol)],
+    pinned: &[Symbol],
 ) -> Result<Vec<Symbol>, ExportError> using alloc: Alloc<'_> {
-    let mut symbols = combined_vec::<Symbol>(exports.len(), exported_symbols.len(), "export symbols")?;
+    let count = exports.len().checked_add(exported_symbols.len())
+        .ok_or(ExportError::TooLarge { what: "export symbols", len: u64::MAX })?;
+    let mut symbols = combined_vec::<Symbol>(count, pinned.len(), "pinned symbols")?;
+    symbols.extend_from_slice(pinned);
     for export in exports {
         symbols.push(export.symbol);
     }
@@ -1616,14 +1657,16 @@ pub fn read_producer(bytes: &[u8]) -> Option<&str> {
 /// `bytes` is malformed or lacks a valid `LC_UUID` load command.
 pub fn read_macho_uuid(bytes: &[u8]) -> Option<[u8; 16]> {
     let mut commands = MachoCommands::new(bytes)?;
-    let mut uuid = None;
+    let mut uuid: Option<[u8; 16]> = None;
     while commands.count != 0 {
         let (kind, command) = commands.next()?;
         if kind == macho::LC_UUID {
-            if uuid.is_some() {
+            if uuid.is_some() || command.len() != 24 {
                 return None;
             }
-            uuid = Some(command.get(8..)?.try_into().ok()?);
+            let mut value = [0u8; 16];
+            value.copy_from_slice(command.get(8..)?);
+            uuid = Some(value);
         }
     }
     if commands.rest.is_empty() { uuid } else { None }

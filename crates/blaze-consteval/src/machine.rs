@@ -3191,6 +3191,32 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                     s(u128::from(bytes))
                 }
             }
+            Intrinsic::SizeOfVal | Intrinsic::AlignOfVal => {
+                let t = t0.ok_or(malformed("value layout query with no type"))?;
+                let &(ptr, _) = vals.first().ok_or(malformed("value layout query with no pointer"))?;
+                // Slice metadata counts elements, including for zero-sized elements.
+                // Neither query reads the memory behind the pointer.
+                let (stride, align) = match self.node(t)? {
+                    PNode::Str => (1, 0),
+                    PNode::Slice(elem) => self.size_align(elem)?,
+                    _ => {
+                        if layout::is_unsized(self.world, self.ground, t, self.alloc)? {
+                            return Err(unsupported("value layout of a trait object or unsized struct"));
+                        }
+                        let (size, align) = self.size_align(t)?;
+                        return s(if i == Intrinsic::SizeOfVal { u128::from(size) } else { 1u128 << align });
+                    }
+                };
+                let Val::Pair(pair) = ptr else { return Err(malformed("slice pointer without metadata")) };
+                let Scalar::Int(len) = pair.second() else { return Err(malformed("non-integer slice length")) };
+                if i == Intrinsic::AlignOfVal {
+                    return s(1u128 << align);
+                }
+                let max = (1u128 << (self.layout.ptr_bytes() * 8 - 1)) - 1;
+                let size = len.checked_mul(u128::from(stride)).filter(|&n| n <= max)
+                    .ok_or(Stop::Refused(Refusal::Overflow { op: Arith::Mul }))?;
+                s(size)
+            }
             Intrinsic::VariantCount => {
                 let t = t0.ok_or(malformed("`variant_count` with no type"))?;
                 let n = match reflected_fields(self.ground.view().get(t).copied().ok_or(malformed("`variant_count` type"))?) {
@@ -4862,7 +4888,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             }
             self.charge_steps(1 + host_count(slots))?;
             let limit = self.limits.memory;
-            let mut bytes = alloc::vec::Vec::new_in(self.alloc);
+            let mut bytes: alloc::vec::Vec<u8, Alloc<'a>> = alloc::vec::Vec::new_in(self.alloc);
             let source = self.work.mem.bytes(id)?;
             bytes.try_reserve_exact(source.len()).map_err(|_| Refusal::MemoryLimit { limit })?;
             bytes.extend_from_slice(source);
@@ -4870,7 +4896,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             init_masks.try_push(self.work.mem.init_mask(id, self.alloc)?)?;
             self.work.mem.zero_unwritten(id, &mut bytes)?;
             let a = self.work.mem.get(id)?;
-            let mut relocs = alloc::vec::Vec::new_in(self.alloc);
+            let mut relocs: alloc::vec::Vec<DataReloc, Alloc<'a>> = alloc::vec::Vec::new_in(self.alloc);
             relocs.try_reserve_exact(slots).map_err(|_| Refusal::MemoryLimit { limit })?;
             let align_log2 = a.align_log2;
             for &(off, target) in self.work.mem.relocs(id)? {

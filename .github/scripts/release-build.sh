@@ -128,13 +128,31 @@ compress_gz() {
   fi
 }
 
+# Git Bash's sha256sum emits a '*' binary marker. The signed inventory
+# requires the same two-space separator on every build host.
+write_sidecar() {
+  local src=$1 asset=$2 digest
+  digest=$(sha256sum "$src" | awk '{print $1}')
+  printf '%s  %s\n' "$digest" "$asset" > "dist/$asset.sha256"
+}
+
 package_single_bin() {
   local src=$1 asset_base=$2
-  local raw_sha
-  raw_sha=$(sha256sum "$src" | awk '{print $1}')
-  printf '%s  %s\n' "$raw_sha" "$asset_base" > "dist/$asset_base.sha256"
+  write_sidecar "$src" "$asset_base"
   compress_gz "$src" "dist/$asset_base.gz"
-  (cd dist && sha256sum "$asset_base.gz" > "$asset_base.gz.sha256")
+  write_sidecar "dist/$asset_base.gz" "$asset_base.gz"
+}
+
+package_windows_arm64() {
+  local target=aarch64-pc-windows-msvc name
+  local sysroot="sysroot-v$BLAZE_RELEASE-$target.bzex01"
+  mkdir -p dist
+  for name in blaze blaze-launcher blaze-fact-shim; do
+    verify_binary "$target" "target/$name.exe"
+    package_single_bin "target/$name.exe" "$name-v$BLAZE_RELEASE-$target.exe"
+  done
+  target/blaze.exe sysroot pack --target "$target" --out "dist/$sysroot"
+  write_sidecar "dist/$sysroot" "$sysroot"
 }
 
 package_target() {
@@ -205,6 +223,7 @@ build_wasm() {
 case "$1" in
   unpack) unpack_release ;;
   wasm) build_wasm ;;
+  windows-arm64) package_windows_arm64 ;;
   prepare)
     install_tools
     prepare_inputs
@@ -279,5 +298,5 @@ case "$1" in
     (( archive_failed == 0 )) || die "release target archiving failed"
     mv "$library"/library-*.tar.xz dist/
     ;;
-  *) die "expected prepare, build, unpack or wasm" ;;
+  *) die "expected prepare, build, unpack, wasm or windows-arm64" ;;
 esac

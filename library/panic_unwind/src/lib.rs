@@ -50,6 +50,10 @@ cfg_select! {
         #[path = "miri.rs"]
         mod imp;
     }
+    all(target_arch = "aarch64", target_os = "windows", target_env = "msvc", panic = "unwind") => {
+        #[path = "blaze_windows.rs"]
+        mod imp;
+    }
     all(target_env = "msvc", not(target_arch = "arm")) => {
         // LLVM does not support unwinding on 32 bit ARM msvc (thumbv7a-pc-windows-msvc)
         #[path = "seh.rs"]

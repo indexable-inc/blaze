@@ -138,9 +138,9 @@ pub fn outline_token_record<'a>(
     );
     let output = TopEntryPoint::SourceFile.parse(input.with_verification(verification));
     let mut out = TokenOutline {
-        entries: vector(alloc),
-        attrs: vector(alloc),
-        errors: vector(alloc),
+        entries: vector::<TokenEntry>(alloc),
+        attrs: vector::<TokenRange>(alloc),
+        errors: vector::<u32>(alloc),
     };
     let mut open = vector::<Open>(alloc);
     let mut at = 0u32;

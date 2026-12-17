@@ -77,6 +77,7 @@ pub(crate) struct WordRow {
 /// before the pass in the allocator it named.
 #[blaze::linear]
 pub(crate) struct Form<A: Allocator> {
+    pub(crate) windows_hosted_tls: bool,
     /// In the order emitted, so by offset.
     pub(crate) sites: Vec<SiteRow>,
     /// The data rows holding addresses, each at its alignment (8 at least, a 4 KiB page at
@@ -111,6 +112,7 @@ impl<A: Allocator> Form<A> {
 
     pub(crate) fn new_in(alloc: A) -> Form<A> {
         Form {
+            windows_hosted_tls: false,
             sites: Vec::new(),
             relro: Vec::new(),
             code_align: blaze_code::record::LEAST_CODE_ALIGN,
@@ -309,6 +311,12 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 .checked_add(addend)
                 .ok_or(EmitError::Data { row, why: "an addend past what a word holds" })?;
             with alloc = form.unwind.alloc.handle() { form.words.push(WordRow { at: word, to, addend }); }
+        }
+        // A PE ARM64 function range is measured in instruction words. A trailing
+        // inline data row may have any byte length. Pad after the row so all
+        // addresses and the instruction-only count in form.insts stay unchanged.
+        if self.isa.os == crate::Os::Windows {
+            self.pad_to(4);
         }
         self.settle(0, 0, &form.data_at)
     }

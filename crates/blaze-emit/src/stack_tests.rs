@@ -301,10 +301,35 @@ fn sret_beside_a_stacked_argument_both_ways() {
     assert_eq!(run::call(&exec, [77, 0, 0, 0]), r.0[0].wrapping_add(r.0[3]));
 }
 
-/// The stacked offsets of [`PARAMS`]'s stacked tail: Apple packs each at its natural size and
-/// alignment, Linux gives each at least 8 (AAPCS64 C.14..C.17), both 16-align an `i128`.
-///
-/// Expected: `test stack_tests::stacked_offsets_per_os ... ok`.
+#[test]
+fn windows_probes_a_full_page_of_outgoing_arguments() {
+    use crate::enc::{self, SP, Size, ZR};
+
+    // Eight register arguments, then 514 slots occupying 4096 + 16 bytes.
+    let mut b = Builder::<Global, Full>::new_in(64, Global);
+    let own = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[Param::of(Ty::I64)]);
+    b.set_signature(own);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let ptr = b.param(Ty::PTR);
+    let wide = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64); 522], &[Param::of(Ty::I64)]);
+    let arg = b.iconst(Ty::I64, 42);
+    let result = b.call_indirect(Flags::NONE, ptr, wide, &[arg; 522]);
+    b.ret(&[result]);
+    let func = b.finish_checked().expect("stacked caller");
+    let isa = Isa { arch: crate::Arch::Arm64, lse: false, os: Os::Windows };
+    let code = emitted_for(func.view(), &[], isa).expect("stacked arguments");
+    let words: Vec<u32> = code.bytes.chunks_exact(4)
+        .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect();
+    assert!(words.windows(3).any(|w| w == [
+        enc::stp_pre(ZR, ZR, SP, -16),
+        enc::sub_imm(SP, SP, 1, true),
+        enc::str(Size::X, ZR, SP, 0),
+    ]));
+}
+
+/// Apple packs slots at natural size and alignment. Linux and Windows give each slot
+/// at least 8 bytes. All three align an `i128` to 16 bytes.
 #[test]
 fn stacked_offsets_per_os() {
     let tail = &PARAMS[16..];
@@ -314,7 +339,9 @@ fn stacked_offsets_per_os() {
     };
     let at = |v: Vec<Stacked>| v.iter().map(|it| (it.at, it.bytes)).collect::<Vec<_>>();
     assert_eq!(at(walk(Os::MacOs)), [(0, 1), (16, 16), (32, 4), (36, 4), (40, 8), (48, 2), (56, 8)]);
-    assert_eq!(at(walk(Os::Linux)), [(0, 8), (16, 16), (32, 8), (40, 8), (48, 8), (56, 8), (64, 8)]);
+    for os in [Os::Linux, Os::Windows] {
+        assert_eq!(at(walk(os)), [(0, 8), (16, 16), (32, 8), (40, 8), (48, 8), (56, 8), (64, 8)]);
+    }
 }
 
 /// The callee's first stacked loads, against the words `clang -c -arch arm64` assembles:
@@ -333,10 +360,11 @@ fn the_callee_loads_its_slots_by_the_os() {
         let code = emitted_for(func.view(), &[], Isa { arch: crate::Arch::Arm64, lse: true, os }).unwrap_or_else(|why| panic!("{why}"));
         code.bytes.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect()
     };
-    let (mac, linux) = (words(Os::MacOs), words(Os::Linux));
+    let (mac, linux, windows) = (words(Os::MacOs), words(Os::Linux), words(Os::Windows));
     assert!(mac.contains(&LDURB_W9_FP_16) && !mac.contains(&LDUR_X9_FP_16), "Apple: the `i8` is one byte");
     assert!(linux.contains(&LDUR_X9_FP_16) && !linux.contains(&LDURB_W9_FP_16), "Linux: its slot is 8 bytes");
-    for words in [&mac, &linux] {
+    assert!(windows.contains(&LDUR_X9_FP_16) && !windows.contains(&LDURB_W9_FP_16), "Windows: its slot is 8 bytes");
+    for words in [&mac, &linux, &windows] {
         assert!(words.contains(&LDUR_X9_FP_32) && words.contains(&LDUR_X9_FP_40), "the `i128` at 16..32 of the area");
     }
 }

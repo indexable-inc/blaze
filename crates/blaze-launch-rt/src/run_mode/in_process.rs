@@ -27,7 +27,7 @@ use std::ffi::CString;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
-mod entry_thread;
+pub(super) mod entry_thread;
 
 use blaze_code::record::Symbol as CodeSymbol;
 use blaze_launch::wire::RecordId;
@@ -70,6 +70,10 @@ pub enum InProcessHanded<F> {
     Unit,
     /// `extern "C-unwind" fn(argc, argv) -> i32` receiving explicit guest arguments.
     CMain,
+    /// One checked test entry. The parent must send the pinned SEH v1
+    /// personality before the first Need. Unit tests return no status.
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    WindowsTest { personality: CodeSymbol, unit: bool },
     /// For bstd's hosted entry, `make` runs on the guest thread and must return
     /// a stable owner of the host (the CLI uses `Box<Hosting>`) and that host's
     /// `bstd::wire::HostTable`. Moving the pair must preserve the table's pointers.
@@ -501,8 +505,20 @@ where
     }
     let _close_guard = GuestCloseGuard { bridge };
 
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    let test = match &handed {
+        InProcessHanded::WindowsTest { personality, unit } => {
+            if native.is_some() || boot_image.is_some() || *personality == entry {
+                return Err(RunModeError::NotBuilt { what: "Windows tests need distinct entry and personality slots and no native or boot image" });
+            }
+            Some((*personality, *unit))
+        }
+        InProcessHanded::Unit | InProcessHanded::CMain | InProcessHanded::Hosted(_) => None,
+    };
     let (argc, argv) = match &handed {
         InProcessHanded::CMain => build_guest_args(guest_args)?,
+        #[cfg(all(windows, target_arch = "aarch64"))]
+        InProcessHanded::WindowsTest { .. } => build_guest_args(guest_args)?,
         InProcessHanded::Unit | InProcessHanded::Hosted(_) => {
             if cfg!(any(target_os = "linux", target_os = "macos")) {
                 build_guest_args(guest_args)?
@@ -542,6 +558,8 @@ where
                     bind,
                     #[cfg(target_os = "macos")]
                     darwin_args,
+                    #[cfg(all(windows, target_arch = "aarch64"))]
+                    test,
                     alloc,
                     open_bridge,
                     &ready,
@@ -596,6 +614,8 @@ where
             let resolved_handed = match entry_args.handed {
                 InProcessHanded::Unit => Handed::Unit,
                 InProcessHanded::CMain => Handed::CMain,
+                #[cfg(all(windows, target_arch = "aarch64"))]
+                InProcessHanded::WindowsTest { .. } => Handed::CMain,
                 InProcessHanded::Hosted(make) => {
                     let (owner, table) = make().map_err(|what| RunModeError::Thread { what })?;
                     host_owner = Some(owner);
@@ -609,6 +629,19 @@ where
                 }
             };
 
+            // Join guest descendants and release guest std's Windows FLS key.
+            // Keep adoption, the host table and lazy dispatch live through
+            // the last thread destructor and synchronous exit callback.
+            #[cfg(all(windows, target_arch = "aarch64"))]
+            let exit = super::thread_locals::windows::with_exit_callbacks(shared_ref, || {
+                if test.is_some() {
+                    // SAFETY: for tests control sends Ready only after the SEH
+                    // wrapper has been registered. The guest argv remains live.
+                    return Ok(unsafe { super::arm64_seh::call_test(thunk, argc, entry_args.argv) });
+                }
+                call_entry_with(thunk, resolved_handed, argc, entry_args.argv)
+            });
+            #[cfg(not(all(windows, target_arch = "aarch64")))]
             let exit = call_entry_with(thunk, resolved_handed, argc, entry_args.argv);
             drop(host_table);
             drop(host_owner);
@@ -637,7 +670,11 @@ fn run_entry_and_stop(
     shared: &Shared,
     entry: impl FnOnce() -> Result<EntryExit, RunModeError> + Send,
 ) -> Result<EntryExit, RunModeError> {
-    let outcome = entry_thread::run(JIT_ENTRY_STACK_BYTES, entry)
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    use super::thread_locals::windows::run;
+    #[cfg(not(all(windows, target_arch = "aarch64")))]
+    use self::entry_thread::run;
+    let outcome = run(JIT_ENTRY_STACK_BYTES, entry)
         .map_err(|what| RunModeError::Thread { what })
         .flatten();
     if matches!(outcome, Ok(EntryExit::Returned(_))) {
@@ -680,6 +717,7 @@ fn control_in_process<S: RecordSource + RecordFiles, B: Bind>(
     boot_image: Option<(&[u8], Option<&[u8]>)>,
     bind: B,
     #[cfg(target_os = "macos")] darwin_args: (c_int, usize),
+    #[cfg(all(windows, target_arch = "aarch64"))] test: Option<(CodeSymbol, bool)>,
     alloc: blaze_own::SharedAlloc<'static>,
     open_bridge: Option<(
         &crate::sys::Handoff<Option<RecordId>>,
@@ -760,7 +798,11 @@ fn control_in_process<S: RecordSource + RecordFiles, B: Bind>(
             NativeExpect::Lazy { record }
         }
     };
-    if !matches!(expect, NativeExpect::Eager { .. }) {
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    let wait_for_test_personality = test.is_some();
+    #[cfg(not(all(windows, target_arch = "aarch64")))]
+    let wait_for_test_personality = false;
+    if !wait_for_test_personality && !matches!(expect, NativeExpect::Eager { .. }) {
         ready.send(Ok((memory.thunk(entry), Arc::clone(&shared), None)));
     }
 
@@ -918,8 +960,28 @@ fn control_in_process<S: RecordSource + RecordFiles, B: Bind>(
             }
         }
 
+        // A test cannot start until its private SEH catch frame is registered.
+        // The parent sends the personality declaration as startup data, before
+        // waiting for an entry Need. Reject a different or unversioned guest.
+        #[cfg(all(windows, target_arch = "aarch64"))]
+        if ready.ready.is_some() && let Some((expected, unit)) = test
+            && let Some(slot) = mode.personality
+        {
+            if !mode.rust_arm64_seh || mode.symbol(slot) != expected {
+                return ready.send(Err(RunModeError::NotBuilt { what: "Windows test personality does not match Rust ARM64 SEH v1" }));
+            }
+            let cookie = memory.thunk(slot);
+            match super::arm64_seh::test_entry(&mut memory, entry, cookie, unit, alloc) {
+                Ok(wrapper) => ready.send(Ok((wrapper, Arc::clone(&shared), None))),
+                Err(why) => return ready.send(Err(why)),
+            }
+        }
+
         if let Err(why) = expect.check_ready(now, mode.closed) {
             return ready.send(Err(why));
+        }
+        if wait_for_test_personality && ready.ready.is_some() && mode.closed {
+            return ready.send(Err(RunModeError::NotBuilt { what: "Windows test channel closed before its personality" }));
         }
         acts.get_mut().0.clear();
         if shared.is_stopping() {

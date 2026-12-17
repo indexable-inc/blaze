@@ -18,6 +18,7 @@ pub enum TargetAbi {
     AppleArm64,
     Aapcs64,
     SysV64,
+    WindowsArm64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -492,7 +493,7 @@ impl AbiClass<'_> {
             Self::Pointer { metadata: Metadata::Length | Metadata::Vtable, .. } => {
                 return Some(match target {
                     TargetAbi::SysV64 => Passing::Eightbytes([Integer, Integer]),
-                    TargetAbi::AppleArm64 | TargetAbi::Aapcs64 => Passing::Words(2),
+                    TargetAbi::AppleArm64 | TargetAbi::Aapcs64 | TargetAbi::WindowsArm64 => Passing::Words(2),
                 });
             }
             Self::Aggregate { size, align, fields, niche } => (size, align, fields, niche),
@@ -545,7 +546,7 @@ impl AbiClass<'_> {
         }
         Some(match target {
             TargetAbi::SysV64 => if memory { Passing::Memory } else { Passing::Eightbytes(slots) },
-            TargetAbi::AppleArm64 | TargetAbi::Aapcs64 => {
+            TargetAbi::AppleArm64 | TargetAbi::Aapcs64 | TargetAbi::WindowsArm64 => {
                 if homogeneous && end == size {
                     Passing::Homogeneous { member, count: u8::try_from(fields.len()).ok()? }
                 } else if size > 16 {
@@ -1562,7 +1563,7 @@ mod tests {
         let doubles = [0u32, 1, 2, 3, 4].map(|index| Field {
             index, offset: u64::from(index) * 8, scalar: Scalar::Float(8),
         });
-        for abi in [ARM, TargetAbi::AppleArm64] {
+        for abi in [ARM, TargetAbi::AppleArm64, TargetAbi::WindowsArm64] {
             assert_eq!(array(&doubles[..4], 32, 8).passing(abi),
                 Some(Passing::Homogeneous { member: Scalar::Float(8), count: 4 }));
             assert_eq!(array(&doubles, 40, 8).passing(abi), Some(Passing::Indirect));
@@ -1594,15 +1595,16 @@ mod tests {
             [Layout::Zst { align: 8 }],
         ];
         let mut table = ShapeDeduper::new_in(arena.alloc());
+        let abis = [ARM, X86, TargetAbi::AppleArm64, TargetAbi::WindowsArm64];
         for arg in &args {
-            for abi in [ARM, X86, TargetAbi::AppleArm64] {
+            for abi in abis {
                 table.push(QuotientKey::new(ItemKey(9), abi, arg, Ok(PURE)));
             }
         }
-        assert_eq!(table.stats().canonical_shapes, 18);
+        assert_eq!(table.stats().canonical_shapes, (args.len() * abis.len()) as u64);
         for (i, arg) in args.iter().enumerate() {
             let id = table.push(QuotientKey::new(ItemKey(9), ARM, arg, Ok(PURE)));
-            assert_eq!(id, CanonicalShapeId(i * 3));
+            assert_eq!(id, CanonicalShapeId(i * abis.len()));
         }
     }
 

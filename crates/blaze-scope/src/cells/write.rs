@@ -332,7 +332,8 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                     out.textual.push(d);
                     if own && export && d.expansion > 0 {
                         if self.plant == CellPlant::ExportsByExpansionTime {
-                            by_frag.push((f, by_frag.len(), d));
+                            let order = by_frag.len();
+                            by_frag.push((f, order, d));
                         } else {
                             out.macro_exports.push(d);
                         }

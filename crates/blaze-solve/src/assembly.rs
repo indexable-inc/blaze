@@ -174,7 +174,7 @@ pub(crate) const LANGS: usize = Lang::Debug.index() + 1;
 
 impl Langs {
     pub fn new() -> Langs {
-        Langs { state: [None; LANGS], digests: [0; LANGS] }
+        Langs { state: [None::<Option<Def>>; LANGS], digests: [0u64; LANGS] }
     }
 }
 

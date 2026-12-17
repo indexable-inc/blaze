@@ -95,6 +95,10 @@ const _: () = {
     assert!(core::mem::offset_of!(SYSTEM_INFO, wProcessorRevision) == 46);
 };
 
+/// Restrict the library and dependency search to the Windows system directory.
+/// replaces windows_sys::Win32::System::LibraryLoader::LOAD_LIBRARY_SEARCH_SYSTEM32
+pub const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+
 // ---- Functions -------------------------------------------------------------------------------
 
 // SAFETY: kernel32 system ABI with pointer-sized module handles, DWORD capacities,
@@ -105,6 +109,10 @@ unsafe extern "system" {
     ///
     /// replaces windows_sys::Win32::System::SystemInformation::GetSystemInfo
     pub fn GetSystemInfo(lpsysteminfo: *mut SYSTEM_INFO);
+
+    /// System directory length excluding NUL, required capacity on truncation, or zero on failure.
+    /// replaces windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW
+    pub fn GetSystemDirectoryW(lpbuffer: PWSTR, size: u32) -> u32;
 
     /// `GetModuleHandleW` (libloaderapi.h): the base of a loaded module, the executable's for a
     /// null name; null when no such module is loaded. Takes no reference to it.
@@ -128,6 +136,10 @@ unsafe extern "system" {
     ///
     /// replaces windows_sys::Win32::System::LibraryLoader::LoadLibraryW
     pub fn LoadLibraryW(lplibfilename: PCWSTR) -> HMODULE;
+
+    /// Load a library with explicit search flags. The reserved file handle must be null.
+    /// replaces windows_sys::Win32::System::LibraryLoader::LoadLibraryExW
+    pub fn LoadLibraryExW(lplibfilename: PCWSTR, hfile: Handle, dwflags: u32) -> HMODULE;
 
     /// `FreeLibrary` (libloaderapi.h): decrements the reference count of a module loaded via
     /// `LoadLibraryW`, unmapping it when the count reaches zero.
@@ -228,8 +240,6 @@ pub fn get_system_info() -> SYSTEM_INFO {
 ///
 /// The caller must ensure that executing the resolved DLL and its dependencies is safe,
 /// including their initialization and teardown in this process.
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub unsafe fn load_library_w(path_wide_nul: &[u16]) -> Result<HMODULE, WinError> {
     let Some((&0, path)) = path_wide_nul.split_last() else {
         return Err(WinError(super::foundation::ERROR_INVALID_PARAMETER));
@@ -250,9 +260,8 @@ pub unsafe fn load_library_w(path_wide_nul: &[u16]) -> Result<HMODULE, WinError>
 /// # Safety
 ///
 /// `module` must be a live handle returned by [`load_library_w`] with no remaining live references
-/// or code pointers into the module once its reference count reaches zero.
-#[blaze::noalloc]
-#[blaze::nopanic]
+/// or code pointers into the module once its reference count reaches zero. At that point,
+/// DLL detach routines, including `DllMain`, can run arbitrary code before the call returns.
 pub unsafe fn free_library(module: HMODULE) -> Result<(), WinError> {
     // SAFETY: caller transfers a live loader reference and excludes use after final unload.
     if unsafe { FreeLibrary(module) }.is_true() {
@@ -289,15 +298,13 @@ pub fn query_performance_frequency() -> Result<i64, WinError> {
 pub fn monotonic_nanos() -> Result<u64, WinError> {
     let ticks = query_performance_counter()?;
     let freq = query_performance_frequency()?;
-    if ticks < 0 || freq <= 0 {
-        return Err(WinError(super::foundation::ERROR_INVALID_FUNCTION));
+    let invalid = WinError(super::foundation::ERROR_INVALID_FUNCTION);
+    if ticks < 0 || freq < 0 {
+        return Err(invalid);
     }
     let nanos = u128::from(u64::from_ne_bytes(ticks.to_ne_bytes())).saturating_mul(1_000_000_000u128)
-        / u128::from(u64::from_ne_bytes(freq.to_ne_bytes()));
-    let Ok(nanos) = u64::try_from(nanos) else {
-        return Err(WinError(super::foundation::ERROR_INVALID_FUNCTION));
-    };
-    Ok(nanos)
+        .checked_div(u128::from(u64::from_ne_bytes(freq.to_ne_bytes()))).ok_or(invalid)?;
+    u64::try_from(nanos).map_err(|_| invalid)
 }
 
 /// `GetSystemTimePreciseAsFileTime`: high-precision UTC wall clock in 100 ns intervals since
@@ -314,8 +321,7 @@ pub fn system_time_precise() -> FILETIME {
 /// Resolves an exported symbol across the current process's loaded modules in load order
 /// (`K32EnumProcessModules` + `GetProcAddress`), returning its address or `None`. The address
 /// remains valid for the process lifetime, including for forwarded exports.
-#[blaze::noalloc]
-#[blaze::nopanic]
+/// Releasing the temporary reference can run a module's detach callbacks.
 pub fn find_process_symbol(name: &core::ffi::CStr) -> Option<usize> {
     const GET_MODULE_HANDLE_EX_FLAG_PIN: u32 = 1;
     const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 4;
@@ -330,8 +336,8 @@ pub fn find_process_symbol(name: &core::ffi::CStr) -> Option<usize> {
     if !ok.is_true() {
         return None;
     }
-    let count = super::u32_to_usize(needed) / size_of::<HMODULE>();
-    for &module in modules.iter().take(count) {
+    let count = super::u32_to_usize(needed).checked_div(size_of::<HMODULE>())?;
+    for &module in modules.get(..count.min(modules.len()))? {
         if module.is_null() {
             continue;
         }

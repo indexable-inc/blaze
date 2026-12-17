@@ -619,6 +619,18 @@ impl<'s, 'a> Cfg<'s, 'a> {
                     }
                 }
                 "unsafe" => next = Some(args(content).trim()),
+                "link" if self.has_name("", "windows") => {
+                    // A raw-dylib belongs to its extern block. Preserve the active
+                    // declaration, including those selected through cfg_attr.
+                    let list = args(content);
+                    if SplitTop::new(list).any(|p| head(p) == "kind" && string_value(p) == Some("raw-dylib")) {
+                        attrs.raw_dylib = if attrs.raw_dylib.is_some() {
+                            Some(Err("multiple raw-dylib declarations on one extern block"))
+                        } else {
+                            Some(Ok(list))
+                        };
+                    }
+                }
                 // A quoted value now; a macro call (`path = concat!(..)`) kept for the walk
                 // and the lowering, which hold the edition (task/attr_value.rs).
                 "path" => (attrs.path, attrs.path_call) = attr_string(content),
@@ -1130,6 +1142,8 @@ pub struct Attrs<'t, 'a> {
     /// `version(..)` was used in `cfg` / `cfg_attr` without `#![feature(cfg_version)]`.
     pub cfg_version_gated: bool,
     pub path: Option<&'t str>,
+    /// Active Windows raw-dylib argument list, or an ambiguous declaration.
+    pub raw_dylib: Option<Result<&'t str, &'static str>>,
     pub derives: GuardedVec<'a, &'t str>,
     pub macro_export: bool,
     pub local_inner: bool,
@@ -1280,6 +1294,7 @@ impl<'a> Attrs<'_, 'a> {
             lang: None,
             lang_call: None,
             path_call: None,
+            raw_dylib: None,
             values: GuardedVec::new_in(alloc),
             builtin: false,
             builtin_name: None,
@@ -1575,13 +1590,13 @@ impl<'t> SplitTop<'t> {
             if byte == b';' || (byte == b'{' && !after_bang) {
                 return true;
             }
-            let Some((prefix, rest)) = text.split_at_checked(at) else { return false };
+            let Some((prefix, rest)) = signature_split(text, at) else { return false };
             if rest.starts_with(char::is_whitespace) || rest.starts_with(['\u{200e}', '\u{200f}']) {
                 return false;
             }
             after_bang = byte == b'!';
             let len = rest.find(|c| !blaze_unicode::is_xid_continue(c)).unwrap_or(rest.len());
-            let Some((word, suffix)) = rest.split_at_checked(len) else { return false };
+            let Some((word, suffix)) = signature_split(rest, len) else { return false };
             word_end = at + len;
             let clause = can_end_type && (word == "where"
                 || (scanning_type && (word == "using" || Self::after_effect_row(rest).is_some()))
@@ -1633,6 +1648,10 @@ impl<'t> SplitTop<'t> {
     }
 }
 
+fn signature_split(text: &str, at: usize) -> Option<(&str, &str)> {
+    Some((text.get(..at)?, text.get(at..)?))
+}
+
 fn signature_ident(text: &str) -> Option<(&str, &str)> {
     let text = unraw(text);
     let first = text.chars().next()?;
@@ -1640,7 +1659,7 @@ fn signature_ident(text: &str) -> Option<(&str, &str)> {
         return None;
     }
     let end = text.find(|c| !blaze_unicode::is_xid_continue(c)).unwrap_or(text.len());
-    text.split_at_checked(end)
+    signature_split(text, end)
 }
 
 /// A capability name, optionally mutable or raw, followed by a type or the
@@ -1687,7 +1706,7 @@ pub fn unraw(name: &str) -> &str {
 /// What `item`'s attributes say under `cfg` (`text` is its file's or expansion's).
 pub fn item_attrs<'t, 'a>(cfg: &Cfg<'_, '_>, outline: &Outline<'_>, item: &Item, text: &'t str, alloc: Alloc<'a>) -> Attrs<'t, 'a> {
     let mut attrs = Attrs::new_in(alloc);
-    let mut stack = GuardedVec::new_in(alloc);
+    let mut stack: GuardedVec<'a, &'t str> = GuardedVec::new_in(alloc);
     for attr in outline.attrs(item) {
         if attr.kind == AttrKind::Doc {
             continue;
@@ -1708,7 +1727,7 @@ pub fn item_attrs<'t, 'a>(cfg: &Cfg<'_, '_>, outline: &Outline<'_>, item: &Item,
 /// not the crate's. A module file whose `#![cfg]` is false is not walked at all.
 pub fn file_attrs<'t, 'a>(cfg: &Cfg<'_, '_>, outline: &Outline<'_>, text: &'t str, alloc: Alloc<'a>) -> Attrs<'t, 'a> {
     let mut attrs = Attrs::new_in(alloc);
-    let mut stack = GuardedVec::new_in(alloc);
+    let mut stack: GuardedVec<'a, &'t str> = GuardedVec::new_in(alloc);
     for attr in outline.file_attrs() {
         if attr.kind == AttrKind::Doc {
             continue;
@@ -2834,7 +2853,7 @@ fn exports_entry(cfg: &Cfg<'_, '_>, outline: &Outline<'_>, text: &str, alloc: Al
                 _ => None,
             }
         });
-        matches!(exported, Some(HOSTED_START | "main")) && item_attrs(cfg, outline, item, text, alloc).cfg_ok
+        (exported == Some(HOSTED_START) || exported == Some("main")) && item_attrs(cfg, outline, item, text, alloc).cfg_ok
     })
 }
 
@@ -4058,14 +4077,11 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
                     return false;
                 };
                 if attrs.prelude_import {
-                    match leaves.as_slice() {
-                        [UseLeaf { abs, segments, form: UseForm::Glob }] => {
-                            let loc = self.loc(at);
-                            self.out.prelude = Some(PreludeImport { abs: *abs, segments: GuardedVec::from_slice_in(segments, self.alloc), loc });
-                        }
-                        [] | [UseLeaf { form: UseForm::Named { .. }, .. }] | [_, _, ..] => {
-                            self.note(LowerNoteKind::PreludeImportNotOneGlob, at, tree_text);
-                        }
+                    if let [UseLeaf { abs, segments, form: UseForm::Glob }] = leaves.as_slice() {
+                        let loc = self.loc(at);
+                        self.out.prelude = Some(PreludeImport { abs: *abs, segments: GuardedVec::from_slice_in(segments, self.alloc), loc });
+                    } else {
+                        self.note(LowerNoteKind::PreludeImportNotOneGlob, at, tree_text);
                     }
                     return false;
                 }

@@ -15,6 +15,21 @@
 //! - A thread's TABLE: `len`, `rounds`, `desc`, `root_at`, then `len` pointers from
 //!   [`TABLE_SLOTS`], null until touched.
 
+/// Symbol shared by the Windows ARM64 emitter and PE linker. The loader writes the
+/// module's u32 TLS index at byte 0 of this 16-byte descriptor. At byte 8 the linker
+/// supplies a pointer to u64 template offsets in Space::Tls index order.
+pub fn windows_descriptor() -> crate::record::Symbol {
+    crate::record::Symbol::of_name("blaze Windows ARM64 TLS descriptor 1")
+}
+
+/// Selects Windows ARM64 hosted TLS explicitly. A host publishes its C getter
+/// in DESC_ROOT and the same VarRows as indexed TLS. A JIT call passes the
+/// descriptor and index in x0 and x1 and receives the thread's address in x0.
+/// A PE loader index or a pthread root is never valid under this symbol.
+pub fn windows_hosted_descriptor() -> crate::record::Symbol {
+    crate::record::Symbol::of_name("blaze Windows ARM64 hosted TLS descriptor 1")
+}
+
 /// The descriptor's fields: byte offsets, and its size.
 pub const DESC_KEY: i32 = 0;
 pub const DESC_ROOT: i32 = 8;

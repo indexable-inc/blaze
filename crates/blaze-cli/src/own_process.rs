@@ -60,7 +60,7 @@ use blaze_cas::plain::{Lent, LentError, Namespace};
 use blaze_code::record::Symbol as CodeSymbol;
 use blaze_tier::record::{VerifiedRecordBytes, read as read_record, read_preverified};
 use blaze_core::Driver;
-use blaze_emit::{Isa, Os};
+use blaze_emit::Isa;
 use blaze_hash::{BuildKeyHasher, ByHash};
 use blaze_ids::{ContentId, Hasher, LtHash16, LtHashMap};
 use blaze_keyed::kind::ReservedTag;
@@ -231,7 +231,8 @@ pub(crate) fn with_fleet_origin<T>(
         return run();
     };
     let flags = crate::parse_flags_in(args, cx.frame(), |_| {})?;
-    if flags.offline {
+    // An explicit Windows JIT run always builds the served records locally.
+    if flags.offline || (flags.subcommand == "run" && flags.jit) {
         return run();
     }
     let endpoint = crate::env_var(env, "BLAZE_REMOTE_CACHE_FLEET_ORIGIN")?
@@ -1090,10 +1091,7 @@ pub(crate) fn warm_target_abi_digest(
     geom: crate::boot_image::Geometry,
     native_library: Option<[u8; 32]>,
 ) -> [u8; 32] {
-    let os_byte: u8 = match isa.os {
-        Os::MacOs => 1,
-        Os::Linux => 2,
-    };
+    let os_byte = isa.os.tier().key_byte();
     let mut h = Hasher::new(WARM_ABI_DOMAIN);
     h.update(&[os_byte, u8::from(isa.lse)]);
     h.update(&features.to_le_bytes());
@@ -1183,10 +1181,7 @@ impl DemandHint {
             blaze_emit::Arch::Nvptx64 => 3,
             blaze_emit::Arch::Amdgpu => 4,
         };
-        let os: u8 = match isa.os {
-            Os::MacOs => 1,
-            Os::Linux => 2,
-        };
+        let os = isa.os.tier().key_byte();
         let mut hash = Hasher::new("blaze run target demand pointer 1");
         hash.id(&shape).update(&[arch, os]);
         Self(CasKey(hash.finish()))
@@ -7725,6 +7720,7 @@ mod tests {
     use blaze_cas::plain::{Liveness, Settings as StoreSettings};
     use blaze_core::FileName;
     use blaze_core::sim::{Faults, Sim};
+    use blaze_emit::Os;
     use blaze_ids::producer::{CodeBuilder, Producers};
     use blaze_ladder::body_ids::DeclaredList;
     use blaze_ladder::code_records::MemoryStore;
@@ -8129,6 +8125,11 @@ mod tests {
         let manifest = opt_deps_ptr_key(sym, base, mac_lse, 0x03, producer);
         assert_ne!(manifest, opt_deps_ptr_key(sym, base, mac_lse, 0x03, other));
         assert_ne!(manifest, opt_deps_ptr_key(sym, base, Isa { arch: blaze_emit::Arch::X86_64, ..mac_lse }, 0x03, producer));
+        let windows = Isa { os: Os::Windows, ..mac_lse };
+        let win_key = opt_ptr_key(sym, base, windows, 0x03, producer);
+        assert_ne!(k1, win_key);
+        assert_ne!(win_key, opt_ptr_key(sym, base, Isa { os: Os::Linux, ..windows }, 0x03, producer));
+        assert_ne!(manifest, opt_deps_ptr_key(sym, base, windows, 0x03, producer));
     }
 
     #[test]
@@ -10502,6 +10503,11 @@ mod tests {
         assert_eq!(rows.len(), run_parent::DEMAND_LIMIT);
         assert!(rows.iter().enumerate().all(|(i, s)| *s == sym_of(u128::try_from(i).must("demand index fits u128"))));
         assert!(DemandHint::target(ContentId([4; 32]), isa).load(&lent).is_none());
+        let windows = DemandHint::target(shape, Isa { os: Os::Windows, ..isa });
+        assert!(windows.load(&lent).is_none());
+        windows.save(&lent, &[sym_of(9)]).expect("save Windows demand");
+        assert_eq!(windows.load(&lent).expect("load Windows demand"), &[sym_of(9)]);
+        assert_eq!(hint.load(&lent).expect("retain macOS demand"), full.as_slice());
         assert!(DemandHint::target(shape, Isa { os: Os::Linux, ..isa }).load(&lent).is_none());
         assert!(DemandHint::target(shape, Isa { arch: blaze_emit::Arch::X86_64, ..isa }).load(&lent).is_none());
         let tag = ReservedTag::Drive.tag();

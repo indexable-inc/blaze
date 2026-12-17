@@ -47,7 +47,7 @@ impl<'a> Outline<'a> {
 
     pub fn source(self) -> &'a str {
         core::str::from_utf8(self.view.strings.get(..wide(self.view.source_len)).unwrap_or_default())
-            .unwrap_or_default()
+            .unwrap_or("")
     }
 
     pub fn topology(self) -> BpTreeView<'a> { self.topology }
@@ -113,7 +113,7 @@ impl<'a> Outline<'a> {
     }
 
     fn collect_errors<'b>(self) -> OutlineErrors<'b> using alloc: Alloc<'b> {
-        let mut errors = OutlineErrors { rows: vector(alloc), messages: vector(alloc) };
+        let mut errors = OutlineErrors { rows: vector::<SyntaxError>(alloc), messages: vector::<u8>(alloc) };
         let mut existing = self.errors().peekable();
         let mut words = vector::<u32>(alloc);
         for (i, &tag) in self.view.tags.iter().enumerate() {
@@ -206,8 +206,7 @@ impl ZirFile {
     /// without a clause yields an empty iterator. Non-functions return None.
     pub fn using_capabilities(&self, item: ItemIdx) -> Option<impl Iterator<Item = &str>> {
         let view = self.view();
-        let item = view.outline().item(item)?;
-        if item.kind() != ItemKind::Fn { return None; }
+        let item = view.outline().item(item).filter(|item| item.kind() == ItemKind::Fn)?;
         Some(item.direct_nodes().filter_map(move |inst| {
             if view.tags.get(inst) != Some(&ZirTag::UsingClause.byte()) { return None; }
             let Ok(start) = u32::try_from(inst) else { return None };
@@ -270,7 +269,7 @@ impl OutlineErrors<'_> {
     pub fn errors(&self) -> &[SyntaxError] { &self.rows }
 
     pub fn message(&self, error: &SyntaxError) -> &str {
-        core::str::from_utf8(self.messages.get(error.message.to_usize()).unwrap_or_default()).unwrap_or_default()
+        core::str::from_utf8(self.messages.get(error.message.to_usize()).unwrap_or_default()).unwrap_or("")
     }
 }
 

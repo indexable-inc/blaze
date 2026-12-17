@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
-# Only accept the exact five-target streaming layout, including raw installer hashes.
+# Only accept the exact streaming layout for this release trigger, including raw installer hashes.
 die() { echo "::error::$*" >&2; exit 1; }
 
 [[ "$TAG" =~ ^v[0-9]+\.[0-9]+(\.[0-9]+)?$ ]] || die "invalid tag"
 shopt -s nullglob dotglob
 targets=(aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu aarch64-apple-darwin x86_64-pc-windows-msvc)
+if [[ "$RELEASE_WINDOWS_ARM64" == true ]]; then targets+=(aarch64-pc-windows-msvc); fi
 
 verify_sha256_sidecar() {
   local file_name=$1

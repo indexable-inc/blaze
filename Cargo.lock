@@ -1983,6 +1983,7 @@ dependencies = [
  "blaze-paths",
  "blaze-pins",
  "blaze-sim",
+ "blaze-sys",
  "blaze-toml",
  "blaze-unicode",
 ]

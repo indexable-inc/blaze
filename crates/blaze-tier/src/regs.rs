@@ -33,6 +33,20 @@ pub enum Os {
     Linux,
     /// Bare GPU device environment (`nvptx64-nvidia-cuda` / `amdgcn-amd-amdhsa`).
     Device,
+    /// Windows native ABI and PE/COFF images.
+    Windows,
+}
+
+impl Os {
+    /// Stable OS tag used by the LIR, LTO and optimized record cache keys.
+    pub const fn key_byte(self) -> u8 {
+        match self {
+            Self::MacOs => 1,
+            Self::Linux => 2,
+            Self::Device => 3,
+            Self::Windows => 4,
+        }
+    }
 }
 
 /// The machine a tier compiles for. `features` is a bit set ([`Machine::LSE`], ..); it is part of
@@ -256,9 +270,9 @@ const ARM64_SAVE_PAIRS: [(Reg, Reg); 9] = [
     (Reg(46), Reg(47)),
 ];
 
-/// arm64 under AAPCS64, Apple's and Linux's alike for what the composer uses. x18 is in no set
-/// (Apple reserves it; leaving it out on Linux too keeps one description). x16 and x17 are the
-/// scratch pair (import sites and the poll load through x16, today's emitter's own convention).
+/// arm64 under AAPCS64. Apple and Windows reserve x18, so the shared register description
+/// excludes it on all platforms. The scratch pair is x16 and x17. Import sites and the poll
+/// load through x16.
 /// No register is reserved for a run context (D100 point 3). Allocatable: x9..x15, x19..x28,
 /// v8..v31; the argument registers x0..x8 and v0..v7 are only moved into at calls and returns.
 pub const ARM64: RegDesc = RegDesc {

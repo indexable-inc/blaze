@@ -653,12 +653,14 @@ impl Big {
     fn cmp(&self, other: &Big) -> Ordering {
         match self.limbs.len().cmp(&other.limbs.len()) {
             Ordering::Equal => {}
-            unequal @ (Ordering::Less | Ordering::Greater) => return unequal,
+            Ordering::Less => return Ordering::Less,
+            Ordering::Greater => return Ordering::Greater,
         }
         for (a, b) in self.limbs.iter().rev().zip(other.limbs.iter().rev()) {
             match a.cmp(b) {
                 Ordering::Equal => {}
-                unequal @ (Ordering::Less | Ordering::Greater) => return unequal,
+                Ordering::Less => return Ordering::Less,
+                Ordering::Greater => return Ordering::Greater,
             }
         }
         Ordering::Equal

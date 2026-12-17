@@ -263,6 +263,8 @@ pub struct ParamScope<'a> {
     pub macro_owner: Option<ScopeItemKey>,
     pub body_modules: Buffer<'a, ScopeItemKey>,
     pub signature_owner: Option<ItemKey>,
+    /// The lexical block declaring a local item, outside its signature ZIR.
+    pub signature_block: Option<(ItemKey, ScopeId)>,
     pub pending_exprs: Buffer<'a, (ItemKey, BodyRange, Option<ScopeId>, ConstContext)>,
     pub pending_bound: Option<ItemKey>,
     /// Set only while walking the output. Nested `impl Trait` occurrences
@@ -290,6 +292,7 @@ impl<'a> ParamScope<'a> {
             macro_owner: None,
             body_modules: Buffer::new_in(alloc),
             signature_owner: None,
+            signature_block: None,
             pending_exprs: Buffer::new_in(alloc),
             pending_bound: None,
             return_owner: None,
@@ -1661,6 +1664,11 @@ fn lower_const_expr_arg<'n>(
     if let Some(entry) = scope.lookup(Name::of(trimmed)).filter(|entry| entry.is_const) {
         return Ok(tys.intern(PNode::ConstParam(entry.index))?);
     }
+    // Local siblings may still be waiting for registration. Leave a bare name
+    // to the deferred expression instead of folding a shadowed module constant.
+    if scope.signature_block.is_some() && !trimmed.contains("::") {
+        return Ok(tys.intern(PNode::Error)?);
+    }
     if let Some(key) = const_path(view, range, trimmed, module, ctx, alloc)? {
         if let Some((adt, index)) = ctx.unit_variant(key) {
             return Ok(tys.variant_value(adt, index)?);
@@ -2103,6 +2111,18 @@ pub fn lower_type_ref<'n>(
                 for part in path.split("::") {
                     segments.push(part.trim());
                 }
+                // Inherent integer bounds are not items in the value namespace.
+                // Respect a type or module that shadows the primitive name.
+                if segments.len() == 2 {
+                    let owner = Written { kind: PathKind::Plain, segments: &segments[..1] };
+                    if let Some(def) = names.path(module, Namespace::Types, owner, alloc).ok().and_then(|r| r.whole(1))
+                        && let Some(blaze_scope::Builtin::Named(name)) = blaze_scope::builtin_of(def.key)
+                        && let Some(prim) = parse_prim(name)
+                        && let Some(bits) = integer_limit(prim, segments[1], width)
+                    {
+                        return Ok(bits);
+                    }
+                }
                 let prefix = path_prefix(&segments);
                 let refusal = || Refused::Form { what: "unresolved pattern bound", range };
                 let first = segments.first().copied().ok_or_else(refusal)?;
@@ -2135,13 +2155,10 @@ pub fn lower_type_ref<'n>(
             });
             let held = crate::scope::held_scope(&scoped, owner)
                 .map_err(|_| refusal("type macro scope not read"))?;
-            let lookup: &dyn blaze_zir::body::by_name::MacroNames<'_> = match &held {
-                Some(body) => body,
-                None => &scoped,
-            };
+            let lookup = held.unwrap_or(crate::scope::OwnerScope::Head(scoped));
             let caller = names.krate(krate);
             let host = TypeHost { names, caller, alloc };
-            let mut expand = blaze_zir::body::by_name::ByName::with_names(lookup, host, alloc);
+            let mut expand = blaze_zir::body::by_name::ByName::with_names(&lookup, host, alloc);
             let mut cfg = crate::front::CrateCfg(&caller.cfg);
             let edition = caller.edition;
             let lowered = match ctx.text_marks() {
@@ -3470,6 +3487,27 @@ fn malformed_repr_is_refused() {
     let mut repr = ReprAttrs::RUST;
     parse_repr("(wire(v1))", &mut repr).expect("first version");
     assert!(parse_repr("(wire(v2))", &mut repr).is_err());
+}
+
+/// The target bit pattern of an integer limit, including pointer-sized integers.
+fn integer_limit(prim: Prim, name: &str, pointer_bits: u32) -> Option<u128> {
+    let ptr = u8::try_from(pointer_bits).ok()?;
+    let (bits, signed) = match prim {
+        Prim::Int(i) => (i.bit_width(ptr), true),
+        Prim::Uint(u) => (u.bit_width(ptr), false),
+        _ => return None,
+    };
+    if bits == 0 || bits > 128 {
+        return None;
+    }
+    let high = 1u128 << (bits - 1);
+    match (signed, name) {
+        (false, "MIN") => Some(0),
+        (false, "MAX") => Some(high | (high - 1)),
+        (true, "MIN") => Some(high),
+        (true, "MAX") => Some(high - 1),
+        _ => None,
+    }
 }
 
 /// Parses a Rust primitive type name.

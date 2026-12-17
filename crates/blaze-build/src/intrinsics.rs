@@ -2732,8 +2732,14 @@ fn records_disjoint_by(
             return Ok((left_closed && left.iter().all(|names| names.is_empty()))
                 || (right_closed && right.iter().all(|names| names.is_empty())));
         }
-        for &x in left.iter().filter(|names| !names.is_empty()) {
-            for &y in right.iter().filter(|names| !names.is_empty()) {
+        for &x in &left {
+            if x.is_empty() {
+                continue;
+            }
+            for &y in &right {
+                if y.is_empty() {
+                    continue;
+                }
                 let (small, large) = if x.len() <= y.len() { (x, y) } else { (y, x) };
                 if !disjoint(small, large) {
                     return Ok(false);

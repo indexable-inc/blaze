@@ -2,10 +2,10 @@
 
 use blaze_bootstrap::guarded::Buffer;
 use blaze_export::ExportRunner;
-use blaze_own::{Alloc, Heap};
+use blaze_own::{Alloc, Arena, Heap, HeapArena};
 use blaze_scope::GuardedVec;
 use blaze_scope::resolve::{NamesError, SharedOutline};
-use blaze_scope::task::{Par, Serial};
+use blaze_scope::task::{Par, Scratch, Serial};
 use blaze_surface::Edition;
 use blaze_zir::{Extensions, file_items::Outline};
 
@@ -20,6 +20,20 @@ impl Par for BootstrapPar<'_> {
     // Both output buffers belong to the scope caller and must match Par's concrete types.
     fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut GuardedVec<'_, T>) {
         Serial.map(n, f, out);
+    }
+
+    // Keep temporary macro and solver allocations out of the build arena. Each nested
+    // call owns its scratch, independent of the number of active outline workers.
+    fn call_scratch(&self, work: &mut dyn FnMut(Arena<'_>)) -> Scratch {
+        let scratch = HeapArena::new();
+        work(scratch.arena());
+        Scratch::Reset
+    }
+
+    fn solve_scratch(&self, work: &mut dyn FnMut(Alloc<'_>)) -> Scratch {
+        let scratch = HeapArena::new();
+        work(scratch.alloc());
+        Scratch::Reset
     }
 
     fn outline_files<'a>(

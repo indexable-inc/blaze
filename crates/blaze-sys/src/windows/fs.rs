@@ -792,8 +792,13 @@ impl<'a> WideCStr<'a> {
     #[blaze::nopanic]
     pub fn new(units: &'a [u16]) -> Option<WideCStr<'a>> {
         let (last, text) = units.split_last()?;
-        if *last != 0 || text.contains(&0) {
+        if *last != 0 {
             return None;
+        }
+        for &unit in text {
+            if unit == 0 {
+                return None;
+            }
         }
         Some(WideCStr(units))
     }
@@ -1470,4 +1475,20 @@ pub fn open_null_device(writable: bool, inheritable: bool) -> Result<super::Owne
     }
     // SAFETY: `CreateFileW` just returned a newly opened kernel handle uniquely owned here.
     Ok(unsafe { super::OwnedHandle::from_raw(handle) })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::WideCStr;
+
+    #[test]
+    fn wide_cstr_requires_one_trailing_nul() {
+        assert!(WideCStr::new(&[]).is_none());
+        assert!(WideCStr::new(&[65]).is_none());
+        assert!(WideCStr::new(&[65, 0, 66, 0]).is_none());
+        assert!(WideCStr::new(&[65, 0, 0]).is_none());
+        assert!(WideCStr::new(&[0]).is_some());
+        let units = [65, 0xd83d, 0xde00, 0];
+        assert_eq!(WideCStr::new(&units).unwrap().units_with_nul(), &units);
+    }
 }

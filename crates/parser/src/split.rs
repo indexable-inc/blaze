@@ -137,7 +137,7 @@ fn indexed(
     let cuts = cuts(input, cursor, target);
     let count = cuts.len() - 1;
     // Store in reverse so iteration releases each event buffer in source order.
-    let chunks = par.map_chunks::<(usize, EventSink)>(count, &|index: usize| {
+    let mut chunks = par.map_chunks::<(usize, EventSink)>(count, &|index: usize| {
         let i = count - 1 - index;
         let start = cuts[i];
         let prior = if i == 0 {
@@ -150,7 +150,8 @@ fn indexed(
         parse_chunk(input, outline, closed, start, cuts[i + 1], prior)
     });
     assert_eq!(chunks.len(), count, "ChunkPar must return one result per index");
-    for (bounds, mut chunk) in cuts.windows(2).zip(chunks.into_iter().rev()) {
+    for bounds in cuts.windows(2) {
+        let mut chunk = chunks.pop().expect("one parser chunk per cut interval");
         let goal = bounds[1];
         if cursor >= goal || input.kind(cursor) == EOF {
             continue;

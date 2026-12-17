@@ -312,8 +312,8 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
 
     pub(crate) fn check_named_arguments(&mut self) -> Result<(), Stop> {
         let mut owners = crate::zir::Guarded::new(blaze_hash::cap::Map::<u32, usize>::new(), self.alloc);
-        let mut candidates = crate::scratch_vec(self.alloc);
-        let mut batches = crate::scratch_vec(self.alloc);
+        let mut candidates = crate::scratch_vec::<NamedArgFix>(self.alloc);
+        let mut batches = crate::scratch_vec::<Option<core::ops::Range<usize>>>(self.alloc);
         for i in 0..self.call_sites.len() {
             let Some(&site) = self.call_sites.get(i) else { return Err(CheckError::Malformed(Malformed::HoleInAnswer).into()) };
             let Some(sig) = self.reads.fn_sig(site.callee)? else { continue };
@@ -330,8 +330,8 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
             // never suppress a diagnostic on the declared fixed parameters.
             let params = self.reads.fn_param_names(site.callee)?
                 .and_then(|names| names.get(offset..offset + fixed)).unwrap_or(&[]);
-            let mut types = crate::scratch_vec(self.alloc);
-            let mut specs = crate::scratch_vec(self.alloc);
+            let mut types = crate::scratch_vec::<Option<Ty>>(self.alloc);
+            let mut specs = crate::scratch_vec::<CallArgSpec>(self.alloc);
             let mut previous_end = 0;
             for (index, &id) in (0..site.args.len).zip(ids) {
                 let input = self.ty.list_get(site.inputs, index);

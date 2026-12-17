@@ -118,7 +118,10 @@ fn batches<'r, 'a>(
     }
     let cap = (len / count + usize::from(len % count != 0)).max(1);
     let weight = |range: Range| range.to_usize().len().clamp(1, cap);
-    let mut remaining = ranges.iter().copied().map(weight).try_fold(0usize, usize::checked_add)?;
+    let mut remaining = 0usize;
+    for &range in ranges {
+        remaining = remaining.checked_add(weight(range))?;
+    }
     let mut jobs = guard(Vec::<Job<'r, 'a>>::with_capacity(count.min(super::INITIAL_ROWS)), alloc);
     for jobs_left in (1..=count).rev() {
         let target = remaining / jobs_left + usize::from(remaining % jobs_left != 0);

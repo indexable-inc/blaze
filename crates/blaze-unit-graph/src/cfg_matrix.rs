@@ -542,7 +542,7 @@ impl Cnf {
             self.trivially_unsat = true;
             return Ok(());
         }
-        let mut tmp = scratch(alloc);
+        let mut tmp = scratch::<Lit>(alloc);
         tmp.values_mut().try_extend_from_slice(raw)?;
         self.add_owned_clause(tmp.values_mut())
     }
@@ -606,7 +606,7 @@ impl Cnf {
             self.trivially_unsat = true;
             return Ok(());
         }
-        let mut alo = scratch(alloc);
+        let mut alo = scratch::<Lit>(alloc);
         alo.values_mut().try_extend_from_iter(vars.iter().copied().map(Lit::pos))?;
         self.add_owned_clause(alo.values_mut())?;
         drop(alo);
@@ -886,7 +886,7 @@ using alloc: Alloc<'a>
         }
         if first_free == nvars {
             // Complete model found!
-            let mut model = crate::scratch(alloc);
+            let mut model = crate::scratch::<u8>(alloc);
             model.values_mut().try_extend_from_iter(vals.as_slice().iter().map(|&val| u8::from(val > 0)))?;
             return Ok(SatOutcome::Sat(model));
         }
@@ -992,9 +992,9 @@ fn encode_cfg_expr(
 ) -> Result<TseitinVal, CfgMatrixError>
 using alloc: Alloc<'_>
 {
-    let mut stack = scratch(alloc);
-    let mut operand_lits = scratch(alloc);
-    let mut clause_buf = scratch(alloc);
+    let mut stack = scratch::<TseitinVal>(alloc);
+    let mut operand_lits = scratch::<Lit>(alloc);
+    let mut clause_buf = scratch::<Lit>(alloc);
     encode_ops(ops, universe, cnf, stack.values_mut(), operand_lits.values_mut(), clause_buf.values_mut())
 }
 
@@ -1137,8 +1137,8 @@ fn add_standard_platform_axioms(
 ) -> Result<(), CfgMatrixError>
 using alloc: Alloc<'_>
 {
-    let mut os_vars = scratch(alloc);
-    let mut group = scratch(alloc);
+    let mut os_vars = scratch::<u32>(alloc);
+    let mut group = scratch::<u32>(alloc);
     constrain_platform(universe, cnf, os_vars.values_mut(), group.values_mut())
 }
 
@@ -1239,10 +1239,10 @@ pub fn plan_cfg_matrix(
 using alloc: Alloc<'_>
 {
     // 1. Collect canonical sorted deduplicated atom universe from all inputs and branches.
-    let mut universe = Elements(CapVec::new(), alloc);
+    let mut universe = Elements(CapVec::<OwnedCfgAtom>::new(), alloc);
     {
-        let mut raw = Elements(CapVec::new(), alloc);
-        let mut order = scratch(alloc);
+        let mut raw = Elements(CapVec::<Option<OwnedCfgAtom>>::new(), alloc);
+        let mut order = scratch::<usize>(alloc);
         collect_universe(atoms, constraints, &mut universe.0, &mut raw.0, order.values_mut())?;
     }
     let plan = plan_universe(atoms, constraints, fuel, &universe.0)?;
@@ -1579,10 +1579,14 @@ using alloc: Alloc<'_>
     // Sort slices canonically without passing linear `CfgSlice` values through a non-linear
     // generic slice sort (`core::slice::sort_unstable_by`), keeping every linear move explicit.
     while !slices.is_empty() {
-        let best = slices.as_slice().iter().enumerate()
-            .min_by(|(_, a), (_, b)| a.atoms.as_slice().cmp(b.atoms.as_slice()))
-            .map(|(index, _)| index)
-            .ok_or(CfgMatrixError::SolverInvariant)?;
+        let mut best = 0usize;
+        let mut minimum = slices.as_slice().first().ok_or(CfgMatrixError::SolverInvariant)?;
+        for (index, candidate) in slices.as_slice().iter().enumerate().skip(1) {
+            if candidate.atoms.as_slice().iter().cmp(minimum.atoms.as_slice().iter()) == Ordering::Less {
+                best = index;
+                minimum = candidate;
+            }
+        }
         let next = slices.remove_swap(best);
         push_owned(&mut plan.slices, next)?;
     }

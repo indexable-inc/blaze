@@ -11,6 +11,7 @@ use std::{
 
 use blaze_blake3::Hasher;
 use blaze_export::linker_diff::{BinaryFormat, BinaryImage, DiffReport, diff_binaries, parse_binary};
+use blaze_export::pe;
 use blaze_hex::Hex;
 use blaze_own::{Alloc, DropWith, Heap, LinearGuard};
 use blaze_script::{
@@ -22,6 +23,9 @@ use blaze_script::{
 
 #[path = "thirdparty/file_chunks.rs"]
 mod file_chunks;
+#[cfg(windows)]
+#[path = "shared/pinned_toolchain.rs"]
+mod pinned_toolchain;
 
 const SCRIPT: &str = "bootstrap_fixpoint";
 const FACT_SHIM: &str = "blaze-fact-shim";
@@ -187,6 +191,15 @@ fn compare_binaries(left: &Path, a: &Artifact, right: &Path, b: &Artifact, alloc
         "executables diverge\n{}  {}\n{}  {}",
         Hex(&a.hash), left.display(), Hex(&b.hash), right.display(),
     );
+    if a.bytes.starts_with(b"MZ") || b.bytes.starts_with(b"MZ") {
+        // PE images have a checksum, so a change can also affect the header.
+        // Report the exact first mismatched byte, including unequal lengths.
+        let offset = a.bytes.iter().zip(&b.bytes).position(|(x, y)| x != y)
+            .unwrap_or_else(|| a.bytes.len().min(b.bytes.len()));
+        let byte = |bytes: &[u8]| bytes.get(offset).map_or_else(|| "EOF".to_owned(), |it| format!("0x{it:02x}"));
+        return Err(format!("{message}\nPE file offset 0x{offset:x}: {} vs {} ({} vs {} bytes)",
+            byte(&a.bytes), byte(&b.bytes), a.bytes.len(), b.bytes.len()));
+    }
     match diff_binaries(&a.bytes, &b.bytes, alloc) {
         Ok(report) => {
             let report = LinearGuard::new(report, move |report: DiffReport| report.drop_with(alloc));
@@ -219,7 +232,52 @@ fn system_library(format: BinaryFormat, name: &str) -> bool {
     }
 }
 
+// Blaze emits ordinary named imports directly into .idata. Compare whole
+// filenames, so a path or a look-alike DLL cannot pass the system-library gate.
+fn check_pe(bytes: &[u8], cold: bool) -> Result<(), String> {
+    const SYSTEM_DLLS: &[&str] = &[
+        "advapi32.dll", "api-ms-win-core-memory-l1-1-5.dll", "api-ms-win-core-memory-l1-1-6.dll",
+        "api-ms-win-core-synch-l1-2-0.dll", "bcrypt.dll", "bcryptprimitives.dll",
+        "crypt32.dll", "kernel32.dll", "mswsock.dll", "ntdll.dll", "shell32.dll", "ucrtbase.dll",
+        "userenv.dll", "ws2_32.dll",
+    ];
+    let mut refused = None;
+    let facts = pe::verify_pe32plus_with_imports(bytes, &mut |dll, symbol| {
+        if refused.is_some() {
+            return;
+        }
+        if !SYSTEM_DLLS.iter().any(|name| dll.eq_ignore_ascii_case(name.as_bytes())) {
+            refused = Some(format!("unexpected dynamic library {}", String::from_utf8_lossy(dll)));
+        } else if let Some(name) = symbol {
+            let name = String::from_utf8_lossy(name);
+            if name.contains("unbuilt_stub") || name.contains("__blaze_trap_stub") {
+                refused = Some(format!("stub symbol {name}"));
+            }
+        }
+    }).map_err(|why| format!("invalid PE32+ image {why:?}"))?;
+    if facts.is_dll || facts.arch != pe::PeArch::Aarch64 {
+        return Err("expected an ARM64 PE32+ executable".to_owned());
+    }
+    if facts.timestamp != 0 {
+        return Err("nonzero PE timestamp".to_owned());
+    }
+    if facts.has_delay_imports {
+        return Err("unexpected PE delay imports".to_owned());
+    }
+    if let Some(why) = refused {
+        return Err(why);
+    }
+    if cold {
+        // PE export currently lays all code in one .text section.
+        return Err("missing PGO cold section on PE32+".to_owned());
+    }
+    Ok(())
+}
+
 fn check_release_gates(bytes: &[u8], cold: bool, alloc: Alloc<'_>) -> Result<(), String> {
+    if bytes.starts_with(b"MZ") {
+        return check_pe(bytes, cold);
+    }
     let image = parse_binary(bytes, alloc).map_err(|error| error.to_string())?;
     let image = LinearGuard::new(image, move |image: BinaryImage| image.drop_with(alloc));
     let cold_name = match image.format {
@@ -296,7 +354,13 @@ fn check_fact_shim(path: &Path) -> Result<(), String> {
     let path = path_result(path, path.canonicalize())?;
     let tmp = TempDir::new("bootstrap-fact-shim-").map_err(|error| error.to_string())?;
     let log = tmp.path().join(FACT_SHIM);
-    let ended = child::run_logged::<&OsStr>(&[path_arg(&path)?], tmp.path(), &[], &log, SHIM_TIMEOUT)
+    #[cfg(windows)]
+    let system_root = std::env::var_os("SystemRoot").ok_or("SystemRoot must be set")?;
+    let env: &[(&str, &OsStr)] = &[
+        #[cfg(windows)]
+        ("SystemRoot", system_root.as_os_str()),
+    ];
+    let ended = child::run_logged(&[path_arg(&path)?], tmp.path(), env, &log, SHIM_TIMEOUT)
         .map_err(|why| log_error(&log, &why))?;
     expect_exit(ended, 127, &log).map_err(|why| format!("{}: {why}", path.display()))?;
     let err = log.with_extension("err");
@@ -308,8 +372,17 @@ fn check_fact_shim(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn executable(name: &str) -> String {
+    let suffix = std::env::consts::EXE_SUFFIX;
+    if cfg!(windows) && !name.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("exe")) {
+        format!("{name}{suffix}")
+    } else {
+        name.to_owned()
+    }
+}
+
 fn discovered_shim(binary: &Path) -> Result<Option<PathBuf>, String> {
-    let path = binary.with_file_name(FACT_SHIM);
+    let path = binary.with_file_name(executable(FACT_SHIM));
     match path.symlink_metadata() {
         Ok(_) => Ok(Some(path)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -347,7 +420,31 @@ impl Stage {
         if let Some(target) = &ask.target {
             argv.extend(["--target".to_owned(), target.clone()]);
         }
+        #[cfg(windows)]
+        let system_root = std::env::var_os("SystemRoot").ok_or("SystemRoot must be set")?;
+        #[cfg(windows)]
+        {
+            // Each stage gets only verified immutable toolchain inputs. Never
+            // inherit a previous stage's store, certificates or executable.
+            let source = match std::env::var_os(blaze_paths::env_vars::BLAZE_HOME).filter(|v| !v.is_empty()) {
+                Some(base) => PathBuf::from(base).join(blaze_paths::home::names::TOOLCHAIN),
+                None => Path::new(home).join(blaze_paths::home::TOOLCHAIN),
+            };
+            let dest = self.home.join(blaze_paths::home::names::TOOLCHAIN);
+            if !pinned_toolchain::seed_pinned_toolchain_shelf(tree, &source, &dest)? {
+                return Err(format!("missing or invalid pinned Blaze toolchain in {}", source.display()));
+            }
+            argv.extend(["--offline".to_owned(), "--workers".to_owned(), "1".to_owned()]);
+        }
         let env = [
+            #[cfg(windows)]
+            ("SystemRoot", system_root.as_os_str()),
+            #[cfg(windows)]
+            ("USERPROFILE", home),
+            #[cfg(windows)]
+            ("TEMP", self.home.as_os_str()),
+            #[cfg(windows)]
+            ("TMP", self.home.as_os_str()),
             ("HOME", home),
             ("PATH", path),
             ("TERM", OsStr::new("dumb")),
@@ -357,7 +454,7 @@ impl Stage {
         let ended = child::run_logged(&argv, tree, &env, &self.log, ask.timeout)
             .map_err(|why| log_error(&self.log, &why))?;
         expect_exit(ended, 0, &self.log)?;
-        let binary = self.out.join(&ask.bin);
+        let binary = self.out.join(executable(&ask.bin));
         if !path_result(&binary, binary.symlink_metadata())?.is_file() {
             return Err(format!("{} is not a regular build artifact", binary.display()));
         }
@@ -367,8 +464,9 @@ impl Stage {
 
 fn stage_siblings(bootstrap: &Path, out: &Path) -> Result<(), String> {
     for name in ["blaze-launcher", FACT_SHIM] {
-        let source = bootstrap.with_file_name(name);
-        let dest = out.join(name);
+        let name = executable(name);
+        let source = bootstrap.with_file_name(&name);
+        let dest = out.join(&name);
         match dest.symlink_metadata() {
             Ok(_) => continue,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -412,11 +510,23 @@ fn run_verify(ask: &Verify, alloc: Alloc<'_>) -> Result<(), String> {
     if ask.timeout.checked_add(SHIM_TIMEOUT).and_then(|limit| Instant::now().checked_add(limit)).is_none() {
         return Err("timeout_secs exceeds the process deadline range".to_owned());
     }
+    #[cfg(windows)]
+    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))
+        .ok_or("USERPROFILE or HOME must be set to locate the pinned toolchain")?;
+    #[cfg(not(windows))]
     let home = std::env::var_os("HOME").ok_or("HOME must be set to locate the pinned toolchain")?;
     let path = std::env::var_os("PATH").filter(|p| !p.is_empty()).ok_or("PATH must be set for bootstrap tools")?;
     let bootstrap = path_result(&ask.blaze, ask.blaze.canonicalize())?;
+    #[cfg(windows)]
+    let tree = path_result(&ask.tree, std::path::absolute(&ask.tree))?;
+    #[cfg(not(windows))]
     let tree = path_result(&ask.tree, ask.tree.canonicalize())?;
     path_result(&ask.work, fs::create_dir_all(&ask.work))?;
+    // Windows canonicalize() prefixes a DOS path with `\\?\`, which is not
+    // an ordinary drive-root path for the CLI's --out-dir or BLAZE_HOME.
+    #[cfg(windows)]
+    let work = path_result(&ask.work, std::path::absolute(&ask.work))?;
+    #[cfg(not(windows))]
     let work = path_result(&ask.work, ask.work.canonicalize())?;
     let stage2 = Stage::create(&work, "stage2", "home-s2")?;
     let left = stage2.build(&bootstrap, &tree, ask, &home, &path)?;
@@ -630,6 +740,88 @@ mod selftest {
         Ok(bytes)
     }
 
+    // Minimal ARM64 console EXE with one .text section and an independent
+    // import directory. Build the fixture without relying on the PE writer.
+    fn pe_image(dll: &str, symbol: &str, timestamp: u32) -> Vec<u8> {
+        let mut bytes = vec![0; 1024];
+        put(&mut bytes, 0, b"MZ");
+        word(&mut bytes, 0x3c, 0x80);
+        put(&mut bytes, 0x80, b"PE\0\0");
+        word(&mut bytes, 0x84, 0x0001_aa64); // ARM64, one section
+        word(&mut bytes, 0x88, timestamp);
+        word(&mut bytes, 0x94, 0x0022_00f0); // executable, PE32+ header
+        let opt = 0x98;
+        word(&mut bytes, opt, 0x20b);
+        word(&mut bytes, opt + 16, 0x1000);
+        wide(&mut bytes, opt + 24, 0x1_4000_0000);
+        word(&mut bytes, opt + 32, 4096);
+        word(&mut bytes, opt + 36, 512);
+        word(&mut bytes, opt + 56, 8192);
+        word(&mut bytes, opt + 60, 512);
+        word(&mut bytes, opt + 68, 3); // console
+        word(&mut bytes, opt + 108, 16);
+        word(&mut bytes, opt + 120, 0x1010); // import directory
+        word(&mut bytes, opt + 124, 40);
+        word(&mut bytes, opt + 208, 0x1050); // IAT
+        word(&mut bytes, opt + 212, 16);
+        let section = opt + 240;
+        put(&mut bytes, section, b".text");
+        word(&mut bytes, section + 8, 512);
+        word(&mut bytes, section + 12, 0x1000);
+        word(&mut bytes, section + 16, 512);
+        word(&mut bytes, section + 20, 512);
+        word(&mut bytes, section + 36, 0x6000_0020);
+        word(&mut bytes, TEXT, 0xd65f_03c0); // ret
+        word(&mut bytes, TEXT + 0x10, 0x1040);
+        word(&mut bytes, TEXT + 0x1c, 0x1060);
+        word(&mut bytes, TEXT + 0x20, 0x1050);
+        wide(&mut bytes, TEXT + 0x40, 0x10a0); // ILT
+        wide(&mut bytes, TEXT + 0x50, 0x10a0); // IAT
+        put(&mut bytes, TEXT + 0x60, dll.as_bytes());
+        put(&mut bytes, TEXT + 0xa2, symbol.as_bytes());
+        let sum = pe::compute_pe_checksum(&bytes, opt + 64).expect("small PE fixture");
+        word(&mut bytes, opt + 64, sum);
+        bytes
+    }
+
+    pub(super) fn windows(alloc: Alloc<'_>) -> Result<(), String> {
+        let clean = pe_image("KERNEL32.dll", "ExitProcess", 0);
+        check_release_gates(&clean, false, alloc)?;
+        require_rejection(check_release_gates(&clean, true, alloc), "missing PGO cold section")?;
+        for (dll, name, stamp, why) in [
+            ("kernel32.dll", "ExitProcess", 1, "nonzero PE timestamp"),
+            ("thirdparty.dll", "ExitProcess", 0, "unexpected dynamic library"),
+            ("../kernel32.dll", "ExitProcess", 0, "unexpected dynamic library"),
+            ("kernel32.dll", "__blaze_trap_stub", 0, "stub symbol"),
+        ] {
+            require_rejection(check_release_gates(&pe_image(dll, name, stamp), false, alloc), why)?;
+        }
+        require_rejection(check_release_gates(&clean[..500], false, alloc), "invalid PE32+")?;
+        for (offset, value, why) in [
+            (0x84, 0x0001_8664, "expected an ARM64"), // x86-64
+            (0x94, 0x2022_00f0, "expected an ARM64"), // DLL
+            (0x98 + 216, 0x1010, "unexpected PE delay imports"),
+        ] {
+            let mut other = clean.clone();
+            word(&mut other, offset, value);
+            if offset == 0x98 + 216 {
+                word(&mut other, offset + 4, 40);
+            }
+            let sum = pe::compute_pe_checksum(&other, 0x98 + 64).expect("small PE fixture");
+            word(&mut other, 0x98 + 64, sum);
+            require_rejection(check_release_gates(&other, false, alloc), why)?;
+        }
+        let a = Artifact { hash: blaze_blake3::hash(&clean), bytes: clean };
+        let left = Path::new("stage2.exe");
+        let right = Path::new("stage3.exe");
+        compare_binaries(left, &a, right, &a, alloc)?;
+        let mut changed = a.bytes.clone();
+        changed[TEXT] ^= 1;
+        require_rejection(check_release_gates(&changed, false, alloc), "BadChecksum")?;
+        let b = Artifact { hash: blaze_blake3::hash(&changed), bytes: changed };
+        require_rejection(compare_binaries(left, &a, right, &b, alloc), "PE file offset 0x200")
+    }
+
     fn require_rejection<T>(result: Result<T, String>, expected: &str) -> Result<(), String> {
         match result {
             Err(error) if error.contains(expected) => Ok(()),
@@ -698,6 +890,7 @@ mod selftest {
     pub(super) fn run(alloc: Alloc<'_>) -> Result<(), String> {
         fixpoint(alloc)?;
         release_gates(alloc)?;
+        windows(alloc)?;
         #[cfg(unix)]
         fact_shim()?;
         writeln!(io::stdout().lock(), "bootstrap fixpoint selftest passed").map_err(|error| error.to_string())
@@ -723,6 +916,13 @@ mod tests {
     #[test]
     fn binary_release_gates() {
         must_ok(selftest::release_gates(blaze_own::testing::heap().alloc()));
+    }
+
+    #[test]
+    fn windows_release_and_comparison() {
+        selftest::windows(blaze_own::testing::heap().alloc()).unwrap();
+        assert_eq!(executable("blaze.EXE"), "blaze.EXE");
+        assert_eq!(executable("blaze"), if cfg!(windows) { "blaze.exe" } else { "blaze" });
     }
 
     #[cfg(unix)]

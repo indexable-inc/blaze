@@ -359,6 +359,8 @@ pub type NAMED_PIPE_MODE = u32;
 /// `PIPE_WAIT` (winbase.h): blocking mode (0).
 /// replaces windows_sys::Win32::System::Pipes::PIPE_WAIT
 pub const PIPE_WAIT: NAMED_PIPE_MODE = 0u32;
+/// PIPE_NOWAIT (winbase.h): a byte-pipe write can return a short count.
+pub const PIPE_NOWAIT: NAMED_PIPE_MODE = 1u32;
 /// `PIPE_READMODE_BYTE` (winbase.h): read as a byte stream (0).
 /// replaces windows_sys::Win32::System::Pipes::PIPE_READMODE_BYTE
 pub const PIPE_READMODE_BYTE: NAMED_PIPE_MODE = 0u32;
@@ -384,6 +386,17 @@ unsafe extern "system" {
     /// `GetNamedPipeClientProcessId` (winbase.h): the process ID of the instance's client.
     /// replaces windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId
     pub fn GetNamedPipeClientProcessId(pipe: Handle, clientprocessid: *mut u32) -> Bool;
+
+    /// GetFileType (fileapi.h).
+    pub fn GetFileType(file: Handle) -> u32;
+
+    /// SetNamedPipeHandleState (namedpipeapi.h), also valid for anonymous pipes.
+    pub fn SetNamedPipeHandleState(
+        pipe: Handle,
+        mode: *const NAMED_PIPE_MODE,
+        max_collection_count: *const u32,
+        collect_data_timeout: *const u32,
+    ) -> Bool;
 
     /// `PeekNamedPipe` (namedpipeapi.h): copies without removing; every pointer may be null.
     /// replaces windows_sys::Win32::System::Pipes::PeekNamedPipe
@@ -548,6 +561,22 @@ pub(super) fn checked_count(done: u32, requested: u32) -> Result<usize, WinError
     Ok(super::u32_to_usize(done))
 }
 
+/// # Safety
+///
+/// `entries` must hold `count` writable entries and `removed` must be writable for the call.
+#[blaze::noalloc(trusted = "Win32 fills caller storage without dispatching user APCs in a nonalertable wait")]
+#[blaze::nopanic(trusted = "a nonalertable Win32 wait dispatches no user APCs and reports failure by BOOL")]
+unsafe fn dequeue_nonalertable(
+    port: Handle,
+    entries: *mut OVERLAPPED_ENTRY,
+    count: u32,
+    removed: *mut u32,
+    timeout_ms: u32,
+) -> Bool {
+    // SAFETY: the caller supplies both writable outputs for the duration of the wait.
+    unsafe { GetQueuedCompletionStatusEx(port, entries, count, removed, timeout_ms, Bool::FALSE) }
+}
+
 /// `GetQueuedCompletionStatusEx`, not alertable: fills the front of `entries` and returns how
 /// many it filled; a timeout is `Err(WinError(258))` (`WAIT_TIMEOUT`), as the call reports it.
 /// An empty slice is invalid. More than `u32::MAX` entries are offered as `u32::MAX`.
@@ -561,8 +590,7 @@ pub fn get_completions(port: Handle, entries: &mut [OVERLAPPED_ENTRY], timeout_m
     let mut removed = 0u32;
     // SAFETY: count is positive and bounded by the exclusive entry slice. The disjoint
     // removed count is used only on success. Neither output pointer is retained.
-    unsafe { GetQueuedCompletionStatusEx(port, entries.as_mut_ptr(), count, &mut removed, timeout_ms, Bool::FALSE) }
-        .ok()?;
+    unsafe { dequeue_nonalertable(port, entries.as_mut_ptr(), count, &mut removed, timeout_ms) }.ok()?;
     checked_count(removed, count)
 }
 
@@ -611,6 +639,25 @@ pub fn create_pipe_pair(
         super::foundation::set_handle_inherit(write.handle(), true)?;
     }
     Ok((read, write))
+}
+
+/// Reject inherited files, device and invalid handles before using pipe APIs.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn is_pipe(handle: Handle) -> bool {
+    const FILE_TYPE_PIPE: u32 = 3;
+    // SAFETY: the OS checks the handle and returns FILE_TYPE_UNKNOWN on error.
+    unsafe { GetFileType(handle) == FILE_TYPE_PIPE }
+}
+
+/// Make writes to an anonymous byte pipe return immediately, including when
+/// the reader has stopped draining. Never fall back to blocking writes.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn nonblocking_pipe_writer(pipe: Handle) -> Result<(), WinError> {
+    let mode = PIPE_NOWAIT | PIPE_READMODE_BYTE;
+    // SAFETY: mode is a live DWORD input and the collection settings are optional.
+    unsafe { SetNamedPipeHandleState(pipe, &raw const mode, core::ptr::null(), core::ptr::null()) }.ok()
 }
 
 /// `PeekNamedPipe`: returns the number of unread bytes currently buffered in `pipe` without

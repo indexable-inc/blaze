@@ -1,7 +1,6 @@
 //! `blaze build [dir] [-p pkg] [--bin name] [-o output_path] [--jit | --aot-experimental]`:
-//! builds either a fast slot-based JIT + persisted PGO launcher binary (default / `--jit`) or a
-//! standalone native AArch64 executable (`--aot-experimental`, Mach-O on macOS arm64 / ELF PIE on
-//! Linux arm64).
+//! builds a slot-based JIT + persisted PGO launcher binary or a standalone native executable.
+//! Cross-target and Windows ARM64 builds default to standalone export (`--emit=standalone`).
 //!
 //! Lifecycle & CAS-root map:
 //! ```text
@@ -50,6 +49,7 @@ use blaze_ladder::run::closure::SharedTyping;
 use blaze_ladder::run::make_one::EmitMode;
 use blaze_ladder::run::make_one::export_lto::ExportLtoTimes;
 use blaze_ladder::run::special::run_roots;
+use blaze_manifest::layout::profile::BuiltinProfile;
 use blaze_own::{Erased, SharedAlloc, String, Vec};
 use blaze_text::{PutDisplay as _, Writes as _, show_with};
 use bstd::Cx;
@@ -101,7 +101,7 @@ use walk_cache::{
 const EXPORT_FRAME_RESERVE: usize = 16 << 30;
 
 /// A specified executable path, or a binary name under the requested output directory.
-/// Omitting both output flags keeps the existing single-target binary path.
+/// Derive the executable suffix from the target even when cross-compiling. Preserve explicit `-o`.
 pub(crate) fn output_path_in<'f>(
     flags: &crate::Flags<'_>,
     target: TargetTriple,
@@ -111,13 +111,28 @@ pub(crate) fn output_path_in<'f>(
     if let Some(path) = flags.output {
         return Some(frame.alloc_str(path));
     }
+    let suffix = if matches!(target.object_format(), crate::graph::ObjectFormat::CoffPe32Plus)
+        && !bin.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("exe"))
+    {
+        ".exe"
+    } else {
+        ""
+    };
+    let out_dir = flags.out_dir.map(|dir| {
+        if cfg!(windows) { dir.trim_end_matches(['/', '\\']) } else { dir.trim_end_matches('/') }
+    });
     if flags.multi_target_count() > 1 {
-        let dir = flags.out_dir.unwrap_or("target/blaze").trim_end_matches('/');
+        let dir = out_dir.unwrap_or("target/blaze");
         let triple = target.as_str();
-        return Some(blaze_own::text::format(frame, core::format_args!("{dir}/{triple}/{bin}")).into_bump_str());
+        return Some(blaze_own::text::format(frame, core::format_args!("{dir}/{triple}/{bin}{suffix}")).into_bump_str());
     }
-    let dir = flags.out_dir?.trim_end_matches('/');
-    Some(blaze_own::text::format(frame, core::format_args!("{dir}/{bin}")).into_bump_str())
+    if let Some(dir) = out_dir {
+        return Some(blaze_own::text::format(frame, core::format_args!("{dir}/{bin}{suffix}")).into_bump_str());
+    }
+    if suffix.is_empty() {
+        return None;
+    }
+    Some(blaze_own::text::format(frame, core::format_args!("{bin}{suffix}")).into_bump_str())
 }
 
 /// Validates CLI flags specific to `blaze export`.
@@ -139,6 +154,14 @@ fn check_export_flags(flags: &crate::Flags<'_>) -> Result<(), CliError> {
             "pass either --compile-all or --aot-experimental, not both (`--compile-all` eagerly compiles JIT code records without AOT linking)",
         ));
     }
+    if flags.compile_all
+        && (flags.target_triple()? == TargetTriple::Aarch64PcWindowsMsvc
+            || flags.targets().contains(&TargetTriple::Aarch64PcWindowsMsvc))
+    {
+        return Err(CliError::Usage(
+            "Windows ARM64 has no JIT launcher for `--compile-all` or `--emit=precompiled`; use `--emit=standalone`",
+        ));
+    }
     if flags.bundle.is_some() && flags.aot_experimental {
         return Err(CliError::Usage(
             "pass either --bundle=<hot|all> or --aot-experimental, not both",
@@ -155,24 +178,22 @@ fn check_export_flags(flags: &crate::Flags<'_>) -> Result<(), CliError> {
 
 /// Build output mode selected for `blaze build`:
 /// - default / `--jit` host build (primary): fast slot-based JIT + persisted PGO launcher binary (no whole-program walk/LTO/link).
-/// - `--aot-experimental` or cross-target `--target <TRIPLE>`: standalone AOT Mach-O/ELF export with LTO + persisted PGO.
+/// - `--emit=standalone`, cross-target, or Windows ARM64: native Mach-O/ELF/PE export with LTO + persisted PGO.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum BuildMode {
     JitOnCall,
     StandaloneAot,
 }
 
-/// Sans-IO build mode selector (Rule 14): defaults to slot-based JIT + persisted PGO (`--jit`)
-/// for host builds, selects standalone AOT for `--aot-experimental` or cross-target `--target`,
-/// refuses `--jit` on non-host targets loudly (Rule 3), refuses both flags together, and guides
-/// users who pass legacy `--release` alone.
+/// Windows ARM64 needs the PE loader for static TLS. Use standalone export for the
+/// default build and diagnose explicit launcher requests before starting compilation.
 fn select_build_mode(target: TargetTriple, jit: bool, aot_experimental: bool, release: bool) -> Result<BuildMode, CliError> {
     if jit && aot_experimental {
         return Err(CliError::Usage("pass either --jit or --aot-experimental, not both"));
     }
     if !jit && !aot_experimental && release {
         return Err(CliError::Usage(
-            "`--release` alone is deprecated on `blaze build`: default `blaze build` (or `--jit`) uses slot-based JIT + persisted PGO; pass `--aot-experimental` for experimental standalone AOT export",
+            "`--release` alone is deprecated on `blaze build`: pass `--emit=standalone` or `--aot-experimental` for standalone AOT export",
         ));
     }
     if jit && !target.is_host() {
@@ -180,7 +201,12 @@ fn select_build_mode(target: TargetTriple, jit: bool, aot_experimental: bool, re
             "`--jit` runs on the host launcher and cannot cross-compile; omit `--jit` or pass `--aot-experimental` with `--target <TRIPLE>`",
         ));
     }
-    if aot_experimental || !target.is_host() {
+    if jit && target == TargetTriple::Aarch64PcWindowsMsvc {
+        return Err(CliError::Usage(
+            "Windows ARM64 has no launcher for `--jit`; use `--emit=standalone`",
+        ));
+    }
+    if aot_experimental || !target.is_host() || target == TargetTriple::Aarch64PcWindowsMsvc {
         Ok(BuildMode::StandaloneAot)
     } else {
         Ok(BuildMode::JitOnCall)
@@ -265,6 +291,9 @@ pub(crate) fn command(
         .unwrap_or(crate::code_pool::FailurePolicy::KeepGoing);
     if !flags.quiet {
         crate::print_blaze_version_with_policy(cx, out, failure_policy)?;
+        if target == TargetTriple::Aarch64PcWindowsMsvc && target.is_host() && !flags.aot_experimental {
+            err.line(cx, "note: Windows ARM64 builds a standalone executable by default")?;
+        }
         if flags.emit.is_none()
             && (flags.aot_experimental
                 || flags.compile_all
@@ -661,24 +690,23 @@ fn export_task_result<T>(
 }
 
 /// Independent front-phase disk I/O prefetched concurrently with `map_all` / `export_native_for` /
-/// `body_ids` in `export_program` (`Max`, never `Sum`, Rule 100): single-pass `[profile.release]`
-/// manifest parse plus optional external `--pgo-profile` file read.
+/// `body_ids` in `export_program` (`Max`, never `Sum`, Rule 100): single-pass
+/// manifest parse (unless already checked before the graph) plus optional external PGO read.
 struct ExportStartupPrefetch {
-    release_profile: Result<(blaze_manifest::layout::panic::ProfilePanic, blaze_ladder::run::OverflowChecks), crate::engine_start::StartupPrefetchError>,
+    settings: Result<crate::engine_start::ProfileSettings, crate::engine_start::StartupPrefetchError>,
     ext_pgo: Result<Option<Vec<u8, SharedAlloc<'static>>>, crate::engine_start::StartupPrefetchError>,
 }
 
 fn prefetch_export_startup(
     cx: &Cx,
     root: &bstd::fs::Dir<bstd::fs::ReadWrite>,
-    root_manifest: &str,
+    profile: crate::engine_start::ProgramProfile<'_>,
     fs: &Fs,
     pgo_profile: Option<&str>,
     heap: &'static blaze_own::Heap,
     frame: &Frame,
 ) -> ExportStartupPrefetch {
-    let release_profile = crate::engine_start::release_profile_settings(cx, root, root_manifest, frame)
-        .map_err(crate::engine_start::StartupPrefetchError::from_cli);
+    let settings = profile.read(cx, root, frame).map_err(crate::engine_start::StartupPrefetchError::from_cli);
     let ext_pgo = match pgo_profile {
         Some(ext_path) => crate::pgo_store::load_external_blzpgo(cx, fs, ext_path, frame)
             .map(|(bytes, _digest)| {
@@ -689,7 +717,7 @@ fn prefetch_export_startup(
             .map_err(crate::engine_start::StartupPrefetchError::from_cli),
         None => Ok(None),
     };
-    ExportStartupPrefetch { release_profile, ext_pgo }
+    ExportStartupPrefetch { settings, ext_pgo }
 }
 
 /// Loads any cross-run persisted `BPG1` PGO profile recorded by prior JIT runs under the
@@ -869,11 +897,40 @@ fn export_program<'f>(
         phases,
         watch,
         capture,
-        ExportOutputMode::Link { incremental_layout, link_mode },
+        ExportOutputMode::Link { incremental_layout, link_mode, profile: BuiltinProfile::Release },
     )? {
         ExportOutcome::Linked(summary) => Ok(Some(summary)),
         ExportOutcome::Replayed => Ok(None),
         ExportOutcome::Overlay(_) => Err(CliError::Text { what: "unexpected overlay outcome in link mode" }),
+    }
+}
+
+/// Link a temporary executable for a local `run`. Keep the dev profile's panic and
+/// overflow behavior and never replay a previously published build into this path.
+pub(crate) fn build_run_executable<'f>(
+    cx: &Cx,
+    standing: Standing<'f, '_>,
+    picked: &run_package::Program<'f>,
+    launch: &crate::program::Launch<'_>,
+    output: &str,
+    phases: &mut Phases,
+    watch: &(dyn blaze_screen::Watch + Sync),
+) -> Result<(), CliError> {
+    let target = standing.target;
+    let mode = ExportOutputMode::Link {
+        incremental_layout: select_incremental_layout(true, false),
+        link_mode: blaze_api::LinkMode::Full,
+        profile: BuiltinProfile::Dev,
+    };
+    match export_program_core(
+        cx, standing, picked, launch.fs, Some(output), target, false, false,
+        crate::code_pool::FailurePolicy::KeepGoing, blaze_api::LtoMode::Thin, launch.pgo_profile,
+        phases.now(), phases, watch, None, mode,
+    )? {
+        ExportOutcome::Linked(_) => Ok(()),
+        ExportOutcome::Replayed | ExportOutcome::Overlay(_) => Err(CliError::Text {
+            what: "blaze run expected a freshly linked standalone executable",
+        }),
     }
 }
 
@@ -974,7 +1031,7 @@ pub(crate) fn emit_overlay_for_workspace(
 }
 
 enum ExportOutputMode<'a> {
-    Link { incremental_layout: blaze_export::IncrementalLayoutConfig, link_mode: blaze_api::LinkMode },
+    Link { incremental_layout: blaze_export::IncrementalLayoutConfig, link_mode: blaze_api::LinkMode, profile: BuiltinProfile },
     Overlay { target_bin: &'a str, slots_path: &'a str, overlay_out: &'a str, activate_got: bool },
 }
 
@@ -1033,22 +1090,26 @@ fn export_program_core<'f>(
     let root = standing.checkout;
     // The start/export path does not run lints (`Standing::tools` already uses `Lints::NONE`);
     // skip reading/parsing root `Cargo.toml` for unused lint rules, and overlap the single-pass
-    // `[profile.release]` manifest parse + external `--pgo-profile` read with `map_all`,
+    // profile manifest parse + external `--pgo-profile` read with `map_all`,
     // `found_answered`, and `export_native_for` (`Max`, never `Sum`, Rule 100).
     let mut facts = start_facts(&standing, fs, phases, crate::lints::Lints::NONE);
     let answered = run_names::FromEngine { graph: standing.graph, names: standing.names };
     let asked = crate::run_ids::Asked::default();
     // Capture active root manifest on the command thread BEFORE spawning worker tasks
     // (`ACTIVE_CLI_SCOPE` is thread-local; Rule 75).
-    let root_manifest = crate::units::active_root_manifest(frame);
+    let profile = match output_mode {
+        ExportOutputMode::Link { profile, .. } => profile,
+        ExportOutputMode::Overlay { .. } => BuiltinProfile::Release,
+    };
+    let profile = crate::engine_start::ProgramProfile::for_start(&standing, profile, frame);
     let (front_res, export_prefetch) = {
         let scope = (cx.workers() > 1).then(|| cx.scope());
         let prefetch_handle = scope.as_ref().map(|scope| {
             scope.may_overlap(
-                "export: prefetch release profile and pgo",
+                "export: prefetch profile and pgo",
                 2 << 20,
                 move |wcx: &Cx| -> Result<ExportStartupPrefetch, core::convert::Infallible> {
-                    Ok(prefetch_export_startup(wcx, root, root_manifest, fs, pgo_profile, heap, wcx.frame()))
+                    Ok(prefetch_export_startup(wcx, root, profile, fs, pgo_profile, heap, wcx.frame()))
                 },
             )
         });
@@ -1081,7 +1142,7 @@ fn export_program_core<'f>(
         })();
         let prefetch = match prefetch_handle {
             Some(handle) => handle.join(cx),
-            None => Ok(prefetch_export_startup(cx, root, root_manifest, fs, pgo_profile, heap, frame)),
+            None => Ok(prefetch_export_startup(cx, root, profile, fs, pgo_profile, heap, frame)),
         };
         let settled = match scope {
             Some(scope) => scope.join(cx),
@@ -1109,12 +1170,9 @@ fn export_program_core<'f>(
         tables: [ids_table, ids_table],
     };
 
-    // `blaze export` produces a release native executable: use `[profile.release]` overflow and
-    // panic settings (`OverflowChecks::Off` by default) so hot arithmetic loops compile without
-    // per-add/sub panic branches and small helpers become pure leaves for bottom-up LTO inlining.
-    let (panic_profile, overflow) = match export_prefetch.release_profile {
+    let (panic_profile, overflow) = match export_prefetch.settings {
         Ok(v) => v,
-        Err(err) => err.into_cli_or(|| crate::engine_start::release_profile_settings(cx, root, root_manifest, frame))?,
+        Err(err) => err.into_cli_or(|| profile.read(cx, root, frame))?,
     };
     let prefetched_ext_pgo = match export_prefetch.ext_pgo {
         Ok(v) => v,
@@ -1170,7 +1228,7 @@ fn export_program_core<'f>(
     })?;
 
     let entry = entry_of_roots(&roots);
-    let personality = roots.head().personality;
+    let personality = roots.head().personality.map(|p| p.symbol());
     let maker_entry = match roots.shim() {
         Some(shim) => Some(shim.main.tabled),
         None => (!roots.is_empty()).then(|| roots.root(0).tabled),
@@ -1611,7 +1669,7 @@ fn export_program_core<'f>(
     let assemble_ns = phases.since(assemble_began);
     phases.mark_cx(cx, "export_assemble", frame);
     let (incremental_layout, link_mode) = match output_mode {
-        ExportOutputMode::Link { incremental_layout, link_mode } => (incremental_layout, link_mode),
+        ExportOutputMode::Link { incremental_layout, link_mode, .. } => (incremental_layout, link_mode),
         ExportOutputMode::Overlay { target_bin, slots_path, overlay_out, activate_got } => {
             let emitted = emit_bzov01_overlay_for_program(
                 cx,

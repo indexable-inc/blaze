@@ -731,10 +731,15 @@ mod tests {
             "file:/tmp/ repo", "file:/tmp/%x", "https:/repo", "https://ho%2Fst/repo", "ssh://git@ho%00st/repo",
             "file://ho%20st/repo", "https://ho%73t/repo",
             "https://%2F/repo", "https://%00/repo", "https://%20/repo", "https://[u]@host/repo",
+            "https://[host]/repo", "https://[127.0.0.1]/repo", "https://[::1::2]/repo",
+            "https://[fe80::1%25zone]/repo", "https://[v1.a]/repo", "https://[::ffff:192.0.2.01]/repo",
         ] {
             assert!(read_git(&format!("{bad}#{OID}")).is_err(), "{bad}");
         }
-        for url in ["file:///repo", "file://host/repo", "ssh://git@host:22/repo", "https://[::1]/repo", "ssh://a%40b@host/a%20b"] {
+        for url in [
+            "file:///repo", "file://host/repo", "ssh://git@host:22/repo", "https://[::1]/repo", "ssh://a%40b@host/a%20b",
+            "https://[2001:db8:0:1:2:3:4:5]/repo", "ssh://git@[::ffff:192.0.2.1]:22/repo",
+        ] {
             assert!(read_git(&format!("{url}#{OID}")).is_ok());
         }
         for spelling in ["file:/tmp/repo", "file:///tmp/repo", "FILE:/tmp/repo", "File:///tmp/repo"] {

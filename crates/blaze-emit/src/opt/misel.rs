@@ -267,12 +267,14 @@ enum MiselBranchPgo<'p> {
     Bpg2(Bpg2View<'p>, Bpg2BodyKey),
 }
 
-/// Default OSR back-edge poll policy: enabled automatically in JIT fast-tier mode
-/// (`fast_mode && CallMode::GotSlot && sfi.is_none()`) so hot loops can OSR mid-loop
-/// into compiled `Opt` loop-entry variants without altering non-OSR/AOT/SFI output.
+/// Only Unix launchers provide the protected poll page and its fault handler.
+/// Windows fast-tier loops must remain runnable without an OSR runtime.
 #[inline]
 const fn default_emit_osr_polls(opts: MIseOpts<'_>) -> bool {
-    opts.fast_mode && matches!(opts.call_mode, CallMode::GotSlot) && opts.sfi.is_none()
+    matches!(opts.machine.os, Os::Linux | Os::MacOs)
+        && opts.fast_mode
+        && matches!(opts.call_mode, CallMode::GotSlot)
+        && opts.sfi.is_none()
 }
 
 /// Compiles verified LIR through the full V3 pure-SSA `MFunc` pipeline into native AArch64 code:
@@ -1506,7 +1508,8 @@ fn emit_mfunc_ssa_a64_inner<'a>(
     // 7. Linear-time SSA register allocation (fast single-pass bitmask scan in fast/SFI mode;
     // remat, cold-exit split, coalescing, IPRA, X29 leaf, ParallelCopy in full opt mode).
     let mra_opts = MRaOpts {
-        allow_x29_leaf: opts.sfi.is_none() && !sel.has_calls && !sel.uses_fp && !has_osr_loops && !sel.has_dyn_alloca,
+        // A Windows leaf may need a frame chain after register allocation introduces spills.
+        allow_x29_leaf: opts.machine.os != Os::Windows && opts.sfi.is_none() && !sel.has_calls && !sel.uses_fp && !has_osr_loops && !sel.has_dyn_alloca,
         scratch_gpr_order: opts.scratch_gpr_order,
         block_weights: if fast_or_sfi { &[] } else { sel.block_weights.as_slice() },
         call_clobbers: mfunc_call_clobbers.as_slice(),
@@ -2435,9 +2438,10 @@ fn plan_argument(
 }
 
 #[inline]
-const fn to_pass_os(os: Os) -> crate::Os {
+pub(super) const fn to_pass_os(os: Os) -> crate::Os {
     match os {
         Os::MacOs => crate::Os::MacOs,
+        Os::Windows => crate::Os::Windows,
         Os::Linux | Os::Device => crate::Os::Linux,
     }
 }
@@ -2515,6 +2519,9 @@ fn check_sig_c_abi(
         return Err(refuse(inst, "calling convention other than Conv::C"));
     }
     if (sig_rec.bits & SigRec::VARIADIC) != 0 {
+        if os == Os::Windows {
+            return Err(refuse(inst, variadic::WINDOWS_VARIADIC));
+        }
         match site {
             SigSite::Call if !internal_fast => {}
             SigSite::Call => return Err(refuse(inst, "InternalFast on variadic call")),
@@ -2963,7 +2970,9 @@ pub(crate) fn check_misel_subset(
                     require(kind == Some(RefKind::Tls), "non-tls tls_addr")?;
                     check_name(Outside::TlsDesc, None)?;
                     check_name(Outside::Tls(target.place), Some("C name for indexed TLS slot"))?;
-                    check_name(Outside::TlsGetter, None)?;
+                    if machine.os != Os::Windows {
+                        check_name(Outside::TlsGetter, None)?;
+                    }
                 } else {
                     require(kind == Some(RefKind::Func), "non-func func_addr")?;
                     check_name(Outside::Func(target.place), None)?;
@@ -7220,7 +7229,54 @@ fn emit_atomic_copy(mfunc: &mut MFunc<'_>, dst: MReg, src: MReg, bits: u32) {
     }
 }
 
-/// Shared `Op::TlsAddr` indexed fast-path + `Outside::TlsGetter` slow-path lowering.
+/// The loader initializes every Windows thread's copy before running user code.
+/// Read its module base and add the symbol's byte offset without a getter call.
+fn emit_windows_tls_addr(mfunc: &mut MFunc<'_>, desc: VReg, idx_t: u32, result: VReg) {
+    let index = mfunc.alloc_vreg(VRegClass::Gpr64);
+    emit_got_load_addr_raw(mfunc, index, idx_t);
+    let array = mfunc.alloc_vreg(VRegClass::Gpr64);
+    let module = mfunc.alloc_vreg(VRegClass::Gpr64);
+    let offsets = mfunc.alloc_vreg(VRegClass::Gpr64);
+    let base = mfunc.alloc_vreg(VRegClass::Gpr64);
+    let offset = mfunc.alloc_vreg(VRegClass::Gpr64);
+    for (dst, addr, size) in [
+        (array, AddrMode::BaseOff { base: MReg::p(PReg::X18), off: crate::pass::tls_index::TEB_TLS_ARRAY_OFFSET }, MemSize::X64),
+        (module, AddrMode::BaseOff { base: MReg::V(desc), off: 0 }, MemSize::W32),
+        (offsets, AddrMode::BaseOff { base: MReg::V(desc), off: 8 }, MemSize::X64),
+        (base, AddrMode::ScaledIdx { base: MReg::V(array), idx: MReg::V(module), shift: 3 }, MemSize::X64),
+        (offset, AddrMode::ScaledIdx { base: MReg::V(offsets), idx: MReg::V(index), shift: 3 }, MemSize::X64),
+    ] {
+        mfunc.push_inst(MOp::Ldr { dst: MReg::V(dst), addr, size, signed: false }, MInstFlags::MEM_READ);
+    }
+    mfunc.push_inst(
+        MOp::AddReg {
+            dst: MReg::V(result), rn: MReg::V(base), rm: MReg::V(offset),
+            shift: None, wide: true, sets_flags: false,
+        },
+        MInstFlags::NONE,
+    );
+}
+
+/// Hosted code has no loader template. The host getter owns the current thread's copies.
+fn emit_hosted_windows_tls_addr(mfunc: &mut MFunc<'_>, desc: VReg, idx_t: u32, result: VReg) {
+    let index = mfunc.alloc_vreg(VRegClass::Gpr64);
+    emit_got_load_addr_raw(mfunc, index, idx_t);
+    mfunc.push_parallel_copy(
+        &[(MReg::gpr(0), MReg::V(desc)), (MReg::gpr(1), MReg::V(index))],
+        MInstFlags::NONE,
+    );
+    let target = MReg::p(PReg::X16);
+    let addr = AddrMode::BaseOff { base: MReg::gpr(0), off: blaze_code::tls::DESC_ROOT };
+    mfunc.push_inst(
+        MOp::Ldr { dst: target, addr, size: MemSize::X64, signed: false },
+        MInstFlags::MEM_READ.union(MInstFlags::PINNED),
+    );
+    let call = mfunc.push_inst(MOp::Blr { target }, MInstFlags::CALL.union(MInstFlags::PINNED));
+    mfunc.attach_note(call, MNoteKind::CallClobbers { mask: CallClobbers::C_ABI_ARM64.clobbered.0 });
+    mfunc.push_parallel_copy(&[(MReg::V(result), MReg::gpr(0))], MInstFlags::NONE);
+}
+
+/// Shared `Op::TlsAddr` lowering. Returns whether the sequence can call a getter.
 #[expect(
     clippy::too_many_arguments,
     reason = "flat stateless AArch64 TLS emitter shared by misel::Selector and DirectFastIselSink"
@@ -7236,18 +7292,25 @@ pub(super) fn emit_tls_addr_raw(
     inst: usize,
     ref_place: u32,
     res_v: VReg,
-) -> Result<(), TierError> {
+) -> Result<bool, TierError> {
+    let desc_t = targets.intern_outside(Outside::TlsDesc, Space::Static, os != Os::Windows, names, inst)?;
+    let idx_t = targets.intern_outside(Outside::Tls(ref_place), Space::Tls, false, names, inst)?;
+    let desc_v = mfunc.alloc_vreg(VRegClass::Gpr64);
+    emit_got_load_addr_raw(mfunc, desc_v, desc_t);
     let mrs_word = match os {
         Os::MacOs => enc::mrs_tpidrro_el0(enc::X16),
         Os::Linux => enc_tls::mrs_tpidr_el0(enc::X16),
         Os::Device => return Err(refuse(Some(inst), "indexed TLS requires a host thread pointer")),
+        Os::Windows => {
+            if targets.targets.as_slice().get(to_idx(desc_t)).is_some_and(|t| t.symbol == blaze_code::tls::windows_hosted_descriptor()) {
+                emit_hosted_windows_tls_addr(mfunc, desc_v, idx_t, res_v);
+                return Ok(true);
+            }
+            emit_windows_tls_addr(mfunc, desc_v, idx_t, res_v);
+            return Ok(false);
+        }
     };
-    let desc_t = targets.intern_outside(Outside::TlsDesc, Space::Static, true, names, inst)?;
-    let idx_t = targets.intern_outside(Outside::Tls(ref_place), Space::Tls, false, names, inst)?;
     let getter_t = targets.intern_outside(Outside::TlsGetter, Space::Func, true, names, inst)?;
-
-    let desc_v = mfunc.alloc_vreg(VRegClass::Gpr64);
-    emit_got_load_addr_raw(mfunc, desc_v, desc_t);
 
     let root_raw = tls_load_word(mfunc, AddrMode::BaseOff { base: MReg::V(desc_v), off: blaze_code::tls::DESC_ROOT });
     let root_off = tls_mask_word(mfunc, root_raw, !blaze_code::tls::ROOT_OWN);
@@ -7314,7 +7377,7 @@ pub(super) fn emit_tls_addr_raw(
     let _ = emit_direct_call_site_raw(mfunc, CallMode::GotSlot, getter_t, CallClobbers::C_ABI_ARM64);
     mfunc.push_parallel_copy(&[(MReg::V(res_v), MReg::gpr(0))], MInstFlags::NONE);
     finish_and_begin(mfunc, cur_blk, join_blk, join_blk);
-    Ok(())
+    Ok(true)
 }
 
 fn tls_load_word(mfunc: &mut MFunc<'_>, addr: AddrMode) -> MReg {
@@ -9876,10 +9939,26 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
             Op::Resume => {
                 let exc = o.value();
                 let exc_r = self.get_val(exc, true);
-                self.mfunc.push_parallel_copy(&[(MReg::gpr(0), exc_r)], MInstFlags::NONE);
-                let target_id = self.targets.intern_c_name("_Unwind_Resume")?;
+                let name = if self.opts.machine.os == Os::Windows {
+                    // Preserve the landing argument even if allocated in x0..x2.
+                    let code = MReg::V(self.materialize_int_const(crate::WINDOWS_RUST_PANIC, true));
+                    let flags = MReg::V(self.materialize_int_const(1, true));
+                    let count = MReg::V(self.materialize_int_const(2, true));
+                    let pairs = [
+                        (MReg::gpr(0), code),
+                        (MReg::gpr(1), flags),
+                        (MReg::gpr(2), count),
+                        (MReg::gpr(3), exc_r),
+                    ];
+                    self.mfunc.push_parallel_copy(&pairs, MInstFlags::NONE);
+                    crate::WINDOWS_RAISE
+                } else {
+                    self.mfunc.push_parallel_copy(&[(MReg::gpr(0), exc_r)], MInstFlags::NONE);
+                    "_Unwind_Resume"
+                };
+                let target_id = self.targets.intern_c_name(name)?;
                 let call_mi = self.emit_direct_call_site(target_id, CallClobbers::C_ABI_ARM64);
-                // `_Unwind_Resume` ALWAYS gets a `Continue` row (libunwind phase 2 queries this site!).
+                // Both libunwind phase 2 and a re-raised Windows panic query this cleanup site.
                 self.attach_unwind_row(call_mi, None)?;
                 let imm = u16_of(BRK_UNREACHABLE).ok_or_else(|| refuse(Some(inst), "trap code exceeds BRK immediate"))?;
                 self.push_op(
@@ -11008,9 +11087,8 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
         let res_v = self.alloc_res_vreg(inst, Ty::PTR);
         let cur_weight = self.cur_weight;
         let block_weights = &mut self.block_weights;
-        self.has_calls = true;
         self.live_cmp = None;
-        emit_tls_addr_raw(
+        let calls = emit_tls_addr_raw(
             &mut self.mfunc,
             &mut self.cur_blk,
             &mut self.next_vflag,
@@ -11021,7 +11099,9 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
             inst,
             rec.place,
             res_v,
-        )
+        )?;
+        self.has_calls |= calls;
+        Ok(())
     }
 
     /// Lowers `Op::Insert` into a 128-bit NEON vector lane (`ins vd.T[lane], rn` or `ins vd.T[lane], vn.T[0]`).
@@ -13805,15 +13885,22 @@ fn unwind_pairs(pairs: &[(u8, u8)], saved: u32) -> (u8, u32) {
     (selected, regs)
 }
 
-fn emit_unwind_pairs(func: &mut MFunc<'_>, frame: &blaze_code::unwind::Frame, restore: bool) {
+fn emit_unwind_pairs(func: &mut MFunc<'_>, frame: &blaze_code::unwind::Frame, saved_below_fp: u16, restore: bool) {
     let fp = MReg::p(PReg::FP);
     let lr = MReg::p(PReg::LR);
+    // Windows save_regp_x and save_fregp_x require ascending pairs. Set FP
+    // after them so add_fp can reset SP even during a probe or dynamic
+    // allocation. Incoming stack arguments stay at FP + 16 on every OS.
+    let windows = func.os == Os::Windows;
+    let set_fp = MOp::AddImm {
+        dst: fp, rn: MReg::SP, imm12: if windows { saved_below_fp } else { 0 },
+        shift12: false, wide: true, sets_flags: false,
+    };
     if !restore {
         push_frame_pair(func, fp, lr, MemSize::X64, None, false);
-        func.push_inst(
-            MOp::AddImm { dst: fp, rn: MReg::SP, imm12: 0, shift12: false, wide: true, sets_flags: false },
-            MInstFlags::PINNED,
-        );
+        if !windows {
+            func.push_inst(set_fp, MInstFlags::PINNED);
+        }
     }
     let x_regs: &[(u8, u8)] = &a64_abi::UNWIND_X_PAIRS;
     let d_regs: &[(u8, u8)] = &a64_abi::UNWIND_D_PAIRS;
@@ -13823,7 +13910,8 @@ fn emit_unwind_pairs(func: &mut MFunc<'_>, frame: &blaze_code::unwind::Frame, re
     for (mask, pairs, size) in banks {
         let mut emit = |k: usize, lo: u8, hi: u8| {
             if mask & (1u8 << u8::try_from(k).unwrap_or(0)) != 0 {
-                push_frame_pair(func, save_reg(size, hi), save_reg(size, lo), size, None, restore);
+                let (first, second) = if windows { (lo, hi) } else { (hi, lo) };
+                push_frame_pair(func, save_reg(size, first), save_reg(size, second), size, None, restore);
             }
         };
         if restore {
@@ -13838,6 +13926,8 @@ fn emit_unwind_pairs(func: &mut MFunc<'_>, frame: &blaze_code::unwind::Frame, re
     }
     if restore {
         push_frame_pair(func, fp, lr, MemSize::X64, None, true);
+    } else if windows {
+        func.push_inst(set_fp, MInstFlags::PINNED);
     }
 }
 
@@ -13863,6 +13953,7 @@ pub(super) fn insert_prologue_epilogue<'a>(
     incoming_stack_params: &[IncomingStackParam],
     alloc: Alloc<'a>,
 ) -> Result<FrameOut, TierError> {
+    let windows = func.os == Os::Windows;
     let needs_dynamic_align = most_slot_align > 16;
     let fp_anchored_sp = needs_dynamic_align || has_dyn_alloca;
     // 1. Collect registers to save/restore.
@@ -13945,14 +14036,18 @@ pub(super) fn insert_prologue_epilogue<'a>(
     // the canonical ARM64 compact-unwind frame:
     // `stp x29, x30, [sp, #-16]!`; `add x29, sp, #0`; `stp x(20+2k), x(19+2k), [sp, #-16]!`;
     // `stp d(9+2k), d(8+2k), [sp, #-16]!`; `sub sp, sp, #local_and_cold_bytes`.
-    let (layout, local_bytes, final_clobbers) = if has_calls || fp_anchored_sp || has_osr_loops {
+    // On Windows even a leaf that moves SP must have a frame describable in .xdata.
+    let windows_frame = windows && (saved_base != 0 || saved_gpr_mask != 0 || saved_fp_mask != 0);
+    let (layout, local_bytes, final_clobbers) = if has_calls || fp_anchored_sp || has_osr_loops || windows_frame {
         if has_dyn_alloca {
             saved_gpr_mask |= 1u32 << 28;
         }
         let (x_pairs, x_regs) = unwind_pairs(&a64_abi::UNWIND_X_PAIRS, saved_gpr_mask);
         let (d_pairs, d_regs) = unwind_pairs(
             &a64_abi::UNWIND_D_PAIRS,
-            if preserve_all_cold { 0 } else { saved_fp_mask },
+            // Windows unwind needs the nonvolatile D halves in canonical slots
+            // even when a cold function also saves the full Q registers.
+            if preserve_all_cold && !windows { 0 } else { saved_fp_mask },
         );
         let mut canonical_saved_gpr_mask = fp_lr_bits | x_regs;
         let local_bytes = if preserve_all_cold {
@@ -14015,7 +14110,7 @@ pub(super) fn insert_prologue_epilogue<'a>(
             // A caller may leave up to 4080 bytes untouched below its last probe.
             // A leaf without the FP/LR push must touch its first 16 bytes too.
             let remaining = if let Some(frame) = &layout.unwind_frame() {
-                emit_unwind_pairs(&mut framed, frame, false);
+                emit_unwind_pairs(&mut framed, frame, saved_below_fp, false);
                 local_bytes
             } else if local_bytes > 16 {
                 push_frame_pair(&mut framed, MReg::XZR, MReg::XZR, MemSize::X64, None, false);
@@ -14118,7 +14213,7 @@ pub(super) fn insert_prologue_epilogue<'a>(
                     push_sp_adjust(&mut framed, false, local_bytes);
                 }
                 if let Some(frame) = &layout.unwind_frame() {
-                    emit_unwind_pairs(&mut framed, frame, true);
+                    emit_unwind_pairs(&mut framed, frame, saved_below_fp, true);
                 }
             }
 
@@ -15085,6 +15180,74 @@ mod tests {
 
     fn test_alloc() -> Alloc<'static> {
         blaze_own::testing::heap().alloc()
+    }
+
+    #[test]
+    fn windows_arm64_uses_separate_fp_and_integer_registers_and_even_pairs() {
+        use super::{AbiLoc, AbiWalk};
+        use blaze_lir::func::{ParamKind, ParamRec};
+
+        let isa = crate::Isa { arch: Arch::Arm64, lse: false, os: crate::Os::Windows };
+        let machine = crate::opt::portable_machine(isa);
+        assert_eq!(machine.os, Os::Windows);
+        assert_eq!(machine.features, 0);
+        assert_eq!(super::to_pass_os(machine.os), isa.os);
+        let mut walk = AbiWalk::new(machine.os, false);
+        let mut next = |ty: Ty| {
+            let param = ParamRec { ty: ty.0, kind: ParamKind::Value as u8, ..ParamRec::default() };
+            walk.next_param(&param, &[]).expect("Windows value parameter").loc()
+        };
+        assert_eq!(next(Ty::I64), AbiLoc::Gpr(0));
+        assert_eq!(next(Ty::F64), AbiLoc::Fp(0));
+        assert_eq!(next(Ty::I128), AbiLoc::GprPair(2, 3));
+        for expected in 4..8 {
+            assert_eq!(next(Ty::I64), AbiLoc::Gpr(expected));
+        }
+        assert_eq!(next(Ty::I8), AbiLoc::Stack { off: 0, access: Ty::I64 });
+        assert_eq!(next(Ty::I16), AbiLoc::Stack { off: 8, access: Ty::I64 });
+        assert_eq!(next(Ty::F32), AbiLoc::Fp(1));
+    }
+
+    #[test]
+    fn windows_arm64_spilling_leaf_uses_the_pe_unwind_pair_order() {
+        let alloc = test_alloc();
+        let mut f = super::MFunc::new(super::MFuncOpts {
+            os: Os::Windows,
+            is_ssa: false,
+            ret_live_gprs: super::DEFAULT_RET_LIVE_GPRS,
+            alloc,
+        });
+        let block = f.new_block(false);
+        f.begin_block(block);
+        f.push_inst(super::MOp::Ret, super::MInstFlags::TERMINATOR);
+        f.end_block(block);
+        f.rebuild_cfg(alloc);
+        let ra = super::MRaOut {
+            clobbers: blaze_tier::CallClobbers::C_ABI_ARM64,
+            used_callee_saved_gprs: (1 << 19) | (1 << 28),
+            used_callee_saved_fps: 1 << 15,
+            spill_bytes: 32,
+            stats: Default::default(),
+        };
+        let frame = super::insert_prologue_epilogue(
+            &mut f, &ra, 0, 16, false, false, false, false, 0, 0, &[], alloc,
+        ).expect("Windows leaf frame");
+        assert_eq!(frame.layout.unwind_frame(), Some(blaze_code::unwind::Frame { x_pairs: 0x11, d_pairs: 8 }));
+        assert_eq!(frame.layout.below_fp().bytes(), 80);
+        assert_eq!(frame.layout.stack_drop().bytes(), 96);
+        // The PE unwinder decodes the final instructions. Exercise the
+        // post-RA pairing and scheduling passes that run after frame layout.
+        let machine = Machine { arch: Arch::Arm64, os: Os::Windows, features: 0 };
+        super::optimize_mfunc(&mut f, alloc);
+        super::optimize_edge_csel_post_ra(&mut f, alloc);
+        super::schedule_mfunc(&mut f, super::TargetModel::from_machine(machine), alloc);
+        let encoded = super::mencode(&f, alloc).expect("Windows leaf encodes");
+        // Same sparse frame as blaze-export's windows_arm64_unwind_restores_sparse_integer_and_vector_pairs.
+        assert_eq!(encoded.words.as_slice(), &[
+            0xa9bf_7bfd, 0xa9bf_53f3, 0xa9bf_73fb, 0x6dbf_3fee, 0x9100_c3fd,
+            0xd100_83ff, 0x9100_83ff,
+            0x6cc1_3fee, 0xa8c1_73fb, 0xa8c1_53f3, 0xa8c1_7bfd, 0xd65f_03c0,
+        ]);
     }
 
     fn default_opts() -> MIseOpts<'static> {
@@ -21697,6 +21860,15 @@ mod tests {
         let mut jit_fast = default_opts();
         jit_fast.fast_mode = true;
         jit_fast.call_mode = CallMode::GotSlot;
+        let mut windows = jit_fast;
+        windows.machine.os = Os::Windows;
+        let (win, _, stats) =
+            emit_mfunc_ssa_a64(verified, &NoNames, windows, alloc).expect("Windows fast JIT loop");
+        assert!(stats.fast_path_hit);
+        assert!(win.polls.is_empty() && win.loops.is_empty());
+        assert!(!win.targets.iter().any(|target| target.symbol == Symbol::of_name(super::OSR_POLL_SYMBOL)));
+        blaze_tier::record::seal(win).expect("Windows fast record must seal without OSR");
+
         let (emitted, _, stats) =
             must_ok_msg(emit_mfunc_ssa_a64(verified, &NoNames, jit_fast, alloc), "jit fast osr emit");
         assert!(stats.fast_path_hit);

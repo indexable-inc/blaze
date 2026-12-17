@@ -29,8 +29,8 @@
 //! higher above `sp`. A C-variadic call's stacked `...` values follow the named ones in the same
 //! area, from the named end rounded up to 8.
 //!
-//! The callee finds its stacked parameters at `x29 + 16 + offset`: the prologue's
-//! `stp x29, x30, [sp, #-16]!; mov x29, sp` puts the caller's `sp` at the call 16 above `x29`.
+//! The callee finds its stacked parameters at `x29 + entry_sp + offset`.
+//! The saved frame record occupies 16 bytes, plus 64 bytes for Windows variadic register homes.
 //!
 //! A landing block is entered with `sp` as the unwinder restored it, which is the `sp` at the
 //! call: lowered by the area when an `invoke` had stacked arguments. So every landing block
@@ -109,7 +109,7 @@ pub(crate) const MOST_AREA: u32 = 1 << 20;
 
 impl<A: Allocator> Pass<'_, '_, A> {
     /// The bits of the cell value a scalar of `ty` holds: its integer width or its float's.
-    fn cell_bits(&self, ty: Ty) -> Option<u32> {
+    pub(super) fn cell_bits(&self, ty: Ty) -> Option<u32> {
         match FloatWidth::of(ty) {
             Some(FloatWidth::Half) => Some(16),
             Some(FloatWidth::Single) => Some(32),
@@ -120,14 +120,14 @@ impl<A: Allocator> Pass<'_, '_, A> {
         }
     }
 
-    /// An entry parameter of `ty` stacked at `slot` (the caller's area, `x29 + 16` up) to
+    /// An entry parameter of `ty` stacked at `slot` (the caller's area, from entry SP) to
     /// `inst`'s cell, zero-extended from its width (the cell invariant: a Linux slot's bits above
     /// the value are unspecified).
     pub(super) fn stacked_in(&mut self, inst: usize, ty: Ty, slot: Stacked) -> Result<(), EmitError> {
         let bits = self.cell_bits(ty).ok_or(EmitError::Signature { why: "a stacked parameter that is not a scalar" })?;
         let too_far = EmitError::TooLarge { what: "a stacked parameter's signed 32-bit offset from x29" };
-        let Ok(offset) = i32::try_from(slot.at) else { return Err(too_far) };
-        let from = offset.checked_add(16).ok_or(too_far)?;
+        let from = self.entry_sp.checked_add(slot.at)
+            .and_then(|offset| i32::try_from(offset).ok()).ok_or(too_far)?;
         if bits == 128 {
             let off = self.cell_of(inst);
             self.mem(true, Size::X, X9, FP, from);

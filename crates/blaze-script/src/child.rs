@@ -1,26 +1,36 @@
 //! A program run with its whole environment given, its outputs to files, under a deadline that
 //! kills its whole process group: how a script that times a program (`in_process`) or checks
-//! that it works (`smoke`) runs it. Reaped with `wait4`, so the kernel's peak resident memory
+//! that it works (`smoke`) runs it. Unix uses `wait4`, Windows a Job Object and the process handle.
+//! In both cases the kernel's peak resident memory
 //! and CPU time of the child come back with its exit status.
 //!
-//! The child leads a process group of its own, so the kill at the deadline takes what it
+//! On Unix the child leads a process group of its own, so the kill at the deadline takes what it
 //! started too (a build's helpers, a program `blaze run` runs); a daemon, which starts in a
 //! group of its own, outlives it, and the caller stops it (`blaze stop`).
 
 use std::{
-    ffi::{OsStr, c_long},
+    ffi::OsStr,
     fs::OpenOptions,
-    io::{Error, ErrorKind},
-    os::unix::{ffi::OsStrExt as _, fs::OpenOptionsExt as _, process::CommandExt},
+    io::ErrorKind,
     path::Path,
-    process::{Child, Command, Stdio},
-    time::{Duration, Instant},
+    process::{Command, Stdio},
+    time::Duration,
 };
+
+#[cfg(unix)]
+use std::{ffi::c_long, io::Error, os::unix::{fs::OpenOptionsExt as _, process::CommandExt as _}, process::Child, time::Instant};
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub use windows::alive;
+#[cfg(windows)]
+pub(crate) use windows::{kill_and_reap, spawn_in_job, wait_error};
 
 /// How often a running child is asked whether it ended: the wall time's resolution.
 pub const POLL: Duration = Duration::from_millis(1);
 
 /// Darwin's `suseconds_t` is only 32 bits. Leave the tail padding to the C ABI.
+#[cfg(unix)]
 #[repr(C)]
 #[derive(Default)]
 struct Timeval {
@@ -31,6 +41,7 @@ struct Timeval {
     micros: c_long,
 }
 
+#[cfg(unix)]
 impl Timeval {
     fn nanos(&self) -> u64 {
         let seconds = u64::try_from(self.seconds).unwrap_or(0);
@@ -40,6 +51,7 @@ impl Timeval {
 }
 
 /// The kernel's account of a reaped child: two `timeval`s and 14 `long`s.
+#[cfg(unix)]
 #[repr(C)]
 #[derive(Default)]
 struct Rusage {
@@ -50,21 +62,29 @@ struct Rusage {
 }
 
 /// `struct rusage`'s size on 64-bit macOS and Linux, which [`Rusage`] must have.
+#[cfg(unix)]
 const RUSAGE_BYTES: usize = 144;
+#[cfg(unix)]
 const _: [(); RUSAGE_BYTES] = [(); std::mem::size_of::<Rusage>()];
 
+#[cfg(unix)]
 const WNOHANG: i32 = 1;
+#[cfg(unix)]
 const SIGKILL: i32 = 9;
+#[cfg(unix)]
 const ESRCH: i32 = 3;
+#[cfg(unix)]
 const ECHILD: i32 = 10;
 
 // SAFETY: macOS and Linux use 32-bit pid_t and int. Rusage mirrors the C layout above.
+#[cfg(unix)]
 unsafe extern "C" {
     fn wait4(pid: i32, status: *mut i32, options: i32, rusage: *mut Rusage) -> i32;
     fn kill(pid: i32, signal: i32) -> i32;
 }
 
 /// `ru_maxrss` in bytes: macOS counts bytes, Linux kibibytes.
+#[cfg(unix)]
 fn rss_bytes(maxrss: c_long) -> u64 {
     let it = u64::try_from(maxrss).unwrap_or(0);
     if cfg!(target_os = "macos") { it } else { it.saturating_mul(1024) }
@@ -72,6 +92,7 @@ fn rss_bytes(maxrss: c_long) -> u64 {
 
 /// The caller owns the unreaped leader. Never signal after waiting for it:
 /// once reaped, its numeric group ID can be reused by an unrelated process.
+#[cfg(unix)]
 fn kill_group(pid: u32) -> Result<(), String> {
     let leader = i32::try_from(pid).map_err(|e| format!("invalid group leader {pid}: {e}"))?;
     if leader <= 1 {
@@ -98,6 +119,7 @@ pub(crate) enum GroupMode {
 
 /// Signal before reaping, even if the leader exited while a descendant held a pipe.
 /// The leader may have left its group, so even a successful group kill is insufficient.
+#[cfg(unix)]
 pub(crate) fn kill_and_reap(child: &mut Child, mode: GroupMode) -> Result<(), String> {
     let pid = child.id();
     let group = match mode {
@@ -122,6 +144,7 @@ pub(crate) fn kill_and_reap(child: &mut Child, mode: GroupMode) -> Result<(), St
 
 /// ECHILD means we no longer own this PID. On other wait failures the
 /// unreaped child still pins the group ID, so we can safely stop the run.
+#[cfg(unix)]
 pub(crate) fn wait_error(child: &mut Child, error: Error, mode: GroupMode) -> Error {
     if error.raw_os_error() == Some(ECHILD) {
         return error;
@@ -173,19 +196,31 @@ pub fn run_logged<E: AsRef<OsStr>>(argv: &[String], cwd: &Path, env: &[(&str, E)
             Err(e) if e.kind() == ErrorKind::NotFound => {}
             Err(e) => return Err(format!("replacing log {}: {e}", path.display())),
         }
-        OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path)
+        let mut options = OpenOptions::new();
+        #[cfg(unix)]
+        options.mode(0o600);
+        options.write(true).create_new(true).open(&path)
             .map_err(|e| format!("{} could not be made: {e}", path.display()))
     };
     let mut command = Command::new(program);
-    command.env_clear().args(args).current_dir(cwd).stdin(Stdio::null()).process_group(0);
+    command.env_clear().args(args).current_dir(cwd).stdin(Stdio::null());
     for (name, value) in env {
         let value: &OsStr = value.as_ref();
-        if name.is_empty() || name.contains('=') || name.contains('\0') || value.as_bytes().contains(&0) {
+        if name.is_empty() || name.contains('=') || name.contains('\0') || value.as_encoded_bytes().contains(&0) {
             return Err("invalid environment name or value for logged child".to_owned());
         }
         command.env(name, value);
     }
     command.stdout(file("out")?).stderr(file("err")?);
+    #[cfg(windows)]
+    return windows::run(command, program, cwd, limit);
+    #[cfg(unix)]
+    run_unix(command, program, cwd, limit)
+}
+
+#[cfg(unix)]
+fn run_unix(mut command: Command, program: &str, cwd: &Path, limit: Duration) -> Result<Ended, String> {
+    command.process_group(0);
     let began = Instant::now();
     let mut child = command.spawn().map_err(|e| format!("{program} did not start in {}: {e}", cwd.display()))?;
     let pid = i32::try_from(child.id()).map_err(|err| format!("pid {} is not a pid_t: {err}", child.id()))?;
@@ -221,6 +256,7 @@ pub fn run_logged<E: AsRef<OsStr>>(argv: &[String], cwd: &Path, env: &[(&str, E)
 }
 
 /// Whether the process `pid` exists, including one we lack permission to signal.
+#[cfg(unix)]
 pub fn alive(pid: i32) -> bool {
     if pid <= 0 {
         return false;
@@ -229,7 +265,7 @@ pub fn alive(pid: i32) -> bool {
     unsafe { kill(pid, 0) == 0 || Error::last_os_error().kind() == ErrorKind::PermissionDenied }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

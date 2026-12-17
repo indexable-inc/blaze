@@ -75,6 +75,52 @@ struct Count {
     value: usize,
 }
 
+struct Slot<T> {
+    value: T,
+}
+
+impl<T> Slot<T> {
+    fn fail(code: u8) -> Result<Self, u8> {
+        Err(code)
+    }
+}
+
+fn checked_operand(input: &[u32]) -> Result<u32, u8> {
+    let scalar = |i| match input.get(i).copied() {
+        Some(value) => Ok(value),
+        None => Err(7u8),
+    };
+    Ok(black_box::<u32>(scalar(0usize)?))
+}
+
+fn retry_results() {
+    assert_eq!(checked_operand(&[9u32]).unwrap(), 9u32);
+    assert_eq!(checked_operand(&[]).err().unwrap(), 7u8);
+    let mut calls = 0usize;
+    let good: Result<Count, u8> = Ok(Count { value: 17 });
+    let kept: Result<Count, bool> = good.or_else(|_| {
+        calls += 1;
+        Err(false)
+    });
+    assert_eq!(kept.unwrap().value, 17usize);
+    assert_eq!(calls, 0usize);
+
+    let bad: Result<u32, u8> = Err(4u8);
+    let recovered: Result<u32, bool> = bad.or_else(|code| {
+        calls += 1;
+        Ok(u32::from(code) + 1)
+    });
+    assert_eq!(recovered.unwrap(), 5u32);
+    assert_eq!(calls, 1usize);
+    let changed = bad.or_else(|code| Err(code == 4u8));
+    assert!(changed.err().unwrap());
+
+    // Infer the fallback constructor from the receiver without an output annotation.
+    let limit = 3u8;
+    let failed = Slot::<u32>::fail(7u8).or_else(|code| Slot::fail(code.min(limit)));
+    assert_eq!(failed.err().unwrap(), 3u8);
+}
+
 fn main() {
     let diff = core::hint::black_box(0xabu8 ^ 0xcdu8);
     assert_eq!(diff, 0x66u8);
@@ -112,6 +158,7 @@ fn main() {
     assert_eq!(secret[0], 0u8);
     integers(u128::MAX, i128::MIN);
     predicates(even);
+    retry_results();
     let (head, end) = SPLIT.unwrap();
     assert_eq!(head.len(), 2usize);
     assert_eq!(end[0], 3u8);

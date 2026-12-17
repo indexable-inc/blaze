@@ -10,16 +10,25 @@ use core::{
 /// How a [`HeapArena`] takes its memory.
 #[derive(Clone, Copy, Debug)]
 pub struct HeapArenaOpts {
-    /// Bytes of its first chunk; each later chunk is twice the last, or what one request
-    /// needs.
+    /// Preferred bytes of the first chunk. Later chunks double up to the growth limit.
+    /// Any individual request can take a larger chunk.
     pub chunk: usize = 16 << 10,
 }
 
-/// The maximum number of chunks a [`HeapArena`] holds.
-pub const HEAP_ARENA_CHUNKS: usize = 40;
+/// Number of chunks tracked inline. With default sizes these cover nearly 768 MiB.
+pub const HEAP_ARENA_CHUNKS: usize = 16;
+
+/// Bound the unused capacity charged against the process commit limit on each refill.
+/// Doubling without a limit asks the OS for another 16 GiB as soon as 16 GiB is full.
+const MAX_GROWTH: usize = 256 << 20;
 
 /// The alignment of every chunk, so a request aligned up to it costs no more than its padding.
 const CHUNK_ALIGN: usize = 16;
+
+fn preferred_chunk(first: usize, last: usize, need: usize) -> usize {
+    let growth = if last == 0 { first } else { last.saturating_mul(2).min(MAX_GROWTH) };
+    growth.max(need)
+}
 
 /// A bump arena backed by the process heap: chunks handed out by a cursor, never freed
 /// one block at a time; [`HeapArena::reset`] (through `&mut`) frees all but the first, and
@@ -27,8 +36,8 @@ const CHUNK_ALIGN: usize = 16;
 /// ([`ExtendTop`](crate::ExtendTop)), as blaze-mem's `Frame` does, and tracks bytes handed out
 /// ([`HeapArena::used`]) and reserved ([`HeapArena::held`]).
 ///
-/// Invariants: `chunks[..count]` are the live chunks, each a block of the process heap made with
-/// the layout recorded beside it; `floor..end` is the current chunk's (the last one's) bytes,
+/// Invariants: `chunks` followed by `overflow` hold `count` live chunks, each a block of the
+/// process heap made with the layout recorded beside it. `floor..end` is the current chunk's bytes,
 /// `cursor` in it with that chunk's provenance; bytes `floor..cursor` are handed out, the rest
 /// free. With no chunk, `cursor` is null and `floor == end == 0`.
 #[repr(C)]
@@ -37,6 +46,7 @@ pub struct HeapArena {
     /// after.
     header: crate::Header,
     chunks: [core::cell::Cell<(*mut u8, usize)>; HEAP_ARENA_CHUNKS],
+    overflow: core::cell::RefCell<crate::Vec<(*mut u8, usize), Global>>,
     count: core::cell::Cell<usize>,
     cursor: core::cell::Cell<*mut u8>,
     floor: core::cell::Cell<usize>,
@@ -63,6 +73,7 @@ impl HeapArena {
         HeapArena {
             header: crate::Header::of::<HeapArena>(),
             chunks: [const { core::cell::Cell::new((core::ptr::null_mut(), 0)) }; HEAP_ARENA_CHUNKS],
+            overflow: core::cell::RefCell::new(crate::Vec::new_in(Global)),
             count: core::cell::Cell::new(0),
             cursor: core::cell::Cell::new(core::ptr::null_mut()),
             floor: core::cell::Cell::new(0),
@@ -106,9 +117,7 @@ impl HeapArena {
     /// `&mut self` shows no block is live.
     pub fn reset(&mut self) {
         let count = self.count.get();
-        for chunk in self.chunks.iter().take(count).skip(1).rev() {
-            self.free_chunk(chunk);
-        }
+        self.release_from(1);
         self.count.set(count.min(1));
         self.before.set(0);
         if count == 0 {
@@ -122,9 +131,18 @@ impl HeapArena {
         self.end.set(base as usize + size);
     }
 
-    /// Gives a live chunk back to the process heap and forgets it.
-    fn free_chunk(&self, chunk: &core::cell::Cell<(*mut u8, usize)>) {
-        let (base, size) = chunk.replace((core::ptr::null_mut(), 0));
+    /// Free overflow chunks first, then all but the retained inline prefix.
+    fn release_from(&mut self, keep: usize) {
+        while let Some((base, size)) = self.overflow.get_mut().pop() {
+            self.free_chunk(base, size);
+        }
+        for chunk in self.chunks.iter().take(self.count.get()).skip(keep) {
+            let (base, size) = chunk.replace((core::ptr::null_mut(), 0));
+            self.free_chunk(base, size);
+        }
+    }
+
+    fn free_chunk(&self, base: *mut u8, size: usize) {
         // SAFETY: the chunk was allocated from the process heap with this layout (`chunk_for`),
         // and no block of it is live: the caller holds `&mut self` (or is the drop).
         unsafe {
@@ -134,20 +152,35 @@ impl HeapArena {
         self.held.set(self.held.get() - size);
     }
 
-    /// A fresh chunk with room for `layout`, made current; `AllocError` when the table is
-    /// full or the heap refuses.
+    /// A fresh chunk with room for `layout`, made current. Reserve space to track it first
+    /// so a failed allocation leaves all existing chunks in place.
     #[cold]
     fn chunk_for(&self, layout: Layout) -> Result<(), AllocError> {
         let count = self.count.get();
-        let slot = self.chunks.get(count).ok_or(AllocError)?;
-        let live = self.chunks.get(..count).ok_or(AllocError)?;
-        let last = live.last().map_or(self.first / 2, |chunk| chunk.get().1);
-        let need = layout.size().checked_add(layout.align()).ok_or(AllocError)?;
-        let size = last.saturating_mul(2).max(self.first).max(need);
-        let size = crate::raw::checked_align_up(size, CHUNK_ALIGN).ok_or(AllocError)?;
-        let chunk_layout = Layout::from_size_align(size, CHUNK_ALIGN).map_err(|_| AllocError)?;
-        let base = Global.allocate(chunk_layout)?.cast::<u8>().as_ptr();
-        slot.set((base, size));
+        let slot = self.chunks.get(count);
+        if slot.is_none() {
+            self.overflow.borrow_mut().try_reserve(1).map_err(|_| AllocError)?;
+        }
+        let last = self.end.get() - self.floor.get();
+        // The base is already CHUNK_ALIGN-aligned, even for an over-aligned request.
+        let padding = layout.align().saturating_sub(CHUNK_ALIGN);
+        let need = layout.size().checked_add(padding).ok_or(AllocError)?;
+        let take = |bytes: usize| -> Result<(*mut u8, usize), AllocError> {
+            let size = crate::raw::checked_align_up(bytes, CHUNK_ALIGN).ok_or(AllocError)?;
+            let chunk_layout = Layout::from_size_align(size, CHUNK_ALIGN).map_err(|_| AllocError)?;
+            let base = Global.allocate(chunk_layout)?.cast::<u8>().as_ptr();
+            Ok((base, size))
+        };
+        let preferred = preferred_chunk(self.first, last, need);
+        let (base, size) = match take(preferred) {
+            Err(_) if preferred > need => take(need)?,
+            result => result?,
+        };
+        if let Some(slot) = slot {
+            slot.set((base, size));
+        } else {
+            self.overflow.borrow_mut().push((base, size));
+        }
         self.count.set(count + 1);
         self.held.set(self.held.get() + size);
         self.before.set(self.used());
@@ -166,9 +199,7 @@ impl Default for HeapArena {
 
 impl Drop for HeapArena {
     fn drop(&mut self) {
-        for chunk in self.chunks.iter().take(self.count.get()) {
-            self.free_chunk(chunk);
-        }
+        self.release_from(0);
     }
 }
 
@@ -249,5 +280,46 @@ impl crate::ExtendTop for HeapArena {
         // SAFETY: `addr >= floor`, inside the current chunk, so not null.
         let block = unsafe { NonNull::new_unchecked(start) };
         Ok(Some(NonNull::slice_from_raw_parts(block, new.size())))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn growth_is_bounded_even_after_an_oversized_request() {
+        assert_eq!(preferred_chunk(1024, 0, 16), 1024);
+        assert_eq!(preferred_chunk(1024, 1024, 16), 2048);
+        assert_eq!(preferred_chunk(1024, MAX_GROWTH, 16), MAX_GROWTH);
+        let large = MAX_GROWTH + 1;
+        assert_eq!(preferred_chunk(1024, MAX_GROWTH, large), large);
+        assert_eq!(preferred_chunk(1024, large, 16), MAX_GROWTH);
+    }
+
+    #[test]
+    fn invalid_preferred_size_still_allows_the_aligned_request() {
+        let arena = HeapArena::with_chunk(usize::MAX);
+        let layout = Layout::from_size_align(33, 128).unwrap();
+        let block = arena.allocate(layout).unwrap();
+        assert!(block.cast::<u8>().addr().get().is_multiple_of(128));
+        assert!(arena.used() <= arena.held());
+        assert_eq!(arena.held(), 160);
+    }
+
+    #[test]
+    fn more_chunks_than_inline_slots_can_be_reset_and_reused() {
+        let mut arena = HeapArena::with_chunk(CHUNK_ALIGN);
+        for _ in 0..2 {
+            for i in 0..HEAP_ARENA_CHUNKS + 2 {
+                let layout = Layout::from_size_align(CHUNK_ALIGN << i, CHUNK_ALIGN).unwrap();
+                arena.allocate(layout).unwrap();
+            }
+            assert_eq!(arena.overflow.borrow().len(), 2);
+            assert_eq!(arena.used(), arena.held());
+            arena.reset();
+            assert!(arena.overflow.borrow().is_empty());
+            assert_eq!((arena.used(), arena.held()), (0, CHUNK_ALIGN));
+        }
     }
 }

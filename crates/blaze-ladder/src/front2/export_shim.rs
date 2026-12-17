@@ -207,6 +207,10 @@ pub fn declares<'n, 'a, S: NamesSource<'n>>(
         }
     };
     let Some(abi) = abi else { return Ok(None) };
+    if super::links::raw_dylib(names, store, key, h.lib)
+        .map_err(|_| ExportRefused::Attrs { symbol: shown_lib(names, h.lib, alloc) })?.is_some() {
+        return Ok(None);
+    }
     if abi == super::llvm_intrinsic::ABI {
         return Ok(None);
     }

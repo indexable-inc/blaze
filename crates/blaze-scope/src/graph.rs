@@ -516,7 +516,7 @@ impl<'n> NameOf for &'n str {
 /// an earlier group, and an explicit dependency belongs to this group or an earlier
 /// one. Thus every unfinished node we visit has an unfinished explicit dependency.
 fn cycle_of<'a, N: Name>(crates: &[GraphCrate<'a, N>], left: &[usize], built_from: &[u8]) -> GuardedVec<'a, N> using alloc: Alloc<'a> {
-    let mut path = guard(Vec::new(), alloc);
+    let mut path = guard(Vec::<N>::new(), alloc);
     let mut visited = guard(Vec::from_elem(usize::MAX, crates.len()), alloc);
     let mut out: GuardedVec<'a, N> = GuardedVec::new_in(alloc);
     let mut next = left.iter().zip(built_from).enumerate()

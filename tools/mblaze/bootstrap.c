@@ -73,6 +73,8 @@
 #define BOOTSTRAP_MAX_CRATES 256u
 #define BOOTSTRAP_MAX_EXTRA_FLAGS 16u
 #define BOOTSTRAP_WIN32_CMDLINE_CAP 65536u
+/* The deepest Stage 1 crates need more than the default PE stack reserve. */
+#define BOOTSTRAP_WINDOWS_STACK_RESERVE "67108864"
 
 /* =========================================================================
  * Built-in FIPS 180-4 SHA-256 (pure ISO C99, zero external dependencies)
@@ -1161,6 +1163,9 @@ typedef struct CompilerInfo {
     char version_line[1024];
     CompilerFamily family;
     bool available;
+#ifdef _WIN32
+    bool clang_msvc_target;
+#endif
 } CompilerInfo;
 
 static const char *compiler_family_name(CompilerFamily fam) {
@@ -1253,6 +1258,9 @@ static void probe_compiler(const char *bin, CompilerInfo *out) {
     out->available = true;
     if (contains_ci(out->version_line, "clang")) {
         out->family = CC_FAMILY_CLANG;
+#ifdef _WIN32
+        out->clang_msvc_target = contains_ci(cap, "windows-msvc");
+#endif
     } else if (contains_ci(out->version_line, "tinycc") || contains_ci(out->version_line, "tcc")) {
         out->family = CC_FAMILY_TCC;
     } else if (contains_ci(out->version_line, "gcc") ||
@@ -1290,6 +1298,10 @@ static bool detect_primary_compiler(const char *override_cc, CompilerInfo *out) 
 
     {
         static const char *const CANDS[] = {
+#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64))
+            /* Prefer the native GNU ABI even when an MSVC-targeting clang is on PATH. */
+            "aarch64-w64-mingw32-clang.exe",
+#endif
             "cc", "clang", "gcc", "tcc"
 #ifdef _WIN32
             , "cl"
@@ -1536,14 +1548,15 @@ static bool cc_compile_logged(
     const char *argv[BOOTSTRAP_MAX_ARGV];
     char inc_arg[BOOTSTRAP_PATH_CAP + 4u];
     char msvc_out[BOOTSTRAP_PATH_CAP + 8u];
+    char msvc_obj_dir[BOOTSTRAP_PATH_CAP + 8u];
     size_t argc = 0u;
     size_t i;
     int rc = -1;
 
     /* Reserve the fixed arguments, including the terminator, before copying
-     * either variable-length list. The longest form has eight fixed slots. */
-    if (source_count == 0u || source_count > BOOTSTRAP_MAX_ARGV - 8u ||
-        extra_flag_count > BOOTSTRAP_MAX_ARGV - 8u - source_count) {
+     * either variable-length list. Windows Clang links with three extra flags. */
+    if (source_count == 0u || source_count > BOOTSTRAP_MAX_ARGV - 11u ||
+        extra_flag_count > BOOTSTRAP_MAX_ARGV - 11u - source_count) {
         (void)fprintf(stderr, "error[cc]: invalid argument count for '%s'\n", out_path);
         if (cache != NULL) { cache->error = true; }
         return false;
@@ -1554,11 +1567,22 @@ static bool cc_compile_logged(
         argv[argc++] = "/nologo";
         /* /TC would also treat .o linker inputs as C sources. */
         if (compile_only) { argv[argc++] = "/TC"; }
+        argv[argc++] = "/Zc:preprocessor";
         argv[argc++] = (strcmp(opt_flag, "-O0") == 0) ? "/Od" : "/O2";
         if (compile_only) {
             argv[argc++] = "/c";
             n = snprintf(msvc_out, sizeof(msvc_out), "/Fo%s", out_path);
         } else {
+            /* /Fe only moves the binary. Keep cl's intermediate objects beside it. */
+            const char *slash = strrchr(out_path, '/');
+            const char *backslash = strrchr(out_path, '\\');
+            if (backslash != NULL && (slash == NULL || backslash > slash)) { slash = backslash; }
+            if (slash != NULL) {
+                n = snprintf(msvc_obj_dir, sizeof(msvc_obj_dir), "/Fo%.*s\\",
+                             (int)(slash - out_path), out_path);
+                if (n < 0 || (size_t)n >= sizeof(msvc_obj_dir)) { return false; }
+                argv[argc++] = msvc_obj_dir;
+            }
             n = snprintf(msvc_out, sizeof(msvc_out), "/Fe%s", out_path);
         }
         if (n < 0 || (size_t)n >= sizeof(msvc_out)) { return false; }
@@ -1573,6 +1597,10 @@ static bool cc_compile_logged(
         }
         for (i = 0u; i < source_count; i += 1u) {
             argv[argc++] = sources[i];
+        }
+        if (!compile_only) {
+            argv[argc++] = "/link";
+            argv[argc++] = "/STACK:" BOOTSTRAP_WINDOWS_STACK_RESERVE;
         }
         argv[argc] = NULL;
     } else {
@@ -1595,7 +1623,18 @@ static bool cc_compile_logged(
         for (i = 0u; i < source_count; i += 1u) {
             argv[argc++] = sources[i];
         }
-#ifndef _WIN32
+#ifdef _WIN32
+        if (!compile_only && cc->clang_msvc_target) {
+            argv[argc++] = "-Wl,/STACK:" BOOTSTRAP_WINDOWS_STACK_RESERVE;
+            argv[argc++] = "-Wl,/DEFAULTLIB:bcrypt.lib";
+            argv[argc++] = "-Wl,/DEFAULTLIB:synchronization.lib";
+        } else if (!compile_only && (cc->family == CC_FAMILY_CLANG || cc->family == CC_FAMILY_GCC)) {
+            argv[argc++] = "-Wl,--stack," BOOTSTRAP_WINDOWS_STACK_RESERVE;
+            /* GNU-style linkers need the Windows bridge's imports after the objects. */
+            argv[argc++] = "-lbcrypt";
+            argv[argc++] = "-lsynchronization";
+        }
+#else
         if (!compile_only) { argv[argc++] = "-lm"; }
 #endif
         argv[argc++] = "-o";
@@ -2343,8 +2382,13 @@ static int compile_worker(void *ctx, size_t index, FILE *output) {
             if (!os_spawn_capture(task->mblaze_argv, false, NULL, 0u, NULL, &rc,
                                   false, task->mb_log) || !os_is_file(task->c_path)) {
                 if (rc <= 0 || rc >= 126) {
+#ifdef _WIN32
+                    (void)fprintf(stderr, "error[parallel]: mblaze failed producing '%s' (exit 0x%08x)\n",
+                                  task->c_path, (unsigned int)rc);
+#else
                     (void)fprintf(stderr, "error[parallel]: mblaze failed producing '%s' (exit %d)\n",
                                   task->c_path, rc);
+#endif
                     return 1;
                 }
                 report.mblaze_ms = elapsed_ms_since(start_ms);
@@ -2630,7 +2674,7 @@ static bool audit_object_collisions(const ParallelCompileTask *tasks, size_t cou
                                     size_t *collisions) {
 #ifndef _WIN32
     ObjectSymbol *symbols = NULL;
-    size_t used = 0u, cap = 0u, i;
+    size_t used = 0u, i;
     const size_t capture_cap = 4u * 1024u * 1024u;
     char *capture = (char *)malloc(capture_cap);
 #endif
@@ -2649,6 +2693,7 @@ static bool audit_object_collisions(const ParallelCompileTask *tasks, size_t cou
     ok = true;
     goto cleanup;
 #else
+    size_t cap = 0u;
     if (capture == NULL) { goto cleanup; }
     for (i = 0u; i < count; i += 1u) {
         const char *args[] = {"nm", "-g", "-P", tasks[i].o_path, NULL};
@@ -3066,6 +3111,34 @@ static bool write_binary_file(const char *path, const uint8_t *data, size_t len)
     }
     return cache_commit(tmp, path);
 }
+
+#ifdef _WIN32
+/* MSVC may reject empty structs and Clang's MSVC ABI may give them storage.
+ * Test the generated representation before compiling the full workspace. */
+static bool check_stage1_layout(const CompilerInfo *cc, const char *dir) {
+    static const char probe[] =
+        "typedef struct PhantomData {} PhantomData;\n"
+        "typedef char require_zero_size[sizeof(PhantomData) == 0 ? 1 : -1];\n";
+    char source[BOOTSTRAP_PATH_CAP], object[BOOTSTRAP_PATH_CAP];
+    const char *sources[] = {source};
+    bool ok;
+    if (!path_join2(source, sizeof(source), dir, "stage1_layout.c") ||
+        !path_join2(object, sizeof(object), dir, "stage1_layout.obj") ||
+        !clear_stage_output(source) || !clear_stage_output(object) ||
+        !write_binary_file(source, (const uint8_t *)probe, sizeof(probe) - 1u)) {
+        return false;
+    }
+    ok = cc_compile(cc, "-O0", true, NULL, sources, 1u, object);
+    (void)clear_stage_output(source);
+    (void)clear_stage_output(object);
+    if (!ok) {
+        (void)fprintf(stderr, "error[stage1]: '%s' failed the zero-size PhantomData layout check. "
+                      "Set CC to the LLVM-MinGW clang.exe for your architecture or pass --cc.\n",
+                      cc->bin);
+    }
+    return ok;
+}
+#endif
 
 static bool emit_and_verify_hop_chain(
     const char *out_path,
@@ -4596,6 +4669,13 @@ int main(int argc, char **argv) {
         (void)printf("\nSTAGE-0 COMPLETE: %s (sha256: %s)\n", stage0_bin, stage0_sha);
         return 0;
     }
+
+#ifdef _WIN32
+    if ((cfg.stage1_live || cfg.stage1_bin_override == NULL) &&
+        !check_stage1_layout(&cc, stage0_dir)) {
+        return 1;
+    }
+#endif
 
     if (cfg.stage1_live) {
         if (!run_stage1_live(&cfg, &cc, stage0_bin, stage0_dig)) {

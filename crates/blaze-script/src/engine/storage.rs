@@ -56,7 +56,17 @@ fn copy_tree(source: &Path, target: &Path) -> std::io::Result<()> {
             let to = into.join(entry.file_name());
             if kind.is_symlink() {
                 let link = std::fs::read_link(entry.path())?;
+                #[cfg(unix)]
                 std::os::unix::fs::symlink(&link, &to)?;
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::{FileTypeExt, symlink_dir, symlink_file};
+                    if kind.is_symlink_dir() {
+                        symlink_dir(&link, &to)?;
+                    } else {
+                        symlink_file(&link, &to)?;
+                    }
+                }
             } else if kind.is_dir() {
                 pending.push((entry.path(), to));
             } else if kind.is_file() {

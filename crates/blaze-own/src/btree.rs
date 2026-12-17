@@ -639,6 +639,10 @@ const MOST_DETACHED: usize = 2 * MOST_HEIGHT + 1;
 struct Detached<K, V>(FixedVec<(Node<K, V>, usize), MOST_DETACHED>);
 
 impl<K, V> Detached<K, V> {
+    fn new() -> Self {
+        Detached(FixedVec::<(Node<K, V>, usize), MOST_DETACHED>::new())
+    }
+
     fn push(&mut self, node: Node<K, V>, height: usize) {
         assert!(self.0.push((node, height)).is_ok(), "detached more than one tree path");
     }
@@ -1565,7 +1569,7 @@ impl<K, V, A: Allocator> BTreeMap<K, V, A> {
             (gap.leaf, entry)
         };
         self.len -= 1;
-        let mut dead = Detached(FixedVec::new());
+        let mut dead = Detached::<K, V>::new();
         self.rebalance(leaf, &mut dead);
         dead.free(&*self.alloc);
         entry
@@ -1944,8 +1948,8 @@ impl<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
         right.len = moved;
         self.len -= moved;
         drop(spares);
-        let mut dead_self = Detached(FixedVec::new());
-        let mut dead_right = Detached(FixedVec::new());
+        let mut dead_self = Detached::<K, V>::new();
+        let mut dead_right = Detached::<K, V>::new();
         self.fix_right_border(&mut dead_self);
         #[cfg(test)]
         {
@@ -2547,7 +2551,7 @@ impl<K, V, A: Allocator> IntoIter<K, V, A> {
         if self.left == 0 {
             return None;
         }
-        let mut dead = Detached(FixedVec::new());
+        let mut dead = Detached::<K, V>::new();
         let (front, _) = self.ends.as_mut()?;
         let (mut node, mut idx, mut height) = (front.leaf, front.idx, 0);
         // SAFETY: `left` entries remain between `front` and `back`; every node climbed out of
@@ -2576,7 +2580,7 @@ impl<K, V, A: Allocator> IntoIter<K, V, A> {
         if self.left == 0 {
             return None;
         }
-        let mut dead = Detached(FixedVec::new());
+        let mut dead = Detached::<K, V>::new();
         let (_, back) = self.ends.as_mut()?;
         let (mut node, mut idx, mut height) = (back.leaf, back.idx, 0);
         while idx == 0 {
@@ -2602,7 +2606,7 @@ impl<K, V, A: Allocator> IntoIter<K, V, A> {
     fn free_rest(&mut self) {
         let Some((front, _)) = self.ends.take() else { return };
         let (mut node, mut height) = (front.leaf, 0);
-        let mut dead = Detached(FixedVec::new());
+        let mut dead = Detached::<K, V>::new();
         loop {
             // SAFETY: the remaining spine nodes are owned by `self` and hold no entries.
             let up = unsafe { node.raw_parent() };

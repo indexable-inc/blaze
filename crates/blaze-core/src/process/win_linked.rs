@@ -68,6 +68,15 @@ pub struct DeadlinePipe {
 }
 
 impl DeadlinePipe {
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) fn ready(&self) -> Result<bool, ChannelError> {
+        match peek_pipe_available(self.handle.handle()) {
+            Ok(n) => Ok(n != 0),
+            Err(err) if matches!(err.code(), ERROR_BROKEN_PIPE | ERROR_HANDLE_EOF) => Ok(true),
+            Err(err) => Err(ChannelError::Os { op: ChannelOp::Wait, os: i32::from_ne_bytes(err.code().to_ne_bytes()) }),
+        }
+    }
+
     /// Wraps an owned non-inheritable read-end pipe handle.
     pub fn new(handle: OwnedHandle, what: &'static str) -> DeadlinePipe {
         DeadlinePipe { handle, what }
@@ -463,6 +472,103 @@ fn validate_command(command: &Command) -> Result<(), LinkError> {
 /// Starts `command` as a linked Windows child bound to a `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`
 /// Job Object with explicit standard streams and zero leaked parent handles.
 pub fn start_run(command: &Command, link: &RunLink<'_>) -> Result<Started, LinkError> {
+    start_with(command, link, None, Launch::Ordinary)
+}
+
+enum Launch {
+    Ordinary,
+    #[cfg(target_arch = "aarch64")]
+    ConfinedTest,
+}
+
+/// Start with a private duplex channel independent of the three standard streams.
+/// The caller cannot supply, override or duplicate our handle token.
+#[cfg(target_arch = "aarch64")]
+pub fn start_served(command: Command, link: &RunLink<'_>) -> Result<(Started, crate::win_channel::Channel), LinkError> {
+    served(command, link, Launch::Ordinary)
+}
+
+/// One self-contained test, with no inherited console, PATH search, filesystem grants or
+/// AppContainer capabilities. The caller supplies only the test's own environment and a fresh
+/// private working directory. Nothing grants the guest permission to write there.
+#[cfg(target_arch = "aarch64")]
+pub fn start_served_test(
+    mut command: Command,
+    link: &RunLink<'_>,
+) -> Result<(Started, crate::win_channel::Channel), LinkError> {
+    use std::path::{Component, Prefix};
+    let local = |path: &Path| {
+        path.is_absolute() && matches!(path.components().next(),
+            Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
+    };
+    if !local(&command.program)
+        || !local(&command.dir)
+        || link.streams != Streams::PIPED
+        || command.env.iter().any(|(name, _)| {
+            name.to_str().is_none_or(|s| matches!(s.to_uppercase().as_str(), "LOCALAPPDATA" | "TEMP" | "TMP"))
+        })
+    {
+        return Err(refuse_command(&command, LinkOp::Spawn, i32::from_ne_bytes(ERROR_INVALID_PARAMETER.to_ne_bytes())));
+    }
+    // CreateProcessW requires LOCALAPPDATA in the explicit environment to construct the
+    // package-local LOCALAPPDATA, TEMP and TMP. Never copy the parent's environment here.
+    command.env.push((OsString::from("LOCALAPPDATA"), OsString::from(command.dir.as_os_str())));
+    served(command, link, Launch::ConfinedTest)
+}
+
+#[cfg(target_arch = "aarch64")]
+fn served(
+    mut command: Command,
+    link: &RunLink<'_>,
+    launch: Launch,
+) -> Result<(Started, crate::win_channel::Channel), LinkError> {
+    use crate::win_channel::{WINDOWS_CHANNEL_VAR, pair};
+    validate_command(&command)?;
+    for (name, _) in &command.env {
+        if name.to_str().is_none_or(|s| s.to_uppercase() == WINDOWS_CHANNEL_VAR) {
+            return Err(refuse_command(&command, LinkOp::Spawn, i32::from_ne_bytes(ERROR_INVALID_PARAMETER.to_ne_bytes())));
+        }
+    }
+    let (parent, ends, token) = pair(PIPE_BUF)
+        .map_err(|why| refuse_command(&command, LinkOp::NoPipe, i32::from_ne_bytes(why.code().to_ne_bytes())))?;
+    command.env.push((OsString::from(WINDOWS_CHANNEL_VAR), token));
+    let started = start_with(&command, link, Some(ends), launch)?;
+    Ok((started, parent))
+}
+
+/// Windows requires a registered package SID even for a single LPAC launch. Use a fresh
+/// 128-bit random name, never join an existing profile, and delete it before guest code runs.
+#[cfg(target_arch = "aarch64")]
+fn spawn_test(
+    spec: SpawnStdio<'_>,
+    job: &JobObject,
+) -> Result<blaze_sys::windows::SpawnedProcess, WinError> {
+    use blaze_sys::windows::{confine::AppContainerSid, security::process_prng, threading::spawn_with_lpac};
+    let mut random = [0u8; 32];
+    process_prng(&mut random)?;
+    let mut units = [0u16; 39];
+    for (unit, &byte) in units.iter_mut().zip(b"blaze.") {
+        *unit = u16::from(byte);
+    }
+    for (unit, &byte) in units.iter_mut().skip(6).zip(&random) {
+        *unit = u16::from(b'a' + (byte & 15));
+    }
+    let name = WideCStr::new(&units).ok_or(WinError(ERROR_INVALID_PARAMETER))?;
+    let sid = AppContainerSid::create_profile(name, name, name, &[])?;
+    let spawned = spawn_with_lpac(spec, &sid, job);
+    // Delete even on creation failure. userenv specifies repeating a failed deletion to
+    // finish partial cleanup. If that fails, return without resuming: closing our sole job
+    // handle kills the suspended process already assigned by JOB_LIST.
+    AppContainerSid::delete_profile(name).or_else(|_| AppContainerSid::delete_profile(name))?;
+    spawned
+}
+
+fn start_with(
+    command: &Command,
+    link: &RunLink<'_>,
+    channel: Option<[OwnedHandle; 2]>,
+    launch: Launch,
+) -> Result<Started, LinkError> {
     validate_command(command)?;
     // On Windows the Job Object with `KILL_ON_JOB_CLOSE` enforces kernel-level parent-death
     // cleanup for all `ParentDeath` modes.
@@ -499,16 +605,20 @@ pub fn start_run(command: &Command, link: &RunLink<'_>) -> Result<Started, LinkE
 
     let streams = prepare_streams(command, link.streams)?;
 
-    let job = JobObject::create_with_limits(JobLimits {
-        kill_on_close: true,
-        die_on_unhandled_exception: true,
-        active_process_limit: None,
-        job_memory_limit: None,
-        process_memory_limit: None,
-        job_time_limit_100ns: None,
-        restrict_ui: false,
-    })
-    .map_err(map_win)?;
+    let limits = match launch {
+        Launch::Ordinary => JobLimits {
+            kill_on_close: true,
+            die_on_unhandled_exception: true,
+            active_process_limit: None,
+            job_memory_limit: None,
+            process_memory_limit: None,
+            job_time_limit_100ns: None,
+            restrict_ui: false,
+        },
+        #[cfg(target_arch = "aarch64")]
+        Launch::ConfinedTest => JobLimits::confined(1, 1 << 30),
+    };
+    let job = JobObject::create_with_limits(limits).map_err(map_win)?;
 
     let mut flags = CREATE_SUSPENDED;
     if link.own_group {
@@ -540,24 +650,40 @@ pub fn start_run(command: &Command, link: &RunLink<'_>) -> Result<Started, LinkE
         None
     };
 
-    let spawned = spawn_with_stdio(SpawnStdio {
+    let all_handles;
+    let inherit_handles = if let Some([read, write]) = &channel {
+        all_handles = [std_handles[0], std_handles[1], std_handles[2], read.handle(), write.handle()];
+        all_handles.as_slice()
+    } else {
+        std_handles.as_slice()
+    };
+    let spec = SpawnStdio {
         application,
         command_line: cmd_line.as_mut_slice(),
         environment: Some(env_block.as_slice()),
         current_dir,
         flags,
         std_handles: Some(std_handles),
-        inherit_handles: &std_handles,
-    })
-    .map_err(map_win)?;
+        inherit_handles,
+    };
+    let spawned = match launch {
+        Launch::Ordinary => spawn_with_stdio(spec),
+        #[cfg(target_arch = "aarch64")]
+        Launch::ConfinedTest => spawn_test(spec, &job),
+    }.map_err(map_win)?;
 
+    // Close our child-end copies before resuming the process, including
+    // on all the job assignment and thread resumption failure paths.
+    drop(channel);
     // Drop the parent's copies of child stdio handles immediately so the child holds the sole
     // write ends of stdout/stderr pipes.
     drop(streams.child_in);
     drop(streams.child_out);
     drop(streams.child_err);
 
-    if let Err(err) = job.assign_process(spawned.process.handle()) {
+    if matches!(launch, Launch::Ordinary)
+        && let Err(err) = job.assign_process(spawned.process.handle())
+    {
         if let Err(term_err) = terminate_process(spawned.process.handle(), KILL_EXIT_CODE) {
             let _ = term_err;
         }
@@ -742,6 +868,48 @@ mod tests {
             panic!("cmd.exe still running");
         };
         assert_eq!(exit, Exit::Exited(259));
+    }
+
+    #[test]
+    fn windows_linked_wait_preserves_the_full_exit_code() {
+        let clock = Monotonic::new();
+        let link = RunLink {
+            own_group: false,
+            streams: Streams { stdin: Input::Null, stdout: Output::Null, stderr: Output::Null },
+            arg0: None,
+            parent_death: ParentDeath::Kernel,
+        };
+        let system = PathBuf::from(std::env::var_os("SystemRoot").expect("Windows system root"));
+        for (text, expected) in [("0", 0), ("256", 256), ("259", 259)] {
+            let mut command = cmd(&["/D", "/C", "exit", "/B", text]);
+            command.program = system.join("System32").join("cmd.exe");
+            let child = start_run(&command, &link).expect("cmd.exe starts").child;
+            let bound = Deadline::after(clock.now(), Duration::from_secs(10));
+            let Waited::Ended(exit) = child.wait_until_on(bound, &clock).expect("wait") else {
+                panic!("cmd.exe still running");
+            };
+            assert_eq!(exit, Exit::Exited(expected));
+        }
+    }
+
+    #[test]
+    fn windows_linked_terminate_keeps_a_completed_259() {
+        let mut command = cmd(&["/D", "/C", "exit", "/B", "259"]);
+        command.program = PathBuf::from(std::env::var_os("SystemRoot").expect("Windows system root"))
+            .join("System32").join("cmd.exe");
+        for own_group in [false, true] {
+            let link = RunLink {
+                own_group,
+                streams: Streams { stdin: Input::Null, stdout: Output::Null, stderr: Output::Null },
+                arg0: None,
+                parent_death: ParentDeath::Kernel,
+            };
+            let child = start_run(&command, &link).expect("cmd.exe starts").child;
+            assert!(matches!(wait_for_single_object(child.process.handle(), 10_000), Ok(Wait::Signaled)));
+            child.terminate().expect("already ended");
+            let exit = if own_group { child.kill_group() } else { child.kill_now() };
+            assert_eq!(exit.expect("already ended"), Exit::Exited(259));
+        }
     }
 
     #[test]

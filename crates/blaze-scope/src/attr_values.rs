@@ -37,7 +37,7 @@ use blaze_expand::{
     Call, CallKind, CallSite, Delim, Eager, ExpandCx, ExpandError, Expanded, Failed, Inside, LexError, LitKind, NestedKind, ReadAnswer,
     ReadKind, StreamError, TokenKind, TokenStream, attr_literal, call_key, expand, lex, write_token, write_tokens,
 };
-use blaze_hash::HashSet;
+use blaze_hash::{HashMap, HashSet};
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
 use blaze_own::blaze_int::idx;
 use blaze_own::cap::String;
@@ -49,7 +49,7 @@ use crate::asked::Question;
 use crate::crate_scope::Dep;
 use crate::names::{PathError, RootRead, ScopeRead, TraitEntry, VariantHit, Why, World, Written, variant_in};
 use crate::nested_input::{CallTokens, NestedInputError};
-use crate::resolve::{Built, CrateNames, definition_of, eager_limit};
+use crate::resolve::{At, Built, CrateNames, definition_of, eager_limit};
 use crate::task::{Loc, to_fn_macro_path_head};
 
 /// One attribute value written as a macro call, as the lowering found it.
@@ -106,6 +106,8 @@ pub fn is_call(expr: &str) -> bool {
 /// Why a value is no symbol.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ValueWhy<'a> {
+    /// An active Windows raw-dylib declaration could not name a DLL.
+    RawDylib(&'static str),
     /// The value's text did not lex.
     Tokens { lex: LexError },
     /// The value's tokens, a range of the expansion that wrote the item, did not copy.
@@ -145,6 +147,7 @@ pub enum ValueWhy<'a> {
 impl fmt::Display for ValueWhy<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            ValueWhy::RawDylib(why) => f.write_str(why),
             ValueWhy::Tokens { lex } => write!(f, "the value did not lex: {lex}"),
             ValueWhy::Input { error } => write!(f, "the value's tokens did not copy out of the expansion that wrote the item: {error}"),
             ValueWhy::Nested(error) => write!(f, "{error}"),
@@ -179,6 +182,9 @@ pub struct ValueRefused<'a> {
 
 impl fmt::Display for ValueRefused<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let ValueWhy::RawDylib(why) = self.why {
+            return write!(f, "raw-dylib import `{}` on item {:x}: {why}", self.form, self.item);
+        }
         write!(
             f,
             "#[{} = ..] on item {:x}: {} (the last form reached: `{}`; the Reference, \"Meta Item Attribute Syntax\": a value must macro-expand to a literal)",
@@ -211,10 +217,45 @@ pub fn row<'r, 'a>(rows: &'r [ValueRow<'a>], item: ItemKey, attr: &str) -> Optio
     rows.binary_search_by(|r| (r.item, r.attr).cmp(&(item, attr))).ok().map(|i| &rows[i])
 }
 
-/// The attributes whose value may be written as a macro call and is kept as a row, in the
-/// order of their byte in the items record's value table (crate::items_record::values): the
-/// strings' own order, so the record's rows and [`row`]'s sort alike.
-pub const ATTRS: [&str; 2] = ["export_name", "link_name"];
+/// The names kept in the value table, in byte order so the record and [`row`] sort alike.
+/// `raw_dylib` is the enclosing extern block's DLL, independent of the imported symbol's name.
+pub const ATTRS: [&str; 3] = ["export_name", "link_name", "raw_dylib"];
+
+/// Read the active declaration selected by [`crate::task::item_attrs`]. Both module-level
+/// and block-local declarations use this parser, including the verbatim filename rule.
+pub fn raw_dylib_name<'a>(declaration: Result<&str, &'static str>, alloc: Bump<'a>) -> Result<&'a str, &'static str> {
+    use crate::task::{SplitTop, attr_string, head};
+    let mut name = None;
+    let mut kind = false;
+    let mut verbatim = None;
+    for field in SplitTop::new(declaration?) {
+        let value = attr_string(field.trim()).0.ok_or("expected a string literal in the link declaration")?;
+        match head(field) {
+            "kind" if !kind && value == "raw-dylib" => kind = true,
+            "name" if name.is_none() => name = Some(value),
+            "modifiers" if verbatim.is_none() => match value {
+                "+verbatim" => verbatim = Some(true),
+                "-verbatim" => verbatim = Some(false),
+                _ => return Err("unsupported link modifiers"),
+            },
+            _ => return Err("unsupported or duplicate link option"),
+        }
+    }
+    if !kind {
+        return Err("missing raw-dylib kind");
+    }
+    let dll = name.ok_or("missing DLL name")?;
+    if matches!(dll, "" | "." | "..") || dll.bytes().any(|b| matches!(b, b'!' | b'\\' | b'/' | b':' | 0)) {
+        return Err("expected a DLL basename");
+    }
+    if verbatim == Some(true) || dll.get(dll.len().saturating_sub(4)..).is_some_and(|s| s.eq_ignore_ascii_case(".dll")) {
+        return Ok(alloc.alloc_str(dll));
+    }
+    let mut filename = GuardedString::with_capacity_in(dll.len() + 4, alloc.alloc());
+    filename.push_str(dll);
+    filename.push_str(".dll");
+    Ok(alloc.alloc_str(filename.as_str()))
+}
 
 /// A row's refusal as a reader gets it: the solve's own typed refusal, or the words the
 /// crate's items record keeps of it (its `Display`, written once with the record).
@@ -278,7 +319,58 @@ pub(crate) fn value_rows<'a, C: ExpandCx>(
         rows.push(row);
         i = end;
     }
+    if own.cfg.eval("windows") == Some(true) {
+        let before = rows.len();
+        raw_dylib_rows(own, &mut rows, alloc);
+        if rows.len() != before {
+            rows.sort_unstable_by(|a, b| (a.item, a.attr).cmp(&(b.item, b.attr)));
+        }
+    }
     rows
+}
+
+type BlockDlls<'a> = HashMap<(At, blaze_surface::ItemIndex), Result<Option<&'a str>, &'static str>, Alloc<'a>>;
+
+/// Only active items are in the text table. Resolve a macro's enclosing block through
+/// its call sites, and parse each block's cfg-selected attributes once, even for large
+/// system bindings with hundreds of declarations.
+fn raw_dylib_rows<'a>(own: &CrateNames<'a>, rows: &mut GuardedVec<'a, ValueRow<'a>>, alloc: Bump<'a>) {
+    let mut blocks = BlockDlls::new_in(alloc.alloc());
+    for (&item, (text, at)) in own.tables.texts.iter() {
+        let attr = "raw_dylib";
+        let value = match raw_dylib_of(own, *at, text, &mut blocks, alloc) {
+            Ok(None) => continue,
+            Ok(Some(dll)) => Ok(dll),
+            Err(why) => Err(ValueRefused { item, attr, why: ValueWhy::RawDylib(why), form: text.name.unwrap_or("<unnamed>") }),
+        };
+        rows.push(ValueRow { item, attr, value, reads: &[] });
+    }
+}
+
+fn raw_dylib_of<'a>(
+    own: &CrateNames<'a>,
+    at: At,
+    text: &crate::task::ItemText<'a>,
+    blocks: &mut BlockDlls<'a>,
+    alloc: Bump<'a>,
+) -> Result<Option<&'a str>, &'static str> {
+    use blaze_surface::ItemDetail;
+    let (_, outline) = own.outline_at(at).ok_or("missing declaration outline")?;
+    if !matches!(outline.item(text.item).detail, ItemDetail::Fn { .. } | ItemDetail::Static { .. }) {
+        return Ok(None);
+    }
+    let Some(site) = own.foreign_block_site(at, text.item)? else { return Ok(None) };
+    if let Some(&answer) = blocks.get(&site) {
+        return answer;
+    }
+    let (whole, tree) = own.outline_at(site.0).ok_or("missing extern block outline")?;
+    let attrs = crate::task::item_attrs(&own.cfg, tree, tree.item(site.1), whole, alloc.alloc());
+    let answer = match attrs.raw_dylib {
+        Some(decl) if attrs.cfg_ok => raw_dylib_name(decl, alloc).map(Some),
+        _ => Ok(None),
+    };
+    blocks.insert(site, answer);
+    answer
 }
 
 /// One site's row.
@@ -972,6 +1064,10 @@ mod tests {
 
     /// Solve the source fragments in order as crate `ring` of package version `version`.
     fn solved(parts: &[&str], version: &'static str) -> &'static CrateNames<'static> {
+        solved_cfg(parts, version, &[])
+    }
+
+    fn solved_cfg(parts: &[&str], version: &'static str, cfg: &'static [(&'static str, Option<&'static str>)]) -> &'static CrateNames<'static> {
         let bump = crate::tests::SyncFrame::leaked();
         let arena = blaze_own::Arena::of(bump);
         let source = arena.put_str(&parts.concat());
@@ -999,7 +1095,7 @@ mod tests {
             shown_from: "/ring/",
             features: &[],
             deps: &[],
-            cfg: &[],
+            cfg,
             #[cfg(feature = "build-script")]
             script: None,
         };
@@ -1193,6 +1289,53 @@ mod tests {
         u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
     }
 
+    #[cfg(feature = "records")]
+    const WINDOWS: &[(&str, Option<&str>)] = &[("windows", None)];
+
+    #[cfg(feature = "records")]
+    #[test]
+    fn raw_dylib_survives_cfg_macro_parents_and_the_items_record() {
+        let text = r#"#![no_core]
+            macro_rules! declare { () => { fn nested(); } }
+            #[cfg_attr(windows, link(name = "first", kind = "raw-dylib"))]
+            #[cfg_attr(unix, link(name = "unused", kind = "raw-dylib"))]
+            extern "system" {
+                #[link_name = "external"] fn renamed();
+                static VALUE: u8;
+                declare!();
+            }
+            #[link(kind = "raw-dylib", modifiers = "+verbatim", name = "other.drv")]
+            extern "C" { fn driver(); }
+            #[link(name = "ordinary")] extern "C" { fn plain(); }
+        "#;
+        let c = solved_cfg(&[text], "1.0.0", WINDOWS);
+        let (_, record) = items_record_of(c);
+        for (name, dll) in [("renamed", "first.dll"), ("VALUE", "first.dll"), ("nested", "first.dll"), ("driver", "other.drv")] {
+            let key = key_named(c, name);
+            assert_eq!(row(&c.values, key, "raw_dylib").map(|r| r.value), Some(Ok(dll)), "{name}");
+            assert_eq!(record.attr_value(key, "raw_dylib").ok(), Some(Some(Ok(dll))), "{name}");
+        }
+        assert_eq!(record.attr_value(key_named(c, "plain"), "raw_dylib").ok(), Some(None));
+        assert!(solved(&[text], "1.0.0").values.iter().all(|r| r.attr != "raw_dylib"));
+    }
+
+    #[cfg(feature = "records")]
+    #[test]
+    fn raw_dylib_rejects_malformed_names_in_the_solve_and_record() {
+        let c = solved_cfg(&[r#"#![no_core]
+            #[link(kind = "raw-dylib", name = "bad/path")] extern "C" { fn bad(); }
+            #[link(kind = "raw-dylib", name = "first", name = "second")] extern "C" { fn duplicate(); }
+            #[link(kind = "raw-dylib", name = "OTHER.DLL")] extern "C" { fn good(); }
+        "#], "1.0.0", WINDOWS);
+        let (_, record) = items_record_of(c);
+        for name in ["bad", "duplicate"] {
+            let key = key_named(c, name);
+            assert!(matches!(row(&c.values, key, "raw_dylib").map(|r| r.value), Some(Err(ValueRefused { why: ValueWhy::RawDylib(_), .. }))));
+            assert!(matches!(record.attr_value(key, "raw_dylib"), Ok(Some(Err(_)))));
+        }
+        assert_eq!(record.attr_value(key_named(c, "good"), "raw_dylib").ok(), Some(Some(Ok("OTHER.DLL"))));
+    }
+
     /// (g) What outlives the solve is a record (rule 51): ring's value row, written into the
     /// crate's items record and read back from it (`ItemsRecord::attr_value`, what front2's
     /// `Records::attr_value` answers with, one call), is the solve's answer: the same string;
@@ -1254,6 +1397,14 @@ mod tests {
         let plain = item_cell(zero, p);
         assert!(plain.is_some(), "`plain` has an `Item` cell");
         assert_eq!(plain, item_cell(one, p), "an item with no row keeps its cell");
+
+        let first = solved_cfg(&[r#"#![no_core] #[link(kind = "raw-dylib", name = "first")] extern "C" { fn load(); }"#], "1.0.0", WINDOWS);
+        let other = solved_cfg(&[r#"#![no_core] #[link(kind = "raw-dylib", name = "other")] extern "C" { fn load(); }"#], "1.0.0", WINDOWS);
+        let load = key_named(first, "load");
+        assert_eq!(load, key_named(other, "load"));
+        let (was, now) = (item_cell(first, load), item_cell(other, load));
+        assert!(was.is_some() && now.is_some());
+        assert_ne!(was, now, "changing only the extern block's DLL invalidates a declaration's cell");
     }
 
     /// (i) A crate with no value written as a call writes no value section: both header fields

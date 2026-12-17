@@ -458,7 +458,7 @@ fn traits_from<'a, 'w, N: Name, W: World<N>>(
         Visibility::Crate(k) => cut < chain.len() && k == head.krate,
         Visibility::Restricted(m) => positions.0.get(&m).map_or(false, |&i| i >= cut),
     };
-    let mut buckets = GuardedVec::new_in(alloc);
+    let mut buckets: GuardedVec<'a, Option<usize>> = GuardedVec::new_in(alloc);
     buckets.resize(chain.len() + 1, None::<usize>);
     let mut active = Heap4::new_in(alloc);
     let mut pending: GuardedVec<'a, (ItemKey, Option<usize>)> = GuardedVec::new_in(alloc);
@@ -479,14 +479,14 @@ fn traits_from<'a, 'w, N: Name, W: World<N>>(
         }
         let mut bindings = guard(Map::<(ItemKey, &'w str), Option<(ItemKey, Visibility)>>::new(), alloc);
         let mut blockers = guard(Map::<&'w str, Option<ItemKey>>::new(), alloc);
-        let mut named = GuardedVec::new_in(alloc);
+        let mut named: GuardedVec<'a, (ItemKey, &'w str, ItemKey)> = GuardedVec::new_in(alloc);
         // Walk once for all traits. Only spellings with a possible shadow need
         // a separate reachability query. Stop at the first direct binding on
         // each route, so a blocker on one arm cannot hide a diamond's other arm.
         // Each module's edges and ancestry are read once. Cache the widest
         // outgoing cut and only narrow it on a shadow-sensitive replay.
         let mut routes = guard(Map::<ItemKey, (usize, usize, usize)>::new(), alloc);
-        let mut edges = GuardedVec::new_in(alloc);
+        let mut edges: GuardedVec<'a, (ItemKey, Visibility)> = GuardedVec::new_in(alloc);
         let mut seen = guard(Map::<ItemKey, Option<&'w str>>::new(), alloc);
         let unbounded = PathError { module: caller, at: 0, why: Why::Unbounded };
         // Each distinct disputed spelling earns a small walk. Larger walks
@@ -602,7 +602,7 @@ fn traits_from<'a, 'w, N: Name, W: World<N>>(
             }
             Ok(())
         };
-        let mut queries = GuardedVec::new_in(alloc);
+        let mut queries: GuardedVec<'a, &'w str> = GuardedVec::new_in(alloc);
         walk(None, &mut queries, &mut out)?;
         queries.sort_unstable();
         queries.dedup();
@@ -757,8 +757,8 @@ pub(crate) fn in_source<N: Name, W: World<N>>(
                 let found = hit.and_then(|v| fits(v, self.ns));
                 return Ok(Node::Value(found.map(|def| Passed { def, vis: Visibility::Public, state: BindingState::Determined })));
             }
-            let scope = world.scope(source.key).ok_or(missing)?;
-            if let Some(b) = scope.get(self.ns, self.name)? {
+            let scope: W::Scope<'w> = world.scope(source.key).ok_or(missing)?;
+            if let Some(b) = ScopeRead::get(scope, self.ns, self.name)? {
                 return Ok(Node::Value(Some(Passed { def: b.def, vis: b.vis, state: b.state })));
             }
             let chain = world.chain(source.key).ok_or(missing)?;

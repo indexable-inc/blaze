@@ -1,0 +1,17 @@
+[workspace]
+resolver = "3"
+
+[package]
+name = "windows-jit"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "windows-jit"
+path = "program.rs"
+
+[profile.dev]
+panic = "unwind"
+
+[profile.release]
+panic = "unwind"

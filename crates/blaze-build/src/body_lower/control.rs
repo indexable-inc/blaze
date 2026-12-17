@@ -1398,7 +1398,7 @@ using alloc: Alloc<'a> {
         };
         let bytes = record.alloc(0).and_then(|row| row.bytes.get(..width / 8))
             .ok_or(malformed("an AIR float pattern constant without its bytes"))?;
-        let mut word = [0; 16];
+        let mut word = [0u8; 16];
         word.get_mut(..bytes.len()).ok_or(malformed("an oversized AIR float pattern"))?
             .copy_from_slice(bytes);
         let magnitude = u128::from_le_bytes(word) & ((1u128 << (width - 1)) - 1);

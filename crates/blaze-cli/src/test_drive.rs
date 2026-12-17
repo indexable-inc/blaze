@@ -16,6 +16,7 @@
 //! `2 * OUTPUT_CAP` bytes, all of it hashed and counted; [`StderrCapture`] also keeps fd 2
 //! in full for a signal report), and a deadline (rule 18: the plan's
 //! allowance, `--deadline`; past it the group is killed and the run is `TimedOut`).
+//! Windows ARM64 requires a matching final report from the single-use launcher.
 //!
 //! What this cannot say yet, and says: the launcher's run mode writes no descriptor-3 REPORT
 //! (test.md piece 10's tracer and report, and the zygote of piece 9, are the next pieces). For
@@ -31,8 +32,11 @@
 //! and `Spawner::start_served_test`, with `blaze-launcher` entering
 //! `blaze_sys::linux::confine::enter_test_sandbox` (user/net/ipc/mount namespaces, read-only `/`,
 //! Landlock ABI >= 6, seccomp, capability drop, `RLIMIT_CORE = 0`) while keeping fd-3 code
-//! serving, checked read tracking, and the launcher-owned fd-4 unwind channel intact. On
-//! unsupported hosts (`Host::Other`) the runner answers every run `CannotRun::NoSandbox`
+//! serving, checked read tracking, and the launcher-owned fd-4 unwind channel intact.
+//! Windows ARM64 uses the restricted test spawner with a fresh working directory and only an
+//! entry token. All code arrives over the private channel. Without read tracing its test
+//! results are never cached.
+//! On unsupported hosts (`Host::Other`) the runner answers every run `CannotRun::NoSandbox`
 //! (test_run.rs `Host::has_sandbox`) before this file starts anything.
 //!
 //! Up to the plan's width of children run at once. Their parents take turns serving first
@@ -53,7 +57,7 @@ use blaze_ladder::code_records::Builder;
 use blaze_ladder::run::make_one::NamesRecords;
 use blaze_ladder::run::special::Roots;
 use blaze_ladder::run::special::test_roots::test_roots;
-#[cfg(any(not(target_os = "linux"), test))]
+#[cfg(any(not(any(target_os = "linux", all(windows, target_arch = "aarch64"))), test))]
 use blaze_launch::wire::run::COMPLETION_FRAME_MAX;
 use blaze_launch::wire::run::{Symbol, TestCompletion};
 use blaze_ladder::Covariant;
@@ -126,6 +130,8 @@ pub(crate) const TEMPS: &str = TEMPS_PATH.as_str();
 /// Why test_drive.rs drops an error on purpose ([`bstd::error::ignored`]): one variant per reason.
 #[derive(Clone, Copy)]
 enum Ignore {
+    /// The home lookup error is reported to the caller in `OneError::HomeEnvironment`.
+    HomeEnvironment,
     /// The guard has no return channel. The event and stderr report the failure.
     CleanupReported,
     /// A refusal met after the run had already stopped with its own error ([`stopped`]).
@@ -143,6 +149,7 @@ enum Ignore {
 impl bstd::error::Why for Ignore {
     fn id(self) -> &'static str {
         match self {
+            Ignore::HomeEnvironment => "home-environment: the test drive error retains the full home lookup diagnostic",
             Ignore::CleanupReported => "cleanup-reported: the guard reported the failed code flush during cleanup",
             Ignore::AfterStop => "after-stop: the run already stopped and its own error is the one returned; saying the stop, its summary or saving verified binary pairs failed after it",
             Ignore::SecondStop => "second-stop: the pool already stopped on its first cause, which is kept and said; a cause met after it is not the stop's",
@@ -243,9 +250,8 @@ pub(crate) enum OneError {
     Temp(FsError),
     Home(bstd::fs::HomeError),
     NoHome,
-    /// The command's environment may not read `HOME` (its capability was narrowed): never
-    /// taken for `HOME` unset ([`OneError::NoHome`]).
-    HomeNotAllowed(bstd::env::NotAllowed),
+    /// Home resolution failed, e.g. because the environment capability was narrowed.
+    HomeEnvironment(Box<str>),
     Parent(ParentError),
     CodeKeys(core::cell::BorrowMutError),
     PrefetchState { suite: SuiteId, missing: &'static str },
@@ -257,8 +263,10 @@ pub(crate) enum OneError {
     NoLauncher { launcher: Box<str>, exe: Box<str> },
     /// Whether the launcher is at `launcher` could not be looked at: the refusal's words.
     LauncherNotLooked { launcher: Box<str>, why: Box<str> },
-    /// The Seatbelt profile could not say a path, or words did not fit: in words.
+    /// The sandbox cannot represent the requested test or one of its paths.
     Profile { why: Box<str> },
+    #[cfg(any(test, all(windows, target_arch = "aarch64")))]
+    WindowsReport,
     Start(ProcError),
     Pipe(ProcError),
     MissingPipe { stream: &'static str },
@@ -291,8 +299,8 @@ impl fmt::Display for OneError {
             OneError::Path(error) => write!(f, "a test's folder name: {error:?}"),
             OneError::Temp(error) => write!(f, "a test's temporary folder: {error}"),
             OneError::Home(error) => write!(f, "the home's folders: {error}"),
-            OneError::NoHome => f.write_str("the command's environment names no `HOME`"),
-            OneError::HomeNotAllowed(why) => write!(f, "the command's environment: {why}"),
+            OneError::NoHome => f.write_str("the command's environment names no Blaze or user home"),
+            OneError::HomeEnvironment(why) => write!(f, "the command's environment: {why}"),
             OneError::Parent(error) => write!(f, "a test's run parent: {error}"),
             OneError::CodeKeys(error) => write!(f, "recording persisted code keys in the test suite: {error}"),
             OneError::PrefetchState { suite, missing } => write!(f, "prefetching test suite {}: missing {missing}", suite.0),
@@ -306,6 +314,8 @@ impl fmt::Display for OneError {
             ),
             OneError::LauncherNotLooked { launcher, why } => write!(f, "whether the launcher is at `{launcher}` could not be looked at: {why}"),
             OneError::Profile { why } => write!(f, "a test's sandbox profile: {why}"),
+            #[cfg(any(test, all(windows, target_arch = "aarch64")))]
+            OneError::WindowsReport => f.write_str("unexpected data after the Windows test launcher finished"),
             #[cfg(target_os = "macos")]
             OneError::Start(error) => write!(f, "a test's launcher did not start under {SANDBOX_EXEC}: {error}"),
             #[cfg(target_os = "linux")]
@@ -3441,6 +3451,144 @@ fn stop_after<C: RunChild, #[blaze::linear] E>(run: C, error: E) -> E {
     error
 }
 
+/// Inputs understood by the single-use Windows launcher. The spawner supplies its
+/// private handles and the sandbox owns the temporary environment variables.
+#[cfg(any(test, all(windows, target_arch = "aarch64")))]
+struct WindowsTest<'f> {
+    dir: String<&'f Frame>,
+    entry: String<&'f Frame>,
+}
+
+#[cfg(any(test, all(windows, target_arch = "aarch64")))]
+impl<'f> WindowsTest<'f> {
+    fn new(temp: &str, head: blaze_ladder::run::special::StartHead, frame: &'f Frame) -> Result<Self, OneError> {
+        use blaze_hex::Hex;
+        use blaze_ladder::run::special::{EntryForm, GuestPersonality};
+        let mode = match head.line.form {
+            EntryForm::Unit => "tu",
+            EntryForm::CMain => "tc",
+            EntryForm::Hosted | EntryForm::Comptime => return Err(OneError::Profile { why: Box::from("unsupported Windows test entry") }),
+        };
+        let Some(GuestPersonality::RustArm64SehV1(personality)) = head.personality else {
+            return Err(OneError::Profile { why: Box::from("Windows tests require the ARM64 Rust unwind personality") });
+        };
+        if personality == head.line.symbol {
+            return Err(OneError::Profile { why: Box::from("the Windows test entry and unwind personality must be distinct") });
+        }
+        let dir = crate::engine_start::windows_run::confined_dir(temp, frame)
+            .ok_or_else(|| OneError::Profile { why: Box::from("the Windows test directory must be a local absolute path") })?;
+        let entry = bstd::mem::format_in!(frame, "v1:{mode}:{}:{}", Hex(&head.line.symbol.0), Hex(&personality.0));
+        Ok(Self { dir, entry })
+    }
+
+    fn env(&self) -> [(&'static str, &str); 1] {
+        [(blaze_launch::WINDOWS_ENTRY_VAR, self.entry.as_str())]
+    }
+}
+
+/// One terminal frame is required even for status zero. A test calling `process::exit`
+/// directly cannot claim a return or an unwind by selecting the launcher's exit status.
+#[cfg(any(test, all(windows, target_arch = "aarch64")))]
+#[derive(Default)]
+struct WindowsReport(Option<blaze_launch::wire::run::WindowsTestOutcome>);
+
+#[cfg(any(test, all(windows, target_arch = "aarch64")))]
+impl WindowsReport {
+    /// False leaves a regular lazy-code request for `Needs::serve`.
+    fn receive(&mut self, frame: &[u8]) -> Result<bool, OneError> {
+        if self.0.is_some() {
+            return Err(OneError::WindowsReport);
+        }
+        self.0 = blaze_launch::wire::run::WindowsTestOutcome::decode(frame);
+        Ok(self.0.is_some())
+    }
+
+    fn confirm(&self, ended: How, complete: bool) -> How {
+        use blaze_launch::wire::run::WindowsTestOutcome;
+        let code = match ended {
+            How::Reported(Said::Returned) => 0,
+            How::NoReport { code, torn: 0 } => code,
+            _ => return ended,
+        };
+        if complete && let Some(report) = self.0 && code == report.status() {
+            match report {
+                WindowsTestOutcome::Returned(0) => return How::Reported(Said::Returned),
+                WindowsTestOutcome::Panicked => return How::Reported(Said::Panicked { at: None }),
+                WindowsTestOutcome::Returned(_) => {}
+            }
+        }
+        How::NoReport { code, torn: 0 }
+    }
+}
+
+#[cfg(test)]
+mod windows_test_launch {
+    use super::*;
+    use blaze_code::record::Symbol as CodeSymbol;
+    use blaze_ladder::run::special::{EntryForm, EntryLine, GuestPersonality, StartHead};
+    use blaze_launch::wire::run::WindowsTestOutcome::{Panicked, Returned};
+    use bstd::test::{assert_err, expect_ok};
+
+    #[test]
+    fn windows_test_passes_only_the_typed_entry_and_a_local_directory() {
+        let frame = expect_ok(Frame::with_reserve(1 << 16, bstd::mem::Tag::Other));
+        let mut head = StartHead {
+            line: EntryLine { form: EntryForm::Unit, symbol: CodeSymbol([0xab; 32]) },
+            personality: Some(GuestPersonality::RustArm64SehV1(CodeSymbol([0x12; 32]))),
+        };
+        let temp = r"D:\Blaze Home/test/tmp/1/2";
+        for (form, mode) in [(EntryForm::Unit, "tu"), (EntryForm::CMain, "tc")] {
+            head.line.form = form;
+            let launch = expect_ok(WindowsTest::new(temp, head, &frame));
+            let expected = bstd::mem::format_in!(&frame, "v1:{mode}:{}:{}",
+                "abababababababababababababababababababababababababababababababab",
+                "1212121212121212121212121212121212121212121212121212121212121212");
+            assert_eq!(launch.dir.as_str(), r"D:\Blaze Home\test\tmp\1\2");
+            assert_eq!(launch.env(), [(blaze_launch::WINDOWS_ENTRY_VAR, expected.as_str())]);
+        }
+        for bad in ["tmp", r"\\server\share\tmp", "C:/store/../tmp"] {
+            assert_err(WindowsTest::new(bad, head, &frame));
+        }
+        for form in [EntryForm::Hosted, EntryForm::Comptime] {
+            head.line.form = form;
+            assert_err(WindowsTest::new(temp, head, &frame));
+        }
+        head.line.form = EntryForm::Unit;
+        head.personality = None;
+        assert_err(WindowsTest::new(temp, head, &frame));
+        head.personality = Some(GuestPersonality::Routine(CodeSymbol([0x12; 32])));
+        assert_err(WindowsTest::new(temp, head, &frame));
+        head.personality = Some(GuestPersonality::RustArm64SehV1(head.line.symbol));
+        assert_err(WindowsTest::new(temp, head, &frame));
+    }
+
+    #[test]
+    fn windows_test_requires_one_final_report_and_a_matching_exit() {
+        let mut report = WindowsReport::default();
+        let raw = |code| child_outcome(Exit::Exited(code));
+        let missing = |code| How::NoReport { code, torn: 0 };
+        assert!(!expect_ok(report.receive(b"ordinary code request")));
+        assert_eq!(report.confirm(raw(0), true), missing(0));
+        assert_eq!(report.confirm(raw(101), true), missing(101));
+        assert!(expect_ok(report.receive(&Panicked.frame())));
+        assert_eq!(report.confirm(raw(101), true), How::Reported(Said::Panicked { at: None }));
+        assert_eq!(report.confirm(raw(101), false), missing(101));
+        assert_eq!(report.confirm(raw(0), true), missing(0));
+        assert_err(report.receive(&Panicked.frame()));
+        assert_err(report.receive(b"unexpected request after completion"));
+        let mut returned = WindowsReport::default();
+        assert!(expect_ok(returned.receive(&Returned(0).frame())));
+        assert_eq!(returned.confirm(raw(0), true), How::Reported(Said::Returned));
+        assert_eq!(returned.confirm(raw(0), false), missing(0));
+        assert_eq!(returned.confirm(raw(0x100), true), missing(0x100));
+        let timeout = How::TimedOut { after: Nanos(100) };
+        assert_eq!(returned.confirm(timeout, true), timeout);
+        let mut failed = WindowsReport::default();
+        assert!(expect_ok(failed.receive(&Returned(101).frame())));
+        assert_eq!(failed.confirm(raw(101), true), missing(101));
+    }
+}
+
 impl<'c> Launched<'c, '_, '_, '_, '_, '_, '_, '_> {
     fn pump_prefetch(&self, roots: &Roots<'_>, demanded: Option<[u8; 32]>) -> Result<(), OneError> {
         // Take ownership across relay callbacks. A nested pump can serve demand
@@ -3517,7 +3665,10 @@ impl<'c> Launched<'c, '_, '_, '_, '_, '_, '_, '_> {
         let eager_native = self.native.map_or(false, |send| {
             send.load_mode == crate::engine_native::NativeLoadMode::Eager || !self.tests.harnessed()
         });
-        let (mut keep, mut keep_detail): (Result<(), NotKept>, Option<Covariant<'static, cap::String>>) = if !self.tests.harnessed() {
+        let (mut keep, mut keep_detail): (Result<(), NotKept>, Option<Covariant<'static, cap::String>>) = if TestHost::THIS == TestHost::WindowsArm64 {
+            // The restricted child reports completion but has no dependency tracer.
+            (Err(NotKept::Untraced), None)
+        } else if !self.tests.harnessed() {
             (Err(NotKept::Untraced), Some(with alloc = self.tables { Covariant::new(cap::String::from_str("custom harness"), self.tables) }))
         } else if eager_native {
             (Err(NotKept::Foreign), Some(with alloc = self.tables { Covariant::new(cap::String::from_str("eager native image"), self.tables) }))
@@ -3535,6 +3686,7 @@ impl<'c> Launched<'c, '_, '_, '_, '_, '_, '_, '_> {
             keep_detail = None;
         }
         let can_boot = cfg!(target_arch = "aarch64")
+            && TestHost::THIS.unix_sandbox()
             && self.boot.visible
             && may_load_test_image(keep, head.line.form);
         let probe = can_boot.then(|| {
@@ -3600,7 +3752,10 @@ impl<'c> Launched<'c, '_, '_, '_, '_, '_, '_, '_> {
         // `Up::Need` and make `entered_fns` depend on sibling test execution order (`warm_order`),
         // violating Rule 25 determinism and breaking `Effect::Look` undo-cache and flakiness
         // address matching (and for impure functions, bypassing per-test `NotKept` tracking).
-        if keep.is_err() && !boot_image_hit {
+        // The Windows bridge closes when its last requested code has run. Sending
+        // unsolicited records could race the terminal report or the guest's exit.
+        let warm = TestHost::THIS.unix_sandbox();
+        if warm && keep.is_err() && !boot_image_hit {
             let prep = self.suite_cache.borrow().prepublish_warm(
                 test_entry,
                 head,
@@ -3661,58 +3816,61 @@ impl<'c> Launched<'c, '_, '_, '_, '_, '_, '_, '_> {
         // Keep the backing strings alive through the launch environment's drop.
         let provider_val;
         let lazy_native = self.native.filter(|_| !eager_native).map(|send| blaze_own::text::format(frame, core::format_args!("lazy:{}", send.hex)));
+        #[cfg(not(all(windows, target_arch = "aarch64")))]
         let protocol = CompletionProtocol::ACTIVE;
         #[cfg(target_os = "macos")]
         let unwound_full = self.tests.harnessed().then(|| blaze_own::text::format(frame, core::format_args!("{}/unwound-{row}", self.temp)));
         #[cfg(target_os = "macos")]
         let launch_target = unwound_full.as_ref().map(|path| protocol.launch_target(path.as_str(), frame));
         let mut vars = GuardedVec::with_capacity_in(self.env.len() + self.place.vars.len() + 16, alloc);
-        vars.push(("TMPDIR", temp.as_str()));
-        vars.extend_from_slice(self.place.vars);
-        vars.extend_from_slice(bin_env_pairs.as_slice());
-        let effective_grants = self.grants_wire.or_else(|| {
-            self.place
-                .checkout
-                .contains(crate::remote_checkout::REMOTE_CHECKOUTS)
-                .then_some("1:")
-        });
-        let command = self.env.iter().copied().filter(|(name, _)| {
-            *name != "TMPDIR"
-                && *name != "__BLAZE_PROVIDER"
-                && (effective_grants.is_none() || *name != crate::grant_spec::VAR)
-                && package.binary_search_by(|(set, _)| set.cmp(name)).is_err()
-                && !bin_env_pairs.iter().any(|(set, _)| set == name)
-        });
-        run_parent::launch_env(command, self.store, entry.as_str(), None, &mut vars);
-        if let (Some(path), Some(digest)) = (&boot_path, &boot_digest) {
-            vars.push((blaze_launch::WARM_BOOT_IMAGE_ENV, path.as_str()));
-            vars.push((blaze_launch::WARM_BOOT_IMAGE_DIGEST_ENV, digest.as_str()));
-            #[cfg(target_os = "macos")]
-            {
-                with alloc = alloc { bin_boot_images.push(path.as_str()); }
+        if TestHost::THIS.unix_sandbox() {
+            vars.push(("TMPDIR", temp.as_str()));
+            vars.extend_from_slice(self.place.vars);
+            vars.extend_from_slice(bin_env_pairs.as_slice());
+            let effective_grants = self.grants_wire.or_else(|| {
+                self.place
+                    .checkout
+                    .contains(crate::remote_checkout::REMOTE_CHECKOUTS)
+                    .then_some("1:")
+            });
+            let command = self.env.iter().copied().filter(|(name, _)| {
+                *name != "TMPDIR"
+                    && *name != "__BLAZE_PROVIDER"
+                    && (effective_grants.is_none() || *name != crate::grant_spec::VAR)
+                    && package.binary_search_by(|(set, _)| set.cmp(name)).is_err()
+                    && !bin_env_pairs.iter().any(|(set, _)| set == name)
+            });
+            run_parent::launch_env(command, self.store, entry.as_str(), None, &mut vars);
+            if let (Some(path), Some(digest)) = (&boot_path, &boot_digest) {
+                vars.push((blaze_launch::WARM_BOOT_IMAGE_ENV, path.as_str()));
+                vars.push((blaze_launch::WARM_BOOT_IMAGE_DIGEST_ENV, digest.as_str()));
+                #[cfg(target_os = "macos")]
+                {
+                    with alloc = alloc { bin_boot_images.push(path.as_str()); }
+                }
             }
+            // D177: give every harnessed test a deterministic provider seed derived solely from its
+            // item key (covered by `TestId`, rule 21) while leaving wall time on `:os` so `HashMap` /
+            // `RandomState` stays deterministic and cacheable without masking wall-clock reads.
+            if self.tests.harnessed() {
+                provider_val = with alloc = alloc { format_test_provider(test) };
+                vars.push(("__BLAZE_PROVIDER", provider_val.as_str()));
+            }
+            if let Some(wire) = effective_grants {
+                vars.push((crate::grant_spec::VAR, wire));
+            }
+            if let Some(send) = self.native {
+                let value = lazy_native.as_ref().map_or(send.hex, |s| s.as_str());
+                vars.push(("BLAZE_LAUNCH_NATIVE", value));
+            }
+            if let Some(map) = bin_map_text.as_ref() {
+                vars.push(("BLAZE_LAUNCH_BIN_MAP", map.as_str()));
+            }
+            // D96 (3): the test's compiled-in `env!("CARGO_MANIFEST_DIR")` is `/workspace/<dir>`;
+            // the launcher serves `/workspace` from this checkout, so a path built from it opens the
+            // package's file and no key holds the machine's path.
+            vars.push(("BLAZE_LAUNCH_WORKSPACE", self.place.checkout));
         }
-        // D177: give every harnessed test a deterministic provider seed derived solely from its
-        // item key (covered by `TestId`, rule 21) while leaving wall time on `:os` so `HashMap` /
-        // `RandomState` stays deterministic and cacheable without masking wall-clock reads.
-        if self.tests.harnessed() {
-            provider_val = with alloc = alloc { format_test_provider(test) };
-            vars.push(("__BLAZE_PROVIDER", provider_val.as_str()));
-        }
-        if let Some(wire) = effective_grants {
-            vars.push((crate::grant_spec::VAR, wire));
-        }
-        if let Some(send) = self.native {
-            let value = lazy_native.as_ref().map_or(send.hex, |s| s.as_str());
-            vars.push(("BLAZE_LAUNCH_NATIVE", value));
-        }
-        if let Some(map) = bin_map_text.as_ref() {
-            vars.push(("BLAZE_LAUNCH_BIN_MAP", map.as_str()));
-        }
-        // D96 (3): the test's compiled-in `env!("CARGO_MANIFEST_DIR")` is `/workspace/<dir>`;
-        // the launcher serves `/workspace` from this checkout, so a path built from it opens the
-        // package's file and no key holds the machine's path.
-        vars.push(("BLAZE_LAUNCH_WORKSPACE", self.place.checkout));
         #[cfg(target_os = "macos")]
         if let Some(target) = launch_target.as_ref() {
             vars.push((sandbox::VAR_UNWOUND_FILE, target.as_str()));
@@ -3773,7 +3931,20 @@ impl<'c> Launched<'c, '_, '_, '_, '_, '_, '_, '_> {
             signals.begin(Doing::Starting);
             self.spawner.start_served_test(cx, &spec, &sandbox).map_err(OneError::Start)?
         };
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        #[cfg(all(windows, target_arch = "aarch64"))]
+        let Started { child: mut run, pipes: given } = {
+            // Build from the two validated inputs alone. Never forward the Unix launcher
+            // environment, command arguments, workspace, store or grant variables.
+            let test = WindowsTest::new(temp.as_str(), head, frame)?;
+            let env = test.env();
+            let spec = RunSpec {
+                program: self.launcher, arg0: None, args: &[], env: &env, dir: test.dir.as_str(),
+                streams: Streams::PIPED, own_group: true, parent_death: ParentDeath::STRONGEST,
+            };
+            signals.begin(Doing::Starting);
+            self.spawner.start_served_test(cx, &spec).map_err(OneError::Start)?
+        };
+        #[cfg(not(any(target_os = "macos", target_os = "linux", all(windows, target_arch = "aarch64"))))]
         let Started { child: mut run, pipes: given }: Started<bstd::procs::Served> = {
             let _ = (vars, signals);
             return Err(OneError::Profile { why: Box::from("no test sandbox is built for this host") });
@@ -3800,6 +3971,8 @@ impl<'c> Launched<'c, '_, '_, '_, '_, '_, '_, '_> {
         let mut published = 0;
         let mut service_time = Duration::ZERO;
         let mut torn = None;
+        #[cfg(all(windows, target_arch = "aarch64"))]
+        let mut report = WindowsReport::default();
         let child_error = |error| OneError::Loop(RunLoopError::Child(error));
         let (mut ended, mut over) = loop {
             next_turn().await;
@@ -4081,6 +4254,16 @@ impl<'c> Launched<'c, '_, '_, '_, '_, '_, '_, '_> {
                     }
                 };
                 if let Some(len) = got {
+                    #[cfg(all(windows, target_arch = "aarch64"))]
+                    match report.receive(inbox.get(..len).unwrap_or(&[])) {
+                        Ok(true) => {
+                            inbox.copy_within(len.., 0);
+                            inbox.truncate(inbox.len() - len);
+                            continue;
+                        }
+                        Ok(false) => {}
+                        Err(error) => return Err(stop_after(run, error)),
+                    }
                     compact_reply(&mut reply, &mut reply_at);
                     self.watch.see(blaze_screen::Step::Waits);
                     signals.begin(Doing::Serving);
@@ -4132,7 +4315,7 @@ impl<'c> Launched<'c, '_, '_, '_, '_, '_, '_, '_> {
                             // suite functions in one batch. Pure tests never receive pre-published
                             // functions so their `entered_fns` and `BZTR` addresses stay exact.
                             let warm_len = self.suite_cache.borrow().warm_len();
-                            if keep.is_err()
+                            if warm && keep.is_err()
                                 && child_sent.warm_cursor < warm_len
                                 && (was_keep_ok || warm_len.saturating_sub(child_sent.warm_cursor) >= 256)
                             {
@@ -4262,6 +4445,37 @@ impl<'c> Launched<'c, '_, '_, '_, '_, '_, '_, '_> {
         } else {
             let _ = drain_pipes(cx, &mut pipes, output, stderr, Deadline::PASSED)?;
         }
+        #[cfg(all(windows, target_arch = "aarch64"))]
+        {
+            let _ = unwound_path;
+            // The process may exit between the last nonblocking read and wait(). Drain
+            // the final frame and require EOF, even if a report was seen before exit.
+            let mut closed = false;
+            if let Some(left) = over.as_mut()
+                && torn.is_none() && !matches!(ended, How::TimedOut { .. })
+            {
+                let until = Deadline::after(left.now(), DRAIN_AFTER);
+                loop {
+                    match left.recv_message(&mut inbox, blaze_launch::wire::LONGEST_FRAME, until).map_err(child_error)? {
+                        Message::Whole { len } => {
+                            if !report.receive(inbox.get(..len).unwrap_or(&[]))? {
+                                return Err(OneError::WindowsReport);
+                            }
+                            inbox.copy_within(len.., 0);
+                            inbox.truncate(inbox.len() - len);
+                        }
+                        Message::Closed => {
+                            closed = true;
+                            break;
+                        }
+                        Message::Deadline => break,
+                    }
+                }
+            }
+            let complete = closed && inbox.is_empty() && !signals.is_terminated() && needs.fault().is_none()
+                && needs.published_record(&head.line.symbol.0).is_some();
+            ended = report.confirm(ended, complete);
+        }
         let panic_text;
         if self.tests.harnessed() {
             #[cfg(target_os = "linux")]
@@ -4275,9 +4489,9 @@ impl<'c> Launched<'c, '_, '_, '_, '_, '_, '_, '_> {
                     b""
                 }
             };
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(any(target_os = "linux", all(windows, target_arch = "aarch64"))))]
             let mut buf = [0; COMPLETION_FRAME_MAX];
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(any(target_os = "linux", all(windows, target_arch = "aarch64"))))]
             let marker: &[u8] = match suite_dir.open_read(cx, unwound_path) {
                 Ok(file) => {
                     // A full buffer is already oversized. Files omit the four-byte frame prefix.
@@ -4295,7 +4509,15 @@ impl<'c> Launched<'c, '_, '_, '_, '_, '_, '_, '_> {
                 Err(error) if error.kind == FsKind::NotFound => b"",
                 Err(error) => return Err(OneError::Capture(error)),
             };
+            #[cfg(not(all(windows, target_arch = "aarch64")))]
             let completion = resolve_child_completion(protocol, ended, marker, self.tables);
+            // Only a confirmed Windows unwind can use the panic hook's stderr.
+            #[cfg(all(windows, target_arch = "aarch64"))]
+            let completion = if matches!(ended, How::Reported(Said::Panicked { .. })) {
+                ChildCompletion::LegacyPanic
+            } else {
+                ChildCompletion::Other(ended)
+            };
             let mut lossy = Covariant::new(cap::String::new(), alloc);
             if matches!(completion, ChildCompletion::LegacyPanic) {
                 let tail = stderr.tail_bytes(cx, alloc)?;
@@ -5539,7 +5761,7 @@ impl<'a, 'm> DirtySuites<'a, 'm, bstd::io::LentDriver> {
         // The command's one make watch (rule 75: its clock started here, at the edge), handed to
         // every maker, the serial turns' and each code worker's (rule 16: a large or slow make's line).
         let make_watch = crate::run_parent::command_make_watch();
-        let want_workers = desired_code_workers(TestHost::THIS.has_sandbox(), cx.workers(), self.pending_runs.len(), bins.len());
+        let want_workers = desired_code_workers(TestHost::THIS.unix_sandbox(), cx.workers(), self.pending_runs.len(), bins.len());
         let total_fronts = suites.len().saturating_add(bins.len());
         let snapshot = crate::store::StoreSnapshot::from_lent(lent).map_err(DriveError::PolyCodeSnapshot)?;
         let backing_poly_code = crate::engine_seeds::StandingPolyCodeBacking::handle(snapshot, heap.shared());
@@ -5762,7 +5984,7 @@ fn load_suite_verified_once<D: blaze_core::Driver>(
     loaded: &mut [bool],
     suite_caches: &[Option<RefCell<suite_cache::SuiteCache<'_>>>],
 ) -> Result<(), DriveError> {
-    if !TestHost::THIS.has_sandbox() {
+    if !TestHost::THIS.unix_sandbox() {
         return Ok(());
     }
     let loc = usize::try_from(flat).ok().and_then(|i| locations.get(i)).ok_or_else(|| DriveError::One(OneError::NoRow { row: flat }))?;
@@ -6005,16 +6227,21 @@ fn run_dirty<'a, 'r, 'm, 'h, 'id: 'h, 'p, 's, 'n, D: blaze_core::Driver>(
 ) -> Result<Status, DriveError> {
     let env = env.ok_or_else(|| DriveError::Missing(bstd::io::Missing { capability: "env" }))?;
     let one = DriveError::One;
+    if TestHost::THIS == TestHost::WindowsArm64
+        && (grants_wire.is_some() || !bins.is_empty()
+            || suites.iter().flatten().any(|s| !s.unit.tests.harnessed() || matches!(s.native, Ok(Some(_)))))
+    {
+        return Err(one(OneError::Profile { why: Box::from("Windows ARM64 requires harnessed tests without grants, native libraries or binary helpers") }));
+    }
     // 1. The records folder and this command's test folder, under the canonical home root
     // (`$BLAZE_HOME` overriding `$HOME/.blaze`, rule 75: read here, at the edge). Per-suite
     // subfolders are created lazily on first run.
-    let bh_name = bstd::env::VarName::new(blaze_paths::env_vars::BLAZE_HOME).map_err(|_| one(OneError::NoHome))?;
-    let home_name = bstd::env::VarName::new(blaze_paths::env_vars::HOME).map_err(|_| one(OneError::NoHome))?;
-    let home_root = crate::store::HomeRoot::resolve(
-        env.get(&bh_name).map_err(|why| one(OneError::HomeNotAllowed(why)))?,
-        env.get(&home_name).map_err(|why| one(OneError::HomeNotAllowed(why)))?,
-    )
-    .ok_or_else(|| one(OneError::NoHome))?;
+    // Match the store's precedence, including USERPROFILE and LOCALAPPDATA on Windows.
+    let home_root = crate::store::HomeRoot::from_env(Some(env)).map_err(|why| {
+        let text = bstd::mem::format_in!(frame, "{why}");
+        bstd::error::ignored(why, Ignore::HomeEnvironment);
+        one(OneError::HomeEnvironment(Box::from(text.as_str())))
+    })?.ok_or_else(|| one(OneError::NoHome))?;
     let home_blaze = home_root.open_dir(cx, fs).map_err(|why| one(OneError::Home(why)))?;
     let test = made_or_there(cx, &home_blaze, "test").map_err(one)?;
     let temps = made_or_there(cx, &test, "tmp").map_err(one)?;
@@ -6039,13 +6266,18 @@ fn run_dirty<'a, 'r, 'm, 'h, 'id: 'h, 'p, 's, 'n, D: blaze_core::Driver>(
     };
     // 2. The launcher beside this binary, the spawner, the command's environment.
     let exe = host.exe().map_err(DriveError::Missing)?;
+    if TestHost::THIS == TestHost::WindowsArm64 && !crate::engine_start::windows_run::compiler_drive_path(&exe) {
+        return Err(one(OneError::Profile { why: Box::from("the Windows ARM64 test launcher requires a local absolute compiler path") }));
+    }
     let launcher = crate::own_process::launcher_beside(&exe, frame).map_err(|why| one(OneError::Launcher(why)))?;
-    if crate::test_run::Host::THIS.has_sandbox() && !launcher_there(cx, fs, launcher.as_str(), frame).map_err(one)? {
+    if TestHost::THIS.unix_sandbox() && !launcher_there(cx, fs, launcher.as_str(), frame).map_err(one)? {
         return Err(one(OneError::NoLauncher { launcher: Box::from(launcher.as_str()), exe: Box::from(&*exe) }));
     }
     let spawner = host.spawner().map_err(DriveError::Missing)?;
     let mut vars = with alloc = alloc { Scratch::new() };
-    with alloc = alloc { vars.extend_from_iter(env.each()); }
+    if TestHost::THIS.unix_sandbox() {
+        with alloc = alloc { vars.extend_from_iter(env.each()); }
+    }
     let sock_nonce = u64::try_from(clock.now().since_start().as_nanos()).unwrap_or(0)
         ^ (u64::from(host.pid()).rotate_left(32));
     let bin_fronts = fronts.get(suites.len()..).unwrap_or(&[]);
@@ -6055,7 +6287,7 @@ fn run_dirty<'a, 'r, 'm, 'h, 'id: 'h, 'p, 's, 'n, D: blaze_core::Driver>(
         child_base,
         shared_alloc,
     });
-    let bin_server = if !bins.is_empty() && TestHost::THIS.has_sandbox() {
+    let bin_server = if !bins.is_empty() && TestHost::THIS.unix_sandbox() {
         Some(RefCell::new(
             crate::test_bins::BinServer::start(
                 cx,
@@ -6195,7 +6427,7 @@ fn run_dirty<'a, 'r, 'm, 'h, 'id: 'h, 'p, 's, 'n, D: blaze_core::Driver>(
         locations,
         prior_not_kept,
         nocapture,
-        explicit_process_mode,
+        explicit_process_mode: explicit_process_mode || TestHost::THIS == TestHost::WindowsArm64,
         alloc,
     };
     let pool_width = usize::try_from(config.plan.width).unwrap_or(1).max(1);

@@ -188,7 +188,7 @@ pub(crate) fn run<'h>(
 /// Detects whether `root` is a remote GitHub checkout prepared by `remote_checkout.rs` (marked
 /// by [`crate::remote_checkout::COMPLETE_SENTINEL`]) so untrusted remote runs default fail-closed
 /// to `__BLAZE_GRANTS=1:` (deny-all) unless grants are explicitly passed.
-fn is_remote_checkout(cx: &Cx, root: &Dir<ReadWrite>) -> Result<bool, CliError> {
+pub(crate) fn is_remote_checkout(cx: &Cx, root: &Dir<ReadWrite>) -> Result<bool, CliError> {
     let sentinel = Path::new(crate::remote_checkout::COMPLETE_SENTINEL)?;
     match root.stat(cx, &sentinel) {
         Ok(Some(meta)) => Ok(!meta.dir),

@@ -37,8 +37,65 @@ use crate::{Slot, Thread, Tier, Txn};
 /// read list for automatic hook-toggle deoptimization. 6: `Down::Bytes` carries a record's bytes
 /// inline, in parts, before the message that names it (wire/bytes.rs). 7: `Down::SlotSig`,
 /// `Down::PatchSlot`, and `Down::UpdateBlob` add live atomic slot hot-patching and live blob
-/// updates (wire/hot_patch.rs).
-pub const RUN_SCHEMA: u32 = 7;
+/// updates (wire/hot_patch.rs). 8 distinguishes the resident Rust ARM64
+/// SEH v1 dispatch ABI from an ordinary guest personality.
+pub const RUN_SCHEMA: u32 = 8;
+
+/// Terminal frame on the private Windows `v1:t*` test channel only. The
+/// launcher writes it after the guest thread, TLS destructors and control
+/// thread have finished. A process exit without a return emits no frame.
+/// The magic is disjoint from the CBOR map starting every normal Up frame.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum WindowsTestOutcome {
+    Returned(i32),
+    Panicked,
+}
+
+impl WindowsTestOutcome {
+    pub fn status(self) -> i32 {
+        match self {
+            Self::Returned(code) => code,
+            Self::Panicked => 101,
+        }
+    }
+
+    /// Includes the length prefix, like the bytes handed to the served channel.
+    pub fn frame(self) -> [u8; 13] {
+        let mut bytes = *b"\0\0\0\x09BZT1\0\0\0\0\0";
+        bytes[8] = u8::from(matches!(self, Self::Panicked));
+        bytes[9..].copy_from_slice(&self.status().to_be_bytes());
+        bytes
+    }
+
+    /// Match exactly one complete frame, including its length prefix.
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != 13 || !bytes.starts_with(b"\0\0\0\x09BZT1") {
+            return None;
+        }
+        let status = i32::from_be_bytes([bytes[9], bytes[10], bytes[11], bytes[12]]);
+        match bytes[8] {
+            0 => Some(Self::Returned(status)),
+            1 if status == 101 => Some(Self::Panicked),
+            _ => None,
+        }
+    }
+}
+
+#[test]
+fn windows_test_outcome_requires_a_complete_distinct_frame() {
+    use WindowsTestOutcome::{Panicked, Returned};
+    for outcome in [Returned(0), Returned(-1), Returned(101), Panicked] {
+        let frame = outcome.frame();
+        assert_eq!(WindowsTestOutcome::decode(&frame), Some(outcome));
+        assert_eq!(WindowsTestOutcome::decode(&frame[..12]), None);
+        assert_eq!(super::split(&frame), Ok(Some((&frame[4..], frame.len()))));
+    }
+    let mut bad = Panicked.frame();
+    bad[12] = 0;
+    assert_eq!(WindowsTestOutcome::decode(&bad), None);
+    bad[8] = 2;
+    assert_eq!(WindowsTestOutcome::decode(&bad), None);
+}
 
 /// Prefix the harness's `BLAZE_LAUNCH_UNWOUND_FILE` path or `fd:N` with this to request
 /// one completion per test. The guest must use the single-argument `blaze_test_entry!`
@@ -346,6 +403,10 @@ pub enum Down<'a> {
     /// naming the program's `eh_personality` fn and before any `Publish`: every placed record's
     /// unwind entry names that slot's entry thunk (wire/personality.rs).
     Personality { slot: Slot },
+    /// The pinned guest Rust ARM64 SEH v1 runtime. The immutable address
+    /// of this declared slot identifies the guest. The resident dispatcher
+    /// must never call its thunk during exception search.
+    RustArm64SehV1 { slot: Slot },
     /// The program's native library record `library` (NATIVE.md 3.1) and, in its word order, the
     /// Rust functions its C code calls: pair i's slot's entry thunk fills the library's word i.
     /// Sent once, first, before any `Declare` of the entry; each pair declares its slot as a
@@ -559,7 +620,8 @@ impl<'a> Down<'a> {
                 to.text("values");
                 to.bytes(values);
             }
-            Down::Personality { slot } => personality::write(to, slot),
+            Down::Personality { slot } => personality::write(to, personality::NAME, slot),
+            Down::RustArm64SehV1 { slot } => personality::write(to, personality::RUST_ARM64_SEH_V1, slot),
             Down::Native { library, words } => native::write(to, library, words),
             Down::Data { data } => data::write(to, data),
             Down::ThreadLocals { descriptor, ender } => thread_locals::write(to, descriptor, ender),
@@ -647,6 +709,7 @@ impl<'a> Down<'a> {
                 }
             }
             personality::NAME => Down::Personality { slot: personality::read(&mut from)? },
+            personality::RUST_ARM64_SEH_V1 => Down::RustArm64SehV1 { slot: personality::read(&mut from)? },
             native::NAME => {
                 let (library, words) = native::read(&mut from)?;
                 Down::Native { library, words }

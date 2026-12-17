@@ -271,23 +271,23 @@ impl<N: AsRef<str>> CrateRootBuilder<N> {
 
     fn write_record<'id, 'b>(&self, cx: &BrandedAlloc<'id, Alloc<'b>>) -> Result<RecordBytes<'b>, BuildError> {
         let alloc = *cx.alloc();
-        let mut order = scoped_vec(cx, 0);
+        let mut order = scoped_vec::<usize>(cx, 0);
         let zero = ContentId([0; 32]);
         let mut strings = Strings::new_in(alloc);
         sorted_order(&self.extern_prelude, |(name, key)| (name.as_ref(), key.0), Some("CrateRoot extern prelude"), cx, &mut order)?;
-        let mut externs = scoped_vec(cx, order.len());
+        let mut externs = scoped_vec::<NamedKeyRow>(cx, order.len());
         for &at in order.iter() {
             let (name, key) = &self.extern_prelude[at];
             externs.push(cx, NamedKeyRow { name: strings.push(name.as_ref(), TABLE)?, key: key.0 });
         }
         sorted_order(&self.deps, |d| (d.name.as_ref(), d.krate.0), Some("CrateRoot deps"), cx, &mut order)?;
-        let mut deps = scoped_vec(cx, order.len());
+        let mut deps = scoped_vec::<DepRow>(cx, order.len());
         for &at in order.iter() {
             let d = &self.deps[at];
             deps.push(cx, DepRow { name: strings.push(d.name.as_ref(), TABLE)?, krate: d.krate.0, root: d.root.0 });
         }
         sorted_order(&self.macro_exports, |(name, key, _)| (name.as_ref(), key.0), None, cx, &mut order)?;
-        let mut macro_exports = scoped_vec(cx, order.len());
+        let mut macro_exports = scoped_vec::<ExportRow>(cx, order.len());
         for &at in order.iter() {
             let (name, key, shapes) = &self.macro_exports[at];
             let name = strings.push(name.as_ref(), TABLE)?;
@@ -295,7 +295,7 @@ impl<N: AsRef<str>> CrateRootBuilder<N> {
         }
         let mut names = |rows: &[N], strings: &mut Strings<'b>| {
             sorted_order(rows, |name| (name.as_ref(), zero), None, cx, &mut order)?;
-            let mut out = scoped_vec(cx, order.len());
+            let mut out = scoped_vec::<Text>(cx, order.len());
             for &at in order.iter() {
                 out.push(cx, strings.push(rows[at].as_ref(), TABLE)?);
             }
@@ -304,8 +304,8 @@ impl<N: AsRef<str>> CrateRootBuilder<N> {
         let tools = names(&self.tools, &mut strings)?;
         let builtin_attrs = names(&self.builtin_attrs, &mut strings)?;
         let features = names(&self.features, &mut strings)?;
-        let mut macro_use = scoped_vec(cx, self.macro_use.len());
-        let mut macro_use_names = scoped_vec(cx, 0);
+        let mut macro_use = scoped_vec::<MacroUseRow>(cx, self.macro_use.len());
+        let mut macro_use_names = scoped_vec::<Text>(cx, 0);
         for entry in self.macro_use.iter() {
             match &entry.only {
                 None => macro_use.push(cx, MacroUseRow {

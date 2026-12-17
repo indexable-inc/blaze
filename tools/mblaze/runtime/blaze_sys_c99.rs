@@ -5,10 +5,54 @@
 //! `sched_yield`, `uname`, `abort`) so `blaze-spin`, `blaze-mem`, `blaze-ids`,
 //! `blaze-format-core`, `parser`, and all downstream `blaze-bootstrap` crates compile
 //! cleanly to strict ISO C99 with zero inline assembly and zero `libc` crate dependency.
+//! The Windows thread yield and performance counter use `mblaze_sys_bridge.c`.
 
 #![no_std]
 
 use core::fmt;
+
+#[cfg(windows)]
+pub mod windows {
+    pub mod threading {
+        extern "C" {
+            fn mb_sys_thread_yield();
+        }
+
+        pub fn switch_to_thread() {
+            // SAFETY: the bridge yields this thread without accessing Rust memory.
+            unsafe { mb_sys_thread_yield() };
+        }
+    }
+
+    pub mod system {
+        use core::fmt;
+
+        extern "C" {
+            fn mb_sys_qpc_sample(ticks: *mut i64, frequency: *mut i64) -> u32;
+        }
+
+        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+        pub struct WinError(pub u32);
+
+        impl fmt::Display for WinError {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "Win32 error {}", self.0)
+            }
+        }
+
+        pub fn monotonic_nanos() -> Result<u64, WinError> {
+            let mut ticks = 0i64;
+            let mut frequency = 0i64;
+            // SAFETY: both arguments point to live writable i64 values.
+            let error = unsafe { mb_sys_qpc_sample(&mut ticks, &mut frequency) };
+            if error != 0 {
+                return Err(WinError(error));
+            }
+            // The bridge guarantees nonnegative ticks and a positive frequency.
+            Ok(((ticks as u128 * 1_000_000_000u128) / frequency as u128) as u64)
+        }
+    }
+}
 
 extern "C" {
     fn mb_sys_page_size() -> usize;
@@ -372,6 +416,11 @@ pub mod posix {
             pub const fn as_fd(&self) -> Fd {
                 self.0
             }
+
+            #[cfg(target_os = "linux")]
+            pub const fn fd(&self) -> Fd {
+                self.as_fd()
+            }
         }
 
         impl Drop for OwnedFd {
@@ -733,11 +782,13 @@ pub mod macos_proc {
 #[cfg(target_os = "linux")]
 pub mod linux {
     use core::sync::atomic::AtomicU32;
-    use super::{Errno, Timespec};
+    use super::{Errno, Fd, Timespec};
+    use super::posix::io::OwnedFd;
 
     pub use super::posix::io::{ClockId, clock_gettime};
 
     extern "C" {
+        fn mb_atomic_u32_as_ptr(word: *const AtomicU32) -> *mut u32;
         fn mb_sys_futex_wait_bitset(
             word: *const u32, expected: u32, sec: *const i64, nsec: *const i64, bitset: u32,
         ) -> i32;
@@ -749,25 +800,61 @@ pub mod linux {
     pub fn futex_wait_bitset(
         word: &AtomicU32, expected: u32, at: Option<Timespec>, bitset: u32,
     ) -> Result<(), Errno> {
-        let mut sec = core::ptr::null();
-        let mut nsec = core::ptr::null();
+        let mut sec: *const i64 = core::ptr::null();
+        let mut nsec: *const i64 = core::ptr::null();
         if let Some(ref deadline) = at {
-            sec = &deadline.sec;
-            nsec = &deadline.nsec;
+            sec = &deadline.sec as *const i64;
+            nsec = &deadline.nsec as *const i64;
         }
         // SAFETY: the atomic and optional deadline stay live during the call.
         let rc = unsafe {
-            mb_sys_futex_wait_bitset(word.as_ptr() as *const u32, expected, sec, nsec, bitset)
+            let addr = mb_atomic_u32_as_ptr(word as *const AtomicU32);
+            mb_sys_futex_wait_bitset(addr as *const u32, expected, sec, nsec, bitset)
         };
         if rc != 0 { Err(Errno::from_raw(rc)) } else { Ok(()) }
     }
 
     pub fn futex_wake(word: &AtomicU32, most: u32) -> Result<u32, Errno> {
-        let mut count = 0;
+        let mut count = 0u32;
         // SAFETY: the atomic names a live word and the output slot is writable.
         let rc = unsafe {
-            mb_sys_futex_wake(word.as_ptr() as *const u32, most, &mut count as *mut u32)
+            let addr = mb_atomic_u32_as_ptr(word as *const AtomicU32);
+            mb_sys_futex_wake(addr as *const u32, most, &mut count as *mut u32)
         };
         if rc != 0 { Err(Errno::from_raw(rc)) } else { Ok(count) }
+    }
+
+    // The bootstrap bridge exposes neither perf groups nor complete rusage
+    // snapshots. Report unavailable readings, as on macOS, never zero counts.
+    pub struct PerfCounters {
+        pub instructions: OwnedFd,
+        pub cycles: OwnedFd,
+    }
+
+    pub fn perf_counters_open() -> Result<PerfCounters, Errno> {
+        Err(Errno::NoSys)
+    }
+
+    pub fn perf_counters_read(_leader: Fd) -> Result<(u64, u64), Errno> {
+        Err(Errno::NoSys)
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub enum Who {
+        Process,
+        Thread,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    #[repr(C)]
+    pub struct Rusage {
+        pub user: [i64; 2],
+        pub system: [i64; 2],
+        pub max_rss_kb: i64,
+        pub rest: [i64; 13],
+    }
+
+    pub fn getrusage(_who: Who) -> Result<Rusage, Errno> {
+        Err(Errno::NoSys)
     }
 }

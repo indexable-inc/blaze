@@ -1020,7 +1020,7 @@ impl<'b> FileEntry<'b> {
 }
 
 fn split_field<const N: usize>(bytes: &[u8]) -> Option<(&[u8; N], &[u8])> {
-    let Ok(field) = bytes.get(..N)?.try_into() else { return None };
+    let Ok(field) = <&[u8; N]>::try_from(bytes.get(..N)?) else { return None };
     Some((field, bytes.get(N..)?))
 }
 

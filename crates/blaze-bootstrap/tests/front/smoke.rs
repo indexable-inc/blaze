@@ -97,11 +97,26 @@ fn check_branch_borrows(n: u64) {
     assert_eq!(first_pair(b, &[n + 7; 256]), (n, n + 7));
 }
 
+#[inline(never)]
+extern "C" fn f32_argument(value: f32) -> u32 {
+    value.to_bits()
+}
+
 fn check_float_constants() {
     let log: f64 = f64::consts::LOG2_10;
     let half_pi: f32 = f32::consts::FRAC_PI_2;
     assert!(log > 3.32f64 && log < 3.33f64);
     assert!(half_pi > 1.57f32 && half_pi < 1.58f32);
+
+    // Both f64 encodings have a zero low word. The argument type determines the bits.
+    assert_eq!(f32_argument(12.0), 0x4140_0000);
+    assert_eq!(f32_argument(0.75), 0x3f40_0000);
+    // Just above the f32 midpoint: an intermediate f64 would round to the midpoint.
+    assert_eq!(f32_argument(1.000000059604644775390625000001), 0x3f80_0001);
+    let wide: f64 = 0.75;
+    assert_eq!(wide.to_bits(), 0x3fe8_0000_0000_0000);
+    let matched = match -0.75f32 { -0.75 => true, _ => false };
+    assert!(matched);
 }
 
 // Exercise the formatted panic in blaze_mem::frame::refuse_unmapped, including
@@ -265,6 +280,27 @@ impl Clone for FillProbe {
     }
 }
 
+fn check_block_static_identity() {
+    static SEEN: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+    struct OnExit;
+    impl Drop for OnExit {
+        fn drop(&mut self) {
+            SEEN.store(73, core::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    let read = || SEEN.load(core::sync::atomic::Ordering::Relaxed);
+    SEEN.store(11, core::sync::atomic::Ordering::Relaxed);
+    assert_eq!(read(), 11);
+    drop(OnExit);
+    assert_eq!(read(), 73);
+    let inner = {
+        static SEEN: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+        SEEN.load(core::sync::atomic::Ordering::Relaxed)
+    };
+    assert_eq!(inner, 0);
+}
+
 fn check_slice_fill() {
     let mut bytes = [1u8; 3];
     bytes.fill(0u8);
@@ -426,6 +462,7 @@ fn main() {
     assert!(VALUES[3] == x);
     assert!(explicit_width(width()).last(ENTRIES) == 3);
     check_const_arguments(0u8);
+    check_block_static_identity();
     check_slice_fill();
     const LOCAL: &str = "abc";
     let local = Width::<{ LOCAL.len() }>;

@@ -79,7 +79,7 @@ use crate::front2::program::lazy::SharedBytes;
 use parser::{Edition, LexedStr};
 
 use crate::guarded::{Covariant, Guarded, dedup_sorted, guard, unique_prefix_by};
-use crate::symbols::{SymbolError, fn_symbol_of_name, static_symbol, tls_desc_symbol, tls_getter_symbol, tls_symbol, vtable_trees};
+use crate::symbols::{SymbolError, TlsAbi, fn_symbol_of_name, static_symbol, tls_desc_symbol, tls_getter_symbol, tls_symbol, vtable_trees};
 
 #[path = "code_reads.rs"]
 pub mod reads;
@@ -167,6 +167,8 @@ pub struct Settings {
     pub overflow_checks: blaze_build::OverflowChecks,
     pub debug_assertions: bool,
     pub panic: PanicStrategy,
+    // Only Builder::for_windows_hosted opts into launcher-managed guest TLS.
+    windows_hosted_tls: bool,
 }
 
 impl Settings {
@@ -177,7 +179,7 @@ impl Settings {
     /// core's `intrinsics::ub_checks()` is in the code built (blaze-build `UbChecks`), so they
     /// are in the key for that.
     pub const fn baseline(overflow_checks: blaze_build::OverflowChecks, panic: blaze_build::Panic) -> Settings {
-        Settings { overflow_checks, debug_assertions: false, panic: crate::panic_strategy::strategy(panic) }
+        Settings { overflow_checks, debug_assertions: false, panic: crate::panic_strategy::strategy(panic), windows_hosted_tls: false }
     }
 }
 
@@ -219,6 +221,35 @@ impl fmt::Display for NotEmitting {
 }
 
 impl Builder {
+    /// Baseline Windows ARM64 guest using launcher-managed TLS. Unwinding
+    /// guests require the checked Rust ARM64 SEH personality. The launcher
+    /// must keep code and TLS alive through every guest thread and callback.
+    /// No tier-up or boot images.
+    pub fn for_windows_hosted(mut self) -> Option<Self> {
+        self.settings.windows_hosted_tls = true;
+        self.windows_hosted_tls().then_some(self)
+    }
+
+    pub(crate) fn windows_hosted_tls(&self) -> bool {
+        self.settings.windows_hosted_tls
+            && self.isa.os == Os::Windows
+            && self.isa.arch == Arch::Arm64
+            && matches!(self.tier, TierName::Fast | TierName::Reference)
+    }
+
+    /// The hosted getter and the PE loader use different descriptor layouts.
+    /// Keep all existing native keys unchanged.
+    pub fn hash_tls(&self, h: &mut Hasher) {
+        if self.windows_hosted_tls() {
+            h.part(&blaze_code::tls::windows_hosted_descriptor().0);
+        }
+    }
+
+    /// Whether an exported executable needs the indexed TLS getter and ender.
+    pub fn needs_indexed_tls(&self) -> bool {
+        TlsAbi::for_machine(blaze_emit::opt::portable_machine(self.isa)) == TlsAbi::Indexed
+    }
+
     /// The builder, refused when its tier is not one of the baseline/fast emitting tiers
     /// (`TierName::Fast` or `TierName::Reference`).
     pub fn emits(self) -> Result<Builder, NotEmitting> {
@@ -235,10 +266,12 @@ pub fn triple(isa: Isa) -> &'static str {
     match (isa.arch, isa.os) {
         (blaze_emit::Arch::X86_64, Os::Linux) => crate::crates::X86_64_LINUX,
         (blaze_emit::Arch::X86_64, Os::MacOs) => "x86_64-apple-darwin",
+        (blaze_emit::Arch::X86_64, Os::Windows) => "x86_64-pc-windows-msvc",
         (blaze_emit::Arch::Nvptx64, _) => "nvptx64-nvidia-cuda",
         (blaze_emit::Arch::Amdgpu, _) => "amdgcn-amd-amdhsa",
         (blaze_emit::Arch::Arm64, Os::MacOs) => crate::crates::AARCH64_DARWIN,
         (blaze_emit::Arch::Arm64, Os::Linux) => crate::crates::AARCH64_LINUX,
+        (blaze_emit::Arch::Arm64, Os::Windows) => "aarch64-pc-windows-msvc",
     }
 }
 
@@ -343,6 +376,7 @@ pub(crate) fn hash_builder_with_producer(
 ) {
     h.part(triple(builder.isa).as_bytes());
     h.part(&[u8::from(builder.isa.lse)]);
+    builder.hash_tls(h);
     if plant != KeyPlant::WithoutTier {
         h.part(&[match builder.tier {
             TierName::Reference => 0,
@@ -550,11 +584,12 @@ impl Names for Routed<'_> {
 /// each item in scratch, leaving the caller's ordered tables untouched.
 pub(crate) struct IndexedNames<'a, 'n> {
     routed: Routed<'n>,
+    tls: TlsAbi,
     foreign: Guarded<'a, CapMap<ItemKey, usize>>,
 }
 
 impl<'n> Routed<'n> {
-    pub(crate) fn indexed<'a>(self, scratch: Alloc<'a>) -> IndexedNames<'a, 'n> {
+    pub(crate) fn indexed<'a>(self, scratch: Alloc<'a>, tls: TlsAbi) -> IndexedNames<'a, 'n> {
         let foreign = with alloc = scratch {
             let mut index = guard(CapMap::with_capacity(self.names.c_statics.len()), alloc);
             for (at, row) in self.names.c_statics.iter().enumerate() {
@@ -562,14 +597,20 @@ impl<'n> Routed<'n> {
             }
             index
         };
-        IndexedNames { routed: self, foreign }
+        IndexedNames { routed: self, tls, foreign }
     }
 }
 
 impl Names for IndexedNames<'_, '_> {
     fn name(&self, of: Outside) -> Option<Named<'_>> {
         let names = self.routed.names;
-        names.name_with(of, |key| names.c_statics.get(*self.foreign.0.get(&key)?).copied())
+        match of {
+            Outside::TlsDesc => Some(Named::Symbol(self.tls.descriptor())),
+            Outside::TlsGetter => self.tls.getter().map(Named::Symbol),
+            Outside::Func(_) | Outside::Static(_) | Outside::Vtable(_) | Outside::Tls(_) => {
+                names.name_with(of, |key| names.c_statics.get(*self.foreign.0.get(&key)?).copied())
+            }
+        }
     }
 
     fn routines(&self) -> blaze_tier::RoutinePlaces {
@@ -701,7 +742,7 @@ struct EntryDeclares<'a, 'd> {
 }
 
 impl<'a, 'd> EntryDeclares<'a, 'd> {
-    fn new(declared: &[Declared<'d>], names: &InstanceNames<'_>, scratch: Alloc<'a>) -> Self {
+    fn new(declared: &[Declared<'d>], names: &InstanceNames<'_>, tls: TlsAbi, scratch: Alloc<'a>) -> Self {
         with alloc = scratch {
             let mut index = Self {
                 funcs: guard(CapMap::with_capacity(declared.len() + names.funcs.len()), alloc),
@@ -709,7 +750,7 @@ impl<'a, 'd> EntryDeclares<'a, 'd> {
                 vtables: guard(CapMap::with_capacity(names.vtables.len()), alloc),
                 tls: guard(CapMap::with_capacity(names.tls.len()), alloc),
                 tls_getter: tls_getter_symbol(),
-                tls_desc: tls_desc_symbol(),
+                tls_desc: tls.descriptor(),
             };
             // The first nonempty declaration wins over any entry-local callee.
             for d in declared {
@@ -784,7 +825,7 @@ fn entry_declarations_require_known_targets() {
     let declares = EntryDeclares::new(&[
         Declared { tabled: ItemKey(5), name: b"declared_fn" },
         Declared { tabled: ItemKey(4), name: b"declared_fn" },
-    ], &names, alloc);
+    ], &names, TlsAbi::Indexed, alloc);
     for (space, symbol, kind, item) in [
         (Space::Func, real_fn, DeclaredKind::Instance, 5),
         (Space::Func, tls_getter_symbol(), DeclaredKind::TlsGetter, 0),
@@ -1041,7 +1082,7 @@ pub fn make_entry_with_vtables_tracked<'a, 'd>(
     isa: Isa,
     alloc: Alloc<'a>,
 ) -> Result<(EncodedRecord<'a>, DirectIselAttempt), CodeRecordError> {
-    make_body_entry_with_vtables(CodeBody::Lir(func), names, vtables, routines, declared, reads, traps, isa, alloc)
+    make_body_entry_with_vtables(CodeBody::Lir(func), names, vtables, routines, declared, reads, traps, isa, false, alloc)
 }
 
 #[expect(clippy::too_many_arguments, reason = "the entry's parts, each its own input")]
@@ -1054,12 +1095,14 @@ pub(crate) fn make_body_entry_with_vtables<'a, 'd>(
     reads: &ReadList<'_>,
     traps: &[TrapSource],
     isa: Isa,
+    windows_hosted_tls: bool,
     alloc: Alloc<'a>,
 ) -> Result<(EncodedRecord<'a>, DirectIselAttempt), CodeRecordError> {
     // The entry key records the target ISA and LSE setting. Use the same baseline
     // on every host that can build this entry.
     let opts = portable_selection(isa);
-    let indexed = Routed { names, routines: names.routines() }.indexed(alloc);
+    let tls = if windows_hosted_tls { TlsAbi::WindowsArm64Hosted } else { TlsAbi::for_machine(opts.machine) };
+    let indexed = Routed { names, routines: names.routines() }.indexed(alloc, tls);
     let (mut record, insts, called, attempt) = match body {
         CodeBody::PreparedAir(air) => {
             let selected = air.select(&indexed, opts, alloc).map_err(|error| match error {
@@ -1094,7 +1137,7 @@ pub(crate) fn make_body_entry_with_vtables<'a, 'd>(
     declared.sort_unstable_by(|a, b| (a.tabled, a.name).cmp(&(b.tabled, b.name)));
     dedup_sorted(declared);
     // Seal into canonical `bzcode10` (carries landing pads, unwind frame/rows, traps, positions).
-    declare(&mut record, &EntryDeclares::new(declared.as_slice(), names, alloc))
+    declare(&mut record, &EntryDeclares::new(declared.as_slice(), names, tls, alloc))
         .map_err(CodeRecordError::Seal)?;
     let sealed = seal(record).map_err(CodeRecordError::Seal)?;
     let mut out = EncodedRecord::new_in(alloc);
@@ -1229,7 +1272,8 @@ pub fn emit_code_record_for_machine_with_profile_and_abi_tracked<'a, 'd>(
     abi_opts: blaze_emit::OptRecordAbiOpts<'_>,
     alloc: Alloc<'a>,
 ) -> Result<(EncodedRecord<'a>, Covariant<'a, CapVec<Declared<'d>>>, CallClobbers, Option<DirectIselAttempt>), CodeRecordError> {
-    let indexed = Routed { names, routines: names.routines() }.indexed(alloc);
+    let tls = TlsAbi::for_machine(abi_opts.machine);
+    let indexed = Routed { names, routines: names.routines() }.indexed(alloc, tls);
     let inst_call_clobbers = if profile == EmitProfile::Fast
         && abi_opts.machine.arch == Arch::Arm64
         && abi_opts.internal_fast_callees.is_empty()
@@ -1292,7 +1336,7 @@ pub fn emit_code_record_for_machine_with_profile_and_abi_tracked<'a, 'd>(
     for r in called.iter() {
         with alloc = alloc { extra_declared.push(routines.declared(r)?) };
     }
-    declare(&mut record, &EntryDeclares::new(extra_declared.as_slice(), names, alloc))
+    declare(&mut record, &EntryDeclares::new(extra_declared.as_slice(), names, tls, alloc))
         .map_err(CodeRecordError::Seal)?;
     let sealed = seal(record).map_err(CodeRecordError::Seal)?;
     let mut code = EncodedRecord::new_in(alloc);
@@ -2022,8 +2066,9 @@ impl<'s> RecordRun<'s> {
 #[cfg(test)]
 mod entry_tests {
     use super::{
-        DirectIselAttempt, EntryView, InstanceNames, emit_code_record_for_machine_with_profile_and_abi_tracked,
-        make_getter_entry, read_record, statics,
+        DirectIselAttempt, EntryView, InstanceNames, ItemKey, RecordView, Space, emit_code_record_for_machine,
+        emit_code_record_for_machine_with_profile_and_abi_tracked, export_machine, make_entry, make_getter_entry,
+        read_record, statics, tls_desc_symbol, tls_getter_symbol, tls_symbol,
     };
     use crate::front2::builtins_shim::Routines;
     use crate::tls_index::make_ender_entry;
@@ -2045,7 +2090,7 @@ mod entry_tests {
             ForeignStatic { item: ItemKey(3), name: "late", weak: false },
         ];
         let names = InstanceNames { funcs: &[], statics: &statics, c_statics: &c_statics, vtables: &[], tls: &[] };
-        let indexed = Routed { names: &names, routines: names.routines() }.indexed(alloc);
+        let indexed = Routed { names: &names, routines: names.routines() }.indexed(alloc, super::TlsAbi::Indexed);
         assert_eq!(indexed.name(Outside::Static(0)), Some(Named::Symbol(static_symbol(ItemKey(4)))));
         assert_eq!(indexed.name(Outside::Static(1)), Some(Named::WeakC("first")));
         assert_eq!(indexed.name(Outside::Static(3)), Some(Named::C("strong")));
@@ -2053,6 +2098,69 @@ mod entry_tests {
         assert_eq!(indexed.name(Outside::Static(5)), None);
         let own = local_statics(&statics, &c_statics, alloc);
         assert_eq!(own.0.as_slice(), &[ItemKey(4), ItemKey(2)]);
+    }
+
+    #[test]
+    fn windows_arm64_records_name_the_msvc_target() {
+        let isa = Isa { arch: Arch::Arm64, os: Os::Windows, lse: false };
+        assert_eq!(super::triple(isa), "aarch64-pc-windows-msvc");
+    }
+
+    #[test]
+    fn arm64_tls_targets_match_the_runtime_in_cached_and_export_records() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut builder = Builder::new_in(64, alloc);
+        let sig = builder.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::PTR)]);
+        builder.set_signature(sig);
+        let tls = builder.reference(blaze_lir::func::RefKind::Tls, 0);
+        let entry = builder.create_block(BlockKind::Normal);
+        builder.begin(entry);
+        let ptr = builder.tls_addr(tls);
+        builder.ret(&[ptr]);
+        let func = builder.finish_verified().expect("verified TLS address");
+        let item = ItemKey(1);
+        let names = InstanceNames { funcs: &[], statics: &[], c_statics: &[], vtables: &[], tls: &[item] };
+
+        for os in [Os::Windows, Os::Linux] {
+            let isa = Isa { arch: Arch::Arm64, os, lse: false };
+            let check = |view: &RecordView<'_>| {
+                let has = |space, symbol| (0..view.targets()).any(|i| {
+                    let target = view.target(i);
+                    target.space == space && target.symbol == symbol
+                });
+                assert!(has(Space::Tls, tls_symbol(item)));
+                assert_eq!(has(Space::Static, blaze_code::tls::windows_descriptor()), os == Os::Windows);
+                assert!(!has(Space::Static, blaze_code::tls::windows_hosted_descriptor()));
+                assert_eq!(has(Space::Static, tls_desc_symbol()), os != Os::Windows);
+                assert_eq!(has(Space::Func, tls_getter_symbol()), os != Os::Windows);
+            };
+            let mut declared = super::Covariant::new(super::CapVec::new(), alloc);
+            let entry = make_entry(
+                func.verified(), &names, Routines::NONE, &mut declared, isa, alloc,
+            ).expect("cached TLS record");
+            check(&EntryView::read(entry.as_slice()).expect("decoded TLS entry").record);
+            let (code, _) = emit_code_record_for_machine(
+                func.verified(), &names, Routines::NONE, &[], export_machine(isa), alloc,
+            ).expect("export TLS record");
+            check(&read_record(&code).expect("decoded TLS export"));
+        }
+
+        let isa = Isa { arch: Arch::Arm64, os: Os::Windows, lse: false };
+        let mut declared = super::Covariant::new(super::CapVec::new(), alloc);
+        let (entry, _) = super::make_body_entry_with_vtables(
+            super::CodeBody::Lir(func.verified()), &names, &mut [],
+            Routines::NONE, &mut declared, &super::ReadList::empty(alloc),
+            &[], isa, true, alloc,
+        ).expect("cached hosted TLS record");
+        let view = EntryView::read(entry.as_slice()).expect("decoded hosted TLS entry").record;
+        let has = |space, symbol| (0..view.targets()).any(|i| {
+            let target = view.target(i);
+            target.space == space && target.symbol == symbol
+        });
+        assert!(has(Space::Tls, tls_symbol(item)));
+        assert!(has(Space::Static, blaze_code::tls::windows_hosted_descriptor()));
+        assert!(!has(Space::Static, blaze_code::tls::windows_descriptor()));
+        assert!(!has(Space::Func, tls_getter_symbol()));
     }
 
     #[test]

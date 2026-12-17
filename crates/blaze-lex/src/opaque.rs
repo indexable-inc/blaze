@@ -105,7 +105,7 @@ pub(crate) fn scan(text: &str, regex: bool, mut token_len: impl FnMut(&str) -> u
             },
             Frame::Expression(depth) => match byte {
                 b'{' => {
-                    let Some(next) = depth.checked_add(1) else {
+                    let Some(next) = depth.get().checked_add(1).and_then(NonZeroUsize::new) else {
                         return incomplete(Error::DepthLimit);
                     };
                     *frame = Frame::Expression(next);

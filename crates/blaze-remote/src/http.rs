@@ -26,6 +26,8 @@
 //! machines' allocator `'a` as it is taken (blaze-own has no move between the two).
 
 use core::{fmt, time::Duration};
+#[cfg(unix)]
+use std::os::unix::ffi::OsStrExt;
 
 use blaze_core::chan::{self, Receiver, Sender};
 use blaze_http::{
@@ -40,7 +42,7 @@ use crate::{
     http3,
     name::ObjectName,
     s3,
-    settings::{Credentials, FileWhy, Place, Settings, TRANSPORT_SETTING, Transport, as_path, joined, read_whole},
+    settings::{Credentials, FileWhy, Place, Settings, TRANSPORT_SETTING, Transport, as_path, joined, read_secret},
 };
 
 /// The most bytes an S3 answer that is not an object may be (XML of a multipart upload).
@@ -375,11 +377,27 @@ fn fetched<'a>(object: &str, want: Want, range: Option<(u64, u64)>, fetched: &Fe
     }
 }
 
-/// The value of `name` in `env`, as std's `OsStr` (what blaze-core's `Places` holds).
-#[cfg(unix)]
-fn var<'e>(env: EnvView<'e>, name: &str) -> Option<&'e std::ffi::OsStr> {
-    use std::os::unix::ffi::OsStrExt;
-    env.get(OsStr::from_text(name)).map(|it| std::ffi::OsStr::from_bytes(it.as_bytes()))
+/// Preserve Unix path bytes. A malformed Windows override must not select the default roots.
+fn var<'e>(env: EnvView<'e>, name: &str) -> Result<Option<&'e std::ffi::OsStr>, &'static str> {
+    let Some(value) = env.get(OsStr::from_text(name)) else { return Ok(None) };
+    #[cfg(unix)]
+    {
+        Ok(Some(std::ffi::OsStr::from_bytes(value.as_bytes())))
+    }
+    #[cfg(not(unix))]
+    {
+        let text = value.to_str().map_err(|_| "the certificate path is not valid UTF-8")?;
+        Ok(Some(std::ffi::OsStr::new(text)))
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn malformed_certificate_override_is_not_absent() {
+    let vars = [(OsStr::from_text("SSL_CERT_FILE"), OsStr::from_bytes(&[0xff]))];
+    let env = EnvView { vars: &vars };
+    assert!(var(env, "SSL_CERT_FILE").is_err());
+    assert_eq!(var(env, "SSL_CERT_DIR"), Ok(None));
 }
 
 /// The bucket over HTTPS. Its answers are in the machines' allocator `'a`; it reads the
@@ -432,12 +450,11 @@ impl<'a, 'c> HttpBucket<'a, 'c> {
             public_url: bucket.public_url.as_ref().map(|s| s.try_clone_in(alloc)).transpose()?,
             credentials,
         };
-        #[cfg(unix)]
-        let places = blaze_http::roots::Places { cert_file: var(env, "SSL_CERT_FILE"), cert_dir: var(env, "SSL_CERT_DIR") };
-        // The Windows driver reads the system certificate store directly.
-        #[cfg(not(unix))]
-        let places = blaze_http::roots::Places::default();
         let driver = |what: &'static str, why: &dyn fmt::Display| Failure::Misused(Misuse::Driver { what, why: format_in!(alloc, "{why}") });
+        let places = blaze_http::roots::Places {
+            cert_file: var(env, "SSL_CERT_FILE").map_err(|e| driver("SSL_CERT_FILE", &e))?,
+            cert_dir: var(env, "SSL_CERT_DIR").map_err(|e| driver("SSL_CERT_DIR", &e))?,
+        };
         let tls = blaze_http::roots::system(places, alloc).map_err(|e| driver("the cache's HTTP client (the machine's TLS roots)", &e))?;
         let proxies = Proxies::from_vars(
             |name, put| put(env.get(OsStr::from_text(name)).map(|it| it.to_str().map_or(Var::NotUnicode, Var::Text))),
@@ -624,7 +641,7 @@ impl core::error::Error for TicketsError<'_> {}
 /// file's bytes while they are read.
 pub fn load_tickets<'d, 's>(dir: &'d std::path::Path, now_unix_s: u64, scratch: Alloc<'_>, alloc: SharedAlloc<'s>) -> Result<FixedVec<blaze_http::h3::Ticket<'s>, { http3::TICKETS_KEPT }>, TicketsError<'d>> {
     let at = Place { dir, file: http3::TICKETS_FILE };
-    let file = match read_whole(as_path(&joined(dir, http3::TICKETS_FILE, scratch)), crate::wide(http3::TICKETS_FILE_MOST), scratch) {
+    let file = match read_secret(as_path(&joined(dir, http3::TICKETS_FILE, scratch)), crate::wide(http3::TICKETS_FILE_MOST), scratch) {
         Err(why) => return Err(TicketsError::Read { at, why }),
         Ok(None) => return Ok(FixedVec::new()),
         Ok(Some(file)) => file,
@@ -668,7 +685,11 @@ pub fn save_tickets<'d>(dir: &'d std::path::Path, tickets: &[blaze_http::h3::Tic
         }
     };
     let aside_path = as_path(&temporary);
-    let written = file.write_all(bytes.as_slice()).and_then(|()| file.sync_all());
+    #[cfg(windows)]
+    let allowed = blaze_core::fs::check_secret_file(&file);
+    #[cfg(not(windows))]
+    let allowed: std::io::Result<()> = Ok(());
+    let written = allowed.and_then(|()| file.write_all(bytes.as_slice())).and_then(|()| file.sync_all());
     drop(file);
     let aside = written.is_err();
     if let Err(why) = written.and_then(|()| std::fs::rename(aside_path, as_path(&path))) {

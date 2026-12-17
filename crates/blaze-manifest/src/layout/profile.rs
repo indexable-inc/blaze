@@ -563,8 +563,10 @@ impl<'a> Profiles<'a> {
         let mut cur = profile;
         let max_steps = self.tables.len().saturating_add(4);
         for _ in 0..=max_steps {
-            if let Some(val) = self.tables.get(cur).and_then(&mut f) {
-                return Some(val);
+            if let Some(table) = self.tables.get(cur) {
+                if let Some(val) = f(table) {
+                    return Some(val);
+                }
             }
             match self.parent_of(cur) {
                 Some(next) => cur = next,

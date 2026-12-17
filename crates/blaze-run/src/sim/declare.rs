@@ -271,9 +271,9 @@ impl<'id> Sim<'id> {
                 return Err(Broke::Oracle(format!("the parent sent source positions for slot {}: this model's records have no position rows", slot.0)));
             }
             Down::Failed { need, why } => Got::Failed(need, why == Failure::Unresolved),
-            Down::Personality { slot } => {
+            Down::Personality { slot } | Down::RustArm64SehV1 { slot } => {
                 return Err(Broke::Oracle(format!(
-                    "the parent sent `Personality` naming slot {}: this simulation's parent never binds a personality routine",
+                    "the parent named a personality at slot {}: this simulation's parent never binds a personality routine",
                     slot.0
                 )));
             }

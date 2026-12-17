@@ -85,7 +85,7 @@ use crate::front2::builtins_shim::BoundRef;
 use crate::guarded::{Covariant, Guarded, SharedVec, dedup_sorted, guard};
 use crate::run::make_one::quotient_arguments;
 use crate::run::make_one::session::{self, CompileSession, MachineDeclarations};
-use crate::symbols::{static_symbol, tls_symbol};
+use crate::symbols::{TlsAbi, static_symbol, tls_symbol};
 
 /// Magic + format version for bottom-up Merkle-keyed per-SCC post-LTO records (`Namespace::LOCAL`).
 pub const LTO_SCC_CACHE_MAGIC: &[u8; 8] = b"BLZOLT01";
@@ -3075,6 +3075,7 @@ fn has_wide_abi_args(view: blaze_lir::View<'_>) -> bool {
 struct BatchAbiNames<'b, F: FrontierView + ?Sized> {
     b_idx: usize,
     by_place: &'b CapMap<(usize, RefKind, u32), usize>,
+    tls: TlsAbi,
     lto_slice: &'b [BatchLtoBody],
     origins: &'b [BatchOrigin],
     batch_by_sym: &'b SymIndexMap,
@@ -3088,8 +3089,8 @@ impl<'b, F: FrontierView + ?Sized> Names for BatchAbiNames<'b, F> {
             Outside::Static(p) => (RefKind::Static, p),
             Outside::Vtable(p) => (RefKind::Vtable, p),
             Outside::Tls(p) => (RefKind::Tls, p),
-            Outside::TlsGetter => return Some(Named::Symbol(crate::symbols::tls_getter_symbol())),
-            Outside::TlsDesc => return Some(Named::Symbol(crate::symbols::tls_desc_symbol())),
+            Outside::TlsGetter => return self.tls.getter().map(Named::Symbol),
+            Outside::TlsDesc => return Some(Named::Symbol(self.tls.descriptor())),
         };
         let &ref_idx = self.by_place.get(&(self.b_idx, want_kind, want_place))?;
         let ref_id = RefId(u32::try_from(ref_idx).ok()?);
@@ -3377,6 +3378,7 @@ fn plan_batch_zero_abi<'a, F: FrontierView + ?Sized>(
         }
         let names = BatchAbiNames {
             b_idx,
+            tls: TlsAbi::for_machine(machine),
             by_place: &by_place.0,
             lto_slice,
             origins: origins_slice,
@@ -8375,7 +8377,7 @@ where
 
     // Missing walk-target recovery state (preserving Rule 3 zero-hole invariant across cache hits).
     let tls_getter = crate::symbols::tls_getter_symbol();
-    let tls_desc = crate::symbols::tls_desc_symbol();
+    let tls_desc = TlsAbi::for_machine(opts.machine).descriptor();
     let mut extra_walk = ExtraWalkSink::new_in(walk, tls_getter, tls_desc, shared, alloc);
 
     let empty_func = blaze_lir::Func::new_in(

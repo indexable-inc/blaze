@@ -140,14 +140,30 @@ impl fmt::Display for EntryLine {
     }
 }
 
+/// Only a recognized version of the guest Rust runtime can be served by
+/// the resident ARM64 dispatcher. Ordinary personalities retain their ABI.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum GuestPersonality {
+    Routine(Symbol),
+    RustArm64SehV1(Symbol),
+}
+
+impl GuestPersonality {
+    pub const fn symbol(self) -> Symbol {
+        match self {
+            Self::Routine(symbol) | Self::RustArm64SehV1(symbol) => symbol,
+        }
+    }
+}
+
 /// What the parent tells the program before its first `Publish`, whether from the roots or
 /// from today's start list (blaze-cli start_list.rs keeps it in the list's head): the entry
 /// line, and the symbol of the personality routine's instance (`None`: built
-/// `panic = "abort"`), whose slot the parent names in `Down::Personality`.
+/// `panic = "abort"`), together with the dispatch ABI for that slot.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct StartHead {
     pub line: EntryLine,
-    pub personality: Option<Symbol>,
+    pub personality: Option<GuestPersonality>,
 }
 
 /// Why the run has no roots: each a refusal of the start rule or of one root, by name.
@@ -258,7 +274,7 @@ pub struct Roots<'a> {
     shim: bool,
     /// The personality routine's instance symbol, its row the last ([`run_roots`]); `None`
     /// for a program built `panic = "abort"`, and from [`roots`], which reads the start alone.
-    personality: Option<Symbol>,
+    personality: Option<GuestPersonality>,
 }
 
 impl<'a> Roots<'a> {
@@ -389,10 +405,7 @@ fn roots_with<'n, 'a, S: NamesSource<'n>>(
     push_exports(&mut table, exports, store.tys.view())?;
     let personality = match unwinding {
         None => None,
-        Some((lang_crates, panic)) => match crate::personality::personality_of(names, lang_crates, panic).map_err(RootsError::Personality)? {
-            None => None,
-            Some(routine) => Some(table.push("the personality routine", checker_of(routine), List::EMPTY, store.tys.view())?),
-        },
+        Some((lang_crates, panic)) => table.personality(names, lang_crates, panic, store.tys.view())?,
     };
     Ok(Roots { start, maker_start: MakerStart::ByRule, form, entry, rows: table.rows, symbols: table.symbols, shim, personality })
 }
@@ -414,6 +427,21 @@ impl<'a> RootTable<'a> {
             name: Covariant::new(CapVec::new(), alloc),
             alloc,
         }
+    }
+
+    /// Resolve once for both ordinary and test roots. The symbol alone is
+    /// opaque at the launcher, including on a replay without a front end.
+    fn personality<'n, S: NamesSource<'n>>(
+        &mut self, names: S, lang_crates: &[usize], panic: crate::code_records::PanicStrategy, ground: PTys<'_>,
+    ) -> Result<Option<GuestPersonality>, RootsError> {
+        let Some(routine) = crate::personality::personality_of(names, lang_crates, panic)
+            .map_err(RootsError::Personality)? else { return Ok(None) };
+        let symbol = self.push("the personality routine", checker_of(routine), List::EMPTY, ground)?;
+        Ok(Some(if crate::personality::rust_arm64_seh_v1(names, routine, self.alloc) {
+            GuestPersonality::RustArm64SehV1(symbol)
+        } else {
+            GuestPersonality::Routine(symbol)
+        }))
     }
 
     /// The instance `item` at `args` (ground in `ground`) as the next row: its symbol. `what`

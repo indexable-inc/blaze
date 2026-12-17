@@ -149,7 +149,15 @@ impl EventSink {
         self.overflowed = true;
         self.errors.clear();
         self.errors.push("parser event count exceeds u32".into());
-        self.events.retain_mut(Self::keep_leaf);
+        let mut kept = 0;
+        for i in 0..self.events.len() {
+            let mut event = self.events[i];
+            if Self::keep_leaf(&mut event) {
+                self.events[kept] = event;
+                kept += 1;
+            }
+        }
+        self.events.truncate(kept);
         self.events.push(Event::Start { kind: SyntaxKind::ERROR, forward_parent: None });
         self.events.push(Event::Error { err: 0 });
         self.events.rotate_right(2);
@@ -334,7 +342,7 @@ pub(crate) struct EventMirror<S> {
 impl<S: Sink> EventMirror<S> {
     pub(crate) fn new(tokens: usize, sink: S) -> Self {
         let mut starts: crate::scratch::Lent<MirroredStarts> = crate::scratch::lend();
-        event::reserve_hint::<u32>(&mut starts, event::event_capacity(tokens));
+        event::reserve_hint::<u32>(&mut **starts, event::event_capacity(tokens));
         Self { events: EventSink::for_tokens(tokens), starts, flattened_end: 0, sink }
     }
 

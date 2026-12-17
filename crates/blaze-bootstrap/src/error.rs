@@ -45,7 +45,7 @@ pub enum BootstrapError<'a> {
     Record(Text<'a>),
     /// Standalone executable linking error (`blaze-export`).
     Export(Text<'a>),
-    /// Post-link Mach-O/ELF structural verification error (`blaze-export::check`).
+    /// Post-link Mach-O/ELF/PE32+ structural verification error.
     Check(Text<'a>),
     /// Host filesystem or process IO error (from the thin OS driver).
     Io(Text<'a>),

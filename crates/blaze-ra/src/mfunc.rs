@@ -16,6 +16,9 @@ use blaze_enc_a64::enc::{self, Cond, Lse, Size};
 use blaze_own::{Alloc, DropWith, LinearGuard, blaze_int::{Cast, idx}, cap};
 use blaze_tier::{Os, RelocKind};
 
+/// Byte offset of the Windows ARM64 TLS array in the thread environment block at X18.
+pub const TEB_TLS_ARRAY_OFFSET: i32 = 0x58;
+
 /// Sentinel `vflag_def` / `vflag_use` value meaning "no virtual flag".
 pub const NO_VFLAG: u32 = u32::MAX;
 
@@ -316,10 +319,10 @@ impl PReg {
         }
     }
 
-    /// Whether `self` is reserved by the target OS platform ABI (`X18` on macOS).
+    /// Whether `self` is reserved by the platform ABI (`X18` on macOS and Windows).
     #[inline]
     pub const fn is_os_reserved(self, os: Os) -> bool {
-        matches!((self, os), (Self::Gpr(18), Os::MacOs))
+        matches!((self, os), (Self::Gpr(18), Os::MacOs | Os::Windows))
     }
 }
 
@@ -1471,7 +1474,7 @@ pub struct MFunc<'a> {
     pub ret_live_gprs: u32,
     /// Bitmask of FP/vector registers live-out at `ret`, including passthrough results.
     pub ret_live_fps: u32,
-    /// Target operating system (controls platform-reserved registers such as `X18` on macOS).
+    /// Target operating system (controls platform-reserved registers such as `X18` on macOS and Windows).
     pub os: Os,
     /// `true` prior to register allocation (`VReg` and `ParallelCopy` allowed); `false` post-RA.
     pub is_ssa: bool,
@@ -2000,7 +2003,7 @@ pub enum MVerifyError {
     VRegClassMismatch { inst: MInst, vreg: VReg, actual: VRegClass, expected: OperandRole },
     /// `PReg` carries an architecturally invalid register number (`Gpr(>30)` or `V(>31)`).
     InvalidPReg { inst: MInst, preg: PReg },
-    /// `PReg` is reserved by the target OS (`X18` on `Os::MacOs`).
+    /// `PReg` is reserved by the target OS (`X18` on macOS and Windows).
     ReservedPlatformReg { inst: MInst, preg: PReg },
     /// `PReg` is illegal for this operand role (e.g. `Sp` in `GprOrZr`, `Xzr` as memory base).
     IllegalPRegForOperand { inst: MInst, preg: PReg, expected: OperandRole },
@@ -2295,10 +2298,18 @@ fn verify_addr_mode(
     addr: AddrMode,
     size: MemSize,
     value: MReg,
+    is_load: bool,
 ) -> Result<(), MVerifyError> {
     match addr {
         AddrMode::BaseOff { base, off } => {
-            verify_reg(func, inst, base, OperandRole::GprOrSp)?;
+            // The one platform-register access allowed by the Windows TLS ABI.
+            // The destination has already been checked. No stores or writeback.
+            let tls_array = func.os == Os::Windows && base == MReg::p(PReg::X18)
+                && off == TEB_TLS_ARRAY_OFFSET
+                && size == MemSize::X64 && is_load;
+            if !tls_array {
+                verify_reg(func, inst, base, OperandRole::GprOrSp)?;
+            }
             let bytes = i32::try_from(size.byte_size()).unwrap_or(16);
             let scaled_ok = off >= 0 && (off % bytes) == 0 && (off / bytes) <= 4095;
             let unscaled_ok = (-256..=255).contains(&off);
@@ -2515,11 +2526,11 @@ fn verify_op(func: &MFunc<'_>, inst: MInst, op: &MOp) -> Result<(), MVerifyError
                 return Err(MVerifyError::InvalidEncodingOperand { inst });
             }
             verify_reg(func, inst, dst, mem_value_role(size))?;
-            verify_addr_mode(func, inst, addr, size, dst)?;
+            verify_addr_mode(func, inst, addr, size, dst, true)?;
         }
         MOp::Str { src, addr, size } => {
             verify_reg(func, inst, src, mem_value_role(size))?;
-            verify_addr_mode(func, inst, addr, size, src)?;
+            verify_addr_mode(func, inst, addr, size, src, false)?;
         }
         MOp::Ldp { dst0, dst1, base, off, size, post_idx, pre_idx } => {
             verify_pair_mem(func, inst, dst0, dst1, base, off, size, post_idx, pre_idx, true)?;
@@ -2565,7 +2576,7 @@ fn verify_op(func: &MFunc<'_>, inst: MInst, op: &MOp) -> Result<(), MVerifyError
             }
         }
         MOp::RawWord { defs_gpr, uses_gpr, .. } => {
-            if func.os == Os::MacOs && (((defs_gpr | uses_gpr) & (1u32 << 18)) != 0) {
+            if PReg::X18.is_os_reserved(func.os) && (((defs_gpr | uses_gpr) & (1u32 << 18)) != 0) {
                 return Err(MVerifyError::ReservedPlatformReg { inst, preg: PReg::X18 });
             }
         }

@@ -943,7 +943,7 @@ impl<'n> Locals<'n> {
                     let edition = names.edition_of(at.krate).ok_or(HeadError::NoText(at.item))?;
                     // Which declarations exist is the crate's cfg's to say (`cfg`, `cfg_attr`).
                     let atoms = names.cfg_atoms(at.krate).ok_or(HeadError::NoText(at.item))?;
-                    let (abi, decls) = match super::foreign_locals::declared(text, edition, &mut super::heads::CrateCfg::of(names, at.krate, atoms), alloc) {
+                    let (abi, decls) = match super::foreign_locals::declared_for_target(text, edition, &mut super::heads::CrateCfg::of(names, at.krate, atoms), atoms, alloc) {
                         Ok(read) => read,
                         // A macro call inside the block (ring 0.17.14's `prefixed_extern!` in a
                         // body writes `extern "C" { prefixed_item! { .. } }`): what it declares
@@ -957,6 +957,16 @@ impl<'n> Locals<'n> {
                         // (rule 77). A block the library made no module for stays refused.
                         Err(super::foreign_locals::Refused::MacroCall) if table.at(s).and_then(|a| a.own()).is_some() => continue,
                         Err(r) => return Err(bad(Why::Unsupported(r.form(), range))),
+                    };
+                    let raw_dylib = if let Some(decl) = decls.first().and_then(|d| d.raw_dylib) {
+                        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer)
+                            .map_err(|_| bad(Why::Unsupported("no scratch for raw-dylib", range)))?;
+                        let erased = blaze_own::Erased::new(&frame);
+                        let dll = blaze_scope::attr_values::raw_dylib_name(decl, erased.bump())
+                            .map_err(|why| bad(Why::Unsupported(why, range)))?;
+                        Some(self.keep_text(dll))
+                    } else {
+                        None
                     };
                     let from = view.item_relative(it.range).map(|r| r.start);
                     for d in decls.iter() {
@@ -981,7 +991,7 @@ impl<'n> Locals<'n> {
                             self.heads.insert(ck, LocalHead { lib: key, kind, text: d.text, module: at.module, names_at, enclosing: at.owner, scope: s, range, copied: from.is_none(), marks });
                         }
                         with alloc = maps {
-                            self.foreign.insert(ck, LocalForeign { kind: d.kind, abi, safe: d.safe, wasm_import: d.wasm_import });
+                            self.foreign.insert(ck, LocalForeign { kind: d.kind, abi, safe: d.safe, wasm_import: d.wasm_import, raw_dylib });
                         }
                     }
                     continue;

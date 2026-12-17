@@ -1,6 +1,6 @@
 //! A C-variadic call, `snprintf(buf, n, fmt, 42i32, 2.5f64)`: the two variable arguments go in
-//! 8-byte stack slots at `sp + 0` and `sp + 8` on Apple arm64, and in `x3` and `d0` on Linux
-//! arm64 (pass/variadic.rs).
+//! 8-byte stack slots at `sp + 0` and `sp + 8` on Apple arm64, in `x3` and `d0` on Linux,
+//! and in `x3` and `x4` on Windows ARM64 (pass/variadic.rs).
 //!
 //! The rules, quoted:
 //! - The Rust Reference, "External blocks", [items.extern.variadic.syntax]: "Functions within
@@ -30,8 +30,7 @@
 //! read at its offset before the `sub` moved it (a wrong value in the slot), or a store placed
 //! inside the call site (the site's words are broken: the record test fails).
 //!
-//! Run: `lanecheck.sh blaze-emit test variadic`; prints "test blaze-emit: exit 0; 4 passed,
-//! 0 failed" on this Mac (the run test is macOS-only).
+//! Run: `lanecheck.sh blaze-emit test variadic`.
 
 use crate::test_support::{must_ok, must_ok_msg, must_some_msg};
 use std::alloc::Global;
@@ -51,6 +50,7 @@ use crate::{Isa, Named, Names, Os, Outside, Via, emit_record};
 
 const APPLE: Isa = Isa { arch: crate::Arch::Arm64, lse: true, os: Os::MacOs };
 const LINUX: Isa = Isa { arch: crate::Arch::Arm64, lse: true, os: Os::Linux };
+const WINDOWS: Isa = Isa { arch: crate::Arch::Arm64, lse: false, os: Os::Windows };
 
 /// `snprintf`'s declared parameters: `char *`, `size_t`, `const char *`.
 const DECLARED: [Param; 3] = [Param::of(Ty::PTR), Param::of(Ty::I64), Param::of(Ty::PTR)];
@@ -90,7 +90,7 @@ const IMM19: u32 = 0x7_ffff << 5;
 
 /// The register walk after `snprintf`'s three declared parameters: at `x3`, `v0`.
 fn named(os: Os) -> Regs {
-    let mut r = Regs::new(os);
+    let mut r = Regs::parameters(os, true);
     for p in DECLARED {
         r.next(p.ty);
     }
@@ -147,6 +147,99 @@ fn variadic_call_words_stack_on_apple_and_use_x3_d0_on_linux() {
     assert_ne!(linux[blr + 1], enc::add_imm(SP, SP, 16, false), "Linux: no outgoing area to close");
 }
 
+#[test]
+fn windows_variadic_floats_share_the_integer_argument_sequence() {
+    let mut regs = Regs::parameters(Os::Windows, true);
+    assert_eq!(regs.next(Ty::F32), Some(Loc::X(0)));
+    assert_eq!(regs.next(Ty::F64), Some(Loc::X(1)));
+    let mut slots = 0;
+    for r in 2..8 {
+        assert_eq!(place_of(Os::Windows, &mut regs, &mut slots, Ty::F64), Ok(VarLoc::Reg(Loc::X(r))));
+    }
+    assert_eq!(place_of(Os::Windows, &mut regs, &mut slots, Ty::I32), Ok(VarLoc::Slot(0)));
+    assert_eq!(place_of(Os::Windows, &mut regs, &mut slots, Ty::F64), Ok(VarLoc::Slot(8)));
+    assert!(place_of(Os::Windows, &mut regs, &mut slots, Ty::F32).is_err());
+    assert!(place_of(Os::Windows, &mut regs, &mut slots, Ty::I128).is_err());
+
+    let code = words(WINDOWS);
+    for r in [3, 4] {
+        assert!(code.iter().any(|&w| w & !IMM12 == enc::ldr(Size::X, r, SP, 0)));
+    }
+    assert!(!code.contains(&enc::fmov_to_d(0, X9)));
+}
+
+#[test]
+fn windows_variadic_va_start_spans_saved_registers_and_stacked_arguments() {
+    use crate::enc::{FP, LR};
+
+    for count in [1, 8, 9] {
+        let mut b = Builder::<Global, Full>::new_in(64, Global);
+        let sig = b.sig(Conv::C, Variadic::Yes, &[Param::of(Ty::F64); 9][..count], &[Param::of(Ty::I64)]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        for _ in 0..count {
+            let _ = b.param(Ty::F64);
+        }
+        let va_sig = b.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::PTR)]);
+        let va_intr = b.intrinsic("blaze.va_start", va_sig);
+        let va_ptr = b.target_intrinsic(va_intr, &[]);
+        let value = b.load(Ty::I64, Flags::NONE, va_ptr, 0, MemAttrs::aligned(3));
+        b.ret(&[value]);
+        let func = b.finish_checked().expect("Windows va_start definition");
+        let heap = blaze_own::testing::heap();
+        let (record, _) = emit_record(
+            blaze_lir::verify(func.view()).expect("verified"), &ByC, &crate::RoutinePlaces::NONE, WINDOWS, heap.alloc(),
+        ).expect("Windows variadic record");
+        assert!(record.unwind_frame.is_none(), "a plain frame would give the wrong entry SP");
+        let code: Vec<u32, Global> =
+            record.code.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect();
+        // The PE unwinder recognizes these six instructions in sequence because
+        // the portable frame word cannot express the 64-byte argument area.
+        assert_eq!(&code[..6], &[
+            enc::stp_pre(FP, LR, SP, -80), enc::add_imm(FP, SP, 0, false),
+            enc::stp_off(0, 1, FP, 16), enc::stp_off(2, 3, FP, 32),
+            enc::stp_off(4, 5, FP, 48), enc::stp_off(6, 7, FP, 64),
+        ]);
+        let first = 16 + 8 * u32::try_from(count).expect("small argument count");
+        assert!(code.contains(&enc::add_imm(X9, FP, first, false)));
+        assert!(code.contains(&enc::ldp_post(FP, LR, SP, 80)));
+    }
+}
+
+/// The native caller is independent of the emitter's argument walk. It places the named
+/// double in x0, the first extra in x1 and the eighth extra at entry SP.
+#[cfg(all(target_arch = "aarch64", target_os = "windows"))]
+#[test]
+fn windows_variadic_native_call_crosses_the_last_register() {
+    use blaze_lir::Op;
+
+    let mut b = Builder::<Global, Full>::new_in(64, Global);
+    let sig = b.sig(Conv::C, Variadic::Yes, &[Param::of(Ty::F64)], &[Param::of(Ty::I64)]);
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let named = b.param(Ty::F64);
+    let bits = b.convert(Op::Bitcast, Flags::NONE, Ty::I64, named);
+    let va_sig = b.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::PTR)]);
+    let start = b.intrinsic("blaze.va_start", va_sig);
+    let args = b.target_intrinsic(start, &[]);
+    let first = b.load(Ty::I64, Flags::NONE, args, 0, MemAttrs::aligned(3));
+    let eighth = b.load(Ty::I64, Flags::NONE, args, 56, MemAttrs::aligned(3));
+    let sum = b.binary(Op::Add, Flags::NONE, first, eighth);
+    let result = b.binary(Op::Add, Flags::NONE, bits, sum);
+    b.ret(&[result]);
+    let func = b.finish_checked().expect("Windows variadic definition");
+    let code = emitted_for(func.view(), &[], WINDOWS).expect("Windows variadic code");
+    let exec = crate::tests::run::place(&code, |_| unreachable!());
+    // SAFETY: the live executable holds exactly this C signature. The call supplies all
+    // eight unnamed arguments read by the emitted function, each in an eight-byte slot.
+    unsafe {
+        let f = core::mem::transmute::<usize, unsafe extern "C" fn(f64, ...) -> u64>(exec.code_address() as usize);
+        assert_eq!(f(2.5, 11u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64, 31u64), 2.5f64.to_bits() + 42);
+    }
+}
+
 /// Every reference is a C function's name: `snprintf` is one.
 struct ByC;
 
@@ -167,7 +260,7 @@ impl Names for ByC {
 fn variadic_stores_precede_the_record_call_site() {
     let func = caller();
     let heap = blaze_own::testing::heap();
-    for isa in [APPLE, LINUX] {
+    for isa in [APPLE, LINUX, WINDOWS] {
         let (record, _) = emit_record(must_ok_msg(blaze_lir::verify(func.view()), "the test's function is LIR"), &ByC, &crate::RoutinePlaces::NONE, isa, heap.alloc()).unwrap_or_else(|why| panic!("{isa:?}: {why}"));
         let code: Vec<u32, Global> =
             record.code.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect();
@@ -182,8 +275,8 @@ fn variadic_stores_precede_the_record_call_site() {
         assert_eq!(code[at], enc::adrp(X16, 0), "{isa:?}: the site starts with `adrp x16, 0`");
         assert_eq!(code[at + 1], enc::ldr(Size::X, X16, X16, 0), "{isa:?}: then `ldr x16, [x16]`");
         assert_eq!(code[at + 2], enc::blr(X16), "{isa:?}: then `blr x16`, nothing between");
-        if isa.os == Os::Linux {
-            assert_ne!(code[at + 3], enc::add_imm(SP, SP, 16, false), "Linux: no area");
+        if isa.os != Os::MacOs {
+            assert_ne!(code[at + 3], enc::add_imm(SP, SP, 16, false), "{isa:?}: no area");
             continue;
         }
         let open = must_some_msg(code[..at].iter().rposition(|&w| w == enc::sub_imm(SP, SP, 16, false)), "Apple: the area opened before the site");

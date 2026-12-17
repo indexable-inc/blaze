@@ -364,15 +364,25 @@ pub fn unit_crates<'a>(
     triple: &'a str,
     alloc: Alloc<'a>,
 ) -> Result<UnitCrates<'a>, UnitsError<'a>> {
-    with alloc = alloc { unit_crates_in(graph, lock, members, toolchain, triple) }
+    with alloc = alloc { collect_units(graph, lock, members, Some((toolchain, triple))) }
 }
 
-fn unit_crates_in<'a>(
+/// Assemble workspace units for a freestanding build. The caller must check
+/// the resolved root attributes of every crate for `#![no_core]`.
+pub fn freestanding_units<'a>(
     graph: &'a UnitGraph<'_>,
     lock: &'a Lock<'_>,
     members: &[Member<'a>],
-    toolchain: ToolchainView<'a>,
-    triple: &'a str,
+    alloc: Alloc<'a>,
+) -> Result<UnitCrates<'a>, UnitsError<'a>> {
+    with alloc = alloc { collect_units(graph, lock, members, None) }
+}
+
+fn collect_units<'a>(
+    graph: &'a UnitGraph<'_>,
+    lock: &'a Lock<'_>,
+    members: &[Member<'a>],
+    installed: Option<(ToolchainView<'a>, &'a str)>,
 ) -> Result<UnitCrates<'a>, UnitsError<'a>> using alloc: Alloc<'a> {
     let units = graph.units.as_slice();
     // Both sides of the graph share the first directory declared for each package.
@@ -420,22 +430,27 @@ fn unit_crates_in<'a>(
         ("blaze-machine", "blaze_machine", Role::Blaze, None),
         ("blaze-std", "bstd", Role::Bstd, None),
     ];
-    let rows = toolchain.units(triple).ok_or(UnitsError::NoTarget { triple })?;
-    let all = GuardedVec::from_iter_in(rows, alloc);
-    let sys = blaze_toolchain::sysroot(&toolchain, triple, false).ok_or(UnitsError::NoTarget { triple })?;
-    let closure = toolchain_closure(&all, GuardedVec::from_iter_in([idx(sys.bstd.0)], alloc))?;
-    for (index, (row, &reachable)) in all.iter().zip(closure.iter()).enumerate() {
-        if reachable && row.kind == ToolchainKind::Lib && !row.for_host {
-            let krate = toolchain.krate(row.krate);
-            for (package, lib, role, pinned) in &mut providers {
-                if krate.name == *package && krate.lib == *lib && krate.role == *role {
-                    if let Some((first, _, _)) = pinned.replace((index, krate.version, *row)) {
-                        return Err(UnitsError::AmbiguousProvider { package: *package, first, second: index });
+    let pinned = if let Some((toolchain, triple)) = installed {
+        let rows = toolchain.units(triple).ok_or(UnitsError::NoTarget { triple })?;
+        let all = GuardedVec::from_iter_in(rows, alloc);
+        let sys = blaze_toolchain::sysroot(&toolchain, triple, false).ok_or(UnitsError::NoTarget { triple })?;
+        let closure = toolchain_closure(&all, GuardedVec::from_iter_in([idx(sys.bstd.0)], alloc))?;
+        for (index, (row, &reachable)) in all.iter().zip(closure.iter()).enumerate() {
+            if reachable && row.kind == ToolchainKind::Lib && !row.for_host {
+                let krate = toolchain.krate(row.krate);
+                for (package, lib, role, pinned) in &mut providers {
+                    if krate.name == *package && krate.lib == *lib && krate.role == *role {
+                        if let Some((first, _, _)) = pinned.replace((index, krate.version, *row)) {
+                            return Err(UnitsError::AmbiguousProvider { package: *package, first, second: index });
+                        }
                     }
                 }
             }
         }
-    }
+        Some((toolchain, triple, sys, all))
+    } else {
+        None
+    };
     let mut at_of = guard(Vec::from_elem(usize::MAX, units.len()), alloc);
     while let Some(at) = todo.0.pop() {
         let (Some(seen), Some(slot), Some(u)) = (reached.0.get_mut(at), at_of.0.get_mut(at), units.get(at)) else {
@@ -490,7 +505,12 @@ fn unit_crates_in<'a>(
     });
 
     let mut crates: GuardedVec<'a, UnitCrate<'a>> = GuardedVec::new_in(alloc);
-    let (sysroot, test_crate) = toolchain_crates(toolchain, triple, sys, &all, at_of.0.as_mut_slice(), rust_std, blaze, rust_test, &mut crates)?;
+    let (sysroot, test_crate) = match pinned {
+        Some((toolchain, triple, sys, all)) => toolchain_crates(
+            toolchain, triple, sys, &all, at_of.0.as_mut_slice(), rust_std, blaze, rust_test, &mut crates,
+        )?,
+        None => (Sysroot::default(), None),
+    };
     let first = crates.len();
 
     let mut next = first;
@@ -508,6 +528,9 @@ fn unit_crates_in<'a>(
             continue;
         }
         let name = u.crate_name.as_str();
+        if installed.is_none() && macro_crates.is_macro_crate(u) {
+            return Err(UnitsError::NoMacroToolchain { krate: name, target: blaze_toolchain::MACRO_TRIPLE });
+        }
         let base = numbered("/package/", u.package.0, alloc);
         let root = joined_root(&base, u.root.as_str()).ok_or(UnitsError::RootLeavesPackage { krate: name, root: u.root.as_str() })?;
         let mut deps = GuardedVec::new_in(alloc);
@@ -567,7 +590,9 @@ fn unit_crates_in<'a>(
     let mut refused = GuardedVec::new_in(alloc);
     let macro_from = crates.len();
     let mut built_for_macro = GuardedVec::new_in(alloc);
-    macro_side::add_macro_side(graph, &macro_crates, lock, members, toolchain, at_of, &mut crates, &mut build_scripts, &mut refused, &mut built_for_macro)?;
+    if let Some((toolchain, _)) = installed {
+        macro_side::add_macro_side(graph, &macro_crates, lock, members, toolchain, at_of, &mut crates, &mut build_scripts, &mut refused, &mut built_for_macro)?;
+    }
     built_for_macro.sort_unstable();
     built_for_macro.dedup();
     let bins = crate::crate_env::PackageBins::of(graph, alloc);
@@ -685,7 +710,7 @@ fn toolchain_crates<'a>(
             }
         }
         let mut features = GuardedVec::new_in(alloc);
-        features.extend(row.features());
+        features.extend(toolchain_features(triple, &krate, row));
         let mut cfg = GuardedVec::with_capacity_in(cfg_base.len() + features.len() + 1, alloc);
         cfg.extend(cfg_base.iter().copied());
         cfg.extend(features.iter().map(|f| ("feature", Some(*f))));
@@ -817,6 +842,24 @@ pub fn edition_of(e: edition::Edition) -> Edition {
         edition::Edition::Edition2021 => Edition::E2021,
         edition::Edition::Edition2024 => Edition::E2024,
     }
+}
+
+/// Features of a pinned toolchain unit, used for both cfg and the unit key.
+/// The ARM64 PE writer binds DLL imports directly. Select the sysroot's own
+/// raw-dylib bindings in std and its windows-link shim, even on shelves cut
+/// with the default import-library bindings. No new dependency is required.
+pub fn toolchain_features<'a>(
+    triple: &str,
+    krate: &blaze_toolchain::CrateRow<'_>,
+    row: &blaze_toolchain::UnitRow<'a>,
+) -> impl Iterator<Item = &'a str> + use<'a> {
+    const RAW: &str = "windows_raw_dylib";
+    let add_raw = triple == "aarch64-pc-windows-msvc"
+        && row.kind == ToolchainKind::Lib
+        && !row.for_host
+        && (krate.role == Role::Std || (krate.role == Role::Library && krate.lib == "windows_link" && krate.dir == "windows_link"))
+        && !row.features().any(|f| f == RAW);
+    row.features().chain(add_raw.then_some(RAW))
 }
 
 /// Common prefix for toolchain unit keys. A pack can serve multiple manifest rows.

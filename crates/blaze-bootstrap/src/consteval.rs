@@ -368,7 +368,7 @@ fn initialized_scalar_bytes<A: core::alloc::Allocator>(rec: &ConstRecord<A>) -> 
 /// Preserve the stored bits, including the declared width of negative signed values.
 pub fn decode_scalar_u128<A: core::alloc::Allocator>(rec: &ConstRecord<A>) -> Option<u128> {
     let bytes = initialized_scalar_bytes(rec)?;
-    let mut bits = [0; 16];
+    let mut bits = [0u8; 16];
     bits.get_mut(..bytes.len())?.copy_from_slice(bytes);
     Some(u128::from_le_bytes(bits))
 }

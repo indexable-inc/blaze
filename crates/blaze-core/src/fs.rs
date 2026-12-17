@@ -14,6 +14,8 @@ mod private;
 
 pub(crate) use private::private;
 pub use private::{check_dir_private, check_home_dir_private};
+#[cfg(windows)]
+pub use private::check_secret_file;
 
 /// macOS's listing of a directory with its stamps, in one call per buffer of entries.
 #[cfg(target_os = "macos")]
@@ -184,10 +186,10 @@ pub(crate) fn make_parent_synced(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// [`make_parent_synced`] on non-macOS Unixes: each missing directory made from the top, and
+/// [`make_parent_synced`] on Windows and non-macOS Unixes: each missing directory made from the top, and
 /// its parent synced after it, so a name made in the last of them, once synced into it, is
 /// reachable after a crash. One directory sync per directory made, none where all are there.
-#[cfg(all(unix, not(target_os = "macos")))]
+#[cfg(any(windows, all(unix, not(target_os = "macos"))))]
 pub(crate) fn make_parent_synced(path: &Path) -> io::Result<()> {
     let Some(parent) = path.parent().filter(|it| !it.as_os_str().is_empty()) else {
         return Ok(());
@@ -216,9 +218,8 @@ pub(crate) fn make_parent_synced(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// [`make_parent_synced`] where no directory can be synced (Windows: [`crate::Effect::SyncDir`]
-/// fails there, naming that): the directories made, none durable.
-#[cfg(not(unix))]
+/// [`make_parent_synced`] where no directory can be synced.
+#[cfg(not(any(unix, windows)))]
 pub(crate) fn make_parent_synced(path: &Path) -> io::Result<()> {
     make_parent_unsynced(path)
 }
@@ -841,20 +842,32 @@ pub(crate) fn sync_dir(path: &Path) -> io::Result<()> {
     sync_existing(path)
 }
 
-/// [`crate::Effect::SyncDir`] on Windows: not built. A directory's names are flushed there
-/// through a handle opened with backup semantics, which this driver does not open yet, and
-/// nothing stands in for it (rule no-fallback).
+/// [`crate::Effect::SyncDir`] on Windows. Backup semantics allows opening directories.
+/// Check the type on the same handle we flush, since ordinary files can also open this way.
 #[cfg(windows)]
 pub(crate) fn sync_dir(path: &Path) -> io::Result<()> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        // alloc: an error path.
-        format!(
-            "Effect::SyncDir of {}: this driver has no directory sync on Windows yet \
-             (FlushFileBuffers of a directory handle), and nothing stands in for it",
-            path.display()
-        ),
-    ))
+    use std::os::windows::fs::OpenOptionsExt as _;
+    use blaze_sys::windows::{
+        foundation::{ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, GENERIC_WRITE},
+        fs::{FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES},
+    };
+
+    let dir = OpenOptions::new()
+        .access_mode(GENERIC_WRITE | FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)?;
+    if !dir.metadata()?.is_dir() {
+        return Err(io::Error::from(io::ErrorKind::NotADirectory));
+    }
+    // durable: FlushFileBuffers needs write access, even to a directory.
+    dir.sync_all().map_err(|error| {
+        let kind = match error.raw_os_error().map(|code| code as u32) {
+            Some(ERROR_INVALID_FUNCTION | ERROR_INVALID_PARAMETER | ERROR_NOT_SUPPORTED) => io::ErrorKind::Unsupported,
+            _ => error.kind(),
+        };
+        // alloc: an error path. Keep the system's reason when a filesystem refuses the flush.
+        io::Error::new(kind, format!("FlushFileBuffers on directory {}: {error}", path.display()))
+    })
 }
 
 /// `bytes` written at `at` of the file at `path`, which exists.
@@ -1355,12 +1368,17 @@ pub(crate) use crate::iocp::files::{
 #[cfg(windows)]
 pub use crate::iocp::files::write_unsynced;
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn sync_dir_of(path: &Path) -> io::Result<()> {
     match path.parent() {
         // durable: the directory's sync of `Effect::Write` and `Effect::Rename`: the new name survives a crash
+        #[cfg(unix)]
         Some(parent) if !parent.as_os_str().is_empty() => sync_dir(parent),
-        Some(_) | None => Ok(()),
+        #[cfg(windows)]
+        Some(parent) => sync_dir(if parent.as_os_str().is_empty() { Path::new(".") } else { parent }),
+        #[cfg(unix)]
+        Some(_) => Ok(()),
+        None => Ok(()),
     }
 }
 

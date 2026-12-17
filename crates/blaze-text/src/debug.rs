@@ -192,6 +192,7 @@ fn sized<T>(x: &T, out: &mut dyn Put, plant: TextPlant) {
 /// [`Reflect`].
 #[derive(Clone, Copy)]
 struct Field {
+    align: usize,
     name: &'static str,
     offset: usize,
     write: DynMetadata<dyn Reflect>,
@@ -270,7 +271,7 @@ unsafe fn walk(form: Form, at: *const u8, out: &mut dyn Put, plant: TextPlant) {
                 let mut tuple = DebugTuple::new(out, "");
                 for f in fields {
                     // The field's offset in a live tuple, per the caller.
-                    tuple.field_with(|o| field(at.add(f.offset), f.write, o, plant));
+                    tuple.field_with(|o| field(at.add(f.offset), f, o, plant));
                 }
                 tuple.finish();
             }
@@ -292,12 +293,12 @@ unsafe fn parts(at: *const u8, parts: Parts, out: &mut dyn Put, plant: TextPlant
     // A packed field may happen to be aligned on one pass and not the next.
     // Use the layout guarantee so Count and the actual writer agree.
     let emit = |f: &Field, o: &mut dyn Put| {
-        let align = f.write.align_of();
+        let align = f.align;
         if parts.align < align || f.offset % align != 0 {
             o.put_str("<unaligned>");
         } else {
             // SAFETY: the reflected field lies in this live value and is aligned.
-            unsafe { field(at.add(f.offset), f.write, o, plant) };
+            unsafe { field(at.add(f.offset), f, o, plant) };
         }
     };
     match parts.named {
@@ -339,14 +340,14 @@ fn field_name(name: &'static str, plant: TextPlant) -> &'static str {
 /// # Safety
 ///
 /// SAFETY: `at` points at a live, possibly packed shared field of the type
-/// `write` is for, valid throughout the call.
-unsafe fn field(at: *const u8, write: DynMetadata<dyn Reflect>, out: &mut dyn Put, plant: TextPlant) {
-    if at.align_offset(write.align_of()) != 0 {
+/// `f.write` is for, valid throughout the call.
+unsafe fn field(at: *const u8, f: &Field, out: &mut dyn Put, plant: TextPlant) {
+    if at.addr() % f.align != 0 {
         out.put_str("<unaligned>");
         return;
     }
     // SAFETY: alignment checked above; `write` is that type's vtable for `Reflect`.
-    let value: &dyn Reflect = unsafe { &*ptr::from_raw_parts::<dyn Reflect>(at.cast::<()>(), write) };
+    let value: &dyn Reflect = unsafe { &*ptr::from_raw_parts::<dyn Reflect>(at.cast::<()>(), f.write) };
     value.reflect(out, plant);
 }
 
@@ -559,7 +560,8 @@ fn fields_of(id: TypeId, variant: usize, parent: &'static str) -> &'static [Fiel
     let mut i = 0;
     while i < count {
         let field = id.field(variant, i);
-        fields.push(Field { name: field.name(), offset: field.offset(), write: reflect_of(field.type_id(), parent) });
+        let write = reflect_of(field.type_id(), parent);
+        fields.push(Field { name: field.name(), offset: field.offset(), align: write.align_of(), write });
         i += 1;
     }
     fields.keep()

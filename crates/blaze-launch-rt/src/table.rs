@@ -793,6 +793,17 @@ pub struct Birth {
 }
 
 impl Birth {
+    /// An adopted Windows child can still call a lazy stub during OS thread
+    /// teardown. Its parent owns the birth through that final call.
+    ///
+    /// # Safety
+    /// Called once on this newly created child. The parent must retain this
+    /// unconsumed birth until the kernel thread handle is signaled.
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    pub(crate) unsafe fn enter_until_join(&self) {
+        CURRENT.set(self.thread.0);
+    }
+
     /// Called on the new thread, first thing.
     pub fn begin(self) -> Mutator {
         let thread = self.thread;
@@ -1235,6 +1246,16 @@ mod tests {
         assert!(shared.stub_word(first + 1).is_err());
         assert!(shared.stub_word(shared.stub(Slot(2))).is_err());
         assert!(shared.stub_word(first + (1_usize << 32) * arch::STUB).is_err());
+    }
+
+    #[test]
+    fn control_loop_observes_stop_even_at_an_expired_deadline() {
+        let heap = blaze_own::testing::heap();
+        let shared = test_shared(heap.shared());
+        assert!(shared.wait_timeout(Duration::ZERO).is_none());
+        shared.stop();
+        assert!(shared.is_stopping());
+        assert!(matches!(shared.wait_timeout(Duration::ZERO), Some(Event::Stop)));
     }
 
     #[test]

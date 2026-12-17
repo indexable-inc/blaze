@@ -128,7 +128,11 @@
 //!
 //! # Thread-locals
 //!
-//! `tls_addr` is the index form of crates/blaze-build/src/tls/index.rs (THREADS.md D2;
+//! On Windows ARM64, `tls_addr` reads the PE loader's TLS array through x18. The module
+//! index at [`RelocTo::TlsDesc`] selects this thread's module block. The descriptor's next
+//! word points to a table of byte offsets indexed by [`RelocTo::TlsIndex`]. No getter runs.
+//!
+//! On Unix, `tls_addr` is the index form of crates/blaze-build/src/tls/index.rs (THREADS.md D2;
 //! `pass/tls_index.rs`): a descriptor static `{key @0, root @8, count @16, cap @24, vars @32}`
 //! ([`RelocTo::TlsDesc`]), the thread-local's index as a literal word ([`RelocTo::TlsIndex`]),
 //! and a getter `fn(desc, index, root_at) -> copy` (C convention, [`RelocTo::TlsGetter`])
@@ -157,16 +161,15 @@
 //!   `atomic_rmw` (every kind), `cmpxchg`, `fence`, `data_addr` (own data, its relocations as
 //!   [`Reloc`]s; a static through a literal word placement fills, also a [`Reloc`]),
 //!   `func_addr`, `tls_addr`;
-//! - calls: `call` and `call_indirect` (C convention, at most 8 integer arguments past an
-//!   `sret`, `byval` copies, at most two integer returns; a C-variadic callee's variable
-//!   arguments in 8-byte stack slots on Apple and in the registers then stack slots on Linux:
-//!   pass/variadic.rs);
+//! - calls: `call` and `call_indirect` (C convention, `sret`, `byval` copies, up to two integer
+//!   returns). Variable arguments go on the stack on Apple, in registers then stack slots
+//!   on Linux, and in integer registers then stack slots on Windows ARM64 (pass/variadic.rs).
 //! - ends: `jump`, `br`, `switch`, `return`, `trap`, `unreachable`.
 //!
 //! Promise and hint flags are dropped (they only allow UB or say nothing); `volatile` on a
 //! load, store or atomic is honoured (each is one access of its width), atomic orderings as
 //! above. Refused by name: floats, vectors, `i128`, compounds other than integer pairs,
-//! (arguments past `x7`/`v7` go on the stack, both ways: pass/stack.rs), a C-variadic definition, a
+//! (arguments past `x7`/`v7` go on the stack, both ways: pass/stack.rs), a
 //! variable argument narrower than 32 bits, an `f32`, an `i128` or a compound, more than 510
 //! stacked or stacked under an `invoke`, more than two returns, a `volatile` bulk
 //! operation, `uninit`, `invoke` and unwinding, tail calls, `asm!` with `label` operands
@@ -519,12 +522,30 @@ pub struct Isa {
     pub os: Os,
 }
 
-/// The operating system the code runs under, as far as the code depends on it (thread-locals).
+/// The operating system whose calling convention and thread-local ABI the code uses.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Os {
     MacOs,
     Linux,
+    /// Windows ARM64 uses AAPCS64 for fixed-argument C functions and reserves x18.
+    Windows,
 }
+
+impl Os {
+    /// The corresponding target for the machine-code tiers.
+    pub const fn tier(self) -> blaze_tier::Os {
+        match self {
+            Self::MacOs => blaze_tier::Os::MacOs,
+            Self::Linux => blaze_tier::Os::Linux,
+            Self::Windows => blaze_tier::Os::Windows,
+        }
+    }
+}
+
+// Keep the exception code and the two payload words in sync with panic_unwind.
+// RaiseException(code, EXCEPTION_NONCONTINUABLE, 2, &[cookie, exception]).
+const WINDOWS_RUST_PANIC: u64 = 0xe042_4c5a;
+const WINDOWS_RAISE: &str = "kernel32.dll!RaiseException";
 
 /// A routine of the system's C library or its compiler runtime the code calls (C convention,
 /// AAPCS64: a 128-bit integer in an `x` register pair, low word first, starting at `x0` or
@@ -568,8 +589,8 @@ pub enum Routine {
     Fixsfti,
     /// `__fixunssfti(f32) -> u128`.
     Fixunssfti,
-    /// `_Unwind_Resume(exception)`: a landing block's `resume` (pass/unwind.rs); it does not
-    /// return. macOS: libSystem (its libunwind); Linux: libgcc_s.
+    /// A landing block's non-returning `resume` (pass/unwind.rs). The Windows ARM64
+    /// record binds it to `RaiseException`. Other targets call `_Unwind_Resume`.
     UnwindResume,
 }
 

@@ -50,7 +50,7 @@ use blaze_ids::extent::{
 use blaze_ids::{ContentId, Hasher};
 use blaze_keyed::kind::ReservedTag;
 use blaze_ladder::code_records::{CodeStore, EntryError, StoreError};
-use blaze_ladder::run::special::{EntryForm, StartHead};
+use blaze_ladder::run::special::{EntryForm, GuestPersonality, StartHead};
 use blaze_launch::wire::data::Datum;
 use blaze_launch::wire::run::Symbol;
 use blaze_own::{Alloc, DropWith, LinearGuard, SharedAlloc};
@@ -301,9 +301,12 @@ fn hash_head(h: &mut Hasher, head: StartHead) {
         None => {
             h.update(&[0]);
         }
-        Some(sym) => {
-            h.update(&[1]);
-            h.update(&sym.0);
+        Some(personality) => {
+            h.update(&[match personality {
+                GuestPersonality::Routine(_) => 1,
+                GuestPersonality::RustArm64SehV1(_) => 2,
+            }]);
+            h.update(&personality.symbol().0);
         }
     }
 }
@@ -318,6 +321,7 @@ fn hash_isa(h: &mut Hasher, isa: Isa) {
     let os_byte: u8 = match isa.os {
         blaze_emit::Os::MacOs => 0,
         blaze_emit::Os::Linux => 1,
+        blaze_emit::Os::Windows => 2,
     };
     h.update(&[arch_byte, u8::from(isa.lse), os_byte]);
 }
@@ -470,6 +474,7 @@ pub(crate) enum BootImageError {
     Unwind { symbol: [u8; 32], why: UnwindError },
     Eh { symbol: [u8; 32], why: EhError },
     EhOffsetMismatch { symbol: [u8; 32], what: &'static str },
+    UnsupportedArm64Seh,
     UnsupportedTarget { symbol: [u8; 32], space: Space },
     Store(StoreError),
     Entry(EntryError),
@@ -505,6 +510,7 @@ impl fmt::Display for BootImageError {
             BootImageError::Unwind { symbol, why } => write!(f, "BZEX01 unwind {}: {why}", Hex(symbol)),
             BootImageError::Eh { symbol, why } => write!(f, "BZEX01 eh {}: {why}", Hex(symbol)),
             BootImageError::EhOffsetMismatch { symbol, what } => write!(f, "BZEX01 eh ABSPTR offset mismatch for {what} in {}", Hex(symbol)),
+            BootImageError::UnsupportedArm64Seh => f.write_str("BZEX01 does not encode the Rust ARM64 SEH dispatch ABI"),
             BootImageError::UnsupportedTarget { symbol, space } => write!(f, "BZEX01 unsupported target space {space:?} for {}", Hex(symbol)),
             BootImageError::Store(why) => write!(f, "BZEX01 code store: {why}"),
             BootImageError::Entry(why) => write!(f, "BZEX01 entry decode: {why}"),
@@ -914,7 +920,8 @@ fn build_image_with_cx(
 
     let _entry_slot = ensure_slot(head.line.symbol.0, &mut slot_list, &mut slot_map.0)?;
     let personality_slot = match head.personality {
-        Some(p) => ensure_slot(p.0, &mut slot_list, &mut slot_map.0)?,
+        Some(GuestPersonality::Routine(p)) => ensure_slot(p.0, &mut slot_list, &mut slot_map.0)?,
+        Some(GuestPersonality::RustArm64SehV1(_)) => return Err(BootImageError::UnsupportedArm64Seh),
         None => NONE_U32,
     };
     let tls_ender_slot = if has_tls {
@@ -2919,7 +2926,7 @@ mod tests {
         ];
         let head = StartHead {
             line: EntryLine { form: EntryForm::CMain, symbol: CodeSymbol(entry) },
-            personality: Some(CodeSymbol([7; 32])),
+            personality: Some(GuestPersonality::Routine(CodeSymbol([7; 32]))),
         };
         let geom = Geometry::for_page_size(16_384).expect("16K geometry");
         let mut serial = with alloc = alloc { Scratch::new() };
@@ -3045,11 +3052,17 @@ mod tests {
         }];
         let head = StartHead {
             line: EntryLine { form: EntryForm::CMain, symbol: CodeSymbol(entry_sym) },
-            personality: Some(CodeSymbol(pers_sym)),
+            personality: Some(GuestPersonality::Routine(CodeSymbol(pers_sym))),
         };
         let geom = Geometry::for_page_size(16_384).expect("16K geometry");
 
         let mut img_a = with alloc = alloc { Scratch::new() };
+        let seh = StartHead { personality: Some(GuestPersonality::RustArm64SehV1(CodeSymbol(pers_sym))), ..head };
+        match bstd::test::expect_err(build_image(seh, &groups, geom, false, alloc, &mut img_a)) {
+            BootImageError::UnsupportedArm64Seh => {}
+            other => panic!("unexpected ARM64 SEH boot image error: {other:?}"),
+        }
+        assert!(img_a.is_empty());
         build_image(head, &groups, geom, false, alloc, &mut img_a).expect("build A");
         let mut img_b = with alloc = alloc { Scratch::new() };
         with alloc = alloc { img_b.extend_from_slice(b"prefix"); }

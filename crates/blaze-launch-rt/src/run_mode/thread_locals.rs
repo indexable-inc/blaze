@@ -103,6 +103,9 @@ impl TlsWrites {
     }
 }
 
+#[cfg(all(windows, target_arch = "aarch64"))]
+pub(super) mod windows;
+
 /// The run's thread-locals: not told yet, told (the two symbols), or made.
 pub(super) enum ThreadLocals<'a> {
     Untold,
@@ -189,10 +192,19 @@ impl RunMode<'_> {
         if self.told.len() >= idx(MOST_STATICS.saturating_sub(index)) {
             return Err(RunModeError::StaticsFull);
         }
-        let (slot, new) = self.slots.number(ender)?;
-        if new {
-            memory.stub(slot)?;
-        }
+        let ender_slot = if symbol == blaze_code::tls::windows_hosted_descriptor() {
+            // Hosted Windows copies live through the OS join. No pthread ender slot.
+            #[cfg(all(windows, target_arch = "aarch64"))]
+            { None }
+            #[cfg(not(all(windows, target_arch = "aarch64")))]
+            return Err(RunModeError::NotBuilt { what: "Windows ARM64 hosted TLS on another platform" });
+        } else {
+            let (slot, new) = self.slots.number(ender)?;
+            if new {
+                memory.stub(slot)?;
+            }
+            Some(slot)
+        };
         // Reserve before creating the process-lifetime key. Native publication now has
         // both a validated static word and room for the full descriptor.
         let at = memory.reserve_tls_descriptor()?;
@@ -200,7 +212,13 @@ impl RunMode<'_> {
         if at == 0 || at % 16 != 0 || at.checked_add(crate::wide(DESCRIPTOR_LEN)).is_none() {
             return Err(RunModeError::NotBuilt { what: "invalid thread-local descriptor reservation" });
         }
-        let pending = memory.pending_thread_key(memory.thunk(slot))?;
+        let pending = match ender_slot {
+            Some(slot) => memory.pending_thread_key(memory.thunk(slot))?,
+            #[cfg(all(windows, target_arch = "aarch64"))]
+            None => PendingThreadKey { value: windows::key(), native: None },
+            #[cfg(not(all(windows, target_arch = "aarch64")))]
+            None => return Err(RunModeError::NotBuilt { what: "missing TLS ender slot" }),
+        };
         let key = pending.value;
         // The header alone: the rows are written as indexes are given (zero until then, as the
         // reservation is).

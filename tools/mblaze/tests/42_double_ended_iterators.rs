@@ -23,6 +23,30 @@ fn ends() {
     assert!(iter.next().unwrap().0 == 0);
 }
 
+fn skipped_enumeration() {
+    let mut data = [0usize, 1, 2, 3];
+    let mut count = 0usize;
+    for (i, &v) in data.iter().skip(1).enumerate() {
+        assert!(i + 1 == v);
+        count += 1;
+    }
+    for (i, &v) in data.iter().enumerate().skip(1).skip(1) {
+        assert!(i == v);
+        count += 1;
+    }
+    assert!(count == 5);
+
+    // The register allocator uses this shape to link its free list.
+    for (i, slot) in data.iter_mut().enumerate().skip(1) {
+        *slot = i + 1;
+    }
+    assert!(data[0] == 0 && data[1] == 2 && data[2] == 3 && data[3] == 4);
+    for (i, slot) in data.iter_mut().skip(1).enumerate().skip(1).skip(1) {
+        *slot = i;
+    }
+    assert!(data[0] == 0 && data[1] == 2 && data[2] == 3 && data[3] == 2);
+}
+
 fn sources() {
     let mut iter = core::iter::empty::<u8>().chain(core::iter::once(9u8));
     assert!(iter.next_back().unwrap() == 9);
@@ -114,7 +138,54 @@ fn slice_keys() {
     assert!(pair.0 == 0 && pair.1 == 1);
 }
 
+// Arena::put_iter reserves its destination using the mapped iterator's length.
+fn chunk_lengths<I: ExactSizeIterator<Item = usize> + DoubleEndedIterator>(mut items: I) {
+    assert_eq!(items.len(), 3usize);
+    assert_eq!(items.next(), Some(2usize));
+    assert_eq!(items.len(), 2usize);
+    assert_eq!(items.next_back(), Some(1usize));
+    assert_eq!(items.len(), 1usize);
+    assert_eq!(items.next(), Some(2usize));
+    assert_eq!(items.len(), 0usize);
+}
+
+fn mapped_slices() {
+    let mut bytes = [1u8, 2, 3, 4, 5];
+    chunk_lengths(bytes.chunks(2).map(|part| part.len()));
+    chunk_lengths(bytes[..].chunks_mut(2).map(|part| part.len()));
+    assert_eq!(bytes.chunks_exact(2).map(|part| part.len()).len(), 2usize);
+    assert_eq!(bytes[..].windows(3).map(|part| part.len()).len(), 3usize);
+    assert_eq!(bytes[..].windows(6).map(|part| part.len()).len(), 0usize);
+}
+
+fn prefix() -> impl Iterator<Item = usize> {
+    (0usize..5).map_while(|i| if i == 2 { None } else { Some(i) })
+}
+
+#[derive(Clone, Copy)]
+struct Total(u32);
+
+fn combine(a: Total, b: Total) -> Total {
+    Total(a.0 + b.0)
+}
+
+fn sum_totals(values: &[Total]) -> Option<Total> {
+    let (&first, rest) = values.split_first()?;
+    Some(rest.iter().copied().fold(first, combine))
+}
+
 fn main() {
+    let totals = [Total(7), Total(35)];
+    assert_eq!(sum_totals(&totals).unwrap().0, 42);
+    assert_eq!(totals.iter().copied().fold(0u32, |sum, t: Total| sum + t.0), 42);
+    assert_eq!(totals.iter().fold(0u32, |sum, t| sum + t.0), 42);
+    let mut total = 0usize;
+    for i in prefix() {
+        total += i;
+    }
+    assert_eq!(total, 1usize);
+    mapped_slices();
+    skipped_enumeration();
     slice_keys();
     ends();
     sources();

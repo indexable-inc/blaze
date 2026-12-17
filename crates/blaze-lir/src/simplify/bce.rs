@@ -620,14 +620,13 @@ impl<A: Allocator> FactView<'_, A> {
             let (c, w) = const_int(view, to_idx(other))?;
             if w == width { query(cond, c) } else { None }
         };
-        let found = match self {
+        match self {
             Self::Slice(s) => {
                 for &f in s {
                     if let Some(hit) = visit(f) {
                         return Some(hit);
                     }
                 }
-                None
             }
             Self::Indexed(t) => {
                 let head = *t.const_head.get(to_idx(val))?;
@@ -642,11 +641,10 @@ impl<A: Allocator> FactView<'_, A> {
                         }
                     }
                 }
-                None
             }
-        };
+        }
         // The predecessor edge can supply the only constant bound.
-        found.or_else(|| extra.and_then(visit))
+        extra.and_then(visit)
     }
 }
 

@@ -30,8 +30,14 @@ blaze-sha256.workspace = true
 # The launcher's own start is on `std`; a hosted program's host is bstd's (`Hosting` over the
 # process's world, run.md "Every program runs in the child"). The old reason for keeping bstd
 # out, that cargo could not build it, no longer holds: blaze-cli links blaze-std under cargo.
-# On Windows (experimental v0.2), `blaze-launcher.exe` prints a typed refusal naming #1389 and
-# exits 127 without pulling Unix-only runtime dependencies.
+# The Windows ARM64 child uses the same slot runtime and a private pair of inherited pipes.
+[target.'cfg(all(windows, target_arch = "aarch64"))'.dependencies]
+blaze-code.workspace = true
+blaze-core.workspace = true
+blaze-launch.workspace = true
+blaze-launch-rt.workspace = true
+blaze-sys.workspace = true
+
 [target.'cfg(unix)'.dependencies]
 blaze-launch.workspace = true
 blaze-launch-rt.workspace = true

@@ -158,8 +158,9 @@ impl BulkReader for WindowsBulkReader<'_> {
             });
         }
         let mut successes = 0usize;
-        for (index, (request, outcome)) in requests.iter().zip(outcomes).enumerate() {
-            *outcome = self.read_request(request, index, pool);
+        for index in 0..requests.len() {
+            let outcome = &mut outcomes[index];
+            *outcome = self.read_request(&requests[index], index, pool);
             if outcome.is_ok() {
                 successes = successes.saturating_add(1);
             }

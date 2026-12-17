@@ -109,9 +109,9 @@ impl<'s> NameParts<'s> {
             let (Some(prefix), Some(tail)) = (rest.get(..part.len()), rest.get(part.len()..)) else {
                 return part.cmp(rest);
             };
-            match part.cmp(prefix) {
-                Ordering::Equal => {}
-                order @ (Ordering::Less | Ordering::Greater) => return order,
+            let order = part.cmp(prefix);
+            if order != Ordering::Equal {
+                return order;
             }
             rest = tail;
         }

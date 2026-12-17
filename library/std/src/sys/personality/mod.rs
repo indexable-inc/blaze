@@ -11,9 +11,14 @@
 //! backtraces.
 
 mod dwarf;
+#[cfg(test)]
+mod blaze_windows;
 
 #[cfg(not(any(test, doctest)))]
 cfg_select! {
+    all(not(miri), target_arch = "aarch64", target_os = "windows", target_env = "msvc", panic = "unwind") => {
+        mod blaze_windows;
+    }
     any(target_env = "msvc", target_family = "wasm") => {
         // This is required by the compiler to exist (e.g., it's a lang item),
         // but it's never actually called by the compiler because

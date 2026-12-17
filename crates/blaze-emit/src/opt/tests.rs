@@ -224,6 +224,7 @@ impl Words for LeafWords {
 }
 
 const MAC_ARM64: Machine = Machine { arch: Arch::Arm64, os: Os::MacOs, features: Machine::LSE };
+const WINDOWS_ARM64: Machine = Machine { arch: Arch::Arm64, os: Os::Windows, features: 0 };
 
 fn test_alloc() -> Alloc<'static> {
     Alloc::global()
@@ -542,7 +543,11 @@ fn midopt_keeps_original_unreachable_sources_after_pruning_and_layout() {
         TrapSource { ordinal: 1, kind: TrapKind::AfterPanic, site: Some((41, 19)), subject: None },
     ];
     let linux_x64 = Machine { arch: Arch::X86_64, os: Os::Linux, features: Machine::X64_LEVEL };
-    for (machine, selector) in [(MAC_ARM64, SelectorChoice::Misel), (linux_x64, SelectorChoice::X64)] {
+    for (machine, selector) in [
+        (MAC_ARM64, SelectorChoice::Misel),
+        (WINDOWS_ARM64, SelectorChoice::Misel),
+        (linux_x64, SelectorChoice::X64),
+    ] {
         let invalid_source = TrapSource { ordinal: 3, ..sources[0] };
         for profile in [EmitProfile::Fast, EmitProfile::MidOpt, EmitProfile::Opt] {
             assert!(matches!(
@@ -701,7 +706,7 @@ fn midopt_prunes_only_dead_sources_in_repeated_inline_copies() {
         assert_eq!(row.site, original[id].site);
     }
     let linux_x64 = Machine { arch: Arch::X86_64, os: Os::Linux, features: Machine::X64_LEVEL };
-    for machine in [MAC_ARM64, linux_x64] {
+    for machine in [MAC_ARM64, WINDOWS_ARM64, linux_x64] {
         let (record, _, _) = must_ok(super::emit_opt_record_with_profile(
             must_ok(verify(f.view())), &NoNames, &RoutinePlaces::NONE, machine,
             super::EmitProfile::MidOpt, sources.as_slice(), alloc,

@@ -76,7 +76,7 @@ pub struct DataWord {
 pub struct Data<'r> {
     pub target: Target,
     pub bytes: &'r [u8],
-    /// A power of two, at most a page.
+    /// A power of two, at most a page (8192 bytes for Windows ARM64 TLS).
     pub align: u32,
     /// Sorted by `at`, not overlapping.
     pub words: &'r [DataWord],

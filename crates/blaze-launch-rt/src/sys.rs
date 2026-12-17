@@ -312,6 +312,10 @@ pub struct Code {
     separate_data: Option<NonNull<core::ffi::c_void>>,
     /// Sorted disjoint half-open ranges. Record before changing either protection.
     retired: BTreeMap<usize, usize>,
+    /// One bit per MiB of the append-only Windows run area. Other maps
+    /// retain their normal commit policy, including mappings with data.
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    run_committed: Option<[u64; RUN_BITMAP]>,
     /// The code's bytes, a whole number of pages.
     len: usize,
     /// The data's bytes, from `exec + len`.
@@ -402,6 +406,8 @@ impl Code {
         len: usize,
     ) -> Result<WxWriteGuard<'_>, SysError> {
         self.within(call, at, len)?;
+        #[cfg(all(windows, target_arch = "aarch64"))]
+        self.commit_run(at, len)?;
         // A decommit may have replaced pages between the base and this live window.
         let write_ptr = self.write.as_ptr().wrapping_add(at);
         let exec_ptr = self.exec_at(at)?;
@@ -443,6 +449,8 @@ impl Code {
         if at % 8 != 0 {
             return Err(SysError { call: "store", errno: Errno::Inval.raw().into(), at, len: 8 });
         }
+        #[cfg(all(windows, target_arch = "aarch64"))]
+        self.commit_run(at, 8)?;
         let slot = self.write.as_ptr().wrapping_add(at);
         // SAFETY: `slot` is in the write view (`within`), aligned for a `u64` (the view is page
         // aligned and `at` a multiple of 8), writable, and lives as long as `self` (never
@@ -1339,6 +1347,68 @@ impl Code {
     }
 }
 
+// Cover the run's fixed ADRP reach without a heap allocation. A cold body,
+// a distant hot body and the word table can grow independently.
+#[cfg(all(windows, target_arch = "aarch64"))]
+const RUN_CHUNK: usize = 1 << 20;
+#[cfg(all(windows, target_arch = "aarch64"))]
+const RUN_BITMAP: usize = (crate::drive::REACH as usize).div_ceil(64 * RUN_CHUNK);
+
+#[cfg(all(windows, target_arch = "aarch64"))]
+impl Code {
+    /// Only for the append-only run mapping. A section made with SEC_RESERVE
+    /// can commit pages on demand but cannot individually release them.
+    pub(crate) fn map_run(len: usize, words_end: usize) -> Result<Code, SysError> {
+        if len > crate::drive::REACH as usize || words_end > len || RUN_CHUNK % page()? != 0 {
+            return Err(SysError { call: "run mapping geometry", errno: Errno::Inval.raw().into(), at: 0, len });
+        }
+        let mut code = Self::map_section(len, 0, true)?;
+        if let Err(why) = code.commit_run(0, words_end) {
+            // SAFETY: no address has been exposed and neither view is in use.
+            unsafe { code.release() };
+            return Err(why);
+        }
+        Ok(code)
+    }
+
+    /// The caller bounds-checked the range. Commit before constructing a
+    /// Rust slice or atomic, and before the run-side address can be published.
+    fn commit_run(&mut self, at: usize, len: usize) -> Result<(), SysError> {
+        use blaze_sys::windows::memory::{Allocation, Protect, virtual_alloc};
+
+        let Some(bits) = self.run_committed.as_mut() else { return Ok(()) };
+        if len == 0 { return Ok(()); }
+        for chunk in at / RUN_CHUNK..=(at + len - 1) / RUN_CHUNK {
+            let word = &mut bits[chunk / 64];
+            let bit = 1u64 << (chunk % 64);
+            if *word & bit != 0 { continue; }
+            let start = chunk * RUN_CHUNK;
+            let size = RUN_CHUNK.min(self.len - start);
+            // Both mappings start at section offset zero. Keep each view at
+            // its original protection, even where code and .xdata share pages.
+            for (base, protect) in [(self.write, Protect::ReadWrite), (self.exec, Protect::ExecuteRead)] {
+                // SAFETY: this page-aligned chunk belongs to the reserved
+                // section and the single writer has not published it yet.
+                let address = unsafe { base.add(start).cast::<core::ffi::c_void>() };
+                let committed = unsafe { virtual_alloc(address.as_ptr(), size, Allocation::COMMIT, protect) }
+                    .map_err(|why| SysError {
+                        call: "VirtualAlloc(run section)",
+                        errno: why.code().cast_signed(),
+                        at: start,
+                        len: size,
+                    })?;
+                if committed != address {
+                    return Err(SysError {
+                        call: "VirtualAlloc(run section base)", errno: Errno::Fault.raw().into(), at: start, len: size,
+                    });
+                }
+            }
+            *word |= bit;
+        }
+        Ok(())
+    }
+}
+
 #[cfg(target_os = "windows")]
 impl Code {
     /// Reserves `len` bytes of code then `data` bytes of data (each a whole number of pages),
@@ -1355,6 +1425,10 @@ impl Code {
     ///   `len + data` view from the section and immediately tightens `0..len` to
     ///   `PAGE_EXECUTE_READ` and `len..len + data` to `PAGE_READWRITE` before returning `Code`.
     pub fn map_with_data(len: usize, data: usize) -> Result<Code, SysError> {
+        Self::map_section(len, data, false)
+    }
+
+    fn map_section(len: usize, data: usize, reserve: bool) -> Result<Code, SysError> {
         use blaze_sys::windows::Handle;
         use blaze_sys::windows::foundation::close_handle;
         use blaze_sys::windows::memory::{
@@ -1400,15 +1474,30 @@ impl Code {
         let use_placeholder = data > 0 && len % gran == 0 && whole % gran == 0;
         let section_len = if data == 0 || use_placeholder { len } else { whole };
 
-        let section_raw =
-            create_pagefile_mapping(section_len, Protect::ExecuteReadWrite).map_err(|err| {
-                SysError {
-                    call: "CreateFileMappingW(code and data)",
-                    errno: err.code().cast_signed(),
-                    at: 0,
-                    len: section_len,
-                }
+        let section_raw = if reserve {
+            use blaze_sys::windows::memory::CreateFileMappingW;
+
+            const SEC_RESERVE: u32 = 0x0400_0000; // winnt.h
+            let low = u32::try_from(section_len).map_err(|_| SysError {
+                call: "reserved section length", errno: Errno::Inval.raw().into(), at: 0, len: section_len,
             })?;
+            // SAFETY: anonymous pagefile section, no name or inherited handle.
+            // ExecuteReadWrite is the section ceiling. Neither view is RWX.
+            let section = unsafe {
+                CreateFileMappingW(
+                    Handle::INVALID, core::ptr::null(), Protect::ExecuteReadWrite.bits() | SEC_RESERVE,
+                    0, low, core::ptr::null(),
+                )
+            };
+            if section.is_null() { Err(blaze_sys::windows::WinError::last()) } else { Ok(section) }
+        } else {
+            create_pagefile_mapping(section_len, Protect::ExecuteReadWrite)
+        }.map_err(|err| SysError {
+            call: "CreateFileMappingW(code and data)",
+            errno: err.code().cast_signed(),
+            at: 0,
+            len: section_len,
+        })?;
         let section = SectionGuard(section_raw);
 
         let write_raw = map_view_with_access(section_raw, FILE_MAP_READ | FILE_MAP_WRITE, 0, len)
@@ -1574,7 +1663,11 @@ impl Code {
         drop(section);
         let exec = exec_raw.cast::<u8>();
         let write = write_guard.into_inner().cast::<u8>();
-        Ok(Code { exec, write, separate_data, len, data, retired: BTreeMap::new() })
+        Ok(Code {
+            exec, write, separate_data, len, data, retired: BTreeMap::new(),
+            #[cfg(target_arch = "aarch64")]
+            run_committed: reserve.then_some([0; RUN_BITMAP]),
+        })
     }
 
     /// Marks retired whole pages `PAGE_NOACCESS` in both views so any stray fetch or write faults.

@@ -127,6 +127,8 @@ use blaze_typeck::{
     Adt, BodyView, Checked, ExprId, FmtTrait, FnSig, ItemKey, LangItem, List, Mutbl, PTy, PTys,
     PatId, PortableTys,
 };
+use crate::lower_lir::StageBError;
+use crate::sink_bridge::SinkBridgeError;
 
 pub use body_lower::{
     CalleeTarget, LoweredAir, lower_checked_to_air, lower_closure_to_air,
@@ -1250,9 +1252,16 @@ pub enum BuildError {
     /// AIR move and initialization facts could not be established.
     AirDrop { statement: u32, what: &'static str },
     /// Verified AIR could not be lowered to target LIR.
-    AirStageB(crate::lower_lir::StageBError),
+    AirStageB(StageBError),
+    /// A Stage B layout failure, resolved while the body's local and ground type
+    /// tables are still available. Invalid indices leave the corresponding field empty.
+    AirLayout {
+        ty: blaze_typeck::typed_body::AirTy,
+        ground: Option<PTy>,
+        portable: Option<blaze_typeck::typed_body::PortableTy>,
+    },
     /// Streaming verified LIR into a sink failed.
-    AirSink(crate::sink_bridge::SinkBridgeError),
+    AirSink(SinkBridgeError),
     /// A call that may unwind whose cleanup cannot be built exactly (walk/unwind.rs names what
     /// is missing): refused rather than miss or double a destructor.
     NoCleanup { what: &'static str },
@@ -1526,6 +1535,9 @@ impl fmt::Display for BuildError {
                 write!(f, "AIR statement {statement}: {what}")
             }
             BuildError::AirStageB(error) => write!(f, "Stage B AIR lowering: {error}"),
+            BuildError::AirLayout { ty, ground, portable } => {
+                write!(f, "Stage B layout failed for {ty:?} ({portable:?}, ground {ground:?})")
+            }
             BuildError::AirSink(error) => write!(f, "AIR sink emission: {error}"),
             BuildError::Unsupported { expr, what: what @ (MISSING_DROP_ALLOC | INCOMPATIBLE_DROP_ALLOC) } => {
                 write!(f, "{what} at expression {}", expr.0)

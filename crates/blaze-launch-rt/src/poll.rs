@@ -350,7 +350,10 @@ fn plan_moves(
         resume.push(Move { from, to })?;
     }
     // The caller's callee-saved registers, from the fast frame's save area.
-    for (k, (lo, hi)) in frame.pairs().enumerate() {
+    for (k, (higher_reg, lower_reg)) in frame.pairs().enumerate() {
+        // The stopped thread uses the host ABI. Windows ARM64 save_regp_x and
+        // save_fregp_x put the lower-numbered register at the lower address.
+        let (lo, hi) = if cfg!(windows) { (lower_reg, higher_reg) } else { (higher_reg, lower_reg) };
         let at = fp.checked_sub(16 * (crate::wide(k) + 1)).ok_or(PollError::StackUnderflow { sp: fp })?;
         resume.push(Move { from: Src::Stack(at), to: saved_dst(lo)? })?;
         resume.push(Move { from: Src::Stack(at + 8), to: saved_dst(hi)? })?;
@@ -986,11 +989,11 @@ mod osr_registry_tests {
         // - `x19` holds live value 1 (`0xAAAA`)
         // - `[sp + 16]` holds live value 2 (`0xBBBB`)
         // - slot is at `sp + 32`
-        // - caller's `x20` saved at `fp - 16` (`0x2020`), `x19` saved at `fp - 8` (`0x1919`).
+        // - caller's x19:x20 saved immediately below FP in host order.
         let mut stack = ModelStack { words: [0; STACK_WORDS] };
         stack.write(sp + 16, 0xBBBB).expect("cell write");
-        stack.write(fp - 16, 0x2020).expect("saved x20");
-        stack.write(fp - 8, 0x1919).expect("saved x19");
+        stack.write(fp - 16, if cfg!(windows) { 0x1919 } else { 0x2020 }).expect("first slot");
+        stack.write(fp - 8, if cfg!(windows) { 0x2020 } else { 0x1919 }).expect("second slot");
 
         regs.x[19] = 0xAAAA;
         regs.x[30] = 0xDEAD;

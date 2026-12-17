@@ -704,7 +704,7 @@ impl<'d: 'a, 'a, C: ExpandCx> ByName<'d, 'a, C> {
             written,
             written_range: at.written,
             local: local.is_some(),
-            answers: vector(self.alloc),
+            answers: vector::<TokenStream<'a>>(self.alloc),
             pending: None,
         })
     }
@@ -935,9 +935,11 @@ impl<'d: 'a, 'a, C: ExpandCx> ByName<'d, 'a, C> {
                                 '\t' => text.push_str("\\t"),
                                 '\0' => text.push_str("\\0"),
                                 c if c.is_control() => {
-                                    for escaped in c.escape_unicode() {
-                                        text.push(escaped);
-                                    }
+                                    use core::fmt::Write;
+                                    let mut escaped = FixedString::<10>::new();
+                                    write!(escaped, "\\u{{{:x}}}", u32::from(c))
+                                        .map_err(|_| Refused::Failed(Failure::Stream(StreamError::TooLarge { table: blaze_expand::Table::Text })))?;
+                                    text.push_str(escaped.as_str());
                                 }
                                 c => text.push(c),
                             }

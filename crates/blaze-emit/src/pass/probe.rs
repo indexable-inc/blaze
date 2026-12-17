@@ -12,11 +12,12 @@
 //!
 //! # How far `sp` drops
 //!
-//! The prologue's `stp fp, lr, [sp, #-16]!` writes at `entry - 16`; the two words at
+//! The prologue saves FP and LR at `entry - 16` (or `entry - 80` for Windows variadics).
+//! The two words at
 //! `frame_at` then take `F` (the frame) off `sp`; a function whose slots ask more than 16 bytes
 //! of alignment (`most_align`) then rounds `sp` down, which drops it by up to `most_align - 16`
 //! more (`entry` and `F` are multiples of 16). So the drop below the `stp`'s write is at most
-//! `D = F + (most_align - 16)`, and a function with `16 + D <= PROBE_STEP` pays nothing: its two
+//! `D = F + (most_align - 16)`, and a function with `entry_sp + D <= PROBE_STEP` pays nothing: its two
 //! `sub`s stay, no word is added anywhere. (The first version counted `F` alone: a 4080-byte
 //! frame with a 1 KiB-aligned slot then dropped up to 5088 bytes untouched.)
 //!
@@ -77,6 +78,20 @@ use crate::{
 /// file's sequence as the table's `glue::PROBE` template (table_gen/arm64_glue.rs).
 pub(crate) const PROBE_STEP: u32 = 4096;
 
+/// Subtract the whole pages of an ARM64 stack allocation, touching each
+/// page in order. X17 is scratch both on entry and before the call target is
+/// loaded. The caller subtracts the remaining bytes with its usual immediate.
+pub(crate) fn whole_pages(bytes: u32) -> [u32; 5] {
+    debug_assert!(bytes >= PROBE_STEP && u64::from(bytes) < FRAME_LIMIT);
+    [
+        enc::movz(X17, bytes / PROBE_STEP, 0),
+        enc::sub_imm(SP, SP, PROBE_STEP >> 12, true),
+        enc::str(Size::X, ZR, SP, 0),
+        enc::sub_imm(X17, X17, 1, false),
+        enc::cbnz(X17, -3),
+    ]
+}
+
 impl<A: Allocator> Pass<'_, '_, A> {
     /// The frame size including alignment slack and the offset of the `byval`
     /// copies. Both are final once the last instruction is lowered.
@@ -115,8 +130,8 @@ impl<A: Allocator> Pass<'_, '_, A> {
             self.set(at, enc::add_imm(rd, SP, to >> 12, true))?;
             self.set(at.checked_add(4).ok_or(too_large)?, enc::add_imm(rd, rd, to & 0xfff, false))?;
         }
-        // Include the saved pair and up to most_align - 16 more bytes of rounding.
-        let drop = u64::from(frame).checked_add(most_align)
+        // Include all saved pairs and up to most_align - 16 more bytes of rounding.
+        let drop = u64::from(frame).checked_add(most_align - 16 + u64::from(self.entry_sp))
             .ok_or(EmitError::TooLarge { what: "the stack probe distance" })?;
         if drop <= u64::from(PROBE_STEP) {
             self.set(frame_at, enc::sub_imm(SP, SP, frame >> 12, true))?;

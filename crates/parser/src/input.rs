@@ -186,7 +186,7 @@ impl Input {
     #[inline]
     pub fn with_capacity(capacity: usize) -> Self {
         let mut words = crate::scratch::lend::<InputWords>();
-        crate::event::reserve_hint::<u32>(&mut words, capacity.saturating_add(PAD));
+        crate::event::reserve_hint::<u32>(&mut **words, capacity.saturating_add(PAD));
         words.extend([EOF_WORD; PAD]);
         Self { words, marked: Extensions::NONE }
     }

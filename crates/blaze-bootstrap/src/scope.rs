@@ -518,9 +518,10 @@ pub fn verify_workspace_scopes<'a>(
     const MAX_REPORTED: usize = 32;
 
     let overflow = || BootstrapError::Scope(fmt_msg(format_args!("scope summary count overflow"), alloc));
-    for (k, (c, input)) in names.crates().iter().zip(crates.crates.iter()).enumerate() {
-        modules = modules.checked_add(names.modules(k).count()).ok_or_else(overflow)?;
-        items = items.checked_add(names.items(k).count()).ok_or_else(overflow)?;
+    for (c, input) in names.crates().iter().zip(crates.crates.iter()) {
+        // Counting the source tables avoids sorting every crate's keys just for the summary.
+        modules = modules.checked_add(c.tree.modules.len()).and_then(|n| n.checked_add(c.made.len())).ok_or_else(overflow)?;
+        items = items.checked_add(c.tables.texts.len()).ok_or_else(overflow)?;
 
         // The leading toolchain count excludes the proc-macro target's own sysroot.
         if matches!(input.origin, Origin::Toolchain { .. }) {
@@ -531,7 +532,7 @@ pub fn verify_workspace_scopes<'a>(
             continue;
         }
         // Apply the reporting limit in module order, independent of hash layout.
-        let mut failing = Buffer::new_in(alloc);
+        let mut failing: Buffer<'_, (ItemKey, &blaze_surface::ScopeBuilder<&str>)> = Buffer::new_in(alloc);
         for (&key, done) in c.done.iter() {
             let scope = done.scope.as_ref();
             if !scope.errors.is_empty() {
@@ -596,18 +597,18 @@ fn format_scope_error(
     match error {
         ScopeError::Import { path, segment, why, .. } => {
             out.push_str(": unresolved import `");
-            write_path(out, path.kind, &path.segments);
+            write_path(out, path.kind, path.segments.as_slice());
             writeln!(out, "` at segment {segment} ({why:?})")
         }
         ScopeError::Macro { path, segment, why, .. } => {
             out.push_str(": unresolved macro `");
-            write_path(out, path.kind, &path.segments);
+            write_path(out, path.kind, path.segments.as_slice());
             writeln!(out, "!` at segment {segment} ({why:?})")
         }
         ScopeError::ExternCrate { name } => writeln!(out, ": extern crate `{name}` not found"),
         ScopeError::RestrictedNotAncestor { path } => {
             out.push_str(": visibility path `");
-            write_path(out, path.kind, &path.segments);
+            write_path(out, path.kind, path.segments.as_slice());
             writeln!(out, "` is not an ancestor module")
         }
         ScopeError::Duplicate { ns, name, .. } => writeln!(out, ": duplicate {ns:?} definition `{name}`"),

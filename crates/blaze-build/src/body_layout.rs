@@ -477,7 +477,7 @@ fn materialize_air_stage_b<A: Allocator + Copy>(
     if let Some(error) = cx.failure {
         return Err(error);
     }
-    let lir = result.map_err(BuildError::AirStageB)?;
+    let lir = result.map_err(|error| cx.stage_error(error))?;
     finish_stage_b(cx, lir)
 }
 
@@ -730,7 +730,7 @@ fn prepare_cold<'a>(
         return Err(error);
     }
     let selected = result.map_err(|error| match error {
-        SinkBridgeError::StageB(error) => BuildError::AirStageB(error),
+        SinkBridgeError::StageB(error) => cx.stage_error(error),
         error => BuildError::AirSink(error),
     })?;
     match selected {
@@ -759,7 +759,7 @@ pub(crate) fn build_pre_split_machine<A: Allocator + Copy>(
     if let Some(error) = cx.failure {
         return Err(error);
     }
-    let (func, shape) = result.map_err(BuildError::AirStageB)?;
+    let (func, shape) = result.map_err(|error| cx.stage_error(error))?;
     if !cx.refs.is_empty() || !cx.statics.is_empty() || !cx.thread_locals.is_empty() || !cx.vtables.is_empty() {
         return Err(BuildError::UnsupportedSig {
             what: "a .do machine with external references at the pre-split API",
@@ -1137,6 +1137,13 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
 
     fn ground_ty(&self, ty: AirTy) -> Option<PTy> {
         self.ground_types.get(ty.index()).copied()
+    }
+
+    fn stage_error(&self, error: StageBError) -> BuildError {
+        let StageBError::Layout { ty } = error else { return BuildError::AirStageB(error) };
+        let ground = self.ground_ty(ty);
+        let portable = self.body.tys().get(ty);
+        BuildError::AirLayout { ty, ground, portable }
     }
 
     fn caller_location_fact(
@@ -1975,7 +1982,7 @@ impl<A: Allocator + Copy> LowerCx<'_, '_, '_, A> {
                 arity(count + usize::from(max.is_some()))?;
                 let mut operands = [Ssa(0); 6];
                 if call.is_scalar() {
-                    let first = operands.first_mut().ok_or_else(|| refuse("missing NEON operand"))?;
+                    let first = operands.get_mut(0).ok_or_else(|| refuse("missing NEON operand"))?;
                     *first = scalar(0)?;
                     if builder.ty(*first) != Ty::I64 {
                         return Err(refuse("a scalar NEON intrinsic operand type"));
@@ -2178,6 +2185,15 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
             }
             attrs
         })
+    }
+
+    fn cannot_unwind_target(&mut self) -> Result<Option<u32>, StageBError> {
+        let Some(item) = self.adts.lang_fn("panic_cannot_unwind") else { return Ok(None) };
+        let target = self.reference(Instance { item, args: List::EMPTY }).map_err(|error| {
+            self.failure = Some(error);
+            StageBError::Unsupported { statement: 0, operation: "panic_cannot_unwind function reference" }
+        })?;
+        Ok(Some(target))
     }
 
     fn entry_tracks_caller(&self) -> bool {
@@ -3510,7 +3526,7 @@ fn asm_decimal(bits: u128, format: u32) -> Option<([u8; 40], usize)> {
     let bits = bits & mask;
     let negative = format >> 8 == 1 && (bits >> (width - 1)) & 1 != 0;
     let mut magnitude = if negative { bits.wrapping_neg() & mask } else { bits };
-    let mut bytes = [0; 40];
+    let mut bytes = [0u8; 40];
     let mut start = bytes.len();
     loop {
         start = start.checked_sub(1)?;

@@ -45,7 +45,8 @@ pub struct FnCacheStats {
 }
 
 pub trait FnCodeCache: Sync {
-    fn get<'a>(&self, key: &FnCacheKey, alloc: Alloc<'a>) -> Option<Buffer<'a, u8>>;
+    /// Return the verified record and the length of its machine code alone.
+    fn get<'a>(&self, key: &FnCacheKey, alloc: Alloc<'a>) -> Option<(Buffer<'a, u8>, usize)>;
     fn put(&self, key: &FnCacheKey, record_bytes: &[u8]);
     fn stats(&self) -> FnCacheStats;
 }
@@ -129,6 +130,7 @@ where
             Os::MacOs => 0,
             Os::Linux => 1,
             Os::Device => 2,
+            Os::Windows => 3,
         }])
         .part(&machine.features.to_le_bytes())
         .part(&[match tier {
@@ -228,7 +230,7 @@ pub fn decode_cache_entry<'a>(
     expected_key: &FnCacheKey,
     frame: &[u8],
     alloc: Alloc<'a>,
-) -> Option<Buffer<'a, u8>> {
+) -> Option<(Buffer<'a, u8>, usize)> {
     let payload = frame.get(HEADER..)?;
     if frame.get(..8)? != &ENTRY_MAGIC || frame.get(8..40)? != &expected_key.0 {
         return None;
@@ -239,8 +241,8 @@ pub fn decode_cache_entry<'a>(
     {
         return None;
     }
-    read(payload).ok()?;
-    Some(Buffer::from_slice_in(payload, alloc))
+    let code_bytes = read(payload).ok()?.code().len();
+    Some((Buffer::from_slice_in(payload, alloc), code_bytes))
 }
 
 #[cfg(test)]
@@ -323,7 +325,9 @@ mod tests {
         with alloc = alloc { record.code.push(0xc3); }
         let bytes = encoded(&seal_x86_64(record).unwrap(), alloc);
         let frame = encode_cache_entry(&original, bytes.as_slice(), alloc).unwrap();
-        assert!(decode_cache_entry(&original, &frame, alloc).is_some());
+        let (hit, code_bytes) = decode_cache_entry(&original, &frame, alloc).unwrap();
+        assert_eq!(hit.as_slice(), bytes.as_slice());
+        assert_eq!(code_bytes, 1);
         for changed in [
             key("blaze-bootstrap-codegen-v2", target, tier, symbol, b"a", 1, 1, trap),
             key(version, TargetSpec::LinuxArm64, tier, symbol, b"a", 1, 1, trap),
@@ -340,5 +344,10 @@ mod tests {
         let foreign = |name| key(version, target, tier, name, b"", 1, 1, trap);
         assert_ne!(foreign(Named::C("foo")), foreign(Named::C("bar")));
         assert_ne!(foreign(Named::C("foo")), foreign(Named::WeakC("foo")));
+        let import = |target, name| key(version, target, tier, Named::C(name), b"", 1, 1, trap);
+        let windows = import(TargetSpec::WindowsArm64, "kernel32.dll!Sleep");
+        assert_ne!(windows, import(TargetSpec::LinuxArm64, "kernel32.dll!Sleep"));
+        assert_ne!(windows, import(TargetSpec::WindowsArm64, "other.dll!Sleep"));
+        assert_ne!(windows, import(TargetSpec::WindowsArm64, "Sleep"));
     }
 }

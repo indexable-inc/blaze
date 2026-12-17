@@ -247,7 +247,7 @@ impl<'a> PathsView<'a> {
     }
 
     /// Directory `d`'s subdirectories, in name order. Panics for an invalid directory id.
-    pub fn child_dirs(&self, d: DirId) -> core::iter::Map<Range<u32>, fn(u32) -> DirId> {
+    pub fn child_dirs(&self, d: DirId) -> impl DoubleEndedIterator<Item = DirId> + ExactSizeIterator + Clone + use<> {
         let to_dir: fn(u32) -> DirId = DirId;
         run(self.cols.dirs_end, idx(d.0), 1)
             .unwrap_or_else(|| out_of_bounds("PathsView::child_dirs", idx(d.0), self.dirs()))
@@ -255,7 +255,7 @@ impl<'a> PathsView<'a> {
     }
 
     /// Directory `d`'s files, in name order. Panics for an invalid directory id.
-    pub fn files_in(&self, d: DirId) -> core::iter::Map<Range<u32>, fn(u32) -> PathId> {
+    pub fn files_in(&self, d: DirId) -> impl DoubleEndedIterator<Item = PathId> + ExactSizeIterator + Clone + use<> {
         let to_path: fn(u32) -> PathId = PathId;
         run(self.cols.files_end, idx(d.0), 0)
             .unwrap_or_else(|| out_of_bounds("PathsView::files_in", idx(d.0), self.dirs()))

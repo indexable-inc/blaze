@@ -404,6 +404,9 @@ const BASE_ARM64_MACOS: &[&str] = &[
 /// aarch64-unknown-linux-gnu, CPU `generic`: rustc.json's `cfg` for it.
 const BASE_ARM64_LINUX: &[&str] = &["neon", "outline-atomics"];
 
+/// aarch64-pc-windows-msvc, CPU `generic`: rustc.json's `cfg` for it.
+const BASE_ARM64_WINDOWS: &[&str] = &["neon"];
+
 /// x86_64-apple-darwin: rustc.json's `cfg` and `nightly_cfg` for it.
 const BASE_X86_64_MACOS: &[&str] =
     &["cmpxchg16b", "fxsr", "lahfsahf", "sse", "sse2", "sse3", "sse4.1", "ssse3", "x87"];
@@ -411,16 +414,21 @@ const BASE_X86_64_MACOS: &[&str] =
 /// x86_64-unknown-linux-gnu: rustc.json's `cfg` and `nightly_cfg` for it.
 const BASE_X86_64_LINUX: &[&str] = &["fxsr", "sse", "sse2", "x87"];
 
+/// x86_64-pc-windows-msvc: rustc.json's `cfg` and `nightly_cfg` for it.
+const BASE_X86_64_WINDOWS: &[&str] = &["cmpxchg16b", "fxsr", "lahfsahf", "sse", "sse2", "sse3", "x87"];
+
 /// The features the target's default CPU has, as the pinned rustc gives them with no
 /// `-C target-cpu` and no `-C target-feature` (see the module's sources).
 pub fn base(arch: Arch, os: Os) -> Features {
     let bits = match (arch, os) {
         (Arch::Arm64, Os::MacOs) => const { named(AARCH64, BASE_ARM64_MACOS) },
         (Arch::Arm64, Os::Linux) => const { named(AARCH64, BASE_ARM64_LINUX) },
+        (Arch::Arm64, Os::Windows) => const { named(AARCH64, BASE_ARM64_WINDOWS) },
         (Arch::X86_64, Os::MacOs) => const { named(X86_64, BASE_X86_64_MACOS) },
         (Arch::X86_64, Os::Linux) => const { named(X86_64, BASE_X86_64_LINUX) },
+        (Arch::X86_64, Os::Windows) => const { named(X86_64, BASE_X86_64_WINDOWS) },
         (Arch::Arm64 | Arch::X86_64, Os::Device)
-        | (Arch::Nvptx64 | Arch::Amdgpu, Os::MacOs | Os::Linux | Os::Device) => 0,
+        | (Arch::Nvptx64 | Arch::Amdgpu, Os::MacOs | Os::Linux | Os::Windows | Os::Device) => 0,
     };
     Features { arch, bits }
 }

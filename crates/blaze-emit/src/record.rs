@@ -139,6 +139,9 @@ pub(crate) fn emit_record_sourced<'a>(
     let mut out = Code::new_in(alloc);
     let mut guarded_form = LinearGuard::new(Form::new_in(alloc), Form::free);
     let form = &mut *guarded_form;
+    form.windows_hosted_tls = isa.os == crate::Os::Windows
+        && func.refs.iter().any(|r| r.kind == blaze_lir::func::RefKind::Tls as u32)
+        && matches!(names.name(Outside::TlsDesc), Some(Named::Symbol(s)) if s == blaze_code::tls::windows_hosted_descriptor());
     pass::run(
         func,
         &[],
@@ -183,7 +186,7 @@ pub(crate) fn emit_record_sourced<'a>(
                     });
                 }
                 SiteTo::Import(to) => {
-                    let target = target_of(&mut record, names, to, 0)?;
+                    let target = target_of(&mut record, names, isa.os, to, 0)?;
                     record.relocs.push(Reloc { at: row.at, in_relro: false, kind: RelocKind::GotPage21, target, addend: 0 });
                     record.relocs.push(Reloc { at: low_at, in_relro: false, kind: RelocKind::GotPageOff12, target, addend: 0 });
                 }
@@ -194,11 +197,15 @@ pub(crate) fn emit_record_sourced<'a>(
             let target = match row.to {
                 WordTo::OwnCode => OWN_CODE,
                 WordTo::OwnRelro => OWN_RELRO,
-                WordTo::Import(to) => target_of(&mut record, names, to, row.addend)?,
+                WordTo::Import(to) => target_of(&mut record, names, isa.os, to, row.addend)?,
             };
             record.words.push(Word { at: row.at, target, addend: row.addend });
         }
-        if (func.head.attrs & blaze_lir::func::FnAttrs::NAKED) == 0 {
+        // A Windows variadic frame has 64 bytes between the FP/LR pair and entry SP.
+        // Frame::PLAIN would incorrectly describe entry SP as FP + 16.
+        let windows_variadic = isa.os == crate::Os::Windows
+            && func.sigs[func.head.sig as usize].bits & blaze_lir::func::SigRec::VARIADIC != 0;
+        if (func.head.attrs & blaze_lir::func::FnAttrs::NAKED) == 0 && !windows_variadic {
             pass::unwind::into_record(&form.unwind, &mut record).map_err(RecordEmitError::Emit)?;
         }
         for source in traps {
@@ -213,8 +220,17 @@ pub(crate) fn emit_record_sourced<'a>(
 
 /// The index of `to` among `record`'s targets (added again each time: `seal` merges equal
 /// targets), for a site (`addend` 0) or a word holding its address plus `addend`.
-fn target_of(record: &mut Emitted<'_>, names: &dyn Names, to: RelocTo, addend: i64) -> Result<u32, RecordEmitError> {
+fn target_of(
+    record: &mut Emitted<'_>,
+    names: &dyn Names,
+    os: crate::Os,
+    to: RelocTo,
+    addend: i64,
+) -> Result<u32, RecordEmitError> {
     let (of, space) = match to {
+        RelocTo::Routine(crate::Routine::UnwindResume) if os == crate::Os::Windows => {
+            return Ok(record.outside(crate::WINDOWS_RAISE));
+        }
         // The C library's or the compiler runtime's: the record keeps the name for `dlsym`.
         RelocTo::Routine(routine) => return Ok(record.outside(routine.symbol())),
         // A function's address is its body's: its import word holds it, and the image rewrites

@@ -413,7 +413,7 @@ impl ExpandedAssocList {
 
     // Probe only on an actual BLAKE3 collision. Reverse-order rollback keeps slots dense.
     fn name_slot(&self, kind: AssocItemKind, name: &str) -> (NameSlot, Option<usize>) {
-        let mut slot = (kind == AssocItemKind::Type, blaze_blake3::hash(name.as_bytes()), 0);
+        let mut slot: NameSlot = (kind == AssocItemKind::Type, blaze_blake3::hash(name.as_bytes()), 0usize);
         while let Some(&index) = self.names.get(&slot) {
             if strip_raw_ident(self.item_name(&self.items()[index])) == name {
                 return (slot, Some(index));

@@ -19,6 +19,7 @@ fn member(id: u32) -> Member<'static> {
 }
 
 const TRIPLE: &str = "aarch64-apple-darwin";
+const WINDOWS: &str = "aarch64-pc-windows-msvc";
 
 fn a() -> Alloc<'static> {
     Alloc::global()
@@ -28,7 +29,7 @@ fn t(s: &str) -> Text<'static> {
     Text::from_str_in(s, a())
 }
 
-/// One target with Rust std and bstd's pinned lang providers.
+/// Rust std and bstd's pinned lang providers, with the windows-link shim on Windows.
 fn toolchain() -> Vec<u8> {
     toolchain_with_machine_deps(&[("blaze_own", 7), ("core", 0)])
 }
@@ -54,6 +55,7 @@ fn toolchain_with_machine_deps(machine_deps: &'static [(&'static str, u32)]) -> 
         CrateIn { name: "blaze-std", version: "1.0.0", ..krate("bstd", Role::Bstd, 5) },
         CrateIn { name: "blaze-own", version: "1.0.0", ..krate("blaze_own", Role::Blaze, 6) },
         CrateIn { name: "blaze-machine", version: "1.0.0", ..krate("blaze_machine", Role::Blaze, 7) },
+        CrateIn { name: "windows-link", ..krate("windows_link", Role::Library, 8) },
     ];
     let lib = |krate: u32, deps: &'static [(&'static str, u32)]| UnitIn { krate, kind: ToolchainKind::Lib, for_host: false, root: "src/lib.rs", features: &[], deps, sysroot: blaze_toolchain::ImplicitSysroot::Core };
     let units = [
@@ -68,9 +70,49 @@ fn toolchain_with_machine_deps(machine_deps: &'static [(&'static str, u32)]) -> 
         UnitIn { features: &["std"], ..lib(5, &[("core", 0)]) },
     ];
     let cfg = [("target_os", Some("macos")), ("unix", None)];
-    let targets = [TargetIn { triple: TRIPLE, units: &units, cfg: &cfg }];
+    let win_std = UnitIn {
+        features: &["backtrace", "windows_raw_dylib"],
+        ..lib(2, &[("alloc", 1), ("core", 0), ("windows_link", 8)])
+    };
+    let win_units = [units[0], units[1], win_std, units[3], units[4], units[5], units[6], units[7], lib(7, &[])];
+    let targets = [
+        TargetIn { triple: TRIPLE, units: &units, cfg: &cfg },
+        TargetIn { triple: WINDOWS, units: &win_units, cfg: &[("target_os", Some("windows")), ("windows", None)] },
+    ];
     let Ok(bytes) = blaze_toolchain::record::write(&crates, &targets, a()) else { panic!("invalid toolchain fixture") };
     crate::guarded::guard(bytes, a()).0.as_slice().to_vec()
+}
+
+#[test]
+fn arm64_windows_sysroot_selects_raw_dylib_once_in_cfg_and_unit_key() {
+    let bytes = toolchain();
+    let view = ToolchainView::open(&bytes, ToolchainView::id_of_bytes(&bytes)).expect("fixture");
+    let mut crates = crate::GuardedVec::new_in(a());
+    let _ = with alloc = a() {
+        let sys = blaze_toolchain::sysroot(&view, WINDOWS, false).expect("Windows sysroot");
+        let all = crate::GuardedVec::from_iter_in(view.units(WINDOWS).expect("Windows units"), a());
+        super::toolchain_crates(view, WINDOWS, sys, &all, &mut [], true, false, false, &mut crates).expect("Windows sysroot")
+    };
+    const RAW: &str = "windows_raw_dylib";
+    for c in crates.iter() {
+        let expected: &[&str] = match c.name {
+            "std" => &["backtrace", RAW],
+            "windows_link" => &[RAW],
+            _ => &[],
+        };
+        assert_eq!(c.features.as_slice(), expected);
+        assert_eq!(c.cfg.iter().filter(|atom| **atom == ("feature", Some(RAW))).count(), usize::from(!expected.is_empty()));
+    }
+    let shim = crates.iter().find(|c| c.name == "windows_link").expect("shim");
+    let expected_key = super::toolchain_unit_hasher(&[8; 32], ToolchainKind::Lib, "2024", [RAW].into_iter()).finish();
+    assert_eq!(shim.key.0, expected_key);
+    let row = view.units(WINDOWS).expect("Windows units").nth(8).expect("shim row");
+    let mut krate = view.krate(row.krate);
+    for other in [TRIPLE, "x86_64-pc-windows-msvc", "wasm32-wasip1"] {
+        assert!(super::toolchain_features(other, &krate, &row).next().is_none());
+    }
+    krate.role = Role::Registry;
+    assert!(super::toolchain_features(WINDOWS, &krate, &row).next().is_none());
 }
 
 const LOCK: &str = r#"version = 4

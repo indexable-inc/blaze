@@ -6,9 +6,11 @@
 //! stored-allocator ADTs:
 //!
 //! - [`emit_pe32plus`] emits byte-deterministic PE32+ EXE and DLL images (`TimeDateStamp = 0`,
-//!   sorted exports, sorted `.pdata`/`.xdata` unwind stubs, sorted `.reloc` `DIR64` base
+//!   sorted exports, sorted `.pdata`/`.xdata` unwind records, sorted `.reloc` `DIR64` base
 //!   relocation blocks, full `.idata` IAT + ILT + Import Directory Table, `HIGH_ENTROPY_VA |
 //!   DYNAMIC_BASE | NX_COMPAT | TERMINAL_SERVER_AWARE`, and standard Windows PE checksum).
+//! - The records exporter also embeds its image identity as a CodeView RSDS GUID in a
+//!   read-only `.buildid` section. The running compiler uses that identity to key its caches.
 //! - [`verify_pe32plus`] is a pure `#![no_std]`, zero-allocation structural validator checking
 //!   DOS/PE headers, `0x1000` VA / `0x200` file alignment, data directory bounds, IAT/ILT/IDT
 //!   parity, Export Directory sort order, `.pdata`/`.xdata` unwind tables, base relocation block
@@ -23,11 +25,126 @@ use blaze_own::cap::Vec;
 use crate::bytes;
 use crate::error::ExportError;
 use crate::input::Platform;
-use crate::layout::{FixTo, Laid, Member, Plan, TextEmitPlan};
+use crate::layout::{FixTo, Laid, Member, Plan, TextEmitPlan, to_idx as u32_to_usize};
+
+mod float_to_wide;
+pub mod ucrt;
+mod wide_div;
+mod wide_to_float;
 use crate::par::{
     ContiguousSink, EmitError, EmitImage, EmitSink, ExportLinkTimes, ExportRunner, ImageSink,
     OffsetSink, SequentialExportRunner, SliceOutputSink, VecImageSink, usize_to_u64,
 };
+
+/// Append a Windows ARM64 compiler builtin shared by PE and hosted code.
+/// These leaves use only volatile registers, with no stack, calls or relocations.
+/// Other names leave `code` unchanged, including UCRT wrappers that need an IAT.
+pub fn arm64_builtin(name: &str, code: &mut Vec<u8>) -> bool using alloc: Alloc<'_> {
+    let mut emit = |word| bytes::u32(code, word);
+    match name {
+        "__udivti3" => wide_div::div_rem(false, false, &mut emit),
+        "__umodti3" => wide_div::div_rem(false, true, &mut emit),
+        "__divti3" => wide_div::div_rem(true, false, &mut emit),
+        "__modti3" => wide_div::div_rem(true, true, &mut emit),
+        "__floatuntisf" => wide_to_float::to_float(false, false, &mut emit),
+        "__floatuntidf" => wide_to_float::to_float(false, true, &mut emit),
+        "__floattisf" => wide_to_float::to_float(true, false, &mut emit),
+        "__floattidf" => wide_to_float::to_float(true, true, &mut emit),
+        "__fixunssfti" => float_to_wide::from_float(false, false, &mut emit),
+        "__fixunsdfti" => float_to_wide::from_float(false, true, &mut emit),
+        "__fixsfti" => float_to_wide::from_float(true, false, &mut emit),
+        "__fixdfti" => float_to_wide::from_float(true, true, &mut emit),
+        _ => return false,
+    }
+    true
+}
+
+/// Statically linked compiler builtins and UCRT inline functions. The caller
+/// uses the same rebased GOT slot for direct calls and function pointers.
+pub(crate) struct Arm64Runtime {
+    pub(crate) code: Vec<u8>,
+    /// Import index and RVA in the same order as the deduplicated imports.
+    entries: Vec<(usize, u64)>,
+    /// Calls in these functions need the final IAT slot RVA.
+    calls: Vec<(usize, &'static str)>,
+}
+
+impl Arm64Runtime {
+    /// Derive dependencies from the exact instructions to be emitted. Only
+    /// direct requests for inline wrappers pull in their backing UCRT exports.
+    pub(crate) fn add_dependencies(imports: &mut Vec<crate::layout::Import<'_>>) using alloc: Alloc<'_> {
+        use blaze_code::record::Symbol;
+        for i in 0..imports.len() {
+            if let Some(shim) = ucrt::Shim::named(imports[i].name) {
+                shim.emit(&mut |inst| {
+                    if let ucrt::Inst::Call(name) = inst {
+                        imports.push(crate::layout::Import { symbol: Symbol::of_name(name), name, weak: false });
+                    }
+                });
+            }
+        }
+    }
+
+    pub(crate) fn plan(
+        platform: Platform,
+        imports: &[crate::layout::Import<'_>],
+        start: u64,
+    ) -> Self using alloc: Alloc<'_> {
+        let mut code = Vec::new();
+        let mut entries = Vec::new();
+        let mut calls = Vec::new();
+        if platform == Platform::WindowsArm64 {
+            for (index, import) in imports.iter().enumerate() {
+                let at = start + usize_to_u64(code.len());
+                if !arm64_builtin(import.name, &mut code) {
+                    let Some(shim) = ucrt::Shim::named(import.name) else { continue };
+                    shim.emit(&mut |inst| match inst {
+                        ucrt::Inst::Word(word) => bytes::u32(&mut code, word),
+                        ucrt::Inst::Call(target) => {
+                            calls.push((code.len(), target));
+                            code.extend_from_slice(&[0; 12]); // adrp / ldr / blr
+                        }
+                    });
+                }
+                entries.push((index, at));
+            }
+        }
+        Self { code, entries, calls }
+    }
+
+    fn bind_calls(
+        &self, text: &mut [u8], text_at: u64, imports: &[crate::layout::Import<'_>], iat: &[u64],
+    ) -> Result<(), ExportError> {
+        let start = text.len().checked_sub(self.code.len())
+            .ok_or(ExportError::PeEmit(PeEmitError::RelocOutOfBounds))?;
+        for &(offset, name) in self.calls.as_slice() {
+            let slot = imports.iter().position(|item| item.name == name)
+                .and_then(|i| iat.get(i))
+                .ok_or(ExportError::PeEmit(PeEmitError::RelocOutOfBounds))?;
+            let at = start.checked_add(offset).ok_or(ExportError::PeEmit(PeEmitError::RelocOutOfBounds))?;
+            let pc = text_at.checked_add(usize_to_u64(at)).ok_or(ExportError::PeEmit(PeEmitError::ImageTooLarge))?;
+            crate::layout::emit_got_stub(text, usize_to_u64(at), pc, *slot, blaze_code::record::Symbol::of_name(name), false)?;
+            bytes::put32(text, at + 8, blaze_code::a64::BLR_X16)
+                .ok_or(ExportError::PeEmit(PeEmitError::RelocOutOfBounds))?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub(crate) fn address(&self, index: usize) -> Option<u64> {
+        self.entries.iter().find(|&&(k, _)| k == index).map(|&(_, at)| at)
+    }
+
+    #[blaze::consumes]
+    pub(crate) fn free(self) using alloc: Alloc<'_> {
+        self.calls.free();
+        self.entries.free();
+        self.code.free();
+    }
+}
 
 // ---- PE32+ Format Constants ----
 
@@ -41,6 +158,10 @@ pub const IMAGE_FILE_MACHINE_ARM64: u16 = 0xAA64;
 pub const SECTION_ALIGNMENT: u32 = 0x1000;
 pub const FILE_ALIGNMENT: u32 = 0x0200;
 pub const IMAGE_BASE_ALIGNMENT: u64 = 0x1_0000;
+
+// PE32+ permits a 64-bit image base but caps the mapped image at 2 GiB,
+// including the headers, zero-fill and the last section's alignment padding.
+const MAX_IMAGE_SIZE: u32 = 1 << 31;
 
 pub const DEFAULT_EXE_IMAGE_BASE: u64 = 0x0000_0001_4000_0000;
 pub const DEFAULT_DLL_IMAGE_BASE: u64 = 0x0000_0001_8000_0000;
@@ -78,7 +199,10 @@ pub const DIR_EXPORT: usize = 0;
 pub const DIR_IMPORT: usize = 1;
 pub const DIR_EXCEPTION: usize = 3;
 pub const DIR_BASERELOC: usize = 5;
+pub const DIR_DEBUG: usize = 6;
+pub const DIR_TLS: usize = 9;
 pub const DIR_IAT: usize = 12;
+pub const DIR_DELAY_IMPORT: usize = 13;
 pub const NUM_DATA_DIRECTORIES: usize = 16;
 const NUM_DATA_DIRECTORIES_U32: u32 = 16;
 
@@ -90,6 +214,11 @@ const OPTIONAL_HEADER_LEN: usize = 240;
 const SECTION_HEADER_LEN: usize = 40;
 const SECTION_HEADER_LEN_U32: u32 = 40;
 const CHECKSUM_OPT_OFFSET: usize = 64;
+const DEBUG_DIRECTORY_SIZE: u32 = 28;
+const IMAGE_DEBUG_TYPE_CODEVIEW: u32 = 2;
+// RSDS signature, GUID, age and a NUL for the empty PDB path.
+const RSDS_SIZE: u32 = 4 + 16 + 4 + 1;
+const BUILD_ID_SIZE: u32 = DEBUG_DIRECTORY_SIZE + RSDS_SIZE;
 const IMPORT_DESCRIPTOR_LEN: usize = 20;
 const IMPORT_DESCRIPTOR_LEN_U32: u32 = 20;
 const EXPORT_DIRECTORY_LEN: usize = 40;
@@ -162,6 +291,15 @@ pub enum PeKind {
 }
 
 impl PeKind {
+    // The main thread can enter the same compiler routines as a bstd worker.
+    // Match its 16 MiB reserve on ARM64. Windows commits pages on demand.
+    fn stack_reserve(self, arch: PeArch) -> u64 {
+        match (self, arch) {
+            (Self::Executable, PeArch::Aarch64) => 16 << 20,
+            _ => 1 << 20,
+        }
+    }
+
     pub const fn default_image_base(self) -> u64 {
         match self {
             Self::Executable => DEFAULT_EXE_IMAGE_BASE,
@@ -249,6 +387,472 @@ pub struct PeUnwindEntry {
     pub prolog_size: u8,
 }
 
+/// Keep the ARM64 unwind recipe paired with its range when sorting the exception directory.
+#[derive(Clone, Copy)]
+struct PlannedUnwind {
+    range: PeUnwindEntry,
+    arm64: Arm64Unwind,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Arm64Unwind {
+    /// Raw ranges and records that declare no frame.
+    EndOnly,
+    /// Scope words in the shared table, retained by index through the .pdata sort.
+    /// For protected frames the handler and action table immediately follow the scopes.
+    Frame { first: u32, count: u16, chained: bool, saves: Arm64Saves, protected: bool },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Arm64Saves {
+    /// X19-X28 then D8-D15 in push order. FP/LR sit above the selected pairs.
+    Pairs(u16),
+    /// The reference emitter's Windows C variadic prologue saves the incoming
+    /// X0-X7 above FP/LR to make va_list contiguous with the stack arguments.
+    Variadic,
+}
+
+impl Arm64Saves {
+    fn mask(self) -> u16 {
+        match self {
+            Self::Pairs(mask) => mask,
+            Self::Variadic => 0,
+        }
+    }
+
+    fn count(self) -> u32 {
+        self.mask().count_ones()
+    }
+
+    fn code_bytes(self, chained: bool) -> u32 {
+        let pairs = self.count();
+        u32::from(chained) + 3 + u32::from(pairs != 0) + 2 * pairs
+    }
+
+    fn pop_fp_lr(self) -> u32 {
+        match self {
+            Self::Pairs(_) => blaze_code::a64::LDP_FP_LR,
+            Self::Variadic => 0xa8c5_7bfd, // ldp fp, lr, [sp], #80
+        }
+    }
+
+    fn prologue(self, code: &[u8]) -> bool {
+        use blaze_code::a64::{self, Reg};
+        match self {
+            Self::Pairs(_) => bytes::rd_u32(code, 0) == Some(a64::STP_FP_LR) && self.matches_pairs(code, 4, false),
+            Self::Variadic => {
+                if code.len() < 28 || bytes::rd_u32(code, 0) != Some(0xa9bb_7bfd) { // stp fp, lr, [sp, #-80]!
+                    return false;
+                }
+                // Require the four argument homes from blaze-emit/pass.rs. An arbitrary
+                // frame without a frame word (e.g. naked asm) is not a variadic function.
+                for pair in 0u8..4 {
+                    let Some(store) = a64::stp(Reg::new(2 * pair), Reg::new(2 * pair + 1), Reg::FP, 16 * (1 + i32::from(pair))) else {
+                        return false;
+                    };
+                    if bytes::rd_u32(code, 8 + 4 * usize::from(pair)) != Some(store) {
+                        return false;
+                    }
+                }
+                true
+            }
+        }
+    }
+
+    fn reset_sp(self) -> u32 {
+        use blaze_code::a64::{self, Reg};
+        if self.mask() == 0 {
+            a64::mov_sp(Reg::SP, Reg::FP)
+        } else {
+            0xd100_03bf | ((16 * self.count()) << 10) // sub sp, fp, #saved_bytes
+        }
+    }
+
+    fn pair_word(bit: u8, pop: bool) -> u32 {
+        // stp r,r+1,[sp,#-16]! / ldp r,r+1,[sp],#16 for X or D registers.
+        let (base, reg) = if bit < 5 {
+            (if pop { 0xa8c1_03e0 } else { 0xa9bf_03e0 }, 19 + 2 * u32::from(bit))
+        } else {
+            (if pop { 0x6cc1_03e0 } else { 0x6dbf_03e0 }, 8 + 2 * u32::from(bit - 5))
+        };
+        base | ((reg + 1) << 10) | reg
+    }
+
+    fn matches_pairs(self, code: &[u8], at: usize, pop: bool) -> bool {
+        let mask = self.mask();
+        if mask == 0 { return true; }
+        let mut pos = at;
+        for bit in 0u8..9 {
+            if mask & (1 << bit) != 0 {
+                if pop {
+                    if pos < 4 { return false; }
+                    pos -= 4;
+                }
+                if bytes::rd_u32(code, pos) != Some(Self::pair_word(bit, pop)) {
+                    return false;
+                }
+                if !pop { pos += 4; }
+            }
+        }
+        true
+    }
+}
+
+impl Arm64Unwind {
+    // FunctionLength is an 18-bit instruction count, including for leaf records.
+    const MAX_BYTES: u32 = 0x3_ffff * 4;
+
+    fn plan_leaf(
+        arch: PeArch,
+        mut range: PeUnwindEntry,
+        entries: &mut Vec<PlannedUnwind>,
+    ) -> Result<(), PeEmitError> using alloc: Alloc<'_> {
+        let end = range.end_offset;
+        while arch == PeArch::Aarch64 && end - range.begin_offset > Self::MAX_BYTES {
+            range.end_offset = range.begin_offset + Self::MAX_BYTES;
+            entries.try_push(PlannedUnwind { range, arm64: Self::EndOnly })
+                .map_err(|error| PeEmitError::Alloc(error.why))?;
+            range.begin_offset = range.end_offset;
+        }
+        range.end_offset = end;
+        entries.try_push(PlannedUnwind { range, arm64: Self::EndOnly })
+            .map_err(|error| PeEmitError::Alloc(error.why))
+    }
+
+    fn frame(member: &Member<'_>, may_protect: bool) -> Result<Option<Arm64Saves>, PeEmitError> {
+        let start = member.tier.is_none()
+            && (member.symbol == crate::start::start_symbol("_start_win_arm64")
+                || member.symbol == crate::start::start_symbol("wrapper"));
+        Self::record_frame(member.symbol, member.record, member.record.code(), start, may_protect)
+    }
+
+    fn record_frame(
+        symbol: blaze_code::record::Symbol,
+        record: blaze_tier::record::RecordView<'_>,
+        code: &[u8],
+        start: bool,
+        may_protect: bool,
+    ) -> Result<Option<Arm64Saves>, PeEmitError> {
+        if record.is_x86_64() || code.len() != record.code().len() {
+            return Err(PeEmitError::InvalidArm64Frame { symbol });
+        }
+        // Never discard language actions under an aborting profile, or dispatch
+        // a nested panic through the personality itself.
+        if !may_protect && crate::layout::record_has_lsda(record) {
+            return Err(PeEmitError::UnsupportedArm64LandingPad { symbol });
+        }
+        let saves = if start {
+            Arm64Saves::Pairs(0)
+        } else if let Some(frame) = record.unwind_frame() {
+            Arm64Saves::Pairs(u16::from(frame.x_pairs) | (u16::from(frame.d_pairs) << 5))
+        } else if Arm64Saves::Variadic.prologue(code) {
+            // Frame::PLAIN would put the caller's SP at FP + 16 instead of FP + 80.
+            // The variadic emitter therefore leaves the portable frame word empty.
+            Arm64Saves::Variadic
+        } else {
+            return Ok(None);
+        };
+        // A declared frame must not degrade to a leaf. That would make the Windows
+        // unwinder return to the current function with the current stack pointer.
+        if !Self::canonical(code, saves) {
+            return Err(PeEmitError::InvalidArm64Frame { symbol });
+        }
+        Ok(Some(saves))
+    }
+
+    fn canonical(code: &[u8], saves: Arm64Saves) -> bool {
+        use blaze_code::a64;
+
+        let fp = 4 + 4 * u32_to_usize(saves.count());
+        if code.len() < fp + 8 || code.len() % 4 != 0
+            || !saves.prologue(code)
+            || bytes::rd_u32(code, fp) != Some(a64::MOV_FP_SP | ((16 * saves.count()) << 10))
+        {
+            return false;
+        }
+        // Every FP/LR pop must be immediately followed by a return or tail branch.
+        // Do not guess about a partial or noncanonical restore sequence.
+        let pop_fp_lr = saves.pop_fp_lr();
+        let mut at = fp + 4;
+        while at < code.len() {
+            let Some(word) = bytes::rd_u32(code, at) else { return false };
+            // Ignore the immediate for recognition, then require exactly the entry allocation.
+            if (word & !(0x7f << 15)) == (a64::LDP_FP_LR & !(0x7f << 15)) {
+                if word != pop_fp_lr || !saves.matches_pairs(code, at, true) {
+                    return false;
+                }
+                at += 4;
+                let Some(exit) = bytes::rd_u32(code, at) else { return false };
+                if exit != a64::RET && exit & a64::BR.0 != a64::BR.1 && exit & a64::B.0 != a64::B.1 {
+                    return false;
+                }
+            } else if a64::is_ret(word) {
+                return false;
+            }
+            at += 4;
+        }
+        true
+    }
+
+    /// Microsoft ARM64 exception handling, "Large functions". Each fragment has
+    /// its own word offsets. Never separate a restore from the rest of its epilogue.
+    fn plan_frame(
+        code: &[u8],
+        saves: Arm64Saves,
+        begin: u32,
+        mut handler: Option<Arm64Handler<'_>>,
+        entries: &mut Vec<PlannedUnwind>,
+        scopes: &mut Vec<u32>,
+    ) -> Result<(), PeEmitError> using alloc: Alloc<'_> {
+        let reset_sp = saves.reset_sp();
+        let pop_fp_lr = saves.pop_fp_lr();
+        let pair_bytes = u32_to_usize(saves.count()) * 4;
+        let mut start = 0;
+        while start < code.len() {
+            let chained = start != 0;
+            let first = u32::try_from(scopes.len()).map_err(|_| PeEmitError::ImageTooLarge)?;
+            let mut count = 0u16;
+            let mut end = start;
+            while end < code.len() {
+                let restore = bytes::rd_u32(code, end).ok_or(PeEmitError::UnwindOutOfBounds)? == reset_sp;
+                let pop = end + pair_bytes + if restore { 4 } else { 0 };
+                let epilogue = bytes::rd_u32(code, pop) == Some(pop_fp_lr);
+                let next = if epilogue { pop + 8 } else { end + 4 };
+                if next - start > u32_to_usize(Self::MAX_BYTES) || (epilogue && count == u16::MAX) {
+                    break;
+                }
+                if epilogue {
+                    // set_fp is unnecessary if SP has already been adjusted. A
+                    // continuation skips its leading end_c for every epilogue.
+                    let skip = if restore { 0 } else if pair_bytes == 0 { 1 } else { 2 };
+                    let index = u32::from(chained) + skip;
+                    let offset = u32::try_from((end - start) / 4).map_err(|_| PeEmitError::ImageTooLarge)?;
+                    scopes.try_push(offset | (index << 22)).map_err(|error| PeEmitError::Alloc(error.why))?;
+                    count += 1;
+                }
+                end = next;
+            }
+            let at = |offset| u32::try_from(offset).ok().and_then(|v| begin.checked_add(v))
+                .ok_or(PeEmitError::UnwindOutOfBounds);
+            let range = PeUnwindEntry { begin_offset: at(start)?, end_offset: at(end)?, prolog_size: 0 };
+            if let Some(h) = &mut handler {
+                h.write_fragment(range.begin_offset - begin, range.end_offset - begin, scopes)?;
+            }
+            entries.try_push(PlannedUnwind {
+                range, arm64: Self::Frame { first, count, chained, saves, protected: handler.is_some() },
+            }).map_err(|error| PeEmitError::Alloc(error.why))?;
+            start = end;
+        }
+        Ok(())
+    }
+
+    /// Unpacked .xdata. Epilogues share the prologue codes: set_fp or add_fp,
+    /// saved pairs, save_fplr_x, end. end_c marks a fragment with no actual prologue.
+    fn write_xdata(self, words: u32, scopes: &[u32], out: &mut Vec<u8>) using alloc: Alloc<'_> {
+        const SINGLE: u32 = 1 << 21;
+        const ONE_WORD: u32 = 1 << 27;
+        let Self::Frame { first, count, chained, saves, protected } = self else {
+            bytes::u32(out, words | ONE_WORD | SINGLE);
+            out.extend_from_slice(&[0xe4, 0xe3, 0xe3, 0xe3]);
+            return;
+        };
+        let header = words | (u32::from(protected) << 20); // X: language-specific handler
+        let start = u32_to_usize(first);
+        let exits = &scopes[start..start + usize::from(count)];
+        let pairs = saves.count();
+        let code_bytes = saves.code_bytes(chained);
+        let code_words = (code_bytes + 3) / 4;
+        // E=1 omits the scope word only when a single epilogue ends the range.
+        let mut packed = false;
+        if count == 1 {
+            let index = exits[0] >> 22;
+            let len = pairs + if index == u32::from(chained) { 3 } else { 2 };
+            if (exits[0] & 0x3_ffff) + len == words {
+                bytes::u32(out, header | (code_words << 27) | SINGLE | (index << 22));
+                packed = true;
+            }
+        }
+        if !packed {
+            if count > 31 {
+                bytes::u32(out, header);
+                bytes::u32(out, (code_words << 16) | u32::from(count));
+            } else {
+                bytes::u32(out, header | (code_words << 27) | (u32::from(count) << 22));
+            }
+            for &scope in exits {
+                bytes::u32(out, scope);
+            }
+        }
+        if chained {
+            out.push(0xe5); // end_c
+        }
+        if pairs == 0 {
+            out.push(0xe1); // set_fp
+        } else {
+            out.extend_from_slice(&[0xe2, (2 * pairs).to_le_bytes()[0]]); // add_fp, scaled by 8
+            for bit in (0u8..9).rev() {
+                if saves.mask() & (1 << bit) == 0 { continue; }
+                // save_regp_x / save_fregp_x, pre-indexed by -16. Multi-byte
+                // unwind instructions are big-endian even on little-endian Windows.
+                let op = if bit < 5 { 0xcc01u16 | (u16::from(bit) << 7) }
+                    else { 0xda01u16 | (u16::from(bit - 5) << 7) };
+                out.extend_from_slice(&op.to_be_bytes());
+            }
+        }
+        // save_fplr_x restores FP/LR then adds (imm + 1) * 8 to SP.
+        let fp_lr = match saves { Arm64Saves::Pairs(_) => 0x81, Arm64Saves::Variadic => 0x89 };
+        out.extend_from_slice(&[fp_lr, 0xe4]); // save_fplr_x, end
+        for _ in code_bytes..code_words * 4 {
+            out.push(0xe3); // nop
+        }
+        if protected {
+            let handler = &scopes[start + exits.len()..];
+            let rows = u32_to_usize(handler[1]);
+            for &word in &handler[..2 + rows * 4] {
+                bytes::u32(out, word);
+            }
+        }
+    }
+}
+
+/// Build one dynamic ARM64 table followed by its .xdata. Both RVAs use
+/// the base of the launcher's run view, never its writable alias. The count
+/// includes every fragment. A leaf needs no table. Without a pinned handler
+/// a record requiring a landing pad must fail before publication.
+pub fn arm64_jit_unwind(
+    symbol: blaze_code::record::Symbol,
+    record: blaze_tier::record::RecordView<'_>,
+    code: &[u8],
+    code_rva: u32,
+    table_rva: u32,
+    out: &mut Vec<u8>,
+) -> Result<u32, PeEmitError> using alloc: Alloc<'_> {
+    arm64_jit_unwind_with_handler(symbol, record, code, code_rva, table_rva, None, out)
+}
+
+/// As [`arm64_jit_unwind`], with an immutable resident Rust SEH handler.
+/// Its run-view RVA must remain callable until all these frames retire.
+pub fn arm64_jit_unwind_with_handler(
+    symbol: blaze_code::record::Symbol,
+    record: blaze_tier::record::RecordView<'_>,
+    code: &[u8],
+    code_rva: u32,
+    table_rva: u32,
+    handler_rva: Option<u32>,
+    out: &mut Vec<u8>,
+) -> Result<u32, PeEmitError> using alloc: Alloc<'_> {
+    out.clear();
+    if (code_rva | table_rva) & 3 != 0 || code.len() % 4 != 0 {
+        return Err(PeEmitError::UnwindMisaligned);
+    }
+    if handler_rva.is_some_and(|rva| rva == 0 || rva & 3 != 0) {
+        return Err(PeEmitError::UnwindOutOfBounds);
+    }
+    let Some(saves) = Arm64Unwind::record_frame(symbol, record, code, false, handler_rva.is_some())? else {
+        return Ok(0);
+    };
+    let handler = if let Some(personality) = handler_rva
+        && crate::layout::record_has_lsda(record)
+    {
+        let unwind = record.unwind().map_err(|_| PeEmitError::InvalidArm64Frame { symbol })?;
+        Some(Arm64Handler { personality, function: code_rva, unwind, next: 0 })
+    } else {
+        None
+    };
+    arm64_jit_table(code, code_rva, table_rva, saves, handler, handler_rva, out)
+}
+
+impl ucrt::Shim {
+    /// A hosted wrapper has a canonical frame and no language landing pads.
+    /// Check the final code including the JIT's own call sequences.
+    pub fn jit_unwind(
+        self,
+        symbol: blaze_code::record::Symbol,
+        code: &[u8],
+        code_rva: u32,
+        table_rva: u32,
+        out: &mut Vec<u8>,
+    ) -> Result<u32, PeEmitError> using alloc: Alloc<'_> {
+        out.clear();
+        if (code_rva | table_rva) & 3 != 0 {
+            return Err(PeEmitError::UnwindMisaligned);
+        }
+        let saves = self.saves();
+        if !Arm64Unwind::canonical(code, saves) {
+            return Err(PeEmitError::InvalidArm64Frame { symbol });
+        }
+        arm64_jit_table(code, code_rva, table_rva, saves, None, None, out)
+    }
+}
+
+fn arm64_jit_table(
+    code: &[u8],
+    code_rva: u32,
+    table_rva: u32,
+    saves: Arm64Saves,
+    handler: Option<Arm64Handler<'_>>,
+    handler_rva: Option<u32>,
+    out: &mut Vec<u8>,
+) -> Result<u32, PeEmitError> using alloc: Alloc<'_> {
+    let mut entries = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
+    let mut scopes = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
+    let mut xdata = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
+    Arm64Unwind::plan_frame(code, saves, 0, handler, &mut entries, &mut scopes)?;
+    let count = u32::try_from(entries.len()).map_err(|_| PeEmitError::ImageTooLarge)?;
+    let xdata_rva = count.checked_mul(8).and_then(|n| table_rva.checked_add(n))
+        .ok_or(PeEmitError::ImageTooLarge)?;
+    build_unwind_tables(PeArch::Aarch64, code_rva, xdata_rva, &entries, &scopes, out, &mut xdata)?;
+    let table_end = u32::try_from(xdata.len()).ok().and_then(|n| xdata_rva.checked_add(n))
+        .ok_or(PeEmitError::ImageTooLarge)?;
+    let code_end = u32::try_from(code.len()).ok().and_then(|n| code_rva.checked_add(n))
+        .ok_or(PeEmitError::ImageTooLarge)?;
+    if table_rva < code_end && code_rva < table_end
+        || handler_rva.is_some_and(|at| (code_rva..code_end).contains(&at) || (table_rva..table_end).contains(&at))
+    {
+        return Err(PeEmitError::UnwindOverlap);
+    }
+    out.try_extend_from_slice(&xdata).map_err(PeEmitError::Alloc)?;
+    Ok(count)
+}
+
+/// Windows consumes the personality RVA and passes the following words to it
+/// as HandlerData. All addresses are image relative and all lengths are bytes.
+/// Keep a cursor across fragments so even very large functions take linear time.
+struct Arm64Handler<'a> {
+    personality: u32,
+    function: u32,
+    unwind: blaze_code::unwind::Unwind<'a>,
+    next: usize,
+}
+
+impl Arm64Handler<'_> {
+    fn write_fragment(&mut self, start: u32, end: u32, out: &mut Vec<u32>) -> Result<(), PeEmitError>
+    using alloc: Alloc<'_> {
+        let rva = |offset| self.function.checked_add(offset).ok_or(PeEmitError::UnwindOutOfBounds);
+        out.try_reserve(2).map_err(PeEmitError::Alloc)?;
+        out.push(self.personality);
+        let count = out.len();
+        out.push(0);
+        // Keep gaps distinct from explicit Continue rows. A fragment with no
+        // rows still needs the handler to detect a panic outside a call site.
+        while self.next < self.unwind.rows() {
+            let row = self.unwind.row(self.next);
+            if row.start >= end { break; }
+            let first = row.start.max(start);
+            let past = row.start + row.len; // validated by RecordView::unwind
+            out.try_reserve(4).map_err(PeEmitError::Alloc)?;
+            out.push(rva(first)?);
+            out.push(past.min(end) - first);
+            out.push(if row.landing == 0 { 0 } else { rva(row.landing)? });
+            out.push(row.action.code());
+            out[count] += 1;
+            if past > end { break; }
+            self.next += 1;
+        }
+        Ok(())
+    }
+}
+
 /// One 64-bit ASLR base relocation (`IMAGE_REL_BASED_DIR64`) targeting an 8-byte VA slot.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct PeBaseReloc {
@@ -316,6 +920,7 @@ pub enum PeEmitError {
     EntryOutOfBounds,
     MissingEntryForExecutable,
     EmptyImportDllName,
+    ImportDllPath,
     EmptyImportList,
     EmptyImportSymbolName,
     InvalidAsciiString,
@@ -329,6 +934,9 @@ pub enum PeEmitError {
     UnwindOutOfBounds,
     UnwindMisaligned,
     UnwindOverlap,
+    InvalidArm64Frame { symbol: blaze_code::record::Symbol },
+    UnsupportedArm64LandingPad { symbol: blaze_code::record::Symbol },
+    UnsupportedArm64PanicUnwind,
     RelocOutOfBounds,
     DuplicateReloc,
     ImageTooLarge,
@@ -366,6 +974,7 @@ pub struct VerifiedPeFacts {
     pub section_count: u16,
     pub import_dll_count: u32,
     pub import_symbol_count: u32,
+    pub has_delay_imports: bool,
     pub export_count: u32,
     pub unwind_count: u32,
     pub reloc_block_count: u32,
@@ -445,6 +1054,8 @@ fn write_data_directories(
     import: (u32, u32),
     exception: (u32, u32),
     reloc: (u32, u32),
+    debug: (u32, u32),
+    tls: (u32, u32),
     iat: (u32, u32),
 ) using alloc: Alloc<'_> {
     for index in 0..NUM_DATA_DIRECTORIES {
@@ -453,6 +1064,8 @@ fn write_data_directories(
             DIR_IMPORT => import,
             DIR_EXCEPTION => exception,
             DIR_BASERELOC => reloc,
+            DIR_DEBUG => debug,
+            DIR_TLS => tls,
             DIR_IAT => iat,
             _ => (0, 0),
         };
@@ -557,7 +1170,7 @@ fn plan_and_emit_pe32plus<'a, R: ExportRunner, S: EmitSink>(
     }
 
     for dll in spec.imports {
-        validate_ascii_cstr(dll.dll_name, PeEmitError::EmptyImportDllName)?;
+        validate_import_dll_name(dll.dll_name)?;
         if dll.symbols.is_empty() {
             return Err(PeEmitError::EmptyImportList);
         }
@@ -595,7 +1208,7 @@ fn plan_and_emit_pe32plus<'a, R: ExportRunner, S: EmitSink>(
     }
 
     // Sort unwind entries deterministically by `begin_offset` and validate.
-    let mut sorted_unwind = LinearGuard::new(Vec::<PeUnwindEntry>::new(), move |v| v.drop_with(alloc));
+    let mut sorted_unwind = LinearGuard::new(Vec::<PlannedUnwind>::new(), move |v| v.drop_with(alloc));
     sorted_unwind
         .try_reserve(spec.unwind.len())
         .map_err(PeEmitError::Alloc)?;
@@ -609,11 +1222,11 @@ fn plan_and_emit_pe32plus<'a, R: ExportRunner, S: EmitSink>(
         if spec.arch == PeArch::Aarch64 && (((u.begin_offset & 3) != 0) || ((u.end_offset & 3) != 0)) {
             return Err(PeEmitError::UnwindMisaligned);
         }
-        sorted_unwind.push(u);
+        Arm64Unwind::plan_leaf(spec.arch, u, &mut sorted_unwind)?;
     }
-    sorted_unwind.sort_unstable_by_key(|entry| entry.begin_offset);
+    sorted_unwind.sort_unstable_by_key(|row| row.range.begin_offset);
     for (prev, next) in sorted_unwind.iter().zip(sorted_unwind.iter().skip(1)) {
-        if next.begin_offset < prev.end_offset {
+        if next.range.begin_offset < prev.range.end_offset {
             return Err(PeEmitError::UnwindOverlap);
         }
     }
@@ -881,6 +1494,7 @@ fn plan_and_emit_pe32plus<'a, R: ExportRunner, S: EmitSink>(
             text_rva,
             xdata_rva,
             &sorted_unwind,
+            &[],
             &mut pdata_bytes,
             &mut xdata_bytes,
         )?;
@@ -949,7 +1563,7 @@ fn plan_and_emit_pe32plus<'a, R: ExportRunner, S: EmitSink>(
             .ok_or(PeEmitError::ImageTooLarge)?;
     }
 
-    let size_of_image = next_rva;
+    let size_of_image = checked_image_size(next_rva)?;
     image_base.checked_add(u64::from(size_of_image)).ok_or(PeEmitError::ImageTooLarge)?;
     let entry_rva = match spec.entry_offset {
         Some(off) => text_rva.checked_add(off).ok_or(PeEmitError::ImageTooLarge)?,
@@ -1017,7 +1631,7 @@ fn plan_and_emit_pe32plus<'a, R: ExportRunner, S: EmitSink>(
     bytes::u32(out, 0); // CheckSum (patched after full emission)
     bytes::u16(out, spec.subsystem.to_u16()); // Subsystem
     bytes::u16(out, DEFAULT_DLL_CHARACTERISTICS); // DllCharacteristics
-    bytes::u64(out, 0x0010_0000); // SizeOfStackReserve (1 MiB)
+    bytes::u64(out, spec.kind.stack_reserve(spec.arch));
     bytes::u64(out, 0x1000); // SizeOfStackCommit (4 KiB)
     bytes::u64(out, 0x0010_0000); // SizeOfHeapReserve (1 MiB)
     bytes::u64(out, 0x1000); // SizeOfHeapCommit (4 KiB)
@@ -1031,6 +1645,8 @@ fn plan_and_emit_pe32plus<'a, R: ExportRunner, S: EmitSink>(
         (idt_rva, idt_size),
         (pdata_rva, pdata_size),
         (reloc_rva, reloc_size),
+        (0, 0),
+        (0, 0),
         (iat_rva, iat_size),
     );
     // Sanity invariant: opt header is exactly 240 bytes and checksum is at opt_start + 64.
@@ -1089,7 +1705,7 @@ fn plan_and_emit_pe32plus<'a, R: ExportRunner, S: EmitSink>(
         }
 
         let mut sum = 0;
-        let mut scratch = [0; 16 << 10];
+        let mut scratch = [0u8; 16 << 10];
         for start in (0..total_file_usize).step_by(scratch.len()) {
             let count = scratch.len().min(total_file_usize - start);
             let block = scratch.get_mut(..count)
@@ -1436,7 +2052,8 @@ fn build_unwind_tables(
     arch: PeArch,
     text_rva: u32,
     xdata_rva: u32,
-    sorted_unwind: &[PeUnwindEntry],
+    sorted_unwind: &[PlannedUnwind],
+    scopes: &[u32],
     pdata_out: &mut Vec<u8>,
     xdata_out: &mut Vec<u8>,
 ) -> Result<(), PeEmitError> using alloc: Alloc<'_> {
@@ -1450,8 +2067,22 @@ fn build_unwind_tables(
         .map_err(|cause| PeEmitError::Integer { what: ".xdata size", cause })?;
     xdata_rva.checked_add(xdata_size).ok_or(PeEmitError::ImageTooLarge)?;
     pdata_out.try_reserve_exact(pdata_len).map_err(PeEmitError::Alloc)?;
-    xdata_out.try_reserve_exact(xdata_len).map_err(PeEmitError::Alloc)?;
-    for &u in sorted_unwind {
+    // ARM64's eight bytes cover one header and one code word. Reserve all
+    // scope and handler words, even if a final epilogue packs into the header.
+    let mut capacity = xdata_len;
+    if arch == PeArch::Aarch64 {
+        let mut extra_words = scopes.len();
+        for row in sorted_unwind {
+            if let Arm64Unwind::Frame { count, chained, saves, .. } = row.arm64 {
+                let extra = (saves.code_bytes(chained) - 1) / 4 + u32::from(count > 31);
+                extra_words = extra_words.checked_add(u32_to_usize(extra)).ok_or(PeEmitError::ImageTooLarge)?;
+            }
+        }
+        capacity = extra_words.checked_mul(4).and_then(|n| n.checked_add(capacity))
+            .ok_or(PeEmitError::ImageTooLarge)?;
+    }
+    xdata_out.try_reserve_exact(capacity).map_err(PeEmitError::Alloc)?;
+    for &PlannedUnwind { range: u, arm64 } in sorted_unwind {
         let begin_rva = text_rva
             .checked_add(u.begin_offset)
             .ok_or(PeEmitError::ImageTooLarge)?;
@@ -1478,16 +2109,12 @@ fn build_unwind_tables(
                 bytes::u32(pdata_out, stub_rva);
             }
             PeArch::Aarch64 => {
-                // 8-byte ARM64 .xdata record:
-                // Word 0: FunctionLength(18b in 4B units) | Vers=0(2b) | X=0(1b) | E=1(1b) | EpilogCount=0(5b) | CodeWords=1(5b)
+                // FunctionLength occupies 18 bits in units of four bytes.
                 let func_words = (u.end_offset - u.begin_offset) >> 2;
-                if func_words > 0x3_FFFF {
+                if func_words > Arm64Unwind::MAX_BYTES / 4 {
                     return Err(PeEmitError::UnwindOutOfBounds);
                 }
-                let header_word: u32 = func_words | (1u32 << 21) | (1u32 << 27);
-                bytes::u32(xdata_out, header_word);
-                // Word 1: unwind code 0xE4 (end) + 0xE3 (nop) padding.
-                xdata_out.extend_from_slice(&[0xE4, 0xE3, 0xE3, 0xE3]);
+                arm64.write_xdata(func_words, scopes, xdata_out);
 
                 // 8-byte ARM64 RUNTIME_FUNCTION entry (UnwindData bits [1:0] == 0b00 => .xdata RVA).
                 bytes::u32(pdata_out, begin_rva);
@@ -1495,6 +2122,9 @@ fn build_unwind_tables(
             }
         }
     }
+    let written = u32::try_from(xdata_out.len())
+        .map_err(|cause| PeEmitError::Integer { what: ".xdata size", cause })?;
+    xdata_rva.checked_add(written).ok_or(PeEmitError::ImageTooLarge)?;
     Ok(())
 }
 
@@ -1588,6 +2218,16 @@ impl VerifiedSection {
 
 /// Independently validates a PE32+ executable or DLL image without allocating.
 pub fn verify_pe32plus(file: &[u8]) -> Result<VerifiedPeFacts, PeVerifyError> {
+    verify_pe32plus_with_imports(file, &mut |_, _| {})
+}
+
+/// As [`verify_pe32plus`], visiting each ordinary import's ASCII DLL and symbol
+/// (None for ordinals). Discard observations on error. Delay imports are only
+/// reported by [`VerifiedPeFacts::has_delay_imports`], never visited.
+pub fn verify_pe32plus_with_imports(
+    file: &[u8],
+    visit: &mut dyn FnMut(&[u8], Option<&[u8]>),
+) -> Result<VerifiedPeFacts, PeVerifyError> {
     let file_len_u32 = u32::try_from(file.len())
         .map_err(|cause| PeVerifyError::Integer { what: "file", at: 0, cause })?;
 
@@ -1663,6 +2303,9 @@ pub fn verify_pe32plus(file: &[u8]) -> Result<VerifiedPeFacts, PeVerifyError> {
     let size_of_image = read_u32(file, add_u32(opt_off, 56, "opt.size_of_image")?, "opt.size_of_image")?;
     if image_base.checked_add(u64::from(size_of_image)).is_none() {
         return Err(PeVerifyError::Field { what: "image_address_overflow", value: image_base });
+    }
+    if size_of_image > MAX_IMAGE_SIZE {
+        return Err(PeVerifyError::Field { what: "opt.size_of_image", value: u64::from(size_of_image) });
     }
     if (size_of_image & (SECTION_ALIGNMENT - 1)) != 0 || size_of_image == 0 {
         return Err(PeVerifyError::Align { what: "opt.size_of_image", at: size_of_image });
@@ -1831,17 +2474,27 @@ pub fn verify_pe32plus(file: &[u8]) -> Result<VerifiedPeFacts, PeVerifyError> {
     let directory = |index: usize| dirs.get(index).copied()
         .ok_or(PeVerifyError::Bounds { what: "data_dir", at: opt_off });
 
-    // 7. Verify Import Directory + ILT + IAT integrity.
-    let (import_dll_count, import_symbol_count) = verify_imports(file, secs, directory(DIR_IMPORT)?, directory(DIR_IAT)?)?;
+    // The records exporter emits one CodeView entry. Raw PE inputs can omit the section.
+    if read_u64(file, sec_table_off, "section.name")? == u64::from_le_bytes(*b".buildid") {
+        let section = secs.first().copied()
+            .ok_or(PeVerifyError::Bounds { what: "section_headers", at: sec_table_off })?;
+        verify_build_id(file, section, directory(DIR_DEBUG)?)?;
+    }
 
-    // 8. Verify Export Directory integrity.
+    // 7. Validate unwind tables before examining the locations the loader updates.
+    let (unwind_count, arm64) = verify_exceptions(file, secs, arch, directory(DIR_EXCEPTION)?)?;
+
+    // 8. Verify Import Directory + ILT + IAT integrity.
+    let (import_dll_count, import_symbol_count) =
+        verify_imports(file, secs, directory(DIR_IMPORT)?, directory(DIR_IAT)?, &arm64, visit)?;
+
+    // 9. Verify Export Directory integrity.
     let export_count = verify_exports(file, secs, directory(DIR_EXPORT)?, size_of_image)?;
 
-    // 9. Verify Exception Directory (.pdata / .xdata) integrity.
-    let unwind_count = verify_exceptions(file, secs, arch, directory(DIR_EXCEPTION)?)?;
-
     // 10. Verify Base Relocation Table parity.
-    let (reloc_block_count, reloc_dir64_count) = verify_relocs(file, secs, directory(DIR_BASERELOC)?, size_of_image)?;
+    let (reloc_block_count, reloc_dir64_count) =
+        verify_relocs(file, secs, directory(DIR_BASERELOC)?, size_of_image, &arm64)?;
+    verify_tls(file, secs, directory(DIR_TLS)?, image_base)?;
 
     // 11. Verify PE32+ Checksum.
     let checksum_off = usize::try_from(add_u32(opt_off, 64, "opt.checksum")?)
@@ -1869,6 +2522,7 @@ pub fn verify_pe32plus(file: &[u8]) -> Result<VerifiedPeFacts, PeVerifyError> {
         section_count,
         import_dll_count,
         import_symbol_count,
+        has_delay_imports: directory(DIR_DELAY_IMPORT)?.1 != 0,
         export_count,
         unwind_count,
         reloc_block_count,
@@ -1876,11 +2530,86 @@ pub fn verify_pe32plus(file: &[u8]) -> Result<VerifiedPeFacts, PeVerifyError> {
     })
 }
 
+// Check that reading the on-disk prefix and following the mapped RVAs yield the same GUID.
+fn verify_build_id(file: &[u8], section: VerifiedSection, dir: (u32, u32)) -> Result<(), PeVerifyError> {
+    let raw = section.pointer_to_raw_data;
+    let end = add_u32(raw, BUILD_ID_SIZE, "debug.range")?;
+    if dir != (section.virtual_address, DEBUG_DIRECTORY_SIZE)
+        || section.characteristics != (IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ)
+        || section.virtual_size != BUILD_ID_SIZE
+        || section.size_of_raw_data < BUILD_ID_SIZE
+        || end > 64 << 10
+    {
+        return Err(PeVerifyError::Bounds { what: "debug.directory", at: dir.0 });
+    }
+    let data = file.get(u32_to_usize(raw)..u32_to_usize(end))
+        .ok_or(PeVerifyError::Bounds { what: "debug.directory", at: dir.0 })?;
+    if bytes::rd_u32(data, 12) != Some(IMAGE_DEBUG_TYPE_CODEVIEW)
+        || bytes::rd_u32(data, 16) != Some(RSDS_SIZE)
+        || bytes::rd_u32(data, 20) != Some(add_u32(section.virtual_address, DEBUG_DIRECTORY_SIZE, "debug.rva")?)
+        || bytes::rd_u32(data, 24) != Some(add_u32(raw, DEBUG_DIRECTORY_SIZE, "debug.offset")?)
+        || bytes::rd_u32(data, 28) != Some(u32::from_le_bytes(*b"RSDS"))
+        || bytes::rd_u32(data, 48) != Some(1)
+        || data.get(52).copied() != Some(0)
+    {
+        return Err(PeVerifyError::Bounds { what: "debug.codeview", at: dir.0 });
+    }
+    Ok(())
+}
+
+// The directory is located by RVA, but its pointers are absolute virtual addresses.
+fn tls_rva(va: u64, base: u64, what: &'static str) -> Result<u32, PeVerifyError> {
+    let delta = va.checked_sub(base).ok_or(PeVerifyError::Field { what, value: va })?;
+    u32::try_from(delta).map_err(|_| PeVerifyError::Field { what, value: va })
+}
+
+fn verify_tls(
+    file: &[u8],
+    secs: &[VerifiedSection],
+    dir: (u32, u32),
+    image_base: u64,
+) -> Result<(), PeVerifyError> {
+    let (rva, size) = dir;
+    if size == 0 {
+        return Ok(());
+    }
+    if size < 40 {
+        return Err(PeVerifyError::Bounds { what: "tls.directory", at: rva });
+    }
+    let at = rva_range_to_file_offset(secs, rva, size)
+        .ok_or(PeVerifyError::Bounds { what: "tls.directory", at: rva })?;
+    let start = read_u64(file, at, "tls.start")?;
+    let end = read_u64(file, at + 8, "tls.end")?;
+    if start != 0 || end != 0 {
+        let first = tls_rva(start, image_base, "tls.start")?;
+        let past = tls_rva(end, image_base, "tls.end")?;
+        if past < first || (past > first && rva_range_to_file_offset(secs, first, past - first).is_none()) {
+            return Err(PeVerifyError::Bounds { what: "tls.template", at: first });
+        }
+    }
+    let index = tls_rva(read_u64(file, at + 16, "tls.index")?, image_base, "tls.index")?;
+    let section = find_section_for_rva_range(secs, index, 4)
+        .ok_or(PeVerifyError::Bounds { what: "tls.index", at: index })?;
+    if section.characteristics & IMAGE_SCN_MEM_WRITE == 0 {
+        return Err(PeVerifyError::Field { what: "tls.read_only_index", value: u64::from(index) });
+    }
+    let callbacks = read_u64(file, at + 24, "tls.callbacks")?;
+    if callbacks != 0 {
+        let list = tls_rva(callbacks, image_base, "tls.callbacks")?;
+        if find_section_for_rva_range(secs, list, 8).is_none() {
+            return Err(PeVerifyError::Bounds { what: "tls.callbacks", at: list });
+        }
+    }
+    Ok(())
+}
+
 fn verify_imports(
     file: &[u8],
     secs: &[VerifiedSection],
     import_dir: (u32, u32),
     iat_dir: (u32, u32),
+    arm64: &Arm64Tables,
+    visit: &mut dyn FnMut(&[u8], Option<&[u8]>),
 ) -> Result<(u32, u32), PeVerifyError> {
     let (idt_rva, idt_size) = import_dir;
     if idt_rva == 0 {
@@ -1950,6 +2679,9 @@ fn verify_imports(
                 .ok_or(PeVerifyError::InvalidImport { what: "ilt_entry_bounds", at: cur_ilt_rva })?;
             let iat_file = rva_range_to_file_offset(secs, cur_iat_rva, 8)
                 .ok_or(PeVerifyError::InvalidImport { what: "iat_entry_bounds", at: cur_iat_rva })?;
+            if arm64.overlaps(cur_iat_rva, cur_iat_rva + 8) {
+                return Err(PeVerifyError::InvalidImport { what: "iat_overwrites_arm64_unwind", at: cur_iat_rva });
+            }
 
             // Verify IAT slot lies within data directory 12 when present
             if iat_dir_size > 0 && (cur_iat_rva < iat_dir_rva || cur_iat_rva + 8 > iat_dir_end) {
@@ -1969,6 +2701,7 @@ fn verify_imports(
                 if low > u64::from(u16::MAX) {
                     return Err(PeVerifyError::InvalidImport { what: "ordinal_out_of_u16_range", at: cur_ilt_rva });
                 }
+                visit(dll_name, None);
             } else {
                 let hn_rva = u32::try_from(ilt_val)
                     .map_err(|cause| PeVerifyError::Integer { what: "hint_name_rva_exceeds_u32", at: cur_ilt_rva, cause })?;
@@ -1982,6 +2715,7 @@ fn verify_imports(
                 if sym_name.is_empty() {
                     return Err(PeVerifyError::InvalidImport { what: "empty_import_name", at: sym_name_rva });
                 }
+                visit(dll_name, Some(sym_name));
             }
             slot = slot
                 .checked_add(1)
@@ -2088,15 +2822,218 @@ fn verify_exports(
     Ok(num_funcs)
 }
 
+// File alignment can extend the raw section past its declared contents. An
+// unwind record, or the code it describes, must fit in both extents.
+fn arm64_region<'a>(file: &'a [u8], secs: &[VerifiedSection], rva: u32, flags: u32) -> Option<&'a [u8]> {
+    let sec = find_section_for_rva_range(secs, rva, 1)?;
+    // Windows may discard sections after load. The unwinder needs the code and
+    // immutable metadata, including Rust handler data, for the image's lifetime.
+    if sec.characteristics & flags != flags
+        || sec.characteristics & (IMAGE_SCN_MEM_WRITE | IMAGE_SCN_MEM_DISCARDABLE) != 0
+    {
+        return None;
+    }
+    let start = sec.pointer_to_raw_data.checked_add(rva - sec.virtual_address)?;
+    let end = sec.pointer_to_raw_data.checked_add(sec.virtual_size.min(sec.size_of_raw_data))?;
+    file.get(u32_to_usize(start)..u32_to_usize(end))
+}
+
+struct Arm64Xdata<'a> {
+    words: u32,
+    recipe: &'a [u8],
+    chained: bool,
+    prologue: u32,
+    handler: u32,
+    rows: &'a [u8],
+    size: usize,
+}
+
+impl Arm64Xdata<'_> {
+    fn plain(words: u32, size: usize) -> Self {
+        Self { words, recipe: &[], chained: false, prologue: 0, handler: 0, rows: &[], size }
+    }
+}
+
+// Decode the frame recipes emitted by Arm64Unwind::write_xdata independently.
+// Return the unpadded recipe for checking end_c fragments.
+fn verify_arm64_xdata<'a>(data: &'a [u8], previous: &[u8]) -> Option<Arm64Xdata<'a>> {
+    let header = bytes::rd_u32(data.get(..8)?, 0)?;
+    let words = header & 0x3_ffff;
+    let protected = header & (1 << 20) != 0;
+    if words == 0 || header & (3 << 18) != 0 { // version 0
+        return None;
+    }
+    let single = header & (1 << 21) != 0;
+    let mut count = (header >> 22) & 31;
+    let mut code_words = header >> 27;
+    let mut at = 4;
+    if count == 0 && code_words == 0 {
+        let ext = bytes::rd_u32(data, 4)?;
+        count = ext & 0xffff;
+        code_words = (ext >> 16) & 0xff;
+        if ext >> 24 != 0 || single || count <= 31 {
+            return None;
+        }
+        at = 8;
+    }
+    // With E=1, count is the byte index of the terminal epilogue.
+    let code_at = at + if single { 0 } else { u32_to_usize(count) * 4 };
+    let mut size = code_at + u32_to_usize(code_words) * 4;
+    let codes = data.get(code_at..size)?;
+    if codes == [0xe4, 0xe3, 0xe3, 0xe3] {
+        return (single && count == 0 && !protected).then_some(Arm64Xdata::plain(words, size));
+    }
+
+    let chained = codes.first() == Some(&0xe5);
+    let frame = &codes[usize::from(chained)..];
+    let (fp_bytes, pair_bytes) = match *frame.first()? {
+        0xe1 => (1, 0), // set_fp
+        0xe2 => (2, usize::from(*frame.get(1)?)), // add_fp, two units of 8 per saved pair
+        _ => return None,
+    };
+    if fp_bytes == 2 && (pair_bytes == 0 || pair_bytes > 18 || pair_bytes % 2 != 0) {
+        return None;
+    }
+    // Each save_*p_x opcode restores a pair and adjusts SP by 16. The
+    // register pairs appear once each, in reverse order of the pushes.
+    let mut last = u16::MAX;
+    let pop = fp_bytes + pair_bytes;
+    for pair in frame.get(fp_bytes..pop)?.chunks_exact(2) {
+        let op = u16::from_be_bytes([pair[0], pair[1]]);
+        if op >= last || op & 0x7f != 1 || !matches!(op, 0xcc01..=0xce01 | 0xda01..=0xdb81) {
+            return None;
+        }
+        last = op;
+    }
+    let recipe = frame.get(..pop + 2)?;
+    let fp_lr = recipe[pop] == 0x81 || (pair_bytes == 0 && recipe[pop] == 0x89);
+    if !fp_lr || recipe[pop + 1] != 0xe4 {
+        return None;
+    }
+    let padding = &frame[recipe.len()..];
+    if padding.len() > 3 || padding.iter().any(|&byte| byte != 0xe3) || (chained && previous != recipe) {
+        return None;
+    }
+
+    // Only the FP reset can be skipped. Scope offsets count instructions,
+    // while start indices count bytes and must never split a two-byte code.
+    let restores = 2 + u32::try_from(pair_bytes / 2).ok()?;
+    let mut end = if chained { 0 } else { restores };
+    let first = u32::from(chained);
+    let after_fp = first + u32::try_from(fp_bytes).ok()?;
+    let epilogue_len = |index: u32| {
+        if index == first {
+            Some(restores + 1)
+        } else if index == after_fp {
+            Some(restores)
+        } else {
+            None
+        }
+    };
+    if single {
+        end += epilogue_len(count)?;
+    } else {
+        for scope in data[at..code_at].chunks_exact(4) {
+            let value = bytes::rd_u32(scope, 0)?;
+            let start = value & 0x3_ffff;
+            if value & (15 << 18) != 0 || start < end {
+                return None;
+            }
+            end = start + epilogue_len(value >> 22)?;
+        }
+    }
+    if end > words { return None; }
+    let mut handler = 0;
+    let mut rows: &[u8] = &[];
+    if protected {
+        let table = data.get(size..size + 8)?;
+        handler = bytes::rd_u32(table, 0)?;
+        if handler == 0 || handler % 4 != 0 { return None; }
+        // Every nonoverlapping call-site row covers at least one instruction.
+        let row_count = bytes::rd_u32(table, 4)?;
+        if row_count > words { return None; }
+        let len = u32_to_usize(row_count) * 16;
+        size += 8;
+        rows = data.get(size..size.checked_add(len)?)?;
+        size += len;
+    }
+    Some(Arm64Xdata { words, recipe, chained, prologue: restores * 4, handler, rows, size })
+}
+
+// A landing pad may be in a later fragment. Defer checking its upper bound
+// until the entire function is known. Every fragment must agree on X and
+// every protected function in the image must use the same Rust personality.
+#[derive(Default)]
+struct Arm64Actions {
+    personality: u32,
+    protected: bool,
+    body: u32,
+    last_pad: u32,
+}
+
+impl Arm64Actions {
+    fn complete(&self, end: u32) -> bool {
+        !self.protected || (self.last_pad != 0 && self.last_pad < end)
+    }
+
+    fn observe(&mut self, data: &Arm64Xdata<'_>, begin: u32, end: u32, previous_end: u32) -> Option<()> {
+        let protected = data.handler != 0;
+        if data.chained {
+            if protected != self.protected { return None; }
+        } else {
+            if !self.complete(previous_end) { return None; }
+            self.protected = protected;
+            self.body = begin.checked_add(data.prologue)?;
+            self.last_pad = 0;
+        }
+        if !protected { return Some(()); }
+        if self.personality != 0 && self.personality != data.handler { return None; }
+        self.personality = data.handler;
+        let mut next = begin.max(self.body);
+        for row in data.rows.chunks_exact(16) {
+            let start = bytes::rd_u32(row, 0)?;
+            let len = bytes::rd_u32(row, 4)?;
+            let pad = bytes::rd_u32(row, 8)?;
+            let action = bytes::rd_u32(row, 12)?;
+            if start < next || len == 0 || (start | len | pad) & 3 != 0 || action > 3
+                || (action == 0) != (pad == 0) || (pad != 0 && pad < self.body)
+            {
+                return None;
+            }
+            next = start.checked_add(len)?;
+            if next > end { return None; }
+            self.last_pad = self.last_pad.max(pad);
+        }
+        Some(())
+    }
+}
+
+// Half-open RVA ranges. The loader patches import addresses and DIR64
+// relocations before applying final section permissions, even for read-only
+// sections. No such write may change the validated .pdata or .xdata.
+#[derive(Default)]
+struct Arm64Tables {
+    pdata: (u32, u32),
+    xdata: (u32, u32),
+}
+
+impl Arm64Tables {
+    fn overlaps(&self, start: u32, end: u32) -> bool {
+        (start < self.pdata.1 && self.pdata.0 < end)
+            || (start < self.xdata.1 && self.xdata.0 < end)
+    }
+}
+
 fn verify_exceptions(
     file: &[u8],
     secs: &[VerifiedSection],
     arch: PeArch,
     exc_dir: (u32, u32),
-) -> Result<u32, PeVerifyError> {
+) -> Result<(u32, Arm64Tables), PeVerifyError> {
+    let mut tables = Arm64Tables::default();
     let (exc_rva, exc_size) = exc_dir;
     if exc_rva == 0 {
-        return Ok(0);
+        return Ok((0, tables));
     }
     let stride: u32 = match arch {
         PeArch::X86_64 => 12,
@@ -2109,6 +3046,18 @@ fn verify_exceptions(
         .ok_or(PeVerifyError::InvalidException { what: "pdata_bounds", at: exc_rva })?;
     let count = exc_size / stride;
     let mut prev_end = 0;
+    let mut actions = Arm64Actions::default();
+    let mut recipe: &[u8] = &[];
+    let mut xdata_limit = 0;
+    if arch == PeArch::Aarch64 {
+        if exc_rva % 4 != 0 || arm64_region(file, secs, exc_rva, IMAGE_SCN_MEM_READ)
+            .is_none_or(|data| data.len() < u32_to_usize(exc_size))
+        {
+            return Err(PeVerifyError::InvalidException { what: "arm64_pdata_bounds", at: exc_rva });
+        }
+        let end = exc_rva.checked_add(exc_size).ok_or(PeVerifyError::InvalidException { what: "arm64_pdata_bounds", at: exc_rva })?;
+        tables.pdata = (exc_rva, end);
+    }
 
     for i in 0..count {
         let off = exc_file + i * stride;
@@ -2130,18 +3079,48 @@ fn verify_exceptions(
             }
             PeArch::Aarch64 => {
                 let unwind_data = read_u32(file, off + 4, "pdata.unwind_data")?;
-                if begin & 3 != 0 || unwind_data & 3 == 3 {
-                    return Err(PeVerifyError::InvalidException { what: "arm64_invalid_pdata", at: begin });
-                }
-                let words = if (unwind_data & 0x3) == 0 {
-                    // Full .xdata RVA (4-byte aligned, >= 8 bytes)
-                    let header = rva_range_to_file_offset(secs, unwind_data, 8)
-                        .ok_or(PeVerifyError::InvalidException { what: "arm64_xdata_rva_bounds", at: unwind_data })?;
-                    read_u32(file, header, "arm64_xdata_header")? & 0x3_FFFF
-                } else {
-                    (unwind_data >> 2) & 0x7FF
+                let entry = match unwind_data & 3 {
+                    0 => {
+                        let data = arm64_region(file, secs, unwind_data, IMAGE_SCN_MEM_READ)
+                            .ok_or(PeVerifyError::InvalidException { what: "arm64_xdata_rva_bounds", at: unwind_data })?;
+                        let previous = if begin == prev_end { recipe } else { &[] };
+                        let entry = verify_arm64_xdata(data, previous)
+                            .ok_or(PeVerifyError::InvalidException { what: "arm64_xdata_encoding", at: unwind_data })?;
+                        // Track consecutive .xdata records across intervening packed
+                        // functions. Those have no .xdata and consume no bytes.
+                        let bounds = PeVerifyError::InvalidException { what: "arm64_xdata_size", at: unwind_data };
+                        let after = |len| u32::try_from(len).ok().and_then(|n| unwind_data.checked_add(n))
+                            .ok_or(bounds);
+                        let end = after(entry.size)?;
+                        if tables.xdata.0 == 0 {
+                            xdata_limit = after(data.len())?;
+                            tables.xdata.0 = unwind_data;
+                        } else if unwind_data != tables.xdata.1 {
+                            return Err(bounds);
+                        }
+                        if end > xdata_limit || tables.overlaps(unwind_data, end) {
+                            return Err(bounds);
+                        }
+                        tables.xdata.1 = end;
+                        entry
+                    }
+                    // Packed records have an 11-bit instruction count and no .xdata.
+                    1 | 2 => Arm64Xdata::plain((unwind_data >> 2) & 0x7ff, 0),
+                    _ => return Err(PeVerifyError::InvalidException { what: "arm64_pdata_flag", at: begin }),
                 };
-                words * 4
+                let len = entry.words * 4;
+                if begin % 4 != 0 || len == 0
+                    || arm64_region(file, secs, begin, IMAGE_SCN_MEM_EXECUTE)
+                        .is_none_or(|code| code.len() < u32_to_usize(len))
+                {
+                    return Err(PeVerifyError::InvalidException { what: "arm64_function_bounds", at: begin });
+                }
+                let end = begin.checked_add(len)
+                    .ok_or(PeVerifyError::InvalidException { what: "arm64_function_end", at: begin })?;
+                actions.observe(&entry, begin, end, prev_end)
+                    .ok_or(PeVerifyError::InvalidException { what: "arm64_actions", at: begin })?;
+                recipe = entry.recipe;
+                len
             }
         };
         let code = find_section_for_rva_range(secs, begin, len)
@@ -2153,7 +3132,31 @@ fn verify_exceptions(
         }
         prev_end = begin + len;
     }
-    Ok(count)
+    if tables.xdata.1 != xdata_limit {
+        return Err(PeVerifyError::InvalidException { what: "arm64_xdata_tail", at: tables.xdata.1 });
+    }
+    if !actions.complete(prev_end) {
+        return Err(PeVerifyError::InvalidException { what: "arm64_landing_pad", at: actions.last_pad });
+    }
+    if actions.personality != 0 {
+        // Require an actual executable function start, never a continuation,
+        // an interior PC, a protected frame or an address in section padding.
+        let mut found = false;
+        for i in 0..count {
+            let off = exc_file + i * stride;
+            if read_u32(file, off, "pdata.begin")? == actions.personality {
+                let rva = read_u32(file, off + 4, "pdata.unwind_data")?;
+                found = rva & 3 == 0 && arm64_region(file, secs, rva, IMAGE_SCN_MEM_READ)
+                    .and_then(|data| verify_arm64_xdata(data, &[]))
+                    .is_some_and(|entry| entry.handler == 0);
+                break;
+            }
+        }
+        if !found {
+            return Err(PeVerifyError::InvalidException { what: "arm64_personality", at: actions.personality });
+        }
+    }
+    Ok((count, tables))
 }
 
 fn verify_relocs(
@@ -2161,6 +3164,7 @@ fn verify_relocs(
     secs: &[VerifiedSection],
     reloc_dir: (u32, u32),
     size_of_image: u32,
+    arm64: &Arm64Tables,
 ) -> Result<(u32, u32), PeVerifyError> {
     let (reloc_rva, reloc_size) = reloc_dir;
     if reloc_rva == 0 {
@@ -2203,7 +3207,7 @@ fn verify_relocs(
         let entry_count = (block_size - 8) / 2;
         // One bit per byte, plus a spill byte for unaligned slots crossing a page.
         let mut used = [0u8; 513];
-        *used.first_mut().ok_or(PeVerifyError::InvalidReloc {
+        *used.get_mut(0).ok_or(PeVerifyError::InvalidReloc {
             what: "reloc_bitmap", at: page_rva,
         })? = spill;
         for e in 0..entry_count {
@@ -2235,6 +3239,9 @@ fn verify_relocs(
                     }
                     *low |= lo;
                     *high |= hi;
+                    if arm64.overlaps(target_rva, target_rva + 8) {
+                        return Err(PeVerifyError::InvalidReloc { what: "reloc_overwrites_arm64_unwind", at: target_rva });
+                    }
                     dir64_count += 1;
                 }
                 _ => {
@@ -2260,28 +3267,50 @@ fn verify_relocs(
 
 const PE_IDENTITY_DOMAIN: &str = "blaze-export pe identity 1";
 
-/// Layout [`Plan`] for Windows PE32+ executables and DLLs (4 KiB section alignment, `.text` at
-/// RVA `0x1000`, zero const-region head).
+/// The first 4 KiB page contains the headers. Keep the CodeView identity in the next
+/// page, before potentially large code, so a 64 KiB file prefix always suffices.
 pub fn plan_for() -> Plan {
     Plan {
         page: u64::from(SECTION_ALIGNMENT),
-        text_at: u64::from(SECTION_ALIGNMENT),
+        text_at: 2 * u64::from(SECTION_ALIGNMENT),
         const_head: 0,
     }
+}
+
+/// Bare SDK import-library names whose system calls the PE writer routes directly.
+/// A library request is program-wide. It cannot bind an extern block's symbols to
+/// a particular DLL, and it must never supply a filename or search path to the loader.
+pub fn is_windows_system_library(name: &str) -> bool {
+    [
+        "advapi32", "bcrypt", "crypt32", "kernel32", "mswsock", "ntdll", "ole32",
+        "shell32", "synchronization", "user32", "userenv", "ws2_32",
+    ].iter().any(|lib| lib.eq_ignore_ascii_case(name))
 }
 
 /// Classifies an unmangled Windows external symbol into `(dll_name, import_name)`.
 ///
 /// Supports explicit `"dll!symbol"` syntax; otherwise maps standard Win32/NT/Winsock/BCrypt/UCRT
 /// API families deterministically to their canonical Windows system DLL (`kernel32.dll` default).
-fn classify_windows_import<'a>(imp: crate::layout::Import<'a>) -> Result<(&'a str, &'a str), ExportError> {
+/// This only selects names. Loaders must independently validate explicit DLLs and exports.
+pub fn classify_windows_import(raw: &str) -> (&str, &str) {
+    if let Some(pair) = raw.split_once('!') {
+        return pair;
+    }
+    match raw {
+        "atexit" => ("ucrtbase.dll", "_crt_atexit"),
+        "hypotf" => ("ucrtbase.dll", "_hypotf"),
+        _ => (default_windows_dll(raw), raw),
+    }
+}
+
+fn validated_windows_import<'a>(imp: crate::layout::Import<'a>) -> Result<(&'a str, &'a str), ExportError> {
     // The PE import directory has no optional lookup. A weak-only symbol
     // would otherwise become a mandatory load-time dependency.
     if imp.weak {
         return Err(ExportError::UnsupportedPlatform);
     }
-    let (dll, sym) = imp.name.split_once('!').unwrap_or_else(|| (default_windows_dll(imp.name), imp.name));
-    validate_ascii_cstr(dll, PeEmitError::EmptyImportDllName).map_err(ExportError::PeEmit)?;
+    let (dll, sym) = classify_windows_import(imp.name);
+    validate_import_dll_name(dll).map_err(ExportError::PeEmit)?;
     validate_ascii_cstr(sym, PeEmitError::EmptyImportSymbolName).map_err(ExportError::PeEmit)?;
     Ok((dll, sym))
 }
@@ -2292,6 +3321,41 @@ fn default_windows_dll(raw: &str) -> &'static str {
     }
     if raw.starts_with("BCrypt") {
         return "bcrypt.dll";
+    }
+    if raw == "ProcessPrng" {
+        return "bcryptprimitives.dll";
+    }
+    // Exact names precede the broader registry and CryptoAPI families below.
+    // In particular, RegisterClass* belongs to user32 and Crypt* can live in
+    // either crypt32 or advapi32.
+    if matches!(
+        raw,
+        "GetSystemMetrics" | "GetSystemMetricsForDpi" | "GetDesktopWindow" | "GetForegroundWindow"
+            | "MessageBoxA" | "MessageBoxW" | "RegisterClassA" | "RegisterClassW"
+            | "RegisterClassExA" | "RegisterClassExW" | "RegisterWindowMessageA" | "RegisterWindowMessageW"
+            | "CreateWindowExA" | "CreateWindowExW" | "DestroyWindow" | "ShowWindow" | "UpdateWindow"
+            | "DefWindowProcA" | "DefWindowProcW" | "GetMessageA" | "GetMessageW" | "TranslateMessage"
+            | "DispatchMessageA" | "DispatchMessageW" | "PostQuitMessage"
+    ) {
+        return "user32.dll";
+    }
+    if matches!(raw, "CommandLineToArgvW" | "ShellExecuteA" | "ShellExecuteW" | "SHGetKnownFolderPath") {
+        return "shell32.dll";
+    }
+    if matches!(raw, "CoInitialize" | "CoInitializeEx" | "CoUninitialize" | "CoCreateInstance"
+        | "CoTaskMemAlloc" | "CoTaskMemFree" | "CoTaskMemRealloc" | "CoCreateGuid")
+    {
+        return "ole32.dll";
+    }
+    if matches!(raw, "CertOpenStore" | "CertCloseStore" | "CertEnumCertificatesInStore"
+        | "CertFreeCertificateContext" | "CertVerifyTimeValidity" | "CryptStringToBinaryA"
+        | "CryptStringToBinaryW" | "CryptBinaryToStringA" | "CryptBinaryToStringW"
+        | "CryptProtectData" | "CryptUnprotectData")
+    {
+        return "crypt32.dll";
+    }
+    if matches!(raw, "AcceptEx" | "GetAcceptExSockaddrs" | "TransmitFile") {
+        return "mswsock.dll";
     }
     if raw.starts_with("WSA")
         || matches!(
@@ -2311,6 +3375,15 @@ fn default_windows_dll(raw: &str) -> &'static str {
                 | "getsockopt"
                 | "getsockname"
                 | "getpeername"
+                | "GetHostNameW"
+                | "gethostname"
+                | "getnameinfo"
+                | "htons"
+                | "htonl"
+                | "ntohs"
+                | "ntohl"
+                | "inet_pton"
+                | "inet_ntop"
                 | "getaddrinfo"
                 | "freeaddrinfo"
                 | "ioctlsocket"
@@ -2320,14 +3393,22 @@ fn default_windows_dll(raw: &str) -> &'static str {
         return "ws2_32.dll";
     }
     if matches!(raw, "WaitOnAddress" | "WakeByAddressSingle" | "WakeByAddressAll") {
-        return "synchronization.dll";
+        // Synchronization.lib is the import library. The loader needs the API set
+        // named by std's windows_sys and blaze-sys's raw-dylib declarations.
+        return "api-ms-win-core-synch-l1-2-0.dll";
     }
-    if raw == "GetUserProfileDirectoryW" {
+    if matches!(raw, "GetUserProfileDirectoryA" | "GetUserProfileDirectoryW"
+        | "CreateEnvironmentBlock" | "DestroyEnvironmentBlock")
+    {
         return "userenv.dll";
     }
-    if raw.starts_with("Reg")
+    // RegisterWait* and Register*Notification are not registry functions.
+    if (raw.starts_with("Reg") && !raw.starts_with("Register"))
         || raw.starts_with("Crypt")
-        || matches!(raw, "OpenProcessToken" | "GetTokenInformation" | "LookupAccountSidW")
+        || matches!(raw, "OpenProcessToken" | "GetTokenInformation" | "LookupAccountSidA" | "LookupAccountSidW"
+            | "AddAccessAllowedAce" | "AddMandatoryAce" | "CopySid" | "CreateWellKnownSid" | "InitializeAcl"
+            | "InitializeSecurityDescriptor" | "SetSecurityDescriptorDacl" | "SetSecurityDescriptorSacl"
+            | "EqualSid" | "GetAce" | "IsWellKnownSid" | "GetSecurityInfo")
     {
         return "advapi32.dll";
     }
@@ -2352,6 +3433,9 @@ fn default_windows_dll(raw: &str) -> &'static str {
             | "_exit"
             | "puts"
             | "putchar"
+            | "__acrt_iob_func"
+            | "__stdio_common_vfprintf"
+            | "__stdio_common_vsprintf"
             | "printf"
             | "fprintf"
             | "snprintf"
@@ -2386,6 +3470,15 @@ fn default_windows_dll(raw: &str) -> &'static str {
             | "sqrt"
             | "cbrt"
             | "hypot"
+            | "_hypot"
+            | "acosh"
+            | "asinh"
+            | "atanh"
+            | "expm1"
+            | "log1p"
+            | "tgamma"
+            | "erf"
+            | "erfc"
             | "floor"
             | "ceil"
             | "round"
@@ -2411,7 +3504,15 @@ fn default_windows_dll(raw: &str) -> &'static str {
             | "powf"
             | "sqrtf"
             | "cbrtf"
-            | "hypotf"
+            | "_hypotf"
+            | "acoshf"
+            | "asinhf"
+            | "atanhf"
+            | "expm1f"
+            | "log1pf"
+            | "tgammaf"
+            | "erff"
+            | "erfcf"
             | "floorf"
             | "ceilf"
             | "roundf"
@@ -2432,6 +3533,7 @@ fn default_windows_dll(raw: &str) -> &'static str {
 /// Emits a laid-out program as a deterministic PE32+ executable directly into `sink`.
 pub(crate) fn write_laid_par_into_sink<R: ExportRunner, S: EmitSink>(
     arch: PeArch,
+    personality: Option<blaze_code::record::Symbol>,
     laid: &Laid<'_, '_>,
     members: &[Member<'_>],
     text_plan: &TextEmitPlan<'_>,
@@ -2443,6 +3545,7 @@ pub(crate) fn write_laid_par_into_sink<R: ExportRunner, S: EmitSink>(
     match write_laid_image_par_into_sink(
         arch,
         PeKind::Executable,
+        personality,
         laid,
         members,
         text_plan,
@@ -2475,6 +3578,7 @@ pub(crate) fn write_dylib_laid_par<R: ExportRunner>(
     match write_laid_image_par_into_sink(
         arch,
         PeKind::Dll,
+        None,
         laid,
         members,
         text_plan,
@@ -2494,6 +3598,7 @@ pub(crate) fn write_dylib_laid_par<R: ExportRunner>(
 fn write_laid_image_par_into_sink<R: ExportRunner, S: EmitSink>(
     arch: PeArch,
     kind: PeKind,
+    personality: Option<blaze_code::record::Symbol>,
     laid: &Laid<'_, '_>,
     members: &[Member<'_>],
     text_plan: &TextEmitPlan<'_>,
@@ -2563,7 +3668,10 @@ fn write_laid_image_par_into_sink<R: ExportRunner, S: EmitSink>(
         move |v| v.drop_with(alloc),
     );
     for (k, imp) in laid.imports.iter().enumerate() {
-        let (dll, sym) = classify_windows_import(*imp)?;
+        let (dll, sym) = validated_windows_import(*imp)?;
+        if text_plan.arm64_runtime.address(k).is_some() {
+            continue;
+        }
         grouped_imports.push((dll, sym, k));
     }
     grouped_imports.sort_unstable_by(|a, b| {
@@ -2620,13 +3728,43 @@ fn write_laid_image_par_into_sink<R: ExportRunner, S: EmitSink>(
             .checked_add(1)
             .ok_or(ExportError::PeEmit(PeEmitError::ImageTooLarge))?;
     }
+    let handler_rva = if let Some(symbol) = personality {
+        // PE layout addresses are already RVAs. Require a real placed body,
+        // never a thunk, imported function or an empty symbol at end of text.
+        let p = laid.placed.iter().find(|p| p.symbol == symbol && p.tier.is_some() && p.len >= 4 && !p.folded)
+            .ok_or(ExportError::PersonalityNotPlaced { personality: symbol })?;
+        Some(u32::try_from(p.at).map_err(|_| ExportError::PeEmit(PeEmitError::ImageTooLarge))?)
+    } else {
+        None
+    };
     // Build sorted `.pdata`/`.xdata` unwind entries for every non-folded placed function.
     let mut unwind_entries = LinearGuard::new(
-        Vec::<PeUnwindEntry>::try_with_capacity(laid.placed.len())
+        Vec::<PlannedUnwind>::try_with_capacity(laid.placed.len())
             .map_err(|cause| ExportError::PeEmit(PeEmitError::Alloc(cause)))?,
         move |v| v.drop_with(alloc),
     );
-    for p in laid.placed.iter() {
+    let mut arm64_scopes = LinearGuard::new(Vec::<u32>::new(), move |v| v.drop_with(alloc));
+    let runtime = &text_plan.arm64_runtime;
+    for (i, &(k, start)) in runtime.entries.iter().enumerate() {
+        let end = runtime.entries.get(i + 1)
+            .map_or(laid.text_at + usize_to_u64(text_len_usize), |&(_, at)| at);
+        let offset = |rva: u64| u32::try_from(rva - laid.text_at)
+            .map_err(|_| ExportError::PeEmit(PeEmitError::ImageTooLarge));
+        let range = PeUnwindEntry { begin_offset: offset(start)?, end_offset: offset(end)?, prolog_size: 0 };
+        if let Some(shim) = ucrt::Shim::named(laid.imports[k].name) {
+            let base = text_len_usize - runtime.code.len();
+            let code = &runtime.code[u32_to_usize(range.begin_offset) - base..u32_to_usize(range.end_offset) - base];
+            let saves = shim.saves();
+            if !Arm64Unwind::canonical(code, saves) {
+                return Err(ExportError::PeEmit(PeEmitError::InvalidArm64Frame { symbol: laid.imports[k].symbol }));
+            }
+            Arm64Unwind::plan_frame(code, saves, range.begin_offset, None, &mut unwind_entries, &mut arm64_scopes)
+                .map_err(ExportError::PeEmit)?;
+        } else {
+            Arm64Unwind::plan_leaf(arch, range, &mut unwind_entries).map_err(ExportError::PeEmit)?;
+        }
+    }
+    for (i, p) in laid.placed.iter().enumerate() {
         if p.folded || p.len == 0 {
             continue;
         }
@@ -2648,15 +3786,38 @@ fn write_laid_image_par_into_sink<R: ExportRunner, S: EmitSink>(
             if ((begin_offset & 3) != 0) || ((end_offset & 3) != 0) {
                 return Err(ExportError::PeEmit(PeEmitError::UnwindMisaligned));
             }
-            if ((end_offset - begin_offset) >> 2) > 0x3_FFFF {
-                return Err(ExportError::PeEmit(PeEmitError::UnwindOutOfBounds));
+            let member = laid.placed_member.get(i)
+                .and_then(|&idx| members.get(u32_to_usize(idx)))
+                .ok_or(ExportError::EhNoRecord { symbol: p.symbol })?;
+            let may_protect = handler_rva.is_some() && Some(p.symbol) != personality;
+            if let Some(saves) = Arm64Unwind::frame(member, may_protect).map_err(ExportError::PeEmit)? {
+                let code = member.record.code();
+                if code.len() != u32_to_usize(end_offset - begin_offset) {
+                    return Err(ExportError::PeEmit(PeEmitError::UnwindOutOfBounds));
+                }
+                let handler = if let Some(personality) = handler_rva
+                    && crate::layout::record_has_lsda(member.record)
+                {
+                    let unwind = member.record.unwind()
+                        .map_err(|_| ExportError::PeEmit(PeEmitError::InvalidArm64Frame { symbol: p.symbol }))?;
+                    let function = u32::try_from(p.at).map_err(|_| ExportError::PeEmit(PeEmitError::ImageTooLarge))?;
+                    Some(Arm64Handler { personality, function, unwind, next: 0 })
+                } else {
+                    None
+                };
+                Arm64Unwind::plan_frame(code, saves, begin_offset, handler, &mut unwind_entries, &mut arm64_scopes)
+                    .map_err(ExportError::PeEmit)?;
+                continue;
             }
         }
-        unwind_entries.push(PeUnwindEntry { begin_offset, end_offset, prolog_size: 0 });
+        let range = PeUnwindEntry { begin_offset, end_offset, prolog_size: 0 };
+        Arm64Unwind::plan_leaf(arch, range, &mut unwind_entries).map_err(ExportError::PeEmit)?;
     }
-    unwind_entries.sort_unstable_by_key(|entry| entry.begin_offset);
+    // Input order follows the program, not necessarily the final code layout.
+    // A self-hosted build can have hundreds of thousands of these records.
+    unwind_entries.sort_unstable_by_key(|row| row.range.begin_offset);
     for (prev, next) in unwind_entries.iter().zip(unwind_entries.iter().skip(1)) {
-        if next.begin_offset < prev.end_offset {
+        if next.range.begin_offset < prev.range.end_offset {
             return Err(ExportError::PeEmit(PeEmitError::UnwindOverlap));
         }
     }
@@ -2762,9 +3923,9 @@ fn write_laid_image_par_into_sink<R: ExportRunner, S: EmitSink>(
         }
     }
 
-    // Count sections and size headers: `.text`, `.rdata`, `.data` keep exact `Laid` RVAs,
+    // Count sections and size headers: `.buildid`, then `.text`, `.rdata`, `.data` at `Laid` RVAs,
     // followed by `.idata`, `.edata`, `.pdata`, `.xdata`, `.reloc`.
-    let mut sec_count_usize: usize = 1; // .text
+    let mut sec_count_usize: usize = 2; // .buildid + .text
     if has_rdata {
         sec_count_usize += 1;
     }
@@ -2798,17 +3959,44 @@ fn write_laid_image_par_into_sink<R: ExportRunner, S: EmitSink>(
     let mut next_rva = align_up_u32(size_of_headers, SECTION_ALIGNMENT).map_err(ExportError::PeEmit)?;
     let mut next_file = size_of_headers;
 
-    let mut sections: [PlannedSection; 8] = [PlannedSection {
+    let mut sections: [PlannedSection; 9] = [PlannedSection {
         name: [0u8; 8],
         virtual_size: 0,
         virtual_address: 0,
         size_of_raw_data: 0,
         pointer_to_raw_data: 0,
         characteristics: 0,
-    }; 8];
+    }; 9];
     let mut sec_cursor: usize = 0;
 
-    // 1. `.text` (must match `laid.text_at == 0x1000`)
+    // The loader follows AddressOfRawData (RVA), the on-disk reader PointerToRawData
+    // (file offset). Both point just past the single IMAGE_DEBUG_DIRECTORY entry.
+    let debug_rva = next_rva;
+    let debug_file = next_file;
+    let mut build_id = [0u8; 28 + 25]; // IMAGE_DEBUG_DIRECTORY followed by RSDS
+    for (at, word) in [
+        (12usize, IMAGE_DEBUG_TYPE_CODEVIEW),
+        (16, RSDS_SIZE),
+        (20, debug_rva + DEBUG_DIRECTORY_SIZE),
+        (24, debug_file + DEBUG_DIRECTORY_SIZE),
+        (28, u32::from_le_bytes(*b"RSDS")),
+        (48, 1), // Age
+    ] {
+        bytes::put32(&mut build_id, at, word).ok_or(ExportError::PeEmit(PeEmitError::ImageTooLarge))?;
+    }
+    *sections.get_mut(sec_cursor).ok_or(ExportError::PeEmit(PeEmitError::ImageTooLarge))? = PlannedSection {
+        name: *b".buildid",
+        virtual_size: BUILD_ID_SIZE,
+        virtual_address: debug_rva,
+        size_of_raw_data: FILE_ALIGNMENT,
+        pointer_to_raw_data: debug_file,
+        characteristics: IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ,
+    };
+    sec_cursor += 1;
+    next_rva += SECTION_ALIGNMENT;
+    next_file += FILE_ALIGNMENT;
+
+    // 1. `.text` (must match the precomputed code addresses).
     if u64::from(next_rva) != laid.text_at {
         return Err(ExportError::Remeasured {
             what: "PE32+ .text RVA",
@@ -2931,10 +4119,15 @@ fn write_laid_image_par_into_sink<R: ExportRunner, S: EmitSink>(
         got_overrides
             .try_reserve(laid.imports.len())
             .map_err(|cause| ExportError::PeEmit(PeEmitError::Alloc(cause)))?;
-        for &slot_idx in import_slot_idx.iter() {
-            let byte_off = usize_to_u64(slot_idx).checked_mul(8)
+        for (k, &slot_idx) in import_slot_idx.iter().enumerate() {
+            let (base, index) = if text_plan.arm64_runtime.address(k).is_some() {
+                (laid.got_at, k)
+            } else {
+                (u64::from(iat_rva), slot_idx)
+            };
+            let byte_off = usize_to_u64(index).checked_mul(8)
                 .ok_or(ExportError::PeEmit(PeEmitError::ImageTooLarge))?;
-            let slot_rva = u64::from(iat_rva)
+            let slot_rva = base
                 .checked_add(byte_off)
                 .ok_or(ExportError::PeEmit(PeEmitError::ImageTooLarge))?;
             got_overrides.push(slot_rva);
@@ -3030,6 +4223,7 @@ fn write_laid_image_par_into_sink<R: ExportRunner, S: EmitSink>(
             text_rva,
             xdata_rva,
             &unwind_entries,
+            &arm64_scopes,
             &mut pdata_bytes,
             &mut xdata_bytes,
         )
@@ -3093,6 +4287,7 @@ fn write_laid_image_par_into_sink<R: ExportRunner, S: EmitSink>(
             .ok_or(ExportError::PeEmit(PeEmitError::ImageTooLarge))?;
     }
 
+    let size_of_image = checked_image_size(next_rva).map_err(ExportError::PeEmit)?;
     // Emit `.text` in parallel now that every `.idata` IAT slot RVA is known.
     let mut text_buf = LinearGuard::new(Vec::<u8>::new(), move |v| v.drop_with(alloc));
     text_buf.try_resize(text_len_usize, 0)
@@ -3106,11 +4301,11 @@ fn write_laid_image_par_into_sink<R: ExportRunner, S: EmitSink>(
         text_buf.as_mut_slice(),
         runner,
     )?;
+    runtime.bind_calls(text_buf.as_mut_slice(), laid.text_at, &laid.imports, &got_overrides)?;
     let direct_reloc_ns = runner.now_ns().saturating_sub(t_reloc_emit);
     times.reloc_ns = times.reloc_ns.saturating_add(direct_reloc_ns);
     times.aot_parallel_mmap_atoms = usize_to_u64(text_plan.unique_atom_count());
 
-    let size_of_image = next_rva;
     let entry_rva = match entry_offset {
         Some(off) => text_rva
             .checked_add(off)
@@ -3120,9 +4315,11 @@ fn write_laid_image_par_into_sink<R: ExportRunner, S: EmitSink>(
 
     let mut size_of_init_data: u32 = 0;
     let sections = sections.get(..sec_cursor).ok_or(ExportError::PeEmit(PeEmitError::ImageTooLarge))?;
-    for sec in sections.iter().skip(1) {
-        size_of_init_data = size_of_init_data.checked_add(sec.size_of_raw_data)
-            .ok_or(ExportError::PeEmit(PeEmitError::ImageTooLarge))?;
+    for sec in sections {
+        if sec.characteristics & IMAGE_SCN_CNT_INITIALIZED_DATA != 0 {
+            size_of_init_data = size_of_init_data.checked_add(sec.size_of_raw_data)
+                .ok_or(ExportError::PeEmit(PeEmitError::ImageTooLarge))?;
+        }
     }
 
     let total_file_usize = usize::try_from(next_file)
@@ -3176,19 +4373,26 @@ fn write_laid_image_par_into_sink<R: ExportRunner, S: EmitSink>(
     bytes::u32(out, 0); // CheckSum patched after full image emission
     bytes::u16(out, PeSubsystem::WindowsCui.to_u16());
     bytes::u16(out, DEFAULT_DLL_CHARACTERISTICS);
-    bytes::u64(out, 0x0010_0000);
+    bytes::u64(out, kind.stack_reserve(arch));
     bytes::u64(out, 0x1000);
     bytes::u64(out, 0x0010_0000);
     bytes::u64(out, 0x1000);
     bytes::u32(out, 0);
     bytes::u32(out, NUM_DATA_DIRECTORIES_U32);
 
+    let tls = if let Some(rva) = text_plan.windows_tls_directory_rva() {
+        (u32::try_from(rva).map_err(|_| ExportError::PeEmit(PeEmitError::ImageTooLarge))?, 40)
+    } else {
+        (0, 0)
+    };
     write_data_directories(
         out,
         (edata_rva, edata_size),
         (idt_rva, idt_size),
         (pdata_rva, pdata_size),
         (reloc_rva, reloc_size),
+        (debug_rva, DEBUG_DIRECTORY_SIZE),
+        tls,
         (iat_rva, iat_size),
     );
     if out.len() - opt_start != OPTIONAL_HEADER_LEN || checksum_offset - opt_start != CHECKSUM_OPT_OFFSET {
@@ -3213,8 +4417,9 @@ fn write_laid_image_par_into_sink<R: ExportRunner, S: EmitSink>(
         return Err(ExportError::PeEmit(PeEmitError::ImageTooLarge));
     }
 
-    // Payloads in exact section order: .text, .rdata, .data, .idata, .edata, .pdata, .xdata, .reloc.
+    // Payloads in exact section order. Hash with zero GUID and checksum to avoid self-reference.
     let payloads = [
+        Some(build_id.as_slice()),
         Some(text_buf.as_slice()),
         has_rdata.then_some(rdata_buf.as_slice()),
         has_data.then_some(data_buf.as_slice()),
@@ -3224,7 +4429,7 @@ fn write_laid_image_par_into_sink<R: ExportRunner, S: EmitSink>(
         has_unwind.then_some(xdata_bytes.as_slice()),
         has_reloc.then_some(reloc_bytes.as_slice()),
     ];
-    let mut regions: [(usize, &[u8]); 8] = [(0, &[]); 8];
+    let mut regions: [(usize, &[u8]); 9] = [(0, &[]); 9];
     for (region, (section, payload)) in regions
         .iter_mut()
         .zip(sections.iter().zip(payloads.into_iter().flatten()))
@@ -3266,8 +4471,9 @@ fn write_laid_image_par_into_sink<R: ExportRunner, S: EmitSink>(
                 out.copy(usize_to_u64(at), payload, runner)?;
             }
         }
+        out.copy(u64::from(debug_file) + 32, &identity, runner)?;
         let mut sum = 0;
-        let mut scratch = [0; 16 << 10];
+        let mut scratch = [0u8; 16 << 10];
         for start in (0..total_file_usize).step_by(scratch.len()) {
             let count = scratch.len().min(total_file_usize - start);
             let block = scratch.get_mut(..count)
@@ -3289,6 +4495,16 @@ fn write_laid_image_par_into_sink<R: ExportRunner, S: EmitSink>(
 
 // ---- Pure Internal Helpers (0 `as` casts, 0 `core::fmt`) ----
 
+// A qualified link_name can also reach the writer without a raw-dylib
+// declaration. Apply the same basename restriction to the final loader name.
+fn validate_import_dll_name(dll: &str) -> Result<(), PeEmitError> {
+    validate_ascii_cstr(dll, PeEmitError::EmptyImportDllName)?;
+    if matches!(dll, "." | "..") || dll.bytes().any(|b| matches!(b, b'\\' | b'/' | b':' | b'!')) {
+        return Err(PeEmitError::ImportDllPath);
+    }
+    Ok(())
+}
+
 fn validate_ascii_cstr(s: &str, empty_err: PeEmitError) -> Result<(), PeEmitError> {
     if s.is_empty() {
         return Err(empty_err);
@@ -3299,6 +4515,13 @@ fn validate_ascii_cstr(s: &str, empty_err: PeEmitError) -> Result<(), PeEmitErro
         }
     }
     Ok(())
+}
+
+fn checked_image_size(end_rva: u32) -> Result<u32, PeEmitError> {
+    if end_rva > MAX_IMAGE_SIZE {
+        return Err(PeEmitError::ImageTooLarge);
+    }
+    Ok(end_rva)
 }
 
 fn align_up_u32(val: u32, align: u32) -> Result<u32, PeEmitError> {
@@ -3436,11 +4659,65 @@ mod tests {
         let import = crate::layout::Import {
             symbol: blaze_code::record::Symbol([0; 32]), name: "a.dll!f", weak: false,
         };
-        assert_eq!(classify_windows_import(import).unwrap(), ("a.dll", "f"));
-        assert!(matches!(classify_windows_import(crate::layout::Import { weak: true, ..import }),
+        assert_eq!(validated_windows_import(import).unwrap(), ("a.dll", "f"));
+        assert!(matches!(validated_windows_import(crate::layout::Import { weak: true, ..import }),
             Err(ExportError::UnsupportedPlatform)));
-        for name in ["!f", "a.dll!"] {
-            assert!(classify_windows_import(crate::layout::Import { name, ..import }).is_err());
+        for name in ["", "!f", "a.dll!", "../a.dll!f"] {
+            assert!(validated_windows_import(crate::layout::Import { name, ..import }).is_err());
+        }
+    }
+
+    #[test]
+    fn mapped_image_size_includes_the_last_aligned_section() {
+        assert_eq!(checked_image_size(0x8000_0000), Ok(0x8000_0000));
+        assert_eq!(checked_image_size(0x8000_0000 + SECTION_ALIGNMENT), Err(PeEmitError::ImageTooLarge));
+    }
+
+    #[test]
+    fn windows_system_imports_resolve_without_an_import_archive() {
+        for (library, symbol, dll) in [
+            ("KeRnEl32", "GetLastError", "kernel32.dll"),
+            ("user32", "GetSystemMetrics", "user32.dll"),
+            ("user32", "RegisterClassExW", "user32.dll"),
+            ("shell32", "CommandLineToArgvW", "shell32.dll"),
+            ("ole32", "CoTaskMemFree", "ole32.dll"),
+            ("advapi32", "OpenProcessToken", "advapi32.dll"),
+            ("crypt32", "CryptStringToBinaryW", "crypt32.dll"),
+            ("bcrypt", "BCryptGenRandom", "bcrypt.dll"),
+            ("mswsock", "AcceptEx", "mswsock.dll"),
+            ("ws2_32", "htons", "ws2_32.dll"),
+            ("ntdll", "RtlUnwindEx", "ntdll.dll"),
+            ("synchronization", "WaitOnAddress", "api-ms-win-core-synch-l1-2-0.dll"),
+            ("userenv", "CreateEnvironmentBlock", "userenv.dll"),
+        ] {
+            assert!(is_windows_system_library(library));
+            assert_eq!(classify_windows_import(symbol), (dll, symbol));
+        }
+        for other in ["", "custom", "user32.lib", "user32.dll", "../user32", r"C:\sdk\kernel32", "msvcrt", "libcmt"] {
+            assert!(!is_windows_system_library(other));
+        }
+        assert_eq!(classify_windows_import("user32.dll!GetSystemMetrics"), ("user32.dll", "GetSystemMetrics"));
+        assert_eq!(classify_windows_import("other.dll!GetSystemMetrics"), ("other.dll", "GetSystemMetrics"));
+        for qualified in ["../user32.dll!GetSystemMetrics", r"C:\sdk\user32.dll!GetSystemMetrics"] {
+            let (dll, _) = classify_windows_import(qualified);
+            assert_eq!(validate_import_dll_name(dll), Err(PeEmitError::ImportDllPath));
+        }
+    }
+
+    #[test]
+    fn windows_runtime_imports_use_the_loader_names() {
+        assert_eq!(classify_windows_import("hypotf"), ("ucrtbase.dll", "_hypotf"));
+        for name in ["_hypot", "_hypotf", "expm1f", "log1p", "asinhf", "acosh", "tgamma", "erff", "erfcf"] {
+            assert_eq!(classify_windows_import(name), ("ucrtbase.dll", name));
+        }
+        assert_eq!(classify_windows_import("ProcessPrng"), ("bcryptprimitives.dll", "ProcessPrng"));
+        assert_eq!(classify_windows_import("RegisterWaitForSingleObject"), ("kernel32.dll", "RegisterWaitForSingleObject"));
+        assert_eq!(classify_windows_import("RegOpenKeyExW"), ("advapi32.dll", "RegOpenKeyExW"));
+        assert_eq!(classify_windows_import("GetHostNameW"), ("ws2_32.dll", "GetHostNameW"));
+        assert_eq!(classify_windows_import("atexit"), ("ucrtbase.dll", "_crt_atexit"));
+        assert_eq!(classify_windows_import("other.dll!atexit"), ("other.dll", "atexit"));
+        for name in ["WaitOnAddress", "WakeByAddressSingle", "WakeByAddressAll"] {
+            assert_eq!(classify_windows_import(name), ("api-ms-win-core-synch-l1-2-0.dll", name));
         }
     }
 
@@ -3627,6 +4904,10 @@ mod tests {
             let mut exe = LinearGuard::new(Vec::<u8>::new(), move |v| v.drop_with(alloc));
             let _ = ok(emit_pe32plus(&exe_spec, &mut exe), "emit aarch64 exe");
             let exe_facts = ok(verify_pe32plus(&exe), "verify aarch64 exe");
+            let opt = DOS_HEADER_AND_STUB_LEN + PE_SIG_LEN + COFF_HEADER_LEN;
+            assert_eq!(bytes::get64(&exe, opt + 72), 16 << 20);
+            assert_eq!(bytes::get64(&exe, opt + 80), 4096);
+            assert_eq!(bytes::get64(&dll1, opt + 72), 1 << 20);
             assert!(exe_facts.arch == PeArch::Aarch64);
             assert!(!exe_facts.is_dll);
             assert!(exe_facts.export_count == 0);
@@ -3736,6 +5017,664 @@ mod tests {
         counting.assert_empty();
     }
 
+    fn arm64_framed_main() -> [u8; 24] {
+        use blaze_code::a64::{self, Reg};
+        let mut code = [0; 24];
+        bytes::set32(&mut code, 0, a64::STP_FP_LR);
+        bytes::set32(&mut code, 4, a64::MOV_FP_SP);
+        bytes::set32(&mut code, 8, 0x5280_0540); // mov w0, #42
+        bytes::set32(&mut code, 12, a64::mov_sp(Reg::SP, Reg::FP));
+        bytes::set32(&mut code, 16, a64::LDP_FP_LR);
+        bytes::set32(&mut code, 20, a64::RET);
+        code
+    }
+
+    fn check_arm64_tables(code: &[u8], check: impl FnOnce(&[u8], &[u8])) {
+        check_arm64_saved_tables(code, Arm64Saves::Pairs(0), check);
+    }
+
+    fn check_arm64_saved_tables(code: &[u8], saves: Arm64Saves, check: impl FnOnce(&[u8], &[u8])) {
+        assert!(Arm64Unwind::canonical(code, saves));
+        let counting = Counting::new(TestHeap);
+        let erased = Erased::new(&counting);
+        let alloc = erased.handle();
+        with alloc = alloc {
+            let mut rows = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
+            let mut scopes = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
+            let mut pdata = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
+            let mut xdata = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
+            ok(Arm64Unwind::plan_frame(code, saves, 0x40, None, &mut rows, &mut scopes), "plan ARM64 frame");
+            ok(build_unwind_tables(PeArch::Aarch64, 0x1000, 0x200000, &rows, &scopes, &mut pdata, &mut xdata),
+                "write ARM64 frame");
+            let mut verified = 0u32;
+            let mut previous: &[u8] = &[];
+            for entry in pdata.chunks_exact(8) {
+                assert_eq!(bytes::get32(entry, 0), 0x1040 + verified);
+                let offset = u32_to_usize(bytes::get32(entry, 4) - 0x200000);
+                let frame = verify_arm64_xdata(&xdata[offset..], previous).expect("valid ARM64 xdata");
+                verified += frame.words * 4;
+                previous = frame.recipe;
+            }
+            assert_eq!(u32_to_usize(verified), code.len());
+            check(&pdata, &xdata);
+        }
+        counting.assert_empty();
+    }
+
+    #[test]
+    fn windows_arm64_loader_cannot_overwrite_unwind_data_through_imports() {
+        let sections = [VerifiedSection {
+            virtual_address: 0x5000, pointer_to_raw_data: 0, virtual_size: 80,
+            size_of_raw_data: 80, characteristics: IMAGE_SCN_MEM_READ,
+        }];
+        let mut file = [0; 80];
+        bytes::set32(&mut file, 0, 0x5028); // ILT
+        bytes::set32(&mut file, 12, 0x5048); // DLL name
+        bytes::set32(&mut file, 16, 0x5038); // IAT
+        bytes::set64(&mut file, 40, ORDINAL_IMPORT_FLAG_64 | 1);
+        bytes::set64(&mut file, 56, ORDINAL_IMPORT_FLAG_64 | 1);
+        file[72] = b'x';
+        let verify = |tables: &Arm64Tables| {
+            verify_imports(&file, &sections, (0x5000, 40), (0x5038, 16), tables, &mut |dll, name| {
+                assert_eq!(dll, b"x");
+                assert!(name.is_none());
+            })
+        };
+        assert_eq!(verify(&Arm64Tables::default()), Ok((1, 1)));
+        let overlap = Arm64Tables { pdata: (0, 0), xdata: (0x503c, 0x5040) };
+        assert!(matches!(verify(&overlap),
+            Err(PeVerifyError::InvalidImport { what: "iat_overwrites_arm64_unwind", at: 0x5038 })));
+    }
+
+    #[test]
+    fn windows_arm64_unwind_rejects_bad_function_and_record_bounds() {
+        let section = |rva, offset, size, flags| VerifiedSection {
+            virtual_address: rva, pointer_to_raw_data: offset, virtual_size: size,
+            size_of_raw_data: size, characteristics: flags,
+        };
+        let mut sections = [
+            section(0x1000, 32, 32, IMAGE_SCN_MEM_EXECUTE),
+            section(0x2000, 0, 16, IMAGE_SCN_MEM_READ),
+            section(0x3000, 16, 16, IMAGE_SCN_MEM_READ),
+        ];
+        let verify = |file: &[u8], secs: &[VerifiedSection]| {
+            verify_exceptions(file, secs, PeArch::Aarch64, (0x2000, 16)).map(|(count, _)| count)
+        };
+        let mut file = [0; 64];
+        for i in [0, 8] {
+            bytes::set32(&mut file, i, if i == 0 { 0x1000 } else { 0x1010 });
+            bytes::set32(&mut file, i + 4, if i == 0 { 0x3000 } else { 0x3008 });
+            bytes::set32(&mut file, i + 16, 0x0820_0004);
+            file[i + 20..i + 24].copy_from_slice(&[0xe4, 0xe3, 0xe3, 0xe3]);
+        }
+        assert_eq!(verify(&file, &sections), Ok(2));
+        for section in [0, 1, 2] {
+            for forbidden in [IMAGE_SCN_MEM_DISCARDABLE, IMAGE_SCN_MEM_WRITE] {
+                let mut bad = sections;
+                bad[section].characteristics |= forbidden;
+                assert!(verify(&file, &bad).is_err());
+            }
+        }
+        // A trailing packed entry cannot hide unconsumed .xdata.
+        let mut packed = file;
+        bytes::set32(&mut packed, 12, (4 << 2) | 1);
+        assert!(verify(&packed, &sections).is_err());
+        let mut shortened = sections;
+        shortened[2].virtual_size = 8;
+        assert_eq!(verify(&packed, &shortened), Ok(2));
+
+        let (_, tables) = ok(verify_exceptions(&file, &sections, PeArch::Aarch64, (0x2000, 16)), "tables");
+        for target in [0x2000, 0x3000] {
+            let mut relocated = file;
+            bytes::set32(&mut relocated, 32, target);
+            bytes::set32(&mut relocated, 36, 12);
+            bytes::set32(&mut relocated, 40, 0xa000); // DIR64 at offset zero, then ABSOLUTE
+            assert!(matches!(
+                verify_relocs(&relocated, &sections, (0x1000, 12), 0x4000, &tables),
+                Err(PeVerifyError::InvalidReloc { what: "reloc_overwrites_arm64_unwind", .. })
+            ));
+        }
+        for (off, value) in [
+            (0, 0x1001), (4, 0x3003), (4, 1), (8, 0x100c), (8, 0x2000),
+            (16, 0x0820_0000), (16, 0x0824_0004), (16, 0x0830_0004),
+            (16, 0x0860_0004), (16, 0x0800_0004), (24, 0x0820_0005),
+            (24, 0x1020_0004), (28, 0xe3e3_e3e3),
+        ] {
+            let mut bad = file;
+            bytes::set32(&mut bad, off, value);
+            assert!(matches!(verify(&bad, &sections), Err(PeVerifyError::InvalidException { .. })));
+        }
+        // File padding cannot supply a missing code byte or instruction.
+        for i in [0, 1, 2] {
+            sections[i].virtual_size -= 1;
+            assert!(verify(&file, &sections).is_err());
+            sections[i].virtual_size += 1;
+        }
+    }
+
+    #[test]
+    fn windows_arm64_unwind_rejects_bad_scope_and_opcode_boundaries() {
+        // Two epilogues share add_fp, save_regp_x, save_fplr_x, end.
+        let mut data = [0; 20];
+        bytes::set32(&mut data, 0, 0x1080_000a);
+        bytes::set32(&mut data, 4, 3);
+        bytes::set32(&mut data, 8, (2 << 22) | 7);
+        data[12..].copy_from_slice(&[0xe2, 2, 0xcc, 1, 0x81, 0xe4, 0xe3, 0xe3]);
+        assert!(verify_arm64_xdata(&data, &[]).is_some());
+        for len in 0..data.len() {
+            assert!(verify_arm64_xdata(&data[..len], &[]).is_none());
+        }
+        for scope in [2, 6, 7, (2 << 22) | 8, (1 << 22) | 7, (2 << 22) | (1 << 18) | 7] {
+            let mut bad = data;
+            bytes::set32(&mut bad, 8, scope);
+            assert!(verify_arm64_xdata(&bad, &[]).is_none());
+        }
+        for (at, byte) in [(12, 0xe5), (13, 4), (14, 0xff), (15, 2), (16, 0x89), (17, 0xe3), (19, 0)] {
+            let mut bad = data;
+            bad[at] = byte;
+            assert!(verify_arm64_xdata(&bad, &[]).is_none());
+        }
+    }
+
+    #[test]
+    fn windows_arm64_unwind_matches_single_terminal_epilogues() {
+        use blaze_code::a64;
+
+        // Clang's .seh_set_fp / .seh_save_fplr_x 16 with a full .xdata record.
+        let mut code = arm64_framed_main();
+        let frame = [0xe1, 0x81, 0xe4, 0xe3];
+        check_arm64_tables(&code, |_, data| {
+            assert_eq!(bytes::get32(data, 0), 0x0820_0006);
+            assert_eq!(&data[4..], &frame);
+        });
+        bytes::set32(&mut code, 12, a64::NOP);
+        check_arm64_tables(&code, |_, data| {
+            assert_eq!(bytes::get32(data, 0), 0x0860_0006);
+            assert_eq!(&data[4..], &frame);
+        });
+
+        // Extra return site, noncanonical frame save, missing epilogue and truncated code.
+        for (off, op) in [(8, a64::RET), (8, a64::LDP_FP_LR), (0, a64::NOP), (16, a64::NOP), (20, a64::NOP)] {
+            let mut other = arm64_framed_main();
+            bytes::set32(&mut other, off, op);
+            assert!(!Arm64Unwind::canonical(&other, Arm64Saves::Pairs(0)));
+        }
+        assert!(!Arm64Unwind::canonical(&code[..15], Arm64Saves::Pairs(0)));
+    }
+
+    #[test]
+    fn long_arm64_leaves_cover_the_last_instruction_without_a_gap() {
+        let counting = Counting::new(TestHeap);
+        let erased = Erased::new(&counting);
+        let alloc = erased.handle();
+        with alloc = alloc {
+            let mut rows = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
+            let range = PeUnwindEntry { begin_offset: 16, end_offset: 16 + (1 << 20), prolog_size: 0 };
+            ok(Arm64Unwind::plan_leaf(PeArch::Aarch64, range, &mut rows), "plan ARM64 leaf");
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0].range.begin_offset, 16);
+            assert_eq!(rows[0].range.end_offset, range.end_offset - 4);
+            assert_eq!(rows[1].range.begin_offset, rows[0].range.end_offset);
+            assert_eq!(rows[1].range.end_offset, range.end_offset);
+        }
+        counting.assert_empty();
+    }
+
+    #[test]
+    fn windows_arm64_jit_tables_follow_the_run_view_and_validate_placed_code() {
+        use blaze_code::record::Symbol;
+        use blaze_code::unwind::Frame;
+        use blaze_tier::record::{Emitted, encoded, read, seal};
+
+        let counting = Counting::new(TestHeap);
+        let erased = Erased::new(&counting);
+        let alloc = erased.handle();
+        with alloc = alloc {
+            let code = arm64_framed_main();
+            let symbol = Symbol::of_name("hot");
+            let mut emitted = Emitted::new_in(alloc);
+            emitted.code.extend_from_slice(&code);
+            emitted.unwind_frame = Some(Frame::PLAIN);
+            let sealed = ok(seal(emitted), "seal frame");
+            let bytes = encoded(&sealed, alloc);
+            let record = ok(read(bytes.as_slice()), "read frame");
+            let mut out = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
+            for (body, table) in [(0x1000, 0x2000), (0x7000_0000, 0x3000)] {
+                assert_eq!(arm64_jit_unwind(symbol, record, &code, body, table, &mut out), Ok(1));
+                assert_eq!(out.len(), 16);
+                assert_eq!(bytes::get32(&out, 0), body);
+                assert_eq!(bytes::get32(&out, 4), table + 8);
+                assert_eq!(bytes::get32(&out, 8), 0x0820_0006);
+                assert_eq!(&out[12..], &[0xe1, 0x81, 0xe4, 0xe3]);
+            }
+            let mut bad = code;
+            bytes::set32(&mut bad, 0, blaze_code::a64::NOP);
+            assert_eq!(arm64_jit_unwind(symbol, record, &bad, 0x1000, 0x2000, &mut out),
+                Err(PeEmitError::InvalidArm64Frame { symbol }));
+            assert_eq!(arm64_jit_unwind(symbol, record, &code, 0x1000, 0x1008, &mut out),
+                Err(PeEmitError::UnwindOverlap));
+            assert_eq!(arm64_jit_unwind(symbol, record, &code, 0x1000, 0xffff_fff8, &mut out),
+                Err(PeEmitError::ImageTooLarge));
+        }
+        counting.assert_empty();
+    }
+
+    #[test]
+    fn windows_arm64_requires_a_local_personality_for_language_landing_pads() {
+        use crate::input::{Entry, Panic, RecordFunction, RecordsProgramIn, Tier};
+        use blaze_code::record::Symbol;
+        use blaze_code::unwind::{Action, Frame, Row};
+        use blaze_tier::record::{Emitted, encoded, read, seal};
+
+        let counting = Counting::new(TestHeap);
+        let erased = Erased::new(&counting);
+        let alloc = erased.handle();
+        let symbol = Symbol::of_name("cleanup");
+        for action in [Action::Cleanup, Action::Catch, Action::Terminate] {
+            let mut emitted = Emitted::new_in(alloc);
+            emitted.unwind_frame = Some(Frame::PLAIN);
+            let row = Row { start: 8, len: 4, landing: 12, action };
+            with alloc = alloc {
+                emitted.code.extend_from_slice(&arm64_framed_main());
+                emitted.unwind.push(row);
+                emitted.pads.push(row.pad());
+            }
+            let sealed = ok(seal(emitted), "seal record with landing pad");
+            let bytes = encoded(&sealed, alloc);
+            let record = ok(read(bytes.as_slice()), "read landing pad");
+            let member = Member { record, symbol, tier: Some(crate::input::Tier::Fast) };
+            assert_eq!(Arm64Unwind::frame(&member, false), Err(PeEmitError::UnsupportedArm64LandingPad { symbol }));
+            with alloc = alloc {
+                let mut jit = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
+                assert_eq!(
+                    arm64_jit_unwind(symbol, record, record.code(), 0x1000, 0x2000, &mut jit),
+                    Err(PeEmitError::UnsupportedArm64LandingPad { symbol })
+                );
+                assert!(jit.is_empty());
+                assert_eq!(
+                    arm64_jit_unwind_with_handler(symbol, record, record.code(), 0x1000, 0x2000, Some(0x800), &mut jit),
+                    Ok(1)
+                );
+                let data = verify_arm64_xdata(&jit[8..], &[]).expect("JIT handler");
+                assert_eq!(data.handler, 0x800);
+                assert_eq!(data.rows.len(), 16);
+                assert_eq!(bytes::get32(data.rows, 0), 0x1008);
+                assert_eq!(bytes::get32(data.rows, 4), 4);
+                assert_eq!(bytes::get32(data.rows, 8), 0x100c);
+                assert_eq!(bytes::get32(data.rows, 12), action.code());
+            }
+
+            let personality = Symbol::of_name("rust_eh_personality");
+            let mut leaf = Emitted::new_in(alloc);
+            with alloc = alloc { leaf.code.extend_from_slice(&blaze_code::a64::RET.to_le_bytes()); }
+            let routine = ok(seal(leaf), "seal personality");
+            let body = encoded(&routine, alloc);
+            let functions = [
+                RecordFunction { symbol, record, tier: Tier::Fast },
+                RecordFunction { symbol: personality, record: ok(read(body.as_slice()), "read personality"), tier: Tier::Fast },
+            ];
+            let program = RecordsProgramIn {
+                name: "win_unwind", functions: &functions, data: &[], entry: Entry::RustMain { main: symbol },
+                panic: Panic::Unwind, personality: Some(personality), tls: None, profile: None, natives: None,
+                exports: &[], inits: &[], bootstrap_init: None, symbol_names: &[], producer: None,
+            };
+            let mut exe = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
+            for bad in [
+                RecordsProgramIn { personality: Some(symbol), ..program },
+                RecordsProgramIn { panic: Panic::Abort, ..program },
+                RecordsProgramIn { functions: &functions[..1], ..program },
+            ] {
+                with alloc = alloc {
+                    assert!(crate::export_records(&bad, Platform::WindowsArm64, &mut exe).is_err());
+                }
+                assert!(exe.is_empty());
+            }
+            with alloc = alloc {
+                ok(crate::export_records(&program, Platform::WindowsArm64, &mut exe), "export protected function");
+            }
+            ok(verify_pe32plus(&exe), "verify protected function");
+            // X=1, E=1, one unwind word, one row. The landing instruction
+            // follows the protected instruction even after image placement.
+            let table = exe.windows(32).find(|bytes| bytes::get32(bytes, 0) == 0x0830_0006
+                && bytes[4..8] == [0xe1, 0x81, 0xe4, 0xe3]).expect("protected frame");
+            assert_eq!(bytes::get32(table, 12), 1);
+            assert_eq!(bytes::get32(table, 20), 4);
+            assert_eq!(bytes::get32(table, 24), bytes::get32(table, 16) + 4);
+            assert_eq!(bytes::get32(table, 28), action.code());
+        }
+        counting.assert_empty();
+    }
+
+    #[test]
+    fn windows_arm64_unwind_includes_variadic_argument_homes_in_caller_sp() {
+        use blaze_code::{a64, record::Symbol};
+        use blaze_tier::record::{Emitted, encoded, read, seal};
+
+        let mut code = [0u8; 40];
+        for (i, word) in [
+            0xa9bb_7bfd, a64::MOV_FP_SP, // stp fp, lr, [sp, #-80]!; mov fp, sp
+            0xa901_07a0, 0xa902_0fa2, 0xa903_17a4, 0xa904_1fa6, // x0-x7 at fp + 16..80
+            0xd100_83ff, 0x9100_03bf, // sub sp, sp, #32; mov sp, fp
+            0xa8c5_7bfd, a64::RET,
+        ].into_iter().enumerate() {
+            bytes::set32(&mut code, i * 4, word);
+        }
+        let counting = Counting::new(TestHeap);
+        let erased = Erased::new(&counting);
+        let alloc = erased.handle();
+        with alloc = alloc {
+            let mut emitted = Emitted::new_in(alloc);
+            emitted.code.extend_from_slice(&code);
+            let sealed = ok(seal(emitted), "seal variadic frame without a portable frame word");
+            let bytes = encoded(&sealed, alloc);
+            let record = ok(read(bytes.as_slice()), "read variadic frame");
+            let member = Member { record, symbol: Symbol::of_name("va_start"), tier: Some(crate::input::Tier::Fast) };
+            assert_eq!(Arm64Unwind::frame(&member, false), Ok(Some(Arm64Saves::Variadic)));
+            // A startup thunk must always carry the expected plain frame.
+            let symbol = crate::start::start_symbol("wrapper");
+            let malformed = Member { record, symbol, tier: None };
+            assert_eq!(Arm64Unwind::frame(&malformed, false), Err(PeEmitError::InvalidArm64Frame { symbol }));
+            let mut emitted = Emitted::new_in(alloc);
+            emitted.code.extend_from_slice(&code);
+            emitted.unwind_frame = Some(blaze_code::unwind::Frame::PLAIN);
+            let sealed = ok(seal(emitted), "seal conflicting frame word");
+            let bytes = encoded(&sealed, alloc);
+            let record = ok(read(bytes.as_slice()), "read conflicting frame word");
+            let malformed = Member { record, ..member };
+            assert_eq!(Arm64Unwind::frame(&malformed, false), Err(PeEmitError::InvalidArm64Frame { symbol: member.symbol }));
+        }
+        counting.assert_empty();
+        check_arm64_saved_tables(&code, Arm64Saves::Variadic, |_, data| {
+            assert_eq!(bytes::get32(data, 0), 0x0820_000a);
+            assert_eq!(&data[4..], &[0xe1, 0x89, 0xe4, 0xe3]);
+        });
+        assert!(!Arm64Unwind::canonical(&code, Arm64Saves::Pairs(0)));
+        for (at, wrong) in [(0, a64::STP_FP_LR), (12, a64::NOP), (32, a64::LDP_FP_LR)] {
+            let mut malformed = code;
+            bytes::set32(&mut malformed, at, wrong);
+            assert!(!Arm64Unwind::canonical(&malformed, Arm64Saves::Variadic));
+        }
+    }
+
+    #[test]
+    fn windows_arm64_unwind_restores_sparse_integer_and_vector_pairs() {
+        use blaze_code::a64;
+        // X19/X20, X27/X28, D14/D15. The frame pointer stays at entry SP - 16.
+        let saves = Arm64Saves::Pairs(0x111);
+        let mut code = [0u8; 48];
+        for (i, word) in [
+            a64::STP_FP_LR, 0xa9bf_53f3, 0xa9bf_73fb, 0x6dbf_3fee,
+            0x9100_c3fd, // add fp, sp, #48
+            0xd100_83ff, // sub sp, sp, #32
+            0xd100_c3bf, // sub sp, fp, #48
+            0x6cc1_3fee, 0xa8c1_73fb, 0xa8c1_53f3, a64::LDP_FP_LR, a64::RET,
+        ].into_iter().enumerate() {
+            bytes::set32(&mut code, i * 4, word);
+        }
+        let frame = [0xe2, 6, 0xdb, 0x81, 0xce, 1, 0xcc, 1, 0x81, 0xe4, 0xe3, 0xe3];
+        check_arm64_saved_tables(&code, saves, |_, data| {
+            assert_eq!(bytes::get32(data, 0), 0x1820_000c);
+            assert_eq!(&data[4..], &frame);
+        });
+        // An ordinary local deallocation skips the two-byte add_fp in the epilogue.
+        bytes::set32(&mut code, 24, 0x9100_83ff); // add sp, sp, #32
+        check_arm64_saved_tables(&code, saves, |_, data| {
+            assert_eq!(bytes::get32(data, 0), 0x18a0_000c);
+            assert_eq!(&data[4..], &frame);
+        });
+        assert!(!Arm64Unwind::canonical(&code, Arm64Saves::Pairs(0x11)));
+        bytes::set32(&mut code, 36, 0xa8c1_4ff4); // reversed pair
+        assert!(!Arm64Unwind::canonical(&code, saves));
+    }
+
+    #[test]
+    fn windows_arm64_unwind_handles_all_nine_pairs() {
+        use blaze_code::a64;
+        let saves = Arm64Saves::Pairs(0x1ff);
+        let mut code = [0u8; 22 * 4];
+        bytes::set32(&mut code, 0, a64::STP_FP_LR);
+        for bit in 0u8..9 {
+            bytes::set32(&mut code, (1 + usize::from(bit)) * 4, Arm64Saves::pair_word(bit, false));
+            bytes::set32(&mut code, (19 - usize::from(bit)) * 4, Arm64Saves::pair_word(bit, true));
+        }
+        bytes::set32(&mut code, 40, 0x9102_43fd); // add fp, sp, #144
+        bytes::set32(&mut code, 80, a64::LDP_FP_LR);
+        bytes::set32(&mut code, 84, a64::RET);
+        check_arm64_saved_tables(&code, saves, |_, data| {
+            assert_eq!(bytes::get32(data, 0), 0x30a0_0016);
+            assert_eq!(&data[4..], &[
+                0xe2, 18, 0xdb, 0x81, 0xdb, 1, 0xda, 0x81, 0xda, 1, 0xce, 1,
+                0xcd, 0x81, 0xcd, 1, 0xcc, 0x81, 0xcc, 1, 0x81, 0xe4, 0xe3, 0xe3,
+            ]);
+        });
+    }
+
+    #[test]
+    fn windows_arm64_unwind_uses_word_offsets_and_byte_indices() {
+        use blaze_code::a64;
+
+        let mut code = [0; 36];
+        code[..24].copy_from_slice(&arm64_framed_main());
+        bytes::set32(&mut code, 24, a64::LDP_FP_LR);
+        bytes::set32(&mut code, 28, a64::BR_X16);
+        bytes::set32(&mut code, 32, a64::NOP);
+        check_arm64_tables(&code, |_, data| {
+            assert_eq!(bytes::get32(data, 0), 0x0880_0009); // E=0, 2 scopes
+            assert_eq!(bytes::get32(data, 4), 3); // mov sp, fp
+            assert_eq!(bytes::get32(data, 8), (1 << 22) | 6); // ldp, tail branch
+            assert_eq!(data[12..], [0xe1, 0x81, 0xe4, 0xe3]);
+        });
+        bytes::set32(&mut code, 24, a64::NOP);
+        check_arm64_tables(&code, |_, data| {
+            assert_eq!(bytes::get32(data, 0), 0x0840_0009); // nonterminal epilogue
+            assert_eq!(bytes::get32(data, 4), 3);
+        });
+    }
+
+    #[test]
+    fn windows_arm64_unwind_extends_the_header_after_31_scopes() {
+        use blaze_code::a64;
+
+        let mut code = [0; 8 + 32 * 8];
+        code[..8].copy_from_slice(&arm64_framed_main()[..8]);
+        for pair in code[8..].chunks_exact_mut(8) {
+            bytes::set32(pair, 0, a64::LDP_FP_LR);
+            bytes::set32(pair, 4, a64::RET);
+        }
+        check_arm64_tables(&code[..8 + 31 * 8], |_, data| {
+            assert_eq!(bytes::get32(data, 0), 0x0fc0_0040);
+            assert_eq!(bytes::get32(data, 4), (1 << 22) | 2);
+            assert_eq!(data[128..], [0xe1, 0x81, 0xe4, 0xe3]);
+        });
+        check_arm64_tables(&code, |_, data| {
+            assert_eq!(bytes::get32(data, 0), 66);
+            assert_eq!(bytes::get32(data, 4), (1 << 16) | 32);
+            assert_eq!(bytes::get32(data, 8), (1 << 22) | 2);
+            assert_eq!(bytes::get32(data, 8 + 31 * 4), (1 << 22) | 64);
+            assert_eq!(data[136..], [0xe1, 0x81, 0xe4, 0xe3]);
+            let mut bad = [0; 140];
+            bad.copy_from_slice(data);
+            for extension in [32, (1 << 16) | 33, (2 << 16) | 32, 0x0101_0020] {
+                bytes::set32(&mut bad, 4, extension);
+                assert!(verify_arm64_xdata(&bad, &[]).is_none());
+            }
+        });
+    }
+
+    #[test]
+    fn windows_arm64_protected_fragments_split_rows_and_preserve_cross_fragment_landings() {
+        use blaze_code::unwind::{Action, Frame, Row, of_rows};
+
+        let counting = Counting::new(TestHeap);
+        let erased = Erased::new(&counting);
+        let alloc = erased.handle();
+        with alloc = alloc {
+            let split = Arm64Unwind::MAX_BYTES;
+            let len = split * 2 + 16;
+            let personality = 0x1000 + len;
+            let rows = [
+                Row { start: 8, len: 4, landing: 0, action: Action::Continue },
+                Row { start: split - 4, len: 8, landing: len - 12, action: Action::Catch },
+                Row { start: split + 4, len: 4, landing: 8, action: Action::Cleanup },
+            ];
+            let unwind = ok(of_rows(Some(Frame::PLAIN), &rows, len), "validate fragmented function");
+            let handler = Arm64Handler { personality, function: 0x1000, unwind, next: 0 };
+            let mut file = LinearGuard::new(Vec::<u8>::new(), move |v| v.drop_with(alloc));
+            file.resize(u32_to_usize(len), 0);
+            file[..8].copy_from_slice(&arm64_framed_main()[..8]);
+            let mut entries = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
+            let mut scopes = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
+            let mut pdata = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
+            let mut xdata = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
+            ok(Arm64Unwind::plan_frame(&file, Arm64Saves::Pairs(0), 0, Some(handler), &mut entries, &mut scopes),
+                "plan protected fragments");
+            bytes::u32(&mut file, blaze_code::a64::RET);
+            let leaf = PeUnwindEntry { begin_offset: len, end_offset: len + 4, prolog_size: 0 };
+            ok(Arm64Unwind::plan_leaf(PeArch::Aarch64, leaf, &mut entries), "plan ARM64 leaf");
+            ok(build_unwind_tables(PeArch::Aarch64, 0x1000, 0x400000, &entries, &scopes, &mut pdata, &mut xdata),
+                "emit protected fragments");
+            assert_eq!(pdata.len(), 32);
+            assert_eq!(xdata.len(), 120); // two 2-row fragments, one empty fragment, personality
+            assert_eq!(bytes::get32(&xdata, 36), 4);
+            assert_eq!(bytes::get32(&xdata, 64), 0x1000 + split);
+            assert_eq!(bytes::get32(&xdata, 68), 4);
+            assert_eq!(bytes::get32(&xdata, 72), 0x1000 + len - 12);
+            assert_eq!(bytes::get32(&xdata, 108), 0);
+
+            let section = |rva, offset, size, flags| VerifiedSection {
+                virtual_address: rva, pointer_to_raw_data: offset, virtual_size: size,
+                size_of_raw_data: size, characteristics: flags,
+            };
+            let sections = [
+                section(0x1000, 0, len + 4, IMAGE_SCN_MEM_EXECUTE),
+                section(0x300000, len + 4, 32, IMAGE_SCN_MEM_READ),
+                section(0x400000, len + 36, 120, IMAGE_SCN_MEM_READ),
+            ];
+            file.extend_from_slice(&pdata);
+            let at = file.len();
+            file.extend_from_slice(&xdata);
+            let verify = |file: &[u8]| verify_exceptions(file, &sections, PeArch::Aarch64, (0x300000, 32))
+                .map(|(count, _)| count);
+            assert_eq!(verify(&file), Ok(4));
+            for (off, value) in [
+                (12, u32::MAX), (12, 1), (12, 3), (16, 0x1004), (20, 0), (20, 6), (24, 0x1008),
+                (32, 0x1008), (36, 8), (40, 0), (40, 0x1004), (40, personality), (44, 4), (56, 0x1000),
+                (64, 0x1000), (72, 0x1009), (96, 0x0800_0004), (108, 1),
+            ] {
+                bytes::set32(&mut file, at + off, value);
+                assert!(verify(&file).is_err(), "accepted invalid handler word at {off}");
+                bytes::set32(&mut file, at + off, bytes::get32(&xdata, off));
+            }
+            // Consistently naming a nonfunction, self or a continuation must
+            // fail even if all fragments agree about the address.
+            for target in [0, 0x1000, 0x1008, 0x1000 + split, personality + 1, personality + 4, 0x400000] {
+                for off in [8, 56, 104] {
+                    bytes::set32(&mut file, at + off, target);
+                }
+                assert!(verify(&file).is_err());
+            }
+        }
+        counting.assert_empty();
+    }
+
+    #[test]
+    fn windows_arm64_unwind_keeps_an_epilogue_across_the_length_limit() {
+        let counting = Counting::new(TestHeap);
+        let erased = Erased::new(&counting);
+        let alloc = erased.handle();
+        with alloc = alloc {
+            let mut code = LinearGuard::new(Vec::<u8>::new(), move |v| v.drop_with(alloc));
+            let split = 0x3_fffe * 4;
+            code.resize(split, 0);
+            code[..8].copy_from_slice(&arm64_framed_main()[..8]);
+            code.extend_from_slice(&arm64_framed_main()[12..]);
+            check_arm64_tables(&code, |pdata, data| {
+                assert_eq!(pdata.len(), 16);
+                assert_eq!(bytes::get32(pdata, 0), 0x1040);
+                assert_eq!(bytes::get32(pdata, 4), 0x200000);
+                assert_eq!(bytes::get32(pdata, 8), 0x1040 + 0x3_fffe * 4);
+                assert_eq!(bytes::get32(pdata, 12), 0x200008);
+                assert_eq!(bytes::get32(data, 0), 0x0803_fffe);
+                assert_eq!(bytes::get32(data, 8), 0x0860_0003);
+                assert_eq!(data[12..], [0xe5, 0xe1, 0x81, 0xe4]);
+                assert!(verify_arm64_xdata(&data[8..], &[]).is_none());
+                assert!(verify_arm64_xdata(&data[8..], &[0xe1, 0x89, 0xe4]).is_none());
+            });
+        }
+        counting.assert_empty();
+    }
+
+    /// Run an exported C entry on Windows ARM64. The guest checks the argument count,
+    /// vector sentinel and exact UTF-8 bytes, including an empty argument and a surrogate pair.
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    fn run_arm64_argv_check(prog: &crate::RecordsProgramIn<'_>, alloc: Alloc<'_>) {
+        use core::fmt::Write as _;
+        use std::io::Write as _;
+        use blaze_code::a64::{self, Reg};
+        use blaze_tier::record::{Emitted, encoded, read, seal};
+
+        let w4 = Reg::new(4);
+        let code = [
+            0x7100_101F, 0x5400_0321, // cmp w0, #4; b.ne fail
+            0xB400_0301,              // cbz x1, fail
+            0xF940_1022, 0xB500_02C2, // ldr x2, [x1, #32]; cbnz x2, fail
+            0xF940_0422, 0xB940_0043, // ldr x2, [x1, #8]; ldr w3, [x2]
+            a64::movz_w(w4, 0xa9c3, 0), a64::movk_w(w4, 0x7820, 1), // "é x"
+            0x6B04_007F, 0x5400_0201, // cmp w3, w4; b.ne fail
+            0x3940_1043, 0x3500_01C3, // ldrb w3, [x2, #4]; cbnz w3, fail
+            0xF940_0822, 0x3940_0043, // ldr x2, [x1, #16]; ldrb w3, [x2]
+            0x3500_0163,              // cbnz w3, fail
+            0xF940_0C22, 0xB940_0043, // ldr x2, [x1, #24]; ldr w3, [x2]
+            a64::movz_w(w4, 0x9ff0, 0), a64::movk_w(w4, 0x8098, 1), // U+1F600
+            0x6B04_007F, 0x5400_00A1, // cmp w3, w4; b.ne fail
+            0x3940_1043, 0x3500_0063, // ldrb w3, [x2, #4]; cbnz w3, fail
+            a64::movz_w(Reg::new(0), 42, 0), a64::RET,
+            a64::movz_w(Reg::new(0), 1, 0), a64::RET, // fail
+        ];
+        let mut main = Emitted::new_in(alloc);
+        for word in code {
+            with alloc = alloc { main.code.extend_from_slice(&word.to_le_bytes()); }
+        }
+        let bytes = encoded(&ok(seal(main), "seal argv main"), alloc);
+        let functions = [crate::RecordFunction { record: ok(read(bytes.as_slice()), "read argv main"), ..prog.functions[0] }];
+        let input = crate::RecordsProgramIn { functions: &functions, ..*prog };
+        let mut image = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
+        with alloc = alloc {
+            ok(crate::export_records(&input, Platform::WindowsArm64, &mut image), "export argv check");
+        }
+
+        let mut name = blaze_own::FixedString::<96>::new();
+        write!(&mut name, "blaze argv {}.exe", std::process::id()).expect("test executable name");
+        let path = std::env::temp_dir().join(name.as_str());
+        let mut file = std::fs::File::create_new(&path).expect("create argv check");
+        let written = file.write_all(&image);
+        drop(file);
+        let status = written.and_then(|()| std::process::Command::new(&path).args(["é x", "", "\u{1f600}"]).status());
+        std::fs::remove_file(&path).expect("remove argv check");
+        assert_eq!(status.expect("run argv check").code(), Some(42));
+    }
+
+    // Both bstd readers need the same 20 bytes (GUID + age). The roster only reads
+    // the first 64 KiB, while the running process follows the mapped RVA.
+    fn check_build_id(image: &[u8], identity: &[u8; 16]) -> usize {
+        let head = &image[..image.len().min(64 << 10)];
+        let opt = u32_to_usize(bytes::get32(head, 0x3c)) + 24;
+        let debug = opt + 112 + DIR_DEBUG * 8;
+        let section = opt + OPTIONAL_HEADER_LEN;
+        assert_eq!(&head[section..section + 8], b".buildid");
+        let rva = bytes::get32(head, section + 12);
+        let raw = u32_to_usize(bytes::get32(head, section + 20));
+        assert_eq!(bytes::get32(head, debug), rva);
+        assert_eq!(bytes::get32(head, debug + 4), 28);
+        let record = u32_to_usize(bytes::get32(head, raw + 24));
+        assert_eq!(record, raw + u32_to_usize(bytes::get32(head, raw + 20) - rva));
+        assert_eq!(&head[record..record + 4], b"RSDS");
+        assert_eq!(&head[record + 4..record + 20], identity);
+        assert_eq!(bytes::get32(head, record + 20), 1);
+        assert_eq!(head[record + 24], 0);
+        raw
+    }
+
     #[test]
     fn export_records_windows_x86_64_and_arm64_end_to_end() {
         use blaze_code::record::{Space, Symbol, Target};
@@ -3749,7 +5688,7 @@ mod tests {
         let erased = Erased::new(&counting);
         let alloc = erased.handle();
 
-        // Build minimal x86-64 (`mov eax, 42; ret`) and ARM64 (`mov w0, #42; ret`) `bzcode10` records.
+        // Build a leaf x86-64 main and an ARM64 main with the standard FP/LR frame.
         let main_sym = Symbol::of_name("main");
         let ro_sym = Symbol::of_name("ro_ptr");
         let rw_sym = Symbol::of_name("rw_ptr");
@@ -3763,10 +5702,8 @@ mod tests {
         let x64_rec_bytes = encoded(&x64_sealed, alloc);
 
         let mut a64_e = Emitted::new_in(alloc);
-        with alloc = alloc {
-            a64_e.code.extend_from_slice(&0x5280_0540u32.to_le_bytes()); // mov w0, #42
-            a64_e.code.extend_from_slice(&0xD65F_03C0u32.to_le_bytes()); // ret
-        }
+        with alloc = alloc { a64_e.code.extend_from_slice(&arm64_framed_main()); }
+        a64_e.unwind_frame = Some(blaze_code::unwind::Frame::PLAIN);
         let a64_sealed = ok(seal(a64_e), "seal a64 main");
         let a64_rec_bytes = encoded(&a64_sealed, alloc);
 
@@ -3784,7 +5721,7 @@ mod tests {
         let data = [
             Data {
                 target: Target { space: Space::Static, symbol: ro_sym },
-                bytes: &zero8,
+                bytes: &[0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 2, 0],
                 align: 8,
                 words: &ro_words,
                 outside: &[],
@@ -3833,27 +5770,99 @@ mod tests {
 
             let mut exe1 = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
             let mut exe2 = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
-            let write_exe = |out: &mut Vec<u8>| {
+            let write_exe = |input: &RecordsProgramIn<'_>, out: &mut Vec<u8>| {
                 with alloc = alloc {
                     export_records_par_vec(
-                        &prog, &[], None, platform, ElfLinkMode::DynamicGlibc, out, None, &SequentialExportRunner,
+                        input, &[], None, platform, ElfLinkMode::DynamicGlibc, out, None, &[], &SequentialExportRunner,
                     )
                 }
             };
-            let (sum1, _, _) = ok(write_exe(&mut exe1), "export windows exe #1");
-            let (sum2, _, _) = ok(write_exe(&mut exe2), "export windows exe #2");
+            if platform == Platform::WindowsArm64 {
+                let unwind = RecordsProgramIn { panic: Panic::Unwind, ..prog };
+                assert!(matches!(
+                    write_exe(&unwind, &mut exe1),
+                    Err(ExportError::PeEmit(PeEmitError::UnsupportedArm64PanicUnwind))
+                ));
+                assert!(exe1.is_empty());
+            }
+            let (sum1, _, _) = ok(write_exe(&prog, &mut exe1), "export windows exe #1");
+            let runner = crate::tests::ThreadExportRunner::new_forced(4);
+            let (sum2, _, _) = with alloc = alloc {
+                ok(export_records_par_vec(
+                    &prog, &[], None, platform, ElfLinkMode::DynamicGlibc, &mut exe2, None, &[], &runner,
+                ), "parallel Windows export")
+            };
             assert!(sum1 == sum2);
             assert!(exe1.as_slice() == exe2.as_slice());
             assert!(sum1.platform == platform);
-            assert!(sum1.imports == 1); // ExitProcess from kernel32.dll
+            // ARM64 also imports the wide command-line parser, conversion and storage APIs.
+            let (dll_count, symbol_count) = if platform == Platform::WindowsArm64 { (2, 6) } else { (1, 1) };
+            assert_eq!(sum1.imports, symbol_count);
 
             let facts = ok(verify_pe32plus(exe1.as_slice()), "verify windows exe");
+            let opt = DOS_HEADER_AND_STUB_LEN + PE_SIG_LEN + COFF_HEADER_LEN;
+            let raw = check_build_id(&exe1, &sum1.identity);
+            exe2[raw + 32] ^= 1;
+            assert!(matches!(verify_pe32plus(&exe2), Err(PeVerifyError::BadChecksum { .. })));
+            exe2[raw + 32] ^= 1;
+            for field in [12, 16, 20, 24, 28, 48, 52] {
+                exe2[raw + field] ^= 1;
+                assert!(matches!(verify_pe32plus(&exe2), Err(PeVerifyError::Bounds { what: "debug.codeview", .. })));
+                exe2[raw + field] ^= 1;
+            }
+            bytes::set32(&mut exe2, opt + 112 + DIR_DEBUG * 8 + 4, 27);
+            assert!(matches!(verify_pe32plus(&exe2), Err(PeVerifyError::Bounds { what: "debug.directory", .. })));
+
+            // Swapping two u16 words preserves the old header-only identity, including
+            // the folded PE checksum. The embedded GUID must still distinguish the images.
+            let mut changed_data = data;
+            changed_data[0].bytes = &[0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 1, 0];
+            let changed = RecordsProgramIn { data: &changed_data, ..prog };
+            let mut changed_exe = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
+            let (changed_sum, _, _) = ok(write_exe(&changed, &mut changed_exe), "export changed Windows data");
+            assert_eq!(changed_exe.len(), exe1.len());
+            assert_eq!(&changed_exe[..opt + 64], &exe1[..opt + 64]);
+            assert_eq!(&changed_exe[opt + 68..raw], &exe1[opt + 68..raw]);
+            assert_ne!(changed_sum.identity, sum1.identity);
+            assert_eq!(check_build_id(&changed_exe, &changed_sum.identity), raw);
+            let reserve = if platform == Platform::WindowsArm64 { 16 << 20 } else { 1 << 20 };
+            assert_eq!(bytes::get64(&exe1, opt + 72), reserve);
+            assert_eq!(bytes::get64(&exe1, opt + 80), 4096);
             assert!(facts.arch == expected_arch);
             assert!(!facts.is_dll);
-            assert!(facts.import_dll_count == 1);
-            assert!(facts.import_symbol_count == 1);
+            assert_eq!(facts.import_dll_count, dll_count);
+            assert_eq!(facts.import_symbol_count, symbol_count);
             assert!(facts.unwind_count >= 2); // main + _start
             assert!(facts.reloc_dir64_count == 2); // ro_ptr + rw_ptr
+            if platform == Platform::WindowsArm64 {
+                let table = DOS_HEADER_AND_STUB_LEN + PE_SIG_LEN + COFF_HEADER_LEN + OPTIONAL_HEADER_LEN;
+                let section = (0..usize::from(facts.section_count))
+                    .map(|i| table + i * SECTION_HEADER_LEN)
+                    .find(|&at| &exe1[at..at + 8] == b".xdata\0\0")
+                    .expect("ARM64 unwind section");
+                let at = u32_to_usize(bytes::get32(&exe1, section + 20));
+                let len = u32_to_usize(bytes::get32(&exe1, section + 8));
+                let xdata = &exe1[at..at + len];
+                for name in [
+                    "GetCommandLineW", "shell32.dll", "CommandLineToArgvW", "LocalAlloc",
+                    "WideCharToMultiByte", "LocalFree", "ExitProcess",
+                ] {
+                    assert!(exe1.windows(name.len()).any(|window| window == name.as_bytes()), "missing {name}");
+                }
+                // main restores SP from FP. _start_win_arm64 has 68 words and never returns.
+                for header in [0x0820_0006, 0x0800_0044] {
+                    assert!(xdata.chunks_exact(8).any(|row| {
+                        bytes::get32(row, 0) == header && row[4..] == [0xe1, 0x81, 0xe4, 0xe3]
+                    }));
+                }
+                let no_args = RecordsProgramIn { entry: Entry::RustMain { main: main_sym }, ..prog };
+                let mut minimal = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
+                let (summary, _, _) = ok(write_exe(&no_args, &mut minimal), "export no-argument Rust entry");
+                assert_eq!(summary.imports, 1);
+                assert_eq!(ok(verify_pe32plus(&minimal), "verify no-argument Rust entry").import_dll_count, 1);
+                #[cfg(all(windows, target_arch = "aarch64"))]
+                run_arm64_argv_check(&prog, alloc);
+            }
 
             let mut dll = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
             let (dll_sum, _) = with alloc = alloc {
@@ -3863,10 +5872,32 @@ mod tests {
             };
             assert!(dll_sum.platform == platform);
             let dll_facts = ok(verify_pe32plus(dll.as_slice()), "verify windows dll");
+            check_build_id(&dll, &dll_sum.identity);
             assert!(dll_facts.arch == expected_arch);
             assert!(dll_facts.is_dll);
             assert!(dll_facts.export_count == 1);
             assert!(dll_facts.reloc_dir64_count == 2);
+            if platform == Platform::WindowsArm64 {
+                let locals = [Data {
+                    target: Target { space: Space::Tls, symbol: Symbol::of_name("thread_counter") },
+                    bytes: &[42, 0, 0, 0],
+                    align: 4,
+                    words: &[],
+                    outside: &[],
+                    place: DataPlace::Writable,
+                }];
+                let with_tls = RecordsProgramIn { data: &locals, ..prog };
+                let mut image = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
+                ok(write_exe(&with_tls, &mut image), "export Windows TLS");
+                let verified = ok(verify_pe32plus(&image), "verify Windows TLS");
+                assert!(verified.reloc_dir64_count == 4);
+                let opt = DOS_HEADER_AND_STUB_LEN + PE_SIG_LEN + COFF_HEADER_LEN;
+                let dir = opt + 112 + DIR_TLS * 8;
+                assert!(bytes::get32(&image, dir) != 0);
+                assert!(bytes::get32(&image, dir + 4) == 40);
+                bytes::set32(&mut image, dir + 4, 32);
+                assert!(matches!(verify_pe32plus(&image), Err(PeVerifyError::Bounds { what: "tls.directory", .. })));
+            }
         }
 
         drop(x64_rec_bytes);

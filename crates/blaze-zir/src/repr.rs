@@ -277,7 +277,10 @@ enum Hint {
 
 fn walk<'a>(tokens: impl Iterator<Item = &'a str>, mut visit: impl FnMut(Result<Hint, ReprArgError>)) {
     let mut tokens = tokens.peekable();
-    let wrapped = tokens.next_if_eq(&"(").is_some();
+    let wrapped = tokens.peek().copied() == Some("(");
+    if wrapped {
+        let _ = tokens.next();
+    }
     // A valid hint takes at most four tokens. Saturate at five, still
     // walking nested groups so commas in an unknown hint cannot leak facts.
     let mut arg = [""; 5];

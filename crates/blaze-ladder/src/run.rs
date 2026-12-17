@@ -1585,21 +1585,26 @@ impl Built {
     }
 }
 
-/// The machine the code is emitted for. Every Apple M-series core implements FEAT_LSE
-/// (Armv8.1); the code runs in this process, so its system is this one's.
+/// In-process code uses the host ABI. The Windows ARM64 baseline does not require FEAT_LSE.
 fn isa() -> Isa {
     let arch = match blaze_sys::host::ARCH {
         blaze_sys::host::HostArch::X86_64 => blaze_emit::Arch::X86_64,
         blaze_sys::host::HostArch::Aarch64 | blaze_sys::host::HostArch::Other => blaze_emit::Arch::Arm64,
     };
-    Isa {
-        arch,
-        lse: arch == blaze_emit::Arch::Arm64,
-        os: match blaze_sys::host::OS {
-            blaze_sys::host::HostOs::MacOs => Os::MacOs,
-            blaze_sys::host::HostOs::Linux | blaze_sys::host::HostOs::Windows | blaze_sys::host::HostOs::Other => Os::Linux,
-        },
-    }
+    let os = match blaze_sys::host::OS {
+        blaze_sys::host::HostOs::MacOs => Os::MacOs,
+        blaze_sys::host::HostOs::Windows => Os::Windows,
+        blaze_sys::host::HostOs::Linux | blaze_sys::host::HostOs::Other => Os::Linux,
+    };
+    Isa { arch, lse: arch == blaze_emit::Arch::Arm64 && os != Os::Windows, os }
+}
+
+#[cfg(all(test, target_os = "windows", target_arch = "aarch64"))]
+#[test]
+fn host_isa_matches_windows_arm64_toolchain() {
+    let host = isa();
+    assert_eq!(crate::code_records::triple(host), blaze_sys::host::TRIPLE);
+    assert!(!host.lse);
 }
 
 /// The thread-locals' descriptor static: not an item of the program, so a key of its own,
@@ -2795,7 +2800,10 @@ fn finish_code_record<'d>(
         return Ok(());
     }
     let reads = run.reads.seal(ground, alloc).map_err(|e| fail(CodeRecordError::Reads(e)))?;
-    let entry = crate::code_records::make_entry_reading(func, names, routines, &mut declared, &reads, run.builder.isa, alloc).map_err(fail)?;
+    let (entry, _) = crate::code_records::make_body_entry_with_vtables(
+        crate::code_records::CodeBody::Lir(func), names, &mut [],
+        routines, &mut declared, &reads, &[], run.builder.isa, run.builder.windows_hosted_tls(), alloc,
+    ).map_err(fail)?;
     // Put under its content key, and its code key pointed at it: an entry built again
     // after a stale one replaces the pointer, never the bytes under a key.
     let content = crate::code_records::content_key(&entry);

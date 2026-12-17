@@ -218,7 +218,7 @@ impl FileSurface<'_> {
 /// The key of a text's surface record (rule 65, from text, before the work): the crate's root,
 /// followed by the bytes and module of each body in order.
 pub fn surface_key(root: ItemKey, text: &str, bodies: &[BodyAt]) -> ContentId {
-    key_for(root, text, bodies.iter().map(|&b| (b, None)), Hasher::new("blaze-scope surface record 4"))
+    key_for(root, text, bodies.iter().map(|&b| (b, None::<BodyPlacement>)), Hasher::new("blaze-scope surface record 4"))
 }
 
 /// The key for [`file_surface_placed`]. Owner identities are inputs, their resolved
@@ -268,15 +268,15 @@ pub const MAX_USE_DEPTH: u32 = 16;
 /// root module of the text's crate (what a body `macro_rules!`'s `$crate` names). Scratch and
 /// the record are in `alloc`.
 pub fn file_surface<'a, 'o, N: BodyNames<'a>>(names: &N, root: ItemKey, text: &'a str, bodies: &[BodyAt], plant: Plant, alloc: Alloc<'o>) -> FileSurface<'o> {
-    walk_surface(names, root, text, bodies, plant, alloc)
+    walk_surface(names, root, text, bodies.iter().map(|b| b.placed()), plant, alloc)
 }
 
 /// Like [`file_surface`], using the caller's owner or textual prefix when available.
 pub fn file_surface_placed<'a, 'o, N: BodyNames<'a>>(names: &N, root: ItemKey, text: &'a str, bodies: &[PlacedBodyAt], plant: Plant, alloc: Alloc<'o>) -> FileSurface<'o> {
-    walk_surface(names, root, text, bodies, plant, alloc)
+    walk_surface(names, root, text, bodies.iter().copied(), plant, alloc)
 }
 
-fn walk_surface<'a, 'o, N: BodyNames<'a>, B: Copy + Into<PlacedBodyAt>>(names: &N, root: ItemKey, text: &'a str, bodies: &[B], plant: Plant, alloc: Alloc<'o>) -> FileSurface<'o> {
+fn walk_surface<'a, 'o, N: BodyNames<'a>>(names: &N, root: ItemKey, text: &'a str, bodies: impl Iterator<Item = PlacedBodyAt>, plant: Plant, alloc: Alloc<'o>) -> FileSurface<'o> {
     let logged = Logged {
         names,
         reads: RefCell::new(GuardedVec::new_in(alloc)),
@@ -285,8 +285,8 @@ fn walk_surface<'a, 'o, N: BodyNames<'a>, B: Copy + Into<PlacedBodyAt>>(names: &
     let mut rows: GuardedVec<'o, SurfaceRow> = GuardedVec::new_in(alloc);
     {
         let mut pass = Pass { names: &logged, root, effects: Effects::new_in(alloc), plant, alloc, module: root, cut: None };
-        for (i, &input) in bodies.iter().enumerate() {
-            let PlacedBodyAt { body: b, placement } = input.into();
+        for (i, input) in bodies.enumerate() {
+            let PlacedBodyAt { body: b, placement } = input;
             let body = u32::try_from(i).unwrap_or(u32::MAX);
             let Some(own) = b.range.get(text) else {
                 rows.push(SurfaceRow { body, why: SurfaceWhy::NotRead { call: b.range } });
@@ -624,9 +624,15 @@ impl<'t, 's> Locals<'t, 's> {
         out
     }
 
-    fn nearest(&self, name: LocalName<'_>, pos: u32) -> Option<u32> {
-        let end = self.active.partition_point(|r| (r.0, r.1) <= (name, pos));
-        self.active[..end].last().filter(|r| r.0 == name).and_then(|r| r.2)
+    fn nearest(&self, names: &[LocalName<'_>], pos: u32) -> Option<u32> {
+        let mut nearest: Option<u32> = None;
+        for &name in names {
+            let end = self.active.partition_point(|r| (r.0, r.1) <= (name, pos));
+            if let Some(block) = self.active[..end].last().filter(|r| r.0 == name).and_then(|r| r.2) {
+                nearest = Some(block.max(nearest.unwrap_or(block)));
+            }
+        }
+        nearest
     }
 
     fn bindings(&self, block: u32, name: &str) -> &[(u32, &'t str, Local)] {
@@ -686,7 +692,7 @@ impl<'a, 'p, 'r, 'o, N: BodyNames<'a>> Pass<'p, 'r, 'o, N> {
                     }
                 }
                 let nested = views.as_slice()[here].nested;
-                let heads = nested.head_calls.iter().map(|call| (None, call));
+                let heads = nested.head_calls.iter().map(|call| (None::<u32>, call));
                 let blocks = nested.calls.iter().map(|call| (Some(call.block), call));
                 for (block, call) in heads.chain(blocks) {
                     if let Some(why) = self.call(views.as_slice(), here, block, call) {
@@ -812,9 +818,7 @@ impl<'a, 'p, 'r, 'o, N: BodyNames<'a>> Pass<'p, 'r, 'o, N> {
             let mut block = p.block;
             while let Some(start) = block {
                 let pos = f.nested.blocks[idx(start)].open;
-                let named = f.locals.nearest(name, pos);
-                let glob = f.locals.nearest(LocalName::Glob, pos);
-                let Some(b) = named.max(glob).max(f.locals.nearest(LocalName::Unread, pos)) else { break };
+                let Some(b) = f.locals.nearest(&[name, LocalName::Glob, LocalName::Unread], pos) else { break };
                 match self.block_binding(frames, p.frame, b, path, single, depth) {
                     Binding::None => {
                         // Only a glob that does not supply this name can miss.
@@ -876,7 +880,7 @@ impl<'a, 'p, 'r, 'o, N: BodyNames<'a>> Pass<'p, 'r, 'o, N> {
         while let Some(p) = point {
             let &f = frames.get(p.frame)?;
             let nearest = p.block.and_then(|_| {
-                f.locals.nearest(LocalName::Rule(name), p.pos).max(f.locals.nearest(LocalName::Unread, p.pos))
+                f.locals.nearest(&[LocalName::Rule(name), LocalName::Unread], p.pos)
             });
             if let Some(b) = nearest {
                 if f.locals.unread.binary_search(&b).is_ok() {
@@ -930,10 +934,10 @@ impl<'a, 'p, 'r, 'o, N: BodyNames<'a>> Pass<'p, 'r, 'o, N> {
             return Binding::Some(self.effect_of(frames, at, through, depth + 1));
         }
         let globs = locals.bindings(b, "");
-        let glob = match globs {
-            [] => return Binding::None,
-            [(_, _, Local::Import(index))] => locals.paths[*index],
-            [(_, _, Local::Macro | Local::Type)] | [_, _, ..] => return Binding::Some(MacroEffect::ANY),
+        let Some(&(_, _, binding)) = globs.first() else { return Binding::None };
+        let glob = match binding {
+            Local::Import(index) if globs.len() == 1 => locals.paths[index],
+            Local::Import(_) | Local::Macro | Local::Type => return Binding::Some(MacroEffect::ANY),
         };
         // A plain glob may itself introduce a binding of the first segment
         // of its source. Only the block solver can prove that fixed point.

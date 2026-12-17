@@ -216,7 +216,6 @@ impl<'a> BuiltinRequiresEvaluator<'a> {
 /// A caller without resolved metadata has no authority to discharge a predicate.
 pub const NO_BUILTINS: BuiltinRequiresEvaluator<'static> =
     BuiltinRequiresEvaluator::new(BuiltinRequiresRegistry::new(&[]));
-pub use self::NO_BUILTINS as BuiltinRequiresEvaluator;
 
 impl RequiresConstEvaluator for BuiltinRequiresEvaluator<'_> {
     fn eval_requires_predicate(
@@ -253,7 +252,7 @@ fn valid_relative_path(path: &str) -> bool {
         if ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"].iter().any(|s| stem.eq_ignore_ascii_case(s)) {
             return false;
         }
-        let Some((prefix, digit)) = stem.split_at_checked(3) else { return true };
+        let (Some(prefix), Some(digit)) = (stem.get(..3), stem.get(3..)) else { return true };
         !(prefix.eq_ignore_ascii_case("COM") || prefix.eq_ignore_ascii_case("LPT"))
             || !matches!(digit.as_bytes(), [b'1'..=b'9'] | [0xc2, 0xb9 | 0xb2 | 0xb3])
     })

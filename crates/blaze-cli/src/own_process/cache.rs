@@ -10,10 +10,7 @@ use blaze_cas::plain::{ExtentError, ExtentFamily, ExtentSpec, SnapshotError};
 use blaze_ids::extent::{ExtentRef, STORE_EXTENT_ALIGNMENT};
 
 fn target_bytes(isa: Isa) -> [u8; 3] {
-    let os = match isa.os {
-        Os::MacOs => 1,
-        Os::Linux => 2,
-    };
+    let os = isa.os.tier().key_byte();
     let arch = match isa.arch {
         blaze_emit::Arch::Arm64 => 1,
         blaze_emit::Arch::X86_64 => 2,

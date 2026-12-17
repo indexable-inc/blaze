@@ -138,6 +138,14 @@ fn main() {
     assert_eq!(31u32.ilog2(), 4);
     assert_eq!(3u32.pow(4), 81);
     assert_eq!(20u8.saturating_pow(2), 255);
+    assert_eq!(128u8.checked_add_signed(i8::MIN).unwrap(), 0);
+    assert!(127u8.checked_add_signed(i8::MIN).is_none());
+    assert_eq!(0u32.saturating_add_signed(-1), 0);
+    assert_eq!(u32::MAX.saturating_add_signed(1), u32::MAX);
+    assert_eq!(u64::MAX.checked_add_signed(-1).unwrap(), u64::MAX - 1);
+    assert!(u64::MAX.checked_add_signed(1).is_none());
+    assert_eq!(u128::MAX.saturating_add_signed(1), u128::MAX);
+    assert!(0u128.checked_add_signed(i128::MIN).is_none());
 
     let values = [1u32, 2, 3, 4, 5];
     let pairs = values.chunks_exact(2);

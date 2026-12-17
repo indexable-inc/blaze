@@ -651,7 +651,7 @@ pub fn try_cast_slice<A: NoUninit, B: AnyBitPattern>(a: &[A]) -> Result<&[B], Po
 #[inline]
 #[must_use]
 pub fn must_cast_slice<A: NoUninit, B: AnyBitPattern>(a: &[A]) -> &[B] {
-    match cast_slice(a) {
+    match cast_slice::<A, B>(a) {
         Ok(s) => s,
         Err(e) => panic!("{e}"),
     }

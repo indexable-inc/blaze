@@ -1157,8 +1157,9 @@ pub(crate) fn register_impl_clauses<'a>(
     wc: &crate::world::Predicates<'_>,
     role: ClauseRole<'_, 'a>,
 ) -> Result<(), ResolveError> {
-    let (subst, mut params): (&[Ty], _) = match role {
-        ClauseRole::Assume => (&[], None),
+    let empty: &[Ty] = &[];
+    let (subst, mut params): (&[Ty], Option<&mut FreshRegions<'a>>) = match role {
+        ClauseRole::Assume => (empty, None::<&mut FreshRegions<'a>>),
         ClauseRole::Prove(args, params) => (args, Some(params)),
     };
     let mut reg_idx = 0usize;
