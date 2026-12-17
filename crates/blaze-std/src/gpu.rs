@@ -13,7 +13,7 @@
 //! - **Narrowing**: [`Gpu::with_budget`] and [`Gpu::with_limits`] tighten memory budgets and
 //!   device limits and never widen them; narrowed handles account against both their own limit and
 //!   every enclosing limit.
-//! - **Safe linear VRAM buffers (`#[blaze::linear]` [`GpuBuf`] / [`SafeGpuBuf`])**: strictly
+//! - **Safe linear VRAM buffers (`#[blaze::linear]` [`GpuBuf`])**: strictly
 //!   `T: Pod` (compiler-verified zero padding holes, zero raw pointers), zero stored allocators,
 //!   bounded VRAM quota enforcement, and explicit teardown via [`GpuBuf::free`] or
 //!   [`blaze_own::DropWith`]. Hardware ray tracing adds linear [`AccelStruct`] BVH handles built
@@ -1765,9 +1765,6 @@ pub struct GpuBuf<T: Pod> {
     _ty: PhantomData<fn() -> T>,
     unfinished: Unfinished,
 }
-
-/// Canonical alias emphasizing the safe linear `T: Pod` VRAM buffer guarantees.
-pub type SafeGpuBuf<T> = GpuBuf<T>;
 
 const _: () = {
     const fn is_send_sync<T: Send + Sync>() {}

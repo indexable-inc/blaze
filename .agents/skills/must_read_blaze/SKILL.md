@@ -39,7 +39,7 @@ Use [`bstd::safety`](../../../crates/blaze-std/src/safety.rs) for the following 
 
 - Validate layout with `Align` and numeric keys with `FiniteF32` or `FiniteF64`. Build an item-relative `RelSpan` from `FileOffset` endpoints before hashing.
 - Bound recursion with `Depth<MAX>`, reservations with `WireSlice::checked_reserve_count` and LEB128 decoding with `CheckedLeb128`. Group adjacent equal keys with `KeyRuns`.
-- Today, parse extraction names with `SafeRelPath` and site links with `SafeUrl`. The canonical safe names are `RelPath`, `Url` and `EnvVar`. Reserve `Raw*` for untrusted variants. Use `Secret<N>` for fixed-size secret bytes.
+- Parse extraction names with `RelPath`, site links with `Url` and environment variable names with `bstd::EnvVar`. The borrowed site link type is `bstd::safety::Url<'a>`. The crate root exports the owned `bstd::Url`. Reserve `Raw*` for untrusted variants. Use `Secret<N>` for fixed-size secret bytes.
 - Use `ScopeGuard` for cleanup, `eintr_retry` for retryable interruptions (never `close`) and `bstd::fs::write_atomic` for file replacement. Directory sync can fail after publication.
 
 ### Persistence, Evolving Schemas & Portable VT Snapshots

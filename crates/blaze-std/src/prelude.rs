@@ -35,7 +35,7 @@ pub mod blaze_2026_11 {
         mem::Alloc,
         memo::Memo,
         reflect::{Enum, EnumMeta, FromLowercaseStr, FromSnakeStr, FromVariantStr, UnitEnum},
-        safety::{RelPath, SafeRelPath, SafeUrl, ScopeGuard, Secret, Url},
+        safety::{RelPath, ScopeGuard, Secret, Url},
     };
 
     // Entry grants are available without an explicit import (D104).

@@ -1308,9 +1308,6 @@ pub enum SyncPlan {
     DataOnly,
 }
 
-/// Alias matching explicit sync mode terminology.
-pub type SyncMode = SyncPlan;
-
 /// Two-phase CoW commit durability plan produced by [`FsCaps::plan_cow_commit_sync`].
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(test, derive(Debug))]

@@ -3,7 +3,6 @@
 /// Round the quotient up without adding to a potentially maximal numerator.
 /// A zero divisor has no finite quotient and returns the size sentinel.
 #[inline]
-#[blaze::pure]
 pub const fn ceil_usize(n: usize, divisor: usize) -> usize {
     match n.checked_div(divisor) {
         Some(q) if n % divisor != 0 => q + 1,

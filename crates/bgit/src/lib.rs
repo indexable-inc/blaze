@@ -157,7 +157,7 @@ pub(crate) struct IoStreams<'w> {
 /// Check repository bytes before native path parsing can fold separators or dots.
 pub(crate) fn valid_path(path: &[u8]) -> bool {
     let Ok(text) = core::str::from_utf8(path) else { return false };
-    let Ok(rel) = bstd::safety::SafeRelPath::parse(text) else { return false };
+    let Ok(rel) = bstd::path::RelPath::parse(text) else { return false };
     rel.segments().all(|part| {
         !part.eq_ignore_ascii_case(".git") && !part.eq_ignore_ascii_case(".bgit")
     })

@@ -544,6 +544,22 @@
         "crates/blaze-std/src/soa_reflect/slab.rs",
         "crates/blaze-std/src/tests/forms.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H577",
+      "severity": "P2",
+      "summary": "Remove redundant path, URL, GPU buffer and sync plan aliases.",
+      "mechanism": "Keep RelPath, RelPathError, safety::Url and safety::UrlError after migrating callers. Drop unused SafeGpuBuf and SyncMode spellings in favor of GpuBuf and SyncPlan. Static review only.",
+      "files": [
+        "crates/blaze-std/src/fs.rs",
+        "crates/blaze-std/src/fs/opts.rs",
+        "crates/blaze-std/src/gpu.rs",
+        "crates/blaze-std/src/lib.rs",
+        "crates/blaze-std/src/path.rs",
+        "crates/blaze-std/src/prelude.rs",
+        "crates/blaze-std/src/safety.rs"
+      ]
     }
   ],
   "open": [

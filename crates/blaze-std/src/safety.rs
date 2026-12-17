@@ -29,12 +29,6 @@ pub use term::{SanitizedTermIter, SanitizedTermStr, sanitize_term_str, truncate_
 pub use url::{Url, UrlError};
 pub use wire::WireSlice;
 
-// Compatibility names for callers outside bstd.
-pub type SafeRelPath<'a> = RelPath<'a>;
-pub type SafeRelPathError = RelPathError;
-pub type SafeUrl<'a> = Url<'a>;
-pub type SafeUrlError = UrlError;
-
 pub use crate::sync::{MonotonicCounter, PublishedBool, PublishedU64, PublishedUsize};
 
 /// Fixed-size secret bytes with redacted debug output and volatile erasure on drop.

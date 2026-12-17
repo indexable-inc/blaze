@@ -1101,11 +1101,9 @@ pub use crate::{
     safety::{
         Align, CheckedLeb128, Depth, DepthExceeded, FileOffset, FiniteF32, FiniteF64, IntNarrowExt,
         KeyRuns, LenMismatch, MonotonicCounter, PublishedBool, PublishedU64, PublishedUsize,
-        RelPath, RelPathError, RelSpan, SafeRelPath, SafeRelPathError, SafeUrl, SafeUrlError,
-        SanitizedTermIter,
-        SanitizedTermStr, ScopeGuard, Secret, SliceSafeExt, WireSlice, decode_sleb128,
-        decode_uleb128, eintr_retry, encode_sleb128, encode_uleb128, key_runs, sanitize_term_str,
-        sorted_entries, truncate_utf8,
+        RelPath, RelPathError, RelSpan, SanitizedTermIter, SanitizedTermStr, ScopeGuard, Secret,
+        SliceSafeExt, WireSlice, decode_sleb128, decode_uleb128, eintr_retry, encode_sleb128,
+        encode_uleb128, key_runs, sanitize_term_str, sorted_entries, truncate_utf8,
     },
     task::{Scope, Task},
 };

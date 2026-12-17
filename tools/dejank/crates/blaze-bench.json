@@ -74,6 +74,16 @@
       "files": [
         "crates/blaze-bench/src/harness.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H577",
+      "severity": "P2",
+      "summary": "Remove the redundant purity attribute from midpoint.",
+      "mechanism": "The blaze-2026.11 default covers the sign-bit mask and floating-point arithmetic.",
+      "files": [
+        "crates/blaze-bench/src/math.rs"
+      ]
     }
   ],
   "open": [
