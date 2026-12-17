@@ -90,7 +90,8 @@ impl<'a> Failed<'a> {
         };
         match at {
             Some(TokenOrigin::Input(i)) => Some(i),
-            _ => None,
+            Some(TokenOrigin::AttrArgs(_) | TokenOrigin::Def(_) | TokenOrigin::Params(_) | TokenOrigin::Made(_))
+            | None => None,
         }
     }
 }

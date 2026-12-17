@@ -33,6 +33,7 @@ use crate::guarded::{Scratch, format_scratch, guard};
 use crate::script_sandbox::{Malformed, Refusal, STDERR_TAIL, Script, ScriptSandbox, SpawnRefusal, Tree, git_words};
 
 const MAX_TOOLS: usize = 1 << 16;
+pub(crate) const MAX_ARGUMENTS: u32 = 1 << 16;
 
 /// One spawn as the shim encoded it, whole: what `decode` used to read past (the environment
 /// and the two output modes) is kept, because the executor's request holds the child's whole
@@ -54,6 +55,9 @@ pub(crate) struct Decoded {
 /// key, value) each, cwd (u8 has, string, empty without), stdin, stdout mode u8, stderr mode u8;
 /// numbers u32 LE, strings length-first.
 pub(crate) fn decode_full(bytes: &[u8]) -> Result<Decoded, Malformed> {
+    if bytes.len() as u64 > crate::record::MAX_RECORD {
+        return Err(Malformed::Invalid("oversized spawn request"));
+    }
     let ends = |err: cursor::Error| Malformed::EndsAt(err.at);
     let flag = |r: &mut cursor::Reader<'_>, field: &'static str| match r.u8().map_err(ends)? {
         0 => Ok(false),
@@ -72,7 +76,7 @@ pub(crate) fn decode_full(bytes: &[u8]) -> Result<Decoded, Malformed> {
     };
     let mut r = cursor::Reader::new(bytes);
     let argc = r.u32().map_err(ends)?;
-    if argc > 1 << 16 {
+    if argc > MAX_ARGUMENTS {
         return Err(Malformed::Arguments(argc));
     }
     let mut argv = Vec::new();
@@ -81,9 +85,11 @@ pub(crate) fn decode_full(bytes: &[u8]) -> Result<Decoded, Malformed> {
     }
     let env_clear = flag(&mut r, "env_clear flag")?;
     let mut env_ops = Vec::new();
-    // Each operation takes at least nine bytes, so a count past the request's length ends at
-    // its end (`EndsAt`) rather than growing the list without bound.
-    for _ in 0..r.u32().map_err(ends)? {
+    let operations = r.u32().map_err(ends)?;
+    if operations > 1 << 16 {
+        return Err(Malformed::Invalid("too many environment operations"));
+    }
+    for _ in 0..operations {
         let set = flag(&mut r, "environment operation")?;
         let name = text(&mut r, "an environment name")?;
         let value = text(&mut r, "an environment value")?;
@@ -431,13 +437,13 @@ pub(crate) fn file_digest(bytes: &[u8]) -> ContentId {
 
 /// The served tree's digest, the coarse proof covering every file under `/workspace`: each
 /// file's path and its bytes' digest, in path order (the tree's files are sorted by path).
-pub(crate) fn tree_digest(files: &[(String, Vec<u8>)]) -> ContentId {
+fn tree_digest(files: &[(String, Vec<u8>)]) -> Result<ContentId, Refusal> {
     let mut hash = blaze_ids::Hasher::new(blaze_spawn::digest::TREE_DOMAIN);
     for (path, file) in files {
-        let len = u32::try_from(path.len()).expect("at most u32::MAX bytes behind a u32 length");
+        let len = u32::try_from(path.len()).map_err(|_| Refusal::Path("spawn tree path exceeds u32 length".to_owned()))?;
         hash.update(&len.to_le_bytes()).update(path.as_bytes()).id(&file_digest(file));
     }
-    hash.finish()
+    Ok(hash.finish())
 }
 
 
@@ -586,15 +592,20 @@ pub(crate) fn classify_probe_cwd<'a>(cwd_override: &str, mount: &str, out_dir: &
 
 impl ScriptSandbox {
     /// The reply the shim reads: code i32 LE, then stdout and stderr each u32 length-first.
-    pub(crate) fn set_reply(&mut self, code: i32, stdout: &[u8], stderr: &[u8]) {
+    fn set_reply(&mut self, code: i32, stdout: &[u8], stderr: &[u8]) -> Result<(), Stop> {
+        if stdout.len().saturating_add(stderr.len()).saturating_add(12) as u64 > crate::record::MAX_RECORD {
+            return Err(self.refuse(Refusal::Output("spawn reply exceeds record limit".to_owned())));
+        }
         self.reply.clear();
         self.reply.put_i32(code);
         self.reply.put_bytes_u32(stdout);
         self.reply.put_bytes_u32(stderr);
+        Ok(())
     }
 
     fn stderr_push(&mut self, bytes: &[u8]) {
-        self.stderr.extend_from_slice(bytes);
+        let (_, tail) = bytes.split_at(bytes.len().saturating_sub(STDERR_TAIL));
+        self.stderr.extend_from_slice(tail);
         if self.stderr.len() > STDERR_TAIL {
             self.stderr.drain(..self.stderr.len() - STDERR_TAIL);
         }
@@ -617,8 +628,7 @@ impl ScriptSandbox {
                 _ => return Err(self.refuse(Refusal::Spawn(SpawnRefusal::Mode { program: program.to_owned(), stream, mode }))),
             }
         }
-        self.set_reply(code, reply_out, reply_err);
-        Ok(())
+        self.set_reply(code, reply_out, reply_err)
     }
 
     /// A derived fact's answer (W5), recorded as its subject with the reply's digest.
@@ -808,7 +818,7 @@ impl ScriptSandbox {
         };
         let personality = if script.host.ends_with("-apple-darwin") { Personality::Xnu } else { Personality::Linux };
         let userland = match (setting.userland, &personality) {
-            (Some(userland), _) => userland,
+            (Some(userland), Personality::Xnu | Personality::Linux) => userland,
             (None, Personality::Xnu) => return Err(self.refuse(no_sandbox(NoSandbox::NoAppleUserland))),
             (None, Personality::Linux) => {
                 return Err(self.refuse(Refusal::Spawn(SpawnRefusal::Executor(format!("`{program}`: the command names no guest userland for a Linux tool")))));
@@ -824,6 +834,7 @@ impl ScriptSandbox {
             )))));
         }
         let out_dir = script.out_dir();
+        let digest = tree_digest(tree).map_err(|why| self.refuse(why))?;
         let built = with alloc = alloc {
             let text = |value: &str| with alloc = alloc { cap::String::from_str(value) };
 
@@ -847,7 +858,7 @@ impl ScriptSandbox {
             };
             let stdin = cap::Vec::from_slice(&spawned.stdin);
             let mut reads = cap::Vec::new();
-            reads.push(Input::Tree { path: text(script.root.seen().mount()), digest: tree_digest(tree) });
+            reads.push(Input::Tree { path: text(script.root.seen().mount()), digest });
             let mut writes = cap::Vec::new();
             writes.push(text(out_dir));
             let mut present = cap::Vec::new();
@@ -892,6 +903,9 @@ impl ScriptSandbox {
             }
         };
         let answer = &held.0;
+        if !crate::spawn_records::answer_fits(answer) {
+            return Err(self.refuse(Refusal::Output("spawn answer exceeds record limit".to_owned())));
+        }
         let code = match answer.status {
             Status::Code(code) => code,
             Status::Signal(signal) => {
@@ -986,9 +1000,8 @@ impl ScriptSandbox {
             }
             match &one.bytes {
                 Some(bytes) => {
-                    let mut at = 0;
-                    while let Some(slash) = rel[at..].find('/') {
-                        let folder = &rel[..at + slash];
+                    for (slash, _) in rel.match_indices('/') {
+                        let (folder, _) = rel.split_at(slash);
                         match self.out.get(folder) {
                             Some(None) => {}
                             Some(Some(_)) => {
@@ -999,7 +1012,6 @@ impl ScriptSandbox {
                                 self.out.edit().insert(folder.to_owned(), None);
                             }
                         }
-                        at += slash + 1;
                     }
                     let old = match self.out.get(rel) {
                         Some(None) => {

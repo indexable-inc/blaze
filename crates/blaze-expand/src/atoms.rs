@@ -89,7 +89,7 @@ pub enum AtomsError {
     CutRow { len: usize },
     /// Row `row` names atom `id`, past the table's atoms.
     NoSuchAtom { row: usize, id: u32 },
-    /// More atoms, or more bytes of atom text, than 32 bits count.
+    /// An atom count or byte size overflowed, or storage for atoms, text or IDs could not be allocated.
     TooLarge,
     /// The stream the rows were read into refused a token.
     Stream(StreamError),
@@ -106,7 +106,7 @@ impl fmt::Display for AtomsError {
             AtomsError::Suffix { atom } => write!(f, "atom {atom} has an invalid literal suffix boundary"),
             AtomsError::CutRow { len } => write!(f, "token rows of {len} bytes are not a whole number of {ROW}-byte rows"),
             AtomsError::NoSuchAtom { row, id } => write!(f, "token row {row} names atom {id}, past its table's atoms"),
-            AtomsError::TooLarge => write!(f, "an atom table passed 2^32 atoms or bytes of text"),
+            AtomsError::TooLarge => write!(f, "atom table size overflowed or memory allocation failed"),
             AtomsError::Stream(error) => write!(f, "{error}"),
         }
     }
@@ -119,7 +119,8 @@ impl core::error::Error for AtomsError {}
 fn kind_of(word: u32, suffix_len: u32) -> Option<TokenKind> {
     Some(match token_of(word)? {
         TokenKind::Literal { kind, spacing, .. } => TokenKind::Literal { kind, suffix_len, spacing },
-        other => other,
+        other @ (TokenKind::Ident { .. } | TokenKind::Punct { .. }
+            | TokenKind::Open(_) | TokenKind::Close(_)) => other,
     })
 }
 
@@ -161,6 +162,9 @@ impl<'t> Atoms<'t> {
     pub fn of(atoms: &'t [u8], text: &'t [u8]) -> Result<Atoms<'t>, AtomsError> {
         if atoms.len() % ATOM != 0 {
             return Err(AtomsError::CutAtom { len: atoms.len() });
+        }
+        if u32::try_from(atoms.len() / ATOM).is_err() || u32::try_from(text.len()).is_err() {
+            return Err(AtomsError::TooLarge);
         }
         let whole = core::str::from_utf8(text).map_err(|_| AtomsError::TextNotUtf8)?;
         let mut start = 0usize;
@@ -218,6 +222,8 @@ impl<'t> Atoms<'t> {
         if rows.len() % ROW != 0 {
             return Err(AtomsError::CutRow { len: rows.len() });
         }
+        let count = rows.len() / ROW;
+        out.check_growth(count, 0).map_err(AtomsError::Stream)?;
         let atoms = self.len();
         let mut text = 0usize;
         for (row, id) in rows.chunks_exact(ROW).enumerate() {
@@ -226,9 +232,9 @@ impl<'t> Atoms<'t> {
                 return Err(AtomsError::NoSuchAtom { row, id });
             }
             let (_, start, end, _) = self.part(wide(id));
-            text += end - start;
+            text = text.checked_add(end - start).ok_or(AtomsError::TooLarge)?;
         }
-        out.reserve(rows.len() / ROW, text);
+        out.try_reserve(count, text).map_err(AtomsError::Stream)?;
         for (row, id) in rows.chunks_exact(ROW).enumerate() {
             let (word, start, end, suffix_len) = self.part(wide(u32_at(id, 0)));
             let kind = kind_of(word, suffix_len).expect("`Atoms::of` checked every atom's word");
@@ -262,8 +268,7 @@ impl Checked {
     /// `atoms` and `text` are the very bytes this proof was taken of ([`Atoms::checked`] of an
     /// [`Atoms::of`] that returned `Ok`), unchanged since. Only their lengths are checked here;
     /// the text is then read as a `str` with no UTF-8 check, and its atoms' ends as character
-    /// boundaries, so other bytes of the same lengths would put non-UTF-8 into a token
-    /// stream's text table, which [`crate::tokens::TokenStream::text_of`] reads unchecked.
+    /// boundaries. Other bytes of the same lengths could create an invalid `str`.
     pub unsafe fn atoms<'t>(&self, atoms: &'t [u8], text: &'t [u8]) -> Option<Atoms<'t>> {
         if atoms.len() != self.atoms || text.len() != self.text {
             return None;
@@ -419,10 +424,10 @@ impl<'b> AtomsBuilder<'b> {
     }
 
     /// Twice the slots (16 at first), every atom placed again.
-    fn grow(&mut self) using alloc: Alloc<'_> {
-        let slots = (self.slots.0.len() * 2).max(16);
+    fn grow(&mut self) -> Result<(), AtomsError> using alloc: Alloc<'_> {
+        let slots = self.slots.0.len().checked_mul(2).ok_or(AtomsError::TooLarge)?.max(16);
         let additional = slots - self.slots.0.len();
-        self.slots.0.reserve(additional);
+        self.slots.0.try_reserve(additional).map_err(|_| AtomsError::TooLarge)?;
         self.slots.0.clear();
         self.slots.0.resize(slots, 0);
         for index in 0..self.made.0.len() {
@@ -430,6 +435,7 @@ impl<'b> AtomsBuilder<'b> {
             let at = self.slot(made.word, made.suffix_len, self.text_of(made));
             self.slots.0[at] = u32::try_from(index + 1).expect("`intern` refused an atom past 32 bits");
         }
+        Ok(())
     }
 
     /// The id of the atom `kind` with `text` is, interned now when it is new: ids count from 0
@@ -453,8 +459,8 @@ impl<'b> AtomsBuilder<'b> {
             AtomPlant::None => word,
             AtomPlant::SpacingDropped => word & !SPACING_BITS,
         };
-        if (self.made.0.len() + 1) * 2 > self.slots.0.len() {
-            self.grow();
+        if self.made.0.len() >= self.slots.0.len() / 2 {
+            self.grow()?;
         }
         let at = self.slot(word, suffix_len, text);
         if let Some(index) = self.slots.0[at].checked_sub(1) {
@@ -464,7 +470,8 @@ impl<'b> AtomsBuilder<'b> {
         let id = u32::try_from(self.made.0.len()).ok().filter(|id| *id < u32::MAX).ok_or(AtomsError::TooLarge)?;
         let start = u32::try_from(self.text.0.len()).map_err(|_| AtomsError::TooLarge)?;
         let end = u32::try_from(text.len()).ok().and_then(|len| start.checked_add(len)).ok_or(AtomsError::TooLarge)?;
-        self.made.0.reserve(1);
+        self.made.0.try_reserve(1).map_err(|_| AtomsError::TooLarge)?;
+        self.text.0.try_reserve(text.len()).map_err(|_| AtomsError::TooLarge)?;
         self.text.0.extend_from_slice(text);
         self.made.0.push(Made { word, suffix_len, start, end });
         self.slots.0[at] = id + 1;
@@ -473,7 +480,7 @@ impl<'b> AtomsBuilder<'b> {
 
     /// Interns every token of `stream`, appending each one's id to `interned` in order.
     pub fn intern_stream(&mut self, stream: &TokenStream<'_>, interned: &mut CapVec<u32>) -> Result<(), AtomsError> using alloc: Alloc<'_> {
-        interned.reserve(stream.len());
+        interned.try_reserve(stream.len()).map_err(|_| AtomsError::TooLarge)?;
         let old_ids = interned.len();
         let old_atoms = self.len();
         let old_text = self.text.0.len();

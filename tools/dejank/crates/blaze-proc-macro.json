@@ -214,6 +214,44 @@
         "crates/blaze-proc-macro/src/script.rs",
         "crates/blaze-proc-macro/src/script_tests.rs"
       ]
+    },
+    {
+      "lane": "H207",
+      "severity": "P1",
+      "summary": "Final Stage-0, wildcard, wire/sandbox DoS, and panic-free sweep across blaze-proc-macro",
+      "mechanism": "Replaced Stage-0 slicing traps (including split_first_chunk and first_chunk), exhausted remaining finite-enum matches, checked narrowing conversions, FFI/IPC/record/VFS/archive/sandbox pre-allocation bounds, macro/patch amplification and recursion limits, and reachable production panics across 30 production files.",
+      "files": [
+        "crates/blaze-proc-macro/src/clang_shelf.rs",
+        "crates/blaze-proc-macro/src/comptime_patch.rs",
+        "crates/blaze-proc-macro/src/comptime_script.rs",
+        "crates/blaze-proc-macro/src/confined_worker.rs",
+        "crates/blaze-proc-macro/src/fact_pins.rs",
+        "crates/blaze-proc-macro/src/host.rs",
+        "crates/blaze-proc-macro/src/include_reads.rs",
+        "crates/blaze-proc-macro/src/jobserver.rs",
+        "crates/blaze-proc-macro/src/module.rs",
+        "crates/blaze-proc-macro/src/native_c.rs",
+        "crates/blaze-proc-macro/src/native_c_tasks.rs",
+        "crates/blaze-proc-macro/src/native_facts.rs",
+        "crates/blaze-proc-macro/src/native_script.rs",
+        "crates/blaze-proc-macro/src/native_setting.rs",
+        "crates/blaze-proc-macro/src/native_unit.rs",
+        "crates/blaze-proc-macro/src/patches/clap_derive.rs",
+        "crates/blaze-proc-macro/src/patches/inproc_eval.rs",
+        "crates/blaze-proc-macro/src/patches/strum_macros.rs",
+        "crates/blaze-proc-macro/src/probe_clang.rs",
+        "crates/blaze-proc-macro/src/record.rs",
+        "crates/blaze-proc-macro/src/sandbox.rs",
+        "crates/blaze-proc-macro/src/script.rs",
+        "crates/blaze-proc-macro/src/script_sandbox.rs",
+        "crates/blaze-proc-macro/src/script_sandbox/dep_mount.rs",
+        "crates/blaze-proc-macro/src/script_unit.rs",
+        "crates/blaze-proc-macro/src/server.rs",
+        "crates/blaze-proc-macro/src/spawn_records.rs",
+        "crates/blaze-proc-macro/src/spawn_route.rs",
+        "crates/blaze-proc-macro/src/table.rs",
+        "crates/blaze-proc-macro/src/vfs.rs"
+      ]
     }
   ],
   "open": [],
@@ -227,6 +265,7 @@
     "Server::import runs in O(N) and server/confined_worker/record/table/sandbox/VFS/dep_mount/spawn_route enforce strict framing, digest verification, and non-quadratic tracking (#3866, #3926).",
     "script.rs, native_*, clang_shelf, probe_clang, comptime_patch, and patches/* enforce complete cache/SDK/sysroot keys, validated paths/deletions, and sound derive/patch guards (#3881, #3926).",
     "Compile-time include_str!/include_bytes!/include! read sets are canonically captured, digested, published as optional BZIR01 sidecars, and re-verified on module/script load without breaking legacy signatures; bridge NFC normalization, empty span endpoints, join hygiene, forced-keyword refusal, canonical token/origin decoding (HOST_VERSION=10), and 7-crate token/syntax/unicode seams are verified (#3963).",
-    "H131 records direct workspace inputs, checks installed native artifacts and rejects invalid callback replies. New regression cases await integration testing. Unstamped user SDKs without a receipt retain their live tree identity even in the default location. Managed sysroots installed before the external receipt was introduced require reinstallation. The archive pin authenticates the download and the local receipt records the extracted tree digest. The bridge host version is 11."
+    "H131 records direct workspace inputs, checks installed native artifacts and rejects invalid callback replies. New regression cases await integration testing. Unstamped user SDKs without a receipt retain their live tree identity even in the default location. Managed sysroots installed before the external receipt was introduced require reinstallation. The archive pin authenticates the download and the local receipt records the extracted tree digest. The bridge host version is 11.",
+    "H207 closed remaining Stage-0 slicing traps, finite-enum wildcards, narrowing casts, pre-allocation/amplification DoS bounds, and reachable panics across 30 production files."
   ]
 }

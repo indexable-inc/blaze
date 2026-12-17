@@ -21,7 +21,7 @@
 //! (opaque). `resolved_at` keeps the location of one span and the hygiene of the other, and the
 //! hygiene is what the origin follows.
 
-use std::alloc::Global;
+use std::{alloc::Global, fmt::Write as _};
 
 use blaze_expand::{
     CallPath, Ctx, Delim, Edition, HostError, LitKind, ProcCall, ProcDiagnostic, ProcKind, ProcLevel, ProcLimit, Produced, Raw, Reads,
@@ -38,7 +38,9 @@ use crate::{
 };
 
 /// The most tokens the streams of one expansion hold together, the most bytes of symbol text,
-/// spans and live handles: an expansion past one is stopped by [`ProcLimit::Output`].
+/// spans and live handles. Text also bounds each spelling and the tracked name and
+/// diagnostic tables. Each table's entry count is capped by the handle limit.
+/// An expansion past a limit is stopped by [`ProcLimit::Output`].
 #[derive(Clone, Copy, Debug)]
 pub struct ServerLimits {
     pub tokens: usize,
@@ -247,6 +249,7 @@ pub struct Server {
     attr: Vec<Tok, Global>,
     diags: Vec<Diag, Global>,
     diag_text: Vec<u8, Global>,
+    tracked_bytes: usize,
     pub(crate) tracked: Vec<Tracked, Global>,
     /// The call's file as the host shows it ([`ProcCall::file`]), a range of `text`, or why
     /// the host does not answer it.
@@ -408,47 +411,76 @@ fn balanced_source(text: &str, edition: Edition) -> bool {
     expected.is_empty()
 }
 
-/// Appends `text`'s source form of a literal: its quotes and prefix around the symbol, then the
-/// suffix.
-fn write_literal(out: &mut String, kind: LitKind, sym: &str, suffix: &str) {
-    let hashes = |n: u8| "#".repeat(n as usize);
-    match kind {
-        LitKind::Byte => out.push_str(&format!("b'{sym}'")),
-        LitKind::Char => out.push_str(&format!("'{sym}'")),
-        LitKind::Integer | LitKind::Float | LitKind::Err => out.push_str(sym),
-        LitKind::Str => {
-            out.push('"');
-            out.push_str(sym);
-            out.push('"');
+/// Check each fragment before appending it, including escapes, quotes and raw delimiters.
+struct Spelling {
+    text: String,
+    limit: usize,
+}
+
+impl std::fmt::Write for Spelling {
+    fn write_str(&mut self, text: &str) -> std::fmt::Result {
+        if text.len() > self.limit - self.text.len() {
+            return Err(std::fmt::Error);
         }
-        LitKind::StrRaw(n) | LitKind::DocStrRaw(n) => {
-            out.push('r');
-            for _ in 0..n {
-                out.push('#');
-            }
-            out.push('"');
-            out.push_str(sym);
-            out.push('"');
-            for _ in 0..n {
-                out.push('#');
-            }
-        }
-        LitKind::ByteStr => out.push_str(&format!("b\"{sym}\"")),
-        LitKind::ByteStrRaw(n) => out.push_str(&format!("br{0}\"{sym}\"{0}", hashes(n))),
-        LitKind::CStr => out.push_str(&format!("c\"{sym}\"")),
-        LitKind::CStrRaw(n) => out.push_str(&format!("cr{0}\"{sym}\"{0}", hashes(n))),
+        self.text.push_str(text);
+        Ok(())
     }
-    out.push_str(suffix);
+}
+
+impl Spelling {
+    fn append(&mut self, args: std::fmt::Arguments<'_>) -> Result<(), ServerError> {
+        self.write_fmt(args).map_err(|_| ServerError::Limit(ProcLimit::Output))
+    }
+
+    fn literal(&mut self, kind: LitKind, sym: &str, suffix: &str) -> Result<(), ServerError> {
+        match kind {
+            LitKind::Byte => self.append(format_args!("b'{sym}'{suffix}")),
+            LitKind::Char => self.append(format_args!("'{sym}'{suffix}")),
+            LitKind::Integer | LitKind::Float | LitKind::Err => self.append(format_args!("{sym}{suffix}")),
+            LitKind::Str => self.append(format_args!("\"{sym}\"{suffix}")),
+            LitKind::ByteStr => self.append(format_args!("b\"{sym}\"{suffix}")),
+            LitKind::CStr => self.append(format_args!("c\"{sym}\"{suffix}")),
+            LitKind::StrRaw(n) | LitKind::DocStrRaw(n) | LitKind::ByteStrRaw(n) | LitKind::CStrRaw(n) => {
+                let prefix = if matches!(kind, LitKind::ByteStrRaw(_)) {
+                    "br"
+                } else if matches!(kind, LitKind::CStrRaw(_)) {
+                    "cr"
+                } else {
+                    "r"
+                };
+                let hashes = "#".repeat(usize::from(n));
+                self.append(format_args!("{prefix}{hashes}\"{sym}\"{hashes}{suffix}"))
+            }
+        }
+    }
+}
+
+fn literal_parts(text: &str, suffix_len: u32) -> Result<(&str, &str), ServerError> {
+    let split = text.len().checked_sub(suffix_len as usize).ok_or(ServerError::Malformed {
+        method: None,
+        what: Malformed::Short("a literal suffix"),
+    })?;
+    if !text.is_char_boundary(split) {
+        return Err(ServerError::Malformed { method: None, what: Malformed::NotUtf8 });
+    }
+    Ok(text.split_at(split))
 }
 
 /// Imported and newly constructed names share the bridge's symbol spelling.
 /// Literal bodies and source paths are never identifiers.
-fn symbol_name(text: &str) -> std::borrow::Cow<'_, str> {
+fn symbol_name(text: &str, limit: usize) -> Result<std::borrow::Cow<'_, str>, ServerError> {
     if text.is_ascii() {
-        return std::borrow::Cow::Borrowed(text);
+        return Ok(std::borrow::Cow::Borrowed(text));
     }
     let mut parts: Vec<char> = bstd::unicode::nfd_chars(text).collect();
-    std::borrow::Cow::Owned(bstd::unicode::compose_nfd(&mut parts).iter().copied().collect())
+    let mut normalized = String::new();
+    for &ch in bstd::unicode::compose_nfd(&mut parts) {
+        if ch.len_utf8() > limit - normalized.len() {
+            return Err(ServerError::Limit(ProcLimit::Output));
+        }
+        normalized.push(ch);
+    }
+    Ok(std::borrow::Cow::Owned(normalized))
 }
 
 impl Server {
@@ -488,6 +520,10 @@ impl Server {
             }
             Err(why) => Err(why),
         };
+        let arg_tokens = attr.map_or(0, |args| args.tokens().len());
+        if input.tokens().len() > limits.tokens || arg_tokens > limits.tokens - input.tokens().len() {
+            return Err(ServerError::Limit(ProcLimit::Output));
+        }
         let written = |stream: &TokenStream<'_>| {
             with alloc = scratch {
                 let mut out = guard(CapVec::with_capacity(stream.tokens().len()), scratch);
@@ -511,6 +547,7 @@ impl Server {
             attr: Vec::new_in(Global),
             diags: Vec::new_in(Global),
             diag_text: Vec::new_in(Global),
+            tracked_bytes: 0,
             tracked: Vec::new_in(Global),
             file,
             written_input,
@@ -659,8 +696,7 @@ impl Server {
                     Tok::Punct { ch, joint: spacing == Spacing::Joint, span: self.span(span_of(i))? }
                 }
                 TokenKind::Literal { kind, suffix_len, .. } => {
-                    let split = text.len().saturating_sub(suffix_len as usize);
-                    let (body, suffix) = text.split_at(split);
+                    let (body, suffix) = literal_parts(text, suffix_len)?;
                     // Match `rustc_expand/src/proc_macro_server.rs`: doc comments arrive at
                     // proc macros as cooked `LitKind::Str` literals (`escape_debug()`).
                     let (kind, sym) = match kind {
@@ -668,6 +704,9 @@ impl Server {
                             let mut escaped = guard(CapString::new(), self.scratch);
                             with alloc = self.scratch {
                                 for ch in body.escape_debug() {
+                                    if ch.len_utf8() > self.limits.text - self.text.len() - escaped.0.len() {
+                                        return Err(ServerError::Limit(ProcLimit::Output));
+                                    }
                                     escaped.0.push(ch);
                                 }
                             }
@@ -695,7 +734,7 @@ impl Server {
                 Tok::Open { .. } | Tok::Close { .. } | Tok::Punct { .. } | Tok::Literal { suffix: None, .. } => continue,
             };
             let spelling = self.sym_text(*name);
-            if let std::borrow::Cow::Owned(normalized) = symbol_name(spelling) {
+            if let std::borrow::Cow::Owned(normalized) = symbol_name(spelling, self.limits.text)? {
                 if normalized != spelling {
                     *name = self.sym(&normalized)?;
                 }
@@ -731,9 +770,18 @@ impl Server {
             .ok_or(ServerError::NoSuchStream { method, handle })
     }
 
+    /// Bound source and names before lexing or Unicode normalization allocates.
+    fn read_text<'a>(&self, r: &mut Reader<'a>, method: Method) -> Result<&'a str, ServerError> {
+        let text = r.str().map_err(|what| ServerError::Malformed { method: Some(method), what })?;
+        if text.len() > self.limits.text {
+            return Err(ServerError::Limit(ProcLimit::Output));
+        }
+        Ok(text)
+    }
+
     /// Answers `request` into `reply` (cleared first).
     pub fn dispatch(&mut self, request: &[u8], reply: &mut Vec<u8>) -> Result<(), ServerError> {
-        self.requests += 1;
+        self.requests = self.requests.checked_add(1).ok_or(ServerError::Limit(ProcLimit::Output))?;
         reply.clear();
         let mut r = Reader::new(request);
         let tag = r.u8().map_err(|what| ServerError::Malformed { method: None, what })?;
@@ -743,19 +791,24 @@ impl Server {
         reply.push(0);
         let mut w = Writer { out: reply };
         match method {
-            Method::TrackEnvVar => {
-                let var = r.str().map_err(bad)?.to_owned();
-                if r.some().map_err(bad)? {
-                    r.str().map_err(bad)?;
+            Method::TrackEnvVar | Method::TrackPath => {
+                let name = r.str().map_err(bad)?;
+                if self.tracked.len() >= self.limits.handles || name.len() > self.limits.text - self.tracked_bytes {
+                    return Err(ServerError::Limit(ProcLimit::Output));
                 }
-                self.tracked.push(Tracked::Env(var));
-            }
-            Method::TrackPath => {
-                let path = r.str().map_err(bad)?.to_owned();
-                self.tracked.push(Tracked::Path(path));
+                let tracked = if method == Method::TrackEnvVar {
+                    if r.some().map_err(bad)? {
+                        r.str().map_err(bad)?;
+                    }
+                    Tracked::Env(name.to_owned())
+                } else {
+                    Tracked::Path(name.to_owned())
+                };
+                self.tracked_bytes += name.len();
+                self.tracked.push(tracked);
             }
             Method::LiteralFromStr => {
-                let text = r.str().map_err(bad)?;
+                let text = self.read_text(&mut r, method)?;
                 match self.literal_from_str(text)? {
                     Some((kind, sym, suffix)) => {
                         w.ok(true);
@@ -769,7 +822,9 @@ impl Server {
                     }
                     None => {
                         w.ok(false);
-                        w.str(&format!("{text:?} is not a literal"));
+                        let mut error = Spelling { text: String::new(), limit: self.limits.text };
+                        error.append(format_args!("{text:?} is not a literal"))?;
+                        w.str(&error.text);
                     }
                 }
             }
@@ -800,7 +855,7 @@ impl Server {
                 w.ok(false);
             }
             Method::TsFromStr => {
-                let text = r.str().map_err(bad)?;
+                let text = self.read_text(&mut r, method)?;
                 match self.from_str(text)? {
                     Some(toks) => {
                         let held = self.hold(toks)?;
@@ -815,7 +870,7 @@ impl Server {
             }
             Method::TsToString => {
                 let handle = r.handle().map_err(bad)?;
-                let text = self.print(self.get(method, handle)?);
+                let text = self.print(self.get(method, handle)?)?;
                 w.str(&text);
             }
             Method::TsFromTokenTree => {
@@ -929,15 +984,20 @@ impl Server {
                 w.handle(span);
             }
             Method::SpanSourceText => {
-                let span = self.span_data(method, r.handle().map_err(bad)?)?;
+                let handle = r.handle().map_err(bad)?;
+                let span = self.span_data(method, handle)?;
                 let source = match span.place.source {
                     Source::Input => Some(&self.input),
                     Source::Attr => Some(&self.attr),
                     Source::CallSite | Source::DefSite => None,
                 };
                 if let Some(toks) = source {
-                    let offset = |(token, side): (u32, Side)| token as usize + usize::from(side == Side::After);
-                    let text = self.print(&toks[offset(span.place.start)..offset(span.place.end)]);
+                    let invalid = ServerError::NoSuchSpan { method, handle };
+                    let offset = |(token, side): (u32, Side)| {
+                        (token as usize).checked_add(usize::from(side == Side::After)).ok_or(invalid)
+                    };
+                    let range = offset(span.place.start)?..offset(span.place.end)?;
+                    let text = self.print(toks.get(range).ok_or(invalid)?)?;
                     w.some(true);
                     w.str(&text);
                 } else {
@@ -956,13 +1016,13 @@ impl Server {
                 w.handle(handle);
             }
             Method::SymbolNormalizeAndValidateIdent => {
-                let text = r.str().map_err(bad)?;
+                let text = self.read_text(&mut r, method)?;
                 let mut chars = text.chars();
                 if chars.next().is_some_and(|c| c == '_' || bstd::unicode::is_xid_start(c))
                     && chars.all(bstd::unicode::is_xid_continue)
                 {
                     w.ok(true);
-                    w.str(&symbol_name(text));
+                    w.str(&symbol_name(text, self.limits.text)?);
                 } else {
                     w.ok(false);
                 }
@@ -1021,11 +1081,11 @@ impl Server {
                 out.push(Tok::Punct { ch, joint, span });
             }
             2 => {
-                let text = r.str().map_err(bad)?;
+                let text = self.read_text(r, method)?;
                 if text.starts_with("k#") {
                     return Err(bad(Malformed::ForcedKeyword));
                 }
-                let sym = self.sym(&symbol_name(text))?;
+                let sym = self.sym(&symbol_name(text, self.limits.text)?)?;
                 let raw = match r.u8().map_err(bad)? {
                     0 => false,
                     1 => true,
@@ -1042,8 +1102,8 @@ impl Server {
                 let text = r.str().map_err(bad)?;
                 let sym = self.sym(text)?;
                 let suffix = if r.some().map_err(bad)? {
-                    let text = r.str().map_err(bad)?;
-                    Some(self.sym(&symbol_name(text))?)
+                    let text = self.read_text(r, method)?;
+                    Some(self.sym(&symbol_name(text, self.limits.text)?)?)
                 } else {
                     None
                 };
@@ -1056,13 +1116,29 @@ impl Server {
         Ok(())
     }
 
+    /// A clone shares symbols until it leaves the server. Charge each occurrence
+    /// before materializing the repeated bytes in a reply or produced stream.
+    fn bound_text(left: usize, tok: &Tok) -> Result<usize, ServerError> {
+        let (sym, suffix) = match *tok {
+            Tok::Ident { sym, .. } => (sym, None),
+            Tok::Literal { sym, suffix, .. } => (sym, suffix),
+            Tok::Open { .. } | Tok::Close { .. } | Tok::Punct { .. } => return Ok(left),
+        };
+        left.checked_sub(sym.len as usize)
+            .and_then(|n| n.checked_sub(suffix.map_or(0, |s| s.len as usize)))
+            .ok_or(ServerError::Limit(ProcLimit::Output))
+    }
+
     /// `Vec<TokenTree>` of `toks`' top level, each group's inside a new handle.
     fn write_trees(&mut self, toks: &[Tok], out: &mut Vec<u8>) -> Result<(), ServerError> {
+        let mut left = self.limits.text;
         let count_at = out.len();
         Writer { out }.usize(0);
         let mut count = 0u64;
         let mut i = 0;
         while i < toks.len() {
+            // Nested symbols stay behind group handles until those streams are requested.
+            left = Self::bound_text(left, &toks[i])?;
             count += 1;
             match toks[i] {
                 Tok::Open { delim, open, close, entire } => {
@@ -1151,12 +1227,14 @@ impl Server {
             return Ok(None);
         }
         let all = stream.text_of(token);
-        let (body, suffix) = all.split_at(all.len() - suffix_len as usize);
+        let (body, suffix) = literal_parts(all, suffix_len)?;
         // The lexer drops trivia and shebangs, but Literal::from_str requires
         // exactly the literal spelling. It also folds CRLF and drops a lone
         // underscore suffix, both of which belong to the token.
-        let mut spelling = String::from(minus);
-        write_literal(&mut spelling, kind, body, suffix);
+        let mut spelling = Spelling { text: String::new(), limit: self.limits.text };
+        spelling.append(format_args!("{minus}"))?;
+        spelling.literal(kind, body, suffix)?;
+        let spelling = spelling.text;
         let normalized;
         let source = if text.contains("\r\n") {
             normalized = text.replace("\r\n", "\n");
@@ -1167,53 +1245,58 @@ impl Server {
         if source != spelling.as_str() && !(suffix.is_empty() && source.strip_suffix('_') == Some(spelling.as_str())) {
             return Ok(None);
         }
-        Ok(Some((kind, format!("{minus}{body}"), (!suffix.is_empty()).then(|| symbol_name(suffix).into_owned()))))
+        let suffix = if suffix.is_empty() {
+            None
+        } else {
+            Some(symbol_name(suffix, self.limits.text)?.into_owned())
+        };
+        Ok(Some((kind, format!("{minus}{body}"), suffix)))
     }
 
     /// `toks` printed as rustc's `TokenStream::to_string` spaces them: a space between two
     /// tokens, but none after a joint `Punct`, an opening delimiter, or before a closing one.
-    fn print(&self, toks: &[Tok]) -> String {
-        let mut out = String::new();
+    fn print(&self, toks: &[Tok]) -> Result<String, ServerError> {
+        let mut out = Spelling { text: String::new(), limit: self.limits.text };
         let mut glue = true;
         for tok in toks {
             let closing = matches!(tok, Tok::Close { .. });
             if !glue && !closing {
-                out.push(' ');
+                out.append(format_args!(" "))?;
             }
             glue = false;
             match *tok {
                 Tok::Open { delim, .. } => {
-                    out.push_str(match delim {
+                    out.append(format_args!("{}", match delim {
                         Delim::Paren => "(",
                         Delim::Brace => "{",
                         Delim::Bracket => "[",
                         Delim::Invisible => "",
-                    });
+                    }))?;
                     glue = true;
                 }
-                Tok::Close { delim } => out.push_str(match delim {
+                Tok::Close { delim } => out.append(format_args!("{}", match delim {
                     Delim::Paren => ")",
                     Delim::Brace => "}",
                     Delim::Bracket => "]",
                     Delim::Invisible => "",
-                }),
+                }))?,
                 Tok::Ident { sym, raw, .. } => {
                     if raw {
-                        out.push_str("r#");
+                        out.append(format_args!("r#"))?;
                     }
-                    out.push_str(self.sym_text(sym));
+                    out.append(format_args!("{}", self.sym_text(sym)))?;
                 }
                 Tok::Punct { ch, joint, .. } => {
-                    out.push(char::from(ch));
+                    out.append(format_args!("{}", char::from(ch)))?;
                     glue = joint;
                 }
                 Tok::Literal { kind, sym, suffix, .. } => {
                     let suffix = suffix.map_or("", |it| self.sym_text(it));
-                    write_literal(&mut out, kind, self.sym_text(sym), suffix);
+                    out.literal(kind, self.sym_text(sym), suffix)?;
                 }
             }
         }
-        out
+        Ok(out.text)
     }
 
     /// `emit_diagnostic`: the diagnostic and its children, each kept with its first span.
@@ -1238,7 +1321,7 @@ impl Server {
                 self.span_data(method, span)?;
                 first.get_or_insert(span);
             }
-            if message.len() > self.limits.text - self.diag_text.len() {
+            if self.diags.len() >= self.limits.handles || message.len() > self.limits.text - self.diag_text.len() {
                 return Err(ServerError::Limit(ProcLimit::Output));
             }
             let at = self.diag_text.len() as u32;
@@ -1259,8 +1342,11 @@ impl Server {
             0 => Outcome::Tokens(if r.some().map_err(bad)? { Some(r.handle().map_err(bad)?) } else { None }),
             1 => {
                 // `PanicMessage` is encoded as `Option<&str>`.
-                let message = if r.some().map_err(bad)? { r.str().map_err(bad)?.to_owned() } else { "a panic with no message".to_owned() };
-                Outcome::Panicked(message)
+                let message = if r.some().map_err(bad)? { r.str().map_err(bad)? } else { "a panic with no message" };
+                if message.len() > self.limits.text - self.diag_text.len() {
+                    return Err(ServerError::Limit(ProcLimit::Output));
+                }
+                Outcome::Panicked(message.to_owned())
             }
             other => return Err(bad(Malformed::Tag("the Result tag", other))),
         };
@@ -1277,6 +1363,7 @@ impl Server {
             Some(handle) => self.take(Method::TsDrop, handle).map_err(ProduceError::Server)?,
             None => Vec::new_in(Global),
         };
+        toks.iter().try_fold(self.limits.text, Self::bound_text).map_err(ProduceError::Server)?;
         let mut out = with alloc = alloc { record::new_produced(TokenStream::new_in(alloc), reads) };
         let Produced { tokens, origins, text, diagnostics, .. } = &mut out;
         let ctx = Ctx::root(self.edition);

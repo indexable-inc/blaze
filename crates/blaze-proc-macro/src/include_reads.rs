@@ -38,7 +38,10 @@ fn invalid(message: impl Into<String>) -> io::Error {
 }
 
 fn validate(path: &str) -> io::Result<()> {
-    if path.len() > MAX_PATH || path.contains(['\0', ':']) || !blaze_expand::is_root_relative(path) {
+    if path.len() > MAX_PATH {
+        return Err(invalid("oversized include path"));
+    }
+    if path.contains(['\0', ':']) || !blaze_expand::is_root_relative(path) {
         return Err(invalid(format!("non-canonical include path {path:?}")));
     }
     Ok(())
@@ -245,7 +248,10 @@ fn put_size(out: &mut Vec<u8>, n: usize) {
 }
 
 fn take<'a>(bytes: &mut &'a [u8], n: usize) -> io::Result<&'a [u8]> {
-    let (part, rest) = bytes.split_at_checked(n).ok_or_else(|| invalid("truncated include manifest"))?;
+    if n > bytes.len() {
+        return Err(invalid("truncated include manifest"));
+    }
+    let (part, rest) = bytes.split_at(n);
     *bytes = rest;
     Ok(part)
 }
@@ -304,7 +310,10 @@ fn verify_local(bytes: &[u8]) -> io::Result<()> {
     if !input.is_empty() {
         return Err(invalid("trailing include sidecar bytes"));
     }
-    set.verify_with(|scope, path| file_digest(&roots[&scope], path))
+    set.verify_with(|scope, path| {
+        let root = roots.get(&scope).ok_or_else(|| invalid("missing include root"))?;
+        file_digest(root, path)
+    })
 }
 
 /// Missing sidecars predate capture. A present but unreadable or corrupt one is fatal.

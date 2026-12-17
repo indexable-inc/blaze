@@ -343,6 +343,10 @@ pub struct Listed {
 /// `TMPPREFIX=<OUT_DIR>/.blaze-tmp/zsh` for zsh heredocs, Issue #723). Skipped by output walks
 /// and removed after the script exits so temp files never pollute stored build-script outputs.
 pub(crate) const BLAZE_TMP_DIR: &str = ".blaze-tmp";
+const MAX_TREE_ENTRIES: usize = 1 << 18;
+const TREE_LIMITS: bstd::fs::WalkLimits = bstd::fs::WalkLimits {
+    folders: 32768, entries: MAX_TREE_ENTRIES as u64, depth: 64,
+};
 
 /// Workspace walk. Skip generated trees and VCS metadata at every level.
 pub fn listed_under(root: &bstd::fs::Dir<bstd::fs::ReadWrite>, folder: &str) -> Result<std::vec::Vec<Listed>, NativeScriptError> {
@@ -390,11 +394,10 @@ pub(crate) fn list_files(
     // `folder` is one build script's `OUT_DIR` (or a folder of the command's own work): the
     // walk enters every folder of it. The limits fit the largest outputs met (a C library's
     // objects and generated headers: a few thousand files in a few dozen folders) with room,
-    // and refuse, naming the folder, a script that left a tree no record should hold: 4,096
+    // and refuse, naming the folder, a script that left a tree no record should hold: 32,768
     // folders, 262,144 entries in all, 64 levels deep.
-    let limits = bstd::fs::WalkLimits { folders: 32768, entries: 1 << 18, depth: 64 };
     let mut out = std::vec::Vec::new();
-    root.walk(&cx, None, limits, cx.frame(), |entries, enter| {
+    root.walk(&cx, None, TREE_LIMITS, cx.frame(), |entries, enter| {
         for i in 0..entries.len() {
             let kind = entries.kind(i);
             let path = entries.path(i).map_err(|e| format!("{}: not a path: {e:?}", entries.name(i)))?;
@@ -426,9 +429,8 @@ pub(crate) fn walk_tree<'a>(
 ) -> Option<(Scratch<'a, Guarded<'a, CapString>>, Scratch<'a, Guarded<'a, CapString>>)> {
     let io = root.world();
     let cx = io.cx(Duration::from_secs(60), TASK_FRAME).ok()?;
-    let limits = bstd::fs::WalkLimits { folders: 32768, entries: 1 << 18, depth: 64 };
     let (mut dirs, mut files) = with alloc = alloc { (Scratch::new(), Scratch::new()) };
-    root.walk(&cx, None, limits, cx.frame(), |entries, enter| {
+    root.walk(&cx, None, TREE_LIMITS, cx.frame(), |entries, enter| {
         with alloc = alloc {
             for i in 0..entries.len() {
                 let kind = entries.kind(i);
@@ -653,6 +655,9 @@ fn store_out_dir_checked<'a>(
         return Ok(StoredOutputs { peak: 0, files: 0, bytes: 0, present: 0 });
     }
     let failed = |why: std::string::String| NativeScriptError::Files { folder: out_dir.to_owned(), why };
+    if listed.len() > limits.files.saturating_sub(outputs.files.len()).saturating_sub(outputs.stored.len()) {
+        return Err(failed(format!("OUT_DIR exceeds the limit of {} files", limits.files)));
+    }
     use crate::include_reads::{open_native, open_relative, open_root, stage_file, verify_unchanged};
     use std::io::{Read, Write};
     let io = fs_root.world();
@@ -670,9 +675,12 @@ fn store_out_dir_checked<'a>(
         chunk.grow_zeroed(CHUNK).map_err(|e| failed(format!("{e:?}")))?;
     }
     let max_needle = forbidden_hosts.iter().map(|h| h.len()).max().unwrap_or(0);
+    if max_needle > CHUNK {
+        return Err(failed(format!("host path exceeds the {CHUNK}-byte scan buffer")));
+    }
     let keep = max_needle.saturating_sub(1);
     let (mut tail, mut bridge) = with alloc = alloc {
-        (Scratch::with_capacity(keep), Scratch::with_capacity(keep.saturating_mul(2)))
+        (Scratch::with_capacity(keep), Scratch::with_capacity(keep * 2))
     };
     let mut stored = StoredOutputs { peak: 0, files: 0, bytes: 0, present: 0 };
     for file in listed {
@@ -705,7 +713,8 @@ fn store_out_dir_checked<'a>(
                 if before.len() != file.len {
                     return Err(named(format!("expected {} bytes, found {}", file.len, before.len())));
                 }
-                let mut input = input.take(file.len.saturating_add(1));
+                let limit = file.len.checked_add(1).ok_or_else(|| named("output length overflow".to_owned()))?;
+                let mut input = input.take(limit);
                 let mut sha = blaze_sha256::Sha256::new();
                 loop {
                     cx.check().map_err(|e| named(format!("{e:?}")))?;
@@ -713,7 +722,7 @@ fn store_out_dir_checked<'a>(
                     if n == 0 {
                         break;
                     }
-                    let data = &buffer[..n];
+                    let data = buffer.get(..n).ok_or_else(|| named("invalid output read length".to_owned()))?;
                     if let Some(output) = stage.as_mut() {
                         scan(data)?;
                         output.write_all(data).map_err(write_error)?;
@@ -1669,19 +1678,18 @@ impl RootFiles for OutDir<'_> {
             let path = RelPath::new(&file.name, blaze_roots::Limits::SHIPPED.most_path).map_err(|_| self.refused(FilesOp::ListOutput, None))?;
             let failed = |e| self.refused(FilesOp::ListOutput, Some(&e));
             let (opened, meta) = crate::include_reads::open_artifact(&Path::new(self.folder).join(&file.name)).map_err(failed)?;
-            let mut opened = opened.take(meta.len().saturating_add(1));
+            let limit = meta.len().checked_add(1).ok_or_else(|| self.refused(FilesOp::ListOutput, None))?;
+            let mut opened = opened.take(limit);
             let mut hasher = bstd::digest::Blake3::new();
-            let mut len = 0u64;
             loop {
                 let n = opened.read(&mut buf).map_err(|e| self.refused(FilesOp::ListOutput, Some(&e)))?;
                 if n == 0 {
                     break;
                 }
-                hasher.update(&buf[..n]);
-                len += n as u64;
+                hasher.update(buf.get(..n).ok_or_else(|| self.refused(FilesOp::ListOutput, None))?);
             }
             crate::include_reads::verify_unchanged(&opened, &meta).map_err(failed)?;
-            each(path, Digest(hasher.finalize()), len)?;
+            each(path, Digest(hasher.finalize()), meta.len())?;
         }
         Ok(())
     }
@@ -1751,14 +1759,9 @@ fn dependency_under(path: &Path, root: &str) -> Option<std::string::String> {
     (!name.is_empty()).then_some(name)
 }
 
-/// Recognize the object's Make rule and optional clang -MP header targets. Other formats
-/// (including binary files, D source and unrelated Make rules) belong to the script.
-fn clang_reads<'a>(
-    c: &CInputs<'_>,
-    name: &str,
-    bytes: &[u8],
-    alloc: Alloc<'a>,
-) -> Option<GuardedVec<'a, GuardedString<'a>>> {
+/// Split off the object's Make rule. Other formats (including binary files,
+/// D source and unrelated Make rules) belong to the script.
+fn clang_rule<'s>(c: &CInputs<'_>, name: &str, bytes: &'s [u8]) -> Option<(&'s str, &'s str)> {
     let Ok(text) = core::str::from_utf8(bytes) else { return None };
     let mut lines = text.split_inclusive('\n');
     let mut end = 0;
@@ -1769,7 +1772,7 @@ fn clang_reads<'a>(
             break;
         }
     }
-    let primary = &text[..end];
+    let primary = text.get(..end)?;
     let (target, deps) = primary.split_once(": ")?;
     if text.contains('\0') || target.contains(['\n', '\r']) || deps.contains(':') {
         return None;
@@ -1785,12 +1788,22 @@ fn clang_reads<'a>(
     {
         return None;
     }
+    Some((primary, text.get(end..)?))
+}
+
+fn clang_reads<'a>(
+    c: &CInputs<'_>,
+    name: &str,
+    bytes: &[u8],
+    alloc: Alloc<'a>,
+) -> Option<GuardedVec<'a, GuardedString<'a>>> {
+    let (primary, extra) = clang_rule(c, name, bytes)?;
     let mut read = GuardedVec::new_in(alloc);
     depfile_reads(primary, &mut read, alloc);
-    if !text[end..].trim().is_empty() {
+    if !extra.trim().is_empty() {
         // -MP emits empty rules only for prerequisites after the source.
         let headers: std::collections::HashSet<&str> = read.iter().skip(1).map(|word| word.as_str()).collect();
-        for line in lines.map(str::trim_end).filter(|line| !line.is_empty()) {
+        for line in extra.lines().map(str::trim_end).filter(|line| !line.is_empty()) {
             let header = line.strip_suffix(':')?.replace("\\ ", " ");
             if !headers.contains(header.as_str()) {
                 return None;
@@ -1813,7 +1826,10 @@ fn collect_outputs(
 ) -> Result<CollectedOutputs, NativeScriptError> {
     let listed = listed_under_out_dir(root, c.out_dir)?;
     let world = root.world();
-    let mut outputs = CollectedOutputs { kept: std::vec::Vec::with_capacity(listed.len()), headers: std::vec::Vec::new(), other_reads: 0 };
+    let mut kept = std::vec::Vec::with_capacity(listed.len());
+    let mut headers = std::collections::BTreeSet::new();
+    let mut header_bytes_left = TASK_FRAME;
+    let mut other_reads = 0usize;
     for file in listed {
         // Larger .d outputs take the ordinary streamed storage path.
         if injected_md && file.kind == bstd::fs::EntryKind::File && file.name.ends_with(".d") && file.len <= 16 * 1024 * 1024 {
@@ -1822,7 +1838,38 @@ fn collect_outputs(
             let cx = world.cx(Duration::from_secs(60), TASK_FRAME).map_err(|_| failed("its world stopped".to_owned()))?;
             let path = bstd::path::Path::new(name).map_err(|_| failed("not a relative path".to_owned()))?;
             let mut bytes = Bytes::new_in(cx.frame(), "a native build script's dependency file");
-            root.read_all_confined(&cx, &path, &mut bytes).map_err(|e| failed(e.to_string()))?;
+            // Probe one byte past the listed length so a growing file cannot
+            // bypass the inspection limit or be parsed as a truncated rule.
+            let len = usize::try_from(file.len).map_err(|_| failed("dependency file length overflow".to_owned()))?;
+            let read_len = root.read_range_confined(&cx, &path, 0, len + 1, &mut bytes).map_err(|e| failed(e.to_string()))?;
+            if read_len != len {
+                return Err(failed("dependency file changed size during collection".to_owned()));
+            }
+            // Bound owned strings before parsing. Count prerequisites only:
+            // escaped spaces stay in a word and continuations separate words.
+            if len > MAX_TREE_ENTRIES * 2 {
+                if let Some((_, deps)) = clang_rule(c, name, bytes.as_slice()).and_then(|(rule, _)| rule.split_once(": ")) {
+                    let mut remaining = MAX_TREE_ENTRIES;
+                    let mut in_word = false;
+                    let mut chars = deps.chars().peekable();
+                    while let Some(ch) = chars.next() {
+                        if ch == '\\' && matches!(chars.peek().copied(), Some('\r' | '\n')) {
+                            in_word = false;
+                        } else if matches!(ch, ' ' | '\t' | '\r' | '\n') {
+                            in_word = false;
+                        } else {
+                            if ch == '\\' && matches!(chars.peek().copied(), Some(' ' | '\t')) {
+                                chars.next();
+                            }
+                            if !in_word {
+                                remaining = remaining.checked_sub(1)
+                                    .ok_or_else(|| failed("dependency file exceeds the word limit".to_owned()))?;
+                                in_word = true;
+                            }
+                        }
+                    }
+                }
+            }
             if let Some(read) = clang_reads(c, name, bytes.as_slice(), alloc) {
                 for word in read.iter() {
                     let input = Path::new(word.as_str());
@@ -1831,21 +1878,30 @@ fn collect_outputs(
                     let header = dependency_under(input, c.sysroot)
                         .filter(|path| c.sysroot_kind != Sysroot::LinuxHost || path.starts_with("include/"));
                     if let Some(under) = header {
-                        outputs.headers.push((under, [0; 32]));
+                        if !headers.contains(&under) {
+                            if headers.len() >= MAX_TREE_ENTRIES {
+                                return Err(failed("too many distinct sysroot headers".to_owned()));
+                            }
+                            header_bytes_left = header_bytes_left.checked_sub(under.len())
+                                .ok_or_else(|| failed("sysroot header paths exceed the task frame".to_owned()))?;
+                            headers.insert(under);
+                        }
                     } else if input.is_absolute()
                         && ![c.package, c.out_dir, c.shelf.dir].into_iter().chain(c.sysroot_extra_reads.iter().copied())
                             .any(|root| dependency_under(input, root).is_some())
                     {
-                        outputs.other_reads += 1;
+                        other_reads = other_reads.checked_add(1)
+                            .ok_or_else(|| failed("dependency count overflow".to_owned()))?;
                     }
                 }
                 root.remove(&cx, &path, Durable::No).map_err(|e| failed(e.to_string()))?;
                 continue;
             }
         }
-        outputs.kept.push(file);
+        kept.push(file);
     }
-    Ok(outputs)
+    let headers = headers.into_iter().map(|name| (name, [0; 32])).collect();
+    Ok(CollectedOutputs { kept, headers, other_reads })
 }
 
 /// Runs `script` confined and makes its record's outputs.
@@ -2235,6 +2291,14 @@ fn run_script_in<'a>(script: &NativeScript<'_>) -> Result<NativeScriptRun<'a>, N
     let hermetic = Hermetic::new(HermeticCapOpts { spawner, clock: driver_clock });
     let most_stream = u32::try_from(script.limits.output)
         .map_err(|_| NativeScriptError::Output { program: program(), why: format!("an output limit of {} bytes is past what a stream keeps (4 GiB)", script.limits.output) })?;
+    let output_limits = OutputLimits {
+        line: usize::try_from(script.limits.line).map_err(|_| out_err("line limit exceeds address space"))?,
+        output: usize::try_from(most_stream).map_err(|_| out_err("output limit exceeds address space"))?,
+    };
+    let file_limits = FileLimits {
+        bytes: script.limits.out_dir_bytes,
+        files: usize::try_from(script.limits.out_dir_files).map_err(|_| out_err("file count exceeds address space"))?,
+    };
     let spec = HermeticSpec::new(HermeticOpts {
         program: Program::Stored { name: script.program, digest: Digest(script.key.0), path: script.program },
         args: &[],
@@ -2277,9 +2341,9 @@ fn run_script_in<'a>(script: &NativeScript<'_>) -> Result<NativeScriptRun<'a>, N
         let out = std::string::String::from_utf8_lossy(&ran.stdout);
         let err = std::string::String::from_utf8_lossy(&ran.stderr);
         let warned = out.lines().filter(|l| l.contains("warning=") && (l.contains("error") || l.contains("fatal")));
-        let text: std::vec::Vec<&str> = warned.take(10).chain(err.lines()).collect();
-        let tail: std::vec::Vec<&str> = text.iter().copied().rev().take(30).collect();
-        let tail: std::vec::Vec<&str> = tail.into_iter().rev().collect();
+        let warnings: std::vec::Vec<&str> = warned.take(10).collect();
+        let mut tail: std::vec::Vec<&str> = err.lines().rev().chain(warnings.into_iter().rev()).take(30).collect();
+        tail.reverse();
         let out_tail: std::vec::Vec<&str> = out.lines().rev().take(10).collect();
         let out_tail: std::vec::Vec<&str> = out_tail.into_iter().rev().collect();
         // What confined it, rendered again from the same spec (one plan, one rendering).
@@ -2297,9 +2361,13 @@ fn run_script_in<'a>(script: &NativeScript<'_>) -> Result<NativeScriptRun<'a>, N
     }
 
     let mut rerun_if_changed = GuardedVec::new();
-    for raw_line in ran.stdout.split(|&b| b == b'\n') {
-        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
-        if let blaze_build_script::instr::Line::Instr(_, blaze_build_script::instr::Instr::RerunIfChanged(path)) = blaze_build_script::instr::parse(line) {
+    // Real host paths may shrink during remapping. Outputs::read applies
+    // the configured line limit to the resulting record below.
+    let raw_limits = OutputLimits { line: output_limits.output, ..output_limits };
+    let lines = blaze_build_script::instr::lines(&ran.stdout, raw_limits)
+        .map_err(|e| NativeScriptError::Output { program: program(), why: format!("{e:?}") })?;
+    for (_, line) in lines {
+        if let blaze_build_script::instr::Line::Instr(_, blaze_build_script::instr::Instr::RerunIfChanged(path)) = line {
             rerun_if_changed.push(GuardedString::from_str(path));
         }
     }
@@ -2313,10 +2381,24 @@ fn run_script_in<'a>(script: &NativeScript<'_>) -> Result<NativeScriptRun<'a>, N
         facts_folder,
     };
     let pairs = with alloc = alloc { build_stdout_pairs(script.shown, c, linux_cfg_dir, fact_paths, shown_out, shown_package) };
+    // The capture bound covers the input. If a spelling can expand, account
+    // for map_paths' first match at each byte before allocating its result.
+    if pairs.iter().any(|(real, shown)| !real.is_empty() && shown.len() > real.len()) {
+        let mut remaining = ran.stdout.as_slice();
+        let mut room = output_limits.output;
+        while let Some((_, tail)) = remaining.split_first() {
+            let (rest, len) = pairs.iter().find_map(|(real, shown)| {
+                if real.is_empty() {
+                    return None;
+                }
+                remaining.strip_prefix(real.as_bytes()).map(|rest| (rest, shown.len()))
+            }).unwrap_or((tail, 1));
+            room = room.checked_sub(len).ok_or_else(|| out_err("remapped stdout exceeds the output limit"))?;
+            remaining = rest;
+        }
+    }
     let stdout = map_paths(&ran.stdout, &pairs, alloc);
-    let output_limits = OutputLimits { line: script.limits.line as usize, output: script.limits.output as usize };
     let mut outputs = Outputs::read(&stdout, shown_out, output_limits, alloc).map_err(|e| NativeScriptError::Output { program: program(), why: format!("{e:?}") })?;
-    let file_limits = FileLimits { bytes: script.limits.out_dir_bytes, files: script.limits.out_dir_files as usize };
 
     let CollectedOutputs { kept, mut headers, other_reads } = collect_outputs(&out_root, c, injected_md, alloc)?;
     // On `Sysroot::LinuxHost`, reject any kept output file in `OUT_DIR` that embeds a host
@@ -2325,8 +2407,6 @@ fn run_script_in<'a>(script: &NativeScript<'_>) -> Result<NativeScriptRun<'a>, N
     // can never cache machine-specific output bytes (Rule 25).
     let forbidden_hosts = with alloc = alloc { build_forbidden_hosts(c, linux_cfg_dir) };
     store_out_dir_checked(script.fs_root, c.out_dir, script.files, &kept, &mut outputs, file_limits, forbidden_hosts.as_slice(), alloc)?;
-    headers.sort();
-    headers.dedup();
     if !headers.is_empty() {
         let sys_root = subdir_for_abs(script.fs_root, c.sysroot)
             .map_err(|e| NativeScriptError::Files { folder: c.sysroot.to_owned(), why: crate::record::home_why_str(&e.why).to_owned() })?;

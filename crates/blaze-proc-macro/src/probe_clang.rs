@@ -1559,15 +1559,8 @@ impl HermeticClangProbe {
         env_refs.push(("TMPDIR", task_real));
         let epoch_clock = resolve_source_date_epoch(&mut env_refs);
         env_refs.sort_unstable_by(|a, b| a.0.cmp(b.0));
-        let mut kept = 0;
-        for read in 0..env_refs.len() {
-            let entry = env_refs[read];
-            if kept == 0 || env_refs[kept - 1].0 != entry.0 {
-                env_refs[kept] = entry;
-                kept += 1;
-            }
-        }
-        env_refs.truncate(kept);
+        let mut previous = None;
+        env_refs.retain_mut(|entry| previous.replace(entry.0) != Some(entry.0));
 
         // Build hermetic roots: shelf (Tree), optional sdk (Tree), task dir (Output).
         let mut roots_vec = Scratch::with_capacity(3);
@@ -1793,7 +1786,9 @@ fn replace_pairs_escape_dollar<'a>(text: &str, pairs: &[(&str, &str)]) -> Guarde
 
 fn own_fmt<'a>(args: fmt::Arguments<'_>, alloc: Alloc<'a>) -> GuardedString<'a> {
     let mut out = GuardedString::new_in(alloc);
-    fmt::write(&mut out, args).expect("writing to a string cannot fail");
+    if fmt::write(&mut out, args).is_err() {
+        out.push_str(" [c-probe diagnostic formatting failed]");
+    }
     out
 }
 

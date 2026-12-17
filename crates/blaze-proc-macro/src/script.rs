@@ -211,9 +211,33 @@ pub(crate) fn source_run<'a>(
         if seen.folder().is_empty() { name.to_owned() } else { format!("{}/{name}", seen.folder()) }
     };
     let path = relative("build.rs");
-    let Some(bytes) = script.tree.file(&path) else { return InprocOutcome::Bail(BailReason::Host) };
-    if bytes.len() > 64 * 1024 { return InprocOutcome::Bail(BailReason::Limit); }
-    let digest = blaze_sha256::digest(&bytes);
+    // Enforce the interpreter's input limit on the opened file before reading
+    // it. An in-memory package already owns the bytes and needs no copy.
+    const SOURCE_LIMIT: u64 = 64 * 1024;
+    let disk_bytes;
+    let bytes: &[u8] = match script.tree {
+        Tree::Dir(root) => {
+            let Ok(Some((real, _))) = crate::script_sandbox::disk_node(root, &path, blaze_own::planted::NoPlant)
+                else { return InprocOutcome::Bail(BailReason::Host) };
+            let Ok((file, meta)) = crate::include_reads::open_artifact(&real)
+                else { return InprocOutcome::Bail(BailReason::Host) };
+            if meta.len() > SOURCE_LIMIT { return InprocOutcome::Bail(BailReason::Limit); }
+            let Ok(data) = crate::include_reads::read_bytes(file, &meta)
+                else { return InprocOutcome::Bail(BailReason::Host) };
+            disk_bytes = data;
+            &disk_bytes
+        }
+        Tree::Mem { files, .. } => {
+            let Ok(at) = files.binary_search_by(|(name, _)| name.as_str().cmp(path.as_str()))
+                else { return InprocOutcome::Bail(BailReason::Host) };
+            let Some((_, data)) = files.get(at) else { return InprocOutcome::Bail(BailReason::Host) };
+            if !matches!(u64::try_from(data.len()), Ok(len) if len <= SOURCE_LIMIT) {
+                return InprocOutcome::Bail(BailReason::Limit);
+            }
+            data
+        }
+    };
+    let digest = blaze_sha256::digest(bytes);
     // Only version probes are admitted. Table::EMPTY still keys all pinned
     // version strings, without hashing unrelated try-compile answers.
     let inputs = KeyInputs {
@@ -291,7 +315,7 @@ pub(crate) fn source_run<'a>(
             });
         }
     }
-    let Ok(source) = core::str::from_utf8(&bytes) else { return InprocOutcome::Bail(BailReason::Syntax) };
+    let Ok(source) = core::str::from_utf8(bytes) else { return InprocOutcome::Bail(BailReason::Syntax) };
     let mut outcome = crate::comptime_script::evaluate_source(source, false, &script, alloc);
     // The scheduler saves reads separately from the base. Record the actual
     // bytes interpreted, never a second read that could race a checkout edit.
@@ -300,7 +324,7 @@ pub(crate) fn source_run<'a>(
         let at = run.reads.partition_point(|read| read.subject < subject);
         run.reads.insert(at, Read {
             subject,
-            digest: Some(crate::script_sandbox::file_answer(&bytes)),
+            digest: Some(crate::script_sandbox::file_answer(bytes)),
         });
     }
     outcome
@@ -308,6 +332,9 @@ pub(crate) fn source_run<'a>(
 
 /// Default wall-clock deadline for one direct `ScriptRuntime::run` invocation (Rule 18).
 const DIRECT_RUN_DEADLINE: Duration = Duration::from_secs(300);
+
+/// Bound retries when stale files or a competing writer occupy sequential names.
+const TEMP_NAME_ATTEMPTS: usize = 1024;
 
 /// Verifies that `dir` is not writable by group or others (`mode & 0o022 == 0`) and on macOS has
 /// no extended ACL (`ACL_TYPE_EXTENDED`, issue #1617), returning its owner uid or a typed refusal.
@@ -572,12 +599,14 @@ impl ScriptRuntime {
         // Each runtime in this process shares the same namespace. Claim
         // exclusively before arming cleanup, even across PID reuse.
         static RUN_SEQ: AtomicU64 = AtomicU64::new(0);
+        let mut attempts = 0;
         let work_dir = loop {
+            attempts += 1;
             let seq = RUN_SEQ.fetch_add(1, Ordering::Relaxed);
             let dir = work.join(format!("direct-{}-{seq}", std::process::id()));
             match fs::create_dir(&dir) {
                 Ok(()) => break dir,
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempts < TEMP_NAME_ATTEMPTS => {}
                 Err(e) => return Err(io(&dir, e)),
             }
         };
@@ -625,7 +654,9 @@ impl ScriptRuntime {
         let out_str = utf8(&canon_out)?;
 
         let mut saw_rustc = false;
-        let mut env_pairs: Vec<(String, String)> = Vec::with_capacity(script.env.len() + 3);
+        let mut env_pairs: Vec<(String, String)> = Vec::new();
+        env_pairs.try_reserve_exact(script.env.len().saturating_add(3))
+            .map_err(|e| named(ScriptWhy::Limit(ScriptLimit::Memory, format!("script environment: {e}"))))?;
         for (k, v) in &script.env {
             let mapped = if k == "CARGO_MANIFEST_DIR" {
                 manifest_str.clone()
@@ -682,14 +713,28 @@ impl ScriptRuntime {
             return Err(named(ScriptWhy::Load("workspace changed during direct build script execution".to_owned())));
         }
         let reads = before.into_iter().map(|(read, _)| read).collect();
-        let remapped_stdout = ran
-            .stdout
-            .replace(&out_str, &seen_out_dir)
-            .replace(&manifest_str, &seen_root);
         let output_limits = OutputLimits {
             line: usize::try_from(limits.line).map_err(|e| named(ScriptWhy::Limit(ScriptLimit::Output, format!("line: {e}"))))?,
             output: usize::try_from(limits.output).map_err(|e| named(ScriptWhy::Limit(ScriptLimit::Output, format!("output: {e}"))))?,
         };
+        // Bound expansion before allocating. The capture already bounds the
+        // input, and a shorter virtual path can bring it under the script's
+        // output limit, which Outputs::read applies to the final spelling.
+        let remap = |text: &str, from: &str, to: &str, limit: usize| {
+            let growth = to.len().saturating_sub(from.len());
+            if growth != 0 {
+                let len = text.matches(from).count().checked_mul(growth)
+                    .and_then(|extra| text.len().checked_add(extra))
+                    .ok_or_else(|| named(ScriptWhy::Limit(ScriptLimit::Output, "remapped stdout length overflow".to_owned())))?;
+                if len > limit {
+                    return Err(named(ScriptWhy::Output(OutputError::TooLarge { len, limit })));
+                }
+            }
+            Ok(text.replace(from, to))
+        };
+        let intermediate = output_limits.output.max(OutputLimits::DEFAULT.output);
+        let remapped_stdout = remap(&ran.stdout, &out_str, &seen_out_dir, intermediate)?;
+        let remapped_stdout = remap(&remapped_stdout, &manifest_str, &seen_root, output_limits.output)?;
         let mut outputs = Outputs::read(remapped_stdout.as_bytes(), &seen_out_dir, output_limits, alloc)
             .map_err(|e| named(ScriptWhy::Output(e)))?;
         let file_limits = FileLimits {
@@ -697,6 +742,11 @@ impl ScriptRuntime {
             files: usize::try_from(limits.out_dir_files)
                 .map_err(|e| named(ScriptWhy::Limit(ScriptLimit::OutDir, format!("files: {e}"))))?,
         };
+        if let Some((name, _, _)) = ran.output_files.get(file_limits.files) {
+            return Err(named(ScriptWhy::File {
+                name: name.clone(), error: FileError::TooMany { limit: file_limits.files },
+            }));
+        }
         let out_root = crate::include_reads::open_root(&canon_out).map_err(|e| io(&canon_out, e))?;
         let mut total = 0u64;
         for (rel, digest, len) in &ran.output_files {
@@ -829,8 +879,9 @@ pub(crate) fn direct_answer(
         if n == 0 {
             break;
         }
-        cell.update(&chunk[..n]);
-        sha.update(&chunk[..n]);
+        let read = chunk.get(..n).ok_or_else(|| ScriptWhy::Load(format!("{}: invalid read length {n}", path.display())))?;
+        cell.update(read);
+        sha.update(read);
     }
     crate::include_reads::verify_unchanged(&input, &before).map_err(io)?;
     Ok((cell.finish(), Some(sha.finish())))
@@ -891,7 +942,8 @@ fn run_native_build_script_in(
     let manifest_str = canon_manifest.to_str().ok_or_else(|| "non-UTF-8 manifest_dir path".to_owned())?;
     let out_str = canon_out.to_str().ok_or_else(|| "non-UTF-8 out_dir path".to_owned())?;
 
-    let mut canon_extra = Vec::with_capacity(extra_read_dirs.len() + 1);
+    let mut canon_extra = Vec::new();
+    canon_extra.try_reserve_exact(extra_read_dirs.len()).map_err(|e| format!("extra read directories: {e}"))?;
     for dir in extra_read_dirs {
         let c = fs::canonicalize(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         let s = c.to_str().ok_or_else(|| "non-UTF-8 extra read dir".to_owned())?.to_owned();
@@ -910,7 +962,9 @@ fn run_native_build_script_in(
     let zsh_tmp_prefix = format!("{blaze_tmp_str}/zsh");
 
     let det = blaze_build_script::toolchain::DETERMINISTIC_SCRIPT_ENV;
-    let mut env: Vec<(&str, &str)> = Vec::with_capacity(env_vars.len() + det.len() + 4);
+    let mut env: Vec<(&str, &str)> = Vec::new();
+    env.try_reserve_exact(env_vars.len().saturating_add(det.len()).saturating_add(4))
+        .map_err(|e| format!("native script environment: {e}"))?;
     env.push(("CARGO_MANIFEST_DIR", manifest_str));
     env.push(("OUT_DIR", out_str));
     for (k, v) in det {
@@ -922,7 +976,8 @@ fn run_native_build_script_in(
         env.push((k, v));
     }
     env.sort_by(|a, b| a.0.cmp(b.0));
-    let mut dedup_env: Vec<(&str, &str)> = Vec::with_capacity(env.len());
+    let mut dedup_env: Vec<(&str, &str)> = Vec::new();
+    dedup_env.try_reserve_exact(env.len()).map_err(|e| format!("deduplicated script environment: {e}"))?;
     for pair in env {
         match dedup_env.last_mut() {
             Some(last) if last.0 == pair.0 => *last = pair,
@@ -1072,8 +1127,13 @@ fn run_native_build_script_in(
 }
 
 /// Quotes `text` as a single-quoted POSIX shell literal (every character literal; `'` becomes `'\''`).
-fn sh_single_quote(text: &str) -> String {
-    let mut out = String::with_capacity(text.len() + 2);
+fn sh_single_quote(text: &str) -> Result<String, String> {
+    let len = text.matches('\'').count().checked_mul(3)
+        .and_then(|extra| text.len().checked_add(extra))
+        .and_then(|quoted| quoted.checked_add(2))
+        .ok_or_else(|| "quoted shell literal length overflow".to_owned())?;
+    let mut out = String::new();
+    out.try_reserve_exact(len).map_err(|e| format!("quoted shell literal: {e}"))?;
     out.push('\'');
     for ch in text.chars() {
         if ch == '\'' {
@@ -1083,7 +1143,7 @@ fn sh_single_quote(text: &str) -> String {
         }
     }
     out.push('\'');
-    out
+    Ok(out)
 }
 
 /// The same cfg + nightly_cfg + panic records used by toolchain/cut.rs. Keep
@@ -1168,14 +1228,30 @@ fn pinned_cfg_text(env: &[(&str, &str)], target: &str) -> Result<String, String>
         Some((key, _)) => !overrides.contains_key(key),
         None => true,
     });
+    // A comma-separated override repeats its name on every generated line.
+    let charge_line = |room: usize, line: &str| {
+        room.checked_sub(line.len()).and_then(|left| left.checked_sub(1))
+            .ok_or_else(|| "cfg probe exceeds output limit".to_owned())
+    };
+    let mut room = OutputLimits::DEFAULT.output;
+    for line in &lines {
+        room = charge_line(room, line)?;
+    }
     for (name, values) in overrides {
         if values.is_empty() {
             if name != "target_feature" {
+                room = charge_line(room, &name)?;
                 lines.push(name);
             }
         } else {
-            for value in values.split(',') {
-                lines.push(format!("{name}={value:?}"));
+            // Charge each distinct line once, before expanding its name.
+            let mut seen = std::collections::BTreeSet::new();
+            for value in values.split(',').filter(|value| seen.insert(*value)) {
+                room = room.checked_sub(name.len()).and_then(|left| left.checked_sub(2))
+                    .filter(|left| *left >= value.len()).ok_or_else(|| "cfg probe exceeds output limit".to_owned())?;
+                let quoted = format!("{value:?}");
+                room = room.checked_sub(quoted.len()).ok_or_else(|| "cfg probe exceeds output limit".to_owned())?;
+                lines.push(format!("{name}={quoted}"));
             }
         }
     }
@@ -1332,7 +1408,18 @@ pub(crate) fn answer_rustc_print<'e>(
             for ct in crate_types {
                 let name = pins.file_names.get(ct)
                     .ok_or_else(|| format!("unsupported crate type {ct} for {eff_target}"))?;
-                out.push_str(&name.replace("___", cn));
+                let (prefix, suffix) = name.split_once("___").ok_or_else(|| format!("invalid name {name}"))?;
+                let len = out.len().checked_add(prefix.len())
+                    .and_then(|n| n.checked_add(cn.len()))
+                    .and_then(|n| n.checked_add(suffix.len()))
+                    .and_then(|n| n.checked_add(1))
+                    .ok_or_else(|| "file-names probe length overflow".to_owned())?;
+                if len > OutputLimits::DEFAULT.output {
+                    return Err("file-names probe exceeds output limit".to_owned());
+                }
+                out.push_str(prefix);
+                out.push_str(cn);
+                out.push_str(suffix);
                 out.push('\n');
             }
             Ok(out)
@@ -1696,12 +1783,14 @@ fn stage_executable(dest: &Path, bytes: &[u8], owner: u32) -> std::io::Result<bo
     #[cfg(unix)]
     opts.mode(0o700);
     // PID reuse after a crash can leave an earlier writer's temporary file.
+    let mut attempts = 0;
     let (tmp, mut file) = loop {
+        attempts += 1;
         let seq = SHIM_STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp = dest.with_file_name(format!(".stage-{}-{seq}.tmp", std::process::id()));
         match opts.open(&tmp) {
             Ok(file) => break (tmp, file),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempts < TEMP_NAME_ATTEMPTS => {}
             Err(e) => return Err(e),
         }
     };
@@ -1790,23 +1879,23 @@ fn render_pinned_rustc_shim_from<'e>(
         ("BLAZE_TARGET_LIST", pinned_target_list_text(host, target)?),
         ("BLAZE_DEFAULT_TARGET", host.to_owned()),
     ] {
-        out.push_str(&format!("{name}={}\n", sh_single_quote(&value)));
+        out.push_str(&format!("{name}={}\n", sh_single_quote(&value)?));
     }
     out.push_str("pinned_answer() {\n    case \"$1:$2\" in\n");
     for (triple, pins) in print_targets()? {
         let triple = triple.as_str();
         let cfg = answer_rustc_print("cfg", Some(triple), host, target, &env_pairs, &[])?;
         out.push_str(&format!("        {}) printf '%s' {} ;;\n",
-            sh_single_quote(&format!("cfg:{triple}")), sh_single_quote(&cfg)));
+            sh_single_quote(&format!("cfg:{triple}"))?, sh_single_quote(&cfg)?));
         if probe::target_features_list(triple).is_some() {
             let features = answer_rustc_print("target-features", Some(triple), host, target, &env_pairs, &[])?;
             out.push_str(&format!("        {}) printf '%s' {} ;;\n",
-                sh_single_quote(&format!("target-features:{triple}")), sh_single_quote(&features)));
+                sh_single_quote(&format!("target-features:{triple}"))?, sh_single_quote(&features)?));
         }
         for (kind, name) in &pins.file_names {
             let (prefix, suffix) = name.split_once("___").ok_or_else(|| format!("invalid name {name}"))?;
             out.push_str(&format!("        {}) printf '%s%s%s\\n' {} \"$3\" {} ;;\n",
-                sh_single_quote(&format!("file-{kind}:{triple}")), sh_single_quote(prefix), sh_single_quote(suffix)));
+                sh_single_quote(&format!("file-{kind}:{triple}"))?, sh_single_quote(prefix)?, sh_single_quote(suffix)?));
         }
     }
     out.push_str("        *) fail \"no pinned $1 for $2\" ;;\n    esac\n}\n");

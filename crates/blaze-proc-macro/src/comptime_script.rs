@@ -335,6 +335,13 @@ impl<'a> TracedGrantBacking<'a> {
             .get("OUT_DIR")
             .ok_or_else(|| ComptimeScriptError::MissingVar { package: package.to_owned(), name: "OUT_DIR" })?;
         let seen = root.seen();
+        let mount_count = deps.mount_count();
+        if mount_count > blaze_roots::MOST_ROOTS - usize::from(FIRST_DEP_ROOT) {
+            return Err(ComptimeScriptError::Grants {
+                package: package.to_owned(),
+                why: format!("too many dependency mounts ({mount_count})"),
+            });
+        }
 
         // Keyed environment plus `NUM_JOBS=1` (a traced build script has no threads/jobserver)
         // and Step-A deterministic defaults (`DETERMINISTIC_SCRIPT_ENV`), sorted bytewise by
@@ -345,13 +352,25 @@ impl<'a> TracedGrantBacking<'a> {
             let tree_mount = guard(OwnString::from_str(seen.mount()), alloc);
             let out_mount = guard(OwnString::from_str(out_dir), alloc);
             let cwd = format_scratch(alloc, format_args!("{seen}"));
-            let mut mounted_deps = Scratch::with_capacity(deps.mount_count());
-            for i in 0..deps.mount_count() {
-                if let (Some(at), Some(label)) = (deps.mount_at(i), deps.mount_links(i)) {
-                    mounted_deps.push((guard(OwnString::from_str(&at), alloc), guard(OwnString::from_str(label), alloc)));
-                }
+            let mut mounted_deps = Scratch::with_capacity(mount_count);
+            for i in 0..mount_count {
+                let (Some(at), Some(label)) = (deps.mount_at(i), deps.mount_links(i)) else {
+                    return Err(ComptimeScriptError::Grants {
+                        package: package.to_owned(),
+                        why: format!("missing dependency mount {i}"),
+                    });
+                };
+                mounted_deps.push((guard(OwnString::from_str(&at), alloc), guard(OwnString::from_str(label), alloc)));
             }
-            let mut env_pairs = Scratch::with_capacity(run_env.vars.len() + det.len());
+            let env_count = run_env.vars.len().checked_add(det.len()).ok_or_else(|| ComptimeScriptError::Grants {
+                package: package.to_owned(),
+                why: "environment entry count overflow".to_owned(),
+            })?;
+            let mut env_pairs = Scratch::new();
+            env_pairs.try_reserve_exact(env_count).map_err(|error| ComptimeScriptError::Grants {
+                package: package.to_owned(),
+                why: format!("environment entries: {error}"),
+            })?;
             for (k, v) in det {
                 env_pairs.push((guard(OwnString::from_str(k), alloc), guard(OwnString::from_str(v), alloc)));
             }
@@ -405,7 +424,11 @@ impl<'g, 'a> TracedGrantSlices<'g, 'a> {
                 mounts.push(Mount { spelling: mount.0.as_bytes(), root: root_id });
             }
 
-            let mut env = Scratch::with_capacity(backing.env_pairs.len());
+            let mut env = Scratch::new();
+            env.try_reserve_exact(backing.env_pairs.len()).map_err(|error| ComptimeScriptError::Grants {
+                package: String::new(),
+                why: format!("environment grants: {error}"),
+            })?;
             for (k, v) in backing.env_pairs.iter() {
                 env.push(EnvGrant { name: k.0.as_bytes(), value: EnvValue::Set(v.0.as_bytes()) });
             }
@@ -431,7 +454,10 @@ impl<'g, 'a> TracedGrantSlices<'g, 'a> {
         })?;
         let within_ns = u64::try_from(deadline.as_nanos()).unwrap_or(u64::MAX);
         let output = OutputCaps {
-            most_out: u32::try_from(limits.output).unwrap_or(u32::MAX),
+            most_out: u32::try_from(limits.output).map_err(|_| ComptimeScriptError::Grants {
+                package: package.to_owned(),
+                why: format!("output limit {} exceeds the host's u32 byte count", limits.output),
+            })?,
             most_log: STDERR_CAP as u32,
             most_files: limits.out_dir_files,
             most_file_bytes: limits.out_dir_bytes,
@@ -940,7 +966,10 @@ impl<'s, P: Planted<ComptimePlant>> TracedDriver<'s, P> {
                 }
             }
         }
-        Ok(false)
+        Err(ComptimeScriptError::HostProtocol {
+            package: self.package.to_owned(),
+            error: HostError::EffectPending,
+        })
     }
 
     /// Converts a finished [`Done`] into a [`ScriptRun`]: parses `cargo:` instructions, adds all
@@ -974,7 +1003,11 @@ impl<'s, P: Planted<ComptimePlant>> TracedDriver<'s, P> {
                 stderr: String::from_utf8_lossy(&done.log).into_owned(),
             });
         }
-        let output_limits = OutputLimits { line: limits.line as usize, output: limits.output as usize };
+        let addressable = |bytes: u64| usize::try_from(bytes).map_err(|_| ComptimeScriptError::Grants {
+            package: self.package.to_owned(),
+            why: format!("output byte limit {bytes} exceeds the host's address space"),
+        });
+        let output_limits = OutputLimits { line: addressable(limits.line)?, output: addressable(limits.output)? };
         let mut outputs = Outputs::read(&done.output, shown_out, output_limits, alloc)
             .map_err(|error| ComptimeScriptError::Output { package: self.package.to_owned(), error })?;
         let file_limits = FileLimits { bytes: limits.out_dir_bytes, files: limits.out_dir_files as usize };
@@ -1013,7 +1046,15 @@ fn convert_done_reads<P: Planted<ComptimePlant>>(
     spawn_reads: &[Read],
     plant: P,
 ) -> Result<Vec<Read>, ComptimeScriptError> {
-    let mut reads: Vec<Read> = Vec::with_capacity(checked.len() + spawn_reads.len());
+    let count = checked.len().checked_add(spawn_reads.len()).ok_or_else(|| ComptimeScriptError::ReadsRefused {
+        package: package.to_owned(),
+        why: "replay read count overflow".to_owned(),
+    })?;
+    let mut reads: Vec<Read> = Vec::new();
+    reads.try_reserve_exact(count).map_err(|error| ComptimeScriptError::ReadsRefused {
+        package: package.to_owned(),
+        why: format!("reserving replay reads: {error}"),
+    })?;
     for entry in checked.entries() {
         let rel = entry.path.as_str();
         let invalid = |why: &str| ComptimeScriptError::ReadDigest {
@@ -1263,7 +1304,12 @@ pub fn run_traced<'a>(script: &TracedScript<'_>, alloc: Alloc<'a>) -> Result<Scr
             // Meter retired instructions & CPU time on macOS.
             #[cfg(target_os = "macos")]
             {
-                if let Ok(info) = blaze_sys::seatbelt::child_usage(child.pid() as i32) {
+                let pid = i32::try_from(child.pid()).map_err(|_| ComptimeScriptError::Io {
+                    package: script.package.to_owned(),
+                    op: "child_usage(pid)",
+                    errno: i32::from(blaze_sys::Errno::Overflow.raw()),
+                })?;
+                if let Ok(info) = blaze_sys::seatbelt::child_usage(pid) {
                     let instructions = info.words[blaze_sys::macos::RusageInfoV4::INSTRUCTIONS];
                     if instructions > 0 {
                         host.step(now_ns, Event::Retired { instructions }).map_err(|error| {
@@ -1342,32 +1388,32 @@ pub fn run_traced<'a>(script: &TracedScript<'_>, alloc: Alloc<'a>) -> Result<Scr
                 }
             }
 
-            // Read all available bytes without blocking.
-            loop {
-                match blaze_sys::posix::io::read(host_sys_fd, &mut read_buf) {
-                    Ok(0) => {
-                        peer_closed = true;
-                        break;
-                    }
-                    Ok(n) => {
-                        if let Some(chunk) = read_buf.get(..n) {
-                            with alloc = alloc {
-                                incoming.0.extend_from_slice(chunk);
-                            }
-                        }
-                        // Decode before reading more. split_frame bounds each individual
-                        // frame, even when the socket coalesces several writes.
-                        break;
-                    }
-                    Err(blaze_sys::Errno::Intr) => continue,
-                    Err(blaze_sys::Errno::Again) => break,
-                    Err(errno) => {
-                        return Err(ComptimeScriptError::Io {
+            // Decode and meter between reads, including after an interrupted read.
+            match blaze_sys::posix::io::read(host_sys_fd, &mut read_buf) {
+                Ok(0) => {
+                    peer_closed = true;
+                }
+                Ok(n) => {
+                    let chunk = read_buf.get(..n).ok_or_else(|| ComptimeScriptError::Io {
+                        package: script.package.to_owned(),
+                        op: "read(byte count)",
+                        errno: i32::from(blaze_sys::Errno::Overflow.raw()),
+                    })?;
+                    with alloc = alloc {
+                        incoming.0.try_extend_from_slice(chunk).map_err(|_| ComptimeScriptError::Io {
                             package: script.package.to_owned(),
-                            op: "read",
-                            errno: i32::from(errno.raw()),
-                        });
+                            op: "buffer incoming frame",
+                            errno: i32::from(blaze_sys::Errno::NoMem.raw()),
+                        })?;
                     }
+                }
+                Err(blaze_sys::Errno::Intr | blaze_sys::Errno::Again) => continue,
+                Err(errno) => {
+                    return Err(ComptimeScriptError::Io {
+                        package: script.package.to_owned(),
+                        op: "read",
+                        errno: i32::from(errno.raw()),
+                    });
                 }
             }
         }
@@ -1516,6 +1562,10 @@ impl inproc_eval::Host for SourceHost<'_, '_, '_, '_> {
         if self.context.driver.spawns >= 256 {
             return Err(BailReason::Command);
         }
+        let mut room = WireLimits::SHIPPED.most_words as usize;
+        for arg in args {
+            room = room.checked_sub(arg.len()).and_then(|n| n.checked_sub(1)).ok_or(BailReason::Command)?;
+        }
         let words: Vec<&str> = args.iter().map(String::as_str).collect();
         if program == "git" {
             if matches!(git::question(&words), git::Question::Other | git::Question::Dirty | git::Question::Log(Err(_))) {
@@ -1526,7 +1576,7 @@ impl inproc_eval::Host for SourceHost<'_, '_, '_, '_> {
         {
             return Err(BailReason::Command);
         }
-        let mut argv = Vec::new();
+        let mut argv = Vec::with_capacity(WireLimits::SHIPPED.most_words as usize - room);
         for word in words {
             if word.contains('\0') {
                 return Err(BailReason::Command);
@@ -1565,7 +1615,8 @@ impl inproc_eval::Host for SourceHost<'_, '_, '_, '_> {
             keys.sort_unstable();
             for word in words.iter() {
                 let end = word.iter().position(|byte| *byte == b'=').ok_or(BailReason::Host)?;
-                if keys.binary_search(&&word[..end]).is_err() {
+                let key = word.get(..end).ok_or(BailReason::Host)?;
+                if keys.binary_search(&key).is_err() {
                     envp.extend_from_slice(word);
                     envp.push(0);
                 }
@@ -1699,9 +1750,13 @@ impl<P: Planted<ComptimePlant>> InprocFrameHandler for InprocScriptContext<'_, '
         self.reply.0.clear();
         let reply = &mut self.reply.0;
         let alloc = self.alloc;
+        let package = self.driver.package;
         match self.driver.drain_effects(self.host, now_ns, alloc, |frame| {
             with alloc = alloc {
-                reply.extend_from_slice(frame);
+                reply.try_extend_from_slice(frame).map_err(|error| ComptimeScriptError::Inproc {
+                    package: package.to_owned(),
+                    why: format!("buffer reply frame: {error}"),
+                })?;
             }
             Ok(())
         }) {
@@ -2050,10 +2105,10 @@ fn process_buffered_frames(
     package: &str,
     alloc: Alloc<'_>,
 ) -> Result<bool, ComptimeScriptError> {
-    let mut offset = 0;
+    let mut remaining = incoming.as_slice();
     while !host.state().ended() {
         let Some((body, consumed)) =
-            split_frame(&incoming[offset..], WireLimits::SHIPPED)
+            split_frame(remaining, WireLimits::SHIPPED)
                 .map_err(|error| ComptimeScriptError::Wire { package: package.to_owned(), error })?
         else {
             break;
@@ -2061,16 +2116,22 @@ fn process_buffered_frames(
         let now_ns = elapsed_nanos(started_at);
         host.step(now_ns, Event::Frame(body))
             .map_err(|error| ComptimeScriptError::HostProtocol { package: package.to_owned(), error })?;
-        offset += consumed;
+        remaining = remaining.get(consumed..).ok_or_else(|| ComptimeScriptError::Io {
+            package: package.to_owned(),
+            op: "split frame(byte count)",
+            errno: i32::from(blaze_sys::Errno::Overflow.raw()),
+        })?;
         if driver.drain_effects(host, now_ns, alloc, |frame| {
             write_all_nonblocking(host_sys_fd, frame, started_at, deadline, package)
         })? {
             return Ok(true);
         }
     }
+    let left = remaining.len();
+    let offset = incoming.len() - left;
     if offset != 0 {
         incoming.copy_within(offset.., 0);
-        incoming.truncate(incoming.len() - offset);
+        incoming.truncate(left);
     }
     Ok(false)
 }
@@ -2111,11 +2172,24 @@ fn write_all_nonblocking(
                     errno: i32::from(blaze_sys::Errno::Pipe.raw()),
                 });
             }
-            Ok(n) => bytes = &bytes[n..],
+            Ok(n) => {
+                bytes = bytes.get(n..).ok_or_else(|| ComptimeScriptError::Io {
+                    package: package.to_owned(),
+                    op: "write(byte count)",
+                    errno: i32::from(blaze_sys::Errno::Overflow.raw()),
+                })?;
+            }
             Err(blaze_sys::Errno::Intr) => continue,
             Err(blaze_sys::Errno::Again) => {
                 let mut fds = [blaze_sys::posix::io::PollFd::new(fd, blaze_sys::posix::io::PollEvents::OUT)];
-                let _ = blaze_sys::posix::io::poll(&mut fds, Some(blaze_sys::Timespec::from_duration(POLL_SLICE)));
+                match blaze_sys::posix::io::poll(&mut fds, Some(blaze_sys::Timespec::from_duration(POLL_SLICE))) {
+                    Ok(_) | Err(blaze_sys::Errno::Intr) => {}
+                    Err(errno) => return Err(ComptimeScriptError::Io {
+                        package: package.to_owned(),
+                        op: "poll(write)",
+                        errno: i32::from(errno.raw()),
+                    }),
+                }
             }
             Err(errno) => {
                 return Err(ComptimeScriptError::Io {
@@ -2152,7 +2226,11 @@ fn spawn_confined_child(
         package: package.to_owned(),
         why: format!("Seatbelt SBPL profile failed: {e:?}"),
     })?;
-    let profile_text = core::str::from_utf8(&profile[..profile.len().saturating_sub(1)]).map_err(|_| {
+    let profile_bytes = profile.strip_suffix(&[0]).ok_or_else(|| ComptimeScriptError::Confinement {
+        package: package.to_owned(),
+        why: "Seatbelt SBPL profile lacks a NUL terminator".to_owned(),
+    })?;
+    let profile_text = core::str::from_utf8(profile_bytes).map_err(|_| {
         ComptimeScriptError::Confinement {
             package: package.to_owned(),
             why: "Seatbelt SBPL profile is not UTF-8".to_owned(),

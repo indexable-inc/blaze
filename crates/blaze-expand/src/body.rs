@@ -75,11 +75,11 @@ impl ParserWords<'_> {
     ) -> impl Iterator<Item = core::ops::Range<usize>> + 's {
         let tokens = stream.tokens();
         let mut quote = None;
-        self.word_at.windows(2).enumerate().filter_map(move |(at, limits)| {
+        self.word_at.windows(2).zip(tokens.iter()).enumerate().filter_map(move |(at, (limits, token))| {
             if limits[0] != limits[1] {
                 return Some(quote.take().unwrap_or(at)..at + 1);
             }
-            if matches!(tokens[at].kind, TokenKind::Punct { char: '\'', .. }) {
+            if matches!(token.kind, TokenKind::Punct { char: '\'', .. }) {
                 quote = Some(at);
             }
             None

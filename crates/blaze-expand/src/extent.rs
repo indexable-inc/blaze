@@ -87,16 +87,23 @@ impl Extent {
 
     /// The element a parser node is, when it is one a refusal names.
     fn of(kind: SyntaxKind) -> Option<Extent> {
-        Some(match kind {
-            SyntaxKind::RECORD_FIELD | SyntaxKind::TUPLE_FIELD => Extent::Field,
-            SyntaxKind::VARIANT => Extent::Variant,
-            SyntaxKind::TYPE_PARAM | SyntaxKind::LIFETIME_PARAM | SyntaxKind::CONST_PARAM => Extent::GenericParam,
-            SyntaxKind::WHERE_PRED => Extent::WherePredicate,
-            SyntaxKind::ATTR => Extent::Attr,
-            SyntaxKind::MATCH_ARM => Extent::Arm,
-            SyntaxKind::LET_STMT | SyntaxKind::EXPR_STMT => Extent::Stmt,
-            _ => return None,
-        })
+        if matches!(kind, SyntaxKind::RECORD_FIELD | SyntaxKind::TUPLE_FIELD) {
+            Some(Extent::Field)
+        } else if kind == SyntaxKind::VARIANT {
+            Some(Extent::Variant)
+        } else if matches!(kind, SyntaxKind::TYPE_PARAM | SyntaxKind::LIFETIME_PARAM | SyntaxKind::CONST_PARAM) {
+            Some(Extent::GenericParam)
+        } else if kind == SyntaxKind::WHERE_PRED {
+            Some(Extent::WherePredicate)
+        } else if kind == SyntaxKind::ATTR {
+            Some(Extent::Attr)
+        } else if kind == SyntaxKind::MATCH_ARM {
+            Some(Extent::Arm)
+        } else if matches!(kind, SyntaxKind::LET_STMT | SyntaxKind::EXPR_STMT) {
+            Some(Extent::Stmt)
+        } else {
+            None
+        }
     }
 }
 
@@ -273,7 +280,7 @@ impl Tree<'_> {
             Some(after) if after.kind == SyntaxKind::COMMA && after.parent == self.nodes.0[node].parent => {
                 range.start..after.end as usize
             }
-            _ => range,
+            Some(_) | None => range,
         }
     }
 }
@@ -430,9 +437,6 @@ impl<'s, 'a> Words<'s, 'a> {
 
     /// The token immediately after the Rust expression starting at `from`.
     pub fn expression_end(&self, from: usize, alloc: Alloc<'_>) -> Result<usize, ExtentError> {
-        if from >= self.tokens.len() {
-            return Err(ExtentError { what: Extent::Expr, why: ExtentWhy::Refused, token: index(self.tokens.len()) });
-        }
         self.extent(Prefix::Expr, from, alloc)
     }
 
@@ -466,6 +470,9 @@ impl<'s, 'a> Words<'s, 'a> {
         range: Range<usize>,
         mut visit: impl FnMut(Range<usize>, &Tree<'_>),
     ) -> Result<(), ExtentError> using alloc: Alloc<'_> {
+        if range.start > range.end || range.end > self.tokens.len() {
+            return Err(ExtentError { what: prefix.extent(), why: ExtentWhy::Refused, token: index(self.tokens.len()) });
+        }
         let mut at = range.start;
         let mut window = guard(Vec::<u32>::new(), alloc);
         while at < range.end {
@@ -506,6 +513,9 @@ impl<'s, 'a> Words<'s, 'a> {
 
     /// The element `prefix` reads from the token `from`, parsed into a [`Tree`] in `alloc`.
     pub(crate) fn tree<'b>(&self, prefix: Prefix, from: usize, alloc: Alloc<'b>) -> Result<Tree<'b>, ExtentError> {
+        if from >= self.tokens.len() {
+            return Err(ExtentError { what: prefix.extent(), why: ExtentWhy::Refused, token: index(self.tokens.len()) });
+        }
         let output = prefix.entry().parse(parser::Tokens::new(&self.words.0[self.word_of(from)..], true));
         with alloc = alloc {
             self.tree_in(prefix, from, output)
@@ -530,6 +540,11 @@ impl<'s, 'a> Words<'s, 'a> {
             nodes.push(Node { kind, start: index(word), end: index(word + n), parent, past, leaf: true });
         }
         for step in output.iter() {
+            // Nodes include nonterminals, so the stream's u32 bound alone does
+            // not prove that the next node and its one-past index fit.
+            if nodes.len() >= crate::limit::OUTPUT_BYTES / core::mem::size_of::<Node>() {
+                return Err(ExtentError { what: prefix.extent(), why: ExtentWhy::Refused, token: index(self.token_at(word)) });
+            }
             match step {
                 Step::Enter { kind } => {
                     let parent = open.last().copied().unwrap_or(ROOT);

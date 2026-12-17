@@ -35,6 +35,17 @@ use crate::vfs::{self, filestat, Answer, Dirent, Errno, Fdstat, Filestat, Filety
 
 use crate::package_env::{EnvAnswer, EnvRefused, PackageEnv};
 
+// Live package reads use the same ceilings as fetched packages.
+pub(crate) const MAX_DIRECTORY_ENTRIES: usize = blaze_fetch::unpack::Limits::REAL.pack.most_files as usize;
+pub(crate) const MAX_INPUT_BYTES: u64 = blaze_fetch::unpack::Limits::REAL.most_inflated;
+
+pub(crate) fn read_input(file: fs::File, meta: &fs::Metadata) -> std::io::Result<Vec<u8>> {
+    if meta.len() > MAX_INPUT_BYTES {
+        return Err(Error::new(ErrorKind::InvalidData, format!("sandbox input exceeds {MAX_INPUT_BYTES} bytes")));
+    }
+    crate::include_reads::read_bytes(file, meta)
+}
+
 /// What a script or proc macro sees as its package's root (decisions D96, D230): a registry
 /// dependency's package is the tree, served at `/package`; a git dependency's repository is the
 /// tree, served at `/repo`, the package at its dir in it; a member's workspace is the tree, served
@@ -349,7 +360,7 @@ impl Files {
                             let dir = crate::include_reads::open_root(&top)?;
                             let Some(file) = crate::include_reads::open_native(&dir, relative)? else { return Ok(None) };
                             let meta = file.metadata()?;
-                            crate::include_reads::read_bytes(file, &meta).map(Some)
+                            read_input(file, &meta).map(Some)
                         };
                         read().map_err(|error| format!("cannot read `{}/{}`: {error}", self.seen().mount(), rel.display()))?
                     }
@@ -534,7 +545,11 @@ fn collect_complete_listing<T>(
 ) -> Result<CompleteListing, Error> {
     let mut entries = Vec::new();
     for entry in dir {
-        entries.push(inspect(entry?)?);
+        let entry = entry?;
+        if entries.len() >= MAX_DIRECTORY_ENTRIES {
+            return Err(Error::new(ErrorKind::InvalidData, format!("directory exceeds {MAX_DIRECTORY_ENTRIES} entries")));
+        }
+        entries.push(inspect(entry)?);
     }
     entries.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(CompleteListing(entries))
@@ -1221,15 +1236,7 @@ impl System for Sandbox {
                 return Ok(Err(Errno::LOOP));
             }
         };
-        let slot = match self.files.iter().position(Option::is_none) {
-            Some(slot) => slot,
-            None => {
-                self.files.push(None);
-                self.files.len() - 1
-            }
-        };
-        self.files[slot] = Some(opened);
-        Ok(Ok(ROOT_FD + 1 + slot as u32))
+        vfs::insert(&mut self.files, opened)
     }
 
     fn path_stat(&mut self, at: u32, path: &[u8], follow: bool) -> Answer<Filestat> {

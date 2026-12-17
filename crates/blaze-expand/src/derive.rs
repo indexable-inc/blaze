@@ -15,9 +15,9 @@ use blaze_own::{Alloc, cap::Vec};
 
 use crate::{
     adt::{self, Adt, AdtKind, FieldsKind, ParamKind, Variant},
-    call::{AlsoCopy, CallKind, Constness, DeriveFacts},
+    call::{AlsoCopy, CallKind, CallShape, Constness, DeriveFacts},
     def::BuiltinDerive,
-    error::ExpandError,
+    error::{ExpandError, StreamError, Table},
     expand::Out,
     expansion::{Diagnostic, TokenOrigin},
     guarded::{GuardedVec, guard},
@@ -39,7 +39,7 @@ pub(crate) fn expand(
     let facts = match out.call.kind {
         CallKind::Derive { facts, .. } => facts,
         CallKind::FnLike { .. } | CallKind::Attr { .. } => {
-            unreachable!("`expand` checks a derive is called as a derive")
+            return Err(ExpandError::WrongCallKind { def: CallShape::Derive, call: out.call.shape() });
         }
     };
     let adt = match adt::read(input, out.alloc) {
@@ -201,12 +201,12 @@ pub fn attr_call(attr: &TokenStream<'_>) -> Option<(Range<u32>, Option<Range<u32
     if at == close {
         return Some((path, None));
     }
-    match tokens[at].kind {
+    match tokens.get(at)?.kind {
         TokenKind::Open(_) => {
             let args_close = attr.close_of(at)?;
             (args_close + 1 == close).then(|| (path, Some(index(at + 1)..index(args_close))))
         }
-        _ => None,
+        TokenKind::Close(_) | TokenKind::Punct { .. } | TokenKind::Ident { .. } | TokenKind::Literal { .. } => None,
     }
 }
 
@@ -260,28 +260,30 @@ impl<'a> W<'_, '_, 'a> {
 
     /// The item's token at `at`.
     fn input(&mut self, at: usize) -> Written {
-        let token = &self.input.tokens()[at];
-        self.out.push(token.kind, self.input.text_of(token), TokenOrigin::Input(index(at)))
+        let origin = TokenOrigin::Input(index(at));
+        let token = self.input.tokens().get(at).ok_or(ExpandError::ForeignOrigin { origin })?;
+        self.out.push(token.kind, self.input.text_of(token), origin)
     }
 
     /// The item's tokens `range`, the last one not joined to what is written after it.
     fn range(&mut self, range: &Range<usize>) -> Written {
         for at in range.clone() {
-            let token = &self.input.tokens()[at];
+            let origin = TokenOrigin::Input(index(at));
+            let token = self.input.tokens().get(at).ok_or(ExpandError::ForeignOrigin { origin })?;
             let kind = if at + 1 == range.end {
                 token.kind.with_spacing(Spacing::Alone)
             } else {
                 token.kind
             };
-            self.out.push(kind, self.input.text_of(token), TokenOrigin::Input(index(at)))?;
+            self.out.push(kind, self.input.text_of(token), origin)?;
         }
         Ok(())
     }
 
     /// A made identifier whose name `name` writes.
-    fn made_ident(&mut self, name: impl FnOnce(&mut Buf<'a>)) -> Written {
+    fn made_ident(&mut self, name: impl FnOnce(&mut Buf<'a>) -> Written) -> Written {
         let mut text = Buf::new_in(self.out.alloc);
-        name(&mut text);
+        name(&mut text)?;
         let ident = TokenKind::Ident { raw: Raw::No, spacing: Spacing::Alone };
         let mut scratch = Buf::new_in(self.out.alloc);
         self.out.made(ident, Ident(text.as_str()).nfc(&mut scratch), MADE)
@@ -294,11 +296,12 @@ impl<'a> W<'_, '_, 'a> {
         let field = &adt.fields()[field];
         self.made_ident(|text| {
             match field.name {
-                Some(at) => text.push_str(input.text_at(at)),
+                Some(at) => text.push_output(input.text_at(at))?,
                 None => fmt::Write::write_fmt(text, format_args!("f{}", field.index))
-                    .expect("a `Buf` takes any text"),
+                    .map_err(|_| StreamError::TooLarge { table: Table::Text })?,
             }
-            text.push_str(side.suffix());
+            text.push_output(side.suffix())?;
+            Ok(())
         })
     }
 
@@ -306,7 +309,7 @@ impl<'a> W<'_, '_, 'a> {
     fn name_literal(&mut self, at: usize) -> Written {
         let mut text = Buf::new_in(self.out.alloc);
         let mut scratch = Buf::new_in(self.out.alloc);
-        literal::escape_str(Ident(self.input.text_at(at)).nfc(&mut scratch), &mut text);
+        literal::escape_str(Ident(self.input.text_at(at)).nfc(&mut scratch), &mut text)?;
         let kind =
             TokenKind::Literal { kind: LitKind::Str, suffix_len: 0, spacing: Spacing::Alone };
         self.out.made(kind, text.as_str(), MADE)
@@ -315,7 +318,8 @@ impl<'a> W<'_, '_, 'a> {
     /// A made integer literal, a tuple field's index.
     fn index_literal(&mut self, value: usize) -> Written {
         let mut text = Buf::new_in(self.out.alloc);
-        fmt::Write::write_fmt(&mut text, format_args!("{value}")).expect("a `Buf` takes any text");
+        fmt::Write::write_fmt(&mut text, format_args!("{value}"))
+            .map_err(|_| StreamError::TooLarge { table: Table::Text })?;
         let kind =
             TokenKind::Literal { kind: LitKind::Integer, suffix_len: 0, spacing: Spacing::Alone };
         self.out.made(kind, text.as_str(), MADE)

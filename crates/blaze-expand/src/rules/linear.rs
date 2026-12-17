@@ -397,7 +397,7 @@ fn same_in<A: Values>(
                 }
             }
             (None, None) => {}
-            _ => return false,
+            (Some(_), None) | (None, Some(_)) => return false,
         }
     }
     while let Some((x, y)) = work.pop() {
@@ -432,7 +432,8 @@ fn needs_boundary(view: &View<'_, '_>, end: u32) -> bool {
     match view.kind(last) {
         TokenKind::Punct { spacing: Spacing::Joint, .. } => true,
         TokenKind::Punct { spacing: Spacing::JointHidden, .. } => last + 1 < end,
-        _ => false,
+        TokenKind::Punct { spacing: Spacing::Alone, .. } | TokenKind::Ident { .. }
+        | TokenKind::Literal { .. } | TokenKind::Open(_) | TokenKind::Close(_) => false,
     }
 }
 
@@ -485,7 +486,7 @@ fn fit(view: &View<'_, '_>, def: Def<'_>, loc: Loc, under: Under, glued: &mut Op
         },
         Loc::Subtree(delim) => match token {
             Some(at) if view.kind(at) == TokenKind::Open(delim) => Fit::Inside,
-            _ => Fit::No,
+            Some(_) | None => Fit::No,
         },
         Loc::Open(_) => taken(token.is_some_and(|at| matches!(view.kind(at), TokenKind::Open(_)))),
         Loc::Close(_) => taken(under.closed),
@@ -493,7 +494,8 @@ fn fit(view: &View<'_, '_>, def: Def<'_>, loc: Loc, under: Under, glued: &mut Op
         Loc::Ident(lhs) => taken(token.is_some_and(|at| super::matcher::same_name(view, at, def, lhs))),
         Loc::Crate(_) => taken(match token.map(|at| view.kind(at)) {
             Some(TokenKind::Ident { raw, .. }) => raw == Raw::No && view.bytes(src.at) == b"$crate",
-            _ => false,
+            Some(TokenKind::Literal { .. } | TokenKind::Punct { .. }
+            | TokenKind::Open(_) | TokenKind::Close(_)) | None => false,
         }),
         Loc::Punct { at: lhs, len: lhs_len } => {
             let len = *glued.get_or_insert_with(|| match token {
@@ -773,7 +775,7 @@ fn match_in<'f>(
                     // A specifier no edition has matches no input.
                     let Some(kind) = kind else { continue };
                     let mut fork = src;
-                    let (value, error) = match_meta_var(engine, view, kind, &mut fork);
+                    let (value, error) = match_meta_var(engine, view, kind, &mut fork)?;
                     if let Some(error) = error {
                         failed_starts += usize::from(error.started(kind, view, src));
                         continue;
@@ -842,7 +844,8 @@ fn match_in<'f>(
                             }
                             src = view.inside(at);
                         }
-                        _ => src.at += 1,
+                        TokenKind::Literal { .. } | TokenKind::Punct { .. }
+                        | TokenKind::Ident { .. } | TokenKind::Close(_) => src.at += 1,
                     },
                     None => {
                         if let Some(level) = m.stack.pop() {

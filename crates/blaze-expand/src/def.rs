@@ -229,9 +229,14 @@ impl<'a> MacroDefinition<'a> {
                 Some(name) => Some(push_text(&mut names.bytes.0, name, Table::Text)?),
                 None => None,
             };
-            names.helpers.0.reserve(helpers.size_hint().0);
+            let count = helpers.size_hint().0;
+            crate::limit::check_table::<Text>(0, count, Table::Text)?;
+            let too_large = StreamError::TooLarge { table: Table::Text };
+            names.helpers.0.try_reserve(count).map_err(|_| too_large)?;
             for helper in helpers {
-                names.helpers.0.push(push_text(&mut names.bytes.0, helper, Table::Text)?);
+                crate::limit::check_table::<Text>(names.helpers.0.len(), 1, Table::Text)?;
+                let range = push_text(&mut names.bytes.0, helper, Table::Text)?;
+                names.helpers.0.try_push(range).map_err(|_| too_large)?;
             }
             name
         };
@@ -296,7 +301,8 @@ impl<'a> MacroDefinition<'a> {
         };
         let proc_name = match head.kind {
             MacroKind::ProcMacro { .. } => Some(head.name),
-            _ => None,
+            MacroKind::Rules | MacroKind::Macro2 | MacroKind::BuiltinFn(_)
+            | MacroKind::BuiltinAttr(_) | MacroKind::BuiltinDerive(_) => None,
         };
         let def = MacroDefinition::with_names(
             head.kind,
@@ -307,7 +313,7 @@ impl<'a> MacroDefinition<'a> {
             at,
             alloc,
         )
-        .map_err(|_| mismatch("names past the name table's u32::MAX bytes"))?
+        .map_err(|_| mismatch("macro names exceed the name table limit"))?
         .with_dollar_crate(head.dollar_crate);
         if def.transparency != head.transparency {
             return Err(mismatch("a transparency that is not the written one or the kind's"));

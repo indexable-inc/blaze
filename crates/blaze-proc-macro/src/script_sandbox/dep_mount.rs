@@ -562,7 +562,10 @@ pub(crate) fn resolve<'p, 'a>(sight: Sight<'_>, producers: &[(&'p str, &'p DepPr
         for mount in plan.mounts.iter() {
             serve.push((*mount, producer));
         }
-        values.push(plan.values.pop().expect("one dependency must produce one resolved value"));
+        let Some(value) = plan.values.pop() else {
+            return Err(DepViewError::Outside { links: dep.links.to_owned(), key: dep.key.to_owned(), path: dep.value.to_owned() });
+        };
+        values.push(value);
     }
     Ok(Resolved { values, serve })
 }
@@ -581,7 +584,8 @@ fn snapshot_member_dir(root: &RealRoot, dir: &str, links: &str) -> Result<Served
     if !base.path().starts_with(root.path()) || base.path() == root.path() {
         return Err(other());
     }
-    let tree = Tree::Dir(base);
+    let tree = super::dir_tree(&base);
+    let mut directories = 1;
     let mut files: Vec<(String, Vec<u8>)> = Vec::new();
     let mut total_bytes: usize = 0;
     let mut stack = Scratch::new();
@@ -597,10 +601,10 @@ fn snapshot_member_dir(root: &RealRoot, dir: &str, links: &str) -> Result<Served
             super::TreeFault::Io { .. } | super::TreeFault::Special(_) | super::TreeFault::Submodule { .. } => other(),
         })?
         else {
-            continue;
+            return Err(other());
         };
         for (raw_name, kind) in entries {
-            let Ok(name) = core::str::from_utf8(&raw_name) else { continue };
+            let name = core::str::from_utf8(&raw_name).map_err(|_| other())?;
             if name == ".git" || name == "target" {
                 continue;
             }
@@ -611,21 +615,27 @@ fn snapshot_member_dir(root: &RealRoot, dir: &str, links: &str) -> Result<Served
             }
             rel.0.push_str(name);
             if kind == Filetype::Directory {
+                // Directory symlinks can lead back to an ancestor even in an empty tree.
+                if directories >= MAX_MEMBER_MOUNT_FILES {
+                    return Err(other());
+                }
+                directories += 1;
                 stack.push(rel);
             } else if kind == Filetype::RegularFile {
                 if files.len() >= MAX_MEMBER_MOUNT_FILES {
                     return Err(other());
                 }
-                let node = tree.node(rel.0.as_str()).map_err(|why| match why {
+                let (path, _) = super::disk_node(&base, rel.0.as_str(), blaze_own::planted::NoPlant).map_err(|why| match why {
                     super::TreeFault::Outside(_) => outside(rel.0.as_str()),
                     super::TreeFault::Io { .. } | super::TreeFault::Special(_) | super::TreeFault::Submodule { .. } => other(),
-                })?;
-                let Some(Node::File(bytes)) = node else { continue };
-                let bytes = bytes.into_owned();
-                total_bytes = total_bytes.saturating_add(bytes.len());
-                if total_bytes > MAX_MEMBER_MOUNT_BYTES {
+                })?.ok_or_else(other)?;
+                let (file, meta) = crate::include_reads::open_artifact(&path).map_err(|_| other())?;
+                let size = usize::try_from(meta.len()).map_err(|_| other())?;
+                if size > MAX_MEMBER_MOUNT_BYTES - total_bytes {
                     return Err(other());
                 }
+                total_bytes += size;
+                let bytes = crate::include_reads::read_bytes(file, &meta).map_err(|_| other())?;
                 let mut full = guard(CapString::new(), alloc);
                 full.0.push_str(dir);
                 full.0.push('/');
@@ -652,10 +662,10 @@ fn mounted(mount: DepMount<'_>, producer: &DepProducer, reader: &Tree, allow_sto
             }
         }
         DepMount::Tree { links } => {
-            let served = match (&producer.tree, reader) {
-                (Tree::Mem { files, submodules, .. }, _) => Served::Keyed { files: Arc::clone(files), submodules: Arc::clone(submodules) },
-                (Tree::Dir(theirs), Tree::Dir(ours)) if theirs == ours => Served::ReaderTree,
-                (Tree::Dir(theirs), _) => match producer.root.seen() {
+            let served = match &producer.tree {
+                Tree::Mem { files, submodules, .. } => Served::Keyed { files: Arc::clone(files), submodules: Arc::clone(submodules) },
+                Tree::Dir(theirs) if matches!(reader, Tree::Dir(ours) if ours == theirs) => Served::ReaderTree,
+                Tree::Dir(theirs) => match producer.root.seen() {
                     SeenRoot::Member { dir } if !dir.is_empty() => snapshot_member_dir(theirs, dir, links)?,
                     SeenRoot::Member { .. } | SeenRoot::Package | SeenRoot::Git { .. } => return Err(DepViewError::OtherWorkspace { links: links.to_owned() }),
                 },
@@ -766,7 +776,7 @@ impl ScriptSandbox {
             Some(Node::File(_)) if how.directory() => return Ok(Err(Errno::NOTDIR)),
             Some(Node::File(bytes)) => Opened::Ro { bytes: bytes.into_owned(), pos: 0, entries: None, folder: Vec::new() },
         };
-        Ok(Ok(self.slot(opened)))
+        crate::vfs::insert(&mut self.opened, opened)
     }
 
     /// `path_filestat_get` under a mount.
@@ -792,7 +802,7 @@ impl ScriptSandbox {
             let shown = String::from_utf8_lossy(path).into_owned();
             return Err(self.refuse(Refusal::Path(format!("wrote {shown}, a folder above the read-only `links` dependencies' files and OUT_DIR, outside OUT_DIR"))));
         }
-        Ok(Ok(self.slot(Opened::Ro { bytes: Vec::new(), pos: 0, entries: Some(entries), folder: path.to_vec() })))
+        crate::vfs::insert(&mut self.opened, Opened::Ro { bytes: Vec::new(), pos: 0, entries: Some(entries), folder: path.to_vec() })
     }
 }
 

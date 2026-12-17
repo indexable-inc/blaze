@@ -103,7 +103,8 @@ pub(super) fn written(kind: TokenKind) -> TokenKind {
         TokenKind::Punct { char, spacing: Spacing::JointHidden } => {
             TokenKind::Punct { char, spacing: Spacing::Alone }
         }
-        _ => kind,
+        TokenKind::Punct { spacing: Spacing::Joint | Spacing::Alone, .. }
+        | TokenKind::Open(_) | TokenKind::Close(_) => kind,
     }
 }
 
@@ -115,7 +116,8 @@ pub(super) fn written_input(kind: TokenKind) -> TokenKind {
         TokenKind::Literal { kind, suffix_len, spacing } => {
             TokenKind::Literal { kind: kind.without_doc_provenance(), suffix_len, spacing }
         }
-        other => other,
+        other @ (TokenKind::Ident { .. } | TokenKind::Punct { .. }
+        | TokenKind::Open(_) | TokenKind::Close(_)) => other,
     }
 }
 
@@ -132,7 +134,10 @@ pub(super) fn joint(out: &Out<'_, '_>, a: TokenOrigin, b: TokenOrigin) -> bool {
             Some(args) => (args, i, j),
             None => return false,
         },
-        _ => return false,
+        (TokenOrigin::Input(_), TokenOrigin::AttrArgs(_))
+        | (TokenOrigin::AttrArgs(_), TokenOrigin::Input(_))
+        | (TokenOrigin::Def(_) | TokenOrigin::Params(_) | TokenOrigin::Made(_), _)
+        | (_, TokenOrigin::Def(_) | TokenOrigin::Params(_) | TokenOrigin::Made(_)) => return false,
     };
     if i.checked_add(1) != Some(j) {
         return false;
@@ -176,8 +181,8 @@ pub(super) fn copy_frags(
             false => toks.end,
         };
         let n = end.saturating_sub(toks.at) as usize;
-        out.exp.tokens.reserve(n, 0);
-        out.exp.origins.reserve(n);
+        out.exp.tokens.try_reserve(n, 0)?;
+        out.exp.origins.try_reserve(n, crate::error::Table::Tokens)?;
         for at in toks.at..end {
             let origin = view.origin(at);
             if prev.is_some_and(|before| joint(out, before, origin)) {
@@ -187,7 +192,7 @@ pub(super) fn copy_frags(
             let this = source_key(out, origin);
             let ctx = match cur {
                 Some((key, ctx)) if key == this => ctx,
-                _ => {
+                Some(_) | None => {
                     let ctx = ctx_of(out, origin, this)?;
                     cur = Some((this, ctx));
                     ctx
@@ -199,7 +204,8 @@ pub(super) fn copy_frags(
                 TokenKind::Ident { .. }
                 | TokenKind::Literal { .. }
                 | TokenKind::Punct { spacing: Spacing::Alone, .. } => Some(origin),
-                _ => None,
+                TokenKind::Punct { spacing: Spacing::Joint | Spacing::JointHidden, .. }
+                | TokenKind::Open(_) | TokenKind::Close(_) => None,
             };
         }
         if alone {

@@ -46,6 +46,7 @@ use blaze_own::Alloc;
 use crate::vfs::{self, filestat, Answer, Dirent, Errno, Filestat, Filetype, Open, ROOT_FD, Stop, System};
 
 pub use crate::sandbox::{Read, ScriptRoot};
+use crate::sandbox::{MAX_DIRECTORY_ENTRIES, MAX_INPUT_BYTES, read_input};
 
 /// The overflow observation names the first subject past this bound.
 pub const READS_CAP: usize = 1 << 16;
@@ -115,13 +116,17 @@ pub fn fetched_tree<A: core::alloc::Allocator + Copy>(
     populated: &[Populated<'_>],
     alloc: A,
 ) -> Result<(Tree, ScriptRoot), FetchedTreeError> {
+    let mut remaining = blaze_fetch::unpack::Limits::REAL.pack;
     let Some(commit) = git else {
-        let (files, submodules) = record_rows(view, "", alloc)?;
+        let (files, submodules) = record_rows(view, "", alloc, &mut remaining)?;
         let tree = mem_tree_with_submodules(files.iter().map(|(p, b)| (p.as_str(), b.as_slice())), submodules.iter().map(|(p, c)| (p.as_str(), *c)), dir, None);
         return Ok((tree, ScriptRoot::package()));
     };
     let root = ScriptRoot::git(dir).map_err(|error| FetchedTreeError::RepoDir { dir: error.dir.to_owned() })?;
-    let (mut files, mut unfilled) = record_rows(view, "", alloc)?;
+    if populated.len() > remaining.most_files as usize {
+        return Err(FetchedTreeError::Decode { path: dir.to_owned(), why: blaze_fetch::PackRefused::FilesOver { most: remaining.most_files } });
+    }
+    let (mut files, mut unfilled) = record_rows(view, "", alloc, &mut remaining)?;
     let mut used = vec![false; populated.len()];
     // Each round fills the gitlinks a record handed for their path covers; a filled record's
     // own gitlinks join `unfilled` for the next round. Bounded: each record is used once.
@@ -136,7 +141,7 @@ pub fn fetched_tree<A: core::alloc::Allocator + Copy>(
             return Err(FetchedTreeError::SubmoduleCommit { path, gitlink });
         }
         used[at] = true;
-        let (sub_files, sub_links) = record_rows(sub, &path, alloc)?;
+        let (sub_files, sub_links) = record_rows(sub, &path, alloc, &mut remaining)?;
         files.extend(sub_files);
         unfilled.extend(sub_links);
     }
@@ -153,10 +158,22 @@ fn record_rows<A: core::alloc::Allocator + Copy>(
     view: &blaze_fetch::PackView<'_>,
     prefix: &str,
     alloc: A,
+    remaining: &mut blaze_fetch::pack::Limits,
 ) -> Result<(Vec<(String, Vec<u8>)>, Vec<(String, [u8; 20])>), FetchedTreeError> {
+    // All populated submodules contribute to the same in-memory checkout.
+    let limits = blaze_fetch::unpack::Limits::REAL.pack;
+    let refuse = |why| FetchedTreeError::Decode { path: prefix.to_owned(), why };
+    let count = u32::try_from(view.len()).map_err(|_| refuse(blaze_fetch::PackRefused::FilesOver { most: limits.most_files }))?;
+    remaining.most_files = remaining.most_files.checked_sub(count)
+        .ok_or_else(|| refuse(blaze_fetch::PackRefused::FilesOver { most: limits.most_files }))?;
+    remaining.most_bytes = remaining.most_bytes.checked_sub(view.raw_data_len())
+        .ok_or_else(|| refuse(blaze_fetch::PackRefused::BytesOver { most: limits.most_bytes }))?;
     let under = |path: &str| if prefix.is_empty() { path.to_owned() } else { format!("{prefix}/{path}") };
     let (mut files, mut links) = (Vec::with_capacity(view.len()), Vec::new());
     for entry in view.entries() {
+        if prefix.len() + usize::from(!prefix.is_empty()) + entry.path.len() > usize::from(limits.most_path) {
+            return Err(refuse(blaze_fetch::PackRefused::PathOver { most: limits.most_path }));
+        }
         if entry.mode == blaze_fetch::Mode::Submodule {
             let commit = entry.submodule_commit().ok_or_else(|| FetchedTreeError::SubmoduleRow { path: under(entry.path) })?;
             links.push((under(entry.path), commit));
@@ -424,10 +441,11 @@ impl NodeRead {
     }
 
     fn observation(self, found: Option<&Node<'_>>) -> (&'static str, Option<ContentId>) {
-        let (prefix, read) = match (self, found) {
-            (Self::Stat, _) => ("stat:", TreeRead::Stat),
-            (Self::OpenDirectory, _) | (Self::Open, Some(Node::Folder(_))) => ("dir:", TreeRead::Listing),
-            (Self::Open | Self::Bytes, _) => ("file:", TreeRead::File),
+        let (prefix, read) = match self {
+            Self::Stat => ("stat:", TreeRead::Stat),
+            Self::OpenDirectory => ("dir:", TreeRead::Listing),
+            Self::Open if matches!(found, Some(Node::Folder(_))) => ("dir:", TreeRead::Listing),
+            Self::Open | Self::Bytes => ("file:", TreeRead::File),
         };
         (prefix, read.observed(found))
     }
@@ -499,7 +517,8 @@ impl Tree {
                 if meta.is_dir() {
                     return Ok(None);
                 }
-                crate::include_reads::read_artifact(&path).map(|bytes| Some(Cow::Owned(bytes)))
+                crate::include_reads::open_artifact(&path).and_then(|(file, meta)| read_input(file, &meta))
+                    .map(|bytes| Some(Cow::Owned(bytes)))
                     .map_err(|error| TreeFault::Io { path: PathBuf::from(rel), op: "read", error })
             }
             Tree::Mem { files, .. } => {
@@ -527,6 +546,9 @@ impl Tree {
                         if real.as_path() == root.path() && !served_at_root(root, name.as_encoded_bytes())? {
                             continue;
                         }
+                        if entries.len() >= MAX_DIRECTORY_ENTRIES {
+                            return Err(fault("list", std::io::Error::new(std::io::ErrorKind::InvalidData, format!("directory exceeds {MAX_DIRECTORY_ENTRIES} entries"))));
+                        }
                         let kind = entry.file_type().map_err(|error| fault("stat a directory entry of", error))?;
                         let is_dir = if kind.is_symlink() {
                             let child = Path::new(rel).join(&name);
@@ -539,7 +561,8 @@ impl Tree {
                     entries.sort_by(|a, b| a.0.cmp(&b.0));
                     return Ok(Some(Node::Folder(entries)));
                 }
-                let bytes = crate::include_reads::read_artifact(&real).map_err(|error| fault("read", error))?;
+                let bytes = crate::include_reads::open_artifact(&real).and_then(|(file, meta)| read_input(file, &meta))
+                    .map_err(|error| fault("read", error))?;
                 Ok(Some(Node::File(Cow::Owned(bytes))))
             }
             Tree::Mem { files, submodules, .. } => {
@@ -1097,7 +1120,7 @@ impl ScriptSandbox {
                 self.c_states.len() - 1
             }
         };
-        let state = u32::try_from(state).expect("snap_out: fewer states than spawns, and spawns are counted in u32");
+        let state = u32::try_from(state).map_err(|_| self.refuse(Refusal::OutDir("too many deferred OUT_DIR snapshots".into())))?;
         self.c_snapped = Some((self.out.edits(), state));
         Ok(state)
     }
@@ -1176,7 +1199,9 @@ impl ScriptSandbox {
         let opened = at.checked_sub(ROOT_FD + 1).and_then(|at| self.opened.get(at as usize)).and_then(Option::as_ref);
         match opened {
             Some(Opened::Ro { entries: Some(_), folder, .. }) => {
-                let mut joined = Vec::with_capacity(folder.len() + 1 + path.len());
+                let len = folder.len().checked_add(1).and_then(|n| n.checked_add(path.len())).ok_or(Errno::OVERFLOW)?;
+                let mut joined = Vec::new();
+                joined.try_reserve_exact(len).map_err(|_| Errno::NOMEM)?;
                 joined.extend_from_slice(folder);
                 joined.push(b'/');
                 joined.extend_from_slice(path);
@@ -1185,18 +1210,6 @@ impl ScriptSandbox {
             Some(_) => Err(Errno::NOTDIR),
             None => Err(Errno::BADF),
         }
-    }
-
-    fn slot(&mut self, opened: Opened) -> u32 {
-        let slot = match self.opened.iter().position(Option::is_none) {
-            Some(slot) => slot,
-            None => {
-                self.opened.push(None);
-                self.opened.len() - 1
-            }
-        };
-        self.opened[slot] = Some(opened);
-        ROOT_FD + 1 + slot as u32
     }
 
     /// `OUT_DIR`'s entries under `dir`, sorted.
@@ -1276,16 +1289,32 @@ impl ScriptSandbox {
 
     /// `path_rename`, within `OUT_DIR`.
     pub fn rename(&mut self, at: u32, from: &[u8], to_at: u32, to: &[u8]) -> Answer<()> {
-        let (from, to) = match (self.from(at, from), self.from(to_at, to)) {
-            (Ok(from), Ok(to)) => (from, to),
-            (Err(errno), _) | (_, Err(errno)) => return Ok(Err(errno)),
+        let from = match self.from(at, from) {
+            Ok(path) => path,
+            Err(errno) => return Ok(Err(errno)),
         };
-        let (from, to) = match (self.place(&from)?, self.place(&to)?) {
-            (Place::Out(from), Place::Out(to)) if !from.is_empty() && !to.is_empty() => (from, to),
-            (Place::Work(rel), _) | (_, Place::Work(rel)) => return Err(self.work_write(&rel)),
-            (Place::Dep { mount, rel }, _) | (_, Place::Dep { mount, rel }) => return Err(self.dep_write(mount, &rel)),
-            (Place::Out(_) | Place::Above(_) | Place::Ancestor(_), Place::Out(_) | Place::Above(_) | Place::Ancestor(_)) => return Ok(Err(Errno::PERM)),
+        let to = match self.from(to_at, to) {
+            Ok(path) => path,
+            Err(errno) => return Ok(Err(errno)),
         };
+        let (from, to) = (self.place(&from)?, self.place(&to)?);
+        // A workspace write takes precedence over a dependency write at either end.
+        for place in [&from, &to] {
+            if let Place::Work(rel) = place {
+                return Err(self.work_write(rel));
+            }
+        }
+        for place in [&from, &to] {
+            if let Place::Dep { mount, rel } = place {
+                return Err(self.dep_write(*mount, rel));
+            }
+        }
+        let (Place::Out(from), Place::Out(to)) = (from, to) else {
+            return Ok(Err(Errno::PERM));
+        };
+        if from.is_empty() || to.is_empty() {
+            return Ok(Err(Errno::PERM));
+        }
         let Some(Some(_)) = self.out.get(&from) else {
             // A folder is not renamed: no script of tempo's renames one.
             return Ok(Err(if self.out.contains_key(&from) { Errno::NOTSUP } else { Errno::NOENT }));
@@ -1352,17 +1381,17 @@ impl ScriptSandbox {
 
     pub(crate) fn stdout_write(&mut self, bytes: &[u8]) -> Result<(), Stop> {
         let limits = self.script.limits;
-        if self.stdout.len() as u64 + bytes.len() as u64 > limits.output {
+        if self.stdout.len().checked_add(bytes.len()).is_none_or(|n| n > isize::MAX as usize || n as u64 > limits.output) {
             return Err(self.refuse(Refusal::Output(format!("printed more than {} bytes", limits.output))));
         }
         for &byte in bytes {
             if byte == b'\n' {
                 self.line = 0;
             } else {
-                self.line += 1;
-                if self.line > limits.line {
+                if self.line >= limits.line {
                     return Err(self.refuse(Refusal::Output(format!("printed a line longer than {} bytes", limits.line))));
                 }
+                self.line += 1;
             }
         }
         self.stdout.extend_from_slice(bytes);
@@ -1603,12 +1632,26 @@ impl ScriptSandbox {
         };
         let argv: Vec<&str> = spawned.argv.iter().map(String::as_str).collect();
         let mut text = String::new();
-        blaze_build_script::c_tasks::rooted(&argv, &cwd, &mut text).expect("script_sandbox: writing to a String does not fail");
+        // Each relative argument can repeat the entire working directory.
+        struct Request<'a>(&'a mut String, u64);
+        impl core::fmt::Write for Request<'_> {
+            fn write_str(&mut self, part: &str) -> core::fmt::Result {
+                self.1 = self.1.checked_sub(part.len() as u64).ok_or(core::fmt::Error)?;
+                self.0.try_reserve(part.len()).map_err(|_| core::fmt::Error)?;
+                self.0.push_str(part);
+                Ok(())
+            }
+        }
+        let limit = self.script.limits.memory;
+        blaze_build_script::c_tasks::rooted(&argv, &cwd, &mut Request(&mut text, limit))
+            .map_err(|_| self.refuse(Refusal::Output(format!("cannot store a deferred command within {limit} bytes"))))?;
         // A process tree runs later with the folder and environment it was spawned with
         // (outputs.rs `CTree`): `configure` reads CC, CFLAGS and the rest.
         if blaze_build_script::c_tasks::is_tree(program) {
             let env = crate::spawn_route::child_env(&self.script.env, spawned);
-            self.c_trees.push((self.c_requests.len() as u32, cwd, env));
+            let index = u32::try_from(self.c_requests.len())
+                .map_err(|_| self.refuse(Refusal::Output("too many deferred commands".into())))?;
+            self.c_trees.push((index, cwd, env));
         }
         self.c_requests.push((text, state));
         self.deliver(program, spawned.modes, 0, &[], &[])
@@ -1878,6 +1921,9 @@ impl GitFiles for GitView<'_> {
             let start = into.len();
             use std::io::Read as _;
             let read = crate::include_reads::open_artifact(&path).and_then(|(file, meta)| {
+                if meta.len() > MAX_INPUT_BYTES {
+                    return Err(std::io::Error::from(std::io::ErrorKind::InvalidData));
+                }
                 let mut file = file.take(meta.len().saturating_add(1));
                 let mut chunk = [0u8; 16 << 10];
                 loop {
@@ -1918,7 +1964,7 @@ impl GitFiles for GitView<'_> {
             Tree::Dir(root) => {
                 let Some(path) = self.inside(root, rel) else { return false };
                 // The last part is not followed either: a link here is not a file.
-                let (file, _) = match crate::include_reads::open_artifact(&path) {
+                let (file, meta) = match crate::include_reads::open_artifact(&path) {
                     Ok(opened) => opened,
                     Err(error) if missing(&error) => return false,
                     Err(_) => {
@@ -1927,10 +1973,19 @@ impl GitFiles for GitView<'_> {
                     }
                 };
                 let start = into.len();
-                if into.try_reserve(len).is_err() {
+                if len as u64 > MAX_INPUT_BYTES {
+                    self.fault.get_or_insert(git::Refused::CannotAnswerYet);
                     return false;
                 }
-                into.resize(start + len, 0);
+                if at.checked_add(len as u64).is_none_or(|end| end > meta.len()) {
+                    return false;
+                }
+                if into.try_reserve(len).is_err() {
+                    self.fault.get_or_insert(git::Refused::CannotAnswerYet);
+                    return false;
+                }
+                let Some(end) = start.checked_add(len) else { return false };
+                into.resize(end, 0);
                 #[cfg(unix)]
                 let read_ok = {
                     use std::os::unix::fs::FileExt;
@@ -2101,6 +2156,10 @@ impl GitFiles for GitView<'_> {
             };
             let start = into.len();
             for entry in dir {
+                if into.len() - start >= MAX_DIRECTORY_ENTRIES {
+                    self.fault.get_or_insert(git::Refused::CannotAnswerYet);
+                    return;
+                }
                 let Ok(entry) = entry else {
                     self.fault.get_or_insert(git::Refused::CannotAnswerYet);
                     return;
@@ -2170,10 +2229,10 @@ impl System for ScriptSandbox {
                 return Ok(Ok(bytes.len()));
             }
             2 => {
-                self.stderr.extend_from_slice(bytes);
-                if self.stderr.len() > STDERR_TAIL {
-                    self.stderr.drain(..self.stderr.len() - STDERR_TAIL);
-                }
+                let tail = &bytes[bytes.len().saturating_sub(STDERR_TAIL)..];
+                let discard = self.stderr.len().saturating_sub(STDERR_TAIL - tail.len());
+                self.stderr.drain(..discard);
+                self.stderr.extend_from_slice(tail);
                 return Ok(Ok(bytes.len()));
             }
             _ => {}
@@ -2278,45 +2337,54 @@ impl System for ScriptSandbox {
                         Opened::Ro { bytes: bytes.into_owned(), pos: 0, entries: None, folder: Vec::new() }
                     }
                 };
-                Ok(Ok(self.slot(opened)))
+                crate::vfs::insert(&mut self.opened, opened)
             }
             Place::Above(entry) => {
                 if writes {
                     return Err(self.refuse(Refusal::Path("wrote above OUT_DIR, outside it".to_owned())));
                 }
-                Ok(Ok(self.slot(Opened::Ro { bytes: Vec::new(), pos: 0, entries: Some(vec![(entry, Filetype::Directory)]), folder: path.to_vec() })))
+                crate::vfs::insert(&mut self.opened, Opened::Ro { bytes: Vec::new(), pos: 0, entries: Some(vec![(entry, Filetype::Directory)]), folder: path.to_vec() })
             }
             Place::Dep { mount, rel } => self.dep_open(mount, rel, path, how),
             Place::Ancestor(entries) => self.ancestor_open(entries, path, writes),
             Place::Out(rel) => {
-                match self.out.get(&rel) {
+                let create = match self.out.get(&rel) {
                     Some(None) => {
                         if writes && !how.directory() {
                             return Ok(Err(Errno::ISDIR));
                         }
                         let entries = self.out_listing(&rel);
-                        return Ok(Ok(self.slot(Opened::Ro { bytes: Vec::new(), pos: 0, entries: Some(entries), folder: path.to_vec() })));
+                        return crate::vfs::insert(&mut self.opened, Opened::Ro { bytes: Vec::new(), pos: 0, entries: Some(entries), folder: path.to_vec() });
                     }
                     Some(Some(_)) if how.create() && how.exclusive() => return Ok(Err(Errno::EXIST)),
                     Some(Some(_)) if how.directory() => return Ok(Err(Errno::NOTDIR)),
-                    Some(Some(_)) => {}
+                    Some(Some(_)) => false,
                     None if !how.create() => return Ok(Err(Errno::NOENT)),
                     None => {
                         if !self.out_parent_exists(&rel) {
                             return Ok(Err(Errno::NOENT));
                         }
                         self.count_file(&rel)?;
-                        self.out.edit().insert(rel.clone(), Some(Vec::new()));
+                        true
                     }
-                }
-                if how.truncate() {
-                    if let Some(Some(bytes)) = self.out.edit().get_mut(&rel) {
-                        self.out_bytes -= bytes.len() as u64;
-                        bytes.clear();
-                    }
-                }
+                };
+                // A failed descriptor allocation must leave OUT_DIR unchanged.
                 let write = how.write() || how.append();
-                Ok(Ok(self.slot(Opened::Out { path: rel, pos: 0, append: how.append(), write })))
+                let opened = |path| Opened::Out { path, pos: 0, append: how.append(), write };
+                if !create && !how.truncate() {
+                    return crate::vfs::insert(&mut self.opened, opened(rel));
+                }
+                let fd = match crate::vfs::insert(&mut self.opened, opened(rel.clone()))? {
+                    Ok(fd) => fd,
+                    Err(errno) => return Ok(Err(errno)),
+                };
+                if create {
+                    self.out.edit().insert(rel, Some(Vec::new()));
+                } else if let Some(Some(bytes)) = self.out.edit().get_mut(&rel) {
+                    self.out_bytes -= bytes.len() as u64;
+                    bytes.clear();
+                }
+                Ok(Ok(fd))
             }
         }
     }
@@ -2354,7 +2422,8 @@ impl System for ScriptSandbox {
     fn dir_entry(&mut self, fd: u32, cookie: u64) -> Answer<Option<Dirent<'_>>> {
         let Some(file) = vfs::opened(&mut self.opened, fd) else { return Ok(Err(Errno::BADF)) };
         let Opened::Ro { entries: Some(entries), .. } = file else { return Ok(Err(Errno::NOTDIR)) };
-        Ok(Ok(entries.get(cookie as usize).map(|(name, filetype)| Dirent { ino: 0, filetype: *filetype, name })))
+        let Ok(index) = usize::try_from(cookie) else { return Ok(Ok(None)) };
+        Ok(Ok(entries.get(index).map(|(name, filetype)| Dirent { ino: 0, filetype: *filetype, name })))
     }
 
     fn poll_oneoff(&mut self) -> Stop {

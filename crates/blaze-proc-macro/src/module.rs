@@ -238,7 +238,7 @@ impl<'l, 'a, A: core::alloc::Allocator + Copy> LockedPackages<'l, 'a, A> {
                 version.0.clear();
                 format_into(&mut version.0, format_args!("{}", package.version));
                 let pin: &str = match (&package.checksum, &package.source) {
-                    (Checksum::Sha256(sum), _) => sum.as_str(),
+                    (Checksum::Sha256(sum), LockSource::Path | LockSource::Registry { .. } | LockSource::Git { .. }) => sum.as_str(),
                     (Checksum::Absent, LockSource::Path) => {
                         match path_pin(id)? {
                             Some(files_sha256) => {
@@ -422,8 +422,10 @@ fn stream_file_into_hasher(
         match reader.read(chunk) {
             Ok(0) => break,
             Ok(n) => {
-                let Some(slice) = chunk.get(..n) else { break };
-                total = total.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+                let slice = chunk.get(..n).ok_or_else(|| IoError::new(ErrorKind::InvalidData, "invalid package read length"))?;
+                let len = u64::try_from(n).map_err(|error| IoError::new(ErrorKind::InvalidData, error))?;
+                total = total.checked_add(len)
+                    .ok_or_else(|| IoError::new(ErrorKind::InvalidData, "package file size overflow"))?;
                 if total > expected_len {
                     return Err(IoError::new(
                         ErrorKind::InvalidData,
@@ -732,7 +734,7 @@ pub fn deps_with_unit_features<S: AsRef<str>, D: AsRef<str>, A: core::alloc::All
             visit_unit(&mut row.0, u, &mut visited, &mut stack)?;
             row.0.push(' ');
             match (&pkg.checksum, &pkg.source) {
-                (Checksum::Sha256(sum), _) => {
+                (Checksum::Sha256(sum), LockSource::Path | LockSource::Registry { .. } | LockSource::Git { .. }) => {
                     format_into(&mut row.0, format_args!("checksum:{} {}", sum.as_str(), pkg.source_text.as_str()));
                 }
                 (Checksum::Absent, LockSource::Path) => {
@@ -918,7 +920,7 @@ impl ModuleRecord {
     /// any other I/O error is returned explicitly (Rule 3).
     pub fn exec_tier(&self) -> Result<ProcMacroExecTier, std::io::Error> {
         let path = self.dir.join(SAFETY_MARKER_FILE);
-        match std::fs::read_to_string(&path) {
+        match module_text(&path, 4096) {
             Ok(text) => Ok(classify_safety_marker(&text)),
             Err(err) if err.kind() == ErrorKind::NotFound => Ok(ProcMacroExecTier::ConfinedWorker),
             Err(err) => Err(err),
@@ -998,24 +1000,44 @@ fn native_dylib_filename() -> &'static str {
     }
 }
 
+fn module_text(path: &Path, limit: u64) -> Result<String, IoError> {
+    let (file, meta) = crate::include_reads::open_artifact(path)?;
+    if meta.len() > limit {
+        return Err(IoError::new(ErrorKind::InvalidData, "module metadata exceeds size limit"));
+    }
+    String::from_utf8(crate::include_reads::read_bytes(file, &meta)?)
+        .map_err(|error| IoError::new(ErrorKind::InvalidData, error.utf8_error()))
+}
+
+fn module_digest(dir: &Path, key: &str, name: &str, version: &str) -> Result<String, ModuleError> {
+    for file in ["dylib-sha256", "module-sha256", "wasm-sha256"] {
+        let path = dir.join(file);
+        match module_text(&path, 4096) {
+            Ok(held) => {
+                if file == "dylib-sha256" {
+                    let native = dir.join(native_dylib_filename());
+                    match crate::include_reads::open_artifact(&native) {
+                        Ok(_) => {}
+                        Err(error) if error.kind() == ErrorKind::NotFound => continue,
+                        Err(error) => return Err(io_err(&native, error)),
+                    }
+                }
+                return Ok(held.trim().to_owned());
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(io_err(&path, error)),
+        }
+    }
+    Err(ModuleError::Missing { name: name.to_owned(), version: version.to_owned(), key: key.to_owned() })
+}
+
 /// Whether `store` holds `id`'s module, by its key: returns `(key, sha256_hex)`.
 pub fn find_module(store: &Path, id: &CrateId<'_>) -> Result<(String, String), ModuleError> {
     let key = module_key(id);
     let dir = store.join("proc-macro/modules").join(&key);
     verify_includes(&dir)?;
-    let dylib_digest = dir.join("dylib-sha256");
-    if let Ok(held) = std::fs::read(&dylib_digest) {
-        if dir.join(native_dylib_filename()).is_file() {
-            return Ok((key, String::from_utf8_lossy(&held).trim().to_owned()));
-        }
-    }
-    let module_digest = dir.join("module-sha256");
-    let path = if module_digest.is_file() { module_digest } else { dir.join("wasm-sha256") };
-    match std::fs::read(&path) {
-        Ok(held) => Ok((key, String::from_utf8_lossy(&held).trim().to_owned())),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(ModuleError::Missing { name: id.name.to_owned(), version: id.version.to_owned(), key }),
-        Err(error) => Err(ModuleError::Io { path, error }),
-    }
+    let held = module_digest(&dir, &key, id.name, id.version)?;
+    Ok((key, held))
 }
 
 /// The record of `id` in `store`.
@@ -1028,29 +1050,16 @@ pub fn read_module(store: &Path, id: &CrateId<'_>) -> Result<ModuleRecord, Modul
 /// in the same command.
 pub fn read_module_by_key(store: &Path, key: String, name: &str, version: &str) -> Result<ModuleRecord, ModuleError> {
     let dir = store.join("proc-macro/modules").join(&key);
-    let native_path = dir.join(native_dylib_filename());
-    let is_native = dir.join("dylib-sha256").is_file() && native_path.is_file();
-    let has_module_digest = dir.join("module-sha256").is_file();
-    let has_wasm_digest = dir.join("wasm-sha256").is_file();
-    if !is_native && !has_module_digest && !has_wasm_digest {
-        return Err(ModuleError::Missing { name: name.to_owned(), version: version.to_owned(), key });
-    }
+    let held = module_digest(&dir, &key, name, version)?;
     verify_includes(&dir)?;
-    let read = |file: &str| -> Result<Vec<u8>, ModuleError> {
+    let text = |file: &str, limit: u64| -> Result<String, ModuleError> {
         let path = dir.join(file);
-        std::fs::read(&path).map_err(|error| ModuleError::Io { path, error })
+        module_text(&path, limit).map_err(|error| ModuleError::Io { path, error })
     };
-    let text = |file: &str| -> Result<String, ModuleError> { Ok(String::from_utf8_lossy(&read(file)?).into_owned()) };
-    let digest_name = if is_native {
-        "dylib-sha256"
-    } else if has_module_digest {
-        "module-sha256"
-    } else {
-        "wasm-sha256"
-    };
-    let held = text(digest_name)?.trim().to_owned();
     let mut macros = Vec::new();
-    for line in text("macros")?.lines() {
+    // Bound both the serialized catalog and the number of owned names it expands into.
+    let mut names_left = 65_536usize;
+    for line in text("macros", 8 * 1024 * 1024)?.lines() {
         let bad = || ModuleError::Macros { key: key.clone(), line: line.to_owned() };
         let mut parts = line.split(' ');
         let index = parts.next().ok_or_else(bad)?.parse().map_err(|_| bad())?;
@@ -1060,11 +1069,17 @@ pub fn read_module_by_key(store: &Path, key: String, name: &str, version: &str) 
             Some("bang") => ProcKind::FnLike,
             Some(_) | None => return Err(bad()),
         };
-        let macro_name = parts.next().filter(|it| !it.is_empty()).ok_or_else(bad)?.to_owned();
-        let helpers = parts.next().unwrap_or("").split(',').filter(|it| !it.is_empty()).map(str::to_owned).collect();
+        let macro_name = parts.next().filter(|it| !it.is_empty()).ok_or_else(bad)?;
+        let helpers = parts.next().unwrap_or("").split(',').filter(|it| !it.is_empty());
+        if parts.next().is_some() {
+            return Err(bad());
+        }
+        names_left = names_left.checked_sub(1 + helpers.clone().count()).ok_or_else(bad)?;
+        let macro_name = macro_name.to_owned();
+        let helpers = helpers.map(str::to_owned).collect();
         macros.push(Exported { index, kind, name: macro_name, helpers });
     }
-    let decls = text("decls")?.trim().to_owned();
+    let decls = text("decls", 4096)?.trim().to_owned();
     Ok(ModuleRecord { key, name: name.to_owned(), version: version.to_owned(), wasm_sha256: held, macros, decls, dir, compiled: store.join(COMPILED_DIR) })
 }
 

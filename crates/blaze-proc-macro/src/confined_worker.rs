@@ -660,12 +660,11 @@ impl ConfinedWorkerPool {
 
             match tag {
                 WorkerTag::Dispatch => {
-                    let reply_len = dispatch_from_host(call_ctx, &req);
+                    dispatch_from_host(call_ctx, &req);
                     let send_res = if call_ctx.stop.is_some() {
                         worker.send_frame(HostTag::Abort, &[], started_at, deadline)
                     } else {
-                        let reply_bytes = &call_ctx.reply[..reply_len.min(call_ctx.reply.len())];
-                        worker.send_frame(HostTag::DispatchReply, reply_bytes, started_at, deadline)
+                        worker.send_frame(HostTag::DispatchReply, &call_ctx.reply, started_at, deadline)
                     };
                     call_ctx.reply.clear();
                     if let Err(why) = send_res {
@@ -701,9 +700,15 @@ impl ConfinedWorkerPool {
                 }
                 WorkerTag::EnvVar => {
                     let mut reply = Vec::new();
+                    if req.len() > blaze_comptime::WireLimits::SHIPPED.most_name as usize {
+                        call_ctx.stop = Some(Stop(format!("environment variable name of {} bytes exceeds wire limit", req.len())));
+                    }
                     if call_ctx.stop.is_none() {
                         match core::str::from_utf8(&req) {
                             Ok(name_str) => match call_ctx.sandbox.var(name_str) {
+                                Ok(Some(val)) if val.len() > MAX_FRAME_BYTES - 2 => {
+                                    call_ctx.stop = Some(Stop("environment variable value exceeds IPC frame limit".to_owned()));
+                                }
                                 Ok(Some(val)) => {
                                     reply.push(1u8);
                                     reply.extend_from_slice(val.as_bytes());
@@ -739,14 +744,18 @@ impl ConfinedWorkerPool {
                     }
                 }
                 WorkerTag::CurrentDir => {
-                    let mut reply = Vec::new();
-                    if call_ctx.stop.is_none() {
-                        let dir = call_ctx.sandbox.track_cwd();
-                        reply.push(1u8);
-                        reply.extend_from_slice(dir.as_bytes());
-                    } else {
-                        reply.push(0u8);
+                    if !req.is_empty() {
+                        call_ctx.stop = Some(Stop("unexpected payload in CurrentDir request".to_owned()));
+                        break;
                     }
+                    let dir = call_ctx.sandbox.track_cwd();
+                    if dir.len() > MAX_FRAME_BYTES - 2 {
+                        call_ctx.stop = Some(Stop("current directory exceeds IPC frame limit".to_owned()));
+                        break;
+                    }
+                    let mut reply = Vec::with_capacity(1 + dir.len());
+                    reply.push(1u8);
+                    reply.extend_from_slice(dir.as_bytes());
                     let send_res = if call_ctx.stop.is_some() {
                         worker.send_frame(HostTag::Abort, &[], started_at, deadline)
                     } else {
@@ -763,7 +772,9 @@ impl ConfinedWorkerPool {
                 WorkerTag::ComptimeFrame => {
                     let rc = handle_comptime_frame(call_ctx, &req);
                     let mut reply = Vec::new();
-                    if rc == 0 {
+                    if rc == 0 && call_ctx.comptime_reply.0.len() > MAX_FRAME_BYTES - 2 {
+                        call_ctx.stop = Some(Stop("comptime reply exceeds IPC frame limit".to_owned()));
+                    } else if rc == 0 {
                         reply.push(1u8);
                         reply.extend_from_slice(call_ctx.comptime_reply.0.as_slice());
                     } else {
@@ -1274,7 +1285,7 @@ unsafe extern "C" fn worker_cb_reply(ctx_ptr: *mut u8, into: *mut u8) {
     // SAFETY: The serial callback has exclusive access to the live WorkerCallCtx in run_worker_main.
     let ctx = unsafe { &mut *ctx_ptr.cast::<WorkerCallCtx>() };
     if !ctx.reply_buf.is_empty() {
-        if into.is_null() {
+        if into.is_null() || (into as usize).checked_add(ctx.reply_buf.len()).is_none() {
             ctx.aborted = true;
         } else {
             // SAFETY: The guest provides disjoint storage of the size returned by dispatch.
@@ -1300,7 +1311,11 @@ unsafe extern "C" fn worker_cb_output(ctx_ptr: *mut u8, bytes: *const u8, len: u
         ctx.aborted = true;
         return;
     };
-    drop(ctx.request(WorkerTag::Output, slice, HostTag::OutputAck));
+    if let Some(ack) = ctx.request(WorkerTag::Output, slice, HostTag::OutputAck) {
+        if !ack.is_empty() {
+            ctx.aborted = true;
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -1317,6 +1332,10 @@ unsafe extern "C" fn worker_cb_env_var(
     // SAFETY: The serial callback has exclusive access to the live WorkerCallCtx in run_worker_main.
     let ctx = unsafe { &mut *ctx_ptr.cast::<WorkerCallCtx>() };
     if ctx.aborted {
+        return -1;
+    }
+    if len > blaze_comptime::WireLimits::SHIPPED.most_name as usize {
+        ctx.aborted = true;
         return -1;
     }
     // SAFETY: The guest keeps the name buffer immutable and live for this callback.
@@ -1339,7 +1358,9 @@ unsafe extern "C" fn worker_cb_env_var(
     };
     // SAFETY: Guest guarantees a writable buffer of capacity bytes.
     let n = unsafe { crate::host::write_sized_reply(None, into, capacity, &val) };
-    if val.len() > capacity {
+    if n < 0 {
+        ctx.aborted = true;
+    } else if val.len() > capacity {
         ctx.cached_env = Some((key, val));
     }
     n
@@ -1356,11 +1377,14 @@ unsafe extern "C" fn worker_cb_current_dir(ctx_ptr: *mut u8, into: *mut u8, capa
         return -1;
     }
     let Some(val) = ctx.cached_cwd.take().or_else(|| ctx.value(WorkerTag::CurrentDir, &[], HostTag::CurrentDirReply)) else {
+        ctx.aborted = true;
         return -1;
     };
     // SAFETY: Guest guarantees a writable buffer of capacity bytes.
     let n = unsafe { crate::host::write_sized_reply(None, into, capacity, &val) };
-    if val.len() > capacity {
+    if n < 0 {
+        ctx.aborted = true;
+    } else if val.len() > capacity {
         ctx.cached_cwd = Some(val);
     }
     n

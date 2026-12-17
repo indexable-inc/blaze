@@ -235,8 +235,8 @@ impl TextOrigin {
             1 => TextOrigin::AttrArgs(value),
             2 => TextOrigin::Def(value),
             3 => TextOrigin::Params(value),
-            4 => TextOrigin::Made,
-            5 => TextOrigin::InputRewritten,
+            4 if value == 0 => TextOrigin::Made,
+            5 if value == 0 => TextOrigin::InputRewritten,
             _ => return None,
         })
     }
@@ -289,7 +289,7 @@ pub fn align_suffix<'a>(item: &TokenStream<'_>, written: &TokenStream<'_>, alloc
             break;
         }
         // Fits: a stream's length is a u32 (its tables are u32-indexed, `StreamError::TooLarge`).
-        out[i - 1] = Some((j - 1) as u32);
+        out[i - 1] = Some(crate::tokens::index(j - 1));
         i -= 1;
         j -= 1;
     }
@@ -379,6 +379,7 @@ impl<'a> OriginColumn<'a> {
     /// Adds the next token's row: `start..end` in the text, at or after the last row's end (so
     /// a nonempty place is never kept twice).
     pub fn push(&mut self, start: usize, end: usize, origin: TextOrigin, mark: Option<TextMark>) -> Result<(), ColumnError> {
+        place32(self.rows().len() + 1)?;
         let (start, end) = (place32(start)?, place32(end)?);
         let (previous_start, previous_end) = self.rows().last().map_or((0, 0), |r| (r.start, r.end));
         if start < previous_end || end < start {
@@ -516,7 +517,7 @@ impl<'s> OriginsRef<'s> {
             }
             (previous_start, previous_end) = (start, end);
             let tag = u32_at(column.rows, i * ROW + 8);
-            if TextOrigin::of_tag(tag, 0).is_none() {
+            if TextOrigin::of_tag(tag, u32_at(column.rows, i * ROW + 12)).is_none() {
                 return Err(ColumnError::Tag { row: place32(i)?, tag });
             }
             let index = u32_at(column.rows, i * ROW + 16);
@@ -539,6 +540,7 @@ impl<'s> OriginsRef<'s> {
         self.rows.is_empty()
     }
 
+    /// Requires `i < self.len()`.
     pub fn row(&self, i: usize) -> OriginRow {
         let at = i * ROW;
         let word = |k: usize| u32_at(self.rows, at + 4 * k);
@@ -550,6 +552,9 @@ impl<'s> OriginsRef<'s> {
     /// Row `i`'s mark: what a path whose first segment is this token resolves by (drive.md, "A
     /// token keeps its mark"). `None`: as written at the call.
     pub fn mark(&self, i: usize) -> Option<TextMark> {
+        if i >= self.len() {
+            return None;
+        }
         let index = u32_at(self.rows, i * ROW + 16);
         if index == NO_MARK {
             return None;

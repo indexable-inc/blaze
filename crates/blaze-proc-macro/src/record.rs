@@ -43,13 +43,19 @@ use crate::module::Exported;
 /// whose end is not its body's seal is a crash's torn write (a publish is not synced: records
 /// are derived, remade by a rerun), read as a miss and replaced by the next put.
 const SEAL: &str = "blaze expansion record seal 1";
-const SEAL_LEN: usize = 32;
+pub(crate) const SEAL_LEN: usize = 32;
+// Per-file storage budgets include the seal. Crate tables use 64-bit offsets
+// and can legitimately span more than 4 GiB.
+pub(crate) const MAX_RECORD: u64 = 512 << 20;
+const MAX_TABLE: u64 = 8 << 30;
+const MAX_DIAGNOSTICS: usize = 1 << 22;
+const MAX_MESSAGES: usize = 1 << 28;
 
 /// Verifies a sealed record file's trailing [`SEAL`] and returns its unsealed body bytes, or
 /// `None` if the file is truncated or its seal does not match.
 pub fn unseal_record(bytes: &[u8]) -> Option<&[u8]> {
     let body_len = bytes.len().checked_sub(SEAL_LEN)?;
-    let (body, seal) = bytes.split_at_checked(body_len)?;
+    let (body, seal) = bytes.split_at(body_len);
     (ContentId::of(SEAL, body).0 == seal).then_some(body)
 }
 
@@ -59,6 +65,8 @@ const RECORD_BUDGET: Duration = Duration::from_secs(60);
 
 /// What a read of a record's file found ([`OnDir::read`]).
 enum Held {
+    /// Too large to read. A malformed boot voucher cannot vouch for a table.
+    Oversized,
     /// No file under the name.
     Absent,
     /// A single read supplied all bytes.
@@ -139,12 +147,11 @@ impl OnDir {
         Ok(Some((bytes, body_len)))
     }
 
-    /// The bytes at `name`, in a buffer of the file's own length (no frame, no fixed block: a
-    /// file of any length is read): [`Held::Absent`] when nothing is there.
+    /// The bytes at `name`, bounded before allocation. [`Held::Absent`] when nothing is there.
     ///
     /// Accumulate short reads until EOF or the extra byte proves growth. Preserve whether
     /// the bytes came from a single read for the table's boot voucher.
-    fn read(&self, name: &RecordName) -> Result<Held, FilesError> {
+    fn read(&self, name: &RecordName, max: u64) -> Result<Held, FilesError> {
         let cx = self.cx(name)?;
         let file = match self.dir.open_read(&cx, &Self::path(name)?) {
             Ok(file) => file,
@@ -152,6 +159,7 @@ impl OnDir {
             Err(error) => return Err(FilesError::Effect(error)),
         };
         let len = match file.len(&cx) {
+            Ok(len) if len > max => return Ok(Held::Oversized),
             Ok(len) => usize::try_from(len).map_err(|_| FilesError::Stopped { name: *name })?,
             Err(error) if error.kind == FsKind::NotFound => return Ok(Held::Absent),
             Err(error) => return Err(FilesError::Effect(error)),
@@ -214,7 +222,7 @@ impl OnDir {
         let result = self.cx(name).and_then(|cx| {
             // For ordinary records, a file too large for the read buffer is an error.
             // Only probe records have a format limit above which they are invalid.
-            let max = limit.unwrap_or((isize::MAX as u64) - 1);
+            let max = limit.unwrap_or(MAX_RECORD);
             let held = guard.read_bounded(&cx, &Self::path(name)?, max, single_read_plant, alloc).map_err(FilesError::Effect)?;
             match held {
                 bstd::fs::BoundedRead::Absent => {}
@@ -312,7 +320,7 @@ fn split_abs_root<'a>(abs: &'a str, buf: &'a mut [u8; 4096]) -> Option<(&'a str,
         && bytes[1] == b':'
         && matches!(bytes[2], b'\\' | b'/')
     {
-        let (root, tail) = abs.split_at_checked(3)?;
+        let (root, tail) = abs.split_at(3);
         let rest = tail.trim_matches(['/', '\\']);
         if !rest.contains('\\') {
             return Some((root, rest));
@@ -740,6 +748,9 @@ impl DirStore {
     #[cfg(feature = "runtime")]
     pub(crate) fn put_c_probe(&self, key: &ContentId, bytes: &[u8]) -> Result<(), FilesError> {
         let name = Self::named(b"c-probe/", key);
+        if bytes.len() as u64 > crate::probe_clang::MAX_RECORD_BYTES - SEAL_LEN as u64 {
+            return Err(FilesError::Stopped { name });
+        }
         let frame = blaze_mem::Frame::new(blaze_mem::Tag::Other).map_err(|_| FilesError::Stopped { name })?;
         let erased = blaze_own::Erased::new(&frame);
         let alloc = erased.handle();
@@ -780,7 +791,8 @@ impl DirStore {
 
     /// The record at `name`, its seal checked: `None` when absent or torn.
     fn get_at(&self, name: RecordName) -> Result<Option<Vec<u8>>, FilesError> {
-        let mut bytes = match self.files.read(&name)? {
+        let mut bytes = match self.files.read(&name, MAX_RECORD)? {
+            Held::Oversized => return Err(FilesError::Stopped { name }),
             Held::Absent => return Ok(None),
             Held::Whole(bytes) | Held::Split(bytes) => bytes,
             // A record of this store is written once and never by other bytes (`put`), so a
@@ -803,7 +815,11 @@ impl DirStore {
         if let Some(held) = self.get_at(name)? {
             return if held == bytes { Ok(()) } else { Err(FilesError::OtherBytes { name }) };
         }
-        let mut whole = Vec::with_capacity(bytes.len() + SEAL_LEN);
+        if bytes.len() as u64 > MAX_RECORD - SEAL_LEN as u64 {
+            return Err(FilesError::Stopped { name });
+        }
+        let mut whole = Vec::new();
+        whole.try_reserve_exact(bytes.len() + SEAL_LEN).map_err(|_| FilesError::Stopped { name })?;
         whole.extend_from_slice(bytes);
         whole.extend_from_slice(&ContentId::of(SEAL, bytes).0);
         if self.files.publish_if_absent(&name, &whole)? {
@@ -936,11 +952,13 @@ fn token_of(bytes: [u8; 8]) -> Option<TokenKind> {
 /// The tokens of `stream` as the macro sees them: kind, spacing and text, each piece handed to
 /// `out` in order (a record's buffer, or the key's hasher, which then holds no copy).
 fn stream_pieces(stream: &TokenStream<'_>, mut out: impl FnMut(&[u8])) {
+    // TokenStream::check_growth limits both tables to 64 MiB, so the
+    // stream count and every text length fit the record's u32 words.
     out(&(stream.len() as u32).to_le_bytes());
     for token in stream.tokens() {
         out(&token_bytes(token.kind));
         let text = stream.text_of(token);
-        out(&(text.len() as u32).to_le_bytes());
+        out(&token.text.len.to_le_bytes());
         out(text.as_bytes());
     }
 }
@@ -974,10 +992,15 @@ pub(crate) fn base_key_under(host_version: u32, module_wasm_sha256: &str, export
     // Streamed into the hasher, never gathered: the digest of the same bytes in the same
     // order (BLAKE3 hashes the concatenation), so the keys are those a buffer gave, and a
     // lookup allocates nothing for its key.
-    let mut hasher = Hasher::new("blaze proc-macro expansion 1");
+    let name_len = u32::try_from(export.name.len());
+    let mut hasher = Hasher::new(if name_len.is_ok() { "blaze proc-macro expansion 1" } else { "blaze proc-macro expansion wide name" });
     hasher.update(&host_version.to_le_bytes()).update(b"module ").update(module_wasm_sha256.as_bytes());
     hasher.update(&export.index.to_le_bytes()).update(&[kind_byte(export.kind)]);
-    hasher.update(&(export.name.len() as u32).to_le_bytes()).update(export.name.as_bytes());
+    match name_len {
+        Ok(len) => hasher.update(&len.to_le_bytes()),
+        Err(_) => hasher.update(&(export.name.len() as u64).to_le_bytes()),
+    };
+    hasher.update(export.name.as_bytes());
     hasher.update(&[kind_byte(call.kind), edition as u8]);
     stream_pieces(call.input, |piece| {
         hasher.update(piece);
@@ -1102,10 +1125,10 @@ fn answer_pieces(produced: &Produced<'_>, mut out: impl FnMut(&[u8])) {
     out(produced.text.as_slice());
 }
 
-/// How many bytes [`answer_pieces`] hands out for `produced`: the first of the two passes.
+/// Measure before writing. Overflow saturates above MAX_RECORD and is rejected by row_lengths.
 fn answer_len(produced: &Produced<'_>) -> usize {
     let mut len = 0usize;
-    answer_pieces(produced, |piece| len += piece.len());
+    answer_pieces(produced, |piece| len = len.saturating_add(piece.len()));
     len
 }
 
@@ -1137,7 +1160,10 @@ impl<'b> Cursor<'b> {
         }
         #[cfg(not(feature = "runtime"))]
         {
-            let (head, rest) = self.bytes.split_at_checked(n).ok_or(Corrupt(what))?;
+            if n > self.bytes.len() {
+                return Err(Corrupt(what));
+            }
+            let (head, rest) = self.bytes.split_at(n);
             self.bytes = rest;
             Ok(head)
         }
@@ -1150,7 +1176,11 @@ impl<'b> Cursor<'b> {
         }
         #[cfg(not(feature = "runtime"))]
         {
-            let (head, rest) = self.bytes.split_first_chunk::<N>().ok_or(Corrupt(what))?;
+            if self.bytes.len() < N {
+                return Err(Corrupt(what));
+            }
+            let (head, rest) = self.bytes.split_at(N);
+            let head: &'b [u8; N] = head.try_into().map_err(|_| Corrupt(what))?;
             self.bytes = rest;
             Ok(head)
         }
@@ -1253,7 +1283,11 @@ fn answer_of<'a>(mut c: Cursor<'_>, reads: Reads<'a>, edition: Edition, alloc: A
 /// An answer's diagnostics and their text: what `c` holds after the tokens and their origins,
 /// in the loose form ([`answer_into`]) and in a table's dense one alike.
 fn tail_of(mut c: Cursor<'_>, out: &mut Produced<'_>) -> Result<(), Corrupt> {
-    for _ in 0..c.u32("the diagnostic count")? {
+    let count = c.u32("the diagnostic count")? as usize;
+    if count > MAX_DIAGNOSTICS || count > c.bytes.len() / 9 {
+        return Err(Corrupt("the diagnostic count"));
+    }
+    for _ in 0..count {
         let diagnostic = match c.u8("a diagnostic")? {
             0 => {
                 let level = level_of(c.u8("a level")?).ok_or(Corrupt("a level"))?;
@@ -1271,6 +1305,9 @@ fn tail_of(mut c: Cursor<'_>, out: &mut Produced<'_>) -> Result<(), Corrupt> {
         out.diagnostics.push(diagnostic);
     }
     let text = c.bytes_u32("the text")?;
+    if text.len() > MAX_MESSAGES {
+        return Err(Corrupt("diagnostic text too large"));
+    }
     if !c.bytes.is_empty() {
         return Err(Corrupt("bytes after the record's end"));
     }
@@ -1311,7 +1348,7 @@ pub enum RecordError {
     Table { krate: ContentId, what: &'static str },
     /// The results of the crate named `krate` have `count` of `what` (rows, read lists, the
     /// bytes of one answer or of one read list): more than the table's 32-bit word for it
-    /// holds. The table's own length is not bounded: its places are 64-bit.
+    /// holds. The table's own places are 64-bit.
     TooLarge { krate: ContentId, what: &'static str, count: usize },
     /// The allocator the results were handed refused the `bytes` of the row of `base` (its
     /// read list or its answer, each one block of its own length).

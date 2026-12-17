@@ -112,7 +112,7 @@ impl<'s> Iterator for PathWords<'s, '_> {
                     self.at += 1;
                     return Some(PathWord::Name(stream.text_at(at)));
                 }
-                _ => {
+                TokenKind::Punct { .. } | TokenKind::Literal { .. } | TokenKind::Open(_) | TokenKind::Close(_) => {
                     self.at += 1;
                     return Some(PathWord::NotAPath);
                 }
@@ -130,9 +130,17 @@ pub fn same_path(a: &TokenStream<'_>, a_at: Range<usize>, b: &TokenStream<'_>, b
         match (x.next(), y.next()) {
             (None, None) => return true,
             (Some(PathWord::NotAPath), _) | (_, Some(PathWord::NotAPath)) => return false,
-            (Some(PathWord::Name(a)), Some(PathWord::Name(b))) if blaze_unicode::eq_canonical(a, b) => {}
-            (p, q) if p == q => {}
-            _ => return false,
+            (Some(PathWord::Name(a)), Some(PathWord::Name(b))) => {
+                if !blaze_unicode::eq_canonical(a, b) {
+                    return false;
+                }
+            }
+            (Some(a), Some(b)) => {
+                if a != b {
+                    return false;
+                }
+            }
+            (None, Some(_)) | (Some(_), None) => return false,
         }
     }
 }

@@ -68,7 +68,7 @@ use crate::patches::{
     num_enum_derive::{NumEnumPlan, emit_num_enum, plan_num_enum},
     pin_project::{PinProjectPlan, emit_pin_project, plan_pin_project},
     strum_macros::{StrumPlan, emit_strum, plan_strum},
-    tokio_macros::{TokioPlan, emit_tokio, plan_tokio},
+    tokio_macros::{emit_tokio, plan_tokio},
     zerocopy_derive::{ZerocopyPlan, emit_zerocopy, plan_zerocopy},
 };
 
@@ -337,14 +337,14 @@ pub fn total_macro_archive(name: &str, version: &str, checksum: &str) -> bool {
 
 /// Synthetic module exports with indices in catalog order.
 pub fn patched_module_exports(crate_name: &str) -> Option<Vec<crate::module::Exported>> {
-    Some(patched_exports(crate_name)?.iter().enumerate().map(|(index, export)| {
-        crate::module::Exported {
-            index: index as u32,
+    patched_exports(crate_name)?.iter().enumerate().map(|(index, export)| {
+        Some(crate::module::Exported {
+            index: u32::try_from(index).ok()?,
             kind: export.kind,
             name: export.name.to_owned(),
             helpers: export.helpers.iter().map(|helper| (*helper).to_owned()).collect(),
-        }
-    }).collect())
+        })
+    }).collect()
 }
 
 /// Normalize a crate name or `"name version"` label into a canonical underscore-separated crate name.
@@ -781,16 +781,37 @@ pub(crate) fn has_hygiene_sensitive_tokens(stream: &TokenStream<'_>) -> bool {
     false
 }
 
+// Bound scratch tables and generated source independently of the runtime bridge.
+pub(crate) const MAX_PATCH_BYTES: usize = 8 << 20;
+const MAX_PATCH_TOKENS: usize = 1 << 18;
+
 fn well_formed_tokens(stream: &TokenStream<'_>) -> bool {
+    if stream.len() > MAX_PATCH_TOKENS || stream.contexts().len() > MAX_PATCH_TOKENS
+        || stream.text_table().len() > MAX_PATCH_BYTES
+    {
+        return false;
+    }
+    let Ok(table) = core::str::from_utf8(stream.text_table()) else { return false };
+    let mut remaining = MAX_PATCH_BYTES;
     let mut groups = Vec::new();
-    for (at, token) in stream.tokens().iter().enumerate() {
+    for token in stream.tokens() {
+        // Charge each reference, including repeated ranges of the same text.
+        let start = token.text.at as usize;
+        let Some(end) = start.checked_add(token.text.len as usize) else { return false };
+        let Some(text) = table.get(start..end) else { return false };
+        let Some(left) = remaining.checked_sub(text.len()) else { return false };
+        remaining = left;
         match token.kind {
+            TokenKind::Open(_) if groups.len() >= 256 => return false,
             TokenKind::Open(delim) => groups.push(delim),
             TokenKind::Close(delim) if groups.pop() != Some(delim) => return false,
-            TokenKind::Literal { suffix_len, .. } => {
-                let text = stream.text_at(at);
+            TokenKind::Literal { kind, suffix_len, .. } => {
                 if !text.len().checked_sub(suffix_len as usize).is_some_and(|split| text.is_char_boundary(split)) {
                     return false;
+                }
+                if let LitKind::StrRaw(h) | LitKind::DocStrRaw(h) | LitKind::ByteStrRaw(h) | LitKind::CStrRaw(h) = kind {
+                    let Some(left) = remaining.checked_sub(2 * usize::from(h)) else { return false };
+                    remaining = left;
                 }
             }
             TokenKind::Ident { .. } | TokenKind::Punct { .. } | TokenKind::Close(_) => {}
@@ -849,7 +870,6 @@ enum Planned {
     DeriveMore(ParsedAdt, DeriveMoreMacro),
     Strum(StrumPlan),
     Source(String),
-    Tokio(TokioPlan),
     Zerocopy(ZerocopyPlan),
     NumEnum(NumEnumPlan),
     PinProject(PinProjectPlan),
@@ -898,7 +918,7 @@ pub fn plan_with_attr(
         }
         ("strum_macros", ProcKind::Derive, m) => Planned::Strum(plan_strum(input, m)?),
         ("clap_derive", ProcKind::Derive, m) => Planned::Source(plan_clap(input, m, version)?),
-        ("tokio_macros", ProcKind::Attr, m) => Planned::Tokio(plan_tokio(input, m, attr_args)?),
+        ("tokio_macros", ProcKind::Attr, m) => Planned::Source(emit_tokio(&plan_tokio(input, m, attr_args)?)),
         ("zerocopy_derive", ProcKind::Derive, m) => Planned::Zerocopy(plan_zerocopy(input, m, version)?),
         ("num_enum_derive", ProcKind::Derive, m) => Planned::NumEnum(plan_num_enum(input, m)?),
         ("tracing_attributes", ProcKind::Attr, "instrument") => Planned::Source(tracing_attrs::plan_instrument(input, attr_args, version)?),
@@ -907,13 +927,18 @@ pub fn plan_with_attr(
         ("paste", ProcKind::FnLike, "paste") => Planned::Paste(plan_paste(input)?),
         (_, ProcKind::Attr | ProcKind::Derive | ProcKind::FnLike, _) => return Err(Declined::NotPatched),
     };
+    // Source plans already know the exact output size. Decline before the
+    // caller commits to the patch and treats emission failure as a bug.
+    if matches!(&what, Planned::Source(code) if code.len() > MAX_PATCH_BYTES) {
+        return Err(Declined::Shape);
+    }
     Ok(Plan { what })
 }
 
 /// The emitter: the text of an accepted plan. `None` is a bug (a shape the predicate accepted
 /// that the emitter cannot write), which [`route`] names.
 fn emit(plan: &Plan, input: &TokenStream<'_>) -> Option<String> {
-    match &plan.what {
+    let code = match &plan.what {
         Planned::Identity => Some(render_tokens(input, 0, input.len())),
         Planned::Serde(p) => emit_serde(p),
         Planned::Bytemuck(p) => Some(emit_bytemuck(p)),
@@ -921,7 +946,6 @@ fn emit(plan: &Plan, input: &TokenStream<'_>) -> Option<String> {
         Planned::DeriveMore(adt, which) => emit_derive_more(adt, *which),
         Planned::Strum(p) => Some(emit_strum(p)),
         Planned::Source(code) => Some(code.clone()),
-        Planned::Tokio(p) => Some(emit_tokio(p)),
         Planned::Zerocopy(p) => Some(emit_zerocopy(p)),
         Planned::NumEnum(p) => Some(emit_num_enum(p)),
         Planned::PinProject(p) => Some(emit_pin_project(p)),
@@ -929,7 +953,8 @@ fn emit(plan: &Plan, input: &TokenStream<'_>) -> Option<String> {
             let out = emit_paste(input, pasted, input.allocator())?;
             Some(render_tokens(&out.tokens, 0, out.tokens.len()))
         }
-    }
+    }?;
+    (code.len() <= MAX_PATCH_BYTES).then_some(code)
 }
 
 fn lex_to_produced<'a>(code: &str, edition: Edition, alloc: Alloc<'a>) -> Option<Produced<'a>> {
@@ -1575,6 +1600,9 @@ pub(crate) fn parse_adt(stream: &TokenStream<'_>) -> Option<ParsedAdt> {
                     let alloc = stream.allocator();
                     let extents = extents.get_or_insert_with(|| SyntaxExtents::new(stream, alloc));
                     let comma = extents.expression_end(p + 1, alloc).ok()?;
+                    if comma <= p + 1 || comma > close {
+                        return None;
+                    }
                     (Some(render_tokens(stream, p + 1, comma)), comma)
                 } else {
                     (None, p)
@@ -1588,6 +1616,14 @@ pub(crate) fn parse_adt(stream: &TokenStream<'_>) -> Option<ParsedAdt> {
             variants
         }
     };
+    // Emitters can repeat the item name, generics, bounds and helper paths
+    // for every field, variant and inferred generic bound. Bound that product
+    // before generating text.
+    let sites = variants.iter().try_fold(1 + generics.len(), |n, v| n.checked_add(1 + v.fields.len()))?;
+    let mut remaining = MAX_PATCH_BYTES / sites;
+    for token in tokens {
+        remaining = remaining.checked_sub(token.text.len as usize)?.checked_sub(1)?;
+    }
     Some(ParsedAdt { attrs, vis, kind, name, generics, where_predicates, variants })
 }
 
@@ -2274,7 +2310,34 @@ fn plan_serde_with_plant(stream: &TokenStream<'_>, is_deserialize: bool, ignore_
     Ok(SerdePlan { adt, cattrs, variant_attrs, field_attrs, is_deserialize })
 }
 
-/// serde's emitter over an accepted plan; `None` only for a bug.
+// Generic bounds can be repeated in every generated visitor. Keep a failed
+// write sticky so no truncated expansion can reach the lexer.
+#[derive(Default)]
+struct PatchText {
+    code: String,
+    failed: bool,
+}
+
+impl core::fmt::Write for PatchText {
+    fn write_str(&mut self, text: &str) -> core::fmt::Result {
+        if self.failed || text.len() > MAX_PATCH_BYTES - self.code.len()
+            || self.code.try_reserve(text.len()).is_err()
+        {
+            self.failed = true;
+            return Err(core::fmt::Error);
+        }
+        self.code.push_str(text);
+        Ok(())
+    }
+}
+
+impl PatchText {
+    fn finish(self) -> Option<String> {
+        (!self.failed).then_some(self.code)
+    }
+}
+
+/// serde's emitter over an accepted plan.
 fn emit_serde(plan: &SerdePlan) -> Option<String> {
     let SerdePlan { adt, cattrs, variant_attrs, field_attrs, is_deserialize } = plan;
     let serde_path = cattrs.crate_path.as_deref().unwrap_or("_serde");
@@ -2290,9 +2353,9 @@ fn emit_serde(plan: &SerdePlan) -> Option<String> {
         gen_serde_deserialize(adt, cattrs, variant_attrs, field_attrs, serde_path)?
     };
 
-    Some(format!(
-        "#[doc(hidden)] const _: () = {{\n{extern_crate}{body}\n}};"
-    ))
+    let mut out = PatchText::default();
+    write!(out, "#[doc(hidden)] const _: () = {{\n{extern_crate}{body}\n}};").ok()?;
+    out.finish()
 }
 
 fn gen_serde_serialize(
@@ -2308,7 +2371,7 @@ fn gen_serde_serialize(
     let ty_g = adt.ty_generics();
     let where_c = serde_where_clause(adt, cattrs, vattrs, fattrs, false, sp);
     let ctx = SerdeSer { adt, where_c: &where_c, sp };
-    let mut out = String::new();
+    let mut out = PatchText::default();
     if cattrs.content.is_some() {
         let _ = writeln!(out, r#"
 struct __AdjacentTag(&'static str, u32, &'static str);
@@ -2362,12 +2425,12 @@ impl {sp}::Serialize for __AdjacentTag {{
                 let _ = writeln!(out, "        let mut __outer = {sp}::Serializer::serialize_struct(__serializer, {container_wire}, {})?;", if is_unit { 1 } else { 2 });
                 let _ = writeln!(out, "        {sp}::ser::SerializeStruct::serialize_field(&mut __outer, {tag}, &__AdjacentTag({container_wire}, {i}u32, {wire}))?;");
                 if !is_unit {
-                    let mut body = String::new();
+                    let mut body = PatchText::default();
                     let payload_accesses: Vec<_> = (0..variant.fields.len()).map(|j| format!("self.0.{j}")).collect();
                     let payload = SerdeSerFields { access: &payload_accesses, ..data };
                     ctx.variant_payload(&mut body, &payload, &container_wire, SerdeSerMode::Untagged, va)?;
                     let types: Vec<_> = variant.fields.iter().map(|f| f.ty.as_str()).collect();
-                    let wrapped = ctx.wrapper(&mut out, "__AdjacentPayload", &types, &accesses, &body);
+                    let wrapped = ctx.wrapper(&mut out, "__AdjacentPayload", &types, &accesses, &body.finish()?);
                     let _ = writeln!(out, "        {sp}::ser::SerializeStruct::serialize_field(&mut __outer, {content}, {wrapped})?;");
                 }
                 let _ = writeln!(out, "        {sp}::ser::SerializeStruct::end(__outer)");
@@ -2384,7 +2447,7 @@ impl {sp}::Serialize for __AdjacentTag {{
     }
     let _ = writeln!(out, "    }}");
     let _ = writeln!(out, "}}");
-    Some(out)
+    out.finish()
 }
 
 #[derive(Clone, Copy)]
@@ -2418,7 +2481,7 @@ struct SerdeSer<'a> {
 impl SerdeSer<'_> {
     fn wrapper(
         &self,
-        out: &mut String,
+        out: &mut PatchText,
         wrapper: &str,
         types: &[&str],
         accesses: &[String],
@@ -2454,7 +2517,7 @@ impl{decl_g} {sp}::Serialize for {wrapper}{use_g}{where_c} {{
         format!("&{wrapper}{generic_args}(({values}), ::core::marker::PhantomData)")
     }
 
-    fn field_access(&self, out: &mut String, data: &SerdeSerFields<'_>, i: usize) -> String {
+    fn field_access(&self, out: &mut PatchText, data: &SerdeSerFields<'_>, i: usize) -> String {
         let access = &data.access[i];
         if let Some(custom) = data.attrs[i].serialize_with.as_deref() {
             self.wrapper(out, &format!("__SerializeField{i}"), &[&data.variant.fields[i].ty],
@@ -2466,7 +2529,7 @@ impl{decl_g} {sp}::Serialize for {wrapper}{use_g}{where_c} {{
 
     fn variant_payload(
         &self,
-        out: &mut String,
+        out: &mut PatchText,
         data: &SerdeSerFields<'_>,
         container_wire: &str,
         mode: SerdeSerMode<'_>,
@@ -2497,7 +2560,7 @@ impl{decl_g} {sp}::Serialize for {wrapper}{use_g}{where_c} {{
 
     fn payload(
         &self,
-        out: &mut String,
+        out: &mut PatchText,
         data: &SerdeSerFields<'_>,
         container_wire: &str,
         mode: SerdeSerMode<'_>,
@@ -2590,7 +2653,7 @@ fn gen_serde_deserialize(
         format!("::core::marker::PhantomData<{name}{ty_g}>")
     };
 
-    let mut out = String::new();
+    let mut out = PatchText::default();
     let original_where = adt.where_clause_with_bounds(&[]);
     let decl_g = adt.impl_generics(None);
     for (vi, variant) in adt.variants.iter().enumerate() {
@@ -2830,7 +2893,7 @@ impl{impl_g} {sp}::Deserialize<'de> for {wrapper}{ty_g}{where_c} {{
 
     let _ = writeln!(out, "    }}");
     let _ = writeln!(out, "}}");
-    Some(out)
+    out.finish()
 }
 
 fn serde_deserialize_value(ty: &str, attrs: &SerdeFieldAttrs, sp: &str) -> String {
@@ -2853,7 +2916,7 @@ enum SerdeIdentifier {
 // Serde numbers only active members. Each wire name and its aliases refer to the
 // same original index, including when a skipped field leaves a gap.
 fn emit_serde_identifier(
-    out: &mut String,
+    out: &mut PatchText,
     sp: &str,
     kind: SerdeIdentifier,
     active: &[(usize, Cow<'_, str>)],
@@ -2866,7 +2929,7 @@ fn emit_serde_identifier(
     let names: Vec<String> = active.iter().flat_map(|(idx, wire)| {
         core::iter::once(wire.as_ref()).chain(attrs[*idx].aliases.iter().map(String::as_str)).map(quote_str)
     }).collect();
-    let emit_names = |out: &mut String| {
+    let emit_names = |out: &mut PatchText| {
         let _ = writeln!(out, "        const {list}: &'static [&'static str] = &[{}];", names.join(", "));
     };
     if matches!(kind, SerdeIdentifier::Variant) {
@@ -2948,7 +3011,7 @@ fn emit_serde_identifier(
 }
 
 fn gen_serde_struct_visitor(
-    out: &mut String,
+    out: &mut PatchText,
     adt: &ParsedAdt,
     cattrs: &SerdeContainerAttrs,
     v: &ParsedVariant,
@@ -3223,7 +3286,7 @@ fn emit_serde_missing_field_helper(out: &mut impl core::fmt::Write, sp: &str) {
 }
 
 fn gen_serde_enum_deserialize(
-    out: &mut String,
+    out: &mut PatchText,
     adt: &ParsedAdt,
     cattrs: &SerdeContainerAttrs,
     vattrs: &[SerdeFieldAttrs],
@@ -4168,7 +4231,9 @@ fn format_thiserror(args: &str, v: &ParsedVariant, is_struct: bool) -> Option<(S
                 })?;
                 (pos, if is_struct { format!("self.{name}") } else { format!("__f{pos}") })
             };
-            display_fields.push(idx);
+            if !display_fields.contains(&idx) {
+                display_fields.push(idx);
+            }
             new_fmt.push_str("{}");
             fmt_args.push(expr);
             i = close + 1;
@@ -4214,9 +4279,12 @@ fn format_thiserror(args: &str, v: &ParsedVariant, is_struct: bool) -> Option<(S
 /// to a non-empty word. Its answer: the pasted words, in the order the emitter meets them.
 fn plan_paste(stream: &TokenStream<'_>) -> Result<Vec<String>, Declined> {
     let mut pasted = Vec::new();
+    let mut remaining = MAX_PATCH_BYTES;
     walk_paste(stream, |start, end| {
         if end > start + 1 {
-            pasted.push(eval_paste_group(stream, start + 2, end - 2)?);
+            pasted.push(eval_paste_group(stream, start + 2, end - 2, &mut remaining)?);
+        } else {
+            remaining = remaining.checked_sub(stream.text_at(start).len())?;
         }
         Some(())
     }).ok_or(Declined::PasteSyntax)?;
@@ -4273,7 +4341,7 @@ fn emit_paste<'a>(stream: &TokenStream<'_>, pasted: &[String], alloc: Alloc<'a>)
     Some(out)
 }
 
-fn eval_paste_group(stream: &TokenStream<'_>, start: usize, end: usize) -> Option<String> {
+fn eval_paste_group(stream: &TokenStream<'_>, start: usize, end: usize, remaining: &mut usize) -> Option<String> {
     let tokens = stream.tokens();
     let mut out = String::new();
     let mut i = start;
@@ -4298,6 +4366,8 @@ fn eval_paste_group(stream: &TokenStream<'_>, start: usize, end: usize) -> Optio
         }
         // Apply `:modifier` chain (`:lower`, `:upper`, `:snake`, `:camel`).
         while i + 1 < end && is_punct(stream, i, ':') && is_any_ident(stream, i + 1) {
+            // Charge intermediate copies too, including repeated case conversions.
+            *remaining = remaining.checked_sub(part.len())?;
             match stream.text_at(i + 1) {
                 "lower" => part = part.to_ascii_lowercase(),
                 "upper" => part = part.to_ascii_uppercase(),
@@ -4330,6 +4400,7 @@ fn eval_paste_group(stream: &TokenStream<'_>, start: usize, end: usize) -> Optio
             }
             i += 2;
         }
+        *remaining = remaining.checked_sub(part.len())?;
         out.push_str(&part);
     }
     if out.is_empty() || out.as_bytes()[0].is_ascii_digit() {
