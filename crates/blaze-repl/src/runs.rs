@@ -1650,7 +1650,7 @@ fn walsh_at(sorted: &[f64], rank: u128) -> f64 {
 fn walsh_ranks_match_sorted_pair_averages() {
     let expected = [1.0, 1.5, 2.0, 5.5, 6.0, 10.0];
     for (rank, &average) in expected.iter().enumerate() {
-        assert_eq!(walsh_at(&[1.0, 2.0, 10.0], rank as u128), average);
+        assert_eq!(walsh_at(&[1.0, 2.0, 10.0], usize_to_u128(rank)), average);
     }
     assert_eq!(hodges_lehmann(&mut []), 0.0);
     assert_eq!(hodges_lehmann(&mut [10.0, 1.0, 2.0]), 3.75);

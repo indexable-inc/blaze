@@ -84,6 +84,7 @@
     "H244 statically verified blaze-own and blaze-std signatures and CLI literal fields against origin/main. The Stage-0 sweep found no targeted constructs in source or inline tests.",
     "H267 verified declaration and input order for help, flags and completions, all-or-error response parsing and H244 Stage-0 compatibility. No source changes were needed.",
     "H302 static review verified bounds checks on token and help slices, fallible cache formatting and bounded preallocation.",
-    "H335 static scan found no remaining production numeric, char or raw-pointer casts with `as`. Ready for blaze_edition_as_cast = Deny."
+    "H335 static scan found no remaining production numeric, char or raw-pointer casts with `as`. Ready for blaze_edition_as_cast = Deny.",
+    "H342 reviewed all nine source files. Vectors, strings and tree indexes already use blaze_own::cap. No legacy container wrappers, allow attributes or lossy map_err calls were found."
   ]
 }

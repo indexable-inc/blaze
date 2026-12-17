@@ -344,7 +344,7 @@ mod tests {
         let chars = text
             .chars()
             .enumerate()
-            .map(|(i, ch)| (start_x + i as f32 * cw, ch))
+            .map(|(i, ch)| (start_x + crate::count_f32(i) * cw, ch))
             .collect();
         VisualLine { y, chars }
     }

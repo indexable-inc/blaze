@@ -6330,7 +6330,7 @@ mod tests {
         let state = EngineState::new(&root.to_string_lossy(), &[], blaze_own::testing::heap().alloc());
         let mut ed = Editor::new();
         // Seed zoxide with multiple descendants under `<root>/Volumes/Projects/...` + an unrelated path.
-        let now = nanos as i64;
+        let now = i64::try_from(nanos).unwrap();
         ed.zoxide.record_visit(&ed.local_host, &proj.to_string_lossy(), now);
         ed.zoxide.record_visit(&ed.local_host, &blaze_a.to_string_lossy(), now);
         ed.zoxide.record_visit(&ed.local_host, &blaze_b.to_string_lossy(), now);

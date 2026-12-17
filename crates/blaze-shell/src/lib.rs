@@ -434,11 +434,11 @@ mod tests {
         let mut table = Table::from_col_names(&["name", "size", "meta"], alloc);
         for i in 0..30 {
             let mut nested = Record::new(alloc);
-            nested.insert_str("idx", Value::Int(i as i64));
+            nested.insert_str("idx", Value::Int(i));
             nested.insert_str("ok", Value::Bool(true));
             table.push_row_values(&[
                 Value::string(&format!("file_{i}.rs"), alloc),
-                Value::Size(Bytes((i as i64 + 1) * 1024)),
+                Value::Size(Bytes((i + 1) * 1024)),
                 Value::Record(nested),
             ]);
         }
@@ -1077,7 +1077,7 @@ mod tests {
         for i in 0..24 {
             t.push_row_values(&[
                 Value::string(&format!("f{i:02}.rs"), alloc),
-                Value::Size(Bytes((i as i64 + 1) * 100)),
+                Value::Size(Bytes((i + 1) * 100)),
             ]);
         }
         let bid = store.record_block(
@@ -1152,7 +1152,7 @@ mod tests {
         zo.extend_from_slice(&3u32.to_le_bytes());
         zo.extend_from_slice(&1u64.to_le_bytes());
         let p = b"/tmp/hello-world";
-        zo.extend_from_slice(&(p.len() as u64).to_le_bytes());
+        zo.extend_from_slice(&u64::try_from(p.len()).unwrap().to_le_bytes());
         zo.extend_from_slice(p);
         zo.extend_from_slice(&142.0f64.to_le_bytes());
         zo.extend_from_slice(&1_732_500_000i64.to_le_bytes());
@@ -1361,12 +1361,12 @@ mod tests {
 
         // Deterministic 120-step fuzz verifying zero overlap & focused-pane invariant at narrow & wide sizes.
         let mut rng: u64 = 0x5EED_CAFE_1234_5678;
-        let mut next_u32 = || {
+        let mut next_index = || {
             rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-            (rng >> 32) as u32
+            usize::try_from(rng >> 32).unwrap()
         };
         for _ in 0..120 {
-            let op = next_u32() % 10;
+            let op = next_index() % 10;
             match op {
                 0 if wm.active_tab().root.leaf_count() < 6 => {
                     let _ = wm.split_focused(SplitAxis::Vertical);
@@ -1378,12 +1378,12 @@ mod tests {
                     let _ = wm.new_tab();
                 }
                 3 => {
-                    let slot = (next_u32() as usize % 9) + 1;
+                    let slot = (next_index() % 9) + 1;
                     let _ = wm.select_tab_slot(slot);
                 }
                 4 => {
                     let dir = [FocusDir::Left, FocusDir::Right, FocusDir::Up, FocusDir::Down]
-                        [(next_u32() % 4) as usize];
+                        [next_index() % 4];
                     let _ = wm.focus_direction(dir, area.into(), 2.0);
                 }
                 5 => {
@@ -1391,7 +1391,7 @@ mod tests {
                 }
                 6 => {
                     let dir = [FocusDir::Left, FocusDir::Right, FocusDir::Up, FocusDir::Down]
-                        [(next_u32() % 4) as usize];
+                        [next_index() % 4];
                     let _ = wm.nudge_focused_split(dir, 0.08);
                 }
                 7 => wm.equalize_splits(),
@@ -1631,7 +1631,7 @@ mod tests {
         let t0 = std::time::Instant::now();
         let mut last_h = 0.0f32;
         for i in 0..80 {
-            let vw = 520.0 + (i as f32) * 10.0;
+            let vw = 520.0 + crate::count_f32(i) * 10.0;
             let sc = build_scene(&LayoutInput {
                 metrics: m,
                 now_ns: 0,

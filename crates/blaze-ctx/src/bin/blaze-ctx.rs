@@ -77,7 +77,7 @@ enum CtxError<'r> {
     UnknownCommand(&'r str),
     FlagWantsValue { flag: &'static str, wants: &'static str },
     UnknownFormat(&'r str),
-    BadBudget(&'r str),
+    BadBudget(&'r str, core::num::ParseIntError),
     ZeroBudget,
     UnknownFlag(&'r str),
     /// `--root <dir>` is the `root` grant now.
@@ -88,7 +88,7 @@ enum CtxError<'r> {
     Walk(WalkError<PathError>),
     /// A crate's folder under `crates/` has a name no path holds.
     CrateName(PathError),
-    NotUtf8(Path),
+    NotUtf8(Path, core::str::Utf8Error),
     Workspace(blaze_toml::Error),
     Cache { path: &'static str, error: CacheError<'static> },
     InvalidIndex(CacheError<'static>),
@@ -110,7 +110,7 @@ impl fmt::Display for CtxError<'_> {
             }
             CtxError::FlagWantsValue { flag, wants } => write!(f, "{flag} requires {wants}"),
             CtxError::UnknownFormat(val) => write!(f, "unsupported format {val:?} (expected 'tab' or 'json')"),
-            CtxError::BadBudget(val) => write!(f, "invalid --budget {val:?}: expected positive integer"),
+            CtxError::BadBudget(val, error) => write!(f, "invalid --budget {val:?}: expected positive integer ({error})"),
             CtxError::ZeroBudget => f.write_str("--budget must be > 0"),
             CtxError::UnknownFlag(flag) => write!(f, "unknown flag {flag:?}"),
             CtxError::RootIsAGrant => {
@@ -123,7 +123,7 @@ impl fmt::Display for CtxError<'_> {
             CtxError::Fs(error) => write!(f, "{error}"),
             CtxError::Walk(error) => write!(f, "{error}"),
             CtxError::CrateName(error) => write!(f, "a folder under crates/ has a name no path holds: {error}"),
-            CtxError::NotUtf8(path) => write!(f, "{:?} is not UTF-8", path.as_str()),
+            CtxError::NotUtf8(path, error) => write!(f, "{:?} is not UTF-8: {error}", path.as_str()),
             CtxError::Workspace(error) => write!(f, "Cargo.toml: {error}"),
             CtxError::Cache { path, error } => {
                 write!(f, "failed to load {path} ({error}); delete it and rebuild with `blaze-ctx index`")
@@ -247,7 +247,7 @@ impl Run<'_> {
                     let val = args
                         .get(i + 1)
                         .ok_or(CtxError::FlagWantsValue { flag: "--budget", wants: "a positive integer" })?;
-                    flags.budget = val.parse::<usize>().map_err(|_| CtxError::BadBudget(val))?;
+                    flags.budget = val.parse::<usize>().map_err(|error| CtxError::BadBudget(val, error))?;
                     if flags.budget == 0 {
                         return Err(CtxError::ZeroBudget);
                     }
@@ -501,8 +501,8 @@ impl Run<'_> {
     /// The CBOR index and arbitrary files hashed for anchors stay byte-oriented.
     fn read_source<'f>(&self, frame: &'f Frame, path: Path) -> Result<OwnedFile<'f>, CtxError<'static>> {
         let bytes = self.read(frame, &path)?;
-        if core::str::from_utf8(bytes.as_slice()).is_err() {
-            return Err(CtxError::NotUtf8(path));
+        if let Err(error) = core::str::from_utf8(bytes.as_slice()) {
+            return Err(CtxError::NotUtf8(path, error));
         }
         Ok(OwnedFile { path, bytes })
     }
@@ -571,7 +571,7 @@ impl Run<'_> {
             return Ok(excluded);
         }
         let bytes = self.read(frame, &root_toml)?;
-        let text = core::str::from_utf8(bytes.as_slice()).map_err(|_| CtxError::NotUtf8(root_toml))?;
+        let text = core::str::from_utf8(bytes.as_slice()).map_err(|error| CtxError::NotUtf8(root_toml, error))?;
         blaze_toml::Document::with_parsed(text, blaze_toml::Limits::CARGO, alloc, |doc| {
             if let Some(ws) = doc.root().get("workspace") {
                 if let Some(exc) = ws.get("exclude") {

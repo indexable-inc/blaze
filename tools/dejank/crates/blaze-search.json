@@ -81,6 +81,17 @@
         "crates/blaze-search/src/model.rs",
         "crates/blaze-search/src/normalize.rs"
       ]
+    },
+    {
+      "lane": "H342",
+      "severity": "P2",
+      "summary": "Remove stored allocators from index, edge, signal and ranking buffers.",
+      "mechanism": "Drain nested capability owners on teardown and rollback, guard branded query and PageRank scratch, borrow namespace keys and share one response encoder.",
+      "files": [
+        "crates/blaze-search/src/engine.rs",
+        "crates/blaze-search/src/graph.rs",
+        "crates/blaze-search/src/signals.rs"
+      ]
     }
   ],
   "open": [
@@ -107,6 +118,7 @@
     "H244 static review of src, including tests, found no dependency signature mismatches in hashing, collections, allocator usage, data conversion, JSON and tab rendering, math or Unicode. No targeted Stage-0 constructs were found.",
     "H267 fixed scorer order and graph cache invalidation. Static review verified ranking ties, facet ordering, term rollback, posting backlinks and isolated BSG1 decoding. No targeted Stage-0 traps found.",
     "H302 static review verified checked access to postings and events, bounded reservations and clamping before score conversion.",
-    "H335 static scan found no remaining production numeric, char or raw-pointer casts with `as`. Ready for blaze_edition_as_cast = Deny."
+    "H335 static scan found no remaining production numeric, char or raw-pointer casts with `as`. Ready for blaze_edition_as_cast = Deny.",
+    "H342 static review covered upsert rollback, decoder exits and scratch teardown. Public response, PageRank, BSG1 and blaze_data containers retain their allocator types."
   ]
 }

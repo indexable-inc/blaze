@@ -3,7 +3,8 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::Vec;
+use blaze_own::cap::{self, BrandedVec};
+use blaze_own::{BrandedAlloc, DropWith, Erased, LinearGuard, Vec, replace_linear};
 
 use crate::model::{DocId, Edge, EdgeKind};
 use crate::{narrow, u64_to_f64};
@@ -29,7 +30,7 @@ pub fn authority_boost(pagerank: f32) -> f32 {
 
 /// Sparse directed weighted relationship graph over [`DocId`]s.
 pub struct EntityGraph<A: Allocator + Clone> {
-    edges: Vec<Edge, A>,
+    edges: cap::Vec<Edge>,
     // Keep the cache with the public, replaceable graph. The same edges can
     // yield different ranks for different document counts.
     pub(crate) authority: Vec<f32, A>,
@@ -38,11 +39,18 @@ pub struct EntityGraph<A: Allocator + Clone> {
     alloc: A,
 }
 
+impl<A: Allocator + Clone> Drop for EntityGraph<A> {
+    fn drop(&mut self) {
+        let storage = Erased::new(&self.alloc);
+        replace_linear(&mut self.edges, cap::Vec::new()).drop_with(storage.handle());
+    }
+}
+
 impl<A: Allocator + Clone> EntityGraph<A> {
     /// Creates an empty graph in `alloc`.
     pub fn new_in(alloc: A) -> Self {
         Self {
-            edges: Vec::new_in(alloc.clone()),
+            edges: cap::Vec::new(),
             authority: Vec::new_in(alloc.clone()),
             authority_doc_count: None,
             max_cochange_group: MAX_COCHANGE_GROUP,
@@ -81,7 +89,8 @@ impl<A: Allocator + Clone> EntityGraph<A> {
             return;
         }
         self.authority_doc_count = None;
-        self.edges.push(edge);
+        let storage = Erased::new(&self.alloc);
+        with alloc = storage.handle() { self.edges.push(edge); }
     }
 
     /// Links every distinct pair in `docs` with bidirectional [`EdgeKind::CoChange`] edges.
@@ -104,21 +113,14 @@ impl<A: Allocator + Clone> EntityGraph<A> {
             return;
         }
         self.authority_doc_count = None;
+        let storage = Erased::new(&self.alloc);
         for (i, &src) in capped.iter().enumerate() {
             for &dst in capped.iter().skip(i + 1) {
                 if src != dst {
-                    self.edges.push(Edge {
-                        src,
-                        dst,
-                        kind: EdgeKind::CoChange,
-                        weight: pair_weight,
-                    });
-                    self.edges.push(Edge {
-                        src: dst,
-                        dst: src,
-                        kind: EdgeKind::CoChange,
-                        weight: pair_weight,
-                    });
+                    let edge = Edge { src, dst, kind: EdgeKind::CoChange, weight: pair_weight };
+                    with alloc = storage.handle() {
+                        self.edges.extend_from_slice(&[edge, Edge { src: dst, dst: src, ..edge }]);
+                    }
                 }
             }
         }
@@ -154,6 +156,21 @@ impl<A: Allocator + Clone> EntityGraph<A> {
         if doc_count == 0 || doc_count > MAX_RANK_DOCS {
             return Vec::new_in(self.alloc.clone());
         }
+        BrandedAlloc::scope(&self.alloc, |cx| {
+            self.rank(doc_count, seeds, damping, max_iters, eps, cx)
+        })
+    }
+
+    fn rank(
+        &self,
+        doc_count: usize,
+        seeds: &[(DocId, f32)],
+        damping: f32,
+        max_iters: usize,
+        eps: f32,
+        cx: &BrandedAlloc<'_, &A>,
+    ) -> Vec<f32, A> {
+        // Either buffer can become the public result after the final swap.
         let mut rank = Vec::with_capacity_in(doc_count, self.alloc.clone());
 
         let d = if damping.is_finite() {
@@ -166,8 +183,10 @@ impl<A: Allocator + Clone> EntityGraph<A> {
         let inv_n = 1.0 / n;
 
         // Repeated finite f32 weights can overflow before normalization.
-        let mut teleport = Vec::with_capacity_in(doc_count, self.alloc.clone());
-        teleport.resize(doc_count, 0.0f64);
+        let mut teleport = LinearGuard::new(
+            BrandedVec::from_elem_in(cx, 0.0f64, doc_count),
+            |v| v.drop_with(cx),
+        );
         let mut seed_sum = 0.0f64;
         for &(doc_id, w) in seeds {
             if w.is_finite() && w > 0.0 {
@@ -189,8 +208,10 @@ impl<A: Allocator + Clone> EntityGraph<A> {
         }
 
         // Compute outgoing weight sum per document.
-        let mut out_sum = Vec::with_capacity_in(doc_count, self.alloc.clone());
-        out_sum.resize(doc_count, 0.0f64);
+        let mut out_sum = LinearGuard::new(
+            BrandedVec::from_elem_in(cx, 0.0f64, doc_count),
+            |v| v.drop_with(cx),
+        );
         for edge in self.edges.iter() {
             let s = edge.src.index();
             let t = edge.dst.index();

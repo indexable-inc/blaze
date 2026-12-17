@@ -4,8 +4,9 @@
 use core::fmt;
 
 use blaze_data::ToValue;
-use blaze_own::{ABTreeMap, ABTreeSet, Alloc};
-use blaze_tool_rt::guarded::Scratch;
+use blaze_own::cap::{BTreeMap, BTreeSet};
+use blaze_own::{ABTreeSet, Alloc, DropWith, LinearGuard};
+use blaze_tool_rt::guarded::{Guarded, Scratch, guard};
 
 use crate::Text;
 use crate::embed::EmbedError;
@@ -267,16 +268,16 @@ pub fn tokenize<'a>(text: &str, alloc: Alloc<'a>) -> Scratch<'a, Text<'a>> {
 /// Extracts unique lowercase ASCII character 3-grams from `tokens`.
 pub fn extract_trigrams<'a>(tokens: &[Text<'_>], alloc: Alloc<'a>) -> ABTreeSet<'a, [u8; 3]> {
     let mut tris: ABTreeSet<'a, [u8; 3]> = ABTreeSet::new_in(alloc);
-    add_trigrams(tokens, &mut tris);
+    visit_trigrams(tokens, |tri| { tris.insert(tri); });
     tris
 }
 
-fn add_trigrams(tokens: &[Text<'_>], tris: &mut ABTreeSet<'_, [u8; 3]>) {
+fn visit_trigrams(tokens: &[Text<'_>], mut visit: impl FnMut([u8; 3])) {
     for tok in tokens {
         for win in tok.as_bytes().windows(3) {
             if win.is_ascii() {
                 if let [a, b, c] = win {
-                    tris.insert([*a, *b, *c]);
+                    visit([*a, *b, *c]);
                 }
             }
         }
@@ -293,7 +294,7 @@ fn score_count(count: usize) -> f64 {
 }
 
 /// Computes query-focused character 3-gram overlap in `[0.0, 1.0]`.
-fn trigram_similarity(query_tris: &ABTreeSet<'_, [u8; 3]>, doc_tris: &ABTreeSet<'_, [u8; 3]>) -> f64 {
+fn trigram_similarity(query_tris: &BTreeSet<[u8; 3]>, doc_tris: &BTreeSet<[u8; 3]>) -> f64 {
     if query_tris.is_empty() || doc_tris.is_empty() {
         return 0.0;
     }
@@ -429,23 +430,22 @@ impl<'idx> NodeRef<'idx, '_> {
 struct PreparedDoc<'a, 'idx, 'storage> {
     node: NodeRef<'idx, 'storage>,
     /// Weighted term frequencies: title/name/exports (3.0), summary/area/tags (2.0), body/detail (1.0).
-    tf: ABTreeMap<'a, Text<'a>, f64>,
+    tf: Guarded<'a, BTreeMap<Text<'a>, f64>>,
     weighted_len: f64,
     /// Trigrams of high-signal fields (title, name, headings, summary, tags).
-    trigrams: ABTreeSet<'a, [u8; 3]>,
+    trigrams: Guarded<'a, BTreeSet<[u8; 3]>>,
 }
 
 fn add_weighted_tokens<'a>(
     text: &str,
     weight: f64,
-    tf: &mut ABTreeMap<'a, Text<'a>, f64>,
+    tf: &mut BTreeMap<Text<'a>, f64>,
     len_acc: &mut f64,
-    tris_target: Option<&mut ABTreeSet<'a, [u8; 3]>>,
-    alloc: Alloc<'a>,
-) {
+    tris_target: Option<&mut BTreeSet<[u8; 3]>>,
+) using alloc: Alloc<'a> {
     let toks = tokenize(text, alloc);
     if let Some(tris) = tris_target {
-        add_trigrams(toks.as_slice(), tris);
+        visit_trigrams(toks.as_slice(), |tri| with alloc = alloc { tris.insert(tri); });
     }
     for tok in toks {
         *len_acc += weight;
@@ -464,61 +464,61 @@ fn prepare_corpus<'a, 'idx, 'storage>(
     let mut corpus = Scratch::with_capacity(total.min(crate::tree::MAX_CACHE_RESERVE));
 
     for c in index.crates.as_slice() {
-        let mut tf = ABTreeMap::new_in(alloc);
+        let mut tf = guard(BTreeMap::new(), alloc);
         let mut wlen = 0.0f64;
-        let mut tris = ABTreeSet::new_in(alloc);
-        add_weighted_tokens(c.name.as_str(), 3.0, &mut tf, &mut wlen, Some(&mut tris), alloc);
-        add_weighted_tokens(c.path.as_str(), 2.5, &mut tf, &mut wlen, Some(&mut tris), alloc);
-        add_weighted_tokens(c.summary.as_str(), 2.0, &mut tf, &mut wlen, Some(&mut tris), alloc);
-        add_weighted_tokens(c.domain.as_str(), 1.5, &mut tf, &mut wlen, Some(&mut tris), alloc);
+        let mut tris = guard(BTreeSet::new(), alloc);
+        add_weighted_tokens(c.name.as_str(), 3.0, &mut tf.0, &mut wlen, Some(&mut tris.0));
+        add_weighted_tokens(c.path.as_str(), 2.5, &mut tf.0, &mut wlen, Some(&mut tris.0));
+        add_weighted_tokens(c.summary.as_str(), 2.0, &mut tf.0, &mut wlen, Some(&mut tris.0));
+        add_weighted_tokens(c.domain.as_str(), 1.5, &mut tf.0, &mut wlen, Some(&mut tris.0));
         for ex in c.exports.as_slice() {
-            add_weighted_tokens(ex.name.as_str(), 2.2, &mut tf, &mut wlen, Some(&mut tris), alloc);
+            add_weighted_tokens(ex.name.as_str(), 2.2, &mut tf.0, &mut wlen, Some(&mut tris.0));
         }
         for dep in c.deps.as_slice() {
-            add_weighted_tokens(dep.as_str(), 0.8, &mut tf, &mut wlen, None, alloc);
+            add_weighted_tokens(dep.as_str(), 0.8, &mut tf.0, &mut wlen, None);
         }
         for doc in c.design_docs.as_slice() {
-            add_weighted_tokens(doc.as_str(), 1.2, &mut tf, &mut wlen, None, alloc);
+            add_weighted_tokens(doc.as_str(), 1.2, &mut tf.0, &mut wlen, None);
         }
         corpus.push(PreparedDoc { node: NodeRef::Crate(c), tf, weighted_len: wlen, trigrams: tris });
     }
 
     for d in index.docs.as_slice() {
-        let mut tf = ABTreeMap::new_in(alloc);
+        let mut tf = guard(BTreeMap::new(), alloc);
         let mut wlen = 0.0f64;
-        let mut tris = ABTreeSet::new_in(alloc);
-        add_weighted_tokens(d.path.as_str(), 3.0, &mut tf, &mut wlen, Some(&mut tris), alloc);
-        add_weighted_tokens(d.title.as_str(), 3.0, &mut tf, &mut wlen, Some(&mut tris), alloc);
-        add_weighted_tokens(d.summary.as_str(), 2.2, &mut tf, &mut wlen, Some(&mut tris), alloc);
-        add_weighted_tokens(d.domain.as_str(), 1.2, &mut tf, &mut wlen, None, alloc);
+        let mut tris = guard(BTreeSet::new(), alloc);
+        add_weighted_tokens(d.path.as_str(), 3.0, &mut tf.0, &mut wlen, Some(&mut tris.0));
+        add_weighted_tokens(d.title.as_str(), 3.0, &mut tf.0, &mut wlen, Some(&mut tris.0));
+        add_weighted_tokens(d.summary.as_str(), 2.2, &mut tf.0, &mut wlen, Some(&mut tris.0));
+        add_weighted_tokens(d.domain.as_str(), 1.2, &mut tf.0, &mut wlen, None);
         for h in d.headings.as_slice() {
-            add_weighted_tokens(h.title.as_str(), 2.2, &mut tf, &mut wlen, Some(&mut tris), alloc);
-            add_weighted_tokens(h.excerpt.as_str(), 1.1, &mut tf, &mut wlen, None, alloc);
+            add_weighted_tokens(h.title.as_str(), 2.2, &mut tf.0, &mut wlen, Some(&mut tris.0));
+            add_weighted_tokens(h.excerpt.as_str(), 1.1, &mut tf.0, &mut wlen, None);
         }
         for c in d.mentioned_crates.as_slice() {
-            add_weighted_tokens(c.as_str(), 1.2, &mut tf, &mut wlen, None, alloc);
+            add_weighted_tokens(c.as_str(), 1.2, &mut tf.0, &mut wlen, None);
         }
-        add_weighted_tokens(d.body_terms.as_str(), 1.0, &mut tf, &mut wlen, None, alloc);
+        add_weighted_tokens(d.body_terms.as_str(), 1.0, &mut tf.0, &mut wlen, None);
         corpus.push(PreparedDoc { node: NodeRef::Doc(d), tf, weighted_len: wlen, trigrams: tris });
     }
 
     for n in index.notes.as_slice() {
-        let mut tf = ABTreeMap::new_in(alloc);
+        let mut tf = guard(BTreeMap::new(), alloc);
         let mut wlen = 0.0f64;
-        let mut tris = ABTreeSet::new_in(alloc);
-        add_weighted_tokens(n.note_id.as_str(), 2.5, &mut tf, &mut wlen, Some(&mut tris), alloc);
-        add_weighted_tokens(n.area.as_str(), 2.4, &mut tf, &mut wlen, Some(&mut tris), alloc);
-        add_weighted_tokens(n.summary.as_str(), 2.2, &mut tf, &mut wlen, Some(&mut tris), alloc);
+        let mut tris = guard(BTreeSet::new(), alloc);
+        add_weighted_tokens(n.note_id.as_str(), 2.5, &mut tf.0, &mut wlen, Some(&mut tris.0));
+        add_weighted_tokens(n.area.as_str(), 2.4, &mut tf.0, &mut wlen, Some(&mut tris.0));
+        add_weighted_tokens(n.summary.as_str(), 2.2, &mut tf.0, &mut wlen, Some(&mut tris.0));
         for t in n.tags.as_slice() {
-            add_weighted_tokens(t.as_str(), 2.0, &mut tf, &mut wlen, Some(&mut tris), alloc);
+            add_weighted_tokens(t.as_str(), 2.0, &mut tf.0, &mut wlen, Some(&mut tris.0));
         }
         for p in n.paths.as_slice() {
-            add_weighted_tokens(p.as_str(), 2.2, &mut tf, &mut wlen, Some(&mut tris), alloc);
+            add_weighted_tokens(p.as_str(), 2.2, &mut tf.0, &mut wlen, Some(&mut tris.0));
         }
         for sym in n.symbols.as_slice() {
-            add_weighted_tokens(sym.as_str(), 2.5, &mut tf, &mut wlen, Some(&mut tris), alloc);
+            add_weighted_tokens(sym.as_str(), 2.5, &mut tf.0, &mut wlen, Some(&mut tris.0));
         }
-        add_weighted_tokens(n.detail.as_str(), 1.0, &mut tf, &mut wlen, None, alloc);
+        add_weighted_tokens(n.detail.as_str(), 1.0, &mut tf.0, &mut wlen, None);
         corpus.push(PreparedDoc { node: NodeRef::Note(n), tf, weighted_len: wlen, trigrams: tris });
     }
 
@@ -564,8 +564,9 @@ pub fn search<'a>(
             None => HybridWeights::LEXICAL,
         });
 
-        let query_tris = extract_trigrams(query_tokens.as_slice(), alloc);
-        let mut unique_qterms: ABTreeSet<'a, Text<'a>> = ABTreeSet::new_in(alloc);
+        let mut query_tris = LinearGuard::new(BTreeSet::new(), |s| s.drop_with(alloc));
+        visit_trigrams(query_tokens.as_slice(), |tri| with alloc = alloc { query_tris.insert(tri); });
+        let mut unique_qterms = LinearGuard::new(BTreeSet::<Text<'a>>::new(), |v| v.drop_with(alloc));
         for t in query_tokens {
             unique_qterms.insert(t);
         }
@@ -580,11 +581,11 @@ pub fn search<'a>(
 
         // Compute corpus average weighted length & document frequencies for query terms.
         let mut total_len = 0.0f64;
-        let mut df: ABTreeMap<'a, &str, usize> = ABTreeMap::new_in(alloc);
+        let mut df = LinearGuard::new(BTreeMap::<&str, usize>::new(), |v| v.drop_with(alloc));
         for doc in corpus.as_slice() {
             total_len += doc.weighted_len;
             for qterm in unique_qterms.iter() {
-                if doc.tf.contains_key(qterm.as_str()) {
+                if doc.tf.0.contains_key(qterm.as_str()) {
                     if let Some(c) = df.get_mut(qterm.as_str()) {
                         *c += 1;
                     } else {
@@ -597,7 +598,7 @@ pub fn search<'a>(
         let avgdl = (total_len / n_docs).max(1.0);
 
         // Precompute IDF per query term.
-        let mut idf: ABTreeMap<'a, &str, f64> = ABTreeMap::new_in(alloc);
+        let mut idf = LinearGuard::new(BTreeMap::<&str, f64>::new(), |v| v.drop_with(alloc));
         for qterm in unique_qterms.iter() {
             let freq = score_count(df.get(qterm.as_str()).copied().unwrap_or(0));
             let num = n_docs - freq + 0.5;
@@ -615,10 +616,10 @@ pub fn search<'a>(
             via: Option<Text<'b>>,
         }
 
-        let mut nodes_by_id: ABTreeMap<'a, &str, NodeRef<'_, '_>> = ABTreeMap::new_in(alloc);
+        let mut nodes_by_id = LinearGuard::new(BTreeMap::<&str, NodeRef<'_, '_>>::new(), |v| v.drop_with(alloc));
         let mut scored: Scratch<'a, ScoredCand<'a, '_, '_>> = Scratch::new();
         let mut section_hits: Scratch<'a, SectionHit<'a>> = Scratch::new();
-        let mut stale_counted: ABTreeSet<'a, &str> = ABTreeSet::new_in(alloc);
+        let mut stale_counted = LinearGuard::new(BTreeSet::<&str>::new(), |v| v.drop_with(alloc));
         let mut kb_stale_omitted = 0u32;
 
         let threshold = if opts.dense.is_some() { 0.08 } else { 0.12 };
@@ -631,7 +632,7 @@ pub fn search<'a>(
             let mut bm25_raw = 0.0f64;
             let mut matched_terms = 0usize;
             for qterm in unique_qterms.iter() {
-                if let Some(&freq) = doc.tf.get(qterm.as_str()) {
+                if let Some(&freq) = doc.tf.0.get(qterm.as_str()) {
                     matched_terms += 1;
                     let term_idf = idf.get(qterm.as_str()).copied().unwrap_or(0.0);
                     let norm = BM25_K1 * (1.0 - BM25_B + BM25_B * (doc.weighted_len / avgdl));
@@ -652,7 +653,7 @@ pub fn search<'a>(
             };
 
             // 2. Character 3-gram overlap.
-            let tri_sim = trigram_similarity(&query_tris, &doc.trigrams);
+            let tri_sim = trigram_similarity(&query_tris, &doc.trigrams.0);
 
             // 3. Optional dense cosine similarity.
             let dense_sim = match opts.dense {
@@ -703,7 +704,7 @@ pub fn search<'a>(
             if let NodeRef::Doc(d) = doc.node {
                 let mut best_h_score = 0.0f64;
                 for h in d.headings.as_slice() {
-                    let hs = score_heading(h.title.as_str(), h.excerpt.as_str(), &unique_qterms, &query_tris, alloc);
+                    let hs = score_heading(h.title.as_str(), h.excerpt.as_str(), &unique_qterms, &query_tris);
                     if hs > 0.18 {
                         let ptr = format_slice_ptr(d.path.as_str(), h.start_line, h.end_line, alloc);
                         if hs > best_h_score {
@@ -739,7 +740,7 @@ pub fn search<'a>(
         // 4. 1-hop graph expansion from top seeds (including top crate/doc seeds for `AppliesTo` KB surfacing).
         if opts.expand_hops && !scored.is_empty() {
             let mut seeds: Scratch<'a, (&str, f64)> = Scratch::new();
-            let mut seed_ids: ABTreeSet<'a, &str> = ABTreeSet::new_in(alloc);
+            let mut seed_ids = LinearGuard::new(BTreeSet::<&str>::new(), |v| v.drop_with(alloc));
             for c in scored.as_slice().iter().take(6) {
                 let sid = c.node.id();
                 if seed_ids.insert(sid) {
@@ -763,7 +764,7 @@ pub fn search<'a>(
             let neighbors = expand_1hop(index.edges.as_slice(), seeds.as_slice(), 16, alloc);
 
             // Track already-scored IDs so we annotate or append neighbors cleanly.
-            let mut present: ABTreeSet<'a, &str> = ABTreeSet::new_in(alloc);
+            let mut present = LinearGuard::new(BTreeSet::<&str>::new(), |v| v.drop_with(alloc));
             for c in scored.as_slice() {
                 present.insert(c.node.id());
             }
@@ -943,14 +944,13 @@ pub fn search<'a>(
 fn score_heading<'a>(
     title: &str,
     excerpt: &str,
-    query_terms: &ABTreeSet<'_, Text<'_>>,
-    query_tris: &ABTreeSet<'_, [u8; 3]>,
-    alloc: Alloc<'a>,
-) -> f64 {
+    query_terms: &BTreeSet<Text<'_>>,
+    query_tris: &BTreeSet<[u8; 3]>,
+) -> f64 using alloc: Alloc<'a> {
     let title_toks = tokenize(title, alloc);
     let exc_toks = tokenize(excerpt, alloc);
-    let mut title_terms = ABTreeSet::new_in(alloc);
-    let mut exc_terms = ABTreeSet::new_in(alloc);
+    let mut title_terms = LinearGuard::new(BTreeSet::new(), |v| v.drop_with(alloc));
+    let mut exc_terms = LinearGuard::new(BTreeSet::new(), |v| v.drop_with(alloc));
     for t in title_toks.as_slice() {
         title_terms.insert(t.as_str());
     }
@@ -969,7 +969,8 @@ fn score_heading<'a>(
     }
     let denom = score_count(query_terms.len().max(1));
     let lex = 0.65 * (score_count(title_hits) / denom) + 0.35 * (score_count(exc_hits) / denom);
-    let tris = extract_trigrams(title_toks.as_slice(), alloc);
+    let mut tris = LinearGuard::new(BTreeSet::new(), |s| s.drop_with(alloc));
+    visit_trigrams(title_toks.as_slice(), |tri| with alloc = alloc { tris.insert(tri); });
     let tri = trigram_similarity(query_tris, &tris);
     0.70 * lex + 0.30 * tri
 }
@@ -1243,12 +1244,12 @@ pub fn area_report<'a>(index: &CtxIndex<'_>, target: &str, opts: AreaOpts, alloc
         let mut design_docs = Scratch::new();
 
         if let Some(c) = crate_match {
-            let mut seen_docs = ABTreeSet::new_in(alloc);
-            let mut docs_by_id = ABTreeMap::new_in(alloc);
+            let mut seen_docs = LinearGuard::new(BTreeSet::new(), |v| v.drop_with(alloc));
+            let mut docs_by_id = LinearGuard::new(BTreeMap::new(), |v| v.drop_with(alloc));
             for doc in index.docs.as_slice() {
                 docs_by_id.insert(doc.id.as_str(), doc);
             }
-            let mut export_names = ABTreeSet::new_in(alloc);
+            let mut export_names = LinearGuard::new(BTreeSet::new(), |v| v.drop_with(alloc));
             for ex in c.exports.as_slice() {
                 export_names.insert(ex.name.as_str());
             }
@@ -1264,7 +1265,7 @@ pub fn area_report<'a>(index: &CtxIndex<'_>, target: &str, opts: AreaOpts, alloc
             }
 
             // Traverse graph edges connected to this crate.
-            let mut graph_kb_ids = ABTreeSet::new_in(alloc);
+            let mut graph_kb_ids = LinearGuard::new(BTreeSet::new(), |v| v.drop_with(alloc));
             for edge in index.edges.as_slice() {
                 if edge.kind == EdgeKind::DependsOn && edge.to.as_str() == c.id.as_str() {
                     if let Some(dep_name) = edge.from.as_str().strip_prefix("crate:") {

@@ -8,9 +8,9 @@ use core::fmt;
 
 use blaze_cbor::Limits as CborLimits;
 use blaze_data::{Map, ToValue, Value};
-use blaze_own::cap::String;
-use blaze_own::{ABTreeMap, ABTreeSet, Alloc, Vec as DataVec};
-use blaze_tool_rt::guarded::Scratch;
+use blaze_own::cap::{BTreeMap, BTreeSet, String};
+use blaze_own::{Alloc, DropWith, LinearGuard, Vec as DataVec};
+use blaze_tool_rt::guarded::{Guarded, Scratch, guard};
 
 use crate::Text;
 use crate::embed::{EmbedError, EmbeddingStore};
@@ -508,12 +508,11 @@ fn embedding_inputs<'n, 's, 'a>(
     crates: &'n [CrateNode<'s>],
     docs: &'n [DocNode<'s>],
     notes: &'n [AgentNoteNode<'s>],
-    alloc: Alloc<'a>,
-) -> ABTreeMap<'a, &'n str, EmbeddingInput<'n, 's>> {
-    let mut inputs = ABTreeMap::new_in(alloc);
-    let mut record = |id: &'n str, input: EmbeddingInput<'n, 's>| {
-        if inputs.insert(id, input).is_some() {
-            inputs.insert(id, EmbeddingInput::Ambiguous);
+) -> Guarded<'a, BTreeMap<&'n str, EmbeddingInput<'n, 's>>> using alloc: Alloc<'a> {
+    let mut inputs = guard(BTreeMap::new(), alloc);
+    let mut record = |id: &'n str, input: EmbeddingInput<'n, 's>| with alloc = alloc {
+        if inputs.0.insert(id, input).is_some() {
+            inputs.0.insert(id, EmbeddingInput::Ambiguous);
         }
     };
     for c in crates {
@@ -576,30 +575,30 @@ impl<'a> CtxIndex<'a> {
         alloc: Alloc<'a>,
     ) -> (Self, IndexStats) {
         with alloc = alloc {
-            let mut prev_crates: ABTreeMap<'a, Text<'a>, usize> = ABTreeMap::new_in(alloc);
-            let mut prev_docs: ABTreeMap<'a, Text<'a>, usize> = ABTreeMap::new_in(alloc);
+            let mut prev_crates = LinearGuard::new(BTreeMap::<&str, usize>::new(), |v| v.drop_with(alloc));
+            let mut prev_docs = LinearGuard::new(BTreeMap::<&str, usize>::new(), |v| v.drop_with(alloc));
 
             if let Some(old) = existing {
                 for (i, c) in old.crates.as_slice().iter().enumerate() {
-                    prev_crates.insert(Text::from_str(c.path.as_str()), i);
+                    prev_crates.insert(c.path.as_str(), i);
                 }
                 for (i, d) in old.docs.as_slice().iter().enumerate() {
-                    prev_docs.insert(Text::from_str(d.path.as_str()), i);
+                    prev_docs.insert(d.path.as_str(), i);
                 }
             }
 
             let mut reused = 0u32;
             let mut reindexed = 0u32;
-            let mut alive_paths: ABTreeSet<'a, Text<'a>> = ABTreeSet::new_in(alloc);
+            let mut alive_paths = LinearGuard::new(BTreeSet::<&str>::new(), |v| v.drop_with(alloc));
 
             // 1. Crates.
-            let mut excluded: ABTreeSet<'a, &str> = ABTreeSet::new_in(alloc);
+            let mut excluded = LinearGuard::new(BTreeSet::<&str>::new(), |v| v.drop_with(alloc));
             for &path in snapshot.excluded_paths {
                 excluded.insert(path);
             }
             let mut crates = Scratch::with_capacity(snapshot.crates.len().min(MAX_CACHE_RESERVE));
             for snap in snapshot.crates {
-                alive_paths.insert(Text::from_str(snap.dir));
+                alive_paths.insert(snap.dir);
                 let is_excluded = excluded.contains(snap.dir);
                 let hash = hash_crate_snapshot(snap, is_excluded);
                 let previous = existing.and_then(|old| prev_crates.get(snap.dir).and_then(|&i| old.crates.as_slice().get(i)));
@@ -616,7 +615,7 @@ impl<'a> CtxIndex<'a> {
             // 2. Docs.
             let mut docs = Scratch::with_capacity(snapshot.docs.len().min(MAX_CACHE_RESERVE));
             for snap in snapshot.docs {
-                alive_paths.insert(Text::from_str(snap.path));
+                alive_paths.insert(snap.path);
                 let hash = blaze_blake3::hash(snap.bytes);
                 let previous = existing.and_then(|old| prev_docs.get(snap.path).and_then(|&i| old.docs.as_slice().get(i)));
                 if let Some(node) = previous.filter(|node| node.hash == hash) {
@@ -630,13 +629,12 @@ impl<'a> CtxIndex<'a> {
             docs.sort_unstable_by(|a, b| a.path.cmp(&b.path));
 
             // 3. KB notes (`agents/kb/{facts,dead_ends,baselines}.jsonl`).
-            let mut anchors: ABTreeMap<'a, Text<'a>, [u8; 32]> = ABTreeMap::new_in(alloc);
+            let mut anchors = LinearGuard::new(BTreeMap::<&str, [u8; 32]>::new(), |v| v.drop_with(alloc));
             for &(path, digest) in snapshot.anchor_sha256 {
-                anchors.insert(Text::from_str(path), digest);
+                anchors.insert(path, digest);
             }
 
             let mut notes = Scratch::new();
-            let mut alive_note_ids: ABTreeSet<'a, Text<'a>> = ABTreeSet::new_in(alloc);
 
             for &(source, maybe_snap) in &[
                 (KbSource::Facts, snapshot.kb_facts.as_ref()),
@@ -664,7 +662,6 @@ impl<'a> CtxIndex<'a> {
                     if all_match && matched > 0 {
                         for n in old.notes.as_slice() {
                             if n.path.as_str() == snap.path {
-                                alive_note_ids.insert(Text::from_str(n.id.as_str()));
                                 notes.push(n.clone_in(alloc));
                                 reused = reused.saturating_add(1);
                             }
@@ -675,7 +672,6 @@ impl<'a> CtxIndex<'a> {
                 if !reused_from_file {
                     let parsed = parse_kb_jsonl(snap, source, &anchors, file_hash);
                     for n in parsed {
-                        alive_note_ids.insert(Text::from_str(n.id.as_str()));
                         notes.push(n);
                         reindexed = reindexed.saturating_add(1);
                     }
@@ -688,10 +684,10 @@ impl<'a> CtxIndex<'a> {
             // Wait for the entire snapshot: a later duplicate invalidates an earlier match.
             let dim = existing.map_or(0, |old| old.embeddings.dim());
             let embeddings = if let Some(old) = existing.filter(|old| !old.embeddings.is_empty()) {
-                let previous = embedding_inputs(old.crates.as_slice(), old.docs.as_slice(), old.notes.as_slice(), alloc);
-                let current = embedding_inputs(crates.as_slice(), docs.as_slice(), notes.as_slice(), alloc);
+                let previous = embedding_inputs(old.crates.as_slice(), old.docs.as_slice(), old.notes.as_slice());
+                let current = embedding_inputs(crates.as_slice(), docs.as_slice(), notes.as_slice());
                 old.embeddings.clone_filtered_in(alloc, |id| {
-                    current.get(id).zip(previous.get(id)).is_some_and(|(input, prev)| input.unchanged(prev))
+                    current.0.get(id).zip(previous.0.get(id)).is_some_and(|(input, prev)| input.unchanged(prev))
                 })
             } else {
                 EmbeddingStore::with_dim_in(dim, alloc)
@@ -710,6 +706,10 @@ impl<'a> CtxIndex<'a> {
                         removed = removed.saturating_add(1);
                     }
                 }
+                let mut alive_note_ids = LinearGuard::new(BTreeSet::new(), |v| v.drop_with(alloc));
+                for note in notes.as_slice() {
+                    alive_note_ids.insert(note.id.as_str());
+                }
                 for n in old.notes.as_slice() {
                     if !alive_note_ids.contains(n.id.as_str()) {
                         removed = removed.saturating_add(1);
@@ -727,7 +727,7 @@ impl<'a> CtxIndex<'a> {
                     }
                     cloned
                 }
-                Some(_) | None => build_edges(crates.as_slice(), docs.as_slice(), notes.as_slice(), alloc),
+                Some(_) | None => build_edges(crates.as_slice(), docs.as_slice(), notes.as_slice()),
             };
 
             // 5. Build Level-0 domain summaries.
@@ -770,10 +770,10 @@ impl<'a> CtxIndex<'a> {
         alloc: Alloc<'a>,
     ) -> Result<(), CacheError<'a>> {
         with alloc = alloc {
-            let ids = embedding_inputs(crates, docs, notes, alloc);
+            let ids = embedding_inputs(crates, docs, notes);
             let node_count = crates.len().checked_add(docs.len()).and_then(|n| n.checked_add(notes.len()))
                 .ok_or_else(|| CacheError::Malformed(Text::from_str("node count overflow")))?;
-            if ids.len() != node_count {
+            if ids.0.len() != node_count {
                 return Err(CacheError::Malformed(Text::from_str("duplicate canonical node ID")));
             }
             Ok(())
@@ -1131,8 +1131,8 @@ fn parse_crate<'a>(
     let fallback_name = snap.dir.rsplit('/').next().unwrap_or(snap.dir);
     let mut name = Text::from_str(fallback_name);
     let mut description = Text::new();
-    let mut deps: ABTreeSet<'a, Text<'a>> = ABTreeSet::new_in(alloc);
-    let mut design_docs: ABTreeSet<'a, Text<'a>> = ABTreeSet::new_in(alloc);
+    let mut deps = LinearGuard::new(BTreeSet::<Text<'a>>::new(), |v| v.drop_with(alloc));
+    let mut design_docs = LinearGuard::new(BTreeSet::<Text<'a>>::new(), |v| v.drop_with(alloc));
 
     if let Ok(toml_text) = core::str::from_utf8(snap.cargo_toml) {
         extract_doc_paths_from_text(toml_text, &mut design_docs);
@@ -1213,11 +1213,11 @@ fn parse_crate<'a>(
     let id = Text::formatted(format_args!("crate:{}", name.as_str()));
 
     let mut deps_vec = Scratch::with_capacity(deps.len().min(MAX_CACHE_RESERVE));
-    for d in deps {
+    while let Some(d) = deps.pop_first() {
         deps_vec.push(d);
     }
     let mut docs_vec = Scratch::with_capacity(design_docs.len().min(MAX_CACHE_RESERVE));
-    for d in design_docs {
+    while let Some(d) = design_docs.pop_first() {
         docs_vec.push(d);
     }
 
@@ -1389,8 +1389,8 @@ fn parse_doc<'a>(snap: &FileSnapshot<'_>, hash: [u8; 32]) -> DocNode<'a> using a
     let mut headings: Scratch<'a, HeadingSlice<'a>> = Scratch::new();
     let mut title = Text::new();
     let mut first_para = Text::new();
-    let mut mentioned_crates: ABTreeSet<'a, Text<'a>> = ABTreeSet::new_in(alloc);
-    let mut linked_docs: ABTreeSet<'a, Text<'a>> = ABTreeSet::new_in(alloc);
+    let mut mentioned_crates = LinearGuard::new(BTreeSet::<Text<'a>>::new(), |v| v.drop_with(alloc));
+    let mut linked_docs = LinearGuard::new(BTreeSet::<Text<'a>>::new(), |v| v.drop_with(alloc));
     let mut body_terms = Text::new();
 
     for (idx, &raw_line) in lines.as_slice().iter().enumerate().skip(body_start) {
@@ -1482,11 +1482,11 @@ fn parse_doc<'a>(snap: &FileSnapshot<'_>, hash: [u8; 32]) -> DocNode<'a> using a
     }
 
     let mut crates_vec = Scratch::with_capacity(mentioned_crates.len().min(MAX_CACHE_RESERVE));
-    for c in mentioned_crates {
+    while let Some(c) = mentioned_crates.pop_first() {
         crates_vec.push(c);
     }
     let mut linked_vec = Scratch::with_capacity(linked_docs.len().min(MAX_CACHE_RESERVE));
-    for l in linked_docs {
+    while let Some(l) = linked_docs.pop_first() {
         if l.as_str() != snap.path {
             linked_vec.push(l);
         }
@@ -1605,7 +1605,7 @@ enum KbSource {
 fn hash_kb_snapshot(
     snap: &FileSnapshot<'_>,
     source: KbSource,
-    anchors: &ABTreeMap<'_, Text<'_>, [u8; 32]>,
+    anchors: &BTreeMap<&str, [u8; 32]>,
 ) -> [u8; 32] {
     let mut hasher = blaze_blake3::Hasher::new();
     // The source selects the note kind, freshness rules, and searchable fields.
@@ -1632,7 +1632,7 @@ fn hash_kb_snapshot(
 /// sorted, deduplicated set of repo-relative file paths referenced by `"path_hashes"`.
 pub fn collect_kb_anchor_paths<'a>(jsonl_files: &[&[u8]], alloc: Alloc<'a>) -> Scratch<'a, Text<'a>> {
     with alloc = alloc {
-        let mut unique: ABTreeSet<'a, Text<'a>> = ABTreeSet::new_in(alloc);
+        let mut unique = LinearGuard::new(BTreeSet::<Text<'a>>::new(), |v| v.drop_with(alloc));
         for &bytes in jsonl_files {
             let Ok(text) = core::str::from_utf8(bytes) else {
                 continue;
@@ -1655,7 +1655,7 @@ pub fn collect_kb_anchor_paths<'a>(jsonl_files: &[&[u8]], alloc: Alloc<'a>) -> S
             }
         }
         let mut out = Scratch::with_capacity(unique.len().min(MAX_CACHE_RESERVE));
-        for p in unique {
+        while let Some(p) = unique.pop_first() {
             out.push(p);
         }
         out
@@ -1668,7 +1668,7 @@ pub fn collect_kb_anchor_paths<'a>(jsonl_files: &[&[u8]], alloc: Alloc<'a>) -> S
 fn parse_kb_jsonl<'a>(
     snap: &FileSnapshot<'_>,
     source: KbSource,
-    anchors: &ABTreeMap<'_, Text<'_>, [u8; 32]>,
+    anchors: &BTreeMap<&str, [u8; 32]>,
     file_hash: [u8; 32],
 ) -> Scratch<'a, AgentNoteNode<'a>> using alloc: Alloc<'a> {
     let mut out = Scratch::new();
@@ -1720,7 +1720,7 @@ fn parse_kb_jsonl<'a>(
         let state = Some(Text::from_str(if fresh { "fresh" } else { "stale" }));
 
         // Crates -> tags, symbols, paths (+ path_hashes keys).
-        let mut tags_set: ABTreeSet<'a, Text<'a>> = ABTreeSet::new_in(alloc);
+        let mut tags_set = LinearGuard::new(BTreeSet::<Text<'a>>::new(), |v| v.drop_with(alloc));
         let mut area = Text::new();
         if let Some(Value::List(crates_list)) = map.get("crates") {
             for item in crates_list.as_slice() {
@@ -1735,7 +1735,7 @@ fn parse_kb_jsonl<'a>(
             }
         }
 
-        let mut paths_set: ABTreeSet<'a, Text<'a>> = ABTreeSet::new_in(alloc);
+        let mut paths_set = LinearGuard::new(BTreeSet::<Text<'a>>::new(), |v| v.drop_with(alloc));
         if let Some(Value::List(plist)) = map.get("paths") {
             for item in plist.as_slice() {
                 if let Some(s) = item.as_str().filter(|s| !s.is_empty()) {
@@ -1751,7 +1751,7 @@ fn parse_kb_jsonl<'a>(
             }
         }
 
-        let mut symbols_set: ABTreeSet<'a, Text<'a>> = ABTreeSet::new_in(alloc);
+        let mut symbols_set = LinearGuard::new(BTreeSet::<Text<'a>>::new(), |v| v.drop_with(alloc));
         if let Some(Value::List(slist)) = map.get("symbols") {
             for item in slist.as_slice() {
                 if let Some(s) = item.as_str().filter(|s| !s.is_empty()) {
@@ -1854,15 +1854,15 @@ fn parse_kb_jsonl<'a>(
         }
 
         let mut tags = Scratch::with_capacity(tags_set.len().min(MAX_CACHE_RESERVE));
-        for t in tags_set {
+        while let Some(t) = tags_set.pop_first() {
             tags.push(t);
         }
         let mut paths = Scratch::with_capacity(paths_set.len().min(MAX_CACHE_RESERVE));
-        for p in paths_set {
+        while let Some(p) = paths_set.pop_first() {
             paths.push(p);
         }
         let mut symbols = Scratch::with_capacity(symbols_set.len().min(MAX_CACHE_RESERVE));
-        for s in symbols_set {
+        while let Some(s) = symbols_set.pop_first() {
             symbols.push(s);
         }
 
@@ -1891,7 +1891,7 @@ fn parse_kb_jsonl<'a>(
 
 fn path_hashes_all_match<A: core::alloc::Allocator>(
     ph: &Map<A>,
-    anchors: &ABTreeMap<'_, Text<'_>, [u8; 32]>,
+    anchors: &BTreeMap<&str, [u8; 32]>,
 ) -> bool {
     for (path, val) in ph.iter() {
         let Value::Text(hex) = val else {
@@ -1960,13 +1960,13 @@ fn build_domains<'a>(
     edges: &[GraphEdge<'_>],
 ) -> Scratch<'a, DomainSummary<'a>> using alloc: Alloc<'a> {
     // Compute in-degree for crate centrality ranking within each domain.
-    let mut in_degree: ABTreeMap<'a, Text<'a>, u32> = ABTreeMap::new_in(alloc);
+    let mut in_degree = LinearGuard::new(BTreeMap::<&str, u32>::new(), |v| v.drop_with(alloc));
     for e in edges {
         if e.kind == EdgeKind::DependsOn {
             if let Some(cnt) = in_degree.get_mut(e.to.as_str()) {
                 *cnt = cnt.saturating_add(1);
             } else {
-                in_degree.insert(Text::from_str(e.to.as_str()), 1);
+                in_degree.insert(e.to.as_str(), 1);
             }
         }
     }
@@ -1981,8 +1981,8 @@ fn build_domains<'a>(
         kb_fresh: u32,
     }
 
-    let mut by_domain: ABTreeMap<'a, Text<'a>, Acc<'a>> = ABTreeMap::new_in(alloc);
-    let ensure = |map: &mut ABTreeMap<'a, Text<'a>, Acc<'a>>, dom: &str| {
+    let mut by_domain = LinearGuard::new(BTreeMap::<Text<'a>, Acc<'a>>::new(), |v| v.drop_with(alloc));
+    let ensure = |map: &mut BTreeMap<Text<'a>, Acc<'a>>, dom: &str| {
         if !map.contains_key(dom) {
             map.insert(
                 Text::from_str(dom),
@@ -2035,7 +2035,7 @@ fn build_domains<'a>(
     }
 
     let mut out = Scratch::with_capacity(by_domain.len().min(MAX_CACHE_RESERVE));
-    for (domain, mut acc) in by_domain {
+    while let Some((domain, mut acc)) = by_domain.pop_first() {
         acc.crates
             .sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.as_str().cmp(b.1.as_str())));
         let mut key_crates = Scratch::new();
@@ -2163,7 +2163,7 @@ fn contains_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
 }
 
 /// Scans arbitrary text for `docs/.../*.md` repo-relative paths.
-fn extract_doc_paths_from_text<'a>(text: &str, out: &mut ABTreeSet<'a, Text<'a>>) using alloc: Alloc<'a> {
+fn extract_doc_paths_from_text<'a>(text: &str, out: &mut BTreeSet<Text<'a>>) using alloc: Alloc<'a> {
     let mut rest = text;
     while let Some(candidate) = rest.find("docs/").and_then(|pos| rest.get(pos..)) {
         let mut parts = candidate.splitn(2, |ch: char| {
@@ -2181,7 +2181,7 @@ fn extract_doc_paths_from_text<'a>(text: &str, out: &mut ABTreeSet<'a, Text<'a>>
 fn extract_doc_links_from_markdown<'a>(
     doc_path: &str,
     line: &str,
-    out: &mut ABTreeSet<'a, Text<'a>>,
+    out: &mut BTreeSet<Text<'a>>,
 ) using alloc: Alloc<'a> {
     extract_doc_paths_from_text(line, out);
 
@@ -2237,7 +2237,7 @@ fn resolve_relative_path<'a>(base_file: &str, rel: &str) -> Text<'a> using alloc
 }
 
 /// Scans text for `crates/<name>` and `blaze-<name>` crate mentions.
-fn extract_crate_mentions<'a>(text: &str, out: &mut ABTreeSet<'a, Text<'a>>) using alloc: Alloc<'a> {
+fn extract_crate_mentions<'a>(text: &str, out: &mut BTreeSet<Text<'a>>) using alloc: Alloc<'a> {
     // 1. Explicit `crates/<dir>` references.
     let mut rest = text;
     while let Some((_, after)) = rest.split_once("crates/") {

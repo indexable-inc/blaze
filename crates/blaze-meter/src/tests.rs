@@ -11,14 +11,14 @@ use std::format;
 fn two_threads_counters_do_not_bleed() {
     let start = std::sync::Barrier::new(2);
     let (a, b) = std::thread::scope(|scope| {
-        let one = |by: u64, calls: u64| {
+        let one = |by: u16, calls: u64| {
             let start = &start;
             move || {
                 let before = Meter::now();
                 start.wait();
                 for _ in 0..1000 {
-                    add(Count::StoreGets, by);
-                    heap_allocated(by as usize);
+                    add(Count::StoreGets, u64::from(by));
+                    heap_allocated(usize::from(by));
                 }
                 for _ in 0..calls {
                     call(Call::Stat);
@@ -65,12 +65,12 @@ fn size_classes_bound_the_largest() {
 #[test]
 fn the_line_says_only_what_is_not_zero() {
     let mut used = Used::ZERO;
-    used.cells.counts[Count::StoreGets as usize] = 96_285;
-    used.cells.counts[Count::StoreRead as usize] = 1_003_422_144;
-    used.cells.counts[Count::StoreKeys as usize] = 1_204;
-    used.cells.calls[Call::Stat as usize] = 17;
+    used.cells.counts[Count::StoreGets.index()] = 96_285;
+    used.cells.counts[Count::StoreRead.index()] = 1_003_422_144;
+    used.cells.counts[Count::StoreKeys.index()] = 1_204;
+    used.cells.calls[Call::Stat.index()] = 17;
     used.cells.sizes[5] = 412;
-    used.cells.counts[Count::HeapBytes as usize] = 9_800_000;
+    used.cells.counts[Count::HeapBytes.index()] = 9_800_000;
     used.system.instructions = Reading::Got(1_210_000_000);
     used.system.minor_faults = Reading::Unavailable(Why::NotPerThread);
     let line = std::format!("{used}");
@@ -85,7 +85,7 @@ fn a_spread_keeps_the_sum_the_most_and_the_mean() {
     let mut spread = Spread::NONE;
     for gets in [2, 10, 6] {
         let mut used = Used::ZERO;
-        used.cells.counts[Count::StoreGets as usize] = gets;
+        used.cells.counts[Count::StoreGets.index()] = gets;
         used.system.minor_faults = Reading::Unavailable(Why::NotPerThread);
         spread.take(&used);
     }
@@ -152,8 +152,8 @@ fn waits_keep_the_longest_and_lose_nothing() {
     let mut tally = Tally::ZERO;
     let before = Meter::now_with(&tally);
     let mut sum = 0;
-    for (at, name) in NAMES.iter().enumerate() {
-        let ns = (at as u64 + 1) * 1000;
+    for (name, rank) in NAMES.iter().zip(1u64..) {
+        let ns = rank * 1000;
         tally.waited(name, None, ns);
         sum += ns;
     }
@@ -178,8 +178,8 @@ fn waits_keep_the_longest_and_lose_nothing() {
 fn phase_wait_reentry_keeps_the_whole_new_wait() {
     let mut tally = Tally::ZERO;
     tally.waited("returning", None, 1);
-    for id in 1..WAIT_ROWS {
-        tally.waited("other", Some(id as u64), 10);
+    for id in (1u64..).take(WAIT_ROWS - 1) {
+        tally.waited("other", Some(id), 10);
     }
     let before = *tally.waits();
     tally.waited("replacement", None, 20);
@@ -196,8 +196,8 @@ fn multi_wait_reentry_starts_a_new_row_in_the_same_slot() {
     let mut locks = Locks::ZERO;
     waits.charge("returning", None, 1, 1);
     locks.charge("returning", Behind::ReadBehindWrite, 1, None);
-    for id in 1..WAIT_ROWS {
-        waits.charge("kept", Some(id as u64), 1, 10);
+    for id in (1u64..).take(WAIT_ROWS - 1) {
+        waits.charge("kept", Some(id), 1, 10);
     }
     for name in OTHER_LOCKS {
         locks.charge(name, Behind::Holder, 10, None);
@@ -224,8 +224,8 @@ fn rejected_key_does_not_hide_retained_counter_wrap() {
     let mut locks = Locks::ZERO;
     waits.charge("retained", None, u64::MAX, u64::MAX);
     locks.charge("retained", Behind::Holder, u64::MAX, None);
-    for id in 1..WAIT_ROWS {
-        waits.charge("kept", Some(id as u64), 1, 10);
+    for id in (1u64..).take(WAIT_ROWS - 1) {
+        waits.charge("kept", Some(id), 1, 10);
     }
     for name in OTHER_LOCKS {
         locks.charge(name, Behind::Holder, 10, None);
@@ -271,17 +271,17 @@ fn returning_top_holder_keeps_all_new_time() {
 #[test]
 fn earlier_heap_overflow_cannot_mask_lock_overflow() {
     let mut used = Used::ZERO;
-    used.cells.counts[Count::HeapBytes as usize] = u64::MAX;
-    used.cells.counts[Count::LockWaits as usize] = 1;
-    used.cells.counts[Count::LockWaitNs as usize] = u64::MAX;
+    used.cells.counts[Count::HeapBytes.index()] = u64::MAX;
+    used.cells.counts[Count::LockWaits.index()] = 1;
+    used.cells.counts[Count::LockWaitNs.index()] = u64::MAX;
     used.locks.charge("lock", Behind::Holder, u64::MAX, None);
     let sum = used.plus(&used);
-    assert_eq!(sum.overflowed, Some(Field { group: Group::Counts, index: Count::HeapBytes as usize }));
+    assert_eq!(sum.overflowed, Some(Field { group: Group::Counts, index: Count::HeapBytes.index() }));
     for combined in [sum, Used::ZERO.plus(&sum), used.most(&sum), sum.divided(2)] {
         assert!(format!("{}", LocksReport { used: &combined, worker_ns: None }).contains("OVERFLOWED"));
     }
     assert!(!format!("{}", LocksReport { used: &used, worker_ns: None }).contains("OVERFLOWED"));
-    used.overflowed = Some(Field { group: Group::Counts, index: Count::LockWaits as usize });
+    used.overflowed = Some(Field { group: Group::Counts, index: Count::LockWaits.index() });
     assert!(format!("{}", LocksReport { used: &used, worker_ns: None }).contains("OVERFLOWED"));
 }
 
@@ -309,8 +309,8 @@ fn wait_reports_saturate_but_live_deltas_cross_the_total_limit() {
     let interval = live.since(&used.locks);
     assert_eq!(interval.total(), (1, 10));
     assert_eq!(interval.by_wait()[0].and_then(|row| row.top).map(|top| top.caused_ns), Some(10));
-    used.cells.counts[Count::LockWaits as usize] = 1;
-    used.cells.counts[Count::LockWaitNs as usize] = u64::MAX;
+    used.cells.counts[Count::LockWaits.index()] = 1;
+    used.cells.counts[Count::LockWaitNs.index()] = u64::MAX;
     let sum = used.plus(&used);
     assert!(sum.locks_reconcile());
     assert_eq!(sum.locks.total(), (2, u64::MAX));
@@ -329,12 +329,14 @@ fn lock_waits_reconcile_and_name_their_holder() {
     lock_waited("store.head", Behind::Holder, 10, holder("parse", 90));
     lock_waited("store.head", Behind::Holder, 25, holder("merge", 20));
     lock_waited("sched.ready", Behind::WriteBehindRead, 7, None);
-    for at in 0..(LOCK_ROWS as u64 + 4) {
-        lock_waited(["l0", "l1", "l2", "l3", "l4", "l5", "l6", "l7", "l8", "l9", "la", "lb", "lc", "ld", "le", "lf", "lg", "lh", "li", "lj"][at as usize], Behind::ReadBehindWrite, 1, None);
+    let extra: [&str; LOCK_ROWS + 4] = ["l0", "l1", "l2", "l3", "l4", "l5", "l6", "l7", "l8", "l9", "la", "lb", "lc", "ld", "le", "lf", "lg", "lh", "li", "lj"];
+    for lock in extra {
+        lock_waited(lock, Behind::ReadBehindWrite, 1, None);
     }
     let used = Meter::now().since(&before).expect("one thread's pair");
     assert!(used.locks_reconcile(), "{:?}", used.locks);
-    assert_eq!(used.locks.total(), (4 + LOCK_ROWS as u64 + 4, 30 + 10 + 25 + 7 + LOCK_ROWS as u64 + 4));
+    let extra_count = u64::try_from(extra.len()).expect("lock fixture length fits u64");
+    assert_eq!(used.locks.total(), (4 + extra_count, 30 + 10 + 25 + 7 + extra_count));
     let head = used.locks.by_wait()[0].expect("a row");
     assert_eq!((head.lock, head.contended, head.ns, head.longest_ns), ("store.head", 3, 65, 30));
     let top = head.top.expect("a holder");
@@ -347,7 +349,7 @@ fn lock_waits_reconcile_and_name_their_holder() {
     assert!(!report.contains("UNACCOUNTED"), "{report}");
     // A lock wait counted by the meter alone (the control): the report says so.
     let mut bypassed = used;
-    bypassed.cells.counts[Count::LockWaits as usize] += 1;
+    bypassed.cells.counts[Count::LockWaits.index()] += 1;
     assert!(!bypassed.locks_reconcile());
     assert!(format!("{}", LocksReport { used: &bypassed, worker_ns: None }).contains("UNACCOUNTED"));
 }
@@ -383,7 +385,7 @@ fn a_thread_frees_what_another_allocated_and_mixed_pairs_are_refused() {
     });
     let (allocated, a_before) = (a.0.expect("thread a's own pair"), a.1);
     let freed = b.expect("thread b's own pair");
-    let bytes = BLOCKS * SIZE as u64;
+    let bytes = BLOCKS * u64::try_from(SIZE).expect("block size fits u64");
     assert_eq!((allocated.allocations(), allocated.count(Count::HeapBytes), allocated.count(Count::HeapFrees)), (Ok(BLOCKS), bytes, 0));
     assert_eq!((freed.allocations(), freed.count(Count::HeapFreedBytes), freed.count(Count::HeapFrees)), (Ok(0), bytes, BLOCKS));
     assert_eq!(freed.heap_kept(), -i128::from(bytes), "a window that frees more than it allocates keeps a negative heap");
@@ -459,12 +461,12 @@ fn gathering_waits_is_a_function_of_the_multiset_not_the_order() {
     // Two workers' tables, neither past eight: the first saw a..h (100..107 ns), the second
     // i..l (1000..1003) and y and z at 105, tied with f.
     let mut first = Waited::ZERO;
-    for (at, name) in NAMES[..8].iter().enumerate() {
-        first.charge(name, None, 1, 100 + at as u64);
+    for (name, ns) in NAMES[..8].iter().zip(100u64..) {
+        first.charge(name, None, 1, ns);
     }
     let mut second = Waited::ZERO;
-    for (at, name) in NAMES[8..].iter().enumerate() {
-        second.charge(name, None, 1, 1000 + at as u64);
+    for (name, ns) in NAMES[8..].iter().zip(1000u64..) {
+        second.charge(name, None, 1, ns);
     }
     second.charge("y", Some(1), 1, 105);
     second.charge("z", Some(1), 1, 105);

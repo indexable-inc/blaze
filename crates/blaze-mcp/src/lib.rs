@@ -34,7 +34,7 @@ use blaze_json::{
 };
 use blaze_own::cap::{CompactString, CompactVec, String};
 use blaze_own::{
-    Alloc, DropWith, String as DataString, Vec as DataVec, format_in,
+    Alloc, DropWith, FixedString, String as DataString, Vec as DataVec, format_in, format_into,
 };
 use blaze_repl::{EvalDiagnostic, EvalResponse, ReplEdition};
 
@@ -242,7 +242,7 @@ impl McpCore {
                 "frame exceeds MAX_MESSAGE_BYTES ({} > {MAX_MESSAGE_BYTES})",
                 frame.len()
             );
-            return Step::Reply(encode_null_error_in(ERR_INVALID_REQUEST, msg.as_str()));
+            return Step::Reply(encode_error_message(None, ERR_INVALID_REQUEST, msg));
         }
 
         if frame.contains(&b'\n') || frame.contains(&b'\r') {
@@ -254,7 +254,7 @@ impl McpCore {
             Ok(v) => v,
             Err(err) => {
                 let msg = format_in!(alloc, "parse error: {err}");
-                return Step::Reply(encode_null_error_in(ERR_PARSE, msg.as_str()));
+                return Step::Reply(encode_error_message(None, ERR_PARSE, msg));
             }
         };
 
@@ -294,10 +294,7 @@ impl McpCore {
                     alloc,
                     "invalid request: unexpected envelope field `{k}`"
                 );
-                let reply = match &id {
-                    Some(req_id) => encode_error_in(req_id, ERR_INVALID_REQUEST, msg.as_str()),
-                    None => encode_null_error_in(ERR_INVALID_REQUEST, msg.as_str()),
-                };
+                let reply = encode_error_message(id.as_ref(), ERR_INVALID_REQUEST, msg);
                 id.drop_with(alloc);
                 return Step::Reply(reply);
             }
@@ -305,34 +302,22 @@ impl McpCore {
 
         // Validate `"jsonrpc": "2.0"`.
         if map.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
-            let reply = match &id {
-                Some(req_id) => encode_error_in(
-                    req_id,
-                    ERR_INVALID_REQUEST,
-                    "invalid request: `jsonrpc` must be \"2.0\"",
-                ),
-                None => encode_null_error_in(
-                    ERR_INVALID_REQUEST,
-                    "invalid request: `jsonrpc` must be \"2.0\"",
-                ),
-            };
+            let reply = encode_error_message(
+                id.as_ref(),
+                ERR_INVALID_REQUEST,
+                DataString::from_str_in("invalid request: `jsonrpc` must be \"2.0\"", alloc),
+            );
             id.drop_with(alloc);
             return Step::Reply(reply);
         }
 
         // Validate `"method": <string>`.
         let Some(method) = map.get("method").and_then(Value::as_str) else {
-            let reply = match &id {
-                Some(req_id) => encode_error_in(
-                    req_id,
-                    ERR_INVALID_REQUEST,
-                    "invalid request: missing string `method`",
-                ),
-                None => encode_null_error_in(
-                    ERR_INVALID_REQUEST,
-                    "invalid request: missing string `method`",
-                ),
-            };
+            let reply = encode_error_message(
+                id.as_ref(),
+                ERR_INVALID_REQUEST,
+                DataString::from_str_in("invalid request: missing string `method`", alloc),
+            );
             id.drop_with(alloc);
             return Step::Reply(reply);
         };
@@ -438,7 +423,7 @@ impl McpCore {
                                     "invalid params: unexpected field `{k}` in tools/list"
                                 );
                                 let reply =
-                                    encode_error_in(&req_id, ERR_INVALID_PARAMS, msg.as_str());
+                                    encode_error_message(Some(&req_id), ERR_INVALID_PARAMS, msg);
                                 req_id.free();
                                 return Step::Reply(reply);
                             }
@@ -470,7 +455,7 @@ impl McpCore {
             "tools/call" => self.handle_tools_call(req_id, params),
             other => {
                 let msg = format_in!(alloc, "method not found: `{other}`");
-                let reply = encode_error_in(&req_id, ERR_METHOD_NOT_FOUND, msg.as_str());
+                let reply = encode_error_message(Some(&req_id), ERR_METHOD_NOT_FOUND, msg);
                 req_id.free();
                 Step::Reply(reply)
             }
@@ -498,7 +483,7 @@ impl McpCore {
                     alloc,
                     "invalid params: unexpected field `{k}` in tools/call"
                 );
-                let reply = encode_error_in(&id, ERR_INVALID_PARAMS, msg.as_str());
+                let reply = encode_error_message(Some(&id), ERR_INVALID_PARAMS, msg);
                 id.free();
                 return Step::Reply(reply);
             }
@@ -532,7 +517,7 @@ impl McpCore {
                     alloc,
                     "unknown tool `{other}` (expected `blaze_eval` or `blaze_rpc`)"
                 );
-                let reply = encode_error_in(&id, ERR_INVALID_PARAMS, msg.as_str());
+                let reply = encode_error_message(Some(&id), ERR_INVALID_PARAMS, msg);
                 id.free();
                 Step::Reply(reply)
             }
@@ -545,8 +530,8 @@ fn decode_eval_tool_call<'a>(
     args_val: &Value<Alloc<'a>>,
 ) -> Step<'a> using alloc: Alloc<'a> {
     let cursor = Cursor::root(args_val, alloc);
-    let parsed: Result<(DataString<Alloc<'a>>, bool, Option<ReplEdition>), _> = cursor.fields(|f| {
-        let code: DataString<Alloc<'a>> = f.take("code")?;
+    let parsed = cursor.fields(|f| {
+        let code = f.cursor("code")?.text()?;
         let reset = match f.cursor_opt("reset")? {
             Some(c) => c.bool()?,
             None => false,
@@ -560,21 +545,21 @@ fn decode_eval_tool_call<'a>(
 
     match parsed {
         Ok((code, reset, edition)) => {
-            if let Err(reason) = blaze_repl::validate_session_code(code.as_str()) {
+            if let Err(reason) = blaze_repl::validate_session_code(code) {
                 let reply = encode_error_in(&id, ERR_INVALID_PARAMS, reason);
                 id.free();
                 return Step::Reply(reply);
             }
             Step::CallEval {
                 id,
-                code: CompactString::from_str(code.as_str()),
+                code: CompactString::from_str(code),
                 reset,
                 edition,
             }
         }
         Err(err) => {
             let msg = format_in!(alloc, "invalid `blaze_eval` arguments: {err}");
-            let reply = encode_error_in(&id, ERR_INVALID_PARAMS, msg.as_str());
+            let reply = encode_error_message(Some(&id), ERR_INVALID_PARAMS, msg);
             id.free();
             Step::Reply(reply)
         }
@@ -601,7 +586,7 @@ fn decode_rpc_tool_call<'a>(
                 alloc,
                 "invalid `blaze_rpc` arguments: unexpected field `{k}` (only `request` is allowed)"
             );
-            let reply = encode_error_in(&id, ERR_INVALID_PARAMS, msg.as_str());
+            let reply = encode_error_message(Some(&id), ERR_INVALID_PARAMS, msg);
             id.free();
             return Step::Reply(reply);
         }
@@ -621,7 +606,7 @@ fn decode_rpc_tool_call<'a>(
         Ok(request) => Step::CallRpc { id, request },
         Err(err) => {
             let msg = format_in!(alloc, "invalid `blaze_rpc` request: {err}");
-            let reply = encode_error_in(&id, ERR_INVALID_PARAMS, msg.as_str());
+            let reply = encode_error_message(Some(&id), ERR_INVALID_PARAMS, msg);
             id.free();
             Step::Reply(reply)
         }
@@ -661,7 +646,7 @@ fn encode_result_body<A: Allocator>(
     let mut out = DataString::from_str_in(r#"{"id":"#, alloc);
     if let Err(err) = write_into(&id.to_value(alloc), &mut out, JsonWriteOptions::COMPACT) {
         let msg = format_in!(alloc, "cannot encode request ID: {err}");
-        return encode_null_error_in(ERR_INTERNAL, msg.as_str());
+        return encode_error_message(None, ERR_INTERNAL, msg);
     }
     out.push_str(r#","jsonrpc":"2.0","result":"#);
     if let Some((text, is_error)) = tool {
@@ -669,7 +654,7 @@ fn encode_result_body<A: Allocator>(
         let message = Value::Text(DataString::from_str_in(text, alloc));
         if let Err(err) = write_into(&message, &mut out, JsonWriteOptions::COMPACT) {
             let msg = format_in!(alloc, "cannot encode tool text: {err}");
-            return encode_error_in(id, ERR_INTERNAL, msg.as_str());
+            return encode_error_message(Some(id), ERR_INTERNAL, msg);
         }
         out.push_str(r#","type":"text"}],"isError":"#);
         out.push_str(if is_error { "true" } else { "false" });
@@ -677,7 +662,7 @@ fn encode_result_body<A: Allocator>(
     }
     if let Err(err) = write_into(body, &mut out, JsonWriteOptions::COMPACT) {
         let msg = format_in!(alloc, "cannot encode result: {err}");
-        return encode_error_in(id, ERR_INTERNAL, msg.as_str());
+        return encode_error_message(Some(id), ERR_INTERNAL, msg);
     }
     if tool.is_some() {
         out.push('}');
@@ -689,10 +674,7 @@ fn encode_result_body<A: Allocator>(
 /// Encode a JSON-RPC 2.0 error response with `id: null` (linear-safe helper avoiding an
 /// unconsumed temporary [`RequestId::Null`]).
 pub fn encode_null_error_in(code: i64, message: &str) -> String using alloc: Alloc<'_> {
-    let null_id = RequestId::Null;
-    let out = encode_error_in(&null_id, code, message);
-    null_id.free();
-    out
+    encode_error_message(None, code, DataString::from_str_in(message, alloc))
 }
 
 /// Encode a JSON-RPC 2.0 error response (`{"error":{"code":...,"message":...},"id":...,"jsonrpc":"2.0"}`).
@@ -701,13 +683,22 @@ pub fn encode_error_in(
     code: i64,
     message: &str,
 ) -> String using alloc: Alloc<'_> {
+    encode_error_message(Some(id), code, DataString::from_str_in(message, alloc))
+}
+
+fn encode_error_message<'a>(
+    id: Option<&RequestId>,
+    code: i64,
+    message: DataString<Alloc<'a>>,
+) -> String using alloc: Alloc<'a> {
     let mut err_obj = Map::new_in(alloc);
     err_obj.insert(DataString::from_str_in("code", alloc), Value::Int(Int::from_i64(code)));
-    insert_str(&mut err_obj, "message", message, &alloc);
+    err_obj.insert(DataString::from_str_in("message", alloc), Value::Text(message));
 
     let mut env = Map::new_in(alloc);
     insert_str(&mut env, "jsonrpc", "2.0", &alloc);
-    env.insert(DataString::from_str_in("id", alloc), id.to_value(alloc));
+    let id = id.map_or(Value::Null, |id| id.to_value(alloc));
+    env.insert(DataString::from_str_in("id", alloc), id);
     env.insert(DataString::from_str_in("error", alloc), Value::Map(err_obj));
 
     encode_map_compact(env)
@@ -1126,7 +1117,8 @@ pub fn format_rpc_summary_in<A: Allocator>(resp: &Response<A>) -> String using a
             // A completed RPC can still be a failed tool invocation. Match the
             // driver's isError decision even when the child also printed stdout.
             if *exit_code != 0 {
-                let status = format_in!(alloc, "failed (exit_code={exit_code})");
+                let mut status = FixedString::<{ "failed (exit_code=-2147483648)".len() }>::new();
+                format_into!(&mut status, "failed (exit_code={exit_code})");
                 out.push_str(status.as_str());
                 if !diagnostics.iter().any(|d| d.severity == DiagnosticSeverity::Error) {
                     for field in [stderr, tab, stdout] {

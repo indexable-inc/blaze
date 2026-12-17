@@ -4,7 +4,7 @@
 //! dotted error paths, `CompileMode` `--opts` decoding, `Response` round-trips, and `blaze-tab`.
 
 use blaze_data::{Kind, Shape};
-use blaze_own::{Alloc, DropWith, LinearGuard, String, Vec, format_in};
+use blaze_own::{Alloc, DropWith, LinearGuard, String, Vec, cap, format_in};
 
 use crate::{
     ApiDecodeError, BuildSpec, CfgMatrixMode, CheckSpec, CommandStats, CompileMode,
@@ -346,23 +346,25 @@ fn unknown_keys_and_illegal_variant_fields_refused_with_exact_paths() {
 fn request_byte_limit_includes_whitespace_before_decoding() {
     let a = heap();
     let most = 1024 * 1024;
-    let mut text = String::from_str_in(r#"{"cmd":"check"}"#, a);
-    for _ in text.as_str().len()..most {
+    with alloc = a {
+        let mut text = LinearGuard::new(cap::String::from_str(r#"{"cmd":"check"}"#), |s| s.drop_with(a));
+        for _ in text.as_str().len()..most {
+            text.push(' ');
+        }
+        decode_request_json(text.as_str(), a).expect("exactly 1 MiB");
         text.push(' ');
-    }
-    decode_request_json(text.as_str(), a).expect("exactly 1 MiB");
-    text.push(' ');
-    match decode_request_json(text.as_str(), a).expect_err("oversized JSON") {
-        ApiDecodeError::Syntax(e) => {
-            assert_eq!(e.what, blaze_json::What::TooLarge { len: most + 1, most });
+        match decode_request_json(text.as_str(), a).expect_err("oversized JSON") {
+            ApiDecodeError::Syntax(e) => {
+                assert_eq!(e.what, blaze_json::What::TooLarge { len: most + 1, most });
+            }
+            ApiDecodeError::Schema(e) => panic!("parsed oversized JSON: {e}"),
         }
-        ApiDecodeError::Schema(e) => panic!("parsed oversized JSON: {e}"),
-    }
-    match decode_request_tab(text.as_str(), a).expect_err("oversized TAB") {
-        crate::ApiTabDecodeError::Syntax(e) => {
-            assert_eq!(e.what, blaze_tab::What::TooLarge { len: most + 1, most });
+        match decode_request_tab(text.as_str(), a).expect_err("oversized TAB") {
+            crate::ApiTabDecodeError::Syntax(e) => {
+                assert_eq!(e.what, blaze_tab::What::TooLarge { len: most + 1, most });
+            }
+            crate::ApiTabDecodeError::Schema(e) => panic!("parsed oversized TAB: {e}"),
         }
-        crate::ApiTabDecodeError::Schema(e) => panic!("parsed oversized TAB: {e}"),
     }
 }
 
@@ -591,43 +593,16 @@ fn build_spec_and_emit_mode_strict_json_and_tab_round_trip() {
 
     // Standalone CLI argv carries canonical `--emit` + `--lto`.
     let sa_argv = sa_full_lto.to_cli_argv_in(a);
-    let sa_slices: Vec<&str, _> = {
-        let mut v = Vec::with_capacity_in(sa_argv.len(), a);
-        for s in sa_argv.iter() {
-            v.push(s.as_str());
-        }
-        v
-    };
-    assert_eq!(
-        sa_slices.as_slice(),
-        &["blaze", "build", "--emit", "standalone:full", "--lto", "full", "--release"]
-    );
+    let expected = ["blaze", "build", "--emit", "standalone:full", "--lto", "full", "--release"];
+    assert!(sa_argv.iter().map(|s| s.as_str()).eq(expected), "expected {expected:?}, got {sa_argv:?}");
 
     // 7. Single-invocation batched CLI argv conversion.
     let argv = pre.to_cli_argv_in(a);
-    let slices: Vec<&str, _> = {
-        let mut v = Vec::with_capacity_in(argv.len(), a);
-        for s in argv.iter() {
-            v.push(s.as_str());
-        }
-        v
-    };
-    assert_eq!(
-        slices.as_slice(),
-        &[
-            "blaze",
-            "build",
-            "-p",
-            "blaze-api",
-            "-p",
-            "blaze-repl",
-            "--emit",
-            "precompiled",
-            "--release",
-            "--workers",
-            "8",
-        ]
-    );
+    let expected = [
+        "blaze", "build", "-p", "blaze-api", "-p", "blaze-repl", "--emit", "precompiled",
+        "--release", "--workers", "8",
+    ];
+    assert!(argv.iter().map(|s| s.as_str()).eq(expected), "expected {expected:?}, got {argv:?}");
 
     // 8. BuildSpec -> Request uses Target::Packages for multi-crate batches.
     let req = pre.to_request_in(a);
@@ -764,26 +739,28 @@ fn build_spec_rejects_unknown_keys_and_illegal_combinations() {
 #[test]
 fn tab_decoders_bound_expansion_before_rejecting_unknown_fields() {
     let a = heap();
-    let mut tab = String::from_str_in("{cmd:check extra:[[", a);
-    for _ in 0..1024 {
-        tab.push('x');
-    }
-    tab.push_str("];");
-    for _ in 0..65 {
-        tab.push_str(" [1]");
-    }
-    tab.push_str("]}");
-    for error in [
-        decode_request_tab(tab.as_str(), a).expect_err("request"),
-        decode_build_spec_tab(tab.as_str(), a).expect_err("build"),
-        decode_check_spec_tab(tab.as_str(), a).expect_err("check"),
-        decode_test_spec_tab(tab.as_str(), a).expect_err("test"),
-    ] {
-        match error {
-            crate::ApiTabDecodeError::Syntax(e) => {
-                assert_eq!(e.what, blaze_tab::What::TooLarge { len: 65 * 1024, most: 64 * 1024 });
+    with alloc = a {
+        let mut tab = LinearGuard::new(cap::String::from_str("{cmd:check extra:[["), |s| s.drop_with(a));
+        for _ in 0..1024 {
+            tab.push('x');
+        }
+        tab.push_str("];");
+        for _ in 0..65 {
+            tab.push_str(" [1]");
+        }
+        tab.push_str("]}");
+        for error in [
+            decode_request_tab(tab.as_str(), a).expect_err("request"),
+            decode_build_spec_tab(tab.as_str(), a).expect_err("build"),
+            decode_check_spec_tab(tab.as_str(), a).expect_err("check"),
+            decode_test_spec_tab(tab.as_str(), a).expect_err("test"),
+        ] {
+            match error {
+                crate::ApiTabDecodeError::Syntax(e) => {
+                    assert_eq!(e.what, blaze_tab::What::TooLarge { len: 65 * 1024, most: 64 * 1024 });
+                }
+                crate::ApiTabDecodeError::Schema(e) => panic!("expanded the entire table: {e}"),
             }
-            crate::ApiTabDecodeError::Schema(e) => panic!("expanded the entire table: {e}"),
         }
     }
 }

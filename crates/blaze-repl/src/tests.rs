@@ -560,7 +560,8 @@ impl Rng64 {
     }
 
     fn range(&mut self, upper: usize) -> usize {
-        (self.next() as usize) % upper
+        let bound = u64::try_from(upper).unwrap();
+        usize::try_from(self.next() % bound).unwrap()
     }
 }
 

@@ -184,6 +184,17 @@
         "crates/blaze-sh/src/span.rs",
         "crates/blaze-sh/src/schema.rs"
       ]
+    },
+    {
+      "lane": "H342",
+      "severity": "P2",
+      "summary": "Preserve UTF-8 and numeric parse errors and remove test casts.",
+      "mechanism": "Share UTF-8 diagnostics across file and binary conversions. Use Tape::index, checked fixture lengths and exact floating-point boundaries.",
+      "files": [
+        "crates/blaze-sh/src/builtins.rs",
+        "crates/blaze-sh/src/persist_tests.rs",
+        "crates/blaze-sh/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -201,6 +212,7 @@
     "H244 static review found matching signatures for blaze-own, blaze-data, blaze-json, blaze-toml, blaze-glob, blaze-sniff and test-only blaze-sim. The apps workspace does not enable blaze-toml/data for standalone blaze-sh. Document::to_value_in, write_document and DocumentOptions require that feature. Manifest changes were outside this source audit. No targeted Stage-0 constructs remain, including in tests.",
     "H267 static audit verified ordered environment and ranking outputs, scoped rollback, replay cleanup and Stage-0 usage. Sorted ps and preflighted filesystem batches. The host owns children, descriptors and completed filesystem effects. Clarified in protocol.rs that final descendant cleanup leaves the cancellation signal unchanged.",
     "H302 static audit removed production panic sites, unchecked indexing and narrowing casts, and capped allocation requests. Reviewed recursion limits, deterministic ordering, exhaustive enum matches and Stage-0 compatibility across all 13 production files.",
-    "H335 static scan found no remaining production numeric, char or raw-pointer casts with `as`. Ready for blaze_edition_as_cast = Deny."
+    "H335 static scan found no remaining production numeric, char or raw-pointer casts with `as`. Ready for blaze_edition_as_cast = Deny.",
+    "H342 static audit found only blaze_data wire containers and the String<B> output required by blaze_toml::write_document. Shell strings and vectors use cap with scoped teardown."
   ]
 }

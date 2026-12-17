@@ -49,6 +49,17 @@
         "crates/blaze-api/src/build_spec.rs",
         "crates/blaze-api/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H342",
+      "severity": "P2",
+      "summary": "Remove stored allocators from package validation and test scratch buffers.",
+      "mechanism": "Guard a scoped BrandedVec for sorting names and cap strings for decoder tests. Compare argv directly, share string-list cloning and use cross-allocator equality.",
+      "files": [
+        "crates/blaze-api/src/lib.rs",
+        "crates/blaze-api/src/build_spec.rs",
+        "crates/blaze-api/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -65,6 +76,7 @@
     "H244 static review found no signature mismatches in allocator, data, JSON or TAB calls or in blaze-cli consumers. The Stage-0 sweep required no source changes.",
     "H267 verified deterministic JSON and TAB encoding, ordered argument lists and local decoding state. No unordered output, persistent mutations or targeted Stage-0 traps found.",
     "H302 capped initial allocations, checked decimal formatting and removed panic paths in JSON and TAB codecs.",
-    "H335 static scan found no remaining production numeric, char or raw-pointer casts with `as`. Ready for blaze_edition_as_cast = Deny."
+    "H335 static scan found no remaining production numeric, char or raw-pointer casts with `as`. Ready for blaze_edition_as_cast = Deny.",
+    "H342 static audit preserved public request, response, spec, argv and wire types. Scoped scratch is guarded on success and duplicate-name rejection."
   ]
 }

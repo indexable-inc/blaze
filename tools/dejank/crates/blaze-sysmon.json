@@ -31,6 +31,15 @@
       "files": [
         "crates/blaze-sysmon/src/lib.rs"
       ]
+    },
+    {
+      "lane": "H342",
+      "severity": "P2",
+      "summary": "Remove stored allocators from PID and pane indexes and the collapsed PID set.",
+      "mechanism": "Insert in reverse to preserve first-PID precedence, release scratch trees after lookup and drop the collapsed set with the engine. Use u8 indices in the sort-column test.",
+      "files": [
+        "crates/blaze-sysmon/src/lib.rs"
+      ]
     }
   ],
   "open": [
@@ -57,6 +66,7 @@
     "H244 static audit confirmed blaze-own container, allocator, linear ownership and test APIs match. No targeted Stage-0 constructs were found.",
     "H267 verified ordered snapshot maps, total float comparisons and PID tie-breaks in process and folder views. No fallible I/O state or targeted Stage-0 traps found.",
     "H302 checked history, ancestry and process tree access, capped initial allocations and bounded metric conversions.",
-    "H335 static scan found no remaining production numeric, char or raw-pointer casts with `as`. Ready for blaze_edition_as_cast = Deny."
+    "H335 static scan found no remaining production numeric, char or raw-pointer casts with `as`. Ready for blaze_edition_as_cast = Deny.",
+    "H342 verified cap vectors, strings and tree teardown statically. The previous-process map retains the engine allocator across calls for updates and teardown."
   ]
 }

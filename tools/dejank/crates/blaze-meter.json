@@ -53,6 +53,15 @@
         "crates/blaze-meter/src/lib.rs",
         "crates/blaze-meter/src/print.rs"
       ]
+    },
+    {
+      "lane": "H342",
+      "severity": "P2",
+      "summary": "Remove numeric casts from meter unit tests.",
+      "mechanism": "Use the counter index methods, typed wait ranges, direct lock iteration and lossless or checked size conversions.",
+      "files": [
+        "crates/blaze-meter/src/tests.rs"
+      ]
     }
   ],
   "open": [
@@ -78,6 +87,7 @@
     "H244 static audit confirmed Linux and macOS counter signatures. Aligned Linux guards with blaze-sys support for x86_64 and aarch64 and replaced pointer addr() for Stage-0 compatibility.",
     "H267 fixed report ties and reviewed perf error cleanup and Stage-0 calls. Live bounded tallies retain their documented order-dependent eviction policy.",
     "H302 checked counter, report and OS buffer access and bounded conversions of OS readings.",
-    "H335 static scan found no remaining production numeric, char or raw-pointer casts with `as`. Ready for blaze_edition_as_cast = Deny."
+    "H335 static scan found no remaining production numeric, char or raw-pointer casts with `as`. Ready for blaze_edition_as_cast = Deny.",
+    "H342 removed test casts and found no stored-allocator containers. The formatter's checked conversion to u16 always fits because decimal groups are below 1000."
   ]
 }

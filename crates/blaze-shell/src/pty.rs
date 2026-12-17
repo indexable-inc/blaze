@@ -320,8 +320,8 @@ impl Pty {
                     .and_then(|n| n.checked_sub(value.len()))
                     .and_then(|n| n.checked_sub(2))
                     .ok_or("PTY environment exceeds launch budget")?;
-                entries.push(CString::new(format!("{key}={value}")).map_err(|_| {
-                    format!("invalid PTY environment entry {index}")
+                entries.push(CString::new(format!("{key}={value}")).map_err(|error| {
+                    format!("invalid PTY environment entry {index}: {error}")
                 })?);
             }
         }
@@ -331,7 +331,7 @@ impl Pty {
         } else {
             let default = crate::host::DEFAULT_EXEC_PATH;
             entries.push(CString::new(format!("PATH={default}"))
-                .map_err(|_| "invalid default PTY search path".to_owned())?);
+                .map_err(|error| format!("invalid default PTY search path: {error}"))?);
             default
         };
         Self::spawn_inner(argv, dir, path.as_bytes(), &entries, Winsize::new(cols, rows, px))
