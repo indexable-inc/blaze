@@ -103,6 +103,7 @@
     "H252 source audit found no signature mismatches or listed Stage-0 incompatibilities. The runtime public API is unchanged.",
     "H331 static review covered all six production safety rules. No compilation was run.",
     "H360 static review (2026-12-17 UTC) covered 8 changed source files. Wildcard error mappings went from 25 to zero. No local compilation.",
-    "H360 P2 (src/auth.rs, src/checkout.rs, src/cli_util.rs, src/entry.rs, src/env_files.rs, src/guarded.rs, src/home.rs, src/sibling.rs). Replace the sibling command macro with typed metadata. Use a const specification for all 20 commands, guard checkout scratch, and preserve bounded runtime, filesystem and redacted authentication details."
+    "H360 P2 (src/auth.rs, src/checkout.rs, src/cli_util.rs, src/entry.rs, src/env_files.rs, src/guarded.rs, src/home.rs, src/sibling.rs). Replace the sibling command macro with typed metadata. Use a const specification for all 20 commands, guard checkout scratch, and preserve bounded runtime, filesystem and redacted authentication details.",
+    "H411 read_complete uses no_std eintr_retry with one interrupt budget across short reads. Added a regression case. No public legacy Vec or panic targets found."
   ]
 }

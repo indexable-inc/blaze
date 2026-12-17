@@ -7,14 +7,15 @@
 use core::alloc::Allocator;
 
 use blaze_data::{Cursor, Kind, Shape, ShapeError, Value};
-use blaze_own::{AllocFailure, Box as OwnBox, Refused, SharedAlloc, String as OwnString, Vec as OwnVec};
+use crate::GuardedVec;
+use blaze_own::{AllocFailure, Box as OwnBox, Refused, SharedAlloc, String as OwnString};
 use blaze_search::engine::DEFAULT_RRF_K;
 
 use crate::ast::{
     BoostWeights, FieldKind, FileKind, ParsedQuery, QueryBranch, QueryExpr, QueryHints,
-    string_from_str,
 };
 use crate::error::{ParseError, SchemaError, TabSyntaxError};
+use crate::explain::{ExplainError, render_in};
 use crate::parser::parse_query_str;
 use crate::range::{
     RangeFilter, parse_depth_range, parse_dimension_range, parse_duration_range, parse_mtime_range,
@@ -48,11 +49,17 @@ impl<A: Allocator> From<ShapeError<A>> for LocalErr<'_, A> {
 impl<'a, A: Allocator> LocalErr<'a, A> {
     fn into_schema(self, alloc: SharedAlloc<'a>) -> SchemaError<'a> {
         match self {
-            Self::Shape(err) => SchemaError::Shape(ShapeError {
-                path: string_from_str(err.path.as_str(), alloc),
-                shape: err.shape,
-                note: string_from_str(err.note.as_str(), alloc),
-            }),
+            Self::Shape(err) => {
+                let path = match OwnString::try_from_str_in(err.path.as_str(), alloc) {
+                    Ok(path) => path,
+                    Err(source) => return SchemaError::Allocation(source),
+                };
+                let note = match OwnString::try_from_str_in(err.note.as_str(), alloc) {
+                    Ok(note) => note,
+                    Err(source) => return SchemaError::Allocation(source),
+                };
+                SchemaError::Shape(ShapeError { path, shape: err.shape, note })
+            }
             Self::Schema(err) => err,
         }
     }
@@ -65,11 +72,15 @@ pub fn parse_query_tab<'a>(
 ) -> Result<ParsedQuery<'a>, SchemaError<'a>> {
     let local = alloc.local();
     let value = blaze_tab::read(bytes, blaze_tab::Limits::SHIPPED, local).map_err(|err| {
+        let path = match OwnString::try_from_str_in(err.path.as_str(), alloc) {
+            Ok(path) => path,
+            Err(source) => return SchemaError::Allocation(source),
+        };
         SchemaError::Tab(TabSyntaxError {
             at: err.at,
             line: err.line,
             col: err.col,
-            path: string_from_str(err.path.as_str(), alloc),
+            path,
             what: err.what,
         })
     })?;
@@ -105,34 +116,27 @@ pub fn parse_query_value_in<'a, A: Allocator + Clone>(
     decode_query_cursor(&root, out_alloc).map_err(|err| err.into_schema(out_alloc))
 }
 
-fn cursor_path<'a, A: Allocator + Clone>(
-    cursor: &Cursor<'_, '_, A>,
-    alloc: SharedAlloc<'a>,
-) -> OwnString<SharedAlloc<'a>> {
-    let mut out = OwnString::new_in(alloc);
-    // Owned strings implement infallible fmt::Write. Keep the original parse
-    // error without a path if a path formatter itself rejects the value.
-    if cursor.at().write_into(&mut out).is_err() {
-        out.truncate(0);
-    }
-    out
-}
-
 fn expr_err<'a, A: Allocator + Clone>(
     cursor: &Cursor<'_, '_, A>,
     error: ParseError,
     alloc: SharedAlloc<'a>,
 ) -> LocalErr<'a, A> {
-    LocalErr::Schema(SchemaError::Expr { path: cursor_path(cursor, alloc), error })
+    let path = match render_in(alloc, |sink| cursor.at().write_into(sink)) {
+        Ok(path) => path,
+        Err(ExplainError::Allocation(source)) => return LocalErr::from(source),
+        // Preserve the original parse error even when the path itself cannot be formatted.
+        Err(ExplainError::Format(_)) => OwnString::new_in(alloc),
+    };
+    LocalErr::Schema(SchemaError::Expr { path, error })
 }
 
 fn decode_query_cursor<'a, A: Allocator + Clone>(
     root: &Cursor<'_, '_, A>,
     alloc: SharedAlloc<'a>,
 ) -> Result<ParsedQuery<'a>, LocalErr<'a, A>> {
-    let mut clauses = OwnVec::new_in(alloc);
-    let mut branches = OwnVec::new_in(alloc);
-    let mut branch_or_exprs = OwnVec::new_in(alloc);
+    let mut clauses = GuardedVec::new_in(alloc);
+    let mut branches = GuardedVec::new_in(alloc);
+    let mut branch_or_exprs = GuardedVec::new_in(alloc);
     let mut rrf_k = DEFAULT_RRF_K;
     let mut hints = QueryHints::DEFAULT;
 
@@ -170,7 +174,7 @@ fn decode_query_cursor<'a, A: Allocator + Clone>(
 
         if let Some(c) = f.cursor_opt("should")? {
             if !c.is_null() {
-                let mut should_items = OwnVec::new_in(alloc);
+                let mut should_items = GuardedVec::new_in(alloc);
                 decode_expr_list(&c, alloc, |expr| Ok(should_items.try_push(expr)?))?;
                 if !should_items.is_empty() {
                     clauses.try_push(QueryExpr::try_or(should_items, alloc)?)?;
@@ -304,7 +308,7 @@ fn decode_query_cursor<'a, A: Allocator + Clone>(
                         alloc,
                     ));
                 }
-                clauses.try_push(QueryExpr::SimilarTo { path: string_from_str(trimmed, alloc) })?;
+                clauses.try_push(QueryExpr::SimilarTo { path: OwnString::try_from_str_in(trimmed, alloc)? })?;
             }
         }
 
@@ -329,11 +333,11 @@ fn decode_query_cursor<'a, A: Allocator + Clone>(
     // onto each RRF branch so mandatory exclusions and filters apply identically across all branches.
     if !branches.is_empty() && !clauses.is_empty() {
         for branch in branches.as_mut_slice().iter_mut() {
-            let mut combined = OwnVec::try_with_capacity_in(1 + clauses.len().min(4096), alloc)?;
-            let orig = core::mem::replace(&mut branch.expr, QueryExpr::And(OwnVec::new_in(alloc)));
+            let mut combined = GuardedVec::try_with_capacity_in(1 + clauses.len().min(4096), alloc)?;
+            let orig = core::mem::replace(&mut branch.expr, QueryExpr::And(GuardedVec::new_in(alloc)));
             combined.try_push(orig)?;
             for clause in clauses.iter() {
-                combined.try_push(clause.clone_in(alloc))?;
+                combined.try_push(clause.try_clone_in(alloc)?)?;
             }
             branch.expr = QueryExpr::try_and(combined, alloc)?;
         }
@@ -353,8 +357,8 @@ fn decode_query_cursor<'a, A: Allocator + Clone>(
 fn decode_branches<'a, A: Allocator + Clone>(
     cursor: &Cursor<'_, '_, A>,
     alloc: SharedAlloc<'a>,
-    out: &mut OwnVec<QueryBranch<'a>, SharedAlloc<'a>>,
-    out_or_exprs: &mut OwnVec<QueryExpr<'a>, SharedAlloc<'a>>,
+    out: &mut GuardedVec<'a, QueryBranch<'a>>,
+    out_or_exprs: &mut GuardedVec<'a, QueryExpr<'a>>,
 ) -> Result<(), LocalErr<'a, A>> {
     match cursor.value() {
         Value::Map(_) => {
@@ -386,11 +390,11 @@ fn decode_single_branch<'a, A: Allocator + Clone>(
             return Err(expr_err(&terms_c, ParseError::EmptyQuery, alloc));
         }
         let expr = parse_query_str(terms_raw, alloc).map_err(|e| expr_err(&terms_c, e, alloc))?;
-        let dup_expr = expr.clone_in(alloc);
+        let dup_expr = expr.try_clone_in(alloc)?;
         let lang = match f.cursor_opt("lang")? {
             Some(lc) if !lc.is_null() => {
                 let l = lc.text()?.trim();
-                if l.is_empty() { None } else { Some(string_from_str(l, alloc)) }
+                if l.is_empty() { None } else { Some(OwnString::try_from_str_in(l, alloc)?) }
             }
             None | Some(_) => None,
         };
@@ -399,7 +403,7 @@ fn decode_single_branch<'a, A: Allocator + Clone>(
             None | Some(_) => 1.0,
         };
         Ok((
-            QueryBranch { terms: string_from_str(terms_raw, alloc), expr, lang, weight },
+            QueryBranch { terms: OwnString::try_from_str_in(terms_raw, alloc)?, expr, lang, weight },
             dup_expr,
         ))
     })
@@ -429,7 +433,7 @@ fn decode_expr_list<'a, A: Allocator + Clone>(
 fn decode_phrases<'a, A: Allocator + Clone>(
     cursor: &Cursor<'_, '_, A>,
     alloc: SharedAlloc<'a>,
-    out: &mut OwnVec<QueryExpr<'a>, SharedAlloc<'a>>,
+    out: &mut GuardedVec<'a, QueryExpr<'a>>,
 ) -> Result<(), LocalErr<'a, A>> {
     match cursor.value() {
         Value::Text(_) | Value::Map(_) => {
@@ -461,7 +465,7 @@ fn decode_single_phrase<'a, A: Allocator + Clone>(
             if trimmed.starts_with('"') {
                 return parse_query_str(trimmed, alloc).map_err(|e| expr_err(cursor, e, alloc));
             }
-            Ok(QueryExpr::phrase(trimmed, 0, 1.0, alloc))
+            Ok(QueryExpr::try_phrase(trimmed, 0, 1.0, alloc)?)
         }
         Value::Map(_) => cursor.fields(|f| {
             let text_c = f.cursor("text")?;
@@ -477,7 +481,7 @@ fn decode_single_phrase<'a, A: Allocator + Clone>(
                 Some(bc) if !bc.is_null() => decode_positive_f32(&bc)?,
                 None | Some(_) => 1.0,
             };
-            Ok(QueryExpr::phrase(text, slop, boost, alloc))
+            Ok(QueryExpr::try_phrase(text, slop, boost, alloc)?)
         }),
         Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Bytes(_) | Value::List(_) => {
             Err(LocalErr::Shape(cursor.expected(Kind::Text)))
@@ -488,7 +492,7 @@ fn decode_single_phrase<'a, A: Allocator + Clone>(
 fn decode_regexes<'a, A: Allocator + Clone>(
     cursor: &Cursor<'_, '_, A>,
     alloc: SharedAlloc<'a>,
-    out: &mut OwnVec<QueryExpr<'a>, SharedAlloc<'a>>,
+    out: &mut GuardedVec<'a, QueryExpr<'a>>,
 ) -> Result<(), LocalErr<'a, A>> {
     match cursor.value() {
         Value::Text(_) | Value::Map(_) => {
@@ -520,7 +524,7 @@ fn decode_single_regex<'a, A: Allocator + Clone>(
             if raw.starts_with('/') {
                 return parse_query_str(raw, alloc).map_err(|e| expr_err(cursor, e, alloc));
             }
-            Ok(QueryExpr::Regex { pattern: string_from_str(raw, alloc), case_insensitive: false })
+            Ok(QueryExpr::Regex { pattern: OwnString::try_from_str_in(raw, alloc)?, case_insensitive: false })
         }
         Value::Map(_) => cursor.fields(|f| {
             let pat_c = f.cursor("pattern")?;
@@ -532,7 +536,7 @@ fn decode_single_regex<'a, A: Allocator + Clone>(
                 Some(ci) if !ci.is_null() => ci.bool()?,
                 None | Some(_) => false,
             };
-            Ok(QueryExpr::Regex { pattern: string_from_str(pat, alloc), case_insensitive })
+            Ok(QueryExpr::Regex { pattern: OwnString::try_from_str_in(pat, alloc)?, case_insensitive })
         }),
         Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Bytes(_) | Value::List(_) => {
             Err(LocalErr::Shape(cursor.expected(Kind::Text)))
@@ -545,7 +549,7 @@ fn decode_field_filter<'a, A: Allocator + Clone>(
     field: FieldKind,
     alloc: SharedAlloc<'a>,
 ) -> Result<Option<QueryExpr<'a>>, LocalErr<'a, A>> {
-    let mut alts = OwnVec::new_in(alloc);
+    let mut alts = GuardedVec::new_in(alloc);
 
     match cursor.value() {
         Value::Text(_) => {
@@ -590,7 +594,7 @@ fn decode_field_atom<'a, A: Allocator + Clone>(
         FieldKind::Kind => {
             let kind = FileKind::parse(trimmed)
                 .ok_or_else(|| expr_err(cursor, ParseError::InvalidFileKind { offset: 0 }, alloc))?;
-            Ok(QueryExpr::term(kind.as_str(), 0, 1.0, alloc))
+            Ok(QueryExpr::try_term(kind.as_str(), 0, 1.0, alloc)?)
         }
         FieldKind::Ext => {
             let norm = trimmed.trim_start_matches('.');
@@ -614,7 +618,7 @@ fn decode_field_atom<'a, A: Allocator + Clone>(
             if trimmed.starts_with('/') || trimmed.starts_with('"') || trimmed.starts_with('~') {
                 parse_query_str(trimmed, alloc).map_err(|e| expr_err(cursor, e, alloc))
             } else {
-                Ok(QueryExpr::term(trimmed, 0, 1.0, alloc))
+                Ok(QueryExpr::try_term(trimmed, 0, 1.0, alloc)?)
             }
         }
     }

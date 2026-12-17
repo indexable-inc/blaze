@@ -1,6 +1,6 @@
 extern crate std;
 
-use blaze_own::Inline;
+use blaze_own::{Erased, Inline};
 use gpu::compute::{Grid, LaunchError, check_launch};
 use gpu::emit::StackWriter;
 use gpu::prelude::{UVec4, Vec4, uvec3, uvec4, vec4};
@@ -223,7 +223,8 @@ fn cosine_similarity_64_matches_scalar_oracle_within_1e_5() {
 
     // Explicit stack allocator (`blaze_own::Inline`) round-trip!
     let arena = Inline::<2048>::new();
-    let owned_scores = dispatch_cosine_batch_in(&query_packed, &packed_docs, &arena)
+    let storage = Erased::new(&arena);
+    let owned_scores = dispatch_cosine_batch_in(&query_packed, &packed_docs, storage.handle())
         .expect("inline allocator dispatch succeeds");
     assert_eq!(owned_scores.as_slice(), scores.as_slice());
 
@@ -421,8 +422,12 @@ fn bm25_batch_score_matches_scalar_oracle_within_1e_5() {
 
     // Explicit stack allocator round-trip.
     let arena = Inline::<2048>::new();
-    let owned = dispatch_bm25_batch_in(&params, &stats, &arena).expect("inline bm25 ok");
+    let storage = Erased::new(&arena);
+    let owned = dispatch_bm25_batch_in(&params, &stats, storage.handle()).expect("inline bm25 ok");
     assert_eq!(owned.as_slice(), scores.as_slice());
+    let used = arena.used();
+    drop(owned);
+    assert!(arena.used() < used, "dropping the guard releases the scores");
 }
 
 #[test]
@@ -544,6 +549,15 @@ fn check_launch_enforces_workgroup_and_padded_bounds() {
     let mut empty_matches: [u32; 0] = [];
     dispatch_trigram_filter(&[], &[uvec4(0, 0, 0, 0), uvec4(0, 0, 0, 0)], &mut empty_matches)
         .expect("empty bloom batch succeeds");
+
+    let tiny = Inline::<1>::new();
+    let storage = Erased::new(&tiny);
+    let empty = dispatch_trigram_filter_in(&[], &[], storage.handle()).expect("empty output");
+    assert!(empty.is_empty());
+    assert!(matches!(
+        dispatch_bm25_batch_in(&params, &stats, storage.handle()),
+        Err(DispatchError::Alloc(_))
+    ));
 }
 
 #[test]

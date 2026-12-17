@@ -69,6 +69,7 @@
     "H252 source audit found no signature mismatches or listed Stage-0 constructs in the replay driver, including H216 confined reads and header decoding.",
     "H331 static review covered all six production safety rules. No compilation was run.",
     "H360 static review (2026-12-17 UTC) covered 1 changed source file. Wildcard error mappings went from 5 to zero. No local compilation.",
-    "H360 P2 (src/replay_command.rs). Preserve trace and numeric parsing errors. Share integer parsing and report size conversion and buffer reservation failures."
+    "H360 P2 (src/replay_command.rs). Preserve trace and numeric parsing errors. Share integer parsing and report size conversion and buffer reservation failures.",
+    "H411 No public legacy Vec, production panic or matching Pack 3–4 helper targets found."
   ]
 }

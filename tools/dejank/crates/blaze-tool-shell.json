@@ -59,6 +59,7 @@
     "H252 reviewed all four Rust files against the CLI, filesystem, TOML, HTTP, package index and runtime APIs. No signature mismatches or Stage-0 incompatibilities found by inspection.",
     "H331 static review covered all six production safety rules. No compilation was run.",
     "H360 static review (2026-12-17 UTC) covered 1 changed source file. Wildcard error mappings went from 10 to zero. No local compilation.",
-    "H360 P2 (src/lib.rs). Use guarded shell completion scratch storage. Build paths and diagnostics in cap::String, collect temporary rows in Scratch and preserve completion errors."
+    "H360 P2 (src/lib.rs). Use guarded shell completion scratch storage. Build paths and diagnostics in cap::String, collect temporary rows in Scratch and preserve completion errors.",
+    "H411 push_truncated_str uses truncate_utf8 for the prefix before the ellipsis. Stored vectors remain at HTTP and CompletionCacheEntry boundaries. No public panic targets found."
   ]
 }

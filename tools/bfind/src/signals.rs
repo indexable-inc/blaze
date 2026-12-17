@@ -3,9 +3,10 @@
 //!
 //! Pure `#![no_std]`, `#![blaze::sans_io]`, `#![forbid(unsafe_code)]`, explicit allocators.
 
+use bfind_expr::GuardedVec;
 use blaze_data::{Map as DataMap, Value};
 use blaze_hash::{FixedState, Set, SetOpts};
-use blaze_own::{SharedAlloc, String as OwnString, Vec as OwnVec};
+use blaze_own::{AllocFailure, SharedAlloc, String as OwnString};
 pub use blaze_search::model::{ActorKind, DocId, EventKind, SignalEvent};
 pub use blaze_search::signals::{
     BSG1_MAGIC, BSG1_VERSION, DEFAULT_FRECENCY_HALF_LIFE_MS, DEFAULT_NAVBOOST_HALF_LIFE_MS,
@@ -107,18 +108,23 @@ pub fn collect_positive_navboost_docs<'a>(
     query_sigs: &[u64],
     now_ms: u64,
     alloc: SharedAlloc<'a>,
-) -> OwnVec<DocId, SharedAlloc<'a>> {
-    let mut out = OwnVec::new_in(alloc);
+) -> Result<GuardedVec<'a, DocId>, AllocFailure> {
+    let mut out = GuardedVec::new_in(alloc);
     if query_sigs.is_empty() || ledger.is_empty() {
-        return out;
+        return Ok(out);
     }
     // Score a document only once, even if its votes cancel or are all negative.
-    let mut seen = Set::new(SetOpts { hasher: FixedState, alloc, capacity: None });
+    let mut seen = Set::<DocId, _, _>::try_new(SetOpts { hasher: FixedState, alloc, capacity: None })?;
     for ev in ledger.events() {
         let Some(sig) = ev.query_sig else {
             continue;
         };
-        if !query_sigs.contains(&sig) || !seen.insert(ev.doc_id) {
+        if !query_sigs.contains(&sig) {
+            continue;
+        }
+        let previous = seen.len();
+        seen.try_get_or_insert_with(&ev.doc_id, |id| *id)?;
+        if seen.len() == previous {
             continue;
         }
         let mut total = 0.0f32;
@@ -126,10 +132,10 @@ pub fn collect_positive_navboost_docs<'a>(
             total += ledger.navboost_score(qs, ev.doc_id, now_ms, DEFAULT_NAVBOOST_HALF_LIFE_MS);
         }
         if total > 0.0 {
-            out.push(ev.doc_id);
+            out.try_push(ev.doc_id).map_err(|e| e.why)?;
         }
     }
-    out
+    Ok(out)
 }
 
 /// Confirmation metadata rendered after `bfind vote`, `bfind touch`, or `bfind signal`.

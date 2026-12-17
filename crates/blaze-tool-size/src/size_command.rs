@@ -167,15 +167,13 @@ fn diff_rows<'r, 'a>(
     }
 
     fn take_key(rows: &mut &[((&str, &str), u64)], key: (&str, &str)) -> Option<Option<u64>> {
-        let mut bytes = None::<u64>;
-        while let Some((&(found, size), tail)) = (*rows).split_first() {
-            if found != key {
-                break;
-            }
-            bytes = Some(bytes.unwrap_or(0).checked_add(size)?);
-            *rows = tail;
+        if rows.first().map(|row| row.0) != Some(key) {
+            return Some(None);
         }
-        Some(bytes)
+        let run = bstd::safety::key_runs(*rows, |row| row.0).next()?;
+        let bytes = run.iter().try_fold(0u64, |sum, row| sum.checked_add(row.1))?;
+        *rows = (*rows).get(run.len()..)?;
+        Some(Some(bytes))
     }
 
     let before = by_key(before);

@@ -20,9 +20,10 @@
 
 use core::fmt;
 
+use bfind_expr::GuardedVec;
 use blaze_hash::UnmanagedMap;
 use blaze_own::cap::BrandedVec;
-use blaze_own::{AllocFailure, BrandedAlloc, LinearGuard, Refused, SharedAlloc, String as OwnString, Vec as OwnVec};
+use blaze_own::{AllocFailure, BrandedAlloc, LinearGuard, Refused, SharedAlloc, String as OwnString};
 use blaze_search::normalize::for_each_token;
 
 use crate::ceil_div;
@@ -535,7 +536,7 @@ impl TrigramExtractor {
     pub fn extract_into(
         &mut self,
         bytes: &[u8],
-        out: &mut OwnVec<u16, SharedAlloc<'_>>,
+        out: &mut GuardedVec<'_, u16>,
     ) -> ExtractOutcome {
         let start_len = out.len();
         let mut overflow = !self.append_trigrams(bytes, out, start_len);
@@ -577,7 +578,7 @@ impl TrigramExtractor {
     fn append_trigrams(
         &mut self,
         bytes: &[u8],
-        out: &mut OwnVec<u16, SharedAlloc<'_>>,
+        out: &mut GuardedVec<'_, u16>,
         start: usize,
     ) -> bool {
         visit_trigrams(bytes, &mut self.bitset, |id| {
@@ -625,22 +626,18 @@ fn visit_trigrams(
 }
 
 /// Extracts distinct packed `u32` trigrams from a single lowercase query term.
-/// An allocation failure leaves no usable pruning keys.
 pub fn extract_term_trigrams<'a>(
     term_lower: &[u8],
     alloc: SharedAlloc<'a>,
-) -> OwnVec<u32, SharedAlloc<'a>> {
-    let mut out = OwnVec::new_in(alloc);
-    if visit_trigrams(term_lower, &mut [0; BITSET_WORDS], |id| {
+) -> Result<GuardedVec<'a, u32>, IndexError> {
+    let mut out = GuardedVec::new_in(alloc);
+    visit_trigrams(term_lower, &mut [0; BITSET_WORDS], |id| {
         out.try_push(dense_to_packed(id)).map_err(IndexError::from)
-    }).is_err() {
-        out.clear();
-    }
-    out
+    })?;
+    Ok(out)
 }
 
 /// Extracts recall-safe packed `u32` trigrams for a [`QueryTerm`].
-/// Returns no pruning keys if the complete list cannot be allocated.
 ///
 /// For case-insensitive compound identifiers (`ThisIsCool`, `this_is_cool`, `THIS_IS_COOL`,
 /// `this-is-cool`), extracts trigrams per identifier sub-token (`this` -> `thi`,`his`;
@@ -650,12 +647,10 @@ pub fn extract_query_term_trigrams<'a>(
     term: &QueryTerm<'_>,
     case_sensitive: bool,
     alloc: SharedAlloc<'a>,
-) -> OwnVec<u32, SharedAlloc<'a>> {
-    let mut out = OwnVec::new_in(alloc);
-    if visit_query_trigrams(term, case_sensitive, |tri| out.try_push(tri).map_err(IndexError::from)).is_err() {
-        out.clear();
-    }
-    out
+) -> Result<GuardedVec<'a, u32>, IndexError> {
+    let mut out = GuardedVec::new_in(alloc);
+    visit_query_trigrams(term, case_sensitive, |tri| out.try_push(tri).map_err(IndexError::from))?;
+    Ok(out)
 }
 
 fn visit_query_trigrams(
@@ -1391,7 +1386,7 @@ impl<'buf> Iterator for PostingIter<'buf> {
 #[derive(Debug)]
 pub struct CandidatePlan<'a> {
     /// Sorted unique `file_id`s to `pread` + SIMD-scan.
-    pub file_ids: OwnVec<u32, SharedAlloc<'a>>,
+    pub file_ids: GuardedVec<'a, u32>,
     /// True if at least one significant query term had no indexable trigrams (< 3 chars or
     /// non-alphabet) and required scanning all content-indexed files.
     pub full_scan_required: bool,
@@ -1420,8 +1415,8 @@ pub fn collect_query_posting_chunks<'a>(
     view: &IndexView<'_>,
     query: &Query<'_>,
     alloc: SharedAlloc<'a>,
-) -> OwnVec<usize, SharedAlloc<'a>> {
-    let mut chunks = OwnVec::new_in(alloc);
+) -> GuardedVec<'a, usize> {
+    let mut chunks = GuardedVec::new_in(alloc);
     if view.fully_verified || query.terms.is_empty() || view.file_count() == 0 {
         return chunks;
     }
@@ -1448,7 +1443,7 @@ pub fn collect_query_posting_chunks<'a>(
         if result.is_err() {
             // This is only a prefetch hint. Leave incomplete verification to
             // lookup_trigram_verified, which reports the underlying error.
-            return OwnVec::new_in(alloc);
+            return GuardedVec::new_in(alloc);
         }
     }
     chunks.as_mut_slice().sort_unstable();
@@ -1539,7 +1534,7 @@ fn query_candidates_scoped<'a>(
     let mut chunks_verified_on_demand = 0usize;
     if query.terms.is_empty() || view.file_count() == 0 {
         return Ok(CandidatePlan {
-            file_ids: OwnVec::new_in(alloc),
+            file_ids: GuardedVec::new_in(alloc),
             full_scan_required: false,
             truncated_by_budget: false,
             term_df_upper,
@@ -1654,7 +1649,7 @@ fn query_candidates_scoped<'a>(
     });
 
     if any_all_indexed {
-        let mut all_ids = OwnVec::new_in(alloc);
+        let mut all_ids = GuardedVec::new_in(alloc);
         let cap = usize::try_from(view.header.total_files_indexed)
             .map_err(out_of_range("total_files_indexed"))?
             .saturating_add(view.always_scan_count())
@@ -1743,7 +1738,7 @@ fn query_candidates_scoped<'a>(
 
     if streams.is_empty() {
         return Ok(CandidatePlan {
-            file_ids: OwnVec::new_in(alloc),
+            file_ids: GuardedVec::new_in(alloc),
             full_scan_required: false,
             truncated_by_budget: false,
             term_df_upper,
@@ -1753,7 +1748,7 @@ fn query_candidates_scoped<'a>(
 
     // Fast path: if total postings across all streams <= max_candidates, simple sorted dedup merge!
     if upper_bound_total <= max_candidates {
-        let mut merged = OwnVec::new_in(alloc);
+        let mut merged = GuardedVec::new_in(alloc);
         merged.try_reserve(upper_bound_total.min(view.file_count()))?;
         loop {
             let mut min_id = u32::MAX;
@@ -1887,7 +1882,7 @@ fn query_candidates_scoped<'a>(
         scored.truncate(effective_cap);
     }
 
-    let mut file_ids = OwnVec::new_in(alloc);
+    let mut file_ids = GuardedVec::new_in(alloc);
     file_ids.try_reserve(scored.len())?;
     for &(_, id) in scored.iter() {
         file_ids.try_push(id)?;
@@ -1909,7 +1904,7 @@ fn trim_all_indexed_by_priority<'a>(
     max_candidates: usize,
     priority_file_ids: &[u32],
     cx: &BrandedAlloc<'_, SharedAlloc<'a>>,
-) -> Result<OwnVec<u32, SharedAlloc<'a>>, IndexError> {
+) -> Result<GuardedVec<'a, u32>, IndexError> {
     let alloc = *cx.alloc();
     let mut scored = scratch(cx);
     scored.try_reserve(cx, all_ids.len())?;
@@ -1935,7 +1930,7 @@ fn trim_all_indexed_by_priority<'a>(
             .select_nth_unstable_by(max_candidates, |a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
         scored.truncate(max_candidates);
     }
-    let mut out = OwnVec::new_in(alloc);
+    let mut out = GuardedVec::new_in(alloc);
     out.try_reserve(scored.len())?;
     for &(_, id) in scored.iter() {
         out.try_push(id)?;
@@ -2079,9 +2074,9 @@ pub struct IndexBuilder<'a> {
     root_hash: [u8; 32],
     config: IndexConfig,
     built_at_secs: u64,
-    dirs: OwnVec<DirInput<'a>, SharedAlloc<'a>>,
-    files: OwnVec<PendingFile<'a>, SharedAlloc<'a>>,
-    trigram_pool: OwnVec<u16, SharedAlloc<'a>>,
+    dirs: GuardedVec<'a, DirInput<'a>>,
+    files: GuardedVec<'a, PendingFile<'a>>,
+    trigram_pool: GuardedVec<'a, u16>,
     // Infallible add methods defer allocation errors until finish.
     error: Option<IndexError>,
     alloc: SharedAlloc<'a>,
@@ -2098,9 +2093,9 @@ impl<'a> IndexBuilder<'a> {
             root_hash,
             config,
             built_at_secs,
-            dirs: OwnVec::new_in(alloc),
-            files: OwnVec::new_in(alloc),
-            trigram_pool: OwnVec::new_in(alloc),
+            dirs: GuardedVec::new_in(alloc),
+            files: GuardedVec::new_in(alloc),
+            trigram_pool: GuardedVec::new_in(alloc),
             error: None,
             alloc,
         }
@@ -2214,14 +2209,14 @@ impl<'a> IndexBuilder<'a> {
     }
 
     /// Sorts all tables deterministically and serializes the complete checksummed `BFX1` bytes.
-    pub fn finish_to_bytes(self) -> Result<(OwnVec<u8, SharedAlloc<'a>>, IndexHeader), IndexError> {
+    pub fn finish_to_bytes(self) -> Result<(GuardedVec<'a, u8>, IndexHeader), IndexError> {
         BrandedAlloc::scope(self.alloc, |cx| self.finish_scoped(cx))
     }
 
     fn finish_scoped(
         mut self,
         cx: &BrandedAlloc<'_, SharedAlloc<'a>>,
-    ) -> Result<(OwnVec<u8, SharedAlloc<'a>>, IndexHeader), IndexError> {
+    ) -> Result<(GuardedVec<'a, u8>, IndexHeader), IndexError> {
         if let Some(error) = self.error {
             return Err(error);
         }
@@ -2402,7 +2397,7 @@ pub struct ChangedFileInput<'a> {
     pub doc_len_approx: u32,
     pub always_scan: bool,
     pub content_indexed: bool,
-    pub trigrams: OwnVec<u16, SharedAlloc<'a>>,
+    pub trigrams: GuardedVec<'a, u16>,
 }
 
 /// Incrementally updates `old_view` with new directories, unchanged kept files, and added/modified
@@ -2410,11 +2405,11 @@ pub struct ChangedFileInput<'a> {
 pub fn update_index_incremental<'a>(
     old_view: &IndexView<'_>,
     built_at_secs: u64,
-    new_dirs: OwnVec<DirInput<'a>, SharedAlloc<'a>>,
-    kept_files: OwnVec<KeptFileInput<'a>, SharedAlloc<'a>>,
-    changed_files: OwnVec<ChangedFileInput<'a>, SharedAlloc<'a>>,
+    new_dirs: GuardedVec<'a, DirInput<'a>>,
+    kept_files: GuardedVec<'a, KeptFileInput<'a>>,
+    changed_files: GuardedVec<'a, ChangedFileInput<'a>>,
     alloc: SharedAlloc<'a>,
-) -> Result<(OwnVec<u8, SharedAlloc<'a>>, IndexHeader), IndexError> {
+) -> Result<(GuardedVec<'a, u8>, IndexHeader), IndexError> {
     BrandedAlloc::scope(alloc, |cx| {
         update_scoped(old_view, built_at_secs, new_dirs, kept_files, changed_files, cx)
     })
@@ -2423,11 +2418,11 @@ pub fn update_index_incremental<'a>(
 fn update_scoped<'a>(
     old_view: &IndexView<'_>,
     built_at_secs: u64,
-    mut new_dirs: OwnVec<DirInput<'a>, SharedAlloc<'a>>,
-    kept_files: OwnVec<KeptFileInput<'a>, SharedAlloc<'a>>,
-    changed_files: OwnVec<ChangedFileInput<'a>, SharedAlloc<'a>>,
+    mut new_dirs: GuardedVec<'a, DirInput<'a>>,
+    kept_files: GuardedVec<'a, KeptFileInput<'a>>,
+    changed_files: GuardedVec<'a, ChangedFileInput<'a>>,
     cx: &BrandedAlloc<'_, SharedAlloc<'a>>,
-) -> Result<(OwnVec<u8, SharedAlloc<'a>>, IndexHeader), IndexError> {
+) -> Result<(GuardedVec<'a, u8>, IndexHeader), IndexError> {
     old_view.verify_all_chunks()?;
     // 1. Sort & deduplicate new directories deterministically.
     new_dirs
@@ -2439,7 +2434,7 @@ fn update_scoped<'a>(
     // 2. Merge kept + changed files into one sorted table and build monotonic `old_to_new` map.
     enum MergeFileKind<'a> {
         Kept { old_file_id: u32 },
-        Changed { trigrams: OwnVec<u16, SharedAlloc<'a>> },
+        Changed { trigrams: GuardedVec<'a, u16> },
     }
     struct MergedFile<'a> {
         rel_path: OwnString<SharedAlloc<'a>>,
@@ -2716,7 +2711,7 @@ struct SerializeInputs<'s, 'a> {
 fn serialize_bfx1<'a>(
     inp: SerializeInputs<'_, 'a>,
     cx: &BrandedAlloc<'_, SharedAlloc<'a>>,
-) -> Result<(OwnVec<u8, SharedAlloc<'a>>, IndexHeader), IndexError> {
+) -> Result<(GuardedVec<'a, u8>, IndexHeader), IndexError> {
     let alloc = *cx.alloc();
     let overflow = IndexError::CorruptLayout("index size overflow");
 
@@ -2782,7 +2777,7 @@ fn serialize_bfx1<'a>(
         .and_then(|size| size.checked_add(FOOTER_LEN)).ok_or(overflow)?;
 
     check_snapshot_size(total_size)?;
-    let mut out = OwnVec::try_with_capacity_in(total_size, alloc)?;
+    let mut out = GuardedVec::try_with_capacity_in(total_size, alloc)?;
 
     // Header (144 bytes)
     out.try_extend_from_slice(&INDEX_MAGIC)?;
@@ -2916,17 +2911,17 @@ fn serialize_bfx1<'a>(
 }
 
 #[inline(always)]
-fn push_u16(out: &mut OwnVec<u8, SharedAlloc<'_>>, v: u16) -> Result<(), IndexError> {
+fn push_u16(out: &mut GuardedVec<'_, u8>, v: u16) -> Result<(), IndexError> {
     out.try_extend_from_slice(&v.to_le_bytes()).map_err(IndexError::from)
 }
 
 #[inline(always)]
-fn push_u32(out: &mut OwnVec<u8, SharedAlloc<'_>>, v: u32) -> Result<(), IndexError> {
+fn push_u32(out: &mut GuardedVec<'_, u8>, v: u32) -> Result<(), IndexError> {
     out.try_extend_from_slice(&v.to_le_bytes()).map_err(IndexError::from)
 }
 
 #[inline(always)]
-fn push_u64(out: &mut OwnVec<u8, SharedAlloc<'_>>, v: u64) -> Result<(), IndexError> {
+fn push_u64(out: &mut GuardedVec<'_, u8>, v: u64) -> Result<(), IndexError> {
     out.try_extend_from_slice(&v.to_le_bytes()).map_err(IndexError::from)
 }
 

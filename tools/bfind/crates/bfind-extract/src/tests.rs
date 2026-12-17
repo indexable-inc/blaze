@@ -7,8 +7,8 @@ use blaze_own::{BrandedAlloc, Heap, LinearGuard, SharedAlloc, Vec as OwnVec};
 
 use crate::code::{CodeLang, SymbolKind, extract_code_symbols};
 use crate::media::{
-    MediaError, cosine_similarity, extract_image_metadata, extract_jpeg_metadata,
-    extract_mp4_metadata, extract_png_metadata, extract_video_metadata, extract_webm_metadata,
+    MediaError, cosine_similarity, extract_image_metadata,
+    extract_mp4_metadata, extract_video_metadata, extract_webm_metadata,
     format_timestamp_ms, parse_subtitles, visual_descriptor_rgba,
 };
 use crate::pdf::{PdfLimits, PdfWarning, extract_pdf};
@@ -639,7 +639,7 @@ fn png_corrupt_ztxt_reports_decompression_failure() {
         push_png_chunk(cx, &mut png, b"zTXt", b"Author\0\0\x78\x9c\xff\xff");
         push_png_chunk(cx, &mut png, b"IEND", b"");
         assert!(matches!(
-            extract_png_metadata(png.as_slice(), alloc),
+            extract_image_metadata(png.as_slice(), alloc),
             Err(MediaError::DecompressFailed)
         ));
     });
@@ -744,7 +744,7 @@ fn jpeg_extract_sof0_sof2_com_and_xmp() {
         sof2.extend_from_slice(cx, &1280u16.to_be_bytes());
         push_jpeg_seg(cx, &mut prog, 0xC2, sof2.as_slice());
         prog.extend_from_slice(cx, &[0xFF, 0xD9]);
-        let p_img = extract_jpeg_metadata(prog.as_slice(), alloc).expect("valid progressive jpeg");
+        let p_img = extract_image_metadata(prog.as_slice(), alloc).expect("valid progressive jpeg");
         assert_eq!((p_img.width, p_img.height), (1280, 720));
     });
 }
@@ -848,8 +848,7 @@ fn check_malformed_media(input: &[u8], limits: PdfLimits, alloc: SharedAlloc<'_>
     assert!(!doc.warnings.iter().any(|w| matches!(w, PdfWarning::AllocationFailed(_))));
     check_media_result(extract_mp4_metadata(input, alloc));
     check_media_result(extract_webm_metadata(input, alloc));
-    check_media_result(extract_png_metadata(input, alloc));
-    check_media_result(extract_jpeg_metadata(input, alloc));
+    check_media_result(extract_image_metadata(input, alloc));
 }
 
 #[test]
@@ -917,8 +916,7 @@ fn malformed_and_truncated_bytes_never_panic() {
         // Empty slices return clean typed errors / empty vectors.
         assert_eq!(extract_mp4_metadata(b"", alloc).unwrap_err(), MediaError::TooShort);
         assert_eq!(extract_webm_metadata(b"", alloc).unwrap_err(), MediaError::InvalidSignature);
-        assert_eq!(extract_png_metadata(b"", alloc).unwrap_err(), MediaError::InvalidSignature);
-        assert_eq!(extract_jpeg_metadata(b"", alloc).unwrap_err(), MediaError::InvalidSignature);
+        assert!(matches!(extract_image_metadata(b"", alloc), Err(MediaError::InvalidSignature)));
         assert!(parse_subtitles(b"", 16, alloc).is_empty());
     });
 }

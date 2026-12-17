@@ -70,6 +70,7 @@
     "H216 covered source discovery, planning and apply. No P0 or P1 findings remain.",
     "H252 reviewed CLI parsing, arena-backed plans, confined walks and locked replacements. No signature or listed Stage-0 issues found by inspection.",
     "H360 static review (2026-12-17 UTC) covered 2 changed source files. Wildcard error mappings went from 1 to zero. No local compilation.",
-    "H360 P2 (src/codemod_command.rs, src/main.rs). Use guarded vectors for arguments, candidates, plans and source records. Build joined paths in cap::String and report source length conversion failures."
+    "H360 P2 (src/codemod_command.rs, src/main.rs). Use guarded vectors for arguments, candidates, plans and source records. Build joined paths in cap::String and report source length conversion failures.",
+    "H411 No public legacy Vec, production panic or matching Pack 3–4 helper targets found."
   ]
 }

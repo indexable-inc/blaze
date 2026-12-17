@@ -5,11 +5,11 @@
 //! [`gpu::EntryDesc`] via [`gpu::compute::check_launch_entry_covered`], and executes the exact `#[gpu::kernel]`
 //! function across all workgroups on CPU with zero `unsafe`.
 
-use core::alloc::Allocator;
 use core::fmt;
 
 use blaze_int::Int;
-use blaze_own::{AllocFailure, Vec};
+use blaze_own::cap::Vec;
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard};
 use gpu::compute::{Grid, LaunchError, LaunchProof, check_launch_entry_covered};
 use gpu::cpu::dispatch_compute;
 use gpu::prelude::{RawOut, UVec4, Vec4, uvec4};
@@ -117,18 +117,15 @@ fn verify_1d_launch(
 }
 
 /// Check the grid before reserving or initializing a potentially oversized output.
-fn batch_output<T: Copy, A: Allocator>(
+fn batch_output<'a, T: Copy>(
     entry: &gpu::EntryDesc,
     count: usize,
     zero: T,
-    alloc: A,
-) -> Result<Vec<T, A>, DispatchError> {
+    storage: Alloc<'a>,
+) -> Result<LinearGuard<Vec<T>, impl FnOnce(Vec<T>) + use<'a, T>>, DispatchError> {
     verify_1d_launch(entry, count, count)?;
-    let mut out = Vec::try_with_capacity_in(count, alloc)?;
-    for _ in 0..count {
-        out.try_push(zero).map_err(|r| r.why)?;
-    }
-    Ok(out)
+    let out = with alloc = storage { Vec::try_from_elem(zero, count)? };
+    Ok(LinearGuard::new(out, move |v| v.drop_with(storage)))
 }
 
 /// Dispatches [`cosine_similarity_64`] on CPU via [`gpu::cpu::dispatch_compute`], writing `N`
@@ -145,12 +142,12 @@ pub fn dispatch_cosine_batch(
     Ok(proof)
 }
 
-/// Explicit-allocator variant of [`dispatch_cosine_batch`] returning a `blaze_own::Vec<f32, A>`.
-pub fn dispatch_cosine_batch_in<A: Allocator>(
+/// [`dispatch_cosine_batch`] with output storage guarded by its allocation grant.
+pub fn dispatch_cosine_batch_in<'a>(
     query: &[Vec4; COSINE_LANES],
     docs: &[Vec4],
-    alloc: A,
-) -> Result<Vec<f32, A>, DispatchError> {
+    alloc: Alloc<'a>,
+) -> Result<LinearGuard<Vec<f32>, impl FnOnce(Vec<f32>) + use<'a>>, DispatchError> {
     let count = batch_count("docs", docs.len(), COSINE_LANES)?;
     let mut out = batch_output(&cosine_similarity_64::ENTRY, count, 0.0, alloc)?;
     dispatch_cosine_batch(query, docs, out.as_mut_slice())?;
@@ -177,12 +174,12 @@ pub fn dispatch_trigram_filter(
     Ok(proof)
 }
 
-/// Explicit-allocator variant of [`dispatch_trigram_filter`] returning a `blaze_own::Vec<u32, A>`.
-pub fn dispatch_trigram_filter_in<A: Allocator>(
+/// [`dispatch_trigram_filter`] with output storage guarded by its allocation grant.
+pub fn dispatch_trigram_filter_in<'a>(
     docs: &[UVec4],
     clauses: &[UVec4],
-    alloc: A,
-) -> Result<Vec<u32, A>, DispatchError> {
+    alloc: Alloc<'a>,
+) -> Result<LinearGuard<Vec<u32>, impl FnOnce(Vec<u32>) + use<'a>>, DispatchError> {
     let count = batch_count("docs", docs.len(), BLOOM_WORDS_UVEC4)?;
     clause_count(clauses)?;
     let mut out = batch_output(&trigram_bloom_filter::ENTRY, count, 0, alloc)?;
@@ -203,12 +200,12 @@ pub fn dispatch_bm25_batch(
     Ok(proof)
 }
 
-/// Explicit-allocator variant of [`dispatch_bm25_batch`] returning a `blaze_own::Vec<f32, A>`.
-pub fn dispatch_bm25_batch_in<A: Allocator>(
+/// [`dispatch_bm25_batch`] with output storage guarded by its allocation grant.
+pub fn dispatch_bm25_batch_in<'a>(
     params: &Vec4,
     doc_stats: &[Vec4],
-    alloc: A,
-) -> Result<Vec<f32, A>, DispatchError> {
+    alloc: Alloc<'a>,
+) -> Result<LinearGuard<Vec<f32>, impl FnOnce(Vec<f32>) + use<'a>>, DispatchError> {
     let mut out = batch_output(&bm25_batch_score::ENTRY, doc_stats.len(), 0.0, alloc)?;
     dispatch_bm25_batch(params, doc_stats, out.as_mut_slice())?;
     Ok(out)

@@ -4,8 +4,9 @@
 //! Pure `#![no_std]`, `#![blaze::sans_io]`, zero `unsafe`, explicit allocators.
 //! 100% deterministic output: identical tie-breaking independent of parallel walk order.
 
+use bfind_expr::GuardedVec;
 use blaze_hash::{FixedState, Map, MapOpts, Set, SetOpts};
-use blaze_own::{AllocFailure, FixedVec, SharedAlloc, String as OwnString, Vec as OwnVec};
+use blaze_own::{AllocFailure, DropWith, FixedVec, LinearGuard, SharedAlloc, String as OwnString};
 use blaze_search::graph::{EntityGraph, MAX_COCHANGE_GROUP, authority_boost};
 use blaze_search::model::{DocId, Edge, EdgeKind};
 use blaze_search::normalize::{ScriptKind, dominant_script, for_each_token};
@@ -372,7 +373,7 @@ pub struct Candidate<'a> {
     /// Extra multiplicative boost from symbol definitions / field matches (default `1.0`).
     pub extra_boost: f32,
     /// High-priority snippets (e.g. exact `fn:` definition line, video timestamp cue, PDF meta, GPU similarity).
-    pub meta_snippets: OwnVec<Snippet<'a>, SharedAlloc<'a>>,
+    pub meta_snippets: GuardedVec<'a, Snippet<'a>>,
 }
 
 /// Corpus-wide statistics aggregated across all worker threads for exact BM25F IDF.
@@ -481,7 +482,7 @@ pub struct RankedHit<'a> {
     pub breakdown: ScoreBreakdown,
     pub script: ScriptKind,
     pub tags: MatchTags,
-    pub snippets: OwnVec<Snippet<'a>, SharedAlloc<'a>>,
+    pub snippets: GuardedVec<'a, Snippet<'a>>,
     /// Number of similar stem/project hits folded underneath this representative in the top view.
     pub folded_similar: u32,
 }
@@ -539,13 +540,13 @@ impl Default for RankConfig {
 pub struct SearchOutcome<'a> {
     /// Top matching directories (shown first so project/folder names like `andrewgazelka/insta-story/`
     /// are spotted immediately!).
-    pub top_dirs: OwnVec<RankedHit<'a>, SharedAlloc<'a>>,
+    pub top_dirs: GuardedVec<'a, RankedHit<'a>>,
     /// Top diversified file/content results.
-    pub top_results: OwnVec<RankedHit<'a>, SharedAlloc<'a>>,
+    pub top_results: GuardedVec<'a, RankedHit<'a>>,
     /// Complete ranked list of ALL matches (for overflow spill file or `--all`).
-    pub all_ranked: OwnVec<RankedHit<'a>, SharedAlloc<'a>>,
+    pub all_ranked: GuardedVec<'a, RankedHit<'a>>,
     /// Collapsed stem/project clusters omitted from the top view.
-    pub folded_clusters: OwnVec<FoldedCluster<'a>, SharedAlloc<'a>>,
+    pub folded_clusters: GuardedVec<'a, FoldedCluster<'a>>,
     /// Total distinct projects represented across all matches.
     pub total_projects: usize,
 }
@@ -553,7 +554,7 @@ pub struct SearchOutcome<'a> {
 /// Scores every [`Candidate`] with corpus-wide BM25F + structural priors + graph authority,
 /// sorts deterministically, and applies Google-style anti-spam stem folding + project diversification (MMR).
 pub fn rank_and_diversify<'a>(
-    candidates: OwnVec<Candidate<'a>, SharedAlloc<'a>>,
+    candidates: GuardedVec<'a, Candidate<'a>>,
     stats: &CorpusStats,
     query: &Query<'_>,
     cfg: RankConfig,
@@ -569,7 +570,7 @@ pub fn rank_and_diversify<'a>(
 /// 4. `blaze_search::graph::EntityGraph` PageRank authority (directory/project hubs + git co-change)
 /// 5. Optional multi-branch RRF (`rrf`, populated by [`fuse_branches_rrf`])
 pub fn rank_and_diversify_with_signals<'a>(
-    candidates: OwnVec<Candidate<'a>, SharedAlloc<'a>>,
+    candidates: GuardedVec<'a, Candidate<'a>>,
     stats: &CorpusStats,
     query: &Query<'_>,
     signals: &RankSignals<'_>,
@@ -605,7 +606,7 @@ pub fn rank_and_diversify_with_signals<'a>(
 
     let has_ledger = signals.ledger.is_some_and(|l| !l.is_empty());
 
-    let mut scored = OwnVec::with_capacity_in(candidates.len().min(4096), alloc);
+    let mut scored = GuardedVec::try_with_capacity_in(candidates.len().min(4096), alloc)?;
 
     for cand in candidates.into_iter() {
         let mut score_res =
@@ -638,12 +639,12 @@ pub fn rank_and_diversify_with_signals<'a>(
 
         let (_, basename) = split_path(cand.rel_path.as_str());
         let mut stem = OwnString::new_in(alloc);
-        canonical_stem_into(basename, &mut stem);
+        canonical_stem_into(basename, &mut stem)?;
 
         let project_bucket = if !cand.project_bucket.is_empty() {
             cand.project_bucket
         } else {
-            OwnString::from_str_in(default_project_bucket(cand.rel_path.as_str()), alloc)
+            OwnString::try_from_str_in(default_project_bucket(cand.rel_path.as_str()), alloc)?
         };
 
         let mut snippets = cand.meta_snippets;
@@ -652,7 +653,7 @@ pub fn rank_and_diversify_with_signals<'a>(
                 if snippets.len() >= 3 {
                     break;
                 }
-                snippets.push(snip);
+                snippets.try_push(snip).map_err(|e| e.why)?;
             }
         }
 
@@ -667,7 +668,7 @@ pub fn rank_and_diversify_with_signals<'a>(
             total: prelim_total,
         };
 
-        scored.push(RankedHit {
+        scored.try_push(RankedHit {
             kind: cand.kind,
             rel_path: cand.rel_path,
             project_bucket,
@@ -680,11 +681,11 @@ pub fn rank_and_diversify_with_signals<'a>(
             tags: score_res.tags,
             snippets,
             folded_similar: 0,
-        });
+        }).map_err(|e| e.why)?;
     }
 
     // Fuse `blaze_search::graph::EntityGraph` PageRank authority (directory/project hubs + git co-change)!
-    apply_graph_authority(scored.as_mut_slice(), signals, alloc);
+    apply_graph_authority(scored.as_mut_slice(), signals, alloc)?;
 
     diversify_ranked_hits(scored, cfg, alloc)
 }
@@ -709,7 +710,7 @@ pub fn fuse_branches_rrf<'a>(
     // Deduplicate hits across branches by `(is_dir, rel_path)` preserving best metadata/snippets.
     let mut index_by_key: Map<(bool, &str), usize, FixedState, SharedAlloc<'a>> =
         Map::try_new(MapOpts { hasher: FixedState, alloc, capacity: Some(64) })?;
-    let mut fused: OwnVec<RankedHit<'a>, SharedAlloc<'a>> = OwnVec::new_in(alloc);
+    let mut fused: GuardedVec<'a, RankedHit<'a>> = GuardedVec::new_in(alloc);
 
     for (branch_weight, outcome) in branch_results.iter() {
         let w = if branch_weight.is_finite() && *branch_weight > 0.0 { *branch_weight } else { 1.0 };
@@ -773,7 +774,7 @@ pub fn fuse_branches_rrf<'a>(
         hit.score = total;
     }
 
-    apply_graph_authority(fused.as_mut_slice(), signals, alloc);
+    apply_graph_authority(fused.as_mut_slice(), signals, alloc)?;
     diversify_ranked_hits(fused, cfg, alloc)
 }
 
@@ -831,9 +832,9 @@ fn apply_graph_authority<'a>(
     scored: &mut [RankedHit<'a>],
     signals: &RankSignals<'_>,
     alloc: SharedAlloc<'a>,
-) {
+) -> Result<(), AllocFailure> {
     if scored.len() < 2 {
-        return;
+        return Ok(());
     }
 
     // Sort preliminarily so if `scored.len() > MAX_GRAPH_NODES`, PageRank runs over the top candidates.
@@ -849,21 +850,21 @@ fn apply_graph_authority<'a>(
 
     // Map directory path -> node index, and DocId -> node index (for co-change edges).
     let mut dir_to_idx: Map<&str, u32, FixedState, SharedAlloc<'a>> =
-        Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(64) });
+        Map::try_new(MapOpts { hasher: FixedState, alloc, capacity: Some(64) })?;
     let mut doc_to_idx: Map<DocId, u32, FixedState, SharedAlloc<'a>> =
-        Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(n.min(512)) });
+        Map::try_new(MapOpts { hasher: FixedState, alloc, capacity: Some(n.min(512)) })?;
     // Track first representative per parent directory to form bounded hub cliques without O(N^2).
     let mut parent_hub: Map<&str, u32, FixedState, SharedAlloc<'a>> =
-        Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(64) });
+        Map::try_new(MapOpts { hasher: FixedState, alloc, capacity: Some(64) })?;
 
     let has_cochange = !signals.cochange_groups.is_empty();
     for (idx, hit) in (0u32..).zip(scored.iter().take(n)) {
         if hit.kind == EntryKind::Dir {
-            *dir_to_idx.entry(hit.rel_path.as_str()).or_insert(idx) = idx;
+            *dir_to_idx.try_get_or_insert_with(&hit.rel_path.as_str(), |key| (*key, idx))? = idx;
         }
         if has_cochange {
             let doc_id = doc_id_for_rel_path(signals.root_prefix, hit.rel_path.as_str());
-            *doc_to_idx.entry(doc_id).or_insert(idx) = idx;
+            *doc_to_idx.try_get_or_insert_with(&doc_id, |key| (*key, idx))? = idx;
         }
     }
 
@@ -898,7 +899,7 @@ fn apply_graph_authority<'a>(
                     });
                 }
             } else {
-                parent_hub.entry(parent).or_insert(idx);
+                parent_hub.try_get_or_insert_with(&parent, |key| (*key, idx))?;
             }
         }
         if !hit.project_bucket.is_empty() && hit.project_bucket.as_str() != "." {
@@ -933,10 +934,15 @@ fn apply_graph_authority<'a>(
 
     drop((dir_to_idx, parent_hub, doc_to_idx));
     if graph.edge_count() == 0 {
-        return;
+        return Ok(());
     }
 
-    let pr = graph.compute_pagerank(n, 0.85, 20, 1e-4);
+    // Empty seeds give uniform teleportation across all candidate nodes.
+    let local = alloc.local();
+    let ranks = with alloc = local {
+        graph.personalized_pagerank(n, &[], 0.85, 20, 1e-4)
+    };
+    let pr = LinearGuard::new(ranks, |values| values.drop_with(local));
     for (hit, &rank) in scored.iter_mut().take(n).zip(pr.as_slice()) {
         let auth = authority_boost(rank) * AUTHORITY_SCALE;
         hit.breakdown.authority = auth;
@@ -950,6 +956,7 @@ fn apply_graph_authority<'a>(
         hit.breakdown.total = total;
         hit.score = total;
     }
+    Ok(())
 }
 
 fn merge_tags(a: MatchTags, b: MatchTags) -> MatchTags {
@@ -967,7 +974,7 @@ fn merge_tags(a: MatchTags, b: MatchTags) -> MatchTags {
 }
 
 fn diversify_ranked_hits<'a>(
-    mut scored: OwnVec<RankedHit<'a>, SharedAlloc<'a>>,
+    mut scored: GuardedVec<'a, RankedHit<'a>>,
     cfg: RankConfig,
     alloc: SharedAlloc<'a>,
 ) -> Result<SearchOutcome<'a>, AllocFailure> {
@@ -988,7 +995,7 @@ fn diversify_ranked_hits<'a>(
     });
 
     // 1. Select top matching directories (dedicated DIRS section) with stem & project diversity!
-    let mut top_dirs = OwnVec::new_in(alloc);
+    let mut top_dirs = GuardedVec::new_in(alloc);
     let mut dir_stem_counts: Map<&str, u32, FixedState, SharedAlloc<'a>> =
         Map::try_new(MapOpts { hasher: FixedState, alloc, capacity: Some(16) })?;
     let mut featured_dirs = Set::try_new(SetOpts { hasher: FixedState, alloc, capacity: None })?;
@@ -1012,18 +1019,18 @@ fn diversify_ranked_hits<'a>(
 
     // 2. Select diversified top results (files + directories not already shown, or files primarily)
     //    using anti-spam stem folding + per-project cap!
-    let mut top_results: OwnVec<RankedHit<'a>, SharedAlloc<'a>> = OwnVec::new_in(alloc);
+    let mut top_results: GuardedVec<'a, RankedHit<'a>> = GuardedVec::new_in(alloc);
     let mut stem_shown: Map<&str, u32, FixedState, SharedAlloc<'a>> =
-        Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(64) });
+        Map::try_new(MapOpts { hasher: FixedState, alloc, capacity: Some(64) })?;
     let mut stem_omitted: Map<&str, u32, FixedState, SharedAlloc<'a>> =
-        Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(64) });
+        Map::try_new(MapOpts { hasher: FixedState, alloc, capacity: Some(64) })?;
     let mut proj_shown: Map<&str, u32, FixedState, SharedAlloc<'a>> =
-        Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(64) });
+        Map::try_new(MapOpts { hasher: FixedState, alloc, capacity: Some(64) })?;
     let mut proj_omitted: Map<&str, u32, FixedState, SharedAlloc<'a>> =
-        Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(64) });
+        Map::try_new(MapOpts { hasher: FixedState, alloc, capacity: Some(64) })?;
     // Map stem -> index in `top_results` of its first representative so we can increment `folded_similar`.
     let mut stem_first_idx: Map<&str, usize, FixedState, SharedAlloc<'a>> =
-        Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(64) });
+        Map::try_new(MapOpts { hasher: FixedState, alloc, capacity: Some(64) })?;
 
     for hit in scored.iter() {
         // Don't duplicate directories already featured in `top_dirs`.
@@ -1041,7 +1048,7 @@ fn diversify_ranked_hits<'a>(
 
         if top_results.len() < cfg.display_limit {
             if sc >= stem_cap {
-                increment_map(&mut stem_omitted, hit.canonical_stem.as_str());
+                increment_map(&mut stem_omitted, hit.canonical_stem.as_str())?;
                 if let Some(&first_i) = stem_first_idx.get(&hit.canonical_stem.as_str()) {
                     if let Some(first) = top_results.as_mut_slice().get_mut(first_i) {
                         first.folded_similar = first.folded_similar.saturating_add(1);
@@ -1050,23 +1057,23 @@ fn diversify_ranked_hits<'a>(
                 continue;
             }
             if pc >= cfg.max_per_project {
-                increment_map(&mut proj_omitted, hit.project_bucket.as_str());
+                increment_map(&mut proj_omitted, hit.project_bucket.as_str())?;
                 continue;
             }
 
             let pos = top_results.len();
             top_results.try_push(clone_hit(hit, alloc)?).map_err(|e| e.why)?;
-            increment_map(&mut stem_shown, hit.canonical_stem.as_str());
-            increment_map(&mut proj_shown, hit.project_bucket.as_str());
+            increment_map(&mut stem_shown, hit.canonical_stem.as_str())?;
+            increment_map(&mut proj_shown, hit.project_bucket.as_str())?;
             if sc == 0 {
-                stem_first_idx.entry(hit.canonical_stem.as_str()).or_insert(pos);
+                stem_first_idx.try_get_or_insert_with(&hit.canonical_stem.as_str(), |key| (*key, pos))?;
             }
         } else {
             // Past display_limit: record cluster stats so the summary shows why items were folded.
             if sc >= stem_cap {
-                increment_map(&mut stem_omitted, hit.canonical_stem.as_str());
+                increment_map(&mut stem_omitted, hit.canonical_stem.as_str())?;
             } else if pc >= cfg.max_per_project {
-                increment_map(&mut proj_omitted, hit.project_bucket.as_str());
+                increment_map(&mut proj_omitted, hit.project_bucket.as_str())?;
             }
         }
     }
@@ -1074,29 +1081,29 @@ fn diversify_ranked_hits<'a>(
     drop(featured_dirs);
 
     // Build deterministic sorted list of folded clusters (largest omitted count first).
-    let mut folded_clusters = OwnVec::new_in(alloc);
+    let mut folded_clusters = GuardedVec::new_in(alloc);
     for (stem, &omitted) in stem_omitted.iter() {
         if omitted > 0 {
             let shown = stem_shown.get(stem).copied().unwrap_or(0);
-            let label = OwnString::from_str_in(stem, alloc);
-            folded_clusters.push(FoldedCluster {
+            let label = OwnString::try_from_str_in(stem, alloc)?;
+            folded_clusters.try_push(FoldedCluster {
                 label,
                 kind: ClusterKind::Stem,
                 omitted_count: omitted,
                 shown_count: shown,
-            });
+            }).map_err(|e| e.why)?;
         }
     }
     for (proj, &omitted) in proj_omitted.iter() {
         if omitted > 0 {
             let shown = proj_shown.get(proj).copied().unwrap_or(0);
-            let label = OwnString::from_str_in(proj, alloc);
-            folded_clusters.push(FoldedCluster {
+            let label = OwnString::try_from_str_in(proj, alloc)?;
+            folded_clusters.try_push(FoldedCluster {
                 label,
                 kind: ClusterKind::Project,
                 omitted_count: omitted,
                 shown_count: shown,
-            });
+            }).map_err(|e| e.why)?;
         }
     }
     folded_clusters.as_mut_slice().sort_unstable_by(|a, b| {
@@ -1340,16 +1347,17 @@ pub fn ln_f32(x: f32) -> f32 {
 fn increment_map<'s>(
     map: &mut Map<&'s str, u32, FixedState, SharedAlloc<'_>>,
     key: &'s str,
-) {
-    let count = map.entry(key).or_insert(0);
+) -> Result<(), AllocFailure> {
+    let count = map.try_get_or_insert_with(&key, |key| (*key, 0))?;
     *count = count.saturating_add(1);
+    Ok(())
 }
 
 fn clone_hit<'a>(hit: &RankedHit<'a>, alloc: SharedAlloc<'a>) -> Result<RankedHit<'a>, AllocFailure> {
     let rel_path = OwnString::try_from_str_in(hit.rel_path.as_str(), alloc)?;
     let project_bucket = OwnString::try_from_str_in(hit.project_bucket.as_str(), alloc)?;
     let canonical_stem = OwnString::try_from_str_in(hit.canonical_stem.as_str(), alloc)?;
-    let mut snippets = OwnVec::new_in(alloc);
+    let mut snippets = GuardedVec::new_in(alloc);
     for s in hit.snippets.iter() {
         let t = OwnString::try_from_str_in(s.text.as_str(), alloc)?;
         snippets.try_push(Snippet {

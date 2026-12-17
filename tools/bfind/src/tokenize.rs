@@ -3,7 +3,8 @@
 //!
 //! Pure `#![no_std]`, `#![blaze::sans_io]`, zero `unsafe`, explicit allocators.
 
-use blaze_own::{SharedAlloc, String as OwnString, Vec as OwnVec};
+use bfind_expr::GuardedVec;
+use blaze_own::{AllocFailure, SharedAlloc, String as OwnString};
 
 use crate::usize_to_f32;
 
@@ -620,7 +621,7 @@ pub fn basename_stem(basename: &str) -> &str {
 /// e.g. `install.sh`, `install.md`, `INSTALL.txt` -> `"install"`;
 /// `install_deps.sh`, `install-mac.sh` -> `"install"` (first identifier token when it is a
 /// common repeated prefix, or full lowercase stem for short names).
-pub fn canonical_stem_into(basename: &str, out: &mut OwnString<SharedAlloc<'_>>) {
+pub fn canonical_stem_into(basename: &str, out: &mut OwnString<SharedAlloc<'_>>) -> Result<(), AllocFailure> {
     out.clear();
     let stem = basename_stem(basename);
     let mut iter = TokenIter::new(stem.as_bytes());
@@ -628,8 +629,9 @@ pub fn canonical_stem_into(basename: &str, out: &mut OwnString<SharedAlloc<'_>>)
         (Some(first), Some(_)) if first.len() >= 4 => stem.get(first.start..first.end).unwrap_or(stem),
         (Some(_), Some(_)) | (Some(_), None) | (None, Some(_)) | (None, None) => stem,
     };
-    out.push_str(src);
+    out.try_push_str(src)?;
     out.as_mut_str().make_ascii_lowercase();
+    Ok(())
 }
 
 /// Returns the file extension (without the leading dot), if any.
@@ -794,14 +796,17 @@ fn subsequence_coverage_cased(haystack: &[u8], needle: &[u8], case_sensitive: bo
 }
 
 /// Collects lowercase identifier tokens of `text` into an allocator-backed `Vec`.
-pub fn collect_tokens_in<'a>(text: &str, alloc: SharedAlloc<'a>) -> OwnVec<OwnString<SharedAlloc<'a>>, SharedAlloc<'a>> {
-    let mut out = OwnVec::new_in(alloc);
+pub fn collect_tokens_in<'a>(
+    text: &str,
+    alloc: SharedAlloc<'a>,
+) -> Result<GuardedVec<'a, OwnString<SharedAlloc<'a>>>, AllocFailure> {
+    let mut out = GuardedVec::new_in(alloc);
     for span in TokenIter::new(text.as_bytes()) {
         let mut s = OwnString::new_in(alloc);
         for &b in span.slice(text.as_bytes()) {
-            s.push(char::from(fold_ascii(b)));
+            s.try_push(char::from(fold_ascii(b)))?;
         }
-        out.push(s);
+        out.try_push(s).map_err(|e| e.why)?;
     }
-    out
+    Ok(out)
 }

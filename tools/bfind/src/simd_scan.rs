@@ -12,8 +12,9 @@
 //!
 //! Pure `#![no_std]`, `#![blaze::sans_io]`, zero `unsafe`, explicit allocators.
 
+use bfind_expr::GuardedVec;
 use blaze_memchr::{memchr, memrchr};
-use blaze_own::{AllocFailure, SharedAlloc, String as OwnString, Vec as OwnVec};
+use blaze_own::{AllocFailure, SharedAlloc, String as OwnString};
 use blaze_search::normalize::{ScriptKind, dominant_script, for_each_token};
 
 use crate::query::{MAX_TERMS, Query, QueryTerm};
@@ -91,7 +92,7 @@ pub struct Snippet<'a> {
 #[derive(Debug)]
 pub struct ContentScan<'a> {
     /// Per-term hit counts aligned with `query.terms`.
-    pub term_hits: OwnVec<TermContentHits, SharedAlloc<'a>>,
+    pub term_hits: GuardedVec<'a, TermContentHits>,
     /// Bitmask of `clause_id`s matched in content.
     pub matched_clause_mask: u64,
     /// Number of exact quoted phrases matched in content.
@@ -105,7 +106,7 @@ pub struct ContentScan<'a> {
     /// Dominant Unicode script detected for this file's text (via `blaze_search::normalize`).
     pub script: ScriptKind,
     /// Top 1–2 highest-signal snippet lines.
-    pub snippets: OwnVec<Snippet<'a>, SharedAlloc<'a>>,
+    pub snippets: GuardedVec<'a, Snippet<'a>>,
     /// Allocation failure after the last complete snippet, independent of the match.
     pub snippet_error: Option<AllocFailure>,
 }
@@ -121,7 +122,7 @@ struct CandidatePos {
 
 /// Scans `bytes` against `query` using NEON/SSE2 SIMD prefiltering.
 ///
-/// Returns `None` immediately (zero heap allocation!) if:
+/// Returns `Ok(None)` immediately (zero heap allocation!) if:
 /// - `bytes` looks binary (NUL byte in first 512 bytes),
 /// - any `-excluded` term matches as a whole word, or
 /// - zero positive terms match anywhere in `bytes`.
@@ -130,7 +131,17 @@ pub fn scan_content<'a>(
     query: &Query<'_>,
     max_snippets: usize,
     alloc: SharedAlloc<'a>,
-) -> Option<ContentScan<'a>> {
+) -> Result<Option<ContentScan<'a>>, AllocFailure> {
+    scan_match(bytes, query, max_snippets, alloc).transpose()
+}
+
+// Keep the no-match exits allocation-free while preserving failure to materialize a match.
+fn scan_match<'a>(
+    bytes: &[u8],
+    query: &Query<'_>,
+    max_snippets: usize,
+    alloc: SharedAlloc<'a>,
+) -> Option<Result<ContentScan<'a>, AllocFailure>> {
     if bytes.is_empty() || query.terms.is_empty() || is_likely_binary(bytes) {
         return None;
     }
@@ -215,8 +226,10 @@ pub fn scan_content<'a>(
     }
 
     // Move hit stats into explicit allocator now that we know this file is a real match.
-    let mut term_hits = OwnVec::new_in(alloc);
-    term_hits.try_extend_from_slice(stack_hits.get(..term_count)?).ok()?;
+    let term_hits = match GuardedVec::try_from_slice_in(stack_hits.get(..term_count)?, alloc) {
+        Ok(hits) => hits,
+        Err(error) => return Some(Err(error)),
+    };
 
     let candidates = candidates.get_mut(..cand_len)?;
     candidates.sort_unstable_by_key(|c| c.offset);
@@ -225,7 +238,7 @@ pub fn scan_content<'a>(
     // Snippets are extracted lazily ONLY for the winning top results after ranking!
     let mut best_line_clauses = 0u16;
     let mut earliest_line = u32::MAX;
-    let mut snippets = OwnVec::new_in(alloc);
+    let mut snippets = GuardedVec::new_in(alloc);
 
     if max_snippets == 0 {
         // Compute cheap window proximity & early-offset heuristic directly from stack `candidates`!
@@ -263,7 +276,7 @@ pub fn scan_content<'a>(
             best_line_clauses = 1;
         }
         let doc_len_approx = u32::try_from((bytes.len() / 5).max(1)).unwrap_or(u32::MAX);
-        return Some(ContentScan {
+        return Some(Ok(ContentScan {
             term_hits,
             matched_clause_mask,
             phrase_hits,
@@ -273,7 +286,7 @@ pub fn scan_content<'a>(
             script: doc_script,
             snippets,
             snippet_error: None,
-        });
+        }));
     }
 
     // Group candidates by line boundaries, compute line-level multi-term proximity, and pick best snippets!
@@ -432,7 +445,7 @@ pub fn scan_content<'a>(
     // Fast approximate token count for BM25 length normalization (~bytes / 5).
     let doc_len_approx = u32::try_from((bytes.len() / 5).max(1)).unwrap_or(u32::MAX);
 
-    Some(ContentScan {
+    Some(Ok(ContentScan {
         term_hits,
         matched_clause_mask,
         phrase_hits,
@@ -442,7 +455,7 @@ pub fn scan_content<'a>(
         script: doc_script,
         snippets,
         snippet_error,
-    })
+    }))
 }
 
 /// Fast script detection over `bytes` (O(1) bounded to first 4 KiB).

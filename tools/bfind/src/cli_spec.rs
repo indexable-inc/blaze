@@ -4,8 +4,9 @@
 
 use core::fmt;
 
+use bfind_expr::GuardedVec;
 use blaze_own::cap::BrandedVec;
-use blaze_own::{BrandedAlloc, LinearGuard, SharedAlloc, String as OwnString, Vec as OwnVec};
+use blaze_own::{BrandedAlloc, LinearGuard, SharedAlloc, String as OwnString};
 use blaze_search::model::{ActorKind, EventKind};
 
 use crate::format::{Output, OutputFormat};
@@ -35,7 +36,7 @@ pub struct CliArgs<'a> {
     pub no_spill: bool,
     pub show_all: bool,
     pub spill_path_override: Option<OwnString<SharedAlloc<'a>>>,
-    pub extra_exts: OwnVec<OwnString<SharedAlloc<'a>>, SharedAlloc<'a>>,
+    pub extra_exts: GuardedVec<'a, OwnString<SharedAlloc<'a>>>,
     pub color: ColorMode,
     pub index_path: Option<OwnString<SharedAlloc<'a>>>,
     pub reindex: bool,
@@ -436,7 +437,7 @@ fn default_cli_args<'a>(alloc: SharedAlloc<'a>) -> CliArgs<'a> {
         no_spill: false,
         show_all: false,
         spill_path_override: None,
-        extra_exts: OwnVec::new_in(alloc),
+        extra_exts: GuardedVec::new_in(alloc),
         color: ColorMode::Auto,
         index_path: None,
         reindex: false,

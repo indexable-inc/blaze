@@ -8,7 +8,8 @@
 //! Pure `#![no_std]`, `#![blaze::sans_io]`, zero `unsafe`, explicit allocators.
 
 use blaze_glob::PathPattern;
-use blaze_own::{SharedAlloc, ThinStr, Vec as OwnVec};
+use bfind_expr::GuardedVec;
+use blaze_own::{AllocFailure, SharedAlloc, ThinStr};
 
 use crate::tokenize::{eq_ignore_ascii_case, file_extension};
 
@@ -285,14 +286,18 @@ impl<'a> IgnoreRule<'a> {
 }
 
 /// Immutable stack of pre-compiled `.gitignore` rules for a directory subtree.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct IgnoreStack<'a> {
-    pub rules: OwnVec<IgnoreRule<'a>, SharedAlloc<'a>>,
+    pub rules: GuardedVec<'a, IgnoreRule<'a>>,
 }
 
 impl<'a> IgnoreStack<'a> {
     pub fn new(alloc: SharedAlloc<'a>) -> Self {
-        Self { rules: OwnVec::new_in(alloc) }
+        Self { rules: GuardedVec::new_in(alloc) }
+    }
+
+    pub fn try_clone_in(&self, alloc: SharedAlloc<'a>) -> Result<Self, AllocFailure> {
+        Ok(Self { rules: GuardedVec::try_from_slice_in(self.rules.as_slice(), alloc)? })
     }
 
     /// Parses and classifies lines of a `.gitignore` or `.ignore` file ONCE.

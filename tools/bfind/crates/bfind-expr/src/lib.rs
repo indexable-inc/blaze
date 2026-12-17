@@ -33,6 +33,7 @@ pub mod ast;
 pub mod error;
 pub mod eval;
 pub mod explain;
+mod guarded;
 pub mod parser;
 pub mod range;
 pub mod schema;
@@ -52,6 +53,7 @@ pub use eval::{
     extract_positive_terms,
 };
 pub use explain::{explain_ast, write_explain_ast};
+pub use guarded::GuardedVec;
 pub use parser::{MAX_PARSE_DEPTH, parse_query_str};
 pub use range::{
     NumRange, RangeFilter, TimeRange, parse_depth_range, parse_dimension_range,
