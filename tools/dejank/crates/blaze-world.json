@@ -95,6 +95,21 @@
         "crates/blaze-world/src/procs.rs",
         "crates/blaze-world/src/toolchain.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H393",
+      "severity": "P2",
+      "summary": "Keep pack, plan, Git and UTF-8 diagnostics and remove fixture macro and cached allocator strings",
+      "mechanism": "Use literal core fixtures and fixed-width validated SHA-256 pins in the guarded cap::Vec. Retain pack and feature-name causes, report the offending heap byte, and propagate fetch-plan, commit and repository errors.",
+      "files": [
+        "crates/blaze-world/src/crate_list.rs",
+        "crates/blaze-world/src/fixture.rs",
+        "crates/blaze-world/src/lib.rs",
+        "crates/blaze-world/src/lib_features_record.rs",
+        "crates/blaze-world/src/list.rs",
+        "crates/blaze-world/src/procs.rs"
+      ]
     }
   ],
   "open": [],
@@ -112,6 +127,7 @@
     "H262 reviewed source only. Listing and toolchain keys use ordered indexes and sorted dependency, feature and cfg inputs. The directory change affects diagnostic precedence. Both unsafe_code forbids remain intact. No compilation or tests ran.",
     "H292 reviewed source through #4144, including tests in src. The serial names_record and items_record encoders remain valid after #4122. Strings support split_once. Found no API mismatch or remaining requested Stage-0 calls. The unsafe_code gates remain intact. No source edits. No compilation or tests ran.",
     "H325 reviewed production source, including the std-enabled fixture module. Replaced 12 is_some_and calls, checked graph and record lookups, file reads, feature counts and allocation sizes, and reused ordered crate keys for deterministic placement. Invalid fixture construction now returns empty bytes or an empty shelf. Public signatures and both forbid(unsafe_code) gates remain intact. Found no lossy narrowing, unordered output iteration, float comparison or alignment issues, finite-enum wildcard arms or remaining requested Stage-0 traps. Graph walks are iterative. Static review only. No compilation or tests ran.",
-    "H353 reviewed production source only. Migrated the proc-macro pin cache to a guarded cap::Vec. Allocation failure returns ProcsError::Store with the allocation cause. Replaced five numeric casts in world indices, fixture lengths and toolchain keys, and let the scope guard coerce its release function. No compilation or tests ran."
+    "H353 reviewed production source only. Migrated the proc-macro pin cache to a guarded cap::Vec. Allocation failure returns ProcsError::Store with the allocation cause. Replaced five numeric casts in world indices, fixture lengths and toolchain keys, and let the scope guard coerce its release function. No compilation or tests ran.",
+    "H393 removed core_with_langs and six lossy error mappings. The CLI matches WorldError::Pack with .. and uses the unchanged shelf functions. SourceError::Plan and UnitKind::Bin require blaze-unit-graph Text, and package_files_digest_in returns an allocator string. No blaze-std dependency, allow attributes or ignored production Results. Static review only."
   ]
 }

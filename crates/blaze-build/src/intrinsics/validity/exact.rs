@@ -52,9 +52,11 @@
 
 use core::alloc::Allocator;
 
+use blaze_own::cap::Vec;
 use blaze_typeck::{Adt, AdtKind, List, PNode, PTy};
 
 use super::Check;
+use crate::guarded::scratch;
 use crate::layout::{Fields, Layout, LayoutCx, LayoutError, Layouts, Refusal, Tail, Variants};
 
 /// Whether `ty` (ground) passes `check`: `true` builds nothing, `false` builds the panic.
@@ -85,9 +87,10 @@ fn narrowed_holds(check: Check, l: &Layout) -> bool {
 /// The fill checks, over a work list of the types held by value (no recursion).
 fn filled<A: Allocator + Clone>(check: Check, ty: PTy, layouts: &mut Layouts<A>, cx: &mut LayoutCx<'_, '_>) -> Result<bool, LayoutError> {
     let facts = cx.facts;
-    let mut todo: Vec<PTy, A> = Vec::new_in(layouts.alloc());
-    let mut parts: Vec<PTy, A> = Vec::new_in(layouts.alloc());
-    todo.push(ty);
+    let alloc = cx.scratch;
+    let mut todo = scratch(Vec::new(), alloc);
+    let mut parts = scratch(Vec::new(), alloc);
+    with alloc = alloc { todo.push(ty); }
     while let Some(t) = todo.pop() {
         let id = layouts.of(t, cx)?;
         let l = *layouts.get(id);
@@ -186,12 +189,12 @@ fn filled<A: Allocator + Clone>(check: Check, ty: PTy, layouts: &mut Layouts<A>,
             | PNode::ExProj { .. } | PNode::ExAuto(_) | PNode::Foreign(_) => return Err(refuse(Refusal::Malformed("a validity assertion's type the layout lays out but no rule names"))),
         };
         parts.clear();
-        layouts.field_types(t, cx, &mut parts)?;
+        with alloc = alloc { layouts.field_types(t, cx, &mut parts)?; }
         let fields = match held {
             None => parts.as_slice(),
             Some(r) => crate::checked_lookup::list(&parts, r).ok_or(refuse(Refusal::Malformed("a variant's fields past their column")))?,
         };
-        todo.extend_from_slice(fields);
+        with alloc = alloc { todo.extend_from_slice(fields); }
     }
     Ok(true)
 }
@@ -222,9 +225,10 @@ enum Form<'w> {
 fn inhabited<A: Allocator + Clone>(ty: PTy, layouts: &mut Layouts<A>, cx: &mut LayoutCx<'_, '_>) -> Result<bool, LayoutError> {
     let facts = cx.facts;
     let mut state: crate::instance::PtyMap<u8, A> = crate::instance::PtyMap::new_in(layouts.alloc());
-    let mut stack: Vec<PTy, A> = Vec::new_in(layouts.alloc());
-    let mut parts: Vec<PTy, A> = Vec::new_in(layouts.alloc());
-    stack.push(ty);
+    let alloc = cx.scratch;
+    let mut stack = scratch(Vec::new(), alloc);
+    let mut parts = scratch(Vec::new(), alloc);
+    with alloc = alloc { stack.push(ty); }
     while let Some(&t) = stack.last() {
         let cur = state.get(t).unwrap_or(UNSEEN);
         if cur == YES || cur == NO {
@@ -268,14 +272,14 @@ fn inhabited<A: Allocator + Clone>(ty: PTy, layouts: &mut Layouts<A>, cx: &mut L
         };
         parts.clear();
         if matches!(form, Form::All | Form::Any | Form::AnyVariant(_)) {
-            layouts.field_types(t, cx, &mut parts)?;
+            with alloc = alloc { layouts.field_types(t, cx, &mut parts)?; }
         }
         if cur == UNSEEN {
             state.set(t, OPEN);
             let before = stack.len();
             for &p in parts.iter() {
                 match state.get(p).unwrap_or(UNSEEN) {
-                    UNSEEN => stack.push(p),
+                    UNSEEN => with alloc = alloc { stack.push(p) },
                     OPEN => return Err(LayoutError { ty: p, why: Refusal::Recursive }),
                     _ => {}
                 }

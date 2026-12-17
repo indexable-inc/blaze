@@ -9,7 +9,9 @@ use blaze_typeck::typed_body::{
     Operand, Place, PlaceId, PortableTy, Proj, Range, Span, Statement, StmtKind, Unwind, Value,
 };
 use blaze_lir::coroutine_machine::MachineShape;
-use blaze_own::{Alloc, DropWith, Erased, LinearGuard, Vec};
+use blaze_own::{Alloc, DropWith, Erased, LinearGuard, cap::Vec as CapVec};
+#[cfg(test)]
+use blaze_own::Vec;
 use blaze_typeck::{BodyView, Checked, FnSig, Mutbl, PNode, PTy};
 
 use crate::body_lower::{DirectAirLowering, LowerEntry, lower_checked_direct};
@@ -76,8 +78,8 @@ pub(crate) fn prepare<A: Allocator + Copy>(
     if view.blocks.is_empty() {
         return Err(invalid_entry());
     }
-    let mut args = crate::guarded::scratch(blaze_own::cap::Vec::new(), alloc);
-    let mut arg_types = crate::guarded::scratch(blaze_own::cap::Vec::new(), alloc);
+    let mut args = crate::guarded::scratch(CapVec::new(), alloc);
+    let mut arg_types = crate::guarded::scratch(CapVec::new(), alloc);
     for row in view.locals.get(1..).ok_or_else(invalid_entry)? {
         if !matches!(row.kind, LocalKind::Param(_)) {
             break;
@@ -96,15 +98,9 @@ pub(crate) fn prepare<A: Allocator + Copy>(
     air_column_start(view.places.len(), args.len() + 4)?;
     air_column_start(view.tys.len(), 2)?;
     air_column_start(view.tys.list_words().len(), args.len())?;
-    let malformed =
-        |_| BuildError::Malformed { what: "the .do machine's argument type table is full" };
-    let list = subst.ground.intern_list(&arg_types).map_err(malformed)?;
-    let tuple = subst.ground.intern(PNode::Tuple(list)).map_err(|_| BuildError::Malformed {
-        what: "the .do machine's argument type table is full",
-    })?;
-    let state_ptr = subst.ground.intern(PNode::Ptr(Mutbl::Mut, tuple)).map_err(|_| {
-        BuildError::Malformed { what: "the .do machine's state pointer type table is full" }
-    })?;
+    let list = subst.ground.intern_list(&arg_types).map_err(BuildError::Erasure)?;
+    let tuple = subst.ground.intern(PNode::Tuple(list)).map_err(BuildError::Erasure)?;
+    let state_ptr = subst.ground.intern(PNode::Ptr(Mutbl::Mut, tuple)).map_err(BuildError::Erasure)?;
     let mut layouts = Layouts::new_in(backing);
     let layout = layouts
         .of(
@@ -165,12 +161,12 @@ pub(crate) fn prepare<A: Allocator + Copy>(
         let initializers = start..start + count;
         if let Some(order) = &mut air.stmt_order {
             order.reserve(args.len() + 2);
-            order.extend(initializers);
+            order.extend_from_iter(initializers);
             order.rotate_right(args.len());
         } else {
-            let mut order = Vec::with_capacity_in(body.statements.len() + 2, backing);
-            order.extend(initializers);
-            order.extend(0..start);
+            let mut order = CapVec::with_capacity(body.statements.len() + 2);
+            order.extend_from_iter(initializers);
+            order.extend_from_iter(0..start);
             air.stmt_order = Some(order);
         }
         let shift = |pos: u32| pos.checked_add(count).ok_or(BuildError::Malformed {
@@ -228,8 +224,8 @@ pub(crate) fn prepare<A: Allocator + Copy>(
 }
 
 // New parameter roots occupy consecutive place IDs starting at the returned ID.
-fn insert_params<A: Allocator>(
-    body: &mut AirBodyBuilder, roots: &mut Vec<Option<PlaceId>, A>,
+fn insert_params(
+    body: &mut AirBodyBuilder, roots: &mut CapVec<Option<PlaceId>>,
     first: u32, count: u32, pointer: AirTy,
 ) -> Result<PlaceId, BuildError> using alloc: Alloc<'_>
 {
@@ -323,15 +319,9 @@ pub(crate) fn add_witness_params<A: Allocator + Copy>(
             what: "an AIR witness layout or destructor operation without a value-witness plan",
         });
     }
-    let empty = subst.ground.intern_list(&[]).map_err(|_| BuildError::Malformed {
-        what: "the AIR witness parameter type table is full",
-    })?;
-    let unit = subst.ground.intern(PNode::Tuple(empty)).map_err(|_| BuildError::Malformed {
-        what: "the AIR witness parameter type table is full",
-    })?;
-    let ptr = subst.ground.intern(PNode::Ptr(Mutbl::Not, unit)).map_err(|_| {
-        BuildError::Malformed { what: "the AIR witness parameter type table is full" }
-    })?;
+    let empty = subst.ground.intern_list(&[]).map_err(BuildError::Erasure)?;
+    let unit = subst.ground.intern(PNode::Tuple(empty)).map_err(BuildError::Erasure)?;
+    let ptr = subst.ground.intern(PNode::Ptr(Mutbl::Not, unit)).map_err(BuildError::Erasure)?;
     with alloc = arena
     {
         air_column_start(air.builder.tys.view().len(), 2)?;
@@ -397,7 +387,7 @@ fn witness_slot(
     let ground = subst.ground.view();
     let args = ground
         .list(instance.args)
-        .map_err(|_| invalid("an invalid AIR witness method argument list"))?;
+        .map_err(BuildError::Erasure)?;
     let mut matched = None;
     for (table, bound) in bounds.iter().enumerate() {
         let param = usize::try_from(bound.param_index)
@@ -413,7 +403,7 @@ fn witness_slot(
         }
         let bound_args = ground
             .list(bound.args)
-            .map_err(|_| invalid("an invalid AIR witness bound argument list"))?;
+            .map_err(BuildError::Erasure)?;
         if args.get(1..) != Some(bound_args) {
             continue;
         }
@@ -440,8 +430,8 @@ fn push_place(body: &mut AirBodyBuilder, place: Place) -> PlaceId using alloc: A
     id
 }
 
-fn append<A: Allocator>(
-    body: &mut AirBodyBuilder, order: &mut Option<Vec<u32, A>>, kind: StmtKind, span: Span,
+fn append(
+    body: &mut AirBodyBuilder, order: &mut Option<CapVec<u32>>, kind: StmtKind, span: Span,
 ) using alloc: Alloc<'_>
 {
     // prepare checks the entire statement range, including both trailing blocks.
@@ -511,7 +501,7 @@ mod tests {
         unit: PTy, param: PTy, ty: PortableTy, alloc: Alloc<'_>,
     ) -> DirectAirLowering<Alloc<'_>> {
         let mut body = AirBodyBuilder::new(blaze_typeck::typed_body::PortableTys::new());
-        let mut root_places = Vec::new_in(alloc);
+        let mut root_places = CapVec::new();
         let mut ground_types = Vec::new_in(alloc);
         let mut air_types = crate::instance::PtyMap::new_in(alloc);
         with alloc = alloc {
@@ -544,7 +534,7 @@ mod tests {
             },
             air_types,
             drop_answers: crate::instance::PtyMap::new_in(alloc),
-            array_tys: Vec::new_in(alloc),
+            array_tys: CapVec::new(),
             owner: ItemKey(99),
             entry: None,
             using_caps: crate::UsingCapList::EMPTY,
@@ -608,10 +598,8 @@ mod tests {
         let span = Span { lo: 2, hi: 3 };
         let place = PlaceId(1);
         let kind = BorrowKind::Shared;
-        let mut order = Vec::new_in(alloc);
-        order.extend([2, 0, 3, 1]);
-        air.stmt_order = Some(order);
         with alloc = alloc {
+            air.stmt_order = Some(CapVec::from_slice(&[2, 0, 3, 1]));
             let body = &mut air.builder;
             body.origins = 1;
             body.loans.push(LoanDecl { place, kind, origin: 0, statement: 0 });
@@ -641,9 +629,11 @@ mod tests {
         assert_eq!(view.places[place.index()].local, Local(4));
         assert!(air.facts.has_drop && air.facts.has_suspend && !air.facts.has_landing);
         assert_eq!(air.facts.first_suspend_span, Some(span));
-        let mut expected = Vec::new_in(alloc);
-        for index in 0..view.stmt_len() {
-            expected.push(*view.statement_at(index));
+        let mut expected = crate::guarded::scratch(CapVec::new(), alloc);
+        with alloc = alloc {
+            for index in 0..view.stmt_len() {
+                expected.push(*view.statement_at(index));
+            }
         }
         let owned = crate::guarded::guard(LinearGuard::dismiss(air).into_owned(alloc).unwrap(), alloc);
         assert_eq!(owned.0.body.verify().unwrap().view().statements, &expected[..]);

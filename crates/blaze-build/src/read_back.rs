@@ -30,6 +30,7 @@ use blaze_launch_rt::exec::Executable;
 use blaze_lir::builder::{MemAttrs, Param, Variadic};
 use blaze_lir::func::{BlockKind, Conv};
 use blaze_lir::{Builder, Flags, Full, Op, Ty, Value};
+use blaze_own::cap::Vec as CapVec;
 use blaze_typeck::{PNode, PTy, UintTy};
 
 use crate::data::{DataRecord, DataTarget};
@@ -39,6 +40,10 @@ use crate::layout::{Fields, LayoutCx, LayoutError, Layouts, Prim, TBI_ADDR_MASK,
 #[derive(Debug)]
 pub enum ReadBackError {
     Layout(LayoutError),
+    Data(crate::data::DataError),
+    Allocation(blaze_own::AllocFailure),
+    Ground { ty: PTy, cause: blaze_typeck::CheckError },
+    Map(blaze_launch_rt::sys::SysError),
     /// A part of the value the harness does not read, named.
     Refused { ty: PTy, why: &'static str },
     /// The record breaks its form (a relocation past its allocation, a bad local).
@@ -53,6 +58,10 @@ impl core::fmt::Display for ReadBackError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             ReadBackError::Layout(e) => write!(f, "{e}"),
+            ReadBackError::Data(e) => write!(f, "the record: {e}"),
+            ReadBackError::Allocation(e) => write!(f, "allocating read-back storage: {e}"),
+            ReadBackError::Ground { ty, cause } => write!(f, "reading ground type {}: {cause}", ty.0),
+            ReadBackError::Map(e) => write!(f, "mapping the read-back function: {e}"),
             ReadBackError::Refused { ty, why } => write!(f, "type {}: the read-back harness does not read {why}", ty.0),
             ReadBackError::Record { why } => write!(f, "the record: {why}"),
             ReadBackError::Build(e) => write!(f, "the read-back function: {e}"),
@@ -136,22 +145,16 @@ pub fn read_back<A: Allocator + Clone>(
     layouts: &mut Layouts<A>,
     cx: &mut LayoutCx<'_, '_>,
 ) -> Result<Vec<u64, A>, ReadBackError> {
-    record.check().map_err(|e| ReadBackError::Record { why: match e {
-        crate::data::DataError::Empty => "a missing allocation",
-        crate::data::DataError::Align { .. } => "an invalid allocation alignment",
-        crate::data::DataError::Reloc { .. } => "an invalid relocation span or order",
-        crate::data::DataError::Local { .. } => "a relocation to a missing allocation",
-        crate::data::DataError::NoStatic { .. } | crate::data::DataError::Twice { .. }
-        | crate::data::DataError::TooLarge | crate::data::DataError::NoFn { .. }
-        | crate::data::DataError::Placement | crate::data::DataError::NoVtable { .. } => "invalid image metadata",
-    } })?;
+    record.check().map_err(ReadBackError::Data)?;
     let alloc = layouts.alloc();
+    let erased = blaze_own::Erased::new(alloc.clone());
+    let arena = erased.handle();
     // Place every allocation at its alignment in one buffer of 16-byte words, then fill its
     // relocations: each word is the target allocation's address plus the addend it holds.
-    let mut at = Vec::new_in(alloc.clone());
+    let mut at = crate::guarded::scratch(CapVec::new(), arena);
     let mut end = 0u64;
     let too_large = || ReadBackError::Record { why: "an image too large for host storage" };
-    at.try_reserve_exact(record.allocs.len()).map_err(|_| too_large())?;
+    with alloc = arena { at.try_reserve_exact(record.allocs.len()) }.map_err(ReadBackError::Allocation)?;
     let host_size = |n: u64| usize::try_from(n).map_err(|_| too_large());
     let limit = u64::try_from(isize::MAX).map_err(|_| too_large())? - 32;
     for a in record.allocs.iter() {
@@ -160,15 +163,17 @@ pub fn read_back<A: Allocator + Clone>(
         }
         let mask = 1u64.checked_shl(u32::from(a.align)).ok_or_else(too_large)? - 1;
         let start = end.checked_add(mask).ok_or_else(too_large)? & !mask;
-        at.push(start);
+        with alloc = arena { at.push(start); }
         let len = u64::try_from(a.bytes.len()).map_err(|_| too_large())?;
         end = start.checked_add(len).filter(|&n| n <= limit).ok_or_else(too_large)?;
     }
-    let mut words: Vec<u128, A> = Vec::new_in(alloc.clone());
+    let mut words = crate::guarded::scratch(CapVec::new(), arena);
     let end = host_size(end)?;
     let word_count = end / 16 + usize::from(end % 16 != 0) + 1;
-    words.try_reserve_exact(word_count).map_err(|_| too_large())?;
-    words.resize(word_count, 0);
+    with alloc = arena {
+        words.try_reserve_exact(word_count).map_err(ReadBackError::Allocation)?;
+        words.try_resize(word_count, 0u128).map_err(ReadBackError::Allocation)?;
+    }
     let buf = blaze_own::pod::as_bytes_slice_mut(words.as_mut_slice()).get_mut(..end).ok_or_else(too_large)?;
     let base = blaze_own::blaze_int::Cast::<usize, u64>::widen(buf.as_ptr().expose_provenance());
     for (a, &start) in record.allocs.iter().zip(at.iter()) {
@@ -197,11 +202,14 @@ pub fn read_back<A: Allocator + Clone>(
     let root = b.param(Ty::PTR);
     let out = b.param(Ty::PTR);
     let mut leaves = 0u32;
-    let mut stack: Vec<Part, A> = Vec::new_in(alloc.clone());
+    let enqueue = |stack: &mut CapVec<Part>, part| {
+        with alloc = arena { stack.try_push(part) }.map_err(|r| ReadBackError::Allocation(r.why))
+    };
+    let mut stack = crate::guarded::scratch(CapVec::new(), arena);
     let mut remaining = MAX_READ_PARTS;
     charge_parts(&mut remaining, 1, ty)?;
-    stack.push(Part { ty, ptr: root, off: 0, allocation: 0, offset: 0, tbi: false });
-    let mut parts: Vec<PTy, A> = Vec::new_in(alloc.clone());
+    enqueue(&mut stack, Part { ty, ptr: root, off: 0, allocation: 0, offset: 0, tbi: false })?;
+    let mut parts = crate::guarded::scratch(CapVec::new(), arena);
     let leaf = |b: &mut Builder<A, Full>, v: Value, leaves: &mut u32| -> Result<(), ReadBackError> {
         let wide = match b.ty(v) == Ty::I64 {
             true => v,
@@ -232,7 +240,7 @@ pub fn read_back<A: Allocator + Clone>(
         let size = host_size(l.size)?;
         let value = placed.get(host_size(p.offset)?..).and_then(|rest| rest.get(..size)).ok_or_else(outside)?;
         let off = i32::try_from(p.off).map_err(|_| refused("a part past 2 GiB from its pointer"))?;
-        let node = cx.ground.view().node(p.ty).map_err(|_| refused("a type past the ground table"))?;
+        let node = cx.ground.view().node(p.ty).map_err(|cause| ReadBackError::Ground { ty: p.ty, cause })?;
         match node {
             PNode::Ref(_, inner) | PNode::OutRef(inner) => {
                 let (addr, host) = if p.tbi {
@@ -260,11 +268,11 @@ pub fn read_back<A: Allocator + Clone>(
                     }
                     Ok((k, offset))
                 };
-                let inner_node = cx.ground.view().node(inner).map_err(|_| refused("a type past the ground table"))?;
+                let inner_node = cx.ground.view().node(inner).map_err(|cause| ReadBackError::Ground { ty: inner, cause })?;
                 let elem = if let PNode::Slice(e) = inner_node {
                     Some(e)
                 } else if inner_node == PNode::Str {
-                    Some(cx.ground.intern(PNode::Uint(UintTy::U8)).map_err(|_| refused("a full ground table"))?)
+                    Some(cx.ground.intern(PNode::Uint(UintTy::U8)).map_err(|cause| ReadBackError::Ground { ty: inner, cause })?)
                 } else {
                     None
                 };
@@ -281,7 +289,7 @@ pub fn read_back<A: Allocator + Clone>(
                         if !referent.is_zst() {
                             let (allocation, offset) = target(referent.size)?;
                             charge_parts(&mut remaining, 1, p.ty)?;
-                            stack.push(Part { ty: inner, ptr: addr, off: 0, allocation, offset, tbi: false });
+                            enqueue(&mut stack, Part { ty: inner, ptr: addr, off: 0, allocation, offset, tbi: false })?;
                         }
                     }
                     Some(e) => {
@@ -307,7 +315,7 @@ pub fn read_back<A: Allocator + Clone>(
                         for i in (0..n).rev() {
                             let delta = i * stride;
                             let off = i64::try_from(delta).map_err(|_| refused("an overflowing slice offset"))?;
-                            stack.push(Part { ty: e, ptr: addr, off, allocation, offset: offset + delta, tbi: false });
+                            enqueue(&mut stack, Part { ty: e, ptr: addr, off, allocation, offset: offset + delta, tbi: false })?;
                         }
                     }
                 }
@@ -323,7 +331,7 @@ pub fn read_back<A: Allocator + Clone>(
             PNode::Float(_) => return Err(refused("a float")),
             PNode::Array(..) | PNode::Tuple(_) | PNode::Record(..) | PNode::Union(_) | PNode::Adt(..) => {
                 parts.clear();
-                layouts.field_types(p.ty, cx, &mut parts)?;
+                with alloc = arena { layouts.field_types(p.ty, cx, &mut parts) }?;
                 // The fields of the variant the record holds, and that variant's layout.
                 let (first, vid, tbi) = match l.variants {
                     Variants::Single { index: 0 } => (0, id, p.tbi),
@@ -370,7 +378,7 @@ pub fn read_back<A: Allocator + Clone>(
                             let delta = i.checked_mul(stride).ok_or_else(|| refused("an overflowing array offset"))?;
                             let off = p.off.checked_add_unsigned(delta).ok_or_else(|| refused("an overflowing array offset"))?;
                             let offset = p.offset.checked_add(delta).ok_or_else(outside)?;
-                            stack.push(Part { ty: e, ptr: p.ptr, off, allocation: p.allocation, offset, tbi: false });
+                            enqueue(&mut stack, Part { ty: e, ptr: p.ptr, off, allocation: p.allocation, offset, tbi: false })?;
                         }
                     }
                     Fields::Struct { .. } | Fields::Primitive => {
@@ -388,7 +396,7 @@ pub fn read_back<A: Allocator + Clone>(
                             let ft = *parts.get(index).ok_or(refused("a field type the layout lacks"))?;
                             let off = p.off.checked_add_unsigned(fo).ok_or_else(|| refused("an overflowing field offset"))?;
                             let offset = p.offset.checked_add(fo).ok_or_else(outside)?;
-                            stack.push(Part { ty: ft, ptr: p.ptr, off, allocation: p.allocation, offset, tbi });
+                            enqueue(&mut stack, Part { ty: ft, ptr: p.ptr, off, allocation: p.allocation, offset, tbi })?;
                         }
                     }
                     Fields::Union { .. } => return Err(refused("a union (which field is live is not in the layout)")),
@@ -418,7 +426,7 @@ pub fn read_back<A: Allocator + Clone>(
         return Err(ReadBackError::Record { why: "a read-back function with parts to place (it calls nothing)" });
     }
     let exec = Executable::written(emitted.code.len(), 0, |o, _| o.copy_from_slice(&emitted.code))
-        .map_err(|_| ReadBackError::Record { why: "the code did not map" })?;
+        .map_err(ReadBackError::Map)?;
     let mut got: Vec<u64, A> = Vec::new_in(alloc);
     got.resize(host_size(u64::from(leaves))?, 0);
     #[expect(unsafe_code, reason = "invoke the read-back entry with its checked buffers")]

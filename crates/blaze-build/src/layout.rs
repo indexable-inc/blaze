@@ -106,9 +106,9 @@ use core::fmt;
 
 pub use crate::normalize::NormStep;
 
-use blaze_own::Alloc;
+use blaze_own::{Alloc, Erased};
 use blaze_own::cap::Vec as CapVec;
-use crate::guarded::guard;
+use crate::guarded::{guard, scratch as scratch_vec};
 use blaze_typeck::{Adt, AdtKind, ExprId, FloatTy, IntTy, ItemKey, Name, PNode, PTy, PortableTys, UintTy};
 
 use crate::{BuildError, ground};
@@ -396,7 +396,6 @@ pub fn closure_facts(
     out: &mut PortableTys<'_>,
     scratch: Alloc<'_>,
 ) -> Result<(crate::FnTrait, PTy, PTy), BuildError> {
-    let full = |_| BuildError::Malformed { what: "a closure's facts table is full" };
     let row = crate::u32_to_usize(ordinal);
     let rows = &checked.closures;
     let (Some(&e), Some(&kind), Some(&sig)) = (
@@ -413,24 +412,20 @@ pub fn closure_facts(
     let Some(&ty) = checked.expr_ty.get(e.ix()) else {
         return Err(malformed);
     };
-    let Ok(PNode::Closure { owner, ordinal: which, args }) = from.node(ty) else {
+    let PNode::Closure { owner, ordinal: which, args } = from.node(ty).map_err(BuildError::Erasure)? else {
         return Err(malformed);
     };
     if owner != body.owner || which != ordinal || args.len != generics {
         return Err(malformed);
     }
-    let Ok(identity) = from.list(args) else {
-        return Err(malformed);
-    };
-    let mut params: Vec<PTy, Alloc<'_>> = Vec::with_capacity_in(identity.len(), scratch);
+    let identity = from.list(args).map_err(BuildError::Erasure)?;
+    let mut params = with alloc = scratch { scratch_vec(CapVec::with_capacity(identity.len()), scratch) };
     for (index, &arg) in identity.iter().enumerate() {
-        let Ok(node) = from.node(arg) else {
-            return Err(malformed);
-        };
+        let node = from.node(arg).map_err(BuildError::Erasure)?;
         if !matches!(node, PNode::Param(i) | PNode::ConstParam(i) if crate::u32_to_usize(i) == index) {
             return Err(malformed);
         }
-        params.push(out.intern(node).map_err(full)?);
+        with alloc = scratch { params.push(out.intern(node).map_err(BuildError::Erasure)?); }
     }
     let sig = crate::copy_written(checked.types.view(), sig, &params, body, out, scratch)?;
     let env = environment(body, checked, e, &params, out, scratch)?;
@@ -492,24 +487,24 @@ pub(crate) fn environment_by<R: blaze_typeck::EnvRule>(
     out: &mut PortableTys<'_>,
     scratch: Alloc<'_>,
 ) -> Result<PTy, BuildError> {
-    let full = |_| BuildError::Malformed { what: "an environment's facts table is full" };
     let from = checked.types.view();
-    let mut fields: Vec<PTy, Alloc<'_>> = Vec::new_in(scratch);
+    let mut fields = scratch_vec(CapVec::new(), scratch);
     for f in checked.env_fields_by::<R>(e) {
         if let Some(stored) = f.stored {
-            fields.push(crate::copy_written(from, stored, params, body, out, scratch)?);
+            with alloc = scratch { fields.push(crate::copy_written(from, stored, params, body, out, scratch)?); }
             continue;
         }
         let lt = *checked.local_ty.get(f.base.ix()).ok_or(BuildError::Malformed { what: "a captured binding without a type" })?;
         let t = crate::copy_written(from, lt, params, body, out, scratch)?;
-        fields.push(match f.how {
-            blaze_typeck::CaptureKind::ByRef => out.intern(PNode::Ref(blaze_typeck::Mutbl::Not, t)).map_err(full)?,
-            blaze_typeck::CaptureKind::ByMutRef => out.intern(PNode::Ref(blaze_typeck::Mutbl::Mut, t)).map_err(full)?,
+        let ty = match f.how {
+            blaze_typeck::CaptureKind::ByRef => out.intern(PNode::Ref(blaze_typeck::Mutbl::Not, t)).map_err(BuildError::Erasure)?,
+            blaze_typeck::CaptureKind::ByMutRef => out.intern(PNode::Ref(blaze_typeck::Mutbl::Mut, t)).map_err(BuildError::Erasure)?,
             blaze_typeck::CaptureKind::ByValue => t,
-        });
+        };
+        with alloc = scratch { fields.push(ty); }
     }
-    let l = out.intern_list(&fields).map_err(full)?;
-    out.intern(PNode::Tuple(l)).map_err(full)
+    let l = out.intern_list(&fields).map_err(BuildError::Erasure)?;
+    out.intern(PNode::Tuple(l)).map_err(BuildError::Erasure)
 }
 
 /// What a layout reads and where it grounds field types.
@@ -565,7 +560,9 @@ pub const fn mask(bits: u32) -> u128 {
 
 /// The value of the low `bits` bits of `v` read as a two's-complement signed number.
 pub const fn sign_extend(v: u128, bits: u32) -> i128 {
-    if bits >= 128 {
+    if bits == 0 {
+        0
+    } else if bits >= 128 {
         i128::from_le_bytes(v.to_le_bytes())
     } else {
         let shift = 128 - bits;
@@ -836,7 +833,7 @@ impl Layout {
             // An address needed for a local destructor is supplied in that frame.
             return Ok(Pass::Ignore);
         }
-        let base = ground.node(self.call_ty).map_err(|_| Refusal::Malformed("a call ABI type past the ground table"))?;
+        let base = ground.node(self.call_ty).map_err(Refusal::checked_type)?;
         if let (PNode::Ptr(..) | PNode::Ref(..) | PNode::OutRef(_), Some((_, metadata))) = (base, self.pair) {
             return Ok(Pass::Wide { metadata: crate::intrinsics::lir(metadata.prim).0 });
         }
@@ -1009,8 +1006,8 @@ fn repr_soa_plan_and_repr_wire_declaration_order() {
 
     let heap = blaze_own::testing::heap();
     let mut ls = Layouts::new_in(blaze_own::testing::TestHeap);
-    let mut cols: Vec<SoaColumn, _> = Vec::new_in(heap.alloc());
-    let plan = {
+    let mut cols = scratch_vec(CapVec::new(), heap.alloc());
+    let plan = with alloc = heap.alloc() {
         let mut cx = LayoutCx { ground: &mut g.t, facts: &w, scratch: heap.alloc() };
         ls.soa_plan(particle_ty, &mut cx, &mut cols).expect("repr(soa) struct must produce SoaPlan")
     };
@@ -1031,12 +1028,12 @@ fn repr_soa_plan_and_repr_wire_declaration_order() {
     assert_eq!(total, 136);
 
     // Non-`#[repr(soa)]` struct is refused loudly by `soa_plan`.
-    let mut dummy_cols: Vec<SoaColumn, _> = Vec::new_in(heap.alloc());
-    let err = {
+    let err = with alloc = heap.alloc() {
         let mut cx = LayoutCx { ground: &mut g.t, facts: &w, scratch: heap.alloc() };
-        ls.soa_plan(plain_ty, &mut cx, &mut dummy_cols)
+        ls.soa_plan(plain_ty, &mut cx, &mut cols)
     };
     assert!(err.is_err(), "non-repr(soa) struct must be refused by soa_plan");
+    assert_eq!(cols.len(), 4);
 
     // `#[repr(wire(v1))]` preserves declaration field order (unlike `repr(Rust)` which reorders).
     let wire_row = lay(&w, &mut g, &mut ls, wire_ty).expect("wire layout");
@@ -1210,7 +1207,7 @@ pub enum Refusal {
     /// The world does not have coroutine facts for `(owner, ordinal)` yet (its owner fn has not
     /// been checked in a lazy program).
     NoCoroutine { owner: ItemKey, ordinal: u32 },
-    /// Grounding a field's type was refused.
+    /// Reading or grounding a checked type was refused.
     Ground(BuildError),
     /// Grounding the type of field `field` (its row in `Adt::fields`, named `name`) of ADT
     /// `adt` was refused: `error` says why (a projection no impl answers, an opaque type).
@@ -1222,6 +1219,12 @@ pub enum Refusal {
     /// and no alignment, so nothing lays it out by value (a pointer to it is thin:
     /// `pointee_tail`). Typeck refuses `size_of::<T>()` of one (it is not `Sized`).
     NoSize(ItemKey),
+}
+
+impl Refusal {
+    pub(crate) fn checked_type(error: blaze_typeck::CheckError) -> Self {
+        Self::Ground(BuildError::Erasure(error))
+    }
 }
 
 /// A fact [`LayoutFacts`] cannot answer yet: the record of `item` is not made (an enum whose
@@ -1262,7 +1265,7 @@ impl fmt::Display for LayoutError {
             Refusal::NoAdt(key) => write!(f, "type {t}: the world does not know ADT {:#x}", key.0),
             Refusal::NoClosure { owner, ordinal } => write!(f, "type {t}: closure #{ordinal} needs owner fn {:#x} checked", owner.0),
             Refusal::NoCoroutine { owner, ordinal } => write!(f, "type {t}: coroutine #{ordinal} needs owner fn {:#x} checked", owner.0),
-            Refusal::Ground(error) => write!(f, "type {t}: grounding a field's type: {error}"),
+            Refusal::Ground(error) => write!(f, "type {t}: reading or grounding a checked type: {error}"),
             Refusal::FieldGround { adt, field, name, error } => {
                 write!(f, "type {t}: field {field} (name {:#x}) of ADT {:#x}: grounding its type: {error}", name.0, adt.0)
             }
@@ -1333,7 +1336,7 @@ fn ty_may_unsize<'a>(mut ty: PTy, mut tys: blaze_typeck::PTys<'a>, facts: &'a dy
             return Err(Refusal::UnsizeTailsPast { limit: MOST_UNSIZE_TAILS });
         }
         budget -= 1;
-        let node = tys.node(ty).map_err(|_| Refusal::Malformed("a struct tail's type past its table"))?;
+        let node = tys.node(ty).map_err(Refusal::checked_type)?;
         match node {
             PNode::Param(_)
             | PNode::Alias { .. }
@@ -1352,9 +1355,9 @@ fn ty_may_unsize<'a>(mut ty: PTy, mut tys: blaze_typeck::PTys<'a>, facts: &'a dy
                 let Some(last) = fields.last() else {
                     return Ok(false);
                 };
-                let field = inner.types.node(last.ty).map_err(|_| Refusal::Malformed("a struct's last field type past its definition's table"))?;
+                let field = inner.types.node(last.ty).map_err(Refusal::checked_type)?;
                 if let PNode::Param(p) = field {
-                    let args = tys.list(inner_args).map_err(|_| Refusal::Malformed("a struct's generic arguments past their table"))?;
+                    let args = tys.list(inner_args).map_err(Refusal::checked_type)?;
                     let pi = usize::try_from(p).map_err(|_| Refusal::TooLarge)?;
                     ty = *args.get(pi).ok_or(Refusal::Malformed("a struct's last field names a parameter past its generic arguments"))?;
                 } else {
@@ -1463,18 +1466,18 @@ pub struct BitFieldSpan {
 
 /// The layouts of one program's ground types, made on demand.
 pub struct Layouts<A: Allocator + Clone> {
-    rows: Vec<Layout, A>,
+    rows: CapVec<Layout>,
     /// By ground type: its state and original node category (sparse, never
     /// `O(max_ty_index)`, so per-function `Layouts` over a large shared ground table stays tiny).
     by_ty: crate::instance::PtyMap<LayoutState, A>,
-    offsets: Vec<u64, A>,
+    offsets: CapVec<u64>,
     /// Sparse bit-level spans keyed by `self.offsets` slot (`first + field`) for bit-packed structs.
-    bit_fields: Vec<(u32, BitFieldSpan), A>,
-    variant_rows: Vec<LayoutId, A>,
-    discrs: Vec<i128, A>,
+    bit_fields: CapVec<(u32, BitFieldSpan)>,
+    variant_rows: CapVec<LayoutId>,
+    discrs: CapVec<i128>,
     /// (a struct row's `Fields::Struct::first`, the row of its last field): every struct or
     /// tuple whose last field is itself a struct ending in a trait object, read by `dyn_chain`.
-    dyn_inner: Vec<(u32, LayoutId), A>,
+    dyn_inner: CapVec<(u32, LayoutId)>,
     /// Target pointer width in bytes (8 for 64-bit targets, 4 for 32-bit targets like `wasm32-wasip1`).
     ptr_bytes: u8,
     arch: LayoutArch,
@@ -1483,6 +1486,20 @@ pub struct Layouts<A: Allocator + Clone> {
     /// two or more present variants takes the tagged layout, never the niche one.
     #[cfg(test)]
     pub(crate) niche_off: bool,
+}
+
+impl<A: Allocator + Clone> Drop for Layouts<A> {
+    fn drop(&mut self) {
+        let erased = Erased::new(&self.alloc);
+        with alloc = erased.handle() {
+            self.rows.clear_and_free();
+            self.offsets.clear_and_free();
+            self.bit_fields.clear_and_free();
+            self.variant_rows.clear_and_free();
+            self.discrs.clear_and_free();
+            self.dyn_inner.clear_and_free();
+        }
+    }
 }
 
 /// Lengths of all append-only columns used by variant layout and its probes.
@@ -1615,13 +1632,13 @@ impl<A: Allocator + Copy> Layouts<A> {
 
     pub fn with_target_in(ptr_bytes: u8, arch: LayoutArch, alloc: A) -> Layouts<A> {
         Layouts {
-            rows: Vec::new_in(alloc),
+            rows: CapVec::new(),
             by_ty: crate::instance::PtyMap::new_in(alloc),
-            offsets: Vec::new_in(alloc),
-            bit_fields: Vec::new_in(alloc),
-            variant_rows: Vec::new_in(alloc),
-            discrs: Vec::new_in(alloc),
-            dyn_inner: Vec::new_in(alloc),
+            offsets: CapVec::new(),
+            bit_fields: CapVec::new(),
+            variant_rows: CapVec::new(),
+            discrs: CapVec::new(),
+            dyn_inner: CapVec::new(),
             ptr_bytes,
             arch,
             alloc,
@@ -1902,8 +1919,18 @@ impl<A: Allocator + Clone> Layouts<A> {
     fn push(&mut self, l: Layout) -> Result<LayoutId, Refusal> {
         let id = u32::try_from(self.rows.len()).map_err(|_| Refusal::TooLarge)?;
         if id == NONE { return Err(Refusal::TooLarge); }
-        self.rows.push(l);
+        let erased = Erased::new(&self.alloc);
+        with alloc = erased.handle() { self.rows.push(l); }
         Ok(LayoutId(id))
+    }
+
+    /// Append directly to the variant column. The enclosing discriminant walk
+    /// rolls back both columns if a later variant fails.
+    fn push_variant(&mut self, row: Layout) -> Result<(), Refusal> {
+        let id = self.push(row)?;
+        let erased = Erased::new(&self.alloc);
+        with alloc = erased.handle() { self.variant_rows.push(id); }
+        Ok(())
     }
 
     /// The layout of ground type `ty`, the types it holds by value first, by a work stack.
@@ -1966,7 +1993,7 @@ impl<A: Allocator + Clone> Layouts<A> {
                 continue;
             }
             let fields = parts.0.get(first..).ok_or_else(|| err(Refusal::Malformed("layout parts past the work stack")))?;
-            let node = cx.ground.view().node(t).map_err(|_| err(Refusal::Malformed("a type past the ground table")))?;
+            let node = cx.ground.view().node(t).map_err(|e| err(Refusal::checked_type(e)))?;
             let id = self.compute(t, node, cx, fields).map_err(err)?;
             parts.0.truncate(first);
             self.by_ty.set(t, LayoutState::Done(id, core::mem::discriminant(&node)));
@@ -2001,7 +2028,7 @@ impl<A: Allocator + Clone> Layouts<A> {
                 return Err(LayoutError { ty, why: Refusal::TooLarge });
             }
             seen.set(t, ());
-            let node = cx.ground.view().node(t).map_err(|_| LayoutError { ty: t, why: Refusal::Malformed("a type past the ground table") })?;
+            let node = cx.ground.view().node(t).map_err(|e| LayoutError { ty: t, why: Refusal::checked_type(e) })?;
             if let PNode::Adt(key, _) = node {
                 if cx.facts.repr(key).map_err(|m| LayoutError { ty: t, why: m.head() })?.hide_niche {
                     return Ok(true);
@@ -2015,9 +2042,11 @@ impl<A: Allocator + Clone> Layouts<A> {
     /// The types `ty` holds by value, appended to `out`, each laid out: a struct's, tuple's or
     /// union's fields by declaration index, an array's or slice's element once, an enum's
     /// variants' fields one variant after another; nothing for a primitive.
-    pub fn field_types(&mut self, ty: PTy, cx: &mut LayoutCx<'_, '_>, out: &mut Vec<PTy, A>) -> Result<(), LayoutError> {
+    pub fn field_types(
+        &mut self, ty: PTy, cx: &mut LayoutCx<'_, '_>, out: &mut CapVec<PTy>,
+    ) -> Result<(), LayoutError> using alloc: Alloc<'_> {
         let from = out.len();
-        self.parts(ty, cx, |p| out.push(p)).map_err(|why| LayoutError { ty, why })?;
+        self.parts(ty, cx, |p| with alloc = alloc { out.push(p) }).map_err(|why| LayoutError { ty, why })?;
         for &field in out.iter().skip(from) {
             self.of(field, cx)?;
         }
@@ -2030,12 +2059,12 @@ impl<A: Allocator + Clone> Layouts<A> {
     ///
     /// Refuses non-ADT types, non-struct ADTs (enums/unions), unsized structs, and structs
     /// without `#[repr(soa)]` loudly with [`LayoutError`].
-    pub fn soa_plan<B: Allocator>(
+    pub fn soa_plan(
         &mut self,
         ty: PTy,
         cx: &mut LayoutCx<'_, '_>,
-        columns_out: &mut Vec<SoaColumn, B>,
-    ) -> Result<SoaPlan, LayoutError> {
+        columns_out: &mut CapVec<SoaColumn>,
+    ) -> Result<SoaPlan, LayoutError> using alloc: Alloc<'_> {
         let layout_id = self.of(ty, cx)?;
         if self.get(layout_id).tail != Tail::Sized {
             return Err(LayoutError {
@@ -2047,7 +2076,7 @@ impl<A: Allocator + Clone> Layouts<A> {
             .ground
             .view()
             .node(ty)
-            .map_err(|_| LayoutError { ty, why: Refusal::Malformed("a type past the ground table") })?;
+            .map_err(|e| LayoutError { ty, why: Refusal::checked_type(e) })?;
         let PNode::Adt(key, _) = node else {
             return Err(LayoutError {
                 ty,
@@ -2111,10 +2140,10 @@ impl<A: Allocator + Clone> Layouts<A> {
     /// enum's variants one after another.
     fn parts(&mut self, t: PTy, cx: &mut LayoutCx<'_, '_>, mut out: impl FnMut(PTy)) -> Result<(), Refusal> {
         let view = cx.ground.view();
-        let node = view.node(t).map_err(|_| Refusal::Malformed("a type past the ground table"))?;
+        let node = view.node(t).map_err(Refusal::checked_type)?;
         match node {
             PNode::Tuple(l) | PNode::Record(_, l) | PNode::Union(l) => {
-                for &p in view.list(l).map_err(|_| Refusal::Malformed("a list past the ground table"))? {
+                for &p in view.list(l).map_err(Refusal::checked_type)? {
                     out(p);
                 }
             }
@@ -2124,7 +2153,7 @@ impl<A: Allocator + Clone> Layouts<A> {
             PNode::Closure { owner, ordinal, args: l } => {
                 let facts = cx.facts;
                 let c = facts.closure(owner, ordinal).ok_or(Refusal::NoClosure { owner, ordinal })?;
-                let args = view.list(l).map_err(|_| Refusal::Malformed("a list past the ground table"))?;
+                let args = view.list(l).map_err(Refusal::checked_type)?;
                 let args = with alloc = cx.scratch {
                     crate::guarded::guard(blaze_own::cap::Vec::from_slice(args), cx.scratch)
                 };
@@ -2136,7 +2165,7 @@ impl<A: Allocator + Clone> Layouts<A> {
                 let facts = cx.facts;
                 let of = crate::coroutine_of(view, t).ok_or(Refusal::Malformed("a coroutine node `coroutine_of` does not read"))?;
                 let c = facts.coroutine(of.owner, of.ordinal).ok_or(Refusal::NoCoroutine { owner: of.owner, ordinal: of.ordinal })?;
-                let args = view.list(of.owner_args).map_err(|_| Refusal::Malformed("a list past the ground table"))?;
+                let args = view.list(of.owner_args).map_err(Refusal::checked_type)?;
                 let args = with alloc = cx.scratch {
                     crate::guarded::guard(blaze_own::cap::Vec::from_slice(args), cx.scratch)
                 };
@@ -2145,7 +2174,7 @@ impl<A: Allocator + Clone> Layouts<A> {
             PNode::Adt(key, l) => {
                 let facts = cx.facts;
                 let adt = facts.adt(key).ok_or(Refusal::NoAdt(key))?;
-                let args = view.list(l).map_err(|_| Refusal::Malformed("a list past the ground table"))?;
+                let args = view.list(l).map_err(Refusal::checked_type)?;
                 let args = with alloc = cx.scratch {
                     guard(CapVec::from_slice(args), cx.scratch)
                 };
@@ -2250,9 +2279,9 @@ impl<A: Allocator + Clone> Layouts<A> {
             PNode::Pat(_, l) => {
                 let base = *self.get(parts.first().and_then(|&part| self.done(part)).ok_or(Refusal::Malformed("a pattern type's base not laid out"))?);
                 let view = cx.ground.view();
-                let values = view.list(l).map_err(|_| Refusal::Malformed("a list past the ground table"))?;
+                let values = view.list(l).map_err(Refusal::checked_type)?;
                 let bits = |v: PTy| {
-                    let Ok(PNode::ConstValue { bits, .. }) = view.node(v) else {
+                    let PNode::ConstValue { bits, .. } = view.node(v).map_err(Refusal::checked_type)? else {
                         return Err(Refusal::Malformed("a pattern type's range end that is not a value"));
                     };
                     Ok(bits)
@@ -2302,7 +2331,8 @@ impl<A: Allocator + Clone> Layouts<A> {
                         Tail::Slice { .. } | Tail::Sized => Scalar::full(Prim::Int { bytes: ptr_bytes_u8, signed: false }),
                     };
                     let (first, _) = column_span(self.offsets.len(), 2)?;
-                    self.offsets.extend_from_slice(&[0, ptr_bytes]);
+                    let erased = Erased::new(&self.alloc);
+                    with alloc = erased.handle() { self.offsets.extend_from_slice(&[0, ptr_bytes]); }
                     Layout {
                         ty: t,
                         call_ty: t,
@@ -2424,7 +2454,7 @@ impl<A: Allocator + Clone> Layouts<A> {
             PNode::Coroutine { .. } => {
                 let view = cx.ground.view();
                 let of = crate::coroutine_of(view, t).ok_or(Refusal::Malformed("a coroutine node `coroutine_of` does not read"))?;
-                let args = view.list(of.owner_args).map_err(|_| Refusal::Malformed("a list past the ground table"))?;
+                let args = view.list(of.owner_args).map_err(Refusal::checked_type)?;
                 let state = match cx.facts.coroutine_state(of.owner, of.ordinal, args, view) {
                     Err(missing) => return Err(Refusal::Missing(missing)),
                     Ok(None) => return Err(Refusal::Unsupported("a coroutine whose state the world did not answer")),
@@ -2526,12 +2556,12 @@ impl<A: Allocator + Clone> Layouts<A> {
             }
             seen.set(p, ());
             let view = cx.ground.view();
-            match view.node(p).map_err(|_| Refusal::Malformed("a type past the ground table"))? {
+            match view.node(p).map_err(Refusal::checked_type)? {
                 PNode::Str => return Ok(PointeeLayout::Wide(Tail::Slice { stride: 1 })),
                 PNode::Slice(_) => return Ok(PointeeLayout::Wide(Tail::Slice { stride: 0 })),
                 PNode::Dynamic(_) => return Ok(PointeeLayout::Wide(Tail::Dyn)),
                 PNode::Foreign(_) => return Ok(PointeeLayout::Foreign),
-                PNode::Tuple(l) | PNode::Record(_, l) => match view.list(l).map_err(|_| Refusal::Malformed("a list past the ground table"))?.last() {
+                PNode::Tuple(l) | PNode::Record(_, l) => match view.list(l).map_err(Refusal::checked_type)?.last() {
                     Some(&last) => p = last,
                     None => return Ok(PointeeLayout::Sized),
                 },
@@ -2544,7 +2574,7 @@ impl<A: Allocator + Clone> Layouts<A> {
                     let [variant] = adt.variants else { return Err(Refusal::Malformed("a struct without exactly one variant")) };
                     let fields = crate::checked_lookup::list(adt.fields, variant.fields)
                         .ok_or(Refusal::Malformed("a struct's fields past their column"))?;
-                    let args = view.list(l).map_err(|_| Refusal::Malformed("a list past the ground table"))?;
+                    let args = view.list(l).map_err(Refusal::checked_type)?;
                     if args.len() != crate::u32_to_usize(adt.generics) {
                         return Err(Refusal::Malformed("an ADT type whose argument count is not its generic count"));
                     }
@@ -2574,13 +2604,13 @@ impl<A: Allocator + Clone> Layouts<A> {
     /// up to the alignment; an unsized one's is its tail's offset, unrounded.
     fn univariant(&mut self, parts: &[PTy], order: Order, attrs: ReprAttrs, start: u64, min_align: u8, fix_last: bool, scratch: Alloc<'_>) -> Result<Uni, Refusal> {
         let (first, len) = column_span(self.offsets.len(), parts.len())?;
-        let mut place: Vec<(u32, LayoutId), Alloc<'_>> = Vec::with_capacity_in(parts.len(), scratch);
+        let mut place = with alloc = scratch { scratch_vec(CapVec::with_capacity(parts.len()), scratch) };
         for (i, &p) in (0..len).zip(parts) {
             let id = self.done(p).ok_or(Refusal::Malformed("a field not laid out"))?;
             if self.get(id).tail != Tail::Sized && i + 1 != len {
                 return Err(Refusal::Malformed("an unsized field that is not the last"));
             }
-            place.push((i, id));
+            with alloc = scratch { place.push((i, id)); }
         }
         let field_align = |l: &Layout| match attrs.packed {
             Some(pack) => l.align.min(pack),
@@ -2602,7 +2632,8 @@ impl<A: Allocator + Clone> Layouts<A> {
             Order::Decreasing => prefix.sort_by_key(|&(_, id)| core::cmp::Reverse(field_align(self.get(id)))),
             Order::Increasing => prefix.sort_by_key(|&(_, id)| field_align(self.get(id))),
         }
-        self.offsets.resize(crate::u32_to_usize(first + len), 0);
+        let erased = Erased::new(&self.alloc);
+        with alloc = erased.handle() { self.offsets.resize(crate::u32_to_usize(first + len), 0); }
         let mut at = start;
         let mut align = min_align;
         let mut niche = None;
@@ -2623,7 +2654,8 @@ impl<A: Allocator + Clone> Layouts<A> {
                     if self.dyn_depth(id) + 1 > DYN_DEPTH {
                         return Err(Refusal::Unsupported("a trait object (`dyn`) at the end of more than eight nested structs"));
                     }
-                    self.dyn_inner.push((first, id));
+                    let erased = Erased::new(&self.alloc);
+                    with alloc = erased.handle() { self.dyn_inner.push((first, id)); }
                 }
                 if attrs.packed.is_some() {
                     // The Reference, `[layout.repr.alignment.packed-fields]`: the vtable's
@@ -2738,12 +2770,9 @@ impl<A: Allocator + Clone> Layouts<A> {
             AdtKind::Union => {
                 let mut size = 0u64;
                 let mut align = 0u8;
-                let mut ids: Vec<LayoutId, Alloc<'_>> = Vec::new_in(cx.scratch);
                 for &p in parts {
-                    ids.push(self.done(p).ok_or(Refusal::Malformed("a field not laid out"))?);
-                }
-                for id in ids.iter() {
-                    let l = self.get(*id);
+                    let id = self.done(p).ok_or(Refusal::Malformed("a field not laid out"))?;
+                    let l = self.get(id);
                     if l.tail != Tail::Sized {
                         return Err(Refusal::Malformed("an unsized union field"));
                     }
@@ -2772,7 +2801,7 @@ impl<A: Allocator + Clone> Layouts<A> {
                     fn_ptr: false,
                     scalar: None,
                     pair: None,
-                    fields: Fields::Union { count: u32::try_from(ids.len()).map_err(|_| Refusal::TooLarge)? },
+                    fields: Fields::Union { count: u32::try_from(parts.len()).map_err(|_| Refusal::TooLarge)? },
                     variants: Variants::Single { index: 0 },
                     niche: None,
                     discrs: (0, 0),
@@ -2786,7 +2815,8 @@ impl<A: Allocator + Clone> Layouts<A> {
     /// carrying arbitrary bit-width integer fields (`u1`..`u127` / `i1`..`i127`).
     fn bit_packed_struct(&mut self, parts: &[PTy], attrs: ReprAttrs, cx: &LayoutCx<'_, '_>) -> Result<Uni, Refusal> {
         let (first, len) = column_span(self.offsets.len(), parts.len())?;
-        self.offsets.resize(crate::u32_to_usize(first + len), 0);
+        let erased = Erased::new(&self.alloc);
+        with alloc = erased.handle() { self.offsets.resize(crate::u32_to_usize(first + len), 0); }
         let ptr_bits = self.ptr_bytes * 8;
         let view = cx.ground.view();
         let mut bit_cursor: u32 = 0;
@@ -2800,24 +2830,10 @@ impl<A: Allocator + Clone> Layouts<A> {
             uninhabited |= l.uninhabited;
             let slot = first + u32::try_from(i).map_err(|_| Refusal::TooLarge)?;
             let offset = self.offsets.get_mut(crate::u32_to_usize(slot)).ok_or(Refusal::Malformed("a bit-packed field offset past its column"))?;
-            match view.node(p).map_err(|_| Refusal::Malformed("a field type past the ground table"))? {
-                PNode::Bool => {
-                    *offset = u64::from(bit_cursor / 8);
-                    self.bit_fields.push((slot, BitFieldSpan { bit_offset: bit_cursor, bit_width: 1, signed: false }));
-                    bit_cursor = bit_cursor.checked_add(1).ok_or(Refusal::TooLarge)?;
-                }
-                PNode::Int(int_ty) => {
-                    let w = u16::from(int_ty.bit_width(ptr_bits));
-                    *offset = u64::from(bit_cursor / 8);
-                    self.bit_fields.push((slot, BitFieldSpan { bit_offset: bit_cursor, bit_width: w, signed: true }));
-                    bit_cursor = bit_cursor.checked_add(u32::from(w)).ok_or(Refusal::TooLarge)?;
-                }
-                PNode::Uint(uint_ty) => {
-                    let w = u16::from(uint_ty.bit_width(ptr_bits));
-                    *offset = u64::from(bit_cursor / 8);
-                    self.bit_fields.push((slot, BitFieldSpan { bit_offset: bit_cursor, bit_width: w, signed: false }));
-                    bit_cursor = bit_cursor.checked_add(u32::from(w)).ok_or(Refusal::TooLarge)?;
-                }
+            let (bit_width, signed) = match view.node(p).map_err(Refusal::checked_type)? {
+                PNode::Bool => (1, false),
+                PNode::Int(int_ty) => (u16::from(int_ty.bit_width(ptr_bits)), true),
+                PNode::Uint(uint_ty) => (u16::from(uint_ty.bit_width(ptr_bits)), false),
                 PNode::Char | PNode::Float(_) | PNode::Str | PNode::Never | PNode::Tuple(_) | PNode::Record(..)
                 | PNode::Union(_) | PNode::Ref(..) | PNode::OutRef(_) | PNode::Ptr(..) | PNode::Array(..)
                 | PNode::Slice(_) | PNode::Pat(..) | PNode::Adt(..) | PNode::FnDef(..) | PNode::FnPtr(..)
@@ -2832,8 +2848,13 @@ impl<A: Allocator + Clone> Layouts<A> {
                         .and_then(|b| b.checked_mul(8))
                         .ok_or(Refusal::TooLarge)?;
                     bit_cursor = bit_cursor.checked_add(field_bits).ok_or(Refusal::TooLarge)?;
+                    continue;
                 }
-            }
+            };
+            *offset = u64::from(bit_cursor / 8);
+            let span = BitFieldSpan { bit_offset: bit_cursor, bit_width, signed };
+            bit_cursor = bit_cursor.checked_add(u32::from(bit_width)).ok_or(Refusal::TooLarge)?;
+            with alloc = erased.handle() { self.bit_fields.push((slot, span)); }
         }
         let raw_bytes = u64::from(bit_cursor.checked_add(7).ok_or(Refusal::TooLarge)? / 8);
         let align = attrs.align.unwrap_or(0);
@@ -2876,7 +2897,8 @@ impl<A: Allocator + Clone> Layouts<A> {
             }
         }
         let (first, len) = column_span(self.offsets.len(), fields.len())?;
-        self.offsets.resize(crate::u32_to_usize(first + len), 0);
+        let erased = Erased::new(&self.alloc);
+        with alloc = erased.handle() { self.offsets.resize(crate::u32_to_usize(first + len), 0); }
         // A wrapper of a struct ending in a trait object is one more level of it (`dyn_chain`).
         if inner.map_or(false, |l| l.tail == Tail::Dyn && !matches!(l.fields, Fields::Struct { len: 0, .. })) {
             let &last = fields.last().ok_or(Refusal::Malformed("a transparent dyn wrapper without a field"))?;
@@ -2884,7 +2906,8 @@ impl<A: Allocator + Clone> Layouts<A> {
             if self.dyn_depth(id) + 1 > DYN_DEPTH {
                 return Err(Refusal::Unsupported("a trait object (`dyn`) at the end of more than eight nested structs"));
             }
-            self.dyn_inner.push((first, id));
+            let erased = Erased::new(&self.alloc);
+            with alloc = erased.handle() { self.dyn_inner.push((first, id)); }
         }
         Ok(match inner {
             Some(l) => Uni {
@@ -2937,8 +2960,11 @@ impl<A: Allocator + Clone> Layouts<A> {
         let mark = self.mark();
         let (discr_first, count) = column_span(mark.discrs, len)?;
         let result = (|| {
-            for v in 0..count {
-                self.discrs.push(next(v)?);
+            let erased = Erased::new(&self.alloc);
+            with alloc = erased.handle() {
+                for v in 0..count {
+                    self.discrs.push(next(v)?);
+                }
             }
             build(self, (discr_first, count))
         })();
@@ -3056,7 +3082,7 @@ impl<A: Allocator + Clone> Layouts<A> {
         let discr_first = discrs.0;
         // repr(Rust): rustc's `layout_of_enum` (crates/rustc_abi/src/layout.rs, the pinned
         // toolchain's), each step named there. Each variant alone, as a struct.
-        let mut probes: Vec<Probe, Alloc<'_>> = Vec::with_capacity_in(n, scratch);
+        let mut probes = with alloc = scratch { scratch_vec(CapVec::with_capacity(n), scratch) };
         let mark = self.mark();
         for v in 0..n {
             let fs = fields_of(v)?;
@@ -3070,7 +3096,12 @@ impl<A: Allocator + Clone> Layouts<A> {
             // `absent`: uninhabited and every field a 1-ZST (size 0 AND alignment 1: a variant
             // holding `([u64; 0], !)` keeps the enum's alignment, so it is laid out).
             let absent = u.uninhabited && one_zst;
-            probes.push(Probe { size: u.size, align: u.align, niche: u.niche, uninhabited: u.uninhabited, absent, scalar: u.scalar, pair: u.pair, tail: u.tail, thin_data_ptr: u.thin_data_ptr });
+            with alloc = scratch {
+                probes.push(Probe {
+                    size: u.size, align: u.align, niche: u.niche, uninhabited: u.uninhabited, absent,
+                    scalar: u.scalar, pair: u.pair, tail: u.tail, thin_data_ptr: u.thin_data_ptr,
+                });
+            }
         }
         let present_count = probes.iter().filter(|p| !p.absent).count();
         if present_count == 0 {
@@ -3092,15 +3123,17 @@ impl<A: Allocator + Clone> Layouts<A> {
         // uninhabited field (`necessary_discriminants`; the others are never built): the
         // smallest integer of at least 8 bits holding `min(0, ..)..=max(0, ..)` of them, signed
         // when one is negative (`discr_range_of_repr`).
-        let mut necessary: Vec<i128, Alloc<'_>> = Vec::with_capacity_in(n, scratch);
+        let mut values = with alloc = scratch { scratch_vec(CapVec::with_capacity(n), scratch) };
+        let (mut lo, mut hi) = (0i128, 0i128);
         for (v, p) in probes.iter().enumerate() {
             if !p.uninhabited {
                 let slot = crate::u32_to_usize(discr_first).checked_add(v).ok_or(Refusal::TooLarge)?;
-                necessary.push(*self.discrs.get(slot).ok_or(Refusal::Malformed("a discriminant past its column"))?);
+                let d = *self.discrs.get(slot).ok_or(Refusal::Malformed("a discriminant past its column"))?;
+                lo = lo.min(d);
+                hi = hi.max(d);
+                with alloc = scratch { values.push(u128::from_le_bytes(d.to_le_bytes())); }
             }
         }
-        let lo = necessary.iter().copied().min().unwrap_or(0).min(0);
-        let hi = necessary.iter().copied().max().unwrap_or(0).max(0);
         let min_prim = fit_int(lo, hi);
         let Prim::Int { bytes: min_bytes, signed } = min_prim else {
             return Err(Refusal::Malformed("an enum tag that is not an integer"));
@@ -3136,8 +3169,9 @@ impl<A: Allocator + Clone> Layouts<A> {
         // Its valid values: the smallest wrapping range holding every necessary discriminant at
         // the tag's width (`WrappingRange::smallest_range_containing`).
         let tag_bits = tag_prim.bits();
-        let mut values: Vec<u128, Alloc<'_>> = Vec::with_capacity_in(necessary.len(), scratch);
-        values.extend(necessary.iter().map(|&d| u128::from_le_bytes(d.to_le_bytes()) & mask(tag_bits)));
+        for value in values.iter_mut() {
+            *value &= mask(tag_bits);
+        }
         let tag = Scalar { prim: tag_prim, valid: smallest_range(&mut values, tag_bits) };
         let tagged = self.tagged(t, n, tag, 0, tag_prim.size(), attrs, Order::Increasing, fields_of, discrs, scratch)?;
         #[cfg(test)]
@@ -3162,8 +3196,7 @@ impl<A: Allocator + Clone> Layouts<A> {
                 row.size = PTR_BYTES;
                 row.align = PTR_ALIGN;
                 row.variants = Variants::Single { index: u32::try_from(v).map_err(|_| Refusal::TooLarge)? };
-                let id = layouts.push(row)?;
-                layouts.variant_rows.push(id);
+                layouts.push_variant(row)?;
             }
             let start = u128::from(probes.first().ok_or(Refusal::Malformed("a TBI enum without variants"))?.is_tbi_ptr());
             let end = (u128::from(count) << TBI_TAG_SHIFT) - 1;
@@ -3212,17 +3245,17 @@ impl<A: Allocator + Clone> Layouts<A> {
         // after it (from the niche's end rounded up to its own alignment), or there is no niche
         // layout; one placed after has all its fields moved by that offset.
         let niche_end = niche.offset + reserved.prim.size();
-        let mut shift: Vec<u64, Alloc<'_>> = Vec::with_capacity_in(n, scratch);
+        let mut shift = with alloc = scratch { scratch_vec(CapVec::with_capacity(n), scratch) };
         for (v, p) in probes.iter().enumerate() {
             if v == largest || p.size <= niche.offset {
-                shift.push(0);
+                with alloc = scratch { shift.push(0); }
                 continue;
             }
             let at = align_up(niche_end, p.align)?;
             if at + p.size > size {
                 return tbi_or_tagged(self);
             }
-            shift.push(at);
+            with alloc = scratch { shift.push(at); }
         }
         let enum_niche = Niche::of(niche.offset, reserved, self.ptr_bytes);
         // The smaller layout; at equal sizes the one with the larger niche; else the tagged one.
@@ -3235,14 +3268,14 @@ impl<A: Allocator + Clone> Layouts<A> {
         // The niche layout wins: drop the tagged candidate's rows (the last ones made), then lay
         // each variant out again at its place.
         self.rollback(mark);
-        let mut variant_ids: Vec<LayoutId, Alloc<'_>> = Vec::with_capacity_in(n, scratch);
+        let (variants_first, count) = column_span(self.variant_rows.len(), n)?;
         for (v, (probe, &delta)) in probes.iter().zip(shift.iter()).enumerate() {
             let u = self.univariant(fields_of(v)?, Order::Decreasing, attrs, 0, 0, false, scratch)?;
             let slots = crate::u32_to_usize(u.first)..crate::u32_to_usize(u.first + u.len);
             for off in self.offsets.get_mut(slots).ok_or(Refusal::Malformed("variant offsets past their column"))? {
                 *off += delta;
             }
-            let id = self.push(Layout {
+            self.push_variant(Layout {
                 ty: t,
                 call_ty: t,
                 size,
@@ -3259,10 +3292,7 @@ impl<A: Allocator + Clone> Layouts<A> {
                 niche: if v == largest { enum_niche } else { None },
                 discrs: (0, 0),
             })?;
-            variant_ids.push(id);
         }
-        let (variants_first, count) = column_span(self.variant_rows.len(), n)?;
-        self.variant_rows.extend_from_slice(&variant_ids);
         // The untagged variant's scalar or pair, with the niche's values counted valid, when it
         // is the whole enum: the same size and alignment, every other variant zero-sized. Only
         // the niche's half of a pair is always initialized: the other is its full range.
@@ -3357,7 +3387,7 @@ impl<A: Allocator + Clone> Layouts<A> {
         scratch: Alloc<'_>,
     ) -> Result<LayoutId, Refusal> {
         let tag_align = tag.prim.align();
-        let mut unis: Vec<Uni, Alloc<'_>> = Vec::with_capacity_in(n, scratch);
+        let mut unis = with alloc = scratch { scratch_vec(CapVec::with_capacity(n), scratch) };
         let mut size = 0u64;
         let mut align = tag_align;
         let mut uninhabited = true;
@@ -3366,16 +3396,15 @@ impl<A: Allocator + Clone> Layouts<A> {
             size = size.max(u.size);
             align = align.max(u.align);
             uninhabited &= u.uninhabited;
-            unis.push(u);
+            with alloc = scratch { unis.push(u); }
         }
         if let Some(raise) = attrs.align {
             align = align.max(raise);
         }
         let size = align_up(size, align)?;
         let (first, count) = column_span(self.variant_rows.len(), n)?;
-        let mut ids: Vec<LayoutId, Alloc<'_>> = Vec::with_capacity_in(n, scratch);
         for (v, u) in unis.iter().enumerate() {
-            let id = self.push(Layout {
+            self.push_variant(Layout {
                 ty: t,
                 call_ty: t,
                 size,
@@ -3392,9 +3421,7 @@ impl<A: Allocator + Clone> Layouts<A> {
                 niche: None,
                 discrs: (0, 0),
             })?;
-            ids.push(id);
         }
-        self.variant_rows.extend_from_slice(&ids);
         let scalar = (size == tag.prim.size()).then_some(tag);
         self.push(Layout {
             ty: t,

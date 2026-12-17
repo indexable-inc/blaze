@@ -446,7 +446,7 @@ fn assert_cold_cleanup(world: &TestWorld, body: &BodyBuf, root: ExprId, expected
 #[test]
 fn cold_selection_streams_the_same_record() {
     use crate::ColdAirStageB::Direct;
-    use blaze_tier::record::{encode, seal};
+    use blaze_tier::record::{encoded, seal};
     use blaze_tier::{Named, Names, Outside, RoutinePlaces};
 
     struct PanicName;
@@ -481,9 +481,7 @@ fn cold_selection_streams_the_same_record() {
         let out = prepared.select(&PanicName, opts, alloc).expect("resolve panic");
         assert_eq!(out.stats.verified_func_materializations, 0);
         assert_eq!(out.stats.lir_op_allocs, 0);
-        let mut bytes = blaze_own::Vec::new_in(alloc);
-        encode(&seal(out.emitted).expect("seal record"), &mut bytes);
-        bytes
+        encoded(&seal(out.emitted).expect("seal record"), alloc)
     };
     assert_eq!(record(&direct).as_slice(), record(&reference).as_slice());
 }

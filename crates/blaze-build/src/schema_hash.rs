@@ -34,7 +34,7 @@
 use core::fmt;
 
 use blaze_ids::Hasher;
-use blaze_own::Alloc;
+use blaze_own::{Alloc, AllocFailure};
 use blaze_own::cap::{String, Vec};
 use crate::guarded::guard;
 use blaze_typeck::{
@@ -92,8 +92,9 @@ pub enum SchemaHashError {
     /// the walk stack.
     CycleDetected { adt: ItemKey },
     /// The caller-provided [`Alloc`] refused a scratch allocation.
-    Alloc,
+    Alloc(AllocFailure),
     /// [`SchemaFacts`] or [`PTys`] failed to supply required metadata or held malformed indices.
+    TypeList { what: &'static str, cause: blaze_typeck::CheckError },
     FactsFailed { what: &'static str },
 }
 
@@ -101,12 +102,14 @@ impl SchemaHashError {
     /// Fixed summary phrase for callers whose refusal type carries only `&'static str`.
     pub const fn what(&self) -> &'static str {
         match self {
-            SchemaHashError::UnsupportedType { what } | SchemaHashError::FactsFailed { what } => {
+            SchemaHashError::UnsupportedType { what }
+            | SchemaHashError::TypeList { what, .. }
+            | SchemaHashError::FactsFailed { what } => {
                 what
             }
             SchemaHashError::WalkLimitExceeded { .. } => "type schema walk exceeded MAX_TY_WALK",
             SchemaHashError::CycleDetected { .. } => "recursive ADT cycle in type schema",
-            SchemaHashError::Alloc => "allocator refused scratch buffer during schema hashing",
+            SchemaHashError::Alloc(_) => "allocator refused scratch buffer during schema hashing",
         }
     }
 }
@@ -123,9 +126,8 @@ impl fmt::Display for SchemaHashError {
             SchemaHashError::CycleDetected { adt } => {
                 write!(f, "schema hash: recursive cycle detected at ADT {:#x}", adt.0)
             }
-            SchemaHashError::Alloc => {
-                f.write_str("schema hash: allocator refused scratch allocation")
-            }
+            SchemaHashError::Alloc(err) => write!(f, "schema hash: scratch allocation: {err}"),
+            SchemaHashError::TypeList { what, cause } => write!(f, "schema hash: {what}: {cause}"),
             SchemaHashError::FactsFailed { what } => {
                 write!(f, "schema hash: missing or malformed type facts ({what})")
             }
@@ -323,7 +325,8 @@ fn hash_type_schema_inner<F: SchemaFacts>(
                 try_push(&mut work.0, Work::VisitTy(ty))?;
             }
             Work::VisitVariant { adt, args, variant } => {
-                let arg_slice = tys.list(args).map_err(|_| SchemaHashError::FactsFailed {
+                let arg_slice = tys.list(args).map_err(|cause| SchemaHashError::TypeList {
+                    cause,
                     what: "ADT generic argument list past type table",
                 })?;
                 let vinfo = facts.variant_info(adt, arg_slice, variant)?;
@@ -344,13 +347,14 @@ fn hash_type_schema_inner<F: SchemaFacts>(
                 let field_count = usize::try_from(vinfo.field_count)
                     .map_err(|_| SchemaHashError::WalkLimitExceeded { limit: MAX_TY_WALK })?;
                 check_budget(field_count, committed)?;
-                work.0.try_reserve(field_count).map_err(|_| SchemaHashError::Alloc)?;
+                work.0.try_reserve(field_count).map_err(SchemaHashError::Alloc)?;
                 for field in (0..vinfo.field_count).rev() {
                     try_push(&mut work.0, Work::VisitField { adt, args, variant, field })?;
                 }
             }
             Work::VisitField { adt, args, variant, field } => {
-                let arg_slice = tys.list(args).map_err(|_| SchemaHashError::FactsFailed {
+                let arg_slice = tys.list(args).map_err(|cause| SchemaHashError::TypeList {
+                    cause,
                     what: "ADT generic argument list past type table",
                 })?;
                 let finfo = facts.field_info(adt, arg_slice, variant, field)?;
@@ -394,19 +398,21 @@ fn hash_type_schema_inner<F: SchemaFacts>(
                         h.update(&[TAG_NEVER]);
                     }
                     PNode::Tuple(list) => {
-                        let elems = tys.list(list).map_err(|_| SchemaHashError::FactsFailed {
+                        let elems = tys.list(list).map_err(|cause| SchemaHashError::TypeList {
+                            cause,
                             what: "tuple element list past type table",
                         })?;
                         h.update(&[TAG_TUPLE]);
                         h.update(&u64_len(elems.len())?.to_le_bytes());
                         check_budget(elems.len(), committed)?;
-                        work.0.try_reserve(elems.len()).map_err(|_| SchemaHashError::Alloc)?;
+                        work.0.try_reserve(elems.len()).map_err(SchemaHashError::Alloc)?;
                         for &elem in elems.iter().rev() {
                             try_push(&mut work.0, Work::VisitTy(elem))?;
                         }
                     }
                     PNode::Record(schema, list) => {
-                        let field_tys = tys.list(list).map_err(|_| SchemaHashError::FactsFailed {
+                        let field_tys = tys.list(list).map_err(|cause| SchemaHashError::TypeList {
+                            cause,
                             what: "structural record field list past type table",
                         })?;
                         h.update(&[TAG_RECORD]);
@@ -422,26 +428,27 @@ fn hash_type_schema_inner<F: SchemaFacts>(
                             record_buf.0.clear();
                             record_buf.0
                                 .try_reserve(field_tys.len())
-                                .map_err(|_| SchemaHashError::Alloc)?;
+                                .map_err(SchemaHashError::Alloc)?;
                             for (&name, &fty) in names.iter().zip(field_tys.iter()) {
                                 try_push(&mut record_buf.0, (name, fty))?;
                             }
                             record_buf.0.sort_unstable_by_key(|&(name, _)| name);
                             work.0.try_reserve(record_buf.0.len())
-                                .map_err(|_| SchemaHashError::Alloc)?;
+                                .map_err(SchemaHashError::Alloc)?;
                             for &(name, fty) in record_buf.0.iter().rev() {
                                 try_push(&mut work.0, Work::VisitRecordField { name, ty: fty })?;
                             }
                         }
                     }
                     PNode::Union(list) => {
-                        let members = tys.list(list).map_err(|_| SchemaHashError::FactsFailed {
+                        let members = tys.list(list).map_err(|cause| SchemaHashError::TypeList {
+                            cause,
                             what: "structural union member list past type table",
                         })?;
                         h.update(&[TAG_STRUCTURAL_UNION]);
                         h.update(&u64_len(members.len())?.to_le_bytes());
                         check_budget(members.len(), committed)?;
-                        work.0.try_reserve(members.len()).map_err(|_| SchemaHashError::Alloc)?;
+                        work.0.try_reserve(members.len()).map_err(SchemaHashError::Alloc)?;
                         for &member in members.iter().rev() {
                             try_push(&mut work.0, Work::VisitTy(member))?;
                         }
@@ -457,7 +464,8 @@ fn hash_type_schema_inner<F: SchemaFacts>(
                         try_push(&mut work.0, Work::VisitTy(elem))?;
                     }
                     PNode::Pat(base, ranges) => {
-                        let items = tys.list(ranges).map_err(|_| SchemaHashError::FactsFailed {
+                        let items = tys.list(ranges).map_err(|cause| SchemaHashError::TypeList {
+                            cause,
                             what: "pattern type range list past type table",
                         })?;
                         h.update(&[TAG_PAT]);
@@ -533,21 +541,20 @@ fn hash_type_schema_inner<F: SchemaFacts>(
                             return Err(SchemaHashError::CycleDetected { adt });
                         }
                         let arg_slice =
-                            tys.list(args_list).map_err(|_| SchemaHashError::FactsFailed {
+                            tys.list(args_list).map_err(|cause| SchemaHashError::TypeList {
+                                cause,
                                 what: "ADT generic argument list past type table",
                             })?;
                         let info = facts.adt_info(adt, arg_slice)?;
 
                         path_buf.0.clear();
-                        let mut path_alloc_err = false;
+                        let mut path_result = Ok(());
                         facts.item_path(adt, &mut |piece| {
-                            if !path_alloc_err && path_buf.0.try_push_str(piece).is_err() {
-                                path_alloc_err = true;
+                            if path_result.is_ok() {
+                                path_result = with alloc = alloc { path_buf.0.try_push_str(piece) };
                             }
                         })?;
-                        if path_alloc_err {
-                            return Err(SchemaHashError::Alloc);
-                        }
+                        path_result.map_err(SchemaHashError::Alloc)?;
 
                         h.update(&[TAG_ADT, adt_kind_tag(info.kind)]);
                         hash_repr(&mut h, info.repr);
@@ -565,7 +572,7 @@ fn hash_type_schema_inner<F: SchemaFacts>(
 
                         try_push(&mut active_adts.0, ty)?;
                         work.0.try_reserve(pending.saturating_add(1))
-                            .map_err(|_| SchemaHashError::Alloc)?;
+                            .map_err(SchemaHashError::Alloc)?;
                         try_push(&mut work.0, Work::EndAdt)?;
                         for variant in (0..info.variant_count).rev() {
                             try_push(
@@ -684,7 +691,7 @@ fn check_budget(pending: usize, steps: usize) -> Result<(), SchemaHashError> {
 }
 
 fn try_push<T>(vec: &mut Vec<T>, #[blaze::consumes] value: T) -> Result<(), SchemaHashError> using alloc: Alloc<'_> {
-    vec.try_push(value).map_err(|_| SchemaHashError::Alloc)
+    vec.try_push(value).map_err(|err| SchemaHashError::Alloc(err.why))
 }
 
 pub(super) fn u64_len(len: usize) -> Result<u64, SchemaHashError> {
@@ -776,7 +783,8 @@ const fn ctor_tag(ctor: CtorKind) -> u8 {
 mod tests {
     use core::cell::RefCell;
 
-    use blaze_own::{Alloc, Erased, Inline, Vec};
+    use blaze_own::{Alloc, Erased, Inline, cap::Vec};
+    use crate::guarded::{Guarded, guard};
     use blaze_typeck::{
         AdtKind, CtorKind, FnPtrHeader, IntTy, ItemKey, List, Mutbl, Name, PNode, PTy, PTys,
         PortableTys, RecordSchema, UintTy,
@@ -800,11 +808,17 @@ mod tests {
     const OPAQUE_K: ItemKey = ItemKey(0x4003);
     const FOREIGN_K: ItemKey = ItemKey(0x4004);
 
+    fn append<T>(items: &mut Guarded<'_, Vec<T>>, #[blaze::consumes] value: T) {
+        with alloc = items.1 {
+            items.0.push(value);
+        }
+    }
+
     struct MockVariant<'a> {
         name: &'static str,
         ctor: CtorKind,
         discriminant: Option<i128>,
-        fields: Vec<FieldSchemaInfo, Alloc<'a>>,
+        fields: Guarded<'a, Vec<FieldSchemaInfo>>,
     }
 
     struct MockAdt<'a> {
@@ -814,20 +828,20 @@ mod tests {
         repr: ReprAttrs,
         /// Optional override for `variant_count` (used to test adversarial counts).
         variant_count_override: Option<u32>,
-        variants: Vec<MockVariant<'a>, Alloc<'a>>,
+        variants: Guarded<'a, Vec<MockVariant<'a>>>,
     }
 
     struct MockFacts<'a> {
-        adts: Vec<MockAdt<'a>, Alloc<'a>>,
-        reads: RefCell<Vec<ItemKey, Alloc<'a>>>,
-        record_override: Option<(RecordSchema, Vec<Name, Alloc<'a>>)>,
+        adts: Guarded<'a, Vec<MockAdt<'a>>>,
+        reads: RefCell<Guarded<'a, Vec<ItemKey>>>,
+        record_override: Option<(RecordSchema, [Name; 2])>,
     }
 
     impl<'a> MockFacts<'a> {
         fn new(alloc: Alloc<'a>) -> Self {
             Self {
-                adts: Vec::new_in(alloc),
-                reads: RefCell::new(Vec::new_in(alloc)),
+                adts: guard(Vec::new(), alloc),
+                reads: RefCell::new(guard(Vec::new(), alloc)),
                 record_override: None,
             }
         }
@@ -840,18 +854,18 @@ mod tests {
             fields: &[(&'static str, Option<u64>, PTy)],
             alloc: Alloc<'a>,
         ) {
-            let mut fvec = Vec::new_in(alloc);
+            let mut fvec = guard(Vec::new(), alloc);
             for &(name, offset, ty) in fields {
-                fvec.push(FieldSchemaInfo { name: Name::of(name), offset, ty });
+                append(&mut fvec, FieldSchemaInfo { name: Name::of(name), offset, ty });
             }
-            let mut vvec = Vec::new_in(alloc);
-            vvec.push(MockVariant {
+            let mut vvec = guard(Vec::new(), alloc);
+            append(&mut vvec, MockVariant {
                 name: "",
                 ctor: CtorKind::Braces,
                 discriminant: None,
                 fields: fvec,
             });
-            self.adts.push(MockAdt {
+            append(&mut self.adts, MockAdt {
                 key,
                 path_pieces,
                 kind: AdtKind::Struct,
@@ -866,9 +880,9 @@ mod tests {
             key: ItemKey,
             path_pieces: &'static [&'static str],
             repr: ReprAttrs,
-            variants: Vec<MockVariant<'a>, Alloc<'a>>,
+            variants: Guarded<'a, Vec<MockVariant<'a>>>,
         ) {
-            self.adts.push(MockAdt {
+            append(&mut self.adts, MockAdt {
                 key,
                 path_pieces,
                 kind: AdtKind::Enum,
@@ -879,7 +893,7 @@ mod tests {
         }
 
         fn find(&self, key: ItemKey) -> Result<&MockAdt<'a>, SchemaHashError> {
-            self.adts
+            self.adts.0
                 .iter()
                 .find(|a| a.key == key)
                 .ok_or(SchemaHashError::FactsFailed { what: "unknown mock ADT" })
@@ -889,10 +903,10 @@ mod tests {
     impl SchemaFacts for MockFacts<'_> {
         fn adt_info(&self, adt: ItemKey, _args: &[PTy]) -> Result<AdtSchemaInfo, SchemaHashError> {
             let entry = self.find(adt)?;
-            self.reads.borrow_mut().push(adt);
+            append(&mut *self.reads.borrow_mut(), adt);
             let variant_count = match entry.variant_count_override {
                 Some(n) => n,
-                None => u32::try_from(entry.variants.len())
+                None => u32::try_from(entry.variants.0.len())
                     .map_err(|_| SchemaHashError::FactsFailed { what: "variant count overflow" })?,
             };
             Ok(AdtSchemaInfo { kind: entry.kind, repr: entry.repr, variant_count })
@@ -920,10 +934,10 @@ mod tests {
             let idx = usize::try_from(variant)
                 .map_err(|_| SchemaHashError::FactsFailed { what: "variant index overflow" })?;
             let v = entry
-                .variants
+                .variants.0
                 .get(idx)
                 .ok_or(SchemaHashError::FactsFailed { what: "variant out of range" })?;
-            let field_count = u32::try_from(v.fields.len())
+            let field_count = u32::try_from(v.fields.0.len())
                 .map_err(|_| SchemaHashError::FactsFailed { what: "field count overflow" })?;
             Ok(VariantSchemaInfo {
                 name: Name::of(v.name),
@@ -946,11 +960,11 @@ mod tests {
             let f_idx = usize::try_from(field)
                 .map_err(|_| SchemaHashError::FactsFailed { what: "field index overflow" })?;
             let v = entry
-                .variants
+                .variants.0
                 .get(v_idx)
                 .ok_or(SchemaHashError::FactsFailed { what: "variant out of range" })?;
             let mut info = *v
-                .fields
+                .fields.0
                 .get(f_idx)
                 .ok_or(SchemaHashError::FactsFailed { what: "field out of range" })?;
             // Support generic Option<T> mock by substituting arg 0 when present.
@@ -1010,7 +1024,7 @@ mod tests {
         let h1a = hash_type_schema(&f1, g1.view(), s_1, alloc).unwrap();
         let h1b = hash_type_schema(&f1, g1.view(), s_1, alloc).unwrap();
         assert_eq!(h1a, h1b);
-        assert_eq!(f1.reads.borrow().as_slice(), &[STRUCT_A, STRUCT_A]);
+        assert_eq!(f1.reads.borrow().0.as_slice(), &[STRUCT_A, STRUCT_A]);
 
         // Table 2: intern unrelated noise first so every PTy index differs, and stream path in 3 pieces.
         let mut g2 = PortableTys::new_in(alloc);
@@ -1084,18 +1098,18 @@ mod tests {
                          v1_discr: Option<i128>|
          -> [u8; 32] {
             let mut f = MockFacts::new(alloc);
-            let mut variants = Vec::new_in(alloc);
-            variants.push(MockVariant {
+            let mut variants = guard(Vec::new(), alloc);
+            append(&mut variants, MockVariant {
                 name: v0_name,
                 ctor: v0_ctor,
                 discriminant: v0_discr,
-                fields: Vec::new_in(alloc),
+                fields: guard(Vec::new(), alloc),
             });
-            variants.push(MockVariant {
+            append(&mut variants, MockVariant {
                 name: "Beta",
                 ctor: CtorKind::Unit,
                 discriminant: v1_discr,
-                fields: Vec::new_in(alloc),
+                fields: guard(Vec::new(), alloc),
             });
             f.push_enum(ENUM_E, &["m::E"], ReprAttrs::RUST, variants);
             hash_type_schema(&f, g.view(), e_ty, alloc).unwrap()
@@ -1210,9 +1224,8 @@ mod tests {
         let rec_sorted = g.intern(PNode::Record(schema, l_sorted)).unwrap();
 
         // Reverse order supplied via `record_fields` override must hash identically.
-        let mut rev_names = Vec::new_in(alloc);
-        rev_names.push(sorted[1]);
-        rev_names.push(sorted[0]);
+        let [first, second] = sorted;
+        let rev_names = [second, first];
         let rev_schema = RecordSchema(schema.0 ^ 1);
         let l_rev = g.intern_list(&[sorted_tys[1], sorted_tys[0]]).unwrap();
         let rec_rev = g.intern(PNode::Record(rev_schema, l_rev)).unwrap();
@@ -1273,16 +1286,16 @@ mod tests {
         let outer_ty = g.intern(PNode::Adt(STRUCT_OUTER, List::EMPTY)).unwrap();
 
         let mut facts = MockFacts::new(alloc);
-        let mut opt_variants = Vec::new_in(alloc);
-        opt_variants.push(MockVariant {
+        let mut opt_variants = guard(Vec::new(), alloc);
+        append(&mut opt_variants, MockVariant {
             name: "None",
             ctor: CtorKind::Unit,
             discriminant: Some(0),
-            fields: Vec::new_in(alloc),
+            fields: guard(Vec::new(), alloc),
         });
-        let mut some_fields = Vec::new_in(alloc);
-        some_fields.push(FieldSchemaInfo { name: Name::of("0"), offset: Some(4), ty: u32_t });
-        opt_variants.push(MockVariant {
+        let mut some_fields = guard(Vec::new(), alloc);
+        append(&mut some_fields, FieldSchemaInfo { name: Name::of("0"), offset: Some(4), ty: u32_t });
+        append(&mut opt_variants, MockVariant {
             name: "Some",
             ctor: CtorKind::Tuple,
             discriminant: Some(1),
@@ -1401,13 +1414,13 @@ mod tests {
         // Adversarial ADT reporting u32::MAX variants must fail the budget check before reserving.
         let huge_ty = g.intern(PNode::Adt(HUGE_K, List::EMPTY)).unwrap();
         let mut adv_facts = MockFacts::new(alloc);
-        adv_facts.adts.push(MockAdt {
+        append(&mut adv_facts.adts, MockAdt {
             key: HUGE_K,
             path_pieces: &["m::Huge"],
             kind: AdtKind::Enum,
             repr: ReprAttrs::RUST,
             variant_count_override: Some(u32::MAX),
-            variants: Vec::new_in(alloc),
+            variants: guard(Vec::new(), alloc),
         });
         assert_eq!(
             hash_type_schema(&adv_facts, g.view(), huge_ty, alloc),
@@ -1425,9 +1438,9 @@ mod tests {
 
         let empty = Inline::<0>::new();
         let erased = Erased::new(&empty);
-        assert_eq!(
+        assert!(matches!(
             hash_type_schema(&facts, g.view(), u32_t, erased.handle()),
-            Err(SchemaHashError::Alloc),
-        );
+            Err(SchemaHashError::Alloc(blaze_own::AllocFailure::Refused { .. }))
+        ));
     }
 }

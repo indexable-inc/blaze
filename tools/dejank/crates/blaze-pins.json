@@ -43,6 +43,16 @@
       "files": [
         "crates/blaze-pins/src/lib.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H393",
+      "severity": "P1",
+      "summary": "Retain parser diagnostics and remove three const parser macros",
+      "mechanism": "Use explicit matches for propagation and a private const function for embedded facts. Remove parse_rust, archives and json_str in favor of their checked try_* variants. Cover empty values and the 64-byte search limit.",
+      "files": [
+        "crates/blaze-pins/src/lib.rs"
+      ]
     }
   ],
   "open": [],
@@ -60,6 +70,7 @@
     "H262 reviewed source only. The pin table retains source order and uses a separately sorted unique host, package and target index. No worker merge or requested Stage-0 replacement was found. The unsafe_code forbid remains intact. No compilation or tests ran.",
     "H292 reviewed source through #4144, including tests in src. This crate has no Blaze imports. Found no API mismatch or remaining requested Stage-0 calls. The unsafe_code gates remain intact. No source edits. No compilation or tests ran.",
     "H325 reviewed production source against all six safety guarantees. Replaced unchecked byte indexing and runtime panics with checked const parsers that retain pin diagnostics. Embedded pins still fail constant evaluation on invalid input. On error parse_rust and archives return empty fields and zero sizes, and json_str returns an empty string. Seven inline tests now check the returned diagnostics for malformed pins. Commit validation propagates the checked verbose field error directly. No requested Stage-0 calls remain. No compilation or tests ran.",
-    "H353 reviewed production source only. Found no legacy vectors or production numeric or pointer casts. No source changes. No compilation or tests ran."
+    "H353 reviewed production source only. Found no legacy vectors or production numeric or pointer casts. No source changes. No compilation or tests ran.",
+    "H393 found no external callers of the three removed wrappers. All include_str! paths and exported pin constants remain unchanged. No legacy containers, allow attributes or blaze-std dependency. Static review only."
   ]
 }

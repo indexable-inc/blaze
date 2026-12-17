@@ -279,7 +279,10 @@ fn a_generic_supertrait_is_laid_out_at_the_principals_arguments() {
             (48, VtableTarget::Super(VtableRef { concrete: u32_, principal: MUT, args: just_u64, slot_mask: None })),
         ]
     );
-    assert_eq!(Shape::of(PAST, fn_facts, alloc).err(), Some(VtableError::SuperArg { trait_: PAST, super_: MUT }));
+    assert!(matches!(
+        Shape::of(PAST, fn_facts, alloc),
+        Err(VtableError::SuperType { trait_: PAST, super_: MUT, cause: blaze_typeck::CheckError::Malformed(_) })
+    ));
 }
 
 /// Concrete and compound supertrait arguments:

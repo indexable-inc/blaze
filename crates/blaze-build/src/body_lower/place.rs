@@ -109,7 +109,7 @@ fn trivial_fields(
     let mut visited = super::scratch(Vec::new(), alloc);
     let mut next = Some(ty);
     while let Some(ty) = next.take().or_else(|| work.pop()) {
-        let node = tys.node(ty).map_err(|_| malformed("an AIR Copy or drop type"))?;
+        let node = tys.node(ty).map_err(BuildError::Erasure)?;
         if matches!(node, PNode::Pat(..) | PNode::Array(..) | PNode::Slice(_)
             | PNode::Tuple(_) | PNode::Record(..) | PNode::Union(_)
             | PNode::Adt(..) | PNode::Closure { .. } | PNode::Param(_))
@@ -139,7 +139,7 @@ fn trivial_fields(
             PNode::Array(elem, len) => {
                 // A known empty array drops no elements, but Copy still requires T: Copy.
                 if !no_drop || !matches!(
-                    tys.node(len).map_err(|_| malformed("an AIR array length"))?,
+                    tys.node(len).map_err(BuildError::Erasure)?,
                     PNode::ConstValue { bits: 0, .. }
                 ) {
                     next = Some(elem);
@@ -148,7 +148,7 @@ fn trivial_fields(
             PNode::Slice(elem) if no_drop => next = Some(elem),
             PNode::Tuple(fields) | PNode::Record(_, fields) | PNode::Union(fields) => {
                 work.extend_from_slice(
-                    tys.list(fields).map_err(|_| malformed("AIR Copy or drop fields"))?,
+                    tys.list(fields).map_err(BuildError::Erasure)?,
                 );
             }
             PNode::Adt(..) | PNode::Closure { .. } | PNode::Param(_) => {
@@ -202,7 +202,7 @@ impl<A: Allocator + Copy> Lower<'_, '_, '_, '_, '_, '_, '_, A> {
         let scratch = self.subst.scratch;
         // Keep field instantiation local to this query. The overlay preserves the ground ids.
         let mut types = PortableTys::over(self.subst.ground, scratch)
-            .map_err(|_| malformed("an AIR interior mutability type table"))?;
+            .map_err(BuildError::Erasure)?;
         let facts = self.adts.facts();
         let mut work = super::scratch(Vec::new(), alloc);
         let mut visited = super::scratch(Vec::new(), alloc);
@@ -213,19 +213,19 @@ impl<A: Allocator + Copy> Lower<'_, '_, '_, '_, '_, '_, '_, A> {
                 Err(at) => visited.insert_shift(at, ty),
             }
             let view = types.view();
-            match view.node(ty).map_err(|_| malformed("an AIR interior mutability type"))? {
+            match view.node(ty).map_err(BuildError::Erasure)? {
                 PNode::Pat(base, _) | PNode::Array(base, _) | PNode::Slice(base) => work.push(base),
                 PNode::Tuple(fields) | PNode::Record(_, fields) | PNode::Union(fields) => {
                     work.extend_from_slice(
-                        view.list(fields).map_err(|_| malformed("AIR interior mutability fields"))?,
+                        view.list(fields).map_err(BuildError::Erasure)?,
                     );
                 }
                 PNode::Adt(item, args) => {
-                    if facts.repr(item).map_err(|_| BuildError::NoAdt { adt: item })?.hide_niche {
+                    if facts.repr(item).map_err(super::missing_record)?.hide_niche {
                         return Ok(true);
                     }
                     let adt = self.adts.adt(item).ok_or(BuildError::NoAdt { adt: item })?;
-                    let args = view.list(args).map_err(|_| malformed("AIR ADT arguments"))?;
+                    let args = view.list(args).map_err(BuildError::Erasure)?;
                     let generics = usize::try_from(adt.generics)
                         .map_err(|_| malformed("an AIR ADT generic count outside usize"))?;
                     if args.len() != generics {
@@ -240,7 +240,7 @@ impl<A: Allocator + Copy> Lower<'_, '_, '_, '_, '_, '_, '_, A> {
                 }
                 PNode::Closure { owner, ordinal, args } => {
                     let closure = facts.closure(owner, ordinal).ok_or(malformed("AIR closure fields"))?;
-                    let args = view.list(args).map_err(|_| malformed("AIR closure arguments"))?;
+                    let args = view.list(args).map_err(BuildError::Erasure)?;
                     let owned_args = super::scratch(Vec::from_slice(args), alloc);
                     work.push(ground(closure.types, closure.env, &owned_args, &mut types, scratch, facts)?);
                 }
@@ -248,7 +248,7 @@ impl<A: Allocator + Copy> Lower<'_, '_, '_, '_, '_, '_, '_, A> {
                 PNode::Coroutine { owner, ordinal, args } => {
                     let coroutine = facts.coroutine(owner, ordinal)
                         .ok_or(malformed("AIR coroutine captures"))?;
-                    let args = view.list(args).map_err(|_| malformed("AIR coroutine arguments"))?;
+                    let args = view.list(args).map_err(BuildError::Erasure)?;
                     let owned_args = super::scratch(Vec::from_slice(args), alloc);
                     work.push(ground(coroutine.types, coroutine.env, &owned_args, &mut types, scratch, facts)?);
                 }

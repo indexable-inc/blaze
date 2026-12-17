@@ -388,6 +388,19 @@ pub fn register_macro_crates<'u, A: core::alloc::Allocator + Copy>(
     register_macro_crates_with_probes(procs, modules, lock, graph, crates, compiler, path_dir, None, alloc)
 }
 
+/// A complete SHA-256 hex digest. The cache and the identity callback can
+/// share its value without cloning an allocator-backed string on every hit.
+#[cfg(feature = "procs-run")]
+#[derive(Clone, Copy)]
+struct PathPin(blaze_own::TextHead<64>);
+
+#[cfg(feature = "procs-run")]
+impl AsRef<str> for PathPin {
+    fn as_ref(&self) -> &str {
+        self.0.kept()
+    }
+}
+
 /// Like [`register_macro_crates`], with the command's checked dependency probe identity.
 /// Only macros reaching a build script depend on this digest.
 #[cfg(feature = "procs-run")]
@@ -408,7 +421,7 @@ pub fn register_macro_crates_with_probes<'u, A: core::alloc::Allocator + Copy>(
     let scratch = Erased::new(alloc);
     let cap = scratch.handle();
     let slots = with alloc = cap {
-        blaze_own::cap::Vec::try_from_elem(None::<blaze_own::String<A>>, lock.packages.len())
+        blaze_own::cap::Vec::try_from_elem(None::<PathPin>, lock.packages.len())
     };
     let slots = slots.map_err(|error| ProcsError::Store {
         at: modules.to_path_buf(),
@@ -421,17 +434,24 @@ pub fn register_macro_crates_with_probes<'u, A: core::alloc::Allocator + Copy>(
             let Some(slot) = pins.as_mut_slice().get_mut(id.index()) else { return Ok(None) };
             if slot.is_none() {
                 let Some(dir) = path_dir(id) else { return Ok(None) };
-                *slot = Some(blaze_proc_macro::module::package_files_digest_in(&dir, alloc)
-                    .map_err(|error| ProcsError::Files { at: dir, error })?);
+                let digest = blaze_proc_macro::module::package_files_digest_in(&dir, alloc)
+                    .map_err(|error| ProcsError::Files { at: dir.clone(), error })?;
+                if digest.len() != 64 || !digest.as_bytes().iter().all(u8::is_ascii_hexdigit) {
+                    return Err(ProcsError::Store {
+                        at: dir,
+                        error: io::Error::new(io::ErrorKind::InvalidData, "invalid package SHA-256 digest"),
+                    });
+                }
+                *slot = Some(PathPin(blaze_own::TextHead::of(digest.as_str())));
             }
-            Ok(slot.as_ref().map(|pin| blaze_own::String::from_str_in(pin.as_str(), alloc)))
+            Ok(*slot)
         };
         let identified = identify(lock, &locked, &git_folders, graph, unit, compiler, path_files, alloc)?;
         // Use the same dependency feature fold as the CLI. Reuse the exact
         // file pins read during identification, even if the checkout changes.
         let identity = match identified.and_then(|identity| {
             let identity = identity.with_unit_features(lock, graph, unit.package, |id| {
-                pins.as_slice().get(id.index())?.as_ref().map(|pin| pin.as_str())
+                pins.as_slice().get(id.index())?.as_ref().map(PathPin::as_ref)
             }, alloc)?;
             let needs_probes = with alloc = cap { needs_dep_probes(graph, unit) };
             match needs_probes {

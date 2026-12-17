@@ -134,8 +134,11 @@ fn reads_must_fit_one_allocation_including_after_relocation() {
     let mut ls = Layouts::new_in(Global);
     let mut cx = LayoutCx { ground: &mut g.t, facts: &w, scratch: Alloc::global() };
     let local = DataReloc { offset: 0, target: DataTarget::Local(1) };
+    assert!(matches!(
+        read_back(word, &record(vec![]), &mut ls, &mut cx),
+        Err(super::ReadBackError::Data(crate::data::DataError::Empty))
+    ));
     for (ty, rec) in [
-        (word, record(vec![])),
         (word, record(vec![(vec![0], 0, vec![]), (vec![1], 0, vec![])])),
         (reference, record(vec![(vec![0; 8], 3, vec![])])),
         (reference, record(vec![

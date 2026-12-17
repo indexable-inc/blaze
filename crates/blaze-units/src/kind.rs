@@ -27,27 +27,30 @@ impl TimeKind for Cpu {}
 /// A kind of bytes counted.
 pub trait ByteKind: Copy + Eq + Ord + Hash + Debug + Default + 'static {}
 
-macro_rules! byte_kinds {
-    ($($(#[$doc:meta])* $name:ident;)*) => {$(
-        $(#[$doc])*
-        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
-        pub struct $name;
-        impl ByteKind for $name {}
-    )*};
-}
+/// Bytes an allocator handed out.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
+pub struct Allocated;
+impl ByteKind for Allocated {}
 
-byte_kinds! {
-    /// Bytes an allocator handed out.
-    Allocated;
-    /// Bytes resident in memory (the footprint, rule 50).
-    Resident;
-    /// Bytes read from a file or the network.
-    Read;
-    /// Bytes written to a file or the network.
-    Written;
-    /// Bytes put through a hash.
-    Hashed;
-}
+/// Bytes resident in memory (the footprint, rule 50).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
+pub struct Resident;
+impl ByteKind for Resident {}
+
+/// Bytes read from a file or the network.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
+pub struct Read;
+impl ByteKind for Read {}
+
+/// Bytes written to a file or the network.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
+pub struct Written;
+impl ByteKind for Written {}
+
+/// Bytes put through a hash.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
+pub struct Hashed;
+impl ByteKind for Hashed {}
 
 /// What a [`crate::Count`] counts: the noun printed after the number (`12 cells`).
 pub trait Counted: Copy + Eq + Ord + Hash + Debug + Default + 'static {

@@ -34,6 +34,22 @@ fn outline(key: u128) -> OutlineRow {
 }
 
 #[test]
+fn refused_builder_growth_releases_all_columns() {
+    let events = blaze_own::testing::every_failure(&Global, |alloc| {
+        let mut builder = CompiledWorldBuilder::new_in(alloc);
+        builder.push_outline(outline(17))?;
+        builder.push_head(HeadRow::default(), b"head")?;
+        let id = builder.push_checked_body(CheckedBodyRow::default(), b"body", &[], &[], &[], &[])?;
+        builder.push_air(AirRow::default(), b"air", &[id])?;
+        builder.view()?;
+        let image = builder.finish_in(alloc)?;
+        assert_eq!(image.view().fn_emit_view(id).unwrap().air_bytes, b"air");
+        Ok::<(), WorldFormatError>(())
+    }).unwrap();
+    assert!(events > 0);
+}
+
+#[test]
 fn live_stages_borrow_columns_and_refresh_the_index_after_new_outlines() {
     let mut builder = CompiledWorldBuilder::new_in(Global);
     let first = builder.push_outline(outline(17)).unwrap();

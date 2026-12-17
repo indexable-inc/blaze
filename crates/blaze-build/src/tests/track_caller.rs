@@ -102,10 +102,10 @@ fn build_shim(tracked: bool, site: bool) -> Result<Built<Global>, String> {
     w.fn_trait_method = Some(CALL_MUT);
     w.def_site = site.then_some(CALL_MUT_SITE);
     let mut ground = PortableTys::new_in(Alloc::global());
-    let u32_ = ground.intern(U32).map_err(|_| String::from("intern"))?;
-    let inputs = ground.intern_list(&[u32_]).map_err(|_| String::from("intern"))?;
-    let tuple = ground.intern(PNode::Tuple(inputs)).map_err(|_| String::from("intern"))?;
-    let callee = ground.intern(PNode::FnDef(CALLEE, List::EMPTY)).map_err(|_| String::from("intern"))?;
+    let u32_ = ground.intern(U32).map_err(|error| format!("intern u32: {error:?}"))?;
+    let inputs = ground.intern_list(&[u32_]).map_err(|error| format!("intern inputs: {error:?}"))?;
+    let tuple = ground.intern(PNode::Tuple(inputs)).map_err(|error| format!("intern tuple: {error:?}"))?;
+    let callee = ground.intern(PNode::FnDef(CALLEE, List::EMPTY)).map_err(|error| format!("intern callee: {error:?}"))?;
     let sig = w.sig(CALLEE).ok_or_else(|| String::from("callee's signature"))?;
     let body = BodyBuf::new();
     let mut subst = Subst { args: &[], ground: &mut ground, scratch: Alloc::global() };

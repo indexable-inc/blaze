@@ -321,7 +321,7 @@ fn run_main(w: &World, mb: &Bb, root: ExprId, lits: &[(ExprId, u128)], planted: 
             checked[at] = Some(checked_of(w, &views[at], name)?);
         }
         let Some(c) = checked[at].as_ref() else { return Err(String::from("a body checked and lost")) };
-        let gargs = ground.view().list(r.args).map_err(|_| String::from("an instance's arguments past the ground table"))?.to_vec();
+        let gargs = ground.view().list(r.args).map_err(|error| format!("read arguments of `{name}`: {error:?}"))?.to_vec();
         let sig = w.fx.sig_of(r.item).ok_or_else(|| format!("no signature for `{name}`'s impl fn"))?;
         let built = {
             let mut subst = Subst { args: &gargs, ground: &mut ground, scratch: Alloc::global() };

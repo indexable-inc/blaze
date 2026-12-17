@@ -156,7 +156,7 @@ impl VerifiedAbiProjection {
         if layouts.arch() != arch || layouts.ptr_bytes() != ptr_bytes {
             return Ok(None);
         }
-        let base = ground.node(layout.call_ty).map_err(|_| crate::BuildError::Malformed {
+        let base = ground.get(layout.call_ty).copied().ok_or(crate::BuildError::Malformed {
             what: "ABI projection call type past the ground table",
         })?;
         if !layouts.matches_call_type(layout, base) {
@@ -302,8 +302,7 @@ impl AbiClass<'_> {
         cx: &mut crate::layout::LayoutCx<'_, '_>,
     ) -> Result<Option<blaze_typeck::PTy>, crate::BuildError> {
         use blaze_typeck::{List, PNode};
-        let invalid = || crate::BuildError::Malformed { what: "invalid ground table in ABI projection" };
-        let node = cx.ground.view().node(ty).map_err(|_| invalid())?;
+        let node = cx.ground.view().node(ty).map_err(crate::BuildError::Erasure)?;
         let (PNode::Adt(_, args) | PNode::Tuple(args)) = node else { return Ok(None) };
         if args.len == 0 || args.len > 64 || layouts.ptr_bytes() != 8 {
             return Ok(None);
@@ -319,12 +318,12 @@ impl AbiClass<'_> {
                 return Ok(None);
             }
             for field in adt.fields {
-                let field = adt.types.node(field.ty).map_err(|_| invalid())?;
+                let field = adt.types.node(field.ty).map_err(crate::BuildError::Erasure)?;
                 if !matches!(field, PNode::Param(_) | PNode::Bool | PNode::Char
                     | PNode::Int(_) | PNode::Uint(_) | PNode::Float(_))
                 {
                     let (PNode::Ptr(_, inner) | PNode::Ref(_, inner)) = field else { return Ok(None) };
-                    if !matches!(adt.types.node(inner).map_err(|_| invalid())?, PNode::Param(_)) {
+                    if !matches!(adt.types.node(inner).map_err(crate::BuildError::Erasure)?, PNode::Param(_)) {
                         return Ok(None);
                     }
                 }
@@ -333,18 +332,18 @@ impl AbiClass<'_> {
         let alloc = layouts.alloc();
         let erased = Erased::new(alloc);
         let mut parts = with alloc = erased.handle() {
-            scratch(Vec::from_slice(cx.ground.view().list(args).map_err(|_| invalid())?), erased.handle())
+            scratch(Vec::from_slice(cx.ground.view().list(args).map_err(crate::BuildError::Erasure)?), erased.handle())
         };
         let mut pointers = 0;
         for part in parts.iter_mut() {
-            let arg = cx.ground.view().node(*part).map_err(|_| invalid())?;
+            let arg = cx.ground.view().node(*part).map_err(crate::BuildError::Erasure)?;
             if let Some(wrapper) = pointer_wrapper(*part, layouts, cx)? {
                 *part = wrapper;
                 pointers += 1;
                 continue;
             }
             let (PNode::Ptr(m, inner) | PNode::Ref(m, inner)) = arg else { continue };
-            if !erasable_pointee(cx.ground.view().node(inner).map_err(|_| invalid())?) {
+            if !erasable_pointee(cx.ground.view().node(inner).map_err(crate::BuildError::Erasure)?) {
                 continue;
             }
             let id = layouts.of(*part, cx).map_err(crate::shims::layout_error)?;
@@ -353,21 +352,21 @@ impl AbiClass<'_> {
             {
                 return Ok(None);
             }
-            let unit = cx.ground.intern(PNode::Tuple(List::EMPTY)).map_err(|_| invalid())?;
+            let unit = cx.ground.intern(PNode::Tuple(List::EMPTY)).map_err(crate::BuildError::Erasure)?;
             let erased = if matches!(arg, PNode::Ptr(..)) { PNode::Ptr(m, unit) } else { PNode::Ref(m, unit) };
-            *part = cx.ground.intern(erased).map_err(|_| invalid())?;
+            *part = cx.ground.intern(erased).map_err(crate::BuildError::Erasure)?;
             pointers += 1;
         }
         if pointers == 0 {
             return Ok(None);
         }
-        let list = cx.ground.intern_list(&parts).map_err(|_| invalid())?;
+        let list = cx.ground.intern_list(&parts).map_err(crate::BuildError::Erasure)?;
         let normalized = if let PNode::Adt(owner, _) = node {
             PNode::Adt(owner, list)
         } else {
             PNode::Tuple(list)
         };
-        let rep = cx.ground.intern(normalized).map_err(|_| invalid())?;
+        let rep = cx.ground.intern(normalized).map_err(crate::BuildError::Erasure)?;
         let a = layouts.of(ty, cx).map_err(crate::shims::layout_error)?;
         let b = layouts.of(rep, cx).map_err(crate::shims::layout_error)?;
         let project = |id| VerifiedAbiProjection::local(id, layouts, cx.ground.view());
@@ -375,11 +374,12 @@ impl AbiClass<'_> {
         if left != right || !same_layout(layouts, a, b) {
             return Ok(None);
         }
-        // Layouts::field_types appends to the allocator-parametric alloc Vec.
-        let mut left = alloc::vec::Vec::new_in(alloc);
-        let mut right = alloc::vec::Vec::new_in(alloc);
-        layouts.field_types(ty, cx, &mut left).map_err(crate::shims::layout_error)?;
-        layouts.field_types(rep, cx, &mut right).map_err(crate::shims::layout_error)?;
+        let mut left = scratch(Vec::new(), erased.handle());
+        let mut right = scratch(Vec::new(), erased.handle());
+        with alloc = erased.handle() {
+            layouts.field_types(ty, cx, &mut left).map_err(crate::shims::layout_error)?;
+            layouts.field_types(rep, cx, &mut right).map_err(crate::shims::layout_error)?;
+        }
         if left.len() != right.len() || left.len() > 64 {
             return Ok(None);
         }
@@ -388,8 +388,8 @@ impl AbiClass<'_> {
                 continue;
             }
             let types = cx.ground.view();
-            let first = types.node(x).map_err(|_| invalid())?;
-            let second = types.node(y).map_err(|_| invalid())?;
+            let first = types.node(x).map_err(crate::BuildError::Erasure)?;
+            let second = types.node(y).map_err(crate::BuildError::Erasure)?;
             if matches!((first, second), (PNode::Adt(k, _), PNode::Adt(l, _)) if k == l)
                 && same_pointer_wrapper(x, y, layouts, cx)?
             {
@@ -574,30 +574,29 @@ fn pointer_wrapper<A: Allocator + Copy>(
     cx: &mut crate::layout::LayoutCx<'_, '_>,
 ) -> Result<Option<blaze_typeck::PTy>, crate::BuildError> {
     use blaze_typeck::{List, PNode};
-    let invalid = || crate::BuildError::Malformed { what: "invalid ground table in ABI projection" };
-    let PNode::Adt(owner, args) = cx.ground.view().node(ty).map_err(|_| invalid())? else { return Ok(None) };
-    let &[param] = cx.ground.view().list(args).map_err(|_| invalid())? else { return Ok(None) };
-    if !erasable_pointee(cx.ground.view().node(param).map_err(|_| invalid())?) {
+    let PNode::Adt(owner, args) = cx.ground.view().node(ty).map_err(crate::BuildError::Erasure)? else { return Ok(None) };
+    let &[param] = cx.ground.view().list(args).map_err(crate::BuildError::Erasure)? else { return Ok(None) };
+    if !erasable_pointee(cx.ground.view().node(param).map_err(crate::BuildError::Erasure)?) {
         return Ok(None);
     }
     let adt = cx.facts.adt(owner).ok_or(crate::BuildError::NoAdt { adt: owner })?;
     let [field] = adt.fields else { return Ok(None) };
-    let mut field = adt.types.node(field.ty).map_err(|_| invalid())?;
+    let mut field = adt.types.node(field.ty).map_err(crate::BuildError::Erasure)?;
     // Core spells NonNull's field as a nonzero address pattern over *const T.
     if let PNode::Pat(base, bounds) = field {
-        let &[lo, hi] = adt.types.list(bounds).map_err(|_| invalid())? else { return Ok(None) };
+        let &[lo, hi] = adt.types.list(bounds).map_err(crate::BuildError::Erasure)? else { return Ok(None) };
         for (bound, expected) in [(lo, 1), (hi, u128::from(u64::MAX))] {
-            let PNode::ConstValue { ty, bits } = adt.types.node(bound).map_err(|_| invalid())? else {
+            let PNode::ConstValue { ty, bits } = adt.types.node(bound).map_err(crate::BuildError::Erasure)? else {
                 return Ok(None);
             };
-            if bits != expected || !matches!(adt.types.node(ty).map_err(|_| invalid())?, PNode::Uint(blaze_typeck::UintTy::Usize)) {
+            if bits != expected || !matches!(adt.types.node(ty).map_err(crate::BuildError::Erasure)?, PNode::Uint(blaze_typeck::UintTy::Usize)) {
                 return Ok(None);
             }
         }
-        field = adt.types.node(base).map_err(|_| invalid())?;
+        field = adt.types.node(base).map_err(crate::BuildError::Erasure)?;
     }
     let (PNode::Ptr(_, inner) | PNode::Ref(_, inner)) = field else { return Ok(None) };
-    if !matches!(adt.types.node(inner).map_err(|_| invalid())?, PNode::Param(0)) {
+    if !matches!(adt.types.node(inner).map_err(crate::BuildError::Erasure)?, PNode::Param(0)) {
         return Ok(None);
     }
     let id = layouts.of(ty, cx).map_err(crate::shims::layout_error)?;
@@ -606,9 +605,9 @@ fn pointer_wrapper<A: Allocator + Copy>(
     {
         return Ok(None);
     }
-    let unit = cx.ground.intern(PNode::Tuple(List::EMPTY)).map_err(|_| invalid())?;
-    let erased = cx.ground.intern_list(&[unit]).map_err(|_| invalid())?;
-    let wrapper = cx.ground.intern(PNode::Adt(owner, erased)).map_err(|_| invalid())?;
+    let unit = cx.ground.intern(PNode::Tuple(List::EMPTY)).map_err(crate::BuildError::Erasure)?;
+    let erased = cx.ground.intern_list(&[unit]).map_err(crate::BuildError::Erasure)?;
+    let wrapper = cx.ground.intern(PNode::Adt(owner, erased)).map_err(crate::BuildError::Erasure)?;
     Ok(same_pointer_wrapper(ty, wrapper, layouts, cx)?.then_some(wrapper))
 }
 
@@ -618,7 +617,8 @@ fn same_pointer_wrapper<A: Allocator + Copy>(
     x: blaze_typeck::PTy, y: blaze_typeck::PTy,
     layouts: &mut crate::layout::Layouts<A>, cx: &mut crate::layout::LayoutCx<'_, '_>,
 ) -> Result<bool, crate::BuildError> {
-    let mut fields = alloc::vec::Vec::new_in(layouts.alloc());
+    let erased = Erased::new(layouts.alloc());
+    let mut fields = scratch(Vec::new(), erased.handle());
     let mut rows = [crate::layout::LayoutId(0); 2];
     for (slot, ty) in rows.iter_mut().zip([x, y]) {
         let id = layouts.of(ty, cx).map_err(crate::shims::layout_error)?;
@@ -628,7 +628,9 @@ fn same_pointer_wrapper<A: Allocator + Copy>(
         }
         *slot = id;
         let before = fields.len();
-        layouts.field_types(ty, cx, &mut fields).map_err(crate::shims::layout_error)?;
+        with alloc = erased.handle() {
+            layouts.field_types(ty, cx, &mut fields).map_err(crate::shims::layout_error)?;
+        }
         if fields.len() != before + 1 {
             return Ok(false);
         }

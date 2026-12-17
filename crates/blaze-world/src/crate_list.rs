@@ -712,7 +712,10 @@ impl<'b> CrateList<'b> {
             return Err(form("the lengths do not add up to the bytes", 16));
         }
         let table = |start: usize, end: usize| bytes.get(start..end).ok_or(form("truncated table", start));
-        let heap = core::str::from_utf8(table(macros_end, bytes.len())?).map_err(|_| form("the string heap is not UTF-8", macros_end))?;
+        let heap = core::str::from_utf8(table(macros_end, bytes.len())?).map_err(|cause| {
+            // valid_up_to is bounded by the tail length.
+            form("the string heap is not UTF-8", macros_end + cause.valid_up_to())
+        })?;
         let mut sysroot = [NONE; 5];
         for (i, s) in sysroot.iter_mut().enumerate() {
             *s = le32(bytes, 20 + 4 * i);

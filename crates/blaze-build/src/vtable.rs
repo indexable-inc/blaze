@@ -141,9 +141,10 @@ pub enum VtableError {
     NoTrait(ItemKey),
     /// A table past the byte offset limit (or its type table is full).
     TooLarge,
-    /// Supertrait `super_` of `trait_` names an argument past `trait_`'s own arguments, or a
-    /// malformed type list in `ObjectTrait::tys`: the world's facts are malformed.
+    /// An invalid slot in the table of visited supertraits.
     SuperArg { trait_: ItemKey, super_: ItemKey },
+    /// Reading or composing the supertrait's type arguments failed.
+    SuperType { trait_: ItemKey, super_: ItemKey, cause: CheckError },
     /// A trait reached twice in one tree at different arguments (`trait X: A<u8> + A<u16>`):
     /// a slot or an upcast named by the trait alone would be ambiguous.
     TwiceAtOtherArgs(ItemKey),
@@ -155,15 +156,14 @@ impl fmt::Display for VtableError {
             VtableError::NoTrait(t) => write!(f, "trait {:#x}: no trait-object facts (its methods and supertraits)", t.0),
             VtableError::TooLarge => write!(f, "a vtable or its type table exceeds the representation limit"),
             VtableError::SuperArg { trait_, super_ } => {
-                write!(f, "trait {:#x}: its supertrait {:#x} names an argument past the trait's own (malformed trait-object facts)", trait_.0, super_.0)
+                write!(f, "trait {:#x}: missing supertrait {:#x} in the visited table", trait_.0, super_.0)
+            }
+            VtableError::SuperType { trait_, super_, cause } => {
+                write!(f, "trait {:#x}: arguments of supertrait {:#x}: {cause}", trait_.0, super_.0)
             }
             VtableError::TwiceAtOtherArgs(t) => write!(f, "trait {:#x} is reached twice in one table's supertraits at different arguments, which a table does not carry", t.0),
         }
     }
-}
-
-fn map_copy_err(e: CheckError, bad: VtableError) -> VtableError {
-    if matches!(e, CheckError::Limit(_)) { VtableError::TooLarge } else { bad }
 }
 
 // Both relocation byte offsets and the allocation must fit before any words are emitted.
@@ -222,7 +222,8 @@ impl<'a> Shape<'a> {
                 frame.1 = next + 1;
                 let is_first = next == 0;
                 let bad = VtableError::SuperArg { trait_: t, super_: s.trait_ };
-                let written = o.tys.list(s.args).map_err(|_| bad)?;
+                let type_error = |cause| VtableError::SuperType { trait_: t, super_: s.trait_, cause };
+                let written = o.tys.list(s.args).map_err(type_error)?;
                 let composed = if written.is_empty() {
                     List::EMPTY
                 } else {
@@ -230,7 +231,7 @@ impl<'a> Shape<'a> {
                     match at {
                         TraitArgs::Principal => {
                             for &a in written {
-                                let c = tys.copy_from(o.tys, a, None).map_err(|e| map_copy_err(e, bad))?;
+                                let c = tys.copy_from(o.tys, a, None).map_err(type_error)?;
                                 with alloc = alloc {
                                     copied.0.push(c);
                                 }
@@ -238,23 +239,23 @@ impl<'a> Shape<'a> {
                         }
                         TraitArgs::At(parent_list) => {
                             parent_with_self.0.clear();
-                            let self_ty = tys.intern(PNode::Param(0)).map_err(|_| VtableError::TooLarge)?;
+                            let self_ty = tys.intern(PNode::Param(0)).map_err(type_error)?;
                             with alloc = alloc {
                                 parent_with_self.0.push(self_ty);
                             }
-                            let own = tys.view().list(parent_list).map_err(|_| bad)?;
+                            let own = tys.view().list(parent_list).map_err(type_error)?;
                             with alloc = alloc {
                                 parent_with_self.0.extend_from_slice(own);
                             }
                             for &a in written {
-                                let c = tys.copy_from(o.tys, a, Some(&parent_with_self.0)).map_err(|e| map_copy_err(e, bad))?;
+                                let c = tys.copy_from(o.tys, a, Some(&parent_with_self.0)).map_err(type_error)?;
                                 with alloc = alloc {
                                     copied.0.push(c);
                                 }
                             }
                         }
                     }
-                    tys.intern_list(&copied.0).map_err(|_| VtableError::TooLarge)?
+                    tys.intern_list(&copied.0).map_err(type_error)?
                 };
                 let key = crate::instance::hash_item_key(s.trait_);
                 match index.find_by(&seen.0, key, |row| row.0 == s.trait_) {
@@ -365,7 +366,7 @@ fn table_key(concrete: PTy, principal: ItemKey, args: &[PTy], shape: ContentId, 
         all.0.push(concrete);
         all.0.extend_from_slice(args);
     }
-    let list = ground.intern_list(&all.0).map_err(|_| BuildError::Malformed { what: "the ground table is full" })?;
+    let list = ground.intern_list(&all.0).map_err(BuildError::Erasure)?;
     Ok(VtableKey(instance_key(code.finish(), list, ground.view(), scratch)?.0))
 }
 
@@ -464,7 +465,6 @@ impl<A: Allocator + Copy> Vtable<A> {
                 return Err(BuildError::Malformed { what: "a witness layout inconsistent with its vtable header" });
             }
         }
-        let full = || BuildError::Malformed { what: "the ground table is full" };
         let header_words = if witness.is_some() { WITNESS_HEADER_WORDS } else { HEADER_WORDS };
         let len = table_bytes(shape.words.len(), header_words)
             .map_err(|_| BuildError::Malformed { what: "a vtable past the relocation byte limit" })?;
@@ -498,7 +498,7 @@ impl<A: Allocator + Copy> Vtable<A> {
             with_args.0.push(concrete);
             with_args.0.extend_from_slice(args);
         }
-        let principal_args = ground.intern_list(&with_args.0).map_err(|_| full())?;
+        let principal_args = ground.intern_list(&with_args.0).map_err(BuildError::Erasure)?;
         let shape_view = shape.tys.view();
         let mut picked = crate::guarded::guard(blaze_own::cap::Vec::new(), scratch);
         for (i, w) in shape.words.iter().enumerate() {
@@ -516,7 +516,7 @@ impl<A: Allocator + Copy> Vtable<A> {
                     if by_value { VtableTarget::ByValueShim(inst) } else { VtableTarget::Fn(inst) }
                 }
                 Word::Method { item, args: TraitArgs::At(list), by_value, .. } => {
-                    let at = shape_view.list(list).map_err(|_| BuildError::Malformed { what: "a vtable word's arguments past its shape's table" })?;
+                    let at = shape_view.list(list).map_err(BuildError::Erasure)?;
                     picked.0.clear();
                     with alloc = scratch {
                         picked.0.push(concrete);
@@ -527,16 +527,16 @@ impl<A: Allocator + Copy> Vtable<A> {
                             picked.0.push(g);
                         }
                     }
-                    let args: List = ground.intern_list(&picked.0).map_err(|_| full())?;
+                    let args: List = ground.intern_list(&picked.0).map_err(BuildError::Erasure)?;
                     let inst = Instance { item, args };
                     if by_value { VtableTarget::ByValueShim(inst) } else { VtableTarget::Fn(inst) }
                 }
                 Word::Super { trait_, args: TraitArgs::Principal } => {
-                    let args: List = ground.intern_list(args).map_err(|_| full())?;
+                    let args: List = ground.intern_list(args).map_err(BuildError::Erasure)?;
                     VtableTarget::Super(VtableRef { concrete, principal: trait_, args, slot_mask: None })
                 }
                 Word::Super { trait_, args: TraitArgs::At(list) } => {
-                    let at = shape_view.list(list).map_err(|_| BuildError::Malformed { what: "a supertrait word's arguments past its shape's table" })?;
+                    let at = shape_view.list(list).map_err(BuildError::Erasure)?;
                     picked.0.clear();
                     for &a in at {
                         let g = crate::instance::ground(shape_view, a, &with_args.0, ground, scratch, facts)?;
@@ -544,7 +544,7 @@ impl<A: Allocator + Copy> Vtable<A> {
                             picked.0.push(g);
                         }
                     }
-                    let args: List = ground.intern_list(&picked.0).map_err(|_| full())?;
+                    let args: List = ground.intern_list(&picked.0).map_err(BuildError::Erasure)?;
                     VtableTarget::Super(VtableRef { concrete, principal: trait_, args, slot_mask: None })
                 }
             };

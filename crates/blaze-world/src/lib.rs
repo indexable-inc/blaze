@@ -574,7 +574,7 @@ pub enum WorldError<'w> {
     /// The toolchain's kept crates depend on each other in a cycle, so none of them has a key.
     ToolchainCycle { krate: &'w str },
     /// A toolchain pack read and verified is no pack form.
-    Pack { krate: &'w str },
+    Pack { krate: &'w str, cause: blaze_fetch::PackRefused },
     /// The package has no matching crate row, or its source kind or digest does not
     /// match a record in the lock's fetch plan ([`PackOrigin::Source`]).
     SourceRecord { package: &'w str },
@@ -622,7 +622,7 @@ impl fmt::Display for WorldError<'_> {
             WorldError::ToolchainDependencyNotKept { krate, dep } => {
                 write!(f, "the toolchain crate `{krate}` depends on `{dep}`, which is not a target-side library of the toolchain")
             }
-            WorldError::Pack { krate } => write!(f, "the toolchain's pack of `{krate}` is no pack"),
+            WorldError::Pack { krate, cause } => write!(f, "the toolchain's pack of `{krate}` was refused: {cause:?}"),
             WorldError::SourceRecord { package } => write!(
                 f,
                 "no matching crate row or verified source record for `{package}` in the locked fetch plan"

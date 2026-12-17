@@ -32,98 +32,115 @@ use core::{marker::PhantomData, ops::Div};
 
 use crate::kind::{ByteKind, Counted, TimeKind};
 
-macro_rules! telemetry {
-    ($(#[$doc:meta])* $name:ident<K: $bound:ident>, $field:ident, $unit:literal) => {
-        $(#[$doc])*
-        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
-        pub struct $name<K: $bound> {
-            $field: u64,
-            kind: PhantomData<K>,
-        }
+// Include the dimension in the type even if a caller implements several kind traits on K.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct Nanoseconds<K: TimeKind>(PhantomData<K>);
 
-        impl<K: $bound> $name<K> {
-            /// None.
-            pub const ZERO: $name<K> = $name { $field: 0, kind: PhantomData };
+/// A length of time in nanoseconds, of a kind (`Nanos<Wall>` or `Nanos<Cpu>`).
+pub type Nanos<K> = Measurement<Nanoseconds<K>>;
 
-            #[doc = concat!("`n` ", $unit, ".")]
-            pub const fn new(n: u64) -> $name<K> {
-                $name { $field: n, kind: PhantomData }
-            }
-
-            #[doc = concat!("The ", $unit, ".")]
-            pub const fn get(self) -> u64 {
-                self.$field
-            }
-
-            /// The sum, or `None` past `u64::MAX`.
-            pub const fn checked_add(self, o: $name<K>) -> Option<$name<K>> {
-                match self.$field.checked_add(o.$field) {
-                    Some(v) => Some($name::new(v)),
-                    None => None,
-                }
-            }
-
-            /// The sum, stopping at `u64::MAX`.
-            pub const fn saturating_add(self, o: $name<K>) -> $name<K> {
-                $name::new(self.$field.saturating_add(o.$field))
-            }
-
-            /// The difference, or `None` below zero.
-            pub const fn checked_sub(self, o: $name<K>) -> Option<$name<K>> {
-                match self.$field.checked_sub(o.$field) {
-                    Some(v) => Some($name::new(v)),
-                    None => None,
-                }
-            }
-
-            /// The difference, stopping at zero.
-            pub const fn saturating_sub(self, o: $name<K>) -> $name<K> {
-                $name::new(self.$field.saturating_sub(o.$field))
-            }
-
-            /// `k` times this, or `None` past `u64::MAX`.
-            pub const fn checked_mul(self, k: u64) -> Option<$name<K>> {
-                match self.$field.checked_mul(k) {
-                    Some(v) => Some($name::new(v)),
-                    None => None,
-                }
-            }
-
-            /// `k` times this, stopping at `u64::MAX`.
-            pub const fn saturating_mul(self, k: u64) -> $name<K> {
-                $name::new(self.$field.saturating_mul(k))
-            }
-
-            /// This divided by `k`, rounded down, or `None` for `k == 0`.
-            pub const fn checked_div(self, k: u64) -> Option<$name<K>> {
-                match self.$field.checked_div(k) {
-                    Some(v) => Some($name::new(v)),
-                    None => None,
-                }
-            }
-        }
-
-        impl<K: $bound> Div for $name<K> {
-            type Output = f64;
-            /// The ratio of two of one kind, as f64 (`inf` or NaN over zero, as IEEE says).
-            fn div(self, o: $name<K>) -> f64 {
-                crate::exact::ratio(self.$field, o.$field)
-            }
-        }
-    };
+impl<K: TimeKind> core::fmt::Debug for Nanos<K> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Nanos").field("ns", &self.value).field("kind", &PhantomData::<K>).finish()
+    }
 }
 
-telemetry! {
-    /// A length of time in nanoseconds, of a kind: `Nanos<Wall>` or `Nanos<Cpu>`.
-    Nanos<K: TimeKind>, ns, "nanoseconds"
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct ByteTotal<K: ByteKind>(PhantomData<K>);
+
+/// A number of bytes, of a kind (`Bytes<Resident>`, `Bytes<Read>`, ...).
+pub type Bytes<K> = Measurement<ByteTotal<K>>;
+
+impl<K: ByteKind> core::fmt::Debug for Bytes<K> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Bytes").field("bytes", &self.value).field("kind", &PhantomData::<K>).finish()
+    }
 }
 
-telemetry! {
-    /// A number of bytes, of a kind (`Bytes<Resident>`, `Bytes<Read>`, ...).
-    Bytes<K: ByteKind>, bytes, "bytes"
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct Things<K: Counted>(PhantomData<K>);
+
+/// A number of things, the kind naming what (`Count<Cells>`).
+pub type Count<K> = Measurement<Things<K>>;
+
+impl<K: Counted> core::fmt::Debug for Count<K> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Count").field("n", &self.value).field("kind", &PhantomData::<K>).finish()
+    }
 }
 
-telemetry! {
-    /// A number of things, the kind naming what (`Count<Cells>`).
-    Count<K: Counted>, n, "things"
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct Measurement<U> {
+    value: u64,
+    unit: PhantomData<U>,
+}
+
+impl<U> Measurement<U> {
+    /// None.
+    pub const ZERO: Self = Self::new(0);
+
+    /// A measurement of `n` units.
+    pub const fn new(n: u64) -> Self {
+        Self { value: n, unit: PhantomData }
+    }
+
+    /// The number of units.
+    pub const fn get(self) -> u64 {
+        self.value
+    }
+
+    /// The sum, or `None` past `u64::MAX`.
+    pub const fn checked_add(self, o: Self) -> Option<Self> {
+        match self.value.checked_add(o.value) {
+            Some(v) => Some(Self::new(v)),
+            None => None,
+        }
+    }
+
+    /// The sum, stopping at `u64::MAX`.
+    pub const fn saturating_add(self, o: Self) -> Self {
+        Self::new(self.value.saturating_add(o.value))
+    }
+
+    /// The difference, or `None` below zero.
+    pub const fn checked_sub(self, o: Self) -> Option<Self> {
+        match self.value.checked_sub(o.value) {
+            Some(v) => Some(Self::new(v)),
+            None => None,
+        }
+    }
+
+    /// The difference, stopping at zero.
+    pub const fn saturating_sub(self, o: Self) -> Self {
+        Self::new(self.value.saturating_sub(o.value))
+    }
+
+    /// `k` times this, or `None` past `u64::MAX`.
+    pub const fn checked_mul(self, k: u64) -> Option<Self> {
+        match self.value.checked_mul(k) {
+            Some(v) => Some(Self::new(v)),
+            None => None,
+        }
+    }
+
+    /// `k` times this, stopping at `u64::MAX`.
+    pub const fn saturating_mul(self, k: u64) -> Self {
+        Self::new(self.value.saturating_mul(k))
+    }
+
+    /// This divided by `k`, rounded down, or `None` for `k == 0`.
+    pub const fn checked_div(self, k: u64) -> Option<Self> {
+        match self.value.checked_div(k) {
+            Some(v) => Some(Self::new(v)),
+            None => None,
+        }
+    }
+}
+
+impl<U> Div for Measurement<U> {
+    type Output = f64;
+    /// The ratio of two of one kind, as f64 (`inf` or NaN over zero, as IEEE says).
+    fn div(self, o: Self) -> f64 {
+        crate::exact::ratio(self.value, o.value)
+    }
 }

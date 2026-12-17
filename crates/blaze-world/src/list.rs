@@ -40,7 +40,7 @@ use blaze_scope::graph::{CrateId, Sysroot};
 use blaze_scope::resolve::CrateInput;
 use blaze_scope::units::{Member, Origin as ListOrigin, RefusedCrate, UnitCrate, UnitCrates, unit_crates};
 use blaze_toolchain::{Shelf, ToolchainId, ToolchainView};
-use blaze_unit_graph::{StdIs, Unit, UnitGraph, UnitKind};
+use blaze_unit_graph::{SourceError, StdIs, Unit, UnitGraph, UnitKind};
 
 use crate::{
     Corrected, Crate, Needs, Origin, PackOrigin, Packages, Place, Script, Texts, Toolchain, Tree, World, WorldError, correct_pack, implicit_bytes, implicit_key,
@@ -98,9 +98,9 @@ impl<'w, B: AsRef<[u8]>> Listed<'w, B> {
 /// footer and the content hash to the exact slice retained by the view.
 fn shelf_pack<'w>(bytes: &'w [u8], digest: [u8; 32], krate: &'w str) -> Result<PackView<'w>, WorldError<'w>> {
     if !bytes.ends_with(&digest) {
-        return Err(WorldError::Pack { krate });
+        return Err(WorldError::Pack { krate, cause: blaze_fetch::PackRefused::Digest });
     }
-    PackView::open(bytes).map_err(|_| WorldError::Pack { krate })
+    PackView::open(bytes).map_err(|cause| WorldError::Pack { krate, cause })
 }
 
 /// Opens toolchain `id` on `shelf` for `triple`, makes `graph`'s crate list over it
@@ -729,7 +729,7 @@ fn world_inner<'w, P: Packages<'w>, B: AsRef<[u8]>>(
                             let (key, kind, _) = planned_source(&mut fetch_plan, lock, unit.package, &unit.name, alloc)?;
                             let dir = stored_pack_dir(stored, row, PackOrigin::Source { key }, kind, &unit.root).ok_or_else(missing)?;
                             let seen = blaze_scope::crate_env::fetched_seen(&package.source, dir)
-                                .map_err(|_| missing())?;
+                                .map_err(|error| WorldError::RepoDir { package: &unit.name, error })?;
                             if stored.env_facts(row).seen != seen {
                                 return Err(missing());
                             }
@@ -1137,7 +1137,9 @@ fn planned_source<'w>(
 ) -> Result<(ContentId, blaze_fetch::pack::Kind, [u8; 32]), WorldError<'w>> {
     let missing = || WorldError::SourceRecord { package: name };
     if fetch_plan.is_none() {
-        let plan = blaze_fetch::plan::plan(lock, alloc).map_err(|_| missing())?;
+        let plan = blaze_fetch::plan::plan(lock, alloc).map_err(|cause| WorldError::Source(SourceError::Plan {
+            why: blaze_own::format_in!(alloc, "planning sources for {name}: {cause:?}"),
+        }))?;
         let mut keys = SourceKeys { registry: BTreeMap::new_in(alloc), git: BTreeMap::new_in(alloc) };
         for unit in plan.units.iter() {
             match unit {
@@ -1159,7 +1161,9 @@ fn planned_source<'w>(
         }
         blaze_manifest::lock::LockSource::Path => Err(missing()),
         blaze_manifest::lock::LockSource::Git { url, commit, .. } => {
-            let id = blaze_hex::decode_array::<20>(commit.as_bytes()).map_err(|_| missing())?;
+            let id = blaze_hex::decode_array::<20>(commit.as_bytes()).map_err(|cause| WorldError::Source(SourceError::Plan {
+                why: blaze_own::format_in!(alloc, "invalid Git commit for {name}: {cause}"),
+            }))?;
             let mut source = [0u8; 32];
             source.get_mut(..id.len()).ok_or_else(missing)?.copy_from_slice(&id);
             if !url.as_str().starts_with("https://") {

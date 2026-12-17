@@ -190,6 +190,26 @@ const U32: PNode = PNode::Uint(UintTy::U32);
 const U64: PNode = PNode::Uint(UintTy::U64);
 
 #[test]
+fn sign_extension_handles_empty_and_full_widths() {
+    assert_eq!(super::sign_extend(u128::MAX, 0), 0);
+    assert_eq!(super::sign_extend(1, 1), -1);
+    assert_eq!(super::sign_extend(1 << 127, 128), i128::MIN);
+}
+
+#[test]
+fn layout_reports_the_missing_type_on_each_attempt() {
+    let mut g = G::new();
+    let w = World::default();
+    let mut ls = Layouts::new_in(Global);
+    for _ in 0..2 {
+        let error = lay(&w, &mut g, &mut ls, PTy(9000)).unwrap_err();
+        assert!(matches!(error.why, Refusal::Ground(crate::BuildError::Erasure(
+            blaze_typeck::CheckError::Malformed(blaze_typeck::Malformed::TypeOrder { node: 9000, child: 9000 })
+        ))));
+    }
+}
+
+#[test]
 fn layout_resumes_at_each_unseen_field_without_regrounding_siblings() {
     let mut w = World::default();
     let fields = [F::Leaf(U8), F::Leaf(U16), F::Leaf(U32), F::Leaf(U64), F::Leaf(U16)];

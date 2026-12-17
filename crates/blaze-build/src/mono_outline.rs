@@ -11,8 +11,8 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::{Alloc, Erased, Vec, cap::Vec as CapVec};
-use crate::guarded::scratch as scratch_vec;
+use blaze_own::{Alloc, Erased, cap::Vec as CapVec};
+use crate::guarded::{Guarded, guard, scratch as scratch_vec};
 use blaze_typeck::{
     AdjustKind, BodyView, Checked, Def, Expr, ExprId, FnPtrHeader, FnSig, ItemKey, List,
     PNode, PTy, PTys, Pat, PatId, PortableTys, StableHasher, Stmt, StructBase,
@@ -138,7 +138,7 @@ pub enum MonoRegionKind {
 }
 
 /// One planned monomorphic outlined region for a generic function.
-pub struct MonoRegion<A: Allocator> {
+pub struct MonoRegion<'a> {
     /// Region ordinal within `body.owner` (`0, 1, ...`).
     pub index: u32,
     /// Deterministic, content-addressed, item-relative synthetic `ItemKey` (zero host paths,
@@ -147,7 +147,7 @@ pub struct MonoRegion<A: Allocator> {
     /// Syntactic region boundary in `body`.
     pub kind: MonoRegionKind,
     /// Concrete live-in bindings in deterministic declaration order.
-    pub live_ins: Vec<LiveIn, A>,
+    live_ins: Guarded<'a, CapVec<LiveIn>>,
     /// Concrete return type: if `ret_from_sig` is true, this is `sig.output` in `sig.types`;
     /// otherwise it is a `PTy` in `checked.types`.
     pub ret_ty: PTy,
@@ -160,6 +160,12 @@ pub struct MonoRegion<A: Allocator> {
     pub is_cold_suffix: bool,
 }
 
+impl MonoRegion<'_> {
+    pub fn live_ins(&self) -> &[LiveIn] {
+        &self.live_ins.0
+    }
+}
+
 /// Summary counters for [`plan_mono_outlines`].
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 pub struct MonoOutlineStats {
@@ -169,26 +175,30 @@ pub struct MonoOutlineStats {
 }
 
 /// Planned monomorphic regions for one generic function body.
-pub struct MonoOutlinePlan<A: Allocator> {
-    pub regions: Vec<MonoRegion<A>, A>,
+pub struct MonoOutlinePlan<'a> {
+    regions: Guarded<'a, CapVec<MonoRegion<'a>>>,
     pub stats: MonoOutlineStats,
 }
 
-impl<A: Allocator> MonoOutlinePlan<A> {
-    pub fn empty_in(alloc: A) -> Self {
-        Self { regions: Vec::new_in(alloc), stats: MonoOutlineStats::default() }
+impl<'a> MonoOutlinePlan<'a> {
+    pub fn empty_in(alloc: Alloc<'a>) -> Self {
+        Self { regions: guard(CapVec::new(), alloc), stats: MonoOutlineStats::default() }
+    }
+
+    pub fn regions(&self) -> &[MonoRegion<'a>] {
+        &self.regions.0
     }
 
     /// Finds the region index whose `BlockSuffix` covers `block`, if any.
     pub fn block_suffix(&self, block: ExprId) -> Option<usize> {
-        self.regions.iter().position(
+        self.regions().iter().position(
             |r| matches!(r.kind, MonoRegionKind::BlockSuffix { block: b, .. } if b == block),
         )
     }
 
     /// Finds the region index whose `ColdExpr` covers `expr`, if any.
     pub fn cold_expr(&self, expr: ExprId) -> Option<usize> {
-        self.regions
+        self.regions()
             .iter()
             .position(|r| matches!(r.kind, MonoRegionKind::ColdExpr { expr: e } if e == expr))
     }
@@ -219,27 +229,26 @@ pub(crate) fn lower_region<A: Allocator + Copy>(
         .parent_count
         .checked_add(sig.own_count)
         .ok_or_else(|| malformed("an outline owner's generic count past u32"))?;
-    let plan =
-        plan_mono_outlines(exec, sig, &OutlineOpts::for_generic(generic_count), alloc);
+    let erased = Erased::new(alloc);
+    let arena = erased.handle();
+    let plan = plan_mono_outlines(exec, sig, &OutlineOpts::for_generic(generic_count), arena)?;
     let region = plan
-        .regions
+        .regions()
         .get(usize::try_from(target.region_index).map_err(|_| malformed("an oversized region index"))?)
         .ok_or_else(|| malformed("a monomorphic outlined region index past the plan"))?;
     if region.key != target.region_key {
         return Err(malformed("a monomorphic outlined region with a mismatched key"));
     }
-    let erased = Erased::new(alloc);
-    let arena = erased.handle();
     let (mut params, mut inputs) = with alloc = arena {
         (
-            scratch_vec(CapVec::with_capacity(region.live_ins.len()), arena),
-            scratch_vec(CapVec::with_capacity(region.live_ins.len()), arena),
+            scratch_vec(CapVec::with_capacity(region.live_ins().len()), arena),
+            scratch_vec(CapVec::with_capacity(region.live_ins().len()), arena),
         )
     };
     let checked_types = checked.types.view();
     let scratch = subst.scratch;
     let mut signature_types = PortableTys::new_in(scratch);
-    for live in &region.live_ins {
+    for live in region.live_ins() {
         let input = copy_written(
             checked_types,
             live.ty,
@@ -341,12 +350,12 @@ pub(crate) fn outline_available(
 
 /// Analyzes the executable body and plans maximal monomorphic regions to
 /// outline from this generic function. Pure, iterative, zero hardcoded trait names.
-pub fn plan_mono_outlines<A: Allocator + Copy>(
+pub fn plan_mono_outlines<'a>(
     exec: &blaze_typeck::CheckedExecBody<'_>,
     sig: &FnSig<'_>,
     opts: &OutlineOpts<'_>,
-    alloc: A,
-) -> MonoOutlinePlan<A> {
+    alloc: Alloc<'a>,
+) -> Result<MonoOutlinePlan<'a>, BuildError> {
     let body = &exec.body();
     let checked = exec.checked();
     if opts.generic_param_count == 0
@@ -357,15 +366,14 @@ pub fn plan_mono_outlines<A: Allocator + Copy>(
         || body.exprs.is_empty()
         || !outline_available(body, checked, sig)
     {
-        return MonoOutlinePlan::empty_in(alloc);
+        return Ok(MonoOutlinePlan::empty_in(alloc));
     }
 
     let n_exprs = body.exprs.len();
     let n_pats = body.pats.len();
     let tys = checked.types.view();
     let owner = body.owner;
-    let erased = Erased::new(alloc);
-    let arena = erased.handle();
+    let arena = alloc;
     let mut reflection_items = with alloc = arena {
         scratch_vec(CapVec::from_slice(opts.reflection_items), arena)
     };
@@ -378,17 +386,15 @@ pub fn plan_mono_outlines<A: Allocator + Copy>(
 
     for (i, &pat) in body.pats.iter().enumerate() {
         if checked.pat_ty.get(i).map_or(false, |&ty| is_concrete(tys, ty, owner, alloc)) {
-            let Some(flag) = pat_concrete.get_mut(i) else { return MonoOutlinePlan::empty_in(alloc) };
+            let Some(flag) = pat_concrete.get_mut(i) else { return Ok(MonoOutlinePlan::empty_in(alloc)) };
             *flag = 1;
         }
         let Pat::Bind { ann, sub: None, .. } = pat else { continue };
         let Some(&lty) = checked.local_ty.get(i) else { continue };
         if ann.by_ref.is_none() && is_concrete(tys, lty, owner, alloc) {
-            let Ok(copy) = crate::body_lower::place::is_copy_pty(tys, lty, None, alloc) else {
-                return MonoOutlinePlan::empty_in(alloc);
-            };
+            let copy = crate::body_lower::place::is_copy_pty(tys, lty, None, alloc)?;
             let (Some(simple), Some(is_copy)) = (pat_simple_bind.get_mut(i), pat_copy.get_mut(i)) else {
-                return MonoOutlinePlan::empty_in(alloc);
+                return Ok(MonoOutlinePlan::empty_in(alloc));
             };
             *simple = 1;
             *is_copy = u8::from(copy);
@@ -408,7 +414,7 @@ pub fn plan_mono_outlines<A: Allocator + Copy>(
     while let Some((e, expanded)) = stack.pop() {
         let ix = e.ix();
         let (Some(&expr), Some(seen)) = (body.exprs.get(ix), visited.get_mut(ix)) else {
-            return MonoOutlinePlan::empty_in(alloc);
+            return Ok(MonoOutlinePlan::empty_in(alloc));
         };
         if expanded {
             with alloc = arena { postorder.push(e); }
@@ -441,11 +447,11 @@ pub fn plan_mono_outlines<A: Allocator + Copy>(
 
     for &e in postorder.iter() {
         let ix = e.ix();
-        let Some(&expr) = body.exprs.get(ix) else { return MonoOutlinePlan::empty_in(alloc) };
+        let Some(&expr) = body.exprs.get(ix) else { return Ok(MonoOutlinePlan::empty_in(alloc)) };
 
         // Record address-taken & mutated locals across the body.
         if record_pat_effects(&mut roots, checked, e, expr, &mut pat_borrowed, &mut pat_mutated).is_none() {
-            return MonoOutlinePlan::empty_in(alloc);
+            return Ok(MonoOutlinePlan::empty_in(alloc));
         }
 
         // Compute children stats.
@@ -470,7 +476,7 @@ pub fn plan_mono_outlines<A: Allocator + Copy>(
         let (Some(count), Some(returns), Some(concrete)) =
             (expr_size.get_mut(ix), expr_has_return.get_mut(ix), expr_concrete.get_mut(ix))
         else {
-            return MonoOutlinePlan::empty_in(alloc);
+            return Ok(MonoOutlinePlan::empty_in(alloc));
         };
         *count = size;
         *returns = u8::from(has_ret);
@@ -536,7 +542,7 @@ pub fn plan_mono_outlines<A: Allocator + Copy>(
             for split in (split..=stmt_ids.len()).take(MAX_REGION_PROBES) {
                 // Must have at least one statement or a non-empty tail, and enough concrete work.
                 let (Some(prefix), Some(suffix)) = (stmt_ids.get(..split), stmt_ids.get(split..)) else {
-                    return MonoOutlinePlan::empty_in(alloc);
+                    return Ok(MonoOutlinePlan::empty_in(alloc));
                 };
                 let mut suffix_exprs = tail.and_then(|t| expr_size.get(t.ix()).copied()).unwrap_or(0);
                 for &sid in suffix {
@@ -586,11 +592,11 @@ pub fn plan_mono_outlines<A: Allocator + Copy>(
                         body,
                         checked,
                         sig,
-                        &live_ins,
+                        &live_ins.0,
                         sig.output,
                         true,
                         alloc,
-                    ) else {
+                    )? else {
                         continue;
                     };
                     for (flag, &included) in covered.iter_mut().zip(suffix_set.iter()) {
@@ -598,7 +604,7 @@ pub fn plan_mono_outlines<A: Allocator + Copy>(
                     }
                     plan.stats.outlined_regions += 1;
                     plan.stats.total_exprs_outlined += suffix_exprs;
-                    plan.regions.push(MonoRegion {
+                    with alloc = arena { plan.regions.0.push(MonoRegion {
                         index: region_index,
                         key,
                         kind: MonoRegionKind::BlockSuffix { block: body.root, split_stmt: split },
@@ -607,7 +613,7 @@ pub fn plan_mono_outlines<A: Allocator + Copy>(
                         ret_from_sig: true,
                         expr_count: suffix_exprs,
                         is_cold_suffix: false,
-                    });
+                    }); }
                     break;
                 }
             }
@@ -623,7 +629,7 @@ pub fn plan_mono_outlines<A: Allocator + Copy>(
         if covered.get(ix) != Some(&0) || expr_concrete.get(ix) != Some(&1) || e == body.root {
             continue;
         }
-        let Some(&expr_count) = expr_size.get(ix) else { return MonoOutlinePlan::empty_in(alloc) };
+        let Some(&expr_count) = expr_size.get(ix) else { return Ok(MonoOutlinePlan::empty_in(alloc)) };
         if expr_count < opts.min_cold_stmts {
             continue;
         }
@@ -653,7 +659,7 @@ pub fn plan_mono_outlines<A: Allocator + Copy>(
         }
 
         // Collect outer `Copy` concrete live-ins (never borrowed outside, never mutated).
-        let mut live_ins: Vec<LiveIn, A> = Vec::new_in(alloc);
+        let mut live_ins = guard(CapVec::new(), arena);
         let mut ok = true;
         for (p, &used) in sub_used.iter().enumerate() {
             if used == 0 || sub_declared.get(p) == Some(&1) {
@@ -668,10 +674,10 @@ pub fn plan_mono_outlines<A: Allocator + Copy>(
                 break;
             }
             let (Ok(id), Some(&ty)) = (u32::try_from(p), checked.local_ty.get(p)) else {
-                return MonoOutlinePlan::empty_in(alloc);
+                return Ok(MonoOutlinePlan::empty_in(alloc));
             };
-            live_ins.push(LiveIn { pat: PatId(id), ty, is_copy: true });
-            if !matches!(u32::try_from(live_ins.len()), Ok(len) if len <= opts.max_live_ins) {
+            with alloc = arena { live_ins.0.push(LiveIn { pat: PatId(id), ty, is_copy: true }); }
+            if !matches!(u32::try_from(live_ins.0.len()), Ok(len) if len <= opts.max_live_ins) {
                 ok = false;
                 break;
             }
@@ -688,11 +694,11 @@ pub fn plan_mono_outlines<A: Allocator + Copy>(
             body,
             checked,
             sig,
-            &live_ins,
+            &live_ins.0,
             ety,
             false,
             alloc,
-        ) else {
+        )? else {
             continue;
         };
         for (flag, &included) in covered.iter_mut().zip(sub_set.iter()) {
@@ -701,7 +707,7 @@ pub fn plan_mono_outlines<A: Allocator + Copy>(
         plan.stats.outlined_regions += 1;
         plan.stats.cold_regions += 1;
         plan.stats.total_exprs_outlined = plan.stats.total_exprs_outlined.saturating_add(expr_count);
-        plan.regions.push(MonoRegion {
+        with alloc = arena { plan.regions.0.push(MonoRegion {
             index: region_index,
             key,
             kind: MonoRegionKind::ColdExpr { expr: e },
@@ -710,10 +716,10 @@ pub fn plan_mono_outlines<A: Allocator + Copy>(
             ret_from_sig: false,
             expr_count,
             is_cold_suffix: true,
-        });
+        }); }
     }
 
-    plan
+    Ok(plan)
 }
 
 /// Visit the expressions whose temporaries belong to the enclosing let scope.
@@ -1475,7 +1481,7 @@ fn parameter_drops_preserved(params: &[PatId], pat_copy: &[u8], in_live: &[u8]) 
 }
 
 #[expect(clippy::too_many_arguments, reason = "pure sans-IO live-in & drop-order validator")]
-fn collect_root_suffix_live_ins<A: Allocator + Copy>(
+fn collect_root_suffix_live_ins<'a>(
     body: &BodyView<'_>,
     checked: &Checked<'_>,
     prefix_stmts: &[blaze_typeck::StmtId],
@@ -1487,11 +1493,10 @@ fn collect_root_suffix_live_ins<A: Allocator + Copy>(
     pat_borrowed: &[u8],
     pat_mutated: &[u8],
     max_live_ins: u32,
-    alloc: A,
-) -> Option<Vec<LiveIn, A>> {
+    alloc: Alloc<'a>,
+) -> Option<Guarded<'a, CapVec<LiveIn>>> {
     // Track declaration order of all outer bindings (params first, then prefix `let` statements).
-    let erased = Erased::new(alloc);
-    let arena = erased.handle();
+    let arena = alloc;
     let mut decl_order = scratch_vec(CapVec::<PatId>::new(), arena);
     let mut prefix_stmt_of = with alloc = arena { scratch_vec(CapVec::from_elem(None, body.pats.len()), arena) };
 
@@ -1511,7 +1516,7 @@ fn collect_root_suffix_live_ins<A: Allocator + Copy>(
     }
 
     // Collect live-ins in declaration order.
-    let mut live_ins: Vec<LiveIn, A> = Vec::new_in(alloc);
+    let mut live_ins = guard(CapVec::new(), arena);
     let mut in_live = with alloc = arena { scratch_vec(CapVec::from_elem(0u8, body.pats.len()), arena) };
     let mut earliest_non_copy_prefix_stmt: Option<usize> = None;
 
@@ -1548,9 +1553,9 @@ fn collect_root_suffix_live_ins<A: Allocator + Copy>(
                 }
             }
         }
-        live_ins.push(LiveIn { pat: p, ty: *checked.local_ty.get(ix)?, is_copy });
+        with alloc = arena { live_ins.0.push(LiveIn { pat: p, ty: *checked.local_ty.get(ix)?, is_copy }); }
         *in_live.get_mut(ix)? = 1;
-        if !matches!(u32::try_from(live_ins.len()), Ok(len) if len <= max_live_ins) {
+        if !matches!(u32::try_from(live_ins.0.len()), Ok(len) if len <= max_live_ins) {
             return None;
         }
     }
@@ -1611,7 +1616,7 @@ fn hash_ast_region_key<A: Allocator + Copy>(
     ret_ty: PTy,
     ret_from_sig: bool,
     alloc: A,
-) -> Option<ItemKey> {
+) -> Result<Option<ItemKey>, BuildError> {
     let erased = blaze_own::Erased::new(alloc);
     let mut lo = StableHasher::new(MONO_OUTLINE_DOMAIN_LO);
     let mut hi = StableHasher::new(MONO_OUTLINE_DOMAIN_HI);
@@ -1623,7 +1628,7 @@ fn hash_ast_region_key<A: Allocator + Copy>(
             MonoRegionKind::BlockSuffix { block, split_stmt } => {
                 h.tag(1);
                 h.u32(block.0);
-                let Ok(split) = u32::try_from(split_stmt) else { return None };
+                let Ok(split) = u32::try_from(split_stmt) else { return Ok(None) };
                 h.u32(split);
             }
             MonoRegionKind::ColdExpr { expr } => {
@@ -1631,23 +1636,24 @@ fn hash_ast_region_key<A: Allocator + Copy>(
                 h.u32(expr.0);
             }
         }
-        let Ok(count) = u32::try_from(live_ins.len()) else { return None };
+        let Ok(count) = u32::try_from(live_ins.len()) else { return Ok(None) };
         h.u32(count);
         for li in live_ins {
             h.u32(li.pat.0);
             h.tag(u8::from(li.is_copy));
-            let digest = type_id_hash(li.ty, tys, erased.handle()).ok()?;
+            let digest = type_id_hash(li.ty, tys, erased.handle())?;
             h.u128(digest);
         }
         let ret_table: PTys<'_> = if ret_from_sig { sig.types } else { tys };
-        let digest = type_id_hash(ret_ty, ret_table, erased.handle()).ok()?;
+        let digest = type_id_hash(ret_ty, ret_table, erased.handle())?;
         h.u128(digest);
         // Hash structural expression range counts & spans (item-relative, zero host paths).
         match kind {
             MonoRegionKind::BlockSuffix { block, split_stmt } => {
-                let Expr::Block { stmts, tail, .. } = *body.exprs.get(block.ix())? else { return None };
-                let suffix = crate::checked_lookup::list(body.stmt_lists, stmts)?.get(split_stmt..)?;
-                let Ok(count) = u32::try_from(suffix.len()) else { return None };
+                let Some(&Expr::Block { stmts, tail, .. }) = body.exprs.get(block.ix()) else { return Ok(None) };
+                let Some(suffix) = crate::checked_lookup::list(body.stmt_lists, stmts)
+                    .and_then(|list| list.get(split_stmt..)) else { return Ok(None) };
+                let Ok(count) = u32::try_from(suffix.len()) else { return Ok(None) };
                 h.u32(count);
                 for &sid in suffix {
                     h.u32(sid.0);
@@ -1668,7 +1674,7 @@ fn hash_ast_region_key<A: Allocator + Copy>(
             }
         }
     }
-    Some(ItemKey(u128::from(lo.finish()) | (u128::from(hi.finish()) << 64)))
+    Ok(Some(ItemKey(u128::from(lo.finish()) | (u128::from(hi.finish()) << 64))))
 }
 
 #[cfg(test)]

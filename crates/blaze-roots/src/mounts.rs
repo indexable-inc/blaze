@@ -95,14 +95,12 @@ impl<'g> Mounts<'g> {
     /// are taken lexically (lib.rs); the longest mount covering the result wins.
     pub fn resolve<A: Allocator>(&self, path: &[u8], most: u32, out: &mut Vec<u8, A>) -> Result<RootId, Unmounted> {
         out.clear();
-        if core::str::from_utf8(path).is_err() {
-            return Err(Unmounted::Path(PathError::NotUtf8));
-        }
+        core::str::from_utf8(path).map_err(PathError::NotUtf8).map_err(Unmounted::Path)?;
         if path.first() != Some(&b'/') {
             let cwd = self.cwd.ok_or(Unmounted::NoCwd)?;
-            push_segments(cwd, out, Vec::truncate).map_err(Unmounted::Path)?;
+            push_segments(cwd, out, Vec::truncate, Vec::try_extend_from_slice).map_err(Unmounted::Path)?;
         }
-        push_segments(path, out, Vec::truncate).map_err(Unmounted::Path)?;
+        push_segments(path, out, Vec::truncate, Vec::try_extend_from_slice).map_err(Unmounted::Path)?;
         let mut best: Option<(usize, RootId)> = None;
         for mount in self.mounts {
             let inner = mount.spelling.strip_prefix(b"/").ok_or(Unmounted::Outside)?;

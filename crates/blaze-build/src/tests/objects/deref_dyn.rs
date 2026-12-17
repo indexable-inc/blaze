@@ -239,7 +239,9 @@ fn dyn_deref_dispatches_via_vtable_and_records_object_read() {
     let adts = DerefAdts { w: &dw.w, lits: &lits, deref_fn: dw.deref_fn, deref_mut_fn: dw.deref_mut_fn, tracked_deref: false };
 
     let mut rsubst = Subst { args: &[], ground: &mut ground, scratch: Alloc::global() };
-    let reads_before = crate::object_reads(&view, &checked, &mut rsubst, &adts, Global).expect("object_reads before");
+    let reads_before = with alloc = Alloc::global() {
+        crate::guarded::scratch(crate::object_reads(&view, &checked, &mut rsubst, &adts).expect("object_reads before"), alloc)
+    };
     assert_eq!(
         reads_before.as_slice(),
         &[ObjectRead::Call { principal: dw.sub_deref, method: dw.deref_fn, slot: 0 }],
@@ -268,7 +270,9 @@ fn dyn_deref_dispatches_via_vtable_and_records_object_read() {
     methods.insert(0, ObjectMethod { item: dummy, dispatch: MethodDispatch::Direct });
     let adts_after = DerefAdts { w: &dw.w, lits: &lits, deref_fn: dw.deref_fn, deref_mut_fn: dw.deref_mut_fn, tracked_deref: false };
     let mut rsubst2 = Subst { args: &[], ground: &mut ground, scratch: Alloc::global() };
-    let reads_after = crate::object_reads(&view, &checked, &mut rsubst2, &adts_after, Global).expect("object_reads after");
+    let reads_after = with alloc = Alloc::global() {
+        crate::guarded::scratch(crate::object_reads(&view, &checked, &mut rsubst2, &adts_after).expect("object_reads after"), alloc)
+    };
     assert_eq!(
         reads_after.as_slice(),
         &[ObjectRead::Call { principal: dw.sub_deref, method: dw.deref_fn, slot: 1 }],

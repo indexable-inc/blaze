@@ -320,19 +320,23 @@ fn node<A: Allocator>(tys: PTys<'_>, t: PTy, out: &mut String<A>, seq: &mut Vec<
         }
         PNode::ConstValue { ty, bits } => {
             let kind = *tys.get(ty).ok_or(past)?;
+            let format_error = |fmt::Error| TypeNameError::NotGround {
+                ty: t,
+                what: "a constant argument that could not be formatted",
+            };
             if kind == PNode::Bool {
                 out.push_str(if bits != 0 { "true" } else { "false" });
             } else if matches!(kind, PNode::Uint(_)) {
-                let _ = write!(out, "{bits}");
+                write!(out, "{bits}").map_err(format_error)?;
             } else if let PNode::Int(i) = kind {
                 let shift = 128 - int_bits(i);
                 let v = i128::from_le_bytes((bits << shift).to_le_bytes()) >> shift;
-                let _ = write!(out, "{v}");
+                write!(out, "{v}").map_err(format_error)?;
             } else if kind == PNode::Char {
                 let invalid = || TypeNameError::NotGround { ty: t, what: "a `char` const argument that is not a char" };
                 let scalar = u32::try_from(bits).map_err(|_| invalid())?;
                 let c = char::from_u32(scalar).ok_or_else(invalid)?;
-                let _ = write!(out, "'{}'", c.escape_debug());
+                write!(out, "'{}'", c.escape_debug()).map_err(format_error)?;
             } else {
                 return not("a const argument of an enum type (`adt_const_params`)");
             }

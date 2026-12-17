@@ -62,21 +62,30 @@ fn fatal(args: fmt::Arguments<'_>) -> ! {
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     {
         use core::fmt::Write;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        use blaze_sys::posix::signal::abort;
+        #[cfg(windows)]
+        use blaze_sys::windows::{console::{StdStream, std_handle}, threading::abort};
 
-        struct Stderr;
+        struct Stderr {
+            #[cfg(windows)]
+            handle: blaze_sys::windows::Handle,
+        }
         impl Write for Stderr {
             fn write_str(&mut self, text: &str) -> fmt::Result {
-                #[cfg(windows)]
-                let handle = {
-                    use blaze_sys::windows::console::{StdStream, std_handle};
-                    std_handle(StdStream::Error).map_err(|_| fmt::Error)?.ok_or(fmt::Error)?
-                };
                 let mut bytes = text.as_bytes();
                 while !bytes.is_empty() {
                     #[cfg(windows)]
-                    let written = blaze_sys::windows::fs::write_file_sync(handle, bytes);
+                    let written = blaze_sys::windows::fs::write_file_sync(self.handle, bytes);
                     #[cfg(any(target_os = "linux", target_os = "macos"))]
-                    let written = blaze_sys::posix::io::write(blaze_sys::Fd::STDERR, bytes);
+                    let written = {
+                        // Retry one interrupted write without allowing a signal storm to delay abort.
+                        let write = || blaze_sys::posix::io::write(blaze_sys::Fd::STDERR, bytes);
+                        match write() {
+                            Err(blaze_sys::Errno::Intr) => write(),
+                            result => result,
+                        }
+                    };
                     match written {
                         Ok(0) | Err(_) => return Err(fmt::Error),
                         Ok(n) => bytes = bytes.get(n..).ok_or(fmt::Error)?,
@@ -85,12 +94,17 @@ fn fatal(args: fmt::Arguments<'_>) -> ! {
                 Ok(())
             }
         }
-        // A detached or broken stderr must not prevent termination.
-        let _ = writeln!(Stderr, "{args}");
-        #[cfg(windows)]
-        blaze_sys::windows::threading::abort();
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        blaze_sys::posix::signal::abort();
+        // A detached or broken stderr must not prevent termination or recurse into fatal.
+        let mut stderr = Stderr {
+            #[cfg(windows)]
+            handle: match std_handle(StdStream::Error) {
+                Ok(Some(handle)) => handle,
+                Ok(None) | Err(_) => abort(),
+            },
+        };
+        match writeln!(stderr, "{args}") {
+            Ok(()) | Err(fmt::Error) => abort(),
+        }
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
@@ -334,9 +348,13 @@ impl Meta {
         // Forgotten Queued values can accumulate without consuming memory.
         // Once saturated, keep reporting waiters until retirement so the graph
         // never reuses a holder slot with forgotten rows still pointing at it.
-        let _ = self.waiting.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+        let result = self.waiting.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
             if n == u32::MAX { None } else { n.checked_sub(1) }
         });
+        match result {
+            Ok(_) | Err(u32::MAX) => {}
+            Err(count) => fatal(format_args!("blaze-lock: {} ended a wait with count {count}", self.name)),
+        }
     }
 
     /// Stamps the calling thread as the exclusive holder.

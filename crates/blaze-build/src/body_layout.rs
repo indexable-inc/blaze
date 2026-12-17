@@ -10,7 +10,7 @@ use blaze_emit::opt::direct_isel::{DirectIselOpts, DirectIselOut};
 use blaze_lir::builder::{AsmOperand, AsmPiece, MemAttrs, Param, RegKind, Sink, Variadic};
 use blaze_lir::func::{AsmOperandKind, AsmPieceRec, AsmRec, Conv, FnAttrs, RefKind, SlotId};
 use blaze_lir::{Builder, Flags, Ty, Value as Ssa, VerifiedFunc};
-use blaze_own::Alloc;
+use blaze_own::{Alloc, DropWith};
 use blaze_own::cap::Vec as CapVec;
 use blaze_tier::{Emitted, Named, Names, Outside, RoutinePlaces};
 use blaze_typeck::typed_body::{
@@ -23,7 +23,7 @@ use blaze_typeck::{Adt, AdtKind, BodyView, Checked, FnSig, ItemKey, LangItem, PN
 use crate::abi_split_result::{self, Boundary, SplitColdVariantAbi, SplitColdVariantPlan, Transport};
 use crate::drop_lower::{self, DropAnalysis};
 use crate::body_lower::{CalleeTarget, DirectAirLowering, LowerEntry, LoweredAir, lower_checked_direct};
-use crate::guarded::guard;
+use crate::guarded::{Guarded, guard, scratch as scratch_vec};
 use crate::instance::{PtyMap, ground};
 use crate::intrinsics::target::{self, Target};
 use crate::intrinsics::{self, Arg, Call, GenericArg, IntrinsicCx, IntrinsicError, Out, VaListAbi, Which};
@@ -193,7 +193,7 @@ impl<'b, A: Allocator + Copy> DirectStage<'b, A> {
         adts: &dyn Adts,
         coroutine: Option<AirCoroutine>,
         slots: Option<CoroutineSlotMap<'b>>,
-        slot_locals_out: Option<&mut Vec<(u32, Local), A>>,
+        slot_locals_out: Option<&mut CapVec<(u32, Local)>>,
         scratch: Alloc<'_>,
         alloc: A,
     ) -> Result<AirStageB<A>, BuildError> {
@@ -221,9 +221,8 @@ pub fn build_air_stage_b<A: Allocator + Copy>(
 pub(crate) fn build_owned_coroutine<A: Allocator + Copy>(
     air: &LoweredAir<A>, subst: &mut Subst<'_, '_>, adts: &dyn Adts,
     coroutine: AirCoroutine, slots: Option<CoroutineSlotMap<'_>>,
-    locals: &mut Vec<(u32, Local), A>, alloc: A,
+    locals: &mut CapVec<(u32, Local)>, scratch: Alloc<'_>, alloc: A,
 ) -> Result<AirStageB<A>, BuildError> {
-    let scratch = subst.scratch;
     let mut cx = LowerCx::owned(air, subst, adts, Some(coroutine), alloc)?;
     cx.coroutine_slots = slots;
     materialize_air_stage_b(cx, Some(locals), alloc, scratch)
@@ -231,7 +230,7 @@ pub(crate) fn build_owned_coroutine<A: Allocator + Copy>(
 
 fn materialize_air_stage_b<A: Allocator + Copy>(
     mut cx: LowerCx<'_, '_, '_, A>,
-    slot_locals_out: Option<&mut Vec<(u32, Local), A>>,
+    slot_locals_out: Option<&mut CapVec<(u32, Local)>>,
     alloc: A,
     scratch: Alloc<'_>,
 ) -> Result<AirStageB<A>, BuildError> {
@@ -246,9 +245,11 @@ fn materialize_air_stage_b<A: Allocator + Copy>(
                     // Reconstruction cannot unwind or run user code.
                     let affected = cx.drops.flags().affected;
                     if let Some(&range) = affected.get(dest.index()) {
-                        cx.split_flags.extend_from_slice(affected);
-                        cx.split_flags.resize(reply.index(), blaze_typeck::typed_body::Range::EMPTY);
-                        cx.split_flags.push(range);
+                        with alloc = cx.layout_cx.scratch {
+                            cx.work.0.split_flags.extend_from_slice(affected);
+                            cx.work.0.split_flags.resize(reply.index(), blaze_typeck::typed_body::Range::EMPTY);
+                            cx.work.0.split_flags.push(range);
+                        }
                     }
                 }
                 let hints = LoweringHints { root_places: None, ..cx.hints };
@@ -259,7 +260,7 @@ fn materialize_air_stage_b<A: Allocator + Copy>(
         lower_lowering_to_b_with_allocator(body, cx.hints, &mut cx, opts, alloc, scratch)
     };
     if let Some(out) = slot_locals_out {
-        out.extend_from_slice(&cx.local_slots);
+        with alloc = scratch { out.extend_from_slice(&cx.work.0.local_slots); }
     }
     if let Some(error) = cx.failure {
         return Err(error);
@@ -600,12 +601,12 @@ struct DirectHints<'b, A: Allocator> {
     drop_answers: PtyMap<bool, A>,
 }
 
-enum ArrayLiteralTys<'b, A: Allocator> {
+enum ArrayLiteralTys<'b, 'g> {
     Direct(&'b [u64]),
-    Collected(blaze_own::Vec<u64, A>),
+    Collected(Guarded<'g, CapVec<u64>>),
 }
 
-pub(super) fn mark_array_ty<A: Allocator>(bits: &mut blaze_own::Vec<u64, A>, ty: AirTy) {
+pub(super) fn mark_array_ty(bits: &mut CapVec<u64>, ty: AirTy) using alloc: Alloc<'_> {
     let word = ty.index() / 64;
     let mask = 1u64 << (ty.0 % 64);
     if let Some(slot) = bits.get_mut(word) {
@@ -613,6 +614,37 @@ pub(super) fn mark_array_ty<A: Allocator>(bits: &mut blaze_own::Vec<u64, A>, ty:
     } else {
         bits.resize(word, 0);
         bits.push(mask);
+    }
+}
+
+struct LayoutScratch {
+    split_flags: CapVec<blaze_typeck::typed_body::Range>,
+    rest_cursors: CapVec<(u32, u32)>,
+    local_slots: CapVec<(u32, Local)>,
+    // Indexed by the full ground instance, not by the per-call AIR callee row.
+    ref_tracks_caller: CapVec<Option<bool>>,
+    field_types: CapVec<PTy>,
+    fields: CapVec<FieldLayout>,
+    variants: CapVec<core::ops::Range<usize>>,
+    tags: CapVec<u128>,
+    discriminants: CapVec<u128>,
+    unsize_copies: CapVec<UnsizeCopy>,
+    box_drop_calls: CapVec<BoxDropCall>,
+}
+
+impl DropWith<Alloc<'_>> for LayoutScratch {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.split_flags.drop_with(alloc);
+        self.rest_cursors.drop_with(alloc);
+        self.local_slots.drop_with(alloc);
+        self.ref_tracks_caller.drop_with(alloc);
+        self.field_types.drop_with(alloc);
+        self.fields.drop_with(alloc);
+        self.variants.drop_with(alloc);
+        self.tags.drop_with(alloc);
+        self.discriminants.drop_with(alloc);
+        self.unsize_copies.drop_with(alloc);
+        self.box_drop_calls.drop_with(alloc);
     }
 }
 
@@ -626,7 +658,7 @@ struct LowerCx<'b, 'g, 't, A: Allocator + Copy> {
     witness_params: u32,
     ground_types: &'b [PTy],
     ground_to_air: PtyMap<AirTy, A>,
-    array_literal_tys: ArrayLiteralTys<'b, A>,
+    array_literal_tys: ArrayLiteralTys<'b, 'g>,
     air_refs: &'b [ItemKey],
     callees: &'b [CalleeTarget],
     layout_cx: LayoutCx<'g, 't>,
@@ -636,29 +668,18 @@ struct LowerCx<'b, 'g, 't, A: Allocator + Copy> {
     drop_answers: PtyMap<bool, A>,
     drops: DropAnalysis<A>,
     transport: Option<Transport<A>>,
-    split_flags: Vec<blaze_typeck::typed_body::Range, A>,
+    work: Guarded<'g, LayoutScratch>,
     adts: &'g dyn Adts,
     coroutine: Option<AirCoroutine>,
     coroutine_slots: Option<CoroutineSlotMap<'b>>,
-    rest_cursors: Vec<(u32, u32), A>,
-    local_slots: Vec<(u32, Local), A>,
     refs: Vec<Instance, A>,
     ref_slots: crate::instance::IndexSlots<A>,
-    // Indexed by the full ground instance, not by the per-call AIR callee row.
-    ref_tracks_caller: Vec<Option<bool>, A>,
     statics: Vec<ItemKey, A>,
     static_slots: crate::instance::IndexSlots<A>,
     thread_locals: Vec<ItemKey, A>,
     thread_local_slots: crate::instance::IndexSlots<A>,
     vtables: Vec<crate::vtable::VtableRef, A>,
     vtable_slots: crate::instance::IndexSlots<A>,
-    field_types: Vec<PTy, A>,
-    fields: Vec<FieldLayout, A>,
-    variants: Vec<core::ops::Range<usize>, A>,
-    tags: Vec<u128, A>,
-    discriminants: Vec<u128, A>,
-    unsize_copies: Vec<UnsizeCopy, A>,
-    box_drop_calls: Vec<BoxDropCall, A>,
     failure: Option<BuildError>,
 }
 
@@ -730,14 +751,14 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
                     let index = u32::try_from(idx).map_err(|_| BuildError::Malformed { what: "an AIR type index past u32" })?;
                     ground_to_air.set(ty, AirTy(index));
                 }
-                let mut array_literal_tys = blaze_own::Vec::new_in(alloc);
+                let mut array_literal_tys = guard(CapVec::new(), scratch);
                 let view = air.body.view();
                 for index in 0..view.stmt_len() {
                     if let StmtKind::Assign {
                         value: Value::Aggregate { kind: AggregateKind::Array, ty, .. },
                         ..
                     } = view.statement_at(index).kind {
-                        mark_array_ty(&mut array_literal_tys, ty);
+                        with alloc = scratch { mark_array_ty(&mut array_literal_tys.0, ty); }
                     }
                 }
                 (
@@ -777,28 +798,30 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
             drop_answers,
             drops,
             transport: None,
-            split_flags: Vec::new_in(alloc),
+            work: guard(LayoutScratch {
+                split_flags: CapVec::new(),
+                rest_cursors: CapVec::new(),
+                local_slots: CapVec::new(),
+                ref_tracks_caller: CapVec::new(),
+                field_types: CapVec::new(),
+                fields: CapVec::new(),
+                variants: CapVec::new(),
+                tags: CapVec::new(),
+                discriminants: CapVec::new(),
+                unsize_copies: CapVec::new(),
+                box_drop_calls: CapVec::new(),
+            }, scratch),
             adts,
             coroutine,
             coroutine_slots,
-            rest_cursors: Vec::new_in(alloc),
-            local_slots: Vec::new_in(alloc),
             refs: Vec::new_in(alloc),
             ref_slots: crate::instance::IndexSlots::new_in(alloc),
-            ref_tracks_caller: Vec::new_in(alloc),
             statics: Vec::new_in(alloc),
             static_slots: crate::instance::IndexSlots::new_in(alloc),
             thread_locals: Vec::new_in(alloc),
             thread_local_slots: crate::instance::IndexSlots::new_in(alloc),
             vtables: Vec::new_in(alloc),
             vtable_slots: crate::instance::IndexSlots::new_in(alloc),
-            field_types: Vec::new_in(alloc),
-            fields: Vec::new_in(alloc),
-            variants: Vec::new_in(alloc),
-            tags: Vec::new_in(alloc),
-            discriminants: Vec::new_in(alloc),
-            unsize_copies: Vec::new_in(alloc),
-            box_drop_calls: Vec::new_in(alloc),
             failure: None,
         })
     }
@@ -929,9 +952,7 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
                 expr: None,
                 name: "panic_location",
             })?;
-            let ty = self.layout_cx.ground.intern(PNode::Adt(adt, List::EMPTY)).map_err(|_| {
-                BuildError::Malformed { what: "the caller location ground type table is full" }
-            })?;
+            let ty = self.layout_cx.ground.intern(PNode::Adt(adt, List::EMPTY)).map_err(BuildError::Erasure)?;
             let layout = self.layouts.of(ty, &mut self.layout_cx).map_err(crate::shims::layout_error)?;
             Ok((layout, site))
         })();
@@ -1004,13 +1025,18 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
     fn ground_box_pointer_offset(&mut self, ground: PTy, ty: AirTy) -> Result<u64, StageBError> {
         let bad = || StageBError::Layout { ty };
         let ground_types = self.layout_cx.ground.view();
-        let PNode::Adt(item, _) = ground_types.node(ground).map_err(|_| bad())? else {
+        let PNode::Adt(item, _) = ground_types.node(ground).map_err(|cause| {
+            self.failure = Some(BuildError::Erasure(cause));
+            bad()
+        })? else {
             return Err(bad());
         };
         if self.adts.lang_adt(LangItem::OwnedBox) != Some(item) {
             return Err(bad());
         }
-        crate::shims::box_pointer_offset(ground, &mut self.layouts, &mut self.layout_cx, &mut self.field_types)
+        with alloc = self.layout_cx.scratch {
+            crate::shims::box_pointer_offset(ground, &mut self.layouts, &mut self.layout_cx, &mut self.work.0.field_types)
+        }
             .map_err(|error| {
                 self.failure = Some(error);
                 bad()
@@ -1073,7 +1099,7 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
             return Ok(place);
         }
         self.refs.push(instance);
-        self.ref_tracks_caller.push(None);
+        with alloc = self.layout_cx.scratch { self.work.0.ref_tracks_caller.push(None); }
         self.ref_slots.record_push(&self.refs, reference, hash, |&row| {
             crate::instance::hash_instance(row)
         });
@@ -1084,7 +1110,7 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
     // each tracked call still gets its own source location.
     fn reference_tracks_caller(&mut self, reference: u32) -> Result<bool, BuildError> {
         let index = u32_to_usize(reference);
-        let slot = self.ref_tracks_caller.get_mut(index).ok_or(BuildError::Malformed {
+        let slot = self.work.0.ref_tracks_caller.get_mut(index).ok_or(BuildError::Malformed {
             what: "a caller tracking index past the reference table",
         })?;
         if let Some(tracked) = *slot {
@@ -1099,9 +1125,7 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
     }
 
     fn ground_node(&self, ty: PTy) -> Result<PNode, BuildError> {
-        self.layout_cx.ground.view().node(ty).map_err(|_| BuildError::Malformed {
-            what: "an AIR type outside the ground table",
-        })
+        self.layout_cx.ground.view().node(ty).map_err(BuildError::Erasure)
     }
 
     fn object_principal(&self, ty: PTy) -> Result<Option<(ItemKey, List)>, BuildError> {
@@ -1109,7 +1133,9 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
             return Ok(None);
         };
         let view = self.layout_cx.ground.view();
-        let first = view.list(predicates).ok().and_then(|list| list.first()).copied()
+        let first = view.list(predicates)
+            .map_err(BuildError::Erasure)?
+            .first().copied()
             .ok_or(BuildError::Malformed { what: "a trait object without ground predicates" })?;
         let PNode::ExTrait(item, args) = self.ground_node(first)? else { return Ok(None) };
         Ok(Some((item, args)))
@@ -1129,9 +1155,7 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
 
     fn dynamic_method(&mut self, instance: Instance) -> Result<Option<WitnessPlan>, BuildError> {
         let view = self.layout_cx.ground.view();
-        let Some(&receiver) = view.list(instance.args).map_err(|_| BuildError::Malformed {
-            what: "an AIR callee with invalid type arguments",
-        })?.first() else {
+        let Some(&receiver) = view.list(instance.args).map_err(BuildError::Erasure)?.first() else {
             return Ok(None);
         };
         let Some((principal, _)) = self.object_principal(receiver)? else {
@@ -1237,12 +1261,12 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
     fn ground_unsize_pointer(
         &mut self, mut from: PTy, mut to: PTy,
     ) -> Result<(u64, u64, PTy, PTy), BuildError> {
-        let mut source_fields = Vec::new_in(self.layouts.alloc());
-        let mut dest_fields = Vec::new_in(self.layouts.alloc());
+        let mut source_fields = scratch_vec(CapVec::new(), self.layout_cx.scratch);
+        let mut dest_fields = scratch_vec(CapVec::new(), self.layout_cx.scratch);
         let mut source_pointer = 0u64;
         let mut dest_pointer = 0u64;
         let mut in_pointee = false;
-        self.unsize_copies.clear();
+        self.work.0.unsize_copies.clear();
         for _ in 0..32 {
             let source = self.ground_node(from)?;
             let dest = self.ground_node(to)?;
@@ -1265,8 +1289,12 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
                     let layout_error = crate::shims::layout_error;
                     let source_id = self.layouts.of(from, &mut self.layout_cx).map_err(layout_error)?;
                     let dest_id = self.layouts.of(to, &mut self.layout_cx).map_err(layout_error)?;
-                    self.layouts.field_types(from, &mut self.layout_cx, &mut source_fields).map_err(layout_error)?;
-                    self.layouts.field_types(to, &mut self.layout_cx, &mut dest_fields).map_err(layout_error)?;
+                    with alloc = self.layout_cx.scratch {
+                        self.layouts.field_types(from, &mut self.layout_cx, &mut source_fields)
+                    }.map_err(layout_error)?;
+                    with alloc = self.layout_cx.scratch {
+                        self.layouts.field_types(to, &mut self.layout_cx, &mut dest_fields)
+                    }.map_err(layout_error)?;
                     if source_fields.len() != dest_fields.len() {
                         return Err(BuildError::Malformed { what: "an AIR unsizing with unequal struct field counts" });
                     }
@@ -1287,11 +1315,12 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
                         let source_offset = self.layouts.field_offset(source_id, field).ok_or_else(missing)?;
                         let dest_offset = self.layouts.field_offset(dest_id, field).ok_or_else(missing)?;
                         if source == dest {
-                            self.unsize_copies.push(UnsizeCopy {
+                            let copy = UnsizeCopy {
                                 source: source_pointer + source_offset,
                                 dest: dest_pointer + dest_offset,
                                 size: source_size,
-                            });
+                            };
+                            with alloc = self.layout_cx.scratch { self.work.0.unsize_copies.push(copy); }
                         } else if unsized_field.replace((source, dest, source_offset, dest_offset)).is_some() {
                             return Err(BuildError::UnsupportedSig {
                                 what: "an AIR unsizing that changes more than one nonzero struct field",
@@ -1354,19 +1383,19 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
             }
         };
         let malformed = |what| BuildError::Malformed { what };
-        let full = |_| malformed("the dynamic receiver's ground type table is full");
-        let unit = self.layout_cx.ground.intern(PNode::Tuple(List::EMPTY)).map_err(full)?;
+        let unit = self.layout_cx.ground.intern(PNode::Tuple(List::EMPTY)).map_err(BuildError::Erasure)?;
         let view = self.layout_cx.ground.view();
-        let args = view.list(args).map_err(|_| malformed("a boxed dynamic receiver with invalid type arguments"))?;
-        let mut thin_args = Vec::new_in(self.layouts.alloc());
-        thin_args.extend_from_slice(args);
+        let args = view.list(args).map_err(BuildError::Erasure)?;
+        let mut thin_args = with alloc = self.layout_cx.scratch {
+            scratch_vec(CapVec::from_slice(args), self.layout_cx.scratch)
+        };
         let pointee = thin_args.first_mut().ok_or_else(|| malformed("a boxed dynamic receiver without its pointee"))?;
         if !matches!(self.ground_node(*pointee)?, PNode::Dynamic(_)) {
             return Err(malformed("a boxed dynamic receiver without a trait-object pointee"));
         }
         *pointee = unit;
-        let args = self.layout_cx.ground.intern_list(&thin_args).map_err(full)?;
-        let thin = self.layout_cx.ground.intern(PNode::Adt(item, args)).map_err(full)?;
+        let args = self.layout_cx.ground.intern_list(&thin_args).map_err(BuildError::Erasure)?;
+        let thin = self.layout_cx.ground.intern(PNode::Adt(item, args)).map_err(BuildError::Erasure)?;
         let id = self.layouts.of(thin, &mut self.layout_cx).map_err(layout_error)?;
         let layout = *self.layouts.get(id);
         let (source, dest, _, _) = self.ground_unsize_pointer(thin, wide)?;
@@ -1412,7 +1441,7 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
     fn is_array_literal(&self, ty: AirTy) -> bool {
         let words = match &self.array_literal_tys {
             ArrayLiteralTys::Direct(words) => *words,
-            ArrayLiteralTys::Collected(bits) => bits.as_slice(),
+            ArrayLiteralTys::Collected(bits) => bits.0.as_slice(),
         };
         words.get(ty.index() / 64)
             .map_or(false, |bits| bits & (1u64 << (ty.0 % 64)) != 0)
@@ -1424,10 +1453,10 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
         let view = cx.ground.view();
         let facts = cx.facts;
         let missing = Refusal::Malformed("a field past its ground declaration");
-        let node = view.node(ty).map_err(|_| Refusal::Malformed("a type past the ground table"))?;
+        let node = view.node(ty).map_err(Refusal::checked_type)?;
         let (types, field, args, named) = match node {
             PNode::Tuple(list) | PNode::Record(_, list) | PNode::Union(list) => {
-                let fields = view.list(list).map_err(|_| Refusal::Malformed("a list past the ground table"))?;
+                let fields = view.list(list).map_err(Refusal::checked_type)?;
                 return fields.get(index).copied().ok_or(missing);
             }
             PNode::Array(elem, _) | PNode::Slice(elem) | PNode::Pat(elem, _) => {
@@ -1460,7 +1489,7 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
                 return Err(missing),
         };
         // Grounding can grow the table that owns the argument list.
-        let args = view.list(args).map_err(|_| Refusal::Malformed("a list past the ground table"))?;
+        let args = view.list(args).map_err(Refusal::checked_type)?;
         let copied;
         let args: &[PTy] = if args.is_empty() {
             &[]
@@ -1507,13 +1536,16 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
         owner: AirTy,
     ) -> Result<(), StageBError> {
         let end = first.checked_add(count).ok_or(StageBError::Layout { ty: owner })?;
-        let field_types =
-            self.field_types.get(first..end).ok_or(StageBError::Layout { ty: owner })?;
-        self.fields.reserve(field_types.len());
-        for (index, &ty) in field_types.iter().enumerate() {
+        if end > self.work.0.field_types.len() {
+            return Err(StageBError::Layout { ty: owner });
+        }
+        with alloc = self.layout_cx.scratch { self.work.0.fields.try_reserve(count) }
+            .map_err(|cause| StageBError::LayoutAllocation { ty: owner, cause })?;
+        for (index, at) in (first..end).enumerate() {
+            let ty = *self.work.0.field_types.get(at).ok_or(StageBError::Layout { ty: owner })?;
             let index = u32::try_from(index).map_err(|_| StageBError::Layout { ty: owner })?;
             let field = self.field_row(id, index, ty, owner)?;
-            self.fields.push(field);
+            with alloc = self.layout_cx.scratch { self.work.0.fields.push(field); }
         }
         Ok(())
     }
@@ -1564,9 +1596,7 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
     }
 
     fn drop_in_place_target(&mut self, ty: PTy) -> Result<DropTarget, BuildError> {
-        let args = self.layout_cx.ground.intern_list(&[ty]).map_err(|_| {
-            BuildError::Malformed { what: "the drop_in_place argument table is full" }
-        })?;
+        let args = self.layout_cx.ground.intern_list(&[ty]).map_err(BuildError::Erasure)?;
         self.lang_target("drop_in_place", args)
     }
 
@@ -1604,10 +1634,12 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
         // Variant layout offsets are already relative to the enum base.
         let offset = self.layouts.field_offset(id, projection.field)
             .ok_or_else(|| malformed("an untouched field without a layout offset"))?;
-        self.field_types.clear();
-        self.layouts.field_types(owner, &mut self.layout_cx, &mut self.field_types)
+        self.work.0.field_types.clear();
+        with alloc = self.layout_cx.scratch {
+            self.layouts.field_types(owner, &mut self.layout_cx, &mut self.work.0.field_types)
+        }
             .map_err(crate::shims::layout_error)?;
-        let field = self.field_types.get(u32_to_usize(index)).copied()
+        let field = self.work.0.field_types.get(u32_to_usize(index)).copied()
             .ok_or_else(|| malformed("an untouched field without a ground type"))?;
         Ok((field, offset))
     }
@@ -1910,7 +1942,7 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
             self.failure = Some(why);
             error()
         })?;
-        Ok(UnsizePlan { source_pointer, dest_pointer, metadata, copies: &self.unsize_copies })
+        Ok(UnsizePlan { source_pointer, dest_pointer, metadata, copies: &self.work.0.unsize_copies })
     }
 
     fn entry_attrs(&self) -> FnAttrs {
@@ -1963,7 +1995,10 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
     fn reify_function(&mut self, ty: AirTy) -> Result<u32, StageBError> {
         let bad = || StageBError::Layout { ty };
         let ground = self.ground_ty(ty).ok_or_else(bad)?;
-        let node = self.layout_cx.ground.view().node(ground).map_err(|_| bad())?;
+        let node = self.layout_cx.ground.view().node(ground).map_err(|cause| {
+            self.failure = Some(BuildError::Erasure(cause));
+            bad()
+        })?;
         let result = (|| {
             let instance = match node {
                 PNode::FnDef(item, args) => self.reify_target(Instance { item, args })?,
@@ -2050,7 +2085,10 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
     fn asm_vector_type(&mut self, ty: AirTy) -> Result<Ty, StageBError> {
         let error = || StageBError::Layout { ty };
         let ground = self.ground_ty(ty).ok_or_else(error)?;
-        let lanes = self.layouts.lanes(ground, &mut self.layout_cx).map_err(|_| error())?
+        let lanes = self.layouts.lanes(ground, &mut self.layout_cx).map_err(|cause| {
+            self.failure = Some(crate::shims::layout_error(cause));
+            error()
+        })?
             .ok_or_else(error)?;
         let elem = crate::intrinsics::lir(lanes.elem).0.elem();
         Ty::vector(elem, u32::try_from(lanes.count).map_err(|_| error())?).ok_or_else(error)
@@ -2073,28 +2111,33 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
         if (row.options & AsmRec::NORETURN != 0) == has_next {
             return Err(unsupported("inline assembly with inconsistent noreturn control flow"));
         }
-        let text = |first: u32, len: u32| {
-            core::str::from_utf8(asm_rows(tables.asm_text, first, len)?).ok()
+        let scratch = self.layout_cx.scratch;
+        let text = |first: u32, len: u32, operation: &'static str| {
+            let bytes = asm_rows(tables.asm_text, first, len).ok_or_else(|| unsupported(operation))?;
+            core::str::from_utf8(bytes)
+                .map_err(|cause| StageBError::InvalidUtf8 { statement, operation, cause })
         };
         let template = asm_rows(tables.asm_pieces, row.pieces_first, row.pieces_len)
             .ok_or_else(|| unsupported("inline assembly template range"))?;
-        let mut constants = Vec::new_in(self.layout_cx.scratch);
+        let mut constants = scratch_vec(CapVec::new(), scratch);
         for piece in template.iter().filter(|piece| piece.kind == ASM_CONST_PIECE) {
             let bits = self.scalar_constant(ConstId(piece.a))?;
-            constants.push(asm_decimal(bits, piece.b).ok_or_else(|| unsupported("inline assembly constant format"))?);
+            let decimal = asm_decimal(bits, piece.b).ok_or_else(|| unsupported("inline assembly constant format"))?;
+            with alloc = scratch { constants.push(decimal); }
         }
         let mut constants = constants.iter();
-        let mut pieces = Vec::new_in(self.layout_cx.scratch);
+        let mut pieces = scratch_vec(CapVec::new(), scratch);
         for &piece in template {
-            pieces.push(match piece.kind {
+            let piece = match piece.kind {
                 AsmPieceRec::TEXT => AsmPiece::Text(
-                    text(piece.a, piece.b)
-                        .ok_or_else(|| unsupported("inline assembly template text"))?,
+                    text(piece.a, piece.b, "inline assembly template text")?,
                 ),
                 ASM_CONST_PIECE => {
                     let (bytes, start) = constants.next().ok_or_else(|| unsupported("inline assembly constant"))?;
                     AsmPiece::Text(core::str::from_utf8(bytes.get(*start..).ok_or_else(|| unsupported("inline assembly constant offset"))?)
-                        .map_err(|_| unsupported("inline assembly constant text"))?)
+                        .map_err(|cause| StageBError::InvalidUtf8 {
+                            statement, operation: "inline assembly constant text", cause,
+                        })?)
                 }
                 AsmPieceRec::OPERAND if piece.a < row.operands_len => AsmPiece::Operand {
                     index: piece.a,
@@ -2108,10 +2151,11 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
                     },
                 },
                 AsmPieceRec::OPERAND | 3.. => return Err(unsupported("inline assembly template operand")),
-            });
+            };
+            with alloc = scratch { pieces.push(piece); }
         }
-        let mut operands = Vec::new_in(self.layout_cx.scratch);
-        let mut members = Vec::new_in(self.layout_cx.scratch);
+        let mut operands = scratch_vec(CapVec::new(), scratch);
+        let mut members = scratch_vec(CapVec::new(), scratch);
         let mut input_types = inputs.iter().map(|&value| builder.ty(value));
         let mut output_types = outputs.iter().copied();
         let x86_64 = arch == AsmArch::X86_64;
@@ -2126,8 +2170,7 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
                 1 => RegKind::Class,
                 2.. => return Err(unsupported("inline assembly register kind")),
             };
-            let reg = text(operand.reg_first, operand.reg_len)
-                .ok_or_else(|| unsupported("inline assembly register"))?;
+            let reg = text(operand.reg_first, operand.reg_len, "inline assembly register")?;
             let input = if kind.takes() {
                 Some(input_types.next().ok_or_else(|| unsupported("inline assembly input count"))?)
             } else { None };
@@ -2142,14 +2185,15 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
                         None => return Err(unsupported("inline assembly discarded register")),
                     },
                 };
-                members.push(ty);
+                with alloc = scratch { members.push(ty); }
             }
-            operands.push(AsmOperand {
+            let operand = AsmOperand {
                 kind,
                 reg_kind,
                 reg,
                 aux: operand.aux,
-            });
+            };
+            with alloc = scratch { operands.push(operand); }
         }
         if input_types.next().is_some() || output_types.next().is_some() {
             return Err(unsupported("inline assembly operand count"));
@@ -2176,8 +2220,7 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
                     return Err(unsupported("inline assembly symbol kind")),
             };
         }
-        let clobbers = text(row.clobbers_first, row.clobbers_len)
-            .ok_or_else(|| unsupported("inline assembly clobber list"))?;
+        let clobbers = text(row.clobbers_first, row.clobbers_len, "inline assembly clobber list")?;
         let id = builder.asm_block(&pieces, &operands, row.options, clobbers);
         let ty = match members.as_slice() {
             [] => Ty::NONE,
@@ -2266,7 +2309,9 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
         let mut type_args = body.tys().list(args)
             .ok_or_else(|| refuse("an AIR intrinsic's generic arguments past the type table"))?;
         let scratch = self.layout_cx.scratch;
-        let mut generics = Vec::with_capacity_in(type_args.len(), scratch);
+        let mut generics = with alloc = scratch {
+            scratch_vec(CapVec::with_capacity(type_args.len()), scratch)
+        };
         let first = type_args.next();
         if let Some(check) = intrinsics::validity::Check::of(which) {
             let Some(ty) = first.filter(|_| type_args.len() == 0 && request.inputs.is_empty()) else {
@@ -2285,9 +2330,9 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
             let name = crate::type_name::type_name_text(self.layout_cx.ground.view(), ground, names, self.layouts.alloc())
                 .map_err(|error| refuse(error.what()))?;
             let (before, after) = check.message();
-            let mut message = Vec::new_in(scratch);
+            let mut message = scratch_vec(CapVec::new(), scratch);
             for part in [before, name.as_str(), after] {
-                message.extend_from_slice(part.as_bytes());
+                with alloc = scratch { message.extend_from_slice(part.as_bytes()); }
             }
             let target = self.lang_target("panic_nounwind", List::EMPTY).map_err(|error| {
                 self.failure = Some(error);
@@ -2323,8 +2368,12 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
         for arg in first.into_iter().chain(type_args) {
             let ground = self.ground_ty(arg).ok_or(StageBError::Layout { ty: arg })?;
             let view = self.layout_cx.ground.view();
-            let arg = match view.node(ground).map_err(|_| StageBError::Layout { ty: arg })? {
-                PNode::ConstValue { ty, bits } => match view.node(ty).map_err(|_| StageBError::Layout { ty: arg })? {
+            let mut invalid_type = |cause| {
+                self.failure = Some(BuildError::Erasure(cause));
+                StageBError::Layout { ty: arg }
+            };
+            let arg = match view.node(ground).map_err(&mut invalid_type)? {
+                PNode::ConstValue { ty, bits } => match view.node(ty).map_err(invalid_type)? {
                     PNode::Bool | PNode::Int(_) | PNode::Uint(_) | PNode::Char => GenericArg::Const(bits),
                     PNode::Adt(..) => {
                         let variant = u32::try_from(bits).map_err(|_| refuse("an intrinsic enum const argument beyond the variant table"))?;
@@ -2365,17 +2414,22 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
                 | PNode::ExTrait(..) | PNode::ExProj { .. } | PNode::ExAuto(_)
                 | PNode::Foreign(_) => GenericArg::Ty(ground),
             };
-            generics.push(arg);
+            with alloc = scratch { generics.push(arg); }
         }
 
-        let mut args = Vec::with_capacity_in(request.inputs.len(), scratch);
+        let mut args = with alloc = scratch {
+            scratch_vec(CapVec::with_capacity(request.inputs.len()), scratch)
+        };
         let mut va_list = VaListAbi::Ptr;
         for (i, &(ty, value)) in request.inputs.iter().enumerate() {
             let layout = self.layout_id(ty)?;
             let layout = *self.layouts.get(layout);
             if i == 0 && which == Which::VaArg {
                 let PNode::Ref(_, pointee) = self.layout_cx.ground.view().node(layout.ty)
-                    .map_err(|_| StageBError::Layout { ty })? else {
+                    .map_err(|cause| {
+                        self.failure = Some(BuildError::Erasure(cause));
+                        StageBError::Layout { ty }
+                    })? else {
                     return Err(refuse("a va_arg receiver other than &mut VaList"));
                 };
                 let id = self.layouts.of(pointee, &mut self.layout_cx).map_err(|error| {
@@ -2399,13 +2453,16 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
                     None => Arg::Place(address),
                 },
             };
-            args.push(arg);
+            with alloc = scratch { args.push(arg); }
         }
 
         let ret = match request.result {
             Some(ty) => self.ground_ty(ty).ok_or(StageBError::Layout { ty })?,
             None => self.layout_cx.ground.intern(if request.diverges { PNode::Never } else { PNode::Tuple(List::EMPTY) })
-                .map_err(|_| refuse("an intrinsic result outside the ground type table"))?,
+                .map_err(|cause| {
+                    self.failure = Some(BuildError::Erasure(cause));
+                    refuse("an intrinsic result outside the ground type table")
+                })?,
         };
         let call = Call { which, generics: &generics, args: &args, ret, site: None };
         let answer = if let (Which::NeedsDrop, Some(ty)) = (which, first) {
@@ -2468,7 +2525,7 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
             self.failure = Some(why);
             error()
         })?;
-        let copies = if indirect.is_some() { self.unsize_copies.as_slice() } else { &[] };
+        let copies = if indirect.is_some() { self.work.0.unsize_copies.as_slice() } else { &[] };
         Ok(DynamicReceiverPlan { wide_pointer_offset, indirect, copies })
     }
 
@@ -2590,19 +2647,20 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
         {
             return Ok(storage);
         }
-        self.fields.clear();
-        self.field_types.clear();
-        self.variants.clear();
-        self.tags.clear();
-        self.discriminants.clear();
+        self.work.0.fields.clear();
+        self.work.0.field_types.clear();
+        self.work.0.variants.clear();
+        self.work.0.tags.clear();
+        self.work.0.discriminants.clear();
         let (field_owner, enum_decl) = self.unwrap_field_owner(row.ty);
         let kind = match row.variants {
             Variants::Multiple { tag, tag_offset, encoding, count, .. } => {
                 if encoding == TagEncoding::TbiTopByte {
                     return Err(StageBError::Layout { ty });
                 }
-                self.layouts
-                    .field_types(field_owner, &mut self.layout_cx, &mut self.field_types)
+                with alloc = self.layout_cx.scratch {
+                    self.layouts.field_types(field_owner, &mut self.layout_cx, &mut self.work.0.field_types)
+                }
                     .map_err(|error| {
                         self.failure = Some(crate::shims::layout_error(error));
                         StageBError::Layout { ty }
@@ -2621,13 +2679,14 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
                             .ok_or(StageBError::Layout { ty })?.fields.start),
                         None => first,
                     };
-                    let start = self.fields.len();
+                    let start = self.work.0.fields.len();
                     self.field_rows(variant_id, field_start, u32_to_usize(len), ty)?;
-                    self.variants.push(start..self.fields.len());
+                    let end = self.work.0.fields.len();
+                    with alloc = self.layout_cx.scratch { self.work.0.variants.push(start..end); }
                     first += u32_to_usize(len);
                     let logical =
                         self.layouts.discriminant(id, variant).ok_or(StageBError::Layout { ty })?;
-                    self.discriminants.push(u128::from_ne_bytes(logical.to_ne_bytes()));
+                    with alloc = self.layout_cx.scratch { self.work.0.discriminants.push(u128::from_ne_bytes(logical.to_ne_bytes())); }
                     let bits = match (encoding, self.layouts.tag_write(id, variant)) {
                         (_, Some(write)) => write.value,
                         // The data variant and absent variants outside the niche interval have no tag.
@@ -2636,7 +2695,7 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
                             return Err(StageBError::Layout { ty });
                         }
                     };
-                    self.tags.push(bits);
+                    with alloc = self.layout_cx.scratch { self.work.0.tags.push(bits); }
                 }
                 let (tag_ty, signed) = crate::intrinsics::lir(tag.prim);
                 let tag = match encoding {
@@ -2644,7 +2703,7 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
                         offset: tag_offset,
                         ty: tag_ty,
                         signed,
-                        values: &self.tags,
+                        values: &self.work.0.tags,
                     },
                     TagEncoding::Niche { untagged, first, last, .. } => EnumTag::Niche {
                         offset: tag_offset,
@@ -2652,12 +2711,12 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
                         data_variant: untagged,
                         first_tagged: first,
                         last_tagged: last,
-                        values: &self.tags,
-                        discriminants: &self.discriminants,
+                        values: &self.work.0.tags,
+                        discriminants: &self.work.0.discriminants,
                     },
                     TagEncoding::TbiTopByte => return Err(StageBError::Layout { ty }),
                 };
-                LayoutKind::FlatEnum { tag, variants: &self.variants }
+                LayoutKind::FlatEnum { tag, variants: &self.work.0.variants }
             }
             Variants::Single { index } => {
                 match row.fields {
@@ -2673,9 +2732,10 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
                             if reserve > self.body.view().operands.len() {
                                 return Err(StageBError::Layout { ty });
                             }
-                            self.fields.try_reserve(reserve).map_err(|_| StageBError::Layout { ty })?;
+                            with alloc = self.layout_cx.scratch { self.work.0.fields.try_reserve(reserve) }
+                                .map_err(|cause| StageBError::LayoutAllocation { ty, cause })?;
                             for index in 0..count {
-                                self.fields.push(FieldLayout::byte(field, index * stride));
+                                with alloc = self.layout_cx.scratch { self.work.0.fields.push(FieldLayout::byte(field, index * stride)); }
                             }
                         }
                     }
@@ -2687,8 +2747,9 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
                             | PortableTy::RawConst(_)
                             | PortableTy::RawMut(_)
                     ) => {
-                        self.layouts
-                            .field_types(field_owner, &mut self.layout_cx, &mut self.field_types)
+                        with alloc = self.layout_cx.scratch {
+                            self.layouts.field_types(field_owner, &mut self.layout_cx, &mut self.work.0.field_types)
+                        }
                             .map_err(|error| {
                                 self.failure = Some(crate::shims::layout_error(error));
                                 StageBError::Layout { ty }
@@ -2712,7 +2773,7 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
                 }
             }
         };
-        Ok(TypeLayout { kind, fields: &self.fields, ..storage })
+        Ok(TypeLayout { kind, fields: &self.work.0.fields, ..storage })
     }
 
     fn needs_drop(&mut self, ty: AirTy, _: &PortableTys) -> NeedsDrop {
@@ -2782,7 +2843,10 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
         let Some(of) = crate::coroutine_of(view, ground) else {
             return Ok(None);
         };
-        let args = view.list(of.owner_args).map_err(|_| StageBError::Layout { ty })?;
+        let args = view.list(of.owner_args).map_err(|cause| {
+            self.failure = Some(BuildError::Erasure(cause));
+            StageBError::Layout { ty }
+        })?;
         match self.adts.facts().coroutine_state(of.owner, of.ordinal, args, view) {
             Ok(Some(state)) => Ok(Some((state.tag_offset, state.tag_ty))),
             Ok(None) => {
@@ -2811,7 +2875,7 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
             return Some(offset);
         }
         let base = slots.rest_bases.get(place.index()).copied().flatten()?;
-        if let Some((_, next)) = self.rest_cursors.iter_mut().find(|row| row.0 == base) {
+        if let Some((_, next)) = self.work.0.rest_cursors.iter_mut().find(|row| row.0 == base) {
             if *next >= crate::coroutine_state::REST_BYTES {
                 return None;
             }
@@ -2819,14 +2883,14 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
             *next += 1;
             Some(offset)
         } else {
-            self.rest_cursors.push((base, 1));
+            with alloc = self.layout_cx.scratch { self.work.0.rest_cursors.push((base, 1)); }
             Some(base)
         }
     }
 
     fn note_local_slot(&mut self, local: Local, slot: SlotId) {
         if self.coroutine.is_some() {
-            self.local_slots.push((slot.0, local));
+            with alloc = self.layout_cx.scratch { self.work.0.local_slots.push((slot.0, local)); }
         }
     }
 
@@ -2847,8 +2911,8 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
 
     fn drop_flags(&self) -> DropFlags<'_> {
         let mut flags = self.drops.flags();
-        if !self.split_flags.is_empty() {
-            flags.affected = &self.split_flags;
+        if !self.work.0.split_flags.is_empty() {
+            flags.affected = &self.work.0.split_flags;
         }
         flags
     }
@@ -2906,20 +2970,20 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
         let bad = || StageBError::MissingDropTarget { ty };
         let ground = self.ground_ty(ty).ok_or_else(bad)?;
         let result = (|| {
-            self.box_drop_calls.clear();
+            self.work.0.box_drop_calls.clear();
             if let Some(item) = self.adts.drop_impl(ground, self.layout_cx.ground)? {
-                let args = self.layout_cx.ground.intern_list(&[ground]).map_err(|_| {
-                    BuildError::Malformed { what: "the shallow Box drop argument table is full" }
-                })?;
+                let args = self.layout_cx.ground.intern_list(&[ground]).map_err(BuildError::Erasure)?;
                 let instance = Instance { item, args };
                 let reference = self.reference(instance)?;
                 let tracks_caller = self.reference_tracks_caller(reference)?;
                 let target = DropTarget { reference, conv: Conv::C, tracks_caller };
-                self.box_drop_calls.push(BoxDropCall { offset: 0, target });
+                with alloc = self.layout_cx.scratch { self.work.0.box_drop_calls.push(BoxDropCall { offset: 0, target }); }
             }
             let id = self.layouts.of(ground, &mut self.layout_cx).map_err(crate::shims::layout_error)?;
-            let mut fields = Vec::new_in(*self.refs.allocator());
-            self.layouts.field_types(ground, &mut self.layout_cx, &mut fields)
+            let mut fields = scratch_vec(CapVec::new(), self.layout_cx.scratch);
+            with alloc = self.layout_cx.scratch {
+                self.layouts.field_types(ground, &mut self.layout_cx, &mut fields)
+            }
                 .map_err(crate::shims::layout_error)?;
             for (index, &field) in fields.iter().enumerate() {
                 if !self.ground_needs_drop(field)? {
@@ -2930,7 +2994,7 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
                     BuildError::Malformed { what: "a shallow Box drop field without an offset" }
                 )?;
                 let target = self.drop_in_place_target(field)?;
-                self.box_drop_calls.push(BoxDropCall { offset, target });
+                with alloc = self.layout_cx.scratch { self.work.0.box_drop_calls.push(BoxDropCall { offset, target }); }
             }
             Ok(())
         })();
@@ -2938,7 +3002,7 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
             self.failure = Some(error);
             bad()
         })?;
-        Ok(&self.box_drop_calls)
+        Ok(&self.work.0.box_drop_calls)
     }
 
     fn assert_target(&mut self, statement: u32) -> Result<DropTarget, StageBError> {
@@ -2973,9 +3037,9 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
                 return Err(bad),
         };
         let args =
-            self.layout_cx.ground.intern_list(&[]).map_err(|_| StageBError::Unsupported {
-                statement,
-                operation: "AIR assertion generic argument table",
+            self.layout_cx.ground.intern_list(&[]).map_err(|cause| {
+                self.failure = Some(BuildError::Erasure(cause));
+                StageBError::Unsupported { statement, operation: "AIR assertion generic argument table" }
             })?;
         self.lang_target(name, args).map_err(|error| {
             self.failure = Some(error);
@@ -3058,7 +3122,7 @@ fn wide_tuple_projections_leave_field_directories_empty() {
                 cx.field_at(tuple, None, index, &body.0.tys).unwrap(),
                 Some(FieldAt { field, container_size: 64 * 8 }),
             );
-            assert!(cx.fields.is_empty() && cx.field_types.is_empty());
+            assert!(cx.work.0.fields.is_empty() && cx.work.0.field_types.is_empty());
         }
         assert_eq!(cx.field_at(tuple, None, 64, &body.0.tys).unwrap(), None);
     }
