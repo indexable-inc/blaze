@@ -1,8 +1,8 @@
 {
   "crate": "blaze-own",
-  "status": "dirty",
+  "status": "clean",
   "wave": 3,
-  "last_pr": 3990,
+  "last_pr": 4016,
   "fixed": [
     {
       "pr": 3884,
@@ -113,79 +113,32 @@
         "crates/blaze-comptime-sys/src/sys.rs",
         "crates/blaze-comptime-sys/src/tests.rs"
       ]
-    }
-  ],
-  "open": [
+    },
     {
+      "pr": 4016,
+      "lane": "H157",
       "severity": "P0",
-      "summary": "Batch 1 migrated 41 BrandedAlloc::new sites in 16 files across 6 crates to BrandedAlloc::scope. Batch 2 covers the 49 external files in this list across 15 crates (blaze-cap, blaze-cli, blaze-effects, blaze-emit, blaze-fetch, blaze-formal, blaze-kernel, blaze-ladder, blaze-lir, blaze-machine, blaze-run, blaze-toml, blaze-tool-mcp, blaze-tool-repl, blaze-typeck). After migration, remove BrandedAlloc::new or make it unsafe, restrict BrandedAlloc::brand, and audit Brand::PHANTOM in crates/blaze-fixed/src/brand.rs. No safe constructor may bind a caller-supplied brand to another allocator or to storage that can expire before teardown.",
+      "summary": "Permanently retire safe BrandedAlloc::new, harden cap::Box::drop_with_inner teardown, and verify Stage-0 hygiene across blaze-own",
+      "mechanism": "Verified zero production/test callers of BrandedAlloc::new and BrandedAlloc::into_inner workspace-wide outside blaze-lint fixtures and design docs, deleted public BrandedAlloc::new and BrandedAlloc::into_inner so BrandedAlloc<'id, A> can only be constructed privately inside generative BrandedAlloc::scope (making BrandedAlloc::brand sound by construction), updated stale comments in brand.rs and indexed_vec.rs, hardened zero-caller cap::Box::drop_with_inner to pub unsafe fn with explicit # Safety allocator-provenance contracts unified via DeallocGuard, documented allocator-provenance invariants on cap::VecIdx/Box explicit teardown methods without breaking external callers, and verified zero let-chains, + use<, or finite-enum _ => wildcards across crates/blaze-own/src.",
       "files": [
         "crates/blaze-own/src/brand.rs",
-        "crates/blaze-own/src/indexed_vec.rs",
-        "crates/blaze-cap/src/tests.rs",
-        "crates/blaze-cli/src/cap_sandbox.rs",
-        "crates/blaze-cli/src/engine_start.rs",
-        "crates/blaze-cli/src/own_process.rs",
-        "crates/blaze-cli/src/pgo_store.rs",
-        "crates/blaze-cli/src/prebuilt_run.rs",
-        "crates/blaze-cli/src/prebuilt_run/streaming_tests.rs",
-        "crates/blaze-cli/src/profile_cmd.rs",
-        "crates/blaze-cli/src/profile_cmd/range_tests.rs",
-        "crates/blaze-cli/src/profile_cmd/tests.rs",
-        "crates/blaze-cli/src/store/auth_tests.rs",
-        "crates/blaze-cli/src/store/remote_cas_client.rs",
-        "crates/blaze-effects/src/marks.rs",
-        "crates/blaze-emit/src/opt/abi.rs",
-        "crates/blaze-emit/src/opt/layout.rs",
-        "crates/blaze-emit/src/opt/misel.rs",
-        "crates/blaze-emit/src/opt/mra.rs",
-        "crates/blaze-emit/src/opt/x86_64.rs",
-        "crates/blaze-fetch/src/p2p_swarm.rs",
-        "crates/blaze-fetch/src/remote_cas.rs",
-        "crates/blaze-fetch/src/stream_exec.rs",
-        "crates/blaze-fetch/src/tests/auth.rs",
-        "crates/blaze-formal/src/cegar.rs",
-        "crates/blaze-formal/src/tests.rs",
-        "crates/blaze-kernel/src/tests.rs",
-        "crates/blaze-ladder/src/toolchain_image.rs",
-        "crates/blaze-lir/src/portable_pgo.rs",
-        "crates/blaze-lir/src/simplify/bce.rs",
-        "crates/blaze-lir/src/simplify/bce_hoist.rs",
-        "crates/blaze-lir/src/simplify/modiv.rs",
-        "crates/blaze-lir/src/simplify/prop.rs",
-        "crates/blaze-lir/src/simplify/rules/mod.rs",
-        "crates/blaze-lir/src/simplify/sched.rs",
-        "crates/blaze-lir/src/simplify/value_info.rs",
-        "crates/blaze-lir/src/simplify/vectorize.rs",
-        "crates/blaze-machine/src/tests.rs",
-        "crates/blaze-run/src/sim/declare.rs",
-        "crates/blaze-run/src/sim/heat_tier.rs",
-        "crates/blaze-run/src/sim/parent.rs",
-        "crates/blaze-run/src/sim/promote.rs",
-        "crates/blaze-run/src/sim/registry.rs",
-        "crates/blaze-run/src/sim/slots.rs",
-        "crates/blaze-run/src/sim/toggle.rs",
-        "crates/blaze-run/src/warm_reuse.rs",
-        "crates/blaze-toml/src/parse.rs",
-        "crates/blaze-toml/src/tests.rs",
-        "crates/blaze-tool-mcp/src/main.rs",
-        "crates/blaze-tool-repl/src/repl_driver.rs",
-        "crates/blaze-typeck/src/rules/contracts.rs"
-      ],
-      "blocked_by": "Batch 2 must migrate the remaining 49 external caller files across 15 crates before blaze-own can retire safe BrandedAlloc::new."
+        "crates/blaze-own/src/cap.rs",
+        "crates/blaze-own/src/indexed_vec.rs"
+      ]
     }
   ],
+  "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "blaze-own owns the #![no_std] branded containers and BrandedAlloc::scope. ArenaBase brand reuse was fixed in #3899. Batch 1 migrated 16 files across 6 crates. Batch 2 has 49 external files across 15 crates remaining."
+    "notes": "blaze-own owns the #![no_std] branded containers, BrandedAlloc::scope, and capability-scoped cap::* containers. ArenaBase brand reuse closed in #3899, Miri-grade unsafe/provenance audit closed in #3990, and safe BrandedAlloc::new is permanently retired with cap::Box::drop_with_inner hardened in #4016."
   },
   "conclusions": [
     "Wave-2 soundness, unwind-safety, and quadratic fixes across 35 files landed in H20 (#3884).",
     "ArenaBase/Ref32/ArenaVec brand-reuse P0 is closed by construction in H51 (#3899) with zero layout regression (Ref32/Option<Ref32> = 4 B, ArenaVec = 8 B).",
-    "BrandedAlloc::scope shipped with all 19 internal blaze-own callers migrated (#3899).",
-    "Batch 1 migrated 41 sites in 16 files across blaze-export, blaze-hash, blaze-pack, blaze-profile, blaze-tool-prove, and blaze-verify.",
-    "Exhaustive Miri-grade unsafe soundness, Stacked/Tree Borrows provenance, unwind-safety, ZST, dropck, Send/Sync, and cross-crate seam audit completed in H112 (#3990) with zero undocumented unsafe blocks and zero remaining soundness findings in blaze-own besides retiring safe BrandedAlloc::new.",
-    "The 49 external files in open[0].files define Batch 2 across 15 crates. Safe brand reuse can still cause cross-allocator frees and use-after-free until the constructor is restricted."
+    "BrandedAlloc::scope shipped with all 19 internal blaze-own callers migrated (#3899), and all external workspace callers migrated across Batch 1 and Batch 2.",
+    "Exhaustive Miri-grade unsafe soundness, Stacked/Tree Borrows provenance, unwind-safety, ZST, dropck, Send/Sync, and cross-crate seam audit completed in H112 (#3990) with zero undocumented unsafe blocks.",
+    "Safe BrandedAlloc::new and unused BrandedAlloc::into_inner are permanently deleted in H157 (#4016), confining BrandedAlloc construction strictly to generative BrandedAlloc::scope so copied Brand<'id> values can never mint a second BrandedAlloc with another allocator.",
+    "Zero-caller cap::Box::drop_with_inner is hardened to pub unsafe fn unified via DeallocGuard with explicit allocator-provenance contracts documented across cap.rs teardown (#4016; H74 #3964 handoff), with zero Stage-0 hazards and zero remaining open P0/P1 findings in blaze-own."
   ]
 }

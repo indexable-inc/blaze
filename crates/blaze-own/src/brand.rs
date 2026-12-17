@@ -43,8 +43,8 @@ impl<A> BrandedAlloc<'_, A> {
     ///
     /// Each call binds its brand to one allocator. Even nested calls get distinct brands,
     /// so growth and teardown stay with the original allocator without a runtime check.
-    /// This guarantee requires using only scoped construction. Until [`BrandedAlloc::new`]
-    /// is removed or made unsafe, it can still pair the same brand with a different allocator.
+    /// Only this method pairs a brand with an allocator. Copying the marker returned by
+    /// [`BrandedAlloc::brand`] cannot bind another allocator to the same brand.
     ///
     /// A vector cannot escape the scope.
     ///
@@ -77,18 +77,6 @@ impl<A> BrandedAlloc<'_, A> {
 }
 
 impl<'id, A> BrandedAlloc<'id, A> {
-    /// Legacy pairing for callers migrating to [`BrandedAlloc::scope`].
-    ///
-    /// Container safety relies on every use of `'id` naming the same allocator and on its
-    /// storage remaining live through the last access and teardown. Reusing a copied brand
-    /// with another allocator can send a block to the wrong allocator for growth or release.
-    /// Dropping a borrowed arena early can leave dangling slices. This constructor enforces
-    /// neither invariant. Never use [`Brand::PHANTOM`] or rebind a scope's brand here.
-    #[inline]
-    pub const fn new(alloc: A, brand: Brand<'id>) -> Self {
-        Self { alloc, brand }
-    }
-
     /// The underlying allocator.
     #[inline]
     pub const fn alloc(&self) -> &A {
@@ -99,12 +87,6 @@ impl<'id, A> BrandedAlloc<'id, A> {
     #[inline]
     pub const fn brand(&self) -> Brand<'id> {
         self.brand
-    }
-
-    /// Unwraps and returns the underlying allocator.
-    #[inline]
-    pub fn into_inner(self) -> A {
-        self.alloc
     }
 }
 

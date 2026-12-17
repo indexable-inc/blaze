@@ -798,9 +798,8 @@ impl_vec_ref_iter!(LenIdx, FrameVecIdx<'_, T, I>);
 ///
 /// Stores **no allocator** and has **no `Drop` impl**. Use [`BrandedAlloc::scope`] and the
 /// supplied allocator for all growth and explicit teardown via [`Self::free`],
-/// [`Self::free_elements_with`] or [`DropWith::drop_with`]. Even reads require the original
-/// allocator to remain live. A caller using [`BrandedAlloc::new`] must maintain that lifetime
-/// and the single allocator binding manually.
+/// [`Self::free_elements_with`] or [`DropWith::drop_with`]. The scope keeps the original
+/// allocator live for every access, including reads.
 #[blaze::linear]
 pub struct UnmanagedVecIdx<'id, T, I: LenIdx> {
     raw: RawParts<T, I>,
@@ -969,8 +968,8 @@ impl<'id, T, I: LenIdx> UnmanagedVecIdx<'id, T, I> {
         additional: usize,
         exact: bool,
     ) -> Result<(), AllocFailure> {
-        // SAFETY: RawParts records the block's layout. The single live allocator binding
-        // for 'id (maintained manually with BrandedAlloc::new) supplies its owner.
+        // SAFETY: RawParts records the block's layout. BrandedAlloc::scope binds
+        // `'id` to the allocator that owns the block.
         unsafe { self.raw.try_grow_in(alloc.alloc(), additional, exact) }
     }
 

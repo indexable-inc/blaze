@@ -21,6 +21,18 @@
 //! - [`DropWith<Alloc<'_>>`] (drops elements and deallocates the backing block),
 //! - [`DropWith<Bump<'_>>`] and [`DropWith<Arena<'_>>`] (drops elements with **zero `deallocate`
 //!   calls**, eliding to **0 instructions** for `!needs_drop::<T>()` under `#[blaze::bump_alloc]`).
+//!
+//! # Allocator provenance
+//!
+//! Growth and teardown must use the same allocator that allocated each backing block.
+//! Keep the block live until deallocation, including while element teardown runs. This
+//! applies to `DropWith<Alloc<'_>>` and explicit `drop_with_*` calls as well as `free`.
+//! A mismatched allocator can cause undefined behavior.
+//!
+//! Prefer `using alloc` / lexical `region` scopes (and avoid rebinding `alloc` across containers).
+//! Rebinding `alloc` does not transfer ownership. These containers store no allocator
+//! identity to check against the active capability. For unmanaged containers that enforce
+//! the pairing by brand, use [`BrandedAlloc::scope`](crate::BrandedAlloc::scope).
 
 use core::alloc::{Allocator, Layout};
 use core::{
@@ -58,6 +70,7 @@ use crate::{
 };
 
 /// Panic-safe backing-block deallocation guard for parametric element teardown.
+/// `None` means no block was allocated (zero capacity or zero-sized values).
 struct DeallocGuard<A: Allocator> {
     ptr: NonNull<u8>,
     layout: Option<Layout>,
@@ -68,8 +81,9 @@ impl<A: Allocator> Drop for DeallocGuard<A> {
     #[inline]
     fn drop(&mut self) {
         if let Some(layout) = self.layout {
-            // SAFETY: `self.ptr` was allocated by `self.alloc` with `layout`, and the owning
-            // container was consumed so this block is freed at most once.
+            // SAFETY: The consumed owner transfers the block and its layout to this guard
+            // for a single release after teardown. Allocator identity relies on the
+            // enclosing operation's provenance contract.
             unsafe { self.alloc.deallocate(self.ptr, layout) };
         }
     }
@@ -159,6 +173,7 @@ impl<T, F: FnMut(T)> DrainFnGuard<T, F> {
             self.rem -= 1;
             // SAFETY: before decrement, 0..rem was initialized and owned. The new rem is
             // the last of those slots, now excluded from any drain resumed on unwind.
+            // For a ZST, the aligned pointer stays fixed and rem counts logical values.
             let elem = unsafe { self.ptr.as_ptr().add(self.rem).read() };
             (self.teardown)(elem);
         }
@@ -1167,8 +1182,9 @@ impl<T, I: LenIdx> VecIdx<T, I> {
     /// Consumes the vector, draining every initialized element in reverse (LIFO) order through
     /// `teardown`, and then deallocating the backing block in `alloc`.
     ///
-    /// Panic-safe: if `teardown` unwinds on an element, every remaining earlier element is still
-    /// passed to `teardown` in reverse order and the backing block is still freed in `alloc`.
+    /// `alloc` must own the buffer and remain live through teardown.
+    /// If `teardown` unwinds, the drain resumes with the preceding element before the
+    /// buffer is freed. A second panic during unwinding can abort the process.
     #[inline(never)]
     #[blaze::consumes]
     pub fn drop_with_fn<A: Allocator, F: FnMut(T)>(self, alloc: A, teardown: F) {
@@ -1186,6 +1202,7 @@ impl<T, I: LenIdx> VecIdx<T, I> {
     ///
     /// Use this for nested linear containers (`Vec<Vec<T>>`, `Vec<String>`, `Vec<GpuBuf>`) whose
     /// elements tear down with a shared/copyable context (`Alloc<'a>`, `&GpuDevice`, etc.).
+    /// `alloc` must own the outer buffer. Prefer [`Self::free_with_each`] in its allocating scope.
     #[inline]
     #[blaze::consumes]
     pub fn drop_with_each<A: Allocator, C: Copy>(self, alloc: A, elem_cx: C)
@@ -1201,6 +1218,7 @@ impl<T, I: LenIdx> VecIdx<T, I> {
     ///
     /// Use this for linear handles (`Vec<ReplyOnce>`, `Vec<GpuBuf>`, custom slab/registry handles)
     /// whose [`DropWith`] teardown requires `&mut C`.
+    /// `alloc` must own the outer buffer. Prefer [`Self::free_with_each_mut`] in its allocating scope.
     #[inline(never)]
     #[blaze::consumes]
     pub fn drop_with_each_mut<A: Allocator, C: ?Sized>(self, alloc: A, elem_cx: &mut C)
@@ -1212,7 +1230,8 @@ impl<T, I: LenIdx> VecIdx<T, I> {
 
     /// Convenience teardown for nested allocator-owned containers (`Vec<Vec<T>>`, `Vec<String>`,
     /// `Vec<Box<T>>`) where every element implements `DropWith<Alloc<'a>>` under the same
-    /// `Alloc<'a>` that owns the outer backing buffer.
+    /// `Alloc<'a>` that owns the outer backing buffer. Use this only when `alloc` also owns
+    /// every nested block released through the element context.
     #[inline]
     #[blaze::consumes]
     pub fn drop_with_alloc_elems<'a>(self, alloc: Alloc<'a>)
@@ -1554,38 +1573,38 @@ impl<T> Box<T> {
 
     /// Moves the inner `T` out, tears it down via [`DropWith::drop_with`] with `elem_cx`, and
     /// frees the backing block in `alloc` (even if `drop_with` unwinds).
+    ///
+    /// # Safety
+    ///
+    /// For nonzero-sized `T`, `alloc` must be the allocator that allocated this box.
+    /// The block must remain live through element teardown, including unwinding, so the
+    /// guard can deallocate it with `Layout::new::<T>()`.
     #[inline]
     #[blaze::consumes]
-    pub fn drop_with_inner<A: Allocator, C>(self, alloc: A, elem_cx: C)
+    pub unsafe fn drop_with_inner<A: Allocator, C>(self, alloc: A, elem_cx: C)
     where
         T: DropWith<C>,
     {
         let Self { ptr, _owns } = self;
         let layout = Layout::new::<T>();
-        let _dealloc = DropGuard::new(layout, |layout| {
-            if layout.size() > 0 {
-                // SAFETY: `ptr` was allocated by `alloc` with `layout`, and `self` is consumed once.
-                unsafe { alloc.deallocate(ptr.cast(), layout) };
-            }
-        });
-        // SAFETY: `ptr` holds an initialized `T` uniquely owned by `self` and read out once.
+        let _dealloc = DeallocGuard { ptr: ptr.cast(), layout: (layout.size() > 0).then_some(layout), alloc };
+        // SAFETY: The box owns one initialized T, read exactly once. For a ZST the
+        // dangling pointer is aligned and no backing block needs to be released.
         let value = unsafe { ptr.as_ptr().read() };
         value.drop_with(elem_cx);
     }
 
-    /// Convenience teardown for `Box<T>` where `T: DropWith<Alloc<'a>>` under the same `Alloc<'a>`.
+    /// Uses `alloc` for both the value and the box. It must own the box and every nested
+    /// block released through this context, and keep the box live until teardown finishes.
     #[inline(never)]
     #[blaze::consumes]
     pub fn drop_with_alloc_inner<'a>(self, alloc: Alloc<'a>)
     where
         T: DropWith<Alloc<'a>>,
     {
-        let Self { ptr, _owns } = self;
-        let layout = Layout::new::<T>();
-        let _dealloc = DeallocGuard { ptr: ptr.cast(), layout: (layout.size() > 0).then_some(layout), alloc };
-        // SAFETY: `ptr` holds an initialized `T` uniquely owned by `self` and read out once.
-        let value = unsafe { ptr.as_ptr().read() };
-        value.drop_with(alloc);
+        // SAFETY: This explicit entry point relies on the caller preserving the box's
+        // allocator and block lifetime. The handle alone cannot establish provenance.
+        unsafe { self.drop_with_inner(alloc, alloc) };
     }
 }
 
