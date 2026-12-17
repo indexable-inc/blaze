@@ -152,10 +152,10 @@ impl<'m> Effects<'m> {
         self.buffers.writes
             .iter()
             .find_map(|write| match write {
-                Write::Root { bytes } => Some(&bytes[..]),
+                Write::Root { bytes } => Some(bytes.as_slice()),
                 Write::Segment { .. } => None,
             })
-            .expect("every effects lists its root")
+            .unwrap_or(&[])
     }
 }
 
@@ -242,7 +242,7 @@ impl<'v, 'a, 'm> Commit<'v, 'a, 'm> {
         match (had, has) {
             (false, true) => self.buffers.findings.push((0, task.0, 1)),
             (true, false) if self.plant != Plant::FindingsKeptOnClear => self.buffers.findings.push((0, task.0, -1)),
-            _ => {}
+            (false, false) | (true, true) | (true, false) => {}
         }
         let owed_now = new.is_some_and(|(_, flags, _)| flags.0 & Flags::OWED != 0);
         let kept = self.plant == Plant::OwedKeptOnRetire && new.is_none() && self.last.is_owed(task);
@@ -254,7 +254,7 @@ impl<'v, 'a, 'm> Commit<'v, 'a, 'm> {
     pub fn owe_cells(&mut self, cells: &[(CellNo, Serial)]) -> Result<(), AnswerError> {
         let alloc = self.buffers.alloc;
         let mut sorted = LinearGuard::new(
-            with alloc = alloc { Vec::with_capacity(cells.len()) },
+            with alloc = alloc { Vec::with_capacity(cells.len().min(4096)) },
             |v: Vec<(u32, u64)>| v.drop_with(alloc),
         );
         for (i, (cell, at)) in cells.iter().enumerate() {
@@ -267,9 +267,9 @@ impl<'v, 'a, 'm> Commit<'v, 'a, 'm> {
             with alloc = alloc { sorted.push((cell.0, at.0)); }
         }
         sorted.sort_unstable();
-        for j in 1..sorted.len() {
-            if sorted[j - 1].0 == sorted[j].0 {
-                return Err(AnswerError::OwedTwice { cell: CellNo(sorted[j].0) });
+        for (prev, next) in sorted.iter().zip(sorted.iter().skip(1)) {
+            if prev.0 == next.0 {
+                return Err(AnswerError::OwedTwice { cell: CellNo(next.0) });
             }
         }
         if let Some(old) = replace_linear(&mut self.buffers.owed_cells, Some(LinearGuard::dismiss(sorted))) {
@@ -340,7 +340,7 @@ impl<'v, 'a, 'm> Commit<'v, 'a, 'm> {
             return self.last.definer(cell).ok_or(AnswerError::UnknownCell { cell });
         }
         match cell.0 < self.cells() {
-            true => Ok(self.buffers.dict.definer(usize::try_from(cell.0 - self.last.cells()).expect("local cell index fits in usize"))),
+            true => self.buffers.dict.definer((cell.0 - self.last.cells()) as usize).ok_or(AnswerError::UnknownCell { cell }),
             false => Err(AnswerError::UnknownCell { cell }),
         }
     }
@@ -380,12 +380,12 @@ impl<'v, 'a, 'm> Commit<'v, 'a, 'm> {
             return Err(AnswerError::RowSerial { task, serial: from });
         }
         if !crate::segment::valid_flags(row.flags) {
-            return Err(AnswerError::Bounds { segment: crate::ROOT, section: "row flags", at: usize::try_from(task.0).expect("task id fits in usize") });
+            return Err(AnswerError::Bounds { segment: crate::ROOT, section: "row flags", at: task.0 as usize });
         }
         self.give_value(task)?;
         self.known_task(row.file)?;
         if reads.len() > MAX_READS_PER_ROW {
-            return Err(AnswerError::Cap { what: "reads a row", cap: u64::try_from(MAX_READS_PER_ROW).expect("read cap fits in u64") });
+            return Err(AnswerError::Cap { what: "reads a row", cap: MAX_READS_PER_ROW as u64 });
         }
         for cell in reads.iter() {
             if cell.0 >= self.cells() {
@@ -398,9 +398,9 @@ impl<'v, 'a, 'm> Commit<'v, 'a, 'm> {
             |v: Vec<(CellNo, CellDigest)>| v.drop_with(alloc),
         );
         sorted.sort_unstable_by_key(|(cell, _)| *cell);
-        for j in 0..sorted.len() {
-            let cell = sorted[j].0;
-            if j > 0 && sorted[j - 1].0 == cell {
+        let mut previous = None;
+        for &(cell, _) in sorted.iter() {
+            if previous.replace(cell) == Some(cell) {
                 return Err(AnswerError::DefinedTwice { task, cell });
             }
             if self.definer(cell)? != task {
@@ -434,7 +434,7 @@ impl<'v, 'a, 'm> Commit<'v, 'a, 'm> {
             packed.extend_from_slice(&base.to_le_bytes());
             pack(&mut packed, reads.iter().map(|cell| cell.0), base, width);
         }
-        let meta = u32::try_from(reads.len()).expect("row read count is capped at 24 bits") | (width << 24);
+        let meta = u32::try_from(reads.len()).map_err(|_| AnswerError::Cap { what: "reads a row", cap: MAX_READS_PER_ROW as u64 })? | (width << 24);
         let head = RowHead {
             task: task.0,
             key: row.key.0.0,
@@ -454,7 +454,7 @@ impl<'v, 'a, 'm> Commit<'v, 'a, 'm> {
         let name = if task.0 < self.buffers.dict.first_task {
             self.last.name(task).ok_or(AnswerError::UnknownTask { task })?
         } else {
-            self.buffers.dict.name(task)
+            self.buffers.dict.name(task).ok_or(AnswerError::UnknownTask { task })?
         };
         with alloc = alloc {
             if row.record != Key::default() {
@@ -556,7 +556,7 @@ impl<'v, 'a, 'm> Commit<'v, 'a, 'm> {
             return Err(AnswerError::Cap { what: "request serial", cap: u64::MAX - 1 });
         }
         if summary.len() > MAX_SUMMARY {
-            return Err(AnswerError::Cap { what: "summary bytes", cap: u64::try_from(MAX_SUMMARY).expect("summary cap fits in u64") });
+            return Err(AnswerError::Cap { what: "summary bytes", cap: MAX_SUMMARY as u64 });
         }
         let alloc = self.buffers.alloc;
         let serial = self.serial;
@@ -571,23 +571,23 @@ impl<'v, 'a, 'm> Commit<'v, 'a, 'm> {
         }
         if !self.moved.is_empty() {
             let mut moved = LinearGuard::new(
-                with alloc = alloc { Vec::with_capacity(self.moved.len()) },
+                with alloc = alloc { Vec::with_capacity(self.moved.len().min(4096)) },
                 |v: Vec<(u32, u64)>| v.drop_with(alloc),
             );
             with alloc = alloc { moved.extend_from_iter(self.moved.iter().map(|(cell, at)| (*cell, *at))); }
-            effects.push_segment(SegmentKind::Cells, with (alloc = alloc) { encode_cells(SegmentKind::Cells, &moved, serial) });
+            effects.push_segment(SegmentKind::Cells, with (alloc = alloc) { encode_cells(SegmentKind::Cells, &moved, serial)? });
         }
         // The whole sets: written when they changed, the last's then dropped from the root; an
         // emptied set is an empty segment, so it shadows the last's.
         let owed = LinearGuard::new(with alloc = alloc { self.owed_after() }, |v: Vec<u32>| v.drop_with(alloc));
         if !owed.iter().copied().eq(self.last.owed().map(|task| task.0)) {
-            effects.push_segment(SegmentKind::Owed, with (alloc = alloc) { encode_owed(&owed, serial) });
+            effects.push_segment(SegmentKind::Owed, with (alloc = alloc) { encode_owed(&owed, serial)? });
         }
         if let Some(cells) = self.buffers.owed_cells.as_ref() {
             let changed = !cells.iter().copied().eq(self.last.owed_cells().map(|(cell, at)| (cell.0, at.0)));
             let dropped = self.plant == Plant::OwedCellsEmptyDropped && cells.is_empty();
             if changed && !dropped {
-                effects.push_segment(SegmentKind::OwedCells, with (alloc = alloc) { encode_cells(SegmentKind::OwedCells, cells, serial) });
+                effects.push_segment(SegmentKind::OwedCells, with (alloc = alloc) { encode_cells(SegmentKind::OwedCells, cells, serial)? });
             }
         }
         if !self.buffers.rows.is_empty() {
@@ -609,7 +609,7 @@ impl<'v, 'a, 'm> Commit<'v, 'a, 'm> {
         let refs = &mut effects.buffers.segments;
         let replaced = refs.iter().filter(|one| one.kind.is_whole()).fold(0u16, |mask, one| mask | (1 << one.kind.as_u8()));
         with alloc = alloc {
-            refs.reserve(self.last.segments().len());
+            refs.reserve(self.last.segments().len().min(MAX_SEGMENTS));
             refs.extend_from_iter(self.last.segments().iter().filter(|one| replaced & (1 << one.kind.as_u8()) == 0).copied());
         }
         let runs = refs.iter().filter(|one| one.kind.is_run()).count();
@@ -682,17 +682,17 @@ pub fn compact<'m>(last: &AnswerView<'_>, plant: Plant, alloc: Alloc<'m>) -> Res
         }
     }
     if !moved.is_empty() {
-        effects.push_segment(SegmentKind::Cells, with (alloc = alloc) { encode_cells(SegmentKind::Cells, &moved, serial) });
+        effects.push_segment(SegmentKind::Cells, with (alloc = alloc) { encode_cells(SegmentKind::Cells, &moved, serial)? });
     }
     let mut owed = LinearGuard::new(Vec::new(), |v: Vec<u32>| v.drop_with(alloc));
     with alloc = alloc { owed.extend_from_iter(last.owed().map(|task| task.0)); }
     if !owed.is_empty() {
-        effects.push_segment(SegmentKind::Owed, with (alloc = alloc) { encode_owed(&owed, serial) });
+        effects.push_segment(SegmentKind::Owed, with (alloc = alloc) { encode_owed(&owed, serial)? });
     }
     let mut owed_cells = LinearGuard::new(Vec::new(), |v: Vec<(u32, u64)>| v.drop_with(alloc));
     with alloc = alloc { owed_cells.extend_from_iter(last.owed_cells().map(|(cell, at)| (cell.0, at.0))); }
     if !owed_cells.is_empty() {
-        effects.push_segment(SegmentKind::OwedCells, with (alloc = alloc) { encode_cells(SegmentKind::OwedCells, &owed_cells, serial) });
+        effects.push_segment(SegmentKind::OwedCells, with (alloc = alloc) { encode_cells(SegmentKind::OwedCells, &owed_cells, serial)? });
     }
     if !rows.is_empty() {
         effects.push_segment(SegmentKind::Rows, with (alloc = alloc) { rows.encode(serial)? });

@@ -356,16 +356,16 @@ pub(crate) fn read_commit<'a, R>(
 
 /// Days since 1970-01-01 as (year, month, day) in the proleptic Gregorian calendar (the
 /// civil-from-days algorithm), as git's `gmtime` gives them.
-fn civil(days: i64) -> (i64, u32, u32) {
+fn civil(days: i64) -> Result<(i64, u32, u32), Refused> {
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097);
     let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
     let mp = (5 * doy + 2) / 153;
-    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    (yoe + era * 400 + i64::from(month <= 2), month, day)
+    let day = u32::try_from(doy - (153 * mp + 2) / 5 + 1).map_err(|_| Refused::DateOutOfRange)?;
+    let month = u32::try_from(if mp < 10 { mp + 3 } else { mp - 9 }).map_err(|_| Refused::DateOutOfRange)?;
+    Ok((yoe + era * 400 + i64::from(month <= 2), month, day))
 }
 
 fn digits(out: &mut CapString, value: u64, width: usize) using alloc: Alloc<'_> {
@@ -393,7 +393,7 @@ const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Au
 
 /// Decomposed commit timestamp in its own stored timezone offset (deterministic, zero host TZ).
 struct BrokenDate {
-    timestamp: i64,
+    timestamp: u64,
     zone: i32,
     year: u64,
     month: u32,
@@ -410,7 +410,7 @@ impl BrokenDate {
         let zone_minutes = i64::from(zone / 100) * 60 + i64::from(zone % 100);
         let local = timestamp.checked_add(zone_minutes * 60).ok_or(Refused::DateOutOfRange)?;
         let days = local.div_euclid(86_400);
-        let (year, month, day) = civil(days);
+        let (year, month, day) = civil(days)?;
         if !(0..=9999).contains(&year) {
             return Err(Refused::DateOutOfRange);
         }
@@ -418,7 +418,7 @@ impl BrokenDate {
         let weekday = (days + 4).rem_euclid(7) as usize;
         let secs = local.rem_euclid(86_400) as u64;
         Ok(BrokenDate {
-            timestamp,
+            timestamp: u64::try_from(timestamp).map_err(|_| Refused::DateOutOfRange)?,
             zone,
             year: year as u64,
             month,
@@ -497,9 +497,9 @@ impl BrokenDate {
             DateFormat::Short => self.write_ymd(out),
             DateFormat::Iso => self.write_iso(out),
             DateFormat::IsoStrict => self.write_iso_strict(out),
-            DateFormat::Unix => digits(out, self.timestamp as u64, 1),
+            DateFormat::Unix => digits(out, self.timestamp, 1),
             DateFormat::Raw => {
-                digits(out, self.timestamp as u64, 1);
+                digits(out, self.timestamp, 1);
                 out.push(' ');
                 self.write_zone(out, false);
             }
@@ -528,7 +528,7 @@ impl BrokenDate {
                         StrftimePiece::ZoneColon => self.write_zone(out, true),
                         StrftimePiece::IsoDate => self.write_ymd(out),
                         StrftimePiece::IsoTime => self.write_hms(out),
-                        StrftimePiece::UnixSeconds => digits(out, self.timestamp as u64, 1),
+                        StrftimePiece::UnixSeconds => digits(out, self.timestamp, 1),
                         StrftimePiece::WeekdayShort => out.push_str(self.weekday),
                         StrftimePiece::MonthShort => out.push_str(self.month_name),
                         StrftimePiece::Percent => out.push('%'),
@@ -557,16 +557,14 @@ pub(crate) fn placeholder(
         Placeholder::CommitterIso => BrokenDate::of(commit.committed, commit.zone)?.write_iso(out),
         Placeholder::CommitterShort => BrokenDate::of(commit.committed, commit.zone)?.write_ymd(out),
         Placeholder::CommitterSeconds => {
-            let _ = BrokenDate::of(commit.committed, commit.zone)?;
-            digits(out, commit.committed as u64, 1);
+            digits(out, BrokenDate::of(commit.committed, commit.zone)?.timestamp, 1);
         }
         Placeholder::CommitterDate => BrokenDate::of(commit.committed, commit.zone)?.write_date_format(out, run, date_format)?,
         Placeholder::AuthorIsoStrict => BrokenDate::of(commit.authored, commit.author_zone)?.write_iso_strict(out),
         Placeholder::AuthorIso => BrokenDate::of(commit.authored, commit.author_zone)?.write_iso(out),
         Placeholder::AuthorShort => BrokenDate::of(commit.authored, commit.author_zone)?.write_ymd(out),
         Placeholder::AuthorSeconds => {
-            let _ = BrokenDate::of(commit.authored, commit.author_zone)?;
-            digits(out, commit.authored as u64, 1);
+            digits(out, BrokenDate::of(commit.authored, commit.author_zone)?.timestamp, 1);
         }
         Placeholder::AuthorDate => BrokenDate::of(commit.authored, commit.author_zone)?.write_date_format(out, run, date_format)?,
         Placeholder::Hash => out.push_str(core::str::from_utf8(&oid.hex()).map_err(|_| Refused::Malformed(GitFile::Head))?),
@@ -584,6 +582,7 @@ pub(crate) enum Plant {
     /// An object read back is returned without its SHA-1 checked against its id.
     NoObjectHashCheck,
     /// An index entry's fixed 62 bytes are read before their length is checked.
+    #[cfg(test)]
     IndexEntryLengthUnchecked,
 }
 
@@ -658,12 +657,15 @@ pub(crate) fn parse_index<'i>(bytes: &[u8]) -> Result<Index<'i>, Refused> using 
     for _ in 0..count {
         let start = at;
         let field = |n: usize| be(bytes, start + n * 4).ok_or(bad(start));
-        if start + 62 > end && !planted(Plant::IndexEntryLengthUnchecked) {
+        #[cfg(test)]
+        if planted(Plant::IndexEntryLengthUnchecked) {
+            let _flags = [bytes[start + 60], bytes[start + 61]];
+        }
+        if start + 62 > end {
             return Err(bad(start));
         }
-        // The guard proves the whole record prefix exists. Only the test
-        // oracle can disable it to exercise a truncated entry.
-        let flags = u16::from_be_bytes([bytes[start + 60], bytes[start + 61]]);
+        let flags = bytes.get(start + 60..start + 62).ok_or(bad(start))?;
+        let flags = u16::from_be_bytes(flags.try_into().map_err(|_| bad(start))?);
         let id = bytes.get(start + 40..start + 60).ok_or(bad(start))?;
         let id = Oid(id.try_into().map_err(|_| bad(start))?);
         at = start + 62;
@@ -696,10 +698,8 @@ pub(crate) fn parse_index<'i>(bytes: &[u8]) -> Result<Index<'i>, Refused> using 
                 pos += 1;
                 drop = drop.checked_add(1).and_then(|d| d.checked_mul(128)).ok_or(bad(pos))? | u64::from(byte & 0x7f);
             }
-            if drop > previous.len() as u64 {
-                return Err(bad(at));
-            }
-            let kept = previous.len() - drop as usize;
+            let drop = usize::try_from(drop).map_err(|_| bad(at))?;
+            let kept = previous.len().checked_sub(drop).ok_or(bad(at))?;
             previous.truncate(kept);
             let nul = bytes.get(pos..end).ok_or(bad(pos))?.iter().position(|b| *b == 0).ok_or(bad(pos))?;
             if nul > MOST_INDEX_PATH - kept {
@@ -798,14 +798,30 @@ pub(crate) fn parse_index<'i>(bytes: &[u8]) -> Result<Index<'i>, Refused> using 
 /// file no `text` attribute covers (`core.autocrlf`; refused), or not at all on clean once
 /// `text=auto` is in force (`core.eol`, `core.autocrlf`, `core.safecrlf`: see git_attributes).
 fn config_changes_status(config: &[u8]) -> bool {
+    fn trim(mut bytes: &[u8]) -> &[u8] {
+        while let Some((first, rest)) = bytes.split_first() {
+            if !first.is_ascii_whitespace() {
+                break;
+            }
+            bytes = rest;
+        }
+        while let Some((last, rest)) = bytes.split_last() {
+            if !last.is_ascii_whitespace() {
+                break;
+            }
+            bytes = rest;
+        }
+        bytes
+    }
     config.split(|b| *b == b'\n').any(|line| {
-        let line = line.trim_ascii();
+        let line = trim(line);
         if line.first() == Some(&b'[') {
             return line.get(1..8).is_some_and(|key| key.eq_ignore_ascii_case(b"include"));
         }
         let mut fields = line.splitn(2, |b| *b == b'=');
         let (Some(key), Some(value)) = (fields.next(), fields.next()) else { return false };
-        key.trim_ascii().eq_ignore_ascii_case(b"filemode") && [&b"false"[..], b"no", b"off", b"0"].iter().any(|v| value.trim_ascii().eq_ignore_ascii_case(v))
+        let value = trim(value);
+        trim(key).eq_ignore_ascii_case(b"filemode") && [b"false".as_slice(), b"no", b"off", b"0"].iter().any(|v| value.eq_ignore_ascii_case(v))
     })
 }
 
@@ -953,9 +969,9 @@ fn tracked_line<'a>(entry: &Entry<'_>, work: &str, common: &str, prepared: &Prep
     let executable = entry.mode & 0o111 != 0;
     let mode_differs = want_kind == FileKind::File && stat.executable != executable;
     let same_stat = u64::from(entry.size) == stat.size & 0xffff_ffff
-        && entry.mtime == (stat.mtime.0 as u32, stat.mtime.1)
-        && entry.ctime == (stat.ctime.0 as u32, stat.ctime.1)
-        && entry.ino == stat.ino as u32
+        && entry.mtime == ((stat.mtime.0 & 0xffff_ffff) as u32, stat.mtime.1)
+        && entry.ctime == ((stat.ctime.0 & 0xffff_ffff) as u32, stat.ctime.1)
+        && entry.ino == (stat.ino & 0xffff_ffff) as u32
         && entry.uid == stat.uid
         && entry.gid == stat.gid;
     let racy = i64::from(entry.mtime.0) >= prepared.index_time.0;

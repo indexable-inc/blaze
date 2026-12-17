@@ -280,7 +280,7 @@ impl<A: Allocator + Clone, P: Planted<TarPlant>> PlantedReader<A, P> {
                     }
                 }
                 State::Meta { kind, left, pad } => {
-                    let n = (left as usize).min(rest.len());
+                    let n = usize::try_from(left).unwrap_or(usize::MAX).min(rest.len());
                     self.meta.try_extend_from_slice(rest.get(..n).ok_or(Why::Truncated)?).map_err(Why::Alloc)?;
                     *at += n;
                     if n as u64 == left {
@@ -292,7 +292,7 @@ impl<A: Allocator + Clone, P: Planted<TarPlant>> PlantedReader<A, P> {
                     }
                 }
                 State::Skip { left } => {
-                    let n = left.min(rest.len() as u64) as usize;
+                    let n = usize::try_from(left).unwrap_or(usize::MAX).min(rest.len());
                     *at += n;
                     if n as u64 == left {
                         self.state = State::Header;
@@ -305,7 +305,7 @@ impl<A: Allocator + Clone, P: Planted<TarPlant>> PlantedReader<A, P> {
                     if rest.is_empty() {
                         return Ok(Out::Need);
                     }
-                    let n = left.min(rest.len() as u64) as usize;
+                    let n = usize::try_from(left).unwrap_or(usize::MAX).min(rest.len());
                     let from = *at;
                     *at += n;
                     let last = n as u64 == left;
@@ -348,18 +348,18 @@ impl<A: Allocator + Clone, P: Planted<TarPlant>> PlantedReader<A, P> {
         for (i, &byte) in h.iter().enumerate() {
             let b = if (148..156).contains(&i) { b' ' } else { byte };
             computed += u64::from(b);
-            signed += i32::from(b as i8);
+            signed += i32::from(i8::from_ne_bytes([b]));
         }
-        let checksum = &h[148..156];
-        if !checksum.iter().any(u8::is_ascii_digit) || checksum[0] & 0x80 != 0 {
+        let checksum = h.get(148..156).ok_or(Why::Truncated)?;
+        if !checksum.iter().any(u8::is_ascii_digit) || *checksum.first().ok_or(Why::Truncated)? & 0x80 != 0 {
             return Err(Why::Number(Field::Checksum));
         }
         let stored = number(checksum, Field::Checksum)?;
         if stored != computed && u64::try_from(signed) != Ok(stored) {
             return Err(Why::Checksum { stored, computed });
         }
-        let kind = h[156];
-        let size = number(&h[124..136], Field::Size)?;
+        let kind = *h.get(156).ok_or(Why::Truncated)?;
+        let size = number(h.get(124..136).ok_or(Why::Truncated)?, Field::Size)?;
         match kind {
             b'L' | b'K' | b'x' | b'g' => {
                 if size > u64::from(self.limits.most_meta) {
@@ -369,7 +369,7 @@ impl<A: Allocator + Clone, P: Planted<TarPlant>> PlantedReader<A, P> {
                 // Refuse an impossible length before buffering any of it.
                 let most = self.limits.most_path;
                 if matches!(kind, b'L' | b'K') && size > u64::from(most) + 1 {
-                    let why = PathWhy::TooLong { len: size as u32, most };
+                    let why = PathWhy::TooLong { len: u32::try_from(size).unwrap_or(u32::MAX), most };
                     return Err(if kind == b'L' { Why::Path(why) } else { Why::Target(why) });
                 }
                 let pad = (BLOCK as u64 - size % BLOCK as u64) % BLOCK as u64;
@@ -385,11 +385,15 @@ impl<A: Allocator + Clone, P: Planted<TarPlant>> PlantedReader<A, P> {
 
     fn entry_header(&mut self, kind: u8, header_size: u64) -> Result<Option<Out>, Why> {
         let h = self.header;
-        let ustar = &h[257..263] == b"ustar\0";
+        let ustar = h.get(257..263).ok_or(Why::Truncated)? == b"ustar\0";
         self.raw.clear();
         let overrides = self.pending.take().unwrap_or(Overrides::EMPTY);
-        let name = cstring(&h[..100]).map_err(Why::Path)?;
-        let prefix = if ustar { cstring(&h[345..500]).map_err(Why::Path)? } else { &[] };
+        let name = cstring(h.get(..100).ok_or(Why::Truncated)?).map_err(Why::Path)?;
+        let prefix = if ustar {
+            cstring(h.get(345..500).ok_or(Why::Truncated)?).map_err(Why::Path)?
+        } else {
+            &[]
+        };
         match overrides.path {
             Some(long) => self.raw = long,
             None => {
@@ -404,8 +408,8 @@ impl<A: Allocator + Clone, P: Planted<TarPlant>> PlantedReader<A, P> {
         let size = overrides.size.unwrap_or(header_size);
         let pad = (BLOCK as u64 - size % BLOCK as u64) % BLOCK as u64;
         let long_link = overrides.link;
-        self.mode = (number(&h[100..108], Field::Mode)? & 0o7777) as u32;
-        self.mtime = number(&h[136..148], Field::Mtime)?;
+        self.mode = (number(h.get(100..108).ok_or(Why::Truncated)?, Field::Mode)? & 0o7777) as u32;
+        self.mtime = number(h.get(136..148).ok_or(Why::Truncated)?, Field::Mtime)?;
         self.tag = match kind {
             0 | b'0' | b'7' if !ustar && self.raw.last() == Some(&b'/') => Tag::Dir,
             0 | b'0' | b'7' => Tag::File,
@@ -453,7 +457,8 @@ impl<A: Allocator + Clone, P: Planted<TarPlant>> PlantedReader<A, P> {
                 return Err(Why::LinksRefused);
             }
             self.target.clear();
-            let written = long_link.as_deref().unwrap_or(cstring(&h[157..257]).map_err(Why::Target)?);
+            let link = cstring(h.get(157..257).ok_or(Why::Truncated)?).map_err(Why::Target)?;
+            let written = long_link.as_deref().unwrap_or(link);
             self.target.try_extend_from_slice(written).map_err(Why::Alloc)?;
         }
         if !self.path.is_empty() {
@@ -473,7 +478,7 @@ impl<A: Allocator + Clone, P: Planted<TarPlant>> PlantedReader<A, P> {
 
     /// A metadata header's bytes taken into the next entry's extensions.
     fn extension(&mut self, kind: u8) -> Result<(), Why> {
-        let mut data = &self.meta[..];
+        let mut data = self.meta.as_slice();
         let global = kind == b'g';
         if data.is_empty() || (global && self.pending.is_some()) {
             return Err(Why::PaxRecord);
@@ -481,8 +486,8 @@ impl<A: Allocator + Clone, P: Planted<TarPlant>> PlantedReader<A, P> {
         let mut fields = self.pending.take().unwrap_or(Overrides::EMPTY);
         while !data.is_empty() {
             let (key, val, len) = match kind {
-                b'L' => (&b"path"[..], data.strip_suffix(b"\0").unwrap_or(data), data.len()),
-                b'K' => (&b"linkpath"[..], data.strip_suffix(b"\0").unwrap_or(data), data.len()),
+                b'L' => (b"path".as_slice(), data.strip_suffix(b"\0").unwrap_or(data), data.len()),
+                b'K' => (b"linkpath".as_slice(), data.strip_suffix(b"\0").unwrap_or(data), data.len()),
                 b'x' | b'g' => pax_record(data)?,
                 other => return Err(Why::Kind(other)),
             };
@@ -503,7 +508,8 @@ impl<A: Allocator + Clone, P: Planted<TarPlant>> PlantedReader<A, P> {
                         return Err(why(PathWhy::Empty));
                     }
                     if val.len() > self.limits.most_path as usize {
-                        return Err(why(PathWhy::TooLong { len: val.len() as u32, most: self.limits.most_path }));
+                        let len = u32::try_from(val.len()).unwrap_or(u32::MAX);
+                        return Err(why(PathWhy::TooLong { len, most: self.limits.most_path }));
                     }
                     if val.contains(&0) {
                         return Err(why(PathWhy::Nul));
@@ -568,7 +574,7 @@ impl<A: Allocator, P> PlantedReader<A, P> {
 /// Fixed fields may be full or NUL-padded, never two names separated by NUL.
 fn cstring(bytes: &[u8]) -> Result<&[u8], PathWhy> {
     let name = bytes.split(|&b| b == 0).next().unwrap_or(bytes);
-    if bytes[name.len()..].iter().any(|&b| b != 0) {
+    if bytes.iter().skip(name.len()).any(|&b| b != 0) {
         return Err(PathWhy::Nul);
     }
     Ok(name)

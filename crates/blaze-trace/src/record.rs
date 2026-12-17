@@ -225,16 +225,17 @@ pub fn refused_sites() -> u64 {
 #[cold]
 #[inline(never)]
 fn register(site: &'static Site) -> u32 {
-    let pointer = ptr::from_ref(site).cast_mut();
+    let pointer = (site as *const Site).cast_mut();
     let mut id = 1 + (pointer as usize / align_of::<Site>()) % (MOST_SITES - 1);
     for _ in 1..MOST_SITES {
-        let row = &PROFILE.sites[id];
+        let Some(row) = PROFILE.sites.get(id) else { break };
+        let Ok(site_id) = u32::try_from(id) else { break };
         let occupant = match row.compare_exchange(ptr::null_mut(), pointer, Ordering::AcqRel, Ordering::Acquire) {
             Ok(_) => pointer,
             Err(other) => other,
         };
         if occupant == pointer {
-            let state = (id as u32) << ID_SHIFT;
+            let state = site_id << ID_SHIFT;
             return match site.state.compare_exchange(UNSEEN, state, Ordering::AcqRel, Ordering::Acquire) {
                 Ok(_) => state,
                 Err(other) => other,
@@ -723,7 +724,9 @@ fn parent_of_word(tag: u8, word: u64) -> Parent {
 /// Reads an entry's three payload words.
 pub fn decode(words: [u64; WORDS]) -> Entry {
     let [w0, w1, w2] = words;
-    let (kind, tag, small, site) = (w0 as u8, (w0 >> 8) as u8, (w0 >> 16) as u16, (w0 >> 32) as u32);
+    let [kind, tag, a, b, c, d, e, f] = w0.to_le_bytes();
+    let small = u16::from_le_bytes([a, b]);
+    let site = u32::from_le_bytes([c, d, e, f]);
     match kind {
         kind::OPEN | kind::EVENT if tag > 1 || (tag == 1 && !matches!(w2, 0 | u64::MAX)) => {
             Entry::Unknown { word: w0 }
@@ -748,7 +751,7 @@ pub fn decode(words: [u64; WORDS]) -> Entry {
         },
         kind::TEXT if small == 0 && site == 0 && (1..=16).contains(&tag) => {
             let bytes = (u128::from(w2) << 64 | u128::from(w1)).to_le_bytes();
-            if bytes[usize::from(tag)..].iter().any(|&byte| byte != 0) {
+            if bytes.iter().skip(usize::from(tag)).any(|&byte| byte != 0) {
                 return Entry::Unknown { word: w0 };
             }
             Entry::Text { len: tag, bytes }
@@ -774,8 +777,9 @@ impl Text<'_> {
             return;
         }
         let bits = u128::from_le_bytes(self.chunk);
-        let (low, high) = (bits as u64, (bits >> 64) as u64);
-        push_part(self.config, &THREAD, &[head(kind::TEXT, self.len as u8, 0, 0), low, high]);
+        let (low, high) = ((bits & u128::from(u64::MAX)) as u64, (bits >> 64) as u64);
+        let len = self.len.min(self.chunk.len()) as u8;
+        push_part(self.config, &THREAD, &[head(kind::TEXT, len, 0, 0), low, high]);
         self.chunk = [0; 16];
         self.len = 0;
     }
@@ -784,7 +788,7 @@ impl Text<'_> {
 impl fmt::Write for Text<'_> {
     fn write_str(&mut self, text: &str) -> fmt::Result {
         let room = if self.cut == 0 { self.config.limits.most_text.min(MOST_TEXT) - self.kept } else { 0 };
-        let mut take = room.min(text.len() as u64) as usize;
+        let mut take = usize::try_from(room).map_err(|_| fmt::Error)?.min(text.len());
         while !text.is_char_boundary(take) {
             take -= 1;
         }
@@ -833,8 +837,8 @@ fn field(config: &RingConfig, index: u16, value: &Value<'_>) {
         Value::U64(it) => (tag::U64, it, 0),
         Value::F64(it) => (tag::F64, it.to_bits(), 0),
         Value::Bool(it) => (tag::BOOL, u64::from(it), 0),
-        Value::I128(it) => (tag::I128, it as u64, (it as u128 >> 64) as u64),
-        Value::U128(it) => (tag::U128, it as u64, (it >> 64) as u64),
+        Value::I128(it) => (tag::I128, (it as u128 & u128::from(u64::MAX)) as u64, (it as u128 >> 64) as u64),
+        Value::U128(it) => (tag::U128, (it & u128::from(u64::MAX)) as u64, (it >> 64) as u64),
         Value::Str(it) => formatted(config, format_args!("{it}")),
         Value::Debug(it) => formatted(config, format_args!("{it:?}")),
         Value::Display(it) => formatted(config, format_args!("{it}")),

@@ -6,63 +6,82 @@ use core::fmt;
 use core::ops::{Deref, DerefMut};
 
 use blaze_own::cap::{String, Vec};
-use blaze_own::{Alloc, DropWith, take_option};
+use blaze_own::{Alloc, DropWith, replace_linear};
 
-// A stored fn(T) would make T invariant, preventing a short borrow of
-// nested owners such as Env::vars. A typed destructor keeps it covariant.
-pub(crate) struct Guarded<'a, T: DropWith<Alloc<'a>>> {
-    inner: Option<(T, Alloc<'a>)>,
+// Only reserve a bounded initial buffer. Further growth follows actual writes.
+const INITIAL_BYTES: usize = 64 * 1024;
+
+// An empty container owns no allocation. Replacing the live value with one
+// keeps dereference total even during teardown, without storing a fn(T).
+pub(crate) trait Container<'a>: DropWith<Alloc<'a>> {
+    fn empty() -> Self;
 }
 
-pub(crate) fn guard<'a, T: DropWith<Alloc<'a>>>(
-    #[blaze::consumes] value: T,
-    alloc: Alloc<'a>,
-) -> Guarded<'a, T> {
-    Guarded { inner: Some((value, alloc)) }
+impl<'a, T> Container<'a> for Vec<T> {
+    fn empty() -> Self { Self::new() }
+}
+
+impl<'a> Container<'a> for String {
+    fn empty() -> Self { Self::new() }
 }
 
 #[cfg(feature = "runner")]
-impl<'a, T: DropWith<Alloc<'a>>> Guarded<'a, T> {
+impl<'a, K, V> Container<'a> for blaze_own::cap::BTreeMap<K, V> {
+    fn empty() -> Self { Self::new() }
+}
+
+// A typed destructor keeps T covariant for short borrows such as Env::vars.
+pub(crate) struct Guarded<'a, T: Container<'a>> {
+    inner: (T, Alloc<'a>),
+}
+
+pub(crate) fn guard<'a, T: Container<'a>>(
+    #[blaze::consumes] value: T,
+    alloc: Alloc<'a>,
+) -> Guarded<'a, T> {
+    Guarded { inner: (value, alloc) }
+}
+
+#[cfg(feature = "runner")]
+impl<'a, T: Container<'a>> Guarded<'a, T> {
     pub(crate) fn dismiss(#[blaze::consumes] mut self) -> (T, Alloc<'a>) {
-        take_option(&mut self.inner).expect("guard owns its value until dismissal")
+        (replace_linear(&mut self.inner.0, T::empty()), self.inner.1)
     }
 }
 
-impl<'a, T: DropWith<Alloc<'a>>> Drop for Guarded<'a, T> {
+impl<'a, T: Container<'a>> Drop for Guarded<'a, T> {
     fn drop(&mut self) {
-        if let Some((value, alloc)) = take_option(&mut self.inner) {
-            value.drop_with(alloc);
-        }
+        replace_linear(&mut self.inner.0, T::empty()).drop_with(self.inner.1);
     }
 }
 
-impl<'a, T: DropWith<Alloc<'a>>> Deref for Guarded<'a, T> {
+impl<'a, T: Container<'a>> Deref for Guarded<'a, T> {
     type Target = (T, Alloc<'a>);
 
     fn deref(&self) -> &Self::Target {
-        self.inner.as_ref().expect("guard owns its value until dismissal")
+        &self.inner
     }
 }
 
-impl<'a, T: DropWith<Alloc<'a>>> DerefMut for Guarded<'a, T> {
+impl<'a, T: Container<'a>> DerefMut for Guarded<'a, T> {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        self.inner.as_mut().expect("guard owns its value until dismissal")
+        &mut self.inner
     }
 }
 
-impl<'a, T: DropWith<Alloc<'a>> + fmt::Debug> fmt::Debug for Guarded<'a, T> {
+impl<'a, T: Container<'a> + fmt::Debug> fmt::Debug for Guarded<'a, T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Debug::fmt(&self.0, f)
     }
 }
 
-impl<'a, T: DropWith<Alloc<'a>> + PartialEq> PartialEq for Guarded<'a, T> {
+impl<'a, T: Container<'a> + PartialEq> PartialEq for Guarded<'a, T> {
     fn eq(&self, other: &Self) -> bool {
         self.0 == other.0
     }
 }
 
-impl<'a, T: DropWith<Alloc<'a>> + Eq> Eq for Guarded<'a, T> {}
+impl<'a, T: Container<'a> + Eq> Eq for Guarded<'a, T> {}
 
 /// A scratch vector that releases its allocation on every exit path.
 #[cfg(feature = "runner")]
@@ -75,7 +94,7 @@ impl<'a, T> Scratch<'a, T> {
     }
 
     pub(crate) fn with_capacity(capacity: usize) -> Self using alloc: Alloc<'a> {
-        Self(guard(Vec::with_capacity(capacity), alloc))
+        Self(GuardedVec::<T>::with_capacity(capacity).0)
     }
 }
 
@@ -120,7 +139,8 @@ impl<'a, T> GuardedVec<'a, T> {
     }
 
     pub fn with_capacity(capacity: usize) -> Self using alloc: Alloc<'a> {
-        Self(guard(Vec::with_capacity(capacity), alloc))
+        let limit = INITIAL_BYTES / core::mem::size_of::<T>().max(1);
+        Self(guard(Vec::with_capacity(capacity.min(limit)), alloc))
     }
 
     pub fn with_capacity_in(capacity: usize, alloc: Alloc<'a>) -> Self {
@@ -295,7 +315,7 @@ impl<'a> GuardedString<'a> {
     }
 
     pub fn with_capacity(capacity: usize) -> Self using alloc: Alloc<'a> {
-        Self(guard(String::with_capacity(capacity), alloc))
+        Self(guard(String::with_capacity(capacity.min(INITIAL_BYTES)), alloc))
     }
 
     pub fn with_capacity_in(capacity: usize, alloc: Alloc<'a>) -> Self {

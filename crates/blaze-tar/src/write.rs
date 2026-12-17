@@ -275,28 +275,29 @@ fn split(full: &[u8]) -> Option<(&[u8], &[u8])> {
 /// One ustar header block.
 fn header(prefix: &[u8], name: &[u8], kind: u8, mode: u32, size: u64, link: &[u8]) -> Result<[u8; BLOCK], WriteWhy> {
     fn put(field: &mut [u8], bytes: &[u8]) -> Result<(), PathWhy> {
-        let most = field.len() as u32;
-        let len = bytes.len().min(u32::MAX as usize) as u32;
+        let most = u32::try_from(field.len()).unwrap_or(u32::MAX);
+        let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
         field.get_mut(..bytes.len()).ok_or(PathWhy::TooLong { len, most })?.copy_from_slice(bytes);
         Ok(())
     }
     let mut h = [0u8; BLOCK];
-    put(&mut h[..100], name).map_err(WriteWhy::Path)?;
-    octal(&mut h[100..108], u64::from(mode));
-    octal(&mut h[108..116], 0);
-    octal(&mut h[116..124], 0);
-    octal(&mut h[124..136], size);
-    octal(&mut h[136..148], 0);
-    h[156] = kind;
-    put(&mut h[157..257], link).map_err(WriteWhy::Target)?;
-    h[257..263].copy_from_slice(b"ustar\0");
-    h[263..265].copy_from_slice(b"00");
-    octal(&mut h[329..337], 0);
-    octal(&mut h[337..345], 0);
-    put(&mut h[345..500], prefix).map_err(WriteWhy::Path)?;
-    h[148..156].fill(b' ');
+    let short = WriteWhy::Size { declared: 512, written: BLOCK as u64 };
+    put(h.get_mut(..100).ok_or(short)?, name).map_err(WriteWhy::Path)?;
+    octal(h.get_mut(100..108).ok_or(short)?, u64::from(mode));
+    octal(h.get_mut(108..116).ok_or(short)?, 0);
+    octal(h.get_mut(116..124).ok_or(short)?, 0);
+    octal(h.get_mut(124..136).ok_or(short)?, size);
+    octal(h.get_mut(136..148).ok_or(short)?, 0);
+    *h.get_mut(156).ok_or(short)? = kind;
+    put(h.get_mut(157..257).ok_or(short)?, link).map_err(WriteWhy::Target)?;
+    h.get_mut(257..263).ok_or(short)?.copy_from_slice(b"ustar\0");
+    h.get_mut(263..265).ok_or(short)?.copy_from_slice(b"00");
+    octal(h.get_mut(329..337).ok_or(short)?, 0);
+    octal(h.get_mut(337..345).ok_or(short)?, 0);
+    put(h.get_mut(345..500).ok_or(short)?, prefix).map_err(WriteWhy::Path)?;
+    h.get_mut(148..156).ok_or(short)?.fill(b' ');
     let sum: u64 = h.iter().map(|&b| u64::from(b)).sum();
-    octal(&mut h[148..155], sum);
+    octal(h.get_mut(148..155).ok_or(short)?, sum);
     Ok(h)
 }
 
@@ -313,15 +314,16 @@ fn octal(field: &mut [u8], mut value: u64) {
 }
 
 fn decimal(mut value: u64, buf: &mut [u8; 20]) -> &[u8] {
-    let mut at = buf.len();
-    loop {
-        at -= 1;
-        buf[at] = b'0' + (value % 10) as u8;
+    let mut digits = 0;
+    for byte in buf.iter_mut().rev() {
+        *byte = b'0' + (value % 10) as u8;
+        digits += 1;
         value /= 10;
         if value == 0 {
-            return &buf[at..];
+            break;
         }
     }
+    buf.get(buf.len() - digits..).unwrap_or(buf)
 }
 
 /// A pax record `<len> <key>=<value>\n`, whose length counts its own digits.
@@ -351,5 +353,6 @@ fn pax_record<B: Allocator>(key: &[u8], value: &[u8], out: &mut Vec<u8, B>) -> R
 /// Zeros to the end of the block `size` bytes of data end in.
 fn pad<B: Allocator>(size: u64, out: &mut Vec<u8, B>) {
     let pad = ((BLOCK as u64 - size % BLOCK as u64) % BLOCK as u64) as usize;
-    out.extend_from_slice(&[0; BLOCK][..pad]);
+    // Both callers reserved a full block for padding.
+    out.resize(out.len() + pad, 0);
 }

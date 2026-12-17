@@ -107,7 +107,7 @@ impl<'a> JsonEmitter<'a> {
     }
 
     pub(super) fn add_misformatted_file(&mut self, filename: &FileName, diff: Vec<Mismatch>) {
-        let mut mismatches = Vec::with_capacity(diff.len());
+        let mut mismatches = Vec::with_capacity(diff.len().min(crate::MAX_INITIAL_CAPACITY));
         for mismatch in diff {
             let mut original = ChangedLines::new(mismatch.line_number_orig);
             let mut expected = ChangedLines::new(mismatch.line_number);

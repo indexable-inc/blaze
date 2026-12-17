@@ -560,7 +560,7 @@ fn refused_options(
         }
     }
     invalid.sort_unstable_by_key(|&(at, _)| at);
-    let mut refused = Vec::with_capacity(invalid.len());
+    let mut refused = Vec::with_capacity(invalid.len().min(crate::MAX_INITIAL_CAPACITY));
     let mut chars = text.char_indices().peekable();
     let (mut line, mut column) = (1usize, 1usize);
     for (at, key) in invalid {

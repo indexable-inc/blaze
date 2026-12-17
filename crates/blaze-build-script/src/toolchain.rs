@@ -1073,7 +1073,8 @@ pub fn c_env<'a>(c: &CInputs<'_>, alloc: Alloc<'a>) -> GuardedVec<'a, (GuardedSt
 
 // Assemble strings directly in the representation the public toolchain APIs return.
 fn join_output<'a>(parts: &[&str]) -> GuardedString<'a> using alloc: Alloc<'a> {
-    let mut out = GuardedString::with_capacity(parts.iter().map(|part| part.len()).sum());
+    let capacity = parts.iter().fold(0usize, |size, part| size.saturating_add(part.len()));
+    let mut out = GuardedString::with_capacity(capacity);
     for part in parts {
         out.push_str(part);
     }

@@ -69,7 +69,7 @@ impl From<Vec<Mismatch>> for ModifiedLines {
 
             ModifiedChunk {
                 line_number_orig: mismatch.line_number_orig,
-                lines_removed: num_removed as u32,
+                lines_removed: u32::try_from(num_removed).unwrap_or(u32::MAX),
                 lines: new_lines.collect(),
             }
         });
@@ -153,7 +153,7 @@ enum LineDiff<'a> {
 fn diff_lines<'a>(left: &'a str, right: &'a str) -> Vec<LineDiff<'a>> {
     let left_lines: Vec<&'a str> = left.lines().collect();
     let right_lines: Vec<&'a str> = right.lines().collect();
-    let mut out = Vec::with_capacity(left_lines.len().max(right_lines.len()) + 1);
+    let mut out = Vec::with_capacity(left_lines.len().max(right_lines.len()).min(crate::MAX_INITIAL_CAPACITY));
     for op in myers::diff(&left_lines, &right_lines) {
         let selected = match op.tag {
             myers::Tag::Equal | myers::Tag::Delete => left_lines.get(op.old),
@@ -210,11 +210,14 @@ mod myers {
     }
 
     pub(super) fn diff<T: Eq + Hash>(old: &[T], new: &[T]) -> Vec<Op> {
-        let max_d = ceil_half(old.len() + new.len()) + 1;
-        let mut forward = V::new(max_d);
-        let mut backward = V::new(max_d);
         let mut ops = Vec::new();
-        if conquer(old, 0..old.len(), new, 0..new.len(), &mut forward, &mut backward, &mut ops).is_none() {
+        let script = old.len().checked_add(new.len()).and_then(|size| {
+            let max_d = ceil_half(size) + 1;
+            let mut forward = V::new(max_d)?;
+            let mut backward = V::new(max_d)?;
+            conquer(old, 0..old.len(), new, 0..new.len(), &mut forward, &mut backward, &mut ops)
+        });
+        if script.is_none() {
             // Even if no valid split was found, replacing the whole input is a valid edit.
             ops.clear();
             push(&mut ops, Tag::Delete, 0..old.len(), 0..0);
@@ -224,21 +227,31 @@ mod myers {
     }
 
     struct V {
-        offset: isize,
+        offset: usize,
         v: Vec<usize>,
     }
 
     impl V {
-        fn new(max_d: usize) -> Self {
-            Self { offset: max_d as isize, v: vec![0; 2 * max_d] }
+        fn new(max_d: usize) -> Option<Self> {
+            let len = max_d.checked_mul(2)?;
+            // Bound the frontier in bytes and leave room for signed diagonal differences.
+            if core::alloc::Layout::array::<usize>(len).is_err() {
+                return None;
+            }
+            let mut v = Vec::new();
+            if v.try_reserve_exact(len).is_err() {
+                return None;
+            }
+            v.resize(len, 0);
+            Some(Self { offset: max_d, v })
         }
 
         fn get(&self, k: isize) -> Option<usize> {
-            self.v.get(k.checked_add(self.offset)? as usize).copied()
+            self.v.get(self.offset.checked_add_signed(k)?).copied()
         }
 
         fn set(&mut self, k: isize, x: usize) -> Option<()> {
-            *self.v.get_mut(k.checked_add(self.offset)? as usize)? = x;
+            *self.v.get_mut(self.offset.checked_add_signed(k)?)? = x;
             Some(())
         }
     }
@@ -337,7 +350,10 @@ mod myers {
         backward: &mut V,
     ) -> Option<Middle> {
         let (rows, cols) = (o.len(), n.len());
-        let delta = rows as isize - cols as isize;
+        let (Ok(height), Ok(width)) = (isize::try_from(rows), isize::try_from(cols)) else {
+            return None;
+        };
+        let delta = height - width;
         let odd = delta & 1 == 1;
         forward.set(1, 0)?;
         backward.set(1, 0)?;
@@ -352,8 +368,12 @@ mod myers {
             }
             root = next;
         }
-        let check_at = root.max(32) as isize;
-        for d in 0..=ceil_half(size) as isize {
+        let (Ok(check_at), Ok(limit)) =
+            (isize::try_from(root.max(32)), isize::try_from(ceil_half(size)))
+        else {
+            return None;
+        };
+        for d in 0..=limit {
             if d == check_at {
                 if let Some(matches) = aligned_lines(old, o.clone(), new, n.clone()) {
                     return Some(Middle::Aligned(matches));
@@ -432,9 +452,10 @@ pub(crate) fn make_diff(expected: &str, actual: &str, context_size: usize) -> Ve
             LineDiff::Left(str) => {
                 if lines_since_mismatch >= context_size && lines_since_mismatch > 0 {
                     results.push(mismatch);
+                    let context = u32::try_from(context_queue.len()).unwrap_or(u32::MAX);
                     mismatch = Mismatch::new(
-                        line_number.saturating_sub(context_queue.len() as u32),
-                        line_number_orig.saturating_sub(context_queue.len() as u32),
+                        line_number.saturating_sub(context),
+                        line_number_orig.saturating_sub(context),
                     );
                 }
 
@@ -449,9 +470,10 @@ pub(crate) fn make_diff(expected: &str, actual: &str, context_size: usize) -> Ve
             LineDiff::Right(str) => {
                 if lines_since_mismatch >= context_size && lines_since_mismatch > 0 {
                     results.push(mismatch);
+                    let context = u32::try_from(context_queue.len()).unwrap_or(u32::MAX);
                     mismatch = Mismatch::new(
-                        line_number.saturating_sub(context_queue.len() as u32),
-                        line_number_orig.saturating_sub(context_queue.len() as u32),
+                        line_number.saturating_sub(context),
+                        line_number_orig.saturating_sub(context),
                     );
                 }
 

@@ -23,6 +23,7 @@ use core::{
 use std::{alloc::Global, sync::Arc, thread::ThreadId};
 
 use blaze_core::{Driver, Mapping, Native, SharedMap, lock::Lock};
+use blaze_int::Int;
 use blaze_own::{CachePadded, Share};
 use blaze_keyed::{
     kind::{Key as KeyOf, Kind, Namespace, Tag},
@@ -73,7 +74,7 @@ impl Mapped {
 
     fn payload(&self, entry: &Entry) -> Option<&[u8]> {
         let Ok(start) = usize::try_from(entry.at) else { return None };
-        let end = start.checked_add(entry.len as usize)?;
+        let end = start.checked_add(entry.len.widen_to::<usize>())?;
         if start < HEADER || end as u64 > self.seg.index_at {
             return None;
         }
@@ -176,7 +177,7 @@ impl<D: Driver, S: Allocator + Clone> PlainStore<D, S> {
             generation: CachePadded::new(AtomicU64::new(0)),
             released: CachePadded::new(AtomicU64::new(0)),
         };
-        it.refresh(&it.writer.lock());
+        it.refresh(&it.writer.lock())?;
         Ok(it)
     }
 
@@ -188,7 +189,7 @@ impl<D: Driver, S: Allocator + Clone> PlainStore<D, S> {
 
     /// What the writer mapped since the last refresh, into the table; called under the
     /// writer's lock, so one refresher at a time.
-    fn refresh(&self, writer: &Driven<D, S>) {
+    fn refresh(&self, writer: &Driven<D, S>) -> Result<(), StoreError> {
         let core = writer.core();
         let generation = Generation(core.generation());
         let rows = core.named_rows();
@@ -199,7 +200,7 @@ impl<D: Driver, S: Allocator + Clone> PlainStore<D, S> {
         let from = self.len.load(Ordering::Relaxed);
         let table = self.table.pin();
         for at in from..core.mapped_count() {
-            let proved = core.mapped_at(at);
+            let proved = core.try_mapped_at(at).ok_or(StoreError::Unfinished { what: "refreshing the mapped segment table" })?;
             let seg = *proved.seg();
             let sidecar = core.sidecar_ref_for(&seg);
             // A prior refresh may have unwound before publishing len. Never
@@ -214,7 +215,7 @@ impl<D: Driver, S: Allocator + Clone> PlainStore<D, S> {
                     live: AtomicBool::new(is_live(&seg)),
                 },
             );
-            assert!(inserted.is_ok(), "the table is insert-only: index {at} is inserted once");
+            inserted.map_err(|_| StoreError::Other { what: "duplicate segment in the insert-only mapping table" })?;
         }
         // A replacement may itself be an old, resurrected mapping. Activate all
         // such rows before retiring anything, just as for newly inserted rows.
@@ -239,6 +240,7 @@ impl<D: Driver, S: Allocator + Clone> PlainStore<D, S> {
                 mapped.live.store(false, Ordering::Release);
             }
         }
+        Ok(())
     }
 
     /// The segment and entry of `key` in `spaces`, newest first within each namespace; no
@@ -294,8 +296,7 @@ impl<D: Driver, S: Allocator + Clone> PlainStore<D, S> {
         open.extend(self.writes.iter().map(|it| Held::new(*it)));
         let lanes = self.lanes.pin();
         let lane = Lock::new("store.plain.lane", Lane { open, flushing: None });
-        let replaced = lanes.insert(id, CachePadded::new(lane));
-        assert!(replaced.is_none(), "lane {id} is made once");
+        lanes.try_insert(id, CachePadded::new(lane)).map_err(|_| StoreError::Other { what: "duplicate lane id" })?;
         Ok(LaneId(id))
     }
 
@@ -411,10 +412,16 @@ impl<D: Driver, S: Allocator + Clone> PlainStore<D, S> {
         let mut writer = self.writer.lock();
         // Each lane's batches, moved out for this commit and kept readable by its worker; a
         // lane's lock is held for the swap only, so its worker puts on into a fresh batch.
-        let mut taken: Vec<(usize, Arc<Vec<Held>, Global>)> = Vec::new_in(Global);
-        for (&id, lane) in self.lanes.pin().iter() {
+        let lanes = self.lanes.pin();
+        let mut ordered = Vec::new_in(Global);
+        ordered.extend(lanes.iter());
+        ordered.sort_unstable_by_key(|&(id, _)| *id);
+        if ordered.iter().any(|(_, lane)| lane.lock().flushing.is_some()) {
+            return Err(StoreError::Busy { phase: "finishing a previous lane commit" });
+        }
+        let mut taken = Vec::new_in(Global);
+        for (_, lane) in ordered {
             let mut state = lane.lock();
-            debug_assert!(state.flushing.is_none(), "a commit lets go of what it took before the next starts");
             if !state.holds() {
                 continue;
             }
@@ -423,7 +430,7 @@ impl<D: Driver, S: Allocator + Clone> PlainStore<D, S> {
             let open = core::mem::replace(&mut state.open, fresh);
             let flushing = Arc::new_in(open, Global);
             state.flushing = Some(Arc::clone(&flushing));
-            taken.push((id, flushing));
+            taken.push((lane, flushing));
         }
         let mut batches: Vec<&Batch> = Vec::new_in(Global);
         for (_, held) in &taken {
@@ -431,24 +438,36 @@ impl<D: Driver, S: Allocator + Clone> PlainStore<D, S> {
         }
         let outcome = writer.commit_with(&batches);
         drop(batches);
-        if outcome.is_ok() {
+        let publication = if outcome.is_ok() {
             // Publish both the table and the retry signal before any lane can miss its batch.
-            self.refresh(&writer);
-            self.released.fetch_add(1, Ordering::Release);
-        }
-        let lanes = self.lanes.pin();
-        for (id, flushing) in taken {
-            let mut state = lanes.get(&id).expect("a flushed lane remains registered").lock();
+            self.refresh(&writer).map(|()| {
+                self.released.fetch_add(1, Ordering::Release);
+            })
+        } else {
+            Ok(())
+        };
+        let mut restore = Ok(());
+        for (lane, flushing) in taken {
+            let mut state = lane.lock();
             state.flushing = None;
-            if outcome.is_err() {
+            if outcome.is_err() || publication.is_err() {
                 // Given back, ahead of the puts made while the commit ran.
-                let mut back = Arc::try_unwrap(flushing).unwrap_or_else(|_| unreachable!("the commit and the lane held the only two"));
-                for (back, since) in back.iter_mut().zip(state.open.iter()) {
-                    back.absorb(since);
+                match Arc::try_unwrap(flushing) {
+                    Ok(mut back) => {
+                        for (back, since) in back.iter_mut().zip(state.open.iter()) {
+                            back.absorb(since);
+                        }
+                        state.open = back;
+                    }
+                    Err(shared) => {
+                        state.flushing = Some(shared);
+                        restore = Err(StoreError::Other { what: "a failed commit still has a shared lane batch" });
+                    }
                 }
-                state.open = back;
             }
         }
+        restore?;
+        publication?;
         outcome.map(|it| Generation(it.generation))
     }
 
@@ -505,7 +524,8 @@ impl<D: Driver, S: Allocator + Clone> Store for PlainStore<D, S> {
         if found.is_none() {
             if let Some(lane) = self.own_lane() {
                 let lanes = self.lanes.pin();
-                if lanes.get(&lane.0).expect("a thread owns a registered lane").lock().get_any(&self.reads, &Key(key.id())).is_some() {
+                let registered = lanes.get(&lane.0).ok_or(StoreError::Other { what: "calling thread lost its registered lane" })?;
+                if registered.lock().get_any(&self.reads, &Key(key.id())).is_some() {
                     return Err(StoreError::Uncommitted { tag: K::TAG, key: key.id() });
                 }
             }
@@ -515,7 +535,7 @@ impl<D: Driver, S: Allocator + Clone> Store for PlainStore<D, S> {
         }
         let Some((mapped, entry)) = found else { return Ok(None) };
         if entry.tag != K::TAG {
-            return Err(StoreError::TwoValues(read_of_another_kind(key.id(), K::TAG, Holder::Committed, entry.tag, entry.len as usize)));
+            return Err(StoreError::TwoValues(read_of_another_kind(key.id(), K::TAG, Holder::Committed, entry.tag, entry.len.widen_to::<usize>())));
         }
         let bytes = mapped.payload(&entry).ok_or(StoreError::Layout {
             segment: SegmentId(mapped.seg.digest), what: "record outside its payload area", at: entry.at,
@@ -555,7 +575,7 @@ impl<D: Driver, S: Allocator + Clone> Store for PlainStore<D, S> {
         // no more) bounds them.
         let most = u32::try_from(writer.core().segments().len()).unwrap_or(u32::MAX).saturating_add(1);
         let slices = writer.compact_foreground(most)?;
-        self.refresh(&writer);
+        self.refresh(&writer)?;
         let mut out = Compacted::default();
         for it in &slices {
             out.kept = out.kept.saturating_add(it.kept);

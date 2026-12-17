@@ -30,12 +30,12 @@ fn last_delimiter(provider: &SnippetProvider, original: Span, needle: &str) -> O
     let snippet = provider.span_to_snippet(original)?;
     // Keep the lexer state across matches. Restarting inside a string can
     // mistake its closing quote for an opening quote and hide the real delimiter.
-    let mut offset = 0;
+    let mut offset = 0usize;
     let mut last = None;
     for token in rustc_lexer::tokenize(snippet, rustc_lexer::FrontmatterAllowed::No) {
-        let end = offset + token.len as usize;
+        let end = offset.checked_add(token.len as usize)?;
         if snippet.get(offset..end) == Some(needle) {
-            last = Some(original.lo() + BytePos(offset as u32));
+            last = Some(original.lo().checked_add(offset)?);
         }
         offset = end;
     }
@@ -52,7 +52,7 @@ impl SpanUtils for SnippetProvider {
 
     fn span_after_last(&self, original: Span, needle: &str) -> BytePos {
         last_delimiter(self, original, needle)
-            .map(|pos| pos + BytePos(needle.len() as u32))
+            .and_then(|pos| pos.checked_add(needle.len()))
             .unwrap_or_else(|| original.lo().clamp(self.start_pos(), self.end_pos()))
     }
 
@@ -68,13 +68,13 @@ impl SpanUtils for SnippetProvider {
 
     fn opt_span_after(&self, original: Span, needle: &str) -> Option<BytePos> {
         self.opt_span_before(original, needle)
-            .map(|bytepos| bytepos + BytePos(needle.len() as u32))
+            .and_then(|bytepos| bytepos.checked_add(needle.len()))
     }
 
     fn opt_span_before(&self, original: Span, needle: &str) -> Option<BytePos> {
         let snippet = self.span_to_snippet(original)?;
         let offset = snippet.find_uncommented(needle)?;
 
-        Some(original.lo() + BytePos(offset as u32))
+        original.lo().checked_add(offset)
     }
 }

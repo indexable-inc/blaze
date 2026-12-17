@@ -864,8 +864,7 @@ fn finalize_btree_page(
 ) -> PageRef {
     let raw = block.as_bytes_mut();
     copy_into(raw, 0, &BTREE_MAGIC);
-    raw[4] = kind;
-    raw[5] = BTREE_VERSION;
+    copy_into(raw, 4, &[kind, BTREE_VERSION]);
     copy_into(raw, 6, &entry_count.to_le_bytes());
     copy_into(raw, 8, &pba.to_le_bytes());
     copy_into(raw, 16, &txg.to_le_bytes());
@@ -987,7 +986,7 @@ fn read_authenticated_page<D: BlockDriver, A: Allocator + Copy>(
     let expected_pba = expected.pba;
     let block = pager.read_ref(expected)?;
     let raw = block.as_bytes();
-    if raw.get(0..4).unwrap_or(&[]) != BTREE_MAGIC || raw[5] != BTREE_VERSION {
+    if raw.get(0..4).unwrap_or(&[]) != BTREE_MAGIC || raw.get(5) != Some(&BTREE_VERSION) {
         return Err(DbError::CorruptPage { page: expected_pba, reason: "invalid B+Tree magic or version" });
     }
     if raw.get(4080..4088).unwrap_or(&[]) != BTREE_TRAILER_MAGIC {
@@ -1012,7 +1011,7 @@ fn read_authenticated_page<D: BlockDriver, A: Allocator + Copy>(
         });
     }
 
-    if !matches!(raw[4], KIND_LEAF | KIND_INTERNAL) {
+    if !matches!(raw.get(4).copied(), Some(KIND_LEAF | KIND_INTERNAL)) {
         return Err(DbError::CorruptPage { page: expected_pba, reason: "unknown B+Tree node kind" });
     }
     Ok(block)
@@ -1033,7 +1032,10 @@ fn read_node<D: BlockDriver, A: Allocator + Copy>(
     let block = read_authenticated_page(pager, expected)?;
     let raw = block.as_bytes();
     path.depth += 1;
-    let kind = raw[4];
+    let kind = *raw.get(4).ok_or(DbError::CorruptPage {
+        page: expected_pba,
+        reason: "missing B+Tree node kind",
+    })?;
     let entry_count = usize::from(read_u16_le(raw, 6));
     let mut cursor = NODE_HEADER_LEN;
     let body_end = NODE_HEADER_LEN + NODE_BODY_LEN;

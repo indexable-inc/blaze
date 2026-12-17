@@ -78,7 +78,7 @@ pub(crate) fn rewrite_string<'a>(
 
     // `cur_start` is the position in `orig` of the start of the current line.
     let mut cur_start = 0;
-    let mut result = String::with_capacity(stripped_str.len());
+    let mut result = String::with_capacity(stripped_str.len().min(crate::MAX_INITIAL_CAPACITY));
     result.push_str(fmt.opener);
 
     // Snip a line at a time from `stripped_str` until it is used up. Push the snippet
@@ -394,7 +394,7 @@ fn graphemes_width(graphemes: &[&str]) -> usize {
 /// last backslash, the break and the ASCII whitespace that follows.
 fn strip_line_breaks(orig: &str) -> Option<String> {
     let bytes = orig.as_bytes();
-    let mut out = String::with_capacity(orig.len());
+    let mut out = String::with_capacity(orig.len().min(crate::MAX_INITIAL_CAPACITY));
     let mut i = 0;
     while let Some(c) = orig.get(i..)?.chars().next() {
         let after = i + c.len_utf8();

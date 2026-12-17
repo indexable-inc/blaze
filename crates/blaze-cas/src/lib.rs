@@ -39,7 +39,7 @@ fn prefix<const N: usize>(bytes: &[u8]) -> Option<&[u8; N]> {
 }
 
 fn split_prefix<const N: usize>(bytes: &[u8]) -> Option<(&[u8; N], &[u8])> {
-    Some((prefix(bytes)?, &bytes[N..]))
+    Some((prefix(bytes)?, bytes.get(N..)?))
 }
 
 fn byte_rows<const N: usize>(bytes: &[u8]) -> (&[[u8; N]], &[u8]) {
@@ -83,16 +83,16 @@ fn splitmix64(mut x: u64) -> u64 {
 /// An odd multiply alone preserves bit-63 flips, which cancel in pairwise sums.
 #[inline]
 fn index_words(key: &[u8; 32], seed: u64) -> [u64; 3] {
-    let lanes: &[[u8; 8]; 4] = blaze_own::pod::cast_ref(key);
+    let &[a, b, c, d]: &[[u8; 8]; 4] = blaze_own::pod::cast_ref(key);
     let lane = |bytes, multiplier, shift: u32| {
         let x = u64::from_le_bytes(bytes);
         let product = (x ^ (x >> 32)).wrapping_mul(multiplier);
         product ^ (product >> shift)
     };
-    let a = lane(lanes[0], 0xa076_1d64_78bd_642f, 29);
-    let b = lane(lanes[1], 0xe703_7ed1_a0b4_28db, 31);
-    let c = lane(lanes[2], 0x8ebc_6af0_9c88_c6e3, 27);
-    let d = lane(lanes[3], 0x5899_65cc_7537_4cc3, 33);
+    let a = lane(a, 0xa076_1d64_78bd_642f, 29);
+    let b = lane(b, 0xe703_7ed1_a0b4_28db, 31);
+    let c = lane(c, 0x8ebc_6af0_9c88_c6e3, 27);
+    let d = lane(d, 0x5899_65cc_7537_4cc3, 33);
     let next = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
     let last = next.wrapping_add(0x9e37_79b9_7f4a_7c15);
     [

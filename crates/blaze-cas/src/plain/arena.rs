@@ -136,6 +136,7 @@ pub(super) type Block16 = [u8; 16];
 /// A sealed record's place: its key, its first block, its length, its kind and namespace.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) struct RunEntry {
+    pub slab: u32,
     pub key: [u8; 32],
     pub block: u32,
     pub len: u32,
@@ -226,16 +227,18 @@ impl Arena {
                 return *block;
             }
             let mut block = [0; 16];
-            let mut filled = 0;
-            while filled < 16 {
+            let mut remaining = block.as_mut_slice();
+            while !remaining.is_empty() {
                 if rest.is_empty() {
                     let Some(part) = next.next() else { break };
                     rest = part;
                 }
-                let take = rest.len().min(16 - filled);
-                block[filled..filled + take].copy_from_slice(&rest[..take]);
-                filled += take;
-                rest = &rest[take..];
+                let take = rest.len().min(remaining.len());
+                let (src, tail) = rest.split_at(take);
+                let (dst, unused) = remaining.split_at_mut(take);
+                dst.copy_from_slice(src);
+                rest = tail;
+                remaining = unused;
             }
             block
         }).map_err(reserve("bytes past the blocks reserved", wanted_bytes))?;
@@ -247,7 +250,7 @@ impl Arena {
     /// watermark; `u32::MAX` for the owner, which reads all it published).
     pub(super) fn bytes(&self, upto: u32, block: u32, len: u32) -> Option<&[u8]> {
         let all = self.blocks.as_slice();
-        let seen = &all[..(upto as usize).min(all.len())];
+        let seen = all.get(..(upto as usize).min(all.len()))?;
         let need = ceil_ratio!(len as usize, 16).max(1);
         let start = block as usize;
         let blocks = seen.get(start..start.checked_add(need)?)?;
@@ -256,7 +259,7 @@ impl Arena {
 
     /// `sorted` (entries sorted by key, of records whose blocks are published) sealed as one
     /// run: its entries published, then the run. The runs published after.
-    pub(super) fn seal(&self, mut sorted: impl ExactSizeIterator<Item = RunEntry>) -> Result<u32, LentError> {
+    pub(super) fn seal(&self, sorted: &[RunEntry]) -> Result<u32, LentError> {
         let count = sorted.len();
         let published = self.runs();
         if count == 0 {
@@ -278,9 +281,8 @@ impl Arena {
         let run = self.runs.get(published).ok_or(LentError::ArenaReserve {
             what: "the next reserved run slot", wanted: 1, why: None,
         })?;
-        let start = self.entries.writer().try_extend_with(count, |_| {
-            sorted.next().expect("the run length is exact")
-        }).map_err(reserve("record entries past those reserved", count))?;
+        let start = self.entries.try_extend_from_slice(sorted)
+            .map_err(reserve("record entries past those reserved", count))?;
         debug_assert_eq!(start, run.start);
         run.len.store(len, Ordering::Relaxed);
         // After its entries: a reader that sees the run sees them and its length.
@@ -337,7 +339,7 @@ impl ArenaView {
         let slabs = match slabs {
             [] => return Ok(None),
             [slab] => ArenaViewSlabs::One(SlabView::of(slab)),
-            _ => {
+            [_, _, ..] => {
                 let mut views = Vec::try_with_capacity_in(slabs.len(), alloc).map_err(|_| LentError::Arena {
                     bytes: slabs.len().saturating_mul(core::mem::size_of::<SlabView>()),
                 })?;

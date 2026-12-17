@@ -55,6 +55,24 @@
         "crates/blaze-report/src/render.rs",
         "crates/blaze-report/src/ui.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H316",
+      "severity": "P1",
+      "summary": "Remove panic paths and Stage-0 grouping calls from reports",
+      "mechanism": "Use checked access, bounded reservations, saturating widths and fixed-buffer number formatting. Emit escaped JSON on writer failure and group adjacent findings and atoms without chunk_by. Six-rule static audit only. No builds or tests.",
+      "files": [
+        "crates/blaze-report/src/data.rs",
+        "crates/blaze-report/src/frame/draw.rs",
+        "crates/blaze-report/src/frame/mod.rs",
+        "crates/blaze-report/src/frame/plain.rs",
+        "crates/blaze-report/src/frame/text.rs",
+        "crates/blaze-report/src/lib.rs",
+        "crates/blaze-report/src/query.rs",
+        "crates/blaze-report/src/render.rs",
+        "crates/blaze-report/src/ui.rs"
+      ]
     }
   ],
   "open": [],

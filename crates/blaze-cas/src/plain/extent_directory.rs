@@ -97,7 +97,10 @@ impl<A: Allocator + Clone> ExtentDirectory<A> {
     }
 
     pub(super) fn entries(&self) -> impl Iterator<Item = (Key, ExtentLoc)> + '_ {
-        self.by_key.iter().map(|(&key, (location, _))| (Key(ContentId(key)), location.loc))
+        let mut keys = Vec::new_in(self.by_key.allocator().clone());
+        keys.extend(self.by_key.iter().map(|(&key, _)| Key(ContentId(key))));
+        keys.sort_unstable();
+        keys.into_iter().filter_map(move |key| self.by_key.get(&key.0.0).map(|(location, _)| (key, location.loc)))
     }
 
     pub(super) fn insert(&mut self, key: Key, loc: ExtentLoc, checked: bool) {
@@ -108,12 +111,27 @@ impl<A: Allocator + Clone> ExtentDirectory<A> {
             }
             let digest = old.loc.segment_digest.0;
             let slot = *slot;
-            let keys = self.by_segment.get_mut(&digest).expect("indexed segment");
-            keys.swap_remove(slot);
-            if let Some(moved) = keys.get(slot) {
-                self.by_key.get_mut(&moved.0.0).expect("indexed moved key").1 = slot;
-            } else if keys.is_empty() {
-                self.by_segment.remove(&digest);
+            // An inconsistent reverse index cannot safely drive retirement.
+            // Discard the hints and rebuild from canonical lookups.
+            let removed = self.by_segment.get_mut(&digest).and_then(|keys| {
+                if keys.get(slot) != Some(&key) {
+                    return None;
+                }
+                keys.swap_remove(slot);
+                if let Some(moved) = keys.get(slot) {
+                    self.by_key.get_mut(&moved.0.0)?.1 = slot;
+                }
+                Some(keys.is_empty())
+            });
+            match removed {
+                Some(true) => { self.by_segment.remove(&digest); }
+                Some(false) => {}
+                None => {
+                    self.by_key.clear();
+                    self.by_segment.clear();
+                    self.synced_head = None;
+                    self.repair = true;
+                }
             }
         }
         let alloc = self.by_key.allocator();

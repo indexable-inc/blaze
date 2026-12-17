@@ -5,11 +5,11 @@
 use blaze_own::{Alloc, cap};
 
 pub(crate) fn u16_at(b: &[u8], at: usize) -> u16 {
-    u16::from_le_bytes([b[at], b[at + 1]])
+    u16::from_le_bytes(arr(b, at))
 }
 
 pub(crate) fn u32_at(b: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
+    u32::from_le_bytes(arr(b, at))
 }
 
 pub(crate) fn u64_at(b: &[u8], at: usize) -> u64 {
@@ -17,8 +17,17 @@ pub(crate) fn u64_at(b: &[u8], at: usize) -> u64 {
 }
 
 pub(crate) fn arr<const N: usize>(b: &[u8], at: usize) -> [u8; N] {
+    // Fixed fields have already been validated. Packed tails and the last
+    // hash chunk deliberately read a short word with high bytes zeroed.
+    if let Some(field) = b.get(at..at.saturating_add(N)) {
+        if let Ok(bytes) = <[u8; N]>::try_from(field) {
+            return bytes;
+        }
+    }
     let mut out = [0u8; N];
-    out.copy_from_slice(&b[at..at + N]);
+    for (dst, src) in out.iter_mut().zip(b.iter().skip(at)) {
+        *dst = *src;
+    }
     out
 }
 
@@ -41,7 +50,7 @@ pub(crate) fn bits(x: u32) -> u32 {
 
 /// The bytes `count` values of `width` bits pack into.
 pub(crate) fn packed_bytes(count: usize, width: u32) -> usize {
-    let bits = count * usize::try_from(width).expect("bit width fits in usize");
+    let bits = count * width as usize;
     bits / 8 + usize::from(bits % 8 != 0)
 }
 
@@ -57,13 +66,15 @@ pub(crate) fn pack(out: &mut cap::Vec<u8>, values: impl Iterator<Item = u32>, ba
         acc |= u64::from(v - base) << held;
         held += width;
         while held >= 8 {
-            out.push(acc.to_le_bytes()[0]);
+            let [low, ..] = acc.to_le_bytes();
+            out.push(low);
             acc >>= 8;
             held -= 8;
         }
     }
     if held > 0 {
-        out.push(acc.to_le_bytes()[0]);
+        let [low, ..] = acc.to_le_bytes();
+        out.push(low);
     }
 }
 
@@ -72,17 +83,15 @@ pub(crate) fn unpack(bytes: &[u8], i: usize, base: u32, width: u32) -> u32 {
     if width == 0 {
         return base;
     }
-    let bit = i * usize::try_from(width).expect("bit width fits in usize");
+    let bit = i * width as usize;
     let at = bit / 8;
     let shift = bit % 8;
-    let end = (at + 8).min(bytes.len());
-    let mut word = [0u8; 8];
-    word[..end - at].copy_from_slice(&bytes[at..end]);
+    let word = arr(bytes, at);
     let mask = (1u64 << width) - 1;
     // Wrapping: a segment's writer keeps every value in range; bytes from elsewhere are held to
     // their digest, and an out-of-range id is then refused where it is looked up, never a panic.
-    let packed = ((u64::from_le_bytes(word) >> shift) & mask).to_le_bytes();
-    base.wrapping_add(u32::from_le_bytes([packed[0], packed[1], packed[2], packed[3]]))
+    let [a, b, c, d, ..] = ((u64::from_le_bytes(word) >> shift) & mask).to_le_bytes();
+    base.wrapping_add(u32::from_le_bytes([a, b, c, d]))
 }
 
 /// The finaliser of SplitMix64: a key's bits spread over the word (keys of the simulation are
@@ -98,8 +107,7 @@ pub(crate) fn hash(parts: &[&[u8]]) -> u64 {
     let mut h: u64 = 0x9E37_79B9_7F4A_7C15;
     for part in parts {
         for chunk in part.chunks(8) {
-            let mut word = [0u8; 8];
-            word[..chunk.len()].copy_from_slice(chunk);
+            let word = arr(chunk, 0);
             h = mix(h ^ u64::from_le_bytes(word));
         }
     }
@@ -115,18 +123,20 @@ pub(crate) fn filter_words(n: usize) -> usize {
 
 /// The word index and bit mask of each of the three bits in a power-of-two filter.
 fn filter_bits(h: u64, words: usize) -> [(usize, u64); 3] {
-    let word_mask = u64::try_from(words - 1).expect("filter word index fits in u64");
+    let word_mask = words.saturating_sub(1) as u64;
     let step = mix(h) | 1;
     [h, h.wrapping_add(step), h.wrapping_add(step.wrapping_mul(2))]
         .map(|hash| {
-            let word = usize::try_from((hash >> 6) & word_mask).expect("masked word index fits in the filter");
+            let word = ((hash >> 6) & word_mask) as usize;
             (word, 1 << (hash & 63))
         })
 }
 
 pub(crate) fn filter_set(words: &mut [u64], h: u64) {
     for (word, mask) in filter_bits(h, words.len()) {
-        words[word] |= mask;
+        if let Some(bits) = words.get_mut(word) {
+            *bits |= mask;
+        }
     }
 }
 

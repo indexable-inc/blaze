@@ -17,6 +17,7 @@
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
 
+use blaze_int::{Int, Narrowed};
 use blaze_own::Vec;
 use core::alloc::Allocator;
 
@@ -46,6 +47,7 @@ pub enum Error {
 /// One owned flat image. Construction reserves the entire output once.
 pub struct EliasFano<A: Allocator> {
     bytes: Vec<u8, A>,
+    len: usize,
 }
 
 /// Proof that the borrowed image is structurally valid and nondecreasing.
@@ -66,14 +68,18 @@ struct Layout {
 
 impl Layout {
     // n is in 1..=128; span/n bounds the high part even for u64::MAX.
-    fn new(span: u64, n: usize, uniform: bool) -> Self {
+    fn new(span: u64, n: usize, uniform: bool) -> Option<Self> {
         if span == 0 || uniform {
             let stride = if uniform { span / (n - 1) as u64 } else { 0 };
-            return Self { width: 0, low_bits: 0, high_bits: 0, stride };
+            return Some(Self { width: 0, low_bits: 0, high_bits: 0, stride });
         }
         let quotient = span / n as u64;
         let width = if quotient == 0 { 0 } else { 63 - quotient.leading_zeros() as usize };
-        Self { width, low_bits: n * width, high_bits: (span >> width) as usize + n, stride: 0 }
+        let high_bits = match (span >> width).narrow::<usize>() {
+            Ok(high) => high.checked_add(n)?,
+            Err(Narrowed { .. }) => return None,
+        };
+        Some(Self { width, low_bits: n * width, high_bits, stride: 0 })
     }
 
     fn low_bytes(self) -> usize {
@@ -92,14 +98,14 @@ fn uniform_stride(span: u64, n: usize) -> Option<u64> {
     Some(span / (n - 1) as u64)
 }
 
-fn block_layout<T: Copy + Into<u64>>(block: &[T]) -> (u64, u64, Layout) {
-    let base = block[0].into();
-    let last = block[block.len() - 1].into();
+fn block_layout<T: Copy + Into<u64>>(block: &[T]) -> Result<(u64, u64, Layout), Error> {
+    let base = (*block.first().ok_or(Error::InvalidLayout)?).into();
+    let last = (*block.last().ok_or(Error::InvalidLayout)?).into();
     let span = last - base;
     let uniform = uniform_stride(span, block.len()).is_some_and(|stride| {
-        block.windows(2).all(|pair| pair[1].into() - pair[0].into() == stride)
+        block.iter().zip(block.iter().skip(1)).all(|(&a, &b)| b.into() - a.into() == stride)
     });
-    (base, last, Layout::new(span, block.len(), uniform))
+    Ok((base, last, Layout::new(span, block.len(), uniform).ok_or(Error::TooLarge)?))
 }
 
 fn directory_end(n: usize) -> Result<usize, Error> {
@@ -107,21 +113,21 @@ fn directory_end(n: usize) -> Result<usize, Error> {
         .and_then(|size| size.checked_add(HEADER)).ok_or(Error::TooLarge)
 }
 
-fn read_u64(bytes: &[u8]) -> u64 {
-    let mut word = [0; 8];
-    word.copy_from_slice(bytes);
-    u64::from_le_bytes(word)
+fn read_u64(bytes: &[u8], at: usize) -> Option<u64> {
+    Some(u64::from_le_bytes(*crate::prefix(bytes.get(at..)?)?))
 }
 
 fn read_word(bytes: &[u8]) -> u64 {
     let mut word = [0; 8];
-    word[..bytes.len()].copy_from_slice(bytes);
+    for (dst, &src) in word.iter_mut().zip(bytes) {
+        *dst = src;
+    }
     u64::from_le_bytes(word)
 }
 
-fn low_at(bytes: &[u8], width: usize, index: usize) -> u64 {
+fn low_at(bytes: &[u8], width: usize, index: usize) -> Option<u64> {
     if width == 0 {
-        return 0;
+        return Some(0);
     }
     let bit = width * index;
     let start = bit / 8;
@@ -129,20 +135,23 @@ fn low_at(bytes: &[u8], width: usize, index: usize) -> u64 {
     // A field crossing a word boundary needs at most nine bytes. A u128
     // also keeps the width=63 case free of shifts by the word size.
     let mut word = [0; 16];
-    word[..size].copy_from_slice(&bytes[start..start + size]);
-    ((u128::from_le_bytes(word) >> (bit % 8)) as u64) & ((1u64 << width) - 1)
+    word.get_mut(..size)?.copy_from_slice(bytes.get(start..start + size)?);
+    let field = (u128::from_le_bytes(word) >> (bit % 8)) & ((1u128 << width) - 1);
+    // The mask retains at most 63 bits.
+    Some(field.saturate::<u64>())
 }
 
-fn write_low(bytes: &mut [u8], width: usize, index: usize, value: u64) {
+fn write_low(bytes: &mut [u8], width: usize, index: usize, value: u64) -> Result<(), Error> {
     let bit = width * index;
     let size = ceil_ratio!(bit % 8 + width, 8);
     if width == 0 {
-        return;
+        return Ok(());
     }
     let word = (u128::from(value & ((1u64 << width) - 1)) << (bit % 8)).to_le_bytes();
-    for (dst, src) in bytes[bit / 8..bit / 8 + size].iter_mut().zip(&word[..size]) {
+    for (dst, src) in bytes.get_mut(bit / 8..bit / 8 + size).ok_or(Error::InvalidLayout)?.iter_mut().zip(&word) {
         *dst |= *src;
     }
+    Ok(())
 }
 
 fn select_high(bytes: &[u8], mut rank: usize) -> Option<usize> {
@@ -187,44 +196,44 @@ impl<A: Allocator> EliasFano<A> {
 
     fn encode_values<T: Copy + Into<u64>>(values: &[T], alloc: A) -> Result<Self, Error> {
         let count = u64::try_from(values.len()).map_err(|_| Error::TooLarge)?;
-        for (i, pair) in values.windows(2).enumerate() {
-            if pair[0].into() > pair[1].into() {
+        for (i, (&a, &b)) in values.iter().zip(values.iter().skip(1)).enumerate() {
+            if a.into() > b.into() {
                 return Err(Error::Unsorted { index: i + 1 });
             }
         }
         let payload = directory_end(values.len())?;
         let mut size = payload;
         for block in values.chunks(BLOCK) {
-            size = size.checked_add(block_layout(block).2.bytes()).ok_or(Error::TooLarge)?;
+            size = size.checked_add(block_layout(block)?.2.bytes()).ok_or(Error::TooLarge)?;
         }
         // Vec cannot hold a buffer exceeding isize::MAX even on a 64-bit host.
-        if size > isize::MAX as usize || size as u128 >= u128::from(UNIFORM) {
+        if isize::try_from(size).is_err() || size as u128 >= u128::from(UNIFORM) {
             return Err(Error::TooLarge);
         }
         let mut bytes = Vec::try_with_capacity_in(size, alloc).map_err(|_| Error::Allocation)?;
         bytes.resize(size, 0);
-        bytes[..8].copy_from_slice(MAGIC);
-        bytes[8..HEADER].copy_from_slice(&count.to_le_bytes());
+        bytes.get_mut(..8).ok_or(Error::InvalidLayout)?.copy_from_slice(MAGIC);
+        bytes.get_mut(8..HEADER).ok_or(Error::InvalidLayout)?.copy_from_slice(&count.to_le_bytes());
         let mut cursor = payload;
         for (b, block) in values.chunks(BLOCK).enumerate() {
-            let (base, last, layout) = block_layout(block);
+            let (base, last, layout) = block_layout(block)?;
             let entry = HEADER + b * DIRECTORY;
-            bytes[entry..entry + 8].copy_from_slice(&base.to_le_bytes());
-            bytes[entry + 8..entry + 16].copy_from_slice(&last.to_le_bytes());
+            bytes.get_mut(entry..entry + 8).ok_or(Error::InvalidLayout)?.copy_from_slice(&base.to_le_bytes());
+            bytes.get_mut(entry + 8..entry + 16).ok_or(Error::InvalidLayout)?.copy_from_slice(&last.to_le_bytes());
             let offset = (cursor - payload) as u64 | (u64::from(layout.stride != 0) * UNIFORM);
-            bytes[entry + 16..entry + DIRECTORY].copy_from_slice(&offset.to_le_bytes());
+            bytes.get_mut(entry + 16..entry + DIRECTORY).ok_or(Error::InvalidLayout)?.copy_from_slice(&offset.to_le_bytes());
             if layout.high_bits != 0 {
-                let (low, high) = bytes[cursor..cursor + layout.bytes()].split_at_mut(layout.low_bytes());
+                let (low, high) = bytes.get_mut(cursor..cursor + layout.bytes()).ok_or(Error::InvalidLayout)?.split_at_mut(layout.low_bytes());
                 for (i, value) in block.iter().enumerate() {
                     let delta = (*value).into() - base;
-                    write_low(low, layout.width, i, delta);
-                    let bit = (delta >> layout.width) as usize + i;
-                    high[bit / 8] |= 1 << (bit % 8);
+                    write_low(low, layout.width, i, delta)?;
+                    let bit = usize::try_from(delta >> layout.width).map_err(|_| Error::TooLarge)? + i;
+                    *high.get_mut(bit / 8).ok_or(Error::InvalidLayout)? |= 1 << (bit % 8);
                 }
             }
             cursor += layout.bytes();
         }
-        Ok(Self { bytes })
+        Ok(Self { bytes, len: values.len() })
     }
 
     pub fn as_bytes(&self) -> &[u8] {
@@ -233,7 +242,7 @@ impl<A: Allocator> EliasFano<A> {
 
     /// The encoder already established all invariants; no validation pass.
     pub fn as_view(&self) -> EliasFanoView<'_> {
-        EliasFanoView { bytes: &self.bytes, len: read_u64(&self.bytes[8..HEADER]) as usize }
+        EliasFanoView { bytes: &self.bytes, len: self.len }
     }
 }
 
@@ -254,7 +263,7 @@ impl BlockView<'_> {
             return self.base.checked_add(self.layout.stride.checked_mul(index as u64)?);
         }
         let upper = select_high(self.high, index)?.checked_sub(index)?;
-        self.base.checked_add(((upper as u64) << self.layout.width) | low_at(self.low, self.layout.width, index))
+        self.base.checked_add(((upper as u64) << self.layout.width) | low_at(self.low, self.layout.width, index)?)
     }
 
     fn validate(&self, last: u64) -> Result<(), Error> {
@@ -280,7 +289,7 @@ impl BlockView<'_> {
                 // Hostile high bits may exceed u64 after shifting. Validate in
                 // u128 before narrowing or adding the base, never wrapping.
                 let delta = ((upper as u128) << self.layout.width)
-                    | u128::from(low_at(self.low, self.layout.width, rank));
+                    | u128::from(low_at(self.low, self.layout.width, rank).ok_or(Error::InvalidLayout)?);
                 if delta > span || delta < previous || (rank == 0 && delta != 0) {
                     return Err(Error::InvalidValues);
                 }
@@ -301,10 +310,10 @@ impl<'a> EliasFanoView<'a> {
     /// Validate every block once, borrowing the original bytes with no allocation.
     /// Rejects trailing bytes, nonzero padding and noncanonical payload offsets.
     pub fn new(bytes: &'a [u8]) -> Result<Self, Error> {
-        if bytes.len() < HEADER || &bytes[..8] != MAGIC {
+        if bytes.len() < HEADER || crate::prefix::<8>(bytes) != Some(MAGIC) {
             return Err(Error::InvalidHeader);
         }
-        let len = usize::try_from(read_u64(&bytes[8..HEADER])).map_err(|_| Error::TooLarge)?;
+        let len = usize::try_from(read_u64(bytes, 8).ok_or(Error::InvalidHeader)?).map_err(|_| Error::TooLarge)?;
         let payload = directory_end(len)?;
         if payload > bytes.len() {
             return Err(Error::InvalidLayout);
@@ -313,9 +322,9 @@ impl<'a> EliasFanoView<'a> {
         let mut previous = 0;
         for b in 0..ceil_ratio!(len, BLOCK) {
             let entry = HEADER + b * DIRECTORY;
-            let base = read_u64(&bytes[entry..entry + 8]);
-            let last = read_u64(&bytes[entry + 8..entry + 16]);
-            let offset = read_u64(&bytes[entry + 16..entry + DIRECTORY]);
+            let base = read_u64(bytes, entry).ok_or(Error::InvalidLayout)?;
+            let last = read_u64(bytes, entry + 8).ok_or(Error::InvalidLayout)?;
+            let offset = read_u64(bytes, entry + 16).ok_or(Error::InvalidLayout)?;
             let uniform = offset & UNIFORM != 0;
             let offset = usize::try_from(offset & !UNIFORM)
                 .map_err(|_| Error::TooLarge)?;
@@ -330,9 +339,9 @@ impl<'a> EliasFanoView<'a> {
             if uniform && uniform_stride(span, count).is_none() {
                 return Err(Error::InvalidValues);
             }
-            let layout = Layout::new(span, count, uniform);
+            let layout = Layout::new(span, count, uniform).ok_or(Error::TooLarge)?;
             let end = cursor.checked_add(layout.bytes()).ok_or(Error::TooLarge)?;
-            let body = bytes[payload..].get(cursor..end).ok_or(Error::InvalidLayout)?;
+            let body = bytes.get(payload..).and_then(|body| body.get(cursor..end)).ok_or(Error::InvalidLayout)?;
             let (low, high) = body.split_at(layout.low_bytes());
             BlockView { base, count, layout, low, high }.validate(last)?;
             cursor = end;
@@ -356,22 +365,25 @@ impl<'a> EliasFanoView<'a> {
         self.bytes
     }
 
-    fn maximum(self, block: usize) -> u64 {
+    fn maximum(self, block: usize) -> Option<u64> {
         let entry = HEADER + block * DIRECTORY;
-        read_u64(&self.bytes[entry + 8..entry + 16])
+        read_u64(self.bytes, entry + 8)
     }
 
-    fn block(self, b: usize) -> BlockView<'a> {
+    fn block(self, b: usize) -> Option<BlockView<'a>> {
         let entry = HEADER + b * DIRECTORY;
-        let base = read_u64(&self.bytes[entry..entry + 8]);
-        let span = self.maximum(b) - base;
+        let base = read_u64(self.bytes, entry)?;
+        let span = self.maximum(b)?.checked_sub(base)?;
         let count = (self.len - b * BLOCK).min(BLOCK);
         let payload = HEADER + ceil_ratio!(self.len, BLOCK) * DIRECTORY;
-        let offset = read_u64(&self.bytes[entry + 16..entry + DIRECTORY]);
-        let layout = Layout::new(span, count, offset & UNIFORM != 0);
-        let start = payload + (offset & !UNIFORM) as usize;
-        let (low, high) = self.bytes[start..start + layout.bytes()].split_at(layout.low_bytes());
-        BlockView { base, count, layout, low, high }
+        let offset = read_u64(self.bytes, entry + 16)?;
+        let layout = Layout::new(span, count, offset & UNIFORM != 0)?;
+        let start = match (offset & !UNIFORM).narrow::<usize>() {
+            Ok(relative) => payload.checked_add(relative)?,
+            Err(Narrowed { .. }) => return None,
+        };
+        let (low, high) = self.bytes.get(start..start.checked_add(layout.bytes())?)?.split_at(layout.low_bytes());
+        Some(BlockView { base, count, layout, low, high })
     }
 
     /// O(1): examine only the containing block, with at most six high words.
@@ -379,7 +391,7 @@ impl<'a> EliasFanoView<'a> {
         if index >= self.len {
             return None;
         }
-        self.block(index / BLOCK).select(index % BLOCK)
+        self.block(index / BLOCK)?.select(index % BLOCK)
     }
 
     /// First (index, value) with value >= target, including the first duplicate.
@@ -391,7 +403,7 @@ impl<'a> EliasFanoView<'a> {
         let mut right = blocks;
         while left < right {
             let mid = left + (right - left) / 2;
-            if self.maximum(mid) < target {
+            if self.maximum(mid)? < target {
                 left = mid + 1;
             } else {
                 right = mid;
@@ -401,7 +413,7 @@ impl<'a> EliasFanoView<'a> {
             return None;
         }
         let b = left;
-        let block = self.block(b);
+        let block = self.block(b)?;
         left = 0;
         right = block.count;
         while left < right {

@@ -67,7 +67,7 @@ impl<'a> FmtVisitor<'a> {
                 // Format up to last newline
                 let prev_span = mk_sp(self.last_pos, source!(self, span).lo());
                 let trimmed_snippet = self.snippet(prev_span).trim_end();
-                let span_end = self.last_pos + BytePos(trimmed_snippet.len() as u32);
+                let span_end = self.last_pos.checked_add(trimmed_snippet.len()).unwrap_or(prev_span.hi());
                 self.format_missing(span_end);
                 // We have an excessive newline from the removed import.
                 if self.buffer.ends_with('\n') {
@@ -232,7 +232,7 @@ pub(crate) fn normalize_use_trees_with_granularity(
     // Group before merging. The output order is that of the first occurrence, and
     // neither the prefix nor the visibility depends on a growing merged tree.
     let mut index: HashMap<_, usize> = HashMap::new();
-    let mut groups: Vec<(UseTree, Vec<UseTree>)> = Vec::with_capacity(use_trees.len());
+    let mut groups: Vec<(UseTree, Vec<UseTree>)> = Vec::with_capacity(use_trees.len().min(crate::MAX_INITIAL_CAPACITY));
     for use_tree in use_trees {
         if use_tree.contains_comment() || use_tree.attrs.is_some() || use_tree.path.is_empty() {
             groups.push((use_tree, Vec::new()));
@@ -289,7 +289,7 @@ fn flatten_use_trees(
         .flat_map(|tree| tree.flatten(import_granularity))
         .map(UseTree::nest_trailing_self)
         .collect::<Vec<_>>();
-    let mut seen = std::collections::HashSet::with_capacity(all.len());
+    let mut seen = std::collections::HashSet::with_capacity(all.len().min(crate::MAX_INITIAL_CAPACITY));
     // UseTree equality considers only the path. A cfg-gated import must never
     // suppress a different branch, and comments belong to their own occurrence.
     let keep = all
@@ -888,7 +888,7 @@ fn rewrite_nested_use_tree(
     use_tree_list: &[UseTree],
     shape: Shape,
 ) -> RewriteResult {
-    let mut list_items = Vec::with_capacity(use_tree_list.len());
+    let mut list_items = Vec::with_capacity(use_tree_list.len().min(crate::MAX_INITIAL_CAPACITY));
     let nested_shape = match context.config.imports_indent() {
         IndentStyle::Block => shape
             .block_indent(context.config.tab_spaces())

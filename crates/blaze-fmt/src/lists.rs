@@ -729,7 +729,7 @@ where
             let post_comment =
                 extract_post_comment(post_snippet, comment_end, self.separator, is_last);
 
-            self.prev_span_end = (self.get_hi)(&item) + BytePos(comment_end as u32);
+            self.prev_span_end = (self.get_hi)(&item).checked_add(comment_end).unwrap_or(next_start);
 
             ListItem {
                 pre_comment,

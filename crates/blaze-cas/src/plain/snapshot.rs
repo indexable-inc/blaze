@@ -325,10 +325,10 @@ struct Listed {
 }
 
 impl Listed {
-    fn mapped<P: Allocator + Clone>(plain: &Plain<P>, manifest_row: usize, at: usize, generation: Generation) -> Self {
-        let verified = plain.mapped_at(at);
+    fn mapped<P: Allocator + Clone>(plain: &Plain<P>, manifest_row: usize, at: usize, generation: Generation) -> Result<Self, SnapshotError> {
+        let verified = plain.try_mapped_at(at).ok_or(SnapshotError::NotWhole { generation: generation.0 })?;
         let seg = *verified.seg();
-        Self {
+        Ok(Self {
             manifest_row,
             seg,
             backing: ListedBacking::Mapped {
@@ -336,7 +336,7 @@ impl Listed {
                 proof: verified.proof(generation),
             },
             sidecar: plain.sidecar_ref_for(&seg),
-        }
+        })
     }
 
     fn probe(
@@ -522,7 +522,7 @@ impl<A: Allocator> Snapshot<A> {
                     }
                     return Err(SnapshotError::NotWhole { generation });
                 };
-                listed.push(Listed::mapped(plain, manifest_row, at, branded));
+                listed.push(Listed::mapped(plain, manifest_row, at, branded)?);
             }
         }
         Ok(Snapshot {
@@ -582,11 +582,11 @@ impl<A: Allocator> Snapshot<A> {
         let sidecar_mapped = plain.sidecar_shared_mapped();
         for &space in reads {
             for (manifest_row, at) in plain.staged_rows_in(space) {
-                listed.push(Listed::mapped(plain, manifest_row, at, branded));
+                listed.push(Listed::mapped(plain, manifest_row, at, branded)?);
             }
             for (row, seg) in local_rows(space) {
                 if let Some(at) = plain.mapped_row(row) {
-                    listed.push(Listed::mapped(plain, row, at, branded));
+                    listed.push(Listed::mapped(plain, row, at, branded)?);
                 } else {
                     let file = plain.segment_file(seg.id);
                     let path = root_dir.join(file.as_str());
@@ -655,13 +655,14 @@ impl<A: Allocator> Snapshot<A> {
     pub fn get_extent(&mut self, key: Key) -> Result<Option<ExtentLend<'_>>, ExtentError> {
         let sidecars = self.sidecar_mapped.as_ref();
         if let Some(hit) = self.extents.get_mut(&key.0.0) {
-            let row = &self.listed[hit.at];
-            if row.seg.id == hit.loc.segment && row.seg.digest == hit.loc.segment_digest
-                && (hit.checked || row.extent_location(&key, sidecars)? == Some(hit.loc))
-            {
-                if let Some(found) = row.lend_extent(hit.loc)? {
-                    hit.checked = true;
-                    return Ok(Some(found));
+            if let Some(row) = self.listed.get(hit.at) {
+                if row.seg.id == hit.loc.segment && row.seg.digest == hit.loc.segment_digest
+                    && (hit.checked || row.extent_location(&key, sidecars)? == Some(hit.loc))
+                {
+                    if let Some(found) = row.lend_extent(hit.loc)? {
+                        hit.checked = true;
+                        return Ok(Some(found));
+                    }
                 }
             }
         }

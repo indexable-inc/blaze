@@ -495,6 +495,12 @@ pub fn checker_id(front_end: &ContentId, implemented: &[&str], targets: &Content
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub struct ProbeKey(pub ContentId);
 
+impl ProbeKey {
+    fn display_prefix(&self) -> Result<&[u8], core::fmt::Error> {
+        self.0.0.get(..8).ok_or(core::fmt::Error)
+    }
+}
+
 impl Question<'_, '_> {
     /// What the answer is a function of, normalized (module docs).
     pub fn key(&self, checker: &CheckerId) -> ProbeKey {
@@ -651,7 +657,7 @@ fn encode_record<'a>(stored: &Stored<'_>) -> GuardedVec<'a, u8> using alloc: All
         Stored::Rejected { first } => (1, Some(*first)),
         Stored::Printed { text } => (2, Some(*text)),
     };
-    let mut out = GuardedVec::with_capacity(9 + text.map_or(0, str::len));
+    let mut out = GuardedVec::with_capacity(text.map_or(0, str::len).saturating_add(9));
     out.push(kind);
     if let Some(text) = text {
         out.extend_from_slice(&(text.len() as u64).to_le_bytes());
@@ -688,7 +694,7 @@ pub struct Exit<'a> {
 
 fn exit<'a>(code: i32, stdout: &[u8], stderr: &[u8]) -> Exit<'a> using alloc: Alloc<'a> {
     let newline = !stderr.is_empty() && !stderr.ends_with(b"\n");
-    let mut error = GuardedVec::with_capacity(stderr.len() + usize::from(newline));
+    let mut error = GuardedVec::with_capacity(stderr.len().saturating_add(usize::from(newline)));
     error.extend_from_slice(stderr);
     if newline {
         error.push(b'\n');
@@ -724,10 +730,10 @@ pub enum Stop<'a, E> {
 impl<E: core::fmt::Display> core::fmt::Display for Stop<'_, E> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            Stop::Unknown { key, cause } => write!(f, "blaze cannot answer this probe (key {:02x?}): {cause}", &key.0.0[..8]),
-            Stop::Read { key, why } => write!(f, "the record of probe {:02x?} could not be read: {why}", &key.0.0[..8]),
-            Stop::Write { key, why } => write!(f, "the record of probe {:02x?} could not be written: {why}", &key.0.0[..8]),
-            Stop::Malformed { key, at } => write!(f, "the record of probe {:02x?} is malformed at byte {at}", &key.0.0[..8]),
+            Stop::Unknown { key, cause } => write!(f, "blaze cannot answer this probe (key {:02x?}): {cause}", key.display_prefix()?),
+            Stop::Read { key, why } => write!(f, "the record of probe {:02x?} could not be read: {why}", key.display_prefix()?),
+            Stop::Write { key, why } => write!(f, "the record of probe {:02x?} could not be written: {why}", key.display_prefix()?),
+            Stop::Malformed { key, at } => write!(f, "the record of probe {:02x?} is malformed at byte {at}", key.display_prefix()?),
         }
     }
 }
@@ -855,7 +861,7 @@ pub mod fake {
 
     impl core::fmt::Display for Twice {
         fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-            write!(f, "another answer is already written under probe {:02x?} (rule 21)", &self.0.0.0[..8])
+            write!(f, "another answer is already written under probe {:02x?} (rule 21)", self.0.display_prefix()?)
         }
     }
 
@@ -884,7 +890,7 @@ pub mod fake {
 
         fn put(&mut self, key: &ProbeKey, bytes: &[u8]) -> Result<(), Twice> {
             if let Some((_, held)) = self.rows.0.iter().find(|(have, _)| have == key) {
-                return if held[..] == *bytes { Ok(()) } else { Err(Twice(*key)) };
+                return if held.as_slice() == bytes { Ok(()) } else { Err(Twice(*key)) };
             }
             let alloc = self.rows.1;
             with alloc = alloc {

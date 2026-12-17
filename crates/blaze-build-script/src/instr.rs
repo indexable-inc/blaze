@@ -309,9 +309,12 @@ impl<'a> Iterator for Flags<'a> {
             return Some(Err(Malformed::Control));
         };
         let word = words.next()?;
-        let (flag, inline) = match word.get(..2) {
-            Some(flag @ ("-l" | "-L")) => (flag, &word[2..]),
-            Some(_) | None => return Some(Err(Malformed::Flags)),
+        let (library, inline) = if let Some(rest) = word.strip_prefix("-l") {
+            (true, rest)
+        } else if let Some(rest) = word.strip_prefix("-L") {
+            (false, rest)
+        } else {
+            return Some(Err(Malformed::Flags));
         };
         let value = match inline.is_empty() {
             true => match words.next() {
@@ -320,9 +323,9 @@ impl<'a> Iterator for Flags<'a> {
             },
             false => inline,
         };
-        Some(Ok(match flag {
-            "-l" => Instr::LinkLib(value),
-            _ => match search(value) {
+        Some(Ok(match library {
+            true => Instr::LinkLib(value),
+            false => match search(value) {
                 Some((kind, path)) => Instr::LinkSearch { kind, path },
                 None => return Some(Err(Malformed::LinkSearch)),
             },

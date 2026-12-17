@@ -114,6 +114,10 @@ impl core::error::Error for LentError {
     }
 }
 
+fn missing(what: &'static str) -> LentError {
+    stopped(what)(StoreError::Other { what: "missing backing storage or metadata" })
+}
+
 fn stopped(doing: &'static str) -> impl FnOnce(StoreError) -> LentError {
     move |why| LentError::Store { doing, why }
 }
@@ -190,11 +194,12 @@ fn first_difference_parts(a: &[u8], parts: &[&[u8]]) -> Option<usize> {
     let mut offset = 0usize;
     let mut rest = a;
     for part in parts {
-        if let Some(at) = first_difference(&rest[..rest.len().min(part.len())], part) {
+        let (head, tail) = rest.split_at(rest.len().min(part.len()));
+        if let Some(at) = first_difference(head, part) {
             return Some(offset + at);
         }
         offset += part.len();
-        rest = &rest[part.len()..];
+        rest = tail;
     }
     if rest.is_empty() { None } else { Some(offset) }
 }
@@ -239,7 +244,7 @@ pub enum CommittedLend<'l> {
 
 /// The alignment every record of a segment starts at, and every section a reader cuts at a
 /// multiple of it inside one (blaze-drive record.rs `PAYLOAD_ALIGN`, blaze-cli names/sections.rs).
-const ALIGN_BYTES: usize = blaze_keyed::store::ALIGN as usize;
+const ALIGN_BYTES: usize = blaze_format::ALIGN;
 
 /// Bytes that start at a multiple of sixteen (rule 76: the property the store gives, said by a
 /// type): a reader whose views read words in place takes one, so a misaligned slice is refused
@@ -519,13 +524,14 @@ struct Inner<D: Driver, A: Allocator + Clone> {
 
 impl PutAt {
     /// Borrow the payload independently of the store that will commit it.
-    fn bytes<'a, A: Allocator>(&self, chunks: &'a [Vec<Block, A>], shared: &'a [Arc<Arena, Kept>]) -> &'a [u8] {
+    fn bytes<'a, A: Allocator>(&self, chunks: &'a [Vec<Block, A>], shared: &'a [Arc<Arena, Kept>]) -> Result<&'a [u8], LentError> {
         match self.place {
-            Place::Chunk(chunk) => block_bytes(&chunks[chunk as usize][self.block as usize..], self.len as usize),
-            Place::Shared { slab, .. } => shared[slab as usize]
-                .bytes(u32::MAX, self.block, self.len)
-                .expect("a shared put is published whole before its key enters puts"),
-        }
+            Place::Chunk(chunk) => chunks.get(chunk as usize)
+                .and_then(|blocks| blocks.get(self.block as usize..))
+                .and_then(|blocks| block_bytes(blocks, self.len as usize)),
+            Place::Shared { slab, .. } => shared.get(slab as usize)
+                .and_then(|arena| arena.bytes(u32::MAX, self.block, self.len)),
+        }.ok_or_else(|| missing("reading a published put"))
     }
 }
 
@@ -567,12 +573,12 @@ unsafe fn lend<'l, D: Driver, A: Allocator + Clone>(_: &'l Lent<D, A>, bytes: &[
 }
 
 /// The first `len` bytes of `blocks`, as plain bytes.
-fn block_bytes(blocks: &[Block], len: usize) -> &[u8] {
-    let len = len.min(core::mem::size_of_val(blocks));
+fn block_bytes(blocks: &[Block], len: usize) -> Option<&[u8]> {
+    if len > core::mem::size_of_val(blocks) { return None }
     // SAFETY: repr(C, align(16)) Block contains exactly 16 initialized bytes
     // without padding. The slice bounds the byte count within one allocation,
     // and its non-null pointer is aligned for u8 even for an empty borrow.
-    unsafe { core::slice::from_raw_parts(blocks.as_ptr().cast::<u8>(), len) }
+    Some(unsafe { core::slice::from_raw_parts(blocks.as_ptr().cast::<u8>(), len) })
 }
 
 impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
@@ -652,7 +658,7 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
         // SAFETY: Driven lends only from immutable segment mappings. The store
         // keeps them until this Lent drops, including after retirement and unlink.
         let bytes = unsafe { lend(self, found.bytes) };
-        Ok(Some(found.reborrow(bytes)))
+        found.reborrow(bytes).map(Some)
     }
 
     /// A non-lending lookup against committed segments alone ([`Lent::get_committed`]).
@@ -718,7 +724,7 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
                 return Err(LentError::PointerTag { key: *key });
             }
             inner.counts.from_puts += 1;
-            let kept = at.bytes(&inner.chunks, &inner.shared);
+            let kept = at.bytes(&inner.chunks, &inner.shared)?;
             return Ok(Some(f(at.tag, at.namespace, kept)));
         }
         let Some(found) = inner.store.get(key).map_err(stopped("reading a record into a buffer"))? else {
@@ -773,14 +779,15 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
             if at.tag == ReservedTag::Pointer.tag() {
                 return Err(LentError::PointerTag { key: *key });
             }
-            let bytes = at.bytes(&inner.chunks, &inner.shared);
+            let bytes = at.bytes(&inner.chunks, &inner.shared)?;
             inner.counts.from_puts += 1;
             // Marked before the lend: this chunk, or this shared arena, is kept to the `Lent`'s
             // end (`lend`'s contract).
-            match at.place {
-                Place::Chunk(chunk) => inner.lent[chunk as usize] = true,
-                Place::Shared { slab, .. } => inner.shared_lent[slab as usize] = true,
-            }
+            let flag = match at.place {
+                Place::Chunk(chunk) => inner.lent.get_mut(chunk as usize),
+                Place::Shared { slab, .. } => inner.shared_lent.get_mut(slab as usize),
+            }.ok_or_else(|| missing("pinning a lent record"))?;
+            *flag = true;
             let shared = matches!(at.place, Place::Shared { .. });
             // SAFETY: the flag pins this initialized chunk or shared slab across
             // commits. Further puts leave the published bytes untouched for &self.
@@ -807,13 +814,13 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
                 inner.kept_held.try_reserve(1).map_err(|_| LentError::Arena { bytes: len })?;
                 for part in got.bytes.chunks(16) {
                     let mut block = Block([0; 16]);
-                    block.0[..part.len()].copy_from_slice(part);
+                    block.0.get_mut(..part.len()).ok_or_else(|| missing("copying a held block"))?.copy_from_slice(part);
                     copy.push(block);
                 }
-                let slot = inner.kept_held.len();
                 inner.kept_held.push(KeptChunk { blocks: copy, accounted: true });
                 inner.counts.held_bytes += need.widen_to::<u64>() * 16;
-                let copy = block_bytes(&inner.kept_held[slot].blocks, len);
+                let copy = inner.kept_held.last().and_then(|held| block_bytes(&held.blocks, len))
+                    .ok_or_else(|| missing("reading a held copy"))?;
                 // SAFETY: these initialized blocks never change or move. Growing kept_held
                 // moves only chunk metadata, and commits leave every buffer alive for &self.
                 unsafe { lend(self, copy) }
@@ -842,7 +849,7 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
             if at.tag == ReservedTag::Pointer.tag() {
                 return Err(LentError::PointerTag { key: *key });
             }
-            let kept = at.bytes(&inner.chunks, &inner.shared);
+            let kept = at.bytes(&inner.chunks, &inner.shared)?;
             return Ok(kept == bytes);
         }
         let Some(found) = inner.store.get(key).map_err(stopped("checking whether a record is held"))? else {
@@ -887,7 +894,7 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
         }
         inner.counts.puts += 1;
         if let Some(at) = inner.puts.get(&key.0.0).copied() {
-            let kept = at.bytes(&inner.chunks, &inner.shared);
+            let kept = at.bytes(&inner.chunks, &inner.shared)?;
             if parts_equal(kept, parts) && at.namespace == namespace && at.tag == tag {
                 if refresh && !at.refresh {
                     inner.puts.insert(key.0.0, PutAt { refresh, ..at });
@@ -952,7 +959,10 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
         }
         let empty_store = inner.store.core().is_empty_for_reads();
         let par_hits = if !empty_store && inner.store.core().whole() && items.len() >= 32 && par.workers() > 1 {
-            let mut keys: Vec<Key, A> = Vec::with_capacity_in(items.len(), self.alloc.clone());
+            let mut keys: Vec<Key, A> = Vec::new_in(self.alloc.clone());
+            keys.try_reserve_exact(items.len()).map_err(|_| (0, LentError::Arena {
+                bytes: items.len().saturating_mul(core::mem::size_of::<Key>()),
+            }))?;
             for &(key, _, _, _) in items {
                 keys.push(key);
             }
@@ -976,7 +986,7 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
         for (idx, &(key, tag, bytes, crc)) in items.iter().enumerate() {
             inner.counts.puts += 1;
             if let Some(at) = inner.puts.get(&key.0.0).copied() {
-                let kept = at.bytes(&inner.chunks, &inner.shared);
+                let kept = at.bytes(&inner.chunks, &inner.shared).map_err(|why| (idx, why))?;
                 if kept == bytes && at.namespace == namespace && at.tag == tag {
                     inner.counts.puts_same += 1;
                     continue;
@@ -999,7 +1009,8 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
                             }
                         }
                         Some(ReadProbeHit::Mapped(map_idx, entry)) => {
-                            let mapped = inner.store.core().mapped_at(map_idx);
+                            let mapped = inner.store.core().try_mapped_at(map_idx)
+                                .ok_or_else(|| (idx, missing("reading a mapped batch hit")))?;
                             let kept = mapped.payload(&entry);
                             if entry.tag == tag && entry.len as usize == bytes.len() && entry.crc == crc && kept == bytes {
                                 inner.store.core_mut().note_relied_mapped(map_idx, key.0, entry.tag);
@@ -1090,14 +1101,15 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
             } else if !fits {
                 return Err(LentError::ArenaReserve { what: "puts in a single shared slab", wanted: 1, why: None });
             } else {
-                inner.shared.last().expect("a fitting shared slab exists").append(parts, total)?
+                inner.shared.last().ok_or_else(|| missing("appending to a shared slab"))?.append(parts, total)?
             };
-            let slab = inner.shared.len() - 1;
-            inner.shared_pending[slab] += 1;
+            let slab = inner.shared.len().checked_sub(1).ok_or_else(|| missing("locating a shared slab"))?;
+            let slab = u32::try_from(slab).map_err(|_| missing("numbering a shared slab"))?;
+            *inner.shared_pending.get_mut(slab as usize).ok_or_else(|| missing("counting pending puts"))? += 1;
             inner.counts.arena_bytes = inner.counts.arena_bytes.saturating_add(need as u64 * 16);
             inner.counts.held_bytes += need as u64 * 16;
             inner.counts.copied += 1;
-            return Ok((Place::Shared { slab: slab as u32, crc }, block, len));
+            return Ok((Place::Shared { slab, crc }, block, len));
         }
         let chunk_at = if planted!(self.plant, LentPlant::OneBuffer) {
             if inner.chunks.is_empty() {
@@ -1108,17 +1120,19 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
             }
             // The plant moves the lookup address. Preserve the old allocation
             // for any outstanding slice, even when a test keeps using it.
-            if inner.lent[0] {
+            let first = inner.chunks.first_mut().ok_or_else(|| missing("growing the first chunk"))?;
+            let lent = inner.lent.first_mut().ok_or_else(|| missing("checking the first lend flag"))?;
+            if *lent {
                 let mut replacement = Vec::new_in(self.alloc.clone());
-                replacement.try_reserve(inner.chunks[0].len()).map_err(|_| LentError::Arena { bytes: total })?;
-                replacement.extend_from_slice(&inner.chunks[0]);
+                replacement.try_reserve(first.len()).map_err(|_| LentError::Arena { bytes: total })?;
+                replacement.extend_from_slice(first);
                 inner.kept_held.try_reserve(1).map_err(|_| LentError::Arena { bytes: total })?;
-                let old = core::mem::replace(&mut inner.chunks[0], replacement);
+                let old = core::mem::replace(first, replacement);
                 inner.kept_held.push(KeptChunk { blocks: old, accounted: true });
-                inner.counts.held_bytes += inner.chunks[0].len().widen_to::<u64>() * 16;
-                inner.lent[0] = false;
+                inner.counts.held_bytes += first.len().widen_to::<u64>() * 16;
+                *lent = false;
             }
-            inner.chunks[0].try_reserve(need).map_err(|_| LentError::Arena { bytes: total })?;
+            first.try_reserve(need).map_err(|_| LentError::Arena { bytes: total })?;
             0
         } else {
             // A chunk that lent takes no more puts: they would be kept with it.
@@ -1132,12 +1146,12 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
                 inner.lent.push(false);
                 inner.counts.chunks = inner.counts.chunks.saturating_add(1);
             }
-            inner.chunks.len() - 1
+            inner.chunks.len().checked_sub(1).ok_or_else(|| missing("locating a private chunk"))?
         };
         inner.puts.try_reserve(1).map_err(|_| LentError::Arena { bytes: total })?;
         inner.order.try_reserve(1).map_err(|_| LentError::Arena { bytes: total })?;
         let index = u32::try_from(chunk_at).map_err(|_| LentError::Arena { bytes: total })?;
-        let chunk = &mut inner.chunks[chunk_at];
+        let chunk = inner.chunks.get_mut(chunk_at).ok_or_else(|| missing("opening a private chunk"))?;
         let block = u32::try_from(chunk.len()).map_err(|_| LentError::Arena { bytes: total })?;
         // Within the capacity reserved above: the buffer does not move (`lend`'s contract). A
         // block may take the end of one part and the start of the next.
@@ -1147,9 +1161,10 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
             let mut rest: &[u8] = part;
             while !rest.is_empty() {
                 let take = (16 - fill).min(rest.len());
-                one.0[fill..fill + take].copy_from_slice(&rest[..take]);
+                let (head, tail) = rest.split_at(take);
+                one.0.get_mut(fill..fill + take).ok_or_else(|| missing("copying a private block"))?.copy_from_slice(head);
                 fill += take;
-                rest = &rest[take..];
+                rest = tail;
                 if fill == 16 {
                     chunk.push(one);
                     one = Block([0; 16]);
@@ -1233,7 +1248,7 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
             // Not committed yet: newer than any row. A committed one is read from the rows,
             // where another process's later commit may stand after it.
             if at.order >= inner.committed {
-                return decode(at.bytes(&inner.chunks, &inner.shared)).map(Some);
+                return decode(at.bytes(&inner.chunks, &inner.shared)?).map(Some);
             }
         }
         let Some(found) = inner.store.newest(name).map_err(stopped("reading a pointer"))? else { return Ok(None) };
@@ -1331,6 +1346,12 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
         // The measure (rule 16): the calling thread's time in the commit, from its layout to its
         // flip and the new segment's map (the driver's wall clock: the simulation's in a test).
         let began = inner.store.driver().wall_ns();
+        // Check all ownership metadata before publication so a failed lookup cannot drop a lend.
+        if inner.chunks.len() != inner.lent.len() || inner.shared.len() != inner.shared_lent.len()
+            || inner.shared.len() != inner.shared_pending.len()
+        {
+            return Err(missing("matching backing stores to lend flags"));
+        }
         // Reserve before publication so retaining outstanding lends cannot fail afterwards.
         let keep_lent_keys = planted!(self.plant, LentPlant::KeepsLentKeys);
         if !keep_lent_keys {
@@ -1371,7 +1392,7 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
         shared.reverse();
         shared_lent.reverse();
         while let Some(arena) = shared.pop() {
-            if shared_lent.pop().expect("each arena has a lend flag") {
+            if shared_lent.pop() != Some(false) {
                 kept_arenas.push(arena);
             } else {
                 counts.held_bytes = counts.held_bytes.saturating_sub(u64::from(arena.blocks()) * 16);
@@ -1381,7 +1402,7 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
         shared_pending.clear();
         *sealed = upto;
         puts.retain(|_, at| match at.place {
-            Place::Chunk(chunk) => keep_lent_keys && chunks[chunk as usize].capacity() > 0,
+            Place::Chunk(chunk) => keep_lent_keys && chunks.get(chunk as usize).is_some_and(|c| c.capacity() > 0),
             Place::Shared { .. } => false,
         });
         if !keep_lent_keys {
@@ -1391,7 +1412,7 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
             // would then drop unread lent chunks. Pop each pair separately
             // so the remaining owners and flags stay in sync on unwind.
             while let Some(chunk) = chunks.pop() {
-                if lent.pop().expect("each chunk has a lend flag") {
+                if lent.pop() != Some(false) {
                     inner.kept_held.push(KeptChunk { blocks: chunk, accounted: !free_lent });
                 }
             }
@@ -1410,10 +1431,11 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
         records.try_reserve_exact(upto - from).map_err(|_| LentError::Arena {
             bytes: (upto - from).saturating_mul(core::mem::size_of::<LentRecord<'_>>()),
         })?;
-        for (i, key) in order[from..upto].iter().enumerate() {
+        let pending = order.get(from..upto).ok_or_else(|| missing("reading the pending put order"))?;
+        for (i, key) in pending.iter().enumerate() {
             let Some(at) = puts.get(key).filter(|at| at.order == from + i) else { continue };
             let key = Key(ContentId(*key));
-            let bytes = at.bytes(chunks, shared);
+            let bytes = at.bytes(chunks, shared)?;
             let crc = match at.place {
                 Place::Chunk(_) => record_crc(&key.0, at.tag, bytes),
                 Place::Shared { crc, .. } => crc,
@@ -1442,26 +1464,31 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
             return Ok(None);
         }
         let from = inner.sealed.max(inner.committed);
-        let mut entries: Vec<(u32, RunEntry), &A> = Vec::new_in(&self.alloc);
+        let mut entries: Vec<RunEntry, &A> = Vec::new_in(&self.alloc);
         let count = inner.order.len().saturating_sub(from);
         entries.try_reserve_exact(count).map_err(|_| LentError::Arena {
-            bytes: count.saturating_mul(core::mem::size_of::<(u32, RunEntry)>()),
+            bytes: count.saturating_mul(core::mem::size_of::<RunEntry>()),
         })?;
         for (i, key) in inner.order.iter().enumerate().skip(from) {
             let Some(at) = inner.puts.get(key).filter(|at| at.order == i) else { continue };
             if let Place::Shared { slab, .. } = at.place {
-                if inner.shared_pending[slab as usize] != 0 {
-                    entries.push((slab, RunEntry { key: *key, block: at.block, len: at.len, tag: at.tag, namespace: at.namespace }));
+                if *inner.shared_pending.get(slab as usize).ok_or_else(|| missing("checking pending puts"))? != 0 {
+                    entries.push(RunEntry { slab, key: *key, block: at.block, len: at.len, tag: at.tag, namespace: at.namespace });
                 }
             }
         }
-        entries.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.key.cmp(&b.1.key)));
+        entries.sort_unstable_by(|a, b| a.slab.cmp(&b.slab).then_with(|| a.key.cmp(&b.key)));
         // Finish slabs in creation order. On failure each successful slab is already closed
         // to puts and skipped by a retry, with the newest slab still pending.
-        for run in entries.chunk_by(|a, b| a.0 == b.0) {
-            let slab = run[0].0 as usize;
-            inner.shared[slab].seal(run.iter().map(|(_, entry)| *entry))?;
-            inner.shared_pending[slab] = 0;
+        let mut rest = entries.as_slice();
+        while let Some(first) = rest.first() {
+            let slab = first.slab as usize;
+            let count = rest.iter().take_while(|entry| entry.slab == first.slab).count();
+            let (run, tail) = rest.split_at(count);
+            let pending = inner.shared_pending.get_mut(slab).ok_or_else(|| missing("closing pending puts"))?;
+            inner.shared.get(slab).ok_or_else(|| missing("sealing a shared slab"))?.seal(run)?;
+            *pending = 0;
+            rest = tail;
         }
         // A slab with only superseded pointers can have pending puts but no run entries.
         inner.shared_pending.fill(0);
@@ -1804,8 +1831,8 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
         }
         // Keep the parallel metadata aligned even if dropping a slab unwinds.
         while let Some(arena) = inner.shared.pop() {
-            inner.shared_lent.pop().expect("each arena has a lend flag");
-            inner.shared_pending.pop().expect("each arena has a pending count");
+            inner.shared_lent.truncate(inner.shared.len());
+            inner.shared_pending.truncate(inner.shared.len());
             match Arc::try_unwrap(arena) {
                 Ok(owned) => {
                     inner.counts.held_bytes = inner.counts.held_bytes.saturating_sub(u64::from(owned.blocks()) * 16);
@@ -1830,7 +1857,7 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
             inner.kept_held.shrink_to_fit();
         }
         while let Some(chunk) = inner.chunks.pop() {
-            inner.lent.pop().expect("each chunk has a lend flag");
+            inner.lent.truncate(inner.chunks.len());
             if chunk.capacity() > 0 {
                 let bytes = chunk.len().widen_to::<u64>().saturating_mul(16);
                 inner.counts.held_bytes = inner.counts.held_bytes.saturating_sub(bytes);

@@ -57,6 +57,20 @@
       "files": [
         "crates/blaze-pack/src/pack.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H316",
+      "severity": "P1",
+      "summary": "Remove panicking pack access, check lock indices and cap folding reservations",
+      "mechanism": "Use fixed-width digest encoding, checked diagnostic and pack slices, and a fallible try_entry. Preserve entry's signature with an invalid empty path and unreadable payload on out-of-range access. Propagate sink write failures, reject oversized lock indices and grow tree and pack listing buffers fallibly after capped initial allocations.",
+      "files": [
+        "crates/blaze-pack/src/blake3.rs",
+        "crates/blaze-pack/src/cut.rs",
+        "crates/blaze-pack/src/pack.rs",
+        "crates/blaze-pack/src/plan.rs",
+        "crates/blaze-pack/src/tree.rs"
+      ]
     }
   ],
   "open": [],

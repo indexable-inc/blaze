@@ -139,14 +139,14 @@ pub fn bad_path(path: &str) -> Option<&'static str> {
 /// `path` folded for a caseless, normalization-insensitive compare (Unicode 16, D145):
 /// NFD -> full case fold (`casefold::FOLD`) -> NFD.
 pub fn fold_in<'a>(path: &str, alloc: Alloc<'a>) -> Result<String<Alloc<'a>>, AllocFailure> {
-    let mut folded = String::try_with_capacity_in(path.len(), alloc)?;
+    let mut folded = String::try_with_capacity_in(path.len().min(4096), alloc)?;
     for it in blaze_unicode::nfd_chars(path) {
         match casefold_char(it) {
             Some(text) => folded.try_push_str(text)?,
             None => folded.try_push(it)?,
         }
     }
-    let mut decomposed = String::try_with_capacity_in(folded.len(), alloc)?;
+    let mut decomposed = String::try_with_capacity_in(folded.len().min(4096), alloc)?;
     for ch in blaze_unicode::nfd_chars(folded.as_str()) {
         decomposed.try_push(ch)?;
     }
@@ -185,9 +185,10 @@ pub fn check_in<'a>(entries: &[TreeEntry<'_>], alloc: Alloc<'a>) -> Result<(), T
     // Intern components in listing order. The first conflicting entry determines the
     // diagnostic, including which descendant established a directory before a file.
     // Fold once per path and borrow keys from that storage, even for deep paths.
-    let mut folded = Vec::try_with_capacity_in(entries.len(), alloc).map_err(TreeProblem::Alloc)?;
+    let mut folded = Vec::try_with_capacity_in(entries.len().min(4096), alloc).map_err(TreeProblem::Alloc)?;
     for entry in entries {
-        folded.push(fold_in(entry.path, alloc).map_err(TreeProblem::Alloc)?);
+        folded.try_push(fold_in(entry.path, alloc).map_err(TreeProblem::Alloc)?)
+            .map_err(|e| TreeProblem::Alloc(e.why))?;
     }
     let mut names = BTreeMap::new_in(alloc);
     for (entry, key) in entries.iter().zip(folded.iter()) {

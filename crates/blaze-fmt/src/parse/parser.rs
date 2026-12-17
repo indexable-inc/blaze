@@ -13,7 +13,7 @@ use crate::ast::{self, attr};
 use crate::parse::lexer::{self, StripTokens};
 use crate::parse::lower::{DelimIndex, Lower};
 use crate::parse::stream::parse_ra;
-use crate::span::{BytePos, SourceFile, Span, sym};
+use crate::span::{SourceFile, Span, sym};
 use syntax::view::{self as ra, AstNode};
 
 use crate::Input;
@@ -114,7 +114,9 @@ fn parse_mod(psess: &ParseSess, file: &SourceFile) -> Option<ast::Crate> {
     let parse = match parse_ra(src, edition.to_ra(), parser::TopEntryPoint::SourceFile) {
         Ok(parse) => parse,
         Err((offset, message)) => {
-            let at = base + BytePos(offset as u32);
+            let at = base
+                .checked_add(offset.min(src.len()))
+                .unwrap_or_else(|| file.end_position());
             psess.emit_error(Span::with_root_ctxt(at, at), message);
             return None;
         }

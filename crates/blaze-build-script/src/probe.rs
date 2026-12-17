@@ -285,7 +285,7 @@ pub fn pinned_rows<'a>(target: &str, known: &[Known]) -> GuardedVec<'a, Row> usi
 }
 
 fn pinned_row(target: &str, known: &Known) -> Option<Row> using alloc: Alloc<'_> {
-    let mut args = Scratch::with_capacity(known.args.len() + 1);
+    let mut args = Scratch::with_capacity(known.args.len().saturating_add(1));
     args.extend_from_slice(known.args);
     args.push("-");
     let Ok(Ask::Compile(compile)) = classify(args.as_slice(), alloc) else { return None };

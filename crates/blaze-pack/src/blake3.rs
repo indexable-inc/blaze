@@ -6,21 +6,6 @@ use core::fmt;
 
 use blaze_own::FixedString;
 
-/// `bytes` as lower-case hex in an inline string of `N` digits.
-fn hex_inline<const N: usize>(bytes: &[u8]) -> FixedString<N> {
-    let mut digits = [0u8; N];
-    let mut out = FixedString::new();
-    match blaze_hex::encode_into(bytes, &mut digits) {
-        Ok(text) => {
-            if out.try_push_str(text).is_err() {
-                unreachable!("{} digits fit the {N} a digest's hex holds", text.len());
-            }
-        }
-        Err(_) => unreachable!("{} bytes of digest are at most {N} hex digits", bytes.len()),
-    }
-    out
-}
-
 /// Plain BLAKE3 of some bytes, as `b3sum` prints it: what the store files an object by.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
 pub struct Blake3(pub [u8; 32]);
@@ -38,7 +23,11 @@ impl Blake3 {
 
     /// The 64 hex digits, lower case, inline.
     pub fn hex(&self) -> FixedString<64> {
-        hex_inline(&self.0)
+        let mut digits = [0; 64];
+        let mut out = FixedString::new();
+        // Exactly two digits per byte. FixedString retains any refusal in text().
+        let _ = out.try_push_str(blaze_hex::encode_array_str(&self.0, &mut digits));
+        out
     }
 }
 

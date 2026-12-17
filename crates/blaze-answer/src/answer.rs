@@ -34,7 +34,7 @@ pub struct SegmentRef {
 impl SegmentRef {
     /// The reference a root holds for `bytes` of `kind`.
     pub fn of(kind: SegmentKind, bytes: &[u8]) -> SegmentRef {
-        SegmentRef { kind, len: u64::try_from(bytes.len()).expect("segment length fits in u64"), id: ContentId::of(SEGMENT_DOMAIN, bytes) }
+        SegmentRef { kind, len: bytes.len() as u64, id: ContentId::of(SEGMENT_DOMAIN, bytes) }
     }
 }
 
@@ -57,24 +57,24 @@ impl<'a> RootView<'a> {
         if bytes.len() < ROOT_HEAD {
             return Err(AnswerError::RootShort { at: bytes.len() });
         }
-        if bytes[..4] != ROOT_MAGIC {
+        if !bytes.starts_with(&ROOT_MAGIC) {
             return Err(AnswerError::Magic { segment: ROOT });
         }
         let format = u32_at(bytes, 4);
         if format != FORMAT {
             return Err(AnswerError::Format { segment: ROOT, found: format });
         }
-        let summary_len = usize::try_from(u32_at(bytes, ROOT_HEAD - 4)).expect("u32 fits in usize");
+        let summary_len = u32_at(bytes, ROOT_HEAD - 4) as usize;
         if summary_len > MAX_SUMMARY {
-            return Err(AnswerError::Cap { what: "summary bytes", cap: u64::try_from(MAX_SUMMARY).expect("summary cap fits in u64") });
+            return Err(AnswerError::Cap { what: "summary bytes", cap: MAX_SUMMARY as u64 });
         }
         let at = ROOT_HEAD + summary_len;
         if bytes.len() < at + 4 {
             return Err(AnswerError::RootShort { at: bytes.len() });
         }
-        let count = usize::try_from(u32_at(bytes, at)).expect("u32 fits in usize");
+        let count = u32_at(bytes, at) as usize;
         if count > MAX_SEGMENTS {
-            return Err(AnswerError::Cap { what: "segments a root", cap: u64::try_from(MAX_SEGMENTS).expect("segment cap fits in u64") });
+            return Err(AnswerError::Cap { what: "segments a root", cap: MAX_SEGMENTS as u64 });
         }
         let end = at + 4 + count * ROOT_ENTRY;
         if bytes.len() < end {
@@ -83,20 +83,21 @@ impl<'a> RootView<'a> {
         if bytes.len() > end {
             return Err(AnswerError::RootTrailing { at: end });
         }
-        let entries = &bytes[at + 4..end];
+        let entries = bytes.get(at + 4..end).ok_or(AnswerError::RootShort { at: bytes.len() })?;
         let mut runs = 0;
         let mut whole = 0u16;
         for (i, entry) in entries.chunks_exact(ROOT_ENTRY).enumerate() {
-            let segment = u32::try_from(i).expect("root segment index is capped");
-            let kind = SegmentKind::from_u8(entry[0]).ok_or(AnswerError::SegmentKind { segment, found: entry[0] })?;
+            let segment = u32::try_from(i).map_err(|_| AnswerError::Cap { what: "segments a root", cap: MAX_SEGMENTS as u64 })?;
+            let found = *entry.first().ok_or(AnswerError::RootShort { at: bytes.len() })?;
+            let kind = SegmentKind::from_u8(found).ok_or(AnswerError::SegmentKind { segment, found })?;
             if kind.is_run() {
                 runs += 1;
                 if runs > MAX_RUNS {
-                    return Err(AnswerError::Cap { what: "runs a root", cap: u64::try_from(MAX_RUNS).expect("run cap fits in u64") });
+                    return Err(AnswerError::Cap { what: "runs a root", cap: MAX_RUNS as u64 });
                 }
             }
             if kind.is_whole() {
-                let bit = 1u16 << entry[0];
+                let bit = 1u16 << found;
                 if whole & bit != 0 {
                     return Err(AnswerError::TwoWhole { kind, segment });
                 }
@@ -105,8 +106,8 @@ impl<'a> RootView<'a> {
         }
         for (i, entry) in entries.chunks_exact(ROOT_ENTRY).enumerate() {
             let len = u64_at(entry, 1);
-            if len < u64::try_from(crate::segment::HEAD).expect("header fits in u64") || isize::try_from(len).is_err() {
-                let segment = u32::try_from(i).expect("root segment index is capped");
+            if len < crate::segment::HEAD as u64 || isize::try_from(len).is_err() {
+                let segment = u32::try_from(i).map_err(|_| AnswerError::Cap { what: "segments a root", cap: MAX_SEGMENTS as u64 })?;
                 return Err(AnswerError::SegmentSize { segment, section: "directory length" });
             }
         }
@@ -122,7 +123,7 @@ impl<'a> RootView<'a> {
             serial,
             tree: TreeDigest(arr(bytes, 16)),
             lines: LinesKey(arr(bytes, 48)),
-            summary: &bytes[ROOT_HEAD..ROOT_HEAD + summary_len],
+            summary: bytes.get(ROOT_HEAD..at).ok_or(AnswerError::RootShort { at: bytes.len() })?,
             entries,
         })
     }
@@ -145,11 +146,26 @@ impl<'a> RootView<'a> {
 
     /// Child references in lookup order, newest first.
     pub fn segments(&self) -> impl ExactSizeIterator<Item = SegmentRef> + '_ {
-        self.entries.chunks_exact(ROOT_ENTRY).map(|entry| SegmentRef {
-            kind: SegmentKind::from_u8(entry[0]).expect("root kinds checked at parse"),
-            len: u64_at(entry, 1),
-            id: ContentId(arr(entry, 9)),
-        })
+        // Parsing has validated every tag in these immutable, full entries.
+        struct Entries<'b>(core::slice::ChunksExact<'b, u8>);
+        impl Iterator for Entries<'_> {
+            type Item = SegmentRef;
+
+            fn next(&mut self) -> Option<Self::Item> {
+                let entry = self.0.next()?;
+                Some(SegmentRef {
+                    kind: SegmentKind::from_u8(*entry.first()?)?,
+                    len: u64_at(entry, 1),
+                    id: ContentId(arr(entry, 9)),
+                })
+            }
+
+            fn size_hint(&self) -> (usize, Option<usize>) {
+                self.0.size_hint()
+            }
+        }
+        impl ExactSizeIterator for Entries<'_> {}
+        Entries(self.entries.chunks_exact(ROOT_ENTRY))
     }
 
     /// Explicitly check the contents of every child against this root and verify its indexes.
@@ -198,15 +214,15 @@ fn root_limits_are_checked_before_following_children() {
 
 /// The root's bytes: the commit record of one answer.
 pub(crate) fn encode_root(serial: Serial, tree: &TreeDigest, lines: &LinesKey, summary: &[u8], segments: &[SegmentRef]) -> CapVec<u8> using alloc: Alloc<'_> {
-    let mut out = CapVec::with_capacity(ROOT_HEAD + summary.len() + 4 + ROOT_ENTRY * segments.len());
+    let mut out = CapVec::with_capacity(ROOT_HEAD + summary.len().min(MAX_SUMMARY) + 4 + ROOT_ENTRY * segments.len().min(MAX_SEGMENTS));
     out.extend_from_slice(&ROOT_MAGIC);
     put_u32(&mut out, FORMAT);
     put_u64(&mut out, serial.0);
     out.extend_from_slice(&tree.0);
     out.extend_from_slice(&lines.0);
-    put_u32(&mut out, u32::try_from(summary.len()).expect("root summary length is capped"));
+    put_u32(&mut out, u32::try_from(summary.len()).unwrap_or(u32::MAX));
     out.extend_from_slice(summary);
-    put_u32(&mut out, u32::try_from(segments.len()).expect("root segment count is capped"));
+    put_u32(&mut out, u32::try_from(segments.len()).unwrap_or(u32::MAX));
     for one in segments.iter() {
         out.push(one.kind.as_u8());
         put_u64(&mut out, one.len);
@@ -313,9 +329,9 @@ impl<'a> AnswerView<'a> {
         let mut newest_allowed = parsed.serial;
         let mut kinds = 0u16;
         for (i, one) in parsed.segments().enumerate() {
-            let segment = u32::try_from(i).expect("root segment index is capped");
+            let segment = u32::try_from(i).map_err(|_| AnswerError::Cap { what: "segments a root", cap: MAX_SEGMENTS as u64 })?;
             let Some(bytes) = fetch(&one) else { return Err(AnswerError::MissingSegment { segment, id: one.id }) };
-            let found = u64::try_from(bytes.len()).expect("segment length fits in u64");
+            let found = bytes.len() as u64;
             if found != one.len {
                 return Err(AnswerError::SegmentLength { segment, expected: one.len, found });
             }
@@ -494,7 +510,7 @@ impl<'a> AnswerView<'a> {
 
     /// The name of `task`.
     pub fn name(&self, task: TaskId) -> Option<Name> {
-        self.dict_of_task(task).map(|dict| dict.name(usize::try_from(task.0 - dict.first_task).expect("local task index fits in usize")))
+        self.dict_of_task(task).and_then(|dict| dict.name((task.0 - dict.first_task) as usize))
     }
 
     /// The number of the cell `cell` of the task `definer`.
@@ -509,7 +525,7 @@ impl<'a> AnswerView<'a> {
 
     /// The definer and the cell of `cell`.
     pub fn cell_key(&self, cell: CellNo) -> Option<(TaskId, Cell)> {
-        self.dict_of_cell(cell).map(|dict| dict.cell(usize::try_from(cell.0 - dict.first_cell).expect("local cell index fits in usize")))
+        self.dict_of_cell(cell).and_then(|dict| dict.cell((cell.0 - dict.first_cell) as usize))
     }
 
     /// The task that defines `cell`.
@@ -525,7 +541,7 @@ impl<'a> AnswerView<'a> {
                 return None;
             }
             if let Some(i) = seg.find(task) {
-                return Some(seg.row(i));
+                return seg.row(i);
             }
         }
         None
@@ -534,7 +550,7 @@ impl<'a> AnswerView<'a> {
     /// Every row of the task still in a segment, newest first, past tombstones: older versions
     /// live until compaction.
     pub(crate) fn versions(&self, task: TaskId) -> impl Iterator<Item = RowView<'_>> {
-        self.rows.iter().filter_map(move |(_, seg)| seg.find(task).map(|i| seg.row(i)))
+        self.rows.iter().filter_map(move |(_, seg)| seg.find(task).and_then(|i| seg.row(i)))
     }
 
     /// The request `cell` last moved in; [`Serial`] 0 when it never did.
@@ -591,15 +607,15 @@ impl<'a> AnswerView<'a> {
         for (i, (segment, dict)) in self.dicts.iter().enumerate() {
             dict.verify(*segment)?;
             if i > 0 {
-                let older = &self.dicts[..i];
-                for at in 0..usize::try_from(dict.tasks).expect("u32 fits in usize") {
-                    let name = dict.name(at);
+                let older = self.dicts.get(..i).ok_or(AnswerError::Bounds { segment: *segment, section: "dictionary", at: i })?;
+                for at in 0..dict.tasks as usize {
+                    let name = dict.name(at).ok_or(AnswerError::Bounds { segment: *segment, section: "dictionary name", at })?;
                     if older.iter().any(|(_, old)| old.find_task(&name).is_some()) {
                         return Err(AnswerError::Unsorted { segment: *segment, section: "duplicate task name", at });
                     }
                 }
-                for at in 0..usize::try_from(dict.cells).expect("u32 fits in usize") {
-                    let (task, cell) = dict.cell(at);
+                for at in 0..dict.cells as usize {
+                    let (task, cell) = dict.cell(at).ok_or(AnswerError::Bounds { segment: *segment, section: "dictionary cell", at })?;
                     if older.iter().any(|(_, old)| old.find_cell(task, &cell).is_some()) {
                         return Err(AnswerError::Unsorted { segment: *segment, section: "duplicate cell key", at });
                     }
@@ -609,7 +625,7 @@ impl<'a> AnswerView<'a> {
         for (segment, rows) in self.rows.iter() {
             rows.verify(*segment, self.tasks, self.cell_count)?;
             for i in 0..rows.len() {
-                let row = rows.row(i);
+                let row = rows.row(i).ok_or(AnswerError::Bounds { segment: *segment, section: "reads", at: i })?;
                 for (cell, _) in row.defines() {
                     if self.definer(cell) != Some(row.task()) {
                         return Err(AnswerError::NotDefiner { task: row.task(), cell });
@@ -637,7 +653,7 @@ impl<'a> AnswerView<'a> {
                     // The last transition alone tells us membership before this request.
                     // Checking only the final sum would let a later +1 hide an initial -1.
                     let (cell, task) = (CellNo(key), TaskId(id));
-                    let last = runs[i + 1..].iter().map(|(_, older)| older.sign_of(cell, task).0).find(|s| *s != 0);
+                    let last = runs.iter().skip(i + 1).map(|(_, older)| older.sign_of(cell, task).0).find(|s| *s != 0);
                     let sum = i32::from(last == Some(1)) + sign;
                     if sum != 0 && sum != 1 {
                         return Err(AnswerError::ReadersSum { kind, cell, task, sum });
@@ -658,7 +674,7 @@ impl<'a> AnswerView<'a> {
 impl RowsBytes {
     // Zero-width reads can exceed usize in aggregate even when their bytes fit.
     pub(crate) fn checked_add(self, other: Self) -> Result<Self, AnswerError> {
-        let cap = AnswerError::Cap { what: "row totals", cap: u64::try_from(usize::MAX).expect("usize fits u64") };
+        let cap = AnswerError::Cap { what: "row totals", cap: usize::MAX as u64 };
         Ok(Self {
             rows: self.rows.checked_add(other.rows).ok_or(cap)?,
             fixed: self.fixed.checked_add(other.fixed).ok_or(cap)?,
@@ -680,9 +696,13 @@ fn summed<'m>(kind: SegmentKind, runs: &[(u32, RunView<'_>)], key: u32) -> Resul
     // A posting uses bit 31 for its sign, so no decoded TaskId can be u32::MAX.
     const END: (u32, usize, i32) = (u32::MAX, 0, 0);
     let mut cursors = LinearGuard::new(
-        CapVec::with_capacity(runs.len()),
+        CapVec::with_capacity(runs.len().min(MAX_RUNS)),
         |v: CapVec<_>| v.drop_with(alloc),
     );
+    let cap = AnswerError::Cap { what: "runs a root", cap: MAX_RUNS as u64 };
+    if runs.len() > MAX_RUNS {
+        return Err(cap);
+    }
     let mut tree = [END; 2 * MAX_RUNS];
     // AnswerView::open and Commit::finish cap the total number of runs at MAX_RUNS.
     let leaves = runs.len().next_power_of_two();
@@ -690,30 +710,37 @@ fn summed<'m>(kind: SegmentKind, runs: &[(u32, RunView<'_>)], key: u32) -> Resul
         let mut cursor = run.of(CellNo(key)).enumerate();
         if let Some((_, (task, sign))) = cursor.next() {
             let slot = cursors.len();
-            tree[leaves + slot] = (task.0, slot, sign);
+            *tree.get_mut(leaves + slot).ok_or(cap)? = (task.0, slot, sign);
             cursors.push((*segment, cursor));
         }
     }
     for parent in (1..leaves).rev() {
-        tree[parent] = tree[2 * parent].min(tree[2 * parent + 1]);
+        *tree.get_mut(parent).ok_or(cap)? = (*tree.get(2 * parent).ok_or(cap)?).min(*tree.get(2 * parent + 1).ok_or(cap)?);
     }
     let mut out = Vec::new_in(alloc);
-    while tree[1] != END {
-        let task = TaskId(tree[1].0);
+    loop {
+        let first = *tree.get(1).ok_or(cap)?;
+        if first == END {
+            break;
+        }
+        let task = TaskId(first.0);
         let mut sum = 0;
-        while tree[1].0 == task.0 {
-            let (_, slot, sign) = tree[1];
+        loop {
+            let (id, slot, sign) = *tree.get(1).ok_or(cap)?;
+            if id != task.0 {
+                break;
+            }
             sum += sign;
             let mut node = leaves + slot;
-            let (segment, cursor) = &mut cursors[slot];
-            tree[node] = match cursor.next() {
+            let (segment, cursor) = cursors.get_mut(slot).ok_or(cap)?;
+            *tree.get_mut(node).ok_or(cap)? = match cursor.next() {
                 Some((_, (next, sign))) if next > task => (next.0, slot, sign),
                 Some((at, _)) => return Err(AnswerError::Unsorted { segment: *segment, section: "matched run slice", at }),
                 None => END,
             };
             while node > 1 {
                 node /= 2;
-                tree[node] = tree[2 * node].min(tree[2 * node + 1]);
+                *tree.get_mut(node).ok_or(cap)? = (*tree.get(2 * node).ok_or(cap)?).min(*tree.get(2 * node + 1).ok_or(cap)?);
             }
         }
         match sum {
@@ -748,7 +775,7 @@ fn a_disordered_posting_slice_names_its_segment() {
 fn parsed_directory_still_authenticates_and_checks_child_ids() {
     let heap = blaze_own::testing::heap();
     let alloc = heap.alloc();
-    let child = with (alloc = alloc) { crate::segment::encode_owed(&[0], Serial(1)) };
+    let child = with (alloc = alloc) { crate::segment::encode_owed(&[0], Serial(1)) }.unwrap();
     let mut child = LinearGuard::new(child, |v: CapVec<u8>| v.drop_with(alloc));
     let one = SegmentRef::of(SegmentKind::Owed, &child);
     let root = with (alloc = alloc) { encode_root(Serial(1), &TreeDigest::default(), &LinesKey::default(), &[], &[one]) };

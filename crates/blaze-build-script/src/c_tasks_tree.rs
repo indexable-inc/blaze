@@ -311,18 +311,19 @@ pub fn tree_key(job: &TreeJob<'_, '_>, outputs: &OutputsRef<'_>, inputs: &TreeIn
 }
 
 /// `files` (sorted, checked) as a tree record into `out`.
-fn encode_tree(files: &[StoredFile<'_>], left_out: u32, out: &mut blaze_own::cap::Vec<u8>) using alloc: Alloc<'_> {
+fn encode_tree(files: &[StoredFile<'_>], left_out: u32, out: &mut blaze_own::cap::Vec<u8>) -> Result<(), core::num::TryFromIntError> using alloc: Alloc<'_> {
     out.clear();
     out.extend_from_slice(TREE_MAGIC);
     out.extend_from_slice(&left_out.to_le_bytes());
-    out.extend_from_slice(&(files.len() as u32).to_le_bytes());
+    out.extend_from_slice(&u32::try_from(files.len())?.to_le_bytes());
     for file in files {
-        out.extend_from_slice(&(file.name.len() as u32).to_le_bytes());
+        out.extend_from_slice(&u32::try_from(file.name.len())?.to_le_bytes());
         out.extend_from_slice(file.name.as_bytes());
         out.extend_from_slice(&file.len.to_le_bytes());
         out.extend_from_slice(&file.mode.word().to_le_bytes());
         out.extend_from_slice(&file.sha256);
     }
+    Ok(())
 }
 
 /// A tree record's files, checked as [`check_files`] checks a run's; `None` when the bytes are
@@ -460,7 +461,7 @@ pub fn run_tree<'a, 'b>(
     }
     let bytes = with alloc = alloc {
         let mut bytes = Scratch::new();
-        encode_tree(&files, left_out, &mut bytes);
+        encode_tree(&files, left_out, &mut bytes).map_err(|_| TreeError::Store { package })?;
         bytes
     };
     store.put(key, &bytes).map_err(|_| TreeError::Store { package })?;

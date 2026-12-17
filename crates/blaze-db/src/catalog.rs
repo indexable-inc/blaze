@@ -384,7 +384,9 @@ impl<A: Allocator + Copy> Catalog<A> {
             let pos = tables.as_slice()
                 .binary_search_by(|table| compare_names(table.name.as_str(), ix.table_name.as_str()))
                 .map_err(|_| DbError::CorruptCatalog { reason: "unknown index table" })?;
-            let table = tables[pos];
+            let table = tables.get(pos).ok_or(DbError::CorruptCatalog {
+                reason: "index table position out of range",
+            })?;
             if ix.column_index.widen_to::<usize>() >= table.columns.len() {
                 return Err(DbError::CorruptCatalog { reason: "index column out of bounds" });
             }
@@ -405,7 +407,7 @@ impl<A: Allocator + Copy> Catalog<A> {
             }
         }
         roots.as_mut_slice().sort_unstable();
-        if roots.as_slice().windows(2).any(|pair| pair[0] == pair[1]) {
+        if roots.as_slice().windows(2).any(|pair| matches!(pair, [a, b] if a == b)) {
             return Err(DbError::CorruptCatalog { reason: "shared tree root" });
         }
         Ok(())
@@ -478,7 +480,9 @@ fn unique_names<'a, T, A: Allocator + Copy>(
         sorted.try_push(item).map_err(|_| DbError::AllocFailed)?;
     }
     sorted.as_mut_slice().sort_unstable_by(|a, b| compare_names(name(a), name(b)));
-    if sorted.as_slice().windows(2).any(|w| name(w[0]).eq_ignore_ascii_case(name(w[1]))) {
+    if sorted.as_slice().windows(2).any(|pair| {
+        matches!(pair, [a, b] if name(*a).eq_ignore_ascii_case(name(*b)))
+    }) {
         return Err(DbError::CorruptCatalog { reason: "duplicate catalog name" });
     }
     Ok(sorted)

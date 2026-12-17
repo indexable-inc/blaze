@@ -68,7 +68,9 @@ impl Par for Serial {
         }
         let step = grain.max(1);
         let chunks = ceil_ratio!(count, step);
-        let mut out = Vec::with_capacity_in(chunks, alloc);
+        // Bound speculative allocation by bytes even for large result types.
+        let initial = (64 * 1024) / core::mem::size_of::<R>().max(1);
+        let mut out = Vec::with_capacity_in(chunks.min(initial), alloc);
         let mut lo = 0usize;
         while lo < count {
             let hi = lo.saturating_add(step).min(count);

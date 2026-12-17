@@ -231,7 +231,8 @@ impl<A: Allocator + Copy> LocalLane<'_, A> {
                 }
             }
             if let Some(mut next) = spare {
-                next.ops[0].get_mut().write(op);
+                let [first, ..] = &mut next.ops;
+                first.get_mut().write(op);
                 *next.len.get_mut() = 1;
                 let (next_ptr, _) = Box::into_raw_with_allocator(next);
                 let link = match chunk {
@@ -258,7 +259,12 @@ impl<A: Allocator + Copy> LocalLane<'_, A> {
     fn push_entered(&self, span_id: u64, alloc: A) {
         let mut stack = self.0.entered.borrow_mut();
         while stack.len() == stack.capacity() {
-            let capacity = stack.len().max(4) * 2;
+            let limit = isize::MAX as usize / size_of::<u64>();
+            let capacity = stack.len().max(4).saturating_mul(2).min(limit);
+            if capacity <= stack.len() {
+                crate::record::PROFILE.unrecorded.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
             drop(stack);
             // Allocator callbacks can inspect or grow the same stack.
             let mut larger = Vec::with_capacity_in(capacity, alloc);
@@ -498,7 +504,7 @@ impl<C: Clock, A: Allocator + Copy> Capture<C, A> {
     pub fn records(&self) -> Vec<Captured<A>, A> {
         let ops = self.snapshot();
         let id_to_idx = |id: u64| id.wrapping_sub(1).saturate::<usize>();
-        let hint = self.next_id.load(Ordering::Acquire).saturate::<usize>() - 1;
+        let hint = self.next_id.load(Ordering::Acquire).saturate::<usize>().saturating_sub(1).min(ops.len());
         let mut slots: Vec<Option<Captured<A>>, A> = Vec::with_capacity_in(hint, self.alloc);
 
         // Pass 1: materialize every created span and event indexed by `id - 1`.

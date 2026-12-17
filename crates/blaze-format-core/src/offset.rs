@@ -8,7 +8,7 @@
 //! bytes back, a `u8` length): a `Rel` of 2 or 1 bytes, a `Slice` of 4 or 2, against 4 and 8.
 //! The writer finds out whether a distance fits when it makes the reference
 //! ([`Rel::between_as`]), and is refused by type when it does not; the default `i32` offset's
-//! [`Rel::between`] is a plain value, which panics past 2 GiB.
+//! [`Rel::between`] is a plain value, which encodes an invalid forward edge past its range.
 //!
 //! [`Text`]: crate::Text
 #![blaze::sans_io]

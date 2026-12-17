@@ -609,7 +609,7 @@ pub(crate) fn rewrite_block_with_visitor(
         (ast::BlockCheckMode::Unsafe(..), _) | (ast::BlockCheckMode::Default, Some(_)) => {
             let snippet = context.snippet(block.span);
             let open_pos = snippet.find_uncommented("{").unknown_error()?;
-            visitor.last_pos = block.span.lo() + BytePos(open_pos as u32)
+            visitor.last_pos = block.span.lo().checked_add(open_pos).unknown_error()?
         }
         (ast::BlockCheckMode::Default, None) => visitor.last_pos = block.span.lo(),
     }
@@ -1715,7 +1715,7 @@ fn rewrite_paren_in_multi_line(
     let post_comment = rewrite_missing_comment(post_span, nested_shape, context)?;
     let subexpr_str = subexpr.rewrite_result(context, nested_shape)?;
 
-    let mut result = String::with_capacity(subexpr_str.len());
+    let mut result = String::with_capacity(subexpr_str.len().min(crate::MAX_INITIAL_CAPACITY));
     result.push('(');
     if !pre_comment.is_empty() {
         result.push_str(&nested_indent.to_string_with_newline(context.config));
@@ -1860,7 +1860,7 @@ fn rewrite_struct_lit<'a>(
                     if !snippet.get(pos + 2..).unknown_error()?.trim().is_empty() {
                         return Err(RewriteError::Unknown);
                     }
-                    Some(StructLitField::Base(expr, start + BytePos(pos as u32)))
+                    Some(StructLitField::Base(expr, start.checked_add(pos).unknown_error()?))
                 }
                 ast::StructRest::Rest(span) => Some(StructLitField::Rest(*span)),
                 ast::StructRest::None | ast::StructRest::NoneWithError(_) => None,

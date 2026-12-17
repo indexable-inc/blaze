@@ -184,8 +184,8 @@ pub const fn usize_to_u64(n: usize) -> u64 {
 /// Lossless `const fn` widening of `u32` to `u64` with zero `as`-casts.
 #[inline]
 const fn u32_to_u64(n: u32) -> u64 {
-    let b = n.to_le_bytes();
-    u64::from_le_bytes([b[0], b[1], b[2], b[3], 0, 0, 0, 0])
+    let [a, b, c, d] = n.to_le_bytes();
+    u64::from_le_bytes([a, b, c, d, 0, 0, 0, 0])
 }
 
 /// Compile-time metadata for one field of a `blaze_record!` struct.
@@ -196,7 +196,7 @@ pub struct FieldMeta {
     pub schema: SchemaHash,
 }
 
-const fn bytes_eq(mut a: &[u8], mut b: &[u8]) -> bool {
+pub(crate) const fn bytes_eq(mut a: &[u8], mut b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
@@ -211,22 +211,23 @@ const fn bytes_eq(mut a: &[u8], mut b: &[u8]) -> bool {
 }
 
 /// Computes the deterministic BLAKE3 [`SchemaHash`] under [`crate::SCHEMA_DOMAIN`] from a
-/// record's name, magic, version, and field table.
+/// record's name, magic, version, and field table. Returns the zero sentinel for
+/// unsupported field counts or unrepresentable header lengths.
 pub const fn compute_schema_hash(
     record_name: &str,
     magic: [u8; 8],
     version: u32,
     fields: &[FieldMeta],
 ) -> SchemaHash {
-    assert!(
-        fields.len() <= MAX_RECORD_FIELDS,
-        "blaze_record! supports at most 64 fields per record"
-    );
+    if fields.len() > MAX_RECORD_FIELDS {
+        return SchemaHash(ContentId([0; 32]));
+    }
     let mut parts: [Part<'_>; MAX_SCHEMA_PARTS] = [Part::U64(0); MAX_SCHEMA_PARTS];
-    parts[0] = Part::Str("blaze_record");
-    parts[1] = Part::Str(record_name);
-    parts[2] = Part::U64(u64::from_le_bytes(magic));
-    parts[3] = Part::U64(u32_to_u64(version));
+    let [tag, name, id, rev, ..] = &mut parts;
+    *tag = Part::Str("blaze_record");
+    *name = Part::Str(record_name);
+    *id = Part::U64(u64::from_le_bytes(magic));
+    *rev = Part::U64(u32_to_u64(version));
     let mut count = 4usize;
     let mut offset = PREAMBLE_LEN;
     let mut rem_fields = fields;
@@ -238,7 +239,10 @@ pub const fn compute_schema_hash(
             *p2 = Part::Schema(f.schema);
         }
         count += 3;
-        offset += f.slot_size;
+        let Some(next) = offset.checked_add(f.slot_size) else {
+            return SchemaHash(ContentId([0; 32]));
+        };
+        offset = next;
         rem_fields = tail_fields;
     }
     let (used, _) = parts.split_at(count);
@@ -246,6 +250,7 @@ pub const fn compute_schema_hash(
 }
 
 /// Computes the compile-time byte offset of `field_name` inside the fixed record header.
+/// An absent field or overflowing offset yields `usize::MAX`.
 pub const fn field_offset_by_name(fields: &[FieldMeta], field_name: &str) -> usize {
     let mut offset = PREAMBLE_LEN;
     let mut rem = fields;
@@ -253,10 +258,10 @@ pub const fn field_offset_by_name(fields: &[FieldMeta], field_name: &str) -> usi
         if bytes_eq(f.name.as_bytes(), field_name.as_bytes()) {
             return offset;
         }
-        offset += f.slot_size;
+        offset = offset.saturating_add(f.slot_size);
         rem = tail;
     }
-    panic!("blaze_record!: unknown field name in compile-time offset lookup")
+    usize::MAX
 }
 
 /// Reads an `N`-byte array from `bytes[offset..offset + N]`, returning `None` if out of bounds.
@@ -1788,13 +1793,15 @@ macro_rules! blaze_record {
                 $crate::derive_record::PREAMBLE_LEN
                 $( + <$ty as $crate::derive_record::FieldSpec>::HEADER_SLOT_SIZE )+;
             /// Deterministic BLAKE3 schema hash under `blaze_format_core::SCHEMA_DOMAIN`.
-            $vis const SCHEMA_HASH: $crate::SchemaHash =
+            $vis const SCHEMA_HASH: $crate::SchemaHash = {
+                ::core::assert!(Self::FIELD_META.len() <= $crate::derive_record::MAX_RECORD_FIELDS);
                 $crate::derive_record::compute_schema_hash(
                     ::core::stringify!($name),
                     Self::MAGIC,
                     Self::VERSION,
                     Self::FIELD_META,
-                );
+                )
+            };
 
             /// Encodes `self` in canonical little-endian wire format into `out` without a digest trailer.
             $vis fn encode_in<A: ::core::alloc::Allocator>(

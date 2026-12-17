@@ -14,6 +14,7 @@ use blaze_ids::{
     },
 };
 use blaze_int::Int;
+use blaze_keyed::store::StoreError;
 
 use super::{
     ENTRY, FOOTER, HEADER, SEGMENT_MOST,
@@ -46,15 +47,15 @@ fn encode_frame(
     checksum: [u8; 32],
     prev: Option<(u64, [u8; 32])>,
     rows: impl Iterator<Item = (Key, ExtentLoc)>,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, StoreError> {
+    let invalid = || StoreError::Manifest { generation, what: "invalid extent directory frame", at: 0 };
     let mut out = vec![0; PREFIX];
-    out.reserve(rows.size_hint().0.saturating_mul(ROW));
     for (_, loc) in rows {
         out.extend_from_slice(&loc.segment_digest.0);
         // fits: the 4 GiB BLPS cap includes the index and footer after the payload.
-        out.extend_from_slice(&loc.payload_at.narrow_or_stop::<u32>().to_le_bytes());
+        out.extend_from_slice(&u32::try_from(loc.payload_at).map_err(|_| invalid())?.to_le_bytes());
         // fits: the record length includes this payload and is a u32.
-        out.extend_from_slice(&loc.payload_len.narrow_or_stop::<u32>().to_le_bytes());
+        out.extend_from_slice(&u32::try_from(loc.payload_len).map_err(|_| invalid())?.to_le_bytes());
         out.push(loc.spec.family.tag());
         out.extend_from_slice(&loc.spec.schema.0);
         out.extend_from_slice(&loc.spec.logical.0);
@@ -63,51 +64,66 @@ fn encode_frame(
     let (prefix, records) = out.split_at_mut(PREFIX);
     let (header, rest) = prefix.split_at_mut(MANIFEST_HEADER_LEN);
     let (contract, table) = rest.split_at_mut(CONTRACT);
-    contract[..8].copy_from_slice(&EXTENT_DIR_TAG);
-    contract[8] = if checkpoint { FRAME_CHECKPOINT } else { FRAME_DELTA };
-    contract[9..17].copy_from_slice(&generation.to_le_bytes());
-    contract[17..49].copy_from_slice(&checksum);
+    contract.get_mut(..8).ok_or_else(invalid)?.copy_from_slice(&EXTENT_DIR_TAG);
+    *contract.get_mut(8).ok_or_else(invalid)? = if checkpoint { FRAME_CHECKPOINT } else { FRAME_DELTA };
+    contract.get_mut(9..17).ok_or_else(invalid)?.copy_from_slice(&generation.to_le_bytes());
+    contract.get_mut(17..49).ok_or_else(invalid)?.copy_from_slice(&checksum);
     if let Some((prev_gen, prev_checksum)) = prev {
-        contract[49..57].copy_from_slice(&prev_gen.to_le_bytes());
-        contract[57..89].copy_from_slice(&prev_checksum);
+        contract.get_mut(49..57).ok_or_else(invalid)?.copy_from_slice(&prev_gen.to_le_bytes());
+        contract.get_mut(57..89).ok_or_else(invalid)?.copy_from_slice(&prev_checksum);
     }
     let extent = ExtentRef::new(ExtentKind::Metadata, 1, records);
     table.copy_from_slice(&ExtentEntry { extent, startup: false }.encode());
     header.copy_from_slice(&UnifiedExtentManifest::encode(
         ExtentManifestMode::InlineStream, ManifestRole::StoreBundle, contract, table,
-    ).expect("one canonical metadata edge"));
-    out
+    ).map_err(|_| invalid())?);
+    Ok(out)
 }
 
-pub(super) fn encode(generation: u64, checksum: [u8; 32], rows: impl Iterator<Item = (Key, ExtentLoc)>) -> Vec<u8> {
+pub(super) fn try_encode(generation: u64, checksum: [u8; 32], rows: impl Iterator<Item = (Key, ExtentLoc)>) -> Result<Vec<u8>, StoreError> {
     encode_frame(true, generation, checksum, None, rows)
 }
 
-pub(super) fn encode_delta(
+pub(super) fn try_encode_delta(
+    generation: u64,
+    checksum: [u8; 32],
+    prev: Option<(u64, [u8; 32])>,
+    rows: impl Iterator<Item = (Key, ExtentLoc)>,
+) -> Result<Vec<u8>, StoreError> {
+    encode_frame(false, generation, checksum, prev, rows)
+}
+
+#[cfg(test)]
+pub(super) fn encode(generation: u64, checksum: [u8; 32], rows: impl Iterator<Item = (Key, ExtentLoc)>) -> Vec<u8> {
+    try_encode(generation, checksum, rows).expect("valid checkpoint fixture")
+}
+
+#[cfg(test)]
+fn encode_delta(
     generation: u64,
     checksum: [u8; 32],
     prev: Option<(u64, [u8; 32])>,
     rows: impl Iterator<Item = (Key, ExtentLoc)>,
 ) -> Vec<u8> {
-    encode_frame(false, generation, checksum, prev, rows)
+    try_encode_delta(generation, checksum, prev, rows).expect("valid delta fixture")
 }
 
 fn location(row: &[u8; ROW]) -> Option<ExtentLoc> {
-    let segment_digest = ContentId(row[..32].try_into().expect("digest"));
-    let payload_at = u64::from(u32::from_le_bytes(row[32..36].try_into().expect("offset")));
-    let payload_len = u64::from(u32::from_le_bytes(row[36..40].try_into().expect("length")));
+    let segment_digest = ContentId(*crate::prefix(row.get(..32)?)?);
+    let payload_at = u64::from(u32::from_le_bytes(*crate::prefix(row.get(32..36)?)?));
+    let payload_len = u64::from(u32::from_le_bytes(*crate::prefix(row.get(36..40)?)?));
     if payload_at < STORE_EXTENT_ALIGNMENT || payload_at % STORE_EXTENT_ALIGNMENT != 0
         || payload_at + payload_len > SEGMENT_MOST - (ENTRY + FOOTER).widen_to::<u64>()
     {
         return None;
     }
-    let family = ExtentFamily::from_tag(row[40])?;
+    let family = ExtentFamily::from_tag(*row.get(40)?)?;
     let spec = ExtentSpec {
         family,
-        schema: ContentId(row[41..73].try_into().expect("schema")),
-        logical: ContentId(row[73..105].try_into().expect("logical ID")),
+        schema: ContentId(*crate::prefix(row.get(41..73)?)?),
+        logical: ContentId(*crate::prefix(row.get(73..105)?)?),
         extent: ExtentRef {
-            id: ExtentId(row[105..].try_into().expect("extent ID")),
+            id: ExtentId(*crate::prefix(row.get(105..)?)?),
             kind: family.kind(),
             alignment: STORE_EXTENT_ALIGNMENT,
             len: payload_len,
@@ -131,7 +147,7 @@ struct Frame<'a> {
 impl<'a> Frame<'a> {
     fn take(input: &mut &'a [u8]) -> Option<Self> {
         let (prefix, rest) = crate::split_prefix::<PREFIX>(input)?;
-        let Ok(edge) = ExtentEntry::decode(&prefix[EDGE..]) else { return None };
+        let Ok(edge) = ExtentEntry::decode(prefix.get(EDGE..)?) else { return None };
         let Ok(len) = usize::try_from(edge.extent.len) else { return None };
         let (body, next) = (rest.get(..len)?, rest.get(len..)?);
         let (rows, extra) = crate::byte_rows::<ROW>(body);
@@ -145,7 +161,7 @@ impl<'a> Frame<'a> {
     fn authenticated_head(&self) -> Option<FrameHead> {
         let Ok(view) = UnifiedExtentManifest::decode(self.prefix) else { return None };
         if view.header.mode != ExtentManifestMode::InlineStream || view.header.role != ManifestRole::StoreBundle
-            || view.header.count != 1 || view.contract.len() != CONTRACT || view.contract[..8] != EXTENT_DIR_TAG
+            || view.header.count != 1 || view.contract.len() != CONTRACT || view.contract.get(..8)? != EXTENT_DIR_TAG
         {
             return None;
         }
@@ -155,15 +171,15 @@ impl<'a> Frame<'a> {
         {
             return None;
         }
-        let checkpoint = match view.contract[8] {
+        let checkpoint = match *view.contract.get(8)? {
             FRAME_CHECKPOINT => true,
             FRAME_DELTA => false,
             _ => return None,
         };
-        let generation = u64::from_le_bytes(view.contract[9..17].try_into().expect("generation"));
-        let checksum: [u8; 32] = view.contract[17..49].try_into().expect("segment set checksum");
-        let prev_generation = u64::from_le_bytes(view.contract[49..57].try_into().expect("prev generation"));
-        let prev_checksum: [u8; 32] = view.contract[57..89].try_into().expect("prev checksum");
+        let generation = u64::from_le_bytes(*crate::prefix(view.contract.get(9..17)?)?);
+        let checksum: [u8; 32] = *crate::prefix(view.contract.get(17..49)?)?;
+        let prev_generation = u64::from_le_bytes(*crate::prefix(view.contract.get(49..57)?)?);
+        let prev_checksum: [u8; 32] = *crate::prefix(view.contract.get(57..89)?)?;
         let prev = if prev_generation == 0 {
             if prev_checksum != [0; 32] {
                 return None;
@@ -238,7 +254,7 @@ fn replay_inner(
         for row in frame.rows {
             let Some(loc) = location(row) else { return false };
             // The decoded family chooses the kind and alignment is fixed.
-            let key = loc.spec.key().expect("valid store extent by construction");
+            let Ok(key) = loc.spec.key() else { return false };
             visit(key, loc);
         }
     }

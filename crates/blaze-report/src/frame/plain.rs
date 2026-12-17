@@ -387,7 +387,7 @@ pub(crate) fn json_closing_into(out: &mut impl Put, closing: &PlainClosing<'_>) 
         blaze_text::escape::json(selector, out);
     }
     out.str("\",\"not_checked\":[");
-    for (i, stage) in closing.coverage.map_or(&[][..], |coverage| coverage.not).iter().enumerate() {
+    for (i, stage) in closing.coverage.into_iter().flat_map(|coverage| coverage.not).enumerate() {
         if i > 0 {
             out.str(",");
         }

@@ -266,7 +266,7 @@ pub fn apply_reclaim_plan<'id, A: Allocator>(
     let mut dead_gen_set = LinearGuard::new(
         UnmanagedMap::try_with_capacity_and_hasher_in(
             alloc,
-            plan.dead_generations.len(),
+            plan.dead_generations.len().min(log.generation_count()),
             BuildKeyHasher::new(),
         )?,
         |m| m.free(alloc),
@@ -284,7 +284,7 @@ pub fn apply_reclaim_plan<'id, A: Allocator>(
     let mut dead_app_set = LinearGuard::new(
         UnmanagedMap::try_with_capacity_and_hasher_in(
             alloc,
-            plan.dead_apps.len(),
+            plan.dead_apps.len().min(registry.app_count()),
             BuildKeyHasher::new(),
         )?,
         |m| m.free(alloc),
@@ -306,7 +306,7 @@ pub fn apply_reclaim_plan<'id, A: Allocator>(
     let mut dead_rec_set = LinearGuard::new(
         UnmanagedMap::try_with_capacity_and_hasher_in(
             alloc,
-            plan.dead_records.len(),
+            plan.dead_records.len().min(registry.live_page_count()),
             BuildKeyHasher::new(),
         )?,
         |m| m.free(alloc),

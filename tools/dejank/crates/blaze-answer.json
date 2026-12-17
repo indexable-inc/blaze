@@ -48,6 +48,19 @@
         "crates/blaze-answer/src/bytes.rs",
         "crates/blaze-answer/src/sim.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H316",
+      "severity": "P1",
+      "summary": "Check answer directory, row, dictionary and posting access and bound reservations",
+      "mechanism": "Use checked slices and iterators, validate encoded counts and layouts, cap speculative allocations and enumerate findings transitions. Static review of all six production rules. No compilation or runtime tests.",
+      "files": [
+        "crates/blaze-answer/src/answer.rs",
+        "crates/blaze-answer/src/bytes.rs",
+        "crates/blaze-answer/src/commit.rs",
+        "crates/blaze-answer/src/segment.rs"
+      ]
     }
   ],
   "open": [],

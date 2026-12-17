@@ -52,13 +52,13 @@ pub struct StartupImage<A: Allocator> {
 // By hand: a derive would ask the allocator for `PartialEq` and `Debug`, which a handle lacks.
 impl<A: Allocator> PartialEq for StartupImage<A> {
     fn eq(&self, other: &Self) -> bool {
-        self.manifest == other.manifest && self.placed[..] == other.placed[..]
+        self.manifest == other.manifest && self.placed.as_slice() == other.placed.as_slice()
     }
 }
 
 impl<A: Allocator> core::fmt::Debug for StartupImage<A> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("StartupImage").field("manifest", &self.manifest).field("placed", &&self.placed[..]).finish()
+        f.debug_struct("StartupImage").field("manifest", &self.manifest).field("placed", &self.placed.as_slice()).finish()
     }
 }
 
@@ -126,24 +126,31 @@ impl<A: Allocator> StartupImage<A> {
 
     /// The image `bytes` hold for the program `manifest` names, its rows in `alloc`.
     pub fn decode_in(bytes: &[u8], manifest: &ContentId, alloc: A) -> Result<StartupImage<A>, ImageError> {
-        let u32_at = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().expect("4 bytes"));
+        let short = || ImageError::Short { len: bytes.len() as u64, wanted: HEADER as u64 };
+        let u32_at = |at: usize| {
+            bytes.get(at..).and_then(crate::prefix::<4>).copied().map(u32::from_le_bytes).ok_or_else(short)
+        };
+        let id_at = |at: usize| {
+            bytes.get(at..).and_then(crate::prefix::<32>).copied().map(ContentId).ok_or_else(short)
+        };
         if bytes.len() < HEADER {
             return Err(ImageError::Short { len: bytes.len() as u64, wanted: HEADER as u64 });
         }
-        if bytes[0..4] != MAGIC {
+        if !bytes.starts_with(&MAGIC) {
             return Err(ImageError::Magic);
         }
-        if u32_at(4) != FORMAT {
-            return Err(ImageError::Format { found: u32_at(4), wanted: FORMAT });
+        let found = u32_at(4)?;
+        if found != FORMAT {
+            return Err(ImageError::Format { found, wanted: FORMAT });
         }
-        let found = ContentId(bytes[8..40].try_into().expect("32 bytes"));
+        let found = id_at(8)?;
         if found != *manifest {
             return Err(ImageError::Manifest { found, wanted: *manifest });
         }
-        if u32_at(44) != 0 {
+        if u32_at(44)? != 0 {
             return Err(ImageError::NotZero { at: 44 });
         }
-        let n = u32_at(40) as usize;
+        let n = u32_at(40)? as usize;
         let wanted = HEADER as u64 + ROW as u64 * n as u64;
         if bytes.len() as u64 != wanted {
             return Err(ImageError::Short { len: bytes.len() as u64, wanted });
@@ -152,10 +159,10 @@ impl<A: Allocator> StartupImage<A> {
         placed.try_reserve_exact(n).map_err(|_| ImageError::Alloc { rows: n })?;
         for i in 0..n {
             let at = HEADER + ROW * i;
-            if u32_at(at + 4) != 0 {
+            if u32_at(at + 4)? != 0 {
                 return Err(ImageError::NotZero { at: (at + 4) as u64 });
             }
-            placed.push(Placement { slot: u32_at(at), code: ContentId(bytes[at + 8..at + 40].try_into().expect("32 bytes")) });
+            placed.push(Placement { slot: u32_at(at)?, code: id_at(at + 8)? });
         }
         Ok(StartupImage { manifest: *manifest, placed })
     }
@@ -168,12 +175,10 @@ impl<A: Allocator> StartupImage<A> {
     /// An unencodable row count yields no hint.
     pub fn read_order<B: Allocator>(&self, mut locate: impl FnMut(&Key) -> Option<Placed>, out: &mut Vec<(u32, Placed), B>) {
         out.clear();
-        if self.placed.len() > u32::MAX as usize {
-            return;
-        }
-        for (i, it) in self.placed.iter().enumerate() {
+        let Ok(count) = u32::try_from(self.placed.len()) else { return };
+        for (i, it) in (0..count).zip(&self.placed) {
             if let Some(placed) = locate(&Key(it.code)) {
-                out.push((i as u32, placed));
+                out.push((i, placed));
             }
         }
         // Equal places (a record placed in two slots) keep the image's order: the row's index

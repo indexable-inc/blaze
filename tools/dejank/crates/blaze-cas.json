@@ -107,6 +107,41 @@
         "crates/blaze-cas/src/re_pgm.rs",
         "crates/blaze-cas/src/ribbon.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H316",
+      "severity": "P1",
+      "summary": "Audit production CAS paths against the six Safe-by-Default rules after H282",
+      "mechanism": "Use checked slice accesses and integer conversions for segment, manifest, extent, index and codec data. Validate allocation sizes and use fallible reservations for input-dependent buffers. Propagate invalid state and layout errors through commit cleanup, sort directory and sidecar output, and replace unsupported grouping APIs. Keep test-only fault injection behind test gates.",
+      "files": [
+        "crates/blaze-cas/src/elias_fano.rs",
+        "crates/blaze-cas/src/iblt.rs",
+        "crates/blaze-cas/src/lib.rs",
+        "crates/blaze-cas/src/lthash.rs",
+        "crates/blaze-cas/src/plain/arena.rs",
+        "crates/blaze-cas/src/plain/bottom.rs",
+        "crates/blaze-cas/src/plain/core.rs",
+        "crates/blaze-cas/src/plain/core/extent_write.rs",
+        "crates/blaze-cas/src/plain/core/probe.rs",
+        "crates/blaze-cas/src/plain/driven.rs",
+        "crates/blaze-cas/src/plain/driven/extent_write.rs",
+        "crates/blaze-cas/src/plain/extent.rs",
+        "crates/blaze-cas/src/plain/extent_directory.rs",
+        "crates/blaze-cas/src/plain/extent_frames.rs",
+        "crates/blaze-cas/src/plain/format.rs",
+        "crates/blaze-cas/src/plain/handle.rs",
+        "crates/blaze-cas/src/plain/image.rs",
+        "crates/blaze-cas/src/plain/lent.rs",
+        "crates/blaze-cas/src/plain/par.rs",
+        "crates/blaze-cas/src/plain/sidecar.rs",
+        "crates/blaze-cas/src/plain/snapshot.rs",
+        "crates/blaze-cas/src/plain/verified.rs",
+        "crates/blaze-cas/src/ptrhash.rs",
+        "crates/blaze-cas/src/rans.rs",
+        "crates/blaze-cas/src/re_pgm.rs",
+        "crates/blaze-cas/src/ribbon.rs"
+      ]
     }
   ],
   "open": [],
@@ -118,6 +153,7 @@
   "conclusions": [
     "Plain store At::Held UAF (#3859) and Wave-1 snapshot/format/BLPSDIR2/probe fixes (#3878) are closed.",
     "Wave-2 durability, GC/compaction/lease/root-union, bottom/lent/sidecar/handle/driven/machine, and re_pgm/ribbon P0/P1s are closed (#3895).",
-    "Cross-crate tuple audit against (blaze-format-core, blaze-format) verified BLPS v4 magic/versions, 16-byte alignment, domain-separated digests, ZST slice bounds, and little-endian header layouts with zero P0/P1 mismatches (#3906)."
+    "Cross-crate tuple audit against (blaze-format-core, blaze-format) verified BLPS v4 magic/versions, 16-byte alignment, domain-separated digests, ZST slice bounds, and little-endian header layouts with zero P0/P1 mismatches (#3906).",
+    "H316 reviewed the listed source changes against the six Safe-by-Default rules and traced affected calls in production code, test code and the workspace. The review was static and excluded compilation and runtime tests."
   ]
 }

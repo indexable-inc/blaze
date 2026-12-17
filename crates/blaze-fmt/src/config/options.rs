@@ -333,23 +333,22 @@ impl WidthHeuristics {
 
     // scale the default WidthHeuristics according to max_width
     pub fn scaled(max_width: usize) -> WidthHeuristics {
-        const DEFAULT_MAX_WIDTH: usize = 100;
-        let max_width_ratio = if max_width > DEFAULT_MAX_WIDTH {
-            let ratio = max_width as f32 / DEFAULT_MAX_WIDTH as f32;
-            // round to the closest 0.1
-            (ratio * 10.0).round() / 10.0
-        } else {
-            1.0
+        // Round the scale to tenths, then each scaled width to whole columns.
+        // Split off whole units before multiplying so even usize::MAX fits.
+        let width = max_width.max(100);
+        let tenths = width / 10 + usize::from(width % 10 >= 5);
+        let scaled = |base: usize| {
+            (tenths / 10) * base + ((tenths % 10) * base + 5) / 10
         };
         WidthHeuristics {
-            fn_call_width: (60.0 * max_width_ratio).round() as usize,
-            attr_fn_like_width: (70.0 * max_width_ratio).round() as usize,
-            struct_lit_width: (18.0 * max_width_ratio).round() as usize,
-            struct_variant_width: (35.0 * max_width_ratio).round() as usize,
-            array_width: (60.0 * max_width_ratio).round() as usize,
-            chain_width: (60.0 * max_width_ratio).round() as usize,
-            single_line_if_else_max_width: (50.0 * max_width_ratio).round() as usize,
-            single_line_let_else_max_width: (50.0 * max_width_ratio).round() as usize,
+            fn_call_width: scaled(60),
+            attr_fn_like_width: scaled(70),
+            struct_lit_width: scaled(18),
+            struct_variant_width: scaled(35),
+            array_width: scaled(60),
+            chain_width: scaled(60),
+            single_line_if_else_max_width: scaled(50),
+            single_line_let_else_max_width: scaled(50),
         }
     }
 }
@@ -369,7 +368,7 @@ impl Default for EmitMode {
 }
 
 /// A set of directories, files and modules that rustfmt should ignore.
-#[derive(Default, Clone, Debug, PartialEq)]
+#[derive(Default, Clone, PartialEq)]
 pub struct IgnoreList {
     /// A set of path specified in rustfmt.toml.
     path_set: HashSet<PathBuf>,
@@ -377,13 +376,22 @@ pub struct IgnoreList {
     rustfmt_toml_path: PathBuf,
 }
 
+impl fmt::Debug for IgnoreList {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IgnoreList")
+            .field("path_set", &self.sorted_paths())
+            .field("rustfmt_toml_path", &self.rustfmt_toml_path)
+            .finish()
+    }
+}
+
 impl fmt::Display for IgnoreList {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
             "[{}]",
-            self.path_set
-                .iter()
+            self.sorted_paths()
+                .into_iter()
                 .format_with(", ", |path, f| f(&format_args!(
                     "{}",
                     path.to_string_lossy()
@@ -402,6 +410,12 @@ impl<'a> IntoIterator for &'a IgnoreList {
 }
 
 impl IgnoreList {
+    pub(crate) fn sorted_paths(&self) -> Vec<&PathBuf> {
+        let mut paths: Vec<_> = self.into_iter().collect();
+        paths.sort_unstable();
+        paths
+    }
+
     /// The list a rustfmt.toml's `ignore` names, before `add_prefix` gives it the file's directory.
     pub(crate) fn from_paths(path_set: HashSet<PathBuf>) -> IgnoreList {
         IgnoreList {

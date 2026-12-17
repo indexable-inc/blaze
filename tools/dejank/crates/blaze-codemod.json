@@ -52,6 +52,16 @@
       "files": [
         "crates/blaze-codemod/src/lib.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H316",
+      "severity": "P1",
+      "summary": "Bound speculative allocation for source rewrites",
+      "mechanism": "Limit initial reservations to 1,024 edits or 64 KiB of text and retain fallible growth. Six-rule static audit only. No builds or tests.",
+      "files": [
+        "crates/blaze-codemod/src/lib.rs"
+      ]
     }
   ],
   "open": [],

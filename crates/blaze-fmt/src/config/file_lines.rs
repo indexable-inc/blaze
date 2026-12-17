@@ -4,7 +4,7 @@
 
 use crate::iter::IterExt;
 use std::alloc::{Allocator, Global};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 use core::{cmp, fmt, iter, str};
@@ -136,7 +136,7 @@ impl Range {
 /// non-overlapping ranges sorted by their start point. An inner `None` is interpreted to mean all
 /// lines in all files.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct FileLines(Option<Arc<HashMap<FileName, Vec<Range>>>>);
+pub struct FileLines(Option<Arc<BTreeMap<FileName, Vec<Range>>>>);
 
 impl fmt::Display for FileLines {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -184,12 +184,12 @@ impl FileLines {
     pub fn from_ranges(mut ranges: HashMap<FileName, Vec<Range>>) -> FileLines {
         normalize_ranges(&mut ranges);
         // Config getters clone their values, including on every formatted line.
-        FileLines(Some(Arc::new(ranges)))
+        FileLines(Some(Arc::new(ranges.into_iter().collect())))
     }
 
     /// Returns an iterator over the files contained in `self`.
     pub fn files(&self) -> Files<'_> {
-        Files(self.0.as_deref().map(HashMap::keys))
+        Files(self.0.as_deref().map(BTreeMap::keys))
     }
 
     /// Disjoint ranges have increasing end points. Only the first range ending at
@@ -222,7 +222,7 @@ impl FileLines {
 }
 
 /// `FileLines` files iterator.
-pub struct Files<'a>(Option<::std::collections::hash_map::Keys<'a, FileName, Vec<Range>>>);
+pub struct Files<'a>(Option<::std::collections::btree_map::Keys<'a, FileName, Vec<Range>>>);
 
 impl<'a> iter::Iterator for Files<'a> {
     type Item = &'a FileName;

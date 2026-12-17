@@ -330,9 +330,9 @@ pub trait Sink {
     /// heap, a check against the reservation in place.
     fn room(&mut self, more: usize, exact: bool) -> Result<(), PackRefused>;
     /// `bytes` past the end, within the room asked.
-    fn extend(&mut self, bytes: &[u8]);
+    fn extend(&mut self, bytes: &[u8]) -> Result<(), PackRefused>;
     /// `n` zero bytes past the end, within the room asked.
-    fn zeros(&mut self, n: usize);
+    fn zeros(&mut self, n: usize) -> Result<(), PackRefused>;
     /// Shortens the written prefix to `len` (`len <= self.len()`), used after compressing a file
     /// in place into a smaller slice.
     fn truncate(&mut self, len: usize);
@@ -359,12 +359,14 @@ impl Sink for Vec<u8, Alloc<'_>> {
         .map_err(PackRefused::Alloc)
     }
 
-    fn extend(&mut self, bytes: &[u8]) {
-        self.extend_from_slice(bytes);
+    fn extend(&mut self, bytes: &[u8]) -> Result<(), PackRefused> {
+        self.try_extend_from_slice(bytes).map_err(PackRefused::Alloc)
     }
 
-    fn zeros(&mut self, n: usize) {
+    fn zeros(&mut self, n: usize) -> Result<(), PackRefused> {
+        self.try_reserve(n).map_err(PackRefused::Alloc)?;
         self.resize(Vec::len(self) + n, 0);
+        Ok(())
     }
 
     fn truncate(&mut self, len: usize) {
@@ -396,11 +398,11 @@ impl Sink for Fixed<'_> {
     }
 
     fn bytes(&self) -> &[u8] {
-        &self.buf[..self.len]
+        self.buf.get(..self.len).unwrap_or_default()
     }
 
     fn bytes_mut(&mut self) -> &mut [u8] {
-        &mut self.buf[..self.len]
+        self.buf.get_mut(..self.len).unwrap_or_default()
     }
 
     fn room(&mut self, more: usize, _exact: bool) -> Result<(), PackRefused> {
@@ -410,15 +412,23 @@ impl Sink for Fixed<'_> {
         }
     }
 
-    fn extend(&mut self, bytes: &[u8]) {
-        self.buf[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+    fn extend(&mut self, bytes: &[u8]) -> Result<(), PackRefused> {
+        let room = self.buf.len().widen_to::<u64>();
+        let dst = self.buf.get_mut(self.len..).and_then(|tail| tail.get_mut(..bytes.len()))
+            .ok_or(PackRefused::RoomOver { room })?;
+        dst.copy_from_slice(bytes);
         self.len += bytes.len();
+        Ok(())
     }
 
-    fn zeros(&mut self, n: usize) {
+    fn zeros(&mut self, n: usize) -> Result<(), PackRefused> {
         // A reservation starts as zeros, but these bytes are written whatever they held.
-        self.buf[self.len..self.len + n].fill(0);
+        let room = self.buf.len().widen_to::<u64>();
+        let dst = self.buf.get_mut(self.len..).and_then(|tail| tail.get_mut(..n))
+            .ok_or(PackRefused::RoomOver { room })?;
+        dst.fill(0);
         self.len += n;
+        Ok(())
     }
 
     fn truncate(&mut self, len: usize) {
@@ -487,7 +497,7 @@ impl<'a, S: Sink> Builder<'a, S> {
         let reservation = HEADER.checked_add(room).ok_or(PackRefused::Form { why: "pack reservation overflow" })?;
         let hint = if size_from_wire_plant { PLANTED_HINT } else { MAX_HINT };
         out.room(reservation.min(HEADER + hint), true)?;
-        out.zeros(HEADER);
+        out.zeros(HEADER)?;
         Ok(Builder {
             kind,
             source,
@@ -657,7 +667,7 @@ impl<'a, S: Sink> Builder<'a, S> {
             return Err(PackRefused::Form { why: "file longer than declared" });
         }
         self.out.room(bytes.len(), false)?;
-        self.out.extend(bytes);
+        self.out.extend(bytes)?;
         row.raw_len += len_u64;
         row.stored_len = row.raw_len;
         self.raw_total += len_u64;
@@ -680,7 +690,7 @@ impl<'a, S: Sink> Builder<'a, S> {
         let size_usize = usize::try_from(size).map_err(|cause| PackRefused::Integer { field: "file size", cause })?;
         self.begin_with_room(path, mode, size, size_usize)?;
         let at = self.out.len();
-        self.out.zeros(size_usize);
+        self.out.zeros(size_usize)?;
         if let Some(row) = self.rows.last_mut() {
             row.raw_len = size;
             row.stored_len = size;
@@ -701,10 +711,11 @@ impl<'a, S: Sink> Builder<'a, S> {
         self.seal_last_file()?;
         // The listing's rules and its digest, over the files as the tree module knows them.
         let mut entries: Vec<tree::TreeEntry<'_>, Alloc<'_>> =
-            Vec::try_with_capacity_in(self.rows.len(), self.alloc).map_err(PackRefused::Alloc)?;
+            Vec::try_with_capacity_in(self.rows.len().min(4096), self.alloc).map_err(PackRefused::Alloc)?;
         for row in self.rows.iter() {
             let path = path_at_len(&self.paths, row.path_at, row.path_len)?;
-            entries.push(tree::TreeEntry { path, kind: row.mode, blake3: Blake3(row.blake3), len: row.raw_len });
+            entries.try_push(tree::TreeEntry { path, kind: row.mode, blake3: Blake3(row.blake3), len: row.raw_len })
+                .map_err(|e| PackRefused::Alloc(e.why))?;
         }
         let listing = tree::listing_in(&mut entries, self.alloc).map_err(PackRefused::Tree)?;
         let tree_digest = Blake3::of(listing.as_slice()).0;
@@ -721,29 +732,36 @@ impl<'a, S: Sink> Builder<'a, S> {
             .and_then(|n| n.checked_add(FOOTER))
             .ok_or(PackRefused::Form { why: "record size overflow" })?;
         self.out.room(tail, true)?;
-        self.out.extend(&self.paths);
+        self.out.extend(&self.paths)?;
         for row in self.rows.iter() {
-            self.out.extend(&row.path_at.to_le_bytes());
-            self.out.extend(&row.path_len.to_le_bytes());
-            self.out.extend(&[mode_byte(row.mode), row.codec.byte()]);
-            self.out.extend(&row.data_at.to_le_bytes());
-            self.out.extend(&row.stored_len.to_le_bytes());
-            self.out.extend(&row.raw_len.to_le_bytes());
-            self.out.extend(&row.blake3);
+            self.out.extend(&row.path_at.to_le_bytes())?;
+            self.out.extend(&row.path_len.to_le_bytes())?;
+            self.out.extend(&[mode_byte(row.mode), row.codec.byte()])?;
+            self.out.extend(&row.data_at.to_le_bytes())?;
+            self.out.extend(&row.stored_len.to_le_bytes())?;
+            self.out.extend(&row.raw_len.to_le_bytes())?;
+            self.out.extend(&row.blake3)?;
         }
         let n_u32 = u32::try_from(self.rows.len()).map_err(|cause| PackRefused::Integer { field: "file count", cause })?;
         let paths_u64 = u64::try_from(self.paths.len()).map_err(|cause| PackRefused::Integer { field: "paths length", cause })?;
         let header = self.out.bytes_mut().get_mut(..HEADER)
             .ok_or(PackRefused::Form { why: "header outside buffer" })?;
-        header[..8].copy_from_slice(MAGIC);
-        header[8..12].copy_from_slice(&[self.kind.byte(), 0, 0, 0]);
-        header[12..16].copy_from_slice(&n_u32.to_le_bytes());
-        header[16..24].copy_from_slice(&paths_u64.to_le_bytes());
-        header[24..32].copy_from_slice(&data_len.to_le_bytes());
-        header[32..64].copy_from_slice(&self.source);
-        header[64..96].copy_from_slice(&tree_digest);
+        let mut rest = header;
+        for field in [
+            MAGIC.as_slice(),
+            &[self.kind.byte(), 0, 0, 0],
+            &n_u32.to_le_bytes(),
+            &paths_u64.to_le_bytes(),
+            &data_len.to_le_bytes(),
+            &self.source,
+            &tree_digest,
+        ] {
+            let dst = rest.get_mut(..field.len()).ok_or(PackRefused::Form { why: "short header" })?;
+            dst.copy_from_slice(field);
+            rest = rest.get_mut(field.len()..).ok_or(PackRefused::Form { why: "short header" })?;
+        }
         let digest = Blake3::of(self.out.bytes()).0;
-        self.out.extend(&digest);
+        self.out.extend(&digest)?;
         Ok(self.out)
     }
 }
@@ -1062,7 +1080,7 @@ impl<'b> PackView<'b> {
             crate::SourceId::Crate { sha256, .. } => (Kind::Crate, *sha256),
             crate::SourceId::Git { commit } => {
                 let mut source = [0; 32];
-                source[..20].copy_from_slice(&commit.0);
+                source.get_mut(..commit.0.len()).ok_or(PackRefused::NotTheSource)?.copy_from_slice(&commit.0);
                 (Kind::Git, source)
             }
         };
@@ -1239,9 +1257,22 @@ impl<'b> PackView<'b> {
 
     /// Zero-copy metadata entry for file `at`.
     ///
-    /// Panics if `at >= self.len()`. Use `read_at` for fallible indexed reads.
+    /// An invalid index returns an empty path (forbidden in a pack) and a
+    /// length mismatch so read_in always refuses it. Use try_entry for the cause.
     pub fn entry(&self, at: usize) -> FileEntry<'b> {
-        self.row(at).and_then(|row| self.row_entry(row)).expect("pack entry index out of bounds")
+        self.try_entry(at).unwrap_or_else(|_| FileEntry {
+            path: "",
+            mode: Mode::File,
+            codec: Codec::Raw,
+            raw_len: 1,
+            stored: &[],
+            blake3: Blake3([0; 32]),
+        })
+    }
+
+    /// Read metadata by index, rejecting indices outside this record.
+    pub fn try_entry(&self, at: usize) -> Result<FileEntry<'b>, PackRefused> {
+        self.row_entry(self.row(at)?)
     }
 
     fn row_entry(&self, row: Row) -> Result<FileEntry<'b>, PackRefused> {
@@ -1344,7 +1375,7 @@ impl<'b> PackView<'b> {
 
     /// Reads file `at`, decompressing into `alloc` if compressed (zero-copy if stored raw).
     pub fn read_at<A: Allocator + Copy>(&self, at: usize, alloc: A) -> Result<File<'b, A>, PackRefused> {
-        let entry = self.row_entry(self.row(at)?)?;
+        let entry = self.try_entry(at)?;
         let bytes = entry.read_in(alloc)?;
         Ok(File { path: entry.path, mode: entry.mode, bytes, blake3: entry.blake3 })
     }
@@ -1419,6 +1450,20 @@ mod bl_source_tests {
     use crate::{Blake3, Cut, tree::TreeProblem};
 
     const SMALL: Limits = Limits { most_files: 8, most_bytes: 256, most_path: 128 };
+
+    #[test]
+    fn fixed_refuses_overflow_without_changing_the_prefix() {
+        use super::{Fixed, Sink};
+
+        let mut bytes = [0; 2];
+        let mut sink = Fixed::new(&mut bytes);
+        sink.extend(b"a").expect("one byte fits");
+        assert!(matches!(sink.extend(b"bc"), Err(PackRefused::RoomOver { room: 2 })));
+        assert!(matches!(sink.zeros(usize::MAX), Err(PackRefused::RoomOver { room: 2 })));
+        assert_eq!(sink.bytes(), b"a");
+        sink.zeros(1).expect("one byte remains");
+        assert_eq!(sink.bytes(), b"a\0");
+    }
 
     #[test]
     fn submodule_search_narrows_at_component_boundaries() {

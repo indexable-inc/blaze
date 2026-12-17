@@ -76,6 +76,19 @@
         "crates/blaze-db/src/plan.rs",
         "crates/blaze-db/src/record.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H316",
+      "severity": "P1",
+      "summary": "Check database page, catalog and group accesses and bound the clock cache",
+      "mechanism": "Use checked B+Tree and superblock fields, transaction slots, catalog lookups, adjacent pairs and SQL group positions. Cap cache allocation at the bitmap page limit. Static review of all six production rules found no remaining violations.",
+      "files": [
+        "crates/blaze-db/src/btree.rs",
+        "crates/blaze-db/src/catalog.rs",
+        "crates/blaze-db/src/exec.rs",
+        "crates/blaze-db/src/pager.rs"
+      ]
     }
   ],
   "open": [],

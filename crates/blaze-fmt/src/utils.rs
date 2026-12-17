@@ -613,7 +613,7 @@ pub(crate) fn is_block_expr(context: &RewriteContext<'_>, expr: &ast::Expr, repr
 /// Removes trailing spaces from the specified snippet. We do not remove spaces
 /// inside strings or comments.
 pub(crate) fn remove_trailing_white_spaces(text: &str) -> String {
-    let mut buffer = String::with_capacity(text.len());
+    let mut buffer = String::with_capacity(text.len().min(crate::MAX_INITIAL_CAPACITY));
     let mut space_buffer = String::with_capacity(128);
     for (char_kind, c) in CharClasses::new(text.chars()) {
         match c {

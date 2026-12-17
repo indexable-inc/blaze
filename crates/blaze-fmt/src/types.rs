@@ -470,7 +470,7 @@ impl Rewrite for ast::WherePredicate {
             }) => rewrite_bounded_lifetime(lifetime, bounds, self.span, context, shape)?,
         };
 
-        let mut result = String::with_capacity(attrs_str.len() + pred_str.len() + 1);
+        let mut result = String::with_capacity(attrs_str.len().saturating_add(pred_str.len()).min(crate::MAX_INITIAL_CAPACITY));
         result.push_str(&attrs_str);
         let pred_start = self.span.lo();
         let line_len = last_line_width(&attrs_str, context.config.tab_spaces())

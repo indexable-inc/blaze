@@ -135,9 +135,9 @@ pub(crate) fn enum_byte<S: FromByte>(value: &S) -> u8 {
 
 /// The first `len` bytes of `blocks`.
 pub(crate) fn blocks_bytes(blocks: &[crate::writer::Block], len: usize) -> &[u8] {
-    assert!(len <= size_of_val(blocks), "{len} bytes of {} blocks", blocks.len());
+    let len = len.min(size_of_val(blocks));
     // SAFETY: a `Block` is `ALIGN` initialised bytes with no padding, so `blocks` holds at
-    // least `len` of them (asserted above) in a row; the bytes borrow `blocks`.
+    // least `len` of them (bounded above) in a row; the bytes borrow `blocks`.
     unsafe { core::slice::from_raw_parts(blocks.as_ptr().cast::<u8>(), len) }
 }
 

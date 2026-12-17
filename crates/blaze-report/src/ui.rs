@@ -23,7 +23,7 @@ fn decorated(text: &str, links: bool) -> std::borrow::Cow<'_, str> {
     if !text.contains('\x1b') {
         return safe(text);
     }
-    let mut out = String::with_capacity(text.len());
+    let mut out = String::with_capacity(text.len().min(4096));
     let mut styled = false;
     let mut linked = false;
     for part in chunks(text) {
@@ -72,7 +72,7 @@ pub fn fmt_bytes(bytes: u64) -> String {
 pub fn fmt_count(n: u64) -> String {
     let raw = n.to_string();
     let bytes = raw.as_bytes();
-    let mut out = String::with_capacity(bytes.len() + bytes.len() / 3);
+    let mut out = String::with_capacity(26); // 20 decimal digits and six separators for u64::MAX.
     for (i, &b) in bytes.iter().enumerate() {
         if i > 0 && (bytes.len() - i) % 3 == 0 {
             out.push(',');
@@ -152,7 +152,7 @@ fn wrap_in(text: &str, max_cols: usize, first_prefix: &str, hang_prefix: &str) -
     }
     let first_prefix = &*decorated(first_prefix, true);
     let hang_prefix = &*decorated(hang_prefix, true);
-    let mut out = String::with_capacity(text.len() + 32);
+    let mut out = String::with_capacity(text.len().min(4096) + 32);
     let hang_width = columns(hang_prefix);
     let (hang_prefix, rest) = if hang_width >= max_cols {
         ("", max_cols)
@@ -400,14 +400,17 @@ impl RunRecord {
     /// Encodes this record as 56 little-endian bytes (fixed-width for O(1) slice indexing).
     pub fn to_bytes(self) -> [u8; Self::WIRE_LEN] {
         let mut b = [0u8; Self::WIRE_LEN];
-        b[0..8].copy_from_slice(&self.run_id.to_le_bytes());
-        b[8..16].copy_from_slice(&self.timestamp_unix_s.to_le_bytes());
-        b[16..24].copy_from_slice(&self.duration_ns.to_le_bytes());
-        b[24..28].copy_from_slice(&self.compiled.to_le_bytes());
-        b[28..32].copy_from_slice(&self.cached.to_le_bytes());
-        b[32..40].copy_from_slice(&self.peak_rss_bytes.to_le_bytes());
-        b[40..48].copy_from_slice(&self.bytes_processed.to_le_bytes());
-        b[48..52].copy_from_slice(&self.cores.to_le_bytes());
+        let fields = self.run_id.to_le_bytes().into_iter()
+            .chain(self.timestamp_unix_s.to_le_bytes())
+            .chain(self.duration_ns.to_le_bytes())
+            .chain(self.compiled.to_le_bytes())
+            .chain(self.cached.to_le_bytes())
+            .chain(self.peak_rss_bytes.to_le_bytes())
+            .chain(self.bytes_processed.to_le_bytes())
+            .chain(self.cores.to_le_bytes());
+        for (slot, byte) in b.iter_mut().zip(fields) {
+            *slot = byte;
+        }
         // 4 bytes reserved (0)
         b
     }
@@ -444,7 +447,7 @@ impl RunRecord {
 pub fn render_run_history(theme: &Theme, runs: &[RunRecord]) -> String {
     let headers = ["run", "time", "delta", "cache", "rss", "rate/core"];
     let right_align = [true, true, true, true, true, true];
-    let mut rows = Vec::with_capacity(runs.len());
+    let mut rows = Vec::with_capacity(runs.len().min(256));
     let mut previous = None;
     for r in runs {
         let delta = if let Some(prev) = previous {
