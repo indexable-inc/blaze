@@ -406,14 +406,16 @@ pub fn emit_ptx(
         if let (Some(tile), Some(AirGpuTy::Ptr { elem, .. })) =
             (module.shared_tile(p), module.val_ty(p))
         {
-            crate::verify::add_shared_bytes(
+            if crate::verify::add_shared_bytes(
                 &mut shared_bytes,
                 u64::from(tile.shared_bytes),
                 elem.byte_width(),
                 MAX_STATIC_SMEM_BYTES,
-            ).map_err(|_| LowerGpuError::UnsupportedOperation {
-                what: "PTX: aligned static shared memory exceeds 48 KiB per block",
-            })?;
+            ).is_err() {
+                return Err(LowerGpuError::UnsupportedOperation {
+                    what: "PTX: aligned static shared memory exceeds 48 KiB per block",
+                });
+            }
             out.push_str("    .shared .align ");
             push_u32(&mut out, elem.byte_width());
             out.push_str(" .b8 shared_v");
@@ -579,7 +581,10 @@ pub fn emit_ptx(
                         out.push_str(";\n    @%p_tmp bra L_sw_arm_");
                         push_u32(&mut out, lbl);
                         out.push('_');
-                        push_u32(&mut out, u32::try_from(i).map_err(|_| LowerGpuError::ProofMismatch)?);
+                        let Ok(arm_index) = u32::try_from(i) else {
+                            return Err(LowerGpuError::ProofMismatch);
+                        };
+                        push_u32(&mut out, arm_index);
                         out.push_str(";\n");
                     }
                     out.push_str("    bra L_sw_def_");
@@ -821,7 +826,10 @@ pub fn emit_ptx(
                         out.push_str("L_sw_arm_");
                         push_u32(&mut out, label_id);
                         out.push('_');
-                        push_u32(&mut out, u32::try_from(next_arm).map_err(|_| LowerGpuError::ProofMismatch)?);
+                        let Ok(arm_index) = u32::try_from(next_arm) else {
+                            return Err(LowerGpuError::ProofMismatch);
+                        };
+                        push_u32(&mut out, arm_index);
                         out.push_str(":\n");
                         emit_copy_regs(
                             module,

@@ -21,6 +21,7 @@ mod specialized_equal;
 mod why_maybe;
 mod why_no;
 
+use blaze_own::Int as _;
 use std::format;
 use std::string::String;
 use std::vec::Vec;
@@ -93,7 +94,7 @@ fn truth(g: &Fingerprint, cols: Columns<'_>) -> Vec<u32> {
     (0..cols.len)
         .filter(|&i| {
             g.iter().enumerate().all(|(p, &gb)| {
-                let b = cols.bytes[p * cols.stride as usize + i as usize];
+                let b = cols.bytes[p * crate::index(cols.stride) + crate::index(i)];
                 gb == 0 || b == gb || b == 0
             })
         })
@@ -104,9 +105,9 @@ fn truth(g: &Fingerprint, cols: Columns<'_>) -> Vec<u32> {
 /// bytes from a small alphabet so matches and wildcards are common.
 fn prefilter_case(t: &Tape) -> Result<(), Broke> {
     let alloc = blaze_own::testing::heap().alloc();
-    let len = t.below(300, "impls") as usize;
+    let len = t.index(300, "impls");
     let alphabet = 1 + t.below(4, "alphabet");
-    let byte = |t: &Tape| -> u8 { t.below(alphabet + 1, "byte") as u8 };
+    let byte = |t: &Tape| -> u8 { t.below(alphabet + 1, "byte").truncate_to::<u8>() };
     let mut fps: Vec<Fingerprint> = Vec::new();
     for _ in 0..len {
         let mut fp = [0u8; WIDTH];
@@ -121,10 +122,10 @@ fn prefilter_case(t: &Tape) -> Result<(), Broke> {
     }
     let mut cols = blaze_own::Vec::new_in(alloc);
     let stride = prefilter::columns_of(&fps, &mut cols);
-    let off = t.below(32, "alignment") as usize;
+    let off = t.index(32, "alignment");
     let mut buf: Vec<u8> = std::vec![0xAA; off];
     buf.extend_from_slice(&cols);
-    let c = Columns { bytes: &buf[off..], stride, len: len as u32 };
+    let c = Columns { bytes: &buf[off..], stride, len: len.truncate_to::<u32>() };
     let want = truth(&g, c);
     let got = |f: &dyn Fn(&mut blaze_own::Vec<u32, Alloc<'_>>)| -> Vec<u32> {
         let mut out = blaze_own::Vec::new_in(alloc);
@@ -165,31 +166,31 @@ fn old_params_reached(
     out: &mut [bool],
 ) -> Result<(), crate::error::SolveError> {
     let len = p.nodes.len();
-    let Some(top) = roots.iter().map(|t| t.0 as usize).max() else { return Ok(()) };
+    let Some(top) = roots.iter().map(|t| crate::index(t.0)).max() else { return Ok(()) };
     if top >= len {
         return Err(crate::error::SolveError::Malformed(crate::error::Malformed::PortableIndex {
-            node: top as u32,
-            len: len as u32,
+            node: top.truncate_to::<u32>(),
+            len: len.truncate_to::<u32>(),
         }));
     }
     let mut reach = std::vec![false; top + 1];
     for t in roots {
-        reach[t.0 as usize] = true;
+        reach[crate::index(t.0)] = true;
     }
     for i in (0..=top).rev() {
         if !reach[i] {
             continue;
         }
         let k = p.nodes[i];
-        if let Some(slot) = which(k).and_then(|x| out.get_mut(x as usize)) {
+        if let Some(slot) = which(k).and_then(|x| out.get_mut(crate::index(x))) {
             *slot = true;
         }
         let mut mark = |c: Ty| -> Result<(), crate::error::SolveError> {
-            let ci = c.0 as usize;
+            let ci = crate::index(c.0);
             if ci >= i {
                 return Err(crate::error::SolveError::Malformed(crate::error::Malformed::PortableIndex {
                     node: c.0,
-                    len: i as u32,
+                    len: i.truncate_to::<u32>(),
                 }));
             }
             reach[ci] = true;
@@ -197,11 +198,11 @@ fn old_params_reached(
         };
         let list = |l: List, mark: &mut dyn FnMut(Ty) -> Result<(), crate::error::SolveError>| {
             for j in 0..l.len {
-                let at = (l.start + j) as usize;
+                let at = crate::index(l.start + j);
                 let Some(&c) = p.lists.get(at) else {
                     return Err(crate::error::SolveError::Malformed(crate::error::Malformed::PortableIndex {
-                        node: at as u32,
-                        len: p.lists.len() as u32,
+                        node: at.truncate_to::<u32>(),
+                        len: p.lists.len().truncate_to::<u32>(),
                     }));
                 };
                 mark(c)?;
@@ -227,25 +228,25 @@ fn old_params_reached(
 
 fn params_reached_case(t: &Tape, plant: Plant) -> Result<(), Broke> {
     plant::with(plant, || {
-        let len = 1 + t.below(48, "portable nodes") as usize;
+        let len = 1 + t.index(48, "portable nodes");
         let mut nodes = Vec::with_capacity(len);
         let mut lists = Vec::new();
         for i in 0..len {
             let kind = if i == 0 || t.below(5, "portable kind") == 0 {
                 match t.below(4, "portable leaf") {
                     0 => TyKind::Bool,
-                    1 => TyKind::Param(t.below(8, "type parameter") as u32),
-                    2 => TyKind::ConstParam(t.below(8, "const parameter") as u32),
+                    1 => TyKind::Param(t.below(8, "type parameter").truncate_to::<u32>()),
+                    2 => TyKind::ConstParam(t.below(8, "const parameter").truncate_to::<u32>()),
                     _ => TyKind::Never,
                 }
             } else {
-                let child = || Ty(t.below(i as u64, "portable child") as u32);
+                let child = || Ty(t.below(crate::len64(i), "portable child").truncate_to::<u32>());
                 match t.below(3, "portable pair") {
                     0 => TyKind::Ref(child(), child(), Mutbl::Not),
                     1 => TyKind::Array(child(), child()),
                     _ => {
-                        let start = lists.len() as u32;
-                        let count = t.below(3, "portable list length") as u32;
+                        let start = lists.len().truncate_to::<u32>();
+                        let count = t.below(3, "portable list length").truncate_to::<u32>();
                         for _ in 0..count {
                             lists.push(child());
                         }
@@ -255,8 +256,8 @@ fn params_reached_case(t: &Tape, plant: Plant) -> Result<(), Broke> {
             };
             nodes.push(kind);
         }
-        let roots_len = 1 + t.below(4, "portable roots") as usize;
-        let roots: Vec<Ty> = (0..roots_len).map(|_| Ty(t.below(len as u64, "portable root") as u32)).collect();
+        let roots_len = 1 + t.index(4, "portable roots");
+        let roots: Vec<Ty> = (0..roots_len).map(|_| Ty(t.below(crate::len64(len), "portable root").truncate_to::<u32>())).collect();
         let p = Portable { nodes: &nodes, lists: &lists };
         let which = |k: TyKind| {
             if let TyKind::Param(x) | TyKind::ConstParam(x) = k { Some(x) } else { None }
@@ -266,14 +267,15 @@ fn params_reached_case(t: &Tape, plant: Plant) -> Result<(), Broke> {
         let mut actual = std::vec![false; 8];
         let alloc = blaze_own::testing::heap().alloc();
         let mut scratch = Scratch::new_in(alloc);
-        let new = crate::builtin::params_reached(p, &roots, which, &mut actual, scratch.params_work());
+        let (scratch_alloc, _, work) = scratch.params_buffers();
+        let new = with alloc = scratch_alloc { crate::builtin::params_reached(p, &roots, which, &mut actual, work) };
         if format!("{old:?}") != format!("{new:?}") || old.is_ok() && expected != actual {
             return Err(Broke::Oracle(format!("portable reachability differs: old {old:?} {expected:?}, new {new:?} {actual:?}")));
         }
 
-        let bad = [Ty(len as u32)];
+        let bad = [Ty(len.truncate_to::<u32>())];
         let old_bad = old_params_reached(p, &bad, which, &mut expected);
-        let new_bad = crate::builtin::params_reached(p, &bad, which, &mut actual, scratch.params_work());
+        let new_bad = with alloc = scratch_alloc { crate::builtin::params_reached(p, &bad, which, &mut actual, work) };
         if format!("{old_bad:?}") != format!("{new_bad:?}") {
             return Err(Broke::Oracle(format!("malformed portable index differs: old {old_bad:?}, new {new_bad:?}")));
         }
@@ -301,7 +303,7 @@ fn control_params_reached_drops_child() {
 /// chain variable's value.
 fn run_load<S: Strategy>(n: u32, waves: u32, picks: &[u32]) -> Result<(Vec<State>, Vec<u32>, u64), String> {
     let alloc = blaze_own::testing::heap().alloc();
-    let mut s = staggered(n, waves, |i| picks[i as usize % picks.len()]).map_err(|e| format!("{e}"))?;
+    let mut s = staggered(n, waves, |i| picks[crate::index(i) % picks.len()]).map_err(|e| format!("{e}"))?;
     let mut solver = Solver::new_in(alloc);
     let mut reads = blaze_own::Vec::new_in(alloc);
     let env = solver.env(&mut s.tys, &s.world, &[], &mut reads).map_err(|e| format!("{e:?}"))?;
@@ -317,9 +319,9 @@ fn run_load<S: Strategy>(n: u32, waves: u32, picks: &[u32]) -> Result<(Vec<State
 #[test]
 fn fulfill_wake_equals_rescan() {
     blaze_sim::check(Config::cases(40), |t: &Tape| -> Result<(), Broke> {
-        let n = 1 + t.below(60, "obligations") as u32;
-        let waves = 1 + t.below(12, "waves") as u32;
-        let picks: Vec<u32> = (0..n).map(|_| t.below(u64::from(waves) + 2, "wave") as u32).collect();
+        let n = 1 + t.below(60, "obligations").truncate_to::<u32>();
+        let waves = 1 + t.below(12, "waves").truncate_to::<u32>();
+        let picks: Vec<u32> = (0..n).map(|_| t.below(u64::from(waves) + 2, "wave").truncate_to::<u32>()).collect();
         let a = run_load::<Wake>(n, waves, &picks).map_err(Broke::Harness)?;
         let b = run_load::<Rescan>(n, waves, &picks).map_err(Broke::Harness)?;
         if a.0 != b.0 || a.1 != b.1 {
@@ -350,7 +352,7 @@ fn cycle_cases(t: &Tape) -> Result<(), Broke> {
 fn named_cases(t: &Tape, names: &[&str]) -> Result<(), Broke> {
     let _ = t.below(2, "draw");
     let r = run_all(&|n: &str| names.contains(&n)).map_err(|e| Broke::Harness(format!("{e}")))?;
-    if r.cases != names.len() as u32 {
+    if r.cases != names.len().truncate_to::<u32>() {
         return Err(Broke::Harness(format!("{} of {} named cases found", r.cases, names.len())));
     }
     if let Some(f) = r.failures.first() {
@@ -541,7 +543,7 @@ fn higher_ranked_region_clause_rejects_static_impl_and_accepts_universal_impl() 
                 assoc: &[],
                 item_bounds: &[],
                 portable: Portable::EMPTY,
-                digest: t.0 as u64,
+                digest: t.0.truncate_to::<u64>(),
             })
         }
 
@@ -552,7 +554,7 @@ fn higher_ranked_region_clause_rejects_static_impl_and_accepts_universal_impl() 
                 (TR_PICK, _) => &IMPLS_PICK,
                 _ => &[],
             };
-            Ok(ImplSet { impls, columns: Columns::EMPTY, digest: (t.0 as u64) ^ (impls.len() as u64) })
+            Ok(ImplSet { impls, columns: Columns::EMPTY, digest: t.0.truncate_to::<u64>() ^ crate::len64(impls.len()) })
         }
 
         fn impl_header(&self, _: Seal, i: Def) -> Fetch<ImplHeader<'_>> {

@@ -436,13 +436,24 @@ impl<'a> DropWith<Alloc<'a>> for SymBuilder {
 }
 
 impl SymBuilder {
-    fn new(next_slot: u16) -> Self {
-        Self {
+    fn new(graph: &ComputeGraph) -> Result<Self, DiffError> {
+        let slots = max_input_slot_plus_one(graph).ok_or(DiffError::InvalidNode)?;
+        let Ok(next_slot) = u16::try_from(slots) else {
+            return Err(DiffError::UnsupportedOp("too many input slots"));
+        };
+        Ok(Self {
             graph: ComputeGraph::new(),
             aux_inputs: Vec::new(),
             aux_nodes: BTreeMap::new(),
             next_slot,
             simplifications: 0,
+        })
+    }
+
+    fn simplification_count(&self) -> Result<u32, DiffError> {
+        match u32::try_from(self.simplifications) {
+            Ok(count) => Ok(count),
+            Err(_) => Err(DiffError::UnsupportedOp("simplification count overflow")),
         }
     }
 
@@ -498,7 +509,7 @@ impl SymBuilder {
         self.aux_inputs.try_push(AuxInput { slot, shape, kind })
             .map_err(|err| map_diff_allocation(err.why))?;
         let previous = self.aux_nodes.try_insert((kind, ty), id)
-            .map_err(|_| DiffError::UnsupportedOp("auxiliary input map allocation failed"))?;
+            .map_err(|err| map_diff_allocation(err.why))?;
         if previous.is_some() {
             return Err(DiffError::InvalidNode);
         }
@@ -879,10 +890,8 @@ pub fn differentiate_reverse(
         marked?;
     }
 
-    let next_slot = u16::try_from(max_input_slot_plus_one(graph).ok_or(DiffError::InvalidNode)?)
-        .map_err(|_| DiffError::UnsupportedOp("too many input slots"))?;
     let mut builder = LinearGuard::new(
-        SymBuilder::new(next_slot),
+        SymBuilder::new(graph)?,
         move |b: SymBuilder| b.drop_with(alloc),
     );
 
@@ -904,7 +913,8 @@ pub fn differentiate_reverse(
     );
 
     for (idx, node) in graph.nodes().iter().enumerate() {
-        let orig_id = ComputeNodeId(u32::try_from(idx).map_err(|_| DiffError::InvalidNode)?);
+        let Ok(raw) = u32::try_from(idx) else { return Err(DiffError::InvalidNode) };
+        let orig_id = ComputeNodeId(raw);
         if graph.is_dead(orig_id) {
             continue;
         }
@@ -1321,8 +1331,7 @@ pub fn differentiate_reverse(
     }
 
     let verified = builder.graph.verify().map_err(map_graph_error)?;
-    let simplifications = u32::try_from(builder.simplifications)
-        .map_err(|_| DiffError::UnsupportedOp("simplification count overflow"))?;
+    let simplifications = builder.simplification_count()?;
     let builder = LinearGuard::dismiss(builder);
     builder.aux_nodes.free();
     Ok(ReverseDiffResult {
@@ -1355,10 +1364,8 @@ pub fn differentiate_forward(
     graph.verify().map_err(map_graph_error)?;
 
     let num_nodes = graph.nodes().len();
-    let next_slot = u16::try_from(max_input_slot_plus_one(graph).ok_or(DiffError::InvalidNode)?)
-        .map_err(|_| DiffError::UnsupportedOp("too many input slots"))?;
     let mut builder = LinearGuard::new(
-        SymBuilder::new(next_slot),
+        SymBuilder::new(graph)?,
         move |b: SymBuilder| b.drop_with(alloc),
     );
 
@@ -1379,7 +1386,8 @@ pub fn differentiate_forward(
     );
 
     for (idx, node) in graph.nodes().iter().enumerate() {
-        let orig_id = ComputeNodeId(u32::try_from(idx).map_err(|_| DiffError::InvalidNode)?);
+        let Ok(raw) = u32::try_from(idx) else { return Err(DiffError::InvalidNode) };
+        let orig_id = ComputeNodeId(raw);
         if graph.is_dead(orig_id) {
             continue;
         }
@@ -1704,8 +1712,7 @@ pub fn differentiate_forward(
     }
 
     let verified = builder.graph.verify().map_err(map_graph_error)?;
-    let simplifications = u32::try_from(builder.simplifications)
-        .map_err(|_| DiffError::UnsupportedOp("simplification count overflow"))?;
+    let simplifications = builder.simplification_count()?;
     let builder = LinearGuard::dismiss(builder);
     builder.aux_nodes.free();
     Ok(ForwardDiffResult {

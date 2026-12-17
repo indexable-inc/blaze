@@ -87,7 +87,7 @@ pub fn lex(line: u32, s: &str) -> Parsed<Vec<Tok>> {
                 continue 'outer;
             }
         }
-        return Err(CaseError { line, what: format!("unexpected character {:?}", c as char) });
+        return Err(CaseError { line, what: format!("unexpected character {:?}", char::from(c)) });
     }
     Ok(out)
 }
@@ -289,7 +289,10 @@ pub struct FileA {
 pub fn parse_file(text: &str) -> Parsed<FileA> {
     let mut file = FileA::default();
     for (n, raw) in text.lines().enumerate() {
-        let line = n as u32 + 1;
+        let line = u32::try_from(n + 1).map_err(|cause| CaseError {
+            line: u32::MAX,
+            what: format!("line number exceeds u32: {cause}"),
+        })?;
         let s = strip_comment(raw).trim();
         if s.is_empty() {
             continue;
@@ -488,7 +491,9 @@ impl P<'_> {
                 self.expect("(")?;
                 let n = self.num()?;
                 self.expect(")")?;
-                Expect::Uncovered(n as u32)
+                Expect::Uncovered(u32::try_from(n).map_err(|cause| {
+                    self.err(&format!("uncovered parameter index {n} exceeds u32: {cause}"))
+                })?)
             }
             _ => return Err(self.err("unknown expectation")),
         })

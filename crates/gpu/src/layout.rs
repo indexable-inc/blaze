@@ -9,6 +9,7 @@
 #![forbid(unsafe_code)]
 
 use crate::schedule::{TargetModel, Vendor};
+use crate::{u32_from_u8, u64_from_u32, u64_from_usize, usize_from_u8, usize_from_u32};
 use core::marker::PhantomData;
 
 /// Classification of a GPU/accelerator memory address space.
@@ -102,8 +103,8 @@ impl Swizzle {
     /// Returns `true` when this swizzle performs no permutation.
     #[inline]
     pub const fn is_none(self) -> bool {
-        self.bits == 0 || self.shift == 0 || self.bits as u32 >= usize::BITS
-            || self.base as u32 + self.shift as u32 >= usize::BITS
+        self.bits == 0 || self.shift == 0 || u32_from_u8(self.bits) >= usize::BITS
+            || u32_from_u8(self.base) + u32_from_u8(self.shift) >= usize::BITS
     }
 
     /// Applies the XOR swizzle to a linear element `offset`.
@@ -112,13 +113,11 @@ impl Swizzle {
         if self.is_none() {
             return offset;
         }
-        let bits = self.bits as u32;
-        let base = self.base as u32;
-        let shift = self.shift as u32;
-        let src_shift = base + shift;
-        let mask = (1usize << bits) - 1;
+        // is_none ruled out a sum at or above the pointer width.
+        let src_shift = self.base + self.shift;
+        let mask = (1usize << self.bits) - 1;
         let hi = (offset >> src_shift) & mask;
-        offset ^ (hi << base)
+        offset ^ (hi << self.base)
     }
 }
 
@@ -336,6 +335,17 @@ impl Mode {
     pub const fn new(shape: u32, stride: u32) -> Self {
         Self { shape, stride }
     }
+
+    fn from_wide(shape: u64, stride: u64) -> Result<Self, LayoutAlgebraError> {
+        let (Ok(shape), Ok(stride)) = (u32::try_from(shape), u32::try_from(stride)) else {
+            return Err(LayoutAlgebraError::Overflow);
+        };
+        Ok(Self { shape, stride })
+    }
+
+    const fn term(self, coord: u32) -> Option<usize> {
+        usize_from_u32(coord).checked_mul(usize_from_u32(self.stride))
+    }
 }
 
 /// Typed error returned by hierarchical CuTe layout algebra operations.
@@ -449,9 +459,9 @@ const fn check_bank_transaction_offsets(
     cfg: BankConfig,
 ) -> Result<(u32, u32), BankConflict> {
     // The caller checks nonzero bank geometry and bounds each offset by u32.
-    let banks = cfg.banks as u64;
-    let word_bytes = cfg.word_bytes as u64;
-    let elem_bytes = elem_bytes as u64;
+    let banks = u64_from_u32(cfg.banks);
+    let word_bytes = u64_from_u32(cfg.word_bytes);
+    let elem_bytes = u64_from_u32(elem_bytes);
     let Some((mut lanes, _)) = offsets.split_at_checked(count) else {
         return Err(BankConflict::INVALID);
     };
@@ -464,9 +474,10 @@ const fn check_bank_transaction_offsets(
 
     while let Some((&offset, rest)) = lanes.split_first() {
         lanes = rest;
-        let word = (offset as u64) * elem_bytes / word_bytes;
+        let word = u64_from_usize(offset) * elem_bytes / word_bytes;
         // The remainder is strictly smaller than the u32 bank count.
-        let [a, b, c, d, 0, 0, 0, 0] = (word % banks).to_le_bytes() else {
+        let bank_index = word % banks;
+        let [a, b, c, d, 0, 0, 0, 0] = bank_index.to_le_bytes() else {
             return Err(BankConflict::INVALID);
         };
         let bank = u32::from_le_bytes([a, b, c, d]);
@@ -480,7 +491,7 @@ const fn check_bank_transaction_offsets(
         // previous distinct words in the same bank without a bank-sized table.
         let mut seen: &[u64] = previous;
         let bank_count = if banks <= 64 {
-            let Some(count) = const_get_mut(&mut counts, bank as usize) else {
+            let Some(count) = const_get_mut(&mut counts, usize_from_u32(bank)) else {
                 return Err(BankConflict::INVALID);
             };
             way = *count + 1;
@@ -496,7 +507,7 @@ const fn check_bank_transaction_offsets(
                 duplicate = true;
                 break;
             }
-            if banks > 64 && old % banks == bank as u64 {
+            if banks > 64 && old % banks == bank_index {
                 if way == 1 {
                     first = used - seen.len();
                 }
@@ -551,12 +562,10 @@ impl CuteLayout {
     pub fn new(modes: &[Mode]) -> Result<Self, LayoutAlgebraError> {
         let mut arr = [Mode::UNIT; MAX_MODES];
         arr.get_mut(..modes.len()).ok_or(LayoutAlgebraError::TooManyModes)?.copy_from_slice(modes);
-        let layout = Self {
-            modes: arr,
-            rank: u8::try_from(modes.len()).map_err(|_| LayoutAlgebraError::TooManyModes)?,
-            swizzle: Swizzle::NONE,
-            group_split: 0,
+        let Ok(rank) = u8::try_from(modes.len()) else {
+            return Err(LayoutAlgebraError::TooManyModes);
         };
+        let layout = Self { modes: arr, rank, swizzle: Swizzle::NONE, group_split: 0 };
         if layout.checked_span_elems().ok_or(LayoutAlgebraError::Overflow)? == 0 {
             return Err(LayoutAlgebraError::ZeroShape);
         }
@@ -580,7 +589,7 @@ impl CuteLayout {
         Ok(self)
     }
 
-    /// Active modes slice `self.modes[..self.rank as usize]`.
+    /// Active prefix of the modes array.
     #[inline]
     pub fn active_modes(&self) -> &[Mode] {
         self.modes.get(..usize::from(self.rank)).unwrap_or(&self.modes)
@@ -590,13 +599,13 @@ impl CuteLayout {
     /// if any mode has shape `0`).
     #[inline]
     pub const fn size(&self) -> u32 {
-        self.group_extent(0, self.rank as usize)
+        self.group_extent(0, usize_from_u8(self.rank))
     }
 
     /// Codomain extent (`1 + sum_i (shape_i - 1) * stride_i`, or `0` if empty).
     #[inline]
     pub const fn cosize(&self) -> u32 {
-        let len = if (self.rank as usize) < MAX_MODES { self.rank as usize } else { MAX_MODES };
+        let len = usize_from_u8(self.rank);
         let mut max_off = 0u32;
         let mut i = 0usize;
         while i < len {
@@ -622,13 +631,14 @@ impl CuteLayout {
     // Public fields and infallible 2D constructors bypass new(). Saturated size/cosize
     // cannot establish either complete iteration or sufficient backing storage.
     pub(crate) const fn checked_span_elems(&self) -> Option<usize> {
-        if self.rank as usize > MAX_MODES || self.group_split > self.rank {
+        let rank = usize_from_u8(self.rank);
+        if rank > MAX_MODES || self.group_split > self.rank {
             return None;
         }
         let mut count = 1u32;
         let mut extent = 1u32;
         let mut i = 0;
-        while i < self.rank as usize {
+        while i < rank {
             let Some(mode) = const_get(&self.modes, i) else { return None };
             if mode.shape == 0 {
                 return Some(0);
@@ -646,11 +656,11 @@ impl CuteLayout {
             extent = end;
             i += 1;
         }
-        let base_span = extent as usize;
+        let base_span = usize_from_u32(extent);
         if self.swizzle.is_none() {
             return Some(base_span);
         }
-        let width = (self.swizzle.base as u32).saturating_add(self.swizzle.bits as u32);
+        let width = u32_from_u8(self.swizzle.base) + u32_from_u8(self.swizzle.bits);
         if width < usize::BITS {
             let block = 1usize << width;
             let blocks = base_span / block + if base_span % block == 0 { 0 } else { 1 };
@@ -664,11 +674,11 @@ impl CuteLayout {
     /// Returns `(split, rank)` when this layout has a 2D or 2-group hierarchical partition.
     #[inline]
     const fn split_2d(&self) -> Option<(usize, usize)> {
-        let rank = self.rank as usize;
+        let rank = usize_from_u8(self.rank);
         if rank > MAX_MODES || self.group_split > self.rank {
             return None;
         }
-        let split = self.group_split as usize;
+        let split = usize_from_u8(self.group_split);
         if split > 0 && split < rank {
             Some((split, rank))
         } else if rank == 2 {
@@ -706,7 +716,7 @@ impl CuteLayout {
             }
             let c = rem % m.shape;
             rem /= m.shape;
-            let Some(term) = (c as usize).checked_mul(m.stride as usize) else {
+            let Some(term) = m.term(c) else {
                 return None;
             };
             let Some(next) = acc.checked_add(term) else {
@@ -786,7 +796,7 @@ impl CuteLayout {
             if c >= m.shape {
                 return None;
             }
-            let Some(term) = (c as usize).checked_mul(m.stride as usize) else {
+            let Some(term) = m.term(c) else {
                 return None;
             };
             let Some(next) = acc.checked_add(term) else {
@@ -824,7 +834,7 @@ impl CuteLayout {
         for &m in self.modes.get(..rank)? {
             let c = rem % m.shape;
             rem /= m.shape;
-            let term = (c as usize).checked_mul(m.stride as usize)?;
+            let term = m.term(c)?;
             acc = acc.checked_add(term)?;
         }
         Some(acc)
@@ -849,7 +859,7 @@ impl CuteLayout {
             if c >= m.shape {
                 return None;
             }
-            let term = (c as usize).checked_mul(m.stride as usize)?;
+            let term = m.term(c)?;
             acc = acc.checked_add(term)?;
         }
         Some(self.swizzle.apply(acc))
@@ -1029,9 +1039,7 @@ impl CuteLayout {
             }
             let gap = d / curr_stride;
             if gap > 1 {
-                let gap_u32 = u32::try_from(gap).map_err(|_| LayoutAlgebraError::Overflow)?;
-                let stride_u32 = u32::try_from(curr_stride).map_err(|_| LayoutAlgebraError::Overflow)?;
-                push_mode(&mut out, &mut out_len, Mode { shape: gap_u32, stride: stride_u32 })?;
+                push_mode(&mut out, &mut out_len, Mode::from_wide(gap, curr_stride)?)?;
             }
             curr_stride = d.checked_mul(u64::from(m.shape)).ok_or(LayoutAlgebraError::Overflow)?;
         }
@@ -1039,9 +1047,7 @@ impl CuteLayout {
         let target = u64::from(cotarget);
         if curr_stride < target {
             let tail = target / curr_stride + u64::from(target % curr_stride != 0);
-            let tail_u32 = u32::try_from(tail).map_err(|_| LayoutAlgebraError::Overflow)?;
-            let stride_u32 = u32::try_from(curr_stride).map_err(|_| LayoutAlgebraError::Overflow)?;
-            push_mode(&mut out, &mut out_len, Mode { shape: tail_u32, stride: stride_u32 })?;
+            push_mode(&mut out, &mut out_len, Mode::from_wide(tail, curr_stride)?)?;
         }
 
         if out_len == 0 {
@@ -1172,8 +1178,7 @@ impl CuteLayout {
             }
             let gap = d64 / curr_offset;
             if gap > 1 {
-                let gap_u32 = u32::try_from(gap).map_err(|_| LayoutAlgebraError::Overflow)?;
-                push_mode(&mut out, &mut out_len, Mode { shape: gap_u32, stride: 0 })?;
+                push_mode(&mut out, &mut out_len, Mode::from_wide(gap, 0)?)?;
             }
             push_mode(&mut out, &mut out_len, Mode { shape: s, stride: r })?;
             curr_offset = d64.checked_mul(u64::from(s)).ok_or(LayoutAlgebraError::Overflow)?;
@@ -1187,14 +1192,14 @@ impl CuteLayout {
     /// `[0..group_split)` and `[group_split..rank)` of a 2-group hierarchical layout (such as an
     /// SME2 ZA tile).
     pub const fn transpose_2d(&self) -> Result<CuteLayout, LayoutAlgebraError> {
-        let rank = self.rank as usize;
+        let rank = usize_from_u8(self.rank);
         if rank > MAX_MODES {
             return Err(LayoutAlgebraError::TooManyModes);
         }
         if self.group_split > self.rank {
             return Err(LayoutAlgebraError::IncompatibleTarget);
         }
-        let split = if rank == 2 { 1 } else { self.group_split as usize };
+        let split = if rank == 2 { 1 } else { usize_from_u8(self.group_split) };
         if split > 0 && split < rank {
             let mut modes = [Mode::UNIT; MAX_MODES];
             let right_len = rank - split;
@@ -1376,7 +1381,8 @@ impl CuteLayout {
             return self.check_2d_axis(elem_bytes, AccessAxis::Col, cfg);
         }
 
-        let rank = if (self.rank as usize) < MAX_MODES { self.rank as usize } else { MAX_MODES };
+        // checked_span_elems already bounded the rank by MAX_MODES.
+        let rank = usize_from_u8(self.rank);
         if rank == 1 {
             return self.check_2d_axis(elem_bytes, AccessAxis::Row, cfg);
         }
@@ -1430,7 +1436,7 @@ impl CuteLayout {
                             return Err(BankConflict::INVALID);
                         };
                         *coord = start + lane;
-                        let Some(slot) = const_get_mut(&mut offsets, lane as usize) else {
+                        let Some(slot) = const_get_mut(&mut offsets, usize_from_u32(lane)) else {
                             return Err(BankConflict::INVALID);
                         };
                         *slot = match self.eval_nd_buf(&coords, rank) {
@@ -1440,7 +1446,7 @@ impl CuteLayout {
                         lane += 1;
                     }
                     let (way, bank) =
-                        match check_bank_transaction_offsets(&offsets, count as usize, elem_bytes, cfg) {
+                        match check_bank_transaction_offsets(&offsets, usize_from_u32(count), elem_bytes, cfg) {
                             Ok(result) => result,
                             Err(err) => return Err(err),
                         };
@@ -1523,7 +1529,7 @@ pub fn make_tv_layout(thr: CuteLayout, val: CuteLayout) -> Result<TvLayout, Layo
     if t_sz == 0 || v_sz == 0 {
         return Err(LayoutAlgebraError::ZeroShape);
     }
-    let _ = t_sz.checked_mul(v_sz).ok_or(LayoutAlgebraError::Overflow)?;
+    t_sz.checked_mul(v_sz).ok_or(LayoutAlgebraError::Overflow)?;
     if !thr.swizzle.is_none() && !val.swizzle.is_none() && thr.swizzle != val.swizzle {
         return Err(LayoutAlgebraError::IncompatibleTarget);
     }
@@ -1648,7 +1654,7 @@ impl LayoutSolution {
         if node >= self.num_nodes {
             return None;
         }
-        match const_get(&self.layouts, node as usize) {
+        match const_get(&self.layouts, usize_from_u8(node)) {
             Some(slot) => *slot,
             None => None,
         }
@@ -1688,7 +1694,7 @@ fn validate_node_layout(
     if node.rows > layout.rows() || node.cols > layout.cols() {
         return Err(LayoutInferError::InvalidNodeShape { node: node_idx });
     }
-    let required = (span as u64).checked_mul(u64::from(node.elem_bytes)).ok_or(LayoutInferError::Algebra {
+    let required = u64_from_usize(span).checked_mul(u64::from(node.elem_bytes)).ok_or(LayoutInferError::Algebra {
         node: node_idx,
         err: LayoutAlgebraError::Overflow,
     })?;
@@ -1762,11 +1768,13 @@ fn synthesize_free_layout(
 
         // 2. Search bijective XOR swizzles (`shift >= bits`) that preserve exact SRAM footprint.
         let elems_per_word = (cfg.word_bytes / node.elem_bytes.max(1)).max(1);
-        let default_base = u8::try_from(elems_per_word.trailing_zeros().min(3))
-            .map_err(|_| LayoutInferError::CannotSynthesize { node: node_idx })?;
+        let Ok(default_base) = u8::try_from(elems_per_word.trailing_zeros().min(3)) else {
+            return Err(LayoutInferError::CannotSynthesize { node: node_idx });
+        };
         let base_candidates = [default_base, 0u8, 1u8, 2u8, 3u8];
-        let max_bits = u8::try_from(cfg.banks.trailing_zeros().min(6))
-            .map_err(|_| LayoutInferError::CannotSynthesize { node: node_idx })?;
+        let Ok(max_bits) = u8::try_from(cfg.banks.trailing_zeros().min(6)) else {
+            return Err(LayoutInferError::CannotSynthesize { node: node_idx });
+        };
 
         for &base in &base_candidates {
             let mut bits = max_bits;

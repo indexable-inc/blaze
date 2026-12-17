@@ -140,18 +140,6 @@ macro_rules! int_bit_ops {
     };
 }
 
-macro_rules! signed_int_vector {
-    ($v:ident, $($f:ident),+) => {
-        impl Neg for $v {
-            type Output = $v;
-            #[inline]
-            fn neg(self) -> $v {
-                $v { $($f: self.$f.wrapping_neg()),+ }
-            }
-        }
-    };
-}
-
 macro_rules! vector {
     ($(#[$doc:meta])* $v:ident, $ctor:ident, $s:ident, $($f:ident),+) => {
         $(#[$doc])*
@@ -278,6 +266,22 @@ macro_rules! float_vector {
             }
         }
 
+        impl crate::math::FloatVec for $v {
+            const ZERO: Self = $v::splat(0.0);
+            #[inline]
+            fn dot(self, o: $v) -> f32 {
+                $v::dot(self, o)
+            }
+            #[inline]
+            fn length(self) -> f32 {
+                $v::length(self)
+            }
+            #[inline]
+            fn normalize(self) -> $v {
+                $v::normalize(self)
+            }
+        }
+
         impl Neg for $v {
             type Output = $v;
             #[inline]
@@ -343,9 +347,30 @@ int_bit_ops!(IVec2, i32, x, y);
 int_bit_ops!(IVec3, i32, x, y, z);
 int_bit_ops!(IVec4, i32, x, y, z, w);
 
-signed_int_vector!(IVec2, x, y);
-signed_int_vector!(IVec3, x, y, z);
-signed_int_vector!(IVec4, x, y, z, w);
+// Integer vector subtraction wraps per lane, including at i32::MIN.
+impl Neg for IVec2 {
+    type Output = Self;
+    #[inline]
+    fn neg(self) -> Self {
+        0i32 - self
+    }
+}
+
+impl Neg for IVec3 {
+    type Output = Self;
+    #[inline]
+    fn neg(self) -> Self {
+        0i32 - self
+    }
+}
+
+impl Neg for IVec4 {
+    type Output = Self;
+    #[inline]
+    fn neg(self) -> Self {
+        0i32 - self
+    }
+}
 
 #[inline]
 fn to_i32(x: f32) -> i32 {

@@ -2,6 +2,7 @@
 //! lowered into one portable table and the records `Facts` answers with, and the lowering of a
 //! case's goals into the arena.
 
+use blaze_own::Int as _;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::format;
 use std::string::{String, ToString};
@@ -105,7 +106,7 @@ impl Sink for Table {
         if let Some(&t) = self.map.get(&k) {
             return Ok(t);
         }
-        let t = Ty(self.nodes.len() as u32);
+        let t = Ty(self.nodes.len().truncate_to::<u32>());
         self.nodes.push(k);
         self.map.insert(k, t);
         Ok(t)
@@ -118,14 +119,14 @@ impl Sink for Table {
         if let Some(&l) = self.list_map.get(xs) {
             return Ok(l);
         }
-        let l = List { start: self.lists.len() as u32, len: xs.len() as u32 };
+        let l = List { start: self.lists.len().truncate_to::<u32>(), len: xs.len().truncate_to::<u32>() };
         self.lists.extend_from_slice(xs);
         self.list_map.insert(xs.to_vec(), l);
         Ok(l)
     }
 
     fn kind_of(&self, t: Ty) -> TyKind {
-        self.nodes[t.0 as usize]
+        self.nodes[crate::index(t.0)]
     }
 
     fn var(&mut self, _: &str, _: VarKind) -> Result<Option<Ty>, SolveError> {
@@ -565,7 +566,7 @@ impl Names {
                 let slot = if let Some(&slot) = regions.get(n) {
                     slot
                 } else {
-                    let next = u32::try_from(regions.len()).map_err(|_| err(line, "too many named lifetimes"))?;
+                    let next = u32::try_from(regions.len()).map_err(|cause| err(line, format!("too many named lifetimes: {cause}")))?;
                     regions.insert(n.clone(), next);
                     next
                 };
@@ -643,7 +644,7 @@ impl Names {
     pub fn pred<S: Sink>(&self, s: &mut S, sc: Scope<'_>, line: u32, p: &PredA, out: &mut Vec<Clause>) -> Parsed<()> {
         let e = |x: SolveError| solve_err(line, x);
         let (sc, bound, p) = match p {
-            PredA::ForAll(names, inner) => (Scope { params: sc.params, bound: names }, names.len() as u32, &**inner),
+            PredA::ForAll(names, inner) => (Scope { params: sc.params, bound: names }, names.len().truncate_to::<u32>(), &**inner),
             other => (sc, 0, other),
         };
         let mut preds = Vec::new();
@@ -682,7 +683,6 @@ impl Names {
             }
             PredA::ForAll(..) => return Err(err(line, "nested `for<..>`".to_string())),
         }
-        let _ = e;
         out.extend(preds.into_iter().map(|pred| Clause { pred, bound }));
         Ok(())
     }
@@ -690,7 +690,7 @@ impl Names {
     /// The where-clauses of generic parameters: their bounds, and `P: Sized` unless `?Sized`.
     pub fn param_clauses<S: Sink>(&self, s: &mut S, sc: Scope<'_>, line: u32, first: u32, params: &[ParamA], out: &mut Vec<Pred>) -> Parsed<()> {
         for (i, p) in params.iter().enumerate() {
-            let t = s.node(TyKind::Param(first + i as u32)).map_err(|x| solve_err(line, x))?;
+            let t = s.node(TyKind::Param(first + i.truncate_to::<u32>())).map_err(|x| solve_err(line, x))?;
             self.sized(s, line, t, &p.bounds, out)?;
             for b in &p.bounds {
                 self.bound(s, sc, line, t, b, out)?;
@@ -717,7 +717,7 @@ impl Names {
             if u {
                 continue;
             }
-            let t = s.node(TyKind::Param(i as u32)).map_err(|x| solve_err(line, x))?;
+            let t = s.node(TyKind::Param(i.truncate_to::<u32>())).map_err(|x| solve_err(line, x))?;
             self.sized(s, line, t, &[], &mut preds)?;
         }
         out.extend(preds.into_iter().map(|pred| Clause { pred, bound: 0 }));
@@ -796,7 +796,7 @@ pub struct World {
 }
 
 fn digest_of(d: &DeclA, salt: Def) -> u64 {
-    fnv(&format!("{d:?}"), salt.0 as u64)
+    fnv(&format!("{d:?}"), salt.0.truncate_to::<u64>())
 }
 
 impl World {
@@ -812,7 +812,7 @@ impl World {
                     let def = def_of("trait", name);
                     let tn = TraitName {
                         def,
-                        generics: 1 + params.len() as u32,
+                        generics: 1 + params.len().truncate_to::<u32>(),
                         auto: attrs.auto,
                         supers: supers.iter().filter(|b| !b.maybe).map(|b| b.trait_.clone()).collect(),
                     };
@@ -907,7 +907,7 @@ impl World {
                         wheres.push(c.pred);
                     }
                 }
-                let generics = pn.len() as u32;
+                let generics = pn.len().truncate_to::<u32>();
                 let mut assoc = Vec::new();
                 let mut item_bounds = Vec::new();
                 for it in items {
@@ -916,13 +916,13 @@ impl World {
                     ipn.extend(it.params.iter().map(|p| p.name.clone()));
                     let isc = Scope { params: &ipn, bound: &[] };
                     let mut a = Vec::new();
-                    for i in 0..ipn.len() as u32 {
+                    for i in 0..ipn.len().truncate_to::<u32>() {
                         a.push(t.node(TyKind::Param(i)).map_err(e)?);
                     }
                     let al = t.list(&a).map_err(e)?;
                     let ak = if kind == AssocKind::Const { AliasKind::Const } else { AliasKind::Projection };
                     let alias = t.node(TyKind::Alias(Rigid::No, ak, idef, al)).map_err(e)?;
-                    let start = item_bounds.len() as u32;
+                    let start = item_bounds.len().truncate_to::<u32>();
                     if kind == AssocKind::Type {
                         names.sized(t, line, alias, &it.bounds, &mut item_bounds)?;
                         for b in &it.bounds {
@@ -935,9 +935,9 @@ impl World {
                     };
                     assoc.push(AssocTy {
                         def: idef,
-                        own_generics: it.params.len() as u32,
+                        own_generics: it.params.len().truncate_to::<u32>(),
                         bounds_start: start,
-                        bounds_len: item_bounds.len() as u32 - start,
+                        bounds_len: item_bounds.len().truncate_to::<u32>() - start,
                         default,
                     });
                     self.assocs.insert(
@@ -947,8 +947,8 @@ impl World {
                             trait_: Some(def),
                             kind,
                             parent_generics: generics,
-                            own_generics: it.params.len() as u32,
-                            digest: fnv(&format!("{it:?}"), idef.0 as u64),
+                            own_generics: it.params.len().truncate_to::<u32>(),
+                            digest: fnv(&format!("{it:?}"), idef.0.truncate_to::<u64>()),
                         },
                     );
                     if let Some(l) = &it.lang {
@@ -1001,11 +1001,11 @@ impl World {
                 let mut fields = Vec::new();
                 let mut vs = Vec::new();
                 for v in variants {
-                    let start = fields.len() as u32;
+                    let start = fields.len().truncate_to::<u32>();
                     for f in v {
                         fields.push(names.ty(t, sc, line, f)?);
                     }
-                    vs.push((start, v.len() as u32));
+                    vs.push((start, v.len().truncate_to::<u32>()));
                 }
                 let mut wheres = Vec::new();
                 names.param_clauses(t, sc, line, 0, params, &mut wheres)?;
@@ -1057,7 +1057,7 @@ impl World {
                     def,
                     AdtRec {
                         flags: AdtFlags(flags),
-                        generics: pn.len() as u32,
+                        generics: pn.len().truncate_to::<u32>(),
                         fields,
                         variants: vs,
                         sized_tail,
@@ -1100,7 +1100,7 @@ impl World {
                     if it.is_default {
                         fl |= ImplFlags::DEFAULT;
                     }
-                    assoc.push(ImplAssoc { trait_item: item, value, own_generics: it.params.len() as u32, is_default: it.is_default });
+                    assoc.push(ImplAssoc { trait_item: item, value, own_generics: it.params.len().truncate_to::<u32>(), is_default: it.is_default });
                 }
                 if attrs.const_ {
                     fl |= ImplFlags::CONST;
@@ -1122,7 +1122,7 @@ impl World {
                 // puts these region slots before the type/const slots.
                 let total = pn.len().checked_add(names.regions.borrow().len())
                     .ok_or_else(|| err(line, "too many impl parameters"))?;
-                let generics = u32::try_from(total).map_err(|_| err(line, "impl parameters exceed u32"))?;
+                let generics = u32::try_from(total).map_err(|cause| err(line, format!("impl parameters exceed u32: {cause}")))?;
                 self.impls.insert(
                     def,
                     ImplRec {
@@ -1157,14 +1157,14 @@ impl World {
                 if !attrs.extern_ {
                     self.local.insert(def);
                 }
-                self.fns.insert(def, FnRec { generics: pn.len() as u32, io, flags, digest: digest_of(d, def) });
+                self.fns.insert(def, FnRec { generics: pn.len().truncate_to::<u32>(), io, flags, digest: digest_of(d, def) });
             }
             DeclA::Opaque { name, params, bounds, hidden } => {
                 let def = names.opaques[name];
                 let pn: Vec<String> = params.iter().map(|p| p.name.clone()).collect();
                 let sc = Scope { params: &pn, bound: &[] };
                 let mut a = Vec::new();
-                for i in 0..pn.len() as u32 {
+                for i in 0..pn.len().truncate_to::<u32>() {
                     a.push(t.node(TyKind::Param(i)).map_err(e)?);
                 }
                 let al = t.list(&a).map_err(e)?;
@@ -1178,7 +1178,7 @@ impl World {
                     None => None,
                 };
                 self.local.insert(def);
-                self.opaques.insert(def, OpaqueRec { generics: pn.len() as u32, bounds: bs, hidden, digest: digest_of(d, def) });
+                self.opaques.insert(def, OpaqueRec { generics: pn.len().truncate_to::<u32>(), bounds: bs, hidden, digest: digest_of(d, def) });
             }
             DeclA::Foreign { attrs, name } => {
                 let def = names.foreign[name];
@@ -1199,8 +1199,8 @@ impl World {
         let mut by_trait: BTreeMap<Def, Vec<(Def, Shape)>> = BTreeMap::new();
         for d in order {
             let i = &self.impls[&d];
-            let self_ty = self.table.lists[i.args.start as usize];
-            let kind = self.table.nodes[self_ty.0 as usize];
+            let self_ty = self.table.lists[crate::index(i.args.start)];
+            let kind = self.table.nodes[crate::index(self_ty.0)];
             if drop_trait == Some(i.trait_) {
                 if let TyKind::Adt(adt, _) = kind {
                     if let Some(a) = self.adts.get_mut(&adt) {
@@ -1210,7 +1210,7 @@ impl World {
             }
             // Filed as the solver asks (object_shape.rs): an object by its principal.
             let (nodes, lists) = (&self.table.nodes, &self.table.lists);
-            let first = |l: List| if l.len > 0 { Some(nodes[lists[l.start as usize].0 as usize]) } else { None };
+            let first = |l: List| if l.len > 0 { Some(nodes[crate::index(lists[crate::index(l.start)].0)]) } else { None };
             let shape = crate::object_shape::shape_with_principal(kind, first).unwrap_or(Shape::Blanket);
             by_trait.entry(i.trait_).or_default().push((d, shape));
         }
@@ -1276,7 +1276,7 @@ fn named_lifetimes_use_dense_slots_per_impl_and_rigid_names_per_case() {
     let world = World::build(&decls).unwrap();
     let slot = |label: &str, index: u32| {
         let args = world.impls[&def_of("impl", label)].args;
-        let t = world.table.lists[(args.start + index) as usize];
+        let t = world.table.lists[crate::index(args.start + index)];
         let TyKind::Ref(r, ..) = world.table.kind_of(t) else { panic!("expected a reference") };
         world.table.kind_of(r)
     };
@@ -1347,7 +1347,7 @@ impl Facts for World {
         };
         Ok(ImplSet {
             impls: &b.impls,
-            columns: Columns { bytes: &b.columns, stride: b.stride, len: b.impls.len() as u32 },
+            columns: Columns { bytes: &b.columns, stride: b.stride, len: b.impls.len().truncate_to::<u32>() },
             digest: b.digest,
         })
     }

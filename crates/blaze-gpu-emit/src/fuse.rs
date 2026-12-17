@@ -567,6 +567,14 @@ pub enum FuseError {
 }
 
 impl FuseError {
+    fn table_allocation(error: blaze_own::AllocFailure, overflow: &'static str) -> Self {
+        let what = match error {
+            blaze_own::AllocFailure::CapacityOverflow { .. } => overflow,
+            blaze_own::AllocFailure::Refused { .. } => "allocator refused fused AIR table",
+        };
+        Self::Verify(GpuAirVerifyError::InvalidTypeOrTable { what })
+    }
+
     /// Static human-readable description without `core::fmt`.
     #[inline]
     pub const fn describe(&self) -> &'static str {
@@ -726,13 +734,13 @@ pub fn fuse_module_for_target(
                 let out_unif = out.val_uniformity(old_sink_out).ok_or(invalid_node)?;
                 let sink_policy = *out.node_policies().get(nid.index()).ok_or(invalid_node)?;
                 // Reserve every compact table before assigning a node or value ID.
-                let capacity = FuseError::Verify(GpuAirVerifyError::InvalidTypeOrTable {
-                    what: "fused pipeline exceeds AIR table capacity",
-                });
-                out.fused_stages.try_reserve(stage_slice.len()).map_err(|_| capacity)?;
-                out.nodes.try_reserve(1).map_err(|_| capacity)?;
-                out.vals.try_reserve(2).map_err(|_| capacity)?;
-                out.val_pool.try_reserve(2).map_err(|_| capacity)?;
+                let capacity = |err| {
+                    FuseError::table_allocation(err, "fused pipeline exceeds AIR table capacity")
+                };
+                out.fused_stages.try_reserve(stage_slice.len()).map_err(capacity)?;
+                out.nodes.try_reserve(1).map_err(capacity)?;
+                out.vals.try_reserve(2).map_err(capacity)?;
+                out.val_pool.try_reserve(2).map_err(capacity)?;
                 let stage_range = out.push_fused_stages(stage_slice);
                 let effects = match chain.sink {
                     FusedSink::Reduce { .. } => EffectMask::READ_MEM,
@@ -805,10 +813,8 @@ pub fn fuse_module_for_target(
             }
         }
 
-        out.node_pool.try_reserve(new_nodes.len()).map_err(|_| {
-            FuseError::Verify(GpuAirVerifyError::InvalidTypeOrTable {
-                what: "fused region exceeds AIR node pool capacity",
-            })
+        out.node_pool.try_reserve(new_nodes.len()).map_err(|err| {
+            FuseError::table_allocation(err, "fused region exceeds AIR node pool capacity")
         })?;
         let new_range = out.push_node_list(new_nodes.as_slice());
         if let Some(slot) = out.regions.column_mut::<2>().get_mut(r_idx) {

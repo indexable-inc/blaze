@@ -21,7 +21,7 @@
 use core::{alloc::Allocator, fmt};
 
 use blaze_ids::{ContentId, Hasher};
-use blaze_own::{AllocFailure, FixedVec, String as OwnString, Vec as OwnVec};
+use blaze_own::{AllocFailure, FixedVec, String as OwnString};
 
 use crate::{TargetArch, TargetFeature, TargetFeatureSet, cpus};
 
@@ -177,16 +177,12 @@ pub struct Plan<A: Allocator> {
     arch: TargetArch,
     /// The unit's features with what they imply: the baseline's set.
     unit: TargetFeatureSet,
-    clones: OwnVec<Level<A>, A>,
+    clones: FixedVec<Level<A>, MOST_LEVELS>,
 }
 
 impl<A: Allocator + Clone> Clone for Plan<A> {
     fn clone(&self) -> Self {
-        let mut clones = OwnVec::with_capacity_in(self.clones.len(), self.clones.allocator().clone());
-        for clone in &self.clones {
-            clones.push(clone.clone());
-        }
-        Plan { arch: self.arch, unit: self.unit, clones }
+        Plan { arch: self.arch, unit: self.unit, clones: self.clones.clone() }
     }
 }
 
@@ -203,8 +199,8 @@ impl<A: Allocator> Eq for Plan<A> {}
 
 impl<A: Allocator + Clone> Plan<A> {
     /// The plan of `levels` (the attribute's list; [`default_levels`] of `arch` when it is
-    /// empty) for a unit of target `triple` compiled with `unit`, storing clone names and table
-    /// in `alloc`.
+    /// empty) for a unit of target `triple` compiled with `unit`, storing clone names in `alloc` and
+    /// the bounded level table inline.
     pub fn new_in<'a>(
         triple: &'a str,
         arch: TargetArch,
@@ -252,8 +248,7 @@ impl<A: Allocator + Clone> Plan<A> {
                 return Err(Refusal::UnitFeature { triple, name: feature.name() });
             }
         }
-        let mut clones: OwnVec<Level<A>, A> =
-            OwnVec::try_with_capacity_in(levels.len(), alloc.clone()).map_err(Refusal::Allocation)?;
+        let mut clones: FixedVec<Level<A>, MOST_LEVELS> = FixedVec::new();
         let mut names: FixedVec<&'a str, MOST_LEVELS> = FixedVec::new();
         for (at, &name) in levels.iter().enumerate() {
             let named = level_features(triple, cpus, arch, at, name)?;
@@ -281,10 +276,13 @@ impl<A: Allocator + Clone> Plan<A> {
                     return Err(Refusal::Same { first, second: name });
                 }
             }
-            names.push(name).map_err(|_| Refusal::TooMany { levels: levels.len() })?;
+            if let Err(_) = names.push(name) {
+                return Err(Refusal::TooMany { levels: levels.len() });
+            }
             let name = OwnString::try_from_str_in(name, alloc.clone()).map_err(Refusal::Allocation)?;
-            // Capacity for every input level was reserved before the loop.
-            clones.push(Level { name, features, added });
+            if let Err(_) = clones.push(Level { name, features, added }) {
+                return Err(Refusal::TooMany { levels: levels.len() });
+            }
         }
         Ok(Plan { arch, unit, clones })
     }
@@ -318,7 +316,7 @@ impl<A: Allocator> Plan<A> {
         hash_set(&mut hasher, &self.unit);
         // MOST_LEVELS fits u16. Preserve the key's four-byte count.
         hasher.update(&u32::from(crate::table_index(self.clones.len())).to_le_bytes());
-        for clone in &self.clones {
+        for clone in self.clones() {
             hasher.part(clone.name.as_bytes());
             hash_set(&mut hasher, &clone.features);
         }

@@ -50,7 +50,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use blaze_hash::Fnv1a64;
 use blaze_hash::cap::{OrderMap, Set};
-use blaze_own::cap::{Arc, CompactVec};
+use blaze_own::cap::{Arc, CompactVec, Vec as CapVec};
 use blaze_own::{Alloc, DropWith, LinearGuard, SharedAlloc, Vec};
 
 use crate::DbspSolveStats;
@@ -233,7 +233,7 @@ pub fn key_digest(words: &[u32]) -> u128 {
 /// width, so the digest holds nothing of the machine: rule 25), then the final mix.
 pub fn reads_digest(reads: &[Read]) -> u64 {
     let mut h = Fnv1a64::new();
-    h.write_u64(reads.len() as u64);
+    h.write_u64(crate::len64(reads.len()));
     for r in reads {
         r.hash(&mut h);
     }
@@ -242,18 +242,28 @@ pub fn reads_digest(reads: &[Read]) -> u64 {
 
 /// An entry as the solver copies it out of the table ([`GoalShare::get`]'s `see`), in the
 /// solver's allocator.
-pub(crate) struct Taken<'a> {
+#[blaze::linear]
+pub(crate) struct Taken {
     pub ans: Option<(Certainty, Via)>,
-    pub words: Vec<u32, Alloc<'a>>,
-    pub reads: Vec<Read, Alloc<'a>>,
+    pub words: CapVec<u32>,
+    pub reads: CapVec<Read>,
     pub required_depth: u32,
     pub overflow: bool,
     pub reads_digest: u64,
 }
 
-impl<'a> Taken<'a> {
-    pub fn new_in(alloc: Alloc<'a>) -> Taken<'a> {
-        Taken { ans: None, words: Vec::new_in(alloc), reads: Vec::new_in(alloc), required_depth: 0, overflow: false, reads_digest: 0 }
+impl<'a> DropWith<Alloc<'a>> for Taken {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        let Self { words, reads, .. } = self;
+        words.drop_with(alloc);
+        reads.drop_with(alloc);
+    }
+}
+
+impl Taken {
+    pub fn new() -> Self {
+        Self { ans: None, words: CapVec::new(), reads: CapVec::new(), required_depth: 0, overflow: false, reads_digest: 0 }
     }
 
     pub fn clear(&mut self) {
@@ -265,7 +275,7 @@ impl<'a> Taken<'a> {
         self.reads_digest = 0;
     }
 
-    pub fn fill(&mut self, g: SharedGoal<'_>) {
+    pub fn fill(&mut self, g: SharedGoal<'_>) using alloc: Alloc<'_> {
         self.clear();
         if let Some(a) = g.ans {
             self.ans = Some((a.certainty, a.via));
@@ -282,7 +292,7 @@ impl<'a> Taken<'a> {
 pub(crate) struct Audit<'a> {
     pub key: u128,
     pub ans: Option<(Certainty, Via)>,
-    pub words: Vec<u32, Alloc<'a>>,
+    pub words: Guarded<'a, CapVec<u32>>,
     pub reads_digest: u64,
     /// [`reads_digest`] of what the hit would have recorded.
     pub hit_reads: u64,

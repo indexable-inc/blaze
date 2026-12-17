@@ -125,7 +125,7 @@ const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 
 #[inline]
 const fn fnv_byte(hash: u64, byte: u8) -> u64 {
-    (hash ^ (byte as u64)).wrapping_mul(FNV_PRIME)
+    (hash ^ u64::from_le_bytes([byte, 0, 0, 0, 0, 0, 0, 0])).wrapping_mul(FNV_PRIME)
 }
 
 #[inline]
@@ -149,7 +149,7 @@ const fn fnv_u64(hash: u64, value: u64) -> u64 {
 
 #[inline]
 const fn fnv_str(hash: u64, s: &str) -> u64 {
-    fnv_bytes(fnv_u64(hash, s.len() as u64), s.as_bytes())
+    fnv_bytes(fnv_u64(hash, crate::u64_from_usize(s.len())), s.as_bytes())
 }
 
 impl<'a> UnifiedKernelDesc<'a> {
@@ -201,7 +201,7 @@ impl<'a> UnifiedKernelDesc<'a> {
             }
         }
         h = fnv_str(h, self.root_struct_name);
-        h = fnv_u64(h, self.root_fields.len() as u64);
+        h = fnv_u64(h, crate::u64_from_usize(self.root_fields.len()));
         let mut fields = self.root_fields;
         while let Some((field, rest)) = fields.split_first() {
             h = fnv_str(h, field.name);

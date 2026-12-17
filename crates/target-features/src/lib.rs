@@ -47,32 +47,23 @@ const fn table_index(value: usize) -> u16 {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TargetFeature(u16);
 
-// Used only in constant initializers. Reject misspelled names at compile time.
-macro_rules! table_feature {
-    ($name:expr) => {{
-        let feature = TargetFeature::named($name);
-        assert!(feature.index() < COUNT, "unknown feature in target tables");
-        feature
-    }};
-}
-
 impl TargetFeature {
     /// The number of target features.
     pub const COUNT: usize = COUNT;
 
-    pub const AVX512BF16: Self = table_feature!("avx512bf16");
-    pub const AVX512F: Self = table_feature!("avx512f");
-    pub const AVX512FP16: Self = table_feature!("avx512fp16");
-    pub const AVX512VL: Self = table_feature!("avx512vl");
-    pub const AVXNECONVERT: Self = table_feature!("avxneconvert");
-    pub const AVXVNNI: Self = table_feature!("avxvnni");
-    pub const F16C: Self = table_feature!("f16c");
-    pub const FMA: Self = table_feature!("fma");
-    pub const FMA4: Self = table_feature!("fma4");
-    pub const FP16: Self = table_feature!("fp16");
-    pub const OUTLINE_ATOMICS: Self = table_feature!("outline-atomics");
-    pub const RELAXED_SIMD: Self = table_feature!("relaxed-simd");
-    pub const SIMD128: Self = table_feature!("simd128");
+    pub const AVX512BF16: Self = TargetFeature::named("avx512bf16");
+    pub const AVX512F: Self = TargetFeature::named("avx512f");
+    pub const AVX512FP16: Self = TargetFeature::named("avx512fp16");
+    pub const AVX512VL: Self = TargetFeature::named("avx512vl");
+    pub const AVXNECONVERT: Self = TargetFeature::named("avxneconvert");
+    pub const AVXVNNI: Self = TargetFeature::named("avxvnni");
+    pub const F16C: Self = TargetFeature::named("f16c");
+    pub const FMA: Self = TargetFeature::named("fma");
+    pub const FMA4: Self = TargetFeature::named("fma4");
+    pub const FP16: Self = TargetFeature::named("fp16");
+    pub const OUTLINE_ATOMICS: Self = TargetFeature::named("outline-atomics");
+    pub const RELAXED_SIMD: Self = TargetFeature::named("relaxed-simd");
+    pub const SIMD128: Self = TargetFeature::named("simd128");
 
     /// The feature named `name`, if a table has it: one hash of its bytes, two loads and one
     /// compare.
@@ -86,12 +77,14 @@ impl TargetFeature {
         if bit < COUNT { Some(Self(table_index(bit))) } else { None }
     }
 
-    /// The table builder checks the missing-entry sentinel before using the feature.
+    /// Reject misspelled names when evaluating the constant tables.
     const fn named(name: &str) -> Self {
-        match BY_NAME.index_const(name.as_bytes()) {
+        let feature = match BY_NAME.index_const(name.as_bytes()) {
             Some(at) => Self(table_index(at)),
             None => Self(NO_ENTRY),
-        }
+        };
+        assert!(feature.index() < COUNT, "unknown feature in target tables");
+        feature
     }
 
     #[inline]
@@ -462,7 +455,7 @@ static TABLES: Tables = {
         let Some((lookup, next_arch)) = by_arch.split_first_mut() else { break };
         let mut table = source;
         while let Some((entry, tail)) = table.split_first() {
-            let feature = table_feature!(entry.0);
+            let feature = TargetFeature::named(entry.0);
             let Some((_, [slot, ..])) = lookup.split_at_mut_checked(feature.index()) else {
                 break;
             };
@@ -470,14 +463,14 @@ static TABLES: Tables = {
             let Some((row, next_row)) = rows.split_first_mut() else { break };
             *slot = table_index(at);
             *reason = match &entry.1 {
-                InternalOnly { reason, .. } => Some(*reason),
+                InternalOnly { reason } => Some(*reason),
                 Stable | Unstable(_) => None,
             };
             *row = TargetFeatureSet::EMPTY.with(feature);
             let mut names = entry.2;
             while let Some((&name, more)) = names.split_first() {
                 let Some((edge, next_edge)) = pending.split_first_mut() else { break };
-                *edge = (arch, at, table_feature!(name));
+                *edge = (arch, at, TargetFeature::named(name));
                 pending = next_edge;
                 edge_count += 1;
                 names = more;
@@ -525,11 +518,10 @@ static TABLES: Tables = {
 };
 
 // stubs for rustc_target
-#[allow(dead_code)]
 enum Stability {
     Stable,
     Unstable(()),
-    InternalOnly { reason: &'static str, hard_error: bool },
+    InternalOnly { reason: &'static str },
 }
 use Stability::*;
 
@@ -602,7 +594,6 @@ const ARM_FEATURES: &[(&str, Stability, ImpliedFeatures)] = &[
         // Not implied by any CPU model or other feature.
         Stability::InternalOnly {
             reason: "unsound because it changes the ABI of atomic operations",
-            hard_error: false,
         },
         &[],
     ),
@@ -690,7 +681,7 @@ const AARCH64_FEATURES: &[(&str, Stability, ImpliedFeatures)] = &[
     (
         "fp-armv8",
         // Pinned down by [`Target::abi_required_features`] when needed.
-        Stability::InternalOnly { reason: "Rust ties `fp-armv8` to `neon`", hard_error: false },
+        Stability::InternalOnly { reason: "Rust ties `fp-armv8` to `neon`" },
         &[],
     ),
     // FEAT_FP8
@@ -758,7 +749,7 @@ const AARCH64_FEATURES: &[(&str, Stability, ImpliedFeatures)] = &[
     (
         "reserve-x18",
         // Not implied by any CPU model or other feature; the compiler flag is a target modifier.
-        InternalOnly { reason: "use `-Zfixed-x18` compiler flag instead", hard_error: false },
+        InternalOnly { reason: "use `-Zfixed-x18` compiler flag instead" },
         &[],
     ),
     // FEAT_SB
@@ -940,7 +931,6 @@ const X86_FEATURES: &[(&str, Stability, ImpliedFeatures)] = &[
         // Not implied by any CPU model or other feature; the compiler flag is a target modifier.
         Stability::InternalOnly {
             reason: "use `-Zretpoline-external-thunk` compiler flag instead",
-            hard_error: false,
         },
         &[],
     ),
@@ -949,7 +939,6 @@ const X86_FEATURES: &[(&str, Stability, ImpliedFeatures)] = &[
         // Not implied by any CPU model or other feature; the compiler flag is a target modifier.
         Stability::InternalOnly {
             reason: "use `-Zretpoline` compiler flag instead",
-            hard_error: false,
         },
         &[],
     ),
@@ -958,7 +947,6 @@ const X86_FEATURES: &[(&str, Stability, ImpliedFeatures)] = &[
         // Not implied by any CPU model or other feature; the compiler flag is a target modifier.
         Stability::InternalOnly {
             reason: "use `-Zretpoline` compiler flag instead",
-            hard_error: false,
         },
         &[],
     ),
@@ -970,7 +958,7 @@ const X86_FEATURES: &[(&str, Stability, ImpliedFeatures)] = &[
     (
         "soft-float",
         // Pinned down by [`Target::abi_required_features`].
-        Stability::InternalOnly { reason: "use a soft-float target instead", hard_error: false },
+        Stability::InternalOnly { reason: "use a soft-float target instead" },
         &[],
     ),
     ("sse", Stable, &[]),
@@ -1035,7 +1023,7 @@ const POWERPC_FEATURES: &[(&str, Stability, ImpliedFeatures)] = &[
     (
         "hard-float",
         // Pinned down by [`Target::abi_required_features`].
-        InternalOnly { reason: "unsupported ABI-configuration feature", hard_error: false },
+        InternalOnly { reason: "unsupported ABI-configuration feature" },
         &[],
     ),
     ("msync", Unstable(sym::powerpc_target_feature), &[]),
@@ -1050,7 +1038,7 @@ const POWERPC_FEATURES: &[(&str, Stability, ImpliedFeatures)] = &[
     (
         "spe",
         // Pinned down by [`Target::abi_required_features`].
-        InternalOnly { reason: "unsupported ABI-configuration feature", hard_error: false },
+        InternalOnly { reason: "unsupported ABI-configuration feature" },
         &[],
     ),
     ("vsx", Unstable(sym::powerpc_target_feature), &["altivec"]),
@@ -1121,7 +1109,6 @@ const RISCV_FEATURES: &[(&str, Stability, ImpliedFeatures)] = &[
         // Not implied by any CPU model or other feature.
         Stability::InternalOnly {
             reason: "unsound because it changes the ABI of atomic operations",
-            hard_error: false,
         },
         &[],
     ),
@@ -1388,7 +1375,7 @@ const IBMZ_FEATURES: &[(&str, Stability, ImpliedFeatures)] = &[
     ("miscellaneous-extensions-4", Stable, &[]),
     ("nnp-assist", Stable, &["vector"]),
     // Pinned down by [`Target::abi_required_features`].
-    ("soft-float", InternalOnly { reason: "unsupported ABI-configuration feature", hard_error: false }, &[]),
+    ("soft-float", InternalOnly { reason: "unsupported ABI-configuration feature" }, &[]),
     ("transactional-execution", Unstable(sym::s390x_target_feature), &[]),
     ("vector", Stable, &[]),
     ("vector-enhancements-1", Stable, &["vector"]),
@@ -1406,7 +1393,7 @@ const SPARC_FEATURES: &[(&str, Stability, ImpliedFeatures)] = &[
     ("leoncasa", Unstable(sym::sparc_target_feature), &[]),
     (
         "soft-float",
-        InternalOnly { reason: "unsupported ABI-configuration feature", hard_error: false },
+        InternalOnly { reason: "unsupported ABI-configuration feature" },
         &[],
     ),
     ("v8plus", Unstable(sym::sparc_target_feature), &[]),
@@ -1450,7 +1437,7 @@ const AVR_FEATURES: &[(&str, Stability, ImpliedFeatures)] = &[
     (
         "sram",
         // Pinned down by [`Target::abi_required_features`].
-        InternalOnly { reason: "devices that have no SRAM are unsupported", hard_error: false },
+        InternalOnly { reason: "devices that have no SRAM are unsupported" },
         &[],
     ),
     ("tinyencoding", Unstable(sym::avr_target_feature), &[]),
@@ -1468,7 +1455,6 @@ const XTENSA_FEATURES: &[(&str, Stability, ImpliedFeatures)] = &[
         // Pinned down by [`Target::abi_required_features`].
         InternalOnly {
             reason: "windowed changes the Xtensa calling convention",
-            hard_error: false,
         },
         &["exception"],
     ),

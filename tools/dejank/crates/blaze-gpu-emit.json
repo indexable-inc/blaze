@@ -151,7 +151,7 @@
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Shared IR verification and backend lowering belong together so emitters can enforce the same input contract."
+    "notes": "Shared IR verification and backend lowering belong together so emitters can enforce the same input contract. H375 Dispatch and placement share the numeric module for ceiling division."
   },
   "conclusions": [
     "H185 extended the H155 audit from #4018 across production sources. Review covered source and callers only. Compilation, tests and device execution remain unverified.",
@@ -168,6 +168,7 @@
     "H237 source audit — Checked blaze-blake3, blaze-hw-probe, blaze-ids, blaze-lir, blaze-own and dev dependency blaze-sim against workspace sources. SPIR-V interning uses ordered maps. The CPU LIR rational exponential still differs from exp even under STRICT, giving 0.4 at -1 instead of approximately 0.367879. Dynamic indices remain producer obligations. No compilation or tests ran.",
     "H265 after #4098. Replaced 25 unsigned div_ceil calls across dispatch (16), placement (8) and ANE stride (1). A private macro evaluates operands once and increments the quotient only for a remainder, including in const code. No API drift found in LIR builders and verification, hardware profiles, allocator and teardown traits, IDs, BLAKE3 or simulation. Static source review against origin/main only. No compilation or tests ran.",
     "H298 static review. Replaced the remaining chunk_by in snapshot pairing. No hash-order leak found in shader emission, layouts or planning. GPU AIR is local. No mismatch found with LIR or hardware schedules. No compilation or tests ran.",
-    "H321 static review after H298 (#4152) covered 22 production Rust files. No listed runtime panic constructs, narrowing casts, unbounded Vec::with_capacity calls, unordered output iteration, unwrapped partial comparisons, finite-enum wildcard arms or listed Stage-0 traps remain. The SPIR-V operand assertion runs at compile time. Public declarations are unchanged. No builds, tests or device execution ran."
+    "H321 static review after H298 (#4152) covered 22 production Rust files. No listed runtime panic constructs, narrowing casts, unbounded Vec::with_capacity calls, unordered output iteration, unwrapped partial comparisons, finite-enum wildcard arms or listed Stage-0 traps remain. The SPIR-V operand assertion runs at compile time. Public declarations are unchanged. No builds, tests or device execution ran.",
+    "H375 static review. Replaced the ceiling division macro with typed const functions and handled 94 production error mappings plus one test sink. AIR allocation failures retain their cause. Existing cap vectors retain their teardown. No compilation or tests."
   ]
 }

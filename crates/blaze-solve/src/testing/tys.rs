@@ -2,6 +2,7 @@
 //! hash-consed terms, a union-find of inference variables with an undo log, and unification
 //! by an explicit work list.
 
+use blaze_own::Int as _;
 use std::collections::HashMap;
 use std::vec::Vec;
 
@@ -72,8 +73,8 @@ impl TestTys {
         let mut f = Self::own_flags(k);
         let mut outer = 0u64;
         self.each_child(k, |c| {
-            f = f.union(self.flags[c.0 as usize]);
-            outer = outer.max(self.outer[c.0 as usize]);
+            f = f.union(self.flags[crate::index(c.0)]);
+            outer = outer.max(self.outer[crate::index(c.0)]);
         });
         if let TyKind::Bound(d, _) | TyKind::ReBound(d, _) = k {
             outer = u64::from(d) + 1;
@@ -83,7 +84,7 @@ impl TestTys {
         if outer == 0 {
             f.0 &= !Flags::HAS_BOUND;
         }
-        let t = Ty(self.nodes.len() as u32);
+        let t = Ty(self.nodes.len().truncate_to::<u32>());
         self.nodes.push(k);
         self.flags.push(f);
         self.outer.push(outer);
@@ -136,12 +137,12 @@ impl TestTys {
             }
             Children::List(l) => {
                 for i in 0..l.len {
-                    f(self.lists[(l.start + i) as usize]);
+                    f(self.lists[crate::index(l.start + i)]);
                 }
             }
             Children::ListThen(l, t) => {
                 for i in 0..l.len {
-                    f(self.lists[(l.start + i) as usize]);
+                    f(self.lists[crate::index(l.start + i)]);
                 }
                 f(t);
             }
@@ -150,11 +151,11 @@ impl TestTys {
 
     /// The variable `t` is, if it is one.
     fn var_of(&self, t: Ty) -> Option<Var> {
-        if let TyKind::Infer(v) = self.nodes[t.0 as usize] { Some(v) } else { None }
+        if let TyKind::Infer(v) = self.nodes[crate::index(t.0)] { Some(v) } else { None }
     }
 
     fn bind(&mut self, v: Var, t: Ty) {
-        self.vars[v.index as usize].1 = t;
+        self.vars[crate::index(v.index)].1 = t;
         self.log.push(v.index);
     }
 
@@ -167,10 +168,10 @@ impl TestTys {
             if self.var_of(x).is_some_and(|w| w.index == v.index) {
                 return true;
             }
-            if !self.flags[x.0 as usize].has(Flags::HAS_INFER | Flags::HAS_RE_INFER) || !seen.insert(x) {
+            if !self.flags[crate::index(x.0)].has(Flags::HAS_INFER | Flags::HAS_RE_INFER) || !seen.insert(x) {
                 continue;
             }
-            self.each_child(self.nodes[x.0 as usize], |c| stack.push(c));
+            self.each_child(self.nodes[crate::index(x.0)], |c| stack.push(c));
         }
         false
     }
@@ -182,15 +183,15 @@ impl TestTys {
             return Err(SolveError::Limit(Limit::Walk));
         }
         let t = self.shallow_resolve(t);
-        if !self.flags[t.0 as usize].has(Flags::HAS_INFER | Flags::HAS_RE_INFER) {
+        if !self.flags[crate::index(t.0)].has(Flags::HAS_INFER | Flags::HAS_RE_INFER) {
             return Ok(t);
         }
-        let k = self.nodes[t.0 as usize];
+        let k = self.nodes[crate::index(t.0)];
         let sub = |s: &mut TestTys, x: Ty| s.resolve(x, depth + 1);
         let list = |s: &mut TestTys, l: List| -> Result<List, SolveError> {
             let mut v = Vec::new();
             for i in 0..l.len {
-                let x = s.lists[(l.start + i) as usize];
+                let x = s.lists[crate::index(l.start + i)];
                 v.push(s.resolve(x, depth + 1)?);
             }
             s.mk_list(&v)
@@ -220,7 +221,7 @@ impl TestTys {
             | TyKind::ReStatic | TyKind::ReErased | TyKind::ReParam(_) | TyKind::ReBound(..)
             | TyKind::RePlaceholder(..) | TyKind::ConstValue(..) | TyKind::ConstParam(_) | TyKind::ExAuto(_) => k,
         };
-        self.intern(k2, self.fn_binder(t), self.scopes[t.0 as usize])
+        self.intern(k2, self.fn_binder(t), self.scopes[crate::index(t.0)])
     }
 }
 
@@ -264,23 +265,23 @@ impl Tys for TestTys {
     type Snapshot = Snap;
 
     fn kind(&self, t: Ty) -> TyKind {
-        self.nodes[t.0 as usize]
+        self.nodes[crate::index(t.0)]
     }
 
     fn flags(&self, t: Ty) -> Flags {
-        self.flags[t.0 as usize]
+        self.flags[crate::index(t.0)]
     }
 
     fn markers(&self, t: Ty) -> Markers {
-        self.markers[t.0 as usize]
+        self.markers[crate::index(t.0)]
     }
 
     fn set_markers(&mut self, t: Ty, m: Markers) {
-        self.markers[t.0 as usize] = m;
+        self.markers[crate::index(t.0)] = m;
     }
 
     fn list_get(&self, l: List, i: u32) -> Ty {
-        self.lists[(l.start + i) as usize]
+        self.lists[crate::index(l.start + i)]
     }
 
     fn mk(&mut self, k: TyKind) -> Result<Ty, SolveError> {
@@ -288,7 +289,7 @@ impl Tys for TestTys {
     }
 
     fn region_param(&self, t: Ty, index: u32) -> (Option<Def>, u32) {
-        (self.scopes[t.0 as usize], index)
+        (self.scopes[crate::index(t.0)], index)
     }
 
     fn mk_region_param(&mut self, scope: Option<Def>, index: u32) -> Result<Ty, SolveError> {
@@ -296,7 +297,7 @@ impl Tys for TestTys {
     }
 
     fn fn_binder(&self, ptr: Ty) -> FnBinder {
-        self.binders[ptr.0 as usize]
+        self.binders[crate::index(ptr.0)]
     }
 
     fn mk_fn_ptr(&mut self, io: List, h: crate::term::FnPtrHeader, binder: FnBinder) -> Result<Ty, SolveError> {
@@ -316,14 +317,14 @@ impl Tys for TestTys {
         if items.len() > MAX_NODES - self.lists.len() {
             return Err(SolveError::Limit(Limit::Arena));
         }
-        let l = List { start: self.lists.len() as u32, len: items.len() as u32 };
+        let l = List { start: self.lists.len().truncate_to::<u32>(), len: items.len().truncate_to::<u32>() };
         self.lists.extend_from_slice(items);
         self.list_map.insert(items.to_vec(), l);
         Ok(l)
     }
 
     fn fresh(&mut self, kind: VarKind) -> Result<Ty, SolveError> {
-        let index = self.vars.len() as u32;
+        let index = self.vars.len().truncate_to::<u32>();
         self.vars.push((kind, Ty::NONE));
         self.mk(TyKind::Infer(Var { kind, index }))
     }
@@ -332,7 +333,7 @@ impl Tys for TestTys {
         // Unification binds resolved roots only, so every edge leads to a
         // strictly later binding or an unbound root. Never return an intermediate slot.
         while let Some(v) = self.var_of(t) {
-            let val = self.vars[v.index as usize].1;
+            let val = self.vars[crate::index(v.index)].1;
             if val == Ty::NONE {
                 return t;
             }
@@ -349,7 +350,7 @@ impl Tys for TestTys {
         let mut steps = 0usize;
         let fail = |s: &mut TestTys, deferred: &mut OVec<(Ty, Ty), Alloc<'_>>| {
             for &v in s.log[log0..].iter() {
-                s.vars[v as usize].1 = Ty::NONE;
+                s.vars[crate::index(v)].1 = Ty::NONE;
             }
             s.log.truncate(log0);
             s.work.truncate(base);
@@ -367,7 +368,7 @@ impl Tys for TestTys {
             if x == y {
                 continue;
             }
-            let (kx, ky) = (self.nodes[x.0 as usize], self.nodes[y.0 as usize]);
+            let (kx, ky) = (self.nodes[crate::index(x.0)], self.nodes[crate::index(y.0)]);
             // Check sorts before deferring aliases or binding a general type slot.
             // Error remains a recovery term of every sort.
             if kx != TyKind::Error && ky != TyKind::Error
@@ -470,29 +471,29 @@ impl Tys for TestTys {
     }
 
     fn snapshot(&mut self) -> Snap {
-        Snap(self.log.len() as u32)
+        Snap(self.log.len().truncate_to::<u32>())
     }
 
     fn rollback_to(&mut self, s: Snap) {
-        let n = s.0 as usize;
+        let n = crate::index(s.0);
         while self.log.len() > n {
             let Some(v) = self.log.pop() else { break };
-            self.vars[v as usize].1 = Ty::NONE;
+            self.vars[crate::index(v)].1 = Ty::NONE;
         }
     }
 
     fn commit(&mut self, _s: Snap) {}
 
     fn bindings_len(&self) -> u32 {
-        self.log.len() as u32
+        self.log.len().truncate_to::<u32>()
     }
 
     fn binding(&self, i: u32) -> u32 {
-        self.log[i as usize]
+        self.log[crate::index(i)]
     }
 
     fn var_count(&self) -> u32 {
-        self.vars.len() as u32
+        self.vars.len().truncate_to::<u32>()
     }
 }
 

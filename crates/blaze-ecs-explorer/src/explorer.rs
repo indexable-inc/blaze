@@ -568,8 +568,10 @@ using alloc: Alloc<'a> {
 
     let spec = guard(dismiss(spec).include_prefabs(include_prefabs), alloc);
 
-    let mut matched_vals = blaze_own::Vec::new_in(alloc);
-    if !impossible {
+    // Value::List owns the allocator at the blaze-data boundary.
+    let (count, entities) = if impossible {
+        (0, Value::List(blaze_own::Vec::new_in(alloc)))
+    } else {
         let mut ents = guard(
             match world.query_entities(&spec.0) {
                 Ok(v) => v,
@@ -578,13 +580,11 @@ using alloc: Alloc<'a> {
             alloc,
         );
         ents.0.as_mut_slice().sort_unstable_by_key(|e| e.slot());
-        matched_vals = match world.entities_to_values(ents.0.as_slice()) {
-            Ok(values) => values,
+        match world.entities_to_values(ents.0.as_slice()) {
+            Ok(values) => (values.len(), Value::List(values)),
             Err(err) => return reflect_error_response(err),
-        };
-    }
-
-    let count = matched_vals.len();
+        }
+    };
     let mut out_map = Map::new_in(alloc);
     let _ = out_map.insert(
         OwnString::try_from_str_in("count", alloc)?,
@@ -592,7 +592,7 @@ using alloc: Alloc<'a> {
     );
     let _ = out_map.insert(
         OwnString::try_from_str_in("entities", alloc)?,
-        Value::List(matched_vals),
+        entities,
     );
     json_value_response(200, &Value::Map(out_map))
 }

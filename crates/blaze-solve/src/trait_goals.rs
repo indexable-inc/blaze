@@ -179,7 +179,7 @@ fn direct_self_match<T: Tys>(tys: &T, scratch: &mut crate::fold::Scratch<'_>, se
         if k1 != k2 || d1 != d2 || l1.len != l2.len {
             return Ok(false);
         }
-        fuel = fuel.checked_sub(l1.len as usize).ok_or(SolveError::Limit(crate::error::Limit::Walk))?;
+        fuel = fuel.checked_sub(crate::index(l1.len)).ok_or(SolveError::Limit(crate::error::Limit::Walk))?;
         for i in 0..l1.len {
             let next_a = tys.shallow_resolve(tys.list_get(l1, i));
             let next_b = tys.shallow_resolve(tys.list_get(l2, i));
@@ -312,7 +312,7 @@ pub fn assemble_impls<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, st: &State, o
     let fp = crate::prefilter::fingerprint_goal(&*cx.tys, g.args);
     let mut keep = core::mem::replace(&mut cx.scratch.impl_keep, Vec::new_in(cx.alloc));
     keep.clear();
-    if set.columns.len as usize == set.impls.len() {
+    if crate::index(set.columns.len) == set.impls.len() {
         crate::prefilter::filter(&fp, set.columns, &mut keep);
     } else {
         // The world gave no columns: every impl is a candidate.
@@ -322,7 +322,7 @@ pub fn assemble_impls<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, st: &State, o
     }
     let mut push_err = Ok(());
     for &i in keep.iter() {
-        let Some(&d) = set.impls.get(i as usize) else {
+        let Some(&d) = set.impls.get(crate::index(i)) else {
             push_err = Err(malformed());
             break;
         };
@@ -349,7 +349,7 @@ pub fn step<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &mut Cand, rule: 
 /// clause's binder instantiated with fresh variables, its trait ref related with the goal's
 /// (only the self types for a `MetaSized` goal against a `Sized` clause).
 fn step_env<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &mut Cand, i: u32, stage: u8) -> Result<Step, Stop> {
-    let Some(&clause) = cx.env.get(i as usize) else { return Err(malformed()) };
+    let Some(&clause) = cx.env.get(crate::index(i)) else { return Err(malformed()) };
     let (trait_, args, polarity) = parts(clause.pred)?;
     if stage == 0 {
         let (gt, gargs, gpol) = parts(cx.goal.pred)?;

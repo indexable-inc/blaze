@@ -17,6 +17,7 @@
 use blaze_own::cap::{BTreeMap, BTreeSet, Vec as CapVec};
 use blaze_own::Alloc;
 
+use super::column::scalar_bytes;
 use super::error::EcsError;
 use super::guarded::{dismiss, guard};
 use super::id::{
@@ -182,18 +183,12 @@ impl<'b> BinReader<'b> {
     }
 
     fn u32(&mut self) -> Result<u32, EcsError> {
-        let b = self.take(4)?;
-        let arr: [u8; 4] = b
-            .try_into()
-            .map_err(|_| EcsError::InvalidSnapshot { reason: "EOF reading u32" })?;
+        let arr = scalar_bytes(self.take(4)?, "EOF reading u32")?;
         Ok(u32::from_le_bytes(arr))
     }
 
     fn u64(&mut self) -> Result<u64, EcsError> {
-        let b = self.take(8)?;
-        let arr: [u8; 8] = b
-            .try_into()
-            .map_err(|_| EcsError::InvalidSnapshot { reason: "EOF reading u64" })?;
+        let arr = scalar_bytes(self.take(8)?, "EOF reading u64")?;
         Ok(u64::from_le_bytes(arr))
     }
 
@@ -212,8 +207,10 @@ impl<'b> BinReader<'b> {
 
     fn str(&mut self) -> Result<&'b str, EcsError> {
         let raw = self.bytes()?;
-        core::str::from_utf8(raw)
-            .map_err(|_| EcsError::InvalidSnapshot { reason: "invalid utf-8 in snapshot" })
+        let Ok(text) = core::str::from_utf8(raw) else {
+            return Err(EcsError::InvalidSnapshot { reason: "invalid utf-8 in snapshot" });
+        };
+        Ok(text)
     }
 }
 

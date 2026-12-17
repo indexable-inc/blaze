@@ -65,7 +65,7 @@
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Keep feature identities, per-architecture implication tables and multiversion masks under one owner."
+    "notes": "Keep feature identities, per-architecture implication tables and multiversion masks under one owner. H375 The bounded clone table lives inline in Plan."
   },
   "conclusions": [
     "H89 source audit — CPU expansion and explicit level lists share feature resolution, so both must apply the same architecture restrictions.",
@@ -74,6 +74,7 @@
     "H237 source audit — Replaced three is_sorted_by calls in CPU table tests with strict adjacent comparisons for Stage-0. Source inspection confirmed strict ordering and valid set indices across 13 targets, 1096 CPU rows and 438 feature sets. Workspace signatures matched. Feature output follows bit order independently of hash iteration. Static review only. No compilation or tests ran.",
     "H265 after #4098. Replaced one const div_ceil with blaze_ids::bits::words_for, replaced two lint expectations and imported core::mem::size_of for two uses. No mismatch found in BitArray, hashing, perfect hash tables, allocator-backed multiversion plans or simulation APIs. Static source review against origin/main only. No compilation or tests ran.",
     "H298 static review. Feature iteration follows bit indices. CPU tables and multiversion preferences retain declaration order. Test hash sets are compared through ordered sets. No PHF API mismatch or listed Stage-0 trap found. No compilation or tests ran.",
-    "H321 after H298 (#4152). Audited all four production sources. MOST_LEVELS bounds both plan allocations. Keys follow bit and level order. The remaining wildcard matches architecture strings. No partial comparison unwraps or listed Stage-0 traps found. Static inspection only, without compilation or tests."
+    "H321 after H298 (#4152). Audited all four production sources. MOST_LEVELS bounds both plan allocations. Keys follow bit and level order. The remaining wildcard matches architecture strings. No partial comparison unwraps or listed Stage-0 traps found. Static inspection only, without compilation or tests.",
+    "H375 static review. Inlined the eight-level plan table with FixedVec and streamed test names. Removed the table macro, unused hard_error metadata, one allow and one lossy mapping. Plan keeps its public API and uses more inline space. No compilation or tests."
   ]
 }

@@ -17,7 +17,10 @@
 //! evaluation alone (rule 25); a writer that wants another order sorts once where it writes.
 
 use blaze_hash::{FixedState, Map, MapOpts};
-use blaze_own::{Alloc, Vec};
+use blaze_own::cap::Vec as CapVec;
+use blaze_own::{Alloc, DropWith, Vec};
+
+use crate::guarded::{Guarded, guard};
 
 use crate::error::SolveError;
 use crate::facts::{Log, Read};
@@ -26,46 +29,65 @@ const NONE: u32 = u32::MAX;
 
 /// A log of dense ids in nested segments, each a set (the module doc).
 pub struct SegLog<'a> {
-    log: Vec<u32, Alloc<'a>>,
+    columns: Guarded<'a, SegmentColumns>,
+}
+
+#[blaze::linear]
+struct SegmentColumns {
+    log: CapVec<u32>,
     /// Per position: the previous live position of its id, or `NONE`.
-    prev: Vec<u32, Alloc<'a>>,
+    prev: CapVec<u32>,
     /// Per id: its latest live position, or `NONE`.
-    last: Vec<u32, Alloc<'a>>,
+    last: CapVec<u32>,
+}
+
+impl<'a> DropWith<Alloc<'a>> for SegmentColumns {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.log.drop_with(alloc);
+        self.prev.drop_with(alloc);
+        self.last.drop_with(alloc);
+    }
 }
 
 impl<'a> SegLog<'a> {
     pub fn new_in(alloc: Alloc<'a>) -> SegLog<'a> {
-        SegLog { log: Vec::new_in(alloc), prev: Vec::new_in(alloc), last: Vec::new_in(alloc) }
+        let columns = SegmentColumns { log: CapVec::new(), prev: CapVec::new(), last: CapVec::new() };
+        SegLog { columns: guard(columns, alloc) }
     }
 
     pub fn len(&self) -> usize {
-        self.log.len()
+        self.columns.0.log.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.log.is_empty()
+        self.columns.0.log.is_empty()
     }
 
     /// The ids from position `lo` on.
     pub fn from(&self, lo: usize) -> &[u32] {
-        self.log.get(lo..).unwrap_or(&[])
+        self.columns.0.log.get(lo..).unwrap_or(&[])
     }
 
     /// Appends `id` to the segment that starts at `lo`, unless it holds it already.
     pub fn push(&mut self, lo: u32, id: u32) -> Result<(), SolveError> {
-        crate::error::row(id as usize)?;
-        let i = id as usize;
-        if i >= self.last.len() {
-            self.last.resize(i + 1, NONE);
+        let alloc = self.columns.1;
+        let columns = &mut self.columns.0;
+        let i = crate::index(id);
+        crate::error::row(i)?;
+        if i >= columns.last.len() {
+            with alloc = alloc { columns.last.resize(i + 1, NONE) };
         }
-        let last = self.last.get_mut(i).ok_or(SolveError::Limit(crate::error::Limit::Table))?;
+        let last = columns.last.get_mut(i).ok_or(SolveError::Limit(crate::error::Limit::Table))?;
         let p = *last;
         if p != NONE && p >= lo {
             return Ok(());
         }
-        let at = crate::error::row(self.log.len())?;
-        self.log.push(id);
-        self.prev.push(p);
+        let at = crate::error::row(columns.log.len())?;
+        with alloc = alloc {
+            columns.log.push(id);
+            columns.prev.push(p);
+        };
         *last = at;
         Ok(())
     }
@@ -80,9 +102,10 @@ impl<'a> SegLog<'a> {
 
     /// Drops every position from `to` on, putting `last` back.
     pub fn truncate(&mut self, to: usize) {
-        while self.log.len() > to {
-            let (Some(id), Some(p)) = (self.log.pop(), self.prev.pop()) else { break };
-            let Some(last) = self.last.get_mut(id as usize) else { return };
+        let columns = &mut self.columns.0;
+        while columns.log.len() > to {
+            let (Some(id), Some(p)) = (columns.log.pop(), columns.prev.pop()) else { break };
+            let Some(last) = columns.last.get_mut(crate::index(id)) else { return };
             *last = p;
         }
     }
@@ -91,24 +114,25 @@ impl<'a> SegLog<'a> {
     /// (`parent_lo <= child_lo`): an id of the child's segment whose previous occurrence is in
     /// the parent's own part is dropped. Both segments are sets before, the parent's is after.
     pub fn close(&mut self, parent_lo: u32, child_lo: u32) {
+        let columns = &mut self.columns.0;
         let mut w = child_lo;
-        for r in child_lo as usize..self.log.len() {
-            let (Some(&id), Some(&p)) = (self.log.get(r), self.prev.get(r)) else { return };
-            let Some(last) = self.last.get_mut(id as usize) else { return };
+        for r in crate::index(child_lo)..columns.log.len() {
+            let (Some(&id), Some(&p)) = (columns.log.get(r), columns.prev.get(r)) else { return };
+            let Some(last) = columns.last.get_mut(crate::index(id)) else { return };
             if p != NONE && p >= parent_lo {
                 // The parent holds it: its latest occurrence is that one again.
                 *last = p;
                 continue;
             }
-            let (Some(dst), Some(prev)) = (self.log.get_mut(w as usize), self.prev.get_mut(w as usize)) else { return };
+            let (Some(dst), Some(prev)) = (columns.log.get_mut(crate::index(w)), columns.prev.get_mut(crate::index(w))) else { return };
             *dst = id;
             *prev = p;
             *last = w;
             // push bounds the log with row(), and w never passes r.
             w += 1;
         }
-        self.log.truncate(w as usize);
-        self.prev.truncate(w as usize);
+        columns.log.truncate(crate::index(w));
+        columns.prev.truncate(crate::index(w));
     }
 }
 
@@ -116,7 +140,7 @@ impl<'a> SegLog<'a> {
 /// [`SegLog`]. `lo` is the start of the open segment, the top frame's (set before a rule runs).
 pub struct ReadLog<'a> {
     ids: Map<Read, u32, FixedState, Alloc<'a>>,
-    rows: Vec<Read, Alloc<'a>>,
+    rows: Guarded<'a, CapVec<Read>>,
     pub(crate) seg: SegLog<'a>,
     pub(crate) lo: u32,
 }
@@ -125,7 +149,7 @@ impl<'a> ReadLog<'a> {
     pub fn new_in(alloc: Alloc<'a>) -> ReadLog<'a> {
         ReadLog {
             ids: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
-            rows: Vec::new_in(alloc),
+            rows: guard(CapVec::new(), alloc),
             seg: SegLog::new_in(alloc),
             lo: 0,
         }
@@ -133,7 +157,7 @@ impl<'a> ReadLog<'a> {
 
     /// The read with id `id`, if it was interned in this log.
     pub fn read(&self, id: u32) -> Option<Read> {
-        self.rows.get(id as usize).copied()
+        self.rows.0.get(crate::index(id)).copied()
     }
 
     /// The id of `r`, interning it.
@@ -141,8 +165,8 @@ impl<'a> ReadLog<'a> {
         if let Some(&id) = self.ids.get(&r) {
             return Ok(id);
         }
-        let id = crate::error::row(self.rows.len())?;
-        self.rows.push(r);
+        let id = crate::error::row(self.rows.0.len())?;
+        with alloc = self.rows.1 { self.rows.0.push(r) };
         self.ids.insert(r, id);
         Ok(id)
     }

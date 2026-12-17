@@ -1,6 +1,7 @@
 //! The case runner: builds each case's world, solves its goals from one starting state, and
 //! compares every answer (and every expected variable value) with the case's expectation.
 
+use blaze_own::Int as _;
 use std::collections::{BTreeMap, HashMap};
 use std::format;
 use std::string::{String, ToString};
@@ -93,11 +94,11 @@ pub fn run_text_with<T: Tys>(
                 }
             }
             Ok(Err(e)) => {
-                report.goals += case.goals.len() as u32;
+                report.goals += case.goals.len().truncate_to::<u32>();
                 report.failures.push(format!("{file}:{}: case {} ({}): {e}", e.line, case.name, case.rule));
             }
             Err(p) => {
-                report.goals += case.goals.len() as u32;
+                report.goals += case.goals.len().truncate_to::<u32>();
                 let why = p
                     .downcast_ref::<String>()
                     .cloned()

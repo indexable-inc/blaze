@@ -38,7 +38,10 @@
 //!   variable gives the forced ambiguity that function falls back to.
 
 use blaze_hash::{FixedState, Set, SetOpts};
+use blaze_own::cap::Vec as CapVec;
 use blaze_own::{Alloc, Vec};
+
+use crate::guarded::guard;
 
 use crate::assembly::{AStep, BuiltinSource, Cand, Cx, Done, Merger, Rule as CandRule, Source, Step, Via};
 use crate::canon::RespId;
@@ -279,7 +282,8 @@ pub(crate) fn normalize<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, t: Ty) -> R
     if !cx.tys.flags(t).has(Flags::HAS_NON_RIGID_ALIAS) {
         return Ok(t);
     }
-    let mut goals: Vec<(Ty, Ty), Alloc<'_>> = Vec::new_in(cx.alloc);
+    let alloc = cx.alloc;
+    let mut goals = guard(CapVec::new(), alloc);
     let r = fold::fold(cx.tys, cx.scratch, t, |tys, x| {
         let f = tys.flags(x);
         if !f.has(Flags::HAS_NON_RIGID_ALIAS) {
@@ -290,10 +294,10 @@ pub(crate) fn normalize<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, t: Ty) -> R
         }
         let TyKind::Alias(Rigid::No, k, ..) = tys.kind(x) else { return Ok(None) };
         let v = tys.fresh(term_var_kind(k))?;
-        goals.push((x, v));
+        with alloc = alloc { goals.0.push((x, v)) };
         Ok(Some(v))
     })?;
-    for &(alias, term) in goals.iter() {
+    for &(alias, term) in goals.0.iter() {
         cx.add(GoalSource::Misc, Pred::Projection { alias, term });
     }
     Ok(r)
@@ -498,7 +502,9 @@ fn item_bounds<'c, T: Tys, F: Facts>(
     match kind {
         AliasKind::Opaque => {
             let op = cx.opaque(def)?;
-            u32::try_from(op.bounds.len()).map_err(|_| Stop::Error(SolveError::Limit(Limit::Walk)))?;
+            if u32::try_from(op.bounds.len()).is_err() {
+                return Err(Stop::Error(SolveError::Limit(Limit::Walk)));
+            }
             Ok((op.bounds, op.portable))
         }
         AliasKind::Projection => {
@@ -538,7 +544,7 @@ fn push_alias_bounds<T: Tys, F: Facts>(
                             if tr == trait_ && pol == polarity),
                         Want::Projection(item) => {
                             let Pred::Projection { alias, .. } = p else { continue };
-                            matches!(portable.nodes.get(alias.0 as usize), Some(TyKind::Alias(_, _, d2, _)) if *d2 == item)
+                            matches!(portable.nodes.get(crate::index(alias.0)), Some(TyKind::Alias(_, _, d2, _)) if *d2 == item)
                         }
                     };
                     if !wanted {
@@ -860,25 +866,26 @@ const MOST_REVEALING_PAIRS: u32 = 1 << 16;
 ///
 /// `false`: not equal; the caller's probe rolls back what bound.
 fn eq_revealing<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, term: Ty, alias: Ty, value: Ty) -> Result<bool, Stop> {
-    let mut work: Vec<(Ty, Ty), Alloc<'_>> = Vec::with_capacity_in(16, cx.alloc);
+    let alloc = cx.alloc;
+    let mut work = guard(with alloc = alloc { CapVec::with_capacity(16) }, alloc);
     let mut assumed: Set<(Ty, Ty), FixedState, Alloc<'_>> =
         Set::new(SetOpts { hasher: FixedState, alloc: cx.alloc, capacity: Some(8) });
-    let mut unfolding = Vec::with_capacity_in(8, cx.alloc);
+    let mut unfolding = guard(with alloc = alloc { CapVec::with_capacity(8) }, alloc);
     let mut seen_a: Set<Ty, FixedState, Alloc<'_>> =
         Set::new(SetOpts { hasher: FixedState, alloc: cx.alloc, capacity: Some(4) });
     let mut seen_b: Set<Ty, FixedState, Alloc<'_>> =
         Set::new(SetOpts { hasher: FixedState, alloc: cx.alloc, capacity: Some(4) });
-    work.push((term, value));
+    with alloc = alloc { work.0.push((term, value)) };
     let mut pairs = 0u32;
-    while let Some((mut a, mut b)) = work.pop() {
-        unfolding.clear();
+    while let Some((mut a, mut b)) = work.0.pop() {
+        unfolding.0.clear();
         seen_a.clear();
         seen_b.clear();
         if pairs == 0 {
             // The caller already unfolded the right side once.
             let rterm = cx.resolve(term);
             let ralias = cx.resolve(alias);
-            unfolding.push((rterm, ralias));
+            with alloc = alloc { unfolding.0.push((rterm, ralias)) };
             seen_b.insert(ralias);
         }
         loop {
@@ -911,13 +918,13 @@ fn eq_revealing<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, term: Ty, alias: Ty
             if oa || ob {
                 if oa && !seen_a.contains(&a) {
                     seen_a.insert(a);
-                    unfolding.push((a, b));
+                    with alloc = alloc { unfolding.0.push((a, b)) };
                     a = reveal_one(cx, a)?;
                     continue;
                 }
                 if ob && !seen_b.contains(&b) {
                     seen_b.insert(b);
-                    unfolding.push((a, b));
+                    with alloc = alloc { unfolding.0.push((a, b)) };
                     b = reveal_one(cx, b)?;
                     continue;
                 }
@@ -938,7 +945,7 @@ fn eq_revealing<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, term: Ty, alias: Ty
             // A matched constructor guards both the alias pairs and this pair.
             assumed.insert((a, b));
             // Only a matching constructor guards the recursive hypotheses.
-            for &pair in unfolding.iter() {
+            for &pair in unfolding.0.iter() {
                 assumed.insert(pair);
             }
             let left = children(ka);
@@ -946,9 +953,9 @@ fn eq_revealing<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, term: Ty, alias: Ty
             // Every pending sibling will cost at least one pair. Bound wide
             // lists before allocating or reading them, even on a shared DAG.
             if let Children::List(l) | Children::ListThen(l, _) = left {
-                let remaining = (MOST_REVEALING_PAIRS - pairs) as usize;
-                let pending = work.len() + usize::from(matches!(left, Children::ListThen(..)));
-                if pending > remaining || l.len as usize > remaining - pending {
+                let remaining = crate::index(MOST_REVEALING_PAIRS - pairs);
+                let pending = work.0.len() + usize::from(matches!(left, Children::ListThen(..)));
+                if pending > remaining || crate::index(l.len) > remaining - pending {
                     return Err(Stop::Error(SolveError::Limit(Limit::Walk)));
                 }
             }
@@ -958,25 +965,25 @@ fn eq_revealing<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, term: Ty, alias: Ty
                 }
                 Children::One(x) => {
                     let Children::One(y) = right else { return Ok(false) };
-                    work.push((x, y));
+                    with alloc = alloc { work.0.push((x, y)) };
                 }
                 Children::Two(x1, x2) => {
                     let Children::Two(y1, y2) = right else { return Ok(false) };
-                    work.push((x1, y1));
-                    work.push((x2, y2));
+                    with alloc = alloc { work.0.push((x1, y1)) };
+                    with alloc = alloc { work.0.push((x2, y2)) };
                 }
                 Children::List(l) => {
                     let Children::List(m) = right else { return Ok(false) };
                     for i in 0..l.len {
-                        work.push((cx.arg(l, i), cx.arg(m, i)));
+                        with alloc = alloc { work.0.push((cx.arg(l, i), cx.arg(m, i))) };
                     }
                 }
                 Children::ListThen(l, x) => {
                     let Children::ListThen(m, y) = right else { return Ok(false) };
                     for i in 0..l.len {
-                        work.push((cx.arg(l, i), cx.arg(m, i)));
+                        with alloc = alloc { work.0.push((cx.arg(l, i), cx.arg(m, i))) };
                     }
-                    work.push((x, y));
+                    with alloc = alloc { work.0.push((x, y)) };
                 }
             }
             break;
@@ -1037,7 +1044,7 @@ fn same_head(a: TyKind, b: TyKind) -> bool {
 /// related, the self type the normalized one), then its term against the goal's.
 fn step_env<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &mut Cand, i: u32) -> Result<Step, Stop> {
     let (alias, term) = nt_goal(cx)?;
-    let Some(&cl) = cx.env.get(i as usize) else { return Err(malformed()) };
+    let Some(&cl) = cx.env.get(crate::index(i)) else { return Err(malformed()) };
     let Pred::Projection { alias: ca, term: ct } = cl.pred else { return Ok(Step::No) };
     // `instantiate_binder_with_infer`.
     let (ca, ct) = if cl.bound > 0 {
@@ -1064,7 +1071,7 @@ fn step_bound<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &mut Cand, self
         return Err(malformed());
     }
     let (bounds, portable) = item_bounds(cx, lk, ld, largs)?;
-    let p = *bounds.get(cand.n as usize).ok_or_else(malformed)?;
+    let p = *bounds.get(crate::index(cand.n)).ok_or_else(malformed)?;
     let p = cx.import_alias_bound(ld, cand.n, portable, p, largs)?;
     match cx.goal.pred {
         Pred::Trait { trait_, args, polarity } => {
@@ -1471,9 +1478,10 @@ goal <u32 as Example>::A == u8 => no
             term = tys.mk(TyKind::Tuple(a)).unwrap();
             value = tys.mk(TyKind::Tuple(b)).unwrap();
         }
+        let mut added = guard(CapVec::new(), alloc);
         let mut cx = Cx {
             tys: &mut tys, ask: Ask::new(&world), reads: &mut ReadLog::new_in(alloc),
-            added: &mut Vec::new_in(alloc), deferred: &mut Vec::new_in(alloc),
+            added: &mut added.0, deferred: &mut Vec::new_in(alloc),
             scratch: &mut fold::Scratch::new_in(alloc), langs: &mut Langs::new(),
             universe: &mut 0, via: Via::None, env: &[], mode: TypingMode::PostAnalysis, alloc,
             goal: Goal { env: EnvId(0), pred: Pred::Projection { alias, term }, bound: 0 },

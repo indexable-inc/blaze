@@ -149,8 +149,10 @@ fn tile_annotation(
     layout: CuteLayout,
     elem_bytes: u32,
 ) -> Result<CuteTileAnnotation, LowerGpuError> {
-    let shared_bytes = u32::try_from(layout.span_elems())
-        .map_err(|_| LowerGpuError::InvalidKernel)?
+    let Ok(span) = u32::try_from(layout.span_elems()) else {
+        return Err(LowerGpuError::InvalidKernel);
+    };
+    let shared_bytes = span
         .checked_mul(elem_bytes)
         .ok_or(LowerGpuError::InvalidKernel)?;
     let mut annotation = CuteLayoutAnnotation { rank: layout.rank, shape: [1; 4], stride: [0; 4] };
@@ -176,7 +178,10 @@ fn tile_annotation(
 
 // Require exactly the declared parameter or result arity before wiring an AIR edge.
 fn air_values<const N: usize>(values: &[ValId]) -> Result<[ValId; N], LowerGpuError> {
-    values.try_into().map_err(|_| LowerGpuError::InvalidKernel)
+    match values.try_into() {
+        Ok(array) => Ok(array),
+        Err(_) => Err(LowerGpuError::InvalidKernel),
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -535,9 +540,11 @@ pub fn lower_bound_kernel_to_gpu_air(
     let [acc_next] = air_values::<1>(m.node_outputs(acc_next_n))?;
 
     let mut body_nodes = FixedVec::<NodeId, 7>::new();
-    body_nodes
+    let Ok(()) = body_nodes
         .try_extend(read_swizzle_nodes.into_iter().flatten().chain([ld_ka, ld_kb, prod_n, acc_next_n]))
-        .map_err(|_| LowerGpuError::InvalidKernel)?;
+    else {
+        return Err(LowerGpuError::InvalidKernel);
+    };
     m.seal_region(for_body, body_nodes.as_slice(), &[acc_next, loop_s2]);
     // Failed pool appends leave invalid ranges, which the AIR readers expose as empty slices.
     if m.region_nodes(for_body).len() != body_nodes.len() || m.region_results(for_body).len() != 2 {
@@ -599,7 +606,7 @@ pub fn lower_bound_kernel_to_gpu_air(
     let [s9] = air_values::<1>(m.node_outputs(st_c))?;
 
     let mut root_nodes = FixedVec::<NodeId, 21>::new();
-    root_nodes
+    let Ok(()) = root_nodes
         .try_extend(
             [gid_n, lid_n]
                 .into_iter()
@@ -610,7 +617,9 @@ pub fn lower_bound_kernel_to_gpu_air(
                     bar2, scaled_n, st_c,
                 ]),
         )
-        .map_err(|_| LowerGpuError::InvalidKernel)?;
+    else {
+        return Err(LowerGpuError::InvalidKernel);
+    };
     m.seal_region(root, root_nodes.as_slice(), &[s9]);
     if m.region_nodes(root).len() != root_nodes.len() || m.region_results(root).len() != 1 {
         return Err(LowerGpuError::Safety(GpuAirVerifyError::InvalidTypeOrTable {

@@ -16,6 +16,7 @@
 //! The oracle is a model: a term drawn as a small tree, and its variables renumbered by first
 //! occurrence, printed. Two terms are equal up to renaming when the printings are equal.
 
+use blaze_own::Int as _;
 use std::boxed::Box;
 use std::format;
 use std::string::String;
@@ -59,7 +60,7 @@ fn draw(tape: &Tape, depth: u32, nvars: usize) -> M {
             M::Tuple((0..n).map(|_| draw(tape, depth - 1, nvars)).collect())
         }
         2 => {
-            let d = tape.index(3, "adt") as u8;
+            let d = tape.index(3, "adt").truncate_to::<u8>();
             let n = tape.index(3, "adt arity");
             M::Adt(d, (0..n).map(|_| draw(tape, depth - 1, nvars)).collect())
         }

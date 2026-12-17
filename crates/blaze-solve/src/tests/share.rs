@@ -97,7 +97,7 @@ impl<T: Tys> Source<T> for Body<'_> {
         false
     }
     fn goals(&self) -> Option<&dyn GoalShare> {
-        self.table.map(|t| t as &dyn GoalShare)
+        self.table.map(|t| -> &dyn GoalShare { t })
     }
 }
 
@@ -158,7 +158,7 @@ fn bodies(world: &World, f: &crate::testing::parse::FileA, table: Option<&Table>
         }
         let mut scratch: blaze_own::Vec<Read, Alloc<'static>> = blaze_own::Vec::new_in(alloc);
         let env = solver.env(&mut tys, world, &env_cl, &mut scratch).map_err(|s| format!("the env: {s:?}"))?;
-        let [c]: [Clause; 1] = cl.try_into().map_err(|_| format!("line {}: a goal is one predicate", g.line))?;
+        let [c] = cl.as_slice() else { return Err(format!("line {}: a goal is one predicate", g.line)) };
         let mut reads: blaze_own::Vec<Read, Alloc<'static>> = blaze_own::Vec::new_in(alloc);
         let mut src = Body { world, table };
         let answer = solver
@@ -266,7 +266,7 @@ fn share_two_bodies_solve_once() {
     assert!(sum(&got, |s| s.shared_puts) >= 1, "{got:?}");
     assert_eq!(got[1].stats.frames, 0, "the second body solved nothing: {:?}", got[1].stats);
     assert!(got[0].stats.frames > 0, "{:?}", got[0].stats);
-    assert_eq!(table.len() as u64, sum(&got, |s| s.shared_puts));
+    assert_eq!(crate::len64(table.len()), sum(&got, |s| s.shared_puts));
     assert_eq!(sum(&got, |s| s.shared_refused_scope), 0);
 }
 
@@ -320,7 +320,7 @@ fn share_audit_passes_on_nested() {
     // bodies over one table, the first forward (it puts), the second reversed (it takes).
     let text = super::cost::nested_text();
     let plain = run(&text, None, false);
-    let n = plain.len() as u64;
+    let n = crate::len64(plain.len());
     for audit in [false, true] {
         let table = Table::new(ShareOpts { audit, ..ShareOpts::default() });
         let first = run(&text, Some(&table), false);

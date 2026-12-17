@@ -25,7 +25,18 @@ impl<const N: usize> SmallStr<N> {
 
     fn as_str(&self) -> IrResult<&str> {
         let bytes = self.buf.get(..self.len).ok_or("invalid GPU IR text length")?;
-        core::str::from_utf8(bytes).map_err(|_| "invalid GPU IR text")
+        match core::str::from_utf8(bytes) {
+            Ok(text) => Ok(text),
+            Err(error) if error.error_len().is_none() => Err("incomplete GPU IR UTF-8 sequence"),
+            Err(_) => Err("invalid GPU IR text"),
+        }
+    }
+
+    fn append(&mut self, args: core::fmt::Arguments<'_>) -> IrResult<()> {
+        match self.write_fmt(args) {
+            Ok(()) => Ok(()),
+            Err(core::fmt::Error) => Err("GPU IR text limit exceeded"),
+        }
     }
 }
 
@@ -68,7 +79,9 @@ impl<const N: usize> TokBuf<N> {
             if items.len() == N {
                 return Err("GPU IR token limit exceeded");
             }
-            items.try_reserve(1).map_err(|_| "cannot allocate GPU IR tokens")?;
+            if let Err(_) = items.try_reserve(1) {
+                return Err("cannot allocate GPU IR tokens");
+            }
             items.push(tt);
         }
         Ok(Self { len: items.len(), items })
@@ -211,7 +224,7 @@ fn lower_field_ir_ty(
                     if semi == 0 || semi + 1 >= inner.len {
                         return Err("expected fixed-size array `[T; N]` with element type and length");
                     }
-                    let len = parse_array_len_u32_ts(&inner, semi + 1, inner.len, span)
+                    let len = parse_array_len_u32_ts(&inner, semi + 1, inner.len, span)?
                         .ok_or("invalid array length")?;
                     put(&mut arr_lens, depth, len, "fixed array nesting exceeds max depth 8")?;
                     depth += 1;
@@ -237,7 +250,7 @@ fn lower_field_ir_ty(
             match cur.get(k) {
                 Some(TokenTree::Ident(tid)) => {
                     ty_str = SmallStr::new();
-                    write!(ty_str, "{tid}").map_err(|_| "GPU IR text limit exceeded")?;
+                    ty_str.append(format_args!("{tid}"))?;
                 }
                 Some(TokenTree::Punct(p)) if p.as_char() == ':' => {}
                 Some(TokenTree::Group(_) | TokenTree::Literal(_) | TokenTree::Punct(_)) | None => {
@@ -280,7 +293,7 @@ fn shader_struct(parsed: super::ParsedStruct) -> Result<TokenStream, super::Erro
     let span = name_id.span();
     let error = |message: &str| super::Error::new(span, message);
     let mut name_str = SmallStr::<64>::new();
-    write!(name_str, "{name_id}").map_err(|_| error("GPU IR text limit exceeded"))?;
+    name_str.append(format_args!("{name_id}")).map_err(error)?;
     if parsed.generic_span.is_some() || !super::supported_repr(&parsed.attrs, false) {
         return Err(error("#[derive(gpu::ShaderStruct)] requires a non-generic #[repr(C)] struct"));
     }
@@ -298,7 +311,7 @@ fn shader_struct(parsed: super::ParsedStruct) -> Result<TokenStream, super::Erro
             format!("#[derive(gpu::ShaderStruct)] {name_id}::{fname}: {reason}"),
         );
         let mut fn_str = SmallStr::<64>::new();
-        write!(fn_str, "{fname}").map_err(|_| field_error("GPU IR text limit exceeded"))?;
+        fn_str.append(format_args!("{fname}")).map_err(field_error)?;
         let ty_ts = lower_field_ir_ty(field.ty.into_iter().collect(), fname.span()).map_err(field_error)?;
         p_path(&mut fields_arr, &["gpu", "emit", "IrField"], fname.span());
         let mut body = TokenStream::new();
@@ -348,7 +361,7 @@ pub(crate) fn emit_ir_body_const(
     let mut vs_out = SmallStr::<80>::new();
     let vs_ref = match vertex_fn_name {
         Some(n) => {
-            write!(vs_out, "{n}_out").map_err(|_| "GPU IR text limit exceeded")?;
+            vs_out.append(format_args!("{n}_out"))?;
             Some(vs_out.as_str()?)
         }
         None => None,
@@ -386,7 +399,7 @@ fn helper(mut out: TokenStream, parsed: super::ParsedFn) -> IrResult<TokenStream
     let name_id = parsed.name;
     let span = name_id.span();
     let mut fn_name = SmallStr::<64>::new();
-    write!(fn_name, "{name_id}").map_err(|_| "GPU IR text limit exceeded")?;
+    fn_name.append(format_args!("{name_id}"))?;
 
     // A scan for the last identifier silently turned array parameters into
     // Void and references into by-value parameters. Lower the entire type.
@@ -671,7 +684,7 @@ fn lower_block(
                 let mut var_name = SmallStr::<64>::new();
                 let mut sp = root_span;
                 if let Some(TokenTree::Ident(id)) = f.toks.get(cur) {
-                    write!(var_name, "{id}").map_err(|_| "GPU IR text limit exceeded")?;
+                    var_name.append(format_args!("{id}"))?;
                     sp = id.span();
                     cur += 1;
                 }
@@ -685,7 +698,7 @@ fn lower_block(
                     while cur < f.toks.len && !is_p(f.toks.get(cur), '=') && !is_p(f.toks.get(cur), ';') {
                         if let Some(TokenTree::Ident(tid)) = f.toks.get(cur) {
                             tname = SmallStr::new();
-                            write!(tname, "{tid}").map_err(|_| "GPU IR text limit exceeded")?;
+                            tname.append(format_args!("{tid}"))?;
                         }
                         cur += 1;
                     }
@@ -795,7 +808,7 @@ fn lower_block(
                 let sp = f.toks.get(p).map_or(root_span, TokenTree::span);
                 let mut vname = SmallStr::<64>::new();
                 if let Some(TokenTree::Ident(vid)) = f.toks.get(p + 1) {
-                    write!(vname, "{vid}").map_err(|_| "GPU IR text limit exceeded")?;
+                    vname.append(format_args!("{vid}"))?;
                 }
                 // `for v in start..end { ... }`
                 let mut cur = p + 2;
@@ -852,9 +865,9 @@ fn lower_block(
                 let next_pos = if is_p(f.toks.get(cur + 1), ';') { cur + 2 } else { cur + 1 };
                 let mut scrut_var = SmallStr::<64>::new();
                 if let (true, Some(TokenTree::Ident(id))) = (cur == p + 2, f.toks.get(p + 1)) {
-                    write!(scrut_var, "{id}").map_err(|_| "GPU IR text limit exceeded")?;
+                    scrut_var.append(format_args!("{id}"))?;
                 } else {
-                    write!(scrut_var, "_m{match_counter}").map_err(|_| "GPU IR text limit exceeded")?;
+                    scrut_var.append(format_args!("_m{match_counter}"))?;
                     match_counter = match_counter.checked_add(1).ok_or("GPU IR match counter overflow")?;
                     let scrut_expr = lower_expr_range(&f.toks, p + 1, cur, sp)?;
                     emit_let_stmt(&mut f.out, scrut_var.as_str()?, None, false, scrut_expr, sp);
@@ -1130,43 +1143,36 @@ fn parse_array_len_u32_ts<const N: usize>(
     start: usize,
     end: usize,
     span: Span,
-) -> Option<TokenStream> {
+) -> IrResult<Option<TokenStream>> {
     if start >= end {
-        return None;
+        return Ok(None);
     }
-    // Keep Rust's usize context and reject lengths outside the IR
-    // domain before narrowing. A cast alone can silently wrap.
-    let mut checked = TokenStream::new();
-    p_ident(&mut checked, "let", span);
-    p_ident(&mut checked, "__gpu_len", span);
-    p_punct(&mut checked, ':', Spacing::Alone, span);
-    p_path(&mut checked, &["core", "primitive", "usize"], span);
-    p_punct(&mut checked, '=', Spacing::Alone, span);
-    // Preserve raw identifiers and spans in the caller's const expression.
-    checked.extend(toks.items.get(start..end)?.iter().cloned());
-    p_punct(&mut checked, ';', Spacing::Alone, span);
-    p_path(&mut checked, &["core", "assert"], span);
-    p_punct(&mut checked, '!', Spacing::Alone, span);
-    let mut fits = TokenStream::new();
-    p_ident(&mut fits, "__gpu_len", span);
-    p_punct(&mut fits, '>', Spacing::Alone, span);
-    fits.extend([TokenTree::Literal(Literal::usize_unsuffixed(0))]);
-    p_punct(&mut fits, '&', Spacing::Joint, span);
-    p_punct(&mut fits, '&', Spacing::Alone, span);
-    p_ident(&mut fits, "__gpu_len", span);
-    p_punct(&mut fits, '<', Spacing::Joint, span);
-    p_punct(&mut fits, '=', Spacing::Alone, span);
-    p_path(&mut fits, &["core", "primitive", "u32", "MAX"], span);
-    p_ident(&mut fits, "as", span);
-    p_path(&mut fits, &["core", "primitive", "usize"], span);
-    p_group(&mut checked, Delimiter::Parenthesis, fits, span);
-    p_punct(&mut checked, ';', Spacing::Alone, span);
-    p_ident(&mut checked, "__gpu_len", span);
-    p_ident(&mut checked, "as", span);
-    p_path(&mut checked, &["core", "primitive", "u32"], span);
+    let expr = toks.items.get(start..end).ok_or("invalid GPU array length range")?;
+    // Parse only fixed scaffolding. Splice the caller's original expression tokens
+    // unchanged, including their hygiene and raw identifiers.
+    let Ok(mut checked) = "let __gpu_len: ::core::primitive::usize =".parse::<TokenStream>() else {
+        return Err("cannot emit GPU array length binding");
+    };
+    checked.extend(expr.iter().cloned());
+    // TryFrom is not const. Validate the bit width before taking the low bytes.
+    // A 16-bit usize provides only the first two bytes.
+    let Ok(narrow) = "
+        ;
+        ::core::assert!(__gpu_len > 0 && __gpu_len.ilog2() < 32);
+        let [__gpu_a, __gpu_b, __gpu_high @ ..] = __gpu_len.to_le_bytes();
+        let [__gpu_c, __gpu_d] = if let [__gpu_x, __gpu_y, ..] = __gpu_high.as_slice() {
+            [*__gpu_x, *__gpu_y]
+        } else {
+            [0, 0]
+        };
+        ::core::primitive::u32::from_le_bytes([__gpu_a, __gpu_b, __gpu_c, __gpu_d])
+    ".parse::<TokenStream>() else {
+        return Err("cannot emit checked GPU array length");
+    };
+    checked.extend(narrow);
     let mut len_ts = TokenStream::new();
     p_group(&mut len_ts, Delimiter::Brace, checked, span);
-    Some(len_ts)
+    Ok(Some(len_ts))
 }
 
 /// Recognizes workgroup shared SRAM declarations:
@@ -1250,13 +1256,13 @@ fn try_emit_workgroup_shared<const N: usize>(
         while t < cpos {
             if let Some(TokenTree::Ident(tid)) = toks.get(t) {
                 elem_ty_name = SmallStr::new();
-                write!(elem_ty_name, "{tid}").map_err(|_| "GPU IR text limit exceeded")?;
+                elem_ty_name.append(format_args!("{tid}"))?;
             }
             t += 1;
         }
         // A trailing generic separator is not part of the length expression.
         let len_end = if is_p(toks.get(close_pos - 1), ',') { close_pos - 1 } else { close_pos };
-        len_ts_opt = parse_array_len_u32_ts(toks, cpos + 1, len_end, span);
+        len_ts_opt = parse_array_len_u32_ts(toks, cpos + 1, len_end, span)?;
     } else if k == expr_end - 1 && ty_end == ty_start + 1 {
         // Type annotation `: [T; N]`
         let Some(TokenTree::Group(bg)) = toks.get(ty_start) else {
@@ -1282,11 +1288,11 @@ fn try_emit_workgroup_shared<const N: usize>(
         while t < spos {
             if let Some(TokenTree::Ident(tid)) = inner.get(t) {
                 elem_ty_name = SmallStr::new();
-                write!(elem_ty_name, "{tid}").map_err(|_| "GPU IR text limit exceeded")?;
+                elem_ty_name.append(format_args!("{tid}"))?;
             }
             t += 1;
         }
-        len_ts_opt = parse_array_len_u32_ts(&inner, spos + 1, inner.len, span);
+        len_ts_opt = parse_array_len_u32_ts(&inner, spos + 1, inner.len, span)?;
     } else {
         return Ok(false);
     }
@@ -1356,7 +1362,7 @@ fn try_emit_raw_out_write<const N: usize>(
         return Ok(false);
     }
     let mut buf_name = SmallStr::<64>::new();
-    write!(buf_name, "{buf_id}").map_err(|_| "GPU IR text limit exceeded")?;
+    buf_name.append(format_args!("{buf_id}"))?;
     let idx_e = lower_expr_range(&atoks, 0, cpos, span)?;
     let val_e = lower_expr_range(&atoks, cpos + 1, alen, span)?;
     let target = mk_index(mk_var(buf_name.as_str()?, span), idx_e, span);
@@ -1399,7 +1405,7 @@ fn emit_return_stmt<const N: usize>(
                 while i < ftoks.len {
                     if let Some(TokenTree::Ident(fid)) = ftoks.get(i) {
                         let mut fname = SmallStr::<64>::new();
-                        write!(fname, "{fid}").map_err(|_| "GPU IR text limit exceeded")?;
+                        fname.append(format_args!("{fid}"))?;
                         if is_p(ftoks.get(i + 1), ':') && !is_jp(ftoks.get(i + 1), ':') {
                             let mut j = i + 2;
                             while j < ftoks.len && !is_p(ftoks.get(j), ',') {
@@ -1895,7 +1901,7 @@ fn lower_expr_range<const N: usize>(src: &TokBuf<N>, start: usize, end: usize, r
                     }
                 } else if let Some(TokenTree::Literal(lit)) = f.toks.get(p) {
                     let mut ls = SmallStr::<64>::new();
-                    write!(ls, "{lit}").map_err(|_| "GPU IR text limit exceeded")?;
+                    ls.append(format_args!("{lit}"))?;
                     let raw = ls.as_str()?;
                     // Keep the sign inside LitI32 so -2147483648i32 does not
                     // require a separately representable positive operand.
@@ -1906,7 +1912,7 @@ fn lower_expr_range<const N: usize>(src: &TokBuf<N>, start: usize, end: usize, r
                         && !is_float_literal(raw);
                     if negate {
                         f.olen -= 1;
-                        let _ = take(&mut f.ops, f.olen)?;
+                        take(&mut f.ops, f.olen)?;
                     }
                     let expr = lower_literal(lit, raw, negate, sp);
                     f.push_val(expr)?;
@@ -1914,13 +1920,13 @@ fn lower_expr_range<const N: usize>(src: &TokBuf<N>, start: usize, end: usize, r
                     f.pos = p + 1;
                 } else if let Some(TokenTree::Ident(id)) = f.toks.get(p) {
                     let mut name = SmallStr::<64>::new();
-                    write!(name, "{id}").map_err(|_| "GPU IR text limit exceeded")?;
+                    name.append(format_args!("{id}"))?;
                     // Handle path `Vec4::splat(...)` or `gpu::math::foo(...)`
                     let mut cur = p + 1;
                     while is_jp(f.toks.get(cur), ':') && is_p(f.toks.get(cur + 1), ':') {
                         if let Some(TokenTree::Ident(seg)) = f.toks.get(cur + 2) {
                             let mut combined = SmallStr::<64>::new();
-                            write!(combined, "{}::{}", name.as_str()?, seg).map_err(|_| "GPU IR text limit exceeded")?;
+                            combined.append(format_args!("{}::{}", name.as_str()?, seg))?;
                             name = combined;
                             cur += 3;
                         } else {
@@ -1963,7 +1969,9 @@ fn lower_expr_range<const N: usize>(src: &TokBuf<N>, start: usize, end: usize, r
                         } else if cg.delimiter() == Delimiter::Brace && !is_non_struct_keyword(name.as_str()?) {
                             let short = name.as_str()?.rsplit("::").next().unwrap_or(name.as_str()?);
                             let mut ty_name = SmallStr::<64>::new();
-                            ty_name.write_str(short).map_err(|_| "GPU IR type name too long")?;
+                            if let Err(core::fmt::Error) = ty_name.write_str(short) {
+                                return Err("GPU IR type name too long");
+                            }
                             let args_stream = extract_struct_lit_args(cg.stream(), sp)?;
                             let buf = TokBuf::<512>::from_stream(args_stream)?;
                             let blen = buf.len;
@@ -1999,7 +2007,7 @@ fn lower_expr_range<const N: usize>(src: &TokBuf<N>, start: usize, end: usize, r
                     if let Some(TokenTree::Literal(lit)) = f.toks.get(p + 1) {
                         // `.0` on `Flat<T>` / `Linear<T>` -> transparent unwrap!
                         let mut ls = SmallStr::<16>::new();
-                        write!(ls, "{lit}").map_err(|_| "GPU IR text limit exceeded")?;
+                        ls.append(format_args!("{lit}"))?;
                         require_transparent_projection(ls.as_str()?)?;
                         f.pos = p + 2;
                         continue;
@@ -2007,7 +2015,7 @@ fn lower_expr_range<const N: usize>(src: &TokBuf<N>, start: usize, end: usize, r
                     if let Some(TokenTree::Ident(mid)) = f.toks.get(p + 1) {
                         let mspan = mid.span();
                         let mut mname = SmallStr::<64>::new();
-                        write!(mname, "{mid}").map_err(|_| "GPU IR text limit exceeded")?;
+                        mname.append(format_args!("{mid}"))?;
                         let mg_stream = match f.toks.get(p + 2) {
                             Some(TokenTree::Group(mg)) if mg.delimiter() == Delimiter::Parenthesis => {
                                 Some(mg.stream())
@@ -2054,7 +2062,7 @@ fn lower_expr_range<const N: usize>(src: &TokBuf<N>, start: usize, end: usize, r
                     let cast_ty = match f.toks.get(p + 1) {
                         Some(TokenTree::Ident(tid)) => {
                             let mut tname = SmallStr::<32>::new();
-                            write!(tname, "{tid}").map_err(|_| "GPU IR text limit exceeded")?;
+                            tname.append(format_args!("{tid}"))?;
                             Some(tname)
                         }
                         Some(TokenTree::Group(_) | TokenTree::Literal(_) | TokenTree::Punct(_)) | None => None,
@@ -2126,7 +2134,7 @@ fn check_literal_rhs<const N: usize>(
         return Ok(());
     }
     let mut raw = SmallStr::<64>::new();
-    write!(raw, "{lit}").map_err(|_| "GPU IR text limit exceeded")?;
+    raw.append(format_args!("{lit}"))?;
     check_integer_operand(op, raw.as_str()?, negative)
 }
 
@@ -2144,8 +2152,9 @@ fn check_integer_operand(op: &str, raw: &str, negative: bool) -> IrResult<()> {
     } else {
         (10, digits)
     };
-    let value = u32::from_str_radix(&digits.replace('_', ""), radix)
-        .map_err(|_| "expected a 32-bit integer GPU IR operand")?;
+    let Ok(value) = u32::from_str_radix(&digits.replace('_', ""), radix) else {
+        return Err("expected a 32-bit integer GPU IR operand");
+    };
     match op {
         "Div" | "Rem" if value == 0 => Err("GPU IR integer division or remainder by zero"),
         "Shl" | "Shr" if value >= 32 || (negative && value != 0) => Err("GPU IR shift count must be in 0..32"),
@@ -2230,6 +2239,10 @@ fn finalize_call(
     span: Span,
 ) -> IrResult<TokenStream> {
     if argc == 1 {
+        // GPU indices stay u32 when the host widens them for slice indexing.
+        if callee == "crate::usize_from_u32" {
+            return take(args, 0);
+        }
         if let Some((ty, lanes)) = splat_type(callee) {
             return Ok(mk_construct(ty, repeat_arg(take(args, 0)?, lanes, span), span));
         }

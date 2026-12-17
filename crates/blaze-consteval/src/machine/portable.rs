@@ -4,10 +4,12 @@
 use core::alloc::Allocator;
 
 use blaze_hash::HashMap;
-use blaze_own::Vec;
+use blaze_own::{Alloc, AllocFailure, Erased, cap};
+
+use super::{scratch_failure, scratch_vec};
 use blaze_ty::unified::{ConstValId, InternPool, MonoKeyId, PoolTyId};
 use blaze_typeck::infer::item_key;
-use blaze_typeck::{IntTy, ItemKey, List, PNode, PTy, PTys, UintTy};
+use blaze_typeck::{FloatTy, IntTy, ItemKey, List, Mutbl, PNode, PTy, PTys, UintTy};
 
 use crate::Limits;
 use crate::error::Refusal;
@@ -108,10 +110,11 @@ pub(super) fn intern_portable_args<A: Allocator + Copy>(
     let mut fuel = Limits::DEFAULT.steps.checked_sub(u64::from(args.len))
         .ok_or(Refusal::StepLimit { limit: Limits::DEFAULT.steps })?;
     let args = tys.list_at(args.range()).ok_or(Refusal::Malformed { what: "arguments past the ground table" })?;
-    let alloc = *imports.allocator();
-    let mut types = Vec::new_in(alloc);
-    let mut values = Vec::new_in(alloc);
-    let mut order = Vec::new_in(alloc);
+    let storage = Erased::new(*imports.allocator());
+    let alloc = storage.handle();
+    let mut types = scratch_vec(alloc);
+    let mut values = scratch_vec(alloc);
+    let mut order = scratch_vec(alloc);
     for (i, &arg) in args.iter().enumerate() {
         let value = match node(tys, arg)? {
             PNode::ConstValue { ty, bits } => {
@@ -134,16 +137,18 @@ pub(super) fn intern_portable_args<A: Allocator + Copy>(
             | PNode::Coroutine { .. } | PNode::Param(_) | PNode::Alias { .. } | PNode::Opaque(_, _)
             | PNode::Infer | PNode::Error | PNode::Dynamic(_) | PNode::ExTrait(_, _)
             | PNode::ExProj { .. } | PNode::ExAuto(_) | PNode::Foreign(_) => {
-                types.push(import_ty(pool, tys, arg, imports, &mut fuel)?);
+                let id = import_ty(pool, tys, arg, imports, &mut fuel)?;
+                with alloc = alloc { types.try_push(id).map_err(|error| scratch_failure(error.why))?; }
                 continue;
             }
         };
         if order.is_empty() {
-            order.resize(args.len() / 32 + usize::from(args.len() % 32 != 0), 0u32);
+            let words = args.len() / 32 + usize::from(args.len() % 32 != 0);
+            with alloc = alloc { order.try_resize(words, 0u32).map_err(scratch_failure)?; }
         }
         let word = order.get_mut(i / 32).ok_or(Refusal::Malformed { what: "a short argument order bitmap" })?;
         *word |= 1u32 << (i % 32);
-        values.push(value);
+        with alloc = alloc { values.try_push(value).map_err(|error| scratch_failure(error.why))?; }
     }
     Ok(pool.intern_mono_key_pooled(item_key(item.0), &types, &values, &order))
 }
@@ -161,15 +166,31 @@ fn import_ty<A: Allocator + Copy>(
     if let Some(&id) = imports.get(&t) {
         return Ok(id);
     }
-    let alloc = *imports.allocator();
-    let mut stack: Vec<(PTy, Option<usize>), A> = Vec::new_in(alloc);
-    let mut children: Vec<PTy, A> = Vec::new_in(alloc);
-    let mut ids: Vec<PoolTyId, A> = Vec::new_in(alloc);
+    // children_of provides an infallible Extend sink. Queue edges directly
+    // on the traversal stack, retaining any initial allocation refusal.
+    struct Children<'a, 'b> {
+        stack: &'b mut cap::Vec<(PTy, Option<usize>)>,
+        alloc: Alloc<'a>,
+        status: core::result::Result<(), AllocFailure>,
+    }
+    impl Extend<PTy> for Children<'_, '_> {
+        fn extend<I: IntoIterator<Item = PTy>>(&mut self, items: I) {
+            if self.status.is_ok() {
+                self.status = with alloc = self.alloc {
+                    self.stack.try_extend_from_iter(items.into_iter().map(|child| (child, None)))
+                };
+            }
+        }
+    }
+    let storage = Erased::new(*imports.allocator());
+    let alloc = storage.handle();
+    let mut stack = scratch_vec::<(PTy, Option<usize>)>(alloc);
+    let mut ids = scratch_vec::<PoolTyId>(alloc);
     // A finish task replaces its ordered child results by the parent's ID.
-    stack.push((t, None));
+    with alloc = alloc { stack.try_push((t, None)).map_err(|error| scratch_failure(error.why))?; }
     while let Some((current, finish)) = stack.pop() {
         if let Some(&id) = imports.get(&current) {
-            ids.push(id);
+            with alloc = alloc { ids.try_push(id).map_err(|error| scratch_failure(error.why))?; }
             continue;
         }
         let (n, cost) = node_and_cost(tys, current)?;
@@ -177,15 +198,20 @@ fn import_ty<A: Allocator + Copy>(
             first
         } else {
             *fuel = fuel.checked_sub(cost).ok_or(Refusal::StepLimit { limit: Limits::DEFAULT.steps })?;
+            let start = stack.len();
+            let mut children = Children { stack: &mut stack, alloc, status: Ok(()) };
             tys.children_of(n, &mut children).map_err(|_| Refusal::Malformed { what: "an invalid ground type child list" })?;
-            if !children.is_empty() {
-                stack.push((current, Some(ids.len())));
-                while let Some(child) = children.pop() {
-                    if child >= current {
-                        return Err(Refusal::Malformed { what: "a ground type child out of order" });
-                    }
-                    stack.push((child, None));
+            children.status.map_err(scratch_failure)?;
+            if stack.len() != start {
+                with alloc = alloc {
+                    stack.try_push((current, Some(ids.len()))).map_err(|error| scratch_failure(error.why))?;
                 }
+                let pending = stack.get_mut(start..).ok_or(Refusal::Malformed { what: "missing ground type children" })?;
+                if pending.iter().any(|&(child, finish)| finish.is_none() && child >= current) {
+                    return Err(Refusal::Malformed { what: "a ground type child out of order" });
+                }
+                // Pop children in descriptor order before the parent's finish task.
+                pending.reverse();
                 continue;
             }
             ids.len()
@@ -196,7 +222,7 @@ fn import_ty<A: Allocator + Copy>(
             return Err(Refusal::Malformed { what: "a ground type imported twice" });
         }
         ids.truncate(first);
-        ids.push(id);
+        with alloc = alloc { ids.try_push(id).map_err(|error| scratch_failure(error.why))?; }
     }
     match ids.as_slice() {
         [root] => Ok(*root),
@@ -217,6 +243,7 @@ fn intern_node<A: Allocator + Copy>(
         let item = pool.intern_ty_item(item_key(item.0), args);
         pool.intern_ty_node(kind, &[item], data)
     }
+    let mutability = |m| match m { Mutbl::Not => 0, Mutbl::Mut => 1 };
     let words = |value: u64| {
         let [a, b, c, d, e, f, g, h] = value.to_le_bytes();
         [u32::from_le_bytes([a, b, c, d]), u32::from_le_bytes([e, f, g, h])]
@@ -226,12 +253,17 @@ fn intern_node<A: Allocator + Copy>(
         PNode::Char => pool.intern_ty_primitive(1),
         PNode::Int(i) => pool.intern_ty_node(2, children, &[i.code()]),
         PNode::Uint(u) => pool.intern_ty_node(3, children, &[u.code()]),
-        PNode::Float(f) => pool.intern_ty_node(4, children, &[f as u32]),
+        PNode::Float(f) => pool.intern_ty_node(4, children, &[match f {
+            FloatTy::F16 => 0,
+            FloatTy::F32 => 1,
+            FloatTy::F64 => 2,
+            FloatTy::F128 => 3,
+        }]),
         PNode::Str => pool.intern_ty_primitive(5),
         PNode::Never => pool.intern_ty_primitive(6),
         PNode::Tuple(_) => pool.intern_ty_node(7, children, &[]),
-        PNode::Ref(m, _) => pool.intern_ty_node(8, children, &[m as u32]),
-        PNode::Ptr(m, _) => pool.intern_ty_node(9, children, &[m as u32]),
+        PNode::Ref(m, _) => pool.intern_ty_node(8, children, &[mutability(m)]),
+        PNode::Ptr(m, _) => pool.intern_ty_node(9, children, &[mutability(m)]),
         PNode::Array(_, _) => pool.intern_ty_node(10, children, &[]),
         PNode::Slice(_) => pool.intern_ty_node(11, children, &[]),
         PNode::Adt(k, _) => nominal(pool, 12, k, children, &[]),

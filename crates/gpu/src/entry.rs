@@ -7,6 +7,7 @@
 //! like the parameter. The host binds through those; the device backend reads the same constants by
 //! const evaluation, so the two can't number differently.
 
+use crate::usize_from_u32;
 use crate::vec::{IVec2, IVec3, IVec4, UVec2, UVec3, UVec4, Vec2, Vec3, Vec4};
 use core::cell::Cell;
 use core::marker::PhantomData;
@@ -150,7 +151,7 @@ impl Slot {
     /// The index, for an API that takes a `usize` (Metal's `atIndex:`).
     #[inline]
     pub const fn index(self) -> usize {
-        self.index as usize
+        usize_from_u32(self.index)
     }
 }
 
@@ -745,7 +746,7 @@ impl Thread {
     #[inline]
     pub const fn local_index(&self, threads: UVec3) -> Option<usize> {
         match Self::linear_index(self.local, threads) {
-            Some(index) => Some(index as usize),
+            Some(index) => Some(usize_from_u32(index)),
             None => None,
         }
     }
@@ -810,10 +811,9 @@ impl<T: Pod> RawOut<T> {
     #[inline]
     pub fn from_slice(slice: &mut [T]) -> &Self {
         let cells = Cell::from_mut(slice).as_slice_of_cells();
-        let ptr = cells as *const [Cell<T>] as *const Self;
-        // SAFETY: RawOut is transparent over [Cell<T>]. The cast preserves the slice
-        // length, alignment and provenance, and the reborrow ends with the input borrow.
-        unsafe { &*ptr }
+        // SAFETY: RawOut is transparent over [Cell<T>], with identical slice metadata,
+        // alignment and validity. The shared reborrow retains the input lifetime.
+        unsafe { core::mem::transmute::<&[Cell<T>], &Self>(cells) }
     }
 
     /// How many `T`s the buffer holds.
@@ -891,7 +891,10 @@ impl<T: Pod> RawOut<T> {
 const fn resource_size<T: Pod>() -> u32 {
     let bytes = core::mem::size_of::<T>();
     // Zero is invalid for every resource kind and is rejected by entry validation.
-    if bytes > u32::MAX as usize { 0 } else { bytes as u32 }
+    let [a, b, c, d, 0, 0, 0, 0] = crate::u64_from_usize(bytes).to_le_bytes() else {
+        return 0;
+    };
+    u32::from_le_bytes([a, b, c, d])
 }
 
 impl<T: Pod> Param for &RawOut<T> {
@@ -1087,7 +1090,7 @@ impl Texture2d {
         let Some((offset, w, h)) = mip_prefix(self.width, self.height, level) else {
             return (0, 0, &[]);
         };
-        let Some(end) = (w as usize).checked_mul(h as usize).and_then(|n| offset.checked_add(n)) else {
+        let Some(end) = usize_from_u32(w).checked_mul(usize_from_u32(h)).and_then(|n| offset.checked_add(n)) else {
             return (0, 0, &[]);
         };
         // SAFETY: HostTexture2d retains an immutable borrow of at least self.len texels.
@@ -1115,7 +1118,7 @@ impl Texture2d {
     #[inline]
     pub fn load_texel(&self, coord: UVec2) -> Vec4 {
         let (w, _, data) = self.mip_slice(0);
-        Self::texel(data, w as usize, coord.x as usize, coord.y as usize)
+        Self::texel(data, usize_from_u32(w), usize_from_u32(coord.x), usize_from_u32(coord.y))
     }
 }
 
@@ -1134,14 +1137,14 @@ pub const fn mip_chain_texels(width: u32, height: u32, mip_levels: u32) -> Optio
 const fn mip_prefix(mut w: u32, mut h: u32, mut levels: u32) -> Option<(usize, u32, u32)> {
     let mut total = 0usize;
     while levels > 0 && (w > 1 || h > 1) {
-        let Some(count) = (w as usize).checked_mul(h as usize) else { return None };
+        let Some(count) = usize_from_u32(w).checked_mul(usize_from_u32(h)) else { return None };
         let Some(end) = total.checked_add(count) else { return None };
         total = end;
         if w > 1 { w >>= 1; }
         if h > 1 { h >>= 1; }
         levels -= 1;
     }
-    match total.checked_add(levels as usize) {
+    match total.checked_add(usize_from_u32(levels)) {
         Some(end) => Some((end, w, h)),
         None => None,
     }
@@ -1209,9 +1212,9 @@ impl Texture2dWrite {
     #[inline]
     pub fn store(&self, coord: UVec2, color: Vec4) {
         if coord.x < self.width && coord.y < self.height {
-            let Some(idx) = (coord.y as usize)
-                .checked_mul(self.width as usize)
-                .and_then(|row| row.checked_add(coord.x as usize))
+            let Some(idx) = usize_from_u32(coord.y)
+                .checked_mul(usize_from_u32(self.width))
+                .and_then(|row| row.checked_add(usize_from_u32(coord.x)))
             else {
                 return;
             };

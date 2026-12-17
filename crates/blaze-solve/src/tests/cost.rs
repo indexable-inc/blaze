@@ -13,6 +13,7 @@
 //! Each fixture's answers are all `yes`; the counters are bounded so a change that brings the
 //! cost back fails here with the counters in its message.
 
+use blaze_own::Int as _;
 use std::format;
 use std::string::String;
 use std::vec::Vec;
@@ -254,7 +255,7 @@ fn run_with(text: &str, fresh: bool, off: Off, feed: Feed) -> Result<Run, String
             let mut a = Arena { tys: &mut tys, vars: &mut vars };
             world.names.pred(&mut a, sc, g.line, p, &mut cl).map_err(|e| format!("line {}: {e}", g.line))?;
         }
-        let [c]: [Clause; 1] = cl.try_into().map_err(|_| format!("line {}: a goal is one predicate", g.line))?;
+        let [c] = cl.as_slice() else { return Err(format!("line {}: a goal is one predicate", g.line)) };
         let snap = tys.snapshot();
         let a = eval_fed(feed, &mut solver, &mut tys, &mut shy, Goal { env, pred: c.pred, bound: c.bound }, &mut reads)
             .map_err(|s| format!("line {}: the solver stopped: {s:?}", g.line))?;
@@ -402,8 +403,8 @@ fn cost_seglog_matches_model() {
             let lo = *opens.last().unwrap_or(&0);
             match next(10) {
                 0..=5 => {
-                    let id = next(12) as u32;
-                    if let Err(e) = log.push(lo as u32, id) {
+                    let id = next(12).truncate_to::<u32>();
+                    if let Err(e) = log.push(lo.truncate_to::<u32>(), id) {
                         panic!("push: {e:?}");
                     }
                     if !model[lo..].contains(&id) {
@@ -414,7 +415,7 @@ fn cost_seglog_matches_model() {
                 8 if opens.len() > 1 => {
                     let child = opens.pop().unwrap_or(0);
                     let parent = *opens.last().unwrap_or(&0);
-                    log.close(parent as u32, child as u32);
+                    log.close(parent.truncate_to::<u32>(), child.truncate_to::<u32>());
                     let tail: Vec<u32> = model.split_off(child);
                     for id in tail {
                         if !model[parent..].contains(&id) {

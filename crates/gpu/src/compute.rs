@@ -4,6 +4,7 @@
 //! workgroup shared memory ([`SharedMem`], [`SharedWrite`] → `.barrier()` → [`SharedRead`]) whose
 //! typestate prevents read-before-barrier and write-after-barrier at compile time.
 
+use crate::{u64_from_u32, u64_from_usize};
 use crate::entry::{EntryDesc, MAX_THREADS, Pod, RawOut, Stage, Thread};
 use crate::vec::{UVec2, UVec3, uvec2, uvec3};
 use core::cell::Cell;
@@ -59,21 +60,21 @@ impl Grid {
     /// Workgroup volume, saturated for diagnostics of oversized groups.
     #[inline]
     pub const fn workgroup_size(self) -> u64 {
-        (self.threads.x as u64 * self.threads.y as u64).saturating_mul(self.threads.z as u64)
+        (u64_from_u32(self.threads.x) * u64_from_u32(self.threads.y)).saturating_mul(u64_from_u32(self.threads.z))
     }
 
     /// Number of invocations, saturated at `u64::MAX`. Launch validation
     /// separately rejects overflowing coordinates and volumes.
     #[inline]
     pub const fn thread_count(self) -> u64 {
-        let groups = (self.groups.x as u64 * self.groups.y as u64).saturating_mul(self.groups.z as u64);
+        let groups = (u64_from_u32(self.groups.x) * u64_from_u32(self.groups.y)).saturating_mul(u64_from_u32(self.groups.z));
         groups.saturating_mul(self.workgroup_size())
     }
 
     #[inline]
     const fn checked_thread_count(self) -> Option<u64> {
         let Some(tot) = self.total_threads() else { return None };
-        (tot.x as u64 * tot.y as u64).checked_mul(tot.z as u64)
+        (u64_from_u32(tot.x) * u64_from_u32(tot.y)).checked_mul(u64_from_u32(tot.z))
     }
 }
 
@@ -92,8 +93,7 @@ impl<const N: usize> Chunks<N> {
     pub const fn range_for(&self, t: &Thread) -> Option<Range<usize>> {
         let g = t.global();
         if N == 0 || g.y != 0 || g.z != 0 { return None; }
-        let Some(x) = host_index(g.x as u64) else { return None };
-        let Some(start) = x.checked_mul(N) else { return None };
+        let Some(start) = crate::usize_from_u32(g.x).checked_mul(N) else { return None };
         let Some(end) = start.checked_add(N) else { return None };
         Some(start..end)
     }
@@ -103,8 +103,7 @@ impl<const N: usize> Chunks<N> {
     pub const fn required_len(&self, grid: Grid) -> Option<usize> {
         if N == 0 { return None; }
         let Some(total) = grid.total_threads() else { return None };
-        let Some(x) = host_index(total.x as u64) else { return None };
-        x.checked_mul(N)
+        crate::usize_from_u32(total.x).checked_mul(N)
     }
 }
 
@@ -137,8 +136,8 @@ impl<const W: u32, const H: u32> Tiles<W, H> {
             return None;
         }
         let Some(origin) = self.origin_for(t) else { return None };
-        let px = origin.x as u64 + lx as u64;
-        let py = origin.y as u64 + ly as u64;
+        let px = u64_from_u32(origin.x) + u64_from_u32(lx);
+        let py = u64_from_u32(origin.y) + u64_from_u32(ly);
         pixel_index(px, py, width, height)
     }
 
@@ -146,25 +145,30 @@ impl<const W: u32, const H: u32> Tiles<W, H> {
     #[inline]
     pub const fn required_len(&self, width: u32, height: u32) -> Option<usize> {
         if W == 0 || H == 0 { return None; }
-        host_index(width as u64 * height as u64)
+        host_index(u64_from_u32(width) * u64_from_u32(height))
     }
 }
 
 #[inline]
 const fn pixel_index(x: u64, y: u64, width: u32, height: u32) -> Option<usize> {
-    if x >= width as u64 || y >= height as u64 {
+    if x >= u64_from_u32(width) || y >= u64_from_u32(height) {
         return None;
     }
-    host_index(y * width as u64 + x)
+    host_index(y * u64_from_u32(width) + x)
 }
 
 // TryFrom is not const. Guard the narrowing conversion on every host.
 #[inline]
 const fn host_index(index: u64) -> Option<usize> {
-    if index > usize::MAX as u64 {
-        return None;
+    #[cfg(target_pointer_width = "64")]
+    {
+        Some(usize::from_le_bytes(index.to_le_bytes()))
     }
-    Some(index as usize)
+    #[cfg(target_pointer_width = "32")]
+    {
+        let [a, b, c, d, 0, 0, 0, 0] = index.to_le_bytes() else { return None };
+        Some(usize::from_le_bytes([a, b, c, d]))
+    }
 }
 
 /// Reasons a compute launch failed pre-dispatch verification.
@@ -216,7 +220,7 @@ impl LaunchProof {
     /// Returns `true` when `grid.thread_count()` exceeds `item_count()` (i.e. tail threads exist).
     #[inline]
     pub const fn is_tail_guarded(&self) -> bool {
-        (self.item_count as u64) < self.threads
+        u64_from_usize(self.item_count) < self.threads
     }
 
     // Construction checked the full volume in u64. Narrow only active indices,
@@ -252,7 +256,7 @@ pub(crate) const fn check_grid_shape(grid: Grid) -> Result<u64, LaunchError> {
     }
     // Even an invalid workgroup with a volume above u64::MAX must be rejected.
     let wg = grid.workgroup_size();
-    if wg > MAX_THREADS as u64 {
+    if wg > u64_from_u32(MAX_THREADS) {
         return Err(LaunchError::TooManyThreadsPerGroup { got: wg, max: MAX_THREADS });
     }
     match grid.checked_thread_count() {
@@ -300,7 +304,7 @@ pub const fn check_launch_covered(
         Ok(count) => count,
         Err(e) => return Err(e),
     };
-    if threads < item_count as u64 {
+    if threads < u64_from_usize(item_count) {
         return Err(LaunchError::GridTooSmall { required: item_count, actual: threads });
     }
     if output_len < item_count {

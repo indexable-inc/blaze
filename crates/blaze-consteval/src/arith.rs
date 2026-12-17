@@ -61,10 +61,10 @@ pub fn sext(v: u128, bits: u32) -> i128 {
     if bits == 0 {
         0
     } else if bits >= 128 {
-        v as i128
+        i128::from_ne_bytes(v.to_ne_bytes())
     } else {
         let s = 128 - bits;
-        ((v << s) as i128) >> s
+        i128::from_ne_bytes((v << s).to_ne_bytes()) >> s
     }
 }
 
@@ -90,8 +90,9 @@ pub fn int_binop<'a>(op: BinOp, a: u128, b: u128, bits: u32, signed: bool, rhs: 
     }
     let fit_s = |op, r: Option<i128>| -> Result<u128, Refusal<'a>> {
         match r {
-            Some(r) if r >= smin(bits) && r <= smax(bits) => Ok(mask(r as u128, bits)),
-            Some(r) if plant == Plant::WrapOnOverflow => Ok(mask(r as u128, bits)),
+            Some(r) if plant == Plant::WrapOnOverflow || (r >= smin(bits) && r <= smax(bits)) => {
+                Ok(mask(u128::from_ne_bytes(r.to_ne_bytes()), bits))
+            }
             Some(_) | None => Err(Refusal::Overflow { op }),
         }
     };
@@ -123,7 +124,7 @@ pub fn int_binop<'a>(op: BinOp, a: u128, b: u128, bits: u32, signed: bool, rhs: 
                     return Err(Refusal::Overflow { op: if op == BinOp::Div { Arith::Div } else { Arith::Rem } });
                 }
                 let r = if op == BinOp::Div { x / y } else { x % y };
-                mask(r as u128, bits)
+                mask(u128::from_ne_bytes(r.to_ne_bytes()), bits)
             } else if op == BinOp::Div {
                 a / b
             } else {
@@ -140,7 +141,7 @@ pub fn int_binop<'a>(op: BinOp, a: u128, b: u128, bits: u32, signed: bool, rhs: 
             if op == BinOp::Shl {
                 mask(a << s, bits)
             } else if signed {
-                mask((x >> s) as u128, bits)
+                mask(u128::from_ne_bytes((x >> s).to_ne_bytes()), bits)
             } else {
                 a >> s
             }
@@ -225,17 +226,6 @@ pub fn float_binop(op: BinOp, ty: FloatTy, a: u128, b: u128) -> Result<u128, Ref
     }
 }
 
-/// The bits of an `f32` or `f64` as a host `f64`.
-fn float_in(f: FloatTy, a: u128) -> Result<f64, Refusal<'static>> {
-    match f {
-        FloatTy::F32 => u32::try_from(a).map(f32::from_bits).map(f64::from)
-            .map_err(|_| Refusal::Malformed { what: "an oversized f32 operand" }),
-        FloatTy::F64 => u64::try_from(a).map(f64::from_bits)
-            .map_err(|_| Refusal::Malformed { what: "an oversized f64 operand" }),
-        FloatTy::F16 | FloatTy::F128 => Err(Refusal::Malformed { what: "an `f16` or `f128` through the host's floats" }),
-    }
-}
-
 /// `as` between scalar types (the Reference, "Type cast expressions"), on bits: integers
 /// (sign-extended or cut), floats (a float to an integer saturates, NaN to 0), `u8` to `char`,
 /// and an integer to a raw pointer (as through `usize`). `bits` is the value of type `from`; the result
@@ -258,31 +248,17 @@ pub fn num_cast(from: PNode, to: PNode, bits: u128) -> Result<u128, Refusal<'sta
             return Ok(Format::of(ff).convert(Format::of(tf), a));
         }
         let (width, signed) = int_info(to).ok_or(malformed("a float cast to this type"))?;
-        if matches!(ff, FloatTy::F16 | FloatTy::F128) {
-            return Ok(Format::of(ff).to_int(a, width, signed));
-        }
-        // Rust float-to-integer casts saturate and convert NaN to zero.
-        let x = float_in(ff, a)?;
-        return Ok(if signed {
-            mask((x as i128).clamp(smin(width), smax(width)) as u128, width)
-        } else {
-            (x as u128).min(umax(width))
-        });
+        return Ok(Format::of(ff).to_int(a, width, signed));
     }
     if matches!(from, PNode::Bool | PNode::Char) && matches!(to, PNode::Float(_) | PNode::Ptr(..)) {
         return Err(malformed("a bool or char cast to a float or pointer"));
     }
     let (width, signed) = int_info(from).ok_or(malformed("a cast from this type"))?;
-    let wide = if signed { sext(a, width) as u128 } else { mask(a, width) };
+    let wide = if signed { u128::from_ne_bytes(sext(a, width).to_ne_bytes()) } else { mask(a, width) };
     if let PNode::Float(tf) = to {
-        return Ok(match tf {
-            FloatTy::F32 => u128::from(if signed { (wide as i128) as f32 } else { wide as f32 }.to_bits()),
-            FloatTy::F64 => u128::from(if signed { (wide as i128) as f64 } else { wide as f64 }.to_bits()),
-            FloatTy::F16 | FloatTy::F128 => {
-                let negative = signed && (wide as i128) < 0;
-                Format::of(tf).from_int(negative, if negative { wide.wrapping_neg() } else { wide })
-            }
-        });
+        let negative = signed && wide >> 127 != 0;
+        let magnitude = if negative { wide.wrapping_neg() } else { wide };
+        return Ok(Format::of(tf).from_int(negative, magnitude));
     }
     if matches!(to, PNode::Ptr(..)) {
         return Ok(mask(wide, 64));

@@ -73,7 +73,7 @@ fn ask_in_order(asks: &[(&str, u32)]) -> Vec<Answer> {
                 let mut a = Arena { tys: &mut tys, vars: &mut vars };
                 world.names.pred(&mut a, sc, g.line, p, &mut cl).map_err(|e| format!("line {}: {e}", g.line))?;
             }
-            let [c]: [Clause; 1] = cl.try_into().map_err(|_| format!("line {}: a goal is one predicate", g.line))?;
+            let [c] = cl.as_slice() else { return Err(format!("line {}: a goal is one predicate", g.line)) };
             solver.set_recursion_limit(limit);
             let a = solver
                 .evaluate(&mut tys, &world, TypingMode::Analysis, Goal { env, pred: c.pred, bound: c.bound }, &mut reads)

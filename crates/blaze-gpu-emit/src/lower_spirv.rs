@@ -1815,14 +1815,18 @@ pub fn emit_spirv(
     let mut const_cache =
         LinearGuard::new(BTreeMap::<SpvConstKey, u32>::new(), |v| v.drop_with(alloc));
     let mut val_vars = LinearGuard::new(CompactVec::<u32>::new(), |v| v.drop_with(alloc));
-    val_vars.try_resize(module.val_count(), 0).map_err(|_| LowerGpuError::UnsupportedOperation {
-        what: "SPIR-V: cannot allocate AIR value tables",
-    })?;
+    let Ok(()) = val_vars.try_resize(module.val_count(), 0) else {
+        return Err(LowerGpuError::UnsupportedOperation {
+            what: "SPIR-V: cannot allocate AIR value tables",
+        });
+    };
     let mut buf_infos =
         LinearGuard::new(CompactVec::<Option<BufInfo>>::new(), |v| v.drop_with(alloc));
-    buf_infos.try_resize(module.val_count(), None).map_err(|_| LowerGpuError::UnsupportedOperation {
-        what: "SPIR-V: cannot allocate AIR value tables",
-    })?;
+    let Ok(()) = buf_infos.try_resize(module.val_count(), None) else {
+        return Err(LowerGpuError::UnsupportedOperation {
+            what: "SPIR-V: cannot allocate AIR value tables",
+        });
+    };
     let mut iface_vars = LinearGuard::new(CompactVec::<u32>::new(), |v| v.drop_with(alloc));
 
     emit_inst(&mut sec_caps, OP_CAPABILITY, &[CAP_SHADER]);
@@ -2470,9 +2474,11 @@ pub fn emit_spirv(
         ctx.sec_func_vars.as_slice(),
         ctx.sec_body.as_slice(),
     ] {
-        words.try_extend_from_slice(section).map_err(|_| LowerGpuError::UnsupportedOperation {
-            what: "SPIR-V: module exceeds available word storage",
-        })?;
+        let Ok(()) = words.try_extend_from_slice(section) else {
+            return Err(LowerGpuError::UnsupportedOperation {
+                what: "SPIR-V: module exceeds available word storage",
+            });
+        };
     }
 
     Ok(SpirvModule { words: LinearGuard::dismiss(words) })
@@ -2535,7 +2541,8 @@ fn instruction_words(operands: usize) -> Result<u16, LowerGpuError> {
     let overflow = LowerGpuError::UnsupportedOperation {
         what: "SPIR-V: instruction exceeds the 16-bit word count",
     };
-    u16::try_from(operands).map_err(|_| overflow)?.checked_add(1).ok_or(overflow)
+    let Ok(count) = u16::try_from(operands) else { return Err(overflow) };
+    count.checked_add(1).ok_or(overflow)
 }
 
 fn emit_inst_str(
@@ -2751,14 +2758,17 @@ pub fn validate_spirv(
 
     let bound_len = u32_to_usize(bound);
     let mut def_block = LinearGuard::new(CompactVec::<u32>::new(), |v| v.drop_with(alloc));
-    def_block.try_resize(bound_len, DEF_NONE)
-        .map_err(|_| SpirvValidationError::InsufficientStorage { word_offset: 3 })?;
+    let Ok(()) = def_block.try_resize(bound_len, DEF_NONE) else {
+        return Err(SpirvValidationError::InsufficientStorage { word_offset: 3 });
+    };
     let mut def_order = LinearGuard::new(CompactVec::<u32>::new(), |v| v.drop_with(alloc));
-    def_order.try_resize(bound_len, 0)
-        .map_err(|_| SpirvValidationError::InsufficientStorage { word_offset: 3 })?;
+    let Ok(()) = def_order.try_resize(bound_len, 0) else {
+        return Err(SpirvValidationError::InsufficientStorage { word_offset: 3 });
+    };
     let mut label_to_block = LinearGuard::new(CompactVec::<u32>::new(), |v| v.drop_with(alloc));
-    label_to_block.try_resize(bound_len, DEF_NONE)
-        .map_err(|_| SpirvValidationError::InsufficientStorage { word_offset: 3 })?;
+    let Ok(()) = label_to_block.try_resize(bound_len, DEF_NONE) else {
+        return Err(SpirvValidationError::InsufficientStorage { word_offset: 3 });
+    };
     // OpSwitch case literals have the selector's width. Propagate it from type to value IDs.
     // Float constants also have literal widths, but cannot select a switch.
     #[derive(Clone, Copy)]
@@ -2769,8 +2779,9 @@ pub fn validate_spirv(
         IntValue(u8),
     }
     let mut literals = LinearGuard::new(CompactVec::<Literal>::new(), |v| v.drop_with(alloc));
-    literals.try_resize(bound_len, Literal::Other)
-        .map_err(|_| SpirvValidationError::InsufficientStorage { word_offset: 3 })?;
+    let Ok(()) = literals.try_resize(bound_len, Literal::Other) else {
+        return Err(SpirvValidationError::InsufficientStorage { word_offset: 3 });
+    };
 
     // Branch operands arrive in block order. Record each block's start so the CFG
     // builder can visit its successors directly on each pass, including empty rows.
@@ -2847,14 +2858,18 @@ pub fn validate_spirv(
                     if bytes.iter().skip(n).any(|&b| b != 0) {
                         return Err(invalid);
                     }
-                    string.try_extend_from_slice(bytes.get(..n).ok_or(truncated)?).map_err(|_| storage)?;
+                    let Ok(()) = string.try_extend_from_slice(bytes.get(..n).ok_or(truncated)?) else {
+                        return Err(storage);
+                    };
                     terminated = true;
                     // Only entry points may have interface IDs following the name.
                     if opcode == OP_ENTRY_POINT {
                         break;
                     }
                 } else {
-                    string.try_extend_from_slice(&bytes).map_err(|_| storage)?;
+                    let Ok(()) = string.try_extend_from_slice(&bytes) else {
+                        return Err(storage);
+                    };
                 }
             }
             if !terminated || core::str::from_utf8(string.as_slice()).is_err() {
@@ -2989,9 +3004,13 @@ pub fn validate_spirv(
                 if in_block {
                     return Err(SpirvValidationError::UnterminatedBlock { word_offset: at });
                 }
-                cur_block = u32::try_from(edge_offsets.len())
-                    .map_err(|_| SpirvValidationError::ModuleTooLarge { words: words.len() })?;
-                edge_offsets.try_push(fn_edges.len()).map_err(|_| storage)?;
+                let Ok(block) = u32::try_from(edge_offsets.len()) else {
+                    return Err(SpirvValidationError::ModuleTooLarge { words: words.len() });
+                };
+                cur_block = block;
+                let Ok(()) = edge_offsets.try_push(fn_edges.len()) else {
+                    return Err(storage);
+                };
                 total_blocks += 1;
                 in_block = true;
                 pending_merge = PendingMerge::None;
@@ -3098,7 +3117,9 @@ pub fn validate_spirv(
                 }
                 if !edge_offsets.is_empty() {
                     let block_count = edge_offsets.len();
-                    edge_offsets.try_push(fn_edges.len()).map_err(|_| storage)?;
+                    let Ok(()) = edge_offsets.try_push(fn_edges.len()) else {
+                        return Err(storage);
+                    };
                     let offsets = edge_offsets.as_slice();
                     let edges = fn_edges.as_mut_slice();
                     let l2b = label_to_block.as_slice();
@@ -3192,7 +3213,9 @@ pub fn validate_spirv(
                 }
                 selection_merges += 1;
                 pending_merge = PendingMerge::Selection;
-                fn_merges.try_push((at, operand(1)?)).map_err(|_| storage)?;
+                let Ok(()) = fn_merges.try_push((at, operand(1)?)) else {
+                    return Err(storage);
+                };
             }
             OP_LOOP_MERGE => {
                 if wc < 4 {
@@ -3203,8 +3226,12 @@ pub fn validate_spirv(
                 }
                 loop_merges += 1;
                 pending_merge = PendingMerge::Loop;
-                fn_merges.try_push((at, operand(1)?)).map_err(|_| storage)?;
-                fn_merges.try_push((at, operand(2)?)).map_err(|_| storage)?;
+                let Ok(()) = fn_merges.try_push((at, operand(1)?)) else {
+                    return Err(storage);
+                };
+                let Ok(()) = fn_merges.try_push((at, operand(2)?)) else {
+                    return Err(storage);
+                };
             }
             OP_BRANCH => {
                 if wc < 2 {
@@ -3213,7 +3240,9 @@ pub fn validate_spirv(
                         word_count: wc_u32,
                     });
                 }
-                fn_edges.try_push((at, operand(1)?)).map_err(|_| storage)?;
+                let Ok(()) = fn_edges.try_push((at, operand(1)?)) else {
+                    return Err(storage);
+                };
                 in_block = false;
                 pending_merge = PendingMerge::None;
             }
@@ -3230,9 +3259,15 @@ pub fn validate_spirv(
                         opcode,
                     });
                 }
-                fn_uses.try_push((at, opcode, operand(1)?, cur_block, inst_ord)).map_err(|_| storage)?;
-                fn_edges.try_push((at, operand(2)?)).map_err(|_| storage)?;
-                fn_edges.try_push((at, operand(3)?)).map_err(|_| storage)?;
+                let Ok(()) = fn_uses.try_push((at, opcode, operand(1)?, cur_block, inst_ord)) else {
+                    return Err(storage);
+                };
+                let Ok(()) = fn_edges.try_push((at, operand(2)?)) else {
+                    return Err(storage);
+                };
+                let Ok(()) = fn_edges.try_push((at, operand(3)?)) else {
+                    return Err(storage);
+                };
                 in_block = false;
                 pending_merge = PendingMerge::None;
             }
@@ -3249,8 +3284,12 @@ pub fn validate_spirv(
                         opcode,
                     });
                 }
-                fn_uses.try_push((at, opcode, operand(1)?, cur_block, inst_ord)).map_err(|_| storage)?;
-                fn_edges.try_push((at, operand(2)?)).map_err(|_| storage)?;
+                let Ok(()) = fn_uses.try_push((at, opcode, operand(1)?, cur_block, inst_ord)) else {
+                    return Err(storage);
+                };
+                let Ok(()) = fn_edges.try_push((at, operand(2)?)) else {
+                    return Err(storage);
+                };
                 let Some(&Literal::IntValue(count)) = literals.as_slice().get(u32_to_usize(operand(1)?)) else {
                     return Err(invalid);
                 };
@@ -3262,14 +3301,18 @@ pub fn validate_spirv(
                     });
                 }
                 for case in inst.get(3..).ok_or(truncated)?.chunks_exact(case_words) {
-                    fn_edges.try_push((at, *case.last().ok_or(truncated)?)).map_err(|_| storage)?;
+                    let Ok(()) = fn_edges.try_push((at, *case.last().ok_or(truncated)?)) else {
+                        return Err(storage);
+                    };
                 }
                 in_block = false;
                 pending_merge = PendingMerge::None;
             }
             _ if is_spv_terminator(opcode) => {
                 if opcode == OP_RETURN_VALUE {
-                    fn_uses.try_push((at, opcode, operand(1)?, cur_block, inst_ord)).map_err(|_| storage)?;
+                    let Ok(()) = fn_uses.try_push((at, opcode, operand(1)?, cur_block, inst_ord)) else {
+                        return Err(storage);
+                    };
                 }
                 in_block = false;
                 pending_merge = PendingMerge::None;
@@ -3282,7 +3325,9 @@ pub fn validate_spirv(
                         OP_STORE => Some(1..3),
                         OP_ACCESS_CHAIN | OP_COMPOSITE_CONSTRUCT => Some(3..wc),
                         OP_EXT_INST => {
-                            fn_uses.try_push((at, opcode, operand(3)?, cur_block, inst_ord)).map_err(|_| storage)?;
+                            let Ok(()) = fn_uses.try_push((at, opcode, operand(3)?, cur_block, inst_ord)) else {
+                                return Err(storage);
+                            };
                             Some(5..wc)
                         }
                         OP_CONTROL_BARRIER => Some(1..4),
@@ -3335,7 +3380,9 @@ pub fn validate_spirv(
                     };
                     if let Some(range) = ids {
                         for &id in inst.get(range).ok_or(truncated)? {
-                            fn_uses.try_push((at, opcode, id, cur_block, inst_ord)).map_err(|_| storage)?;
+                            let Ok(()) = fn_uses.try_push((at, opcode, id, cur_block, inst_ord)) else {
+                                return Err(storage);
+                            };
                         }
                     }
                     pending_merge = PendingMerge::None;

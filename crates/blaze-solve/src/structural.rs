@@ -27,7 +27,8 @@
 //! self type is the alias itself or a projection whose self chain reaches it; an own
 //! clause's is not ([`is_item_bound`]).
 
-use blaze_own::{Alloc, Vec};
+use blaze_own::{Alloc, DropWith, Vec, cap};
+use crate::guarded::guard;
 
 use crate::assembly::{BuiltinSource, Cand, Cx, Rule as CandRule, Step};
 use crate::builtin::{
@@ -195,11 +196,11 @@ pub(crate) fn possible_impl<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, trait_:
         if h.args.len != 1 {
             return Err(malformed());
         }
-        let Some(&s) = h.portable.lists.get(h.args.start as usize) else { return Err(malformed()) };
-        let Some(&sk) = h.portable.nodes.get(s.0 as usize) else { return Err(malformed()) };
+        let Some(&s) = h.portable.lists.get(crate::index(h.args.start)) else { return Err(malformed()) };
+        let Some(&sk) = h.portable.nodes.get(crate::index(s.0)) else { return Err(malformed()) };
         // The header's self type in its portable nodes: an object's principal is the node of
         // its list's first entry.
-        let first = |l: crate::term::List| if l.len > 0 { h.portable.lists.get(l.start as usize).and_then(|p| h.portable.nodes.get(p.0 as usize)).copied() } else { None };
+        let first = |l: crate::term::List| if l.len > 0 { h.portable.lists.get(crate::index(l.start)).and_then(|p| h.portable.nodes.get(crate::index(p.0))).copied() } else { None };
         match crate::object_shape::shape_with_principal(sk, first) {
             Some(Shape::Blanket) => return Ok(true),
             Some(Shape::Pat) if shape == Shape::Pat => {
@@ -207,8 +208,8 @@ pub(crate) fn possible_impl<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, trait_:
                 // base, or one not read, is relevant to every base: it may be any).
                 let Some(goal_base) = goal_base else { return Ok(true) };
                 let TyKind::Pat(hb, _) = sk else { return Err(malformed()) };
-                let Some(&hbk) = h.portable.nodes.get(hb.0 as usize) else { return Err(malformed()) };
-                let first = |l: crate::term::List| if l.len > 0 { h.portable.lists.get(l.start as usize).and_then(|p| h.portable.nodes.get(p.0 as usize)).copied() } else { None };
+                let Some(&hbk) = h.portable.nodes.get(crate::index(hb.0)) else { return Err(malformed()) };
+                let first = |l: crate::term::List| if l.len > 0 { h.portable.lists.get(crate::index(l.start)).and_then(|p| h.portable.nodes.get(crate::index(p.0))).copied() } else { None };
                 match crate::object_shape::shape_with_principal(hbk, first) {
                     Some(Shape::Blanket) | None => return Ok(true),
                     Some(x) => {
@@ -248,35 +249,63 @@ pub fn step<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &mut Cand, rule: 
     }
 }
 
+#[blaze::linear]
+pub(crate) struct Buffers {
+    tys: cap::Vec<Ty>,
+    reach: cap::Vec<Reach>,
+    params: cap::Vec<u32>,
+    opaque: cap::Vec<u32>,
+    preds: cap::Vec<Pred>,
+    kids: cap::Vec<Ty>,
+}
+
+impl Buffers {
+    pub(crate) fn new() -> Self {
+        Self {
+            tys: cap::Vec::new(),
+            reach: cap::Vec::new(),
+            params: cap::Vec::new(),
+            opaque: cap::Vec::new(),
+            preds: cap::Vec::new(),
+            kids: cap::Vec::new(),
+        }
+    }
+}
+
+impl<'a> DropWith<Alloc<'a>> for Buffers {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        let Self { tys, reach, params, opaque, preds, kids } = self;
+        tys.drop_with(alloc);
+        reach.drop_with(alloc);
+        params.drop_with(alloc);
+        opaque.drop_with(alloc);
+        preds.drop_with(alloc);
+        kids.drop_with(alloc);
+    }
+}
+
 /// `instantiate_constituent_tys_for_auto_trait` (structural_traits.rs), then
 /// `probe_and_evaluate_goal_for_constituent_tys`: `ty: Auto` for each constituent, as
 /// `ImplWhereBound` goals. A cycle through them is coinductive (auto traits are), which the
 /// search graph answers.
 fn step_auto<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &Cand) -> Result<Step, Stop> {
-    let mut tys = core::mem::replace(&mut cx.scratch.auto_tys, Vec::new_in(cx.alloc));
-    let mut reach = core::mem::replace(&mut cx.scratch.auto_reach, Vec::new_in(cx.alloc));
-    let mut params = core::mem::replace(&mut cx.scratch.auto_params, Vec::new_in(cx.alloc));
-    let mut opaque = core::mem::replace(&mut cx.scratch.auto_opaque, Vec::new_in(cx.alloc));
-    tys.clear();
-    reach.clear();
-    params.clear();
-    opaque.clear();
-    let res = step_auto_in(cx, cand, &mut tys, &mut reach, &mut params, &mut opaque);
-    cx.scratch.auto_tys = tys;
-    cx.scratch.auto_reach = reach;
-    cx.scratch.auto_params = params;
-    cx.scratch.auto_opaque = opaque;
+    let mut buffers = core::mem::replace(&mut cx.scratch.structural, guard(Buffers::new(), cx.alloc));
+    let res = with alloc = buffers.1 { step_auto_in(cx, cand, &mut buffers.0) };
+    cx.scratch.structural = buffers;
     res
 }
 
 fn step_auto_in<T: Tys, F: Facts>(
     cx: &mut Cx<'_, '_, T, F>,
     cand: &Cand,
-    tys: &mut Vec<Ty, Alloc<'_>>,
-    reach: &mut Vec<Reach, Alloc<'_>>,
-    params: &mut Vec<u32, Alloc<'_>>,
-    opaque: &mut Vec<u32, Alloc<'_>>,
-) -> Result<Step, Stop> {
+    buffers: &mut Buffers,
+) -> Result<Step, Stop> using alloc: Alloc<'_> {
+    let Buffers { tys, reach, params, opaque, .. } = buffers;
+    tys.clear();
+    reach.clear();
+    params.clear();
+    opaque.clear();
     match cx.kind(cand.a) {
         TyKind::Uint(_)
         | TyKind::Int(_)
@@ -346,9 +375,9 @@ fn step_auto_in<T: Tys, F: Facts>(
                     tys.push(cx.arg(args, i));
                     reach.push(Reach::AdtArg(i));
                 }
-                cx.scratch.stats.adt_fields += opaque.len() as u64;
+                cx.scratch.stats.adt_fields += crate::len64(opaque.len());
                 for &j in opaque.iter() {
-                    let Some(&f) = adt.fields.get(j as usize) else { return Err(malformed()) };
+                    let Some(&f) = adt.fields.get(crate::index(j)) else { return Err(malformed()) };
                     tys.push(cx.import_head(ParamHead::Field { adt: d, field: j }, adt.portable, f, args)?);
                     reach.push(Reach::Field(j));
                 }
@@ -439,13 +468,9 @@ fn step_wf<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &Cand) -> Result<S
     if matches!(k, TyKind::Infer(Var { kind: VarKind::Ty | VarKind::Int | VarKind::Float | VarKind::Const, .. })) {
         return Ok(Step::Done(Certainty::Ambiguous));
     }
-    let mut preds = core::mem::replace(&mut cx.scratch.wf_preds, Vec::new_in(cx.alloc));
-    let mut kids = core::mem::replace(&mut cx.scratch.wf_kids, Vec::new_in(cx.alloc));
-    preds.clear();
-    kids.clear();
-    let res = step_wf_in(cx, t, k, &mut preds, &mut kids);
-    cx.scratch.wf_preds = preds;
-    cx.scratch.wf_kids = kids;
+    let mut buffers = core::mem::replace(&mut cx.scratch.structural, guard(Buffers::new(), cx.alloc));
+    let res = with alloc = buffers.1 { step_wf_in(cx, t, k, &mut buffers.0) };
+    cx.scratch.structural = buffers;
     res
 }
 
@@ -453,9 +478,11 @@ fn step_wf_in<T: Tys, F: Facts>(
     cx: &mut Cx<'_, '_, T, F>,
     t: Ty,
     k: TyKind,
-    preds: &mut Vec<Pred, Alloc<'_>>,
-    kids: &mut Vec<Ty, Alloc<'_>>,
-) -> Result<Step, Stop> {
+    buffers: &mut Buffers,
+) -> Result<Step, Stop> using alloc: Alloc<'_> {
+    let Buffers { preds, kids, .. } = buffers;
+    preds.clear();
+    kids.clear();
     let mut signature_width = 0;
     match k {
         TyKind::Bool | TyKind::Char | TyKind::Int(_) | TyKind::Uint(_) | TyKind::Float(_)
@@ -569,7 +596,7 @@ fn step_wf_in<T: Tys, F: Facts>(
         TyKind::Alias(_, AliasKind::Projection, d, args) => {
             let (tr, parent, assoc) = crate::alias::checked_projection(cx, d, AliasKind::Projection, args)?;
             let all = cx.list_small(args);
-            let trait_args = cx.mk_list(all.get(..parent as usize).ok_or_else(malformed)?)?;
+            let trait_args = cx.mk_list(all.get(..crate::index(parent)).ok_or_else(malformed)?)?;
             preds.push(Pred::Trait { trait_: tr, args: trait_args, polarity: Polarity::Positive });
             let td = cx.trait_def(tr)?;
             let at = crate::alias::checked_member(tr, d, assoc, td)?;

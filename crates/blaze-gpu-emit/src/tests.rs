@@ -36,7 +36,11 @@ pub(crate) struct Sink<'s, 'a>(pub(crate) &'s mut String, pub(crate) Alloc<'a>);
 
 impl fmt::Write for Sink<'_, '_> {
     fn write_str(&mut self, text: &str) -> fmt::Result {
-        with alloc = self.1 { self.0.try_push_str(text) }.map_err(|_| fmt::Error)
+        let result = with alloc = self.1 { self.0.try_push_str(text) };
+        match result {
+            Ok(()) => Ok(()),
+            Err(_) => Err(fmt::Error),
+        }
     }
 }
 

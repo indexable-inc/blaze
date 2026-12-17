@@ -9,7 +9,8 @@
 //! evaluates every pending obligation on every pass, the reference's loop.
 
 use blaze_hash::{FixedState, Map, MapOpts};
-use blaze_own::{Alloc, Vec};
+use blaze_own::cap::Vec as CapVec;
+use blaze_own::{Alloc, DropWith, Vec, replace_linear};
 
 use crate::assembly::Goal;
 use crate::error::{SolveError, Stop};
@@ -59,18 +60,18 @@ pub struct Fulfill<'a, S: Strategy> {
     pub state: Vec<State, Alloc<'a>>,
     /// Bumped each time the obligation is evaluated: a wake entry of an older generation is
     /// stale.
-    stamp: Vec<u32, Alloc<'a>>,
-    ready: Vec<u32, Alloc<'a>>,
+    stamp: CapVec<u32>,
+    ready: CapVec<u32>,
     /// First unacknowledged entry. A stopped evaluation must retry the same
     /// obligation before consuming the rest of the queue.
     next_ready: usize,
-    queued: Vec<bool, Alloc<'a>>,
+    queued: CapVec<bool>,
     /// Variable index to the first wake entry; entries store `(ob, stamp, next)` in one buffer.
     wait_head: Map<u32, u32, FixedState, Alloc<'a>>,
-    wait_entries: Vec<(u32, u32, u32), Alloc<'a>>,
+    wait_entries: CapVec<(u32, u32, u32)>,
     cursor: u32,
     work: Vec<(Ty, u32), Alloc<'a>>,
-    vars: Vec<u32, Alloc<'a>>,
+    vars: CapVec<u32>,
     seen_terms: crate::fold::VisitPairs<'a>,
     /// Goal evaluations made (for the cost example).
     pub evaluations: u64,
@@ -81,21 +82,31 @@ pub struct Fulfill<'a, S: Strategy> {
     _s: core::marker::PhantomData<S>,
 }
 
+impl<S: Strategy> Drop for Fulfill<'_, S> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.stamp, CapVec::new()).drop_with(self.alloc);
+        replace_linear(&mut self.ready, CapVec::new()).drop_with(self.alloc);
+        replace_linear(&mut self.queued, CapVec::new()).drop_with(self.alloc);
+        replace_linear(&mut self.wait_entries, CapVec::new()).drop_with(self.alloc);
+        replace_linear(&mut self.vars, CapVec::new()).drop_with(self.alloc);
+    }
+}
+
 impl<'a, S: Strategy> Fulfill<'a, S> {
     pub fn new_in(alloc: Alloc<'a>) -> Fulfill<'a, S> {
         Fulfill {
             alloc,
             goal: Vec::new_in(alloc),
             state: Vec::new_in(alloc),
-            stamp: Vec::new_in(alloc),
-            ready: Vec::new_in(alloc),
+            stamp: CapVec::new(),
+            ready: CapVec::new(),
             next_ready: 0,
-            queued: Vec::new_in(alloc),
+            queued: CapVec::new(),
             wait_head: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
-            wait_entries: Vec::new_in(alloc),
+            wait_entries: CapVec::new(),
             cursor: 0,
             work: Vec::with_capacity_in(16, alloc),
-            vars: Vec::with_capacity_in(8, alloc),
+            vars: with alloc = alloc { CapVec::with_capacity(8) },
             seen_terms: crate::fold::VisitPairs::new_in(alloc),
             evaluations: 0,
             resolved: Vec::new_in(alloc),
@@ -139,9 +150,11 @@ impl<'a, S: Strategy> Fulfill<'a, S> {
         let id = crate::error::row(self.stamp.len())?;
         self.goal.push(g);
         self.state.push(State::Pending);
-        self.stamp.push(0);
-        self.queued.push(true);
-        self.ready.push(id);
+        with alloc = self.alloc {
+            self.stamp.push(0);
+            self.queued.push(true);
+            self.ready.push(id);
+        }
         Ok(id)
     }
 
@@ -162,7 +175,7 @@ impl<'a, S: Strategy> Fulfill<'a, S> {
                     return false;
                 }
                 if let TyKind::Infer(v) = kind {
-                    vars.push(v.index);
+                    with alloc = self.alloc { vars.push(v.index); }
                     return false;
                 }
                 true
@@ -200,12 +213,12 @@ impl<'a, S: Strategy> Fulfill<'a, S> {
     }
 
     fn wait(&mut self, ob: u32) -> Result<(), SolveError> {
-        let stamp = *self.stamp.get(ob as usize).ok_or_else(|| SolveError::Malformed(crate::error::bad_pred()))?;
-        self.wait_entries.reserve(self.vars.len());
+        let stamp = *self.stamp.get(crate::index(ob)).ok_or_else(|| SolveError::Malformed(crate::error::bad_pred()))?;
+        with alloc = self.alloc { self.wait_entries.reserve(self.vars.len()); }
         for &v in self.vars.iter() {
             let e = crate::error::row(self.wait_entries.len())?;
             let prev = self.wait_head.insert(v, e).unwrap_or(NONE);
-            self.wait_entries.push((ob, stamp, prev));
+            with alloc = self.alloc { self.wait_entries.push((ob, stamp, prev)); }
         }
         Ok(())
     }
@@ -219,7 +232,7 @@ impl<'a, S: Strategy> Fulfill<'a, S> {
             // changed.
             for (i, (&state, queued)) in self.state.iter().zip(self.queued.iter_mut()).enumerate() {
                 if state == State::Pending && !*queued {
-                    self.ready.push(crate::error::row(i)?);
+                    with alloc = self.alloc { self.ready.push(crate::error::row(i)?); }
                     *queued = true;
                 }
             }
@@ -230,15 +243,15 @@ impl<'a, S: Strategy> Fulfill<'a, S> {
             let v = tys.binding(i);
             let Some(mut e) = self.wait_head.remove(&v) else { continue };
             while e != NONE {
-                let &(ob, stamp, next) = self.wait_entries.get(e as usize).ok_or_else(bad)?;
-                let index = ob as usize;
+                let &(ob, stamp, next) = self.wait_entries.get(crate::index(e)).ok_or_else(bad)?;
+                let index = crate::index(ob);
                 let queued = self.queued.get_mut(index).ok_or_else(bad)?;
                 if *self.stamp.get(index).ok_or_else(bad)? == stamp
                     && *self.state.get(index).ok_or_else(bad)? == State::Pending
                     && !*queued
                 {
                     *queued = true;
-                    self.ready.push(ob);
+                    with alloc = self.alloc { self.ready.push(ob); }
                 }
                 e = next;
             }
@@ -303,7 +316,7 @@ impl<'a, S: Strategy> Fulfill<'a, S> {
                 self.next_ready = 0;
                 for (i, &state) in self.state.iter().enumerate() {
                     if state == State::Pending {
-                        self.ready.push(crate::error::row(i)?);
+                        with alloc = self.alloc { self.ready.push(crate::error::row(i)?); }
                     }
                 }
             }
@@ -313,7 +326,7 @@ impl<'a, S: Strategy> Fulfill<'a, S> {
             let before = tys.bindings_len();
             while let Some(&ob) = self.ready.get(self.next_ready) {
                 let bad = || SolveError::Malformed(crate::error::bad_pred());
-                let index = ob as usize;
+                let index = crate::index(ob);
                 let g = *self.goal.get(index).ok_or_else(bad)?;
                 self.evaluations = self.evaluations.saturating_add(1);
                 let stamp = self.stamp.get_mut(index).ok_or_else(bad)?;

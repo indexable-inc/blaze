@@ -1,7 +1,7 @@
 use core::cell::Cell;
 
 use blaze_own::cap::{FlatMap as CapFlatMap, Vec as CapVec};
-use blaze_own::{ABox, Alloc, Vec as OwnVec, format_in, testing::heap};
+use blaze_own::{ABox, Alloc, format_in, testing::heap};
 use blaze_sim::{Broke, Config};
 
 use super::{
@@ -785,7 +785,7 @@ impl RefWorld {
 
     fn despawn_cascade(&mut self, root: Entity) using alloc: Alloc<'_> {
         let mut queue = CapVec::<Entity>::new();
-        let _ = queue.try_push(root);
+        queue.push(root);
         let mut head = 0usize;
         while let Some(&cur) = queue.as_slice().get(head) {
             head += 1;
@@ -802,11 +802,11 @@ impl RefWorld {
             let mut kids = CapVec::<Entity>::new();
             for (&e, rec) in self.entities.iter() {
                 if rec.alive && rec.parent == Some(cur) {
-                    let _ = kids.try_push(e);
+                    kids.push(e);
                 }
             }
             for &k in kids.as_slice() {
-                let _ = queue.try_push(k);
+                queue.push(k);
             }
             kids.free();
         }
@@ -817,7 +817,7 @@ impl RefWorld {
             if rec.alive {
                 if let Some(target) = rec.isa {
                     if !self.entities.get(&target).is_some_and(|t| t.alive) {
-                        let _ = dead_isa_holders.try_push(e);
+                        dead_isa_holders.push(e);
                     }
                 }
             }
@@ -861,7 +861,7 @@ using alloc: Alloc<'static> {
     let is_a = world.is_a();
 
     let mut ref_world = RefWorld::new();
-    let mut history = OwnVec::<Entity, Alloc<'static>>::new_in(a);
+    let mut history = CapVec::<Entity>::new();
 
     let steps = usize::try_from(tape.int_in(4..=48, "steps")).unwrap_or(8);
     let mut outcome: Result<(), Broke> = Ok(());
@@ -878,10 +878,10 @@ using alloc: Alloc<'static> {
                     }
                 };
                 history.push(e);
-                let _ = ref_world.entities.try_insert(
+                assert!(matches!(ref_world.entities.try_insert(
                     e,
                     RefEntity { alive: true, pos: None, hp: None, parent: None, isa: None },
-                );
+                ), Ok(None)));
             }
             1 => {
                 if history.is_empty() {
@@ -1198,6 +1198,7 @@ using alloc: Alloc<'static> {
         }
     }
 
+    history.free();
     ref_world.free();
     outcome
 }
@@ -1435,7 +1436,7 @@ fn typed_queries_chunks_3_and_4_components_filters_and_aliasing_rejection() {
         assert_eq!(chunk_tables, 3);
         assert_eq!(w.get::<Pos>(e1).expect("e1"), Some(&Pos { x: 21, y: 42 }));
 
-        let mut visited = OwnVec::new_in(a);
+        let mut visited = CapVec::new();
         w.each_with_entity::<(&Pos, &Vel)>(|ent, _| {
             visited.push(ent);
         })
@@ -1444,6 +1445,7 @@ fn typed_queries_chunks_3_and_4_components_filters_and_aliasing_rejection() {
         assert!(visited.as_slice().contains(&e1));
         assert!(visited.as_slice().contains(&e2));
         assert!(visited.as_slice().contains(&e3));
+        visited.free();
 
         w.each::<(&mut Health, &Pos, &Armor)>(|(hp, pos, arm)| {
             hp.0 += pos.x + arm.0;
@@ -1625,12 +1627,13 @@ fn change_ticks_set_if_changed_and_reverse_relation_indices() {
         assert!(!w.set_copy_if_changed(e1, Pos { x: 1, y: 2 }).expect("noop"));
         assert!(w.set_copy_if_changed(e2, Pos { x: 9, y: 4 }).expect("changed"));
 
-        let mut changed = OwnVec::new_in(a);
+        let mut changed = CapVec::new();
         w.each_changed::<Pos>(t0, |e, _| {
-            let _ = changed.try_push(e);
+            changed.push(e);
         })
         .expect("each_changed");
         assert_eq!(changed.as_slice(), &[e2], "only e2 changed after t0 (t1={t1})");
+        changed.free();
 
         w.despawn(e1).expect("despawn");
         assert_eq!(w.children_slice(parent), &[e2]);
@@ -1834,7 +1837,7 @@ fn flecs_4_2_parent_component_storage_1000_nodes_zero_fragmentation() {
         // Verify topological invariant: every node appears strictly AFTER its Parent!
         let mut pos_in_order = CapFlatMap::<Entity, usize>::new();
         for (idx, &e) in ordered.as_slice().iter().enumerate() {
-            let _ = pos_in_order.try_insert(e, idx);
+            assert!(matches!(pos_in_order.try_insert(e, idx), Ok(None)));
         }
         for &e in &nodes.as_slice()[1..] {
             let p = w.get::<Parent>(e).expect("parent").expect("some").0;
@@ -2496,10 +2499,17 @@ fn blaze_sim_flecs_4_2_sparse_toggle_parent_defer_dst() {
                 let op = tape.below(7, "op");
                 match op {
                     0 => {
-                        if let Ok(e) = w.spawn() {
-                            let _ = w.set_copy(e, Pos { x: 1, y: 2 });
-                            let _ = w.set_copy(e, Vel { dx: 3, dy: 4 });
-                            let _ = ents.try_push(e);
+                        let spawned = w.spawn().and_then(|e| {
+                            w.set_copy(e, Pos { x: 1, y: 2 })?;
+                            w.set_copy(e, Vel { dx: 3, dy: 4 })?;
+                            Ok(e)
+                        });
+                        match spawned {
+                            Ok(e) => ents.push(e),
+                            Err(err) => {
+                                res = Err(Broke::Oracle(format_in!(a, "spawn with Pos and Vel: {err}").as_str().into()));
+                                break;
+                            }
                         }
                     }
                     1 if !ents.is_empty() => {
@@ -2507,7 +2517,10 @@ fn blaze_sim_flecs_4_2_sparse_toggle_parent_defer_dst() {
                         let e = ents.as_slice()[idx];
                         if w.is_alive(e) {
                             let moves_before = w.archetype_moves();
-                            let _ = w.set(e, SimSparse(42));
+                            if let Err(err) = w.set(e, SimSparse(42)) {
+                                res = Err(Broke::Oracle(format_in!(a, "set sparse: {err}").as_str().into()));
+                                break;
+                            }
                             if w.defer_depth() == 0 && w.archetype_moves() != moves_before {
                                 res = Err(Broke::Oracle("Sparse set moved archetype".into()));
                                 break;
@@ -2519,8 +2532,10 @@ fn blaze_sim_flecs_4_2_sparse_toggle_parent_defer_dst() {
                         let e = ents.as_slice()[idx];
                         if w.is_alive(e) && w.defer_depth() == 0 {
                             let moves_before = w.archetype_moves();
-                            let _ = w.disable::<Vel>(e);
-                            let _ = w.enable::<Vel>(e);
+                            if let Err(err) = w.disable::<Vel>(e).and_then(|()| w.enable::<Vel>(e)) {
+                                res = Err(Broke::Oracle(format_in!(a, "toggle Vel: {err}").as_str().into()));
+                                break;
+                            }
                             if w.archetype_moves() != moves_before {
                                 res = Err(Broke::Oracle("CanToggle moved archetype".into()));
                                 break;
@@ -2534,7 +2549,14 @@ fn blaze_sim_flecs_4_2_sparse_toggle_parent_defer_dst() {
                         let c = ents.as_slice()[ci];
                         let p = ents.as_slice()[pi];
                         if w.is_alive(c) && w.is_alive(p) {
-                            let _ = w.set_parent(c, p);
+                            // Random endpoints may form a cycle, including a self-edge.
+                            match w.set_parent(c, p) {
+                                Ok(()) | Err(EcsError::HierarchyCycle { .. }) => {}
+                                Err(err) => {
+                                    res = Err(Broke::Oracle(format_in!(a, "set parent: {err}").as_str().into()));
+                                    break;
+                                }
+                            }
                         }
                     }
                     4 => {
@@ -2542,9 +2564,15 @@ fn blaze_sim_flecs_4_2_sparse_toggle_parent_defer_dst() {
                     }
                     5 => {
                         if w.defer_depth() > 0 {
-                            if let Err(e) = w.defer_end() {
-                                res = Err(Broke::Oracle(format_in!(a, "defer_end: {e}").as_str().into()));
-                                break;
+                            // Deferred parent cycles surface at flush. The remaining
+                            // batch is discarded, so verify this prefix and stop.
+                            match w.defer_end() {
+                                Ok(()) => {}
+                                Err(EcsError::HierarchyCycle { relation, .. }) if relation == w.child_of() => break,
+                                Err(e) => {
+                                    res = Err(Broke::Oracle(format_in!(a, "defer_end: {e}").as_str().into()));
+                                    break;
+                                }
                             }
                         }
                     }
@@ -2552,7 +2580,10 @@ fn blaze_sim_flecs_4_2_sparse_toggle_parent_defer_dst() {
                         let idx = usize::try_from(tape.below(u64::try_from(ents.len()).unwrap_or(1), "i")).unwrap_or(0);
                         let e = ents.as_slice()[idx];
                         if w.is_alive(e) {
-                            let _ = w.despawn(e);
+                            if let Err(err) = w.despawn(e) {
+                                res = Err(Broke::Oracle(format_in!(a, "despawn: {err}").as_str().into()));
+                                break;
+                            }
                         }
                     }
                     _ => {}
@@ -2566,9 +2597,13 @@ fn blaze_sim_flecs_4_2_sparse_toggle_parent_defer_dst() {
             }
 
             while w.defer_depth() > 0 {
-                if let Err(e) = w.defer_end() {
-                    res = Err(Broke::Oracle(format_in!(a, "final defer_end: {e}").as_str().into()));
-                    break;
+                match w.defer_end() {
+                    Ok(()) => {}
+                    Err(EcsError::HierarchyCycle { relation, .. }) if relation == w.child_of() => break,
+                    Err(e) => {
+                        res = Err(Broke::Oracle(format_in!(a, "final defer_end: {e}").as_str().into()));
+                        break;
+                    }
                 }
             }
             if res.is_ok() {
