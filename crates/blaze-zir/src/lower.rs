@@ -51,6 +51,19 @@ impl ParseError {
 // as token trees and postfix chains can still leave many parser nodes open.
 pub(crate) const MAX_OPEN_NODES: usize = 65_536;
 
+pub(crate) fn fn_modifier_flag(q: parser::FnQualifier) -> u8 {
+    use parser::FnQualifier;
+    match q {
+        FnQualifier::Unsafe => flags::UNSAFE,
+        FnQualifier::Comptime => flags::COMPTIME,
+        FnQualifier::Pure => flags::PURE,
+        FnQualifier::Const => flags::CONST,
+        FnQualifier::Async => flags::ASYNC,
+        FnQualifier::Default | FnQualifier::Final | FnQualifier::Safe | FnQualifier::Gen
+        | FnQualifier::Extern | FnQualifier::Proof | FnQualifier::Spec | FnQualifier::Ghost => 0,
+    }
+}
+
 fn offset(n: usize) -> Result<u32, ParseError> {
     u32::try_from(n).map_err(ParseError::size_limit)
 }
@@ -69,6 +82,7 @@ struct Frame {
     previous_item: u32,
     own_item: bool,
     opaque: bool,
+    in_fn_header: bool,
     macro_input: Option<RangeU32>,
 }
 
@@ -500,7 +514,7 @@ fn lower_columns<C: Compress, F: Feed>(
                     let pushed = with alloc = scratch_alloc {
                         stack.try_push(Frame {
                             kind, inst, token: at, item: current_item, previous_item, own_item, opaque,
-                            macro_input: None,
+                            in_fn_header: kind == K::FN, macro_input: None,
                         })
                     };
                     pushed.map_err(ParseError::refused)?;
@@ -526,26 +540,29 @@ fn lower_columns<C: Compress, F: Feed>(
                 OutlineStep::Step(Step::Token { kind, n_input_tokens }) => {
                     let end = advance(at, u32::from(n_input_tokens))?;
                     if !stack.last().is_some_and(|f| f.opaque) {
-                        if let Some(frame) = stack.last() {
-                            let modifier = if kind == K::MOVE_KW
+                        if let Some(frame) = stack.last_mut() {
+                            let modifier = if frame.in_fn_header && kind == K::FN_KW {
+                                frame.in_fn_header = false;
+                                0
+                            } else if frame.in_fn_header {
+                                parser::FnQualifier::from_kind(kind).map_or(0, fn_modifier_flag)
+                            } else if kind == K::MOVE_KW
                                 && matches!(frame.kind, K::CLOSURE_EXPR | K::BLOCK_EXPR)
                             {
                                 flags::MOVE
                             } else if kind == K::UNSAFE_KW
-                                && matches!(frame.kind, K::FN | K::BLOCK_EXPR | K::TRAIT
+                                && matches!(frame.kind, K::BLOCK_EXPR | K::TRAIT
                                     | K::IMPL | K::EXTERN_BLOCK | K::STATIC)
                             {
                                 flags::UNSAFE
-                            } else if kind == K::COMPTIME_KW && matches!(frame.kind, K::FN | K::PARAM) {
+                            } else if kind == K::COMPTIME_KW && frame.kind == K::PARAM {
                                 flags::COMPTIME
-                            } else if kind == K::PURE_KW && frame.kind == K::FN {
-                                flags::PURE
                             } else if kind == K::CONST_KW
-                                && matches!(frame.kind, K::FN | K::CLOSURE_EXPR | K::BLOCK_EXPR | K::CONST)
+                                && matches!(frame.kind, K::CLOSURE_EXPR | K::BLOCK_EXPR | K::CONST)
                             {
                                 flags::CONST
                             } else if kind == K::ASYNC_KW
-                                && matches!(frame.kind, K::FN | K::CLOSURE_EXPR | K::BLOCK_EXPR)
+                                && matches!(frame.kind, K::CLOSURE_EXPR | K::BLOCK_EXPR)
                             {
                                 flags::ASYNC
                             } else {

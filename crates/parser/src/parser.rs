@@ -571,20 +571,15 @@ impl<'t, S: Sink> Parser<'t, S> {
         self.inp.kind(pos) == SyntaxKind::COLON
     }
 
-    pub(crate) fn contextual_fn_modifier(&self, n: usize) -> Option<SyntaxKind> {
+    pub(crate) fn contextual_fn_modifier(&self, n: usize) -> Option<(SyntaxKind, crate::FnQualifier)> {
         if self.inp.kind(self.pos + n) != SyntaxKind::IDENT {
             return None;
         }
         let kind = self.inp.contextual_kind(self.pos + n);
-        matches!(
-            kind,
-            SyntaxKind::PURE_KW
-                | SyntaxKind::COMPTIME_KW
-                | SyntaxKind::GHOST_KW
-                | SyntaxKind::SPEC_KW
-                | SyntaxKind::PROOF_KW
-        )
-        .then_some(kind)
+        let qualifier = crate::FnQualifier::from_kind(kind)?;
+        (qualifier.is_verification()
+            || matches!(qualifier, crate::FnQualifier::Pure | crate::FnQualifier::Comptime))
+            .then_some((kind, qualifier))
     }
 
     /// Look past Rust and contextual modifiers for a function. The cursor only moves
@@ -599,19 +594,9 @@ impl<'t, S: Sink> Parser<'t, S> {
                 if pos < limit && self.inp.kind(pos) == SyntaxKind::STRING {
                     pos += 1;
                 }
-            } else if matches!(
-                kind,
-                SyntaxKind::CONST_KW
-                    | SyntaxKind::ASYNC_KW
-                    | SyntaxKind::GEN_KW
-                    | SyntaxKind::UNSAFE_KW
-                    | SyntaxKind::FINAL_KW
-            ) || (kind == SyntaxKind::IDENT
-                    && (self.contextual_fn_modifier(pos - self.pos).is_some()
-                        || matches!(
-                            self.inp.contextual_kind(pos),
-                            SyntaxKind::SAFE_KW | SyntaxKind::DEFAULT_KW
-                        )))
+            } else if crate::FnQualifier::from_kind(kind).is_some()
+                || (kind == SyntaxKind::IDENT
+                    && crate::FnQualifier::from_kind(self.inp.contextual_kind(pos)).is_some())
             {
                 pos += 1;
             } else {

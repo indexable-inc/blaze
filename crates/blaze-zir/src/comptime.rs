@@ -1,7 +1,9 @@
 //! Direct ZIR structural registration and extraction for Blaze's 2040 typed comptime
 //! metaprogramming (`Type::struct_from` synthesized structs and `comptime for` `impl` blocks).
 //!
-//! Direct registration without constructing source files or token streams:
+//! Registration writes ZIR directly. To recover function modifiers, impl expansion
+//! reparses each distinct function template once and reuses its flags across fields.
+//!
 //! - [`synthesize_struct_slab`] registers a validated [`SynthesizedStructEntry`] directly as a
 //!   first-class `ItemKind::Struct` + `ItemKind::Field` [`ZirSlab`] passing [`ZirView::validate`].
 //! - [`expand_impl_for_to_slab`] registers an [`ExpandedAssocList`] directly as a first-class
@@ -128,15 +130,45 @@ pub fn synthesize_struct_slab(
 /// Lowers an [`ExpandedAssocList`] from `comptime for f in T::FIELDS { ... }` directly into a
 /// first-class [`ZirSlab`] containing an `ItemKind::Impl` root and every validated expanded
 /// associated item (`ItemKind::Fn`, `ItemKind::Const`, or `ItemKind::Type`).
+///
+/// This entry point can detect verification only from the surviving template snippets.
+/// When the source file is available, pass `view.verification` to
+/// [`expand_impl_for_to_slab_with_verification`] to preserve file-level settings.
 pub fn expand_impl_for_to_slab(
     impl_target_name: &str,
     expanded: &ExpandedAssocList,
     edition: Edition,
     extensions: Extensions,
 ) -> Result<ZirSlab, ParseError> using alloc: Alloc<'_> {
+    // Each block stores its snippets once in order, then reuses their spans for every field.
+    let mut verification = parser::VerificationEnabled::Disabled;
+    let mut scanned_end = 0;
+    for item in expanded.items() {
+        let span = item.body_snippet;
+        if span.start >= scanned_end && span.len != 0 {
+            scanned_end = span.start.checked_add(span.len).ok_or(ParseError::TooLarge)?;
+            verification = crate::detect_verification_enabled(expanded.str_at(span));
+            if verification.is_enabled() {
+                break;
+            }
+        }
+    }
+    expand_impl_for_to_slab_with_verification(impl_target_name, expanded, edition, extensions, verification)
+}
+
+/// Lower an expanded impl using the source file's verification mode for every template
+/// and for the resulting slab's fingerprints. The supplied mode is authoritative.
+pub fn expand_impl_for_to_slab_with_verification(
+    impl_target_name: &str,
+    expanded: &ExpandedAssocList,
+    edition: Edition,
+    extensions: Extensions,
+    verification: parser::VerificationEnabled,
+) -> Result<ZirSlab, ParseError> using alloc: Alloc<'_> {
     let file = crate::lower::fill_file(ZirFile::empty(edition, extensions), |file| {
         file.line_starts.try_push(0).map_err(ParseError::refused)?;
 
+        file.verification = verification;
         let items = expanded.items();
         let count = u32::try_from(items.len()).map_err(ParseError::size_limit)?;
         let total_insts = 1u32.checked_add(count).ok_or(ParseError::TooLarge)?;
@@ -150,7 +182,10 @@ pub fn expand_impl_for_to_slab(
         // The field expansion alone is shared by impls on different receivers.
         // Commit to the full receiver spelling, including its generic arguments.
         let mut key = Hasher::new_derive_key(SYNTH_IMPL_HASH_DOMAIN);
-        key.update(&[crate::syntax::edition_byte(edition), extensions.bits()]);
+        key.update(&[
+            crate::syntax::edition_byte(edition), extensions.bits(),
+            u8::from(file.verification.is_enabled()),
+        ]);
         let name_len = u64::try_from(impl_target_name.len()).map_err(ParseError::size_limit)?;
         key.update(&name_len.to_le_bytes());
         key.update(impl_target_name.as_bytes());
@@ -166,6 +201,9 @@ pub fn expand_impl_for_to_slab(
             digest,
         )?;
 
+        // Expansion visits each block field-first. The first field introduces
+        // its templates in span order, then every field repeats those spans.
+        let mut modifiers = crate::scratch::vector::<((u32, u32), u8)>(alloc);
         for (idx, item) in items.iter().enumerate() {
             let child_idx = u32::try_from(idx + 1).map_err(ParseError::size_limit)?;
             topology.open().map_err(ParseError::topology)?;
@@ -175,7 +213,21 @@ pub fn expand_impl_for_to_slab(
             let body_snippet = expanded.str_at(item.body_snippet);
             let name_ptr = push_zir_name_with_detail(file, name, body_snippet)?;
             let (kind, syntax, tag, mut flags) = match item.kind {
-                AssocItemKind::Fn => (ItemKind::Fn, K::FN, ZirTag::FnSig, template_fn_modifiers(body_snippet)),
+                AssocItemKind::Fn => {
+                    let span = (item.body_snippet.start, item.body_snippet.len);
+                    let flags = match modifiers.as_slice().binary_search_by_key(&span, |entry| entry.0) {
+                        Ok(slot) => modifiers.get(slot).ok_or(ParseError::TooLarge)?.1,
+                        Err(slot) if slot == modifiers.len() => {
+                            let flags = template_fn_modifiers(
+                                body_snippet, file.edition, file.extensions, file.verification, alloc,
+                            ).ok_or(ParseError::BadExpansion("invalid function template header"))?;
+                            modifiers.try_push((span, flags)).map_err(ParseError::refused)?;
+                            flags
+                        }
+                        Err(_) => return Err(ParseError::BadExpansion("out-of-order function template span")),
+                    };
+                    (ItemKind::Fn, K::FN, ZirTag::FnSig, flags)
+                }
                 AssocItemKind::Const => (ItemKind::Const, K::CONST, ZirTag::Item, inst_flags::CONST),
                 AssocItemKind::Type => (ItemKind::Type, K::TYPE_ALIAS, ZirTag::Item, 0),
             };
@@ -452,55 +504,59 @@ pub fn extract_comptime_for_blocks<'a>(
 }
 
 // ExpandedAssocList keeps the declaration text but has no modifier column.
-// Stream just the prefix through `fn`, ignoring attributes and pub(...) groups.
-// A caller supplying only the parameter/body suffix has no written modifiers.
-fn template_fn_modifiers(text: &str) -> u8 {
-    use blaze_lex::{Cpu, FrontmatterAllowed, TokenKind as T, tokenize};
-
-    let mut flags = 0;
-    let mut depth = 0usize;
-    let mut after_pub = false;
-    if u32::try_from(text.len()).is_err() {
-        return 0;
-    }
-    let mut start = 0usize;
-    for token in tokenize(text, FrontmatterAllowed::No, Cpu::BASELINE) {
-        let Ok(len) = usize::try_from(token.len) else { return 0 };
-        let Some(end) = start.checked_add(len) else { return 0 };
-        let Some(spelling) = text.get(start..end) else { return 0 };
-        if spelling.is_empty() {
-            return 0;
-        }
-        start = end;
-        if matches!(token.kind, T::Whitespace | T::LineComment { .. } | T::BlockComment { .. }) {
-            continue;
-        }
-        if depth == 0 {
-            // A suffix can itself mention `unsafe fn` in a bound or return type.
-            if matches!(token.kind, T::Lt | T::OpenBrace)
-                || (token.kind == T::OpenParen && !after_pub)
-            {
-                return 0;
+// A suffix has no function header. Body diagnostics cannot change written modifiers.
+fn template_fn_modifiers(
+    text: &str, edition: Edition, extensions: Extensions,
+    verification: parser::VerificationEnabled, alloc: Alloc<'_>,
+) -> Option<u8> {
+    let lexed = parser::LexedStr::new(edition, text);
+    let input = lexed.to_input(edition);
+    // Ordinary comments and whitespace are already trivia. Skip file-level
+    // attributes and inner docs, leaving outer attributes on the declaration.
+    let tokens = input.tokens();
+    let mut start = 0;
+    loop {
+        if matches!(tokens.kind(start), K::SHEBANG | K::FRONTMATTER | K::INNER_DOC_COMMENT) {
+            start += 1;
+        } else if tokens.kind(start) == K::POUND && tokens.kind(start + 1) == K::BANG
+            && tokens.kind(start + 2) == K::L_BRACK
+        {
+            start += 3;
+            let mut depth = 1usize;
+            while depth != 0 {
+                let kind = tokens.kind(start);
+                if kind == K::EOF {
+                    return None;
+                }
+                if kind == K::L_BRACK {
+                    depth += 1;
+                } else if kind == K::R_BRACK {
+                    depth -= 1;
+                }
+                start += 1;
             }
-            after_pub = spelling == "pub";
-        }
-        if matches!(token.kind, T::OpenBracket | T::OpenParen | T::OpenBrace) {
-            depth += 1;
-        } else if matches!(token.kind, T::CloseBracket | T::CloseParen | T::CloseBrace) {
-            depth = depth.saturating_sub(1);
-        } else if depth == 0 && token.kind == T::Ident {
-            match spelling {
-                "fn" => return flags,
-                "unsafe" => flags |= inst_flags::UNSAFE,
-                "const" => flags |= inst_flags::CONST,
-                "async" => flags |= inst_flags::ASYNC,
-                "comptime" => flags |= inst_flags::COMPTIME,
-                "pure" => flags |= inst_flags::PURE,
-                _ => {}
-            }
+        } else {
+            break;
         }
     }
-    0
+    // A caller may supply just the signature suffix, the body, or no snippet.
+    if matches!(tokens.kind(start), K::EOF | K::L_PAREN | K::L_ANGLE | K::L_CURLY) {
+        return Some(0);
+    }
+    let words = input.words().get(start..)?;
+    let tokens = if start == 0 { tokens } else { parser::Tokens::new(words, true) };
+    let mut adapted = crate::scratch::vector::<u32>(alloc);
+    let tokens = crate::syntax::metatype_tokens(
+        tokens, words, true, extensions, false, &mut adapted,
+    ).with_verification(verification);
+    let (output, kind, consumed) = parser::Reparser::comptime_for_item()
+        .parse(tokens).into_first_node()?;
+    if kind != K::FN || consumed != tokens.len() {
+        return None;
+    }
+    parser::FnQualifier::fold_steps(output.iter(), 0, |flags, q| {
+        flags | crate::lower::fn_modifier_flag(q)
+    })
 }
 
 fn assoc_kind(byte: u8) -> Option<AssocItemKind> {
@@ -801,7 +857,8 @@ mod tests {
 
     use super::{
         AssocItemKind, Edition, ExistingAssocItem, Extensions, FieldVis, ItemIdx, ItemKind,
-        blaze_flags, expand_impl_for_to_slab, extract_comptime_for_blocks,
+        blaze_flags, expand_impl_for_to_slab, expand_impl_for_to_slab_with_verification,
+        extract_comptime_for_blocks,
         extract_comptime_for_template_items, extract_comptime_type_alias, extract_explicit_impl_items,
         extract_impl_receiver_name, inst_flags, synthesize_struct_slab, synthesized_item_detail_text,
         template_fn_modifiers,
@@ -867,24 +924,159 @@ mod tests {
 
     #[test]
     fn template_modifiers_stop_before_suffix_types() {
-        assert_eq!(
-            template_fn_modifiers("pub comptime fn Pair(T: type, U: type) -> type { T }"),
-            inst_flags::COMPTIME,
+        let alloc = blaze_own::testing::heap().alloc();
+        let classify = |text: &str| template_fn_modifiers(
+            text, Edition::Edition2024, Extensions::ALL_BLAZE, parser::VerificationEnabled::Enabled, alloc,
         );
+        for (text, flags) in [
+            ("pub comptime fn Pair(T: type, U: type) -> type { T }", inst_flags::COMPTIME),
+            ("comptime fn f() -> type { type }", inst_flags::COMPTIME),
+            ("#[cfg_attr(any(), marker(comptime fn))] fn f() {}", 0),
+            ("#[cfg_attr(any(), marker(fn))] ghost fn f() {}", 0),
+            ("#[attr(comptime)] fn f() { const X: usize = 1; }", 0),
+            ("pub(crate) fn f(self) -> unsafe fn() { callback }", 0),
+            ("#[attr(unsafe)] pub /* visibility */ (in crate::m) async fn f() -> unsafe fn() {}", inst_flags::ASYNC),
+            ("#[attr(unsafe, fn)] async ghost fn f() -> unsafe fn() {}", inst_flags::ASYNC),
+            ("pure proof fn f() { ghost { proof { } } }", inst_flags::PURE),
+            ("const spec fn f() {}", inst_flags::CONST),
+            ("gen unsafe fn f() -> u8 { yield 1; }", inst_flags::UNSAFE),
+            ("unsafe fn f<T>() {}", inst_flags::UNSAFE),
+            ("unsafe fn f<const N: usize>() {}", inst_flags::UNSAFE),
+            ("#[inline] unsafe fn f() {}", inst_flags::UNSAFE),
+            ("unsafe fn f() -> impl Trait { value }", inst_flags::UNSAFE),
+            ("unsafe fn f(x: impl Trait) {}", inst_flags::UNSAFE),
+        ] {
+            assert_eq!(classify(text), Some(flags), "{text}");
+        }
         for suffix in [
+            "",
             "(&self) -> unsafe fn() { callback }",
             "<const N: usize, F: Fn(unsafe fn())>(&self) {}",
-            "#[attr(async, unsafe)] pub(crate) (&self) -> unsafe fn() { callback }",
             "{ const F: unsafe fn() = callback; }",
         ] {
-            assert_eq!(template_fn_modifiers(suffix), 0, "{suffix}");
+            assert_eq!(classify(suffix), Some(0), "{suffix}");
         }
-        assert_eq!(
-            template_fn_modifiers(
-                "#[attr(unsafe)] pub /* visibility */ (in crate::m) async fn f() -> unsafe fn() {}",
-            ),
-            inst_flags::ASYNC,
-        );
+        for invalid in [
+            "pub () {}", "pub (self) -> T { value }",
+            "#[attr(async, unsafe)] pub(crate) (&self) -> unsafe fn() { callback }",
+            "gen unsafe", "fn f() {} gen unsafe", "safe fn f() {}",
+            "ghost proof fn f() {}", "const X: usize = 1;", "#![attr([x]) unsafe fn f() {}",
+        ] {
+            assert_eq!(classify(invalid), None, "{invalid}");
+        }
+    }
+
+    #[test]
+    fn extracted_templates_inherit_file_verification() -> Result<(), &'static str> {
+        let alloc = blaze_own::testing::heap().alloc();
+        let src = br#"
+            #![feature(blaze_verify)]
+            impl S {
+                comptime for f in S::FIELDS {
+                    pub async ghost fn get_{f.name}() { proof {} }
+                }
+            }
+        "#;
+        with alloc = alloc {
+            let file = guard(
+                lower_file(src, Edition::Edition2024, Extensions::ALL_BLAZE).map_err(|_| "lower source")?,
+                alloc,
+            );
+            let view = file.view();
+            assert!(view.verification.is_enabled());
+            let blocks = guard(extract_comptime_for_blocks(view, ItemIdx(0)), alloc);
+            let [block] = blocks.as_slice() else { return Err("expected one loop") };
+            let items = guard(extract_comptime_for_template_items(view, *block), alloc);
+            let [item] = items.as_slice() else { return Err("expected one template") };
+            let template = AssocItemTemplate {
+                kind: item.kind,
+                vis: item.vis,
+                name_template: item.name_template,
+                body_snippet: item.body_snippet,
+            };
+            let mut arena = guard(ComptimeTypeArena::new(), alloc);
+            let ty = arena.prim(PrimType::U64).map_err(|_| "intern primitive")?;
+            let source = arena.register_source_struct(
+                "S", TypeKey::of_named("S"), StructRepr::Rust, &[FieldDesc::pub_field("id", ty)],
+            ).map_err(|_| "register struct")?;
+            let expanded = guard(
+                expand_impl_for(&arena, source, block.loop_var, &[template], &[]).map_err(|_| "expand")?,
+                alloc,
+            );
+            // File attributes are outside the extracted template. Hold the expansion
+            // constant so only the verification mode can change the impl fingerprint.
+            let inferred = guard(
+                expand_impl_for_to_slab("S", &expanded, view.edition, view.extensions)
+                    .map_err(|_| "lower snippet")?,
+                alloc,
+            );
+            assert!(!inferred.view().verification.is_enabled());
+            let slab = guard(
+                expand_impl_for_to_slab_with_verification(
+                    "S", &expanded, view.edition, view.extensions, view.verification,
+                ).map_err(|_| "lower with source settings")?,
+                alloc,
+            );
+            assert_eq!(slab.view().verification, view.verification);
+            assert_eq!(slab.view().item_name_text(1), "get_id");
+            assert_eq!(slab.view().flags.get(1), Some(&(inst_flags::PUBLIC | inst_flags::ASYNC)));
+            assert_ne!(slab.view().item_sig_hash.first(), inferred.view().item_sig_hash.first());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn impl_slab_verification_is_shared_across_templates() -> Result<(), &'static str> {
+        let alloc = blaze_own::testing::heap().alloc();
+        let ext = parser::BlazeEdition::Blaze2026_11.default_extensions();
+        with alloc = alloc {
+            let mut arena = guard(ComptimeTypeArena::new(), alloc);
+            let ty = arena.prim(PrimType::U64).map_err(|_| "intern primitive")?;
+            let source = arena.register_source_struct(
+                "S", TypeKey::of_named("S"), StructRepr::Rust, &[FieldDesc::pub_field("id", ty)],
+            ).map_err(|_| "register struct")?;
+            for (enabled, body_snippet) in [
+                (false, "// #![feature(blaze_verify)]\nunsafe fn set_{f.name}() {}"),
+                (true, "#![feature(blaze_verify)]\nunsafe fn set_{f.name}() {}"),
+                (true, "#![feature(blaze_verify)]\n//! docs\nunsafe fn set_{f.name}() {}"),
+                (true, "/*! docs */ /* note */ #![feature(blaze_verify)] /*! more */ unsafe fn set_{f.name}() {}"),
+            ] {
+                let templates = [
+                    AssocItemTemplate {
+                        kind: AssocItemKind::Fn, vis: FieldVis::Private,
+                        name_template: "get_{f.name}",
+                        body_snippet: "async fn get_{f.name}() { proof {} }",
+                    },
+                    AssocItemTemplate {
+                        kind: AssocItemKind::Fn, vis: FieldVis::Private,
+                        name_template: "set_{f.name}", body_snippet,
+                    },
+                ];
+                let expanded = guard(
+                    expand_impl_for(&arena, source, "f", &templates, &[]).map_err(|_| "expand templates")?,
+                    alloc,
+                );
+                let slab = guard(
+                    expand_impl_for_to_slab("S", &expanded, Edition::Edition2024, ext)
+                        .map_err(|_| "lower impl slab")?,
+                    alloc,
+                );
+                let view = slab.view();
+                assert_eq!(view.verification.is_enabled(), enabled);
+                assert_eq!(view.flags.get(1), Some(&inst_flags::ASYNC));
+                assert_eq!(view.flags.get(2), Some(&inst_flags::UNSAFE));
+                // The snippets also differ in their expansion digest. Pin the
+                // verification byte independently for each expected impl key.
+                let mut expected = blaze_blake3::Hasher::new_derive_key(super::SYNTH_IMPL_HASH_DOMAIN);
+                expected.update(&[crate::syntax::edition_byte(Edition::Edition2024), ext.bits()]);
+                expected.update(&[u8::from(enabled)]);
+                expected.update(&1u64.to_le_bytes());
+                expected.update(b"S");
+                expected.update(&expanded.digest());
+                assert_eq!(view.item_sig_hash.first(), Some(&expected.finalize()));
+            }
+        }
+        Ok(())
     }
 
     #[test]
@@ -896,7 +1088,7 @@ mod tests {
             let ty = arena.prim(PrimType::U64).map_err(|_| "intern primitive")?;
             let source = arena.register_source_struct(
                 "S", TypeKey::of_named("S"), StructRepr::Rust,
-                &[FieldDesc::pub_field("id", ty)],
+                &[FieldDesc::pub_field("id", ty), FieldDesc::pub_field("other", ty)],
             ).map_err(|_| "register struct")?;
             let templates = [
                 AssocItemTemplate {
@@ -909,19 +1101,54 @@ mod tests {
                     name_template: "set_{f.name}",
                     body_snippet: "#[attr(unsafe)] pub async fn set_{f.name}() { unsafe {} }",
                 },
+                AssocItemTemplate {
+                    kind: AssocItemKind::Fn, vis: FieldVis::Private,
+                    name_template: "read_{f.name}",
+                    body_snippet: "fn read_{f.name}() {}",
+                },
+                AssocItemTemplate {
+                    kind: AssocItemKind::Fn, vis: FieldVis::Private,
+                    name_template: "stream_{f.name}",
+                    body_snippet: "gen fn stream_{f.name}() -> u8 { yield 1; }",
+                },
+                AssocItemTemplate {
+                    kind: AssocItemKind::Fn, vis: FieldVis::Private,
+                    name_template: "suffix_{f.name}",
+                    body_snippet: "(&self) -> unsafe fn() { callback }",
+                },
             ];
             let expanded = guard(expand_impl_for(&arena, source, "f", &templates, &[]).map_err(|_| "expand templates")?, alloc);
             let slab = guard(expand_impl_for_to_slab("A<u8>", &expanded, Edition::Edition2024, ext).map_err(|_| "lower impl slab")?, alloc);
             let view = slab.view();
             assert_eq!(view.flags[1], inst_flags::CONST | inst_flags::UNSAFE);
             assert_eq!(view.flags[2], inst_flags::PUBLIC | inst_flags::ASYNC);
+            assert_eq!(view.flags.get(5), Some(&0));
+            // A synthetic FnSig has no structural children to rule out body dependencies.
+            for item in 1..=templates.len() {
+                let repeated = item + templates.len();
+                assert_eq!(view.flags.get(item), view.flags.get(repeated));
+                assert_eq!(view.item_flags.get(item), view.item_flags.get(repeated));
+                assert!(view.item_exports_body(item));
+                assert!(view.item_exports_body(repeated));
+            }
             for receiver in ["B<u8>", "A<u16>"] {
                 let other = guard(expand_impl_for_to_slab(receiver, &expanded, Edition::Edition2024, ext).map_err(|_| "lower alternate impl slab")?, alloc);
-                for i in 0..3 {
+                for i in 0..view.item_kind.len() {
                     assert_ne!(view.item_sig_hash[i], other.view().item_sig_hash[i]);
                     assert_ne!(view.item_body_hash[i], other.view().item_body_hash[i]);
                 }
             }
+            let malformed = AssocItemTemplate {
+                kind: AssocItemKind::Fn, vis: FieldVis::Private,
+                name_template: "broken_{f.name}", body_snippet: "//! docs\ngen unsafe",
+            };
+            let invalid = guard(
+                expand_impl_for(&arena, source, "f", &[malformed], &[]).map_err(|_| "expand malformed template")?,
+                alloc,
+            );
+            let result = expand_impl_for_to_slab("A<u8>", &invalid, Edition::Edition2024, ext)
+                .map(|slab| guard(slab, alloc));
+            assert!(matches!(result, Err(crate::ParseError::BadExpansion("invalid function template header"))));
         }
         Ok(())
     }

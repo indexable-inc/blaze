@@ -26,12 +26,10 @@ use super::LexedStr;
 use crate::{
     Edition,
     SyntaxKind::{
-        self, ASYNC_KW, AUTO_KW, BANG, COMPTIME_KW, CONST_KW, DECREASES_KW, DEFAULT_KW,
-        ENSURES_KW, EQ, EXTERN_KW, FINAL_KW, FN_KW, FRONTMATTER, GEN_KW, GHOST_KW, IDENT, IMPL_KW,
+        self, AUTO_KW, BANG, DECREASES_KW, ENSURES_KW, EQ, FN_KW, FRONTMATTER, IDENT, IMPL_KW,
         INNER_DOC_COMMENT, LAZY_BODY, L_ANGLE, L_BRACK, L_CURLY, L_PAREN, MINUS, OUTER_DOC_COMMENT,
-        POUND, PROOF_KW, PUB_KW, PURE_KW, RECOMMENDS_KW, REQUIRES_KW, R_ANGLE, R_BRACK, R_CURLY,
-        R_PAREN, SAFE_KW, SEMICOLON, SHEBANG, SLASH, SPEC_KW, STRING, TRAIT_KW, UNSAFE_KW,
-        USING_KW,
+        POUND, PUB_KW, RECOMMENDS_KW, REQUIRES_KW, R_ANGLE, R_BRACK, R_CURLY,
+        R_PAREN, SEMICOLON, SHEBANG, SLASH, STRING, TRAIT_KW, USING_KW,
     },
 };
 
@@ -189,16 +187,12 @@ impl Members {
             State::Start => {
                 if matches!(
                     kind,
-                    POUND | BANG | OUTER_DOC_COMMENT | INNER_DOC_COMMENT | PUB_KW | CONST_KW
-                        | ASYNC_KW | GEN_KW | UNSAFE_KW | EXTERN_KW | FINAL_KW | STRING
-                        | SHEBANG | FRONTMATTER
-                ) || (kind == IDENT && matches!(
-                    SyntaxKind::from_contextual_keyword(word, self.edition),
-                    Some(
-                        DEFAULT_KW | AUTO_KW | SAFE_KW | PURE_KW | COMPTIME_KW | GHOST_KW
-                            | SPEC_KW | PROOF_KW
-                    )
-                )) {
+                    POUND | BANG | OUTER_DOC_COMMENT | INNER_DOC_COMMENT | PUB_KW
+                        | STRING | SHEBANG | FRONTMATTER
+                ) || crate::FnQualifier::from_kind(kind).is_some()
+                    || (kind == IDENT && SyntaxKind::from_contextual_keyword(word, self.edition)
+                        .is_some_and(|kw| kw == AUTO_KW || crate::FnQualifier::from_kind(kw).is_some()))
+                {
                     State::Start
                 } else if kind == FN_KW {
                     self.angles = 0;

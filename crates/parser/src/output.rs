@@ -243,3 +243,178 @@ fn error_indices_cannot_wrap_to_an_earlier_message() {
     assert_eq!(Output::error_word(last), Some(!Output::EVENT_MASK));
     assert_eq!(Output::error_word(last + 1), None);
 }
+
+/// A remapped function modifier. Keep verification spellings distinct until lowering.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FnQualifier {
+    Ghost,
+    Proof,
+    Spec,
+    Pure,
+    Comptime,
+    Default,
+    Final,
+    Const,
+    Async,
+    Gen,
+    Unsafe,
+    Safe,
+    Extern,
+}
+
+impl FnQualifier {
+    /// For lexical item discovery before the parser remaps contextual keywords.
+    pub fn from_word(word: &str, edition: crate::Edition) -> Option<Self> {
+        let kind = SyntaxKind::from_keyword(word, edition)
+            .or_else(|| SyntaxKind::from_contextual_keyword(word, edition))?;
+        Self::from_kind(kind)
+    }
+
+    /// Classify a keyword after contextual remapping. An ABI node owns its
+    /// `extern` token and optional string in the parsed tree.
+    pub fn from_kind(kind: SyntaxKind) -> Option<Self> {
+        if kind == SyntaxKind::GHOST_KW {
+            Some(Self::Ghost)
+        } else if kind == SyntaxKind::PROOF_KW {
+            Some(Self::Proof)
+        } else if kind == SyntaxKind::SPEC_KW {
+            Some(Self::Spec)
+        } else if kind == SyntaxKind::PURE_KW {
+            Some(Self::Pure)
+        } else if kind == SyntaxKind::COMPTIME_KW {
+            Some(Self::Comptime)
+        } else if kind == SyntaxKind::DEFAULT_KW {
+            Some(Self::Default)
+        } else if kind == SyntaxKind::FINAL_KW {
+            Some(Self::Final)
+        } else if kind == SyntaxKind::CONST_KW {
+            Some(Self::Const)
+        } else if kind == SyntaxKind::ASYNC_KW {
+            Some(Self::Async)
+        } else if kind == SyntaxKind::GEN_KW {
+            Some(Self::Gen)
+        } else if kind == SyntaxKind::UNSAFE_KW {
+            Some(Self::Unsafe)
+        } else if kind == SyntaxKind::SAFE_KW {
+            Some(Self::Safe)
+        } else if kind == SyntaxKind::EXTERN_KW || kind == SyntaxKind::ABI {
+            Some(Self::Extern)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn is_verification(self) -> bool {
+        match self {
+            Self::Ghost | Self::Proof | Self::Spec => true,
+            Self::Pure | Self::Comptime | Self::Default | Self::Final | Self::Const
+            | Self::Async | Self::Gen | Self::Unsafe | Self::Safe | Self::Extern => false,
+        }
+    }
+
+    /// Fold the direct child kinds of one FN, ending at its own `fn`.
+    /// A missing keyword or an unexpected header child yields no result.
+    pub fn fold_header<T>(
+        children: impl Iterator<Item = SyntaxKind>,
+        mut value: T,
+        mut fold: impl FnMut(T, Self) -> T,
+    ) -> Option<T> {
+        let mut verified = false;
+        for kind in children {
+            if kind == SyntaxKind::FN_KW {
+                return Some(value);
+            }
+            if kind.is_trivia() || Self::is_header_decoration(kind) {
+                continue;
+            }
+            // Parsed headers own an ABI subtree even when the ABI string is omitted.
+            if kind == SyntaxKind::EXTERN_KW {
+                return None;
+            }
+            let qualifier = Self::from_kind(kind)?;
+            if qualifier.is_verification() {
+                if verified {
+                    return None;
+                }
+                verified = true;
+            }
+            value = fold(value, qualifier);
+        }
+        None
+    }
+
+    fn is_header_decoration(kind: SyntaxKind) -> bool {
+        matches!(kind, SyntaxKind::ATTR | SyntaxKind::VISIBILITY
+            | SyntaxKind::DOC_COMMENT | SyntaxKind::IMPL_RESTRICTION)
+    }
+
+    /// A direct keyword token in an FN header. The ABI subtree owns `extern`.
+    pub fn is_header_keyword(kind: SyntaxKind) -> bool {
+        kind == SyntaxKind::FN_KW
+            || (!matches!(kind, SyntaxKind::ABI | SyntaxKind::EXTERN_KW) && Self::from_kind(kind).is_some())
+    }
+
+    /// Read one function starting at its FN enter event. Attributes and visibility
+    /// are opaque. Only an ABI node containing `extern` and an optional string
+    /// can contribute the extern qualifier.
+    pub fn fold_steps<'a, T>(
+        mut steps: impl Iterator<Item = Step<'a>>,
+        initial: T,
+        fold: impl FnMut(T, Self) -> T,
+    ) -> Option<T> {
+        use crate::SyntaxKind::{ABI, EXTERN_KW, FIELD_EXPR, FN, STRING};
+
+        if !matches!(steps.next(), Some(Step::Enter { kind: FN })) {
+            return None;
+        }
+        let mut depth = 0usize;
+        // Only field expressions can be closed implicitly. Ordinary headers
+        // need no heap allocation, even with nested attribute token trees.
+        let mut fields = Vec::new();
+        let children = core::iter::from_fn(|| loop {
+            match steps.next()? {
+                Step::Enter { kind: ABI } if depth == 0 => {
+                    let Step::Token { kind: EXTERN_KW, n_input_tokens: 1 } = steps.next()? else {
+                        return None;
+                    };
+                    let next = steps.next()?;
+                    let end = if matches!(next, Step::Token { kind: STRING, n_input_tokens: 1 }) {
+                        steps.next()?
+                    } else {
+                        next
+                    };
+                    return (end == Step::Exit).then_some(ABI);
+                }
+                Step::Enter { kind } => {
+                    if depth == 0 && !Self::is_header_decoration(kind) {
+                        return None;
+                    }
+                    depth = depth.checked_add(1)?;
+                    if kind == FIELD_EXPR {
+                        fields.push(depth);
+                    }
+                }
+                Step::Exit => {
+                    if fields.last() == Some(&depth) {
+                        fields.pop()?;
+                    }
+                    depth = depth.checked_sub(1)?;
+                }
+                Step::FloatSplit { ends_in_dot } => {
+                    for _ in 0..=usize::from(!ends_in_dot) {
+                        if fields.pop()? != depth {
+                            return None;
+                        }
+                        depth = depth.checked_sub(1)?;
+                    }
+                }
+                Step::Token { kind, n_input_tokens } if depth == 0 => {
+                    return (n_input_tokens == 1 && Self::is_header_keyword(kind)).then_some(kind);
+                }
+                Step::Error { .. } if depth == 0 => return None,
+                Step::Token { .. } | Step::Error { .. } => {}
+            }
+        });
+        Self::fold_header(children, initial, fold)
+    }
+}

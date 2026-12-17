@@ -24,13 +24,14 @@ pub(crate) fn metatype_tokens<'t>(
     scratch: &'t mut Guarded<'_, Vec<u32>>,
 ) -> parser::Tokens<'t> {
     use SyntaxKind::{
-        ASYNC_KW, BANG, COLON, COMMA, COMPTIME_KW, CONST_KW, EOF, EXTERN_KW, FINAL_KW, FN_KW,
-        GEN_KW, IDENT, LAZY_BODY, L_BRACK, L_CURLY, L_PAREN, MACRO_RULES_KW, MINUS, MUT_KW, POUND,
-        REF_KW, R_ANGLE, R_BRACK, R_CURLY, R_PAREN, SEMICOLON, STRING, TYPE_KW, UNDERSCORE,
-        UNSAFE_KW,
+        ASYNC_KW, BANG, BREAK_KW, COLON, COMMA, COMPTIME_KW, CONST_KW, ELSE_KW, EOF, EQ,
+        EXTERN_KW, FAT_ARROW, FN_KW, GEN_KW, IDENT, LAZY_BODY, L_BRACK, L_CURLY, L_PAREN,
+        MACRO_RULES_KW, MINUS, MOVE_KW, MUT_KW, PIPE, POUND, REF_KW, RETURN_KW, R_ANGLE,
+        R_BRACK, R_CURLY, R_PAREN, SEMICOLON, STATIC_KW, STRING, TYPE_KW, UNDERSCORE, YIELD_KW,
     };
     scratch.clear();
-    let mut scope = None;
+    let mut scope: Option<(usize, bool)> = None;
+    let mut closure_params: Option<usize> = None;
     let mut pointer_params = None;
     let mut depth = 0usize;
     let mut opaque = 0usize;
@@ -44,7 +45,7 @@ pub(crate) fn metatype_tokens<'t>(
         let kind = tokens.kind(i);
         if kind == L_CURLY && tokens.contextual_kind(i) == LAZY_BODY {
             // The outline lexer includes the matching close in this token.
-            if opaque == 0 && scope == Some(depth) {
+            if opaque == 0 && scope.is_some_and(|(base, _)| base == depth) {
                 scope = None;
             }
         } else if matches!(kind, L_PAREN | L_BRACK | L_CURLY)
@@ -59,6 +60,22 @@ pub(crate) fn metatype_tokens<'t>(
             if matches!(kind, R_PAREN | R_BRACK | R_CURLY) {
                 opaque -= 1;
             }
+        } else if kind == PIPE {
+            // The lexer splits `=>`. A bare `>` can end a type before a union separator.
+            let prev = if prev == R_ANGLE && i >= 2 && tokens.kind(i - 2) == EQ && tokens.is_joint(i - 2) {
+                FAT_ARROW
+            } else {
+                prev
+            };
+            if closure_params == Some(depth) {
+                closure_params = None;
+            } else if closure_params.is_none() && matches!(prev,
+                EOF | L_PAREN | L_BRACK | L_CURLY | COMMA | SEMICOLON | COLON | EQ | FAT_ARROW
+                | MOVE_KW | ASYNC_KW | STATIC_KW | GEN_KW | CONST_KW | RETURN_KW | YIELD_KW
+                | BREAK_KW | ELSE_KW)
+            {
+                closure_params = Some(depth);
+            }
         } else if matches!(kind, L_PAREN | L_BRACK | L_CURLY) {
             depth += 1;
             // The grammar handles metatypes in type position. Qualifiers in
@@ -71,40 +88,54 @@ pub(crate) fn metatype_tokens<'t>(
                 pointer_params = None;
             }
             depth = depth.saturating_sub(1);
+            if closure_params.is_some_and(|d| depth < d) {
+                closure_params = None;
+            }
             // A braced const argument in the header is followed by ',' or '>'.
-            if kind == R_CURLY && scope.is_some_and(|base| depth <= base)
+            if kind == R_CURLY && scope.is_some_and(|(base, _)| depth <= base)
                 && !matches!(tokens.kind(i + 1), COMMA | R_ANGLE)
             {
                 scope = None;
-            } else if scope.is_some_and(|base| depth < base) {
-                // A parameter qualifier starts inside the function's parentheses.
-                scope = Some(depth);
+            } else if let Some((base, widen_paren)) = scope && depth < base {
+                // Only a function parameter can cross its closing parenthesis, once.
+                scope = (kind == R_PAREN && widen_paren).then_some((depth, false));
             }
-        } else if kind == SEMICOLON && scope == Some(depth) {
-            scope = None;
+        } else if kind == SEMICOLON {
+            if closure_params == Some(depth) {
+                closure_params = None;
+            }
+            if scope.is_some_and(|(base, _)| base == depth) {
+                scope = None;
+            }
         } else if scope.is_none() && pointer_params.is_none()
             && kind == IDENT && tokens.contextual_kind(i) == COMPTIME_KW
             // A comptime parameter can discard its argument or bind by
             // reference. It still enables metatype values in the body.
-            && matches!(tokens.kind(i + 1), FN_KW | IDENT | MUT_KW | REF_KW | UNDERSCORE | UNSAFE_KW | CONST_KW
-                | ASYNC_KW | EXTERN_KW | FINAL_KW | GEN_KW)
+            && {
+                let keyword = tokens.kind(i + 1);
+                matches!(keyword, FN_KW | IDENT | MUT_KW | REF_KW | UNDERSCORE)
+                    || parser::FnQualifier::from_kind(keyword).is_some()
+            }
         {
             // An explicitly qualified item can also be parsed in isolation, without
             // the enclosing crate's extension set. Do not affect the following item.
             // A function pointer such as `f: comptime unsafe extern "C" fn()`
             // qualifies that type, not the surrounding function's body.
             let mut at = i + 1;
-            if tokens.kind(at) == UNSAFE_KW {
+            while at < words.len() {
+                let keyword = if tokens.kind(at) == IDENT { tokens.contextual_kind(at) } else { tokens.kind(at) };
+                if parser::FnQualifier::from_kind(keyword).is_none() {
+                    break;
+                }
                 at += 1;
-            }
-            if tokens.kind(at) == EXTERN_KW {
-                at += 1;
-                if tokens.kind(at) == STRING {
+                if keyword == EXTERN_KW && tokens.kind(at) == STRING {
                     at += 1;
                 }
             }
-            if tokens.kind(at) != FN_KW || tokens.kind(at + 1) != L_PAREN {
-                scope = Some(depth);
+            let is_fn = tokens.kind(at) == FN_KW;
+            if !is_fn || tokens.kind(at + 1) != L_PAREN {
+                let widen_paren = !is_fn && depth > 0 && closure_params != Some(depth);
+                scope = Some((depth, widen_paren));
             }
         } else if kind == TYPE_KW && (in_comptime || scope.is_some()
             || extensions == Extensions::ALL_BLAZE || word & blaze_marks == blaze_marks)
@@ -351,6 +382,11 @@ mod tests {
         for source in [
             "fn discard(comptime _: u8) -> type { type }",
             "fn borrow(comptime ref x: u8) -> type { type }",
+            "fn f(comptime x: u32) { let _ = type::make(); }",
+            "fn f(a: u8, comptime x: u32) { let _ = type::make(); }",
+            "fn f() { let _ = |comptime x: u32| type::make(); }",
+            "comptime ghost fn hidden() -> type { type }",
+            "comptime spec fn model() -> type { type }",
             "comptime fn generic<T = u8>(x: T) -> type where T: Copy { type }",
         ] {
             with alloc = alloc {
@@ -360,6 +396,50 @@ mod tests {
                     .map_err(|_| "outline comptime function")?, alloc);
                 let body = guard(outline.lower_body(ItemIdx(0)).map_err(|_| "parse deferred body")?, alloc);
                 assert!(!body.view().tags.is_empty(), "{source}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn error_unions_preserve_comptime_parameter_scope() -> Result<(), &'static str> {
+        use crate::{ItemIdx, lower, lower_file, scratch::guard};
+        let alloc = blaze_own::testing::heap().alloc();
+        for source in [
+            "fn f(a: A | B, comptime x: u32) { let _ = type::make(); }",
+            "fn f(a: (A) | B, comptime x: u32) { let _ = type::make(); }",
+            "fn f(a: Foo<A> | B, comptime x: u32) { let _ = type::make(); }",
+        ] {
+            with alloc = alloc {
+                let eager = guard(lower::parse(source, parser::Edition::CURRENT, Extensions::ERROR_UNIONS, Disabled, false)
+                    .map_err(|_| "parse function with error union")?, alloc);
+                assert_eq!(eager.item_count(), 1, "{source}");
+                let outline = guard(lower_file(source.as_bytes(), parser::Edition::CURRENT, Extensions::ERROR_UNIONS)
+                    .map_err(|_| "outline function with error union")?, alloc);
+                let body = guard(outline.lower_body(ItemIdx(0)).map_err(|_| "parse deferred body")?, alloc);
+                assert!(!body.view().tags.is_empty(), "{source}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn comptime_closure_parameters_do_not_qualify_the_enclosing_body() -> Result<(), &'static str> {
+        use crate::{ItemIdx, ParseError, ZirFile, lower_file, scratch::guard};
+        let alloc = blaze_own::testing::heap().alloc();
+        for source in [
+            "fn f(_: [u8; (|comptime x: u32| x)(1)]) { let _ = type::make(); }",
+            "fn f(_: [u8; (move |comptime x: u32| x)(1)]) { let _ = type::make(); }",
+            "fn f(_: [u8; (|a: u8, comptime x: u32| x)(0, 1)]) { let _ = type::make(); }",
+            "fn f(_: [u8; { let _ = |comptime x: u32| x; 1 }]) { let _ = type::make(); }",
+        ] {
+            with alloc = alloc {
+                let eager = guard(ZirFile::parse(source), alloc);
+                assert!(matches!(&*eager, Err(ParseError::Syntax { .. })), "{source}");
+                let outline = guard(lower_file(source.as_bytes(), parser::Edition::CURRENT, Extensions::NONE)
+                    .map_err(|_| "outline function with closure in array length")?, alloc);
+                let body = guard(outline.lower_body(ItemIdx(0)), alloc);
+                assert!(matches!(&*body, Err(ParseError::Syntax { .. })), "{source}");
             }
         }
         Ok(())

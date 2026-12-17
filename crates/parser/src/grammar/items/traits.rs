@@ -158,17 +158,18 @@ fn assoc_items_with_mode<S: Sink>(p: &mut Parser<'_, S>, is_in_trait: bool, is_t
             impl_proof_item(p);
             continue;
         }
-        if p.blaze_comptime_enabled()
-            && p.at_contextual_kw(COMPTIME_KW)
-            && p.nth_at(1, FOR_KW)
-        {
-            comptime_for_assoc_item(p);
-            continue;
-        }
-        item_or_macro(p, true, false, false);
+        impl_item(p, true);
     }
     p.expect_token(R_CURLY);
     m.complete(p, ASSOC_ITEM_LIST);
+}
+
+pub(crate) fn impl_item<S: Sink>(p: &mut Parser<'_, S>, stop_on_r_curly: bool) {
+    if p.blaze_comptime_enabled() && p.at_contextual_kw(COMPTIME_KW) && p.nth_at(1, FOR_KW) {
+        comptime_for_assoc_item(p);
+    } else {
+        item_or_macro(p, stop_on_r_curly, false, false);
+    }
 }
 
 /// Whether the parser is positioned at a Blaze-edition trait law item:

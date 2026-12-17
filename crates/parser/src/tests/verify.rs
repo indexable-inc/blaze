@@ -211,6 +211,216 @@ fn where_predicates_and_negated_clauses_after_a_comma() {
 }
 
 #[test]
+fn comptime_for_item_preserves_interpolation_and_verification_context() {
+    use crate::{Extensions, FnQualifier, LexedStr, Reparser, Step, SyntaxKind, VerificationEnabled};
+
+    let edition = Edition::Edition2024;
+    let text = "#[cfg_attr(any(), marker(fn))] ghost fn get_{f.name}() { proof { } }";
+    let input = LexedStr::new(edition, text).to_input(edition);
+    let tokens = input.tokens().with_extensions(Extensions::ALL_BLAZE)
+        .with_verification(VerificationEnabled::Enabled);
+    let output = Reparser::comptime_for_item().parse(tokens);
+    assert!(!output.iter().any(|step| matches!(step, Step::Error { .. })));
+    assert!(output.iter().any(|step| matches!(step, Step::Token { kind: SyntaxKind::PROOF_KW, .. })));
+    assert_eq!(
+        FnQualifier::fold_steps(output.iter(), None, |_, qualifier| Some(qualifier)),
+        Some(Some(FnQualifier::Ghost)),
+    );
+    assert_eq!(output.into_first_node().map(|(_, kind, len)| (kind, len)), Some((SyntaxKind::FN, tokens.len())));
+}
+
+#[test]
+fn comptime_for_item_reparses_nested_loops_as_associated_items() {
+    use crate::{Extensions, LexedStr, Reparser, Step, SyntaxKind};
+
+    let edition = Edition::Edition2024;
+    let text = "comptime for f in T::FIELDS {
+        comptime for g in U::FIELDS { fn get_{g.name}() {} }
+        fn set_{f.name}() {}
+    }";
+    let input = LexedStr::new(edition, text).to_input(edition);
+    let tokens = input.tokens().with_extensions(Extensions::ALL_BLAZE);
+    let output = Reparser::comptime_for_item().parse(tokens);
+    assert!(!output.iter().any(|step| matches!(step, Step::Error { .. })));
+    for expected in [SyntaxKind::FOR_EXPR, SyntaxKind::ASSOC_ITEM_LIST, SyntaxKind::FN] {
+        let count = output.iter().filter(|step| {
+            matches!(step, Step::Enter { kind } if *kind == expected)
+        }).count();
+        assert_eq!(count, 2, "{expected:?}");
+    }
+    assert_eq!(
+        output.into_first_node().map(|(_, kind, len)| (kind, len)),
+        Some((SyntaxKind::FOR_EXPR, tokens.len())),
+    );
+}
+
+#[test]
+fn skipped_header_spans_cover_one_complete_decoration() {
+    use crate::SyntaxKind::{ATTR, DOC_COMMENT, IMPL_RESTRICTION, VISIBILITY};
+
+    let valid = |kind, text: &str| crate::valid_fn_decoration(kind, Edition::Edition2024, text);
+    for (kind, text) in [
+        (DOC_COMMENT, "/// doc"),
+        (DOC_COMMENT, "/*! doc */"),
+        (ATTR, r#"#[marker({[proof]}, "]")]"#),
+        (VISIBILITY, "pub"),
+        (VISIBILITY, "pub(in crate::scope)"),
+        (IMPL_RESTRICTION, "impl(crate)"),
+        (IMPL_RESTRICTION, "impl(in super::scope)"),
+    ] {
+        assert!(valid(kind, text), "{text}");
+        assert!(!valid(kind, ""), "{kind:?}");
+        assert!(!valid(kind, &format!("{text}\nproof")), "{text}");
+    }
+    for (kind, text) in [
+        (DOC_COMMENT, "// ordinary"),
+        (ATTR, "#[]"),
+        (ATTR, "#[marker([)])]"),
+        (VISIBILITY, "pub(crate"),
+        (IMPL_RESTRICTION, "impl(scope)"),
+    ] {
+        assert!(!valid(kind, text), "{text}");
+    }
+}
+
+#[test]
+fn only_direct_function_header_children_supply_qualifiers() {
+    use crate::FnQualifier::{
+        Async, Comptime, Const, Default, Extern, Final, Gen, Ghost, Proof, Pure, Safe, Spec, Unsafe,
+    };
+    use crate::{Extensions, FnQualifier, LexedStr, Step, SyntaxKind, TopEntryPoint};
+
+    let text = r#"
+        #[cfg_attr(any(), marker(fn))] ghost fn a() {}
+        #[cfg_attr(any(), marker(ghost))] fn b() { proof fn nested() {} }
+        #[doc = "fn"]
+        #[attr([{fn ghost proof spec async const unsafe extern "C"}])]
+        pub(in crate::fn_mod) /* ghost */ proof fn c() {}
+        pub(crate) const unsafe extern "C" spec fn d() {}
+        trait Tr { final ghost fn method(); }
+        impl Tr for T { default async gen unsafe proof fn method() {} }
+        unsafe extern "C" { pub safe fn foreign(); }
+        pure comptime fn meta() {}
+        extern "ghost fn" fn plain() {}
+        impl(crate) ghost fn restricted() {}
+    "#;
+    let edition = Edition::Edition2024;
+    let input = LexedStr::new(edition, text).to_input(edition);
+    let output = TopEntryPoint::SourceFile.parse(input.tokens().with_extensions(Extensions::ALL_BLAZE));
+    for step in output.iter() {
+        if let Step::Error { msg } = step {
+            panic!("{msg}");
+        }
+    }
+    let mut steps = output.iter();
+    let mut headers = Vec::new();
+    while let Some(step) = steps.next() {
+        if matches!(step, Step::Enter { kind: SyntaxKind::FN }) {
+            let stream = core::iter::once(step).chain(steps.by_ref());
+            let header = FnQualifier::fold_steps(stream, Vec::new(), |mut items, qualifier| {
+                items.push(qualifier);
+                items
+            });
+            headers.push(header);
+        }
+    }
+    assert_eq!(
+        headers,
+        [
+            Some(vec![Ghost]),
+            Some(vec![]),
+            Some(vec![Proof]),
+            Some(vec![Proof]),
+            Some(vec![Const, Unsafe, Extern, Spec]),
+            Some(vec![Final, Ghost]),
+            Some(vec![Default, Async, Gen, Unsafe, Proof]),
+            Some(vec![Safe]),
+            Some(vec![Pure, Comptime]),
+            Some(vec![Extern]),
+            Some(vec![Ghost]),
+        ]
+    );
+}
+
+#[test]
+fn folded_header_requires_an_abi_node_for_extern() {
+    use crate::FnQualifier;
+    use crate::SyntaxKind::{ABI, EXTERN_KW, FN_KW};
+
+    let fold = |kind| FnQualifier::fold_header([kind, FN_KW].into_iter(), None, |_, q| Some(q));
+    assert_eq!(fold(EXTERN_KW), None);
+    assert_eq!(fold(ABI), Some(Some(FnQualifier::Extern)));
+}
+
+#[test]
+fn qualifier_events_stop_at_the_direct_keyword_or_reject_an_incomplete_header() {
+    use crate::SyntaxKind::{ABI, ATTR, ERROR, EXTERN_KW, FIELD_EXPR, FN, FN_KW, GHOST_KW, STRING, STRUCT_KW, TOKEN_TREE};
+    use crate::{FnQualifier, Step};
+
+    let enter = |kind| Step::Enter { kind };
+    let zero = |kind| Step::Token { kind, n_input_tokens: 0 };
+    let token = |kind| Step::Token { kind, n_input_tokens: 1 };
+    let mut steps = [
+        enter(FN), enter(ATTR), enter(TOKEN_TREE), token(GHOST_KW), token(FN_KW),
+        Step::Exit, Step::Exit, token(FN_KW), token(GHOST_KW),
+    ].into_iter();
+    assert_eq!(FnQualifier::fold_steps(&mut steps, None, |_, q| Some(q)), Some(None));
+    assert_eq!(steps.next(), Some(token(GHOST_KW)));
+    let bare_extern = [enter(FN), enter(ABI), token(EXTERN_KW), Step::Exit, token(FN_KW)];
+    assert_eq!(
+        FnQualifier::fold_steps(bare_extern.into_iter(), None, |_, q| Some(q)),
+        Some(Some(FnQualifier::Extern))
+    );
+
+    for invalid in [ERROR, TOKEN_TREE] {
+        let children = [GHOST_KW, invalid, FN_KW];
+        assert_eq!(FnQualifier::fold_header(children.into_iter(), (), |(), _| ()), None);
+    }
+    for ends_in_dot in [false, true] {
+        let mut stream = vec![enter(FN), enter(ATTR)];
+        if !ends_in_dot {
+            stream.push(enter(FIELD_EXPR));
+        }
+        stream.extend([Step::FloatSplit { ends_in_dot }, token(GHOST_KW), token(FN_KW)]);
+        assert_eq!(FnQualifier::fold_steps(stream.into_iter(), (), |(), _| ()), None);
+
+        let mut valid = vec![enter(FN), enter(ATTR), enter(FIELD_EXPR)];
+        if !ends_in_dot {
+            valid.push(enter(FIELD_EXPR));
+        }
+        valid.extend([Step::FloatSplit { ends_in_dot }, token(GHOST_KW), Step::Exit, token(FN_KW)]);
+        assert_eq!(FnQualifier::fold_steps(valid.into_iter(), None, |_, q| Some(q)), Some(None));
+    }
+
+    for stream in [
+        vec![],
+        vec![Step::Exit, token(FN_KW)],
+        vec![enter(FN), token(GHOST_KW)],
+        vec![enter(FN), enter(FN_KW), Step::Exit, token(FN_KW)],
+        vec![enter(FN), enter(GHOST_KW), Step::Exit, token(FN_KW)],
+        vec![enter(FN), zero(FN_KW)],
+        vec![enter(FN), zero(GHOST_KW), token(FN_KW)],
+        vec![enter(FN), Step::Token { kind: FN_KW, n_input_tokens: 2 }],
+        vec![enter(FN), Step::FloatSplit { ends_in_dot: false }, token(FN_KW)],
+        vec![enter(FN), Step::FloatSplit { ends_in_dot: true }, token(FN_KW)],
+        vec![enter(FN), Step::Error { msg: "invalid header" }, token(FN_KW)],
+        vec![enter(FN), token(ATTR), token(FN_KW)],
+        vec![enter(FN), token(ABI), token(FN_KW)],
+        vec![enter(FN), token(EXTERN_KW), token(FN_KW)],
+        vec![enter(FN), enter(ABI), Step::Exit, token(FN_KW)],
+        vec![enter(FN), enter(ABI), zero(EXTERN_KW), Step::Exit, token(FN_KW)],
+        vec![enter(FN), enter(ABI), token(EXTERN_KW), zero(STRING), Step::Exit, token(FN_KW)],
+        vec![enter(FN), enter(ABI), token(EXTERN_KW), token(GHOST_KW), Step::Exit, token(FN_KW)],
+        vec![enter(FN), token(GHOST_KW), token(GHOST_KW), token(FN_KW)],
+        vec![enter(FN), token(STRUCT_KW), token(FN_KW)],
+        vec![enter(FN), Step::Exit, enter(FN), token(FN_KW)],
+        vec![enter(FN), enter(ATTR), enter(TOKEN_TREE), token(FN_KW), Step::Exit],
+    ] {
+        assert_eq!(FnQualifier::fold_steps(stream.into_iter(), (), |(), _| ()), None);
+    }
+}
+
+#[test]
 fn long_qualifier_runs_recover_inside_one_function() {
     let text = "spec proof spec proof spec proof spec proof spec proof fn f() {}";
     let (tree, errors) = parse_lines(text, Edition::CURRENT);
@@ -223,6 +433,8 @@ fn long_qualifier_runs_recover_inside_one_function() {
 
 #[test]
 fn extra_qualifiers_are_errors_inside_the_recovered_function() {
+    use crate::{FnQualifier, LexedStr, Reparser};
+
     for first in ["spec", "proof", "ghost", "spec const"] {
         for extra in ["spec", "proof", "ghost"] {
             let text = format!("{first} {extra} fn f() {{}} fn next() {{}}");
@@ -241,6 +453,9 @@ fn extra_qualifiers_are_errors_inside_the_recovered_function() {
                 1
             );
             assert!(has_run(&tree, &["ERROR", &format!("IDENT \"{extra}\"")]), "{tree:?}");
+            let input = LexedStr::new(Edition::CURRENT, &text).to_input(Edition::CURRENT);
+            let recovered = Reparser::top_level_item().parse(input.tokens());
+            assert_eq!(FnQualifier::fold_steps(recovered.iter(), (), |(), _| ()), None, "{text}");
         }
     }
 }
