@@ -1,8 +1,8 @@
 {
   "crate": "blaze-ssh",
   "status": "clean",
-  "wave": 2,
-  "last_pr": 3957,
+  "wave": 3,
+  "last_pr": 4057,
   "fixed": [
     {
       "pr": 3913,
@@ -16,17 +16,30 @@
         "crates/blaze-ssh/src/proto.rs",
         "crates/blaze-ssh/src/tests.rs"
       ]
+    },
+    {
+      "pr": 4057,
+      "lane": "H189",
+      "severity": "P0",
+      "summary": "Eliminate production direct indexing, narrowing casts, unchecked splits, and fallible allocation traps across SSH parsers and BSH1 framing",
+      "mechanism": "Replaced all 35 direct indexing expressions, 3 integer casts, and 1 unchecked split across config.rs, known_hosts.rs, proto.rs, and lib.rs; added fallible bounded collection growth, shared line limits, and checked BSH1 frame/completion length accounting; verified #![forbid(unsafe_code)], 0 panics, 0 Stage-0 traps, 0 #[allow(...)], and 0 finite-enum wildcards.",
+      "files": [
+        "crates/blaze-ssh/src/config.rs",
+        "crates/blaze-ssh/src/known_hosts.rs",
+        "crates/blaze-ssh/src/lib.rs",
+        "crates/blaze-ssh/src/proto.rs"
+      ]
     }
   ],
   "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Self-contained #![no_std] #![blaze::sans_io] #![forbid(unsafe_code)] SSH config, known_hosts, and BSH1 wire protocol crate; hardened in #3913 (H47) and verified clean in #3957 (H79)."
+    "notes": "Self-contained #![no_std] #![blaze::sans_io] #![forbid(unsafe_code)] SSH config, known_hosts, and BSH1 wire protocol crate; hardened in #3913 (H47), verified clean in #3957 (H79), and panic-free/DoS hardened in #4057 (H189)."
   },
   "conclusions": [
     "BSH1 framing enforces incremental header validation, bounded buffering, exact payload consumption, and terminal codec errors (#3913).",
     "SSH config and known_hosts parsers bound Include depth/traversal, %h expansion, and run Unicode-safe linear-space glob matching (#3913).",
-    "Ledger recorded and verified clean with zero open P0/P1 findings (#3957)."
+    "All production paths hold zero panics, zero direct indexing, zero narrowing casts, bounded fallible allocations, zero Stage-0 traps, and zero finite-enum wildcards (#4022, #4057)."
   ]
 }

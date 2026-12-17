@@ -1,8 +1,8 @@
 {
   "crate": "blaze-compute-quic",
   "status": "clean",
-  "wave": 2,
-  "last_pr": 3957,
+  "wave": 3,
+  "last_pr": 4057,
   "fixed": [
     {
       "pr": 3913,
@@ -15,17 +15,29 @@
         "crates/blaze-compute-quic/src/scheduler.rs",
         "crates/blaze-compute-quic/src/sim_tests.rs"
       ]
+    },
+    {
+      "pr": 4057,
+      "lane": "H189",
+      "severity": "P0",
+      "summary": "Eliminate production unchecked indexing, fallible allocation hazards, and counter arithmetic overflows in compute-over-QUIC",
+      "mechanism": "Replaced unchecked fixed-size decoding, task/action indexing, removal/compaction arithmetic, and verification allocations in protocol.rs, scheduler.rs, and unmanaged.rs with checked bounds and fallible reserves; verified #![forbid(unsafe_code)], 0 panics, 0 Stage-0 traps, 0 #[allow(...)], and 0 finite-enum wildcards.",
+      "files": [
+        "crates/blaze-compute-quic/src/protocol.rs",
+        "crates/blaze-compute-quic/src/scheduler.rs",
+        "crates/blaze-compute-quic/src/unmanaged.rs"
+      ]
     }
   ],
   "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Self-contained #![no_std] #![blaze::sans_io] #![forbid(unsafe_code)] compute RPC framing and LPT work scheduler; hardened in #3913 (H47) and verified clean in #3957 (H79)."
+    "notes": "Self-contained #![no_std] #![blaze::sans_io] #![forbid(unsafe_code)] compute RPC framing and LPT work scheduler; hardened in #3913 (H47), verified clean in #3957 (H79), and panic-free/DoS hardened in #4057 (H189)."
   },
   "conclusions": [
     "Wire framing enforces checked aggregate lengths, exact trailing-byte consumption, and constant-time tag validation (#3913).",
     "Indexed heap-based LPT scheduler rolls back atomically on allocation failure and bounds registries/quarantine/deadlines (#3913).",
-    "Ledger recorded and verified clean with zero open P0/P1 findings (#3957)."
+    "All production modules hold zero panics, zero unchecked indexing/slicing, fallible bounded allocations, zero Stage-0 traps, and zero finite-enum wildcards (#4022, #4057)."
   ]
 }

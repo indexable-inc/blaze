@@ -1,8 +1,8 @@
 {
   "crate": "blaze-quic",
   "status": "clean",
-  "wave": 2,
-  "last_pr": 3957,
+  "wave": 3,
+  "last_pr": 4057,
   "fixed": [
     {
       "pr": 3913,
@@ -30,18 +30,33 @@
         "crates/blaze-quic/src/tests.rs",
         "crates/blaze-quic/src/wire.rs"
       ]
+    },
+    {
+      "pr": 4057,
+      "lane": "H189",
+      "severity": "P0",
+      "summary": "Eliminate remaining production panics/expects/asserts, unchecked packet/varint/CID slicing, and unbounded reassembly/stream/connection maps",
+      "mechanism": "Removed all remaining unreachable!, assert!, and .expect() sites across config.rs, conn.rs, endpoint.rs, types.rs, varint.rs, and wire.rs; replaced unchecked slicing/splitting/copies with checked bounds, bounded receive windows (16 MiB), CRYPTO buffers (64 KiB), retained stream maps (16,384), and endpoint handles (65,536), added fallible allocations with rollback and connection-loss wakeups, and verified #![forbid(unsafe_code)], 0 Stage-0 traps, 0 #[allow(...)], and 0 finite-enum wildcards.",
+      "files": [
+        "crates/blaze-quic/src/config.rs",
+        "crates/blaze-quic/src/conn.rs",
+        "crates/blaze-quic/src/endpoint.rs",
+        "crates/blaze-quic/src/types.rs",
+        "crates/blaze-quic/src/varint.rs",
+        "crates/blaze-quic/src/wire.rs"
+      ]
     }
   ],
   "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Self-contained #![no_std] #![forbid(unsafe_code)] sans-IO RFC 9000/9001/9002/9221 QUIC core over blaze-tls, blaze-sha256, and blaze-own; clean after #3913 (H47) and #3957 (H79)."
+    "notes": "Self-contained #![no_std] #![forbid(unsafe_code)] sans-IO RFC 9000/9001/9002/9221 QUIC core over blaze-tls, blaze-sha256, and blaze-own; clean after #3913 (H47), #3957 (H79), and #4057 (H189)."
   },
   "conclusions": [
     "Forged QUIC Retry packets are rejected by construction via RFC 9001 §5.8 AES-128-GCM Retry Integrity Tag verification before any state mutation, verified against RFC 9001 Appendix A.4 (#3957).",
     "TLS alerts map losslessly into QUIC CRYPTO_ERROR (0x0100 + alert), QUIC enforces mandatory ALPN (0x0178), and pre-confirmation CONNECTION_CLOSE transmits across available encryption levels (#3957).",
     "Server 0-RTT key retention until first authenticated 1-RTT packet and active_connection_id_limit resumption checks enforce RFC 9001 §4.9.3 and RFC 9000 §7.4.1 (#3957).",
-    "Zero open P0/P1 issues remain after #3913 and #3957."
+    "All production modules hold zero panics/asserts/unwraps/expects, zero unchecked indexing/slicing, bounded windows/buffers/tables with fallible allocation rollback, zero Stage-0 traps, and zero finite-enum wildcards (#4022, #4057)."
   ]
 }

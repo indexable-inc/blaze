@@ -1,8 +1,8 @@
 {
   "crate": "blaze-h2",
   "status": "clean",
-  "wave": 2,
-  "last_pr": 3957,
+  "wave": 3,
+  "last_pr": 4057,
   "fixed": [
     {
       "pr": 3913,
@@ -29,17 +29,38 @@
         "crates/blaze-h2/src/tests/hpack_rfc.rs",
         "crates/blaze-h2/src/tests/mod.rs"
       ]
+    },
+    {
+      "pr": 4057,
+      "lane": "H189",
+      "severity": "P0",
+      "summary": "Eliminate production unchecked indexing, flow-control/HPACK arithmetic hazards, and unbounded output/stream retention",
+      "mechanism": "Replaced unchecked framing, HPACK integer/Huffman/table, and field-span indexing with checked reads returning typed errors, hardened flow-control and eviction accounting, bounded retained streams and queued output with OutputOverCap reporting, released oversized body buffers after partial reads, and verified 0 panics, 0 Stage-0 traps, 0 #[allow(...)], and 0 finite-enum wildcards.",
+      "files": [
+        "crates/blaze-h2/src/conn.rs",
+        "crates/blaze-h2/src/error.rs",
+        "crates/blaze-h2/src/frame.rs",
+        "crates/blaze-h2/src/head.rs",
+        "crates/blaze-h2/src/hpack/decoder.rs",
+        "crates/blaze-h2/src/hpack/encoder.rs",
+        "crates/blaze-h2/src/hpack/huffman.rs",
+        "crates/blaze-h2/src/hpack/int.rs",
+        "crates/blaze-h2/src/hpack/table.rs",
+        "crates/blaze-h2/src/lib.rs",
+        "crates/blaze-h2/src/tests/attacks.rs",
+        "crates/blaze-h2/src/tests/frames.rs"
+      ]
     }
   ],
   "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Self-contained #![no_std] #![blaze::sans_io] #![forbid(unsafe_code)] RFC 9113 HTTP/2 + RFC 7541 HPACK sans-IO machine over blaze-own; hardened in #3913 (H47) and verified clean in #3957 (H79)."
+    "notes": "Self-contained #![no_std] #![blaze::sans_io] #![forbid(unsafe_code)] RFC 9113 HTTP/2 + RFC 7541 HPACK sans-IO machine over blaze-own; hardened in #3913 (H47), verified clean in #3957 (H79), and panic-free/DoS hardened in #4057 (H189)."
   },
   "conclusions": [
     "HPACK dynamic-table shrink enforcement, redundant integer rejection, and bounded queues close HPACK bomb and Rapid Reset/control-frame DoS vectors (#3913).",
     "Exhaustive stream state transitions and strict pseudo-header/Content-Length validation enforce RFC 9113 conformance (#3913).",
-    "Ledger recorded and verified clean with zero open P0/P1 findings (#3957)."
+    "All 15 production modules hold zero panics, zero unchecked runtime indexing/slicing, bounded stream/output queues, zero Stage-0 traps, and zero finite-enum wildcards (#4022, #4057)."
   ]
 }

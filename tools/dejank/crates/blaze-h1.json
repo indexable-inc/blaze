@@ -1,8 +1,8 @@
 {
   "crate": "blaze-h1",
   "status": "clean",
-  "wave": 2,
-  "last_pr": 3957,
+  "wave": 3,
+  "last_pr": 4057,
   "fixed": [
     {
       "pr": 3913,
@@ -16,17 +16,29 @@
         "crates/blaze-h1/src/response.rs",
         "crates/blaze-h1/src/tests.rs"
       ]
+    },
+    {
+      "pr": 4057,
+      "lane": "H189",
+      "severity": "P0",
+      "summary": "Eliminate production direct indexing, narrowing casts, and unchecked splits across HTTP/1.1 parser and serializer",
+      "mechanism": "Replaced all 30 direct indexing expressions, 17 integer casts, and 1 unchecked split across request.rs, redirect.rs, and response.rs with checked bounds and arithmetic returning typed Error/Why; verified #![forbid(unsafe_code)], 0 Stage-0 traps, 0 #[allow(...)], and 0 finite-enum wildcards.",
+      "files": [
+        "crates/blaze-h1/src/redirect.rs",
+        "crates/blaze-h1/src/request.rs",
+        "crates/blaze-h1/src/response.rs"
+      ]
     }
   ],
   "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Self-contained #![no_std] #![blaze::sans_io] #![forbid(unsafe_code)] HTTP/1.1 core over blaze-own; hardened in #3913 (H47) and verified clean in #3957 (H79)."
+    "notes": "Self-contained #![no_std] #![blaze::sans_io] #![forbid(unsafe_code)] HTTP/1.1 core over blaze-own; hardened in #3913 (H47), verified clean in #3957 (H79), and panic-free/DoS hardened in #4057 (H189)."
   },
   "conclusions": [
     "Strict CRLF, chunked, and TE+CL request/response smuggling checks and terminal parser failure states close framing desync bugs by construction (#3913).",
     "Redirect scheme restrictions and HTTPS downgrade refusal enforce transport security invariants (#3913).",
-    "Ledger recorded and verified clean with zero open P0/P1 findings (#3957)."
+    "Production HTTP/1.1 request, response, and redirect paths hold zero panics, zero direct indexing, zero narrowing casts, zero Stage-0 traps, and zero finite-enum wildcards (#4022, #4057)."
   ]
 }
