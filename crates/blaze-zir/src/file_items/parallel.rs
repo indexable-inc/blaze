@@ -119,7 +119,7 @@ fn batches<'r, 'a>(
     let cap = (len / count + usize::from(len % count != 0)).max(1);
     let weight = |range: Range| range.to_usize().len().clamp(1, cap);
     let mut remaining = ranges.iter().copied().map(weight).try_fold(0usize, usize::checked_add)?;
-    let mut jobs = guard(Vec::<Job<'r, 'a>>::with_capacity(count), alloc);
+    let mut jobs = guard(Vec::<Job<'r, 'a>>::with_capacity(count.min(super::INITIAL_ROWS)), alloc);
     for jobs_left in (1..=count).rev() {
         let target = remaining / jobs_left + usize::from(remaining % jobs_left != 0);
         let mut end = 1;
@@ -222,7 +222,7 @@ fn try_outline_parts<'a>(
     drop(jobs);
     let mut outlines = vector::<Outline<'_>>(shared.local());
     with alloc = shared.local() {
-        outlines.reserve_exact(rows.len());
+        outlines.reserve_exact(rows.len().min(super::INITIAL_ROWS));
         for slot in rows.iter_mut() {
             let part = blaze_own::take_option(slot)?;
             outlines.push(part.into_outline());

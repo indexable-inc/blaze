@@ -248,7 +248,7 @@ impl IntTy {
         if w == 0 {
             0
         } else if w >= 128 {
-            i128::MAX as u128
+            u128::MAX >> 1
         } else {
             (1u128 << (w - 1)) - 1
         }
@@ -1596,7 +1596,7 @@ pub enum Expr {
     Asm {
         row: RowIdx,
     },
-    /// `offset_of!(T, a.b)`: the field names in `ids`.
+    /// Byte offset of a field path such as `a.b` in `ty`, with field names in `ids`.
     OffsetOf {
         ty: TypeId,
         fields: List,

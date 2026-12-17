@@ -212,8 +212,9 @@ fn read_column<'a, T: Record>(
     field: &'a Verified<Slice<T>>, cursor: &mut usize, alignment: usize,
 ) -> Result<&'a [T], ZirRecordError> {
     let start = padded_end(Verified::bytes(field), *cursor, alignment)?;
-    // Both positions are within one byte slice, hence at most isize::MAX.
-    if start as i64 - Verified::at(field) as i64 != i64::from(field.offset) {
+    let offset = isize::try_from(field.offset)
+        .map_err(|_| ZirRecordError::Invalid("ZIR column offset"))?;
+    if Verified::at(field).checked_add_signed(offset) != Some(start) {
         return Err(ZirRecordError::Invalid("ZIR column offset"));
     }
     let values = field.items().as_slice();

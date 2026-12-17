@@ -436,7 +436,9 @@ impl<'b> ZirBodyView<'b> {
         let Some(end) = self.head_opt(head::FN_TEXT_PREFIX) else {
             return Ok(None);
         };
-        if self.item.as_bytes().get(end as usize) != Some(&delimiter) {
+        let offset = usize::try_from(end)
+            .map_err(|_| TextAt::Malformed(self.range(Range::new(0, end))))?;
+        if self.item.as_bytes().get(offset) != Some(&delimiter) {
             return Err(TextAt::Malformed(self.range(Range::new(0, end))));
         }
         Ok(Some(end))
@@ -462,10 +464,13 @@ impl<'b> ZirBodyView<'b> {
             return Err(malformed);
         }
         if r.end <= item {
-            return self.item.get(r.start as usize..r.end as usize).ok_or(malformed);
+            let start = usize::try_from(r.start).map_err(|_| malformed)?;
+            let end = usize::try_from(r.end).map_err(|_| malformed)?;
+            return self.item.get(start..end).ok_or(malformed);
         }
-        let start = r.start.checked_sub(item).ok_or(malformed)? as usize;
-        let bytes = self.expanded.get(start..(r.end - item) as usize).ok_or(malformed)?;
+        let start = usize::try_from(r.start.checked_sub(item).ok_or(malformed)?).map_err(|_| malformed)?;
+        let end = usize::try_from(r.end - item).map_err(|_| malformed)?;
+        let bytes = self.expanded.get(start..end).ok_or(malformed)?;
         core::str::from_utf8(bytes).map_err(|_| malformed)
     }
 
@@ -545,11 +550,11 @@ impl<'b> ZirBodyView<'b> {
     /// The ABI string's range of an `extern "abi"` item; `None` with no `extern` or `extern`
     /// alone.
     pub fn abi(&self) -> Option<BodyRange> {
-        match self.head[head::ABI] {
-            NONE => None,
-            start if start == NONE - 1 => None,
-            start => Some(self.range(Range::new(start, self.head[head::ABI + 1]))),
+        let start = self.head_opt(head::ABI)?;
+        if start == NONE - 1 {
+            return None;
         }
+        Some(self.range(Range::new(start, *self.head.get(head::ABI + 1)?)))
     }
 
     fn ranged(&self, column: &'static str, all: &[Range], i: u32) -> Result<BodyRange, BadRow> {
@@ -644,7 +649,8 @@ impl<'b> ZirBodyView<'b> {
         if past > self.mark_bytes.len() / MARK {
             return Err(bad);
         }
-        let mut out = guard(cap::Vec::with_capacity(past.checked_sub(first).ok_or(bad)?), alloc);
+        let count = past.checked_sub(first).ok_or(bad)?;
+        let mut out = guard(cap::Vec::with_capacity(count.min(1024)), alloc);
         for i in first..past {
             let bytes = self.mark_bytes.chunks_exact(MARK).nth(i).ok_or(bad)?;
             let mark = crate::body::mark_site::TextMark::from_bytes(bytes).ok_or(bad)?;
@@ -670,7 +676,8 @@ impl<'b> ZirBodyView<'b> {
         let first = self.mark_starts.partition_point(|&s| s < item_len);
         if first == self.mark_starts.len() { return Ok(None); }
         if self.mark_starts.len() > self.mark_bytes.len() / MARK { return Err(bad); }
-        let mut out = guard(cap::Vec::<(u32, TextMark)>::with_capacity(self.mark_starts.len() - first), alloc);
+        let count = self.mark_starts.len() - first;
+        let mut out = guard(cap::Vec::<(u32, TextMark)>::with_capacity(count.min(1024)), alloc);
         for (i, &start) in self.mark_starts.iter().enumerate().skip(first) {
             let rel = start.checked_sub(item_len).ok_or(bad)?;
             if rel >= self.lens.expanded_len { return Err(bad); }
@@ -801,13 +808,15 @@ impl<'b> ZirBodyView<'b> {
 }
 
 fn at<T: Copy>(column: &'static str, all: &[T], i: u32) -> Result<T, BadRow> {
-    all.get(i as usize).copied().ok_or(BadRow { column, tag: u16::MAX })
+    let bad = BadRow { column, tag: u16::MAX };
+    all.get(usize::try_from(i).map_err(|_| bad)?).copied().ok_or(bad)
 }
 
 fn slice<'b, T>(column: &'static str, all: &'b [T], l: List) -> Result<&'b [T], BadRow> {
-    let start = l.start as usize;
     let bad = BadRow { column, tag: u16::MAX };
-    let end = start.checked_add(l.len as usize).ok_or(bad)?;
+    let start = usize::try_from(l.start).map_err(|_| bad)?;
+    let len = usize::try_from(l.len).map_err(|_| bad)?;
+    let end = start.checked_add(len).ok_or(bad)?;
     all.get(start..end).ok_or(bad)
 }
 
@@ -845,11 +854,11 @@ impl<'b> ZirBodyView<'b> {
     }
 
     pub fn verification(&self) -> parser::VerificationEnabled {
-        parser::VerificationEnabled::from_bool(self.head[head::VERIFICATION] == 1)
+        parser::VerificationEnabled::from_bool(self.head_opt(head::VERIFICATION) == Some(1))
     }
 
     pub fn fn_mode(&self) -> FnMode {
-        super::machine::sig::fn_mode(self.head[head::FLAGS])
+        super::machine::sig::fn_mode(self.head.get(head::FLAGS).copied().unwrap_or(NONE))
     }
 
     /// ZirBody `requires(...)` precondition expression ids for a function body.
@@ -919,9 +928,12 @@ impl<'b> ZirBodyView<'b> {
     /// [`crate::body::scope_origin::CallAt::Expansion`] is of this text.
     pub fn expansion_text(&self, j: u32) -> Result<&'b str, TextAt> {
         let bad = TextAt::Row(BadRow { column: "expansion_starts", tag: u16::MAX });
-        let start = *self.expansion_starts.get(j as usize).ok_or(bad)? as usize;
-        let end =
-            self.expansion_starts.get((j as usize).checked_add(1).ok_or(bad)?).map_or(self.expanded.len(), |e| *e as usize);
+        let index = usize::try_from(j).map_err(|_| bad)?;
+        let start = usize::try_from(*self.expansion_starts.get(index).ok_or(bad)?).map_err(|_| bad)?;
+        let end = match self.expansion_starts.get(index.checked_add(1).ok_or(bad)?) {
+            Some(&end) => usize::try_from(end).map_err(|_| bad)?,
+            None => self.expanded.len(),
+        };
         let bytes = self.expanded.get(start..end).ok_or(bad)?;
         core::str::from_utf8(bytes).map_err(|_| bad)
     }
@@ -991,7 +1003,7 @@ impl<'b> ZirBodyView<'b> {
 
     /// A lone type's root ([`crate::body::lower_type_text`]); `None` for any other record.
     pub fn type_root(&self) -> Option<TypeId> {
-        if self.head[head::MODE] != 3 {
+        if self.head_opt(head::MODE) != Some(3) {
             return None;
         }
         self.head_opt(head::TY).map(TypeId)
@@ -1000,13 +1012,14 @@ impl<'b> ZirBodyView<'b> {
     /// The item's visibility as written (`head::VIS`: a signature's; `Private` when none is
     /// written, and for a record with no item).
     pub fn vis(&self) -> Vis {
-        let Ok(code) = u16::try_from(self.head[head::VIS]) else { return Vis::Private };
-        Vis::decode(code, self.head[head::VIS + 1])
+        let Some([code, path, ..]) = self.head.get(head::VIS..) else { return Vis::Private };
+        let Ok(code) = u16::try_from(*code) else { return Vis::Private };
+        Vis::decode(code, *path)
     }
 
     /// Whether the item's own `cfg` turned it off.
     pub fn cfg_out(&self) -> bool {
-        self.head[head::CFG_OUT] == 1
+        self.head_opt(head::CFG_OUT) == Some(1)
     }
 }
 

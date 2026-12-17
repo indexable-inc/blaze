@@ -482,13 +482,14 @@ fn instruction_kind(data: u64) -> Option<SyntaxKind> {
 impl<'z> ZirFeed<'z, '_> {
     fn tokens(&self, range: RangeU32) -> Option<ZirTokens<'z>> {
         let ranges = self.zir.token_ranges.get(range.as_range())?;
+        let item = usize::try_from(self.item).ok()?;
         // An empty row at item EOF cannot borrow the next item's position.
         let end = if let Some(last) = ranges.last() {
             last.end
-        } else if range.start == self.zir.item_tokens.get(self.item as usize)?.end {
-            self.zir.item_source_range(self.item as usize)?.end
+        } else if range.start == self.zir.item_tokens.get(item)?.end {
+            self.zir.item_source_range(item)?.end
         } else {
-            self.zir.token_ranges.get(range.start as usize)?.start
+            self.zir.token_ranges.get(usize::try_from(range.start).ok()?)?.start
         };
         Some(ZirTokens { ranges, raw: self.zir.raw_tokens.get(range.as_range())?, at: 0, base: self.base, end })
     }
@@ -605,7 +606,7 @@ impl<'z> ZirFeed<'z, '_> {
                     let capacity = tokens.raw.len().checked_add(Tokens::PAD)?;
                     core::alloc::Layout::array::<u32>(capacity).ok()?;
                     let words = with alloc = scratch {
-                        let mut words = guard(Vec::<u32>::with_capacity(capacity), scratch);
+                        let mut words = guard(Vec::<u32>::with_capacity(capacity.min(1024)), scratch);
                         words.extend_from_slice(tokens.raw);
                         words.extend_from_slice(&[Tokens::EOF_WORD; Tokens::PAD]);
                         words
@@ -691,14 +692,17 @@ fn valid_item_events(zir: ZirView<'_>, start: usize, end: usize, ends: &mut Vec<
 fn feed_zir_item(
     m: &mut Machine<'_, '_, '_, '_>, zir: ZirView<'_>, item: usize, mode: Mode, expand: Option<&mut dyn Expand>,
 ) {
-    let (Some(sig), Some(&base), Ok(item)) = (
+    let (Some(sig), Some(&base), Ok(item_id)) = (
         zir.item_sig_range.get(item), zir.item_file_starts.get(item), u32::try_from(item),
     ) else {
         m.parse_error();
         return;
     };
-    let start = sig.start as usize;
-    if zir.inst_tokens.get(start) != zir.item_tokens.get(item as usize) {
+    let Ok(start) = usize::try_from(sig.start) else {
+        m.parse_error();
+        return;
+    };
+    if zir.inst_tokens.get(start) != zir.item_tokens.get(item) {
         m.parse_error();
         return;
     }
@@ -722,7 +726,7 @@ fn feed_zir_item(
     // Reuse the preflight's stack as the replay stack.
     ends.clear();
     let mut cursor = ZirFeed {
-        zir, base, item, at: start, end, mode,
+        zir, base, item: item_id, at: start, end, mode,
         closes: ends,
         replay: None,
     };

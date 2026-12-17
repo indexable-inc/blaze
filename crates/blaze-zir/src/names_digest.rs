@@ -407,7 +407,7 @@ fn head(written: &str) -> Head<'_> {
         return Head::Unread;
     }
     // The prefix contains only ASCII, so its end is a UTF-8 boundary.
-    let (first, after) = rest.split_at(len);
+    let Some((first, after)) = rest.get(..len).zip(rest.get(len..)) else { return Head::Unread };
     if after.starts_with('#') || after.as_bytes().first().is_some_and(|b| !b.is_ascii()) {
         // A raw name or a Unicode continuation may extend a built-in prefix.
         return Head::Unread;

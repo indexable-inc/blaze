@@ -561,7 +561,7 @@ pub fn expand_file_item_comptime_fors(
     }
 
     let mut out = LinearGuard::new(
-        CapString::try_with_capacity(source.len())?,
+        CapString::try_with_capacity(source.len().min(MAX_ITEM_FOR_BYTES))?,
         move |s: CapString| s.drop_with(alloc),
     );
     let mut cursor = 0usize;
@@ -729,7 +729,10 @@ fn expand_block_into(
             );
             let nested_blocks = scratch::guard(try_extract_item_for_blocks(nested_file.view())?, alloc);
             if !nested_blocks.is_empty() {
-                let mut nested_out = scratch::guard(CapString::try_with_capacity(substituted.len())?, alloc);
+                let mut nested_out = scratch::guard(
+                    CapString::try_with_capacity(substituted.len().min(MAX_ITEM_FOR_BYTES))?,
+                    alloc,
+                );
                 let src = substituted.as_str();
                 let mut cursor = 0usize;
                 for &inner in nested_blocks.as_slice() {
@@ -1398,17 +1401,15 @@ fn validate_type_element(
     let output = TopEntryPoint::Type.parse(tokens);
     for step in output.steps() {
         match step {
-            OutlineStep::Step(Step::Error { .. }) => {
+            OutlineStep::Step(Step::Error { .. } | Step::Enter { kind: K::ERROR }) => {
                 return Err(ItemComptimeForError::NonTypeElement {
                     element: TextHead::of(trimmed),
                 });
             }
-            OutlineStep::Step(Step::Enter { kind }) if kind == K::ERROR => {
-                return Err(ItemComptimeForError::NonTypeElement {
-                    element: TextHead::of(trimmed),
-                });
-            }
-            OutlineStep::Step(_) | OutlineStep::Lazy { .. } => {}
+            OutlineStep::Step(
+                Step::Enter { .. } | Step::Exit | Step::Token { .. } | Step::FloatSplit { .. },
+            )
+            | OutlineStep::Lazy { .. } => {}
         }
     }
     Ok(())

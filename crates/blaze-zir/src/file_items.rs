@@ -44,6 +44,9 @@ pub(crate) use walk::rows::project;
 
 pub use crate::{ITEM_DOMAIN, NAMES_DOMAIN, SIGNATURE_DOMAIN, SURFACE_DOMAIN};
 
+// Bound eager reservations only. Larger outlines grow as rows arrive.
+pub(super) const INITIAL_ROWS: usize = 1024;
+
 /// The outline of `text`, a source file of `edition`, in `alloc`: every item it declares at any
 /// module-level nesting, in source order, and the syntax errors of the parse. It always
 /// returns: what did not parse is in [`Outline::errors`], and an item-level stretch the parser

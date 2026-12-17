@@ -110,6 +110,8 @@ struct Segment {
 }
 
 impl Segment {
+    // A nonempty segment with at least two blocks splits into strictly smaller
+    // halves. Layout caps the root at 2^21 blocks, so descent takes at most 21 splits.
     fn split(self) -> (Self, Self) {
         let left = self.blocks / 2;
         (
@@ -145,6 +147,9 @@ impl Segment {
     }
 
     fn write(self, layout: Layout, bytes: &mut [u8]) -> Option<Summary> {
+        if self.blocks == 0 {
+            return None;
+        }
         let at = self.summary_at(layout);
         if self.blocks == 1 {
             let (start, end) = self.boundaries(layout);
@@ -167,6 +172,9 @@ impl Segment {
     }
 
     fn validate(self, layout: Layout, bytes: &[u8]) -> Result<Summary, BpTreeError> {
+        if self.blocks == 0 {
+            return Err(BpTreeError::InvalidEncoding);
+        }
         let expected = if self.blocks == 1 {
             let (start, end) = self.boundaries(layout);
             summarize(bytes, start, end)

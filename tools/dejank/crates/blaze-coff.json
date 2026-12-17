@@ -38,6 +38,7 @@
     "Wave-3 H178 (#4060) eliminated reachable production panics on malformed COFF objects, short imports, relocations, and Windows .lib archives in blaze-coff.",
     "H227 static audit found no production allocation. Object and archive verification bound table walks by the payload. Reused two verified primary slots for repeated and alternating relocation targets and replaced chunk APIs with checked slices for Stage-0.",
     "H227 iterators reuse the last long section or symbol name range (including shared suffixes) and the last archive long-name reference. Distinct uncached names still require scanning to their terminator.",
-    "H251 static audit confirmed core-only production code and matching blaze-own test APIs against origin/main. Replaced two Stage-0 div_ceil calls with a direct bitmap capacity check and overflow-safe stride rounding, preserving the minimum stride for empty tables."
+    "H251 static audit confirmed core-only production code and matching blaze-own test APIs against origin/main. Replaced two Stage-0 div_ceil calls with a direct bitmap capacity check and overflow-safe stride rounding, preserving the minimum stride for empty tables.",
+    "H299 static review passed all six safe-by-default rules. COFF table walks are bounded by verified byte ranges and relocation writes use checked fields. All four wildcard arms reject unknown integer codes. Production uses core only and forbids unsafe code. No source changes, compilation or tests."
   ]
 }

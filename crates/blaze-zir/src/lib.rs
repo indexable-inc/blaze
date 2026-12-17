@@ -9,6 +9,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 #![feature(allocator_api, register_tool, custom_inner_attributes)]
+#![feature(fn_traits, unboxed_closures)]
 #![register_tool(blaze)]
 #![blaze::sans_io]
 #![deny(blaze::std_use)]
@@ -90,6 +91,21 @@ pub use repr::{
 };
 /// A mapped file and a file under construction share one column interface.
 pub use record::ZirView as ZirFlatView;
+
+const SYNTAX_KINDS: usize = SyntaxKind::__LAST as usize + 1;
+
+// The sentinel covers every discriminant, including transparent parser nodes.
+const fn syntax_table<T: Copy>(default: T, mut entries: &[(SyntaxKind, T)]) -> [T; SYNTAX_KINDS] {
+    let mut table = [default; SYNTAX_KINDS];
+    while let Some((&(kind, value), rest)) = entries.split_first() {
+        if let (_, [slot, ..]) = table.split_at_mut(kind as usize) {
+            *slot = value;
+        }
+        entries = rest;
+    }
+    table
+}
+
 /// A result whose storage stays paired with the allocator that releases it.
 pub type Guarded<'a, T> = scratch::Guarded<'a, T, false>;
 pub use split::{

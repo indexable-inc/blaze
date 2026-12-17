@@ -34,6 +34,16 @@
       "files": [
         "crates/blaze-lazy-demand/src/lib.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H299",
+      "severity": "P1",
+      "summary": "Make reachability scratch allocation fallible and check scheduler slot bounds before allocation.",
+      "mechanism": "Grow queues only as slots are discovered and mark a slot after insertion succeeds. Select the full workspace if a reached item has an invalid module slot or if visited flags, queues or skipped-file output cannot be allocated. Check the last zero-based slot against u32 before copying work units.",
+      "files": [
+        "crates/blaze-lazy-demand/src/lib.rs"
+      ]
     }
   ],
   "open": [],
@@ -46,6 +56,7 @@
     "Pure #![no_std] #![blaze::sans_io] demand state machine with zero open P0/P1 issues and optimal crate boundary (#3871).",
     "Wave-3 H178 (#4060) hardened blaze-lazy-demand against hostile Rust source and degenerate/cyclic demand graphs with zero remaining P0/P1s.",
     "H227 source review only. File offsets are confined to source slicing. Attribute recursion already has a 64-level budget.",
-    "H251 static audit found no workspace signature drift or listed Stage-0 constructs. StreamingCoordinator now rejects edges with missing producers or consumers before scheduling. Extended regression coverage for both endpoints. No compilation or test execution."
+    "H251 static audit found no workspace signature drift or listed Stage-0 constructs. StreamingCoordinator now rejects edges with missing producers or consumers before scheduling. Extended regression coverage for both endpoints. No compilation or test execution.",
+    "H299 static review passed all six safe-by-default rules. Dense graph storage follows materialized input rows. Attribute recursion retains its 64-level budget. Checked blaze-own vector APIs, no_std imports and unchanged public signatures. No compilation or tests."
   ]
 }

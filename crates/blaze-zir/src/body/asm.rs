@@ -393,7 +393,7 @@ impl AsmRule {
     }
 
     pub(crate) fn of_code(code: u32) -> Option<AsmRule> {
-        AsmRule::ALL.get(code as usize).copied()
+        AsmRule::ALL.get(usize::try_from(code).unwrap_or(usize::MAX)).copied()
     }
 }
 
@@ -426,39 +426,35 @@ enum TemplateKind {
     Other,
 }
 
-static OPTION_BIT: [Option<u16>; SyntaxKind::__LAST as usize + 1] = {
-    let mut bits = [None; SyntaxKind::__LAST as usize + 1];
-    bits[PURE_KW as usize] = Some(AsmForm::PURE);
-    bits[NOMEM_KW as usize] = Some(AsmForm::NOMEM);
-    bits[READONLY_KW as usize] = Some(AsmForm::READONLY);
-    bits[PRESERVES_FLAGS_KW as usize] = Some(AsmForm::PRESERVES_FLAGS);
-    bits[NORETURN_KW as usize] = Some(AsmForm::NORETURN);
-    bits[NOSTACK_KW as usize] = Some(AsmForm::NOSTACK);
-    bits[ATT_SYNTAX_KW as usize] = Some(AsmForm::ATT_SYNTAX);
-    bits[RAW_KW as usize] = Some(AsmForm::RAW);
-    bits[MAY_UNWIND_KW as usize] = Some(AsmForm::MAY_UNWIND);
-    bits
-};
+static OPTION_BIT: [Option<u16>; crate::SYNTAX_KINDS] = crate::syntax_table(None, &[
+    (PURE_KW, Some(AsmForm::PURE)),
+    (NOMEM_KW, Some(AsmForm::NOMEM)),
+    (READONLY_KW, Some(AsmForm::READONLY)),
+    (PRESERVES_FLAGS_KW, Some(AsmForm::PRESERVES_FLAGS)),
+    (NORETURN_KW, Some(AsmForm::NORETURN)),
+    (NOSTACK_KW, Some(AsmForm::NOSTACK)),
+    (ATT_SYNTAX_KW, Some(AsmForm::ATT_SYNTAX)),
+    (RAW_KW, Some(AsmForm::RAW)),
+    (MAY_UNWIND_KW, Some(AsmForm::MAY_UNWIND)),
+]);
 
-static OPERAND_KIND: [Option<AsmKind>; SyntaxKind::__LAST as usize + 1] = {
-    let mut kinds = [None; SyntaxKind::__LAST as usize + 1];
-    kinds[IN_KW as usize] = Some(AsmKind::In);
-    kinds[OUT_KW as usize] = Some(AsmKind::Out);
-    kinds[LATEOUT_KW as usize] = Some(AsmKind::LateOut);
-    kinds[INOUT_KW as usize] = Some(AsmKind::InOut);
-    kinds[INLATEOUT_KW as usize] = Some(AsmKind::InLateOut);
-    kinds[SYM_KW as usize] = Some(AsmKind::Sym);
-    kinds[CONST_KW as usize] = Some(AsmKind::Const);
-    kinds[LABEL_KW as usize] = Some(AsmKind::Label);
-    kinds
-};
+static OPERAND_KIND: [Option<AsmKind>; crate::SYNTAX_KINDS] = crate::syntax_table(None, &[
+    (IN_KW, Some(AsmKind::In)),
+    (OUT_KW, Some(AsmKind::Out)),
+    (LATEOUT_KW, Some(AsmKind::LateOut)),
+    (INOUT_KW, Some(AsmKind::InOut)),
+    (INLATEOUT_KW, Some(AsmKind::InLateOut)),
+    (SYM_KW, Some(AsmKind::Sym)),
+    (CONST_KW, Some(AsmKind::Const)),
+    (LABEL_KW, Some(AsmKind::Label)),
+]);
 
 /// The lexer applies Rust's XID_Start and XID_Continue rules, including for raw names.
 fn is_ident(s: &str) -> bool {
     let s = s.strip_prefix("r#").unwrap_or(s);
     let mut tokens = blaze_lex::tokenize(s, blaze_lex::FrontmatterAllowed::No, blaze_lex::Cpu::BASELINE);
     s != "_"
-        && matches!(tokens.next(), Some(t) if t.kind == blaze_lex::TokenKind::Ident && t.len as usize == s.len())
+        && matches!(tokens.next(), Some(t) if t.kind == blaze_lex::TokenKind::Ident && usize::try_from(t.len) == Ok(s.len()))
 }
 
 /// The operand a placeholder's inside (`0`, `name:w`, ``) names, and its modifier.
@@ -581,7 +577,8 @@ fn template_pieces(
                 let place = Range::new(abs(i)?, end(j + 1)?);
                 let inner = s.get(after..j).ok_or(malformed)?;
                 let (index, modifier) = placeholder(inner, place, named, npos, next)?;
-                *used.get_mut(index as usize).ok_or(malformed)? = true;
+                let slot = usize::try_from(index).map_err(|_| malformed)?;
+                *used.get_mut(slot).ok_or(malformed)? = true;
                 let piece = AsmPiece::Operand { index, modifier, at: BodyRange::building(place) };
                 pieces.push((piece.encode(), place));
                 from = j + 1;
@@ -611,7 +608,7 @@ impl Machine<'_, '_, '_, '_> {
     }
 
     fn asm_part_in(&mut self, f: &Frame, r: Range, part: AsmPart) using alloc: Alloc<'_> {
-        let base = f.base as usize;
+        let base = usize::try_from(f.base).unwrap_or(usize::MAX);
         let Some(values) = self.vals.0.get(base..) else {
             self.close_asm_part(Node::of(ROW_ASM_OPERAND), Some(AsmRule::Malformed), r);
             return;
@@ -676,7 +673,7 @@ impl Machine<'_, '_, '_, '_> {
     /// `ASM_OPERAND_NAMED`: `[name =] kind (reg) expr [=> expr]`, `sym path`, `const expr` or
     /// `label { .. }`, its inner nodes read through.
     fn asm_operand_part(&mut self, f: &Frame, r: Range) {
-        let base = f.base as usize;
+        let base = usize::try_from(f.base).unwrap_or(usize::MAX);
         let mut name = None;
         let mut kind = None;
         let mut class = None;
@@ -795,7 +792,7 @@ impl Machine<'_, '_, '_, '_> {
     }
 
     fn asm_expr_in(&mut self, f: &Frame, r: Range) -> Expr using alloc: Alloc<'_> {
-        let base = f.base as usize;
+        let base = usize::try_from(f.base).unwrap_or(usize::MAX);
         let mut keyword = None;
         let mut templates = crate::scratch::vector::<(ExprId, Range)>(alloc);
         let mut operands = crate::scratch::vector::<(Node, Range)>(alloc);
@@ -830,7 +827,8 @@ impl Machine<'_, '_, '_, '_> {
         // hole the checker and the writeback skip (as `fmt.rs` does for `format_args!`).
         let mut kinds = crate::scratch::vector::<TemplateKind>(alloc);
         for &(t, _) in templates.iter() {
-            let Some(slot) = self.out.buffers.0.exprs.get_mut(t.0 as usize) else {
+            let index = usize::try_from(t.0).unwrap_or(usize::MAX);
+            let Some(slot) = self.out.buffers.0.exprs.get_mut(index) else {
                 self.diag(DiagKind::Asm(AsmRule::Malformed), r);
                 return Expr::Missing;
             };
@@ -921,8 +919,9 @@ impl Machine<'_, '_, '_, '_> {
                     if explicit {
                         return Err(Refusal::Rule(AsmRule::NamedExplicitRegister, range));
                     }
-                    let hash = *self.out.buffers.0.names.get(n.0 as usize)
-                        .ok_or(Refusal::Rule(AsmRule::Malformed, range))?;
+                    let malformed = Refusal::Rule(AsmRule::Malformed, range);
+                    let name = usize::try_from(n.0).map_err(|_| malformed)?;
+                    let hash = *self.out.buffers.0.names.get(name).ok_or(malformed)?;
                     let index = u32::try_from(i).map_err(|_| Refusal::Rule(AsmRule::Malformed, range))?;
                     if named.insert(hash, index).is_some() {
                         return Err(Refusal::Rule(AsmRule::DuplicateName, range));
@@ -949,8 +948,9 @@ impl Machine<'_, '_, '_, '_> {
                     AsmKind::In | AsmKind::Out | AsmKind::LateOut | AsmKind::Const
                     | AsmKind::Label | AsmKind::Sym => op.expr,
                 };
-                let node = *self.out.buffers.0.exprs.get(place.0 as usize)
-                    .ok_or(Refusal::Rule(AsmRule::Malformed, range))?;
+                let malformed = Refusal::Rule(AsmRule::Malformed, range);
+                let index = usize::try_from(place.0).map_err(|_| malformed)?;
+                let node = *self.out.buffers.0.exprs.get(index).ok_or(malformed)?;
                 let expr = Expr::decode(node).map_err(|_| Refusal::Rule(AsmRule::Malformed, range))?;
                 if !matches!(expr, Expr::Underscore) {
                     kept_outputs = true;
