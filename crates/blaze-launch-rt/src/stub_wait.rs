@@ -75,7 +75,7 @@ impl WordWaitError {
     pub(crate) fn raw_os_error(&self) -> Option<i32> {
         #[cfg(unix)]
         {
-            self.inner.io_error().and_then(std::io::Error::raw_os_error)
+            self.inner.io_error().and_then(|error| error.raw_os_error())
         }
         #[cfg(windows)]
         {
@@ -114,7 +114,12 @@ pub(crate) fn wait_word(
     }
     #[cfg(windows)]
     {
-        const { assert!(cfg!(target_endian = "little"), "low 32 bits of AtomicU64 must sit at offset 0"); }
+        // Match the width of concurrent atomic stores. A change in either half between
+        // this load and the kernel comparison is a valid early wake.
+        let observed = word.load(Ordering::Acquire);
+        if observed as u32 != expected {
+            return Ok(Waited::Ready(()));
+        }
         let left = deadline.left(clock.now());
         if left.is_zero() {
             return Ok(Waited::Deadline);
@@ -122,20 +127,24 @@ pub(crate) fn wait_word(
         let clamped = left.as_millis().clamp(1, u128::from(u32::MAX - 1));
         let [b0, b1, b2, b3, ..] = clamped.to_le_bytes();
         let ms = u32::from_le_bytes([b0, b1, b2, b3]);
-        // SAFETY: `word` is an aligned 8-byte `AtomicU64` on little-endian Windows, so its low
-        // 4 bytes form a valid aligned `AtomicU32` for `WaitOnAddress`.
-        let low = unsafe { &*core::ptr::from_ref(word).cast::<AtomicU32>() };
-        match blaze_sys::windows::park(low, expected, ms) {
-            Ok(blaze_sys::windows::ParkOutcome::Woken) => Ok(Waited::Ready(())),
-            Ok(blaze_sys::windows::ParkOutcome::TimedOut) => {
-                if deadline.passed(clock.now()) {
-                    Ok(Waited::Deadline)
-                } else {
-                    Ok(Waited::Ready(()))
-                }
-            }
-            Err(win) => Err(WordWaitError { what, win }),
+        // SAFETY: both arguments are live, aligned eight-byte words for this synchronous
+        // comparison. Only the first is shared and Windows waits on its full atomic width.
+        let woke = unsafe {
+            blaze_sys::windows::threading::WaitOnAddress(
+                word.as_ptr().cast(),
+                ptr::from_ref(&observed).cast(),
+                size_of::<u64>(),
+                ms,
+            )
+        };
+        if woke.is_true() {
+            return Ok(Waited::Ready(()));
         }
+        let win = blaze_sys::windows::WinError::last();
+        if win.code() != blaze_sys::windows::foundation::ERROR_TIMEOUT {
+            return Err(WordWaitError { what, win });
+        }
+        Ok(if deadline.passed(clock.now()) { Waited::Deadline } else { Waited::Ready(()) })
     }
 }
 
@@ -146,11 +155,8 @@ pub(crate) fn wake_word(word: &AtomicU64) {
     wake_shared(word);
     #[cfg(windows)]
     {
-        const { assert!(cfg!(target_endian = "little"), "low 32 bits of AtomicU64 must sit at offset 0"); }
-        // SAFETY: `word` is an aligned 8-byte `AtomicU64` on little-endian Windows; its low 4
-        // bytes are the exact address passed to `WaitOnAddress` in `wait_word`.
-        let low = unsafe { &*core::ptr::from_ref(word).cast::<AtomicU32>() };
-        blaze_sys::windows::unpark_all(low);
+        // SAFETY: the same live address used for WaitOnAddress. Wake retains no pointer.
+        unsafe { blaze_sys::windows::threading::WakeByAddressAll(word.as_ptr().cast()) }
     }
 }
 
@@ -192,7 +198,7 @@ const STOPPED: i32 = 101;
 #[repr(C, align(64))]
 pub struct Row {
     /// [`FREE`], [`WAITING`], [`BOUND`], [`REFUSED`] or [`LOST`]. The word the stub's thread
-    /// sleeps on (its low half, as the kernel's address wait compares 32 bits).
+    /// sleeps on (Unix compares its low half, Windows compares the whole word).
     state: AtomicU64,
     /// The slot whose code the thread waits for. Written by the claimer before the push.
     slot: AtomicU32,
@@ -226,11 +232,30 @@ impl Cell {
     }
 }
 
+/// A disjoint part of the waiters mapping. Only Waiters::reserve constructs these,
+/// and Waiters::drop destroys both parts before releasing the single mapping.
+struct Mapped<T>(ptr::NonNull<[T]>);
+
+// SAFETY: moving the owner transfers its exclusive teardown rights and leaves T in place.
+unsafe impl<T: Send> Send for Mapped<T> {}
+// SAFETY: shared access exposes only a shared slice and keeps the owner borrowed.
+unsafe impl<T: Sync> Sync for Mapped<T> {}
+
+impl<T> core::ops::Deref for Mapped<T> {
+    type Target = [T];
+
+    fn deref(&self) -> &[T] {
+        // SAFETY: reserve initialized this aligned slice in a single mapping. The borrow
+        // prevents teardown and all mutations are through the elements' atomic fields.
+        unsafe { self.0.as_ref() }
+    }
+}
+
 /// A fixed-capacity lock-free queue of row indices: any thread pushes, the control thread
 /// pops (any number may: a pop claims its position by compare-and-swap). No allocation: its
 /// cells are in the [`Waiters`]' mapping.
 pub struct Ring {
-    cells: &'static [Cell],
+    cells: Mapped<Cell>,
     /// The next position to pop.
     head: AtomicU64,
     /// The next position to push.
@@ -241,8 +266,7 @@ pub struct Ring {
 /// lost race is another thread's finished step, and there are at most `most_waiters` pushers.
 const RACES: u32 = 1 << 20;
 
-/// A push the ring could not take: it held as many indices as it has cells, or lost
-/// [`RACES`] races. Either is the launcher's own fault (the module's "Capacity").
+/// A push refused for a full ring, exhausted sequence space or too many races.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct RingRefused;
 
@@ -260,6 +284,11 @@ impl Ring {
     fn push(&self, row: u32) -> Result<(), RingRefused> {
         let mut pos = self.tail.load(Ordering::Relaxed);
         for _ in 0..RACES {
+            // A pop must be able to publish the next lap without wrapping. With arbitrary
+            // capacity, wrapping the position can select a different cell.
+            if pos > u64::MAX - self.capacity() {
+                return Err(RingRefused);
+            }
             let cell = self.cell(pos);
             let seq = cell.confirm_sequence(pos, cell.seq.load(Ordering::Acquire));
             match (seq as i64).wrapping_sub(pos as i64) {
@@ -285,6 +314,10 @@ impl Ring {
     fn pop(&self) -> Option<u32> {
         let mut pos = self.head.load(Ordering::Relaxed);
         for _ in 0..RACES {
+            if pos > u64::MAX - self.capacity() {
+                // No producer can publish here. Earlier positions have been claimed.
+                return None;
+            }
             let cell = self.cell(pos);
             let seq = cell.seq.load(Ordering::Acquire);
             match (seq as i64).wrapping_sub(pos.wrapping_add(1) as i64) {
@@ -404,7 +437,7 @@ pub(crate) enum Plant {
 
 /// The rows and the ring: see the module's documentation.
 pub struct Waiters {
-    rows: &'static [Row],
+    rows: Mapped<Row>,
     next_probe: AtomicU32,
     ring: Ring,
 }
@@ -420,9 +453,16 @@ impl Waiters {
     ///
     /// # Errors
     ///
-    /// The `mmap` failed, with its `errno`.
+    /// The mapping exceeds pointer-offset limits or the OS refused the allocation.
     pub fn reserve(most: NonZeroU32) -> Result<Waiters, SysError> {
         let count = most.get() as usize;
+        const {
+            assert!(align_of::<Row>() <= 4096);
+            assert!(align_of::<Cell>() <= align_of::<Row>());
+        }
+        if count > isize::MAX as usize / (size_of::<Row>() + size_of::<Cell>()) {
+            return Err(SysError { call: "stub waiters mapping exceeds isize::MAX", errno: 0, at: 0, len: count });
+        }
         let len = Waiters::bytes(count);
         #[cfg(unix)]
         let at = {
@@ -430,7 +470,6 @@ impl Waiters {
             // nothing else is named or changed.
             unsafe { mmap(None, len, Prot::READ | Prot::WRITE, MapFlags::PRIVATE | MapFlags::ANONYMOUS, None, 0) }
                 .map_err(|error| SysError { call: "mmap (the stub waiters' rows)", errno: i32::from(error.raw()), at: 0, len })?
-                .as_ptr()
         };
         #[cfg(windows)]
         let at = {
@@ -450,14 +489,12 @@ impl Waiters {
                 at: 0,
                 len,
             })?
-            .as_ptr()
             .cast::<u8>()
         };
         let rows = at.cast::<Row>();
-        // The cells follow the rows: `count * size_of::<Row>()` is a multiple of 64 (a row's
-        // alignment), so the cells' start is aligned for a `Cell` (at most 8).
-        // SAFETY: inside the mapping: `count` rows come first, then `count` cells (`bytes`).
-        let cells = unsafe { at.cast::<u8>().add(count * size_of::<Row>()) }.cast::<Cell>();
+        // SAFETY: the checked mapping fits both arrays. The row stride is a multiple
+        // of the cell alignment, so the first address after the rows is aligned for cells.
+        let cells = unsafe { at.add(count * size_of::<Row>()) }.cast::<Cell>();
         for index in 0..count {
             // SAFETY: `index` < `count`: each write is to a row's or a cell's own bytes in the
             // fresh mapping (page aligned, so aligned for both), which holds no value yet.
@@ -466,12 +503,9 @@ impl Waiters {
                 cells.add(index).write(Cell { seq: AtomicU64::new(index as u64), row: AtomicU32::new(0) });
             }
         }
-        // SAFETY: `count` initialized rows and cells, written above, in a mapping only this
-        // `Waiters` unmaps (`Drop`), and only lent out through `&self`: no reference made
-        // from these slices outlives the `Waiters`, though the type says `'static`.
-        let (rows, cells) = unsafe {
-            (core::slice::from_raw_parts(rows, count), core::slice::from_raw_parts(cells.cast_const(), count))
-        };
+        // Keep the original writable provenance for destruction. No borrow outlives its owner.
+        let rows = Mapped(ptr::NonNull::slice_from_raw_parts(rows, count));
+        let cells = Mapped(ptr::NonNull::slice_from_raw_parts(cells, count));
         Ok(Waiters {
             rows,
             next_probe: AtomicU32::new(0),
@@ -632,28 +666,29 @@ impl Waiters {
 
 impl Drop for Waiters {
     fn drop(&mut self) {
-        let count = self.rows.len();
-        let at = ptr::NonNull::from(self.rows).cast::<Row>();
-        for index in 0..count {
-            // SAFETY: the rows and cells `reserve` wrote, each dropped once, here, with no
-            // reference to them left (they are lent only through `&self`, and this is `&mut`).
-            unsafe {
-                ptr::drop_in_place(at.as_ptr().add(index));
-                ptr::drop_in_place(self.ring.cells.as_ptr().cast_mut().add(index));
-            }
+        let at = self.rows.0.cast::<u8>();
+        // SAFETY: reserve initialized both nonoverlapping slices. Our exclusive borrow
+        // excludes every slice loan, and both pointers retain their writable provenance.
+        unsafe {
+            ptr::drop_in_place(self.rows.0.as_ptr());
+            ptr::drop_in_place(self.ring.cells.0.as_ptr());
         }
-        // SAFETY: the one mapping `reserve` made, of `bytes(count)` bytes at the rows' start;
-        // nothing refers into it any more. Its failure leaves the pages mapped, which only
-        // holds memory: there is nothing else to undo.
         #[cfg(unix)]
-        let _ = unsafe { munmap(at.cast(), Waiters::bytes(count)) };
+        // SAFETY: original base and length, all elements destroyed, no remaining loans.
+        let released = unsafe { munmap(at, Waiters::bytes(self.rows.0.len())) }
+            .map_err(|error| u64::from(i32::from(error.raw()).unsigned_abs()));
         #[cfg(windows)]
-        let _ = unsafe {
+        // SAFETY: original VirtualAlloc reservation base, all elements destroyed, no loans.
+        let released = unsafe {
             blaze_sys::windows::memory::virtual_free(
                 at.cast(),
                 blaze_sys::windows::memory::MemFree::Release,
             )
-        };
+        }
+        .map_err(|error| u64::from(error.code()));
+        if let Err(code) = released {
+            Line::new().text("blaze: could not release stub waiters mapping, OS error ").number(code).text("\n").say();
+        }
     }
 }
 

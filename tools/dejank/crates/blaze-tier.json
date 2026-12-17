@@ -1,8 +1,8 @@
 {
   "crate": "blaze-tier",
   "status": "clean",
-  "wave": 4,
-  "last_pr": 3956,
+  "wave": 5,
+  "last_pr": 4015,
   "fixed": [
     {
       "pr": 3880,
@@ -38,6 +38,16 @@
       "files": [
         "crates/blaze-tier/src/record/form.rs"
       ]
+    },
+    {
+      "pr": 4015,
+      "lane": "H124",
+      "severity": "P1",
+      "summary": "Complete Deduplications #4/#5 by deleting duplicate Space and TrapKind wire-byte tables in record/form.rs",
+      "mechanism": "Deleted duplicate space_byte, space_of, trap_kind_byte, and trap_kind_of match tables in crates/blaze-tier/src/record/form.rs and routed all 6 encode/validate/decode sites directly through canonical blaze_code::record::{Space, TrapKind}::{wire_byte, from_wire_byte} with round-trip wire-tag test coverage.",
+      "files": [
+        "crates/blaze-tier/src/record/form.rs"
+      ]
     }
   ],
   "open": [
@@ -58,6 +68,7 @@
   "conclusions": [
     "record/form.rs validates every (Arch, RelocKind) pair exhaustively (#3880).",
     "Full 17/17 file audit complete: ARM64 ABI masks, x86-64 sealed record identity, checked placement/relocation arithmetic, bounded GOT tracking, wide stencil digests, and O(N) lookups/validation are enforced (#3921).",
-    "Cross-crate seam audit with blaze-launch-rt and blaze-run complete: framed record minimum prologue length enforced at seal/read time while keeping RecordView::unwind() launch checks and inline-rodata compatibility; RelocKind, register masks, poll/OSR metadata, and SampleEntry layouts verified 100% aligned (#3956)."
+    "Cross-crate seam audit with blaze-launch-rt and blaze-run complete: framed record minimum prologue length enforced at seal/read time while keeping RecordView::unwind() launch checks and inline-rodata compatibility; RelocKind, register masks, poll/OSR metadata, and SampleEntry layouts verified 100% aligned (#3956).",
+    "Deduplications #4 and #5 complete: Space and TrapKind wire-byte tables in record/form.rs deleted and routed directly through canonical blaze_code::record::{Space, TrapKind}::{wire_byte, from_wire_byte} (#4015)."
   ]
 }

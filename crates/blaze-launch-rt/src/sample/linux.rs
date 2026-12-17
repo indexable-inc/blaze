@@ -6,8 +6,8 @@
 //! the code word only inside placed code) and pushes it into the thread's own [`Ring`] (the
 //! thread is its slot's only producer).
 //!
-//! THE HANDLER is async-signal-safe: it loads atomics, reads checked addresses, makes the `gettid`
-//! system call and saves and restores `errno`; it takes no lock, allocates nothing, never touches
+//! THE HANDLER uses atomics and raw gettid, getpid and process_vm_readv system calls. They
+//! return errors in registers and leave libc's errno untouched. It takes no lock, never allocates or touches
 //! a timer and cannot panic. It finds the table through one process-wide pointer, because a
 //! signal's disposition is process-wide: [`Table::start`] sets it once, from a `&'static Table`,
 //! so the handler can never read a freed table, and refuses a second start by name. The handler
@@ -16,7 +16,7 @@
 //!
 //! THE TIMERS stay private until armed. Whoever first takes a published timer out of its slot
 //! deletes it (one swap), during registration, [`Table::end`] or [`Table::stop`]. The handler
-//! checks that its slot is live and is its own thread's (by `gettid`) before it pushes, so a
+//! checks the live registration's generation and thread (by `gettid`) before it pushes, so a
 //! signal that arrives as a slot changes hands writes nowhere.
 
 use core::alloc::Allocator;
@@ -34,8 +34,8 @@ use super::{Bounds, CodeRange, Direct, Plan, Regs, SampleError, capture};
 /// `<asm-generic/siginfo.h>`: a POSIX timer's signal.
 const SI_TIMER: c_int = -2;
 
-/// A slot's phase. Only the registering thread moves FREE to WRITING to LIVE and LIVE back to
-/// FREE (at its end).
+/// Registration claims FREE, initializes under WRITING and publishes LIVE.
+/// End closes admission with WRITING before draining and releasing the slot.
 const FREE: u32 = 0;
 const WRITING: u32 = 1;
 const LIVE: u32 = 2;
@@ -69,6 +69,8 @@ fn install(
 
 struct Slot<A: Allocator> {
     phase: AtomicU32,
+    /// High half of the timer payload. A queued signal can outlive its timer.
+    generation: AtomicU32,
     /// The thread's kernel id (`gettid`), as the handler compares it.
     tid: AtomicU32,
     /// The runtime's index of the thread.
@@ -120,6 +122,7 @@ impl<A: Allocator + Clone + Sync + 'static> Table<A> {
         let slots = super::Slots::try_new(threads, "the sampler's thread table", alloc.clone(), || {
             Ok(Slot {
                 phase: AtomicU32::new(FREE),
+                generation: AtomicU32::new(0),
                 tid: AtomicU32::new(0),
                 index: AtomicU32::new(0),
                 low: AtomicU64::new(0),
@@ -136,21 +139,27 @@ impl<A: Allocator + Clone + Sync + 'static> Table<A> {
     /// Installs the handler for the table's signal and makes this the process's started table.
     /// Refused by name when the signal already has a handler or a table was started before.
     pub fn start(&'static self) -> Result<(), SampleError> {
+        // Model-checking ring atomics consult the scheduler. They cannot
+        // run on an asynchronous kernel signal stack.
+        if cfg!(blaze_check) {
+            return Err(SampleError::NotStarted);
+        }
         let old = signal::get_action(self.signal)
             .map_err(|error| SampleError::Kernel { call: "sigaction", code: i32::from(error.raw()), thread: u32::MAX })?;
         if old.sa_sigaction != signal::SIG_DFL && old.sa_sigaction != signal::SIG_IGN {
             return Err(SampleError::SignalTaken { signal: self.signal });
         }
         let me = ptr::from_ref(self).cast_mut().cast::<()>();
-        let handler: extern "C" fn(c_int, *mut signal::siginfo_t, *mut c_void) = on_tick::<A>;
+        let handler: unsafe extern "C" fn(c_int, *mut signal::siginfo_t, *mut c_void) = on_tick::<A>;
         let action = signal::sigaction {
             sa_sigaction: handler as usize,
             sa_flags: signal::SA_SIGINFO | signal::SA_RESTART | signal::SA_ONSTACK,
             ..signal::sigaction::DEFAULT
         };
         install(&STARTED, me, || {
-            // SAFETY: the process-lifetime handler is async-signal-safe and ignores
-            // INSTALLING until the static table of the same A is published.
+            // SAFETY: SA_SIGINFO supplies both live kernel records to this C handler.
+            // It uses only lock-free atomics and raw syscalls and ignores INSTALLING
+            // until the static table of the same A is published for the process lifetime.
             unsafe { signal::set_action(self.signal, &action) }
                 .map(|_| ())
                 .map_err(|error| SampleError::Kernel { call: "sigaction", code: i32::from(error.raw()), thread: u32::MAX })
@@ -170,17 +179,27 @@ impl<A: Allocator + Clone + Sync + 'static> Table<A> {
             .map_err(|error| SampleError::Kernel { call: error.call, code: error.errno, thread: index })?;
         let tid = gettid();
         let Some((at, slot)) = super::claim_slot(&self.slots, &self.cursor, |slot| {
-            slot.phase.compare_exchange(FREE, WRITING, Ordering::AcqRel, Ordering::Relaxed).is_ok()
+            if slot.phase.compare_exchange(FREE, WRITING, Ordering::AcqRel, Ordering::Relaxed).is_err() {
+                return false;
+            }
+            // Never recycle a payload, even at generation exhaustion.
+            if slot.generation.load(Ordering::Relaxed) == u32::MAX {
+                slot.phase.store(FREE, Ordering::Release);
+                return false;
+            }
+            true
         }) else {
             return Err(SampleError::Full { capacity: self.slots.len() as u32 });
         };
+        let generation = slot.generation.load(Ordering::Relaxed) + 1;
+        slot.generation.store(generation, Ordering::Relaxed);
         slot.tid.store(tid, Ordering::Relaxed);
         slot.index.store(index, Ordering::Relaxed);
         slot.low.store(low as u64, Ordering::Relaxed);
         slot.high.store(high as u64, Ordering::Relaxed);
         slot.budget.store(self.plan.ticks(), Ordering::Relaxed);
-        slot.phase.store(LIVE, Ordering::Release);
-        match self.arm(at, slot, tid) {
+        let payload = ((generation as usize) << 32) | at;
+        match self.arm(payload, slot, tid) {
             Ok(true) => Ok(Ticket { slot: at }),
             result @ (Ok(false) | Err(_)) => {
                 slot.budget.store(0, Ordering::Relaxed);
@@ -190,12 +209,10 @@ impl<A: Allocator + Clone + Sync + 'static> Table<A> {
         }
     }
 
-    /// Makes and arms the calling thread's timer for slot `at`.
-    fn arm(&self, at: usize, slot: &Slot<A>, tid: u32) -> Result<bool, SampleError> {
+    /// Makes and arms the calling thread's timer for this registration.
+    fn arm(&self, payload: usize, slot: &Slot<A>, tid: u32) -> Result<bool, SampleError> {
         let index = slot.index.load(Ordering::Relaxed);
-        // The slot's number rides in the signal's value (`si_value`), so the handler finds its slot
-        // without a thread-local.
-        let timer = timer_create_thread_cpu(self.signal as u32, tid as i32, at)
+        let timer = timer_create_thread_cpu(self.signal as u32, tid as i32, payload)
             .map_err(|error| SampleError::Kernel { call: "timer_create", code: i32::from(error.raw()), thread: index })?;
         let period = Timespec::from_duration(core::time::Duration::from_nanos(self.plan.period_ns));
         self.arm_with(slot, timer, |id| timer_settime(id, period), timer_delete)
@@ -216,7 +233,7 @@ impl<A: Allocator + Clone + Sync + 'static> Table<A> {
             return Ok(false);
         }
         if let Err(error) = settime(timer) {
-            let _ = delete(timer);
+            super::register::record_leave(delete_with(timer, index, delete));
             return Err(SampleError::Kernel { call: "timer_settime", code: i32::from(error.raw()), thread: index });
         }
         // In the SeqCst order either stop's swap sees the publication or this
@@ -226,13 +243,26 @@ impl<A: Allocator + Clone + Sync + 'static> Table<A> {
             take_and_delete_with(slot, delete)?;
             return Ok(false);
         }
+        slot.phase.store(LIVE, Ordering::SeqCst);
         Ok(true)
     }
 
     /// Ends the calling thread's registration: deletes its timer (unless `stop` did) and frees its
     /// slot. Entries it pushed stay in the slot's ring for the reader. Called by the thread itself.
     pub fn end(&self, ticket: Ticket) -> Result<(), SampleError> {
-        let Some(slot) = self.slots.get(ticket.slot) else { return Ok(()) };
+        if ticket.slot == usize::MAX {
+            return Ok(());
+        }
+        // Only the one started table issues live tickets. A ticket may have
+        // moved to another thread while its original thread was sampling.
+        if STARTED.load(Ordering::Acquire) != ptr::from_ref(self).cast_mut().cast::<()>() {
+            return Err(SampleError::WrongTable);
+        }
+        let Some(slot) = self.slots.get(ticket.slot) else { return Err(SampleError::WrongTable) };
+        slot.phase.store(WRITING, Ordering::SeqCst);
+        while slot.capturing.load(Ordering::SeqCst) {
+            core::hint::spin_loop();
+        }
         let deleted = take_and_delete_with(slot, timer_delete);
         slot.phase.store(FREE, Ordering::Release);
         deleted
@@ -297,24 +327,13 @@ fn gettid() -> u32 {
     blaze_sys::linux::sample::gettid() as u32
 }
 
-fn errno() -> i32 {
-    // SAFETY: the calling thread's own `errno` cell, always valid.
-    unsafe { *signal::__errno_location() }
-}
-
-/// The signal handler: saves `errno`, takes one sample, restores `errno`.
-extern "C" fn on_tick<A: Allocator + Clone + Sync + 'static>(
+// SAFETY: only the kernel calls this handler, registered by Table<A>::start
+// with SA_SIGINFO. Both records are aligned and live until signal return.
+unsafe extern "C" fn on_tick<A: Allocator + Clone + Sync + 'static>(
     _signal: c_int,
     info: *mut signal::siginfo_t,
     context: *mut c_void,
 ) {
-    let saved = errno();
-    tick::<A>(info, context);
-    // SAFETY: the calling thread's own `errno` cell, always valid.
-    unsafe { *signal::__errno_location() = saved };
-}
-
-fn tick<A: Allocator + Clone + Sync + 'static>(info: *mut signal::siginfo_t, context: *mut c_void) {
     let started = STARTED.load(Ordering::Acquire);
     if started.is_null() || started == INSTALLING || info.is_null() || context.is_null() {
         return;
@@ -325,7 +344,7 @@ fn tick<A: Allocator + Clone + Sync + 'static>(info: *mut signal::siginfo_t, con
     if table.stopped.load(Ordering::Acquire) {
         return;
     }
-    // SAFETY: `info` is the kernel's siginfo for this delivery (checked non-null).
+    // SAFETY: SA_SIGINFO supplies a live siginfo with the common header initialized.
     let code = unsafe { (*info).si_code };
     if code != SI_TIMER {
         return;
@@ -333,51 +352,54 @@ fn tick<A: Allocator + Clone + Sync + 'static>(info: *mut signal::siginfo_t, con
     // SAFETY: a timer's siginfo carries the `sigev_value` given at `timer_create` (`SI_TIMER`
     // checked above).
     let value = unsafe { (*info).si_value() };
-    let Some(slot) = table.slots.get(value.sival_ptr.addr()) else { return };
-    if slot.phase.load(Ordering::Acquire) != LIVE || slot.tid.load(Ordering::Relaxed) != gettid() {
-        return;
-    }
-    if slot.budget.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| left.checked_sub(1)).is_err() {
-        return;
-    }
+    let payload = value.sival_ptr.addr();
+    let Some(slot) = table.slots.get(payload & u32::MAX as usize) else { return };
     capture_if_running(&table.stopped, &slot.capturing, || {
-        let regs = regs_of(context.cast_const().cast::<signal::ucontext_t>());
+        // End either sees our pin and drains it or we see the changed
+        // phase/generation. Never spend a new registration's budget.
+        if slot.phase.load(Ordering::SeqCst) != LIVE
+            || slot.generation.load(Ordering::Relaxed) != (payload >> 32) as u32
+            || slot.tid.load(Ordering::Relaxed) != gettid()
+            || slot.budget.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| left.checked_sub(1)).is_err()
+        {
+            return;
+        }
+        let context = context.cast::<signal::ucontext_t>();
+        // Read just the saved integer registers. Reserved and extension
+        // fields of the signal frame need not have been written.
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: Linux arm64 SA_SIGINFO initializes pc, x30, x29 and sp
+        // in the inline machine context of this live, aligned frame.
+        let (regs, sp) = unsafe {
+            let machine = &raw const (*context).uc_mcontext;
+            (Regs { pc: (*machine).pc, lr: (*machine).regs[30], fp: (*machine).regs[29] }, (*machine).sp)
+        };
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: Linux x86-64 SA_SIGINFO initializes RIP, RBP and RSP
+        // in the live gregs array. RSP is encoding 4. No fpregs pointer is followed.
+        let (regs, sp) = unsafe {
+            let gregs = &raw const (*context).uc_mcontext.gregs;
+            let pc = (*gregs)[signal::REG_RIP as usize] as u64;
+            let fp = (*gregs)[signal::REG_RBP as usize] as u64;
+            let sp = (*gregs)[signal::GREGS_BY_ENCODING[4] as usize] as u64;
+            (Regs { pc, lr: 0, fp }, sp)
+        };
         let bounds = Bounds { low: slot.low.load(Ordering::Relaxed), high: slot.high.load(Ordering::Relaxed) };
         let thread = slot.index.load(Ordering::Relaxed);
-        slot.ring.push(capture(regs, bounds, table.code, thread, &Direct));
+        slot.ring.push(capture(regs, bounds.active(sp), table.code, thread, &Direct));
     });
 }
 
 fn capture_if_running(stopped: &AtomicBool, capturing: &AtomicBool, take: impl FnOnce()) {
-    // The timer targets its owning thread and the kernel blocks this signal
-    // during the handler. Only this handler can set the slot's flag.
-    capturing.store(true, Ordering::SeqCst);
+    // A pending delivery on the previous owner may overlap a new one.
+    // Never clear another handler's pin or wait inside a signal handler.
+    if capturing.compare_exchange(false, true, Ordering::SeqCst, Ordering::Relaxed).is_err() {
+        return;
+    }
     if !stopped.load(Ordering::SeqCst) {
         take();
     }
     capturing.store(false, Ordering::SeqCst);
-}
-
-/// The interrupted registers.
-#[cfg(target_arch = "aarch64")]
-fn regs_of(context: *const signal::ucontext_t) -> Regs {
-    // SAFETY: `context` is the kernel's `ucontext_t` for this delivery (`SA_SIGINFO`; checked
-    // non-null by the caller).
-    let machine = unsafe { &(*context).uc_mcontext };
-    Regs { pc: machine.pc, lr: machine.regs[30], fp: machine.regs[29] }
-}
-
-/// The interrupted registers; x86-64 has no link register.
-#[cfg(target_arch = "x86_64")]
-fn regs_of(context: *const signal::ucontext_t) -> Regs {
-    // SAFETY: `context` is the kernel's `ucontext_t` for this delivery (`SA_SIGINFO`; checked
-    // non-null by the caller).
-    let machine = unsafe { &(*context).uc_mcontext };
-    Regs {
-        pc: machine.gregs[signal::REG_RIP as usize] as u64,
-        lr: 0,
-        fp: machine.gregs[signal::REG_RBP as usize] as u64,
-    }
 }
 
 #[cfg(all(test, not(blaze_check)))]

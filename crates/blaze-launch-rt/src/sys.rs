@@ -62,6 +62,10 @@
 //! yet), or one aligned word through an atomic store ([`Code::store`]). Program threads only
 //! execute and load.
 
+extern crate alloc;
+
+use self::alloc::boxed::Box;
+use self::alloc::collections::BTreeMap;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -114,7 +118,18 @@ pub(crate) fn errno() -> i32 {
     at
 }
 
-/// Converts a `usize` to `u64` without an unchecked `as` cast.
+/// Retry only operations that report an interruption without partial progress.
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn retry_interrupted<T>(mut operation: impl FnMut() -> Result<T, Errno>) -> Result<T, Errno> {
+    loop {
+        match operation() {
+            Err(Errno::Intr) => {}
+            Ok(value) => return Ok(value),
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 #[cfg(unix)]
 fn checked_u64(call: &'static str, value: usize, at: usize, len: usize) -> Result<u64, SysError> {
     u64::try_from(value).map_err(|_| SysError { call, errno: Errno::Inval.raw().into(), at, len })
@@ -132,26 +147,22 @@ fn window_bounds_err(call: &'static str, base_at: usize, err: WindowBoundsError)
 
 /// The page size.
 pub fn page() -> Result<usize, SysError> {
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     let size = thread::sysconf(thread::_SC_PAGESIZE);
-    #[cfg(target_os = "linux")]
-    let size = {
-        // Linux glibc `_SC_PAGESIZE = 30` (bits/confname.h, x86_64 and aarch64).
-        const SC_PAGESIZE: core::ffi::c_int = 30;
-        thread::sysconf(SC_PAGESIZE)
-    };
+    #[cfg(unix)]
+    if size < 0 {
+        return Err(SysError { call: CALL, errno: errno(), at: 0, len: 0 });
+    }
     #[cfg(target_os = "windows")]
     let size = blaze_sys::windows::system::get_system_info().dwPageSize;
     #[cfg(target_os = "windows")]
     const CALL: &str = "GetSystemInfo(dwPageSize)";
     #[cfg(not(target_os = "windows"))]
     const CALL: &str = "sysconf(_SC_PAGESIZE)";
-    usize::try_from(size).ok().filter(|it| it.is_power_of_two()).ok_or(SysError {
-        call: CALL,
-        errno: 0,
-        at: 0,
-        len: 0,
-    })
+    match usize::try_from(size) {
+        Ok(bytes) if bytes.is_power_of_two() && bytes >= 4096 => Ok(bytes),
+        Ok(_) | Err(_) => Err(SysError { call: CALL, errno: Errno::Inval.raw().into(), at: 0, len: 0 }),
+    }
 }
 
 /// Scoped W^X write guard over a sub-range `at..at + len` of a [`Code`] mapping.
@@ -303,8 +314,12 @@ pub struct Code {
     fd: blaze_sys::linux::OwnedFd,
     /// The anonymous pagefile section, kept open for the life of the process.
     #[cfg(target_os = "windows")]
-    #[expect(dead_code, reason = "section handle is intentionally retained for the process lifetime beside its unmapped views")]
     section: blaze_sys::windows::Handle,
+    /// Only placeholder mappings reserve data separately from the run view.
+    #[cfg(target_os = "windows")]
+    separate_data: Option<NonNull<core::ffi::c_void>>,
+    /// Sorted disjoint half-open ranges. Record before changing either protection.
+    retired: BTreeMap<usize, usize>,
     /// The code's bytes, a whole number of pages.
     len: usize,
     /// The data's bytes, from `exec + len`.
@@ -324,7 +339,7 @@ impl Code {
 
     /// Where code runs: the address of offset 0.
     pub fn base(&self) -> usize {
-        self.exec.addr().get()
+        self.exec.as_ptr().expose_provenance()
     }
 
     /// The code's bytes: what [`Code::write`], [`Code::store`] and [`Code::decommit`] take
@@ -338,6 +353,10 @@ impl Code {
     /// system placed the reservation at. Readable and writable by every thread, never
     /// executable, zero until written; its owner writes it as [`Data`]'s owner writes that.
     pub fn data_base(&self) -> usize {
+        #[cfg(windows)]
+        if let Some(data) = self.separate_data {
+            return data.as_ptr().expose_provenance();
+        }
         self.base() + self.len
     }
 
@@ -352,7 +371,8 @@ impl Code {
         let page = page()?;
         let whole = len.checked_add(data);
         match whole {
-            Some(whole) if len != 0 && len % page == 0 && data % page == 0 => Ok(whole),
+            Some(whole) if len != 0 && whole <= isize::MAX as usize
+                && len % page == 0 && data % page == 0 => Ok(whole),
             Some(_) | None => Err(SysError { call: "mapping code", errno: Errno::Inval.raw().into(), at: 0, len }),
         }
     }
@@ -360,13 +380,29 @@ impl Code {
     /// `at..at + len` must be in the mapping.
     fn within(&self, call: &'static str, at: usize, len: usize) -> Result<(), SysError> {
         match at.checked_add(len) {
-            Some(end) if end <= self.len => Ok(()),
+            Some(end) if end <= self.len => {
+                if self.intersects_retired(at, end) {
+                    return Err(SysError { call, errno: Errno::Fault.raw().into(), at, len });
+                }
+                Ok(())
+            }
             // EFAULT, as the kernel would say of an address outside a mapping.
             Some(_) | None => Err(SysError { call, errno: Errno::Fault.raw().into(), at, len }),
         }
     }
 
-    /// Opens a bounds-checked [`WxWriteGuard`] over `at..at + len`.
+    fn intersects_retired(&self, start: usize, end: usize) -> bool {
+        // Disjoint ranges have increasing ends. If the last range starting
+        // before end stops at or before start, so do all its predecessors.
+        start < end && self.retired.range(..end).next_back().is_some_and(|(_, &hi)| start < hi)
+    }
+
+    /// Retire immediately after the first OS mutation, even if the second view fails.
+    fn retire(&mut self, at: usize, len: usize) {
+        let previous = self.retired.insert(at, at + len);
+        debug_assert!(previous.is_none());
+    }
+
     fn open_write_window(
         &mut self,
         call: &'static str,
@@ -374,16 +410,13 @@ impl Code {
         len: usize,
     ) -> Result<WxWriteGuard<'_>, SysError> {
         self.within(call, at, len)?;
-        // SAFETY: `at <= self.len` (`within` checked above), so `self.write + at` stays inside
-        // the live, never-unmapped writable allocation.
-        let write_ptr = unsafe { self.write.add(at) };
-        // SAFETY: `at <= self.len` (`within` checked above), so `self.exec + at` stays inside
-        // the live, never-unmapped executable allocation.
-        let exec_ptr = unsafe { self.exec.add(at) };
+        // A decommit may have replaced pages between the base and this live window.
+        let write_ptr = self.write.as_ptr().wrapping_add(at);
+        let exec_ptr = self.exec_at(at);
         // SAFETY: `write_ptr..write_ptr + len` is inside the writable view (`within` checked
         // above), never unmapped, exclusively owned by `&mut self`, and no program thread reads
         // or executes these bytes while written (the module's invariant).
-        let write_slice = unsafe { core::slice::from_raw_parts_mut(write_ptr.as_ptr(), len) };
+        let write_slice = unsafe { core::slice::from_raw_parts_mut(write_ptr, len) };
         Ok(WxWriteGuard {
             call,
             at,
@@ -418,15 +451,13 @@ impl Code {
         if at % 8 != 0 {
             return Err(SysError { call: "store", errno: Errno::Inval.raw().into(), at, len: 8 });
         }
-        // SAFETY: `at + 8 <= self.len` (`within` checked above), so `self.write + at` stays within
-        // the live, never-unmapped write view.
-        let slot = unsafe { self.write.add(at) };
+        let slot = self.write.as_ptr().wrapping_add(at);
         // SAFETY: `slot` is in the write view (`within`), aligned for a `u64` (the view is page
         // aligned and `at` a multiple of 8), writable, and lives as long as `self` (never
         // unmapped). Other threads only load the word, through the run view, as machine code
         // does: one aligned 8-byte load of the same physical bytes, which an atomic store is
         // sound against.
-        let cell = unsafe { AtomicU64::from_ptr(slot.as_ptr().cast::<u64>()) };
+        let cell = unsafe { AtomicU64::from_ptr(slot.cast::<u64>()) };
         cell.store(word, Ordering::SeqCst);
         Ok(())
     }
@@ -481,9 +512,18 @@ impl Code {
     /// batch, after one or more [`Code::copy_raw`] writes of executable code. No-op when
     /// `len == 0`.
     pub fn flush_range(&mut self, start: usize, len: usize) -> Result<(), SysError> {
-        let guard = self.open_write_window("flush_range", start, len)?;
-        let _exec = guard.flush_to_exec()?;
-        Ok(())
+        flush_exec_and_settle(self.flush_address(start, len)?, len)
+    }
+
+    // Gaps in a coalesced span may contain live code or atomic slots. Cache
+    // maintenance must never borrow the whole span as an exclusive byte slice.
+    fn flush_address(&self, at: usize, len: usize) -> Result<NonNull<u8>, SysError> {
+        self.within("flush_range", at, len)?;
+        Ok(self.exec_at(at))
+    }
+
+    fn exec_at(&self, at: usize) -> NonNull<u8> {
+        self.exec.map_addr(|base| base.checked_add(at).expect("mapped address"))
     }
 
     /// Opens a linear [`CodePatchBatch`] guard that stages executable writes via `copy_raw` and
@@ -502,21 +542,27 @@ impl Code {
 /// Fixed stack capacity of disjoint executable spans tracked by [`CodePatchBatch`] (Rule 18).
 pub(crate) const PATCH_BATCH_CAP: usize = 16;
 
-/// Maximum byte gap across which two executable writes are coalesced into one contiguous
-/// `sys_icache_invalidate` range (4 KiB — prevents faulting untouched zero pages between distant
-/// regions like `stubs` and `thunks` while coalescing adjacent code + count-stub writes into 1).
+/// Maximum live byte gap across which two executable writes share a cache flush.
 pub(crate) const PATCH_COALESCE_GAP: usize = 4096;
 
-/// Pure span coalescer shared by [`CodePatchBatch`] and `NativeMemory`'s `BatchedCode` (Rule 30).
-///
-/// Maintains `spans[..*len]` sorted by start offset with inter-span gaps strictly greater than
-/// [`PATCH_COALESCE_GAP`]. If inserting `[start, end)` exceeds `PATCH_BATCH_CAP`, evicts and
-/// returns the earliest span so the caller flushes it before continuing.
+/// `NativeMemory` stages writes in a fresh mapping that never decommits pages.
 pub(crate) fn coalesce_exec_span(
     spans: &mut [(usize, usize); PATCH_BATCH_CAP],
     len: &mut usize,
     start: usize,
     end: usize,
+) -> Option<(usize, usize)> {
+    coalesce_live_span(spans, len, start, end, |_, _| true)
+}
+
+/// Keep spans sorted, merging only across live gaps within [`PATCH_COALESCE_GAP`].
+/// Return the first pending span for immediate flushing if the array fills up.
+fn coalesce_live_span(
+    spans: &mut [(usize, usize); PATCH_BATCH_CAP],
+    len: &mut usize,
+    start: usize,
+    end: usize,
+    gap_is_live: impl Fn(usize, usize) -> bool,
 ) -> Option<(usize, usize)> {
     if start >= end {
         return None;
@@ -526,7 +572,11 @@ pub(crate) fn coalesce_exec_span(
     let mut write_idx = 0usize;
     for read_idx in 0..*len {
         let (s_lo, s_hi) = spans[read_idx];
-        if s_lo <= hi.saturating_add(PATCH_COALESCE_GAP) && lo <= s_hi.saturating_add(PATCH_COALESCE_GAP) {
+        let prev_end = hi.min(s_hi);
+        let next_start = lo.max(s_lo);
+        if next_start <= prev_end
+            || (next_start - prev_end <= PATCH_COALESCE_GAP && gap_is_live(prev_end, next_start))
+        {
             lo = lo.min(s_lo);
             hi = hi.max(s_hi);
         } else {
@@ -597,12 +647,20 @@ impl<'a> CodePatchBatch<'a> {
     }
 
     fn record_span(&mut self, start: usize, end: usize) -> Result<(), SysError> {
-        if let Some((ev_lo, ev_hi)) = coalesce_exec_span(&mut self.spans, &mut self.len, start, end) {
-            let guard = self.code.open_write_window("patch_batch_evict", ev_lo, ev_hi - ev_lo)?;
-            let _exec = guard.flush_icache_only()?;
+        let code = &*self.code;
+        let evicted = coalesce_live_span(&mut self.spans, &mut self.len, start, end, |lo, hi| {
+            !code.intersects_retired(lo, hi)
+        });
+        if let Some((ev_lo, ev_hi)) = evicted {
+            self.flush_span(ev_lo, ev_hi)?;
             self.flushes += 1;
         }
         Ok(())
+    }
+
+    fn flush_span(&self, lo: usize, hi: usize) -> Result<(), SysError> {
+        let len = hi - lo;
+        flush_exec_icache(self.code.flush_address(lo, len)?, len)
     }
 
     /// Flushes every coalesced executable span in this batch (`sys_icache_invalidate` once per
@@ -613,8 +671,7 @@ impl<'a> CodePatchBatch<'a> {
         for i in 0..self.len {
             let (lo, hi) = self.spans[i];
             if hi > lo {
-                let guard = self.code.open_write_window("patch_batch", lo, hi - lo)?;
-                let _exec = guard.flush_icache_only()?;
+                self.flush_span(lo, hi)?;
                 self.flushes += 1;
             }
         }
@@ -633,9 +690,7 @@ impl Drop for CodePatchBatch<'_> {
             for i in 0..self.len {
                 let (lo, hi) = self.spans[i];
                 if hi > lo {
-                    if let Ok(guard) = self.code.open_write_window("patch_batch_drop", lo, hi - lo) {
-                        let _ = guard.flush_icache_only();
-                    }
+                    let _ = self.flush_span(lo, hi);
                 }
             }
             let _ = settle_cores();
@@ -671,6 +726,8 @@ mod macos {
     pub(super) const CS_OPS_STATUS: u32 = 0;
     pub(super) const CS_ENFORCEMENT: u32 = 0x1000;
 
+    // SAFETY: Darwin Mach ports and inheritance are 32-bit, addresses and sizes
+    // 64-bit. csops and sys_icache_invalidate use native size_t buffer lengths.
     unsafe extern "C" {
         /// `<mach/mach_vm.h>`: zero-filled anonymous memory.
         pub(super) fn mach_vm_allocate(task: Port, address: *mut u64, size: u64, flags: c_int) -> c_int;
@@ -843,8 +900,8 @@ mod macos {
 
     /// Cleans data cache lines and invalidates instruction cache lines for `exec..exec + len`.
     pub(super) fn invalidate_icache(exec: NonNull<u8>, len: usize) {
-        // SAFETY: `exec..exec + len` lies inside the mapped run view (checked by
-        // `Code::open_write_window`); `sys_icache_invalidate` changes no bytes. Apple silicon's
+        // SAFETY: each caller supplies a checked range of its live execution mapping.
+        // `sys_icache_invalidate` changes no bytes. Apple silicon's
         // caches are physically indexed and tagged, so cleaning via the run view cleans the
         // aliased write view's cache lines too.
         unsafe { sys_icache_invalidate(exec.as_ptr().cast(), len) };
@@ -1004,7 +1061,7 @@ impl Code {
         };
         let _ = base_guard.disarm();
         let _ = write_guard.disarm();
-        Ok(Code { exec, write, len, data })
+        Ok(Code { exec, write, len, data, retired: BTreeMap::new() })
     }
 
     /// Gives the memory of whole pages back to the system: both views of `at..at + len` are
@@ -1030,6 +1087,7 @@ impl Code {
         // The run view first: once it is covered, no thread could run the pages even were the
         // core wrong about them.
         macos::cover("mach_vm_map(over the run view)", exec_addr, at, len)?;
+        self.retire(at, len);
         macos::cover("mach_vm_map(over the write view)", write_addr, at, len)
     }
 
@@ -1039,6 +1097,7 @@ impl Code {
     /// # Safety
     /// Caller guarantees no thread is currently executing inside, unwinding through, or holding
     /// live pointers into this mapping (`EmbeddedRuntime::drop` after settling all epochs).
+    // SAFETY: only the owner may release the mapping after all users have stopped.
     pub(crate) unsafe fn release(self) {
         let task = macos::task();
         // SAFETY: `self.exec..self.exec + self.len + self.data` and `self.write..self.write + self.len`
@@ -1197,7 +1256,7 @@ impl Code {
         };
         let trunc_len = u64::try_from(length)
             .map_err(|_| SysError { call: "ftruncate", errno: Errno::FBig.raw().into(), at: 0, len })?;
-        ftruncate(fd.fd(), trunc_len)
+        retry_interrupted(|| ftruncate(fd.fd(), trunc_len))
             .map_err(|err| SysError { call: "ftruncate", errno: err.raw().into(), at: 0, len })?;
 
         let reservation_flags = MapFlags::PRIVATE | MapFlags::ANONYMOUS | MapFlags::NO_RESERVE;
@@ -1234,7 +1293,7 @@ impl Code {
 
         let _ = reservation.disarm();
         let write = write_guard.disarm();
-        Ok(Code { exec, write, fd, len, data })
+        Ok(Code { exec, write, fd, len, data, retired: BTreeMap::new() })
     }
 
     /// Gives the memory of whole pages back to the system: a hole in the memfd, which takes
@@ -1251,9 +1310,14 @@ impl Code {
         }
         let at_u64 = checked_u64("fallocate(PUNCH_HOLE)", at, at, len)?;
         let len_u64 = checked_u64("fallocate(PUNCH_HOLE)", len, at, len)?;
+        if len == 0 {
+            return Ok(());
+        }
         let mode = FallocateFlags::PUNCH_HOLE | FallocateFlags::KEEP_SIZE;
-        fallocate(self.fd.fd(), mode, at_u64, len_u64)
-            .map_err(|err| SysError { call: "fallocate(PUNCH_HOLE)", errno: err.raw().into(), at, len })
+        retry_interrupted(|| fallocate(self.fd.fd(), mode, at_u64, len_u64))
+            .map_err(|err| SysError { call: "fallocate(PUNCH_HOLE)", errno: err.raw().into(), at, len })?;
+        self.retire(at, len);
+        Ok(())
     }
 
     /// Unmaps both the run view (+ trailing data suffix) and the write view, and closes the
@@ -1262,6 +1326,7 @@ impl Code {
     /// # Safety
     /// Caller guarantees no thread is currently executing inside, unwinding through, or holding
     /// live pointers into this mapping (`EmbeddedRuntime::drop` after settling all epochs).
+    // SAFETY: only the owner may release the mapping after all users have stopped.
     pub(crate) unsafe fn release(self) {
         use blaze_sys::linux::munmap;
 
@@ -1354,6 +1419,15 @@ impl Code {
             })?;
         let section = SectionGuard(section_raw);
 
+        let write_raw = map_view_with_access(section_raw, FILE_MAP_READ | FILE_MAP_WRITE, 0, len)
+            .map_err(|err| SysError {
+                call: "MapViewOfFile(the write view)",
+                errno: err.code().cast_signed(),
+                at: 0,
+                len,
+            })?;
+        let write_guard = ViewGuard(write_raw);
+        let mut separate_data = None;
         let exec_raw = if data == 0 {
             map_view_with_access(section_raw, FILE_MAP_READ | FILE_MAP_EXECUTE, 0, len).map_err(
                 |err| SysError {
@@ -1398,6 +1472,7 @@ impl Code {
             };
             if !split_ok.is_true() {
                 let err = blaze_sys::windows::WinError::last();
+                // SAFETY: split failed, so the whole unexposed placeholder is still ours.
                 let _freed = unsafe { VirtualFreeEx(current, placeholder.as_ptr(), 0, MEM_RELEASE) };
                 return Err(SysError {
                     call: "VirtualFreeEx(split placeholder)",
@@ -1406,6 +1481,9 @@ impl Code {
                     len,
                 });
             }
+            // After splitting, the suffix is a distinct reservation. Compute its OS
+            // address without in-bounds arithmetic on the prefix.
+            let data_ph = placeholder.as_ptr().cast::<u8>().wrapping_add(len).cast();
             // SAFETY: replaces the `[0..len)` placeholder with an RX view of `section_raw`.
             let view = unsafe {
                 MapViewOfFile3(
@@ -1422,9 +1500,11 @@ impl Code {
             };
             let Some(exec_ptr) = NonNull::new(view.Value) else {
                 let err = blaze_sys::windows::WinError::last();
-                let _freed_code = unsafe { VirtualFreeEx(current, placeholder.as_ptr(), 0, MEM_RELEASE) };
-                let data_ph = unsafe { placeholder.cast::<u8>().add(len).as_ptr().cast() };
-                let _freed_data = unsafe { VirtualFreeEx(current, data_ph, 0, MEM_RELEASE) };
+                // SAFETY: replacement failed, leaving both split reservations owned here.
+                unsafe {
+                    let _freed_code = VirtualFreeEx(current, placeholder.as_ptr(), 0, MEM_RELEASE);
+                    let _freed_data = VirtualFreeEx(current, data_ph, 0, MEM_RELEASE);
+                }
                 return Err(SysError {
                     call: "MapViewOfFile3(the run view)",
                     errno: err.code().cast_signed(),
@@ -1433,7 +1513,6 @@ impl Code {
                 });
             };
             // SAFETY: replaces the `[len..whole)` placeholder with committed zeroed RW data.
-            let data_ph = unsafe { placeholder.cast::<u8>().add(len).as_ptr().cast() };
             let data_mem = unsafe {
                 VirtualAlloc2(
                     current,
@@ -1445,10 +1524,14 @@ impl Code {
                     0,
                 )
             };
-            if data_mem.is_null() {
+            separate_data = NonNull::new(data_mem);
+            if separate_data.is_none() {
                 let err = blaze_sys::windows::WinError::last();
-                let _unmapped = unsafe { unmap_view(exec_ptr) };
-                let _freed = unsafe { VirtualFreeEx(current, data_ph, 0, MEM_RELEASE) };
+                // SAFETY: only the prefix was replaced, and neither region escaped.
+                unsafe {
+                    let _unmapped = unmap_view(exec_ptr);
+                    let _freed = VirtualFreeEx(current, data_ph, 0, MEM_RELEASE);
+                }
                 return Err(SysError {
                     call: "VirtualAlloc2(the code data suffix)",
                     errno: err.code().cast_signed(),
@@ -1481,7 +1564,9 @@ impl Code {
                     len,
                 }
             })?;
+            // SAFETY: len is strictly inside the combined mapping since data is nonzero.
             let data_ptr = unsafe { combined.cast::<u8>().add(len).cast() };
+            // SAFETY: this unexposed suffix occupies whole pages disjoint from the RX prefix.
             unsafe { virtual_protect(data_ptr, data, Protect::ReadWrite) }.map_err(|err| {
                 SysError {
                     call: "VirtualProtect(the code data suffix)",
@@ -1492,20 +1577,10 @@ impl Code {
             })?;
             guard.into_inner()
         };
-        let exec_guard = ViewGuard(exec_raw);
-
-        let write_raw = map_view_with_access(section_raw, FILE_MAP_READ | FILE_MAP_WRITE, 0, len)
-            .map_err(|err| SysError {
-                call: "MapViewOfFile(the write view)",
-                errno: err.code().cast_signed(),
-                at: 0,
-                len,
-            })?;
-
         let section = section.into_inner();
-        let exec = exec_guard.into_inner().cast::<u8>();
-        let write = write_raw.cast::<u8>();
-        Ok(Code { exec, write, section, len, data })
+        let exec = exec_raw.cast::<u8>();
+        let write = write_guard.into_inner().cast::<u8>();
+        Ok(Code { exec, write, section, separate_data, len, data, retired: BTreeMap::new() })
     }
 
     /// Marks retired whole pages `PAGE_NOACCESS` in both views so any stray fetch or write faults.
@@ -1528,13 +1603,17 @@ impl Code {
         // SAFETY: `at + len <= self.len` (`within` checked above); no thread executes or writes
         // retired ranges (the core's invariant). Protect the run view first.
         let exec_at = unsafe { self.exec.add(at) }.cast();
+        // SAFETY: retirement excludes all future access to these whole RX pages.
         unsafe { virtual_protect(exec_at, len, Protect::NoAccess) }.map_err(|err| SysError {
             call: "VirtualProtect(retire run view)",
             errno: err.code().cast_signed(),
             at,
             len,
         })?;
+        self.retire(at, len);
+        // SAFETY: within validated the same offset in the equal-sized write view.
         let write_at = unsafe { self.write.add(at) }.cast();
+        // SAFETY: the guard requires exclusive access and these pages are retired.
         unsafe { virtual_protect(write_at, len, Protect::NoAccess) }.map_err(|err| SysError {
             call: "VirtualProtect(retire write view)",
             errno: err.code().cast_signed(),
@@ -1549,6 +1628,7 @@ impl Code {
     /// # Safety
     /// Caller guarantees no thread is currently executing inside, unwinding through, or holding
     /// live pointers into this mapping (`EmbeddedRuntime::drop` after settling all epochs).
+    // SAFETY: only the owner may release the mapping after all users have stopped.
     pub(crate) unsafe fn release(self) {
         use blaze_sys::windows::foundation::close_handle;
         use blaze_sys::windows::memory::{MemFree, unmap_view, virtual_free};
@@ -1558,8 +1638,7 @@ impl Code {
         unsafe {
             let _ = unmap_view(self.write.cast());
             let _ = unmap_view(self.exec.cast());
-            if self.data > 0 {
-                let data_ptr = self.exec.add(self.len).cast();
+            if let Some(data_ptr) = self.separate_data {
                 let _ = virtual_free(data_ptr, MemFree::Release);
             }
             let _ = close_handle(self.section);
@@ -1650,6 +1729,9 @@ unsafe impl Send for Data {}
 impl Data {
     /// Reserves `len` bytes. Nothing is committed until written.
     pub fn map(len: usize) -> Result<Data, SysError> {
+        if len == 0 || len > isize::MAX as usize {
+            return Err(SysError { call: "mapping data", errno: Errno::Inval.raw().into(), at: 0, len });
+        }
         #[cfg(unix)]
         {
             use blaze_sys::posix::io::{MapFlags, Prot, mmap};
@@ -1684,7 +1766,7 @@ impl Data {
 
     /// The address of the mapping's first byte.
     pub fn base(&self) -> usize {
-        self.base.addr().get()
+        self.base.as_ptr().expose_provenance()
     }
 
     /// How many bytes were handed out, alignment's gaps included.
@@ -1698,8 +1780,12 @@ impl Data {
         let full = SysError { call: "reserving the program's data", errno: Errno::NoMem.raw().into(), at: self.end, len: size };
         // The base is page aligned, so an aligned offset is an aligned address up to a page;
         // a larger alignment is taken of the address itself.
-        let base = self.base.addr().get();
-        let at = (base + self.end).checked_next_multiple_of(align.max(1)).ok_or(full)? - base;
+        let base = self.base();
+        if !align.is_power_of_two() {
+            return Err(SysError { errno: Errno::Inval.raw().into(), ..full });
+        }
+        let address = base.checked_add(self.end).and_then(|v| v.checked_next_multiple_of(align)).ok_or(full)?;
+        let at = address - base;
         let end = at.checked_add(size.max(1)).filter(|end| *end <= self.len).ok_or(full)?;
         #[cfg(windows)]
         if end > self.committed {
@@ -1707,9 +1793,8 @@ impl Data {
             let pg = page()?;
             let want = end.next_multiple_of(pg).min(self.len);
             let commit_bytes = want - self.committed;
-            // SAFETY: `self.committed..want` lies inside this `Data`'s own reservation and was
-            // uncommitted (`PAGE_NOACCESS`), so committing it RW violates no live reference.
-            let ptr = unsafe { self.base.add(self.committed) }.as_ptr().cast();
+            let ptr = self.base.as_ptr().wrapping_add(self.committed).cast();
+            // SAFETY: the page-aligned suffix is still reserved by this Data and unexposed.
             unsafe { virtual_alloc(ptr, commit_bytes, Allocation::COMMIT, Protect::ReadWrite) }
                 .map_err(|err| SysError {
                     call: "VirtualAlloc(commit program data)",
@@ -1720,7 +1805,7 @@ impl Data {
             self.committed = want;
         }
         self.end = end;
-        Ok(base + at)
+        Ok(address)
     }
 
     /// Copies `bytes` to `address`, a range [`Data::reserve`] handed out that nothing the
@@ -1773,6 +1858,7 @@ impl Data {
     ///
     /// # Safety
     /// Caller guarantees no thread holds live pointers into this data mapping.
+    // SAFETY: only the owner may release the mapping after all users have stopped.
     pub(crate) unsafe fn release(self) {
         #[cfg(unix)]
         // SAFETY: `self.base..self.base + self.len` came from `mmap` in `Data::map` and belongs
@@ -1805,6 +1891,13 @@ use blaze_sys::posix::thread as os_pthread;
 /// first called while a thread was ending aborted the program). OS primitives need
 /// no thread-local.
 pub struct Handoff<T> {
+    // Native synchronization objects must stay at their original addresses after use.
+    sync: Box<HandoffSync>,
+    /// Read and written only with `sync.lock` held.
+    value: core::cell::UnsafeCell<Option<T>>,
+}
+
+struct HandoffSync {
     #[cfg(unix)]
     lock: core::cell::UnsafeCell<os_pthread::pthread_mutex_t>,
     #[cfg(unix)]
@@ -1813,24 +1906,24 @@ pub struct Handoff<T> {
     lock: core::cell::UnsafeCell<blaze_sys::windows::threading::SRWLOCK>,
     #[cfg(windows)]
     cond: core::cell::UnsafeCell<blaze_sys::windows::threading::CONDITION_VARIABLE>,
-    /// Read and written only with `lock` held.
-    value: core::cell::UnsafeCell<Option<T>>,
 }
 
 // SAFETY: `value` is touched only under the OS mutex/SRWLOCK, which makes a `Handoff<T>` a
 // lock around an `Option<T>`: shared between threads when `T` may be sent between them.
 unsafe impl<T: Send> Send for Handoff<T> {}
-// SAFETY: as above.
+// SAFETY: successful lock acquisition serializes access, and no borrow of T
+// survives a wait or unlock. Only owned T values cross threads.
 unsafe impl<T: Send> Sync for Handoff<T> {}
 
 /// RAII mutex guard for [`Handoff`]; unlocks automatically on drop (including unwind).
 struct HandoffGuard<'a, T> {
     handoff: &'a Handoff<T>,
+    thread_bound: core::marker::PhantomData<*mut ()>,
 }
 
 impl<T> HandoffGuard<'_, T> {
     fn value_mut(&mut self) -> &mut Option<T> {
-        // SAFETY: `HandoffGuard` is constructed only after locking `self.handoff.lock` and
+        // SAFETY: `HandoffGuard` is constructed only after locking `self.handoff.sync.lock` and
         // unlocks on `Drop`, so this thread exclusively touches `self.handoff.value`.
         unsafe { &mut *self.handoff.value.get() }
     }
@@ -1840,18 +1933,24 @@ impl<T> HandoffGuard<'_, T> {
         // SAFETY: the mutex is held by this guard and both `cond` and `lock` are statically
         // initialized at fixed addresses (`Handoff::new`'s contract); `pthread_cond_wait`
         // releases the mutex while sleeping and returns with it held.
-        unsafe { os_pthread::pthread_cond_wait(self.handoff.cond.get(), self.handoff.lock.get()) };
+        let status = unsafe {
+            os_pthread::pthread_cond_wait(self.handoff.sync.cond.get(), self.handoff.sync.lock.get())
+        };
+        #[cfg(unix)]
+        assert_eq!(status, 0, "pthread_cond_wait");
         #[cfg(windows)]
         // SAFETY: `lock` is held exclusively by this guard and both `cond` and `lock` live at
         // fixed addresses; `SleepConditionVariableSRW` releases and re-acquires `lock`.
-        let _slept = unsafe {
+        let slept = unsafe {
             blaze_sys::windows::threading::SleepConditionVariableSRW(
-                self.handoff.cond.get(),
-                self.handoff.lock.get(),
+                self.handoff.sync.cond.get(),
+                self.handoff.sync.lock.get(),
                 blaze_sys::windows::threading::INFINITE,
                 0,
             )
         };
+        #[cfg(windows)]
+        assert!(slept.is_true(), "SleepConditionVariableSRW failed with {}", errno());
     }
 }
 
@@ -1859,18 +1958,19 @@ impl<T> Drop for HandoffGuard<'_, T> {
     fn drop(&mut self) {
         #[cfg(unix)]
         // SAFETY: held by this thread, acquired in `Handoff::lock`.
-        unsafe { os_pthread::pthread_mutex_unlock(self.handoff.lock.get()) };
+        let status = unsafe { os_pthread::pthread_mutex_unlock(self.handoff.sync.lock.get()) };
+        #[cfg(unix)]
+        assert_eq!(status, 0, "pthread_mutex_unlock");
         #[cfg(windows)]
         // SAFETY: held exclusively by this thread, acquired in `Handoff::lock`.
-        unsafe { blaze_sys::windows::threading::ReleaseSRWLockExclusive(self.handoff.lock.get()) };
+        unsafe { blaze_sys::windows::threading::ReleaseSRWLockExclusive(self.handoff.sync.lock.get()) };
     }
 }
 
 impl<T> Handoff<T> {
-    /// Empty. A `Handoff` must not be moved once a thread uses it (the OS primitives are
-    /// tied to their address): every user keeps it behind an `Arc` or in a value that stays.
-    pub const fn new() -> Handoff<T> {
-        Handoff {
+    /// Allocate the native lock pair once, before any program thread uses it.
+    pub fn new() -> Handoff<T> {
+        let sync = Box::new(HandoffSync {
             #[cfg(unix)]
             lock: core::cell::UnsafeCell::new(os_pthread::PTHREAD_MUTEX_INITIALIZER),
             #[cfg(unix)]
@@ -1879,8 +1979,8 @@ impl<T> Handoff<T> {
             lock: core::cell::UnsafeCell::new(blaze_sys::windows::threading::SRWLOCK_INIT),
             #[cfg(windows)]
             cond: core::cell::UnsafeCell::new(blaze_sys::windows::threading::CONDITION_VARIABLE_INIT),
-            value: core::cell::UnsafeCell::new(None),
-        }
+        });
+        Handoff { sync, value: core::cell::UnsafeCell::new(None) }
     }
 
     /// Acquires the lock and returns an RAII guard that unlocks on drop.
@@ -1888,25 +1988,31 @@ impl<T> Handoff<T> {
         #[cfg(unix)]
         // SAFETY: the mutex was statically initialized and is at a fixed address (`new`'s
         // contract); locking it is sound from any thread.
-        unsafe { os_pthread::pthread_mutex_lock(self.lock.get()) };
+        let status = unsafe { os_pthread::pthread_mutex_lock(self.sync.lock.get()) };
+        #[cfg(unix)]
+        assert_eq!(status, 0, "pthread_mutex_lock");
         #[cfg(windows)]
         // SAFETY: `SRWLOCK_INIT` is statically initialized at a fixed address.
-        unsafe { blaze_sys::windows::threading::AcquireSRWLockExclusive(self.lock.get()) };
-        HandoffGuard { handoff: self }
+        unsafe { blaze_sys::windows::threading::AcquireSRWLockExclusive(self.sync.lock.get()) };
+        HandoffGuard { handoff: self, thread_bound: core::marker::PhantomData }
     }
 
     /// Hands `value` over, replacing one not yet taken, and wakes a thread that waits.
     pub fn put(&self, value: T) {
-        {
+        let previous = {
             let mut guard = self.lock();
-            *guard.value_mut() = Some(value);
-        }
+            guard.value_mut().replace(value)
+        };
         #[cfg(unix)]
         // SAFETY: a statically initialized condition variable at a fixed address.
-        unsafe { os_pthread::pthread_cond_signal(self.cond.get()) };
+        let status = unsafe { os_pthread::pthread_cond_signal(self.sync.cond.get()) };
+        #[cfg(unix)]
+        assert_eq!(status, 0, "pthread_cond_signal");
         #[cfg(windows)]
         // SAFETY: a statically initialized Windows `CONDITION_VARIABLE` at a fixed address.
-        unsafe { blaze_sys::windows::threading::WakeConditionVariable(self.cond.get()) };
+        unsafe { blaze_sys::windows::threading::WakeConditionVariable(self.sync.cond.get()) };
+        // A destructor can re-enter this handoff or unwind. Publish and unlock first.
+        drop(previous);
     }
 
     /// Waits for a value and takes it. The wait has no clock: it ends when another thread

@@ -196,7 +196,7 @@ pub enum ShmRingError {
     InvalidCapacity { what: &'static str, value: u32 },
     /// `slot_count` must be >= 1.
     ZeroSlots,
-    /// Byte size calculation overflowed `usize`.
+    /// Byte size exceeds the bounds for pointer offsets in one mapping.
     LayoutOverflow,
     /// OS mapping syscall (`mmap` / `VirtualAlloc`) failed.
     OsMap(SysError),
@@ -224,7 +224,7 @@ impl fmt::Display for ShmRingError {
                 write!(f, "shm_jit_ring: slot_count must be >= 1")
             }
             ShmRingError::LayoutOverflow => {
-                write!(f, "shm_jit_ring: shared-memory layout byte size overflowed usize")
+                write!(f, "shm_jit_ring: shared-memory layout exceeds addressable size")
             }
             ShmRingError::OsMap(err) => {
                 write!(f, "shm_jit_ring: {err}")
@@ -372,7 +372,17 @@ impl ReqCell {
             _pad1: [0; 3],
         }
     }
+}
 
+struct ReqFields<'a> {
+    seq: &'a AtomicU64,
+    slot_and_kind: &'a AtomicU64,
+    key_lo: &'a AtomicU64,
+    key_hi: &'a AtomicU64,
+    priority_hits: &'a AtomicU32,
+}
+
+impl ReqFields<'_> {
     #[inline]
     fn write_req(&self, req: PromoteReq) {
         let slot_and_kind = u64::from(req.slot_idx) | (u64::from(req.kind.to_u8()) << 32);
@@ -440,7 +450,16 @@ impl DoneCell {
             _pad1: [0; 4],
         }
     }
+}
 
+struct DoneFields<'a> {
+    seq: &'a AtomicU64,
+    slot_and_len: &'a AtomicU64,
+    native_offset: &'a AtomicU64,
+    epoch: &'a AtomicU32,
+}
+
+impl DoneFields<'_> {
     #[inline]
     fn write_done(&self, done: PromoteDone) {
         let slot_and_len = u64::from(done.slot_idx) | (u64::from(done.code_len) << 32);
@@ -543,6 +562,7 @@ impl ShmRingLayout {
         let total_bytes = pending_bits_offset
             .checked_add(pending_bytes)
             .and_then(align_up_64)
+            .filter(|bytes| isize::try_from(*bytes).is_ok())
             .ok_or(ShmRingError::LayoutOverflow)?;
 
         Ok(Self {
@@ -559,7 +579,7 @@ impl ShmRingLayout {
 }
 
 #[inline]
-fn publish_req_cell(cell: &ReqCell, pos: u64, req: PromoteReq) {
+fn publish_req_cell(cell: ReqFields<'_>, pos: u64, req: PromoteReq) {
     cell.write_req(req);
     // Release (`STLR` on AArch64): publishes every payload store above before `cell.seq` becomes
     // observable to the consumer's `Acquire` (`LDAR`) load.
@@ -576,8 +596,8 @@ pub struct ShmPromoteRing {
     layout: ShmRingLayout,
 }
 
-// SAFETY: All mutable fields inside the mapped region are atomics accessed with documented
-// Acquire/Release orderings; header layout metadata is immutable once initialized before sharing.
+// SAFETY: The ring owns its mapping, which can be accessed and unmapped on any thread.
+// Moving the owner leaves its address and the backing guarantees unchanged.
 unsafe impl Send for ShmPromoteRing {}
 // SAFETY: Concurrent producers and consumers synchronize solely through lock-free atomics in the
 // shared mapping; no unsynchronized interior mutability exists.
@@ -600,11 +620,17 @@ impl ShmPromoteRing {
     /// Creates and initializes a new shared-memory promotion ring over a caller-sized Unix file
     /// descriptor (`MAP_SHARED`).
     ///
-    /// The caller must have sized `fd` to at least [`ShmPromoteRing::required_bytes`] before
-    /// calling this constructor and must keep that extent backed while any view is live.
-    /// The first word must be zero. Use `attach_shared_fd` for an existing ring.
+    /// Size `fd` to at least [`ShmPromoteRing::required_bytes`] with a zero first word.
+    /// Use `attach_shared_fd` for an existing ring.
+    ///
+    /// # Safety
+    /// Keep `fd` open and bound to the same ordinary shared memory or file during this call.
+    /// Throughout the call and while any mapping survives (including leaked views), keep
+    /// the backing extent intact. All aliases in every process must exclusively follow this
+    /// ring protocol, including the atomic claim of the first word before initialization.
     #[cfg(unix)]
-    pub fn create_on_shared_fd(fd: Fd, config: ShmRingConfig) -> Result<Self, ShmRingError> {
+    // SAFETY: Only the caller can exclude truncation and conflicting access through other aliases.
+    pub unsafe fn create_on_shared_fd(fd: Fd, config: ShmRingConfig) -> Result<Self, ShmRingError> {
         let layout = ShmRingLayout::compute(config)?;
         let base = map_shared_fd(fd, layout.total_bytes)?;
         // SAFETY: the mapping starts with an aligned atomic magic word. Claim it
@@ -621,9 +647,15 @@ impl ShmPromoteRing {
     /// initialized shared-memory promotion ring over a Unix file descriptor (`MAP_SHARED`).
     ///
     /// Validates alignment, magic bytes, version, capacities, and sub-region bounds once up front
-    /// and unmaps on any validation failure. The backing file must not shrink under a live view.
+    /// and unmaps on any validation failure.
+    ///
+    /// # Safety
+    /// Uphold [`Self::create_on_shared_fd`]'s descriptor, backing and alias requirements.
+    /// After publication all peers must leave metadata and padding immutable and use only
+    /// the specified atomic accesses to the remaining fields while any view exists.
     #[cfg(unix)]
-    pub fn attach_shared_fd(fd: Fd, mapped_len: usize) -> Result<Self, ShmRingError> {
+    // SAFETY: Structural validation cannot enforce the backing lifetime or peer access protocol.
+    pub unsafe fn attach_shared_fd(fd: Fd, mapped_len: usize) -> Result<Self, ShmRingError> {
         let min_len = size_of::<ShmPromoteRingHeader>();
         if mapped_len < min_len {
             return Err(ShmRingError::MappingTooSmall { mapped_len, required_bytes: min_len });
@@ -677,21 +709,42 @@ impl ShmPromoteRing {
     }
 
     #[inline]
-    fn req_cells(&self) -> &[ReqCell] {
-        // SAFETY: `self.layout.req_cells_offset` is 64-byte aligned and strictly within `0..self.mapped_len`.
-        let ptr = unsafe { self.base.as_ptr().add(self.layout.req_cells_offset) }.cast::<ReqCell>();
-        let len = usize::try_from(self.layout.req_capacity).unwrap_or(0);
-        // SAFETY: `len` initialized `ReqCell` values live at `ptr` for the entire lifetime of `&self`.
-        unsafe { core::slice::from_raw_parts(ptr.cast_const(), len) }
+    fn req_fields(&self, pos: u64) -> ReqFields<'_> {
+        let index = usize::try_from(pos & u64::from(self.req_capacity() - 1))
+            .expect("request index bounded by mapped capacity");
+        // SAFETY: The mask bounds index below the checked capacity. The aligned
+        // array fits the live mapping, and publication initialized each atomic.
+        // Project directly from the raw pointer to borrow only individual atomics.
+        unsafe {
+            let start = self.base.as_ptr().add(self.layout.req_cells_offset);
+            let cell = start.cast::<ReqCell>().add(index);
+            ReqFields {
+                seq: &(*cell).seq,
+                slot_and_kind: &(*cell).slot_and_kind,
+                key_lo: &(*cell).key_lo,
+                key_hi: &(*cell).key_hi,
+                priority_hits: &(*cell).priority_hits,
+            }
+        }
     }
 
     #[inline]
-    fn done_cells(&self) -> &[DoneCell] {
-        // SAFETY: `self.layout.done_cells_offset` is 64-byte aligned and strictly within `0..self.mapped_len`.
-        let ptr = unsafe { self.base.as_ptr().add(self.layout.done_cells_offset) }.cast::<DoneCell>();
-        let len = usize::try_from(self.layout.done_capacity).unwrap_or(0);
-        // SAFETY: `len` initialized `DoneCell` values live at `ptr` for the entire lifetime of `&self`.
-        unsafe { core::slice::from_raw_parts(ptr.cast_const(), len) }
+    fn done_fields(&self, pos: u64) -> DoneFields<'_> {
+        let index = usize::try_from(pos & u64::from(self.done_capacity() - 1))
+            .expect("completion index bounded by mapped capacity");
+        // SAFETY: The mask bounds index below the checked capacity. The aligned
+        // array fits the live mapping, and publication initialized each atomic.
+        // Project directly from the raw pointer to borrow only individual atomics.
+        unsafe {
+            let start = self.base.as_ptr().add(self.layout.done_cells_offset);
+            let cell = start.cast::<DoneCell>().add(index);
+            DoneFields {
+                seq: &(*cell).seq,
+                slot_and_len: &(*cell).slot_and_len,
+                native_offset: &(*cell).native_offset,
+                epoch: &(*cell).epoch,
+            }
+        }
     }
 
     #[inline]
@@ -759,7 +812,7 @@ impl ShmPromoteRing {
         &self,
         req: PromoteReq,
         slot_word: Option<&AtomicUsize>,
-        publish: impl FnOnce(&ReqCell, u64, PromoteReq),
+        publish: impl FnOnce(ReqFields<'_>, u64, PromoteReq),
     ) -> EnqueueStatus {
         if req.slot_idx >= self.layout.slot_count {
             return EnqueueStatus::SlotOutOfRange {
@@ -793,13 +846,10 @@ impl ShmPromoteRing {
             return EnqueueStatus::AlreadyPending;
         }
 
-        let cells = self.req_cells();
-        let mask = u64::from(self.layout.req_capacity - 1);
         let mut pos = header.req_producer.tail.load(Ordering::Relaxed);
 
         for _ in 0..CAS_RACE_BOUND {
-            let idx = usize::try_from(pos & mask).unwrap_or(0);
-            let cell = &cells[idx];
+            let cell = self.req_fields(pos);
             // Acquire (`LDAR` on AArch64): orders our upcoming payload stores after the consumer's
             // reads of this cell from the previous wraparound lap.
             let seq = cell.seq.load(Ordering::Acquire);
@@ -839,9 +889,7 @@ impl ShmPromoteRing {
     /// A reserved but unpublished head cannot yet wake a reader.
     pub(crate) fn has_ready_request(&self) -> bool {
         let head = self.header().req_consumer.head.load(Ordering::Relaxed);
-        let index = usize::try_from(head & u64::from(self.req_capacity() - 1))
-            .expect("request index bounded by mapped capacity");
-        self.req_cells()[index].seq.load(Ordering::Acquire) == head.wrapping_add(1)
+        self.req_fields(head).seq.load(Ordering::Acquire) == head.wrapping_add(1)
     }
 
     /// Pops the oldest pending [`PromoteReq`] in FIFO order, or `None` if empty / in-flight.
@@ -851,14 +899,11 @@ impl ShmPromoteRing {
     #[must_use]
     pub fn try_pop_request(&self) -> Option<PromoteReq> {
         let header = self.header();
-        let cells = self.req_cells();
         let cap = u64::from(self.layout.req_capacity);
-        let mask = cap - 1;
         let mut pos = header.req_consumer.head.load(Ordering::Relaxed);
 
         for _ in 0..CAS_RACE_BOUND {
-            let idx = usize::try_from(pos & mask).unwrap_or(0);
-            let cell = &cells[idx];
+            let cell = self.req_fields(pos);
             // Acquire (`LDAR` on AArch64): pairs with producer's `Release` (`STLR`) store of
             // `pos + 1` so all payload fields written by the producer are visible here.
             let seq = cell.seq.load(Ordering::Acquire);
@@ -907,13 +952,10 @@ impl ShmPromoteRing {
     /// to [`ShmPromoteRing::drain_ready_slots`].
     pub fn try_push_done(&self, done: PromoteDone) -> DonePushStatus {
         let header = self.header();
-        let cells = self.done_cells();
-        let mask = u64::from(self.layout.done_capacity - 1);
         let mut pos = header.done_producer.tail.load(Ordering::Relaxed);
 
         for _ in 0..CAS_RACE_BOUND {
-            let idx = usize::try_from(pos & mask).unwrap_or(0);
-            let cell = &cells[idx];
+            let cell = self.done_fields(pos);
             // Acquire (`LDAR` on AArch64): orders our payload stores after the previous lap's drain.
             let seq = cell.seq.load(Ordering::Acquire);
             let diff = seq.wrapping_sub(pos).cast_signed();
@@ -950,14 +992,11 @@ impl ShmPromoteRing {
     #[must_use]
     pub fn try_pop_done(&self) -> Option<PromoteDone> {
         let header = self.header();
-        let cells = self.done_cells();
         let cap = u64::from(self.layout.done_capacity);
-        let mask = cap - 1;
         let mut pos = header.done_consumer.head.load(Ordering::Relaxed);
 
         for _ in 0..CAS_RACE_BOUND {
-            let idx = usize::try_from(pos & mask).unwrap_or(0);
-            let cell = &cells[idx];
+            let cell = self.done_fields(pos);
             // Acquire (`LDAR` on AArch64): pairs with compiler worker's `Release` store on `seq`.
             let seq = cell.seq.load(Ordering::Acquire);
             let diff = seq.wrapping_sub(pos.wrapping_add(1)).cast_signed();
@@ -986,18 +1025,13 @@ impl ShmPromoteRing {
         None
     }
 
-    /// Cheap lock-free probe returning `true` when at least one [`PromoteDone`] is likely ready.
-    ///
-    /// Loads `done_consumer.head` with `Ordering::Acquire` (`LDAR` on AArch64) strictly BEFORE
-    /// `done_producer.tail` so AArch64 cannot hoist the `tail` load ahead of `head` and produce a
-    /// false-negative empty observation while a new completion is already published.
+    /// Probe the head's publication sequence. Reserving a tail position alone cannot
+    /// make the payload readable. A concurrent drainer may still win the next pop.
     #[inline]
     #[must_use]
     pub fn has_ready_completions(&self) -> bool {
-        let header = self.header();
-        let head = header.done_consumer.head.load(Ordering::Acquire);
-        let tail = header.done_producer.tail.load(Ordering::Acquire);
-        head != tail
+        let head = self.header().done_consumer.head.load(Ordering::Relaxed);
+        self.done_fields(head).seq.load(Ordering::Acquire) == head.wrapping_add(1)
     }
 
     /// Drains up to `max_drain` completed native promotions and atomically patches `slot_table`.
@@ -1098,6 +1132,9 @@ impl Drop for ShmPromoteRing {
 
 #[cfg(unix)]
 fn map_shared_fd(fd: Fd, len: usize) -> Result<NonNull<u8>, ShmRingError> {
+    if isize::try_from(len).is_err() {
+        return Err(ShmRingError::LayoutOverflow);
+    }
     // mmap can succeed past EOF and fault on the first access, even to the magic word.
     let stat = blaze_sys::posix::proc::stat_fd(fd).map_err(|err| {
         ShmRingError::OsMap(SysError {
@@ -1403,8 +1440,7 @@ mod tests {
         let file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .open(&path)
             .expect("create shared ring backing");
         std::fs::remove_file(&path).expect("unlink open ring backing");
@@ -1414,17 +1450,25 @@ mod tests {
         for mapped_len in [0, required_bytes - 1] {
             file.set_len(mapped_len as u64).expect("size short backing");
             let short = ShmRingError::MappingTooSmall { mapped_len, required_bytes };
-            assert_eq!(ShmPromoteRing::create_on_shared_fd(fd, config).err(), Some(short));
-            assert_eq!(ShmPromoteRing::attach_shared_fd(fd, required_bytes).err(), Some(short));
+            // SAFETY: The unlinked file is private and stable during both calls.
+            // Any unexpected successful mapping drops before resizing.
+            unsafe {
+                assert_eq!(ShmPromoteRing::create_on_shared_fd(fd, config).err(), Some(short));
+                assert_eq!(ShmPromoteRing::attach_shared_fd(fd, required_bytes).err(), Some(short));
+            }
         }
         file.set_len(required_bytes as u64).expect("size exact backing");
-        let ring = ShmPromoteRing::create_on_shared_fd(fd, config).expect("initialize exact fit");
-        assert_eq!(
-            ShmPromoteRing::create_on_shared_fd(fd, config).err(),
-            Some(ShmRingError::BackingNotFresh { magic: super::SHM_RING_MAGIC_U64 })
-        );
-        let view = ShmPromoteRing::attach_shared_fd(fd, required_bytes).expect("attach exact fit");
-        assert_eq!(view.mapped_len(), ring.mapped_len());
+        // SAFETY: The unlinked file remains open and unchanged except through
+        // these ring APIs until both views have been dropped.
+        unsafe {
+            let ring = ShmPromoteRing::create_on_shared_fd(fd, config).expect("initialize exact fit");
+            assert_eq!(
+                ShmPromoteRing::create_on_shared_fd(fd, config).err(),
+                Some(ShmRingError::BackingNotFresh { magic: super::SHM_RING_MAGIC_U64 })
+            );
+            let view = ShmPromoteRing::attach_shared_fd(fd, required_bytes).expect("attach exact fit");
+            assert_eq!(view.mapped_len(), ring.mapped_len());
+        }
     }
 
     #[test]
@@ -1541,7 +1585,7 @@ mod tests {
         header.req_consumer.head.store(u64::MAX, Ordering::Relaxed);
         header.req_producer.enqueued_total.store(u64::MAX, Ordering::Relaxed);
         header.req_consumer.popped_total.store(u64::MAX, Ordering::Relaxed);
-        ring.req_cells()[1].seq.store(u64::MAX, Ordering::Relaxed);
+        ring.req_fields(u64::MAX).seq.store(u64::MAX, Ordering::Relaxed);
         for slot_idx in 0..2 {
             let req = PromoteReq {
                 slot_idx,

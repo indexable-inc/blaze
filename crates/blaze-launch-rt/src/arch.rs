@@ -114,10 +114,13 @@ pub fn gate_entry(at: u64, flag: u64, old: u64, new: u64) -> Result<[u8; 40], Ou
 /// is set, else to `old`.
 #[cfg(target_arch = "x86_64")]
 pub fn gate_entry(at: u64, flag: u64, old: u64, new: u64) -> Result<[u8; 40], OutOfReach> {
+    // Both the commit load and the inline target words must be naturally aligned.
+    let far = OutOfReach { what: "a gate entry's load of its flag", from: at, to: flag };
+    if flag % GATE_ALIGN != 0 || at % GATE_ALIGN != 0 {
+        return Err(far);
+    }
     // The compare is 8 bytes long, and its displacement counts from its end.
-    let Ok(back) = i32::try_from(flag.wrapping_sub(at + 8) as i64) else {
-        return Err(OutOfReach { what: "a gate entry's load of its flag", from: at, to: flag });
-    };
+    let back = i32::try_from(i128::from(flag) - i128::from(at) - 8).map_err(|_| far)?;
     let mut bytes = [0xcc; 40];
     //  0: cmp qword ptr [rip + flag], 0
     bytes[0..3].copy_from_slice(&[0x48, 0x83, 0x3d]);
@@ -165,10 +168,13 @@ pub fn thunk(at: u64, word: u64) -> Result<[u8; THUNK], OutOfReach> {
 /// `jmp qword ptr [rip + word]`.
 #[cfg(target_arch = "x86_64")]
 pub fn thunk(at: u64, word: u64) -> Result<[u8; THUNK], OutOfReach> {
+    // A split load could tear across a concurrent atomic slot publication.
+    let far = OutOfReach { what: "an entry thunk's load of its word", from: at, to: word };
+    if word % 8 != 0 {
+        return Err(far);
+    }
     // The jump is 6 bytes long, and its displacement counts from its end.
-    let Ok(to) = i32::try_from(word.wrapping_sub(at + 6) as i64) else {
-        return Err(OutOfReach { what: "an entry thunk's load of its word", from: at, to: word });
-    };
+    let to = i32::try_from(i128::from(word) - i128::from(at) - 6).map_err(|_| far)?;
     let mut bytes = [0xcc; THUNK];
     bytes[0..2].copy_from_slice(&[0xff, 0x25]);
     bytes[2..6].copy_from_slice(&to.to_le_bytes());
@@ -256,6 +262,8 @@ pub fn stub(slot: u32) -> Result<[u8; STUB], OutOfReach> {
 /// does not follow the C convention on entry (its arguments are two stacked words) or on exit (it
 /// leaves by a jump through the slot's word).
 #[cfg(target_arch = "aarch64")]
+// SAFETY: the head supplies both stacked words. Naked entry lets the assembly
+// consume them before any frame setup and preserve the caller's link register.
 #[unsafe(naked)]
 pub unsafe extern "C" fn resolver() {
     core::arch::naked_asm!(
@@ -345,6 +353,8 @@ fn stub_head_stacks_stub_and_context_before_branching() {
 /// does not follow the C convention on entry (its arguments are r11 and a word on the stack)
 /// or on exit (it leaves by a jump through the slot's word).
 #[cfg(all(target_arch = "x86_64", unix))]
+// SAFETY: naked entry leaves the head's context at [rsp] and stub in r11.
+// The tail jump must see the original return address after popping the context.
 #[unsafe(naked)]
 pub unsafe extern "C" fn resolver() {
     core::arch::naked_asm!(
@@ -401,7 +411,14 @@ pub unsafe extern "C" fn resolver() {
 
 /// Windows x64 ABI variant of [`resolver`]: passes `(stub, context)` in `(rcx, rdx)` with
 /// 32 bytes of Win64 shadow space and preserves volatile `xmm0..xmm5` plus GP argument regs.
+///
+/// # Safety
+/// Enter only through the stub head with a live stub in r11, its live launcher
+/// context pushed above the return address, and the target's arguments intact.
+/// No unwind may cross the resolver.
 #[cfg(all(target_arch = "x86_64", windows))]
+// SAFETY: naked entry preserves the head's stack layout. The assembly supplies
+// its own shadow space for resolve and removes the context before tail jumping.
 #[unsafe(naked)]
 pub unsafe extern "C" fn resolver() {
     core::arch::naked_asm!(

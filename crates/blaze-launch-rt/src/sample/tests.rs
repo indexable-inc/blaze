@@ -35,10 +35,8 @@ fn code_value(at: u64) -> u32 {
     (at as u32) ^ 0x5a5a_5a5b
 }
 
-// SAFETY: the model reads no real memory: every method only computes a value or records a read
-// outside the model's bounds.
-unsafe impl Memory for Model {
-    unsafe fn u64_at(&self, at: u64) -> u64 {
+impl Memory for Model {
+    fn u64_at(&self, at: u64) -> u64 {
         if at % 8 != 0 || !self.stack.holds(at, 8) {
             self.outside.set(Some(at));
             return 0;
@@ -46,7 +44,7 @@ unsafe impl Memory for Model {
         stack_value(at)
     }
 
-    unsafe fn u32_at(&self, at: u64) -> u32 {
+    fn u32_at(&self, at: u64) -> u32 {
         if !self.code.holds(at, 4) {
             self.outside.set(Some(at));
             return 0;
@@ -96,6 +94,23 @@ fn frame_case(tape: &Tape, plant: FramePlant) -> Result<(), Broke> {
         return Err(Broke::Oracle(format!("captured {entry:?}, expected {expected:?}")));
     }
     Ok(())
+}
+
+#[test]
+fn frame_records_must_be_on_the_active_stack() {
+    let stack = Bounds { low: 16, high: 64 };
+    assert_eq!(stack.active(16), stack);
+    assert_eq!(stack.active(15), Bounds::default());
+    assert_eq!(stack.active(64), Bounds::default());
+    let active = stack.active(32);
+    assert_eq!(super::frame_ret_address(24, active), None);
+    assert_eq!(super::frame_ret_address(32, active), Some(40));
+    assert_eq!(super::frame_ret_address(48, active), Some(56));
+    assert_eq!(super::frame_ret_address(56, active), None);
+    let full = Bounds { low: 0, high: u64::MAX };
+    assert_eq!(super::frame_ret_address(u64::MAX - 7, full), None);
+    assert_eq!(super::word_address(u64::MAX - 3, full, 4), None);
+    assert_eq!(super::word_address(16, full, 3), None);
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
@@ -279,7 +294,8 @@ fn every_sampler_symbol_resolves() {
     use blaze_sys::posix::thread::{RTLD_DEFAULT, symbol};
 
     for (name, why) in super::macos::SYMBOLS.into_iter().chain([super::macos::READ_SYMBOL]) {
-        // SAFETY: RTLD_DEFAULT searches the images this process has loaded.
+        // SAFETY: symbol accepts RTLD_DEFAULT and the static CStr is
+        // NUL-terminated. Only the presence of the symbol is observed.
         let found = unsafe { symbol(RTLD_DEFAULT, name) };
         assert!(found.is_some(), "{name:?} is gone from this macOS; the sampler uses it for: {why}");
     }
@@ -293,6 +309,22 @@ fn ended_threads_return_their_ports_without_another_pass() {
         let ticket = threads.register_current(index).expect("previous slot was released");
         threads.try_end(ticket).expect("give the thread port back");
     }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn foreign_ticket_cannot_reap_a_pinned_port() {
+    let first = super::macos::Threads::try_new_in(1, Global).expect("first table");
+    let second = super::macos::Threads::try_new_in(1, Global).expect("second table");
+    let foreign = first.register_current(1).expect("slot zero in first table");
+    let local = second.register_current(2).expect("slot zero in second table");
+    let result = second.with_pinned_port(0, |_, _, index| {
+        assert_eq!(second.try_end(foreign), Err(SampleError::WrongTable));
+        Ok(index)
+    });
+    assert_eq!(result, Ok(Some(2)));
+    assert!(matches!(second.register_current(3), Err(SampleError::Full { capacity: 1 })));
+    second.try_end(local).expect("release the original registration");
 }
 
 #[cfg(target_os = "macos")]

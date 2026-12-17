@@ -169,7 +169,7 @@ impl<B> LauncherOwn<B> {
 impl<B: Bind> Bind for LauncherOwn<B> {
     fn intercept(&mut self, name: &str) -> Option<u64> {
         if let Some(addr) = match name {
-            "__dso_handle" => u64::try_from((&raw const crate::native_lib::GUEST_DSO_HANDLE).addr()).ok(),
+            "__dso_handle" => Some((&raw const crate::native_lib::GUEST_DSO_HANDLE).expose_provenance() as u64),
             #[cfg(unix)]
             "pthread_create" if !self.standalone => Some(crate::threads::create as *const () as u64),
             #[cfg(unix)]
@@ -187,7 +187,7 @@ impl<B: Bind> Bind for LauncherOwn<B> {
         #[cfg(unix)]
         if self.remap_bins {
             use super::bin_remap;
-            let addr = |p: *const ()| u64::try_from(p.addr()).unwrap_or(0);
+            let addr = |p: *const ()| p.expose_provenance() as u64;
             if let Some(target) = match name {
                 "execve" => Some(addr(bin_remap::remap_execve as *const ())),
                 "execv" => Some(addr(bin_remap::remap_execv as *const ())),
@@ -321,7 +321,7 @@ fn caller_return_addr() -> u64 {
 #[cfg(unix)]
 extern "C" fn traced_malloc(size: usize) -> *mut c_void {
     let guard = crate::telemetry::try_enter_alloc_hook();
-    // SAFETY: standard C-library `malloc`.
+    // SAFETY: libc accepts every size, including zero. We only record the returned address.
     let ptr = unsafe { crate::libc_interpose::malloc(size) };
     if guard.is_some() && crate::telemetry::should_sample_alloc(size) {
         let frames = caller_frames();
@@ -340,7 +340,7 @@ extern "C" fn traced_malloc(size: usize) -> *mut c_void {
 #[cfg(unix)]
 extern "C" fn traced_calloc(count: usize, size: usize) -> *mut c_void {
     let guard = crate::telemetry::try_enter_alloc_hook();
-    // SAFETY: standard C-library `calloc`.
+    // SAFETY: libc receives both factors intact and handles product overflow itself.
     let ptr = unsafe { crate::libc_interpose::calloc(count, size) };
     let total = count.saturating_mul(size);
     if guard.is_some() && crate::telemetry::should_sample_alloc(total) {
@@ -358,6 +358,7 @@ extern "C" fn traced_calloc(count: usize, size: usize) -> *mut c_void {
 }
 
 #[cfg(unix)]
+// SAFETY: Caller gives null or sole ownership of a live libc allocation for resizing.
 unsafe extern "C" fn traced_realloc(ptr: *mut c_void, size: usize) -> *mut c_void {
     let guard = crate::telemetry::try_enter_alloc_hook();
     // SAFETY: forwarded from caller with C-library `realloc` contract.
@@ -377,6 +378,7 @@ unsafe extern "C" fn traced_realloc(ptr: *mut c_void, size: usize) -> *mut c_voi
 }
 
 #[cfg(unix)]
+// SAFETY: Caller provides an aligned, exclusively writable pointer slot through return.
 unsafe extern "C" fn traced_posix_memalign(
     memptr: *mut *mut c_void,
     alignment: usize,
@@ -402,6 +404,7 @@ unsafe extern "C" fn traced_posix_memalign(
 }
 
 #[cfg(unix)]
+// SAFETY: Caller transfers a live libc allocation exactly once or passes null.
 unsafe extern "C" fn traced_free(ptr: *mut c_void) {
     let guard = crate::telemetry::try_enter_alloc_hook();
     if guard.is_some() && crate::telemetry::alloc_sample_bytes() == 0 && !ptr.is_null() {
@@ -420,6 +423,7 @@ unsafe extern "C" fn traced_free(ptr: *mut c_void) {
 }
 
 #[cfg(unix)]
+// SAFETY: Caller permits reads on fd and exclusive writes to buf for count bytes.
 unsafe extern "C" fn traced_read(fd: c_int, buf: *mut c_void, count: usize) -> isize {
     let lr = caller_return_addr();
     let start = now_ns();
@@ -439,6 +443,7 @@ unsafe extern "C" fn traced_read(fd: c_int, buf: *mut c_void, count: usize) -> i
 }
 
 #[cfg(unix)]
+// SAFETY: Caller permits writes on fd and keeps count bytes readable at buf during the call.
 unsafe extern "C" fn traced_write(fd: c_int, buf: *const c_void, count: usize) -> isize {
     let lr = caller_return_addr();
     let start = now_ns();
@@ -458,10 +463,11 @@ unsafe extern "C" fn traced_write(fd: c_int, buf: *const c_void, count: usize) -
 }
 
 #[cfg(unix)]
-extern "C" fn traced_close(fd: c_int) -> c_int {
+// SAFETY: Caller owns fd and must retire its users before closing it.
+unsafe extern "C" fn traced_close(fd: c_int) -> c_int {
     let lr = caller_return_addr();
     let start = now_ns();
-    // SAFETY: standard POSIX `close`.
+    // SAFETY: the caller transfers fd and we close it once, without retrying on error.
     let ret = unsafe { crate::libc_interpose::close(fd) };
     let end = now_ns();
     emit_lossy(Event::io(
@@ -477,6 +483,7 @@ extern "C" fn traced_close(fd: c_int) -> c_int {
 }
 
 #[cfg(unix)]
+// SAFETY: Caller supplies a live socket and a readable socket address of len bytes.
 unsafe extern "C" fn traced_connect(
     fd: c_int,
     addr: *const blaze_sys::posix::net::sockaddr,
@@ -500,6 +507,7 @@ unsafe extern "C" fn traced_connect(
 }
 
 #[cfg(unix)]
+// SAFETY: Caller keeps name NUL-terminated and excludes concurrent environment mutation.
 unsafe extern "C" fn traced_getenv(name: *const c_char) -> *mut c_char {
     let lr = caller_return_addr();
     let start = now_ns();
@@ -583,6 +591,7 @@ fn clear_lock_holder(mutex_addr: u64, tid: u32) {
 }
 
 #[cfg(unix)]
+// SAFETY: Caller keeps the initialized mutex live and obeys its type's locking rules.
 unsafe extern "C" fn traced_mutex_lock(mutex: *mut blaze_sys::posix::thread::pthread_mutex_t) -> c_int {
     let lr = caller_return_addr();
     let tid = current_thread_id();
@@ -608,6 +617,7 @@ unsafe extern "C" fn traced_mutex_lock(mutex: *mut blaze_sys::posix::thread::pth
 }
 
 #[cfg(unix)]
+// SAFETY: Caller owns the initialized mutex and keeps it live through release.
 unsafe extern "C" fn traced_mutex_unlock(mutex: *mut blaze_sys::posix::thread::pthread_mutex_t) -> c_int {
     let addr = mutex as usize as u64;
     clear_lock_holder(addr, current_thread_id());

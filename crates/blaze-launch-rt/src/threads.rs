@@ -23,8 +23,10 @@
 use core::ffi::c_void;
 #[cfg(target_os = "linux")]
 use core::sync::atomic::AtomicBool;
+#[cfg(target_os = "linux")]
+use core::sync::atomic::AtomicPtr;
 #[cfg(unix)]
-use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 #[cfg(unix)]
@@ -34,11 +36,11 @@ use blaze_sys::posix::thread;
 use crate::table::Birth;
 use crate::table::{Mutator, Shared};
 
-/// Process-wide launcher thread state: the leaked [`Shared`] (`adopt`), the pthread destructor
-/// key (`+ 1`, 0 until `adopt`), and (on Linux) whether the `__cxa_atexit` quiesce hook has been
-/// registered.
+/// The pthread destructor key (encoded as key + 1), and on Linux the process
+/// exit quiesce hook's registration flag and leaked [`Shared`].
 #[cfg(unix)]
 struct ThreadState {
+    #[cfg(target_os = "linux")]
     shared: AtomicPtr<Shared>,
     key: AtomicUsize,
     #[cfg(target_os = "linux")]
@@ -47,6 +49,7 @@ struct ThreadState {
 
 #[cfg(unix)]
 static STATE: ThreadState = ThreadState {
+    #[cfg(target_os = "linux")]
     shared: AtomicPtr::new(core::ptr::null_mut()),
     key: AtomicUsize::new(0),
     #[cfg(target_os = "linux")]
@@ -85,6 +88,12 @@ pub(crate) fn unclaim_exit_quiesce_registration() {
 #[thread_local]
 static RUN: core::cell::RefCell<Option<Arc<crate::unwind_reg::RunRegistry>>> = core::cell::RefCell::new(None);
 
+/// The same mutator's launcher. A concurrent adoption may change the process exit
+/// hook's target, but must never redirect this thread's children to another epoch.
+#[cfg(unix)]
+#[thread_local]
+static LAUNCHER: core::cell::RefCell<Option<Arc<Shared>>> = core::cell::RefCell::new(None);
+
 #[cfg(unix)]
 struct RunScope {
     previous: Option<Arc<crate::unwind_reg::RunRegistry>>,
@@ -122,7 +131,7 @@ struct Ending {
 
 /// The rounds a thread's end waits through: the program's destructors run in the earlier.
 #[cfg(unix)]
-const ROUNDS: u8 = 4;
+pub(crate) const ROUNDS: u8 = 4;
 
 /// Scoped primary-thread adoption handle returned by [`adopt_scoped`]: leaves the sampler
 /// strictly before dropping its [`Mutator`] (matching [`ended`]), or keeps both alive until
@@ -163,6 +172,10 @@ impl Drop for AdoptedMain {
         if let Some(entered) = self.sampled.take() {
             crate::sample::register::leave(entered);
         }
+        #[cfg(unix)]
+        if self.mutator.is_some() {
+            drop(LAUNCHER.take());
+        }
         drop(self.mutator.take());
     }
 }
@@ -189,14 +202,17 @@ pub(crate) fn ensure_key(
         }
         key
     };
-    match slot.compare_exchange(0, key as usize + 1, Ordering::AcqRel, Ordering::Acquire) {
+    let Some(encoded) = (key as usize).checked_add(1) else {
+        crate::stub_wait::Line::new().text("blaze: pthread key exceeds launcher key range\n").stop();
+    };
+    match slot.compare_exchange(0, encoded, Ordering::AcqRel, Ordering::Acquire) {
         Ok(_) => Ok(key),
         Err(winner) => {
             #[cfg(target_os = "macos")]
             thread::key_delete(key).map_err(|error| i32::from(error.raw()))?;
             #[cfg(not(target_os = "macos"))]
-            // SAFETY: `key` was created above and never bound to any thread.
             {
+                // SAFETY: this losing key was never published or bound to any thread.
                 let refused = unsafe { thread::pthread_key_delete(key) };
                 if refused != 0 {
                     return Err(refused);
@@ -209,10 +225,15 @@ pub(crate) fn ensure_key(
 
 #[cfg(unix)]
 fn adopt_parts(shared: &Arc<Shared>) -> Result<(Mutator, Option<crate::sample::register::Entered>), i32> {
+    if LAUNCHER.borrow().is_some() {
+        return Err(i32::from(blaze_sys::Errno::Busy.raw()));
+    }
     ensure_key(&STATE.key, Some(ended))?;
-    // One count of the `Arc` is leaked: threads announce to it for the life of the process.
+    // The Linux exit hook can load this pointer even after the entry thread exits.
+    #[cfg(target_os = "linux")]
     STATE.shared.store(Arc::into_raw(Arc::clone(shared)).cast_mut(), Ordering::Release);
     let me = shared.birth().begin();
+    *LAUNCHER.borrow_mut() = Some(Arc::clone(shared));
     let sampled = crate::sample::register::enter(me.thread().0);
     Ok((me, sampled))
 }
@@ -234,7 +255,7 @@ pub fn adopt_scoped(shared: &Arc<Shared>) -> Result<AdoptedMain, i32> {
     Ok(AdoptedMain { mutator: Some(me) })
 }
 
-/// Makes this process's launcher the one [`create`] tells of new threads, and gives the
+/// Makes this thread's launcher the one [`create`] tells of new threads, and gives the
 /// calling thread (the program's main thread) its [`Mutator`], which it keeps until the
 /// process ends. Called once, before any of the program's code runs.
 #[cfg(unix)]
@@ -250,6 +271,7 @@ pub fn adopt(shared: &Arc<Shared>) -> Result<Mutator, i32> {
 /// # Safety
 /// The calling thread owns this boxed Ending and transfers it to the key.
 #[cfg(unix)]
+// SAFETY: callers hand off a unique Box::into_raw value on its owning thread.
 unsafe fn arm_ending(ending: *mut Ending) {
     let Some(key) = STATE.key.load(Ordering::Acquire).checked_sub(1) else {
         crate::stub_wait::Line::new().text("blaze: missing guest pthread teardown key\n").stop();
@@ -264,6 +286,7 @@ unsafe fn arm_ending(ending: *mut Ending) {
 /// # Safety
 /// The key is live and its destructor owns the value on success.
 #[cfg(unix)]
+// SAFETY: the caller transfers a value matching this live key's destructor.
 pub(crate) unsafe fn bind_key(key: thread::pthread_key_t, value: *mut c_void) {
     #[cfg(target_os = "macos")]
     // SAFETY: the caller supplies a live key and its matching value.
@@ -292,10 +315,12 @@ fn require_binding(errno: i32, stop: fn(i32) -> !) {
 
 /// The key's destructor: `ending` is the ending thread's [`Ending`].
 #[cfg(unix)]
+// SAFETY: pthread clears the binding before passing its non-null value back
+// to this callback on the same thread. Only arm_ending installs this key's value.
 unsafe extern "C" fn ended(ending: *mut c_void) {
     let ending = ending.cast::<Ending>();
-    // SAFETY: the key's value is only ever an `Ending` boxed in `run`, owned by the thread
-    // whose destructor this is.
+    // SAFETY: run or defer_until_thread_exit boxed this Ending and transferred
+    // exclusive access to this destructor until the key is rearmed.
     let rounds = unsafe { &mut (*ending).rounds };
     *rounds += 1;
     if *rounds < ROUNDS {
@@ -303,8 +328,7 @@ unsafe extern "C" fn ended(ending: *mut c_void) {
         unsafe { arm_ending(ending) };
         return;
     }
-    // SAFETY: boxed in `run` and dropped once, here: the `Mutator`'s drop says the thread
-    // ended.
+    // SAFETY: the box came from arm_ending's caller and is never rebound this round.
     let Ending { run: _run, me, rounds: _, sampled } = *unsafe { Box::from_raw(ending) };
     // The sampler stops stopping this thread before the core is told it ended.
     if let Some(entered) = sampled {
@@ -315,6 +339,7 @@ unsafe extern "C" fn ended(ending: *mut c_void) {
         false,
         crate::telemetry::now_ns(),
     ));
+    drop(LAUNCHER.take());
     drop(me);
 }
 
@@ -335,6 +360,7 @@ extern "C" fn run(born: *mut c_void) -> *mut c_void {
     // SAFETY: `born` is the `Born` `create` boxed for exactly this thread.
     let Born { registry, birth, start, arg, parent_tid, spawn_frames } = *unsafe { Box::from_raw(born.cast::<Born>()) };
     let me = birth.begin();
+    *LAUNCHER.borrow_mut() = Some(Arc::clone(me.shared()));
     // Registered with the sampler (its port or CPU timer, its stack bounds) before a byte of the
     // program runs on this thread.
     let sampled = crate::sample::register::enter(me.thread().0);
@@ -357,21 +383,20 @@ extern "C" fn run(born: *mut c_void) -> *mut c_void {
 /// # Safety
 ///
 /// As `pthread_create`'s: `thread` and `attr` as it takes them, `start` a function the new
-/// thread may run with `arg`. [`adopt`] has been called.
+/// thread may run with `arg` without unwinding across the C boundary. The caller
+/// is an adopted guest thread. Guest destructors must finish before the final
+/// launcher teardown round, including uses of pointers to guest TLS storage.
 #[cfg(unix)]
+// SAFETY: the guest provides pthread_create's output, attributes and callback
+// lifetimes, including ownership of arg on the new thread after success.
 pub unsafe extern "C" fn create(
     thread: *mut thread::pthread_t,
     attr: *const thread::pthread_attr_t,
     start: extern "C" fn(*mut c_void) -> *mut c_void,
     arg: *mut c_void,
 ) -> core::ffi::c_int {
-    let shared = STATE.shared.load(Ordering::Acquire);
-    // SAFETY: `adopt` leaked a count of the `Arc` this points to (the caller's contract), so
-    // it lives as long as the process; a count is taken for the borrow below and given
-    // back, so the leaked one stays.
-    let shared = unsafe {
-        Arc::increment_strong_count(shared);
-        Arc::from_raw(shared.cast_const())
+    let Some(shared) = LAUNCHER.borrow().clone() else {
+        crate::stub_wait::Line::new().text("blaze: pthread_create outside an adopted guest thread\n").stop();
     };
     // alloc: what the new thread begins with, freed by it.
     let parent_tid = crate::telemetry::current_thread_id();

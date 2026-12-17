@@ -10,10 +10,11 @@
 //!    Apple Silicon; `mmap(RW)` -> copy/relocate -> `mprotect(RX)` on Linux) and flushes the
 //!    instruction cache.
 //! 4. Verifies EVERY `expected_abi_hash` against the baseline `SlotTable` and verifies EVERY
-//!    baseline 8-byte GOT word BEFORE mutating any memory (all-or-nothing refusal).
-//! 5. Temporarily unprotects the read-only GOT page(s) (`__DATA_CONST` / `PT_GNU_RELRO`),
+//!    baseline 8-byte GOT word before publishing any replacement. Temporarily unprotects
+//!    read-only GOT pages (`__DATA_CONST` / `PT_GNU_RELRO`) for the atomic loads.
+//! 5. With the same pages writable,
 //!    atomically swaps each 8-byte GOT pointer (`AtomicU64::store(..., Ordering::Release)`),
-//!    and restores `PROT_READ` immediately via an RAII guard.
+//!    and checks restoration of `PROT_READ` before returning.
 
 use core::fmt;
 use core::ptr::NonNull;
@@ -61,6 +62,7 @@ pub struct AppliedOverlay {
 /// or mismatched code).
 #[derive(Debug)]
 pub enum StartupOverlayError {
+    AlreadyStarted,
     CurrentExe(std::io::Error),
     ReadOverlay { path: PathBuf, error: std::io::Error },
     ReadSlots { path: PathBuf, error: std::io::Error },
@@ -80,6 +82,7 @@ pub enum StartupOverlayError {
 impl fmt::Display for StartupOverlayError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            StartupOverlayError::AlreadyStarted => write!(f, "startup overlay application already attempted"),
             StartupOverlayError::CurrentExe(err) => {
                 write!(f, "failed to locate running executable for BLAZE_OVERLAY: {err}")
             }
@@ -130,7 +133,8 @@ impl core::error::Error for StartupOverlayError {}
 
 /// Fast-path startup hook invoked at the very beginning of `main`:
 /// - When `BLAZE_OVERLAY` is unset or empty, returns `Ok(None)` immediately with zero I/O.
-/// - When set, verifies and applies the `BZOV01` overlay atomically before returning.
+/// - When set, treats the overlay and sidecar as trusted native program inputs.
+///   Checksums and image IDs detect mismatches but do not authenticate these files.
 pub fn maybe_apply_env_overlay() -> Result<Option<AppliedOverlay>, StartupOverlayError> {
     let Some(overlay_os) = std::env::var_os(ENV_BLAZE_OVERLAY) else {
         return Ok(None);
@@ -148,13 +152,26 @@ pub fn maybe_apply_env_overlay() -> Result<Option<AppliedOverlay>, StartupOverla
             PathBuf::from(raw)
         }
     };
-    apply_overlay_from_paths(&overlay_path, &slots_path).map(Some)
+    static STARTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    if STARTED.swap(true, Ordering::AcqRel) {
+        return Err(StartupOverlayError::AlreadyStarted);
+    }
+    // SAFETY: relies on the launcher's trusted startup environment supplying
+    // the native code and slot metadata for this image. Only one invocation
+    // can enter the page-protection and publication sequence.
+    unsafe { apply_overlay_from_paths(&overlay_path, &slots_path) }.map(Some)
 }
 
-/// Reads `overlay_path` (`BZOV01`) and `slots_path` (`BLZSLT01`), cryptographically binds the
+/// Reads `overlay_path` (`BZOV01`) and `slots_path` (`BLZSLT01`), compares the
 /// running executable's on-disk Mach-O `LC_UUID` / ELF GNU build-id to `slots.binary_uuid()`,
 /// queries the process ASLR slide, and applies the overlay atomically to the running GOT.
-pub fn apply_overlay_from_paths(
+///
+/// # Safety
+/// Both files must be trusted through the read. Their decoded contents must
+/// satisfy [`apply_overlay_manifest`] for the actual loaded process image.
+/// Exclude competing page protection changes throughout this call.
+// SAFETY: only the caller can establish the trust and lifetime of the live GOT.
+pub unsafe fn apply_overlay_from_paths(
     overlay_path: &Path,
     slots_path: &Path,
 ) -> Result<AppliedOverlay, StartupOverlayError> {
@@ -196,10 +213,8 @@ pub fn apply_overlay_from_paths(
     }
     let slide = current_image_slide()?;
     let image_base_addr = slots.image_base_vaddr().wrapping_add(slide);
-    // SAFETY: `slots` was verified by BLAKE3 checksum AND its `binary_uuid()` matches this
-    // running executable's Mach-O `LC_UUID` / ELF GNU build-id; `slide` is this process's live
-    // ASLR slide, so every `image_base_addr + slot.got_at` is a mapped 8-byte GOT slot in this
-    // process, and `apply_overlay_manifest` verifies every baseline GOT pointer before mutating.
+    // SAFETY: the caller guarantees live GOT cells and valid replacement code.
+    // The additional image-ID comparison only guards against stale artifacts.
     unsafe { apply_overlay_manifest(&manifest, &slots, image_base_addr, true, true) }
 }
 
@@ -209,6 +224,9 @@ pub fn apply_overlay_from_paths(
 /// The caller must guarantee that `slots_bytes` describes the live executable (or test GOT
 /// mapping) loaded at `slots.image_base_vaddr().wrapping_add(slide)` so every referenced
 /// `image_base_addr + slot.got_at` is a mapped, 8-byte-aligned GOT cell owned by this process.
+/// The decoded inputs must also satisfy [`apply_overlay_manifest`]'s code,
+/// access and page protection requirements.
+// SAFETY: the caller supplies the relationship between decoded offsets and live memory.
 pub unsafe fn apply_overlay_bytes(
     overlay_bytes: &[u8],
     slots_bytes: &[u8],
@@ -229,11 +247,20 @@ pub unsafe fn apply_overlay_bytes(
 }
 
 /// Core runtime driver over a decoded [`OverlayManifest`] and [`SlotTable`].
+/// A protection error can occur after publication. In that case the new
+/// GOT targets remain mapped and startup must still fail.
 ///
 /// # Safety
 /// The caller must guarantee that every `image_base_addr.wrapping_add(slot.got_at)` for entries
-/// in `manifest` is a mapped, 8-byte-aligned GOT cell in this process (and that no concurrent
-/// non-atomic writer accesses those cells during startup patching).
+/// in `manifest` is a live, initialized, 8-byte-aligned GOT cell suitable for
+/// atomic access with exposed provenance. Exclude competing patchers,
+/// page protection changes and concurrent non-atomic accesses during patching.
+/// No cell may overlap any borrowed input or other immutable storage.
+/// If `got_memory_is_readonly`, the entire affected pages must permit temporary
+/// read-write access and restoration to read-only. Otherwise cells must be writable.
+/// Published entries must implement the replaced functions' ABI and safety contracts.
+// SAFETY: the caller must establish these requirements even when expected
+// pointer verification is disabled.
 pub unsafe fn apply_overlay_manifest(
     manifest: &OverlayManifest<'_, '_>,
     slots: &SlotTable<'_>,
@@ -270,11 +297,15 @@ pub unsafe fn apply_overlay_manifest(
     }
 
     let page_size = sys::page().map_err(StartupOverlayError::Sys)?;
-    let mapped_len = align_up(measure.slab_len.max(1), page_size);
+    let mapped_len = measure.slab_len.max(1).checked_next_multiple_of(page_size)
+        .filter(|&len| len <= isize::MAX as usize)
+        .ok_or(StartupOverlayError::Plan(OverlayApplyError::AddressOverflow {
+            what: "page-aligned overlay slab length",
+        }))?;
     let mut slab = MappedOverlaySlab::allocate(mapped_len)?;
 
     // Phase 2: relocate replacement CodeRecords against the real mapped W^X address.
-    let slab_base_u64 = u64::try_from(slab.base.addr().get()).map_err(|_| {
+    let slab_base_u64 = u64::try_from(slab.base.as_ptr().expose_provenance()).map_err(|_| {
         StartupOverlayError::Plan(OverlayApplyError::AddressOverflow { what: "overlay slab base" })
     })?;
     let plan = plan_overlay_application(manifest, slots, image_base_addr, slab_base_u64, alloc)
@@ -285,11 +316,14 @@ pub unsafe fn apply_overlay_manifest(
 
     // Phase 4: verify every baseline GOT cell and atomically swap all 8-byte GOT pointers.
     let swaps = plan.got_swaps();
-    apply_got_swaps(swaps, page_size, got_memory_is_readonly, verify_expected_got)?;
+    // SAFETY: the caller supplies live GOT cells and permits protection changes.
+    // The replacement slab is executable and remains mapped after publication.
+    let (slab_base, slab_len) = unsafe {
+        apply_got_swaps(slab, swaps, page_size, got_memory_is_readonly, verify_expected_got)
+    }?;
 
     let live_got_stubs = swaps.iter().filter(|s| s.has_live_got_stub).count();
     let in_slot_without_stub = swaps.len().saturating_sub(live_got_stubs);
-    let (slab_base, slab_len) = slab.leak_for_process_lifetime();
 
     Ok(AppliedOverlay {
         applied_fns: swaps.len(),
@@ -298,11 +332,6 @@ pub unsafe fn apply_overlay_manifest(
         slab_base,
         slab_len,
     })
-}
-
-fn align_up(n: usize, align: usize) -> usize {
-    let mask = align.saturating_sub(1);
-    n.saturating_add(mask) & !mask
 }
 
 /// Queries the running executable's ASLR slide (`_dyld_get_image_vmaddr_slide(0)` on macOS,
@@ -322,24 +351,28 @@ pub fn current_image_slide() -> Result<u64, StartupOverlayError> {
             base: u64,
         }
 
+        // SAFETY: the loader must supply a live program header descriptor and
+        // return our exclusive State pointer unchanged for each callback.
         unsafe extern "C" fn on_phdr(
             info: *mut dl_phdr_info,
-            _size: usize,
+            size: usize,
             data: *mut c_void,
         ) -> c_int {
-            if info.is_null() || data.is_null() {
+            if info.is_null() || data.is_null() || size < core::mem::offset_of!(dl_phdr_info, dlpi_phdr) {
                 return 0;
             }
-            // SAFETY: glibc passes a valid `dl_phdr_info` pointer and our `State` pointer for
-            // the duration of the synchronous `dl_iterate_phdr` walk.
-            let info_ref = unsafe { &*info };
+            // SAFETY: only read the two fields in the loader-supplied prefix.
+            // Older loaders need not provide the trailing counters and TLS fields.
+            let (name, base) = unsafe { ((*info).dlpi_name, (*info).dlpi_addr) };
+            // SAFETY: callbacks are serial and the caller suspends access to
+            // its local State until the walk returns.
             let state = unsafe { &mut *data.cast::<State>() };
             // The main executable always has an empty `dlpi_name` (or null).
-            let is_main = info_ref.dlpi_name.is_null()
+            let is_main = name.is_null()
                 // SAFETY: non-null `dlpi_name` points to a NUL-terminated C string owned by ld.so.
-                || unsafe { *info_ref.dlpi_name == 0 };
+                || unsafe { *name == 0 };
             if is_main {
-                state.base = info_ref.dlpi_addr;
+                state.base = base;
                 state.found = true;
                 return 1;
             }
@@ -359,6 +392,7 @@ pub fn current_image_slide() -> Result<u64, StartupOverlayError> {
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+// SAFETY: Darwin declares this pthread toggle with one C int and void return.
 unsafe extern "C" {
     /// `<pthread.h>` Apple Silicon W^X per-thread toggle for `MAP_JIT` regions.
     fn pthread_jit_write_protect_np(enabled: core::ffi::c_int);
@@ -371,7 +405,7 @@ struct JitWriteGuard;
 impl JitWriteGuard {
     fn enter() -> Self {
         // SAFETY: switching the calling thread's `MAP_JIT` write-protection bit to writable
-        // before copying code bytes; `Drop` unconditionally restores execute-only protection.
+        // before copying code bytes. Drop re-enables write protection before publication.
         unsafe { pthread_jit_write_protect_np(0) };
         Self
     }
@@ -380,17 +414,16 @@ impl JitWriteGuard {
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 impl Drop for JitWriteGuard {
     fn drop(&mut self) {
-        // SAFETY: restores `MAP_JIT` execute-only protection on the calling thread.
+        // SAFETY: the copy scope drops this guard on the same thread that enabled writes.
         unsafe { pthread_jit_write_protect_np(1) };
     }
 }
 
 /// RAII handle over an allocated W^X overlay code slab; automatically `munmap`s on error paths
-/// until [`MappedOverlaySlab::leak_for_process_lifetime`] is called after GOT swaps commit.
+/// until [`MappedOverlaySlab::leak_for_process_lifetime`] commits it for publication.
 struct MappedOverlaySlab {
     base: NonNull<u8>,
     len: usize,
-    leaked: bool,
 }
 
 impl MappedOverlaySlab {
@@ -413,7 +446,7 @@ impl MappedOverlaySlab {
                 StartupOverlayError::MmapFailed { call: "mmap(RW)", errno: i32::from(errno.raw()) }
             })?
         };
-        Ok(Self { base, len, leaked: false })
+        Ok(Self { base, len })
     }
 
     fn write_and_make_executable(&mut self, bytes: &[u8]) -> Result<(), StartupOverlayError> {
@@ -453,19 +486,17 @@ impl MappedOverlaySlab {
         Ok(())
     }
 
-    fn leak_for_process_lifetime(mut self) -> (usize, usize) {
-        self.leaked = true;
-        (self.base.addr().get(), self.len)
+    fn leak_for_process_lifetime(self) -> (usize, usize) {
+        let mapping = (self.base.addr().get(), self.len);
+        core::mem::forget(self);
+        mapping
     }
 }
 
 impl Drop for MappedOverlaySlab {
     fn drop(&mut self) {
-        if !self.leaked {
-            // SAFETY: slab was never published to any GOT slot, so no thread can execute or load
-            // from `self.base..self.base + self.len`.
-            let _ = unsafe { munmap(self.base, self.len) };
-        }
+        // SAFETY: publication consumes the slab, so only unpublished slabs reach Drop.
+        let _ = unsafe { munmap(self.base, self.len) };
     }
 }
 
@@ -477,12 +508,14 @@ struct GotPageRwGuard {
 }
 
 impl GotPageRwGuard {
-    fn unlock_pages(
+    // SAFETY: caller must own protection changes on every affected page
+    // through guard drop and supply the actual system page size.
+    unsafe fn unlock_pages(
         swaps: &[GotSwap],
         page_size: usize,
     ) -> Result<Self, StartupOverlayError> {
         let mask = !(page_size - 1);
-        let mut addrs: std::vec::Vec<usize> = std::vec::Vec::with_capacity(swaps.len());
+        let mut addrs = std::vec::Vec::with_capacity(swaps.len());
         for swap in swaps {
             let addr = usize::try_from(swap.got_vm_addr).map_err(|_| {
                 StartupOverlayError::UnalignedGotAddr {
@@ -490,48 +523,75 @@ impl GotPageRwGuard {
                     got_vm_addr: swap.got_vm_addr,
                 }
             })?;
-            addrs.push(addr & mask);
+            let page_addr = addr & mask;
+            addrs.push(NonNull::new(page_addr as *mut u8).ok_or(
+                StartupOverlayError::MprotectFailed { addr: page_addr, len: page_size, errno: 14 },
+            )?);
         }
         // Swaps are in symbol order. Avoid scanning all prior pages for each slot.
         addrs.sort_unstable();
         addrs.dedup();
         let mut guard = Self { pages: std::vec::Vec::with_capacity(addrs.len()), page_size };
-        for page_addr in addrs {
-            let ptr = NonNull::new(page_addr as *mut u8).ok_or(
-                StartupOverlayError::MprotectFailed { addr: page_addr, len: page_size, errno: 14 },
-            )?;
-            // SAFETY: `page_addr` is a page-aligned address inside the running process's own
-            // GOT segment (`__DATA_CONST` / `PT_GNU_RELRO`), called single-threaded at process
-            // startup before worker threads spawn; `Drop` unconditionally restores `Prot::READ`.
-            unsafe { mprotect(ptr, page_size, Prot::READ | Prot::WRITE) }.map_err(|errno| {
-                StartupOverlayError::MprotectFailed {
-                    addr: page_addr,
+        for ptr in addrs {
+            // SAFETY: the caller permits changing the containing page's protection.
+            // Masking by the system page size gives that page's aligned base.
+            if let Err(errno) = unsafe { mprotect(ptr, page_size, Prot::READ | Prot::WRITE) } {
+                guard.finish()?;
+                return Err(StartupOverlayError::MprotectFailed {
+                    addr: ptr.addr().get(),
                     len: page_size,
                     errno: i32::from(errno.raw()),
-                }
-            })?;
+                });
+            }
             guard.pages.push(ptr);
         }
         Ok(guard)
+    }
+
+    fn finish(mut self) -> Result<(), StartupOverlayError> {
+        self.restore()
+    }
+
+    fn restore(&mut self) -> Result<(), StartupOverlayError> {
+        // Drain even on failure so every unlocked page gets a restoration
+        // attempt and Drop has nothing left to do after explicit finish.
+        let mut result = Ok(());
+        while let Some(ptr) = self.pages.pop() {
+            // SAFETY: these are the same live page bases and size used to unlock the GOT.
+            if let Err(errno) = unsafe { mprotect(ptr, self.page_size, Prot::READ) } {
+                if result.is_ok() {
+                    result = Err(StartupOverlayError::MprotectFailed {
+                        addr: ptr.addr().get(),
+                        len: self.page_size,
+                        errno: i32::from(errno.raw()),
+                    });
+                }
+            }
+        }
+        result
     }
 }
 
 impl Drop for GotPageRwGuard {
     fn drop(&mut self) {
-        for &ptr in &self.pages {
-            // SAFETY: restores `Prot::READ` on the exact GOT pages unlocked in `unlock_pages`.
-            let _ = unsafe { mprotect(ptr, self.page_size, Prot::READ) };
+        // During unwinding there is no caller to receive the error. Never
+        // resume execution with unexpectedly writable RELRO pages.
+        if self.restore().is_err() {
+            std::process::abort();
         }
     }
 }
 
-fn apply_got_swaps(
+// SAFETY: the caller must satisfy apply_overlay_manifest's GOT and page
+// requirements and supply the executable slab backing the new addresses.
+unsafe fn apply_got_swaps(
+    slab: MappedOverlaySlab,
     swaps: &[GotSwap],
     page_size: usize,
     got_memory_is_readonly: bool,
     verify_expected_got: bool,
-) -> Result<(), StartupOverlayError> {
-    // Pass 1: validate alignment and expected baseline pointers BEFORE unprotecting or mutating.
+) -> Result<(usize, usize), StartupOverlayError> {
+    // Validate all addresses before changing any protection.
     for swap in swaps {
         if swap.got_vm_addr == 0 || swap.got_vm_addr % 8 != 0 {
             return Err(StartupOverlayError::UnalignedGotAddr {
@@ -539,18 +599,32 @@ fn apply_got_swaps(
                 got_vm_addr: swap.got_vm_addr,
             });
         }
-        let addr = usize::try_from(swap.got_vm_addr).map_err(|_| {
+        usize::try_from(swap.got_vm_addr).map_err(|_| {
             StartupOverlayError::UnalignedGotAddr {
                 symbol: swap.symbol,
                 got_vm_addr: swap.got_vm_addr,
             }
         })?;
-        if verify_expected_got {
-            // SAFETY: `addr` is non-null, 8-byte aligned, and points to a mapped 8-byte GOT word
-            // inside the baseline executable verified by UUID + `SlotTable` checksum.
+    }
+    // Even an atomic load requires a location valid for writes. Keep the guard
+    // through verification and publication, restoring protection on mismatch.
+    let rw_guard = if got_memory_is_readonly {
+        // SAFETY: the caller grants protection changes for these live GOT pages.
+        Some(unsafe { GotPageRwGuard::unlock_pages(swaps, page_size) }?)
+    } else {
+        None
+    };
+    if verify_expected_got {
+        for swap in swaps {
+            let addr = swap.got_vm_addr as usize;
+            // SAFETY: the checks above establish non-nullness and alignment.
+            // The manifest caller supplies a live initialized cell for atomic access.
             let cell = unsafe { &*(addr as *const AtomicU64) };
             let found = cell.load(Ordering::Acquire);
             if found != swap.expected_old_addr {
+                if let Some(guard) = rw_guard {
+                    guard.finish()?;
+                }
                 return Err(StartupOverlayError::GotValueMismatch {
                     symbol: swap.symbol,
                     got_vm_addr: swap.got_vm_addr,
@@ -561,12 +635,9 @@ fn apply_got_swaps(
         }
     }
 
-    // Pass 2: temporarily unlock GOT pages if read-only, then atomically publish every new entry.
-    let _rw_guard = if got_memory_is_readonly {
-        Some(GotPageRwGuard::unlock_pages(swaps, page_size)?)
-    } else {
-        None
-    };
+    // Commit before the first store. Once a reader can observe a new target,
+    // even a failed protection restore must leave the slab executable.
+    let mapping = slab.leak_for_process_lifetime();
     for swap in swaps {
         let addr = swap.got_vm_addr as usize;
         // SAFETY: `addr` was verified non-null and 8-byte aligned in Pass 1, its page is writable
@@ -575,7 +646,10 @@ fn apply_got_swaps(
         let cell = unsafe { &*(addr as *const AtomicU64) };
         cell.store(swap.new_exec_addr, Ordering::Release);
     }
-    Ok(())
+    if let Some(guard) = rw_guard {
+        guard.finish()?;
+    }
+    Ok(mapping)
 }
 
 #[cfg(test)]
@@ -644,7 +718,7 @@ mod tests {
             mmap(None, 2 * page, Prot::READ, MapFlags::PRIVATE | MapFlags::ANONYMOUS, None, 0)
         }
         .expect("map GOT pages");
-        let first = base.addr().get();
+        let first = base.as_ptr().expose_provenance();
         let swaps = [page, 0, page + 8, 8].map(|offset| GotSwap {
             symbol: Symbol::of_name("overlay_page"),
             got_vm_addr: (first + offset) as u64,
@@ -653,11 +727,12 @@ mod tests {
             home_vm_addr: 0,
             has_live_got_stub: false,
         });
-        let guard = GotPageRwGuard::unlock_pages(&swaps, page).expect("unlock GOT pages");
+        // SAFETY: both pages are private to this test and remain mapped until guard drop.
+        let guard = unsafe { GotPageRwGuard::unlock_pages(&swaps, page) }.expect("unlock GOT pages");
         assert_eq!(guard.pages.len(), 2);
         assert_eq!(guard.pages[0], base);
         assert_eq!(guard.pages[1].addr().get(), first + page);
-        drop(guard);
+        guard.finish().expect("restore read-only GOT pages");
         // SAFETY: the guard has released the two pages and no references remain.
         unsafe { munmap(base, 2 * page) }.expect("unmap GOT pages");
     }
@@ -680,7 +755,8 @@ mod tests {
         }
         .expect("mmap got page");
         let page_off = usize::try_from(slot.got_at % u64::try_from(page).unwrap()).unwrap();
-        let got_cell_addr = got_page.addr().get() + page_off;
+        assert!(page_off % 8 == 0 && page_off <= page - 8);
+        let got_cell_addr = got_page.as_ptr().expose_provenance() + page_off;
         let image_base_addr = u64::try_from(got_cell_addr).unwrap().wrapping_sub(slot.got_at);
         let expected_old = image_base_addr.wrapping_add(slot.at);
         // SAFETY: `got_cell_addr` is 8-byte aligned inside our freshly mapped RW page.
@@ -706,9 +782,9 @@ mod tests {
         assert_eq!(applied.applied_fns, 1);
 
         // Read back the swapped function pointer and execute it directly!
-        // SAFETY: `got_cell_addr` is readable (`Prot::READ`) and now holds the W^X entry point
-        // of `extern "C" fn() -> u32` returning 77.
-        let fn_ptr_u64 = unsafe { (*(got_cell_addr as *const AtomicU64)).load(Ordering::Acquire) };
+        // SAFETY: the aligned word is initialized, read-only and private to
+        // this thread. No concurrent access or live atomic borrow remains.
+        let fn_ptr_u64 = unsafe { (got_cell_addr as *const u64).read() };
         assert_ne!(fn_ptr_u64, expected_old);
         // SAFETY: `fn_ptr_u64` points to valid, icache-flushed executable code with C ABI `() -> u32`.
         let patched_fn: extern "C" fn() -> u32 = unsafe { core::mem::transmute(fn_ptr_u64 as usize) };

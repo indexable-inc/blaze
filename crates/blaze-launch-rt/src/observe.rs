@@ -1,4 +1,5 @@
-//! Scratch registers for direct stubs: AArch64 x16 and x17 (flags untouched), x86-64 r11 and flags.
+//! Scratch registers for direct stubs: AArch64 x16 and x17 (flags untouched), x86-64 r11,
+//! flags and (for counting) r10.
 //!
 //! The observe stubs as machine code, and the per-thread mark bitmap they write.
 //!
@@ -22,8 +23,8 @@
 //!
 //! Stub kinds:
 //!
-//! - [`count`]: counts down a per-function 32-bit counter in the data table (not atomic: a lost
-//!   count only cools a function a little). The control thread stores the threshold as the
+//! - [`count`]: counts down a per-function 32-bit counter with aligned atomic loads and stores.
+//!   The decrement is approximate under contention. The control thread stores the threshold as the
 //!   starting count; a call that finds it at zero sets the **queued** word beside it instead,
 //!   so the stub needs no compare register. The control thread drains
 //!   the queued words on its clock, raises `Heat::reached(slot)` (idempotent: a function is
@@ -76,7 +77,9 @@ impl Counter {
     /// # Safety
     ///
     /// `counter` must point to a live, 16-byte-aligned [`Counter`] in writable data memory that
-    /// remains valid for the duration of the call.
+    /// remains valid for the duration of the call. Concurrent writes must use aligned atomic u32 stores.
+    /// Keep threshold immutable and do not hold references that freeze the counter.
+    // SAFETY: The caller grants writable, aligned storage and atomic access to queued.
     pub unsafe fn is_queued(counter: *const Counter) -> bool {
         // SAFETY: The caller supplies a live counter with an aligned u32 at offset 8.
         let queued_ptr = unsafe { core::ptr::addr_of!((*counter).queued) };
@@ -91,14 +94,19 @@ impl Counter {
     /// # Safety
     ///
     /// `counter` must point to a live, 16-byte-aligned [`Counter`] in writable data memory that
-    /// remains valid for the duration of the call.
+    /// remains valid for the duration of the call. Concurrent writes must use aligned atomic u32 stores.
+    /// Keep threshold immutable and do not hold references that freeze the counter.
+    // SAFETY: All sampled words share the caller's alignment and atomic access guarantees.
     pub unsafe fn observed_calls(counter: *mut Counter) -> u32 {
-        // SAFETY: `Counter` is `#[repr(C)]` and 16-byte aligned; `left` (offset 0), `threshold`
-        // (offset 4), and `queued` (offset 8) are 4-byte aligned `u32` fields.
+        // SAFETY: the caller aligns the repr(C) storage to 16 bytes. Its left word
+        // starts at offset zero and is naturally aligned.
         let left_ptr = unsafe { core::ptr::addr_of_mut!((*counter).left) };
+        // SAFETY: The same live counter contains threshold at offset 4.
         let threshold_ptr = unsafe { core::ptr::addr_of_mut!((*counter).threshold) };
+        // SAFETY: The writable left word is aligned and concurrently accessed only as atomic u32.
         let left = unsafe { core::sync::atomic::AtomicU32::from_ptr(left_ptr) }
             .load(core::sync::atomic::Ordering::Relaxed);
+        // SAFETY: The writable threshold word is aligned and immutable during sampling.
         let threshold = unsafe { core::sync::atomic::AtomicU32::from_ptr(threshold_ptr) }
             .load(core::sync::atomic::Ordering::Relaxed);
         // SAFETY: The caller guarantees the same lifetime and alignment as is_queued.
@@ -428,8 +436,7 @@ pub unsafe extern "C" fn alloc_entry() {
 
 /// A count stub at `at` (x86-64), counting down the 16-byte [`Counter`] at `counter`. `body`
 /// is the initial body, also stored at the body word ([`body_offset`]`(Kind::Count)`). Writes
-/// r11 and the flags only: r11 is no argument register, and the lazy stub a body word may
-/// name sets it itself.
+/// volatile r10, r11 and flags. Leaves rsp and the variadic argument count in al intact.
 #[cfg(target_arch = "x86_64")]
 pub fn count(at: u64, counter: u64, body: u64) -> Result<[u8; COUNT_STUB], OutOfReach> {
     if !counter.is_multiple_of(16) {
@@ -440,18 +447,16 @@ pub fn count(at: u64, counter: u64, body: u64) -> Result<[u8; COUNT_STUB], OutOf
     //  0: mov r11, counter
     bytes[0..2].copy_from_slice(&[0x49, 0xbb]);
     bytes[2..10].copy_from_slice(&counter.to_le_bytes());
-    // 10: cmp dword ptr [r11], 0
-    bytes[10..14].copy_from_slice(&[0x41, 0x83, 0x3b, 0x00]);
-    // 14: je 25
-    bytes[14..16].copy_from_slice(&[0x74, 0x09]);
-    // 16: dec dword ptr [r11]
-    bytes[16..19].copy_from_slice(&[0x41, 0xff, 0x0b]);
-    // 19: jmp qword ptr [rip + 15]  ; the body word at 40
-    bytes[19..25].copy_from_slice(&[0xff, 0x25, 15, 0, 0, 0]);
-    // 25: mov dword ptr [r11 + 8], 1  ; queued
-    bytes[25..33].copy_from_slice(&[0x41, 0xc7, 0x43, queued_off, 1, 0, 0, 0]);
-    // 33: jmp qword ptr [rip + 1]  ; the body word at 40
-    bytes[33..39].copy_from_slice(&[0xff, 0x25, 1, 0, 0, 0]);
+    // Keep the tested snapshot, as on AArch64. A memory dec could reload zero
+    // after a competing decrement and wrap the counter to u32::MAX.
+    // 10: mov r10d, [r11]; test r10d, r10d; je 26
+    bytes[10..18].copy_from_slice(&[0x45, 0x8b, 0x13, 0x45, 0x85, 0xd2, 0x74, 0x08]);
+    // 18: dec r10d; mov [r11], r10d; jmp 34
+    bytes[18..26].copy_from_slice(&[0x41, 0xff, 0xca, 0x45, 0x89, 0x13, 0xeb, 0x08]);
+    // 26: mov dword ptr [r11 + 8], 1  ; queued
+    bytes[26..34].copy_from_slice(&[0x41, 0xc7, 0x43, queued_off, 1, 0, 0, 0]);
+    // 34: jmp qword ptr [rip]  ; the body word at 40
+    bytes[34..40].copy_from_slice(&[0xff, 0x25, 0, 0, 0, 0]);
     bytes[40..48].copy_from_slice(&body.to_le_bytes());
     Ok(bytes)
 }
@@ -530,19 +535,16 @@ mod a64 {
     /// `udf #0`: the padding after a stub's last branch, which nothing reaches.
     #[cfg(unix)]
     pub(super) const UDF: u32 = 0;
-    /// `mrs x<rt>, <sysreg>`: `sysreg` is the instruction with Rt = 0 ([`TPIDRRO_EL0`],
-    /// [`TPIDR_EL0`]), so the register is never left out of the word.
+    /// `mrs x<rt>, <sysreg>`: the platform thread register encoding has Rt = 0.
     #[cfg(unix)]
     pub(super) const fn mrs(rt: u32, sysreg: u32) -> u32 {
         sysreg | rt
     }
     /// `mrs x0, TPIDRRO_EL0` (op0 3, op1 3, CRn 13, CRm 0, op2 3): Rt is or-ed in by [`mrs`].
-    #[cfg(unix)]
-    #[cfg_attr(target_os = "linux", allow(dead_code, reason = "macOS's thread register"))]
+    #[cfg(target_os = "macos")]
     pub(super) const TPIDRRO_EL0: u32 = 0xd53b_d060;
     /// `mrs x0, TPIDR_EL0` (op2 2): Rt is or-ed in by [`mrs`].
-    #[cfg(unix)]
-    #[cfg_attr(target_os = "macos", allow(dead_code, reason = "Linux's thread register"))]
+    #[cfg(target_os = "linux")]
     pub(super) const TPIDR_EL0: u32 = 0xd53b_d040;
 }
 
@@ -663,10 +665,14 @@ pub fn hook_stub(at: u64, entry: u64, body: u64) -> Result<[u8; HOOK_STUB], OutO
 pub fn hook_stub_slot(at: u64, entry: u64, slot: u32, body: u64) -> Result<[u8; HOOK_STUB], OutOfReach> {
     use a64::*;
 
-    let delta = entry.wrapping_sub(at + 4) as i64;
+    if at % 8 != 0 || at.checked_add(HOOK_STUB as u64).is_none() {
+        return Err(OutOfReach { what: "an aligned hook stub extent", from: at, to: entry });
+    }
+    let delta = i128::from(entry) - i128::from(at + 4);
     if delta % 4 != 0 || !(-(1 << 27)..(1 << 27)).contains(&delta) {
         return Err(OutOfReach { what: "a hook stub's branch to the hook entry", from: at + 4, to: entry });
     }
+    let delta = delta as i64;
     let code: [u32; 2] = [adr_here(16), b(delta)];
     let mut bytes = [0u8; HOOK_STUB];
     emit(&code, &mut bytes);
@@ -703,8 +709,11 @@ pub fn alloc_stub(
 ///
 /// Reached only by a branch from [`alloc_stub`] (directly or via [`veneer`]) with `x16 = stub`.
 #[cfg(all(unix, target_arch = "aarch64"))]
+// SAFETY: A prologue could overwrite the incoming stub address in x16.
 #[unsafe(naked)]
+// SAFETY: The aligned live stub selects a matching allocator ABI and receives its valid arguments.
 pub unsafe extern "C" fn alloc_entry() {
+    // SAFETY: A 16-byte frame preserves FP/LR while x4 carries the stub and x0 returns the result.
     core::arch::naked_asm!(
         "stp x29, x30, [sp, #-16]!",
         "mov x29, sp",
@@ -717,7 +726,15 @@ pub unsafe extern "C" fn alloc_entry() {
 }
 
 #[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
-extern "C" fn alloc_dispatch(a0: usize, a1: usize, a2: usize, a3: usize, stub: usize) -> usize {
+// SAFETY: only alloc_entry supplies this live aligned stub, its matching body and
+// the arguments required by its tag. Shorter calls leave trailing registers undefined.
+unsafe extern "C" fn alloc_dispatch(
+    a0: usize,
+    a1: usize,
+    a2: core::mem::MaybeUninit<usize>,
+    a3: core::mem::MaybeUninit<usize>,
+    stub: usize,
+) -> usize {
     use blaze_launch::telemetry::{AllocHookKind, AllocOp, Event};
     use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -759,7 +776,7 @@ extern "C" fn alloc_dispatch(a0: usize, a1: usize, a2: usize, a3: usize, stub: u
             // SAFETY: `__rust_dealloc(ptr, size, align)`.
             let f: unsafe extern "C" fn(*mut u8, usize, usize) = unsafe { core::mem::transmute(body) };
             // SAFETY: the trampoline forwarded the original allocation and its layout.
-            unsafe { f(a0 as *mut u8, a1, a2) };
+            unsafe { f(a0 as *mut u8, a1, a2.assume_init()) };
             if guard.is_some() && crate::telemetry::alloc_sample_bytes() == 0 && a0 != 0 {
                 let frames = crate::telemetry::capture_caller_frames(2);
                 crate::telemetry::emit_lossy(Event::alloc(
@@ -778,15 +795,17 @@ extern "C" fn alloc_dispatch(a0: usize, a1: usize, a2: usize, a3: usize, stub: u
             let f: unsafe extern "C" fn(*mut u8, usize, usize, usize) -> *mut u8 =
                 unsafe { core::mem::transmute(body) };
             // SAFETY: the trampoline forwarded the original allocation, layout and new size.
-            let ptr = unsafe { f(a0 as *mut u8, a1, a2, a3) };
-            if guard.is_some() && crate::telemetry::should_sample_alloc(a3) {
+            let (align, new_size) = unsafe { (a2.assume_init(), a3.assume_init()) };
+            // SAFETY: the realloc tag selects this ABI and all four arguments are live.
+            let ptr = unsafe { f(a0 as *mut u8, a1, align, new_size) };
+            if guard.is_some() && crate::telemetry::should_sample_alloc(new_size) {
                 let frames = crate::telemetry::capture_caller_frames(2);
                 crate::telemetry::emit_lossy(Event::alloc(
                     crate::telemetry::current_thread_id(),
                     AllocOp::RustRealloc,
                     crate::telemetry::now_ns(),
                     ptr as usize as u64,
-                    a3 as u64,
+                    new_size as u64,
                     frames,
                 ));
             }
@@ -821,8 +840,11 @@ pub fn veneer(target: u64) -> [u8; VENEER] {
 /// [`veneer`]: x16 is the stub's address and x30 the caller's return address. It does not
 /// follow the C convention on entry or exit.
 #[cfg(all(unix, target_arch = "aarch64"))]
+// SAFETY: The stub address must survive in x16 until saved.
 #[unsafe(naked)]
+// SAFETY: The caller enters via a live aligned hook stub targeting a compatible body.
 pub unsafe extern "C" fn hook_entry() {
+    // SAFETY: The aligned 288-byte frame holds all saved registers and is removed before the tail branch.
     core::arch::naked_asm!(
         "stp x29, x30, [sp, #-288]!",
         "mov x29, sp",
@@ -872,7 +894,8 @@ static HOOKED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::ne
 /// Reads the embedded slot id and pushes a [`crate::telemetry::EventKind::HookHit`]
 /// into the active shared-memory telemetry ring. Stores no slot word.
 #[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
-extern "C" fn hook_resolve(stub: usize, retaddr: usize) {
+// SAFETY: only the entry assembly passes a live 8-aligned stub with an immutable tag.
+unsafe extern "C" fn hook_resolve(stub: usize, retaddr: usize) {
     // SAFETY: the live hook stub contains an immutable, aligned slot id at TAGGED_TAG.
     let slot = unsafe { ((stub + TAGGED_TAG) as *const u64).read() } as u32;
     let tid = crate::telemetry::current_thread_id();
@@ -897,8 +920,11 @@ extern "C" fn hook_resolve(stub: usize, retaddr: usize) {
 ///
 /// Reached only from a [`span_stub`] (`x16 = stub`, `x30 = caller's return address`).
 #[cfg(all(unix, target_arch = "aarch64"))]
+// SAFETY: The incoming x16 and x30 must survive until saved.
 #[unsafe(naked)]
+// SAFETY: A live aligned span stub supplies the body and an authentic caller LR.
 pub unsafe extern "C" fn span_entry() {
+    // SAFETY: Preserve argument registers in the aligned frame and substitute LR only after a shadow push.
     core::arch::naked_asm!(
         "stp x29, x30, [sp, #-288]!",
         "mov x29, sp",
@@ -951,8 +977,11 @@ pub unsafe extern "C" fn span_entry() {
 ///
 /// Reached only via a callee returning after [`span_entry`] installed `x30 = span_exit`.
 #[cfg(all(unix, target_arch = "aarch64"))]
+// SAFETY: No prologue may clobber the body's return registers.
 #[unsafe(naked)]
+// SAFETY: Only an installed span return with a live shadow entry can reach this trampoline.
 pub unsafe extern "C" fn span_exit() {
+    // SAFETY: The aligned 240-byte frame preserves results across leave and restores its returned LR.
     core::arch::naked_asm!(
         "stp x29, x30, [sp, #-240]!",
         "mov x29, sp",
@@ -992,7 +1021,8 @@ static SHADOW: core::cell::RefCell<blaze_launch::telemetry::ShadowStack> =
     core::cell::RefCell::new(blaze_launch::telemetry::ShadowStack::new());
 
 #[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
-extern "C" fn span_enter(stub: usize, real_lr: usize, caller_sp: usize) -> usize {
+// SAFETY: only the entry assembly passes a live 8-aligned stub with an immutable tag.
+unsafe extern "C" fn span_enter(stub: usize, real_lr: usize, caller_sp: usize) -> usize {
     // SAFETY: the live span stub contains an immutable, aligned slot id at TAGGED_TAG.
     let slot = blaze_launch::Slot(unsafe { ((stub + TAGGED_TAG) as *const u64).read() } as u32);
     let tid = crate::telemetry::current_thread_id();
@@ -1087,7 +1117,11 @@ pub(crate) fn abort_process() -> ! {
 /// no frame-pointer walk is needed: each slot still naming [`span_exit`] gets its `real_lr`.
 /// Called right before `_Unwind_RaiseException` so libunwind walks real return addresses.
 #[cfg(all(unix, target_arch = "x86_64"))]
-pub fn restore_unwind_frames() -> usize {
+/// # Safety
+///
+/// Every span must still own its original return slot.
+// SAFETY: each active shadow entry must still own its original live return slot.
+pub unsafe fn restore_unwind_frames() -> usize {
     let Ok(mut stack) = SHADOW.try_borrow_mut() else {
         abort_process();
     };
@@ -1152,70 +1186,77 @@ pub fn restore_unwind_frames() -> usize {
 /// `_Unwind_RaiseException` so libunwind walks authentic return addresses with zero custom
 /// unwinder hacks.
 #[cfg(all(unix, target_arch = "aarch64"))]
-pub fn restore_unwind_frames() -> usize {
-    const MAX_FRAMES: usize = 512;
+/// # Safety
+///
+/// All spanned bodies must retain live frame records with unsigned LRs.
+// SAFETY: live spans must have an intact AAPCS64 frame chain with unsigned saved
+// return addresses and no stack switch or non-local exit since span entry.
+pub unsafe fn restore_unwind_frames() -> usize {
+    let Ok(mut stack) = SHADOW.try_borrow_mut() else { abort_process() };
+    if stack.depth() == 0 {
+        return 0;
+    }
+    let Ok((low, high)) = crate::sys::stack() else { abort_process() };
     let exit_addr = span_exit as *const () as usize as u64;
     let tid = crate::telemetry::current_thread_id();
     let ts = crate::telemetry::now_ns();
-    // Drain active shadow entries into a stack buffer (zero heap allocation, bounded to
-    // SHADOW_DEPTH).
-    let mut drained = [0u64; blaze_launch::telemetry::SHADOW_DEPTH];
-    let mut drained_len = 0usize;
-    let mut stack = SHADOW.borrow_mut();
-    if stack.depth() != 0 {
-        stack.unwind_all(ts, |u| {
-            if drained_len < drained.len() {
-                drained[drained_len] = u.real_lr;
-                drained_len += 1;
-            }
-            crate::telemetry::record_unwound_span();
-            crate::telemetry::emit_lossy(crate::telemetry::Event::span_unwound(
-                tid,
-                u.slot,
-                ts,
-                u.duration_ns,
-                u.span,
-                u.parent,
-            ));
-        });
-    }
-    drop(stack);
-    if drained_len == 0 {
-        return 0;
-    }
-    let Ok((low, high)) = crate::sys::stack() else {
-        return 0;
-    };
     let mut fp: usize;
-    // SAFETY: reads current thread's AArch64 frame pointer `x29`.
+    // SAFETY: read this thread's frame pointer without changing registers or memory.
     unsafe { core::arch::asm!("mov {}, x29", out(reg) fp, options(nomem, nostack)) };
-    let mut next_drained = 0usize;
     let mut restored = 0usize;
-    for _ in 0..MAX_FRAMES {
-        if fp == 0 || fp % 8 != 0 || fp < low || fp.saturating_add(16) > high {
-            break;
+    let mut tail_sp = None;
+    stack.unwind_all(ts, |u| {
+        crate::telemetry::record_unwound_span();
+        crate::telemetry::emit_lossy(crate::telemetry::Event::span_unwound(
+            tid,
+            u.slot,
+            ts,
+            u.duration_ns,
+            u.span,
+            u.parent,
+        ));
+        // Tail calls share a single physical frame. Only their outermost caller
+        // contributes a real return address, at the same original stack pointer.
+        if tail_sp.is_some_and(|sp| sp != u.caller_sp) {
+            abort_process();
         }
-        // SAFETY: `fp..fp + 16` is 8-aligned inside this thread's live stack.
-        let prev_fp = unsafe { (fp as *const usize).read() };
-        let saved_lr_ptr = (fp + 8) as *mut u64;
-        let saved_lr = unsafe { saved_lr_ptr.read() };
-        if saved_lr == exit_addr {
-            // Skip tail-call siblings whose saved `real_lr` was itself `span_exit`.
-            while next_drained < drained_len && drained[next_drained] == exit_addr {
-                next_drained += 1;
+        if u.real_lr == exit_addr {
+            tail_sp = Some(u.caller_sp);
+            return;
+        }
+        tail_sp = None;
+        let Ok(sp) = usize::try_from(u.caller_sp) else { abort_process() };
+        if sp > high || sp % 16 != 0 || u.real_lr == 0 {
+            abort_process();
+        }
+        // Advance strictly through nonoverlapping records, stopping before the
+        // caller's stack. Never give libunwind a partially repaired chain.
+        loop {
+            let Some(end) = fp.checked_add(16) else { abort_process() };
+            if fp == 0 || fp % 8 != 0 || fp < low || end > sp {
+                abort_process();
             }
-            if next_drained < drained_len {
-                // SAFETY: restoring the authentic caller return address in this thread's own
-                // stack frame record before libunwind walks it.
-                unsafe { saved_lr_ptr.write(drained[next_drained]) };
-                next_drained += 1;
+            // SAFETY: the caller guarantees a live frame chain. Both aligned words
+            // of this record lie in the current stack below the saved caller sp.
+            let prev_fp = unsafe { (fp as *const usize).read() };
+            let saved_lr_ptr = (fp + 8) as *mut u64;
+            // SAFETY: the second initialized frame word is the saved LR.
+            let saved_lr = unsafe { saved_lr_ptr.read() };
+            if prev_fp != 0 && prev_fp < end {
+                abort_process();
+            }
+            fp = prev_fp;
+            if saved_lr == exit_addr {
+                // SAFETY: this thread exclusively owns the matched return slot.
+                // The unwinder has not yet started and the shadow LR is authentic.
+                unsafe { saved_lr_ptr.write(u.real_lr) };
                 restored += 1;
+                break;
             }
         }
-        if prev_fp <= fp {
-            break;
-        }
-        fp = prev_fp;
+    });
+    if tail_sp.is_some() {
+        abort_process();
     }
     restored
 }
@@ -1227,10 +1268,13 @@ pub fn restore_unwind_frames() -> usize {
 /// # Safety
 ///
 /// Called with the standard Itanium ABI `_Unwind_Exception` pointer.
+/// Active spans must still own their return slots. AArch64 requires an intact
+/// frame-pointer chain through the spanned bodies and unsigned saved LRs.
 #[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
 // SAFETY: the binding supplies a live Itanium exception object. Unwinding may cross this frame.
 pub unsafe extern "C-unwind" fn unwind_raise_exception(exception: *mut core::ffi::c_void) -> core::ffi::c_int {
-    let _ = restore_unwind_frames();
+    // SAFETY: the binding invokes us before unwinding with all span frames intact.
+    let _ = unsafe { restore_unwind_frames() };
     // SAFETY: `RTLD_DEFAULT` searches loaded images for the system's `_Unwind_RaiseException`.
     let raw = unsafe {
         blaze_sys::posix::thread::dlsym(
@@ -1453,8 +1497,7 @@ pub mod test_reads {
         if ptr.is_null() {
             return None;
         }
-        // SAFETY: `getcwd` succeeded and NUL-terminated the buffer inside `buf`.
-        let cstr = unsafe { CStr::from_ptr(ptr) };
+        let cstr = CStr::from_bytes_until_nul(buf).expect("successful getcwd must terminate the path");
         cstr.to_str().ok()
     }
 
@@ -1505,6 +1548,7 @@ pub mod test_reads {
 
     /// # Safety
     /// A non-null path must point to a readable, immutable NUL-terminated string for this call.
+    // SAFETY: The interceptor keeps the path readable and unchanged until recording finishes.
     unsafe fn observe_c_path_at(
         dirfd: c_int,
         path: *const c_char,
@@ -1637,6 +1681,7 @@ pub mod test_reads {
     /// # Safety
     ///
     /// Same ABI and pointer preconditions as POSIX `open(const char *path, int oflag, ...)`.
+    // SAFETY: The caller supplies a C path and a promoted mode when required by the flags.
     pub unsafe extern "C" fn observe_open(
         path: *const c_char,
         oflag: c_int,
@@ -1664,6 +1709,7 @@ pub mod test_reads {
     /// # Safety
     ///
     /// Same ABI and pointer preconditions as POSIX `openat(int dirfd, const char *path, int oflag, ...)`.
+    // SAFETY: The caller supplies a C path and a promoted mode when required by the flags.
     pub unsafe extern "C" fn observe_openat(
         dirfd: c_int,
         path: *const c_char,
@@ -1692,6 +1738,7 @@ pub mod test_reads {
     /// # Safety
     ///
     /// Same ABI and pointer preconditions as POSIX `stat(const char *path, struct stat *buf)`.
+    // SAFETY: The caller supplies a readable C path and separate writable stat storage.
     pub unsafe extern "C" fn observe_stat(path: *const c_char, buf: *mut proc::stat) -> c_int {
         // SAFETY: the caller supplies the POSIX path for this call.
         if unsafe { observe_c_path_at(io::CWD.raw(), path, |at| Op::Stat { at }) } == Allowed::Stop {
@@ -1707,6 +1754,7 @@ pub mod test_reads {
     /// # Safety
     ///
     /// Same ABI and pointer preconditions as POSIX `lstat(const char *path, struct stat *buf)`.
+    // SAFETY: The caller supplies a readable C path and separate writable stat storage.
     pub unsafe extern "C" fn observe_lstat(path: *const c_char, buf: *mut proc::stat) -> c_int {
         // SAFETY: the caller supplies the POSIX path for this call.
         if unsafe { observe_c_path_at(io::CWD.raw(), path, |at| Op::Stat { at }) } == Allowed::Stop {
@@ -1722,6 +1770,7 @@ pub mod test_reads {
     /// # Safety
     ///
     /// Same ABI and pointer preconditions as POSIX `fstatat(int dirfd, const char *path, struct stat *buf, int flags)`.
+    // SAFETY: The caller supplies the fstatat path and writable stat output for this call.
     pub unsafe extern "C" fn observe_fstatat(
         dirfd: c_int,
         path: *const c_char,
@@ -1742,6 +1791,7 @@ pub mod test_reads {
     /// # Safety
     ///
     /// Same ABI and pointer preconditions as POSIX `opendir(const char *path)`.
+    // SAFETY: The caller keeps the C path live through the directory open.
     pub unsafe extern "C" fn observe_opendir(path: *const c_char) -> *mut libc_interpose::DIR {
         // SAFETY: the caller supplies the POSIX path for this call.
         if unsafe { observe_c_path_at(io::CWD.raw(), path, |at| Op::ReadDir { at }) } == Allowed::Stop {
@@ -1774,6 +1824,7 @@ pub mod test_reads {
     /// # Safety
     ///
     /// Same ABI and pointer preconditions as POSIX `readdir(DIR *dirp)`.
+    // SAFETY: The caller serializes access to a live directory stream.
     pub unsafe extern "C" fn observe_readdir(dirp: *mut libc_interpose::DIR) -> *mut libc_interpose::dirent {
         if let Some(_reentry) = (!dirp.is_null()).then(ReentryGuard::try_enter).flatten() {
             let mut guard = RECORDER.lock();
@@ -1792,6 +1843,7 @@ pub mod test_reads {
     /// # Safety
     ///
     /// Same ABI and pointer preconditions as POSIX `closedir(DIR *dirp)`.
+    // SAFETY: The caller transfers sole ownership of an open directory stream.
     pub unsafe extern "C" fn observe_closedir(dirp: *mut libc_interpose::DIR) -> c_int {
         if let Some(_reentry) = (!dirp.is_null()).then(ReentryGuard::try_enter).flatten() {
             let mut guard = RECORDER.lock();
@@ -1810,6 +1862,7 @@ pub mod test_reads {
     /// # Safety
     ///
     /// Same ABI and pointer preconditions as POSIX `getenv(const char *name)`.
+    // SAFETY: The caller supplies a live C name and excludes concurrent environment mutation.
     pub unsafe extern "C" fn observe_getenv(name: *const c_char) -> *mut c_char {
         if let Some(_reentry) = ReentryGuard::try_enter() {
             let mut guard = RECORDER.lock();
@@ -1837,6 +1890,7 @@ pub mod test_reads {
     /// # Safety
     ///
     /// Same ABI and pointer preconditions as POSIX `clock_gettime(clockid_t clk_id, struct timespec *tp)`.
+    // SAFETY: The caller provides writable timespec storage for the selected clock.
     pub unsafe extern "C" fn observe_clock_gettime(
         clk_id: clockid_t,
         tp: *mut Timespec,
@@ -2008,8 +2062,10 @@ mod tests {
     type WideFn = extern "C" fn(u64, u64, u64, u64, u64, u64, u64, u64, f64) -> Wide;
 
     /// Returns x8 in x0: what a body sees in the indirect-result register.
+    // SAFETY: The probe must see the incoming x8 before any prologue.
     #[unsafe(naked)]
     extern "C" fn echo_x8() {
+        // SAFETY: The assembly caller initializes x8 and consumes x0. No other registers change.
         core::arch::naked_asm!("mov x0, x8", "ret")
     }
 
@@ -2309,8 +2365,10 @@ mod tests {
         let cap = 256u32;
         let bytes = crate::telemetry::Telemetry::bytes_for(cap).expect("bytes");
         let layout = core::alloc::Layout::from_size_align(bytes, 128).expect("layout");
+        // SAFETY: The checked layout has nonzero size and is retained for deallocation.
         let raw = unsafe { std::alloc::alloc_zeroed(layout) };
         let base = core::ptr::NonNull::new(raw).expect("nonnull");
+        // SAFETY: The fresh zeroed allocation covers the ring and is aligned to 128 bytes.
         let ring = unsafe { crate::telemetry::Telemetry::init(base, bytes, cap) }.expect("init");
         crate::telemetry::install_global(base, bytes).expect("install");
 
@@ -2319,6 +2377,7 @@ mod tests {
         let at = rig.stub(Kind::Span);
         type Twelve = extern "C" fn(u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64) -> u64;
         let direct = twelve_ints(1, 2, 3, 4, 5, 6, 7, 8, 100, 200, 300, 400);
+        // SAFETY: The live rig forwards all twelve arguments to twelve_ints with this ABI.
         let call: Twelve = unsafe { core::mem::transmute::<usize, Twelve>(at as usize) };
         let got = call(1, 2, 3, 4, 5, 6, 7, 8, 100, 200, 300, 400);
         assert_eq!(got, direct, "stack arguments must survive span_entry/span_exit unchanged");
@@ -2329,6 +2388,7 @@ mod tests {
         }
         static INNER_STUB_ADDR: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
         extern "C" fn outer_fn(x: u64) -> u64 {
+            // SAFETY: The test publishes the live inner_fn stub before invoking outer_fn.
             let f: extern "C" fn(u64) -> u64 = unsafe {
                 core::mem::transmute(INNER_STUB_ADDR.load(core::sync::atomic::Ordering::Acquire))
             };
@@ -2360,6 +2420,7 @@ mod tests {
         assert_eq!(events[0].b, events[1].b, "matching SpanId on enter and exit");
 
         events.clear();
+        // SAFETY: The live stub at offset 64 forwards to outer_fn with this signature.
         let outer_call: extern "C" fn(u64) -> u64 = unsafe { core::mem::transmute((cbase + 64) as usize) };
         assert_eq!(outer_call(5), 26);
 
@@ -2385,6 +2446,7 @@ mod tests {
             if n == 0 {
                 return 0;
             }
+            // SAFETY: The recursive stub is published before the first call and stays mapped throughout.
             let f: extern "C" fn(u64) -> u64 = unsafe {
                 core::mem::transmute(REC_STUB_ADDR.load(core::sync::atomic::Ordering::Acquire))
             };
@@ -2393,6 +2455,7 @@ mod tests {
         let rec_stub = span_stub(cbase + 192, cbase, 30, recurse as *const () as usize as u64).expect("rec");
         code.write(192, &rec_stub).expect("write rec");
         REC_STUB_ADDR.store((cbase + 192) as usize, core::sync::atomic::Ordering::Release);
+        // SAFETY: The live stub at offset 192 forwards to recurse with this signature.
         let rec_call: extern "C" fn(u64) -> u64 = unsafe { core::mem::transmute((cbase + 192) as usize) };
         let depth = (blaze_launch::telemetry::SHADOW_DEPTH as u64) + 20;
         assert_eq!(rec_call(depth), depth, "deep recursion past SHADOW_DEPTH must compute exact result");
@@ -2401,7 +2464,8 @@ mod tests {
         // 4. Panic + catch_unwind through span_stub after restore_unwind_frames restores LR.
         extern "C-unwind" fn panicking_callee(trigger: u64) -> u64 {
             if trigger != 0 {
-                let restored = restore_unwind_frames();
+                // SAFETY: this is the active spanned callee, before the panic starts.
+                let restored = unsafe { restore_unwind_frames() };
                 assert!(restored >= 1, "must restore at least one span_exit frame on stack");
                 panic!("intentional panic through span_stub");
             }
@@ -2409,6 +2473,7 @@ mod tests {
         }
         let panic_stub = span_stub(cbase + 256, cbase, 40, panicking_callee as *const () as usize as u64).expect("panic stub");
         code.write(256, &panic_stub).expect("write panic stub");
+        // SAFETY: The live stub targets panicking_callee and both sides permit unwinding.
         let panic_call: extern "C-unwind" fn(u64) -> u64 = unsafe { core::mem::transmute((cbase + 256) as usize) };
         let caught = std::panic::catch_unwind(|| panic_call(1));
         assert!(caught.is_err(), "panic through span_stub must be caught cleanly by catch_unwind");
@@ -2417,6 +2482,7 @@ mod tests {
         assert_eq!(panic_call(0), 99);
 
         crate::telemetry::clear_global();
+        // SAFETY: Global access has drained and the original layout matches this allocation.
         unsafe { std::alloc::dealloc(raw, layout) };
     }
 
@@ -2437,8 +2503,10 @@ mod tests {
 
         let ring_bytes = crate::telemetry::Telemetry::bytes_for(64).expect("bytes");
         let layout = std::alloc::Layout::from_size_align(ring_bytes, 128).expect("layout");
+        // SAFETY: The checked layout has nonzero size and is retained for deallocation.
         let raw = unsafe { std::alloc::alloc_zeroed(layout) };
         let base = core::ptr::NonNull::new(raw).expect("non-null");
+        // SAFETY: The fresh zeroed allocation covers the ring and is aligned to 128 bytes.
         let ring = unsafe { crate::telemetry::Telemetry::init(base, ring_bytes, 64) }.expect("init");
         crate::telemetry::install_global(base, ring_bytes).expect("install");
 
@@ -2448,15 +2516,25 @@ mod tests {
         code.write(0, &v).expect("write alloc veneer");
 
         // 1. Custom bump allocator (never touches libc malloc!).
-        static BUMP_BUF: [u8; 4096] = [0; 4096];
+        static mut BUMP_BUF: [u8; 4096] = [0; 4096];
         static BUMP_OFF: AtomicUsize = AtomicUsize::new(0);
         static FREED_SUM: AtomicUsize = AtomicUsize::new(0);
 
         extern "C" fn custom_alloc(size: usize, align: usize) -> *mut u8 {
+            // The test observes pointer identities only. Never form a reference to the arena.
+            let base = (&raw mut BUMP_BUF).cast::<u8>();
+            if !align.is_power_of_two() {
+                return core::ptr::null_mut();
+            }
             let cur = BUMP_OFF.load(Ordering::Relaxed);
-            let aligned = (cur + align.max(1) - 1) & !(align.max(1) - 1);
-            BUMP_OFF.store(aligned + size, Ordering::Relaxed);
-            unsafe { BUMP_BUF.as_ptr().add(aligned) as *mut u8 }
+            let padding = base.wrapping_add(cur).align_offset(align);
+            let Some(aligned) = cur.checked_add(padding) else { return core::ptr::null_mut() };
+            let Some(end) = aligned.checked_add(size) else { return core::ptr::null_mut() };
+            if end > 4096 {
+                return core::ptr::null_mut();
+            }
+            BUMP_OFF.store(end, Ordering::Relaxed);
+            base.wrapping_add(aligned)
         }
         extern "C" fn custom_alloc_zeroed(size: usize, align: usize) -> *mut u8 {
             custom_alloc(size, align)
@@ -2473,9 +2551,13 @@ mod tests {
         code.write(96, &alloc_stub(cbase + 96, cbase, AllocHookKind::Realloc, custom_realloc as *const () as usize as u64).expect("s3")).expect("w3");
         code.write(128, &alloc_stub(cbase + 128, cbase, AllocHookKind::Dealloc, custom_dealloc as *const () as usize as u64).expect("s4")).expect("w4");
 
+        // SAFETY: The live stub at 32 dispatches to custom_alloc with this signature.
         let f_alloc: extern "C" fn(usize, usize) -> *mut u8 = unsafe { core::mem::transmute((cbase + 32) as usize) };
+        // SAFETY: The live stub at 64 dispatches to custom_alloc_zeroed with this signature.
         let f_zeroed: extern "C" fn(usize, usize) -> *mut u8 = unsafe { core::mem::transmute((cbase + 64) as usize) };
+        // SAFETY: The live stub at 96 dispatches to custom_realloc with this signature.
         let f_realloc: extern "C" fn(*mut u8, usize, usize, usize) -> *mut u8 = unsafe { core::mem::transmute((cbase + 96) as usize) };
+        // SAFETY: The live stub at 128 dispatches to custom_dealloc with this signature.
         let f_dealloc: extern "C" fn(*mut u8, usize, usize) = unsafe { core::mem::transmute((cbase + 128) as usize) };
 
         let p1 = f_alloc(128, 16);
@@ -2520,10 +2602,12 @@ mod tests {
 
         extern "C" fn system_like_alloc(size: usize, _align: usize) -> *mut u8 {
             let m: extern "C" fn(usize) -> *mut core::ffi::c_void =
+                // SAFETY: The test published the resident malloc interceptor with this C ABI.
                 unsafe { core::mem::transmute(TRACED_MALLOC_PTR.load(Ordering::Acquire)) };
             m(size) as *mut u8
         }
         code.write(160, &alloc_stub(cbase + 160, cbase, AllocHookKind::Alloc, system_like_alloc as *const () as usize as u64).expect("s5")).expect("w5");
+        // SAFETY: The live stub at 160 dispatches to system_like_alloc with this signature.
         let f_sys: extern "C" fn(usize, usize) -> *mut u8 = unsafe { core::mem::transmute((cbase + 160) as usize) };
 
         events.clear();
@@ -2547,6 +2631,7 @@ mod tests {
 
         crate::telemetry::set_alloc_sample_bytes(prev_stride);
         crate::telemetry::clear_global();
+        // SAFETY: Global access has drained and the original layout matches this allocation.
         unsafe { std::alloc::dealloc(raw, layout) };
     }
 
@@ -2920,7 +3005,9 @@ mod x64_tests {
 
     extern "C-unwind" fn panicking(trigger: u64) -> u64 {
         if trigger != 0 {
-            assert!(restore_unwind_frames() >= 1, "the span_exit return slot is put back");
+            // SAFETY: the spanned callee has not yet unwound or reused its return slot.
+            let restored = unsafe { restore_unwind_frames() };
+            assert!(restored >= 1, "the span_exit return slot is put back");
             panic!("intentional panic through a span stub");
         }
         99

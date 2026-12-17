@@ -1,15 +1,10 @@
-//! Zero-copy read-only `mmap(MAP_PRIVATE)` bundle payload slice and boot-scoped verification
-//! proof token for standalone `--bundle` executables (Rules 16, 23, 51, 54, 74).
+//! Read-only bundle payload snapshots and boot-scoped verification for standalone executables.
 //!
-//! Replaces the old heap buffer + `pread` + per-launch 150 MiB BLAKE3 re-hash in `blaze-launcher`:
-//! - [`MmapBundleSlice`] maps `[payload_offset .. payload_offset + payload_len]` directly from the
-//!   executable's kernel page cache (zero heap copy, unmapped automatically on `Drop`).
-//! - [`VerifiedBundleProof`] is an unforgeable token required by `run_mode::bundle_start` and
-//!   `run_mode::run_bundle`: on the first launch of a `(boot_id, dev, ino, size, mtime, offset,
-//!   len, digest_prefix)` tuple (or when `force_verify` is set), it runs full `trailer.verify`
-//!   once and records an owner-private (`0600`, `O_NOFOLLOW`, `st_uid == geteuid()`) boot-scoped
-//!   marker; subsequent invocations within the same boot verify the 96-byte marker + `BZBA01`
-//!   header magic in O(1) without re-hashing the 150 MiB binary.
+//! - [`MmapBundleSlice`] snapshots ordinary files in anonymous memory. A private file
+//!   mapping alone would still permit writes or truncation underneath borrowed slices.
+//!   Linux sealed images can be mapped directly.
+//! - [`VerifiedBundleProof`] reports boot marker reuse. The run-mode proof separately
+//!   owns and authenticates the bytes that will be executed, even on marker hits.
 
 use core::ptr::NonNull;
 
@@ -25,28 +20,44 @@ const MARKER_NAME_DOMAIN: &str = "blaze bundle verified marker name 1";
 /// + 8 (payload_len) + 8 (digest_prefix) + 16 (MAC) = 104 bytes.
 const MARKER_LEN: usize = 8 + 16 + 8 * 7 + 8 + 16;
 
-/// Zero-copy read-only `MAP_PRIVATE` view of a standalone bundle's `BZBA01` payload slice.
+/// Owned read-only bundle bytes, unmapped on drop.
 pub struct MmapBundleSlice {
     map_ptr: NonNull<u8>,
     map_len: usize,
-    slice_off: usize,
-    slice_len: usize,
+}
+
+/// Fill the entire extent even across short reads. EOF after stat means the
+/// file changed underneath us, so the zero-filled tail must never be exposed.
+fn pread_exact(fd: Fd, bytes: &mut [u8], offset: u64) -> Result<(), Errno> {
+    let mut done = 0;
+    while done < bytes.len() {
+        let at = offset.checked_add(done as u64).ok_or(Errno::Inval)?;
+        // Darwin limits a single read to INT_MAX bytes.
+        let count = (bytes.len() - done).min(i32::MAX as usize);
+        match io::pread(fd, &mut bytes[done..done + count], at) {
+            Ok(0) => return Err(Errno::Io),
+            Ok(n) => done += n,
+            Err(Errno::Intr) => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
 }
 
 impl MmapBundleSlice {
-    /// Maps `[payload_offset .. payload_offset + payload_len]` from open regular file `fd`
-    /// read-only via `mmap(MAP_PRIVATE)`, aligning down to `page_size` so unaligned Mach-O / ELF
-    /// bundle payload offsets require zero heap copy.
+    /// Read the requested extent into private pages before exposing any shared borrow.
+    /// The offset need not be aligned. The descriptor may close after this returns.
+    /// Concurrent writes may yield a mixture of versions, so verify the resulting bytes.
     pub fn map_fd(
         fd: Fd,
         payload_offset: u64,
         payload_len: usize,
         page_size: usize,
     ) -> Result<Self, Errno> {
-        if payload_len == 0 || page_size == 0 || !page_size.is_power_of_two() {
+        if payload_len == 0 || payload_len > isize::MAX as usize || !page_size.is_power_of_two() {
             return Err(Errno::Inval);
         }
-        // mmap can succeed beyond EOF and fault only when a reader touches the mapping.
+        // Reject out-of-file requests before allocating anonymous pages.
         let st = proc::stat_fd(fd)?;
         if (st.st_mode & proc::S_IFMT) != proc::S_IFREG {
             return Err(Errno::Inval);
@@ -57,42 +68,60 @@ impl MmapBundleSlice {
         if payload_end > file_size {
             return Err(Errno::Inval);
         }
-        let page_u64 = u64::try_from(page_size).map_err(|_| Errno::Inval)?;
-        let aligned_off = payload_offset & !(page_u64 - 1);
-        let slice_off = usize::try_from(payload_offset - aligned_off).map_err(|_| Errno::Inval)?;
-        let map_len = slice_off.checked_add(payload_len).ok_or(Errno::Inval)?;
-        // SAFETY: read-only private mapping of regular executable file `fd` at page-aligned
-        // `aligned_off`; `Drop` calls `munmap` once after `load_image_bytes` finishes copying
-        // executable/data slabs into `NativeMemory`.
+        // SAFETY: no fixed address or shared backing. The kernel supplies fresh zero pages.
         let map_ptr = unsafe {
-            io::mmap(None, map_len, io::Prot::READ, io::MapFlags::PRIVATE, Some(fd), aligned_off)
+            io::mmap_anonymous(None, payload_len, io::Prot::READ | io::Prot::WRITE, io::MapFlags::PRIVATE)
         }?;
-        Ok(Self { map_ptr, map_len, slice_off, slice_len: payload_len })
+        let snapshot = Self { map_ptr, map_len: payload_len };
+        // SAFETY: the non-null, initialized mapping is exclusively owned here. The
+        // length fits isize and no shared view escapes while pread fills the pages.
+        let bytes = unsafe { core::slice::from_raw_parts_mut(map_ptr.as_ptr(), payload_len) };
+        pread_exact(fd, bytes, payload_offset)?;
+        // SAFETY: the mutable borrow ended above and the entire mapping belongs to snapshot.
+        unsafe { io::mprotect(map_ptr, payload_len, io::Prot::READ) }?;
+        Ok(snapshot)
+    }
+
+    /// Map a complete sealed image without copying.
+    ///
+    /// # Safety
+    /// The descriptor must stay open and refer to the same regular file through mmap.
+    /// Its length must be at least `len`, with permanent write and shrink seals in force.
+    #[cfg(target_os = "linux")]
+    pub(crate) unsafe fn map_sealed(fd: &OwnedFd, len: usize) -> Result<Self, Errno> {
+        if len == 0 || len > isize::MAX as usize {
+            return Err(Errno::Inval);
+        }
+        // SAFETY: the caller guarantees immutable backing covering the full range.
+        // The kernel chooses a fresh address and pins the file for the mapping lifetime.
+        let map_ptr = unsafe {
+            io::mmap(None, len, io::Prot::READ, io::MapFlags::PRIVATE, Some(fd.fd()), 0)
+        }?;
+        Ok(Self { map_ptr, map_len: len })
     }
 
     #[must_use]
     pub fn as_bytes(&self) -> &[u8] {
-        // SAFETY: `self.map_ptr..self.map_ptr + self.map_len` is a valid read-only private
-        // mapping owned exclusively by `self`, and `slice_off + slice_len == map_len`.
-        let mapped = unsafe { core::slice::from_raw_parts(self.map_ptr.as_ptr(), self.map_len) };
-        &mapped[self.slice_off..self.slice_off + self.slice_len]
+        // SAFETY: a single non-null, initialized mapping of at most isize::MAX bytes
+        // lives for this borrow. Anonymous snapshots and sealed files are immutable.
+        unsafe { core::slice::from_raw_parts(self.map_ptr.as_ptr(), self.map_len) }
     }
 
     #[must_use]
     pub const fn len(&self) -> usize {
-        self.slice_len
+        self.map_len
     }
 
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.slice_len == 0
+        self.map_len == 0
     }
 }
 
 impl Drop for MmapBundleSlice {
     fn drop(&mut self) {
-        // SAFETY: `self.map_ptr` and `self.map_len` came directly from `io::mmap` in `map_fd` and
-        // are unmapped once here.
+        // SAFETY: both constructors store the original base and full mapping length.
+        // The last borrow ended before drop, including on initialization failure.
         let _ = unsafe { io::munmap(self.map_ptr, self.map_len) };
     }
 }
@@ -151,11 +180,8 @@ pub enum BundleVerifyOutcome {
     HashedNoCache,
 }
 
-/// Unforgeable proof token certifying that a [`MmapBundleSlice`] has passed `BZBUNDL1` BLAKE3
-/// verification at least once during the current OS boot (or unconditionally under `force_verify`).
-///
-/// Required by `run_mode::bundle_start` and `run_mode::run_bundle` so standalone bundle launch can
-/// neither heap-copy nor skip verification by construction (Rule 54, Rule 74).
+/// Marker verification result. This token does not identify or own the payload
+/// and cannot replace the authenticated snapshot used by the launcher.
 #[derive(Clone, Copy, Debug)]
 pub struct VerifiedBundleProof(());
 
@@ -263,16 +289,7 @@ fn check_boot_marker(
         return false;
     }
     let mut got = [0u8; MARKER_LEN];
-    let mut read_total = 0usize;
-    while read_total < MARKER_LEN {
-        match io::pread(file.fd(), &mut got[read_total..], read_total as u64) {
-            Ok(0) => return false,
-            Ok(n) => read_total += n,
-            Err(Errno::Intr) => continue,
-            Err(_) => return false,
-        }
-    }
-    got == *expected
+    pread_exact(file.fd(), &mut got, 0).is_ok() && got == *expected
 }
 
 fn write_boot_marker(
@@ -383,6 +400,10 @@ mod tests {
             );
         }
         let slice = MmapBundleSlice::map_fd(fd, 1, 3, page).expect("extent ends at EOF");
+        assert_eq!(slice.as_bytes(), b"bcd");
+        std::fs::write(&path, b"wxyz").expect("overwrite backing file");
+        assert_eq!(slice.as_bytes(), b"bcd");
+        std::fs::write(&path, b"").expect("truncate backing file");
         assert_eq!(slice.as_bytes(), b"bcd");
     }
 

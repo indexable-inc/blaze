@@ -5,7 +5,9 @@
 
 #![cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 
-use super::{Code, page};
+use super::{Code, Data, Handoff, page};
+#[cfg(unix)]
+use super::retry_interrupted;
 
 /// The code of `extern "C" fn() -> u32 { n }`: `mov w0, #n; ret`.
 #[cfg(target_arch = "aarch64")]
@@ -127,11 +129,53 @@ fn a_decommitted_page_leaves_the_others_running() {
     code.decommit(page, page).expect("the second page given back");
     assert_eq!((call(code.base()), call(code.base() + 2 * page)), (1, 3));
     assert!(code.decommit(page / 2, page).is_err(), "a decommit of part of a page");
+    assert!(code.write(page, &[1]).is_err());
+    assert!(code.store(page, 0).is_err());
+    assert!(code.write_window(page - 1, 2).is_err());
+    assert!(code.write_window(0, 3 * page).is_err());
+    assert!(code.write_window(usize::MAX, 2).is_err());
+    let mut batch = code.begin_patch_batch();
+    batch.write_exec(page - 1, &[1]).expect("before hole");
+    batch.write_exec(2 * page, &[1]).expect("after hole");
+    assert_eq!(batch.finish().expect("flush disjoint ranges"), 2);
+    // SAFETY: the test is single-threaded and all calls and patch borrows ended.
+    unsafe { code.release() };
+}
+
+#[test]
+fn invalid_reservations_do_not_advance_data() {
+    let len = page().expect("page size");
+    assert!(Data::map(usize::MAX).is_err());
+    assert!(Code::layout(len, usize::MAX).is_err());
+    let mut data = Data::map(len).expect("data mapping");
+    assert!(data.reserve(1, 0).is_err());
+    assert!(data.reserve(1, 3).is_err());
+    assert!(data.reserve(usize::MAX, 8).is_err());
+    assert_eq!(data.used(), 0);
+    let at = data.reserve(len, 8).expect("whole mapping");
+    assert!(data.fill(at + len, &[0]).is_err());
+    assert!(data.add_u64_le(usize::MAX, 1).is_err());
+    // SAFETY: no pointers to this private data escape the test.
+    unsafe { data.release() };
+}
+
+#[test]
+fn handoff_moves_after_first_use_and_wakes_a_waiter() {
+    let handoff = Handoff::new();
+    handoff.put(1);
+    let moved = Box::new(handoff);
+    assert_eq!(moved.take(), 1);
+    std::thread::scope(|scope| {
+        scope.spawn(|| moved.put(2));
+        assert_eq!(moved.take(), 2);
+    });
 }
 
 /// The process's footprint, as macOS counts it (`TASK_VM_INFO`'s `phys_footprint`).
 #[cfg(target_os = "macos")]
 fn footprint() -> u64 {
+    // SAFETY: Darwin task_info uses 32-bit task, flavor and count fields and
+    // returns an array of integer_t words via the caller-provided buffer.
     unsafe extern "C" {
         /// `<mach/task.h>`.
         fn task_info(task: u32, flavor: u32, out: *mut i32, count: *mut u32) -> i32;
@@ -144,6 +188,7 @@ fn footprint() -> u64 {
     // SAFETY: `info` has `count` writable 4-byte units, which the call fills at most.
     let asked = unsafe { task_info(super::macos::task(), TASK_VM_INFO, info.as_mut_ptr().cast(), &raw mut count) };
     assert_eq!(asked, 0, "task_info(TASK_VM_INFO)");
+    assert_eq!(count, 38, "task_info returned a truncated revision");
     info[18]
 }
 
@@ -188,17 +233,20 @@ fn a_forked_child_runs_its_code_and_holds_no_write_view() {
     let page = page().expect("a page size");
     let mut code = Code::map(page).expect("a mapping");
     code.write(0, &returns(42)).expect("the body");
-    let (run, write) = (code.base(), code.write.as_ptr() as usize);
+    let (run, write) = (code.base(), code.write);
+    // Probe before fork too, so Darwin resolves the mincore symbol in the parent.
+    // SAFETY: write points at one page-aligned page. mincore writes one byte per page.
+    unsafe { io::mincore(write, page, &mut [0]) }.expect("write view in parent");
     let (reader, writer) = io::pipe().expect("pipe");
-    // SAFETY: the child only reads a byte via raw/direct IO, probes the mapping with msync,
-    // calls code that allocates nothing and takes no lock, then exits without running destructors.
     #[cfg(target_os = "macos")]
     let pid = {
+        // SAFETY: child uses direct descriptor IO, pre-resolved mincore and pure
+        // machine code, then exits immediately without running destructors.
         let pid = unsafe { proc::fork() };
         assert!(pid >= 0, "fork: {}", std::io::Error::last_os_error());
         pid
     };
-    // SAFETY: the child only calls `io::read`, `io::msync`, pure machine code, and `exit_now`,
+    // SAFETY: the child only uses raw descriptor IO, mincore, pure machine code, and exit_now,
     // touching no C-library state (no allocator, stdio, or locks).
     #[cfg(target_os = "linux")]
     let pid = match unsafe { proc::fork() }.expect("fork") {
@@ -206,25 +254,29 @@ fn a_forked_child_runs_its_code_and_holds_no_write_view() {
         blaze_sys::linux::Cloned::Parent(pid) => pid,
     };
     if pid == 0 {
-        let mut byte = 0u8;
-        let _ = io::read(reader.fd(), core::slice::from_mut(&mut byte));
-        if let Some(write_ptr) = core::ptr::NonNull::new(write as *mut u8) {
-            // SAFETY: asks whether `write..write + page` is mapped; it touches no byte.
-            if unsafe { io::msync(write_ptr, page, io::MsyncFlags::ASYNC) }.is_ok() {
-                signal::exit_now(200);
-            }
+        if io::close(writer).is_err() {
+            signal::exit_now(201);
+        }
+        if retry_interrupted(|| io::read(reader.fd(), &mut [0])) != Ok(1) {
+            signal::exit_now(202);
+        }
+        // SAFETY: mincore probes exactly one aligned page, even if absent, and
+        // the output slice has the required one byte. No mapped byte is read.
+        let probe = unsafe { io::mincore(write, page, &mut [0]) };
+        if probe != Err(blaze_sys::Errno::NoMem) {
+            signal::exit_now(200);
         }
         let got = call(run);
         signal::exit_now(got as i32);
     }
     code.write(0, &returns(7)).expect("the parent's new body");
-    assert_eq!(io::write(writer.fd(), &[0]), Ok(1), "write to the pipe");
-    let (waited, proc::WaitStatus(status)) = proc::wait_pid(pid, proc::WaitFlags::NONE)
+    assert_eq!(retry_interrupted(|| io::write(writer.fd(), &[0])), Ok(1), "write to the pipe");
+    let (waited, proc::WaitStatus(status)) = retry_interrupted(|| proc::wait_pid(pid, proc::WaitFlags::NONE))
         .unwrap_or_else(|err| panic!("waitpid: {}", std::io::Error::from_raw_os_error(err.raw().into())))
         .expect("waitpid with no WNOHANG returns a child");
     assert_eq!(waited, pid, "waitpid");
     for end in [reader, writer] {
-        let _ = io::close(end);
+        io::close(end).expect("close synchronization pipe");
     }
     let expected = if cfg!(target_os = "macos") { 42 } else { 7 };
     assert!(

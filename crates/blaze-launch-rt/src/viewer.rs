@@ -1164,40 +1164,37 @@ fn escape_json(s: &str) -> String {
 pub fn host_topology_json() -> String {
     #[cfg(target_os = "macos")]
     {
-        fn sysctl_u64(name: &core::ffi::CStr) -> u64 {
-            let mut val: u64 = 0;
-            let mut len = core::mem::size_of::<u64>();
-            // SAFETY: `sysctlbyname` writes up to `len` bytes into `val`.
-            let rc = unsafe {
-                blaze_sys::posix::thread::sysctlbyname(
-                    name.as_ptr(),
-                    (&mut val as *mut u64).cast(),
-                    &mut len,
-                    core::ptr::null_mut(),
-                    0,
-                )
-            };
-            if rc == 0 { val } else { 0 }
-        }
-        fn sysctl_str(name: &core::ffi::CStr) -> String {
-            let mut buf = [0u8; 128];
-            let mut len = buf.len();
-            // SAFETY: `sysctlbyname` writes a NUL-terminated string into `buf`.
-            let rc = unsafe {
-                blaze_sys::posix::thread::sysctlbyname(
-                    name.as_ptr(),
-                    buf.as_mut_ptr().cast(),
-                    &mut len,
-                    core::ptr::null_mut(),
-                    0,
-                )
-            };
-            if rc == 0 && len > 0 {
-                let end = buf[..len].iter().position(|&b| b == 0).unwrap_or(len);
-                String::from_utf8_lossy(&buf[..end]).into_owned()
-            } else {
-                String::from("Apple Silicon")
+        use blaze_sys::posix::thread::sysctl_bytes;
+
+        fn sysctl_u64(name: &CStr) -> u64 {
+            let mut bytes = [0u8; 8];
+            match sysctl_bytes(name, &mut bytes) {
+                Ok(Some(8)) => return u64::from_ne_bytes(bytes),
+                Ok(Some(4)) => {
+                    let [a, b, c, d, ..] = bytes;
+                    return u64::from(u32::from_ne_bytes([a, b, c, d]));
+                }
+                Ok(Some(len)) => report(format_args!("blaze viewer: sysctl {name:?} returned {len} bytes, expected 4 or 8")),
+                Ok(None) => {}
+                Err(error) => report(format_args!("blaze viewer: sysctl {name:?} failed: {error:?}")),
             }
+            // The topology response uses zero for unavailable counters.
+            0
+        }
+        fn sysctl_str(name: &CStr) -> String {
+            let mut buf = [0u8; 128];
+            match sysctl_bytes(name, &mut buf) {
+                Ok(Some(len)) => {
+                    if let Some(bytes) = buf.get(..len).filter(|bytes| !bytes.is_empty()) {
+                        let end = bytes.iter().position(|&b| b == 0).unwrap_or(len);
+                        return String::from_utf8_lossy(&bytes[..end]).into_owned();
+                    }
+                    report(format_args!("blaze viewer: sysctl {name:?} returned invalid length {len}"));
+                }
+                Ok(None) => {}
+                Err(error) => report(format_args!("blaze viewer: sysctl {name:?} failed: {error:?}")),
+            }
+            String::from("Apple Silicon")
         }
         let brand = sysctl_str(c"machdep.cpu.brand_string");
         let ncpu = sysctl_u64(c"hw.ncpu").max(1);

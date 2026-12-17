@@ -240,6 +240,7 @@ pub struct Waits<'r> {
 impl<'r> Waits<'r> {
     /// The bytes a region needs for `rows` rows.
     pub const fn bytes_for(rows: u32) -> usize {
+        assert!(rows as usize <= (isize::MAX as usize - size_of::<Header>()) / size_of::<RawRow>());
         size_of::<Header>() + rows as usize * size_of::<RawRow>()
     }
 
@@ -248,14 +249,15 @@ impl<'r> Waits<'r> {
     ///
     /// # Safety
     ///
-    /// `base..base + bytes` is memory this process may read and write for `'r`, mapped for the
-    /// whole of `'r` (a shared mapping the monitor maps too), and nothing else in this process
-    /// uses it as anything but this table for `'r`. No other call of `init` or `attach` on it
-    /// runs at the same time as this one.
+    /// Provide a single live allocation covering the region, exclusively writable during
+    /// initialization (including across processes). Keep it mapped read/write for `'r` and
+    /// thereafter access it only through this table and its atomic protocol.
+    // SAFETY: the caller supplies exclusive storage and preserves the resulting table.
     pub unsafe fn init(base: NonNull<u8>, bytes: usize) -> Result<Self, RegionError> {
         let rows = Self::rows_in(base, bytes)?;
         let header = base.cast::<Header>();
-        let first = Self::first_row(base);
+        // SAFETY: rows_in found room for the header and at least one row in this allocation.
+        let first = unsafe { base.add(size_of::<Header>()).cast::<RawRow>() };
         // SAFETY: the caller gives `bytes` writable bytes at `base`, aligned (checked by
         // `rows_in`), and `rows` rows fit after the header (`rows_in`); a header and rows are
         // atomics, valid at every bit pattern once written, so writing each in place before
@@ -285,10 +287,11 @@ impl<'r> Waits<'r> {
     ///
     /// # Safety
     ///
-    /// `base..base + bytes` is mapped readable for the whole of `'r`, and is the region the
-    /// program gave to `init` (or memory this check refuses: any bytes that are not a header
-    /// with [`MAGIC`] are refused before a row is looked at). Atomics are valid at every bit
-    /// pattern, so a region the program writes while this reads holds no invalid value.
+    /// The region must be one allocation, live and mapped read/write for `'r` even for a
+    /// monitor, since the returned table permits claims. Initialization must have finished
+    /// before this call. All header and row fields must be initialized (zeroed storage is
+    /// fine), and all concurrent accesses must follow this layout's atomic protocol.
+    // SAFETY: the caller keeps initialized, atomically accessible storage live for the view.
     pub unsafe fn attach(base: NonNull<u8>, bytes: usize) -> Result<Self, RegionError> {
         let room = Self::rows_in(base, bytes)?;
         // SAFETY: aligned and in bounds (`rows_in`); readable for `'r` by the caller's promise;
@@ -305,7 +308,7 @@ impl<'r> Waits<'r> {
         // SAFETY: `rows` rows fit after the header (just checked), aligned, readable for `'r`,
         // atomics valid at any bits.
         let rows = unsafe {
-            core::slice::from_raw_parts(Self::first_row(base).as_ptr(), rows as usize)
+            core::slice::from_raw_parts(base.add(size_of::<Header>()).cast::<RawRow>().as_ptr(), rows as usize)
         };
         Ok(Self { rows })
     }
@@ -318,17 +321,12 @@ impl<'r> Waits<'r> {
         }
         let rows = bytes.saturating_sub(size_of::<Header>()) / size_of::<RawRow>();
         // The row index is a `u32` in a `Row`; more rows than that are not used.
-        let rows = rows.min(u32::MAX as usize);
+        let max_rows = (isize::MAX as usize - size_of::<Header>()) / size_of::<RawRow>();
+        let rows = rows.min(u32::MAX as usize).min(max_rows);
         if rows == 0 {
             return Err(RegionError::TooSmall { base: at, bytes });
         }
         Ok(rows)
-    }
-
-    fn first_row(base: NonNull<u8>) -> NonNull<RawRow> {
-        // SAFETY: the header is one aligned cache line inside the region (`rows_in` found room
-        // for it and at least one row), so the address after it is in bounds or one past.
-        unsafe { base.add(size_of::<Header>()).cast::<RawRow>() }
     }
 
     /// How many rows the table has.

@@ -191,17 +191,10 @@ pub(crate) fn should_use_large_entry_thread(
     current_stack_bytes.is_some_and(|bytes| bytes < JIT_MIN_STACK_BYTES)
 }
 
-/// Reads an optional `"1"` opt-out flag (`BLAZE_JIT_MAIN_THREAD`) on the single initial thread
-/// before launcher worker threads start.
+/// Only the exact value `1` opts out of a dedicated entry thread.
 #[cfg(unix)]
 fn jit_main_thread_forced() -> bool {
-    // SAFETY: static NUL-terminated C string read while single-threaded before worker spawn.
-    let ptr = unsafe { blaze_sys::posix::proc::getenv(c"BLAZE_JIT_MAIN_THREAD".as_ptr()) };
-    if ptr.is_null() {
-        return false;
-    }
-    // SAFETY: `ptr` is a non-null NUL-terminated C string returned by `getenv`.
-    unsafe { core::ffi::CStr::from_ptr(ptr) }.to_bytes() == b"1"
+    std::env::var_os("BLAZE_JIT_MAIN_THREAD").is_some_and(|value| value == "1")
 }
 
 /// Runs `f` on a dedicated [`JIT_ENTRY_STACK_BYTES`] (64 MiB) thread whenever the calling thread
@@ -307,7 +300,7 @@ impl TierState {
 }
 
 /// Where code records come from when the parent files them: the store's folder the parent wrote
-/// them into, read in place (today's control). A run whose parent sends them inline
+/// them into. A run whose parent sends them inline
 /// (`Down::Bytes`) reads none from here (run_mode/received.rs: one run reads one way).
 pub trait RecordSource {
     /// An optional preauthenticated backing for repeated in-process launches.
@@ -321,7 +314,7 @@ pub trait RecordSource {
     fn bytes(&self, id: RecordId) -> Result<&[u8], RunModeError>;
 
     /// Reads record `id` into `scratch` when backed by files, or borrows directly when in-memory.
-    /// Avoids leaking a permanent `mmap` VMA per loaded function record.
+    /// Reuse the buffer for transient records to avoid retaining each one for the process lifetime.
     fn read_into<'a>(&'a self, id: RecordId, scratch: &'a mut std::vec::Vec<u8>) -> Result<&'a [u8], RunModeError> {
         let _ = scratch;
         self.bytes(id)
@@ -462,14 +455,14 @@ pub struct Outside {
 /// One record on its way in: what [`Memory::carry`] copies, registers and stores.
 #[derive(Clone, Copy, Debug)]
 pub struct Placing<'p> {
-    pub slot: SlotId,
-    pub code_at: u64,
-    pub code: &'p [u8],
-    pub relro_at: u64,
-    pub relro: &'p [u8],
+    pub(crate) slot: SlotId,
+    pub(crate) code_at: u64,
+    pub(crate) code: &'p [u8],
+    pub(crate) relro_at: u64,
+    pub(crate) relro: &'p [u8],
     /// The unwind entry's address, bytes and parts; `None` for a record with no frame
     /// description (blaze-code unwind.rs: the frame word 0 has nothing to unwind through).
-    pub entry: Option<(u64, &'p [u8], Entry)>,
+    pub(crate) entry: Option<(u64, &'p [u8], Entry)>,
 }
 
 /// The run's memory, as the driver has it: the slot words, their stubs and thunks, the C
@@ -518,8 +511,17 @@ pub trait Memory {
     /// Makes the run's one pthread key with the function at `ender` (the ender's entry thunk)
     /// as its destructor: the key and the descriptor's `root` word (run_mode/thread_locals.rs).
     fn thread_key(&mut self, ender: u64) -> Result<ThreadKey, RunModeError>;
-    /// Copies `bytes` to `at`, inside room [`Memory::reserve`] gave, before any record naming
-    /// them is published: a thread-local's row, the descriptor's count, an index word.
+    /// Simulators issue synthetic keys that must never reach pthread_key_delete.
+    fn pending_thread_key(&mut self, ender: u64) -> Result<PendingThreadKey, RunModeError> {
+        self.thread_key(ender).map(PendingThreadKey::simulated)
+    }
+    fn reserve_tls_descriptor(&mut self) -> Result<u64, RunModeError> {
+        self.reserve(thread_locals::DESCRIPTOR_LEN, 16)
+    }
+    fn reserve_tls_index(&mut self) -> Result<u64, RunModeError> {
+        self.reserve(8, 8)
+    }
+    /// Publish one TLS row, its index word, then the descriptor count, in order.
     fn write(&mut self, at: u64, bytes: &[u8]) -> Result<(), RunModeError>;
     /// Told after each publication: what now lies at `row.at`, for the crash report
     /// (run_mode/fault_report.rs). The native memory keeps it; a simulation has no crash to
@@ -675,7 +677,7 @@ pub enum RunModeError {
     DataMap { errno: i32 },
     /// The writable data area has no room for a static of `want` bytes.
     DataFull { want: u64, left: u64 },
-    /// A writable static's `len` bytes at `at` are outside the room the data area gave.
+    /// The `len` bytes at `at` are outside the reserved code or data region.
     DataPast { at: u64, len: u64 },
     /// A call of the system failed.
     Sys(crate::sys::SysError),
@@ -815,7 +817,7 @@ impl fmt::Display for RunModeError {
                 write!(f, "the run's writable data area has {left} bytes left and a static the program writes needs {want}")
             }
             RunModeError::DataPast { at, len } => {
-                write!(f, "a writable static's {len} bytes at {at:#x} are outside the room the run's data area gave")
+                write!(f, "the {len} bytes at {at:#x} are outside the run's reserved code or data region")
             }
             RunModeError::Sys(why) => write!(f, "{why}"),
             RunModeError::Reach(why) => write!(f, "{why}"),
@@ -2276,6 +2278,10 @@ impl<'a> RunMode<'a> {
     /// each is filled against the run's words and published ([`Memory::publish_static`]: the
     /// bytes, then the word).
     pub fn place_statics(&mut self, source: &impl RecordSource, memory: &mut impl Memory) -> Result<(), RunModeError> {
+        let room_for = |place: DatumPlace| match place {
+            DatumPlace::ReadOnly => Room::Code,
+            DatumPlace::Writable | DatumPlace::Zeroed { .. } => Room::Data,
+        };
         let count = self.told.len();
         let mut scratch = guard(with alloc = self.alloc { cap::Vec::with_capacity(count) }, self.alloc);
         with alloc = self.alloc { scratch.extend_from_iter((0..count).map(|_| std::vec::Vec::new())); }
@@ -2289,10 +2295,11 @@ impl<'a> RunMode<'a> {
             let index = u32::try_from(self.statics.len()).ok().filter(|&n| n < MOST_STATICS).ok_or(RunModeError::StaticsFull)?;
             // `DatumView::read` checked the length fits a u32, and the alignment a page.
             let (len, align) = (view.len() as usize, view.align() as usize);
-            let (at, room) = match view.place() {
-                DatumPlace::ReadOnly => (memory.reserve(len, align)?, Room::Code),
+            let room = room_for(view.place());
+            let at = match room {
+                Room::Code => memory.reserve(len, align)?,
                 // A zeroed datum keeps no bytes: its room is zero as reserved.
-                DatumPlace::Writable | DatumPlace::Zeroed { .. } => (memory.reserve_data(len, align)?, Room::Data),
+                Room::Data => memory.reserve_data(len, align)?,
             };
             let row = StaticAt { index, at, len: view.len(), align: view.align() };
             if !self.statics.insert(symbol.0, row) {
@@ -2304,6 +2311,10 @@ impl<'a> RunMode<'a> {
         for (i, &(symbol, record, row, room)) in metas.get().0.iter().enumerate() {
             let raw = self.received.again(record, source, &scratch[i])?;
             let view = DatumView::read(raw).map_err(|why| RunModeError::Datum { record, why })?;
+            // A source can return a different borrowed record on the second read.
+            if view.len() != row.len || view.align() != row.align || room_for(view.place()) != room {
+                return Err(RunModeError::NotBuilt { what: "a static whose size, alignment, or storage area changed after reservation" });
+            }
             let mut bytes = guard(with alloc = self.alloc { cap::Vec::from_elem(0, view.bytes().len()) }, self.alloc);
             let bytes = bytes.get_mut().0.as_mut_slice();
             {
@@ -2374,6 +2385,9 @@ impl<'a> RunMode<'a> {
         plant: Plant,
         region: Region,
     ) -> Result<(), RunModeError> {
+        if plant == Plant::StoreBeforeRegister && memory.execution_arch().is_some() {
+            return Err(RunModeError::NotBuilt { what: "store before unwind registration outside simulation" });
+        }
         memory.begin_code_batch();
         let res = self.lay_batched(slot, record, source, memory, plant, region);
         let flush_res = memory.finish_code_batch();
@@ -3226,8 +3240,11 @@ pub struct ComptimeArgs {
 
 impl ComptimeArgs {
     /// # Safety
-    /// `argv` points at `argc` NUL-terminated strings and a null after them (blaze-comptime-sys
-    /// `child::argv`, the layer's words), all live and unchanged until the process ends.
+    /// `argc` is nonnegative. `argv` points to an aligned array of `argc` pointers to
+    /// NUL-terminated strings followed by a null pointer. The array and strings must
+    /// remain readable across threads and unchanged for the life of the process.
+    // SAFETY: The caller supplies the layer's stable words. Private fields keep the
+    // count paired with that array when copied into a compile-time entry.
     pub unsafe fn new(argc: core::ffi::c_int, argv: *const *const core::ffi::c_char) -> ComptimeArgs {
         ComptimeArgs { argc, argv }
     }
@@ -3250,6 +3267,10 @@ impl HostTableAt {
     /// `table` is a `bstd::wire::HostTable` made by a `bstd::hosting::Hosting` of this process,
     /// and both live, unmoved, until [`run`] returns or the process ends: the program calls the
     /// table's entries, which read the `Hosting` behind its `host` pointer, at any time it runs.
+    /// The table must stay immutable and its callbacks and backing state must permit use
+    /// on the scoped entry thread. Synchronize any shared access to the exchange buffer.
+    // SAFETY: The caller guarantees the erased pointer's type, lifetime and thread
+    // access. The private field preserves that contract through entry dispatch.
     pub unsafe fn new(table: core::ptr::NonNull<core::ffi::c_void>) -> HostTableAt {
         HostTableAt(table)
     }
@@ -3308,10 +3329,9 @@ impl Start {
     }
 }
 
-/// The store's records as files of one folder, each named by its id's 64 hex digits, mapped
-/// read-only when first asked and checked against their id. A record is placed once a run, so
-/// each file is mapped once; a mapping is kept for the process's life (placed code was copied
-/// out of it; unmapping after placement comes with the store's pack form).
+/// The store's records as files named by their id's 64 hex digits. Verify a private copy
+/// so later writes or truncation cannot change the checked bytes. Each call to
+/// [`RecordSource::bytes`] retains its copy for the process lifetime.
 pub struct Folder<'p> {
     #[cfg(target_os = "linux")]
     image: Option<&'p crate::bzex::SealedImage>,
@@ -3350,140 +3370,68 @@ impl RecordSource for Folder<'_> {
     }
 
     fn bytes(&self, id: RecordId) -> Result<&[u8], RunModeError> {
-        #[cfg(unix)]
-        {
-            use blaze_sys::posix::{io, proc};
-            use blaze_sys::{Errno, Path};
-
-            let mut path = [0u8; PATH_MOST];
-            crate::native_lib::record_path(self.path, id, &mut path)?;
-            let missing = |errno| RunModeError::Missing { record: id, errno };
-            let cpath = core::ffi::CStr::from_bytes_until_nul(&path).map_err(|_| missing(i32::from(Errno::Inval.raw())))?;
-            let fd = io::open(Path::new(cpath), io::OpenFlags::READ | io::OpenFlags::CLOSE_ON_EXEC, 0)
-                .map_err(|err| missing(i32::from(err.raw())))?;
-            let stat = proc::stat_fd(fd.fd()).map_err(|err| missing(i32::from(err.raw())))?;
-            let size = usize::try_from(stat.st_size).unwrap_or(0);
-            if size == 0 {
-                return Err(missing(i32::from(Errno::Inval.raw())));
-            }
-            // SAFETY: a fresh read-only private mapping of a file this process opened;
-            // nothing else is at the address the kernel picks.
-            let at = unsafe { io::mmap(None, size, io::Prot::READ, io::MapFlags::PRIVATE, Some(fd.fd()), 0) }
-                .map_err(|err| missing(i32::from(err.raw())))?;
-            // Closes the descriptor opened above; a mapping outlives it.
-            drop(fd);
-            // SAFETY: the mapping covers the immutable record. Only accepted records
-            // escape this function and their mappings stay live for the process.
-            let bytes: &[u8] = unsafe { core::slice::from_raw_parts(at.as_ptr(), size) };
-            let got = blaze_blake3::hash(bytes);
-            if got != id.0 {
-                // SAFETY: the hash was the last read and no reference escaped.
-                unsafe { io::munmap(at, size) }.map_err(|error| RunModeError::Sys(crate::sys::SysError {
-                    call: "munmap (rejected record)",
-                    errno: i32::from(error.raw()),
-                    at: at.as_ptr().addr(),
-                    len: size,
-                }))?;
-                return Err(RunModeError::Hash { record: id, got });
-            }
-            Ok(bytes)
-        }
-        #[cfg(target_os = "windows")]
-        {
-            let mut path = [0u8; PATH_MOST];
-            let len = crate::native_lib::record_path(self.path, id, &mut path)?;
-            let missing = |errno| RunModeError::Missing { record: id, errno };
-            let path_str = core::str::from_utf8(&path[..len]).map_err(|_| missing(87))?;
-            let bytes = std::fs::read(path_str)
-                .map_err(|err| missing(err.raw_os_error().unwrap_or(2)))?;
-            if bytes.is_empty() {
-                return Err(missing(87));
-            }
-            let got = blaze_blake3::hash(bytes.as_slice());
-            if got != id.0 {
-                return Err(RunModeError::Hash { record: id, got });
-            }
-            Ok(std::boxed::Box::leak(bytes.into_boxed_slice()))
-        }
+        let mut bytes = std::vec::Vec::new();
+        self.read_into(id, &mut bytes)?;
+        Ok(std::boxed::Box::leak(bytes.into_boxed_slice()))
     }
 
-    /// Reads record `id` into `scratch` and closes the file handle immediately —
-    /// avoiding leaking a permanent `mmap` VMA and 16 KiB macOS page entry per loaded function.
     fn read_into<'a>(&'a self, id: RecordId, scratch: &'a mut std::vec::Vec<u8>) -> Result<&'a [u8], RunModeError> {
+        let mut path = [0u8; PATH_MOST];
+        let len = crate::native_lib::record_path(self.path, id, &mut path)?;
+        let missing = |errno| RunModeError::Missing { record: id, errno };
         #[cfg(unix)]
-        {
+        let invalid = i32::from(blaze_sys::Errno::Inval.raw());
+        #[cfg(target_os = "windows")]
+        let invalid = 87;
+        #[cfg(unix)]
+        let (fd, size, no_mem) = {
             use blaze_sys::posix::{io, proc};
             use blaze_sys::{Errno, Path};
 
-            let mut path = [0u8; PATH_MOST];
-            crate::native_lib::record_path(self.path, id, &mut path)?;
-            let missing = |errno| RunModeError::Missing { record: id, errno };
-            let cpath = core::ffi::CStr::from_bytes_until_nul(&path).map_err(|_| missing(i32::from(Errno::Inval.raw())))?;
+            let cpath = core::ffi::CStr::from_bytes_with_nul(&path[..=len]).map_err(|_| missing(invalid))?;
             let fd = io::open(Path::new(cpath), io::OpenFlags::READ | io::OpenFlags::CLOSE_ON_EXEC, 0)
                 .map_err(|err| missing(i32::from(err.raw())))?;
             let stat = proc::stat_fd(fd.fd()).map_err(|err| missing(i32::from(err.raw())))?;
-            let size = usize::try_from(stat.st_size).unwrap_or(0);
-            if size == 0 {
-                return Err(missing(i32::from(Errno::Inval.raw())));
-            }
-            scratch.resize(size, 0);
+            let size = usize::try_from(stat.st_size).map_err(|_| missing(invalid))?;
+            (fd, size, i32::from(Errno::NoMem.raw()))
+        };
+        #[cfg(target_os = "windows")]
+        let io_error = |err: std::io::Error| missing(err.raw_os_error().unwrap_or(30));
+        #[cfg(target_os = "windows")]
+        let (mut file, size, no_mem) = {
+            let path_str = core::str::from_utf8(&path[..len]).map_err(|_| missing(invalid))?;
+            let file = std::fs::File::open(path_str).map_err(io_error)?;
+            let size = usize::try_from(file.metadata().map_err(io_error)?.len()).map_err(|_| missing(invalid))?;
+            (file, size, 8)
+        };
+        if size == 0 || isize::try_from(size).is_err() {
+            return Err(missing(invalid));
+        }
+        scratch.clear();
+        scratch.try_reserve_exact(size).map_err(|_| missing(no_mem))?;
+        scratch.resize(size, 0);
+        #[cfg(unix)]
+        {
             let mut filled = 0usize;
-            let mut read_err = 0i32;
             while filled < size {
-                match io::read(fd.fd(), &mut scratch[filled..size]) {
-                    Ok(0) => {
-                        read_err = i32::from(Errno::Io.raw());
-                        break;
-                    }
+                match blaze_sys::posix::io::read(fd.fd(), &mut scratch[filled..]) {
+                    Ok(0) => return Err(missing(i32::from(blaze_sys::Errno::Io.raw()))),
                     Ok(n) => filled += n,
-                    Err(Errno::Intr) => continue,
-                    Err(err) => {
-                        read_err = i32::from(err.raw());
-                        break;
-                    }
+                    Err(blaze_sys::Errno::Intr) => continue,
+                    Err(err) => return Err(missing(i32::from(err.raw()))),
                 }
             }
-            drop(fd);
-            if filled != size {
-                return Err(missing(read_err));
-            }
-            let got = blaze_blake3::hash(scratch.as_slice());
-            if got != id.0 {
-                return Err(RunModeError::Hash { record: id, got });
-            }
-            Ok(scratch.as_slice())
         }
         #[cfg(target_os = "windows")]
         {
             use std::io::Read as _;
-
-            let mut path = [0u8; PATH_MOST];
-            let len = crate::native_lib::record_path(self.path, id, &mut path)?;
-            let missing = |errno| RunModeError::Missing { record: id, errno };
-            let path_str = core::str::from_utf8(&path[..len]).map_err(|_| missing(87))?;
-            let mut file = std::fs::File::open(path_str)
-                .map_err(|err| missing(err.raw_os_error().unwrap_or(2)))?;
-            let size = file
-                .metadata()
-                .ok()
-                .and_then(|meta| usize::try_from(meta.len()).ok())
-                .unwrap_or(0);
-            if size == 0 {
-                return Err(missing(87));
-            }
-            scratch.clear();
-            scratch.reserve(size);
-            file.read_to_end(scratch)
-                .map_err(|err| missing(err.raw_os_error().unwrap_or(2)))?;
-            if scratch.len() != size {
-                return Err(missing(29));
-            }
-            let got = blaze_blake3::hash(scratch.as_slice());
-            if got != id.0 {
-                return Err(RunModeError::Hash { record: id, got });
-            }
-            Ok(scratch.as_slice())
+            file.read_exact(scratch.as_mut_slice()).map_err(io_error)?;
         }
+        let got = blaze_blake3::hash(scratch.as_slice());
+        if got != id.0 {
+            return Err(RunModeError::Hash { record: id, got });
+        }
+        Ok(scratch.as_slice())
     }
 }
 
@@ -3586,10 +3534,10 @@ impl Layout {
     }
 }
 
-/// O(1) append-only table mapping external C [`CodeSymbol`] digests to their word-table index in
-/// `Layout::outside` (replaces O(N^2) `binary_search` + `insert_shift`, Rule 16, Rule 54).
+/// Cache each binding with its word address so a lookup never has to dereference
+/// an address in the guest mapping.
 struct OutsideSymbolTable<'a> {
-    by_symbol: HashIndexMap<'a, u32>,
+    by_symbol: HashIndexMap<'a, Outside>,
 }
 
 impl<'a> OutsideSymbolTable<'a> {
@@ -3597,7 +3545,7 @@ impl<'a> OutsideSymbolTable<'a> {
         Self { by_symbol: HashIndexMap::new_in(alloc) }
     }
 
-    fn get(&self, symbol: CodeSymbol) -> Option<u32> {
+    fn get(&self, symbol: CodeSymbol) -> Option<Outside> {
         self.by_symbol.get(&symbol.0).copied()
     }
 
@@ -3613,8 +3561,8 @@ impl<'a> OutsideSymbolTable<'a> {
         Ok(count)
     }
 
-    fn insert(&mut self, symbol: CodeSymbol, index: u32) {
-        self.by_symbol.insert(symbol.0, index);
+    fn insert(&mut self, symbol: CodeSymbol, bound: Outside) {
+        self.by_symbol.insert(symbol.0, bound);
     }
 }
 
@@ -3773,6 +3721,10 @@ pub struct NativeMemory<'a, B: Bind> {
     /// How a C name the program does not define is bound: [`Dlsym`] or [`Table`].
     bind: B,
     code: BatchedCode<'a>,
+    /// One bit per emitted thunk. Flush its pending batch before use.
+    emitted_thunks: Guarded<'a, cap::Vec<u64>>,
+    pending_gates: Guarded<'a, cap::Vec<u64>>,
+    tls_writes: Option<thread_locals::TlsWrites>,
     #[cfg(target_os = "linux")]
     sealed_slots: usize,
     layout: Layout,
@@ -3881,8 +3833,6 @@ impl<'a, B: Bind> NativeMemory<'a, B> {
         #[cfg(not(unix))]
         let mut code = crate::sys::Code::map(layout.whole).map_err(RunModeError::Sys)?;
         let base = code.base();
-        #[cfg(unix)]
-        crate::poll::use_reserved_poll_page(code.data_base(), page).map_err(RunModeError::Sys)?;
         let shared = crate::table::Shared::new(
             MOST_SLOTS,
             base + layout.words,
@@ -3938,14 +3888,18 @@ impl<'a, B: Bind> NativeMemory<'a, B> {
                 at(layout.whole),
             ],
         };
-        // SAFETY: once a process, here, on the control thread, before the entry's stub is
-        // written and so before any program code runs.
+        // SAFETY: each control thread supplies its live mapping before the run's
+        // entry stub is written. On Unix install serializes control threads and
+        // keeps the original process-lifetime handler chain across runs.
         unsafe { fault_report::install(regions) }?;
         let data_base = map_data()?;
         let batched_code = BatchedCode::new(code, alloc);
         Ok(NativeMemory {
             bind,
             code: batched_code,
+            emitted_thunks: guard(cap::Vec::new(), alloc),
+            pending_gates: guard(cap::Vec::new(), alloc),
+            tls_writes: None,
             #[cfg(target_os = "linux")]
             sealed_slots: 0,
             layout,
@@ -4018,6 +3972,35 @@ impl<'a, B: Bind> NativeMemory<'a, B> {
         self.base + offset as u64
     }
 
+    fn slot_index(slot: SlotId) -> Result<usize, RunModeError> {
+        if slot.0 >= MOST_SLOTS {
+            return Err(RunModeError::SlotPast { slot: Slot(slot.0), most: MOST_SLOTS });
+        }
+        Ok(slot.index())
+    }
+
+    /// The mapping also holds slot tables and unallocated space. Check the
+    /// cursor of the particular region before converting a run address.
+    fn reserved_offset(&self, at: u64, len: usize, region: Region) -> Result<usize, RunModeError> {
+        let (start, end) = match region {
+            Region::Area => (self.layout.area, self.next),
+            Region::Hot => (self.layout.hot, self.hot_next),
+        };
+        if at < self.at(start) || !at.checked_add(len as u64).is_some_and(|hi| hi <= self.at(end)) {
+            return Err(RunModeError::DataPast { at, len: len as u64 });
+        }
+        Ok(self.offset(at))
+    }
+
+    fn note_thunk(&mut self, index: usize) {
+        let (bits, alloc) = self.emitted_thunks.get_mut();
+        let word = index / 64;
+        if bits.len() <= word {
+            with alloc = *alloc { bits.resize(word + 1, 0); }
+        }
+        bits[word] |= 1u64 << (index % 64);
+    }
+
     fn count_stub_at(&self, slot: SlotId) -> Option<u64> {
         let &index = self.count_index.get().0.get(slot.index())?;
         self.count_stubs.get().0.get(index as usize).map(|row| row.stub_at)
@@ -4069,15 +4052,13 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
         if slot.index() < self.sealed_slots {
             return Err(RunModeError::BootImage { why: "attempted to rewrite a sealed BZEX01 slot" });
         }
-        if slot.0 >= MOST_SLOTS {
-            return Err(RunModeError::SlotPast { slot: Slot(slot.0), most: MOST_SLOTS });
-        }
-        let stub_off = self.layout.stubs + crate::arch::STUB_HEAD + slot.index() * crate::arch::STUB;
-        let thunk_off = self.layout.thunks + slot.index() * crate::arch::THUNK;
+        let index = Self::slot_index(slot)?;
+        let stub_off = self.layout.stubs + crate::arch::STUB_HEAD + index * crate::arch::STUB;
+        let thunk_off = self.layout.thunks + index * crate::arch::THUNK;
         let stub_addr = self.at(stub_off);
         let thunk_addr = self.at(thunk_off);
-        let addr_word_off = self.layout.address_words + slot.index() * 8;
-        let call_word_off = self.layout.words + slot.index() * 8;
+        let addr_word_off = self.layout.address_words + index * 8;
+        let call_word_off = self.layout.words + index * 8;
         let stub = crate::arch::stub(slot.0).map_err(RunModeError::Reach)?;
         let thunk = crate::arch::thunk(thunk_addr, self.word(slot)).map_err(RunModeError::Reach)?;
         let standalone = self.code.batch_depth == 0;
@@ -4091,6 +4072,7 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
             // words wait for the stub and thunk to finish cache maintenance.
             self.code.stage_word(call_word_off, stub_addr).map_err(RunModeError::Sys)?;
             self.code.stage_word(addr_word_off, thunk_addr).map_err(RunModeError::Sys)?;
+            self.note_thunk(index);
             Ok(())
         })();
         if standalone {
@@ -4116,8 +4098,8 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
     }
 
     fn outside(&mut self, record: RecordId, symbol: CodeSymbol, name: &str, weak: bool) -> Result<Outside, RunModeError> {
-        let index = match self.outside.get(symbol) {
-            Some(at) => at,
+        let bound = match self.outside.get(symbol) {
+            Some(bound) => bound,
             None => {
                 let count = self.outside.next_index()?;
                 let refused = |why| RunModeError::Outside { record, symbol, name: CName::new(name), why };
@@ -4144,29 +4126,46 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
                 // 2. Otherwise, a run with its native library binds through the library handle;
                 //    without one, through the run's strategy (`Dlsym` or `Table`).
                 //    For `Space::WeakOutside` (`weak == true`), a missing symbol resolves to 0.
-                let address = match self.bind.intercept(name) {
-                    Some(addr) => match (name, self.natives.as_ref().and_then(crate::native_lib::DlNatives::base)) {
-                        ("__dso_handle", Some(native_base)) => native_base,
-                        (_, None) | (_, Some(_)) => addr,
-                    },
-                    None => match self.natives.as_mut() {
-                        Some(natives) => crate::native_lib::bind(Some(natives), record, symbol, name, weak)?,
-                        None => match self.bind.address(name, cname) {
-                            Ok(addr) => addr,
-                            Err(bind::BindError::NotFound) if weak => 0,
-                            Err(err) => return Err(refused(err.reason())),
+                #[cfg(unix)]
+                let reserved_poll = if name == "blaze_poll_page" {
+                    let page = crate::sys::page().map_err(RunModeError::Sys)?;
+                    match crate::poll::use_reserved_poll_page(self.code.code.data_base(), page) {
+                        Ok(addr) => Some(addr),
+                        Err(err) if err.errno == i32::from(blaze_sys::Errno::Busy.raw()) => {
+                            Some(crate::poll::poll_page_addr())
+                        }
+                        Err(err) => return Err(RunModeError::Sys(err)),
+                    }
+                } else {
+                    None
+                };
+                #[cfg(not(unix))]
+                let reserved_poll: Option<u64> = None;
+                let address = match reserved_poll {
+                    Some(addr) => addr,
+                    None => match self.bind.intercept(name) {
+                        Some(addr) => match (name, self.natives.as_ref().and_then(crate::native_lib::DlNatives::base)) {
+                            ("__dso_handle", Some(native_base)) => native_base,
+                            (_, None) | (_, Some(_)) => addr,
+                        },
+                        None => match self.natives.as_mut() {
+                            Some(natives) => crate::native_lib::bind(Some(natives), record, symbol, name, weak)?,
+                            None => match self.bind.address(name, cname) {
+                                Ok(addr) => addr,
+                                Err(bind::BindError::NotFound) if weak => 0,
+                                Err(err) => return Err(refused(err.reason())),
+                            },
                         },
                     },
                 };
-                self.code.store_word(self.layout.outside + count as usize * 8, address).map_err(RunModeError::Sys)?;
-                self.outside.insert(symbol, count);
-                count
+                let offset = self.layout.outside + count as usize * 8;
+                self.code.store_word(offset, address).map_err(RunModeError::Sys)?;
+                let bound = Outside { word: self.at(offset), value: address };
+                self.outside.insert(symbol, bound);
+                bound
             }
         };
-        let word = self.at(self.layout.outside + index as usize * 8);
-        // SAFETY: the word stored above, in a mapping never unmapped; only this thread writes it.
-        let value = unsafe { (word as *const u64).read() };
-        if !weak && value == 0 {
+        if !weak && bound.value == 0 {
             return Err(RunModeError::Outside {
                 record,
                 symbol,
@@ -4174,7 +4173,7 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
                 why: bind::BindError::NotFound.reason(),
             });
         }
-        Ok(Outside { word, value })
+        Ok(bound)
     }
 
     fn reserve_hot(&mut self, len: usize, align: usize) -> Result<u64, RunModeError> {
@@ -4192,18 +4191,23 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
     }
 
     fn carry(&mut self, step: Step, placing: &Placing<'_>) -> Result<(), RunModeError> {
+        Self::slot_index(placing.slot)?;
+        let region = if placing.code_at >= self.at(self.layout.hot) { Region::Hot } else { Region::Area };
+        let code_off = self.reserved_offset(placing.code_at, placing.code.len(), region)?;
+        let relro_off = self.reserved_offset(placing.relro_at, placing.relro.len(), Region::Area)?;
+        let entry = match placing.entry {
+            Some((at, bytes, _)) => Some((self.reserved_offset(at, bytes.len(), Region::Area)?, bytes)),
+            None => None,
+        };
         match step {
             Step::Copy => {
                 // Stage executable code into `BatchedCode` (0 per-helper flush; coalesced with
                 // any adjacent observe stub and flushed together in `Step::Flush`).
-                let code_off = self.offset(placing.code_at);
-                let relro_off = self.offset(placing.relro_at);
                 self.code.stage_exec(code_off, placing.code).map_err(RunModeError::Sys)?;
                 // `relro` and `.eh_frame` are read-only data (never executed), so they need no
                 // per-write instruction-cache invalidation (`copy_data`).
                 self.code.copy_data(relro_off, placing.relro).map_err(RunModeError::Sys)?;
-                if let Some((at, bytes, _)) = placing.entry {
-                    let entry_off = self.offset(at);
+                if let Some((entry_off, bytes)) = entry {
                     self.code.copy_data(entry_off, bytes).map_err(RunModeError::Sys)?;
                 }
             }
@@ -4212,15 +4216,15 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
             }
             Step::Register => {
                 if let Some(span) = personality::span_of(placing) {
-                    // SAFETY: `Writer::add`'s contract: the entry's bytes, made by eh.rs for
-                    // `span.eh_at` and the code at `span.code_lo`, were copied to `eh_at`
-                    // (Step::Copy) and the code to `code_lo` before this step. Both stay in
-                    // the run's process-lifetime Code mapping through registry teardown.
+                    // SAFETY: only the run's placement paths build Placing, with eh.rs
+                    // bytes for this code and entry address. Copy and Flush precede
+                    // Register. Both checked ranges stay in this run's Code mapping
+                    // unchanged through registry teardown.
                     unsafe { self.unwind.add(span) }.map_err(RunModeError::Unwinder)?;
                 }
             }
             Step::Store => {
-                self.code.store_word(self.layout.words + placing.slot.index() * 8, placing.code_at).map_err(RunModeError::Sys)?;
+                self.store_slot_word(placing.slot, placing.code_at)?;
             }
         }
         Ok(())
@@ -4245,7 +4249,7 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
         match room {
             // Through the write view (read-only data in the run view, never executed: no icache flush).
             Room::Code => {
-                let off = self.offset(at);
+                let off = self.reserved_offset(at, bytes.len(), Region::Area)?;
                 self.code.copy_data(off, bytes).map_err(RunModeError::Sys)?;
             }
             Room::Data => {
@@ -4265,13 +4269,50 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
     }
 
     fn thread_key(&mut self, ender: u64) -> Result<ThreadKey, RunModeError> {
+        self.pending_thread_key(ender).map(PendingThreadKey::release)
+    }
+
+    fn pending_thread_key(&mut self, ender: u64) -> Result<PendingThreadKey, RunModeError> {
+        let stride = crate::arch::THUNK as u64;
+        let offset = ender.checked_sub(self.at(self.layout.thunks))
+            .filter(|off| *off < u64::from(MOST_SLOTS) * stride && *off % stride == 0)
+            .ok_or(RunModeError::NotBuilt { what: "a thread-local ender outside the run's thunk table" })?;
+        self.code.flush_staged().map_err(RunModeError::Sys)?;
+        let index = (offset / stride) as usize;
+        let word = self.emitted_thunks.get().0.get(index / 64);
+        if !word.is_some_and(|bits| *bits & (1u64 << (index % 64)) != 0) {
+            return Err(RunModeError::NotBuilt { what: "an unpublished thread-local ender thunk" });
+        }
         thread_locals::native_thread_key(ender)
     }
 
+    fn reserve_tls_descriptor(&mut self) -> Result<u64, RunModeError> {
+        let at = self.reserve(thread_locals::DESCRIPTOR_LEN, 16)?;
+        self.tls_writes = Some(thread_locals::TlsWrites::new(at));
+        Ok(at)
+    }
+
+    fn reserve_tls_index(&mut self) -> Result<u64, RunModeError> {
+        let word = self.reserve(8, 8)?;
+        self.tls_writes.as_mut().ok_or(RunModeError::NotBuilt {
+            what: "a TLS index without a descriptor",
+        })?.begin(word)?;
+        Ok(word)
+    }
+
     fn write(&mut self, at: u64, bytes: &[u8]) -> Result<(), RunModeError> {
-        // Through the write view: read-only data in the run view (TLS descriptor/index words), never executed.
-        let off = self.offset(at);
-        self.code.copy_data(off, bytes).map_err(RunModeError::Sys)
+        let off = self.reserved_offset(at, bytes.len(), Region::Area)?;
+        let writes = self.tls_writes.as_mut().ok_or(RunModeError::DataPast { at, len: bytes.len() as u64 })?;
+        let next = writes.validate(at, bytes)?;
+        // A descriptor row is private until its count advances. Publish the
+        // count and index as aligned atomic words, including on a live run.
+        if let Ok(word) = <[u8; 8]>::try_from(bytes) {
+            self.code.store_word(off, u64::from_ne_bytes(word)).map_err(RunModeError::Sys)?;
+        } else {
+            self.code.copy_data(off, bytes).map_err(RunModeError::Sys)?;
+        }
+        *writes = next;
+        Ok(())
     }
 
     fn note(&mut self, row: fault_report::Row) {
@@ -4279,6 +4320,7 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
     }
 
     fn ensure_observe_stub(&mut self, slot: SlotId, kind: ObserveKind) -> Result<u64, RunModeError> {
+        Self::slot_index(slot)?;
         if kind == ObserveKind::Count {
             if let Some(addr) = self.count_stub_at(slot) {
                 return Ok(addr);
@@ -4364,6 +4406,7 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
             }
             let mut need_new = 0usize;
             for &(slot, _) in slots {
+                Self::slot_index(slot)?;
                 if self.count_stub_at(slot).is_none() {
                     need_new += 1;
                 }
@@ -4375,37 +4418,59 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
                 return Ok(());
             }
             let counter_size = core::mem::size_of::<crate::observe::Counter>();
-            let counters_base = self.reserve_data(need_new * counter_size, 16)?;
-            let stubs_base = self.reserve(need_new * crate::observe::COUNT_STUB, 8)?;
+            let counter_bytes = need_new.checked_mul(counter_size)
+                .ok_or(RunModeError::DataFull { want: u64::MAX, left: DATA_BYTES.saturating_sub(self.data_next) as u64 })?;
+            let stub_bytes_len = need_new.checked_mul(crate::observe::COUNT_STUB)
+                .ok_or(RunModeError::AreaFull { want: u64::MAX, left: self.layout.hot.saturating_sub(self.next) as u64 })?;
+            let counters_base = self.reserve_data(counter_bytes, 16)?;
+            let stubs_base = self.reserve(stub_bytes_len, 8)?;
             let stubs_off = self.offset(stubs_base);
             let initial = crate::observe::Counter::new(self.tier_up_threshold);
             let mut alloc_i = 0usize;
             for &(slot, body) in slots {
-                if let Some(existing) = self.count_stub_at(slot) {
-                    out_addrs.push(existing);
+                if self.count_stub_at(slot).is_some() {
                     continue;
                 }
                 let counter_at = counters_base + (alloc_i * counter_size) as u64;
                 let counter_ptr = usize::try_from(counter_at)
                     .map_err(|_| RunModeError::DataPast { at: counter_at, len: counter_size as u64 })?
                     as *mut crate::observe::Counter;
-                // SAFETY: `counter_at` is 16-byte aligned inside `data_base..data_base + DATA_BYTES`
-                // allocated via `reserve_data`, unaliased until published below.
+                // SAFETY: alloc_i advances once per new slot, hence is below
+                // need_new. The checked slab holds that many 16-byte counters
+                // at 16-byte alignment. Each is private until stub publication.
                 unsafe { core::ptr::write(counter_ptr, initial) };
                 let at = stubs_base + (alloc_i * crate::observe::COUNT_STUB) as u64;
                 let stub_bytes = crate::observe::count(at, counter_at, body).map_err(RunModeError::Reach)?;
                 let off = stubs_off + alloc_i * crate::observe::COUNT_STUB;
                 self.code.copy_data(off, &stub_bytes).map_err(RunModeError::Sys)?;
-                self.register_count_stub(slot, at, counter_at);
-                out_addrs.push(at);
                 alloc_i += 1;
             }
             // ONE batched `CodePatchBatch` flush for the entire pre-armed count-stub slab.
             let mut batch = self.code.begin_patch_batch();
             batch
-                .record_exec_range(stubs_off, need_new * crate::observe::COUNT_STUB)
+                .record_exec_range(stubs_off, stub_bytes_len)
                 .map_err(RunModeError::Sys)?;
             let _ = batch.finish().map_err(RunModeError::Sys)?;
+            // Replay the same allocation order only after the whole slab is
+            // executable. A repeated new slot consumed a slab entry each time
+            // but always returns the first registered stub.
+            let previous = self.count_stubs.get().0.len();
+            let mut next = 0usize;
+            for &(slot, _) in slots {
+                let row = self.count_index.get().0.get(slot.index()).copied().unwrap_or(NONE);
+                if row != NONE {
+                    out_addrs.push(self.count_stubs.get().0[row as usize].stub_at);
+                    if row as usize >= previous {
+                        next += 1;
+                    }
+                } else {
+                    let at = stubs_base + (next * crate::observe::COUNT_STUB) as u64;
+                    let counter_at = counters_base + (next * counter_size) as u64;
+                    self.register_count_stub(slot, at, counter_at);
+                    out_addrs.push(at);
+                    next += 1;
+                }
+            }
             Ok(())
         }
         #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
@@ -4416,6 +4481,8 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
     }
 
     fn store_body_word(&mut self, slot: SlotId, body: u64) -> Result<(), RunModeError> {
+        Self::slot_index(slot)?;
+        self.code.flush_staged().map_err(RunModeError::Sys)?;
         #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
         {
             if let Some(at) = self.count_stub_at(slot) {
@@ -4440,7 +4507,9 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
     }
 
     fn store_slot_word(&mut self, slot: SlotId, target: u64) -> Result<(), RunModeError> {
-        self.code.store_word(self.layout.words + slot.index() * 8, target).map_err(RunModeError::Sys)
+        let index = Self::slot_index(slot)?;
+        self.code.flush_staged().map_err(RunModeError::Sys)?;
+        self.code.store_word(self.layout.words + index * 8, target).map_err(RunModeError::Sys)
     }
 
     fn set_count_threshold(&mut self, threshold: u32) {
@@ -4506,12 +4575,22 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
             out_entries.push(entry_at);
         }
         let _ = batch.finish().map_err(RunModeError::Sys)?;
+        let (gates, storage) = self.pending_gates.get_mut();
+        with alloc = *storage { gates.push(gate_at); }
         Ok(gate_at)
     }
 
     fn commit_gate(&mut self, gate_at: u64) -> Result<(), RunModeError> {
-        let gate_off = self.offset(gate_at);
-        self.code.store_word(gate_off, 1).map_err(RunModeError::Sys)
+        let gate_off = self.reserved_offset(gate_at, 8, Region::Area)?;
+        if gate_at % crate::arch::GATE_ALIGN != 0 {
+            return Err(RunModeError::NotBuilt { what: "an unaligned hot-patch gate flag" });
+        }
+        let (gates, _) = self.pending_gates.get_mut();
+        let index = gates.iter().position(|&flag| flag == gate_at)
+            .ok_or(RunModeError::DataPast { at: gate_at, len: 8 })?;
+        self.code.store_word(gate_off, 1).map_err(RunModeError::Sys)?;
+        gates.remove_swap(index);
+        Ok(())
     }
 
     fn publish_hot_blob(&mut self, asset_id: u64, bytes: &[u8]) -> Result<u64, RunModeError> {
@@ -4823,8 +4902,10 @@ pub fn run<S: RecordSource + RecordFiles + Sync, B: Bind + Send>(
             handed: Handed,
             argv: *const *const core::ffi::c_char,
         }
-        // SAFETY: `handed` (`HostTableAt`) and `argv` (process-lifetime leaked argv) remain live
-        // and immutable while the outer thread blocks in `join()` inside `thread::scope`.
+        // SAFETY: The scoped thread joins before the host can drop its table. HostTableAt
+        // permits callbacks there. Only the guest accesses the leaked process arguments
+        // after transfer, with initializers before main. Unit may carry a null argv.
+        // ComptimeArgs permits shared reads and its entry stays on the installing thread.
         unsafe impl Send for SendEntry {}
 
         let shared_ref = &shared;
@@ -4930,9 +5011,11 @@ pub(crate) fn process_args() -> (core::ffi::c_int, *const *const core::ffi::c_ch
             Err(_) => stop_with(format_args!("blaze: an argument of this process has a NUL in it")),
         }
     }
+    let argc = c_int::try_from(args.len())
+        .unwrap_or_else(|_| stop_with(format_args!("blaze: {} arguments exceed C argc", args.len())));
     args.push(core::ptr::null());
-    let argc = c_int::try_from(args.len() - 1).unwrap_or(c_int::MAX);
-    let argv = args.leak().as_ptr();
+    // C main may modify the array. Preserve write access through the const ABI view.
+    let argv = args.leak().as_mut_ptr().cast_const();
     (argc, argv)
 }
 
@@ -4983,8 +5066,10 @@ fn call_entry_with(thunk: u64, handed: Handed, argc: core::ffi::c_int, argv: *co
         status: i32,
     }
 
-    // SAFETY: `data` points to the live `State` local in `call_entry` and is called once.
+    // SAFETY: The intrinsic must pass the original, exclusively borrowed State pointer.
     unsafe fn do_call(data: *mut State) {
+        // SAFETY: call_entry_with passes its aligned, initialized local to this single
+        // synchronous callback and does not access it until catch_unwind returns.
         let state = unsafe { &mut *data };
         state.status = match state.call {
             Call::Hosted { entry, table } => entry(table),
@@ -4996,12 +5081,13 @@ fn call_entry_with(thunk: u64, handed: Handed, argc: core::ffi::c_int, argv: *co
         };
     }
 
-    // `catch_unwind` requires `catch_fn` never to unwind; leaving the guest exception object
-    // untouched avoids both host `__rust_panic_cleanup` (foreign `CANARY`) and
-    // `_Unwind_DeleteException` (guest `__rust_drop_panic`).
+    // SAFETY: This empty callback cannot unwind or dereference either pointer.
+    // Leaving the exception untouched avoids host `__rust_panic_cleanup` (foreign
+    // `CANARY`) and `_Unwind_DeleteException` (guest `__rust_drop_panic`).
     unsafe fn do_catch(_data: *mut State, _exception: *mut u8) {}
 
-    let entry_addr = thunk as usize;
+    let entry_addr = usize::try_from(thunk).expect("entry thunk must fit a native pointer");
+    let entry_addr = core::num::NonZeroUsize::new(entry_addr).expect("null guest entry thunk");
     let call = match handed {
         Handed::Hosted(table) => {
             // SAFETY: `thunk` is the entry slot's thunk, in a mapping never unmapped (or, in a
@@ -5020,7 +5106,8 @@ fn call_entry_with(thunk: u64, handed: Handed, argc: core::ffi::c_int, argv: *co
             Call::Unit { entry }
         }
         Handed::CMain => {
-            // SAFETY: as above, for `extern "C-unwind" fn(c_int, *const *const c_char) -> c_int`.
+            // SAFETY: The live entry thunk targets C main with this signature.
+            // process_args supplies argc writable strings and a trailing null pointer.
             let entry: extern "C-unwind" fn(c_int, *const *const c_char) -> c_int =
                 unsafe { core::mem::transmute(entry_addr) };
             Call::Main { entry, argc, argv }
@@ -5046,24 +5133,35 @@ fn call_entry_with(thunk: u64, handed: Handed, argc: core::ffi::c_int, argv: *co
 static THREAD_EVENTS: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(unix)]
-pub use crate::bundle_mmap::{BundleStamp, BundleVerifyOutcome, MmapBundleSlice};
+pub use crate::bundle_mmap::{BundleStamp, BundleVerifyOutcome};
 
-/// Own the authenticated bytes. A boot marker alone cannot pin a private
-/// mapping against later writes to its backing file.
+/// The launcher passes the mapping and proof separately. Share ownership of
+/// the immutable snapshot so the proof pins the exact bytes it authenticated.
 #[cfg(unix)]
-pub struct VerifiedBundleProof(std::boxed::Box<[u8]>);
+pub struct MmapBundleSlice(std::rc::Rc<crate::bundle_mmap::MmapBundleSlice>);
+
+#[cfg(unix)]
+impl MmapBundleSlice {
+    pub fn map_fd(fd: blaze_sys::Fd, offset: u64, len: usize, page: usize) -> Result<Self, blaze_sys::Errno> {
+        let mapping = crate::bundle_mmap::MmapBundleSlice::map_fd(fd, offset, len, page)?;
+        Ok(Self(std::rc::Rc::new(mapping)))
+    }
+}
+
+#[cfg(unix)]
+impl core::ops::Deref for MmapBundleSlice {
+    type Target = crate::bundle_mmap::MmapBundleSlice;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+#[cfg(unix)]
+pub struct VerifiedBundleProof(std::rc::Rc<crate::bundle_mmap::MmapBundleSlice>);
 
 #[cfg(unix)]
 impl VerifiedBundleProof {
-    fn snapshot(
-        payload: &[u8],
-        trailer: &blaze_export::bundle::Trailer,
-    ) -> Result<Self, blaze_export::bundle::BundleError> {
-        let bytes = std::boxed::Box::<[u8]>::from(payload);
-        trailer.verify(&bytes)?;
-        Ok(Self(bytes))
-    }
-
     /// The outcome describes only the boot marker. Even on a marker hit we
     /// authenticate the exact snapshot consumed by entry and native loading.
     pub fn verify_or_reuse_boot_marker(
@@ -5076,11 +5174,18 @@ impl VerifiedBundleProof {
         let (_, outcome) = crate::bundle_mmap::VerifiedBundleProof::verify_or_reuse_boot_marker(
             slice, trailer, stamp, cache_dir, force_verify,
         )?;
-        Ok((Self::snapshot(slice.as_bytes(), trailer)?, outcome))
+        // Both hashed outcomes already checked this immutable mapping.
+        if outcome == BundleVerifyOutcome::ReusedBootMarker {
+            trailer.verify(slice.as_bytes())?;
+        }
+        Ok((Self(std::rc::Rc::clone(&slice.0)), outcome))
     }
 
-    fn archive(&self) -> Result<blaze_launch::bundle_archive::BundleArchiveView<'_>, RunModeError> {
-        blaze_launch::bundle_archive::BundleArchiveView::decode(&self.0)
+    fn archive(&self, bundle: &MmapBundleSlice) -> Result<blaze_launch::bundle_archive::BundleArchiveView<'_>, RunModeError> {
+        if !std::rc::Rc::ptr_eq(&self.0, &bundle.0) {
+            return Err(RunModeError::BootImage { why: "bundle mapping differs from verified snapshot" });
+        }
+        blaze_launch::bundle_archive::BundleArchiveView::decode(self.0.as_bytes())
             .map_err(RunModeError::BundleArchive)
     }
 }
@@ -5120,8 +5225,8 @@ impl ImageLoadMode {
 ///
 /// The launcher retains the mapping until handoff. Only the snapshot is trusted.
 #[cfg(unix)]
-pub fn bundle_start(_bundle: &MmapBundleSlice, proof: &VerifiedBundleProof) -> Result<Start, RunModeError> {
-    bundle_entry(proof.archive()?.boot_image())
+pub fn bundle_start(bundle: &MmapBundleSlice, proof: &VerifiedBundleProof) -> Result<Start, RunModeError> {
+    bundle_entry(proof.archive(bundle)?.boot_image())
 }
 
 #[cfg(unix)]
@@ -5171,8 +5276,8 @@ pub fn run_bundle(
             return Err(RunModeError::BootImage { why: "BZEX01 entry calling convention disagrees with arguments" });
         }
     };
+    let archive = proof.archive(&bundle)?;
     drop(bundle);
-    let archive = proof.archive()?;
     let boot = archive.boot_image();
     let view = crate::bzex::BzexView::verify(boot).map_err(boot_image_rt::map_bzex_err)?;
     if bundle_entry(boot)? != start {
@@ -5264,8 +5369,9 @@ fn exit_guest(status: i32) -> ! {
     // Keep every code mapping live while C exit runs the guest's atexit handlers.
     #[cfg(target_os = "macos")]
     blaze_sys::posix::signal::exit(status);
-    // SAFETY: Ends the process as a C program's return from main does.
     #[cfg(target_os = "linux")]
+    // SAFETY: C exit accepts any int. The entry thread retains guest code and runtime
+    // state for atexit handlers until exit terminates the process without returning.
     unsafe { blaze_sys::posix::signal::exit(status) }
 }
 
@@ -5871,7 +5977,7 @@ fn load_lazy_native<S: RecordFiles, B: Bind>(
 pub use bind::ObservedBind;
 pub use bind::{Bind, BindError, Dlsym, LauncherOwn, Table, TableError};
 pub use received::SentRefused;
-pub use thread_locals::{ThreadKey, x86_64_hosted_root_offset_from_pt_tls};
+pub use thread_locals::{PendingThreadKey, ThreadKey, x86_64_hosted_root_offset_from_pt_tls};
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub use thread_locals::linux_aarch64_hosted_tls_root;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -5922,6 +6028,7 @@ mod osr_pin_tests {
             Ok(block)
         }
 
+        // SAFETY: callers must return a live Counting allocation with a fitting layout.
         unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
             self.live_bytes.set(self.live_bytes.get() - layout.size());
             // SAFETY: the caller returns a live block allocated above with this layout.
@@ -6417,7 +6524,7 @@ mod weak_outside_tests {
         for ([count, vector], (argc, argv)) in getters.into_iter().zip(guests) {
             // SAFETY: both getters are executable C leaf functions returning cell pointers.
             let get_count: extern "C" fn() -> *mut i32 = unsafe { core::mem::transmute(count) };
-            // SAFETY: same as above, with argv's cell type.
+            // SAFETY: the flushed _NSGetArgv leaf returns the address of the guest argv cell.
             let get_vector: extern "C" fn() -> *mut *const *const core::ffi::c_char =
                 unsafe { core::mem::transmute(vector) };
             // SAFETY: both Shared values remain in place above, and only this thread accesses them.
@@ -6473,7 +6580,7 @@ mod weak_outside_tests {
             panic!("weak missing symbol must bind to 0");
         };
         assert_eq!(weak_missing.value, 0);
-        // SAFETY: `weak_missing.word` is the live outside import word slot inside `memory`.
+        // SAFETY: outside initialized this aligned eight-byte slot in the live mapping.
         let word_val = unsafe { (weak_missing.word as *const u64).read() };
         assert_eq!(word_val, 0);
 
@@ -6489,7 +6596,7 @@ mod weak_outside_tests {
             panic!("weak present symbol must bind to its real address");
         };
         assert_eq!(weak_present.value, PRESENT_ADDR);
-        // SAFETY: `weak_present.word` is the live outside import word slot inside `memory`.
+        // SAFETY: outside initialized this aligned eight-byte slot in the live mapping.
         let present_word_val = unsafe { (weak_present.word as *const u64).read() };
         assert_eq!(present_word_val, PRESENT_ADDR);
 
@@ -6545,6 +6652,7 @@ mod weak_outside_tests {
         use super::{Dlsym, Event, LauncherOwn, cap, guard};
         use blaze_launch::wire::run::Down;
 
+        // SAFETY: glibc exports __cxa_finalize with one opaque DSO pointer and no return value.
         unsafe extern "C" {
             fn __cxa_finalize(dso_handle: *mut c_void);
         }
@@ -6641,14 +6749,16 @@ mod weak_outside_tests {
         assert_ne!(so_dso.value, jit_dso.value);
 
         static FINALIZED: AtomicUsize = AtomicUsize::new(0);
-        unsafe extern "C" fn on_exit() {
+        extern "C" fn on_exit(_arg: *mut c_void) {
             FINALIZED.fetch_add(1, Ordering::SeqCst);
         }
         let so_atexit = so_mem.outside(rec_id, atexit_sym, "atexit", false).expect("guest atexit");
-        // SAFETY: `so_atexit.value` is the guest `.so`'s synthesized `atexit` stub.
-        let atexit_fn: unsafe extern "C" fn(unsafe extern "C" fn()) -> core::ffi::c_int =
+        // SAFETY: the live guest stub forwards the callback unchanged to __cxa_atexit,
+        // which invokes it with a null context pointer during finalization.
+        let atexit_fn: unsafe extern "C" fn(Option<unsafe extern "C" fn(*mut c_void)>) -> core::ffi::c_int =
             unsafe { core::mem::transmute(so_atexit.value as usize) };
-        assert_eq!(unsafe { atexit_fn(on_exit) }, 0);
+        // SAFETY: on_exit accepts a null context and only touches a process-lifetime atomic.
+        assert_eq!(unsafe { atexit_fn(Some(on_exit)) }, 0);
         assert_eq!(FINALIZED.load(Ordering::SeqCst), 0);
         // SAFETY: `so_dso.value` is the guest `.so`'s `__dso_handle`, matching what `so_atexit` passed.
         unsafe { __cxa_finalize(so_dso.value as usize as *mut c_void) };
@@ -6677,7 +6787,7 @@ mod weak_outside_tests {
     }
 }
 
-/// Runtime mmap loader for content-addressed `BZEX01` `WarmBootImage`s (`BLAZE_LAUNCH_IMAGE`).
+/// Runtime loader for content-addressed `BZEX01` `WarmBootImage`s (`BLAZE_LAUNCH_IMAGE`).
 ///
 /// Format invariants match `crates/blaze-cli/src/boot_image.rs` byte-for-byte.
 mod boot_image_rt {
@@ -6689,6 +6799,7 @@ mod boot_image_rt {
     };
 
     use crate::embed::BootImage;
+    #[cfg(windows)]
     use core::ptr::NonNull;
 
     pub(super) fn map_bzex_err(why: BzexError) -> RunModeError {
@@ -6719,7 +6830,11 @@ mod boot_image_rt {
 
     /// Keep the view alive through validation and installation, including early errors.
     struct MappedExtent {
+        #[cfg(unix)]
+        snapshot: crate::bundle_mmap::MmapBundleSlice,
+        #[cfg(windows)]
         base: NonNull<u8>,
+        #[cfg(windows)]
         len: usize,
         // Keep write sharing denied until after UnmapViewOfFile.
         #[cfg(windows)]
@@ -6728,20 +6843,21 @@ mod boot_image_rt {
 
     impl MappedExtent {
         fn bytes(&self) -> &[u8] {
-            // SAFETY: map_extent owns a readable, length-checked view. The store
-            // publishes closed, immutable files and replaces them only by rename.
-            // This borrow ends before the mapping can be dropped.
+            #[cfg(unix)]
+            {
+                self.snapshot.as_bytes()
+            }
+            #[cfg(windows)]
+            // SAFETY: map_image denies write sharing for the lifetime of this
+            // non-null readable view. Its checked length fits isize and the
+            // borrow ends before the view is unmapped.
             unsafe { core::slice::from_raw_parts(self.base.as_ptr(), self.len) }
         }
     }
 
+    #[cfg(windows)]
     impl Drop for MappedExtent {
         fn drop(&mut self) {
-            #[cfg(unix)]
-            // SAFETY: we own the original mapping and no borrows remain.
-            unsafe { blaze_sys::posix::io::munmap(self.base, self.len) }
-                .expect("unmap cached program extent");
-            #[cfg(windows)]
             // SAFETY: this is the original view base and no borrows remain.
             unsafe { blaze_sys::windows::memory::unmap_view(self.base.cast()) }
                 .expect("unmap cached program extent");
@@ -6773,8 +6889,7 @@ mod boot_image_rt {
         map_extent(options.open(name).map_err(|_| err("could not open the cached program"))?)
     }
 
-    /// Validate and map one handle. Bulk I/O's whole-file read-ahead would
-    /// prefetch the entire extent before the verifier touches the first byte.
+    /// Validate the opened inode and keep the verified bytes stable through installation.
     fn map_extent(file: std::fs::File) -> Result<MappedExtent, RunModeError> {
         let meta = file.metadata().map_err(|_| err("image metadata unavailable"))?;
         let size = usize::try_from(meta.len()).map_err(|_| err("image size overflow"))?;
@@ -6785,20 +6900,22 @@ mod boot_image_rt {
             return Err(err("cached program extent is writable"));
         }
         #[cfg(unix)]
-        let base = {
-            use blaze_sys::posix::io::{MapFlags, Prot, mmap};
-            use std::os::{fd::AsRawFd as _, unix::fs::MetadataExt as _};
+        {
+            use std::os::fd::AsRawFd as _;
+            use std::os::unix::fs::MetadataExt as _;
             if meta.mode() & 0o7777 != 0o444 {
                 return Err(err("cached program extent must have mode 0444"));
             }
-            let fd = blaze_sys::Fd::new(file.as_raw_fd());
-            // SAFETY: the kernel chooses a fresh range over the checked inode.
-            // No writable alias is retained by the immutable extent publisher.
-            unsafe { mmap(None, size, Prot::READ, MapFlags::PRIVATE, Some(fd), 0) }
-                .map_err(|_| err("could not map the cached program"))?
-        };
+            // chmod does not revoke existing writers. Snapshot before digest
+            // verification without moving the caller's shared file offset.
+            let page = crate::sys::page().map_err(RunModeError::Sys)?;
+            let snapshot = crate::bundle_mmap::MmapBundleSlice::map_fd(
+                blaze_sys::Fd::new(file.as_raw_fd()), 0, size, page,
+            ).map_err(|_| err("could not map cached program snapshot"))?;
+            Ok(MappedExtent { snapshot })
+        }
         #[cfg(windows)]
-        let base = {
+        {
             use blaze_sys::windows::{Handle, OwnedHandle, memory};
             use std::os::windows::io::AsRawHandle as _;
             let handle = Handle::from_raw(file.as_raw_handle());
@@ -6806,15 +6923,10 @@ mod boot_image_rt {
                 .map_err(|_| err("could not create cached program section"))?;
             // SAFETY: the new section handle is owned solely by this guard.
             let section = unsafe { OwnedHandle::from_raw(raw) };
-            memory::map_view_read_only(section.handle(), 0, size)
-                .map_err(|_| err("could not map the cached program"))?.cast::<u8>()
-        };
-        Ok(MappedExtent {
-            base,
-            len: size,
-            #[cfg(windows)]
-            _file: file,
-        })
+            let base = memory::map_view_read_only(section.handle(), 0, size)
+                .map_err(|_| err("could not map the cached program"))?.cast::<u8>();
+            Ok(MappedExtent { base, len: size, _file: file })
+        }
     }
 
     #[cfg(all(test, unix))]
@@ -7023,8 +7135,10 @@ mod boot_image_rt {
 
         prepare_native(memory)?;
         memory.ensure_data_committed(img.data_reserved_len)?;
-        // SAFETY: parse_image checked both reservations. TLS and subsequent
-        // allocations start past the immutable area. No guest has started.
+        // SAFETY: parse_image checked both reservations and the data prefix
+        // is committed. The source is disjoint and no guest has started.
+        // install excludes area fixup pages from replacement. TLS and later
+        // allocations start past the immutable area.
         let dirty = unsafe { image.install(&mut memory.code.code, memory.data_base as usize) }
             .map_err(RunModeError::Sys)?;
         memory.data_next = img.data_reserved_len;
@@ -7055,9 +7169,26 @@ mod boot_image_rt {
 
         let data = memory.data_base as usize;
         image.rebase(&mut memory.code.code, data, outside_addrs.get().0.as_slice(), |off, delta| {
-            // SAFETY: BzexView checked the entire word against initialized
-            // data. Exclusive access holds until publication.
+            // A sealed image can place the last complete page and the copied
+            // tail in separate mappings. A fixup may straddle that boundary.
+            if off % page > page - 8 {
+                let mut bytes = [0u8; 8];
+                for (i, byte) in bytes.iter_mut().enumerate() {
+                    // SAFETY: BzexView checked all eight initialized bytes.
+                    // Derive each address separately within its own mapping.
+                    *byte = unsafe { ((data + off + i) as *const u8).read() };
+                }
+                let updated = u64::from_le_bytes(bytes).wrapping_add(delta).to_le_bytes();
+                for (i, byte) in updated.into_iter().enumerate() {
+                    // SAFETY: the same bytes are exclusively writable until
+                    // publication, including both sides of the page boundary.
+                    unsafe { ((data + off + i) as *mut u8).write(byte) };
+                }
+                return Ok(());
+            }
             let ptr = (data + off) as *mut u64;
+            // SAFETY: the page-aligned reservation and offset check keep the
+            // validated word in one page, exclusively writable until publication.
             unsafe {
                 let old = u64::from_le(ptr.read_unaligned());
                 ptr.write_unaligned(old.wrapping_add(delta).to_le());
@@ -7317,15 +7448,15 @@ mod boot_image_rt {
                 if !at.is_multiple_of(4) || at.checked_add(4)? > eh_len as usize {
                     return None;
                 }
-                // SAFETY: the checked span is inside the installed, readable area.
-                // Each aligned word stays within one page even when adjacent pages
-                // have different backing. Rebase is complete and no guest is running.
                 let ptr = (span.eh_at as usize + at) as *const u32;
+                // SAFETY: BzexView requires an eight-byte-aligned EH offset
+                // from the aligned area. The checked four-byte word stays in
+                // one readable page. Rebase is complete and no guest is running.
                 Some(u32::from_le(unsafe { ptr.read() }))
             }).map_err(map_bzex_err)?;
-            // SAFETY: every `.eh_frame` entry and machine-code span was copied into the code
-            // mapping and rebased by step 4; the code mapping is never rewritten or unmapped in
-            // run mode, and spans are validated monotonically disjoint above.
+            // SAFETY: the installed code and rebased EH entries were validated
+            // above and remain immutable. NativeMemory drops the unwind writer
+            // before the mapping, after guest execution and stack walks end.
             unsafe { memory.unwind.add(span) }.map_err(RunModeError::Unwinder)?;
         }
 
@@ -7341,6 +7472,7 @@ mod boot_image_rt {
             let thunk = memory.at(memory.layout.thunks + i * crate::arch::THUNK);
             memory.code.store_word(memory.layout.words + i * 8, target).map_err(RunModeError::Sys)?;
             memory.code.store_word(memory.layout.address_words + i * 8, thunk).map_err(RunModeError::Sys)?;
+            memory.note_thunk(i);
         }
 
         // Thread-locals (if present): initialize descriptor and index words through the
@@ -7408,6 +7540,8 @@ mod boot_image_rt_tests {
     #[cfg(unix)]
     #[test]
     fn snapshot_rejects_reencoded_native_and_pins_the_original() {
+        use std::os::fd::AsRawFd as _;
+        use std::os::unix::fs::FileExt as _;
         use blaze_export::bundle::{BundleError, Trailer};
         use blaze_launch::bundle_archive::{NativeArtifactInput, NativeArtifactKind, encode_into};
 
@@ -7430,14 +7564,32 @@ mod boot_image_rt_tests {
             payload_len: bytes.len() as u64,
             digest_prefix: blaze_blake3::hash(bytes.as_slice()).as_chunks::<8>().0[0],
         };
-        let proof = VerifiedBundleProof::snapshot(bytes.as_slice(), &trailer).expect("verified archive");
+        let path = std::env::temp_dir().join(format!("blaze-bundle-proof-{}", std::process::id()));
+        let file = std::fs::OpenOptions::new().read(true).write(true).create_new(true)
+            .open(&path).expect("create bundle");
+        std::fs::remove_file(&path).expect("unlink test bundle");
+        let map = |payload: &[u8]| {
+            file.write_all_at(payload, trailer.payload_offset).expect("rewrite bundle");
+            MmapBundleSlice::map_fd(
+                blaze_sys::Fd::new(file.as_raw_fd()), trailer.payload_offset, payload.len(),
+                crate::sys::page().expect("page size"),
+            ).expect("snapshot bundle")
+        };
+        let original = map(bytes.as_slice());
+        let (proof, _) = VerifiedBundleProof::verify_or_reuse_boot_marker(&original, &trailer, None, None, false)
+            .expect("verified archive");
+        assert_eq!(proof.0.as_bytes().as_ptr(), original.as_bytes().as_ptr());
         bytes.clear();
         let changed = NativeArtifactInput { payload: b"replaced", ..native };
         encode_into(boot, &[changed], &mut (&mut *bytes, alloc)).expect("internally consistent replacement");
+        let replaced = map(bytes.as_slice());
         assert!(matches!(
-            VerifiedBundleProof::snapshot(bytes.as_slice(), &trailer), Err(BundleError::Digest)
+            VerifiedBundleProof::verify_or_reuse_boot_marker(&replaced, &trailer, None, None, false),
+            Err(BundleError::Digest)
         ));
-        let archive = proof.archive().expect("pinned archive");
+        assert!(proof.archive(&replaced).is_err());
+        let archive = proof.archive(&original).expect("pinned archive");
+        drop(original);
         assert_eq!(archive.boot_image(), boot);
         assert_eq!(archive.native(0).expect("pinned native").payload(), native.payload);
     }
@@ -8165,7 +8317,7 @@ mod boot_image_native_tests {
         // Verify `c_seven` was resolved from the pre-opened native dylib during `load_boot_image`.
         // SAFETY: `area_start + 8..area_start + 16` is the rebased `relro` word in `memory`'s live code mapping.
         let c_seven_addr = unsafe { (memory.at(area_start + 8) as *const u64).read() };
-        assert_ne!(c_seven_addr, 0, "c_seven must resolve to a non-null dylib address");
+        assert_eq!(c_seven_addr, loaded.base + START, "c_seven must resolve to the fixture's first instruction");
         // SAFETY: `c_seven_addr` points to `_c_seven`/`c_seven` (`mov w0, #7; ret`) in a dylib never closed.
         let c_seven: extern "C" fn() -> i32 = unsafe { core::mem::transmute(c_seven_addr as usize) };
         assert_eq!(c_seven(), 7, "rebased native dylib symbol must execute and return 7");
@@ -9236,12 +9388,12 @@ mod tier_up_tests {
         assert_eq!(flushes2, 2, "distant regions must flush independently without faulting middle pages");
     }
 
-    /// Causal proof (Rule 23): `OutsideSymbolTable` maps thousands of external C symbols in O(1)
-    /// without `insert_shift`, preserving exact slot indices and deduplication.
+    /// Table growth preserves both halves of a binding, including a weak miss at zero.
     #[test]
     fn outside_symbol_table_is_o1_and_deduplicates() {
         let alloc = blaze_own::Alloc::global();
         let mut table = OutsideSymbolTable::new_in(alloc);
+        let binding = |index: u32| Outside { word: 0x1000 + u64::from(index) * 8, value: u64::from(index) * 16 };
         for i in 0..4096u32 {
             let mut digest = [0u8; 32];
             digest[0..4].copy_from_slice(&i.to_le_bytes());
@@ -9250,16 +9402,19 @@ mod tier_up_tests {
             assert!(!table.contains(sym));
             let idx = table.next_index().expect("below MOST_OUTSIDE");
             assert_eq!(idx, i);
-            table.insert(sym, idx);
+            table.insert(sym, binding(idx));
             assert!(table.contains(sym));
-            assert_eq!(table.get(sym), Some(i));
+            assert_eq!(table.get(sym), Some(binding(i)));
+            table.insert(sym, binding(idx + 1));
+            assert_eq!(table.get(sym), Some(binding(i)));
+            assert_eq!(table.next_index().expect("duplicate consumes no slot"), i + 1);
         }
         // Re-verify random lookup round-trip across the whole table.
         for i in [0u32, 1, 777, 2048, 4095] {
             let mut digest = [0u8; 32];
             digest[0..4].copy_from_slice(&i.to_le_bytes());
             digest[4..8].copy_from_slice(&(i.wrapping_mul(0x9E37_79B1)).to_le_bytes());
-            assert_eq!(table.get(CodeSymbol(digest)), Some(i));
+            assert_eq!(table.get(CodeSymbol(digest)), Some(binding(i)));
         }
     }
 }

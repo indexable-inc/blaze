@@ -1,4 +1,4 @@
-//! Built-in live JIT telemetry (`#![no_std]`-clean, sans-IO core, zero overhead when disabled).
+//! Built-in live JIT telemetry with a `no_std` sans-IO core and a Unix host environment adapter.
 //!
 //! When `BLAZE_JIT_TRACE=1` or [`enable_trace`] is active, records per-function tiering, compile
 //! time, execution time, call count, stack frame bytes, `CodeRecord` cache hit/miss status, and
@@ -949,7 +949,7 @@ pub fn is_trace_enabled() -> bool {
     if state != TRACE_UNINIT {
         return state == TRACE_ON;
     }
-    let detected = detect_trace_env();
+    let detected = jit_env_enabled("BLAZE_JIT_TRACE");
     let next = if detected { TRACE_ON } else { TRACE_OFF };
     _ = TRACE_STATE.compare_exchange(
         TRACE_UNINIT,
@@ -970,22 +970,16 @@ pub fn disable_trace() {
     TRACE_STATE.store(TRACE_OFF, Ordering::Release);
 }
 
-fn detect_trace_env() -> bool {
-    #[cfg(unix)]
-    {
-        // SAFETY: static NUL-terminated env var name passed to POSIX `getenv`.
-        let ptr = unsafe { blaze_sys::posix::proc::getenv(c"BLAZE_JIT_TRACE".as_ptr()) };
-        if ptr.is_null() {
-            return false;
-        }
-        // SAFETY: `ptr` is a non-null NUL-terminated C string returned by `getenv`.
-        let value = unsafe { core::ffi::CStr::from_ptr(ptr) }.to_bytes();
-        value == b"1" || value == b"true"
-    }
-    #[cfg(not(unix))]
-    {
-        false
-    }
+// Take an owned snapshot under the host's environment lock. Foreign code
+// must still obey the Unix prohibition on concurrent environment mutation.
+#[cfg(unix)]
+pub(crate) fn jit_env_enabled(name: &str) -> bool {
+    std::env::var_os(name).is_some_and(|value| value == "1" || value == "true")
+}
+
+#[cfg(not(unix))]
+pub(crate) fn jit_env_enabled(_name: &str) -> bool {
+    false
 }
 
 fn ensure_global_log() -> Option<*mut JitTelemetryLog<DEFAULT_TELEMETRY_CAP>> {
@@ -1054,7 +1048,7 @@ fn lock_global_log() -> bool {
 }
 
 /// Records `rec` into the process-wide JIT telemetry log ONLY when tracing is enabled.
-/// Zero allocation, zero lock, zero work when disabled.
+/// Once the environment setting is cached, the disabled path only reads an atomic.
 pub fn record_if_enabled(rec: JitFnRecord) {
     if !is_trace_enabled() {
         return;

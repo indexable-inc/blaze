@@ -16,14 +16,13 @@
 //! A nested or foreign-thread callback fails the child without touching either.
 //!
 //! Platform facts this rests on, each to verify by a test (fork_smoke runs them on the host):
-//! `sandbox_init` with flags 0 compiles a profile's text and applies it to this process, after
-//! a fork and while it is one thread (libsystem_sandbox; public but deprecated; Nix's macOS
-//! sandbox calls it so); `proc_pidinfo(PROC_PIDTASKINFO)`'s `pti_threadnum` counts this
+//! Seatbelt with flags 0 compiles a profile's text and applies it to this process, after
+//! a fork and while it is one thread (`blaze_sys::seatbelt`).
+//! `proc_pidinfo(PROC_PIDTASKINFO)`'s `pti_threadnum` counts this
 //! process's threads; `PROC_PIDLISTFDS` lists its descriptors; a frame-pointer walk from a
 //! signal handler crosses `_sigtramp`'s frame into the interrupted code; a Rust program built
-//! with std loads no system framework. Linux: the test sandbox (namespaces, Landlock, seccomp as
-//! blaze-proc-macro native_sandbox.rs makes them) is not built here, so [`run`] stops on Linux
-//! with [`DriverError::NoSandbox`] (rule 9: where no sandbox can be made, blaze stops).
+//! with std loads no system framework. Linux confines each test with namespaces, Landlock
+//! and seccomp. A denied kernel stack read ends the walk with the frames collected so far.
 
 use core::ffi::{c_char, c_int};
 use core::fmt::{self, Write as _};
@@ -41,7 +40,7 @@ use blaze_sys::posix::{io, proc, signal, thread, types::pid_t};
 use blaze_sys::{Errno, Fd, Path, Timespec};
 
 use crate::guarded::{Covariant, Guarded, guard};
-use crate::sys;
+use crate::{sample, sys};
 
 /// The suite the zygote serves: the launcher with the suite's code placed.
 pub trait Suite {
@@ -93,21 +92,21 @@ pub struct Asked {
 }
 
 /// Why the zygote stopped. Each names the call and the row where there is one.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub enum DriverError<'s> {
     Pool(PoolError),
     Fork(ForkError),
     Spec { row: u32, error: ChildError<'s> },
     Call { call: &'static str, errno: i32, row: Option<u32> },
     /// A system framework is loaded: its state does not survive a fork (zygote.rs, "macOS").
-    Framework { image: &'static str },
+    Framework { image: String },
     /// No test sandbox is built for this platform.
     NoSandbox { platform: &'static str },
 }
 
 impl fmt::Display for DriverError<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match *self {
+        match self {
             DriverError::Pool(error) => write!(f, "{error}"),
             DriverError::Fork(error) => write!(f, "{error}"),
             DriverError::Spec { row, error } => write!(f, "test row {row}: {error}"),
@@ -115,7 +114,7 @@ impl fmt::Display for DriverError<'_> {
             DriverError::Call { call, errno, row: None } => write!(f, "the test zygote's `{call}` failed: errno {errno}"),
             DriverError::Framework { image } => write!(
                 f,
-                "the test program loads {image}; a system framework's threads and Mach ports do not survive a fork, \
+                "the test program loads a framework from {image}; a system framework's threads and Mach ports do not survive a fork, \
                  so its tests cannot run one process each from a zygote"
             ),
             DriverError::NoSandbox { platform } => write!(f, "no test sandbox is built for {platform}: blaze does not run tests unsandboxed"),
@@ -139,10 +138,18 @@ fn sys_err<'s>(name: &'static str, err: Errno, row: Option<u32>) -> DriverError<
 
 /// The write end of the zygote's self-pipe, for its `SIGCHLD` handler.
 static WAKE: AtomicI32 = AtomicI32::new(-1);
+static WAKE_WRITERS: AtomicUsize = AtomicUsize::new(0);
 
 extern "C" fn on_child(_: c_int) {
-    // Retry EINTR. A full pipe already holds a wake, so EAGAIN loses nothing.
-    signal_write(WAKE.load(Ordering::Relaxed), &[1]);
+    // A driver callback may start a thread between forks. Pin before
+    // reading the descriptor so Wake::drop cannot close it under write.
+    WAKE_WRITERS.fetch_add(1, Ordering::SeqCst);
+    let fd = WAKE.load(Ordering::SeqCst);
+    if fd >= 0 {
+        // Retry EINTR. A full pipe already holds a wake.
+        signal_write(fd, &[1]);
+    }
+    WAKE_WRITERS.fetch_sub(1, Ordering::SeqCst);
 }
 
 fn signal_write(fd: c_int, bytes: &[u8]) {
@@ -221,19 +228,20 @@ fn no_frameworks<'s>() -> Result<(), DriverError<'s>> {
     {
         let count = thread::_dyld_image_count();
         for index in 0..count {
-            // SAFETY: `index` is below the count read above (images are only added); dyld keeps
-            // each returned name NUL-terminated for the process's life.
+            // SAFETY: both run and fork_one check for one thread immediately before this scan,
+            // with no callbacks or loader changes between count and lookup.
             let name = unsafe { thread::_dyld_get_image_name(index) };
             if name.is_null() {
-                continue;
+                return Err(sys_err("_dyld_get_image_name", Errno::Inval, None));
             }
-            // SAFETY: non-null, NUL-terminated, kept for the process's life (above).
-            let name: &'static core::ffi::CStr = unsafe { core::ffi::CStr::from_ptr(name) };
+            // SAFETY: dyld owns this non-null C string until unload. Only
+            // inspect it here, before any more loader or user calls.
+            let name = unsafe { core::ffi::CStr::from_ptr(name) };
             let bytes = name.to_bytes();
-            let framework = |marker: &[u8]| bytes.windows(marker.len()).any(|window| window == marker);
-            if framework(b"/System/Library/Frameworks/") || framework(b"/System/Library/PrivateFrameworks/") {
-                let image = core::str::from_utf8(bytes).unwrap_or("a system framework");
-                return Err(DriverError::Framework { image });
+            for directory in ["/System/Library/Frameworks/", "/System/Library/PrivateFrameworks/"] {
+                if bytes.windows(directory.len()).any(|window| window == directory.as_bytes()) {
+                    return Err(DriverError::Framework { image: name.to_string_lossy().into_owned() });
+                }
             }
         }
     }
@@ -387,32 +395,53 @@ fn grace_decision_retires_a_pipe_even_without_eof() {
 }
 
 /// The self-pipe and the `SIGCHLD` handler that writes it, for one [`run`]; dropping it puts
-/// the default disposition back and closes both ends.
+/// the previous disposition back and closes both ends.
 struct Wake {
     ends: [io::OwnedFd; 2],
+    previous: signal::sigaction,
 }
 
 impl Wake {
     fn new<'s>() -> Result<Wake, DriverError<'s>> {
         let ends = pipe(None)?;
         parent_end(ends[1].fd(), None)?;
-        let wake = Wake { ends };
-        WAKE.store(wake.ends[1].fd().raw(), Ordering::Relaxed);
+        WAKE.compare_exchange(-1, ends[1].fd().raw(), Ordering::SeqCst, Ordering::SeqCst)
+            .map_err(|_| sys_err("claim SIGCHLD pipe", Errno::Busy, None))?;
         let mut action = signal::sigaction::DEFAULT;
         action.sa_sigaction = on_child as extern "C" fn(c_int) as usize;
         action.sa_flags = signal::SA_RESTART | signal::SA_NOCLDSTOP;
-        // SAFETY: the handler only writes one byte to a non-blocking pipe (async-signal-safe).
-        unsafe { signal::set_action(signal::SIGCHLD, &action) }
-            .map_err(|err| sys_err("sigaction(SIGCHLD)", err, None))?;
-        Ok(wake)
+        // SAFETY: on_child is a permanent one-argument C handler. It uses
+        // only lock-free atomics and an errno-preserving nonblocking write.
+        match unsafe { signal::set_action(signal::SIGCHLD, &action) } {
+            Ok(previous) => Ok(Wake { ends, previous }),
+            Err(err) => {
+                WAKE.store(-1, Ordering::SeqCst);
+                Err(sys_err("sigaction(SIGCHLD)", err, None))
+            }
+        }
     }
 }
 
 impl Drop for Wake {
     fn drop(&mut self) {
-        // SAFETY: restore default disposition first, so no handler writes a closed descriptor.
-        let _ = unsafe { signal::set_handler(signal::SIGCHLD, signal::SIG_DFL) };
-        WAKE.store(-1, Ordering::Relaxed);
+        // Keep the slot claimed but disable writes even if reset fails.
+        // In the sequentially consistent order each handler either sees
+        // the disabled slot or has already incremented the count.
+        WAKE.store(-2, Ordering::SeqCst);
+        // SAFETY: restore the process's own action returned by installation,
+        // including its handler signature, mask and flags.
+        let restored = unsafe { signal::set_action(signal::SIGCHLD, &self.previous) };
+        while WAKE_WRITERS.load(Ordering::SeqCst) != 0 {
+            core::hint::spin_loop();
+        }
+        if let Err(err) = restored {
+            // The handler may still be installed. Leave its slot disabled.
+            let mut line = Line { bytes: [0; 256], len: 0 };
+            let _ = writeln!(line, "blaze: could not restore SIGCHLD action: errno {}", err.raw());
+            write_all(2, &line.bytes[..line.len]);
+            return;
+        }
+        WAKE.store(-1, Ordering::SeqCst);
     }
 }
 
@@ -427,6 +456,9 @@ pub fn run<'s, S: Suite>(
     alloc: Alloc<'_>,
     sink: &mut dyn FnMut(&Finished<'_>),
 ) -> Result<(), DriverError<'s>> {
+    // Inspect dyld and install the process-wide handler only in a zygote.
+    // fork_one independently rechecks after user callbacks.
+    Gate::new().check(threads()?).map_err(DriverError::Fork)?;
     no_frameworks()?;
     with alloc = alloc {
     let mut pool = Pool::new(width, alloc).map_err(DriverError::Pool)?;
@@ -575,6 +607,8 @@ fn fork_one<'s, S: Suite>(
     let [report, report_write] = pipe(Some(row))?;
     let [output, output_write] = pipe(Some(row))?;
     let proof = gate.check(threads()?).map_err(DriverError::Fork)?;
+    // User callbacks, including suite.spec above, may have loaded an image.
+    no_frameworks()?;
     let pid = fork(proof, row)?;
     if pid == 0 {
         // The child. The zygote's descriptors (its self-pipe, the other children's pipes, the
@@ -610,6 +644,7 @@ struct Environment<'a> {
 }
 
 #[cfg(target_os = "linux")]
+// SAFETY: POSIX declares environ as a writable char ** in the C runtime.
 unsafe extern "C" {
     static mut environ: *mut *mut c_char;
 }
@@ -726,10 +761,20 @@ fn setup_failed(row: u32, step: &Step<'_>, errno: i32) -> ! {
 
 fn child_main<'a>(suite: &dyn Suite, row: u32, child: &mut Child<'_, 'a>, report: c_int, output: c_int, alloc: Alloc<'a>) -> ! {
     with alloc = alloc {
+    // Never unwind into the copied zygote stack. The child takes over its
+    // inherited descriptors and publishes pointers into env_keep. Drop
+    // this guard before env_keep or any copied descriptor owner can run.
+    struct ExitOnUnwind;
+    impl Drop for ExitOnUnwind {
+        fn drop(&mut self) {
+            signal::exit_now(SETUP + 7)
+        }
+    }
     ROW.store(row, Ordering::Relaxed);
     // Kept on `child_main`'s stack until `_exit` so POSIX `environ` points at live memory
     // without leaking.
     let mut env_keep: Option<Environment<'a>> = None;
+    let _exit_on_unwind = ExitOnUnwind;
     let mut temp_path = guard(cap::Vec::new(), alloc);
     loop {
         let Some(step) = child.next() else { break };
@@ -755,7 +800,6 @@ fn child_main<'a>(suite: &dyn Suite, row: u32, child: &mut Child<'_, 'a>, report
     RUNNING.store((&mut running as *mut Running<'_, '_, '_>).cast::<()>(), Ordering::Release);
     IN_TEST.store(true, Ordering::Release);
     suite.call(row);
-    let _ = &env_keep;
     end(Ending::Returned)
     }
 }
@@ -813,17 +857,21 @@ extern "C" fn on_stacks(_: c_int) {
     let (low, high) = (STACK_LOW.load(Ordering::Relaxed), STACK_HIGH.load(Ordering::Relaxed));
     let mut frames = [0u64; FRAMES_CAP];
     let mut count = 0;
-    let mut fp = sys::frame_pointer();
-    while count < FRAMES_CAP && fp >= low && fp.saturating_add(16) <= high && fp % 8 == 0 {
-        // SAFETY: `fp` is 8-aligned and its two words lie inside the test thread's stack,
-        // whose bounds were read before the test started; a frame record is the caller's frame
-        // pointer and then the return address. A signal that lands on another thread fails
-        // the bounds check and gives no frames.
-        let (next, back) = unsafe { (*(fp as *const usize), *((fp + 8) as *const usize)) };
+    let bounds = sample::Bounds { low: low as u64, high: high as u64 };
+    let mut fp = sys::frame_pointer() as u64;
+    while count < FRAMES_CAP && sample::frame_ret_address(fp, bounds).is_some() {
+        // A plausible frame pointer can still name unmapped or uninitialized
+        // storage. Only consume a whole record copied by the kernel.
+        let Some(record) = sample::read_word::<16>(fp) else { break };
+        let mut word = [0; 8];
+        word.copy_from_slice(&record[..8]);
+        let next = u64::from_ne_bytes(word);
+        word.copy_from_slice(&record[8..]);
+        let back = u64::from_ne_bytes(word);
         if back == 0 {
             break;
         }
-        frames[count] = back as u64;
+        frames[count] = back;
         count += 1;
         if next <= fp {
             break;
@@ -841,24 +889,19 @@ fn signals() -> Option<i32> {
         if number == signal::SIGKILL || number == signal::SIGSTOP {
             continue;
         }
-        // SAFETY: a default disposition for a valid signal number.
-        if let Err(err) = unsafe { signal::set_handler(number, signal::SIG_DFL) } {
+        if let Err(err) = signal::reset_default(number) {
             return Some(i32::from(err.raw()));
         }
     }
     if let Err(err) = signal::set_mask(signal::SIG_SETMASK, &signal::SIGSET_EMPTY) {
         return Some(i32::from(err.raw()));
     }
-    let Ok((low, high)) = sys::stack() else { return Some(0) };
+    let (low, high) = match sys::stack() {
+        Ok(bounds) => bounds,
+        Err(err) => return Some(err.errno),
+    };
     STACK_LOW.store(low, Ordering::Relaxed);
     STACK_HIGH.store(high, Ordering::Relaxed);
-    let mut action = signal::sigaction::DEFAULT;
-    action.sa_sigaction = on_stacks as extern "C" fn(c_int) as usize;
-    action.sa_flags = signal::SA_RESTART;
-    // SAFETY: `on_stacks` allocates nothing and takes no lock (async-signal-safe).
-    if let Err(err) = unsafe { signal::set_action(signal::SIGQUIT, &action) } {
-        return Some(i32::from(err.raw()));
-    }
     None
 }
 
@@ -883,6 +926,16 @@ fn descriptors(report: c_int, output: c_int, alloc: Alloc<'_>) -> Option<i32> {
             return Some(i32::from(err.raw()));
         }
     }
+    // Only now is fd 3 the report pipe. An earlier SIGQUIT must never
+    // write a stack packet to an unrelated inherited descriptor.
+    let mut action = signal::sigaction::DEFAULT;
+    action.sa_sigaction = on_stacks as extern "C" fn(c_int) as usize;
+    action.sa_flags = signal::SA_RESTART;
+    // SAFETY: permanent single-argument C handler with no SA_SIGINFO.
+    // It uses atomics, kernel copies, fixed stack storage and write.
+    if let Err(err) = unsafe { signal::set_action(signal::SIGQUIT, &action) } {
+        return Some(i32::from(err.raw()));
+    }
     close_above_three(alloc)
 }
 
@@ -901,11 +954,12 @@ fn close_above_three(alloc: Alloc<'_>) -> Option<i32> {
     {
         with alloc = alloc {
         let pid = thread::getpid();
-        let need = match thread::proc_fd_list_capacity(pid) {
+        // proc_fd_list_capacity already includes slack and fits the
+        // signed byte count accepted by proc_list_fds.
+        let room = match thread::proc_fd_list_capacity(pid) {
             Ok(n) => n,
             Err(err) => return Some(i32::from(err.raw())),
         };
-        let room = need.saturating_add(16);
         let mut list = guard(cap::Vec::with_capacity(room), alloc);
         for _ in 0..room {
             list.push(thread::proc_fdinfo { proc_fd: -1, proc_fdtype: 0 });
@@ -914,10 +968,18 @@ fn close_above_three(alloc: Alloc<'_>) -> Option<i32> {
             Ok(n) => n,
             Err(err) => return Some(i32::from(err.raw())),
         };
+        if got == room {
+            return Some(i32::from(Errno::Overflow.raw()));
+        }
         for one in &list[..got] {
             if one.proc_fd > 3 {
-                // SAFETY: a descriptor the kernel's list says this process holds above 3.
-                let _ = io::close(unsafe { io::OwnedFd::from_raw(one.proc_fd) });
+                // SAFETY: the single-threaded child owns each listed fd
+                // once. Signals have been reset, and ExitOnUnwind prevents
+                // copied parent guards from ever closing the same numbers.
+                let fd = unsafe { io::OwnedFd::from_raw(one.proc_fd) };
+                if let Err(err) = io::close(fd) {
+                    return Some(i32::from(err.raw()));
+                }
             }
         }
         return None;
@@ -953,7 +1015,11 @@ fn environment<'a>(
     let mut lines = Covariant::new(cap::Vec::with_capacity(vars.len() + 1), alloc);
     let mut texts = guard(cap::Vec::with_capacity(vars.len() + 2), alloc);
     for (name, value) in vars.iter().copied().chain([("TMPDIR", temp)]) {
-        let mut line = guard(cap::Vec::with_capacity(name.len() + value.len() + 2), alloc);
+        let size = name.len().checked_add(value.len()).and_then(|n| n.checked_add(2));
+        let Some(size) = size.filter(|n| *n <= isize::MAX as usize) else {
+            return Some(i32::from(Errno::Overflow.raw()));
+        };
+        let mut line = guard(cap::Vec::with_capacity(size), alloc);
         line.extend_from_slice(name.as_bytes());
         line.push(b'=');
         line.extend_from_slice(value.as_bytes());
@@ -964,27 +1030,21 @@ fn environment<'a>(
     texts.push(core::ptr::null_mut());
     let kept = keep.insert(Environment { _lines: lines, texts });
     let table = kept.texts.get_mut().0.as_mut_ptr();
-    // SAFETY: the process is one thread; `table` and every entry live in `keep` on `child_main`'s
-    // diverging stack frame until `_exit`.
     #[cfg(target_os = "macos")]
+    // SAFETY: _NSGetEnviron supplies the writable process slot. Only
+    // this thread exists. ExitOnUnwind keeps the null-terminated table
+    // and NUL-terminated strings alive through process exit.
     unsafe {
         *proc::_NSGetEnviron() = table;
     }
     #[cfg(target_os = "linux")]
     {
-        // SAFETY: as above.
+        // SAFETY: single-threaded setup owns environ. The null-terminated
+        // table and strings survive through _exit, including on unwind.
         unsafe { environ = table };
     }
     None
     }
-}
-
-#[cfg(target_os = "macos")]
-unsafe extern "C" {
-    /// libsystem_sandbox: applies a Seatbelt profile's text (flags 0) to this process; public,
-    /// deprecated, and what Nix's macOS sandbox calls between fork and exec. Its symbol is
-    /// checked by fork_smoke's run.
-    fn sandbox_init(profile: *const c_char, flags: u64, errorbuf: *mut *mut c_char) -> c_int;
 }
 
 fn sandbox(profile: &str, temp: &[u8], alloc: Alloc<'_>) -> Option<i32> {
@@ -993,18 +1053,23 @@ fn sandbox(profile: &str, temp: &[u8], alloc: Alloc<'_>) -> Option<i32> {
         with alloc = alloc {
         let _ = temp;
         let text = guard(c_text(profile), alloc);
-        let mut error: *mut c_char = core::ptr::null_mut();
-        // SAFETY: a NUL-terminated profile in a live buffer; the process is one thread.
-        let refused = unsafe { sandbox_init(text.as_ptr().cast::<c_char>(), 0, &mut error) };
-        if refused != 0 {
-            if !error.is_null() {
-                // SAFETY: Seatbelt's NUL-terminated message.
-                let said = unsafe { core::ffi::CStr::from_ptr(error) };
-                write_all(2, b"blaze: the test sandbox's profile was refused: ");
-                write_all(2, said.to_bytes());
-                write_all(2, b"\n");
+        let Ok(c_profile) = core::ffi::CStr::from_bytes_with_nul(text.as_slice()) else {
+            return Some(i32::from(Errno::Inval.raw()));
+        };
+        let mut why = [0; 4096];
+        // SAFETY: this single-threaded fork child requests confinement
+        // for its entire remaining lifetime, before starting control.
+        if let Err(refused) = unsafe { blaze_sys::seatbelt::apply_to_self(c_profile, &mut why) } {
+            // Seatbelt supplies a diagnostic, not a POSIX errno.
+            let mut line = Line { bytes: [0; 256], len: 0 };
+            let _ = write!(line, "blaze: test row {}: Seatbelt refused the sandbox profile", ROW.load(Ordering::Relaxed));
+            write_all(2, &line.bytes[..line.len]);
+            if !refused.said.is_empty() {
+                write_all(2, b": ");
+                write_all(2, refused.said);
             }
-            return Some(refused);
+            write_all(2, b"\n");
+            signal::exit_now(SETUP + Step::Sandbox { profile }.index())
         }
         return None;
         }

@@ -79,7 +79,7 @@ fn record(rows: u32) -> RecordBytes<'static> {
     let mut e = Emitted::new_in(alloc);
     with alloc = alloc {
         e.code.extend_from_slice(&[0u8; 24]);
-        e.frame = 16;
+        e.frame = 256;
         e.unwind_frame = Some(Frame { x_pairs: 1, d_pairs: 0 });
         for i in 0..rows {
             e.live.push(Live { value: 3 * i, place: place_of(i) });
@@ -155,6 +155,7 @@ fn a_fault_off_a_polls_load_is_refused() {
     let bytes = record(2);
     let records = One { bytes: bytes.as_slice() };
     let mut regs = ThreadRegs { sp: LOW + 1024, pc: BASE + 8, ..ThreadRegs::default() };
+    regs.x[29] = regs.sp + 256;
     let before = regs;
     assert_eq!(on_poll_fault(BASE + 8, &mut regs, &records), Err(PollError::NotAPoll { offset: 8 }));
     assert_eq!(on_poll_fault(BASE + 64, &mut regs, &records), Err(PollError::NotPlaced { pc: BASE + 64 }));

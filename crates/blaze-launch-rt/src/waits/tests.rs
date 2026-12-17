@@ -17,11 +17,11 @@ const ROWS: u32 = 4;
 
 /// A region as the shared mapping would be: aligned, of the size the table asks.
 #[repr(C, align(64))]
-struct Region([u8; Waits::bytes_for(ROWS)]);
+struct Region([core::mem::MaybeUninit<u8>; Waits::bytes_for(ROWS)]);
 
 impl Region {
     fn new() -> Self {
-        Self([0; Waits::bytes_for(ROWS)])
+        Self([core::mem::MaybeUninit::new(0); Waits::bytes_for(ROWS)])
     }
 
     fn base(&mut self) -> NonNull<u8> {
@@ -117,7 +117,9 @@ fn a_region_is_checked_before_it_is_read() {
     let small = unsafe { Waits::init(base, 64) };
     assert_eq!(small.err(), Some(RegionError::TooSmall { base: base.addr().get(), bytes: 64 }));
 
-    let waits = table(&mut region);
+    // SAFETY: initialize the exclusive test region through the same base used to attach.
+    // A fresh mutable borrow of the region here would invalidate that pointer.
+    let waits = unsafe { Waits::init(base, bytes) }.expect("room for the test rows");
     let mut slot = waits.claim(Thread(5)).expect("a free row");
     let _guard = slot.enter(What::Read, 3, 0);
     // SAFETY: the region `init` made, alive across this call: the monitor's view of it.
