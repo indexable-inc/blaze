@@ -9475,7 +9475,10 @@ mod tests {
         assert_eq!(digest(&unbound, flags, args, &[]), None);
         for kind in [RefKind::Static, RefKind::Tls, RefKind::Vtable] {
             let mut unbound = build(None, false, false);
-            unbound.func.refs.push(RefRec { kind: kind as u32, place: 0 });
+            let word = (0..=u32::from(u8::MAX))
+                .find(|&word| RefKind::from_word(word) == Some(kind))
+                .expect("reference kind has a wire word");
+            unbound.func.refs.push(RefRec { kind: word, place: 0 });
             assert_eq!(digest(&unbound, flags, args, &[]), None);
         }
     }
@@ -9678,7 +9681,7 @@ mod tests {
         let mut node_scc = [0u32; 3];
         for scc_idx in 0..sccs.len() {
             for &n in sccs.component(scc_idx) {
-                node_scc[n as usize] = scc_idx as u32;
+                node_scc[blaze_own::blaze_int::idx(n)] = u32::try_from(scc_idx).expect("small test graph");
             }
         }
         let make_nodes = |lirs: [Option<[u8; 32]>; 3], ext: [bool; 3]| {
@@ -10645,7 +10648,7 @@ mod tests {
         let mut node_scc = [0u32; 2];
         for scc_idx in 0..sccs.len() {
             for &n in sccs.component(scc_idx) {
-                node_scc[n as usize] = scc_idx as u32;
+                node_scc[blaze_own::blaze_int::idx(n)] = u32::try_from(scc_idx).expect("small test graph");
             }
         }
         let mut nodes = with alloc = alloc { NodeTable::with_capacity(2) };
@@ -10656,7 +10659,7 @@ mod tests {
             with alloc = alloc {
                 nodes.push(NodeRow {
                     symbol: syms[i],
-                    lir_key: Some([0xA0 + i as u8; 32]),
+                    lir_key: Some([0xA0 + u8::try_from(i).expect("two symbols"); 32]),
                     clobbers: CallClobbers::C_ABI_ARM64,
                     escape_mask: u64::MAX,
                     scc: node_scc[i],
@@ -11325,7 +11328,7 @@ mod tests {
         let mut scc_of = [0usize; 5];
         for s in 0..sccs.len() {
             for &n in sccs.component(s) {
-                scc_of[n as usize] = s;
+                scc_of[blaze_own::blaze_int::idx(n)] = s;
             }
         }
         // Build reverse CSR scc_callers: scc(0) -> [scc(1)], scc(1) -> [scc(2)].
@@ -11340,8 +11343,8 @@ mod tests {
             acc += degs[s];
         }
         rev_offsets[5] = acc;
-        rev_edges[rev_offsets[scc_of[0]]] = scc_of[1] as u32;
-        rev_edges[rev_offsets[scc_of[1]]] = scc_of[2] as u32;
+        rev_edges[rev_offsets[scc_of[0]]] = u32::try_from(scc_of[1]).expect("five-node graph");
+        rev_edges[rev_offsets[scc_of[1]]] = u32::try_from(scc_of[2]).expect("five-node graph");
 
         let est = [2_000u64, 2_000, 2_000, 20_000, 100];
         let prios = compute_scc_lpt_critical_path_priorities(

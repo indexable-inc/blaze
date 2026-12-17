@@ -26,6 +26,10 @@
 
 #![feature(allocator_api)]
 
+#[path = "support/count.rs"]
+mod count;
+use count::len_f64;
+
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::time::Instant;
 
@@ -120,7 +124,7 @@ impl Row {
     }
 
     fn line(&self, tag: &str) -> String {
-        let pct = |a: usize, b: usize| if b == 0 { 0.0 } else { 100.0 * a as f64 / b as f64 };
+        let pct = |a: usize, b: usize| if b == 0 { 0.0 } else { 100.0 * len_f64(a) / len_f64(b) };
         format!(
             "{tag} {}: {} modules, {} groups; reached {} groups, {} modules ({:.1}%), {}/{} record bytes ({:.1}%); cells read {} (root directly {}) of {} defined ({:.1}%); {} reads of no group; ON DEMAND {} groups ({} outside the reach), {} walks",
             self.name,

@@ -4929,7 +4929,14 @@ mod tests {
 
     pub(super) fn count(kind: Work) {
         let mut work = WORK.get();
-        work[kind as usize] += 1;
+        let index = match kind {
+            Work::Head => 0,
+            Work::HeadHit => 1,
+            Work::Name => 2,
+            Work::Layout => 3,
+            Work::Tag => 4,
+        };
+        work[index] += 1;
         WORK.set(work);
     }
 

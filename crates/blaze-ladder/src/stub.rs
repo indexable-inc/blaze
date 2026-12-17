@@ -305,7 +305,7 @@ mod tests {
         assert_eq!((word(1) >> 5) & 0xffff, 0x3456);
         assert_eq!((word(2) >> 5) & 0xffff, 0x0012);
         assert_eq!(12 + ((word(3) >> 5) & 0x7ffff) * 4, STOP_AT);
-        assert_eq!(STOP_AT as usize + 8, LEN);
+        assert_eq!(blaze_own::blaze_int::idx(STOP_AT) + 8, LEN);
         println!("STUB: number 0x123456 in movz/movk, literal words at {STOPS_AT} and {STOP_AT}");
     }
 
@@ -328,7 +328,7 @@ mod tests {
         // this `run`.
         let (plain, stub) = unsafe { (stops.run(returns as *const () as usize, 0, 0), stops.run(stops_at_41 as *const () as usize, core::ptr::addr_of!(stops) as usize, 0)) };
         let (plain, stub) = (plain.expect("an AArch64 host"), stub.expect("an AArch64 host"));
-        assert_eq!((plain.value as i32, plain.stopped), (7, 0));
+        assert_eq!((blaze_own::Int::truncate_to::<i32>(plain.value), plain.stopped), (7, 0));
         assert_eq!((stub.value, stub.stopped), (41, 1));
         println!("STOPS: a returning entry gave 7; a stopped one gave stub 41");
     }
@@ -341,12 +341,12 @@ mod tests {
     #[test]
     fn an_entry_of_two_words_gets_both_in_order() {
         extern "C" fn tens_and_ones(argc: i32, argv: usize) -> i32 {
-            argc * 10 + argv as i32
+            argc * 10 + blaze_own::Int::truncate_to::<i32>(argv)
         }
         let stops = Stops::new(Box::from([]));
         // SAFETY: a C-convention function of two integer-class parameters that calls no stub.
         let left = unsafe { stops.run(tens_and_ones as *const () as usize, 4, 2) }.expect("an AArch64 host");
-        assert_eq!((left.value as i32, left.stopped), (42, 0));
+        assert_eq!((blaze_own::Int::truncate_to::<i32>(left.value), left.stopped), (42, 0));
         println!("TWO WORDS: 4 and 2 reached the entry in order: 42");
     }
 }

@@ -16,6 +16,10 @@
 //! every 250 bodies so a killed run leaves its prefix). It needs the installed toolchain under
 //! `$HOME/.blaze/toolchain`, as tests/front2_main.rs does.
 
+#[path = "support/count.rs"]
+mod count;
+use count::len_f64;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Mutex;
@@ -622,7 +626,7 @@ fn census_crate<'n>(names: &'n Names<'n>, front: &mut Front2<'n>, krate: usize, 
         out.push_str(&format!("RESETS: {resets} bodies met a record holding a body's type (no reset: must be 0); the bodies checked just before, most first: {:?}\n", s.iter().take(5).collect::<Vec<_>>()));
     }
 
-    let pct = if bodies == 0 { 0.0 } else { 100.0 * clean as f64 / bodies as f64 };
+    let pct = if bodies == 0 { 0.0 } else { 100.0 * len_f64(clean) / len_f64(bodies) };
     out.push_str(&format!(
         "HEAD crate {cname}: bodies {bodies}, clean {clean} ({pct:.1}%); {no_body} listed members had no body (required trait methods); {}\n",
         stopped.as_deref().unwrap_or("all listed bodies taken")

@@ -376,8 +376,8 @@ impl<'d, 'n: 'd, S: NamesSource<'n>> ScopedBy<'d, 'n, S> {
             Some(_) | None => self.names.macro_at(module, written),
         }
         .map_err(|e| NoMacro::Names(macro_lookup_error(MacroDefError::Path(e))))?;
-        // ZIR's cfg-aware BodyCx does not forward the host edition. Check the
-        // caller here, before consulting the definition's shared preparation cache.
+        // Reject forbidden named calls before consulting the shared preparation
+        // cache. ZIR also forwards the caller's edition for body-local expansion.
         let edition = self.names.crate_of(self.module).and_then(|krate| self.names.blaze_edition(krate));
         if blaze_expand::denies_rust_macros(edition) {
             let cause = match found.src.map(|src| src.body) {

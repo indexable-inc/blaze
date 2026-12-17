@@ -2,6 +2,10 @@
 //! allocations through a per-worker resettable `blaze_mem::Frame` instead of `Global` heap
 //! `malloc`/`free` (Rule 11 / Rule 16 / Rule 61).
 
+#[path = "support/count.rs"]
+mod count;
+use count::{count_f64, len_f64};
+
 use std::collections::HashMap;
 
 use blaze_emit::{Isa, Os};
@@ -249,7 +253,7 @@ impl BodyIds for EveryItem {
 }
 
 struct CaptureGrant<'n> {
-    inner: Maker<'n>,
+    inner: Maker<'n, Grant>,
     grant: Option<Grant>,
 }
 
@@ -345,8 +349,8 @@ fn per_fn_make_uses_bump_frame_not_global_heap() {
         }
     });
 
-    let allocs_per_fn = used.allocations as f64 / measured_fns as f64;
-    let bytes_per_fn = used.bytes as f64 / measured_fns as f64;
+    let allocs_per_fn = count_f64(used.allocations) / len_f64(measured_fns);
+    let bytes_per_fn = count_f64(used.bytes) / len_f64(measured_fns);
     eprintln!(
         "per-fn make ({measured_fns} fns): total={} allocs ({} B), per-fn={allocs_per_fn:.1} allocs ({bytes_per_fn:.0} B)",
         used.allocations, used.bytes

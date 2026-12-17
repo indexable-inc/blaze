@@ -27,6 +27,10 @@
 //! Needs the installed toolchain under `$HOME/.blaze/toolchain`, as tests/front2_start_rule.rs.
 
 
+#[path = "../support/count.rs"]
+mod count;
+use count::{count_f64, len_f64};
+
 use std::collections::HashMap;
 use std::time::Instant;
 
@@ -383,8 +387,8 @@ fn a_real_check_s_questions_answer_alike_over_the_impl_tables() {
     say(&format!("EQUAL: {} questions, {candidates} candidates in all, equal over both sources", asked.len()));
     say(&format!(
         "PROBES tables: {over_tables} bucket reads, {most} at most for one question, {:.1} per question; index: {over_index} bucket lookups, {most_index} at most, {:.1} per question",
-        over_tables as f64 / n as f64,
-        over_index as f64 / n as f64
+        count_f64(over_tables) / len_f64(n),
+        count_f64(over_index) / len_f64(n)
     ));
     let errors: Vec<String> = records.errors().iter().map(|e| e.to_string()).collect();
     say(&format!("RECORD ERRORS: {errors:?}"));

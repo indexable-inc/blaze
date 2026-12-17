@@ -439,6 +439,27 @@ pub enum AbiClass {
 }
 
 impl AbiClass {
+    const fn wire_byte(self) -> u8 {
+        match self {
+            Self::Zst => 0,
+            Self::Int8Zext => 1,
+            Self::Int8Sext => 2,
+            Self::Int16Zext => 3,
+            Self::Int16Sext => 4,
+            Self::Int32 => 5,
+            Self::Int64 => 6,
+            Self::Int128 => 7,
+            Self::Float16 => 8,
+            Self::Float32 => 9,
+            Self::Float64 => 10,
+            Self::Float128 => 11,
+            Self::WideSlice => 12,
+            Self::WideDyn => 13,
+            Self::Indirect => 14,
+            Self::Ptr64 => 15,
+        }
+    }
+
     /// Maps a Rust-ABI [`Pass`] from `blaze_build::layout::Layout::rust_pass` to its
     /// canonical [`AbiClass`]. Returns `None` for non-Rust C-ABI passes or unsupported vector
     /// registers (conservatively keeping such types concrete).
@@ -880,7 +901,12 @@ pub enum AdtParamUse {
 impl AdtParamUse {
     #[inline]
     pub const fn join(self, other: AdtParamUse) -> AdtParamUse {
-        if (self as u8) >= (other as u8) { self } else { other }
+        match (self, other) {
+            (Self::Concrete, _) | (_, Self::Concrete) => Self::Concrete,
+            (Self::ByValue, _) | (_, Self::ByValue) => Self::ByValue,
+            (Self::OpaquePtr, _) | (_, Self::OpaquePtr) => Self::OpaquePtr,
+            (Self::Unused, Self::Unused) => Self::Unused,
+        }
     }
 
     #[inline]
@@ -1859,7 +1885,7 @@ fn encode_canonical_args_in(
                 out.extend_from_slice(&[2]);
                 out.extend_from_slice(&shape.size.to_le_bytes());
                 out.extend_from_slice(&shape.align.to_le_bytes());
-                out.extend_from_slice(&[shape.abi as u8]);
+                out.extend_from_slice(&[shape.abi.wire_byte()]);
                 out.extend_from_slice(&[u8::from(shape.uninhabited)]);
                 match shape.niche {
                     None => out.extend_from_slice(&[0]),
@@ -2236,6 +2262,14 @@ pub enum OptTier {
 }
 
 impl OptTier {
+    pub(crate) const fn wire_byte(self) -> u8 {
+        match self {
+            Self::Cold => 0,
+            Self::Baseline => 1,
+            Self::Hot => 2,
+        }
+    }
+
     pub const fn allows_layout_dedup(self) -> bool {
         matches!(self, Self::Cold | Self::Baseline)
     }

@@ -3929,8 +3929,8 @@ mod read_id_tests {
         ];
         let built = surface::build_impl_index(krate, &rows, alloc).expect("build_impl_index");
         let mut row_idx = Covariant::new(CapVec::new(), alloc);
-        for (i, r) in rows.iter().enumerate() {
-            with alloc = alloc { row_idx.push((r.impl_, r.header, surface::BucketKey::of(r).hash(), item(50 + i as u8))); }
+        for (id, r) in (50u8..).zip(&rows) {
+            with alloc = alloc { row_idx.push((r.impl_, r.header, surface::BucketKey::of(r).hash(), item(id))); }
         }
         let raw = framed_with_rows(&built, &row_idx, Global);
 

@@ -1310,7 +1310,9 @@ fn local_non_exhaustive_enum_requires_named_variants() {
     assert_eq!(finding.lint, "wildcard-enum-match");
     assert!(finding.text.contains("model::State`"), "{finding:?}");
     let item = names.item_text(ready).expect("ready source").text;
-    assert_eq!(&item[finding.start as usize..finding.end as usize], "_");
+    let start = blaze_own::blaze_int::idx(finding.start);
+    let end = blaze_own::blaze_int::idx(finding.end);
+    assert_eq!(item.get(start..end), Some("_"));
 }
 
 /// Lowers `body` by [`lower_made`] (each head and constant its lowering needs made first); a

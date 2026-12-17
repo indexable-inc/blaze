@@ -55,6 +55,11 @@ pub(crate) fn is_compiler_builtins_crate<'n, S: NamesSource<'n>>(names: S, krate
 
 const COUNT: usize = SoftFloat::ALL.len();
 
+/// The legalizer gives each routine one bit, in `SoftFloat::ALL` order.
+const fn routine_index(r: SoftFloat) -> usize {
+    blaze_own::blaze_int::idx(r.bit().trailing_zeros())
+}
+
 /// What [`find`] found for one routine.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Found {
@@ -85,7 +90,7 @@ pub enum Found {
     NotLookedUp,
 }
 
-/// Each routine's [`Found`], indexed by `SoftFloat as usize`.
+/// Each routine's [`Found`], in [`SoftFloat::ALL`] order.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Builtins {
     found: [Found; COUNT],
@@ -99,13 +104,13 @@ impl Builtins {
     pub const NOT_LOOKED_UP: Builtins = Builtins { found: [Found::NotLookedUp; COUNT], libs: [None; COUNT] };
 
     pub fn found(&self, r: SoftFloat) -> Found {
-        self.found.get(r as usize).copied().unwrap_or(Found::Unanswered)
+        self.found.get(routine_index(r)).copied().unwrap_or(Found::Unanswered)
     }
 
     /// Routine `r`'s exported fn by its library key, when [`Self::found`] is a key.
     pub fn lib(&self, r: SoftFloat) -> Option<blaze_id::ItemKey> {
         let Found::Key(_) = self.found(r) else { return None };
-        self.libs.get(r as usize).copied().flatten()
+        self.libs.get(routine_index(r)).copied().flatten()
     }
 
     /// Each routine's exported fn given (a test's stand-in for [`find`]).
@@ -192,7 +197,7 @@ pub fn find<'n, S: NamesSource<'n>>(names: S, roots: &[usize], alloc: Alloc<'_>)
     }
     let mut out = all(Found::Missing);
     for &(r, key) in named.0.iter() {
-        let at = r as usize;
+        let at = routine_index(r);
         let (Some(found), Some(lib)) = (out.found.get_mut(at), out.libs.get_mut(at)) else {
             return all(Found::Unanswered);
         };
@@ -272,8 +277,8 @@ impl Bound {
                 return Err(SymbolError::NotGround { what: "a soft-float routine's instance name past 4 GiB" });
             };
             let (Some(span), Some(symbol), Some(name)) = (
-                bound.spans.get_mut(r as usize),
-                bound.symbols.get_mut(r as usize),
+                bound.spans.get_mut(routine_index(r)),
+                bound.symbols.get_mut(routine_index(r)),
                 bound.text.as_slice().get(at..),
             ) else {
                 return Err(SymbolError::NotGround { what: "invalid soft-float routine index or name span" });
@@ -323,7 +328,7 @@ impl<'a> BoundRef<'a> {
     pub fn bind(self, funcs: &mut CapVec<Callee<'_>>) -> Result<Routines<'a>, CodeRecordError> using alloc: Alloc<'_> {
         let mut places = RoutinePlaces::NONE;
         for r in SoftFloat::ALL {
-            let Some(symbol) = self.symbols.get(r as usize).copied().flatten() else { continue };
+            let Some(symbol) = self.symbols.get(routine_index(r)).copied().flatten() else { continue };
             let place = u32::try_from(funcs.len())
                 .ok()
                 .filter(|&p| p != u32::MAX)
@@ -336,8 +341,9 @@ impl<'a> BoundRef<'a> {
 
     fn declared(self, r: SoftFloat) -> Option<Declared<'a>> {
         let Found::Key(tabled) = self.found.found(r) else { return None };
-        self.symbols.get(r as usize).copied().flatten()?;
-        let (start, len) = self.spans.get(r as usize).copied()?;
+        let index = routine_index(r);
+        self.symbols.get(index).copied().flatten()?;
+        let (start, len) = self.spans.get(index).copied()?;
         let s = usize::try_from(start).ok()?;
         let l = usize::try_from(len).ok()?;
         let e = s.checked_add(l)?;
@@ -477,7 +483,7 @@ mod tests {
     fn one_f128_add_declares_addtf3_only() {
         let heap = blaze_own::testing::heap();
         let alloc: Alloc<'static> = heap.alloc();
-        let keys: [ItemKey; COUNT] = core::array::from_fn(|k| ItemKey(0xb0_0000 + k as u128));
+        let keys: [ItemKey; COUNT] = core::array::from_fn(|k| ItemKey(0xb0_0000 + blaze_own::Int::widen_to::<u128>(k)));
         let ground = PortableTys::new_in(alloc);
         let bound = Bound::new(Builtins::of_keys(keys), &ground, alloc).expect("24 plain fns name their instances");
         let mut funcs = super::Covariant::new(super::CapVec::new(), alloc);
@@ -493,7 +499,7 @@ mod tests {
         // At most one declared fn per routine: a fixed list, no allocator.
         let mut tabled: FixedVec<ItemKey, COUNT> = FixedVec::new();
         view.each_declared(|d| -> Result<(), ()> { tabled.push(d.tabled).map_err(|_| ()) }, |_| ()).expect("the declared section reads, at most one fn per routine");
-        let add = keys[SoftFloat::AddTf3 as usize];
+        let add = keys[super::routine_index(SoftFloat::AddTf3)];
         assert_eq!(tabled.as_slice(), [add], "declared {:x?}; want only __addtf3's fn {:#x}", tabled.as_slice(), add.0);
         let want = bound.declared(SoftFloat::AddTf3).expect("__addtf3 is bound");
         assert_eq!(declared.as_slice(), &[want], "the caller's declared list holds __addtf3's instance alone");

@@ -16,6 +16,10 @@
 //! 4. Measured monomorphization dedup ratio on a realistic multi-type fixture.
 
 
+#[path = "../support/count.rs"]
+mod count;
+use count::len_f64;
+
 use std::collections::HashMap;
 
 use blaze_emit::{Isa, Os};
@@ -712,7 +716,7 @@ pub extern "C-unwind" fn main() -> u64 {
         + instances_of(&summary, fn_named(&f, "id")).len()
         + instances_of(&summary, fn_named(&f, "pick")).len();
 
-    let ratio = pre_poly_generic_instances as f64 / post_poly_generic_instances as f64;
+    let ratio = len_f64(pre_poly_generic_instances) / len_f64(post_poly_generic_instances);
     println!(
         "poly_canon multi-type fixture: generic instances {pre_poly_generic_instances} -> {post_poly_generic_instances} ({ratio:.2}x reduction), total reached={}, poly_stats={:?}",
         summary.counts.reached, summary.poly_stats
@@ -1037,7 +1041,7 @@ pub extern "C-unwind" fn main() -> u64 {
 "#;
 
     struct CapturingMaker<'n> {
-        inner: Maker<'n>,
+        inner: Maker<'n, GrantFixture>,
         captured: HashMap<Vec<u8>, Vec<u8>>,
     }
 

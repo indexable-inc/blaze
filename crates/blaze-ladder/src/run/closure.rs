@@ -745,9 +745,9 @@ mod tests {
                         )
                         .expect("check_one_with succeeds");
                     assert!(out.is_some());
-                    reads.fetch_add(typing.counts().read as usize, Ordering::SeqCst);
+                    reads.fetch_add(usize::try_from(typing.counts().read).expect("one read per thread"), Ordering::SeqCst);
                     checked.fetch_add(
-                        typing.counts().checked[RunChecked::Dependency.index()] as usize,
+                        usize::try_from(typing.counts().checked[RunChecked::Dependency.index()]).expect("one check per thread"),
                         Ordering::SeqCst,
                     );
                 });

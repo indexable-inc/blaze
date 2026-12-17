@@ -143,6 +143,44 @@ pub enum FactKind {
     SameCrate = 31,
 }
 
+impl FactKind {
+    const fn wire_byte(self) -> u8 {
+        match self {
+            Self::Name => 1,
+            Self::TraitsInScope => 2,
+            Self::Head => 3,
+            Self::Predicates => 4,
+            Self::Adt => 5,
+            Self::ImplBucket => 6,
+            Self::ImplHeader => 7,
+            Self::InherentBucket => 8,
+            Self::AssocItem => 9,
+            Self::Lang => 10,
+            Self::LangPath => 11,
+            Self::Const => 12,
+            Self::Opaque => 13,
+            Self::Attrs => 14,
+            Self::TraitDef => 15,
+            Self::AssocParent => 16,
+            Self::ConstHolds => 17,
+            Self::ConstParams => 18,
+            Self::Closure => 19,
+            Self::AssocGenerics => 20,
+            Self::CrateBucket => 21,
+            Self::Coroutine => 22,
+            Self::BorrowAdt => 23,
+            Self::BorrowHead => 24,
+            Self::TypeAlias => 25,
+            Self::FieldDefaults => 26,
+            Self::MemberVisible => 27,
+            Self::MemberUnstable => 28,
+            Self::AdtHeader => 29,
+            Self::ConstCall => 30,
+            Self::SameCrate => 31,
+        }
+    }
+}
+
 /// One fact a body's check asked for (module docs). Ordered as its bytes are
 /// ([`Fact::bytes`]): kind, key, detail.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -157,7 +195,7 @@ impl Fact {
     /// order of their bytes.
     pub fn bytes(&self) -> [u8; 25] {
         let mut out = [0u8; 25];
-        let bytes = core::iter::once(self.kind as u8).chain(self.key.to_be_bytes()).chain(self.detail.to_be_bytes());
+        let bytes = core::iter::once(self.kind.wire_byte()).chain(self.key.to_be_bytes()).chain(self.detail.to_be_bytes());
         for (dst, byte) in out.iter_mut().zip(bytes) {
             *dst = byte;
         }

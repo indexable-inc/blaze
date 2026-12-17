@@ -29,9 +29,7 @@ use super::{MemoryStore, PASSED, alloc, fixture, run_whole, walk_into};
 
 /// The lang items, the impls of `Copy` the loop needs, `transmute` as the pinned core declares
 /// it, and `AlignmentEnum`'s 64 variants with core's `Alignment` and `Layout` shapes.
-macro_rules! common {
-    () => {
-        "#![feature(no_core, lang_items, rustc_attrs, intrinsics)]
+const COMMON: &str = "#![feature(no_core, lang_items, rustc_attrs, intrinsics)]
 #![no_core]
 #![no_main]
 #![allow(internal_features, dead_code)]
@@ -141,14 +139,13 @@ fn copy(a: A64) -> A64 {
 fn pass(l: L) -> L {
     l
 }
-"
-    };
-}
+";
 
 /// (c1): the transmute in an `#[inline(never)] unsafe fn` at run time.
-const C1: &str = concat!(
-    common!(),
-    "
+fn c1() -> String {
+    [
+        COMMON,
+        "
 #[inline(never)]
 unsafe fn make(size: usize, align: usize) -> L {
     L { size, align: unsafe { transmute::<usize, W>(align) } }
@@ -171,17 +168,19 @@ pub extern \"C-unwind\" fn main() -> i32 {
     }
     250
 }
-"
-);
+",
+    ].concat()
+}
 
 /// (c2): `valid` first, then the transmute in a `const fn` called at run time. Over n in 0..63:
 /// an alignment of 2^63 leaves no room for a size of 16 (`valid` refuses it, as core's
 /// `Layout::from_size_align` does; the first run returned 163 for exactly that, 2026-11-17).
 /// `main` is `extern "C-unwind"` in both programs, as this file's other rows are: an
 /// `extern "C"` one needs the `panic_cannot_unwind` lang item the fixture does not declare.
-const C2: &str = concat!(
-    common!(),
-    "
+fn c2() -> String {
+    [
+        COMMON,
+        "
 #[inline(never)]
 fn valid(size: usize, align: usize) -> bool {
     if align == 0 {
@@ -217,8 +216,9 @@ pub extern \"C-unwind\" fn main() -> i32 {
     }
     250
 }
-"
-);
+",
+    ].concat()
+}
 
 /// `text` walked over names records and run whole, both before either is asserted (as
 /// `row`). Prints "match layouts <name>: walk <counts or refusal>; status <n or refusal>".
@@ -245,11 +245,11 @@ fn small(name: &str, text: &str) {
 /// (c1), expected 250.
 #[test]
 fn c1_all_sixty_four_through_a_small_main() {
-    small("(c1) all 64, run-time transmute, small main", C1);
+    small("(c1) all 64, run-time transmute, small main", &c1());
 }
 
 /// (c2), expected 250.
 #[test]
 fn c2_all_sixty_four_through_a_const_fn_after_a_check() {
-    small("(c2) all 64, const fn transmute after valid", C2);
+    small("(c2) all 64, const fn transmute after valid", &c2());
 }

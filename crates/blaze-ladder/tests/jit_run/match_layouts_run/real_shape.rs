@@ -30,9 +30,7 @@ use super::{MemoryStore, PASSED, alloc, fixture, run_whole, walk_into};
 /// The lang items (`panic_location` too, for (r4) and (r7)'s calls of a tracked fn from an
 /// untracked `main`, which make a `Location` row), `Copy` for the loop's types, `transmute` as
 /// the pinned core declares it, and `AlignmentEnum`'s 64 variants as `A64` with its copy.
-macro_rules! head {
-    () => {
-        "#![feature(no_core, lang_items, rustc_attrs, intrinsics)]
+const HEAD: &str = "#![feature(no_core, lang_items, rustc_attrs, intrinsics)]
 #![no_core]
 #![no_main]
 #![allow(internal_features, dead_code, unused_unsafe)]
@@ -151,14 +149,10 @@ fn valid(size: usize, align: usize) -> bool {
     }
     size <= 9223372036854775807 - (align - 1)
 }
-"
-    };
-}
+";
 
 /// `L` and its by-value pass, after the row's `W`.
-macro_rules! layout {
-    () => {
-        "
+const LAYOUT: &str = "
 struct L {
     size: usize,
     align: W,
@@ -168,38 +162,27 @@ struct L {
 fn pass(l: L) -> L {
     l
 }
-"
-    };
-}
+";
 
 /// (c2)'s newtype: a tuple struct.
-macro_rules! tuple_w {
-    () => {
-        "
+const TUPLE_W: &str = "
 #[repr(transparent)]
 struct W(A64);
-"
-    };
-}
+";
 
 /// Core's `Alignment`: a named field.
-macro_rules! named_w {
-    () => {
-        "
+const NAMED_W: &str = "
 #[repr(transparent)]
 struct W {
     inner: A64,
 }
-"
-    };
-}
+";
 
 /// `main`: `make` is the call that builds an `L` from `16` and `want`, `field` the newtype's
 /// field (`0` or `inner`).
-macro_rules! main_of {
-    ($make:literal, $field:literal) => {
-        concat!(
-            "
+fn main_of(make: &str, field: &str) -> String {
+    [
+        "
 #[unsafe(no_mangle)]
 pub extern \"C-unwind\" fn main() -> i32 {
     let mut n: usize = 0;
@@ -209,14 +192,14 @@ pub extern \"C-unwind\" fn main() -> i32 {
             return (128 + n) as i32;
         }
         let l = pass(",
-            $make,
-            ");
+        make,
+        ");
         if l.size != 16 {
             return (1 + n) as i32;
         }
         let a = copy(l.align.",
-            $field,
-            ");
+        field,
+        ");
         if a as usize != want {
             return (64 + n) as i32;
         }
@@ -224,30 +207,32 @@ pub extern \"C-unwind\" fn main() -> i32 {
     }
     250
 }
-"
-        )
-    };
+",
+    ].concat()
 }
 
 /// (r1): `Dst` and `Src` inferred.
-const R1: &str = concat!(
-    head!(),
-    tuple_w!(),
-    layout!(),
-    "
+fn r1() -> String {
+    [
+        HEAD,
+        TUPLE_W,
+        LAYOUT,
+        "
 const fn make_const(size: usize, align: usize) -> L {
     L { size, align: unsafe { transmute(align) } }
 }
 ",
-    main_of!("make_const(16, want)", "0")
-);
+        &main_of("make_const(16, want)", "0"),
+    ].concat()
+}
 
 /// (r2): through `mem`'s re-export.
-const R2: &str = concat!(
-    head!(),
-    tuple_w!(),
-    layout!(),
-    "
+fn r2() -> String {
+    [
+        HEAD,
+        TUPLE_W,
+        LAYOUT,
+        "
 mod mem {
     pub use crate::transmute;
 }
@@ -256,55 +241,63 @@ const fn make_const(size: usize, align: usize) -> L {
     L { size, align: unsafe { mem::transmute::<usize, W>(align) } }
 }
 ",
-    main_of!("make_const(16, want)", "0")
-);
+        &main_of("make_const(16, want)", "0"),
+    ].concat()
+}
 
 /// (r3): the named-field newtype.
-const R3: &str = concat!(
-    head!(),
-    named_w!(),
-    layout!(),
-    "
+fn r3() -> String {
+    [
+        HEAD,
+        NAMED_W,
+        LAYOUT,
+        "
 const fn make_const(size: usize, align: usize) -> L {
     L { size, align: unsafe { transmute::<usize, W>(align) } }
 }
 ",
-    main_of!("make_const(16, want)", "inner")
-);
+        &main_of("make_const(16, want)", "inner"),
+    ].concat()
+}
 
 /// (r4): `#[track_caller]`.
-const R4: &str = concat!(
-    head!(),
-    tuple_w!(),
-    layout!(),
-    "
+fn r4() -> String {
+    [
+        HEAD,
+        TUPLE_W,
+        LAYOUT,
+        "
 #[track_caller]
 const fn make_const(size: usize, align: usize) -> L {
     L { size, align: unsafe { transmute::<usize, W>(align) } }
 }
 ",
-    main_of!("make_const(16, want)", "0")
-);
+        &main_of("make_const(16, want)", "0"),
+    ].concat()
+}
 
 /// (r5): a `const unsafe fn`, the literal the tail of an `unsafe` block.
-const R5: &str = concat!(
-    head!(),
-    tuple_w!(),
-    layout!(),
-    "
+fn r5() -> String {
+    [
+        HEAD,
+        TUPLE_W,
+        LAYOUT,
+        "
 const unsafe fn make_const(size: usize, align: usize) -> L {
     unsafe { L { size, align: transmute::<usize, W>(align) } }
 }
 ",
-    main_of!("unsafe { make_const(16, want) }", "0")
-);
+        &main_of("unsafe { make_const(16, want) }", "0"),
+    ].concat()
+}
 
 /// (r6): a body-declared check, called first, its parameters named as the outer fn's.
-const R6: &str = concat!(
-    head!(),
-    tuple_w!(),
-    layout!(),
-    "
+fn r6() -> String {
+    [
+        HEAD,
+        TUPLE_W,
+        LAYOUT,
+        "
 const fn make_const(size: usize, align: usize) -> L {
     #[rustc_no_mir_inline]
     #[inline]
@@ -317,15 +310,17 @@ const fn make_const(size: usize, align: usize) -> L {
     L { size, align: unsafe { transmute::<usize, W>(align) } }
 }
 ",
-    main_of!("make_const(16, want)", "0")
-);
+        &main_of("make_const(16, want)", "0"),
+    ].concat()
+}
 
 /// (r7): all six at once, as core writes `from_size_align_unchecked`.
-const R7: &str = concat!(
-    head!(),
-    named_w!(),
-    layout!(),
-    "
+fn r7() -> String {
+    [
+        HEAD,
+        NAMED_W,
+        LAYOUT,
+        "
 mod mem {
     pub use crate::transmute;
 }
@@ -345,8 +340,9 @@ const unsafe fn make_const(size: usize, align: usize) -> L {
     unsafe { L { size, align: mem::transmute(align) } }
 }
 ",
-    main_of!("unsafe { make_const(16, want) }", "inner")
-);
+        &main_of("unsafe { make_const(16, want) }", "inner"),
+    ].concat()
+}
 
 // THE REVERSE DIRECTION (piece 5, second round): rows (r1)..(r7) all return 250, so `align`
 // is already a stack address when core's `from_size_align_unchecked` receives it; its callers
@@ -363,12 +359,11 @@ const unsafe fn make_const(size: usize, align: usize) -> L {
 
 /// `NZ` (core's `NonZero<usize>`: transparent over a transparent valid-range newtype over
 /// `usize`), `as_nz` (the transmute FROM the by-pointer aggregate `W` TO `NZ`), `NZ::get` of
-/// body `$get`, `W::as_usize` and `L::align(&self)` as core writes them, and `Copy` for the
+/// body `get`, `W::as_usize` and `L::align(&self)` as core writes them, and `Copy` for the
 /// enum and the newtype (`as_usize(self)` of a field behind `&self` copies it out).
-macro_rules! chain {
-    ($get:literal) => {
-        concat!(
-            "
+fn chain(get: &str) -> String {
+    [
+        "
 impl Copy for A64 {}
 impl Copy for W {}
 
@@ -388,8 +383,8 @@ impl NZ {
     #[inline(never)]
     fn get(self) -> usize {
         ",
-            $get,
-            "
+        get,
+        "
     }
 }
 
@@ -406,17 +401,15 @@ impl L {
         self.align.as_usize()
     }
 }
-"
-        )
-    };
+",
+    ].concat()
 }
 
 /// `main` with two reads of the alignment back as a `usize`, `first` and `second`, after `make`
 /// built `l`.
-macro_rules! main_two {
-    ($make:literal, $first:literal, $second:literal) => {
-        concat!(
-            "
+fn main_two(make: &str, first: &str, second: &str) -> String {
+    [
+        "
 #[unsafe(no_mangle)]
 pub extern \"C-unwind\" fn main() -> i32 {
     let mut n: usize = 0;
@@ -426,20 +419,20 @@ pub extern \"C-unwind\" fn main() -> i32 {
             return 200;
         }
         let l = pass(",
-            $make,
-            ");
+        make,
+        ");
         if l.size != 16 {
             return (1 + n) as i32;
         }
         let first: usize = ",
-            $first,
-            ";
+        first,
+        ";
         if first != want {
             return (64 + n) as i32;
         }
         let second: usize = ",
-            $second,
-            ";
+        second,
+        ";
         if second != want {
             return (128 + n) as i32;
         }
@@ -447,51 +440,51 @@ pub extern \"C-unwind\" fn main() -> i32 {
     }
     250
 }
-"
-        )
-    };
+",
+    ].concat()
 }
 
 /// (c2)'s `make_const`.
-macro_rules! plain_make {
-    () => {
-        "
+const PLAIN_MAKE: &str = "
 const fn make_const(size: usize, align: usize) -> L {
     L { size, align: unsafe { transmute::<usize, W>(align) } }
 }
-"
-    };
-}
+";
 
 /// (r8): the transmute `W -> NZ` by value, then `get` as `self.0.0`; first of `l`'s own
 /// alignment, then of a fresh one's.
-const R8: &str = concat!(
-    head!(),
-    tuple_w!(),
-    layout!(),
-    chain!("self.0.0"),
-    plain_make!(),
-    main_two!("make_const(16, want)", "as_nz(l.align).get()", "as_nz(pass(make_const(16, want)).align).get()")
-);
+fn r8() -> String {
+    [
+        HEAD,
+        TUPLE_W,
+        LAYOUT,
+        &chain("self.0.0"),
+        PLAIN_MAKE,
+        &main_two("make_const(16, want)", "as_nz(l.align).get()", "as_nz(pass(make_const(16, want)).align).get()"),
+    ].concat()
+}
 
 /// (r9): through `&self` on `L` (`l.align()`), then the round trip `make_const(l.size,
 /// l.align())` read back the same way.
-const R9: &str = concat!(
-    head!(),
-    tuple_w!(),
-    layout!(),
-    chain!("self.0.0"),
-    plain_make!(),
-    main_two!("make_const(16, want)", "l.align()", "pass(make_const(l.size, l.align())).align()")
-);
+fn r9() -> String {
+    [
+        HEAD,
+        TUPLE_W,
+        LAYOUT,
+        &chain("self.0.0"),
+        PLAIN_MAKE,
+        &main_two("make_const(16, want)", "l.align()", "pass(make_const(l.size, l.align())).align()"),
+    ].concat()
+}
 
 /// (r10): `as usize` of the enum held in `L`, behind a reference and by value (a Rust-ABI
 /// aggregate argument is passed by pointer either way).
-const R10: &str = concat!(
-    head!(),
-    tuple_w!(),
-    layout!(),
-    "
+fn r10() -> String {
+    [
+        HEAD,
+        TUPLE_W,
+        LAYOUT,
+        "
 impl Copy for A64 {}
 
 #[inline(never)]
@@ -504,19 +497,21 @@ fn cast_by_value(l: L) -> usize {
     l.align.0 as usize
 }
 ",
-    plain_make!(),
-    main_two!("make_const(16, want)", "cast_by_ref(&l)", "cast_by_value(l)")
-);
+        PLAIN_MAKE,
+        &main_two("make_const(16, want)", "cast_by_ref(&l)", "cast_by_value(l)"),
+    ].concat()
+}
 
 /// (r11): (r9) with (r7)'s `make_const`, core's real callee (`#[track_caller] const unsafe
 /// fn`, the named field, `mem::transmute` inferred, the body-declared check): the whole real
 /// chain in one program.
-const R11: &str = concat!(
-    head!(),
-    named_w!(),
-    layout!(),
-    chain!("self.0.0"),
-    "
+fn r11() -> String {
+    [
+        HEAD,
+        NAMED_W,
+        LAYOUT,
+        &chain("self.0.0"),
+        "
 mod mem {
     pub use crate::transmute;
 }
@@ -536,34 +531,37 @@ const unsafe fn make_const(size: usize, align: usize) -> L {
     unsafe { L { size, align: mem::transmute(align) } }
 }
 ",
-    main_two!("unsafe { make_const(16, want) }", "l.align()", "pass(unsafe { make_const(l.size, l.align()) }).align()")
-);
+        &main_two("unsafe { make_const(16, want) }", "l.align()", "pass(unsafe { make_const(l.size, l.align()) }).align()"),
+    ].concat()
+}
 
 /// (r12): (r9) with `get` as core writes it, a transmute `NZ -> usize` by value (core's
 /// `transmute_unchecked`, the same lowering arm: intrinsics.rs `W::Transmute |
 /// W::TransmuteUnchecked`).
-const R12: &str = concat!(
-    head!(),
-    tuple_w!(),
-    layout!(),
-    chain!("unsafe { transmute::<NZ, usize>(self) }"),
-    plain_make!(),
-    main_two!("make_const(16, want)", "l.align()", "pass(make_const(l.size, l.align())).align()")
-);
+fn r12() -> String {
+    [
+        HEAD,
+        TUPLE_W,
+        LAYOUT,
+        &chain("unsafe { transmute::<NZ, usize>(self) }"),
+        PLAIN_MAKE,
+        &main_two("make_const(16, want)", "l.align()", "pass(make_const(l.size, l.align())).align()"),
+    ].concat()
+}
 
-const ROWS: [(&str, &str); 12] = [
-    ("(r1) inferred transmute", R1),
-    ("(r2) mem::transmute re-export", R2),
-    ("(r3) named-field newtype", R3),
-    ("(r4) #[track_caller]", R4),
-    ("(r5) const unsafe fn, unsafe-block tail", R5),
-    ("(r6) body-declared const fn check", R6),
-    ("(r7) all together, the real shape", R7),
-    ("(r8) transmute W -> NZ, get as self.0.0", R8),
-    ("(r9) &self align() and the round trip", R9),
-    ("(r10) as usize of the enum in L, by ref and by value", R10),
-    ("(r11) r9 with the real callee", R11),
-    ("(r12) r9 with get by transmute NZ -> usize", R12),
+const ROWS: [(&str, fn() -> String); 12] = [
+    ("(r1) inferred transmute", r1),
+    ("(r2) mem::transmute re-export", r2),
+    ("(r3) named-field newtype", r3),
+    ("(r4) #[track_caller]", r4),
+    ("(r5) const unsafe fn, unsafe-block tail", r5),
+    ("(r6) body-declared const fn check", r6),
+    ("(r7) all together, the real shape", r7),
+    ("(r8) transmute W -> NZ, get as self.0.0", r8),
+    ("(r9) &self align() and the round trip", r9),
+    ("(r10) as usize of the enum in L, by ref and by value", r10),
+    ("(r11) r9 with the real callee", r11),
+    ("(r12) r9 with get by transmute NZ -> usize", r12),
 ];
 
 /// Every row walked and run, every line printed, then every row asserted: 250 is every `n`
@@ -571,11 +569,12 @@ const ROWS: [(&str, &str); 12] = [
 /// refusing; (r8)..(r12): 64 + n the first read wrong, 128 + n the second, 200 `valid`.
 #[test]
 fn real_shape_one_difference_at_a_time() {
-    let said = ROWS.map(|(name, text)| {
-        let f = fixture(text);
+    let said = ROWS.map(|(name, source)| {
+        let text = source();
+        let f = fixture(&text);
         let mut store = MemoryStore::new_in(alloc());
         let walked = walk_into(&f, &mut store);
-        let ran = run_whole(text);
+        let ran = run_whole(&text);
         match (&walked, &ran) {
             (Ok(counts), Ok(status)) => println!("real shape {name}: walk {counts}; status {status}"),
             (Ok(counts), Err(e)) => println!("real shape {name}: walk {counts}; status REFUSED: {e}"),

@@ -166,6 +166,7 @@ pub(super) fn class(refusal: &Front2Refusal) -> Box<str> {
         Front2Refusal::NoRowPath(no) => format!("no row path: {}", no.why).into_boxed_str(),
         Front2Refusal::Front(..)
         | Front2Refusal::MissingModule { .. }
+        | Front2Refusal::ItemMacro { .. }
         | Front2Refusal::AmbiguousModule { .. }
         | Front2Refusal::NoMain
         | Front2Refusal::MainTakenBy { .. }

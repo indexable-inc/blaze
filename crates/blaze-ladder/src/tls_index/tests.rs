@@ -64,7 +64,7 @@ fn the_descriptor_has_a_32_byte_row_per_index() {
     assert_eq!((count, cap), (2, 2));
     assert_eq!(head.relocs.as_slice(), [DataReloc { offset: 32, target: DataTarget::Local(1) }]);
     let rows = &desc.allocs[1];
-    assert_eq!(rows.bytes.len() as u64, cap * 32, "cap rows of 32 bytes each");
+    assert_eq!(blaze_own::Int::widen_to::<u64>(rows.bytes.len()), cap * 32, "cap rows of 32 bytes each");
     assert_eq!([word(&rows.bytes, 0), word(&rows.bytes, 8), word(&rows.bytes, 24)], [8, 8, 8], "row 0: size, align, init_len");
     assert_eq!([word(&rows.bytes, 32), word(&rows.bytes, 40), word(&rows.bytes, 56)], [1, 8, 1], "row 1: size, align, init_len");
     assert_eq!(

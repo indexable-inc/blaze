@@ -2766,7 +2766,7 @@ fn run_instance_loop<'a, 'f, P: FrontEnd, T: Typing<P>, A: core::alloc::Allocato
     {
         post_lir_abi(program, i, name, generic, &core.work, fn_alloc)?.map(|abi| {
             let mut key = blaze_ids::Hasher::new("blaze-ladder JIT emission context 1");
-            key.id(&abi).update(&[opt_tier as u8]);
+            key.id(&abi).update(&[opt_tier.wire_byte()]);
             if let PolySink::Entry(variant, capture) = poly_sink {
                 key.update(&[variant]);
                 if let Some(machine) = capture {
@@ -9330,80 +9330,65 @@ pub struct InstanceShown {
     pub args: Option<Box<str>>,
 }
 
-macro_rules! define_maker_struct {
-    ($(#[$cfg:meta])* ; $($generics:tt)*) => {
-        /// THE RECORD WALK'S MAKER, held by the parent for the whole program (D124): one owned session
-        /// over the names READ FROM RECORDS. Construction resolves, reads and checks nothing; the
-        /// first [`Make::make`] constructs the lazy program over the records (no `resolve_crates`
-        /// anywhere under it), and every make after it types only the bodies its instance needs
-        /// (`check_one`). A run that finds every record constructs no program and reads no record.
-        ///
-        /// What the records could not answer is in their log (front2 source.rs): after each make the
-        /// log is read, and a make over a log that is not empty is refused
-        /// ([`LazyRefusal::RecordsVoid`]), as is every make after it (the session is void).
-        ///
-        /// Two type parameters, each a seam chosen by type (rule 78): `G`, the proof a make is handed
-        /// (body_ids.rs `Grant`: blaze-cli's run gate's `Runnable` in production, `Fixture` in
-        /// test/testing builds), and `T`, where a body's checked columns come from ([`Typing`]).
-        $(#[$cfg])*
-        pub struct Maker<$($generics)*> {
-            /// Where each body's checked columns come from.
-            typing: T,
-            /// The proof the maker's makes are handed: a type only.
-            grant: core::marker::PhantomData<fn(&G)>,
-            names: NamesRecords<'n>,
-            entry: Option<ItemKey>,
-            /// Where its program starts: the front's roots' say (run/special.rs `MakerStart`).
-            start: crate::run::special::MakerStart,
-            made: Option<(RecordsProgram<'n>, MakerState)>,
-            /// Moved into the program when the first miss constructs it.
-            pending_world: Option<WorldBridge<'n>>,
-            alloc: Alloc<'static>,
-            checks: CheckCount,
-            /// Where a large or slow make is reported (passed at construction); `None`: nowhere, untimed.
-            watch: Option<MakeWatch<'n>>,
-            builder_meta: Builder,
-            checked_body_digest: Option<ContentId>,
-            /// How its builds record their read lists ([`Maker::plant_reads`]): `ReadPlant::None` but
-            /// in the planted control.
-            plant: ReadPlant,
-            /// Optional side-car `BLZLIR03` capture target for cold `--release` export walks.
-            lto_lir_capture: Option<(blaze_tier::Machine, blaze_own::SharedAlloc<'static>)>,
-            /// Whether `Order::make` emits full machine-code entries or lightweight `BLZLRS01` stubs.
-            emit_mode: EmitMode,
-            /// Whether slow/large function reports are emitted directly via `(watch.report)(sizes)`.
-            report_slow_makes: bool,
-            /// Most recently captured encoded `BLZLIR03` payload from [`Self::make_over`].
-            captured_lir: Option<blaze_own::Vec<u8, blaze_own::SharedAlloc<'static>>>,
-            wave: Option<WaveCapture>,
-            /// Cached `compiler_builtins` soft-float routine bindings usable even before `self.made` is
-            /// constructed (e.g. warm export LTO runs with 100% `HomeCodeStore` hits).
-            routines: core::cell::OnceCell<crate::front2::builtins_shim::Bound>,
-            /// The command's shared lazy front ([`Maker::share_front`]), attached to the program in the
-            /// make that makes it ([`Maker::construct`]), so that FIRST make reads and fills it too.
-            /// `None`: the program's heads and constants are its own.
-            shared: Option<crate::front2::program::lazy::SharedLazyFrontHandle>,
-            /// Explicitly injected host runtime shim crate indices (empty by default; `[shim_idx]` for
-            /// self-compiled proc-macros) whose strong `#[no_mangle]` / `#[export_name]` exports
-            /// override sysroot defaults in [`RecordsProgram`].
-            export_override_crates: Covariant<'static, CapVec<usize>>,
-            /// Whether full depth-4 BFS callee-side interprocedural polymorphization (`compute_poly_summary`)
-            /// is permitted for this maker (disabled by default on production `of_roots`/`of_start` makers,
-            /// which run zero-`try_ensure` `WitnessFree` by default; enabled on fixture `new`/`typed` makers).
-            interproc_poly: bool,
-        }
-    };
+/// THE RECORD WALK'S MAKER, held by the parent for the whole program (D124): one owned session
+/// over the names READ FROM RECORDS. Construction resolves, reads and checks nothing; the
+/// first [`Make::make`] constructs the lazy program over the records (no `resolve_crates`
+/// anywhere under it), and every make after it types only the bodies its instance needs
+/// (`check_one`). A run that finds every record constructs no program and reads no record.
+///
+/// What the records could not answer is in their log (front2 source.rs): after each make the
+/// log is read, and a make over a log that is not empty is refused
+/// ([`LazyRefusal::RecordsVoid`]), as is every make after it (the session is void).
+///
+/// Two type parameters, each a seam chosen by type (rule 78): `G`, the proof a make is handed
+/// (body_ids.rs `Grant`: blaze-cli's run gate's `Runnable` in production, `Fixture` in
+/// test/testing builds), and `T`, where a body's checked columns come from ([`Typing`]).
+pub struct Maker<'n, G: Grant, T: Typing<RecordsProgram<'n>> = SecondCheck> {
+    /// Where each body's checked columns come from.
+    typing: T,
+    /// The proof the maker's makes are handed: a type only.
+    grant: core::marker::PhantomData<fn(&G)>,
+    names: NamesRecords<'n>,
+    entry: Option<ItemKey>,
+    /// Where its program starts: the front's roots' say (run/special.rs `MakerStart`).
+    start: crate::run::special::MakerStart,
+    made: Option<(RecordsProgram<'n>, MakerState)>,
+    /// Moved into the program when the first miss constructs it.
+    pending_world: Option<WorldBridge<'n>>,
+    alloc: Alloc<'static>,
+    checks: CheckCount,
+    /// Where a large or slow make is reported (passed at construction); `None`: nowhere, untimed.
+    watch: Option<MakeWatch<'n>>,
+    builder_meta: Builder,
+    checked_body_digest: Option<ContentId>,
+    /// How its builds record their read lists ([`Maker::plant_reads`]): `ReadPlant::None` but
+    /// in the planted control.
+    plant: ReadPlant,
+    /// Optional side-car `BLZLIR03` capture target for cold `--release` export walks.
+    lto_lir_capture: Option<(blaze_tier::Machine, blaze_own::SharedAlloc<'static>)>,
+    /// Whether `Order::make` emits full machine-code entries or lightweight `BLZLRS01` stubs.
+    emit_mode: EmitMode,
+    /// Whether slow/large function reports are emitted directly via `(watch.report)(sizes)`.
+    report_slow_makes: bool,
+    /// Most recently captured encoded `BLZLIR03` payload from [`Self::make_over`].
+    captured_lir: Option<blaze_own::Vec<u8, blaze_own::SharedAlloc<'static>>>,
+    wave: Option<WaveCapture>,
+    /// Cached `compiler_builtins` soft-float routine bindings usable even before `self.made` is
+    /// constructed (e.g. warm export LTO runs with 100% `HomeCodeStore` hits).
+    routines: core::cell::OnceCell<crate::front2::builtins_shim::Bound>,
+    /// The command's shared lazy front ([`Maker::share_front`]), attached to the program in the
+    /// make that makes it ([`Maker::construct`]), so that FIRST make reads and fills it too.
+    /// `None`: the program's heads and constants are its own.
+    shared: Option<crate::front2::program::lazy::SharedLazyFrontHandle>,
+    /// Explicitly injected host runtime shim crate indices (empty by default; `[shim_idx]` for
+    /// self-compiled proc-macros) whose strong `#[no_mangle]` / `#[export_name]` exports
+    /// override sysroot defaults in [`RecordsProgram`].
+    export_override_crates: Covariant<'static, CapVec<usize>>,
+    /// Whether full depth-4 BFS callee-side interprocedural polymorphization (`compute_poly_summary`)
+    /// is permitted for this maker (disabled by default on production `of_roots`/`of_start` makers,
+    /// which run zero-`try_ensure` `WitnessFree` by default; enabled on fixture `new`/`typed` makers).
+    interproc_poly: bool,
 }
-
-define_maker_struct!(
-    #[cfg(any(test, feature = "testing"))] ;
-    'n, G: Grant = Fixture, T: Typing<RecordsProgram<'n>> = SecondCheck
-);
-
-define_maker_struct!(
-    #[cfg(not(any(test, feature = "testing")))] ;
-    'n, G: Grant, T: Typing<RecordsProgram<'n>> = SecondCheck
-);
 
 #[cfg(any(test, feature = "testing"))]
 impl<'n> Maker<'n, Fixture, SecondCheck> {
@@ -9417,7 +9402,7 @@ impl<'n> Maker<'n, Fixture, SecondCheck> {
     /// crate's walks (`Fixture`), each body checked in the make, untimed. A parent whose roots
     /// name another start takes [`Maker::of_roots`]; a walk reading another typing,
     /// [`Maker::typed`].
-    pub fn new(names: NamesRecords<'n>, entry: Option<ItemKey>, builder: &Builder, alloc: Alloc<'static>) -> Maker<'n> {
+    pub fn new(names: NamesRecords<'n>, entry: Option<ItemKey>, builder: &Builder, alloc: Alloc<'static>) -> Self {
         Maker::starting(names, entry, crate::run::special::MakerStart::ByRule, SecondCheck, builder, None, true, alloc)
     }
 }
