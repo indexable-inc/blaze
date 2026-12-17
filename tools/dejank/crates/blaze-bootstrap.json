@@ -201,6 +201,33 @@
         "tools/mblaze/tests/test_macro_expand.c",
         "tools/mblaze/tests/test_workspace.c"
       ]
+    },
+    {
+      "lane": "H311",
+      "severity": "P0",
+      "summary": "Align Stage-0 core methods and harden bootstrap code generation",
+      "mechanism": "Resolve, fold and emit integer rounding and casts, pointer methods, Option predicates and checked slice operations. Cover two-limb arithmetic, atomic and wrapper types, and preserve literal macro diagnostics. Stabilize bootstrap traversal and diagnostics, distinguish target cache keys and check image, reference and JIT bounds.",
+      "files": [
+        "crates/blaze-bootstrap/src/buckets.rs",
+        "crates/blaze-bootstrap/src/cache.rs",
+        "crates/blaze-bootstrap/src/codegen.rs",
+        "crates/blaze-bootstrap/src/front.rs",
+        "crates/blaze-bootstrap/src/front/literals.rs",
+        "crates/blaze-bootstrap/src/jit.rs",
+        "crates/blaze-bootstrap/src/lower.rs",
+        "crates/blaze-bootstrap/src/scope.rs",
+        "tools/mblaze/runtime/mblaze_core.h",
+        "tools/mblaze/runtime/mblaze_intrinsics.h",
+        "tools/mblaze/src/ast.h",
+        "tools/mblaze/src/const_eval.c",
+        "tools/mblaze/src/const_eval.h",
+        "tools/mblaze/src/core_prelude.c",
+        "tools/mblaze/src/emit_c99.c",
+        "tools/mblaze/src/macro.c",
+        "tools/mblaze/src/resolve.c",
+        "tools/mblaze/tests/modern_core_methods.rs",
+        "tools/mblaze/tests/test_core_prelude.c"
+      ]
     }
   ],
   "open": [],
@@ -217,6 +244,7 @@
     "Wave-4 H179 (#4039) wired #4006 placed-surface/owner_cut/included-file boundary preservation in scope.rs and front.rs and completed a production panic-free and Stage-0 strictness sweep across all 22 source files (18 modified).",
     "Wave-5 H206 (#4072) fixed sign_par Result handling and removed MadeModule.chain/Path lifetime drift across all 25 external crate dependencies, eliminated remaining Stage-0 unsupported std methods (checked_next_multiple_of, div_ceil, raw PathBuf equality), verified all 14 mb_std_* FFI signatures, and audited all 18 remaining tools/mblaze/src/*.c files for C99 bounds/UB/realloc/ABI correctness (including 64-bit runtime ABI sizes for MbFmtFormatter, MbFmtArguments, and MbVec in core_prelude.c).",
     "Wave-6 H238 verified all 581 external C99 prototypes and fixed C99/C11 soundness & Stage-0 parity gaps across 25 tools/mblaze/src files, hardened FnCodeCache 256-bit key+payload binding and JIT relocation validation across 11 crates/blaze-bootstrap/src files, and verified zero signature drift across all 25 workspace dependencies and all 14 mb_std_* FFI shims (note: read-only audit flagged tools/mblaze/Makefile:393 expecting 49 packages vs 53 current manifests).",
-    "H284 counted 54 bootstrap libraries (root, 25 direct and 28 additional transitive dependencies) and 30 standalone blaze-typeck libraries after #4114. The typed_body re-export preserves existing imports. Static review found no further API mismatch or unsupported Stage-0 method. No compilation or tests were run."
+    "H284 counted 54 bootstrap libraries (root, 25 direct and 28 additional transitive dependencies) and 30 standalone blaze-typeck libraries after #4114. The typed_body re-export preserves existing imports. Static review found no further API mismatch or unsupported Stage-0 method. No compilation or tests were run.",
+    "H311 reviewed Stage-0 core method lowering, macro diagnostics and bootstrap determinism and bounds. Static review only. No builds or tests ran."
   ]
 }

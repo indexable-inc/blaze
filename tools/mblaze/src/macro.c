@@ -1827,6 +1827,32 @@ done:
     return expanded;
 }
 
+/* The C panic sink accepts a literal. Keep the record! padding diagnostic
+ * as tokens until the assertion's recursive pass expands concat!/stringify!. */
+static void push_panic_message(MbArena *arena, MbTokVec *out, const MbToken *args,
+                               size_t len, MbSpan span, MbStr default_msg) {
+    size_t p = 0u;
+    if (len > 0u && args[len - 1u].kind == MB_TOK_COMMA) { --len; }
+    if (len == 1u && args[0].kind == MB_TOK_STRING) {
+        tv_push(out, args[0]);
+        return;
+    }
+    if (p < len && args[p].kind == MB_TOK_COLONCOLON) { ++p; }
+    if (len - p >= 2u && (mb_str_eq_cstr(args[p].text, "core") ||
+                          mb_str_eq_cstr(args[p].text, "std")) &&
+        args[p + 1u].kind == MB_TOK_COLONCOLON) {
+        p += 2u;
+    }
+    if (len - p >= 4u && (mb_str_eq_cstr(args[p].text, "concat") ||
+                          mb_str_eq_cstr(args[p].text, "stringify")) &&
+        args[p + 1u].kind == MB_TOK_BANG && is_open_delim(args[p + 2u].kind) &&
+        find_matching_delim(args, len, p + 2u) == len - 1u) {
+        tv_push_slice(out, args, len);
+        return;
+    }
+    tv_push(out, make_str_tok(arena, default_msg, span));
+}
+
 static bool expand_builtin_macro(
     MbArena *arena,
     const char *filename,
@@ -1906,7 +1932,9 @@ static bool expand_builtin_macro(
         tv_push(&tmp, make_syn_tok(MB_TOK_LBRACE, "{", span));
         tv_push(&tmp, make_syn_tok(MB_TOK_IDENT, "__mb_panic", span));
         tv_push(&tmp, make_syn_tok(MB_TOK_LPAREN, "(", span));
-        tv_push(&tmp, make_str_tok(arena, mb_str_from_cstr("assertion failed"), span));
+        size_t msg = n > 1u ? s[1] : arg_len;
+        push_panic_message(arena, &tmp, args + msg, arg_len - msg, span,
+                           mb_str_from_cstr("assertion failed"));
         tv_push(&tmp, make_syn_tok(MB_TOK_RPAREN, ")", span));
         tv_push(&tmp, make_syn_tok(MB_TOK_SEMI, ";", span));
         tv_push(&tmp, make_syn_tok(MB_TOK_RBRACE, "}", span));
@@ -1941,7 +1969,9 @@ static bool expand_builtin_macro(
         tv_push(&tmp, make_syn_tok(MB_TOK_LBRACE, "{", span));
         tv_push(&tmp, make_syn_tok(MB_TOK_IDENT, "__mb_panic", span));
         tv_push(&tmp, make_syn_tok(MB_TOK_LPAREN, "(", span));
-        tv_push(&tmp, make_str_tok(arena, mb_str_from_cstr(is_ne ? "assert_ne failed" : "assert_eq failed"), span));
+        size_t msg = n > 2u ? s[2] : arg_len;
+        push_panic_message(arena, &tmp, args + msg, arg_len - msg, span,
+                           mb_str_from_cstr(is_ne ? "assert_ne failed" : "assert_eq failed"));
         tv_push(&tmp, make_syn_tok(MB_TOK_RPAREN, ")", span));
         tv_push(&tmp, make_syn_tok(MB_TOK_SEMI, ";", span));
         tv_push(&tmp, make_syn_tok(MB_TOK_RBRACE, "}", span));
@@ -1957,7 +1987,13 @@ static bool expand_builtin_macro(
         *handled_out = true;
         tv_push(out, make_syn_tok(MB_TOK_IDENT, "__mb_panic", span));
         tv_push(out, make_syn_tok(MB_TOK_LPAREN, "(", span));
-        tv_push(out, make_str_tok(arena, name, span));
+        MbTokVec message;
+        tv_init(&message);
+        push_panic_message(arena, &message, args, arg_len, span, name);
+        bool ok = expand_tokens_rec(arena, filename, message.items, message.len,
+                                    env, out, depth + 1u, err_out);
+        tv_free(&message);
+        if (!ok) { return false; }
         tv_push(out, make_syn_tok(MB_TOK_RPAREN, ")", span));
         return true;
     }

@@ -1695,6 +1695,8 @@ static const MbCoreMethodInfo k_core_methods[] = {
       MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
     { MB_RECV_SLICE, "split_at", MB_CORE_SELF_REF, 1u, 1u, false, true, "(&[T], &[T])",
       MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_SLICE, "split_at_checked", MB_CORE_SELF_REF, 1u, 1u, false, true, "Option<(&[T], &[T])>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
     { MB_RECV_SLICE, "first_chunk", MB_CORE_SELF_REF, 0u, 0u, false, true, "Option<&[T; N]>",
       MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
     { MB_RECV_SLICE, "last_chunk", MB_CORE_SELF_REF, 0u, 0u, false, true, "Option<&[T; N]>",
@@ -1763,6 +1765,10 @@ static const MbCoreMethodInfo k_core_methods[] = {
     { MB_RECV_MUT_SLICE, "split_last_chunk_mut", MB_CORE_SELF_MUT_REF, 0u, 0u, false, true, "Option<(&mut [T], &mut [T; N])>",
       MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
     { MB_RECV_MUT_SLICE, "split_at_mut", MB_CORE_SELF_MUT_REF, 1u, 1u, false, true, "(&mut [T], &mut [T])",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_MUT_SLICE, "split_at_mut_checked", MB_CORE_SELF_MUT_REF, 1u, 1u, false, true, "Option<(&mut [T], &mut [T])>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_MUT_SLICE, "as_chunks_mut", MB_CORE_SELF_MUT_REF, 0u, 0u, false, true, "(&mut [[T; N]], &mut [T])",
       MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
     { MB_RECV_MUT_SLICE, "chunks_mut", MB_CORE_SELF_MUT_REF, 1u, 1u, false, false, "ChunksMut<T>",
       MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
@@ -1946,6 +1952,10 @@ static const MbCoreMethodInfo k_core_methods[] = {
       MB_LOWER_UNARY_EXPR, MB_HDR_NONE, NULL, "(({r}).tag == (uint32_t){ty}__TAG_Some)", "Option" },
     { MB_RECV_OPTION, "is_none", MB_CORE_SELF_REF, 0u, 0u, false, true, "bool",
       MB_LOWER_UNARY_EXPR, MB_HDR_NONE, NULL, "(({r}).tag == (uint32_t){ty}__TAG_None)", "Option" },
+    { MB_RECV_OPTION, "is_some_and", MB_CORE_SELF_VALUE, 1u, 1u, false, false, "bool",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_OPTION, "is_none_or", MB_CORE_SELF_VALUE, 1u, 1u, false, false, "bool",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
     { MB_RECV_OPTION, "unwrap", MB_CORE_SELF_VALUE, 0u, 0u, false, true, "T",
       MB_LOWER_COMPILER_BUILTIN, MB_HDR_CORE, "mb_panic_cstr", NULL, NULL },
     { MB_RECV_OPTION, "expect", MB_CORE_SELF_VALUE, 1u, 1u, false, true, "T",
@@ -2135,7 +2145,11 @@ static const MbCoreMethodInfo k_core_methods[] = {
     { MB_RECV_INT, "checked_next_multiple_of", MB_CORE_SELF_VALUE, 1u, 1u, false, true, "Option<Self>",
       MB_LOWER_COMPILER_BUILTIN, MB_HDR_INTRINSICS, NULL, NULL, "u64" },
     { MB_RECV_INT, "next_multiple_of", MB_CORE_SELF_VALUE, 1u, 1u, false, true, "Self",
-      MB_LOWER_COMPILER_BUILTIN, MB_HDR_INTRINSICS, NULL, NULL, "u64" },
+      MB_LOWER_CALL_TYPED_PFX, MB_HDR_INTRINSICS, "mb_next_multiple_of_{ty}",
+      "mb_next_multiple_of_{ty}(({r}), ({0}))", "u64" },
+    { MB_RECV_INT, "is_multiple_of", MB_CORE_SELF_VALUE, 1u, 1u, false, true, "bool",
+      MB_LOWER_CALL_TYPED_PFX, MB_HDR_INTRINSICS, "mb_is_multiple_of_{ty}",
+      "mb_is_multiple_of_{ty}(({r}), ({0}))", "u64" },
     { MB_RECV_INT, "checked_div_ceil", MB_CORE_SELF_VALUE, 1u, 1u, false, true, "Option<Self>",
       MB_LOWER_CALL_TYPED_PFX, MB_HDR_INTRINSICS, "mb_checked_div_ceil_{ty}",
       "mb_checked_div_ceil_{ty}(({r}), ({0}))", "u64" },
@@ -2242,6 +2256,10 @@ static const MbCoreMethodInfo k_core_methods[] = {
     { MB_RECV_INT, "div_ceil", MB_CORE_SELF_VALUE, 1u, 1u, false, true, "Self",
       MB_LOWER_CALL_TYPED_PFX, MB_HDR_INTRINSICS, "mb_div_ceil_{ty}",
       "mb_div_ceil_{ty}(({r}), ({0}))", "u64" },
+    { MB_RECV_INT, "cast_signed", MB_CORE_SELF_VALUE, 0u, 0u, false, true, "SignedSelf",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, "u64" },
+    { MB_RECV_INT, "cast_unsigned", MB_CORE_SELF_VALUE, 0u, 0u, false, true, "UnsignedSelf",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, "i64" },
     { MB_RECV_INT, "ilog2", MB_CORE_SELF_VALUE, 0u, 0u, false, true, "u32",
       MB_LOWER_COMPILER_BUILTIN, MB_HDR_INTRINSICS, "mb_leading_zeros_{ty}", NULL, "u64" },
     { MB_RECV_INT, "min", MB_CORE_SELF_VALUE, 1u, 1u, false, false, "Self",
@@ -2329,7 +2347,7 @@ static const MbCoreMethodInfo k_core_methods[] = {
       MB_LOWER_CALL_TYPED_PFX, MB_HDR_CORE, "mb_{ty}_from_bits",
       "mb_{ty}_from_bits({0})", "f64" },
     { MB_RECV_FLOAT, "is_nan", MB_CORE_SELF_VALUE, 0u, 0u, false, true, "bool",
-      MB_LOWER_UNARY_EXPR, MB_HDR_NONE, NULL, "(({r}) != ({r}))", "f64" },
+      MB_LOWER_CALL_DIRECT, MB_HDR_MATH, "isnan", "(isnan({r}) != 0)", "f64" },
     { MB_RECV_FLOAT, "is_infinite", MB_CORE_SELF_VALUE, 0u, 0u, false, true, "bool",
       MB_LOWER_CALL_DIRECT, MB_HDR_MATH, "isinf", "(isinf({r}) != 0)", "f64" },
     { MB_RECV_FLOAT, "is_finite", MB_CORE_SELF_VALUE, 0u, 0u, false, true, "bool",
@@ -2438,6 +2456,12 @@ static const MbCoreMethodInfo k_core_methods[] = {
     /* =========================== Ptr (*const T / *mut T) =========================== */
     { MB_RECV_PTR, "is_null", MB_CORE_SELF_VALUE, 0u, 0u, false, true, "bool",
       MB_LOWER_UNARY_EXPR, MB_HDR_NONE, NULL, "(({r}) == NULL)", NULL },
+    { MB_RECV_PTR, "addr", MB_CORE_SELF_VALUE, 0u, 0u, false, false, "usize",
+      MB_LOWER_CAST, MB_HDR_NONE, NULL, "((size_t)(uintptr_t)({r}))", NULL },
+    { MB_RECV_PTR, "with_addr", MB_CORE_SELF_VALUE, 1u, 1u, false, false, "Self",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_PTR, "is_aligned", MB_CORE_SELF_VALUE, 0u, 0u, false, false, "bool",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
     { MB_RECV_PTR, "add", MB_CORE_SELF_VALUE, 1u, 1u, true, true, "Self",
       MB_LOWER_BINARY_EXPR, MB_HDR_NONE, NULL, "(({r}) + (size_t)({0}))", NULL },
     { MB_RECV_PTR, "sub", MB_CORE_SELF_VALUE, 1u, 1u, true, true, "Self",
@@ -2922,9 +2946,23 @@ size_t mb_core_emit_method_call(const MbCoreMethodInfo *method,
     }
 
     tpl = method->c99_template;
-    if (method->recv == MB_RECV_INT && method->name != NULL && strcmp(method->name, "abs") == 0 &&
-        ctx->type_suffix != NULL && strcmp(ctx->type_suffix, "i128") == 0) {
-        tpl = "mb_i128_abs(({r}))";
+    if (method->recv == MB_RECV_INT && method->name != NULL && ctx->type_suffix != NULL) {
+        bool signed_wide = strcmp(ctx->type_suffix, "i128") == 0;
+        if (strcmp(method->name, "is_multiple_of") == 0 && ctx->type_suffix[0] == 'i') {
+            return 0u;
+        }
+        /* Wide helpers in mblaze_core.h put the type before the operation. */
+        if (signed_wide || strcmp(ctx->type_suffix, "u128") == 0) {
+            if (signed_wide && strcmp(method->name, "abs") == 0) {
+                tpl = "mb_i128_abs(({r}))";
+            } else if (strcmp(method->name, "div_ceil") == 0) {
+                tpl = "mb_{ty}_div_ceil(({r}), ({0}))";
+            } else if (strcmp(method->name, "next_multiple_of") == 0) {
+                tpl = "mb_{ty}_next_multiple_of(({r}), ({0}))";
+            } else if (strcmp(method->name, "is_multiple_of") == 0) {
+                tpl = "mb_u128_is_multiple_of(({r}), ({0}))";
+            }
+        }
     }
     p = tpl;
     while (*p != '\0') {

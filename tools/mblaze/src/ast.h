@@ -324,6 +324,7 @@ typedef enum MbRtMethodKind {
     MB_RT_PTR_CAST_MUT,
     MB_RT_PTR_ADDR,
     MB_RT_PTR_WITH_ADDR,
+    MB_RT_PTR_IS_ALIGNED,
     MB_RT_PTR_READ_UNALIGNED,
     MB_RT_PTR_WRITE_UNALIGNED,
     MB_RT_PTR_NULL,
@@ -544,6 +545,8 @@ typedef enum MbRtMethodKind {
     MB_RT_MAYBEUNINIT_AS_MUT_PTR,
     MB_RT_ATOMIC_NEW,
     MB_RT_ATOMIC_FROM_PTR,
+    MB_RT_ATOMIC_FENCE,
+    MB_RT_ATOMIC_COMPILER_FENCE,
     MB_RT_ATOMIC_LOAD,
     MB_RT_ATOMIC_STORE,
     MB_RT_ATOMIC_FETCH_ADD,
@@ -1230,6 +1233,7 @@ struct MbItem {
     MbPrimKind repr_tag_prim; /* Integer or C repr, MB_PRIM_NONE for default layout. */
     bool is_unit_struct;
     bool is_phantom_data; /* Built-in marker has size zero even in aggregate layouts. */
+    MbType *atomic_storage; /* Private scalar representation of a runtime atomic. */
     bool borrows_captures; /* Non-move closure fields do not own the captured storage. */
     bool is_dst_struct;
     bool is_union;

@@ -550,6 +550,18 @@ static inline bool mb_next_multiple_checked_u128(MbU128 a, MbU128 b, MbU128 *out
     return mb_u128_checked_add(a, mb_u128_sub(b, rem), out);
 }
 
+static inline bool mb_u128_is_multiple_of(MbU128 a, MbU128 b) {
+    MbU128 rem;
+    if (!mb_u128_checked_rem(a, b, &rem)) { return (a.lo | a.hi) == 0u; }
+    return (rem.lo | rem.hi) == 0u;
+}
+
+static inline MbU128 mb_u128_next_multiple_of(MbU128 a, MbU128 b) {
+    MbU128 out = { 0u, 0u };
+    mblaze_assert(mb_next_multiple_checked_u128(a, b, &out), "u128 next_multiple_of zero divisor or overflow");
+    return out;
+}
+
 static inline MbU128 mb_u128_div_ceil(MbU128 a, MbU128 b) {
     MbU128 q = { 0u, 0u };
     MbU128 r = { 0u, 0u };
@@ -660,6 +672,31 @@ static inline bool mb_i128_checked_div(MbI128 a, MbI128 b, MbI128 *out) {
 
 static inline bool mb_i128_checked_rem(MbI128 a, MbI128 b, MbI128 *out) {
     return mb_i128_checked_divmod(a, b, NULL, out);
+}
+
+static inline MbI128 mb_i128_div_ceil(MbI128 a, MbI128 b) {
+    MbI128 q = { 0u, 0 }, rem = { 0u, 0 };
+    mblaze_assert(mb_i128_checked_divmod(a, b, &q, &rem), "i128 div_ceil zero divisor or overflow");
+    if ((rem.lo != 0u || rem.hi != 0) && (rem.hi < 0) == (b.hi < 0)) {
+        return mb_i128_add(q, mb_i128_from_i64(1));
+    }
+    return q;
+}
+
+static inline bool mb_next_multiple_checked_i128(MbI128 a, MbI128 b, MbI128 *out) {
+    MbI128 rem;
+    /* Avoid rejecting MIN % -1, whose rounded result is MIN. */
+    if (b.hi == -1 && b.lo == UINT64_MAX) { *out = a; return true; }
+    if (!mb_i128_checked_rem(a, b, &rem)) { return false; }
+    if (rem.lo == 0u && rem.hi == 0) { *out = a; return true; }
+    if ((rem.hi < 0) != (b.hi < 0)) { *out = mb_i128_sub(a, rem); return true; }
+    return mb_i128_checked_add(a, mb_i128_sub(b, rem), out);
+}
+
+static inline MbI128 mb_i128_next_multiple_of(MbI128 a, MbI128 b) {
+    MbI128 out = { 0u, 0 };
+    mblaze_assert(mb_next_multiple_checked_i128(a, b, &out), "i128 next_multiple_of zero divisor or overflow");
+    return out;
 }
 
 static inline MbI128 mb_i128_div(MbI128 a, MbI128 b) {

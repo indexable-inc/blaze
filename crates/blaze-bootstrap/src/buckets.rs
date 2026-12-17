@@ -130,7 +130,12 @@ impl<'a> ImplBuckets<'a> {
         });
         let mut stack = Buffer::new_in(arena.alloc());
         let mut scratch = blaze_own::HeapArena::new();
+        let mut roots = Buffer::with_capacity_in(self.trait_marks.len(), arena.alloc());
         for &key in self.trait_marks.keys() {
+            roots.push(key);
+        }
+        roots.as_mut_slice().sort_unstable();
+        for &key in roots.iter() {
             if seen.insert(key, ()).is_some() {
                 continue;
             }

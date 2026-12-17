@@ -377,6 +377,7 @@ bool mb_cval_as_u64(const MbConstVal *v, uint64_t *out);
 bool mb_cval_as_i64(const MbConstVal *v, int64_t *out);
 /* Requires an I64, U64, I128 or U128 value and a non-null sign output. */
 MbU128 mb_cval_integer_magnitude(const MbConstVal *v, bool *negative);
+MbPrimKind mb_integer_sign_prim(MbPrimKind prim, bool sign);
 void mb_cval_format_into(MbStrBuf *sb, const MbConstVal *v);
 const char *mb_const_err_name(MbConstErrKind err);
 

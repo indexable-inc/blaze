@@ -241,8 +241,12 @@ impl Slab {
     // This packs functions densely with O(1) VMAs and no ambient write access.
     #[cfg(target_os = "linux")]
     fn linux_code(len: usize, page: usize) -> Result<Self> {
-        let file_len = i64::try_from(len)
-            .map_err(|_| format!("JIT memfd length {len} exceeds off_t"))?;
+        // Both Linux hosts are LP64. Stage 0 checks usize -> i64 against
+        // UINT64_MAX, so enforce the signed off_t limit before conversion.
+        if len > usize::MAX / 2 {
+            return Err(format!("JIT memfd length {len} exceeds off_t"));
+        }
+        let file_len = len as i64;
         // Strict C99 Stage-0 headers may hide these libc declarations.
         let create = lookup("memfd_create");
         let truncate = lookup("ftruncate");
@@ -956,7 +960,7 @@ impl<'s, 'a> JitSession<'s, 'a> {
                 let value = if row.space == Space::Tls {
                     self.ensure_tls()?;
                     let t = self.tls.as_mut().ok_or_else(|| "missing JIT TLS descriptor".to_owned())?;
-                    if t.count >= tls::CAP as usize { return Err("JIT TLS table full".to_owned()); }
+                    if t.count as u64 >= tls::CAP { return Err("JIT TLS table full".to_owned()); }
                     let index = t.count;
                     t.count += 1;
                     let len = row.bytes.len() as u64;
@@ -1043,7 +1047,9 @@ impl<'s, 'a> JitSession<'s, 'a> {
                 materialized?;
             }
             if let Some(t) = &self.tls {
-                self.data.store(t.desc + tls::DESC_COUNT as usize, t.count)?;
+                let offset = usize::try_from(tls::DESC_COUNT)
+                    .map_err(|_| "invalid JIT TLS count offset".to_owned())?;
+                self.data.store(t.desc + offset, t.count)?;
             }
         }
         let f = self.functions.get_mut(id).ok_or_else(|| format!("unknown JIT function {id}"))?;
@@ -1125,7 +1131,7 @@ fn hosted_root() -> Result<u64> {
         if !base.is_null() && getauxval(4) == 56 && !cfg!(blaze_stage0_rustc) {
             let words = getauxval(5).checked_mul(7)
                 .ok_or_else(|| "ELF program header count overflow".to_owned())?;
-            if (base as usize) % core::mem::align_of::<u64>() != 0 || words > isize::MAX as usize / 8
+            if (base as usize) % core::mem::align_of::<u64>() != 0 || words > (usize::MAX / 2) / 8
                 || (base as usize).checked_add(words * 8).is_none()
             {
                 return Err("invalid ELF program header range".to_owned());
@@ -1160,7 +1166,9 @@ fn hosted_root() -> Result<u64> {
 impl JitSession<'_, '_> {
     fn ensure_tls(&mut self) -> Result<()> {
         if self.tls.is_some() { return Ok(()); }
-        let desc = self.data.reserve(tls::DESC_BYTES + tls::ROW_BYTES * tls::CAP as usize, 16)?;
+        let capacity = usize::try_from(tls::CAP)
+            .map_err(|_| "JIT TLS capacity exceeds address space".to_owned())?;
+        let desc = self.data.reserve(tls::DESC_BYTES + tls::ROW_BYTES * capacity, 16)?;
         self.bind(Target { space: Space::Static, symbol: codegen::tls_descriptor() }, desc, None)?;
         let arena = HeapArena::new();
         let (getter, ender) = codegen::tls_records(TargetSpec::host_default(), arena.alloc())

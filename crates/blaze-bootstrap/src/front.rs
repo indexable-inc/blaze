@@ -1283,6 +1283,13 @@ struct BootstrapWorld<'s, 'n> {
 
 type ConstParamIndex<'n> = Map<ItemKey, Buffer<'n, (u32, PTy)>, FixedState, Alloc<'n>>;
 
+fn unit_variant_parent(parent: &(ItemKey, u32, CtorKind)) -> Option<(ItemKey, u32)> {
+    match parent.2 {
+        CtorKind::Unit => Some((parent.0, parent.1)),
+        CtorKind::Tuple | CtorKind::Braces => None,
+    }
+}
+
 fn const_param_ty_at(params: &ConstParamIndex<'_>, item: ItemKey, index: u32) -> Option<PTy> {
     let entries = params.get(&item)?;
     let pos = entries.binary_search_by_key(&index, |&(i, _)| i).ok()?;
@@ -1394,8 +1401,7 @@ impl<'n> LowerContext<'n> for HeadLowerCtx<'_, 'n> {
     }
 
     fn unit_variant(&self, item: ItemKey) -> Option<(ItemKey, u32)> {
-        let &(adt, index, CtorKind::Unit) = self.variant_parents.get(&item)? else { return None };
-        Some((adt, index))
+        self.variant_parents.get(&item).and_then(unit_variant_parent)
     }
 
     fn const_param_ty(&self, item: ItemKey, index: u32) -> Option<PTy> {
@@ -1486,8 +1492,7 @@ impl<'n> LowerContext<'n> for BootstrapWorld<'_, 'n> {
     }
 
     fn unit_variant(&self, item: ItemKey) -> Option<(ItemKey, u32)> {
-        let &(adt, index, CtorKind::Unit) = self.variant_parents.get(&item)? else { return None };
-        Some((adt, index))
+        self.variant_parents.get(&item).and_then(unit_variant_parent)
     }
 
     fn const_param_ty(&self, item: ItemKey, index: u32) -> Option<PTy> {
@@ -2127,14 +2132,22 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                 }
             }
 
-            for (scope_key, module, place) in names.items(k) {
-                let Some(it) = names.item_text(scope_key) else {
+            // Foreign declaration validation reports the first malformed item.
+            // Sort references so this is independent of the text table's layout.
+            let item_arena = blaze_own::HeapArena::new();
+            let mut declarations = Buffer::with_capacity_in(c.tables.texts.len(), item_arena.alloc());
+            for declaration in c.tables.texts.values() {
+                declarations.push(declaration);
+            }
+            declarations.sort_unstable_by_key(|row| row.0.key);
+            for &declaration in declarations.iter() {
+                let it = &declaration.0;
+                let origin = declaration.1;
+                let scope_key = it.key;
+                let Some((text, outline)) = names.outline_at(k, origin) else {
                     continue;
                 };
-                let Some((text, outline)) = names.outline_at(k, place.at) else {
-                    continue;
-                };
-                let row = outline.items().get(place.item.at()).ok_or_else(|| BootstrapError::Front(fmt_msg(
+                let row = outline.items().get(it.item.at()).ok_or_else(|| BootstrapError::Front(fmt_msg(
                     format_args!("missing outline row for {}::{:?}", c.name, it.name), alloc,
                 )))?;
                 let detail = row.detail;
@@ -2146,8 +2159,8 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                 // block. Follow the source outlines without serializing records.
                 let mut foreign_abi = None;
                 if matches!(detail, ItemDetail::Fn { .. } | ItemDetail::Static { .. } | ItemDetail::TypeAlias) {
-                    let mut at = place.at;
-                    let mut idx = place.item;
+                    let mut at = origin;
+                    let mut idx = it.item;
                     let malformed = || BootstrapError::Front(fmt_msg(
                         format_args!("invalid foreign declaration {}::{:?}", c.name, it.name), alloc,
                     ));
@@ -2186,7 +2199,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                     IndexedItem {
                         scope_key,
                         krate: k,
-                        module,
+                        module: it.module,
                         detail,
                         foreign_abi,
                         name: it.name,
@@ -9439,7 +9452,13 @@ fn prepare_lowering<'s, 'a>(
     };
     // Reserve from callable declarations, excluding module and type rows.
     // Stay on the vector's doubling sequence to avoid a larger final allocation.
-    let instance_capacity = if lazy { 1 } else { world.fn_sigs.len().next_power_of_two() };
+    let instance_capacity = if lazy {
+        1
+    } else {
+        world.fn_sigs.len().checked_next_power_of_two().ok_or_else(|| BootstrapError::Build(
+            fmt_msg(format_args!("instance capacity overflow"), alloc),
+        ))?
+    };
     let mut seen = with alloc = work { Reachability::new(instance_capacity) };
     let entry_key = instance_key(item_symbol_id(root.item), empty_args, ground_tys.view(), work)
         .map_err(|e| BootstrapError::Build(fmt_msg(format_args!("entry key: {e:?}"), alloc)))?;
@@ -10121,15 +10140,22 @@ fn walk<'a>(
                                 };
                                 c.files.get(loc.file as usize).map_or(false, |f| f.path.ends_with("panicking.rs"))
                             });
-                            let error = c.done.values().find_map(|done| {
+                            // Choose a stable module when multiple scopes report errors.
+                            let mut first_module: Option<ContentId> = None;
+                            let mut error = None;
+                            for done in c.done.values() {
                                 let scope = done.scope.as_ref();
-                                let path = c.path_of(scope.module)?;
-                                if path.ends_with("panic_const") || path.ends_with("panicking") {
-                                    scope.errors.first()
-                                } else {
-                                    None
+                                if let Some(path) = c.path_of(scope.module) {
+                                    if (path.ends_with("panic_const") || path.ends_with("panicking"))
+                                        && first_module.map_or(true, |key| scope.module.0 < key)
+                                    {
+                                        if let Some(issue) = scope.errors.first() {
+                                            first_module = Some(scope.module.0);
+                                            error = Some(issue);
+                                        }
+                                    }
                                 }
-                            });
+                            }
                             return BootstrapError::Build(fmt_msg(
                                 format_args!(
                                     "AIR/LIR build failed for `{fn_name}`: core/src/panicking.rs did not register `{name}` (scope error: {error:?}, expansion note: {note:?})"
@@ -10147,10 +10173,15 @@ fn walk<'a>(
                         if let Some(missing) = world.items.get(item) {
                             append_msg(&mut message, format_args!(" ({}::{:?}, {:?})", names.krate(missing.krate).name,
                                 missing.name, missing.detail));
+                            let mut evaluated = Buffer::new_in(scratch);
                             for (key, args) in pre_eval.keys() {
                                 if key == item {
-                                    append_msg(&mut message, format_args!(" evaluated with {:?}", args.as_slice()));
+                                    evaluated.push(args.as_slice());
                                 }
+                            }
+                            evaluated.sort_unstable();
+                            for args in evaluated.iter() {
+                                append_msg(&mut message, format_args!(" evaluated with {args:?}"));
                             }
                         }
                     }
@@ -10487,31 +10518,15 @@ fn copy_reachable<'a>(
     alloc: Alloc<'a>,
 ) -> Result<blaze_lir::VerifiedFunc<Alloc<'a>>, BootstrapError<'a>> {
     use blaze_lir::func::{AsmOperandKind, RefKind};
-    use blaze_lir::{Field, Layout, Op};
+    use blaze_lir::{Field, Layout};
 
-    // RefId is always the first operand. Reject future layouts that would
-    // silently hide a second edge, without rescanning layouts per instruction.
-    const HAS_REF: [bool; Op::COUNT] = {
-        let mut result = [false; Op::COUNT];
-        let mut op = 0;
-        while op < Op::COUNT {
-            let fields = blaze_lir::op::INFOS[op].layout.fields();
-            let mut i = 0;
-            while i < fields.len() {
-                if matches!(fields[i], Field::Ref) {
-                    assert!(i == 0);
-                    result[op] = true;
-                }
-                i += 1;
-            }
-            op += 1;
-        }
-        result
-    };
     let view = original.view();
     let bad_ref = || BootstrapError::Build(fmt_msg(
         format_args!("invalid reference or function place in {name}"), alloc,
     ));
+    // Only a leading RefId can be rewritten. Reject a later edge even if
+    // the layout also has a leading reference.
+    let fields = |op: u8| blaze_lir::op::INFOS.get(op as usize).map(|info| info.layout.fields());
     if places.is_empty() {
         if view.refs.iter().any(|rec| rec.kind == RefKind::Func as u32) {
             return Err(bad_ref());
@@ -10524,8 +10539,13 @@ fn copy_reachable<'a>(
     u32::try_from(places.len()).map_err(|_| bad_ref())?;
     let mut ids = Buffer::from_elem_in(u32::MAX, view.refs.len(), scratch);
     for (at, &op) in view.ops.iter().enumerate() {
-        if *HAS_REF.get(op as usize).ok_or_else(bad_ref)? {
-            *ids.get_mut(view.operands(at).reference().index()).ok_or_else(bad_ref)? = 0;
+        let operands = fields(op).ok_or_else(bad_ref)?;
+        if operands.iter().skip(1).any(|field| matches!(field, Field::Ref)) {
+            return Err(bad_ref());
+        }
+        if matches!(operands.first(), Some(Field::Ref)) {
+            let reference = view.operands(at).try_reference().ok_or_else(bad_ref)?;
+            *ids.get_mut(reference.index()).ok_or_else(bad_ref)? = 0;
         }
     }
     for reloc in view.data_relocs {
@@ -10570,8 +10590,9 @@ fn copy_reachable<'a>(
     compact.refs.truncate(kept as usize);
     // Read from the original, even if two calls share an extra offset.
     for (at, &op) in view.ops.iter().enumerate() {
-        if !*HAS_REF.get(op as usize).ok_or_else(bad_ref)? { continue; }
-        let id = *ids.get(view.operands(at).reference().index()).ok_or_else(bad_ref)?;
+        if !matches!(fields(op).ok_or_else(bad_ref)?.first(), Some(Field::Ref)) { continue; }
+        let reference = view.operands(at).try_reference().ok_or_else(bad_ref)?;
+        let id = *ids.get(reference.index()).ok_or_else(bad_ref)?;
         match view.op(at).info().layout {
             Layout::Data(_) => *compact.data.get_mut(at).ok_or_else(bad_ref)? = id,
             Layout::Extra(_) => {
