@@ -510,7 +510,11 @@ impl Input {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        CONTEXTUAL_SHIFT, EDITION_MASK, EDITION_SHIFT, EOF_WORD, FRAGMENT, Input, JOINT, KIND_MASK,
+        MissingToken, PAD, Tokens, WordRefused, edition_bits, token_word, word,
+    };
+    use crate::{Edition, Extensions, SyntaxKind, VerificationEnabled};
 
     #[test]
     fn marks_cannot_modify_the_pad() {

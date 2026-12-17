@@ -460,8 +460,12 @@ impl<S: Sink> Sink for EventMirror<S> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::{Edition, LexedStr, SyntaxKind::*};
+    use super::{Done, Message, Sink, fwd_parent, next_event_end};
+    use crate::{
+        Edition, LexedStr,
+        SyntaxKind::{self, BLOCK_EXPR, CALL_EXPR, LET_STMT, MACRO_CALL},
+        Tokens,
+    };
 
     #[test]
     #[should_panic(expected = "parser event count exceeds u32")]

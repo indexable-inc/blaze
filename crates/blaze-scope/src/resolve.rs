@@ -4507,11 +4507,7 @@ impl<'a, S> Base<'_, 'a, S> {
         &self, cache: &'c Prepares<'_>, item: ItemKey, mac: MacroSrc<'m>, krate: CrateItemKey,
         runner: Option<CrateItemKey>, edition: Edition, shape: CallShape,
     ) -> Result<Kept<'c>, ExpandNote<'m>> {
-        if !self.library_keys.contains(&Some(krate)) {
-            return cache.keep_source(item, mac, krate, runner, edition, shape);
-        }
-        let def = definition_of_in(mac, krate, runner, edition, shape, cache.alloc())?;
-        Ok(cache.keep(item, def.with_library_macro(true)))
+        cache.keep_source(item, mac, krate, runner, edition, shape, self.library_keys.contains(&Some(krate)))
     }
 
     fn own_macro(&self, def: ItemKey) -> Option<MacroSrc<'a>> {
@@ -5533,17 +5529,23 @@ impl<'r, 'a, 'rp, 'p: 'a, S: SourceTexts<'a>> FillCx<'r, 'a, 'rp, 'p, S> {
                         proc_warmed = true;
                     }
                 }
-                let definition = if allow_user_macros && matches!(mac.body, MacroBody::Rules(_) | MacroBody::Macro2 { .. }) {
+                let allow_declarative = allow_user_macros || self.base.library_keys.contains(&Some(def_krate));
+                let definition = if allow_declarative && matches!(mac.body, MacroBody::Rules(_) | MacroBody::Macro2 { .. }) {
                     let cache = self.run.prepares;
-                    if in_block && src.kind == CallShape::FnLike && skip_block_call(cache, def_key, mac.body, src.input) {
+                    // Both lookup and insertion can return an entry from a different sysroot.
+                    let reusable = |kept: Kept<'_>| allow_user_macros || kept.def().is_library_macro();
+                    // Match serial expansion: preparing a library macro must not skip
+                    // diagnostics for a Blaze block call that previously ran as written.
+                    if allow_user_macros && in_block && src.kind == CallShape::FnLike && skip_block_call(cache, def_key, mac.body, src.input) {
                         WaveDefinition::Skipped
                     } else if let Some(kept) = cache.get(def_key) {
-                        WaveDefinition::Declarative(kept)
+                        if reusable(kept) { WaveDefinition::Declarative(kept) } else { WaveDefinition::Written }
                     } else if let Some(&why) = lex_failures.get(&def_key) {
                         WaveDefinition::Failed(why)
                     } else {
                         match self.base.keep_declarative(cache, def_key, mac, def_krate, runner, def_edition, src.kind) {
-                            Ok(kept) => WaveDefinition::Declarative(kept),
+                            Ok(kept) if reusable(kept) => WaveDefinition::Declarative(kept),
+                            Ok(_) => WaveDefinition::Written,
                             Err(why) => {
                                 let why: &'a ExpandNote<'a> = self.base.bump.alloc_val(why);
                                 lex_failures.insert(def_key, why);

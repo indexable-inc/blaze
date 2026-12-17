@@ -36,8 +36,8 @@ pub struct Prepares<'d> {
     textual_effects: ShardedReadMap<'d, ItemKey, CachedTextualEffect>,
 }
 
-/// One definition as an expansion takes it: compiled once, as written (a builtin or a proc
-/// macro, which has nothing to compile; [`Prepares`] never keeps one), or failed to compile.
+/// One definition as an expansion takes it: prepared once, borrowed as written, or failed
+/// to compile.
 #[derive(Clone, Copy)]
 pub enum Kept<'d> {
     Prepared(&'d Prepared<'d>),
@@ -165,37 +165,10 @@ impl<'d> Prepares<'d> {
         self.by_item.get(item)
     }
 
-    /// `def` prepared and kept under `item` (a compile error kept as [`Kept::Failed`]); the one
-    /// kept first when another thread kept it meanwhile.
-    ///
-    /// # Panics
-    /// Proc definitions always carry an export name and a checked helper
-    /// table. Copying the same bytes can still fail if the destination
-    /// allocator refuses storage. Even Kept::Failed needs a cache-owned def.
+    /// Copy `def` into the cache arena and prepare it under `item`, keeping even a compile
+    /// error as [`Kept::Failed`]. Concurrent callers share the first entry inserted.
     pub fn keep(&self, item: ItemKey, def: MacroDefinition<'_>) -> Kept<'_> {
-        use blaze_surface::MacroKind;
-
-        // Even a static input may own a thread-local allocator. Rebuild all
-        // columns (including the optional parameters) in this cache's arena.
-        let alloc = self.alloc.alloc();
-        let at = def.at();
-        let owned = match def.kind() {
-            MacroKind::Rules => MacroDefinition::rules(def.body().clone_in(alloc), at),
-            MacroKind::Macro2 => MacroDefinition::macro2(
-                def.params().map(|params| params.clone_in(alloc)), def.body().clone_in(alloc), at,
-            ),
-            MacroKind::BuiltinFn(which) => MacroDefinition::builtin_fn(which, at, alloc),
-            MacroKind::BuiltinAttr(which) => MacroDefinition::builtin_attr(which, at, alloc),
-            MacroKind::BuiltinDerive(which) => MacroDefinition::builtin_derive(which, at, alloc),
-            MacroKind::ProcMacro { krate, kind } => {
-                let helpers = crate::GuardedVec::from_iter_in(def.helpers(), alloc);
-                MacroDefinition::proc_macro(
-                    krate, kind, def.proc_name().expect("proc definition has an export name"),
-                    &helpers, at, alloc,
-                ).expect("existing helper table fits unchanged")
-            }
-        };
-        let owned = owned.with_dollar_crate(def.dollar_crate()).with_library_macro(def.is_library_macro());
+        let owned = def.clone_in(self.alloc.alloc());
         self.insert(item, owned)
     }
 
@@ -203,8 +176,10 @@ impl<'d> Prepares<'d> {
     pub(crate) fn keep_source<'m>(
         &self, item: ItemKey, mac: crate::task::MacroSrc<'m>, krate: blaze_id::CrateItemKey,
         runner: Option<blaze_id::CrateItemKey>, edition: blaze_surface::Edition, shape: blaze_surface::CallShape,
+        library_macro: bool,
     ) -> Result<Kept<'_>, crate::resolve::ExpandNote<'m>> {
-        let def = crate::resolve::definition_of_in(mac, krate, runner, edition, shape, self.alloc.alloc())?;
+        let def = crate::resolve::definition_of_in(mac, krate, runner, edition, shape, self.alloc.alloc())?
+            .with_library_macro(library_macro);
         Ok(self.insert(item, def))
     }
 
@@ -220,20 +195,20 @@ impl<'d> Prepares<'d> {
 
 #[cfg(all(test, feature = "parallel"))]
 mod tests {
-    use blaze_id::ContentId;
-
-    use super::*;
     use crate::resolve::SharedPrepares;
+    use blaze_expand::{DefAt, DefSite, Edition, Export, LocalInner, MacroDefinition, ProcKind, lex};
+    use blaze_id::{ContentId, ItemKey};
     use blaze_mem::{SharedBump, Tag};
+    use blaze_zir::nested::TextualEffect;
 
     #[test]
-    fn stage_owns_both_streams_after_the_input_frame_drops() {
-        use blaze_expand::{DefAt, DefSite, Edition, Export, LocalInner, lex};
+    fn stage_owns_streams_and_proc_names_after_the_input_frame_drops() -> Result<(), std::boxed::Box<dyn core::error::Error>> {
         let stage = SharedPrepares::new(
-            SharedBump::new(128 << 20, Tag::Nameres).expect("cache backing"),
+            SharedBump::new(128 << 20, Tag::Nameres)?,
             blaze_own::testing::heap().shared(),
         );
         let key = ItemKey(ContentId([5; 32]));
+        let proc_key = ItemKey(ContentId([6; 32]));
         let at = DefAt {
             site: DefSite { krate: blaze_id::CrateItemKey(ContentId([3; 32])), module: None },
             edition: Edition::E2021,
@@ -242,22 +217,32 @@ mod tests {
             transparency: None,
         };
         {
-            let frame = blaze_mem::Frame::new(Tag::Nameres).expect("input frame");
+            let frame = blaze_mem::Frame::new(Tag::Nameres)?;
             let erased = blaze_own::Erased::new(&frame);
-            let params = lex("$x:expr", at.edition, erased.handle()).expect("parameters");
-            let body = lex("$x", at.edition, erased.handle()).expect("body");
-            stage.prepares().keep(key, MacroDefinition::macro2(Some(params), body, at));
+            let params = lex("$x:expr", at.edition, erased.handle())?;
+            let body = lex("$x", at.edition, erased.handle())?;
+            stage.prepares().keep(key, MacroDefinition::macro2(Some(params), body, at).with_library_macro(true));
+            let derive = MacroDefinition::proc_macro(
+                at.site.krate, ProcKind::Derive, "Encode", &["skip", "rename"], at, erased.handle(),
+            )?;
+            stage.prepares().keep(proc_key, derive);
         }
         let cache = stage.prepares();
-        let def = cache.get(key).expect("cached definition").def();
+        let def = cache.get(key).ok_or("missing declarative macro")?.def();
+        assert!(def.is_library_macro());
         assert!(def.body().allocator().same(cache.alloc()));
-        assert!(def.params().expect("parameters").allocator().same(cache.alloc()));
+        assert!(def.params().ok_or("missing parameters")?.allocator().same(cache.alloc()));
+        let derive = cache.get(proc_key).ok_or("missing derive macro")?.def();
+        assert_eq!(derive.proc_name(), Some("Encode"));
+        assert!(derive.helpers().eq(["skip", "rename"]));
+        assert!(!derive.is_library_macro());
+        Ok(())
     }
 
     #[test]
-    fn sharded_prepares_caches_consistently_across_threads() {
+    fn sharded_prepares_caches_consistently_across_threads() -> Result<(), blaze_mem::MemError> {
         let owner = SharedPrepares::new(
-            SharedBump::new(128 << 20, Tag::Nameres).expect("cache backing"),
+            SharedBump::new(128 << 20, Tag::Nameres)?,
             blaze_own::testing::heap().shared(),
         );
         let stage = owner.share();
@@ -290,5 +275,6 @@ mod tests {
         assert_eq!(prepares.textual_effects.len(), keys.len());
         assert_eq!(prepares.len(), 0);
         assert!(prepares.is_empty());
+        Ok(())
     }
 }

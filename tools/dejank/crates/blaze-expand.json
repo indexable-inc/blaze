@@ -320,36 +320,7 @@
       ]
     }
   ],
-  "open": [
-    {
-      "severity": "P0",
-      "summary": "External ExpandCx hosts and blaze-scope definition builders must wire allows_library_macros / with_library_macro for sysroot core/alloc/std crates so Blaze 2026.11 crates can expand assert_eq!/write!/matches! through blaze-expand.",
-      "files": [
-        "crates/blaze-ladder/src/front2/body_host.rs",
-        "crates/blaze-zir/src/body/by_name.rs",
-        "crates/blaze-scope/src/resolve.rs",
-        "crates/blaze-scope/src/refused.rs",
-        "crates/blaze-build-script/src/cx.rs"
-      ],
-      "blocked_by": "Outside H478 file ownership; default allows_library_macros returns false until callers forward sysroot core/alloc/std crate keys or mark definitions with with_library_macro(true)."
-    },
-    {
-      "severity": "P2",
-      "summary": "H416 found external production impl ExpandCx sites that need blaze_edition() wired to the calling crate. Wrappers should forward the inner context’s edition.",
-      "files": [
-        "crates/blaze-bootstrap/src/lower.rs:2188 (TypeHost)",
-        "crates/blaze-bootstrap/src/scope.rs:385 (BodyHost)",
-        "crates/blaze-build-script/src/cx.rs:21 (ScriptCx — wrapper forwarding inner)",
-        "crates/blaze-ladder/src/front2/body.rs:534 (NoHost)",
-        "crates/blaze-ladder/src/front2/body_host.rs:477 (BodyHost)",
-        "crates/blaze-scope/src/refused.rs:88 (Watched — wrapper forwarding inner)",
-        "crates/blaze-scope/src/resolve.rs:5190 (ParHost)",
-        "crates/blaze-scope/src/resolve.rs:6172 (Host)",
-        "crates/blaze-zir/src/body/by_name.rs:1036 (BodyCx — wrapper forwarding inner)"
-      ],
-      "blocked_by": "H452 rechecked these external implementations. The default returns None and leaves Rust macros enabled."
-    }
-  ],
+  "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
@@ -365,6 +336,8 @@
     "H452 found no remaining macro_rules definitions, allow attributes or numeric as casts in this crate. The derives in source are compiler builtins.",
     "H478 covers src and tests for 2026.11. Examples still use std collections and numeric casts. The manifest still inherits Rust 2024. The caller owns depth across successive expansions and the new tests exercise Depth::deeper on returned calls. Static review only. Feature combinations and tests remain uncompiled.",
     "H511 Re-exported CrateItemKey for ExpandCx implementors and replaced T! calls in rule input with explicit SyntaxKind variants. Static review only. No compilation or tests ran.",
-    "H523 LLM-first whole-port: glob imports 6->0, unwrap/expect 612->0 real calls, numeric as casts 29->0 real casts, finite-enum wildcards ->0 (fixture strings preserved). Static review only; no builds or tests run."
+    "H523 LLM-first whole-port: glob imports 6->0, unwrap/expect 612->0 real calls, numeric as casts 29->0 real casts, finite-enum wildcards ->0 (fixture strings preserved). Static review only; no builds or tests run.",
+    "H564a closed P0 sysroot macro wiring for core, alloc and std. MacroDefinition::clone_in preserves checked streams, names and library_macro across arenas. Scope marks eager and prepared definitions and rebuilds unmarked cache hits for Blaze 2026.11+ library calls. Files reviewed under crates/ include blaze-expand/src/def.rs, blaze-expand/src/expand.rs, blaze-ladder/src/front2/scoped.rs, blaze-scope/src/attr_values.rs, blaze-scope/src/body_macros.rs, blaze-scope/src/prepares.rs, blaze-scope/src/resolve.rs, blaze-scope/src/tests/macro_edition.rs.",
+    "H564a closed P2 caller edition forwarding. Verified blaze_edition and allows_library_macros on all nine flagged ExpandCx implementations plus ProcCx in blaze-bootstrap/src/lower.rs, blaze-bootstrap/src/scope.rs, blaze-build-script/src/cx.rs, blaze-ladder/src/front2/body.rs, blaze-ladder/src/front2/body_host.rs, blaze-proc-macro/src/hook.rs, blaze-scope/src/refused.rs, blaze-scope/src/resolve.rs, blaze-zir/src/body/by_name.rs under crates/. NoHost relies on marked definitions. Static review only."
   ]
 }

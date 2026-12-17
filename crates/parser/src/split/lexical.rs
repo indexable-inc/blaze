@@ -24,7 +24,13 @@ enum Pending {
 ///
 /// A source too large for the lexer's u32 offsets stays in one range.
 pub fn split_top_level_chunks(source: &str, target: usize, mut emit: impl FnMut(Range<usize>)) {
-    use TokenKind::*;
+    use TokenKind::{
+        And, At, Bang, BlockComment, Caret, CloseBrace, CloseBracket, CloseParen, Colon, Comma,
+        Dollar, Dot, Eof, Eq, ForcedKeywordIdent, Frontmatter, Gt, GuardedStrPrefix, Ident,
+        InvalidIdent, Lifetime, LineComment, Literal, Lt, Minus, OpenBrace, OpenBracket, OpenParen,
+        Or, Percent, Plus, Pound, Question, RawIdent, RawLifetime, Semi, Slash, Star, Tilde, Unknown,
+        UnknownPrefix, UnknownPrefixLifetime, Whitespace,
+    };
 
     if source.is_empty() {
         return;
@@ -133,7 +139,7 @@ fn item_keyword(name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Range, split_top_level_chunks};
 
     fn ranges(source: &str, target: usize) -> Vec<Range<usize>> {
         let mut chunks = Vec::new();

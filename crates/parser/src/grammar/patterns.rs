@@ -1,4 +1,17 @@
-use super::*;
+use super::{
+    CompletedMarker, Parser, Sink, SyntaxKind, TokenSet, attributes, depth_limit_error, error_block,
+    expressions, items, name_r, name_ref_or_index, paths, types, uniq,
+};
+use crate::SyntaxKind::{
+    AMP, AT, BANG, BOX_KW, BOX_PAT, BUILTIN_KW, CFG_KW, CFG_PRED_PAT, COLON, COLON2, COMMA,
+    CONST_BLOCK_PAT, CONST_KW, DEREF_KW, DEREF_PAT, DOT, DOT2, DOT2EQ, DOT3, EOF, EQ, ERROR,
+    FLOAT_NUMBER, GUARD_PAT, IDENT, IDENT_PAT, IF_KW, INT_NUMBER, LET_KW, LITERAL_PAT, LOOP_KW,
+    L_BRACK, L_CURLY, L_PAREN, MACRO_CALL, MACRO_PAT, MATCH_GUARD, MATCH_KW, MINUS, MUT_KW,
+    NOT_NULL, OR_PAT, PAREN_PAT, PATH_PAT, PIN_KW, PIPE, POUND, RANGE_PAT, RECORD_PAT,
+    RECORD_PAT_FIELD, RECORD_PAT_FIELD_LIST, REF_KW, REF_PAT, REGEX_PAT, REGEX_STRING, REST_PAT,
+    R_BRACK, R_CURLY, R_PAREN, SLICE_PAT, STRING, TUPLE_PAT, TUPLE_STRUCT_PAT, UNDERSCORE, WHILE_KW,
+    WILDCARD_PAT,
+};
 
 pub(super) const PATTERN_FIRST: TokenSet =
     expressions::LITERAL_FIRST.union(paths::PATH_FIRST).union(TokenSet::new(&[

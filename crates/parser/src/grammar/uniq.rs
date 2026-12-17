@@ -35,7 +35,8 @@
 //! tuple struct `uniq(a, b)`: the gate is the crate's opt-in to that reading. An operand that
 //! starts with one of the tokens left out is written in parentheses: `&uniq (<T>::new())`.
 
-use super::*;
+use super::{Parser, Sink, TokenSet, expressions, patterns, types};
+use crate::SyntaxKind::{BANG, COLON, DOT, IDENT, LIFETIME_IDENT, L_ANGLE, L_CURLY, POUND, UNIQ_KW};
 
 /// The tokens after `uniq` that keep it the name of a type: a path's `<` or `::`, a type macro's
 /// `!`, and a lifetime (no type starts with one).

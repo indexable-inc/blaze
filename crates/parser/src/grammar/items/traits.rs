@@ -1,4 +1,14 @@
-use super::*;
+use super::{ITEM_RECOVERY_SET, item_or_macro};
+use crate::SyntaxKind::{
+    ASSOC_ITEM_LIST, BANG, BY_KW, COLON, COLON2, COMMA, COMPTIME_KW, CONST_KW, DOT, EOF, EQ, EQ2,
+    FAT_ARROW, FOR_EXPR, FOR_KW, IDENT, IMPL, IMPL_DELEGATE, IMPL_KW, IN_KW, LIFETIME_IDENT,
+    L_ANGLE, L_CURLY, L_PAREN, POUND, PROOF_KW, R_ANGLE, R_CURLY, SEMICOLON, SPEC_CLAUSE, TRAIT,
+    TRAIT_KW, UNDERSCORE, UNSAFE_KW,
+};
+use crate::grammar::{
+    Marker, Parser, Sink, attributes, depth_limit_error, error_block, expressions, generic_params,
+    name, name_r, params, paths, types,
+};
 
 // test trait_item
 // trait T { fn new() -> Self; }
@@ -371,7 +381,10 @@ mod tests {
 
     #[test]
     fn reparse_laws_in_traits_and_proofs_with_the_impl_header() {
-        use crate::{Reparser, Step, SyntaxKind::*};
+        use crate::{
+            Reparser, Step,
+            SyntaxKind::{ASSOC_ITEM_LIST, IMPL, L_CURLY, SPEC_CLAUSE, TRAIT},
+        };
 
         let Some(list) = Reparser::for_node(ASSOC_ITEM_LIST, Some(L_CURLY), Some(TRAIT)) else {
             panic!("missing trait item list reparser");

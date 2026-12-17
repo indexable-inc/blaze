@@ -490,7 +490,7 @@ mod edition_policy_tests {
     use core::{cell::Cell, fmt::Write};
 
     use blaze_id::{ContentId, CrateItemKey};
-    use blaze_own::{Alloc, testing::heap};
+    use blaze_own::{Alloc, HeapArena, testing::heap};
 
     use crate::{
         BlazeEdition, BuiltinDerive, BuiltinFn, Call, CallSite, DefAt, DefSite, DeriveFacts,
@@ -566,6 +566,39 @@ mod edition_policy_tests {
     fn clean(result: Result<Expanded<'_>, ExpandError>) {
         assert!(matches!(result, Ok(Expanded::Expansion(exp))
             if !exp.tokens.is_empty() && exp.diagnostics.is_empty()));
+    }
+
+    #[test]
+    fn clone_in_copies_macro_definitions_into_the_target_arena() {
+        let target = HeapArena::new();
+        let alloc = target.alloc();
+        let (derive, declarative) = {
+            let source = HeapArena::new();
+            let src = source.alloc();
+            let proc_def = crate::ok(MacroDefinition::proc_macro(
+                at().site.krate, ProcKind::Derive, "Make", &["first", "second"], at(), src,
+            ));
+            let before = target.used();
+            let derive = proc_def.clone_in(alloc);
+            // The proc macro has no tokens, so only its name table needs storage.
+            assert!(target.used() > before);
+            assert_eq!(derive.content(), proc_def.content());
+
+            let params = crate::ok(lex("$x:expr", SITE.edition, src));
+            let body = crate::ok(lex("$crate::make($x)", SITE.edition, src));
+            let def = MacroDefinition::macro2(Some(params), body, at())
+                .with_dollar_crate(Some(CORE_KRATE))
+                .with_library_macro(true);
+            let declarative = def.clone_in(alloc);
+            assert_eq!(declarative.content(), def.content());
+            (derive, declarative)
+        };
+        assert_eq!(derive.proc_name(), Some("Make"));
+        assert!(derive.helpers().eq(["first", "second"]));
+        assert_eq!(declarative.dollar_crate(), Some(CORE_KRATE));
+        assert!(declarative.is_library_macro());
+        assert!(declarative.body().allocator().same(alloc));
+        assert!(declarative.params().is_some_and(|p| p.allocator().same(alloc)));
     }
 
     #[test]

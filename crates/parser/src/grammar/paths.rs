@@ -1,4 +1,12 @@
-use super::*;
+use super::{
+    CompletedMarker, PATH_NAME_REF_KINDS, Parser, Sink, TokenSet, delimited, expressions,
+    generic_args, items, name_ref_mod_path, opt_ret_type, types,
+};
+use crate::SyntaxKind::{
+    AS_KW, COLON, COLON2, COMMA, CRATE_KW, DOT, DOT2, EQ, GENERIC_ARG_LIST, IDENT, L_ANGLE, L_CURLY,
+    L_PAREN, PARENTHESIZED_ARG_LIST, PATH, PATH_SEGMENT, POUND, RETURN_TYPE_SYNTAX, R_ANGLE,
+    R_BRACK, R_PAREN, SELF_KW, SELF_TYPE_KW, STAR, SUPER_KW, TYPE_ANCHOR,
+};
 
 pub(super) const PATH_FIRST: TokenSet =
     TokenSet::new(&[IDENT, SELF_KW, SUPER_KW, CRATE_KW, SELF_TYPE_KW, COLON, L_ANGLE]);

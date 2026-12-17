@@ -8,7 +8,7 @@ use blaze_sim::{Config, Tape};
 use rustc_lexer::{Base, Cursor, FrontmatterAllowed, LiteralKind, TokenKind};
 use crate::unescape::{Mode, check_for_errors};
 
-use super::*;
+use super::{CookError, LitKind, cook_lexer_literal, doc_comment_errors};
 
 /// The first token of `src` if it is a literal: its kind, length and suffix start.
 fn literal(src: &str) -> Option<(LiteralKind, u32, u32)> {
@@ -26,7 +26,10 @@ fn cook(src: &str) -> Option<(Result<(LitKind, String), CookError>, Vec<CookErro
 
 /// blaze-macro-eval's `cook_lexer_literal` as it was, over `src` from 0.
 mod macro_eval {
-    use super::*;
+    use rustc_lexer::{Base, LiteralKind, RawStrError};
+
+    use super::super::{LitKind, escape_message, escaped_char};
+    use crate::unescape::{Mode, check_for_errors};
 
     pub(super) struct Fatal;
 

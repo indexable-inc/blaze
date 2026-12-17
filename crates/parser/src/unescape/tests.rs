@@ -5,15 +5,25 @@
 //! the range each was written in; and a planted-bug control (rule 53), a reader that reports
 //! one-byte ranges, which the oracle must catch.
 
-use core::ops::Range;
+use core::{num::NonZero, ops::Range};
 
 use blaze_sim::{Broke, Config, Tape};
 
-use super::*;
+use super::{
+    EscapeError, MixedUnit, Mode, check_for_errors, check_raw_byte_str, check_raw_str, unescape_byte,
+    unescape_byte_str, unescape_c_str, unescape_char, unescape_str,
+};
+use super::EscapeError::{
+    BareCarriageReturn, BareCarriageReturnInRawString, EmptyUnicodeEscape, EscapeOnlyChar,
+    InvalidCharInHexEscape, InvalidCharInUnicodeEscape, InvalidEscape, LeadingUnderscoreUnicodeEscape,
+    LoneSlash, LoneSurrogateUnicodeEscape, MoreThanOneChar, MultipleSkippedLinesWarning,
+    NoBraceInUnicodeEscape, NonAsciiCharInByte, NulInCStr, OutOfRangeHexEscape,
+    OutOfRangeUnicodeEscape, OverlongUnicodeEscape, TooShortHexEscape, UnclosedUnicodeEscape,
+    UnicodeEscapeInByte, UnskippedWhitespaceWarning, ZeroChars,
+};
 
 #[test]
 fn unicode_escape_stays_overlong_and_validates_remaining_digits() {
-    use EscapeError::*;
     let zeros = "0".repeat(256);
     assert_eq!(unescape_char(&format!(r"\u{{{zeros}}}")), Err(OverlongUnicodeEscape));
     assert_eq!(unescape_char(&format!(r"\u{{{zeros}x}}")), Err(InvalidCharInUnicodeEscape));
@@ -22,7 +32,6 @@ fn unicode_escape_stays_overlong_and_validates_remaining_digits() {
 
 #[test]
 fn char_and_byte_errors_are_rustcs() {
-    use EscapeError::*;
     let both = [
         ("", ZeroChars),
         (r"\", LoneSlash),
@@ -98,7 +107,6 @@ fn all<T>(read: impl FnOnce(&mut dyn FnMut(Range<usize>, Result<T, EscapeError>)
 
 #[test]
 fn line_continuations_warn_as_rustc_does() {
-    use EscapeError::*;
     assert!(all(|f| unescape_str("\\\n", f)).is_empty());
     assert!(all(|f| unescape_str("\\\n ", f)).is_empty());
     assert_eq!(
@@ -112,7 +120,6 @@ fn line_continuations_warn_as_rustc_does() {
 
 #[test]
 fn raw_and_c_strings_are_rustcs() {
-    use EscapeError::*;
     assert_eq!(all(|f| check_raw_str("\rx", f)), [(0..1, Err(BareCarriageReturnInRawString)), (1..2, Ok('x'))]);
     assert_eq!(all(|f| check_raw_byte_str("🦀a", f)), [(0..4, Err(NonAsciiCharInByte)), (4..5, Ok(b'a'))]);
     let Some(high) = NonZero::new(0xFFu8) else { panic!("expected a nonzero byte") };
