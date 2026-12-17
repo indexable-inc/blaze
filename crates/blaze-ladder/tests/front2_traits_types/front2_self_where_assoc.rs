@@ -12,6 +12,7 @@
 //! What it prints when right:
 //! `try_conv: signature made; no_where: refused: ..names no associated type..; two: refused: AssocAmbiguous(..); use_try: checked clean`
 
+use crate::test_assert::Must;
 use blaze_ladder::crates::{DirShelf, Inputs, Toolchain, UserCrate};
 use blaze_ladder::front2::Front2;
 use blaze_ladder::front2::body::lower_fn;
@@ -48,17 +49,17 @@ trait Two: HasX {
 #[test]
 fn self_assoc_through_where_clauses_on_self() {
     let alloc = Alloc::global();
-    let home = std::env::var("HOME").expect("HOME is set");
+    let home = std::env::var("HOME").must("HOME is set");
     let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/swa/src/main.rs".to_string(), MAIN.to_string())];
-    let edition = edition::PackageEdition::of_manifest("blaze-2026.11").expect("a known edition");
+    let edition = edition::PackageEdition::of_manifest("blaze-2026.11").must("a known edition");
     let user = UserCrate { name: "swa", dir: "/swa/", root: "/swa/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     let sources = [SourceFile { path: "src/main.rs", text: MAIN }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the command\x27s frame");
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the command\x27s frame");
     let mut front = Front2::new(&names, &frame, &sources, blaze_own::Alloc::global()).unwrap_or_else(|e| panic!("front2: {e}"));
     let mut store = Store::new(front.index.lang("sized"), front.frame, blaze_own::Alloc::global());
     let root = names.root(0);
@@ -79,19 +80,19 @@ fn self_assoc_through_where_clauses_on_self() {
         let mk = front.keys.filed_member(checker_of(t), MemberKind::Fn, fn_).unwrap_or_else(|| panic!("`{trait_}::{fn_}` filed"));
         gaps.push(store.fn_gaps.get(&mk).map(|w| format!("{w:?}")));
     }
-    let [try_conv, no_where, two] = <[Option<String>; 3]>::try_from(gaps).expect("three members");
+    let [try_conv, no_where, two] = <[Option<String>; 3]>::try_from(gaps).must("three members");
     assert_eq!(try_conv, None, "`Self::Error` through the member's `where Self: TryInto<T>` is `<Self as TryInto<T>>::Error`");
     line.push("try_conv: signature made".to_string());
 
     // Control: without a bound on `Self` declaring `Error`, the name is not found. A lookup that
     // took any trait declaring `Error` would make this signature.
-    let gap = no_where.expect("`NoWhere::no_where` has no signature");
+    let gap = no_where.must("`NoWhere::no_where` has no signature");
     assert!(gap.contains("names no associated type"), "the refusal names the lookup: {gap}");
     line.push(format!("no_where: refused: {gap}"));
 
     // Control: the supertrait `HasX` and the member's `where Self: HasX2` both declare `X`:
     // ambiguous (E0221), never the first found.
-    let gap = two.expect("`Two::two` has no signature");
+    let gap = two.must("`Two::two` has no signature");
     assert!(gap.contains("AssocAmbiguous"), "the refusal is the ambiguity: {gap}");
     line.push(format!("two: refused: {gap}"));
 
@@ -102,7 +103,7 @@ fn self_assoc_through_where_clauses_on_self() {
     store.ensure(&names, &mut front.keys, Want::Fn(f)).unwrap_or_else(|e| panic!("use_try: no head: {e:?}"));
     let body = lower_fn(&names, prepared, &mut front.keys, &mut store, f).unwrap_or_else(|e| panic!("use_try: does not lower: {e}"));
     let view = body.lowered.view();
-    let spell = Spelling::of(&view).expect("spelling");
+    let spell = Spelling::of(&view).must("spelling");
     let scope = body.scope(&spell);
     let mut records = Records { names: &names, keys: &mut front.keys, index: &front.index, store: &mut store, buckets: &mut buckets, order: BuildOrder::AsAsked, consts: None };
     if let Err(e) = check_body(&mut records, &body, &scope) {

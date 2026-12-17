@@ -374,7 +374,7 @@ mod tests {
     use blaze_typeck::{CheckError, List, Malformed, OwnTys, PNode, PTy, PTys, PortableTys};
     use crate::guarded::{Covariant, guard};
 
-    use super::*;
+    use super::{Global, Rows, RowsError, StableColumn, stable_tys};
 
     #[test]
     fn clear_reuses_only_the_small_live_column_buffer() {
@@ -404,21 +404,21 @@ mod tests {
     #[test]
     fn a_stable_type_table_interns_alike_through_a_shared_borrow() {
         let g = blaze_own::testing::heap().alloc();
-        let stable = stable_tys(g).expect("the stable table");
+        let stable = crate::must_ok(stable_tys(g), "the stable table");
         let mut owned = PortableTys::new_in(g);
         let unit = PNode::Tuple(blaze_typeck::List::EMPTY);
-        let first = stable.intern_shared(unit).expect("interned");
-        assert_eq!(owned.intern(unit).expect("interned"), first);
+        let first = crate::must_ok(stable.intern_shared(unit), "interned");
+        assert_eq!(crate::must_ok(owned.intern(unit), "interned"), first);
         let held = stable.view();
         let held_len = held.len();
         let mut last = first;
         for i in 0..50_000u32 {
-            let list = stable.intern_list_shared(&[last, first]).expect("a list");
-            assert_eq!(owned.intern_list(&[last, first]).expect("a list"), list);
+            let list = crate::must_ok(stable.intern_list_shared(&[last, first]), "a list");
+            assert_eq!(crate::must_ok(owned.intern_list(&[last, first]), "a list"), list);
             let n = PNode::Tuple(list);
-            last = stable.intern_shared(n).expect("interned");
-            assert_eq!(owned.intern(n).expect("interned"), last);
-            assert_eq!(stable.intern_shared(n).expect("again"), last, "hash-consed at {i}");
+            last = crate::must_ok(stable.intern_shared(n), "interned");
+            assert_eq!(crate::must_ok(owned.intern(n), "interned"), last);
+            assert_eq!(crate::must_ok(stable.intern_shared(n), "again"), last, "hash-consed at {i}");
         }
         assert!(stable == owned, "equal tables");
         // The view taken before 100,000 interns: its length and node as they were.
@@ -439,22 +439,22 @@ mod tests {
     #[test]
     fn a_view_taken_before_an_import_reads_it() {
         let g = blaze_own::testing::heap().alloc();
-        let stable = stable_tys(g).expect("the stable table");
+        let stable = crate::must_ok(stable_tys(g), "the stable table");
         let mut owned = PortableTys::new_in(g);
         let unit = PNode::Tuple(List::EMPTY);
-        let first = stable.intern_shared(unit).expect("interned");
-        assert_eq!(owned.intern(unit).expect("interned"), first);
+        let first = crate::must_ok(stable.intern_shared(unit), "interned");
+        assert_eq!(crate::must_ok(owned.intern(unit), "interned"), first);
         let old = stable.view();
         let old_len = old.len();
         let seeded = OwnTys::in_base(g);
-        let body_view = seeded.view(&stable).expect("a seeded body's view");
+        let body_view = crate::must_ok(seeded.view(&stable), "a seeded body's view");
         let mut made = guard(Vec::new(), g);
         let mut last = first;
         for _ in 0..1_000u32 {
-            let list = stable.intern_list_shared(&[last, first]).expect("a list");
-            let t = stable.intern_shared(PNode::Tuple(list)).expect("interned");
-            assert_eq!(owned.intern_list(&[last, first]).expect("a list"), list);
-            assert_eq!(owned.intern(PNode::Tuple(list)).expect("interned"), t);
+            let list = crate::must_ok(stable.intern_list_shared(&[last, first]), "a list");
+            let t = crate::must_ok(stable.intern_shared(PNode::Tuple(list)), "interned");
+            assert_eq!(crate::must_ok(owned.intern_list(&[last, first]), "a list"), list);
+            assert_eq!(crate::must_ok(owned.intern(PNode::Tuple(list)), "interned"), t);
             with alloc = g { made.0.push((t, list)) };
             last = t;
         }
@@ -496,7 +496,7 @@ mod tests {
     fn reentrant_insert_preserves_live_row() {
         let rows = Rows::new_in(blaze_own::testing::heap().alloc());
         assert_eq!(rows.insert(1, 10), Ok(None));
-        let appender = rows.rows.appender().expect("exclusive appender");
+        let appender = crate::must_some(rows.rows.appender(), "exclusive appender");
         assert_eq!(rows.push_override(1, 20), Err(RowsError::ReentrantInsert));
         assert_eq!(rows.insert_absent(2, 30), Err(RowsError::ReentrantInsert));
         drop(appender);
@@ -512,26 +512,27 @@ mod tests {
         let g = blaze_own::testing::heap().alloc();
         let rows = Rows::new_in(g);
         with alloc = g {
-            rows.insert(1u64, Covariant::new(Vec::from_slice(&[7u64, 8, 9]), alloc)).expect("file row");
+            crate::must_ok(rows.insert(1u64, Covariant::new(Vec::from_slice(&[7u64, 8, 9]), alloc)), "file row");
         }
-        let held = rows.get(&1).expect("filed");
-        let at = held as *const _ as usize;
-        let data = held.as_ptr() as usize;
+        let held = crate::must_some(rows.get(&1), "filed");
+        let at = core::ptr::from_ref(held);
+        let data = held.as_ptr();
         for k in 2..100_000u64 {
             with alloc = g {
-                rows.insert(k, Covariant::new(Vec::from_slice(&[k]), alloc)).expect("file row");
+                crate::must_ok(rows.insert(k, Covariant::new(Vec::from_slice(&[k]), alloc)), "file row");
             }
         }
         let replaced = with alloc = g {
             rows.insert(1, Covariant::new(Vec::from_slice(&[1u64]), alloc))
-        }.expect("replace row").expect("the old row");
-        assert_eq!(replaced as *const _ as usize, at);
+        };
+        let replaced = crate::must_some(crate::must_ok(replaced, "replace row"), "the old row");
+        assert_eq!(core::ptr::from_ref(replaced), at);
         assert_eq!(rows.get(&1).map(|v| &v[..]), Some(&[1u64][..]));
         assert!(rows.remove(&5).is_some());
         assert!(!rows.contains_key(&5));
         // The reference taken first reads its row unchanged, at the same address.
-        assert_eq!(held as *const _ as usize, at);
-        assert_eq!(held.as_ptr() as usize, data);
+        assert_eq!(core::ptr::from_ref(held), at);
+        assert_eq!(held.as_ptr(), data);
         assert_eq!(&held[..], &[7, 8, 9]);
         assert_eq!(rows.len(), 99_998);
         // Live rows only, in the order filed: the replaced row of 1 and the removed 5 are not.
@@ -543,9 +544,9 @@ mod tests {
         with alloc = g {
             let mut v = guard(Vec::with_capacity(1), alloc);
             v.0.push(0u64);
-            let before = v.0.as_ptr() as usize;
+            let before = v.0.as_ptr();
             v.0.extend_from_iter(1..100_000u64);
-            assert_ne!(v.0.as_ptr() as usize, before);
+            assert_ne!(v.0.as_ptr(), before);
         }
     }
 }

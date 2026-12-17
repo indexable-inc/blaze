@@ -278,7 +278,7 @@ pub fn verify_machine_source(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{MachineCheckError, MachineFrontError, Name, verify_machine_source};
 
     #[test]
     fn front2_verifies_parsed_machine_end_to_end() {
@@ -301,8 +301,9 @@ mod tests {
                 state ClosedErr;
             }
         "#;
-        let verified = verify_machine_source(src, h.alloc())
-            .expect("valid parsed machine must verify end-to-end");
+        let verified = crate::must_ok(
+            verify_machine_source(src, h.alloc()), "valid parsed machine must verify end-to-end",
+        );
         assert_eq!(verified.state_count(), 4);
         assert_eq!(verified.terminal_count(), 2);
         assert_eq!(verified.minimality().minimized_states(), 3);

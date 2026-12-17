@@ -221,7 +221,7 @@ fn one_gap(gap: Gap) -> Vec<Gap, Global> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{BuildError, ItemKey, answer};
 
     /// The control: the impls of `Drop` at the ADT's shape are not read yet (the world noted a
     /// fill), and the solver, over the impls made so far, found none. The answer must be the

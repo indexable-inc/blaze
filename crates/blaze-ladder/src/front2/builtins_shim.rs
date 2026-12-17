@@ -468,7 +468,7 @@ mod tests {
         let (x, y) = (b.param(Ty::F128), b.param(Ty::F128));
         let sum = b.binary(Op::Fadd, Flags::NONE, x, y);
         b.ret(&[sum]);
-        b.finish_checked().expect("the f128 add is valid LIR")
+        crate::must_ok(b.finish_checked(), "the f128 add is valid LIR")
     }
 
     /// INTRINSICS.md 3.5 and main's P5b decision: which routines a function calls is an
@@ -485,23 +485,27 @@ mod tests {
         let alloc: Alloc<'static> = heap.alloc();
         let keys: [ItemKey; COUNT] = core::array::from_fn(|k| ItemKey(0xb0_0000 + blaze_own::Int::widen_to::<u128>(k)));
         let ground = PortableTys::new_in(alloc);
-        let bound = Bound::new(Builtins::of_keys(keys), &ground, alloc).expect("24 plain fns name their instances");
+        let bound = crate::must_ok(Bound::new(Builtins::of_keys(keys), &ground, alloc), "24 plain fns name their instances");
         let mut funcs = super::Covariant::new(super::CapVec::new(), alloc);
-        let routines = with alloc = alloc { bound.bind(&mut funcs) }.expect("24 places fit");
+        let routines = crate::must_ok(with alloc = alloc { bound.bind(&mut funcs) }, "24 places fit");
         assert_eq!(funcs.len(), COUNT, "one function reference per routine");
         let names = InstanceNames { funcs: &funcs, statics: &[], c_statics: &[], vtables: &[], tls: &[] };
         let mut declared = super::Covariant::new(super::CapVec::new(), alloc);
         let isa = Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: Os::MacOs };
         let func = add_f128(alloc);
-        let entry = make_entry(blaze_lir::verify(func.view()).expect("the f128 add is valid LIR"), &names, routines, &mut declared, isa, alloc)
+        let verified = crate::must_ok(blaze_lir::verify(func.view()), "the f128 add is valid LIR");
+        let entry = make_entry(verified, &names, routines, &mut declared, isa, alloc)
             .unwrap_or_else(|why| panic!("an f128 add with every routine bound makes an entry: {why}"));
         let view = EntryView::read(&entry).unwrap_or_else(|why| panic!("the entry reads: {why}"));
         // At most one declared fn per routine: a fixed list, no allocator.
         let mut tabled: FixedVec<ItemKey, COUNT> = FixedVec::new();
-        view.each_declared(|d| -> Result<(), ()> { tabled.push(d.tabled).map_err(|_| ()) }, |_| ()).expect("the declared section reads, at most one fn per routine");
+        crate::must_ok(
+            view.each_declared(|d| -> Result<(), ()> { tabled.push(d.tabled).map_err(|_| ()) }, |_| ()),
+            "the declared section reads, at most one fn per routine",
+        );
         let add = keys[super::routine_index(SoftFloat::AddTf3)];
         assert_eq!(tabled.as_slice(), [add], "declared {:x?}; want only __addtf3's fn {:#x}", tabled.as_slice(), add.0);
-        let want = bound.declared(SoftFloat::AddTf3).expect("__addtf3 is bound");
+        let want = crate::must_some(bound.declared(SoftFloat::AddTf3), "__addtf3 is bound");
         assert_eq!(declared.as_slice(), &[want], "the caller's declared list holds __addtf3's instance alone");
     }
 }

@@ -2,6 +2,10 @@
 //! allocations through a per-worker resettable `blaze_mem::Frame` instead of `Global` heap
 //! `malloc`/`free` (Rule 11 / Rule 16 / Rule 61).
 
+#[path = "support/assertions.rs"]
+pub mod assertions;
+use assertions::{must_ok, must_some};
+
 #[path = "support/count.rs"]
 mod count;
 use count::{count_f64, len_f64};
@@ -188,7 +192,7 @@ fn builder() -> Builder {
         settings: Settings::baseline(OverflowChecks::Off, blaze_build::Panic::Abort),
         toolchain: ToolchainId([9; 32]),
         producer: Producers::for_tests(b"per-fn-bump").get::<CodeBuilder>(),
-        edition: edition::PackageEdition::of_manifest("2024").expect("2024"),
+        edition: must_ok(edition::PackageEdition::of_manifest("2024"), "2024"),
     }
 }
 
@@ -201,18 +205,18 @@ struct Fixture<'a> {
 fn make_fixture(arena: Arena<'_>) -> Fixture<'_> {
     let files = [(String::from(ROOT), String::from(PROGRAM))];
     let a = alloc();
-    let edition = edition::PackageEdition::of_manifest("2024").expect("2024");
+    let edition = must_ok(edition::PackageEdition::of_manifest("2024"), "2024");
     let user = UserCrate { name: "per_fn_bump", dir: DIR, root: ROOT, files: &files, edition, panic: blaze_build::Panic::Abort };
     let tc = Toolchain::none(a);
-    let inputs = Inputs::new(&user, &tc).expect("inputs");
+    let inputs = must_ok(Inputs::new(&user, &tc), "inputs");
     let crates = inputs.crates();
     let keys = crates.iter().map(|c| c.key).collect();
     let crate_names = crates.iter().map(|c| &*arena.bump().alloc_str(c.name)).collect();
-    let names = inputs.resolve(&crates, arena.bump()).expect("resolve");
+    let names = must_ok(inputs.resolve(&crates, arena.bump()), "resolve");
     let mut kept = Kept::default();
     for c in names.crates().iter() {
-        kept.names.push(aligned(&names_record::encode(arena, c).expect("names"), arena.bump()));
-        kept.items.push(aligned(&items_record::encode_with(c, &names, a).expect("items"), arena.bump()));
+        kept.names.push(aligned(&must_ok(names_record::encode(arena, c), "names"), arena.bump()));
+        kept.items.push(aligned(&must_ok(items_record::encode_with(c, &names, a), "items"), arena.bump()));
         kept.files.push(c.files.iter().map(|f| (f.package.as_str().to_string(), &*arena.bump().alloc_str(f.text))).collect());
         kept.expansions.push(HashMap::new());
     }
@@ -289,7 +293,7 @@ fn producer() -> ProducerId<CodeBuilder> {
 
 #[test]
 fn per_fn_make_uses_bump_frame_not_global_heap() {
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
+    let frame = must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "frame");
     let f = make_fixture(frame.arena());
     let names = reader(&f, &frame);
     let main_key = item_named(names.records, ItemKind::Function, "main");
@@ -302,35 +306,35 @@ fn per_fn_make_uses_bump_frame_not_global_heap() {
     let mut store = MemoryStore::new_in(a);
     let mut cap = CaptureGrant { inner: Maker::new(names, Some(main_key), &b, a), grant: None };
     // Full warmup walk constructs LazyProgram, checks `main`/`mix_loop`/`eval_step`, and captures a `Grant`.
-    let _ = walk_records(main_key, &EveryItem, &mut store, &b, &producer(), &mut cap, a).expect("warmup walk");
-    let grant = cap.grant.expect("walk captured grant");
+    let _ = must_ok(walk_records(main_key, &EveryItem, &mut store, &b, &producer(), &mut cap, a), "warmup walk");
+    let grant = must_some(cap.grant, "walk captured grant");
     let mut maker = cap.inner;
 
     // Pre-encode instance names for `mix_loop::<Tag0..Tag11>` + `u8/u16/u32/u64` outside measurement.
     let mut ground = PortableTys::new_in(a);
     let mut encoded_names = Covariant::new(CapVec::new(), a);
     for &tag in &tag_keys {
-        let ty = ground.intern(PNode::Adt(tag, List::EMPTY)).expect("intern tag");
-        let list = ground.intern_list(&[ty]).expect("intern list");
+        let ty = must_ok(ground.intern(PNode::Adt(tag, List::EMPTY)), "intern tag");
+        let list = must_ok(ground.intern_list(&[ty]), "intern list");
         with alloc = a {
             let mut buf = EntryBuffer::new(CapVec::new(), a);
-            encode_instance_into(mix_key, list, ground.view(), &mut buf).expect("encode");
+            must_ok(encode_instance_into(mix_key, list, ground.view(), &mut buf), "encode");
             encoded_names.push(buf);
         }
     }
     for uint in [UintTy::U8, UintTy::U16, UintTy::U32, UintTy::U64] {
-        let ty = ground.intern(PNode::Uint(uint)).expect("intern uint");
-        let list = ground.intern_list(&[ty]).expect("intern list");
+        let ty = must_ok(ground.intern(PNode::Uint(uint)), "intern uint");
+        let list = must_ok(ground.intern_list(&[ty]), "intern list");
         with alloc = a {
             let mut buf = EntryBuffer::new(CapVec::new(), a);
-            encode_instance_into(mix_key, list, ground.view(), &mut buf).expect("encode");
+            must_ok(encode_instance_into(mix_key, list, ground.view(), &mut buf), "encode");
             encoded_names.push(buf);
         }
     }
 
     let mut out = with alloc = a { EntryBuffer::new(CapVec::with_capacity(64 << 10), a) };
     // Warm up one more call so reusable per-worker buffers are at steady-state capacity.
-    maker.make(&grant, mix_key, &encoded_names[0], &mut out).expect("warmup make");
+    must_ok(maker.make(&grant, mix_key, &encoded_names[0], &mut out), "warmup make");
     assert!(!out.is_empty());
 
     // Measure 15 subsequent `maker.make` calls (pure per-fn build + LIR opt + opt emit + record seal).
@@ -341,7 +345,7 @@ fn per_fn_make_uses_bump_frame_not_global_heap() {
     let (_, used) = blaze_alloc_count::measure(|| {
         for (idx, inst_name) in encoded_names[1..].iter().enumerate() {
             out.clear();
-            maker.make(&grant, mix_key, inst_name, &mut out).expect("measured make");
+            must_ok(maker.make(&grant, mix_key, inst_name, &mut out), "measured make");
             assert!(!out.is_empty());
             if idx == 0 {
                 core::mem::swap(&mut first_entry, &mut out);
@@ -360,7 +364,7 @@ fn per_fn_make_uses_bump_frame_not_global_heap() {
     // produce byte-identical record output and stay far under the >95% reduction budget.
     let (_, one) = blaze_alloc_count::measure(|| {
         out.clear();
-        maker.make(&grant, mix_key, &encoded_names[1], &mut out).expect("repeat make");
+        must_ok(maker.make(&grant, mix_key, &encoded_names[1], &mut out), "repeat make");
     });
     assert_eq!(out.as_slice(), first_entry.as_slice(), "O(1) fn_frame.reset() must preserve byte-identical record output");
     assert!(

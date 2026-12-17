@@ -875,7 +875,10 @@ fn last_range(text: &str) -> Option<(usize, usize)> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        Covariant, MOST_CHARS, MOST_LINES, String, TextWriter, WhyBlock, chain_links,
+        declares_named, failed_segment, flat_cut, key_tokens, last_range, marked_line, plain_segments, written_path,
+    };
 
     /// A made-up chain in the front end's words: the innermost link leads, one a line.
     #[test]
@@ -907,7 +910,7 @@ mod tests {
         assert_eq!(block.more(), 3);
         assert_eq!(block.lines()[0].as_str(), "link 0 second half");
         let mut out = Covariant::new(String::new(), alloc);
-        block.write_to(&mut TextWriter(&mut out, alloc), "    ").expect("a string takes every line");
+        crate::must_ok(block.write_to(&mut TextWriter(&mut out, alloc), "    "), "a string takes every line");
         assert!(out.as_str().starts_with("    WHY\n      link 0 second half\n"));
         assert!(out.as_str().ends_with("      ... 3 more\n"));
         let long = flat_cut(&"x".repeat(MOST_CHARS + 10), MOST_CHARS, alloc);
@@ -920,14 +923,14 @@ mod tests {
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
         let why = "item ImplKey: Resolve(Path(PathError { module: ItemKey(0123456789ab), at: 1, why: NotFound }), Range { start: 5, end: 13 }); the header's path as written: `objc2::NSString<'a, T>`";
-        let written = written_path(why).expect("the written path");
+        let written = crate::must_some(written_path(why), "the written path");
         assert_eq!(written, "objc2::NSString<'a, T>");
         assert_eq!(plain_segments(written, alloc).as_slice(), &["objc2", "NSString"]);
         assert_eq!(failed_segment(why), Some(1));
         assert_eq!(plain_segments("AccountHandle<'_, '_>", alloc).as_slice(), &["AccountHandle"]);
         assert!(declares_named("#[derive(Debug)] pub struct NSString { x: u8 }", "NSString"));
         assert!(!declares_named("pub struct NSStringRef;", "NSString"));
-        let (n, line) = marked_line("fn eq(&self) -> bool {\n}", 16, 20, alloc).expect("in the text");
+        let (n, line) = crate::must_some(marked_line("fn eq(&self) -> bool {\n}", 16, 20, alloc), "in the text");
         assert_eq!((n, line.as_str()), (1, "fn eq(&self) -> [[bool]] {"));
     }
 }

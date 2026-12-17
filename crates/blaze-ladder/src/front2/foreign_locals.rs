@@ -336,7 +336,7 @@ mod tests {
             (r#"#[cfg_attr(on, link(wasm_import_module = "env"), cfg(off))] extern "C" { fn f(); }"#, None),
             (r#"#[cfg(off)] #[cfg_attr(not(), link(wasm_import_module = "env"))] extern "C" { fn f(); }"#, None),
         ] {
-            let (_, rows) = declared(block, Edition::E2021, &mut cfg, alloc).expect("block attributes read");
+            let (_, rows) = crate::must_ok(declared(block, Edition::E2021, &mut cfg, alloc), "block attributes read");
             assert_eq!(rows.first().map(|row| row.wasm_import), expected, "{block}");
         }
         let invalid = r#"#[cfg_attr(not(), link(wasm_import_module = "env"))] extern "C" { fn f(); }"#;

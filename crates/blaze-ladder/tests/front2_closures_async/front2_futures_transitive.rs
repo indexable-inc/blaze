@@ -135,21 +135,21 @@ impl<'t> SourceTexts<'t> for WithDep<'t> {
 /// the library crate `w3dep` of text `dep` when given.
 fn check_bodies(user: &'static str, dep: Option<&'static str>, bodies: &[&str]) -> Vec<Got> {
     let alloc = blaze_own::testing::heap().alloc();
-    let home = std::env::var("HOME").expect("HOME");
-    let tc = Toolchain::open(&mut DirShelf::new(format!("{home}/{}", blaze_paths::home::TOOLCHAIN))).expect("installed toolchain");
+    let home = crate::must_ok(std::env::var("HOME"), "HOME");
+    let tc = crate::must_ok(Toolchain::open(&mut DirShelf::new(format!("{home}/{}", blaze_paths::home::TOOLCHAIN))), "installed toolchain");
     let root = "/w3/src/main.rs";
     let files = [(root.to_owned(), user.to_owned())];
     let program = UserCrate {
         name: "w3", dir: "/w3/", root, files: &files,
-        edition: edition::PackageEdition::of_manifest("2024").expect("Rust 2024"), panic: blaze_build::Panic::Unwind,
+        edition: crate::must_ok(edition::PackageEdition::of_manifest("2024"), "Rust 2024"), panic: blaze_build::Panic::Unwind,
     };
-    let inputs = Inputs::new(&program, &tc).expect("fixture crate");
+    let inputs = crate::must_ok(Inputs::new(&program, &tc), "fixture crate");
     let mut crates: Vec<CrateInput<'_>> = inputs.crates();
     let dep_files = [("/w3dep/src/lib.rs".to_owned(), dep.unwrap_or("").to_owned())];
     let names = match dep {
-        None => inputs.resolve(&crates, blaze_own::testing::bump()).expect("fixture names"),
+        None => crate::must_ok(inputs.resolve(&crates, blaze_own::testing::bump()), "fixture names"),
         Some(_) => {
-            let at = |name: &str| crates.iter().position(|c| c.name == name).map(|i| CrateId(u32::try_from(i).expect("crate index")));
+            let at = |name: &str| crates.iter().position(|c| c.name == name).map(|i| CrateId(crate::must_ok(u32::try_from(i), "crate index")));
             let sysroot = Sysroot { core: at("core"), alloc: at("alloc"), std: at("std"), proc_macro: at("proc_macro"), bstd: at("bstd") };
             let dep_at = crates.len();
             let user_deps: &'static [(&'static str, usize)] = Box::leak(vec![("w3dep", dep_at)].into_boxed_slice());
@@ -172,9 +172,9 @@ fn check_bodies(user: &'static str, dep: Option<&'static str>, bodies: &[&str]) 
         }
     };
     let sources = [SourceFile { path: "src/main.rs", text: user }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("checker frame");
-    let mut world = ProjectWorld::new(&names, &frame, &sources, alloc).expect("body checker");
-    let key_of = |name: &str| names.items(0).find_map(|(key, _, _)| (names.item_text(key)?.name == Some(name)).then_some(key)).expect(name);
+    let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "checker frame");
+    let mut world = crate::must_ok(ProjectWorld::new(&names, &frame, &sources, alloc), "body checker");
+    let key_of = |name: &str| crate::must_some(names.items(0).find_map(|(key, _, _)| (names.item_text(key)?.name == Some(name)).then_some(key)), name);
     let mut out = Vec::new();
     for &name in bodies {
         let v = world.check(BodyRef::Free(key_of(name)), alloc);

@@ -1,6 +1,10 @@
 //! The ladder's rungs on disk (crates/blaze-cli/tests/ladder/*/), shared by the test binaries:
 //! which run today, their files and their `expected`.
 
+#[path = "../support/assertions.rs"]
+pub mod assertions;
+use self::assertions::{must_ok, must_some};
+
 use std::path::{Path, PathBuf};
 
 /// The execution rungs (`front2/x-*`): tests/front2_rungs.rs and examples/front2_rungs.rs.
@@ -22,10 +26,11 @@ pub fn ladder() -> PathBuf {
 
 /// `expected`'s status and standard output.
 pub fn expected(dir: &Path) -> (u8, Vec<u8>) {
-    let text = std::fs::read(dir.join("expected")).expect("a rung's expected file");
+    let text = must_ok(std::fs::read(dir.join("expected")), "a rung's expected file");
     let mut lines = text.splitn(3, |&b| b == b'\n');
-    let status = lines.next().and_then(|l| std::str::from_utf8(l).ok()).and_then(|l| l.strip_prefix("status "));
-    let status: u8 = status.and_then(|s| s.trim().parse().ok()).expect("line 1: `status <n>`");
+    let l = must_some(lines.next(), "missing status line");
+    let s = must_some(must_ok(std::str::from_utf8(l), "status line utf-8").strip_prefix("status "), "line 1: `status <n>`");
+    let status = must_ok(s.trim().parse::<u8>(), "status code");
     assert_eq!(lines.next(), Some(&b"stdout"[..]), "line 2 of {}: `stdout`", dir.display());
     (status, lines.next().unwrap_or(&[]).to_vec())
 }
@@ -53,11 +58,12 @@ impl std::fmt::Display for Want {
 
 /// `expected`'s ending ([`Want`]) and standard output (what the program wrote before it ended).
 pub fn wanted(dir: &Path) -> (Want, Vec<u8>) {
-    let text = std::fs::read(dir.join("expected")).expect("a rung's expected file");
+    let text = must_ok(std::fs::read(dir.join("expected")), "a rung's expected file");
     let mut lines = text.splitn(3, |&b| b == b'\n');
-    let first = lines.next().and_then(|l| std::str::from_utf8(l).ok()).map(str::trim).unwrap_or("");
+    let l = must_some(lines.next(), "missing status line");
+    let first = must_ok(std::str::from_utf8(l), "status line utf-8").trim();
     let want = match (first.strip_prefix("status "), first.strip_prefix("panicked ")) {
-        (Some(n), _) => Want::Status(n.trim().parse().expect("line 1: `status <n>` with n of 0..=255")),
+        (Some(n), _) => Want::Status(must_ok(n.trim().parse(), "line 1: `status <n>` with n of 0..=255")),
         (None, Some(path)) if !path.trim().is_empty() => Want::Panicked(path.trim().to_string()),
         (None, Some(_) | None) => panic!("line 1 of {}: `status <n>` or `panicked <fn path>`", dir.display()),
     };
@@ -70,13 +76,13 @@ pub fn sources(dir: &Path) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let mut todo = vec![dir.join("src")];
     while let Some(at) = todo.pop() {
-        for entry in std::fs::read_dir(&at).expect("a rung's src directory") {
-            let path = entry.expect("a directory entry").path();
+        for entry in must_ok(std::fs::read_dir(&at), "a rung's src directory") {
+            let path = must_ok(entry, "a directory entry").path();
             if path.is_dir() {
                 todo.push(path);
             } else if path.extension().is_some_and(|e| e == "rs") {
-                let rel = path.strip_prefix(dir).expect("under the rung").to_str().expect("UTF-8").to_owned();
-                out.push((rel, std::fs::read_to_string(&path).expect("a UTF-8 source file")));
+                let rel = must_some(must_ok(path.strip_prefix(dir), "under the rung").to_str(), "UTF-8").to_owned();
+                out.push((rel, must_ok(std::fs::read_to_string(&path), "a UTF-8 source file")));
             }
         }
     }

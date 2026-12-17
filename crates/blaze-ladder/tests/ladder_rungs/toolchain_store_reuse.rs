@@ -13,6 +13,7 @@
 //! toolchain store: first Written { crates: 63 } in 41000 ms, second Read in 900 ms, 64 crates, at <target>/tmp/blaze-test-store/<shelf hex>
 //! ```
 
+use crate::test_assert::Must;
 use super::toolchain_store;
 
 use std::time::Instant;
@@ -32,11 +33,11 @@ const MAIN: &str = "fn main(cx: &Cx, out: Out) -> Result<(), Error> {
 
 #[test]
 fn the_second_program_reads_the_toolchain_from_the_test_store() {
-    let home = std::env::var("HOME").expect("HOME is set");
+    let home = std::env::var("HOME").must("HOME is set");
     let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let alloc = blaze_own::testing::heap().alloc();
     let files: &'static [(String, String)] = Vec::leak(vec![("/hello-world/src/main.rs".to_string(), MAIN.to_string())]);
-    let edition = edition::PackageEdition::of_manifest(EDITION).expect("a known edition");
+    let edition = edition::PackageEdition::of_manifest(EDITION).must("a known edition");
     let user: &'static UserCrate<'static> = Box::leak(Box::new(UserCrate {
         name: "hello_world",
         dir: "/hello-world/",

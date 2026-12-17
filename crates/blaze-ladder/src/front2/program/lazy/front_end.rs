@@ -11,7 +11,16 @@
 //! `string`, `float_lit`, `float_pat`, `str_pat`, `format_template`; (6) constants and statics:
 //! `const_record`, `const_at`, `evaluates_at_args`, `static_item`, `static_records`.
 
-use super::*;
+use super::super::{
+    Abi, Adt, Alloc, BodyError, BodyWorld, Box, BuildOrder, Checked, ContentId, DataRecord, ExprId, FnFacts,
+    FnKind, FnLang, FnSig, Front2Refusal, Global, Intrinsic, ItemKey, LangItem, List, Literals, MemberKind,
+    PTy, PTys, PatId, PortableTys, Records, RefCell, ReprAttrs, ResolveError, StaticItem, Vec, checker_of,
+    format, resolve_instance, tc,
+};
+use super::{
+    CapMap, CapSet, CapVec, Covariant, LazyProgram, LazyRefusal, Map, NamesSource, PositionSource,
+    dedup_sorted,
+};
 
 use crate::guarded::ExtendScratch;
 use crate::seam::FrontEnd;

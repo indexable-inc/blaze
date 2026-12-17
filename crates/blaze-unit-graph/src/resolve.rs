@@ -1710,7 +1710,7 @@ fn refused_feature_word_leaves_the_bitset_unchanged() {
 fn git_path_sibling_must_share_its_parents_checkout() {
     let alloc = blaze_own::testing::heap().alloc();
     // The first candidate's entire SHA-1 is a prefix of the parent's SHA-256.
-    let lock = Lock::read(br#"
+    let lock = crate::must_ok(Lock::read(br#"
 [[package]]
 name = "app"
 version = "1.0.0"
@@ -1723,7 +1723,7 @@ source = "git+https://host/repo#bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 name = "foo"
 version = "1.0.0"
 source = "git+https://host/repo#bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-"#, alloc).expect("lock");
+"#, alloc), "lock");
     let ids = [LockId(1), LockId(2)];
     assert!(matches!(select_child(&lock, LockId(0), &ids, &DepSource::Path, alloc), CachedLock::Found(LockId(2))));
     assert!(matches!(select_child(&lock, LockId(0), &ids[..1], &DepSource::Path, alloc), CachedLock::Missing));
@@ -1732,7 +1732,7 @@ source = "git+https://host/repo#bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 #[test]
 fn omitted_registry_requirement_excludes_prereleases_like_star() {
     let alloc = blaze_own::testing::heap().alloc();
-    let lock = Lock::read(br#"
+    let lock = crate::must_ok(Lock::read(br#"
 [[package]]
 name = "foo"
 version = "1.0.0"
@@ -1741,7 +1741,7 @@ source = "registry+https://host/index"
 name = "foo"
 version = "2.0.0-rc.1"
 source = "registry+https://host/index"
-"#, alloc).expect("lock");
+"#, alloc), "lock");
     let source = DepSource::Registry { req: None };
     let ids = [LockId(0), LockId(1)];
     assert!(matches!(select_child(&lock, ids[0], &ids, &source, alloc), CachedLock::Found(LockId(0))));
@@ -1752,19 +1752,19 @@ source = "registry+https://host/index"
 fn renamed_git_dependencies_select_their_own_reference() {
     use blaze_manifest::layout::{Entry, Layout, Pass as LayoutPass};
     let alloc = blaze_own::testing::heap().alloc();
-    let mut layout = Layout::new("", alloc).expect("layout");
-    layout.manifest("Cargo.toml", Some(r#"
+    let mut layout = crate::must_ok(Layout::new("", alloc), "layout");
+    crate::must_ok(layout.manifest("Cargo.toml", Some(r#"
 [package]
 name = "app"
 [dependencies]
 alias = { package = "foo", git = "https://host/foo.git/", branch = "release/v1" }
-"#)).expect("manifest");
+"#)), "manifest");
     layout.listing("", Some(&[Entry { name: "Cargo.toml", is_dir: false }, Entry { name: "src", is_dir: true }]));
     layout.listing("src", Some(&[Entry { name: "lib.rs", is_dir: false }]));
     layout.listing("src/bin", None);
-    let LayoutPass::Done(units) = layout.pass().expect("layout") else { panic!("incomplete layout") };
+    let LayoutPass::Done(units) = crate::must_ok(layout.pass(), "layout") else { panic!("incomplete layout") };
     let app = Package::from_member(&units.members[0], alloc);
-    let lock = Lock::read(br#"
+    let lock = crate::must_ok(Lock::read(br#"
 version = 4
 [[package]]
 name = "app"
@@ -1778,14 +1778,14 @@ source = "git+https://host/foo?tag=release%2Fv1#aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 name = "foo"
 version = "1.0.0"
 source = "git+https://host/foo?branch=release%2Fv1#bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-"#, alloc).expect("lock");
+"#, alloc), "lock");
     let target = TargetDesc::new("aarch64-apple-darwin", [CfgAtom::flag("unix", alloc)], alloc);
     let mut roots = scratch(alloc);
     roots.push(LockId(0));
     let ask = Ask { roots, features: scratch(alloc), all_features: false, no_default_features: false, tests: false };
     let mut res = Resolution::new(&lock, &target, &target, &ask, Resolver::V2, alloc);
     assert!(matches!(select_child(&lock, LockId(0), &[LockId(1)], &app.deps[0].source, alloc), CachedLock::Missing));
-    res.member(LockId(0), app).expect("app");
+    crate::must_ok(res.member(LockId(0), app), "app");
     assert!(matches!(res.pass(), Ok(Pass::Need(ids)) if ids.as_slice() == &[LockId(2)]));
 }
 
@@ -1795,12 +1795,12 @@ fn published_sibling_path_uses_the_locked_registry_source() {
 
     let alloc = blaze_own::testing::heap().alloc();
     let package = |manifest: &str| {
-        let mut layout = Layout::new("", alloc).expect("package layout");
-        layout.manifest("Cargo.toml", Some(manifest)).expect("manifest");
+        let mut layout = crate::must_ok(Layout::new("", alloc), "package layout");
+        crate::must_ok(layout.manifest("Cargo.toml", Some(manifest)), "manifest");
         layout.listing("", Some(&[Entry { name: "Cargo.toml", is_dir: false }, Entry { name: "src", is_dir: true }]));
         layout.listing("src", Some(&[Entry { name: "lib.rs", is_dir: false }]));
         layout.listing("src/bin", None);
-        let LayoutPass::Done(units) = layout.pass().expect("layout") else {
+        let LayoutPass::Done(units) = crate::must_ok(layout.pass(), "layout") else {
             panic!("incomplete single-library fixture");
         };
         Package::from_member(&units.members[0], alloc)
@@ -1819,7 +1819,7 @@ serial-unix = { version = "=0.4.0", path = "../serial-unix" }
             r#"source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa""#
         };
-        let text = blaze_own::format_in!(alloc, r#"version = 4
+        let text = crate::format_cap(alloc, format_args!(r#"version = 4
 [[package]]
 name = "serial"
 version = "0.4.0"
@@ -1829,22 +1829,22 @@ dependencies = ["serial-unix"]
 name = "serial-unix"
 version = "0.4.0"
 {source}
-"#);
-        let lock = Lock::read(text.as_bytes(), alloc).expect("lock");
-        let parent = lock.named("serial").next().expect("serial");
-        let child = lock.named("serial-unix").next().expect("serial-unix");
+"#));
+        let lock = crate::must_ok(Lock::read(text.as_bytes(), alloc), "lock");
+        let parent = crate::must_some(lock.named("serial").next(), "serial");
+        let child = crate::must_some(lock.named("serial-unix").next(), "serial-unix");
         let mut roots = scratch(alloc);
         roots.push(parent);
         let ask = Ask { roots, features: scratch(alloc), all_features: false, no_default_features: false, tests: false };
         let mut res = Resolution::new(&lock, &target, &target, &ask, Resolver::V2, alloc);
         if local {
-            res.member(parent, package(SERIAL)).expect("local serial");
+            crate::must_ok(res.member(parent, package(SERIAL)), "local serial");
             assert!(matches!(res.pass(), Err(UnitError::PathOutsideAnchor { path, .. }) if path.as_str() == "../serial-unix"));
         } else {
-            res.package(parent, Some(package(SERIAL))).expect("published serial");
+            crate::must_ok(res.package(parent, Some(package(SERIAL))), "published serial");
             assert!(matches!(res.pass(), Ok(Pass::Need(ids)) if ids.as_slice() == &[child]));
             let unix = package("[package]\nname = \"serial-unix\"\nversion = \"0.4.0\"\n");
-            res.package(child, Some(unix)).expect("published serial-unix");
+            crate::must_ok(res.package(child, Some(unix)), "published serial-unix");
             assert!(matches!(res.pass(), Ok(Pass::Done(graph)) if graph.units.len() == 2));
         }
     }

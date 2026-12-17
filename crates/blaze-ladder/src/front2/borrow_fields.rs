@@ -6538,7 +6538,10 @@ mod field_row_tests {
     //! E0597). The control moves the column's one slot to another parameter and the row moves
     //! with it: the row is read from the column, not from the text or a guess (rule 23).
 
-    use super::*;
+    use super::{
+        Alloc, Arity, Covariant, DropNodeClass, FieldRegion, Region, Unlaid, Vec,
+        classify_drop_node, drop_node_initial, field_row, tc,
+    };
     use blaze_typeck::{Abi, FnPtrHeader, List, Mutbl, PNode, PortableTys, Safety, UintTy};
 
     const TR: tc::ItemKey = tc::ItemKey(0x7a);
@@ -6580,8 +6583,8 @@ mod field_row_tests {
     }
 
     fn ref_u8(t: &mut PortableTys<'_>) -> tc::PTy {
-        let u = t.intern(PNode::Uint(UintTy::U8)).unwrap();
-        t.intern(PNode::Ref(Mutbl::Not, u)).unwrap()
+        let u = crate::must_ok(t.intern(PNode::Uint(UintTy::U8)), "intern u");
+        crate::must_ok(t.intern(PNode::Ref(Mutbl::Not, u)), "intern reference type")
     }
 
     /// `struct W<'a>(&'a u8)`: the reference's slot is `'a`; the control, `struct W<'a, 'b>(&'b
@@ -6612,9 +6615,9 @@ mod field_row_tests {
     #[test]
     fn a_trait_objects_position_is_its_own_slot() {
         let mut t = PortableTys::new_in(a());
-        let principal = t.intern(PNode::ExTrait(TR, List::EMPTY)).unwrap();
-        let d = t.dynamic(&[principal]).unwrap();
-        let r = t.intern(PNode::Ref(Mutbl::Not, d)).unwrap();
+        let principal = crate::must_ok(t.intern(PNode::ExTrait(TR, List::EMPTY)), "intern principal");
+        let d = crate::must_ok(t.dynamic(&[principal]), "intern d");
+        let r = crate::must_ok(t.intern(PNode::Ref(Mutbl::Not, d)), "intern r");
         let col = [Region::Param(0), Region::Param(2), Region::Param(1)];
         assert_eq!(row(&t, r, &col, 3), Ok(std::vec![FieldRegion::Lifetime(0), FieldRegion::Lifetime(2), FieldRegion::Lifetime(1)]));
     }
@@ -6625,15 +6628,15 @@ mod field_row_tests {
     fn bound_regions_are_numbered_per_binder_variable() {
         let mut t = PortableTys::new_in(a());
         let r = ref_u8(&mut t);
-        let unit = t.intern_list(&[]).unwrap();
-        let unit = t.intern(PNode::Tuple(unit)).unwrap();
-        let inner_io = t.intern_list(&[r, unit]).unwrap();
-        let inner = t.intern(PNode::FnPtr(inner_io, RUST)).unwrap();
-        let io = t.intern_list(&[r, inner, unit]).unwrap();
-        let f = t.intern(PNode::FnPtr(io, RUST)).unwrap();
+        let unit = crate::must_ok(t.intern_list(&[]), "intern unit");
+        let unit = crate::must_ok(t.intern(PNode::Tuple(unit)), "intern unit");
+        let inner_io = crate::must_ok(t.intern_list(&[r, unit]), "intern inner_io");
+        let inner = crate::must_ok(t.intern(PNode::FnPtr(inner_io, RUST)), "intern inner");
+        let io = crate::must_ok(t.intern_list(&[r, inner, unit]), "intern io");
+        let f = crate::must_ok(t.intern(PNode::FnPtr(io, RUST)), "intern f");
         let col = [Region::Late { binder: 0, var: 0 }, Region::Late { binder: 1, var: 0 }];
         assert_eq!(row(&t, f, &col, 0), Ok(std::vec![FieldRegion::Bound(0), FieldRegion::Bound(1)]));
-        let p = t.intern(PNode::Param(0)).unwrap();
+        let p = crate::must_ok(t.intern(PNode::Param(0)), "intern p");
         assert_eq!(row(&t, p, &[], 0), Ok(std::vec![FieldRegion::Arg(0)]));
     }
 
@@ -6643,9 +6646,9 @@ mod field_row_tests {
     #[test]
     fn alias_field_lays_own_and_arg_slots() {
         let mut t = PortableTys::new_in(a());
-        let p = t.intern(PNode::Param(0)).unwrap();
-        let args = t.intern_list(&[p]).unwrap();
-        let alias = t.intern(PNode::Alias { trait_: TR, name: tc::Name::of("Maker"), args }).unwrap();
+        let p = crate::must_ok(t.intern(PNode::Param(0)), "intern p");
+        let args = crate::must_ok(t.intern_list(&[p]), "intern args");
+        let alias = crate::must_ok(t.intern(PNode::Alias { trait_: TR, name: tc::Name::of("Maker"), args }), "intern alias");
         assert_eq!(row(&t, alias, &[Region::Param(0)], 1), Ok(std::vec![FieldRegion::Lifetime(0), FieldRegion::Arg(0)]));
     }
 

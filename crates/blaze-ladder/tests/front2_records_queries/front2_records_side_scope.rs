@@ -26,6 +26,7 @@
 //!   followed `mac` into the macro side; lang crates chosen by name, both cores): "the lang item
 //!   `sized` is declared twice".
 
+use crate::test_assert::Must;
 use std::collections::HashMap;
 
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
@@ -138,7 +139,7 @@ fn records_from(names: &Names<'static>, readers: &[usize]) -> &'static Records<'
         crate_names.push(c.name);
         keys.push(c.key);
     }
-    let frame: &'static blaze_mem::Frame = Box::leak(Box::new(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the records reader's frame")));
+    let frame: &'static blaze_mem::Frame = Box::leak(Box::new(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the records reader's frame")));
     let log: &'static Log<'static> = Box::leak(Box::new(Log::new(Vec::leak(crate_names), g)));
     let load: &'static Kept = Box::leak(Box::new(kept));
     Box::leak(Box::new(Records::new(Vec::leak(keys), load, log, frame, g)))
@@ -148,7 +149,7 @@ fn records_from(names: &Names<'static>, readers: &[usize]) -> &'static Records<'
 /// refusal's text.
 fn world_of(readers: &[usize], lang: &[usize]) -> Result<(&'static Records<'static>, ProjectWorld<'static, &'static Records<'static>>), String> {
     let records = records_of(readers);
-    let frame: &'static blaze_mem::Frame = Box::leak(Box::new(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the world's frame")));
+    let frame: &'static blaze_mem::Frame = Box::leak(Box::new(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the world's frame")));
     match ProjectWorld::from_records(records, frame, lang, a()) {
         Ok(world) => Ok((records, world)),
         Err(e) => Err(format!("{e}")),
@@ -173,7 +174,7 @@ fn app_checks_with_one_lang_table() {
     // check_scope's readers for `app`: itself, the target core (its sysroot), `mac` for its
     // macros; lang: the owner and the target core.
     let (records, mut world) = world_of(&[APP_AT, TARGET_CORE, MAC_AT], &[0, 1]).unwrap_or_else(|e| panic!("app's world did not start: {e}"));
-    let sized = world.front.index.lang("sized").expect("app's table has `sized`");
+    let sized = world.front.index.lang("sized").must("app's table has `sized`");
     assert_eq!(NamesSource::crate_of(records, sized), Some(1), "app's `sized` is the target core's (reader 1)");
     assert_eq!(every_body_clean("app", records, &mut world), 1, "`main`");
 }
@@ -182,7 +183,7 @@ fn app_checks_with_one_lang_table() {
 fn mac_checks_against_the_macro_side() {
     // check_scope's readers for `mac` (checked on the macro side): itself and its side's core.
     let (records, mut world) = world_of(&[MAC_AT, WASM_CORE], &[0, 1]).unwrap_or_else(|e| panic!("mac's world did not start: {e}"));
-    let sized = world.front.index.lang("sized").expect("mac's table has `sized`");
+    let sized = world.front.index.lang("sized").must("mac's table has `sized`");
     assert_eq!(NamesSource::crate_of(records, sized), Some(1), "mac's `sized` is the macro side's core (reader 1)");
     // `Word::get` and `expand`: `expand`'s `Word::get()` is answered by mac's OWN `impl Word`.
     assert_eq!(every_body_clean("mac", records, &mut world), 2, "`Word::get` and `expand`");
@@ -192,7 +193,7 @@ fn mac_checks_against_the_macro_side() {
 fn control_both_sides_in_one_table_clash() {
     // The old rule: app's walk followed `mac` to `wasm_core`, and both cores were lang crates
     // by name.
-    let got = world_of(&[APP_AT, TARGET_CORE, MAC_AT, WASM_CORE], &[0, 1, 3]).err().expect("both cores in one table started");
+    let got = world_of(&[APP_AT, TARGET_CORE, MAC_AT, WASM_CORE], &[0, 1, 3]).err().must("both cores in one table started");
     assert!(got.contains("the lang item `sized` is declared twice"), "{got}");
 }
 
@@ -224,25 +225,25 @@ fn blaze_edition_refuses_aliased_mem_forget_over_solved_and_kept_names() {
     };
 
     for manifest_edition in ["2024", "blaze-2026.11"] {
-        let edition = edition::PackageEdition::of_manifest(manifest_edition).expect("valid manifest edition");
+        let edition = edition::PackageEdition::of_manifest(manifest_edition).must("valid manifest edition");
         let mut caller = input("caller", "/caller/lib.rs", &[("core", 1)], false);
         caller.edition = Edition::E2024;
         caller.implicit = blaze_unit_graph::implicit(edition, &blaze_unit_graph::UnitKind::Lib);
         let crates = [caller, input("core", "/core/lib.rs", &[], false)];
         let names = resolve_crates(&crates, Sysroot::default(), &Texts, &Serial, blaze_own::testing::bump())
-            .expect("solve the caller and core");
+            .must("solve the caller and core");
         let names: &'static Names<'static> = Box::leak(Box::new(names));
         let caller = names.items(0).map(|(key, _, _)| key)
-            .find(|&key| names.name_of(key) == Some("discard")).expect("the caller's function");
+            .find(|&key| names.name_of(key) == Some("discard")).must("the caller's function");
         let forget = names.items(1).map(|(key, _, _)| key)
-            .find(|&key| names.name_of(key) == Some("forget")).expect("core's function");
-        let frame: &'static blaze_mem::Frame = Box::leak(Box::new(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the checker's frame")));
-        let mut solved = ProjectWorld::new(names, frame, &[], a()).expect("solved world");
+            .find(|&key| names.name_of(key) == Some("forget")).must("core's function");
+        let frame: &'static blaze_mem::Frame = Box::leak(Box::new(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the checker's frame")));
+        let mut solved = ProjectWorld::new(names, frame, &[], a()).must("solved world");
         assert_eq!(blaze_ladder::front2::langs::find(&solved.front.index, solved.front.resolver, blaze_typeck::LangItem::MemForget), Ok(Some(forget)));
         assert_verdict(manifest_edition, edition.is_blaze(), solved.check(BodyRef::Free(caller), a()));
 
         let records = records_from(names, &[0, 1]);
-        let mut kept = ProjectWorld::from_records(records, frame, &[0, 1], a()).expect("record-backed world");
+        let mut kept = ProjectWorld::from_records(records, frame, &[0, 1], a()).must("record-backed world");
         assert_eq!(blaze_ladder::front2::langs::find(&kept.front.index, kept.front.resolver, blaze_typeck::LangItem::MemForget), Ok(Some(forget)));
         assert_verdict(manifest_edition, edition.is_blaze(), kept.check(BodyRef::Free(caller), a()));
         assert!(records.errors().is_empty(), "{manifest_edition}: {:?}", records.errors());

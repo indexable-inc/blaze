@@ -646,8 +646,8 @@ pub(crate) mod tests {
     use crate::refusal::SourceFile;
 
     pub(crate) fn fixture_toolchain() -> Toolchain {
-        let home = std::env::var("HOME").expect("HOME");
-        Toolchain::open(&mut DirShelf::new(format!("{home}/{}", blaze_paths::home::TOOLCHAIN))).expect("fixture toolchain")
+        let home = crate::must_ok(std::env::var("HOME"), "HOME");
+        crate::must_ok(Toolchain::open(&mut DirShelf::new(format!("{home}/{}", blaze_paths::home::TOOLCHAIN))), "fixture toolchain")
     }
 
     const REFUSED_WITNESS_SOURCE: &str = r#"
@@ -683,20 +683,23 @@ fn main() {}
         let files = [("/refused/src/main.rs".to_owned(), REFUSED_WITNESS_SOURCE.to_owned())];
         let user = UserCrate {
             name: "refused", dir: "/refused/", root: "/refused/src/main.rs", files: &files,
-            edition: edition::PackageEdition::of_manifest("2024").expect("Rust 2024"), panic: blaze_build::Panic::Unwind,
+            edition: crate::must_ok(edition::PackageEdition::of_manifest("2024"), "Rust 2024"), panic: blaze_build::Panic::Unwind,
         };
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("fixture frame");
+        let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "fixture frame");
         let erased = blaze_own::Erased::new(&frame);
-        let inputs = Inputs::new(&user, &tc).expect("fixture crate");
+        let inputs = crate::must_ok(Inputs::new(&user, &tc), "fixture crate");
         let crates = inputs.crates();
-        let names = inputs.resolve(&crates, erased.bump()).expect("fixture names");
+        let names = crate::must_ok(inputs.resolve(&crates, erased.bump()), "fixture names");
         let sources = [SourceFile { path: "src/main.rs", text: REFUSED_WITNESS_SOURCE }];
-        let mut world = ProjectWorld::new(&names, &frame, &sources, alloc).expect("fixture world");
+        let mut world = crate::must_ok(ProjectWorld::new(&names, &frame, &sources, alloc), "fixture world");
         let bodies = world.bodies(alloc);
-        let local = bodies.iter().find_map(|&(body, _)| match body {
-            BodyRef::Free(k) if names.item_text(k)?.name == Some("local_send") => Some(body),
-            _ => None,
-        }).expect("missing fixture function `local_send`");
+        let local = crate::must_some(
+            bodies.iter().find_map(|&(body, _)| {
+                let BodyRef::Free(k) = body else { return None };
+                (names.item_text(k)?.name == Some("local_send")).then_some(body)
+            }),
+            "missing fixture function `local_send`",
+        );
 
         let mut reads = guard(CapVec::new(), alloc);
         let mut decision: Option<Decision<'_>> = None;
@@ -706,24 +709,24 @@ fn main() {}
             let mut interiors = AsyncInteriors::new_in(done, alloc);
             // The record's table forked as `keep` forks it, and no block's interior kept: each
             // block's witness refused by name, as `witness_all` files a refusal.
-            interiors.out = Some(done.types.fork_in(alloc).expect("the record's table"));
+            interiors.out = Some(crate::must_ok(done.types.fork_in(alloc), "the record's table"));
             let view = lowered.typeck.view(tc::PTys::EMPTY);
             for (i, x) in view.exprs.iter().enumerate() {
                 if let tc::Expr::AsyncBlock { .. } = x {
-                    let block = tc::ExprId(u32::try_from(i).expect("block index"));
-                    let at = *view.expr_ranges.get(block.ix()).expect("the block's range");
+                    let block = tc::ExprId(crate::must_ok(u32::try_from(i), "block index"));
+                    let at = *crate::must_some(view.expr_ranges.get(block.ix()), "the block's range");
                     with alloc = alloc {
                         interiors.refused.push((block, tc::CheckError::FutureWitness { reason: PLANTED_WITNESS_REFUSAL, at }));
                     }
                 }
             }
-            let exec = tc::CheckedExecBody::from_published(&view, done).expect("published fixture");
+            let exec = crate::must_some(tc::CheckedExecBody::from_published(&view, done), "published fixture");
             decision = Some(decide_stalled_goals(r, lowered, &exec, &interiors, &mut ExtendScratch(&mut reads.0, alloc), alloc, alloc));
         });
         // The check stalled the block's `Send` on its superset interior: the `Stalls::Gap`
         // entry gave `INTERIOR_GAP` for this body before the witness decided it.
         assert!(stalled > 0, "local_send stalls no goal at the check: {verdict:?}");
-        let decision = decision.expect("the check finished");
+        let decision = crate::must_some(decision, "the check finished");
         assert!(matches!(decision, Decision::Refused(_)), "a refused witness decided the goal: {verdict:?}");
         decision.file(&mut verdict);
         assert!(!verdict.is_clean() && verdict.reads.is_none(), "{verdict:?}");
@@ -781,24 +784,24 @@ fn main() {
             let files = [(root.clone(), source.to_owned())];
             let user = UserCrate {
                 name, dir: &dir, root: &root, files: &files,
-                edition: edition::PackageEdition::of_manifest("2024").expect("Rust 2024"), panic: blaze_build::Panic::Unwind,
+                edition: crate::must_ok(edition::PackageEdition::of_manifest("2024"), "Rust 2024"), panic: blaze_build::Panic::Unwind,
             };
-            let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("fixture frame");
+            let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "fixture frame");
             let erased = blaze_own::Erased::new(&frame);
-            let inputs = Inputs::new(&user, &tc).expect("fixture crate");
+            let inputs = crate::must_ok(Inputs::new(&user, &tc), "fixture crate");
             let crates = inputs.crates();
-            let names = inputs.resolve(&crates, erased.bump()).expect("fixture names");
+            let names = crate::must_ok(inputs.resolve(&crates, erased.bump()), "fixture names");
             let sources = [SourceFile { path: "src/main.rs", text: source }];
-            let main_key = names
-                .items(0)
-                .find_map(|(item, _, _)| (names.item_text(item).and_then(|t| t.name) == Some("main")).then_some(checker_of(item)))
-                .expect("fixture `main`");
-            let mut lazy = LazyProgram::new(&names, &frame, &sources, Some(main_key), alloc).expect("lazy program");
+            let main_key = crate::must_some(
+                names.items(0).find_map(|(item, _, _)| (names.item_text(item).and_then(|t| t.name) == Some("main")).then_some(checker_of(item))),
+                "fixture `main`",
+            );
+            let mut lazy = crate::must_ok(LazyProgram::new(&names, &frame, &sources, Some(main_key), alloc), "lazy program");
             lazy.check_one(main_key).map(|_| ())
         };
 
-        check_main("stalled_ok", SEND_OK).expect("dropped-before-await Rc must check clean via LazyProgram::check_one");
-        let err = check_main("stalled_err", NOT_SEND).expect_err("held-across-await Rc must be rejected by LazyProgram::check_one");
+        crate::must_ok(check_main("stalled_ok", SEND_OK), "dropped-before-await Rc must check clean via LazyProgram::check_one");
+        let err = crate::must_err(check_main("stalled_err", NOT_SEND), "held-across-await Rc must be rejected by LazyProgram::check_one");
         let shown = format!("{err:?}");
         assert!(
             shown.contains("E0277") && shown.contains("Send"),
@@ -900,24 +903,24 @@ where
             let files = [(root.clone(), source.to_owned())];
             let user = UserCrate {
                 name, dir: &dir, root: &root, files: &files,
-                edition: edition::PackageEdition::of_manifest("2024").expect("Rust 2024"), panic: blaze_build::Panic::Unwind,
+                edition: crate::must_ok(edition::PackageEdition::of_manifest("2024"), "Rust 2024"), panic: blaze_build::Panic::Unwind,
             };
-            let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("fixture frame");
+            let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "fixture frame");
             let erased = blaze_own::Erased::new(&frame);
-            let inputs = Inputs::new(&user, &tc).expect("fixture crate");
+            let inputs = crate::must_ok(Inputs::new(&user, &tc), "fixture crate");
             let crates = inputs.crates();
-            let names = inputs.resolve(&crates, erased.bump()).expect("fixture names");
+            let names = crate::must_ok(inputs.resolve(&crates, erased.bump()), "fixture names");
             let sources = [SourceFile { path: "src/main.rs", text: source }];
-            let connect_key = names
-                .items(0)
-                .find_map(|(item, _, _)| (names.item_text(item).and_then(|t| t.name) == Some("connect")).then_some(checker_of(item)))
-                .expect("fixture `connect`");
-            let mut lazy = LazyProgram::new(&names, &frame, &sources, Some(connect_key), alloc).expect("lazy program");
+            let connect_key = crate::must_some(
+                names.items(0).find_map(|(item, _, _)| (names.item_text(item).and_then(|t| t.name) == Some("connect")).then_some(checker_of(item))),
+                "fixture `connect`",
+            );
+            let mut lazy = crate::must_ok(LazyProgram::new(&names, &frame, &sources, Some(connect_key), alloc), "lazy program");
             lazy.check_one(connect_key).map(|_| ())
         };
 
-        check_connect("proj_future_ok", &send_ok).expect("projected Send future in HttpsConnector<ServiceFn<closure>> must check clean");
-        let err = check_connect("proj_future_err", &not_send).expect_err("projected !Send future holding Rc across await must fail");
+        crate::must_ok(check_connect("proj_future_ok", &send_ok), "projected Send future in HttpsConnector<ServiceFn<closure>> must check clean");
+        let err = crate::must_err(check_connect("proj_future_err", &not_send), "projected !Send future holding Rc across await must fail");
         let shown = format!("{err:?}");
         assert!(
             shown.contains("E0277") && shown.contains("Send"),

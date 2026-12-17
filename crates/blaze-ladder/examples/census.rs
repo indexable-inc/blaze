@@ -373,10 +373,10 @@ fn norm(ty: &str) -> String {
 fn split_top<'t>(text: &'t str, sep: &str) -> Option<(&'t str, &'t str)> {
     let mut depth = 0isize;
     for (i, ch) in text.char_indices() {
-        match ch {
-            '<' | '[' | '(' => depth += 1,
-            '>' | ']' | ')' => depth -= 1,
-            _ => {}
+        if matches!(ch, '<' | '[' | '(') {
+            depth += 1;
+        } else if matches!(ch, '>' | ']' | ')') {
+            depth -= 1;
         }
         if depth == 0 && text[i..].starts_with(sep) {
             return Some((&text[..i], &text[i + sep.len()..]));

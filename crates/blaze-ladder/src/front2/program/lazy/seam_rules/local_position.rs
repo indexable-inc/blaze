@@ -423,15 +423,15 @@ mod tests {
         let (names, _, _) = crate::front2::tables::head_tests::world_of(
             "#![no_std]\npub fn outer() { mod __blaze_block_0 {} }",
         );
-        let krate = names.crate_key(0).expect("app key");
+        let krate = crate::must_some(names.crate_key(0), "app key");
         let mut body = None;
-        names.enclosing_keys(0, |key| {
+        crate::must_ok(names.enclosing_keys(0, |key| {
             if names.name_of(key) == Some("outer") {
                 body = Some(key);
             }
             Ok(())
-        }).expect("enclosing bodies");
-        let body = body.expect("outer holds an item");
+        }), "enclosing bodies");
+        let body = crate::must_some(body, "outer holds an item");
         let fragment = blaze_scope::task::key_of(krate, body, "blocks", "", 0);
         let block = blaze_scope::task::key_of(krate, fragment, "mod", "__blaze_block_0", 0);
         let named = blaze_scope::task::key_of(krate, block, "mod", "__blaze_block_0", 0);
@@ -453,11 +453,10 @@ mod tests {
             let nested = with alloc = alloc { blaze_zir::nested::scan(&body) };
             let rendered = blaze_scope::blocks::module_text(&body, &nested, &mut |_| {}, alloc);
             let outline = blaze_zir::file_items::outline(&rendered, Edition::E2024, alloc);
-            let macro_item = outline
+            let macro_item = crate::must_some(outline
                 .items()
                 .iter()
-                .find(|it| it.kind() == ItemKind::MacroCall)
-                .expect("macro call in rendered block module");
+                .find(|it| it.kind() == ItemKind::MacroCall), "macro call in rendered block module");
             let chain = blaze_zir::item_chain(&outline, macro_item, &rendered);
             let range = written_range(&body, chain, Edition::E2024, alloc)
                 .unwrap_or_else(|e| panic!("attributed `{call}` must resolve: {e:?}"));
@@ -472,10 +471,10 @@ mod tests {
     #[test]
     fn a_declaration_starts_past_its_doc_comments() {
         let text = "    /// Helper.\n    /// Bits.\n    #[inline(always)]\n    fn m() {}";
-        assert_eq!(first_token(text, 4), text.find("#[inline").map(|b| u32::try_from(b).expect("token offset")));
+        assert_eq!(first_token(text, 4), text.find("#[inline").map(|b| crate::must_ok(u32::try_from(b), "token offset")));
         let nested = "/* a /* b */ c */ // d\n\u{2028}fn m() {}";
-        assert_eq!(first_token(nested, 0), nested.find("fn").map(|b| u32::try_from(b).expect("token offset")));
-        let at = u32::try_from(text.find("fn m").expect("declaration")).expect("declaration offset");
+        assert_eq!(first_token(nested, 0), nested.find("fn").map(|b| crate::must_ok(u32::try_from(b), "token offset")));
+        let at = crate::must_ok(u32::try_from(crate::must_some(text.find("fn m"), "declaration")), "declaration offset");
         assert_eq!(first_token(text, at), Some(at));
         assert_eq!(first_token("/* open /* */ fn", 0), None);
         assert_eq!(first_token("/// only a comment", 0), None);

@@ -87,6 +87,33 @@ pub use machine::StoredFileFetchMachine;
 pub use stored_files::StoredFiles;
 pub use toolchain::{Needs, Toolchain, ToolchainCrate};
 
+#[cfg(test)]
+#[track_caller]
+fn must_ok<T, E: fmt::Debug>(result: Result<T, E>) -> T {
+    match result {
+        Ok(value) => value,
+        Err(error) => panic!("expected Ok, got Err({error:?})"),
+    }
+}
+
+#[cfg(test)]
+#[track_caller]
+fn must_some<T>(option: Option<T>) -> T {
+    match option {
+        Some(value) => value,
+        None => panic!("expected Some, got None"),
+    }
+}
+
+#[cfg(test)]
+#[track_caller]
+fn must_err<T, E>(result: Result<T, E>) -> E {
+    match result {
+        Err(error) => error,
+        Ok(_) => panic!("expected Err, got Ok"),
+    }
+}
+
 // World indices are u32 on disk. All supported hosts can address every index.
 const _: () = assert!(usize::BITS >= u32::BITS && usize::BITS <= u64::BITS);
 

@@ -25,6 +25,7 @@
 //! `$HOME/.blaze/toolchain`. NOT RUN by the writer (a write-only lane).
 
 
+use crate::test_assert::Must;
 use blaze_ladder::crates::{DirShelf, Inputs, Toolchain, UserCrate};
 use blaze_ladder::front2::Front2;
 use blaze_ladder::front2::body::lower_fn;
@@ -80,19 +81,19 @@ fn path_key(names: &blaze_scope::resolve::Names<'_>, ns: Namespace, segments: &[
 /// Each static of [`MAIN`] evaluated in a front of its own.
 #[test]
 fn bisect_statics() {
-    let home = std::env::var("HOME").expect("HOME is set");
+    let home = std::env::var("HOME").must("HOME is set");
     let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/bisect/src/main.rs".to_string(), MAIN.to_string())];
     let mut refused: Vec<&str> = Vec::new();
     for name in ORDER {
-        let edition = edition::PackageEdition::of_manifest("blaze-2026.11").expect("a known edition");
+        let edition = edition::PackageEdition::of_manifest("blaze-2026.11").must("a known edition");
         let user = UserCrate { name: "bisect", dir: "/bisect/", root: "/bisect/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
         let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
         let crates = inputs.crates();
         let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
         let sources = [SourceFile { path: "src/main.rs", text: MAIN }];
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the command\x27s frame");
+        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the command\x27s frame");
         let mut front = Front2::new(&names, &frame, &sources, blaze_own::Alloc::global()).unwrap_or_else(|e| panic!("front2: {e}"));
         let mut store = Store::new(front.index.lang("sized"), front.frame, blaze_own::Alloc::global());
         let mut buckets = None;
@@ -117,22 +118,22 @@ fn bisect_statics() {
 /// questions of the round that ended in the gap.
 #[test]
 fn manifest_body_questions() {
-    let home = std::env::var("HOME").expect("HOME is set");
+    let home = std::env::var("HOME").must("HOME is set");
     let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/bisect/src/main.rs".to_string(), MAIN.to_string())];
-    let edition = edition::PackageEdition::of_manifest("blaze-2026.11").expect("a known edition");
+    let edition = edition::PackageEdition::of_manifest("blaze-2026.11").must("a known edition");
     let user = UserCrate { name: "bisect", dir: "/bisect/", root: "/bisect/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     let sources = [SourceFile { path: "src/main.rs", text: MAIN }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the command\x27s frame");
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the command\x27s frame");
     let mut front = Front2::new(&names, &frame, &sources, blaze_own::Alloc::global()).unwrap_or_else(|e| panic!("front2: {e}"));
     let mut store = Store::new(front.index.lang("sized"), front.frame, blaze_own::Alloc::global());
     let mut buckets = None;
     let prepared = Prepares::new_in(blaze_own::testing::bump());
-    let lib = path_key(&names, Namespace::Values, &["MANIFEST"]).expect("`MANIFEST` from the crate root");
+    let lib = path_key(&names, Namespace::Values, &["MANIFEST"]).must("`MANIFEST` from the crate root");
     // The keys a gap's key is compared with (KEY PROBE).
     let probes: Vec<(&str, Option<blaze_typeck::ItemKey>)> = [
         ("Manifest", &["std", "grant", "Manifest"][..]),
@@ -144,12 +145,12 @@ fn manifest_body_questions() {
     .into_iter()
     .map(|(n, segs)| (n, path_key(&names, Namespace::Types, segs).map(checker_of)))
     .collect();
-    let _ = front.keys.item(lib).expect("MANIFEST's key");
+    let _ = front.keys.item(lib).must("MANIFEST's key");
     store.ensure(&names, &mut front.keys, Want::Fn(lib)).unwrap_or_else(|e| panic!("MANIFEST's head: {e:?}"));
     let body = lower_fn(&names, prepared, &mut front.keys, &mut store, lib).unwrap_or_else(|e| panic!("MANIFEST lowers: {e}"));
     let mut records = Records { names: &names, keys: &mut front.keys, index: &front.index, store: &mut store, buckets: &mut buckets, order: BuildOrder::AsAsked, consts: None };
     let view = body.lowered.view();
-    let spell = Spelling::of(&view).expect("MANIFEST's spelling");
+    let spell = Spelling::of(&view).must("MANIFEST's spelling");
     let scope = body.scope(&spell);
     let mut asked = Asked::new_in(blaze_own::testing::heap().alloc());
     match check_body_asked(&mut records, &body, &scope, None, Some(&mut asked)) {

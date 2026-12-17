@@ -241,11 +241,11 @@ fn paired_world(app: &'static str) -> (&'static Names<'static>, Src, &'static bl
 /// Keep the same records pipeline when a test needs declarations in the dependency.
 pub(crate) fn paired_world_with_core(app: &'static str, core: &'static str) -> (&'static Names<'static>, Src, &'static blaze_mem::Frame) {
     let g = a();
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the records reader's frame");
+    let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "the records reader's frame");
     let frame: &'static blaze_mem::Frame = blaze_own::Box::leak_static(blaze_own::Box::new_in(frame, g));
     let bump = frame.alloc(blaze_own::Erased::new(frame)).bump();
     let crates = [input("app", "/app/lib.rs", &[("core", CORE_AT)]), input("core", "/core/lib.rs", &[])];
-    let sysroot = Sysroot { core: Some(CrateId(u32::try_from(CORE_AT).expect("core crate index"))), ..Sysroot::default() };
+    let sysroot = Sysroot { core: Some(CrateId(crate::must_ok(u32::try_from(CORE_AT), "core crate index"))), ..Sysroot::default() };
     let solved = resolve_crates(&crates, sysroot, &Texts { app, core }, &Serial, bump).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     let solved: &'static Names<'static> = blaze_own::Box::leak_static(blaze_own::Box::new_in(solved, g));
     let crates = solved.crates();
@@ -284,15 +284,15 @@ fn linked_code_id_rejects_an_incomplete_extern_prelude() {
     use blaze_scope::items_record::IncompleteReason;
 
     let (solved, records, _) = paired_world("pub fn producer() {}");
-    let producer = solved.krate(APP_AT).tables.texts.values()
-        .find(|(item, _)| item.name == Some("producer")).expect("producer").0;
+    let producer = crate::must_some(solved.krate(APP_AT).tables.texts.values()
+        .find(|(item, _)| item.name == Some("producer")), "producer").0;
     let key = producer.key;
     let keys = Keys::new_in(a());
     assert_eq!(linked_code_id(
         solved, None, &keys, checker_of(key), key, producer.text, &[],
         &mut blaze_hash::HashMap::new_in(a()), a(),
     ), Err(DigestError::Incomplete(IncompleteReason::MissingExterns)));
-    let text = records.text_of(key).expect("ordinary item text remains available").text;
+    let text = crate::must_some(records.text_of(key), "ordinary item text remains available").text;
     assert_eq!(linked_code_id(
         records, None, &keys, checker_of(key), key, text, &[],
         &mut blaze_hash::HashMap::new_in(a()), a(),
@@ -317,25 +317,25 @@ const ID: [u8; 32] = code_id_of(producer);
 pub fn caller() -> [u8; 32] { ID }
 ");
     let key = |name: &str| {
-        let (item, _) = solved.krate(APP_AT).tables.texts.values()
-            .find(|(item, _)| item.name == Some(name)).expect("fixture item");
+        let (item, _) = crate::must_some(solved.krate(APP_AT).tables.texts.values()
+            .find(|(item, _)| item.name == Some(name)), "fixture item");
         checker_of(item.key)
     };
     let caller = key("caller");
     let id = key("ID");
     let demand = |program: &mut dyn FrontEnd| -> [u8; 32] {
         assert!(program.const_record(id).is_none());
-        program.check_one(caller).expect("check caller").expect("caller has a body");
-        let value = program.const_record(id).expect("caller demanded ID");
-        let root = value.allocs.first().expect("ID allocation");
+        crate::must_some(crate::must_ok(program.check_one(caller), "check caller"), "caller has a body");
+        let value = crate::must_some(program.const_record(id), "caller demanded ID");
+        let root = crate::must_some(value.allocs.first(), "ID allocation");
         assert!(root.relocs.is_empty());
-        root.bytes.as_slice().try_into().expect("32-byte code identity")
+        crate::must_ok(root.bytes.as_slice().try_into(), "32-byte code identity")
     };
-    let mut fresh = LazyProgram::new(solved, frame, &[], Some(caller), a()).expect("solved program");
+    let mut fresh = crate::must_ok(LazyProgram::new(solved, frame, &[], Some(caller), a()), "solved program");
     let expected = demand(&mut fresh);
     assert_ne!(expected, [0; 32]);
-    let mut lazy = LazyProgram::from_records(records, frame, &[APP_AT, CORE_AT], Some(caller), a())
-        .expect("record-backed program");
+    let mut lazy = crate::must_ok(LazyProgram::from_records(records, frame, &[APP_AT, CORE_AT], Some(caller), a()),
+        "record-backed program");
     assert_eq!(demand(&mut lazy), expected);
     assert!(records.errors().is_empty(), "{:?}", records.errors().as_slice());
 }
@@ -402,7 +402,7 @@ fn alone(names: Src, sized: Option<LibKey>, frame: &'static blaze_mem::Frame, or
             let f = freeze(names, sized, crate::front2::receiver::Pointers::NOT_LOOKED_UP, w, frame, a(), a()).unwrap_or_else(|e| panic!("freeze {w:?}: {e}"));
             (w, f.bytes)
         } else {
-            in_one_store(names, sized, frame, &[w], true, plant).pop().expect("one exported cell")
+            crate::must_some(in_one_store(names, sized, frame, &[w], true, plant).pop(), "one exported cell")
         };
         with alloc = out.get().1 { out.push(entry); }
     }
@@ -576,20 +576,13 @@ fn a_frozen_head_carries_the_store_s_side_tables() {
                 head_record::Head::Fn { regions, .. } => assert!(
                     regions.is_some(),
                     "ORACLE: {at:?}: a fn's regions are not in its record (form 22); the gap: {:?}; the fn's own gap: {:?}; its text: {:?}",
-                    match at {
-                        HeadAt::Fn(k) => store.region_gaps.get(k),
-                        _ => None,
-                    },
-                    match at {
-                        HeadAt::Fn(k) => store.fn_gaps.get(k),
-                        _ => None,
-                    },
-                    match at {
-                        HeadAt::Fn(k) => store.fns.get(k).map(|h| h.text),
-                        _ => None,
-                    },
+                    if let HeadAt::Fn(k) = at { store.region_gaps.get(k) } else { None },
+                    if let HeadAt::Fn(k) = at { store.fn_gaps.get(k) } else { None },
+                    if let HeadAt::Fn(k) = at { store.fns.get(k).map(|h| h.text) } else { None },
                 ),
-                _ => {}
+                head_record::Head::Ctor { .. } | head_record::Head::Alias { .. }
+                | head_record::Head::AliasRefused { .. } | head_record::Head::FnRefused { .. }
+                | head_record::Head::TraitAlias { .. } | head_record::Head::Opaque { .. } => {}
             }
         }
     }
@@ -695,9 +688,9 @@ fn the_two_sources_answer_alike() {
     NamesSource::each_item(names, APP_AT, &mut |key, _| match NamesSource::name_of(names, key) {
         Some("total") => total = Some(key),
         Some("Area") => area = Some(key),
-        _ => {}
+        Some(_) | None => {}
     });
-    let (total, area) = (total.expect("`total`"), area.expect("`Area`"));
+    let (total, area) = (crate::must_some(total, "`total`"), crate::must_some(area, "`Area`"));
     let f = freeze(names, sized, crate::front2::receiver::Pointers::NOT_LOOKED_UP, Want::Fn(total), frame, a(), a()).unwrap_or_else(|e| panic!("freeze total: {e}"));
     assert!(f.reads.iter().any(|w| *w == Want::Members(area)), "`total`'s reads miss `Area`: {:?}", &f.reads[..]);
     std::println!("sources: {} cells alike; {reads} reads, `total` reads `Area`", cells.len());
@@ -715,18 +708,18 @@ fn known_heads_borrow_the_request_buffer_and_are_never_republished() {
     }
 
     let (names, sized, frame) = world();
-    let want = cells(names).iter().copied().find(|w| names.name_of(w.key()) == Some("total")).expect("total");
+    let want = crate::must_some(cells(names).iter().copied().find(|w| names.name_of(w.key()) == Some("total")), "total");
     let pointers = crate::front2::receiver::Pointers::NOT_LOOKED_UP;
-    let frozen = freeze(names, sized, pointers, want, frame, a(), a()).expect("freeze total");
+    let frozen = crate::must_ok(freeze(names, sized, pointers, want, frame, a(), a()), "freeze total");
     let request = Request(&frozen.bytes);
     let mut source = SeededHeads::new(SeededHeadsOpts {
         names, sized, pointers, frame, scratch: a(), alloc: a(), consts: None, known: Some(&request), owners: None,
     });
     for _ in 0..2 {
-        let view = source.frozen(want).expect("borrow known head");
+        let view = crate::must_ok(source.frozen(want), "borrow known head");
         assert!(core::ptr::eq(view.bytes(), request.0));
     }
-    let other = cells(names).iter().copied().find(|&cell| cell != want).expect("another cell");
+    let other = crate::must_some(cells(names).iter().copied().find(|&cell| cell != want), "another cell");
     assert!(matches!(
         source.frozen(other).as_ref().err().and_then(FreezeError::failure),
         Some(FreezeFailure::Read { want: asked, error: FrozenError::WrongCell { found } }) if *asked == other && *found == want
@@ -766,7 +759,7 @@ fn publication_unwind_releases_the_active_claim() {
     }
 
     let (names, sized, frame) = world_of("#![no_std]\npub fn simple() {}");
-    let want = cells(names).iter().copied().find(|w| names.name_of(w.key()) == Some("simple")).expect("simple");
+    let want = crate::must_some(cells(names).iter().copied().find(|w| names.name_of(w.key()) == Some("simple")), "simple");
     let publisher = Publisher { active: Cell::new(0), publishing: Cell::new(false) };
     let pointers = crate::front2::receiver::Pointers::NOT_LOOKED_UP;
     let mut source = SeededHeads::new(SeededHeadsOpts {
@@ -782,7 +775,7 @@ fn publication_unwind_releases_the_active_claim() {
 fn a_recursive_owner_refusal_leaves_no_failed_cell() {
     let (names, sized, frame) = world();
     let items = cells(names);
-    let root = items.iter().copied().find(|w| names.name_of(w.key()) == Some("total")).expect("total");
+    let root = crate::must_some(items.iter().copied().find(|w| names.name_of(w.key()) == Some("total")), "total");
     let pointers = crate::front2::receiver::Pointers::NOT_LOOKED_UP;
     let refuse = core::cell::Cell::new(true);
     let scope = |want| {
@@ -801,8 +794,8 @@ fn a_recursive_owner_refusal_leaves_no_failed_cell() {
     assert_eq!(source.failed_len(), 0);
     assert_eq!(source.kept_len(), 0);
     refuse.set(false);
-    let clean = freeze(names, sized, pointers, root, frame, a(), a()).expect("clean total");
-    assert_eq!(source.frozen(root).expect("retry total").bytes(), clean.bytes.as_slice());
+    let clean = crate::must_ok(freeze(names, sized, pointers, root, frame, a(), a()), "clean total");
+    assert_eq!(crate::must_ok(source.frozen(root), "retry total").bytes(), clean.bytes.as_slice());
 }
 
 /// Kqueue imports Dispatch's default type and trait predicate. Another import
@@ -841,7 +834,7 @@ fn imported_adt_predicate_reads_are_independent_of_prefiled_origins() {
         let store = Store::new(sized, frame, a());
         let keys = Keys::new_in(a());
         if prefile {
-            keys.item(planted).expect("file Planted");
+            crate::must_ok(keys.item(planted), "file Planted");
         }
         assert_eq!(keys.origin(checker_of(planted)).is_some(), prefile);
         reads.enter(owner);
@@ -849,7 +842,7 @@ fn imported_adt_predicate_reads_are_independent_of_prefiled_origins() {
         file_frozen_cached(names, cell, head, &store, &keys, cache, a()).unwrap_or_else(|e| panic!("import Dispatch: {e}"));
         reads.leave();
         let mut kept = Covariant::new(Vec::new(), a());
-        reads.reads_of(owner, &mut |read| with alloc = kept.get().1 { kept.push(read) }).expect("Kqueue reads");
+        crate::must_ok(reads.reads_of(owner, &mut |read| with alloc = kept.get().1 { kept.push(read) }), "Kqueue reads");
         kept
     };
     let cache = FrozenImportCache::new(a());
@@ -1197,7 +1190,7 @@ fn longer_of(app: &'static str) -> Longer {
             found = Some(key);
         }
     });
-    let lib = found.expect("`longer`");
+    let lib = crate::must_some(found, "`longer`");
     let w = Want::Fn(lib);
     let f = freeze(names, sized, crate::front2::receiver::Pointers::NOT_LOOKED_UP, w, frame, a(), a()).unwrap_or_else(|e| panic!("freeze `longer`: {e}"));
     let frozen = FrozenHead::read(&f.bytes).unwrap_or_else(|e| panic!("read `longer`: {e}")).meaning();
@@ -1302,9 +1295,9 @@ pub fn unmade(x: &u8) -> &u8 { x }
         let mut keys = Keys::new_in(a());
         made.ensure(names, &mut keys, w).unwrap_or_else(|e| panic!("ensure '{name}': {e}"));
         if plant {
-            made.regions.file_unlaid(k, head_record::Unlaid::NoContainer, head_record::Unlaid::NoContainer.name()).expect("file region refusal");
+            crate::must_ok(made.regions.file_unlaid(k, head_record::Unlaid::NoContainer, head_record::Unlaid::NoContainer.name()), "file region refusal");
         } else {
-            made.regions.file_refused(k).expect("file region refusal");
+            crate::must_ok(made.regions.file_refused(k), "file region refusal");
         }
         let want_kind = if plant { head_record::Unlaid::NoContainer } else { head_record::Unlaid::NotMade };
         let bytes = export(names, &keys, &mut made, w, Plant::None, a()).unwrap_or_else(|e| panic!("export '{name}': {e}"));
@@ -1315,9 +1308,8 @@ pub fn unmade(x: &u8) -> &u8 { x }
         assert_eq!(other.regions.unread(k).why, UnreadWhy::Refused { what: want_kind.name() }, "ORACLE: `{name}` reached the other store without its refusal's name");
         // CONTROL: the old filer, the heads alone.
         let old = Store::new(sized, frame, a());
-        let mut text_of = |at: HeadAt| match at {
-            HeadAt::Fn(_) => names.seeded_text_of(lib).map(|t| t.text),
-            _ => None,
+        let mut text_of = |at: HeadAt| {
+            if let HeadAt::Fn(_) = at { names.seeded_text_of(lib).map(|t| t.text) } else { None }
         };
         let heads = import_with_opaque_origins(names, &Keys::new_in(a()), &old, &frozen, &mut text_of, a(), a()).unwrap_or_else(|e| panic!("import `{name}`: {e}"));
         old.file_heads(w, heads.into_items()).unwrap_or_else(|e| panic!("file `{name}`'s heads alone: {e:?}"));
@@ -1372,7 +1364,7 @@ where
             lib = Some(key);
         }
     });
-    let want = Want::Fn(lib.expect("`every` in the fixture"));
+    let want = Want::Fn(crate::must_some(lib, "`every` in the fixture"));
     let mut made = Store::new(sized, frame, a());
     let mut keys = Keys::new_in(a());
     made.ensure(names, &mut keys, want).unwrap_or_else(|e| panic!("ensure `every`: {e}"));
@@ -1503,11 +1495,11 @@ pub const MADE: u32 = {
         match NamesSource::name_of(names, key) {
             Some("Opts") => opts = Some(key),
             Some("MADE") => made = Some(key),
-            _ => {}
+            Some(_) | None => {}
         }
     });
-    let opts = opts.expect("`Opts` in fixture");
-    let made = made.expect("`MADE` in fixture");
+    let opts = crate::must_some(opts, "`Opts` in fixture");
+    let made = crate::must_some(made, "`MADE` in fixture");
     let mut maker = Store::new(sized, frame, a());
     let mut maker_keys = Keys::new_in(a());
     maker.ensure(names, &mut maker_keys, Want::Adt(opts)).unwrap_or_else(|e| panic!("ensure `Opts`: {e}"));
@@ -1516,11 +1508,11 @@ pub const MADE: u32 = {
     let mut seeded = Store::new(sized, frame, a());
     let mut seeded_keys = Keys::new_in(a());
     super::head::file_frozen(names, Want::Adt(opts), frozen, &seeded, &seeded_keys, a()).unwrap_or_else(|e| panic!("file `Opts` with inline default: {e}"));
-    let defaults = seeded.field_defaults.get(&checker_of(opts)).expect("field defaults filed");
+    let defaults = crate::must_some(seeded.field_defaults.get(&checker_of(opts)), "field defaults filed");
     assert!(defaults[0].is_none(), "first field `name` has no default");
-    let dk1 = defaults[1].expect("second field `limit` has default key");
-    let dk2 = defaults[2].expect("third field `extra` has default key");
-    let head = seeded.fns.get(&dk1).expect("synthetic default fn head filed");
+    let dk1 = crate::must_some(defaults[1], "second field `limit` has default key");
+    let dk2 = crate::must_some(defaults[2], "third field `extra` has default key");
+    let head = crate::must_some(seeded.fns.get(&dk1), "synthetic default fn head filed");
     assert!(head.text_inline, "synthetic field default must keep text_inline");
     assert_eq!(head.text, "const _: u32 = 42;");
     for dk in [dk1, dk2] {
@@ -1664,8 +1656,8 @@ impl Show for Num {
             impl_lib = Some(key);
         }
     });
-    let trait_lib = trait_lib.expect("`Show` trait in fixture");
-    let impl_lib = impl_lib.expect("`impl Show for Num` in fixture");
+    let trait_lib = crate::must_some(trait_lib, "`Show` trait in fixture");
+    let impl_lib = crate::must_some(impl_lib, "`impl Show for Num` in fixture");
     let trait_ck = checker_of(trait_lib);
     let impl_ck = checker_of(impl_lib);
     let trait_fmt = member_key_of(trait_ck, MemberKind::Fn, "fmt");

@@ -261,7 +261,7 @@ mod tests {
     //! another count, with no column, or with the trait's regions unread gives an UNREAD row
     //! (never a guessed one, never no row: a call through it is refused, trait_ties.rs).
 
-    use super::*;
+    use super::{Alloc, Region, RegionFacts, Tie, TiesTable, UnreadWhy, tc};
     use blaze_typeck::region_facts::{ClauseView, ColView, Outlives, ParamsView, RegionsUnread, SigRegions};
     use blaze_typeck::regions::{Arity, Count, LifetimeParams, RegionCol};
 
@@ -317,7 +317,7 @@ mod tests {
         fn lifetime_params(&self, item: tc::ItemKey) -> Result<ParamsView<'_>, RegionsUnread> {
             match self.tr {
                 Some(p) if item == TR => Ok(ParamsView::of(p)),
-                _ => Err(RegionsUnread { item, why: UnreadWhy::NoHead }),
+                Some(_) | None => Err(RegionsUnread { item, why: UnreadWhy::NoHead }),
             }
         }
     }
@@ -327,12 +327,12 @@ mod tests {
     /// or over `T` for none), with `Tr` declaring `tr_count` lifetimes (`None`: unread).
     fn row(own: Option<&[Region]>, tr_count: Option<u32>) -> (Tie, std::vec::Vec<Region>) {
         let mut tys = tc::PortableTys::new_in(a());
-        let p0 = tys.intern(tc::PNode::Param(0)).unwrap();
-        let args = tys.intern_list(&[p0]).unwrap();
+        let p0 = crate::must_ok(tys.intern(tc::PNode::Param(0)), "intern T");
+        let args = crate::must_ok(tys.intern_list(&[p0]), "intern trait arguments");
         let clauses = [tc::PClause::Trait { trait_: TR, args }];
         let laid = own.map(|own| {
-            let over = if own.is_empty() { p0 } else { tys.intern(tc::PNode::Ref(tc::Mutbl::Not, p0)).unwrap() };
-            RegionCol::lay(&tys.view(), over, &NoNominal, own, a()).unwrap()
+            let over = if own.is_empty() { p0 } else { crate::must_ok(tys.intern(tc::PNode::Ref(tc::Mutbl::Not, p0)), "intern &T") };
+            crate::must_ok(RegionCol::lay(&tys.view(), over, &NoNominal, own, a()), "lay clause regions")
         });
         let views: std::vec::Vec<ClauseView<'_>> = laid.iter().map(|col| ClauseView { nth: 0, binders: 0, col: ColView::of(col), outlives: None }).collect();
         let params = tr_count.map(|n| LifetimeParams::new_in(n, a()));
@@ -342,7 +342,7 @@ mod tests {
             table.rows(F, None, &clauses, tys.view(), &facts);
         }
         assert_eq!(table.index.len(), 1, "the fn's rows are filed");
-        let got = table.get(tc::ItemKey(F)).unwrap();
+        let got = crate::must_some(table.get(tc::ItemKey(F)), "ties for F");
         assert_eq!(got.rows.len(), 1, "one row for the one bound: {:?}", got.rows);
         let t = got.rows[0];
         (t, got.regions[blaze_own::blaze_int::idx(t.lo)..blaze_own::blaze_int::idx(t.hi)].to_vec())
@@ -375,8 +375,8 @@ mod tests {
     #[test]
     fn a_trait_without_lifetimes_has_no_row() {
         let mut tys = tc::PortableTys::new_in(a());
-        let p0 = tys.intern(tc::PNode::Param(0)).unwrap();
-        let args = tys.intern_list(&[p0]).unwrap();
+        let p0 = crate::must_ok(tys.intern(tc::PNode::Param(0)), "intern T");
+        let args = crate::must_ok(tys.intern_list(&[p0]), "intern trait arguments");
         let clauses = [tc::PClause::Trait { trait_: TR, args }];
         let params = LifetimeParams::new_in(0, a());
         let facts = Facts { clauses: &[], tr: Some(&params) };

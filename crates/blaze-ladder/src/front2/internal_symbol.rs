@@ -488,7 +488,7 @@ pub fn reached(r: &mut Records<'_, '_>, k: ItemKey, panic: Panic, alloc: Alloc<'
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{InternalRefused, Panic, START_PANIC, Shim, is_runtime_name, runtime_crate};
 
     /// The two runtime names, and only they, pick a runtime crate; each strategy names its
     /// library crate; alloc's names are alloc_shim's, never this file's.

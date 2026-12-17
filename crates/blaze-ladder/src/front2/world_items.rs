@@ -387,21 +387,21 @@ fn variant_attributes_and_indexed_field_visibility_across_crates() {
         }
         pub struct Packet { pub first: u32, hidden: u32, pub last: u32 }
     "#);
-    let foreign = names.crate_of(sized.expect("fixture Sized")).expect("core crate");
+    let foreign = crate::must_some(names.crate_of(crate::must_some(sized, "fixture Sized")), "core crate");
     let shared: &'static IndexIn = frame.alloc(
-        IndexIn::from_source_in(names, &[0, foreign], blaze_own::testing::heap().shared()).expect("fixture index"),
+        crate::must_ok(IndexIn::from_source_in(names, &[0, foreign], blaze_own::testing::heap().shared()), "fixture index"),
     );
     let index = shared.borrow();
     names.name_lang_crates(index.scope());
     let mut keys = Keys::new_in(a());
     let mut store = Store::new(sized, frame, a());
     for want in cells(names).iter().copied() {
-        store.ensure(names, &mut keys, want).expect("fixture head");
+        crate::must_ok(store.ensure(names, &mut keys, want), "fixture head");
     }
     let blocks = super::block_traits::BlockTraits::module(a());
     let spell = Spelling::fixed();
     for krate in [0, foreign] {
-        let module = names.root_module(krate).expect("fixture module");
+        let module = crate::must_some(names.root_module(krate), "fixture module");
         let world = BodyWorld {
             names, keys: &keys, index: &index, store: &store, buckets: None,
             owner: checker_of(module), module, params: &[], self_: &SelfTy::None,
@@ -410,15 +410,15 @@ fn variant_attributes_and_indexed_field_visibility_across_crates() {
             reveal: super::opaque_auto::Reveal::InBody,
         };
         assert!(world.supports_variant_attrs());
-        let (key, message) = store.adts.iter().find(|(_, row)| row.kind == tc::AdtKind::Enum).expect("Message");
+        let (key, message) = crate::must_some(store.adts.iter().find(|(_, row)| row.kind == tc::AdtKind::Enum), "Message");
         assert_eq!(world.same_crate_once(*key), Ok(krate == 0));
-        assert_eq!(world.attrs_once(*key).unwrap().0 & TypeAttrs::NON_EXHAUSTIVE, 0);
+        assert_eq!(crate::must_ok(world.attrs_once(*key), "Message attributes").0 & TypeAttrs::NON_EXHAUSTIVE, 0);
         assert_eq!(message.variants.len(), 4);
         for variant in message.variants.iter() {
             let expected = if variant.name == Name::of("Open") { 0 } else { TypeAttrs::NON_EXHAUSTIVE };
             assert_eq!(world.attrs_once(variant.key), Ok(TypeAttrs(expected)));
         }
-        let (packet, row) = store.adts.iter().find(|(_, row)| row.kind == tc::AdtKind::Struct).expect("Packet");
+        let (packet, row) = crate::must_some(store.adts.iter().find(|(_, row)| row.kind == tc::AdtKind::Struct), "Packet");
         for (at, name) in ["first", "hidden", "last"].iter().enumerate() {
             let field = Name::of(name);
             assert_eq!(row.field_index.0.get(&field), Some(&at));
@@ -459,7 +459,7 @@ fn variant_construction_checks_the_marker_and_the_defining_crate() {
         let app: &'static str = alloc::format!("#![no_std]\n{declarations}\n{BODIES}").leak();
         let core: &'static str = if foreign { alloc::format!("{CORE}\n{ENUMS}").leak() } else { CORE };
         let (solved, records, frame) = paired_world_with_core(app, core);
-        let mut world = ProjectWorld::from_records(records, frame, &[CORE_AT], a()).expect("project world");
+        let mut world = crate::must_ok(ProjectWorld::from_records(records, frame, &[CORE_AT], a()), "project world");
         for (name, marked) in [
             ("unit", true), ("tuple", true), ("record", true),
             ("open_unit", false), ("open_tuple", false), ("open_record", false),
@@ -490,9 +490,9 @@ fn checked_scopes_partition_one_cache_and_track_impl_edits() {
     const WITH_IMPL: &str = "#![no_std]\npub trait Marker        {} impl Marker for u8 {}";
     let initial = world_of(WITH_IMPL);
     let (base, sized_key, owner) = initial;
-    let core_at = base.crate_of(sized_key.expect("fixture Sized")).expect("core crate");
+    let core_at = crate::must_some(base.crate_of(crate::must_some(sized_key, "fixture Sized")), "core crate");
     let shared: &'static IndexIn = owner.alloc(
-        IndexIn::from_source_in(base, &[0, core_at], blaze_own::testing::heap().shared()).expect("fixture index"),
+        crate::must_ok(IndexIn::from_source_in(base, &[0, core_at], blaze_own::testing::heap().shared()), "fixture index"),
     );
     let scopes = |(names, sized, frame): (Src, Option<LibKey>, &'static blaze_mem::Frame)| {
         assert_eq!(names.crate_key(0), base.crate_key(0));
@@ -505,7 +505,7 @@ fn checked_scopes_partition_one_cache_and_track_impl_edits() {
         let blocks = super::block_traits::BlockTraits::module(a());
         let spell = Spelling::fixed();
         let body = |krate| {
-            let module = names.root_module(krate).expect("fixture crate");
+            let module = crate::must_some(names.root_module(krate), "fixture crate");
             BodyWorld {
                 names, keys: &keys, index: &index, store: &store, buckets: None,
                 owner: checker_of(module), module, params: &[], self_: &SelfTy::None,
@@ -516,9 +516,12 @@ fn checked_scopes_partition_one_cache_and_track_impl_edits() {
         };
         let app = body(0);
         let core_body = body(core_at);
-        assert!(core::ptr::eq(app.obligation_cache().expect("app cache"), core_body.obligation_cache().expect("core cache")));
-        let app_scope = app.impl_scope_fingerprint().expect("app snapshot");
-        let core_scope = core_body.impl_scope_fingerprint().expect("core snapshot");
+        assert!(core::ptr::eq(
+            crate::must_some(app.obligation_cache(), "app cache"),
+            crate::must_some(core_body.obligation_cache(), "core cache"),
+        ));
+        let app_scope = crate::must_some(app.impl_scope_fingerprint(), "app snapshot");
+        let core_scope = crate::must_some(core_body.impl_scope_fingerprint(), "core snapshot");
         // Every shared table compares the full scope, even on a slot collision.
         assert_ne!(app_scope, core_scope, "core cannot see the downstream impl");
         (app_scope, core_scope)

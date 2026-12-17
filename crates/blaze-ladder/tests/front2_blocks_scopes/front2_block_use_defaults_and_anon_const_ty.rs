@@ -133,7 +133,7 @@ fn check_items(text: &str, items: &[&str]) -> Vec<(String, String)> {
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the test's frame");
+    let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "the test's frame");
     let mut front = Front2::new(&names, &frame, &files, Alloc::global()).unwrap_or_else(|e| panic!("front2: {e}"));
     let prepared = Prepares::new_in(blaze_own::testing::bump());
     let mut store = Store::new(front.index.lang("sized"), front.frame, Alloc::global());
@@ -153,7 +153,7 @@ fn check_items(text: &str, items: &[&str]) -> Vec<(String, String)> {
             let res = loop {
                 match lower_fn(&names, prepared, &mut front.keys, &mut store, k) {
                     Err(error) if lens < MOST_LENS && error.need_const().is_some() => {
-                        let c = error.need_const().expect("matched a missing constant");
+                        let c = crate::must_some(error.need_const(), "matched a missing constant");
                         lens += 1;
                         let mut records = Records {
                             names: &names,

@@ -304,7 +304,7 @@ fn kept(dep: &'static str) -> &'static Kept {
         input("dep2", "/dep2/lib.rs", &[("core", CORE_AT), ("dep", DEP_AT)]),
         input("core", "/core/lib.rs", &[]),
     ];
-    let sysroot = Sysroot { core: Some(CrateId(u32::try_from(CORE_AT).expect("crate index"))), ..Sysroot::default() };
+    let sysroot = Sysroot { core: Some(CrateId(crate::must_ok(u32::try_from(CORE_AT), "crate index"))), ..Sysroot::default() };
     let g = a();
     let bump = blaze_own::testing::bump();
     let names: &'static Names<'static> = Box::leak(Box::new(resolve_crates(&crates, sysroot, &Texts { dep }, &Serial, bump).unwrap_or_else(|e| panic!("resolve_crates: {e}"))));
@@ -330,7 +330,7 @@ fn kept(dep: &'static str) -> &'static Kept {
 /// One worker's reader over the shared bytes.
 fn reader(kept: &'static Kept) -> &'static Records<'static> {
     let g = a();
-    let frame: &'static blaze_mem::Frame = Box::leak(Box::new(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the reader's frame")));
+    let frame: &'static blaze_mem::Frame = Box::leak(Box::new(crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "the reader's frame")));
     let log: &'static Log<'static> = Box::leak(Box::new(Log::new(Vec::leak(kept.crate_names.clone()), g)));
     Box::leak(Box::new(Records::new(Vec::leak(kept.keys.clone()), kept, log, frame, g)))
 }
@@ -363,7 +363,7 @@ impl<'a> Make<'a> for MapMake {
 }
 
 fn body_frame() -> BodyFrame<'static> {
-    let frame: &'static blaze_mem::Frame = Box::leak(Box::new(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the body's frame")));
+    let frame: &'static blaze_mem::Frame = Box::leak(Box::new(crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "the body's frame")));
     BodyFrame { frame, alloc: a(), plant_drop: None, cost: None, needs: blaze_ladder::front2::heads::NeedsMet::All, heads: None, sources: None, goals: None, prepared: None, front: None, body_scopes: None }
 }
 
@@ -379,7 +379,7 @@ fn run(records: &'static Records<'static>, path: &[&str]) -> BodyOut<'static> {
 /// Whether a result is not today's under `edit`: a read whose digest moved.
 fn dirtied(out: &BodyOut<'_>, edit: &MapMake) -> bool {
     let mut made = SVec::new_in(blaze_own::testing::heap().shared());
-    out.done.reads.iter().any(|(id, saw)| edit.make(id, &mut made).expect("a digest") != *saw)
+    out.done.reads.iter().any(|(id, saw)| crate::must_ok(edit.make(id, &mut made), "a digest") != *saw)
 }
 
 /// The head cell id of library item `lib`.

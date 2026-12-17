@@ -1430,7 +1430,11 @@ mod exports_tests;
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        Alloc, Bump, Covariant, CrateLinks, Edition, Entry, Erased, Gather, ItemIndex, KeyFor,
+        LinkDecl, LinkKind, LinksError, Modifiers, RowRefusal, String, SymbolWhy, TextOf, ValueRow,
+        cut, declares_no_symbol, has_extern_word, scope_links,
+    };
     use super::exports_tests::index_key;
     use crate::guarded::format_into;
 
@@ -1446,12 +1450,12 @@ mod tests {
 
     #[test]
     fn link_paths_hide_only_the_rendered_block_header() {
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
+        let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "frame");
         let erased = Erased::new(&frame);
         let bump = erased.bump();
         let text = "mod __blaze_block_0 { mod __blaze_block_0 { fn f() {} } }";
         let outline = blaze_zir::file_items::outline(text, Edition::E2021, bump.alloc());
-        let mut gather = Gather::new("t", Edition::E2021, MAC, &[], bump).expect("gather");
+        let mut gather = crate::must_ok(Gather::new("t", Edition::E2021, MAC, &[], bump), "gather");
         let call = index_key(ItemIndex(7));
         with alloc = bump.alloc() { gather.blocks.insert((call, ItemIndex(0))) };
         gather.place = TextOf::Expansion(call);
@@ -1471,7 +1475,7 @@ mod tests {
     /// Without the piece: "cannot find `links` in `front2`".
     #[test]
     fn links_foreign_and_exports_of_a_crate() {
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the test's frame");
+        let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "the test's frame");
         let erased = Erased::new(&frame);
         let bump = erased.bump();
         let text = "#[link(name = \"z\")]\n\
@@ -1510,7 +1514,7 @@ mod tests {
     /// Prints `links: llvm-intrinsic blocks declare no symbol; as "C" the same entries are read`.
     #[test]
     fn an_llvm_intrinsic_block_declares_no_symbol() {
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the test's frame");
+        let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "the test's frame");
         let erased = Erased::new(&frame);
         let bump = erased.bump();
         let intrinsic = "extern \"llvm-intrinsic\" { #[link_name = \"llvm.x.y\"] fn top(); }\n\
@@ -1540,7 +1544,7 @@ mod tests {
     /// Prints `test front2::links::tests::raw_dylib_and_modifiers ... ok`.
     #[test]
     fn raw_dylib_and_modifiers() {
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the test's frame");
+        let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "the test's frame");
         let erased = Erased::new(&frame);
         let bump = erased.bump();
         let raw = "#[link(name = \"x\", kind = \"raw-dylib\")] extern \"C\" { fn x(); }\n";
@@ -1579,7 +1583,7 @@ mod tests {
     /// string literal" (the run of 05:52 on tempo, libproc, ItemIndex(4936)).
     #[test]
     fn link_name_is_any_string_literal() {
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the test's frame");
+        let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "the test's frame");
         let erased = Erased::new(&frame);
         let bump = erased.bump();
         let text = "extern \"C\" {\n\
@@ -1628,7 +1632,7 @@ mod tests {
     #[test]
     fn values_written_as_calls_are_the_names_rows() {
         use blaze_scope::attr_values::{ValueRefused, ValueWhy};
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the test's frame");
+        let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "the test's frame");
         let erased = Erased::new(&frame);
         let bump = erased.bump();
         // Entries: 0 the block, 1 `f`; then 2 `g` outside it.
@@ -1676,7 +1680,7 @@ mod tests {
     /// string literal is refused by name.
     #[test]
     fn link_values_are_any_string_literal() {
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the test's frame");
+        let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "the test's frame");
         let erased = Erased::new(&frame);
         let bump = erased.bump();
         let text = "#[link(name = r\"z\", kind = \"st\\x61tic\")] extern \"C\" {}\n";
@@ -1692,7 +1696,7 @@ mod tests {
     /// refuses it (`IncompatibleWasmLink`).
     #[test]
     fn wasm_import_module_links_nothing_off_wasm() {
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the test's frame");
+        let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "the test's frame");
         let erased = Erased::new(&frame);
         let bump = erased.bump();
         let text = "#[link(wasm_import_module = \"wasi:cli/exit@0.2.0\")]\n\
@@ -1715,7 +1719,7 @@ mod tests {
     /// Prints `links: a macro call in an extern block: met in the block, its fn a root (ring_core_f)`.
     #[test]
     fn a_macro_call_in_an_extern_block_declares_its_entries() {
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the test's frame");
+        let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "the test's frame");
         let erased = Erased::new(&frame);
         let bump = erased.bump();
         let file = "extern \"C\" {\n    prefixed_item! { link_name f { fn f(); } }\n}\n";
@@ -1757,7 +1761,7 @@ mod tests {
     /// Prints `links: gcloud's merge_field: no extern word, no key asked; with one: Unkeyed (Body)`.
     #[test]
     fn a_member_body_without_the_word_extern_asks_no_key() {
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the test's frame");
+        let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "the test's frame");
         let erased = Erased::new(&frame);
         let bump = erased.bump();
         let gcloud = "impl Message for Msg {\n\
@@ -1804,7 +1808,7 @@ mod tests {
     /// same text with the entry keyed gives both.
     #[test]
     fn an_attribute_macro_s_input_is_passed_over() {
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the test's frame");
+        let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "the test's frame");
         let erased = Erased::new(&frame);
         let bump = erased.bump();
         let text = "#[no_mangle] pub extern \"C\" fn taken() { extern \"C\" { fn inside(); } }\n\
@@ -1828,7 +1832,7 @@ mod tests {
     /// refused, now naming the macro, the block's path (`ffi`), its line and the text.
     #[test]
     fn an_unkeyed_call_in_an_extern_block_names_the_macro_and_the_block() {
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the test's frame");
+        let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "the test's frame");
         let erased = Erased::new(&frame);
         let bump = erased.bump();
         let file = "mod ffi {\n    extern \"C\" {\n        prefixed_item! { link_name f { fn f(); } }\n    }\n}\n";
@@ -1845,7 +1849,7 @@ mod tests {
     /// `lower_signature` ASTs into the caller's bump frame (`core` previously leaked 176 MB).
     #[test]
     fn cfg_items_do_not_leak_lower_scratch_into_bump() {
-        let src_frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("src frame");
+        let src_frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "src frame");
         let src_erased = Erased::new(&src_frame);
         let alloc = src_erased.handle();
         let mut text = Covariant::new(String::new(), alloc);
@@ -1856,7 +1860,7 @@ mod tests {
         };
         let outline = blaze_zir::file_items::outline(text.as_str(), Edition::E2021, src_erased.handle());
 
-        let out_frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("out frame");
+        let out_frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "out frame");
         let out_erased = Erased::new(&out_frame);
         let before = out_frame.used();
         let mut gather = Gather::new("t", Edition::E2021, MAC, &[], out_erased.bump()).unwrap_or_else(|e| panic!("gather: {e:?}"));
@@ -1956,12 +1960,12 @@ pub fn own() {}
                 script: None,
             },
         ];
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
+        let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "frame");
         let erased = Erased::new(&frame);
-        let names = resolve_crates(&inputs, Sysroot::default(), &FILES, &Serial, erased.bump()).expect("resolve");
-        let out_frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("out frame");
+        let names = crate::must_ok(resolve_crates(&inputs, Sysroot::default(), &FILES, &Serial, erased.bump()), "resolve");
+        let out_frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "out frame");
         let out_erased = Erased::new(&out_frame);
-        let links = scope_links(names.krate(0), out_erased.bump()).expect("scope_links");
+        let links = crate::must_ok(scope_links(names.krate(0), out_erased.bump()), "scope_links");
         assert_eq!(
             links.foreign.as_slice(),
             ["wasmtime_jit_debug_descriptor_50_0_1", "wasmtime_libunwind_50_0_1"],

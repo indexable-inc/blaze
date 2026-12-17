@@ -575,7 +575,7 @@ mod tests {
     use blaze_mem::Frame as MemFrame;
     use blaze_typeck::{Mutbl, UintTy};
 
-    use super::*;
+    use super::{ConstNeed, CopyFail, ExprId, ItemKey, Needs, OwnedVec, PNode, PTy, PortableTys, copy_ground};
 
     #[test]
     fn copy_ground_sparse_copies_high_index_and_shared_subtrees() {

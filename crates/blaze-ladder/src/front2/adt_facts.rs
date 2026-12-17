@@ -1334,7 +1334,7 @@ fn hash_region(h: &mut StableHasher, r: Region) {
 
 #[cfg(test)]
 mod digest_tests {
-    use super::*;
+    use super::{AdtFactsInput, AdtFactsRefusal, AdtLang, Alloc, Arity, ImpliedInput, ImpliedRefusal, LaidError, Region, tc};
     use tc::region_facts::{RegionsUnread, UnreadWhy};
     use tc::regions::Count;
 
@@ -1351,7 +1351,7 @@ mod digest_tests {
         let mut input = AdtFactsInput::new_in(Alloc::global());
         input.adt(1, AdtLang::Plain, 1, 0);
         let tys = tc::PTys::flat(nodes, &[]);
-        let ty = tc::PTy(u32::try_from(nodes.len() - 1).expect("test node index"));
+        let ty = tc::PTy(crate::must_ok(u32::try_from(nodes.len() - 1), "test node index"));
         match bound {
             Some(r) => input.declared_type(tys, &NoNominal, ty, col, r),
             None => input.field(tys, &NoNominal, ty, col),
@@ -1361,7 +1361,7 @@ mod digest_tests {
         let (variance, outlives) = table.refused(1);
         assert_eq!(variance.is_some(), bound.is_none());
         assert!(outlives.is_some());
-        let (_, digest) = table.reads().next().unwrap();
+        let (_, digest) = crate::must_some(table.reads().next(), "refused ADT read");
         digest
     }
 
@@ -1375,7 +1375,7 @@ mod digest_tests {
                 why: UnreadWhy::RecordForm { found },
             }));
             let table = input.solve();
-            let (_, digest) = table.reads().next().unwrap();
+            let (_, digest) = crate::must_some(table.reads().next(), "outlives refusal read");
             digest
         };
         assert_ne!(read(1), read(2));
@@ -1407,7 +1407,7 @@ mod digest_tests {
             let mut input = ImpliedInput::new_in(Alloc::global());
             input.piece(1, tc::PTys::flat(nodes, &[]), &NoNominal, tc::PTy(1), &col);
             assert!(matches!(input.refused, Some(ImpliedRefusal::Laid(LaidError::Column { .. }))));
-            let (_, digest) = input.reads().next().unwrap();
+            let (_, digest) = crate::must_some(input.reads().next(), "implied bound read");
             digest
         };
         assert_ne!(implied(&nodes), implied(&other));

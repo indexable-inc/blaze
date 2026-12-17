@@ -29,6 +29,7 @@
 //! that is x0-unwind-01 under the run mode (UNWIND.md section 5, proof 1).
 
 
+use crate::test_assert::Must;
 use std::alloc::Global;
 
 use blaze_build::Panic;
@@ -214,7 +215,7 @@ fn tabled_runtime(panic: Panic) -> String {
     let sources = Files { user: user.files, libs: &roots };
     let names = resolve_crates(&crates, Sysroot::default(), &sources, &Serial, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     assert_eq!(of_program(&names), Ok(panic), "front2 reads the program's strategy");
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the survey's frame");
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the survey's frame");
     let mut left_out = Vec::new_in(Global);
     let program = Front2Program::survey(&names, &frame, &files, &mut left_out, blaze_own::Alloc::global()).unwrap_or_else(|e| panic!("no survey: {e}"));
     let left: Vec<String> = left_out.iter().map(|(f, class)| format!("{f}: {class}")).collect();
@@ -230,7 +231,7 @@ fn tabled_runtime(panic: Panic) -> String {
         .filter(|&lib| program.fn_index(checker_of(lib)).and_then(|i| program.function(i)).is_some_and(|f| f.body.is_some()))
         .collect();
     assert_eq!(defined.len(), 1, "one runtime entry tabled with its body: {defined:?}");
-    let krate = names.crate_of(defined[0]).expect("the tabled runtime definition's crate");
+    let krate = names.crate_of(defined[0]).must("the tabled runtime definition's crate");
     names.krate(krate).name.to_string()
 }
 

@@ -22,7 +22,7 @@ use blaze_build::OverflowChecks;
 use blaze_ladder::refusal::SourceFile;
 use blaze_ladder::run::{NewFront, RunError};
 
-use super::{Want, sources, wanted};
+use super::{Want, must_ok, must_some, sources, wanted};
 
 /// The package name every rung is built as.
 pub const PACKAGE: &str = "ladder";
@@ -62,33 +62,33 @@ pub fn capture(f: impl FnOnce() -> u8) -> (u8, Vec<u8>) {
         }
     }
 
-    std::io::stdout().flush().expect("flush stdout before capture");
-    let saved = dup(STDOUT).expect("a copy of fd 1");
-    let (reader, writer) = pipe().expect("a pipe");
-    dup2(writer.fd(), STDOUT).expect("fd 1 onto the pipe");
+    must_ok(std::io::stdout().flush(), "flush stdout before capture");
+    let saved = must_ok(dup(STDOUT), "a copy of fd 1");
+    let (reader, writer) = must_ok(pipe(), "a pipe");
+    must_ok(dup2(writer.fd(), STDOUT), "fd 1 onto the pipe");
     // Declared last so both pipe ends and the saved descriptor outlive restoration.
     let restore = RestoreStdout(&saved);
     let status = f();
     drop(restore);
-    close(saved).expect("close saved stdout");
-    close(writer).expect("close pipe writer");
+    must_ok(close(saved), "close saved stdout");
+    must_ok(close(writer), "close pipe writer");
     let mut out = Vec::new();
     let mut buf = [0u8; 4096];
     loop {
-        let n = read(reader.fd(), &mut buf).expect("read captured stdout");
+        let n = must_ok(read(reader.fd(), &mut buf), "read captured stdout");
         if n == 0 {
             break;
         }
         out.extend_from_slice(&buf[..n]);
     }
-    close(reader).expect("close pipe reader");
+    must_ok(close(reader), "close pipe reader");
     (status, out)
 }
 
 /// The edition line of a rung's `Cargo.toml`.
 pub fn edition_of(dir: &Path) -> String {
-    let manifest = std::fs::read_to_string(dir.join("Cargo.toml")).expect("a rung's Cargo.toml");
-    let line = manifest.lines().find_map(|l| l.trim().strip_prefix("edition")).expect("an edition line");
+    let manifest = must_ok(std::fs::read_to_string(dir.join("Cargo.toml")), "a rung's Cargo.toml");
+    let line = must_some(manifest.lines().find_map(|l| l.trim().strip_prefix("edition")), "an edition line");
     line.trim().trim_start_matches('=').trim().trim_matches('"').to_string()
 }
 
@@ -96,7 +96,7 @@ pub fn edition_of(dir: &Path) -> String {
 /// its `Cargo.toml` has `overflow-checks = false` (or `true`) under `[profile.dev]`. Any other
 /// line under `[profile.dev]` stops the rung by name: the harness reads only this key.
 pub fn overflow_of(dir: &Path) -> OverflowChecks {
-    let manifest = std::fs::read_to_string(dir.join("Cargo.toml")).expect("a rung's Cargo.toml");
+    let manifest = must_ok(std::fs::read_to_string(dir.join("Cargo.toml")), "a rung's Cargo.toml");
     let mut in_dev = false;
     let mut setting = OverflowChecks::On;
     for line in manifest.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
@@ -126,7 +126,7 @@ pub fn on_shelf(edition: &str) -> bool {
 
 /// The toolchain's shelf: `<home>/.blaze/toolchain`.
 pub fn shelf() -> String {
-    format!("{}/{}", std::env::var("HOME").expect("HOME"), blaze_paths::home::TOOLCHAIN)
+    format!("{}/{}", must_ok(std::env::var("HOME"), "HOME"), blaze_paths::home::TOOLCHAIN)
 }
 
 /// Every WHOLE `x-*` and `x0-*` rung's directory name under `front2` (the ladder's `front2`
@@ -134,9 +134,9 @@ pub fn shelf() -> String {
 /// yet) is not a rung yet: its name goes to standard error and it is left out.
 pub fn x_rungs(front2: &Path) -> Vec<String> {
     let mut names = Vec::new();
-    for entry in std::fs::read_dir(front2).expect("the ladder's front2 directory") {
-        let entry = entry.expect("a directory entry");
-        let name = entry.file_name().into_string().expect("a UTF-8 rung name");
+    for entry in must_ok(std::fs::read_dir(front2), "the ladder's front2 directory") {
+        let entry = must_ok(entry, "a directory entry");
+        let name = must_ok(entry.file_name().into_string(), "a UTF-8 rung name");
         let dir = entry.path();
         if !(name.starts_with("x-") || name.starts_with("x0-")) || !dir.is_dir() {
             continue;
@@ -156,9 +156,9 @@ pub fn x_rungs(front2: &Path) -> Vec<String> {
 /// standard error and left out, as in [`x_rungs`].
 pub fn std_rungs(front2: &Path) -> Vec<String> {
     let mut names = Vec::new();
-    for entry in std::fs::read_dir(front2).expect("the ladder's front2 directory") {
-        let entry = entry.expect("a directory entry");
-        let name = entry.file_name().into_string().expect("a UTF-8 rung name");
+    for entry in must_ok(std::fs::read_dir(front2), "the ladder's front2 directory") {
+        let entry = must_ok(entry, "a directory entry");
+        let name = must_ok(entry.file_name().into_string(), "a UTF-8 rung name");
         let dir = entry.path();
         let std_rung = name.len() > 2 && name.as_bytes()[0] == b's' && name.as_bytes()[1].is_ascii_digit() && name.as_bytes()[2] == b'-';
         if !std_rung || !dir.is_dir() {

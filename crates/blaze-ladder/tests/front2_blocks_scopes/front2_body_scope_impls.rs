@@ -98,15 +98,15 @@ impl Par for Bodies {
 fn the_impl_table_is_the_same_under_both_strategies() {
     let alloc = blaze_own::testing::heap().alloc();
     let bump = blaze_own::testing::bump();
-    let home = std::env::var("HOME").expect("HOME is set");
+    let home = crate::must_ok(std::env::var("HOME"), "HOME is set");
     let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc: &'static Toolchain = Box::leak(Box::new(Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"))));
-    let edition = edition::PackageEdition::of_manifest("2021").expect("a known edition");
+    let edition = crate::must_ok(edition::PackageEdition::of_manifest("2021"), "a known edition");
     let files: &'static [(String, String)] = Box::leak(vec![("/user/src/main.rs".to_string(), USER.to_string())].into_boxed_slice());
     let user: &'static UserCrate<'static> = Box::leak(Box::new(UserCrate { name: "user", dir: "/user/", root: "/user/src/main.rs", files, edition, panic: blaze_build::Panic::Unwind }));
     let inputs: &'static Inputs<'static> = Box::leak(Box::new(Inputs::new(user, tc).unwrap_or_else(|e| panic!("the crates: {e}"))));
     let crates: &'static [CrateInput<'static>] = Vec::leak(inputs.crates());
-    let at = |name: &str| crates.iter().position(|c| c.name == name).map(|i| CrateId(u32::try_from(i).expect("few crates")));
+    let at = |name: &str| crates.iter().position(|c| c.name == name).map(|i| CrateId(crate::must_ok(u32::try_from(i), "few crates")));
     let sysroot = Sysroot { core: at("core"), alloc: at("alloc"), std: at("std"), proc_macro: at("proc_macro"), bstd: at("bstd") };
     let texts = &inputs.texts;
     let modules: &'static Names<'static> = Box::leak(Box::new(resolve_crates(crates, sysroot, texts, &Serial, bump).unwrap_or_else(|e| panic!("resolve_crates under Modules: {e}"))));
@@ -189,7 +189,7 @@ fn the_impl_table_is_the_same_under_both_strategies() {
         round_trips += 1;
         first_bytes.get_or_insert(bytes);
     }
-    let first = first_bytes.expect("at least one body scope");
+    let first = crate::must_some(first_bytes, "at least one body scope");
     let other = scopes.last().map(|s| BodyScopeView::read(first, alloc).map(|v| s.differs_from(&v)));
     let short = BodyScopeView::read(&first[..first.len() - 1], alloc).err();
     let mut old = first.to_vec();
@@ -290,15 +290,15 @@ impl<'t> SourceTexts<'t> for Unplaced<'t> {
 /// strategies: (crates, the `Modules` names, the `Bodies` names, the texts).
 fn both_strategies(text: &'static str) -> (&'static [CrateInput<'static>], &'static Names<'static>, &'static Names<'static>, &'static blaze_ladder::crates::Texts<'static>) {
     let bump = blaze_own::testing::bump();
-    let home = std::env::var("HOME").expect("HOME is set");
+    let home = crate::must_ok(std::env::var("HOME"), "HOME is set");
     let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc: &'static Toolchain = Box::leak(Box::new(Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"))));
-    let edition = edition::PackageEdition::of_manifest("2021").expect("a known edition");
+    let edition = crate::must_ok(edition::PackageEdition::of_manifest("2021"), "a known edition");
     let files: &'static [(String, String)] = Box::leak(vec![("/user/src/main.rs".to_string(), text.to_string())].into_boxed_slice());
     let user: &'static UserCrate<'static> = Box::leak(Box::new(UserCrate { name: "user", dir: "/user/", root: "/user/src/main.rs", files, edition, panic: blaze_build::Panic::Unwind }));
     let inputs: &'static Inputs<'static> = Box::leak(Box::new(Inputs::new(user, tc).unwrap_or_else(|e| panic!("the crates: {e}"))));
     let crates: &'static [CrateInput<'static>] = Vec::leak(inputs.crates());
-    let at = |name: &str| crates.iter().position(|c| c.name == name).map(|i| CrateId(u32::try_from(i).expect("few crates")));
+    let at = |name: &str| crates.iter().position(|c| c.name == name).map(|i| CrateId(crate::must_ok(u32::try_from(i), "few crates")));
     let sysroot = Sysroot { core: at("core"), alloc: at("alloc"), std: at("std"), proc_macro: at("proc_macro"), bstd: at("bstd") };
     let texts = &inputs.texts;
     let modules: &'static Names<'static> = Box::leak(Box::new(resolve_crates(crates, sysroot, texts, &Serial, bump).unwrap_or_else(|e| panic!("resolve_crates under Modules: {e}"))));

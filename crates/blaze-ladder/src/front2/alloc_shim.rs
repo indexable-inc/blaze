@@ -410,7 +410,7 @@ fn expansion_fn<'n, S: NamesSource<'n>>(names: S, own: LibKey, shim: Shim, alloc
                     let offset = usize::try_from(lang.loc.offset).ok()?;
                     let text = names.file_text(krate, lang.loc.file)?;
                     let name = super::static_shown::static_name(text.get(offset..)?)?;
-                    let full = blaze_own::format_in!(alloc, "{}::{name}", c.name);
+                    let full = crate::format_covariant(alloc, format_args!("{}::{name}", c.name));
                     Some(full.as_str().into())
                 });
                 expanded.unwrap_or_else(|| shown.boxed())
@@ -491,7 +491,7 @@ pub fn reached(r: &mut Records<'_, '_>, k: ItemKey, alloc: Alloc<'_>) -> Option<
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Box, Refused, Shim};
 
     /// Each declaration alloc writes maps to the default std or alloc defines for it, and the
     /// marker to none; a symbol that is not one of the six is no shim.

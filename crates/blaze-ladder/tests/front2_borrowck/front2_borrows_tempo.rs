@@ -526,12 +526,12 @@ const EXPECTED: &[(&str, &[&str])] = &[
 ];
 
 fn shown(item: &str, v: &BorrowVerdict<'_>) -> String {
-    let found: Vec<String> = v.findings.iter().map(|d| format!("{} {} at {:?}", d.code, d.text, item.get(usize::try_from(d.start).expect("source offset")..usize::try_from(d.end).expect("source offset")).unwrap_or("<out of range>"))).collect();
+    let found: Vec<String> = v.findings.iter().map(|d| format!("{} {} at {:?}", d.code, d.text, item.get(crate::must_ok(usize::try_from(d.start), "source offset")..crate::must_ok(usize::try_from(d.end), "source offset")).unwrap_or("<out of range>"))).collect();
     format!("{found:?} refused {:?}", v.refused)
 }
 
 fn open_toolchain() -> Toolchain {
-    let home = std::env::var("HOME").expect("HOME is set");
+    let home = crate::must_ok(std::env::var("HOME"), "HOME is set");
     let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"))
 }
@@ -541,14 +541,14 @@ fn tempo_classes_and_controls() {
     let heap = blaze_own::testing::heap();
     let tc = open_toolchain();
     let files = [("/bw/src/main.rs".to_string(), MAIN.to_string())];
-    let edition = edition::PackageEdition::of_manifest(EDITION).expect("a known edition");
+    let edition = crate::must_ok(edition::PackageEdition::of_manifest(EDITION), "a known edition");
     let user = UserCrate { name: "bw", dir: "/bw/", root: "/bw/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
 
     let sources = [SourceFile { path: "src/main.rs", text: MAIN }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the command's frame");
+    let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "the command's frame");
     let mut world = ProjectWorld::new(&names, &frame, &sources, heap.alloc()).unwrap_or_else(|e| panic!("front2: {e}"));
     let bodies = world.bodies(heap.alloc());
     let name_of = |b: &BodyRef<'_>| -> String {
@@ -562,7 +562,7 @@ fn tempo_classes_and_controls() {
             BodyRef::Free(k) => k,
             BodyRef::Member { container, .. } => container,
         };
-        names.item_text(k).expect("the body's item text").text
+        crate::must_some(names.item_text(k), "the body's item text").text
     };
     let mut wrong: Vec<String> = Vec::new();
     let mut flows_of_wrong: Vec<String> = Vec::new();
@@ -2038,13 +2038,13 @@ fn check_one_rule(src: &str, expected: &[&str]) {
     let heap = blaze_own::testing::heap();
     let tc = open_toolchain();
     let files = [("/or/src/main.rs".to_string(), src.to_string())];
-    let edition = edition::PackageEdition::of_manifest(EDITION).expect("a known edition");
+    let edition = crate::must_ok(edition::PackageEdition::of_manifest(EDITION), "a known edition");
     let user = UserCrate { name: "or", dir: "/or/", root: "/or/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     let sources = [SourceFile { path: "src/main.rs", text: src }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
+    let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "frame");
     let mut world = ProjectWorld::new(&names, &frame, &sources, heap.alloc()).unwrap_or_else(|e| panic!("front2: {e}"));
     let bodies = world.bodies(heap.alloc());
     use core::fmt::Write as _;
@@ -2063,10 +2063,10 @@ fn check_one_rule(src: &str, expected: &[&str]) {
         let (types, v) = world.check_borrows_shown(*b, &mut flows, heap.alloc());
         if name.starts_with("control_") {
             if !types.is_clean() || v.refused.is_some() || v.findings.is_empty() {
-                writeln!(report, "{name} (control): types_clean={} findings={:?} refused={:?}", types.is_clean(), v.findings, v.refused).expect("control report");
+                crate::must_ok(writeln!(report, "{name} (control): types_clean={} findings={:?} refused={:?}", types.is_clean(), v.findings, v.refused), "control report");
             }
         } else if !types.is_clean() || v.refused.is_some() || !v.findings.is_empty() {
-            writeln!(report, "{name}: types_clean={} findings={:?} refused={:?}", types.is_clean(), v.findings, v.refused).expect("borrow report");
+            crate::must_ok(writeln!(report, "{name}: types_clean={} findings={:?} refused={:?}", types.is_clean(), v.findings, v.refused), "borrow report");
         }
     }
     assert!(missing.is_empty(), "unchecked bodies: {missing:?}");

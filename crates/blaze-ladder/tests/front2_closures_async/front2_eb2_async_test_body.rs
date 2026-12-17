@@ -51,18 +51,18 @@ fn main() {}
 #[test]
 fn exact_pattern_infers_the_async_test_conversion_target() {
     let alloc = blaze_own::testing::heap().alloc();
-    let home = std::env::var("HOME").expect("HOME is set");
-    let toolchain = Toolchain::open(&mut DirShelf::new(format!("{home}/{}", blaze_paths::home::TOOLCHAIN))).expect("installed toolchain");
+    let home = crate::must_ok(std::env::var("HOME"), "HOME is set");
+    let toolchain = crate::must_ok(Toolchain::open(&mut DirShelf::new(format!("{home}/{}", blaze_paths::home::TOOLCHAIN))), "installed toolchain");
     let root = "/eb2/src/main.rs";
     let files = [(root.to_string(), SOURCE.to_string())];
-    let edition = edition::PackageEdition::of_manifest("2024").expect("Rust 2024");
+    let edition = crate::must_ok(edition::PackageEdition::of_manifest("2024"), "Rust 2024");
     let user = UserCrate { name: "eb2", dir: "/eb2/", root, files: &files, edition, panic: blaze_build::Panic::Unwind };
-    let inputs = Inputs::new(&user, &toolchain).expect("fixture and standard library");
+    let inputs = crate::must_ok(Inputs::new(&user, &toolchain), "fixture and standard library");
     let crates = inputs.crates();
-    let names = inputs.resolve(&crates, blaze_own::testing::bump()).expect("fixture names");
+    let names = crate::must_ok(inputs.resolve(&crates, blaze_own::testing::bump()), "fixture names");
     let sources = [SourceFile { path: "src/main.rs", text: SOURCE }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("checker frame");
-    let mut world = ProjectWorld::new(&names, &frame, &sources, alloc).expect("body checker");
+    let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "checker frame");
+    let mut world = crate::must_ok(ProjectWorld::new(&names, &frame, &sources, alloc), "body checker");
     let mut check = |name: &str| {
         let (key, text) = names.items(0)
             .find_map(|(key, _, _)| {
@@ -84,5 +84,5 @@ fn exact_pattern_infers_the_async_test_conversion_target() {
     let (item, open) = check("unknown_length");
     let [error] = &open.diagnostics[..] else { panic!("a rest cannot determine the scrutinee type: {open:?}") };
     assert_eq!(error.code, "E0282");
-    assert_eq!(item.get(usize::try_from(error.start).expect("source offset")..usize::try_from(error.end).expect("source offset")), Some("[_, ..]"));
+    assert_eq!(item.get(crate::must_ok(usize::try_from(error.start), "source offset")..crate::must_ok(usize::try_from(error.end), "source offset")), Some("[_, ..]"));
 }

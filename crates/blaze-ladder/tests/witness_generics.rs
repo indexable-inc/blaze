@@ -42,6 +42,10 @@ use blaze_surface::ItemKind;
 use blaze_toolchain::ToolchainId;
 use blaze_typeck::ItemKey;
 
+#[path = "support/assertions.rs"]
+pub mod assertions;
+use assertions::{must_ok, must_some};
+
 const DIR: &str = "/witness/";
 const ROOT: &str = "/witness/src/main.rs";
 const OVERFLOW: OverflowChecks = OverflowChecks::Off;
@@ -59,7 +63,7 @@ fn builder_fast() -> Builder {
         settings: Settings::baseline(OVERFLOW, blaze_build::Panic::Unwind),
         toolchain: ToolchainId([9; 32]),
         producer: producer(),
-        edition: edition::PackageEdition::of_manifest("2024").expect("2024 is an edition"),
+        edition: must_ok(edition::PackageEdition::of_manifest("2024"), "2024 is an edition"),
     }
 }
 
@@ -125,7 +129,7 @@ struct Fixture {
 fn fixture(text: &str) -> Fixture {
     let a = alloc();
     let files = [(String::from(ROOT), String::from(text))];
-    let edition = edition::PackageEdition::of_manifest("2024").expect("2024 is an edition");
+    let edition = must_ok(edition::PackageEdition::of_manifest("2024"), "2024 is an edition");
     let user = UserCrate { name: "witness", dir: DIR, root: ROOT, files: &files, edition, panic: blaze_build::Panic::Unwind };
     let tc = Toolchain::none(a);
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("inputs: {e}"));
@@ -146,7 +150,7 @@ fn fixture(text: &str) -> Fixture {
 
 fn reader(f: &Fixture) -> NamesRecords<'static> {
     let a = alloc();
-    let frame: &'static blaze_mem::Frame = Box::leak(Box::new(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("reader frame")));
+    let frame: &'static blaze_mem::Frame = Box::leak(Box::new(must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "reader frame")));
     let log: &'static Log<'static> = Box::leak(Box::new(Log::new(f.crate_names, a)));
     let load: &'static Kept = Box::leak(Box::new(f.kept.clone()));
     let records: &'static Records<'static> = Box::leak(Box::new(Records::new(f.keys, load, log, frame, a)));
@@ -201,7 +205,7 @@ fn ids_of(f: &Fixture) -> TextIds {
     }
     assert!(records.errors().is_empty(), "records errors: {:?}", records.errors());
     rows.sort_by_key(|r| r.0);
-    TextIds { rows, entry: entry.expect("program has main") }
+    TextIds { rows, entry: must_some(entry, "program has main") }
 }
 
 fn fn_named(f: &Fixture, name: &str) -> ItemKey {
@@ -257,7 +261,7 @@ fn walk_concrete_rows_for(walk: &Walk<'_>, owner: ItemKey) -> Vec<usize> {
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod native_harness {
-    use super::*;
+    use super::{Callee, CodeStore, EntryView, HashMap, MemoryStore, Walk, alloc, isa, must_ok, must_some};
     use blaze_ladder::code_records::{InstanceNames, emit_code_record_for_machine, export_machine};
     use blaze_ladder::front2::builtins_shim::Routines;
     use blaze_launch::wire::data::Datum;
@@ -312,7 +316,7 @@ mod native_harness {
                 "_Unwind_Resume" | "__Unwind_Resume" => test_unwind_resume as *const (),
                 _ => return Err(BindError::NotFound),
             };
-            Ok(u64::try_from(address.expose_provenance()).expect("host function address"))
+            Ok(must_ok(u64::try_from(address.expose_provenance()), "host function address"))
         }
     }
 
@@ -346,20 +350,20 @@ mod native_harness {
         let a = alloc();
         let shared = blaze_own::SharedAlloc::global();
         let reg = blaze_own::Box::leak_static(blaze_own::Box::new_in(
-            blaze_launch_rt::unwind_reg::Registry::new_in(512, shared).expect("unwind reg"),
+            must_ok(blaze_launch_rt::unwind_reg::Registry::new_in(512, shared), "unwind reg"),
             shared,
         ));
-        let unwind = reg.writer().expect("unwind writer");
-        let mut mem = NativeMemory::new(EmptyBind, a, shared, unwind).expect("NativeMemory::new");
+        let unwind = must_ok(reg.writer(), "unwind writer");
+        let mut mem = must_ok(NativeMemory::new(EmptyBind, a, shared, unwind), "NativeMemory::new");
         let mut mode = RunMode::new(a);
         // RunMode writes actions through its capability sink.
         let mut acts = blaze_ladder::Covariant::new(blaze_own::cap::Vec::new(), a);
 
         let entry_sym = walk.symbol(0);
-        let _entry_slot = mode.start(entry_sym, &mut (&mut *acts, a)).expect("mode.start");
+        let _entry_slot = must_ok(mode.start(entry_sym, &mut (&mut *acts, a)), "mode.start");
         for act in acts.iter() {
             if let Act::Stub { slot } = *act {
-                mem.stub(slot).expect("stub");
+                must_ok(mem.stub(slot), "stub");
             }
         }
         acts.clear();
@@ -369,21 +373,22 @@ mod native_harness {
         let mut sym_to_slot = HashMap::new();
         for row in 0..walk.len() {
             let sym = walk.symbol(row);
-            decls.push(Declared { symbol: WireSymbol(sym.0), slot: Slot(u32::try_from(row).expect("slot index")) });
-            sym_to_slot.insert(sym.0, SlotId(u32::try_from(row).expect("slot index")));
+            let index = must_ok(u32::try_from(row), "slot index");
+            decls.push(Declared { symbol: WireSymbol(sym.0), slot: Slot(index) });
+            sym_to_slot.insert(sym.0, SlotId(index));
         }
 
         let mut wire = blaze_ladder::Covariant::new(blaze_own::cap::Vec::new(), a);
         let mut seq = 1u64;
         if enable_tier_up {
-            TierUpDown::Enable { threshold: TIER_UP_CALL_THRESHOLD, max_inflight: 4 }
-                .encode_into(seq, &mut (&mut *wire, a))
-                .expect("encode enable");
+            must_ok(TierUpDown::Enable { threshold: TIER_UP_CALL_THRESHOLD, max_inflight: 4 }
+                .encode_into(seq, &mut (&mut *wire, a)),
+                "encode enable");
             seq += 1;
         }
-        Down::Declare { pairs: List::of(&decls) }.encode(seq, &mut (&mut *wire, a)).expect("declare");
+        must_ok(Down::Declare { pairs: List::of(&decls) }.encode(seq, &mut (&mut *wire, a)), "declare");
         seq += 1;
-        Down::Personality { slot: Slot(0) }.encode(seq, &mut (&mut *wire, a)).expect("personality");
+        must_ok(Down::Personality { slot: Slot(0) }.encode(seq, &mut (&mut *wire, a)), "personality");
         seq += 1;
 
         // Collect all unique VtableDatums carried by every entry and place them via `Down::Data`
@@ -392,10 +397,10 @@ mod native_harness {
         let mut vtable_items: Vec<Datum> = Vec::new();
         let mut fn_records: Vec<(Slot, RecordId)> = Vec::new();
         for row in 0..walk.len() {
-            let key = walk.key(row).expect("row has CodeKey");
-            let entry_bytes = store.get(key).expect("store.get ok").expect("entry in MemoryStore");
-            let view = EntryView::read(entry_bytes).expect("EntryView::read");
-            view.each_vtable(
+            let key = must_some(walk.key(row), "row has CodeKey");
+            let entry_bytes = must_some(must_ok(store.get(key), "store.get ok"), "entry in MemoryStore");
+            let view = must_ok(EntryView::read(entry_bytes), "EntryView::read");
+            must_ok(view.each_vtable(
                 |sym, datum| {
                     if !vtable_seen.contains_key(&sym.0) {
                         let raw = datum.encoded();
@@ -407,35 +412,35 @@ mod native_harness {
                     Ok::<(), blaze_ladder::code_records::EntryError>(())
                 },
                 |e| e,
-            )
-            .expect("each_vtable");
+            ),
+            "each_vtable");
             let code = view.record.bytes();
             let rec_id = RecordId(blaze_ids::b3::hash(code));
             records.map.insert(rec_id.0, code.to_vec());
-            fn_records.push((Slot(u32::try_from(row).expect("slot index")), rec_id));
+            fn_records.push((Slot(must_ok(u32::try_from(row), "slot index")), rec_id));
         }
 
         if !vtable_items.is_empty() {
-            Down::Data { data: List::of(&vtable_items) }
-                .encode(seq, &mut (&mut *wire, a))
-                .expect("encode vtable data");
+            must_ok(Down::Data { data: List::of(&vtable_items) }
+                .encode(seq, &mut (&mut *wire, a)),
+                "encode vtable data");
             seq += 1;
         }
         for &(slot, rec_id) in fn_records.iter() {
-            Down::Publish { slot, tier: Tier::Zero, record: rec_id }
-                .encode(seq, &mut (&mut *wire, a))
-                .expect("encode publish");
+            must_ok(Down::Publish { slot, tier: Tier::Zero, record: rec_id }
+                .encode(seq, &mut (&mut *wire, a)),
+                "encode publish");
             seq += 1;
         }
 
-        mode.on(Event::Frame(wire.as_slice()), &mut (&mut *acts, a)).expect("mode.on init");
+        must_ok(mode.on(Event::Frame(wire.as_slice()), &mut (&mut *acts, a)), "mode.on init");
         let mut idx = 0;
         while idx < acts.len() {
             match acts[idx] {
-                Act::Stub { slot } => mem.stub(slot).expect("stub"),
-                Act::Statics => mode.place_statics(&records, &mut mem).expect("place_statics"),
+                Act::Stub { slot } => must_ok(mem.stub(slot), "stub"),
+                Act::Statics => must_ok(mode.place_statics(&records, &mut mem), "place_statics"),
                 Act::Place { slot, record } => {
-                    mode.place(slot, record, &records, &mut mem, Plant::None, &mut (&mut *acts, a)).expect("place");
+                    must_ok(mode.place(slot, record, &records, &mut mem, Plant::None, &mut (&mut *acts, a)), "place");
                 }
                 other => panic!("unexpected init act {other:?}"),
             }
@@ -443,7 +448,7 @@ mod native_harness {
         }
         acts.clear();
         if enable_tier_up {
-            let _ = mode.poll_hot_counters(&mut mem).expect("initial poll_hot_counters");
+            let _ = must_ok(mode.poll_hot_counters(&mut mem), "initial poll_hot_counters");
         }
         mode.sent();
 
@@ -453,7 +458,7 @@ mod native_harness {
     pub(crate) fn drain_tier_up_requests(mode: &mut RunMode<'static>) -> Vec<(Slot, [u8; 32])> {
         let mut out = Vec::new();
         let mut up = mode.outbox();
-        while let Some((frame, took)) = split(up).expect("split outbox") {
+        while let Some((frame, took)) = must_ok(split(up), "split outbox") {
             if is_tier_up_frame(frame) {
                 if let Ok((_, TierUpUp::Request(req))) = TierUpUp::decode(frame) {
                     out.push((req.slot, req.symbol.0));
@@ -475,7 +480,7 @@ mod native_harness {
         let a = alloc();
         let opt_id = RecordId(blaze_ids::b3::hash(&opt_code_bytes));
         let mut ready_wire = blaze_ladder::Covariant::new(blaze_own::cap::Vec::new(), a);
-        TierUpDown::Ready(TierUpReady {
+        must_ok(TierUpDown::Ready(TierUpReady {
             slot,
             symbol: WireSymbol(symbol),
             record: opt_id,
@@ -483,20 +488,20 @@ mod native_harness {
             inlined: List::of(&[]),
             values: &[],
         })
-        .encode_into(seq, &mut (&mut *ready_wire, a))
-        .expect("encode TierUpDown::Ready");
+        .encode_into(seq, &mut (&mut *ready_wire, a)),
+        "encode TierUpDown::Ready");
         // RunMode writes actions through its capability sink.
         let mut acts = blaze_ladder::Covariant::new(blaze_own::cap::Vec::new(), a);
-        placed.mode.on(Event::Frame(ready_wire.as_slice()), &mut (&mut *acts, a)).expect("mode.on Ready");
+        must_ok(placed.mode.on(Event::Frame(ready_wire.as_slice()), &mut (&mut *acts, a)), "mode.on Ready");
         assert_eq!(
             acts.as_slice(),
             &[Act::Promote { slot: SlotId(slot.0), record: opt_id }],
             "TierUpDown::Ready must emit Act::Promote"
         );
-        placed
+        must_ok(placed
             .mode
-            .promote(SlotId(slot.0), opt_id, &placed.records, &mut placed.mem, Plant::None)
-            .expect("RunMode::promote");
+            .promote(SlotId(slot.0), opt_id, &placed.records, &mut placed.mem, Plant::None),
+            "RunMode::promote");
         assert_eq!(placed.mode.tier_state(SlotId(slot.0)), TierState::Opt);
     }
 
@@ -507,12 +512,13 @@ mod native_harness {
         built: &blaze_ladder::run::make_one::BuiltLir<blaze_own::SharedAlloc<'static>>,
     ) -> Vec<u8> {
         let a = alloc();
-        let verified = blaze_lir::verify::verify_in(built.func.view(), a)
-            .expect("verify specialized monomorphic LIR");
+        let verified = must_ok(blaze_lir::verify::verify_in(built.func.view(), a),
+            "verify specialized monomorphic LIR");
         let funcs = with alloc = a {
             let mut funcs = Covariant::new(CapVec::<Callee<'_>>::with_capacity(built.funcs.len()), a);
             for place in 0..built.funcs.len() {
-                funcs.push(built.callee_at(u32::try_from(place).expect("slot index")).expect("built callee"));
+                let index = must_ok(u32::try_from(place), "slot index");
+                funcs.push(must_some(built.callee_at(index), "built callee"));
             }
             funcs
         };
@@ -523,17 +529,17 @@ mod native_harness {
             vtables: built.vtables.as_slice(),
             tls: built.tls.as_slice(),
         };
-        let (code, extra_declared) = emit_code_record_for_machine(
+        let (code, extra_declared) = must_ok(emit_code_record_for_machine(
             verified,
             &names,
             Routines::NONE,
             built.traps.as_slice(),
             export_machine(isa()),
             a,
-        )
-        .expect("emit_code_record_for_machine specialized monomorphic Opt record");
+        ),
+        "emit_code_record_for_machine specialized monomorphic Opt record");
         assert!(extra_declared.is_empty(), "no extra soft-float routines expected");
-        let _view = blaze_tier::record::read(code.as_slice()).expect("read sealed opt record");
+        let _view = must_ok(blaze_tier::record::read(code.as_slice()), "read sealed opt record");
         code.as_slice().to_vec()
     }
 }
@@ -599,8 +605,8 @@ pub fn main() -> u64 {
     let mut store = MemoryStore::new_in(alloc());
     let mut maker = Maker::new(reader(&f), Some(ids.entry), &b, alloc());
     let (walk, _counts): (Walk<'_>, Counts) =
-        walk_records(ids.entry, &ids, &mut store, &b, &producer(), &mut maker, alloc())
-            .expect("walk_records must compile Phase 2 witness generics");
+        must_ok(walk_records(ids.entry, &ids, &mut store, &b, &producer(), &mut maker, alloc()),
+            "walk_records must compile Phase 2 witness generics");
 
     let stats = maker.poly_stats();
     assert_eq!(
@@ -628,7 +634,7 @@ pub fn main() -> u64 {
         let placed = native_harness::place_walk_natively(&walk, &store, false);
         let entry_thunk = placed.mem.thunk(blaze_run::SlotId(0));
         // SAFETY: `main` is `fn() -> u64` placed in `NativeMemory` on Apple Silicon ARM64.
-        let main_fn: extern "C" fn() -> u64 = unsafe { core::mem::transmute(usize::try_from(entry_thunk).expect("thunk address")) };
+        let main_fn: extern "C" fn() -> u64 = unsafe { core::mem::transmute(must_ok(usize::try_from(entry_thunk), "thunk address")) };
         let got = main_fn();
         assert_eq!(got, 106 + 112 + 117 + 347, "native ARM64 execution of 4-type witness generics mismatch");
 
@@ -640,7 +646,7 @@ pub fn main() -> u64 {
             let slot = placed.sym_to_slot[&walk.symbol(row).0];
             let thunk = placed.mem.thunk(slot);
             // SAFETY: each `score::<T>(&T) -> u64` takes a thin 8-byte pointer and returns `u64`.
-            let f_score: extern "C" fn(*const u64) -> u64 = unsafe { core::mem::transmute(usize::try_from(thunk).expect("thunk address")) };
+            let f_score: extern "C" fn(*const u64) -> u64 = unsafe { core::mem::transmute(must_ok(usize::try_from(thunk), "thunk address")) };
             // Probe with 10 so A/B/C/D are uniquely distinguishable regardless of Walk order.
             let probe = 10u64;
             results.push(f_score(&probe as *const u64));
@@ -653,7 +659,7 @@ pub fn main() -> u64 {
             let slot = placed.sym_to_slot[&walk.symbol(row).0];
             let thunk = placed.mem.thunk(slot);
             // SAFETY: the same live score thunks take one pointer to a u64-sized value.
-            let f_score: extern "C" fn(*const u64) -> u64 = unsafe { core::mem::transmute(usize::try_from(thunk).expect("thunk address")) };
+            let f_score: extern "C" fn(*const u64) -> u64 = unsafe { core::mem::transmute(must_ok(usize::try_from(thunk), "thunk address")) };
             let probe = 5u64;
             results5.push(f_score(&probe as *const u64));
         }
@@ -729,17 +735,17 @@ pub fn main() -> u64 {
     let b = builder_fast();
     let mut store = MemoryStore::new_in(alloc());
     let mut maker_t0 = Maker::new(reader(&f), Some(ids.entry), &b, alloc());
-    let (walk, _counts) = walk_records(ids.entry, &ids, &mut store, &b, &producer(), &mut maker_t0, alloc())
-        .expect("Tier-0 witness walk");
+    let (walk, _counts) = must_ok(walk_records(ids.entry, &ids, &mut store, &b, &producer(), &mut maker_t0, alloc()),
+        "Tier-0 witness walk");
     assert_eq!(maker_t0.poly_stats().unique_witness_bodies, 1);
     assert_eq!(maker_t0.poly_stats().witness_trampolines, 3);
 
-    let witness_row = (0..walk.len())
+    let witness_row = must_some((0..walk.len())
         .find(|&r| {
             let name = walk.name(r);
-            name.len() >= 16 && ItemKey(u128::from_le_bytes(name[..16].try_into().unwrap())) == blaze_build::WITNESS_BODY_ITEM
-        })
-        .expect("witness body row");
+            name.starts_with(&blaze_build::WITNESS_BODY_ITEM.0.to_le_bytes())
+        }),
+        "witness body row");
     let witness_sym = walk.symbol(witness_row);
 
     let mut placed = native_harness::place_walk_natively(&walk, &store, true);
@@ -754,7 +760,7 @@ pub fn main() -> u64 {
         let slot = placed.sym_to_slot[&walk.symbol(row).0];
         let thunk = placed.mem.thunk(slot);
         // SAFETY: `score::<T>(&T) -> u64` on 8-byte thin pointer.
-        let f_score: extern "C" fn(*const u64) -> u64 = unsafe { core::mem::transmute(usize::try_from(thunk).expect("thunk address")) };
+        let f_score: extern "C" fn(*const u64) -> u64 = unsafe { core::mem::transmute(must_ok(usize::try_from(thunk), "thunk address")) };
         match f_score(&probe_arg as *const u64) {
             1021 => row_a = Some(row), // A(10) -> 10 + 11 + 1000 = 1021
             1030 => row_b = Some(row), // B(10) -> 10 * 3 + 1000 = 1030
@@ -762,9 +768,9 @@ pub fn main() -> u64 {
             other => panic!("unexpected cold trampoline result {other}"),
         }
     }
-    let row_a = row_a.expect("row A");
-    let row_b = row_b.expect("row B");
-    let row_c = row_c.expect("row C");
+    let row_a = must_some(row_a, "row A");
+    let row_b = must_some(row_b, "row B");
+    let row_c = must_some(row_c, "row C");
     let slot_a = placed.sym_to_slot[&walk.symbol(row_a).0];
     let slot_b = placed.sym_to_slot[&walk.symbol(row_b).0];
     let slot_c = placed.sym_to_slot[&walk.symbol(row_c).0];
@@ -773,18 +779,18 @@ pub fn main() -> u64 {
     let thunk_b = placed.mem.thunk(slot_b);
     let thunk_c = placed.mem.thunk(slot_c);
     // SAFETY: each thunk has signature `extern "C" fn(*const u64) -> u64` in `NativeMemory`.
-    let fn_a: extern "C" fn(*const u64) -> u64 = unsafe { core::mem::transmute(usize::try_from(thunk_a).expect("thunk address")) };
+    let fn_a: extern "C" fn(*const u64) -> u64 = unsafe { core::mem::transmute(must_ok(usize::try_from(thunk_a), "thunk address")) };
     // SAFETY: slot B is another score(&B) -> u64 in the live mapping.
-    let fn_b: extern "C" fn(*const u64) -> u64 = unsafe { core::mem::transmute(usize::try_from(thunk_b).expect("thunk address")) };
+    let fn_b: extern "C" fn(*const u64) -> u64 = unsafe { core::mem::transmute(must_ok(usize::try_from(thunk_b), "thunk address")) };
     // SAFETY: slot C is another score(&C) -> u64 in the live mapping.
-    let fn_c: extern "C" fn(*const u64) -> u64 = unsafe { core::mem::transmute(usize::try_from(thunk_c).expect("thunk address")) };
+    let fn_c: extern "C" fn(*const u64) -> u64 = unsafe { core::mem::transmute(must_ok(usize::try_from(thunk_c), "thunk address")) };
     assert!(100 >= TIER_UP_CALL_THRESHOLD);
     for i in 0..100u64 {
         let arg = i;
         assert_eq!(fn_a(&arg as *const u64), i + 11 + 1000);
     }
 
-    let queued = placed.mode.poll_hot_counters(&mut placed.mem).expect("poll_hot_counters");
+    let queued = must_ok(placed.mode.poll_hot_counters(&mut placed.mem), "poll_hot_counters");
     assert!(queued >= 1, "hot score::<A> must cross TIER_UP_CALL_THRESHOLD and queue TierUpRequest");
     let reqs = native_harness::drain_tier_up_requests(&mut placed.mode);
     assert!(
@@ -809,9 +815,9 @@ pub fn main() -> u64 {
         alloc(),
     );
     let mut lir_decl = DeclaredList::new_in(alloc());
-    let built_a = maker_t1
-        .build_lir_with_reach_in(&FixtureGrant, score_key, walk.name(row_a), Some(&mut lir_decl), shared_alloc)
-        .expect("Tier-1 monomorphic LIR for score::<A>");
+    let built_a = must_ok(maker_t1
+        .build_lir_with_reach_in(&FixtureGrant, score_key, walk.name(row_a), Some(&mut lir_decl), shared_alloc),
+        "Tier-1 monomorphic LIR for score::<A>");
     assert!(
         !built_a.funcs.iter().any(|c| matches!(c, BuiltCallee::Symbol(s) if *s == witness_sym)),
         "Tier-1 specialized score::<A> MUST NOT call 1× witness body"
@@ -840,9 +846,9 @@ pub fn main() -> u64 {
     // Proactive `BPG1` PGO specialization path: promote `Cold` `score::<C>` directly without
     // waiting for 64 runtime calls -> disarms Count stub and runs monomorphic specialized Opt!
     assert_eq!(placed.mode.tier_state(slot_c), TierState::Cold);
-    let built_c = maker_t1
-        .build_lir_with_reach_in(&FixtureGrant, score_key, walk.name(row_c), None, shared_alloc)
-        .expect("proactive BPG1 PGO monomorphic LIR for score::<C>");
+    let built_c = must_ok(maker_t1
+        .build_lir_with_reach_in(&FixtureGrant, score_key, walk.name(row_c), None, shared_alloc),
+        "proactive BPG1 PGO monomorphic LIR for score::<C>");
     let opt_bytes_c = native_harness::compile_specialized_opt_record(&built_c);
     native_harness::promote_slot(&mut placed, Slot(slot_c.0), walk.symbol(row_c).0, opt_bytes_c, 901);
     assert_eq!(placed.mode.promoted_count(), specialized_promotions + 1);
@@ -883,7 +889,7 @@ impl Measure for A { fn measure(&self) -> u64 { self.0 + 1 } }
                 digest = records.text_of(key).map(|text| body_digest(text.text, None));
             }
         }));
-        digest.expect("fixture item body digest")
+        must_some(digest, "fixture item body digest")
     };
 
     let walk_calls = |selected: &[CallContextKey], profile: bool| {
@@ -894,31 +900,31 @@ impl Measure for A { fn measure(&self) -> u64 { self.0 + 1 } }
         let shared = SharedLazyFront::new_in(shared_alloc).with_witness_specializations(selected);
         let shared = if profile { shared.with_witness_profiling() } else { shared };
         maker.share_front(std::sync::Arc::new_in(shared, shared_alloc));
-        let (walk, _) = walk_records(ids.entry, &ids, &mut store, &b, &producer(), &mut maker, alloc())
-            .expect("walk lowered PGO fixture");
+        let (walk, _) = must_ok(walk_records(ids.entry, &ids, &mut store, &b, &producer(), &mut maker, alloc()),
+            "walk lowered PGO fixture");
         let callees = |row: usize| {
-            let key = walk.key(row).expect("walk row key");
-            let bytes = store.get(key).expect("entry lookup").expect("kept entry");
-            let entry = EntryView::read(bytes).expect("entry view");
+            let key = must_some(walk.key(row), "walk row key");
+            let bytes = must_some(must_ok(store.get(key), "entry lookup"), "kept entry");
+            let entry = must_ok(EntryView::read(bytes), "entry view");
             let mut names = Vec::new();
-            entry.each_declared(|decl| {
+            must_ok(entry.each_declared(|decl| {
                 if decl.tabled == score {
                     names.push(decl.name.to_vec());
                 }
                 Ok(())
-            }, |error| error).expect("entry declarations");
+            }, |error| error), "entry declarations");
             names
         };
         let caller_target = |caller| {
-            let row = (0..walk.len()).find(|&row| walk.tabled(row) == caller).expect("lowered caller");
+            let row = must_some((0..walk.len()).find(|&row| walk.tabled(row) == caller), "lowered caller");
             let mut calls = callees(row);
             assert_eq!(calls.len(), 1, "caller must declare one score target");
-            calls.pop().unwrap()
+            must_some(calls.pop(), "lowered call")
         };
         let hot_target = caller_target(caller_a);
         let cold_target = caller_target(caller_b);
         let uses_shared_witness = |target: &[u8]| {
-            let row = (0..walk.len()).find(|&row| walk.name(row) == target).expect("lowered score target");
+            let row = must_some((0..walk.len()).find(|&row| walk.name(row) == target), "lowered score target");
             callees(row).iter().any(|name| name.starts_with(&blaze_build::WITNESS_BODY_ITEM.0.to_le_bytes()))
         };
         let hot_uses_witness = uses_shared_witness(&hot_target);
@@ -1040,8 +1046,8 @@ pub fn main() -> u64 {
     let b = builder_fast();
     let mut store = MemoryStore::new_in(alloc());
     let mut maker = Maker::new(reader(&f_neg), Some(ids_neg.entry), &b, alloc());
-    let (walk_neg, _) = walk_records(ids_neg.entry, &ids_neg, &mut store, &b, &producer(), &mut maker, alloc())
-        .expect("negative controls must compile cleanly");
+    let (walk_neg, _) = must_ok(walk_records(ids_neg.entry, &ids_neg, &mut store, &b, &producer(), &mut maker, alloc()),
+        "negative controls must compile cleanly");
 
     assert_eq!(
         maker.poly_stats().unique_witness_bodies, 1,
@@ -1122,8 +1128,8 @@ pub fn main() -> u64 {
     let bump_key = fn_named(&f_pos, "bump_and_read");
     let mut store_pos = MemoryStore::new_in(alloc());
     let mut maker_pos = Maker::new(reader(&f_pos), Some(ids_pos.entry), &b, alloc());
-    let (walk_pos, _) = walk_records(ids_pos.entry, &ids_pos, &mut store_pos, &b, &producer(), &mut maker_pos, alloc())
-        .expect("multi-trait & &mut T witness walk");
+    let (walk_pos, _) = must_ok(walk_records(ids_pos.entry, &ids_pos, &mut store_pos, &b, &producer(), &mut maker_pos, alloc()),
+        "multi-trait & &mut T witness walk");
 
     assert_eq!(walk_has_witness_body_for(&walk_pos, combo_key), 1, "multi-trait combo must share 1 witness body");
     assert_eq!(walk_has_witness_body_for(&walk_pos, bump_key), 1, "&mut T bump_and_read must share 1 witness body");
@@ -1136,21 +1142,21 @@ pub fn main() -> u64 {
         let placed = native_harness::place_walk_natively(&walk_pos, &store_pos, false);
         let entry_thunk = placed.mem.thunk(blaze_run::SlotId(0));
         // SAFETY: `main` is `fn() -> u64` placed in `NativeMemory` on Apple Silicon ARM64.
-        let main_fn: extern "C" fn() -> u64 = unsafe { core::mem::transmute(usize::try_from(entry_thunk).expect("thunk address")) };
+        let main_fn: extern "C" fn() -> u64 = unsafe { core::mem::transmute(must_ok(usize::try_from(entry_thunk), "thunk address")) };
         assert_eq!(main_fn(), 71, "multi-trait + &mut T native ARM64 execution mismatch");
     }
 
     // Rule 21 key domain check: `witness_fn_symbol` (`WITNESS_FN_DOMAIN`) never collides with monomorphic symbols.
     let mut g = blaze_typeck::PortableTys::new_in(alloc());
-    let opaque = g.intern(blaze_typeck::PNode::Foreign(blaze_build::synthetic_item::OPAQUE_THIN_FOREIGN_KEY)).unwrap();
-    let erased = g.intern_list(&[opaque]).unwrap();
+    let opaque = must_ok(g.intern(blaze_typeck::PNode::Foreign(blaze_build::synthetic_item::OPAQUE_THIN_FOREIGN_KEY)), "intern opaque type");
+    let erased = must_ok(g.intern_list(&[opaque]), "intern erased arguments");
     let bound = blaze_build::vtable::PolyWitnessBound {
         param_index: 0,
         principal: ItemKey(0xAA),
         args: blaze_typeck::List::EMPTY,
     };
-    let wsym = witness_fn_symbol(combo_key, erased, &[bound], g.view(), alloc()).expect("witness_fn_symbol");
-    let msym = blaze_ladder::symbols::fn_symbol(combo_key, erased, g.view(), alloc()).unwrap();
+    let wsym = must_ok(witness_fn_symbol(combo_key, erased, &[bound], g.view(), alloc()), "witness_fn_symbol");
+    let msym = must_ok(blaze_ladder::symbols::fn_symbol(combo_key, erased, g.view(), alloc()), "monomorphic symbol");
     assert_ne!(wsym, msym, "WITNESS_FN_DOMAIN ({WITNESS_FN_DOMAIN}) must never collide with monomorphic FN_DOMAIN");
 
     // Rule 21 incremental cache hit & ReadKind::PolyBodyText invalidation:
@@ -1227,16 +1233,16 @@ pub fn main() -> u64 {
     let ids_v1 = ids_of(&f_v1);
     let score_v1 = fn_named(&f_v1, "score");
     let mut maker_v1 = Maker::new(reader(&f_v1), Some(ids_v1.entry), &b, alloc());
-    let (walk_v1, counts_v1) = walk_records(ids_v1.entry, &ids_v1, &mut inc_store, &b, &producer(), &mut maker_v1, alloc())
-        .expect("INC_V1 witness walk");
+    let (walk_v1, counts_v1) = must_ok(walk_records(ids_v1.entry, &ids_v1, &mut inc_store, &b, &producer(), &mut maker_v1, alloc()),
+        "INC_V1 witness walk");
     assert_eq!(maker_v1.poly_stats().unique_witness_bodies, 1);
     assert_eq!(walk_has_witness_body_for(&walk_v1, score_v1), 1);
     assert!(counts_v1.made > 0);
 
     // Warm run: identical fixture + same store -> 0 made, 0 checked!
     let mut maker_warm = Maker::new(reader(&f_v1), Some(ids_v1.entry), &b, alloc());
-    let (walk_warm, counts_warm) = walk_records(ids_v1.entry, &ids_v1, &mut inc_store, &b, &producer(), &mut maker_warm, alloc())
-        .expect("INC_V1 warm cache hit");
+    let (walk_warm, counts_warm) = must_ok(walk_records(ids_v1.entry, &ids_v1, &mut inc_store, &b, &producer(), &mut maker_warm, alloc()),
+        "INC_V1 warm cache hit");
     assert_eq!(counts_warm.made, 0, "warm cache run must make 0 records, got {counts_warm:?}");
     assert_eq!(walk_has_witness_body_for(&walk_warm, score_v1), 1);
 
@@ -1245,8 +1251,8 @@ pub fn main() -> u64 {
     let ids_v2 = ids_of(&f_v2);
     let score_v2 = fn_named(&f_v2, "score");
     let mut maker_v2 = Maker::new(reader(&f_v2), Some(ids_v2.entry), &b, alloc());
-    let (walk_v2, _counts_v2) = walk_records(ids_v2.entry, &ids_v2, &mut inc_store, &b, &producer(), &mut maker_v2, alloc())
-        .expect("INC_V2 post-edit walk");
+    let (walk_v2, _counts_v2) = must_ok(walk_records(ids_v2.entry, &ids_v2, &mut inc_store, &b, &producer(), &mut maker_v2, alloc()),
+        "INC_V2 post-edit walk");
     assert_eq!(
         walk_has_witness_body_for(&walk_v2, score_v2),
         0,
@@ -1358,8 +1364,8 @@ pub fn main() -> u64 {
     let mut store = MemoryStore::new_in(alloc());
     let mut maker = Maker::new(reader(&f), Some(ids.entry), &b, alloc());
     let (walk, _counts): (Walk<'_>, Counts) =
-        walk_records(ids.entry, &ids, &mut store, &b, &producer(), &mut maker, alloc())
-            .expect("walk_records must compile Phase 3 by-value witness generics");
+        must_ok(walk_records(ids.entry, &ids, &mut store, &b, &producer(), &mut maker, alloc()),
+            "walk_records must compile Phase 3 by-value witness generics");
 
     let stats = maker.poly_stats();
     assert_eq!(
@@ -1387,7 +1393,7 @@ pub fn main() -> u64 {
         let placed = native_harness::place_walk_natively(&walk, &store, false);
         let entry_thunk = placed.mem.thunk(blaze_run::SlotId(0));
         // SAFETY: `main` is `fn() -> u64` placed in `NativeMemory` on Apple Silicon ARM64.
-        let main_fn: extern "C" fn() -> u64 = unsafe { core::mem::transmute(usize::try_from(entry_thunk).expect("thunk address")) };
+        let main_fn: extern "C" fn() -> u64 = unsafe { core::mem::transmute(must_ok(usize::try_from(entry_thunk), "thunk address")) };
         let got = main_fn();
         let expected_score: u64 = 77 + 46 + 172 + 1220; // = 1515
         let expected_drops: u64 = 2;
@@ -1499,17 +1505,17 @@ pub fn main() -> u64 {
     let b = builder_fast();
     let mut store = MemoryStore::new_in(alloc());
     let mut maker_t0 = Maker::new(reader(&f), Some(ids.entry), &b, alloc());
-    let (walk, _counts) = walk_records(ids.entry, &ids, &mut store, &b, &producer(), &mut maker_t0, alloc())
-        .expect("Phase 3 Tier-0 by-value witness walk");
+    let (walk, _counts) = must_ok(walk_records(ids.entry, &ids, &mut store, &b, &producer(), &mut maker_t0, alloc()),
+        "Phase 3 Tier-0 by-value witness walk");
     assert_eq!(maker_t0.poly_stats().unique_witness_bodies, 1);
     assert_eq!(maker_t0.poly_stats().witness_trampolines, 3);
 
-    let witness_row = (0..walk.len())
+    let witness_row = must_some((0..walk.len())
         .find(|&r| {
             let name = walk.name(r);
-            name.len() >= 16 && ItemKey(u128::from_le_bytes(name[..16].try_into().unwrap())) == blaze_build::WITNESS_BODY_ITEM
-        })
-        .expect("witness body row");
+            name.starts_with(&blaze_build::WITNESS_BODY_ITEM.0.to_le_bytes())
+        }),
+        "witness body row");
     let witness_sym = walk.symbol(witness_row);
 
     let mut placed = native_harness::place_walk_natively(&walk, &store, true);
@@ -1544,9 +1550,9 @@ pub fn main() -> u64 {
     let mut row_arr = None;
     let mut row_drop = None;
     for &row in &concrete_rows {
-        let built = maker_t1
-            .build_lir_with_reach_in(&FixtureGrant, swap_key, walk.name(row), None, shared_alloc)
-            .expect("inspect concrete signature");
+        let built = must_ok(maker_t1
+            .build_lir_with_reach_in(&FixtureGrant, swap_key, walk.name(row), None, shared_alloc),
+            "inspect concrete signature");
         let sig = built.func.view().sig(blaze_lir::func::SigId(built.func.view().head.sig));
         assert_eq!(sig.params.len(), 2);
         let param_ty = sig.params[0].ty;
@@ -1571,7 +1577,7 @@ pub fn main() -> u64 {
             // buffer starts with a C-layout tracker and spans three initialized ARM64 words.
             // Both trackers use copies of one pointer to the live, serially updated counter.
             let f_ptr: extern "C" fn(*mut ProbeBuf, *mut ProbeBuf) -> u64 =
-                unsafe { core::mem::transmute(usize::try_from(thunk).expect("thunk address")) };
+                unsafe { core::mem::transmute(must_ok(usize::try_from(thunk), "thunk address")) };
             let _ = f_ptr(&mut pa as *mut ProbeBuf, &mut pb as *mut ProbeBuf);
             if drops == 2 {
                 row_drop = Some((row, built));
@@ -1582,22 +1588,22 @@ pub fn main() -> u64 {
         }
     }
 
-    let (row_u8, built_u8) = row_u8.expect("row u8");
-    let (row_arr, _built_arr) = row_arr.expect("row [u64; 3]");
-    let (row_drop, built_drop) = row_drop.expect("row DropTracker");
+    let (row_u8, built_u8) = must_some(row_u8, "row u8");
+    let (row_arr, _built_arr) = must_some(row_arr, "row [u64; 3]");
+    let (row_drop, built_drop) = must_some(row_drop, "row DropTracker");
     let slot_u8 = placed.sym_to_slot[&walk.symbol(row_u8).0];
     let slot_arr = placed.sym_to_slot[&walk.symbol(row_arr).0];
     let slot_drop = placed.sym_to_slot[&walk.symbol(row_drop).0];
 
     // SAFETY: the live scalar row has two I8 arguments and one I64 result.
     let fn_u8: extern "C" fn(u8, u8) -> u64 =
-        unsafe { core::mem::transmute(usize::try_from(placed.mem.thunk(slot_u8)).expect("thunk address")) };
+        unsafe { core::mem::transmute(must_ok(usize::try_from(placed.mem.thunk(slot_u8)), "thunk address")) };
     // SAFETY: the non-dropping pointer row takes two live three-word arrays.
     let fn_arr: extern "C" fn(*mut [u64; 3], *mut [u64; 3]) -> u64 =
-        unsafe { core::mem::transmute(usize::try_from(placed.mem.thunk(slot_arr)).expect("thunk address")) };
+        unsafe { core::mem::transmute(must_ok(usize::try_from(placed.mem.thunk(slot_arr)), "thunk address")) };
     // SAFETY: the dropping pointer row takes two C-layout trackers with a live counter.
     let fn_drop: extern "C" fn(*mut HostDropTracker, *mut HostDropTracker) -> u64 =
-        unsafe { core::mem::transmute(usize::try_from(placed.mem.thunk(slot_drop)).expect("thunk address")) };
+        unsafe { core::mem::transmute(must_ok(usize::try_from(placed.mem.thunk(slot_drop)), "thunk address")) };
 
     // Call `swap_and_score::<u8>` hot (>= 64 calls: 100 calls) on its cold trampoline!
     assert!(100 >= TIER_UP_CALL_THRESHOLD);
@@ -1608,7 +1614,7 @@ pub fn main() -> u64 {
         assert_eq!(fn_u8(a, bv), want, "cold trampoline swap_and_score::<u8>({a}, {bv}) mismatch");
     }
 
-    let queued = placed.mode.poll_hot_counters(&mut placed.mem).expect("poll_hot_counters");
+    let queued = must_ok(placed.mode.poll_hot_counters(&mut placed.mem), "poll_hot_counters");
     assert!(queued >= 1, "hot swap_and_score::<u8> must cross TIER_UP_CALL_THRESHOLD");
     let reqs = native_harness::drain_tier_up_requests(&mut placed.mode);
     assert!(
@@ -1736,8 +1742,8 @@ fn assert_collection_witness_program(
     let mut store = MemoryStore::new_in(alloc());
     let mut maker = Maker::new(reader(&f), Some(ids.entry), &b, alloc());
     let (walk, _counts): (Walk<'_>, Counts) =
-        walk_records(ids.entry, &ids, &mut store, &b, &producer(), &mut maker, alloc())
-            .expect("walk_records must compile collection witness regression");
+        must_ok(walk_records(ids.entry, &ids, &mut store, &b, &producer(), &mut maker, alloc()),
+            "walk_records must compile collection witness regression");
     let stats = maker.poly_stats();
     let expected_bodies: usize = owners.iter().map(|(_, bodies, _)| *bodies).sum();
     let expected_trampolines: usize = owners
@@ -1745,8 +1751,8 @@ fn assert_collection_witness_program(
         .filter(|(_, bodies, _)| *bodies != 0)
         .map(|(_, _, rows)| *rows)
         .sum();
-    assert_eq!(usize::try_from(stats.unique_witness_bodies).expect("witness count"), expected_bodies, "collection witness bodies: {stats:?}");
-    assert_eq!(usize::try_from(stats.witness_trampolines).expect("witness count"), expected_trampolines, "collection witness trampolines: {stats:?}");
+    assert_eq!(must_ok(usize::try_from(stats.unique_witness_bodies), "witness count"), expected_bodies, "collection witness bodies: {stats:?}");
+    assert_eq!(must_ok(usize::try_from(stats.witness_trampolines), "witness count"), expected_trampolines, "collection witness trampolines: {stats:?}");
     for &(name, bodies, rows) in owners {
         let owner = fn_named(&f, name);
         assert_eq!(walk_has_witness_body_for(&walk, owner), bodies, "witness bodies for `{name}`");
@@ -1759,7 +1765,7 @@ fn assert_collection_witness_program(
         let placed = native_harness::place_walk_natively(&walk, &store, false);
         let thunk = placed.mem.thunk(blaze_run::SlotId(0));
         // SAFETY: this fixture's `main` is `fn() -> u64`, placed in native ARM64 memory.
-        let main_fn: extern "C" fn() -> u64 = unsafe { core::mem::transmute(usize::try_from(thunk).expect("thunk address")) };
+        let main_fn: extern "C" fn() -> u64 = unsafe { core::mem::transmute(must_ok(usize::try_from(thunk), "thunk address")) };
         let got = main_fn();
         assert_eq!(got % 1_000_000, expected_score, "native collection score/layout mismatch (raw={got})");
         assert_eq!(got / 1_000_000, expected_drops, "native collection drop count mismatch (raw={got})");
@@ -2271,8 +2277,8 @@ pub fn main() -> u64 {
     let mut store = MemoryStore::new_in(alloc());
     let mut maker = Maker::new(reader(&f), Some(ids.entry), &b, alloc());
     let (walk, _counts): (Walk<'_>, Counts) =
-        walk_records(ids.entry, &ids, &mut store, &b, &producer(), &mut maker, alloc())
-            .expect("walk_records must compile WitnessByVal regression fixture");
+        must_ok(walk_records(ids.entry, &ids, &mut store, &b, &producer(), &mut maker, alloc()),
+            "walk_records must compile WitnessByVal regression fixture");
     let stats = maker.poly_stats();
     bstd::test::assert_eq!(walk_has_witness_body_for(&walk, fn_named(&f, "map_opt")), 0, "map_opt MUST stay concrete");
     bstd::test::assert_eq!(walk_has_witness_body_for(&walk, fn_named(&f, "from_residual_never")), 0, "from_residual_never MUST stay concrete");
@@ -2288,7 +2294,7 @@ pub fn main() -> u64 {
         let placed = native_harness::place_walk_natively(&walk, &store, false);
         let thunk = placed.mem.thunk(blaze_run::SlotId(0));
         // SAFETY: this fixture's `main` is `fn() -> u64`, placed in native ARM64 memory.
-        let main_fn: extern "C" fn() -> u64 = unsafe { core::mem::transmute(usize::try_from(thunk).expect("thunk address")) };
+        let main_fn: extern "C" fn() -> u64 = unsafe { core::mem::transmute(must_ok(usize::try_from(thunk), "thunk address")) };
         let got = main_fn();
         // s_map: 15 + 12 + 27 + 1 = 55; s_cf: 9 + 6 = 15; r_inf: 15; r_u8: 116 -> total 201, drops 2
         bstd::test::assert_eq!(got % 1_000_000, 201, "native score mismatch");

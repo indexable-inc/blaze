@@ -627,37 +627,37 @@ pub extern "C" fn main() -> i32 {
         let files = [(root.to_owned(), source.to_owned())];
         let user = UserCrate {
             name: "split", dir: "/split/", root, files: &files,
-            edition: edition::PackageEdition::of_manifest(EDITION).expect("blaze edition"),
+            edition: crate::must_ok(edition::PackageEdition::of_manifest(EDITION), "blaze edition"),
             panic: Panic::Abort,
         };
-        let inputs = Inputs::new(&user, &tc).expect("inputs");
+        let inputs = crate::must_ok(Inputs::new(&user, &tc), "inputs");
         let crates = inputs.crates();
-        let names = inputs.resolve(&crates, blaze_own::testing::bump()).expect("resolve names");
+        let names = crate::must_ok(inputs.resolve(&crates, blaze_own::testing::bump()), "resolve names");
         let sources = [SourceFile { path: "src/main.rs", text: source }];
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
-        let program = Front2Program::new(&names, &frame, &sources, alloc).expect("front2 program");
+        let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "frame");
+        let program = crate::must_ok(Front2Program::new(&names, &frame, &sources, alloc), "front2 program");
         let facts = ProgramAdts(&program);
         for (name, cold) in [("forward", Some(1)), ("plain", None), ("reverse", Some(0))] {
-            let idx = (0..program.fn_count()).find(|&i| path_matches(program.function(i).expect("function in program").path, name))
+            let idx = (0..program.fn_count()).find(|&i| path_matches(crate::must_some(program.function(i), "function in program").path, name))
                 .unwrap_or_else(|| panic!("missing {name}"));
-            let sig = program.sig(idx).expect("function signature");
+            let sig = crate::must_some(program.sig(idx), "function signature");
             let Ok(PNode::Adt(key, _)) = sig.types.node(sig.output) else { panic!("{name}: expected enum") };
-            let adt = program.adt(key).expect("enum head");
+            let adt = crate::must_some(program.adt(key), "enum head");
             assert_eq!(adt.variants.len(), 2);
             for (i, variant) in adt.variants.iter().enumerate() {
                 assert_eq!(variant.is_cold, Some(i) == cold, "{name} variant {i}");
             }
             let mut ground = PortableTys::new_in(alloc);
-            let result = ground.intern(PNode::Adt(key, List::EMPTY)).expect("ground enum");
-            let function = program.function(idx).expect("function in program");
-            let outline = mono_outline_instance(MonoOutlineTarget {
+            let result = crate::must_ok(ground.intern(PNode::Adt(key, List::EMPTY)), "ground enum");
+            let function = crate::must_some(program.function(idx), "function in program");
+            let outline = crate::must_ok(mono_outline_instance(MonoOutlineTarget {
                 owner: function.key, region_index: 0, region_key: ItemKey(109), caps: UsingCapList::EMPTY,
-            }, &mut ground).expect("outline");
+            }, &mut ground), "outline");
             let mut layouts = Layouts::with_target_in(8, LayoutArch::Other, alloc);
             let mut cx = LayoutCx { ground: &mut ground, facts: &facts, scratch: alloc };
-            let plan = SplitColdVariantPlan::new(
+            let plan = crate::must_ok(SplitColdVariantPlan::new(
                 SplitColdVariantAbi::NativePair, outline, function.abi, result, &mut layouts, &mut cx,
-            ).expect("plan split");
+            ), "plan split");
             assert_eq!(plan.is_some(), cold.is_some(), "{name}");
         }
     }
@@ -682,34 +682,38 @@ pub extern "C" fn main() -> i32 {
             dir: "/do-demo/",
             root,
             files: &files,
-            edition: edition::PackageEdition::of_manifest(EDITION).expect("blaze edition"),
+            edition: crate::must_ok(edition::PackageEdition::of_manifest(EDITION), "blaze edition"),
             panic: Panic::Abort,
         };
-        let inputs = Inputs::new(&user, &tc).expect("inputs");
+        let inputs = crate::must_ok(Inputs::new(&user, &tc), "inputs");
         let crates = inputs.crates();
-        let names = inputs.resolve(&crates, blaze_own::testing::bump()).expect("resolve names");
+        let names = crate::must_ok(inputs.resolve(&crates, blaze_own::testing::bump()), "resolve names");
         let sources = [SourceFile { path: "src/main.rs", text: DO_WORKFLOW_PROGRAM }];
 
         // 1. Check via `ProjectWorld`: zero diagnostics and zero `local-borrow-across-do` findings.
-        let check_frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("check frame");
-        let mut world = ProjectWorld::new(&names, &check_frame, &sources, alloc).expect("project world");
-        let wf_lib_key = names
-            .items(0)
-            .find_map(|(k, _, _)| (names.item_text(k)?.name == Some("workflow")).then_some(k))
-            .expect("workflow item");
+        let check_frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "check frame");
+        let mut world = crate::must_ok(ProjectWorld::new(&names, &check_frame, &sources, alloc), "project world");
+        let wf_lib_key = crate::must_some(
+            names
+                .items(0)
+                .find_map(|(k, _, _)| (names.item_text(k)?.name == Some("workflow")).then_some(k)),
+            "workflow item",
+        );
         let verdict = world.check(BodyRef::Free(wf_lib_key), alloc);
         assert!(verdict.is_clean(), "workflow must typecheck clean: {verdict:?}");
         assert!(verdict.undecided.is_empty(), "workflow must have no undecided items: {verdict:?}");
         assert!(verdict.findings.is_empty(), "workflow must have zero typed lint findings: {verdict:?}");
 
         // 2. Build via `Front2Program` and verify `checked.suspends == true` and zero findings.
-        let prog_frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("program frame");
-        let mut program = Front2Program::new(&names, &prog_frame, &sources, alloc).expect("front2 program");
-        let checked = program.check_all().expect("check_all");
-        let wf_idx = (0..program.fn_count())
-            .find(|&i| path_matches(program.function(i).expect("function in program").path, "workflow"))
-            .expect("workflow row in Front2Program");
-        let wf_checked = checked[wf_idx].as_ref().expect("workflow checked record");
+        let prog_frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "program frame");
+        let mut program = crate::must_ok(Front2Program::new(&names, &prog_frame, &sources, alloc), "front2 program");
+        let checked = crate::must_ok(program.check_all(), "check_all");
+        let wf_idx = crate::must_some(
+            (0..program.fn_count())
+                .find(|&i| path_matches(crate::must_some(program.function(i), "function in program").path, "workflow")),
+            "workflow row in Front2Program",
+        );
+        let wf_checked = crate::must_some(checked[wf_idx].as_ref(), "workflow checked record");
         assert!(wf_checked.suspends, "`.do` workflow must mark checked.suspends == true");
         assert!(wf_checked.diags.is_empty(), "workflow diagnostics must be empty: {:?}", wf_checked.diags);
         assert!(
@@ -718,9 +722,9 @@ pub extern "C" fn main() -> i32 {
             wf_checked.findings,
         );
 
-        let (body, _) = program.function(wf_idx).expect("function in program").body.expect("workflow body");
+        let (body, _) = crate::must_some(crate::must_some(program.function(wf_idx), "function in program").body, "workflow body");
         let view = body.view(program.body_types(wf_idx));
-        let sig = program.sig(wf_idx).expect("function signature");
+        let sig = crate::must_some(program.sig(wf_idx), "function signature");
         let adts = ProgramAdts(&program);
 
         // 3. Lower real parsed/lowered/typechecked body to pre-split LIR with 2 `Op::Suspend`s.
@@ -728,7 +732,7 @@ pub extern "C" fn main() -> i32 {
         let mut subst = Subst { args: &[], ground: &mut ground, scratch: alloc };
         let (pre_func, shape) = build_do_machine_body(&view, wf_checked, &sig, &mut subst, &adts, 2, alloc)
             .unwrap_or_else(|e| panic!("build_do_machine_body failed: {e}"));
-        blaze_lir::verify(pre_func.view()).expect("pre-split `.do` body must verify");
+        crate::must_ok(blaze_lir::verify(pre_func.view()), "pre-split `.do` body must verify");
         let suspend_count = (0..pre_func.view().len()).filter(|&i| pre_func.view().op(i) == Op::Suspend).count();
         assert_eq!(suspend_count, 2, "expected 2 Op::Suspend ops in pre-split LIR");
         assert_eq!(shape.state_param, 0);
@@ -746,8 +750,8 @@ pub extern "C" fn main() -> i32 {
             "zero-Pin machine must not pin stack slots in state: {:?}",
             split.layout.fields,
         );
-        blaze_lir::verify(split.step.view()).expect("split step function must verify");
-        blaze_lir::verify(split.on_cancel.view()).expect("split on_cancel function must verify");
+        crate::must_ok(blaze_lir::verify(split.step.view()), "split step function must verify");
+        crate::must_ok(blaze_lir::verify(split.on_cancel.view()), "split on_cancel function must verify");
         let expected_edges = [
             MachineEdge { from_point: None, to_point: None, kind: MachineEdgeKind::Cancel },
             MachineEdge { from_point: None, to_point: Some(0), kind: MachineEdgeKind::Suspend },
@@ -761,27 +765,30 @@ pub extern "C" fn main() -> i32 {
         // 5. Enforce `#[blaze::max_state_bytes]` ceiling via `split_machine_bounded`.
         let state_size = split.layout.size;
         assert!(state_size > 0, "suspended workflow state must have non-zero size");
-        let exact = split_machine_bounded(
-            pre_func.view(),
-            shape,
-            MachineBudget::max_bytes(state_size),
-            MachinePlant::None,
-            alloc,
-        )
-        .expect("exact state_size budget must pass");
+        let exact = crate::must_ok(
+            split_machine_bounded(
+                pre_func.view(),
+                shape,
+                MachineBudget::max_bytes(state_size),
+                MachinePlant::None,
+                alloc,
+            ),
+            "exact state_size budget must pass",
+        );
         assert_eq!(exact.layout.size, state_size);
         assert!(exact.graph.zero_pin_proven);
 
         let tight = state_size - 1;
-        let err = split_machine_bounded(
-            pre_func.view(),
-            shape,
-            MachineBudget::max_bytes(tight),
-            MachinePlant::None,
-            alloc,
-        )
-        .err()
-        .expect("budget smaller than actual state size must fail with StateSizeExceeded");
+        let err = crate::must_err(
+            split_machine_bounded(
+                pre_func.view(),
+                shape,
+                MachineBudget::max_bytes(tight),
+                MachinePlant::None,
+                alloc,
+            ),
+            "budget smaller than actual state size must fail with StateSizeExceeded",
+        );
         match err {
             MachineError::StateSizeExceeded { actual, max, largest_field_size } => {
                 assert_eq!(actual, state_size);
@@ -803,21 +810,23 @@ pub extern "C" fn main() -> i32 {
             dir: "/do-bad/",
             root,
             files: &files,
-            edition: edition::PackageEdition::of_manifest(EDITION).expect("blaze edition"),
+            edition: crate::must_ok(edition::PackageEdition::of_manifest(EDITION), "blaze edition"),
             panic: Panic::Abort,
         };
-        let inputs = Inputs::new(&user, &tc).expect("inputs");
+        let inputs = crate::must_ok(Inputs::new(&user, &tc), "inputs");
         let crates = inputs.crates();
-        let names = inputs.resolve(&crates, blaze_own::testing::bump()).expect("resolve names");
+        let names = crate::must_ok(inputs.resolve(&crates, blaze_own::testing::bump()), "resolve names");
         let sources = [SourceFile { path: "src/main.rs", text: BAD_BORROW_DO_PROGRAM }];
 
         // 1. Check via `ProjectWorld`: `local-borrow-across-do` finding is reported.
-        let check_frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("check frame");
-        let mut world = ProjectWorld::new(&names, &check_frame, &sources, alloc).expect("project world");
-        let bad_lib_key = names
-            .items(0)
-            .find_map(|(k, _, _)| (names.item_text(k)?.name == Some("bad")).then_some(k))
-            .expect("bad item");
+        let check_frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "check frame");
+        let mut world = crate::must_ok(ProjectWorld::new(&names, &check_frame, &sources, alloc), "project world");
+        let bad_lib_key = crate::must_some(
+            names
+                .items(0)
+                .find_map(|(k, _, _)| (names.item_text(k)?.name == Some("bad")).then_some(k)),
+            "bad item",
+        );
         let verdict = world.check(BodyRef::Free(bad_lib_key), alloc);
         assert!(verdict.is_clean(), "bad should finish typecheck with a typed lint finding: {verdict:?}");
         assert_eq!(verdict.findings.len(), 1, "expected 1 local-borrow-across-do finding: {:?}", verdict.findings);
@@ -829,13 +838,15 @@ pub extern "C" fn main() -> i32 {
         );
 
         // 2. Also verify the underlying `TypedFinding::LocalBorrowAcrossDo` record on `Checked`.
-        let prog_frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("program frame");
-        let mut program = Front2Program::new(&names, &prog_frame, &sources, alloc).expect("front2 program");
-        let checked = program.check_all().expect("check_all");
-        let bad_idx = (0..program.fn_count())
-            .find(|&i| path_matches(program.function(i).expect("function in program").path, "bad"))
-            .expect("bad row in Front2Program");
-        let bad_checked = checked[bad_idx].as_ref().expect("bad checked record");
+        let prog_frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "program frame");
+        let mut program = crate::must_ok(Front2Program::new(&names, &prog_frame, &sources, alloc), "front2 program");
+        let checked = crate::must_ok(program.check_all(), "check_all");
+        let bad_idx = crate::must_some(
+            (0..program.fn_count())
+                .find(|&i| path_matches(crate::must_some(program.function(i), "function in program").path, "bad")),
+            "bad row in Front2Program",
+        );
+        let bad_checked = crate::must_some(checked[bad_idx].as_ref(), "bad checked record");
         assert!(bad_checked.suspends, "bad must mark checked.suspends == true");
         assert_eq!(bad_checked.findings.len(), 1, "expected 1 TypedFinding: {:?}", bad_checked.findings);
         assert!(
@@ -971,16 +982,16 @@ pub extern "C" fn main() -> i32 {
             dir: "/do-budget/",
             root,
             files: &files,
-            edition: edition::PackageEdition::of_manifest(EDITION).expect("blaze edition"),
+            edition: crate::must_ok(edition::PackageEdition::of_manifest(EDITION), "blaze edition"),
             panic: Panic::Abort,
         };
-        let inputs = Inputs::new(&user, &tc).expect("inputs");
+        let inputs = crate::must_ok(Inputs::new(&user, &tc), "inputs");
         let crates = inputs.crates();
-        let names = inputs.resolve(&crates, blaze_own::testing::bump()).expect("resolve names");
+        let names = crate::must_ok(inputs.resolve(&crates, blaze_own::testing::bump()), "resolve names");
         let sources = [SourceFile { path: "src/main.rs", text: MAX_STATE_BYTES_PROGRAM }];
 
-        let check_frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("check frame");
-        let mut world = ProjectWorld::new(&names, &check_frame, &sources, alloc).expect("project world");
+        let check_frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "check frame");
+        let mut world = crate::must_ok(ProjectWorld::new(&names, &check_frame, &sources, alloc), "project world");
         for fn_name in ["pure_add", "bounded_workflow"] {
             let key = names
                 .items(0)
@@ -992,28 +1003,28 @@ pub extern "C" fn main() -> i32 {
             assert!(verdict.findings.is_empty(), "`{fn_name}` must have zero findings: {verdict:?}");
         }
 
-        let prog_frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("program frame");
-        let mut program = Front2Program::new(&names, &prog_frame, &sources, alloc).expect("front2 program");
-        let checked = program.check_all().expect("check_all");
+        let prog_frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "program frame");
+        let mut program = crate::must_ok(Front2Program::new(&names, &prog_frame, &sources, alloc), "front2 program");
+        let checked = crate::must_ok(program.check_all(), "check_all");
 
         let find_fn = |name: &str| {
             (0..program.fn_count())
-                .find(|&i| path_matches(program.function(i).expect("function in program").path, name))
+                .find(|&i| path_matches(crate::must_some(program.function(i), "function in program").path, name))
                 .unwrap_or_else(|| panic!("missing `{name}` in Front2Program"))
         };
 
         let pure_idx = find_fn("pure_add");
-        let pure_checked = checked[pure_idx].as_ref().expect("pure_add checked record");
-        let (pure_body, _) = program.function(pure_idx).expect("function in program").body.expect("pure_add body");
+        let pure_checked = crate::must_some(checked[pure_idx].as_ref(), "pure_add checked record");
+        let (pure_body, _) = crate::must_some(crate::must_some(program.function(pure_idx), "function in program").body, "pure_add body");
         let pure_view = pure_body.view(program.body_types(pure_idx));
         assert!(!pure_checked.suspends, "pure fn must not mark checked.suspends");
         assert!(!has_do_exprs(&pure_view), "pure fn must report has_do_exprs == false");
 
         let wf_idx = find_fn("bounded_workflow");
-        let wf_checked = checked[wf_idx].as_ref().expect("bounded_workflow checked record");
-        let (wf_body, _) = program.function(wf_idx).expect("function in program").body.expect("bounded_workflow body");
+        let wf_checked = crate::must_some(checked[wf_idx].as_ref(), "bounded_workflow checked record");
+        let (wf_body, _) = crate::must_some(crate::must_some(program.function(wf_idx), "function in program").body, "bounded_workflow body");
         let wf_view = wf_body.view(program.body_types(wf_idx));
-        let wf_sig = program.sig(wf_idx).expect("function signature");
+        let wf_sig = crate::must_some(program.sig(wf_idx), "function signature");
         let adts = ProgramAdts(&program);
         assert!(wf_checked.suspends, "`.do` workflow must mark checked.suspends == true");
         assert!(has_do_exprs(&wf_view), "`.do` workflow must report has_do_exprs == true");
@@ -1055,18 +1066,19 @@ pub extern "C" fn main() -> i32 {
         let tight = state_size - 1;
         let mut ground_tight = PortableTys::new_in(alloc);
         let mut subst_tight = Subst { args: &[], ground: &mut ground_tight, scratch: alloc };
-        let err = split_do_machine_body_bounded(
-            &wf_view,
-            wf_checked,
-            &wf_sig,
-            &mut subst_tight,
-            &adts,
-            1,
-            MachineBudget::max_bytes(tight),
-            alloc,
-        )
-        .err()
-        .expect("budget - 1 must fail with DoMachineError::Machine(MachineError::StateSizeExceeded)");
+        let err = crate::must_err(
+            split_do_machine_body_bounded(
+                &wf_view,
+                wf_checked,
+                &wf_sig,
+                &mut subst_tight,
+                &adts,
+                1,
+                MachineBudget::max_bytes(tight),
+                alloc,
+            ),
+            "budget - 1 must fail with DoMachineError::Machine(MachineError::StateSizeExceeded)",
+        );
         match err {
             DoMachineError::Machine(MachineError::StateSizeExceeded { actual, max, largest_field_size }) => {
                 assert_eq!(actual, state_size);
@@ -1088,38 +1100,42 @@ pub extern "C" fn main() -> i32 {
             dir: "/defer-do/",
             root,
             files: &files,
-            edition: edition::PackageEdition::of_manifest(EDITION).expect("blaze edition"),
+            edition: crate::must_ok(edition::PackageEdition::of_manifest(EDITION), "blaze edition"),
             panic: Panic::Abort,
         };
-        let inputs = Inputs::new(&user, &tc).expect("inputs");
+        let inputs = crate::must_ok(Inputs::new(&user, &tc), "inputs");
         let crates = inputs.crates();
-        let names = inputs.resolve(&crates, blaze_own::testing::bump()).expect("resolve names");
+        let names = crate::must_ok(inputs.resolve(&crates, blaze_own::testing::bump()), "resolve names");
         let sources = [SourceFile { path: "src/main.rs", text: DEFER_DO_PROGRAM }];
 
-        let check_frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("check frame");
-        let mut world = ProjectWorld::new(&names, &check_frame, &sources, alloc).expect("project world");
-        let wf_key = names
-            .items(0)
-            .find_map(|(k, _, _)| (names.item_text(k)?.name == Some("deferred_workflow")).then_some(k))
-            .expect("deferred_workflow item");
+        let check_frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "check frame");
+        let mut world = crate::must_ok(ProjectWorld::new(&names, &check_frame, &sources, alloc), "project world");
+        let wf_key = crate::must_some(
+            names
+                .items(0)
+                .find_map(|(k, _, _)| (names.item_text(k)?.name == Some("deferred_workflow")).then_some(k)),
+            "deferred_workflow item",
+        );
         let verdict = world.check(BodyRef::Free(wf_key), alloc);
         assert!(verdict.is_clean(), "deferred_workflow must typecheck clean: {verdict:?}");
         assert!(verdict.undecided.is_empty(), "deferred_workflow must have no undecided items: {verdict:?}");
         assert!(verdict.findings.is_empty(), "deferred_workflow must have zero findings: {verdict:?}");
 
-        let prog_frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("program frame");
-        let mut program = Front2Program::new(&names, &prog_frame, &sources, alloc).expect("front2 program");
-        let checked = program.check_all().expect("check_all");
-        let wf_idx = (0..program.fn_count())
-            .find(|&i| path_matches(program.function(i).expect("function in program").path, "deferred_workflow"))
-            .expect("deferred_workflow row in Front2Program");
-        let wf_checked = checked[wf_idx].as_ref().expect("deferred_workflow checked record");
+        let prog_frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "program frame");
+        let mut program = crate::must_ok(Front2Program::new(&names, &prog_frame, &sources, alloc), "front2 program");
+        let checked = crate::must_ok(program.check_all(), "check_all");
+        let wf_idx = crate::must_some(
+            (0..program.fn_count())
+                .find(|&i| path_matches(crate::must_some(program.function(i), "function in program").path, "deferred_workflow")),
+            "deferred_workflow row in Front2Program",
+        );
+        let wf_checked = crate::must_some(checked[wf_idx].as_ref(), "deferred_workflow checked record");
         assert!(wf_checked.suspends, "deferred_workflow must mark checked.suspends == true");
 
-        let (body, _) = program.function(wf_idx).expect("function in program").body.expect("deferred_workflow body");
+        let (body, _) = crate::must_some(crate::must_some(program.function(wf_idx), "function in program").body, "deferred_workflow body");
         let view = body.view(program.body_types(wf_idx));
         assert!(has_do_exprs(&view), "deferred_workflow must report has_do_exprs == true");
-        let sig = program.sig(wf_idx).expect("function signature");
+        let sig = crate::must_some(program.sig(wf_idx), "function signature");
         let adts = ProgramAdts(&program);
 
         // 1. Build pre-split LIR and confirm 2 suspend points and bounded grace_max_steps == 2.
@@ -1127,7 +1143,7 @@ pub extern "C" fn main() -> i32 {
         let mut subst_pre = Subst { args: &[], ground: &mut ground_pre, scratch: alloc };
         let (pre_func, shape) = build_do_machine_body(&view, wf_checked, &sig, &mut subst_pre, &adts, 2, alloc)
             .unwrap_or_else(|e| panic!("build_do_machine_body failed: {e}"));
-        blaze_lir::verify(pre_func.view()).expect("pre-split deferred `.do` body must verify");
+        crate::must_ok(blaze_lir::verify(pre_func.view()), "pre-split deferred `.do` body must verify");
         let suspend_count = (0..pre_func.view().len()).filter(|&i| pre_func.view().op(i) == Op::Suspend).count();
         assert_eq!(suspend_count, 2, "expected 2 Op::Suspend ops in nested defer `.do` workflow");
         assert_eq!(shape.grace_max_steps, 2);
@@ -1160,8 +1176,8 @@ pub extern "C" fn main() -> i32 {
             "entry state must have an unresumed Cancel edge: {:?}",
             split.graph.edges,
         );
-        blaze_lir::verify(split.step.view()).expect("split step function must verify");
-        blaze_lir::verify(split.on_cancel.view()).expect("split on_cancel function must verify");
+        crate::must_ok(blaze_lir::verify(split.step.view()), "split step function must verify");
+        crate::must_ok(blaze_lir::verify(split.on_cancel.view()), "split on_cancel function must verify");
 
         // 3. Project the lowered transition summary + LIFO defer cleanup chain into `MachineGraph`
         //    and prove bounded cancellation termination within `shape.grace_max_steps` (2 steps:
@@ -1177,11 +1193,11 @@ pub extern "C" fn main() -> i32 {
         for edge in &split.graph.edges {
             let from = match edge.from_point {
                 None => StateId(0),
-                Some(p) => StateId(u16::try_from(p + 1).expect("point fits u16")),
+                Some(p) => StateId(crate::must_ok(u16::try_from(p + 1), "point fits u16")),
             };
             let (kind, label) = match (edge.kind, edge.from_point, edge.to_point) {
                 (MachineEdgeKind::Suspend, _, Some(to)) => {
-                    (EdgeKind::Ask { to: StateId(u16::try_from(to + 1).expect("point fits u16")) }, "do_suspend")
+                    (EdgeKind::Ask { to: StateId(crate::must_ok(u16::try_from(to + 1), "point fits u16")) }, "do_suspend")
                 }
                 (MachineEdgeKind::Return, _, None) => (EdgeKind::Done, "normal_exit_lifo_defers"),
                 (MachineEdgeKind::Cancel, None, None) => (EdgeKind::Abandon, "cancel_unresumed"),
@@ -1233,14 +1249,16 @@ pub extern "C" fn main() -> i32 {
             split_machine_bounded(pre_func.view(), shape, tight_budget, MachinePlant::None, alloc),
             Err(MachineError::StateSizeExceeded { .. }),
         ));
-        let bypassed = split_machine_bounded(
-            pre_func.view(),
-            shape,
-            tight_budget,
-            MachinePlant::SkipStateSizeCheck,
-            alloc,
-        )
-        .expect("SkipStateSizeCheck plant must bypass tight budget");
+        let bypassed = crate::must_ok(
+            split_machine_bounded(
+                pre_func.view(),
+                shape,
+                tight_budget,
+                MachinePlant::SkipStateSizeCheck,
+                alloc,
+            ),
+            "SkipStateSizeCheck plant must bypass tight budget",
+        );
         assert_eq!(bypassed.layout.size, split.layout.size);
 
         // (b) Both suspend points plus terminal return emit explicit tag stores in `step`, and both
@@ -1250,8 +1268,8 @@ pub extern "C" fn main() -> i32 {
             clean_tag_stores >= 3,
             "two suspend points + terminal return must emit >= 3 tag stores (got {clean_tag_stores})",
         );
-        blaze_lir::verify(split.step.view()).expect("split.step must verify cleanly");
-        blaze_lir::verify(split.on_cancel.view()).expect("split.on_cancel must verify cleanly");
+        crate::must_ok(blaze_lir::verify(split.step.view()), "split.step must verify cleanly");
+        crate::must_ok(blaze_lir::verify(split.on_cancel.view()), "split.on_cancel must verify cleanly");
     }
 
     /// Real `#![no_core]` Rust source containing a pure function and a suspending `.do` function used
@@ -1339,42 +1357,42 @@ pub extern "C" fn main() -> i32 {
             dir: "/effect-poly/",
             root,
             files: &files,
-            edition: edition::PackageEdition::of_manifest(EDITION).expect("blaze edition"),
+            edition: crate::must_ok(edition::PackageEdition::of_manifest(EDITION), "blaze edition"),
             panic: Panic::Abort,
         };
-        let inputs = Inputs::new(&user, &tc).expect("inputs");
+        let inputs = crate::must_ok(Inputs::new(&user, &tc), "inputs");
         let crates = inputs.crates();
-        let names = inputs.resolve(&crates, blaze_own::testing::bump()).expect("resolve names");
+        let names = crate::must_ok(inputs.resolve(&crates, blaze_own::testing::bump()), "resolve names");
         let sources = [SourceFile { path: "src/main.rs", text: EFFECT_POLY_PROGRAM }];
 
-        let prog_frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("program frame");
-        let mut program = Front2Program::new(&names, &prog_frame, &sources, alloc).expect("front2 program");
-        let checked = program.check_all().expect("check_all");
+        let prog_frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "program frame");
+        let mut program = crate::must_ok(Front2Program::new(&names, &prog_frame, &sources, alloc), "front2 program");
+        let checked = crate::must_ok(program.check_all(), "check_all");
 
         let find_fn = |name: &str| {
             (0..program.fn_count())
-                .find(|&i| path_matches(program.function(i).expect("function in program").path, name))
+                .find(|&i| path_matches(crate::must_some(program.function(i), "function in program").path, name))
                 .unwrap_or_else(|| panic!("missing `{name}` in Front2Program"))
         };
 
         // 1. Real pure body: zero `.do` expressions -> `EffectSet::PURE` -> `LoweringMode::PlainFn`.
         let pure_idx = find_fn("pure_step");
-        let pure_checked = checked[pure_idx].as_ref().expect("pure_step checked record");
+        let pure_checked = crate::must_some(checked[pure_idx].as_ref(), "pure_step checked record");
         assert!(pure_checked.diags.is_empty(), "pure_step diags: {:?}", pure_checked.diags);
         assert!(!pure_checked.suspends, "pure_step must not mark checked.suspends");
-        let (pure_body, _) = program.function(pure_idx).expect("function in program").body.expect("pure_step body");
+        let (pure_body, _) = crate::must_some(crate::must_some(program.function(pure_idx), "function in program").body, "pure_step body");
         let pure_view = pure_body.view(program.body_types(pure_idx));
         assert!(!has_do_exprs(&pure_view), "pure_step must report has_do_exprs == false");
 
         // 2. Real `.do` body: has `.do` expression -> `EffectSet::SUSPEND` -> `LoweringMode::MachineCoroutine`.
         let do_idx = find_fn("suspending_step");
-        let do_checked = checked[do_idx].as_ref().expect("suspending_step checked record");
+        let do_checked = crate::must_some(checked[do_idx].as_ref(), "suspending_step checked record");
         assert!(do_checked.diags.is_empty(), "suspending_step diags: {:?}", do_checked.diags);
         assert!(do_checked.suspends, "suspending_step must mark checked.suspends == true");
-        let (do_body, _) = program.function(do_idx).expect("function in program").body.expect("suspending_step body");
+        let (do_body, _) = crate::must_some(crate::must_some(program.function(do_idx), "function in program").body, "suspending_step body");
         let do_view = do_body.view(program.body_types(do_idx));
         assert!(has_do_exprs(&do_view), "suspending_step must report has_do_exprs == true");
-        let do_sig = program.sig(do_idx).expect("function signature");
+        let do_sig = crate::must_some(program.sig(do_idx), "function signature");
         let adts = ProgramAdts(&program);
 
         let mut ground = PortableTys::new_in(alloc);
@@ -1465,16 +1483,16 @@ pub extern "C" fn main() -> i32 {
             dir: "/sans-io-policy/",
             root,
             files: &files,
-            edition: edition::PackageEdition::of_manifest(EDITION).expect("blaze edition"),
+            edition: crate::must_ok(edition::PackageEdition::of_manifest(EDITION), "blaze edition"),
             panic: Panic::Abort,
         };
-        let inputs = Inputs::new(&user, &tc).expect("inputs");
+        let inputs = crate::must_ok(Inputs::new(&user, &tc), "inputs");
         let crates = inputs.crates();
-        let names = inputs.resolve(&crates, blaze_own::testing::bump()).expect("resolve names");
+        let names = crate::must_ok(inputs.resolve(&crates, blaze_own::testing::bump()), "resolve names");
         let sources = [SourceFile { path: "src/main.rs", text: SANS_IO_SYSCALLS_PROGRAM }];
 
-        let check_frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("check frame");
-        let mut world = ProjectWorld::new(&names, &check_frame, &sources, alloc).expect("project world");
+        let check_frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "check frame");
+        let mut world = crate::must_ok(ProjectWorld::new(&names, &check_frame, &sources, alloc), "project world");
         for fn_name in ["pure_core", "fs_clock_driver"] {
             let key = names
                 .items(0)
@@ -1486,22 +1504,22 @@ pub extern "C" fn main() -> i32 {
             assert!(verdict.findings.is_empty(), "`{fn_name}` must have zero findings: {verdict:?}");
         }
 
-        let prog_frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("program frame");
-        let mut program = Front2Program::new(&names, &prog_frame, &sources, alloc).expect("front2 program");
-        let checked = program.check_all().expect("check_all");
+        let prog_frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "program frame");
+        let mut program = crate::must_ok(Front2Program::new(&names, &prog_frame, &sources, alloc), "front2 program");
+        let checked = crate::must_ok(program.check_all(), "check_all");
 
         let find_fn = |name: &str| {
             (0..program.fn_count())
-                .find(|&i| path_matches(program.function(i).expect("function in program").path, name))
+                .find(|&i| path_matches(crate::must_some(program.function(i), "function in program").path, name))
                 .unwrap_or_else(|| panic!("missing `{name}` in Front2Program"))
         };
 
         let pure_idx = find_fn("pure_core");
         let driver_idx = find_fn("fs_clock_driver");
-        let pure_key = program.function(pure_idx).expect("function in program").key;
-        let driver_key = program.function(driver_idx).expect("function in program").key;
-        assert!(checked[pure_idx].as_ref().expect("pure_core checked").diags.is_empty());
-        assert!(checked[driver_idx].as_ref().expect("fs_clock_driver checked").diags.is_empty());
+        let pure_key = crate::must_some(program.function(pure_idx), "function in program").key;
+        let driver_key = crate::must_some(program.function(driver_idx), "function in program").key;
+        assert!(crate::must_some(checked[pure_idx].as_ref(), "pure_core checked").diags.is_empty());
+        assert!(crate::must_some(checked[driver_idx].as_ref(), "fs_clock_driver checked").diags.is_empty());
 
         // 3. Enforce `#![blaze::sans_io]` via `check_sans_io_effects`: pure computation passes, while
         //    `SyscallSet::NET` and `EffectSet::SUSPEND` are refused.
@@ -1530,8 +1548,8 @@ pub extern "C" fn main() -> i32 {
 
         // 4. Enforce `#[blaze::syscalls(fs, clock)]` via `check_body_syscall_policy`: accepts
         //    `FS | CLOCK` and refuses `PROC`.
-        let fs = SyscallSet::from_word("fs").expect("`fs` syscall domain");
-        let clock = SyscallSet::from_word("clock").expect("`clock` syscall domain");
+        let fs = crate::must_some(SyscallSet::from_word("fs"), "`fs` syscall domain");
+        let clock = crate::must_some(SyscallSet::from_word("clock"), "`clock` syscall domain");
         assert_eq!(fs, SyscallSet::FS);
         assert_eq!(clock, SyscallSet::CLOCK);
         let allowed = fs.union(clock);
@@ -1640,20 +1658,22 @@ pub extern "C" fn main() -> i32 {
                 dir: "/sans-io-do-bad/",
                 root,
                 files: &files,
-                edition: edition::PackageEdition::of_manifest(EDITION).expect("blaze edition"),
+                edition: crate::must_ok(edition::PackageEdition::of_manifest(EDITION), "blaze edition"),
                 panic: Panic::Abort,
             };
-            let inputs = Inputs::new(&user, &tc).expect("inputs");
+            let inputs = crate::must_ok(Inputs::new(&user, &tc), "inputs");
             let crates = inputs.crates();
-            let names = inputs.resolve(&crates, blaze_own::testing::bump()).expect("resolve names");
+            let names = crate::must_ok(inputs.resolve(&crates, blaze_own::testing::bump()), "resolve names");
             let sources = [SourceFile { path: "src/main.rs", text: BAD_SANS_IO_DO_PROGRAM }];
 
-            let check_frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("check frame");
-            let mut world = ProjectWorld::new(&names, &check_frame, &sources, alloc).expect("project world");
-            let bad_lib_key = names
-                .items(0)
-                .find_map(|(k, _, _)| (names.item_text(k)?.name == Some("bad_core")).then_some(k))
-                .expect("bad_core item");
+            let check_frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "check frame");
+            let mut world = crate::must_ok(ProjectWorld::new(&names, &check_frame, &sources, alloc), "project world");
+            let bad_lib_key = crate::must_some(
+                names
+                    .items(0)
+                    .find_map(|(k, _, _)| (names.item_text(k)?.name == Some("bad_core")).then_some(k)),
+                "bad_core item",
+            );
             let verdict = world.check(BodyRef::Free(bad_lib_key), alloc);
             assert!(verdict.is_clean(), "bad_core should finish typecheck with a typed lint finding: {verdict:?}");
             assert_eq!(verdict.findings.len(), 1, "expected 1 suspend-in-sans-io finding: {:?}", verdict.findings);
@@ -1664,13 +1684,15 @@ pub extern "C" fn main() -> i32 {
                 verdict.findings[0].text,
             );
 
-            let prog_frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("program frame");
-            let mut program = Front2Program::new(&names, &prog_frame, &sources, alloc).expect("front2 program");
-            let checked = program.check_all().expect("check_all");
-            let bad_idx = (0..program.fn_count())
-                .find(|&i| path_matches(program.function(i).expect("function in program").path, "bad_core"))
-                .expect("bad_core row in Front2Program");
-            let bad_checked = checked[bad_idx].as_ref().expect("bad_core checked record");
+            let prog_frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "program frame");
+            let mut program = crate::must_ok(Front2Program::new(&names, &prog_frame, &sources, alloc), "front2 program");
+            let checked = crate::must_ok(program.check_all(), "check_all");
+            let bad_idx = crate::must_some(
+                (0..program.fn_count())
+                    .find(|&i| path_matches(crate::must_some(program.function(i), "function in program").path, "bad_core")),
+                "bad_core row in Front2Program",
+            );
+            let bad_checked = crate::must_some(checked[bad_idx].as_ref(), "bad_core checked record");
             assert!(bad_checked.suspends, "bad_core must mark checked.suspends == true");
             assert_eq!(bad_checked.findings.len(), 1, "expected 1 TypedFinding: {:?}", bad_checked.findings);
             assert_eq!(bad_checked.findings[0].lint(), "suspend-in-sans-io");
@@ -1691,31 +1713,35 @@ pub extern "C" fn main() -> i32 {
                 dir: "/sans-io-do-ok/",
                 root,
                 files: &files,
-                edition: edition::PackageEdition::of_manifest(EDITION).expect("blaze edition"),
+                edition: crate::must_ok(edition::PackageEdition::of_manifest(EDITION), "blaze edition"),
                 panic: Panic::Abort,
             };
-            let inputs = Inputs::new(&user, &tc).expect("inputs");
+            let inputs = crate::must_ok(Inputs::new(&user, &tc), "inputs");
             let crates = inputs.crates();
-            let names = inputs.resolve(&crates, blaze_own::testing::bump()).expect("resolve names");
+            let names = crate::must_ok(inputs.resolve(&crates, blaze_own::testing::bump()), "resolve names");
             let sources = [SourceFile { path: "src/main.rs", text: OK_DRIVER_DO_PROGRAM }];
 
-            let check_frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("check frame");
-            let mut world = ProjectWorld::new(&names, &check_frame, &sources, alloc).expect("project world");
-            let ok_lib_key = names
-                .items(0)
-                .find_map(|(k, _, _)| (names.item_text(k)?.name == Some("bad_core")).then_some(k))
-                .expect("bad_core item");
+            let check_frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "check frame");
+            let mut world = crate::must_ok(ProjectWorld::new(&names, &check_frame, &sources, alloc), "project world");
+            let ok_lib_key = crate::must_some(
+                names
+                    .items(0)
+                    .find_map(|(k, _, _)| (names.item_text(k)?.name == Some("bad_core")).then_some(k)),
+                "bad_core item",
+            );
             let verdict = world.check(BodyRef::Free(ok_lib_key), alloc);
             assert!(verdict.is_clean(), "driver `.do` must typecheck clean: {verdict:?}");
             assert!(verdict.findings.is_empty(), "driver `.do` must emit 0 findings: {:?}", verdict.findings);
 
-            let prog_frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("program frame");
-            let mut program = Front2Program::new(&names, &prog_frame, &sources, alloc).expect("front2 program");
-            let checked = program.check_all().expect("check_all");
-            let ok_idx = (0..program.fn_count())
-                .find(|&i| path_matches(program.function(i).expect("function in program").path, "bad_core"))
-                .expect("bad_core row in Front2Program");
-            let ok_checked = checked[ok_idx].as_ref().expect("bad_core checked record");
+            let prog_frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "program frame");
+            let mut program = crate::must_ok(Front2Program::new(&names, &prog_frame, &sources, alloc), "front2 program");
+            let checked = crate::must_ok(program.check_all(), "check_all");
+            let ok_idx = crate::must_some(
+                (0..program.fn_count())
+                    .find(|&i| path_matches(crate::must_some(program.function(i), "function in program").path, "bad_core")),
+                "bad_core row in Front2Program",
+            );
+            let ok_checked = crate::must_some(checked[ok_idx].as_ref(), "bad_core checked record");
             assert!(ok_checked.suspends, "driver `.do` must mark checked.suspends == true");
             assert!(ok_checked.findings.is_empty(), "driver `.do` must emit 0 TypedFindings: {:?}", ok_checked.findings);
         }

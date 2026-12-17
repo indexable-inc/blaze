@@ -44,7 +44,7 @@ const ONE_LINK: &str = "#[link(name = \"z\")]\nextern \"C\" { fn deflate(); }\n\
 #[test]
 fn a_links_table_holds_link_z_and_a_no_mangle_export() {
     // The test's one allocator, made at its top: a frame, its memory from the OS.
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the test's frame");
+    let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "the test's frame");
     let erased = blaze_own::Erased::new(&frame);
     let bump = erased.bump();
     let alloc = bump.alloc();
@@ -73,7 +73,7 @@ fn a_links_table_holds_link_z_and_a_no_mangle_export() {
 #[test]
 fn a_private_no_mangle_fn_moves_the_table_a_body_edit_does_not() {
     // The test's one allocator, made at its top: a frame, its memory from the OS.
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the test's frame");
+    let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "the test's frame");
     let erased = blaze_own::Erased::new(&frame);
     let bump = erased.bump();
     let alloc = bump.alloc();
@@ -90,8 +90,8 @@ fn a_private_no_mangle_fn_moves_the_table_a_body_edit_does_not() {
     let moved = table_of(private_export, bump);
     let links = links_of(&moved, alloc);
     let mut exports = links.exports.iter().map(|e| e.name);
-    let hidden = exports.next().expect("the private export is in the table");
-    let callback = exports.next().expect("the public export is in the table");
+    let hidden = crate::must_some(exports.next(), "the private export is in the table");
+    let callback = crate::must_some(exports.next(), "the public export is in the table");
     assert_eq!((hidden, callback, exports.next()), ("hidden", "rust_cb", None));
     assert_ne!(base, table_digest(&moved), "a private #[no_mangle] fn left the table's digest");
     println!("native_links: digest equal after a body edit and a private fn; moved by a private #[no_mangle] fn (exports [{hidden}, {callback}])");
@@ -104,7 +104,7 @@ fn a_private_no_mangle_fn_moves_the_table_a_body_edit_does_not() {
 #[test]
 fn a_program_with_no_c_input_gets_a_system_only_image() {
     // The test's one allocator, made at its top: a frame, its memory from the OS.
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the test's frame");
+    let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "the test's frame");
     let erased = blaze_own::Erased::new(&frame);
     let bump = erased.bump();
     let alloc = bump.alloc();
@@ -136,7 +136,7 @@ fn a_program_with_no_c_input_gets_a_system_only_image() {
 /// inits, and pointer rows, instead of failing with `Write(NotMac)`.
 #[test]
 fn linux_arm64_no_c_input_writes_elf_so() {
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the test's frame");
+    let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "the test's frame");
     let erased = blaze_own::Erased::new(&frame);
     let bump = erased.bump();
     let alloc = bump.alloc();

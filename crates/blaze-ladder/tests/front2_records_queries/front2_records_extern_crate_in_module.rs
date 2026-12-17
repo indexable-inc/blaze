@@ -16,6 +16,7 @@
 //! - `an_alias_through_a_module_s_extern_crate_checks_over_records`: `pub fn f(a: m::A) ->
 //!   m::A` with `type A = d2::T;` in `m`: every body clean over the records, nothing filed.
 
+use crate::test_assert::Must;
 use std::collections::HashMap;
 
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
@@ -121,7 +122,7 @@ fn records(names: &'static Names<'static>) -> &'static Records<'static> {
         crate_names.push(c.name);
         keys.push(c.key);
     }
-    let frame: &'static blaze_mem::Frame = Box::leak(Box::new(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the records reader's frame")));
+    let frame: &'static blaze_mem::Frame = Box::leak(Box::new(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the records reader's frame")));
     let log: &'static Log<'static> = Box::leak(Box::new(Log::new(Vec::leak(crate_names), g)));
     let load: &'static Kept = Box::leak(Box::new(kept));
     Box::leak(Box::new(Records::new(Vec::leak(keys), load, log, frame, g)))
@@ -158,7 +159,7 @@ fn a_module_s_extern_crate_resolves_over_records_as_over_names() {
 fn an_alias_through_a_module_s_extern_crate_checks_over_records() {
     let names = names();
     let records = records(names);
-    let frame: &'static blaze_mem::Frame = Box::leak(Box::new(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the world's frame")));
+    let frame: &'static blaze_mem::Frame = Box::leak(Box::new(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the world's frame")));
     let mut world = ProjectWorld::from_records(records, frame, &[0, 1], a()).unwrap_or_else(|e| panic!("app's world did not start: {e}"));
     let g = a();
     let bodies: Vec<_> = world.bodies(g).iter().map(|(b, _)| *b).collect();

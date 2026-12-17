@@ -12,6 +12,7 @@
 //! a loader that serves an expansion no items record names is refused there.
 
 
+use crate::test_assert::Must;
 use blaze_expand::origin_column::{InputShape, OriginColumn, TextMark, TextOrigin};
 use blaze_expand::{DefSite, Edition, Transparency};
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
@@ -89,7 +90,7 @@ fn origins_of(call: ItemKey, bump: blaze_own::Bump<'static>) -> &'static [u8] {
     for i in 0..MARKS {
         let start = 2 * i;
         let mut module = [0u8; 32];
-        module[..4].copy_from_slice(&(u32::try_from(i).expect("mark index")).to_be_bytes());
+        module[..4].copy_from_slice(&(u32::try_from(i).must("mark index")).to_be_bytes());
         let mark = TextMark {
             site: DefSite { krate: CrateItemKey(ContentId([7; 32])), module: Some(ItemKey(ContentId(module))) },
             transparency: Transparency::SemiOpaque,
@@ -97,10 +98,10 @@ fn origins_of(call: ItemKey, bump: blaze_own::Bump<'static>) -> &'static [u8] {
             local_inner: false,
             hygiene: 0,
         };
-        column.push(start, start + 1, TextOrigin::Def(u32::try_from(i).expect("mark index")), Some(mark)).expect("rows in order");
+        column.push(start, start + 1, TextOrigin::Def(u32::try_from(i).must("mark index")), Some(mark)).must("rows in order");
     }
     let place = CallInText { text: Some(At::File(0)), item: ItemIndex(0), input_start: 0, input_len: 0 };
-    write(call, Some(place), InputShape::Inside, "m", false, &column, bump).expect("the origins' bytes")
+    write(call, Some(place), InputShape::Inside, "m", false, &column, bump).must("the origins' bytes")
 }
 
 /// `ROOT` solved: its names and items records, its root file, and its one macro call with the
@@ -124,9 +125,9 @@ fn solved(bump: blaze_own::Bump<'static>) -> (CrateItemKey, OneExpansion<'static
     let names = resolve_crates(&crates, Sysroot::default(), &Root, &Serial, bump).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     let krate = names.crates()[0];
     let mut made = krate.expansions.iter().filter_map(|(call, e)| e.made.map(|m| (*call, m.text)));
-    let (call, text) = made.next().expect("`m!()` made a text");
+    let (call, text) = made.next().must("`m!()` made a text");
     assert!(made.next().is_none(), "the crate's one macro call is its one expansion");
-    let file = krate.files.first().expect("the crate's root file");
+    let file = krate.files.first().must("the crate's root file");
     let names_bytes = names_record::encode(blaze_own::Arena::of(bump), krate).unwrap_or_else(|e| panic!("the names record: {e:?}"));
     let items_bytes = items_record::encode(krate, alloc).unwrap_or_else(|e| panic!("the items record: {e:?}"));
     let one = OneExpansion {
@@ -144,7 +145,7 @@ fn solved(bump: blaze_own::Bump<'static>) -> (CrateItemKey, OneExpansion<'static
 fn an_expansion_asked_five_hundred_times_is_opened_once() {
     // The test's memory: one frame, handed down (leaked, as the records tests' are, so the
     // records may be `&'static`).
-    let frame: &'static blaze_mem::Frame = Box::leak(Box::new(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the test's frame")));
+    let frame: &'static blaze_mem::Frame = Box::leak(Box::new(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the test's frame")));
     let erased: &'static blaze_own::Erased<&'static blaze_mem::Frame> = Box::leak(Box::new(blaze_own::Erased::new(frame)));
     let bump = erased.bump();
     let alloc: Alloc<'static> = bump.alloc();
@@ -157,13 +158,13 @@ fn an_expansion_asked_five_hundred_times_is_opened_once() {
     let source = records;
     assert_eq!(records.opened().origins, 0, "nothing opened before the first ask");
     for ask in 0..ASKS {
-        let marks = source.text_marks(0, call).unwrap_or_else(|e| panic!("ask {ask}: {e}")).expect("the text keeps a column");
+        let marks = source.text_marks(0, call).unwrap_or_else(|e| panic!("ask {ask}: {e}")).must("the text keeps a column");
         assert_eq!(marks.text, text);
         // The handed-out view reads the mark the column holds (a row's, by its index).
         let row = ask * (MARKS / ASKS);
-        let mark = marks.column.mark(row).expect("every row has a mark");
+        let mark = marks.column.mark(row).must("every row has a mark");
         let mut module = [0u8; 32];
-        module[..4].copy_from_slice(&(u32::try_from(row).expect("mark index")).to_be_bytes());
+        module[..4].copy_from_slice(&(u32::try_from(row).must("mark index")).to_be_bytes());
         assert_eq!(mark.site.module, Some(ItemKey(ContentId(module))), "row {row}'s mark");
     }
     assert_eq!(records.opened().origins, 1, "one open for {ASKS} asks of one expansion");

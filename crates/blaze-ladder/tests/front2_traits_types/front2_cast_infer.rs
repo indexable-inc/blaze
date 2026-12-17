@@ -52,6 +52,7 @@
 //! no frame gives.
 
 
+use crate::test_assert::Must;
 use core::fmt::Write as _;
 
 use blaze_emit::{Isa, Os};
@@ -595,7 +596,7 @@ fn builder() -> Builder {
         settings: Settings::baseline(OverflowChecks::Off, blaze_build::Panic::Unwind),
         toolchain: ToolchainId([7; 32]),
         producer: producer(),
-        edition: edition::PackageEdition::of_manifest("2024").expect("2024 is an edition"),
+        edition: edition::PackageEdition::of_manifest("2024").must("2024 is an edition"),
     }
 }
 
@@ -657,7 +658,7 @@ struct Fixture {
 fn fixture(frame: &'static Frame, a: Alloc<'static>, text: &str) -> Fixture {
     // `UserCrate` takes its files as std strings.
     let files = [(String::from(ROOT), String::from(text))];
-    let edition = edition::PackageEdition::of_manifest("2024").expect("2024 is an edition");
+    let edition = edition::PackageEdition::of_manifest("2024").must("2024 is an edition");
     let user = UserCrate { name: "ladder", dir: DIR, root: ROOT, files: &files, edition, panic: blaze_build::Panic::Unwind };
     let tc = Toolchain::none(a);
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
@@ -735,7 +736,7 @@ fn fn_named(records: &'static Records<'static>, name: &str) -> ItemKey {
         "the program's items record lists its items"
     );
     assert_eq!(count, 1, "fns named `{name}` (one wanted)");
-    checker_of(found.expect("one fn of the name"))
+    checker_of(found.must("one fn of the name"))
 }
 
 /// Each row's program walked from `main` over a fresh reader and a fresh `Maker`: a clean row
@@ -746,7 +747,7 @@ fn casts_to_inferred_targets_check_over_records() {
     // The test's one allocator, made at its top: a frame, its memory from the OS. The record
     // walk takes `Alloc<'static>` (run/make_one.rs `walk_records`), so the frame is kept for
     // the process (as tests/front2_block_use_types.rs keeps it).
-    let frame: &'static Frame = Box::leak(Box::new(Frame::new(blaze_mem::tag::Tag::Infer).expect("the test's frame")));
+    let frame: &'static Frame = Box::leak(Box::new(Frame::new(blaze_mem::tag::Tag::Infer).must("the test's frame")));
     let erased: &'static Erased<&'static Frame> = frame.alloc(Erased::new(frame));
     let a = erased.handle();
     let b = builder();
@@ -783,7 +784,7 @@ fn casts_to_inferred_targets_check_over_records() {
             }
             (Err(e), Want::Refused(code)) => {
                 let mut said = Covariant::new(CapString::new(), a);
-                write!(said, "{e}").expect("a refusal's text writes into the frame");
+                write!(said, "{e}").must("a refusal's text writes into the frame");
                 if said.as_str().contains(code) {
                     println!("cast infer {}: refused as wanted ({code})", row.name);
                 } else {

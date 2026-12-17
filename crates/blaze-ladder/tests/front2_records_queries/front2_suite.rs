@@ -15,6 +15,7 @@
 //! `LANECHECK_WAIT=540 bash /Volumes/Projects/blaze-int-1112-notes/lanecheck.sh blaze-ladder test "--test front2_suite -- --nocapture"`.
 
 
+use crate::test_assert::Must;
 use blaze_id::{ContentId, CrateItemKey};
 use blaze_ladder::crates::{DirShelf, Inputs, Toolchain, UserCrate};
 use blaze_ladder::front2::keys::checker_of;
@@ -107,7 +108,7 @@ fn source() -> ContentId {
 }
 
 fn toolchain() -> Toolchain {
-    let home = std::env::var("HOME").expect("HOME is set");
+    let home = std::env::var("HOME").must("HOME is set");
     let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"))
 }
@@ -117,7 +118,7 @@ fn toolchain() -> Toolchain {
 /// a test unit apart today (blaze-scope units.rs `unit_key`).
 fn with_unit<R>(tc: &Toolchain, text: &str, test: bool, f: impl FnOnce(&Names<'_>, &[(&str, Option<&str>)], &[SourceFile<'_>]) -> R) -> R {
     let files = [("/suite/src/lib.rs".to_string(), text.to_string())];
-    let edition = edition::PackageEdition::of_manifest("2024").expect("a known edition");
+    let edition = edition::PackageEdition::of_manifest("2024").must("a known edition");
     let user = UserCrate { name: "suite", dir: "/suite/", root: "/suite/src/lib.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let mut crates = inputs.crates();
@@ -154,7 +155,7 @@ fn show(suite: &Suite<'_, '_, '_>) -> Vec<Shown> {
             path: r.path.to_string(),
             entry: match &r.entry {
                 Ok(SuiteEntry::Direct { .. }) => "direct".to_string(),
-                Ok(SuiteEntry::Report { report, .. }) => format!("report({})", suite.program.function(*report).expect("indexed function row").path),
+                Ok(SuiteEntry::Report { report, .. }) => format!("report({})", suite.program.function(*report).must("indexed function row").path),
                 Err(e) => format!("refused({e:?})"),
             },
             ignore: r.ignore.map(str::to_string),
@@ -173,7 +174,7 @@ fn with_suite<R>(tc: &Toolchain, text: &str, f: impl FnOnce(&Names<'_>, &mut Sui
         let g = Alloc::global();
         let bytes = encode(names.krate(0), g).unwrap_or_else(|e| panic!("the tests record: {e}")).bytes;
         let record = TestsRecord::open(aligned(&bytes, blaze_own::testing::bump())).unwrap_or_else(|e| panic!("the tests record does not open: {e}"));
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the command's frame");
+        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the command's frame");
         let mut left: Vec<(Box<str>, blaze_ladder::front2::program::LeftOut)> = Vec::new();
         let mut suite = Front2Program::suite(names, &frame, sources, &record, Some(&mut left), g).unwrap_or_else(|e| panic!("the suite: {e}"));
         for (what, why) in &left {
@@ -209,11 +210,11 @@ fn suite_is_one_program_with_three_entries() {
         assert_eq!((shown[1].entry.as_str(), shown[1].ignore.as_deref(), shown[1].should_panic.as_str()), ("direct", Some("slow"), "no"), "ignored: {:?}", shown[1]);
         assert_eq!((shown[2].entry.as_str(), shown[2].ignore.as_deref(), shown[2].should_panic.as_str()), ("direct", None, "with \"boom\""), "panics: {:?}", shown[2]);
         match suite.rows[0].entry {
-            Ok(SuiteEntry::Report { test, .. }) => assert_eq!(suite.program.function(test).expect("indexed function row").key, suite.rows[0].test, "the shim's test fn is the row's"),
+            Ok(SuiteEntry::Report { test, .. }) => assert_eq!(suite.program.function(test).must("indexed function row").key, suite.rows[0].test, "the shim's test fn is the row's"),
             ref other => panic!("adds: {other:?}"),
         }
         let add = checker_of(item(names, "add"));
-        let tabled = (0..suite.program.fn_count()).filter(|&i| suite.program.function(i).expect("indexed function row").key == add).count();
+        let tabled = (0..suite.program.fn_count()).filter(|&i| suite.program.function(i).must("indexed function row").key == add).count();
         println!("SUITE add tabled {tabled} time(s) of {} fns", suite.program.fn_count());
         assert_eq!(tabled, 1, "the shared callee `add` is tabled once");
         assert!(suite.program.entry().is_none(), "a suite has no one entry: each row has its own");
@@ -245,7 +246,7 @@ const ITEMS: [&str; 3] = ["add", "width", "bump"];
 
 fn check_items(names: &Names<'_>, cfg: &[(&str, Option<&str>)], sources: &[SourceFile<'_>]) -> Vec<Body> {
     let g = Alloc::global();
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the command's frame");
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the command's frame");
     let mut world = ProjectWorld::new(names, &frame, sources, g).unwrap_or_else(|e| panic!("front2: {e}"));
     let bodies = world.bodies(g);
     let base = UnitBase { source: source(), relative: ByPlace::of_names(names, 0, g), cfg, edition: Edition::E2024 };
@@ -259,7 +260,7 @@ fn check_items(names: &Names<'_>, cfg: &[(&str, Option<&str>)], sources: &[Sourc
                 (names.item_text(*k).and_then(|t| t.name) == Some(name)).then_some((*b, *k))
             })
             .unwrap_or_else(|| panic!("`{name}` is not listed"));
-        let text = names.item_text(lib).expect("its text").text;
+        let text = names.item_text(lib).must("its text").text;
         let verdict = world.check(body, g);
         let facts = verdict.facts.as_ref().unwrap_or_else(|e| panic!("`{name}`'s read list: {e:?}"));
         let cfg_read = cfg_reads(text, Edition::E2024, cfg, g).unwrap_or_else(|e| panic!("`{name}`'s cfg reads: {e:?}"));
@@ -310,13 +311,13 @@ fn lib_and_test_units_share_what_reads_no_test() {
     let g = Alloc::global();
     let mut records: SharedRecords<'static, Verdict> = SharedRecords::new_in(g);
     let mut planted: SharedRecords<'static, Verdict> = SharedRecords::new_in(g);
-    let add_lib = lib.iter().find(|b| b.name == "add").expect("add").checker;
+    let add_lib = lib.iter().find(|b| b.name == "add").must("add").checker;
     for b in lib {
         planted.file(b.key, b.planted, b.verdict.clone());
         records.file(b.key, b.reads, b.verdict);
     }
     with_unit(&tc, LIB, true, |names, cfg, sources| {
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the command's frame");
+        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the command's frame");
         let mut world = ProjectWorld::new(names, &frame, sources, g).unwrap_or_else(|e| panic!("front2: {e}"));
         let bodies = world.bodies(g);
         let base = UnitBase { source: source(), relative: ByPlace::of_names(names, 0, g), cfg, edition: Edition::E2024 };
@@ -330,7 +331,7 @@ fn lib_and_test_units_share_what_reads_no_test() {
                     (names.item_text(*k).and_then(|t| t.name) == Some(name)).then_some((*b, *k))
                 })
                 .unwrap_or_else(|| panic!("`{name}` is not listed"));
-            let text = names.item_text(lib_key).expect("its text").text;
+            let text = names.item_text(lib_key).must("its text").text;
             let verdict = world.check(body, g);
             let facts = verdict.facts.as_ref().unwrap_or_else(|e| panic!("`{name}`'s read list: {e:?}"));
             let cfg_read = cfg_reads(text, Edition::E2024, cfg, g).unwrap_or_else(|e| panic!("`{name}`'s cfg reads: {e:?}"));
@@ -343,7 +344,7 @@ fn lib_and_test_units_share_what_reads_no_test() {
             let checker = checker_of(lib_key).0;
             test.push(Body { name, checker, key: shared_key(&base, checker, text), reads, planted: planted_reads, verdict: verdict_of(&verdict) });
         }
-        let add_test = test.iter().find(|b| b.name == "add").expect("add").checker;
+        let add_test = test.iter().find(|b| b.name == "add").must("add").checker;
         println!("SHARED add: lib key {add_lib:#034x}, test key {add_test:#034x} (prefix and low bits differ)");
         assert!(add_lib >> 64 != add_test >> 64, "the units' crate prefixes are equal");
         assert!(
@@ -376,7 +377,7 @@ fn lib_and_test_units_share_what_reads_no_test() {
         assert_eq!(found, ["add"], "found");
         assert_eq!(recomputed, [("width", "cfg"), ("bump", "fact")], "recomputed");
 
-        let width = test.iter().find(|b| b.name == "width").expect("width");
+        let width = test.iter().find(|b| b.name == "width").must("width");
         let width_rel = base.relative.relative(width.checker);
         // Replay `Attrs(width)` against today's world: `lib`'s clean check ran `cost_contract`
         // (recording `Question::Attrs(width)`), while `test`'s erroring check skipped it; in
@@ -406,7 +407,7 @@ fn own_part(suite: &Suite<'_, '_, '_>, own: u128, reach: &Reach<'_>) -> (Vec<Str
             outside += 1;
             continue;
         }
-        let path = suite.program.fn_index(k).map_or("?", |i| suite.program.function(i).expect("indexed function row").path);
+        let path = suite.program.fn_index(k).map_or("?", |i| suite.program.function(i).must("indexed function row").path);
         out.push(path.rsplit("::").next().unwrap_or(path).to_string());
     }
     out.sort();
@@ -420,7 +421,7 @@ fn reaches(tc: &Toolchain, text: &str) -> Vec<(String, Vec<String>, usize, Conte
         let mut out = Vec::new();
         for (i, r) in suite.rows.iter().enumerate() {
             let reach = suite.reach_of(i, Alloc::global()).unwrap_or_else(|| panic!("row {i}'s reach"));
-            let again = suite.reach_of(i, Alloc::global()).expect("again");
+            let again = suite.reach_of(i, Alloc::global()).must("again");
             assert_eq!(reach, again, "{}'s reach is not deterministic", r.path);
             let (names_, outside) = own_part(suite, own, &reach);
             out.push((r.path.to_string(), names_, outside, reach.digest));

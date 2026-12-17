@@ -17,6 +17,7 @@
 //! begins with; "no crate of this program" when none). One run names the asker. Needs
 //! `$HOME/.blaze/toolchain`. NEVER RUN by its writer.
 
+use crate::test_assert::Must;
 use blaze_ladder::crates::{DirShelf, Inputs, Toolchain};
 use blaze_ladder::program_texts::ProgramTexts;
 use blaze_ladder::refusal::SourceFile;
@@ -88,7 +89,7 @@ fn local_static_bisect() {
     use core::fmt::Write as _;
     use core::sync::atomic::{AtomicUsize, Ordering};
     use std::{env, sync::Mutex, thread};
-    let home = env::var("HOME").expect("HOME is set");
+    let home = env::var("HOME").must("HOME is set");
     let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let next = AtomicUsize::new(0);
@@ -110,7 +111,7 @@ fn local_static_bisect() {
                     Ok(t) => t,
                     Err(e) => {
                         let _ = writeln!(lines, "case {case}: the program's texts: {e}");
-                        results.lock().unwrap()[idx] = Some(lines);
+                        results.lock().must("lock results")[idx] = Some(lines);
                         continue;
                     }
                 };
@@ -119,25 +120,25 @@ fn local_static_bisect() {
                     Ok(i) => i,
                     Err(e) => {
                         let _ = writeln!(lines, "case {case}: the crates: {e}");
-                        results.lock().unwrap()[idx] = Some(lines);
+                        results.lock().must("lock results")[idx] = Some(lines);
                         continue;
                     }
                 };
                 let crates = inputs.crates();
-                let names_frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("names frame");
+                let names_frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("names frame");
                 let names_erased = blaze_own::Erased::new(&names_frame);
                 let names = match inputs.resolve(&crates, names_erased.bump()) {
                     Ok(n) => n,
                     Err(e) => {
                         let _ = writeln!(lines, "case {case}: resolve_crates: {e}");
-                        results.lock().unwrap()[idx] = Some(lines);
+                        results.lock().must("lock results")[idx] = Some(lines);
                         continue;
                     }
                 };
                 let said = match build_stubbed(&names, &files, &texts, blaze_own::Alloc::global()) {
                     Ok(_) => {
                         let _ = writeln!(lines, "case {case}: ok");
-                        results.lock().unwrap()[idx] = Some(lines);
+                        results.lock().must("lock results")[idx] = Some(lines);
                         continue;
                     }
                     Err(e) => format!("{e}").replace('\n', " "),
@@ -148,11 +149,11 @@ fn local_static_bisect() {
                     let owner = names.crates().iter().find(|c| c.key.prefix()[..] == prefix[..8]).map_or("no crate of this program", |c| c.name);
                     let _ = writeln!(lines, "  key {k:#034x}: crate {owner}");
                 }
-                results.lock().unwrap()[idx] = Some(lines);
+                results.lock().must("lock results")[idx] = Some(lines);
             });
         }
     });
-    for slot in results.into_inner().unwrap() {
+    for slot in results.into_inner().must("collect results") {
         if let Some(block) = slot {
             for line in block.lines() {
                 note(line);

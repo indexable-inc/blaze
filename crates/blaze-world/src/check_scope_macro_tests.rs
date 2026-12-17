@@ -11,12 +11,17 @@
 //! allocator `a()` among them).
 
 use core::fmt::Write as _;
+use std::boxed::Box as StdBox;
 
 use blaze_build_script::guarded::{GuardedString, GuardedVec};
+use blaze_fetch::PackView;
+use blaze_manifest::lock::{Lock, LockId};
+use blaze_unit_graph::UnitKind;
 
-use super::*;
+use super::{NoFiles, TRIPLE, a, b, shelf, unit};
 use crate::check_scope::{ScopeError, Seen, check_scope_in, has_check_scope};
 use crate::crate_list::{CrateGraph, CrateList, encode};
+use crate::{Packages, Place, Side, World, WorldError, open_list, world};
 
 /// `app` (member) depends on `derive` (a proc macro, `proc_macro::TokenStream`'s user) and on
 /// `toks` (registry), which `derive` uses too: `syn`'s shape. `derive`'s place is the test's.

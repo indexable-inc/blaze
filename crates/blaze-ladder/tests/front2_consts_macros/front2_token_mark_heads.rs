@@ -23,6 +23,7 @@
 //! test token_mark_heads ... ok
 //! ```
 
+use crate::test_assert::Must;
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
 use blaze_ladder::crates::{Toolchain, syntax_of};
 use blaze_ladder::front2::Front2;
@@ -135,7 +136,7 @@ fn token_mark_heads() {
     ];
     let names = resolve_crates(&crates, Sysroot::default(), &Files, &Serial, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     let sources = [SourceFile { path: "src/main.rs", text: ROOT }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the test's frame");
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the test's frame");
     let mut front = Front2::new(&names, &frame, &sources, alloc).unwrap_or_else(|e| panic!("front2: {e}"));
     let mut store = Store::new(front.index.lang("sized"), front.frame, alloc);
     let mut failed: Vec<String> = Vec::new();
@@ -322,7 +323,7 @@ dep::define_plain_crate!(PlainId);
     let names = resolve_crates(&crates, Sysroot::default(), &KeptFiles, &Serial, blaze_own::testing::bump())
         .unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     let sources = [SourceFile { path: "src/main.rs", text: ROOT_KEPT_SRC }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the test's frame");
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the test's frame");
     let mut front = Front2::new(&names, &frame, &sources, alloc).unwrap_or_else(|e| panic!("front2: {e}"));
     let mut store = Store::new(front.index.lang("sized"), front.frame, alloc);
 

@@ -111,7 +111,7 @@ impl HeadClass {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{HeadClass, HeadError, Range, Why, WhyClass};
 
     /// An item's refusal keeps its class and range; the store's own refusals keep theirs. A
     /// `HeadClass::of` that collapsed every error to one class (what `ensure_one`'s

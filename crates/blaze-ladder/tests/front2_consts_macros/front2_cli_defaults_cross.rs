@@ -34,6 +34,7 @@
 //!
 //! Needs the installed toolchain under `$HOME/.blaze/toolchain`, as tests/front2_panics.rs.
 
+use crate::test_assert::Must;
 use blaze_id::{ContentId, CrateItemKey};
 use blaze_ladder::crates::{DirShelf, Inputs, Texts, Toolchain, UserCrate};
 use blaze_ladder::front2::Front2;
@@ -199,7 +200,7 @@ fn outcomes<'n>(names: &'n Names<'n>, frame: &'n blaze_mem::Frame, user: &str) -
     }
     for (name, body, proves, clean) in &bodies {
         let view = body.lowered.view();
-        let spell = Spelling::of(&view).expect("spelling");
+        let spell = Spelling::of(&view).must("spelling");
         let scope = body.scope(&spell);
         let mut records = Records { names, keys: &mut front.keys, index: &front.index, store: &mut store, buckets: &mut buckets, order: BuildOrder::AsAsked, consts: None };
         match (check_body(&mut records, body, &scope), *clean) {
@@ -231,10 +232,10 @@ fn outcomes<'n>(names: &'n Names<'n>, frame: &'n blaze_mem::Frame, user: &str) -
 /// must be`, then `test cross_crate_value_path_args_are_inferred_not_defaulted ... ok`.
 #[test]
 fn cross_crate_value_path_args_are_inferred_not_defaulted() {
-    let home = std::env::var("HOME").expect("HOME is set");
+    let home = std::env::var("HOME").must("HOME is set");
     let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
-    let edition = edition::PackageEdition::of_manifest("2024").expect("a known edition");
+    let edition = edition::PackageEdition::of_manifest("2024").must("a known edition");
     let total = CLEAN.len() + MISMATCH.len();
 
     // CONTROL: `DEP` as the module `dep` of the one crate.
@@ -244,7 +245,7 @@ fn cross_crate_value_path_args_are_inferred_not_defaulted() {
     let one_inputs = Inputs::new(&one_user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let one_crates = one_inputs.crates();
     let one_names = one_inputs.resolve(&one_crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates (one crate): {e}"));
-    let one_frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the command\x27s frame");
+    let one_frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the command\x27s frame");
     let (one_failed, one_notes) = outcomes(&one_names, &one_frame, &one);
     assert!(one_failed.is_empty(), "CONTROL one crate: bodies did not check as they must: {one_failed:?}\n{}", one_notes.join("\n"));
     println!("CONTROL one crate: {total} bodies as they must be");
@@ -257,7 +258,7 @@ fn cross_crate_value_path_args_are_inferred_not_defaulted() {
     let mut crates: Vec<CrateInput<'_>> = inputs.crates();
     // The sysroot `Inputs::resolve` gives, by the units' library names (the crate's index is
     // its `CrateId`).
-    let at = |name: &str| crates.iter().position(|c| c.name == name).map(|i| CrateId(u32::try_from(i).expect("crate index")));
+    let at = |name: &str| crates.iter().position(|c| c.name == name).map(|i| CrateId(u32::try_from(i).must("crate index")));
     let sysroot = Sysroot { core: at("core"), alloc: at("alloc"), std: at("std"), proc_macro: at("proc_macro"), bstd: at("bstd") };
     assert!(sysroot.core.is_some() && sysroot.std.is_some(), "the toolchain at {shelf} has `core` and `std` units");
     let dep = crates.len();
@@ -279,7 +280,7 @@ fn cross_crate_value_path_args_are_inferred_not_defaulted() {
     });
     let texts = WithDep { base: &inputs.texts, dep, files: &dep_files };
     let names = resolve_crates(&crates, sysroot, &texts, &Serial, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates (two crates): {e}"));
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the command\x27s frame");
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the command\x27s frame");
     let (failed, notes) = outcomes(&names, &frame, USER);
     assert!(
         failed.is_empty(),

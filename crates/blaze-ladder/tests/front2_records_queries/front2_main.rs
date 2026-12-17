@@ -6,6 +6,7 @@
 //! toolchain under `$HOME/.blaze/toolchain`, as tests/names.rs does.
 
 
+use crate::test_assert::Must;
 use std::time::Instant;
 
 use blaze_ladder::crates::{DirShelf, Inputs, Toolchain, UserCrate};
@@ -72,17 +73,17 @@ fn outcome(checked: &Result<blaze_typeck::Checked<'static>, CheckFail>) -> Strin
 #[test]
 fn shared_records_hold_no_body_type() {
     const BODY: &str = "fn sorts(v: &[u32]) -> usize {\n    let f = |a: &u32| *a;\n    v.len() + f(&v[0]) as usize\n}\nfn copies(x: u32) -> u32 {\n    x.clone()\n}\nfn main() {}\n";
-    let home = std::env::var("HOME").expect("HOME is set");
+    let home = std::env::var("HOME").must("HOME is set");
     let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/hello-world/src/main.rs".to_string(), BODY.to_string())];
-    let edition = edition::PackageEdition::of_manifest(EDITION).expect("a known edition");
+    let edition = edition::PackageEdition::of_manifest(EDITION).must("a known edition");
     let user = UserCrate { name: "hello_world", dir: "/hello-world/", root: "/hello-world/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     let sources = [SourceFile { path: "src/main.rs", text: BODY }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the command\x27s frame");
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the command\x27s frame");
         let mut front = Front2::new(&names, &frame, &sources, blaze_own::Alloc::global()).unwrap_or_else(|e| panic!("front2: {e}"));
     let key = |n: &str| {
         let found = names::path(&names, names.root(0), Namespace::Values, Written { kind: PathKind::Plain, segments: &[n] }, Alloc::global())
@@ -126,17 +127,17 @@ fn shared_records_hold_no_body_type() {
 #[test]
 fn a_macro_written_member_checks() {
     const BODY: &str = "fn most() {\n    let _most: u32 = u32::MAX;\n}\n";
-    let home = std::env::var("HOME").expect("HOME is set");
+    let home = std::env::var("HOME").must("HOME is set");
     let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/hello-world/src/main.rs".to_string(), BODY.to_string())];
-    let edition = edition::PackageEdition::of_manifest(EDITION).expect("a known edition");
+    let edition = edition::PackageEdition::of_manifest(EDITION).must("a known edition");
     let user = UserCrate { name: "hello_world", dir: "/hello-world/", root: "/hello-world/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     let sources = [SourceFile { path: "src/main.rs", text: BODY }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the command\x27s frame");
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the command\x27s frame");
         let mut front = Front2::new(&names, &frame, &sources, blaze_own::Alloc::global()).unwrap_or_else(|e| panic!("front2: {e}"));
     assert!(names.notes(0).is_empty(), "crate 0's notes: {:?}", names.notes(0));
     let found = names::path(&names, names.root(0), Namespace::Values, Written { kind: PathKind::Plain, segments: &["most"] }, Alloc::global())
@@ -156,7 +157,7 @@ fn a_macro_written_member_checks() {
     println!("{line}");
     // The checker scripts keep no test output: `FRONT2_MEMBER_LINE` names a file for the line.
     if let Some(path) = std::env::var_os("FRONT2_MEMBER_LINE") {
-        std::fs::write(&path, &line).expect("writing FRONT2_MEMBER_LINE");
+        std::fs::write(&path, &line).must("writing FRONT2_MEMBER_LINE");
     }
     let clean = checked.as_ref().is_ok_and(|done| done.diags.is_empty());
     assert!(clean, "{line}");
@@ -174,11 +175,11 @@ fn a_macro_written_member_checks() {
 #[test]
 fn a_plain_main_is_std_mains_input() {
     const BODY: &str = "fn main() {}\n";
-    let home = std::env::var("HOME").expect("HOME is set");
+    let home = std::env::var("HOME").must("HOME is set");
     let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/hello-world/src/main.rs".to_string(), BODY.to_string())];
-    let edition = edition::PackageEdition::of_manifest(EDITION).expect("a known edition");
+    let edition = edition::PackageEdition::of_manifest(EDITION).must("a known edition");
     let user = UserCrate { name: "hello_world", dir: "/hello-world/", root: "/hello-world/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
@@ -203,11 +204,11 @@ fn a_plain_main_is_std_mains_input() {
 #[test]
 fn his_main_through_the_checker() {
     let start = Instant::now();
-    let home = std::env::var("HOME").expect("HOME is set");
+    let home = std::env::var("HOME").must("HOME is set");
     let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/hello-world/src/main.rs".to_string(), MAIN.to_string())];
-    let edition = edition::PackageEdition::of_manifest(EDITION).expect("a known edition");
+    let edition = edition::PackageEdition::of_manifest(EDITION).must("a known edition");
     let user = UserCrate { name: "hello_world", dir: "/hello-world/", root: "/hello-world/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
@@ -216,8 +217,8 @@ fn his_main_through_the_checker() {
     let crate_names: Vec<&str> = crates.iter().map(|c| c.name).collect();
 
     let sources = [SourceFile { path: "src/main.rs", text: MAIN }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the command\x27s frame");
-    let survey_frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the survey's frame");
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the command\x27s frame");
+    let survey_frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the survey's frame");
     let found = names::path(&names, names.root(0), Namespace::Values, Written { kind: PathKind::Plain, segments: &["main"] }, Alloc::global())
         .unwrap_or_else(|e| panic!("`main` from his crate root: {e}"));
     let main = found.whole(1).unwrap_or_else(|| panic!("`main` not named")).key;
@@ -422,7 +423,7 @@ impl<'n> WalkHooks<'n> for HisMain<'n> {
             match key.map(|k| (records.store.maps.aliases.get(&k), records.store.maps.alias_gaps.get(&k))) {
                 Some((Some(Some(_)), _)) => out.push_str("T::X rule: core's ChangeOutputType is made, `T::Residual` read through `T: Try`\n"),
                 Some((_, Some(gap))) => {
-                    let why = gap.why.as_ref().expect("a refusal lowered here keeps its Why");
+                    let why = gap.why.as_ref().must("a refusal lowered here keeps its Why");
                     assert!(!matches!(why, Why::AssocNotFound(..) | Why::AssocAmbiguous(..)), "`T::Residual` through `T: Try` must be found: {why:?}");
                     out.push_str(&format!("T::X rule: core's ChangeOutputType refused for another cause: {why:?}\n"));
                 }
@@ -533,7 +534,7 @@ impl<'n> WalkHooks<'n> for HisMain<'n> {
                     | Why::TypeMacro(_, r)
                     | Why::PatternType(_, r)
                     | Why::ConstPath(_, r)
-                    | Why::NeedConst(_, r) => text.get(usize::try_from(r.start).expect("source offset")..usize::try_from(r.end).expect("source offset")),
+                    | Why::NeedConst(_, r) => text.get(usize::try_from(r.start).must("source offset")..usize::try_from(r.end).must("source offset")),
                     Why::Need(_) | Why::Regions(_) => None,
                 };
                 out.push_str(&format!("WORK LIST (one failure): the head of {}: {why:?}, at `{}`\n", shown(names, crate_names, k), at.unwrap_or("?")));
@@ -601,8 +602,8 @@ fn second() {
     let crates = inputs.crates();
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     let crate_names: Vec<&str> = crates.iter().map(|c| c.name).collect();
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the walk's frame");
-    let survey_frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the survey's frame");
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the walk's frame");
+    let survey_frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the survey's frame");
     let key = |name: &'static str| {
         let found = names::path(&names, names.root(0), Namespace::Values, Written { kind: PathKind::Plain, segments: &[name] }, Alloc::global())
             .unwrap_or_else(|e| panic!("`{name}` from the crate root: {e}"));
@@ -642,7 +643,7 @@ fn the_entry_programs_as_far_as_each_gets() {
     use blaze_ladder::program_texts::ProgramTexts;
     use blaze_ladder::run::{NewFront, build_stubbed};
     use std::{env, fs, thread};
-    let home = env::var("HOME").expect("HOME is set");
+    let home = env::var("HOME").must("HOME is set");
     let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     // `Io` is in no prelude (D104): the old shape names it by path, so the refusal is `Grant`'s,
     // not an unresolved name.
@@ -706,7 +707,7 @@ fn the_entry_programs_as_far_as_each_gets() {
             with alloc = alloc { handles.push(handle); }
         }
         for handle in handles.into_items() {
-            let (out_line, miss) = handle.join().unwrap();
+            let (out_line, miss) = handle.join().must("worker thread");
             out.push_str(&out_line);
             if let Some(m) = miss {
                 with alloc = alloc { missed.push(m); }

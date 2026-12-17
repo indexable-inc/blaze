@@ -161,7 +161,17 @@ pub fn shelf_with_bstd_naming_std(
     cfg: &'static [(&'static str, Option<&'static str>)],
     alloc: Alloc<'_>,
 ) -> (ToolchainId, StdVec<(StdString, StdVec<u8>)>) {
-    shelf_of(&[(triple, cfg)], CORE, std, Shape::BstdNamesStd, alloc)
+    shelf_of(&[(triple, cfg)], CORE, std, Shape::BstdNamesStd { own: false }, alloc)
+}
+
+/// As above, with a feature-enabled blaze_own in place of blaze_ids.
+#[cfg(test)]
+pub(crate) fn shelf_with_own(
+    triple: &'static str,
+    cfg: &'static [(&'static str, Option<&'static str>)],
+    alloc: Alloc<'_>,
+) -> (ToolchainId, StdVec<(StdString, StdVec<u8>)>) {
+    shelf_of(&[(triple, cfg)], CORE, STD, Shape::BstdNamesStd { own: true }, alloc)
 }
 
 /// Which units the fixture's shelf holds.
@@ -171,8 +181,8 @@ enum Shape {
     Plain,
     /// And std on `cfg_if`.
     StdDep,
-    /// And bstd on `blaze_ids`, which names std.
-    BstdNamesStd,
+    /// And bstd on blaze_ids or blaze_own, which names std.
+    BstdNamesStd { own: bool },
 }
 
 /// [`shelf`] whose std depends on a crate of library/ beneath it, `cfg_if` (`Role::Library`,
@@ -223,9 +233,14 @@ fn shelf_of(
         ],
         alloc,
     );
+    let own = matches!(shape, Shape::BstdNamesStd { own: true });
     let bstd = pack(
         &[
-            ("crates/blaze-ids/src/lib.rs", "pub struct Bits<S = Vec<u64>>(S);"),
+            if own {
+                ("crates/blaze-own/src/lib.rs", "pub trait DropWith {}")
+            } else {
+                ("crates/blaze-ids/src/lib.rs", "pub struct Bits<S = Vec<u64>>(S);")
+            },
             ("crates/blaze-std/src/lib.rs", "#![no_std]\npub mod prelude { pub mod blaze_2026_11 {} }"),
         ],
         alloc,
@@ -254,7 +269,11 @@ fn shelf_of(
         row("proc_macro", "proc_macro", "proc_macro", Role::ProcMacro, lib_pack),
         row("blaze-std", "bstd", "crates/blaze-std", Role::Bstd, std_pack),
         row("cfg_if", "cfg_if", "cfg_if", Role::Library, lib_pack),
-        row("blaze-ids", "blaze_ids", "crates/blaze-ids", Role::Blaze, std_pack),
+        if own {
+            row("blaze-own", "blaze_own", "crates/blaze-own", Role::Blaze, std_pack)
+        } else {
+            row("blaze-ids", "blaze_ids", "crates/blaze-ids", Role::Blaze, std_pack)
+        },
     ];
     let lib = |krate: u32, deps: &'static [(&'static str, u32)]| UnitIn {
         krate,
@@ -279,21 +298,25 @@ fn shelf_of(
         lib(4, &[("alloc", 1), ("core", 0)]),
         lib(5, &[("core", 0)]),
     ];
-    // With `BstdNamesStd`: bstd (unit 4) also on `blaze_ids` (unit 6), whose root uses std's
+    // With `BstdNamesStd`: bstd (unit 4) also on a Blaze library (unit 6), whose root uses std's
     // prelude, so its row holds the edges the cutter writes: `core` and `std`.
     let names_std = [
         lib(0, &[]),
         lib(1, &[("core", 0)]),
         lib(2, &[("alloc", 1), ("cfg_if", 5), ("core", 0)]),
         lib(3, &[("core", 0), ("std", 2)]),
-        lib(4, &[("alloc", 1), ("blaze_ids", 6), ("core", 0)]),
+        if own {
+            lib(4, &[("alloc", 1), ("blaze_own", 6), ("core", 0)])
+        } else {
+            lib(4, &[("alloc", 1), ("blaze_ids", 6), ("core", 0)])
+        },
         lib(5, &[("core", 0)]),
-        lib(6, &[("core", 0), ("std", 2)]),
+        UnitIn { features: if own { &["default"] } else { &[] }, ..lib(6, &[("core", 0), ("std", 2)]) },
     ];
     let units: &[UnitIn<'_>] = match shape {
         Shape::Plain => &plain,
         Shape::StdDep => &with_dep,
-        Shape::BstdNamesStd => &names_std,
+        Shape::BstdNamesStd { .. } => &names_std,
     };
     let cut: StdVec<TargetIn<'_>> = targets.iter().map(|(triple, cfg)| TargetIn { triple, units, cfg }).collect();
     // Each shape has one unit per crate, in the same order.

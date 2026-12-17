@@ -52,7 +52,12 @@ use blaze_scope::items_record::SelfHead;
 use blaze_surface::{self as surface, ContentId, CrateImpls, CrateItemKey, FloatWidth, ImplIndexError, IntWidth, Mutability, SelfShape, UintWidth};
 use blaze_typeck::{FloatTy, IntTy, UintTy};
 
-use super::*;
+use super::{
+    Ask, Box, BucketIndex, BucketRead, Buckets, CapVec, Covariant, FileCounts, Filed, Filing,
+    Global, Home, Homes, INCOHERENT_FACT, ImplRow, ItemKey, Keys, LibKey, Map, Mutbl,
+    NamesSource, OnceCell, OwnedVec, PathSelf, PrimShape, Shape, ShapeHead, Unread, Vec,
+    arbitrary_widths, asked, checker_of, classify_shape_head, file_rows, fits,
+};
 use crate::guarded::{dedup_sorted, dedup_sorted_by};
 use crate::front2::source::Records;
 use crate::front2::tables::recorder::{PlacedCell, ReadsFull, Recorder, RecorderOpts, TableRead};
@@ -3791,7 +3796,18 @@ impl BucketSource for TableSet<'_> {
 
 #[cfg(test)]
 mod read_id_tests {
-    use super::*;
+    use blaze_ty::{ImplId, SelfShapeKey, TraitId};
+    use super::{
+        BucketRead, BucketReadUnion, CapVec, Cell, ContentId, Covariant, CrateItemKey,
+        FRAMED_ALIGN, FramedView, Global, Held, ImplIndexError, ImplLookupError, ImplPart,
+        ImplRead, ImplRecords, ImplShelf, ImplShelfOpts, ImplTables, IntTy, ItemKey,
+        LayoutOwner, LibKey, NoTables, PlacedCell, Probe, RecordKind, SelfShape, Shape,
+        SharedPages, ShelfError, ShelfSource, TableRead, TableSet, TablesError, UintTy, Vec,
+        align_16, asked, asked_shapes_with_lib, bucket_cell, candidates_in, check_framed,
+        checker_shape, dedup_sorted, delta_impl_tables, first16, first_read, framed,
+        framed_with_rows, impl_tables_out, read_u32_le, row_answers, self_shape, surface,
+        write_impl_tables,
+    };
 
     #[test]
     fn arbitrary_integer_heads_match_exact_and_inferred_queries_in_both_indexes() {
@@ -3799,25 +3815,25 @@ mod read_id_tests {
 
         let alloc = blaze_own::testing::heap().alloc();
         let lib = |_: ItemKey| None;
-        let width = core::num::NonZeroU8::new(56).unwrap();
+        let width = crate::must_some(core::num::NonZeroU8::new(56), "nonzero width");
         let signed = Shape::Int(IntTy::Bits(width));
         let unsigned = Shape::Uint(UintTy::Bits(width));
         for (name, shape, opposite, surface) in [
             ("i56", signed, unsigned, surface::Shape::IntBits(width)),
             ("u56", unsigned, signed, surface::Shape::UintBits(width)),
         ] {
-            let row = SelfShape::new(surface).unwrap();
+            let row = crate::must_ok(SelfShape::new(surface), "integer shape");
             assert_eq!(self_shape(shape, &lib), Ok(row));
             assert_eq!(checker_shape(row), Ok(Some(shape)));
             assert!(row_answers(row, shape) && row_answers(row, Shape::AnyInt));
             assert!(!row_answers(row, opposite));
-            assert_eq!(asked_shapes_with_lib(shape, &lib, alloc).unwrap().as_slice(), &[row]);
-            let head = Head::Named(blaze_scope::builtin_type_in(name, true).unwrap().key);
-            assert_eq!(asked::heads_of_with_lib(shape, &lib, alloc).unwrap().as_slice(), &[(head, shape)]);
+            assert_eq!(crate::must_ok(asked_shapes_with_lib(shape, &lib, alloc), "integer rows").as_slice(), &[row]);
+            let head = Head::Named(crate::must_some(blaze_scope::builtin_type_in(name, true), "integer builtin").key);
+            assert_eq!(crate::must_ok(asked::heads_of_with_lib(shape, &lib, alloc), "integer heads").as_slice(), &[(head, shape)]);
         }
 
-        let rows = asked_shapes_with_lib(Shape::AnyInt, &lib, alloc).unwrap();
-        let heads = asked::heads_of_with_lib(Shape::AnyInt, &lib, alloc).unwrap();
+        let rows = crate::must_ok(asked_shapes_with_lib(Shape::AnyInt, &lib, alloc), "inferred integer rows");
+        let heads = crate::must_ok(asked::heads_of_with_lib(Shape::AnyInt, &lib, alloc), "inferred integer heads");
         // Every width 1..=128, plus the pointer-sized type, for each sign.
         assert_eq!(rows.len(), 2 * (128 + 1));
         assert_eq!(heads.len(), rows.len());
@@ -3886,25 +3902,25 @@ mod read_id_tests {
         use blaze_own::DropWith;
         let alloc = blaze_own::testing::heap().alloc();
         with alloc = alloc {
-            let file = blaze_zir::ZirFile::parse("fn mapped() {}").unwrap();
+            let file = crate::must_ok(blaze_zir::ZirFile::parse("fn mapped() {}"), "parse mapped function");
             let encoded = blaze_format::to_bytes(&file, blaze_format::Own(alloc));
             file.drop_with(alloc);
             let mut words = Covariant::new(CapVec::new(), alloc);
             let image = align_16(&encoded, &mut words);
-            let zir = SharedPages::open_zir(image).unwrap();
+            let zir = crate::must_ok(SharedPages::open_zir(image), "open ZIR page");
             assert_eq!(zir.item_name_text(0), "mapped");
-            assert!((zir.tags.as_ptr() as usize).wrapping_sub(image.as_ptr() as usize) < image.len());
+            assert!(zir.tags.as_ptr().addr().wrapping_sub(image.as_ptr().addr()) < image.len());
         }
         let mut pool = blaze_ty::InternPool::new_in(alloc);
         pool.intern_ty_primitive(47);
         let pool_bytes = pool.encode_flat_aligned(alloc);
-        let pool_view = SharedPages::open_pool(&pool_bytes).unwrap();
+        let pool_view = crate::must_ok(SharedPages::open_pool(&pool_bytes), "open pool page");
         assert_eq!(pool_view.payload(blaze_ty::InternId::from_raw(0)), 47);
 
         let mut builder = blaze_ty::TraitImplIndexBuilder::new_in(alloc);
         builder.insert(TraitId(1), SelfShapeKey::BOOL, ImplId(17));
-        let index_bytes = builder.build().encode_flat_aligned(alloc).unwrap();
-        let index = SharedPages::open_impl_index(&index_bytes).unwrap();
+        let index_bytes = crate::must_ok(builder.build().encode_flat_aligned(alloc), "encode index");
+        let index = crate::must_ok(SharedPages::open_impl_index(&index_bytes), "open index page");
         assert_eq!(index.lookup(TraitId(1), SelfShapeKey::BOOL).exact.get(0), Some(ImplId(17)));
         assert!(SharedPages::open_pool(&index_bytes).is_err());
         assert!(SharedPages::open_impl_index(&pool_bytes).is_err());
@@ -3921,13 +3937,13 @@ mod read_id_tests {
             b[16] = id;
             LibKey(ContentId(b))
         };
-        let shape = |id: u8| SelfShape::new(surface::Shape::Def(item(id))).expect("valid shape");
+        let shape = |id: u8| crate::must_ok(SelfShape::new(surface::Shape::Def(item(id))), "valid shape");
         let rows = [
             surface::ImplRow { impl_: item(1), trait_: Some(item(100)), shape: shape(200), flags: surface::ImplFlags::NONE, header: ContentId([1; 32]) },
             surface::ImplRow { impl_: item(2), trait_: None, shape: shape(201), flags: surface::ImplFlags::NONE, header: ContentId([2; 32]) },
             surface::ImplRow { impl_: item(3), trait_: Some(item(101)), shape: SelfShape::BLANKET, flags: surface::ImplFlags::NONE, header: ContentId([3; 32]) },
         ];
-        let built = surface::build_impl_index(krate, &rows, alloc).expect("build_impl_index");
+        let built = crate::must_ok(surface::build_impl_index(krate, &rows, alloc), "build_impl_index");
         let mut row_idx = Covariant::new(CapVec::new(), alloc);
         for (id, r) in (50u8..).zip(&rows) {
             with alloc = alloc { row_idx.push((r.impl_, r.header, surface::BucketKey::of(r).hash(), item(id))); }
@@ -3947,10 +3963,10 @@ mod read_id_tests {
         }
         let aligned_bytes = &mut page.0[..raw.len()];
         aligned_bytes.copy_from_slice(&raw);
-        let view = SharedPages::open_buckets(krate, aligned_bytes).expect("valid bzimpl3");
-        let base = aligned_bytes.as_ptr() as usize;
-        assert!((view.keys.as_bytes().as_ptr() as usize).wrapping_sub(base) < aligned_bytes.len());
-        assert!((view.directory().as_ptr() as usize).wrapping_sub(base) < aligned_bytes.len());
+        let view = crate::must_ok(SharedPages::open_buckets(krate, aligned_bytes), "valid bzimpl3");
+        let base = aligned_bytes.as_ptr().addr();
+        assert!(view.keys.as_bytes().as_ptr().addr().wrapping_sub(base) < aligned_bytes.len());
+        assert!(view.directory().as_ptr().addr().wrapping_sub(base) < aligned_bytes.len());
         let first_length = view.toc.lengths;
         assert_eq!(view.row_index_entry(usize::MAX), None);
         assert_eq!(view.directory(), &built.directory[..]);
@@ -3983,12 +3999,12 @@ mod read_id_tests {
 
         // Put onto the workspace slab and verify reads.
         let mut shelf = ImplShelf::new(ImplShelfOpts {});
-        shelf.put_framed(krate, &raw).expect("put_framed");
+        crate::must_ok(shelf.put_framed(krate, &raw), "put_framed");
         let set = TableSet::lent(&shelf, alloc);
-        assert_eq!(set.directory(krate).expect("dir"), &built.directory[..]);
-        assert_eq!(set.no_impls_of(krate).expect("no_impls"), &built.no_impls_of[..]);
+        assert_eq!(crate::must_ok(set.directory(krate), "dir"), &built.directory[..]);
+        assert_eq!(crate::must_ok(set.no_impls_of(krate), "no_impls"), &built.no_impls_of[..]);
         for b in built.buckets.iter() {
-            assert_eq!(set.bucket(krate, b.id).expect("bucket"), &b.bytes[..]);
+            assert_eq!(crate::must_ok(set.bucket(krate, b.id), "bucket"), &b.bytes[..]);
         }
 
         // Old `bzimpl2` magic must be refused cleanly.
@@ -3999,10 +4015,10 @@ mod read_id_tests {
     fn shelf_proofs_are_shared_by_readers_and_expire_on_replacement() {
         let alloc = blaze_own::testing::heap().alloc();
         let krate = CrateItemKey(ContentId([0x42; 32]));
-        let built = surface::build_impl_index(krate, &[], alloc).expect("empty index");
+        let built = crate::must_ok(surface::build_impl_index(krate, &[], alloc), "empty index");
         let mut raw = framed(&built, Global);
         let mut shelf = ImplShelf::new(ImplShelfOpts {});
-        shelf.put_framed(krate, &raw).expect("insert");
+        crate::must_ok(shelf.put_framed(krate, &raw), "insert");
         let checks = Cell::new(0);
         for _ in 0..3 {
             let reader = TableSet::lent(&shelf, alloc);
@@ -4010,12 +4026,12 @@ mod read_id_tests {
             assert!(reader.take_notes().is_empty());
             // SAFETY: the directory checker is the real DirectoryView::read, with
             // a counter. The same slot retains the identical immutable range.
-            let view = unsafe {
+            let view = crate::must_ok(unsafe {
                 reader.open_impl(krate, ImplPart::Directory, |bytes| {
                     checks.set(checks.get() + 1);
                     surface::DirectoryView::read(bytes)
                 }, |bytes| Ok(surface::DirectoryView::trusted(bytes)))
-            }.expect("verified directory");
+            }, "verified directory");
             assert_eq!(view.krate(), krate);
         }
         assert_eq!(checks.get(), 1);
@@ -4023,14 +4039,14 @@ mod read_id_tests {
         impl ShelfSource for Pages<'_> {
             fn framed(&self, _: CrateItemKey) -> Option<&[u8]> { Some(self.0) }
         }
-        let source = Pages(shelf.framed_bytes(krate).unwrap());
+        let source = Pages(crate::must_some(shelf.framed_bytes(krate), "framed bytes"));
         let shared = SharedPages::new(&source);
         let empty = ImplShelf::new(ImplShelfOpts {});
         let malformed = Pages(b"cut");
         assert!(matches!(TableSet::paged(&empty, &malformed, alloc).directory(krate),
             Err(NoTables { frame: Some(ShelfError::Malformed { at: 0, .. }), .. })));
         let missing = NoTables { krate, record: RecordKind::Directory, frame: None };
-        let page = shared.open(krate, missing).expect("pin layout");
+        let page = crate::must_ok(shared.open(krate, missing), "pin layout");
         let LayoutOwner::Shared(descriptor) = &page.layout else { panic!("expected shared page") };
         assert!(descriptor.digest.get().is_none(), "ordinary lookups do not hash the page");
         let expected = impl_tables_out(&built);
@@ -4039,25 +4055,25 @@ mod read_id_tests {
             assert_eq!(reader.content_id(krate), Ok(expected));
             assert_eq!(descriptor.digest.get(), Some(&expected));
             let Held::Paged { opened, .. } = &reader.held else { panic!("expected paged reader") };
-            assert!(core::ptr::eq(opened.borrow().get(&krate).expect("cached page").layout(), page.layout()));
+            assert!(core::ptr::eq(crate::must_some(opened.borrow().get(&krate), "cached page").layout(), page.layout()));
             assert!(reader.take_notes().is_empty());
             // SAFETY: the directory check validates the exact range borrowed from source.
-            unsafe {
+            crate::must_ok(unsafe {
                 reader.open_impl(krate, ImplPart::Directory, |bytes| {
                     checks.set(checks.get() + 1);
                     surface::DirectoryView::read(bytes)
                 }, |bytes| Ok(surface::DirectoryView::trusted(bytes)))
-            }.unwrap();
+            }, "verified paged directory");
         }
         assert_eq!(checks.get(), 2, "one check per owner across all paged readers");
         drop(shared);
         let table = &shelf.tables[0];
         assert!(table.filter.get().is_none(), "the directory cannot verify a filter");
         raw[table.layout.dir_off] ^= 1;
-        shelf.upsert_framed(krate, &raw).expect("valid framing with corrupt directory");
+        crate::must_ok(shelf.upsert_framed(krate, &raw), "valid framing with corrupt directory");
         let reader = TableSet::lent(&shelf, alloc);
         assert!(matches!(reader.directory_view(krate), Err(ImplLookupError::Format { record: RecordKind::Directory, .. })));
-        assert_eq!(reader.filter_view(krate).expect("separate valid filter").krate(), krate);
+        assert_eq!(crate::must_ok(reader.filter_view(krate), "separate valid filter").krate(), krate);
     }
 
     #[test]
@@ -4070,7 +4086,7 @@ mod read_id_tests {
             bytes[16] = b;
             LibKey(ContentId(bytes))
         };
-        let shape = |id: u8| SelfShape::new(surface::Shape::Def(item(id))).expect("valid shape");
+        let shape = |id: u8| crate::must_ok(SelfShape::new(surface::Shape::Def(item(id))), "valid shape");
         let row_v1 = [surface::ImplRow {
             impl_: item(1),
             trait_: None,
@@ -4088,25 +4104,25 @@ mod read_id_tests {
                 header: ContentId([2; 32]),
             },
         ];
-        let built_v1 = surface::build_impl_index(krate, &row_v1, alloc).expect("build v1");
-        let built_v2 = surface::build_impl_index(krate, &row_v2, alloc).expect("build v2");
+        let built_v1 = crate::must_ok(surface::build_impl_index(krate, &row_v1, alloc), "build v1");
+        let built_v2 = crate::must_ok(surface::build_impl_index(krate, &row_v2, alloc), "build v2");
         let raw_v1 = framed(&built_v1, Global);
         let raw_v2 = framed(&built_v2, Global);
 
         let mut shelf = ImplShelf::new(ImplShelfOpts {});
-        shelf.upsert_framed(krate, &raw_v1).expect("wave 0 upsert");
-        let before = TableSet::lent(&shelf, alloc).content_id(krate).expect("original snapshot");
+        crate::must_ok(shelf.upsert_framed(krate, &raw_v1), "wave 0 upsert");
+        let before = crate::must_ok(TableSet::lent(&shelf, alloc).content_id(krate), "original snapshot");
         assert_eq!(before, impl_tables_out(&built_v1));
         assert!(matches!(shelf.put_framed(krate, &raw_v2), Err(ShelfError::Twice(_))), "strict put_framed still refuses duplicates");
-        shelf.upsert_framed(krate, &raw_v2).expect("wave 1 re-entry upsert must replace instead of failing Twice");
+        crate::must_ok(shelf.upsert_framed(krate, &raw_v2), "wave 1 re-entry upsert must replace instead of failing Twice");
         assert_eq!(shelf.len(), 1);
         let set = TableSet::lent(&shelf, alloc);
-        assert_ne!(before, set.content_id(krate).expect("replacement snapshot"));
+        assert_ne!(before, crate::must_ok(set.content_id(krate), "replacement snapshot"));
         assert_eq!(set.content_id(krate), Ok(impl_tables_out(&built_v2)));
-        assert_eq!(set.directory(krate).expect("dir"), &built_v2.directory[..]);
-        assert_eq!(set.no_impls_of(krate).expect("no_impls"), &built_v2.no_impls_of[..]);
+        assert_eq!(crate::must_ok(set.directory(krate), "dir"), &built_v2.directory[..]);
+        assert_eq!(crate::must_ok(set.no_impls_of(krate), "no_impls"), &built_v2.no_impls_of[..]);
         for b in built_v2.buckets.iter() {
-            assert_eq!(set.bucket(krate, b.id).expect("bucket"), &b.bytes[..]);
+            assert_eq!(crate::must_ok(set.bucket(krate, b.id), "bucket"), &b.bytes[..]);
         }
     }
 
@@ -4122,27 +4138,27 @@ mod read_id_tests {
             LibKey(ContentId(b))
         };
         let tr = item_in(k1, 90);
-        let sh1 = SelfShape::new(surface::Shape::Def(item_in(k1, 80))).expect("sh1");
-        let sh2 = SelfShape::new(surface::Shape::Def(item_in(k2, 81))).expect("sh2");
+        let sh1 = crate::must_ok(SelfShape::new(surface::Shape::Def(item_in(k1, 80))), "sh1");
+        let sh2 = crate::must_ok(SelfShape::new(surface::Shape::Def(item_in(k2, 81))), "sh2");
         let r1 = [surface::ImplRow { impl_: item_in(k1, 1), trait_: Some(tr), shape: sh1, flags: surface::ImplFlags::NONE, header: ContentId([1; 32]) }];
         let r2 = [surface::ImplRow { impl_: item_in(k2, 2), trait_: Some(tr), shape: sh2, flags: surface::ImplFlags::NONE, header: ContentId([2; 32]) }];
-        let b1 = surface::build_impl_index(k1, &r1, alloc).expect("b1");
-        let b2 = surface::build_impl_index(k2, &r2, alloc).expect("b2");
+        let b1 = crate::must_ok(surface::build_impl_index(k1, &r1, alloc), "b1");
+        let b2 = crate::must_ok(surface::build_impl_index(k2, &r2, alloc), "b2");
 
         let mut shelf = ImplShelf::new(ImplShelfOpts {});
-        shelf.put(k2, &b2).expect("put k2");
-        shelf.put(k1, &b1).expect("put k1");
+        crate::must_ok(shelf.put(k2, &b2), "put k2");
+        crate::must_ok(shelf.put(k1, &b1), "put k1");
         // The sorted crate index is independent of append order and both framed
         // records occupy adjacent, non-overlapping spans of the one allocation.
-        let bytes2 = shelf.framed_bytes(k2).expect("crate 2 span");
-        let bytes1 = shelf.framed_bytes(k1).expect("crate 1 span");
+        let bytes2 = crate::must_some(shelf.framed_bytes(k2), "crate 2 span");
+        let bytes1 = crate::must_some(shelf.framed_bytes(k1), "crate 1 span");
         assert_eq!(bytes2.as_ptr(), shelf.slab.as_ptr().cast::<u8>());
         assert_eq!(bytes2.as_ptr().wrapping_add(bytes2.len()), bytes1.as_ptr());
         assert_eq!(bytes1.len() + bytes2.len(), shelf.slab.len() * FRAMED_ALIGN);
         let set = TableSet::lent(&shelf, alloc);
         for (krate, records) in [(k1, &b1), (k2, &b2)] {
             for bucket in records.buckets.iter() {
-                assert_eq!(set.bucket(krate, bucket.id).expect("packed bucket"), &bucket.bytes[..]);
+                assert_eq!(crate::must_ok(set.bucket(krate, bucket.id), "packed bucket"), &bucket.bytes[..]);
             }
         }
         let linked = [(k1, 0usize), (k2, 1usize)];
@@ -4157,24 +4173,24 @@ mod read_id_tests {
             }
         };
         let mut found = candidates_in(&listed, tr, sh2, &set).recording(&note);
-        assert_eq!(found.next().expect("shape in second crate").expect("impl row").impl_, r2[0].impl_);
+        assert_eq!(crate::must_ok(crate::must_some(found.next(), "shape in second crate"), "impl row").impl_, r2[0].impl_);
         assert_eq!(holder.get(), 1);
         assert!(found.next().is_none());
 
         let h1 = surface::BucketKey::of(&r1[0]).hash();
         let mut holders = Covariant::new(CapVec::new(), alloc);
         let mut reads = Covariant::new(CapVec::new(), alloc);
-        set.any_bucket_holders(&linked, h1, &mut holders, &mut reads).expect("any_bucket_holders");
+        crate::must_ok(set.any_bucket_holders(&linked, h1, &mut holders, &mut reads), "any_bucket_holders");
         assert_eq!(holders.as_slice(), &[(k1, 0)]);
         assert_eq!(reads.len(), 2, "Rule 21: must record TableRead::Impls for every linked crate");
         assert_eq!(reads[0], TableRead::Impls { krate: first16(k1.0).to_be_bytes(), bucket: bucket_cell(h1) });
         assert_eq!(reads[1], TableRead::Impls { krate: first16(k2.0).to_be_bytes(), bucket: bucket_cell(h1) });
 
         // Absent bucket returns 0 holders while still recording Rule-21 reads for every linked crate.
-        let absent = surface::BucketKey::Inherent { shape: SelfShape::new(surface::Shape::Bool).expect("bool") }.hash();
+        let absent = surface::BucketKey::Inherent { shape: crate::must_ok(SelfShape::new(surface::Shape::Bool), "bool") }.hash();
         holders.clear();
         reads.clear();
-        set.any_bucket_holders(&linked, absent, &mut holders, &mut reads).expect("absent bucket");
+        crate::must_ok(set.any_bucket_holders(&linked, absent, &mut holders, &mut reads), "absent bucket");
         assert!(holders.is_empty());
         assert_eq!(reads.len(), 2);
     }
@@ -4214,30 +4230,30 @@ mod read_id_tests {
         let bump = blaze_own::testing::bump();
         let alloc = blaze_own::testing::heap().alloc();
         let names_v1: &'static blaze_scope::resolve::Names<'static> =
-            bump.alloc_val(resolve_crates(&[make_input()], Sysroot::default(), &Single(src_v1), &Serial, bump).expect("v1"));
+            bump.alloc_val(crate::must_ok(resolve_crates(&[make_input()], Sysroot::default(), &Single(src_v1), &Serial, bump), "v1"));
         let names_v2: &'static blaze_scope::resolve::Names<'static> =
-            bump.alloc_val(resolve_crates(&[make_input()], Sysroot::default(), &Single(src_v2), &Serial, bump).expect("v2"));
+            bump.alloc_val(crate::must_ok(resolve_crates(&[make_input()], Sysroot::default(), &Single(src_v2), &Serial, bump), "v2"));
 
         // Solved Names have no items-record rows. Exercise the same serialized
         // rows that the delta task receives from the records-backed source.
         let rows_of = |names: &'static blaze_scope::resolve::Names<'static>| {
-            let encoded = encode_for(names.crates()[0], false, alloc).expect("encode impl rows");
-            let items = ItemsRecord::open(aligned(&encoded, bump), alloc).expect("open impl rows");
+            let encoded = crate::must_ok(encode_for(names.crates()[0], false, alloc), "encode impl rows");
+            let items = crate::must_ok(ItemsRecord::open(aligned(&encoded, bump), alloc), "open impl rows");
             let mut rows = with alloc = alloc { Covariant::new(CapVec::with_capacity(items.impls()), alloc) };
             for i in 0..items.impls() {
-                with alloc = alloc { rows.push(items.impl_at(i).expect("read impl").expect("impl row")); }
+                with alloc = alloc { rows.push(crate::must_some(crate::must_ok(items.impl_at(i), "read impl"), "impl row")); }
             }
             rows
         };
         let rows_v1 = rows_of(names_v1);
         assert_eq!(rows_v1.len(), 3);
-        let full_v1 = write_impl_tables(names_v1, 0, &rows_v1, alloc).expect("full_v1");
+        let full_v1 = crate::must_ok(write_impl_tables(names_v1, 0, &rows_v1, alloc), "full_v1");
         let idx_v1 = ImplTables::row_index_of(&full_v1.records, &rows_v1, alloc);
         assert_eq!(idx_v1.len(), rows_v1.len());
         let mut framed_v1 = framed_with_rows(&full_v1.records, &idx_v1, Global);
         // A malformed nested record must never become a deleted impl in a
         // successful delta, even when the outer frame still checks out.
-        let frame = FramedView::open_header_unaligned(krate_key, &framed_v1).unwrap();
+        let frame = crate::must_ok(FramedView::open_header_unaligned(krate_key, &framed_v1), "open previous frame");
         let first_bucket = blaze_own::blaze_int::idx(read_u32_le(&framed_v1, frame.toc.offsets));
         let digest_at = blaze_own::blaze_int::idx(read_u32_le(&framed_v1, 44)) + frame.row_count() * 32;
         let hash_at = digest_at + frame.row_count() * 32;
@@ -4249,18 +4265,18 @@ mod read_id_tests {
             ));
             framed_v1[at] ^= 1;
         }
-        let (same, same_index) = delta_impl_tables(names_v1, 0, &rows_v1, &framed_v1, &[], alloc).expect("reuse");
+        let (same, same_index) = crate::must_ok(delta_impl_tables(names_v1, 0, &rows_v1, &framed_v1, &[], alloc), "reuse");
         assert_eq!(same.named.as_slice(), full_v1.named.as_slice());
         assert_eq!(same_index.as_slice(), idx_v1.as_slice());
         let duplicate = rows_v1[0];
         let repeated = [duplicate, duplicate];
-        let (refused, index) = delta_impl_tables(names_v1, 0, &repeated, &framed_v1, &[], alloc).expect("duplicate");
+        let (refused, index) = crate::must_ok(delta_impl_tables(names_v1, 0, &repeated, &framed_v1, &[], alloc), "duplicate");
         assert_eq!(refused.records.refused.as_slice(), &[ImplIndexError::DuplicateImpl { impl_: duplicate.key }]);
         assert!(index.is_empty() && refused.records.buckets.is_empty());
 
         let rows_v2 = rows_of(names_v2);
         assert_eq!(rows_v2.len(), 5);
-        let full_v2 = write_impl_tables(names_v2, 0, &rows_v2, alloc).expect("full_v2");
+        let full_v2 = crate::must_ok(write_impl_tables(names_v2, 0, &rows_v2, alloc), "full_v2");
 
         // Collect only `m2`'s module key as changed.
         let mut changed_mods = Covariant::new(CapVec::new(), alloc);
@@ -4272,7 +4288,7 @@ mod read_id_tests {
         changed_mods.sort_unstable();
         dedup_sorted(&mut changed_mods);
 
-        let (delta_v2, delta_idx) = delta_impl_tables(names_v2, 0, &rows_v2, &framed_v1, &changed_mods, alloc).expect("delta_v2");
+        let (delta_v2, delta_idx) = crate::must_ok(delta_impl_tables(names_v2, 0, &rows_v2, &framed_v1, &changed_mods, alloc), "delta_v2");
         assert_eq!(delta_v2.key, full_v2.key);
         assert_eq!(delta_v2.records.directory, full_v2.records.directory);
         assert_eq!(delta_v2.records.no_impls_of, full_v2.records.no_impls_of);

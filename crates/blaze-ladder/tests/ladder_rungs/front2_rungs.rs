@@ -28,6 +28,7 @@
 //! each line is appended as its rung finishes (the checker scripts keep no test output, and a
 //! run cut short still leaves every finished line).
 
+use crate::test_assert::Must;
 use super::rungs;
 
 use std::{
@@ -53,7 +54,7 @@ fn verdict_of(rung: &str) -> (&'static str, String) {
 /// Runs `rung` in a child (this binary, `FRONT2_RUNGS_ONE=rung`) with a deadline: the word and
 /// rest of its verdict, `HUNG` when killed at the deadline, `CRASHED` when it gave none.
 fn run_child(rung: &str, deadline: Duration) -> (String, String) {
-    let exe = env::current_exe().expect("this test binary's path");
+    let exe = env::current_exe().must("this test binary's path");
     let mut child = Command::new(exe)
         .args(["every_x_rung_runs_right", "--exact", "--nocapture", "--test-threads=1"])
         .env("FRONT2_RUNGS_ONE", rung)
@@ -62,9 +63,9 @@ fn run_child(rung: &str, deadline: Duration) -> (String, String) {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .expect("starting a rung's child");
+        .must("starting a rung's child");
     // Drained on its own thread so a child writing much can never block on a full pipe.
-    let mut pipe = child.stdout.take().expect("the child's stdout");
+    let mut pipe = child.stdout.take().must("the child's stdout");
     let reader = thread::spawn(move || {
         let mut text = String::new();
         let _ = pipe.read_to_string(&mut text);
@@ -72,7 +73,7 @@ fn run_child(rung: &str, deadline: Duration) -> (String, String) {
     });
     let started = Instant::now();
     let status = loop {
-        if let Some(status) = child.try_wait().expect("waiting for a rung's child") {
+        if let Some(status) = child.try_wait().must("waiting for a rung's child") {
             break Some(status);
         }
         if started.elapsed() >= deadline {
@@ -82,7 +83,7 @@ fn run_child(rung: &str, deadline: Duration) -> (String, String) {
         }
         thread::sleep(Duration::from_millis(50));
     };
-    let text = reader.join().expect("the child's stdout reader");
+    let text = reader.join().must("the child's stdout reader");
     let Some(status) = status else {
         return ("HUNG".to_string(), format!("after {} s", deadline.as_secs()));
     };
@@ -98,8 +99,8 @@ fn run_child(rung: &str, deadline: Duration) -> (String, String) {
 /// Appends one line to `FRONT2_RUNGS_OUT` (when set) at once: a run cut short keeps it.
 fn append_out(line: &str) {
     if let Some(path) = env::var_os("FRONT2_RUNGS_OUT") {
-        let mut file = fs::OpenOptions::new().create(true).append(true).open(&path).expect("opening FRONT2_RUNGS_OUT");
-        file.write_all(format!("{line}\n").as_bytes()).expect("writing FRONT2_RUNGS_OUT");
+        let mut file = fs::OpenOptions::new().create(true).append(true).open(&path).must("opening FRONT2_RUNGS_OUT");
+        file.write_all(format!("{line}\n").as_bytes()).must("writing FRONT2_RUNGS_OUT");
     }
 }
 
@@ -122,7 +123,7 @@ fn every_x_rung_runs_right() {
     let all = x::x_rungs(&ladder().join("front2"));
     if let Some(path) = env::var_os("FRONT2_RUNGS_OUT") {
         fs::write(&path, format!("FRONT2 X RUNGS: started, {} rungs, {secs} s each at most\n", all.len()))
-            .expect("starting FRONT2_RUNGS_OUT");
+            .must("starting FRONT2_RUNGS_OUT");
     }
     let a = blaze_own::testing::heap().alloc();
     let mut wrong = blaze_ladder::Covariant::new(blaze_own::cap::Vec::new(), a);

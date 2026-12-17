@@ -35,7 +35,12 @@ use blaze_typeck::{Adt, Checked, ExprId, FmtTrait, FnSig, ItemKey, LangItem, Lis
 
 use super::shown;
 
-const WRITES: &str = "an answer writes into the test's frame";
+#[track_caller]
+fn must_write(result: core::fmt::Result) {
+    if let Err(error) = result {
+        panic!("writing to the test's frame: {error}");
+    }
+}
 
 /// One question and the answer it was given.
 pub struct Entry<'a> {
@@ -69,9 +74,9 @@ impl<'a, P: FrontEnd> Asked<'a, P> {
     /// A question the walk's maker asks outside the seam (front_equal/over.rs: a static's value).
     pub fn note(&self, question: Arguments<'_>, answer: impl FnOnce(&mut Covariant<'a, String>) -> core::fmt::Result) {
         let mut q = self.text();
-        q.write_fmt(question).expect(WRITES);
+        must_write(q.write_fmt(question));
         let mut o = self.text();
-        answer(&mut o).expect(WRITES);
+        must_write(answer(&mut o));
         self.push(q, o);
     }
 
@@ -88,7 +93,8 @@ impl<'a, P: FrontEnd> Asked<'a, P> {
     }
 
     fn key_of(&self, i: usize) -> ItemKey {
-        self.inner.function(i).expect("indexed function row").key
+        let Some(row) = self.inner.function(i) else { panic!("missing function row {i}") };
+        row.key
     }
 }
 
@@ -144,43 +150,42 @@ impl<'a, P: FrontEnd> FrontEnd for Asked<'a, P> {
 
     fn resolve(&self, i: usize, item: ItemKey, args: List, ground: &mut PortableTys<'_>) -> Result<(ItemKey, List), ResolveError> {
         let mut q = self.text();
-        write!(q, "resolve in {:?}: ", self.key_of(i)).expect(WRITES);
-        instance(&mut q, ground, item, args).expect(WRITES);
+        must_write(write!(q, "resolve in {:?}: ", self.key_of(i)));
+        must_write(instance(&mut q, ground, item, args));
         let r = self.inner.resolve(i, item, args, ground);
         let mut o = self.text();
-        match &r {
+        must_write(match &r {
             Ok((k, l)) => instance(&mut o, ground, *k, *l),
             Err(e) => write!(o, "{e:?}"),
-        }
-        .expect(WRITES);
+        });
         self.push(q, o);
         r
     }
 
     fn holds(&self, i: usize, trait_: ItemKey, ty: PTy, ground: &mut PortableTys<'_>) -> Result<bool, ResolveError> {
         let mut q = self.text();
-        write!(q, "holds in {:?}: {trait_:?} for ", self.key_of(i)).expect(WRITES);
-        shown::ty(&mut q, ground.view(), ty).expect(WRITES);
+        must_write(write!(q, "holds in {:?}: {trait_:?} for ", self.key_of(i)));
+        must_write(shown::ty(&mut q, ground.view(), ty));
         let r = self.inner.holds(i, trait_, ty, ground);
         let mut o = self.text();
-        write!(o, "{r:?}").expect(WRITES);
+        must_write(write!(o, "{r:?}"));
         self.push(q, o);
         r
     }
 
     fn holds_args(&self, i: usize, trait_: ItemKey, args: &[PTy], ground: &mut PortableTys<'_>) -> Result<bool, ResolveError> {
         let mut q = self.text();
-        write!(q, "holds_args in {:?}: {trait_:?} for [", self.key_of(i)).expect(WRITES);
+        must_write(write!(q, "holds_args in {:?}: {trait_:?} for [", self.key_of(i)));
         for (idx, &ty) in args.iter().enumerate() {
             if idx > 0 {
-                write!(q, ", ").expect(WRITES);
+                must_write(write!(q, ", "));
             }
-            shown::ty(&mut q, ground.view(), ty).expect(WRITES);
+            must_write(shown::ty(&mut q, ground.view(), ty));
         }
-        write!(q, "]").expect(WRITES);
+        must_write(write!(q, "]"));
         let r = self.inner.holds_args(i, trait_, args, ground);
         let mut o = self.text();
-        write!(o, "{r:?}").expect(WRITES);
+        must_write(write!(o, "{r:?}"));
         self.push(q, o);
         r
     }
@@ -492,16 +497,15 @@ impl<'a, P: FrontEnd> FrontEnd for Asked<'a, P> {
 
     fn const_at(&mut self, need: ConstNeed, from: PTys<'_>, args: &[PTy], build: blaze_ladder::front2::const_at::BuildFacts<'_>) -> Result<SeamData, ConstAtWhy> {
         let mut q = self.text();
-        write!(q, "const_at {need:?} <").expect(WRITES);
-        shown::types(&mut q, from, args).expect(WRITES);
-        q.write_str(">").expect(WRITES);
+        must_write(write!(q, "const_at {need:?} <"));
+        must_write(shown::types(&mut q, from, args));
+        must_write(q.write_str(">"));
         let r = self.inner.const_at(need, from, args, build);
         let mut o = self.text();
-        match &r {
+        must_write(match &r {
             Ok(d) => shown::data(&mut o, d),
             Err(why) => write!(o, "{why:?}"),
-        }
-        .expect(WRITES);
+        });
         self.push(q, o);
         r
     }
@@ -509,13 +513,12 @@ impl<'a, P: FrontEnd> FrontEnd for Asked<'a, P> {
     fn const_fn_instance(&self, key: InstanceKey, ground: &mut PortableTys<'_>, scratch: Alloc<'_>) -> Option<Instance> {
         let r = self.inner.const_fn_instance(key, ground, scratch);
         let mut o = self.text();
-        match &r {
+        must_write(match &r {
             Some(Instance { item, args }) => instance(&mut o, ground, *item, *args),
             None => o.write_str("none"),
-        }
-        .expect(WRITES);
+        });
         let mut q = self.text();
-        write!(q, "const_fn_instance {key:?}").expect(WRITES);
+        must_write(write!(q, "const_fn_instance {key:?}"));
         self.push(q, o);
         r
     }
@@ -523,13 +526,12 @@ impl<'a, P: FrontEnd> FrontEnd for Asked<'a, P> {
     fn const_vtable_ref(&self, key: blaze_build::vtable::VtableKey, ground: &mut PortableTys<'_>, scratch: Alloc<'_>) -> Option<blaze_build::vtable::VtableRef> {
         let r = self.inner.const_vtable_ref(key, ground, scratch);
         let mut o = self.text();
-        match &r {
+        must_write(match &r {
             Some(v) => write!(o, "{v:?}"),
             None => o.write_str("none"),
-        }
-        .expect(WRITES);
+        });
         let mut q = self.text();
-        write!(q, "const_vtable_ref {key:?}").expect(WRITES);
+        must_write(write!(q, "const_vtable_ref {key:?}"));
         self.push(q, o);
         r
     }
@@ -600,17 +602,16 @@ impl<'a, P: FrontEnd> FrontEnd for Asked<'a, P> {
 
     fn normalize(&self, trait_: ItemKey, name: Name, args: &[PTy], ground: &mut PortableTys<'_>) -> Result<Option<PTy>, ResolveError> {
         let mut q = self.text();
-        write!(q, "normalize <{trait_:?}>::{name:?} <").expect(WRITES);
-        shown::types(&mut q, ground.view(), args).expect(WRITES);
-        q.write_str(">").expect(WRITES);
+        must_write(write!(q, "normalize <{trait_:?}>::{name:?} <"));
+        must_write(shown::types(&mut q, ground.view(), args));
+        must_write(q.write_str(">"));
         let r = self.inner.normalize(trait_, name, args, ground);
         let mut o = self.text();
-        match &r {
+        must_write(match &r {
             Ok(Some(t)) => shown::ty(&mut o, ground.view(), *t),
             Ok(None) => o.write_str("none"),
             Err(e) => write!(o, "{e:?}"),
-        }
-        .expect(WRITES);
+        });
         self.push(q, o);
         r
     }

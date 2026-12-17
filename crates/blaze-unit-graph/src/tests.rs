@@ -60,7 +60,7 @@ trait Own {
 
 impl<T: fmt::Display + ?Sized> Own for T {
     fn own(&self) -> Txt {
-        blaze_own::format_in!(a(), "{}", self)
+        crate::format_cap(a(), format_args!("{}", self))
     }
 }
 
@@ -80,13 +80,13 @@ fn join<S: AsRef<str>>(parts: &[S], sep: &str) -> Buffer {
 /// it into its own `String` (blaze-sim's test API still holds the global heap's; no `std` path is
 /// named here, so the tests are ready for the blaze edition once its tests are built: S5b).
 fn oracle(why: fmt::Arguments<'_>) -> Broke {
-    Broke::oracle(blaze_own::format_in!(a(), "{}", why).as_str())
+    Broke::oracle(crate::format_cap(a(), why).as_str())
 }
 
 /// The harness gone wrong (see [`oracle`]): `Broke::Harness` has no constructor from text, so the
 /// text is converted by `From<&str>` into the variant's own `String`.
 fn harness(why: fmt::Arguments<'_>) -> Broke {
-    Broke::Harness(blaze_own::format_in!(a(), "{}", why).as_str().into())
+    Broke::Harness(crate::format_cap(a(), why).as_str().into())
 }
 
 /// tempo-primitives and reth-codecs in miniature: dev-dependency unification (src/tests/dev_unify.rs).
@@ -247,7 +247,9 @@ impl P {
             features.push(FeatureDef { name: t(name), values: vs });
         }
         for d in self.deps.iter().filter(|d| d.optional) {
-            let named = self.features.iter().any(|(_, vs)| vs.iter().any(|v| *v == blaze_own::format_in!(a(), "dep:{}", d.key)));
+            let named = self.features.iter().any(|(_, vs)| {
+                vs.iter().any(|v| v.strip_prefix("dep:") == Some(d.key.as_str()))
+            });
             let exists = features.iter().any(|f: &FeatureDef<'_>| f.name.as_str() == d.key);
             if !named && !exists {
                 let mut vs = scratch(a());
@@ -281,7 +283,8 @@ impl P {
             for f in required.iter() {
                 required_features.push(t(f));
             }
-            bins.push(Bin { name: t(b), root: t(&blaze_own::format_in!(a(), "src/bin/{b}.rs")), required_features });
+            let root = crate::format_cap(a(), format_args!("src/bin/{b}.rs"));
+            bins.push(Bin { name: t(b), root, required_features });
         }
         let mut extras = scratch(a());
         for (kind, name, required) in self.extras.iter() {
@@ -295,7 +298,8 @@ impl P {
                 ExtraKind::Example => "examples",
                 ExtraKind::Bench => "benches",
             };
-            extras.push(Extra { kind: *kind, name: t(name), root: t(&blaze_own::format_in!(a(), "{dir}/{name}.rs")), harness: true, test: *kind == ExtraKind::Test, required_features });
+            let root = crate::format_cap(a(), format_args!("{dir}/{name}.rs"));
+            extras.push(Extra { kind: *kind, name: t(name), root, harness: true, test: *kind == ExtraKind::Test, required_features });
         }
         Package {
             name: t(&self.name),
@@ -333,7 +337,7 @@ fn lock_text(world: &[P]) -> Buffer {
         prefixes.entry((q.name.as_str(), q.version.as_str())).or_insert(q);
     }
     for p in world {
-        with alloc = a() { out.push_str(&blaze_own::format_in!(a(), "\n[[package]]\nname = \"{}\"\nversion = \"{}\"\n", p.name, p.version)); }
+        with alloc = a() { out.push_str(&crate::format_cap(a(), format_args!("\n[[package]]\nname = \"{}\"\nversion = \"{}\"\n", p.name, p.version))); }
         if !p.member {
             with alloc = a() { out.push_str("source = \"registry+https://github.com/rust-lang/crates.io-index\"\n"); }
             with alloc = a() { out.push_str("checksum = \"0000000000000000000000000000000000000000000000000000000000000000\"\n"); }
@@ -348,7 +352,7 @@ fn lock_text(world: &[P]) -> Buffer {
             let entry = if counts.get(q.name.as_str()) == Some(&1) {
                 q.name.clone()
             } else {
-                blaze_own::format_in!(a(), "{} {}", q.name, q.version)
+                crate::format_cap(a(), format_args!("{} {}", q.name, q.version))
             };
             entries.push(entry);
         }
@@ -357,7 +361,7 @@ fn lock_text(world: &[P]) -> Buffer {
         if !entries.is_empty() {
             with alloc = a() { out.push_str("dependencies = [\n"); }
             for e in entries.iter() {
-                with alloc = a() { out.push_str(&blaze_own::format_in!(a(), " \"{e}\",\n")); }
+                with alloc = a() { out.push_str(&crate::format_cap(a(), format_args!(" \"{e}\",\n"))); }
             }
             with alloc = a() { out.push_str("]\n"); }
         }
@@ -448,18 +452,18 @@ fn lines(graph: &UnitGraph<'_>) -> Vs<Txt> {
             let kind = match &u.kind {
                 UnitKind::Lib => "lib".own(),
                 UnitKind::ProcMacro => "proc-macro".own(),
-                UnitKind::Bin(b) => blaze_own::format_in!(a(), "bin:{b}"),
+                UnitKind::Bin(b) => crate::format_cap(a(), format_args!("bin:{b}")),
                 UnitKind::BuildScript => "build".own(),
                 UnitKind::Test { bin: None } => "test".own(),
-                UnitKind::Test { bin: Some(b) } => blaze_own::format_in!(a(), "test:{b}"),
-                UnitKind::IntegrationTest(x) => blaze_own::format_in!(a(), "integration-test:{}", x.name),
-                UnitKind::Example(x) => blaze_own::format_in!(a(), "example:{}", x.name),
-                UnitKind::Bench(x) => blaze_own::format_in!(a(), "bench:{}", x.name),
+                UnitKind::Test { bin: Some(b) } => crate::format_cap(a(), format_args!("test:{b}")),
+                UnitKind::IntegrationTest(x) => crate::format_cap(a(), format_args!("integration-test:{}", x.name)),
+                UnitKind::Example(x) => crate::format_cap(a(), format_args!("example:{}", x.name)),
+                UnitKind::Bench(x) => crate::format_cap(a(), format_args!("bench:{}", x.name)),
             };
             let side = if u.for_host { "host" } else { "target" };
             let fs: Vs<&str> = u.features.iter().map(|f| f.as_str()).collect();
-            let ds: Vs<Txt> = u.deps.iter().map(|d| blaze_own::format_in!(a(), "{}={}", d.name, graph.units[d.unit.index()].name)).collect();
-            blaze_own::format_in!(a(), "{} {} {kind} {side} [{}] -> {}", u.name, u.version, join(fs.as_slice(), ",").as_str(), join(ds.as_slice(), ",").as_str())
+            let ds: Vs<Txt> = u.deps.iter().map(|d| crate::format_cap(a(), format_args!("{}={}", d.name, graph.units[d.unit.index()].name))).collect();
+            crate::format_cap(a(), format_args!("{} {} {kind} {side} [{}] -> {}", u.name, u.version, join(fs.as_slice(), ",").as_str(), join(ds.as_slice(), ",").as_str()))
         })
         .collect()
 }
@@ -636,7 +640,7 @@ fn required_features_skip_a_test_example_or_bench_and_say_so() {
         .extra_requiring(ExtraKind::Example, "both", &["sync", "bench"])
         .extra_requiring(ExtraKind::Test, "plain", &[])];
     let tests = Opts { tests: true, ..opts(Resolver::V2) };
-    let graph = solve(&world, &tests).unwrap_or_else(|e| panic!("{e}"));
+    let graph = crate::must_ok(solve(&world, &tests), "resolve workspace");
     let extras: Vs<Txt> = lines(&graph).iter().filter(|l| l.contains("integration-test:") || l.contains("example:") || l.contains("bench:")).cloned().collect();
     assert_eq!(extras, fixture(["turso 1.0.0 integration-test:plain target [] -> turso=turso".own()]), "only the target with nothing required");
     let said: Vs<(LeftOutKind, &str, Vs<&str>)> =
@@ -655,12 +659,12 @@ fn required_features_skip_a_test_example_or_bench_and_say_so() {
     assert!(note.contains("bench target `logical_log_serialization` of package `turso`") && note.contains("`bench` is not enabled"), "{note}");
     let two = graph.left_out[1].own();
     assert!(two.contains("required features `bench`, `sync` are not enabled"), "{two}");
-    let bytes = record::encode(&graph, &tests.target, &mac(), a()).expect("its own cfg");
-    let back = record::decode(bytes.as_slice(), a()).expect("the record decodes");
+    let bytes = crate::must_ok(record::encode(&graph, &tests.target, &mac(), a()), "its own cfg");
+    let back = crate::must_ok(record::decode(bytes.as_slice(), a()), "the record decodes");
     assert_eq!(back.graph.left_out, graph.left_out, "the record holds the left-out targets");
 
     let on = Opts { features: fixture(["bench".own(), "sync".own()]), ..tests.clone() };
-    let graph = solve(&world, &on).unwrap_or_else(|e| panic!("{e}"));
+    let graph = crate::must_ok(solve(&world, &on), "resolve workspace");
     let made: Vs<Txt> = lines(&graph).iter().filter(|l| l.contains("example:") || l.contains("bench:") || l.contains(" bin:")).cloned().collect();
     assert_eq!(made.len(), 4, "TWIN: with the features on every target is a unit: {made:?}");
     assert!(graph.left_out.is_empty(), "TWIN: nothing is left out: {:?}", graph.left_out);
@@ -799,8 +803,8 @@ fn integration_tests_examples_and_benches_are_units() {
         Ok(lock) => lock,
         Err(e) => panic!("fixture lock: {e}\n{}", text.as_str()),
     };
-    let root = lock.named("pkg").next().expect("pkg is locked");
-    let rand = lock.named("rand").next().expect("rand is locked");
+    let root = crate::must_some(lock.named("pkg").next(), "pkg is locked");
+    let rand = crate::must_some(lock.named("rand").next(), "rand is locked");
     let graph_for = |tests: bool| -> Buffer {
         let mut roots = scratch(a());
         roots.push(root);
@@ -899,13 +903,13 @@ fn diamond_weak_activation_and_feature_cycles_are_order_independent() {
         pkg("foo").feature("simd", &[]),
     ];
     let options = opts(Resolver::V2);
-    let first = solve(&world, &options).expect("resolve diamond");
+    let first = crate::must_ok(solve(&world, &options), "resolve diamond");
     let output = lines(&first);
     assert_eq!(features_of(&output, "shared "), fixture(["shared 1.0.0 lib target [again,enable,weak] -> foo=foo".own()]));
     assert_eq!(features_of(&output, "foo "), fixture(["foo 1.0.0 lib target [simd] -> ".own()]));
     world[0].deps.as_mut_slice().reverse();
     world[3].features.as_mut_slice().reverse();
-    let reversed = solve_by(&world, &options, &mut |_| 0).expect("reverse declarations and work order");
+    let reversed = crate::must_ok(solve_by(&world, &options, &mut |_| 0), "reverse declarations and work order");
     assert_eq!(first.units, reversed.units);
     // Lock IDs are file positions. Compare resolved identities after changing those positions.
     world.reverse();
@@ -917,14 +921,14 @@ fn duplicate_lock_identity_and_conflicting_manifest_answers_are_rejected() {
     let duplicate = lock_text(&[pkg("app").member(), pkg("app").member()]);
     assert!(Lock::read(duplicate.as_bytes(), a()).is_err());
     let text = lock_text(&[pkg("app").member()]);
-    let lock = Lock::read(text.as_bytes(), a()).expect("one lock slot");
+    let lock = crate::must_ok(Lock::read(text.as_bytes(), a()), "one lock slot");
     let target = mac();
     let id = LockId(0);
     let ask = Ask { roots: fixture([id]), features: scratch(a()), all_features: false, no_default_features: false, tests: false };
     let mut res = Resolution::new(&lock, &target, &target, &ask, Resolver::V2, a());
     let mut facts = pkg("app").feature("default", &["fast"]).feature("fast", &[]).facts();
     facts.features.as_mut_slice().reverse();
-    res.member(id, facts).expect("directly supplied definitions in declaration order");
+    crate::must_ok(res.member(id, facts), "directly supplied definitions in declaration order");
     assert!(matches!(res.package(id, Some(pkg("other").facts())),
         Err(UnitError::PackageMismatch { id: slot, locked, supplied })
             if slot == id && locked.as_str() == "app" && supplied.as_str() == "other"));
@@ -932,18 +936,18 @@ fn duplicate_lock_identity_and_conflicting_manifest_answers_are_rejected() {
     assert!(matches!(res.member(id, repeated), Err(UnitError::DuplicateFeature { feature, .. }) if feature.as_str() == "fast"));
     for other in [pkg("app").member().version("2.0.0"), pkg("app")] {
         let other_text = lock_text(&[other]);
-        let other_lock = Lock::read(other_text.as_bytes(), a()).expect("different version or source");
+        let other_lock = crate::must_ok(Lock::read(other_text.as_bytes(), a()), "different version or source");
         let mut dst = Resolution::new(&other_lock, &target, &target, &ask, Resolver::V2, a());
-        assert!(matches!(res.move_packages_into(&mut dst), Err(UnitError::IncompatibleLocks)));
+        assert!(matches!(crate::must_err(res.move_packages_into(&mut dst), "incompatible locks"), UnitError::IncompatibleLocks));
     }
     // Failed replacements and transfers leave the previous answer intact.
-    let Pass::Done(graph) = res.pass().expect("previous answer") else { panic!("missing app") };
+    let Pass::Done(graph) = crate::must_ok(res.pass(), "previous answer") else { panic!("missing app") };
     assert_eq!(lines(&graph), fixture(["app 1.0.0 lib target [default,fast] -> ".own()]));
-    let shifted = blaze_own::format_in!(a(), "# generated lock\n{}", text.as_str());
-    let same = Lock::read(shifted.as_bytes(), a()).expect("same table with a comment");
+    let shifted = crate::format_cap(a(), format_args!("# generated lock\n{}", text.as_str()));
+    let same = crate::must_ok(Lock::read(shifted.as_bytes(), a()), "same table with a comment");
     let mut dst = Resolution::new(&same, &target, &target, &ask, Resolver::V2, a());
-    res.move_packages_into(&mut dst).expect("package identity ignores source line numbers");
-    let Pass::Done(moved) = dst.pass().expect("transferred answer") else { panic!("missing transferred app") };
+    crate::must_ok(res.move_packages_into(&mut dst), "package identity ignores source line numbers");
+    let Pass::Done(moved) = crate::must_ok(dst.pass(), "transferred answer") else { panic!("missing transferred app") };
     assert_eq!(graph.units, moved.units);
 }
 
@@ -1187,12 +1191,12 @@ fn large_parent_row_selects_registry_versions_and_git_urls() {
     let mut expected = scratch(a());
     with alloc = a() { text.push_str("version = 4\n[[package]]\nname = 'app'\nversion = '1.0.0'\ndependencies = [\n"); }
     for minor in (0u32..256).rev() {
-        let url = blaze_own::format_in!(a(), "https://example.com/repo-{minor}");
-        let git = blaze_own::format_in!(a(), "git+{url}.git");
+        let url = crate::format_cap(a(), format_args!("https://example.com/repo-{minor}"));
+        let git = crate::format_cap(a(), format_args!("git+{url}.git"));
         for source in ["registry+https://example.com/index", git.as_str()] {
             with alloc = a() {
-                text.push_str(&blaze_own::format_in!(a(), "'foo 1.{minor}.0 ({source})',\n"));
-                tables.push_str(&blaze_own::format_in!(a(), "[[package]]\nname = 'foo'\nversion = '1.{minor}.0'\nsource = '{source}"));
+                text.push_str(&crate::format_cap(a(), format_args!("'foo 1.{minor}.0 ({source})',\n")));
+                tables.push_str(&crate::format_cap(a(), format_args!("[[package]]\nname = 'foo'\nversion = '1.{minor}.0'\nsource = '{source}")));
                 if source == git.as_str() {
                     tables.push_str("#0123456789abcdef0123456789abcdef01234567");
                 }
@@ -1203,13 +1207,13 @@ fn large_parent_row_selects_registry_versions_and_git_urls() {
         let first = 1 + 2 * (255 - minor);
         let source = if minor % 2 == 0 {
             expected.push(LockId(first));
-            DepSource::Registry { req: Some(blaze_own::format_in!(a(), "=1.{minor}.0")) }
+            DepSource::Registry { req: Some(crate::format_cap(a(), format_args!("=1.{minor}.0"))) }
         } else {
             expected.push(LockId(first + 1));
             DepSource::Git { url }
         };
         app.deps.push(Dep {
-            key: blaze_own::format_in!(a(), "alias_{minor}"),
+            key: crate::format_cap(a(), format_args!("alias_{minor}")),
             package: t("foo"),
             kind: DepKind::Normal,
             platform: None,
@@ -1224,27 +1228,27 @@ fn large_parent_row_selects_registry_versions_and_git_urls() {
         text.push_str("]\n");
         text.push_str(tables.as_str());
     }
-    let lock = Lock::read(text.as_bytes(), a()).expect("fully qualified parent row");
+    let lock = crate::must_ok(Lock::read(text.as_bytes(), a()), "fully qualified parent row");
     let target = mac();
     let ask = Ask { roots: fixture([LockId(0)]), features: scratch(a()), all_features: false, no_default_features: false, tests: false };
     let mut res = Resolution::new(&lock, &target, &target, &ask, Resolver::V2, a());
-    res.member(LockId(0), app).expect("app");
-    let Pass::Need(ids) = res.pass().expect("resolve aliases") else { panic!("expected unanswered children") };
+    crate::must_ok(res.member(LockId(0), app), "app");
+    let Pass::Need(ids) = crate::must_ok(res.pass(), "resolve aliases") else { panic!("expected unanswered children") };
     assert_eq!(ids, expected);
 }
 
 #[test]
 fn git_revisions_resolve_both_object_formats_and_refuse_invalid_fragments() {
     let sha256 = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
-    let lock_text = |oid: &str| blaze_own::format_in!(a(),
+    let lock_text = |oid: &str| crate::format_cap(a(), format_args!(
         "[[package]]\nname='app'\nversion='1.0.0'\ndependencies=['foo']\n\
          [[package]]\nname='foo'\nversion='1.0.0'\nsource='git+https://host/foo?rev={oid}#{oid}'\n"
-    );
+    ));
     let target = mac();
     let ask = Ask { roots: fixture([LockId(0)]), features: scratch(a()), all_features: false, no_default_features: false, tests: false };
     for oid in [&sha256[..40], sha256] {
         let text = lock_text(oid);
-        let lock = Lock::read(text.as_bytes(), a()).expect("full Git object ID");
+        let lock = crate::must_ok(Lock::read(text.as_bytes(), a()), "full Git object ID");
         let mut res = Resolution::new(&lock, &target, &target, &ask, Resolver::V2, a());
         let app = |url| {
             let mut p = pkg("app").member().dep(dep("foo")).facts();
@@ -1254,9 +1258,9 @@ fn git_revisions_resolve_both_object_formats_and_refuse_invalid_fragments() {
         for bad in ["https://host/foo#abc", "https:///foo", "https://host/foo?rev="] {
             assert!(matches!(res.member(LockId(0), app(t(bad))), Err(UnitError::NotLocked { .. })));
         }
-        let mut url = blaze_own::format_in!(a(), "https://host/foo?rev={oid}");
+        let mut url = crate::format_cap(a(), format_args!("https://host/foo?rev={oid}"));
         url.as_mut_str()["https://host/foo?rev=".len()..].make_ascii_uppercase();
-        res.member(LockId(0), app(url)).expect("full rev selector");
+        crate::must_ok(res.member(LockId(0), app(url)), "full rev selector");
         assert!(matches!(res.pass(), Ok(Pass::Need(ids)) if ids.as_slice() == &[LockId(1)]));
     }
     for invalid in [
@@ -1269,15 +1273,15 @@ fn git_revisions_resolve_both_object_formats_and_refuse_invalid_fragments() {
         assert!(Lock::read(lock_text(invalid).as_bytes(), a()).is_err());
     }
     // Direct package facts normalize `file:/...` to match canonical `file:///...` lock entries.
-    let file_lock = blaze_own::format_in!(a(),
+    let file_lock = crate::format_cap(a(), format_args!(
         "[[package]]\nname='app'\nversion='1.0.0'\ndependencies=['foo']\n\
          [[package]]\nname='foo'\nversion='1.0.0'\nsource='git+file:///tmp/repo?branch=main#{sha256}'\n"
-    );
-    let lock = Lock::read(file_lock.as_bytes(), a()).expect("file lock");
+    ));
+    let lock = crate::must_ok(Lock::read(file_lock.as_bytes(), a()), "file lock");
     let mut res = Resolution::new(&lock, &target, &target, &ask, Resolver::V2, a());
     let mut p = pkg("app").member().dep(dep("foo")).facts();
     p.deps[0].source = DepSource::Git { url: t("file:/tmp/repo?branch=main") };
-    res.member(LockId(0), p).expect("normalized file URL");
+    crate::must_ok(res.member(LockId(0), p), "normalized file URL");
     assert!(matches!(res.pass(), Ok(Pass::Need(ids)) if ids.as_slice() == &[LockId(1)]));
 }
 
@@ -1304,7 +1308,7 @@ name = "foo"
 version = "1.0.0"
 source = "git+https://host/other#cccccccccccccccccccccccccccccccccccccccc"
 "#;
-    let lock = Lock::read(text.as_bytes(), a()).expect("lock");
+    let lock = crate::must_ok(Lock::read(text.as_bytes(), a()), "lock");
     let target = mac();
     let ask = Ask { roots: fixture([LockId(0)]), features: scratch(a()), all_features: false, no_default_features: false, tests: false };
     let mut res = Resolution::new(&lock, &target, &target, &ask, Resolver::V2, a());
@@ -1313,28 +1317,28 @@ source = "git+https://host/other#cccccccccccccccccccccccccccccccccccccccc"
         p.deps[0].source = DepSource::Git { url: t(url) };
         p
     };
-    res.member(LockId(0), app("https://host/foo")).expect("app");
+    crate::must_ok(res.member(LockId(0), app("https://host/foo")), "app");
     assert!(matches!(res.pass(), Err(UnitError::AmbiguousLock { .. })));
-    res.member(LockId(0), app("https://host/other")).expect("replacement answer");
+    crate::must_ok(res.member(LockId(0), app("https://host/other")), "replacement answer");
     assert!(matches!(res.pass(), Ok(Pass::Need(ids)) if ids.as_slice() == &[LockId(2)]));
 }
 
 #[test]
 fn registry_ties_are_ambiguous_in_either_order_and_singletons_still_check_requirements() {
     for versions in [["1.0.0", "1.1.0"], ["1.1.0", "1.0.0"]] {
-        let text = blaze_own::format_in!(a(),
+        let text = crate::format_cap(a(), format_args!(
             "[[package]]\nname='app'\nversion='1.0.0'\ndependencies=['foo 1.0.0','foo 1.1.0','bar']\n\
              [[package]]\nname='foo'\nversion='{}'\nsource='registry+https://example.com'\n\
              [[package]]\nname='foo'\nversion='{}'\nsource='registry+https://example.com'\n\
              [[package]]\nname='bar'\nversion='1.0.0'\n",
             versions[0], versions[1]
-        );
-        let lock = Lock::read(text.as_bytes(), a()).expect("lock");
+        ));
+        let lock = crate::must_ok(Lock::read(text.as_bytes(), a()), "lock");
         let target = mac();
         let ask = Ask { roots: fixture([LockId(0)]), features: scratch(a()), all_features: false, no_default_features: false, tests: false };
         let resolve = |name: &str, req: &str| {
             let mut res = Resolution::new(&lock, &target, &target, &ask, Resolver::V2, a());
-            res.member(LockId(0), pkg("app").member().dep(dep(name).req(req)).facts()).expect("app");
+            crate::must_ok(res.member(LockId(0), pkg("app").member().dep(dep(name).req(req)).facts()), "app");
             res.pass()
         };
         assert!(matches!(resolve("foo", "^1"), Err(UnitError::AmbiguousLock { .. })));
@@ -1357,14 +1361,14 @@ fn registry_selection_agrees_with_semver_on_prereleases_and_builds() {
     with alloc = a() {
         text.push_str("[[package]]\nname='app'\nversion='1.0.0'\ndependencies=[\n");
         for version in versions {
-            text.push_str(&blaze_own::format_in!(a(), "'foo {version}',\n"));
+            text.push_str(&crate::format_cap(a(), format_args!("'foo {version}',\n")));
         }
         text.push_str("]\n");
         for version in versions {
-            text.push_str(&blaze_own::format_in!(a(), "[[package]]\nname='foo'\nversion='{version}'\nsource='registry+https://example.com'\n"));
+            text.push_str(&crate::format_cap(a(), format_args!("[[package]]\nname='foo'\nversion='{version}'\nsource='registry+https://example.com'\n")));
         }
     }
-    let lock = Lock::read(text.as_bytes(), a()).expect("lock");
+    let lock = crate::must_ok(Lock::read(text.as_bytes(), a()), "lock");
     let target = mac();
     let ask = Ask { roots: fixture([LockId(0)]), features: scratch(a()), all_features: false, no_default_features: false, tests: false };
     for req in [
@@ -1372,10 +1376,10 @@ fn registry_selection_agrees_with_semver_on_prereleases_and_builds() {
         ">=1.2.4-alpha, <1.3.1", ">1.2, <=1.3", "=1.3", ">=2, <1", "^0.0.3", "^0.2",
         "^0.2.0-alpha", "~1.2.4", "~1.3", ">=0.2.0-alpha, <=0.2.0-alpha",
     ] {
-        let parsed = blaze_semver::VersionReq::parse_in(req, blaze_semver::Limits::CARGO, a()).expect("requirement");
+        let parsed = crate::must_ok(blaze_semver::VersionReq::parse_in(req, blaze_semver::Limits::CARGO, a()), "requirement");
         let hits: Vs<_> = lock.package(LockId(0)).deps.iter().copied().filter(|id| parsed.matches(&lock.package(*id).version)).collect();
         let mut res = Resolution::new(&lock, &target, &target, &ask, Resolver::V2, a());
-        res.member(LockId(0), pkg("app").member().dep(dep("foo").req(req)).facts()).expect("app");
+        crate::must_ok(res.member(LockId(0), pkg("app").member().dep(dep("foo").req(req)).facts()), "app");
         let result = res.pass();
         match hits.len() {
             0 => assert!(matches!(result, Err(UnitError::NotLocked { .. })), "{req}"),
@@ -1456,7 +1460,7 @@ fn unit_cfgs() {
             .cfg
             .iter()
             .map(|c| match &c.value {
-                Some(v) => blaze_own::format_in!(a(), "{}=\"{}\"", c.name, v),
+                Some(v) => crate::format_cap(a(), format_args!("{}=\"{}\"", c.name, v)),
                 None => c.name.own(),
             })
             .collect()
@@ -1488,7 +1492,7 @@ fn unit_cfgs() {
 /// values name what exists; `p0` is the one member.
 fn draw_world(tape: &Tape) -> Vs<P> {
     let n = 2 + tape.index(5, "packages");
-    let mut world: Vs<P> = (0..n).map(|i| pkg(&blaze_own::format_in!(a(), "p{i}"))).collect();
+    let mut world: Vs<P> = (0..n).map(|i| pkg(&crate::format_cap(a(), format_args!("p{i}")))).collect();
     world[0].member = true;
     for i in (0..n).rev() {
         world[i].proc_macro = i > 0 && tape.index(5, "proc-macro") == 0;
@@ -1498,7 +1502,7 @@ fn draw_world(tape: &Tape) -> Vs<P> {
                 continue;
             }
             let child_features: Vs<Txt> = world[j].features.iter().map(|f| f.0.clone()).collect();
-            let mut d = dep(&blaze_own::format_in!(a(), "p{j}"));
+            let mut d = dep(&crate::format_cap(a(), format_args!("p{j}")));
             d.optional = tape.bool("optional");
             d.default_features = tape.bool("defaults");
             d.kind = match tape.index(4, "kind") {
@@ -1520,25 +1524,25 @@ fn draw_world(tape: &Tape) -> Vs<P> {
             for _ in 0..tape.index(3, "values") {
                 let deps = world[i].deps.clone();
                 match tape.index(4, "value kind") {
-                    0 if k > 0 => values.push(blaze_own::format_in!(a(), "f{}", tape.index(k, "earlier feature"))),
+                    0 if k > 0 => values.push(crate::format_cap(a(), format_args!("f{}", tape.index(k, "earlier feature")))),
                     1 if deps.iter().any(|d| d.optional) => {
                         let opt: Vs<&D> = deps.iter().filter(|d| d.optional).collect();
-                        values.push(blaze_own::format_in!(a(), "dep:{}", tape.one_of(opt.as_slice(), "dep").key));
+                        values.push(crate::format_cap(a(), format_args!("dep:{}", tape.one_of(opt.as_slice(), "dep").key)));
                     }
                     2 | 3 if !deps.is_empty() => {
                         let d = tape.one_of(deps.as_slice(), "dep");
-                        let j: usize = d.key[1..].parse().expect("p<j>");
+                        let j: usize = crate::must_ok(d.key[1..].parse(), "p<j>");
                         let fs: Vs<Txt> = world[j].features.iter().map(|f| f.0.clone()).collect();
                         if fs.is_empty() {
                             continue;
                         }
                         let weak = if d.optional && tape.bool("weak") { "?" } else { "" };
-                        values.push(blaze_own::format_in!(a(), "{}{weak}/{}", d.key, tape.one_of(fs.as_slice(), "dep feature")));
+                        values.push(crate::format_cap(a(), format_args!("{}{weak}/{}", d.key, tape.one_of(fs.as_slice(), "dep feature"))));
                     }
                     _ => {}
                 }
             }
-            world[i].features.push((blaze_own::format_in!(a(), "f{k}"), values));
+            world[i].features.push((crate::format_cap(a(), format_args!("f{k}")), values));
         }
         if !world[i].features.is_empty() && tape.bool("has default") {
             let f = tape.one_of(world[i].features.as_slice(), "default").0.clone();
@@ -1689,7 +1693,7 @@ fn workspace_files(features: &str, extra: &str) -> Vs<(Txt, Txt)> {
         ("Cargo.toml".own(), "[workspace]\nmembers = [\"a\", \"b\"]\nresolver = \"2\"\n".own()),
         (
             "a/Cargo.toml".own(),
-            blaze_own::format_in!(a(), "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n{extra}\n[dependencies]\nb = {{ path = \"../b\", features = [{features}] }}\n"),
+            crate::format_cap(a(), format_args!("[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n{extra}\n[dependencies]\nb = {{ path = \"../b\", features = [{features}] }}\n")),
         ),
         ("a/src/lib.rs".own(), String::new_in(a())),
         ("b/Cargo.toml".own(), "[package]\nname = \"b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[features]\nx = []\ny = []\n".own()),
@@ -1700,9 +1704,9 @@ fn workspace_files(features: &str, extra: &str) -> Vs<(Txt, Txt)> {
 /// The layout of in-memory `files` (sorted by path), each read put into `source`.
 fn lay_out_files(files: &[(Txt, Txt)], source: &mut record::Source) -> blaze_manifest::layout::Units<'static> {
     use blaze_manifest::layout::{Entry, Layout, Need, Pass as LayoutPass};
-    let mut reader = Layout::new("", a()).expect("layout");
+    let mut reader = crate::must_ok(Layout::new("", a()), "layout");
     for _ in 0..64 {
-        let needs = match reader.pass().expect("layout pass") {
+        let needs = match crate::must_ok(reader.pass(), "layout pass") {
             LayoutPass::Done(units) => return units,
             LayoutPass::Need(needs) => needs,
         };
@@ -1711,7 +1715,7 @@ fn lay_out_files(files: &[(Txt, Txt)], source: &mut record::Source) -> blaze_man
                 Need::Manifest(path) => {
                     let text = files.iter().find(|(p, _)| p == path.as_str()).map(|(_, t)| t.as_str());
                     source.manifest(path, text);
-                    reader.manifest(path, text).expect("manifest");
+                    crate::must_ok(reader.manifest(path, text), "manifest");
                 }
                 Need::Listing(dir) => {
                     let mut entries: Vs<Entry<'_>> = scratch(a());
@@ -1744,14 +1748,14 @@ fn lay_out_files(files: &[(Txt, Txt)], source: &mut record::Source) -> blaze_man
 /// The record's bytes and source digest of the workspace of `files`, all members asked.
 fn graph_record(files: &[(Txt, Txt)]) -> (Vs<u8>, [u8; 32]) {
     let lock_text = "version = 4\n\n[[package]]\nname = \"a\"\nversion = \"0.1.0\"\ndependencies = [\n \"b\",\n]\n\n[[package]]\nname = \"b\"\nversion = \"0.1.0\"\n";
-    let lock = Lock::read(lock_text.as_bytes(), a()).expect("lock");
+    let lock = crate::must_ok(Lock::read(lock_text.as_bytes(), a()), "lock");
     let mut source = record::Source::new();
     source.lock(lock_text.as_bytes());
     let units = lay_out_files(files, &mut source);
     let mut roots = scratch(a());
     let mut members = scratch(a());
     for m in units.members.iter() {
-        let id = lock.named(&m.name).next().expect("member locked");
+        let id = crate::must_some(lock.named(&m.name).next(), "member locked");
         roots.push(id);
         members.push((id, Package::from_member(m, a())));
     }
@@ -1761,13 +1765,13 @@ fn graph_record(files: &[(Txt, Txt)]) -> (Vs<u8>, [u8; 32]) {
     let mut res = Resolution::new(&lock, &target, &target, &ask, Resolver::V2, a());
     members.as_mut_slice().reverse();
     while let Some((id, p)) = members.values_mut().pop() {
-        res.member(id, p).expect("member");
+        crate::must_ok(res.member(id, p), "member");
     }
-    let graph = match res.pass().expect("pass") {
+    let graph = match crate::must_ok(res.pass(), "pass") {
         Pass::Done(graph) => graph,
         Pass::Need(_) | Pass::Partial(_) => panic!("a workspace of members needs nothing"),
     };
-    (record::encode(&graph, &target, &target, a()).expect("its own cfg"), source.finish().0)
+    (crate::must_ok(record::encode(&graph, &target, &target, a()), "its own cfg"), source.finish().0)
 }
 
 /// Early cutoff: an edit to a member's manifest that changes no resolution changes the
@@ -1823,11 +1827,11 @@ checksum = \"0000000000000000000000000000000000000000000000000000000000000000\"
 name = \"helper\"
 version = \"0.1.0\"
 ";
-    let lock = Lock::read(lock_text.as_bytes(), a()).expect("lock");
-    let app_id = lock.named("app").next().expect("app");
-    let foo1_id = lock.entry("foo 1.0.0").expect("foo 1.0.0");
-    let foo2_id = lock.entry("foo 2.0.0").expect("foo 2.0.0");
-    let helper_id = lock.named("helper").next().expect("helper");
+    let lock = crate::must_ok(Lock::read(lock_text.as_bytes(), a()), "lock");
+    let app_id = crate::must_some(lock.named("app").next(), "app");
+    let foo1_id = crate::must_some(lock.entry("foo 1.0.0"), "foo 1.0.0");
+    let foo2_id = crate::must_some(lock.entry("foo 2.0.0"), "foo 2.0.0");
+    let helper_id = crate::must_some(lock.named("helper").next(), "helper");
 
     let empty_pkg = |name: &str, deps: Vs<Dep<'static>>| -> Package<'static> {
         Package {
@@ -1879,20 +1883,20 @@ version = \"0.1.0\"
     let ask = Ask { roots, features: scratch(a()), all_features: false, no_default_features: false, tests: true };
     let target = mac();
     let mut res = Resolution::new(&lock, &target, &target, &ask, Resolver::V2, a());
-    res.member(app_id, app_pkg.clone()).expect("member app");
-    res.package(foo1_id, Some(foo1_pkg)).expect("patched foo 1.0.0");
-    res.package(helper_id, Some(helper_pkg)).expect("transitive path helper");
-    let needed = match res.pass().expect("pass 1") {
+    crate::must_ok(res.member(app_id, app_pkg.clone()), "member app");
+    crate::must_ok(res.package(foo1_id, Some(foo1_pkg)), "patched foo 1.0.0");
+    crate::must_ok(res.package(helper_id, Some(helper_pkg)), "transitive path helper");
+    let needed = match crate::must_ok(res.pass(), "pass 1") {
         Pass::Need(ids) => ids,
         Pass::Done(_) | Pass::Partial(_) => panic!("expected foo 2.0.0 to be requested"),
     };
     assert_eq!(needed.as_slice(), &[foo2_id], "only unpatched registry foo 2.0.0 should be requested");
-    res.package(foo2_id, Some(foo2_pkg)).expect("registry foo 2.0.0");
-    let graph = match res.pass().expect("pass 2") {
+    crate::must_ok(res.package(foo2_id, Some(foo2_pkg)), "registry foo 2.0.0");
+    let graph = match crate::must_ok(res.pass(), "pass 2") {
         Pass::Done(g) => g,
         Pass::Need(_) | Pass::Partial(_) => panic!("graph should resolve cleanly"),
     };
-    let summary: Vs<Txt> = graph.units.iter().map(|u| blaze_own::format_in!(a(), "{} {} {:?}", u.name.as_str(), u.version.as_str(), u.kind)).collect();
+    let summary: Vs<Txt> = graph.units.iter().map(|u| crate::format_cap(a(), format_args!("{} {} {:?}", u.name.as_str(), u.version.as_str(), u.kind))).collect();
     assert!(summary.iter().any(|s| s == "foo 1.0.0 Lib"), "patched foo 1.0.0 missing: {summary:?}");
     assert!(summary.iter().any(|s| s == "foo 2.0.0 Lib"), "registry foo 2.0.0 missing: {summary:?}");
     assert!(summary.iter().any(|s| s == "helper 0.1.0 Lib"), "transitive helper missing: {summary:?}");
@@ -1903,21 +1907,21 @@ version = \"0.1.0\"
     roots2.push(app_id);
     let ask2 = Ask { roots: roots2, features: scratch(a()), all_features: false, no_default_features: false, tests: false };
     let mut missing = Resolution::new(&lock, &target, &target, &ask2, Resolver::V2, a());
-    missing.member(app_id, app_pkg).expect("member app");
-    match missing.pass().expect("pass missing") {
+    crate::must_ok(missing.member(app_id, app_pkg), "member app");
+    match crate::must_ok(missing.pass(), "pass missing") {
         Pass::Need(ids) => {
             for id in ids.iter().copied() {
                 if id == foo2_id {
-                    missing.package(id, Some(empty_pkg("foo", scratch(a())))).expect("foo2");
+                    crate::must_ok(missing.package(id, Some(empty_pkg("foo", scratch(a())))), "foo2");
                 } else {
-                    missing.package(id, None).expect("unreadable");
+                    crate::must_ok(missing.package(id, None), "unreadable");
                 }
             }
         }
         Pass::Partial(_) => {}
         Pass::Done(_) => panic!("should not succeed without patched path package"),
     }
-    let partial = match missing.pass().expect("pass partial") {
+    let partial = match crate::must_ok(missing.pass(), "pass partial") {
         Pass::Partial(p) => p,
         other => panic!("expected Partial, got {}", matches!(other, Pass::Done(_))),
     };
@@ -1952,9 +1956,9 @@ dependencies = [
 name = \"winonly\"
 version = \"0.0.0\"
 ";
-    let lock = Lock::read(lock_text.as_bytes(), a()).expect("lock");
-    let shell_id = lock.named("shell").next().expect("shell");
-    let bgit_id = lock.named("bgit").next().expect("bgit");
+    let lock = crate::must_ok(Lock::read(lock_text.as_bytes(), a()), "lock");
+    let shell_id = crate::must_some(lock.named("shell").next(), "shell");
+    let bgit_id = crate::must_some(lock.named("bgit").next(), "bgit");
     let pkg = |name: &str, deps: Vs<Dep<'static>>| -> Package<'static> {
         Package {
             name: t(name),
@@ -1996,7 +2000,7 @@ version = \"0.0.0\"
 
     let asked = ask();
     let mut res = Resolution::new(&lock, &target, &target, &asked, Resolver::V2, a());
-    res.member(shell_id, shell(DepSource::OutsideAnchor { path: t("../bgit") })).expect("member shell");
+    crate::must_ok(res.member(shell_id, shell(DepSource::OutsideAnchor { path: t("../bgit") })), "member shell");
     let error = match res.pass() {
         Err(error) => error,
         Ok(Pass::Need(ids)) => panic!("asked the store for {} package(s): a path entry it cannot answer", ids.len()),
@@ -2012,9 +2016,9 @@ version = \"0.0.0\"
     // CONTROL: the layout found bgit (Source::Path) and answered it.
     let asked = ask();
     let mut res = Resolution::new(&lock, &target, &target, &asked, Resolver::V2, a());
-    res.member(shell_id, shell(DepSource::Path)).expect("member shell");
-    res.package(bgit_id, Some(pkg("bgit", scratch(a())))).expect("path package bgit");
-    let graph = match res.pass().expect("pass") {
+    crate::must_ok(res.member(shell_id, shell(DepSource::Path)), "member shell");
+    crate::must_ok(res.package(bgit_id, Some(pkg("bgit", scratch(a())))), "path package bgit");
+    let graph = match crate::must_ok(res.pass(), "pass") {
         Pass::Done(graph) => graph,
         Pass::Need(ids) => panic!("asked for {} package(s) with every reached package answered", ids.len()),
         Pass::Partial(_) => panic!("partial with every reached package answered"),
@@ -2056,11 +2060,11 @@ dependencies = [
  "inner",
 ]
 "#;
-    let lock = Lock::read(LOCK.as_bytes(), a()).expect("lock");
-    let app_id = lock.named("app").next().expect("app");
-    let cfg_if_id = lock.named("cfg-if").next().expect("cfg-if");
-    let inner_id = lock.named("inner").next().expect("inner");
-    let remote_id = lock.named("remote").next().expect("remote");
+    let lock = crate::must_ok(Lock::read(LOCK.as_bytes(), a()), "lock");
+    let app_id = crate::must_some(lock.named("app").next(), "app");
+    let cfg_if_id = crate::must_some(lock.named("cfg-if").next(), "cfg-if");
+    let inner_id = crate::must_some(lock.named("inner").next(), "inner");
+    let remote_id = crate::must_some(lock.named("remote").next(), "remote");
     let make_pkg = |name: &str, deps: Vs<Dep<'static>>| Package {
         name: t(name),
         edition: PackageEdition { syntax: Edition::Edition2021, blaze: None },
@@ -2097,20 +2101,22 @@ dependencies = [
     let asked = ask();
     let mut res = Resolution::new(&lock, &target, &target, &asked, Resolver::V2, a());
     res.outside_patch(OutsidePatch { source: t("crates-io"), package: t("cfg-if"), path: t("../vendor/cfg-if") });
-    res.member(
-        app_id,
-        make_pkg(
-            "app",
-            fixture([
-                dep_line("cfg-if", DepSource::Registry { req: Some(t("1")) }),
-                dep_line("inner", DepSource::OutsideAnchor { path: t("../../../libs/inner") }),
-                dep_line("remote", DepSource::Registry { req: Some(t("1")) }),
-            ]),
+    crate::must_ok(
+        res.member(
+            app_id,
+            make_pkg(
+                "app",
+                fixture([
+                    dep_line("cfg-if", DepSource::Registry { req: Some(t("1")) }),
+                    dep_line("inner", DepSource::OutsideAnchor { path: t("../../../libs/inner") }),
+                    dep_line("remote", DepSource::Registry { req: Some(t("1")) }),
+                ]),
+            ),
         ),
-    )
-    .expect("app");
-    res.package(inner_id, Some(make_pkg("inner", scratch(a())))).expect("inner");
-    res.package(remote_id, Some(make_pkg("remote", scratch(a())))).expect("remote");
+        "app",
+    );
+    crate::must_ok(res.package(inner_id, Some(make_pkg("inner", scratch(a())))), "inner");
+    crate::must_ok(res.package(remote_id, Some(make_pkg("remote", scratch(a())))), "remote");
     match res.pass() {
         Err(UnitError::PathOutsideAnchor { package, dep, path }) => {
             assert_eq!((package.as_str(), dep.as_str(), path.as_str()), ("[patch.crates-io]", "cfg-if", "../vendor/cfg-if"));
@@ -2122,8 +2128,8 @@ dependencies = [
 
     // 2. Local package with answered `DepSource::OutsideAnchor` (`../../../libs/inner`) AND
     //    answered `[patch.crates-io]` (`cfg-if`) resolves cleanly!
-    res.package(cfg_if_id, Some(make_pkg("cfg-if", scratch(a())))).expect("cfg-if");
-    let graph = match res.pass().expect("pass with answered external path packages") {
+    crate::must_ok(res.package(cfg_if_id, Some(make_pkg("cfg-if", scratch(a())))), "cfg-if");
+    let graph = match crate::must_ok(res.pass(), "pass with answered external path packages") {
         Pass::Done(graph) => graph,
         Pass::Need(ids) => panic!("unexpected Need: {ids:?}"),
         Pass::Partial(partial) => panic!("unexpected Partial: {partial:?}"),
@@ -2137,25 +2143,29 @@ dependencies = [
     //    answered in `Resolution`.
     let asked = ask();
     let mut sec = Resolution::new(&lock, &target, &target, &asked, Resolver::V2, a());
-    sec.member(
-        app_id,
-        make_pkg(
-            "app",
-            fixture([
-                dep_line("cfg-if", DepSource::Registry { req: Some(t("1")) }),
-                dep_line("inner", DepSource::Path),
-                dep_line("remote", DepSource::Registry { req: Some(t("1")) }),
-            ]),
+    crate::must_ok(
+        sec.member(
+            app_id,
+            make_pkg(
+                "app",
+                fixture([
+                    dep_line("cfg-if", DepSource::Registry { req: Some(t("1")) }),
+                    dep_line("inner", DepSource::Path),
+                    dep_line("remote", DepSource::Registry { req: Some(t("1")) }),
+                ]),
+            ),
         ),
-    )
-    .expect("app");
-    sec.package(cfg_if_id, Some(make_pkg("cfg-if", scratch(a())))).expect("cfg-if");
-    sec.package(inner_id, Some(make_pkg("inner", scratch(a())))).expect("inner");
-    sec.package(
-        remote_id,
-        Some(make_pkg("remote", fixture([dep_line("inner", DepSource::OutsideAnchor { path: t("../../../libs/inner") })]))),
-    )
-    .expect("remote");
+        "app",
+    );
+    crate::must_ok(sec.package(cfg_if_id, Some(make_pkg("cfg-if", scratch(a())))), "cfg-if");
+    crate::must_ok(sec.package(inner_id, Some(make_pkg("inner", scratch(a())))), "inner");
+    crate::must_ok(
+        sec.package(
+            remote_id,
+            Some(make_pkg("remote", fixture([dep_line("inner", DepSource::OutsideAnchor { path: t("../../../libs/inner") })]))),
+        ),
+        "remote",
+    );
     match sec.pass() {
         Err(UnitError::PathOutsideAnchor { package, dep, path }) => {
             assert_eq!((package.as_str(), dep.as_str(), path.as_str()), ("remote", "inner", "../../../libs/inner"));
@@ -2186,10 +2196,10 @@ version = "1.0.0"
 name = "foo"
 version = "2.0.0"
 "#;
-    let lock = Lock::read(LOCK.as_bytes(), a()).expect("lock");
-    let app_id = lock.named("app").next().expect("app");
-    let foo1_id = lock.entry("foo 1.0.0").expect("foo 1.0.0");
-    let foo2_id = lock.entry("foo 2.0.0").expect("foo 2.0.0");
+    let lock = crate::must_ok(Lock::read(LOCK.as_bytes(), a()), "lock");
+    let app_id = crate::must_some(lock.named("app").next(), "app");
+    let foo1_id = crate::must_some(lock.entry("foo 1.0.0"), "foo 1.0.0");
+    let foo2_id = crate::must_some(lock.entry("foo 2.0.0"), "foo 2.0.0");
 
     let make_dep = |key: &str, url: &str| Dep {
         key: t(key),
@@ -2238,20 +2248,20 @@ version = "2.0.0"
     roots.push(app_id);
     let ask = Ask { roots, features: scratch(a()), all_features: false, no_default_features: false, tests: false };
     let mut res = Resolution::new(&lock, &target, &target, &ask, Resolver::V2, a());
-    res.member(app_id, app_pkg).expect("member app");
+    crate::must_ok(res.member(app_id, app_pkg), "member app");
     assert!(matches!(res.pass(), Err(UnitError::AmbiguousLock { .. })));
-    res.package(foo1_id, Some(foo1_pkg)).expect("foo1");
-    res.package(foo2_id, Some(foo2_pkg)).expect("foo2");
-    let graph = match res.pass().expect("resolve patched same-name git deps") {
+    crate::must_ok(res.package(foo1_id, Some(foo1_pkg)), "foo1");
+    crate::must_ok(res.package(foo2_id, Some(foo2_pkg)), "foo2");
+    let graph = match crate::must_ok(res.pass(), "resolve patched same-name git deps") {
         Pass::Done(g) => g,
         Pass::Need(_) | Pass::Partial(_) => panic!("expected clean resolution"),
     };
-    let app_unit = graph.units.iter().find(|u| u.name.as_str() == "app").expect("app unit");
-    let dep_a = app_unit.deps.iter().find(|d| d.name.as_str() == "foo_a").expect("foo_a dep");
-    let dep_b = app_unit.deps.iter().find(|d| d.name.as_str() == "foo_b").expect("foo_b dep");
+    let app_unit = crate::must_some(graph.units.iter().find(|u| u.name.as_str() == "app"), "app unit");
+    let dep_a = crate::must_some(app_unit.deps.iter().find(|d| d.name.as_str() == "foo_a"), "foo_a dep");
+    let dep_b = crate::must_some(app_unit.deps.iter().find(|d| d.name.as_str() == "foo_b"), "foo_b dep");
     assert_eq!(graph.units[dep_a.unit.index()].version.as_str(), "1.0.0");
     assert_eq!(graph.units[dep_b.unit.index()].version.as_str(), "2.0.0");
-    res.package(foo1_id, None).expect("withdraw first patch");
+    crate::must_ok(res.package(foo1_id, None), "withdraw first patch");
     assert!(matches!(res.pass(), Err(UnitError::AmbiguousLock { .. })));
 }
 
@@ -2273,19 +2283,19 @@ fn record_encode_cfg_is_accepts_valid_and_rejects_mutated() {
         tests: true,
     };
     let text = lock_text(&ps);
-    let lock = Lock::read(text.as_bytes(), a()).expect("lock");
+    let lock = crate::must_ok(Lock::read(text.as_bytes(), a()), "lock");
     ask.roots.push(LockId(0));
     ask.features.push(t("f1"));
     let mut res = Resolution::new(&lock, &target, &host, &ask, Resolver::V2, a());
-    res.member(LockId(0), ps[0].facts()).expect("member app");
-    res.package(LockId(1), Some(ps[1].facts())).expect("pkg pm");
-    let mut graph = match res.pass().expect("resolve") {
+    crate::must_ok(res.member(LockId(0), ps[0].facts()), "member app");
+    crate::must_ok(res.package(LockId(1), Some(ps[1].facts())), "pkg pm");
+    let mut graph = match crate::must_ok(res.pass(), "resolve") {
         Pass::Done(g) => g,
         Pass::Need(_) | Pass::Partial(_) => panic!("expected Done"),
     };
-    let encoded = record::encode(&graph, &target, &host, a()).expect("valid cfg encodes");
-    let decoded = record::decode(encoded.as_slice(), a()).expect("valid record decodes");
-    let re_encoded = record::encode(&decoded.graph, &target, &host, a()).expect("re-encodes");
+    let encoded = crate::must_ok(record::encode(&graph, &target, &host, a()), "valid cfg encodes");
+    let decoded = crate::must_ok(record::decode(encoded.as_slice(), a()), "valid record decodes");
+    let re_encoded = crate::must_ok(record::encode(&decoded.graph, &target, &host, a()), "re-encodes");
     assert_eq!(re_encoded.as_slice(), encoded.as_slice());
 
     // Extra cfg atom is rejected.
@@ -2348,26 +2358,28 @@ fn host_units_resolves_target_specific_renamed_deps_weak_features_and_dep_build_
             .dep(dep("libc").on("cfg(target_os = \"wasi\")").no_default()),
     ];
     let text = lock_text(&ps);
-    let lock = Lock::read(text.as_bytes(), a()).expect("lock");
+    let lock = crate::must_ok(Lock::read(text.as_bytes(), a()), "lock");
 
     // 1. Host Linux UnitGraph has ONLY bitflags + linux_raw_sys under rustix_like (NO libc, NO errno).
     let mut ask_roots = scratch(a());
     ask_roots.push(LockId(0));
     let ask = Ask { roots: ask_roots, features: scratch(a()), all_features: false, no_default_features: false, tests: false };
     let mut host_res = Resolution::new(&lock, &linux_desc, &linux_desc, &ask, Resolver::V2, a());
-    host_res.member(LockId(0), ps[0].facts()).expect("app");
+    crate::must_ok(host_res.member(LockId(0), ps[0].facts()), "app");
     for i in 1..ps.len() {
-        host_res.package(LockId(u32::try_from(i).expect("package index fits in u32")), Some(ps[i].facts())).expect("pkg");
+        crate::must_ok(host_res.package(LockId(crate::must_ok(u32::try_from(i), "package index fits in u32")), Some(ps[i].facts())), "pkg");
     }
-    let host_graph = match host_res.pass().expect("host pass") {
+    let host_graph = match crate::must_ok(host_res.pass(), "host pass") {
         Pass::Done(g) => g,
         Pass::Need(_) | Pass::Partial(_) => panic!("expected Done on host"),
     };
-    let host_rustix = host_graph
-        .units
-        .iter()
-        .find(|u| u.name.as_str() == "rustix_like" && u.kind == UnitKind::Lib)
-        .expect("host rustix_like");
+    let host_rustix = crate::must_some(
+        host_graph
+            .units
+            .iter()
+            .find(|u| u.name.as_str() == "rustix_like" && u.kind == UnitKind::Lib),
+        "host rustix_like",
+    );
     let host_dep_names: Vs<_> = host_rustix.deps.iter().map(|d| d.name.as_str()).collect();
     assert_eq!(host_dep_names.as_slice(), ["bitflags", "linux_raw_sys"]);
     assert!(!host_graph.units.iter().any(|u| u.name.as_str() == "errno" || u.name.as_str() == "libc"));
@@ -2378,8 +2390,8 @@ fn host_units_resolves_target_specific_renamed_deps_weak_features_and_dep_build_
     let mut wasm_roots = scratch(a());
     wasm_roots.push(HostUnitAsk { package: LockId(0), kind: HostUnitKind::BuildScript, side: HostFeatureSide::Target, features: scratch(a()) });
     let mut wasm_res = Resolution::for_host_units(&lock, &wasi_desc, wasm_roots, Resolver::V2, a());
-    host_res.move_packages_into(&mut wasm_res).expect("move packages");
-    let wasm_graph = match wasm_res.pass().expect("wasi pass") {
+    crate::must_ok(host_res.move_packages_into(&mut wasm_res), "move packages");
+    let wasm_graph = match crate::must_ok(wasm_res.pass(), "wasi pass") {
         Pass::Done(g) => g,
         Pass::Need(_) | Pass::Partial(_) => panic!("expected Done on wasi"),
     };
@@ -2387,24 +2399,26 @@ fn host_units_resolves_target_specific_renamed_deps_weak_features_and_dep_build_
     assert!(!wasm_graph.units.iter().any(|u| u.name.as_str() == "normal_only"), "BuildScript must not pull in normal deps");
     assert!(!wasm_graph.units.iter().any(|u| u.name.as_str() == "linux_raw_sys"), "wasi must not pull in Linux-only deps");
 
-    let wasm_rustix = wasm_graph
-        .units
-        .iter()
-        .find(|u| u.name.as_str() == "rustix_like" && u.kind == UnitKind::Lib)
-        .expect("wasm rustix_like");
+    let wasm_rustix = crate::must_some(
+        wasm_graph
+            .units
+            .iter()
+            .find(|u| u.name.as_str() == "rustix_like" && u.kind == UnitKind::Lib),
+        "wasm rustix_like",
+    );
     let wasm_dep_names: Vs<_> = wasm_rustix.deps.iter().map(|d| d.name.as_str()).collect();
     assert_eq!(wasm_dep_names.as_slice(), ["bitflags", "libc", "libc_errno"]);
     assert!(wasm_rustix.build_script.is_some(), "rustix_like build script kept");
 
-    let libc_dep = wasm_rustix.deps.iter().find(|d| d.name.as_str() == "libc").expect("libc dep");
+    let libc_dep = crate::must_some(wasm_rustix.deps.iter().find(|d| d.name.as_str() == "libc"), "libc dep");
     let libc_unit = &wasm_graph.units[libc_dep.unit.index()];
     assert_eq!(libc_unit.name.as_str(), "libc");
     assert!(libc_unit.features.iter().map(|f| f.as_str()).eq(["std"]));
-    let libc_bs = libc_unit.build_script.expect("libc must have its own build_script unit");
+    let libc_bs = crate::must_some(libc_unit.build_script, "libc must have its own build_script unit");
     assert_eq!(wasm_graph.units[libc_bs.index()].kind, UnitKind::BuildScript);
     assert_eq!(wasm_graph.units[libc_bs.index()].name.as_str(), "libc");
 
-    let errno_dep = wasm_rustix.deps.iter().find(|d| d.name.as_str() == "libc_errno").expect("renamed libc_errno dep");
+    let errno_dep = crate::must_some(wasm_rustix.deps.iter().find(|d| d.name.as_str() == "libc_errno"), "renamed libc_errno dep");
     let errno_unit = &wasm_graph.units[errno_dep.unit.index()];
     assert_eq!(errno_unit.name.as_str(), "errno");
     assert!(errno_unit.features.iter().map(|f| f.as_str()).eq(["std"]));
@@ -2436,15 +2450,15 @@ fn host_units_preserves_target_and_host_build_script_feature_namespaces_distinct
         pkg("shared").build().feature("feat_a", &[]).feature("feat_b", &[]),
     ];
     let text = lock_text(&ps);
-    let lock = Lock::read(text.as_bytes(), a()).expect("lock");
+    let lock = crate::must_ok(Lock::read(text.as_bytes(), a()), "lock");
 
     let mut ask_roots = scratch(a());
     ask_roots.push(LockId(0));
     let ask = Ask { roots: ask_roots, features: scratch(a()), all_features: false, no_default_features: false, tests: false };
     let mut host_res = Resolution::new(&lock, &linux_desc, &linux_desc, &ask, Resolver::V2, a());
-    host_res.member(LockId(0), ps[0].facts()).expect("app");
-    host_res.package(LockId(1), Some(ps[1].facts())).expect("shared");
-    let host_graph = match host_res.pass().expect("host pass") {
+    crate::must_ok(host_res.member(LockId(0), ps[0].facts()), "app");
+    crate::must_ok(host_res.package(LockId(1), Some(ps[1].facts())), "shared");
+    let host_graph = match crate::must_ok(host_res.pass(), "host pass") {
         Pass::Done(g) => g,
         Pass::Need(_) | Pass::Partial(_) => panic!("expected Done on host"),
     };
@@ -2461,7 +2475,7 @@ fn host_units_preserves_target_and_host_build_script_feature_namespaces_distinct
         wasm_roots.push(HostUnitAsk {
             package: unit.package,
             kind,
-            side: host_graph.host_unit_side(UnitId(u32::try_from(idx).expect("unit index fits in u32"))),
+            side: host_graph.host_unit_side(UnitId(crate::must_ok(u32::try_from(idx), "unit index fits in u32"))),
             features,
         });
     }
@@ -2469,8 +2483,8 @@ fn host_units_preserves_target_and_host_build_script_feature_namespaces_distinct
     assert_eq!(shared_asks, 2, "host graph must produce 2 distinct BuildScript units for shared");
 
     let mut wasm_res = Resolution::for_host_units(&lock, &wasi_desc, wasm_roots, Resolver::V2, a());
-    host_res.move_packages_into(&mut wasm_res).expect("move packages");
-    let wasm_graph = match wasm_res.pass().expect("wasi pass") {
+    crate::must_ok(host_res.move_packages_into(&mut wasm_res), "move packages");
+    let wasm_graph = match crate::must_ok(wasm_res.pass(), "wasi pass") {
         Pass::Done(g) => g,
         Pass::Need(_) | Pass::Partial(_) => panic!("expected Done on wasi"),
     };
@@ -2513,7 +2527,7 @@ fn host_units_resolver_v1_unifies_features_from_inactive_linux_and_active_wasi_b
         pkg("linux_only"),
     ];
     let text = lock_text(&ps);
-    let lock = Lock::read(text.as_bytes(), a()).expect("lock");
+    let lock = crate::must_ok(Lock::read(text.as_bytes(), a()), "lock");
 
     let mut wasm_roots = scratch(a());
     wasm_roots.push(HostUnitAsk {
@@ -2523,22 +2537,24 @@ fn host_units_resolver_v1_unifies_features_from_inactive_linux_and_active_wasi_b
         features: scratch(a()),
     });
     let mut wasm_res = Resolution::for_host_units(&lock, &wasi_desc, wasm_roots, Resolver::V1, a());
-    wasm_res.member(LockId(0), ps[0].facts()).expect("app");
+    crate::must_ok(wasm_res.member(LockId(0), ps[0].facts()), "app");
     for i in 1..ps.len() {
-        wasm_res.package(LockId(u32::try_from(i).expect("package index fits in u32")), Some(ps[i].facts())).expect("pkg");
+        crate::must_ok(wasm_res.package(LockId(crate::must_ok(u32::try_from(i), "package index fits in u32")), Some(ps[i].facts())), "pkg");
     }
-    let wasm_graph = match wasm_res.pass().expect("wasi resolver 1 pass") {
+    let wasm_graph = match crate::must_ok(wasm_res.pass(), "wasi resolver 1 pass") {
         Pass::Done(g) => g,
         Pass::Need(_) | Pass::Partial(_) => panic!("expected Done"),
     };
 
     assert!(!wasm_graph.units.iter().any(|u| u.name.as_str() == "normal_only"), "BuildScript must not walk normal deps");
     assert!(!wasm_graph.units.iter().any(|u| u.name.as_str() == "linux_only"), "inactive Linux-only dep must not emit a WASI unit");
-    let shared_unit = wasm_graph
-        .units
-        .iter()
-        .find(|u| u.name.as_str() == "shared" && u.kind == UnitKind::Lib)
-        .expect("shared lib unit");
+    let shared_unit = crate::must_some(
+        wasm_graph
+            .units
+            .iter()
+            .find(|u| u.name.as_str() == "shared" && u.kind == UnitKind::Lib),
+        "shared lib unit",
+    );
     let mut feats: Vs<_> = shared_unit.features.iter().map(|f| f.as_str()).collect();
     feats.as_mut_slice().sort_unstable();
     assert_eq!(feats.as_slice(), ["feat_a", "feat_b"], "resolver 1 must unify inactive Linux `feat_a` with active WASI `feat_b`");
@@ -2569,29 +2585,31 @@ fn host_only_build_script_preserves_host_feature_side_without_server_and_across_
         pkg("libc").build().feature("default", &["std"]).feature("std", &[]),
     ];
     let text = lock_text(&ps);
-    let lock = Lock::read(text.as_bytes(), a()).expect("lock");
+    let lock = crate::must_ok(Lock::read(text.as_bytes(), a()), "lock");
 
     let mut ask_roots = scratch(a());
     ask_roots.push(LockId(0));
     let ask = Ask { roots: ask_roots, features: scratch(a()), all_features: false, no_default_features: false, tests: false };
     let mut host_res = Resolution::new(&lock, &linux_desc, &linux_desc, &ask, Resolver::V2, a());
-    host_res.member(LockId(0), ps[0].facts()).expect("app");
+    crate::must_ok(host_res.member(LockId(0), ps[0].facts()), "app");
     for i in 1..ps.len() {
-        host_res.package(LockId(u32::try_from(i).expect("package index fits in u32")), Some(ps[i].facts())).expect("pkg");
+        crate::must_ok(host_res.package(LockId(crate::must_ok(u32::try_from(i), "package index fits in u32")), Some(ps[i].facts())), "pkg");
     }
-    let host_graph = match host_res.pass().expect("host pass") {
+    let host_graph = match crate::must_ok(host_res.pass(), "host pass") {
         Pass::Done(g) => g,
         Pass::Need(_) | Pass::Partial(_) => panic!("expected Done on host"),
     };
 
-    let (host_libc_idx, host_libc_bs) = host_graph
-        .units
-        .iter()
-        .enumerate()
-        .find(|(_, u)| u.name.as_str() == "libc" && u.kind == UnitKind::BuildScript)
-        .expect("host libc build script");
+    let (host_libc_idx, host_libc_bs) = crate::must_some(
+        host_graph
+            .units
+            .iter()
+            .enumerate()
+            .find(|(_, u)| u.name.as_str() == "libc" && u.kind == UnitKind::BuildScript),
+        "host libc build script",
+    );
     assert_eq!(host_libc_bs.feature_side, HostFeatureSide::Host);
-    assert_eq!(host_graph.host_unit_side(UnitId(u32::try_from(host_libc_idx).expect("unit index fits in u32"))), HostFeatureSide::Host);
+    assert_eq!(host_graph.host_unit_side(UnitId(crate::must_ok(u32::try_from(host_libc_idx), "unit index fits in u32"))), HostFeatureSide::Host);
     assert!(host_libc_bs.features.iter().map(|f| f.as_str()).eq(["default", "std"]));
 
     // Seed cross-platform host-unit resolution from all BuildScript/ProcMacro units of host_graph.
@@ -2606,13 +2624,13 @@ fn host_only_build_script_preserves_host_feature_side_without_server_and_across_
         wasm_roots.push(HostUnitAsk {
             package: unit.package,
             kind,
-            side: host_graph.host_unit_side(UnitId(u32::try_from(idx).expect("unit index fits in u32"))),
+            side: host_graph.host_unit_side(UnitId(crate::must_ok(u32::try_from(idx), "unit index fits in u32"))),
             features,
         });
     }
     let mut wasm_res = Resolution::for_host_units(&lock, &wasi_desc, wasm_roots, Resolver::V2, a());
-    host_res.move_packages_into(&mut wasm_res).expect("move packages");
-    let wasm_graph = match wasm_res.pass().expect("wasi pass") {
+    crate::must_ok(host_res.move_packages_into(&mut wasm_res), "move packages");
+    let wasm_graph = match crate::must_ok(wasm_res.pass(), "wasi pass") {
         Pass::Done(g) => g,
         Pass::Need(_) | Pass::Partial(_) => panic!("expected Done on wasi"),
     };
@@ -2622,24 +2640,26 @@ fn host_only_build_script_preserves_host_feature_side_without_server_and_across_
         !wasm_graph.units.iter().any(|u| u.name.as_str() == "libc" && u.kind == UnitKind::Lib),
         "cfg(unix) is false on WASI so libc has no Lib server unit"
     );
-    let (wasm_libc_idx, wasm_libc_bs) = wasm_graph
-        .units
-        .iter()
-        .enumerate()
-        .find(|(_, u)| u.name.as_str() == "libc" && u.kind == UnitKind::BuildScript)
-        .expect("wasi libc build script");
+    let (wasm_libc_idx, wasm_libc_bs) = crate::must_some(
+        wasm_graph
+            .units
+            .iter()
+            .enumerate()
+            .find(|(_, u)| u.name.as_str() == "libc" && u.kind == UnitKind::BuildScript),
+        "wasi libc build script",
+    );
     assert_eq!(wasm_libc_bs.feature_side, HostFeatureSide::Host);
-    assert_eq!(wasm_graph.host_unit_side(UnitId(u32::try_from(wasm_libc_idx).expect("unit index fits in u32"))), HostFeatureSide::Host);
+    assert_eq!(wasm_graph.host_unit_side(UnitId(crate::must_ok(u32::try_from(wasm_libc_idx), "unit index fits in u32"))), HostFeatureSide::Host);
     assert!(wasm_libc_bs.features.iter().map(|f| f.as_str()).eq(["default", "std"]));
 
     // Encode/decode round-trip must preserve `feature_side == HostFeatureSide::Host` even with no server.
-    let encoded = record::encode(&wasm_graph, &wasi_desc, &wasi_desc, a()).expect("encode wasm graph");
-    let decoded = record::decode(encoded.as_slice(), a()).expect("decode wasm graph");
+    let encoded = crate::must_ok(record::encode(&wasm_graph, &wasi_desc, &wasi_desc, a()), "encode wasm graph");
+    let decoded = crate::must_ok(record::decode(encoded.as_slice(), a()), "decode wasm graph");
     let decoded_bs = &decoded.graph.units[wasm_libc_idx];
     assert_eq!(decoded_bs.feature_side, HostFeatureSide::Host);
-    assert_eq!(decoded.graph.host_unit_side(UnitId(u32::try_from(wasm_libc_idx).expect("unit index fits in u32"))), HostFeatureSide::Host);
+    assert_eq!(decoded.graph.host_unit_side(UnitId(crate::must_ok(u32::try_from(wasm_libc_idx), "unit index fits in u32"))), HostFeatureSide::Host);
     assert_eq!(
-        record::encode(&decoded.graph, &decoded.target, &decoded.host, a()).expect("re-encode").as_slice(),
+        crate::must_ok(record::encode(&decoded.graph, &decoded.target, &decoded.host, a()), "re-encode").as_slice(),
         encoded.as_slice()
     );
 }
@@ -2665,17 +2685,17 @@ fn dual_side_same_feature_build_scripts_stay_distinct_without_servers() {
         pkg("libc").build().feature("default", &["std"]).feature("std", &[]),
     ];
     let text = lock_text(&ps);
-    let lock = Lock::read(text.as_bytes(), a()).expect("lock");
+    let lock = crate::must_ok(Lock::read(text.as_bytes(), a()), "lock");
 
     let mut ask_roots = scratch(a());
     ask_roots.push(LockId(0));
     let ask = Ask { roots: ask_roots, features: scratch(a()), all_features: false, no_default_features: false, tests: false };
     let mut host_res = Resolution::new(&lock, &linux_desc, &linux_desc, &ask, Resolver::V2, a());
-    host_res.member(LockId(0), ps[0].facts()).expect("app");
+    crate::must_ok(host_res.member(LockId(0), ps[0].facts()), "app");
     for i in 1..ps.len() {
-        host_res.package(LockId(u32::try_from(i).expect("package index fits in u32")), Some(ps[i].facts())).expect("pkg");
+        crate::must_ok(host_res.package(LockId(crate::must_ok(u32::try_from(i), "package index fits in u32")), Some(ps[i].facts())), "pkg");
     }
-    let host_graph = match host_res.pass().expect("host pass") {
+    let host_graph = match crate::must_ok(host_res.pass(), "host pass") {
         Pass::Done(g) => g,
         Pass::Need(_) | Pass::Partial(_) => panic!("expected Done on host"),
     };
@@ -2691,19 +2711,19 @@ fn dual_side_same_feature_build_scripts_stay_distinct_without_servers() {
         wasm_roots.push(HostUnitAsk {
             package: unit.package,
             kind,
-            side: host_graph.host_unit_side(UnitId(u32::try_from(idx).expect("unit index fits in u32"))),
+            side: host_graph.host_unit_side(UnitId(crate::must_ok(u32::try_from(idx), "unit index fits in u32"))),
             features,
         });
     }
     let mut wasm_res = Resolution::for_host_units(&lock, &wasi_desc, wasm_roots, Resolver::V2, a());
-    host_res.move_packages_into(&mut wasm_res).expect("move packages");
-    let wasm_graph = match wasm_res.pass().expect("wasi pass") {
+    crate::must_ok(host_res.move_packages_into(&mut wasm_res), "move packages");
+    let wasm_graph = match crate::must_ok(wasm_res.pass(), "wasi pass") {
         Pass::Done(g) => g,
         Pass::Need(_) | Pass::Partial(_) => panic!("expected Done on wasi"),
     };
 
-    let encoded = record::encode(&wasm_graph, &wasi_desc, &wasi_desc, a()).expect("encode wasm graph");
-    let decoded = record::decode(encoded.as_slice(), a()).expect("decode wasm graph");
+    let encoded = crate::must_ok(record::encode(&wasm_graph, &wasi_desc, &wasi_desc, a()), "encode wasm graph");
+    let decoded = crate::must_ok(record::decode(encoded.as_slice(), a()), "decode wasm graph");
 
     for graph in [&wasm_graph, &decoded.graph] {
         assert!(!graph.units.iter().any(|u| u.name.as_str() == "libc" && u.kind == UnitKind::Lib));
@@ -2711,7 +2731,7 @@ fn dual_side_same_feature_build_scripts_stay_distinct_without_servers() {
         for (idx, u) in graph.units.iter().enumerate() {
             if u.name.as_str() == "libc" && u.kind == UnitKind::BuildScript {
                 assert!(u.features.iter().map(|f| f.as_str()).eq(["default", "std"]));
-                sides.push(graph.host_unit_side(UnitId(u32::try_from(idx).expect("unit index fits in u32"))));
+                sides.push(graph.host_unit_side(UnitId(crate::must_ok(u32::try_from(idx), "unit index fits in u32"))));
             }
         }
         sides.as_mut_slice().sort_unstable();
@@ -2737,17 +2757,17 @@ fn resolver_v1_host_unit_side_keeps_proc_macro_host_and_build_script_target() {
         pkg("helper").feature("default", &["std"]).feature("std", &[]),
     ];
     let text = lock_text(&ps);
-    let lock = Lock::read(text.as_bytes(), a()).expect("lock");
+    let lock = crate::must_ok(Lock::read(text.as_bytes(), a()), "lock");
 
     let mut ask_roots = scratch(a());
     ask_roots.push(LockId(0));
     let ask = Ask { roots: ask_roots, features: scratch(a()), all_features: false, no_default_features: false, tests: false };
     let mut host_res = Resolution::new(&lock, &linux_desc, &linux_desc, &ask, Resolver::V1, a());
-    host_res.member(LockId(0), ps[0].facts()).expect("app");
+    crate::must_ok(host_res.member(LockId(0), ps[0].facts()), "app");
     for i in 1..ps.len() {
-        host_res.package(LockId(u32::try_from(i).expect("package index fits in u32")), Some(ps[i].facts())).expect("pkg");
+        crate::must_ok(host_res.package(LockId(crate::must_ok(u32::try_from(i), "package index fits in u32")), Some(ps[i].facts())), "pkg");
     }
-    let host_graph = match host_res.pass().expect("host pass") {
+    let host_graph = match crate::must_ok(host_res.pass(), "host pass") {
         Pass::Done(g) => g,
         Pass::Need(_) | Pass::Partial(_) => panic!("expected Done on host"),
     };
@@ -2756,11 +2776,11 @@ fn resolver_v1_host_unit_side_keeps_proc_macro_host_and_build_script_target() {
     for (idx, unit) in host_graph.units.iter().enumerate() {
         let kind = match unit.kind {
             UnitKind::BuildScript => {
-                assert_eq!(host_graph.host_unit_side(UnitId(u32::try_from(idx).expect("unit index fits in u32"))), HostFeatureSide::Target);
+                assert_eq!(host_graph.host_unit_side(UnitId(crate::must_ok(u32::try_from(idx), "unit index fits in u32"))), HostFeatureSide::Target);
                 HostUnitKind::BuildScript
             }
             UnitKind::ProcMacro => {
-                assert_eq!(host_graph.host_unit_side(UnitId(u32::try_from(idx).expect("unit index fits in u32"))), HostFeatureSide::Host);
+                assert_eq!(host_graph.host_unit_side(UnitId(crate::must_ok(u32::try_from(idx), "unit index fits in u32"))), HostFeatureSide::Host);
                 HostUnitKind::ProcMacro
             }
             UnitKind::Lib | UnitKind::Bin(_) | UnitKind::Test { .. } | UnitKind::IntegrationTest(_) | UnitKind::Example(_) | UnitKind::Bench(_) => continue,
@@ -2769,34 +2789,38 @@ fn resolver_v1_host_unit_side_keeps_proc_macro_host_and_build_script_target() {
         wasm_roots.push(HostUnitAsk {
             package: unit.package,
             kind,
-            side: host_graph.host_unit_side(UnitId(u32::try_from(idx).expect("unit index fits in u32"))),
+            side: host_graph.host_unit_side(UnitId(crate::must_ok(u32::try_from(idx), "unit index fits in u32"))),
             features,
         });
     }
     let mut wasm_res = Resolution::for_host_units(&lock, &wasi_desc, wasm_roots, Resolver::V1, a());
-    host_res.move_packages_into(&mut wasm_res).expect("move packages");
-    let wasm_graph = match wasm_res.pass().expect("wasi pass") {
+    crate::must_ok(host_res.move_packages_into(&mut wasm_res), "move packages");
+    let wasm_graph = match crate::must_ok(wasm_res.pass(), "wasi pass") {
         Pass::Done(g) => g,
         Pass::Need(_) | Pass::Partial(_) => panic!("expected Done on wasi"),
     };
 
-    let pm_wasm = wasm_graph
-        .units
-        .iter()
-        .find(|u| u.name.as_str() == "pm" && u.kind == UnitKind::ProcMacro)
-        .expect("wasm pm");
+    let pm_wasm = crate::must_some(
+        wasm_graph
+            .units
+            .iter()
+            .find(|u| u.name.as_str() == "pm" && u.kind == UnitKind::ProcMacro),
+        "wasm pm",
+    );
     assert_eq!(pm_wasm.deps.len(), 1, "ProcMacro on resolver 1 must still walk its normal dep `helper`");
     let helper_wasm = &wasm_graph.units[pm_wasm.deps[0].unit.index()];
     assert!(helper_wasm.features.iter().map(|f| f.as_str()).eq(["default", "std"]));
     assert_eq!(wasm_graph.units.iter().filter(|u| u.name.as_str() == "pm" && u.kind == UnitKind::BuildScript).count(), 1);
-    let (pm_bs_idx, _) = wasm_graph
-        .units
-        .iter()
-        .enumerate()
-        .find(|(_, u)| u.name.as_str() == "pm" && u.kind == UnitKind::BuildScript)
-        .expect("wasm pm build script");
-    assert_eq!(wasm_graph.host_unit_side(UnitId(u32::try_from(pm_bs_idx).expect("unit index fits in u32"))), HostFeatureSide::Target);
-    assert_eq!(pm_wasm.build_script, Some(UnitId(u32::try_from(pm_bs_idx).expect("script index"))));
+    let (pm_bs_idx, _) = crate::must_some(
+        wasm_graph
+            .units
+            .iter()
+            .enumerate()
+            .find(|(_, u)| u.name.as_str() == "pm" && u.kind == UnitKind::BuildScript),
+        "wasm pm build script",
+    );
+    assert_eq!(wasm_graph.host_unit_side(UnitId(crate::must_ok(u32::try_from(pm_bs_idx), "unit index fits in u32"))), HostFeatureSide::Target);
+    assert_eq!(pm_wasm.build_script, Some(UnitId(crate::must_ok(u32::try_from(pm_bs_idx), "script index"))));
 }
 
 #[test]
@@ -2806,7 +2830,7 @@ fn resolver_one_replays_script_features_only_for_reached_host_libraries() {
         pkg("helper"),
     ];
     let text = lock_text(&ps);
-    let lock = Lock::read(text.as_bytes(), a()).expect("lock");
+    let lock = crate::must_ok(Lock::read(text.as_bytes(), a()), "lock");
     let desc = mac();
     let mut roots = scratch(a());
     for (kind, side, feature) in [
@@ -2816,16 +2840,16 @@ fn resolver_one_replays_script_features_only_for_reached_host_libraries() {
         roots.push(HostUnitAsk { package: LockId(0), kind, side, features: fixture([t(feature)]) });
     }
     let mut res = Resolution::for_host_units(&lock, &desc, roots, Resolver::V1, a());
-    res.package(LockId(0), Some(ps[0].facts())).expect("pm");
-    res.package(LockId(1), Some(ps[1].facts())).expect("helper");
+    crate::must_ok(res.package(LockId(0), Some(ps[0].facts())), "pm");
+    crate::must_ok(res.package(LockId(1), Some(ps[1].facts())), "helper");
     for last in [true, false] {
-        let Pass::Done(graph) = res.run(&mut |n| if last { n - 1 } else { 0 }).expect("host pass") else {
+        let Pass::Done(graph) = crate::must_ok(res.run(&mut |n| if last { n - 1 } else { 0 }), "host pass") else {
             panic!("expected all answers");
         };
         assert_eq!(graph.units.len(), 3);
-        let pm = graph.units.iter().find(|u| u.kind == UnitKind::ProcMacro).expect("macro");
+        let pm = crate::must_some(graph.units.iter().find(|u| u.kind == UnitKind::ProcMacro), "macro");
         assert_eq!(pm.deps.len(), 1);
-        let script = &graph.units[pm.build_script.expect("script").index()];
+        let script = &graph.units[crate::must_some(pm.build_script, "script").index()];
         assert_eq!(script.features, pm.features);
         assert!(script.features.iter().map(|f| f.as_str()).eq(["host", "script"]));
     }
@@ -2875,16 +2899,16 @@ fn artifact_dependency_workspace_loads_and_refuses_narrowly() {
         ("app-win/src/lib.rs", "pub fn win_only() {}\n"),
     ];
 
-    let mut layout = Layout::new("", a()).expect("layout new");
+    let mut layout = crate::must_ok(Layout::new("", a()), "layout new");
     let units = loop {
-        match layout.pass().expect("layout pass") {
+        match crate::must_ok(layout.pass(), "layout pass") {
             LayoutPass::Done(u) => break u,
             LayoutPass::Need(needs) => {
                 for need in needs.iter() {
                     match need {
                         Need::Manifest(path) => {
                             let text = files.iter().find(|(p, _)| *p == path.as_str()).map(|(_, s)| *s);
-                            layout.manifest(path, text).expect("manifest");
+                            crate::must_ok(layout.manifest(path, text), "manifest");
                         }
                         Need::Listing(dir) => {
                             let mut entries: Vs<Entry<'_>> = scratch(a());
@@ -2957,8 +2981,8 @@ dependencies = ["helper"]
 name = "tool"
 version = "0.1.0"
 "#;
-    let lock = Lock::read(LOCK.as_bytes(), a()).expect("lock");
-    let id_of = |name: &str| lock.named(name).next().unwrap_or_else(|| panic!("lock missing {name}"));
+    let lock = crate::must_ok(Lock::read(LOCK.as_bytes(), a()), "lock");
+    let id_of = |name: &str| crate::must_some(lock.named(name).next(), name);
     let target = mac();
     let resolve_root = |root_name: &str, tests: bool, features: &[&str], target_desc: &TargetDesc<'static>| {
         let mut roots = scratch(a());
@@ -2971,13 +2995,13 @@ version = "0.1.0"
         let mut res = Resolution::new(&lock, target_desc, &target, &ask, Resolver::V2, a());
         for member in units.members.iter() {
             let id = id_of(member.name.as_str());
-            res.member(id, Package::from_member(member, a())).expect("register workspace member");
+            crate::must_ok(res.member(id, Package::from_member(member, a())), "register workspace member");
         }
         res.pass()
     };
 
     // 1. Unrelated member `other` resolves cleanly even though `app` has artifact deps!
-    let other_graph = match resolve_root("other", true, &[], &target).expect("other must resolve") {
+    let other_graph = match crate::must_ok(resolve_root("other", true, &[], &target), "other must resolve") {
         Pass::Done(g) => g,
         Pass::Need(_) | Pass::Partial(_) => panic!("other should finish without needing anything"),
     };
@@ -2989,7 +3013,7 @@ version = "0.1.0"
     //    `DepKind::Build`, and `ArtifactKind::Bin`.
     match resolve_root("app", false, &[], &target) {
         Err(err @ UnitError::ArtifactDependency { .. }) => {
-            let msg = blaze_own::format_in!(a(), "{err}");
+            let msg = crate::format_cap(a(), format_args!("{err}"));
             assert!(msg.as_str().contains("app"), "error should name crate `app`: {msg}");
             assert!(msg.as_str().contains("tool"), "error should name dep `tool`: {msg}");
             assert!(msg.as_str().contains("build-dependencies"), "error should name table: {msg}");
@@ -3084,8 +3108,8 @@ fn scoped_root_prunes_transitive_member_dev_deps_and_disabled_optional_build_scr
     ];
 
     let text = lock_text(&world);
-    let lock = Lock::read(text.as_bytes(), a()).expect("fixture lock");
-    let id_of = |name: &str| lock.named(name).next().unwrap_or_else(|| panic!("lock missing {name}"));
+    let lock = crate::must_ok(Lock::read(text.as_bytes(), a()), "fixture lock");
+    let id_of = |name: &str| crate::must_some(lock.named(name).next(), name);
     let target = mac();
     let host = mac();
 
@@ -3099,15 +3123,15 @@ fn scoped_root_prunes_transitive_member_dev_deps_and_disabled_optional_build_scr
         src.lock(text.as_bytes()).platform("target", &target).platform("host", &host).ask(&ask);
         let mut res = Resolution::new(&lock, &target, &host, &ask, Resolver::V2, a());
         for p in world.iter().filter(|p| p.member) {
-            res.member(id_of(&p.name), p.facts()).expect("member");
+            crate::must_ok(res.member(id_of(&p.name), p.facts()), "member");
         }
         for _ in 0..16 {
-            match res.pass().expect("pass") {
+            match crate::must_ok(res.pass(), "pass") {
                 Pass::Need(needs) => {
                     for id in needs.iter() {
                         let locked = lock.package(*id);
-                        let p = world.iter().find(|p| p.name.as_str() == locked.name.as_str()).expect("pkg");
-                        res.package(*id, (!p.missing).then(|| p.facts())).expect("package");
+                        let p = crate::must_some(world.iter().find(|p| p.name.as_str() == locked.name.as_str()), "pkg");
+                        crate::must_ok(res.package(*id, (!p.missing).then(|| p.facts())), "package");
                     }
                 }
                 settled => return (settled, src),
@@ -3137,7 +3161,7 @@ fn scoped_root_prunes_transitive_member_dev_deps_and_disabled_optional_build_scr
         "build -p app must plan 0 build scripts, got: {:#?}",
         lines(&build_graph),
     );
-    let shared_build = build_graph.units.iter().find(|u| u.name.as_str() == "shared").expect("shared unit");
+    let shared_build = crate::must_some(build_graph.units.iter().find(|u| u.name.as_str() == "shared"), "shared unit");
     assert!(shared_build.features.is_empty(), "dep_a dev feature must not leak into shared: {:?}", shared_build.features);
 
     // 2. `blaze test -p app` (`roots = [app]`, `tests = true`):
@@ -3166,7 +3190,7 @@ fn scoped_root_prunes_transitive_member_dev_deps_and_disabled_optional_build_scr
             lines(&test_graph),
         );
     }
-    let shared_test = test_graph.units.iter().find(|u| u.name.as_str() == "shared").expect("shared unit");
+    let shared_test = crate::must_some(test_graph.units.iter().find(|u| u.name.as_str() == "shared"), "shared unit");
     assert!(
         shared_test.features.is_empty(),
         "dep_a's transitive dev-dep feature `dev_only` must NOT leak into `shared` during `test -p app`: {:?}",

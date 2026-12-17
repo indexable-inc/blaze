@@ -6,6 +6,7 @@
 //! cleanly, while non-`usize` types (`i32`, `&i32`, `&str`) fail with E0308 and borrow conflicts
 //! on the count argument still fail borrow checking.
 
+use crate::test_assert::Must;
 use blaze_ladder::crates::{DirShelf, Inputs, Toolchain, UserCrate};
 use blaze_ladder::front2::project::{BodyRef, ProjectWorld};
 use blaze_ladder::refusal::SourceFile;
@@ -14,7 +15,7 @@ use blaze_ladder::run::{NewFront, run};
 const EDITION: &str = "2024";
 
 fn shelf() -> String {
-    let home = std::env::var("HOME").expect("HOME is set");
+    let home = std::env::var("HOME").must("HOME is set");
     format!("{home}/{}", blaze_paths::home::TOOLCHAIN)
 }
 
@@ -23,7 +24,7 @@ fn check_project(text: &str) -> Vec<(String, bool, Vec<String>, Option<String>, 
     let shelf = shelf();
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("toolchain at {shelf}: {e}"));
     let files = [("/fmt-count/src/main.rs".to_string(), text.to_string())];
-    let edition = edition::PackageEdition::of_manifest(EDITION).expect("known edition");
+    let edition = edition::PackageEdition::of_manifest(EDITION).must("known edition");
     let user = UserCrate {
         name: "fmt_count",
         dir: "/fmt-count/",
@@ -36,7 +37,7 @@ fn check_project(text: &str) -> Vec<(String, bool, Vec<String>, Option<String>, 
     let crates = inputs.crates();
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve: {e}"));
     let sources = [SourceFile { path: "src/main.rs", text }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("frame");
     let mut world = ProjectWorld::new(&names, &frame, &sources, heap.alloc()).unwrap_or_else(|e| panic!("front2: {e}"));
     let bodies = world.bodies(heap.alloc());
     let mut out = Vec::new();

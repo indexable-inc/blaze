@@ -58,9 +58,9 @@ fn a_frozen_adt_s_field_defaults_lower_in_the_store_it_is_filed_into() {
         let alloc = a();
         let (made, filed) = with alloc = alloc {
             let mut made = Covariant::new(Vec::new(), alloc);
-            made.extend_from_iter(maker.field_defaults.get(&checker_of(lib)).expect("the maker's defaults").iter().flatten().copied());
+            made.extend_from_iter(crate::must_some(maker.field_defaults.get(&checker_of(lib)), "the maker's defaults").iter().flatten().copied());
             let mut filed = Covariant::new(Vec::new(), alloc);
-            filed.extend_from_iter(seeded.field_defaults.get(&checker_of(lib)).expect("the filed defaults").iter().flatten().copied());
+            filed.extend_from_iter(crate::must_some(seeded.field_defaults.get(&checker_of(lib)), "the filed defaults").iter().flatten().copied());
             (made, filed)
         };
         assert_eq!(made.as_slice(), filed.as_slice(), "`{adt}`: the record's default keys are the maker's");

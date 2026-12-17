@@ -293,7 +293,7 @@ fn a_ctor_with_a_drop_field_builds_in_the_census_survey() {
     let segments: &[&str] = &["main"];
     let found = names::path(&names, names.root(0), Namespace::Values, Written { kind: PathKind::Plain, segments }, blaze_own::Alloc::global()).unwrap_or_else(|e| panic!("`main` by path: {e:?}"));
     let main = found.whole(1).unwrap_or_else(|| panic!("`main` resolves whole")).key;
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the survey's frame");
+    let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "the survey's frame");
     let mut left_out = Vec::new_in(Global);
     let mut program = Front2Program::survey_from(&names, &frame, &files, &[main], &mut left_out, None, blaze_own::Alloc::global()).unwrap_or_else(|e| panic!("no survey: {e}"));
     let left: Vec<String> = left_out.iter().map(|(f, class)| format!("{f}: {class}")).collect();
@@ -373,7 +373,7 @@ fn a_ctor_with_a_drop_field_is_made_over_records() {
     use blaze_ladder::run::make_one::{Maker, NamesRecords, walk_records};
     let a = blaze_own::testing::heap().alloc();
     let panic = blaze_build::Panic::Abort;
-    let edition = edition::PackageEdition::of_manifest("2024").expect("2024 is an edition");
+    let edition = crate::must_ok(edition::PackageEdition::of_manifest("2024"), "2024 is an edition");
     let files = [(String::from("/ladder/src/main.rs"), String::from(DROP_PROGRAM))];
     let user = UserCrate { name: "ladder", dir: "/ladder/", root: "/ladder/src/main.rs", files: &files, edition, panic };
     let tc = Toolchain::none(a);
@@ -394,7 +394,7 @@ fn a_ctor_with_a_drop_field_is_made_over_records() {
         let found = blaze_scope::names::path(&names, names.root(0), blaze_surface::Namespace::Values, written, a).unwrap_or_else(|e| panic!("`main` by path: {e:?}"));
         blaze_ladder::front2::keys::checker_of(found.whole(1).unwrap_or_else(|| panic!("`main` resolves whole")).key)
     };
-    let frame: &'static blaze_mem::Frame = Box::leak(Box::new(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the reader's frame")));
+    let frame: &'static blaze_mem::Frame = Box::leak(Box::new(crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "the reader's frame")));
     let log: &'static Log<'static> = Box::leak(Box::new(Log::new(crate_names, a)));
     let load: &'static Kept = Box::leak(Box::new(kept));
     let records: &'static Records<'static> = Box::leak(Box::new(Records::new(keys, load, log, frame, a)));

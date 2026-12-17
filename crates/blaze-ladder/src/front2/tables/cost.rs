@@ -329,7 +329,7 @@ impl<'g> Cost<'g> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Cell, Cost, Gauge, MOST_DEPTH, Part, Want};
 
     struct Ticks(Cell<u64>);
 

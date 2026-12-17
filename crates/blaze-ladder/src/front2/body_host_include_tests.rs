@@ -159,11 +159,11 @@ impl<'a> Load<'a> for Kept<'a> {
 
 fn package_files<'a>(version: &'static str, alloc: blaze_own::Alloc<'a>) -> Files<'a> {
     Files {
-        env: CrateEnv::of(EnvFacts {
+        env: crate::must_ok(CrateEnv::of(EnvFacts {
             crate_name: "pkg", package: Some(("pkg", version)), bin: None,
             seen: SeenRoot::Package, read_folder: "/7/pkg/", build_script: false,
             script: None, test_or_bench: false, bin_exes: blaze_scope::crate_env::BinNames::NONE, meta: None,
-        }, alloc).expect("the reader's package"),
+        }, alloc), "the reader's package"),
         reads: Cell::new(0),
     }
 }
@@ -181,20 +181,20 @@ fn encode<'a>(
     frame: &'a Frame, bump: blaze_own::Bump<'a>, solved: &blaze_scope::resolve::Names<'a>, original: Original,
 ) -> Kept<'a> {
     let pkg = solved.krate(0);
-    let (_, at) = pkg.tables.texts.values().find(|(row, _)| row.name == Some("generated")).expect("generated function");
+    let (_, at) = crate::must_some(pkg.tables.texts.values().find(|(row, _)| row.name == Some("generated")), "generated function");
     let blaze_scope::resolve::At::Expansion(call) = *at else {
         panic!("the macro-made function is placed in an expansion")
     };
-    let made = pkg.expansions.get(&call).and_then(|e| e.made).expect("generated function expansion");
+    let made = crate::must_some(pkg.expansions.get(&call).and_then(|e| e.made), "generated function expansion");
     Kept {
         names: frame.alloc_slice_from_iter(solved.crates().iter().map(|krate| {
-            aligned(&names_record::encode(blaze_own::Arena::of(bump), krate).expect("names record"), bump)
+            aligned(&crate::must_ok(names_record::encode(blaze_own::Arena::of(bump), krate), "names record"), bump)
         })),
         items: frame.alloc_slice_from_iter(solved.crates().iter().map(|krate| {
-            aligned(&items_record::encode(krate, bump.alloc()).expect("items record"), bump)
+            aligned(&crate::must_ok(items_record::encode(krate, bump.alloc()), "items record"), bump)
         })),
         original,
-        made: (call, made.text, made.origins.expect("the make! origins")),
+        made: (call, made.text, crate::must_some(made.origins, "the make! origins")),
     }
 }
 
@@ -223,7 +223,7 @@ fn check_linked_identity(par: &impl Par, lib: &'static str, app_text: &'static s
     use super::keys::{Keys, checker_of};
 
     let identity = |last: &'static str, version: &'static str| {
-        let frame = Frame::new(blaze_mem::tag::Tag::Infer).expect("the records frame");
+        let frame = crate::must_ok(Frame::new(blaze_mem::tag::Tag::Infer), "the records frame");
         let erased = blaze_own::Erased::new(&frame);
         let bump = erased.bump();
         let alloc = bump.alloc();
@@ -235,8 +235,8 @@ fn check_linked_identity(par: &impl Par, lib: &'static str, app_text: &'static s
             root: "/old/app/lib.rs", shown_from: "/old/app/", deps: &[("pkg", 0)], ..pkg
         };
         let original = Original { lib, app: app_text, last: Some(last) };
-        let solved = resolve_crates(&[pkg, app], Sysroot::default(), &original, par, bump).expect("resolve");
-        let root = solved.krate(1).tables.texts.values().find(|(row, _)| row.name == Some("root")).expect("app root").0;
+        let solved = crate::must_ok(resolve_crates(&[pkg, app], Sysroot::default(), &original, par, bump), "resolve");
+        let root = crate::must_some(solved.krate(1).tables.texts.values().find(|(row, _)| row.name == Some("root")), "app root").0;
         if par.block_scopes() == BlockScopes::Bodies {
             assert!(solved.krate(1).bodies.iter().any(|body| body.src.key == root.key));
             assert!(solved.krate(0).bodies.iter().any(|body| body.src.text.contains("require_capability!")));
@@ -250,13 +250,13 @@ fn check_linked_identity(par: &impl Par, lib: &'static str, app_text: &'static s
         let heap = blaze_own::testing::heap().alloc();
         let keys = Keys::new_in(heap);
         let item = checker_of(root.key);
-        let expected = linked_code_id(
+        let expected = crate::must_ok(linked_code_id(
             &solved, Some(&sources), &keys, item, root.key, root.text, &[],
             &mut blaze_hash::HashMap::new_in(heap), alloc,
-        ).expect("solved closure");
+        ), "solved closure");
         assert_eq!(files.reads.replace(0), 2);
         let actual = linked_code_id(
-            records, Some(&sources), &keys, item, root.key, records.text_of(root.key).expect("root text").text,
+            records, Some(&sources), &keys, item, root.key, crate::must_some(records.text_of(root.key), "root text").text,
             &[], &mut blaze_hash::HashMap::new_in(heap), alloc,
         );
         assert!(records.errors().is_empty(), "{:?}", records.errors());
@@ -270,14 +270,14 @@ fn check_linked_identity(par: &impl Par, lib: &'static str, app_text: &'static s
             tables, Some(&sources), &keys, item, root.key, root.text, &[],
             &mut blaze_hash::HashMap::new_in(heap), alloc,
         ), Ok(expected));
-        let reads = recorder.finish().expect("complete code identity reads");
+        let reads = crate::must_ok(recorder.finish(), "complete code identity reads");
         assert!(reads.contains(&super::tables::recorder::TableRead::File { krate: pkg.key.prefix(), file: 1 }));
         assert!(records.errors().is_empty(), "{:?}", records.errors());
 
         // A missing host is distinct from a missing record. The diagnostic
         // must identify the item requesting the include, even in a dependency.
         if par.block_scopes() == BlockScopes::Modules {
-            let f = solved.krate(0).tables.texts.values().find(|(row, _)| row.name == Some("f")).unwrap().0;
+            let f = crate::must_some(solved.krate(0).tables.texts.values().find(|(row, _)| row.name == Some("f")), "function f").0;
             let refused = Err(DigestError::At("code_id_of host refused include", f.key));
             assert_eq!(linked_code_id(
                 &solved, None, &keys, item, root.key, root.text, &[],
@@ -330,7 +330,7 @@ fn a_record_backed_body_reads_data_relative_to_its_calling_file() {
     use blaze_build_script::guarded::GuardedVec;
     use blaze_build_script::outputs::{FileLimits, Outputs, OutputsRef};
 
-    let frame = Frame::new(blaze_mem::tag::Tag::Infer).expect("the records frame");
+    let frame = crate::must_ok(Frame::new(blaze_mem::tag::Tag::Infer), "the records frame");
     let erased = blaze_own::Erased::new(&frame);
     let bump = erased.bump();
     let alloc = bump.alloc();
@@ -342,22 +342,20 @@ fn a_record_backed_body_reads_data_relative_to_its_calling_file() {
         ("gen/blob", b"generated"),
     ];
     for &(path, bytes) in generated_files {
-        script.add_file(path, bytes, FileLimits::DEFAULT, alloc).expect("generated file");
+        crate::must_ok(script.add_file(path, bytes, FileLimits::DEFAULT, alloc), "generated file");
     }
     let mut encoded = GuardedVec::new_in(alloc);
     script.encode_into(&mut encoded);
-    let outputs = OutputsRef::open(bump.alloc_slice_copy(encoded.as_slice())).expect("script outputs");
+    let outputs = crate::must_ok(OutputsRef::open(bump.alloc_slice_copy(encoded.as_slice())), "script outputs");
     files.env = files.env.joined(outputs, bump);
     let input = package();
     let original = Original { lib: LIB, app: APP, last: None };
-    let solved = resolve_crates(&[input], Sysroot::default(), &original, &Serial, bump).expect("resolve the fixture");
-    let (item, module, _) = solved.items(0)
-        .find(|(key, _, _)| solved.item_text(*key).and_then(|row| row.name) == Some("f"))
-        .expect("the function f");
-    let generated = solved.items(0)
+    let solved = crate::must_ok(resolve_crates(&[input], Sysroot::default(), &original, &Serial, bump), "resolve the fixture");
+    let (item, module, _) = crate::must_some(solved.items(0)
+        .find(|(key, _, _)| solved.item_text(*key).and_then(|row| row.name) == Some("f")), "the function f");
+    let generated = crate::must_some(solved.items(0)
         .find(|(key, _, _)| solved.item_text(*key).and_then(|row| row.name) == Some("generated"))
-        .map(|(key, _, _)| key)
-        .expect("the macro-made function");
+        .map(|(key, _, _)| key), "the macro-made function");
     let kept = encode(&frame, bump, &solved, original);
     let sources = Sourced(&files);
     {
@@ -370,10 +368,9 @@ fn a_record_backed_body_reads_data_relative_to_its_calling_file() {
     // declared after the frame did not).
     let log = &*frame.alloc(Log::new(&["pkg"], alloc));
     let records = frame.alloc(Records::new(&keys, &kept, log, &frame, alloc));
-    let place = super::body_left::body_place(&*records, 0, item, LIB.len(), || Some("/7/pkg/src/lib.rs"))
-        .expect("record-backed diagnostic location");
+    let place = crate::must_some(super::body_left::body_place(&*records, 0, item, LIB.len(), || Some("/7/pkg/src/lib.rs")), "record-backed diagnostic location");
     assert_eq!(place.from, "/7/pkg/src/lib.rs");
-    assert!(LIB[usize::try_from(place.start).unwrap()..].starts_with("pub fn f"));
+    assert!(LIB[crate::must_ok(usize::try_from(place.start), "start offset")..].starts_with("pub fn f"));
     let recorder = Recorder::new(RecorderOpts { alloc });
     let tables = Tables::new(TablesOpts { records, reads: &recorder, impls: None, lang_crates: &[] });
     let host = BodyHost::of(tables, Some(&sources), 0, item, module, alloc);
@@ -397,7 +394,7 @@ fn a_record_backed_body_reads_data_relative_to_its_calling_file() {
     assert_eq!(files.reads.get(), 5, "the missing file was asked once, relative to the calling file");
     files.reads.set(4);
 
-    let source = records.file_paths(0, 0).expect("the invocation's physical file");
+    let source = crate::must_some(records.file_paths(0, 0), "the invocation's physical file");
     // The body stage's physical invocation file, given: the same answer.
     let generated_host = BodyHost::of_with_file(tables, Some(&sources), 0, generated, module, source, alloc);
     assert_eq!(generated_host.include("../assets/text", IncludeAs::Str), Ok(Included::Bytes(TEXT)));
@@ -412,14 +409,14 @@ fn a_record_backed_body_reads_data_relative_to_its_calling_file() {
         edition: input.edition, export: Export::Exported, local_inner: LocalInner::No, transparency: None,
     };
     let mut expand = blaze_zir::body::by_name::ByName::new(&[], builtin, host, alloc);
-    let text = tables.text_of(item).expect("the recorded function body").text;
-    let lowered = blaze_zir::body::lower_body_expanding(text, input.edition, &mut super::heads::CrateCfg::atoms_only(&[]), &mut blaze_zir::body::NoModule, &mut expand, alloc).expect("lower the two builtins");
+    let text = crate::must_some(tables.text_of(item), "the recorded function body").text;
+    let lowered = crate::must_ok(blaze_zir::body::lower_body_expanding(text, input.edition, &mut super::heads::CrateCfg::atoms_only(&[]), &mut blaze_zir::body::NoModule, &mut expand, alloc), "lower the two builtins");
     assert_eq!(lowered.view().unhandled().count(), 0);
     assert!(expand.findings().is_empty());
     let reads = expand.reads();
     assert_eq!(reads.list().len(), 2);
     for (kind, path, bytes) in [(ReadKind::IncludeStr, "../assets/text", TEXT), (ReadKind::IncludeBytes, "blob", BLOB)] {
-        let read = reads.list().iter().find(|read| read.kind == kind && reads.subject(read) == path).expect(path);
+        let read = crate::must_some(reads.list().iter().find(|read| read.kind == kind && reads.subject(read) == path), path);
         assert_eq!(read.answer, ReadAnswer::Digest(ContentId::of("blaze v2 expand included file 1", bytes)));
     }
     assert!(records.errors().is_empty(), "{:?}", records.errors());
@@ -432,10 +429,10 @@ fn a_record_backed_body_reads_data_relative_to_its_calling_file() {
     let text = r#"fn f() {
         let _ = (include!("sub/outer.rs"), include!(concat!(env!("OUT_DIR"), "/gen/outer.rs")), include_bytes!("blob"));
     }"#;
-    let lowered = blaze_zir::body::lower_body_expanding(
+    let lowered = crate::must_ok(blaze_zir::body::lower_body_expanding(
         text, input.edition, &mut super::heads::CrateCfg::atoms_only(&[]), &mut blaze_zir::body::NoModule,
         &mut includes.track(&mut expand, &mut sites), alloc,
-    ).expect("lower nested includes");
+    ), "lower nested includes");
     assert_eq!(lowered.view().unhandled().count(), 0);
     assert!(expand.findings().is_empty(), "{:?}", expand.findings());
     let reads = expand.reads().list();

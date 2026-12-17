@@ -229,12 +229,12 @@ mod tests {
     /// tuple self is no fn).
     #[test]
     fn an_instance_past_its_ground_table_is_malformed_not_another_shape() {
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the test's frame");
+        let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "the test's frame");
         let erased = blaze_own::Erased::new(&frame);
         let alloc = erased.handle();
         let mut held = PortableTys::new_in(alloc);
-        let unit = held.intern(PNode::Tuple(List::EMPTY)).expect("unit");
-        let args = held.intern_list(&[unit, unit]).expect("args");
+        let unit = crate::must_ok(held.intern(PNode::Tuple(List::EMPTY)), "unit");
+        let args = crate::must_ok(held.intern_list(&[unit, unit]), "args");
         let instance = Instance { item: ItemKey(0xF001), args };
         let empty = PortableTys::new_in(alloc);
         match super::self_is_fn(instance, &empty) {

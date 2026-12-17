@@ -144,8 +144,8 @@ struct Verdict {
 
 fn check_borrow_cases(wanted: &[&'static str]) -> Covariant<'static, Vec<Verdict>> {
     let alloc = blaze_own::testing::heap().alloc();
-    let home = std::env::var("HOME").expect("HOME");
-    let tc = Toolchain::open(&mut DirShelf::new(format!("{home}/{}", blaze_paths::home::TOOLCHAIN))).expect("installed toolchain");
+    let home = crate::must_ok(std::env::var("HOME"), "HOME");
+    let tc = crate::must_ok(Toolchain::open(&mut DirShelf::new(format!("{home}/{}", blaze_paths::home::TOOLCHAIN))), "installed toolchain");
     let root = "/boxcap/src/main.rs";
     let files = [(root.to_owned(), BORROW_SOURCE.to_owned())];
     let user = UserCrate {
@@ -153,21 +153,21 @@ fn check_borrow_cases(wanted: &[&'static str]) -> Covariant<'static, Vec<Verdict
         dir: "/boxcap/",
         root,
         files: &files,
-        edition: edition::PackageEdition::of_manifest("2024").expect("Rust 2024"),
+        edition: crate::must_ok(edition::PackageEdition::of_manifest("2024"), "Rust 2024"),
         panic: blaze_build::Panic::Unwind,
     };
-    let inputs = Inputs::new(&user, &tc).expect("fixture crate");
+    let inputs = crate::must_ok(Inputs::new(&user, &tc), "fixture crate");
     let crates = inputs.crates();
-    let names = inputs.resolve(&crates, blaze_own::testing::bump()).expect("fixture names");
+    let names = crate::must_ok(inputs.resolve(&crates, blaze_own::testing::bump()), "fixture names");
     let sources = [SourceFile { path: "src/main.rs", text: BORROW_SOURCE }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("checker frame");
-    let mut world = ProjectWorld::new(&names, &frame, &sources, alloc).expect("body checker");
+    let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "checker frame");
+    let mut world = crate::must_ok(ProjectWorld::new(&names, &frame, &sources, alloc), "body checker");
     let mut out = Covariant::new(Vec::new(), alloc);
     for &name in wanted {
-        let key = names
-            .items(0)
-            .find_map(|(key, _, _)| (names.item_text(key)?.name == Some(name)).then_some(key))
-            .expect(name);
+        let key = crate::must_some(
+            names.items(0).find_map(|(key, _, _)| (names.item_text(key)?.name == Some(name)).then_some(key)),
+            name,
+        );
         let (v, b) = world.check_borrows(BodyRef::Free(key), alloc);
         let mut borrow_codes = Covariant::new(Vec::new(), alloc);
         with alloc = alloc {
@@ -215,17 +215,17 @@ fn borrowck_disjoint_box_deref_captures_and_negative_controls() {
         "unsized_box_slice_capture",
         "move_non_copy_out_of_box",
     ] {
-        let r = rows.iter().find(|r| r.name == name).expect(name);
+        let r = crate::must_some(rows.iter().find(|r| r.name == name), name);
         assert!(r.types_clean && !r.stopped && r.borrow_codes.is_empty(), "POSITIVE `{name}` must pass cleanly: {r:?}");
     }
 
     for name in ["closure_same_box_field_conflict", "async_same_box_field_conflict"] {
-        let r = rows.iter().find(|r| r.name == name).expect(name);
+        let r = crate::must_some(rows.iter().find(|r| r.name == name), name);
         assert!(r.types_clean && !r.stopped, "NEGATIVE `{name}` must typecheck without refusal: {r:?}");
         assert!(r.borrow_codes.contains(&"E0499"), "NEGATIVE `{name}` must report E0499: {r:?}");
     }
 
-    let r = rows.iter().find(|r| r.name == "move_box_then_use_sibling_conflict").expect("move conflict");
+    let r = crate::must_some(rows.iter().find(|r| r.name == "move_box_then_use_sibling_conflict"), "move conflict");
     assert!(r.types_clean && !r.stopped, "NEGATIVE move conflict must typecheck without refusal: {r:?}");
     assert!(r.borrow_codes.contains(&"E0382"), "NEGATIVE move conflict must report E0382: {r:?}");
 }

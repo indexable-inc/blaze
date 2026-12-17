@@ -14,6 +14,10 @@
 //! digest of every task's bytes and read list: a change that removes cost must leave it equal.
 //! Lines are also written to `front2_tables_cost.out` in the temp directory.
 
+#[path = "support/assertions.rs"]
+pub mod assertions;
+use assertions::{must_ok, must_some};
+
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -77,7 +81,7 @@ struct Clock(Instant);
 
 impl Gauge for Clock {
     fn now_ns(&self) -> u64 {
-        u64::try_from(self.0.elapsed().as_nanos()).expect("elapsed nanos fit u64")
+        must_ok(u64::try_from(self.0.elapsed().as_nanos()), "elapsed nanos fit u64")
     }
 
     fn bytes(&self) -> u64 {
@@ -462,7 +466,7 @@ impl<'a> Make<'a> for NameMake {
 }
 
 fn frame() -> &'static blaze_mem::Frame {
-    Box::leak(Box::new(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("a frame")))
+    Box::leak(Box::new(must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "a frame")))
 }
 
 /// One line of parts: µs and KB each, heads and impl questions counted.
@@ -506,19 +510,19 @@ fn cost_of_one_body() {
         println!("{line}");
         note(said, line);
         // Keep each stage on disk in case the following stage crashes.
-        std::fs::write(std::env::temp_dir().join("front2_tables_cost.out"), said.as_bytes()).expect("record census progress");
+        must_ok(std::fs::write(std::env::temp_dir().join("front2_tables_cost.out"), said.as_bytes()), "record census progress");
     };
-    let home = std::env::var("HOME").expect("HOME is set");
+    let home = must_ok(std::env::var("HOME"), "HOME is set");
     let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/cost/src/main.rs".to_string(), MAIN.to_string())];
-    let edition = edition::PackageEdition::of_manifest("2024").expect("a known edition");
+    let edition = must_ok(edition::PackageEdition::of_manifest("2024"), "a known edition");
     let user = UserCrate { name: "cost", dir: "/cost/", root: "/cost/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
     let crate_names: &'static [&'static str] = Vec::leak(crates.iter().map(|c| leak(c.name)).collect());
     let keys: &'static [CrateItemKey] = Vec::leak(crates.iter().map(|c| c.key).collect());
-    let core = crate_names.iter().position(|n| *n == "core").expect("a crate named core");
+    let core = must_some(crate_names.iter().position(|n| *n == "core"), "a crate named core");
     let lang: &'static [usize] = Vec::leak(vec![0, core]);
     let g = Alloc::global();
 
@@ -589,15 +593,15 @@ fn cost_of_one_body() {
     for (key, body) in bodies.iter() {
         let (before, t0) = (cost.spent(), Instant::now());
         let (verdict, borrows) = today.check_borrows(*body, g);
-        today_us.insert(*key, u64::try_from(t0.elapsed().as_micros()).expect("elapsed micros fit u64"));
+        today_us.insert(*key, must_ok(u64::try_from(t0.elapsed().as_micros()), "elapsed micros fit u64"));
         today_sum.add(&cost.spent().since(&before));
         if verdict.is_clean() && borrows.refused.is_none() && borrows.findings.is_empty() {
             today_clean += 1;
         }
     }
     let today_total = start.elapsed();
-    let n = u64::try_from(bodies.len()).expect("body count");
-    say(&mut said, &format!("TODAY {} bodies ({today_clean} clean) in {} ms: {} us a body;{}", bodies.len(), today_total.as_millis(), u64::try_from(today_total.as_micros()).expect("elapsed micros fit u64") / n, parts(&today_sum, n)));
+    let n = must_ok(u64::try_from(bodies.len()), "body count");
+    say(&mut said, &format!("TODAY {} bodies ({today_clean} clean) in {} ms: {} us a body;{}", bodies.len(), today_total.as_millis(), must_ok(u64::try_from(today_total.as_micros()), "elapsed micros fit u64") / n, parts(&today_sum, n)));
 
     // 2. THE TASK: a fresh world per body over the view with the impl tables.
     let task_records = reader();
@@ -617,7 +621,7 @@ fn cost_of_one_body() {
         let body_frame = BodyFrame { frame: frame(), alloc: g, plant_drop: None, cost: Some(cost), needs: NeedsMet::All, heads: None, sources: None, goals: None, prepared: None, front: None, body_scopes: None };
         let (before, b0, t0) = (cost.spent(), BYTES.load(Ordering::Relaxed), Instant::now());
         let out = check_body(view, &task_of(*key), &body_frame, &NameMake, shared).unwrap_or_else(|e| panic!("the body task of {key:x}: {e}"));
-        let us = u64::try_from(t0.elapsed().as_micros()).expect("elapsed micros fit u64");
+        let us = must_ok(u64::try_from(t0.elapsed().as_micros()), "elapsed micros fit u64");
         let bytes = BYTES.load(Ordering::Relaxed) - b0;
         let spent = cost.spent().since(&before);
         sum.add(&spent);
@@ -659,9 +663,9 @@ fn cost_of_one_body() {
         ));
     }
     let total = start.elapsed();
-    say(&mut said, &format!("TASK {} bodies ({clean} clean) in {} ms: {} us a body;{}", bodies.len(), total.as_millis(), u64::try_from(total.as_micros()).expect("elapsed micros fit u64") / n, parts(&sum, n)));
+    say(&mut said, &format!("TASK {} bodies ({clean} clean) in {} ms: {} us a body;{}", bodies.len(), total.as_millis(), must_ok(u64::try_from(total.as_micros()), "elapsed micros fit u64") / n, parts(&sum, n)));
     let named: u64 = sum.ns.iter().sum();
-    say(&mut said, &format!("TASK named parts {} us a body of {} us; unnamed {} us a body", named / 1000 / n, u64::try_from(total.as_micros()).expect("elapsed micros fit u64") / n, (u64::try_from(total.as_nanos()).expect("elapsed nanos fit u64")).saturating_sub(named) / 1000 / n));
+    say(&mut said, &format!("TASK named parts {} us a body of {} us; unnamed {} us a body", named / 1000 / n, must_ok(u64::try_from(total.as_micros()), "elapsed micros fit u64") / n, (must_ok(u64::try_from(total.as_nanos()), "elapsed nanos fit u64")).saturating_sub(named) / 1000 / n));
     let mut slow: Vec<(String, (u64, u64))> = slow.into_iter().collect();
     slow.sort_by(|a, b| b.1.1.cmp(&a.1.1).then(a.0.cmp(&b.0)));
     for (want, (bodies_in, ns)) in slow.iter().take(12) {
@@ -788,7 +792,7 @@ fn cost_of_one_body() {
     // The seeded bodies that answer as lowered: their cost alone, and today's (one world) for them.
     let (mut equal_sum, mut equal_n, mut equal_us, mut lowered_us) = (Spent::default(), 0u64, 0u64, 0u64);
     let start = Instant::now();
-    let seeded_n = u64::try_from(kept_outs.len() - refused.len()).expect("body count");
+    let seeded_n = must_ok(u64::try_from(kept_outs.len() - refused.len()), "body count");
     // Per seeded body: its rounds, the heads it asked (imports on the spot and between rounds,
     // `Part::Heads` entries) and its impl questions filed (`Part::Impls` entries), its name.
     let mut per_body: Vec<(u64, u64, u64, String)> = Vec::new();
@@ -808,7 +812,7 @@ fn cost_of_one_body() {
         if out.bytes.as_slice() == bytes.as_slice() {
             equal_sum.add(&spent);
             equal_n += 1;
-            equal_us += u64::try_from(t0.elapsed().as_micros()).expect("elapsed micros fit u64");
+            equal_us += must_ok(u64::try_from(t0.elapsed().as_micros()), "elapsed micros fit u64");
             lowered_us += today_us.get(key).copied().unwrap_or(0);
         }
         if out.bytes.as_slice() != bytes.as_slice() {
@@ -833,7 +837,7 @@ fn cost_of_one_body() {
         }
         let most = |f: fn(&(u64, u64, u64, String)) -> u64| per_body.iter().map(f).max().unwrap_or(0);
         let sum = |f: fn(&(u64, u64, u64, String)) -> u64| per_body.iter().map(f).sum::<u64>();
-        let n = u64::try_from(per_body.len().max(1)).expect("body count");
+        let n = must_ok(u64::try_from(per_body.len().max(1)), "body count");
         let mut over: Vec<&(u64, u64, u64, String)> = per_body.iter().filter(|b| b.0 > 1).collect();
         over.sort_by(|a, b| b.0.cmp(&a.0).then(a.3.cmp(&b.3)));
         let over: Vec<String> = over.iter().take(8).map(|b| format!("`{}` {} rounds {} heads {} impls", b.3, b.0, b.1, b.2)).collect();
@@ -845,7 +849,7 @@ fn cost_of_one_body() {
             most(|b| b.2)
         ));
     }
-    say(&mut said, &format!("SEEDED {seeded_n} bodies in {} ms: {} us a body;{}", total.as_millis(), u64::try_from(total.as_micros()).expect("elapsed micros fit u64") / seeded_n.max(1), parts(&seeded_sum, seeded_n)));
+    say(&mut said, &format!("SEEDED {seeded_n} bodies in {} ms: {} us a body;{}", total.as_millis(), must_ok(u64::try_from(total.as_micros()), "elapsed micros fit u64") / seeded_n.max(1), parts(&seeded_sum, seeded_n)));
     say(&mut said, &format!("SEEDED EQUAL {equal_n} bodies: {} us a body (today's one world: {} us a body for the same);{}", equal_us / equal_n.max(1), lowered_us / equal_n.max(1), parts(&equal_sum, equal_n)));
     let mut seeded_gaps: Vec<(String, usize)> = seeded_gaps.into_iter().collect();
     seeded_gaps.sort();

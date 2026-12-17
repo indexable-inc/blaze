@@ -24,6 +24,7 @@
 //!
 //! It needs no toolchain: the program is `#![no_core]`.
 
+use crate::test_assert::Must;
 use std::alloc::Global;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -120,8 +121,8 @@ fn fn_named(names: &Names<'_>, name: &str) -> blaze_id::ItemKey {
         if !matches!(item.detail, ItemDetail::Fn { .. }) {
             continue;
         }
-        let at = usize::try_from(item.range.start).expect("source offset");
-        if item.name.is_some_and(|r| &text[at + usize::try_from(r.start).expect("source offset")..at + usize::try_from(r.end).expect("source offset")] == name) {
+        let at = usize::try_from(item.range.start).must("source offset");
+        if item.name.is_some_and(|r| &text[at + usize::try_from(r.start).must("source offset")..at + usize::try_from(r.end).must("source offset")] == name) {
             return key;
         }
     }
@@ -137,7 +138,7 @@ fn a_dependency_constant_s_proc_macro_call_is_run_by_its_crate_s_runner() {
         input("macros", "/macros/lib.rs", &[], true),
     ];
     let names = resolve_crates(&crates, Sysroot::default(), &FILES, &Serial, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the survey's frame");
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the survey's frame");
     let sources: &'static dyn BodySources = Box::leak(Box::new(Sourced(&FILES)));
 
     // Through a fn, then (twin) through another constant: each a fresh survey, so each

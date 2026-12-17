@@ -1099,8 +1099,8 @@ pub(crate) fn field_default_allowed<'n, S: NamesSource<'n>>(names: S, adt: LibKe
 /// filed from that record (front2/tables/head.rs `file_keys`) files the same key with its
 /// origin, which a lowering of the default asks for (body.rs `lower_member`). The text holds
 /// the field's type and the default's expression (rule 21: the value's inputs).
-pub(crate) fn field_default_name(variant: usize, field: usize, text: &str, alloc: Alloc<'static>) -> blaze_own::String<Alloc<'static>> {
-    blaze_own::format_in!(alloc, "field default {variant}.{field}: {text}")
+pub(crate) fn field_default_name(variant: usize, field: usize, text: &str, alloc: Alloc<'static>) -> Covariant<'static, CapString> {
+    crate::format_covariant(alloc, format_args!("field default {variant}.{field}: {text}"))
 }
 
 /// The text of a field default's anonymous constant ([`Store::adt`], the fn head's `text`, held
@@ -1111,10 +1111,10 @@ pub(crate) fn field_default_name(variant: usize, field: usize, text: &str, alloc
 /// while a store filed from the record still names the key from the record alone
 /// (tables/head.rs `file_field_defaults`). The comment comes after the `;`, so the offsets of
 /// the type and the value in the text (`const _: ` and ` = `) are unchanged.
-pub(crate) fn field_default_text(ty_text: &str, value_text: &str, site: Option<super::anon::HeadSite<'_>>, alloc: Alloc<'static>) -> blaze_own::String<Alloc<'static>> {
+pub(crate) fn field_default_text(ty_text: &str, value_text: &str, site: Option<super::anon::HeadSite<'_>>, alloc: Alloc<'static>) -> Covariant<'static, CapString> {
     match site {
-        Some(s) => blaze_own::format_in!(alloc, "const _: {ty_text} = {value_text}; // at {}:{} of {}", s.line, s.col, s.file.unwrap_or("")),
-        None => blaze_own::format_in!(alloc, "const _: {ty_text} = {value_text};"),
+        Some(s) => crate::format_covariant(alloc, format_args!("const _: {ty_text} = {value_text}; // at {}:{} of {}", s.line, s.col, s.file.unwrap_or(""))),
+        None => crate::format_covariant(alloc, format_args!("const _: {ty_text} = {value_text};")),
     }
 }
 
@@ -4792,7 +4792,7 @@ impl<'n> Store<'n> {
         value_text: &str,
         site: Option<super::anon::HeadSite<'_>>,
         alloc: Alloc<'static>,
-    ) -> blaze_own::String<Alloc<'static>> {
+    ) -> Covariant<'static, CapString> {
         field_default_name(vi, j, field_default_text(ty_text, value_text, site, alloc).as_str(), alloc)
     }
 
@@ -5058,7 +5058,7 @@ impl<'n> Store<'n> {
             let decl_buf = format_scratch(alloc, format_args!("const _: bool = {body_expr};"));
             let decl: &'n str = self.locals.keep_text(decl_buf.0.as_str());
             if let Err(e) = super::anon::file_parts_marks(&mut self.anon_marks, cond_key, decl, owner_marks, &[(prefix_usize, body_expr)], alloc) {
-                return Err(HeadError::item(lib, Why::Program(blaze_own::format_in!(alloc, "{e}").as_str().into(), Range::new(0, 0))));
+                return Err(HeadError::item(lib, Why::Program(crate::format_covariant(alloc, format_args!("{e}")).as_str().into(), Range::new(0, 0))));
             }
             self.preds.insert(cond_key, Self::condition_preds(Scope::new_in(alloc), clauses, cond_key)).map_err(|e| HeadError::rows(owner_want, e))?;
             self.fns.insert(cond_key, FnHead {
@@ -9942,7 +9942,7 @@ pub fn p(q: fn(&u8) -> &u8) {}
             let mut store = Store::new(sized, frame, a());
             let mut keys = Keys::new_in(a());
             let key = item(names, name);
-            let err = store.ensure(names, &mut keys, Want::Adt(key)).expect_err("invalid covariance");
+            let err = crate::must_err(store.ensure(names, &mut keys, Want::Adt(key)), "invalid covariance");
             let super::HeadError::Item(at, why) = err else { panic!("{name}: {err:?}") };
             assert_eq!(at, key);
             let super::Why::Program(message, _) = *why else { panic!("{name}: {why:?}") };
@@ -9960,8 +9960,8 @@ pub fn p(q: fn(&u8) -> &u8) {}
         let owner = checker_of(key);
         let other = checker_of(item(names, "F"));
         let mut source = Store::new(sized, frame, a());
-        source.ensure(names, &mut Keys::new_in(a()), Want::Adt(key)).expect("lower E");
-        let row = source.adts.get(&owner).expect("E");
+        crate::must_ok(source.ensure(names, &mut Keys::new_in(a()), Want::Adt(key)), "lower E");
+        let row = crate::must_some(source.adts.get(&owner), "E");
         let first = row.variants[0].key;
         let last = row.variants[1].key;
         assert_eq!(source.validate_adt_publication(owner, row, &[]), Ok(()));
@@ -9972,8 +9972,8 @@ pub fn p(q: fn(&u8) -> &u8) {}
             (owner, false, super::tc::CtorKind::Tuple),
         ] {
             let mut store = Store::new(sized, frame, a());
-            store.variant_non_exhaustive.insert(last, prior).unwrap();
-            let err = store.ensure(names, &mut Keys::new_in(a()), Want::Adt(key)).expect_err("conflicting variant");
+            assert!(crate::must_ok(store.variant_non_exhaustive.insert(last, prior), "insert the prior variant").is_none());
+            let err = crate::must_err(store.ensure(names, &mut Keys::new_in(a()), Want::Adt(key)), "conflicting variant");
             let super::HeadError::Item(at, why) = err else { panic!("unexpected error: {err:?}") };
             assert_eq!(at, key);
             let super::Why::Program(message, _) = *why else { panic!("expected a variant conflict") };
@@ -10006,14 +10006,14 @@ pub fn p(q: fn(&u8) -> &u8) {}
             let owner = checker_of(key);
             let want = Want::Adt(key);
             let mut source = Store::new(sized, frame, a());
-            source.ensure(names, &mut Keys::new_in(a()), want).expect("lower ADT");
-            let variants = &source.adts.get(&owner).expect("ADT").variants;
+            crate::must_ok(source.ensure(names, &mut Keys::new_in(a()), want), "lower ADT");
+            let variants = &crate::must_some(source.adts.get(&owner), "ADT").variants;
             // A tuple struct has its own synthetic member key, distinct from the ADT.
             let tuple = variants[0].key;
             assert_ne!(tuple, owner);
-            let freeze = |at| head_record::encode(
-                head_record::from_store(&source, at).expect("head"), source.tys.view(), a(),
-            ).expect("freeze");
+            let freeze = |at| crate::must_ok(head_record::encode(
+                crate::must_ok(head_record::from_store(&source, at), "head"), source.tys.view(), a(),
+            ), "freeze");
             let adt = freeze(HeadAt::Adt(key));
             let ctor = freeze(HeadAt::Ctor(tuple));
             let keys = variants.iter().map(|v| v.key).chain(core::iter::once(ItemKey(123)));
@@ -10022,11 +10022,11 @@ pub fn p(q: fn(&u8) -> &u8) {}
                 for adt_first in [true, false] {
                     let store = Store::new(sized, frame, a());
                     let file_adt = || {
-                        let head = head_record::decode(&adt, None, &store.tys, a()).expect("decode ADT");
+                        let head = crate::must_ok(head_record::decode(&adt, None, &store.tys, a()), "decode ADT");
                         store.file_one_head(want, HeadAt::Adt(key), head)
                     };
                     let file_ctor = |change| {
-                        let mut head = head_record::decode(&ctor, None, &store.tys, a()).expect("decode constructor");
+                        let mut head = crate::must_ok(head_record::decode(&ctor, None, &store.tys, a()), "decode constructor");
                         let Head::Ctor { key, sig, .. } = &mut head else { panic!("expected constructor") };
                         *key = candidate;
                         match change {
@@ -10039,11 +10039,11 @@ pub fn p(q: fn(&u8) -> &u8) {}
                         store.file_one_head(want, HeadAt::Ctor(candidate), head)
                     };
                     let result = if adt_first {
-                        file_adt().expect("ADT first");
+                        crate::must_ok(file_adt(), "ADT first");
                         file_ctor(change)
                     } else {
-                        file_ctor(change).expect("constructor first");
-                        file_ctor(change).expect("replaying the same key must not count twice");
+                        crate::must_ok(file_ctor(change), "constructor first");
+                        crate::must_ok(file_ctor(change), "replaying the same key must not count twice");
                         if !matches!(change, Change::None) {
                             assert!(file_ctor(Change::None).is_err(), "conflicting replay {change:?}");
                         }
@@ -10065,8 +10065,8 @@ pub fn p(q: fn(&u8) -> &u8) {}
         );
         let key = item(names, "E");
         let mut store = Store::new(sized, frame, a());
-        store.ensure(names, &mut Keys::new_in(a()), Want::Adt(key)).expect("lower E");
-        let row = store.adts.get(&checker_of(key)).expect("E");
+        crate::must_ok(store.ensure(names, &mut Keys::new_in(a()), Want::Adt(key)), "lower E");
+        let row = crate::must_some(store.adts.get(&checker_of(key)), "E");
         assert_eq!(&row.discrs[..], &[i128::MAX, i128::MIN, -1]);
 
         for (app, code) in [
@@ -10075,7 +10075,7 @@ pub fn p(q: fn(&u8) -> &u8) {}
         ] {
             let (names, sized, frame) = world_of(app);
             let mut store = Store::new(sized, frame, a());
-            let err = store.ensure(names, &mut Keys::new_in(a()), Want::Adt(item(names, "E"))).expect_err(code);
+            let err = crate::must_err(store.ensure(names, &mut Keys::new_in(a()), Want::Adt(item(names, "E"))), code);
             let super::HeadError::Item(_, why) = err else { panic!("expected item error") };
             let super::Why::Program(message, _) = *why else { panic!("expected {code}") };
             assert!(message.contains(code) && message.contains("340282366920938463463374607431768211455"));
@@ -10091,7 +10091,7 @@ pub fn p(q: fn(&u8) -> &u8) {}
             let (names, sized, frame) = world_of(app);
             let mut store = Store::new(sized, frame, a());
             let mut keys = Keys::new_in(a());
-            let err = store.ensure(names, &mut keys, Want::Adt(item(names, "E"))).expect_err("duplicate discriminant");
+            let err = crate::must_err(store.ensure(names, &mut keys, Want::Adt(item(names, "E"))), "duplicate discriminant");
             match err {
                 super::HeadError::Item(_, why) => {
                     let super::Why::Program(message, _) = *why else { panic!("expected E0081") };
@@ -10130,18 +10130,18 @@ pub fn p(q: fn(&u8) -> &u8) {}
         for (name, mode) in [("model", FnMode::Spec), ("lemma", FnMode::Proof), ("run", FnMode::Exec)] {
             let (want, key) = free(name)(names);
             store.ensure(names, &mut keys, want).unwrap_or_else(|e| panic!("ensure {name}: {e:?}"));
-            let head = store.fns.get(&key).expect("function head");
+            let head = crate::must_some(store.fns.get(&key), "function head");
             assert_eq!(head.fn_sig(head.output, store.tys.view()).fn_mode, mode);
-            let record = head_record::from_store(&store, HeadAt::Fn(key)).expect("function record");
-            let bytes = head_record::encode(record, store.tys.view(), a()).expect("encode head");
-            let opened = head_record::decode(&bytes, Some(head.text), &store.tys, a()).expect("decode head");
+            let record = crate::must_ok(head_record::from_store(&store, HeadAt::Fn(key)), "function record");
+            let bytes = crate::must_ok(head_record::encode(record, store.tys.view(), a()), "encode head");
+            let opened = crate::must_ok(head_record::decode(&bytes, Some(head.text), &store.tys, a()), "decode head");
             let Head::Fn { head: back, .. } = &opened else {
                 panic!("expected a function record for {name}");
             };
             assert_eq!(back.sig_meta().fn_mode, mode);
             let facts = head_record::FnRowFacts::from_fn_head(head, false, false);
             let mut row = facts.to_le_bytes();
-            let restored = head_record::FnRowFacts::from_le_bytes(row).expect("decode fn row");
+            let restored = crate::must_ok(head_record::FnRowFacts::from_le_bytes(row), "decode fn row");
             assert_eq!(restored.fn_mode, mode);
             row[7] = 3;
             assert!(head_record::FnRowFacts::from_le_bytes(row).is_err());
@@ -10232,7 +10232,7 @@ pub fn p(q: fn(&u8) -> &u8) {}
                             seen.len() - 1
                         }
                     };
-                    Region::Param(u32::try_from(i).expect("region index"))
+                    Region::Param(crate::must_ok(u32::try_from(i), "region index"))
                 }
                 other => other,
             })
@@ -10271,7 +10271,7 @@ pub fn p(q: fn(&u8) -> &u8) {}
                     }
                 }
             }
-            found.expect("`S::g`'s cell")
+            crate::must_some(found, "`S::g`'s cell")
         };
         let (sig, late) = sig_of(APP, g).unwrap_or_else(|e| panic!("`g`'s regions: {e}"));
         assert_eq!(sig, [Region::Param(1), Region::Param(0), Region::Param(2), Region::Param(1)], "ORACLE: `g`'s signature column");
@@ -10284,7 +10284,7 @@ pub fn p(q: fn(&u8) -> &u8) {}
     /// same fn with one input (`fn h(x: &u8) -> &u8`) is laid, its output `x`'s.
     #[test]
     fn two_inputs_and_an_elided_output_is_e0106() {
-        let refused = sig_of(E0106, free("h")).expect_err("ORACLE: `h` was laid");
+        let refused = crate::must_err(sig_of(E0106, free("h")), "ORACLE: `h` was laid");
         assert!(refused.contains("E0106"), "ORACLE: `h`'s refusal names E0106: {refused}");
         let (sig, _) = sig_of("pub fn h(x: &u8) -> &u8 { x }\n", free("h")).unwrap_or_else(|e| panic!("CONTROL: one input refused: {e}"));
         assert_eq!(sig, [Region::Param(0), Region::Param(0)], "CONTROL: one input's lifetime is the output's");
@@ -10301,7 +10301,7 @@ pub fn p(q: fn(&u8) -> &u8) {}
         if let Err(e) = sig_of(ALIAS, free("h")) {
             panic!("ORACLE: an alias's own `'static` was counted as an input lifetime: {e}");
         }
-        let refused = sig_of(DIRECT, free("h")).expect_err("CONTROL: a written `'static` beside an elided `&` was laid");
+        let refused = crate::must_err(sig_of(DIRECT, free("h")), "CONTROL: a written `'static` beside an elided `&` was laid");
         assert!(refused.contains("E0106"), "CONTROL: the refusal names E0106: {refused}");
     }
 
@@ -10344,10 +10344,10 @@ impl Opens {
         assert_eq!(sig_wr, [Region::Param(0), Region::Param(1), Region::Param(2), Region::Param(0)], "ORACLE: `Wrap<&mut Self>` elides output to receiver ref");
         assert_eq!(late_wr, [true, true, true], "`open_wrap_ref` late-bound elided inputs");
 
-        let err_double = sig_of(SRC, method("bad_double_ref")).expect_err("CONTROL: `&&Self` with extra ref input must be E0106");
+        let err_double = crate::must_err(sig_of(SRC, method("bad_double_ref")), "CONTROL: `&&Self` with extra ref input must be E0106");
         assert!(err_double.contains("E0106"), "CONTROL: `&&Self` refusal names E0106: {err_double}");
 
-        let err_none = sig_of(SRC, method("bad_no_ref")).expect_err("CONTROL: `Wrap<Self>` with two ref inputs must be E0106");
+        let err_none = crate::must_err(sig_of(SRC, method("bad_no_ref")), "CONTROL: `Wrap<Self>` with two ref inputs must be E0106");
         assert!(err_none.contains("E0106"), "CONTROL: `Wrap<Self>` refusal names E0106: {err_none}");
     }
 
@@ -10401,7 +10401,7 @@ impl<'x> S<'x> {
                     }
                 }
             }
-            let (w, key) = found.expect("`S::g`'s cell");
+            let (w, key) = crate::must_some(found, "`S::g`'s cell");
             let mut store = Store::new(sized, frame, a());
             let mut keys = Keys::new_in(a());
             store.ensure(names, &mut keys, w).unwrap_or_else(|e| panic!("ensure: {e:?}"));
@@ -10412,7 +10412,7 @@ impl<'x> S<'x> {
         let filed = store.regions.made(key).unwrap_or_else(|| panic!("ORACLE: no regions filed for `g`: {:?}", store.region_gaps.get(&key)));
         let hr = filed.regions();
         assert_eq!(hr.params.count(), 3, "ORACLE: `g`'s lifetimes are `'x`, `'a` and `&self`'s");
-        let sig = hr.sig.as_ref().expect("`g`'s signature column");
+        let sig = crate::must_some(hr.sig.as_ref(), "`g`'s signature column");
         assert_eq!(sig.as_slice(), [p2, p0, p1, p1], "ORACLE: `g`'s signature column");
         let types: Vec<Region> = hr.outlives.iter().filter_map(|o| match *o { Outlives::Type { region, .. } => Some(region), Outlives::Region { .. } => None }).collect();
         let regions: Vec<(Region, Region)> = hr.outlives.iter().filter_map(|o| match *o { Outlives::Region { long, short } => Some((long, short)), Outlives::Type { .. } => None }).collect();
@@ -10420,7 +10420,7 @@ impl<'x> S<'x> {
         assert_eq!(regions, [(p0, p1)], "ORACLE: one `'x: 'a`, the container's `'x` first");
         assert!(!regions.contains(&(p1, p0)), "CONTROL: the fn's own lifetimes were numbered before its container's");
         // The head record: opened, the same regions; written again, the same bytes.
-        let text = store.fns.get(&key).expect("`g`'s head").text;
+        let text = crate::must_some(store.fns.get(&key), "`g`'s head").text;
         let bytes = head_record::encode(head_record::from_store(&store, HeadAt::Fn(key)).unwrap_or_else(|e| panic!("from the store: {e}")), store.tys.view(), a()).unwrap_or_else(|e| panic!("encode: {e}"));
         let opened = head_record::decode(&bytes, Some(text), &store.tys, a()).unwrap_or_else(|e| panic!("decode: {e}"));
         let Head::Fn { regions: Some(back), .. } = &opened else {
@@ -10498,7 +10498,7 @@ pub trait Deserializer<'de> {
         let mut planted = Store::new(sized, frame, a());
         let mut planted_keys = Keys::new_in(a());
         let refused = match planted.ensure(names, &mut planted_keys, Want::Members(deserializer)) {
-            Ok(()) => laid(&planted).expect_err("CONTROL: with `Visitor`'s count unanswered the member's regions were laid"),
+            Ok(()) => crate::must_err(laid(&planted), "CONTROL: with `Visitor`'s count unanswered the member's regions were laid"),
             Err(e) => format!("ensure the members: {e:?}"),
         };
         let kind = planted.region_gaps.get(&member).map(super::RegionGap::unlaid);
@@ -10689,12 +10689,12 @@ impl<T: AsULE> AsRef2<ZeroSlice<T>> for &[T::ULE] {}
                 lib = Some(k);
             }
         }
-        let lib = lib.expect("the impl's cell");
+        let lib = crate::must_some(lib, "the impl's cell");
         let ck = checker_of(lib);
         let mut fresh = Store::new(sized, frame, a());
         let mut keys = Keys::new_in(a());
         fresh.ensure(names, &mut keys, Want::Impl(lib)).unwrap_or_else(|e| panic!("ensure the impl: {e:?}"));
-        fresh.make_lives(names, &keys, &[HeadAt::Impl(ck)]).unwrap();
+        crate::must_ok(fresh.make_lives(names, &keys, &[HeadAt::Impl(ck)]), "make impl regions");
         let made = fresh.regions.made(ck).unwrap_or_else(|| panic!("ORACLE: the impl's regions were not made fresh: {:?}", fresh.region_gaps.get(&ck)));
         let bytes = head_record::encode(head_record::from_store(&fresh, HeadAt::Impl(ck)).unwrap_or_else(|e| panic!("from the store: {e}")), fresh.tys.view(), a())
             .unwrap_or_else(|e| panic!("encode: {e}"));
@@ -10705,7 +10705,7 @@ impl<T: AsULE> AsRef2<ZeroSlice<T>> for &[T::ULE] {}
             let Head::Impl { life: Some(Ok(l)), regions: Some(r), .. } = open(&probe) else {
                 panic!("ORACLE: the impl's record holds no lifetime part or no regions")
             };
-            let (self_col, _) = r.regions().impl_header.as_ref().expect("the impl's header columns");
+            let (self_col, _) = crate::must_some(r.regions().impl_header.as_ref(), "the impl's header columns");
             assert_ne!(self_col.as_slice().len(), l.self_regions.len(), "CONTROL: the two self lengths agree, so the old rule was not the cause");
         }
         // ORACLE: restored, the head is filed and its regions are the fresh ones.
@@ -10818,7 +10818,7 @@ impl<T> r#return<T> {
             }
         }
         assert_eq!(impls, 2, "ORACLE: the fixture's two impls");
-        let root = NamesSource::root_module(names, 0).expect("the app crate's root");
+        let root = crate::must_some(NamesSource::root_module(names, 0), "the app crate's root");
         let paths = Paths { names };
         assert!(paths.path(root, false, &["return"], Ns::Type).is_ok(), "ORACLE: `return` names the struct");
         assert!(paths.path(root, false, &["r#return"], Ns::Type).is_err(), "CONTROL: the raw text resolved; the test does not see the cause");
@@ -10853,7 +10853,7 @@ pub struct B;
             let lib = item(names, name);
             store.ensure(names, &mut keys, Want::Adt(lib)).unwrap_or_else(|e| panic!("ensure `{name}`: {e:?}"));
         }
-        let root = NamesSource::root_module(names, 0).expect("root module");
+        let root = crate::must_some(NamesSource::root_module(names, 0), "root module");
         let env = Env {
             module: root,
             params: &[],
@@ -10870,9 +10870,9 @@ pub struct B;
                 .unwrap_or_else(|e| panic!("lower `{sig_text}`: {e:?}"));
             let v = low.view();
             assert!(v.diags.is_empty(), "diags for `{sig_text}`: {:?}", v.diags);
-            let row = v.rows(v.list(head::PARAMS)).expect("params")[0];
-            let p = lf::Param::decode(row).expect("param");
-            let ty_id = p.ty.expect("param type");
+            let row = crate::must_ok(v.rows(v.list(head::PARAMS)), "params")[0];
+            let p = crate::must_ok(lf::Param::decode(row), "param");
+            let ty_id = crate::must_some(p.ty, "param type");
             let b = Builder { resolver: Paths { names }, heads: &store.maps, marks: None, owner: None, macro_owner: root, owner_key: None, expanded: None, expanded_marks: None };
             b.ty(&mut store.tys, &env, &v, ty_id).unwrap_or_else(|e| panic!("Builder::ty `{sig_text}`: {e:?}"))
         };
@@ -10886,28 +10886,28 @@ pub struct B;
         let tys = store.tys.view();
         assert_eq!(rec_ba_ty, rec_ab_ty, "`{{ b: u8, a: i32 }}` and `{{ a: i32, b: u8 }}` must lower to identical PTy");
         let expected_ab_schema = RecordSchema::of_sorted_names(&[Name::of("a"), Name::of("b")]);
-        let PNode::Record(ab_schema, ab_fields) = tys.node(rec_ba_ty).expect("rec_ba node") else {
+        let PNode::Record(ab_schema, ab_fields) = crate::must_ok(tys.node(rec_ba_ty), "rec_ba node") else {
             panic!("expected PNode::Record, got {:?}", tys.node(rec_ba_ty));
         };
         assert_eq!(ab_schema, expected_ab_schema);
-        let ab_list = tys.list(ab_fields).expect("ab fields");
+        let ab_list = crate::must_ok(tys.list(ab_fields), "ab fields");
         assert_eq!(ab_list.len(), 2);
-        assert_eq!(tys.node(ab_list[0]).expect("a field"), PNode::Int(IntTy::I32));
-        assert_eq!(tys.node(ab_list[1]).expect("b field"), PNode::Uint(UintTy::U8));
+        assert_eq!(crate::must_ok(tys.node(ab_list[0]), "a field"), PNode::Int(IntTy::I32));
+        assert_eq!(crate::must_ok(tys.node(ab_list[1]), "b field"), PNode::Uint(UintTy::U8));
         assert_eq!(buckets::shape_of(tys, rec_ba_ty), Some(Shape::Record(expected_ab_schema.0, 2)));
 
         // 2. `{ x: i32, y: u8 }` and `{ a: i32, b: u8 }` lower to distinct `PNode::Record` (different RecordSchema).
-        let PNode::Record(xy_schema, _) = tys.node(rec_xy_ty).expect("rec_xy node") else {
+        let PNode::Record(xy_schema, _) = crate::must_ok(tys.node(rec_xy_ty), "rec_xy node") else {
             panic!("expected PNode::Record for rec_xy");
         };
         assert_ne!(xy_schema, ab_schema, "distinct field names must yield distinct RecordSchema");
         assert_ne!(rec_xy_ty, rec_ba_ty, "`{{ x: i32, y: u8 }}` must be distinct from `{{ a: i32, b: u8 }}`");
 
         // 3. `A | (B | A)` flattens and deduplicates cleanly to `PNode::Union([A, B])`.
-        let PNode::Union(uni_members) = tys.node(uni_ty).expect("uni node") else {
+        let PNode::Union(uni_members) = crate::must_ok(tys.node(uni_ty), "uni node") else {
             panic!("expected PNode::Union, got {:?}", tys.node(uni_ty));
         };
-        let members = tys.list(uni_members).expect("uni members");
+        let members = crate::must_ok(tys.list(uni_members), "uni members");
         assert_eq!(members.len(), 2, "`A | (B | A)` must flatten and deduplicate to 2 members");
         let a_key = checker_of(item(names, "A"));
         let b_key = checker_of(item(names, "B"));
@@ -10951,7 +10951,7 @@ pub fn use_named<'a>(a: NamedActor<'a>) -> &'a str { a.name }
             }
         }
         let g = a();
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
+        let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "frame");
         let bump = frame.alloc(blaze_own::Erased::new(&frame)).bump();
         let crates = [CrateInput {
             name: "app",
@@ -10966,7 +10966,7 @@ pub fn use_named<'a>(a: NamedActor<'a>) -> &'a str { a.name }
             script: None,
         }];
         let sysroot = Sysroot::default();
-        let solved = resolve_crates(&crates, sysroot, &SrcText(SRC), &Serial, bump).expect("resolve_crates");
+        let solved = crate::must_ok(resolve_crates(&crates, sysroot, &SrcText(SRC), &Serial, bump), "resolve_crates");
         let names = &solved;
         let find = |wanted: &str| -> LibKey {
             let mut found = None;
@@ -10988,26 +10988,26 @@ pub fn use_named<'a>(a: NamedActor<'a>) -> &'a str { a.name }
         let use_named_key = find("use_named");
         store.ensure(names, &mut keys, Want::Fn(use_named_key)).unwrap_or_else(|e| panic!("ensure `use_named`: {e:?}"));
 
-        let actor_ty = store.maps.aliases.get(&find("Actor")).copied().flatten().expect("Actor alias").1;
-        let flat_actor_ty = store.maps.aliases.get(&find("FlatActor")).copied().flatten().expect("FlatActor alias").1;
+        let actor_ty = crate::must_some(store.maps.aliases.get(&find("Actor")).copied().flatten(), "Actor alias").1;
+        let flat_actor_ty = crate::must_some(store.maps.aliases.get(&find("FlatActor")).copied().flatten(), "FlatActor alias").1;
         assert_eq!(actor_ty, flat_actor_ty, "`{{ ..Transform, hp: u32 }}` must equal `{{ hp: u32, scale: i32, x: i32, y: i32 }}`");
 
         let tys = store.tys.view();
-        let PNode::Record(actor_schema, actor_fields) = tys.node(actor_ty).expect("actor node") else {
+        let PNode::Record(actor_schema, actor_fields) = crate::must_ok(tys.node(actor_ty), "actor node") else {
             panic!("expected PNode::Record for Actor");
         };
         let expected_actor_schema = RecordSchema::of_sorted_names(&[Name::of("hp"), Name::of("scale"), Name::of("x"), Name::of("y")]);
         assert_eq!(actor_schema, expected_actor_schema);
-        let af = tys.list(actor_fields).expect("actor fields");
+        let af = crate::must_ok(tys.list(actor_fields), "actor fields");
         assert_eq!(af.len(), 4);
-        assert_eq!(tys.node(af[0]).expect("hp"), PNode::Uint(UintTy::U32));
-        assert_eq!(tys.node(af[1]).expect("scale"), PNode::Int(IntTy::I32));
-        assert_eq!(tys.node(af[2]).expect("x"), PNode::Int(IntTy::I32));
-        assert_eq!(tys.node(af[3]).expect("y"), PNode::Int(IntTy::I32));
+        assert_eq!(crate::must_ok(tys.node(af[0]), "hp"), PNode::Uint(UintTy::U32));
+        assert_eq!(crate::must_ok(tys.node(af[1]), "scale"), PNode::Int(IntTy::I32));
+        assert_eq!(crate::must_ok(tys.node(af[2]), "x"), PNode::Int(IntTy::I32));
+        assert_eq!(crate::must_ok(tys.node(af[3]), "y"), PNode::Int(IntTy::I32));
 
         // Multi-spread + field override (`hp: u32` overrides `Combat`'s `hp: u8` without duplicating `hp`).
-        let boss_ty = store.maps.aliases.get(&find("Boss")).copied().flatten().expect("Boss alias").1;
-        let flat_boss_ty = store.maps.aliases.get(&find("FlatBoss")).copied().flatten().expect("FlatBoss alias").1;
+        let boss_ty = crate::must_some(store.maps.aliases.get(&find("Boss")).copied().flatten(), "Boss alias").1;
+        let flat_boss_ty = crate::must_some(store.maps.aliases.get(&find("FlatBoss")).copied().flatten(), "FlatBoss alias").1;
         assert_eq!(boss_ty, flat_boss_ty, "`Boss` must canonically equal `FlatBoss`");
 
         // Lifetime-bearing spread lays regions cleanly without region gaps.
@@ -11018,7 +11018,7 @@ pub fn use_named<'a>(a: NamedActor<'a>) -> &'a str { a.name }
         let bad_key = find("Bad");
         store.ensure(names, &mut keys, Want::Head(bad_key)).unwrap_or_else(|e| panic!("ensure `Bad`: {e:?}"));
         assert!(store.maps.aliases.get(&bad_key).copied().flatten().is_none(), "`Bad` must be refused");
-        let gap = store.maps.alias_gaps.get(&bad_key).expect("Bad alias gap");
+        let gap = crate::must_some(store.maps.alias_gaps.get(&bad_key), "Bad alias gap");
         assert!(gap.text.contains("record type spread"), "unexpected gap message: {}", gap.text);
     }
 
@@ -11212,7 +11212,7 @@ pub type AliasUserRefusal = [u8; { non_const_fn() + 1 }];
 
         let bump = blaze_own::testing::bump();
         let g = blaze_own::testing::heap().alloc();
-        let frame = blaze_mem::Frame::new(blaze_mem::Tag::Other).expect("frame");
+        let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::Tag::Other), "frame");
         let crate_key = blaze_id::CrateItemKey(blaze_ids::ContentId::of("blaze-ladder alias no-text test", b"app"));
         let input = CrateInput {
             name: "app",
@@ -11229,8 +11229,8 @@ pub type AliasUserRefusal = [u8; { non_const_fn() + 1 }];
         let solved = resolve_crates(&[input], Sysroot::default(), &Mem(SRC), &blaze_scope::task::Serial, bump)
             .unwrap_or_else(|e| panic!("resolve fixture: {e:?}"));
         let c = &solved.crates()[0];
-        let names_bytes = blaze_scope::resolve::aligned(&blaze_scope::names_record::encode(blaze_own::Arena::of(bump), c).expect("names record"), bump);
-        let items_bytes = blaze_scope::resolve::aligned(&blaze_scope::items_record::encode(c, g).expect("items record"), bump);
+        let names_bytes = blaze_scope::resolve::aligned(&crate::must_ok(blaze_scope::names_record::encode(blaze_own::Arena::of(bump), c), "names record"), bump);
+        let items_bytes = blaze_scope::resolve::aligned(&crate::must_ok(blaze_scope::items_record::encode(c, g), "items record"), bump);
         let load: &MissingExpansionsLoad<'_> = frame.alloc(MissingExpansionsLoad { names: names_bytes, items: items_bytes });
         let crate_keys: &[blaze_id::CrateItemKey] = frame.alloc_slice_copy(&[crate_key]);
         let crate_names: &[&str] = frame.alloc_slice_copy(&["app"]);
@@ -11268,7 +11268,7 @@ pub type AliasUserRefusal = [u8; { non_const_fn() + 1 }];
 
         // 2. Infrastructure `HeadError::NoText` during const evaluation of a type alias's anonymous
         //    const expression must NOT be swallowed into `anon_failed` or persisted as an `AliasGap`.
-        let index = crate::front2::index::Index::from_source(names, &[0]).expect("index");
+        let index = crate::must_ok(crate::front2::index::Index::from_source(names, &[0]), "index");
         let prepared = blaze_scope::body_macros::Prepares::new_in(bump);
         let mut store = Store::new(sized, &frame, g);
         let mut keys = Keys::new();
@@ -11291,7 +11291,7 @@ pub type AliasUserRefusal = [u8; { non_const_fn() + 1 }];
                 order: crate::front2::check::BuildOrder::AsAsked,
                 consts: Some((&mut consts, &prepared)),
             };
-            let err = crate::front2::check::eval_len(&mut r, need_c).expect_err("eval_len must propagate NoText instead of Ok(())");
+            let err = crate::must_err(crate::front2::check::eval_len(&mut r, need_c), "eval_len must propagate NoText instead of Ok(())");
             assert!(
                 matches!(err.infra_head_error(), Some(HeadError::NoText(k)) if k == missing_const_fn),
                 "eval_len error must carry infra HeadError::NoText({missing_const_fn:?}), got {err:?}"
@@ -11359,7 +11359,7 @@ pub type AliasUserRefusal = [u8; { non_const_fn() + 1 }];
                 order: crate::front2::check::BuildOrder::AsAsked,
                 consts: Some((&mut consts, &prepared)),
             };
-            let err = crate::front2::check::eval_len(&mut r, adt_need).expect_err("eval_len must propagate wrapped NoText from adt_row");
+            let err = crate::must_err(crate::front2::check::eval_len(&mut r, adt_need), "eval_len must propagate wrapped NoText from adt_row");
             assert!(
                 matches!(err.infra_head_error(), Some(HeadError::NoText(k)) if k == missing_target),
                 "adt_row wrapped NoText must carry infra HeadError::NoText({missing_target:?}), got {err:?}"
@@ -11423,12 +11423,12 @@ pub type AliasUserRefusal = [u8; { non_const_fn() + 1 }];
                 order: crate::front2::check::BuildOrder::AsAsked,
                 consts: Some((&mut consts, &prepared)),
             };
-            crate::front2::check::eval_len(&mut r, user_need).expect("genuine user const refusal files into anon_failed and returns Ok");
+            crate::must_ok(crate::front2::check::eval_len(&mut r, user_need), "genuine user const refusal files into anon_failed and returns Ok");
         }
         assert!(store.maps.anon_failed.contains_key(&user_need), "user const refusal must be recorded in anon_failed");
-        store.ensure(names, &mut keys, Want::Head(alias_user_refusal)).expect("user const refusal must settle into AliasGap");
+        crate::must_ok(store.ensure(names, &mut keys, Want::Head(alias_user_refusal)), "user const refusal must settle into AliasGap");
         assert!(store.maps.aliases.get(&alias_user_refusal).copied().flatten().is_none());
-        let gap = store.maps.alias_gaps.get(&alias_user_refusal).expect("user const refusal must record AliasGap");
+        let gap = crate::must_some(store.maps.alias_gaps.get(&alias_user_refusal), "user const refusal must record AliasGap");
         assert!(gap.text.contains("non_const_fn"), "AliasGap should explain the user const refusal: {}", gap.text);
 
         let mut consts_src = crate::front2::tables::head::StoreConsts { names, index: &index, prepared: &prepared };
@@ -11501,7 +11501,7 @@ define_fn!();
             }
         }
         let g = a();
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
+        let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "frame");
         let bump = frame.alloc(blaze_own::Erased::new(&frame)).bump();
         let crates = [CrateInput {
             name: "app",
@@ -11515,7 +11515,7 @@ define_fn!();
             cfg: &[],
             script: None,
         }];
-        let solved = resolve_crates(&crates, Sysroot::default(), &SrcText(SRC), &Serial, bump).expect("resolve_crates");
+        let solved = crate::must_ok(resolve_crates(&crates, Sysroot::default(), &SrcText(SRC), &Serial, bump), "resolve_crates");
         let names = &solved;
         let find = |wanted: &str| -> LibKey {
             let mut found = None;
@@ -11634,7 +11634,7 @@ pub extern \"C\" fn main() -> i32 {
     y.val as i32
 }
 ");
-        let err_let_msg = err_let.expect_err("`let y = x` on immovable must fail");
+        let err_let_msg = crate::must_err(err_let, "`let y = x` on immovable must fail");
         let err_let_msg = err_let_msg.0.as_str();
         assert!(
             err_let_msg.contains("cannot move an `#[blaze::immovable]` value after initialization"),
@@ -11654,7 +11654,7 @@ pub extern \"C\" fn main() -> i32 {
     consume(x) as i32
 }
 ");
-        let err_call_msg = err_call.expect_err("`consume(x)` on immovable must fail");
+        let err_call_msg = crate::must_err(err_call, "`consume(x)` on immovable must fail");
         let err_call_msg = err_call_msg.0.as_str();
         assert!(
             err_call_msg.contains("cannot move an `#[blaze::immovable]` value after initialization"),
@@ -11677,7 +11677,7 @@ pub extern \"C\" fn main() -> i32 {
     d.val as i32
 }
 ");
-        let err_ret_msg = err_ret.expect_err("`return x` on immovable must fail");
+        let err_ret_msg = crate::must_err(err_ret, "`return x` on immovable must fail");
         let err_ret_msg = err_ret_msg.0.as_str();
         assert!(
             err_ret_msg.contains("cannot move an `#[blaze::immovable]` value after initialization"),
@@ -11698,7 +11698,7 @@ pub extern \"C\" fn main() -> i32 {
     (o2.inner.val + o2.tag) as i32
 }
 ");
-        let err_outer_msg = err_outer.expect_err("moving wrapper struct containing immovable field must fail");
+        let err_outer_msg = crate::must_err(err_outer, "moving wrapper struct containing immovable field must fail");
         let err_outer_msg = err_outer_msg.0.as_str();
         assert!(
             err_outer_msg.contains("cannot move an `#[blaze::immovable]` value after initialization"),
@@ -11718,7 +11718,7 @@ pub extern \"C\" fn main() -> i32 {
     x.val as i32
 }
 ");
-        let err_copy_msg = err_copy.expect_err("`Copy` on `#[blaze::immovable]` must be rejected");
+        let err_copy_msg = crate::must_err(err_copy, "`Copy` on `#[blaze::immovable]` must be rejected");
         let err_copy_msg = err_copy_msg.0.as_str();
         assert!(
             err_copy_msg.contains("immovable"),
@@ -11742,7 +11742,7 @@ pub extern \"C\" fn main() -> i32 {
     a.val as i32
 }
 ");
-        let err_swap_msg = err_swap.expect_err("`mem::swap` on immovable `&mut` must fail");
+        let err_swap_msg = crate::must_err(err_swap, "`mem::swap` on immovable `&mut` must fail");
         let err_swap_msg = err_swap_msg.0.as_str();
         assert!(
             err_swap_msg.contains("cannot move an `#[blaze::immovable]` value after initialization"),
@@ -11780,7 +11780,7 @@ impl Holder {
                 impl_ck = Some(checker_of(key));
             }
         });
-        let impl_ck = impl_ck.expect("impl item in fixture");
+        let impl_ck = crate::must_some(impl_ck, "impl item in fixture");
 
         let mut store = Store::new(sized, frame, a());
         let mut keys = Keys::new_in(a());
@@ -11809,7 +11809,7 @@ impl Holder {
 
         // 2. After loading `Want::Members`, `probe` transitions to `CacheHit::Loaded(_)` and
         //    `is_trait_container` remains `true`.
-        store.ensure(names, &mut keys, Want::Members(trait_lib)).expect("ensure trait members");
+        crate::must_ok(store.ensure(names, &mut keys, Want::Members(trait_lib)), "ensure trait members");
         assert!(matches!(store.trait_defs.probe(trait_ck), super::CacheHit::Loaded(_)));
         assert!(super::is_trait_container(names, &keys, &store, trait_ck));
     }

@@ -24,6 +24,7 @@
 //!   "intrinsic with a body: ok"
 //! Needs `$HOME/.blaze/toolchain`. NEVER RUN by its writer.
 
+use crate::test_assert::Must;
 use blaze_consteval::{Fact, FnKind};
 use blaze_ladder::crates::{DirShelf, Inputs, Toolchain};
 use blaze_ladder::front2::Front2;
@@ -49,7 +50,7 @@ fn note(s: &str) {
 }
 
 fn shelf() -> String {
-    let home = std::env::var("HOME").expect("HOME is set");
+    let home = std::env::var("HOME").must("HOME is set");
     format!("{home}/{}", blaze_paths::home::TOOLCHAIN)
 }
 
@@ -136,7 +137,7 @@ fn ctors_without_rows_and_a_missing_fact() {
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the test's frame");
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the test's frame");
     let front = Front2::new(&names, &frame, &files, blaze_own::Alloc::global()).unwrap_or_else(|e| panic!("front2: {e}"));
     let store = Store::new(front.index.lang("sized"), front.frame, blaze_own::Alloc::global());
     let heap = blaze_own::testing::heap();
@@ -150,14 +151,14 @@ fn ctors_without_rows_and_a_missing_fact() {
     };
     let (p, e) = (lib("P"), lib("E"));
     // `P(..)`: the struct's `Ctor` member, as heads.rs files it, with no ctor row.
-    let pk = front.keys.item(p).expect("P's key");
-    let ctor = front.keys.member(pk, MemberKind::Ctor, "").expect("P's ctor key");
+    let pk = front.keys.item(p).must("P's key");
+    let ctor = front.keys.member(pk, MemberKind::Ctor, "").must("P's ctor key");
     assert!(store.ctors.get(&ctor).is_none(), "the fresh store holds no ctor row for P");
     assert_eq!(fn_fact(&names, &front.keys, &front.index, &store, ctor), FnKind::Ctor { adt: pk, variant: 0 });
 
     // `E::A(..)`: the variant's own key, with no ctor row.
-    let a = NamesSource::variants(&names, e).and_then(|vs| vs.iter().find(|v| v.name == "A")).map(|v| v.key).expect("E::A in the names library");
-    let ak = front.keys.item(a).expect("E::A's key");
+    let a = NamesSource::variants(&names, e).and_then(|vs| vs.iter().find(|v| v.name == "A")).map(|v| v.key).must("E::A in the names library");
+    let ak = front.keys.item(a).must("E::A's key");
     assert!(store.ctors.get(&ak).is_none(), "the fresh store holds no ctor row for E::A");
     assert_eq!(fn_fact(&names, &front.keys, &front.index, &store, ak), FnKind::Ctor { adt: checker_of(e), variant: 0 });
     note("ctor rows absent: struct P and variant E::A answered as ctors");

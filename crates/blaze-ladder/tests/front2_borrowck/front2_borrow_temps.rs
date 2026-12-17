@@ -347,8 +347,8 @@ type Verdict = (Covariant<'static, Vec<&'static str>>, Option<BorrowRefused>);
 fn verdicts(names_wanted: impl Iterator<Item = &'static str>) -> Covariant<'static, Vec<(&'static str, Verdict)>> {
     let heap = blaze_own::testing::heap();
     let alloc = heap.alloc();
-    let home = std::env::var("HOME").expect("HOME");
-    let tc = Toolchain::open(&mut DirShelf::new(format!("{home}/{}", blaze_paths::home::TOOLCHAIN))).expect("installed toolchain");
+    let home = crate::must_ok(std::env::var("HOME"), "HOME");
+    let tc = crate::must_ok(Toolchain::open(&mut DirShelf::new(format!("{home}/{}", blaze_paths::home::TOOLCHAIN))), "installed toolchain");
     let root = "/temps/src/main.rs";
     let files = [(root.to_owned(), SOURCE.to_owned())];
     let user = UserCrate {
@@ -356,18 +356,18 @@ fn verdicts(names_wanted: impl Iterator<Item = &'static str>) -> Covariant<'stat
         dir: "/temps/",
         root,
         files: &files,
-        edition: edition::PackageEdition::of_manifest("2024").expect("Rust 2024"),
+        edition: crate::must_ok(edition::PackageEdition::of_manifest("2024"), "Rust 2024"),
         panic: blaze_build::Panic::Unwind,
     };
-    let inputs = Inputs::new(&user, &tc).expect("fixture inputs");
+    let inputs = crate::must_ok(Inputs::new(&user, &tc), "fixture inputs");
     let crates = inputs.crates();
-    let names = inputs.resolve(&crates, blaze_own::testing::bump()).expect("fixture names");
+    let names = crate::must_ok(inputs.resolve(&crates, blaze_own::testing::bump()), "fixture names");
     let sources = [SourceFile { path: "src/main.rs", text: SOURCE }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("checker frame");
-    let mut world = ProjectWorld::new(&names, &frame, &sources, alloc).expect("body checker");
+    let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "checker frame");
+    let mut world = crate::must_ok(ProjectWorld::new(&names, &frame, &sources, alloc), "body checker");
     let mut out = Covariant::new(Vec::new(), alloc);
     for name in names_wanted {
-        let key = names.items(0).find_map(|(key, _, _)| (names.item_text(key)?.name == Some(name)).then_some(key)).expect("fixture body");
+        let key = crate::must_some(names.items(0).find_map(|(key, _, _)| (names.item_text(key)?.name == Some(name)).then_some(key)), "fixture body");
         let (types, borrows) = world.check_borrows(BodyRef::Free(key), alloc);
         assert!(types.is_clean(), "{name}'s types: {types:?}");
         with alloc = alloc {
@@ -380,7 +380,7 @@ fn verdicts(names_wanted: impl Iterator<Item = &'static str>) -> Covariant<'stat
 }
 
 fn of<'r>(rows: &'r [(&'static str, Verdict)], n: &str) -> &'r Verdict {
-    &rows.iter().find(|r| r.0 == n).expect("checked above").1
+    &crate::must_some(rows.iter().find(|r| r.0 == n), "checked above").1
 }
 
 #[test]

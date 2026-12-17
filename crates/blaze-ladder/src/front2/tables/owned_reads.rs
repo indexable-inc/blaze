@@ -447,7 +447,10 @@ impl ReadOwners for BothOwners<'_, '_> {
 
 #[cfg(test)]
 mod mod_bloom_tests {
-    use super::*;
+    use super::{
+        BothOwners, Covariant, ItemKey, NameCell, Namespace, OwnedError, OwnedRecorder,
+        OwnedRecorderOpts, Owning, ReadOwners, ReadSink, TableRead, Vec, Want,
+    };
     use blaze_id::ContentId;
     use blaze_scope::names_cells::name_bloom_bits;
 
@@ -484,13 +487,13 @@ mod mod_bloom_tests {
 
         for (cell, spelling) in [(owner, "Final"), (peer, "Peer")] {
             let mut count = 0;
-            names.reads_of(cell, &mut |read| {
+            crate::must_ok(names.reads_of(cell, &mut |read| {
                 assert_eq!(read, shared);
                 count += 1;
-            }).expect("names");
+            }), "names");
             assert_eq!(count, 1);
             let mut bloom = None;
-            evals.mod_blooms_of(cell, &mut |m, bits| bloom = Some((m, bits))).expect("evals");
+            crate::must_ok(evals.mod_blooms_of(cell, &mut |m, bits| bloom = Some((m, bits))), "evals");
             assert_eq!(bloom, Some((module, name_bloom_bits(Namespace::Types, spelling))));
         }
     }
@@ -514,7 +517,7 @@ mod mod_bloom_tests {
                 rec.record_read::<1>(read, Some((module, u128::MAX)));
             }
             let mut bloom = None;
-            rec.mod_blooms_of(owner, &mut |m, bits| bloom = Some((m, bits))).expect("repeat fits");
+            crate::must_ok(rec.mod_blooms_of(owner, &mut |m, bits| bloom = Some((m, bits))), "repeat fits");
             assert_eq!(bloom, Some((module, u128::MAX)));
             with alloc = alloc {
                 rec.record_read::<1>(TableRead::Text { key: module }, None);
@@ -544,13 +547,13 @@ mod mod_bloom_tests {
         rec.leave();
 
         let mut outer_blooms = Covariant::new(Vec::new(), alloc);
-        rec.mod_blooms_of(outer, &mut |m, b| with alloc = alloc { outer_blooms.push((m, b)) }).expect("outer blooms");
+        crate::must_ok(rec.mod_blooms_of(outer, &mut |m, b| with alloc = alloc { outer_blooms.push((m, b)) }), "outer blooms");
         assert_eq!(outer_blooms.len(), 2);
         assert_eq!(outer_blooms[0], (m1, name_bloom_bits(Namespace::Types, "OuterOnly")));
         assert_eq!(outer_blooms[1], (m2, name_bloom_bits(Namespace::Types, "Foo")));
 
         let mut inner_blooms = Covariant::new(Vec::new(), alloc);
-        rec.mod_blooms_of(inner, &mut |m, b| with alloc = alloc { inner_blooms.push((m, b)) }).expect("inner blooms");
+        crate::must_ok(rec.mod_blooms_of(inner, &mut |m, b| with alloc = alloc { inner_blooms.push((m, b)) }), "inner blooms");
         assert_eq!(inner_blooms.len(), 1);
         assert_eq!(
             inner_blooms[0],
@@ -566,8 +569,8 @@ mod mod_bloom_tests {
         planted.leave();
         let mut p_outer = Covariant::new(Vec::new(), alloc);
         let mut p_inner = Covariant::new(Vec::new(), alloc);
-        planted.mod_blooms_of(outer, &mut |m, b| with alloc = alloc { p_outer.push((m, b)) }).expect("planted outer");
-        planted.mod_blooms_of(inner, &mut |m, b| with alloc = alloc { p_inner.push((m, b)) }).expect("planted inner");
+        crate::must_ok(planted.mod_blooms_of(outer, &mut |m, b| with alloc = alloc { p_outer.push((m, b)) }), "planted outer");
+        crate::must_ok(planted.mod_blooms_of(inner, &mut |m, b| with alloc = alloc { p_inner.push((m, b)) }), "planted inner");
         assert_eq!(p_outer.as_slice(), &[(m1, name_bloom_bits(Namespace::Values, "bar"))]);
         assert!(p_inner.is_empty());
     }

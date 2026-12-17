@@ -15,6 +15,7 @@
 //! Needs the installed toolchain under `$HOME/.blaze/toolchain`, as tests/front2_start_rule.rs.
 
 
+use crate::test_assert::Must;
 use std::alloc::Global;
 use std::collections::{BTreeSet, HashMap};
 use std::time::Instant;
@@ -161,7 +162,7 @@ struct Mono(Instant);
 
 impl Clock for Mono {
     fn now_ns(&self) -> u64 {
-        u64::try_from(self.0.elapsed().as_nanos()).expect("elapsed nanos fit u64")
+        u64::try_from(self.0.elapsed().as_nanos()).must("elapsed nanos fit u64")
     }
 }
 
@@ -206,17 +207,17 @@ fn line(name: &str, t: &Tally) -> String {
 
 #[test]
 fn the_solver_s_cost_per_real_body() {
-    let home = std::env::var("HOME").expect("HOME is set");
+    let home = std::env::var("HOME").must("HOME is set");
     let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/cost/src/main.rs".to_string(), MAIN.to_string())];
-    let edition = edition::PackageEdition::of_manifest("2024").expect("a known edition");
+    let edition = edition::PackageEdition::of_manifest("2024").must("a known edition");
     let user = UserCrate { name: "cost", dir: "/cost/", root: "/cost/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
     let crate_names: &'static [&'static str] = Vec::leak(crates.iter().map(|c| leak(c.name)).collect());
     let keys: &'static [CrateItemKey] = Vec::leak(crates.iter().map(|c| c.key).collect());
-    let core = crate_names.iter().position(|n| *n == "core").expect("a crate named core");
+    let core = crate_names.iter().position(|n| *n == "core").must("a crate named core");
     let lang_crates = [0, core];
     let g = Alloc::global();
 
@@ -238,7 +239,7 @@ fn the_solver_s_cost_per_real_body() {
     println!("SOLVED {} crates, {} fns of the root", crate_names.len(), fns.len());
     assert!(fns.len() >= 10, "the root has its fns: {}", fns.len());
 
-    let frame: &'static blaze_mem::Frame = Box::leak(Box::new(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the reader's frame")));
+    let frame: &'static blaze_mem::Frame = Box::leak(Box::new(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the reader's frame")));
     let log: &'static Log<'static> = Box::leak(Box::new(Log::new(crate_names, g)));
     let load: &'static Kept = Box::leak(Box::new(kept));
     let records: &'static Records<'static> = Box::leak(Box::new(Records::new(keys, load, log, frame, g)));

@@ -1490,7 +1490,11 @@ pub(super) fn check_body<'n, 'a, S: NamesSource<'n>>(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        DropWithCandidate, HOLDS_LINEAR, Holds, ImplPattern, LinearAdt, LinearFacts, LinearKind,
+        LinearView, Mark, N, Node, RefCell, Summaries, Vec, adts_in, drop_with, guard, tc, ty_holds,
+        unmarked,
+    };
     use tc::drop_with::{BindingForm, BorrowState};
 
     const CAP_VEC: tc::ItemKey = tc::ItemKey(1);
@@ -1502,37 +1506,37 @@ mod tests {
         let alloc = heap.alloc();
         let mut store = tc::PortableTys::new_in(alloc);
         let mut s = Summaries::new(alloc, false, 0, 0);
-        let cap = store.intern(N::Adt(CAP_VEC, tc::List::EMPTY)).unwrap();
-        let tok = store.intern(N::Adt(TOK, tc::List::EMPTY)).unwrap();
-        let ctx = store.intern(N::Adt(tc::ItemKey(4), tc::List::EMPTY)).unwrap();
-        let plain = store.intern(N::Uint(tc::UintTy::U32)).unwrap();
-        let t = store.intern(N::Param(0)).unwrap();
-        let e = store.intern(N::Param(1)).unwrap();
-        let c = store.intern(N::Param(2)).unwrap();
-        let params = store.intern_list(&[t, e]).unwrap();
-        let pattern = store.intern(N::Adt(RESULT, params)).unwrap();
-        let good_args = store.intern_list(&[cap, plain]).unwrap();
-        let good = store.intern(N::Adt(RESULT, good_args)).unwrap();
-        let bad_args = store.intern_list(&[cap, tok]).unwrap();
-        let bad = store.intern(N::Adt(RESULT, bad_args)).unwrap();
-        let both_args = store.intern_list(&[cap, cap]).unwrap();
-        let both = store.intern(N::Adt(RESULT, both_args)).unwrap();
-        let usize_ty = store.intern(N::Uint(tc::UintTy::Usize)).unwrap();
-        let two = store.intern(N::ConstValue { ty: usize_ty, bits: 2 }).unwrap();
-        let pair = store.intern(N::Array(good, two)).unwrap();
+        let cap = crate::must_ok(store.intern(N::Adt(CAP_VEC, tc::List::EMPTY)), "intern cap");
+        let tok = crate::must_ok(store.intern(N::Adt(TOK, tc::List::EMPTY)), "intern tok");
+        let ctx = crate::must_ok(store.intern(N::Adt(tc::ItemKey(4), tc::List::EMPTY)), "intern ctx");
+        let plain = crate::must_ok(store.intern(N::Uint(tc::UintTy::U32)), "intern plain");
+        let t = crate::must_ok(store.intern(N::Param(0)), "intern t");
+        let e = crate::must_ok(store.intern(N::Param(1)), "intern e");
+        let c = crate::must_ok(store.intern(N::Param(2)), "intern c");
+        let params = crate::must_ok(store.intern_list(&[t, e]), "intern params");
+        let pattern = crate::must_ok(store.intern(N::Adt(RESULT, params)), "intern pattern");
+        let good_args = crate::must_ok(store.intern_list(&[cap, plain]), "intern good_args");
+        let good = crate::must_ok(store.intern(N::Adt(RESULT, good_args)), "intern good");
+        let bad_args = crate::must_ok(store.intern_list(&[cap, tok]), "intern bad_args");
+        let bad = crate::must_ok(store.intern(N::Adt(RESULT, bad_args)), "intern bad");
+        let both_args = crate::must_ok(store.intern_list(&[cap, cap]), "intern both_args");
+        let both = crate::must_ok(store.intern(N::Adt(RESULT, both_args)), "intern both");
+        let usize_ty = crate::must_ok(store.intern(N::Uint(tc::UintTy::Usize)), "intern usize_ty");
+        let two = crate::must_ok(store.intern(N::ConstValue { ty: usize_ty, bits: 2 }), "intern two");
+        let pair = crate::must_ok(store.intern(N::Array(good, two)), "intern pair");
         let mut needs = guard(Vec::new(), alloc);
         with alloc = alloc {
             for key in [CAP_VEC, TOK] {
                 let adt = LinearAdt { mark: Mark::Linear, ..unmarked() };
-                let index = u32::try_from(s.nodes.len()).unwrap();
+                let index = crate::must_ok(u32::try_from(s.nodes.len()), "nodes index fits u32");
                 s.index.push((key, index));
                 s.nodes.push(Node { key, adt, variants: Some((0, 0)), inert: false });
             }
             let mut holds = Holds::default();
             for param in [t, e] {
-                let field = ty_holds(&s, store.view(), param, 0).unwrap();
+                let field = crate::must_ok(ty_holds(&s, store.view(), param, 0), "compute held kinds");
                 holds = holds.union(field);
-                s.variants.push((u32::try_from(s.fields.len()).unwrap(), 1));
+                s.variants.push((crate::must_ok(u32::try_from(s.fields.len()), "fields index fits u32"), 1));
                 s.fields.push((param, field));
             }
             let adt = LinearAdt { is_enum: true, variants: 2, holds, ..unmarked() };
@@ -1603,19 +1607,19 @@ mod tests {
         let alloc = heap.alloc();
         let mut store = tc::PortableTys::new_in(alloc);
         let mut s = Summaries::new(alloc, false, 0, 0);
-        let cap = store.intern(N::Adt(CAP_VEC, tc::List::EMPTY)).unwrap();
-        let tok = store.intern(N::Adt(TOK, tc::List::EMPTY)).unwrap();
-        let ctx = store.intern(N::Adt(tc::ItemKey(5), tc::List::EMPTY)).unwrap();
-        let either = store.intern(N::Adt(EITHER, tc::List::EMPTY)).unwrap();
-        let pair = store.intern(N::Adt(PAIR, tc::List::EMPTY)).unwrap();
-        let arms = store.intern_list(&[cap, tok]).unwrap();
-        let union = store.intern(N::Union(arms)).unwrap();
-        let fields = store.intern_list(&[either, tok]).unwrap();
-        let after = store.intern(N::Tuple(fields)).unwrap();
+        let cap = crate::must_ok(store.intern(N::Adt(CAP_VEC, tc::List::EMPTY)), "intern cap");
+        let tok = crate::must_ok(store.intern(N::Adt(TOK, tc::List::EMPTY)), "intern tok");
+        let ctx = crate::must_ok(store.intern(N::Adt(tc::ItemKey(5), tc::List::EMPTY)), "intern ctx");
+        let either = crate::must_ok(store.intern(N::Adt(EITHER, tc::List::EMPTY)), "intern either");
+        let pair = crate::must_ok(store.intern(N::Adt(PAIR, tc::List::EMPTY)), "intern pair");
+        let arms = crate::must_ok(store.intern_list(&[cap, tok]), "intern arms");
+        let union = crate::must_ok(store.intern(N::Union(arms)), "intern union");
+        let fields = crate::must_ok(store.intern_list(&[either, tok]), "intern fields");
+        let after = crate::must_ok(store.intern(N::Tuple(fields)), "intern after");
         with alloc = alloc {
             let holds = Holds { fixed: HOLDS_LINEAR, ..Holds::default() };
             for (key, self_ty) in [(CAP_VEC, cap), (TOK, tok)] {
-                let index = u32::try_from(s.nodes.len()).unwrap();
+                let index = crate::must_ok(u32::try_from(s.nodes.len()), "nodes index fits u32");
                 let adt = LinearAdt { mark: Mark::Linear, ..unmarked() };
                 s.index.push((key, index));
                 s.nodes.push(Node { key, adt, variants: Some((0, 0)), inert: false });
@@ -1629,7 +1633,7 @@ mod tests {
             s.variants.extend_from_slice(&[(0, 1), (1, 1), (0, 2)]);
             for (key, start, variants) in [(EITHER, 0, 2), (PAIR, 2, 1)] {
                 let adt = LinearAdt { is_enum: true, variants, holds, ..unmarked() };
-                s.index.push((key, u32::try_from(s.nodes.len()).unwrap()));
+                s.index.push((key, crate::must_ok(u32::try_from(s.nodes.len()), "nodes index fits u32")));
                 s.nodes.push(Node { key, adt, variants: Some((start, variants)), inert: false });
             }
         }
@@ -1692,10 +1696,10 @@ mod tests {
             let mut steps = 0;
             keys.0.clear();
             with alloc = alloc {
-                adts_in(tys, ty, false, &mut stack.0, &mut keys.0, &mut steps).unwrap();
+                crate::must_ok(adts_in(tys, ty, false, &mut stack.0, &mut keys.0, &mut steps), "gather stored ADTs");
             }
             assert_eq!(keys.0.contains(&TOK), stored);
-            assert_eq!(ty_holds(&s, tys, ty, 0).unwrap().fixed == HOLDS_LINEAR, stored);
+            assert_eq!(crate::must_ok(ty_holds(&s, tys, ty, 0), "compute held kinds").fixed == HOLDS_LINEAR, stored);
             assert_eq!(view.ty_holds_linear(tys, ty, 0), stored);
         }
     }

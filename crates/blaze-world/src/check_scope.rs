@@ -694,7 +694,9 @@ impl<'a> DependencyClosure<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{DependencyClosure, ScopeError, WorkspaceScopes, check_scope_in, check_side};
+    use crate::Side;
+    use crate::crate_list::CrateGraph;
     use core::cell::Cell;
 
     struct Diamond {

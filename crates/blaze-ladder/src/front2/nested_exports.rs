@@ -780,7 +780,10 @@ pub(super) fn enclosing_bodies<'n, S: NamesSource<'n>>(names: S, alloc: Alloc<'n
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        CrateItemKey, Edition, LibKey, LocalKind, NestedRefusal, Reading, Top, Unkeyed,
+        body_key, checker_of, local_key, walk, walk_every, walk_in_body_exports,
+    };
 
     const MAC: &[(&str, Option<&str>)] = &[("target_os", Some("macos")), ("unix", None)];
 
@@ -887,13 +890,14 @@ mod tests {
                               \x20   extern \"C\" { prefixed_item! { fn c_fn(); } }\n\
                               \x20   static LIVE: i32 = 1;\n\
                               }\n";
-        let err = walk_every(
-            Top { text: unwritten_text, name: "outer", library: Some((crate_key, fn_key)) },
-            None,
-            Reading { edition: Edition::E2021, atoms: MAC, cfg_version: false, alloc },
-        )
-        .err()
-        .expect("unwritten-block extern macro must still be refused");
+        let err = crate::must_some(
+            walk_every(
+                Top { text: unwritten_text, name: "outer", library: Some((crate_key, fn_key)) },
+                None,
+                Reading { edition: Edition::E2021, atoms: MAC, cfg_version: false, alloc },
+            ).err(),
+            "unwritten-block extern macro must still be refused",
+        );
         assert!(matches!(err, NestedRefusal::Foreign { .. }), "expected NestedRefusal::Foreign, got {err:?}");
     }
 

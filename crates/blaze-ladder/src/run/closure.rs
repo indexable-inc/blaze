@@ -507,7 +507,11 @@ impl KeptBodies for AlwaysCheck {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        AffinityScheduler, Alloc, AlwaysCheck, BodySource, Checked, EpochReset, ItemKey,
+        KeptBodies, RunChecked, RunError, SharedLazyFront, SharedTyping, TypedGap, WorkerEpochBudget,
+        is_local,
+    };
     use blaze_own::testing::heap;
 
     #[test]
@@ -566,7 +570,7 @@ mod tests {
 
         // Another worker drops below steal_low_water (2 -> 1) -> steals FIFO (60, the oldest)
         // from `home_a` (the deepest queue).
-        let peer = idle_expected().next().unwrap();
+        let peer = crate::must_some(idle_expected().next(), "idle peer");
         sched.on_complete(peer);
         assert_eq!(sched.next_dispatch_for(peer), Some(60));
         assert_eq!(sched.queued(), 1);
@@ -733,21 +737,25 @@ mod tests {
                     let thread_alloc = blaze_own::testing::heap().alloc();
                     let mut typing = SharedTyping::new(CountingDepKept { keeps }, &s, thread_alloc);
                     b.wait();
-                    let out = typing
-                        .check_one_with(
+                    let out = crate::must_ok(
+                        typing.check_one_with(
                             dep_key,
                             |_k| {
                                 checks.fetch_add(1, Ordering::SeqCst);
                                 std::thread::sleep(Duration::from_millis(8));
                                 Ok(Some((1, empty_checked(thread_alloc))))
                             },
-                            |_k, got| Ok(Some((1, got.expect("typed bytes decoded")))),
-                        )
-                        .expect("check_one_with succeeds");
+                            |_k, got| Ok(Some((1, crate::must_ok(got, "typed bytes decoded")))),
+                        ),
+                        "check_one_with succeeds",
+                    );
                     assert!(out.is_some());
-                    reads.fetch_add(usize::try_from(typing.counts().read).expect("one read per thread"), Ordering::SeqCst);
+                    reads.fetch_add(crate::must_ok(usize::try_from(typing.counts().read), "one read per thread"), Ordering::SeqCst);
                     checked.fetch_add(
-                        usize::try_from(typing.counts().checked[RunChecked::Dependency.index()]).expect("one check per thread"),
+                        crate::must_ok(
+                            usize::try_from(typing.counts().checked[RunChecked::Dependency.index()]),
+                            "one check per thread",
+                        ),
                         Ordering::SeqCst,
                     );
                 });
@@ -773,7 +781,7 @@ mod tests {
 
         // A sibling thread immediately claims and succeeds without waiting for lease expiry.
         let s2 = Arc::clone(&shared);
-        let recovered = std::thread::spawn(move || {
+        let recovery = std::thread::spawn(move || {
             let thread_alloc = blaze_own::testing::heap().alloc();
             let mut typing = SharedTyping::new(AlwaysCheck, &s2, thread_alloc);
             typing
@@ -784,8 +792,8 @@ mod tests {
                 )
                 .is_ok()
         })
-        .join()
-        .expect("recovery thread");
+        .join();
+        let recovered = crate::must_ok(recovery, "recovery thread");
         assert!(recovered, "RAII TypedClaimGuard must abandon claim on error");
 
         // 3. `BodySource::Read` caches canonical encoded bytes in `SharedLazyFront` so sibling
@@ -804,24 +812,26 @@ mod tests {
         }
 
         let mut worker1 = SharedTyping::new(CountingReadKept { calls: &source_calls, alloc }, &shared, alloc);
-        let r1 = worker1
-            .check_one_with(
+        let r1 = crate::must_ok(
+            worker1.check_one_with(
                 read_key,
                 |_k| panic!("BodySource::Read must not run check_one"),
-                |_k, got| Ok(Some((3, got.expect("read checked")))),
-            )
-            .expect("worker1 read");
+                |_k, got| Ok(Some((3, crate::must_ok(got, "read checked")))),
+            ),
+            "worker1 read",
+        );
         assert!(r1.is_some());
         assert_eq!(source_calls.load(Ordering::SeqCst), 1);
 
         let mut worker2 = SharedTyping::new(CountingReadKept { calls: &source_calls, alloc }, &shared, alloc);
-        let r2 = worker2
-            .check_one_with(
+        let r2 = crate::must_ok(
+            worker2.check_one_with(
                 read_key,
                 |_k| panic!("cached BodySource::Read must not run check_one"),
-                |_k, got| Ok(Some((3, got.expect("shared cached checked")))),
-            )
-            .expect("worker2 shared hit");
+                |_k, got| Ok(Some((3, crate::must_ok(got, "shared cached checked")))),
+            ),
+            "worker2 shared hit",
+        );
         assert!(r2.is_some());
         assert_eq!(
             source_calls.load(Ordering::SeqCst),

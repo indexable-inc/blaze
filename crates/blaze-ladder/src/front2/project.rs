@@ -1281,35 +1281,36 @@ fn local_non_exhaustive_enum_requires_named_variants() {
     let files = [(root.to_owned(), source.to_owned())];
     let user = UserCrate {
         name: "states", dir: "/states/", root, files: &files,
-        edition: edition::PackageEdition::of_manifest("2024").expect("edition"),
+        edition: crate::must_ok(edition::PackageEdition::of_manifest("2024"), "edition"),
         panic: blaze_build::Panic::Abort,
     };
-    let inputs = Inputs::new(&user, &tc).expect("inputs");
+    let inputs = crate::must_ok(Inputs::new(&user, &tc), "inputs");
     let crates = inputs.crates();
-    let names = inputs.resolve(&crates, blaze_own::testing::bump()).expect("resolve names");
+    let names = crate::must_ok(inputs.resolve(&crates, blaze_own::testing::bump()), "resolve names");
     let sources = [SourceFile { path: "src/lib.rs", text: source }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
-    let mut world = ProjectWorld::new(&names, &frame, &sources, alloc).expect("project world");
+    let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "frame");
+    let mut world = crate::must_ok(ProjectWorld::new(&names, &frame, &sources, alloc), "project world");
     let named = |name: &str| {
-        names.items(0)
-            .find_map(|(k, _, _)| (names.item_text(k)?.name == Some(name)).then_some(k))
-            .unwrap_or_else(|| panic!("missing {name}"))
+        crate::must_some(
+            names.items(0).find_map(|(k, _, _)| (names.item_text(k)?.name == Some(name)).then_some(k)),
+            name,
+        )
     };
     let ready = named("ready");
     let state = checker_of(named("State"));
     let verdict = world.check(BodyRef::Free(ready), alloc);
     assert!(verdict.is_clean(), "{verdict:?}");
-    assert!(world.store.adts.get(&state).expect("enum head").non_exhaustive);
+    assert!(crate::must_some(world.store.adts.get(&state), "enum head").non_exhaustive);
     // Only the attribute bit triggers the ownership read. Its local answer keeps the finding.
-    let facts = verdict.facts.as_ref().expect("body facts");
+    let facts = crate::must_ok(verdict.facts.as_ref(), "body facts");
     for kind in [FactKind::Attrs, FactKind::SameCrate] {
         assert!(facts.about(kind, state.0).any(|read| read.answer.is_some()), "{kind:?}");
     }
     assert_eq!(verdict.findings.len(), 1, "{verdict:?}");
-    let finding = &verdict.findings[0];
+    let finding = crate::must_some(verdict.findings.first(), "wildcard finding");
     assert_eq!(finding.lint, "wildcard-enum-match");
     assert!(finding.text.contains("model::State`"), "{finding:?}");
-    let item = names.item_text(ready).expect("ready source").text;
+    let item = crate::must_some(names.item_text(ready), "ready source").text;
     let start = blaze_own::blaze_int::idx(finding.start);
     let end = blaze_own::blaze_int::idx(finding.end);
     assert_eq!(item.get(start..end), Some("_"));
@@ -3142,8 +3143,7 @@ fn effect_scratch_error<'a>(
 /// Runs the AIR effect solver for a body whose types checked
 /// clean, reporting any effect contract violation or malformed effect mark as a diagnostic.
 ///
-/// Zero-cost fast path: unmarked bodies whose callees declare no generic parameter effect bounds
-/// return immediately without lowering or allocating.
+/// Legacy unmarked bodies with no generic effect bounds to check skip AIR lowering.
 fn run_effect_check<'n, 'a, S: NamesSource<'n>>(
     r: &mut Records<'_, 'n, S>,
     prepared: &Prepares<'n>,
@@ -3167,7 +3167,12 @@ fn run_effect_check_inner<'n, 'a, S: NamesSource<'n>>(
     let Some(owner_head) = r.store.fns.get(&body.owner) else {
         return;
     };
-    let declared = owner_head.effects;
+    // Methods have no standalone library key. Their defining module carries the edition.
+    let owner_blaze_edition = r.keys.library_in(r.names, body.owner)
+        .and_then(|lib| r.names.crate_of(lib))
+        .or_else(|| r.names.crate_of(body.module))
+        .and_then(|owner_krate| r.names.blaze_edition(owner_krate));
+    let declared = super::effects_driver::effective_declared(owner_head.effects, owner_blaze_edition);
     let has_owner_param_bounds = !owner_head.effect_type_params.is_empty();
     let has_any_bounded_callee = done
         .callees
@@ -3219,20 +3224,6 @@ fn run_effect_check_inner<'n, 'a, S: NamesSource<'n>>(
                 inputs: &head.inputs,
                 input_tys: r.store.tys.view(),
             };
-            let body_tys = match body.tys.view(&r.store.tys) {
-                Ok(t) => t,
-                Err(err) => {
-                    diagnostics.push(BodyDiagnostic {
-                        code: EFFECT_CODE,
-                        text: format_covariant(alloc, format_args!("effect check could not read body type table: {err}")),
-                        start: 0,
-                        end: 0,
-                        notes: Covariant::new(Vec::new(), alloc),
-                    });
-                    return;
-                }
-            };
-            let body_view = body.typeck.view(body_tys);
             let provider = ProjectEffectProvider {
                 r: &*r,
                 crates,
@@ -3257,7 +3248,10 @@ fn run_effect_check_inner<'n, 'a, S: NamesSource<'n>>(
                 failed_bodies: &failed_bodies,
                 store: &r.store,
             };
-            check_body_effects_with_solver(&mut solver, body_view, done, owner_summary, &provider, &mut bodies)
+            check_body_effects_with_solver(
+                &mut solver, body.owner, done.callees.column::<1>(), owner_summary,
+                owner_blaze_edition, &provider, &mut bodies,
+            )
         };
         if let EffectCheckOutcome::Need(need) = &outcome {
             if last_need == Some(*need) {
@@ -3591,38 +3585,38 @@ mod static_cell_tests {
         let inner_key = ItemKey(0x1003);
         let outer_key = ItemKey(0x1004);
 
-        let u8_ty = tys.intern(PNode::Uint(UintTy::U8)).expect("u8");
-        let p0 = tys.intern(PNode::Param(0)).expect("Param(0)");
+        let u8_ty = crate::must_ok(tys.intern(PNode::Uint(UintTy::U8)), "u8");
+        let p0 = crate::must_ok(tys.intern(PNode::Param(0)), "Param(0)");
 
-        let cell_u8_args = tys.intern_list(&[u8_ty]).expect("cell args");
-        let cell_u8 = tys.intern(PNode::Adt(cell_key, cell_u8_args)).expect("UnsafeCell<u8>");
+        let cell_u8_args = crate::must_ok(tys.intern_list(&[u8_ty]), "cell args");
+        let cell_u8 = crate::must_ok(tys.intern(PNode::Adt(cell_key, cell_u8_args)), "UnsafeCell<u8>");
 
-        let empty = tys.intern_list(&[]).expect("empty");
-        let atomic = tys.intern(PNode::Adt(atomic_key, empty)).expect("AtomicUsize");
+        let empty = crate::must_ok(tys.intern_list(&[]), "empty");
+        let atomic = crate::must_ok(tys.intern(PNode::Adt(atomic_key, empty)), "AtomicUsize");
 
-        let inner_p0_args = tys.intern_list(&[p0]).expect("inner<T> args");
-        let inner_p0 = tys.intern(PNode::Adt(inner_key, inner_p0_args)).expect("Inner<T>");
+        let inner_p0_args = crate::must_ok(tys.intern_list(&[p0]), "inner<T> args");
+        let inner_p0 = crate::must_ok(tys.intern(PNode::Adt(inner_key, inner_p0_args)), "Inner<T>");
 
-        let outer_atomic_args = tys.intern_list(&[atomic]).expect("outer<Atomic> args");
-        let outer_atomic = tys.intern(PNode::Adt(outer_key, outer_atomic_args)).expect("Outer<Atomic>");
+        let outer_atomic_args = crate::must_ok(tys.intern_list(&[atomic]), "outer<Atomic> args");
+        let outer_atomic = crate::must_ok(tys.intern(PNode::Adt(outer_key, outer_atomic_args)), "Outer<Atomic>");
 
-        let outer_u8_args = tys.intern_list(&[u8_ty]).expect("outer<u8> args");
-        let outer_u8 = tys.intern(PNode::Adt(outer_key, outer_u8_args)).expect("Outer<u8>");
+        let outer_u8_args = crate::must_ok(tys.intern_list(&[u8_ty]), "outer<u8> args");
+        let outer_u8 = crate::must_ok(tys.intern(PNode::Adt(outer_key, outer_u8_args)), "Outer<u8>");
 
-        let rec_fields = tys.intern_list(&[u8_ty, outer_atomic]).expect("record fields");
-        let rec_with_cell = tys.intern(PNode::Record(RecordSchema(1), rec_fields)).expect("record");
-        let union_fields = tys.intern_list(&[u8_ty, outer_atomic]).expect("union fields");
-        let union_with_cell = tys.intern(PNode::Union(union_fields)).expect("union");
-        let frozen_rec_fields = tys.intern_list(&[u8_ty, outer_u8]).expect("frozen rec fields");
-        let frozen_rec = tys.intern(PNode::Record(RecordSchema(2), frozen_rec_fields)).expect("frozen rec");
+        let rec_fields = crate::must_ok(tys.intern_list(&[u8_ty, outer_atomic]), "record fields");
+        let rec_with_cell = crate::must_ok(tys.intern(PNode::Record(RecordSchema(1), rec_fields)), "record");
+        let union_fields = crate::must_ok(tys.intern_list(&[u8_ty, outer_atomic]), "union fields");
+        let union_with_cell = crate::must_ok(tys.intern(PNode::Union(union_fields)), "union");
+        let frozen_rec_fields = crate::must_ok(tys.intern_list(&[u8_ty, outer_u8]), "frozen rec fields");
+        let frozen_rec = crate::must_ok(tys.intern(PNode::Record(RecordSchema(2), frozen_rec_fields)), "frozen rec");
 
         let mut deep_u8 = u8_ty;
         let mut deep_atomic = atomic;
         for _ in 0..4 {
-            let args_u8 = tys.intern_list(&[deep_u8]).expect("deep u8 args");
-            deep_u8 = tys.intern(PNode::Adt(outer_key, args_u8)).expect("deep outer u8");
-            let args_at = tys.intern_list(&[deep_atomic]).expect("deep atomic args");
-            deep_atomic = tys.intern(PNode::Adt(outer_key, args_at)).expect("deep outer atomic");
+            let args_u8 = crate::must_ok(tys.intern_list(&[deep_u8]), "deep u8 args");
+            deep_u8 = crate::must_ok(tys.intern(PNode::Adt(outer_key, args_u8)), "deep outer u8");
+            let args_at = crate::must_ok(tys.intern_list(&[deep_atomic]), "deep atomic args");
+            deep_atomic = crate::must_ok(tys.intern(PNode::Adt(outer_key, args_at)), "deep outer atomic");
         }
 
         let fields = |adt: ItemKey, check: &mut dyn FnMut(blaze_typeck::PTy) -> bool| -> Option<bool> {

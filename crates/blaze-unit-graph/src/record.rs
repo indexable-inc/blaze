@@ -1000,14 +1000,14 @@ mod scan_tests {
                 features.push(s(f));
             }
             let desc = if for_host { &host } else { &target };
-            let cfg = unit_cfg(
+            let cfg = crate::must_ok(unit_cfg(
                 desc,
                 features.as_slice(),
                 crate::extra::has_test_cfg(&kind),
                 crate::resolve::ignores_profile_panic(&kind),
                 kind == UnitKind::ProcMacro,
                 alloc,
-            ).expect("unit cfg");
+            ), "unit cfg");
             Unit {
                 package: LockId(0),
                 name: s(name),
@@ -1076,9 +1076,9 @@ mod scan_tests {
         units[1].deps.push(UnitDep { name: s("bs"), unit: UnitId(0) });
 
         let mut graph = UnitGraph { units, resolver: Resolver::V3, meta: scratch(alloc), left_out: scratch(alloc) };
-        let encoded = encode(&graph, &target, &host, alloc).expect("encode unit graph");
-        let full = decode(encoded.as_slice(), alloc).expect("full decode");
-        let scanned = scan_units(encoded.as_slice(), alloc).expect("scan_units");
+        let encoded = crate::must_ok(encode(&graph, &target, &host, alloc), "encode unit graph");
+        let full = crate::must_ok(decode(encoded.as_slice(), alloc), "full decode");
+        let scanned = crate::must_ok(scan_units(encoded.as_slice(), alloc), "scan_units");
 
         assert_eq!(scanned.len(), full.graph.units.len());
         assert_eq!(full.graph.units[0].feature_side, HostFeatureSide::Target);
@@ -1106,14 +1106,14 @@ mod scan_tests {
 
         // Reversing the written feature list changes neither cfg nor target selection.
         graph.units[4].features.as_mut_slice().reverse();
-        let reversed = encode(&graph, &target, &host, alloc).expect("unsorted features");
-        let rescanned = scan_units(reversed.as_slice(), alloc).expect("scan unsorted features");
+        let reversed = crate::must_ok(encode(&graph, &target, &host, alloc), "unsorted features");
+        let rescanned = crate::must_ok(scan_units(reversed.as_slice(), alloc), "scan unsorted features");
         assert_eq!(rescanned[4].kind, scanned[4].kind);
 
         graph.units[0].root = s("../../shared/build.rs");
-        let mut shared = encode(&graph, &target, &host, alloc).expect("shared build script");
+        let mut shared = crate::must_ok(encode(&graph, &target, &host, alloc), "shared build script");
         let path = b"../../shared/build.rs";
-        let at = shared.as_slice().windows(path.len()).position(|part| part == path).expect("encoded root");
+        let at = crate::must_some(shared.as_slice().windows(path.len()).position(|part| part == path), "encoded root");
         shared[at] = b'/';
         assert!(decode(shared.as_slice(), alloc).is_err());
         assert!(scan_units(shared.as_slice(), alloc).is_err());
@@ -1142,7 +1142,7 @@ mod scan_tests {
         let s = |v: &str| String::from_str_in(v, alloc);
         let desc = TargetDesc { triple: s("aarch64-apple-darwin"), cfg: scratch(alloc) };
         let graph = UnitGraph { units: scratch(alloc), resolver: Resolver::V3, meta: scratch(alloc), left_out: scratch(alloc) };
-        let mut bytes = encode(&graph, &desc, &desc, alloc).expect("encode empty graph");
+        let mut bytes = crate::must_ok(encode(&graph, &desc, &desc, alloc), "encode empty graph");
         assert_eq!(&bytes[..4], b"BUG5");
         bytes[..4].copy_from_slice(b"BUG4");
         assert_eq!(decode(bytes.as_slice(), alloc).err(), Some(RecordRefused { at: 0, why: "another magic (an older form, or not a record)" }));

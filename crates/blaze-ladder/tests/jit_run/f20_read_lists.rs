@@ -18,6 +18,7 @@
 //! (`ReadPlant::SkipsLayouts`): the field-type edit is then missed, the stale entry is found
 //! holding, and the oracle catches its key. TWINS: an edit nothing reads remakes nothing.
 
+use crate::test_assert::Must;
 use std::collections::HashMap;
 
 use blaze_emit::{Isa, Os};
@@ -55,7 +56,7 @@ fn builder() -> Builder {
         settings: Settings::baseline(OverflowChecks::Off, blaze_build::Panic::Unwind),
         toolchain: ToolchainId([7; 32]),
         producer: producer(),
-        edition: edition::PackageEdition::of_manifest("2024").expect("2024 is an edition"),
+        edition: edition::PackageEdition::of_manifest("2024").must("2024 is an edition"),
     }
 }
 
@@ -132,7 +133,7 @@ fn fixture(body: &str) -> Fixture {
 fn fixture_with_head(head: &str, body: &str) -> Fixture {
     let a = alloc();
     let files = [(String::from(ROOT), format!("{head}{body}"))];
-    let edition = edition::PackageEdition::of_manifest("2024").expect("2024 is an edition");
+    let edition = edition::PackageEdition::of_manifest("2024").must("2024 is an edition");
     let user = UserCrate { name: "ladder", dir: DIR, root: ROOT, files: &files, edition, panic: blaze_build::Panic::Unwind };
     let tc = Toolchain::none(a);
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
@@ -154,7 +155,7 @@ fn fixture_with_head(head: &str, body: &str) -> Fixture {
 /// A FRESH reader of `f`'s records, as one `blaze run` process makes it.
 fn reader(f: &Fixture) -> NamesRecords<'static> {
     let a = alloc();
-    let frame: &'static blaze_mem::Frame = Box::leak(Box::new(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the reader's frame")));
+    let frame: &'static blaze_mem::Frame = Box::leak(Box::new(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the reader's frame")));
     let log: &'static Log<'static> = Box::leak(Box::new(Log::new(f.crate_names, a)));
     let load: &'static Kept = Box::leak(Box::new(f.kept.clone()));
     let records: &'static Records<'static> = Box::leak(Box::new(Records::new(f.keys, load, log, frame, a)));
@@ -207,7 +208,7 @@ fn ids_of(f: &Fixture) -> TextIds {
     }
     assert!(logged(records).is_empty(), "the stand-in's reads: {:?}", logged(records));
     rows.sort_by_key(|r| r.0);
-    TextIds { rows, entry: entry.expect("the program has a `main`") }
+    TextIds { rows, entry: entry.must("the program has a `main`") }
 }
 
 /// The checker key of the free fn named `name`.

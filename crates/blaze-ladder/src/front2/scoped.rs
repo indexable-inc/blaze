@@ -508,7 +508,7 @@ mod tests {
             }
         }
         let implicit = |manifest| {
-            let package = edition::PackageEdition::of_manifest(manifest).expect("known edition");
+            let package = crate::must_ok(edition::PackageEdition::of_manifest(manifest), "known edition");
             blaze_unit_graph::implicit(package, &blaze_unit_graph::UnitKind::Lib)
         };
         let crates = [
@@ -524,18 +524,19 @@ mod tests {
             },
         ];
         let alloc = blaze_own::testing::heap().alloc();
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("test frame");
+        let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "test frame");
         let erased = blaze_own::Erased::new(&frame);
-        let names = resolve_crates(&crates, Sysroot::default(), &Files, &Serial, erased.bump()).expect("resolve app and dep");
+        let names = crate::must_ok(resolve_crates(&crates, Sysroot::default(), &Files, &Serial, erased.bump()), "resolve app and dep");
         let prepared = super::Prepares::new_in(erased.bump());
         let dep = super::ScopedBy { names: &names, module: names.root(1), prepared: Some(prepared), blocks: None };
         assert!(matches!(
             dep.resolve("write", PathAt::default(), blaze_expand::ProcKind::FnLike, alloc),
             Ok(Resolved::Prepared(_))
         ));
-        let (item, _, _) = names.items(0)
-            .find(|(key, _, _)| names.item_text(*key).and_then(|row| row.name) == Some("f"))
-            .expect("app function");
+        let (item, _, _) = crate::must_some(
+            names.items(0).find(|(key, _, _)| names.item_text(*key).and_then(|row| row.name) == Some("f")),
+            "app function",
+        );
         let mut store = Store::new(None, &frame, alloc);
         let mut keys = Keys::new_in(alloc);
         match lower_fn(&names, prepared, &mut keys, &mut store, item) {
@@ -546,7 +547,7 @@ mod tests {
 
         // Give the same dependency the core slot, retaining the old cache as a control.
         let sysroot = Sysroot { core: Some(CrateId(1)), ..Sysroot::default() };
-        let library = resolve_crates(&crates, sysroot, &Files, &Serial, erased.bump()).expect("resolve with core");
+        let library = crate::must_ok(resolve_crates(&crates, sysroot, &Files, &Serial, erased.bump()), "resolve with core");
         let fresh = super::Prepares::new_in(erased.bump());
         for cache in [Some(prepared), None, Some(fresh)] {
             let app = super::ScopedBy { names: &library, module: library.root(0), prepared: cache, blocks: None };
@@ -709,7 +710,7 @@ mod tests {
             starts: &[0],
             calls: &const_calls,
         };
-        let head_mod = const_blocks.hand.as_ref().head_module.expect("top-level const call must have a head module");
+        let head_mod = crate::must_some(const_blocks.hand.as_ref().head_module, "top-level const call must have a head module");
         let call_key = key_of(krate, head_mod, "MacroCall", "", 0);
         assert_eq!(
             const_blocks.expansion_module(const_expansions, nth(const_text, "__d :: unit ! ( )", 0)),

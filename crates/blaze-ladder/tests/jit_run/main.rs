@@ -44,3 +44,6 @@ mod stub_run;
 mod track_caller;
 mod track_caller_expansions;
 mod trap_run;
+
+#[path = "../ladder_rungs/test_assert.rs"]
+mod test_assert;

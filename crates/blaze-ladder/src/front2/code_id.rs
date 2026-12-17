@@ -827,7 +827,7 @@ mod tests {
         g.insert(leaf_node(helper, b"fn helper() -> u64 { 42 }"));
         g.insert(leaf_node(sibling, b"fn sibling() -> u64 { 1 }"));
 
-        let before = compute_fn_code_id(&g, &env, root, alloc).expect("root code id");
+        let before = crate::must_ok(compute_fn_code_id(&g, &env, root, alloc), "root code id");
 
         // Edit the unreached sibling's body and reads — root's transitive closure is untouched.
         g.insert(CodeNode {
@@ -845,7 +845,7 @@ mod tests {
             has_opaque_indirect: true,
         });
 
-        let after = compute_fn_code_id(&g, &env, root, alloc).expect("root code id after sibling edit");
+        let after = crate::must_ok(compute_fn_code_id(&g, &env, root, alloc), "root code id after sibling edit");
         assert_eq!(before, after, "editing an unreached sibling must not move root code_id");
     }
 
@@ -901,14 +901,14 @@ mod tests {
         });
         g.insert(leaf_node(leaf_b, b"leaf_b"));
 
-        let a_before = compute_fn_code_id(&g, &env, root_a, alloc).expect("root_a before");
-        let b_before = compute_fn_code_id(&g, &env, root_b, alloc).expect("root_b before");
+        let a_before = crate::must_ok(compute_fn_code_id(&g, &env, root_a, alloc), "root_a before");
+        let b_before = crate::must_ok(compute_fn_code_id(&g, &env, root_b, alloc), "root_b before");
 
         // Edit the 3-hop-deep callee.
         g.insert(leaf_node(hop3, b"hop3_v2"));
 
-        let a_after = compute_fn_code_id(&g, &env, root_a, alloc).expect("root_a after");
-        let b_after = compute_fn_code_id(&g, &env, root_b, alloc).expect("root_b after");
+        let a_after = crate::must_ok(compute_fn_code_id(&g, &env, root_a, alloc), "root_a after");
+        let b_after = crate::must_ok(compute_fn_code_id(&g, &env, root_b, alloc), "root_b after");
 
         assert_ne!(a_before, a_after, "3-hop transitive callee edit must move root_a code_id");
         assert_eq!(b_before, b_after, "independent root_b code_id must stay byte-identical");
@@ -941,7 +941,7 @@ mod tests {
 
         let alloc = blaze_own::testing::heap().alloc();
         let ids = |last: &'static str| {
-            let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
+            let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "frame");
             let frame: &'static blaze_mem::Frame = blaze_own::Box::leak_static(blaze_own::Box::new_in(frame, alloc));
             let bump = frame.alloc(Erased::new(frame)).bump();
             let input = CrateInput {
@@ -956,10 +956,10 @@ mod tests {
                 cfg: &[],
                 script: None,
             };
-            let solved = resolve_crates(&[input], Sysroot::default(), &Files(last), &Serial, bump).unwrap();
+            let solved = crate::must_ok(resolve_crates(&[input], Sysroot::default(), &Files(last), &Serial, bump), "resolve fixture");
             let names: &'static blaze_scope::resolve::Names<'static> =
                 blaze_own::Box::leak_static(blaze_own::Box::new_in(solved, alloc));
-            let root = names.krate(0).tables.texts.values().find(|(row, _)| row.name == Some("root")).unwrap().0;
+            let root = crate::must_some(names.krate(0).tables.texts.values().find(|(row, _)| row.name == Some("root")), "root function").0;
             let item = checker_of(root.key);
             let symbol = item_code_id(names, item, Some(root.text));
             let keys = Keys::new_in(alloc);
@@ -967,7 +967,7 @@ mod tests {
             let mut code = |deps: &[blaze_typeck::ItemKey]| {
                 super::linked_code_id(names, None, &keys, item, root.key, root.text, deps, &mut inputs, alloc)
             };
-            let behavior = code(&[]).expect("resolved unit closure");
+            let behavior = crate::must_ok(code(&[]), "resolved unit closure");
             assert_eq!(code(&[item, item]), Ok(behavior));
             for dep in [blaze_typeck::ItemKey(0), blaze_typeck::ItemKey(u128::MAX)] {
                 assert_eq!(code(&[dep]), Err(super::DigestError::InvalidDependency(dep)));
@@ -1005,9 +1005,9 @@ mod tests {
             let mut roots = SubsystemCodeIds::new();
             for row in Row::SUBSYSTEMS {
                 let root = if row == Row::CodeBuilder { emit } else { names };
-                roots = roots.with(row, compute_fn_code_id(graph, &env, root, alloc).unwrap());
+                roots = roots.with(row, crate::must_ok(compute_fn_code_id(graph, &env, root, alloc), "compute code ID"));
             }
-            Producers::of_subsystems(b"same image", b"same config", &roots).unwrap()
+            crate::must_ok(Producers::of_subsystems(b"same image", b"same config", &roots), "subsystem producers")
         };
         let baseline = table(&g);
         g.insert(leaf_node(backend, b"emit v2"));
@@ -1019,14 +1019,14 @@ mod tests {
                 "backend change at {row:?}",
             );
         }
-        let before = [names, emit].map(|root| compute_fn_code_id(&g, &env, root, alloc).unwrap());
+        let before = [names, emit].map(|root| crate::must_ok(compute_fn_code_id(&g, &env, root, alloc), "compute code ID"));
         g.insert(leaf_node(ids, b"second"));
         let shared = table(&g);
         for row in Row::ALL {
             assert_eq!(emitted.row(row) != shared.row(row), row != Row::Whole, "shared change at {row:?}");
         }
         for (root, old) in [names, emit].into_iter().zip(before) {
-            assert_ne!(old, compute_fn_code_id(&g, &env, root, alloc).unwrap());
+            assert_ne!(old, crate::must_ok(compute_fn_code_id(&g, &env, root, alloc), "compute code ID"));
         }
         g.insert(CodeNode { local_digest: [0; 32], ..leaf_node(ids, b"") });
         for root in [names, emit] {
@@ -1089,10 +1089,10 @@ mod tests {
         });
         g2.insert(leaf_node(c, b"fn c()"));
 
-        let id_a1 = compute_fn_code_id(&g1, &env, a, alloc).expect("a in g1");
-        let id_a2 = compute_fn_code_id(&g2, &env, a, alloc).expect("a in g2");
-        let id_b1 = compute_fn_code_id(&g1, &env, b, alloc).expect("b in g1");
-        let id_b2 = compute_fn_code_id(&g2, &env, b, alloc).expect("b in g2");
+        let id_a1 = crate::must_ok(compute_fn_code_id(&g1, &env, a, alloc), "a in g1");
+        let id_a2 = crate::must_ok(compute_fn_code_id(&g2, &env, a, alloc), "a in g2");
+        let id_b1 = crate::must_ok(compute_fn_code_id(&g1, &env, b, alloc), "b in g1");
+        let id_b2 = crate::must_ok(compute_fn_code_id(&g2, &env, b, alloc), "b in g2");
 
         assert_eq!(id_a1, id_a2, "edge order and duplicates must not change code_id(A)");
         assert_eq!(id_b1, id_b2, "edge order and duplicates must not change code_id(B)");
@@ -1126,7 +1126,7 @@ mod tests {
         g.insert(leaf_node(impl1, b"impl1_v1"));
         g.insert(leaf_node(impl2, b"impl2_v1"));
 
-        let id1 = compute_fn_code_id(&g, &env, root, alloc).expect("closed-world dyn order 1");
+        let id1 = crate::must_ok(compute_fn_code_id(&g, &env, root, alloc), "closed-world dyn order 1");
 
         // Reversed vtable target order must yield the exact same digest.
         g.insert(CodeNode {
@@ -1137,12 +1137,12 @@ mod tests {
             ffi_calls: &[],
             has_opaque_indirect: false,
         });
-        let id2 = compute_fn_code_id(&g, &env, root, alloc).expect("closed-world dyn order 2");
+        let id2 = crate::must_ok(compute_fn_code_id(&g, &env, root, alloc), "closed-world dyn order 2");
         assert_eq!(id1, id2, "closed-world dyn vtable target order must not change digest");
 
         // Editing a closed-world vtable method target must move the digest.
         g.insert(leaf_node(impl2, b"impl2_v2"));
-        let id_after_edit = compute_fn_code_id(&g, &env, root, alloc).expect("closed-world after edit");
+        let id_after_edit = crate::must_ok(compute_fn_code_id(&g, &env, root, alloc), "closed-world after edit");
         assert_ne!(id1, id_after_edit, "editing a closed-world dyn target must move root code_id");
 
         // Open-world dyn (`None`) must be refused with `UnidentifiedDyn`.
@@ -1154,7 +1154,7 @@ mod tests {
             ffi_calls: &[],
             has_opaque_indirect: false,
         });
-        let err = compute_fn_code_id(&g, &env, root, alloc).expect_err("open-world dyn must refuse");
+        let err = crate::must_err(compute_fn_code_id(&g, &env, root, alloc), "open-world dyn must refuse");
         assert_eq!(err, CodeIdError::UnidentifiedDyn { caller: root, trait_id });
     }
 
@@ -1215,7 +1215,7 @@ mod tests {
             has_opaque_indirect: false,
         });
 
-        let err = compute_fn_code_id(&g, &env, root, alloc).expect_err("unpinned FFI must refuse");
+        let err = crate::must_err(compute_fn_code_id(&g, &env, root, alloc), "unpinned FFI must refuse");
         match err {
             CodeIdError::UnpinnedFfi { caller, symbol } => {
                 assert_eq!(caller, root);
@@ -1234,7 +1234,7 @@ mod tests {
             has_opaque_indirect: false,
         });
         let long_err =
-            compute_fn_code_id(&g, &env, root, alloc).expect_err("long unpinned FFI must refuse");
+            crate::must_err(compute_fn_code_id(&g, &env, root, alloc), "long unpinned FFI must refuse");
         match long_err {
             CodeIdError::UnpinnedFfi { caller, symbol } => {
                 assert_eq!(caller, root);
@@ -1253,7 +1253,7 @@ mod tests {
             ffi_calls: &pinned_a,
             has_opaque_indirect: false,
         });
-        let id_a = compute_fn_code_id(&g, &env, root, alloc).expect("pinned FFI A");
+        let id_a = crate::must_ok(compute_fn_code_id(&g, &env, root, alloc), "pinned FFI A");
 
         g.insert(CodeNode {
             canonical_symbol: root,
@@ -1263,7 +1263,7 @@ mod tests {
             ffi_calls: &pinned_a_reordered,
             has_opaque_indirect: false,
         });
-        let id_a_reordered = compute_fn_code_id(&g, &env, root, alloc).expect("pinned FFI A reordered");
+        let id_a_reordered = crate::must_ok(compute_fn_code_id(&g, &env, root, alloc), "pinned FFI A reordered");
         assert_eq!(id_a, id_a_reordered, "FFI call order must not affect code_id");
 
         g.insert(CodeNode {
@@ -1274,7 +1274,7 @@ mod tests {
             ffi_calls: &pinned_b,
             has_opaque_indirect: false,
         });
-        let id_b = compute_fn_code_id(&g, &env, root, alloc).expect("pinned FFI B");
+        let id_b = crate::must_ok(compute_fn_code_id(&g, &env, root, alloc), "pinned FFI B");
         assert_ne!(id_a, id_b, "changing pinned FFI c_unit_digest must move code_id");
     }
 
@@ -1306,14 +1306,14 @@ mod tests {
         });
 
         let opaque_err =
-            compute_fn_code_id(&g, &env, root, alloc).expect_err("opaque indirect must refuse");
+            crate::must_err(compute_fn_code_id(&g, &env, root, alloc), "opaque indirect must refuse");
         assert_eq!(opaque_err, CodeIdError::OpaqueIndirectCall { caller: callee });
 
         // 2. Active const self-cycle on root refuses with `SelfCycle { node: root }`.
         g.insert(leaf_node(callee, b"clean_callee"));
         g.mark_active_const(root);
         let root_cycle =
-            compute_fn_code_id(&g, &env, root, alloc).expect_err("root active const must refuse");
+            crate::must_err(compute_fn_code_id(&g, &env, root, alloc), "root active const must refuse");
         assert_eq!(root_cycle, CodeIdError::SelfCycle { node: root });
 
         // 3. Active const cycle on a transitive callee also refuses with `SelfCycle { node: callee }`.
@@ -1329,7 +1329,7 @@ mod tests {
         g2.insert(leaf_node(callee, b"clean_callee"));
         g2.mark_active_const(callee);
         let callee_cycle =
-            compute_fn_code_id(&g2, &env, root, alloc).expect_err("transitive active const must refuse");
+            crate::must_err(compute_fn_code_id(&g2, &env, root, alloc), "transitive active const must refuse");
         assert_eq!(callee_cycle, CodeIdError::SelfCycle { node: callee });
     }
 
@@ -1341,30 +1341,30 @@ mod tests {
         g.insert(leaf_node(root, b"fn pure(x: u64) -> u64 { x + 1 }"));
 
         let base_env = default_env();
-        let base_id = compute_fn_code_id(&g, &base_env, root, alloc).expect("base id");
+        let base_id = crate::must_ok(compute_fn_code_id(&g, &base_env, root, alloc), "base id");
 
         let debug_env = BuildEnv { debug_assertions: true, ..base_env };
-        let debug_id = compute_fn_code_id(&g, &debug_env, root, alloc).expect("debug id");
+        let debug_id = crate::must_ok(compute_fn_code_id(&g, &debug_env, root, alloc), "debug id");
         assert_ne!(base_id, debug_id, "debug_assertions change must move code_id");
 
         let arch_env = BuildEnv { target_arch: "x86_64", ..base_env };
-        let arch_id = compute_fn_code_id(&g, &arch_env, root, alloc).expect("arch id");
+        let arch_id = crate::must_ok(compute_fn_code_id(&g, &arch_env, root, alloc), "arch id");
         assert_ne!(base_id, arch_id, "target_arch change must move code_id");
 
         let os_env = BuildEnv { target_os: "linux", ..base_env };
-        let os_id = compute_fn_code_id(&g, &os_env, root, alloc).expect("os id");
+        let os_id = crate::must_ok(compute_fn_code_id(&g, &os_env, root, alloc), "os id");
         assert_ne!(base_id, os_id, "target_os change must move code_id");
 
         let abi_env = BuildEnv { target_env: "gnu", ..base_env };
-        let abi_id = compute_fn_code_id(&g, &abi_env, root, alloc).expect("target_env id");
+        let abi_id = crate::must_ok(compute_fn_code_id(&g, &abi_env, root, alloc), "target_env id");
         assert_ne!(base_id, abi_id, "target_env change must move code_id");
 
         let overflow_env = BuildEnv { overflow_checks: false, ..base_env };
-        let overflow_id = compute_fn_code_id(&g, &overflow_env, root, alloc).expect("overflow id");
+        let overflow_id = crate::must_ok(compute_fn_code_id(&g, &overflow_env, root, alloc), "overflow id");
         assert_ne!(base_id, overflow_id, "overflow_checks change must move code_id");
 
         let unwind_env = BuildEnv { panic_strategy: PanicStrategy::Unwind, ..base_env };
-        let unwind_id = compute_fn_code_id(&g, &unwind_env, root, alloc).expect("unwind id");
+        let unwind_id = crate::must_ok(compute_fn_code_id(&g, &unwind_env, root, alloc), "unwind id");
         assert_ne!(base_id, unwind_id, "panic_strategy change must move code_id");
     }
 

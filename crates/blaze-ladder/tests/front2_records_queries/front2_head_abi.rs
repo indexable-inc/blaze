@@ -17,6 +17,7 @@
 //! It needs no toolchain: the program is `#![no_core]` (as tests/front2_callee_left_out.rs).
 //! NOT RUN by the writer (a write-only lane).
 
+use crate::test_assert::Must;
 use std::alloc::Global;
 
 use blaze_build::Abi;
@@ -95,7 +96,7 @@ fn a_left_out_fn_has_the_abi_of_its_head() {
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the survey's frame");
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the survey's frame");
     let mut left_out = Vec::new_in(Global);
     let program = Front2Program::survey(&names, &frame, &files, &mut left_out, blaze_own::Alloc::global()).unwrap_or_else(|e| panic!("no survey: {e}"));
     let left: Vec<(String, String)> = left_out.iter().map(|(f, class)| (f.to_string(), class.to_string())).collect();
@@ -108,8 +109,8 @@ fn a_left_out_fn_has_the_abi_of_its_head() {
             let PNode::Dynamic(l) = *n else { return None };
             blaze_typeck::object_principal(tys, l)
         })
-        .expect("`dyn Tr` among the program's types");
-    let table = program.object_trait(tr).expect("`Tr`'s table");
+        .must("`dyn Tr` among the program's types");
+    let table = program.object_trait(tr).must("`Tr`'s table");
     assert_eq!(table.methods.len(), 2, "`Tr`'s table holds `c` and `r`");
     let (c, r) = (table.methods[0].item, table.methods[1].item);
     assert_eq!(program.fn_index(c), None, "`c` is left out (its body does not check): {left:?}");

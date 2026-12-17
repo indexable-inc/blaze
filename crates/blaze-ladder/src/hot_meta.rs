@@ -189,7 +189,7 @@ mod tests {
         let one = b1.iconst(Ty::I32, 1);
         let r1 = b1.binary(Op::Add, Flags::NONE, p1, one);
         b1.ret(&[r1]);
-        let f1 = b1.finish().unwrap();
+        let f1 = crate::must_ok(b1.finish(), "finish function");
 
         // Body-only edit: +1 -> *3
         let mut b2 = Builder::<_, Full>::new_in(64, a);
@@ -201,7 +201,7 @@ mod tests {
         let three = b2.iconst(Ty::I32, 3);
         let r2 = b2.binary(Op::Mul, Flags::NONE, p2, three);
         b2.ret(&[r2]);
-        let f2 = b2.finish().unwrap();
+        let f2 = crate::must_ok(b2.finish(), "finish function");
 
         // Signature edit: i32 -> i64 param
         let mut b3 = Builder::<_, Full>::new_in(64, a);
@@ -212,18 +212,27 @@ mod tests {
         let _p3 = b3.param(Ty::I64);
         let z = b3.iconst(Ty::I32, 0);
         b3.ret(&[z]);
-        let f3 = b3.finish().unwrap();
+        let f3 = crate::must_ok(b3.finish(), "finish function");
 
-        let m1 = CompiledHotMeta::from_lir(sym, verify_in(f1.view(), a).unwrap(), ContentId([1; 32]), 64).unwrap();
-        let m2 = CompiledHotMeta::from_lir(sym, verify_in(f2.view(), a).unwrap(), ContentId([2; 32]), 72).unwrap();
-        let m3 = CompiledHotMeta::from_lir(sym, verify_in(f3.view(), a).unwrap(), ContentId([3; 32]), 48).unwrap();
+        let m1 = crate::must_ok(
+            CompiledHotMeta::from_lir(sym, crate::must_ok(verify_in(f1.view(), a), "verify function 1"), ContentId([1; 32]), 64),
+            "extract metadata for function 1",
+        );
+        let m2 = crate::must_ok(
+            CompiledHotMeta::from_lir(sym, crate::must_ok(verify_in(f2.view(), a), "verify function 2"), ContentId([2; 32]), 72),
+            "extract metadata for function 2",
+        );
+        let m3 = crate::must_ok(
+            CompiledHotMeta::from_lir(sym, crate::must_ok(verify_in(f3.view(), a), "verify function 3"), ContentId([3; 32]), 48),
+            "extract metadata for function 3",
+        );
 
         assert_eq!(m1.can_hot_swap_to(&m1), HotSwapVerdict::Unchanged);
         assert_eq!(m1.can_hot_swap_to(&m2), HotSwapVerdict::HotSwapCodeOnly);
         assert!(matches!(m1.can_hot_swap_to(&m3), HotSwapVerdict::RefuseAbiChanged { .. }));
 
         let encoded = m2.encode();
-        let decoded = CompiledHotMeta::decode(&encoded).expect("round-trip decode");
+        let decoded = crate::must_ok(CompiledHotMeta::decode(&encoded), "round-trip decode");
         assert_eq!(decoded, m2);
 
         let mut bad = encoded;

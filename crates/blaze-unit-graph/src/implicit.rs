@@ -9,6 +9,9 @@
 //! | a build script | as a Rust edition unit | | | |
 //! | a proc macro | also `proc_macro` | | | |
 //!
+//! [`PackageEdition::forces_cap_prelude`] selects `bstd::prelude::blaze_2026_11` for
+//! non-host units in both `blaze-2026.11` and `blaze-2027`.
+//!
 //! A blaze-edition binary (a `bin` or an example) is also given its entry ([`Implicit::entry`],
 //! D104): its root's `fn main` is the input of `std::main` (bstd's `#[bstd::main]`) with no
 //! attribute written, so the parameters it names are its grants.
@@ -49,6 +52,20 @@ pub enum StdIs {
 }
 
 impl StdIs {
+    pub const fn forces_cap_prelude(self) -> bool {
+        match self {
+            Self::Rust => false,
+            Self::Bstd(blaze) => blaze.forces_cap_prelude(),
+        }
+    }
+
+    pub const fn forces_explicit_effects(self) -> bool {
+        match self {
+            Self::Rust => false,
+            Self::Bstd(blaze) => blaze.forces_explicit_effects(),
+        }
+    }
+
     /// The Blaze edition of a unit given the Blaze standard library.
     pub const fn blaze_edition(self) -> Option<BlazeEdition> {
         match self {
@@ -93,6 +110,13 @@ pub enum Prelude {
 }
 
 impl Prelude {
+    pub const fn forces_cap_prelude(self) -> bool {
+        match self {
+            Self::Rust(edition) => edition.forces_cap_prelude(),
+            Self::Blaze(blaze) => blaze.forces_cap_prelude(),
+        }
+    }
+
     /// The module's name within `std::prelude`.
     pub const fn module(self) -> &'static str {
         match self {
@@ -122,7 +146,7 @@ pub struct Implicit {
 pub fn implicit(edition: PackageEdition, kind: &UnitKind<'_>) -> Implicit {
     let host_side = matches!(kind, UnitKind::BuildScript | UnitKind::ProcMacro);
     let (std, prelude) = match edition.blaze {
-        Some(blaze) if !host_side => (StdIs::Bstd(blaze), Prelude::Blaze(blaze)),
+        Some(blaze) if !host_side && edition.forces_cap_prelude() => (StdIs::Bstd(blaze), Prelude::Blaze(blaze)),
         None | Some(_) => (StdIs::Rust, Prelude::Rust(edition.syntax)),
     };
     let it = Implicit { std, prelude, proc_macro: matches!(kind, UnitKind::ProcMacro), entry: false };
@@ -133,6 +157,14 @@ pub fn implicit(edition: PackageEdition, kind: &UnitKind<'_>) -> Implicit {
 }
 
 impl Implicit {
+    pub const fn forces_cap_prelude(self) -> bool {
+        self.prelude.forces_cap_prelude()
+    }
+
+    pub const fn forces_explicit_effects(self) -> bool {
+        self.std.forces_explicit_effects()
+    }
+
     /// What a binary of this unit's edition is given: under a blaze edition, its entry
     /// ([`Implicit::entry`]); a Rust edition's binary writes its own `fn main`. The one home of
     /// the rule: [`implicit`] asks it for a `bin` or an example, and a caller that builds a
@@ -167,7 +199,28 @@ impl Implicit {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use edition::{BlazeEdition, Edition, Extensions, PackageEdition};
+
+    use super::{Implicit, Prelude, StdIs, Sysroot, ToolchainUnit, implicit};
+    use crate::{UnitKind, must_ok};
+
+    fn package(written: &str) -> PackageEdition {
+        must_ok(PackageEdition::of_manifest(written), written)
+    }
+
+    fn check_rust(it: Implicit, syntax: Edition) {
+        assert_eq!(it.std, StdIs::Rust);
+        assert_eq!(it.prelude, Prelude::Rust(syntax));
+        assert!(!it.forces_cap_prelude());
+        assert!(!it.prelude.forces_cap_prelude());
+        assert!(!it.std.forces_cap_prelude());
+        assert!(!it.forces_explicit_effects());
+        assert!(!it.std.forces_explicit_effects());
+        assert_eq!(it.std.blaze_edition(), None);
+        assert_eq!(it.std.default_extensions(), Extensions::NONE);
+        assert!(!it.std.default_arbitrary_ints());
+        assert!(it.std.default_lang_features().is_empty());
+    }
 
     const SYSROOT: Sysroot = Sysroot {
         core: ToolchainUnit(0),
@@ -178,23 +231,38 @@ mod tests {
     };
 
     fn check_externs(edition: &str, kind: &UnitKind<'_>, expected: &[(&str, u32)]) {
-        let edition = PackageEdition::of_manifest(edition).expect("an edition");
+        let edition = package(edition);
         let it = implicit(edition, kind);
         assert!(it.externs(&SYSROOT).map(|(name, unit)| (name, unit.0)).eq(expected.iter().copied()));
     }
 
     #[test]
     fn the_blaze_edition_names_bstd_std_and_rust_std_nothing() {
-        let blaze = PackageEdition::of_manifest("blaze-2026.11").expect("the edition");
+        for (written, blaze) in [
+            ("blaze-2026.11", BlazeEdition::Blaze2026_11),
+            ("blaze-2027", BlazeEdition::Blaze2027),
+        ] {
+            check_blaze(written, blaze);
+        }
+    }
+
+    fn check_blaze(written: &str, blaze: BlazeEdition) {
+        let edition = package(written);
         for kind in [UnitKind::Lib, UnitKind::Test { bin: None }] {
-            let it = implicit(blaze, &kind);
-            assert_eq!(it.std, StdIs::Bstd(BlazeEdition::Blaze2026_11));
-            assert_eq!(it.std.blaze_edition(), Some(BlazeEdition::Blaze2026_11));
+            let it = implicit(edition, &kind);
+            assert_eq!(it.std, StdIs::Bstd(blaze));
+            assert_eq!(it.std.blaze_edition(), Some(blaze));
+            assert_eq!(it.prelude, Prelude::Blaze(blaze));
+            assert!(it.forces_cap_prelude());
+            assert!(it.prelude.forces_cap_prelude());
+            assert!(it.std.forces_cap_prelude());
+            assert!(it.forces_explicit_effects());
+            assert!(it.std.forces_explicit_effects());
             assert_eq!(it.std.default_extensions(), Extensions::ALL_BLAZE);
             assert!(it.std.default_arbitrary_ints());
             assert_eq!(it.std.default_lang_features(), BlazeEdition::DEFAULT_LANG_FEATURES);
             assert_eq!(it.prelude.module(), "blaze_2026_11");
-            check_externs("blaze-2026.11", &kind, &[("core", 0), ("std", 4)]);
+            check_externs(written, &kind, &[("core", 0), ("std", 4)]);
             // No name reaches Rust's std (unit 2).
             for name in ["std", "core", "alloc", "proc_macro", "bstd"] {
                 assert_ne!(it.extern_crate(name, &SYSROOT), Some(SYSROOT.std), "{name}");
@@ -211,8 +279,8 @@ mod tests {
     /// the first loop.
     #[test]
     fn a_blaze_binary_is_an_entry_and_nothing_else_is() {
-        let blaze = PackageEdition::of_manifest("blaze-2026.11").expect("the edition");
-        let rust = PackageEdition::of_manifest("2024").expect("an edition");
+        let blaze = package("blaze-2026.11");
+        let rust = package("2024");
         for kind in [UnitKind::Lib, UnitKind::Test { bin: None }, UnitKind::BuildScript, UnitKind::ProcMacro] {
             assert!(!implicit(blaze, &kind).entry, "{kind:?} of the blaze edition is no entry");
         }
@@ -223,16 +291,12 @@ mod tests {
 
     #[test]
     fn build_scripts_and_proc_macros_are_rust_units() {
-        check_externs("blaze-2026.11", &UnitKind::BuildScript, &[("core", 0), ("std", 2)]);
-        check_externs("blaze-2026.11", &UnitKind::ProcMacro, &[("core", 0), ("proc_macro", 3), ("std", 2)]);
-        let blaze = PackageEdition::of_manifest("blaze-2026.11").expect("the edition");
-        for kind in [UnitKind::BuildScript, UnitKind::ProcMacro] {
-            let it = implicit(blaze, &kind);
-            assert_eq!(it.prelude, Prelude::Rust(Edition::Edition2024));
-            assert_eq!(it.std.blaze_edition(), None);
-            assert_eq!(it.std.default_extensions(), Extensions::NONE);
-            assert!(!it.std.default_arbitrary_ints());
-            assert!(it.std.default_lang_features().is_empty());
+        for written in ["blaze-2026.11", "blaze-2027"] {
+            check_externs(written, &UnitKind::BuildScript, &[("core", 0), ("std", 2)]);
+            check_externs(written, &UnitKind::ProcMacro, &[("core", 0), ("proc_macro", 3), ("std", 2)]);
+            for kind in [UnitKind::BuildScript, UnitKind::ProcMacro] {
+                check_rust(implicit(package(written), &kind), Edition::Edition2024);
+            }
         }
     }
 
@@ -240,12 +304,9 @@ mod tests {
     fn rust_editions_get_rust_std_and_their_prelude() {
         for (written, module) in [("2015", "rust_2015"), ("2018", "rust_2018"), ("2021", "rust_2021"), ("2024", "rust_2024")] {
             check_externs(written, &UnitKind::Lib, &[("core", 0), ("std", 2)]);
-            let edition = PackageEdition::of_manifest(written).expect("an edition");
+            let edition = package(written);
             let it = implicit(edition, &UnitKind::Lib);
-            assert_eq!(it.std.blaze_edition(), None);
-            assert_eq!(it.std.default_extensions(), Extensions::NONE);
-            assert!(!it.std.default_arbitrary_ints());
-            assert!(it.std.default_lang_features().is_empty());
+            check_rust(it, edition.syntax);
             assert_eq!(it.prelude.module(), module);
             assert_eq!(it.extern_crate("proc_macro", &SYSROOT), Some(SYSROOT.proc_macro));
         }

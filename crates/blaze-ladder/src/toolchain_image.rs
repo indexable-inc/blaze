@@ -699,7 +699,11 @@ fn read_bytes_32(bytes: &[u8], offset: usize, what: &'static str) -> Result<[u8;
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        BrandedAlloc, CHECKSUM_LEN, ContentId, DIR_ENTRY_LEN, DropWith, EntryKind, HEADER_LEN,
+        ItemKey, TOOLCHAIN_IMAGE_CHECKSUM_DOMAIN, ToolchainImageBuilder, ToolchainImageError,
+        VerifiedToolchainImage,
+    };
     use blaze_own::LinearGuard;
 
     fn sample_id(tag: u8) -> ContentId {
@@ -729,13 +733,13 @@ mod tests {
             assert_eq!(builder.try_push(EntryKind::Head, empty_key, empty_id, b"", alloc), Ok(()));
             assert_eq!(builder.len(), 4);
 
-            let encoded = with alloc = heap { builder.try_encode() }.expect("encode image");
+            let encoded = crate::must_ok(with alloc = heap { builder.try_encode() }, "encode image");
             drop(builder);
 
             // Total image length is 8-byte aligned.
             assert_eq!(encoded.len() % 8, 0);
 
-            let view = VerifiedToolchainImage::open(encoded.as_slice()).expect("open image");
+            let view = crate::must_ok(VerifiedToolchainImage::open(encoded.as_slice()), "open image");
             assert_eq!(view.len(), 4);
             assert!(!view.is_empty());
 
@@ -791,9 +795,9 @@ mod tests {
 
             let (b1, b2, b3) = with alloc = heap {
                 (
-                    fwd.try_encode().expect("encode forward"),
-                    rev.try_encode().expect("encode reverse"),
-                    perm.try_encode().expect("encode permuted"),
+                    crate::must_ok(fwd.try_encode(), "encode forward"),
+                    crate::must_ok(rev.try_encode(), "encode reverse"),
+                    crate::must_ok(perm.try_encode(), "encode permuted"),
                 )
             };
             assert_eq!(b1.as_slice(), b2.as_slice());
@@ -821,7 +825,7 @@ mod tests {
             let mut builder = LinearGuard::new(ToolchainImageBuilder::new(), |b| b.drop_with(alloc));
             assert_eq!(builder.try_push(EntryKind::Head, ItemKey(1), sample_id(1), b"one", alloc), Ok(()));
             assert_eq!(builder.try_push(EntryKind::PolyCode, ItemKey(2), sample_id(2), b"two-bytes", alloc), Ok(()));
-            let mut base = with alloc = heap { builder.try_encode() }.expect("encode image");
+            let mut base = crate::must_ok(with alloc = heap { builder.try_encode() }, "encode image");
             drop(builder);
 
             // 1. Bad magic rejected.
@@ -875,9 +879,9 @@ mod tests {
         let heap = blaze_own::testing::heap().alloc();
         BrandedAlloc::scope(heap, |alloc| {
             let builder = LinearGuard::new(ToolchainImageBuilder::new(), |b| b.drop_with(alloc));
-            let encoded = with alloc = heap { builder.try_encode() }.expect("encode empty image");
+            let encoded = crate::must_ok(with alloc = heap { builder.try_encode() }, "encode empty image");
             drop(builder);
-            let view = VerifiedToolchainImage::open(encoded.as_slice()).expect("open empty image");
+            let view = crate::must_ok(VerifiedToolchainImage::open(encoded.as_slice()), "open empty image");
             assert!(view.is_empty());
             assert_eq!(view.len(), 0);
             assert_eq!(view.lookup(EntryKind::Head, ItemKey(0)), None);

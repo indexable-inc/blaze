@@ -71,7 +71,7 @@ struct Laid {
 
 /// The toolchain on its shelf.
 fn toolchain() -> Toolchain {
-    let home = std::env::var("HOME").expect("HOME is set");
+    let home = crate::must_ok(std::env::var("HOME"), "HOME is set");
     let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"))
 }
@@ -86,7 +86,7 @@ fn heads(text: &'static str, asks: &[Ask]) -> Vec<Result<Laid, String>> {
 fn heads_in(edition_name: &str, text: &'static str, asks: &[Ask]) -> Vec<Result<Laid, String>> {
     let tc = toolchain();
     let files = [("/krate/src/main.rs".to_string(), text.to_string())];
-    let edition = edition::PackageEdition::of_manifest(edition_name).expect("a known edition");
+    let edition = crate::must_ok(edition::PackageEdition::of_manifest(edition_name), "a known edition");
     let user = UserCrate { name: "krate", dir: "/krate/", root: "/krate/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
@@ -94,7 +94,7 @@ fn heads_in(edition_name: &str, text: &'static str, asks: &[Ask]) -> Vec<Result<
     let g = Alloc::global();
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     let sources = [SourceFile { path: "src/main.rs", text }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the command\x27s frame");
+    let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "the command\x27s frame");
     let mut front = Front2::new(&names, &frame, &sources, g).unwrap_or_else(|e| panic!("front2: {e}"));
     let mut store = Store::new(front.index.lang("sized"), front.frame, g);
     let impls: Vec<_> = names.items(0).map(|(k, _, _)| k).filter(|&k| names.item_text(k).is_some_and(|t| t.impl_header.is_some())).collect();
@@ -224,7 +224,7 @@ fn by_first_appearance(col: &[Region]) -> Vec<Region> {
                     seen.push(r);
                     seen.len() - 1
                 });
-                Region::Param(u32::try_from(i).expect("Region::Param index"))
+                Region::Param(crate::must_ok(u32::try_from(i), "Region::Param index"))
             }
             other => other,
         })
@@ -375,7 +375,7 @@ fn main() {}
     assert_eq!(laid(&got[3], "new2").col, [P0, P0], "`new2 -> Hold`: the elided path argument is `'_`");
     assert_eq!(laid(&got[4], "frob1").col, [P0, P0], "CONTROL: one input is laid");
     let frob = heads(E0106, &[Ask::Free("frob")]);
-    let refused = frob[0].as_ref().expect_err("`frob`: two input lifetimes and an elided output were laid");
+    let refused = crate::must_err(frob[0].as_ref(), "`frob`: two input lifetimes and an elided output were laid");
     assert!(refused.contains("Missing") || refused.contains("E0106"), "`frob`'s refusal names E0106: {refused}");
     println!("front2_region_rules: the_references_elision_examples: 6 heads as the rules say");
 }
@@ -546,7 +546,7 @@ fn main() {}
     assert_eq!(laid(&got[1], "one").col, [P0, ST], "`one -> Result<u8, L>`: `L`'s slot is `'static`, not `a`'s");
     assert!(got[2].is_ok(), "`async fn two_async -> Result<u8, L>` (tempo's shape) is laid: {:?}", got[2]);
     let adt = heads(E0106, &[Ask::Free("two_adt")]);
-    let refused = adt[0].as_ref().expect_err("CONTROL: `-> Result<u8, Hold>` with two input lifetimes was laid");
+    let refused = crate::must_err(adt[0].as_ref(), "CONTROL: `-> Result<u8, Hold>` with two input lifetimes was laid");
     assert!(refused.contains("Missing") || refused.contains("E0106"), "CONTROL: `two_adt`'s refusal names E0106: {refused}");
     println!("front2_region_rules: a_one_name_alias_argument_is_laid_as_its_expansion: 4 heads as the rules say");
 }
@@ -630,7 +630,7 @@ fn main() {}
 
     const E0106: &str = "struct S;\nstruct Keep;\ntrait Tr { type Out; }\nimpl Tr for Keep { type Out = &S; }\nfn main() {}\n";
     let refused = heads(E0106, &[Ask::Assoc("Out")]);
-    let why = refused[0].as_ref().expect_err("CONTROL: `type Out = &S` (E0106) was laid");
+    let why = crate::must_err(refused[0].as_ref(), "CONTROL: `type Out = &S` (E0106) was laid");
     assert!(why.contains("Missing"), "`type Out = &S`: the impl's regions are refused as E0106: {why}");
     println!("front2_region_rules: an_impls_associated_type_value_is_laid_in_the_impls_numbering: 3 heads as the rules say, E0106 refused");
 }
@@ -735,36 +735,36 @@ fn main() {}
     let alloc = blaze_own::testing::heap().alloc();
     let bump = blaze_own::testing::bump();
     let mut deep = Covariant::new(CapString::new(), alloc);
-    deep.write_str("trait S0<'a>: 'a {}\n").expect("supertrait root");
+    crate::must_ok(deep.write_str("trait S0<'a>: 'a {}\n"), "supertrait root");
     for i in 1..=70 {
-        writeln!(deep, "trait S{i}<'a>: S{}<'a> {{}}", i - 1).expect("supertrait chain");
+        crate::must_ok(writeln!(deep, "trait S{i}<'a>: S{}<'a> {{}}", i - 1), "supertrait chain");
     }
-    deep.write_str("fn f_deep<'a, 'e>(_: &'a dyn S70<'e>) {}\nfn main() {}\n").expect("deep fixture");
+    crate::must_ok(deep.write_str("fn f_deep<'a, 'e>(_: &'a dyn S70<'e>) {}\nfn main() {}\n"), "deep fixture");
     let deep_got = heads(bump.alloc_str(deep.as_str()), &[Ask::Free("f_deep")]);
     assert_eq!(laid(&deep_got[0], "f_deep").col, [P0, P1, P1], "70-level supertrait chain derives `'e`");
 
     // 20-level binary lifetime fan-out (> 1,000,000 distinct `(trait, lifetime-args)` tuple states,
     // 22 traits total): O((V + E) * S) per-parameter propagation resolves `'e` instantaneously.
     let mut wide = Covariant::new(CapString::new(), alloc);
-    wide.write_str("trait Root<'r>: 'r {}\n").expect("fan-out root");
+    crate::must_ok(wide.write_str("trait Root<'r>: 'r {}\n"), "fan-out root");
     let extras = |n: usize| {
         let mut s = Covariant::new(CapString::new(), alloc);
         for i in 0..n {
-            write!(s, ", 'x{i}").expect("lifetime parameter");
+            crate::must_ok(write!(s, ", 'x{i}"), "lifetime parameter");
         }
         s
     };
-    writeln!(wide, "trait D0<'r, 'a, 'b{}>: Root<'r> {{}}", extras(20)).expect("fan-out base");
+    crate::must_ok(writeln!(wide, "trait D0<'r, 'a, 'b{}>: Root<'r> {{}}", extras(20)), "fan-out base");
     for k in 1..=20 {
         let ex = extras(20 - k);
-        writeln!(
+        crate::must_ok(writeln!(
             wide,
             "trait D{k}<'r, 'a, 'b{ex}>: D{}<'r, 'a, 'b{ex}, 'a> + D{}<'r, 'a, 'b{ex}, 'b> {{}}",
             k - 1,
             k - 1,
-        ).expect("fan-out level");
+        ), "fan-out level");
     }
-    wide.write_str("fn f_wide<'r, 'e, 'a, 'b>(_: &'r dyn D20<'e, 'a, 'b>) {}\nfn main() {}\n").expect("wide fixture");
+    crate::must_ok(wide.write_str("fn f_wide<'r, 'e, 'a, 'b>(_: &'r dyn D20<'e, 'a, 'b>) {}\nfn main() {}\n"), "wide fixture");
     let wide_got = heads(bump.alloc_str(wide.as_str()), &[Ask::Free("f_wide")]);
     assert_eq!(laid(&wide_got[0], "f_wide").col, [P0, P1, P1, P2, Region::Param(3)], "20-level binary fan-out (>1M tuple states) derives `'e`");
     println!("front2_region_rules: rfc1156_default_trait_object_lifetime_columns: 21 heads verified");

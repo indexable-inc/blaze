@@ -371,7 +371,11 @@ pub fn exec_lir_u64_1(view: View<'_>, arg0: u64, clock: &dyn Clock, alloc: Alloc
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        ComptimeSig, Conv, DirectExecError, Ext, ParamKind, Sig, Ty, verify, verify_pure_comptime_lir,
+    };
+    #[cfg(all(target_arch = "aarch64", unix))]
+    use super::{Alloc, CompiledComptime, View, exec_lir_u64_1};
     use blaze_lir::{
         Flags, IntCond, Op,
         builder::{Builder, Full, MemAttrs, Param, Variadic},
@@ -391,7 +395,7 @@ mod tests {
             } else {
                 b.unreachable();
             }
-            let func = b.finish_verified().expect("valid trapping terminator");
+            let func = crate::must_ok(b.finish_verified(), "valid trapping terminator");
             assert_eq!(verify_pure_comptime_lir(func.verified()), Err(DirectExecError::UnsafeComptimeOp { op, at: 0 }));
         }
     }
@@ -409,7 +413,7 @@ mod tests {
             b.begin(entry);
             let zero = b.iconst(Ty::I64, 0);
             b.ret(&[zero]);
-            let func = b.finish_verified().expect("valid constant function");
+            let func = crate::must_ok(b.finish_verified(), "valid constant function");
             assert!(matches!(verify_pure_comptime_lir(func.verified()), Err(DirectExecError::UnsafeComptimeMetadata(_))));
         }
     }
@@ -434,7 +438,7 @@ mod tests {
                 b.call_indirect(Flags::NONE, ptr, callee, &[])
             };
             b.ret(&[value]);
-            let func = b.finish_verified().expect("valid load or call");
+            let func = crate::must_ok(b.finish_verified(), "valid load or call");
             assert_eq!(verify_pure_comptime_lir(func.verified()), Err(DirectExecError::UnsafeComptimeOp { op, at: 1 }));
         }
     }
@@ -453,7 +457,7 @@ mod tests {
         };
         let result = b.binary(op, flags, x, y);
         b.ret(&[result]);
-        let func = b.finish_verified().expect("valid binary operation");
+        let func = crate::must_ok(b.finish_verified(), "valid binary operation");
         verify_pure_comptime_lir(func.verified())
     }
 
@@ -469,7 +473,7 @@ mod tests {
 
     #[test]
     fn division_requires_a_proven_safe_scalar_divisor() {
-        let vector = Ty::vector(Ty::I32.elem(), 4).expect("four i32 lanes");
+        let vector = crate::must_some(Ty::vector(Ty::I32.elem(), 4), "four i32 lanes");
         for op in [Op::Udiv, Op::Urem, Op::Sdiv, Op::Srem] {
             assert_eq!(binary_policy(vector, op, Flags::NONE, None), Err(DirectExecError::UnsafeComptimeOp { op, at: 1 }));
             for ty in [Ty::I8, Ty::I16, Ty::I32, Ty::I64, Ty::I128] {
@@ -515,7 +519,7 @@ mod tests {
     #[test]
     fn rejects_non_word_and_non_c_signatures() {
         fn byte<T: PartialEq>(value: T, decode: fn(u8) -> Option<T>) -> u8 {
-            (0..=u8::MAX).find(|&b| decode(b).as_ref() == Some(&value)).expect("LIR wire byte")
+            crate::must_some((0..=u8::MAX).find(|&b| decode(b).as_ref() == Some(&value)), "LIR wire byte")
         }
 
         let word = ParamRec { ty: Ty::I64.0, ..ParamRec::default() };
@@ -557,8 +561,9 @@ mod tests {
         b.begin(block);
         let arg = b.param(Ty::I64);
         b.ret(&[arg]);
-        let func = b.finish_checked().expect("identity LIR");
-        let sig = ComptimeSig::entry(verify(func.view()).expect("verified identity")).expect("word ABI");
+        let func = crate::must_ok(b.finish_checked(), "identity LIR");
+        let verified = crate::must_ok(verify(func.view()), "verified identity");
+        let sig = crate::must_ok(ComptimeSig::entry(verified), "word ABI");
         assert_eq!(sig.require(ComptimeSig::Unary), Ok(()));
         let zero = Err(DirectExecError::ArityMismatch { expected: 1, supplied: 0 });
         let two = Err(DirectExecError::ArityMismatch { expected: 1, supplied: 2 });
@@ -567,7 +572,7 @@ mod tests {
         #[cfg(all(target_arch = "aarch64", unix))]
         {
             let clock = blaze_core::wait::Monotonic::new();
-            let compiled = CompiledComptime::compile(func.view(), &clock, alloc).expect("compile identity");
+            let compiled = crate::must_ok(CompiledComptime::compile(func.view(), &clock, alloc), "compile identity");
             assert_eq!(compiled.call0(), Err(DirectExecError::ArityMismatch { expected: 1, supplied: 0 }));
             assert_eq!(compiled.call2(1, 2), Err(DirectExecError::ArityMismatch { expected: 1, supplied: 2 }));
             assert_eq!(compiled.call1(u64::MAX), Ok(u64::MAX));
@@ -614,7 +619,7 @@ mod tests {
         let ret_val = b.param(Ty::I64);
         b.ret(&[ret_val]);
 
-        let func = b.finish_verified().expect("valid LIR");
+        let func = crate::must_ok(b.finish_verified(), "valid LIR");
         assert_eq!(verify_pure_comptime_lir(func.verified()), Ok(()));
         #[cfg(all(target_arch = "aarch64", unix))]
         execute_loop(func.view(), alloc);
@@ -625,7 +630,7 @@ mod tests {
         let n_val: u64 = 10_000;
         let expected: u64 = (0..n_val).map(|k| k * 8 + n_val * 3).sum();
         let clock = blaze_core::wait::Monotonic::new();
-        let res = exec_lir_u64_1(view, n_val, &clock, alloc).expect("direct LIR Optimizer execution");
+        let res = crate::must_ok(exec_lir_u64_1(view, n_val, &clock, alloc), "direct LIR Optimizer execution");
         assert_eq!(res.value, expected);
         assert!(
             res.code_bytes <= 256,

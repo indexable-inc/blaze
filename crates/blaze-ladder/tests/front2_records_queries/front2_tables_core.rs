@@ -27,6 +27,7 @@
 //! Needs the installed toolchain under `$HOME/.blaze/toolchain`, as tests/front2_start_rule.rs.
 
 
+use crate::test_assert::Must;
 #[path = "../support/count.rs"]
 mod count;
 use count::{count_f64, len_f64};
@@ -211,17 +212,17 @@ fn a_real_check_s_questions_answer_alike_over_the_impl_tables() {
         said.push_str(line);
         said.push('\n');
     };
-    let home = std::env::var("HOME").expect("HOME is set");
+    let home = std::env::var("HOME").must("HOME is set");
     let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/tables/src/main.rs".to_string(), MAIN.to_string())];
-    let edition = edition::PackageEdition::of_manifest("2024").expect("a known edition");
+    let edition = edition::PackageEdition::of_manifest("2024").must("a known edition");
     let user = UserCrate { name: "tables", dir: "/tables/", root: "/tables/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
     let crate_names: &'static [&'static str] = Vec::leak(crates.iter().map(|c| leak(c.name)).collect());
     let keys: &'static [CrateItemKey] = Vec::leak(crates.iter().map(|c| c.key).collect());
-    let core = crate_names.iter().position(|n| *n == "core").expect("a crate named core");
+    let core = crate_names.iter().position(|n| *n == "core").must("a crate named core");
     let lang_crates = [0, core];
     let g = Alloc::global();
 
@@ -246,7 +247,7 @@ fn a_real_check_s_questions_answer_alike_over_the_impl_tables() {
 
     // Over the records alone.
     // Keep the synthetic store frame alive for the `'static` records used by this test.
-    let frame: &'static blaze_mem::Frame = Box::leak(Box::new(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the reader's frame")));
+    let frame: &'static blaze_mem::Frame = Box::leak(Box::new(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the reader's frame")));
     let log: &'static Log<'static> = Box::leak(Box::new(Log::new(crate_names, g)));
     let load: &'static Kept = Box::leak(Box::new(kept));
     let records: &'static Records<'static> = Box::leak(Box::new(Records::new(keys, load, log, frame, g)));
@@ -309,7 +310,7 @@ fn a_real_check_s_questions_answer_alike_over_the_impl_tables() {
         // THE TASK: the same tables through the read-only view, with what the filing read.
         let done = impl_tables_task(records, krate, &rows, g);
         assert_eq!(done.failed, None, "`{}`'s impl tables task failed", crate_names[krate]);
-        let task_records = done.records.as_ref().expect("a task that did not fail has its records");
+        let task_records = done.records.as_ref().must("a task that did not fail has its records");
         assert_eq!(task_records.directory, written.records.directory, "`{}`: the task's directory differs from the writer's", crate_names[krate]);
         assert_eq!(task_records.no_impls_of, written.records.no_impls_of, "`{}`: the task's NoImplsOf differs from the writer's", crate_names[krate]);
         assert_eq!(done.key.0, written.key, "`{}`: the task's key is not the tables' key", crate_names[krate]);

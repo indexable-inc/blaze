@@ -455,7 +455,7 @@ mod tests {
             ("(align(0o_20))", 4),
         ] {
             let mut repr = ReprAttrs::RUST;
-            repr_parts(args, &mut repr).unwrap();
+            crate::must_ok(repr_parts(args, &mut repr), "valid representation");
             assert_eq!(repr.align, Some(expected));
         }
         for (args, expected) in [
@@ -466,7 +466,7 @@ mod tests {
             ("(packed, packed(2))", 0),
         ] {
             let mut repr = ReprAttrs::RUST;
-            repr_parts(args, &mut repr).unwrap();
+            crate::must_ok(repr_parts(args, &mut repr), "valid representation");
             assert_eq!(repr.packed, Some(expected));
         }
     }
@@ -482,7 +482,7 @@ mod tests {
             ("(packed(2))", "(C, packed(1073741824))"),
         ] {
             let mut repr = ReprAttrs::RUST;
-            repr_parts(first, &mut repr).unwrap();
+            crate::must_ok(repr_parts(first, &mut repr), "valid representation");
             let original = repr;
             assert!(repr_parts(bad, &mut repr).is_err());
             assert_eq!(repr, original);
@@ -509,11 +509,11 @@ mod tests {
 
         let alloc = blaze_own::testing::heap().alloc();
         with alloc = alloc {
-            let file = ZirFile::parse("
+            let file = crate::must_ok(ZirFile::parse("
                 #[repr(wire)] struct A;
                 #[repr(wire(v1))] struct B;
                 #[repr(align(1073741824))] struct C;
-            ").unwrap();
+            "), "parse repr attributes");
             assert_eq!(file.item_metadata(0).repr.flags, repr_flags::WIRE);
             assert_eq!(file.item_metadata(1).repr.flags, repr_flags::OTHER);
             // ZIR records syntax even when the value exceeds the layout limit.
@@ -522,7 +522,7 @@ mod tests {
         }
         for args in ["(wire)", "(wire(v1))", "(wire, wire(v1))"] {
             let mut repr = ReprAttrs::RUST;
-            repr_parts(args, &mut repr).unwrap();
+            crate::must_ok(repr_parts(args, &mut repr), "valid representation");
             assert_eq!(repr.wire_version, Some(1));
             assert!(repr_parts("(wire(v2))", &mut repr).is_err());
             assert_eq!(repr.wire_version, Some(1));

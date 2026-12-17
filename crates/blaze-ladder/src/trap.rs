@@ -862,7 +862,7 @@ fn hex(value: u64, out: &mut [u8; 16]) -> &[u8] {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Bounds, Callers, Located, Trap, TrapCode, WalkEnd, brk_code, walk};
 
     /// A thread's stack in miniature: 16 words, 16-byte aligned.
     #[repr(C, align(16))]
@@ -879,7 +879,7 @@ mod tests {
     #[test]
     fn a_frame_pointer_outside_the_stack_is_refused_not_read() {
         let mut stack = Stack([0; 16]);
-        let lo = stack.0.as_ptr() as usize;
+        let lo = stack.0.as_ptr().addr();
         let hi = lo + 16 * 8;
         let code = Bounds { lo: 0x1000, hi: 0x2000 };
         // Records at words 0, 4 and 8 (bytes 0, 32, 64): (previous fp, return address).

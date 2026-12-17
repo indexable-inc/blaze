@@ -18,6 +18,7 @@
 //!   "one body: checked 1, statics 2, object tables 2"
 
 
+use crate::test_assert::Must;
 use blaze_ladder::crates::{Inputs, Toolchain};
 use blaze_ladder::front2::keys::checker_of;
 use blaze_ladder::front2::program::Front2Program;
@@ -96,11 +97,11 @@ fn trait_shown<P: FrontEnd>(p: &P, k: blaze_typeck::ItemKey) -> String {
 #[test]
 fn lazy_statics_answer_as_the_whole() {
     with_program(|names, files| {
-        let (wf, lf) = (blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("a frame"), blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("a frame"));
+        let (wf, lf) = (blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("a frame"), blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("a frame"));
         let whole = Front2Program::new(names, &wf, files, blaze_own::Alloc::global()).unwrap_or_else(|e| panic!("the whole program: {e}"));
         let main = key_of(names, Namespace::Values, "main");
         let mut lazy = LazyProgram::new(names, &lf, files, Some(main), blaze_own::testing::heap().alloc()).unwrap_or_else(|e| panic!("the lazy program: {e}"));
-        lazy.check_one(main).unwrap_or_else(|e| panic!("check_one(main): {e}")).expect("main is a fn");
+        lazy.check_one(main).unwrap_or_else(|e| panic!("check_one(main): {e}")).must("main is a fn");
         let mut diffs: Vec<String> = Vec::new();
         for name in ["A", "B"] {
             let k = key_of(names, Namespace::Values, name);
@@ -129,7 +130,7 @@ fn lazy_static_cache_hits_still_walk_relocations_on_a_fresh_worker() {
         let heap = blaze_own::testing::heap();
         let shared = std::sync::Arc::new_in(SharedLazyFront::new_in(heap.shared()), heap.shared());
         for (preload, hits) in [(false, 0), (false, 2), (true, 4)] {
-            let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("a frame");
+            let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("a frame");
             let mut lazy = LazyProgram::new(names, &frame, files, Some(main), heap.alloc())
                 .unwrap_or_else(|e| panic!("the lazy program: {e}"));
             lazy.attach_shared(&shared);
@@ -137,7 +138,7 @@ fn lazy_static_cache_hits_still_walk_relocations_on_a_fresh_worker() {
                 lazy.make_static_value(b).unwrap_or_else(|e| panic!("preload B: {e}"));
                 assert!(lazy.static_item(a).is_none());
             }
-            lazy.check_one(main).unwrap_or_else(|e| panic!("check_one(main): {e}")).expect("main is a fn");
+            lazy.check_one(main).unwrap_or_else(|e| panic!("check_one(main): {e}")).must("main is a fn");
             assert_eq!(shared.stats().pure_static_hits, hits);
             assert_eq!(lazy.static_records().len(), 2);
             assert!(lazy.static_item(a).is_some());
@@ -152,11 +153,11 @@ fn lazy_static_cache_hits_still_walk_relocations_on_a_fresh_worker() {
 #[test]
 fn lazy_objects_answer_as_the_whole() {
     with_program(|names, files| {
-        let (wf, lf) = (blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("a frame"), blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("a frame"));
+        let (wf, lf) = (blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("a frame"), blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("a frame"));
         let whole = Front2Program::new(names, &wf, files, blaze_own::Alloc::global()).unwrap_or_else(|e| panic!("the whole program: {e}"));
         let main = key_of(names, Namespace::Values, "main");
         let mut lazy = LazyProgram::new(names, &lf, files, Some(main), blaze_own::testing::heap().alloc()).unwrap_or_else(|e| panic!("the lazy program: {e}"));
-        lazy.check_one(main).unwrap_or_else(|e| panic!("check_one(main): {e}")).expect("main is a fn");
+        lazy.check_one(main).unwrap_or_else(|e| panic!("check_one(main): {e}")).must("main is a fn");
         let mut diffs: Vec<String> = Vec::new();
         let mut tables = 0;
         for name in ["Tr", "Base"] {
@@ -176,11 +177,11 @@ fn lazy_objects_answer_as_the_whole() {
 #[test]
 fn one_body_makes_its_own_data_alone() {
     with_program(|names, files| {
-        let lf = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("a frame");
+        let lf = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("a frame");
         let main = key_of(names, Namespace::Values, "main");
         let mut lazy = LazyProgram::new(names, &lf, files, Some(main), blaze_own::testing::heap().alloc()).unwrap_or_else(|e| panic!("the lazy program: {e}"));
         assert_eq!(lazy.data_counts(), (0, 0), "nothing is made before a body is asked");
-        lazy.check_one(main).unwrap_or_else(|e| panic!("check_one(main): {e}")).expect("main is a fn");
+        lazy.check_one(main).unwrap_or_else(|e| panic!("check_one(main): {e}")).must("main is a fn");
         let c = lazy.counts();
         let (statics, objects) = lazy.data_counts();
         println!("one body: checked {}, statics {statics}, object tables {objects}", c.checked);

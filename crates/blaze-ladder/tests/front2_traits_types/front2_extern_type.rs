@@ -13,6 +13,7 @@
 //! The programs are `#![no_core]`, built and run in this process.
 
 
+use crate::test_assert::MustErr;
 use blaze_ladder::refusal::SourceFile;
 use blaze_ladder::run::NewFront;
 
@@ -116,7 +117,7 @@ fn a_pointer_to_an_extern_type_is_held_passed_and_cast_back() {
 fn an_extern_type_is_not_sized() {
     let got = run(EXTERN_CODE, NEEDS_SIZED);
     println!("NOT SIZED: {got:?}");
-    let said = got.expect_err("an extern type is not `Sized`");
+    let said = got.must_err("an extern type is not `Sized`");
     assert!(said.contains("E0277") || said.contains("Unsatisfied"), "{said}");
 }
 
@@ -140,7 +141,7 @@ pub extern \"C\" fn main() -> i32 {
 ";
     let got = run(decl, main);
     println!("GENERIC EXTERN TYPE: {got:?}");
-    let said = got.expect_err("an extern type takes no generic parameters");
+    let said = got.must_err("an extern type takes no generic parameters");
     assert!(said.contains("E0044"), "{said}");
 }
 

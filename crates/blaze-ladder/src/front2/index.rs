@@ -474,3 +474,99 @@ impl<'n> Index<'n> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use blaze_id::CrateItemKey;
+    use blaze_ids::ContentId;
+    use blaze_mem::{Frame, tag::Tag};
+    use blaze_own::{Bump, Erased, SharedAlloc};
+    use blaze_scope::graph::{CrateId, Sysroot};
+    use blaze_scope::resolve::{CrateInput, Names, SourceTexts, resolve_crates};
+    use blaze_scope::task::Serial;
+    use blaze_surface::Edition;
+    use blaze_unit_graph::{UnitKind, implicit};
+    use edition::PackageEdition;
+
+    use super::{Index, IndexIn, Linked};
+    use crate::{must_err, must_ok, must_some};
+
+    const DROP_WITH: &str = "blaze_drop_with";
+    const OWN: usize = 1;
+    const BSTD: usize = 2;
+    const APP: usize = 3;
+    const OTHER: usize = 4;
+
+    struct Files;
+
+    impl<'a> SourceTexts<'a> for Files {
+        fn read(&self, _krate: usize, path: &str) -> Option<&'a str> {
+            const DECL: &str = "#![no_core]\n#[lang = \"blaze_drop_with\"] pub trait DropWith {}";
+            [
+                ("/core/lib.rs", "#![no_core]"),
+                ("/sysroot/blaze-own/lib.rs", DECL),
+                ("/bstd/lib.rs", "#![no_core]\npub mod prelude { pub mod blaze_2026_11 {} }"),
+                ("/app/lib.rs", "pub fn app() {}"),
+                ("/other/lib.rs", DECL),
+            ].into_iter().find(|(root, _)| *root == path).map(|(_, text)| text)
+        }
+    }
+
+    // Start at the output of blaze-world (not a ladder dependency). The app's
+    // path dependency and the sysroot bstd edge both target the pinned unit.
+    fn resolved<'a>(bump: Bump<'a>) -> Names<'a> {
+        let input = |name: &'static str, root: &'static str, manifest, deps: &'static [(&'static str, usize)]| CrateInput {
+            name,
+            key: CrateItemKey(ContentId::of("ladder lang item test", root.as_bytes())),
+            root,
+            shown_from: "/",
+            edition: Edition::E2024,
+            implicit: implicit(must_ok(PackageEdition::of_manifest(manifest), "edition"), &UnitKind::Lib),
+            features: &[],
+            deps,
+            cfg: &[],
+            script: None,
+        };
+        let crates = [
+            input("core", "/core/lib.rs", "2024", &[]),
+            input("blaze_own", "/sysroot/blaze-own/lib.rs", "2024", &[]),
+            input("bstd", "/bstd/lib.rs", "2024", &[("blaze_own", OWN)]),
+            input("app", "/app/lib.rs", "blaze-2026.11", &[("blaze_own", OWN)]),
+            input("other", "/other/lib.rs", "2024", &[]),
+        ];
+        let sysroot = Sysroot { core: Some(CrateId(0)), bstd: Some(CrateId(2)), ..Sysroot::default() };
+        must_ok(resolve_crates(&crates, sysroot, &Files, &Serial, bump), "resolve lang item fixture")
+    }
+
+    #[test]
+    fn canonical_blaze_own_reached_through_bstd_and_app_has_one_drop_with() {
+        let frame = must_ok(Frame::new(Tag::Infer), "frame");
+        let erased = Erased::new(&frame);
+        let names = resolved(erased.bump());
+        let linked = must_ok(Linked::of(&names, &[APP], erased.bump().alloc()), "app closure");
+        assert!(linked.links(BSTD) && linked.links(OWN) && !linked.links(OTHER));
+        let pinned = must_ok(Linked::of(&names, &[BSTD], erased.bump().alloc()), "sysroot closure");
+        assert!(pinned.links(OWN));
+        let sysroot = must_ok(Index::new(&names, &pinned, &frame), "pinned lang items");
+        let index = must_ok(Index::new(&names, &linked, &frame), "one pinned DropWith");
+        let key = must_some(index.lang(DROP_WITH), "DropWith lang item");
+        assert_eq!(sysroot.lang(DROP_WITH), Some(key));
+        assert_eq!(index.lang_count(), 1);
+        assert_eq!(index.lang_name_of(key), Some(DROP_WITH));
+    }
+
+    #[test]
+    fn distinct_linked_drop_with_declarations_still_conflict() {
+        let frame = must_ok(Frame::new(Tag::Infer), "frame");
+        let erased = Erased::new(&frame);
+        let names = resolved(erased.bump());
+        let linked = must_ok(Linked::of(&names, &[APP, OTHER], erased.bump().alloc()), "both roots");
+        assert!(linked.links(OWN) && linked.links(OTHER));
+        let clash = must_err(Index::new(&names, &linked, &frame).map(|_| ()), "distinct DropWith items");
+        assert_eq!(clash.name, DROP_WITH);
+        assert_ne!(clash.first, clash.second);
+        let shared = IndexIn::from_source_in(&names, &[OWN, OTHER], SharedAlloc::global());
+        let duplicate = must_err(shared.map(|_| ()), "shared index must reject both declarations");
+        assert_eq!((duplicate.name, duplicate.first, duplicate.second), (clash.name, clash.first, clash.second));
+    }
+}

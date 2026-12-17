@@ -750,6 +750,170 @@ fn an_old_crate_list_is_refused_by_name() {
     std::println!("crate list: an old list: {words}");
 }
 
+/// The app names blaze_own directly and also receives it through bstd. Return the
+/// app key so a change of dependency source can be checked independently of edges.
+#[track_caller]
+fn own_provider(
+    place: Place<'static>,
+    name: &str,
+    version: &str,
+    configure: impl FnOnce(&mut Unit<'static>),
+    canonical: bool,
+) -> blaze_id::CrateItemKey {
+    use crate::crate_list::{CrateList, differences, differences_without_packs, encode};
+    use crate::{Origin, index, must_ok, must_some};
+
+    struct OwnPlaces {
+        app: LockId,
+        dep: LockId,
+        place: Place<'static>,
+        dep_lookups: usize,
+    }
+    impl Packages<'static> for OwnPlaces {
+        fn place(&mut self, id: LockId) -> Result<Place<'static>, WorldError<'static>> {
+            if id == self.app {
+                Ok(Place::Checkout { dir: "app" })
+            } else if id == self.dep {
+                self.dep_lookups += 1;
+                Ok(self.place)
+            } else {
+                Err(WorldError::PathNotPlaced { package: "unknown" })
+            }
+        }
+    }
+    let source = match place {
+        Place::Pack { view, .. } if view.kind() == blaze_fetch::pack::Kind::Git => {
+            r#"source = "git+https://github.com/o/r#1111111111111111111111111111111111111111""#
+        }
+        Place::Pack { .. } => r#"source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0000000000000000000000000000000000000000000000000000000000000000""#,
+        Place::Checkout { .. } | Place::Path { .. } => "",
+    };
+    let text = std::format!(r#"version = 4
+
+[[package]]
+name = "app"
+version = "0.1.0"
+dependencies = ["{name}"]
+
+[[package]]
+name = "{name}"
+version = "{version}"
+{source}
+"#);
+    let lock = StdBox::leak(StdBox::new(must_ok(Lock::read(text.as_bytes(), a()))));
+    let mut dep = unit(lock, name, UnitKind::Lib, false, &[]);
+    dep.edition = PackageEdition { syntax: Syntax::Edition2024, blaze: None };
+    dep.version = t(version);
+    dep.crate_name = t("blaze_own");
+    configure(&mut dep);
+    let mut app = unit(lock, "app", UnitKind::Lib, false, &[("blaze_own", 0)]);
+    app.edition = BLAZE;
+    let mut places = OwnPlaces { app: app.package, dep: dep.package, place, dep_lookups: 0 };
+    let graph = fixture_graph([dep, app]);
+    let (id, files) = crate::fixture::shelf_with_own(TRIPLE, TARGET_CFG, a());
+    let mut shelf = Memory(files.into_iter().collect());
+    let listed = must_ok(open_list(&mut shelf, id, TRIPLE, graph, lock, &mut places, b()));
+    if canonical {
+        // Even a compatible target row cannot stand in for a macro-side unit.
+        // A second library of another version still makes the name ambiguous.
+        let unit = must_some(graph.units.as_slice().first());
+        let c = must_some(listed.list.crates.iter().find(|c| matches!(c.origin, super::ListOrigin::Unit(UnitId(0)))));
+        let row = *must_some(listed.toolchain.crates().iter().find(|row| row.name == c.name));
+        let mut other = row;
+        other.version = "2.0.0";
+        assert_eq!(super::sysroot_provider(&[row], unit, c, Side::Macro, &c.cfg), None);
+        assert_eq!(super::sysroot_provider(&[row, other], unit, c, Side::Target, &c.cfg), None);
+    }
+    let listed = StdBox::leak(StdBox::new(listed));
+    let w = must_ok(world(graph, lock, listed, &mut places, &NoFiles, b()));
+    if matches!(place, Place::Pack { .. }) {
+        assert_eq!(places.dep_lookups, usize::from(!canonical), "redirected crates need no pack placement");
+        if !canonical {
+            for invalid in [Place::Checkout { dir: "crates/blaze-own" }, OWN_PATH] {
+                places.place = invalid;
+                assert!(matches!(
+                    world(graph, lock, listed, &mut places, &NoFiles, b()),
+                    Err(WorldError::SourceRecord { package }) if package == name
+                ));
+            }
+            places.place = place;
+        }
+    }
+    let own = index(must_some(w.crate_of_unit[0]));
+    let app = index(must_some(w.crate_of_unit[1]));
+    let bstd = must_some(w.crates.iter().find(|c| c.input.name == "bstd"));
+    let tc = must_some(bstd.input.deps.iter().find(|(name, _)| *name == "blaze_own")).1;
+    assert!(matches!(w.crates[tc].origin, Origin::Toolchain(_)));
+    assert_eq!(w.crates[tc].side, Side::Target);
+    assert_eq!(w.crates.iter().filter(|c| c.input.name == "blaze_own").count(), if canonical { 1 } else { 2 });
+    assert!(w.crates[app].input.deps.contains(&("blaze_own", own)));
+    assert_eq!(own == tc, canonical);
+    assert_eq!(w.crates[own].member, matches!(place, Place::Checkout { .. }));
+    if !canonical {
+        assert!(matches!(w.crates[own].origin, Origin::Unit(UnitId(0))));
+    }
+    let bytes = must_ok(encode(&w, &|_| None, a()));
+    let list = must_ok(CrateList::open(StdBox::leak(bytes.to_vec().into_boxed_slice())));
+    assert_eq!(differences(&w, &list), 0);
+    places.dep_lookups = 0;
+    let light = must_ok(super::open_list_light(&mut shelf, id, TRIPLE, graph, lock, &mut places, b()));
+    let lazy = must_ok(super::world_from_list(graph, lock, StdBox::leak(StdBox::new(light)), &list, &mut places, &NoFiles, b()));
+    if matches!(place, Place::Pack { .. }) {
+        assert_eq!(places.dep_lookups, 0, "replaying the stored list must leave fetched packs unopened");
+    }
+    assert_eq!(differences_without_packs(&lazy, &list), 0);
+    assert_eq!(lazy.crate_of_unit.as_slice(), w.crate_of_unit.as_slice());
+    w.crates[app].input.key
+}
+
+const OWN_PATH: Place<'static> = Place::Path { dir: "vendor/blaze-own" };
+
+#[test]
+fn external_path_blaze_own_canonicalizes_to_sysroot_provider() {
+    let key = own_provider(OWN_PATH, "blaze-own", "1.0.0", |_| {}, true);
+    let with_default = own_provider(OWN_PATH, "blaze-own", "1.0.0", |dep| {
+        dep.features.push(t("default"));
+        dep.cfg.push(CfgAtom::pair("feature", "default", a()));
+    }, true);
+    assert_eq!(key, with_default, "both requests consume the same provider key");
+}
+
+#[test]
+fn external_pack_and_path_blaze_own_share_the_sysroot_provider_but_checkout_does_not() {
+    use blaze_fetch::pack::{Builder, Kind, Limits};
+    use crate::must_ok;
+
+    let bytes = crate::fixture::registry_pack(&[("src/lib.rs", "pub trait DropWith {}")], a());
+    let registry = must_ok(PackView::open_verified(StdBox::leak(bytes.into_boxed_slice())));
+    let mut commit = [0; 32];
+    crate::must_some(commit.get_mut(..20)).fill(0x11);
+    let limits = Limits { most_files: 64, most_bytes: 1 << 20, most_path: 256 };
+    let mut builder = must_ok(Builder::new(Kind::Git, commit, limits, 0, a()));
+    must_ok(builder.file("crates/blaze-own/src/lib.rs", blaze_fetch::Mode::File, b"pub trait DropWith {}"));
+    let git = must_ok(PackView::open_verified(StdBox::leak(must_ok(builder.finish()).to_vec().into_boxed_slice())));
+    let key = own_provider(OWN_PATH, "blaze-own", "1.0.0", |_| {}, true);
+    for place in [Place::Pack { view: registry, dir: "" }, Place::Pack { view: git, dir: "crates/blaze-own" }] {
+        assert_eq!(key, own_provider(place, "blaze-own", "1.0.0", |_| {}, true));
+        // An incompatible version reaches eager placement and must reject a checkout.
+        own_provider(place, "blaze-own", "2.0.0", |_| {}, false);
+    }
+    let member = own_provider(Place::Checkout { dir: "crates/blaze-own" }, "blaze-own", "1.0.0", |_| {}, false);
+    assert_ne!(member, key, "the app depends on the workspace member even when the sysroot version matches");
+}
+
+#[test]
+fn incompatible_or_unrelated_blaze_own_is_not_redirected() {
+    own_provider(OWN_PATH, "unrelated", "1.0.0", |_| {}, false);
+    own_provider(OWN_PATH, "blaze-own", "2.0.0", |_| {}, false);
+    own_provider(OWN_PATH, "blaze-own", "1.0.0", |dep| {
+        dep.features.push(t("testing"));
+        dep.cfg.push(CfgAtom::pair("feature", "testing", a()));
+    }, false);
+    own_provider(OWN_PATH, "blaze-own", "1.0.0", |dep| dep.edition = RUST21, false);
+    own_provider(OWN_PATH, "blaze-own", "1.0.0", |dep| dep.cfg.push(CfgAtom::flag("custom", a())), false);
+}
+
 /// An external checkout path package (`Place::Path`, e.g. `[patch.crates-io]` or an excluded path
 /// dependency) lives in tree 0 (`/0/<dir>/...`) so `FileItems` and edits invalidate cleanly, yet
 /// has `member == false` and `SeenRoot::Package` (not checked as a workspace member) and round-trips

@@ -37,6 +37,7 @@
 //! Missing` whose self path names nothing, and an unread one `impl gone::Gone for A` whose
 //! trait path names nothing), `b` (`Bee: Tr + Marker`, an inherent `impl Bee`) and `app`.
 
+use crate::test_assert::Must;
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 
@@ -167,7 +168,7 @@ fn names() -> &'static Names<'static> {
         input("a", "/a/lib.rs", &[("core", CORE_AT)]),
         input("b", "/b/lib.rs", &[("core", CORE_AT)]),
     ];
-    let sysroot = Sysroot { core: Some(CrateId(u32::try_from(CORE_AT).expect("crate index"))), ..Sysroot::default() };
+    let sysroot = Sysroot { core: Some(CrateId(u32::try_from(CORE_AT).must("crate index"))), ..Sysroot::default() };
     let names = resolve_crates(&crates, sysroot, &Texts, &Serial, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     Box::leak(Box::new(names))
 }
@@ -210,7 +211,7 @@ fn records() -> &'static Records<'static> {
         crate_names.push(c.name);
         keys.push(c.key);
     }
-    let frame: &'static blaze_mem::Frame = Box::leak(Box::new(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the records reader's frame")));
+    let frame: &'static blaze_mem::Frame = Box::leak(Box::new(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the records reader's frame")));
     let log: &'static Log<'static> = Box::leak(Box::new(Log::new(Vec::leak(crate_names), g)));
     let load: &'static Kept = Box::leak(Box::new(kept));
     Box::leak(Box::new(Records::new(Vec::leak(keys), load, log, frame, g)))
@@ -298,7 +299,7 @@ fn fixture_tables(records: &'static Records<'static>, crates: &[usize]) -> &'sta
     for &krate in crates {
         let mut rows = Vec::new();
         assert!(NamesSource::each_impl_row(records, krate, &mut |r| rows.push(r)), "crate {krate} has impl rows");
-        tables.put(write_impl_tables(records, krate, &rows, a()).expect("fixture impl tables"));
+        tables.put(write_impl_tables(records, krate, &rows, a()).must("fixture impl tables"));
     }
     Box::leak(Box::new(tables))
 }
@@ -319,15 +320,15 @@ impl ReadSink for ImplOffers {
 fn ten_thousand_negative_goals_offer_each_dependency_once_and_derive_one_probe_id() {
     let records = records();
     let tables = fixture_tables(records, &[CORE_AT]);
-    let root = NamesSource::root_module(records, CORE_AT).expect("core's root");
+    let root = NamesSource::root_module(records, CORE_AT).must("core's root");
     let lib = walk(records, root, "Tr");
     let tr = checker_of(lib);
     let keys = Keys::new_in(blaze_own::testing::heap().alloc());
     let in_core = Home::In(CORE_AT, None);
     let home = Homes { all: in_core, bare: in_core, blanket: in_core, ..Homes::ANY };
-    let core = NamesSource::crate_key(records, CORE_AT).expect("core's key");
-    let absent = cells_of(&ImplRead::Filter { krate: core, probe: Probe::Trait(lib), may_hold: false }).expect("the absent trait has a cell");
-    let unread = cells_of(&ImplRead::Filter { krate: core, probe: Probe::UnreadTrait, may_hold: false }).expect("the crate's unread-impl flag has a cell");
+    let core = NamesSource::crate_key(records, CORE_AT).must("core's key");
+    let absent = cells_of(&ImplRead::Filter { krate: core, probe: Probe::Trait(lib), may_hold: false }).must("the absent trait has a cell");
+    let unread = cells_of(&ImplRead::Filter { krate: core, probe: Probe::UnreadTrait, may_hold: false }).must("the crate's unread-impl flag has a cell");
     assert_eq!(tables.probe_ids_derived(), 0);
     for _body in 0..2 {
         let sink = ImplOffers::default();
@@ -362,9 +363,9 @@ fn ten_thousand_negative_goals_offer_each_dependency_once_and_derive_one_probe_i
 #[test]
 fn a_question_with_no_library_key_is_its_own_refusal_and_the_next_still_answers() {
     let records = records();
-    let root = NamesSource::root_module(records, CORE_AT).expect("core's root");
+    let root = NamesSource::root_module(records, CORE_AT).must("core's root");
     let tr = checker_of(walk(records, root, "Tr"));
-    let root_a = NamesSource::root_module(records, A_AT).expect("a's root");
+    let root_a = NamesSource::root_module(records, A_AT).must("a's root");
     let type_a = checker_of(walk(records, root_a, "A"));
     let (a_tr, _) = impl_key(records, A_AT, "A", Some("Tr"));
     // A checker key no row of the key map holds and no crate's records begin (the fixture's
@@ -412,13 +413,13 @@ fn a_bodys_distinct_impl_reads_equal_the_physical_lookup_read_set() {
 
     let records = records();
     let crates = [APP_AT, CORE_AT, A_AT, B_AT];
-    let crate_keys = crates.map(|krate| NamesSource::crate_key(records, krate).expect("fixture crate"));
+    let crate_keys = crates.map(|krate| NamesSource::crate_key(records, krate).must("fixture crate"));
     let tables = fixture_tables(records, &crates);
-    let root = NamesSource::root_module(records, CORE_AT).expect("core's root");
+    let root = NamesSource::root_module(records, CORE_AT).must("core's root");
     let tr = walk(records, root, "Tr");
     let show = walk(records, root, "Show");
-    let root_a = NamesSource::root_module(records, A_AT).expect("a's root");
-    let root_b = NamesSource::root_module(records, B_AT).expect("b's root");
+    let root_a = NamesSource::root_module(records, A_AT).must("a's root");
+    let root_b = NamesSource::root_module(records, B_AT).must("b's root");
     let type_a = walk(records, root_a, "A");
     let bee = walk(records, root_b, "Bee");
     let goals = [(Some(tr), type_a), (Some(tr), bee), (Some(show), bee), (None, bee), (Some(tr), type_a)];
@@ -426,21 +427,21 @@ fn a_bodys_distinct_impl_reads_equal_the_physical_lookup_read_set() {
     // The old recorder took every physical note with a cell. Distinctness here is
     // by the complete writer-visible cell, independent of any dense ID or stamp.
     for (trait_, ty) in goals {
-        let shape = SelfShape::new(SurfaceShape::Def(ty)).expect("fixture shape");
+        let shape = SelfShape::new(SurfaceShape::Def(ty)).must("fixture shape");
         let found = match trait_ {
             Some(t) => blaze_impls::candidates_in(&crate_keys, t, shape, tables),
             None => blaze_impls::inherent_candidates_in(&crate_keys, shape, tables),
         };
         for row in found {
-            row.expect("the physical lookup reads a fixture impl row");
+            row.must("the physical lookup reads a fixture impl row");
         }
     }
     // The ungrouped oracle reads blanket and blind buckets separately for every width.
     // Show has a blanket impl, while several of these crates can reject Show outright.
     for width in [blaze_surface::FloatWidth::F16, blaze_surface::FloatWidth::F32, blaze_surface::FloatWidth::F64, blaze_surface::FloatWidth::F128] {
-        let shape = SelfShape::new(SurfaceShape::Float(width)).expect("a concrete float width");
+        let shape = SelfShape::new(SurfaceShape::Float(width)).must("a concrete float width");
         for row in blaze_impls::candidates_in(&crate_keys, show, shape, tables) {
-            row.expect("float lookup");
+            row.must("float lookup");
         }
     }
     let notes = tables.take_notes();
@@ -456,9 +457,9 @@ fn a_bodys_distinct_impl_reads_equal_the_physical_lookup_read_set() {
     for (trait_, ty) in goals {
         let shape = Shape::Adt(checker_of(ty));
         let ask = trait_.map_or(Ask::Inherent(shape), |t| Ask::Trait(checker_of(t), shape));
-        buckets.admit_shared(view, &keys, Homes::ANY, ask, a()).expect("the body's fixture lookup");
+        buckets.admit_shared(view, &keys, Homes::ANY, ask, a()).must("the body's fixture lookup");
     }
-    buckets.admit_shared(view, &keys, Homes::ANY, Ask::Trait(checker_of(show), Shape::AnyFloat), a()).expect("the numeric survey");
+    buckets.admit_shared(view, &keys, Homes::ANY, Ask::Trait(checker_of(show), Shape::AnyFloat), a()).must("the numeric survey");
     let offers = sink.0.borrow();
     assert_eq!(offers.iter().copied().collect::<BTreeSet<_>>(), expected);
     assert_eq!(offers.len(), expected.len(), "each distinct bucket reaches the sink once per body");
@@ -469,7 +470,7 @@ fn a_bodys_distinct_impl_reads_equal_the_physical_lookup_read_set() {
 fn impl_questions_answer_alike_in_any_order_and_look_each_bucket_up_once() {
     let records = records();
     // Keep the synthetic store frame alive for the `'static` records used by this test.
-    let frame: &'static blaze_mem::Frame = Box::leak(Box::new(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the store's frame")));
+    let frame: &'static blaze_mem::Frame = Box::leak(Box::new(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the store's frame")));
     let mut store: Store<'static> = Store::new(None, frame, a());
     let mut keys = Keys::new_in(blaze_own::testing::heap().alloc());
 
@@ -487,7 +488,7 @@ fn impl_questions_answer_alike_in_any_order_and_look_each_bucket_up_once() {
             blanket = Some(r.key);
         }
     });
-    let blanket = blanket.expect("core's blanket `impl<T: Marker> Show for T`");
+    let blanket = blanket.must("core's blanket `impl<T: Marker> Show for T`");
     let tr = checker_of(walk(records, a_mod, "Tr"));
     let show = checker_of(walk(records, a_mod, "Show"));
     let at_a = Shape::Adt(checker_of(walk(records, a_mod, "A")));
@@ -567,8 +568,8 @@ fn impl_questions_answer_alike_in_any_order_and_look_each_bucket_up_once() {
     distinct.sort_unstable();
     distinct.dedup();
     println!("LOOKUPS: {} questions, {} lookups in one index, {} distinct (crate, bucket) read", forward_index.bucket_asks(), forward_index.bucket_lookups(), distinct.len());
-    assert_eq!(usize::try_from(forward_index.bucket_asks()).expect("bucket count"), asks.len(), "every question is asked by bucket");
-    assert_eq!(usize::try_from(forward_index.bucket_lookups()).expect("bucket count"), distinct.len(), "one index looks each (crate, bucket) up once");
+    assert_eq!(usize::try_from(forward_index.bucket_asks()).must("bucket count"), asks.len(), "every question is asked by bucket");
+    assert_eq!(usize::try_from(forward_index.bucket_lookups()).must("bucket count"), distinct.len(), "one index looks each (crate, bucket) up once");
     assert_eq!(reversed_index.bucket_lookups(), forward_index.bucket_lookups(), "the lookups do not depend on the order asked");
     let before = forward_index.bucket_lookups();
     for q in asks.iter() {
@@ -684,7 +685,7 @@ fn impl_questions_answer_alike_in_any_order_and_look_each_bucket_up_once() {
         assert_eq!(t.negatives, fitting, "{q:?}: the tables' negatives are not the index's at the question's shape");
         // ONE PROBE per (crate, bucket) a question reads: its bucket reads are distinct.
         let distinct = t.reads.iter().filter(|r| r.bucket == r.answer && r.answer > 1).count();
-        assert_eq!(usize::try_from(*lookups).expect("bucket count"), distinct, "{q:?}: a bucket was read twice for one question");
+        assert_eq!(usize::try_from(*lookups).must("bucket count"), distinct, "{q:?}: a bucket was read twice for one question");
     }
     // `NotTr: Tr` finds `impl !Tr for NotTr` in the tables too; `A: Tr` does not.
     assert!(tables_alone[4].0.negatives.contains(&not_tr), "the tables lack `impl !Tr for NotTr` at `NotTr`");

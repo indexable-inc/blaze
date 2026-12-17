@@ -325,8 +325,8 @@ fn fn_named(names: &Names<'_>, name: &str) -> blaze_id::ItemKey {
         if !matches!(item.detail, ItemDetail::Fn { .. }) {
             continue;
         }
-        let at = usize::try_from(item.range.start).expect("source offset");
-        if item.name.is_some_and(|r| &text[at + usize::try_from(r.start).expect("source offset")..at + usize::try_from(r.end).expect("source offset")] == name) {
+        let at = crate::must_ok(usize::try_from(item.range.start), "source offset");
+        if item.name.is_some_and(|r| &text[at + crate::must_ok(usize::try_from(r.start), "source offset")..at + crate::must_ok(usize::try_from(r.end), "source offset")] == name) {
             return key;
         }
     }
@@ -353,7 +353,7 @@ fn transparent_proc_macro_preserves_defining_edition_for_binding_modifiers() {
     ];
     let names = resolve_crates(&crates, Sysroot::default(), &FILES, &Serial, blaze_own::testing::bump())
         .unwrap_or_else(|e| panic!("resolve_crates: {e}"));
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the survey's frame");
+    let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "the survey's frame");
     let sources_val = Sourced(&FILES);
     let sources: &dyn BodySources = &sources_val;
 

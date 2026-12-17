@@ -18,6 +18,7 @@
 //! tests/front2_start_rule.rs.
 
 
+use crate::test_assert::Must;
 use std::collections::HashMap;
 
 use blaze_code::record::Symbol;
@@ -46,7 +47,7 @@ fn alloc() -> Alloc<'static> {
 }
 
 fn shelf() -> Toolchain {
-    let home = std::env::var("HOME").expect("HOME is set");
+    let home = std::env::var("HOME").must("HOME is set");
     let place = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     Toolchain::open(&mut DirShelf::new(place.clone())).unwrap_or_else(|e| panic!("the toolchain at {place}: {e}"))
 }
@@ -55,7 +56,7 @@ fn shelf() -> Toolchain {
 fn main_of(names: &Names<'_>) -> blaze_id::ItemKey {
     let written = Written { kind: PathKind::Plain, segments: &["main"] };
     let found = names::path(names, names.root(0), Namespace::Values, written, alloc()).ok();
-    found.and_then(|f| f.whole(1)).expect("the crate root's `fn main` resolves").key
+    found.and_then(|f| f.whole(1)).must("the crate root's `fn main` resolves").key
 }
 
 /// A builder as tests/code_records.rs makes one.
@@ -66,7 +67,7 @@ fn builder() -> Builder {
         settings: Settings::baseline(blaze_build::OverflowChecks::On, blaze_build::Panic::Unwind),
         toolchain: ToolchainId([7; 32]),
         producer: blaze_ids::producer::Producers::for_tests(b"run special test builder").get::<blaze_ids::producer::CodeBuilder>(),
-        edition: edition::PackageEdition::of_manifest("2024").expect("a known edition"),
+        edition: edition::PackageEdition::of_manifest("2024").must("a known edition"),
     }
 }
 
@@ -74,7 +75,7 @@ fn builder() -> Builder {
 fn with_hello(each: impl FnOnce(&Names<'_>, &Inputs<'_>)) {
     let tc = shelf();
     let files = [("/hello/src/main.rs".to_string(), HELLO.to_string())];
-    let edition = edition::PackageEdition::of_manifest("2024").expect("a known edition");
+    let edition = edition::PackageEdition::of_manifest("2024").must("a known edition");
     let user = UserCrate { name: "hello", dir: "/hello/", root: "/hello/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
@@ -87,14 +88,14 @@ fn with_hello(each: impl FnOnce(&Names<'_>, &Inputs<'_>)) {
 #[test]
 fn a_std_hello_starts_at_the_shim() {
     with_hello(|names, _| {
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the test's frame");
+        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the test's frame");
         let got: Roots<'_> = roots(names, &frame, alloc(), alloc()).unwrap_or_else(|e| panic!("the roots: {e}"));
-        let lang_start = linked_lang_start(names, alloc()).unwrap_or_else(|e| panic!("the start rule: {e}")).expect("std links `#[lang = \"start\"]`");
+        let lang_start = linked_lang_start(names, alloc()).unwrap_or_else(|e| panic!("the start rule: {e}")).must("std links `#[lang = \"start\"]`");
         let main = main_of(names);
         assert_eq!(got.start, StartOf::LangStart(lang_start), "a Rust program with std starts through `#[lang = \"start\"]`");
         assert_eq!(got.form, EntryForm::CMain, "the shim is `main(argc, argv)`");
         assert_eq!(got.len(), 2, "two root instances: `lang_start::<()>` and `main`");
-        let shim = got.shim().expect("the entry is the shim");
+        let shim = got.shim().must("the entry is the shim");
         // Row 0: `lang_start` at ONE argument (`T`, `main`'s return type `()`).
         assert_eq!(shim.lang_start.tabled, checker_of(lang_start));
         assert_eq!(&shim.lang_start.name[..16], &checker_of(lang_start).0.to_le_bytes(), "row 0's name starts with `lang_start`'s key");
@@ -148,7 +149,7 @@ fn each_special_is_found_the_second_time() {
         let first = make_special(which, &builder, &mut store, alloc()).unwrap_or_else(|e| panic!("{}: {e}", which.name()));
         assert!(!first.found, "{}: made the first time", which.name());
         let puts = store.puts;
-        assert!(store.get(first.key).expect("the store reads").is_some(), "{}: put under its key", which.name());
+        assert!(store.get(first.key).must("the store reads").is_some(), "{}: put under its key", which.name());
         let second = make_special(which, &builder, &mut store, alloc()).unwrap_or_else(|e| panic!("{}: {e}", which.name()));
         assert!(second.found, "{}: found the second time, not made", which.name());
         assert_eq!(second.key, first.key, "{}: one key", which.name());
@@ -203,7 +204,7 @@ fn the_start_rule_agrees_over_records() {
     with_hello(|names, inputs| {
         let g = alloc();
         let solved = start_of(names, g).unwrap_or_else(|e| panic!("the start rule over the solved names: {e}"));
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the test's frame");
+        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the test's frame");
         let solved_roots = roots(names, &frame, g, g).unwrap_or_else(|e| panic!("the roots over the solved names: {e}"));
         // The records written from the solve.
         let crates = inputs.crates();
@@ -216,7 +217,7 @@ fn the_start_rule_agrees_over_records() {
             kept.files.push(c.files.iter().map(|f| (f.package.as_str().to_string(), leak(f.text))).collect());
             kept.expansions.push(c.expansions.iter().filter_map(|(call, e)| e.made.map(|m| (*call, leak(m.text)))).collect());
         }
-        let reader_frame: &'static blaze_mem::Frame = Box::leak(Box::new(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the records reader's frame")));
+        let reader_frame: &'static blaze_mem::Frame = Box::leak(Box::new(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the records reader's frame")));
         let log: &'static Log<'static> = Box::leak(Box::new(Log::new(crate_names, g)));
         let load: &'static Kept = Box::leak(Box::new(kept));
         let records: &'static Records<'static> = Box::leak(Box::new(Records::new(keys, load, log, reader_frame, g)));

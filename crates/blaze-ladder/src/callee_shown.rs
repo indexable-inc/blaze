@@ -281,30 +281,30 @@ mod tests {
     //! The printer on the shapes the hello path's clones are at (bstd io.rs `Reach`'s derived
     //! `clone`: `&Arc<Lock<World>>`, `&Vars`, `&usize`, `&&'static [&'static str]`, `()`), and
     //! a control: an ADT the namer has no path for is shown by its whole key, never dropped.
-    use blaze_typeck::{PNode, PortableTys, UintTy};
+    use blaze_typeck::{ItemKey, List, Mutbl, PNode, PortableTys, UintTy};
 
-    use super::*;
+    use super::args_shown;
 
     #[test]
     fn args_are_spelled_as_rust_writes_them() {
         // The test's one allocator, made at its top: a frame, its memory from the OS.
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the test's frame");
+        let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "the test's frame");
         let erased = blaze_own::Erased::new(&frame);
         let mut g = PortableTys::new_in(erased.handle());
         let (world, lock, arc) = (ItemKey(1), ItemKey(2), ItemKey(3));
-        let w = g.intern(PNode::Adt(world, List::EMPTY)).unwrap();
-        let wl = g.intern_list(&[w]).unwrap();
-        let l = g.intern(PNode::Adt(lock, wl)).unwrap();
-        let ll = g.intern_list(&[l]).unwrap();
-        let a = g.intern(PNode::Adt(arc, ll)).unwrap();
-        let ra = g.intern(PNode::Ref(Mutbl::Not, a)).unwrap();
-        let us = g.intern(PNode::Uint(UintTy::Usize)).unwrap();
-        let s = g.intern(PNode::Str).unwrap();
-        let rs = g.intern(PNode::Ref(Mutbl::Not, s)).unwrap();
-        let sl = g.intern(PNode::Slice(rs)).unwrap();
-        let rsl = g.intern(PNode::Ref(Mutbl::Not, sl)).unwrap();
-        let unit = g.intern(PNode::Tuple(List::EMPTY)).unwrap();
-        let args = g.intern_list(&[ra, rsl, unit]).unwrap();
+        let w = crate::must_ok(g.intern(PNode::Adt(world, List::EMPTY)), "intern World");
+        let wl = crate::must_ok(g.intern_list(&[w]), "intern World arguments");
+        let l = crate::must_ok(g.intern(PNode::Adt(lock, wl)), "intern Lock<World>");
+        let ll = crate::must_ok(g.intern_list(&[l]), "intern Lock arguments");
+        let a = crate::must_ok(g.intern(PNode::Adt(arc, ll)), "intern Arc<Lock<World>>");
+        let ra = crate::must_ok(g.intern(PNode::Ref(Mutbl::Not, a)), "intern borrowed Arc");
+        let us = crate::must_ok(g.intern(PNode::Uint(UintTy::Usize)), "intern usize");
+        let s = crate::must_ok(g.intern(PNode::Str), "intern str");
+        let rs = crate::must_ok(g.intern(PNode::Ref(Mutbl::Not, s)), "intern &str");
+        let sl = crate::must_ok(g.intern(PNode::Slice(rs)), "intern slice of &str");
+        let rsl = crate::must_ok(g.intern(PNode::Ref(Mutbl::Not, sl)), "intern borrowed slice");
+        let unit = crate::must_ok(g.intern(PNode::Tuple(List::EMPTY)), "intern unit");
+        let args = crate::must_ok(g.intern_list(&[ra, rsl, unit]), "intern type arguments");
         let name = |k: ItemKey| {
             let s = match k.0 {
                 1 => "bstd::io::World",
@@ -318,8 +318,8 @@ mod tests {
         assert_eq!(&*shown, "[&alloc::sync::Arc<bstd::lock::Lock<bstd::io::World>>, &[&str], ()]");
         // The control: no path for the ADT, so its whole key is shown, and `usize` by its form.
         let none = |_: ItemKey| None;
-        let one = g.intern(PNode::Adt(ItemKey(0x2980e808e42ac8c994174814ade98748), List::EMPTY)).unwrap();
-        let args = g.intern_list(&[one, us]).unwrap();
+        let one = crate::must_ok(g.intern(PNode::Adt(ItemKey(0x2980e808e42ac8c994174814ade98748), List::EMPTY)), "intern unnamed ADT");
+        let args = crate::must_ok(g.intern_list(&[one, us]), "intern control arguments");
         let shown = args_shown(g.view(), args, &none);
         assert!(shown.starts_with("[<ADT 0x2980e808e42ac8c994174814ade98748>, "), "{shown}");
         println!("args_shown: {shown}");

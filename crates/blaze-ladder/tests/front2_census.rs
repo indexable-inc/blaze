@@ -16,6 +16,10 @@
 //! every 250 bodies so a killed run leaves its prefix). It needs the installed toolchain under
 //! `$HOME/.blaze/toolchain`, as tests/front2_main.rs does.
 
+#[path = "support/assertions.rs"]
+pub mod assertions;
+use assertions::{must_ok, must_some};
+
 #[path = "support/count.rs"]
 mod count;
 use count::len_f64;
@@ -253,7 +257,7 @@ fn bound_trait(about: &str) -> String {
 
 /// The source text at an item-relative range of `text`, on one line, cut to 60 characters.
 fn source_at(text: &str, start: u32, end: u32) -> String {
-    let at = text.get(usize::try_from(start).expect("source offset")..usize::try_from(end).expect("source offset")).unwrap_or("(past the item's text)");
+    let at = text.get(must_ok(usize::try_from(start), "source offset")..must_ok(usize::try_from(end), "source offset")).unwrap_or("(past the item's text)");
     short(&at.split_whitespace().collect::<Vec<_>>().join(" "), 60)
 }
 
@@ -334,7 +338,7 @@ fn take<'n>(r: &mut Records<'_, 'n>, prepared: &Prepares<'n>, t: Target<'_>) -> 
             },
         };
         let c = match &lowered {
-            Err(error) if lens < MOST_LENS && error.need_const().is_some() => error.need_const().expect("matched a missing constant"),
+            Err(error) if lens < MOST_LENS && error.need_const().is_some() => must_some(error.need_const(), "matched a missing constant"),
             Ok(_) | Err(_) => break lowered,
         };
         lens += 1;
@@ -372,7 +376,7 @@ fn container_head(r: &mut Records<'_, '_>, lib: blaze_id::ItemKey, is_trait: boo
             match r.store.ensure(r.names, r.keys, w) {
                 Ok(()) => break,
                 Err(error) if lens < MOST_LENS && error.need_const().is_some() => {
-                    let c = error.need_const().expect("matched a missing constant");
+                    let c = must_some(error.need_const(), "matched a missing constant");
                     lens += 1;
                     if let Err(e) = eval_len(r, c) {
                         return Err((format!("container head: const {}", cls(&format!("{e:?}"))), short(&format!("{e:?}"), 300)));
@@ -392,11 +396,11 @@ fn census_with_the_world() {
     let cap: usize = std::env::var("FRONT2_CENSUS_CAP").ok().and_then(|s| s.parse().ok()).unwrap_or(100_000);
     let secs: u64 = std::env::var("FRONT2_CENSUS_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(600);
     let out_path = std::env::var("FRONT2_CENSUS_OUT").ok();
-    let home = std::env::var("HOME").expect("HOME is set");
+    let home = must_ok(std::env::var("HOME"), "HOME is set");
     let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/hello-world/src/main.rs".to_string(), MAIN.to_string())];
-    let edition = edition::PackageEdition::of_manifest(EDITION).expect("a known edition");
+    let edition = must_ok(edition::PackageEdition::of_manifest(EDITION), "a known edition");
     let user = UserCrate { name: "hello_world", dir: "/hello-world/", root: "/hello-world/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
@@ -404,7 +408,7 @@ fn census_with_the_world() {
     let crate_names: Vec<&str> = crates.iter().map(|c| c.name).collect();
     let mut out = format!("census with the world: names resolved in {:?}; crates {crate_names:?}\n", start.elapsed());
     let sources = [SourceFile { path: "src/main.rs", text: MAIN }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the command\x27s frame");
+    let frame = must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "the command\x27s frame");
     let mut front = Front2::new(&names, &frame, &sources, blaze_own::Alloc::global()).unwrap_or_else(|e| panic!("front2: {e}"));
     // A comma-separated list of crates, each its own census and table, in the order given.
     let list = want.unwrap_or_else(|| if crate_names.contains(&"bstd") { "bstd".to_string() } else { "blaze_std".to_string() });
@@ -437,11 +441,11 @@ fn census_crate<'n>(names: &'n Names<'n>, front: &mut Front2<'n>, krate: usize, 
             let Some(p) = names.place(k) else { break };
             let Some((base, _)) = cn.outline_at(p.at) else { break };
             let b = base.as_ptr().addr();
-            let off = if sub_text >= b && sub_text <= b + base.len() { u32::try_from(sub_text - b).expect("source offset") } else { 0 };
+            let off = if sub_text >= b && sub_text <= b + base.len() { must_ok(u32::try_from(sub_text - b), "source offset") } else { 0 };
             match p.at {
                 At::File(f) => {
-                    let line = base.as_bytes()[..usize::try_from(off).expect("source offset")].iter().filter(|c| **c == b'\n').count() + 1;
-                    let path = cn.files.get(usize::try_from(f).expect("file index")).map_or("?", |s| s.path);
+                    let line = base.as_bytes()[..must_ok(usize::try_from(off), "source offset")].iter().filter(|c| **c == b'\n').count() + 1;
+                    let path = cn.files.get(must_ok(usize::try_from(f), "file index")).map_or("?", |s| s.path);
                     let shown = match inner {
                         Some(i) => format!("{path}:{line} (in a macro expansion, offset {i})"),
                         None => format!("{path}:{line}"),

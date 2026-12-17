@@ -1994,7 +1994,14 @@ impl VerifiedTextCache for SharedLazyFront {
 #[cfg(test)]
 mod tests {
     use std::thread;
-    use super::*;
+    use super::{
+        Arc, At, AtomicU64, AtomicUsize, BackingHeadsHandle, ContentId, CrateItemKey, DataAlloc, DataRecord,
+        DataTarget, Duration, FnKind, FrozenHeadSource, Global, HeadGuardOutcome, ItemKey, LibKey,
+        MemberKind, Ordering, SHARDS, SharedAlloc, SharedBytes, SharedKeyOrigin, SharedLazyFront,
+        SharedMemberIndex, SharedPolyItem, SharedVec, SharedVerifiedTexts, SingleflightClaim,
+        VerifiedTextCache, VerifiedTextKey, WANT_BYTES, current_thread_id, is_body_local,
+        is_self_contained_data_record, shard_of_want, shared_bytes,
+    };
     use blaze_build::data::DataReloc;
     use blaze_build::InstanceKey;
 
@@ -2031,7 +2038,7 @@ mod tests {
         assert!(!is_body_local(global_key));
         assert!(shared.put_pure_const(global_key, &pure));
         assert!(!shared.put_pure_const(global_key, &pure), "duplicate insert returns false");
-        let got = shared.get_pure_const(global_key).expect("pure const hit");
+        let got = crate::must_some(shared.get_pure_const(global_key), "pure const hit");
         assert_eq!(got.allocs.len(), 1);
         assert_eq!(got.allocs[0].bytes.as_slice(), &[0xAB; 16]);
         assert_eq!(got.allocs[0].relocs.len(), 2);
@@ -2106,12 +2113,12 @@ mod tests {
                         head_key[9..17].copy_from_slice(&blaze_own::Int::widen_to::<u64>(idx).to_le_bytes());
                         let payload = blaze_own::Int::widen_to::<u64>(idx).to_le_bytes();
                         let _ = s.put_head(head_key, &payload);
-                        let got = s.get_head(&head_key).expect("head present after put");
+                        let got = crate::must_some(s.get_head(&head_key), "head present after put");
                         assert_eq!(got.as_slice(), &payload);
 
                         let ik = ItemKey(blaze_own::Int::widen_to::<u128>(idx) + 1000);
                         let _ = s.put_typed_bytes(ik, &payload);
-                        let got_t = s.get_typed_bytes(ik).expect("typed present after put");
+                        let got_t = crate::must_some(s.get_typed_bytes(ik), "typed present after put");
                         assert_eq!(got_t.as_slice(), &payload);
                     }
                 });
@@ -2175,7 +2182,7 @@ mod tests {
 
         let usage = [ParamUse::BY_VALUE];
         assert!(shared.put_poly_usage(root_key, &root_origin, &usage, deps, adt_deps, true));
-        let got = shared.get_poly_usage(root_key).expect("poly_usage hit");
+        let got = crate::must_some(shared.get_poly_usage(root_key), "poly_usage hit");
         assert!(got.can_canon);
         assert_eq!(got.usage.as_slice(), &usage);
         assert_eq!(got.deps.len(), 2);
@@ -2240,7 +2247,7 @@ mod tests {
         let wf_usage = [ParamUse::OPAQUE_PTR];
         assert!(shared.get_poly_witness_free(root_key).is_none());
         assert!(shared.put_poly_witness_free(root_key, &root_origin, &wf_usage, &[adt_ck], true));
-        let got_wf = shared.get_poly_witness_free(root_key).expect("poly_witness_free hit");
+        let got_wf = crate::must_some(shared.get_poly_witness_free(root_key), "poly_witness_free hit");
         assert!(got_wf.can_canon);
         assert_eq!(got_wf.usage.as_slice(), &wf_usage);
         assert_eq!(got_wf.adt_deps.as_slice(), &[adt_ck]);
@@ -2252,7 +2259,7 @@ mod tests {
             shared.put_poly_witness_free(other_root, &other_origin, &[ParamUse::BY_VALUE], &[adt_ck], true),
             "LayoutOnly witness-free usage must be cached in poly_witness_free"
         );
-        let got_layout = shared.get_poly_witness_free(other_root).expect("LayoutOnly poly_witness_free hit");
+        let got_layout = crate::must_some(shared.get_poly_witness_free(other_root), "LayoutOnly poly_witness_free hit");
         assert_eq!(got_layout.usage.as_slice(), &[ParamUse::BY_VALUE]);
         assert_eq!(got_layout.adt_deps.as_slice(), &[adt_ck]);
         let wf_stats = shared.stats();
@@ -2265,7 +2272,7 @@ mod tests {
         let adt_origin = SharedKeyOrigin::Item(adt_lib);
         assert!(shared.get_adt_param_use(adt_ck).is_none());
         assert!(shared.put_adt_param_use(adt_ck, &adt_origin, &[AdtParamUse::OpaquePtr], false, &[adt_ck]));
-        let got_adt = shared.get_adt_param_use(adt_ck).expect("adt_param_use hit");
+        let got_adt = crate::must_some(shared.get_adt_param_use(adt_ck), "adt_param_use hit");
         assert_eq!(got_adt.uses.as_slice(), &[AdtParamUse::OpaquePtr]);
         assert!(!got_adt.has_drop_impl);
         assert_eq!(got_adt.adt_deps.as_slice(), &[adt_ck]);
@@ -2312,7 +2319,7 @@ mod tests {
         };
         let bits = match idx % 7 {
             0 => blaze_own::Int::widen_to::<u128>((idx / 7) & 1),
-            1 => u128::from(b'a' + u8::try_from(idx % 26).unwrap()),
+            1 => u128::from(b'a' + crate::must_ok(u8::try_from(idx % 26), "fixture index fits")),
             2 => blaze_own::Int::widen_to::<u128>((idx * 13) & 0xff),
             _ => (blaze_own::Int::widen_to::<u128>(idx) << 16) ^ 0xA55A_1234,
         };
@@ -2528,14 +2535,13 @@ mod tests {
             "same-thread re-entry must never block"
         );
         let s2 = Arc::clone(&shared);
-        let timed_out = std::thread::spawn(move || {
+        let timed_out = crate::must_ok(std::thread::spawn(move || {
             matches!(
                 s2.claim_or_wait_typed(stalled_key, Duration::from_millis(5)),
                 SingleflightClaim::TimedOut
             )
         })
-        .join()
-        .expect("waiter thread");
+        .join(), "waiter thread");
         assert!(timed_out, "sibling must exit cleanly after bounded wait (Rule 18)");
         shared.abandon_typed_claim(stalled_key);
 
@@ -2543,14 +2549,13 @@ mod tests {
         let uncached_typed = ItemKey(0x0000_0000_0000_0002_0000_0000_0000_0999);
         assert!(shared.get_typed_bytes(uncached_typed).is_none());
         let s3 = Arc::clone(&shared);
-        let immediate_claim = std::thread::spawn(move || {
+        let immediate_claim = crate::must_ok(std::thread::spawn(move || {
             matches!(
                 s3.claim_or_wait_typed(uncached_typed, Duration::from_millis(50)),
                 SingleflightClaim::Claimed
             )
         })
-        .join()
-        .expect("claim thread");
+        .join(), "claim thread");
         assert!(immediate_claim, "get_typed_bytes miss must never leave a stuck singleflight claim");
         shared.abandon_typed_claim(uncached_typed);
 
@@ -2559,14 +2564,13 @@ mod tests {
         uncached_head[9] = 0x77;
         assert!(shared.get_head(&uncached_head).is_none());
         let s4 = Arc::clone(&shared);
-        let immediate_head_claim = std::thread::spawn(move || {
+        let immediate_head_claim = crate::must_ok(std::thread::spawn(move || {
             matches!(
                 s4.claim_or_wait_head(&uncached_head, Duration::from_millis(50)),
                 SingleflightClaim::Claimed
             )
         })
-        .join()
-        .expect("head claim thread");
+        .join(), "head claim thread");
         assert!(immediate_head_claim, "get_head miss must never leave a stuck singleflight claim");
         shared.abandon_head_claim(&uncached_head);
     }
@@ -2594,13 +2598,12 @@ mod tests {
                 let cnt = &builds;
                 scope.spawn(move || {
                     b.wait();
-                    let ix = s
+                    let ix = crate::must_ok(s
                         .get_or_build_crate_members(krate, || -> Result<_, ()> {
                             cnt.fetch_add(1, Ordering::SeqCst);
                             std::thread::sleep(Duration::from_millis(10));
                             Ok(SharedMemberIndex::new_in(7, s.alloc()))
-                        })
-                        .expect("crate member index built");
+                        }), "crate member index built");
                     assert_eq!(ix.containers, 7);
                 });
             }
@@ -2640,19 +2643,19 @@ mod tests {
         let shared = SharedLazyFront::new_in(alloc).with_backing_heads(backing_dyn.clone());
 
         // First lookup hits backing and populates the sharded in-memory map.
-        let got1 = shared.get_head_want(target).expect("backing hit");
+        let got1 = crate::must_some(shared.get_head_want(target), "backing hit");
         assert_eq!(got1.as_slice(), b"BZFZ-stub-payload");
         assert_eq!(backing.loads.load(Ordering::SeqCst), 1);
 
         // Second lookup and claim_head_guard_for hit in-memory map with zero extra backing loads.
-        let got2 = shared.get_head_want(target).expect("in-memory hit");
+        let got2 = crate::must_some(shared.get_head_want(target), "in-memory hit");
         assert_eq!(got2.as_slice(), b"BZFZ-stub-payload");
         assert_eq!(backing.loads.load(Ordering::SeqCst), 1);
         let key = want_bytes(target);
         let HeadGuardOutcome::Hit(hit) = shared.claim_head_guard_for(target, &key) else {
             panic!("expected a resident head");
         };
-        let plans = hit.imports.expect("resident import plans");
+        let plans = crate::must_some(hit.imports, "resident import plans");
         assert!(Arc::ptr_eq(&hit.bytes, &got1));
         assert_eq!(backing.loads.load(Ordering::SeqCst), 1);
 
@@ -2670,8 +2673,8 @@ mod tests {
         assert_eq!(stats.head_misses, 1);
         assert_eq!(stats.head_puts, 1);
 
-        let resident = shared.resident_head(target).expect("resident after claim");
-        assert!(core::ptr::eq(plans, resident.imports.expect("resident plans")));
+        let resident = crate::must_some(shared.resident_head(target), "resident after claim");
+        assert!(core::ptr::eq(plans, crate::must_some(resident.imports, "resident plans")));
         let capped = SharedLazyFront::with_caps_in(alloc, 0, 1, 1, 1, 1).with_backing_heads(backing_dyn.clone());
         let HeadGuardOutcome::Hit(uncached) = capped.claim_head_guard_for(target, &key) else {
             panic!("backing read should succeed even when the shard is full");
@@ -2693,12 +2696,12 @@ mod tests {
         // read finishing. Only the winner may supply bytes for this plan.
         let race = SharedLazyFront::new_in(alloc).with_backing_heads(backing_dyn);
         assert!(race.put_head(key, b"winner"));
-        let late = race.load_backing_head(shard_of_want(&key), &key, target).expect("late read");
-        let winner = race.resident_head(target).expect("published head");
+        let late = crate::must_some(race.load_backing_head(shard_of_want(&key), &key, target), "late read");
+        let winner = crate::must_some(race.resident_head(target), "published head");
         assert!(Arc::ptr_eq(&late.bytes, &winner.bytes));
         assert_eq!(late.bytes.as_slice(), b"winner");
-        let race_plans = late.imports.expect("winner's plans");
-        assert!(core::ptr::eq(race_plans, winner.imports.expect("resident plans")));
+        let race_plans = crate::must_some(late.imports, "winner's plans");
+        assert!(core::ptr::eq(race_plans, crate::must_some(winner.imports, "resident plans")));
         assert!(!core::ptr::eq(race_plans, plans), "separate commands cannot share plans");
     }
 
@@ -2739,7 +2742,7 @@ mod tests {
         // Bounded cap enforcement on `SharedVerifiedTexts` (Rule 18).
         let tiny = SharedVerifiedTexts::new_in(4, alloc);
         for i in 0..16u128 {
-            tiny.insert((ItemKey(i + 1), None, [u8::try_from(i).unwrap(); 32], 16, u64::try_from(i).unwrap()));
+            tiny.insert((ItemKey(i + 1), None, [crate::must_ok(u8::try_from(i), "fixture index fits"); 32], 16, crate::must_ok(u64::try_from(i), "fixture index fits")));
         }
         assert_eq!(tiny.len(), 4, "SharedVerifiedTexts must strictly enforce its entry cap");
     }
@@ -2804,7 +2807,7 @@ mod tests {
             for _ in 0..4 {
                 let s = Arc::clone(&shared);
                 scope.spawn(move || {
-                    let free_row = s.get_fn_row_facts(key, false).expect("free row hit");
+                    let free_row = crate::must_some(s.get_fn_row_facts(key, false), "free row hit");
                     assert_eq!(free_row.kind, FnKind::Free);
                     assert_eq!(free_row.abi, blaze_build::Abi::Rust);
                     assert!(free_row.nounwind);
@@ -2815,7 +2818,7 @@ mod tests {
                     assert_eq!(free_row.export.as_ref().map(|e| e.as_str()), Some("exported_unwrap"));
                     assert_eq!(free_row.intrinsic, None);
 
-                    let trait_row = s.get_fn_row_facts(key, true).expect("trait row hit");
+                    let trait_row = crate::must_some(s.get_fn_row_facts(key, true), "trait row hit");
                     assert_eq!(trait_row.kind, FnKind::Trait(0));
                     assert!(!trait_row.nounwind);
                     assert!(!trait_row.track_caller);
@@ -2870,7 +2873,7 @@ mod tests {
             for _ in 0..6 {
                 let s = Arc::clone(&shared);
                 scope.spawn(move || {
-                    let resolved = s.get_resolve(req_key).expect("resolve hit");
+                    let resolved = crate::must_some(s.get_resolve(req_key), "resolve hit");
                     assert_eq!(resolved.as_slice(), res_val);
                     assert_eq!(s.get_drop_impl(adt_with_drop), Some(Some(drop_impl_key)));
                     assert_eq!(s.get_drop_impl(adt_no_drop), Some(None));
@@ -2914,15 +2917,15 @@ mod tests {
                     }
                     for i in 0..crates {
                         let krate = CrateItemKey(ContentId::of("sharded-members-test", &i.to_le_bytes()));
-                        let count = u32::try_from(i).unwrap();
+                        let count = crate::must_ok(u32::try_from(i), "fixture index fits");
                         let cm = s.put_crate_members(krate, SharedMemberIndex::new_in(count, s.alloc()));
                         assert!(cm.containers == count);
-                        let cm_got = s.get_crate_members(krate).expect("crate_members hit");
+                        let cm_got = crate::must_some(s.get_crate_members(krate), "crate_members hit");
                         assert!(core::ptr::eq(&*cm, &*cm_got));
 
                         let lm = s.put_lang_members(krate, SharedMemberIndex::new_in(count + 1000, s.alloc()));
                         assert!(lm.containers == count + 1000);
-                        let lm_got = s.get_lang_members(krate).expect("lang_members hit");
+                        let lm_got = crate::must_some(s.get_lang_members(krate), "lang_members hit");
                         assert!(core::ptr::eq(&*lm, &*lm_got));
                     }
                 });

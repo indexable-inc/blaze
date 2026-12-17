@@ -48,7 +48,15 @@
 //! output buffer). `Global` remains only where cross-instance tables (`Bodies::const_at`,
 //! `BuiltParts` coroutine stash, `Needs`) outlive a single function.
 
-use super::*;
+use super::{
+    Adts, Alloc, At, BackLangs, Bodies, BuildError, BuiltParts, Checked, CheckedExecBody,
+    ClosureTable, ContentId, FnKind, FnLang, Front2Refusal, FrontAdts, FrontEnd, Global,
+    Instance, Isa, ItemKey, LangItem, LayoutCx, LayoutFacts, Layouts, List, MOST_HELD_COROUTINES,
+    Named, OverflowChecks, PNode, PTy, PTys, PortableTys, ResolveError, RunError, Shape,
+    StaticItem, Subst, Vtable, VtableFail, VtableRef, VtableTarget, asks_again,
+    build_error_asks_again, callee_refusal, language_owner, missing_row, note_refusal,
+    published_exec, resolve_refusal, with_name,
+};
 use blaze_build::compiled_world::FnEmitView;
 use blaze_build::shape_mono::{QuotientKey, ShapeDeduper, TargetAbi};
 use blaze_build::vtable::{MAX_WITNESS_BOUNDS, PolyWitnessBound};
@@ -90,7 +98,11 @@ const MOST_OWNERS: usize = 4096;
 pub mod export_lto;
 
 pub(crate) mod session {
-    use super::*;
+    use super::{
+        Alloc, BuiltCallee, BuiltForeignStatic, BuiltLir, Callee, CapVec, CodeRecordError,
+        Covariant, EncodedRecord, InstanceNames, Isa, ItemKey, List, Named, PolyShapeKey,
+        QuotientKey, RunError, TargetAbi, func_needs_soft_float, guard,
+    };
     use crate::front2::builtins_shim::{Bound, BoundRef, Routines};
 
     /// Per-body compilation operations. Each call borrows only the tables it needs
@@ -10651,7 +10663,7 @@ mod ask_progress_tests {
     fn instance_name<'a>(item: ItemKey, args: List, ground: PTys<'_>, alloc: Alloc<'a>) -> Covariant<'a, CapVec<u8>> {
         let mut name = Covariant::new(CapVec::new(), alloc);
         with alloc = alloc {
-            encode_instance_into(item, args, ground, &mut name).expect("encode instance");
+            crate::must_ok(encode_instance_into(item, args, ground, &mut name), "encode instance");
         }
         name
     }
@@ -10680,14 +10692,14 @@ fn main() -> i32 {
         let crates = inputs.crates();
         let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve: {e}"));
         let main = test_item_key(&names, alloc, "main", Namespace::Values);
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
-        let mut program = LazyProgram::new(&names, &frame, &files, Some(main), alloc).expect("program");
-        let mut state = test_maker(&program, main, blaze_build::Panic::Unwind, alloc).expect("state");
+        let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "frame");
+        let mut program = crate::must_ok(LazyProgram::new(&names, &frame, &files, Some(main), alloc), "program");
+        let mut state = crate::must_ok(test_maker(&program, main, blaze_build::Panic::Unwind, alloc), "state");
         let mut checks = CheckCount::default();
-        let row = state.ensure(&mut program, &mut SecondCheck, main, &mut checks).expect("check").expect("main");
+        let row = crate::must_some(crate::must_ok(state.ensure(&mut program, &mut SecondCheck, main, &mut checks), "check"), "main");
         {
-            let done = state.core.checked.as_slice()[row].as_ref().expect("checked main");
-            let exec = super::published_exec(&program, row, done).expect("projected main");
+            let done = crate::must_some(state.core.checked.as_slice()[row].as_ref(), "checked main");
+            let exec = crate::must_ok(super::published_exec(&program, row, done), "projected main");
             let view = exec.body();
             assert!(view.pats.is_empty());
             assert!(done.local_ty.is_empty());
@@ -10734,9 +10746,9 @@ fn main() -> i32 { id(2i32) }
         let first = test_item_key(&names, alloc, "first", Namespace::Values);
         let other = test_item_key(&names, alloc, "other", Namespace::Values);
         let compile = |warm: bool| {
-            let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
-            let mut program = LazyProgram::new(&names, &frame, &files, Some(main), alloc).expect("program");
-            let mut state = test_maker(&program, main, blaze_build::Panic::Unwind, alloc).expect("state");
+            let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "frame");
+            let mut program = crate::must_ok(LazyProgram::new(&names, &frame, &files, Some(main), alloc), "program");
+            let mut state = crate::must_ok(test_maker(&program, main, blaze_build::Panic::Unwind, alloc), "state");
             let mut checks = CheckCount::default();
             let mut entry = Covariant::new(CapVec::new(), alloc);
             for key in [other, first, main] {
@@ -10760,7 +10772,7 @@ fn main() -> i32 { id(2i32) }
     fn walk_main<'a>(main: ItemKey, most: usize, alloc: Alloc<'a>) -> Walk<'a> {
         let mut walk = Walk::new_in(alloc);
         let main_name = instance_name(main, List::EMPTY, PTys::EMPTY, alloc);
-        walk.root::<&str>((main, main_name.as_slice()), most).expect("root main");
+        crate::must_ok(walk.root::<&str>((main, main_name.as_slice()), most), "root main");
         walk
     }
 
@@ -10802,7 +10814,7 @@ fn main() -> i32 { 0 }
         let crates = inputs.crates();
         let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve: {e}"));
         let value_key = |name| test_item_key(&names, alloc, name, Namespace::Values);
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
+        let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "frame");
         let mut lazy = LazyProgram::new(&names, &frame, &files, Some(value_key("main")), alloc).unwrap_or_else(|e| panic!("lazy: {e}"));
         let local = value_key("LOCAL");
         let foreign = value_key("FOREIGN");
@@ -10960,7 +10972,7 @@ fn main() -> i32 { 0 }
             let (x, y) = (b.param(ty), b.param(ty));
             let res = b.binary(op, Flags::NONE, x, y);
             b.ret(&[res]);
-            b.finish_checked().expect("valid LIR")
+            crate::must_ok(b.finish_checked(), "valid LIR")
         };
 
         let plain_i64 = make_binary(Ty::I64, Op::Add);
@@ -10992,13 +11004,12 @@ fn main() -> i32 { 0 }
         let crates = inputs.crates();
         let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve: {e}"));
         let main = test_item_key(&names, alloc, "main", Namespace::Values);
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
-        let mut program = LazyProgram::new(&names, &frame, &files, Some(main), alloc).expect("program");
-        let mut state = test_maker(&program, main, blaze_build::Panic::Unwind, alloc).expect("state");
+        let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "frame");
+        let mut program = crate::must_ok(LazyProgram::new(&names, &frame, &files, Some(main), alloc), "program");
+        let mut state = crate::must_ok(test_maker(&program, main, blaze_build::Panic::Unwind, alloc), "state");
         let mut checks = CheckCount::default();
         let mut typing = CountingTyping { check_one_calls: 0 };
-        let row = state.core.try_ensure(&mut program, &mut typing, main, &mut checks, alloc)
-            .expect("speculative ensure").expect("main row");
+        let row = crate::must_some(crate::must_ok(state.core.try_ensure(&mut program, &mut typing, main, &mut checks, alloc), "speculative ensure"), "main row");
         assert!(state.core.body_scans.as_slice()[row].owners_complete);
         let instance = blaze_build::Instance { item: main, args: List::EMPTY };
         for _ in 0..2 {
@@ -11010,25 +11021,24 @@ fn main() -> i32 { 0 }
             super::pull_constants(&mut program, &mut state.core, row, malformed, alloc),
             Err(RunError::Build { error: BuildError::Malformed { .. }, .. })
         ));
-        assert_eq!(state.ensure(&mut program, &mut typing, main, &mut checks).expect("reuse"), Some(row));
-        let body = state.core.checked.as_mut_slice()[row].take().expect("checked main");
-        state.core.register_checked_row(&program, main, row, body, &mut checks).expect("replace body");
+        assert_eq!(crate::must_ok(state.ensure(&mut program, &mut typing, main, &mut checks), "reuse"), Some(row));
+        let body = crate::must_some(state.core.checked.as_mut_slice()[row].take(), "checked main");
+        crate::must_ok(state.core.register_checked_row(&program, main, row, body, &mut checks), "replace body");
         assert!(!state.core.body_scans.as_slice()[row].owners_complete);
         assert!(!state.core.body_scans.as_slice()[row].no_const_sites);
-        assert_eq!(state.ensure(&mut program, &mut typing, main, &mut checks).expect("fresh walk"), Some(row));
+        assert_eq!(crate::must_ok(state.ensure(&mut program, &mut typing, main, &mut checks), "fresh walk"), Some(row));
         assert!(state.core.body_scans.as_slice()[row].owners_complete);
         assert_eq!(typing.check_one_calls, 1);
 
         // Simulate a speculative walk that checked the intermediate owner
         // before the innermost owner refused. Neither walk may skip that edge.
         let middle = test_item_key(&names, alloc, "middle", Namespace::Values);
-        let mid = state.core.ensure_one(&mut program, &mut typing, middle, &mut checks)
-            .expect("check middle").expect("middle row");
+        let mid = crate::must_some(crate::must_ok(state.core.ensure_one(&mut program, &mut typing, middle, &mut checks), "check middle"), "middle row");
         let missing = ItemKey(7);
         for (key, index, owner) in [(main, row, middle), (middle, mid, missing)] {
-            let mut body = state.core.checked.as_mut_slice()[index].take().expect("checked body");
-            body.inferred_output = Some(body.types.intern(PNode::Closure { owner, ordinal: 0, args: List::EMPTY }).expect("closure"));
-            state.core.register_checked_row(&program, key, index, body, &mut checks).expect("replace owner");
+            let mut body = crate::must_some(state.core.checked.as_mut_slice()[index].take(), "checked body");
+            body.inferred_output = Some(crate::must_ok(body.types.intern(PNode::Closure { owner, ordinal: 0, args: List::EMPTY }), "closure"));
+            crate::must_ok(state.core.register_checked_row(&program, key, index, body, &mut checks), "replace owner");
         }
         with alloc = alloc {
             let refusal = RunError::OneBody { key: missing, why: "nested owner" };
@@ -11080,7 +11090,7 @@ fn main() -> i32 {
         let main_key = value_key("main");
         let bad_key = value_key("bad_fn");
 
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
+        let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "frame");
         let mut lazy = LazyProgram::new(&names, &frame, &files, Some(main_key), alloc).unwrap_or_else(|e| panic!("lazy: {e}"));
         let mut state = test_maker(&lazy, main_key, blaze_build::Panic::Unwind, alloc).unwrap_or_else(|e| panic!("maker state: {e}"));
         let mut typing = CountingTyping { check_one_calls: 0 };
@@ -11095,7 +11105,7 @@ fn main() -> i32 {
         assert_eq!(typing.check_one_calls, 1, "second speculative ensure must not retry check_one");
 
         // 3. First non-speculative `ensure` replays the exact original typed refusal with zero retry.
-        let first_err = state.ensure(&mut lazy, &mut typing, bad_key, &mut checks).expect_err("non-speculative ensure must replay recorded refusal");
+        let first_err = crate::must_err(state.ensure(&mut lazy, &mut typing, bad_key, &mut checks), "non-speculative ensure must replay recorded refusal");
         assert_eq!(typing.check_one_calls, 1, "non-speculative ensure must not call check_one a second time");
         assert!(
             matches!(first_err, RunError::Front2(Front2Refusal::Lazy(LazyRefusal::Const { .. }))),
@@ -11104,7 +11114,7 @@ fn main() -> i32 {
         let first_shown = std::format!("{first_err}");
 
         // 4. Any further non-speculative `ensure` on a shared MakerState still replays the original refusal with zero retry.
-        let second_err = state.ensure(&mut lazy, &mut typing, bad_key, &mut checks).expect_err("repeated ensure must still fail");
+        let second_err = crate::must_err(state.ensure(&mut lazy, &mut typing, bad_key, &mut checks), "repeated ensure must still fail");
         assert_eq!(typing.check_one_calls, 1, "repeated ensure must never retry check_one");
         assert!(
             matches!(second_err, RunError::PriorEnsureFailure { key, .. } if key == bad_key),
@@ -11126,11 +11136,11 @@ fn main() -> i32 {
             b.begin(entry);
             let result = b.iconst(ty, value);
             b.ret(&[result]);
-            let func = b.finish_verified().unwrap();
-            super::post_lir_key(
+            let func = crate::must_ok(b.finish_verified(), "finish verified");
+            crate::must_ok(super::post_lir_key(
                 blaze_ids::ContentId([abi; 32]), func.verified(), &names, &[], &[], &[],
                 || Named { path: "test::constant".into(), at: crate::front_words::At { file: 0, place: 0 } }, alloc,
-            ).unwrap()
+            ), "post-LIR key")
         };
         let canonical = identity(1, Ty::I32, 2, 42);
         assert_eq!(canonical, identity(1, Ty::I32, 2, 42));
@@ -11172,7 +11182,7 @@ fn main() -> i32 {
         b.begin(lpad);
         let ex = b.param(Ty::PTR);
         b.resume(ex);
-        let func = b.finish_verified().expect("valid LIR");
+        let func = crate::must_ok(b.finish_verified(), "valid LIR");
 
         let funcs = [
             Callee::Symbol(sym_call),
@@ -11186,10 +11196,10 @@ fn main() -> i32 {
         assert_eq!(normal.as_slice(), &[sym_invoke.0, sym_call.0]);
         let identity = |targets: &[Callee<'_>]| {
             let names = super::InstanceNames { funcs: targets, statics: &[], c_statics: &[], vtables: &[], tls: &[] };
-            super::post_lir_key(
+            crate::must_ok(super::post_lir_key(
                 blaze_ids::ContentId([7; 32]), func.verified(), &names, &[], &[], &[],
                 || Named { path: "test::edges".into(), at: crate::front_words::At { file: 0, place: 0 } }, alloc,
-            ).unwrap()
+            ), "post-LIR key")
         };
         let key = identity(&funcs);
         assert_eq!(key, identity(&funcs));
@@ -11198,7 +11208,7 @@ fn main() -> i32 {
             other[i] = if i == 4 { Callee::C("calloc") } else { Callee::Symbol(Symbol([0xaa; 32])) };
             assert_ne!(key, identity(&other), "resolved relocation {i} is part of the emission input");
         }
-        let taken = super::address_uses(func.view(), funcs.len(), alloc).unwrap();
+        let taken = crate::must_ok(super::address_uses(func.view(), funcs.len(), alloc), "address uses");
         assert_eq!(taken.as_slice(), &[true, false, false, true, false]);
         assert!(matches!(
             super::address_uses(func.view(), 3, alloc),
@@ -11214,12 +11224,11 @@ fn main() -> i32 {
         let log = ReadLog::new(ReadPlant::None, alloc);
         log.ask_foreign_fn(ItemKey(0xAA), Some("puts"));
         let mut ground = blaze_typeck::PortableTys::new_in(alloc);
-        let read_list = log.seal(&mut ground, alloc).expect("seal reads");
+        let read_list = crate::must_ok(log.seal(&mut ground, alloc), "seal reads");
         let mut dc = extracted;
-        let stub_bytes = make_lir_stub_entry(&mut [], &[], &[], &mut dc, &mut [], &read_list, alloc)
-            .expect("encode stub");
-        let rows = super::entry_read_rows(stub_bytes.as_slice()).expect("read stub");
-        assert!(rows.map(|row| row.expect("valid row")).eq(read_list.rows()));
+        let stub_bytes = crate::must_ok(make_lir_stub_entry(&mut [], &[], &[], &mut dc, &mut [], &read_list, alloc), "encode stub");
+        let rows = crate::must_ok(super::entry_read_rows(stub_bytes.as_slice()), "read stub");
+        assert!(rows.map(|row| crate::must_ok(row, "valid row")).eq(read_list.rows()));
     }
 
     #[test]
@@ -11231,21 +11240,21 @@ fn main() -> i32 {
         let foreign_adt_a = ItemKey(0xDEAD_0001);
         let foreign_adt_b = ItemKey(0xDEAD_0002);
         let foreign_fn = ItemKey(0xDEAD_0003);
-        let _foreign_a_ty = store_tys.intern(PNode::Adt(foreign_adt_a, List::EMPTY)).expect("intern foreign_a");
-        let _foreign_b_ty = store_tys.intern(PNode::Adt(foreign_adt_b, List::EMPTY)).expect("intern foreign_b");
-        let param0 = store_tys.intern(PNode::Param(0)).expect("intern param0");
-        let param0_list = store_tys.intern_list(&[param0]).expect("intern param0 list");
-        let _foreign_fn_ty = store_tys.intern(PNode::FnDef(foreign_fn, param0_list)).expect("intern foreign_fn");
+        let _foreign_a_ty = crate::must_ok(store_tys.intern(PNode::Adt(foreign_adt_a, List::EMPTY)), "intern foreign_a");
+        let _foreign_b_ty = crate::must_ok(store_tys.intern(PNode::Adt(foreign_adt_b, List::EMPTY)), "intern foreign_b");
+        let param0 = crate::must_ok(store_tys.intern(PNode::Param(0)), "intern param0");
+        let param0_list = crate::must_ok(store_tys.intern_list(&[param0]), "intern param0 list");
+        let _foreign_fn_ty = crate::must_ok(store_tys.intern(PNode::FnDef(foreign_fn, param0_list)), "intern foreign_fn");
 
         // Genuine `Option<T>::take` signature types: `(&mut Option<T>) -> Option<T>`.
         let option_adt = ItemKey(0xC0DE_0001);
         let inner_field_adt = ItemKey(0xC0DE_0002);
         let replace_fn = ItemKey(0xC0DE_0003);
-        let option_t = store_tys.intern(PNode::Adt(option_adt, param0_list)).expect("intern Option<T>");
-        let mut_ref_option = store_tys.intern(PNode::Ref(Mutbl::Mut, option_t)).expect("intern &mut Option<T>");
-        let inner_field_ty = store_tys.intern(PNode::Adt(inner_field_adt, List::EMPTY)).expect("intern inner_field");
-        let ptr_inner = store_tys.intern(PNode::Ptr(Mutbl::Not, inner_field_ty)).expect("intern *const Inner");
-        let replace_fn_ty = store_tys.intern(PNode::FnDef(replace_fn, param0_list)).expect("intern replace");
+        let option_t = crate::must_ok(store_tys.intern(PNode::Adt(option_adt, param0_list)), "intern Option<T>");
+        let mut_ref_option = crate::must_ok(store_tys.intern(PNode::Ref(Mutbl::Mut, option_t)), "intern &mut Option<T>");
+        let inner_field_ty = crate::must_ok(store_tys.intern(PNode::Adt(inner_field_adt, List::EMPTY)), "intern inner_field");
+        let ptr_inner = crate::must_ok(store_tys.intern(PNode::Ptr(Mutbl::Not, inner_field_ty)), "intern *const Inner");
+        let replace_fn_ty = crate::must_ok(store_tys.intern(PNode::FnDef(replace_fn, param0_list)), "intern replace");
 
         let view = store_tys.view();
 
@@ -11271,10 +11280,12 @@ fn main() -> i32 {
         let mut body_fns = guard(CapVec::new(), alloc);
         let mut body_adts = guard(CapVec::new(), alloc);
         let body_roots: [PTy; 2] = [replace_fn_ty, mut_ref_option];
-        walk_ty_roots(view, &body_roots, &[], alloc, |node| match node {
-            PNode::FnDef(k, _) => with alloc = alloc { body_fns.0.push(k); },
-            PNode::Adt(k, _) => with alloc = alloc { body_adts.0.push(k); },
-            _ => {}
+        walk_ty_roots(view, &body_roots, &[], alloc, |node| {
+            if let PNode::FnDef(k, _) = node {
+                with alloc = alloc { body_fns.0.push(k); }
+            } else if let PNode::Adt(k, _) = node {
+                with alloc = alloc { body_adts.0.push(k); }
+            }
         });
         assert_eq!(body_fns.0.as_slice(), &[replace_fn], "body walk must ignore unrelated FnDefs in Store.tys");
         assert_eq!(body_adts.0.as_slice(), &[option_adt], "body walk must ignore unrelated ADTs in Store.tys");
@@ -11300,34 +11311,33 @@ fn main() -> i32 {
         let canon_log = ReadLog::new(ReadPlant::None, alloc);
         canon_log.ask_foreign_fn(ItemKey(0x10), Some("alpha"));
         canon_log.ask_foreign_fn(ItemKey(0x30), Some("gamma"));
-        let canon_list = canon_log.seal(&mut ground, alloc).expect("seal canon reads");
+        let canon_list = crate::must_ok(canon_log.seal(&mut ground, alloc), "seal canon reads");
 
         let extra_log = ReadLog::new(ReadPlant::None, alloc);
         extra_log.ask_foreign_fn(ItemKey(0x20), Some("beta"));
         extra_log.ask_foreign_fn(ItemKey(0x30), Some("gamma"));
-        let extra_list = extra_log.seal(&mut ground, alloc).expect("seal extra reads");
+        let extra_list = crate::must_ok(extra_log.seal(&mut ground, alloc), "seal extra reads");
 
-        let stub_bytes = make_lir_stub_entry(&mut [], &[], &[], &mut [], &mut [], &canon_list, alloc)
-            .expect("encode stub");
-        let tail_len = read_list_tail_bytes(&canon_list).expect("tail len");
-        let prefix_len = stub_bytes.len().checked_sub(tail_len).expect("prefix len");
-        let decoded = decode_read_rows_in(&stub_bytes[prefix_len..], alloc).expect("decode read tail");
+        let stub_bytes = crate::must_ok(make_lir_stub_entry(&mut [], &[], &[], &mut [], &mut [], &canon_list, alloc), "encode stub");
+        let tail_len = crate::must_some(read_list_tail_bytes(&canon_list), "tail len");
+        let prefix_len = crate::must_some(stub_bytes.len().checked_sub(tail_len), "prefix len");
+        let decoded = crate::must_some(decode_read_rows_in(&stub_bytes[prefix_len..], alloc), "decode read tail");
         assert_eq!(decoded.len(), 2);
 
         let mut merged_stub = with alloc = alloc {
             Covariant::new(CapVec::from_slice(&stub_bytes[..prefix_len]), alloc)
         };
-        with alloc = alloc {
+        crate::must_ok(with alloc = alloc {
             write_merged_read_trailer(super::poly_read_rows(decoded.as_slice()), &extra_list, &mut merged_stub)
-        }.expect("write merged reads");
+        }, "write merged reads");
 
-        let stub_view = LirStubView::read(merged_stub.as_slice()).expect("merged stub valid");
+        let stub_view = crate::must_ok(LirStubView::read(merged_stub.as_slice()), "merged stub valid");
         assert_eq!(stub_view.reads_count(), 3, "union of {{0x10, 0x30}} and {{0x20, 0x30}} has 3 rows");
-        assert_eq!(super::entry_read_rows(merged_stub.as_slice()).expect("read merged stub").count(), 3);
+        assert_eq!(crate::must_ok(super::entry_read_rows(merged_stub.as_slice()), "read merged stub").count(), 3);
 
         let conflicting = ReadLog::new(ReadPlant::None, alloc);
         conflicting.ask_foreign_fn(ItemKey(0x30), Some("different"));
-        let other = conflicting.seal(&mut ground, alloc).unwrap();
+        let other = crate::must_ok(conflicting.seal(&mut ground, alloc), "seal");
         let result = with alloc = alloc {
             write_merged_read_trailer(super::poly_read_rows(decoded.as_slice()), &other, &mut merged_stub)
         };
@@ -11419,9 +11429,9 @@ pub extern "C" fn main() -> i32 {
         let call_a_key = value_key("call_a");
         let call_b_key = value_key("call_b");
 
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
+        let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "frame");
         let mut lazy = LazyProgram::new(&names, &frame, &files, Some(main_key), alloc).unwrap_or_else(|e| panic!("lazy: {e}"));
-        let call_once_key = lazy.lang_trait_fn(LangItem::FnOnce, "call_once").expect("FnOnce::call_once lang item");
+        let call_once_key = crate::must_some(lazy.lang_trait_fn(LangItem::FnOnce, "call_once"), "FnOnce::call_once lang item");
         let mut state = test_maker(&lazy, main_key, blaze_build::Panic::Unwind, alloc).unwrap_or_else(|e| panic!("maker state: {e}"));
         let mut typing = SecondCheck;
         let mut checks = CheckCount::default();
@@ -11446,7 +11456,7 @@ pub extern "C" fn main() -> i32 {
                 let target_row = walk
                     .root::<&str>((decl.tabled, decl.name), 64)
                     .unwrap_or_else(|e| panic!("walk.root must not fail with TwoTabled (declarer {tabled:?}): {e}"));
-                let decl_item = ItemKey(u128::from_le_bytes(decl.name[..16].try_into().expect("item key bytes")));
+                let decl_item = ItemKey(u128::from_le_bytes(crate::must_ok(decl.name[..16].try_into(), "item key bytes")));
                 if decl_item == call_once_key {
                     assert_eq!(
                         decl.tabled, call_once_key,
@@ -11621,10 +11631,10 @@ fn main() -> i32 {
         let ptr_addr_key = value_key("ptr_addr");
 
         let mut ground = PortableTys::new_in(alloc);
-        let u32_ty = ground.intern(PNode::Uint(UintTy::U32)).expect("u32");
-        let u64_ty = ground.intern(PNode::Uint(UintTy::U64)).expect("u64");
-        let u32_args = ground.intern_list(&[u32_ty]).expect("u32 list");
-        let u64_args = ground.intern_list(&[u64_ty]).expect("u64 list");
+        let u32_ty = crate::must_ok(ground.intern(PNode::Uint(UintTy::U32)), "u32");
+        let u64_ty = crate::must_ok(ground.intern(PNode::Uint(UintTy::U64)), "u64");
+        let u32_args = crate::must_ok(ground.intern_list(&[u32_ty]), "u32 list");
+        let u64_args = crate::must_ok(ground.intern_list(&[u64_ty]), "u64 list");
         let caller_name = instance_name(caller_key, List::EMPTY, ground.view(), alloc);
         let ptr_u32_name = instance_name(ptr_addr_key, u32_args, ground.view(), alloc);
         let ptr_u64_name = instance_name(ptr_addr_key, u64_args, ground.view(), alloc);
@@ -11639,17 +11649,17 @@ fn main() -> i32 {
             toolchain: blaze_toolchain::ToolchainId([7; 32]),
             producer: blaze_ids::producer::Producers::for_tests(b"poly worker cache")
                 .get::<blaze_ids::producer::CodeBuilder>(),
-            edition: edition::PackageEdition::of_manifest("2024").expect("edition"),
+            edition: crate::must_ok(edition::PackageEdition::of_manifest("2024"), "edition"),
         };
 
         // Worker A: compiles `caller` BEFORE `ptr_addr`. Must NOT trigger `NeedPoly`,
         // `SharedLazyFront::poly_usage` misses, or speculative `check_one` on `ptr_addr`,
         // YET witness-free interproc MUST canonicalize both `ptr_addr(&a)` and `ptr_addr(&b)`
         // via immutable item text + `SharedLazyFront::poly_witness_free`!
-        let frame_a = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame_a");
-        let mut lazy_a = LazyProgram::new(&names, &frame_a, &files, Some(main_key), alloc).expect("lazy_a");
+        let frame_a = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "frame_a");
+        let mut lazy_a = crate::must_ok(LazyProgram::new(&names, &frame_a, &files, Some(main_key), alloc), "lazy_a");
         lazy_a.attach_shared(&shared);
-        let mut state_a = test_maker(&lazy_a, main_key, blaze_build::Panic::Unwind, alloc).expect("state_a");
+        let mut state_a = crate::must_ok(test_maker(&lazy_a, main_key, blaze_build::Panic::Unwind, alloc), "state_a");
         let mut typing_a = CountingTyping { check_one_calls: 0 };
         let mut checks_a = CheckCount::default();
         let mut entry_a = Covariant::new(CapVec::new(), alloc);
@@ -11695,10 +11705,10 @@ fn main() -> i32 {
         // `work.poly_cache`, `work.poly_entries`, `query_cache.poly_body_text`, and
         // `SharedLazyFront::poly_usage`), THEN compiles `caller` (hitting
         // `SharedLazyFront::poly_witness_free` in O(1)).
-        let frame_b = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame_b");
-        let mut lazy_b = LazyProgram::new(&names, &frame_b, &files, Some(main_key), alloc).expect("lazy_b");
+        let frame_b = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "frame_b");
+        let mut lazy_b = crate::must_ok(LazyProgram::new(&names, &frame_b, &files, Some(main_key), alloc), "lazy_b");
         lazy_b.attach_shared(&shared);
-        let mut state_b = test_maker(&lazy_b, main_key, blaze_build::Panic::Unwind, alloc).expect("state_b");
+        let mut state_b = crate::must_ok(test_maker(&lazy_b, main_key, blaze_build::Panic::Unwind, alloc), "state_b");
         state_b.set_builder_meta(builder);
         let mut typing_b = CountingTyping { check_one_calls: 0 };
         let mut checks_b = CheckCount::default();
@@ -11713,7 +11723,7 @@ fn main() -> i32 {
             &mut ptr_entry_1,
         )
         .unwrap_or_else(|e| panic!("worker B ptr_addr<u32>: {e}"));
-        let artifact = state_b.core.work.last_poly_artifact.take().expect("canonical artifact");
+        let artifact = crate::must_some(state_b.core.work.last_poly_artifact.take(), "canonical artifact");
         let PolyCanonicalArtifact::Publish { key, .. } = &artifact else {
             panic!("the initial canonical build must publish its record");
         };
@@ -11769,10 +11779,10 @@ fn main() -> i32 {
         // Reverse-order check on a fresh `SharedLazyFront`: compile `ptr_addr` first, then `caller`.
         let shared_rev: SharedLazyFrontHandle =
             std::sync::Arc::new_in(SharedLazyFront::new_in(shared_alloc), shared_alloc);
-        let frame_rev = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame_rev");
-        let mut lazy_rev = LazyProgram::new(&names, &frame_rev, &files, Some(main_key), alloc).expect("lazy_rev");
+        let frame_rev = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "frame_rev");
+        let mut lazy_rev = crate::must_ok(LazyProgram::new(&names, &frame_rev, &files, Some(main_key), alloc), "lazy_rev");
         lazy_rev.attach_shared(&shared_rev);
-        let mut state_rev = test_maker(&lazy_rev, main_key, blaze_build::Panic::Unwind, alloc).expect("state_rev");
+        let mut state_rev = crate::must_ok(test_maker(&lazy_rev, main_key, blaze_build::Panic::Unwind, alloc), "state_rev");
         let mut typing_rev = CountingTyping { check_one_calls: 0 };
         let mut checks_rev = CheckCount::default();
         let mut ptr_rev = Covariant::new(CapVec::new(), alloc);
@@ -11805,10 +11815,10 @@ fn main() -> i32 {
 
         // Worker C (fresh worker epoch sharing `shared`): compiles `ptr_addr::<u32>` and hits
         // `SharedLazyFront::poly_usage` in O(1) without recomputing `finish_poly_summary`.
-        let frame_c = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame_c");
-        let mut lazy_c = LazyProgram::new(&names, &frame_c, &files, Some(main_key), alloc).expect("lazy_c");
+        let frame_c = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "frame_c");
+        let mut lazy_c = crate::must_ok(LazyProgram::new(&names, &frame_c, &files, Some(main_key), alloc), "lazy_c");
         lazy_c.attach_shared(&shared);
-        let mut state_c = test_maker(&lazy_c, main_key, blaze_build::Panic::Unwind, alloc).expect("state_c");
+        let mut state_c = crate::must_ok(test_maker(&lazy_c, main_key, blaze_build::Panic::Unwind, alloc), "state_c");
         state_c.set_builder_meta(builder);
         let mut typing_c = CountingTyping { check_one_calls: 0 };
         let mut checks_c = CheckCount::default();
@@ -11844,9 +11854,9 @@ fn main() -> i32 {
             }
         }
         let mut store = MemoryStore::new_in(alloc);
-        Walk::publish_poly_artifact(&mut store, CodeClass::Program, &artifact).expect("publish canonical artifact");
-        let content = store.pointed(canonical_key).unwrap().expect("canonical code pointer");
-        let persisted_bytes = store.get(content).unwrap().expect("canonical code content");
+        crate::must_ok(Walk::publish_poly_artifact(&mut store, CodeClass::Program, &artifact), "publish canonical artifact");
+        let content = crate::must_some(crate::must_ok(store.pointed(canonical_key), "look up canonical pointer"), "canonical code pointer");
+        let persisted_bytes = crate::must_some(crate::must_ok(store.get(content), "read canonical content"), "canonical code content");
         let backing: crate::front2::program::lazy::BackingPolyCodeHandle = std::sync::Arc::new_in(
             Backing {
                 key: canonical_key,
@@ -11861,10 +11871,10 @@ fn main() -> i32 {
             SharedLazyFront::new_in(shared_alloc).with_backing_poly_code(backing),
             shared_alloc,
         );
-        let frame_d = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame_d");
-        let mut lazy_d = LazyProgram::new(&names, &frame_d, &files, Some(main_key), alloc).expect("lazy_d");
+        let frame_d = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "frame_d");
+        let mut lazy_d = crate::must_ok(LazyProgram::new(&names, &frame_d, &files, Some(main_key), alloc), "lazy_d");
         lazy_d.attach_shared(&persisted);
-        let mut state_d = test_maker(&lazy_d, main_key, blaze_build::Panic::Unwind, alloc).expect("state_d");
+        let mut state_d = crate::must_ok(test_maker(&lazy_d, main_key, blaze_build::Panic::Unwind, alloc), "state_d");
         state_d.set_builder_meta(builder);
         let mut ptr_entry_d = Covariant::new(CapVec::new(), alloc);
         make_instance(&mut lazy_d, &mut SecondCheck, &mut state_d, &mut CheckCount::default(),
@@ -11879,31 +11889,30 @@ fn main() -> i32 {
         // Even if concurrent GC swept `target` from the live store after the snapshot was taken,
         // `publish_poly_artifact` cleanly re-materializes the verified bytes without failing.
         let mut swept_store = MemoryStore::new_in(alloc);
-        Walk::publish_poly_artifact(&mut swept_store, CodeClass::Program, retained.as_ref().unwrap())
-            .expect("retain must re-materialize swept canonical target");
-        assert_eq!(swept_store.pointed(canonical_key).unwrap(), Some(content));
-        assert_eq!(swept_store.get(content).unwrap(), Some(persisted_bytes));
+        crate::must_ok(Walk::publish_poly_artifact(&mut swept_store, CodeClass::Program, crate::must_some(retained.as_ref(), "retained artifact")), "retain must re-materialize swept canonical target");
+        assert_eq!(crate::must_ok(swept_store.pointed(canonical_key), "look up canonical pointer"), Some(content));
+        assert_eq!(crate::must_ok(swept_store.get(content), "read canonical content"), Some(persisted_bytes));
         assert_eq!(state_d.poly_stats().shared_hits, 1);
         assert_eq!(state_d.poly_stats().poly_dedup_hits, 1);
         assert_eq!(state_d.poly_stats().poly_dedup_saved_items, 1);
         assert_eq!(persisted.stats().poly_dedup_hits, 1);
         assert_eq!(persisted.stats().poly_dedup_saved_items, 1);
 
-        let caller_row = lazy_d.head_row(caller_key).unwrap().unwrap();
-        let callee_row = lazy_d.head_row(ptr_addr_key).unwrap().unwrap();
+        let caller_row = crate::must_some(crate::must_ok(lazy_d.head_row(caller_key), "head row"), "published item row");
+        let callee_row = crate::must_some(crate::must_ok(lazy_d.head_row(ptr_addr_key), "head row"), "published item row");
         let context = crate::symbols::CallContextKey {
-            caller_body_digest: crate::code_records::body_digest(lazy_d.item_text(caller_row).unwrap(), None),
-            callee_body_digest: crate::code_records::body_digest(lazy_d.item_text(callee_row).unwrap(), None),
+            caller_body_digest: crate::code_records::body_digest(crate::must_some(lazy_d.item_text(caller_row), "item body"), None),
+            callee_body_digest: crate::code_records::body_digest(crate::must_some(lazy_d.item_text(callee_row), "item body"), None),
             type_arg_shape_digest: crate::symbols::witness_type_arg_shape_digest(&ptr_u32_name[16..]),
         };
         let hot = SharedLazyFrontHandle::new_in(
             SharedLazyFront::new_in(shared_alloc).with_witness_specializations(&[context]),
             shared_alloc,
         );
-        let frame_hot = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame_hot");
-        let mut lazy_hot = LazyProgram::new(&names, &frame_hot, &files, Some(main_key), alloc).expect("lazy_hot");
+        let frame_hot = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "frame_hot");
+        let mut lazy_hot = crate::must_ok(LazyProgram::new(&names, &frame_hot, &files, Some(main_key), alloc), "lazy_hot");
         lazy_hot.attach_shared(&hot);
-        let mut state_hot = test_maker(&lazy_hot, main_key, blaze_build::Panic::Unwind, alloc).expect("state_hot");
+        let mut state_hot = crate::must_ok(test_maker(&lazy_hot, main_key, blaze_build::Panic::Unwind, alloc), "state_hot");
         state_hot.set_builder_meta(builder);
         let mut caller_hot = Covariant::new(CapVec::new(), alloc);
         let mut checks_hot = CheckCount::default();
@@ -11911,13 +11920,14 @@ fn main() -> i32 {
             caller_key, caller_name.as_slice(), &mut caller_hot)
             .unwrap_or_else(|e| panic!("hot caller: {e}"));
         let mut hot_name = None;
-        EntryView::read(caller_hot.as_slice()).unwrap().each_declared(|decl| {
+        let hot_view = crate::must_ok(EntryView::read(caller_hot.as_slice()), "read caller entry");
+        crate::must_ok(hot_view.each_declared(|decl| {
             if crate::symbols::witness_specialization_context(decl.name) == Some(context) {
                 hot_name = Some(decl.name);
             }
             Ok(())
-        }, |error| error).unwrap();
-        let hot_name = hot_name.expect("the caller declares the selected concrete instance");
+        }, |error| error), "walk declarations");
+        let hot_name = crate::must_some(hot_name, "the caller declares the selected concrete instance");
         let before = state_hot.poly_stats();
         for _ in 0..2 {
             let mut entry = Covariant::new(CapVec::new(), alloc);
@@ -11936,45 +11946,44 @@ fn main() -> i32 {
         use blaze_typeck::{FloatTy, IntTy, UintTy};
         let alloc = blaze_own::testing::heap().alloc();
         let mut ground = PortableTys::new_in(alloc);
-        let u = ground.intern(PNode::Uint(UintTy::U32)).unwrap();
-        let p = ground.intern(PNode::Ptr(Mutbl::Not, u)).unwrap();
+        let u = crate::must_ok(ground.intern(PNode::Uint(UintTy::U32)), "intern");
+        let p = crate::must_ok(ground.intern(PNode::Ptr(Mutbl::Not, u)), "intern");
         let mut key = |bits| {
-            let n = ground.intern(PNode::ConstValue { ty: u, bits }).unwrap();
+            let n = crate::must_ok(ground.intern(PNode::ConstValue { ty: u, bits }), "intern");
             let ptr = ArgInfo::sized(p, LayoutShape::PTR64, false);
-            super::checked_quotient(ItemKey(9), (&[ptr, ArgInfo::const_arg(n)], None),
-                &[ParamUse::BY_VALUE, ParamUse::CONST_PARAM], &mut ground, alloc, OptTier::Baseline)
-                .unwrap().unwrap().1
+            crate::must_some(crate::must_ok(super::checked_quotient(ItemKey(9), (&[ptr, ArgInfo::const_arg(n)], None),
+                &[ParamUse::BY_VALUE, ParamUse::CONST_PARAM], &mut ground, alloc, OptTier::Baseline), "checked quotient"), "canonical quotient").1
         };
         assert_eq!(key(1), key(1));
         assert_ne!(key(1), key(2));
         let mut nested = |bits| {
-            let n = ground.intern(PNode::ConstValue { ty: u, bits }).unwrap();
-            let args = ground.intern_list(&[n]).unwrap();
-            let adt = ground.intern(PNode::Adt(ItemKey(10), args)).unwrap();
-            let inner = ground.intern(PNode::Ptr(Mutbl::Not, adt)).unwrap();
-            let outer = ground.intern(PNode::Ref(Mutbl::Not, inner)).unwrap();
+            let n = crate::must_ok(ground.intern(PNode::ConstValue { ty: u, bits }), "intern");
+            let args = crate::must_ok(ground.intern_list(&[n]), "intern list");
+            let adt = crate::must_ok(ground.intern(PNode::Adt(ItemKey(10), args)), "intern");
+            let inner = crate::must_ok(ground.intern(PNode::Ptr(Mutbl::Not, adt)), "intern");
+            let outer = crate::must_ok(ground.intern(PNode::Ref(Mutbl::Not, inner)), "intern");
             let info = ArgInfo::sized(outer, LayoutShape::NON_NULL_PTR, false);
-            assert!(super::checked_quotient(ItemKey(9), (&[info], None),
-                &[ParamUse::BY_VALUE], &mut ground, alloc, OptTier::Baseline).unwrap().is_none());
-            let list = ground.intern_list(&[outer]).unwrap();
+            assert!(crate::must_ok(super::checked_quotient(ItemKey(9), (&[info], None),
+                &[ParamUse::BY_VALUE], &mut ground, alloc, OptTier::Baseline), "checked quotient").is_none());
+            let list = crate::must_ok(ground.intern_list(&[outer]), "intern list");
             let name = instance_name(ItemKey(9), list, ground.view(), alloc);
-            super::quotient_arguments(&name, ItemKey(9), alloc).unwrap()
+            crate::must_some(super::quotient_arguments(&name, ItemKey(9), alloc), "quotient arguments")
         };
         assert_ne!(nested(1), nested(2));
         for (ty, shape) in [
             (PNode::Int(IntTy::I32), LayoutShape::plain(4, 4, AbiClass::Int32)),
             (PNode::Int(IntTy::I64), LayoutShape::INT64),
         ] {
-            let t = ground.intern(ty).unwrap();
+            let t = crate::must_ok(ground.intern(ty), "intern");
             let info = ArgInfo::sized(t, shape, false);
-            assert!(super::checked_quotient(ItemKey(9), (&[info], None),
-                &[ParamUse::BY_VALUE], &mut ground, alloc, OptTier::Baseline).unwrap().is_none());
+            assert!(crate::must_ok(super::checked_quotient(ItemKey(9), (&[info], None),
+                &[ParamUse::BY_VALUE], &mut ground, alloc, OptTier::Baseline), "checked quotient").is_none());
         }
-        let t = ground.intern(PNode::Float(FloatTy::F64)).unwrap();
+        let t = crate::must_ok(ground.intern(PNode::Float(FloatTy::F64)), "intern");
         let info = ArgInfo::sized(t, LayoutShape::FLOAT64, false);
         for usage in [ParamUse::REFLECTION, ParamUse::TRAIT_DISPATCH, ParamUse::UNANALYZED_CALLEE] {
-            assert!(super::checked_quotient(ItemKey(9), (&[info], None),
-                &[usage], &mut ground, alloc, OptTier::Baseline).unwrap().is_none());
+            assert!(crate::must_ok(super::checked_quotient(ItemKey(9), (&[info], None),
+                &[usage], &mut ground, alloc, OptTier::Baseline), "checked quotient").is_none());
         }
     }
 
@@ -12004,28 +12013,28 @@ fn main() -> i32 { 0 }
 "# }];
         let tc = Toolchain::none(alloc);
         let new = NewFront { package: "pointer_shapes", edition: "2024", shelf: None, overflow: OverflowChecks::Off };
-        let texts = crate::program_texts::ProgramTexts::new(&files, "src/main.rs", new, &tc, blaze_build::Panic::Unwind).unwrap();
+        let texts = crate::must_ok(crate::program_texts::ProgramTexts::new(&files, "src/main.rs", new, &tc, blaze_build::Panic::Unwind), "program texts");
         let user = texts.user();
-        let inputs = Inputs::new(&user, &tc).unwrap();
-        let names = inputs.resolve(&inputs.crates(), blaze_own::testing::bump()).unwrap();
+        let inputs = crate::must_ok(Inputs::new(&user, &tc), "inputs");
+        let names = crate::must_ok(inputs.resolve(&inputs.crates(), blaze_own::testing::bump()), "resolve");
         let main = test_item_key(&names, alloc, "main", Namespace::Values);
         let id = test_item_key(&names, alloc, "id", Namespace::Values);
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).unwrap();
-        let mut program = LazyProgram::new(&names, &frame, &files, Some(main), alloc).unwrap();
-        let mut state = test_maker(&program, main, blaze_build::Panic::Unwind, alloc).unwrap();
+        let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "frame");
+        let mut program = crate::must_ok(LazyProgram::new(&names, &frame, &files, Some(main), alloc), "program");
+        let mut state = crate::must_ok(test_maker(&program, main, blaze_build::Panic::Unwind, alloc), "test maker");
         let mut checks = CheckCount::default();
         let mut ground = PortableTys::new_in(alloc);
-        let [a, b, word] = [UintTy::U8, UintTy::U32, UintTy::U64].map(|t| ground.intern(PNode::Uint(t)).unwrap());
-        let [pa, pb] = [a, b].map(|t| ground.intern(PNode::Ptr(Mutbl::Not, t)).unwrap());
+        let [a, b, word] = [UintTy::U8, UintTy::U32, UintTy::U64].map(|t| crate::must_ok(ground.intern(PNode::Uint(t)), "intern"));
+        let [pa, pb] = [a, b].map(|t| crate::must_ok(ground.intern(PNode::Ptr(Mutbl::Not, t)), "intern"));
         let [first, second, integer] = [pa, pb, word].map(|ty| {
-            let args = ground.intern_list(&[ty]).unwrap();
+            let args = crate::must_ok(ground.intern_list(&[ty]), "intern list");
             instance_name(id, args, ground.view(), alloc)
         });
         assert_ne!(super::fn_symbol_of_name(&first), super::fn_symbol_of_name(&second));
         let [one, two, _word] = [&first, &second, &integer].map(|name| {
             let mut entry = Covariant::new(CapVec::new(), alloc);
-            make_instance(&mut program, &mut SecondCheck, &mut state, &mut checks, id, name, &mut entry).unwrap();
-            let trailer = EntryView::read(&entry).unwrap().read_trailer_len();
+            crate::must_ok(make_instance(&mut program, &mut SecondCheck, &mut state, &mut checks, id, name, &mut entry), "make instance");
+            let trailer = crate::must_ok(EntryView::read(&entry), "read").read_trailer_len();
             let prefix_len = entry.len() - trailer;
             entry.truncate(prefix_len);
             entry
@@ -12037,9 +12046,9 @@ fn main() -> i32 { 0 }
         assert_eq!((stats.quotient_hits, stats.quotient_misses, stats.quotient_ineligible), (1, 2, 0));
         for name in [&first, &second] {
             let mut out = None;
-            super::make_instance_timed(&mut program, &mut SecondCheck, &mut state, &mut checks, id, name,
-                super::BuildSink::Lir { alloc, out: &mut out, declared: None }, None).unwrap();
-            assert!(out.unwrap().is_dependency_free());
+            crate::must_ok(super::make_instance_timed(&mut program, &mut SecondCheck, &mut state, &mut checks, id, name,
+                super::BuildSink::Lir { alloc, out: &mut out, declared: None }, None), "make instance timed");
+            assert!(crate::must_some(out, "built LIR").is_dependency_free());
         }
         let stats = state.poly_stats();
         assert_eq!((stats.nominal_instances, stats.canonical_shapes, stats.dedup_saved), (5, 3, 2));
@@ -12047,11 +12056,11 @@ fn main() -> i32 { 0 }
         for function in ["reflect", "dispatch"] {
             let item = test_item_key(&names, alloc, function, Namespace::Values);
             for ty in [a, b] {
-                let args = ground.intern_list(&[ty]).unwrap();
+                let args = crate::must_ok(ground.intern_list(&[ty]), "intern list");
                 let name = instance_name(item, args, ground.view(), alloc);
                 let mut entry = Covariant::new(CapVec::new(), alloc);
-                make_instance(&mut program, &mut SecondCheck, &mut state, &mut checks, item, &name, &mut entry).unwrap();
-                EntryView::read(&entry).unwrap();
+                crate::must_ok(make_instance(&mut program, &mut SecondCheck, &mut state, &mut checks, item, &name, &mut entry), "make instance");
+                crate::must_ok(EntryView::read(&entry), "read");
             }
         }
         let stats = state.poly_stats();
@@ -12078,9 +12087,9 @@ fn main() -> i32 { 0 }
                     out: &mut captured,
                 }),
             };
-            super::make_instance_timed(&mut program, &mut SecondCheck, &mut state, &mut checks, id, name, sink, None).unwrap();
+            crate::must_ok(super::make_instance_timed(&mut program, &mut SecondCheck, &mut state, &mut checks, id, name, sink, None), "make instance timed");
             assert!(captured.is_some());
-            let trailer = EntryView::read(&entry).unwrap().read_trailer_len();
+            let trailer = crate::must_ok(EntryView::read(&entry), "read").read_trailer_len();
             let prefix = entry.len() - trailer;
             entry.truncate(prefix);
             entry
@@ -12174,17 +12183,17 @@ fn main() -> i32 { 0 }
 
         let mut ground = PortableTys::new_in(alloc);
         let [a, b, c] = ["A", "B", "C"].map(|name| {
-            ground.intern(PNode::Adt(item_key(name, Namespace::Types), List::EMPTY)).expect("nominal type")
+            crate::must_ok(ground.intern(PNode::Adt(item_key(name, Namespace::Types), List::EMPTY)), "nominal type")
         });
-        let [ref_a, ref_b] = [a, b].map(|ty| ground.intern(PNode::Ref(Mutbl::Not, ty)).expect("reference"));
+        let [ref_a, ref_b] = [a, b].map(|ty| crate::must_ok(ground.intern(PNode::Ref(Mutbl::Not, ty)), "reference"));
         let [opt_a, opt_b] = [a, b].map(|ty| {
-            let ptr = ground.intern(PNode::Ptr(Mutbl::Not, ty)).unwrap();
-            let args = ground.intern_list(&[ptr]).unwrap();
-            ground.intern(PNode::Adt(opt_like, args)).unwrap()
+            let ptr = crate::must_ok(ground.intern(PNode::Ptr(Mutbl::Not, ty)), "intern");
+            let args = crate::must_ok(ground.intern_list(&[ptr]), "intern list");
+            crate::must_ok(ground.intern(PNode::Adt(opt_like, args)), "intern")
         });
         let [box_a, box_b, box_c] = [a, b, c].map(|ty| {
-            let args = ground.intern_list(&[ty]).expect("BoxLike args");
-            ground.intern(PNode::Adt(box_like, args)).expect("BoxLike")
+            let args = crate::must_ok(ground.intern_list(&[ty]), "BoxLike args");
+            crate::must_ok(ground.intern(PNode::Adt(box_like, args)), "BoxLike")
         });
 
         let isa = TEST_ISA;
@@ -12195,39 +12204,38 @@ fn main() -> i32 { 0 }
             toolchain: blaze_toolchain::ToolchainId([7; 32]),
             producer: blaze_ids::producer::Producers::for_tests(b"poly real container layouts")
                 .get::<blaze_ids::producer::CodeBuilder>(),
-            edition: edition::PackageEdition::of_manifest("2024").expect("edition"),
+            edition: crate::must_ok(edition::PackageEdition::of_manifest("2024"), "edition"),
         };
         let shared = SharedLazyFrontHandle::new_in(SharedLazyFront::new_in(shared_alloc), shared_alloc);
         let mut make = |item, ty, label, check_drop| {
-            let args = ground.intern_list(&[ty]).expect("function args");
+            let args = crate::must_ok(ground.intern_list(&[ty]), "function args");
             let symbol = instance_name(item, args, ground.view(), alloc);
-            let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
-            let mut program = LazyProgram::new(&names, &frame, &files, Some(main), alloc).expect("program");
+            let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "frame");
+            let mut program = crate::must_ok(LazyProgram::new(&names, &frame, &files, Some(main), alloc), "program");
             program.attach_shared(&shared);
-            let mut state = test_maker(&program, main, blaze_build::Panic::Unwind, alloc).expect("maker");
+            let mut state = crate::must_ok(test_maker(&program, main, blaze_build::Panic::Unwind, alloc), "maker");
             state.set_builder_meta(builder);
             let mut entry = Covariant::new(CapVec::new(), alloc);
             make_instance(
                 &mut program, &mut SecondCheck, &mut state, &mut CheckCount::default(), item, symbol.as_slice(), &mut entry,
             ).unwrap_or_else(|e| panic!("{label}: {e}"));
             if check_drop {
-                let i = program.fn_index(item).expect("checked function row");
-                state.core.with_bodies(item, alloc, |bodies, work| {
-                    let summary = work.poly_cache.get().0.get(&item).expect("checked poly usage");
+                let i = crate::must_some(program.fn_index(item), "checked function row");
+                crate::must_ok(state.core.with_bodies(item, alloc, |bodies, work| {
+                    let summary = crate::must_some(work.poly_cache.get().0.get(&item), "checked poly usage");
                     let usage = [summary.usage[0]];
                     assert!(usage[0].contains(ParamUse::DROP_GLUE), "{label}");
-                    let (_, args) = decode_instance(symbol.as_slice(), &mut work.ground, alloc).expect("ground instance");
-                    let ty = work.ground.view().list(args).expect("ground arguments")[0];
+                    let (_, args) = crate::must_ok(decode_instance(symbol.as_slice(), &mut work.ground, alloc), "ground instance");
+                    let ty = crate::must_ok(work.ground.view().list(args), "ground arguments")[0];
                     let asking = Asking::new(&program, i, &work.langs, bodies, &work.query_cache, &work.ref_reads);
-                    let arg = poly_arg_info(
+                    let arg = crate::must_ok(poly_arg_info(
                         ty, (usage[0].level(), true), &program, &asking.world(),
-                        &mut work.ground, &mut Layouts::new_in(alloc), alloc, &|| program.function(i).expect("checked function facts").named(),
-                    ).expect("concrete drop facts");
+                        &mut work.ground, &mut Layouts::new_in(alloc), alloc, &|| crate::must_some(program.function(i), "checked function facts").named(),
+                    ), "concrete drop facts");
                     assert!(arg.needs_drop, "{label}");
-                    let decision = evaluate_poly_dedup(item, &[arg], &usage, &mut work.ground, alloc, OptTier::Baseline)
-                        .expect("drop dedup decision");
+                    let decision = crate::must_ok(evaluate_poly_dedup(item, &[arg], &usage, &mut work.ground, alloc, OptTier::Baseline), "drop dedup decision");
                     assert!(matches!(decision, PolyDedupDecision::OptOut { reason: PolyOptOutReason::DistinctDropGlue }), "{label}");
-                }).expect("maker tables");
+                }), "maker tables");
             }
             (state.poly_stats(), state.core.work.last_poly_artifact.take())
         };
@@ -12337,9 +12345,9 @@ pub extern "C" fn main() -> i32 {
         let wf_name = instance_name(wf_key, List::EMPTY, ground.view(), alloc);
         let over_name = instance_name(over_key, List::EMPTY, ground.view(), alloc);
 
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
-        let mut lazy = LazyProgram::new(&names, &frame, &files, Some(main_key), alloc).expect("lazy");
-        let mut state = test_maker(&lazy, main_key, blaze_build::Panic::Abort, alloc).expect("state");
+        let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "frame");
+        let mut lazy = crate::must_ok(LazyProgram::new(&names, &frame, &files, Some(main_key), alloc), "lazy");
+        let mut state = crate::must_ok(test_maker(&lazy, main_key, blaze_build::Panic::Abort, alloc), "state");
         let mut typing = SecondCheck;
         let mut checks = CheckCount::default();
 
@@ -12355,12 +12363,12 @@ pub extern "C" fn main() -> i32 {
             &mut wf_entry,
         )
         .unwrap_or_else(|e| panic!("workflow `.do` make_instance failed: {e}"));
-        let view = EntryView::read(wf_entry.as_slice()).expect("emitted `.do` entry must decode");
+        let view = crate::must_ok(EntryView::read(wf_entry.as_slice()), "emitted `.do` entry must decode");
         assert!(!view.record.code().is_empty(), "emitted `.do` machine entry must contain code bytes");
 
         // 2. `#[blaze::max_state_bytes(1)]` on `over_budget` is enforced via `split_do_machine_body_bounded`.
         let mut over_entry = Covariant::new(CapVec::new(), alloc);
-        let err = make_instance(
+        let err = crate::must_err(make_instance(
             &mut lazy,
             &mut typing,
             &mut state,
@@ -12368,8 +12376,7 @@ pub extern "C" fn main() -> i32 {
             over_key,
             over_name.as_slice(),
             &mut over_entry,
-        )
-        .expect_err("over_budget `.do` workflow must fail `#[blaze::max_state_bytes(1)]`");
+        ), "over_budget `.do` workflow must fail `#[blaze::max_state_bytes(1)]`");
         match err {
             RunError::Build { error: BuildError::Malformed { what }, .. } => {
                 assert!(what.contains("max_state_bytes"), "expected max_state_bytes refusal, got: {what}");
@@ -12476,10 +12483,10 @@ pub extern "C" fn main() -> i32 {
         let work_name = instance_name(work_key, List::EMPTY, ground.view(), alloc);
 
         // Worker A: populates `fn_row_facts`, `resolve_cache`, `drop_impl_cache`, and `track_caller_cache`.
-        let frame_a = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame_a");
-        let mut lazy_a = LazyProgram::new(&names, &frame_a, &files, Some(main_key), alloc).expect("lazy_a");
+        let frame_a = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "frame_a");
+        let mut lazy_a = crate::must_ok(LazyProgram::new(&names, &frame_a, &files, Some(main_key), alloc), "lazy_a");
         lazy_a.attach_shared(&shared);
-        let mut state_a = test_maker(&lazy_a, main_key, blaze_build::Panic::Unwind, alloc).expect("state_a");
+        let mut state_a = crate::must_ok(test_maker(&lazy_a, main_key, blaze_build::Panic::Unwind, alloc), "state_a");
         use crate::front2::program::lazy::typed::TileTyping;
         use crate::run::closure::AlwaysCheck;
         let mut typing_a = TileTyping::new(AlwaysCheck, &shared, alloc);
@@ -12504,10 +12511,10 @@ pub extern "C" fn main() -> i32 {
 
         // Worker B: fresh `LazyProgram` and fresh `MakerState` sharing `shared` must hit every
         // shared cache AND emit a byte-for-byte identical entry (including exact `ReadLog` rows).
-        let frame_b = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame_b");
-        let mut lazy_b = LazyProgram::new(&names, &frame_b, &files, Some(main_key), alloc).expect("lazy_b");
+        let frame_b = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "frame_b");
+        let mut lazy_b = crate::must_ok(LazyProgram::new(&names, &frame_b, &files, Some(main_key), alloc), "lazy_b");
         lazy_b.attach_shared(&shared);
-        let mut state_b = test_maker(&lazy_b, main_key, blaze_build::Panic::Unwind, alloc).expect("state_b");
+        let mut state_b = crate::must_ok(test_maker(&lazy_b, main_key, blaze_build::Panic::Unwind, alloc), "state_b");
         let mut typing_b = TileTyping::new(AlwaysCheck, &shared, alloc);
         let mut checks_b = CheckCount::default();
         let mut entry_b = Covariant::new(CapVec::new(), alloc);
@@ -12530,8 +12537,8 @@ pub extern "C" fn main() -> i32 {
         assert!(stats_after_b.drop_impl_hits >= 1, "worker B must hit shared drop_impl_cache");
         assert!(stats_after_b.track_caller_hits >= 1, "worker B must hit shared track_caller_cache");
 
-        let view_a = EntryView::read(entry_a.as_slice()).expect("worker A entry view");
-        let view_b = EntryView::read(entry_b.as_slice()).expect("worker B entry view");
+        let view_a = crate::must_ok(EntryView::read(entry_a.as_slice()), "worker A entry view");
+        let view_b = crate::must_ok(EntryView::read(entry_b.as_slice()), "worker B entry view");
         assert!(view_a.reads_count() > 0, "entry_work must record non-empty ReadLog");
         assert_eq!(
             view_a.reads_count(),
@@ -12539,8 +12546,8 @@ pub extern "C" fn main() -> i32 {
             "shared query cache hits must preserve exact ReadLog row count (Rules 21, 25)"
         );
         for (ra, rb) in view_a.reads().zip(view_b.reads()) {
-            let (qa, aa) = ra.expect("worker A read row");
-            let (qb, ab) = rb.expect("worker B read row");
+            let (qa, aa) = crate::must_ok(ra, "worker A read row");
+            let (qb, ab) = crate::must_ok(rb, "worker B read row");
             assert_eq!(qa, qb, "shared query cache hit must record identical ReadLog question");
             assert_eq!(aa, ab, "shared query cache hit must record identical ReadLog answer");
         }
@@ -12569,12 +12576,12 @@ pub extern "C" fn main() -> i32 {
                 let table = VtableRef {
                     concrete: PTy(concrete), principal: ItemKey(13), args: List::EMPTY, slot_mask: None,
                 };
-                assert!(reach.visit_table(table, &facts).expect("shape").is_some());
-                assert!(reach.visit_table(table, &facts).expect("repeat").is_none());
+                assert!(crate::must_ok(reach.visit_table(table, &facts), "shape").is_some());
+                assert!(crate::must_ok(reach.visit_table(table, &facts), "repeat").is_none());
                 let witness = VtableRef { slot_mask: Some(1), ..table };
-                assert!(reach.visit_table(witness, &facts).expect("witness").is_some());
+                assert!(crate::must_ok(reach.visit_table(witness, &facts), "witness").is_some());
                 let other = VtableRef { args: List { start: 0, len: 1 }, ..table };
-                assert!(reach.visit_table(other, &facts).expect("other args").is_some());
+                assert!(crate::must_ok(reach.visit_table(other, &facts), "other args").is_some());
             }
             assert_eq!(queries.get(), attempt);
         }
@@ -12602,9 +12609,9 @@ pub extern "C" fn main() -> i32 {
         let table = VtableRef { concrete: PTy(0), principal: ItemKey(13), args: List::EMPTY, slot_mask: None };
         assert!(cache.table_symbol(table, ground.view(), alloc).is_err());
         assert!(cache.refs.vtables.is_empty());
-        let concrete = ground.intern(PNode::Bool).expect("bool");
-        let other = ground.intern(PNode::Char).expect("char");
-        let args = ground.intern_list(&[other]).expect("args");
+        let concrete = crate::must_ok(ground.intern(PNode::Bool), "bool");
+        let other = crate::must_ok(ground.intern(PNode::Char), "char");
+        let args = crate::must_ok(ground.intern_list(&[other]), "args");
         let table = VtableRef { concrete, ..table };
         for want in [
             table,
@@ -12613,9 +12620,9 @@ pub extern "C" fn main() -> i32 {
             VtableRef { args, ..table },
             VtableRef { slot_mask: Some(1), ..table },
         ] {
-            let expected = crate::symbols::vtable_symbol(want, ground.view(), alloc).expect("symbol");
+            let expected = crate::must_ok(crate::symbols::vtable_symbol(want, ground.view(), alloc), "symbol");
             for _ in 0..2 {
-                assert_eq!(cache.table_symbol(want, ground.view(), alloc).expect("cache"), expected);
+                assert_eq!(crate::must_ok(cache.table_symbol(want, ground.view(), alloc), "cache"), expected);
             }
         }
         assert_eq!(cache.refs.vtables.len(), 5);
@@ -12630,7 +12637,7 @@ pub extern "C" fn main() -> i32 {
         let first = super::Instance { item: ItemKey(6), args: List { start: 1, len: 2 } };
         gaps.record_untabled(row, first, CalleeGap::VtableWord);
         gaps.record_untabled(row, super::Instance { item: row, args: List::EMPTY }, CalleeGap::NotTabled);
-        let missing = gaps.untabled.pop().expect("missing row");
+        let missing = crate::must_some(gaps.untabled.pop(), "missing row");
         assert_eq!(missing.key, row);
         assert_eq!(missing.callee, first);
         assert_eq!(missing.gap, CalleeGap::VtableWord);
@@ -12812,10 +12819,10 @@ pub extern "C" fn main() -> i32 {
             let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve: {e}"));
             let main_key = test_item_key(&names, alloc, "main", Namespace::Values);
 
-            let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
-            let mut lazy = LazyProgram::new(&names, &frame, &files, Some(main_key), alloc).expect("lazy");
-            let drop_glue_key = lazy.fn_lang(FnLang::DropInPlace).expect("drop_glue lang item");
-            let mut state = test_maker(&lazy, main_key, blaze_build::Panic::Unwind, alloc).expect("state");
+            let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "frame");
+            let mut lazy = crate::must_ok(LazyProgram::new(&names, &frame, &files, Some(main_key), alloc), "lazy");
+            let drop_glue_key = crate::must_some(lazy.fn_lang(FnLang::DropInPlace), "drop_glue lang item");
+            let mut state = crate::must_ok(test_maker(&lazy, main_key, blaze_build::Panic::Unwind, alloc), "state");
             let mut typing = SecondCheck;
             let mut checks = CheckCount::default();
 
@@ -12831,10 +12838,10 @@ pub extern "C" fn main() -> i32 {
                 let mut entry = Covariant::new(CapVec::new(), alloc);
                 make_instance(&mut lazy, &mut typing, &mut state, &mut checks, tabled, walk.name(row), &mut entry)
                     .unwrap_or_else(|e| panic!("make_instance row {row}: {e}"));
-                let view = EntryView::read(entry.as_slice()).expect("EntryView");
-                let declared = declared_instances(&view, alloc).expect("each_declared");
+                let view = crate::must_ok(EntryView::read(entry.as_slice()), "EntryView");
+                let declared = crate::must_ok(declared_instances(&view, alloc), "each_declared");
                 for decl in declared.iter() {
-                    walk.root::<&str>((decl.tabled, decl.name), 128).expect("walk.root");
+                    crate::must_ok(walk.root::<&str>((decl.tabled, decl.name), 128), "walk.root");
                 }
                 row += 1;
             }
@@ -12977,10 +12984,10 @@ pub extern "C" fn main() -> i32 {
 
         let shared: SharedLazyFrontHandle =
             SharedLazyFrontHandle::new_in(SharedLazyFront::new_in(shared_alloc), shared_alloc);
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
-        let mut lazy = LazyProgram::new(&names, &frame, &files, Some(main_key), alloc).expect("lazy");
+        let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "frame");
+        let mut lazy = crate::must_ok(LazyProgram::new(&names, &frame, &files, Some(main_key), alloc), "lazy");
         lazy.attach_shared(&shared);
-        let mut state = test_maker(&lazy, main_key, blaze_build::Panic::Unwind, alloc).expect("state");
+        let mut state = crate::must_ok(test_maker(&lazy, main_key, blaze_build::Panic::Unwind, alloc), "state");
         let mut typing = SecondCheck;
         let mut checks = CheckCount::default();
 
@@ -13002,10 +13009,10 @@ pub extern "C" fn main() -> i32 {
             let mut entry = Covariant::new(CapVec::new(), alloc);
             make_instance(&mut lazy, &mut typing, &mut state, &mut checks, tabled, walk.name(row), &mut entry)
                 .unwrap_or_else(|e| panic!("make_instance row {row}: {e}"));
-            let view = EntryView::read(entry.as_slice()).expect("EntryView");
-            let declared = declared_instances(&view, alloc).expect("each_declared");
+            let view = crate::must_ok(EntryView::read(entry.as_slice()), "EntryView");
+            let declared = crate::must_ok(declared_instances(&view, alloc), "each_declared");
             for decl in declared.iter() {
-                walk.root::<&str>((decl.tabled, decl.name), 128).expect("walk.root");
+                crate::must_ok(walk.root::<&str>((decl.tabled, decl.name), 128), "walk.root");
             }
             row += 1;
         }
@@ -13242,10 +13249,10 @@ pub extern "C" fn main() -> i32 {
             SharedLazyFrontHandle::new_in(SharedLazyFront::new_in(shared_alloc), shared_alloc);
 
         let run_walk = |shared_handle: &SharedLazyFrontHandle| {
-            let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
-            let mut lazy = LazyProgram::new(&names, &frame, &files, Some(main_key), alloc).expect("lazy");
+            let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "frame");
+            let mut lazy = crate::must_ok(LazyProgram::new(&names, &frame, &files, Some(main_key), alloc), "lazy");
             lazy.attach_shared(shared_handle);
-            let mut state = test_maker(&lazy, main_key, blaze_build::Panic::Unwind, alloc).expect("state");
+            let mut state = crate::must_ok(test_maker(&lazy, main_key, blaze_build::Panic::Unwind, alloc), "state");
             let mut typing = SecondCheck;
             let mut checks = CheckCount::default();
 
@@ -13271,10 +13278,10 @@ pub extern "C" fn main() -> i32 {
                         *counts_by_path.entry(leaf).or_insert(0) += 1;
                     }
                 }
-                let view = EntryView::read(entry.as_slice()).expect("EntryView");
-                let declared = declared_instances(&view, alloc).expect("each_declared");
+                let view = crate::must_ok(EntryView::read(entry.as_slice()), "EntryView");
+                let declared = crate::must_ok(declared_instances(&view, alloc), "each_declared");
                 for decl in declared.iter() {
-                    walk.root::<&str>((decl.tabled, decl.name), 256).expect("walk.root");
+                    crate::must_ok(walk.root::<&str>((decl.tabled, decl.name), 256), "walk.root");
                 }
                 row += 1;
             }
@@ -13435,7 +13442,7 @@ pub extern "C" fn main() -> i32 {
         let wide_key = value_key("wide_i128");
         let loop_key = value_key("sum_loop");
 
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
+        let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "frame");
         let mut lazy = LazyProgram::new(&names, &frame, &files, Some(main_key), alloc)
             .unwrap_or_else(|e| panic!("lazy: {e}"));
         let isa = TEST_ISA;
@@ -13519,7 +13526,7 @@ pub extern "C" fn main() -> i32 {
             assert_eq!(after.air_direct_stream_hits, before.air_direct_stream_hits);
             assert_eq!(after.verified_func_materializations, before.verified_func_materializations + 1);
             assert!(after.func_sink_op_block_allocs > before.func_sink_op_block_allocs);
-            out.expect("BuiltLir produced")
+            crate::must_some(out, "BuiltLir produced")
         };
 
         let lir_arith = build_fn_lir(arith_key);
@@ -13533,43 +13540,34 @@ pub extern "C" fn main() -> i32 {
                 | blaze_tier::Machine::CRC32 | blaze_tier::Machine::SHA2,
         };
 
-        let vf_arith = blaze_lir::VerifiedFunc::new(lir_arith.func).expect("verify arith");
-        let (dir_arith, _, _) = try_emit_direct_fast_isel_a64(
+        let vf_arith = crate::must_ok(blaze_lir::VerifiedFunc::new(lir_arith.func), "verify arith");
+        let (dir_arith, _, _) = crate::must_some(crate::must_ok(try_emit_direct_fast_isel_a64(
             vf_arith.verified(), &empty_names, &lir_arith.traps, machine, blaze_emit::CallMode::GotSlot, None, false, &[], false, alloc,
-        )
-        .expect("direct arith ok")
-        .expect("arith_mix must hit DirectFastIselSink");
+        ), "direct arith ok"), "arith_mix must hit DirectFastIselSink");
         // The independent blaze_tier::record::encode oracle writes to a stored allocator vector.
         let mut materialized_arith = crate::code_records::EncodedRecord::new_in(alloc);
-        let sealed = blaze_tier::record::seal(dir_arith).expect("seal arith");
+        let sealed = crate::must_ok(blaze_tier::record::seal(dir_arith), "seal arith");
         blaze_tier::record::encode(&sealed, &mut materialized_arith);
         assert_eq!(streamed_arith.as_slice(), materialized_arith.as_slice());
-        let (ref_arith, _, _) = blaze_emit::emit_opt_record_measured(
+        let (ref_arith, _, _) = crate::must_ok(blaze_emit::emit_opt_record_measured(
             vf_arith.verified(), &empty_names, &blaze_emit::RoutinePlaces::NONE, isa, &lir_arith.traps, alloc,
-        )
-        .expect("ref arith ok");
+        ), "ref arith ok");
 
-        let vf_struct = blaze_lir::VerifiedFunc::new(lir_struct.func).expect("verify struct");
-        let (dir_struct, _, _) = try_emit_direct_fast_isel_a64(
+        let vf_struct = crate::must_ok(blaze_lir::VerifiedFunc::new(lir_struct.func), "verify struct");
+        let (dir_struct, _, _) = crate::must_some(crate::must_ok(try_emit_direct_fast_isel_a64(
             vf_struct.verified(), &empty_names, &lir_struct.traps, machine, blaze_emit::CallMode::GotSlot, None, false, &[], false, alloc,
-        )
-        .expect("direct struct ok")
-        .expect("struct_fold must hit DirectFastIselSink");
-        let (ref_struct, _, _) = blaze_emit::emit_opt_record_measured(
+        ), "direct struct ok"), "struct_fold must hit DirectFastIselSink");
+        let (ref_struct, _, _) = crate::must_ok(blaze_emit::emit_opt_record_measured(
             vf_struct.verified(), &empty_names, &blaze_emit::RoutinePlaces::NONE, isa, &lir_struct.traps, alloc,
-        )
-        .expect("ref struct ok");
+        ), "ref struct ok");
 
-        let vf_float = blaze_lir::VerifiedFunc::new(lir_float.func).expect("verify float");
-        let (dir_float, _, _) = try_emit_direct_fast_isel_a64(
+        let vf_float = crate::must_ok(blaze_lir::VerifiedFunc::new(lir_float.func), "verify float");
+        let (dir_float, _, _) = crate::must_some(crate::must_ok(try_emit_direct_fast_isel_a64(
             vf_float.verified(), &empty_names, &lir_float.traps, machine, blaze_emit::CallMode::GotSlot, None, false, &[], false, alloc,
-        )
-        .expect("direct float ok")
-        .expect("float_blend must hit DirectFastIselSink");
-        let (ref_float, _, _) = blaze_emit::emit_opt_record_measured(
+        ), "direct float ok"), "float_blend must hit DirectFastIselSink");
+        let (ref_float, _, _) = crate::must_ok(blaze_emit::emit_opt_record_measured(
             vf_float.verified(), &empty_names, &blaze_emit::RoutinePlaces::NONE, isa, &lir_float.traps, alloc,
-        )
-        .expect("ref float ok");
+        ), "ref float ok");
 
         // Check the emitted ARM64 records even on hosts that cannot execute them.
         assert!(!ref_arith.code.is_empty(), "empty arithmetic reference");
@@ -13584,25 +13582,25 @@ pub extern "C" fn main() -> i32 {
         // return only scalars, with the AArch64 C register assignments of the
         // function types below. Each mapping stays live through its calls.
         unsafe {
-            let arith_code = blaze_tier::record::read(&streamed_arith).expect("read streamed arith");
-            let e_dir_a = blaze_launch_rt::exec::Executable::new(arith_code.code(), 0).expect("map streamed arith");
-            let e_ref_a = blaze_launch_rt::exec::Executable::new(&ref_arith.code, 0).expect("map ref arith");
+            let arith_code = crate::must_ok(blaze_tier::record::read(&streamed_arith), "read streamed arith");
+            let e_dir_a = crate::must_ok(blaze_launch_rt::exec::Executable::new(arith_code.code(), 0), "map streamed arith");
+            let e_ref_a = crate::must_ok(blaze_launch_rt::exec::Executable::new(&ref_arith.code, 0), "map ref arith");
             let f_dir_a: extern "C" fn(i64, i64, i64) -> i64 = e_dir_a.as_fn();
             let f_ref_a: extern "C" fn(i64, i64, i64) -> i64 = e_ref_a.as_fn();
             for &(a, b, c) in &[(0, 0, 0), (13, 99, 5), (-77, 12, 999), (1234567, -89, 3)] {
                 assert_eq!(f_dir_a(a, b, c), f_ref_a(a, b, c), "arith_mix mismatch for ({a}, {b}, {c})");
             }
 
-            let e_dir_s = blaze_launch_rt::exec::Executable::new(&dir_struct.code, 0).expect("map dir struct");
-            let e_ref_s = blaze_launch_rt::exec::Executable::new(&ref_struct.code, 0).expect("map ref struct");
+            let e_dir_s = crate::must_ok(blaze_launch_rt::exec::Executable::new(&dir_struct.code, 0), "map dir struct");
+            let e_ref_s = crate::must_ok(blaze_launch_rt::exec::Executable::new(&ref_struct.code, 0), "map ref struct");
             let f_dir_s: extern "C" fn(i64, i32, i64) -> i64 = e_dir_s.as_fn();
             let f_ref_s: extern "C" fn(i64, i32, i64) -> i64 = e_ref_s.as_fn();
             for &(a, b, c) in &[(10, 20, 30), (-5, i32::MAX, 100), (0, -1, 0)] {
                 assert_eq!(f_dir_s(a, b, c), f_ref_s(a, b, c), "struct_fold mismatch for ({a}, {b}, {c})");
             }
 
-            let e_dir_f = blaze_launch_rt::exec::Executable::new(&dir_float.code, 0).expect("map dir float");
-            let e_ref_f = blaze_launch_rt::exec::Executable::new(&ref_float.code, 0).expect("map ref float");
+            let e_dir_f = crate::must_ok(blaze_launch_rt::exec::Executable::new(&dir_float.code, 0), "map dir float");
+            let e_ref_f = crate::must_ok(blaze_launch_rt::exec::Executable::new(&ref_float.code, 0), "map ref float");
             let f_dir_f: extern "C" fn(f64, f64, f64) -> f64 = e_dir_f.as_fn();
             let f_ref_f: extern "C" fn(f64, f64, f64) -> f64 = e_ref_f.as_fn();
             for &(x, y, z) in &[(2.5, 4.0, 1.0), (-3.0, 2.0, 10.0), (0.0, 5.5, -1.25)] {

@@ -17,6 +17,7 @@
 //! The site a code record holds is (item, byte in the item's text, shown file): an edit above
 //! the item moves the line, read from today's text (`cold_position`), and no record.
 
+use crate::test_assert::Must;
 use blaze_build::{OverflowChecks, Panic};
 use blaze_id::ItemKey as LibKey;
 use blaze_ladder::crates::{Inputs, Toolchain};
@@ -73,7 +74,7 @@ impl<'a> Load<'a> for Kept<'a> {
             (&[][..], &[][..])
         } else {
             blaze_scope::expansion_origins::split(bytes)
-                .expect("the fixture expansion's origin column")
+                .must("the fixture expansion's origin column")
         };
         Some(LoadedExpansion { text: row.1, origins: Some(origins) })
     }
@@ -88,11 +89,11 @@ fn keep<'a>(names: &Names<'_>, frame: &'a Frame, alloc: blaze_own::Alloc<'a>) ->
             KeptCrate {
                 key: c.key,
                 names: aligned(
-                    &names_record::encode(blaze_own::testing::arena(), c).expect("names record"),
+                    &names_record::encode(blaze_own::testing::arena(), c).must("names record"),
                     blaze_own::testing::bump(),
                 ),
                 items: aligned(
-                    &items_record::encode_with(c, names, alloc).expect("items record"),
+                    &items_record::encode_with(c, names, alloc).must("items record"),
                     blaze_own::testing::bump(),
                 ),
                 path: frame.alloc_str(file.package.as_str()),
@@ -123,7 +124,7 @@ fn on_checker_stack<R: Send + 'static>(run: impl FnOnce() -> R + Send + 'static)
     match std::thread::Builder::new()
         .stack_size(256 << 20)
         .spawn(run)
-        .expect("fixture thread")
+        .must("fixture thread")
         .join()
     {
         Ok(result) => result,
@@ -167,7 +168,7 @@ fn with_programs_kept<R: Send + 'static>(
 ) -> R {
     let run = move || {
         let frame: &'static Frame = Box::leak(Box::new(
-            Frame::new(blaze_mem::tag::Tag::Infer).expect("the fixture's frame"),
+            Frame::new(blaze_mem::tag::Tag::Infer).must("the fixture's frame"),
         ));
         let erased: &'static Erased<&'static Frame> = frame.alloc(Erased::new(frame));
         let a = erased.handle();
@@ -183,7 +184,7 @@ fn with_programs_kept<R: Send + 'static>(
             .unwrap_or_else(|e| panic!("fixture names: {e}"));
         let whole = Front2Program::new(&names, frame, &files, a)
             .unwrap_or_else(|e| panic!("whole program: {e}"));
-        let entry = whole.function(whole.entry().expect("the fixture exports main")).expect("indexed function row").key;
+        let entry = whole.function(whole.entry().must("the fixture exports main")).must("indexed function row").key;
         let c = names.krate(0);
         let kept = keep(&names, frame, a);
         let kept: &Kept<'_> =
@@ -197,7 +198,7 @@ fn with_programs_kept<R: Send + 'static>(
             .unwrap_or_else(|e| panic!("lazy entry: {e}"));
         lazy.check_one(entry)
             .unwrap_or_else(|e| panic!("checking main: {e}"))
-            .expect("main has a body");
+            .must("main has a body");
         let result = inspect(&names, &whole, &mut lazy);
         assert!(records.errors().is_empty(), "fixture record reads: {:?}", records.errors());
         result
@@ -214,7 +215,7 @@ fn cold_position(
     offset: u32,
 ) -> Result<(u32, u32), PositionGap> {
     let frame = Box::leak(Box::new(
-        Frame::new(blaze_mem::tag::Tag::Infer).expect("records reader's frame"),
+        Frame::new(blaze_mem::tag::Tag::Infer).must("records reader's frame"),
     ));
     let erased = frame.alloc(Erased::new(&*frame));
     let a = erased.handle();
@@ -247,9 +248,9 @@ macro_rules! Other { derive() ($($t:tt)*) => {}; }
 /// stands once in `text`.
 fn line_col(text: &str, written: &str) -> (u32, u32) {
     assert_eq!(text.matches(written).count(), 1, "`{written}` stands once in the fixture");
-    let prefix = &text[..text.find(written).expect("written in the fixture")];
-    let line = 1 + u32::try_from(prefix.bytes().filter(|&b| b == b'\n').count()).expect("source position");
-    let col = 1 + u32::try_from(prefix.rsplit('\n').next().expect("a line").chars().count()).expect("source position");
+    let prefix = &text[..text.find(written).must("written in the fixture")];
+    let line = 1 + u32::try_from(prefix.bytes().filter(|&b| b == b'\n').count()).must("source position");
+    let col = 1 + u32::try_from(prefix.rsplit('\n').next().must("a line").chars().count()).must("source position");
     (line, col)
 }
 
@@ -276,7 +277,7 @@ fn check_expansion_site_calling(
         "{SITE_HEAD}{decls}\n#[unsafe(no_mangle)] pub extern \"C\" fn main() -> i32 {{ {call} as i32 }}"
     );
     let mut moved = text.clone();
-    moved.insert_str(text.find(insert_before).expect("edit anchor"), "\n\n\n");
+    moved.insert_str(text.find(insert_before).must("edit anchor"), "\n\n\n");
     let text: &'static str = Box::leak(text.into_boxed_str());
     let moved: &'static str = Box::leak(moved.into_boxed_str());
     let expected = line_col(text, site);
@@ -289,20 +290,20 @@ fn check_expansion_site_calling(
     assert_eq!((moved_line, moved_col), (expected.0 + 3, expected.1));
     let saved = with_programs(text, move |names, whole, lazy| {
         let mut owners = (0..whole.fn_count())
-            .map(|i| whole.function(i).expect("indexed function row"))
+            .map(|i| whole.function(i).must("indexed function row"))
             .filter(|f| f.body.is_some() && f.path.rsplit("::").next() == Some("sample"));
-        let body = owners.next().expect("the expansion's `sample` has a live body");
+        let body = owners.next().must("the expansion's `sample` has a live body");
         assert!(owners.next().is_none(), "one `sample`");
         let key = body.key;
-        lazy.check_one(key).expect("check `sample`").expect("`sample` has a body");
+        lazy.check_one(key).must("check `sample`").must("`sample` has a body");
         let site_in = |label: &str, front: &dyn FrontEnd| {
-            let row = front.function(front.fn_index(key).expect("owner row")).expect("indexed function row");
-            let exprs = &row.body.expect("live caller").0.exprs;
+            let row = front.function(front.fn_index(key).must("owner row")).must("indexed function row");
+            let exprs = &row.body.must("live caller").0.exprs;
             let mut calls =
                 exprs.iter().enumerate().filter(|(_, e)| matches!(e, Expr::Call { .. }));
-            let (i, _) = calls.next().expect("the call of `tracked`");
+            let (i, _) = calls.next().must("the call of `tracked`");
             assert!(calls.next().is_none(), "only the call of `tracked` is in `sample`");
-            let s = front.caller_site(row.key, ExprId(u32::try_from(i).expect("ExprId index"))).unwrap_or_else(|gap| {
+            let s = front.caller_site(row.key, ExprId(u32::try_from(i).must("ExprId index"))).unwrap_or_else(|gap| {
                 panic!("{label}: the call in `sample` has no source site: {gap}")
             });
             assert!(s.file.ends_with(ROOT), "{label}: shown path {}", s.file);
@@ -313,7 +314,7 @@ fn check_expansion_site_calling(
         };
         let saved = site_in("records", &*lazy);
         assert_eq!(site_in("whole", whole), saved, "both fronts seal one site");
-        let named = lazy.item_named(key).expect("`sample` has a path");
+        let named = lazy.item_named(key).must("`sample` has a path");
         assert!(
             named.ends_with("::sample") && !named.contains("__blaze_block"),
             "shown with no block module: {named}"
@@ -328,22 +329,22 @@ fn check_expansion_site_calling(
     // A build after the edit seals the very same site: the record holds no line.
     let again = with_programs(moved, move |_, whole, lazy| {
         let key = (0..whole.fn_count())
-            .map(|i| whole.function(i).expect("indexed function row"))
+            .map(|i| whole.function(i).must("indexed function row"))
             .find(|f| f.body.is_some() && f.path.rsplit("::").next() == Some("sample"))
-            .expect("`sample`")
+            .must("`sample`")
             .key;
-        lazy.check_one(key).expect("check `sample`").expect("`sample` has a body");
-        let row = lazy.function(lazy.fn_index(key).expect("owner row")).expect("indexed function row");
+        lazy.check_one(key).must("check `sample`").must("`sample` has a body");
+        let row = lazy.function(lazy.fn_index(key).must("owner row")).must("indexed function row");
         let (i, _) = row
             .body
-            .expect("live caller")
+            .must("live caller")
             .0
             .exprs
             .iter()
             .enumerate()
             .find(|(_, e)| matches!(e, Expr::Call { .. }))
-            .expect("the call");
-        let s = lazy.caller_site(row.key, ExprId(u32::try_from(i).expect("ExprId index"))).expect("the moved call's site");
+            .must("the call");
+        let s = lazy.caller_site(row.key, ExprId(u32::try_from(i).must("ExprId index"))).must("the moved call's site");
         assert_eq!(lazy.source_position(s.item, s.offset), Ok((moved_line, moved_col)));
         (s.file.to_owned(), s.item, s.offset)
     });
@@ -521,23 +522,23 @@ fn a_cfg_attr_attribute_after_a_derive_and_helper_skips_the_keep_stage() {
     let (moved_line, moved_col) = line_col(MOVED, "add_tests(rlp))]");
     with_programs(TEXT, move |names, whole, lazy| {
         let key = (0..whole.fn_count())
-            .map(|i| whole.function(i).expect("indexed function row"))
+            .map(|i| whole.function(i).must("indexed function row"))
             .find(|f| f.body.is_some() && f.path.rsplit("::").next() == Some("sample"))
-            .expect("`sample`")
+            .must("`sample`")
             .key;
-        lazy.check_one(key).expect("check `sample`").expect("`sample` has a body");
+        lazy.check_one(key).must("check `sample`").must("`sample` has a body");
         for (label, front) in [("whole", whole as &dyn FrontEnd), ("records", &*lazy)] {
-            let row = front.function(front.fn_index(key).expect("owner row")).expect("indexed function row");
+            let row = front.function(front.fn_index(key).must("owner row")).must("indexed function row");
             let (i, _) = row
                 .body
-                .expect("live caller")
+                .must("live caller")
                 .0
                 .exprs
                 .iter()
                 .enumerate()
                 .find(|(_, e)| matches!(e, Expr::Call { .. }))
-                .expect("the call of `tracked`");
-            let site = front.caller_site(row.key, ExprId(u32::try_from(i).expect("ExprId index"))).unwrap_or_else(|gap| {
+                .must("the call of `tracked`");
+            let site = front.caller_site(row.key, ExprId(u32::try_from(i).must("ExprId index"))).unwrap_or_else(|gap| {
                 panic!("{label}: `sample` through keep stage has no site: {gap}")
             });
             let pos = front.source_position(site.item, site.offset);
@@ -663,7 +664,7 @@ fn an_expansion_record_without_a_call_part_is_a_typed_answer_and_no_records_erro
     let text = no_call_part_text();
     on_checker_stack(move || {
         let frame: &'static Frame = Box::leak(Box::new(
-            Frame::new(blaze_mem::tag::Tag::Infer).expect("the fixture's frame"),
+            Frame::new(blaze_mem::tag::Tag::Infer).must("the fixture's frame"),
         ));
         let erased: &'static Erased<&'static Frame> = frame.alloc(Erased::new(frame));
         let a = erased.handle();
@@ -731,24 +732,24 @@ fn a_body_written_by_an_expansion_without_a_call_part_is_made_and_only_its_locat
     let site = |drop| {
         with_programs_kept(text, drop, |_, whole, lazy| {
             let key = (0..whole.fn_count())
-                .map(|i| whole.function(i).expect("indexed function row"))
+                .map(|i| whole.function(i).must("indexed function row"))
                 .find(|f| f.body.is_some() && f.path.rsplit("::").next() == Some("sample"))
-                .expect("`sample`")
+                .must("`sample`")
                 .key;
             lazy.check_one(key)
-                .expect("`sample` is checked without the call part")
-                .expect("`sample` has a body");
-            let row = lazy.function(lazy.fn_index(key).expect("owner row")).expect("indexed function row");
+                .must("`sample` is checked without the call part")
+                .must("`sample` has a body");
+            let row = lazy.function(lazy.fn_index(key).must("owner row")).must("indexed function row");
             let (i, _) = row
                 .body
-                .expect("live caller")
+                .must("live caller")
                 .0
                 .exprs
                 .iter()
                 .enumerate()
                 .find(|(_, e)| matches!(e, Expr::Call { .. }))
-                .expect("the call");
-            lazy.caller_site(row.key, ExprId(u32::try_from(i).expect("ExprId index")))
+                .must("the call");
+            lazy.caller_site(row.key, ExprId(u32::try_from(i).must("ExprId index")))
                 .ok()
                 .map(|s| lazy.source_position(s.item, s.offset))
         })
@@ -1018,27 +1019,27 @@ fn caller_site_at_resolves_members_and_locals_via_cold_records() {
         for (fn_name, expected_written, is_member) in cases {
             let expected = line_col(text, expected_written);
             let row = (0..whole.fn_count())
-                .map(|i| whole.function(i).expect("indexed function row"))
+                .map(|i| whole.function(i).must("indexed function row"))
                 .find(|f| f.body.is_some() && f.path.rsplit("::").next() == Some(fn_name))
                 .unwrap_or_else(|| panic!("missing `{fn_name}` in whole program"));
             let key = row.key;
             lazy.check_one(key)
                 .unwrap_or_else(|e| panic!("check `{fn_name}`: {e:?}"))
                 .unwrap_or_else(|| panic!("`{fn_name}` has no body"));
-            let lazy_row = lazy.function(lazy.fn_index(key).expect("lazy row")).expect("indexed function row");
-            let (body_view, _) = lazy_row.body.expect("live body");
+            let lazy_row = lazy.function(lazy.fn_index(key).must("lazy row")).must("indexed function row");
+            let (body_view, _) = lazy_row.body.must("live body");
             let (call_idx, _) = body_view
                 .exprs
                 .iter()
                 .enumerate()
                 .find(|(_, e)| matches!(e, Expr::Call { .. }))
                 .unwrap_or_else(|| panic!("no call in `{fn_name}`"));
-            let expr = ExprId(u32::try_from(call_idx).expect("ExprId index"));
+            let expr = ExprId(u32::try_from(call_idx).must("ExprId index"));
             let span_lo = body_view.expr_ranges[call_idx].start;
 
-            let by_expr_lazy = lazy.caller_site(key, expr).expect("lazy caller_site");
-            let by_off_lazy = lazy.caller_site_at(key, span_lo).expect("lazy caller_site_at");
-            let by_off_whole = whole.caller_site_at(key, span_lo).expect("whole caller_site_at");
+            let by_expr_lazy = lazy.caller_site(key, expr).must("lazy caller_site");
+            let by_off_lazy = lazy.caller_site_at(key, span_lo).must("lazy caller_site_at");
+            let by_off_whole = whole.caller_site_at(key, span_lo).must("whole caller_site_at");
 
             assert_eq!(
                 by_off_lazy, by_expr_lazy,

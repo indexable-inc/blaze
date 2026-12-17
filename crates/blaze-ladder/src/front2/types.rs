@@ -1646,7 +1646,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                     }
                     match found.as_slice() {
                         &[(owner, _)] => self.gat_const_want(owner, name, index, r, shown),
-                        [] => Err(Why::Program(blaze_own::format_in!(tys.alloc(), "{shown} names no associated type of the trait, its supertraits or a bound on `Self` in scope").as_str().into(), r)),
+                        [] => Err(Why::Program(crate::format_covariant(tys.alloc(), format_args!("{shown} names no associated type of the trait, its supertraits or a bound on `Self` in scope")).as_str().into(), r)),
                         many => {
                             let traits = many.iter().map(|&(t, _)| t).collect();
                             Err(Why::AssocAmbiguous(shown.into(), traits, r))
@@ -1655,7 +1655,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                 }
                 SelfTy::Ty(_, Some((tr, args))) => match self.assoc_owner(tys, tr, args, name, r, shown)? {
                     Some((owner, _)) => self.gat_const_want(owner, name, index, r, shown),
-                    None => Err(Why::Program(blaze_own::format_in!(tys.alloc(), "{shown} names no associated type of the trait or its supertraits").as_str().into(), r)),
+                    None => Err(Why::Program(crate::format_covariant(tys.alloc(), format_args!("{shown} names no associated type of the trait or its supertraits")).as_str().into(), r)),
                 },
                 SelfTy::Ty(_, None) => Err(Why::Unsupported("type or const arguments on an inherent associated type", r)),
                 SelfTy::None => Err(Why::Unsupported(SELF_HERE, r)),
@@ -1663,10 +1663,10 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
             ConstTarget::TraitAssoc { trait_path, name, shown } => {
                 let (tabs, ttexts, _, tr_r) = path_texts(v, trait_path)?;
                 let Bounded::Trait(tr) = self.bound_target(env, v, trait_path, tabs, &ttexts, tr_r)? else {
-                    return Err(Why::Program(blaze_own::format_in!(tys.alloc(), "`{shown}`: trait alias stands for bounds, not one trait").as_str().into(), tr_r));
+                    return Err(Why::Program(crate::format_covariant(tys.alloc(), format_args!("`{shown}`: trait alias stands for bounds, not one trait")).as_str().into(), tr_r));
                 };
                 let Some(owner) = self.assoc_owner_key(tr, name, r, shown, tys.alloc())? else {
-                    return Err(Why::Program(blaze_own::format_in!(tys.alloc(), "`{shown}` names no associated type of the trait").as_str().into(), r));
+                    return Err(Why::Program(crate::format_covariant(tys.alloc(), format_args!("`{shown}` names no associated type of the trait")).as_str().into(), r));
                 };
                 self.gat_const_want(owner, name, index, r, shown)
             }
@@ -1690,7 +1690,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
             with alloc = alloc { seen.push(t); }
             if self.heads.trait_has_assoc(t, name).ok_or(Why::Need(t))? {
                 match found {
-                    Some(prev) if prev != t => return Err(Why::Program(blaze_own::format_in!(alloc, "`{shown}` is ambiguous: two supertraits declare it").as_str().into(), r)),
+                    Some(prev) if prev != t => return Err(Why::Program(crate::format_covariant(alloc, format_args!("`{shown}` is ambiguous: two supertraits declare it")).as_str().into(), r)),
                     None | Some(_) => found = Some(t),
                 }
                 continue;
@@ -2376,7 +2376,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
             if self.allows_bare_trait_object_at(env, v, p, r)? {
                 return self.bare_dyn_ty(tys, v, p, segs, found.key, found.kind == Kind::TraitAlias, kids, r);
             }
-            let msg = blaze_own::format_in!(tys.alloc(), "`{shown}` is not a type (trait objects without `dyn` are invalid since Rust 2021: E0782)");
+            let msg = crate::format_covariant(tys.alloc(), format_args!("`{shown}` is not a type (trait objects without `dyn` are invalid since Rust 2021: E0782)"));
             return Err(Why::Program(msg.as_str().into(), r));
         }
         if segs.last().is_some_and(|s| s.parenthesized) {
@@ -2646,7 +2646,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
         let want = usize::try_from(head.generics).unwrap_or(0).saturating_sub(1);
         let alloc = tys.alloc();
         let wrong_arity = || {
-            let msg = blaze_own::format_in!(alloc, "a trait alias written with {} type arguments; it takes {want}", given.len());
+            let msg = crate::format_covariant(alloc, format_args!("a trait alias written with {} type arguments; it takes {want}", given.len()));
             Why::Program(msg.as_str().into(), r)
         };
         if given.len() == want {
@@ -8193,7 +8193,10 @@ fn arg_slots<'p>(
 
 #[cfg(test)]
 mod const_tests {
-    use super::*;
+    use super::{
+        Alloc, Bounds, Builder, Env, LibKey, NamesSource, Ns, PNode, Paths, PortableTys, Range,
+        SelfTy, Why, literal_value, tc,
+    };
     use blaze_ids::ContentId;
 
     #[derive(Clone, Copy)]
@@ -8287,12 +8290,12 @@ mod const_tests {
     fn named_constant_requires_its_evaluated_type() {
         use crate::front2::tables::head_tests::{a, world_of};
         let (names, _, _) = world_of("#![no_std]\npub const N: u8 = 3;\npub const LEN: usize = 3;\n");
-        let module = NamesSource::root_module(names, 0).expect("app");
+        let module = crate::must_some(NamesSource::root_module(names, 0), "app");
         let alloc = a();
         let mut tys = PortableTys::new_in(alloc);
         let usize_node = PNode::Uint(tc::UintTy::Usize);
         let u8_node = PNode::Uint(tc::UintTy::U8);
-        let usize_ty = tys.intern(usize_node).expect("usize");
+        let usize_ty = crate::must_ok(tys.intern(usize_node), "usize");
         let env = Env {
             module, params: &[], bounds: Bounds::Done(&[]),
             self_: SelfTy::None, self_assoc: &[], anon: &[], consts: &[], body: None,
@@ -8301,8 +8304,8 @@ mod const_tests {
         // Same bits for every declaration, including `const N: u8 = 3` in [u8; N].
         for (actual, expected) in [
             (Some(u8_node), usize_ty),
-            (Some(u8_node), tys.intern(PNode::Uint(tc::UintTy::U16)).expect("u16")),
-            (Some(u8_node), tys.intern(PNode::Int(tc::IntTy::I8)).expect("i8")),
+            (Some(u8_node), crate::must_ok(tys.intern(PNode::Uint(tc::UintTy::U16)), "u16")),
+            (Some(u8_node), crate::must_ok(tys.intern(PNode::Int(tc::IntTy::I8)), "i8")),
             (Some(PNode::Str), usize_ty),
             (None, usize_ty),
             (Some(usize_node), usize_ty),
@@ -8310,7 +8313,7 @@ mod const_tests {
             let mut heads = super::super::heads::Maps::new_in(alloc);
             let name = if actual == Some(usize_node) { "LEN" } else { "N" };
             let resolver = Paths { names };
-            let key = resolver.path(module, false, &[name], Ns::Value).expect("constant").key;
+            let key = crate::must_ok(resolver.path(module, false, &[name], Ns::Value), "constant").key;
             heads.file_bits_with_ty(key, 3, actual);
             let builder = Builder {
                 resolver, heads: &heads, marks: None, owner: None,
@@ -8318,9 +8321,9 @@ mod const_tests {
             };
             let value = builder.const_term(&mut tys, &env, name, r, &|_| Ok(expected));
             if actual == Some(usize_node) {
-                let term = value.expect("const LEN: usize = 3");
+                let term = crate::must_ok(value, "const LEN: usize = 3");
                 assert_eq!(tys.view().get(term), Some(&PNode::ConstValue { ty: usize_ty, bits: 3 }));
-                assert_eq!(builder.array_len(&env, name, r).expect("usize length"), 3);
+                assert_eq!(crate::must_ok(builder.array_len(&env, name, r), "usize length"), 3);
             } else if matches!(actual, None | Some(PNode::Str)) {
                 assert!(matches!(value, Err(Why::ConstPath(..))));
             } else {
@@ -8334,39 +8337,39 @@ mod const_tests {
     fn literal_value_refuses_missing_target_pointer_width_and_enforces_32_bit_overflow() {
         let alloc = blaze_own::testing::heap().alloc();
         let mut tys = PortableTys::new_in(alloc);
-        let usize_ty = tys.intern(PNode::Uint(tc::UintTy::Usize)).expect("usize");
-        let u8_ty = tys.intern(PNode::Uint(tc::UintTy::U8)).expect("u8");
+        let usize_ty = crate::must_ok(tys.intern(PNode::Uint(tc::UintTy::Usize)), "usize");
+        let u8_ty = crate::must_ok(tys.intern(PNode::Uint(tc::UintTy::U8)), "u8");
         let module = LibKey(ContentId([9; 32]));
         let r = Range::new(0, 1);
 
         // Missing `cfg_atoms` refuses pointer-sized literals instead of silently assuming 64-bit.
         let no_cfg = CfgOnlySource { krate: Some(0), atoms: None };
-        let err = literal_value(&mut tys, "0x1_0000_0000usize", usize_ty, no_cfg, module, r).expect_err("missing cfg_atoms must refuse");
+        let err = crate::must_err(literal_value(&mut tys, "0x1_0000_0000usize", usize_ty, no_cfg, module, r), "missing cfg_atoms must refuse");
         assert!(matches!(err, Why::Unsupported(msg, _) if msg.contains("crate cfg")), "unexpected err: {err:?}");
 
         // Present `cfg_atoms` without `target_pointer_width` refuses any value whose validity or
         // bit representation depends on 32-bit vs 64-bit (never silently assumes 64-bit).
-        let isize_ty = tys.intern(PNode::Int(tc::IntTy::Isize)).expect("isize");
+        let isize_ty = crate::must_ok(tys.intern(PNode::Int(tc::IntTy::Isize)), "isize");
         let empty_cfg = CfgOnlySource { krate: Some(0), atoms: Some(&[]) };
-        let err = literal_value(&mut tys, "0x1_0000_0000usize", usize_ty, empty_cfg, module, r).expect_err("missing target_pointer_width must refuse > u32::MAX");
+        let err = crate::must_err(literal_value(&mut tys, "0x1_0000_0000usize", usize_ty, empty_cfg, module, r), "missing target_pointer_width must refuse > u32::MAX");
         assert!(matches!(err, Why::Unsupported(msg, _) if msg.contains("target_pointer_width")), "unexpected err: {err:?}");
-        let err = literal_value(&mut tys, "-1isize", isize_ty, empty_cfg, module, r).expect_err("missing target_pointer_width must refuse negative isize");
+        let err = crate::must_err(literal_value(&mut tys, "-1isize", isize_ty, empty_cfg, module, r), "missing target_pointer_width must refuse negative isize");
         assert!(matches!(err, Why::Unsupported(msg, _) if msg.contains("target_pointer_width")), "unexpected err: {err:?}");
 
         // Fixed-width literals (`u8`) do not depend on `target_pointer_width`.
-        let got_u8 = literal_value(&mut tys, "1u8", u8_ty, no_cfg, module, r).expect("u8 succeeds without cfg").expect("u8 literal");
+        let got_u8 = crate::must_some(crate::must_ok(literal_value(&mut tys, "1u8", u8_ty, no_cfg, module, r), "u8 succeeds without cfg"), "u8 literal");
         assert_eq!(tys.view().get(got_u8), Some(&PNode::ConstValue { ty: u8_ty, bits: 1 }));
 
         // 32-bit target rejects `0x1_0000_0000usize` overflow.
         let w32 = [("target_pointer_width", Some("32"))];
         let src32 = CfgOnlySource { krate: Some(0), atoms: Some(&w32) };
-        let err = literal_value(&mut tys, "0x1_0000_0000usize", usize_ty, src32, module, r).expect_err("32-bit must reject 2^32 usize");
+        let err = crate::must_err(literal_value(&mut tys, "0x1_0000_0000usize", usize_ty, src32, module, r), "32-bit must reject 2^32 usize");
         assert!(matches!(err, Why::Program(ref msg, _) if msg.contains("overflows `usize`")), "unexpected 32-bit err: {err:?}");
 
         // 64-bit target accepts `0x1_0000_0000usize`.
         let w64 = [("target_pointer_width", Some("64"))];
         let src64 = CfgOnlySource { krate: Some(0), atoms: Some(&w64) };
-        let got64 = literal_value(&mut tys, "0x1_0000_0000usize", usize_ty, src64, module, r).expect("64-bit accepts 2^32").expect("usize literal");
+        let got64 = crate::must_some(crate::must_ok(literal_value(&mut tys, "0x1_0000_0000usize", usize_ty, src64, module, r), "64-bit accepts 2^32"), "usize literal");
         assert_eq!(tys.view().get(got64), Some(&PNode::ConstValue { ty: usize_ty, bits: 0x1_0000_0000 }));
     }
 }

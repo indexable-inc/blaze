@@ -729,7 +729,10 @@ pub(crate) fn resolve_instance<P: crate::seam::FrontEnd>(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        BindingForm, BorrowState, CandidateBinding, ImplPattern, MAX_DELEGATES, MultiResolveOutcome,
+        Vec, extract_pattern, guard, resolve_all_needs, select_need_for_candidates, tc,
+    };
 
     #[test]
     fn g3_multi_impl_resolve_all_needs_and_select_for_candidates() {
@@ -737,11 +740,11 @@ mod tests {
         let alloc = heap.alloc();
 
         let mut store = tc::PortableTys::new_in(alloc);
-        let dual_buf = store.intern(tc::PNode::Adt(tc::ItemKey(0xD001), tc::List::EMPTY)).unwrap();
-        let heap_a = store.intern(tc::PNode::Adt(tc::ItemKey(0xA001), tc::List::EMPTY)).unwrap();
-        let heap_b = store.intern(tc::PNode::Adt(tc::ItemKey(0xB001), tc::List::EMPTY)).unwrap();
-        let ref_a = store.intern(tc::PNode::Ref(tc::Mutbl::Not, heap_a)).unwrap();
-        let ref_b = store.intern(tc::PNode::Ref(tc::Mutbl::Not, heap_b)).unwrap();
+        let dual_buf = crate::must_ok(store.intern(tc::PNode::Adt(tc::ItemKey(0xD001), tc::List::EMPTY)), "intern dual_buf");
+        let heap_a = crate::must_ok(store.intern(tc::PNode::Adt(tc::ItemKey(0xA001), tc::List::EMPTY)), "intern heap_a");
+        let heap_b = crate::must_ok(store.intern(tc::PNode::Adt(tc::ItemKey(0xB001), tc::List::EMPTY)), "intern heap_b");
+        let ref_a = crate::must_ok(store.intern(tc::PNode::Ref(tc::Mutbl::Not, heap_a)), "intern ref_a");
+        let ref_b = crate::must_ok(store.intern(tc::PNode::Ref(tc::Mutbl::Not, heap_b)), "intern ref_b");
 
         let pats = [
             ImplPattern {
@@ -813,23 +816,25 @@ mod tests {
 
         let dw_tr = tc::ItemKey(0xD777);
         let mut store = tc::PortableTys::new_in(alloc);
-        let p0 = store.intern(tc::PNode::Param(0)).unwrap();
-        let p1 = store.intern(tc::PNode::Param(1)).unwrap();
-        let p2 = store.intern(tc::PNode::Param(2)).unwrap();
-        let p3 = store.intern(tc::PNode::Param(3)).unwrap();
-        let pc = store.intern(tc::PNode::Param(4)).unwrap();
-        let tup_list = store.intern_list(&[p0, p1, p2, p3]).unwrap();
-        let self_ty = store.intern(tc::PNode::Tuple(tup_list)).unwrap();
-        let with_self = store.intern_list(&[self_ty, pc]).unwrap();
-        let trait_args = tc::ArgsAfterSelf::split(store.view(), with_self, self_ty).unwrap();
+        let p0 = crate::must_ok(store.intern(tc::PNode::Param(0)), "intern p0");
+        let p1 = crate::must_ok(store.intern(tc::PNode::Param(1)), "intern p1");
+        let p2 = crate::must_ok(store.intern(tc::PNode::Param(2)), "intern p2");
+        let p3 = crate::must_ok(store.intern(tc::PNode::Param(3)), "intern p3");
+        let pc = crate::must_ok(store.intern(tc::PNode::Param(4)), "intern pc");
+        let tup_list = crate::must_ok(store.intern_list(&[p0, p1, p2, p3]), "intern tup_list");
+        let self_ty = crate::must_ok(store.intern(tc::PNode::Tuple(tup_list)), "intern self_ty");
+        let with_self = crate::must_ok(store.intern_list(&[self_ty, pc]), "intern with_self");
+        let trait_args = crate::must_ok(tc::ArgsAfterSelf::split(store.view(), with_self, self_ty), "split Self from trait arguments");
         let clauses = [
-            tc::PClause::Trait { trait_: dw_tr, args: store.intern_list(&[p0, pc]).unwrap() },
-            tc::PClause::Trait { trait_: dw_tr, args: store.intern_list(&[p1, pc]).unwrap() },
-            tc::PClause::Trait { trait_: dw_tr, args: store.intern_list(&[p2, pc]).unwrap() },
-            tc::PClause::Trait { trait_: dw_tr, args: store.intern_list(&[p3, pc]).unwrap() },
+            tc::PClause::Trait { trait_: dw_tr, args: crate::must_ok(store.intern_list(&[p0, pc]), "intern delegate arguments") },
+            tc::PClause::Trait { trait_: dw_tr, args: crate::must_ok(store.intern_list(&[p1, pc]), "intern delegate arguments") },
+            tc::PClause::Trait { trait_: dw_tr, args: crate::must_ok(store.intern_list(&[p2, pc]), "intern delegate arguments") },
+            tc::PClause::Trait { trait_: dw_tr, args: crate::must_ok(store.intern_list(&[p3, pc]), "intern delegate arguments") },
         ];
-        let pat = extract_pattern(dw_tr, store.view(), 5, self_ty, trait_args, &clauses)
-            .expect("extract_pattern succeeds");
+        let pat = crate::must_some(
+            extract_pattern(dw_tr, store.view(), 5, self_ty, trait_args, &clauses),
+            "extract_pattern succeeds",
+        );
         let extracted: usize = pat.delegates.iter().flatten().count();
         assert_eq!(extracted, 4, "must extract all 4 delegate clauses");
         assert_eq!(pat.delegates[0], Some(p0));
@@ -850,33 +855,37 @@ mod tests {
         let ctx_k = tc::ItemKey(0xC001);
 
         let mut store = tc::PortableTys::new_in(alloc);
-        let p0 = store.intern(tc::PNode::Param(0)).unwrap();
-        let ctx_ty = store.intern(tc::PNode::Adt(ctx_k, tc::List::EMPTY)).unwrap();
-        let ref_ctx = store.intern(tc::PNode::Ref(tc::Mutbl::Not, ctx_ty)).unwrap();
-        let buf_ty = store.intern(tc::PNode::Adt(buf_k, tc::List::EMPTY)).unwrap();
-        let txn_ty = store.intern(tc::PNode::Adt(txn_k, tc::List::EMPTY)).unwrap();
-        let p0_list = store.intern_list(&[p0]).unwrap();
-        let vec_p0 = store.intern(tc::PNode::Adt(vec_k, p0_list)).unwrap();
-        let buf_list = store.intern_list(&[buf_ty]).unwrap();
-        let vec_buf = store.intern(tc::PNode::Adt(vec_k, buf_list)).unwrap();
-        let vec_buf_list = store.intern_list(&[vec_buf]).unwrap();
-        let vec_vec_buf = store.intern(tc::PNode::Adt(vec_k, vec_buf_list)).unwrap();
-        let txn_list = store.intern_list(&[txn_ty]).unwrap();
-        let vec_txn = store.intern(tc::PNode::Adt(vec_k, txn_list)).unwrap();
+        let p0 = crate::must_ok(store.intern(tc::PNode::Param(0)), "intern p0");
+        let ctx_ty = crate::must_ok(store.intern(tc::PNode::Adt(ctx_k, tc::List::EMPTY)), "intern ctx_ty");
+        let ref_ctx = crate::must_ok(store.intern(tc::PNode::Ref(tc::Mutbl::Not, ctx_ty)), "intern ref_ctx");
+        let buf_ty = crate::must_ok(store.intern(tc::PNode::Adt(buf_k, tc::List::EMPTY)), "intern buf_ty");
+        let txn_ty = crate::must_ok(store.intern(tc::PNode::Adt(txn_k, tc::List::EMPTY)), "intern txn_ty");
+        let p0_list = crate::must_ok(store.intern_list(&[p0]), "intern p0_list");
+        let vec_p0 = crate::must_ok(store.intern(tc::PNode::Adt(vec_k, p0_list)), "intern vec_p0");
+        let buf_list = crate::must_ok(store.intern_list(&[buf_ty]), "intern buf_list");
+        let vec_buf = crate::must_ok(store.intern(tc::PNode::Adt(vec_k, buf_list)), "intern vec_buf");
+        let vec_buf_list = crate::must_ok(store.intern_list(&[vec_buf]), "intern vec_buf_list");
+        let vec_vec_buf = crate::must_ok(store.intern(tc::PNode::Adt(vec_k, vec_buf_list)), "intern vec_vec_buf");
+        let txn_list = crate::must_ok(store.intern_list(&[txn_ty]), "intern txn_list");
+        let vec_txn = crate::must_ok(store.intern(tc::PNode::Adt(vec_k, txn_list)), "intern vec_txn");
 
         // impl<'a> DropWith<&'a Ctx> for Buf
-        let buf_with_self = store.intern_list(&[buf_ty, ref_ctx]).unwrap();
-        let buf_args = tc::ArgsAfterSelf::split(store.view(), buf_with_self, buf_ty).unwrap();
-        let buf_pat = extract_pattern(dw_tr, store.view(), 0, buf_ty, buf_args, &[])
-            .expect("Buf pattern");
+        let buf_with_self = crate::must_ok(store.intern_list(&[buf_ty, ref_ctx]), "intern buf_with_self");
+        let buf_args = crate::must_ok(tc::ArgsAfterSelf::split(store.view(), buf_with_self, buf_ty), "split Self from trait arguments");
+        let buf_pat = crate::must_some(
+            extract_pattern(dw_tr, store.view(), 0, buf_ty, buf_args, &[]),
+            "Buf pattern",
+        );
 
         // impl<'a, T: DropWith<&'a Ctx>> DropWith<&'a Ctx> for Vec<T>
-        let vec_with_self = store.intern_list(&[vec_p0, ref_ctx]).unwrap();
-        let vec_args = tc::ArgsAfterSelf::split(store.view(), vec_with_self, vec_p0).unwrap();
-        let vec_clause_args = store.intern_list(&[p0, ref_ctx]).unwrap();
+        let vec_with_self = crate::must_ok(store.intern_list(&[vec_p0, ref_ctx]), "intern vec_with_self");
+        let vec_args = crate::must_ok(tc::ArgsAfterSelf::split(store.view(), vec_with_self, vec_p0), "split Self from trait arguments");
+        let vec_clause_args = crate::must_ok(store.intern_list(&[p0, ref_ctx]), "intern vec_clause_args");
         let vec_clauses = [tc::PClause::Trait { trait_: dw_tr, args: vec_clause_args }];
-        let vec_pat = extract_pattern(dw_tr, store.view(), 1, vec_p0, vec_args, &vec_clauses)
-            .expect("Vec<T> pattern");
+        let vec_pat = crate::must_some(
+            extract_pattern(dw_tr, store.view(), 1, vec_p0, vec_args, &vec_clauses),
+            "Vec<T> pattern",
+        );
         assert_eq!(vec_pat.delegates[0], Some(p0));
 
         let buf_pats = [buf_pat];

@@ -162,6 +162,16 @@
         "crates/blaze-world/src/tests.rs",
         "crates/blaze-world/src/toolchain.rs"
       ]
+    },
+    {
+      "lane": "H524",
+      "severity": "P1",
+      "summary": "Resolve compatible external blaze-own, blaze-machine and blaze-std libraries to unique target sysroot providers during keying.",
+      "mechanism": "Check path package placement before sharing provider keys and indices so checkout members stay distinct. Keep registry and Git packs lazy during stored list replay. Cover checkout, external path and pack cases in eager and lazy worlds.",
+      "files": [
+        "crates/blaze-world/src/list.rs",
+        "crates/blaze-world/src/list_tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -183,6 +193,7 @@
     "H393 removed core_with_langs and six lossy error mappings. The CLI matches WorldError::Pack with .. and uses the unchanged shelf functions. SourceError::Plan and UnitKind::Bin require blaze-unit-graph Text, and package_files_digest_in returns an allocator string. No blaze-std dependency, allow attributes or ignored production Results. Static review only.",
     "H425 source review only. CrateInput and joined preserve implicit.std and prelude. No ExpandCx implementation here. In this checkout blaze-scope Host, ParHost and Watched inherit the None default. No legacy blaze_own::Vec or CompletionV1. macro_rules! appears only in fixture text. Public APIs unchanged.",
     "H463 static review. #4295 matches current graph, shelf, scope and cap::Vec interfaces. World preserves both Blaze editions in implicit.std, prelude and crate keys and checks proc macros against their original editions. Build uses #4252's resolver and AIR definitions. The #4251 evaluator has a separate record key and no direct build dependency. Its lower_lir.rs has zero crate:: dependencies. The default std feature still needs Rust std for checkout files, paths and OnceLock. Proc registration, fixtures and tests also use Rust std. Keep the conditional extern crate std. Macro definitions, unsafe traits and Future occur only in fixture text. No builds or tests ran.",
-    "H505 zero-macros & zero-unwrap sweep. Confirmed 0 macro_rules! definitions and removed all 268 .unwrap()/.expect()/.unwrap_err()/.expect_err() calls across src/**. Static and adversarial diff review only; no local builds or tests ran."
+    "H505 zero-macros & zero-unwrap sweep. Confirmed 0 macro_rules! definitions and removed all 268 .unwrap()/.expect()/.unwrap_err()/.expect_err() calls across src/**. Static and adversarial diff review only; no local builds or tests ran.",
+    "H524 shares provider keys and indices across eager and lazy worlds without changing the record format. Members and incompatible providers stay distinct. Static review only."
   ]
 }

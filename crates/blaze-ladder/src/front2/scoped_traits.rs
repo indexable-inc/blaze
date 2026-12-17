@@ -240,7 +240,11 @@ pub fn check_canonical_impl_ownership(owner: usize, defining: Option<usize>) -> 
 
 #[cfg(test)]
 mod discipline_tests {
-    use super::{ConflictingAttributes, OwnershipError, TraitDiscipline::*, check_canonical_impl_ownership, is_builtin_canonical};
+    use super::{
+        ConflictingAttributes, OwnershipError,
+        TraitDiscipline::{CanonicalTypeOwned, GlobalRust, ScopedWitness},
+        check_canonical_impl_ownership, is_builtin_canonical,
+    };
 
     #[test]
     fn only_explicit_marks_change_rust_coherence() {

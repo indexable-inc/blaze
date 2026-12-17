@@ -40,7 +40,7 @@ fn stale_probe_chains_cannot_resurrect_on_generation_wrap() {
     for value in 0..32 {
         assert!(index.insert(Collision(value)));
     }
-    for _ in 0..(u32::MAX / u32::try_from(MOST_READS).expect("read limit")) {
+    for _ in 0..(u32::MAX / crate::must_ok(u32::try_from(MOST_READS), "read limit")) {
         index.clear();
         for value in 0..5 {
             assert!(index.insert(Collision(value)));

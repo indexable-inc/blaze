@@ -16,6 +16,7 @@
 //! builds, it does not run).
 
 
+use crate::test_assert::Must;
 use std::alloc::Global;
 
 use blaze_ladder::crates::{Inputs, Toolchain};
@@ -69,7 +70,7 @@ fn survey(package: &'static str) -> (Vec<String>, usize, usize) {
     let segments: &[&str] = &["add"];
     let found = names::path(&names, names.root(0), Namespace::Values, Written { kind: PathKind::Plain, segments }, blaze_own::Alloc::global()).unwrap_or_else(|e| panic!("`add` by path: {e:?}"));
     let add = found.whole(1).unwrap_or_else(|| panic!("`add` resolves whole")).key;
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the survey's frame");
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the survey's frame");
     let mut left_out = Vec::new_in(Global);
     let mut program = Front2Program::survey_from(&names, &frame, &files, &[add], &mut left_out, None, blaze_own::Alloc::global()).unwrap_or_else(|e| panic!("no survey: {e}"));
     let left: Vec<String> = left_out.iter().map(|(f, class)| format!("{f}: {class}")).collect();

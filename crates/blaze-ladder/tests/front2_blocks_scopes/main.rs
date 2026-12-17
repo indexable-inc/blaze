@@ -1,7 +1,11 @@
 //! Consolidated blocks, scopes, locals, modules, visibility, and path integration tests.
 
+#[path = "../support/assertions.rs"]
+mod assertions;
 #[path = "../proc_macro_fixture/mod.rs"]
 mod proc_macro_fixture;
+
+use assertions::{must_err, must_ok, must_some};
 
 mod front2_args_inline;
 mod front2_block_extern_crate;

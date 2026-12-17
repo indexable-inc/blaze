@@ -9,6 +9,7 @@
 //!
 //! It needs no toolchain: the program is `#![no_core]` (as tests/front2_survey.rs).
 
+use crate::test_assert::Must;
 use std::alloc::Global;
 
 use blaze_ladder::crates::{Inputs, Toolchain};
@@ -91,8 +92,8 @@ fn free_fns(names: &Names<'_>) -> Vec<(String, blaze_id::ItemKey)> {
         let free = item.parent.map_or(true, |p| !matches!(outline.item(p).detail, ItemDetail::Impl | ItemDetail::Trait | ItemDetail::ExternBlock { .. }));
         if matches!(item.detail, ItemDetail::Fn { .. }) && free {
             // The name's range is relative to the item's own start (rule 71).
-            let at = usize::try_from(item.range.start).expect("source offset");
-            let name = item.name.map_or("", |r| &text[at + usize::try_from(r.start).expect("source offset")..at + usize::try_from(r.end).expect("source offset")]);
+            let at = usize::try_from(item.range.start).must("source offset");
+            let name = item.name.map_or("", |r| &text[at + usize::try_from(r.start).must("source offset")..at + usize::try_from(r.end).must("source offset")]);
             out.push((String::from(name), key));
         }
     }
@@ -112,7 +113,7 @@ fn a_walk_over_a_low_cap_stops_and_says_what_it_met() {
     with_names(CHAIN, |names, files| {
         let roots: Vec<blaze_id::ItemKey> = free_fns(names).into_iter().filter(|(n, _)| n == "main").map(|(_, k)| k).collect();
         assert_eq!(roots.len(), 1, "the program has one `main`");
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the survey's frame");
+        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the survey's frame");
         let mut left_out = Vec::new_in(Global);
         let low = Within { crates: None, most_fns: Some(2) };
         let stopped = Front2Program::survey_within(names, &frame, files, &roots, low, &mut left_out, None, blaze_own::Alloc::global());
@@ -152,7 +153,7 @@ fn a_root_that_does_not_lower_is_left_out_under_within() {
         let fns = free_fns(names);
         let roots: Vec<blaze_id::ItemKey> = fns.iter().map(|(_, k)| *k).collect();
         assert_eq!(fns.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["bad", "good"], "the fixture's two roots");
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the survey's frame");
+        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the survey's frame");
         let mut left_out = Vec::new_in(Global);
         let crates = [0usize];
         let within = Within { crates: Some(&crates), most_fns: None };

@@ -926,10 +926,12 @@ pub fn file_asked<'n>(store: &mut Store<'n>, keys: &mut Keys) -> Result<Vec<LibK
             continue;
         }
         let alloc = store.tys.alloc();
-        let mut declaration = blaze_own::format_in!(alloc, "const _: {prim} = {{ ");
+        let mut declaration = crate::format_covariant(alloc, format_args!("const _: {prim} = {{ "));
         let prefix = declaration.len();
-        declaration.push_str(&a.text);
-        declaration.push_str(" };");
+        with alloc = alloc {
+            declaration.push_str(&a.text);
+            declaration.push_str(" };");
+        }
         let text = store.locals.keep_text(&declaration);
         if let Some(marked) = &a.marked {
             file_marks(&mut store.anon_marks, key, text, prefix, marked, alloc)
@@ -956,7 +958,7 @@ pub fn file_asked<'n>(store: &mut Store<'n>, keys: &mut Keys) -> Result<Vec<LibK
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Ask, CapVec, ContentId, Covariant, HeadOwner, HeadSite, ItemKey, LibKey, PNode, TextEdit, compose_edits, orig_offset, tc};
     use blaze_expand::origin_column::TextMark;
     use blaze_expand::{DefSite, Edition, Transparency};
     use blaze_id::CrateItemKey;
@@ -966,7 +968,10 @@ mod tests {
         // A rendered foreign `$crate` is the word `crate` with an opaque root mark.
         // Either of these roots can be foreign, and the other can belong to the caller.
         let expr = "crate::A == crate::B";
-        let ask = Ask::in_body(LibKey(ContentId([3; 32])), PNode::Bool, parser::Edition::Edition2021, expr, ItemKey(7), 1, None).expect("a bool constant in block 1");
+        let ask = crate::must_some(
+            Ask::in_body(LibKey(ContentId([3; 32])), PNode::Bool, parser::Edition::Edition2021, expr, ItemKey(7), 1, None),
+            "a bool constant in block 1",
+        );
         let key = |offset: u32, defining_crate: u8| {
             let marks = [(
                 offset,
@@ -984,7 +989,8 @@ mod tests {
         assert_eq!(left, key(0, 4), "identical semantic inputs share the value");
         assert_ne!(left, ask.need, "the unmarked root selects the calling crate");
         assert_ne!(left, key(0, 5), "the left root selects a different defining crate");
-        assert_ne!(left, key(u32::try_from(expr.rfind("crate").expect("second root")).expect("root offset"), 4), "the foreign root now qualifies B");
+        let second = crate::must_some(expr.rfind("crate"), "second root");
+        assert_ne!(left, key(crate::must_ok(u32::try_from(second), "root offset"), 4), "the foreign root now qualifies B");
     }
 
     #[test]
@@ -992,10 +998,11 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
         let module = LibKey(ContentId([1; 32]));
         let expr = "pub enum Tag { A } core::mem::size_of::<Tag>()";
-        let base = Ask::of(module, PNode::Uint(tc::UintTy::Usize), parser::Edition::Edition2021, expr).expect("usize anon const");
+        let base = crate::must_some(Ask::of(module, PNode::Uint(tc::UintTy::Usize), parser::Edition::Edition2021, expr), "usize anon const");
         let item_a = LibKey(ContentId([2; 32]));
         let item_b = LibKey(ContentId([3; 32]));
-        let owner = |item, offset| HeadOwner { item, offset, len: u32::try_from(expr.len()).expect("expression length"), expansion: None };
+        let len = crate::must_ok(u32::try_from(expr.len()), "expression length");
+        let owner = |item, offset| HeadOwner { item, offset, len, expansion: None };
         let empty = || Covariant::new(CapVec::new(), alloc);
         let a_at_10 = base.clone().in_head_item(owner(item_a, 10), None, None, empty(), alloc);
         let a_at_10_again = base.clone().in_head_item(owner(item_a, 10), None, None, empty(), alloc);
@@ -1024,7 +1031,7 @@ mod tests {
         // Composed substitution edits map final offsets back to original offsets in either order.
         let first = [TextEdit { sub_start: 15, sub_end: 21, orig_start: 15, orig_end: 19 }];
         let second = [TextEdit { sub_start: 0, sub_end: 6, orig_start: 0, orig_end: 12 }];
-        let merged = compose_edits(&first, &second, alloc).expect("disjoint passes compose");
+        let merged = crate::must_some(compose_edits(&first, &second, alloc), "disjoint passes compose");
         assert_eq!(orig_offset(merged.as_slice(), 18), Some(22));
         // Contained nested edits (e.g. `A::N` -> `2usize` inside `<[u8; 2usize] as Tr>::C` -> `7usize`)
         // supersede the inner `first` edits while preserving non-overlapping sibling edits.
@@ -1033,7 +1040,7 @@ mod tests {
             TextEdit { sub_start: 26, sub_end: 32, orig_start: 24, orig_end: 28 },
         ];
         let nested_second = [TextEdit { sub_start: 0, sub_end: 6, orig_start: 0, orig_end: 23 }];
-        let nested_merged = compose_edits(&nested_first, &nested_second, alloc).expect("contained nested edits compose");
+        let nested_merged = crate::must_some(compose_edits(&nested_first, &nested_second, alloc), "contained nested edits compose");
         assert_eq!(
             nested_merged.as_slice(),
             &[
@@ -1044,7 +1051,7 @@ mod tests {
         assert_eq!(orig_offset(nested_merged.as_slice(), 16), Some(29));
         // Advance both cursors across a gap before and after the second substitution.
         let middle = [TextEdit { sub_start: 15, sub_end: 19, orig_start: 15, orig_end: 22 }];
-        let interleaved = compose_edits(&nested_first, &middle, alloc).expect("interleaved edits compose");
+        let interleaved = crate::must_some(compose_edits(&nested_first, &middle, alloc), "interleaved edits compose");
         assert_eq!(interleaved.as_slice(), &[
             nested_first[0],
             TextEdit { sub_start: 15, sub_end: 19, orig_start: 13, orig_end: 20 },

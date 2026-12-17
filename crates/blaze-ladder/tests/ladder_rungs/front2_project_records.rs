@@ -31,6 +31,7 @@
 //! `RUNGS: <n> rungs, <m> bodies, every verdict equal over both sources`.
 
 
+use crate::test_assert::Must;
 use super::rungs;
 
 use std::collections::HashMap;
@@ -132,7 +133,7 @@ fn verdict_text(v: &BodyVerdict<'_>) -> String {
 fn chain_without_parents(_outline: &Outline<'_>, item: &Item, text: &str) -> ContentId {
     let mut h = Hasher::new(CHAIN_DOMAIN);
     let name = item.name.map_or("", |range| item.text(text, range));
-    h.update(&[item.kind().byte()]).update(&u32::try_from(name.len()).expect("name length").to_le_bytes()).update(name.as_bytes()).update(&item.disambiguator.to_le_bytes());
+    h.update(&[item.kind().byte()]).update(&u32::try_from(name.len()).must("name length").to_le_bytes()).update(name.as_bytes()).update(&item.disambiguator.to_le_bytes());
     if item.name.is_none() {
         h.update(&head_of(item).0);
     }
@@ -154,18 +155,18 @@ struct Compared {
 /// `src/main.rs`) over the solved names and over the records written from them, and finds
 /// each by (file, chain) over both. Panics, naming the body, where the two differ.
 fn compare(label: &str, files: &[(String, String)]) -> Compared {
-    let home = std::env::var("HOME").expect("HOME is set");
+    let home = std::env::var("HOME").must("HOME is set");
     let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let placed: Vec<(String, String)> = files.iter().map(|(path, text)| (format!("/project/{path}"), text.clone())).collect();
-    let edition = edition::PackageEdition::of_manifest(EDITION).expect("a known edition");
+    let edition = edition::PackageEdition::of_manifest(EDITION).must("a known edition");
     let user = UserCrate { name: "project", dir: "/project/", root: "/project/src/main.rs", files: &placed, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("{label}: the crates: {e}"));
     let crates = inputs.crates();
     let crate_names: &'static [&'static str] = Vec::leak(crates.iter().map(|c| leak(c.name)).collect());
     let keys: &'static [CrateItemKey] = Vec::leak(crates.iter().map(|c| c.key).collect());
     let position = |name: &str| crate_names.iter().position(|n| *n == name);
-    let core = position("core").expect("a crate named core");
+    let core = position("core").must("a crate named core");
     let lang_crates: Vec<usize> = [Some(0), Some(core), position("alloc"), position("std"), position("bstd"), position("blaze_std")].into_iter().flatten().collect();
     let g = Alloc::global();
 
@@ -174,7 +175,7 @@ fn compare(label: &str, files: &[(String, String)]) -> Compared {
     let (kept, solved_bodies, solved_verdicts, solved_rows, unplaced, unplaced_bodies, planted) = {
         let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("{label}: resolve_crates: {e}"));
         let sources: Vec<SourceFile<'_>> = files.iter().map(|(path, text)| SourceFile { path, text }).collect();
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the command's frame");
+        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the command's frame");
         let mut world = ProjectWorld::new(&names, &frame, &sources, g).unwrap_or_else(|e| panic!("{label}: front2: {e}"));
         let bodies: Vec<String> = world.bodies(g).iter().map(|(b, at)| format!("{b:?} at {at:?}")).collect();
         let listed: Vec<BodyRef<'_>> = world.bodies(g).iter().map(|(b, _)| *b).collect();
@@ -196,7 +197,7 @@ fn compare(label: &str, files: &[(String, String)]) -> Compared {
                 );
             }
         }
-        assert_eq!(rows.len() + usize::try_from(unplaced).expect("unplaced count"), listed.len(), "{label}: every listed body is indexed or counted unplaced");
+        assert_eq!(rows.len() + usize::try_from(unplaced).must("unplaced count"), listed.len(), "{label}: every listed body is indexed or counted unplaced");
         // The unplaced bodies by name and place: a body with no outline entry must be one a macro
         // wrote (its place an expansion), never one of the file's that lost its entry.
         let unplaced_bodies: Vec<String> = world
@@ -245,7 +246,7 @@ fn compare(label: &str, files: &[(String, String)]) -> Compared {
     };
 
     // Over the records alone.
-    let frame: &'static blaze_mem::Frame = Box::leak(Box::new(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the records reader's frame")));
+    let frame: &'static blaze_mem::Frame = Box::leak(Box::new(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the records reader's frame")));
     let log: &'static Log<'static> = Box::leak(Box::new(Log::new(crate_names, g)));
     let load: &'static Kept = Box::leak(Box::new(kept));
     let records: &'static Records<'static> = Box::leak(Box::new(Records::new(keys, load, log, frame, g)));
@@ -293,7 +294,7 @@ fn compare(label: &str, files: &[(String, String)]) -> Compared {
 fn a_world_over_records_checks_every_body_as_the_solved_names_do() {
     let files = [("src/main.rs".to_string(), MAIN.to_string())];
     let got = compare("hello", &files);
-    assert_eq!(got.bodies - usize::try_from(got.unplaced).expect("got.unplaced fits usize"), 3, "three file-written bodies: `bad`, `A::get`, and `B::get`");
+    assert_eq!(got.bodies - usize::try_from(got.unplaced).must("got.unplaced fits usize"), 3, "three file-written bodies: `bad`, `A::get`, and `B::get`");
     assert!(got.unplaced >= 1, "at least one unplaced body from std::main's expansion");
     assert!(
         got.unplaced_bodies.iter().all(|s| s.ends_with(" written by an expansion")),
@@ -303,11 +304,11 @@ fn a_world_over_records_checks_every_body_as_the_solved_names_do() {
     println!("PROJECT RECORDS: {} bodies, every verdict equal over both sources", got.bodies);
     println!(
         "BODY IDENTITY: {} bodies found by (file, chain) over both sources, {} unplaced ({})",
-        got.bodies - usize::try_from(got.unplaced).expect("got.unplaced fits usize"),
+        got.bodies - usize::try_from(got.unplaced).must("got.unplaced fits usize"),
         got.unplaced,
         got.unplaced_bodies.join(", ")
     );
-    let planted = got.planted.expect("the planted bug (a chain without its impl's part) was not caught: `A::get` and `B::get` did not collide");
+    let planted = got.planted.must("the planted bug (a chain without its impl's part) was not caught: `A::get` and `B::get` did not collide");
     assert!(planted.contains("have one item chain"), "the refusal names the collision: {planted}");
     println!("PLANT caught: a chain without its impl's part: {planted}");
 }
@@ -365,9 +366,9 @@ pub fn sid() -> usize {
     ];
     let got = compare("multi_mounted_path", &files);
     // `a::Rig::f`, `b::Rig::f`, `a::sid`, `b::sid`, `A::get`, `B::get` (6 file-written fns).
-    assert_eq!(got.bodies - usize::try_from(got.unplaced).expect("got.unplaced fits usize"), 6, "six file-written fns across both mounts of shared.rs plus A::get and B::get");
+    assert_eq!(got.bodies - usize::try_from(got.unplaced).must("got.unplaced fits usize"), 6, "six file-written fns across both mounts of shared.rs plus A::get and B::get");
     // Negative control: broken chain without enclosing impl still refuses `A::get` vs `B::get`.
-    let planted = got.planted.expect("the planted bug (a chain without its impl's part) must still collide `A::get` and `B::get`");
+    let planted = got.planted.must("the planted bug (a chain without its impl's part) must still collide `A::get` and `B::get`");
     assert!(planted.contains("have one item chain"), "the refusal names the collision: {planted}");
 }
 
@@ -375,7 +376,7 @@ pub fn sid() -> usize {
 #[ignore = "124 rungs, each solving its whole crate graph (bstd and core) before its bodies are checked twice: minutes; run with -- --ignored"]
 fn every_rung_body_checks_the_same_over_records() {
     let ladder = rungs::ladder().join("front2");
-    let mut names: Vec<String> = std::fs::read_dir(&ladder).expect("the rungs' directory").map(|e| e.expect("a directory entry").file_name().to_str().expect("UTF-8").to_owned()).collect();
+    let mut names: Vec<String> = std::fs::read_dir(&ladder).must("the rungs' directory").map(|e| e.must("a directory entry").file_name().to_str().must("UTF-8").to_owned()).collect();
     names.sort();
     let (mut count, mut bodies) = (0, 0);
     for name in names.iter() {
