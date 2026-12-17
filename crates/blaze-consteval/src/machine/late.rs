@@ -150,7 +150,8 @@ impl Late {
         match self {
             Late::Final(_) => false,
             Late::Pending(Wait::Need(_)) => true,
-            Late::Pending(_) => plant != Plant::KeepPendingCode,
+            Late::Pending(Wait::Missing { .. } | Wait::Projection { .. }
+                | Wait::FieldProjection { .. } | Wait::FnFact { .. }) => plant != Plant::KeepPendingCode,
         }
     }
 
@@ -190,6 +191,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
     /// Charges a recompile of `item`'s body (`ops` operations) to the evaluation's step bound;
     /// past it, the refusal names the body recompiled.
     pub(super) fn charge_recompile(&mut self, item: ItemKey, ops: usize) -> R<'a, ()> {
+        // The operation count is a host usize (at most 64 bits).
         if let Err(stop) = self.charge_steps(ops as u64) {
             self.at = Some(At { body: item, range: Range::default() });
             return Err(stop);

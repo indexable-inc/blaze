@@ -61,10 +61,13 @@ pub(crate) fn int(text: &str) -> Result<u128, LitError> {
     if any { Ok(value) } else { Err(LitError::NotThatKind) }
 }
 
+/// Larger tokens use the bounded decimal parser in `soft`.
+pub(crate) const FLOAT_BUF_LEN: usize = 128;
+
 /// A float literal's value at `f32` (`wide == false`) or `f64`, rounded to nearest as the
 /// Reference requires (core's parser, which is exact).
 pub(crate) fn float(text: &str, wide: bool) -> Result<u64, LitError> {
-    let mut buf = [0u8; 128];
+    let mut buf = [0u8; FLOAT_BUF_LEN];
     let mut n = 0;
     for &b in text.as_bytes() {
         match b {
@@ -76,7 +79,7 @@ pub(crate) fn float(text: &str, wide: bool) -> Result<u64, LitError> {
             }
         }
     }
-    let s = core::str::from_utf8(&buf[..n]).map_err(|_| LitError::NotThatKind)?;
+    let s = core::str::from_utf8(buf.get(..n).ok_or(LitError::TooLarge)?).map_err(|_| LitError::NotThatKind)?;
     if wide {
         s.parse::<f64>().map(f64::to_bits).map_err(|_| LitError::NotThatKind)
     } else {
@@ -98,6 +101,8 @@ pub(crate) fn char(text: &str) -> Result<u32, LitError> {
 /// Reference, "Tokens", "C string and raw C string literals": `\xNN` is that byte (any of
 /// 0x01..=0xFF), `\u{..}` and every other character its UTF-8, and no NUL may be inside.
 pub(crate) fn c_bytes<'a>(text: &str, alloc: Alloc<'a>) -> Result<Vec<u8, Alloc<'a>>, LitError> {
+    // Every diagnostic offset below points inside this token, including its prefix.
+    u32::try_from(text.len()).map_err(|_| LitError::TooLarge)?;
     let rest = text.strip_prefix('c').ok_or(LitError::NotThatKind)?;
     let mut out = Vec::new_in(alloc);
     if let Some(raw) = rest.strip_prefix('r') {

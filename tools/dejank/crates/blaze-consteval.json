@@ -1,8 +1,8 @@
 {
   "crate": "blaze-consteval",
   "status": "clean",
-  "wave": 3,
-  "last_pr": 4001,
+  "wave": 4,
+  "last_pr": 4031,
   "fixed": [
     {
       "pr": 3879,
@@ -54,6 +54,34 @@
         "crates/blaze-consteval/src/tests.rs",
         "crates/blaze-consteval/src/tests/transmute_unchecked.rs"
       ]
+    },
+    {
+      "pr": 4031,
+      "lane": "H170",
+      "severity": "P1",
+      "summary": "Bound CTFE work and reject invalid widths, layouts, addresses and record columns before use",
+      "mechanism": "Checked integer and float boundaries, target extents, scalar access, relocation and register ranges. Bounded lowering, generic layout expansion, portable imports, schema and static walks, dependency scans and fixture settlement. Removed Stage-0 let chains and finite-enum catch-alls. Added source regression cases for arithmetic, literal ranges, malformed records and memory operations.",
+      "files": [
+        "crates/blaze-consteval/src/arith.rs",
+        "crates/blaze-consteval/src/code_id.rs",
+        "crates/blaze-consteval/src/comptime_types.rs",
+        "crates/blaze-consteval/src/drop_ask.rs",
+        "crates/blaze-consteval/src/fixture.rs",
+        "crates/blaze-consteval/src/layout.rs",
+        "crates/blaze-consteval/src/lib.rs",
+        "crates/blaze-consteval/src/lit.rs",
+        "crates/blaze-consteval/src/machine.rs",
+        "crates/blaze-consteval/src/machine/code.rs",
+        "crates/blaze-consteval/src/machine/late.rs",
+        "crates/blaze-consteval/src/machine/lets.rs",
+        "crates/blaze-consteval/src/machine/portable.rs",
+        "crates/blaze-consteval/src/mem.rs",
+        "crates/blaze-consteval/src/record.rs",
+        "crates/blaze-consteval/src/soft.rs",
+        "crates/blaze-consteval/src/tests.rs",
+        "crates/blaze-consteval/src/tests/closure_fn_ptr.rs",
+        "crates/blaze-consteval/src/tests/type_id.rs"
+      ]
     }
   ],
   "open": [
@@ -70,9 +98,11 @@
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Canonical constant evaluation, memory model, and CTFE validity crate; zero open in-crate P0/P1 findings after Wave-1 (H13 #3879), Wave-2 (H44 #3939), and Wave-3 (H103 #4001)."
+    "notes": "Constant evaluation, memory and validity remain together. H170 guards the evaluator boundary while retaining blaze-build as the owner of layout and drop facts. No known open in-crate P0/P1 findings after Wave 4."
   },
   "conclusions": [
+    "The fixture module is exposed by the testing feature and cfg(test). The H170 review preserved World::build and int_of, checked callers under crates/, and added source regressions for padded divisors, NaN casts, long literals, relocation reset and wasm32 bounds.",
+    "H170 Wave 4 was a source-only audit. The crate already forbids unsafe code. Interpreter fuel is separate from bounded compilation, layout and identity walks so cache state does not determine the execution budget. Compilation and regression cases were not run.",
     "int<->ptr cast provenance and partial pointer overwrite clobbering were hardened and tested in H13 (#3879).",
     "4 Wave-2 P0 soundness bugs (mut_static preservation, ConstRecord::init_masks, pointer alignment, and macro/const deps) were closed in H44 (#3939).",
     "All 3 final Wave-3 P1s (recursive safe-reference referent validation with cycle/fuel/UnsafeCell/DST/static-subobject handling, unloaded static place_offset bounds via ensure_static_layout, and Origin::Fn provenance across validate_parts and typed loads) were closed by construction in H103 (#4001); ZERO in-crate P0/P1 findings remain.",

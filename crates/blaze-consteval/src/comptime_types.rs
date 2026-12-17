@@ -9,7 +9,7 @@ use blaze_comptime::{
     TypeSynthesisError, diff_fn_key, partial_fn_key, soa_columns_fn_key, synthesize_diff,
     synthesize_partial, synthesize_soa_columns,
 };
-use blaze_hash::cap::Map;
+use blaze_hash::cap::{Entry, Map};
 use blaze_ids::Hasher;
 use blaze_own::{Alloc, DropWith};
 
@@ -21,6 +21,7 @@ pub const COMPTIME_TYPE_RECORD_DOMAIN: &str = "blaze-consteval comptime-type 1";
 fn record_prefix(fn_key: TypeKey, arg_count: usize) -> Hasher {
     let mut h = Hasher::new(COMPTIME_TYPE_RECORD_DOMAIN);
     h.update(&fn_key.0);
+    // The record format uses 64 bits for counts on both 32- and 64-bit hosts.
     h.update(&(arg_count as u64).to_le_bytes());
     h
 }
@@ -68,7 +69,7 @@ impl CachedStruct {
             struct_key: self.key,
             ty: self.ty,
             type_id_bits: self.key.type_id_u128(),
-            field_count: self.fields as usize,
+            field_count: self.fields as usize, // u32 fits every supported host index.
             cache_hit: false,
         }
     }
@@ -214,11 +215,12 @@ impl ComptimeTypeEvaluator {
             .get_synthesized_by_ty(synth_ty)
             .ok_or(TypeSynthesisError::NotAStruct { ty: synth_ty })?;
         let record = CachedStruct { key: entry.key, ty: synth_ty, fields: entry.fields_len };
-        let previous = self
-            .records
-            .try_insert(record_key, record)
-            .map_err(|_| TypeSynthesisError::AllocFailed)?;
-        assert!(previous.is_none(), "comptime type record already present after a cache miss");
+        match self.records.try_entry(record_key).map_err(|_| TypeSynthesisError::AllocFailed)? {
+            Entry::Vacant(slot) => {
+                slot.insert(record);
+            }
+            Entry::Occupied(_) => return Err(TypeSynthesisError::ConflictingTypeKey { key: record.key.as_type_key() }),
+        }
         Ok(record.result(record_key))
     }
 }
