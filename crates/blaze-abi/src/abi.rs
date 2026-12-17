@@ -453,19 +453,21 @@ pub fn plan_module_abi<'a>(
     }
 
     // Compute Tarjan SCC ID per function (deterministic reverse topological order).
-    let sccs = tarjan_sccs(n, adj_offsets, &adj, alloc);
+    let sccs = LinearGuard::new(
+        tarjan_sccs(n, adj_offsets, &adj, alloc),
+        |order| order.drop_with(alloc),
+    );
     drop(adj);
-    let scc_count = sccs.offsets.len().saturating_sub(1);
-    for scc_id in 0..scc_count {
-        let start = sccs.offsets.get(scc_id).copied().and_then(|v| usize::try_from(v).ok()).unwrap_or(0);
-        let end = sccs.offsets.get(scc_id + 1).copied().and_then(|v| usize::try_from(v).ok()).unwrap_or(start);
-        for &node_u32 in sccs.nodes.get(start..end).unwrap_or(&[]) {
+    for scc_id in 0..sccs.len() {
+        for &node_u32 in sccs.component(scc_id) {
             let Ok(node) = usize::try_from(node_u32) else { continue };
             if let Some(dst) = fn_scc.get_mut(node) {
                 *dst = scc_id;
             }
         }
     }
+
+    drop(sccs);
 
     // Phase 3: Rule 5 — Global SCC / call-chain pass-through pointer pinning.
     let mut stats = ZeroAbiStats::default();

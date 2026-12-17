@@ -1868,10 +1868,12 @@ fn opt_matches_evaluator_across_150_random_lir_programs() {
     let standalone_compared = core::cell::Cell::new(0u32);
 
     blaze_sim::check(Config::cases(150), |tape: &Tape| {
-        let (func, args) = blaze_lir::random::flat(tape, &blaze_lir::random::BASELINE, Global).map_err(|why| Broke::Harness(format!("build: {why:?}")))?;
-        let view = func.view();
+        let program = blaze_lir::random::flat(tape, &blaze_lir::random::BASELINE, Global)
+            .map_err(|why| Broke::Harness(format!("build: {why:?}")))?;
+        let view = program.func().view();
+        let args = program.args();
         let v = verify(view).map_err(|why| Broke::Harness(format!("verify: {why:?}")))?;
-        let want = match eval::run_in(view, &args, FUEL, Global) {
+        let want = match eval::run_in(view, args, FUEL, Global) {
             Ok(Outcome::Returned(vals)) => match vals.as_slice() {
                 [Val::Int(n)] => n.truncate_to::<u64>(),
                 [] | [Val::Ptr { .. } | Val::Pair(..) | Val::Uninit | Val::Tuple { .. }] | [_, _, ..] => return Ok(()),
@@ -1881,7 +1883,7 @@ fn opt_matches_evaluator_across_150_random_lir_programs() {
 
         let garbage = tape.next_u64("garbage above arg widths");
         let mut regs = [0u64; 4];
-        for (at, (inst, arg)) in view.params(Block(0)).zip(&args).enumerate() {
+        for (at, (inst, arg)) in view.params(Block(0)).zip(args).enumerate() {
             let Val::Int(bits) = *arg else { return Ok(()) };
             let width = view.ty(Value(must_ok(u32::try_from(inst)))).bits(64);
             regs[at] = bits.truncate_to::<u64>() | (garbage & !mask(width));
@@ -4253,8 +4255,14 @@ block4 normal:
 ";
         let non_rpo = must_ok_msg(blaze_lir::parse::parse(non_rpo_src), "parses non-RPO LIR");
         assert!(
-            must_ok(blaze_lir::coldsplit::reorder_blocks_rpo(non_rpo.view(), alloc)).is_some(),
-            "test input must genuinely be non-RPO"
+            must_ok(blaze_lir::coldsplit::reorder_blocks_rpo(non_rpo.view(), alloc)).is_some_and(|rpo| {
+                let input = non_rpo.view();
+                let output = rpo.func().view();
+                let map = rpo.old_inst_of_new();
+                map.len() == output.len()
+                    && map.iter().enumerate().all(|(new, &old)| old < input.len() && output.op(new) == input.op(old))
+            }),
+            "reordering must map every output instruction to its original opcode"
         );
         let (emitted2, _, _) = must_ok(crate::opt::misel::emit_mfunc_ssa_a64(
             must_ok(verify(non_rpo.view())),

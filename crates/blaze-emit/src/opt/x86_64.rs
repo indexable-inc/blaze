@@ -2869,7 +2869,7 @@ fn emit_opt_x64_inner<'a>(
     // Canonicalize into dominator-respecting RPO order before linear-interval register allocation.
     let rpo_owned = blaze_lir::coldsplit::reorder_blocks_rpo(view, alloc)
         .map_err(|error| super::MidendError::Pass { pass: super::MidendPass::ReorderBlocksRpo, error }.into_tier())?;
-    let view = rpo_owned.as_ref().map_or(view, |r| r.func.view());
+    let view = rpo_owned.as_ref().map_or(view, |r| r.func().view());
 
     let func_sig = view.sig(SigId(view.head.sig));
 
@@ -2936,7 +2936,7 @@ fn emit_opt_x64_inner<'a>(
             }
             let orig_inst = rpo_owned
                 .as_ref()
-                .and_then(|r| r.old_inst_of_new.get(term).copied())
+                .and_then(|r| r.old_inst_of_new().get(term).copied())
                 .unwrap_or(term);
             profile.branch_counts(body, u32_of(orig_inst))
         };
@@ -3090,7 +3090,7 @@ fn emit_opt_x64_inner<'a>(
             set_at(last_use, i, i);
             if !ordinals.is_empty() && view.op(i) == Op::Unreachable {
                 let old = match &rpo_owned {
-                    Some(r) => *r.old_inst_of_new.get(i).ok_or(TierError::Refused {
+                    Some(r) => *r.old_inst_of_new().get(i).ok_or(TierError::Refused {
                         tier: TIER, inst: Some(u32_of(i)), what: "missing x86-64 instruction mapping",
                     })?,
                     None => i,

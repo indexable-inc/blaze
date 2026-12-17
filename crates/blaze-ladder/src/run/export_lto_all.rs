@@ -82,7 +82,7 @@ use super::super::session::codec::{self, put_len, put_u32, put_u64};
 use crate::body_ids::Walk;
 use crate::code_records::{Callee, CodeRecordError, DirectIselAttempt, InstanceNames};
 use crate::front2::builtins_shim::BoundRef;
-use crate::guarded::{Covariant, Guarded, SharedVec, dedup_sorted, guard};
+use crate::guarded::{Covariant, Guarded, OwnedVec, SharedVec, dedup_sorted, guard};
 use crate::run::make_one::quotient_arguments;
 use crate::run::make_one::session::{self, CompileSession, MachineDeclarations};
 use crate::symbols::{static_symbol, tls_symbol};
@@ -1305,7 +1305,7 @@ fn compute_scc_lto_keys<'a>(
     nodes: &NodeTable,
     adj_offsets: &[u32],
     adj: &[u32],
-    sccs: &blaze_lir::lto::SccOrder<Alloc<'a>>,
+    sccs: &SccOrder,
     producer: Option<LtoProducerId>,
     opts: &ExportLtoOpts<'_>,
     bound_routines: Option<BoundRef<'_>>,
@@ -3602,9 +3602,9 @@ fn compute_streaming_profile_digest(
 /// comp_len)` for one Tarjan SCC before LIR lowering so heavyweight SCCs enter the earliest full
 /// wavefront batch instead of stranding in a small tail batch.
 #[inline]
-fn scc_lpt_weight<A: core::alloc::Allocator>(
+fn scc_lpt_weight(
     scc_idx: usize,
-    sccs: &SccOrder<A>,
+    sccs: &SccOrder,
     adj_offsets: &[u32],
 ) -> (usize, usize) {
     let comp = sccs.component(scc_idx);
@@ -3622,9 +3622,9 @@ fn scc_lpt_weight<A: core::alloc::Allocator>(
 /// Sorts cache-missed SCCs at one wavefront level in deterministic LPT order: descending by
 /// `(total_out_degree, comp_len)`, breaking ties by `scc_idx` ascending (Rule 25).
 #[cfg(test)]
-fn lpt_sort_missed_sccs<A: core::alloc::Allocator>(
+fn lpt_sort_missed_sccs(
     missed_sccs: &mut [usize],
-    sccs: &SccOrder<A>,
+    sccs: &SccOrder,
     adj_offsets: &[u32],
 ) {
     missed_sccs.sort_unstable_by(|&a, &b| {
@@ -3642,8 +3642,8 @@ fn lpt_sort_missed_sccs<A: core::alloc::Allocator>(
 /// where `self_weight(scc) = sum_{u in scc} body_bytes_est[u] + out_deg * 32 + comp_len * 64`.
 /// Heavy straggler SCCs and deep critical chains always launch first while tiny leaves fill the
 /// gaps beside them (Rule 100: zero batch barriers, minimal tail latency).
-fn compute_scc_lpt_critical_path_priorities<'a, A: core::alloc::Allocator>(
-    sccs: &SccOrder<A>,
+fn compute_scc_lpt_critical_path_priorities<'a>(
+    sccs: &SccOrder,
     adj_offsets: &[u32],
     scc_callers_offsets: &[usize],
     scc_callers: &[u32],
@@ -5682,7 +5682,7 @@ where
 
 #[expect(clippy::too_many_arguments, reason = "global upfront parallel + serial BLZOLT01 SCC cache-hit probe (zero wavefront barriers)")]
 fn probe_all_sccs_cache_hits<'w, 'wa, 'a, R, C>(
-    sccs: &SccOrder<Alloc<'a>>,
+    sccs: &SccOrder,
     node_lto_keys: &[Option<[u8; 32]>],
     eligible_rows: &[usize],
     nodes: &mut NodeTable,
@@ -6151,7 +6151,7 @@ fn pre_emit_dedup_missed_singletons<'a, R: LtoRunner>(
     num_nodes: usize,
     num_sccs: usize,
     eligible_rows: &[usize],
-    sccs: &SccOrder<Alloc<'a>>,
+    sccs: &SccOrder,
     scc_depths: Option<&[u32]>,
     nodes: &mut NodeTable,
     adj_offsets: &[u32],
@@ -6800,8 +6800,8 @@ fn execute_missed_scc<F: FrontierView + ClobbersLookup + ?Sized>(
     let mut worker_lir_hits = 0usize;
 
     let mut scc_origins: SharedVec<BatchOrigin> = SharedVec::with_capacity_in(comp_len, shared);
-    let mut mod_bodies: Vec<ModuleBody<SharedAlloc<'static>>, SharedAlloc<'static>> =
-        Vec::with_capacity_in(comp_len, shared);
+    // Only the batch buffer is worker-local. Its functions can escape into the shared result.
+    let mut mod_bodies = OwnedVec::with_capacity_in(comp_len, scratch);
     let mut scc_by_sym: SymIndexMap =
         Map::new(MapOpts { hasher: FixedState, alloc: shared, capacity: Some(comp_len) });
 
@@ -6874,7 +6874,7 @@ fn execute_missed_scc<F: FrontierView + ClobbersLookup + ?Sized>(
 
         let b_idx = scc_origins.len();
         scc_by_sym.insert(sym.0, b_idx);
-        mod_bodies.push(ModuleBody { id: BodyId(sym.0), func: built.func });
+        mod_bodies.push_in(ModuleBody { id: BodyId(sym.0), func: built.func });
         scc_origins.push_in(BatchOrigin {
             node_idx: u,
             row,
@@ -7005,7 +7005,8 @@ fn execute_missed_scc<F: FrontierView + ClobbersLookup + ?Sized>(
             Arch::X86_64 => RegBudget::X86_64,
             Arch::Arm64 | Arch::Nvptx64 | Arch::Amdgpu => RegBudget::AARCH64,
         };
-        let optimize_hot = |bodies, node_rows: &[usize],
+        let optimize_hot = |bodies: &mut [ModuleBody<SharedAlloc<'static>>],
+                            node_rows: &[usize],
                             cold_batch_funcs: &[Option<blaze_lir::Func<SharedAlloc<'static>>>],
                             elapsed: &mut u64| {
             let lto_watch = ProgressLtoNodeWatch { sink: progress, node_rows };
@@ -7046,15 +7047,17 @@ fn execute_missed_scc<F: FrontierView + ClobbersLookup + ?Sized>(
                     hot_rows.0.push(orig.row);
                 }
             }
-            let lto = optimize_hot(mod_bodies, hot_rows.0.as_slice(), &[], &mut inline_ns)?;
+            let lto = optimize_hot(
+                mod_bodies.as_mut_slice(), hot_rows.0.as_slice(), &[], &mut inline_ns,
+            )?;
+            drop(mod_bodies);
             let mut out = SharedVec::with_capacity_in(lto.bodies.len(), shared);
             for opt in lto.bodies {
                 out.push_in(BatchLtoBody::Hot(opt));
             }
             out
         } else {
-            let mut hot_mod_bodies: Vec<ModuleBody<SharedAlloc<'static>>, SharedAlloc<'static>> =
-                Vec::with_capacity_in(hot_count, shared);
+            let mut hot_mod_bodies = OwnedVec::with_capacity_in(hot_count, scratch);
             let mut hot_rows = with alloc = scratch {
                 guard(CapVec::<usize>::with_capacity(hot_count), alloc)
             };
@@ -7067,7 +7070,7 @@ fn execute_missed_scc<F: FrontierView + ClobbersLookup + ?Sized>(
                 .zip(scc_profiles.0.iter()).zip(scc_origins.iter()).enumerate()
             {
                 if profile != EmitProfile::Fast {
-                    hot_mod_bodies.push(mb);
+                    hot_mod_bodies.push_in(mb);
                     with alloc = scratch {
                         hot_rows.0.push(origin.row);
                     }
@@ -7080,8 +7083,10 @@ fn execute_missed_scc<F: FrontierView + ClobbersLookup + ?Sized>(
                 }
             }
             let lto = optimize_hot(
-                hot_mod_bodies, hot_rows.0.as_slice(), cold_batch_funcs.as_slice(), &mut inline_ns,
+                hot_mod_bodies.as_mut_slice(), hot_rows.0.as_slice(),
+                cold_batch_funcs.as_slice(), &mut inline_ns,
             )?;
+            drop(hot_mod_bodies);
             let optimized_cold = optimize_cold(
                 cold_indices.0.as_slice(), ColdFuncSource::Filtered(cold_batch_funcs.as_slice()),
                 scc_origins.as_slice(), &mut inline_ns,
@@ -7566,16 +7571,19 @@ fn thin_summary_key(base_digest: [u8; 32], sym: Symbol, lir_key: [u8; 32]) -> [u
     h.finish().0
 }
 
-fn build_singleton_sccs<'a>(num_nodes: usize, alloc: Alloc<'a>) -> SccOrder<Alloc<'a>> {
-    let mut nodes = Vec::with_capacity_in(num_nodes, alloc);
-    let mut offsets = Vec::with_capacity_in(num_nodes.saturating_add(1), alloc);
-    for u in 0..num_nodes {
-        let u_u32 = u.saturate::<u32>();
-        nodes.push(u_u32);
-        offsets.push(u_u32);
+fn build_singleton_sccs(num_nodes: usize, alloc: Alloc<'_>) -> Guarded<'_, SccOrder> {
+    let mut order = guard(SccOrder { nodes: CapVec::new(), offsets: CapVec::new() }, alloc);
+    with alloc = alloc {
+        order.0.nodes.reserve(num_nodes);
+        order.0.offsets.reserve(num_nodes.saturating_add(1));
+        for u in 0..num_nodes {
+            let u_u32 = u.saturate::<u32>();
+            order.0.nodes.push(u_u32);
+            order.0.offsets.push(u_u32);
+        }
+        order.0.offsets.push(num_nodes.saturate::<u32>());
     }
-    offsets.push(num_nodes.saturate::<u32>());
-    SccOrder { nodes, offsets }
+    order
 }
 
 /// Computes item-incremental `LtoMode::Thin` store keys strictly from each function's own LIR
@@ -7918,7 +7926,7 @@ fn mark_address_uses<'a>(
 
 fn full_scc_callers<'a>(
     nodes: &mut NodeTable,
-    sccs: &SccOrder<Alloc<'a>>,
+    sccs: &SccOrder,
     adj_offsets: &[u32],
     adj: &[u32],
     alloc: Alloc<'a>,
@@ -8269,11 +8277,12 @@ where
     if is_thin {
         opts.policy.max_depth = 1;
     }
-    let sccs = if is_thin {
+    let scc_owner = if is_thin {
         build_singleton_sccs(num_nodes, alloc)
     } else {
-        tarjan_sccs(num_nodes, adj_offsets.0.as_slice(), adj.0.as_slice(), alloc)
+        guard(tarjan_sccs(num_nodes, adj_offsets.0.as_slice(), adj.0.as_slice(), alloc), alloc)
     };
+    let sccs = &scc_owner.0;
     let num_sccs = sccs.len();
     {
         let node_sccs = nodes.sccs_mut();
@@ -8315,7 +8324,7 @@ where
     } else {
         mark_address_uses(walk, eligible_rows, &mut nodes, adj_offsets.0.as_slice(), adj.0.as_slice(), alloc);
         LtoSchedule::Full(full_scc_callers(
-            &mut nodes, &sccs, adj_offsets.0.as_slice(), adj.0.as_slice(), alloc,
+            &mut nodes, sccs, adj_offsets.0.as_slice(), adj.0.as_slice(), alloc,
         ))
     };
     let node_lto_keys = {
@@ -8328,7 +8337,7 @@ where
                 producer_digest, &opts, bound_routines, persisted_pgo.as_ref(), effective_hot_threshold, alloc,
             ),
             LtoSchedule::Full(_) => compute_scc_lto_keys(
-                &nodes, adj_offsets.0.as_slice(), adj.0.as_slice(), &sccs,
+                &nodes, adj_offsets.0.as_slice(), adj.0.as_slice(), sccs,
                 producer_digest, &opts, bound_routines, persisted_pgo.as_ref(), effective_hot_threshold, alloc,
             ),
         }
@@ -8386,7 +8395,7 @@ where
 
     // Stage A: Global upfront `BLZOLT01` SCC cache probe across all `num_sccs` (zero wavefront barriers!).
     let scc_cached = probe_all_sccs_cache_hits(
-        &sccs,
+        sccs,
         node_lto_keys.0.as_slice(),
         eligible_rows,
         &mut *nodes,
@@ -8550,7 +8559,7 @@ where
                 };
                 let plan = pre_emit_dedup_missed_singletons(
                     walk, machine, missed_nodes.0.as_slice(), num_nodes, num_sccs, eligible_rows,
-                    &sccs, None, &mut nodes, adj_offsets, adj, lir_sources.0.as_slice(), &thin_lir_slab,
+                    sccs, None, &mut nodes, adj_offsets, adj, lir_sources.0.as_slice(), &thin_lir_slab,
                     None, None, persisted_pgo.as_ref(), runner, shared, alloc,
                 )?;
                 // Sort missed nodes heaviest-first (LPT) for optimal parallel load balance, then remap
@@ -8662,7 +8671,7 @@ where
                     num_nodes,
                     num_sccs,
                     eligible_rows,
-                    &sccs,
+                    sccs,
                     Some(scc_depths.0.as_slice()),
                     &mut *nodes,
                     adj_offsets.0.as_slice(),
@@ -8845,7 +8854,7 @@ where
                 // `weight(scc) = self_weight(scc) + max(weight(parent))`
                 // and build compact CSR tables for `runner.par_dag`.
                 let scc_priorities = compute_scc_lpt_critical_path_priorities(
-                    &sccs,
+                    sccs,
                     adj_offsets.0.as_slice(),
                     eff_callers_offsets,
                     eff_callers,
@@ -9693,7 +9702,7 @@ mod tests {
         let base_lir = [Some([0xA1; 32]), Some([0xB2; 32]), Some([0xC3; 32])];
         let adj_offsets = [0u32, 1, 1, 1];
         let adj = [1u32];
-        let sccs = tarjan_sccs(3, &adj_offsets, &adj, alloc);
+        let sccs = super::Covariant::new(tarjan_sccs(3, &adj_offsets, &adj, alloc), alloc);
         let mut node_scc = [0u32; 3];
         for scc_idx in 0..sccs.len() {
             for &n in sccs.component(scc_idx) {
@@ -10482,7 +10491,7 @@ mod tests {
         //   4, 5 -> leaves  (out_deg = 0 each)
         let adj_offsets = [0u32, 2, 3, 4, 5, 5, 5];
         let adj = [4u32, 5, 4, 3, 2];
-        let sccs = tarjan_sccs(6, &adj_offsets, &adj, alloc);
+        let sccs = super::Covariant::new(tarjan_sccs(6, &adj_offsets, &adj, alloc), alloc);
         let mut scc_ids = with alloc = alloc {
             guard(CapVec::<usize>::with_capacity(sccs.len()), alloc)
         };
@@ -10648,7 +10657,7 @@ mod tests {
         let syms = [Symbol([0x11; 32]), Symbol([0x22; 32])];
         let adj_offsets = [0u32, 1, 1];
         let adj = [1u32];
-        let sccs = tarjan_sccs(2, &adj_offsets, &adj, alloc);
+        let sccs = super::Covariant::new(tarjan_sccs(2, &adj_offsets, &adj, alloc), alloc);
         let mut node_scc = [0u32; 2];
         for scc_idx in 0..sccs.len() {
             for &n in sccs.component(scc_idx) {
@@ -11324,7 +11333,7 @@ mod tests {
         //   tiny leaf: node 4 (body_bytes_est = 100 -> lowest priority!)
         let adj_offsets = [0u32, 0, 1, 2, 2, 2];
         let adj = [0u32, 1];
-        let sccs = tarjan_sccs(5, &adj_offsets, &adj, alloc);
+        let sccs = super::Covariant::new(tarjan_sccs(5, &adj_offsets, &adj, alloc), alloc);
         let mut scc_of = [0usize; 5];
         for s in 0..sccs.len() {
             for &n in sccs.component(s) {
@@ -11901,7 +11910,7 @@ mod tests {
                     flags: f,
                 });
             }
-            let sccs = tarjan_sccs(1, &[0, 0], &[], alloc);
+            let sccs = super::Covariant::new(tarjan_sccs(1, &[0, 0], &[], alloc), alloc);
             let pgo_empty = PgoSiteTable::new_in(&[], &[], 1, shared);
             let ind = IndirectSiteEntry::monomorphic(BodyId(sym_c.0), 1, BodyId(sym_leaf.0), 100, 100);
             let pgo_ind = PgoSiteTable::new_with_indirect_in(&[], &[], &[ind], 1, shared);
@@ -12617,18 +12626,19 @@ mod tests {
                 }
                 let mut rem = Vec::with_capacity_in(node_count, out_alloc);
                 rem.extend_from_slice(deps_count);
-                let mut ready = DagReadyHeap::with_capacity_in(node_count, out_alloc);
+                let scratch = out_alloc.local();
+                let mut ready = guard(DagReadyHeap::with_capacity(node_count, scratch), scratch);
                 for (u, &deg) in deps_count.iter().enumerate() {
                     if deg == 0 {
-                        ready.push(priorities[u], crate::must_ok(u32::try_from(u), "fixture value fits u32"));
+                        let id = crate::must_ok(u32::try_from(u), "fixture value fits u32");
+                        ready.0.push(priorities[u], id, scratch);
                     }
                 }
                 let mut slots: SharedVec<Option<T>> = SharedVec::with_capacity_in(node_count, out_alloc);
                 for _ in 0..node_count {
                     slots.push_in(None);
                 }
-                let scratch = out_alloc.local();
-                while let Some((_, u_u32)) = ready.pop() {
+                while let Some((_, u_u32)) = ready.0.pop() {
                     let u = crate::must_ok(usize::try_from(u_u32), "fixture value fits usize");
                     self.dispatched.borrow_mut().push(u);
                     let val = {
@@ -12642,7 +12652,7 @@ mod tests {
                         let v = crate::must_ok(usize::try_from(v_u32), "fixture value fits usize");
                         rem[v] -= 1;
                         if rem[v] == 0 {
-                            ready.push(priorities[v], v_u32);
+                            ready.0.push(priorities[v], v_u32, scratch);
                         }
                     }
                 }
@@ -12740,11 +12750,13 @@ mod tests {
                 }
             }
             let mut rem: Vec<AtomicU32, SharedAlloc<'static>> = Vec::with_capacity_in(node_count, out_alloc);
-            let mut ready_heap = DagReadyHeap::with_capacity_in(node_count, out_alloc);
+            let local = out_alloc.local();
+            let mut ready_heap = guard(DagReadyHeap::with_capacity(node_count, local), local);
             for (u, &deg) in deps_count.iter().enumerate() {
                 rem.push(AtomicU32::new(deg));
                 if deg == 0 {
-                    ready_heap.push(priorities[u], crate::must_ok(u32::try_from(u), "fixture value fits u32"));
+                    let id = crate::must_ok(u32::try_from(u), "fixture value fits u32");
+                    ready_heap.0.push(priorities[u], id, local);
                 }
             }
             let mut slots: SharedVec<bstd::sync::PublishOnce<T>> =
@@ -12754,7 +12766,8 @@ mod tests {
             }
 
             let label = if self.0.is_some() { "test: kahn ready" } else { "test: par kahn ready" };
-            let queue = bstd::sync::Lock::new(label, ready_heap);
+            // Workers borrow only the heap. Its local teardown guard outlives the scoped join.
+            let queue = bstd::sync::Lock::new(label, &mut ready_heap.0);
             let done_count = AtomicUsize::new(0);
             let rem_ref = rem.as_slice();
             let slots_ref = slots.as_slice();
@@ -12806,7 +12819,7 @@ mod tests {
                                     }
                                     loop {
                                         if let Some(mut q) = queue_ref.try_lock() {
-                                            q.push(priorities[v], v_u32);
+                                            q.push(priorities[v], v_u32, scratch);
                                             break;
                                         }
                                         std::thread::yield_now();
@@ -14170,7 +14183,7 @@ mod tests {
                     flags: f,
                 });
             }
-            let sccs = tarjan_sccs(1, &[0, 0], &[], alloc);
+            let sccs = super::Covariant::new(tarjan_sccs(1, &[0, 0], &[], alloc), alloc);
             let mut opts = ExportLtoOpts::for_export(blaze_emit::Isa {
                 arch: blaze_emit::Arch::Arm64,
                 lse: true,

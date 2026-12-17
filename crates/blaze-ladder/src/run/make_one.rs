@@ -5480,13 +5480,14 @@ fn build_do_machine_instance<'a>(
             what: "a `.do` machine suspend point has an unreachable resume block",
         },
     })?;
-    if !split.graph.zero_pin_proven {
+    if !split.graph().zero_pin_proven {
         return Err(BuildError::Malformed {
             what: "a `.do` machine split did not prove the zero-Pin relocation invariant",
         });
     }
-    let _on_cancel = blaze_lir::VerifiedFunc::new(split.on_cancel).map_err(BuildError::Verify)?;
-    let func = blaze_lir::VerifiedFunc::new(split.step).map_err(BuildError::Verify)?;
+    let (step, on_cancel, _) = split.into_parts();
+    let _on_cancel = blaze_lir::VerifiedFunc::new(on_cancel).map_err(BuildError::Verify)?;
+    let func = blaze_lir::VerifiedFunc::new(step).map_err(BuildError::Verify)?;
     if !func.view().refs.is_empty() {
         return Err(BuildError::Unsupported {
             expr: view.root,

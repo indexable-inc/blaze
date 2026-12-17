@@ -460,8 +460,8 @@ fn direct(view: View<'_>, shape: Shape, upvars: [u64; 2], cancel: Option<u32>) -
 /// The pass's outputs, driven as a state machine: `poll` until it is not Pending, or `drop`
 /// where `cancel` says; a state that returned is dropped too, which must do nothing.
 fn machine<A: Allocator>(split: &Split<A>, upvars: [u64; 2], cancel: Option<u32>, most_polls: u64) -> Result<Vec<Event>, Fault> {
-    let (poll, glue) = (split.poll.view(), split.drop.view());
-    let layout = &split.layout;
+    let (poll, glue) = (split.poll().view(), split.drop_fn().view());
+    let layout = split.layout();
     let mut world = World::new(crate::index(layout.size), upvars);
     let state = Val::Ptr { region: 0, at: 0 };
     // Whoever makes the state stores `Unresumed`.
@@ -536,8 +536,8 @@ fn machine<A: Allocator>(split: &Split<A>, upvars: [u64; 2], cancel: Option<u32>
 
 /// Whether the body and its split agree on every schedule.
 fn agree<A: Allocator>(view: View<'_>, shape: Shape, split: &Split<A>, upvars: [u64; 2]) -> Result<(), Broke> {
-    let texts = || format!("{}\npoll:\n{}\ndrop:\n{}", print(view), print(split.poll.view()), print(split.drop.view()));
-    for (name, func) in [("poll", &split.poll), ("drop", &split.drop)] {
+    let texts = || format!("{}\npoll:\n{}\ndrop:\n{}", print(view), print(split.poll().view()), print(split.drop_fn().view()));
+    for (name, func) in [("poll", split.poll()), ("drop", split.drop_fn())] {
         verify(func.view()).map_err(|e| Broke::Oracle(format!("the {name} is not LIR: {e}\n{}", texts())))?;
         if func.ops.iter().any(|&op| op == Op::Suspend.to_byte() || op == Op::Cancelled.to_byte()) {
             return Err(Broke::Oracle(format!("a `suspend` or `cancelled` left in the {name}\n{}", texts())));
@@ -920,7 +920,7 @@ fn case(t: &Tape, plant: Plant) -> Result<(), Broke> {
     let upvars = [t.below(50, "an upvar"), t.below(50, "an upvar")];
     let split = split_planted(view, made.shape, plant, TestHeap)
         .map_err(|e| split_error(e, view))?;
-    for field in split.layout.fields.iter() {
+    for field in split.layout().fields.iter() {
         if let Saved::Slot(slot) = field.what {
             if made.temps.contains(&slot) {
                 return Err(Broke::Oracle(format!("the state keeps {slot}, dead at every suspend\n{}", print(view))));
@@ -1002,16 +1002,16 @@ fn the_state_holds_what_crosses_a_suspend_and_nothing_else() {
     let func = must_ok_msg(b.finish_checked(), "the body is LIR");
     let shape = Shape { state_param: STATE, prefix_size: PREFIX, prefix_align: 3, unresumed: Block(3) };
     let split = must_ok_msg(split(func.view(), shape, TestHeap), "the body splits");
-    let layout = &split.layout;
+    let layout = split.layout();
     assert_eq!((layout.size, layout.align, layout.tag_offset, layout.tag_ty, layout.points), (40, 3, 32, Ty::I8, 1));
     assert_eq!(
-        &layout.fields[..],
+        layout.fields.as_slice(),
         &[
             StateField { what: Saved::Slot(kept), offset: 16, size: 8, align: 3, ty: Ty::NONE },
             StateField { what: Saved::Value(sum), offset: 24, size: 8, align: 3, ty: Ty::I64 },
         ]
     );
-    assert_eq!((split.poll.slots.len(), split.drop.slots.len()), (1, 1));
+    assert_eq!((split.poll().slots.len(), split.drop_fn().slots.len()), (1, 1));
     // Upvar 5, contexts 1 and 2: Pending, then Ready(5 + (5 + 1) + 7); cancelled at the
     // suspend, the cancel path sees 5 + 1.
     let direct_full = must_ok_msg(direct(func.view(), shape, [5, 9], None), "the body runs");
@@ -1110,7 +1110,7 @@ fn eval_split_polls(split: &Split<TestHeap>, upvars: [u64; 2], contexts: &[u64])
         }
     }
 
-    let layout = &split.layout;
+    let layout = split.layout();
     let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
     let ret_params = vec![Param::of(Ty::I64); contexts.len() * 2];
     let driver_sig = b.sig(Conv::C, Variadic::No, &[], &ret_params);
@@ -1146,7 +1146,7 @@ fn eval_split_polls(split: &Split<TestHeap>, upvars: [u64; 2], contexts: &[u64])
     b.ret(&outs);
 
     let driver = must_ok_msg(b.finish_checked(), "eval driver is valid LIR");
-    let bodies = SplitBodies { poll: split.poll.view(), drop: split.drop.view() };
+    let bodies = SplitBodies { poll: split.poll().view(), drop: split.drop_fn().view() };
     let outcome = must_ok_msg(run_calls_in(driver.view(), DRIVER_ID, &[], FUEL, &bodies, TestHeap), "blaze_lir::eval must run split poll/drop");
     let Outcome::Returned(vals) = outcome else {
         panic!("expected Outcome::Returned from split coroutine eval, got {outcome:?}");
@@ -1163,14 +1163,14 @@ fn eval_split_polls(split: &Split<TestHeap>, upvars: [u64; 2], contexts: &[u64])
         .collect()
 }
 
-/// Returns the `(offset, offset + size)` byte range of saved SSA value `value` in `split.layout`.
+/// Returns the `(offset, offset + size)` byte range of saved SSA value `value` in `split.layout()`.
 fn value_range_of(split: &Split<TestHeap>, value: Value) -> (u32, u32) {
     let field = split
-        .layout
+        .layout()
         .fields
         .iter()
         .find(|f| f.what == Saved::Value(value))
-        .unwrap_or_else(|| panic!("{value} is not saved in StateLayout: {:?}", split.layout.fields));
+        .unwrap_or_else(|| panic!("{value} is not saved in StateLayout: {:?}", split.layout().fields));
     assert_eq!(
         field.offset % (1u32 << field.align),
         0,
@@ -1235,18 +1235,18 @@ fn disjoint_cross_suspend_values_share_frame_slot_and_eval_bit_exact() {
 
     // Causal assertion: graph coloring packs all 3 disjoint `i64` values into offset 16
     // (16 prefix + 8 shared + 1 tag -> 32 bytes), strictly smaller than naive (16 + 24 + 1 -> 48).
-    assert_eq!(colored.layout.size, 32, "colored layout must pack 3 disjoint i64s into 32 bytes");
-    assert_eq!(naive.layout.size, 48, "naive uncolored layout must take 48 bytes");
+    assert_eq!(colored.layout().size, 32, "colored layout must pack 3 disjoint i64s into 32 bytes");
+    assert_eq!(naive.layout().size, 48, "naive uncolored layout must take 48 bytes");
     assert!(
-        colored.layout.size < naive.layout.size,
+        colored.layout().size < naive.layout().size,
         "colored StateLayout.size ({}) must be strictly smaller than naive ({})",
-        colored.layout.size,
-        naive.layout.size
+        colored.layout().size,
+        naive.layout().size
     );
     assert_eq!(value_range_of(&colored, v0), (16, 24));
     assert_eq!(value_range_of(&colored, v1), (16, 24));
     assert_eq!(value_range_of(&colored, v2), (16, 24));
-    assert_eq!((colored.layout.align, colored.layout.tag_offset, colored.layout.tag_ty), (3, 24, Ty::I8));
+    assert_eq!((colored.layout().align, colored.layout().tag_offset, colored.layout().tag_ty), (3, 24, Ty::I8));
 
     // End-to-end execution under `blaze_lir::eval` across all suspend/resume transitions + drop:
     //   upvars = [5, 7], contexts = [1, 2, 3, 4]
@@ -1321,9 +1321,9 @@ fn interfering_cross_suspend_values_never_alias_same_offset() {
         "simultaneously live v0 {r_v0:?} and v2 {r_v2:?} across suspend 1 must not overlap"
     );
     assert_eq!(r_v1, r_v2, "disjoint v1 and v2 should share a slot while avoiding live v0");
-    assert_eq!(colored.layout.size, 40, "16 prefix + 8 (v0) + 8 (v1/v2) + tag -> 40 bytes");
-    assert_eq!(naive.layout.size, 48, "naive uncolored layout takes 48 bytes");
-    assert!(colored.layout.size < naive.layout.size);
+    assert_eq!(colored.layout().size, 40, "16 prefix + 8 (v0) + 8 (v1/v2) + tag -> 40 bytes");
+    assert_eq!(naive.layout().size, 48, "naive uncolored layout takes 48 bytes");
+    assert!(colored.layout().size < naive.layout().size);
 
     // upvars = [10, 20], contexts = [1, 2, 3]:
     //   poll 1: v0 = 11, v1 = 21             -> (PENDING, 11)
@@ -1524,9 +1524,9 @@ fn mixed_type_disjoint_values_preserve_alignment_and_eval_bit_exact() {
     assert_eq!(r_b, (16, 24));
     assert_eq!(r_32, (16, 20));
     assert_eq!(r_1, (20, 21));
-    assert_eq!(colored.layout.size, 32);
-    assert_eq!(naive.layout.size, 40);
-    assert!(colored.layout.size < naive.layout.size);
+    assert_eq!(colored.layout().size, 32);
+    assert_eq!(naive.layout().size, 40);
+    assert!(colored.layout().size < naive.layout().size);
 
     // upvars = [100, 0], contexts = [1, 2, 3, 4]:
     //   poll 1: v_i64 = 101                           -> (PENDING, 101)

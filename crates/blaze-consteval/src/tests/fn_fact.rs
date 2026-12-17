@@ -22,7 +22,7 @@ fn a_missing_fact_is_a_pending_typed_refusal() {
     w.const_fn("g", &[], "u8", "{ unread() }");
     w.konst("M1", "u8", "g()");
     w.konst("M2", "u8", "g()");
-    w.build();
+    w.assert_build();
     let item = w.key("unread");
     assert_eq!(
         refusal(&mut w, "M1"),
@@ -44,7 +44,7 @@ fn a_read_head_without_const_is_not_const() {
     w.const_fn("h", &[], "u8", "{ not_const() }");
     w.konst("N1", "u8", "h()");
     w.konst("N2", "u8", "h()");
-    w.build();
+    w.assert_build();
     let item = w.key("not_const");
     let want = alloc::format!("{:?}", Refusal::NotConstFn { item });
     assert_eq!(refusal(&mut w, "N1"), want, "the first root");

@@ -743,15 +743,15 @@ pub extern "C" fn main() -> i32 {
         let mut subst2 = Subst { args: &[], ground: &mut ground2, scratch: alloc };
         let split = split_do_machine_body(&view, wf_checked, &sig, &mut subst2, &adts, 2, alloc)
             .unwrap_or_else(|e| panic!("split_do_machine_body failed: {e}"));
-        assert!(split.graph.zero_pin_proven, "`.do` machine must prove zero_pin_proven");
-        assert_eq!(split.graph.points, 2);
+        assert!(split.graph().zero_pin_proven, "`.do` machine must prove zero_pin_proven");
+        assert_eq!(split.graph().points, 2);
         assert!(
-            split.layout.fields.iter().all(|f| matches!(f.what, Saved::Value(_))),
+            split.layout().fields.iter().all(|f| matches!(f.what, Saved::Value(_))),
             "zero-Pin machine must not pin stack slots in state: {:?}",
-            split.layout.fields,
+            split.layout().fields,
         );
-        crate::must_ok(blaze_lir::verify(split.step.view()), "split step function must verify");
-        crate::must_ok(blaze_lir::verify(split.on_cancel.view()), "split on_cancel function must verify");
+        crate::must_ok(blaze_lir::verify(split.step().view()), "split step function must verify");
+        crate::must_ok(blaze_lir::verify(split.on_cancel().view()), "split on_cancel function must verify");
         let expected_edges = [
             MachineEdge { from_point: None, to_point: None, kind: MachineEdgeKind::Cancel },
             MachineEdge { from_point: None, to_point: Some(0), kind: MachineEdgeKind::Suspend },
@@ -760,10 +760,10 @@ pub extern "C" fn main() -> i32 {
             MachineEdge { from_point: Some(1), to_point: None, kind: MachineEdgeKind::Return },
             MachineEdge { from_point: Some(1), to_point: None, kind: MachineEdgeKind::Cancel },
         ];
-        assert_eq!(split.graph.edges.as_slice(), &expected_edges);
+        assert_eq!(split.graph().edges.as_slice(), &expected_edges);
 
         // 5. Enforce `#[blaze::max_state_bytes]` ceiling via `split_machine_bounded`.
-        let state_size = split.layout.size;
+        let state_size = split.layout().size;
         assert!(state_size > 0, "suspended workflow state must have non-zero size");
         let exact = crate::must_ok(
             split_machine_bounded(
@@ -775,8 +775,8 @@ pub extern "C" fn main() -> i32 {
             ),
             "exact state_size budget must pass",
         );
-        assert_eq!(exact.layout.size, state_size);
-        assert!(exact.graph.zero_pin_proven);
+        assert_eq!(exact.layout().size, state_size);
+        assert!(exact.graph().zero_pin_proven);
 
         let tight = state_size - 1;
         let err = crate::must_err(
@@ -1042,10 +1042,10 @@ pub extern "C" fn main() -> i32 {
             alloc,
         )
         .unwrap_or_else(|e| panic!("unbounded split_do_machine_body_bounded failed: {e}"));
-        let state_size = unbounded.layout.size;
+        let state_size = unbounded.layout().size;
         assert!(state_size > 0, "suspended state must have non-zero size");
-        assert!(unbounded.graph.zero_pin_proven);
-        assert_eq!(unbounded.graph.points, 1);
+        assert!(unbounded.graph().zero_pin_proven);
+        assert_eq!(unbounded.graph().points, 1);
 
         let mut ground_exact = PortableTys::new_in(alloc);
         let mut subst_exact = Subst { args: &[], ground: &mut ground_exact, scratch: alloc };
@@ -1060,8 +1060,8 @@ pub extern "C" fn main() -> i32 {
             alloc,
         )
         .unwrap_or_else(|e| panic!("exact state_size budget must pass: {e}"));
-        assert_eq!(exact.layout.size, state_size);
-        assert!(exact.graph.zero_pin_proven);
+        assert_eq!(exact.layout().size, state_size);
+        assert!(exact.graph().zero_pin_proven);
 
         let tight = state_size - 1;
         let mut ground_tight = PortableTys::new_in(alloc);
@@ -1163,21 +1163,21 @@ pub extern "C" fn main() -> i32 {
             alloc,
         )
         .unwrap_or_else(|e| panic!("split_do_machine_body_bounded failed: {e}"));
-        assert!(split.graph.zero_pin_proven, "nested defer `.do` machine must prove zero_pin_proven");
-        assert_eq!(split.graph.points, 2);
-        assert!(split.graph.reaches_return(), "machine must reach normal Return");
-        assert!(split.graph.has_cancel_edge(0), "suspend point 0 must reach on_cancel");
-        assert!(split.graph.has_cancel_edge(1), "suspend point 1 must reach on_cancel");
+        assert!(split.graph().zero_pin_proven, "nested defer `.do` machine must prove zero_pin_proven");
+        assert_eq!(split.graph().points, 2);
+        assert!(split.graph().reaches_return(), "machine must reach normal Return");
+        assert!(split.graph().has_cancel_edge(0), "suspend point 0 must reach on_cancel");
+        assert!(split.graph().has_cancel_edge(1), "suspend point 1 must reach on_cancel");
         assert!(
             split
-                .graph
+                .graph()
                 .edges
                 .contains(&MachineEdge { from_point: None, to_point: None, kind: MachineEdgeKind::Cancel }),
             "entry state must have an unresumed Cancel edge: {:?}",
-            split.graph.edges,
+            split.graph().edges,
         );
-        crate::must_ok(blaze_lir::verify(split.step.view()), "split step function must verify");
-        crate::must_ok(blaze_lir::verify(split.on_cancel.view()), "split on_cancel function must verify");
+        crate::must_ok(blaze_lir::verify(split.step().view()), "split step function must verify");
+        crate::must_ok(blaze_lir::verify(split.on_cancel().view()), "split on_cancel function must verify");
 
         // 3. Project the lowered transition summary + LIFO defer cleanup chain into `MachineGraph`
         //    and prove bounded cancellation termination within `shape.grace_max_steps` (2 steps:
@@ -1190,7 +1190,7 @@ pub extern "C" fn main() -> i32 {
             StateNode { id: StateId(4), name: "CancelOuterDefer", loop_state: false, initial_handles: 0 },
         ];
         let mut graph_edges = crate::guarded::OwnedVec::new_in(alloc);
-        for edge in &split.graph.edges {
+        for edge in split.graph().edges.iter() {
             let from = match edge.from_point {
                 None => StateId(0),
                 Some(p) => StateId(crate::must_ok(u16::try_from(p + 1), "point fits u16")),
@@ -1244,7 +1244,7 @@ pub extern "C" fn main() -> i32 {
 
         // LIR-level `MachinePlant` controls on the exact real-Rust pre-split body:
         // (a) `MachinePlant::SkipStateSizeCheck` bypasses a tight budget that `MachinePlant::None` rejects.
-        let tight_budget = MachineBudget::max_bytes(split.layout.size - 1);
+        let tight_budget = MachineBudget::max_bytes(split.layout().size - 1);
         assert!(matches!(
             split_machine_bounded(pre_func.view(), shape, tight_budget, MachinePlant::None, alloc),
             Err(MachineError::StateSizeExceeded { .. }),
@@ -1259,17 +1259,17 @@ pub extern "C" fn main() -> i32 {
             ),
             "SkipStateSizeCheck plant must bypass tight budget",
         );
-        assert_eq!(bypassed.layout.size, split.layout.size);
+        assert_eq!(bypassed.layout().size, split.layout().size);
 
         // (b) Both suspend points plus terminal return emit explicit tag stores in `step`, and both
         //     lowered functions (`step` and `on_cancel`) verify cleanly as LIR.
-        let clean_tag_stores = count_const_tag_stores(split.step.view(), split.layout.tag_offset);
+        let clean_tag_stores = count_const_tag_stores(split.step().view(), split.layout().tag_offset);
         assert!(
             clean_tag_stores >= 3,
             "two suspend points + terminal return must emit >= 3 tag stores (got {clean_tag_stores})",
         );
-        crate::must_ok(blaze_lir::verify(split.step.view()), "split.step must verify cleanly");
-        crate::must_ok(blaze_lir::verify(split.on_cancel.view()), "split.on_cancel must verify cleanly");
+        crate::must_ok(blaze_lir::verify(split.step().view()), "split.step() must verify cleanly");
+        crate::must_ok(blaze_lir::verify(split.on_cancel().view()), "split.on_cancel() must verify cleanly");
     }
 
     /// Real `#![no_core]` Rust source containing a pure function and a suspending `.do` function used
@@ -1408,8 +1408,8 @@ pub extern "C" fn main() -> i32 {
             alloc,
         )
         .unwrap_or_else(|e| panic!("split_do_machine_body_bounded failed: {e}"));
-        assert!(split.graph.zero_pin_proven);
-        assert!(split.graph.points >= 1, "expected >= 1 suspend point, got {}", split.graph.points);
+        assert!(split.graph().zero_pin_proven);
+        assert!(split.graph().points >= 1, "expected >= 1 suspend point, got {}", split.graph().points);
 
         // 3. Higher-order polymorphic effect row `expect(e)` specializes cleanly to `PlainFn` for the
         //    pure callback and `MachineCoroutine` for the `.do` callback.

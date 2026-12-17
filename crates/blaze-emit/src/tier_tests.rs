@@ -308,11 +308,13 @@ fn evaluated(view: View<'_>, args: &[Val]) -> Result<u64, String> {
 /// evaluator: equal returns, or the case is broken. What it could not compare goes to `tally`.
 #[cfg(target_arch = "aarch64")]
 fn tiers_agree(tape: &Tape, machine: Machine, tally: &RefCell<GuardedTally>) -> Result<(), Broke> {
-    let (func, args) = blaze_lir::random::flat(tape, &blaze_lir::random::BASELINE, std::alloc::Global).map_err(|why| Broke::Harness(format!("a generated program does not build: {why:?}")))?;
-    let view = func.view();
+    let program = blaze_lir::random::flat(tape, &blaze_lir::random::BASELINE, std::alloc::Global)
+        .map_err(|why| Broke::Harness(format!("a generated program does not build: {why:?}")))?;
+    let view = program.func().view();
+    let args = program.args();
     blaze_lir::verify(view).map_err(|why| Broke::Harness(format!("a generated program does not verify: {why}")))?;
     tally.borrow_mut().cases += 1;
-    let want = match evaluated(view, &args) {
+    let want = match evaluated(view, args) {
         Ok(want) => want,
         Err(why) => {
             tally.borrow_mut().not_compared(EVALUATOR, why);
@@ -321,7 +323,7 @@ fn tiers_agree(tape: &Tape, machine: Machine, tally: &RefCell<GuardedTally>) -> 
     };
     let garbage = tape.next_u64("garbage above the arguments' widths");
     let mut regs = [0u64; 4];
-    for (at, (inst, arg)) in view.params(Block(0)).zip(&args).enumerate() {
+    for (at, (inst, arg)) in view.params(Block(0)).zip(args).enumerate() {
         let Val::Int(bits) = *arg else { return Err(Broke::Harness("a pointer argument".to_owned())) };
         let width = view.ty(Value(must_ok(u32::try_from(inst)))).bits(64);
         regs[at] = low_u64(bits) | (garbage & !mask(width));

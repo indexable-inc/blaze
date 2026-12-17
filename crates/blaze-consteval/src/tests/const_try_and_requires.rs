@@ -41,7 +41,7 @@ fn continue_unwraps_in_const_static_and_inline_const() {
     w.stat("S", "u32", "ok_fn()?");
     w.const_fn("inline_const", &[], "u32", "{ const { ok_fn()? } }");
     w.konst("I", "u32", "inline_const()");
-    w.build();
+    w.assert_build();
     for name in ["P", "S", "I"] {
         assert_eq!(eval_int(&mut w, name), Ok(73), "{name}");
     }
@@ -61,14 +61,14 @@ fn pure_parse_and_from_str_execute_without_const_qualifiers() {
         w.fn_effects(item, EffectRow::PURE, ConstUsingCaps::EMPTY);
     }
     w.konst("P", "u32", r#""a/b".parse()?"#);
-    w.build();
+    w.assert_build();
     assert_eq!(eval_int(&mut w, "P"), Ok(3));
 }
 
 fn check_failure(
     w: &mut World, item: ItemKey, source: &str, kind: ConstTryKind, payload: ConstTryPayload,
 ) -> Result<(), String> {
-    w.build();
+    w.assert_build();
     let error = eval_refusal(w, "BAD")?;
     let failure = error.as_const_try_failure().ok_or_else(|| alloc::format!("{error}"))?;
     assert_eq!((failure.kind, failure.payload), (kind, payload));
@@ -199,7 +199,7 @@ fn ordinary_const_fn_still_calls_from_residual() {
     let propagate = w.const_fn("propagate", &[], "Result", "{ Result::Ok(Result::Err(41)?) }");
     w.fx.set_const_fn(propagate);
     w.konst("P", "u32", "match propagate() { Result::Ok(v) => 0, Result::Err(e) => e }");
-    w.build();
+    w.assert_build();
     assert_eq!(eval_int(&mut w, "P"), Ok(42));
 }
 
@@ -216,7 +216,7 @@ fn explicit_effects_gate_const_fn_calls() -> Result<(), String> {
         let item = w.const_fn("answer", &[], "u32", "{ 42 }");
         w.fn_effects(item, EffectRow::Concrete(effects), caps);
         w.konst("P", "u32", "answer()");
-        w.build();
+        w.assert_build();
         assert_eq!(eval_refusal(&mut w, "P")?.refusal, Refusal::NotConstFn { item });
     }
     Ok(())
@@ -243,7 +243,7 @@ fn edition_effects_and_authority_gate_unmarked_calls() -> Result<(), String> {
         let item = w.plain_fn("answer", &[], "u32", "{ 42 }");
         w.fn_effects(item, EffectRow::Concrete(effects), caps);
         w.konst("P", "u32", "answer()");
-        w.build();
+        w.assert_build();
         if allowed {
             assert_eq!(eval_int(&mut w, "P"), Ok(42));
         } else {
@@ -300,7 +300,7 @@ fn integer_requires_comparison_needs_both_operands() {
 fn unregistered_user_predicate_cannot_borrow_a_builtin_spelling() {
     let mut w = World::new();
     let user = w.plain_fn("is_valid", &[("raw", "&str")], "bool", "{ false }");
-    w.build();
+    w.assert_build();
     let mut evaluator = ConstevalRequiresEvaluator::new(&w);
     let args = [RequiresArgBinding { param_name: "raw", value: RequiresConstVal::Str("a/b") }];
     assert_eq!(evaluator.register_builtin(17, 5, BuiltinPredicate::RelPathValid), Ok(()));
@@ -322,7 +322,7 @@ fn resolved_pure_body_decides_even_with_builtin_spelling() {
         r#"{ match raw { "a/b" => false, other => true } }"#);
     w.fn_effects(item, EffectRow::PURE, ConstUsingCaps::EMPTY);
     w.requires = Some((ItemKey(17), blaze_typeck::ExprId(5), item));
-    w.build();
+    w.assert_build();
     let mut evaluator = ConstevalRequiresEvaluator::new(&w);
     let check = |raw| [RequiresArgBinding { param_name: "raw", value: RequiresConstVal::Str(raw) }];
     assert!(matches!(

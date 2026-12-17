@@ -111,7 +111,7 @@ fn retry(plant: Plant, rollover: bool) -> Retried {
     w.const_fn("mk", &[], "i32", "{ let p = P { x: 3, y: 4 }; p.x * 10 + p.y }");
     w.const_fn("one", &[], "i32", "{ 1 }");
     let c = w.konst("C", "i32", "mk() + one()");
-    w.build();
+    w.assert_build();
     let (p, mk, one) = (w.key("P"), w.key("mk"), w.key("one"));
     let alloc = blaze_own::testing::heap().alloc();
     let mut ground = PortableTys::new_in(alloc);
@@ -144,7 +144,7 @@ fn repeated_evaluations_rebuild_literal_provenance_and_reads() -> Result<(), Con
     let mut world = World::new();
     let text = world.konst("TEXT", "&str", "\"abcde\"");
     let number = world.konst("N", "i32", "37");
-    world.build();
+    world.assert_build();
     let alloc = blaze_own::testing::heap().alloc();
     let mut ground = PortableTys::new_in(alloc);
     let mut layout = Layouts::new_in(alloc);
@@ -172,7 +172,7 @@ fn named_fields_share_a_value_in_declaration_order() {
     world.strukt("P", &[("x", "i32"), ("y", "i32")]);
     let a = world.konst("A", "i32", "{ let p = P { x: 3, y: 4 }; p.x * 10 + p.y }");
     let b = world.konst("B", "i32", "{ let p = P { y: 4, x: 3 }; p.x * 10 + p.y }");
-    world.build();
+    world.assert_build();
     let alloc = blaze_own::testing::heap().alloc();
     let mut ground = PortableTys::new_in(alloc);
     let mut layout = Layouts::new_in(alloc);
@@ -193,7 +193,7 @@ fn mixed_instances_keep_their_order_and_wide_bits_in_the_live_pool() -> Result<(
     let mut world = World::new();
     // The body ignores its arguments so only instance identity can distinguish the slots.
     let item = world.konst("C", "i32", "37");
-    world.build();
+    world.assert_build();
     let alloc = blaze_own::testing::heap().alloc();
     let mut ground = PortableTys::new_in(alloc);
     let mut layout = Layouts::new_in(alloc);

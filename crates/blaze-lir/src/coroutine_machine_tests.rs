@@ -166,20 +166,20 @@ fn valid_multi_suspend_machine_lowers_with_zero_pin_and_exact_graph() {
     let (func, shape) = build_two_suspend_body(alloc);
     let split = must_ok_msg(split_machine(func.view(), shape, alloc), "valid two-suspend machine lowers");
 
-    assert!(split.graph.zero_pin_proven);
-    assert_eq!(split.graph.points, 2);
-    assert_eq!(split.graph.state_size, split.layout.size);
-    assert_eq!(split.graph.state_align, split.layout.align);
+    assert!(split.graph().zero_pin_proven);
+    assert_eq!(split.graph().points, 2);
+    assert_eq!(split.graph().state_size, split.layout().size);
+    assert_eq!(split.graph().state_align, split.layout().align);
 
     // Both lowered functions must pass full LIR verification.
-    must_ok_msg(verify::verify_in(split.step.view(), alloc), "lowered step function is valid LIR");
-    must_ok_msg(verify::verify_in(split.on_cancel.view(), alloc), "lowered on_cancel function is valid LIR");
+    must_ok_msg(verify::verify_in(split.step().view(), alloc), "lowered step function is valid LIR");
+    must_ok_msg(verify::verify_in(split.on_cancel().view(), alloc), "lowered on_cancel function is valid LIR");
 
     // Zero stack slots should be saved in state (only SSA values cross suspends).
     assert!(
-        split.layout.fields.iter().all(|f| matches!(f.what, Saved::Value(_))),
+        split.layout().fields.iter().all(|f| matches!(f.what, Saved::Value(_))),
         "zero-Pin machine must not pin stack slots in state: {:?}",
-        split.layout.fields
+        split.layout().fields
     );
 
     // Graph must capture entry -> point 0 -> point 1 -> Return plus all Cancel edges.
@@ -191,11 +191,11 @@ fn valid_multi_suspend_machine_lowers_with_zero_pin_and_exact_graph() {
         MachineEdge { from_point: Some(1), to_point: None, kind: MachineEdgeKind::Return },
         MachineEdge { from_point: Some(1), to_point: None, kind: MachineEdgeKind::Cancel },
     ];
-    assert_eq!(split.graph.edges.as_slice(), &expected[..]);
-    assert!(split.graph.reaches_return());
-    assert!(split.graph.has_cancel_edge(0));
-    assert!(split.graph.has_cancel_edge(1));
-    assert!(!split.graph.has_cancel_edge(2));
+    assert_eq!(split.graph().edges.as_slice(), &expected[..]);
+    assert!(split.graph().reaches_return());
+    assert!(split.graph().has_cancel_edge(0));
+    assert!(split.graph().has_cancel_edge(1));
+    assert!(!split.graph().has_cancel_edge(2));
 }
 
 #[test]
@@ -241,12 +241,12 @@ fn slot_killed_before_suspend_is_allowed_and_zero_pin_proven() {
         split_machine(func.view(), shape, alloc),
         "slot killed with SlotDead before Suspend must be allowed",
     );
-    assert!(split.graph.zero_pin_proven);
-    assert_eq!(split.graph.points, 1);
-    must_ok_msg(verify::verify_in(split.step.view(), alloc), "step is valid LIR");
-    must_ok_msg(verify::verify_in(split.on_cancel.view(), alloc), "on_cancel is valid LIR");
+    assert!(split.graph().zero_pin_proven);
+    assert_eq!(split.graph().points, 1);
+    must_ok_msg(verify::verify_in(split.step().view(), alloc), "step is valid LIR");
+    must_ok_msg(verify::verify_in(split.on_cancel().view(), alloc), "on_cancel is valid LIR");
     assert!(
-        split.layout.fields.iter().all(|f| f.what != Saved::Slot(tmp)),
+        split.layout().fields.iter().all(|f| f.what != Saved::Slot(tmp)),
         "dead temp slot must not be kept in state layout"
     );
 }
@@ -336,9 +336,9 @@ fn control_allow_escaped_slot_addr_plant_bypasses_zero_pin_check() {
         alloc,
     ), "AllowEscapedSlotAddr plant must let escaping-slot body pass");
 
-    assert!(!split.graph.zero_pin_proven, "planted bypass must report zero_pin_proven == false");
+    assert!(!split.graph().zero_pin_proven, "planted bypass must report zero_pin_proven == false");
     assert!(
-        split.layout.fields.iter().any(|f| f.what == Saved::Slot(slot)),
+        split.layout().fields.iter().any(|f| f.what == Saved::Slot(slot)),
         "without the zero-Pin check, the escaping slot is pinned into StateLayout"
     );
 }
@@ -357,10 +357,10 @@ fn control_skip_tag_store_and_wrong_resume_target_diverge_in_emitted_lir() {
         split_machine_with_plant(func.view(), shape, MachinePlant::SkipTagStore, alloc),
         "SkipTagStore plant lowers",
     );
-    must_ok_msg(verify::verify_in(skip_tag.step.view(), alloc), "SkipTagStore step is still structurally valid LIR");
+    must_ok_msg(verify::verify_in(skip_tag.step().view(), alloc), "SkipTagStore step is still structurally valid LIR");
 
-    let clean_tags = tag_stores(clean.step.view(), clean.layout.tag_offset, alloc);
-    let skipped_tags = tag_stores(skip_tag.step.view(), skip_tag.layout.tag_offset, alloc);
+    let clean_tags = tag_stores(clean.step().view(), clean.layout().tag_offset, alloc);
+    let skipped_tags = tag_stores(skip_tag.step().view(), skip_tag.layout().tag_offset, alloc);
     assert!(clean_tags.as_slice().contains(&FIRST_POINT));
     assert!(clean_tags.as_slice().contains(&(FIRST_POINT + 1)));
     assert!(clean_tags.as_slice().contains(&RETURNED));
@@ -378,12 +378,12 @@ fn control_skip_tag_store_and_wrong_resume_target_diverge_in_emitted_lir() {
             "WrongResumeTarget plant lowers",
         );
     must_ok_msg(
-        verify::verify_in(wrong_resume.step.view(), alloc),
+        verify::verify_in(wrong_resume.step().view(), alloc),
         "WrongResumeTarget step is still structurally valid LIR",
     );
 
-    let clean_cases = entry_switch_cases(clean.step.view(), alloc);
-    let wrong_cases = entry_switch_cases(wrong_resume.step.view(), alloc);
+    let clean_cases = entry_switch_cases(clean.step().view(), alloc);
+    let wrong_cases = entry_switch_cases(wrong_resume.step().view(), alloc);
     let find_target = |cases: &[(u32, Block)], tag: u32| -> Block {
         must_some_msg(
             cases.iter().find_map(|&(t, blk)| (t == tag).then_some(blk)),
@@ -440,9 +440,32 @@ fn unreachable_suspend_block_reports_unreachable_resume() {
 }
 
 #[test]
+fn edge_extraction_releases_partial_graph_on_each_allocation_failure() {
+    use blaze_own::{DropWith, Erased, testing::every_failure};
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let (func, shape) = build_two_suspend_body(alloc);
+    let view = func.view();
+    let reachable = must_ok_msg(super::reach(&view, &[0], false, alloc), "poll reachability");
+    let suspends = must_ok_msg(super::collect_suspends(&view, &reachable, alloc), "suspend list");
+    let checked = every_failure(&alloc, |provider| {
+        let arena = Erased::new(provider);
+        let scratch = arena.handle();
+        let edges = super::extract_edges(&view, shape, &suspends, scratch)?;
+        edges.drop_with(scratch);
+        Ok::<(), crate::coroutine::CoroutineError>(())
+    });
+    assert!(must_ok_msg(checked, "each refusal must propagate without leaks") > 0);
+}
+
+#[test]
 fn state_size_budget_accepts_compact_machine_and_rejects_oversized_state() {
     let alloc = blaze_own::testing::heap().alloc();
     let (func, shape) = build_two_suspend_body(alloc);
+
+    let counts = blaze_own::testing::Counting::new(alloc);
+    let arena = blaze_own::Erased::new(&counts);
+    let alloc = arena.handle();
 
     // Tight 8-byte cap must reject the two-suspend machine whose prefix + live SSA values exceed 8 bytes.
     let err = must_err_msg(split_machine_bounded(
@@ -453,6 +476,7 @@ fn state_size_budget_accepts_compact_machine_and_rejects_oversized_state() {
         alloc,
     ), "oversized suspended state must be rejected by tight MachineBudget");
 
+    must_ok_msg(counts.check(), "budget rejection releases the graph and layout");
     let MachineError::StateSizeExceeded { actual, max, largest_field_size } = err else {
         panic!("expected StateSizeExceeded, got {err:?}");
     };
@@ -487,12 +511,12 @@ fn state_size_budget_accepts_compact_machine_and_rejects_oversized_state() {
         alloc,
     ), "exact MachineBudget::max_bytes(actual) must succeed");
 
-    assert_eq!(split.layout.size, actual);
-    assert!(split.graph.zero_pin_proven);
-    assert!(split.graph.reaches_return());
-    assert!(split.graph.has_cancel_edge(0));
-    assert!(split.graph.has_cancel_edge(1));
-    assert!(!split.graph.has_cancel_edge(2));
+    assert_eq!(split.layout().size, actual);
+    assert!(split.graph().zero_pin_proven);
+    assert!(split.graph().reaches_return());
+    assert!(split.graph().has_cancel_edge(0));
+    assert!(split.graph().has_cancel_edge(1));
+    assert!(!split.graph().has_cancel_edge(2));
 
     let unbounded = must_ok_msg(split_machine_bounded(
         func.view(),
@@ -501,7 +525,11 @@ fn state_size_budget_accepts_compact_machine_and_rejects_oversized_state() {
         MachinePlant::None,
         alloc,
     ), "MachineBudget::UNBOUNDED must succeed");
-    assert_eq!(unbounded.layout.size, actual);
+    assert_eq!(unbounded.layout().size, actual);
+    drop(unbounded);
+    let (step, on_cancel, _) = split.into_parts();
+    drop((step, on_cancel));
+    must_ok_msg(counts.check(), "function extraction releases discarded metadata");
 }
 
 #[test]
@@ -519,11 +547,11 @@ fn control_skip_state_size_check_plant_bypasses_budget() {
         alloc,
     ), "SkipStateSizeCheck plant must bypass tight MachineBudget");
 
-    assert!(split.layout.size > 8);
-    assert!(split.graph.reaches_return());
-    assert!(split.graph.has_cancel_edge(0));
-    must_ok_msg(verify::verify_in(split.step.view(), alloc), "lowered step is valid LIR");
-    must_ok_msg(verify::verify_in(split.on_cancel.view(), alloc), "lowered on_cancel is valid LIR");
+    assert!(split.layout().size > 8);
+    assert!(split.graph().reaches_return());
+    assert!(split.graph().has_cancel_edge(0));
+    must_ok_msg(verify::verify_in(split.step().view(), alloc), "lowered step is valid LIR");
+    must_ok_msg(verify::verify_in(split.on_cancel().view(), alloc), "lowered on_cancel is valid LIR");
 }
 
 #[test]
@@ -547,7 +575,7 @@ fn durable_suspend_point_ids_are_deterministic_and_frame_verifies() {
         MachinePlant::None,
         alloc,
     ), "first split");
-    let split_b = must_ok_msg(split_machine_stamped(
+    let mut split_b = must_ok_msg(split_machine_stamped(
         func_b.view(),
         shape_b,
         MachineBudget::UNBOUNDED,
@@ -557,13 +585,13 @@ fn durable_suspend_point_ids_are_deterministic_and_frame_verifies() {
     ), "second split");
 
     // SuspendPointIds are deterministic across distinct allocations/builds and unique per ordinal.
-    assert_eq!(split_a.layout.suspend_point_ids.len(), 2);
-    assert_eq!(split_a.layout.suspend_point_ids, split_b.layout.suspend_point_ids);
-    assert_ne!(split_a.layout.suspend_point_ids[0], split_a.layout.suspend_point_ids[1]);
+    assert_eq!(split_a.layout().suspend_point_ids.len(), 2);
+    assert_eq!(split_a.layout().suspend_point_ids, split_b.layout().suspend_point_ids);
+    assert_ne!(split_a.layout().suspend_point_ids[0], split_a.layout().suspend_point_ids[1]);
 
     // Changing function identity changes the stamped SuspendPointIds.
     let other_id = blaze_ids::ContentId::of("test fn id", b"tenant::other_workflow");
-    let split_other = must_ok_msg(split_machine_stamped(
+    let mut split_other = must_ok_msg(split_machine_stamped(
         func_a.view(),
         shape_a,
         MachineBudget::UNBOUNDED,
@@ -571,31 +599,31 @@ fn durable_suspend_point_ids_are_deterministic_and_frame_verifies() {
         MachinePlant::None,
         alloc,
     ), "other split");
-    assert_ne!(split_a.layout.suspend_point_ids, split_other.layout.suspend_point_ids);
+    assert_ne!(split_a.layout().suspend_point_ids, split_other.layout().suspend_point_ids);
 
     // Durable frame verifier accepts the pure-value two-suspend machine.
-    let proof = must_ok_msg(check_durable_frame(&split_a.layout), "pure-value frame is durable");
-    assert_eq!(proof.state_bytes(), split_a.layout.size);
+    let proof = must_ok_msg(check_durable_frame(split_a.layout(), alloc), "pure-value frame is durable");
+    assert_eq!(proof.state_bytes(), split_a.layout().size);
     assert_eq!(proof.points(), 2);
-    assert_eq!(proof.layout_digest(), split_a.layout.layout_digest());
+    assert_eq!(proof.layout_digest(), split_a.layout().layout_digest());
 
     // Rejects ephemeral Handle<'io, K> crossing suspend.
-    let err = must_err_msg(check_durable_frame_with_handles(&split_a.layout, 1), "ephemeral handles must be rejected");
+    let err = must_err_msg(check_durable_frame_with_handles(split_a.layout(), 1, alloc), "ephemeral handles must be rejected");
     assert_eq!(err, DurableViolation::EphemeralHandleAcrossSuspend { count: 1 });
 
     // Rejects missing SuspendPointId stamp.
-    let mut missing_stamp = split_a.layout.clone();
+    let missing_stamp = split_b.split.test_layout_mut();
     missing_stamp.suspend_point_ids.pop();
     assert_eq!(
-        check_durable_frame(&missing_stamp),
+        check_durable_frame(missing_stamp, alloc),
         Err(DurableViolation::MissingSuspendPointId { point: 1 })
     );
 
     // Rejects duplicate SuspendPointId stamp.
-    let mut dup_stamp = split_a.layout.clone();
+    let dup_stamp = split_other.split.test_layout_mut();
     dup_stamp.suspend_point_ids[1] = SuspendPointId(dup_stamp.suspend_point_ids[0].0);
     assert_eq!(
-        check_durable_frame(&dup_stamp),
+        check_durable_frame(dup_stamp, alloc),
         Err(DurableViolation::DuplicateSuspendPointId {
             point: 1,
             id: dup_stamp.suspend_point_ids[0],
@@ -617,7 +645,7 @@ fn check_durable_frame_rejects_pinned_slot_and_raw_pointer_across_suspend() {
         MachinePlant::AllowEscapedSlotAddr,
         alloc,
     ), "plant bypasses zero-pin");
-    let checked = check_durable_frame(&planted.layout);
+    let checked = check_durable_frame(planted.layout(), alloc);
     let Err(DurableViolation::PinnedSlotInState { slot: found, .. }) = checked else {
         panic!("expected PinnedSlotInState({slot}), got {checked:?}");
     };
@@ -652,7 +680,7 @@ fn check_durable_frame_rejects_pinned_slot_and_raw_pointer_across_suspend() {
         grace_max_steps: 1,
     };
     let ptr_split = must_ok_msg(split_machine(ptr_fn.view(), ptr_shape, alloc), "splits with spilled ptr");
-    let checked = check_durable_frame(&ptr_split.layout);
+    let checked = check_durable_frame(ptr_split.layout(), alloc);
     let Err(DurableViolation::RawPointerAcrossSuspend { ty, .. }) = checked else {
         panic!("expected RawPointerAcrossSuspend(ptr), got {checked:?}");
     };

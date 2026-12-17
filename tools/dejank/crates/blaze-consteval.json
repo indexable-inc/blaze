@@ -11,6 +11,34 @@
   "last_pr": 4098,
   "fixed": [
     {
+      "lane": "H576b",
+      "pr": null,
+      "severity": "P2",
+      "summary": "Return fixture declaration failures from World::build and remove the stored-allocator vector alias.",
+      "mechanism": "WorldTables retains failures in a capability vector so build can report the first error and block evaluation. try_build and declare_adt return owning iterators that release unconsumed rows and storage on drop.",
+      "files": [
+        "crates/blaze-consteval/examples/cost.rs",
+        "crates/blaze-consteval/src/const_requires.rs",
+        "crates/blaze-consteval/src/fixture.rs",
+        "crates/blaze-consteval/src/layout.rs",
+        "crates/blaze-consteval/src/machine.rs",
+        "crates/blaze-consteval/src/machine/late_tests.rs",
+        "crates/blaze-consteval/src/machine/lets.rs",
+        "crates/blaze-consteval/src/tests.rs",
+        "crates/blaze-consteval/src/tests/byte_intrinsics.rs",
+        "crates/blaze-consteval/src/tests/closure_fn_ptr.rs",
+        "crates/blaze-consteval/src/tests/const_try_and_requires.rs",
+        "crates/blaze-consteval/src/tests/dst_tail.rs",
+        "crates/blaze-consteval/src/tests/fn_fact.rs",
+        "crates/blaze-consteval/src/tests/needs_drop.rs",
+        "crates/blaze-consteval/src/tests/read_via_copy.rs",
+        "crates/blaze-consteval/src/tests/transmute_unchecked.rs",
+        "crates/blaze-consteval/src/tests/type_id.rs",
+        "crates/blaze-consteval/src/tests/ub_checks.rs",
+        "crates/blaze-consteval/src/tests/wide_floats.rs"
+      ]
+    },
+    {
       "pr": 3879,
       "lane": "H13",
       "severity": "P0",
@@ -192,16 +220,6 @@
         "crates/blaze-ladder/src/front2/consts.rs": ["Consts::value_key<S: NamesSource<'n>>(&mut self, r: &mut Records<'_, 'n, S>, prepared: &Prepares<'n>, item: ItemKey, root: Root, build: Option<EvalBuild<'_>>, prechecked: Option<PrecheckedBody<'_, '_, 'n>>) -> Result<RecordKey, ConstFail> matches Refusal::Panic and Refusal::Cycle", "cycle_of<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, chain: &[ItemKey]) -> ConstFail"],
         "crates/blaze-consteval/examples/census.rs": ["refusal_name(r: &blaze_consteval::Refusal<'_>) -> String using alloc: Alloc<'static>"]
       }
-    },
-    {
-      "lane": "H419",
-      "severity": "P2",
-      "summary": "Fixture World::build(&mut self) panics on a failed declaration. World::try_build(&mut self) -> Vec<(ItemKey, Skip)> and World::declare_adt(&mut self, name: &str, is_enum: bool, sig: &View<'_>) -> Result<Vec<(ZirRange, ItemKey)>, Skip> use blaze_own::Vec<T, Alloc<'static>>. The examples live outside the permitted src directory.",
-      "blocked_by": "blaze-consteval examples",
-      "callers": {
-        "crates/blaze-consteval/examples/cost.rs": ["world() -> World calls build"],
-        "crates/blaze-consteval/examples/census.rs": ["census(cx: &Cx, out: Out, args: Args, clock: Clock, src: Dir<ReadOnly>, env: Env) -> Result<(), Error> using alloc: Alloc<'static> consumes declare_adt and try_build"]
-      }
     }
   ],
   "placement": {
@@ -210,6 +228,7 @@
     "notes": "Constant evaluation, memory and validity remain together. H170 guards the evaluator boundary while retaining blaze-build as the owner of layout and drop facts. No known open in-crate P0/P1 findings after Wave 4. code_id.rs MacroInputs and MacroText Deref support requests.is_empty(), requests.iter(), host.env(name) and host.include(path, ...) in crates/blaze-ladder/src/front2/code_id.rs:241–265 and iteration and path.as_str() in crates/blaze-bootstrap/src/front.rs:1798–1801. LossyMapErr remains on ground interning and record errors in machine.rs and machine/code.rs, children_of in machine/portable.rs, literal parsing in lit.rs and fixture conversions in fixture.rs. examples/census.rs matches Skip::Open and Skip::Convert. Explicit Rust 2024 derives on all-public records including Limits and mem::Pointer conflict with RedundantAutoDerive after migration. H464 edition readiness is false by static inspection."
   },
   "conclusions": [
+    "H576b HORDE migration closed 1/3 open items. C01 (ConstRecord) and C02 (Refusal and ConstError) remain blocked by blaze-bootstrap callers. Static review only. No builds or tests ran.",
     "H516 Step 2A calls AIR's eval_comptime_type_only directly in the resolver's arena so a returned string literal always reports a type mismatch. AIR validates cached result keys in the caller's arena. The cache regression test checks identity, costs and body digest through public getters. Both evaluators charge computed struct fields once. BuildEnum checks the representation's discriminant range before insertion and reports the offending argument index and value. The existing constant interpreter retains blaze-build. Static review only. No builds or tests ran.",
     "H496 removed 510 calls from 17 test source files (254 unwrap, 175 expect and 81 expect_err). All were test-only, including the fixture cases. No production signatures changed. Static review only. No compilation or tests ran.",
     "H464 static review. Removed test std, try_step! and host!, replaced executable casts and tightened width and table conversions. Preserved embedded Rust test programs. Reviewed #4296 fixture callers, parked work, guards and allocation failure paths with no mismatch found. edition_2026_11_ready = false.",

@@ -146,7 +146,7 @@ mod tests {
         let item = world.const_fn("positive", &[("x", "i128")], "bool", "{ x > 0 }");
         let callee = ItemKey(93);
         world.requires = Some((callee, ExprId(7), item));
-        world.build();
+        world.assert_build();
         let check = |w: &World, args: &[RequiresArgBinding<'_>]| {
             ConstevalRequiresEvaluator::new(w).eval_requires_predicate(callee.0, 7, "positive", 8, args)
         };

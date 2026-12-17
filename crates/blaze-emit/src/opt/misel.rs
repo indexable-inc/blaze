@@ -20099,8 +20099,9 @@ mod tests {
 
         let accepted = core::cell::Cell::new([0u32; 2]);
         blaze_sim::check(Config::cases(300), |tape: &Tape| {
-            let (func, _args) = blaze_lir::random::flat(tape, &blaze_lir::random::FULL, test_alloc())
-                .map_err(|why| Broke::Harness(std::format!("flat: {why:?}")))?;
+            let func = blaze_lir::random::flat(tape, &blaze_lir::random::FULL, test_alloc())
+                .map_err(|why| Broke::Harness(std::format!("flat: {why:?}")))?
+                .into_func();
             one(func.view(), &NoNames, &accepted, 0)
         });
         blaze_sim::check(Config::cases(300), |tape: &Tape| {

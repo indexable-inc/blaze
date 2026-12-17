@@ -20,7 +20,7 @@ use blaze_build::instance_key;
 use blaze_consteval::fixture::World;
 use blaze_consteval::{Answer, Codes, Intrinsic, Layouts, Limits, RecordKey, value_of};
 use blaze_mem::{Frame, Tag};
-use blaze_own::{Alloc, Erased};
+use blaze_own::{Alloc, Erased, format_in};
 use blaze_typeck::{ItemKey, List, PTys, PortableTys};
 use bstd::{
     Cx,
@@ -33,7 +33,7 @@ use bstd::{
 
 const STEP_FLOOR_NS: f64 = 5.0;
 
-fn world() -> World {
+fn world(alloc: Alloc<'static>) -> Result<World, Error> {
     let mut w = World::new();
     let usize_ = w.fx.usize();
     w.intrinsic("size_of", 1, &[], usize_, Intrinsic::SizeOf);
@@ -57,8 +57,11 @@ fn world() -> World {
         "[u32; 256]",
         "{ let mut t = [0u32; 256]; let mut i = 0; while i < 256 { let mut c = i as u32; let mut k = 0; while k < 8 { c = if c & 1 == 1 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 }; k += 1; } t[i] = c; i += 1; } t }",
     );
-    w.build();
-    w
+    w.build().map_err(|(key, why)| {
+        let message = format_in!(alloc, "fixture body {:#x}: {why:?}", key.0);
+        Error::new(message.as_str())
+    })?;
+    Ok(w)
 }
 
 /// A unit: its ground table and layouts, which live as long as it (one per world here).
@@ -108,7 +111,7 @@ fn steps(w: &World, unit: &mut Unit, item: ItemKey) -> u64 {
 
 #[bstd::main(env(COST_ONLY))]
 fn main(cx: &Cx, out: Out, clock: Clock, heap: Heap, env: Env) -> Result<(), Error> {
-    let mut w = world();
+    let mut w = world(heap.alloc())?;
     for name in ["MAX", "MASK", "LEN", "DEFAULT", "POW", "LVL", "CRC", "Level_Off_DISC"] {
         w.eval(name).unwrap_or_else(|e| panic!("{name}: {e}"));
     }

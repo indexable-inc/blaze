@@ -593,7 +593,7 @@ fn block_placement_is_sound() {
         partition_cold_blocks(v, |r| r == LOG_REF.0, TestHeap).map(|out| out.func)
     });
     pass_is_sound("reorder_blocks_rpo", FIRES, |v, _| {
-        reorder_blocks_rpo(v, TestHeap).map(|out| out.map_or_else(|| unchanged(v), |out| out.func))
+        reorder_blocks_rpo(v, TestHeap).map(|out| out.map_or_else(|| unchanged(v), |out| out.into_func()))
     });
     pass_is_sound("tail_duplicate_dispatch", RUNS, |v, _| tail_duplicate_dispatch(v, TestHeap).map(|out| out.func));
 }

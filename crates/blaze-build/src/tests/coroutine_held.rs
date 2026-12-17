@@ -50,10 +50,10 @@ impl HeldWorld {
         let param = fixture_ok(types.intern(PNode::Param(0)), "intern type");
         let fields = fixture_ok(types.intern_list(&[param]), "intern type list");
         let env = fixture_ok(types.intern(PNode::Tuple(fields)), "intern type");
-        let layout = blaze_lir::coroutine::StateLayout { size: 16, align: 3, tag_offset: 8, tag_ty: Ty::I8, points: 1, fields: alloc::vec::Vec::new_in(Global), suspend_point_ids: alloc::vec::Vec::new_in(Global) };
+        let state = StateShape { size: 16, align: 3, tag_offset: 8, tag_ty: Ty::I8 };
         let held_fields = [Field { name: Name(0), ty: param }];
         let held = Variant { key: ItemKey(HELD.0 * 64), name: Name(0), ctor: CtorKind::Tuple, is_cold: false, fields: List { start: 0, len: 1 } };
-        HeldWorld { types, env, output: param, state: StateShape::of(&layout), answers, held_variants: [held], held_fields }
+        HeldWorld { types, env, output: param, state, answers, held_variants: [held], held_fields }
     }
 }
 

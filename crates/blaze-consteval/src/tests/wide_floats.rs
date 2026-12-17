@@ -41,7 +41,7 @@ fn core_f128_constants() {
     w.konst("ORDERED", "bool", "MIN < -1.0 && MIN_POSITIVE > 0.0 && EPSILON < 1.0 && !(NAN == NAN)");
     w.konst("AS_U8", "u8", "3.9_f128 as u8");
     w.konst("AS_F64", "f64", "0.1_f128 as f64");
-    w.build();
+    w.assert_build();
     assert_eq!(eval_int(&mut w, "MAX"), Ok(F128_MAX));
     assert_eq!(eval_int(&mut w, "MIN"), Ok(F128_MAX | 1 << 127));
     assert_eq!(eval_int(&mut w, "MIN_POSITIVE"), Ok(1 << 112));
@@ -71,7 +71,7 @@ fn core_f16_constants() {
     w.konst("HI", "f16", "MAX * 0.5");
     w.konst("AS_F16", "f16", "65504u32 as f16");
     w.konst("MAX_BITS", "u16", "transmute::<f16, u16>(MAX)");
-    w.build();
+    w.assert_build();
     assert_eq!(eval_int(&mut w, "MAX"), Ok(0x7bff));
     assert_eq!(eval_int(&mut w, "MIN"), Ok(0xfbff));
     assert_eq!(eval_int(&mut w, "EPSILON"), Ok(0x1400));

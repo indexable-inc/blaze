@@ -10,7 +10,7 @@ use alloc::format;
 use std::println;
 
 use blaze_lir::Ty;
-use blaze_own::Alloc;
+use blaze_own::{Alloc, DropWith, cap};
 use blaze_typeck::{Adt, ExprId, ItemKey, PNode, PTy, PTys, PortableTys, UintTy};
 
 use crate::layout::{LayoutCx, LayoutFacts, Layouts, Missing, ReprAttrs, ValidRange};
@@ -227,9 +227,18 @@ impl NicheWorld {
         let wide = fixture_ok(types.intern(PNode::Uint(UintTy::U64)), "intern type");
         let fields = fixture_ok(types.intern_list(&[wide]), "intern type list");
         let env = fixture_ok(types.intern(PNode::Tuple(fields)), "intern type");
-        let layout = blaze_lir::coroutine::StateLayout { size: 16, align: 3, tag_offset: 8, tag_ty: Ty::I8, points: 1, fields: alloc::vec::Vec::new_in(Global), suspend_point_ids: alloc::vec::Vec::new_in(Global) };
+        let layout = blaze_lir::coroutine::StateLayout {
+            size: 16,
+            align: 3,
+            tag_offset: 8,
+            tag_ty: Ty::I8,
+            points: 1,
+            fields: cap::Vec::new(),
+            suspend_point_ids: cap::Vec::new(),
+        };
         let state = StateShape::of(&layout);
         let niche = answer_niche.then(|| crate::niche_of(&layout));
+        layout.drop_with(Alloc::global());
         let mut option_types = PortableTys::new_in(Alloc::global());
         let param = fixture_ok(option_types.intern(PNode::Param(0)), "intern type");
         let option_fields = [blaze_typeck::Field { name: blaze_typeck::Name(0), ty: param }];

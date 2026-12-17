@@ -91,9 +91,9 @@ fn a_split_inside_a_region_keeps_its_layout() {
         split_in(func.view(), SHAPE, Panics::NONE, LAID, &named(kept), TestHeap),
         "the body splits into its region",
     );
-    let l = &split.layout;
+    let l = split.layout();
     assert_eq!((l.size, l.align, l.tag_offset, l.tag_ty, l.points), (32, 3, 24, Ty::I8, 1));
-    assert_eq!(&l.fields[..], &[StateField { what: Saved::Slot(kept), offset: 16, size: 8, align: 3, ty: Ty::NONE }]);
+    assert_eq!(l.fields.as_slice(), &[StateField { what: Saved::Slot(kept), offset: 16, size: 8, align: 3, ty: Ty::NONE }]);
     if let Err(broke) = agree(func.view(), SHAPE, &split, [5, 9]) {
         panic!("{broke}");
     }
@@ -123,7 +123,7 @@ fn a_scratch_slot_before_the_suspend_is_not_kept() {
         "the scratch slot needs no name",
     );
     let scratch = must_some_msg(scratch, "made");
-    assert!(split.layout.fields.iter().all(|f| f.what != Saved::Slot(scratch)), "{:?}", split.layout.fields);
+    assert!(split.layout().fields.iter().all(|f| f.what != Saved::Slot(scratch)), "{:?}", split.layout().fields);
     if let Err(broke) = agree(func.view(), SHAPE, &split, [5, 9]) {
         panic!("{broke}");
     }
@@ -166,7 +166,7 @@ fn a_builder_value_across_a_suspend_is_refused() {
         crate::coroutine::split(func.view(), SHAPE, TestHeap),
         "without a region the value is a field",
     );
-    assert!(old.layout.fields.iter().any(|f| f.what == Saved::Value(sum)));
+    assert!(old.layout().fields.iter().any(|f| f.what == Saved::Value(sum)));
     std::println!("a builder value across a suspend is refused in a laid state");
 }
 
@@ -337,9 +337,9 @@ fn a_memcpy_between_scratch_slots_before_suspend_is_not_escaped() {
         split_in(func.view(), SHAPE, Panics::NONE, LAID, &named(kept), a),
         "memcpy between pre-suspend scratch slots must not escape them",
     );
-    assert_eq!(&split.layout.fields[..], &[StateField { what: Saved::Slot(kept), offset: 16, size: 8, align: 3, ty: Ty::NONE }]);
-    must_ok_msg(crate::verify(split.poll.view()), "poll verifies");
-    must_ok_msg(crate::verify(split.drop.view()), "drop verifies");
+    assert_eq!(split.layout().fields.as_slice(), &[StateField { what: Saved::Slot(kept), offset: 16, size: 8, align: 3, ty: Ty::NONE }]);
+    must_ok_msg(crate::verify(split.poll().view()), "poll verifies");
+    must_ok_msg(crate::verify(split.drop_fn().view()), "drop verifies");
 }
 
 /// An unescaped unnamed slot inside a loop that is fully overwritten on every path from
@@ -410,7 +410,7 @@ fn a_loop_slot_overwritten_after_resume_is_not_reached_unless_partial() {
         split_in(func.view(), shape, Panics::NONE, LAID, &named(kept), a),
         "fully overwritten loop scratch slot must not be marked live across suspend",
     );
-    assert_eq!(&split.layout.fields[..], &[StateField { what: Saved::Slot(kept), offset: 16, size: 8, align: 3, ty: Ty::NONE }]);
+    assert_eq!(split.layout().fields.as_slice(), &[StateField { what: Saved::Slot(kept), offset: 16, size: 8, align: 3, ty: Ty::NONE }]);
     if let Err(broke) = agree(func.view(), shape, &split, [2, 0]) {
         panic!("{broke}");
     }
@@ -466,7 +466,7 @@ fn pure_rematerializable_dags_cross_suspend_without_state_fields() {
         split_in(func.view(), SHAPE, Panics::NONE, LAID, &named(kept), a),
         "pure DAGs over constants, state_param, and kept slot_addr must rematerialize",
     );
-    assert_eq!(&split.layout.fields[..], &[StateField { what: Saved::Slot(kept), offset: 16, size: 8, align: 3, ty: Ty::NONE }]);
+    assert_eq!(split.layout().fields.as_slice(), &[StateField { what: Saved::Slot(kept), offset: 16, size: 8, align: 3, ty: Ty::NONE }]);
     if let Err(broke) = agree(func.view(), SHAPE, &split, [5, 9]) {
         panic!("{broke}");
     }

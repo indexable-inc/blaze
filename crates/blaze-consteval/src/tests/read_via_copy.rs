@@ -88,7 +88,7 @@ fn read_via_copy_reads_values_and_preserves_provenance() {
     );
     w.konst("ZST_LIVE", "u32", "{ let u = Unit {}; let _u2 = unsafe { read_via_copy::<Unit>(&raw const u) }; 9 }");
     w.konst("ZST_DANGLING_INT", "u32", "{ let _u = unsafe { read_via_copy::<Unit>(1usize as *const Unit) }; 11 }");
-    w.build();
+    w.assert_build();
 
     assert_eq!(eval_int(&mut w, "SCALAR"), Ok(0x1234_5678));
     assert_eq!(eval_int(&mut w, "FROM_STATIC"), Ok(0xdead_beef));
@@ -117,7 +117,7 @@ fn read_via_copy_refuses_ub() {
     w.konst("BAD_BOOL", "bool", "{ let b = 2u8; unsafe { read_via_copy::<bool>(&raw const b as *const bool) } }");
     w.konst("BAD_REF", "u32", "{ let b = 2u8; let p = &b; let _r = unsafe { read_via_copy::<&bool>(&raw const p as *const &bool) }; 1 }");
     w.konst("EMPTY_ENUM", "u32", "{ let _n = unsafe { read_via_copy::<Never>(1usize as *const Never) }; 1 }");
-    w.build();
+    w.assert_build();
 
     let mut refusal = |name: &str| w.eval(name).err().map(|e| e.refusal);
     assert_eq!(refusal("NULL_U32"), Some(Refusal::IntAsPointer));
@@ -159,7 +159,7 @@ fn typed_access_checks_both_base_and_offset_even_for_zero_bytes() {
     w.konst("ZDEAD", "()", "unsafe { write_via_move::<[u64; 0]>(dead() as *mut [u64; 0], [0u64; 0]) }");
     w.konst("ZGOOD", "[u64; 0]", "{ let a = [0u64; 0]; unsafe { read_via_copy::<[u64; 0]>(&raw const a) } }");
     w.konst("BYTES", "u32", "{ let a = [42u8, 0, 0, 0]; let mut b = 0u32; unsafe { copy_nonoverlapping::<u8>(&raw const a[0], &raw mut b as *mut u8, 4); } b }");
-    w.build();
+    w.assert_build();
     for name in ["BASE", "OFFSET", "LOAD", "STORE", "MOVE", "FILL", "SRC", "DST", "ZREAD", "ZWRITE"] {
         let why = w.eval(name).err().map(|e| e.refusal);
         assert!(matches!(why, Some(Refusal::Misaligned { actual_log2: 0, .. })), "{name}: {why:?}");
@@ -184,7 +184,7 @@ fn packed_field_access_uses_the_wrapper_alignment() {
         let p = &raw const buf as *const Unaligned;
         unsafe { read_via_copy::<u32>(&raw const (*p).value) }
     }");
-    w.build();
+    w.assert_build();
     assert_eq!(eval_int(&mut w, "DIRECT"), Ok(42));
     assert_eq!(w.eval("TYPED").err().map(|e| e.refusal),
         Some(Refusal::Misaligned { required_log2: 2, actual_log2: 0 }));
@@ -200,7 +200,7 @@ fn peeled_ref_pattern_in_const_fn_param_and_let() {
     w.const_fn("sum_ref", &[("Pair { a, b }", "&Pair")], "u32", "{ *a + *b }");
     w.konst("PARAM", "u32", "{ let p = Pair { a: 19, b: 23 }; sum_ref(&p) }");
     w.konst("LET", "u32", "{ let p = Pair { a: 30, b: 12 }; let Pair { a, b } = &p; *a + *b }");
-    w.build();
+    w.assert_build();
 
     assert_eq!(eval_int(&mut w, "PARAM"), Ok(42));
     assert_eq!(eval_int(&mut w, "LET"), Ok(42));

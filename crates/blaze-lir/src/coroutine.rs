@@ -70,8 +70,7 @@
 //! Owed: debug rows of kept slots (a `VarRec` names a slot; a kept local needs "the state
 //! plus an offset"), so the outputs drop them.
 
-use alloc::vec::Vec;
-use blaze_own::{Alloc, cap};
+use blaze_own::{Alloc, DropWith, Erased, LinearGuard, cap, replace_linear};
 use crate::{GuardedVec, guard_vec};
 use core::alloc::Allocator;
 use core::fmt;
@@ -188,8 +187,8 @@ pub struct StateField {
 }
 
 /// The state's layout: what the seam's `LayoutFacts::coroutine` answers from.
-#[derive(Clone, Debug)]
-pub struct StateLayout<A: Allocator> {
+#[derive(Debug)]
+pub struct StateLayout {
     pub size: u32,
     /// The log2 of its alignment.
     pub align: u8,
@@ -199,12 +198,32 @@ pub struct StateLayout<A: Allocator> {
     /// Number of reachable suspends. Their dense ordinals are ranks in source-point order.
     pub points: u32,
     /// The kept slots and values, in offset order.
-    pub fields: Vec<StateField, A>,
+    pub fields: cap::Vec<StateField>,
     /// Deterministic `SuspendPointId(u64)` stamped for each suspend ordinal `0..points`.
-    pub suspend_point_ids: Vec<SuspendPointId, A>,
+    pub suspend_point_ids: cap::Vec<SuspendPointId>,
 }
 
-impl<A: Allocator> StateLayout<A> {
+impl DropWith<Alloc<'_>> for StateLayout {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.suspend_point_ids.drop_with(alloc);
+        self.fields.drop_with(alloc);
+    }
+}
+
+impl StateLayout {
+    fn empty(&self) -> Self {
+        Self {
+            size: self.size,
+            align: self.align,
+            tag_offset: self.tag_offset,
+            tag_ty: self.tag_ty,
+            points: self.points,
+            fields: cap::Vec::new(),
+            suspend_point_ids: cap::Vec::new(),
+        }
+    }
+
     /// Deterministic BLAKE3 digest of this layout's structural shape and field types (item-relative,
     /// independent of host memory addresses).
     pub fn layout_digest(&self) -> blaze_ids::ContentId {
@@ -232,18 +251,23 @@ impl<A: Allocator> StateLayout<A> {
     /// Deterministically stamps `suspend_point_ids` for all ordinals `0..self.points` from
     /// `fn_identity` and this layout's structural digest.
     /// Refuse tables exceeding 64 MiB or the allocator's capacity.
-    pub fn stamp_suspend_point_ids(&mut self, fn_identity: blaze_ids::ContentId) -> Result<(), CoroutineError> {
+    pub(crate) fn stamp_suspend_point_ids(
+        &mut self,
+        fn_identity: blaze_ids::ContentId,
+        alloc: Alloc<'_>,
+    ) -> Result<(), CoroutineError> {
         self.suspend_point_ids.clear();
         let points = crate::index(self.points);
         if points > MAX_TABLE_BYTES / core::mem::size_of::<SuspendPointId>()
-            || self.suspend_point_ids.try_reserve_exact(points).is_err()
+            || (with alloc = alloc { self.suspend_point_ids.try_reserve_exact(points) }).is_err()
         {
             return Err(CoroutineError::StampStorage { points: self.points });
         }
         let layout_digest = self.layout_digest();
-        for ordinal in 0..self.points {
-            self.suspend_point_ids
-                .push(SuspendPointId::derive(fn_identity, ordinal, layout_digest));
+        with alloc = alloc {
+            for ordinal in 0..self.points {
+                self.suspend_point_ids.push(SuspendPointId::derive(fn_identity, ordinal, layout_digest));
+            }
         }
         Ok(())
     }
@@ -398,11 +422,85 @@ pub(crate) fn canonical_view_digest(view: &View<'_>) -> blaze_ids::ContentId {
 }
 
 /// What [`split`] makes of a body.
-#[derive(Clone, Debug)]
 pub struct Split<A: Allocator> {
-    pub poll: Func<A>,
-    pub drop: Func<A>,
-    pub layout: StateLayout<A>,
+    poll: Func<A>,
+    drop: Func<A>,
+    layout: OwnedLayout<A>,
+}
+
+impl<A: Allocator> fmt::Debug for Split<A> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Split")
+            .field("poll", &self.poll.view())
+            .field("drop", &self.drop.view())
+            .field("layout", &self.layout)
+            .finish()
+    }
+}
+
+/// Keeps the layout paired with its allocator when verification consumes both functions.
+pub struct OwnedLayout<A: Allocator> {
+    layout: StateLayout,
+    alloc: A,
+}
+
+impl<A: Allocator> fmt::Debug for OwnedLayout<A> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&self.layout, f)
+    }
+}
+
+impl<A: Allocator> OwnedLayout<A> {
+    pub fn layout(&self) -> &StateLayout {
+        &self.layout
+    }
+}
+
+impl<A: Allocator> Drop for OwnedLayout<A> {
+    fn drop(&mut self) {
+        let arena = Erased::new(&self.alloc);
+        let empty = self.layout.empty();
+        replace_linear(&mut self.layout, empty).drop_with(arena.handle());
+    }
+}
+
+impl<A: Allocator> Split<A> {
+    pub fn poll(&self) -> &Func<A> {
+        &self.poll
+    }
+
+    pub fn drop_fn(&self) -> &Func<A> {
+        &self.drop
+    }
+
+    pub fn layout(&self) -> &StateLayout {
+        self.layout.layout()
+    }
+
+    pub fn restamp(&mut self, identity: blaze_ids::ContentId) -> Result<(), CoroutineError> {
+        let arena = Erased::new(&self.layout.alloc);
+        self.layout.layout.stamp_suspend_point_ids(identity, arena.handle())
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_layout_mut(&mut self) -> &mut StateLayout {
+        &mut self.layout.layout
+    }
+
+    pub fn into_parts(self) -> (Func<A>, Func<A>, OwnedLayout<A>) {
+        (self.poll, self.drop, self.layout)
+    }
+}
+
+impl<A: Allocator + Copy> Split<A> {
+    pub(super) fn take_parts(&mut self) -> (Func<A>, Func<A>, OwnedLayout<A>) {
+        let empty = Self {
+            poll: Func::new_in(self.poll.head, *self.poll.allocator()),
+            drop: Func::new_in(self.drop.head, *self.drop.allocator()),
+            layout: OwnedLayout { layout: self.layout.layout.empty(), alloc: self.layout.alloc },
+        };
+        core::mem::replace(self, empty).into_parts()
+    }
 }
 
 /// Which of the two functions.
@@ -605,37 +703,41 @@ fn split_inner<A: Allocator + Clone>(
     alloc: A,
 ) -> Result<Split<A>, CoroutineError> {
     verify::verify_in(view, &alloc).map_err(CoroutineError::Verify)?;
-    let arena = blaze_own::Erased::new(&alloc);
-    let scratch = arena.handle();
-    let body = read(view, shape, panics, scratch)?;
-    let live = overlap::addressed(&body, scratch)?;
-    let lir_kept = kept_slots(&body, &live, plant, scratch)?;
-    // In a laid state the names decide what is kept, and an unnamed slot the pass would keep
-    // that code after a suspension reaches is refused (coroutine_region.rs `kept_by_name`).
-    let (kept, at, conflicts) = match region {
-        Some((r, names)) => {
-            let (kept, at, conflicts) = region::kept_by_name(&body, &live, &lir_kept, r, names, plant, scratch)?;
-            (kept, Some((r, at)), conflicts)
-        }
-        None => {
-            let conflicts = overlap::conflicts(&body, &live, &lir_kept, plant, scratch)?;
-            (lir_kept, None, conflicts)
-        }
+    let (poll, drop, layout) = {
+        let arena = Erased::new(&alloc);
+        let scratch = arena.handle();
+        let body = read(view, shape, panics, scratch)?;
+        let live = overlap::addressed(&body, scratch)?;
+        let lir_kept = kept_slots(&body, &live, plant, scratch)?;
+        // In a laid state the names decide what is kept, and an unnamed slot the pass would keep
+        // that code after a suspension reaches is refused (coroutine_region.rs `kept_by_name`).
+        let (kept, at, conflicts) = match region {
+            Some((r, names)) => {
+                let (kept, at, conflicts) = region::kept_by_name(&body, &live, &lir_kept, r, names, plant, scratch)?;
+                (kept, Some((r, at)), conflicts)
+            }
+            None => {
+                let conflicts = overlap::conflicts(&body, &live, &lir_kept, plant, scratch)?;
+                (lir_kept, None, conflicts)
+            }
+        };
+        let crossing = crossing_values(&body, scratch)?;
+        let plan = plan(
+            &body,
+            &kept,
+            &conflicts,
+            &crossing,
+            at.as_ref().map(|(r, at)| (*r, at.as_slice())),
+            plant,
+            scratch,
+        )?;
+        let mut plan = LinearGuard::new(plan, move |plan: Plan<'_>| plan.layout.drop_with(scratch));
+        plan.layout.stamp_suspend_point_ids(canonical_view_digest(&body.view), scratch)?;
+        let poll = emit(&body, &plan, Which::Poll, plant, scratch, alloc.clone())?;
+        let drop = emit(&body, &plan, Which::Drop, plant, scratch, alloc.clone())?;
+        (poll, drop, LinearGuard::dismiss(plan).layout)
     };
-    let crossing = crossing_values(&body, scratch)?;
-    let plan = plan(
-        &body,
-        &kept,
-        &conflicts,
-        &crossing,
-        at.as_ref().map(|(r, at)| (*r, at.as_slice())),
-        plant,
-        scratch,
-        alloc.clone(),
-    )?;
-    let poll = emit(&body, &plan, Which::Poll, plant, scratch, alloc.clone())?;
-    let drop = emit(&body, &plan, Which::Drop, plant, scratch, alloc.clone())?;
-    Ok(Split { poll, drop, layout: plan.layout })
+    Ok(Split { poll, drop, layout: OwnedLayout { layout, alloc } })
 }
 
 /// A reachable suspend.
@@ -1106,14 +1208,14 @@ const DIRECT: u32 = NONE;
 const REMADE: u32 = NONE - 1;
 
 /// Where everything lives.
-struct Plan<'s, A: Allocator> {
+struct Plan<'s> {
     /// Per slot of the body: its offset in the state, [`NONE`] for a slot that stays.
     slot_offset: GuardedVec<'s, u32>,
     /// Per slot of the body: its row in the outputs' `slots`, [`NONE`] for a kept one.
     slot_row: GuardedVec<'s, u32>,
     /// Per value of the body: [`DIRECT`], [`REMADE`], or its field's offset.
     home: GuardedVec<'s, u32>,
-    layout: StateLayout<A>,
+    layout: StateLayout,
 }
 
 /// The bytes a kept value of `ty` takes, if the state can hold one. An `i1` is kept as a
@@ -1245,7 +1347,7 @@ fn can_remat(view: &View<'_>, state_param: u32, kept: &[bool], value: usize, dep
     true
 }
 
-fn plan<'s, A: Allocator + Clone>(
+fn plan<'s>(
     body: &Body<'_, 's>,
     kept: &[bool],
     conflicts: &[u64],
@@ -1253,14 +1355,13 @@ fn plan<'s, A: Allocator + Clone>(
     region: Option<(Region, &[u32])>,
     plant: Plant,
     alloc: Alloc<'s>,
-    out_alloc: A,
-) -> Result<Plan<'s, A>, CoroutineError> {
+) -> Result<Plan<'s>, CoroutineError> {
     let view = &body.view;
     let ptr_bits = view.head.ptr_bits;
     let mut slot_offset = try_filled(kept.len(), NONE, alloc)?;
     let mut slot_row = try_filled(kept.len(), NONE, alloc)?;
     let mut home = try_filled(view.len(), DIRECT, alloc)?;
-    let mut fields = Vec::new_in(out_alloc.clone());
+    let mut fields = guard_vec(cap::Vec::new(), alloc);
     let mut sizes = guard_vec(cap::Vec::new(), alloc);
     let mut rows = 0u32;
     for (slot, &keep) in kept.iter().enumerate() {
@@ -1270,7 +1371,13 @@ fn plan<'s, A: Allocator + Clone>(
                 return Err(CoroutineError::TooLarge);
             }
             sizes.try_push((rec.size, rec.align)).map_err(|e| CoroutineError::Allocation(e.why))?;
-            fields.push(StateField { what: Saved::Slot(SlotId(index_word(slot)?)), offset: 0, size: rec.size, align: rec.align, ty: Ty::NONE });
+            fields.try_push(StateField {
+                what: Saved::Slot(SlotId(index_word(slot)?)),
+                offset: 0,
+                size: rec.size,
+                align: rec.align,
+                ty: Ty::NONE,
+            }).map_err(|e| CoroutineError::Allocation(e.why))?;
         } else {
             *slot_row.get_mut(slot).ok_or(CoroutineError::TooLarge)? = rows;
             rows = rows.checked_add(1).ok_or(CoroutineError::TooLarge)?;
@@ -1321,7 +1428,13 @@ fn plan<'s, A: Allocator + Clone>(
         // accesses claim no alignment.
         let rounded = size.checked_next_power_of_two().ok_or(CoroutineError::TooLarge)?;
         let Ok(align) = u8::try_from(rounded.trailing_zeros().min(4)) else { return Err(CoroutineError::TooLarge); };
-        fields.push(StateField { what: Saved::Value(Value(index_word(value)?)), offset: 0, size, align, ty });
+        fields.try_push(StateField {
+            what: Saved::Value(Value(index_word(value)?)),
+            offset: 0,
+            size,
+            align,
+            ty,
+        }).map_err(|e| CoroutineError::Allocation(e.why))?;
     }
     let value_fields = fields.len() - slots;
     if region.is_none() && value_fields > 1 && !(cfg!(test) && plant == Plant::NoOverlap) {
@@ -1425,24 +1538,22 @@ fn plan<'s, A: Allocator + Clone>(
     if size > u64::from(i32::MAX.unsigned_abs()) {
         return Err(CoroutineError::TooLarge);
     }
-    let suspend_point_ids = Vec::new_in(out_alloc);
-    let mut layout = StateLayout {
+    let layout = StateLayout {
         size: match u32::try_from(size) { Ok(value) => value, Err(_) => return Err(CoroutineError::TooLarge) },
         align,
         tag_offset: match u32::try_from(tag_offset) { Ok(value) => value, Err(_) => return Err(CoroutineError::TooLarge) },
         tag_ty,
         points,
-        fields,
-        suspend_point_ids,
+        fields: fields.into_inner(),
+        suspend_point_ids: cap::Vec::new(),
     };
-    layout.stamp_suspend_point_ids(canonical_view_digest(&body.view))?;
     Ok(Plan { slot_offset, slot_row, home, layout })
 }
 
 /// One output being made.
 struct Emit<'p, 'a, 's, A: Allocator> {
     body: &'p Body<'a, 's>,
-    plan: &'p Plan<'s, A>,
+    plan: &'p Plan<'s>,
     which: Which,
     plant: Plant,
     func: Func<A>,
@@ -1801,7 +1912,7 @@ impl<A: Allocator> RewriteSink for Emit<'_, '_, '_, A> {
 /// Makes `which` of the two functions.
 fn emit<'s, A: Allocator + Clone>(
     body: &Body<'_, 's>,
-    plan: &Plan<'s, A>,
+    plan: &Plan<'s>,
     which: Which,
     plant: Plant,
     alloc: Alloc<'s>,
@@ -1994,7 +2105,7 @@ fn emit<'s, A: Allocator + Clone>(
 #[cfg(test)]
 mod frame_tests {
     use super::{
-        Block, BlockKind, CoroutineError, Func, Op, Panics, Region, Shape, Ty,
+        Block, BlockKind, CoroutineError, Erased, Func, Op, Panics, Region, Shape, Ty,
         canonical_view_digest, split, split_in,
     };
     use crate::tests::must_ok_msg;
@@ -2085,21 +2196,43 @@ mod frame_tests {
     }
 
     #[test]
+    fn refused_stamp_growth_clears_stale_ids_and_releases_storage() {
+        use blaze_own::testing::{Counting, FailAt};
+
+        let func = body(None);
+        let counts = Counting::new(TestHeap);
+        let failures = FailAt::never(&counts);
+        let arena = Erased::new(&failures);
+        let mut owner = must_ok_msg(split(func.view(), SHAPE, arena.handle()), "local stack use");
+        assert_eq!(owner.layout().suspend_point_ids.len(), 1);
+        owner.test_layout_mut().points = 1024;
+        failures.fail_at(failures.seen());
+        assert_eq!(
+            owner.restamp(canonical_view_digest(&func.view())),
+            Err(CoroutineError::StampStorage { points: 1024 })
+        );
+        assert!(owner.layout().suspend_point_ids.is_empty());
+        drop(owner);
+        must_ok_msg(counts.check(), "failed restamp releases layout storage");
+    }
+
+    #[test]
     fn oversized_stamp_table_reports_refusal_and_clears_stale_ids() {
         let func = body(None);
-        let mut layout = must_ok_msg(split(func.view(), SHAPE, TestHeap), "local stack use").layout;
-        layout.points = u32::MAX;
+        let mut owner = must_ok_msg(split(func.view(), SHAPE, TestHeap), "local stack use");
+        owner.test_layout_mut().points = u32::MAX;
         assert_eq!(
-            layout.stamp_suspend_point_ids(canonical_view_digest(&func.view())),
+            owner.restamp(canonical_view_digest(&func.view())),
             Err(CoroutineError::StampStorage { points: u32::MAX })
         );
-        assert!(layout.suspend_point_ids.is_empty());
+        assert!(owner.layout().suspend_point_ids.is_empty());
     }
 
     #[test]
     fn sparse_point_uses_one_tag_and_local_stack_dies_before_suspend() {
         let func = body(None);
-        let layout = must_ok_msg(split(func.view(), SHAPE, TestHeap), "local stack use").layout;
+        let owner = must_ok_msg(split(func.view(), SHAPE, TestHeap), "local stack use");
+        let layout = owner.layout();
         assert_eq!((layout.points, layout.tag_ty, layout.suspend_point_ids.len()), (1, Ty::I8, 1));
         let region = Region { start: 0, end: 8, tag_offset: 8, tag_ty: Ty::I8, size: 9, align: 0 };
         for tag_offset in [7, 9, u32::MAX] {

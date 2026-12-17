@@ -14,7 +14,6 @@
 //! arm calls: it checks an answer against the state's shape and refuses by name what it does
 //! not hold.
 
-use core::alloc::Allocator;
 use core::fmt;
 
 use blaze_lir::Ty;
@@ -37,7 +36,7 @@ pub struct StateNiche {
 }
 
 /// The tag's valid range of the layout the pass returned.
-pub fn niche_of<A: Allocator>(layout: &StateLayout<A>) -> StateNiche {
+pub fn niche_of(layout: &StateLayout) -> StateNiche {
     // The pass refuses a point past `u32::MAX - FIRST_POINT` (coroutine.rs, `plan`), so
     // `FIRST_POINT - 1 + points` fits a `u32`; saturating states that bound, not a fallback.
     let valid_end = (FIRST_POINT - 1).saturating_add(layout.points);

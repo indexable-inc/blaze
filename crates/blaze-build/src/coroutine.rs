@@ -402,7 +402,7 @@ pub(crate) fn build_ready<A: Allocator + Copy>(
         });
     }
     let (resume, coroutine) = lowered.lir.into_parts();
-    let (drop_glue, _) = coroutine
+    let drop_glue = coroutine
         .ok_or(BuildError::Malformed { what: "Stage B returned no coroutine drop entry" })?;
     let drop = build_from_stage_b(
         drop_glue,
@@ -548,7 +548,7 @@ pub struct StateShape {
 
 impl StateShape {
     /// The shape of the layout the pass returned.
-    pub fn of<A: core::alloc::Allocator>(layout: &StateLayout<A>) -> StateShape {
+    pub fn of(layout: &StateLayout) -> StateShape {
         StateShape {
             size: layout.size,
             align: layout.align,
