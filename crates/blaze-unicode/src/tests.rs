@@ -198,6 +198,23 @@ fn str_widths() {
     }
 }
 
+#[test]
+fn flags_and_keycaps_on_the_left_of_a_joiner() {
+    for (s, width) in [
+        ("🇺\u{200d}🔬", 3),
+        ("🇺🇸\u{200d}🔬", 2),
+        ("🇺🇸🇫\u{200d}🔬", 5),
+        ("🇺🇸🇫🇷\u{200d}🔬", 4),
+        ("👩\u{200d}🇺🇸\u{200d}🔬", 2),
+        ("🏴\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}\u{200d}🔬", 2),
+        ("🏴\u{e0067}\u{e007f}\u{200d}🔬", 4),
+        ("1\u{fe0f}\u{20e3}\u{200d}🔬", 2),
+        ("❤\u{fe0f}\u{20e3}\u{200d}🔬", 4),
+    ] {
+        assert_eq!(str_width(s), width, "{s:?}");
+    }
+}
+
 fn clusters(s: &str) -> Vec<&str> {
     graphemes(s).collect()
 }
@@ -297,6 +314,9 @@ fn composition_obeys_blocking_exclusions_and_hangul() {
     };
     for (source, expected) in [
         ("", ""), ("A\u{30a}\u{301}", "Ǻ"), ("a\u{305}\u{301}", "a\u{305}\u{301}"),
+        ("é\u{1112}\u{1175}\u{11c2}A\u{30a}!", "é힣Å!"), ("가\u{11a7}", "가\u{11a7}"),
+        ("가\u{11c3}", "가\u{11c3}"), ("ᄀ\u{301}ᅡ", "ᄀ\u{301}ᅡ"),
+        ("ﬁ①", "ﬁ①"),
         ("a\u{301}\u{327}", "á\u{327}"), ("\u{344}", "\u{308}\u{301}"),
         ("\u{958}", "\u{915}\u{93c}"), ("가", "가"), ("각", "각"), ("각", "각"),
     ] {
@@ -330,6 +350,15 @@ fn canonical_decomposition() {
     let mut out = String::from("a\u{301}");
     nfd("\u{316}", &mut out);
     assert_eq!(out, "a\u{301}\u{316}");
+}
+
+#[test]
+fn long_combining_run_keeps_equal_classes_stable_and_stops_at_a_starter() {
+    let marks = "\u{301}\u{316}\u{300}".repeat(1024);
+    let source = alloc::format!("q{marks}é\u{316}");
+    let low = "\u{316}".repeat(1024);
+    let high = "\u{301}\u{300}".repeat(1024);
+    assert_eq!(nfd_of(&source), alloc::format!("q{low}{high}e\u{316}\u{301}"));
 }
 
 /// Characters every rule above reads, for the property tests.

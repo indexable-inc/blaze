@@ -307,6 +307,52 @@ fn word_and_context_must_agree_on_edition() {
 }
 
 #[test]
+fn expansion_words_must_be_raw_parser_input() {
+    let arena = testing::arena();
+    let mut builder = TokensBuilder::new();
+    let mut token = NewToken {
+        word: plain(SyntaxKind::R_ANGLE), lexeme: None, joined: false,
+        ctx: Ctx::root(Edition::E2021), origin: Origin::Input(0),
+    };
+    for kind in [SyntaxKind::SHR, SyntaxKind::DOT2EQ, SyntaxKind::NEWLINE, SyntaxKind::GEN_KW] {
+        token.word = plain(kind);
+        assert!(matches!(builder.push(arena, token), Err(crate::BuildError::Word { token: 0, .. })));
+    }
+    token.word = plain(SyntaxKind::R_ANGLE);
+    builder.push(arena, token).unwrap();
+    token.lexeme = Some("dyn");
+    token.word = parser::word(SyntaxKind::IDENT, SyntaxKind::DYN_KW, ED);
+    assert!(matches!(builder.push(arena, token), Err(crate::BuildError::Word { token: 1, .. })));
+    token.ctx = Ctx::root(Edition::E2015);
+    token.word = parser::word(SyntaxKind::IDENT, SyntaxKind::DYN_KW, parser::Edition::Edition2015);
+    builder.push(arena, token).unwrap();
+    let bytes = builder.finish(arena).unwrap();
+    assert_eq!(Tokens::open(bytes).unwrap().text(1), "dyn");
+    let root = open_as::<TokensRoot>(bytes, TOKENS_SCHEMA).unwrap();
+    let at = offset_in(bytes, root.words.follow(bytes).unwrap(), 0);
+    bytes[at..at + 4].copy_from_slice(&plain(SyntaxKind::SHR).to_le_bytes());
+    assert!(matches!(Tokens::open(bytes), Err(OpenError::Invalid { column: Column::Words, row: 0, .. })));
+}
+
+#[test]
+fn delimiter_depth_includes_the_last_stack_slot() {
+    let mut words = [plain(SyntaxKind::L_PAREN); 2048];
+    words[1024..].fill(plain(SyntaxKind::R_PAREN));
+    assert_eq!(crate::form::check_delimiters(&words, &[]), Ok(()));
+    words[1024] = plain(SyntaxKind::L_BRACK);
+    assert!(matches!(crate::form::check_delimiters(&words, &[]), Err((1024, _))));
+}
+
+#[test]
+fn open_refuses_a_lexeme_split_inside_utf8() {
+    let bytes = idents(testing::arena(), &[("é", false), ("x", false)], Transparency::Opaque);
+    let root = open_as::<TokensRoot>(bytes, TOKENS_SCHEMA).unwrap();
+    let at = offset_in(bytes, root.lexeme_ends.follow(bytes).unwrap(), 0);
+    bytes[at..at + 4].copy_from_slice(&1u32.to_le_bytes());
+    assert!(matches!(Tokens::open(bytes), Err(OpenError::Invalid { column: Column::LexemeEnds, row: 0, .. })));
+}
+
+#[test]
 fn invisible_groups_must_balance_visible_pairs() {
     let arena = testing::arena();
     let mut empty = TokensBuilder::new();

@@ -433,7 +433,8 @@ fn builtin_expr<S: Sink>(p: &mut Parser<'_, S>) -> Option<CompletedMarker> {
         p.expect(T![')']);
         Some(m.complete(p, CFG_PRED_EXPR))
     } else {
-        m.abandon(p);
+        p.error("expected a builtin expression after `builtin #`");
+        m.complete(p, ERROR);
         None
     }
 }
@@ -662,7 +663,6 @@ pub(in crate::grammar) fn array_expr<S: Sink>(p: &mut Parser<'_, S>) -> Complete
     let m = p.start();
 
     let mut first = true;
-    let mut has_semi = false;
 
     p.bump(T!['[']);
     while !p.at(EOF) && !p.at(T![']']) {
@@ -673,8 +673,11 @@ pub(in crate::grammar) fn array_expr<S: Sink>(p: &mut Parser<'_, S>) -> Complete
         }
 
         if first && p.eat(T![;]) {
-            has_semi = true;
-        } else if has_semi || (!p.at(T![']']) && !p.expect(T![,])) {
+            // A repeat count is required even when the next token is the closer.
+            expr(p);
+            break;
+        }
+        if !p.at(T![']']) && !p.expect(T![,]) {
             break;
         }
         first = false;

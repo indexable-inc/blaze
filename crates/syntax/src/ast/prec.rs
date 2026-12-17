@@ -463,11 +463,12 @@ macro_rules! expression_precedence {
                 }
             }
 
-            // A dot can start an inferred variant, so a jump that takes an
-            // operand tries to consume even the dot of `(return).match {}`.
+            // A dot starts a possible operand, even before `await` or `match`.
+            // Only `continue` never attempts to parse an operand.
             if self.is_ret_like_with_no_value() && parent.is_postfix() {
                 return (matches!(parent, Expr::CallExpr(_) | Expr::IndexExpr(_))
-                    || (matches!(parent, Expr::MatchExpr(_)) && !matches!(self, Expr::ContinueExpr(_))))
+                    || (matches!(parent, Expr::MatchExpr(_) | Expr::AwaitExpr(_) | Expr::MethodCallExpr(_))
+                        && !matches!(self, Expr::ContinueExpr(_))))
                     && self.is_ordered_before_parent_in_place_of(parent, place_of);
             }
 

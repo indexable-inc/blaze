@@ -12,6 +12,111 @@ use super::{BorrowFinding, TierOne, facts, tier_one, tier_two_oracle, tier_two_o
 const SPAN: Span = Span { lo: 4, hi: 7 };
 const BODY: &str = "generated::log_tempo_event";
 
+#[test]
+fn disconnected_predecessor_cannot_lend_or_relate_origins_at_a_live_join() {
+    use super::{LocalBorrowQueries, LocalBorrowState, tier_two};
+    let alloc = crate::test_alloc();
+    let mut b = FlowBuilder::new_in(5, 2, alloc);
+    let a = b.origin(true);
+    let bridge = b.origin(false);
+    let z = b.origin(true);
+    let unused = b.origin(false);
+    b.mentions(2, bridge);
+    b.mentions(4, unused);
+    let (entry, dead, join) = (b.block(), b.block(), b.block());
+    b.start(entry);
+    b.borrow(Place(4), BorrowKind::Shared, Place(2), unused, SPAN);
+    b.goto(join, SPAN);
+    b.start(dead);
+    b.borrow(Place(3), BorrowKind::Shared, Place(1), a, SPAN);
+    b.subset(a, bridge);
+    b.subset(unused, z);
+    b.goto(join, SPAN);
+    b.start(join);
+    let write = b.assign(Place(1), Operand::Const, SPAN);
+    b.call(&[Operand::Copy(Place(2))], Place(0), SPAN);
+    b.subset(bridge, z);
+    b.ret(SPAN);
+
+    let flow = b.finish().expect("terminated join");
+    let f = facts(&flow, alloc).expect("join facts");
+    assert!(f.is_live(&flow, Point::start(write), bridge));
+    let mut queries = LocalBorrowQueries::new(&flow, alloc);
+    assert_eq!(queries.local_borrow_state(&f, write, Local(1)), LocalBorrowState::Unborrowed);
+    // The reachable loan of _2 would be live only via the disconnected subset.
+    assert_eq!(queries.local_borrow_state(&f, write, Local(2)), LocalBorrowState::Unborrowed);
+    // A leaked loan reports an invalidation. A leaked subset proves a spurious a -> z.
+    assert!(tier_two(&flow, &f, Plant::None, alloc).expect("join analysis").is_empty());
+}
+
+#[test]
+fn issue_start_sees_the_previous_iteration_only_on_a_back_edge() {
+    use super::{LocalBorrowQueries, LocalBorrowState, tier_two};
+    let alloc = crate::test_alloc();
+    for loops in [false, true] {
+        let mut b = FlowBuilder::new_in(3, 1, alloc);
+        let held = b.origin(true);
+        let entry = b.block();
+        b.start(entry);
+        let loan = b.borrow(Place(2), BorrowKind::Mut, Place(1), held, SPAN);
+        b.assign(Place(0), Operand::Const, SPAN);
+        if loops {
+            b.goto(entry, SPAN);
+        } else {
+            b.ret(SPAN);
+        }
+        let flow = b.finish().expect("terminated entry");
+        let f = facts(&flow, alloc).expect("entry facts");
+        let mut queries = LocalBorrowQueries::new(&flow, alloc);
+        let state = queries.local_borrow_state(&f, flow.loan(loan).at, Local(1));
+        assert_eq!(state, if loops { LocalBorrowState::MutablyBorrowed } else { LocalBorrowState::Unborrowed });
+        assert_eq!(tier_two(&flow, &f, Plant::None, alloc).expect("loan analysis").is_empty(), !loops);
+    }
+}
+
+#[test]
+fn storage_live_invalidates_a_loan_carried_across_the_back_edge() {
+    use crate::cert::{FlowCertError, certify_flow};
+    use crate::soundness_oracle::{DEFAULT_MAX_STATES, UbKind, explore_concrete_ub};
+
+    let alloc = crate::test_alloc();
+    for use_after in [false, true] {
+        // _1 is an argument on first entry and borrows the old _2 on reentry.
+        let mut b = FlowBuilder::new_in(3, 1, alloc);
+        let held = b.origin(false);
+        b.mentions(1, held);
+        let head = b.block();
+        b.start(head);
+        if !use_after {
+            b.call(&[Operand::Copy(Place(1))], Place(0), SPAN);
+        }
+        let reset = b.stmt(StmtKind::StorageLive(Local(2)), SPAN);
+        if use_after {
+            b.call(&[Operand::Copy(Place(1))], Place(0), SPAN);
+        }
+        b.assign(Place(2), Operand::Const, SPAN);
+        let loan = b.borrow(Place(1), BorrowKind::Shared, Place(2), held, SPAN);
+        b.goto(head, SPAN);
+        let flow = b.finish().expect("loop with fresh storage");
+        let record = crate::check(&flow, alloc).expect("borrow analysis");
+        assert!(record.moves.is_empty());
+        let cert = with alloc = alloc { certify_flow(&flow) };
+        let ub = explore_concrete_ub(&flow, DEFAULT_MAX_STATES, alloc);
+        if use_after {
+            assert!(matches!(ub.expect("old reference used").kind,
+                UbKind::WriteWhileBorrowed { stmt, local: Local(2), .. } if stmt == reset));
+            assert_eq!(record.borrows.as_slice(), &[BorrowFinding::Invalidated {
+                at: Point::start(reset), loan, span: SPAN, returned: false,
+            }]);
+            assert_eq!(cert.err(), Some(FlowCertError::LoanConflict { point: reset.0, loan: loan.0 }));
+        } else {
+            assert!(ub.is_none());
+            assert!(record.borrows.is_empty());
+            assert!(cert.is_ok());
+        }
+    }
+}
+
 /// N locals (including the return place and the argument), N origins and N loans.
 /// Each expansion does `tmp = &arg; arg = value; log(tmp)`. The write conflicts
 /// with exactly the loan just issued. It also kills that loan on the outgoing edge.

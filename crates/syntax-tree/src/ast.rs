@@ -19,7 +19,7 @@ use core::{
     marker::PhantomData,
 };
 
-use crate::{Language, SyntaxNode, SyntaxNodeChildren, TextRange, WalkEvent};
+use crate::{Language, SyntaxNode, SyntaxNodeChildren, TextRange};
 
 /// The main trait to go from untyped [`SyntaxNode`] to a typed AST. The
 /// conversion itself has zero runtime cost: AST and syntax nodes have exactly
@@ -86,27 +86,7 @@ impl<L: Language> SyntaxNodePtr<L> {
         if root.parent().is_some() {
             return None;
         }
-        let found = root.descendant_at_range(self.range, self.kind);
-        if found.is_some() || !self.range.is_empty() {
-            return found;
-        }
-        // At a boundary either adjacent subtree can contain the empty node.
-        // Prune on entry, before a lazy node outside the offset expands.
-        let mut walk = root.preorder();
-        while let Some(event) = walk.next() {
-            if let WalkEvent::Enter(node) = event {
-                let range = node.text_range();
-                if range.start() > self.range.start() {
-                    break;
-                }
-                if !range.contains_range(self.range) {
-                    walk.skip_subtree();
-                } else if range == self.range && node.kind() == self.kind {
-                    return Some(node);
-                }
-            }
-        }
-        None
+        root.descendant_at_range(self.range, self.kind)
     }
 
     /// Casts this to an [`AstPtr`] to the given node type if possible.

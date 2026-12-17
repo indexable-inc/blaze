@@ -11,6 +11,7 @@ use crate::big::Big;
 use crate::float::{Float, fields};
 use crate::int::{Decimal, u64_into, u128_into};
 use crate::put::Put;
+use crate::Writes;
 
 const POW10_U128: [u128; 18] = {
     let mut out = [1u128; 18];
@@ -72,9 +73,7 @@ pub(crate) fn fixed<F: Float, P: Put + ?Sized>(x: F, places: usize, out: &mut P)
 fn zeros_after_point<P: Put + ?Sized>(places: usize, out: &mut P) {
     if places > 0 {
         out.put_byte(b'.');
-        for _ in 0..places {
-            out.put_byte(b'0');
-        }
+        out.repeat('0', places);
     }
 }
 
@@ -146,9 +145,7 @@ fn exact<P: Put + ?Sized>(m: u64, e: i32, places: usize, out: &mut P) {
         let mut text = Ascii::<MOST_FRACTION>::at_start();
         text.back_all(&digits[..wanted]);
         out.put_str(text.as_str());
-        for _ in wanted..places {
-            out.put_byte(b'0');
-        }
+        out.repeat('0', places - wanted);
     }
 }
 
@@ -174,4 +171,21 @@ fn integer_out<P: Put + ?Sized>(mut n: Big, out: &mut P) {
         }
     }
     out.put_str(text.as_str());
+}
+
+#[test]
+fn count_fixed_precision_without_replaying_padding() {
+    use crate::Count;
+
+    // Exercise both an exact integer and a fraction with trailing zeros.
+    for (value, prefix) in [(1e20_f64, 22usize), (-0.5, 3)] {
+        let mut count = Count::new();
+        count.float_fixed(value, usize::MAX - 32);
+        let total = (usize::MAX - 32) + prefix;
+        assert_eq!(count, Count { bytes: total, chars: total });
+
+        let mut saturated = Count::new();
+        saturated.float_fixed(value, usize::MAX);
+        assert_eq!(saturated, Count { bytes: usize::MAX, chars: usize::MAX });
+    }
 }

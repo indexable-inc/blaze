@@ -195,6 +195,46 @@ fn found(got: &Result<vec::Vec<String>, Refusal>) -> bool {
     matches!(got, Ok(lines) if lines.iter().any(|l| l.starts_with("borrow Invalidated")))
 }
 
+#[test]
+fn parentheses_cannot_delay_storage_end_past_a_tail_call() {
+    let mut fx = Fx::new();
+    let byte = fx.u8();
+    let arg = fx.r(Mutbl::Not, byte);
+    let unit = fx.unit();
+    let look = fx.func("look", 0, &[arg], unit, vec![]);
+    let owner = fx.func("caller", 0, &[arg], unit, vec![]);
+    fx.finish();
+    let mut heads = Heads(Decls::new());
+    for f in [owner, look] {
+        heads.add(&mut fx, f, 1, &[arg, unit], &[Region::Param(0)]);
+    }
+    let facts = World { copy: true, keep: owner, heads };
+    for (tail, depth) in [(false, 40), (true, 0), (true, 40)] {
+        let mut b = Bb::new();
+        b.param("_unused");
+        let local = b.bind("x");
+        let byte = b.int(Some(blaze_typeck::IntSuffix::Uint(blaze_typeck::UintTy::U8)));
+        let init = b.let_(local, None, byte);
+        let callee = b.path(&["look"]);
+        let x = b.local(local);
+        let arg = b.borrow(Mutbl::Not, x);
+        let mut value = b.call(callee, &[arg]);
+        for _ in 0..depth {
+            let paren = b.deref_expr(value);
+            b.exprs[crate::index32(paren.0)] = blaze_typeck::Expr::Paren(value);
+            value = paren;
+        }
+        let result = if tail { b.become_(value) } else { value };
+        let root = b.block(&[init], Some(result));
+        let got = run(&fx, &b, owner, root, &facts, Plant::None);
+        if tail {
+            assert!(found(&got), "tail call borrowed a dead local at depth {depth}: {got:?}");
+        } else {
+            assert_eq!(got, Ok(vec::Vec::new()));
+        }
+    }
+}
+
 /// Prints, one line per case, `storage_end <case> copy <bool>: [..]`; each of `param`, `let`
 /// (S not `Copy`) and `param` with S `Copy` gives `["borrow Invalidated ..`; `fine` gives `[]`.
 /// The CONTROL lines `.. planted: []` follow (storage ended only where a drop runs).

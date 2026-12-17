@@ -429,8 +429,10 @@ impl SyntaxNode {
     pub fn clone_subtree(&self) -> SyntaxNode {
         let (root, at) = (self.0.root, self.0.at);
         let tree = &flat(&root).tree;
-        let whole = flat(&root).file.is_none() && tree.range(0).start() == TextSize::from(0);
-        match at == 0 && whole {
+        // A sourced root can begin at zero yet cover only a prefix of the file.
+        let whole = at == 0 && flat(&root).file.is_none()
+            && usize::from(tree.range(0).len()) == tree.text().len();
+        match whole {
             true => SyntaxNode(flat_ref(root, 0)),
             // alloc: the copy's tree, shared by its cursors as every tree is
             false => SyntaxNode::new_flat_root(Arc::new(tree.subtree(at))),

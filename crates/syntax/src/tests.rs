@@ -420,6 +420,17 @@ fn crate_prefix_in_nested_use_lists() {
 }
 
 #[test]
+fn unfinished_literals_do_not_validate_a_partial_body() {
+    for text in [r#""abc\""#, r#"b"abc\""#, r#"c"abc\""#, r###"br##"é"#"###, r"b'\'"] {
+        let parse = ast::Expr::parse(text, Edition::CURRENT);
+        assert!(parse.has_parser_errors(), "{text:?}");
+        let mut errors = Vec::new();
+        crate::validation::validate(parse.root(), &mut errors);
+        assert!(errors.is_empty(), "{text:?}: {errors:?}");
+    }
+}
+
+#[test]
 fn doc_comment_on_literal_expr() {
     let parse = SourceFile::parse("fn f() { ///\n0..0; }", parser::Edition::CURRENT);
     assert!(parse.errors().is_empty());

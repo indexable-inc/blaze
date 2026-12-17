@@ -33,7 +33,7 @@ use core::hash::{Hash, Hasher};
 use blaze_flow::{ScratchVec, flow::Origin};
 use blaze_typeck::region_facts::Outlives;
 use blaze_typeck::regions::Region;
-use blaze_typeck::{IntTy, ItemKey, PNode, PTy, UintTy};
+use blaze_typeck::{ItemKey, PNode, PTy};
 
 use crate::inst::SmallBuf;
 use crate::inst::{Arg, Ask, AskArgs, Clause, EnvId, Envs, ImplValue, Inst, Keyed, RegAt, RpititTarget, Selected, Selection, Side, Slots, TypeAt, Typed};
@@ -47,8 +47,6 @@ const MAX_ELAB_VISITED: usize = 256;
 const MAX_ELAB_STACK: usize = 512;
 const MAX_ELAB_DEPTH: u32 = 24;
 const MOST_IMPL_SEEN: usize = 4096;
-type ElabKey = (ItemKey, u64, u64, bool);
-const ELAB_KEY_ZERO: ElabKey = (ItemKey(0), 0, 0, false);
 
 /// What a fresh origin is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4951,270 +4949,19 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
         Ok(Some(tenv))
     }
 
-    /// Deterministic 64-bit region-erased structural hash of `s` (following `self.resolve()`).
-    /// Used in `ElabKey` so supertrait elaboration deduplicates diamond paths without conflating
-    /// distinct instantiations of the same trait (e.g. `ScalarMul<Self::Scalar>` vs
-    /// `for<'r> ScalarMul<&'r Self::Scalar>` in `group`) and without retaining `EnvId`s past
-    /// `truncate_envs`.
-    fn erased_side_hash(&self, s: Side<'c>) -> u64 {
-        let mut h: u64 = 0xcbf29ce484222325;
-        let mix = |h: &mut u64, x: u64| {
-            *h ^= x;
-            *h = h.wrapping_mul(0x100000001b3);
-        };
-        let mix_u128 = |h: &mut u64, v: u128| {
-            let b = v.to_le_bytes();
-            mix(h, u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]));
-            mix(h, u64::from_le_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]));
-        };
-        let mix_key = |h: &mut u64, k: ItemKey| mix_u128(h, k.0);
-        let mut stack: [Option<Side<'c>>; 64] = [None; 64];
-        if let Some(slot) = stack.get_mut(0) {
-            *slot = Some(s);
-        }
-        let mut sp = 1usize;
-        let mut steps = 0u32;
-        while let Some(top) = sp.checked_sub(1) {
-            sp = top;
-            steps += 1;
-            if steps > 64 {
-                mix(&mut h, 0xff);
-                break;
-            }
-            let Some(cur) = stack.get(top).copied().flatten() else { continue };
-            let cur = match self.resolve(cur) {
-                Ok(Resolved::Side(r)) => r,
-                Ok(Resolved::Unbound { param, .. }) => {
-                    mix(&mut h, 0xfe);
-                    mix(&mut h, u64::from(param));
-                    continue;
-                }
-                Err(_) => {
-                    mix(&mut h, 0xfd);
-                    continue;
-                }
-            };
-            let Ok(node) = self.node(cur) else {
-                mix(&mut h, 0xfc);
-                continue;
-            };
-            match node {
-                PNode::Bool => mix(&mut h, 1),
-                PNode::Char => mix(&mut h, 2),
-                PNode::Str => mix(&mut h, 3),
-                PNode::Never => mix(&mut h, 4),
-                PNode::Error => mix(&mut h, 5),
-                PNode::Infer => mix(&mut h, 6),
-                PNode::Int(i) => {
-                    mix(&mut h, 7);
-                    let tag = match i {
-                        IntTy::Isize => 0u64,
-                        IntTy::I8 => 1,
-                        IntTy::I16 => 2,
-                        IntTy::I32 => 3,
-                        IntTy::I64 => 4,
-                        IntTy::I128 => 5,
-                        IntTy::Bits(b) => 0x100 | u64::from(b.get()),
-                    };
-                    mix(&mut h, tag);
-                }
-                PNode::Uint(u) => {
-                    mix(&mut h, 8);
-                    let tag = match u {
-                        UintTy::Usize => 0u64,
-                        UintTy::U8 => 1,
-                        UintTy::U16 => 2,
-                        UintTy::U32 => 3,
-                        UintTy::U64 => 4,
-                        UintTy::U128 => 5,
-                        UintTy::Bits(b) => 0x100 | u64::from(b.get()),
-                    };
-                    mix(&mut h, tag);
-                }
-                PNode::Float(f) => {
-                    mix(&mut h, 9);
-                    mix(&mut h, match f {
-                        blaze_typeck::FloatTy::F16 => 0,
-                        blaze_typeck::FloatTy::F32 => 1,
-                        blaze_typeck::FloatTy::F64 => 2,
-                        blaze_typeck::FloatTy::F128 => 3,
-                    });
-                }
-                PNode::Param(p) => {
-                    mix(&mut h, 10);
-                    mix(&mut h, u64::from(p));
-                }
-                PNode::ConstParam(p) => {
-                    mix(&mut h, 11);
-                    mix(&mut h, u64::from(p));
-                }
-                PNode::ConstValue { bits, .. } => {
-                    mix(&mut h, 12);
-                    mix_u128(&mut h, bits);
-                }
-                PNode::Ref(m, _) => {
-                    mix(&mut h, 13);
-                    mix(&mut h, u64::from(m == blaze_typeck::Mutbl::Mut));
-                }
-                PNode::OutRef(_) => mix(&mut h, 14),
-                PNode::Ptr(m, _) => {
-                    mix(&mut h, 15);
-                    mix(&mut h, u64::from(m == blaze_typeck::Mutbl::Mut));
-                }
-                PNode::Slice(_) => mix(&mut h, 16),
-                PNode::Array(..) => mix(&mut h, 17),
-                PNode::Pat(..) => mix(&mut h, 18),
-                PNode::Tuple(_) => mix(&mut h, 19),
-                PNode::Record(sym, _) => {
-                    mix(&mut h, 20);
-                    mix(&mut h, sym.0);
-                }
-                PNode::Union(_) => mix(&mut h, 21),
-                PNode::Dynamic(_) => mix(&mut h, 22),
-                PNode::FnPtr(..) => mix(&mut h, 23),
-                PNode::Adt(k, _) => {
-                    mix(&mut h, 24);
-                    mix_key(&mut h, k);
-                }
-                PNode::FnDef(k, _) => {
-                    mix(&mut h, 25);
-                    mix_key(&mut h, k);
-                }
-                PNode::Opaque(k, _) => {
-                    mix(&mut h, 26);
-                    mix_key(&mut h, k);
-                }
-                PNode::Foreign(k) => {
-                    mix(&mut h, 27);
-                    mix_key(&mut h, k);
-                }
-                PNode::ExTrait(k, _) => {
-                    mix(&mut h, 28);
-                    mix_key(&mut h, k);
-                }
-                PNode::ExAuto(k) => {
-                    mix(&mut h, 29);
-                    mix_key(&mut h, k);
-                }
-                PNode::Alias { trait_, name, .. } => {
-                    mix(&mut h, 30);
-                    mix_key(&mut h, trait_);
-                    mix(&mut h, name.0);
-                }
-                PNode::ExProj { trait_, name, .. } => {
-                    mix(&mut h, 31);
-                    mix_key(&mut h, trait_);
-                    mix(&mut h, name.0);
-                }
-                PNode::Closure { owner, ordinal, .. } => {
-                    mix(&mut h, 32);
-                    mix_key(&mut h, owner);
-                    mix(&mut h, u64::from(ordinal));
-                }
-                PNode::Coroutine { owner, ordinal, .. } => {
-                    mix(&mut h, 33);
-                    mix_key(&mut h, owner);
-                    mix(&mut h, u64::from(ordinal));
-                }
-                PNode::Future(e, ..) => {
-                    mix(&mut h, 34);
-                    mix(&mut h, u64::from(e.0));
-                }
-            }
-            if self.fits(cur).is_ok() {
-                if let (Ok(own), Ok(kids)) = (self.own(cur), self.kids_of(cur)) {
-                    if let Some((_, mut rest)) = cur.slots.split(own) {
-                        mix(&mut h, u64::from(kids.len()));
-                        for k in 0..kids.len() {
-                            let Ok((child, rem)) = self.kid(cur, &kids, rest, k) else { break };
-                            rest = rem;
-                            if let Some(slot) = stack.get_mut(sp) {
-                                *slot = Some(child);
-                                sp += 1;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        h
-    }
-
     fn elaborate_for_trait(
         &mut self,
         seed_tr: ItemKey,
         seed_self: Side<'c>,
         seed_trait: Side<'c>,
         seed_has_self: bool,
-        _want_tr: ItemKey,
         subject: Side<'c>,
         trait_ref: Side<'c>,
         has_subject: bool,
-        depth: u32,
-        visited: &mut [ElabKey; MAX_ELAB_VISITED],
-        vlen: &mut usize,
     ) -> Result<bool, Refused> {
-        let env_mark = self.envs.len();
-        let (sub_chain, sub_clen) = self.alias_self_chain(subject)?;
-        let mut stack: [Option<(ItemKey, Side<'c>, Side<'c>, bool, u32)>; MAX_ELAB_STACK] = [None; MAX_ELAB_STACK];
-        let mut sp = 0usize;
-        if let Some(slot) = stack.get_mut(sp) {
-            *slot = Some((seed_tr, seed_self, seed_trait, seed_has_self, depth));
-            sp += 1;
-        }
-        while sp > 0 {
-            sp -= 1;
-            let Some((cur_tr, cur_self, cur_trait, cur_has_self, cur_depth)) = stack.get_mut(sp).and_then(Option::take) else {
-                continue;
-            };
-            let is_sub = self.erased_sides(cur_self, subject);
-            let visit_key = (cur_tr, self.erased_side_hash(cur_self), self.erased_side_hash(cur_trait), is_sub);
-            if cur_depth >= MAX_ELAB_DEPTH || *vlen >= MAX_ELAB_VISITED || visited.iter().take(*vlen).any(|&k| k == visit_key) {
-                continue;
-            }
-            if let Some(slot) = visited.get_mut(*vlen) {
-                *slot = visit_key;
-                *vlen += 1;
-            } else {
-                continue;
-            }
-            let Some((tenv, views)) = self.trait_env_from_seed(cur_tr, cur_self, cur_trait, cur_has_self)? else {
-                continue;
-            };
-            for allow_alias in [false, true] {
-                for cv in views {
-                    let c = Side { ty: cv.col.ty(), slots: Slots::Sig { col: cv.col.as_slice(), env: tenv } };
-                    if self.match_trait_clause(c, cv.binders, subject, trait_ref, has_subject, allow_alias)? {
-                        return Ok(true);
-                    }
-                }
-            }
-            let next_depth = cur_depth + 1;
-            if next_depth < MAX_ELAB_DEPTH {
-                let start = sp;
-                for cv in views {
-                    let c = Side { ty: cv.col.ty(), slots: Slots::Sig { col: cv.col.as_slice(), env: tenv } };
-                    let Some((ct, c_own, ckids, c_self)) = self.trait_candidate(c)? else { continue };
-                    if self.erased_sides(c_self, subject)
-                        || self.erased_sides(c_self, cur_self)
-                        || sub_chain.iter().take(sub_clen).flatten().any(|&a| self.erased_sides(c_self, a))
-                    {
-                        let c = self.instantiate_clause_side(c, cv.binders)?;
-                        let (_, crest) = c.slots.split(c_own).ok_or(self.malformed(c.ty, Bad::StepBound))?;
-                        let (c_self, _) = self.kid(c, &ckids, crest, 0)?;
-                        if let Some(slot) = stack.get_mut(sp) {
-                            *slot = Some((ct, c_self, c, true, next_depth));
-                            sp += 1;
-                        }
-                    }
-                }
-                if let Some(pushed) = stack.get_mut(start..sp) {
-                    pushed.reverse();
-                }
-            }
-        }
-        self.truncate_envs(env_mark);
-        Ok(false)
+        self.elaborate(seed_tr, seed_self, seed_trait, seed_has_self, subject, |walk, c, binders, allow_alias| {
+            walk.match_trait_clause(c, binders, subject, trait_ref, has_subject, allow_alias).map(|hit| hit.then_some(()))
+        }).map(|hit| hit.is_some())
     }
 
     fn elaborate_for_proj(
@@ -5228,33 +4975,49 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
         subject: Side<'c>,
         want_tr: ItemKey,
         want_name: blaze_typeck::Name,
-        depth: u32,
-        visited: &mut [ElabKey; MAX_ELAB_VISITED],
-        vlen: &mut usize,
     ) -> Result<Option<Side<'c>>, Refused> {
+        self.elaborate(seed_tr, seed_self, seed_trait, seed_has_self, subject, |walk, c, binders, allow_alias| {
+            walk.match_proj_clause(c, binders, subject, want, want_arg_count, want_tr, want_name, allow_alias)
+        })
+    }
+
+    /// A diamond can repeat a bound, but different substitutions can prove different
+    /// clauses. Compare the complete subject-first reference while its environment is
+    /// live. Entries must never outlive this seed's environment truncation.
+    fn elaborate<T>(
+        &mut self,
+        seed_tr: ItemKey,
+        seed_self: Side<'c>,
+        seed_trait: Side<'c>,
+        seed_has_self: bool,
+        subject: Side<'c>,
+        mut probe: impl FnMut(&mut Self, Side<'c>, u32, bool) -> Result<Option<T>, Refused>,
+    ) -> Result<Option<T>, Refused> {
         let env_mark = self.envs.len();
         let (sub_chain, sub_clen) = self.alias_self_chain(subject)?;
+        let mut visited: [Option<(ItemKey, Side<'c>)>; MAX_ELAB_VISITED] = [None; MAX_ELAB_VISITED];
+        let mut vlen = 0usize;
         let mut stack: [Option<(ItemKey, Side<'c>, Side<'c>, bool, u32)>; MAX_ELAB_STACK] = [None; MAX_ELAB_STACK];
-        let mut sp = 0usize;
-        if let Some(slot) = stack.get_mut(sp) {
-            *slot = Some((seed_tr, seed_self, seed_trait, seed_has_self, depth));
-            sp += 1;
-        }
-        while sp > 0 {
-            sp -= 1;
-            let Some((cur_tr, cur_self, cur_trait, cur_has_self, cur_depth)) = stack.get_mut(sp).and_then(Option::take) else {
-                continue;
-            };
-            let is_sub = self.erased_sides(cur_self, subject);
-            let visit_key = (cur_tr, self.erased_side_hash(cur_self), self.erased_side_hash(cur_trait), is_sub);
-            if cur_depth >= MAX_ELAB_DEPTH || *vlen >= MAX_ELAB_VISITED || visited.iter().take(*vlen).any(|&k| k == visit_key) {
-                continue;
+        let mut sp = 1usize;
+        *stack.first_mut().ok_or(self.malformed(seed_trait.ty, Bad::StepBound))? =
+            Some((seed_tr, seed_self, seed_trait, seed_has_self, 0));
+        while let Some(top) = sp.checked_sub(1) {
+            sp = top;
+            let (cur_tr, cur_self, cur_trait, cur_has_self, depth) = stack.get_mut(top)
+                .and_then(Option::take).ok_or(self.malformed(seed_trait.ty, Bad::StepBound))?;
+            self.step(cur_trait.ty, depth)?;
+            // The sole subject-less reference can only be the initial dyn predicate.
+            if cur_has_self {
+                if visited.iter().take(vlen).flatten().any(|&(tr, prev)| {
+                    tr == cur_tr && self.alias_side_eq(prev, cur_trait)
+                }) {
+                    continue;
+                }
+                *visited.get_mut(vlen).ok_or(self.malformed(cur_trait.ty, Bad::StepBound))? = Some((cur_tr, cur_trait));
+                vlen += 1;
             }
-            if let Some(slot) = visited.get_mut(*vlen) {
-                *slot = visit_key;
-                *vlen += 1;
-            } else {
-                continue;
+            if depth >= MAX_ELAB_DEPTH {
+                return Err(self.malformed(cur_trait.ty, Bad::StepBound));
             }
             let Some((tenv, views)) = self.trait_env_from_seed(cur_tr, cur_self, cur_trait, cur_has_self)? else {
                 continue;
@@ -5262,34 +5025,28 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
             for allow_alias in [false, true] {
                 for cv in views {
                     let c = Side { ty: cv.col.ty(), slots: Slots::Sig { col: cv.col.as_slice(), env: tenv } };
-                    if let Some(term) = self.match_proj_clause(c, cv.binders, subject, want, want_arg_count, want_tr, want_name, allow_alias)? {
-                        return Ok(Some(term));
+                    if let Some(hit) = probe(self, c, cv.binders, allow_alias)? {
+                        return Ok(Some(hit));
                     }
                 }
             }
-            let next_depth = cur_depth + 1;
-            if next_depth < MAX_ELAB_DEPTH {
-                let start = sp;
-                for cv in views {
-                    let c = Side { ty: cv.col.ty(), slots: Slots::Sig { col: cv.col.as_slice(), env: tenv } };
-                    let Some((ct, c_own, ckids, c_self)) = self.trait_candidate(c)? else { continue };
-                    if self.erased_sides(c_self, subject)
-                        || self.erased_sides(c_self, cur_self)
-                        || sub_chain.iter().take(sub_clen).flatten().any(|&a| self.erased_sides(c_self, a))
-                    {
-                        let c = self.instantiate_clause_side(c, cv.binders)?;
-                        let (_, crest) = c.slots.split(c_own).ok_or(self.malformed(c.ty, Bad::StepBound))?;
-                        let (c_self, _) = self.kid(c, &ckids, crest, 0)?;
-                        if let Some(slot) = stack.get_mut(sp) {
-                            *slot = Some((ct, c_self, c, true, next_depth));
-                            sp += 1;
-                        }
-                    }
-                }
-                if let Some(pushed) = stack.get_mut(start..sp) {
-                    pushed.reverse();
+            let start = sp;
+            for cv in views {
+                let c = Side { ty: cv.col.ty(), slots: Slots::Sig { col: cv.col.as_slice(), env: tenv } };
+                let Some((ct, c_own, ckids, c_self)) = self.trait_candidate(c)? else { continue };
+                if self.erased_sides(c_self, subject)
+                    || self.erased_sides(c_self, cur_self)
+                    || sub_chain.iter().take(sub_clen).flatten().any(|&a| self.erased_sides(c_self, a))
+                {
+                    let c = self.instantiate_clause_side(c, cv.binders)?;
+                    let (_, crest) = c.slots.split(c_own).ok_or(self.malformed(c.ty, Bad::StepBound))?;
+                    let (c_self, _) = self.kid(c, &ckids, crest, 0)?;
+                    *stack.get_mut(sp).ok_or(self.malformed(c.ty, Bad::StepBound))? =
+                        Some((ct, c_self, c, true, depth + 1));
+                    sp += 1;
                 }
             }
+            stack.get_mut(start..sp).ok_or(self.malformed(cur_trait.ty, Bad::StepBound))?.reverse();
         }
         self.truncate_envs(env_mark);
         Ok(None)
@@ -5475,14 +5232,12 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
                 }
             }
         }
-        let mut visited = [ELAB_KEY_ZERO; MAX_ELAB_VISITED];
-        let mut vlen = 0usize;
         for cv in views {
             if let Ok(PNode::ExTrait(ct, _)) = self.sig_types.node(cv.col.ty()) {
                 let env_mark = self.envs.len();
                 let hit = if let Some(c) = self.opaque_clause_side(cv, op_lts, op_side, op_key)? {
                     let c_self = self.clause_subject(c)?;
-                    self.elaborate_for_trait(ct, c_self, c, true, trait_, subject, trait_ref, has_subject, 0, &mut visited, &mut vlen)?
+                    self.elaborate_for_trait(ct, c_self, c, true, subject, trait_ref, has_subject)?
                 } else {
                     false
                 };
@@ -5523,14 +5278,12 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
                 }
             }
         }
-        let mut visited = [ELAB_KEY_ZERO; MAX_ELAB_VISITED];
-        let mut vlen = 0usize;
         for cv in views {
             if let Ok(PNode::ExTrait(ct, _)) = self.sig_types.node(cv.col.ty()) {
                 let env_mark = self.envs.len();
                 if let Some(c) = self.opaque_clause_side(cv, op_lts, op_side, op_key)? {
                     let c_self = self.clause_subject(c)?;
-                    if let Some(term) = self.elaborate_for_proj(ct, c_self, c, true, want, want_arg_count, subject, trait_, name, 0, &mut visited, &mut vlen)? {
+                    if let Some(term) = self.elaborate_for_proj(ct, c_self, c, true, want, want_arg_count, subject, trait_, name)? {
                         return Ok(Some(term));
                     }
                 }
@@ -5619,8 +5372,6 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
                     }
                 }
             }
-            let mut visited = [ELAB_KEY_ZERO; MAX_ELAB_VISITED];
-            let mut vlen = 0usize;
             for cv in clauses {
                 let c = Side { ty: cv.col.ty(), slots: Slots::Sig { col: cv.col.as_slice(), env: oenv } };
                 let Some((ct, c_own, ckids, c_self)) = self.trait_candidate(c)? else { continue };
@@ -5629,7 +5380,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
                     let c = self.instantiate_clause_side(c, cv.binders)?;
                     let (_, crest) = c.slots.split(c_own).ok_or(self.malformed(c.ty, Bad::StepBound))?;
                     let (c_self, _) = self.kid(c, &ckids, crest, 0)?;
-                    let hit = self.elaborate_for_trait(ct, c_self, c, true, trait_, subject, trait_ref, has_subject, 0, &mut visited, &mut vlen)?;
+                    let hit = self.elaborate_for_trait(ct, c_self, c, true, subject, trait_ref, has_subject)?;
                     self.truncate_envs(env_mark);
                     if hit {
                         return Ok(true);
@@ -5650,7 +5401,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
                         let c = self.instantiate_clause_side(c, cv.binders)?;
                         let (_, crest) = c.slots.split(c_own).ok_or(self.malformed(c.ty, Bad::StepBound))?;
                         let (c_self, _) = self.kid(c, &ckids, crest, 0)?;
-                        let hit = self.elaborate_for_trait(ct, c_self, c, true, trait_, subject, trait_ref, has_subject, 0, &mut visited, &mut vlen)?;
+                        let hit = self.elaborate_for_trait(ct, c_self, c, true, subject, trait_ref, has_subject)?;
                         self.truncate_envs(env_mark);
                         if hit {
                             return Ok(true);
@@ -5680,13 +5431,11 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
                     }
                 }
                 let (_, mut srest) = subject.slots.split(s_own).ok_or(self.malformed(subject.ty, Bad::StepBound))?;
-                let mut visited = [ELAB_KEY_ZERO; MAX_ELAB_VISITED];
-                let mut vlen = 0usize;
                 for k in 0..skids.len() {
                     let (pred, sr) = self.kid(subject, &skids, srest, k)?;
                     srest = sr;
                     if let PNode::ExTrait(pt, _) = self.node(pred)? {
-                        if self.elaborate_for_trait(pt, subject, pred, false, trait_, subject, trait_ref, has_subject, 0, &mut visited, &mut vlen)? {
+                        if self.elaborate_for_trait(pt, subject, pred, false, subject, trait_ref, has_subject)? {
                             return Ok(true);
                         }
                     }
@@ -5703,7 +5452,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
                 // `type Structural: UniqueSet`) first, then the trait's own clauses.
                 for source in [selected.assoc_clauses(at, name)??, selected.trait_clauses(at)??] {
                     if let Some((at_lts, views)) = source {
-                        if !views.is_empty() && self.fits(subject).is_ok() && self.try_prove_from_alias_clauses(at_lts, views, subject, subject, trait_ref, has_subject, trait_)? {
+                        if !views.is_empty() && self.fits(subject).is_ok() && self.try_prove_from_alias_clauses(at_lts, views, subject, subject, trait_ref, has_subject)? {
                             return Ok(true);
                         }
                     }
@@ -5722,7 +5471,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
                         SubjectBounds::Alias(aat, aname) => {
                             for source in [selected.assoc_clauses(aat, aname)??, selected.trait_clauses(aat)??] {
                                 if let Some((at_lts, views)) = source {
-                                    if !views.is_empty() && self.fits(anc).is_ok() && self.try_prove_from_alias_clauses(at_lts, views, anc, subject, trait_ref, has_subject, trait_)? {
+                                    if !views.is_empty() && self.fits(anc).is_ok() && self.try_prove_from_alias_clauses(at_lts, views, anc, subject, trait_ref, has_subject)? {
                                         return Ok(true);
                                     }
                                 }
@@ -5745,7 +5494,6 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
         subject: Side<'c>,
         trait_ref: Side<'c>,
         has_subject: bool,
-        trait_: ItemKey,
     ) -> Result<bool, Refused> {
         let env_mark = self.envs.len();
         let Some(aenv) = self.bind_trait_seed(at_lts, alias_side, alias_side, true)? else { return Ok(false) };
@@ -5757,8 +5505,6 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
                 }
             }
         }
-        let mut visited = [ELAB_KEY_ZERO; MAX_ELAB_VISITED];
-        let mut vlen = 0usize;
         for cv in views {
             let c = Side { ty: cv.col.ty(), slots: Slots::Sig { col: cv.col.as_slice(), env: aenv } };
             let Some((ct, c_own, ckids, c_self)) = self.trait_candidate(c)? else { continue };
@@ -5766,7 +5512,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
                 let c = self.instantiate_clause_side(c, cv.binders)?;
                 let (_, crest) = c.slots.split(c_own).ok_or(self.malformed(c.ty, Bad::StepBound))?;
                 let (c_self, _) = self.kid(c, &ckids, crest, 0)?;
-                if self.elaborate_for_trait(ct, c_self, c, true, trait_, subject, trait_ref, has_subject, 0, &mut visited, &mut vlen)? {
+                if self.elaborate_for_trait(ct, c_self, c, true, subject, trait_ref, has_subject)? {
                     return Ok(true);
                 }
             }
@@ -5846,8 +5592,6 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
                     }
                 }
             }
-            let mut visited = [ELAB_KEY_ZERO; MAX_ELAB_VISITED];
-            let mut vlen = 0usize;
             for cv in clauses {
                 let c = Side { ty: cv.col.ty(), slots: Slots::Sig { col: cv.col.as_slice(), env: oenv } };
                 let Some((ct, c_own, ckids, c_self)) = self.trait_candidate(c)? else { continue };
@@ -5856,7 +5600,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
                     let c = self.instantiate_clause_side(c, cv.binders)?;
                     let (_, crest) = c.slots.split(c_own).ok_or(self.malformed(c.ty, Bad::StepBound))?;
                     let (c_self, _) = self.kid(c, &ckids, crest, 0)?;
-                    if let Some(term) = self.elaborate_for_proj(ct, c_self, c, true, want, want_arg_count, subject, trait_, name, 0, &mut visited, &mut vlen)? {
+                    if let Some(term) = self.elaborate_for_proj(ct, c_self, c, true, want, want_arg_count, subject, trait_, name)? {
                         return Ok(Some(term));
                     }
                     self.truncate_envs(env_mark);
@@ -5873,7 +5617,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
                         let c = self.instantiate_clause_side(c, cv.binders)?;
                         let (_, crest) = c.slots.split(c_own).ok_or(self.malformed(c.ty, Bad::StepBound))?;
                         let (c_self, _) = self.kid(c, &ckids, crest, 0)?;
-                        if let Some(term) = self.elaborate_for_proj(ct, c_self, c, true, want, want_arg_count, subject, trait_, name, 0, &mut visited, &mut vlen)? {
+                        if let Some(term) = self.elaborate_for_proj(ct, c_self, c, true, want, want_arg_count, subject, trait_, name)? {
                             return Ok(Some(term));
                         }
                         self.truncate_envs(env_mark);
@@ -5945,13 +5689,11 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
                     }
                 }
                 let (_, mut srest) = subject.slots.split(s_own).ok_or(self.malformed(subject.ty, Bad::StepBound))?;
-                let mut visited = [ELAB_KEY_ZERO; MAX_ELAB_VISITED];
-                let mut vlen = 0usize;
                 for k in 0..skids.len() {
                     let (pred, sr) = self.kid(subject, &skids, srest, k)?;
                     srest = sr;
                     if let PNode::ExTrait(pt, _) = self.node(pred)? {
-                        if let Some(term) = self.elaborate_for_proj(pt, subject, pred, false, want, want_arg_count, subject, trait_, name, 0, &mut visited, &mut vlen)? {
+                        if let Some(term) = self.elaborate_for_proj(pt, subject, pred, false, want, want_arg_count, subject, trait_, name)? {
                             return Ok(Some(term));
                         }
                     }
@@ -6022,8 +5764,6 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
                 }
             }
         }
-        let mut visited = [ELAB_KEY_ZERO; MAX_ELAB_VISITED];
-        let mut vlen = 0usize;
         for cv in views {
             let c = Side { ty: cv.col.ty(), slots: Slots::Sig { col: cv.col.as_slice(), env: aenv } };
             let Some((ct, c_own, ckids, c_self)) = self.trait_candidate(c)? else { continue };
@@ -6031,7 +5771,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
                 let c = self.instantiate_clause_side(c, cv.binders)?;
                 let (_, crest) = c.slots.split(c_own).ok_or(self.malformed(c.ty, Bad::StepBound))?;
                 let (c_self, _) = self.kid(c, &ckids, crest, 0)?;
-                if let Some(term) = self.elaborate_for_proj(ct, c_self, c, true, want, want_arg_count, subject, trait_, name, 0, &mut visited, &mut vlen)? {
+                if let Some(term) = self.elaborate_for_proj(ct, c_self, c, true, want, want_arg_count, subject, trait_, name)? {
                     return Ok(Some(term));
                 }
             }

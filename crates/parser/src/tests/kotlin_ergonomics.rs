@@ -172,6 +172,15 @@ fn postfix_match_keeps_the_receiver_and_chains_suffixes() {
 }
 
 #[test]
+fn long_pipes_and_postfix_matches_parse_iteratively() {
+    for suffix in [" |> f", ".match { _ => x }", " |> match { _ => x }"] {
+        let src = format!("fn f() {{ x{}; }}", suffix.repeat(2_048));
+        let errors = super::parse_errors_only(TopEntryPoint::SourceFile, &src);
+        assert!(errors.is_empty(), "{suffix}: {:?}", errors.first());
+    }
+}
+
+#[test]
 fn postfix_match_missing_arms_recovers_at_semicolon() {
     let (tree, errors) = parse_tree("fn f() { x.match; y.match { _ => 1 }; }");
     assert!(errors.iter().any(|msg| msg == "expected `{`"), "{errors:#?}");

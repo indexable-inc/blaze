@@ -752,7 +752,12 @@ impl<'a> Converter<'a> {
                 self.error("Missing digits after the integer base prefix");
                 INT_NUMBER
             }
-            rustc_lexer::LiteralKind::Float { empty_exponent: true, .. } => {
+            // A nondecimal float can have both an empty exponent and an
+            // unsupported base. Let the cooker report both in that case.
+            rustc_lexer::LiteralKind::Float {
+                base: rustc_lexer::Base::Decimal,
+                empty_exponent: true,
+            } => {
                 self.error("Missing digits after the exponent symbol");
                 FLOAT_NUMBER
             }
@@ -913,6 +918,43 @@ fn err_to_msg(error: &EscapeError, mode: Mode) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_exponent_does_not_hide_an_unsupported_float_base() {
+        for (literal, base) in [("0b1e+", "binary"), ("0o7e-f32", "octal"), ("0x1.0e", "hexadecimal")] {
+            let unsupported = format!("{base} float literal is not supported");
+            for lexed in [
+                LexedStr::new(Edition::CURRENT, literal),
+                LexedStr::new_outline(Edition::CURRENT, literal),
+            ] {
+                assert_eq!(lexed.kind(0), FLOAT_NUMBER);
+                assert_eq!(lexed.text(0), literal);
+                assert_eq!(
+                    lexed.errors().collect::<Vec<_>>(),
+                    [(0, "expected at least one digit in exponent"), (0, unsupported.as_str())],
+                    "{literal}",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn raw_fences_at_the_hash_limit_keep_partial_closes_in_the_token() {
+        for (prefix, kind) in [("r", STRING), ("br", BYTE_STRING), ("cr", C_STRING)] {
+            for count in [255, 256] {
+                let fence = "#".repeat(count);
+                let partial = format!("{prefix}{fence}\"body\"{}", "#".repeat(count - 1));
+                let closed = format!("{partial}more\"{fence}");
+                for (literal, invalid) in [(partial.as_str(), true), (closed.as_str(), count > 255)] {
+                    let lexed = LexedStr::new(Edition::CURRENT, literal);
+                    assert_eq!(lexed.len(), 1);
+                    assert_eq!(lexed.kind(0), kind);
+                    assert_eq!(lexed.text(0), literal);
+                    assert_eq!(lexed.error(0), invalid.then_some("Invalid raw string literal"));
+                }
+            }
+        }
+    }
 
     #[test]
     fn raw_and_numeric_errors_survive_fast_and_outline_lexing() {

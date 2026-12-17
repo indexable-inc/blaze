@@ -372,3 +372,22 @@ fn trailing_zeros(a: &[u8], b: &[u8]) -> usize {
     }
     in_b + a.iter().rev().take_while(|&&c| c == b'0').count()
 }
+
+#[test]
+fn long_decimal_exponents_preserve_limits_and_token_boundaries() {
+    use alloc::format;
+    use crate::{Parse, parse_all};
+
+    // Force the decimal converter and cancel the extra digits with the exponent.
+    let zeros = "0".repeat(1000);
+    let max = format!("17976931348623157{zeros}e-708λ");
+    assert_eq!(f64::parse(&max), Ok((f64::MAX, "λ")));
+    let overflow = format!("17976931348623159{zeros}e-708");
+    assert!(parse_all::<f64>(&overflow).is_err());
+    let tiny = format!("-5{zeros}e-1324");
+    assert_eq!(parse_all::<f64>(&tiny).map(f64::to_bits), Ok((1u64 << 63) | 1));
+
+    let exponent = "9".repeat(1000);
+    assert_eq!(parse_all::<f32>(&format!("-1e-{exponent}")).map(f32::to_bits), Ok((-0.0f32).to_bits()));
+    assert!(parse_all::<f32>(&format!("1e{exponent}")).is_err());
+}

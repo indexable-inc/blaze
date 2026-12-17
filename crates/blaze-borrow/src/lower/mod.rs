@@ -2257,6 +2257,17 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         }
     }
 
+    /// A valid chain visits each expression at most once. A cycle must not change
+    /// the kind of call we lower (in particular, the drop order of a tail call).
+    fn unparen(&self, mut e: ExprId) -> Result<(ExprId, Expr), Refusal> {
+        for _ in 0..self.body.exprs.len() {
+            let expr = self.expr(e)?;
+            let Expr::Paren(inner) = expr else { return Ok((e, expr)) };
+            e = inner;
+        }
+        self.refuse(Form::Bound, e)
+    }
+
     fn expr_ty(&self, e: ExprId) -> Result<PTy, Refusal> {
         match self.ck.expr_ty.get(e.ix()) {
             Some(t) => Ok(*t),
@@ -6943,15 +6954,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 }
             }
             Expr::Become { value } => {
-                let mut call_e = value;
-                for _ in 0..16 {
-                    if let Expr::Paren(inner) = self.expr(call_e)? {
-                        call_e = inner;
-                    } else {
-                        break;
-                    }
-                }
-                let call = self.expr(call_e)?;
+                let (call_e, call) = self.unparen(value)?;
                 let tail = Some((e, value));
                 if let Expr::Call { callee, args } = call {
                     self.schedule_call(call_e, callee, args, false, tail)?;
@@ -7053,14 +7056,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 self.b.assign(tp, Operand::Const, self.span(e));
                 // If the promoted rvalue is a non-capturing closure, still enforce any owner
                 // signature requirements its body emitted.
-                let mut inner = operand;
-                let mut remaining = body.exprs.len();
-                while let Expr::Paren(p) = self.expr(inner)? {
-                    let Some(left) = remaining.checked_sub(1) else { return self.refuse(Form::Malformed, e) };
-                    remaining = left;
-                    inner = p;
-                }
-                if matches!(self.expr(inner)?, Expr::Closure { .. }) && self.plant != Plant::NoRequirements && R::RELATES {
+                let (inner, expr) = self.unparen(operand)?;
+                if matches!(expr, Expr::Closure { .. }) && self.plant != Plant::NoRequirements && R::RELATES {
                     let mut ci = self.info(tp);
                     if ci.len > 0 {
                         let Some(start) = ci.start.checked_add(1) else { return self.refuse(Form::Bound, e) };
@@ -7212,11 +7209,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                     return self.refuse(Form::Await, e);
                 }
                 // The operand under its parentheses: the call `awaited_shadow` looks for.
-                let mut call = op;
-                for _ in 0..body.exprs.len() {
-                    let Expr::Paren(i) = self.expr(call)? else { break };
-                    call = i;
-                }
+                let (call, _) = self.unparen(op)?;
                 self.awaiting.push((call, e));
                 self.tasks.push(Task::AwaitDone(e));
                 self.tasks.push(Task::Eval(op, false));
@@ -7275,19 +7268,11 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
     }
 
     fn is_place_expr(&self, e: ExprId) -> Result<bool, Refusal> {
-        let mut e = e;
-        for _ in 0..=self.body.exprs.len() {
-            let expr = self.expr(e)?;
-            if let Expr::Paren(i) = expr {
-                e = i;
-            } else {
-                return Ok(matches!(expr,
-                    Expr::Local(_) | Expr::Field { .. } | Expr::TupleField { .. } | Expr::Index { .. }
-                    | Expr::Unary { op: UnOp::Deref, .. } | Expr::Path(_)
-                ));
-            }
-        }
-        self.refuse(Form::Bound, e)
+        let (_, expr) = self.unparen(e)?;
+        Ok(matches!(expr,
+            Expr::Local(_) | Expr::Field { .. } | Expr::TupleField { .. } | Expr::Index { .. }
+            | Expr::Unary { op: UnOp::Deref, .. } | Expr::Path(_)
+        ))
     }
 
     /// `v`, the value of `e`, evaluated and discarded unread (`let _ = e;`, `_ = e;`): when `e`
@@ -9742,15 +9727,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             return Ok(());
         }
         let Expr::Call { callee, .. } = self.expr(e)? else { return self.refuse(Form::Malformed, e) };
-        let mut c = callee;
-        let mut steps = 0usize;
-        while let Expr::Paren(i) = self.expr(c)? {
-            steps += 1;
-            if steps > self.body.exprs.len() {
-                return self.refuse(Form::Bound, e);
-            }
-            c = i;
-        }
+        let (c, _) = self.unparen(callee)?;
         // Try a field's declared regions, a traced source column, then an explicit annotation.
         if self.call_through_field_fn_ptr(c, callee_val, args, dest, dest_ty, e)?
             || self.call_through_source_callable(c, callee_val, args, dest, dest_ty, e)?
@@ -10979,21 +10956,34 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                     let receiver = if let Expr::MethodCall { receiver, .. } = expr { Some(receiver) } else { None };
                     let args = Self::indexed_slice(self.body.expr_lists, args).unwrap_or(&[]);
                     for (slot, &arg) in (u32::from(receiver.is_some())..=u32::MAX).zip(args.iter()) {
-                        if let (Some(recv), Some(site)) = (receiver, index.sites.get_mut(arg.ix())) {
-                            site.receiver.get_or_insert(recv);
-                        }
-                        if index.call_error.is_some() { continue }
                         let mut cur = arg;
-                        for _ in 0..8 {
+                        let mut direct = receiver;
+                        let mut remaining = self.body.exprs.len();
+                        loop {
+                            let Some(left) = remaining.checked_sub(1) else {
+                                index.call_error.get_or_insert(Refusal { form: Form::Bound, range: range_of(self.body, arg) });
+                                break;
+                            };
+                            remaining = left;
                             let node = match self.expr(cur) {
                                 Ok(node) => node,
-                                Err(err) => { index.call_error = Some(err); break }
+                                Err(err) => { index.call_error.get_or_insert(err); break }
                             };
-                            if let Expr::Paren(next) | Expr::Ref { operand: next, .. } = node {
+                            if let Expr::Paren(next) = node {
                                 cur = next;
+                            } else if let Expr::Ref { operand, .. } = node {
+                                // A borrowed closure inherits the call signature but is
+                                // not a direct argument for receiver-based leaf tracing.
+                                direct = None;
+                                cur = operand;
                             } else {
                                 if let Some(site) = index.sites.get_mut(cur.ix()) {
-                                    site.call.get_or_insert((id, slot));
+                                    if let Some(recv) = direct {
+                                        site.receiver.get_or_insert(recv);
+                                    }
+                                    if index.call_error.is_none() {
+                                        site.call.get_or_insert((id, slot));
+                                    }
                                 }
                                 break;
                             }
@@ -13589,7 +13579,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
     /// Whether `e` is a side-effect-free place chain (`Local`, `Paren`, `Field`, `TupleField`, no
     /// derefs and no adjustments) rooted at an outer local not captured by the current nested flow.
     fn is_uncaptured_place_no_deref(&self, mut cur: ExprId) -> Result<bool, Refusal> {
-        for _ in 0..32 {
+        for _ in 0..self.body.exprs.len() {
             let (lo, hi) = self.adjust_rows(cur);
             if hi > lo {
                 return Ok(false);
@@ -13603,7 +13593,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             };
             cur = i;
         }
-        Ok(false)
+        self.refuse(Form::Bound, cur)
     }
 
     /// An extending pattern or borrow extends each base of its place, including

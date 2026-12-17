@@ -1,7 +1,7 @@
 //! Callable provenance must survive indexing, including ambiguous or malformed patterns.
 
 use blaze_typeck::fixture::{Bb, Fx};
-use blaze_typeck::{FnPtrHeader, Mutbl, PNode, PatId};
+use blaze_typeck::{Expr, FnPtrHeader, Mutbl, PNode, PatId};
 
 use crate::lower::{Form, Lower, Plant, Region, one_call::Production};
 use super::adversarial_soundness_tests::AdvFacts;
@@ -205,20 +205,56 @@ fn match_and_closure_queries_keep_distinct_uniqueness_rules() {
     let wild = b.wild();
     let pair = b.tuple_pat(&[wild, p]);
     let closure = b.closure(&[pair], root);
-    let wrapped = b.borrow(Mutbl::Not, closure);
+    let mut direct = closure;
+    for _ in 0..40 {
+        let outer = b.deref_expr(direct);
+        b.exprs[crate::index32(outer.0)] = Expr::Paren(direct);
+        direct = outer;
+    }
+    let wrapped = b.borrow(Mutbl::Not, direct);
     let receiver = b.tuple(&[]);
-    b.method(head, "wrapped", &[wrapped]);
-    b.method(receiver, "direct", &[closure]);
+    let first = b.method(head, "wrapped", &[wrapped]);
+    b.method(receiver, "direct", &[direct]);
     b.method(head, "later", &[closure]);
     {
         let view = b.view(owner, root);
         let lower = Lower::<_, _, Production>::new(&view, &ck, &facts, alloc());
         assert_eq!(lower.binding_tuple_init(iter, true), Ok(None));
         assert_eq!(lower.for_loop_iter_head(borrow), Ok(Some(head)));
+        let (_, site) = lower.callable_index().closure(p).unwrap().unwrap();
+        assert_eq!(site.call, Some((first, 1)));
         assert_eq!(lower.closure_param_call_receiver_for_leaves(p), Ok(Some((receiver, Some(1)))));
     }
     b.match_(init, &[(iter, root)]);
     let view = b.view(owner, root);
     let lower = Lower::<_, _, Production>::new(&view, &ck, &facts, alloc());
     assert_eq!(lower.for_loop_iter_head(borrow), Ok(None));
+}
+
+#[test]
+fn nested_wildcard_mentions_distinguish_deep_places_dereferences_and_cycles() {
+    let mut fx = Fx::new();
+    let unit = fx.unit();
+    let owner = fx.func("outer", 0, &[], unit, Default::default());
+    fx.finish();
+    let mut b = Bb::new();
+    let root = b.block(&[], None);
+    let ck = checked(&fx, &b.view(owner, root));
+    let outer = b.bind("outer");
+    let mut place = b.local(outer);
+    for _ in 0..40 {
+        let next = b.deref_expr(place);
+        b.exprs[crate::index32(next.0)] = Expr::Paren(place);
+        place = next;
+    }
+    let deref = b.deref_expr(place);
+    let cycle = b.deref_expr(place);
+    b.exprs[crate::index32(cycle.0)] = Expr::Paren(cycle);
+    let view = b.view(owner, root);
+    let facts = AdvFacts::default();
+    let lower = Lower::<_, _, Production>::new(&view, &ck, &facts, alloc());
+    assert_eq!(lower.is_uncaptured_place_no_deref(place), Ok(true));
+    assert_eq!(lower.is_uncaptured_place_no_deref(deref), Ok(false));
+    assert_eq!(lower.is_uncaptured_place_no_deref(cycle).unwrap_err().form, Form::Bound);
+    assert_eq!(lower.is_place_expr(cycle).unwrap_err().form, Form::Bound);
 }

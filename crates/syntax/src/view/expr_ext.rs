@@ -6,7 +6,7 @@ use crate::{
     SyntaxKind::{self, *},
     T,
     ast::expr_ext::{
-        binary_details, first_two, is_block_like, leading_token,
+        binary_details, first_two, is_block_like, is_full_range, leading_token,
         pipe_has_placeholder, range_details, standalone_block, unary_op,
     },
     ast::node_ext::{block_head, second_or_first},
@@ -137,7 +137,7 @@ impl<'t> ast::RangeExpr<'t> {
     }
 
     pub fn is_range_full(self) -> bool {
-        support::child::<ast::Expr<'t>>(self.syntax).is_none()
+        is_full_range(self.syntax.children_with_tokens().map(|it| it.kind()))
     }
 }
 

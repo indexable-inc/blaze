@@ -835,7 +835,7 @@ fn run<A: Allocator + Copy>(
     }
 
     let has_kept_loans = keep.loans.iter().any(|&k| k);
-    let mut cfg = Points::new(flow, meter, alloc)?;
+    let mut cfg = Points::new(flow, facts, meter, alloc)?;
     let localized = LocalizedSubsets::build(
         flow,
         facts,

@@ -1237,6 +1237,18 @@ fn digits_value_is_from_str_radix() {
 // region: prec
 
 #[test]
+fn incomplete_inclusive_range_is_not_a_full_range() {
+    let f = Fixture::new("fn f() { xs[..]; xs[..=]; xs[..=1]; xs[1..]; }");
+    assert!(!f.parse.errors().is_empty());
+    let ranges = f.nodes::<ast::RangeExpr, view::RangeExpr<'_>>();
+    assert_eq!(ranges.len(), 4);
+    for ((h, v), full) in ranges.into_iter().zip([true, false, false, false]) {
+        assert_eq!(h.is_range_full(), full);
+        assert_eq!(v.is_range_full(), full);
+    }
+}
+
+#[test]
 fn postfix_match_preserves_jump_operands() {
     let f = Fixture::new(
         "fn f() { (return).match {}; (break).match {}; (yield).match {}; (continue).match {}; }",
@@ -1249,6 +1261,22 @@ fn postfix_match_preserves_jump_operands() {
         let Some(view::Expr::ParenExpr(vp)) = v.expr() else { panic!() };
         assert_eq!(hp.expr().unwrap().needs_parens_in_place_of(h.syntax(), hp.syntax()), needed);
         assert_eq!(vp.expr().unwrap().needs_parens_in_place_of(v.syntax(), vp.syntax()), needed);
+    }
+}
+
+#[test]
+fn postfix_methods_and_await_preserve_jump_operands() {
+    let f = Fixture::new(
+        "fn f() { (return).f(); (break).await; (yield).g(); (continue).await; (return)?; }",
+    );
+    assert!(f.parse.errors().is_empty());
+    let forms = f.nodes::<ast::ParenExpr, view::ParenExpr<'_>>();
+    assert_eq!(forms.len(), 5);
+    for ((h, v), needed) in forms.into_iter().zip([true, true, true, false, false]) {
+        let hp = h.syntax().parent().unwrap();
+        let vp = v.syntax().parent().unwrap();
+        assert_eq!(h.expr().unwrap().needs_parens_in_place_of(&hp, h.syntax()), needed);
+        assert_eq!(v.expr().unwrap().needs_parens_in_place_of(vp, v.syntax()), needed);
     }
 }
 

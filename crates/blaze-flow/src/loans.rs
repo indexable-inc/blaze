@@ -86,7 +86,9 @@ pub fn for_each_access<A: Allocator>(flow: &Flow<A>, s: Stmt, mut f: impl FnMut(
             }
             f(access(dest, true, false));
         }
-        StmtKind::StorageDead(l) => {
+        // A back edge can start fresh storage without an intervening
+        // StorageDead. References into the previous slot cannot survive it.
+        StmtKind::StorageLive(l) | StmtKind::StorageDead(l) => {
             if let Some(&place) = flow.local_places.get(l.index()) {
                 f(access(place, true, false));
             }
@@ -100,7 +102,7 @@ pub fn for_each_access<A: Allocator>(flow: &Flow<A>, s: Stmt, mut f: impl FnMut(
         StmtKind::Switch { on, .. } => f(access(on, false, false)),
         // A `Mention` reads nothing (the Reference, "Wildcard pattern"): no access, so no loan
         // is invalidated by it. Its use of the place's local is liveness's (`uses_and_def`).
-        StmtKind::Mention(_) | StmtKind::StorageLive(_) | StmtKind::Goto(_)
+        StmtKind::Mention(_) | StmtKind::Goto(_)
         | StmtKind::Return | StmtKind::Unreachable | StmtKind::Suspend { .. } => {}
     }
 }
@@ -517,6 +519,20 @@ pub struct Facts<A: Allocator> {
 }
 
 impl<A: Allocator> Facts<A> {
+    // Keep disconnected code locally checkable without letting its loans or
+    // outlives constraints flow into a join reachable from the function entry.
+    #[inline]
+    fn same_reachability<B: Allocator>(&self, flow: &Flow<B>, a: Stmt, b: Stmt) -> bool {
+        let reached = |s: Stmt| {
+            flow.stmt_block.get(s.index()).and_then(|block| self.init.reached.get(block.index()))
+        };
+        match (reached(a), reached(b)) {
+            (Some(x), Some(y)) => x == y,
+            // Missing facts cannot prove that a path is impossible.
+            (None, _) | (_, None) => true,
+        }
+    }
+
     /// Squaring steps in the ordinary liveness and two-phase activation solves, respectively.
     pub fn squaring_steps(&self) -> (usize, usize) {
         (self.liveness_squaring_steps, self.activation_squaring_steps)
@@ -1964,7 +1980,7 @@ pub enum LocalBorrowState {
 pub struct LocalBorrowQueries<'f, A: Allocator> {
     flow: Option<&'f Flow<A>>,
     by_local: Csr<Loan, A>,
-    subsets: Csr<Origin, A>,
+    subsets: Csr<(Stmt, Origin), A>,
     walk: LinearGuard<WalkStorage<A>, fn(WalkStorage<A>)>,
     generation: u32,
 }
@@ -1980,7 +1996,8 @@ impl<'f, A: Allocator + Copy> LocalBorrowQueries<'f, A> {
                 let by_local = Csr::from_iter(crate::wide(flow.locals), flow.loans.iter().enumerate().map(|(i, row)| {
                     (flow.place(row.place).local.index(), Loan(crate::low32(i)))
                 }), alloc);
-                let subsets = Csr::from_iter(crate::wide(flow.origins), flow.subsets.iter().map(|&(_, a, b)| (a.index(), b)), alloc);
+                let subsets = Csr::from_iter(crate::wide(flow.origins),
+                    flow.subsets.iter().map(|&(at, a, b)| (a.index(), (at, b))), alloc);
                 (Some(flow), by_local, subsets, flow.stmts.len().max(crate::wide(flow.origins)))
             }
             Err(_) => (None, Csr::empty_in(alloc), Csr::empty_in(alloc), 0),
@@ -2016,7 +2033,10 @@ impl<'f, A: Allocator + Copy> LocalBorrowQueries<'f, A> {
             if loan_state <= state {
                 continue;
             }
-            if row.at == s {
+            // Start precedes issuance at Mid, but an earlier iteration can
+            // carry this very loan back to Start. The successor walk below
+            // already requires at least one edge.
+            if !facts.same_reachability(flow, row.at, s) {
                 continue;
             }
             if !facts.is_live(flow, at, row.origin) {
@@ -2025,8 +2045,10 @@ impl<'f, A: Allocator + Copy> LocalBorrowQueries<'f, A> {
                     continue;
                 }
                 let mut walk = Walk::new(seen, queue, &mut self.generation);
-                for &next in outgoing {
-                    walk.push(next.0);
+                for &(site, next) in outgoing {
+                    if facts.same_reachability(flow, site, s) {
+                        walk.push(next.0);
+                    }
                 }
                 let mut live = false;
                 while let Some(i) = walk.pop() {
@@ -2035,8 +2057,10 @@ impl<'f, A: Allocator + Copy> LocalBorrowQueries<'f, A> {
                         live = true;
                         break;
                     }
-                    for &next in self.subsets.row(origin.index()) {
-                        walk.push(next.0);
+                    for &(site, next) in self.subsets.row(origin.index()) {
+                        if facts.same_reachability(flow, site, s) {
+                            walk.push(next.0);
+                        }
                     }
                 }
                 if !live {
@@ -2932,7 +2956,11 @@ fn tier_two_oracle_counted<A: Allocator + Copy>(
             if is_start {
                 edge(p + 1);
             } else {
-                flow.for_each_succ(s, |t| edge(Point::start(t).index()));
+                flow.for_each_succ(s, |t| {
+                    if facts.same_reachability(flow, s, t) {
+                        edge(Point::start(t).index());
+                    }
+                });
             }
         }
         if !changed {

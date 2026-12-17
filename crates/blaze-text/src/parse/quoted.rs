@@ -6,7 +6,7 @@
 use blaze_own::cap::String as CapString;
 use blaze_own::{Alloc, Arena, Bump, DropWith, ParseIn};
 
-use super::{FromHexAscii, IntSyntax, ParseError, parse_int, quoted_span};
+use super::{FromHexAscii, ParseError, digit_value, quoted_span};
 
 /// A quoted string's text: borrowed from the input when it had no escape, else owned with zero
 /// stored allocator (`blaze_own::cap::String`).
@@ -122,17 +122,26 @@ using alloc: Alloc<'_>
             }
             Some(b'u') if bytes.get(i + 2) == Some(&b'{') => {
                 let (hex, tail) = body.get(i + 3..).and_then(|s| s.split_once('}')).ok_or_else(|| bad(i))?;
-                if hex.is_empty() || hex.len() > 6 {
+                if hex.is_empty() {
                     return Err(bad(i));
                 }
-                let (code, rest) = parse_int::<u32>(hex, IntSyntax::HEX).map_err(|error| {
-                    ParseIn::Invalid(error.after(i + 3))
-                })?;
-                if !rest.is_empty() {
-                    return Err(ParseIn::Invalid(ParseError {
-                        at: i + 3 + (hex.len() - rest.len()),
-                        expected: "a hexadecimal digit",
-                    }));
+                // Rust permits underscores after the first digit. Only the
+                // six hex digits count toward the 24-bit accumulator bound.
+                let mut code = 0u32;
+                let mut digits = 0;
+                for (offset, byte) in hex.bytes().enumerate() {
+                    if byte == b'_' && digits != 0 {
+                        continue;
+                    }
+                    let digit = digit_value(byte, 16).ok_or_else(|| {
+                        let expected = if offset == 0 { "a digit" } else { "a hexadecimal digit" };
+                        ParseIn::Invalid(ParseError { at: i + 3 + offset, expected })
+                    })?;
+                    if digits == 6 {
+                        return Err(bad(i));
+                    }
+                    code = (code << 4) | u32::from(digit);
+                    digits += 1;
                 }
                 let c = char::from_u32(code).ok_or_else(|| bad(i))?;
                 out.try_push(c).map_err(ParseIn::Refused)?;

@@ -435,8 +435,59 @@ fn build_graph<'a>(crates: &[CrateInput<'_>]) -> Result<RecordBytes<'a>, GraphEr
     let mut order: ScratchVec<'a, u32> = ScratchVec::with_capacity_in(n, alloc);
     for i in 0..n {
         if ready_words == 0 {
-            let left = by_key.iter().find(|&&p| index[wide(p)] == UNPLACED);
-            let krate = crates[left.map_or(0, |&p| wide(p))].key;
+            // Kahn also leaves acyclic dependents of cycles. Find the nontrivial
+            // strongly connected components of the remainder with two iterative
+            // DFS passes, reusing the builder's stack, cursors and finish list.
+            const VISITED: u32 = UNPLACED - 1;
+            let stack = &mut order;
+            let cursor = &mut remaining;
+            let finish = &mut rev_fill;
+            stack.clear();
+            cursor.copy_from_slice(&starts[..n]);
+            finish.clear();
+            for &root in by_key.iter() {
+                if index[wide(root)] != UNPLACED {
+                    continue;
+                }
+                index[wide(root)] = VISITED;
+                stack.push(root);
+                while let Some(&top) = stack.last() {
+                    let p = wide(top);
+                    if cursor[p] == starts[p + 1] {
+                        finish.push(p);
+                        let _ = stack.pop();
+                    } else {
+                        let dep = targets[cursor[p]];
+                        cursor[p] += 1;
+                        if index[wide(dep)] == UNPLACED {
+                            index[wide(dep)] = VISITED;
+                            stack.push(dep);
+                        }
+                    }
+                }
+            }
+            // At least one crate remains. The first to finish has an edge
+            // to a remaining crate, necessarily an ancestor still on the stack.
+            let mut krate = crates[finish[0]].key;
+            for &root in finish.iter().rev() {
+                if index[root] != VISITED {
+                    continue;
+                }
+                index[root] = 0;
+                stack.push(root.truncate_to::<u32>());
+                while let Some(top) = stack.pop() {
+                    let p = wide(top);
+                    for &other in &rev[rev_starts[p]..rev_starts[p + 1]] {
+                        let q = wide(other);
+                        if index[q] == VISITED {
+                            // Discovering a second member proves both are cyclic.
+                            krate = krate.min(crates[root].key).min(crates[q].key);
+                            index[q] = 0;
+                            stack.push(other);
+                        }
+                    }
+                }
+            }
             return Err(GraphError::Cycle { krate });
         }
         let word = wide(ready_words.trailing_zeros());
@@ -839,6 +890,24 @@ mod tests {
         let mut corrupt = bytes.to_vec();
         corrupt[at..at + replacement.len()].copy_from_slice(replacement);
         assert!(CrateGraphView::read(&Aligned::copy_from(&corrupt)).is_err(), "accepted edit at {at}");
+    }
+
+    #[test]
+    fn cycle_reports_the_least_cyclic_crate_even_with_smaller_blocked_dependents() {
+        let key = |n| CrateItemKey(ContentId([n; 32]));
+        // 1 -> 5 <-> 4, 3 <-> 2. Crate 1 is blocked but on neither cycle.
+        let edges = [5, 3, 2, 5, 4].map(|n| DepInput { on: key(n), name: "dep", flags: EdgeFlags::NONE });
+        let mut input = [1, 2, 3, 4, 5].map(|n| CrateInput {
+            key: key(n),
+            edition: Edition::E2021,
+            flags: CrateFlags::NONE,
+            deps: core::slice::from_ref(&edges[usize::from(n - 1)]),
+        });
+        for _ in 0..2 {
+            let result = build_crate_graph(&input, blaze_own::testing::heap().alloc());
+            assert_eq!(result.unwrap_err(), GraphError::Cycle { krate: key(2) });
+            input.reverse();
+        }
     }
 
     #[test]

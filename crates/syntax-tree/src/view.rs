@@ -472,13 +472,23 @@ impl<'t, L: Language> Node<'t, L> {
 
     /// The first node of `kind` at `range` that stepping down from this node by
     /// [`Self::child_or_token_at_range`] finds: for a range that is not empty, from the bottom
-    /// up, in steps as many as the nodes around the range no larger than it.
+    /// up, in steps as many as the nodes around the range no larger than it. If descent
+    /// misses an empty range, also search the other subtrees touching that offset.
     pub fn descendant_at_range(self, range: TextRange, kind: L::Kind) -> Option<Node<'t, L>> {
         if range.is_empty() {
             return iter::successors(Some(self), |it| {
                 it.child_or_token_at_range(range)?.into_node()
             })
-            .find(|it| it.text_range() == range && it.kind() == kind);
+            .find(|it| it.text_range() == range && it.kind() == kind)
+            .or_else(|| {
+                WalkEvent::find_empty(
+                    self.preorder(),
+                    range,
+                    Preorder::skip_subtree,
+                    |node| node.text_range(),
+                    |node| node.kind() == kind,
+                )
+            });
         }
         let raw = L::kind_to_raw(kind);
         let (place, at) = self.inner();

@@ -75,7 +75,9 @@ fn is_regional(c: char) -> bool {
 fn step(c: char, mut next: Next) -> (usize, Next) {
     if matches!(next, Next::EmojiStyle | Next::EmojiStyleZwj | Next::EmojiStyleKeycapZwj) {
         if in_set(tables::EMOJI_STYLE_BASE, c) {
-            return (if next == Next::EmojiStyle { 2 } else { 0 }, Next::Emoji);
+            let joins = next == Next::EmojiStyleZwj
+                || (next == Next::EmojiStyleKeycapZwj && matches!(c, '0'..='9' | '#' | '*'));
+            return (if joins { 0 } else { 2 }, Next::Emoji);
         }
         next = Next::Free;
     }
@@ -145,10 +147,43 @@ pub fn str_width(s: &str) -> usize {
         // Every ASCII character, a control too, is 1, but `"\r\n"`.
         return s.len() - s.as_bytes().windows(2).filter(|it| **it == *b"\r\n").count();
     }
-    // No step takes width away, so the sum only grows.
-    let (sum, _) = s.chars().rfold((0, Next::Free), |(sum, next), c| {
+    let mut chars = s.chars().rev().peekable();
+    let (mut sum, mut next) = (0usize, Next::Free);
+    while let Some(c) = chars.next() {
+        if next == Next::Zwj && is_regional(c) {
+            // Flags pair from the left. Only a complete final pair can join
+            // the emoji on the right. Count the run before charging columns.
+            let mut len = 1usize;
+            while chars.next_if(|&it| is_regional(it)).is_some() {
+                len += 1;
+            }
+            sum += if len % 2 == 0 { len - 2 } else { len };
+            next = match len {
+                1 => Next::Regional,
+                2 => Next::Emoji,
+                _ => Next::Regionals,
+            };
+            continue;
+        }
+        if next == Next::Zwj && c == '\u{e007f}' {
+            // Subdivision flag tags are zero-width even if malformed. Only
+            // consume the black flag for a complete region + subdivision.
+            let mut letters = 0usize;
+            while chars.next_if(|&it| matches!(it, '\u{e0061}'..='\u{e007a}')).is_some() {
+                letters += 1;
+            }
+            let mut digits = 0usize;
+            while chars.next_if(|&it| matches!(it, '\u{e0030}'..='\u{e0039}')).is_some() {
+                digits += 1;
+            }
+            if matches!((digits, letters), (0, 3..=6) | (3, 0..=4)) && chars.next_if_eq(&'🏴').is_some() {
+                next = Next::Emoji;
+                continue;
+            }
+        }
         let (add, made) = step(c, next);
-        (sum + add, made)
-    });
+        sum += add;
+        next = made;
+    }
     sum
 }
