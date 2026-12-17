@@ -16,7 +16,7 @@
 #![deny(blaze::sans_io_core, blaze::std_use, blaze::implicit_allocator, blaze::process_static)]
 #![forbid(unsafe_code)]
 
-// The tests' growable buffers and `catch_unwind`: `core` has neither.
+// The tests use growable buffers.
 #[cfg(test)]
 extern crate std;
 
@@ -128,8 +128,12 @@ impl SplitMix64 {
     /// Uniform in `[0, 1)`, from the high 53 bits of a draw.
     #[inline]
     pub fn unit_f64(&mut self) -> f64 {
-        // Both integers are exactly representable in the 53-bit significand.
-        (self.next_u64() >> 11) as f64 * (1.0 / (1u64 << 53) as f64)
+        // Scale the upper 32 and next 21 bits separately. Their sum fits exactly
+        // in the 53-bit significand, including the draw just below 1.
+        let [a, b, c, d, e, f, g, h] = self.next_u64().to_le_bytes();
+        let hi = u32::from_le_bytes([e, f, g, h]);
+        let lo = u32::from_le_bytes([a, b, c, d]) >> 11;
+        f64::from(hi) * (1.0 / 4_294_967_296.0) + f64::from(lo) * (1.0 / 9_007_199_254_740_992.0)
     }
 
     /// One of `items`, `None` when it is empty.
@@ -367,6 +371,8 @@ mod tests {
             assert_eq!(rng.below(n), expected_rng.below(n));
             state = expected_rng.0;
             assert_eq!(rng.next_u32(), (reference(&mut state) >> 32) as u32);
+            let unit = (reference(&mut state) >> 11) as f64 * (1.0 / (1u64 << 53) as f64);
+            assert_eq!(rng.unit_f64().to_bits(), unit.to_bits());
             assert_eq!(rng.state(), state);
             assert_eq!(mix(seed), reference(&mut seed.wrapping_sub(GAMMA)));
 

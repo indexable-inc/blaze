@@ -36,10 +36,10 @@
 
 use blaze_int::{Int, idx, len32};
 use blaze_own::cap::Vec as CapVec;
-use blaze_own::{Alloc, Vec};
+use blaze_own::Alloc;
 use blaze_solve::SolveError;
 use blaze_solve::assembly::Clause;
-use blaze_solve::canon::{Canon, Decode};
+use blaze_solve::canon::Decode;
 use blaze_solve::error::{Limit, Malformed, Met, Stop};
 use blaze_solve::term::CONST_SLOT;
 use blaze_solve::facts::{AdtFlags, Ask, Facts, ImplFlags, ImplHeader, ImplPolarity, Log, Portable, Question, Read, TraitFlags};
@@ -48,7 +48,7 @@ use blaze_solve::object_shape::{shape_of_ty, shape_with_principal};
 use blaze_solve::term::{AliasKind, Children, Def, Lang, List, Mutbl, Polarity, Pred, Rigid, Shape, Ty, TyKind, UintTy, Var, VarKind, children, is_region};
 use blaze_solve::tys::Tys;
 
-use crate::derivation::{Builtin, Step, StepId, View};
+use crate::derivation::{Builtin, RowEncoder, Step, StepId, View};
 use crate::guarded::{Guarded, guard};
 
 /// What one check did, counted.
@@ -196,8 +196,7 @@ pub struct Checker<'a> {
     /// One decoder for the whole certificate: canonical variable `i` is one fresh variable in
     /// every row.
     decode: Decode<'a>,
-    canon: Canon<'a>,
-    encoded: Vec<u32, Alloc<'a>>,
+    encoder: RowEncoder<'a>,
     words: Guarded<'a, CapVec<u32>>,
     terms: Guarded<'a, CapVec<Ty>>,
     goals: Guarded<'a, CapVec<Pred>>,
@@ -254,8 +253,7 @@ impl<'a> Checker<'a> {
         Checker {
             alloc,
             decode: Decode::new_in(alloc),
-            canon: Canon::new_in(alloc),
-            encoded: Vec::new_in(alloc),
+            encoder: RowEncoder::new_in(alloc),
             words: guard(CapVec::new(), alloc),
             terms: guard(CapVec::new(), alloc),
             goals: guard(CapVec::new(), alloc),
@@ -282,7 +280,7 @@ impl<'a> Checker<'a> {
         let mut cost = Cost::default();
         // A fresh numbering: the last check's variables were of its own arena.
         self.decode.reset();
-        self.canon.clear();
+        self.encoder.reset();
         self.goals.0.clear();
         self.class.0.clear();
         self.cycle_marks.0.clear();
@@ -444,9 +442,8 @@ impl<'a> Checker<'a> {
         // Decode retains a separate list stack across calls. A stray list can
         // otherwise supply a missing operand in a later row. Check the entire
         // canonical encoding, keeping variable numbering across the same rows.
-        self.encoded.clear();
-        self.canon.pred(tys, &mut self.encoded, goal).map_err(solve(step))?;
-        if self.encoded.as_slice() != self.words.0.as_slice() {
+        let (encoded, _) = self.encoder.encode(tys, Some(goal), &[]).map_err(solve(step))?;
+        if encoded != self.words.0.as_slice() {
             return Err(CheckError::GoalWords { step });
         }
         Ok(goal)
@@ -465,11 +462,8 @@ impl<'a> Checker<'a> {
         if p.is_some() {
             return Err(CheckError::ArgWords { step });
         }
-        self.encoded.clear();
-        for &arg in self.terms.0.iter() {
-            self.canon.term(tys, &mut self.encoded, arg).map_err(solve(step))?;
-        }
-        if self.encoded.as_slice() != self.words.0.as_slice() {
+        let (encoded, _) = self.encoder.encode(tys, None, self.terms.0.as_slice()).map_err(solve(step))?;
+        if encoded != self.words.0.as_slice() {
             return Err(CheckError::ArgWords { step });
         }
         Ok(())

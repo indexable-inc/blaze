@@ -58,9 +58,8 @@ pub(crate) fn guard<'a, T: for<'b> DropWith<Alloc<'b>>>(
     fn release<T: for<'b> DropWith<Alloc<'b>>>(#[blaze::consumes] Buffer(value, alloc): Buffer<'_, T>) {
         value.drop_with(alloc);
     }
-    Guarded {
-        inner: LinearGuard::new(Buffer(value, alloc), release::<T> as for<'b> fn(Buffer<'b, T>)),
-    }
+    let teardown: for<'b> fn(Buffer<'b, T>) = release::<T>;
+    Guarded { inner: LinearGuard::new(Buffer(value, alloc), teardown) }
 }
 
 struct Writer<'s, 'a>(&'s mut String, Alloc<'a>);

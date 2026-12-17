@@ -4,8 +4,7 @@
 
 use blaze_rng::{SplitMix64, choose};
 
-/// Each open arm about as often as the others, a closed one never, and nothing to take is a
-/// panic.
+/// Each open arm about as often as the others, a closed one never.
 #[test]
 fn choose_takes_open_arms_evenly() {
     let mut rng = SplitMix64::new(11);
@@ -15,7 +14,14 @@ fn choose_takes_open_arms_evenly() {
         taken[arm] += 1;
     }
     assert_eq!(taken[1], 0, "{taken:?}");
-    assert!(taken.iter().all(|&n| n == 0 || (3600..4400).contains(&n)), "{taken:?}");
-    let none = std::panic::catch_unwind(|| choose!(SplitMix64::new(0); if false => 0u8));
-    assert!(none.is_err());
+    for n in [taken[0], taken[2], taken[3]] {
+        assert!((3600..4400).contains(&n), "{taken:?}");
+    }
+}
+
+#[test]
+fn guarded_choices_return_an_option() {
+    let mut rng = SplitMix64::new(0);
+    assert_eq!(choose!(rng; if false => 0u8), None);
+    assert_eq!(choose!(rng; if false => 0u8, if true => 1u8), Some(1));
 }
