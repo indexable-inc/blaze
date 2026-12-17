@@ -46,9 +46,10 @@ fn buchi_proves_fair_retry_progress_and_catches_unfair_starvation_with_plant_con
     assert!(lasso.verify(&graph, &unfair_spec));
 
     // Raw edges alone are insufficient when a state is missing or ambiguous.
-    let missing = MachineGraph { states: &STATES[..1], ..graph };
+    let [init, waiting] = STATES;
+    let missing = MachineGraph { states: &[init], ..graph };
     assert!(!lasso.verify(&missing, &unfair_spec));
-    let duplicated = [STATES[0], STATES[1], STATES[1]];
+    let duplicated = [init, waiting, waiting];
     let ambiguous = MachineGraph { states: &duplicated, ..graph };
     assert!(!lasso.verify(&ambiguous, &unfair_spec));
     let invalid_spec = LivenessSpec::new(&REQ, &[StateId(99)]);
@@ -82,7 +83,8 @@ fn buchi_proves_fair_retry_progress_and_catches_unfair_starvation_with_plant_con
 
     // A disabled cancel edge cannot force progress on a normal execution.
     let mut cancel_edges = EDGES;
-    cancel_edges[2].kind = EdgeKind::CancelCleanup { to: INIT };
+    let [_, _, ack] = &mut cancel_edges;
+    ack.kind = EdgeKind::CancelCleanup { to: INIT };
     let cancel_graph = MachineGraph { edges: &cancel_edges, ..graph };
     let err = verify_buchi_liveness(&cancel_graph, &fair_spec).unwrap_err();
     let BuchiError::LivenessViolation(witness) = err else {
@@ -190,13 +192,14 @@ fn buchi_reports_oversized_fair_cycle_without_truncating_it() {
     let mut edges = [GraphEdge {
         from: ENTRY, kind: EdgeKind::Ask { to: ENTRY }, handle_op: HandleOp::None, label: "advance",
     }; MAX_GRAPH_STATES + 1];
-    for (i, state) in states.iter_mut().enumerate() {
+    let [advance @ .., wait] = &mut edges;
+    for (i, (state, edge)) in states.iter_mut().zip(advance).enumerate() {
         state.id = StateId(u16::try_from(i).unwrap());
-        edges[i].from = state.id;
+        edge.from = state.id;
         let to = StateId(u16::try_from((i + 1) % MAX_GRAPH_STATES).unwrap());
-        edges[i].kind = EdgeKind::Ask { to };
+        edge.kind = EdgeKind::Ask { to };
     }
-    edges[MAX_GRAPH_STATES].label = "wait";
+    wait.label = "wait";
     let graph = MachineGraph {
         name: "FairRing", entry: ENTRY, grace_max_steps: 1, states: &states, edges: &edges,
     };
@@ -255,13 +258,14 @@ fn buchi_handles_fair_edge_staying_inside_livelock_scc() {
     assert!(lasso.verify(&graph, &spec));
 
     // The first forced detour introduces another fairness obligation earlier in rule order.
-    let mut nested_edges = EDGES;
-    nested_edges[1].kind = EdgeKind::Ask { to: SPIN_A };
-    nested_edges[2].kind = EdgeKind::Ask { to: DETOUR };
+    let [start, mut ab, mut ba, detour, back] = EDGES;
+    ab.kind = EdgeKind::Ask { to: SPIN_A };
+    ba.kind = EdgeKind::Ask { to: DETOUR };
     let extra = GraphEdge { from: DETOUR, kind: EdgeKind::Ask { to: SPIN_B }, handle_op: HandleOp::None, label: "nested" };
-    let edges = [nested_edges[0], nested_edges[1], nested_edges[2], nested_edges[3], nested_edges[4], extra];
+    let edges = [start, ab, ba, detour, back, extra];
     let nested = MachineGraph { edges: &edges, ..graph };
-    let rules = [FairnessRule::StrongEdge { from: DETOUR, label: "nested" }, FAIR[0]];
+    let [fair_detour] = FAIR;
+    let rules = [FairnessRule::StrongEdge { from: DETOUR, label: "nested" }, fair_detour];
     let spec = LivenessSpec::with_fairness(&REQS, &ACCS, &rules);
     let err = verify_buchi_liveness(&nested, &spec).unwrap_err();
     let BuchiError::LivenessViolation(witness) = err else {

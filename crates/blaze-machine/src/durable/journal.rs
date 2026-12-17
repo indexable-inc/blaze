@@ -222,8 +222,9 @@ impl<const MAX_ENTRIES: usize, const MAX_PAYLOAD: usize>
         } else {
             self.entries.len()
         };
-        let count = u64::try_from(entry_count)
-            .map_err(|_| DurableError::Cbor { at: w.pos, why: "array length too large" })?;
+        let Ok(count) = u64::try_from(entry_count) else {
+            return Err(DurableError::Cbor { at: w.pos, why: "array length too large" });
+        };
         w.write_array(count)?;
         for entry in self.entries.as_slice().iter().take(entry_count) {
             w.write_array(4)?;
@@ -274,9 +275,7 @@ impl<const MAX_ENTRIES: usize, const MAX_PAYLOAD: usize>
         let mut journal = Self::new(machine_schema);
 
         let count_u64 = r.read_array()?;
-        let count = usize::try_from(count_u64)
-            .map_err(|_| DurableError::JournalFull { cap: MAX_ENTRIES })?;
-        if count > MAX_ENTRIES {
+        if !matches!(usize::try_from(count_u64), Ok(count) if count <= MAX_ENTRIES) {
             return Err(DurableError::JournalFull { cap: MAX_ENTRIES });
         }
         for expected_seq in 0..count_u64 {

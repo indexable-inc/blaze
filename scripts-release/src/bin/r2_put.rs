@@ -1,5 +1,4 @@
 #![forbid(unsafe_code)]
-#![feature(allocator_api)]
 
 //! Plan release, native, sysroot, or channel objects for R2. Upload only with `run: true`.
 
@@ -14,6 +13,7 @@ use std::{
 
 use blaze_fetch::digest::{Algo, Hashed, Hashing};
 use blaze_hex::Hex;
+use blaze_mem::{Kept, Tag};
 use blaze_remote::store_bundle::{BUNDLE_HEADER_LEN, StoreBundleLimits, StreamBundleDecoder};
 use blaze_script::{
     TempDir, expect, fail, fan_out,
@@ -220,8 +220,8 @@ fn verify_bzex01(
     expected_target: &str,
 ) -> Result<(Hashed, String), String> {
     // Authenticate the directory, each compressed segment and executable page accounting
-    // while hashing the same bytes. Global frees decode scratch at each segment boundary.
-    let mut decoder = StreamBundleDecoder::new(StoreBundleLimits::DEFAULT, std::alloc::Global);
+    // while hashing the same bytes. Kept frees decode scratch at each segment boundary.
+    let mut decoder = StreamBundleDecoder::new(StoreBundleLimits::DEFAULT, Kept(Tag::Store));
     let hashes = hash_file(path, |chunk| {
         decoder.feed_with(chunk, |_| Ok(()))
             .map_err(|e| format!("{path:?}: invalid BZEX01: {e}"))?;
@@ -472,7 +472,8 @@ fn read_text(path: &Path, limit: u64) -> Result<String, String> {
     let limit = size.checked_add(1).ok_or_else(|| format!("{path:?}: read limit overflow"))?;
     fs::File::open(path).and_then(|file| file.take(limit).read_to_string(&mut text))
         .map_err(|e| format!("reading {path:?}: {e}"))?;
-    if u64::try_from(text.len()) != Ok(size) {
+    let actual = u64::try_from(text.len()).map_err(|e| format!("{path:?}: metadata length: {e}"))?;
+    if actual != size {
         return Err(format!("{path:?}: size changed while reading"));
     }
     Ok(text)
@@ -653,7 +654,8 @@ fn upload_result(bytes: &[u8], expected: u64) -> Result<(), String> {
     let (status, size) = fields.split_once(' ')
         .filter(|(code, size)| code.len() == 3 && digits(code) && digits(size))
         .ok_or_else(|| "invalid curl status".to_owned())?;
-    if status != "200" || size.parse::<u64>() != Ok(expected) {
+    let uploaded = size.parse::<u64>().map_err(|e| format!("HTTP {status}, invalid upload size: {e}"))?;
+    if status != "200" || uploaded != expected {
         return Err(format!("HTTP {status}, uploaded {size} of {expected} bytes"));
     }
     Ok(())

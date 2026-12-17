@@ -36,7 +36,8 @@ fn terminal_state_absorbing_enforced_in_graph_myhill_nerode_and_buchi() {
     };
 
     assert_eq!(verify_graph_with_terminals(&valid_graph, &TERMINALS), Ok(()));
-    let terminal = [StateNode { initial_handles: 1, ..VALID_STATES[0] }];
+    let [init, ..] = VALID_STATES;
+    let terminal = [StateNode { initial_handles: 1, ..init }];
     let terminal_entry = MachineGraph { states: &terminal, edges: &[], ..valid_graph };
     assert_eq!(
         verify_graph_with_terminals(&terminal_entry, &[INIT]),
@@ -113,7 +114,8 @@ fn terminal_state_absorbing_enforced_in_graph_myhill_nerode_and_buchi() {
         Err(BuchiError::DeadNonTerminalState(DEAD))
     );
     let mut marked = DEAD_STATES;
-    marked[1].loop_state = true;
+    let [_, dead, _] = &mut marked;
+    dead.loop_state = true;
     let marked_dead = MachineGraph { states: &marked, ..dead_graph };
     assert_eq!(
         verify_buchi_liveness_with_terminals(&marked_dead, &LivenessSpec::new(&[INIT], &[DEAD]), &[CLOSED_A]),

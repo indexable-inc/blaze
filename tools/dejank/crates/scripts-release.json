@@ -1,7 +1,13 @@
 {
   "crate": "scripts-release",
+  "edition_2026_11_ready": false,
+  "edition_2026_11_blockers": [
+    "library_archive, r2_put and toolchain_cut use host fn main entry points and Rust std APIs.",
+    "Cargo.toml enables blaze-own/std.",
+    "The R2 selftest needs one allocator-storing blaze_own::Vec for pack_store_bundle on origin/main."
+  ],
   "status": "clean",
-  "lane": "H367",
+  "lane": "H438",
   "wave": 2,
   "last_pr": 4037,
   "fixed": [
@@ -54,6 +60,15 @@
         "scripts-release/src/bin/r2_put.rs",
         "scripts-release/src/bin/toolchain_cut.rs"
       ]
+    },
+    {
+      "lane": "H438",
+      "summary": "Remove two allocator_api feature gates, replace four json! test calls and preserve eight error causes.",
+      "mechanism": "Pass Kept(Tag::Store) in place of std::alloc::Global at three bundle and archive read sites. Parse JSON test fixtures directly and report integer conversion, upload size and checksum decoding errors.",
+      "files": [
+        "scripts-release/src/bin/r2_put.rs",
+        "scripts-release/src/bin/toolchain_cut.rs"
+      ]
     }
   ],
   "open": [],
@@ -66,6 +81,7 @@
     "All three release binaries (library_archive, r2_put, toolchain_cut) enforce #![forbid(unsafe_code)] with zero unsafe blocks and zero production unwrap/expect panics.",
     "Archive/digest TOCTOU, BZEX01 payload truncation, curl argument/header injection, non-atomic publications, pack-footer underflow, and linear Vec ownership violations are prevented by construction in H166 (#4037).",
     "H338 static sign-off found no remaining violations of the requested production safety rules or blaze_edition_as_cast = Deny across all three binaries. No compilation or tests were run.",
-    "H367 reviewed all three binaries without builds or tests. The R2 selftest retains blaze_own::Vec because pack_store_bundle takes &mut Vec<u8, A>. Ask.features requires Scratch of Text, which aliases blaze_own::String<Alloc<'a>>. No macro_rules! definitions remain."
+    "H367 reviewed all three binaries without builds or tests. The R2 selftest retains blaze_own::Vec because pack_store_bundle takes &mut Vec<u8, A>. Ask.features requires Scratch of Text, which aliases blaze_own::String<Alloc<'a>>. No macro_rules! definitions remain.",
+    "H438 static audit found edition_2026_11_ready=false. All three binaries use host main and std, and the manifest enables blaze-own/std. On origin/main, pack_store_bundle still requires the R2 selftest's stored-allocator vector and Ask.features already uses Scratch. No builds or tests ran."
   ]
 }

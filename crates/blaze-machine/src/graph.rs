@@ -375,17 +375,21 @@ pub fn verify_graph_with_terminals_planted<P: Planted<GraphPlant>>(
     // -----------------------------------------------------------------------
     let mut reachable = [false; MAX_GRAPH_STATES];
     let mut worklist: FixedVec<usize, MAX_GRAPH_STATES> = FixedVec::new();
+    let worklist_full = |full: crate::Full<usize>| GraphError::TooManyStates {
+        count: full.cap.saturating_add(1),
+        max: full.cap,
+    };
     let adjacent = |u: usize, v: usize| -> Result<bool, GraphError> {
         let row = successors.get(u).ok_or(overflow)?;
         Ok(*row.get(v / 64).ok_or(overflow)? & (1u64 << (v % 64)) != 0)
     };
     *reachable.get_mut(entry_idx).ok_or(overflow)? = true;
-    worklist.push(entry_idx).map_err(|_| overflow)?;
+    worklist.push(entry_idx).map_err(worklist_full)?;
     while let Some(u) = worklist.pop() {
         for (v, seen) in reachable.iter_mut().take(n).enumerate() {
             if !*seen && adjacent(u, v)? {
                 *seen = true;
-                worklist.push(v).map_err(|_| overflow)?;
+                worklist.push(v).map_err(worklist_full)?;
             }
         }
     }
@@ -401,7 +405,7 @@ pub fn verify_graph_with_terminals_planted<P: Planted<GraphPlant>>(
             return Err(GraphError::DeadEnd(state.id));
         }
         if *can_escape.get(idx).ok_or(overflow)? {
-            worklist.push(idx).map_err(|_| overflow)?;
+            worklist.push(idx).map_err(worklist_full)?;
         }
     }
     if !plant.has(GraphPlant::SkipCycleCheck) {
@@ -409,7 +413,7 @@ pub fn verify_graph_with_terminals_planted<P: Planted<GraphPlant>>(
             for (u, escape) in can_escape.iter_mut().take(n).enumerate() {
                 if !*escape && adjacent(u, v)? {
                     *escape = true;
-                    worklist.push(u).map_err(|_| overflow)?;
+                    worklist.push(u).map_err(worklist_full)?;
                 }
             }
         }
@@ -439,7 +443,7 @@ pub fn verify_graph_with_terminals_planted<P: Planted<GraphPlant>>(
     worklist.clear();
     let entry = graph.states.get(entry_idx).ok_or(GraphError::InvalidEntry(graph.entry))?;
     *known_mask.get_mut(entry_idx).ok_or(overflow)? = Some(entry.initial_handles);
-    worklist.push(entry_idx).map_err(|_| overflow)?;
+    worklist.push(entry_idx).map_err(worklist_full)?;
     while let Some(u) = worklist.pop() {
         let u_id = graph.states.get(u).ok_or(overflow)?.id;
         let Some(mask) = *known_mask.get(u).ok_or(overflow)? else {
@@ -462,7 +466,7 @@ pub fn verify_graph_with_terminals_planted<P: Planted<GraphPlant>>(
                     match *slot {
                         None => {
                             *slot = Some(next_mask);
-                            worklist.push(v).map_err(|_| overflow)?;
+                            worklist.push(v).map_err(worklist_full)?;
                         }
                         Some(prev) => {
                             if prev != next_mask {
@@ -511,7 +515,7 @@ pub fn verify_graph_with_terminals_planted<P: Planted<GraphPlant>>(
         for (u, (count, row)) in remaining.iter_mut().zip(&successors).take(n).enumerate() {
             *count = row.iter().map(|word| word.count_ones()).sum();
             if *count == 0 {
-                worklist.push(u).map_err(|_| overflow)?;
+                worklist.push(u).map_err(worklist_full)?;
             }
         }
         while let Some(v) = worklist.pop() {
@@ -521,7 +525,7 @@ pub fn verify_graph_with_terminals_planted<P: Planted<GraphPlant>>(
                     *longest = (*longest).max(next_depth);
                     *count -= 1;
                     if *count == 0 {
-                        worklist.push(u).map_err(|_| overflow)?;
+                        worklist.push(u).map_err(worklist_full)?;
                     }
                 }
             }
@@ -584,12 +588,23 @@ fn write_next_mask(out: &mut impl fmt::Write, op: HandleOp) -> fmt::Result {
     }
 }
 
+/// A rejected graph is distinct from a failure writing a verified system.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EmitLeanError {
+    InvalidGraph(GraphError),
+    Write(fmt::Error),
+}
+
 /// Emits a Lean 4 transition system (`namespace`, `inductive State`, `inductive Step`,
 /// `def legalTerminal`, and `theorem verified_machine_no_leak`) for formal refinement proofs.
-pub fn emit_lean(graph: &MachineGraph<'_>, out: &mut impl fmt::Write) -> fmt::Result {
+pub fn emit_lean(graph: &MachineGraph<'_>, out: &mut impl fmt::Write) -> Result<(), EmitLeanError> {
     // Terminal constructors assume a zero mask. Never emit a system that
     // silently drops violating transitions from an invalid machine.
-    verify_graph(graph).map_err(|_| fmt::Error)?;
+    verify_graph(graph).map_err(EmitLeanError::InvalidGraph)?;
+    write_verified_lean(graph, out).map_err(EmitLeanError::Write)
+}
+
+fn write_verified_lean(graph: &MachineGraph<'_>, out: &mut impl fmt::Write) -> fmt::Result {
     let state_for = |id: StateId| graph.states.iter().find(|s| s.id == id).ok_or(fmt::Error);
     let entry = state_for(graph.entry)?;
 

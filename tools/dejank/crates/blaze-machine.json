@@ -1,6 +1,9 @@
 {
   "crate": "blaze-machine",
+  "edition_2026_11_ready": true,
+  "edition_2026_11_blockers": [],
   "status": "dirty",
+  "lane": "H438",
   "wave": 4,
   "last_pr": 3971,
   "fixed": [
@@ -141,6 +144,31 @@
         "crates/blaze-machine/src/tests/task_frame.rs",
         "crates/blaze-machine/src/tests/verified_race.rs"
       ]
+    },
+    {
+      "lane": "H438",
+      "severity": "P2",
+      "summary": "Remove 39 unchecked test accesses, 55 wildcard error mappings, one ignored push, four production panic sites and one mem::forget call.",
+      "mechanism": "Use checked TaskFrame access and completion and allocate ring and frame IDs with try_update. On abandonment, ManuallyDrop retains busy storage to avoid freeing active DMA buffers. Re-export EmitLeanError to distinguish graph rejection from formatting failure in emit_lean. Return an iterator from class_members. Replace three `with alloc` expressions in tests with explicit branded allocation or fixed storage.",
+      "files": [
+        "crates/blaze-machine/src/buchi.rs",
+        "crates/blaze-machine/src/durable/codec.rs",
+        "crates/blaze-machine/src/durable/journal.rs",
+        "crates/blaze-machine/src/durable/tests.rs",
+        "crates/blaze-machine/src/graph.rs",
+        "crates/blaze-machine/src/lease.rs",
+        "crates/blaze-machine/src/lib.rs",
+        "crates/blaze-machine/src/myhill_nerode/minimize.rs",
+        "crates/blaze-machine/src/myhill_nerode/mod.rs",
+        "crates/blaze-machine/src/myhill_nerode/verify.rs",
+        "crates/blaze-machine/src/task_frame.rs",
+        "crates/blaze-machine/src/tests/buchi.rs",
+        "crates/blaze-machine/src/tests/mod.rs",
+        "crates/blaze-machine/src/tests/myhill_nerode.rs",
+        "crates/blaze-machine/src/tests/primitives.rs",
+        "crates/blaze-machine/src/tests/task_frame.rs",
+        "crates/blaze-machine/src/tests/terminals.rs"
+      ]
     }
   ],
   "open": [
@@ -163,6 +191,7 @@
     "TaskFrame cross-frame DMA completion (P0), BufferRing cross-ring lease identity (P1), ID exhaustion/slot-accounting panics, and DMA-busy Debug access are closed by construction while keeping TaskFrame::new const and LeasedBuf <= 12 bytes (#3914, H209).",
     "durable.rs, myhill_nerode.rs (with independent proof verifier in verify.rs), and tests.rs decomposed cleanly in H122 (#3971), with H209 tightening durable replay/checkpoint/hibernation, Buchi witness validation, Lean keyword escaping, and Script/drive edge cases; crates/blaze-machine/src/race.rs remains strictly untouched for HC12.",
     "H338 reviewed all 14 in-scope production modules without compilation. Public declarations and tests are unchanged. Infallible TaskFrame methods retain DMA preconditions and one live-pair invariant panic. The HC12 race.rs exclusion remains open.",
-    "H367 found no legacy allocator-storing vectors in scope and preserved all public signatures. The remaining class_members push emits at most one item per input with the same capacity bound. Static review only. No builds or tests ran, and race.rs remained excluded."
+    "H367 found no legacy allocator-storing vectors in scope and preserved all public signatures. The remaining class_members push emits at most one item per input with the same capacity bound. Static review only. No builds or tests ran, and race.rs remained excluded.",
+    "H438 static audit found edition_2026_11_ready=true. The read-only review of race.rs confirmed that cancel_all returns a tuple of cancellation receipts. Dev features enable std only in dependencies. No builds or tests ran."
   ]
 }

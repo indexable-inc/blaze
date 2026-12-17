@@ -77,7 +77,7 @@ pub fn verify_minimality_with_terminals(
     candidate: &UnverifiedMinimization,
     terminal_states: &[StateId],
 ) -> Result<MinimalityProof, QuotientError> {
-    let index = IndexedGraph::new(original, terminal_states).map_err(|_| InvalidOriginal)?;
+    let index = IndexedGraph::new(original, terminal_states)?;
     let map = &candidate.map;
     let min = &candidate.graph;
     let count = min.states.len();
@@ -114,14 +114,14 @@ pub fn verify_minimality_with_terminals(
             let head = first.get_mut(b).ok_or(InvalidMetadata)?;
             let mut rep = *head;
             while rep != NONE_U16
-                && !index.same_signature(u, usize::from(rep), &classes).map_err(|_| InvalidOriginal)?
+                && !index.same_signature(u, usize::from(rep), &classes)?
             {
                 rep = *next.get(usize::from(rep)).ok_or(InvalidMetadata)?;
             }
             let class = if rep == NONE_U16 {
                 *next.get_mut(u).ok_or(InvalidMetadata)? = *head;
-                *head = to_u16(u).ok_or(InvalidMetadata)?;
-                let class = to_u16(blocks).ok_or(InvalidMetadata)?;
+                *head = to_u16(u)?;
+                let class = to_u16(blocks)?;
                 blocks += 1;
                 class
             } else {
@@ -175,14 +175,14 @@ pub fn verify_minimality_with_terminals(
         }
         *mapped = Some(class);
 
-        let rows = index.outgoing(u).map_err(|_| InvalidOriginal)?;
+        let rows = index.outgoing(u)?;
         'pairs: for (k, &row) in rows.iter().enumerate() {
             let i = usize::from(row);
             let Some(target) = *index.target.get(i).ok_or(InvalidOriginal)? else { continue };
             for &other in rows.iter().take(k) {
                 let j = usize::from(other);
                 if Some(target) != *index.target.get(j).ok_or(InvalidOriginal)?
-                    && index.same_symbol(i, j).map_err(|_| InvalidOriginal)?
+                    && index.same_symbol(i, j)?
                 {
                     deterministic = false;
                     break 'pairs;
@@ -196,7 +196,7 @@ pub fn verify_minimality_with_terminals(
     let mut cursor = 0;
     let edges = min.edges.as_slice();
     for (c, node) in min.states.as_slice().iter().enumerate() {
-        let class = StateId(to_u16(c).ok_or(InvalidMetadata)?);
+        let class = StateId(to_u16(c)?);
         let mismatch = QuotientError::MinimizedEdgeMismatch { class };
         let u = representatives.get(c).copied().flatten().ok_or(mismatch)?;
         let rep = original.states.get(u).ok_or(InvalidOriginal)?;
@@ -209,7 +209,7 @@ pub fn verify_minimality_with_terminals(
             return Err(mismatch);
         }
         let start = cursor;
-        for &row in index.outgoing(u).map_err(|_| InvalidOriginal)? {
+        for &row in index.outgoing(u)? {
             let edge = *original.edges.get(usize::from(row)).ok_or(InvalidOriginal)?;
             let kind = mapped_edge_kind(edge.kind, map).ok_or(mismatch)?;
             let expected = GraphEdge { from: class, kind, ..edge };
@@ -224,13 +224,12 @@ pub fn verify_minimality_with_terminals(
     if let Some(extra) = edges.get(cursor) {
         return Err(QuotientError::MinimizedEdgeMismatch { class: extra.from });
     }
-    let splits = to_u16(old_count.checked_sub(initial_count).ok_or(InvalidMetadata)?)
-        .ok_or(InvalidMetadata)?;
+    let splits = to_u16(old_count.checked_sub(initial_count).ok_or(InvalidMetadata)?)?;
     if candidate.refinement_splits != splits || candidate.deterministic != deterministic {
         return Err(InvalidMetadata);
     }
     Ok(MinimalityProof {
-        original_states: to_u16(original.states.len()).ok_or(InvalidOriginal)?,
+        original_states: to_u16(original.states.len())?,
         reachable_states: map.reachable_count,
         minimized_states: map.class_count,
         refinement_splits: splits,

@@ -320,6 +320,12 @@ fn dense_index(val: usize) -> Result<u16, BuchiError> {
     }
 }
 
+// A failed push has exactly one cause. The rejected value is a copy of
+// search state, never an outstanding resource or an independent error.
+fn witness_full<T: Copy>(_: crate::Full<T>) -> BuchiError {
+    WitnessLimit
+}
+
 fn read<T: Copy>(items: &[T], index: usize) -> Result<T, BuchiError> {
     items.get(index).copied().ok_or(WitnessLimit)
 }
@@ -555,7 +561,7 @@ fn verify_liveness<P: Planted<BuchiPlant>>(
     let mut prod_queue: FixedVec<u16, PROD_CAP> = FixedVec::new();
 
     mark(&mut prod_visited, entry_idx)?;
-    prod_queue.push(dense_index(entry_idx)?).map_err(|_| WitnessLimit)?;
+    prod_queue.push(dense_index(entry_idx)?).map_err(witness_full)?;
 
     let mut q_head = 0usize;
     while let Some(&p_u16) = prod_queue.as_slice().get(q_head) {
@@ -570,7 +576,7 @@ fn verify_liveness<P: Planted<BuchiPlant>>(
             let track_p = n + u;
             if mark(&mut prod_visited, track_p)? {
                 *prod_parent.get_mut(track_p).ok_or(WitnessLimit)? = p_u16;
-                prod_queue.push(dense_index(track_p)?).map_err(|_| WitnessLimit)?;
+                prod_queue.push(dense_index(track_p)?).map_err(witness_full)?;
             }
         }
 
@@ -589,7 +595,7 @@ fn verify_liveness<P: Planted<BuchiPlant>>(
             let next_p = if in_tracking { n + v } else { v };
             if mark(&mut prod_visited, next_p)? {
                 *prod_parent.get_mut(next_p).ok_or(WitnessLimit)? = p_u16;
-                prod_queue.push(dense_index(next_p)?).map_err(|_| WitnessLimit)?;
+                prod_queue.push(dense_index(next_p)?).map_err(witness_full)?;
             }
         }
     }
@@ -693,7 +699,7 @@ fn verify_liveness<P: Planted<BuchiPlant>>(
         }
         mark(&mut on_blue_stack, root)?;
         blue_visits = blue_visits.saturating_add(1);
-        blue_stack.push((dense_index(root)?, 0)).map_err(|_| WitnessLimit)?;
+        blue_stack.push((dense_index(root)?, 0)).map_err(witness_full)?;
 
         while let Some(&(u_u16, edge_cursor)) = blue_stack.last() {
             let u = usize::from(u_u16);
@@ -718,7 +724,7 @@ fn verify_liveness<P: Planted<BuchiPlant>>(
                     blue_stack.as_mut_slice().last_mut().ok_or(WitnessLimit)?.1 = next_cursor;
                     mark(&mut on_blue_stack, v)?;
                     blue_visits = blue_visits.saturating_add(1);
-                    blue_stack.push((dense_index(v)?, 0)).map_err(|_| WitnessLimit)?;
+                    blue_stack.push((dense_index(v)?, 0)).map_err(witness_full)?;
                     advanced = true;
                     break;
                 }
@@ -732,7 +738,7 @@ fn verify_liveness<P: Planted<BuchiPlant>>(
             // fair cycle closing on `u` (or an active Blue-stack ancestor).
             if !plant.has(BuchiPlant::SkipRedDfs) {
                 red_stack.clear();
-                red_stack.push((u_u16, 0)).map_err(|_| WitnessLimit)?;
+                red_stack.push((u_u16, 0)).map_err(witness_full)?;
 
                 while let Some(&(r_u16, r_cursor)) = red_stack.last() {
                     let r = usize::from(r_u16);
@@ -773,21 +779,21 @@ fn verify_liveness<P: Planted<BuchiPlant>>(
                         if mark(&mut red_visited, v)? {
                             red_stack.as_mut_slice().last_mut().ok_or(WitnessLimit)?.1 = r_next;
                             red_visits = red_visits.saturating_add(1);
-                            red_stack.push((dense_index(v)?, 0)).map_err(|_| WitnessLimit)?;
+                            red_stack.push((dense_index(v)?, 0)).map_err(witness_full)?;
                             r_advanced = true;
                             break;
                         }
                     }
 
                     if !r_advanced {
-                        let _ = red_stack.pop();
+                        let _ = red_stack.pop().ok_or(WitnessLimit)?;
                     }
                 }
                 mark(&mut red_visited, u)?;
             }
 
             *on_blue_stack.get_mut(u).ok_or(WitnessLimit)? = false;
-            let _ = blue_stack.pop();
+            let _ = blue_stack.pop().ok_or(WitnessLimit)?;
         }
     }
 
@@ -815,7 +821,7 @@ fn shortest_path_in_allowed(
     let mut parent = [NONE_U16; MAX_GRAPH_STATES];
     let mut queue: FixedVec<u16, MAX_GRAPH_STATES> = FixedVec::new();
     mark(&mut visited, start)?;
-    queue.push(dense_index(start)?).map_err(|_| WitnessLimit)?;
+    queue.push(dense_index(start)?).map_err(witness_full)?;
     let mut found = start == goal;
     let mut qh = 0usize;
     while !found && qh < queue.len() {
@@ -840,7 +846,7 @@ fn shortest_path_in_allowed(
                 found = true;
                 break;
             }
-            queue.push(dense_index(v)?).map_err(|_| WitnessLimit)?;
+            queue.push(dense_index(v)?).map_err(witness_full)?;
         }
     }
     if !found {
@@ -849,7 +855,7 @@ fn shortest_path_in_allowed(
     let mut rev: FixedVec<usize, MAX_GRAPH_STATES> = FixedVec::new();
     let mut cur = goal;
     loop {
-        rev.push(cur).map_err(|_| WitnessLimit)?;
+        rev.push(cur).map_err(witness_full)?;
         if cur == start {
             break;
         }
@@ -877,7 +883,7 @@ fn build_lasso(
     let mut rev_prod: FixedVec<usize, PROD_CAP> = FixedVec::new();
     let mut cur = n + cycle_entry;
     loop {
-        rev_prod.push(cur).map_err(|_| WitnessLimit)?;
+        rev_prod.push(cur).map_err(witness_full)?;
         let p = read(prod_parent, cur)?;
         if p == NONE_U16 {
             break;
@@ -906,7 +912,7 @@ fn build_lasso(
         if !in_tracking && rev_prod.last() == Some(&(n + p)) {
             continue;
         }
-        prefix.push(read(graph.states, s_idx)?.id).map_err(|_| WitnessLimit)?;
+        prefix.push(read(graph.states, s_idx)?.id).map_err(witness_full)?;
     }
 
     // 2. Extract shortest base cycle starting and ending at `cycle_entry` inside `!fair_excluded`.
@@ -917,7 +923,7 @@ fn build_lasso(
     let self_loop_allowed = !weak_escape
         && has_monitored_edge(graph, entry_id, entry_id, spec.include_cancel_edges);
     if self_loop_allowed {
-        cycle_indices.push(cycle_entry).map_err(|_| WitnessLimit)?;
+        cycle_indices.push(cycle_entry).map_err(witness_full)?;
     } else {
         // BFS from every non-excluded neighbor `w` of `cycle_entry` back to `cycle_entry`.
         let mut visited = [false; MAX_GRAPH_STATES];
@@ -939,7 +945,7 @@ fn build_lasso(
             }
             if mark(&mut visited, w)? {
                 *parent.get_mut(w).ok_or(WitnessLimit)? = entry_u16;
-                queue.push(dense_index(w)?).map_err(|_| WitnessLimit)?;
+                queue.push(dense_index(w)?).map_err(witness_full)?;
             }
         }
 
@@ -968,14 +974,14 @@ fn build_lasso(
                 }
                 if mark(&mut visited, v)? {
                     *parent.get_mut(v).ok_or(WitnessLimit)? = u_u16;
-                    queue.push(dense_index(v)?).map_err(|_| WitnessLimit)?;
+                    queue.push(dense_index(v)?).map_err(witness_full)?;
                 }
             }
         }
 
         let mut cur_node = hit_prev.ok_or(WitnessLimit)?;
         loop {
-            cycle_indices.push(cur_node).map_err(|_| WitnessLimit)?;
+            cycle_indices.push(cur_node).map_err(witness_full)?;
             if cur_node == cycle_entry {
                 break;
             }
@@ -1033,10 +1039,10 @@ fn build_lasso(
             if let Some(path) = detour {
                 let mut rebuilt: FixedVec<usize, MAX_GRAPH_STATES> = FixedVec::new();
                 for (i, &node) in nodes.iter().enumerate() {
-                    rebuilt.push(node).map_err(|_| WitnessLimit)?;
+                    rebuilt.push(node).map_err(witness_full)?;
                     if i == pos {
                         for &step in path.as_slice() {
-                            rebuilt.push(step).map_err(|_| WitnessLimit)?;
+                            rebuilt.push(step).map_err(witness_full)?;
                         }
                     }
                 }
@@ -1050,7 +1056,7 @@ fn build_lasso(
 
     let mut cycle: FixedVec<StateId, MAX_GRAPH_STATES> = FixedVec::new();
     for &idx in cycle_indices.as_slice() {
-        cycle.push(read(graph.states, idx)?.id).map_err(|_| WitnessLimit)?;
+        cycle.push(read(graph.states, idx)?.id).map_err(witness_full)?;
     }
 
     Ok(LassoCounterexample { trigger_state, prefix, cycle })

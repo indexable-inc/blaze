@@ -21,9 +21,12 @@ use crate::{Handler, Perform, Request};
 static NEXT_RING_ID: AtomicU32 = AtomicU32::new(1);
 
 fn next_ring_id(counter: &AtomicU32) -> Result<u32, LeaseError> {
-    counter
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| cur.checked_add(1))
-        .map_err(|_| LeaseError::RingIdExhausted)
+    let Ok(id) = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+        cur.checked_add(1)
+    }) else {
+        return Err(LeaseError::RingIdExhausted);
+    };
+    Ok(id)
 }
 
 #[cfg(test)]
@@ -314,10 +317,12 @@ impl<'io, const WORDS: usize> BufferRing<'io, WORDS> {
             let slot = self.in_flight_bits.get_mut(w).ok_or(LeaseError::InconsistentSlots)?;
             let free_mask = valid_mask & !*slot;
             if free_mask != 0 {
-                let bit = usize::try_from(free_mask.trailing_zeros())
-                    .map_err(|_| LeaseError::InconsistentSlots)?;
-                let id = u16::try_from(base + bit)
-                    .map_err(|_| LeaseError::InconsistentSlots)?;
+                let Ok(bit) = usize::try_from(free_mask.trailing_zeros()) else {
+                    return Err(LeaseError::InconsistentSlots);
+                };
+                let Ok(id) = u16::try_from(base + bit) else {
+                    return Err(LeaseError::InconsistentSlots);
+                };
                 *slot |= 1u64 << bit;
                 self.outstanding += 1;
                 self.next_word = id / 64;
