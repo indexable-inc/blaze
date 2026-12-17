@@ -226,8 +226,6 @@ impl<'a> Lock<'a> {
             };
             let mut packages: Vec<LockPackage<'a>, Alloc<'a>> = Vec::with_capacity_in(count, alloc);
             let mut by_entry = Vec::with_capacity_in(count, alloc);
-            // Each package's dependency entries, as written, read once the packages are all known.
-            let mut wanted: Vec<Vec<&str, Alloc<'a>>, Alloc<'a>> = Vec::with_capacity_in(count, alloc);
             // Count forward through packages and then metadata. A line_col per table was quadratic.
             let mut lines = Lines { at: 0, line: 1 };
             if let Some(listed) = listed {
@@ -260,15 +258,14 @@ impl<'a> Lock<'a> {
                         }
                         None => Checksum::Absent,
                     };
-                    let mut deps = Vec::new_in(alloc);
+                    // Validate in file order, before duplicate and metadata checks.
                     if let Some(list) = table.get("dependencies") {
                         if !list.is_array() {
                             return Err(bad(line, name, "has `dependencies` that is not an array", "", alloc));
                         }
                         for dep in list.children() {
-                            match dep.as_str() {
-                                Some(dep) => deps.push(dep),
-                                None => return Err(bad(line, name, "has a dependency that is not a string", "", alloc)),
+                            if dep.as_str().is_none() {
+                                return Err(bad(line, name, "has a dependency that is not a string", "", alloc));
                             }
                         }
                     }
@@ -287,7 +284,6 @@ impl<'a> Lock<'a> {
                         deps: Vec::new_in(alloc),
                         line: narrow(line),
                     });
-                    wanted.push(deps);
                 }
             }
             let mut by_name: Vec<LockId, Alloc<'a>> = Vec::with_capacity_in(packages.len(), alloc);
@@ -344,9 +340,16 @@ impl<'a> Lock<'a> {
                     }
                 }
             }
-            for (at, entries) in wanted.iter().enumerate() {
+            // The parsed document still owns every selector. Walk its tables in package
+            // order again now that the indexes are complete, without copying the lists.
+            for (at, table) in listed.into_iter().flat_map(|list| list.children()).enumerate() {
+                let Some(entries) = table.get("dependencies") else { continue };
                 let mut found = Vec::with_capacity_in(entries.len().min(crate::MAX_INITIAL_CAPACITY), alloc);
-                for entry in entries.iter() {
+                for dep in entries.children() {
+                    let Some(entry) = dep.as_str() else {
+                        let package = lock.packages.get(at).ok_or_else(|| bad(1, "", "invalid dependency owner", "", alloc))?;
+                        return Err(bad(table.line_col().0, package.name.as_str(), "has a dependency that is not a string", "", alloc));
+                    };
                     match lock.entry(entry) {
                         Some(id) => found.push(id),
                         None => {

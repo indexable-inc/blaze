@@ -3,9 +3,9 @@
 use alloc::{borrow::ToOwned, format, string::String, vec::Vec};
 use core::fmt::Write as _;
 
-use blaze_data::{Int, Map, Value};
+use blaze_data::{Map, ToValue, Value};
 use blaze_json::{BytesAs, KeyOrder, Style, WriteOptions, to_string_in};
-use blaze_own::{Alloc, String as OwnString, Vec as OwnVec};
+use blaze_own::{Alloc, CollectIn, String as OwnString};
 
 use crate::{
     analyze::WorkspaceAnalysis,
@@ -319,66 +319,66 @@ pub fn render_conversion_markdown(res: &ConversionResult) -> String {
 /// Serialize [`WorkspaceAnalysis`] summary to strict JSON via `blaze-json`, the document's tree
 /// built in `alloc` (scratch: nothing made in it outlives the call).
 pub fn render_analysis_json(analysis: &WorkspaceAnalysis, alloc: Alloc<'_>) -> Result<String, crate::ConvertError> {
-    let count = |value: usize| {
-        u64::try_from(value).map(Int::from_u64).map_err(|_| crate::ConvertError::JsonWrite {
-            detail: format!("count {value} exceeds u64"),
-        })
-    };
     let mut root = Map::new_in(alloc);
     root.insert(
         OwnString::from_str_in("crates", alloc),
-        Value::Int(count(analysis.crates.len())?),
+        analysis.crates.len().to_value(alloc),
     );
     root.insert(
         OwnString::from_str_in("rs_files", alloc),
-        Value::Int(count(analysis.total_rs_files)?),
+        analysis.total_rs_files.to_value(alloc),
     );
     root.insert(
         OwnString::from_str_in("functions", alloc),
-        Value::Int(count(analysis.total_functions)?),
+        analysis.total_functions.to_value(alloc),
     );
     root.insert(
         OwnString::from_str_in("effect_sites", alloc),
-        Value::Int(count(analysis.total_effect_sites)?),
+        analysis.total_effect_sites.to_value(alloc),
     );
     root.insert(
         OwnString::from_str_in("sm_fn_candidates", alloc),
-        Value::Int(count(analysis.total_sm_fn_candidates)?),
+        analysis.total_sm_fn_candidates.to_value(alloc),
     );
     root.insert(
         OwnString::from_str_in("sm_struct_candidates", alloc),
-        Value::Int(count(analysis.total_sm_struct_candidates)?),
+        analysis.total_sm_struct_candidates.to_value(alloc),
     );
     root.insert(
         OwnString::from_str_in("proc_macro_crates", alloc),
-        Value::Int(count(analysis.total_proc_macro_crates)?),
+        analysis.total_proc_macro_crates.to_value(alloc),
     );
     root.insert(
         OwnString::from_str_in("c_interop_crates", alloc),
-        Value::Int(count(analysis.total_c_interop_crates)?),
+        analysis.total_c_interop_crates.to_value(alloc),
     );
 
-    let mut deps_arr = OwnVec::new_in(alloc);
-    for (pkg, users) in &analysis.external_dep_users {
-        let mut entry = Map::new_in(alloc);
-        entry.insert(
-            OwnString::from_str_in("package", alloc),
-            Value::Text(OwnString::from_str_in(pkg, alloc)),
-        );
-        entry.insert(
-            OwnString::from_str_in("users", alloc),
-            Value::Int(count(users.len())?),
-        );
-        let disp = lookup_crate(pkg)
-            .map(|m| disposition_label(m.disposition))
-            .unwrap_or("unknown");
-        entry.insert(
-            OwnString::from_str_in("disposition", alloc),
-            Value::Text(OwnString::from_str_in(disp, alloc)),
-        );
-        deps_arr.push(Value::Map(entry));
-    }
-    root.insert(OwnString::from_str_in("external_deps", alloc), Value::List(deps_arr));
+    let deps = analysis
+        .external_dep_users
+        .iter()
+        .map(|(pkg, users)| {
+            let mut entry = Map::new_in(alloc);
+            entry.insert(
+                OwnString::from_str_in("package", alloc),
+                Value::Text(OwnString::from_str_in(pkg, alloc)),
+            );
+            entry.insert(
+                OwnString::from_str_in("users", alloc),
+                users.len().to_value(alloc),
+            );
+            let disp = lookup_crate(pkg)
+                .map(|m| disposition_label(m.disposition))
+                .unwrap_or("unknown");
+            entry.insert(
+                OwnString::from_str_in("disposition", alloc),
+                Value::Text(OwnString::from_str_in(disp, alloc)),
+            );
+            Value::Map(entry)
+        });
+    root.insert(
+        OwnString::from_str_in("external_deps", alloc),
+        Value::List(deps.collect_in(alloc)),
+    );
 
     let opts = WriteOptions {
         keys: KeyOrder::Sorted,

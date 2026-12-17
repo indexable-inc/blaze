@@ -36,7 +36,8 @@
 use core::fmt;
 
 use blaze_cond::{Atom, ParseError, cfg};
-use blaze_own::{Alloc, Arena, Erased, Inline, String, Vec};
+use blaze_own::cap::BrandedVec;
+use blaze_own::{Alloc, Arena, BrandedAlloc, Erased, Inline, LinearGuard, String, Vec};
 use blaze_toml::{Document, Kind, Limits};
 
 pub type Text<'a> = String<Alloc<'a>>;
@@ -172,18 +173,19 @@ fn include_entry<'a>(file: &str, entry: blaze_toml::Item<'_, '_, '_>, alloc: All
 
 /// Only string sources need tokenization. Array and encoded entries are already argv.
 /// Keep the double quotes and escapes of an inline cfg value for cfg_spec to decode.
-fn words<'a>(text: &str, alloc: Alloc<'a>) -> Result<Vec<Text<'a>, Alloc<'a>>, usize> {
+fn words<'a>(text: &str, alloc: Alloc<'a>, mut emit: impl FnMut(Text<'a>)) -> Result<(), usize> {
     if let Some(at) = text.find('\0') {
         return Err(at);
     }
-    let mut list: Vec<Text<'a>, Alloc<'a>> = Vec::new_in(alloc);
+    let mut after_cfg = false;
     let mut chars = text.char_indices();
     let mut word = String::new_in(alloc);
     let mut started = false;
     while let Some((at, c)) = chars.next() {
         if c.is_whitespace() {
             if started {
-                list.push(word);
+                after_cfg = word.as_str() == "--cfg";
+                emit(word);
                 word = String::new_in(alloc);
                 started = false;
             }
@@ -198,7 +200,7 @@ fn words<'a>(text: &str, alloc: Alloc<'a>) -> Result<Vec<Text<'a>, Alloc<'a>>, u
             word.push(escaped);
         } else if c == '\'' || c == '"' {
             let literal = c == '"' && word.as_str().ends_with('=')
-                && (list.last().is_some_and(|prev| prev.as_str() == "--cfg")
+                && (after_cfg
                     || word.as_str().strip_prefix("--cfg=").is_some_and(|spec| !spec.is_empty()));
             if literal {
                 word.push(c);
@@ -226,16 +228,17 @@ fn words<'a>(text: &str, alloc: Alloc<'a>) -> Result<Vec<Text<'a>, Alloc<'a>>, u
         }
     }
     if started {
-        list.push(word);
+        emit(word);
     }
-    Ok(list)
+    Ok(())
 }
 
 /// A rustflags item is a string of words or an array of literal arguments.
 fn value_of<'a>(file: &str, key: &str, item: blaze_toml::Item<'_, '_, '_>, alloc: Alloc<'a>) -> Result<Value<'a>, RustflagsError<'a>> {
     let not = || RustflagsError::NotFlags { file: String::from_str_in(file, alloc), key: String::from_str_in(key, alloc), at: item.span().start };
     if let Some(text) = item.as_str() {
-        let list = words(text, alloc).map_err(|_| not())?;
+        let mut list = Vec::new_in(alloc);
+        words(text, alloc, |word| list.push(word)).map_err(|_| not())?;
         return Ok(Value { list, string: true });
     }
     if item.kind() != Kind::Array {
@@ -333,23 +336,29 @@ pub fn choose<'a>(config: &RustflagsConfig<'_>, env: RustflagsEnv<'_>, triple: &
     if unit.target_given && unit.host_unit {
         return Ok(Chosen { from: FlagsFrom::HostOfTarget, cfg: Vec::new_in(alloc), not_applied: Vec::new_in(alloc), settled: true });
     }
-    let (from, first) = pick(config, env, triple, None, alloc)?;
-    let (first_other, first_cfg) = split(from, &first, alloc)?;
-    if matches!(from, FlagsFrom::Env | FlagsFrom::EncodedEnv) {
-        return Ok(Chosen { from, cfg: first_cfg, not_applied: first_other, settled: true });
-    }
-    let with = |cfg: &[(Text<'a>, Option<Text<'a>>)], name: &str, value: Option<&str>| {
-        atoms.iter().any(|&(n, v)| n == name && v == value) || cfg.iter().any(|(n, v)| n.as_str() == name && v.as_ref().map(|v| v.as_str()) == value)
-    };
-    let has_first = |name: &str, value: Option<&str>| with(first_cfg.as_slice(), name, value);
-    let (from2, second) = pick(config, env, triple, Some(&has_first), alloc)?;
-    if same(&second, &first) {
-        return Ok(Chosen { from: from2, cfg: first_cfg, not_applied: first_other, settled: true });
-    }
-    let (not_applied, cfg) = split(from2, &second, alloc)?;
-    let has_second = |name: &str, value: Option<&str>| with(cfg.as_slice(), name, value);
-    let (_, third) = pick(config, env, triple, Some(&has_second), alloc)?;
-    Ok(Chosen { from: from2, cfg, not_applied, settled: same(&third, &second) })
+    BrandedAlloc::scope(alloc, |cx| {
+        let scratch = || LinearGuard::new(BrandedVec::<Text<'a>>::new(), move |v| v.free(cx));
+        let mut first = scratch();
+        let from = pick(config, env, triple, None, cx, &mut first)?;
+        let (first_other, first_cfg) = split(from, &first, alloc)?;
+        if matches!(from, FlagsFrom::Env | FlagsFrom::EncodedEnv) {
+            return Ok(Chosen { from, cfg: first_cfg, not_applied: first_other, settled: true });
+        }
+        let with = |cfg: &[(Text<'a>, Option<Text<'a>>)], name: &str, value: Option<&str>| {
+            atoms.iter().any(|&(n, v)| n == name && v == value) || cfg.iter().any(|(n, v)| n.as_str() == name && v.as_ref().map(|v| v.as_str()) == value)
+        };
+        let has_first = |name: &str, value: Option<&str>| with(first_cfg.as_slice(), name, value);
+        let mut second = scratch();
+        let from2 = pick(config, env, triple, Some(&has_first), cx, &mut second)?;
+        if same(&second, &first) {
+            return Ok(Chosen { from: from2, cfg: first_cfg, not_applied: first_other, settled: true });
+        }
+        let (not_applied, cfg) = split(from2, &second, alloc)?;
+        let has_second = |name: &str, value: Option<&str>| with(cfg.as_slice(), name, value);
+        let mut third = scratch();
+        pick(config, env, triple, Some(&has_second), cx, &mut third)?;
+        Ok(Chosen { from: from2, cfg, not_applied, settled: same(&third, &second) })
+    })
 }
 
 type Has<'h> = &'h dyn Fn(&str, Option<&str>) -> bool;
@@ -364,30 +373,37 @@ pub fn platform_predicate(key: &str) -> Option<&str> {
 
 /// The first source of the four that is set, and its flags; `target_cfg` is `None` on cargo's
 /// first turn (the `cfg(..)` tables are not looked at).
-fn pick<'a>(config: &RustflagsConfig<'_>, env: RustflagsEnv<'_>, triple: &str, target_cfg: Option<Has<'_>>, alloc: Alloc<'a>) -> Result<(FlagsFrom, Vec<Text<'a>, Alloc<'a>>), RustflagsError<'a>> {
+fn pick<'id, 'a>(
+    config: &RustflagsConfig<'_>,
+    env: RustflagsEnv<'_>,
+    triple: &str,
+    target_cfg: Option<Has<'_>>,
+    cx: &BrandedAlloc<'id, Alloc<'a>>,
+    out: &mut BrandedVec<'id, Text<'a>>,
+) -> Result<FlagsFrom, RustflagsError<'a>> {
+    let alloc = *cx.alloc();
     let invalid = |key: &str, at| RustflagsError::NotFlags {
         file: String::from_str_in("environment", alloc),
         key: String::from_str_in(key, alloc),
         at,
     };
-    let mut out = Vec::new_in(alloc);
     if let Some(encoded) = env.encoded {
         if let Some(at) = encoded.find('\0') {
             return Err(invalid("CARGO_ENCODED_RUSTFLAGS", at));
         }
         if !encoded.is_empty() {
-            out.extend(encoded.split('\x1f').map(|flag| String::from_str_in(flag, alloc)));
+            out.extend_from_iter(cx, encoded.split('\x1f').map(|flag| String::from_str_in(flag, alloc)));
         }
-        return Ok((FlagsFrom::EncodedEnv, out));
+        return Ok(FlagsFrom::EncodedEnv);
     }
     if let Some(plain) = env.plain {
-        let out = words(plain, alloc).map_err(|at| invalid("RUSTFLAGS", at))?;
-        return Ok((FlagsFrom::Env, out));
+        words(plain, alloc, |word| out.push(cx, word)).map_err(|at| invalid("RUSTFLAGS", at))?;
+        return Ok(FlagsFrom::Env);
     }
     // cargo's `rustflags_from_target`: the triple's table first, then each matching `cfg(..)`
     // table in key order.
     if let Some((_, value)) = config.tables.iter().find(|(key, _)| key.as_str() == triple) {
-        out.extend(value.list.iter().map(|flag| String::from_str_in(flag, alloc)));
+        out.extend_from_iter(cx, value.list.iter().map(|flag| String::from_str_in(flag, alloc)));
     }
     if let Some(has) = target_cfg {
         for (key, value) in config.tables.iter() {
@@ -396,19 +412,19 @@ fn pick<'a>(config: &RustflagsConfig<'_>, env: RustflagsEnv<'_>, triple: &str, t
             let held = cfg::holds(predicate, |atom| has(atom.name, atom.value))
                 .map_err(|error| RustflagsError::Predicate { key: String::from_str_in(key, alloc), error })?;
             if held {
-                out.extend(value.list.iter().map(|flag| String::from_str_in(flag, alloc)));
+                out.extend_from_iter(cx, value.list.iter().map(|flag| String::from_str_in(flag, alloc)));
             }
         }
     }
     if !out.is_empty() {
-        return Ok((FlagsFrom::Target, out));
+        return Ok(FlagsFrom::Target);
     }
     match &config.build {
         Some(build) => {
-            out.extend(build.list.iter().map(|flag| String::from_str_in(flag, alloc)));
-            Ok((FlagsFrom::Build, out))
+            out.extend_from_iter(cx, build.list.iter().map(|flag| String::from_str_in(flag, alloc)));
+            Ok(FlagsFrom::Build)
         }
-        None => Ok((FlagsFrom::Unset, out)),
+        None => Ok(FlagsFrom::Unset),
     }
 }
 

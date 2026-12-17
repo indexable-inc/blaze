@@ -3,7 +3,8 @@
 //! `[package]` (name, edition, targets, dependencies, features), every piece with the byte
 //! range of its line. Nothing here knows another manifest or a file.
 
-use blaze_own::{Alloc, BTreeMap, String, Vec};
+use blaze_own::cap::BrandedVec;
+use blaze_own::{Alloc, BTreeMap, BrandedAlloc, LinearGuard, String, Vec};
 use blaze_toml::{Document, Item, Kind, Limits, Origin};
 use edition::PackageEdition;
 
@@ -337,20 +338,20 @@ pub(super) struct Raw<'a> {
 
 /// Reads `text`, the manifest `id`, whose path is `path` (for the error).
 pub(super) fn read<'a>(text: &str, id: ManifestId, path: &str, alloc: Alloc<'a>) -> Result<Raw<'a>, LayoutError<'a>> {
-    Document::with_parsed(text, Limits::CARGO, alloc, |doc| {
+    Document::with_parsed(text, Limits::CARGO, alloc, |doc| BrandedAlloc::scope(alloc, |cx| {
         // A single inline table may contain every dependency. Bound the backward
         // scan for each span without allocating an offset for every blank line.
-        let mut starts = Vec::new_in(alloc);
+        let mut starts = LinearGuard::new(BrandedVec::new(), |v| v.free(cx));
         let mut start = 0;
         // A block's base and the byte after its last newline are bounded by text.len().
         for (index, block) in text.as_bytes().chunks(LINE_BLOCK).enumerate() {
-            starts.push(start);
+            starts.push(cx, start);
             if let Some(last) = block.iter().rposition(|&b| b == b'\n') {
                 start = index * LINE_BLOCK + last + 1;
             }
         }
-        starts.push(start);
-        let r = Reader { text, starts, id, alloc };
+        starts.push(cx, start);
+        let r = Reader { text, starts: starts.as_slice(), id, alloc };
         let root = doc.root();
         let dir = path.rsplit_once('/').map_or("", |(dir, _)| dir);
         let workspace = match root.get("workspace") {
@@ -371,15 +372,15 @@ pub(super) fn read<'a>(text: &str, id: ManifestId, path: &str, alloc: Alloc<'a>)
             r.table(patch, "patch")?;
             for source in patch.children() {
                 let source_key = source.key();
-                let mut deps = Vec::new_in(alloc);
-                r.deps(source, "patch", DepKind::Normal, None, &mut deps)?;
-                for dep in deps {
+                r.table(source, "patch")?;
+                for entry in source.children() {
+                    let dep = r.dep(entry, "patch", DepKind::Normal, None)?;
                     patches.push((String::from_str_in(source_key, alloc), dep));
                 }
             }
         }
         Ok(Raw { workspace, package, patches })
-    })
+    }))
     .map_err(|error| LayoutError::Toml { manifest: String::from_str_in(path, alloc), error })?
 }
 
@@ -392,7 +393,7 @@ const LINE_BLOCK: usize = 256;
 
 struct Reader<'s, 'a> {
     text: &'s str,
-    starts: Vec<usize, Alloc<'a>>,
+    starts: &'s [usize],
     id: ManifestId,
     alloc: Alloc<'a>,
 }

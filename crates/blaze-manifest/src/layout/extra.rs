@@ -8,7 +8,8 @@
 
 use core::fmt;
 
-use blaze_own::{Alloc, BTreeMap, String, Vec};
+use blaze_own::cap::BrandedVec;
+use blaze_own::{Alloc, BTreeMap, LinearGuard, String, Vec};
 use edition::PackageEdition;
 
 use super::raw::{RawExtra, RawPackage};
@@ -184,7 +185,7 @@ fn auto_written(package: &RawPackage<'_>, kind: ExtraKind) -> Option<bool> {
     }
 }
 
-impl<'l, 'a> Passing<'l, 'a> {
+impl<'l, 'a, 'id> Passing<'l, 'a, 'id> {
     /// The package's integration tests, examples and benches, sorted by kind, then name bytes;
     /// `None` while a listing is still to come (every listing it can see it needs is asked in
     /// the same pass).
@@ -227,14 +228,15 @@ impl<'l, 'a> Passing<'l, 'a> {
             };
             let mut names: BTreeMap<Text<'a>, Span, Alloc<'a>> = BTreeMap::new_in(alloc);
             let mut roots = BTreeMap::new_in(alloc);
-            let mut duplicates = Vec::new_in(alloc);
+            let scratch = self.scratch;
+            let mut duplicates = LinearGuard::new(BrandedVec::new(), |v| v.free(&scratch));
             for raw in package.extras.iter().filter(|raw| raw.kind == kind) {
                 match self.written(found, raw, &found_extras) {
                     Ok(target) => {
                         // Even a later duplicate reserves its root during discovery.
                         roots.insert(target.root.clone_in(alloc), ());
                         if let Some(&first) = names.get(target.name.as_str()) {
-                            duplicates.push(RefusedTarget {
+                            duplicates.push(&scratch, RefusedTarget {
                                 kind,
                                 target: target.name,
                                 at: target.span,
@@ -280,7 +282,10 @@ impl<'l, 'a> Passing<'l, 'a> {
                 }
             }
             // Keep duplicate diagnostics after written and auto-discovery refusals.
-            refused.append(&mut duplicates);
+            duplicates.as_mut_slice().reverse();
+            while let Some(duplicate) = duplicates.pop() {
+                refused.push(duplicate);
+            }
         }
         if pending {
             return None;
@@ -293,10 +298,10 @@ impl<'l, 'a> Passing<'l, 'a> {
     /// The targets of `kind` found by their files under the package directory `dir`, each
     /// (name, anchor-relative root) in name-byte order, plus any `.bl`/`.rs` collisions;
     /// `None` while a listing is still to come.
-    fn inferred(&mut self, dir: &str, kind: ExtraKind) -> Option<TargetIndex<'a>> {
+    fn inferred(&mut self, dir: &str, kind: ExtraKind) -> Option<TargetIndex<'a, 'id>> {
         let alloc = self.alloc();
         let base = file(dir, kind.dir(), alloc);
-        let mut index = TargetIndex::new(alloc);
+        let mut index = TargetIndex::new(self.scratch);
         let entries = match self.list(&base)? {
             None => return Some(index),
             Some(entries) => entries,
@@ -344,7 +349,7 @@ impl<'l, 'a> Passing<'l, 'a> {
         &self,
         found: &Found<'l, 'a>,
         raw: &RawExtra<'a>,
-        index: &TargetIndex<'a>,
+        index: &TargetIndex<'a, 'id>,
     ) -> Result<ExtraTarget<'a>, RefusedTarget<'a>> {
         let alloc = self.alloc();
         let dir = found.dir.as_str();
