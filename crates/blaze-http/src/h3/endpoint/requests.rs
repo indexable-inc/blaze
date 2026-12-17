@@ -886,7 +886,7 @@ impl<'a> Conn<'a> {
             self.reqs
                 .gets
                 .iter()
-                .filter(|(_, it)| it.stream.is_none_or(|id| u64::from(id) >= last))
+                .filter(|(_, it)| it.stream.map_or(true, |id| u64::from(id) >= last))
                 .map(|(n, _)| *n),
             self.alloc,
         );

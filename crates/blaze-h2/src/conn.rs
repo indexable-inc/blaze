@@ -915,7 +915,7 @@ impl<'a> Connection<'a> {
     fn check_output(&self, additional: usize) -> Result<(), AllocFailure> {
         let cap = usize::try_from(self.output_cap()).unwrap_or(usize::MAX);
         let len = self.pending_out();
-        if len.checked_add(additional).is_none_or(|total| total > cap) {
+        if len.checked_add(additional).map_or(true, |total| total > cap) {
             return Err(AllocFailure::CapacityOverflow { what: "HTTP/2 queued bytes", len, additional });
         }
         Ok(())
@@ -1091,7 +1091,7 @@ impl<'a> Connection<'a> {
                 with alloc = self.alloc { self.inbuf.try_extend_from_slice(prefix) }?;
                 input = rest;
             }
-            let Some(head) = self.inbuf.as_slice().first_chunk::<HEADER_LEN>() else {
+            let Some(Ok(head)) = self.inbuf.as_slice().get(..HEADER_LEN).map(<&[u8; HEADER_LEN]>::try_from) else {
                 return Ok(());
             };
             let header = frame::parse_header(head);
@@ -1111,7 +1111,7 @@ impl<'a> Connection<'a> {
             self.inbuf.clear();
             result?;
         }
-        while let Some(head) = input.first_chunk::<HEADER_LEN>() {
+        while let Some(Ok(head)) = input.get(..HEADER_LEN).map(<&[u8; HEADER_LEN]>::try_from) {
             let header = frame::parse_header(head);
             let total = self.frame_len(header)?;
             if total > input.len() { break; }
@@ -1282,7 +1282,7 @@ impl<'a> Connection<'a> {
     fn gather(&mut self, h: Header, fragment: &[u8]) -> Result<(), H2Error> {
         let most = self.limits.header_block;
         let cap = usize::try_from(most).unwrap_or(usize::MAX);
-        if self.block.len().checked_add(fragment.len()).is_none_or(|size| size > cap) {
+        if self.block.len().checked_add(fragment.len()).map_or(true, |size| size > cap) {
             return Err(conn_fault(
                 ErrorCode::ENHANCE_YOUR_CALM,
                 Some(h.kind),
@@ -1486,7 +1486,7 @@ impl<'a> Connection<'a> {
             return Ok(());
         }
         let known = state.is_some();
-        let Some(five) = payload.first_chunk::<5>().filter(|_| payload.len() == 5) else {
+        let Ok(five) = <[u8; 5]>::try_from(payload) else {
             // Section 6.3: a stream error FRAME_SIZE_ERROR; on a stream we hold no record of
             // (idle or closed) a RST_STREAM may not be sent (section 5.1), so the connection's.
             if known {
@@ -1494,7 +1494,7 @@ impl<'a> Connection<'a> {
             }
             return Err(fault(ErrorCode::FRAME_SIZE_ERROR, Rule::Length { len: h.len }));
         };
-        if frame::parse_priority(*five).depends_on == h.stream {
+        if frame::parse_priority(five).depends_on == h.stream {
             if known {
                 return self.stream_error(h.stream, ErrorCode::PROTOCOL_ERROR, h.kind, Rule::SelfDependency);
             }
@@ -1564,7 +1564,7 @@ impl<'a> Connection<'a> {
         let rise = i64::from(peak.saturating_sub(self.peer.initial_window_size));
         if delta != 0 || rise != 0 {
             for s in self.streams.iter_mut().filter(|s| s.state != State::Closed) {
-                if s.send_window.checked_add(rise).is_none_or(|w| w > i64::from(MAX_31)) {
+                if s.send_window.checked_add(rise).map_or(true, |w| w > i64::from(MAX_31)) {
                     return Err(fault(ErrorCode::FLOW_CONTROL_ERROR, Rule::WindowOverflow));
                 }
                 s.send_window = s.send_window.checked_add(delta)
@@ -1595,7 +1595,7 @@ impl<'a> Connection<'a> {
         if !h.stream.is_zero() {
             return Err(fault(ErrorCode::PROTOCOL_ERROR, Rule::StreamNotZero));
         }
-        let Some(&data) = payload.first_chunk::<8>().filter(|_| payload.len() == 8) else {
+        let Ok(data) = <[u8; 8]>::try_from(payload) else {
             return Err(fault(ErrorCode::FRAME_SIZE_ERROR, Rule::Length { len: h.len }));
         };
         if h.has(flags::ACK) {

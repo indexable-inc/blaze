@@ -170,19 +170,22 @@ impl AeadEngine {
     fn new(suite: CipherSuite, key_bytes: &[u8]) -> Option<Self> {
         match suite {
             CipherSuite::TlsAes128GcmSha256 => {
-                let mut k = *key_bytes.first_chunk::<AES128_KEY_LEN>()?;
+                let mut k = [0; AES128_KEY_LEN];
+                k.copy_from_slice(key_bytes.get(..AES128_KEY_LEN)?);
                 let engine = Self::Aes128(Aes128Gcm::new(k));
                 zeroize_bytes(&mut k);
                 Some(engine)
             }
             CipherSuite::TlsAes256GcmSha384 => {
-                let mut k = *key_bytes.first_chunk::<AES256_KEY_LEN>()?;
+                let mut k = [0; AES256_KEY_LEN];
+                k.copy_from_slice(key_bytes.get(..AES256_KEY_LEN)?);
                 let engine = Self::Aes256(Aes256Gcm::new(k));
                 zeroize_bytes(&mut k);
                 Some(engine)
             }
             CipherSuite::TlsChacha20Poly1305Sha256 => {
-                let mut k = *key_bytes.first_chunk::<CHACHA20_KEY_LEN>()?;
+                let mut k = [0; CHACHA20_KEY_LEN];
+                k.copy_from_slice(key_bytes.get(..CHACHA20_KEY_LEN)?);
                 let engine = Self::ChaCha20(ChaCha20Poly1305::new(k));
                 zeroize_bytes(&mut k);
                 Some(engine)

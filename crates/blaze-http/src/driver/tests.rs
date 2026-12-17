@@ -949,7 +949,7 @@ fn the_oracle_catches_a_wait_with_no_deadline() {
     for seed in 0..SERVED_SEEDS {
         let ended = silent_run(seed, Plant::NoDeadline);
         assert!(
-            ended.as_ref().is_none_or(|(when, _)| *when > TIMEOUT + SLACK),
+            ended.as_ref().map_or(true, |(when, _)| *when > TIMEOUT + SLACK),
             "seed {seed}: a wait with no deadline went unseen: {ended:?}"
         );
     }

@@ -1852,7 +1852,7 @@ impl<D: effects::Driver> Wire for Wired<'_, D> {
                 self.effects.push(Effect::RecvFrom { sock: self.sock, into, slots, tag });
                 self.receiving = true;
             }
-            if self.armed.is_none_or(|armed| armed > until) && until != Duration::MAX {
+            if self.armed.map_or(true, |armed| armed > until) && until != Duration::MAX {
                 if self.flying.len() >= MOST_EFFECTS {
                     self.failed = Some(error_in(
                         self.alloc, None, Step::Session, format_args!("too many HTTP/3 effects in flight"),

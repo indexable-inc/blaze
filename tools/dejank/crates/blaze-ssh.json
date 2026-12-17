@@ -52,6 +52,7 @@
     "BSH1 framing enforces incremental header validation, bounded buffering, exact payload consumption, and terminal codec errors (#3913).",
     "SSH config and known_hosts parsers bound Include depth/traversal, %h expansion, and run Unicode-safe linear-space glob matching (#3913).",
     "All production paths hold zero panics, zero direct indexing, zero narrowing casts, bounded fallible allocations, zero Stage-0 traps, and zero finite-enum wildcards (#4022, #4057).",
-    "H229 covers OpenSSH config and known_hosts plus BSH1 framing. This crate has no SSH transport KEX or AEAD layer."
+    "H229 covers OpenSSH config and known_hosts plus BSH1 framing. This crate has no SSH transport KEX or AEAD layer.",
+    "H276 static audit. Reviewed configuration, known hosts, BSH1 framing, allocator calls and simulation imports, including bstd test helpers. No signature mismatches or remaining listed Stage-0 calls found. No builds or tests ran."
   ]
 }

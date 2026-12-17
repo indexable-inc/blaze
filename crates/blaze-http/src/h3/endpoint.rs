@@ -1224,8 +1224,7 @@ impl<'a> Conn<'a> {
         if self.failed.is_some() {
             return;
         }
-        let reason = error.why.as_str();
-        let reason = reason.get(..reason.floor_char_boundary(256)).unwrap_or_default();
+        let reason = frame::reason_prefix(error.why.as_str(), 256);
         self.quic.close(cx.now, h3_code(h3), reason.as_bytes());
         self.end_sessions(&Closed::Failed(error.clone()), cx);
         self.end_requests(&error, cx);
@@ -2070,7 +2069,7 @@ impl<'a> Conn<'a> {
                             self.end_session(sid, Closed::Failed(error), cx);
                         }
                     } else if ty == frame::MAX_PUSH_ID
-                        && self.max_push_id.is_none_or(|before| value >= before)
+                        && self.max_push_id.map_or(true, |before| value >= before)
                     {
                         self.max_push_id = Some(value);
                     } else {

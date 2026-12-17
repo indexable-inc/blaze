@@ -142,7 +142,7 @@ pub fn encoded_len(input: &[u8]) -> usize {
         let Some(&len) = LENS.get(usize::from(byte)) else { return usize::MAX };
         bits += u128::from(len);
     }
-    usize::try_from(bits.div_ceil(8)).unwrap_or(usize::MAX)
+    usize::try_from(bits / 8 + u128::from(bits % 8 != 0)).unwrap_or(usize::MAX)
 }
 
 /// Appends `input` Huffman-coded to `out`, padded with the leading ones of EOS.

@@ -712,7 +712,7 @@ fn an_answer_acknowledged(plant: super::endpoint::Plant) -> Result<(), Why> {
     }
     let sent = pair.server_events.iter().position(|it| matches!(it, Event::StreamSent { stream: s } if *s == at));
     let acked = pair.server_events.iter().position(|it| matches!(it, Event::StreamAcked { stream: s } if *s == at));
-    if sent.is_none_or(|sent| acked.is_some_and(|acked| acked < sent)) {
+    if sent.map_or(true, |sent| acked.is_some_and(|acked| acked < sent)) {
         return Err(why(format_args!(
             "StreamAcked came before StreamSent: {:?}",
             pair.server_events

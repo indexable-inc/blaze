@@ -79,6 +79,15 @@
         "crates/blaze-tls/src/tests.rs",
         "crates/blaze-tls/src/x509.rs"
       ]
+    },
+    {
+      "lane": "H276",
+      "severity": "P1",
+      "summary": "Replace three Stage-0 key prefix reads in the record layer.",
+      "mechanism": "Copy bounded AES-128, AES-256 and ChaCha20 key prefixes into fixed arrays. Preserve short-key rejection and zeroization.",
+      "files": [
+        "crates/blaze-tls/src/record.rs"
+      ]
     }
   ],
   "open": [],
@@ -93,6 +102,7 @@
     "RFC 9001 §5.8 QUIC v1 Retry Integrity Tag AES-128-GCM compute/verify, RFC 8446 alert preservation, and strict QUIC ALPN/extension validation are wired and tested (#3957).",
     "Unconditional #![no_std] and #![forbid(unsafe_code)] with zero unsafe blocks and zero dependency on non-cryptographic blaze-rng (#3936, #3982).",
     "All production TLS, QUIC key-schedule, and X.509 modules hold zero panics/asserts, zero direct indexing, bounded HKDF/reassembly/chain limits, zero Stage-0 traps, and zero finite-enum wildcards (#4022, #4057).",
-    "H229 rejects exhausted record sequences without touching buffers and preserves inclusive certificate validity endpoints."
+    "H229 rejects exhausted record sequences without touching buffers and preserves inclusive certificate validity endpoints.",
+    "H276 static audit. Reviewed PQC, Ed25519 and SHA-256 calls. Repo-wide searches found no stale QuicPacketKeys sealing or packet_nonce callers. No signature mismatches or remaining listed Stage-0 calls found. No builds or tests ran."
   ]
 }

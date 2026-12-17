@@ -221,13 +221,12 @@ pub fn headers_payload(header: Header, payload: &[u8]) -> Result<(Option<Priorit
         return Err(Rule::Length { len: header.len });
     }
     let rest = unpad(header, payload)?;
-    let Some(five) = rest.first_chunk::<5>() else {
+    let [a, b, c, d, weight, fragment @ ..] = rest else {
         // The mandatory fields fit before removing padding, so the padding overlaps priority.
         let &pad = payload.first().ok_or(Rule::Length { len: header.len })?;
         return Err(Rule::Padding { pad, len: header.len });
     };
-    let fragment = rest.get(5..).ok_or(Rule::Length { len: header.len })?;
-    Ok((Some(parse_priority(*five)), fragment))
+    Ok((Some(parse_priority([*a, *b, *c, *d, *weight])), fragment))
 }
 
 /// One 6-byte SETTINGS entry (section 6.5.1).
@@ -239,10 +238,11 @@ pub struct SettingEntry {
 
 /// The entries of a SETTINGS payload whose length is a multiple of 6.
 pub fn settings_entries(payload: &[u8]) -> impl Iterator<Item = SettingEntry> + '_ {
-    let (entries, _) = payload.as_chunks::<6>();
-    entries.iter().map(|&[a, b, c, d, e, f]| SettingEntry {
-        id: u16::from_be_bytes([a, b]),
-        value: u32::from_be_bytes([c, d, e, f]),
+    payload.chunks_exact(6).map(|entry| {
+        let mut bytes = [0; 6];
+        bytes.copy_from_slice(entry);
+        let [a, b, c, d, e, f] = bytes;
+        SettingEntry { id: u16::from_be_bytes([a, b]), value: u32::from_be_bytes([c, d, e, f]) }
     })
 }
 
@@ -253,9 +253,10 @@ pub fn be32(payload: &[u8], at: usize) -> u32 {
 }
 
 pub(crate) fn checked_be32(payload: &[u8], at: usize) -> Result<u32, Rule> {
-    let word = payload.get(at..).and_then(|rest| rest.first_chunk::<4>())
-        .ok_or_else(|| Rule::Length { len: u32::try_from(payload.len()).unwrap_or(u32::MAX) })?;
-    Ok(u32::from_be_bytes(*word))
+    let Some(&[a, b, c, d, ..]) = payload.get(at..) else {
+        return Err(Rule::Length { len: u32::try_from(payload.len()).unwrap_or(u32::MAX) });
+    };
+    Ok(u32::from_be_bytes([a, b, c, d]))
 }
 
 /// Bytes to reserve before writing a whole block, including its initial frame even when empty.
@@ -264,7 +265,7 @@ pub(crate) fn framed_len(payload: usize, max_frame: usize) -> Result<usize, Allo
     if max_frame == 0 {
         return Err(overflow);
     }
-    let pieces = payload.div_ceil(max_frame).max(1);
+    let pieces = payload.saturating_sub(1) / max_frame + 1;
     pieces.checked_mul(HEADER_LEN).and_then(|headers| payload.checked_add(headers)).ok_or(overflow)
 }
 

@@ -149,7 +149,7 @@ impl<'a> PnSpace<'a> {
             self.recv_floor = end.saturating_add(1);
         }
         self.last_recv_reordered = self.largest_recv_pn.is_some_and(|prev| Some(pn) != prev.checked_add(1));
-        if self.largest_recv_pn.is_none_or(|prev| pn > prev) {
+        if self.largest_recv_pn.map_or(true, |prev| pn > prev) {
             self.largest_recv_pn = Some(pn);
             self.largest_recv_time = now;
         }
@@ -844,7 +844,7 @@ impl PhaseBounds {
     }
 
     fn record_previous(&mut self, pn: u64) -> bool {
-        if pn < self.previous_floor || self.current_min.is_none_or(|n| pn >= n) {
+        if pn < self.previous_floor || self.current_min.map_or(true, |n| pn >= n) {
             return false;
         }
         self.current_floor = self.current_floor.max(pn.saturating_add(1));
@@ -1482,7 +1482,7 @@ impl<'a> Connection<'a> {
             if let Some(t) = space.last_ack_eliciting_sent() {
                 let include_delay = space_idx == PnSpaceId::AppData as usize && self.handshake_confirmed;
                 if let Some(due) = t.checked_add(probe_delay(include_delay)) {
-                    if best.is_none_or(|(_, cur)| due < cur) {
+                    if best.map_or(true, |(_, cur)| due < cur) {
                         best = Some((space_idx, due));
                     }
                 }
@@ -2868,7 +2868,7 @@ impl<'a> Connection<'a> {
         }
         // RFC 9002 §7.3.2: enter NewReno congestion recovery at most once per RTT, only for in-flight loss.
         if largest_lost_sent_time.is_some_and(|lost_at| {
-            self.congestion_recovery_start.is_none_or(|start| lost_at > start)
+            self.congestion_recovery_start.map_or(true, |start| lost_at > start)
         }) {
             self.congestion_recovery_start = Some(now);
             self.ssthresh = self.cwnd.saturating_div(2).max(MIN_CWND).max(self.max_udp_payload.saturating_mul(2));
@@ -3507,7 +3507,7 @@ impl<'a> Connection<'a> {
                 stream_chunks: Vec::new_in(self.alloc),
                 controls: Vec::new_in(self.alloc),
             };
-            if self.spaces.get_mut(space_idx).is_none_or(|s| s.sent.try_insert(pn, packet).is_err()) {
+            if self.spaces.get_mut(space_idx).map_or(true, |s| s.sent.try_insert(pn, packet).is_err()) {
                 out.truncate(start);
                 self.close_transport(now, TransportErrorCode::INTERNAL_ERROR, b"packet history");
                 return None;
