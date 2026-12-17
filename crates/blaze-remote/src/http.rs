@@ -33,7 +33,7 @@ use blaze_http::{
     driver::{Fetched, Handle},
     mailbox,
 };
-use blaze_own::{Alloc, BTreeMap, EnvView, OsStr, SharedAlloc, String, Vec, format_in};
+use blaze_own::{Alloc, BTreeMap, DropWith, EnvView, OsStr, SharedAlloc, String, Vec, cap, format_in, replace_linear};
 
 use crate::{
     bucket::{Asked, Asks, Bucket, Cond, Counts, Failure, Misuse, Op, Replies, Reply, Ticket},
@@ -44,7 +44,7 @@ use crate::{
 };
 
 /// The most bytes an S3 answer that is not an object may be (XML of a multipart upload).
-pub const XML_MOST: u64 = s3::XML_MOST as u64;
+pub const XML_MOST: u64 = crate::wide(s3::XML_MOST);
 
 // The largest object read whole is a plain segment. A response must also
 // fit a single allocation on the target.
@@ -110,7 +110,7 @@ pub fn anonymous(op: &Op<'_>) -> bool {
 /// ObjectName::cut is for diagnostics and can contain unvalidated text.
 pub(crate) fn valid_request(op: &Op<'_>) -> bool {
     let name = op.name();
-    if name.is_cut() || !crate::name::valid_object(name) || op.receives().max(op.sends()) > OBJECT_MOST.min(isize::MAX as u64) {
+    if name.is_cut() || !crate::name::valid_object(name) || op.receives().max(op.sends()) > OBJECT_MOST.min(crate::wide(usize::MAX >> 1)) {
         return false;
     }
     let valid_cond = |cond: &Cond<'_>| match cond {
@@ -175,30 +175,35 @@ impl core::error::Error for Unsigned {}
 /// The request for `op` at `unix_s`, in `alloc` (the client's), and how to read its answer;
 /// `scratch` holds the signing's own text. Why not, naming the settings missing.
 pub fn request<'s>(access: &Access<'_>, op: &Op<'_>, unix_s: u64, scratch: Alloc<'_>, alloc: SharedAlloc<'s>) -> Result<(Request<'s>, Want), Unsigned> {
+    prepare(access, op, unix_s, scratch, alloc).map_err(|(unsigned, _detail)| unsigned)
+}
+
+// Keep the S3 diagnostic for the driver. The public Unsigned type only records missing settings.
+fn prepare<'s>(access: &Access<'_>, op: &Op<'_>, unix_s: u64, scratch: Alloc<'_>, alloc: SharedAlloc<'s>) -> Result<(Request<'s>, Want), (Unsigned, Option<&'static str>)> {
     let anonymous = anonymous(op);
     let invalid = Unsigned { object: *op.name(), no_endpoint: false, no_bucket: false, no_credentials: false, anonymous };
     if !valid_request(op) {
-        return Err(invalid);
+        return Err((invalid, None));
     }
     if let (true, Some(public_url)) = (anonymous, &access.public_url) {
-        let url = s3::public(public_url, op.name(), scratch).map_err(|_| invalid)?;
+        let url = s3::public(public_url, op.name(), scratch).map_err(|why| (invalid, Some(why)))?;
         let (method, want, most, range) = match *op {
             Op::Get { range: Some((at, len)), most, .. } => (Method::Get, Want::Get { ranged: true }, most.min(len), Some(range_of(at, len))),
             Op::Get { most, .. } => (Method::Get, Want::Get { ranged: false }, most, None),
             Op::Head { .. } => (Method::Head, Want::Head, 0, None),
-            Op::Put { .. } | Op::Begin { .. } | Op::Part { .. } | Op::Finish { .. } => return Err(invalid),
+            Op::Put { .. } | Op::Begin { .. } | Op::Part { .. } | Op::Finish { .. } => return Err((invalid, None)),
         };
         let request = Request { method, url: String::from_str_in(&url, alloc), headers: Vec::new_in(alloc), body: Vec::new_in(alloc), gzip: false, most, https_only: true, range };
         return Ok((request, want));
     }
     let (Some(endpoint), Some(bucket), Some(credentials)) = (&access.endpoint, &access.bucket, &access.credentials) else {
-        return Err(Unsigned {
+        return Err((Unsigned {
             object: *op.name(),
             no_endpoint: access.endpoint.is_none(),
             no_bucket: access.bucket.is_none(),
             no_credentials: access.credentials.is_none(),
             anonymous,
-        });
+        }, None));
     };
     let name: &str = op.name();
     let sign = |method: &str, query: &[(&str, &str)], extra: &[(&str, &str)], body: &[u8]| s3::sign(method, endpoint, bucket, name, query, extra, body, credentials, unix_s, scratch);
@@ -224,7 +229,7 @@ pub fn request<'s>(access: &Access<'_>, op: &Op<'_>, unix_s: u64, scratch: Alloc
             (Method::Post, Want::Finish, XML_MOST, sign("POST", &[("uploadId", upload.as_str())], cond_header(cond).as_slice(), &xml), Vec::from_slice_in(&xml, alloc))
         }
     };
-    let signed = signed.map_err(|_| invalid)?;
+    let signed = signed.map_err(|why| (invalid, Some(why)))?;
     // The client writes `Host` and `Range` itself, from the URL and the typed range; the signed
     // values are the same bytes (`bytes=a-b`), so the signature holds.
     let mut headers = Vec::with_capacity_in(signed.headers.len(), alloc);
@@ -258,7 +263,7 @@ pub(crate) fn reply_for<'a, H: AsRef<str>>(
         Want::Head => 0,
         Want::Put | Want::Begin | Want::Part | Want::Finish => XML_MOST,
     };
-    if body.len() as u64 > most || headers.len() > 128 {
+    if crate::wide(body.len()) > most || headers.len() > 128 {
         return Reply::Failed { why: format_in!(alloc, "{object}: oversized response") };
     }
     let mut remaining = 64 * 1024usize;
@@ -293,7 +298,7 @@ pub(crate) fn reply_for<'a, H: AsRef<str>>(
     if status == 206 && !valid_range(range, content_range, body.len()) {
         return Reply::Failed { why: format_in!(alloc, "{object}: invalid Content-Range") };
     }
-    if matches!(status, 200 | 206) && want != Want::Head && length.is_some_and(|n| n != body.len() as u64) {
+    if matches!(status, 200 | 206) && want != Want::Head && length.is_some_and(|n| n != crate::wide(body.len())) {
         return Reply::Failed { why: format_in!(alloc, "{object}: body disagrees with Content-Length") };
     }
     match (want, status) {
@@ -324,7 +329,7 @@ pub(crate) fn valid_range(range: Option<(u64, u64)>, field: Option<&str>, got: u
     let Some((span, total)) = field.strip_prefix("bytes ").and_then(|s| s.split_once('/')) else { return false };
     let Some((first, last)) = span.split_once('-') else { return false };
     let Ok(at) = first.parse::<u64>() else { return false };
-    let len = got as u64;
+    let len = crate::wide(got);
     if range.is_some_and(|asked| asked != (at, len)) {
         return false;
     }
@@ -372,7 +377,7 @@ pub struct HttpBucket<'a, 'c> {
     asked: BTreeMap<u64, (Ticket, ObjectName, Want, u64, Option<(u64, u64)>), Alloc<'a>>,
     next_key: u64,
     /// Replies made without asking (a request that could not be made), for the next wait.
-    ready: Replies<'a>,
+    ready: cap::Vec<(Ticket, String<Alloc<'a>>)>,
     in_flight: usize,
     counts: Counts,
 }
@@ -424,10 +429,16 @@ impl<'a, 'c> HttpBucket<'a, 'c> {
             answers,
             asked: BTreeMap::new_in(alloc),
             next_key: 0,
-            ready: Vec::new_in(alloc),
+            ready: cap::Vec::new(),
             in_flight: 0,
             counts: Counts::default(),
         })
+    }
+}
+
+impl Drop for HttpBucket<'_, '_> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.ready, cap::Vec::new()).drop_with(self.alloc);
     }
 }
 
@@ -444,12 +455,19 @@ impl<'a> Bucket<'a> for HttpBucket<'a, '_> {
             self.counts.requests = self.counts.requests.saturating_add(1);
             self.counts.sent = self.counts.sent.saturating_add(op.sends());
             let object = *op.name();
-            match request(&self.access, &op, unix_s, self.alloc, self.shared) {
-                Err(why) => self.ready.push((ticket, Reply::Failed { why: format_in!(self.alloc, "{why}") })),
+            match prepare(&self.access, &op, unix_s, self.alloc, self.shared) {
+                Err((why, detail)) => {
+                    let message = match detail {
+                        Some(reason) => format_in!(self.alloc, "{object}: {reason}"),
+                        None => format_in!(self.alloc, "{why}"),
+                    };
+                    with alloc = self.alloc { self.ready.push((ticket, message)); };
+                }
                 Ok((req, want)) => {
                     let key = self.next_key;
                     let Some(next) = key.checked_add(1) else {
-                        self.ready.push((ticket, Reply::Failed { why: format_in!(self.alloc, "{object}: HTTP request keys exhausted") }));
+                        let message = format_in!(self.alloc, "{object}: HTTP request keys exhausted");
+                        with alloc = self.alloc { self.ready.push((ticket, message)); };
                         continue;
                     };
                     self.next_key = next;
@@ -497,7 +515,11 @@ impl<'a> Bucket<'a> for HttpBucket<'a, '_> {
 impl<'a> HttpBucket<'a, '_> {
     /// Adds every answer ready to `out`, and counts what `out` holds as taken.
     fn taken(&mut self, out: &mut Replies<'a>) {
-        out.append(&mut self.ready);
+        out.reserve(self.ready.len());
+        self.ready.as_mut_slice().reverse();
+        while let Some((ticket, why)) = self.ready.pop() {
+            out.push((ticket, Reply::Failed { why }));
+        }
         // `Err` is nothing more ready (every sender gone cannot be while this holds one).
         while let Ok((key, answer)) = self.answers.try_recv() {
             self.answered(key, &answer, out);
@@ -505,7 +527,7 @@ impl<'a> HttpBucket<'a, '_> {
         self.in_flight -= out.len();
         for (_, reply) in out.iter() {
             if let Reply::Got { bytes, .. } = reply {
-                self.counts.received = self.counts.received.saturating_add(bytes.len() as u64);
+                self.counts.received = self.counts.received.saturating_add(crate::wide(bytes.len()));
             }
         }
     }
@@ -571,7 +593,7 @@ impl core::error::Error for TicketsError<'_> {}
 /// file's bytes while they are read.
 pub fn load_tickets<'d, 's>(dir: &'d std::path::Path, now_unix_s: u64, scratch: Alloc<'_>, alloc: SharedAlloc<'s>) -> Result<Vec<blaze_http::h3::Ticket<'s>, SharedAlloc<'s>>, TicketsError<'d>> {
     let at = Place { dir, file: http3::TICKETS_FILE };
-    let file = match read_whole(as_path(&joined(dir, http3::TICKETS_FILE, scratch)), http3::TICKETS_FILE_MOST as u64, scratch) {
+    let file = match read_whole(as_path(&joined(dir, http3::TICKETS_FILE, scratch)), crate::wide(http3::TICKETS_FILE_MOST), scratch) {
         Err(why) => return Err(TicketsError::Read { at, why }),
         Ok(None) => return Ok(Vec::new_in(alloc)),
         Ok(Some(file)) => file,

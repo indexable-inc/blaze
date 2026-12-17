@@ -15,7 +15,7 @@
 #![blaze::sans_io]
 
 use blaze_git_fetch::Oid;
-use blaze_own::{Alloc, String, Vec};
+use blaze_own::{Alloc, DropWith, LinearGuard, String, Vec, cap::Vec as CapVec};
 use blaze_text::{Put, Show, Writes as _};
 
 use crate::pack::{Mode, PackRefused, PackView};
@@ -91,7 +91,7 @@ impl Show for SubmoduleRefused<'_> {
                 out.str("the submodule `").str(path).str("` has a URL that is not an https repository URL (no credentials, query or `..` past the host)");
             }
             SubmoduleRefused::TooMany => {
-                out.str("more than ").int(MOST_SUBMODULES as u64).str(" submodules");
+                out.str("more than ").int(MOST_SUBMODULES).str(" submodules");
             }
         };
     }
@@ -114,8 +114,14 @@ pub fn submodules<'v, 'a>(view: &PackView<'v>, parent: &str, alloc: Alloc<'a>) -
         return Err(SubmoduleRefused::TooLarge { bytes: file.raw_len });
     }
     let bytes = file.read_in(alloc).map_err(SubmoduleRefused::Gitmodules)?;
-    let text = core::str::from_utf8(bytes.as_slice()).map_err(|_| SubmoduleRefused::NotUtf8)?;
-    let mut entries = gitmodules(text, alloc)?;
+    // NotUtf8 is the dedicated public refusal for a malformed .gitmodules file.
+    let Ok(text) = core::str::from_utf8(bytes.as_slice()) else {
+        return Err(SubmoduleRefused::NotUtf8);
+    };
+    let mut entries = LinearGuard::new(CapVec::new(), move |v: CapVec<(&str, &str)>| v.drop_with(alloc));
+    read_gitmodules(text, |pair| {
+        with alloc = alloc { entries.try_push(pair) }.map_err(|e| SubmoduleRefused::Gitmodules(PackRefused::Alloc(e.why)))
+    })?;
     // Index the declarations once. Only paths with a gitlink participate in resolution.
     entries.as_mut_slice().sort_unstable_by(|a, b| a.0.cmp(b.0));
     let entries = entries.as_slice();
@@ -134,7 +140,8 @@ pub fn submodules<'v, 'a>(view: &PackView<'v>, parent: &str, alloc: Alloc<'a>) -
         if out.len() == MOST_SUBMODULES {
             return Err(SubmoduleRefused::TooMany);
         }
-        out.push(Submodule { path, commit, url });
+        out.try_push(Submodule { path, commit, url })
+            .map_err(|e| SubmoduleRefused::Gitmodules(PackRefused::Alloc(e.why)))?;
     }
     Ok(out)
 }
@@ -143,17 +150,25 @@ pub fn submodules<'v, 'a>(view: &PackView<'v>, parent: &str, alloc: Alloc<'a>) -
 /// (git-config's form, the subset `.gitmodules` uses: sections, `key = value`, `#`/`;`
 /// comments, a value in double quotes); a key of another section, or another key, is not read.
 pub fn gitmodules<'t, 'a>(text: &'t str, alloc: Alloc<'a>) -> Result<Vec<(&'t str, &'t str), Alloc<'a>>, SubmoduleRefused<'static>> {
-    /// A submodule section's pair, when it gave both.
-    fn close<'t, 'a>(section: Option<(Option<&'t str>, Option<&'t str>)>, out: &mut Vec<(&'t str, &'t str), Alloc<'a>>) {
+    let mut out = Vec::new_in(alloc);
+    read_gitmodules(text, |pair| out.try_push(pair).map_err(|e| SubmoduleRefused::Gitmodules(PackRefused::Alloc(e.why))))?;
+    Ok(out)
+}
+
+fn read_gitmodules<'t>(
+    text: &'t str,
+    mut emit: impl FnMut((&'t str, &'t str)) -> Result<(), SubmoduleRefused<'static>>,
+) -> Result<(), SubmoduleRefused<'static>> {
+    let mut close = |section: Option<(Option<&'t str>, Option<&'t str>)>| {
         if let Some((Some(path), Some(url))) = section {
-            out.push((path, url));
+            emit((path, url))?;
         }
-    }
+        Ok(())
+    };
     let bytes = u64::try_from(text.len()).unwrap_or(u64::MAX);
     if bytes > MOST_GITMODULES {
         return Err(SubmoduleRefused::TooLarge { bytes });
     }
-    let mut out = Vec::new_in(alloc);
     // In a submodule section: the path and the url it gave so far.
     let mut section: Option<(Option<&'t str>, Option<&'t str>)> = None;
     for (at, raw) in text.split('\n').enumerate() {
@@ -166,7 +181,7 @@ pub fn gitmodules<'t, 'a>(text: &'t str, alloc: Alloc<'a>) -> Result<Vec<(&'t st
         if let Some(head) = raw.strip_prefix('[') {
             let head = uncommented(head).ok_or(bad.clone())?;
             let head = head.strip_suffix(']').ok_or(bad.clone())?.trim();
-            close(section.take(), &mut out);
+            close(section.take())?;
             if let Some(name) = head.strip_prefix("submodule") {
                 let name = name.trim().strip_prefix('"').and_then(|s| s.strip_suffix('"')).ok_or(bad.clone())?;
                 if name.contains(['"', '\\']) {
@@ -195,8 +210,7 @@ pub fn gitmodules<'t, 'a>(text: &'t str, alloc: Alloc<'a>) -> Result<Vec<(&'t st
             return Err(bad);
         }
     }
-    close(section.take(), &mut out);
-    Ok(out)
+    close(section.take())
 }
 
 /// `text` up to a `#` or `;` comment outside double quotes; `None` for an unclosed quote.

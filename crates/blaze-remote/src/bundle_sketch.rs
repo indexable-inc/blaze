@@ -8,15 +8,17 @@
 
 use blaze_cas::iblt::{Error, batch_len};
 use blaze_ids::crc32c::crc32c;
-use blaze_own::{Alloc, Vec};
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap};
 
 use crate::bundle::SEGMENTS_MOST;
-use crate::rlnc::{Decoder, Packet, Progress, Shape};
+use crate::rlnc::{self, Decoder, Packet, Progress, Shape};
 
 #[cfg(feature = "sign")]
 use blaze_cas::iblt::{Encoder, encode_batch};
 #[cfg(feature = "sign")]
-use crate::rlnc::{self, PacketBuffer, RecodeBuffer};
+use blaze_own::Vec;
+#[cfg(feature = "sign")]
+use crate::rlnc::{PacketBuffer, RecodeBuffer};
 
 const SOURCES: usize = 8;
 const WIDTH: usize = 1024;
@@ -31,6 +33,20 @@ struct Group {
     shape: Shape,
 }
 
+fn coding_error(cause: rlnc::Error) -> Error {
+    match cause {
+        rlnc::Error::Shape | rlnc::Error::Wire => Error::Frame,
+        rlnc::Error::Inconsistent => Error::Corrupt,
+        rlnc::Error::Capacity => Error::Capacity,
+    }
+}
+
+fn capacity(cause: AllocFailure) -> Error {
+    match cause {
+        AllocFailure::CapacityOverflow { .. } | AllocFailure::Refused { .. } => Error::Capacity,
+    }
+}
+
 impl Group {
     fn new(len: usize) -> Result<Self, Error> {
         if len == 0 || len > GROUP_BYTES {
@@ -39,10 +55,10 @@ impl Group {
         // The group is nonempty, so count its last byte's slot plus one.
         let count = (len - 1) / WIDTH + 1;
         let width = (len - 1) / count + 1;
-        let shape = Shape::new(
-            u16::try_from(count).map_err(|_| Error::Frame)?,
-            u16::try_from(width).map_err(|_| Error::Frame)?,
-        ).map_err(|_| Error::Frame)?;
+        let (Ok(sources), Ok(span)) = (u16::try_from(count), u16::try_from(width)) else {
+            return Err(Error::Frame);
+        };
+        let shape = Shape::new(sources, span).map_err(coding_error)?;
         Ok(Self { count, width, shape })
     }
 
@@ -82,21 +98,21 @@ pub(crate) fn encode_frame(batch: &[u8], out: &mut Vec<u8, Alloc<'_>>) -> Result
         let source = padded.get_mut(..group.count * group.width).ok_or(Error::Frame)?;
         source.get_mut(..bytes.len()).ok_or(Error::Frame)?.copy_from_slice(bytes);
         source.get_mut(bytes.len()..).ok_or(Error::Frame)?.fill(0);
-        let encoder = rlnc::Encoder::new(group.shape, source).map_err(|_| Error::Frame)?;
+        let encoder = rlnc::Encoder::new(group.shape, source).map_err(coding_error)?;
         let parity = rlnc::recode(group.shape, encoder.systematics().map(|packet| (1, packet)), RecodeBuffer {
             output: PacketBuffer {
                 row: row.get_mut(..group.count).ok_or(Error::Frame)?,
                 payload: payload.get_mut(..group.width).ok_or(Error::Frame)?,
             },
             expanded: expanded.get_mut(..group.count).ok_or(Error::Frame)?,
-        }).map_err(|_| Error::Frame)?;
+        }).map_err(coding_error)?;
         for (packet, slot) in encoder.systematics().chain(core::iter::once(parity)).zip(group.slots()) {
-            out.try_reserve(slot).map_err(|_| Error::Capacity)?;
+            out.try_reserve(slot).map_err(capacity)?;
             let start = out.len();
             let end = start.checked_add(packet.wire_len()).ok_or(Error::Capacity)?;
             out.resize(end, 0);
             let wire = out.as_mut_slice().get_mut(start..).ok_or(Error::Frame)?;
-            packet.encode(wire).map_err(|_| Error::Frame)?;
+            packet.encode(wire).map_err(coding_error)?;
             let checksum = crc32c(wire);
             out.extend_from_slice(&checksum.to_le_bytes());
         }
@@ -104,15 +120,22 @@ pub(crate) fn encode_frame(batch: &[u8], out: &mut Vec<u8, Alloc<'_>>) -> Result
     Ok(())
 }
 
-pub(crate) fn decode_frame<'a>(mut bytes: &[u8], symbols: usize, alloc: Alloc<'a>) -> Result<Vec<u8, Alloc<'a>>, Error> {
+pub(crate) fn decode_frame<'a>(
+    mut bytes: &[u8],
+    symbols: usize,
+    alloc: Alloc<'a>,
+) -> Result<LinearGuard<cap::Vec<u8>, impl FnOnce(cap::Vec<u8>) + 'a>, Error> {
     let len = batch_len(symbols)?;
     if bytes.len() != frame_len(symbols)? {
         return Err(Error::Frame);
     }
-    let mut batch = Vec::try_with_capacity_in(len, alloc).map_err(|_| Error::Capacity)?;
+    let mut batch = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<u8>| v.drop_with(alloc));
+    with alloc = alloc {
+        batch.try_reserve_exact(len).map_err(capacity)?;
+    }
     for start in (0..len).step_by(GROUP_BYTES) {
         let group = Group::new((len - start).min(GROUP_BYTES))?;
-        let mut decoder = Decoder::new(group.shape, alloc).map_err(|_| Error::Capacity)?;
+        let mut decoder = Decoder::new(group.shape, alloc).map_err(coding_error)?;
         let mut complete = false;
         for slot_len in group.slots() {
             let slot = bytes.get(..slot_len).ok_or(Error::Frame)?;
@@ -126,12 +149,14 @@ pub(crate) fn decode_frame<'a>(mut bytes: &[u8], symbols: usize, alloc: Alloc<'a
             if crc32c(wire).to_le_bytes().as_slice() != checksum {
                 continue;
             }
-            let packet = Packet::decode(group.shape, wire).map_err(|_| Error::Frame)?;
-            complete = decoder.push(packet).map_err(|_| Error::Frame)? == Progress::Complete;
+            let packet = Packet::decode(group.shape, wire).map_err(coding_error)?;
+            complete = decoder.push(packet).map_err(coding_error)? == Progress::Complete;
         }
         let data = decoder.recovered().ok_or(Error::Incomplete)?;
         let take = data.len().min(len - batch.len());
-        batch.extend_from_slice(data.get(..take).ok_or(Error::Frame)?);
+        with alloc = alloc {
+            batch.extend_from_slice(data.get(..take).ok_or(Error::Frame)?);
+        }
     }
     if !bytes.is_empty() || batch.len() != len {
         return Err(Error::Frame);
@@ -156,18 +181,20 @@ pub(crate) fn encode<'a>(keys: &[[u8; 32]], segments: usize, alloc: Alloc<'a>) -
     }
     let mut encoder = Encoder::new(keys, alloc)?;
     let mut bytes = Vec::new_in(alloc);
-    let mut frame = Vec::new_in(alloc);
+    let mut frame = LinearGuard::new(cap::Vec::new(), |v: cap::Vec<blaze_cas::iblt::CodedSymbol>| v.drop_with(alloc));
     let mut batch = Vec::new_in(alloc);
     let mut at = 0;
     while at < symbol_limit(segments) {
         let count = frame_symbols(at);
         frame.clear();
-        frame.try_reserve(count).map_err(|_| Error::Capacity)?;
-        for _ in 0..count {
-            frame.push(encoder.next_symbol()?);
+        with alloc = alloc {
+            frame.try_reserve(count).map_err(capacity)?;
+            for _ in 0..count {
+                frame.push(encoder.next_symbol()?);
+            }
         }
         batch.clear();
-        encode_batch(&frame, &mut batch)?;
+        encode_batch(frame.as_slice(), &mut batch)?;
         encode_frame(&batch, &mut bytes)?;
         at += count;
     }

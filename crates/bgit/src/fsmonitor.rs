@@ -28,7 +28,7 @@ use blaze_git::{
     guarded::{Scratch, Text},
 };
 use blaze_git_fetch::{Kind as ObjectKind, Oid, oid_of};
-use blaze_own::Alloc;
+use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec as CapVec};
 
 use crate::{
     disk::worktree_target,
@@ -599,16 +599,17 @@ impl RepoMonitor {
     }
 
     fn index_for_sig<'a>(
-        &mut self,
+        cached_index: &'a mut Option<CachedIndex>,
+        root: &Path,
         sig: FileSig,
-        alloc: Alloc<'a>,
-    ) -> io::Result<&BTreeMap<String, WritableIndexEntry>> {
-        let fresh = self.cached_index.as_ref().is_some_and(|ci| ci.sig == sig);
+        alloc: Alloc<'_>,
+    ) -> io::Result<&'a BTreeMap<String, WritableIndexEntry>> {
+        let fresh = cached_index.as_ref().is_some_and(|ci| ci.sig == sig);
         if !fresh {
-            let entries = load_index(&self.root, alloc)?;
-            self.cached_index = Some(CachedIndex { sig, entries });
+            let entries = load_index(root, alloc)?;
+            *cached_index = Some(CachedIndex { sig, entries });
         }
-        self.cached_index.as_ref().map(|ci| &ci.entries)
+        cached_index.as_ref().map(|ci| &ci.entries)
             .ok_or_else(|| io::Error::other("missing fsmonitor index after load"))
     }
 }
@@ -711,11 +712,11 @@ pub(crate) fn begin_full_scan(repo_root: &Path) -> io::Result<Option<u64>> {
 // ============================================================================
 
 /// Result of querying the in-process FSEvents monitor for `bgit diff` (Worktree vs Index).
-pub(crate) enum DiffFastPath {
+pub(crate) enum DiffFastPath<'a> {
     /// Clean working tree — 0 files dirty, 0 index parsing needed!
     Clean,
     /// Only these specific tracked entries could possibly be dirty (O(K) instead of O(N)).
-    Candidates(Vec<WritableIndexEntry>),
+    Candidates(Scratch<'a, WritableIndexEntry>),
 }
 
 /// Attempts an O(dirty) `bgit diff` candidate lookup using the active FSEvents watch.
@@ -727,7 +728,7 @@ pub(crate) enum DiffFastPath {
 pub(crate) fn try_diff_candidates<'a>(
     repo_root: &Path,
     alloc: Alloc<'a>,
-) -> io::Result<Option<DiffFastPath>> {
+) -> io::Result<Option<DiffFastPath<'a>>> {
     let Some(watch) = get_watch(repo_root)? else {
         return Ok(None);
     };
@@ -737,27 +738,25 @@ pub(crate) fn try_diff_candidates<'a>(
     let Some(cur_sig) = file_sig(&index_path_for(repo_root)?)? else {
         return Ok(None);
     };
-    let candidates: Vec<String> = {
-        let Some(base) = mon.diff_baseline.as_mut() else {
-            return Ok(None);
-        };
-        if base.needs_full || base.index_sig != cur_sig {
-            return Ok(None);
-        }
-        if base.known_dirty.is_empty() && base.pending_paths.is_empty() {
-            return Ok(Some(DiffFastPath::Clean));
-        }
-        // Keep candidates dirty until the caller successfully checks them. A failed
-        // index read or interrupted diff must never consume the last event for a file.
-        base.known_dirty.append(&mut base.pending_paths);
-        base.known_dirty.iter().cloned().collect()
+    let RepoMonitor { root, cached_index, diff_baseline, .. } = &mut *mon;
+    let Some(base) = diff_baseline.as_mut() else {
+        return Ok(None);
     };
+    if base.needs_full || base.index_sig != cur_sig {
+        return Ok(None);
+    }
+    if base.known_dirty.is_empty() && base.pending_paths.is_empty() {
+        return Ok(Some(DiffFastPath::Clean));
+    }
+    // Keep candidates dirty until the caller successfully checks them. A failed
+    // index read or interrupted diff must never consume the last event for a file.
+    base.known_dirty.append(&mut base.pending_paths);
 
-    let idx = mon.index_for_sig(cur_sig, alloc)?;
-    let mut entries = Vec::with_capacity(candidates.len());
-    for p in &candidates {
+    let idx = RepoMonitor::index_for_sig(cached_index, root, cur_sig, alloc)?;
+    let mut entries = Scratch::with_capacity_in(base.known_dirty.len(), alloc);
+    for p in &base.known_dirty {
         if let Some(e) = idx.get(p) {
-            entries.push(e.clone());
+            entries.push_in(e.clone());
         } else {
             // Directory renames and removals can arrive as a single parent event.
             let prefix = format!("{p}/");
@@ -767,9 +766,7 @@ pub(crate) fn try_diff_candidates<'a>(
         }
     }
     if entries.is_empty() {
-        if let Some(base) = mon.diff_baseline.as_mut() {
-            base.known_dirty.clear();
-        }
+        base.known_dirty.clear();
         return Ok(Some(DiffFastPath::Clean));
     }
     Ok(Some(DiffFastPath::Candidates(entries)))
@@ -893,30 +890,27 @@ pub(crate) fn try_cached_status<'a>(
     let cur_stamp = compute_meta_stamp(git_dir, common_dir, bgit_dir)?;
 
     // First check whether the baseline is valid and compatible with `opts`.
-    let (pending, can_patch_incremental) = {
-        let Some(base) = mon.status_baseline.as_ref() else {
-            return Ok(None);
-        };
-        if base.needs_full || base.meta_stamp != cur_stamp {
-            return Ok(None);
-        }
-        let mut available = base.opts;
-        if available.detail == Detail::Full {
-            available.detail = opts.detail;
-        }
-        if available != opts {
-            return Ok(None);
-        }
-        if base.pending_paths.is_empty() {
-            return Ok(Some(base.snapshot.materialize(opts.detail == Detail::Full, alloc)));
-        }
-        let can_inc = base.opts.detail == Detail::Full
-            && base.pending_paths.len() <= MAX_INCREMENTAL_PATHS
-            && !base.snapshot.truncated.untracked_capped;
-        (base.pending_paths.iter().cloned().collect::<Vec<_>>(), can_inc)
+    let RepoMonitor { root, cached_index, status_baseline, .. } = &mut *mon;
+    let Some(base) = status_baseline.as_mut() else {
+        return Ok(None);
     };
-
-    if !can_patch_incremental {
+    if base.needs_full || base.meta_stamp != cur_stamp {
+        return Ok(None);
+    }
+    let mut available = base.opts;
+    if available.detail == Detail::Full {
+        available.detail = opts.detail;
+    }
+    if available != opts {
+        return Ok(None);
+    }
+    if base.pending_paths.is_empty() {
+        return Ok(Some(base.snapshot.materialize(opts.detail == Detail::Full, alloc)));
+    }
+    if base.opts.detail != Detail::Full
+        || base.pending_paths.len() > MAX_INCREMENTAL_PATHS
+        || base.snapshot.truncated.untracked_capped
+    {
         return Ok(None);
     }
 
@@ -926,33 +920,29 @@ pub(crate) fn try_cached_status<'a>(
     let Some(index_sig) = cur_stamp.index_sig else {
         return Ok(None);
     };
-    let root = mon.root.clone();
-    let updates: Vec<(String, FileStatus)> = {
-        let idx = mon.index_for_sig(index_sig, alloc)?;
-        let mut ups = Vec::with_capacity(pending.len());
-        for p in &pending {
-            let Some(entry) = idx.get(p) else {
-                // Newly created untracked file or directory -> full scan.
-                return Ok(None);
-            };
-            // Ask the full machine to apply core.filemode and to walk any
-            // directory replacing a file (it may contain untracked children).
-            if requires_full_scan(&worktree_target(&root, p)?, entry.mode)? {
-                return Ok(None);
-            }
-            let st = check_tracked_worktree_status(&root, entry)?;
-            ups.push((p.clone(), st));
+    let idx = RepoMonitor::index_for_sig(cached_index, root, index_sig, alloc)?;
+    let mut updates = LinearGuard::new(
+        with alloc = alloc { CapVec::with_capacity(base.pending_paths.len()) },
+        move |v| v.drop_with(alloc),
+    );
+    for p in &base.pending_paths {
+        let Some(entry) = idx.get(p) else {
+            // Newly created untracked file or directory -> full scan.
+            return Ok(None);
+        };
+        // Ask the full machine to apply core.filemode and to walk any
+        // directory replacing a file (it may contain untracked children).
+        if requires_full_scan(&worktree_target(root, p)?, entry.mode)? {
+            return Ok(None);
         }
-        ups
-    };
+        let st = check_tracked_worktree_status(root, entry)?;
+        with alloc = alloc { updates.push(st); }
+    }
 
-    let Some(base) = mon.status_baseline.as_mut() else {
-        return Ok(None);
-    };
     // Both the full snapshot and the pending BTreeSet use bytewise path order.
     // Validate before touching the snapshot, then merge in a single pass.
     let old = &mut base.snapshot.entries;
-    if updates.iter().any(|(path, _)| {
+    if base.pending_paths.iter().any(|path| {
         old.binary_search_by(|e| e.path.cmp(path))
             .is_ok_and(|i| old.get(i).map_or(true, |entry| entry.unmerged))
     }) {
@@ -960,7 +950,7 @@ pub(crate) fn try_cached_status<'a>(
     }
     let mut merged = Vec::with_capacity(old.len() + updates.len());
     let mut prior = old.drain(..).peekable();
-    for (path, worktree) in updates {
+    for (path, &worktree) in core::mem::take(&mut base.pending_paths).into_iter().zip(updates.iter()) {
         while let Some(entry) = prior.next_if(|e| e.path < path) {
             merged.push(entry);
         }
@@ -972,7 +962,6 @@ pub(crate) fn try_cached_status<'a>(
     merged.extend(prior);
     *old = merged;
     base.snapshot.recompute_summaries();
-    base.pending_paths.clear();
 
     Ok(Some(base.snapshot.materialize(opts.detail == Detail::Full, alloc)))
 }

@@ -110,7 +110,7 @@ mod lay {
     use blaze_keyed::exec::RecordRef;
     use blaze_keyed::kind::Tag;
     use blaze_keyed::store::StoreError;
-    use blaze_own::{Alloc, Vec};
+    use blaze_own::{Alloc, DropWith, LinearGuard, Vec, cap};
 
     use super::{Class, Publishable, publishable};
     use crate::read::form::{COUNT_MOST, PAGE_ENTRIES_MOST, ROWS_MOST};
@@ -196,16 +196,19 @@ mod lay {
         if !(1..=PAGE_ENTRIES_MOST).contains(&layout.page_entries) {
             return Err(LayOutError::Layout { what: "entries a page", value: u64::from(layout.page_entries) });
         }
-        if candidates.len() as u64 > u64::from(COUNT_MOST) {
-            return Err(LayOutError::TooMany { records: candidates.len() as u64 });
+        if crate::wide(candidates.len()) > u64::from(COUNT_MOST) {
+            return Err(LayOutError::TooMany { records: crate::wide(candidates.len()) });
         }
         // 1. Kept by the proof alone.
-        let mut kept: Vec<(&Candidate<'_>, Publishable), Alloc<'_>> = Vec::with_capacity_in(candidates.len(), alloc);
+        let mut kept = LinearGuard::new(cap::Vec::<(&Candidate<'_>, Publishable)>::new(), |v| v.drop_with(alloc));
         let mut left_out = 0u32;
-        for candidate in candidates {
-            match publishable(candidate.namespace, candidate.class) {
-                Ok(proof) => kept.push((candidate, proof)),
-                Err(_) => left_out += 1,
+        with alloc = alloc {
+            kept.reserve_exact(candidates.len());
+            for candidate in candidates {
+                match publishable(candidate.namespace, candidate.class) {
+                    Ok(proof) => kept.push((candidate, proof)),
+                    Err(_) => left_out += 1,
+                }
             }
         }
         // 2. Sorted by everything a record is, so equal records sit together whatever the
@@ -213,7 +216,11 @@ mod lay {
         kept.as_mut_slice().sort_unstable_by(|(a, _), (b, _)| {
             (a.key, a.tag, a.bytes).cmp(&(b.key, b.tag, b.bytes))
         });
-        kept.dedup_by(|(a, _), (b, _)| a.key == b.key && a.tag == b.tag && a.bytes == b.bytes);
+        let mut previous = None;
+        kept.retain_mut(|&mut (candidate, _)| {
+            let identity = (candidate.key, candidate.tag, candidate.bytes);
+            previous.replace(identity) != Some(identity)
+        });
         for ((last, _), (candidate, _)) in kept.iter().zip(kept.iter().skip(1)) {
             if last.key == candidate.key {
                 return Err(LayOutError::TwoValues { key: candidate.key, tags: (last.tag.0, candidate.tag.0) });
@@ -222,34 +229,38 @@ mod lay {
         // 3. Cut by size, in key order: the cut depends on the sorted run alone.
         // Each sealed by `crate::segment::make`, the one home of making a segment (a std vector
         // in `alloc` until blaze-cas's `seal_segment` writes blaze-own's).
-        let mut segments = Vec::new_in(alloc);
-        let mut records: Vec<(RecordRef, &[u8]), Alloc<'_>> = Vec::new_in(alloc);
-        let mut held = 0u64;
-        for &(candidate, _proof) in kept.iter() {
-            let len = candidate.bytes.len() as u64;
-            if !records.is_empty() && held.checked_add(len).map_or(true, |total| total > layout.segment_bytes) {
-                segments.push(make(Namespace::PUBLIC, records.as_slice(), alloc).map_err(LayOutError::Seal)?);
-                // The current candidate already needs another manifest row.
-                if segments.len() as u64 >= u64::from(ROWS_MOST) {
-                    return Err(LayOutError::Publish(PublishError::TooMany { segments: segments.len() as u64 + 1 }));
+        let mut segments = LinearGuard::new(cap::Vec::new(), |v| v.drop_with(alloc));
+        let mut refs = LinearGuard::new(cap::Vec::<&[u8]>::new(), |v| v.drop_with(alloc));
+        with alloc = alloc {
+            let mut records = LinearGuard::new(cap::Vec::<(RecordRef, &[u8])>::new(), |v| v.drop_with(alloc));
+            let mut held = 0u64;
+            for &(candidate, _proof) in kept.iter() {
+                let len = crate::wide(candidate.bytes.len());
+                if !records.is_empty() && held.checked_add(len).map_or(true, |total| total > layout.segment_bytes) {
+                    segments.push(make(Namespace::PUBLIC, records.as_slice(), alloc).map_err(LayOutError::Seal)?);
+                    // The current candidate already needs another manifest row.
+                    if crate::wide(segments.len()) >= u64::from(ROWS_MOST) {
+                        return Err(LayOutError::Publish(PublishError::TooMany { segments: crate::wide(segments.len()) + 1 }));
+                    }
+                    records.clear();
+                    held = 0;
                 }
-                records.clear();
-                held = 0;
+                records.push((RecordRef { tag: candidate.tag, key: candidate.key }, candidate.bytes));
+                held += len;
             }
-            records.push((RecordRef { tag: candidate.tag, key: candidate.key }, candidate.bytes));
-            held += len;
-        }
-        if !records.is_empty() {
-            segments.push(make(Namespace::PUBLIC, records.as_slice(), alloc).map_err(LayOutError::Seal)?);
+            if !records.is_empty() {
+                segments.push(make(Namespace::PUBLIC, records.as_slice(), alloc).map_err(LayOutError::Seal)?);
+            }
+            refs.extend_from_iter(segments.iter().map(|segment| segment.as_slice()));
         }
         // 4. Sealed into the origin's objects.
-        let mut refs: Vec<&[u8], Alloc<'_>> = Vec::with_capacity_in(segments.len(), alloc);
-        for segment in segments.iter() {
-            refs.push(segment.as_slice());
-        }
-        let objects = publish_bound(Namespace::PUBLIC, layout.generation, signer, bound, &refs, layout.page_entries, alloc).map_err(LayOutError::Publish)?;
-        let published = u32::try_from(kept.len()).map_err(|_| LayOutError::TooMany { records: kept.len() as u64 })?;
-        let segments = u32::try_from(segments.len()).map_err(|_| LayOutError::Publish(PublishError::TooMany { segments: segments.len() as u64 }))?;
+        let objects = publish_bound(Namespace::PUBLIC, layout.generation, signer, bound, refs.as_slice(), layout.page_entries, alloc).map_err(LayOutError::Publish)?;
+        let Ok(published) = u32::try_from(kept.len()) else {
+            return Err(LayOutError::TooMany { records: crate::wide(kept.len()) });
+        };
+        let Ok(segments) = u32::try_from(segments.len()) else {
+            return Err(LayOutError::Publish(PublishError::TooMany { segments: crate::wide(segments.len()) }));
+        };
         Ok(Laid { objects, published, left_out, segments })
     }
 }

@@ -38,7 +38,7 @@ use blaze_http::h3::{
     self, ClientConfig, ConnId, Early, Endpoint, Event, Length, Range, RequestEnd, RequestId,
     ResponseHead, Trust, Wire,
 };
-use blaze_own::{Alloc, BTreeMap, SharedAlloc, String, Vec, format_in};
+use blaze_own::{Alloc, BTreeMap, DropWith, SharedAlloc, String, Vec, cap, format_in, replace_linear};
 
 use crate::{
     bucket::{Asked, Asks, Bucket, Counts, Failure, Misuse, Op, Replies, Reply, Ticket},
@@ -136,6 +136,7 @@ struct Pending<'a, 's> {
 /// Why an ask was not handed to the core.
 enum NotAsked<'s> {
     Invalid,
+    Address(&'static str),
     /// It is not an anonymous read: it must be signed, and goes over HTTP/1.1 only.
     Signed,
     /// The QUIC connection could not be opened.
@@ -163,12 +164,27 @@ pub struct H3BucketOpts<'k, 'a, 's, W: Wire> {
     pub alloc: Alloc<'a>,
 }
 
+/// Reuse the endpoint allocator for both datagram columns. This owner can drop independently
+/// when `into_wire` moves the wire out of the bucket.
+struct Receive<'s> {
+    shared: SharedAlloc<'s>,
+    bytes: cap::Vec<u8>,
+    ends: cap::Vec<(SocketAddr, usize)>,
+}
+
+impl Drop for Receive<'_> {
+    fn drop(&mut self) {
+        let alloc = Alloc::from(self.shared);
+        replace_linear(&mut self.bytes, cap::Vec::new()).drop_with(alloc);
+        replace_linear(&mut self.ends, cap::Vec::new()).drop_with(alloc);
+    }
+}
+
 /// The bucket's anonymous reads over HTTP/3, on `W`: answers in `'a` (the machines'), the
 /// endpoint in `'s`.
 pub struct H3Bucket<'a, 's, W: Wire> {
     wire: W,
     endpoint: Endpoint<'s>,
-    shared: SharedAlloc<'s>,
     alloc: Alloc<'a>,
     peer: SocketAddr,
     host: String<Alloc<'a>>,
@@ -182,8 +198,7 @@ pub struct H3Bucket<'a, 's, W: Wire> {
     /// The datagrams of one wait, copied out so the clock is advanced before the core is
     /// handed them: their bytes end to end, and each one's sender and end. Kept between waits
     /// (cleared at each), so a wait allocates only when it receives more than any before.
-    came: Vec<u8, SharedAlloc<'s>>,
-    came_ends: Vec<(SocketAddr, usize), SharedAlloc<'s>>,
+    receive: Receive<'s>,
     counts: Counts,
 }
 
@@ -211,7 +226,6 @@ impl<'a, 's, W: Wire> H3Bucket<'a, 's, W> {
         Ok(H3Bucket {
             wire,
             endpoint,
-            shared,
             alloc,
             peer,
             host: String::from_str_in(host, alloc),
@@ -221,8 +235,7 @@ impl<'a, 's, W: Wire> H3Bucket<'a, 's, W> {
             pending: BTreeMap::new_in(alloc),
             answered: Vec::new_in(alloc),
             tickets: Vec::new_in(shared),
-            came: Vec::new_in(shared),
-            came_ends: Vec::new_in(shared),
+            receive: Receive { shared, bytes: cap::Vec::new(), ends: cap::Vec::new() },
             counts: Counts::default(),
         })
     }
@@ -230,7 +243,7 @@ impl<'a, 's, W: Wire> H3Bucket<'a, 's, W> {
     /// The tickets the server sent since the last call, oldest first: the driver writes them
     /// to [`TICKETS_FILE`].
     pub fn take_tickets(&mut self) -> Vec<h3::Ticket<'s>, SharedAlloc<'s>> {
-        core::mem::replace(&mut self.tickets, Vec::new_in(self.shared))
+        core::mem::replace(&mut self.tickets, Vec::new_in(self.receive.shared))
     }
 
     /// The wire, for a driver or a test to look at.
@@ -253,10 +266,10 @@ impl<'a, 's, W: Wire> H3Bucket<'a, 's, W> {
         }
         // The URL is made in the machines' allocator and dropped here; the core takes its
         // path in its own.
-        let url = s3::public(&self.public_url, op.name(), self.alloc).map_err(|_| NotAsked::Invalid)?;
+        let url = s3::public(&self.public_url, op.name(), self.alloc).map_err(NotAsked::Address)?;
         let path = url.strip_prefix(self.public_url.as_str()).ok_or(NotAsked::Invalid)?;
-        let path = String::from_str_in(path, self.shared);
-        let authority = String::from_str_in(&self.authority, self.shared);
+        let path = String::from_str_in(path, self.receive.shared);
+        let authority = String::from_str_in(&self.authority, self.receive.shared);
         let (early, want) = match *op {
             Op::Get { range: Some((at, len)), .. } => {
                 let range = Range { at, len };
@@ -285,6 +298,7 @@ impl<'a, 's, W: Wire> H3Bucket<'a, 's, W> {
     fn not_asked(&self, object: &ObjectName, why: &NotAsked<'_>) -> String<Alloc<'a>> {
         match why {
             NotAsked::Invalid => format_in!(self.alloc, "{object}: invalid cache object or byte range"),
+            NotAsked::Address(why) => format_in!(self.alloc, "{object}: {why}"),
             NotAsked::Signed => format_in!(
                 self.alloc,
                 "{object}: only an anonymous read of a public object goes over HTTP/3; a signed request goes over HTTP/1.1"
@@ -361,7 +375,7 @@ impl<'a, 's, W: Wire> H3Bucket<'a, 's, W> {
                 Event::ResponseData { request, bytes } => {
                     self.endpoint.consumed_response(request, bytes.len());
                     if let Some(pending) = self.pending.get_mut(&request) {
-                        if bytes.len() as u64 > pending.most.saturating_sub(pending.body.len() as u64) {
+                        if crate::wide(bytes.len()) > pending.most.saturating_sub(crate::wide(pending.body.len())) {
                             self.fail_request(request, &"HTTP/3 data exceeded the requested byte limit");
                         } else if let Err(error) = pending.body.try_extend_from_slice(&bytes) {
                             self.fail_request(request, &format_args!("HTTP/3 response allocation failed: {error:?}"));
@@ -373,7 +387,7 @@ impl<'a, 's, W: Wire> H3Bucket<'a, 's, W> {
                         let ticket = pending.ticket;
                         let reply = self.ended(pending, end);
                         if let Reply::Got { bytes, .. } = &reply {
-                            self.counts.received = self.counts.received.saturating_add(bytes.len() as u64);
+                            self.counts.received = self.counts.received.saturating_add(crate::wide(bytes.len()));
                         }
                         self.answered.push((ticket, reply));
                     }
@@ -439,9 +453,10 @@ impl<'a, 's, W: Wire> H3Bucket<'a, 's, W> {
             let until = cap.map_or(next, |cap| cap.min(next));
             // Copied out, so the clock is advanced before the core is handed them (the driver
             // contract's first step).
-            self.came.clear();
-            self.came_ends.clear();
-            let (came, came_ends) = (&mut self.came, &mut self.came_ends);
+            let alloc = Alloc::from(self.receive.shared);
+            let (came, came_ends) = (&mut self.receive.bytes, &mut self.receive.ends);
+            came.clear();
+            came_ends.clear();
             let mut oversized = false;
             Wire::wait(&mut self.wire, until, &mut |from, bytes| {
                 // Bound both packet storage and the table, including empty datagrams.
@@ -449,8 +464,10 @@ impl<'a, 's, W: Wire> H3Bucket<'a, 's, W> {
                     oversized = true;
                     return;
                 }
-                came.extend_from_slice(bytes);
-                came_ends.push((from, came.len()));
+                with alloc = alloc {
+                    came.extend_from_slice(bytes);
+                    came_ends.push((from, came.len()));
+                };
             });
             if oversized {
                 self.fail_pending(&"HTTP/3 datagram batch exceeded receive limits");
@@ -459,8 +476,8 @@ impl<'a, 's, W: Wire> H3Bucket<'a, 's, W> {
             let now = self.wire.now();
             self.endpoint.advance_clock(now);
             let mut start = 0;
-            for &(from, end) in self.came_ends.iter() {
-                let Some(packet) = self.came.as_slice().get(start..end) else {
+            for &(from, end) in self.receive.ends.as_slice() {
+                let Some(packet) = self.receive.bytes.as_slice().get(start..end) else {
                     self.fail_pending(&"invalid HTTP/3 datagram boundary");
                     return core::mem::replace(&mut self.answered, Vec::new_in(self.alloc));
                 };
@@ -710,11 +727,13 @@ pub fn decode_tickets<'s>(bytes: &[u8], now_unix_s: u64, alloc: SharedAlloc<'s>)
         if name_len > TICKET_NAME_MOST {
             return Err(TicketsRefused::NameTooLong { ticket: i, len: name_len });
         }
-        let name = core::str::from_utf8(at.take(name_len).ok_or(short)?).map_err(|_| TicketsRefused::NameNotUtf8 { ticket: i })?;
+        let name = match core::str::from_utf8(at.take(name_len).ok_or(short)?) {
+            Ok(name) => name,
+            Err(_) => return Err(TicketsRefused::NameNotUtf8 { ticket: i }),
+        };
         let issued_unix_s = at.u64().ok_or(short)?;
         let lifetime_s = at.u32().ok_or(short)?;
-        let len = usize::try_from(at.u32().ok_or(short)?)
-            .map_err(|_| TicketsRefused::TicketTooLong { ticket: i, len: usize::MAX })?;
+        let len = crate::index(at.u32().ok_or(short)?);
         if len > TICKET_BYTES_MOST {
             return Err(TicketsRefused::TicketTooLong { ticket: i, len });
         }

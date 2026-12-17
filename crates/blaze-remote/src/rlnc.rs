@@ -10,7 +10,8 @@
 use core::fmt;
 
 use blaze_ids::b3;
-use blaze_own::{Alloc, Vec};
+use blaze_own::cap::Vec;
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, replace_linear};
 
 const SYSTEMATIC_HEADER: usize = 3;
 const SEEDED_HEADER: usize = 17;
@@ -190,13 +191,11 @@ impl<'a> Packet<'a> {
                 Coefficients::Systematic(index)
             }
             [1, seed @ ..] if seed.len() == SEEDED_HEADER - 1 => {
-                let packet_id = seed.get(8..).ok_or(Error::Wire)?;
-                let seed = seed.get(..8).ok_or(Error::Wire)?;
                 let sequence = Sequence {
-                    seed: u64::from_le_bytes(seed.try_into().map_err(|_| Error::Wire)?),
-                    packet_id: u64::from_le_bytes(packet_id.try_into().map_err(|_| Error::Wire)?),
+                    seed: crate::wire::u64_at(seed, 0).ok_or(Error::Wire)?,
+                    packet_id: crate::wire::u64_at(seed, 8).ok_or(Error::Wire)?,
                 };
-                if sequence.packet_id < shape.sources as u64 {
+                if sequence.packet_id < crate::wide(shape.sources) {
                     return Err(Error::Wire);
                 }
                 Coefficients::Seeded(sequence)
@@ -238,8 +237,10 @@ impl<'a> Encoder<'a> {
 
     /// Scratch is needed only for repairs. The first K IDs borrow the original bytes.
     pub fn packet<'b>(&'b self, sequence: Sequence, scratch: PacketBuffer<'b>) -> Result<Packet<'b>, Error> {
-        if sequence.packet_id < self.shape.sources as u64 {
-            return self.systematic(u16::try_from(sequence.packet_id).map_err(|_| Error::Shape)?);
+        if let Ok(index) = u16::try_from(sequence.packet_id) {
+            if usize::from(index) < self.shape.sources {
+                return self.systematic(index);
+            }
         }
         let PacketBuffer { row, payload } = scratch;
         if row.len() != self.shape.sources || payload.len() != self.shape.width {
@@ -305,15 +306,24 @@ pub struct Decoder<'a> {
     shape: Shape,
     rank: usize,
     mixed: bool,
-    rows: Vec<u8, Alloc<'a>>,
-    data: Vec<u8, Alloc<'a>>,
-    scratch: Vec<u8, Alloc<'a>>,
+    alloc: Alloc<'a>,
+    rows: Vec<u8>,
+    data: Vec<u8>,
+    scratch: Vec<u8>,
 }
 
-fn zeroed(len: usize, alloc: Alloc<'_>) -> Result<Vec<u8, Alloc<'_>>, Error> {
-    let mut out = Vec::try_with_capacity_in(len, alloc).map_err(|_| Error::Capacity)?;
-    out.resize(len, 0);
-    Ok(out)
+impl Drop for Decoder<'_> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.scratch, Vec::new()).drop_with(self.alloc);
+        replace_linear(&mut self.data, Vec::new()).drop_with(self.alloc);
+        replace_linear(&mut self.rows, Vec::new()).drop_with(self.alloc);
+    }
+}
+
+fn zeroed(len: usize) -> Result<Vec<u8>, Error> using alloc: Alloc<'_> {
+    Vec::try_from_elem(0, len).map_err(|cause| match cause {
+        AllocFailure::CapacityOverflow { .. } | AllocFailure::Refused { .. } => Error::Capacity,
+    })
 }
 
 impl<'a> Decoder<'a> {
@@ -327,14 +337,20 @@ impl<'a> Decoder<'a> {
         if bytes > 64 * 1024 * 1024 {
             return Err(Error::Capacity);
         }
-        Ok(Self {
-            shape,
-            rank: 0,
-            mixed: false,
-            rows: zeroed(rows, alloc)?,
-            data: zeroed(data, alloc)?,
-            scratch: zeroed(scratch, alloc)?,
-        })
+        with alloc = alloc {
+            let rows = LinearGuard::new(zeroed(rows)?, |v| v.drop_with(alloc));
+            let data = LinearGuard::new(zeroed(data)?, |v| v.drop_with(alloc));
+            let scratch = zeroed(scratch)?;
+            Ok(Self {
+                shape,
+                rank: 0,
+                mixed: false,
+                alloc,
+                rows: LinearGuard::dismiss(rows),
+                data: LinearGuard::dismiss(data),
+                scratch,
+            })
+        }
     }
 
     pub fn rank(&self) -> usize {
@@ -665,7 +681,7 @@ mod tests {
         let damaged = encoded.len() / 4;
         encoded[damaged] ^= 1;
         let repaired = decode_frame(&encoded, symbols, alloc).unwrap();
-        assert_eq!(repaired, batch);
+        assert_eq!(repaired.as_slice(), batch.as_slice());
         assert!(Batch::decode(&repaired, symbols).unwrap().symbols().eq(source.iter().copied()));
         assert!(decode_frame(&encoded[..encoded.len() - 1], symbols, alloc).is_err());
     }

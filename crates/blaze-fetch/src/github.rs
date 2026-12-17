@@ -18,7 +18,7 @@ use blaze_git_fetch::{
     Oid, PktWhy,
     protocol::{find_ref, ls_refs},
 };
-use blaze_own::{Alloc, AllocFailure, String, Vec};
+use blaze_own::{Alloc, AllocFailure, Int as _, String, Vec};
 
 use crate::fetch::NetFailure;
 
@@ -495,7 +495,7 @@ impl<'a> RemoteResolveMachine<'a> {
         if status != 200 {
             return Err(self.fail(RemoteResolveError::HttpStatus { status }));
         }
-        let got = body.len() as u64;
+        let got = body.len().widen_to::<u64>();
         if got > MAX_LS_REFS_BYTES {
             return Err(self.fail(RemoteResolveError::TooBig {
                 max_bytes: MAX_LS_REFS_BYTES,
@@ -554,7 +554,7 @@ impl<'a> RemoteResolveMachine<'a> {
         if status != 200 {
             return Err(self.fail(RemoteResolveError::HttpStatus { status }));
         }
-        let got = body.len() as u64;
+        let got = body.len().widen_to::<u64>();
         if got > MAX_TARBALL_BYTES {
             return Err(self.fail(RemoteResolveError::TooBig {
                 max_bytes: MAX_TARBALL_BYTES,

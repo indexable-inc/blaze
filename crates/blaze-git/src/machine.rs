@@ -126,8 +126,8 @@ impl<'a> DirListing<'a> {
 
     #[inline]
     pub fn name_bytes(&self, entry: &DirEntry) -> &[u8] {
-        let s = entry.name_start as usize;
-        self.names.get(s..s.saturating_add(entry.name_len as usize)).unwrap_or_default()
+        let s = crate::index32(entry.name_start);
+        self.names.get(s..s.saturating_add(crate::index32(entry.name_len))).unwrap_or_default()
     }
 
     #[inline]
@@ -565,7 +565,7 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                         continue;
                     };
                     let view = idx.view();
-                    self.counts.conflicted = u32::try_from(view.conflicts.len()).map_err(|_| GitError {
+                    self.counts.conflicted = crate::narrow(view.conflicts.len(), GitError {
                         file: GitFile::Index,
                         at: 8,
                         kind: ErrorKind::BudgetExceeded,
@@ -645,7 +645,7 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                     let mut paths = Scratch::with_capacity(self.stat_pending_indices.len());
                     for &idx in self.stat_pending_indices.iter() {
                         let p = idx_view.entries.get(idx).and_then(|entry| idx_view.path_str(entry)).ok_or(GitError {
-                            file: GitFile::Index, at: idx as u64, kind: ErrorKind::Malformed,
+                            file: GitFile::Index, at: crate::offset(idx), kind: ErrorKind::Malformed,
                         })?;
                         paths.push(ScopedPath::new(PathScope::Worktree, p, self.alloc));
                     }
@@ -663,7 +663,7 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                     let mut paths = Scratch::with_capacity(self.hash_file_indices.len());
                     for &idx in self.hash_file_indices.iter() {
                         let p = idx_view.entries.get(idx).and_then(|entry| idx_view.path_str(entry)).ok_or(GitError {
-                            file: GitFile::Index, at: idx as u64, kind: ErrorKind::Malformed,
+                            file: GitFile::Index, at: crate::offset(idx), kind: ErrorKind::Malformed,
                         })?;
                         paths.push(ScopedPath::new(PathScope::Worktree, p, self.alloc));
                     }
@@ -681,7 +681,7 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                     let mut paths = Scratch::with_capacity(self.hash_link_indices.len());
                     for &idx in self.hash_link_indices.iter() {
                         let p = idx_view.entries.get(idx).and_then(|entry| idx_view.path_str(entry)).ok_or(GitError {
-                            file: GitFile::Index, at: idx as u64, kind: ErrorKind::Malformed,
+                            file: GitFile::Index, at: crate::offset(idx), kind: ErrorKind::Malformed,
                         })?;
                         paths.push(ScopedPath::new(PathScope::Worktree, p, self.alloc));
                     }
@@ -718,8 +718,9 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                         let pack_oid = *self.pack_oids.get(pending.pack_idx).ok_or_else(|| unexpected_reply(GitFile::Worktree))?;
                         let pack_end = self.pack_sizes.get(pending.pack_idx).ok_or_else(|| unexpected_reply(GitFile::Worktree))?.saturating_sub(20);
                         let offsets = self.pack_offsets.get(pending.pack_idx).ok_or_else(|| unexpected_reply(GitFile::Worktree))?;
-                        let pos = offsets.binary_search_by_key(&pending.offset, |row| row.0)
-                            .map_err(|_| GitError {
+                        let pos = offsets.partition_point(|row| row.0 < pending.offset);
+                        let row = offsets.get(pos).filter(|row| row.0 == pending.offset)
+                            .ok_or(GitError {
                                 file: GitFile::PackIndex(pack_oid),
                                 at: pending.offset,
                                 kind: ErrorKind::Malformed,
@@ -744,7 +745,7 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                             offset: pending.offset,
                             len,
                         });
-                        self.pack_range_map.push((len, offsets.get(pos).ok_or_else(|| unexpected_reply(GitFile::Worktree))?.1));
+                        self.pack_range_map.push((len, row.1));
                     }
                     if reads.is_empty() {
                         self.phase = Phase::ObjectsStart;
@@ -859,7 +860,7 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                                 if !bytes.ends_with(&hash.0) {
                                     return Err(GitError {
                                         file: GitFile::CommitGraph,
-                                        at: bytes.len().saturating_sub(20) as u64,
+                                        at: crate::offset(bytes.len().saturating_sub(20)),
                                         kind: ErrorKind::ChecksumMismatch,
                                     });
                                 }
@@ -1207,12 +1208,12 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                     if bytes.get(digest..digest + 20) != Some(pack_oid.0.as_slice()) {
                         return Err(GitError {
                             file: GitFile::PackIndex(pack_oid),
-                            at: digest as u64,
+                            at: crate::offset(digest),
                             kind: ErrorKind::ChecksumMismatch,
                         });
                     }
                     let end = self.pack_sizes.get(i).ok_or_else(|| unexpected_reply(GitFile::Worktree))?.saturating_sub(20);
-                    let mut offsets = Scratch::with_capacity((idx.len() as usize).min(bytes.len() / 20));
+                    let mut offsets = Scratch::with_capacity(crate::index32(idx.len()).min(bytes.len() / 20));
                     for row in 0..idx.len() {
                         offsets.push((idx.offset(row, end).map_err(error)?, row));
                     }
@@ -1932,7 +1933,7 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                 at: pending.offset,
                 kind: ErrorKind::Missing,
             })?;
-            if window.len() as u64 != len {
+            if crate::offset(window.len()) != len {
                 return Err(unexpected_reply(GitFile::PackData(pack_oid)));
             }
             let raw = self.pack_idx_bytes.get(pending.pack_idx).ok_or_else(|| unexpected_reply(GitFile::Worktree))?;
@@ -1941,11 +1942,12 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                 at,
                 kind: ErrorKind::ObjectStore(why),
             })?;
-            let expected = Oid(idx.id(row).try_into().map_err(|_| unexpected_reply(GitFile::PackIndex(pack_oid)))?);
+            let expected = Oid(crate::read_array(idx.id(row))
+                .ok_or_else(|| unexpected_reply(GitFile::PackIndex(pack_oid)))?);
             if raw.starts_with(b"\xfftOc") {
                 // Idx::parse checked the full v2 layout and row is from the verified offset table.
                 let at = 8 + 256 * 4 + u64::from(idx.len()) * 20 + u64::from(row) * 4;
-                let at = usize::try_from(at).map_err(|_| unexpected_reply(GitFile::PackIndex(pack_oid)))?;
+                let at: usize = crate::narrow(at, unexpected_reply(GitFile::PackIndex(pack_oid)))?;
                 if raw.get(at..at.saturating_add(4)) != Some(blaze_deflate::crc32(window).to_be_bytes().as_slice()) {
                     return Err(GitError {
                         file: GitFile::PackData(pack_oid),
@@ -1989,7 +1991,7 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                     at: pending.offset,
                     kind: ErrorKind::ObjectStore(why),
                 })?;
-            let (kind, mut current) = match head.base {
+            let kind = match head.base {
                 Base::Whole(kind) => {
                     if oid_of(kind, &buf) != expected {
                         return Err(GitError {
@@ -1998,7 +2000,7 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                             kind: ErrorKind::ObjectStore(store::StoreWhy::Id { want: expected }),
                         });
                     }
-                    (kind, StoreVec::from_slice_in(&buf, self.alloc))
+                    kind
                 }
                 Base::Ofs { back } => {
                     let base_offset = pending.offset.checked_sub(back).ok_or(GitError {
@@ -2013,9 +2015,10 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                 }
                 Base::Ref { base } => {
                     if let Some((kind, body)) = self.objects.0.get(&base) {
-                        let current = StoreVec::from_slice_in(&body.0, self.alloc);
                         pending.deltas.push((expected, guard(cap::Vec::from_slice(&buf), alloc)));
-                        (*kind, current)
+                        buf.clear();
+                        buf.extend_from_slice(&body.0);
+                        *kind
                     } else {
                         let Some((base_pack, base_off)) = self.pack_location(&base)? else {
                             return Err(GitError {
@@ -2036,10 +2039,10 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
             let mut scratch = StoreVec::new_in(self.alloc);
             // Apply accumulated deltas in reverse (deepest base first).
             for (want, delta) in pending.deltas.iter().rev() {
-                self.pending_delta_bytes -= delta.0.len() as u64;
+                self.pending_delta_bytes -= crate::offset(delta.0.len());
                 scratch.clear();
                 store::apply_delta(
-                    &current,
+                    &buf,
                     delta.0.as_slice(),
                     self.opts.limits.most_object_bytes,
                     &mut scratch,
@@ -2056,7 +2059,7 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                         kind: ErrorKind::ObjectStore(store::StoreWhy::Id { want: *want }),
                     });
                 }
-                core::mem::swap(&mut current, &mut scratch);
+                core::mem::swap(&mut buf, &mut scratch);
             }
             if pending.deltas.first().map_or(expected, |frame| frame.0) != pending.want_oid {
                 return Err(GitError {
@@ -2067,7 +2070,7 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                     }),
                 });
             }
-            let body = guard(cap::Vec::from_slice(&current), alloc);
+            let body = guard(cap::Vec::from_slice(&buf), alloc);
             self.objects.0.insert(pending.want_oid, (kind, body));
         }
 

@@ -26,7 +26,7 @@
 
 use blaze_cas::plain::Namespace;
 use blaze_ids::ContentId;
-use blaze_own::{Alloc, Vec};
+use blaze_own::{Alloc, BTreeMap, DropWith, LinearGuard, Vec, cap, replace_linear};
 
 use crate::{
     segment::{SegmentId, SegmentRef},
@@ -51,7 +51,7 @@ pub const RUNS_MOST: usize = 64;
 pub const SHARDS_MOST: usize = 1820;
 /// The most bytes a root may be: what [`RUNS_MOST`] runs of [`SHARDS_MOST`] shards encode to
 /// (8,387,760 bytes, under 8 MiB), so every root that can be built can be read.
-pub const ROOT_MOST: u64 = (80 + RUNS_MOST * (16 + SHARDS_MOST * 72) + 96) as u64;
+pub const ROOT_MOST: u64 = crate::wide(80 + RUNS_MOST * (16 + SHARDS_MOST * 72) + 96);
 /// Runs kept before the newest two are merged whatever their sizes.
 pub const RUNS_KEPT: usize = 8;
 
@@ -75,7 +75,7 @@ impl Entry {
     /// The entry, or [`Why::OutsideSegment`] when `at..at + len` is not inside `segment`'s
     /// payloads (from its header to its index).
     pub fn new(key: [u8; 32], value: ContentId, segment: SegmentRef, at: u64, len: u32) -> Result<Entry, Why> {
-        let fits = at >= blaze_cas::plain::HEADER as u64 && at.checked_add(u64::from(len)).is_some_and(|end| end <= segment.index_at());
+        let fits = at >= crate::wide(blaze_cas::plain::HEADER) && at.checked_add(u64::from(len)).is_some_and(|end| end <= segment.index_at());
         if !fits {
             return Err(Why::OutsideSegment);
         }
@@ -96,15 +96,15 @@ impl Entry {
         self.len
     }
 
-    fn encode(&self, out: &mut Vec<u8, Alloc<'_>>) {
+    fn encode(&self, out: &mut cap::Vec<u8>) using alloc: Alloc<'_> {
         out.extend_from_slice(&self.key);
         out.extend_from_slice(&self.value.0);
         out.extend_from_slice(&self.segment.digest().0.0);
-        put_u64(out, self.segment.size());
-        put_u64(out, self.segment.index_at());
-        put_u64(out, self.at);
-        put_u32(out, self.len);
-        put_u32(out, self.segment.count());
+        out.extend_from_slice(&self.segment.size().to_le_bytes());
+        out.extend_from_slice(&self.segment.index_at().to_le_bytes());
+        out.extend_from_slice(&self.at.to_le_bytes());
+        out.extend_from_slice(&self.len.to_le_bytes());
+        out.extend_from_slice(&self.segment.count().to_le_bytes());
     }
 
     fn decode(bytes: &[u8]) -> Result<Entry, Why> {
@@ -127,8 +127,7 @@ impl Entry {
 
 /// A shard's head length for `count` entries.
 pub fn head_len(count: u32) -> usize {
-    let Ok(count) = usize::try_from(count) else { return usize::MAX };
-    HEAD + blocks_of(count) * HEAD_BLOCK
+    HEAD + blocks_of(crate::index(count)) * HEAD_BLOCK
 }
 
 fn blocks_of(count: usize) -> usize {
@@ -137,7 +136,7 @@ fn blocks_of(count: usize) -> usize {
 
 /// A shard's whole length for `count` entries.
 pub fn shard_len(count: u32) -> usize {
-    let entries = usize::try_from(count).unwrap_or(usize::MAX);
+    let entries = crate::index(count);
     head_len(count).saturating_add(entries.saturating_mul(ENTRY))
 }
 
@@ -151,23 +150,32 @@ pub fn encode<'a>(namespace: Namespace, generation: u64, entries: &[Entry], allo
         return Err(Why::Malformed("shard keys are not strictly sorted"));
     }
     let blocks = blocks_of(entries.len());
-    let mut body = Vec::with_capacity_in(entries.len() * ENTRY, alloc);
-    for entry in entries {
-        entry.encode(&mut body);
+    let Ok(entry_count) = u32::try_from(entries.len()) else {
+        return Err(Why::TooMany { count: crate::wide(entries.len()), most: u64::from(u32::MAX) });
+    };
+    let Ok(block_count) = u32::try_from(blocks) else {
+        return Err(Why::TooMany { count: crate::wide(blocks), most: u64::from(u32::MAX) });
+    };
+    let mut body = LinearGuard::new(cap::Vec::<u8>::new(), |v| v.drop_with(alloc));
+    with alloc = alloc {
+        body.reserve_exact(entries.len() * ENTRY);
+        for entry in entries {
+            entry.encode(&mut body);
+        }
     }
     let mut out = Vec::with_capacity_in(HEAD + blocks * HEAD_BLOCK + body.len(), alloc);
     out.extend_from_slice(b"BLRS");
     put_u32(&mut out, 1);
     put_u64(&mut out, namespace.0);
-    put_u32(&mut out, u32::try_from(entries.len()).map_err(|_| Why::Malformed("too many shard entries"))?);
-    put_u32(&mut out, u32::try_from(blocks).map_err(|_| Why::Malformed("too many shard blocks"))?);
+    put_u32(&mut out, entry_count);
+    put_u32(&mut out, block_count);
     put_u64(&mut out, generation);
     for (first, block) in entries.iter().step_by(BLOCK_ENTRIES).zip(body.chunks(BLOCK)) {
         out.extend_from_slice(&first.key);
         out.extend_from_slice(&ContentId::of(BLOCK_DOMAIN, block).0);
     }
     let digest = ContentId::of(SHARD_DOMAIN, &out);
-    out.extend_from_slice(&body);
+    out.extend_from_slice(body.as_slice());
     Ok((digest, out))
 }
 
@@ -198,7 +206,7 @@ impl<'a> Head<'a> {
         let n = blocks_of(shard.validate().map_err(refuse)?);
         let want = head_len(shard.count);
         if bytes.len() != want {
-            return Err(refuse(Why::Length { len: bytes.len() as u64, wanted: want as u64 }));
+            return Err(refuse(Why::Length { len: crate::wide(bytes.len()), wanted: crate::wide(want) }));
         }
         ledger.note(Check::Digest, shard.digest.0);
         if ContentId::of(SHARD_DOMAIN, bytes) != shard.digest {
@@ -207,7 +215,7 @@ impl<'a> Head<'a> {
         if !bytes.starts_with(b"BLRS")
             || u32_at(bytes, 4).ok_or_else(truncated)? != 1
             || u32_at(bytes, 16).ok_or_else(truncated)? != shard.count
-            || usize::try_from(u32_at(bytes, 20).ok_or_else(truncated)?) != Ok(n)
+            || crate::index(u32_at(bytes, 20).ok_or_else(truncated)?) != n
         {
             return Err(refuse(Why::Malformed("a shard head that does not say what its root says")));
         }
@@ -232,7 +240,7 @@ impl<'a> Head<'a> {
 
     /// Entries in block `i`, zero past the end.
     pub fn block_entries(&self, i: usize) -> usize {
-        let count = usize::try_from(self.count).unwrap_or(usize::MAX);
+        let count = crate::index(self.count);
         count.saturating_sub(i.saturating_mul(BLOCK_ENTRIES)).min(BLOCK_ENTRIES)
     }
 
@@ -244,45 +252,103 @@ impl<'a> Head<'a> {
     /// The byte range of block `i`, or an empty range at the end of the shard.
     pub fn block_range(&self, i: usize) -> (u64, u64) {
         let entries = self.block_entries(i);
-        let before = if entries == 0 { u64::from(self.count) } else { (i * BLOCK_ENTRIES) as u64 };
-        (head_len(self.count) as u64 + before * ENTRY as u64, (entries * ENTRY) as u64)
+        let before = if entries == 0 { u64::from(self.count) } else { crate::wide(i * BLOCK_ENTRIES) };
+        (crate::wide(head_len(self.count)) + before * crate::wide(ENTRY), crate::wide(entries * ENTRY))
+    }
+}
+
+/// Cache blocks and merge shards both use the owning map's allocation grant.
+pub(crate) type EntryMap<'a, K> = BTreeMap<K, cap::Vec<Entry>, Alloc<'a>>;
+
+pub(crate) fn keep_entries<K: Ord>(map: &mut EntryMap<'_, K>, key: K, #[blaze::consumes] entries: cap::Vec<Entry>) {
+    let alloc = *map.allocator();
+    let incoming = LinearGuard::new(entries, |v| v.drop_with(alloc));
+    let slot = map.entry(key).or_insert_with(cap::Vec::new);
+    replace_linear(slot, LinearGuard::dismiss(incoming)).drop_with(alloc);
+}
+
+pub(crate) fn clear_entries<K: Ord>(map: &mut EntryMap<'_, K>) {
+    let alloc = *map.allocator();
+    while let Some((_, entries)) = map.pop_first() {
+        entries.drop_with(alloc);
+    }
+}
+
+/// Decode directly into the caller's public vector or guarded internal storage.
+pub(crate) enum EntryOutput<'b, 'a> {
+    Public(&'b mut Vec<Entry, Alloc<'a>>),
+    Internal(&'b mut cap::Vec<Entry>, Alloc<'a>),
+}
+
+impl EntryOutput<'_, '_> {
+    fn reserve(&mut self, count: usize) {
+        match self {
+            Self::Public(out) => out.reserve_exact(count),
+            Self::Internal(out, grant) => with alloc = *grant { out.reserve_exact(count); },
+        }
+    }
+
+    fn append(&mut self, entries: &[Entry]) {
+        match self {
+            Self::Public(out) => out.extend_from_slice(entries),
+            Self::Internal(out, grant) => with alloc = *grant { out.extend_from_slice(entries); },
+        }
+    }
+
+    fn entries(&self) -> &[Entry] {
+        match self {
+            Self::Public(out) => out.as_slice(),
+            Self::Internal(out, _) => out.as_slice(),
+        }
     }
 }
 
 /// The entries of block `i` of a shard, checked against its digest in the head: sorted, each
 /// inside its segment, the block's first key the head's.
 pub fn decode_block<'a>(object: &str, head: &Head<'_>, i: usize, bytes: &[u8], alloc: Alloc<'a>, ledger: &Ledger<'_>) -> Result<Vec<Entry, Alloc<'a>>, Refusal> {
+    let mut out = Vec::new_in(alloc);
+    decode_block_into(object, head, i, bytes, ledger, EntryOutput::Public(&mut out))?;
+    Ok(out)
+}
+
+pub(crate) fn decode_cached_block(object: &str, head: &Head<'_>, i: usize, bytes: &[u8], alloc: Alloc<'_>, ledger: &Ledger<'_>) -> Result<cap::Vec<Entry>, Refusal> {
+    let mut out = LinearGuard::new(cap::Vec::new(), |v| v.drop_with(alloc));
+    decode_block_into(object, head, i, bytes, ledger, EntryOutput::Internal(&mut out, alloc))?;
+    Ok(LinearGuard::dismiss(out))
+}
+
+fn decode_block_into(object: &str, head: &Head<'_>, i: usize, bytes: &[u8], ledger: &Ledger<'_>, mut out: EntryOutput<'_, '_>) -> Result<(), Refusal> {
     let refuse = |why| Refusal::new(object, None, why);
-    let count = usize::try_from(head.count).map_err(|_| refuse(Why::Malformed("shard count exceeds address space")))?;
+    let count = crate::index(head.count);
     if count > SHARD_MOST || i >= blocks_of(count) || head.blocks.len() != blocks_of(count) {
         return Err(refuse(Why::Malformed("block outside the shard head")));
     }
     let want = head.block_entries(i) * ENTRY;
     if bytes.len() != want {
-        return Err(refuse(Why::Length { len: bytes.len() as u64, wanted: want as u64 }));
+        return Err(refuse(Why::Length { len: crate::wide(bytes.len()), wanted: crate::wide(want) }));
     }
     let &(first, digest) = head.blocks.get(i).ok_or_else(|| refuse(Why::Malformed("missing shard block")))?;
     ledger.note(Check::Digest, digest.0);
     if ContentId::of(BLOCK_DOMAIN, bytes) != digest {
         return Err(refuse(Why::Digest));
     }
-    let mut out: Vec<Entry, Alloc<'a>> = Vec::with_capacity_in(head.block_entries(i), alloc);
+    out.reserve(head.block_entries(i));
     for chunk in bytes.chunks(ENTRY) {
         let entry = Entry::decode(chunk).map_err(refuse)?;
-        if out.last().is_some_and(|it: &Entry| it.key >= entry.key) {
+        if out.entries().last().is_some_and(|it| it.key >= entry.key) {
             return Err(refuse(Why::Malformed("a shard block that is not sorted")));
         }
-        out.push(entry);
+        out.append(core::slice::from_ref(&entry));
     }
-    if out.first().map(|it| it.key) != Some(first) {
+    if out.entries().first().map(|it| it.key) != Some(first) {
         return Err(refuse(Why::Malformed("a shard block whose first key is not its head's")));
     }
     if let Some((next, _)) = head.blocks.get(i + 1) {
-        if out.last().is_some_and(|entry| entry.key >= *next) {
+        if out.entries().last().is_some_and(|entry| entry.key >= *next) {
             return Err(refuse(Why::Malformed("overlapping shard blocks")));
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 /// Every entry of a whole shard object, checked; a head or block already checked by this
@@ -312,10 +378,26 @@ pub(crate) fn decode_whole_for<'a>(
     alloc: Alloc<'a>,
     ledger: &Ledger<'_>,
 ) -> Result<Vec<Entry, Alloc<'a>>, Refusal> {
+    let mut out = Vec::new_in(alloc);
+    decode_whole_into(object, bytes, shard, namespace, expected_generation, known, alloc, ledger, EntryOutput::Public(&mut out))?;
+    Ok(out)
+}
+
+pub(crate) fn decode_whole_into<'a>(
+    object: &str,
+    bytes: &[u8],
+    shard: &ShardRef,
+    namespace: Namespace,
+    expected_generation: Option<u64>,
+    known: &mut crate::find::Cache<'a>,
+    alloc: Alloc<'a>,
+    ledger: &Ledger<'_>,
+    mut out: EntryOutput<'_, '_>,
+) -> Result<(), Refusal> {
     let count = shard.validate().map_err(|why| Refusal::new(object, None, why))?;
     let len = shard_len(shard.count);
     if bytes.len() != len {
-        return Err(Refusal::new(object, None, Why::Length { len: bytes.len() as u64, wanted: len as u64 }));
+        return Err(Refusal::new(object, None, Why::Length { len: crate::wide(bytes.len()), wanted: crate::wide(len) }));
     }
     let hl = head_len(shard.count);
     let truncated = || Refusal::new(object, None, Why::Malformed("a shard cut short"));
@@ -329,20 +411,21 @@ pub(crate) fn decode_whole_for<'a>(
             head
         }
     };
-    let mut out = Vec::with_capacity_in(count, alloc);
+    out.reserve(count);
     for (i, block) in body.chunks(BLOCK).enumerate() {
         if let Some(entries) = known.block(&shard.digest, i) {
-            out.extend_from_slice(entries);
+            out.append(entries);
             continue;
         }
-        let entries = decode_block(object, &head, i, block, alloc, ledger)?;
-        out.extend_from_slice(&entries);
-        known.keep_merged_block(shard.digest, i, entries);
+        let grant = known.block_alloc();
+        let entries = LinearGuard::new(decode_cached_block(object, &head, i, block, grant, ledger)?, |v| v.drop_with(grant));
+        out.append(entries.as_slice());
+        known.keep_merged_block(shard.digest, i, LinearGuard::dismiss(entries));
     }
-    if out.first().map(|it| it.key) != Some(shard.first) {
+    if out.entries().first().map(|it| it.key) != Some(shard.first) {
         return Err(Refusal::new(object, None, Why::Malformed("a shard whose first key is not its root's")));
     }
-    Ok(out)
+    Ok(())
 }
 
 /// A root's reference to a shard.
@@ -355,7 +438,7 @@ pub struct ShardRef {
 
 impl ShardRef {
     fn validate(&self) -> Result<usize, Why> {
-        let count = usize::try_from(self.count).map_err(|_| Why::Malformed("shard count exceeds address space"))?;
+        let count = crate::index(self.count);
         if count == 0 || count > SHARD_MOST {
             return Err(Why::Malformed("a shard of no entries or too many"));
         }
@@ -434,11 +517,11 @@ impl<'a> Root<'a> {
         put_u64(&mut out, self.keys_serial);
         put_u64(&mut out, self.issued);
         // Each bounded count fits the low u32, leaving the reserved high word zero.
-        put_u64(&mut out, self.runs.len() as u64);
+        put_u64(&mut out, crate::wide(self.runs.len()));
         out.extend_from_slice(&self.previous.0);
         for run in &self.runs {
             put_u64(&mut out, run.generation);
-            put_u64(&mut out, run.shards.len() as u64);
+            put_u64(&mut out, crate::wide(run.shards.len()));
             for shard in run.shards() {
                 out.extend_from_slice(&shard.first);
                 out.extend_from_slice(&shard.digest.0);
@@ -457,8 +540,8 @@ impl<'a> Root<'a> {
     pub fn decode(object: &str, bytes: &[u8], namespace: Namespace, alloc: Alloc<'a>, ledger: &Ledger<'_>) -> Result<(Root<'a>, PublicKey), Refusal> {
         let refuse = |why| Refusal::new(object, None, why);
         let truncated = || refuse(Why::Malformed("a root cut short"));
-        if bytes.len() as u64 > ROOT_MOST {
-            return Err(refuse(Why::TooLarge { len: bytes.len() as u64, most: ROOT_MOST }));
+        if crate::wide(bytes.len()) > ROOT_MOST {
+            return Err(refuse(Why::TooLarge { len: crate::wide(bytes.len()), most: ROOT_MOST }));
         }
         if bytes.len() < 80 + 96 || !bytes.starts_with(b"BLRR") || u32_at(bytes, 4).ok_or_else(truncated)? != 1 {
             return Err(refuse(Why::Malformed("not a root of format 1")));
@@ -473,7 +556,7 @@ impl<'a> Root<'a> {
         if found != namespace.0 && !crate::planted(crate::Plant::SkipNamespace) {
             return Err(refuse(Why::Namespace { found, wanted: namespace.0 }));
         }
-        let runs_n = usize::try_from(u32_at(bytes, 40).ok_or_else(truncated)?).map_err(|_| refuse(Why::Malformed("too many runs")))?;
+        let runs_n = crate::index(u32_at(bytes, 40).ok_or_else(truncated)?);
         if u32_at(bytes, 44).ok_or_else(truncated)? != 0 {
             return Err(refuse(Why::Malformed("nonzero reserved root field")));
         }
@@ -489,7 +572,7 @@ impl<'a> Root<'a> {
                 return Err(refuse(Why::Malformed("a root cut short")));
             }
             let generation = u64_at(bytes, at).ok_or_else(truncated)?;
-            let n = usize::try_from(u32_at(bytes, at + 8).ok_or_else(truncated)?).map_err(|_| refuse(Why::Malformed("too many shards")))?;
+            let n = crate::index(u32_at(bytes, at + 8).ok_or_else(truncated)?);
             at += 16;
             if u32_at(bytes, at - 4).ok_or_else(truncated)? != 0 || n > SHARDS_MOST {
                 return Err(refuse(Why::Malformed("invalid run header")));
@@ -512,7 +595,7 @@ impl<'a> Root<'a> {
             runs.push(Run::new(generation, shards).map_err(refuse)?);
         }
         if at != end {
-            return Err(refuse(Why::Length { len: bytes.len() as u64, wanted: (at + 96) as u64 }));
+            return Err(refuse(Why::Length { len: crate::wide(bytes.len()), wanted: crate::wide(at + 96) }));
         }
         let runs = Bounded::new(runs).map_err(refuse)?;
         let root = Root {

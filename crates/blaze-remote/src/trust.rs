@@ -40,7 +40,7 @@ pub use blaze_keyed::kind::Tier;
 use blaze_keyed::store::{Refused, SegmentRef, StoreError, Verifier, WireError};
 pub use blaze_keyed::store::Statement;
 use blaze_hex::Hex;
-use blaze_own::{Alloc, BTreeMap, BTreeSet, Vec, btree::Entry};
+use blaze_own::{Alloc, BTreeMap, BTreeSet, DropWith, Vec, btree::Entry, cap, replace_linear};
 #[cfg(feature = "sign")]
 use blaze_pqc::ed25519_sign::Ed25519SigningKey;
 
@@ -113,9 +113,13 @@ impl Signer {
     /// The signer of a seed in hex (64 digits), `what` naming where it came from. The error
     /// never holds the text.
     pub fn from_hex(what: &'static str, text: &str) -> Result<Signer, BadSeed> {
-        // Not the `DecodeError`: it names a byte of the seed.
-        let seed = blaze_hex::decode_array::<32>(text.trim().as_bytes()).map_err(|_| BadSeed { what })?;
-        Ok(Signer::from_seed(&seed))
+        // Deliberately redact all decoder details, which can include a byte of the seed.
+        use blaze_hex::DecodeError;
+        match blaze_hex::decode_array::<32>(text.trim().as_bytes()) {
+            Ok(seed) => Ok(Signer::from_seed(&seed)),
+            Err(DecodeError::Length { .. } | DecodeError::OddLength { .. }
+                | DecodeError::NotADigit { .. } | DecodeError::OutputTooSmall(_)) => Err(BadSeed { what }),
+        }
     }
 
     pub fn public(&self) -> PublicKey {
@@ -420,7 +424,7 @@ const KEY_ENTRY: usize = 56;
 /// The most keys a list may name.
 pub const KEYS_MOST: usize = 1024;
 /// The most bytes a key list may be.
-pub const KEY_LIST_MOST: u64 = (KEYS_HEADER + KEYS_MOST * KEY_ENTRY + 96) as u64;
+pub const KEY_LIST_MOST: u64 = crate::wide(KEYS_HEADER + KEYS_MOST * KEY_ENTRY + 96);
 
 impl<'a> KeyList<'a> {
     /// Its bytes in `alloc`, signed by `anchor`.
@@ -455,15 +459,16 @@ impl<'a> KeyList<'a> {
         let refuse = |why| Refusal::new(object, None, why);
         let truncated = || refuse(Why::Malformed("truncated key list"));
         crate::name::space(namespace).map_err(|why| refuse(Why::Name(why)))?;
-        if bytes.len() as u64 > KEY_LIST_MOST {
-            return Err(refuse(Why::TooLarge { len: bytes.len() as u64, most: KEY_LIST_MOST }));
+        let len = crate::wide(bytes.len());
+        if len > KEY_LIST_MOST {
+            return Err(refuse(Why::TooLarge { len, most: KEY_LIST_MOST }));
         }
         if bytes.len() < KEYS_HEADER + 96 || !bytes.starts_with(b"BLRK") || u32_at(bytes, 4).ok_or_else(truncated)? != 1 {
             return Err(refuse(Why::Malformed("not a key list of format 1")));
         }
-        let count = usize::try_from(u32_at(bytes, 32).ok_or_else(truncated)?).map_err(|_| refuse(Why::Malformed("key count exceeds address space")))?;
+        let count = crate::index(u32_at(bytes, 32).ok_or_else(truncated)?);
         if count > KEYS_MOST || bytes.len() != KEYS_HEADER + count * KEY_ENTRY + 96 {
-            return Err(refuse(Why::Length { len: bytes.len() as u64, wanted: (KEYS_HEADER + count.min(KEYS_MOST) * KEY_ENTRY + 96) as u64 }));
+            return Err(refuse(Why::Length { len, wanted: crate::wide(KEYS_HEADER + count.min(KEYS_MOST) * KEY_ENTRY + 96) }));
         }
         let body_len = bytes.len() - 64;
         let anchor = PublicKey(key_at(bytes, body_len - 32).ok_or_else(truncated)?);
@@ -625,21 +630,55 @@ impl Verifier for Bound<'_, '_> {
     }
 }
 
+/// One grant for every namespace. Keep teardown here so callers may still move
+/// the public toolchain out of `Trusted`.
+#[derive(Debug)]
+struct Anchors<'a> {
+    alloc: Alloc<'a>,
+    keys: BTreeMap<u64, cap::Vec<PublicKey>, Alloc<'a>>,
+}
+
+impl Anchors<'_> {
+    fn set(&mut self, namespace: u64, keys: &[PublicKey]) {
+        let slot = self.keys.entry(namespace).or_insert_with(cap::Vec::new);
+        with alloc = self.alloc {
+            replace_linear(slot, cap::Vec::from_slice(keys)).drop_with(self.alloc);
+        }
+    }
+}
+
+impl Clone for Anchors<'_> {
+    fn clone(&self) -> Self {
+        let mut copy = Self { alloc: self.alloc, keys: BTreeMap::new_in(self.alloc) };
+        for (&namespace, keys) in &self.keys {
+            copy.set(namespace, keys.as_slice());
+        }
+        copy
+    }
+}
+
+impl Drop for Anchors<'_> {
+    fn drop(&mut self) {
+        while let Some((_, keys)) = self.keys.pop_first() {
+            keys.drop_with(self.alloc);
+        }
+    }
+}
+
 /// What this machine trusts: per namespace, the anchors from settings, the highest key list
 /// serial seen, and the key list verified for this session; and the one toolchain it reads.
 /// Its tables are in the allocator it was made with.
 #[derive(Clone, Debug)]
 pub struct Trusted<'a> {
     pub toolchain: Toolchain,
-    alloc: Alloc<'a>,
-    anchors: BTreeMap<u64, Vec<PublicKey, Alloc<'a>>, Alloc<'a>>,
+    anchors: Anchors<'a>,
     seen: BTreeMap<u64, u64, Alloc<'a>>,
     lists: BTreeMap<u64, KeyList<'a>, Alloc<'a>>,
 }
 
 impl<'a> Trusted<'a> {
     pub fn new(toolchain: Toolchain, alloc: Alloc<'a>) -> Trusted<'a> {
-        Trusted { toolchain, alloc, anchors: BTreeMap::new_in(alloc), seen: BTreeMap::new_in(alloc), lists: BTreeMap::new_in(alloc) }
+        Trusted { toolchain, anchors: Anchors { alloc, keys: BTreeMap::new_in(alloc) }, seen: BTreeMap::new_in(alloc), lists: BTreeMap::new_in(alloc) }
     }
 
     /// Trusts `keys` as `namespace`'s anchors, in place of any before.
@@ -647,11 +686,11 @@ impl<'a> Trusted<'a> {
         if self.anchors(namespace) != keys {
             self.lists.remove(&namespace.0);
         }
-        self.anchors.insert(namespace.0, Vec::from_slice_in(keys, self.alloc));
+        self.anchors.set(namespace.0, keys);
     }
 
     pub fn anchors(&self, namespace: Namespace) -> &[PublicKey] {
-        self.anchors.get(&namespace.0).map_or(&[], |it| it.as_slice())
+        self.anchors.keys.get(&namespace.0).map_or(&[], |it| it.as_slice())
     }
 
     /// Records a serial already seen (persisted by the caller between processes).
@@ -674,13 +713,13 @@ impl<'a> Trusted<'a> {
     /// Decodes and takes the key list in `bytes` for `namespace`, refusing one older than any
     /// seen; its signature counted in `ledger`.
     pub fn take_list(&mut self, object: &str, namespace: Namespace, bytes: &[u8], ledger: &Ledger<'_>) -> Result<&KeyList<'a>, Refusal> {
-        let list = KeyList::decode(object, bytes, namespace, self.anchors(namespace), self.alloc, ledger)?;
+        let list = KeyList::decode(object, bytes, namespace, self.anchors(namespace), self.anchors.alloc, ledger)?;
         self.install_list(object, list)
     }
 
     /// A bucket key list is immutable and is addressed by its signed serial.
     pub(crate) fn take_named_list(&mut self, object: &str, namespace: Namespace, serial: u64, bytes: &[u8], ledger: &Ledger<'_>) -> Result<&KeyList<'a>, Refusal> {
-        let list = KeyList::decode(object, bytes, namespace, self.anchors(namespace), self.alloc, ledger)?;
+        let list = KeyList::decode(object, bytes, namespace, self.anchors(namespace), self.anchors.alloc, ledger)?;
         if list.serial != serial {
             return Err(Refusal::new(object, None, Why::Malformed("a key list under another serial")));
         }

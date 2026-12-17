@@ -157,12 +157,12 @@ impl<'a> Nfs3Conn<'a> {
         let mut reply_body = Scratch::new();
         while tx_out.len() - start < 16 * MOST_RPC_RECORD_BYTES {
             let pending = self.rx_buf.0.as_slice().get(self.rx_pos..).ok_or(())?;
-            let Some(header) = pending.get(..4) else {
+            let Some(header) = crate::read_array::<4>(pending) else {
                 break;
             };
-            let hdr = u32::from_be_bytes(header.try_into().map_err(|_| ())?);
+            let hdr = u32::from_be_bytes(header);
             let is_last = (hdr & 0x8000_0000) != 0;
-            let frag_len = usize::try_from(hdr & 0x7fff_ffff).map_err(|_| ())?;
+            let frag_len = crate::index32(hdr & 0x7fff_ffff);
             if self.assembled.0.len().saturating_add(frag_len) > MOST_RPC_RECORD_BYTES {
                 self.over_limit = true;
                 return Err(());
@@ -191,7 +191,11 @@ impl<'a> Nfs3Conn<'a> {
                     self.over_limit = true;
                     return Err(());
                 }
-                let rm = 0x8000_0000u32 | u32::try_from(reply_body.len()).map_err(|_| ())?;
+                let Ok(len) = u32::try_from(reply_body.len()) else {
+                    self.over_limit = true;
+                    return Err(());
+                };
+                let rm = 0x8000_0000u32 | len;
                 tx_out.extend_from_slice(&rm.to_be_bytes());
                 tx_out.extend_from_slice(&reply_body);
             }
@@ -496,7 +500,7 @@ fn handle_nfs3<'a>(
                 r.accept(xid, out)?;
                 // A nonexclusive VFS create implicitly truncates. NFS UNCHECKED
                 // may resize an existing file only when size was supplied.
-                if attrs.size.unwrap_or(0) > vfs.opts().limits.most_file_bytes as u64 {
+                if attrs.size.unwrap_or(0) > crate::offset(vfs.opts().limits.most_file_bytes) {
                     Err(VfsError::NoSpc)
                 } else {
                     let mode = attrs.mode.unwrap_or(0o644);
@@ -637,9 +641,11 @@ fn handle_nfs3<'a>(
             put_u64(out, total_bytes);
             put_u64(out, free_bytes);
             put_u64(out, free_bytes);
-            put_u64(out, vfs.opts().limits.most_inodes as u64);
-            put_u64(out, (vfs.opts().limits.most_inodes as u64).saturating_sub(vfs.stats().total_inodes));
-            put_u64(out, (vfs.opts().limits.most_inodes as u64).saturating_sub(vfs.stats().total_inodes));
+            let total = crate::offset(vfs.opts().limits.most_inodes);
+            let free = total.saturating_sub(vfs.stats().total_inodes);
+            put_u64(out, total);
+            put_u64(out, free);
+            put_u64(out, free);
             put_u32(out, 0); // invarsec
         }
 
@@ -656,7 +662,7 @@ fn handle_nfs3<'a>(
             put_u32(out, 65_536); // wtpref
             put_u32(out, 4096); // wtmult
             put_u32(out, 65_536); // dtpref
-            put_u64(out, vfs.opts().limits.most_file_bytes as u64); // maxfilesize
+            put_u64(out, crate::offset(vfs.opts().limits.most_file_bytes)); // maxfilesize
             put_u32(out, 1); // time_delta.seconds
             put_u32(out, 0); // time_delta.nseconds
             put_u32(out, 0x001a); // FSF3_SYMLINK | FSF3_HOMOGENEOUS | FSF3_CANSETTIME

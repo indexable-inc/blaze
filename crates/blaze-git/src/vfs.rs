@@ -239,8 +239,9 @@ impl<'a> LazyVfs<'a> {
 
     #[inline]
     fn slot(&self, ino: u64) -> Result<usize, VfsError> {
-        let idx = usize::try_from(ino.checked_sub(1).ok_or(VfsError::NoEnt)?)
-            .map_err(|_| VfsError::NoEnt)?;
+        let Ok(idx) = usize::try_from(ino.checked_sub(1).ok_or(VfsError::NoEnt)?) else {
+            return Err(VfsError::NoEnt);
+        };
         if self.node(idx)?.ino != ino {
             return Err(VfsError::NoEnt);
         }
@@ -282,11 +283,11 @@ impl<'a> LazyVfs<'a> {
         if self.nodes.len() >= self.opts.limits.most_inodes {
             return Err(VfsError::NoSpc);
         }
-        let ino = (self.nodes.len() as u64) + 1;
+        let ino = crate::offset(self.nodes.len()) + 1;
         with alloc = self.alloc {
             self.nodes.push(VfsNode { ino, parent, name_len, mtime_sec: now_sec, ctime_sec: now_sec, body });
         }
-        self.stats.total_inodes = self.nodes.len() as u64;
+        self.stats.total_inodes = ino;
         Ok(ino)
     }
 
@@ -342,7 +343,7 @@ impl<'a> LazyVfs<'a> {
 
         let mut iter = TreeIter::new(oid, &raw);
         while let Some(te) = iter.next_entry()? {
-            let name_str = core::str::from_utf8(te.name).map_err(|_| VfsError::Inval)?;
+            let name_str = component_str(te.name)?;
             validate_component(name_str)?;
             if base_children.len() >= capacity {
                 return Err(VfsError::NoSpc);
@@ -466,8 +467,8 @@ impl<'a> LazyVfs<'a> {
         let (kind, mode, nlink, size) = match &node.body {
             NodeBody::Dir(d) => {
                 let n = if d.loaded {
-                    u32::try_from(d.children.len()).map_err(|_| VfsError::NoSpc)?
-                        .checked_add(2).ok_or(VfsError::NoSpc)?
+                    let Ok(children) = u32::try_from(d.children.len()) else { return Err(VfsError::NoSpc) };
+                    children.checked_add(2).ok_or(VfsError::NoSpc)?
                 } else {
                     2
                 };
@@ -475,7 +476,7 @@ impl<'a> LazyVfs<'a> {
             }
             NodeBody::File(f) => {
                 let sz = if let Some(ref b) = f.overlay_bytes {
-                    b.len() as u64
+                    crate::offset(b.len())
                 } else {
                     f.size_hint.unwrap_or(0)
                 };
@@ -483,7 +484,7 @@ impl<'a> LazyVfs<'a> {
             }
             NodeBody::Symlink(s) => {
                 let sz = if let Some(ref t) = s.overlay_target {
-                    t.len() as u64
+                    crate::offset(t.len())
                 } else {
                     resolved_size.unwrap_or(0)
                 };
@@ -572,7 +573,7 @@ impl<'a> LazyVfs<'a> {
                     (Text::new(name.0.as_str()), *ino)
                 };
                 let attr = self.getattr(ino, store)?;
-                out.push(VfsDirEntry { name, ino, cookie: (pos + 1) as u64, attr });
+                out.push(VfsDirEntry { name, ino, cookie: crate::offset(pos + 1), attr });
             }
             Ok((out, end == total))
         }
@@ -585,13 +586,13 @@ impl<'a> LazyVfs<'a> {
         store: &impl ObjectStore<'a>,
     ) -> Result<Scratch<'a, u8>, VfsError> {
         let size = store.object_size(&oid, self.alloc)?.ok_or(VfsError::NoEnt)?;
-        if size > limit.min(self.opts.limits.most_file_bytes) as u64 {
+        if size > crate::offset(limit.min(self.opts.limits.most_file_bytes)) {
             return Err(VfsError::NoSpc);
         }
         let mut bytes = Scratch::new_in(self.alloc);
         let kind = (with alloc = self.alloc { crate::storage::read_verified(store, &oid, &mut bytes) })?
             .ok_or(VfsError::NoEnt)?;
-        if kind != ObjectKind::Blob || bytes.len() as u64 != size {
+        if kind != ObjectKind::Blob || crate::offset(bytes.len()) != size {
             return Err(VfsError::Inval);
         }
         self.stats.blobs_read_from_store = self.stats.blobs_read_from_store.saturating_add(1);
@@ -628,7 +629,7 @@ impl<'a> LazyVfs<'a> {
         };
         let whole = self.read_base_blob(oid, self.opts.limits.most_file_bytes, store)?;
         if let NodeBody::File(ref mut f) = self.nodes.get_mut(idx).ok_or(VfsError::NoEnt)?.body {
-            f.size_hint = Some(whole.len() as u64);
+            f.size_hint = Some(crate::offset(whole.len()));
         }
         let start = usize::try_from(offset).unwrap_or(whole.len()).min(whole.len());
         let end = start.saturating_add(count).min(whole.len());
@@ -682,7 +683,7 @@ impl<'a> LazyVfs<'a> {
             Some(_) | None => Scratch::new_in(self.alloc),
         };
         if let NodeBody::File(ref mut f) = self.nodes.get_mut(idx).ok_or(VfsError::NoEnt)?.body {
-            f.size_hint = Some(buf.len() as u64);
+            f.size_hint = Some(crate::offset(buf.len()));
             f.overlay_bytes = Some(buf);
         }
         self.stats.cow_promotions = self.stats.cow_promotions.saturating_add(1);
@@ -709,9 +710,9 @@ impl<'a> LazyVfs<'a> {
                 NodeBody::Symlink(_) => Err(VfsError::Inval),
             };
         }
-        let start = usize::try_from(offset).map_err(|_| VfsError::NoSpc)?;
+        let Ok(start) = usize::try_from(offset) else { return Err(VfsError::NoSpc) };
         let end = start.checked_add(data.len()).ok_or(VfsError::NoSpc)?;
-        if end > self.opts.limits.most_file_bytes.min(isize::MAX as usize) {
+        if end > self.opts.limits.most_file_bytes.min(usize::MAX >> 1) {
             return Err(VfsError::NoSpc);
         }
         self.ensure_file_cow(idx, false, store)?;
@@ -722,7 +723,7 @@ impl<'a> LazyVfs<'a> {
                 with alloc = self.alloc { buf.resize(end, 0); }
             }
             buf.as_mut_slice().get_mut(start..end).ok_or(VfsError::NoSpc)?.copy_from_slice(data);
-            f.size_hint = Some(buf.len() as u64);
+            f.size_hint = Some(crate::offset(buf.len()));
             f.dirty = true;
         }
         node.mtime_sec = now_sec;
@@ -749,8 +750,8 @@ impl<'a> LazyVfs<'a> {
         let mut changed_content = false;
 
         if let Some(new_sz) = size {
-            let new_len = usize::try_from(new_sz).map_err(|_| VfsError::NoSpc)?;
-            if new_len > self.opts.limits.most_file_bytes.min(isize::MAX as usize) {
+            let Ok(new_len) = usize::try_from(new_sz) else { return Err(VfsError::NoSpc) };
+            if new_len > self.opts.limits.most_file_bytes.min(usize::MAX >> 1) {
                 return Err(VfsError::NoSpc);
             }
             // Instant O_TRUNC when truncating to 0: no need to inflate the base blob!
@@ -758,7 +759,7 @@ impl<'a> LazyVfs<'a> {
             if let NodeBody::File(ref mut f) = self.nodes.get_mut(idx).ok_or(VfsError::NoEnt)?.body {
                 let buf = f.overlay_bytes.as_mut().ok_or(VfsError::Inval)?;
                 with alloc = self.alloc { buf.resize(new_len, 0); }
-                f.size_hint = Some(new_len as u64);
+                f.size_hint = Some(new_sz);
                 f.dirty = true;
                 changed_content = true;
             }
@@ -1393,7 +1394,7 @@ impl<'a> LazyVfs<'a> {
         }
         let mut iter = TreeIter::new(tree_oid, &raw);
         while let Some(te) = iter.next_entry()? {
-            let name = core::str::from_utf8(te.name).map_err(|_| VfsError::Inval)?;
+            let name = component_str(te.name)?;
             validate_component(name)?;
             let path = (with alloc = alloc { join_path(prefix, name) })?;
             if te.is_dir() {
@@ -1590,6 +1591,11 @@ impl<'a> LazyVfs<'a> {
     }
 }
 
+pub(crate) fn component_str(name: &[u8]) -> Result<&str, VfsError> {
+    let Ok(text) = core::str::from_utf8(name) else { return Err(VfsError::Inval) };
+    Ok(text)
+}
+
 fn validate_component(name: &str) -> Result<(), VfsError> {
     if !crate::valid_worktree_component(name.as_bytes()) {
         return Err(VfsError::Inval);
@@ -1719,7 +1725,7 @@ pub fn decode_overlay_status<'a>(
     bytes: &[u8],
     alloc: Alloc<'a>,
 ) -> Result<OverlayStatusManifest<'a>, GitError> {
-    let mal = |at: usize| GitError { file: GitFile::Slab, at: at as u64, kind: ErrorKind::Malformed };
+    let mal = |at: usize| GitError { file: GitFile::Slab, at: crate::offset(at), kind: ErrorKind::Malformed };
     if bytes.len() > MAX_OVERLAY_BYTES || bytes.len() < BGOV_FIXED_BYTES {
         return Err(mal(0));
     }
@@ -1739,7 +1745,7 @@ pub fn decode_overlay_status<'a>(
     if blaze_deflate::crc32(bytes.get(..body_end).ok_or_else(|| mal(0))?) != stored_crc {
         return Err(GitError {
             file: GitFile::Slab,
-            at: body_end as u64,
+            at: crate::offset(body_end),
             kind: ErrorKind::ChecksumMismatch,
         });
     }
@@ -1754,7 +1760,7 @@ pub fn decode_overlay_status<'a>(
         Some(_) | None => return Err(mal(at)),
     };
     at += 1;
-    let oid_raw: [u8; 20] = bytes.get(at..at + 20).ok_or_else(|| mal(at))?.try_into().map_err(|_| mal(at))?;
+    let oid_raw: [u8; 20] = bytes.get(at..).and_then(crate::read_array).ok_or_else(|| mal(at))?;
     at += 20;
     if !has_oid && oid_raw != [0; 20] { return Err(mal(at - 20)); }
     let head_oid = has_oid.then_some(Oid(oid_raw));
@@ -1765,13 +1771,14 @@ pub fn decode_overlay_status<'a>(
         Some(_) | None => return Err(mal(at)),
     };
     at += 1;
-    let branch_len = usize::try_from(crate::storage::fields::u32_le(bytes, at)).map_err(|_| mal(at))?;
+    let branch_len = crate::index32(crate::storage::fields::u32_le(bytes, at));
     at += 4;
     if branch_len > crate::MAX_PATH_BYTES || branch_len > body_end - at || (!has_branch && branch_len != 0) {
         return Err(mal(at));
     }
     let branch = if has_branch {
-        let s = core::str::from_utf8(bytes.get(at..at + branch_len).ok_or_else(|| mal(at))?).map_err(|_| mal(at))?;
+        let s = core::str::from_utf8(bytes.get(at..at + branch_len).ok_or_else(|| mal(at))?)
+            .map_err(|error| mal(at + error.valid_up_to()))?;
         if !crate::refs::ref_name_safe(s) {
             return Err(mal(at));
         }
@@ -1789,7 +1796,7 @@ pub fn decode_overlay_status<'a>(
     counts.deleted = crate::storage::fields::u32_le(bytes, at + 4);
     counts.typechanged = crate::storage::fields::u32_le(bytes, at + 8);
     counts.untracked = crate::storage::fields::u32_le(bytes, at + 12);
-    let entry_count = usize::try_from(crate::storage::fields::u32_le(bytes, at + 16)).map_err(|_| mal(at))?;
+    let entry_count = crate::index32(crate::storage::fields::u32_le(bytes, at + 16));
     at += 20;
 
     if entry_count > VfsLimits::SHIPPED.most_inodes || entry_count > (body_end - at) / 8 {
@@ -1804,12 +1811,13 @@ pub fn decode_overlay_status<'a>(
         let worktree = decode_file_status(*worktree).ok_or_else(|| mal(at + 1))?;
         if *flag > 1 { return Err(mal(at + 2)); }
         let unmerged = *flag != 0;
-        let plen = usize::try_from(crate::storage::fields::u32_le(bytes, at + 3)).map_err(|_| mal(at))?;
+        let plen = crate::index32(crate::storage::fields::u32_le(bytes, at + 3));
         at += 7;
         if plen > body_end - at {
             return Err(mal(at));
         }
-        let p = core::str::from_utf8(bytes.get(at..at + plen).ok_or_else(|| mal(at))?).map_err(|_| mal(at))?;
+        let p = core::str::from_utf8(bytes.get(at..at + plen).ok_or_else(|| mal(at))?)
+            .map_err(|error| mal(at + error.valid_up_to()))?;
         if !valid_overlay_path(p, worktree) {
             return Err(mal(at));
         }

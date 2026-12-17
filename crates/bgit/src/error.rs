@@ -198,6 +198,45 @@ impl StdError for BgitError {
     }
 }
 
+/// Preserve the CLI diagnostic and error kind while exposing the original failure.
+#[derive(Debug)]
+struct Context<E> {
+    context: io::Error,
+    cause: E,
+}
+
+impl<E> fmt::Display for Context<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.context, f)
+    }
+}
+
+impl<E: StdError + 'static> StdError for Context<E> {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        Some(&self.cause)
+    }
+}
+
+pub(crate) fn with_cause<E: StdError + Send + Sync + 'static>(context: io::Error, cause: E) -> io::Error {
+    io::Error::new(context.kind(), Context { context, cause })
+}
+
+/// Some APIs return the rejected value itself instead of an Error.
+#[derive(Debug)]
+struct Rejected<T>(T);
+
+impl<T: fmt::Debug> fmt::Display for Rejected<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&self.0, f)
+    }
+}
+
+impl<T: fmt::Debug> StdError for Rejected<T> {}
+
+pub(crate) fn with_detail<T: fmt::Debug + Send + Sync + 'static>(context: io::Error, detail: T) -> io::Error {
+    with_cause(context, Rejected(detail))
+}
+
 /// Keep the decoder's byte offset alongside the tree entry or symlink context.
 #[derive(Debug)]
 struct Utf8Failure {

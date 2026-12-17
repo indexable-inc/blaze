@@ -28,6 +28,7 @@ use blaze_git::{
 };
 use blaze_git_fetch::{Kind as ObjectKind, Lines, Oid, Pkt, store::Commit};
 use blaze_own::{Alloc, Vec as OwnVec};
+use bstd::safety::ScopeGuard;
 
 use crate::{
     error::{BgitError, GitOp, git_err},
@@ -383,7 +384,7 @@ impl<'a> UploadPackClient<'a> {
             // parse_fetch_and_unpack validated section order and every shallow OID.
             // Only inspect the headers, never the binary pack or progress messages.
             let mut lines = Lines::new(&resp);
-            let mut boundaries = Vec::new();
+            let mut boundaries = Scratch::new_in(alloc);
             loop {
                 let pkt = lines.expect_line().map_err(|e| {
                     io::Error::new(io::ErrorKind::InvalidData, format!("clone shallow-info: {e:?}"))
@@ -398,8 +399,10 @@ impl<'a> UploadPackClient<'a> {
                             if boundaries.len().saturating_add(hex.len()) >= 64 << 20 {
                                 return Err(io::Error::new(io::ErrorKind::InvalidData, "shallow file exceeds 64 MiB"));
                             }
-                            boundaries.extend_from_slice(hex);
-                            boundaries.push(b'\n');
+                            with alloc = alloc {
+                                boundaries.extend_from_slice(hex);
+                                boundaries.push(b'\n');
+                            }
                         }
                     }
                     Pkt::Delim => {}
@@ -423,32 +426,59 @@ impl<'a> UploadPackClient<'a> {
     }
 }
 
+/// Close unfinished sessions on every exit. Normal completion closes explicitly
+/// before publishing refs or reporting a successful push.
+fn with_session<S, T>(
+    session: S,
+    service: &str,
+    close: impl FnOnce(S) -> io::Result<()>,
+    run: impl FnOnce(&mut Option<S>) -> io::Result<T>,
+) -> io::Result<T> {
+    let mut cleanup = Ok(());
+    let result = {
+        let mut guard = ScopeGuard::new(Some(session), |pending| {
+            if let Some(session) = pending {
+                cleanup = close(session);
+            }
+        });
+        run(&mut guard)
+    };
+    match (result, cleanup) {
+        (result, Ok(())) => result,
+        (Ok(_), Err(close)) => Err(close),
+        (Err(primary), Err(close)) => {
+            if let Err(report) = writeln!(io::stderr(), "bgit: closing failed {service} session: {close}") {
+                let context = io::Error::new(primary.kind(), format!(
+                    "{primary} (closing failed {service} session: {close}, writing stderr: {report})"
+                ));
+                return Err(crate::error::with_cause(context, primary));
+            }
+            Err(primary)
+        }
+    }
+}
+
 /// Lists remote refs over Git Protocol v2 (`https://` HTTP/2+TLS1.3, `http://`, `ssh://`/`git@`).
 pub(crate) fn remote_ls_remote<'a>(
     url: &str,
     alloc: Alloc<'a>,
     out: &mut dyn Write,
 ) -> io::Result<()> {
-    let mut client = Some(UploadPackClient::open(url, alloc)?);
-    defer {
-        if let Some(c) = client.take() {
-            if let Err(e) = c.close() {
-                let _ = writeln!(io::stderr(), "bgit: closing failed upload-pack session: {e}");
+    let client = UploadPackClient::open(url, alloc)?;
+    with_session(client, "upload-pack", UploadPackClient::close, |client| {
+        let session = client.as_mut().ok_or_else(|| io::Error::other("upload-pack session closed"))?;
+        let refs = session.ls_refs(&[], alloc)?;
+        for r in &refs {
+            match r.oid {
+                Some(oid) => writeln!(out, "{oid}\t{}", r.name.as_str())?,
+                None => writeln!(out, "unborn\t{}", r.name.as_str())?,
             }
         }
-    }
-    let session = client.as_mut().ok_or_else(|| io::Error::other("upload-pack session closed"))?;
-    let refs = session.ls_refs(&[], alloc)?;
-    for r in &refs {
-        match r.oid {
-            Some(oid) => writeln!(out, "{oid}\t{}", r.name.as_str())?,
-            None => writeln!(out, "unborn\t{}", r.name.as_str())?,
+        if let Some(c) = client.take() {
+            c.close()?;
         }
-    }
-    if let Some(c) = client.take() {
-        c.close()?;
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 pub(crate) fn validate_clone_destination(dest: &Path) -> io::Result<()> {
@@ -481,144 +511,139 @@ pub(crate) fn remote_clone<'a>(
     if dest_dir.try_exists()? && std::fs::read_dir(dest_dir)?.next().transpose()?.is_some() {
         return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("clone destination {} is not empty", dest_dir.display())));
     }
-    let mut client = Some(UploadPackClient::open(url, alloc)?);
-    defer {
-        if let Some(c) = client.take() {
-            if let Err(e) = c.close() {
-                let _ = writeln!(io::stderr(), "bgit: closing failed upload-pack session: {e}");
+    let client = UploadPackClient::open(url, alloc)?;
+    with_session(client, "upload-pack", UploadPackClient::close, |client| {
+        // On shallow/filtered clones from GitHub repos, fetch only HEAD + heads (skipping thousands
+        // of `refs/pull/*` refs) and default to single-branch on `--depth` (matching `git clone --depth`)!
+        let prefixes: &[&str] = if params.depth.is_some() {
+            &["HEAD", "refs/heads/"]
+        } else if params.filter.is_some() {
+            &["HEAD", "refs/heads/", "refs/tags/"]
+        } else {
+            &[]
+        };
+        let session = client.as_mut().ok_or_else(|| io::Error::other("upload-pack session closed"))?;
+        let remote_refs = session.ls_refs(prefixes, alloc)?;
+        let proto = session.proto_label();
+
+        let mut head_sym = None;
+        let mut head_oid: Option<Oid> = None;
+        for r in &remote_refs {
+            let name = r.name.as_str();
+            if name == "HEAD" {
+                head_oid = r.oid;
+                head_sym = r.symref_target.as_deref();
             }
         }
-    }
-    // On shallow/filtered clones from GitHub repos, fetch only HEAD + heads (skipping thousands
-    // of `refs/pull/*` refs) and default to single-branch on `--depth` (matching `git clone --depth`)!
-    let prefixes: &[&str] = if params.depth.is_some() {
-        &["HEAD", "refs/heads/"]
-    } else if params.filter.is_some() {
-        &["HEAD", "refs/heads/", "refs/tags/"]
-    } else {
-        &[]
-    };
-    let session = client.as_mut().ok_or_else(|| io::Error::other("upload-pack session closed"))?;
-    let remote_refs = session.ls_refs(prefixes, alloc)?;
-    let proto = session.proto_label();
-
-    let mut head_sym = None;
-    let mut head_oid: Option<Oid> = None;
-    for r in &remote_refs {
-        let name = r.name.as_str();
-        if name == "HEAD" {
-            head_oid = r.oid;
-            head_sym = r.symref_target.as_deref();
-        }
-    }
-    let wants = if params.depth.is_some() {
-        // Only HEAD will be fetched. Never publish a different advertised branch tip.
-        if remote_refs.iter().any(|r| Some(r.name.as_str()) == head_sym && r.oid != head_oid) {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "shallow clone branch disagrees with HEAD"));
-        }
-        Scratch::from_slice_in(head_oid.as_slice(), alloc)
-    } else {
-        // Skip GitHub's internal pull-request refs on clone.
-        let tips = remote_refs.iter().filter(|r| !r.name.starts_with("refs/pull/")).filter_map(|r| r.oid);
-        with alloc = alloc { WireClient::unique_tips(tips) }
-    };
-
-    let mut store = BgitDiskStore::init(dest_dir, alloc)?;
-    let shallow = params.depth.map(|_| store.bgit_dir.join("shallow"));
-    let unpacked_count = session.fetch_into_store(&wants, &[], params, shallow.as_deref(), &mut store, alloc)?;
-    let reconnects = session.reconnects();
-    if let Some(c) = client.take() {
-        c.close()?;
-    }
-
-    // Apply local branch/tag refs & HEAD, plus `refs/remotes/origin/*` tracking refs!
-    let mut updates = Scratch::new_in(alloc);
-    for r in &remote_refs {
-        let name = r.name.as_str();
-        if name == "HEAD" || name.starts_with("refs/pull/") {
-            continue;
-        }
-        if params.depth.is_some() && head_sym != Some(name) {
-            continue;
-        }
-        let Some(oid) = r.oid else {
-            continue;
+        let wants = if params.depth.is_some() {
+            // Only HEAD will be fetched. Never publish a different advertised branch tip.
+            if remote_refs.iter().any(|r| Some(r.name.as_str()) == head_sym && r.oid != head_oid) {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "shallow clone branch disagrees with HEAD"));
+            }
+            Scratch::from_slice_in(head_oid.as_slice(), alloc)
+        } else {
+            // Skip GitHub's internal pull-request refs on clone.
+            let tips = remote_refs.iter().filter(|r| !r.name.starts_with("refs/pull/")).filter_map(|r| r.oid);
+            with alloc = alloc { WireClient::unique_tips(tips) }
         };
-        updates.push_in(RefUpdate {
-            name: Text::from_str_in(name, alloc),
-            old: None,
-            new: oid,
-        });
-        if let Some(branch) = name.strip_prefix("refs/heads/") {
-            let remote_ref = format!("refs/remotes/origin/{branch}");
+
+        let mut store = BgitDiskStore::init(dest_dir, alloc)?;
+        let shallow = params.depth.map(|_| store.bgit_dir.join("shallow"));
+        let unpacked_count = session.fetch_into_store(&wants, &[], params, shallow.as_deref(), &mut store, alloc)?;
+        let reconnects = session.reconnects();
+        if let Some(c) = client.take() {
+            c.close()?;
+        }
+
+        // Apply local branch/tag refs & HEAD, plus `refs/remotes/origin/*` tracking refs!
+        let mut updates = Scratch::new_in(alloc);
+        for r in &remote_refs {
+            let name = r.name.as_str();
+            if name == "HEAD" || name.starts_with("refs/pull/") {
+                continue;
+            }
+            if params.depth.is_some() && head_sym != Some(name) {
+                continue;
+            }
+            let Some(oid) = r.oid else {
+                continue;
+            };
             updates.push_in(RefUpdate {
-                name: Text::from_str_in(&remote_ref, alloc),
+                name: Text::from_str_in(name, alloc),
                 old: None,
                 new: oid,
             });
-        }
-    }
-    crate::disk::apply_ref_updates_all(&mut store, &updates, alloc)?;
-    if let Some(sym) = head_sym {
-        store
-            .write_head(&RefTarget::Symbolic(Text::from_str_in(sym, alloc)))
-            .map_err(|e| io::Error::other(format!("{e}")))?;
-    } else if let Some(oid) = head_oid {
-        store
-            .write_head(&RefTarget::Direct(oid))
-            .map_err(|e| io::Error::other(format!("{e}")))?;
-    }
-    store.flush()?;
-
-    // Materialize HEAD commit tree & populate `.bgit/index` unless `--vfs` or `--filter=blob:none`.
-    let mut checked_out = 0u32;
-    let is_blobless = params.filter.is_some_and(|f| f.contains("blob:none"));
-    if let Some(tip) = head_oid.filter(|_| checkout && !is_blobless) {
-        let mut buf = Scratch::new_in(alloc);
-        let kind = with alloc = alloc { store.read_object_into(&tip, &mut buf) }
-            .map_err(git_err(GitOp::ReadObject(tip)))?;
-        // HEAD of a fresh clone names a commit: anything else is a broken remote, not "no checkout".
-        if kind != Some(ObjectKind::Commit) {
-            return Err(BgitError::WrongObject { oid: tip, want: ObjectKind::Commit, got: kind }.into());
-        }
-        let c = Commit::parse(&buf)
-            .map_err(|(at, why)| io::Error::from(BgitError::CommitParse { oid: tip, at, why }))?;
-        let flat = crate::index_io::flatten_tree(&store, c.tree, alloc)?;
-        for (path, &(mode, oid)) in &flat {
-            let dst = worktree_target(dest_dir, path)?;
-            if mode == 0o160000 {
-                // A gitlink names a commit in a separate repository.
-                crate::disk::ensure_directory(&dst)?;
-                continue;
+            if let Some(branch) = name.strip_prefix("refs/heads/") {
+                let remote_ref = format!("refs/remotes/origin/{branch}");
+                updates.push_in(RefUpdate {
+                    name: Text::from_str_in(&remote_ref, alloc),
+                    old: None,
+                    new: oid,
+                });
             }
-            with alloc = alloc {
-                crate::index_io::write_blob_to_worktree(&store, &dst, mode, oid, &mut buf)
-            }?;
-            checked_out = checked_out.checked_add(1)
-                .ok_or_else(|| io::Error::other("checkout count overflow"))?;
         }
-        let idx = crate::index_io::index_from_flat_tree(dest_dir, &flat);
-        crate::index_io::write_index(dest_dir, &idx)?;
-    }
+        crate::disk::apply_ref_updates_all(&mut store, &updates, alloc)?;
+        if let Some(sym) = head_sym {
+            store
+                .write_head(&RefTarget::Symbolic(Text::from_str_in(sym, alloc)))
+                .map_err(|e| io::Error::other(format!("{e}")))?;
+        } else if let Some(oid) = head_oid {
+            store
+                .write_head(&RefTarget::Direct(oid))
+                .map_err(|e| io::Error::other(format!("{e}")))?;
+        }
+        store.flush()?;
 
-    // Record `origin` URL in `.bgit/config` so `bgit fetch` / `bgit pull` / `bgit push` work immediately.
-    let cfg_path = crate::index_io::GitConfig::config_path_for(dest_dir)?;
-    let mut cfg = crate::index_io::GitConfig::load_file(&cfg_path)?;
-    cfg.set("remote.origin.url", url)?;
-    cfg.save_file(&cfg_path)?;
+        // Materialize HEAD commit tree & populate `.bgit/index` unless `--vfs` or `--filter=blob:none`.
+        let mut checked_out = 0u32;
+        let is_blobless = params.filter.is_some_and(|f| f.contains("blob:none"));
+        if let Some(tip) = head_oid.filter(|_| checkout && !is_blobless) {
+            let mut buf = Scratch::new_in(alloc);
+            let kind = with alloc = alloc { store.read_object_into(&tip, &mut buf) }
+                .map_err(git_err(GitOp::ReadObject(tip)))?;
+            // HEAD of a fresh clone names a commit: anything else is a broken remote, not "no checkout".
+            if kind != Some(ObjectKind::Commit) {
+                return Err(BgitError::WrongObject { oid: tip, want: ObjectKind::Commit, got: kind }.into());
+            }
+            let c = Commit::parse(&buf)
+                .map_err(|(at, why)| io::Error::from(BgitError::CommitParse { oid: tip, at, why }))?;
+            let flat = crate::index_io::flatten_tree(&store, c.tree, alloc)?;
+            for (path, &(mode, oid)) in &flat {
+                let dst = worktree_target(dest_dir, path)?;
+                if mode == 0o160000 {
+                    // A gitlink names a commit in a separate repository.
+                    crate::disk::ensure_directory(&dst)?;
+                    continue;
+                }
+                with alloc = alloc {
+                    crate::index_io::write_blob_to_worktree(&store, &dst, mode, oid, &mut buf)
+                }?;
+                checked_out = checked_out.checked_add(1)
+                    .ok_or_else(|| io::Error::other("checkout count overflow"))?;
+            }
+            let idx = crate::index_io::index_from_flat_tree(dest_dir, &flat);
+            crate::index_io::write_index(dest_dir, &idx)?;
+        }
 
-    writeln!(
-        out,
-        "cloned {} into {} (proto={}{}, objects={}, refs={}, files={})",
-        url,
-        dest_dir.display(),
-        proto,
-        ReconnectsNote(reconnects),
-        unpacked_count,
-        remote_refs.len(),
-        checked_out
-    )?;
-    Ok(())
+        // Record `origin` URL in `.bgit/config` so `bgit fetch` / `bgit pull` / `bgit push` work immediately.
+        let cfg_path = crate::index_io::GitConfig::config_path_for(dest_dir)?;
+        let mut cfg = crate::index_io::GitConfig::load_file(&cfg_path)?;
+        cfg.set("remote.origin.url", url)?;
+        cfg.save_file(&cfg_path)?;
+
+        writeln!(
+            out,
+            "cloned {} into {} (proto={}{}, objects={}, refs={}, files={})",
+            url,
+            dest_dir.display(),
+            proto,
+            ReconnectsNote(reconnects),
+            unpacked_count,
+            remote_refs.len(),
+            checked_out
+        )?;
+        Ok(())
+    })
 }
 
 /// Fetches refs and missing objects over Protocol v2 (HTTP/2+TLS 1.3 or SSH) into `repo_root`,
@@ -631,71 +656,66 @@ pub(crate) fn remote_fetch<'a>(
     alloc: Alloc<'a>,
     out: &mut dyn Write,
 ) -> io::Result<u32> {
-    let mut client = Some(UploadPackClient::open(url, alloc)?);
-    defer {
+    let client = UploadPackClient::open(url, alloc)?;
+    with_session(client, "upload-pack", UploadPackClient::close, |client| {
+        let session = client.as_mut().ok_or_else(|| io::Error::other("upload-pack session closed"))?;
+        let remote_refs = session.ls_refs(&["refs/heads/", "refs/tags/"], alloc)?;
+        let proto = session.proto_label();
+
+        let mut store = open_or_infect(repo_root, alloc)?;
+        let mut local_refs = Scratch::new_in(alloc);
+        with alloc = alloc { store.list_refs_into("refs/", &mut local_refs) }
+            .map_err(|e| io::Error::other(format!("{e}")))?;
+        let haves = with alloc = alloc {
+            WireClient::unique_tips(local_refs.iter().filter_map(|lr| match &lr.target {
+                RefTarget::Direct(oid) => Some(*oid),
+                RefTarget::Symbolic(_) => None,
+            }))
+        };
+        let wants = with alloc = alloc {
+            WireClient::unique_tips(remote_refs.iter().filter_map(|r| r.oid))
+        };
+
+        let unpacked_count = session.fetch_into_store(&wants, &haves, params, None, &mut store, alloc)?;
+        let reconnects = session.reconnects();
         if let Some(c) = client.take() {
-            if let Err(e) = c.close() {
-                let _ = writeln!(io::stderr(), "bgit: closing failed upload-pack session: {e}");
-            }
+            c.close()?;
         }
-    }
-    let session = client.as_mut().ok_or_else(|| io::Error::other("upload-pack session closed"))?;
-    let remote_refs = session.ls_refs(&["refs/heads/", "refs/tags/"], alloc)?;
-    let proto = session.proto_label();
 
-    let mut store = open_or_infect(repo_root, alloc)?;
-    let mut local_refs = Scratch::new_in(alloc);
-    with alloc = alloc { store.list_refs_into("refs/", &mut local_refs) }
-        .map_err(|e| io::Error::other(format!("{e}")))?;
-    let haves = with alloc = alloc {
-        WireClient::unique_tips(local_refs.iter().filter_map(|lr| match &lr.target {
-            RefTarget::Direct(oid) => Some(*oid),
-            RefTarget::Symbolic(_) => None,
-        }))
-    };
-    let wants = with alloc = alloc {
-        WireClient::unique_tips(remote_refs.iter().filter_map(|r| r.oid))
-    };
+        let mut updates = Scratch::new_in(alloc);
+        for r in &remote_refs {
+            let Some(oid) = r.oid else {
+                continue;
+            };
+            let local_ref = if let Some(branch) = r.name.as_str().strip_prefix("refs/heads/") {
+                format!("refs/remotes/{remote_name}/{branch}")
+            } else if r.name.as_str().starts_with("refs/tags/") {
+                r.name.as_str().to_owned()
+            } else {
+                continue;
+            };
+            updates.push_in(RefUpdate {
+                name: Text::from_str_in(&local_ref, alloc),
+                old: None,
+                new: oid,
+            });
+        }
+        crate::disk::apply_ref_updates_all(&mut store, &updates, alloc)?;
 
-    let unpacked_count = session.fetch_into_store(&wants, &haves, params, None, &mut store, alloc)?;
-    let reconnects = session.reconnects();
-    if let Some(c) = client.take() {
-        c.close()?;
-    }
+        crate::disk::mirror_overlay_objects_to_git(&store, repo_root, alloc)?;
+        store.flush()?;
+        for update in &updates {
+            crate::disk::mirror_ref_to_git(repo_root, update.name.as_str(), update.new)?;
+        }
 
-    let mut updates = Scratch::new_in(alloc);
-    for r in &remote_refs {
-        let Some(oid) = r.oid else {
-            continue;
-        };
-        let local_ref = if let Some(branch) = r.name.as_str().strip_prefix("refs/heads/") {
-            format!("refs/remotes/{remote_name}/{branch}")
-        } else if r.name.as_str().starts_with("refs/tags/") {
-            r.name.as_str().to_owned()
-        } else {
-            continue;
-        };
-        updates.push_in(RefUpdate {
-            name: Text::from_str_in(&local_ref, alloc),
-            old: None,
-            new: oid,
-        });
-    }
-    crate::disk::apply_ref_updates_all(&mut store, &updates, alloc)?;
-
-    crate::disk::mirror_overlay_objects_to_git(&store, repo_root, alloc)?;
-    store.flush()?;
-    for update in &updates {
-        crate::disk::mirror_ref_to_git(repo_root, update.name.as_str(), update.new)?;
-    }
-
-    writeln!(
-        out,
-        "From {url} (proto={proto}{})\n * fetched {unpacked_count} object(s), updated {} ref(s)",
-        ReconnectsNote(reconnects),
-        updates.len()
-    )?;
-    Ok(unpacked_count)
+        writeln!(
+            out,
+            "From {url} (proto={proto}{})\n * fetched {unpacked_count} object(s), updated {} ref(s)",
+            ReconnectsNote(reconnects),
+            updates.len()
+        )?;
+        Ok(unpacked_count)
+    })
 }
 
 /// `, reconnects=N` when idempotent requests were replayed on a fresh connection, so a flaky
@@ -782,57 +802,52 @@ pub(crate) fn remote_push<'a>(
             report_push_result(&push_resp, advert.sideband_64k, &full_ref, remote_old, local_oid, alloc, out)
         }
         RemoteUrl::Ssh(target) => {
-            let mut ssh = Some(SshSession::connect(&target, "git-receive-pack", false)?);
-            defer {
-                if let Some(s) = ssh.take() {
-                    if let Err(e) = s.finish(false) {
-                        let _ = writeln!(io::stderr(), "bgit: closing failed receive-pack session: {e}");
+            let ssh = SshSession::connect(&target, "git-receive-pack", false)?;
+            with_session(ssh, "receive-pack", |s| s.finish(false), |ssh| {
+                let session = ssh.as_mut().ok_or_else(|| io::Error::other("SSH session closed"))?;
+                let advert_bytes = session.read_pkt_until_flush()?;
+                let advert = with alloc = alloc { WireClient::parse_receive_pack_advert(&advert_bytes) }
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e}")))?;
+
+                let remote_old = advert
+                    .refs
+                    .iter()
+                    .find(|r| r.name.as_str() == full_ref)
+                    .and_then(|r| r.oid)
+                    .unwrap_or(ZERO_OID);
+                if remote_old == local_oid {
+                    if let Some(s) = ssh.take() {
+                        s.finish(true)?;
                     }
+                    writeln!(out, "Everything up-to-date ({full_ref} @ {local_oid})")?;
+                    return Ok(());
                 }
-            }
-            let session = ssh.as_mut().ok_or_else(|| io::Error::other("SSH session closed"))?;
-            let advert_bytes = session.read_pkt_until_flush()?;
-            let advert = with alloc = alloc { WireClient::parse_receive_pack_advert(&advert_bytes) }
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e}")))?;
 
-            let remote_old = advert
-                .refs
-                .iter()
-                .find(|r| r.name.as_str() == full_ref)
-                .and_then(|r| r.oid)
-                .unwrap_or(ZERO_OID);
-            if remote_old == local_oid {
+                let updates = [RefUpdate {
+                    name: Text::from_str_in(&full_ref, alloc),
+                    old: Some(remote_old),
+                    new: local_oid,
+                }];
+                let mut push_req = OwnVec::new_in(alloc);
+                WireClient::encode_push_request(
+                    &store,
+                    &advert,
+                    &updates,
+                    true,
+                    WireLimits::SHIPPED,
+                    PackWriteOpts::FAST,
+                    alloc,
+                    &mut push_req,
+                )
+                .map_err(|e| io::Error::other(format!("encode push: {e}")))?;
+
+                session.write_all(&push_req)?;
+                let push_resp = session.read_to_end()?;
                 if let Some(s) = ssh.take() {
-                    s.finish(true)?;
+                    s.finish(false)?;
                 }
-                writeln!(out, "Everything up-to-date ({full_ref} @ {local_oid})")?;
-                return Ok(());
-            }
-
-            let updates = [RefUpdate {
-                name: Text::from_str_in(&full_ref, alloc),
-                old: Some(remote_old),
-                new: local_oid,
-            }];
-            let mut push_req = OwnVec::new_in(alloc);
-            WireClient::encode_push_request(
-                &store,
-                &advert,
-                &updates,
-                true,
-                WireLimits::SHIPPED,
-                PackWriteOpts::FAST,
-                alloc,
-                &mut push_req,
-            )
-            .map_err(|e| io::Error::other(format!("encode push: {e}")))?;
-
-            session.write_all(&push_req)?;
-            let push_resp = session.read_to_end()?;
-            if let Some(s) = ssh.take() {
-                s.finish(false)?;
-            }
-            report_push_result(&push_resp, advert.sideband_64k, &full_ref, remote_old, local_oid, alloc, out)
+                report_push_result(&push_resp, advert.sideband_64k, &full_ref, remote_old, local_oid, alloc, out)
+            })
         }
     }
 }

@@ -159,13 +159,21 @@ impl Digest {
             }
             return Err(DigestRefused::Length { algo, digits });
         }
+        // The fixed array and exact digit count rule out buffer and length errors.
+        // NotHex identifies the algorithm without retaining any input bytes.
+        let refused = |error| match error {
+            blaze_hex::DecodeError::NotADigit { .. } => DigestRefused::NotHex { algo },
+            blaze_hex::DecodeError::Length { actual, .. } => DigestRefused::Length { algo, digits: actual },
+            blaze_hex::DecodeError::OddLength { len } => DigestRefused::Length { algo, digits: len },
+            blaze_hex::DecodeError::OutputTooSmall(_) => DigestRefused::Length { algo, digits },
+        };
         match algo {
             Algo::Sha256 | Algo::Blake3 => {
-                let decoded = blaze_hex::decode_array::<32>(hex.as_bytes()).map_err(|_| DigestRefused::NotHex { algo })?;
+                let decoded = blaze_hex::decode_array::<32>(hex.as_bytes()).map_err(refused)?;
                 Self::new(algo, &decoded).ok_or(DigestRefused::Length { algo, digits })
             }
             Algo::Sha512 => {
-                let bytes = blaze_hex::decode_array::<64>(hex.as_bytes()).map_err(|_| DigestRefused::NotHex { algo })?;
+                let bytes = blaze_hex::decode_array::<64>(hex.as_bytes()).map_err(refused)?;
                 Ok(Digest { algo, bytes })
             }
         }
@@ -283,7 +291,7 @@ impl Hashing {
             }
             Other::Sha512(it) => it.update(bytes),
         }
-        self.len = self.len.saturating_add(bytes.len() as u64);
+        self.len = self.len.saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
     }
 
     pub fn finish(self) -> Hashed {

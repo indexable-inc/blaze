@@ -24,7 +24,8 @@ use blaze_git_fetch::{
     TreeLimits, TreeWhy,
     store::{ObjectDb, ObjectSource, StoreWhy},
 };
-use blaze_own::{Alloc, AllocFailure, Vec};
+use blaze_own::cap::{String as CapString, Vec as CapVec};
+use blaze_own::{Alloc, AllocFailure, DropWith, Int as _, LinearGuard, Vec};
 use blaze_tar::{Event, Kind as TarKind, Links, Reader};
 use blaze_text::{Put, PutDisplay as _, Show, Writes as _};
 
@@ -247,8 +248,8 @@ fn gzip_stated_size(archive: &[u8]) -> u64 {
 pub fn crate_room(archive: &[u8], limits: &Limits) -> CrateRoom {
     let limits = &limits.bounded();
     let stated = gzip_stated_size(archive);
-    let inflated = limits.most_inflated.min((archive.len() as u64).saturating_mul(limits.most_ratio));
-    let most = inflated.saturating_mul(2).saturating_add((pack::HEADER + pack::FOOTER) as u64);
+    let inflated = limits.most_inflated.min(archive.len().widen_to::<u64>().saturating_mul(limits.most_ratio));
+    let most = inflated.saturating_mul(2).saturating_add((pack::HEADER + pack::FOOTER).widen_to());
     CrateRoom { stated: stated.min(inflated), most }
 }
 
@@ -288,8 +289,11 @@ pub fn crate_record_in<'a, S: Sink>(
     out: S,
     alloc: Alloc<'a>,
 ) -> Result<(S, Made), UnpackError> {
-    let verified = VerifiedCrate::verify(archive, sha256)
-        .map_err(|_| UnpackError::Pack(PackRefused::Form { why: "crate archive SHA-256 mismatch" }))?;
+    // The public unpack error carries a static reason. Fetch callers needing the
+    // observed digest call verify directly before entering verified_record_in.
+    let Ok(verified) = VerifiedCrate::verify(archive, sha256) else {
+        return Err(UnpackError::Pack(PackRefused::Form { why: "crate archive SHA-256 mismatch" }));
+    };
     verified_record_in(name, version, verified, limits, out, alloc)
 }
 
@@ -353,12 +357,16 @@ pub(crate) fn verified_record_in<'a, S: Sink>(
     if capacity > usize::from(limits.pack.most_path) || name.contains('/') || version.contains('/') {
         return Err(UnpackError::Outside { path: Cut::of(name.as_bytes()) });
     }
-    let mut top: Vec<u8, Alloc<'a>> = Vec::try_with_capacity_in(capacity, alloc).map_err(UnpackError::Alloc)?;
-    top.extend_from_slice(name.as_bytes());
-    top.push(b'-');
-    top.extend_from_slice(version.as_bytes());
-    let folder = core::str::from_utf8(&top).map_err(|_| UnpackError::Outside { path: Cut::of(&top) })?;
-    let mut into = TarInto::new(reader, builder, Some(folder));
+    let mut top = LinearGuard::new(
+        with alloc = alloc { CapString::try_with_capacity(capacity) }.map_err(UnpackError::Alloc)?,
+        move |s: CapString| s.drop_with(alloc),
+    );
+    with alloc = alloc {
+        top.try_push_str(name).map_err(UnpackError::Alloc)?;
+        top.try_push('-').map_err(UnpackError::Alloc)?;
+        top.try_push_str(version).map_err(UnpackError::Alloc)?;
+    }
+    let mut into = TarInto::new(reader, builder, Some(top.as_str()));
     gzip_member(archive, inflate, alloc, |piece| into.take(piece), |why| why)?;
     into.finish()
 }
@@ -402,7 +410,7 @@ pub(crate) fn gzip_member<E>(
         }
     }
     gzip.finish().map_err(|e| error(UnpackError::Gzip(e)))?;
-    let extra = (archive.len() as u64).checked_sub(gzip.stream_len()).ok_or_else(bad_length)?;
+    let extra = archive.len().widen_to::<u64>().checked_sub(gzip.stream_len()).ok_or_else(bad_length)?;
     if extra != 0 {
         return Err(error(UnpackError::AfterGzip { extra }));
     }
@@ -481,7 +489,7 @@ pub enum TarGzError<E> {
 
 fn check_target(path: &str, bytes: &[u8]) -> Result<(), UnpackError> {
     let outside = || UnpackError::Outside { path: Cut::of(path.as_bytes()) };
-    let target = core::str::from_utf8(bytes).map_err(|_| outside())?;
+    let target = core::str::from_utf8(bytes).map_err(|cause| UnpackError::Pack(PackRefused::PathEncoding(cause)))?;
     // The tar reader and pack builder resolve leading parents against the link's
     // directory. Apply filename restrictions only to named target components.
     if target.is_empty() || target.starts_with('/')
@@ -492,6 +500,18 @@ fn check_target(path: &str, bytes: &[u8]) -> Result<(), UnpackError> {
     Ok(())
 }
 
+fn pax_number(bytes: &[u8], why: &'static str) -> Result<u64, UnpackError> {
+    let invalid = UnpackError::Pack(PackRefused::Form { why });
+    let digits = bytes.strip_prefix(b"+").unwrap_or(bytes);
+    if digits.is_empty() {
+        return Err(invalid);
+    }
+    digits.iter().try_fold(0u64, |value, &byte| {
+        let digit = byte.checked_sub(b'0').filter(|&n| n < 10)?;
+        value.checked_mul(10)?.checked_add(u64::from(digit))
+    }).ok_or(invalid)
+}
+
 /// The tar reader removes trailing slashes before reporting entries. Follow only the
 /// framing of bytes it has already checked to retain the effective name's final slash.
 /// File payloads and padding are skipped, even across gzip output boundaries.
@@ -499,7 +519,7 @@ struct TarNameSuffix<'a> {
     header: [u8; 512],
     have: usize,
     skip: u64,
-    meta: Vec<u8, Alloc<'a>>,
+    meta: &'a mut CapVec<u8>,
     remaining: usize,
     long_slash: Option<bool>,
     pax_size: Option<u64>,
@@ -507,7 +527,7 @@ struct TarNameSuffix<'a> {
 }
 
 impl TarNameSuffix<'_> {
-    fn take(&mut self, mut bytes: &[u8]) -> Result<(), UnpackError> {
+    fn take(&mut self, mut bytes: &[u8]) -> Result<(), UnpackError> using alloc: Alloc<'_> {
         let bad_frame = || UnpackError::Pack(PackRefused::Form { why: "tar framing offset out of bounds" });
         while !bytes.is_empty() {
             if self.remaining != 0 {
@@ -524,14 +544,15 @@ impl TarNameSuffix<'_> {
                         while !data.is_empty() {
                             let bad = || UnpackError::Outside { path: Cut::of(data) };
                             let space = data.iter().position(|&b| b == b' ').ok_or_else(bad)?;
-                            let len = core::str::from_utf8(data.get(..space).ok_or_else(bad)?).map_err(|_| bad())?
-                                .parse::<usize>().map_err(|_| bad())?;
+                            let len = pax_number(data.get(..space).ok_or_else(bad)?, "invalid PAX record length")?;
+                            let len = usize::try_from(len).map_err(|cause| UnpackError::Pack(
+                                PackRefused::Integer { field: "PAX record length", cause },
+                            ))?;
                             let record = data.get(space + 1..len.saturating_sub(1)).ok_or_else(bad)?;
                             if let Some(path) = record.strip_prefix(b"path=") {
                                 self.long_slash = Some(path.ends_with(b"/"));
                             } else if let Some(size) = record.strip_prefix(b"size=") {
-                                self.pax_size = Some(core::str::from_utf8(size).map_err(|_| bad())?
-                                    .parse::<u64>().map_err(|_| bad())?);
+                                self.pax_size = Some(pax_number(size, "invalid PAX size")?);
                             }
                             data = data.get(len..).ok_or_else(bad)?;
                         }
@@ -539,7 +560,7 @@ impl TarNameSuffix<'_> {
                 }
             } else if self.skip != 0 {
                 let n = usize::try_from(self.skip).unwrap_or(usize::MAX).min(bytes.len());
-                self.skip -= u64::try_from(n).map_err(|_| bad_frame())?;
+                self.skip -= n.widen_to::<u64>();
                 bytes = bytes.get(n..).ok_or_else(bad_frame)?;
             } else {
                 let dest = self.header.get_mut(self.have..).ok_or_else(bad_frame)?;
@@ -576,8 +597,9 @@ impl TarNameSuffix<'_> {
                             return Err(UnpackError::Outside { path: Cut::of(name) });
                         }
                         self.meta.clear();
-                        self.remaining = usize::try_from(size)
-                            .map_err(|_| UnpackError::Outside { path: Cut::of(name) })?;
+                        self.remaining = usize::try_from(size).map_err(|cause| UnpackError::Pack(
+                            PackRefused::Integer { field: "tar metadata length", cause },
+                        ))?;
                         if self.remaining == 0 && kind == b'L' {
                             self.long_slash = Some(false);
                         }
@@ -613,14 +635,16 @@ where
     let inflate = Inflate { most_out: limits.most_inflated, most_ratio: limits.most_ratio, most_header: 4096 };
     let tar_limits = tar_limits(limits.pack, limits.pack.most_bytes, limits.pack.most_bytes);
     let mut reader = Reader::new_in(tar_limits, alloc);
-    let mut top_folder: Option<Vec<u8, Alloc<'a>>> = None;
+    let mut top_folder = LinearGuard::new(CapVec::new(), move |v: CapVec<u8>| v.drop_with(alloc));
+    let mut meta = LinearGuard::new(CapVec::new(), move |v: CapVec<u8>| v.drop_with(alloc));
     let mut suffix = TarNameSuffix {
-        header: [0; 512], have: 0, skip: 0, meta: Vec::new_in(alloc), remaining: 0,
+        header: [0; 512], have: 0, skip: 0, meta: &mut *meta, remaining: 0,
         long_slash: None, pax_size: None, slash: false,
     };
     // The tar reader checks exact duplicates. Also reject aliases before the callback
     // can materialize them on a case- or normalization-insensitive volume.
-    let mut components: blaze_own::BTreeMap<_, (usize, Vec<u8, Alloc<'a>>), _> =
+    let mut spellings = LinearGuard::new(CapVec::new(), move |v: CapVec<u8>| v.drop_with(alloc));
+    let mut components: blaze_own::BTreeMap<_, (usize, core::ops::Range<usize>), _> =
         blaze_own::BTreeMap::new_in(alloc);
     let mut path_bytes = 0usize;
     let mut in_file = false;
@@ -637,7 +661,7 @@ where
             }));
             let consumed = remaining.get(..step.consumed).ok_or_else(bad_length)?;
             remaining = remaining.get(step.consumed..).ok_or_else(bad_length)?;
-            suffix.take(consumed).map_err(TarGzError::Unpack)?;
+            with alloc = alloc { suffix.take(consumed) }.map_err(TarGzError::Unpack)?;
             match step.event {
                 None => break,
                 Some(Event::End) => {
@@ -671,14 +695,12 @@ where
                     if first.is_empty() || first == "." || first == ".." {
                         return Err(outside());
                     }
-                    if let Some(saved) = &top_folder {
-                        if saved.as_slice() != first.as_bytes() {
-                            return Err(outside());
-                        }
-                    } else {
-                        let mut saved = Vec::new_in(alloc);
-                        saved.try_extend_from_slice(first.as_bytes()).map_err(|e| TarGzError::Unpack(UnpackError::Alloc(e)))?;
-                        top_folder = Some(saved);
+                    // The first component was checked nonempty above.
+                    if top_folder.is_empty() {
+                        with alloc = alloc { top_folder.try_extend_from_slice(first.as_bytes()) }
+                            .map_err(|e| TarGzError::Unpack(UnpackError::Alloc(e)))?;
+                    } else if top_folder.as_slice() != first.as_bytes() {
+                        return Err(outside());
                     }
                     let rel = match entry.kind {
                         TarKind::Dir => rest.strip_suffix('/').unwrap_or(rest),
@@ -694,7 +716,7 @@ where
                             .map_err(|e| TarGzError::Unpack(UnpackError::Alloc(e)))?;
                         let key = (parent, folded.into_bytes());
                         if let Some((id, spelling)) = components.get(&key) {
-                            if spelling.as_slice() != part.as_bytes() {
+                            if spellings.as_slice().get(spelling.clone()) != Some(part.as_bytes()) {
                                 return Err(outside());
                             }
                             parent = *id;
@@ -703,10 +725,10 @@ where
                                 return Err(outside());
                             }
                             parent = components.len() + 1;
-                            let mut spelling = Vec::new_in(alloc);
-                            spelling.try_extend_from_slice(part.as_bytes())
+                            let start = spellings.len();
+                            with alloc = alloc { spellings.try_extend_from_slice(part.as_bytes()) }
                                 .map_err(|e| TarGzError::Unpack(UnpackError::Alloc(e)))?;
-                            components.try_insert(key, (parent, spelling))
+                            components.try_insert(key, (parent, start..spellings.len()))
                                 .map_err(|e| TarGzError::Unpack(UnpackError::Alloc(e.why)))?;
                         }
                     }
@@ -850,7 +872,7 @@ impl<T> Listed<T> {
         let Some(bytes) = names.get(at..end) else {
             return Err(UnpackError::Pack(PackRefused::Form { why: "path slice out of bounds" }));
         };
-        core::str::from_utf8(bytes).map_err(|_| UnpackError::Pack(PackRefused::Form { why: "path not utf8" }))
+        core::str::from_utf8(bytes).map_err(|cause| UnpackError::Pack(PackRefused::PathEncoding(cause)))
     }
 }
 
@@ -888,8 +910,8 @@ pub fn git_db_record_in<'a, D: ObjectSource<Alloc<'a>>, S: Sink>(
 ) -> Result<(S, Made), UnpackError> {
     let limits = &limits.bounded();
     let mut db = ObjectDb::new(packs, limits.git_pack, alloc).map_err(|(_, why)| UnpackError::GitStore(why))?;
-    let mut listed: Vec<Listed<Oid>, Alloc<'a>> = Vec::new_in(alloc);
-    let mut names: Vec<u8, Alloc<'a>> = Vec::new_in(alloc);
+    let mut listed = LinearGuard::new(CapVec::new(), move |v: CapVec<Listed<Oid>>| v.drop_with(alloc));
+    let mut names = LinearGuard::new(CapVec::new(), move |v: CapVec<u8>| v.drop_with(alloc));
     let mut no_commit = false;
     let mut store_err: Option<StoreWhy> = None;
     let mut alloc_err: Option<AllocFailure> = None;
@@ -933,14 +955,16 @@ pub fn git_db_record_in<'a, D: ObjectSource<Alloc<'a>>, S: Sink>(
                     ));
                 }
             };
-            if let Err(why) = names.try_extend_from_slice(path.as_bytes()) {
+            let appended = with alloc = alloc { names.try_extend_from_slice(path.as_bytes()) };
+            if let Err(why) = appended {
                 alloc_err = Some(why);
                 return Err(blaze_git_fetch::TreeError::new_for_store(
                     path.as_bytes(),
                     blaze_git_fetch::TreeWhy::Alloc(why),
                 ));
             }
-            if let Err(refused) = listed.try_push(row) {
+            let pushed = with alloc = alloc { listed.try_push(row) };
+            if let Err(refused) = pushed {
                 alloc_err = Some(refused.why);
                 return Err(blaze_git_fetch::TreeError::new_for_store(
                     path.as_bytes(),
@@ -1036,8 +1060,8 @@ pub fn git_pack_record_in<'a, S: Sink>(
         Some(_) | None => return Err(UnpackError::NoCommit),
     };
     // Every file listed first, so the record is sized exactly before a byte is written.
-    let mut listed: Vec<Listed<ListedPayload>, Alloc<'a>> = Vec::new_in(alloc);
-    let mut names: Vec<u8, Alloc<'a>> = Vec::new_in(alloc);
+    let mut listed = LinearGuard::new(CapVec::new(), move |v: CapVec<Listed<ListedPayload>>| v.drop_with(alloc));
+    let mut names = LinearGuard::new(CapVec::new(), move |v: CapVec<u8>| v.drop_with(alloc));
     let mut total = 0u64;
     let mut failed: Option<UnpackError> = None;
     blaze_git_fetch::files(&mut index, root, limits.git_tree, alloc, |file| {
@@ -1073,10 +1097,12 @@ pub fn git_pack_record_in<'a, S: Sink>(
             failed = Some(UnpackError::Pack(PackRefused::BytesOver { most: limits.pack.most_bytes }));
             return;
         }
-        if let Err(why) = names.try_extend_from_slice(file.path.as_bytes()) {
-            failed = Some(UnpackError::Alloc(why));
-        } else if let Err(refused) = listed.try_push(row) {
-            failed = Some(UnpackError::Alloc(refused.why));
+        with alloc = alloc {
+            if let Err(why) = names.try_extend_from_slice(file.path.as_bytes()) {
+                failed = Some(UnpackError::Alloc(why));
+            } else if let Err(refused) = listed.try_push(row) {
+                failed = Some(UnpackError::Alloc(refused.why));
+            }
         }
     })
     .map_err(UnpackError::GitTree)?;

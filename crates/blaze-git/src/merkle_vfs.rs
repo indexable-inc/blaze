@@ -26,7 +26,7 @@ use crate::{
     },
     plant::GitEnginePlant,
     slab::{MAX_OBJECT_BYTES, SlabPayload},
-    ssh_sign::{Ed25519SigningKey, sign_git_commit_ssh},
+    ssh_sign::{Ed25519SigningKey, SshKeyError, sign_git_commit_ssh},
     storage::{Signature, encode_commit_into, git_tree_name_cmp},
     vfs::VfsError,
 };
@@ -34,7 +34,7 @@ use crate::{
 /// Maximum directory nesting depth enforced on all Merkle VFS walks (rule `bounded-progress`).
 pub const MAX_VFS_DEPTH: u16 = {
     let [lo, hi, ..] = crate::MAX_PATH_DEPTH.to_le_bytes();
-    if crate::MAX_PATH_DEPTH > u16::MAX as usize { u16::MAX } else { u16::from_le_bytes([lo, hi]) }
+    if crate::MAX_PATH_DEPTH > 0xffff { u16::MAX } else { u16::from_le_bytes([lo, hi]) }
 };
 
 /// One file, symlink, submodule, or directory entry returned by [`MerkleVfs::lookup`] / `list_dir`.
@@ -184,7 +184,7 @@ fn check_link<'a>(
     id: B3Id,
     parent_depth: usize,
 ) -> Result<(), VfsError> using alloc: Alloc<'a> {
-    if store.blob_len_b3(&id).ok_or_else(missing_object)? > crate::MAX_PATH_BYTES as u64 {
+    if store.blob_len_b3(&id).ok_or_else(missing_object)? > crate::offset(crate::MAX_PATH_BYTES) {
         return Err(VfsError::NameTooLong);
     }
     let mut target = Scratch::new();
@@ -208,7 +208,7 @@ fn check_destination<'a>(
     }
     let mut buf = Scratch::new();
     let view = store.read_tree_b3_into(&tree, &mut buf)?.ok_or_else(missing_object)?;
-    *remaining = remaining.checked_sub(view.len() as usize).ok_or(VfsError::NoSpc)?;
+    *remaining = remaining.checked_sub(crate::index32(view.len())).ok_or(VfsError::NoSpc)?;
     for i in 0..view.len() {
         let e = view.entry(i)?;
         let len = prefix_len + usize::from(prefix_len != 0) + e.name.len();
@@ -259,7 +259,7 @@ fn load_tree_entries<'a>(
             kind: ErrorKind::Missing,
         }));
     };
-    out.reserve((view.len() as usize).min(65_536));
+    out.reserve(crate::index32(view.len()).min(65_536));
     let mut child_buf = Scratch::new();
     let mut totals = (0u32, 0u64);
     for i in 0..view.len() {
@@ -486,7 +486,7 @@ impl MerkleVfs {
         let Some(view) = store.read_tree_b3_into(&dir_b3, &mut buf)? else {
             return Err(VfsError::NoEnt);
         };
-        out.reserve((view.len() as usize).min(65_536));
+        out.reserve(crate::index32(view.len()).min(65_536));
         let mut sub_buf = Scratch::new();
         let depth = if dir.is_empty() { 0 } else { dir.split('/').count() };
         for i in 0..view.len() {
@@ -498,7 +498,7 @@ impl MerkleVfs {
             if e.mode == 0o120000 {
                 check_link(store, e.child_b3, depth)?;
             }
-            let name_str = core::str::from_utf8(e.name).map_err(|_| VfsError::Inval)?;
+            let name_str = crate::vfs::component_str(e.name)?;
             let (size, sub_files, sub_bytes) = if e.is_dir() {
                 if e.child_b3 == empty_tree_b3() {
                     (0, 0, 0)
@@ -565,7 +565,7 @@ impl MerkleVfs {
             child_b3: blob_id.b3,
             child_sha1: blob_id.sha1,
             subtree_files: 1,
-            subtree_bytes: bytes.len() as u64,
+            subtree_bytes: crate::offset(bytes.len()),
         };
         insert_rec_planted(store, root, &parts, leaf, false, alloc, plant)
     }
@@ -1110,12 +1110,16 @@ fn write_signed_or_unsigned_commit<'a>(
 
     let mut signed_commit = Scratch::new();
     let final_body: &[u8] = if let Some(key) = signing_key {
-        sign_git_commit_ssh(&raw_commit, key, &mut signed_commit).map_err(|_| {
-            VfsError::Io(GitError {
+        sign_git_commit_ssh(&raw_commit, key, &mut signed_commit).map_err(|error| match error {
+            SshKeyError::Malformed => VfsError::Io(GitError {
                 file: GitFile::CommitObject(tree.sha1),
                 at: 0,
                 kind: ErrorKind::Malformed,
-            })
+            }),
+            SshKeyError::EncryptedPassphraseRequired
+            | SshKeyError::HardwareKeyRequiresTouch
+            | SshKeyError::UnsupportedAlgorithm
+            | SshKeyError::CheckFailed => VfsError::Inval,
         })?;
         &signed_commit
     } else {
@@ -1363,7 +1367,7 @@ fn prune_empty_rec<'a>(
 fn join_rel_path<'a>(prefix: &str, name: &[u8]) -> Result<Guarded<'a, CapString>, VfsError>
     using alloc: Alloc<'a>
 {
-    let name_str = core::str::from_utf8(name).map_err(|_| VfsError::Inval)?;
+    let name_str = crate::vfs::component_str(name)?;
     let len = prefix.len() + usize::from(!prefix.is_empty()) + name_str.len();
     if len > crate::MAX_PATH_BYTES {
         return Err(VfsError::NameTooLong);
@@ -1698,7 +1702,7 @@ fn merge_trees_rec<'a>(
                     child_b3: dual.b3,
                     child_sha1: dual.sha1,
                     subtree_files: 1,
-                    subtree_bytes: merged.len() as u64,
+                    subtree_bytes: crate::offset(merged.len()),
                 });
             }
             (None, None, Some(_)) | (None, Some(_), None)
@@ -1789,7 +1793,7 @@ fn export_tar_rec<'a>(
                 SlabPayload::InOut => blob_buf.as_slice(),
             };
             let perm = if e.mode == 0o100755 { 0o755 } else { 0o644 };
-            write_ustar_header(rel.0.as_bytes(), perm, data.len() as u64, b'0', b"", out)?;
+            write_ustar_header(rel.0.as_bytes(), perm, crate::offset(data.len()), b'0', b"", out)?;
             out.extend_from_slice(data);
             let rem = data.len() % 512;
             if rem != 0 {
@@ -1820,7 +1824,7 @@ fn write_ustar_header(
     out: &mut CapVec<u8>,
 ) -> Result<(), VfsError> using alloc: Alloc<'_> {
     // Include the header, block padding and final two EOF blocks in the archive budget.
-    if size >= 1u64 << 33 || out.len() as u64 + 1536 + ((size + 511) & !511) > MAX_OBJECT_BYTES as u64 {
+    if size >= 1u64 << 33 || crate::offset(out.len()) + 1536 + ((size + 511) & !511) > crate::offset(MAX_OBJECT_BYTES) {
         return Err(VfsError::NoSpc);
     }
     let mut hdr = [0u8; 512];

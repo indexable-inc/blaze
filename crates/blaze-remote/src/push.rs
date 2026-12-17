@@ -34,7 +34,7 @@ use core::{fmt::Write as _, mem};
 
 use blaze_cas::plain::Namespace;
 use blaze_ids::ContentId;
-use blaze_own::{Alloc, BTreeMap, CollectIn, FixedString, String, Vec, VecDeque};
+use blaze_own::{Alloc, BTreeMap, CollectIn, DropWith, FixedString, LinearGuard, String, Vec, cap, replace_linear};
 
 use crate::{
     bucket::{Asks, Cond, Failure, Machine, Misuse, Op, Pending, Replies, Reply, Step, failed},
@@ -140,18 +140,38 @@ enum Phase {
     Over,
 }
 
+type Loaded<'a> = shard::EntryMap<'a, (bool, ContentId)>;
+
 struct Merging<'a> {
     newer: Run<'a>,
     older: Run<'a>,
     i: usize,
     /// Shards loaded, by digest: their entries.
-    loaded: BTreeMap<(bool, ContentId), Vec<Entry, Alloc<'a>>, Alloc<'a>>,
-    carry: Vec<Entry, Alloc<'a>>,
+    loaded: Loaded<'a>,
+    carry: cap::Vec<Entry>,
     out: Vec<ShardRef, Alloc<'a>>,
 }
 
+impl Drop for Merging<'_> {
+    fn drop(&mut self) {
+        let alloc = *self.loaded.allocator();
+        replace_linear(&mut self.carry, cap::Vec::new()).drop_with(alloc);
+        shard::clear_entries(&mut self.loaded);
+    }
+}
+
 /// A multipart upload under way: its id, each part's etag and remaining replies.
-type Upload<'a> = (String<Alloc<'a>>, Vec<Option<String<Alloc<'a>>>, Alloc<'a>>, u32);
+struct Upload<'a> {
+    id: String<Alloc<'a>>,
+    etags: cap::Vec<Option<String<Alloc<'a>>>>,
+    remaining: u32,
+}
+
+impl Drop for Upload<'_> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.etags, cap::Vec::new()).drop_with(*self.id.allocator());
+    }
+}
 
 /// The push machine.
 pub struct Push<'p, 'a> {
@@ -165,9 +185,9 @@ pub struct Push<'p, 'a> {
     tier: Tier,
     key_list: &'p [u8],
     key_serial: u64,
-    segs: Vec<Seg<'p>, Alloc<'a>>,
-    entries: Vec<Entry, Alloc<'a>>,
-    bundles: Vec<(Bundle<'a>, Vec<u8, Alloc<'a>>), Alloc<'a>>,
+    segs: cap::Vec<Seg<'p>>,
+    entries: cap::Vec<Entry>,
+    bundles: cap::Vec<(Bundle<'a>, Vec<u8, Alloc<'a>>)>,
     cas: bool,
     now_s: u64,
     trusted: Trusted<'a>,
@@ -177,7 +197,7 @@ pub struct Push<'p, 'a> {
     rereading: bool,
     phase: Phase,
     pending: Pending<'a, Doing>,
-    queue: VecDeque<Doing, Alloc<'a>>,
+    queue: cap::VecDeque<Doing>,
     uploads: BTreeMap<usize, Upload<'a>, Alloc<'a>>,
     /// A segment past this goes up in parts of `part` bytes: [`MULTIPART_OVER`] and [`PART`],
     /// lowered only by a test ([`Push::with_parts`]) so the simulation's bucket exercises parts.
@@ -186,10 +206,20 @@ pub struct Push<'p, 'a> {
     seen: Option<RootSeen<'a>>,
     generation: u64,
     new_run: Option<Run<'a>>,
-    runs: Vec<Run<'a>, Alloc<'a>>,
+    runs: cap::Vec<Run<'a>>,
     merging: Option<Merging<'a>>,
     root_digest: Option<ContentId>,
     report: Report,
+}
+
+impl Drop for Push<'_, '_> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.segs, cap::Vec::new()).drop_with(self.alloc);
+        replace_linear(&mut self.entries, cap::Vec::new()).drop_with(self.alloc);
+        replace_linear(&mut self.bundles, cap::Vec::new()).drop_with(self.alloc);
+        replace_linear(&mut self.queue, cap::VecDeque::new()).drop_with(self.alloc);
+        replace_linear(&mut self.runs, cap::Vec::new()).drop_with(self.alloc);
+    }
 }
 
 fn refused<'a>(object: &str, key: Option<About>, why: Why) -> Failure<'a> {
@@ -210,12 +240,15 @@ impl<'p, 'a> Push<'p, 'a> {
         list.allows(&keys_object, &signer.public(), Roles::BUILD, now_s)?;
         list.allows(&keys_object, &signer.public(), Roles::ROOT, now_s)?;
 
-        let mut segs = Vec::with_capacity_in(segments.len().min(bundle::SEGMENTS_MOST), alloc);
-        let mut entries = Vec::new_in(alloc);
+        let mut segs = LinearGuard::new(
+            with alloc = alloc { cap::Vec::with_capacity(segments.len().min(bundle::SEGMENTS_MOST)) },
+            |v| v.drop_with(alloc),
+        );
+        let mut entries = LinearGuard::new(cap::Vec::new(), |v| v.drop_with(alloc));
         for (i, bytes) in segments.iter().copied().enumerate() {
             let mut object = FixedString::<48>::new();
             write!(object, "segment {i} of this push")
-                .map_err(|_| refused("this push", None, Why::Malformed("segment number too long")))?;
+                .map_err(|core::fmt::Error| refused("this push", None, Why::Malformed("segment number too long")))?;
             let object = object.as_str();
             let read = segment::read(bytes, alloc, ledger).map_err(|why| refused(object, None, Why::Segment(why)))?;
             if read.namespace != namespace && !crate::planted(crate::Plant::SkipPrivacy) {
@@ -224,9 +257,10 @@ impl<'p, 'a> Push<'p, 'a> {
             }
             let at = read.segment;
             for rec in &read.records {
-                entries.push(Entry::new(rec.key, rec.value, at, rec.at, rec.len).map_err(|why| refused(object, Some(About::Record(rec.key)), why))?);
+                let entry = Entry::new(rec.key, rec.value, at, rec.at, rec.len).map_err(|why| refused(object, Some(About::Record(rec.key)), why))?;
+                with alloc = alloc { entries.push(entry); }
             }
-            segs.push(Seg { bytes, at, records: at.count() });
+            with alloc = alloc { segs.push(Seg { bytes, at, records: at.count() }); }
         }
         // A total order (key, segment, value), so an unstable sort is exact.
         entries.sort_unstable_by(|a, b| a.key.cmp(&b.key).then(a.segment().digest().cmp(&b.segment().digest())).then(a.value.cmp(&b.value)));
@@ -235,7 +269,8 @@ impl<'p, 'a> Push<'p, 'a> {
                 return Err(refused("this push", Some(About::Record(entry.key)), Why::NotDeterministic { ours: last.value, theirs: entry.value }));
             }
         }
-        entries.dedup_by(|a, b| a.key == b.key);
+        let mut previous = None;
+        entries.retain_mut(|entry| previous.replace(entry.key) != Some(entry.key));
         for (key, value) in rebuilt {
             if let Ok(at) = entries.binary_search_by(|it| it.key.cmp(key)) {
                 let ours = entries.get(at).ok_or_else(|| refused("this push", None, Why::Malformed("missing rebuilt entry")))?.value;
@@ -249,17 +284,17 @@ impl<'p, 'a> Push<'p, 'a> {
         }).collect_in(alloc);
 
         let mut by_digest = BTreeMap::new_in(alloc);
-        for seg in &segs {
+        for seg in segs.iter() {
             by_digest.insert(seg.at.digest(), seg.at);
         }
-        let mut outs = Vec::new_in(alloc);
+        let mut outs = LinearGuard::new(cap::Vec::new(), |v| v.drop_with(alloc));
         for out in bundles {
             let object = out.id.object(namespace)?;
             if out.id.toolchain != toolchain {
                 return Err(refused(&object, None, Why::Toolchain));
             }
             if out.segments.len() > bundle::SEGMENTS_MOST {
-                return Err(refused(&object, None, Why::TooMany { count: out.segments.len() as u64, most: bundle::SEGMENTS_MOST as u64 }));
+                return Err(refused(&object, None, Why::TooMany { count: crate::wide(out.segments.len()), most: crate::wide(bundle::SEGMENTS_MOST) }));
             }
             let mut refs = Vec::with_capacity_in(out.segments.len(), alloc);
             for digest in &out.segments {
@@ -271,10 +306,10 @@ impl<'p, 'a> Push<'p, 'a> {
             let segments = bundle::checked_segments(refs, alloc).map_err(|why| refused(&object, None, why))?;
             let bundle = Bundle { namespace, id: out.id, issued: now_s, keys_serial: list.serial, segments };
             let manifest = bundle.encode_with_sketch(signer, alloc);
-            outs.push((bundle, manifest));
+            with alloc = alloc { outs.push((bundle, manifest)); }
         }
 
-        let report = Report { records: entries.len() as u64, sampled: sample.len() as u64, ..Report::default() };
+        let report = Report { records: crate::wide(entries.len()), sampled: crate::wide(sample.len()), ..Report::default() };
         // Step 2's find, of the sample: the push's first phase.
         let find = Find::new(namespace, root_name, sample, toolchain.clone(), alloc)?;
         Ok(Push {
@@ -288,9 +323,9 @@ impl<'p, 'a> Push<'p, 'a> {
             tier,
             key_list,
             key_serial: list.serial,
-            segs,
-            entries,
-            bundles: outs,
+            segs: LinearGuard::dismiss(segs),
+            entries: LinearGuard::dismiss(entries),
+            bundles: LinearGuard::dismiss(outs),
             cas,
             now_s,
             trusted,
@@ -299,14 +334,14 @@ impl<'p, 'a> Push<'p, 'a> {
             rereading: false,
             phase: Phase::Finding,
             pending: Pending::new(alloc),
-            queue: VecDeque::new_in(alloc),
+            queue: cap::VecDeque::new(),
             uploads: BTreeMap::new_in(alloc),
             multipart_over: MULTIPART_OVER,
             part: PART,
             seen: None,
             generation: 0,
             new_run: None,
-            runs: Vec::new_in(alloc),
+            runs: cap::Vec::new(),
             merging: None,
             root_digest: None,
             report,
@@ -348,11 +383,12 @@ impl<'p, 'a> Push<'p, 'a> {
     }
 
     /// The runs of a root put now: this push's run, then the runs of the root seen.
-    fn runs_over_seen(&self) -> Vec<Run<'a>, Alloc<'a>> {
-        let mut runs = Vec::new_in(self.alloc);
-        runs.extend(self.new_run.iter().cloned());
-        runs.extend(self.seen.iter().flat_map(|it| it.root.runs.iter().cloned()));
-        runs
+    fn reset_runs(&mut self) {
+        self.runs.clear();
+        with alloc = self.alloc {
+            self.runs.extend_from_iter(self.new_run.iter().cloned());
+            self.runs.extend_from_iter(self.seen.iter().flat_map(|it| it.root.runs.iter().cloned()));
+        }
     }
 
     /// The op for a queued `doing`, its bytes copied only now.
@@ -367,16 +403,16 @@ impl<'p, 'a> Push<'p, 'a> {
             Doing::Part(i, n) => {
                 let bytes = self.segment(i)?.bytes;
                 let name = self.seg_object(i)?;
-                let part = usize::try_from(n).ok().and_then(|n| n.checked_sub(1))
+                let part = crate::index(n).checked_sub(1)
                     .and_then(|index| index.checked_mul(self.part))
                     .and_then(|at| bytes.get(at..at.saturating_add(self.part).min(bytes.len())))
                     .ok_or_else(|| refused(&name, None, Why::Malformed("invalid multipart range")))?;
-                let upload = self.uploads.get(&i).ok_or_else(|| refused(&name, None, Why::Malformed("missing multipart upload")))?.0.clone();
+                let upload = self.uploads.get(&i).ok_or_else(|| refused(&name, None, Why::Malformed("missing multipart upload")))?.id.clone();
                 Op::Part { name, upload, number: n, bytes: Vec::from_slice_in(part, alloc) }
             }
             Doing::Finish(i) => {
                 let name = self.seg_object(i)?;
-                let (upload, etags, _) = self.uploads.get(&i).ok_or_else(|| refused(&name, None, Why::Malformed("missing multipart upload")))?;
+                let Upload { id: upload, etags, .. } = self.uploads.get(&i).ok_or_else(|| refused(&name, None, Why::Malformed("missing multipart upload")))?;
                 let mut parts = Vec::with_capacity_in(etags.len(), alloc);
                 for (n, etag) in (1..=u32::MAX).zip(etags.iter()) {
                     parts.push((n, etag.clone().ok_or_else(|| refused(&name, None, Why::Malformed("missing multipart etag")))?));
@@ -427,7 +463,7 @@ impl<'p, 'a> Push<'p, 'a> {
 
     fn queue_segments(&mut self) {
         for i in 0..self.segs.len() {
-            self.queue.push_back(Doing::HeadSeg(i));
+            with alloc = self.alloc { self.queue.push_back(Doing::HeadSeg(i)); }
         }
     }
 
@@ -439,7 +475,7 @@ impl<'p, 'a> Push<'p, 'a> {
                     Ok(())
                 }
                 Reply::Precondition => {
-                    self.queue.push_back(Doing::ReadKeyList);
+                    with alloc = self.alloc { self.queue.push_back(Doing::ReadKeyList); }
                     Ok(())
                 }
                 other => Err(failed(self.keys_object()?, other)),
@@ -462,14 +498,14 @@ impl<'p, 'a> Push<'p, 'a> {
                     let next = if segment.at.size() > self.multipart_over {
                         let count = segment.bytes.chunks(self.part).len();
                         let name = self.seg_object(i)?;
-                        let parts = u32::try_from(count).map_err(|_| {
-                            refused(&name, None, Why::TooMany { count: count as u64, most: u64::from(u32::MAX) })
-                        })?;
+                        let Ok(parts) = u32::try_from(count) else {
+                            return Err(refused(&name, None, Why::TooMany { count: crate::wide(count), most: u64::from(u32::MAX) }));
+                        };
                         Doing::Begin(i, parts)
                     } else {
                         Doing::PutSeg(i)
                     };
-                    self.queue.push_back(next);
+                    with alloc = self.alloc { self.queue.push_back(next); }
                     Ok(())
                 }
                 Reply::Exists { len } => {
@@ -478,7 +514,7 @@ impl<'p, 'a> Push<'p, 'a> {
                         return Err(refused(&self.seg_object(i)?, None, Why::Length { len, wanted }));
                     }
                     self.report.segments_present += 1;
-                    self.queue.push_back(Doing::PutStatement(i));
+                    with alloc = self.alloc { self.queue.push_back(Doing::PutStatement(i)); }
                     Ok(())
                 }
                 other => Err(failed(self.seg_object(i)?, other)),
@@ -487,18 +523,19 @@ impl<'p, 'a> Push<'p, 'a> {
                 // Another pusher put the same digest: the same bytes.
                 Reply::Done { .. } | Reply::Precondition => {
                     self.report.segments_put += 1;
-                    self.queue.push_back(Doing::PutStatement(i));
+                    with alloc = self.alloc { self.queue.push_back(Doing::PutStatement(i)); }
                     Ok(())
                 }
                 other => Err(failed(self.seg_object(i)?, other)),
             },
             Doing::Begin(i, parts) => match reply {
                 Reply::Begun { upload } => {
-                    let count = usize::try_from(parts)
-                        .map_err(|_| refused(&self.root_object, None, Why::Malformed("multipart count too large")))?;
-                    self.uploads.insert(i, (upload, Vec::from_elem_in(None, count, self.alloc), parts));
+                    // The bucket may own a different allocator. Pair these slots with
+                    // the upload ID, whose allocator remains available to Upload::drop.
+                    let etags = with alloc = *upload.allocator() { cap::Vec::from_elem(None, crate::index(parts)) };
+                    self.uploads.insert(i, Upload { id: upload, etags, remaining: parts });
                     for n in 1..=parts {
-                        self.queue.push_back(Doing::Part(i, n));
+                        with alloc = self.alloc { self.queue.push_back(Doing::Part(i, n)); }
                     }
                     Ok(())
                 }
@@ -507,15 +544,15 @@ impl<'p, 'a> Push<'p, 'a> {
             Doing::Part(i, n) => match reply {
                 Reply::Done { etag } => {
                     let name = self.seg_object(i)?;
-                    let (_, etags, remaining) = self.uploads.get_mut(&i)
+                    let Upload { etags, remaining, .. } = self.uploads.get_mut(&i)
                         .ok_or_else(|| refused(&name, None, Why::Malformed("missing multipart upload")))?;
-                    let slot = usize::try_from(n).ok().and_then(|n| n.checked_sub(1)).and_then(|index| etags.as_mut_slice().get_mut(index))
+                    let slot = crate::index(n).checked_sub(1).and_then(|index| etags.as_mut_slice().get_mut(index))
                         .ok_or_else(|| refused(&name, None, Why::Malformed("invalid multipart number")))?;
                     *remaining = remaining.checked_sub(1)
                         .ok_or_else(|| refused(&name, None, Why::Malformed("excess multipart reply")))?;
                     *slot = Some(etag);
                     if *remaining == 0 {
-                        self.queue.push_back(Doing::Finish(i));
+                        with alloc = self.alloc { self.queue.push_back(Doing::Finish(i)); }
                     }
                     Ok(())
                 }
@@ -535,7 +572,7 @@ impl<'p, 'a> Push<'p, 'a> {
             },
             Doing::PutSketch(i, name) => match reply {
                 Reply::Done { .. } | Reply::Precondition => {
-                    self.queue.push_back(Doing::PutBundle(i));
+                    with alloc = self.alloc { self.queue.push_back(Doing::PutBundle(i)); }
                     Ok(())
                 }
                 other => Err(failed(name, other)),
@@ -550,8 +587,13 @@ impl<'p, 'a> Push<'p, 'a> {
                 let object = name::shard(self.namespace, &self.toolchain, generation, &shard.digest)?;
                 match reply {
                     Reply::Got { bytes, .. } => {
-                        let entries = shard::decode_whole_for(&object, &bytes, &shard, self.namespace, Some(generation), &mut self.cache, self.alloc, self.ledger)?;
-                        merging.loaded.insert((older, shard.digest), entries);
+                        let alloc = *merging.loaded.allocator();
+                        let mut entries = LinearGuard::new(cap::Vec::new(), |v| v.drop_with(alloc));
+                        shard::decode_whole_into(
+                            &object, &bytes, &shard, self.namespace, Some(generation), &mut self.cache,
+                            self.alloc, self.ledger, shard::EntryOutput::Internal(&mut entries, alloc),
+                        )?;
+                        shard::keep_entries(&mut merging.loaded, (older, shard.digest), LinearGuard::dismiss(entries));
                         Ok(())
                     }
                     other => Err(failed(object, other)),
@@ -611,12 +653,12 @@ impl<'p, 'a> Push<'p, 'a> {
             .checked_add(1)
             .ok_or_else(|| refused(&self.root_object, None, Why::Malformed("root generation exhausted")))?;
         if self.rereading {
-            self.runs = self.runs_over_seen();
+            self.reset_runs();
             self.merging = None;
             self.phase = Phase::Merge;
         } else {
             self.phase = Phase::Upload;
-            self.queue.push_back(Doing::KeyList);
+            with alloc = self.alloc { self.queue.push_back(Doing::KeyList); }
         }
         Ok(())
     }
@@ -626,8 +668,9 @@ impl<'p, 'a> Push<'p, 'a> {
             .map_err(|why| refused(&self.root_object, None, why))?;
         let name = self.shard_object(generation, &digest)?;
         let first = entries.first().ok_or_else(|| refused(&name, None, Why::Malformed("empty shard")))?.key;
-        let count = u32::try_from(entries.len())
-            .map_err(|_| refused(&name, None, Why::TooMany { count: entries.len() as u64, most: SHARD_MOST as u64 }))?;
+        let Ok(count) = u32::try_from(entries.len()) else {
+            return Err(refused(&name, None, Why::TooMany { count: crate::wide(entries.len()), most: crate::wide(SHARD_MOST) }));
+        };
         self.ask(now, out, Op::Put { name, bytes, cond: Cond::Absent }, Doing::PutShard);
         Ok(ShardRef { first, digest, count })
     }
@@ -635,7 +678,7 @@ impl<'p, 'a> Push<'p, 'a> {
     /// Puts the root over `self.runs`, or refuses when they are more than a root holds
     /// ([`shard::RUNS_MOST`]): the merge keeps them under it, so this names a broken merge.
     fn put_root(&mut self, now: u64, out: &mut Asks<'a>) -> Result<(), Failure<'a>> {
-        let runs = Bounded::new(self.runs.clone()).map_err(|why| refused(&self.root_object, None, why))?;
+        let runs = Bounded::new(Vec::from_slice_in(self.runs.as_slice(), self.alloc)).map_err(|why| refused(&self.root_object, None, why))?;
         self.report.tries += 1;
         self.report.generation = self.generation;
         let root = Root {
@@ -664,7 +707,7 @@ impl<'p, 'a> Push<'p, 'a> {
         let (generation, alloc) = (self.generation, self.alloc);
         let m = self.merging.as_mut().ok_or(Failure::Misused(Misuse::ShardWithoutMerge))?;
         if m.i == m.older.shards().len() {
-            let carry = mem::replace(&mut m.carry, Vec::new_in(alloc));
+            let carry = LinearGuard::new(replace_linear(&mut m.carry, cap::Vec::new()), |v| v.drop_with(alloc));
             let mut shards = mem::replace(&mut m.out, Vec::new_in(alloc));
             if !carry.is_empty() {
                 shards.push(self.put_shard(now, out, generation, &carry)?);
@@ -683,20 +726,20 @@ impl<'p, 'a> Push<'p, 'a> {
         let older = *m.older.shards().get(m.i)
             .ok_or_else(|| refused(&self.root_object, None, Why::Malformed("invalid older shard index")))?;
         let (lo, hi) = ((m.i != 0).then_some(older.first), m.older.covers(m.i).1);
-        let mut wanted: Vec<(ShardRef, bool), Alloc<'a>> = Vec::new_in(alloc);
+        let mut wanted = LinearGuard::new(cap::Vec::new(), |v| v.drop_with(alloc));
         // A shard this client already checked (a merge before its root lost) is taken from the
         // cache, its check carried, never fetched and checked again (decision 18).
         let cache = &self.cache;
         let (older_gen, newer_gen) = (m.older.generation, m.newer.generation);
-        let mut want = |shard: ShardRef, is_older: bool, loaded: &mut BTreeMap<(bool, ContentId), Vec<Entry, Alloc<'a>>, Alloc<'a>>| {
+        let mut want = |shard: ShardRef, is_older: bool, loaded: &mut Loaded<'a>| {
             if loaded.contains_key(&(is_older, shard.digest)) {
                 return;
             }
-            match cache.whole(&shard, self.namespace, if is_older { older_gen } else { newer_gen }) {
+            match cache.whole(&shard, self.namespace, if is_older { older_gen } else { newer_gen }, *loaded.allocator()) {
                 Some(entries) => {
-                    loaded.insert((is_older, shard.digest), entries);
+                    shard::keep_entries(loaded, (is_older, shard.digest), entries);
                 }
-                None => wanted.push((shard, is_older)),
+                None => with alloc = alloc { wanted.push((shard, is_older)); },
             }
         };
         want(older, true, &mut m.loaded);
@@ -708,20 +751,21 @@ impl<'p, 'a> Push<'p, 'a> {
             want(shard, false, &mut m.loaded);
         }
         if !wanted.is_empty() {
-            for (shard, is_older) in wanted {
+            for &(shard, is_older) in wanted.iter() {
                 let name = self.shard_object(if is_older { older_gen } else { newer_gen }, &shard.digest)?;
-                self.ask(now, out, Op::Get { name, range: None, most: shard::shard_len(shard.count) as u64 }, Doing::Load(shard, is_older));
+                self.ask(now, out, Op::Get { name, range: None, most: crate::wide(shard::shard_len(shard.count)) }, Doing::Load(shard, is_older));
             }
             return Ok(());
         }
         let older_entries = m.loaded.remove(&(true, older.digest))
             .ok_or_else(|| refused(&self.root_object, None, Why::Malformed("missing older merge shard")))?;
+        let older_entries = LinearGuard::new(older_entries, |v| v.drop_with(alloc));
         if let Some(limit) = hi {
             if older_entries.last().is_some_and(|it| it.key >= limit) {
                 return Err(refused(&self.root_object, None, Why::Malformed("overlapping older shards")));
             }
         }
-        let mut newer_entries: Vec<Entry, Alloc<'a>> = Vec::new_in(alloc);
+        let mut newer_entries = LinearGuard::new(cap::Vec::<Entry>::new(), |v| v.drop_with(alloc));
         for (j, shard) in (first..end).zip(newer) {
             let key = (false, shard.digest);
             let entries = m.loaded.get(&key)
@@ -734,10 +778,14 @@ impl<'p, 'a> Push<'p, 'a> {
             }
             let start = lo.map_or(0, |k| entries.partition_point(|it| it.key < k));
             let stop = hi.map_or(entries.len(), |k| entries.partition_point(|it| it.key < k));
-            newer_entries.extend_from_slice(entries.as_slice().get(start..stop)
-                .ok_or_else(|| refused(&self.root_object, None, Why::Malformed("invalid merge entry range")))?);
+            with alloc = alloc {
+                newer_entries.extend_from_slice(entries.as_slice().get(start..stop)
+                    .ok_or_else(|| refused(&self.root_object, None, Why::Malformed("invalid merge entry range")))?);
+            }
             if hi.map_or(true, |upper| next.is_some_and(|k| k <= upper)) {
-                m.loaded.remove(&key);
+                if let Some(done) = m.loaded.remove(&key) {
+                    done.drop_with(alloc);
+                }
             }
         }
         let (mut a, mut b) = (0, 0);
@@ -765,14 +813,18 @@ impl<'p, 'a> Push<'p, 'a> {
                 }
                 (None, None) => break,
             };
-            m.carry.push(*entry);
+            with alloc = alloc { m.carry.push(*entry); }
         }
         m.i += 1;
         // A single older range may intersect many full newer shards. Leave only
         // the short tail for the next range, including on the final step.
         if m.carry.len() >= SHARD_MOST {
             let full_len = m.carry.len() / SHARD_MOST * SHARD_MOST;
-            let full: Vec<Entry, Alloc<'a>> = m.carry.drain(..full_len).collect_in(alloc);
+            let tail = m.carry.as_slice().get(full_len..)
+                .ok_or_else(|| refused(&self.root_object, None, Why::Malformed("invalid merge tail")))?;
+            let tail = with alloc = alloc { cap::Vec::from_slice(tail) };
+            let mut full = LinearGuard::new(replace_linear(&mut m.carry, tail), |v| v.drop_with(alloc));
+            full.truncate(full_len);
             for part in shard::cut(&full) {
                 let shard = self.put_shard(now, out, generation, part)?;
                 self.merging.as_mut().ok_or(Failure::Misused(Misuse::ShardWithoutMerge))?.out.push(shard);
@@ -793,28 +845,33 @@ impl<'p, 'a> Push<'p, 'a> {
                 Phase::Upload => {
                     self.phase = Phase::Shards;
                     if !self.entries.is_empty() {
-                        let entries = mem::replace(&mut self.entries, Vec::new_in(self.alloc));
+                        let alloc = self.alloc;
+                        let entries = LinearGuard::new(replace_linear(&mut self.entries, cap::Vec::new()), |v| v.drop_with(alloc));
                         let mut shards = Vec::new_in(self.alloc);
                         for part in shard::cut(&entries) {
                             shards.push(self.put_shard(now, out, self.generation, part)?);
                         }
-                        self.entries = entries;
+                        replace_linear(&mut self.entries, LinearGuard::dismiss(entries)).drop_with(alloc);
                         self.new_run = Some(Run::new(self.generation, shards).map_err(|why| refused(&self.root_object, None, why))?);
                     }
                     for i in 0..self.bundles.len() {
                         let (bundle, manifest) = self.bundles.get(i)
                             .ok_or_else(|| refused(&self.root_object, None, Why::Malformed("missing sketch bundle")))?;
                         let name = name::bundle_sketch(self.namespace, &self.toolchain, &bundle::sketch_id(manifest))?;
-                        let mut keys: Vec<[u8; 32], Alloc<'a>> = bundle.segments.iter().map(|it| it.digest().0.0).collect_in(self.alloc);
+                        let alloc = self.alloc;
+                        let mut keys = LinearGuard::new(cap::Vec::new(), |v| v.drop_with(alloc));
+                        with alloc = alloc {
+                            keys.extend_from_iter(bundle.segments.iter().map(|it| it.digest().0.0));
+                        }
                         keys.sort_unstable();
                         keys.dedup();
                         let bytes = bundle_sketch::encode(&keys, bundle.segments.len(), self.alloc)
-                            .map_err(|_| refused(&name, None, Why::Malformed("cannot encode bundle reconciliation sketch")))?;
+                            .map_err(|error| refused(&name, None, crate::pull::sketch_error(error)))?;
                         self.ask(now, out, Op::Put { name, bytes, cond: Cond::Absent }, Doing::PutSketch(i, name));
                     }
                     if crate::planted(crate::Plant::RootBeforeShards) {
                         self.phase = Phase::Merge;
-                        self.runs = self.runs_over_seen();
+                        self.reset_runs();
                         self.put_root(now, out)?;
                         return Ok(false);
                     }
@@ -824,7 +881,7 @@ impl<'p, 'a> Push<'p, 'a> {
                         // Nothing to index: the bundles are written, the root stays.
                         return Ok(true);
                     }
-                    self.runs = self.runs_over_seen();
+                    self.reset_runs();
                     self.phase = Phase::Merge;
                 }
                 Phase::Merge => {
@@ -842,7 +899,7 @@ impl<'p, 'a> Push<'p, 'a> {
                             older: older.clone(),
                             i: 0,
                             loaded: BTreeMap::new_in(alloc),
-                            carry: Vec::new_in(alloc),
+                            carry: cap::Vec::new(),
                             out: Vec::new_in(alloc),
                         });
                         continue;

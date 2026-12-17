@@ -11,7 +11,7 @@ use core::cmp::Ordering;
 
 use blaze_own::planted::{NoPlant, Planted, Plants};
 use blaze_own::cap::Vec;
-use blaze_own::{Alloc, Brand, BrandedAlloc, DropWith, Erased, FixedString, Full, LinearGuard};
+use blaze_own::{Alloc, AllocFailure, Brand, BrandedAlloc, DropWith, Erased, FixedString, Full, LinearGuard, Refused};
 
 use crate::delta_sync::{DEFAULT_INITIAL_IBLT_SYMBOLS, DeltaSyncAction, DeltaSyncConfig, DeltaSyncMachine};
 use crate::digest::{self, ct_eq_32};
@@ -155,7 +155,11 @@ impl Show for RemoteCasPlant {
     }
 }
 
-debug_via_show!(RemoteCasPlant);
+impl blaze_text::DebugForm for RemoteCasPlant {
+    fn debug_form(&self, out: &mut dyn Put) {
+        self.show(out);
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Typed Errors (`blaze_text::Show` + `DebugForm`)
@@ -212,6 +216,25 @@ pub enum RemoteCasError {
     UnauthorizedPush { namespace: RecordNamespace },
     /// Arithmetic overflow while computing wire sizes or byte totals.
     LengthOverflow,
+}
+
+impl RemoteCasError {
+    // The public error carries no allocator layout. Keep size overflow
+    // distinct from refusal of an otherwise representable allocation.
+    fn allocation(error: AllocFailure) -> Self {
+        match error {
+            AllocFailure::CapacityOverflow { .. } => Self::LengthOverflow,
+            AllocFailure::Refused { .. } => Self::AllocFailure,
+        }
+    }
+
+    fn insertion<T: Copy>(error: Refused<T>) -> Self {
+        Self::allocation(error.why)
+    }
+
+    fn length_overflow(_error: core::num::TryFromIntError) -> Self {
+        Self::LengthOverflow
+    }
 }
 
 impl Show for RemoteCasError {
@@ -329,7 +352,11 @@ impl Show for RemoteCasError {
     }
 }
 
-debug_via_show!(RemoteCasError);
+impl blaze_text::DebugForm for RemoteCasError {
+    fn debug_form(&self, out: &mut dyn Put) {
+        self.show(out);
+    }
+}
 
 impl From<DeltaSyncError> for RemoteCasError {
     fn from(error: DeltaSyncError) -> Self {
@@ -411,7 +438,7 @@ impl BloomHaveIndex {
     pub fn try_new(block_count: usize) -> Result<Self, RemoteCasError> using alloc: Alloc<'_> {
         validate_block_count(block_count)?;
         let blocks = Vec::try_from_elem(BloomBlock::ZERO, block_count)
-            .map_err(|_| RemoteCasError::AllocFailure)?;
+            .map_err(RemoteCasError::allocation)?;
         Ok(BloomHaveIndex { blocks })
     }
 
@@ -482,13 +509,13 @@ impl BloomHaveIndex {
         }
         let mut out = LinearGuard::new(
             Vec::try_with_capacity(count)
-                .map_err(|_| RemoteCasError::AllocFailure)?,
+                .map_err(RemoteCasError::allocation)?,
             move |v: Vec<BloomBlock>| v.drop_with(alloc),
         );
         let left = self.blocks.as_slice();
         let right = other.blocks.as_slice();
         for (&a, &b) in left.iter().zip(right.iter()) {
-            out.try_push(a.union(b)).map_err(|_| RemoteCasError::AllocFailure)?;
+            out.try_push(a.union(b)).map_err(RemoteCasError::insertion)?;
         }
         Ok(BloomHaveIndex { blocks: LinearGuard::dismiss(out) })
     }
@@ -582,7 +609,7 @@ impl RecordNamespace {
         match *self {
             RecordNamespace::PublicOss => Ok(()),
             RecordNamespace::OrgPrivate { ref org_id } => {
-                let _ = validate_org_id(org_id.as_str())?;
+                validate_org_id(org_id.as_str())?;
                 Ok(())
             }
         }
@@ -615,7 +642,11 @@ impl Show for RecordNamespace {
     }
 }
 
-debug_via_show!(RecordNamespace);
+impl blaze_text::DebugForm for RecordNamespace {
+    fn debug_form(&self, out: &mut dyn Put) {
+        self.show(out);
+    }
+}
 
 /// Content-addressed BLAKE3 key tagged with its strict [`RecordNamespace`].
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -656,12 +687,12 @@ impl<'a> PushAuth<'a> {
         match *self {
             PushAuth::ReadOnly => Ok(()),
             PushAuth::GitHubOidcOrg { ref org_id, oidc_jwt } => {
-                let _ = validate_org_id(org_id.as_str())?;
+                validate_org_id(org_id.as_str())?;
                 validate_oidc_jwt(oidc_jwt)?;
                 Ok(())
             }
             PushAuth::OrgBearer { org_id, header } => {
-                let _ = validate_org_id(org_id.as_str())?;
+                validate_org_id(org_id.as_str())?;
                 let Some(token) = header.strip_prefix("Authorization: Bearer ") else {
                     return Err(RemoteCasError::InvalidOidcJwt);
                 };
@@ -674,7 +705,7 @@ impl<'a> PushAuth<'a> {
             }
             PushAuth::TrustedBuilder { ref org_id, oidc_jwt } => {
                 if let Some(id) = org_id {
-                    let _ = validate_org_id(id.as_str())?;
+                    validate_org_id(id.as_str())?;
                 }
                 validate_oidc_jwt(oidc_jwt)?;
                 Ok(())
@@ -709,7 +740,7 @@ impl<'a> PushAuth<'a> {
             PushAuth::OrgBearer { header, .. } => {
                 self.validate()?;
                 let mut out = FixedString::new();
-                out.try_push_str(header).map_err(|_| RemoteCasError::FormattedTextOverflow)?;
+                out.try_push_str(header).map_err(|Full { .. }| RemoteCasError::FormattedTextOverflow)?;
                 Ok(Some(out))
             }
             PushAuth::GitHubOidcOrg { oidc_jwt, .. } | PushAuth::TrustedBuilder { oidc_jwt, .. } => {
@@ -872,7 +903,7 @@ pub fn verify_fetched_record_planted<'a>(
     expected_ns.validate()?;
 
     let max_bytes = max_bytes.min(DEFAULT_MAX_RECORD_BYTES);
-    let actual_len = u64::try_from(payload_bytes.len()).map_err(|_| RemoteCasError::LengthOverflow)?;
+    let actual_len = u64::try_from(payload_bytes.len()).map_err(RemoteCasError::length_overflow)?;
     if actual_len > max_bytes {
         return Err(RemoteCasError::PayloadTooLarge { actual: actual_len, max: max_bytes });
     }
@@ -1263,7 +1294,11 @@ impl Show for PushEnqueueOutcome {
     }
 }
 
-debug_via_show!(PushEnqueueOutcome);
+impl blaze_text::DebugForm for PushEnqueueOutcome {
+    fn debug_form(&self, out: &mut dyn Put) {
+        self.show(out);
+    }
+}
 
 /// Network work emitted by the remote CAS state machine.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1339,7 +1374,11 @@ impl Show for RemoteCasStats {
     }
 }
 
-debug_via_show!(RemoteCasStats);
+impl blaze_text::DebugForm for RemoteCasStats {
+    fn debug_form(&self, out: &mut dyn Put) {
+        self.show(out);
+    }
+}
 
 /// Remote CAS protocol adapter. DeltaSyncMachine owns all reconciliation and batch state.
 #[blaze::linear]
@@ -1374,7 +1413,7 @@ impl RemoteCasSync {
 
     pub fn on_boot_ribbon_received(&mut self, raw_ribbon_bytes: &[u8]) -> Result<(), RemoteCasError>
     using alloc: Alloc<'_> {
-        let len = u64::try_from(raw_ribbon_bytes.len()).map_err(|_| RemoteCasError::LengthOverflow)?;
+        let len = u64::try_from(raw_ribbon_bytes.len()).map_err(RemoteCasError::length_overflow)?;
         self.delta.on_ribbon_received(raw_ribbon_bytes)?;
         self.ribbon_bytes = Some(len);
         Ok(())
@@ -1427,12 +1466,12 @@ impl RemoteCasSync {
         );
         let mut keys = LinearGuard::new(
             Vec::try_with_capacity(plan.missing_functions().len())
-                .map_err(|_| RemoteCasError::AllocFailure)?,
+                .map_err(RemoteCasError::allocation)?,
             move |v: Vec<[u8; 32]>| v.drop_with(alloc),
         );
         for missing in plan.missing_functions() {
             keys.try_push(missing.key)
-                .map_err(|_| RemoteCasError::AllocFailure)?;
+                .map_err(RemoteCasError::insertion)?;
         }
         self.delta
             .queue_confirmed_missing_keys(remote_manifest.namespace, keys.as_slice(), now_ms)?;
@@ -1448,8 +1487,10 @@ impl RemoteCasSync {
     ) -> Result<usize, RaceError> using alloc: Alloc<'_> {
         let mut dispatched = 0usize;
         for missing in plan.missing_functions() {
+            // A manifest length outside the race protocol's range is a
+            // rejected payload. No allocation has been attempted yet.
             let byte_len =
-                u32::try_from(missing.wire_bytes).map_err(|_| RaceError::AllocFailure)?;
+                u32::try_from(missing.wire_bytes).map_err(|_width| RaceError::UntrustedPayload)?;
             let status = coordinator.race_fetch(RaceFetchSpec {
                 digest: missing.key,
                 kind: RaceTargetKind::CodeRecord { namespace: missing.namespace },
@@ -1512,7 +1553,7 @@ impl RemoteCasSync {
             return Err(RemoteCasError::DeltaSync(DeltaSyncError::BatchLimitExceeded));
         }
         let mut actions = LinearGuard::new(
-            Vec::try_with_capacity(pending.len()).map_err(|_| RemoteCasError::AllocFailure)?,
+            Vec::try_with_capacity(pending.len()).map_err(RemoteCasError::allocation)?,
             move |v: Vec<RemoteCasAction>| v.drop_with(alloc),
         );
         for &action in pending {
@@ -1526,7 +1567,7 @@ impl RemoteCasSync {
                 DeltaSyncAction::PushDeltaBatch { batch_id, namespace, endpoint_url, record_count, total_bytes, requires_oidc } =>
                     RemoteCasAction::PushDeltaBatch { batch_id, namespace, endpoint_url, record_count, total_bytes, requires_oidc },
             };
-            actions.try_push(action).map_err(|_| RemoteCasError::AllocFailure)?;
+            actions.try_push(action).map_err(RemoteCasError::insertion)?;
         }
         self.delta.drain_actions().drop_with(alloc);
         Ok(LinearGuard::dismiss(actions))
@@ -1674,7 +1715,7 @@ fn batch_count(count: usize, kind: u8) -> Result<u16, RemoteCasError> {
     if (count == 0 && kind != BATCH_KIND_PULL_RESP) || count > MAX_BATCH_KEYS {
         return Err(RemoteCasError::InvalidBatchCount { count, max: MAX_BATCH_KEYS });
     }
-    u16::try_from(count).map_err(|_| RemoteCasError::LengthOverflow)
+    u16::try_from(count).map_err(RemoteCasError::length_overflow)
 }
 
 fn add_payload(total: usize, len: usize, max: usize) -> Result<usize, RemoteCasError> {
@@ -1718,7 +1759,7 @@ fn encode_items<T>(
         .ok_or(RemoteCasError::LengthOverflow)?;
     let mut out = LinearGuard::new(
         Vec::try_with_capacity(total_len)
-            .map_err(|_| RemoteCasError::AllocFailure)?,
+            .map_err(RemoteCasError::allocation)?,
         move |v: Vec<u8>| v.drop_with(alloc),
     );
     let mut hasher = blaze_ids::b3::Hasher::new();
@@ -1726,7 +1767,7 @@ fn encode_items<T>(
     {
         let mut write = |bytes: &[u8]| {
             hasher.update(bytes);
-            out.try_extend_from_slice(bytes).map_err(|_| RemoteCasError::AllocFailure)
+            out.try_extend_from_slice(bytes).map_err(RemoteCasError::allocation)
         };
         write(&BATCH_MAGIC)?;
         write(&BATCH_VERSION.to_le_bytes())?;
@@ -1738,7 +1779,7 @@ fn encode_items<T>(
             if kind == BATCH_KIND_PULL_REQ {
                 continue;
             }
-            let len = u32::try_from(payload.len()).map_err(|_| RemoteCasError::LengthOverflow)?;
+            let len = u32::try_from(payload.len()).map_err(RemoteCasError::length_overflow)?;
             if let Some((status, verified)) = meta {
                 let status = match status {
                     BatchItemStatus::Missing => 0,
@@ -1754,7 +1795,7 @@ fn encode_items<T>(
         }
     }
     out.try_extend_from_slice(&hasher.finalize())
-        .map_err(|_| RemoteCasError::AllocFailure)?;
+        .map_err(RemoteCasError::allocation)?;
     Ok(LinearGuard::dismiss(out))
 }
 
@@ -1775,7 +1816,7 @@ fn decode_items<'a, T: Copy, M>(
     add_payload(0, payload_bytes, max_payload_bytes)?;
     let mut items = LinearGuard::new(
         Vec::try_with_capacity(count)
-            .map_err(|_| RemoteCasError::AllocFailure)?,
+            .map_err(RemoteCasError::allocation)?,
         move |v: Vec<T>| v.drop_with(alloc),
     );
     let truncated = |end: usize| {
@@ -1791,12 +1832,12 @@ fn decode_items<'a, T: Copy, M>(
         let header = body.get(cursor..head_end).ok_or_else(|| truncated(head_end))?;
         let key = read_array(header, 0)?;
         let (len, meta) = read_meta(header.get(32..).ok_or_else(|| truncated(head_end))?)?;
-        let len = usize::try_from(len).map_err(|_| RemoteCasError::LengthOverflow)?;
+        let len = usize::try_from(len).map_err(RemoteCasError::length_overflow)?;
         total = add_payload(total, len, max_payload_bytes)?;
         cursor = head_end.checked_add(len).ok_or(RemoteCasError::LengthOverflow)?;
         let payload = body.get(head_end..cursor).ok_or_else(|| truncated(cursor))?;
         items.try_push(make_item(key, meta, payload))
-            .map_err(|_| RemoteCasError::AllocFailure)?;
+            .map_err(RemoteCasError::insertion)?;
     }
     if cursor != body.len() {
         return Err(RemoteCasError::FrameLengthMismatch {
@@ -1872,11 +1913,11 @@ fn parse_batch_envelope<'a>(
 #[inline]
 fn read_array<const N: usize>(bytes: &[u8], offset: usize) -> Result<[u8; N], RemoteCasError> {
     let end = offset.checked_add(N).ok_or(RemoteCasError::LengthOverflow)?;
-    let slice = bytes.get(offset..end).ok_or(RemoteCasError::TruncatedFrame {
+    let truncated = RemoteCasError::TruncatedFrame {
         actual: bytes.len(),
         expected_min: end,
-    })?;
-    slice.try_into().map_err(|_| RemoteCasError::LengthOverflow)
+    };
+    bytes.get(offset..end).ok_or(truncated)?.try_into().map_err(|_width| truncated)
 }
 
 #[inline]

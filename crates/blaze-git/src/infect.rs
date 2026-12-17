@@ -74,7 +74,7 @@ impl<'a> InfectBuilder<'a> {
                     kind: ErrorKind::ObjectStore(why),
                 })?;
         let body = whole.as_slice().get(body_start..).ok_or(GitError {
-            file: GitFile::LooseObject(oid), at: body_start as u64, kind: ErrorKind::Malformed,
+            file: GitFile::LooseObject(oid), at: crate::offset(body_start), kind: ErrorKind::Malformed,
         })?;
         self.store.write_object(kind, body)?;
         self.stats.loose_objects_in = self.stats.loose_objects_in.saturating_add(1);
@@ -107,12 +107,12 @@ impl<'a> InfectBuilder<'a> {
         // tags from their objects, so a cached peeled OID is only framing here.
         let malformed = |at| GitError { file: GitFile::PackedRefs, at, kind: ErrorKind::Malformed };
         let mut records = Scratch::new_in(self.alloc);
-        let most = usize::try_from(crate::Limits::SHIPPED.most_index_entries).unwrap_or(usize::MAX);
+        let most = crate::index32(crate::Limits::SHIPPED.most_index_entries);
         let mut can_peel = false;
         let mut offset = 0usize;
         for raw in packed_refs.split(|&b| b == b'\n') {
             let line = raw.strip_suffix(b"\r").unwrap_or(raw);
-            let at = offset as u64;
+            let at = crate::offset(offset);
             offset += raw.len() + 1;
             if line.is_empty() || line.starts_with(b"#") {
                 can_peel = false;
@@ -212,7 +212,7 @@ fn build_bgit_image<'a, S: RepoStore<'a> + ?Sized>(
     let head = store.read_head(alloc)?;
     let mut refs = Scratch::new();
     store.list_refs_into("", &mut refs)?;
-    let refs_out = u32::try_from(refs.len()).map_err(|_| GitError {
+    let refs_out = crate::narrow(refs.len(), GitError {
         file: GitFile::RefTable, at: 0, kind: ErrorKind::BudgetExceeded,
     })?;
     let mut reftable_bytes = Scratch::new();

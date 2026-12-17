@@ -25,7 +25,8 @@ use core::ops::Range;
 
 use blaze_lex::Cpu;
 use blaze_lex::lexer::{FrontmatterAllowed, TokenKind, tokenize};
-use blaze_own::{String, Vec};
+use blaze_own::cap::Vec as CapVec;
+use blaze_own::{Alloc, DropWith, Erased, LinearGuard, String, Vec};
 use blaze_semver::{Version, VersionReq};
 
 /// The table as checked in.
@@ -170,12 +171,15 @@ const MAX_SOURCE_BYTES: usize = 64 << 20;
 const MAX_TOKENS: usize = 4 << 20;
 
 /// Nonempty, balanced token trees with offsets representable by `Corrected::replaced`.
-fn significant<A: Allocator + Clone>(text: &str, cpu: Cpu, alloc: A) -> Option<Vec<Sig, A>> {
+fn significant<'a>(
+    text: &str,
+    cpu: Cpu,
+) -> Option<LinearGuard<CapVec<Sig>, impl FnOnce(CapVec<Sig>) + 'a>> using alloc: Alloc<'a> {
     if text.is_empty() || text.len() > MAX_SOURCE_BYTES {
         return None;
     }
-    let mut expected = Vec::new_in(alloc.clone());
-    let mut out = Vec::new_in(alloc);
+    let mut expected = LinearGuard::new(CapVec::<TokenKind>::new(), move |v| v.drop_with(alloc));
+    let mut out = LinearGuard::new(CapVec::<Sig>::new(), move |v| v.drop_with(alloc));
     let mut at = 0u32;
     for token in tokenize(text, FrontmatterAllowed::No, cpu) {
         let start = at;
@@ -251,7 +255,7 @@ impl<A: Allocator + Clone> Row<A> {
         field("name", &self.name, &mut hasher);
         hasher.update(b"versions").update(&[0xfe]);
         // Writing into a hasher cannot fail.
-        let _ = fmt::write(&mut Feed(&mut hasher), format_args!("{}", self.versions));
+        blaze_own::format_into!(&mut Feed(&mut hasher), "{}", self.versions);
         hasher.update(&[0xff]);
         for file in self.files.iter() {
             field("file", file, &mut hasher);
@@ -292,12 +296,14 @@ impl<A: Allocator + Clone> Row<A> {
                 return Err(Refused::Digest { name, decision, file });
             }
         }
-        let alloc = self.files.allocator().clone();
-        if significant(&self.find, cpu, alloc.clone()).is_none() {
-            return Err(Refused::Pattern { name, decision, which: "find" });
-        }
-        if significant(&self.replace, cpu, alloc).is_none() {
-            return Err(Refused::Pattern { name, decision, which: "replace" });
+        let scratch = Erased::new(self.files.allocator());
+        with alloc = scratch.handle() {
+            if significant(&self.find, cpu).is_none() {
+                return Err(Refused::Pattern { name, decision, which: "find" });
+            }
+            if significant(&self.replace, cpu).is_none() {
+                return Err(Refused::Pattern { name, decision, which: "replace" });
+            }
         }
         Ok(())
     }
@@ -306,10 +312,11 @@ impl<A: Allocator + Clone> Row<A> {
     /// attribute replaced. Nothing matched: the text by reference and no ranges.
     pub fn correct_text<'t, B: Allocator + Clone>(&self, text: &'t str, cpu: Cpu, alloc: B) -> Corrected<'t, B> {
         let mut replaced: Vec<Range<u32>, B> = Vec::new_in(alloc.clone());
-        let Some(pattern) = significant(&self.find, cpu, alloc.clone()) else {
+        let scratch = Erased::new(alloc.clone());
+        let Some(pattern) = (with alloc = scratch.handle() { significant(&self.find, cpu) }) else {
             return Corrected { text: Text::Same(text), replaced };
         };
-        let Some(tokens) = significant(text, cpu, alloc.clone()) else {
+        let Some(tokens) = (with alloc = scratch.handle() { significant(text, cpu) }) else {
             return Corrected { text: Text::Same(text), replaced };
         };
         let matched_range = |start: usize, end: usize| {
@@ -324,7 +331,7 @@ impl<A: Allocator + Clone> Row<A> {
             }
             Some(run.first()?.start..run.last()?.end)
         };
-        let mut groups: Vec<(Arguments, usize), B> = Vec::new_in(alloc.clone());
+        let mut groups = LinearGuard::new(CapVec::<(Arguments, usize)>::new(), |v| v.drop_with(scratch.handle()));
         for (i, token) in tokens.iter().enumerate() {
             if matches!(token.kind, TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace) {
                 let mut args = Arguments::Other;
@@ -343,7 +350,7 @@ impl<A: Allocator + Clone> Row<A> {
                         }
                     }
                 }
-                groups.push((args, i + 1));
+                with alloc = scratch.handle() { groups.push((args, i + 1)); }
             } else if matches!(token.kind, TokenKind::Comma | TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace) {
                 if let Some((args, start)) = groups.last_mut() {
                     if matches!(args, Arguments::Predicates | Arguments::Condition) {
@@ -358,7 +365,7 @@ impl<A: Allocator + Clone> Row<A> {
                 }
                 if token.kind != TokenKind::Comma {
                     // significant already checked balanced delimiters.
-                    let _ = groups.pop();
+                    let _closed = groups.pop();
                 }
             }
         }
@@ -416,7 +423,10 @@ impl<A: Allocator + Clone> Row<A> {
                     return Err(Refused::Changed { name, version, file, decision, found });
                 }
             }
-            let text = core::str::from_utf8(bytes).map_err(|_| Refused::NotText { name, version, file, decision })?;
+            // The public refusal identifies the entire file and correction row, with no byte-offset field.
+            let Ok(text) = core::str::from_utf8(bytes) else {
+                return Err(Refused::NotText { name, version, file, decision });
+            };
             let corrected = self.correct_text(text, cpu, alloc.clone());
             if corrected.replaced.is_empty() {
                 return Err(Refused::Stale { name, version, file, decision });
@@ -434,7 +444,7 @@ impl<A: Allocator + Clone> Table<A> {
             blaze_json::from_slice_in(text.as_bytes(), blaze_json::Limits::DEFAULT, alloc).map_err(TableError::Json)?;
         for (at, row) in table.rows.iter().enumerate() {
             if let Err(why) = row.check(cpu) {
-                return Err(TableError::Row { at, why: alloc_text(&why, table.rows.allocator().clone()) });
+                return Err(TableError::Row { at, why: blaze_own::format_in!(table.rows.allocator().clone(), "{why}") });
             }
         }
         Ok(table)
@@ -491,7 +501,7 @@ impl<A: Allocator + Clone> Table<A> {
                     find: String::new_in(alloc.clone()),
                     replace: String::new_in(alloc.clone()),
                     reason: String::new_in(alloc.clone()),
-                    decision: alloc_text(&error, alloc.clone()),
+                    decision: blaze_own::format_in!(alloc.clone(), "{error}"),
                     upstream: String::new_in(alloc.clone()),
                     issue: String::new_in(alloc.clone()),
                     digests: Vec::new_in(alloc),
@@ -500,20 +510,6 @@ impl<A: Allocator + Clone> Table<A> {
             }
         }
     }
-}
-
-fn alloc_text<A: Allocator + Clone>(what: &dyn fmt::Display, alloc: A) -> String<A> {
-    struct Into<'s, A: Allocator>(&'s mut String<A>);
-    impl<A: Allocator> fmt::Write for Into<'_, A> {
-        fn write_str(&mut self, s: &str) -> fmt::Result {
-            self.0.push_str(s);
-            Ok(())
-        }
-    }
-    let mut out = String::new_in(alloc);
-    // Writing into a string cannot fail.
-    let _ = fmt::write(&mut Into(&mut out), format_args!("{what}"));
-    out
 }
 
 /// Why the table could not be read.

@@ -34,6 +34,7 @@ use blaze_git::{
 use blaze_git_fetch::{Kind as ObjectKind, Oid};
 use blaze_own::Alloc;
 use bstd::cli::Matches;
+use bstd::int::Int;
 
 use crate::{
     IoStreams, WorktreeInfo,
@@ -114,7 +115,7 @@ fn save_worktrees<'a>(
     alloc: Alloc<'a>,
 ) -> io::Result<()> {
     let buf = with alloc = alloc { encode_worktrees(records) };
-    if buf.is_empty() || buf.len() as u64 > MAX_REGISTRY_BYTES {
+    if buf.is_empty() || buf.len().widen_to::<u64>() > MAX_REGISTRY_BYTES {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "worktree registry too large"));
     }
     let path = bgit_dir.join(WORKTREES_FILE);
@@ -416,12 +417,12 @@ fn cmd_wt_watch<'a>(
     )?;
     io.out.flush()?;
 
-    let mut last_fp = ref_tree_fingerprint(&canon_repo)?;
+    let mut last_fp = ref_tree_fingerprint(&canon_repo, alloc)?;
     // Run an initial sync immediately on startup: a failure here stops the watch before it runs.
     sync_all_worktrees(&canon_repo, None, false, false, false, alloc, io)?;
     loop {
         thread::sleep(Duration::from_millis(interval_ms));
-        let fp = ref_tree_fingerprint(&canon_repo)?;
+        let fp = ref_tree_fingerprint(&canon_repo, alloc)?;
         if fp != last_fp {
             // A long-running watch reports each failed round on stderr and keeps watching: the
             // next ref change retries that round with the new state, nothing is skipped silently.
@@ -429,7 +430,7 @@ fn cmd_wt_watch<'a>(
                 writeln!(io.err, "worktree watch sync error: {e}")?;
             }
             io.out.flush()?;
-            last_fp = ref_tree_fingerprint(&canon_repo)?;
+            last_fp = ref_tree_fingerprint(&canon_repo, alloc)?;
         }
     }
 }
@@ -978,7 +979,8 @@ fn walk_worktree<'a>(
     alloc: Alloc<'a>,
     mut visit: impl FnMut(String, u32, Oid) -> io::Result<()>,
 ) -> io::Result<()> {
-    let mut stack = vec![(root, String::new(), 0u16)];
+    let mut stack = Scratch::new_in(alloc);
+    stack.push_in((root, String::new(), 0u16));
     // A small DAG can expand to many distinct paths in the deletion scan.
     let mut remaining = 256usize << 20;
     let mut raw = Scratch::new_in(alloc);
@@ -1003,7 +1005,7 @@ fn walk_worktree<'a>(
                 if depth >= MergeOpts::DEFAULT.limits.most_tree_depth {
                     return Err(io::Error::new(io::ErrorKind::InvalidData, format!("tree too deep at {rel}")));
                 }
-                stack.push((te.oid, rel.clone(), depth + 1));
+                stack.push_in((te.oid, rel.clone(), depth + 1));
             }
             visit(rel, te.mode, te.oid)?;
         }
@@ -1052,7 +1054,8 @@ fn count_dirty_against_tree<'a>(
     })?;
 
     let mut dirty = 0usize;
-    let mut stack = vec![String::new()];
+    let mut stack = Scratch::new_in(alloc);
+    stack.push_in(String::new());
     while let Some(rel_dir) = stack.pop() {
         let full_dir = wt_dir.join(&rel_dir);
         crate::check_dir(&full_dir).map_err(io::Error::other)?;
@@ -1060,8 +1063,11 @@ fn count_dirty_against_tree<'a>(
         for entry in rd {
             let entry = entry.map_err(fs_err(FsOp::ReadWorktreeFile, &full_dir))?;
             let path = entry.path();
-            let name = entry.file_name().into_string().map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidData, format!("non-UTF-8 path {}", path.display()))
+            let name = entry.file_name().into_string().map_err(|name| {
+                crate::error::with_detail(
+                    io::Error::new(io::ErrorKind::InvalidData, format!("non-UTF-8 path {}", path.display())),
+                    name,
+                )
             })?;
             let rel = if rel_dir.is_empty() { name } else { format!("{rel_dir}/{name}") };
             let Some((mode, oid)) = expected.remove(&rel) else {
@@ -1071,25 +1077,26 @@ fn count_dirty_against_tree<'a>(
             let meta = fs::symlink_metadata(&path).map_err(fs_err(FsOp::ReadWorktreeFile, &path))?;
             if mode == 0o040000 || mode == 0o160000 {
                 if meta.is_dir() {
-                    stack.push(rel);
+                    stack.push_in(rel);
                 } else {
                     dirty += 1;
                 }
                 continue;
             }
-            let bytes = if (mode & 0o170000) == 0o120000 && meta.file_type().is_symlink() {
+            let actual = if (mode & 0o170000) == 0o120000 && meta.file_type().is_symlink() {
                 let link = fs::read_link(&path).map_err(fs_err(FsOp::ReadWorktreeFile, &path))?;
-                link.as_os_str().as_encoded_bytes().to_vec()
+                blaze_git_fetch::oid_of(ObjectKind::Blob, link.as_os_str().as_encoded_bytes())
             } else if (mode & 0o170000) == 0o100000 && meta.is_file()
                 && ((mode & 0o111 != 0) == (meta.mode() & 0o111 != 0))
             {
-                crate::read_bounded(&path, MAX_BLOB_BYTES)
-                    .map_err(fs_err(FsOp::ReadWorktreeFile, &path))?
+                let bytes = crate::read_bounded(&path, MAX_BLOB_BYTES)
+                    .map_err(fs_err(FsOp::ReadWorktreeFile, &path))?;
+                blaze_git_fetch::oid_of(ObjectKind::Blob, &bytes)
             } else {
                 dirty += 1;
                 continue;
             };
-            if blaze_git_fetch::oid_of(ObjectKind::Blob, &bytes) != oid {
+            if actual != oid {
                 dirty += 1;
             }
         }
@@ -1235,7 +1242,7 @@ fn newest_git_ref_mtime(wt_git_dir: &Path, common_git_dir: &Path) -> io::Result<
     Ok(newest)
 }
 
-fn ref_tree_fingerprint(repo_dir: &Path) -> io::Result<u64> {
+fn ref_tree_fingerprint(repo_dir: &Path, alloc: Alloc<'_>) -> io::Result<u64> {
     let mut h = blaze_hash::Fnv1a64::new();
     let mut hash_file = |p: &Path| -> io::Result<()> {
         match fs::symlink_metadata(p) {
@@ -1255,7 +1262,8 @@ fn ref_tree_fingerprint(repo_dir: &Path) -> io::Result<u64> {
     if let Some(common) = resolve_common_git_dir(repo_dir)? {
         hash_file(&crate::disk::locate_git_dir(repo_dir)?.join("HEAD"))?;
         hash_file(&common.join("packed-refs"))?;
-        let mut stack = vec![common.join("refs")];
+        let mut stack = Scratch::new_in(alloc);
+        stack.push_in(common.join("refs"));
         while let Some(dir) = stack.pop() {
             crate::check_dir(&dir).map_err(io::Error::other)?;
             let rd = match fs::read_dir(&dir) {
@@ -1266,7 +1274,7 @@ fn ref_tree_fingerprint(repo_dir: &Path) -> io::Result<u64> {
             for item in rd {
                 let entry = item?;
                 if entry.file_type()?.is_dir() {
-                    stack.push(entry.path());
+                    stack.push_in(entry.path());
                 } else {
                     hash_file(&entry.path())?;
                 }

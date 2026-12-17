@@ -19,7 +19,7 @@
 #![deny(blaze::sans_io_core)]
 
 use blaze_cas::plain::Namespace;
-use blaze_own::{Alloc, CollectIn, Vec};
+use blaze_own::{Alloc, CollectIn, DropWith, LinearGuard, Vec, cap};
 
 use crate::{
     name::{self, BadName, ObjectName, Toolchain},
@@ -49,14 +49,18 @@ pub const POLICY: Policy = Policy { keep: 7, idle_s: 14 * 86_400, grace: 64 };
 
 /// The prefixes of toolchains to delete, sorted.
 pub fn toolchains<'a>(namespace: Namespace, current: &Toolchain, seen: &[Seen], now_s: u64, policy: Policy, alloc: Alloc<'a>) -> Result<Vec<ObjectName, Alloc<'a>>, BadName> {
-    let mut by_use: Vec<&Seen, Alloc<'a>> = seen.iter().collect_in(alloc);
+    let mut by_use = LinearGuard::new(cap::Vec::<&Seen>::new(), |v| v.drop_with(alloc));
+    with alloc = alloc {
+        by_use.extend_from_iter(seen.iter());
+    }
     // A stale observation cannot expire a prefix also seen with a newer push.
     by_use.sort_unstable_by(|a, b| a.toolchain.cmp(&b.toolchain).then(b.last_push.cmp(&a.last_push)));
-    by_use.dedup_by(|a, b| a.toolchain == b.toolchain);
+    let mut previous = None;
+    by_use.retain_mut(|&mut it| previous.replace(&it.toolchain) != Some(&it.toolchain));
     // A total order (last push, then name), so an unstable sort is exact.
     by_use.sort_unstable_by(|a, b| b.last_push.cmp(&a.last_push).then(a.toolchain.cmp(&b.toolchain)));
     let mut out = Vec::new_in(alloc);
-    for (rank, it) in by_use.into_iter().enumerate() {
+    for (rank, it) in by_use.iter().enumerate() {
         if it.toolchain == *current || rank < policy.keep || now_s.saturating_sub(it.last_push) <= policy.idle_s {
             continue;
         }

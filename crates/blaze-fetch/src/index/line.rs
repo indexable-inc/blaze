@@ -23,7 +23,8 @@
 #![blaze::sans_io]
 
 use blaze_json::{Event, Expected, Reader, Str, What};
-use blaze_own::{Alloc, String, Vec};
+use blaze_own::cap::Vec as CapVec;
+use blaze_own::{Alloc, DropWith, Int as _, LinearGuard, String, Vec};
 use blaze_text::{Put, PutDisplay as _, Show, Writes as _};
 
 use super::record::{
@@ -57,79 +58,160 @@ const LINE_LIMITS: blaze_json::Limits = blaze_json::Limits {
     duplicates: blaze_json::Duplicates::Refuse,
 };
 
-// Order is the on-disk code (one-based). Keep each JSON key and its diagnostic spelling together.
-macro_rules! index_fields {
-    ($($top:ident => $key:literal,)* ; $($dep:ident => $dep_key:literal,)*) => {
-        /// A field of an index line.
-        #[repr(u8)]
-        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-        pub enum Field {
-            Json, $($top,)* Dep, $($dep,)* File,
-        }
-
-        pub(super) const FIELDS: [Field; 25] = [
-            Field::Json, $(Field::$top,)* Field::Dep, $(Field::$dep,)* Field::File,
-        ];
-
-        impl Field {
-            /// As the format names it.
-            pub fn name(self) -> &'static str {
-                match self {
-                    Field::Json => "the line",
-                    $(Field::$top => $key,)*
-                    Field::Dep => "deps[]",
-                    $(Field::$dep => concat!("deps[].", $dep_key),)*
-                    Field::File => "the file",
-                }
-            }
-
-            fn top(word: &str) -> Option<Field> {
-                match word {
-                    $($key => Some(Field::$top),)*
-                    _ => None,
-                }
-            }
-
-            fn dep(word: &str) -> Option<Field> {
-                match word {
-                    $($dep_key => Some(Field::$dep),)*
-                    _ => None,
-                }
-            }
-        }
-    };
+/// A field of an index line. Preserve declaration order for the public discriminants.
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Field {
+    Json,
+    Name,
+    Vers,
+    Deps,
+    Cksum,
+    Features,
+    Features2,
+    Yanked,
+    Links,
+    RustVersion,
+    Pubtime,
+    V,
+    Dep,
+    DepName,
+    DepReq,
+    DepFeatures,
+    DepOptional,
+    DepDefaultFeatures,
+    DepTarget,
+    DepKind,
+    DepRegistry,
+    DepPackage,
+    DepPublic,
+    DepArtifact,
+    File,
 }
 
-index_fields! {
-    Name => "name",
-    Vers => "vers",
-    Deps => "deps",
-    Cksum => "cksum",
-    Features => "features",
-    Features2 => "features2",
-    Yanked => "yanked",
-    Links => "links",
-    RustVersion => "rust_version",
-    Pubtime => "pubtime",
-    V => "v",
-    ;
-    DepName => "name",
-    DepReq => "req",
-    DepFeatures => "features",
-    DepOptional => "optional",
-    DepDefaultFeatures => "default_features",
-    DepTarget => "target",
-    DepKind => "kind",
-    DepRegistry => "registry",
-    DepPackage => "package",
-    DepPublic => "public",
-    DepArtifact => "artifact",
-}
+pub(super) const FIELDS: [Field; 25] = [
+    Field::Json,
+    Field::Name,
+    Field::Vers,
+    Field::Deps,
+    Field::Cksum,
+    Field::Features,
+    Field::Features2,
+    Field::Yanked,
+    Field::Links,
+    Field::RustVersion,
+    Field::Pubtime,
+    Field::V,
+    Field::Dep,
+    Field::DepName,
+    Field::DepReq,
+    Field::DepFeatures,
+    Field::DepOptional,
+    Field::DepDefaultFeatures,
+    Field::DepTarget,
+    Field::DepKind,
+    Field::DepRegistry,
+    Field::DepPackage,
+    Field::DepPublic,
+    Field::DepArtifact,
+    Field::File,
+];
 
 impl Field {
+    /// As the format names it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Field::Json => "the line",
+            Field::Name => "name",
+            Field::Vers => "vers",
+            Field::Deps => "deps",
+            Field::Cksum => "cksum",
+            Field::Features => "features",
+            Field::Features2 => "features2",
+            Field::Yanked => "yanked",
+            Field::Links => "links",
+            Field::RustVersion => "rust_version",
+            Field::Pubtime => "pubtime",
+            Field::V => "v",
+            Field::Dep => "deps[]",
+            Field::DepName => "deps[].name",
+            Field::DepReq => "deps[].req",
+            Field::DepFeatures => "deps[].features",
+            Field::DepOptional => "deps[].optional",
+            Field::DepDefaultFeatures => "deps[].default_features",
+            Field::DepTarget => "deps[].target",
+            Field::DepKind => "deps[].kind",
+            Field::DepRegistry => "deps[].registry",
+            Field::DepPackage => "deps[].package",
+            Field::DepPublic => "deps[].public",
+            Field::DepArtifact => "deps[].artifact",
+            Field::File => "the file",
+        }
+    }
+
+    fn top(word: &str) -> Option<Field> {
+        match word {
+            "name" => Some(Field::Name),
+            "vers" => Some(Field::Vers),
+            "deps" => Some(Field::Deps),
+            "cksum" => Some(Field::Cksum),
+            "features" => Some(Field::Features),
+            "features2" => Some(Field::Features2),
+            "yanked" => Some(Field::Yanked),
+            "links" => Some(Field::Links),
+            "rust_version" => Some(Field::RustVersion),
+            "pubtime" => Some(Field::Pubtime),
+            "v" => Some(Field::V),
+            _ => None,
+        }
+    }
+
+    fn dep(word: &str) -> Option<Field> {
+        match word {
+            "name" => Some(Field::DepName),
+            "req" => Some(Field::DepReq),
+            "features" => Some(Field::DepFeatures),
+            "optional" => Some(Field::DepOptional),
+            "default_features" => Some(Field::DepDefaultFeatures),
+            "target" => Some(Field::DepTarget),
+            "kind" => Some(Field::DepKind),
+            "registry" => Some(Field::DepRegistry),
+            "package" => Some(Field::DepPackage),
+            "public" => Some(Field::DepPublic),
+            "artifact" => Some(Field::DepArtifact),
+            _ => None,
+        }
+    }
+
     /// Its code in a record: from 1 (0 is "no field").
     pub(crate) fn code(self) -> u8 {
-        self as u8 + 1
+        match self {
+            Field::Json => 1,
+            Field::Name => 2,
+            Field::Vers => 3,
+            Field::Deps => 4,
+            Field::Cksum => 5,
+            Field::Features => 6,
+            Field::Features2 => 7,
+            Field::Yanked => 8,
+            Field::Links => 9,
+            Field::RustVersion => 10,
+            Field::Pubtime => 11,
+            Field::V => 12,
+            Field::Dep => 13,
+            Field::DepName => 14,
+            Field::DepReq => 15,
+            Field::DepFeatures => 16,
+            Field::DepOptional => 17,
+            Field::DepDefaultFeatures => 18,
+            Field::DepTarget => 19,
+            Field::DepKind => 20,
+            Field::DepRegistry => 21,
+            Field::DepPackage => 22,
+            Field::DepPublic => 23,
+            Field::DepArtifact => 24,
+            Field::File => 25,
+        }
     }
 
     fn bit(self) -> u32 {
@@ -202,12 +284,15 @@ pub fn parse_in<'a>(
     alloc: Alloc<'a>,
 ) -> Result<Vec<u8, Alloc<'a>>, IndexRefused> {
     let most = limits.most_bytes.min(IndexLimits::REAL.most_bytes);
-    if bytes.len() as u64 > most {
-        return Err(refused(0, Field::File, Bad::TooLarge { len: bytes.len() as u64, most }));
+    if bytes.len().widen_to::<u64>() > most {
+        return Err(refused(0, Field::File, Bad::TooLarge { len: bytes.len().widen_to::<u64>(), most }));
     }
     let most_lines = limits.most_lines.min(IndexLimits::REAL.most_lines);
     let mut table = Table::new_in(alloc);
-    let mut parsed: Vec<(blaze_semver::Version<Alloc<'a>>, u32, &[u8]), Alloc<'a>> = Vec::new_in(alloc);
+    let mut parsed = LinearGuard::new(
+        CapVec::<(blaze_semver::Version<Alloc<'a>>, u32, &[u8])>::new(),
+        |rows| rows.drop_with(alloc),
+    );
     let mut scratch = String::new_in(alloc);
     let mut no = 0u32;
     // A final newline adds no row. Exclude its empty suffix so the one-based
@@ -218,14 +303,17 @@ pub fn parse_in<'a>(
             continue;
         }
         let row = u32::try_from(parsed.len())
-            .map_err(|_| refused(no, Field::File, Bad::TooManyLines { most: most_lines }))?;
+            .map_err(|_overflow| refused(no, Field::File, Bad::TooManyLines { most: most_lines }))?;
         if row >= most_lines {
             return Err(refused(no, Field::File, Bad::TooManyLines { most: most_lines }));
         }
         let version = Line { table: &mut table, scratch: &mut scratch, no, len: line.len(), alloc }.read(name, line)?;
-        parsed.push((version, row, line));
+        with alloc = alloc { parsed.push((version, row, line)); }
     }
-    let mut order = Vec::with_capacity_in(parsed.len(), alloc);
+    let mut order = LinearGuard::new(
+        with alloc = alloc { CapVec::<u32>::with_capacity(parsed.len()) },
+        |indices| indices.drop_with(alloc),
+    );
     {
         let table = &table;
         let lookup = |row: u32| {
@@ -248,7 +336,7 @@ pub fn parse_in<'a>(
                 }
             }
             previous = Some((version, *line));
-            order.push(*row);
+            with alloc = alloc { order.push(*row); }
         }
     }
     drop(parsed);
@@ -273,7 +361,7 @@ impl<'a> Line<'_, '_, 'a> {
     }
 
     fn run(&self, field: Field, first: usize, end: usize) -> Result<Run, IndexRefused> {
-        let too_large = |_| self.refused(field, Bad::TooLarge { len: end as u64, most: u64::from(u32::MAX) });
+        let too_large = |_| self.refused(field, Bad::TooLarge { len: end.widen_to::<u64>(), most: u64::from(u32::MAX) });
         let first = u32::try_from(first).map_err(too_large)?;
         let end = u32::try_from(end).map_err(too_large)?;
         Ok(Run { first, count: end - first })
@@ -409,8 +497,9 @@ impl<'a> Line<'_, '_, 'a> {
         if !self.table.str(row.name).eq_ignore_ascii_case(name) {
             return Err(self.refused(Field::Name, Bad::OtherCrate));
         }
+        // NotAVersion retains the line and field. The public Bad variant has no semver payload.
         let version = blaze_semver::Version::parse_in(self.table.str(row.vers), blaze_semver::Limits::CARGO, self.alloc)
-            .map_err(|_| self.refused(Field::Vers, Bad::NotAVersion))?;
+            .map_err(|_invalid_version| self.refused(Field::Vers, Bad::NotAVersion))?;
         if seen & Field::Deps.bit() == 0 {
             invalid.get_or_insert(Field::Deps);
         }
@@ -439,7 +528,7 @@ impl<'a> Line<'_, '_, 'a> {
                 None => Status::Candidate,
             }
         };
-        self.table.versions.push(row);
+        with alloc = self.alloc { self.table.versions.push(row); }
         Ok(version)
     }
 
@@ -545,7 +634,7 @@ impl<'a> Line<'_, '_, 'a> {
             whole = false;
         }
         if whole {
-            self.table.deps.push(dep);
+            with alloc = self.alloc { self.table.deps.push(dep); }
         }
         Ok(())
     }
@@ -565,7 +654,7 @@ impl<'a> Line<'_, '_, 'a> {
                 Event::Text(text) if field == Field::DepFeatures && text.raw().is_empty() => {}
                 Event::Text(text) => {
                     let span = self.table.text(&text);
-                    self.table.values.push(span);
+                    with alloc = self.alloc { self.table.values.push(span); }
                 }
                 other @ (Event::Null | Event::Bool(_) | Event::Int(_) | Event::Float(_) | Event::Key(_)
                     | Event::StartList | Event::StartMap | Event::EndMap) => {
@@ -586,7 +675,7 @@ impl<'a> Line<'_, '_, 'a> {
             match self.next(reader)? {
                 Event::StartList => {
                     let (values, _) = self.feature_values(reader, field, invalid)?;
-                    self.table.features.push(FRow { name, values });
+                    with alloc = self.alloc { self.table.features.push(FRow { name, values }); }
                 }
                 other @ (Event::Null | Event::Bool(_) | Event::Int(_) | Event::Float(_) | Event::Text(_)
                     | Event::Key(_) | Event::EndList | Event::StartMap | Event::EndMap) => {

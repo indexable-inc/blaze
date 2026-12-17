@@ -70,6 +70,18 @@
         "crates/blaze-p2p/src/mesh.rs",
         "crates/blaze-p2p/src/trust.rs"
       ]
+    },
+    {
+      "lane": "H371",
+      "severity": "P1",
+      "summary": "Replace 12 wildcard map_err sites in Bloom, mesh, trust and wire handling.",
+      "mechanism": "Use checked lengths, a byte-sized batch count, shared stripe geometry and recovery-count validation. Distinguish namespace length, malformed UTF-8 and noncanonical names on the wire. Found 0 legacy vectors, 0 production casts, 0 macro_rules!, 0 allow attributes and 0 ignored Results. The Bloom validator already propagated errors with ?.",
+      "files": [
+        "crates/blaze-p2p/src/bloom.rs",
+        "crates/blaze-p2p/src/mesh.rs",
+        "crates/blaze-p2p/src/trust.rs",
+        "crates/blaze-p2p/src/wire.rs"
+      ]
     }
   ],
   "open": [
@@ -93,6 +105,7 @@
     "H171 production panic-free untrusted-input sweep hardened all 5 production source modules and confirmed #![forbid(unsafe_code)], zero Stage-0 traps, and zero finite-enum wildcards (#4027).",
     "H194 canonical namespace, responder/parity cap, and digest-integrity sweep hardened 5 files and confirmed #![forbid(unsafe_code)], zero Stage-0 traps, zero #[allow], and zero finite-enum wildcards (#4105).",
     "H275 static review found no signature drift in BLAKE3 hashing, Ed25519 verification or test signing through blaze-pqc. No compilation ran.",
-    "H310 static audit of all six production files found no remaining Safe-by-Default violations or listed Stage-0 traps. No builds or tests ran."
+    "H310 static audit of all six production files found no remaining Safe-by-Default violations or listed Stage-0 traps. No builds or tests ran.",
+    "H371 reviewed 6 production files and changed 4 plus this ledger (5 files total). Static review only. External public declarations and dependencies are unchanged."
   ]
 }

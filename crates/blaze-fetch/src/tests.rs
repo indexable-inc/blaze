@@ -297,10 +297,12 @@ fn blzfpk04_compresses_small_and_large_rust_files_and_round_trips() {
         "    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, \"{},{}\", self.x, self.y) }\n",
         "}\n",
     );
-    let mut large_rs = blaze_own::Vec::new_in(alloc);
-    for i in 0..900u32 {
-        let line = format!("pub const fn f_{i}(x: u64) -> u64 {{ x.wrapping_add({i}) }}\n");
-        large_rs.extend_from_slice(line.as_bytes());
+    let mut large_rs = test_vec::<u8>();
+    with alloc = alloc {
+        for i in 0..900u32 {
+            let line = format!("pub const fn f_{i}(x: u64) -> u64 {{ x.wrapping_add({i}) }}\n");
+            large_rs.extend_from_slice(line.as_bytes());
+        }
     }
     let tiny = b"tiny\n";
 
@@ -398,4 +400,20 @@ fn submodule_entries_commit_to_tree_digest_and_fail_closed_on_reads() {
         crate::tree::parse(bad_listing.as_bytes()),
         Err(crate::tree::TreeRefused::Line { line: 2, .. })
     ));
+}
+
+// Fixtures can outlive the call that grew them. Use the same static test heap
+// for every growth and for cleanup, including early oracle failures.
+pub(crate) type TestVec<T> = blaze_own::LinearGuard<blaze_own::cap::Vec<T>, fn(blaze_own::cap::Vec<T>)>;
+
+pub(crate) fn test_vec<T>() -> TestVec<T> {
+    use blaze_own::DropWith;
+    let release: fn(blaze_own::cap::Vec<T>) = |v| v.drop_with(blaze_own::testing::heap().alloc());
+    blaze_own::LinearGuard::new(blaze_own::cap::Vec::new(), release)
+}
+
+pub(crate) fn test_bytes(src: &[u8]) -> TestVec<u8> {
+    let mut bytes = test_vec();
+    with alloc = blaze_own::testing::heap().alloc() { bytes.extend_from_slice(src); }
+    bytes
 }

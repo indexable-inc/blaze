@@ -1807,10 +1807,10 @@ fn find_cache_trim_evicts_lru_and_preserves_hot_blocks() {
     let shard = ContentId([7u8; 32]);
     // Insert BLOCKS_CACHED + 4 blocks (0..BLOCKS_CACHED+4).
     for i in 0..(BLOCKS_CACHED + 4) {
-        cache.keep_block(shard, i, Vec::new_in(alloc));
+        cache.keep_block(shard, i, blaze_own::cap::Vec::new());
     }
     // Re-touch block 0 so it becomes the most recently used and survives LRU eviction.
-    cache.keep_block(shard, 0, Vec::new_in(alloc));
+    cache.keep_block(shard, 0, blaze_own::cap::Vec::new());
     cache.trim_blocks();
     assert!(cache.block(&shard, 0).is_some(), "re-touched hot block 0 must stay cached");
     assert!(cache.block(&shard, 1).is_none(), "oldest cold block 1 must be evicted");

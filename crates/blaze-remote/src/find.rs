@@ -14,7 +14,7 @@
 
 use blaze_cas::plain::Namespace;
 use blaze_ids::ContentId;
-use blaze_own::{Alloc, BTreeMap, BTreeSet, CollectIn, String, Vec};
+use blaze_own::{Alloc, BTreeMap, BTreeSet, DropWith, LinearGuard, String, Vec, cap};
 
 use crate::{
     bucket::{Asks, Failure, Machine, Misuse, Op, Pending, Replies, Reply, Step, failed},
@@ -33,9 +33,8 @@ pub const BLOCKS_CACHED: usize = 4096;
 /// one way a block is checked again: a memory bound, counted like any other check.
 #[derive(Debug)]
 pub struct Cache<'a> {
-    alloc: Alloc<'a>,
     heads: BTreeMap<ContentId, (Namespace, u64, Head<'a>), Alloc<'a>>,
-    blocks: BTreeMap<(ContentId, usize), Vec<Entry, Alloc<'a>>, Alloc<'a>>,
+    blocks: shard::EntryMap<'a, (ContentId, usize)>,
     /// Deterministic LRU tracking for `blocks`: avoids cliff-edge wholesale wipes on huge monorepos.
     block_tick: u64,
     block_last_use: BTreeMap<(ContentId, usize), u64, Alloc<'a>>,
@@ -44,11 +43,16 @@ pub struct Cache<'a> {
     absent: BTreeMap<u64, (ContentId, BTreeSet<[u8; 32], Alloc<'a>>), Alloc<'a>>,
 }
 
+impl Drop for Cache<'_> {
+    fn drop(&mut self) {
+        shard::clear_entries(&mut self.blocks);
+    }
+}
+
 impl<'a> Cache<'a> {
     /// Nothing held yet; what is kept is kept in `alloc`.
     pub fn new(alloc: Alloc<'a>) -> Cache<'a> {
         Cache {
-            alloc,
             heads: BTreeMap::new_in(alloc),
             blocks: BTreeMap::new_in(alloc),
             block_tick: 0,
@@ -73,28 +77,35 @@ impl<'a> Cache<'a> {
     pub(crate) fn trim_blocks(&mut self) {
         while self.blocks.len() > BLOCKS_CACHED {
             let Some(&(tick, shard, i)) = self.block_lru.first() else {
-                self.blocks.clear();
+                shard::clear_entries(&mut self.blocks);
                 self.block_last_use.clear();
                 break;
             };
             self.block_lru.remove(&(tick, shard, i));
             self.block_last_use.remove(&(shard, i));
-            self.blocks.remove(&(shard, i));
+            if let Some(entries) = self.blocks.remove(&(shard, i)) {
+                entries.drop_with(self.block_alloc());
+            }
         }
     }
 
-    pub(crate) fn keep_block(&mut self, shard: ContentId, i: usize, entries: Vec<Entry, Alloc<'a>>) {
-        self.blocks.insert((shard, i), entries);
+    pub(crate) fn block_alloc(&self) -> Alloc<'a> {
+        *self.blocks.allocator()
+    }
+
+    pub(crate) fn keep_block(&mut self, shard: ContentId, i: usize, #[blaze::consumes] entries: cap::Vec<Entry>) {
+        shard::keep_entries(&mut self.blocks, (shard, i), entries);
         self.touch_block((shard, i));
     }
 
     /// Keeps a block a merge checked, while fewer than [`BLOCKS_CACHED`] are held: a merge
     /// walks whole runs, and past the bound a block is let go (and, if needed again, checked
     /// again, counted), never held without limit.
-    pub(crate) fn keep_merged_block(&mut self, shard: ContentId, i: usize, entries: Vec<Entry, Alloc<'a>>) {
+    pub(crate) fn keep_merged_block(&mut self, shard: ContentId, i: usize, #[blaze::consumes] entries: cap::Vec<Entry>) {
         if self.blocks.len() < BLOCKS_CACHED {
-            self.blocks.insert((shard, i), entries);
-            self.touch_block((shard, i));
+            self.keep_block(shard, i, entries);
+        } else {
+            entries.drop_with(self.block_alloc());
         }
     }
 
@@ -105,17 +116,20 @@ impl<'a> Cache<'a> {
     /// Every entry of `shard`, when its head and every block of it are held (each checked once,
     /// when it was kept): a merge that needs the shard again takes them without a fetch.
     #[cfg(feature = "sign")]
-    pub(crate) fn whole(&self, shard: &ShardRef, namespace: Namespace, generation: u64) -> Option<Vec<Entry, Alloc<'a>>> {
+    pub(crate) fn whole(&self, shard: &ShardRef, namespace: Namespace, generation: u64, alloc: Alloc<'_>) -> Option<cap::Vec<Entry>> {
         let head = self.head(shard, namespace, Some(generation))?;
         let Ok(count) = usize::try_from(shard.count) else { return None };
         if count > shard::SHARD_MOST {
             return None;
         }
-        let mut out = Vec::with_capacity_in(count, self.alloc);
-        for i in 0..head.blocks.len() {
-            out.extend_from_slice(self.blocks.get(&(shard.digest, i))?);
+        let mut out = LinearGuard::new(cap::Vec::new(), |v| v.drop_with(alloc));
+        with alloc = alloc {
+            out.reserve_exact(count);
+            for i in 0..head.blocks.len() {
+                out.extend_from_slice(self.block(&shard.digest, i)?);
+            }
         }
-        Some(out)
+        Some(LinearGuard::dismiss(out))
     }
 
     pub(crate) fn head(&self, shard: &ShardRef, namespace: Namespace, expected_generation: Option<u64>) -> Option<&Head<'a>> {
@@ -233,8 +247,9 @@ impl<'a> Find<'a> {
             Asking::Root => match reply {
                 Reply::Missing => Ok(()),
                 Reply::Got { bytes, etag } => {
-                    if bytes.len() as u64 > shard::ROOT_MOST {
-                        return Err(Refusal::new(&self.root_object, None, Why::TooLarge { len: bytes.len() as u64, most: shard::ROOT_MOST }).into());
+                    let bytes_len = crate::wide(bytes.len());
+                    if bytes_len > shard::ROOT_MOST {
+                        return Err(Refusal::new(&self.root_object, None, Why::TooLarge { len: bytes_len, most: shard::ROOT_MOST }).into());
                     }
                     let digest = shard::root_digest(&bytes);
                     let seen = match cache.roots.get(&self.namespace.0) {
@@ -242,7 +257,7 @@ impl<'a> Find<'a> {
                         Some(known) if known.digest == digest => RootSeen { etag, ..known.clone() },
                         Some(_) | None => {
                             let (root, signer) = Root::decode(&self.root_object, &bytes, self.namespace, alloc, ledger)?;
-                            RootSeen { root, etag, digest, signer, bytes_len: bytes.len() as u64 }
+                            RootSeen { root, etag, digest, signer, bytes_len }
                         }
                     };
                     self.seen = Some(seen);
@@ -282,14 +297,14 @@ impl<'a> Find<'a> {
                 for i in first..first + n {
                     let len = head.block_entries(i) * shard::ENTRY;
                     let Some(block) = bytes.get(at..at + len) else {
-                        return Err(Refusal::new(&object, None, Why::Length { len: bytes.len() as u64, wanted: (at + len) as u64 }).into());
+                        return Err(Refusal::new(&object, None, Why::Length { len: crate::wide(bytes.len()), wanted: crate::wide(at + len) }).into());
                     };
-                    let entries = shard::decode_block(&object, &head, i, block, alloc, ledger)?;
+                    let entries = shard::decode_cached_block(&object, &head, i, block, cache.block_alloc(), ledger)?;
                     cache.keep_block(shard.digest, i, entries);
                     at += len;
                 }
                 if at != bytes.len() {
-                    return Err(Refusal::new(&object, None, Why::Length { len: bytes.len() as u64, wanted: at as u64 }).into());
+                    return Err(Refusal::new(&object, None, Why::Length { len: crate::wide(bytes.len()), wanted: crate::wide(at) }).into());
                 }
                 Ok(())
             }
@@ -297,11 +312,9 @@ impl<'a> Find<'a> {
     }
 
     /// The keys still to look up: those not cached absent under this root.
-    fn open_keys(&self, seen: &RootSeen<'_>, cache: &Cache<'_>) -> Vec<[u8; 32], Alloc<'a>> {
-        match cache.absent.get(&self.namespace.0) {
-            Some((digest, absent)) if *digest == seen.digest => self.keys.iter().filter(|k| !absent.contains(*k)).copied().collect_in(self.alloc),
-            Some(_) | None => self.keys.clone(),
-        }
+    fn open_keys<'s>(&'s self, seen: &RootSeen<'_>, cache: &'s Cache<'a>) -> impl Iterator<Item = [u8; 32]> + 's {
+        let absent = cache.absent.get(&self.namespace.0).filter(|(digest, _)| *digest == seen.digest);
+        self.keys.iter().copied().filter(move |key| !absent.is_some_and(|(_, keys)| keys.contains(key)))
     }
 
     fn authorize_root(&self, seen: &RootSeen<'_>, trusted: &Trusted<'_>) -> Result<(), Failure<'a>> {
@@ -372,7 +385,8 @@ impl<'a> Find<'a> {
                     }
                     for (_, shard) in wanted {
                         let (name, _) = self.shard_object(&shard.digest)?;
-                        self.pending.ask(out, now, Op::Get { name, range: Some((0, shard::head_len(shard.count) as u64)), most: shard::head_len(shard.count) as u64 }, Asking::Head(shard));
+                        let most = crate::wide(shard::head_len(shard.count));
+                        self.pending.ask(out, now, Op::Get { name, range: Some((0, most)), most }, Asking::Head(shard));
                     }
                     if !self.pending.is_empty() {
                         return Ok(None);
@@ -397,7 +411,7 @@ impl<'a> Find<'a> {
                             }
                         }
                     }
-                    let mut asks = Vec::new_in(alloc);
+                    let mut asks = LinearGuard::new(cap::Vec::new(), |v| v.drop_with(alloc));
                     for (digest, (shard, blocks)) in wanted {
                         let head = &cache.heads.get(&digest)
                             .ok_or_else(|| Refusal::new(&self.root_object, None, Why::Malformed("missing cached shard head")))?.2;
@@ -410,10 +424,12 @@ impl<'a> Find<'a> {
                             let (at, _) = head.block_range(first);
                             let (last_at, last_len) = head.block_range(last);
                             let len = last_at + last_len - at;
-                            asks.push((shard, first, last - first + 1, at, len));
+                            with alloc = alloc {
+                                asks.push((shard, first, last - first + 1, at, len));
+                            }
                         }
                     }
-                    for (shard, first, n, at, len) in asks {
+                    for &(shard, first, n, at, len) in asks.as_slice() {
                         let (name, _) = self.shard_object(&shard.digest)?;
                         self.pending.ask(out, now, Op::Get { name, range: Some((at, len)), most: len }, Asking::Blocks { shard, first, n });
                     }
@@ -433,10 +449,14 @@ impl<'a> Find<'a> {
 
     fn answer(&self, seen: &RootSeen<'a>, cache: &mut Cache<'a>) -> Result<Answer<'a>, Failure<'a>> {
         let alloc = self.alloc;
-        let open = self.open_keys(seen, cache);
+        // Detach from the negative cache before updating block recency.
+        let mut open = LinearGuard::new(cap::Vec::new(), |v| v.drop_with(alloc));
+        with alloc = alloc {
+            open.extend_from_iter(self.open_keys(seen, cache));
+        }
         let mut found = Vec::new_in(alloc);
-        let mut absent = Vec::new_in(alloc);
-        for key in open {
+        let mut absent = LinearGuard::new(cap::Vec::new(), |v| v.drop_with(alloc));
+        for &key in open.as_slice() {
             let mut hit = None;
             for run in &seen.root.runs {
                 let Some(i) = run.shard_of(&key) else { continue };
@@ -468,14 +488,18 @@ impl<'a> Find<'a> {
             }
             match hit {
                 Some(entry) => found.push(entry),
-                None => absent.push(key),
+                None => {
+                    with alloc = alloc {
+                        absent.push(key);
+                    }
+                }
             }
         }
         let cached = cache.absent.entry(self.namespace.0).or_insert_with(|| (seen.digest, BTreeSet::new_in(alloc)));
         if cached.0 != seen.digest {
             *cached = (seen.digest, BTreeSet::new_in(alloc));
         }
-        cached.1.extend(absent);
+        cached.1.extend(absent.as_slice().iter().copied());
         Ok(Answer { root: Some(seen.clone()), found })
     }
 

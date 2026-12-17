@@ -101,6 +101,59 @@
         "crates/bgit/src/vfs_driver.rs",
         "crates/bgit/src/worktree_driver.rs"
       ]
+    },
+    {
+      "lane": "H371",
+      "severity": "P1",
+      "summary": "Migrated 109 legacy std::Vec construction sites to cap vectors. Removed 54 numeric casts and the capture_line macro. Fixed 13 discarded map_err causes, 4 discarded commit offsets and 10 ignored Results. Static review only.",
+      "mechanism": "Use blaze_own::cap::Vec with allocator-matched teardown via LinearGuard or blaze_git::guarded::Scratch, and BrandedVec in disk.rs::ensure_directory. Pack workers borrow immutable slices. ExecOutput::capture and ExecOutput::line preserve CLI formatting. Contextual errors retain original causes and panic payloads. Integer widening uses bstd::int or checked conversions.",
+      "counts": {
+        "legacy_vec_sites_migrated": 109,
+        "by_file": {
+          "disk": 20,
+          "fsmonitor": 2,
+          "index_io": 21,
+          "lib": 4,
+          "main": 2,
+          "net_driver": 1,
+          "porcelain": 35,
+          "remote_transport": 3,
+          "status_driver": 10,
+          "vfs_cli": 4,
+          "vfs_driver": 4,
+          "worktree_driver": 3
+        },
+        "own_vec_migrated": 0,
+        "own_vec_codec_sites_retained": 16,
+        "production_casts_removed": 54,
+        "macro_rules_removed": 1,
+        "allow_removed": 0,
+        "lossy_map_err_fixed": 17,
+        "ignored_results_fixed": 10,
+        "pack_3_4_primitives": 3
+      },
+      "counting": "Count original Vec-producing expressions, including alternate branches, nested constructors and map defaults. Exclude deleted temporaries and the removed blob copy. Of 17 mappings, 13 discarded the whole error and 4 dropped the commit offset. The 10 ignored Results comprised 4 let _ assignments, 4 bare _ assignments and 2 explicit drops.",
+      "pack_3_4": {
+        "bstd::safety::ScopeGuard": "disk.rs acquire_lock (FileLock), NewStore::stage and NewStore::publish. net_driver.rs with_session. vfs_driver.rs spawn_background_mount and serve_vfs_mount. Five guard constructions, with defuse after successful publication or explicit cleanup.",
+        "bstd::safety::WireSlice": "index_io.rs verify_index uses new, take_bytes, take_u32_be and checked_reserve_count. status_driver.rs DirCache::load uses new, take_bytes, take_u8, take_u16_le, take_u32_le, take_u64_le, checked_reserve_count and is_empty.",
+        "bstd::safety::IntNarrowExt": "index_io.rs stat_to_index_entry and index_entry_stat_clean use trunc_u32 (7 calls). status_driver.rs add_status_count uses sat_u32 (1 call)."
+      },
+      "boundaries": "All 16 OwnVec constructors feed Git wire, pack, loose-object or gzip APIs requiring stored-allocator vectors. Standard vectors remain for public outputs, native driver and I/O interfaces, worker transfers and long-lived caches. Native publication lacks bstd::Cx and bstd::fs::Dir<ReadWrite>.",
+      "files": [
+        "crates/bgit/src/disk.rs",
+        "crates/bgit/src/error.rs",
+        "crates/bgit/src/fsmonitor.rs",
+        "crates/bgit/src/index_io.rs",
+        "crates/bgit/src/lib.rs",
+        "crates/bgit/src/main.rs",
+        "crates/bgit/src/net_driver.rs",
+        "crates/bgit/src/porcelain.rs",
+        "crates/bgit/src/remote_transport.rs",
+        "crates/bgit/src/status_driver.rs",
+        "crates/bgit/src/vfs_cli.rs",
+        "crates/bgit/src/vfs_driver.rs",
+        "crates/bgit/src/worktree_driver.rs"
+      ]
     }
   ],
   "open": [],
@@ -115,6 +168,7 @@
     "H171 production panic-free untrusted-input sweep hardened 10 production files and confirmed #![forbid(unsafe_code)] in lib.rs/main.rs, zero production unwrap/expect/todo/unimplemented/unreachable, zero Stage-0 traps, and zero finite-enum wildcards (#4027).",
     "H194 path/symlink containment, bounded allocation/transport/slab caps, and digest-verification sweep hardened 13 files and confirmed #![forbid(unsafe_code)] in lib.rs/main.rs, zero Stage-0 traps, zero #[allow], and zero finite-enum wildcards (#4105).",
     "H275 static review found that the machine tests relied on the unavailable blaze-own testing feature. No other signature mismatch was found in workspace calls, including blaze-git, Git fetch, CLI, HTTP/2 and TLS. No compilation ran.",
-    "H310 reviewed all 15 production Rust files against the six safety rules and listed Stage-0 traps. Static review only, with no builds or tests."
+    "H310 reviewed all 15 production Rust files against the six safety rules and listed Stage-0 traps. Static review only, with no builds or tests.",
+    "H371 preserved external signatures and reviewed allocator provenance, codec boundaries and CLI output statically. No builds or tests ran. Both crate roots now enable allocator_api for std::alloc::Global."
   ]
 }

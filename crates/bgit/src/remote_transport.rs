@@ -23,15 +23,17 @@ use std::{
 use blaze_base64::STANDARD as BASE64_STD;
 use blaze_core::trust::{Places as TrustPlaces, system as load_system_trust_roots};
 use blaze_deflate::{Limits as DeflateLimits, gunzip};
+use blaze_git::guarded::Scratch;
 use blaze_h2::{
     Connection as H2Conn, Event as H2Event, Field as H2Field, Instant as H2Instant,
     Limits as H2Limits, RequestHead as H2RequestHead,
 };
-use blaze_own::{Alloc, Vec as OwnVec};
+use blaze_own::{Alloc, Erased, Vec as OwnVec};
 use blaze_tls::{
     ClientEntropy, RootStore, ServerName, TlsClientConfig, TlsClientConnection, TrustAnchor,
     X509Error, parse_trust_anchor,
 };
+use bstd::int::Cast;
 
 use crate::error::{BgitError, FsOp, SocketOp, fs_err};
 
@@ -51,7 +53,7 @@ fn io_prefix(buf: &[u8], count: usize) -> io::Result<&[u8]> {
 
 fn bound_transfer(current: usize, additional: usize) -> io::Result<usize> {
     let end = current.checked_add(additional).ok_or_else(transfer_limit)?;
-    if end >= isize::MAX as usize || end as u64 > MAX_TRANSFER {
+    if end >= isize::MAX.unsigned_abs() || Cast::<usize, u64>::widen(end) > MAX_TRANSFER {
         return Err(transfer_limit());
     }
     Ok(end)
@@ -59,7 +61,8 @@ fn bound_transfer(current: usize, additional: usize) -> io::Result<usize> {
 
 pub(crate) fn read_transfer(r: &mut impl Read) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    let count = r.take(MAX_TRANSFER.min(isize::MAX as u64 - 1) + 1).read_to_end(&mut bytes)?;
+    let max_len = Cast::<usize, u64>::widen(isize::MAX.unsigned_abs());
+    let count = r.take(MAX_TRANSFER.min(max_len - 1) + 1).read_to_end(&mut bytes)?;
     bound_transfer(0, count)?;
     Ok(bytes)
 }
@@ -899,6 +902,7 @@ impl<'a> SmartHttpSession<'a> {
             };
             let res = match conn {
                 LiveConn::H2 { tls, h2, epoch } => h2_exchange(
+                    self.alloc,
                     tls,
                     h2,
                     *epoch,
@@ -911,6 +915,7 @@ impl<'a> SmartHttpSession<'a> {
                     body,
                 ),
                 LiveConn::H1Tls(tls) => h1_exchange(
+                    self.alloc,
                     tls,
                     method,
                     &authority,
@@ -921,6 +926,7 @@ impl<'a> SmartHttpSession<'a> {
                     body,
                 ),
                 LiveConn::H1Plain(tcp) => h1_exchange(
+                    self.alloc,
                     tcp,
                     method,
                     &authority,
@@ -956,6 +962,7 @@ fn peer_label(sock: &TcpStream) -> String {
 }
 
 fn h2_exchange(
+    alloc: Alloc<'_>,
     tls: &mut BlazeTlsStream,
     h2: &mut H2Conn<'_>,
     epoch: StdInstant,
@@ -967,18 +974,18 @@ fn h2_exchange(
     auth: Option<&str>,
     body: &[u8],
 ) -> io::Result<(HttpReply, bool)> {
-    let mut fields: Vec<H2Field<'_>> = Vec::with_capacity(6);
-    fields.push(H2Field::new(b"user-agent", b"git/2.47.0 blaze-git/1"));
-    fields.push(H2Field::new(b"accept", b"*/*"));
-    fields.push(H2Field::new(b"accept-encoding", b"gzip"));
+    let mut fields = Scratch::with_capacity_in(6, alloc);
+    fields.push_in(H2Field::new(b"user-agent", b"git/2.47.0 blaze-git/1"));
+    fields.push_in(H2Field::new(b"accept", b"*/*"));
+    fields.push_in(H2Field::new(b"accept-encoding", b"gzip"));
     if git_v2 {
-        fields.push(H2Field::new(b"git-protocol", b"version=2"));
+        fields.push_in(H2Field::new(b"git-protocol", b"version=2"));
     }
     if let Some(ct) = content_type {
-        fields.push(H2Field::new(b"content-type", ct.as_bytes()));
+        fields.push_in(H2Field::new(b"content-type", ct.as_bytes()));
     }
     if let Some(a) = auth {
-        fields.push(H2Field::sensitive(b"authorization", a.as_bytes()));
+        fields.push_in(H2Field::sensitive(b"authorization", a.as_bytes()));
     }
 
     let head = H2RequestHead {
@@ -986,7 +993,7 @@ fn h2_exchange(
         scheme: Some(b"https"),
         authority: Some(authority.as_bytes()),
         path: Some(full_path.as_bytes()),
-        fields: &fields,
+        fields: fields.as_slice(),
     };
     let end_on_head = body.is_empty();
     let stream_id = h2
@@ -1150,6 +1157,7 @@ fn h2_exchange(
 }
 
 fn h1_exchange<S: Read + Write>(
+    alloc: Alloc<'_>,
     stream: &mut S,
     method: &str,
     authority: &str,
@@ -1182,7 +1190,7 @@ fn h1_exchange<S: Read + Write>(
     stream.flush()?;
 
     // Read response header byte-by-byte until `\r\n\r\n` so we never over-read a keep-alive next response.
-    let mut hdr_buf = Vec::with_capacity(512);
+    let mut hdr_buf = Scratch::with_capacity_in(512, alloc);
     let mut b = [0u8; 1];
     let headers = loop {
         let n = stream.read(&mut b)?;
@@ -1190,7 +1198,7 @@ fn h1_exchange<S: Read + Write>(
             return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "EOF reading HTTP/1.1 headers"));
         }
         let [byte] = b;
-        hdr_buf.push(byte);
+        hdr_buf.push_in(byte);
         if hdr_buf.len() > 64 * 1024 {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "HTTP/1.1 headers exceed 64 KiB"));
         }
@@ -1269,7 +1277,7 @@ fn h1_exchange<S: Read + Write>(
 // Grow only as bytes arrive, even when the declared length is within budget.
 fn append_exact(r: &mut impl Read, n: usize, out: &mut Vec<u8>) -> io::Result<()> {
     bound_transfer(out.len(), n)?;
-    if r.take(n as u64).read_to_end(out)? != n {
+    if r.take(Cast::<usize, u64>::widen(n)).read_to_end(out)? != n {
         return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "short transfer payload"));
     }
     Ok(())
@@ -1277,7 +1285,8 @@ fn append_exact(r: &mut impl Read, n: usize, out: &mut Vec<u8>) -> io::Result<()
 
 pub(crate) fn read_chunked_body<R: Read>(r: &mut R) -> io::Result<Vec<u8>> {
     let mut out = Vec::new();
-    let mut line = Vec::with_capacity(32);
+    let erased = Erased::new(std::alloc::Global);
+    let mut line = Scratch::with_capacity_in(32, erased.handle());
     let mut b = [0u8; 1];
     let mut trailers = false;
     let mut trailer_bytes = 0usize;
@@ -1286,7 +1295,7 @@ pub(crate) fn read_chunked_body<R: Read>(r: &mut R) -> io::Result<Vec<u8>> {
         let size_line = loop {
             r.read_exact(&mut b)?;
             let [byte] = b;
-            line.push(byte);
+            line.push_in(byte);
             if line.len() + trailer_bytes > 64 << 10 {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "HTTP chunk header or trailers exceed 64 KiB"));
             }
