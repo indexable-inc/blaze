@@ -55,6 +55,7 @@ use blaze_own::cap::{String, Vec};
 use blaze_text::Writes;
 
 use crate::Severity;
+pub use crate::witness::{PatchEdit, PatchRef, WitnessChain, WitnessKind, WitnessStep, WitnessStepRef};
 use text::{Ink, Pen, Plant, Sink, Style};
 pub use text::{Buffer, Output};
 
@@ -390,6 +391,86 @@ pub fn render(out: &mut String, input: &Input<'_>, caps: Caps) -> Result<(), Fra
 /// [`render`] for a caller-supplied text sink.
 pub fn render_into(out: &mut dyn Output<'_>, input: &Input<'_>, caps: Caps, alloc: Alloc<'_>) -> Result<(), FrameError> {
     render_planted(out, input, caps, alloc, Plant::Clean)
+}
+
+/// Append the evidence beneath a frame, in the order supplied by its producer.
+pub fn render_witness(out: &mut String, steps: &[WitnessStepRef<'_>], caps: Caps) using alloc: Alloc<'_> {
+    render_witness_into(&mut Sink(out, alloc), steps, caps);
+}
+
+/// Draw one unwrapped line per step in pipes. On a terminal, wrap under the tree branch.
+pub fn render_witness_into<'a>(out: &mut impl Output<'a>, steps: &[WitnessStepRef<'_>], caps: Caps) {
+    let mut pen = Pen::new(out, if caps.form == Form::Lines { Caps::LINES } else { caps });
+    if caps.form == Form::Lines {
+        for step in steps {
+            pen.put(Style::PLAIN, "  ", 2);
+            witness_line(&mut pen, step);
+            pen.end();
+        }
+        return;
+    }
+
+    let room = index_of(caps.width() - 5);
+    with alloc = pen.out.scratch() {
+        let mut line = Buffer::new(alloc);
+        for (index, step) in steps.iter().enumerate() {
+            line.clear();
+            witness_line(&mut Pen::new(&mut line, caps), step);
+            let last = index + 1 == steps.len();
+            let mut first = true;
+            text::styled_rows(line.as_str(), room, room, |row, cols| {
+                let branch = match (first, last, caps.unicode) {
+                    (true, false, true) => "  ├─ ",
+                    (true, true, true) => "  └─ ",
+                    (true, false, false) => "  +- ",
+                    (true, true, false) => "  `- ",
+                    (false, false, true) => "  │  ",
+                    (false, false, false) => "  |  ",
+                    (false, true, _) => "     ",
+                };
+                pen.put(Style::DIM, branch, 5);
+                pen.put(Style::PLAIN, row, frame_size(cols));
+                pen.end();
+                first = false;
+            });
+        }
+    }
+}
+
+fn witness_line(pen: &mut Pen<'_, '_>, step: &WitnessStepRef<'_>) {
+    pen.safe(Style::BOLD, step.kind.prefix());
+    pen.put(Style::PLAIN, ": ", 2);
+    pen.safe(Style::PLAIN, step.detail);
+    if let Some(at) = step.at {
+        pen.put(Style::DIM, " via ", 5);
+        pen.safe(Style::DIM, at);
+    }
+    pen.style(Style::PLAIN);
+}
+
+#[test]
+fn witness_frames_wrap_and_escape_untrusted_text() {
+    let steps = [
+        WitnessStepRef { kind: WitnessKind::EffectCall, detail: "callee adds / {state}", at: Some("Foo::bar:42") },
+        WitnessStepRef { kind: WitnessKind::Counterexample, detail: "idx=0, len=0", at: None },
+        WitnessStepRef { kind: WitnessKind::Note, detail: "bad\x1b[31m", at: Some("x\ny") },
+    ];
+    let mut out = Buffer::new(blaze_own::testing::heap().alloc());
+    for caps in [Caps::LINES, Caps::FRAMES, Caps::ANSI, Caps::RICH] {
+        out.clear();
+        render_witness_into(&mut out, &steps, caps);
+        let text = out.as_str();
+        assert_eq!(text.lines().count(), 3);
+        assert!(text.contains("bad␛[31m") && text.contains("x␊y"));
+        assert!(text.contains("callee adds / {state}") && text.contains("Foo::bar:42"));
+        assert!(text.contains("SMT counterexample") && text.contains("idx=0, len=0"));
+        assert_eq!(text.contains('\x1b'), caps.colour != Colour::None);
+        assert_eq!(text.contains('└'), caps.form == Form::Frames);
+    }
+    out.clear();
+    render_witness_into(&mut out, &steps, Caps { width: MIN_WIDTH, unicode: false, ..Caps::FRAMES });
+    assert!(out.as_str().lines().count() > steps.len());
+    assert!(out.as_str().lines().all(|row| row.len() <= usize::from(MIN_WIDTH)));
 }
 
 pub(crate) fn render_planted(

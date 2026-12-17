@@ -1,7 +1,7 @@
 //! The guard of rich text (docs/terminal.md, "Rich text"): a message that puts an
 //! interpolation between backticks by hand (`` format!("no package `{name}`") ``) is meaning
 //! written as punctuation, which a renderer then shows raw or parses back. Such a message is
-//! written with `blaze_report::say!`, whose arguments are typed (`Code(name)`).
+//! written with `blaze_report::say` and typed spans such as `Code(name).span()`.
 //!
 //! The tree had thousands of them when the type was made, so this holds each crate to the
 //! number it has left (`backticks.txt`): a crate's number may fall and its row is then lowered
@@ -51,19 +51,20 @@ fn the_matcher_finds_an_interpolation_between_backticks_and_nothing_else() {
 
 /// The control: a crate that gains one such message is over its row.
 #[test]
-fn no_crate_has_more_messages_with_an_interpolation_between_backticks() {
-    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().expect("crates/");
-    let table = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/backticks.txt")).unwrap();
-    let allowed: BTreeMap<&str, u32> = table
-        .lines()
-        .filter(|it| !it.starts_with('#') && !it.is_empty())
-        .map(|it| {
-            let (name, n) = it.split_once(' ').expect("a crate and its number");
-            (name, n.parse().expect("a number"))
-        })
-        .collect();
+fn no_crate_has_more_messages_with_an_interpolation_between_backticks() -> Result<(), Box<dyn std::error::Error>> {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let crates = manifest.parent().ok_or("missing crates directory")?;
+    let table = fs::read_to_string(manifest.join("tests/backticks.txt"))?;
+    let mut allowed = BTreeMap::new();
+    for row in table.lines().filter(|it| !it.starts_with('#') && !it.is_empty()) {
+        let (name, n) = row.split_once(' ').ok_or("expected a crate and its number in backticks.txt")?;
+        assert!(allowed.insert(name, n.parse::<u32>()?).is_none(), "duplicate row for {name}");
+    }
     let mut wrong = Vec::new();
-    let mut names: Vec<_> = fs::read_dir(crates).unwrap().flatten().map(|it| it.file_name()).collect();
+    let mut names = Vec::new();
+    for entry in fs::read_dir(crates)? {
+        names.push(entry?.file_name());
+    }
     names.sort();
     for name in names {
         let name = name.to_string_lossy().into_owned();
@@ -76,11 +77,12 @@ fn no_crate_has_more_messages_with_an_interpolation_between_backticks() {
         let row = allowed.get(name.as_str()).copied().unwrap_or(0);
         if found > row {
             wrong.push(format!(
-                "{name} has {found}, its row allows {row}: write the new message with `blaze_report::say!` (its arguments are typed, so nothing is put between backticks by hand)"
+                "{name} has {found}, its row allows {row}. Use `blaze_report::say` with typed spans such as `Code(name).span()`."
             ));
         } else if found < row {
             wrong.push(format!("{name} has {found} left, its row says {row}: lower the row in tests/backticks.txt"));
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
 }

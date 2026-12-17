@@ -4,7 +4,7 @@
 //! terminal's capabilities.
 
 use crate::terminal::{self, Config, Notifier, Progress};
-use crate::{Blocks, Caps, Fix, Report, Roots, Text, json, render, rules, script};
+use crate::{Blocks, Caps, Fix, PatchEdit, Report, Roots, Text, WitnessChain, WitnessStep, json, render, rules, script};
 
 const ROOTS: Roots<'static> = Roots { workspace: Some("/w"), home: Some("/home/u") };
 
@@ -103,7 +103,9 @@ fn example_as_json() {
         assert_eq!(text.as_str(), expected);
         text.free();
     }
-    let back: Report = blaze_json::from_slice_in(expected.as_bytes(), blaze_json::Limits::SHIPPED, alloc).unwrap();
+    let Ok(back) = blaze_json::from_slice_in::<Report, _>(expected.as_bytes(), blaze_json::Limits::SHIPPED, alloc) else {
+        panic!("the golden report must decode");
+    };
     assert_eq!(back, example());
     // The `--message-format=json` line wraps the same text.
     with alloc = alloc {
@@ -144,7 +146,9 @@ fn causes_keep_sibling_and_footer_order() {
     let alloc = blaze_own::testing::heap().alloc();
     with alloc = alloc {
         let text = json(&report);
-        let back: Report = blaze_json::from_slice_in(text.as_str().as_bytes(), blaze_json::Limits::SHIPPED, alloc).unwrap();
+        let Ok(back) = blaze_json::from_slice_in::<Report, _>(text.as_str().as_bytes(), blaze_json::Limits::SHIPPED, alloc) else {
+            panic!("a report with causes must decode");
+        };
         assert_eq!(back, report);
         text.free();
     }
@@ -157,9 +161,12 @@ fn direct_report_decode_bounds_malformed_cause_chains() {
     let open = r#"{"facts":[],"fixes":[],"causes":["#;
     let mut valid = open.repeat(levels);
     valid.push_str(&r#"],"headline":[],"severity":"Note"}"#.repeat(levels));
-    let mut report: Report = blaze_json::from_slice_in(valid.as_bytes(), blaze_json::Limits::SHIPPED, alloc).unwrap();
+    let Ok(mut report) = blaze_json::from_slice_in::<Report, _>(valid.as_bytes(), blaze_json::Limits::SHIPPED, alloc) else {
+        panic!("a chain at the depth limit must decode");
+    };
     for _ in 1..levels {
-        report = report.causes.pop().unwrap();
+        let Some(child) = report.causes.pop() else { panic!("missing nested cause") };
+        report = child;
     }
     assert!(report.causes.is_empty());
 
@@ -169,8 +176,8 @@ fn direct_report_decode_bounds_malformed_cause_chains() {
     text.push_str("null");
     text.push_str(&"]}".repeat(depth));
     let limits = blaze_json::Limits { most_depth: depth * 2, ..blaze_json::Limits::SHIPPED };
-    let value = blaze_json::read_in(text.as_bytes(), limits, alloc).unwrap();
-    let error = blaze_data::Cursor::root(&value, alloc).get::<Report>().unwrap_err();
+    let Ok(value) = blaze_json::read_in(text.as_bytes(), limits, alloc) else { panic!("invalid fixture") };
+    let Err(error) = blaze_data::Cursor::root(&value, alloc).get::<Report>() else { panic!("accepted deep report") };
     assert_eq!(error.path.as_str().matches("causes[0]").count(), levels);
     assert!(error.note.as_str().contains("cause nesting"));
 }
@@ -260,12 +267,140 @@ fn renders_the_same_twice() {
     assert_eq!(render(&example(), caps, &ROOTS), render(&example(), caps, &ROOTS));
 }
 
+fn witnessed() -> Report {
+    let chain = WitnessChain::new()
+        .with_summary("missing capability")
+        .effect_call("callee adds / {state}", Some("Foo::bar:42"))
+        .counterexample("idx=0, len=0", None)
+        .capability("requires using alloc: Alloc<'_>", None)
+        .step(WitnessStep::origin("introduced here", Some("src/lib.rs:42:5")));
+    let Ok(fix) = PatchEdit::new("src/lib.rs", 2, 5, "old", "new", "pass alloc").and_then(Fix::patch) else {
+        panic!("the golden patch must be valid");
+    };
+    Report::text("failed", None)
+        .witness(chain)
+        .witness_step(WitnessStep::note("check caller", None))
+        .fix(fix)
+}
+
+#[test]
+fn agent_fact_keys_cannot_impersonate_labels() {
+    for key in ["fix", "patch", "patch[1]", "witness[note]", "log", "blocks"] {
+        let report = Report::text("issue", None).fact(key, Text::plain("detail"));
+        assert_eq!(
+            crate::render_agent(&report, &Roots::NONE),
+            format!("error  issue\n       fact[{key}]: detail\n")
+        );
+    }
+    let injected = Report::text("issue", None).fact("key\n       fix", Text::plain("detail"));
+    assert_eq!(crate::render_agent(&injected, &Roots::NONE).lines().count(), 2);
+}
+
+#[test]
+fn agent_and_flat_separate_alternative_fixes_from_joint_patches() -> Result<(), crate::PatchError> {
+    let a = PatchEdit::new("f", 0, 1, "a", "", "")?;
+    let b = PatchEdit::new("f", 1, 2, "b", "", "")?;
+    let alternatives = Report::text("issue", None)
+        .fix(Fix::note(Text::plain("first")).with_patch(a.clone())?)
+        .fix(Fix::run(&["second"]).with_patch(b.clone())?);
+    assert_eq!(
+        crate::render_agent(&alternatives, &Roots::NONE),
+        concat!(
+            "error  issue\n",
+            "       fix[1]: first\n",
+            "       patch[1]: f [0..1]: delete `a`\n",
+            "       fix[2]: second\n",
+            "       patch[2]: f [1..2]: delete `b`\n",
+        )
+    );
+    assert_eq!(
+        alternatives.flat(),
+        concat!(
+            "issue\n",
+            "  fix[1]: first\n",
+            "  patch[1]: f [0..1]: delete `a`\n",
+            "  fix[2]: second\n",
+            "  patch[2]: f [1..2]: delete `b`",
+        )
+    );
+    let joint = Report::text("issue", None)
+        .fix(Fix::run(&["both"]).with_patch(a)?.with_patch(b)?);
+    assert_eq!(
+        crate::render_agent(&joint, &Roots::NONE),
+        concat!(
+            "error  issue\n",
+            "       fix: both\n",
+            "       patch: f [0..1]: delete `a`\n",
+            "       patch: f [1..2]: delete `b`\n",
+        )
+    );
+    assert_eq!(
+        joint.flat(),
+        concat!(
+            "issue\n",
+            "  fix: both\n",
+            "  patch: f [0..1]: delete `a`\n",
+            "  patch: f [1..2]: delete `b`",
+        )
+    );
+    Ok(())
+}
+
+#[test]
+fn fix_json_rejects_invalid_edits_and_conflicts() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let decode = |patches: &str| {
+        let wire = format!(r#"{{"note":null,"lines":[],"patches":[{patches}]}}"#);
+        blaze_json::from_slice_in::<Fix, _>(wire.as_bytes(), blaze_json::Limits::SHIPPED, alloc)
+    };
+    let valid = r#"{"path":"f","start":1,"end":3,"replace":"ab","with":"","reason":""}"#;
+    let reversed = r#"{"path":"f","start":3,"end":1,"replace":"","with":"","reason":""}"#;
+    let short = r#"{"path":"f","start":1,"end":3,"replace":"a","with":"","reason":""}"#;
+    let overlap = r#"{"path":"f","start":2,"end":4,"replace":"bc","with":"","reason":""}"#;
+    let insert = r#"{"path":"f","start":2,"end":2,"replace":"","with":"x","reason":""}"#;
+    assert!(decode(valid).is_ok());
+    assert!(decode(reversed).is_err());
+    assert!(decode(short).is_err());
+    assert!(decode(&format!("{valid},{overlap}")).is_err());
+    assert!(decode(&format!("{insert},{insert}")).is_err());
+    assert!(decode(&format!("{valid},{insert}")).is_err());
+}
+
+#[test]
+fn witness_and_patch_json() {
+    let report = witnessed();
+    let alloc = blaze_own::testing::heap().alloc();
+    with alloc = alloc {
+        let text = json(&report);
+        assert!(text.as_str().contains(
+            r#""patches":[{"end":5,"path":"src/lib.rs","with":"new","start":2,"reason":"pass alloc","replace":"old"}]"#
+        ));
+        assert!(text.as_str().contains(concat!(
+            r#""causes":[],"witness":{"steps":[{"at":"Foo::bar:42","kind":"effect_call","detail":"callee adds / {state}"},"#,
+            r#"{"at":null,"kind":"counterexample","detail":"idx=0, len=0"}"#,
+        )));
+        assert!(text.as_str().contains(r#""summary":"missing capability"},"headline":"#));
+        let Ok(back) = blaze_json::from_slice_in::<Report, _>(text.as_str().as_bytes(), blaze_json::Limits::SHIPPED, alloc) else {
+            panic!("witness and patch must decode");
+        };
+        assert_eq!(back, report);
+        let line = crate::json_message(&report);
+        assert!(line.as_str().contains(text.as_str()));
+        line.free();
+        text.free();
+    }
+}
+
 #[test]
 fn cbor_is_deterministic_and_in_key_order() {
+    check_cbor(example().cause(Report::text("inner", None)));
+    check_cbor(witnessed().cause(witnessed()));
+}
+
+fn check_cbor(report: Report) {
     use blaze_data::{Order, ToValue, Visit, Walk};
 
     let alloc = blaze_own::testing::heap().alloc();
-    let report = example().cause(Report::text("inner", None));
     let value = report.to_value(alloc);
     // Every struct declares its fields in deterministic CBOR's key order (the shorter key first,
     // then bytewise) and its value inserts them so: the writer has nothing to put in order.
@@ -286,8 +421,10 @@ fn cbor_is_deterministic_and_in_key_order() {
     // The same report gives the same bytes.
     assert_eq!(bytes.as_slice(), blaze_cbor::to_vec_in(&report.to_value(alloc), alloc).as_slice());
     // The reader refuses any encoding that is not the deterministic one.
-    let read = blaze_cbor::read_in(bytes.as_slice(), blaze_cbor::Limits::SHIPPED, alloc).unwrap();
-    let back: Report = blaze_data::Cursor::root(&read, alloc).get().unwrap();
+    let Ok(read) = blaze_cbor::read_in(bytes.as_slice(), blaze_cbor::Limits::SHIPPED, alloc) else {
+        panic!("invalid deterministic CBOR");
+    };
+    let Ok(back) = blaze_data::Cursor::root(&read, alloc).get::<Report>() else { panic!("invalid report") };
     assert_eq!(back, report);
 }
 
@@ -357,7 +494,7 @@ fn rules_are_sorted_and_found() {
 
 #[test]
 fn script_says_its_report() {
-    let said = script::read(concat!(
+    let Some(said) = script::read(concat!(
         "cargo:rerun-if-env-changed=X\n",
         "cargo:blaze-report=headline=llvm-sys can't find LLVM\n",
         "cargo:blaze-report=rule=llvm:pin\n",
@@ -367,8 +504,7 @@ fn script_says_its_report() {
         "cargo:blaze-report=fix+=export A=b\n",
         "cargo:blaze-report=bogus=1\n",
         "cargo::error=blaze links only the LLVM\n",
-    ))
-    .unwrap();
+    )) else { panic!("missing script report") };
     assert_eq!(said.headline, Some(Text::plain("llvm-sys can't find LLVM")));
     assert_eq!(said.rule.as_deref(), Some("llvm:pin"));
     assert_eq!(said.facts.len(), 1);
@@ -474,21 +610,17 @@ fn escapes() {
 fn config() {
     let alloc = blaze_own::testing::heap().alloc();
     assert_eq!(Config::from_toml("[update]\nchannel = \"main\"\n", alloc), Ok(Config::DEFAULT));
-    let config = Config::from_toml(
+    let Ok(config) = Config::from_toml(
         "[terminal]\ncolor = \"never\"\nnotify = \"off\"\nnotify_after_secs = 30\n",
         alloc,
-    )
-    .unwrap();
+    ) else { panic!("valid terminal config rejected") };
     assert_eq!(config.color, terminal::Color::Never);
     assert_eq!(config.notify, terminal::Notify::Off);
     assert_eq!(config.notify_after_secs, 30);
-    assert!(
-        Config::from_toml("[terminal]\ncolor = \"blue\"\n", alloc)
-            .unwrap_err()
-            .to_string()
-            .contains("terminal.color` (line 2, column 9) takes")
-    );
-    assert!(Config::from_toml("[terminal]\nbeep = true\n", alloc).unwrap_err().to_string().contains("`beep`"));
+    let Err(color) = Config::from_toml("[terminal]\ncolor = \"blue\"\n", alloc) else { panic!("accepted blue") };
+    assert!(color.to_string().contains("terminal.color` (line 2, column 9) takes"));
+    let Err(beep) = Config::from_toml("[terminal]\nbeep = true\n", alloc) else { panic!("accepted beep") };
+    assert!(beep.to_string().contains("`beep`"));
 }
 
 #[test]

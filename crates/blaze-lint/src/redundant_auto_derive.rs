@@ -419,7 +419,7 @@ fn auto_trait_bit(name: &str) -> u8 {
 ///   (leading indentation + attribute + trailing horizontal whitespace + `\r?\n`).
 /// - Otherwise, if immediately followed by horizontal spaces/tabs (inline attribute before another
 ///   attribute or `pub struct`), deletes the attribute plus those trailing spaces/tabs.
-fn full_attr_delete_span(text: &str, attr_span: Span) -> Option<Span> {
+pub(crate) fn full_attr_delete_span(text: &str, attr_span: Span) -> Option<Span> {
     let bytes = text.as_bytes();
     let start = crate::index(attr_span.start);
     let end = crate::index(attr_span.end);
@@ -464,10 +464,10 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
         let mut out = Findings::new_in(alloc);
         let unit = Unit { text, holes: &[], scope };
-        lint(&RuleSet::only(&[Rule::RedundantAutoDerive]), &unit, alloc, &mut out)
-            .expect("redundant-auto-derive lint succeeds");
+        let Ok(_) = lint(&RuleSet::only(&[Rule::RedundantAutoDerive]), &unit, alloc, &mut out)
+            else { panic!("lint refused {text:?}") };
         let count = out.list.len();
-        let fixed = apply_all(text, &out, alloc).expect("autofix applies cleanly");
+        let Ok(fixed) = apply_all(text, &out, alloc) else { panic!("invalid fix for {text:?}") };
         let owned = crate::tests::fixture_text(format_args!("{}", fixed.as_str()));
         with alloc = alloc {
             fixed.free();

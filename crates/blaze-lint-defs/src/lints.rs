@@ -318,7 +318,7 @@ pub(super) const BLAZE: &[Lint] = &[
         .externally_loaded(),
     l("blaze::partial_write", Allow, "detects a call of `std::io::Write::write` whose count of bytes written is thrown away, so the bytes it did not write are lost without an error")
         .externally_loaded(),
-    l("blaze::partial_cmp_unwrap", Allow, "detects `partial_cmp(..).unwrap()` or `.expect(..)` of two floats, which panics on the first NaN")
+    l("blaze::partial_cmp_unwrap", Allow, "detects `unwrap` or `expect` on a float `partial_cmp` result, which panics on the first NaN")
         .externally_loaded(),
     l("blaze::unbounded_read", Allow, "detects a read of std's that takes as much as its input holds (`read_to_end`, `read_to_string`, `fs::read`, `Command::output`, `lines`, `read_line`) with no `take` bound")
         .externally_loaded(),
@@ -363,7 +363,7 @@ pub(super) const BLAZE: &[Lint] = &[
         .externally_loaded(),
     l("blaze::unseen_target", Allow, "detects `.into()`, `.parse()`, `.collect()`, `Default::default()`, `.sum()` and the like whose target type only distant inference fixes")
         .externally_loaded(),
-    l("blaze::glob_import", Allow, "detects a private `use path::*`, which brings names into scope unseen")
+    l("blaze::glob_import", Deny, "denies wildcard glob imports (`use path::*`) in Blaze editions across production and test code; import explicit item names (the edition prelude is auto-injected)")
         .externally_loaded(),
     l("blaze::shadow_changes_meaning", Allow, "detects a `let` that shadows a binding still in scope with a value not made from it")
         .externally_loaded(),
@@ -696,7 +696,7 @@ pub(super) const BLAZE: &[Lint] = &[
         .externally_loaded(),
     l("blaze::blaze_edition_proc_macro", Allow, "forbids procedural macro definitions and the `proc_macro` crate in Blaze editions")
         .externally_loaded(),
-    l("blaze::blaze_edition_macro_rules", Allow, "forbids `macro_rules!` definitions in Blaze editions")
+    l("blaze::blaze_edition_macro_rules", Allow, "forbids `macro_rules` definitions in Blaze editions")
         .externally_loaded(),
     l("blaze::blaze_edition_deref_impl", Allow, "forbids user implementations of `Deref` and `DerefMut` in Blaze editions")
         .externally_loaded(),
@@ -782,12 +782,22 @@ pub(super) const BLAZE: &[Lint] = &[
         .externally_loaded(),
     l("blaze::forbid_unsafe_by_default", Deny, "denies unsafe code without an explicit opt-in in Blaze editions")
         .externally_loaded(),
-    l("blaze::no_macros_in_blaze_edition", Deny, "denies `macro_rules!`, `macro` and procedural macro definitions in Blaze editions")
+    l("blaze::no_macros_in_blaze_edition", Deny, "denies `macro_rules`, `macro` and procedural macro definitions in Blaze editions")
         .externally_loaded(),
     l("blaze::ignored_fallible_result", Deny, "detects production `let _ =` statements that discard a fallible call's result")
         .externally_loaded(),
     l("blaze::unused_non_unit_return", Deny, "detects discarded non-unit values, including known calls at the end of a production pipeline")
         .externally_loaded(),
     l("blaze::legacy_vec_in_blaze_edition", Deny, "denies legacy container names and explicit `blaze_own::Vec`, `alloc::vec::Vec` and `std::vec::Vec` paths outside `blaze-own` in Blaze editions")
+        .externally_loaded(),
+    l("blaze::legacy_effect_attr", Deny, "denies legacy effect attributes (`#[blaze::pure]`, `#[blaze::noalloc]`, `#[blaze::nopanic]`, `#[blaze::nonblocking]`, `#[blaze::expect(..)]`) and `! { ... }` in Blaze editions. List positive effects in `/ { ... }` or omit `/` for pure functions")
+        .externally_loaded(),
+    l("blaze::reversed_syntax_sugar", Deny, "denies inferred `.Variant`, Elvis `?:` and `f\"...\"` strings in Blaze editions. Pipes (`|>`) and postfix `.match` remain available")
+        .externally_loaded(),
+    l("blaze::ambiguous_positional_args", Deny, "requires named arguments (`name: arg`) for adjacent parameters of identical type in Blaze editions")
+        .externally_loaded(),
+    l("blaze::unchecked_int_arith", Deny, "flags obvious overflow-prone integer arithmetic on sizes, offsets, indices and capacities in the token pass. Full refinement-type proofs are discharged in blaze-typeck")
+        .externally_loaded(),
+    l("blaze::legacy_container_wrapper", Deny, "denies `LinearGuard`, `GuardedVec`, `ABox`, `CapVec` and `blaze_own::Vec<T, A>` in Blaze editions. Use `Vec<T>` or `Box<T>` with zero allocator bytes and automatic `DropWith`")
         .externally_loaded(),
 ];

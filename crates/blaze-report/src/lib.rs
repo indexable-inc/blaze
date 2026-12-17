@@ -24,7 +24,8 @@
 //! - the box says where ([`Report::at`]), what was expected and found ([`Report::facts`]), and
 //!   what it holds back ([`Report::blocks`]: a count and at most three names, the full list in
 //!   the data and in `blaze explain <package>`);
-//! - each fix is commands to paste, filled in for this machine;
+//! - an optional witness traces the evidence behind the finding
+//! - each fix can include commands, guidance and machine-applicable edits
 //! - paths are shown from the workspace or `~`, hashes cut to 8 characters; the data keeps
 //!   them whole.
 //!
@@ -61,6 +62,7 @@ pub mod say;
 pub mod script;
 pub mod terminal;
 pub mod ui;
+pub mod witness;
 #[cfg(test)]
 mod tests;
 
@@ -82,7 +84,9 @@ fn adjacent_runs<'a, T>(mut items: &'a [T], joined: impl Fn(&T, &T) -> bool) -> 
     })
 }
 
-pub use render::{Caps, Roots, json, json_message, render, render_into, text_into};
+pub use render::{Caps, Roots, json, json_message, render, render_agent, render_into, text_into};
+pub use say::say;
+pub use witness::{PatchEdit, PatchError, PatchRef, WitnessChain, WitnessKind, WitnessStep, WitnessStepRef};
 
 /// How bad it is.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -123,6 +127,8 @@ pub struct Report {
     pub blocks: Option<Blocks>,
     /// What it failed because of, outermost first.
     pub causes: Vec<Report>,
+    /// Evidence for this finding, in explanatory order.
+    pub witness: Option<WitnessChain>,
     /// The cause in plain words.
     pub headline: Text,
     pub severity: Severity,
@@ -168,6 +174,7 @@ impl Report {
             fixes: Vec::new(),
             blocks: None,
             causes: Vec::new(),
+            witness: None,
             headline,
             severity,
         }
@@ -194,14 +201,15 @@ impl Report {
         report
     }
 
-    /// Whether it is words only, as [`Report::text`] makes: no rule, fact, fix, block, log
-    /// or cause, and a headline of plain words.
+    /// Whether it is words only, as [`Report::text`] makes: no rule, fact, fix, block, log,
+    /// cause or witness, and a headline of plain words.
     pub fn is_text(&self) -> bool {
         self.rule.is_none()
             && self.facts.is_empty()
             && self.fixes.is_empty()
             && self.blocks.is_none()
             && self.causes.is_empty()
+            && self.witness.is_none()
             && self.log.is_none()
             && self.headline.is_plain()
             && self.at.as_ref().map_or(true, Text::is_plain)
@@ -242,6 +250,18 @@ impl Report {
         self
     }
 
+    /// Set the full chain of evidence.
+    pub fn witness(mut self, chain: WitnessChain) -> Report {
+        self.witness = Some(chain);
+        self
+    }
+
+    /// Append evidence, preserving any summary and earlier steps.
+    pub fn witness_step(mut self, step: WitnessStep) -> Report {
+        self.witness.get_or_insert_with(WitnessChain::new).steps.push(step);
+        self
+    }
+
     /// The name of the first package [`Report::at`] names: what `blaze explain <package>` finds
     /// the report by.
     pub fn subject(&self) -> Option<&str> {
@@ -253,7 +273,7 @@ impl Report {
     }
 
     /// The report as words on lines with nothing styled and nothing shortened: the headline,
-    /// then each fact, block, fix, log and cause on a line of its own, indented. For a caller
+    /// then each fact, block, witness step, fix, log and cause on its own line. For a caller
     /// that still puts an error into a sentence of its own ([`Report::text`]'s give back their
     /// words exactly).
     pub fn flat(&self) -> String {
@@ -285,14 +305,22 @@ impl Report {
             out.push_str("\n  ");
             blocks.text().flat_into(out);
         }
-        for fix in &self.fixes {
+        if let Some(chain) = &self.witness {
+            render::witness_lines(out, chain, "\n  ", false);
+        }
+        for (number, fix) in (1_u64..).zip(&self.fixes) {
+            let alternative = (self.fixes.len() > 1).then_some(number);
             if let Some(note) = &fix.note {
-                out.push_str("\n  fix: ");
+                render::fix_label(out, "\n  ", "fix", alternative);
                 note.flat_into(out);
             }
             for line in &fix.lines {
-                out.push_str("\n  fix: ");
+                render::fix_label(out, "\n  ", "fix", alternative);
                 out.push_str(line);
+            }
+            for patch in &fix.patches {
+                render::fix_label(out, "\n  ", "patch", alternative);
+                render::patch_body(out, patch, Caps::PLAIN, &Roots::NONE);
             }
         }
         if let Some(log) = &self.log {
@@ -467,23 +495,48 @@ pub struct Fact {
     pub text: Text,
 }
 
-/// One way out: commands to paste, in order (`lines`, each one shell line, filled in for this
-/// machine), and what to do where no command does it (`note`: a manifest to edit).
+/// One way out, with guidance, shell commands in order and edits to apply together.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Fix {
     pub note: Option<Text>,
     pub lines: Vec<String>,
+    patches: Vec<PatchEdit>,
 }
 
 impl Fix {
     /// Commands to paste.
     pub fn run(lines: &[&str]) -> Fix {
-        Fix { note: None, lines: lines.iter().map(|it| (*it).to_owned()).collect() } // alloc: a report's, once
+        Fix {
+            note: None,
+            lines: lines.iter().map(|it| (*it).to_owned()).collect(), // alloc: a report's, once
+            patches: Vec::new(),
+        }
     }
 
     /// What to do where no command does it.
     pub fn note(note: Text) -> Fix {
-        Fix { note: Some(note), lines: Vec::new() }
+        Fix { note: Some(note), lines: Vec::new(), patches: Vec::new() }
+    }
+
+    /// A fix consisting of one machine-applicable edit.
+    pub fn patch(edit: PatchEdit) -> Result<Fix, PatchError> {
+        edit.validate()?;
+        Ok(Fix { note: None, lines: Vec::new(), patches: vec![edit] })
+    }
+
+    pub fn patches(&self) -> &[PatchEdit] {
+        &self.patches
+    }
+
+    /// Add an edit to this fix.
+    pub fn with_patch(mut self, edit: PatchEdit) -> Result<Fix, PatchError> {
+        edit.validate()?;
+        // Existing patches are private and already checked against one another.
+        for previous in &self.patches {
+            previous.check_pair(&edit)?;
+        }
+        self.patches.push(edit);
+        Ok(self)
     }
 }
 

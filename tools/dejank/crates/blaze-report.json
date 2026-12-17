@@ -4,7 +4,6 @@
   "zero_as_cast": true,
   "edition_2026_11_ready": false,
   "edition_2026_11_blockers": [
-    "src/say.rs exports the public say! macro via macro_rules!.",
     "src/lib.rs Report and Text own Rust String and Vec values. src/data.rs Report::to_value uses allocator-bearing blaze_own::Vec for Value::List.",
     "src/lib.rs Report::flat_into, src/render.rs render_into and src/ui.rs visible_width and wrap_words use std::alloc::Global. src/render.rs safe and src/ui.rs decorated and Theme::cell use std::borrow::Cow.",
     "src/frame/mod.rs Counts::of uses std::collections::BTreeSet. src/frame/tests.rs golden relies on std environment, filesystem, I/O and process APIs."
@@ -13,6 +12,27 @@
   "wave": 2,
   "last_pr": 3895,
   "fixed": [
+    {
+      "lane": "H514",
+      "pr": null,
+      "severity": "P2",
+      "summary": "Replace the final message macro with typed spans, expose witness chains, and distinguish alternative fixes from edits applied together.",
+      "mechanism": "Check byte lengths and per-path conflicts during construction and decoding. Validate the primary edit and borrowed patches together before writing, resolve sorted offsets in one forward scan, and emit patches in caller order. Namespace agent facts, number alternatives in agent and flat output, and use one fallible API per patch operation. Omit absent witnesses and empty patch lists to preserve legacy report bytes.",
+      "files": [
+        "crates/blaze-report/src/data.rs",
+        "crates/blaze-report/src/frame/mod.rs",
+        "crates/blaze-report/src/frame/plain.rs",
+        "crates/blaze-report/src/frame/plain_tests.rs",
+        "crates/blaze-report/src/lib.rs",
+        "crates/blaze-report/src/render.rs",
+        "crates/blaze-report/src/say.rs",
+        "crates/blaze-report/src/script.rs",
+        "crates/blaze-report/src/tests.rs",
+        "crates/blaze-report/src/witness.rs",
+        "crates/blaze-report/tests/backticks.rs",
+        "crates/blaze-report/tests/backticks.txt"
+      ]
+    },
     {
       "lane": "H493",
       "pr": null,

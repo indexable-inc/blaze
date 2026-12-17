@@ -9,7 +9,12 @@ use alloc::{
 
 use edition::Edition;
 
-use super::*;
+use super::{
+    ALL, BLAZE_TOOL, Checked, Group, KNOWN_TOOLS, Level, Lint, LintId, LintOptions, LintSet, Named,
+    OptionsError, PREDEFINED_TOOLS, Reason, Store, all, blaze_lints, clippy_lints, declared, group,
+    groups, index, internal_group, internal_lints, lint, lints, named, names, ready, removed, renamed,
+    renamed_to, renaming, unregistered,
+};
 
 #[test]
 fn lint_ids_are_dense_and_round_trip() {
@@ -57,7 +62,7 @@ fn named_ids_are_the_lints_of_their_names() {
         (LintId::MISSING_DOCS, "missing_docs"),
     ];
     for (id, name) in named {
-        let found = lints().iter().find(|it| it.name == name).expect("a builtin lint");
+        let Some(found) = lints().iter().find(|it| it.name == name) else { panic!("a builtin lint") };
         assert!(core::ptr::eq(id.lint(), found), "{name}");
         assert_eq!(id.lint().name, name);
     }
@@ -66,19 +71,19 @@ fn named_ids_are_the_lints_of_their_names() {
 #[test]
 fn blaze_is_a_tool_with_its_lints_and_group() {
     let store = Store::default();
-    let lint = lint("blaze::const_impure").expect("blaze's lint");
+    let Some(lint) = lint("blaze::const_impure") else { panic!("blaze's lint") };
     assert_eq!(lint.default_level, Level::Warn);
     // Pin the registered tool lint count independently of the generated index.
-    assert_eq!(blaze_lints().len(), 360);
-    assert_eq!(index::LINT_COUNT, 1473);
+    assert_eq!(blaze_lints().len(), 365);
+    assert_eq!(index::LINT_COUNT, 1478);
     assert_eq!(core::mem::size_of::<LintSet>(), 24 * 8);
     assert_eq!(blaze_phf::slots(index::LINT_COUNT), 4096);
-    assert_eq!(blaze_phf::buckets(index::LINT_COUNT), 369);
+    assert_eq!(blaze_phf::buckets(index::LINT_COUNT), 370);
     assert_eq!(groups().len(), 32);
-    assert_eq!(crate::lint("blaze::redundant_auto_derive").expect("blaze::redundant_auto_derive").default_level, Level::Warn);
-    assert_eq!(crate::lint("blaze::duplicate_container").expect("blaze::duplicate_container").default_level, Level::Allow);
-    assert_eq!(crate::lint("blaze::chained_str_match").expect("blaze::chained_str_match").default_level, Level::Warn);
-    assert_eq!(crate::lint("blaze::unused_dependency").expect("blaze::unused_dependency").default_level, Level::Deny);
+    assert_eq!(crate::lint("blaze::redundant_auto_derive").map(|it| it.default_level), Some(Level::Warn));
+    assert_eq!(crate::lint("blaze::duplicate_container").map(|it| it.default_level), Some(Level::Allow));
+    assert_eq!(crate::lint("blaze::chained_str_match").map(|it| it.default_level), Some(Level::Warn));
+    assert_eq!(crate::lint("blaze::unused_dependency").map(|it| it.default_level), Some(Level::Deny));
     assert!(!lint.is_externally_loaded);
     // The compiler's own and the release build's; blaze-lints loads every other.
     let built: Vec<&str> =
@@ -87,12 +92,12 @@ fn blaze_is_a_tool_with_its_lints_and_group() {
         built,
         ["blaze::const_impure", "blaze::dead", "blaze::test_only", "blaze::cfg_only", "blaze::vecreport"]
     );
-    let general = group("blaze::general").expect("blaze's general group");
+    let Some(general) = group("blaze::general") else { panic!("blaze's general group") };
     assert_eq!(general.lints.len(), 130);
-    let internal = group("blaze::internal").expect("blaze's internal group");
-    let pedantic = group("blaze::pedantic_perf").expect("blaze's pedantic_perf group");
-    let edition = group("blaze::edition").expect("blaze's edition group");
-    let suggest = group("blaze::suggest").expect("blaze's suggest group");
+    let Some(internal) = group("blaze::internal") else { panic!("blaze's internal group") };
+    let Some(pedantic) = group("blaze::pedantic_perf") else { panic!("blaze's pedantic_perf group") };
+    let Some(edition) = group("blaze::edition") else { panic!("blaze's edition group") };
+    let Some(suggest) = group("blaze::suggest") else { panic!("blaze's suggest group") };
     // The edition lints whose advice this blaze already has warn by default (`ready`): a
     // function-like proc macro's replacement, `const fn`, needs nothing new; the rest wait for
     // their switch.
@@ -134,6 +139,12 @@ fn blaze_is_a_tool_with_its_lints_and_group() {
         ("blaze::unused_non_unit_return", false),
         ("blaze::legacy_vec_in_blaze_edition", false),
         ("blaze::redundant_auto_derive", true),
+        ("blaze::glob_import", false),
+        ("blaze::legacy_effect_attr", false),
+        ("blaze::reversed_syntax_sugar", false),
+        ("blaze::ambiguous_positional_args", false),
+        ("blaze::unchecked_int_arith", false),
+        ("blaze::legacy_container_wrapper", false),
     ];
     assert_eq!(edition.lints.len(), warns.len());
     for it in edition.lints.iter() {
@@ -143,6 +154,12 @@ fn blaze_is_a_tool_with_its_lints_and_group() {
     // `#[blaze::nopanic]`, `#[blaze::noalloc]`, `#[blaze::nonblocking]`, `#[blaze::pure]`, a
     // `#[blaze::expect(..)]`, `#![blaze::effects]` or `#![blaze::capabilities]`).
     let deny = [
+        "blaze::glob_import",
+        "blaze::legacy_effect_attr",
+        "blaze::reversed_syntax_sugar",
+        "blaze::ambiguous_positional_args",
+        "blaze::unchecked_int_arith",
+        "blaze::legacy_container_wrapper",
         "blaze::blaze_edition_as_cast",
         "blaze::unwrap_expect_in_prod",
         "blaze::unchecked_index_in_prod",
@@ -231,7 +248,7 @@ fn blaze_is_a_tool_with_its_lints_and_group() {
             it.name
         );
     }
-    let hot = group("blaze::hot").expect("blaze's group");
+    let Some(hot) = group("blaze::hot") else { panic!("blaze's group") };
     let members: Vec<&str> = hot.lints.iter().map(|it| it.name).collect();
     assert_eq!(
         members,
@@ -247,7 +264,7 @@ fn blaze_is_a_tool_with_its_lints_and_group() {
         ]
     );
     assert_eq!(store.check("hot", Some(BLAZE_TOOL)), Checked::Tool(hot.lints, None));
-    let hot_dyn = super::lint("blaze::hot_dyn").expect("blaze-lints' lint");
+    let Some(hot_dyn) = super::lint("blaze::hot_dyn") else { panic!("blaze-lints' lint") };
     assert_eq!(store.check("hot_dyn", Some(BLAZE_TOOL)), Checked::Tool(hot_dyn.id().alone(), None));
     assert_eq!(store.group_of(hot_dyn), None);
     assert_eq!(
@@ -269,8 +286,8 @@ fn blaze_is_a_tool_with_its_lints_and_group() {
 #[test]
 fn the_proc_macro_lints_are_a_group_of_the_edition_lints() {
     let store = Store::default();
-    let macros = group("blaze::proc_macro").expect("blaze's proc_macro group");
-    let edition = group("blaze::edition").expect("blaze's edition group");
+    let Some(macros) = group("blaze::proc_macro") else { panic!("blaze's proc_macro group") };
+    let Some(edition) = group("blaze::edition") else { panic!("blaze's edition group") };
     let names: Vec<&str> = macros.lints.iter().map(|it| it.name).collect();
     assert_eq!(
         names,
@@ -281,7 +298,10 @@ fn the_proc_macro_lints_are_a_group_of_the_edition_lints() {
         assert!(it.is_externally_loaded, "{}: blaze-lints gives it", it.name);
     }
     assert_eq!(store.check("proc_macro", Some(BLAZE_TOOL)), Checked::Tool(macros.lints, None));
-    let level = |name: &str| lint(name).expect("blaze's lint").default_level;
+    let level = |name: &str| {
+        let Some(it) = lint(name) else { panic!("missing {name}") };
+        it.default_level
+    };
     assert_eq!(level("blaze::proc_macro_fn_like"), Level::Warn);
     assert_eq!(level("blaze::proc_macro_derive"), level("blaze::proc_macro_attribute"));
     assert_eq!(
@@ -301,8 +321,8 @@ fn the_proc_macro_lints_are_a_group_of_the_edition_lints() {
 /// lint of the edition group: what a workspace's `lints-when-ready` table can name.
 #[test]
 fn std_use_waits_to_be_asked_for_and_every_switch_is_an_edition_lints() {
-    let edition = group("blaze::edition").expect("blaze's edition group");
-    let std_use = lint("blaze::std_use").expect("blaze's lint");
+    let Some(edition) = group("blaze::edition") else { panic!("blaze's edition group") };
+    let Some(std_use) = lint("blaze::std_use") else { panic!("blaze's lint") };
     assert_eq!(std_use.default_level, Level::Allow);
     assert!(std_use.is_externally_loaded, "blaze-lints gives it");
     assert_eq!(ready::switch_of("std_use"), Some(ready::BSTD_IN_TREE));
@@ -367,7 +387,7 @@ fn counts_are_rustcs() {
         ]
     );
     // With `repeated_reprs`, since Rust 1.100.
-    assert_eq!(group("unused").unwrap().lints.len(), 25);
+    assert_eq!(group("unused").map(|g| g.lints.len()), Some(25));
     // rustc's renames; blaze's own (`blaze::`) are blaze-lints'.
     assert_eq!(renamed().iter().filter(|(old, _)| !old.starts_with("blaze::")).count(), 18);
     // With `no_mangle_generic_items` (an error since 1.99) and
@@ -391,31 +411,33 @@ fn names_are_unique_and_lowercase() {
 
 #[test]
 fn a_lint() {
-    let it = lint("dead_code").unwrap();
+    let Some(it) = lint("dead_code") else { panic!("missing dead_code") };
     assert_eq!(it.default_level, Level::Warn);
     assert_eq!(it.desc, "detect unused, unexported items");
     assert!(!it.report_in_external_macro);
-    assert!(lint("unreachable_code").unwrap().report_in_external_macro);
-    assert!(lint("unused_crate_dependencies").unwrap().crate_level_only);
+    assert!(lint("unreachable_code").is_some_and(|it| it.report_in_external_macro));
+    assert!(lint("unused_crate_dependencies").is_some_and(|it| it.crate_level_only));
     assert!(lint("DEAD_CODE").is_none());
     assert_eq!(named("dead_code"), Named::Lint(it));
-    assert_eq!(declared("private_macro_use").unwrap().default_level, Level::Deny);
+    assert_eq!(declared("private_macro_use").map(|it| it.default_level), Some(Level::Deny));
     assert_eq!(named("private_macro_use"), Named::Unknown);
 }
 
 #[test]
 fn edition_levels() {
-    let it = lint("unsafe_op_in_unsafe_fn").unwrap();
+    let Some(it) = lint("unsafe_op_in_unsafe_fn") else { panic!("missing unsafe_op_in_unsafe_fn") };
     assert_eq!(it.default_level(Edition::Edition2021), Level::Allow);
     assert_eq!(it.default_level(Edition::Edition2024), Level::Warn);
-    let it = lint("static_mut_refs").unwrap();
+    let Some(it) = lint("static_mut_refs") else { panic!("missing static_mut_refs") };
     assert_eq!(it.default_level(Edition::Edition2015), Level::Warn);
     assert_eq!(it.default_level(Edition::Edition2024), Level::Deny);
 }
 
 #[test]
 fn future_incompatible() {
-    let it = lint("ambiguous_glob_imports").unwrap().future_incompatible.unwrap();
+    let Some(it) = lint("ambiguous_glob_imports").and_then(|it| it.future_incompatible) else {
+        panic!("missing future incompatibility")
+    };
     assert_eq!(it.reason, Reason::FutureReleaseError(114095));
     assert!(it.report_in_deps);
     assert_eq!(
@@ -426,7 +448,9 @@ fn future_incompatible() {
         it.reason.explanation(Edition::Edition2021).to_string(),
         "this was previously accepted by the compiler but is being phased out; it will become a hard error in a future release!"
     );
-    let it = lint("bare_trait_objects").unwrap().future_incompatible.unwrap();
+    let Some(it) = lint("bare_trait_objects").and_then(|it| it.future_incompatible) else {
+        panic!("missing future incompatibility")
+    };
     assert_eq!(it.reason.edition(), Some(Edition::Edition2021));
     assert_eq!(
         it.reason.reference().to_string(),
@@ -436,9 +460,11 @@ fn future_incompatible() {
         it.reason.explanation(Edition::Edition2018).to_string(),
         "this is accepted in the current edition (Rust 2018) but is a hard error in Rust 2021!"
     );
-    assert!(!lint("static_mut_refs").unwrap().future_incompatible.unwrap().explain_reason);
-    let groups =
-        |name: &str| group(name).unwrap().lints.iter().any(|it| it.name == "bare_trait_objects");
+    assert!(lint("static_mut_refs").and_then(|it| it.future_incompatible).is_some_and(|it| !it.explain_reason));
+    let groups = |name: &str| {
+        let Some(g) = group(name) else { panic!("missing {name}") };
+        g.lints.iter().any(|it| it.name == "bare_trait_objects")
+    };
     assert!(groups("rust_2021_compatibility"));
     assert!(!groups("future_incompatible"));
     assert!(groups("rust_2018_idioms"));
@@ -454,7 +480,7 @@ fn renamed_and_removed() {
     assert_eq!(named("broken_intra_doc_links"), Named::Ignored);
     assert_eq!(named("no_such_lint"), Named::Unknown);
     assert!(matches!(named("nonstandard_style"), Named::Group(_)));
-    assert_eq!(group("bad_style").unwrap().alias_of, Some("nonstandard_style"));
+    assert_eq!(group("bad_style").and_then(|g| g.alias_of), Some("nonstandard_style"));
     let store = Store::default();
     assert_eq!(store.check("bare_trait_object", None), Checked::Renamed("bare_trait_objects"));
     assert_eq!(
@@ -466,7 +492,7 @@ fn renamed_and_removed() {
 #[test]
 fn check_lint_name() {
     let store = Store::default();
-    let dead = lint("dead_code").unwrap();
+    let Some(dead) = lint("dead_code") else { panic!("missing dead") };
     assert_eq!(store.check("dead_code", None), Checked::Ok(dead.id().alone()));
     assert_eq!(store.check("broken_intra_doc_links", None), Checked::Ok(&[]));
     assert_eq!(store.check("dead_cod", None), Checked::NoLint { suggest: true });
@@ -507,8 +533,8 @@ fn clippy_groups_partition_the_registry_at_upstream_levels() {
     let mut partition = LintSet::EMPTY;
     let mut union = LintSet::EMPTY;
     for (name, level, count) in categories {
-        let group = group(name).unwrap();
-        let short = name.strip_prefix("clippy::").unwrap();
+        let Some(group) = group(name) else { panic!("missing group {name}") };
+        let Some(short) = name.strip_prefix("clippy::") else { panic!("missing Clippy prefix") };
         assert_eq!(store.check(short, Some("clippy")), Checked::Tool(group.lints, None));
         assert_eq!(store.find_lints(name), Some(group.lints));
         assert_eq!(group.lints.len(), count, "{name}");
@@ -524,7 +550,7 @@ fn clippy_groups_partition_the_registry_at_upstream_levels() {
         }
     }
 
-    let all_group = group("clippy::all").unwrap();
+    let Some(all_group) = group("clippy::all") else { panic!("missing all_group") };
     assert_eq!(store.check("all", Some("clippy")), Checked::Tool(all_group.lints, None));
     assert_eq!(store.find_lints("clippy::all"), Some(all_group.lints));
     assert_eq!(all_group.members(), &union);
@@ -535,7 +561,7 @@ fn clippy_groups_partition_the_registry_at_upstream_levels() {
     assert_eq!(registered.len(), 838);
     assert!(registered.windows(2).all(|pair| pair[0].name < pair[1].name));
     for lint in registered {
-        let short = lint.name.strip_prefix("clippy::").unwrap();
+        let Some(short) = lint.name.strip_prefix("clippy::") else { panic!("missing Clippy prefix") };
         assert_eq!(store.check(short, Some("clippy")), Checked::Tool(lint.id().alone(), None));
         assert!(lint.is_externally_loaded);
     }
@@ -551,13 +577,14 @@ fn clippy_cli_and_attributes_resolve_in_order() {
 
     let store = Store::default();
     let args = ["-Dclippy::all", "-Wclippy::eq-op"].map(str::to_owned);
-    let cli = LintOptions::parse(&args).unwrap();
+    let Ok(cli) = LintOptions::parse(&args) else { panic!("invalid lint flags") };
     let mut levels = [Level::Allow; index::LINT_COUNT];
     for (level, lint) in levels.iter_mut().zip(all()) {
         *level = lint.default_level;
     }
     for (name, level) in cli.opts {
-        for lint in store.find_lints(&name).unwrap() {
+        let Some(members) = store.find_lints(&name) else { panic!("missing {name}") };
+        for lint in members {
             levels[lint.id().index()] = level;
         }
     }
@@ -570,7 +597,7 @@ fn clippy_cli_and_attributes_resolve_in_order() {
         ("deny", "eq_op", EQ_OP),
         ("expect", "cognitive_complexity", COGNITIVE_COMPLEXITY),
     ] {
-        let level = Level::of_attr(attr).unwrap();
+        let Some(level) = Level::of_attr(attr) else { panic!("missing level for {attr}") };
         let members = store.lints_named(Some("clippy"), name);
         assert_eq!(store.check(name, Some("clippy")), Checked::Tool(members, None));
         assert!(members.iter().any(|lint| lint.id() == changed));
@@ -588,7 +615,11 @@ fn clippy_cli_and_attributes_resolve_in_order() {
 /// rustc's store's rules (a removed name over a renamed one over an ignored one, the first
 /// group of a name). Each perfect-hash lookup is checked against these.
 mod by_scan {
-    use super::*;
+    use super::{String, ToOwned, ToString, Vec, format, vec};
+    use crate::{
+        BLAZE_TOOL, Checked, Group, Lint, Named, PREDEFINED_TOOLS, Store, blaze_lints, clippy,
+        clippy_lints, edition_group, internal_group, internal_lints, lints, names, unregistered,
+    };
 
     fn find(tables: &[&'static [Lint]], name: &str) -> Option<&'static Lint> {
         tables.iter().flat_map(|it| it.iter()).find(|it| it.name == name)
@@ -623,18 +654,25 @@ mod by_scan {
         for &(name, members) in names::GROUPS {
             let lints = members
                 .iter()
-                .map(|member| lints().iter().find(|it| it.name == *member).unwrap())
+                .map(|member| {
+                    let Some(it) = lints().iter().find(|it| it.name == *member) else { panic!("missing {member}") };
+                    it
+                })
                 .collect();
             groups.push((name, lints, None));
         }
         for &(alias, of) in names::ALIASES {
-            let lints = groups.iter().find(|it| it.0 == of).unwrap().1.clone();
+            let Some(group) = groups.iter().find(|it| it.0 == of) else { panic!("missing {of}") };
+            let lints = group.1.clone();
             groups.push((alias, lints, Some(of)));
         }
         for &(name, members) in names::BLAZE_GROUPS {
             let lints = members
                 .iter()
-                .map(|member| blaze_lints().iter().find(|it| it.name == *member).unwrap())
+                .map(|member| {
+                    let Some(it) = blaze_lints().iter().find(|it| it.name == *member) else { panic!("missing {member}") };
+                    it
+                })
                 .collect();
             groups.push((name, lints, None));
         }
@@ -1081,7 +1119,7 @@ fn level_attrs_are_as_matched() {
 
 #[test]
 fn bit_index_cannot_forge_an_unregistered_lint_id() {
-    let last = LintId::from_bit(index::LINT_COUNT - 1).expect("last registered bit");
+    let Some(last) = LintId::from_bit(index::LINT_COUNT - 1) else { panic!("last registered bit") };
     assert_eq!(last.lint().id(), last);
     assert_eq!(LintId::from_bit(index::LINT_COUNT), None);
     assert_eq!(LintId::from_bit(1535), None);
@@ -1094,7 +1132,7 @@ fn lint_sets_are_as_sets() {
     let mut set = LintSet::EMPTY;
     let mut reference = BTreeSet::new();
     for _ in 0..10_000 {
-        let id = LintId(u16::try_from(rng.index(index::LINT_COUNT)).expect("lint index fits u16"));
+        let Some(id) = LintId::from_bit(rng.index(index::LINT_COUNT)) else { panic!("missing registered bit") };
         match rng.below(3) {
             0 => {
                 assert_eq!(set.remove(id), reference.remove(&id));
@@ -1108,7 +1146,7 @@ fn lint_sets_are_as_sets() {
     assert!(set.iter().eq(reference.iter().copied()));
     assert_eq!(set.is_empty(), reference.is_empty());
     assert_eq!(reference.iter().copied().collect::<LintSet>(), set);
-    let last = LintId(u16::try_from(index::LINT_COUNT - 1).expect("lint index fits u16"));
+    let Some(last) = LintId::from_bit(index::LINT_COUNT - 1) else { panic!("missing registered bit") };
     let edges = LintSet::of(&[LintId(0), LintId(63), LintId(64), last, last]);
     assert!(edges.iter().eq([LintId(0), LintId(63), LintId(64), last]));
     assert!(LintSet::EMPTY.is_empty());
@@ -1120,7 +1158,7 @@ fn lint_options_keep_overlapping_flags_in_order_and_cap_separate() {
     for cap in ["allow", "warn", "deny", "forbid"] {
         let mut line = args.map(str::to_owned).to_vec();
         line.insert(0, format!("--cap-lints={cap}"));
-        let options = LintOptions::parse(&line).unwrap();
+        let Ok(options) = LintOptions::parse(&line) else { panic!("invalid lint flags") };
         assert_eq!(options.cap, Level::of_cap(cap));
         assert_eq!(
             options.opts,
@@ -1133,14 +1171,14 @@ fn lint_options_keep_overlapping_flags_in_order_and_cap_separate() {
             ]
         );
         line.rotate_left(1);
-        assert_eq!(LintOptions::parse(&line).unwrap(), options);
+        assert_eq!(LintOptions::parse(&line), Ok(options));
     }
 }
 
 #[test]
 fn lint_options_are_rustcs_flags_in_order() {
     let args = |args: &[&str]| -> Vec<String> { args.iter().map(|&it| it.to_owned()).collect() };
-    let options = LintOptions::parse(&args(&[
+    let Ok(options) = LintOptions::parse(&args(&[
         "-A",
         "dead-code",
         "-Wunused",
@@ -1151,8 +1189,7 @@ fn lint_options_are_rustcs_flags_in_order() {
         "y",
         "--cap-lints",
         "warn",
-    ]))
-    .unwrap();
+    ])) else { panic!("invalid lint flags") };
     assert_eq!(
         options.opts,
         [
@@ -1164,24 +1201,22 @@ fn lint_options_are_rustcs_flags_in_order() {
         ]
     );
     assert_eq!(options.cap, Some(Level::Warn));
-    assert_eq!(LintOptions::parse(&args(&[])).unwrap(), LintOptions::default());
+    assert_eq!(LintOptions::parse(&args(&[])), Ok(LintOptions::default()));
     assert_eq!(
-        LintOptions::parse(&args(&["-D"])).unwrap_err().to_string(),
-        "Argument to option 'D' missing"
+        LintOptions::parse(&args(&["-D"])).map_err(|err| err.to_string()),
+        Err("Argument to option 'D' missing".to_owned())
     );
     assert_eq!(
-        LintOptions::parse(&args(&["--cap-lints", "allow", "--cap-lints=deny"]))
-            .unwrap_err()
-            .to_string(),
-        "Option 'cap-lints' given more than once"
+        LintOptions::parse(&args(&["--cap-lints", "allow", "--cap-lints=deny"])).map_err(|err| err.to_string()),
+        Err("Option 'cap-lints' given more than once".to_owned())
     );
     assert_eq!(
-        LintOptions::parse(&args(&["--cap-lints", "expect"])).unwrap_err().to_string(),
-        "unknown lint level: `expect`"
+        LintOptions::parse(&args(&["--cap-lints", "expect"])).map_err(|err| err.to_string()),
+        Err("unknown lint level: `expect`".to_owned())
     );
     assert_eq!(
-        LintOptions::parse(&args(&["--cfg", "x"])).unwrap_err(),
-        OptionsError::NotALintFlag { arg: "--cfg" }
+        LintOptions::parse(&args(&["--cfg", "x"])),
+        Err(OptionsError::NotALintFlag { arg: "--cfg" })
     );
     assert!(LintOptions::parse(&args(&["-W", "help"])).is_err());
 }
@@ -1191,7 +1226,7 @@ fn lint_options_are_rustcs_flags_in_order() {
 #[test]
 fn high_perf_warn_by_default_lints_are_registered_in_general() {
     let store = Store::default();
-    let general = group("blaze::general").expect("blaze::general group");
+    let Some(general) = group("blaze::general") else { panic!("blaze::general group") };
     for short in [
         "shared_lock",
         "alloc_in_loop",

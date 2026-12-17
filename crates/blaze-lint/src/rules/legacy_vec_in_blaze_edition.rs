@@ -16,7 +16,7 @@ pub(crate) const RULE: Module = Module {
 
 // A grouped import inherits its prefix from the opening brace. Bound
 // sibling lookback in generated imports, skipping whole groups in one step.
-fn import_entry(view: &View<'_, '_>, mut at: usize, in_use: bool) -> Option<usize> {
+pub(super) fn import_entry(view: &View<'_, '_>, mut at: usize, in_use: bool) -> Option<usize> {
     let floor = at.saturating_sub(128);
     // Anonymous subgroups inherit the same prefix, e.g. use local::{{alloc::vec::Vec}}.
     while in_use && at > 0 && (view.punct(at - 1, b',') || view.punct(at - 1, b'{')) {

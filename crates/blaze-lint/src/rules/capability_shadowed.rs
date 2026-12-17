@@ -25,6 +25,7 @@
 //!
 //! Test code IS read (`exempt: TestBits::NONE`): the bug it was made from was in a test.
 
+use crate::engine::K;
 use crate::rules::func_scan::{closure_close, find_stmt_semi};
 use crate::rules::{Kind, Module, Sink, View, find_fn_parts, find_loop_body_open};
 use crate::{Rule, Template, TestBits};
@@ -34,7 +35,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::CapabilityShadowed,
     name: "capability-shadowed",
     lint: "capability_shadowed",
-    version: 3,
+    version: 4,
     exempt: TestBits::NONE,
     kinds: &[
         Kind { name: "let", message: "rebinds a capability of this function: after it the name means the new value, and a use that meant the capability takes it; name the binding apart" },
@@ -102,12 +103,12 @@ pub(crate) fn check_fn_at(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize
                 let end = view.closing(start)?;
                 each_part(view, start + 1, end, |from, to| {
                     if let Some(colon) = top_colon(view, from, to) {
-                        each_binding(view, from, colon, |k| caps.push(view.str_at(k)));
+                        each_binding(view, from, colon, |_, name| caps.push(name));
                     }
                 });
                 at = end;
             } else if view.punct(start + 1, b':') && !view.colons(start + 1) {
-                if let Some(name) = view.ident(start) {
+                if let Some(name) = view.path_ident(start) {
                     caps.push(name);
                 }
             }
@@ -123,7 +124,7 @@ pub(crate) fn check_fn_at(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize
     each_part(view, params_open + 1, params_close, |from, to| {
         let Some(colon) = top_colon(view, from, to) else { return };
         if capability_type(view, colon + 1, to, &generics) {
-            each_binding(view, from, colon, |k| caps.push(view.str_at(k)));
+            each_binding(view, from, colon, |_, name| caps.push(name));
         }
     });
     // The first capability can also be declared locally.
@@ -168,7 +169,7 @@ fn body<'u>(view: &View<'u, '_>, sink: &mut Sink<'_, '_>, from: usize, to: usize
                 // Malformed repeated headers must not rescan the entire remaining body.
                 let limit = to.min(j.saturating_add(super::MAX_HEADER_STEPS));
                 if let Some(end) = find_word(view, j + 1, limit, "in") {
-                    each_binding(view, j + 1, end, |k| report_if(view, sink, caps, k, FOR));
+                    each_binding(view, j + 1, end, |k, _| report_if(view, sink, caps, k, FOR));
                 }
             }
             Some("match") => arms(view, sink, j, to, caps),
@@ -176,7 +177,7 @@ fn body<'u>(view: &View<'u, '_>, sink: &mut Sink<'_, '_>, from: usize, to: usize
                 if let Some(end) = closure_close(view, j, to) {
                     each_part(view, j + 1, end, |from, to| {
                         let to = top_colon(view, from, to).unwrap_or(to);
-                        each_binding(view, from, to, |k| report_if(view, sink, caps, k, CLOSURE));
+                        each_binding(view, from, to, |k, _| report_if(view, sink, caps, k, CLOSURE));
                     });
                 }
             }
@@ -227,20 +228,44 @@ fn let_binding<'u>(view: &View<'u, '_>, sink: &mut Sink<'_, '_>, at: usize, to: 
     });
     let init_head = init.and_then(|e| first_name(view, e + 1, to));
     let made_by_frame = init.is_some() && semi.is_some_and(|at| ends_in_frame(view, at));
-    each_binding(view, at + 1, pattern_end, |b| {
-        let name = view.str_at(b);
+    each_binding(view, at + 1, pattern_end, |b, name| {
         // `let x = x..`: made from the capability itself.
         if init_head != Some(name) {
             report_if(view, sink, caps, b, LET);
         }
     });
     if typed || made_by_frame {
-        each_binding(view, at + 1, pattern_end, |b| caps.push(view.str_at(b)));
+        each_binding(view, at + 1, pattern_end, |_, name| caps.push(name));
     }
 }
 
 /// `match <scrutinee> { <pattern> [if ..] => <body>, .. }`, `at` the `match`.
 fn arms(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, at: usize, to: usize, caps: &Names<'_>) {
+    each_arm(view, at, to, |start, end, _body_end| {
+        each_binding(view, start, end, |b, _| report_if(view, sink, caps, b, ARM));
+    });
+}
+
+/// Only consume modifiers when they lead to a block. An async closure is an expression.
+pub(super) fn prefixed_block_open(view: &View<'_, '_>, at: usize) -> Option<usize> {
+    let mut open = at + 1;
+    match view.ident(at) {
+        Some("async" | "gen") => {
+            if view.is_ident(at, "async") && view.is_ident(open, "gen") {
+                open += 1;
+            }
+            if view.is_ident(open, "move") {
+                open += 1;
+            }
+        }
+        Some("unsafe" | "const" | "try") => {}
+        Some(_) | None => return None,
+    }
+    view.punct(open, b'{').then_some(open)
+}
+
+/// Visit each pattern and its exclusive arm end, including any guard in the scope.
+pub(super) fn each_arm(view: &View<'_, '_>, at: usize, to: usize, mut visit: impl FnMut(usize, usize, usize)) {
     let open = if view.match_receiver_end(at).is_some() {
         at + 1
     } else {
@@ -266,58 +291,91 @@ fn arms(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, at: usize, to: usize, caps
             return;
         }
         let pattern_end = find_word(view, k, arrow, "if").unwrap_or(arrow);
-        each_binding(view, k, pattern_end, |b| report_if(view, sink, caps, b, ARM));
         // The body: a block (then an optional `,`) or an expression to the top-level `,`.
-        let mut b = arrow + 2;
-        if view.punct(b, b'{') {
-            let Some(inner) = view.closing(b) else { return };
-            b = inner + 1;
-            if view.punct(b, b',') {
+        let mut body = arrow + 2;
+        if view.kind(body) == Some(K::Life) && view.punct(body + 1, b':') && !view.colons(body + 1) {
+            body += 2;
+        }
+        let mut b = prefixed_block_open(view, body).unwrap_or(body);
+        if view.punct(b, b'{') || matches!(view.ident(b), Some("if" | "match" | "loop" | "while" | "for")) {
+            // Each `else if` continues the same arm. Jump over its entire header and block.
+            while b < close {
+                let open = if view.punct(b, b'{') {
+                    b
+                } else {
+                    let Some(open) = find_loop_body_open(view, b + 1) else { return };
+                    open
+                };
+                let Some(inner) = view.closing(open).filter(|&end| end < close) else { return };
+                b = inner + 1;
+                if !view.is_ident(b, "else") {
+                    break;
+                }
                 b += 1;
             }
-        } else {
+        }
+        // A postfix method or try operator makes this an expression arm again.
+        if b == body || view.punct(b, b'?') || (view.punct(b, b'.') && !view.pair(b, b'.', b'.')) {
             // Bounded: each turn moves `b` forward; a bracket jumps to its close.
             while b < close && !view.punct(b, b',') {
                 if view.punct(b, b'(') || view.punct(b, b'[') || view.punct(b, b'{') {
                     let Some(inner) = view.closing(b) else { return };
                     b = inner;
+                } else if view.colons(b) && view.punct(b + 2, b'<') {
+                    let Some(inner) = super::scope_track::matching_angle_close(view, b + 2) else { return };
+                    b = inner;
+                } else if let Some(body) = super::closure_expression_start(view, b, close) {
+                    b = body - 1;
                 }
                 b += 1;
             }
+        }
+        if view.punct(b, b',') {
             b += 1;
         }
+        visit(k, pattern_end, b.min(close));
         k = b;
     }
 }
 
 fn report_if(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, caps: &Names<'_>, at: usize, kind: u8) {
-    if caps.has(view.str_at(at)) {
+    if view.path_ident(at).is_some_and(|name| caps.has(name)) {
         sink.report(view.span(at, at), kind);
     }
 }
 
 /// Each binding identifier of the pattern `from..to`: a lowercase identifier that is not a path
 /// segment, a field's name, a call or struct's head, a macro, or `mut`/`ref`/`box`/`_`.
-fn each_binding(view: &View<'_, '_>, from: usize, to: usize, mut found: impl FnMut(usize)) {
+fn each_binding<'u>(view: &View<'u, '_>, from: usize, to: usize, mut found: impl FnMut(usize, &'u str)) {
+    each_pattern_name(view, from, to, |k| {
+        let Some(name) = view.path_ident(k) else { return };
+        if name.bytes().next().is_some_and(|b| b.is_ascii_lowercase() || b == b'_') {
+            found(k, name);
+        }
+    });
+}
+
+/// Include raw and uppercase names when an uncertain binding must withhold an edit.
+pub(super) fn each_pattern_name(view: &View<'_, '_>, from: usize, to: usize, mut found: impl FnMut(usize)) {
     for k in from..to {
         if view.tok(k).is_some_and(|tok| tok.in_attr()) {
             continue;
         }
-        let Some(word) = view.ident(k) else { continue };
-        let lower = word.bytes().next().is_some_and(|b| b.is_ascii_lowercase() || b == b'_');
-        let keyword = matches!(word, "mut" | "ref" | "box" | "_" | "true" | "false" | "in" | "if" | "let" | "self" | "crate" | "super");
+        let Some(word) = view.path_ident(k) else { continue };
+        let keyword = !view.str_at(k).starts_with("r#")
+            && matches!(word, "mut" | "ref" | "box" | "_" | "true" | "false" | "in" | "if" | "let" | "self" | "crate" | "super");
         let head = k + 1 < to
             && (view.punct(k + 1, b'(') || view.punct(k + 1, b'{') || view.punct(k + 1, b'!') || view.colons(k + 1));
         let segment = k > from && view.colons(k.wrapping_sub(2)) && view.touching(k - 1);
         let field = k + 1 < to && view.punct(k + 1, b':') && !view.colons(k + 1);
-        if lower && !keyword && !head && !segment && !field {
+        if !keyword && !head && !segment && !field {
             found(k);
         }
     }
 }
 
 /// Each top-level comma-separated part of `from..to` (a parameter, a generic, a bound).
-fn each_part(view: &View<'_, '_>, from: usize, to: usize, mut part: impl FnMut(usize, usize)) {
+pub(super) fn each_part(view: &View<'_, '_>, from: usize, to: usize, mut part: impl FnMut(usize, usize)) {
     let mut start = from;
     let mut k = from;
     let mut angle = 0usize;
@@ -346,7 +404,7 @@ fn each_part(view: &View<'_, '_>, from: usize, to: usize, mut part: impl FnMut(u
 }
 
 /// The first top-level single `:` of `from..to`.
-fn top_colon(view: &View<'_, '_>, from: usize, to: usize) -> Option<usize> {
+pub(super) fn top_colon(view: &View<'_, '_>, from: usize, to: usize) -> Option<usize> {
     let mut k = from;
     // Bounded: each turn moves `k` forward; a bracket jumps to its close.
     while k < to {
@@ -408,7 +466,7 @@ fn first_name<'u>(view: &View<'u, '_>, from: usize, to: usize) -> Option<&'u str
     while k < to && (view.punct(k, b'&') || view.punct(k, b'*') || matches!(view.ident(k), Some("mut" | "uniq"))) {
         k += 1;
     }
-    view.ident(k)
+    view.path_ident(k)
 }
 
 /// The initialiser ends at its statement's `;` in `.alloc()` or `.frame()`.
@@ -470,6 +528,34 @@ mod tests {
         assert_eq!(kinds(R, "fn f<A>(alloc: A) where A: Allocator + Copy { for alloc in 0..3 {} }"), ["for"]);
         // A `let` made by `.frame()` is a capability for the rest of the body.
         assert_eq!(kinds(R, "fn f(heap: &Heap) { let scratch = heap.frame(); let scratch = 1; }"), ["let"]);
+    }
+
+    #[test]
+    fn comma_free_blocks_and_raw_bindings() {
+        let src = "fn f(a: Alloc<'_>) { match x {
+            A => if ready {} else if busy {} else {}
+            B(a) => match y { Yes => {} }
+            C(a) => loop { break }
+            D(a) => while ready {}
+            E(a) => for item in xs {}
+            F(a) => {}
+            G(a) => done()
+        } }";
+        assert_eq!(found(R, src, FILE), [("arm", "a"); 6]);
+        let raw = "fn f(r#if: Alloc<'_>, r#match: Clock) { let r#if = 0; let r#match = 1; }";
+        assert_eq!(found(R, raw, FILE), [("let", "r#if"), ("let", "r#match")]);
+    }
+
+    #[test]
+    fn labeled_blocks_leave_the_next_arm_visible() {
+        let src = "fn g(f: Clock) { match x {
+            A => 'a: {}
+            B(f) => 'b: while ready {}
+            C(f) => 'c: for item in xs {}
+            D(f) => 'd: loop {}
+            E(f) => f(1, 2)
+        } }";
+        assert_eq!(found(R, src, FILE), [("arm", "f"); 4]);
     }
 
     #[test]

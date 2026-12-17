@@ -2,7 +2,7 @@
 
 use core::ops::Range;
 
-use super::{Kind, Module, Sink, View, scope_track::is_locally_allowed};
+use super::{Kind, Module, Sink, View, primitive_integer, scope_track::is_locally_allowed};
 use crate::engine::K;
 use crate::{Rule, Template, TestBits};
 
@@ -56,11 +56,6 @@ fn split(view: &View<'_, '_>, expr: Range<usize>, op: u8) -> Option<(Range<usize
         }
     }
     None
-}
-
-fn primitive_integer(name: &str) -> bool {
-    matches!(name, "usize" | "isize" | "u8" | "i8" | "u16" | "i16" | "u32" | "i32" |
-        "u64" | "i64" | "u128" | "i128")
 }
 
 fn parse_uint_lit_u128(raw: &str) -> Option<u128> {
