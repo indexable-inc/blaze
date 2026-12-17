@@ -39,6 +39,10 @@ pub(crate) enum PassLayer {
 }
 
 impl PassLayer {
+    pub(crate) fn subcommand(self) -> &'static str {
+        Kind::from_target(self).as_str()
+    }
+
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             PassLayer::None => "none",
@@ -76,6 +80,7 @@ impl PassLayer {
     pub(crate) fn target_for_kind(kind: Kind) -> PassLayer {
         match kind {
             Kind::Check => PassLayer::L2CheckTypeckBorrow,
+            Kind::Build => PassLayer::L3Codegen,
             Kind::Test => PassLayer::L4TestParity,
         }
     }
@@ -91,10 +96,132 @@ impl PassLayer {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum PromotionStage {
+    L1Check,
+    L2Build,
+    L3Test,
+}
+
+impl PromotionStage {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::L1Check => "check",
+            Self::L2Build => "build",
+            Self::L3Test => "test",
+        }
+    }
+
+    pub(crate) fn parse(s: &str) -> Option<Self> {
+        [
+            Self::L1Check,
+            Self::L2Build,
+            Self::L3Test,
+        ]
+        .into_iter()
+        .find(|x| x.as_str() == s)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PromotionOutcome {
+    PassedAll,
+    CheckFail,
+    BuildFail,
+    TestFail,
+    Timeout,
+    StallHang,
+    UpstreamEnvFail,
+}
+
+impl PromotionOutcome {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::PassedAll => "passed_all",
+            Self::CheckFail => "check_fail",
+            Self::BuildFail => "build_fail",
+            Self::TestFail => "test_fail",
+            Self::Timeout => "timeout",
+            Self::StallHang => "stall_hang",
+            Self::UpstreamEnvFail => "upstream_env_fail",
+        }
+    }
+
+    pub(crate) fn parse(s: &str) -> Option<Self> {
+        [
+            Self::PassedAll,
+            Self::CheckFail,
+            Self::BuildFail,
+            Self::TestFail,
+            Self::Timeout,
+            Self::StallHang,
+            Self::UpstreamEnvFail,
+        ]
+        .into_iter()
+        .find(|x| x.as_str() == s)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum CompilerLayer {
+    L0Parse,
+    L1ResolveExpand,
+    L2TypeckBorrow,
+    L3LirOpt,
+    L4JitLower,
+    L5LinkRun,
+    L6TestFail,
+    L7StallHang,
+    L8EnvSkip,
+}
+
+impl CompilerLayer {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::L0Parse => "L0:Parse",
+            Self::L1ResolveExpand => "L1:ResolveExpand",
+            Self::L2TypeckBorrow => "L2:TypeckBorrow",
+            Self::L3LirOpt => "L3:LirOpt",
+            Self::L4JitLower => "L4:JitLower",
+            Self::L5LinkRun => "L5:LinkRun",
+            Self::L6TestFail => "L6:TestFail",
+            Self::L7StallHang => "L7:StallHang",
+            Self::L8EnvSkip => "L8:EnvSkip",
+        }
+    }
+
+    pub(crate) fn parse(s: &str) -> Option<Self> {
+        [
+            Self::L0Parse,
+            Self::L1ResolveExpand,
+            Self::L2TypeckBorrow,
+            Self::L3LirOpt,
+            Self::L4JitLower,
+            Self::L5LinkRun,
+            Self::L6TestFail,
+            Self::L7StallHang,
+            Self::L8EnvSkip,
+        ]
+        .into_iter()
+        .find(|x| x.as_str() == s)
+    }
+}
+
 /// First-class outcome / bug taxonomy including performance, fuel, and RSS scaling anomalies.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum FailKind {
     None,
+    TestFail {
+        message_template: String,
+    },
+    StallHang {
+        last_phase: String,
+        stall_ms: u64,
+        wall_ms: u64,
+    },
+    UpstreamEnvFail {
+        reason: String,
+    },
     CompileError {
         code: Option<String>,
         message_template: String,
@@ -133,6 +260,9 @@ impl FailKind {
     pub(crate) fn tag(&self) -> &'static str {
         match self {
             FailKind::None => "none",
+            FailKind::TestFail { .. } => "test_fail",
+            FailKind::StallHang { .. } => "stall_hang",
+            FailKind::UpstreamEnvFail { .. } => "upstream_env_fail",
             FailKind::CompileError { .. } => "compile_err",
             FailKind::IcePanic { .. } => "ice_panic",
             FailKind::ScopeRefusal { .. } => "scope_refusal",
@@ -147,27 +277,30 @@ impl FailKind {
     }
 
     pub(crate) fn is_failure(&self) -> bool {
-        !matches!(self, FailKind::None | FailKind::SkippedPlatform)
+        !matches!(self, FailKind::None | FailKind::SkippedPlatform | FailKind::UpstreamEnvFail { .. })
     }
 
     pub(crate) fn is_direct_failure(&self) -> bool {
-        self.is_failure() && !matches!(self, FailKind::BlockedBy { .. })
+        self.is_failure() && !matches!(self, FailKind::BlockedBy { .. } | FailKind::FetchError { .. })
     }
 
     pub(crate) fn is_anomaly(&self) -> bool {
         matches!(
             self,
             FailKind::PerfAnomaly { .. } | FailKind::RssAnomaly { .. } | FailKind::Timeout { .. }
+            | FailKind::StallHang { .. }
         )
     }
 
     pub(crate) fn slowest_phase(&self) -> Option<&str> {
         match self {
+            FailKind::StallHang { last_phase, .. } => Some(last_phase.as_str()),
             FailKind::PerfAnomaly { slowest_phase, .. }
             | FailKind::RssAnomaly { slowest_phase, .. }
             | FailKind::Timeout { slowest_phase, .. } => Some(slowest_phase.as_str()),
             FailKind::None | FailKind::CompileError { .. } | FailKind::IcePanic { .. }
             | FailKind::ScopeRefusal { .. } | FailKind::FetchError { .. }
+            | FailKind::TestFail { .. } | FailKind::UpstreamEnvFail { .. }
             | FailKind::SkippedPlatform | FailKind::BlockedBy { .. } => None,
         }
     }
@@ -194,8 +327,18 @@ impl FailKind {
                 obj.put("kind", json::text("scope_refusal"));
                 obj.put("refusal_tag", json::text(refusal_tag));
             }
-            FailKind::FetchError { reason } => {
-                obj.put("kind", json::text("fetch_err"));
+            FailKind::TestFail { message_template } => {
+                obj.put("kind", json::text(self.tag()));
+                obj.put("message_template", json::text(message_template));
+            }
+            FailKind::StallHang { last_phase, stall_ms, wall_ms } => {
+                obj.put("kind", json::text(self.tag()));
+                obj.put("last_phase", json::text(last_phase));
+                obj.put("stall_ms", json::of(stall_ms));
+                obj.put("wall_ms", json::of(wall_ms));
+            }
+            FailKind::FetchError { reason } | FailKind::UpstreamEnvFail { reason } => {
+                obj.put("kind", json::text(self.tag()));
                 obj.put("reason", json::text(reason));
             }
             FailKind::SkippedPlatform => {
@@ -231,6 +374,15 @@ impl FailKind {
         let kind = req_str(obj, "kind")?;
         match kind.as_str() {
             "none" => Ok(FailKind::None),
+            "test_fail" => Ok(FailKind::TestFail {
+                message_template: req_str(obj, "message_template")?,
+            }),
+            "stall_hang" => Ok(FailKind::StallHang {
+                last_phase: req_str(obj, "last_phase")?,
+                stall_ms: req_u64(obj, "stall_ms")?,
+                wall_ms: req_u64(obj, "wall_ms")?,
+            }),
+            "upstream_env_fail" => Ok(FailKind::UpstreamEnvFail { reason: req_str(obj, "reason")? }),
             "compile_err" => Ok(FailKind::CompileError {
                 code: opt_str(obj, "code")?,
                 message_template: req_str(obj, "message_template")?,
@@ -426,27 +578,28 @@ fn parse_size_to_kb(text: &str) -> Option<u64> {
 }
 
 /// Extracts `(fuel_used, fuel_exhausted)` from compiler diagnostics / stderr output.
-pub(crate) fn parse_fuel_metrics(output: &str) -> (u64, bool) {
+pub(crate) fn parse_fuel_metrics(output: &str, exit_code: i32) -> (u64, bool) {
     let mut fuel_used = 0u64;
-    let mut exhausted = false;
-    for line in output.lines() {
-        let lower = line.to_ascii_lowercase();
-        if lower.contains("fuel exhausted")
-            || lower.contains("blaze_fuel_limit")
-            || lower.contains("out of fuel")
-        {
-            exhausted = true;
-        }
-        if lower.contains("fuel") {
-            for token in line.split_whitespace() {
-                let digits: String = token
-                    .trim_matches(|c: char| !c.is_ascii_digit() && c != '_')
-                    .chars()
-                    .filter(|c| *c != '_')
-                    .collect();
-                if let Ok(n) = digits.parse::<u64>() {
-                    fuel_used = fuel_used.max(n);
-                }
+    let mut clean = super::strip_ansi(output);
+    clean.make_ascii_lowercase();
+    let exhausted = super::fuel_failure(&clean, exit_code);
+    for lower in clean.lines().filter(|line| !super::is_non_fatal_warning_line(line)) {
+        for (offset, _) in lower.match_indices("fuel") {
+            let Some((prefix, tail)) = lower.split_at_checked(offset) else { continue };
+            if prefix.ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_') {
+                continue;
+            }
+            let Some(value) = ["fuel exhausted after ", "fuel exhausted ", "fuel used", "fuel=", "fuel:"]
+                .into_iter().find_map(|label| tail.strip_prefix(label))
+            else { continue };
+            let digits: String = value
+                .trim_start_matches(['=', ':', ' ', '\t'])
+                .chars()
+                .take_while(|c| c.is_ascii_digit() || *c == '_')
+                .filter(|c| *c != '_')
+                .collect();
+            if let Ok(n) = digits.parse::<u64>() {
+                fuel_used = fuel_used.max(n);
             }
         }
     }
@@ -503,6 +656,14 @@ fn count_rust_loc_bounded(dir: &Path, depth: usize) -> u64 {
     total
 }
 
+/// Display only. Compare the original counters by cross multiplication before rounding.
+pub(crate) fn per_kloc(value: u64, loc: u64) -> u64 {
+    let denominator = u128::from(loc.max(1));
+    let scaled = u128::from(value).saturating_mul(1000).saturating_add(denominator / 2)
+        / denominator;
+    u64::try_from(scaled).unwrap_or(u64::MAX)
+}
+
 /// Pure integer-only linear-envelope evaluator classifying timeouts, fuel blowups,
 /// unexpected slowness (`ms/kLOC`), and RSS blowups (`MiB/kLOC`) as first-class failures.
 pub(crate) fn evaluate_envelope(
@@ -515,39 +676,232 @@ pub(crate) fn evaluate_envelope(
     budgets: AnomalyBudgets,
 ) -> Option<FailKind> {
     let phase = if slowest_phase.is_empty() { "unknown" } else { slowest_phase };
-    let per_kloc = |value: u64| {
-        let scaled = u128::from(value).saturating_mul(1000) / u128::from(loc.max(1));
-        u64::try_from(scaled).unwrap_or(u64::MAX)
-    };
-    let ms_per_kloc = per_kloc(elapsed_ms);
-
     if timed_out {
         return Some(FailKind::Timeout { slowest_phase: phase.to_owned(), elapsed_ms });
     }
-    if fuel_exhausted {
+    let lines = u128::from(loc.max(1));
+    if fuel_exhausted
+        || (elapsed_ms >= budgets.min_anomaly_ms
+            && budgets.max_ms_per_kloc != u64::MAX
+            && u128::from(elapsed_ms).saturating_mul(1000)
+                > u128::from(budgets.max_ms_per_kloc).saturating_mul(lines))
+    {
         return Some(FailKind::PerfAnomaly {
             slowest_phase: phase.to_owned(),
-            ms_per_kloc,
-            fuel_exhausted: true,
+            ms_per_kloc: per_kloc(elapsed_ms, loc),
+            fuel_exhausted,
         });
     }
-    if elapsed_ms >= budgets.min_anomaly_ms && ms_per_kloc > budgets.max_ms_per_kloc {
-        return Some(FailKind::PerfAnomaly {
-            slowest_phase: phase.to_owned(),
-            ms_per_kloc,
-            fuel_exhausted: false,
-        });
-    }
-    let peak_rss_mb = peak_rss_kb / 1024;
-    let rss_mb_per_kloc = per_kloc(peak_rss_mb);
-    if peak_rss_mb >= budgets.min_anomaly_rss_mb && rss_mb_per_kloc > budgets.max_rss_mb_per_kloc {
+    let kib_lines = lines.saturating_mul(1024);
+    let scaled_rss = u128::from(peak_rss_kb).saturating_mul(1000);
+    if peak_rss_kb / 1024 >= budgets.min_anomaly_rss_mb
+        && budgets.max_rss_mb_per_kloc != u64::MAX
+        && scaled_rss > u128::from(budgets.max_rss_mb_per_kloc).saturating_mul(kib_lines)
+    {
+        let rounded = scaled_rss.saturating_add(kib_lines / 2) / kib_lines;
         return Some(FailKind::RssAnomaly {
             slowest_phase: phase.to_owned(),
-            rss_mb_per_kloc,
+            rss_mb_per_kloc: u64::try_from(rounded).unwrap_or(u64::MAX),
             peak_rss_kb,
         });
     }
     None
+}
+
+/// Reject targets whose platform requirements are known before workspace preparation.
+pub(crate) fn check_host_env_prefilter(
+    crate_name: &str,
+    host_os: &str,
+    host_arch: &str,
+) -> Option<&'static str> {
+    if host_os != "windows"
+        && (matches!(
+            crate_name,
+            "windows" | "windows-sys" | "windows-targets" | "windows-core" | "windows-bindgen"
+            | "windows-implement" | "windows-interface" | "windows-result" | "windows-strings"
+            | "winapi" | "winapi-util" | "winapi-i686-pc-windows-gnu" | "winapi-x86_64-pc-windows-gnu"
+            | "winreg" | "schannel" | "miow" | "ntapi"
+        ) || crate_name.starts_with("windows_aarch64_")
+            || crate_name.starts_with("windows_i686_")
+            || crate_name.starts_with("windows_x86_64_"))
+    {
+        return Some("requires Windows");
+    }
+    if host_os != "redox" && matches!(crate_name, "redox_syscall" | "redox_users" | "libredox") {
+        return Some("requires Redox");
+    }
+    if host_os != "android" && matches!(crate_name, "android-activity" | "android_log-sys") {
+        return Some("requires Android");
+    }
+    if host_os != "fuchsia" && matches!(crate_name, "fuchsia-zircon" | "fuchsia-cprng") {
+        return Some("requires Fuchsia");
+    }
+    if host_os != "hermit" && crate_name == "hermit-abi" {
+        return Some("requires Hermit");
+    }
+    if host_arch != "wasm32"
+        && (matches!(
+            crate_name,
+            "wasm-bindgen" | "wasm-bindgen-futures" | "js-sys" | "web-sys" | "wasi" | "wasip2"
+        ) || crate_name.starts_with("gloo-"))
+    {
+        return Some("requires WebAssembly");
+    }
+    if host_os != "linux"
+        && matches!(
+            crate_name,
+            "io-uring" | "linux-raw-sys" | "inotify" | "inotify-sys" | "epoll" | "seccomp"
+            | "libseccomp" | "procfs" | "caps" | "netlink-sys" | "rtnetlink" | "udev"
+            | "libudev-sys" | "alsa-sys" | "x11" | "x11-dl" | "wayland-sys" | "wayland-client"
+            | "wayland-backend"
+        )
+    {
+        return Some("requires Linux host");
+    }
+    if host_os != "macos"
+        && matches!(
+            crate_name,
+            "core-foundation" | "core-foundation-sys" | "core-graphics" | "security-framework"
+            | "security-framework-sys" | "cocoa" | "metal" | "objc-sys"
+        )
+    {
+        return Some("requires macOS");
+    }
+    None
+}
+
+/// Check lowercase diagnostic text before matching incidental environment keywords.
+pub(super) fn has_compiler_error(lower: &str) -> bool {
+    lower.contains("error[e")
+        || lower.contains("internal compiler error")
+        || lower.contains("blaze ice")
+        || lower.contains("direct fast isel")
+        || lower.contains("direct(unsupportedop")
+        || lower.contains("scoperefusal")
+        || ((lower.contains("crates/blaze-") || lower.contains("crates\\blaze-"))
+            && (lower.contains("panic") || lower.contains("assertion")))
+}
+
+/// Require a named foreign platform in the macro itself. Notes and source paths
+/// mentioning a different OS are insufficient evidence to suppress compiler errors.
+pub(super) fn explicit_platform_error(lower: &str, host_os: &str) -> bool {
+    lower.lines().any(|line| {
+        let Some((_, message)) = line.split_once("compile_error!") else { return false };
+        let message = message.split(')').next().unwrap_or_default();
+        mentions_foreign_platform(message, host_os)
+    })
+}
+
+pub(super) fn mentions_foreign_platform(message: &str, host_os: &str) -> bool {
+    let mut foreign = false;
+    for platform in message.split(|c: char| !c.is_ascii_alphanumeric()) {
+        let os = match platform {
+            "darwin" => "macos",
+            "windows" | "linux" | "macos" | "android" | "fuchsia" | "hermit" | "redox"
+            | "ios" | "freebsd" | "openbsd" | "netbsd" | "solaris" => platform,
+            _ => continue,
+        };
+        if os == host_os {
+            return false;
+        }
+        foreign = true;
+    }
+    foreign
+}
+
+pub(super) fn is_diagnostic_note(line: &str) -> bool {
+    let message = line.strip_prefix('=').unwrap_or(line).trim_start();
+    message.starts_with("note:") || message.starts_with("help:")
+}
+
+pub(crate) fn classify_upstream_env_failure(
+    diagnostics: &str,
+    first_error: &str,
+    host_os: &str,
+    ref_rustc_failed: bool,
+) -> Option<String> {
+    if ref_rustc_failed {
+        return Some("reference rustc also rejected this crate".to_owned());
+    }
+    let lower = first_error.lines().next()?.trim().to_ascii_lowercase();
+    let transcript = diagnostics.to_ascii_lowercase();
+    if is_diagnostic_note(&lower)
+        || has_compiler_error(&lower) || has_compiler_error(&transcript)
+    {
+        return None;
+    }
+    if explicit_platform_error(&lower, host_os) || super::is_platform_skip(&lower, host_os) {
+        return Some("explicit diagnostic for another OS".to_owned());
+    }
+    let any = |patterns: &[&str]| patterns.iter().any(|s| lower.contains(*s));
+    if host_os != "linux" && any(&[
+        "epoll_create", "inotify_init", "io_uring_setup", "memfd_create", "signalfd", "timerfd",
+        "sys/epoll.h", "linux/io_uring.h",
+    ]) {
+        return Some("requires Linux system calls or headers".to_owned());
+    }
+    let network_error = |text: &str| [
+        "connection refused", "network is unreachable", "network unreachable",
+        "failed to lookup address", "dns error", "dns lookup failed",
+        "temporary failure in name resolution", "could not resolve host",
+    ].iter().any(|marker| text.contains(*marker));
+    // Stop before unrelated diagnostics or backtraces.
+    let payload_network_error = || {
+        let mut lines = transcript.lines().map(str::trim);
+        if lower.starts_with("test result: failed") {
+            // A bare failure message may not have been picked up as first_error.
+            if !lines.any(|line| line.starts_with("test ") && line.ends_with("... failed")) {
+                return false;
+            }
+        } else if !lower.starts_with("thread ")
+            || !lines.any(|line| line.contains("panicked at") && lower.starts_with(line))
+        {
+            return false;
+        }
+        lines.take(3).take_while(|line| {
+            !line.is_empty()
+                && !is_diagnostic_note(line)
+                && !["warning:", "error:", "thread ", "stack backtrace:", "test "]
+                    .iter().any(|prefix| line.starts_with(*prefix))
+        }).any(network_error)
+    };
+    if network_error(&lower) || payload_network_error() {
+        return Some("requires live network access".to_owned());
+    }
+    let missing = any(&[
+        "not found", "could not find", "no such file", "missing", "not installed", "cannot find",
+        "failed to execute", "failed to run command", "could not run", "unable to find",
+    ]);
+    if (lower.contains("pkg-config")
+        && (missing || any(&["failed", "exited with status", "error: pkg-config"])))
+        || (lower.contains("failed to run custom build command")
+            && lower.contains("could not find system library"))
+        || (lower.contains("cmake") && missing)
+        || (lower.contains("openssl") && missing && any(&["header", "openssl/", "include directory"]))
+    {
+        return Some("missing system library, headers or build tools".to_owned());
+    }
+    None
+}
+
+#[cfg(test)]
+#[test]
+fn network_panic_payload_stays_with_its_header() {
+    let header = "thread 'client' panicked at src/lib.rs:1:1";
+    let classify = |payload: &str| {
+        classify_upstream_env_failure(&format!("{header}\n{payload}"), header, "linux", false)
+    };
+    assert!(classify("connection refused").is_some());
+    assert!(classify("request failed:\n  connection refused").is_some());
+    assert!(classify("assertion failed\nnote: connection refused").is_none());
+    for note in ["note:", "= note:"] {
+        for start in [header, "test client ... FAILED"] {
+            let output = format!("{start}\n  {note} connection refused\ntest result: FAILED");
+            let first = super::extract_first_error(&output);
+            assert!(classify_upstream_env_failure(&output, &first, "linux", false).is_none());
+        }
+    }
+    assert!(classify("connection refused\nerror[E0308]: mismatched types").is_none());
 }
 
 /// Infers the earliest failing compilation layer from diagnostic output, status, and fail kind.
@@ -590,60 +944,207 @@ pub(crate) fn infer_fail_layer(
         {
             return PassLayer::L3Codegen;
         }
-        if lower.contains("test") || lower.contains("run") {
-            return PassLayer::L4TestParity;
-        }
+        // The watchdog starts with the command name, before any compilation.
+        // A "test" phase alone says nothing about whether tests actually ran.
     }
 
     match fail_kind {
         FailKind::ScopeRefusal { .. } => return PassLayer::L1ExpandResolve,
+        FailKind::TestFail { .. } => return PassLayer::L4TestParity,
+        FailKind::UpstreamEnvFail { .. } => return PassLayer::None,
         FailKind::FetchError { .. } => return PassLayer::L0ParseZir,
         FailKind::None | FailKind::CompileError { .. } | FailKind::IcePanic { .. }
+        | FailKind::StallHang { .. }
         | FailKind::SkippedPlatform | FailKind::BlockedBy { .. } | FailKind::PerfAnomaly { .. }
         | FailKind::RssAnomaly { .. } | FailKind::Timeout { .. } => {}
     }
 
-    let sample = if first_error.is_empty() { diagnostics } else { first_error };
-    let lower = sample.to_ascii_lowercase();
-    if lower.contains("expected ")
-        && (lower.contains("found `") || lower.contains("syntax") || lower.contains("parse"))
-        || lower.contains("blaze-zir")
-        || lower.contains("unexpected token")
-        || lower.contains("unclosed delimiter")
+    match classify_compiler_layer(None, kind, status, fail_kind, diagnostics, first_error) {
+        CompilerLayer::L0Parse => PassLayer::L0ParseZir,
+        CompilerLayer::L1ResolveExpand => PassLayer::L1ExpandResolve,
+        CompilerLayer::L2TypeckBorrow => PassLayer::L2CheckTypeckBorrow,
+        CompilerLayer::L3LirOpt | CompilerLayer::L4JitLower | CompilerLayer::L5LinkRun => PassLayer::L3Codegen,
+        CompilerLayer::L6TestFail => PassLayer::L4TestParity,
+        CompilerLayer::L7StallHang => PassLayer::target_for_kind(kind),
+        CompilerLayer::L8EnvSkip => PassLayer::None,
+    }
+}
+
+/// The fallback layer names the requested command. Only test output can
+/// distinguish a failed test from a failed attempt to compile its harness.
+pub(super) fn has_test_failure_evidence(diagnostics: &str, first_error: &str) -> bool {
+    let mut lower = super::strip_ansi(&format!("{first_error}\n{diagnostics}"));
+    lower.make_ascii_lowercase();
+    test_summary(&lower) || test_assertion(&lower)
+}
+
+fn test_summary(lower: &str) -> bool {
+    let mut failures = false;
+    for line in lower.lines().map(str::trim) {
+        if line.starts_with("test result: failed") {
+            return true;
+        }
+        failures |= line == "failures:";
+    }
+    failures && lower.contains("panicked at")
+}
+
+fn test_assertion(lower: &str) -> bool {
+    !has_compiler_error(lower)
+        && !lower.contains("failed to run custom build command")
+        && lower.lines().map(str::trim).any(|line| {
+            line.starts_with("assertion `left == right` failed")
+                || line.starts_with("assertion failed")
+                || (line.starts_with("thread ") && line.contains("panicked at")
+                    && line.contains(": assertion failed"))
+        })
+}
+
+pub(crate) fn classify_compiler_layer(
+    stage_hint: Option<PromotionStage>,
+    kind: Kind,
+    status: Status,
+    fail_kind: &FailKind,
+    diagnostics: &str,
+    first_error: &str,
+) -> CompilerLayer {
+    if status == Status::SkippedPlatform
+        || matches!(fail_kind, FailKind::SkippedPlatform | FailKind::UpstreamEnvFail { .. })
     {
-        return PassLayer::L0ParseZir;
+        return CompilerLayer::L8EnvSkip;
     }
-    if lower.contains("error[e04")
-        || lower.contains("failed to resolve")
-        || lower.contains("cannot find macro")
-        || lower.contains("unresolved import")
-        || lower.contains("blaze-expand")
-        || lower.contains("blaze-scope")
-        || lower.contains("proc-macro")
-        || lower.contains("proc macro")
+    if matches!(fail_kind, FailKind::StallHang { .. } | FailKind::Timeout { .. })
+        || (status == Status::Timeout && !matches!(fail_kind, FailKind::PerfAnomaly { .. }))
     {
-        return PassLayer::L1ExpandResolve;
+        return CompilerLayer::L7StallHang;
     }
-    if lower.contains("blaze-lir")
-        || lower.contains("blaze-emit")
-        || lower.contains("blaze-link")
-        || lower.contains("codegen")
-        || lower.contains("relocation")
-        || lower.contains("undefined symbol")
+    let phase = fail_kind.slowest_phase().unwrap_or_default();
+    let panic_site = if let FailKind::IcePanic { panic_site, .. } = fail_kind {
+        panic_site.as_str()
+    } else {
+        ""
+    };
+    let mut lower = super::strip_ansi(&format!("{first_error}\n{diagnostics}\n{phase}\n{panic_site}"));
+    lower.make_ascii_lowercase();
+    let any = |patterns: &[&str]| patterns.iter().any(|s| lower.contains(*s));
+    let word = |pattern: &str| lower.split(|c: char| !c.is_ascii_alphanumeric()).any(|s| s == pattern);
+    let testing = stage_hint.map_or(kind == Kind::Test, |s| s == PromotionStage::L3Test);
+    // A harness summary proves the test ran, even if its name mentions a backend.
+    if testing && (matches!(fail_kind, FailKind::TestFail { .. }) || test_summary(&lower)) {
+        return CompilerLayer::L6TestFail;
+    }
+    // A diagnostic code outranks backend names in paths, identifiers and notes.
+    if lower.contains("error[e04") {
+        return CompilerLayer::L1ResolveExpand;
+    }
+    if any(&["error[e02", "error[e03", "error[e05"]) {
+        return CompilerLayer::L2TypeckBorrow;
+    }
+    // Bare assertions can also come from a compiler backend.
+    if any(&[
+        "unsupportedop", "direct fast isel does not support", "blaze-jit", "jit_lower",
+        "unsupported lir op", "jit trap",
+        "cranelift", "blaze-emit",
+    ]) || word("isel") || phase == "jit" {
+        return CompilerLayer::L4JitLower;
+    }
+    if any(&[
+        "blaze-link", "undefined symbol", "undefined reference", "relocation",
+        "linker", "linking with", "ld.lld", "dyld:", "failed to load object", "failed to load symbol",
+    ]) || lower.lines().any(|line| {
+        line.contains("failed to load")
+            && ["dyld", "ld.so", "dlopen", "shared library", "dylib"]
+                .iter().any(|marker| line.contains(marker))
+    }) || lower.split_whitespace().any(|w| w.starts_with("ld:") || w.contains("/ld:"))
+        || word("lld") || phase == "link"
     {
-        return PassLayer::L3Codegen;
+        return CompilerLayer::L5LinkRun;
     }
-    if kind == Kind::Test
-        && (lower.contains("test result: failed")
-            || lower.contains("assertion `left == right` failed")
-            || lower.contains("assertion failed"))
+    if testing && test_assertion(&lower) {
+        return CompilerLayer::L6TestFail;
+    }
+    if any(&[
+        "blaze-zir", "blaze-parse", "unexpected token", "unclosed delimiter", "mismatched closing delimiter",
+        "unexpected closing delimiter", "syntax error", "parse error", "failed to parse",
+    ]) || (lower.contains("expected ") && lower.contains("found `") && !lower.contains("mismatched types"))
+        || matches!(phase, "parse" | "lex" | "zir")
     {
-        return PassLayer::L4TestParity;
+        return CompilerLayer::L0Parse;
     }
-    if status == Status::Timeout {
-        return PassLayer::target_for_kind(kind);
+    if matches!(fail_kind, FailKind::ScopeRefusal { .. }) || any(&[
+        "failed to resolve", "cannot find macro", "unresolved import", "blaze-expand",
+        "blaze-scope", "blaze-resolve", "proc-macro", "proc macro", "macro expansion",
+    ]) || matches!(phase, "expand" | "resolve" | "scope") {
+        return CompilerLayer::L1ResolveExpand;
     }
-    PassLayer::L2CheckTypeckBorrow
+    if any(&["blaze-lir", "codegen", "lir_opt", "optimization pass"]) || word("lir") || word("lto") {
+        return CompilerLayer::L3LirOpt;
+    }
+    if has_compiler_error(&lower)
+        || any(&["typeck", "blaze-ty", "borrow", "mismatched types", "type mismatch"])
+    {
+        return CompilerLayer::L2TypeckBorrow;
+    }
+    match stage_hint {
+        Some(PromotionStage::L1Check) => CompilerLayer::L2TypeckBorrow,
+        Some(PromotionStage::L2Build) => CompilerLayer::L3LirOpt,
+        Some(PromotionStage::L3Test) => CompilerLayer::L6TestFail,
+        None => match kind {
+            Kind::Check => CompilerLayer::L2TypeckBorrow,
+            Kind::Build => CompilerLayer::L3LirOpt,
+            Kind::Test => CompilerLayer::L6TestFail,
+        },
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn diagnostic_codes_outrank_backend_names() {
+    let failure = FailKind::CompileError { code: None, message_template: String::new() };
+    for (code, layer) in [
+        ("E0456", CompilerLayer::L1ResolveExpand),
+        ("E0277", CompilerLayer::L2TypeckBorrow),
+        ("E0308", CompilerLayer::L2TypeckBorrow),
+        ("E0502", CompilerLayer::L2TypeckBorrow),
+    ] {
+        let error = format!("error[{code}]: invalid `linker` in blaze-jit");
+        assert_eq!(
+            classify_compiler_layer(None, Kind::Build, Status::CompileErr, &failure, &error, ""),
+            layer,
+        );
+    }
+}
+
+pub(crate) fn suspected_compiler_crate(
+    layer: CompilerLayer,
+    diagnostics: &str,
+    first_error: &str,
+) -> String {
+    for text in [first_error, diagnostics] {
+        if let Some((_, rest)) = text
+            .split_once("crates/blaze-")
+            .or_else(|| text.split_once("crates\\blaze-"))
+        {
+            let name = rest
+                .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_'))
+                .next()
+                .unwrap_or_default();
+            if !name.is_empty() {
+                return format!("blaze-{name}");
+            }
+        }
+    }
+    match layer {
+        CompilerLayer::L0Parse => "blaze-zir",
+        CompilerLayer::L1ResolveExpand => "blaze-expand",
+        CompilerLayer::L2TypeckBorrow => "blaze-typeck",
+        CompilerLayer::L3LirOpt => "blaze-lir",
+        CompilerLayer::L4JitLower => "blaze-jit",
+        CompilerLayer::L5LinkRun => "blaze-link",
+        CompilerLayer::L6TestFail => "blaze-runtime",
+        CompilerLayer::L7StallHang => "blaze-scheduler",
+        CompilerLayer::L8EnvSkip => "env",
+    }.to_owned()
 }
 
 /// Persistent per-crate ledger record serialized as one compact JSONL line.
@@ -658,6 +1159,16 @@ pub(crate) struct LedgerEntry {
     pub(crate) blocked_by: Option<String>,
     pub(crate) repro_path: Option<String>,
     pub(crate) compiler_build_id: String,
+    pub(crate) blaze_binary_digest: String,
+    pub(crate) source_rev: Option<String>,
+    pub(crate) execution_profile: String,
+    pub(crate) compiler_layer: CompilerLayer,
+    pub(crate) suspected_compiler_crate: String,
+    pub(crate) promotion_outcome: Option<PromotionOutcome>,
+    pub(crate) root_failing_crate: Option<String>,
+    pub(crate) check_passed: bool,
+    pub(crate) build_passed: bool,
+    pub(crate) test_passed: bool,
     pub(crate) loc: u64,
     pub(crate) elapsed_ms: u64,
     pub(crate) peak_rss_kb: u64,
@@ -668,21 +1179,18 @@ pub(crate) struct LedgerEntry {
     pub(crate) signature: String,
 }
 
-impl LedgerEntry {
-    pub(crate) fn id(&self) -> String {
-        crate_id(&self.crate_name, &self.crate_version)
-    }
+/// The failed command is independent of where the diagnostic originated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StageEvidence {
+    pub(crate) pass_layer: PassLayer,
+    pub(crate) first_fail_layer: Option<PassLayer>,
+    pub(crate) check_passed: bool,
+    pub(crate) build_passed: bool,
+    pub(crate) test_passed: bool,
+}
 
-    pub(crate) fn passed_target(&self, target: PassLayer) -> bool {
-        self.pass_layer >= target
-            && !self.fail_kind.is_failure()
-            && self.blocked_by.is_none()
-    }
-
-    pub(crate) fn to_json_value(&self) -> Value {
-        let mut obj = json::map();
-        obj.put("crate_name", json::text(&self.crate_name));
-        obj.put("crate_version", json::text(&self.crate_version));
+impl StageEvidence {
+    pub(crate) fn write(self, obj: &mut Map) {
         obj.put("pass_layer", json::text(self.pass_layer.as_str()));
         obj.put(
             "first_fail_layer",
@@ -691,11 +1199,89 @@ impl LedgerEntry {
                 None => Value::Null,
             },
         );
+        obj.put("check_passed", json::of(&self.check_passed));
+        obj.put("build_passed", json::of(&self.build_passed));
+        obj.put("test_passed", json::of(&self.test_passed));
+    }
+
+    pub(crate) fn read(obj: &Map) -> Result<Self, String> {
+        let pass_raw = req_str(obj, "pass_layer")?;
+        let pass_layer = PassLayer::parse(&pass_raw)
+            .ok_or_else(|| format!("unknown pass_layer {pass_raw:?}"))?;
+        let first_fail_layer = match opt_str(obj, "first_fail_layer")? {
+            Some(raw) => Some(
+                PassLayer::parse(&raw)
+                    .ok_or_else(|| format!("unknown first_fail_layer {raw:?}"))?,
+            ),
+            None => None,
+        };
+        let passed = |key: &str, layer: PassLayer| match obj.get(key) {
+            None => Ok(pass_layer >= layer),
+            Some(_) => req_bool(obj, key),
+        };
+        Ok(Self {
+            pass_layer,
+            first_fail_layer,
+            check_passed: passed("check_passed", PassLayer::L2CheckTypeckBorrow)?,
+            build_passed: passed("build_passed", PassLayer::L3Codegen)?,
+            test_passed: passed("test_passed", PassLayer::L4TestParity)?,
+        })
+    }
+}
+
+impl LedgerEntry {
+    pub(crate) fn stages(&self) -> StageEvidence {
+        StageEvidence {
+            pass_layer: self.pass_layer,
+            first_fail_layer: self.first_fail_layer,
+            check_passed: self.check_passed,
+            build_passed: self.build_passed,
+            test_passed: self.test_passed,
+        }
+    }
+
+    pub(crate) fn id(&self) -> String {
+        crate_id(&self.crate_name, &self.crate_version)
+    }
+
+    pub(crate) fn passed_target(&self, target: PassLayer) -> bool {
+        self.pass_layer >= target
+            && self.fail_kind == FailKind::None
+            && self.blocked_by.is_none()
+    }
+
+    pub(crate) fn reusable_pass(&self, digest: &str, profile: &str, target: PassLayer) -> bool {
+        !digest.is_empty() && !profile.is_empty()
+            && self.blaze_binary_digest == digest
+            && self.execution_profile == profile
+            && self.passed_target(target)
+    }
+
+    /// A failed unit test or resource budget still leaves a usable library.
+    pub(crate) fn dep_build_ok(&self, target: PassLayer) -> bool {
+        self.check_passed && (target <= PassLayer::L2CheckTypeckBorrow || self.build_passed)
+    }
+
+    pub(crate) fn to_json_value(&self) -> Value {
+        let mut obj = json::map();
+        obj.put("crate_name", json::text(&self.crate_name));
+        obj.put("crate_version", json::text(&self.crate_version));
+        self.stages().write(&mut obj);
         obj.put("fail_kind", self.fail_kind.to_json_value());
         obj.put("cluster_id", json::of(&self.cluster_id));
         obj.put("blocked_by", json::of(&self.blocked_by));
         obj.put("repro_path", json::of(&self.repro_path));
         obj.put("compiler_build_id", json::text(&self.compiler_build_id));
+        obj.put("blaze_binary_digest", json::text(&self.blaze_binary_digest));
+        obj.put("source_rev", json::of(&self.source_rev));
+        obj.put("execution_profile", json::text(&self.execution_profile));
+        obj.put("compiler_layer", json::text(self.compiler_layer.as_str()));
+        obj.put("suspected_compiler_crate", json::text(&self.suspected_compiler_crate));
+        obj.put(
+            "promotion_outcome",
+            self.promotion_outcome.map_or(Value::Null, |o| json::text(o.as_str())),
+        );
+        obj.put("root_failing_crate", json::of(&self.root_failing_crate));
         obj.put("loc", json::of(&self.loc));
         obj.put("elapsed_ms", json::of(&self.elapsed_ms));
         obj.put("peak_rss_kb", json::of(&self.peak_rss_kb));
@@ -713,22 +1299,65 @@ impl LedgerEntry {
 
     pub(crate) fn from_json_line(line: &str) -> Result<LedgerEntry, String> {
         let val = json::parse(line).map_err(|e| format!("invalid JSON: {e}"))?;
+        Self::from_json_value(&val)
+    }
+
+    pub(crate) fn from_json_value(val: &Value) -> Result<Self, String> {
         let obj = val.as_map().ok_or_else(|| "ledger row must be a JSON object".to_owned())?;
-        let pass_raw = req_str(obj, "pass_layer")?;
-        let pass_layer = PassLayer::parse(&pass_raw)
-            .ok_or_else(|| format!("unknown pass_layer {pass_raw:?}"))?;
-        let first_fail_layer = match opt_str(obj, "first_fail_layer")? {
-            Some(raw) => Some(
-                PassLayer::parse(&raw)
-                    .ok_or_else(|| format!("unknown first_fail_layer {raw:?}"))?,
-            ),
-            None => None,
-        };
+        let StageEvidence {
+            pass_layer, first_fail_layer, check_passed, build_passed, test_passed,
+        } = StageEvidence::read(obj)?;
         let fail_kind_val = obj
             .get("fail_kind")
             .ok_or_else(|| "missing required field `fail_kind`".to_owned())?;
         let fail_kind = FailKind::from_json_value(fail_kind_val)?;
+        let first_error = req_str(obj, "first_error")?;
+        let signature = req_str(obj, "signature")?;
+        let compiler_layer = match opt_str(obj, "compiler_layer")? {
+            Some(raw) => CompilerLayer::parse(&raw)
+                .ok_or_else(|| format!("unknown compiler_layer {raw:?}"))?,
+            None => {
+                let stage = match first_fail_layer.unwrap_or(pass_layer) {
+                    PassLayer::L4TestParity => PromotionStage::L3Test,
+                    PassLayer::L3Codegen => PromotionStage::L2Build,
+                    PassLayer::None | PassLayer::L0ParseZir | PassLayer::L1ExpandResolve
+                    | PassLayer::L2CheckTypeckBorrow => PromotionStage::L1Check,
+                };
+                let kind = Kind::from_target(first_fail_layer.unwrap_or(pass_layer));
+                let status = if fail_kind == FailKind::None { Status::Ok } else { Status::CompileErr };
+                let inferred = classify_compiler_layer(
+                    Some(stage), kind, status, &fail_kind, &signature, &first_error,
+                );
+                // Legacy rows may only have a pass-layer boundary, without a diagnostic.
+                if inferred == CompilerLayer::L2TypeckBorrow {
+                    match first_fail_layer {
+                        Some(PassLayer::L0ParseZir) => CompilerLayer::L0Parse,
+                        Some(PassLayer::L1ExpandResolve) => CompilerLayer::L1ResolveExpand,
+                        None | Some(PassLayer::None | PassLayer::L2CheckTypeckBorrow
+                            | PassLayer::L3Codegen | PassLayer::L4TestParity) => inferred,
+                    }
+                } else {
+                    inferred
+                }
+            }
+        };
+        let suspect = opt_str(obj, "suspected_compiler_crate")?
+            .unwrap_or_else(|| suspected_compiler_crate(compiler_layer, &signature, &first_error));
+        let promotion_outcome = opt_str(obj, "promotion_outcome")?
+            .map(|raw| PromotionOutcome::parse(&raw)
+                .ok_or_else(|| format!("unknown promotion_outcome {raw:?}")))
+            .transpose()?;
         Ok(LedgerEntry {
+            blaze_binary_digest: opt_str(obj, "blaze_binary_digest")?.unwrap_or_default(),
+            source_rev: opt_str(obj, "source_rev")?,
+            execution_profile: opt_str(obj, "execution_profile")?.unwrap_or_default(),
+            compiler_layer,
+            suspected_compiler_crate: suspect,
+            promotion_outcome,
+            root_failing_crate: opt_str(obj, "root_failing_crate")?,
+            check_passed,
+            build_passed,
+            test_passed,
             crate_name: req_str(obj, "crate_name")?,
             crate_version: req_str(obj, "crate_version")?,
             pass_layer,
@@ -744,8 +1373,8 @@ impl LedgerEntry {
             fuel_used: req_u64(obj, "fuel_used")?,
             fuel_exhausted: req_bool(obj, "fuel_exhausted")?,
             slowest_phase: opt_str(obj, "slowest_phase")?,
-            first_error: req_str(obj, "first_error")?,
-            signature: req_str(obj, "signature")?,
+            first_error,
+            signature,
         })
     }
 }
@@ -837,7 +1466,14 @@ impl CorpusLedger {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(CorpusLedger::new()),
             Err(e) => return Err(format!("failed to read ledger {}: {e}", path.display())),
         };
-        let mut ledger = CorpusLedger::new();
+        Self::parse_jsonl(path, &text).map(|entries| Self { entries })
+    }
+
+    pub(crate) fn parse_jsonl(
+        path: &Path,
+        text: &str,
+    ) -> Result<BTreeMap<String, LedgerEntry>, String> {
+        let mut entries = BTreeMap::new();
         for (idx, raw) in text.lines().enumerate() {
             let line = raw.trim();
             if line.is_empty() {
@@ -845,9 +1481,9 @@ impl CorpusLedger {
             }
             let entry = LedgerEntry::from_json_line(line)
                 .map_err(|e| format!("{}:{}: {e}", path.display(), idx.saturating_add(1)))?;
-            ledger.upsert(entry);
+            entries.insert(entry.id(), entry);
         }
-        Ok(ledger)
+        Ok(entries)
     }
 
     pub(crate) fn append_jsonl(path: &Path, entry: &LedgerEntry) -> Result<(), String> {
@@ -884,6 +1520,8 @@ impl CorpusLedger {
         &self,
         crate_ids: &[String],
         mode: &IterationMode,
+        digest: &str,
+        profiles: &BTreeMap<String, String>,
         target_layer: PassLayer,
         dep_graph: &DepGraph,
         repro_dir: Option<&Path>,
@@ -925,7 +1563,9 @@ impl CorpusLedger {
                 let mut to_run = Vec::new();
                 let mut skipped_passing = Vec::new();
                 for id in crate_ids {
-                    if self.entries.get(id).is_some_and(|e| e.passed_target(target_layer)) {
+                    if self.entries.get(id).is_some_and(|e| {
+                        profiles.get(id).is_some_and(|profile| e.reusable_pass(digest, profile, target_layer))
+                    }) {
                         skipped_passing.push(id.clone());
                     } else {
                         to_run.push(id.clone());
@@ -948,9 +1588,9 @@ impl CorpusLedger {
                 if let Some(dir) = repro_dir {
                     let single_file = dir.join(format!("{target_cluster}.rs"));
                     let multi_dir = dir.join(target_cluster);
-                    if single_file.is_file() {
+                    if !single_file.is_symlink() && single_file.is_file() {
                         repro_files.insert(single_file);
-                    } else if multi_dir.is_dir() && multi_dir.join("Cargo.toml").is_file() {
+                    } else if !multi_dir.is_symlink() && multi_dir.is_dir() && multi_dir.join("Cargo.toml").is_file() {
                         repro_files.insert(multi_dir);
                     }
                 }
@@ -963,7 +1603,10 @@ impl CorpusLedger {
                     if entry.cluster_id.as_deref() == Some(target_cluster.as_str()) {
                         if let Some(rp) = &entry.repro_path {
                             let p = PathBuf::from(rp);
-                            if !repro_files.contains(&p) && (p.is_file() || p.join("Cargo.toml").is_file()) {
+                            if repro_dir.is_some_and(|dir| p.parent() == Some(dir))
+                                && !p.is_symlink()
+                                && (p.is_file() || p.join("Cargo.toml").is_file())
+                            {
                                 repro_files.insert(p);
                             }
                         }
@@ -995,7 +1638,10 @@ impl CorpusLedger {
                 for id in crate_ids {
                     if selected.contains(id) {
                         to_run.push(id.clone());
-                    } else if self.entries.get(id).is_some_and(|e| e.passed_target(target_layer)) {
+                    } else if self.entries.get(id).is_some_and(|e| {
+                        profiles.get(id).is_some_and(|profile| e.reusable_pass(digest, profile, target_layer))
+                    }) {
+                        // Prerequisites only. Cluster reporting counts just the selected `to_run`.
                         skipped_passing.push(id.clone());
                     } else {
                         skipped_out_of_cluster.push(id.clone());

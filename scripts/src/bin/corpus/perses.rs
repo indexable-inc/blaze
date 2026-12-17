@@ -75,11 +75,16 @@ impl ShrinkTarget {
         }
     }
 
-    pub(crate) fn matches<P: ShrinkPolicy, F>(&self, verdict: &OracleVerdict<F>) -> bool {
-        if !verdict.reproduced {
+    fn accepts<P: ShrinkPolicy, F>(
+        &self,
+        verdict: &OracleVerdict<F>,
+        active_deps: &[String],
+    ) -> bool {
+        if !verdict.reproduced || verdict.valid_rust == Some(false) {
             return false;
         }
-        if self.require_valid_rust && verdict.valid_rust != Some(true) {
+        // Dependency pruning can make a previously uncheckable crate standalone.
+        if self.require_valid_rust && active_deps.is_empty() && verdict.valid_rust.is_none() {
             return false;
         }
         if P::ALLOW_DIFFERENT_FAILURE_FINGERPRINT {
@@ -147,6 +152,23 @@ pub(crate) struct ReproHeaderMeta {
     pub(crate) blast_radius: usize,
     pub(crate) direct_failures: usize,
     pub(crate) transitive_blocked: usize,
+}
+
+/// Corpus-specific replay metadata. Smith's differential repros have no manifest or stage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ReproReplay<'a> {
+    pub(crate) stage: &'a str,
+    pub(crate) edition: &'a str,
+    pub(crate) target: &'a str,
+}
+
+impl ReproReplay<'_> {
+    pub(super) fn header(self, comment: &str) -> String {
+        format!(
+            "{comment} stage: {}\n{comment} edition: {}\n{comment} target: {}\n\n",
+            self.stage, self.edition, self.target,
+        )
+    }
 }
 
 /// Extracted `ZIR` item span metadata used by Perses passes.
@@ -437,7 +459,7 @@ pub(crate) fn shrink_crate_with_policy<O: ShrinkOracle, P: ShrinkPolicy>(
     let mut last_elapsed_ms = initial.elapsed_ms;
     let mut last_fuel_used = initial.fuel_used;
     let mut last_peak_rss_kb = initial.peak_rss_kb;
-    if !target.matches::<P, _>(&initial) {
+    if !target.accepts::<P, _>(&initial, &cur_deps) {
         return ShrinkReport {
             entry_file: entry_file.to_owned(),
             files: cur_files,
@@ -479,7 +501,7 @@ pub(crate) fn shrink_crate_with_policy<O: ShrinkOracle, P: ShrinkPolicy>(
         }
         let verdict = oracle.test_crate(cand_files, cand_deps);
         oracle_calls = oracle_calls.saturating_add(1);
-        if target.matches::<P, _>(&verdict) {
+        if target.accepts::<P, _>(&verdict, cand_deps) {
             last_cluster_id = verdict.cluster_id;
             last_fail_kind = verdict.fail_kind;
             last_elapsed_ms = verdict.elapsed_ms;
@@ -1257,14 +1279,25 @@ pub(crate) fn format_minimized_repro<F>(report: &ShrinkReport<F>, meta: &ReproHe
     out
 }
 
-/// Persists a winning minimized repro under `<repro_dir>/<cluster_id>.rs` when standalone
-/// (single file, zero dependencies), or under `<repro_dir>/<cluster_id>/` preserving `Cargo.toml`
-/// and all surviving source files when multiple files or dependencies remain required.
+// Standalone replay synthesizes a package with a new name and version, and
+// writes only src/lib.rs or src/main.rs. Preserve other paths and manifest settings.
+fn standalone_replay<F>(report: &ShrinkReport<F>, manifest: &str, replay: ReproReplay<'_>) -> bool {
+    matches!((report.entry_file.as_str(), replay.target), ("src/lib.rs", "lib") | ("src/main.rs", "bin"))
+        && !report.source.contains("CARGO_")
+        && manifest.lines().all(|raw| {
+            let line = raw.split('#').next().unwrap_or_default().trim();
+            line.is_empty() || line == "[package]" || line.split_once('=').is_some_and(|(key, _)| {
+                matches!(key.trim().trim_matches(['"', '\'']), "name" | "version" | "edition")
+            })
+        })
+}
+
+/// Save a standalone repro as `<cluster_id>.rs`, otherwise preserve the project tree.
 pub(crate) fn write_minimized_repro<F>(
     repro_dir: &Path,
     report: &ShrinkReport<F>,
     meta: &ReproHeaderMeta,
-    filtered_manifest: Option<&str>,
+    project: Option<(&str, ReproReplay<'_>)>,
 ) -> Result<PathBuf, String> {
     let cluster = Path::new(&meta.cluster_id);
     if cluster.file_name() != Some(cluster.as_os_str()) {
@@ -1272,14 +1305,36 @@ pub(crate) fn write_minimized_repro<F>(
     }
     std::fs::create_dir_all(repro_dir)
         .map_err(|e| format!("create repro dir {}: {e}", repro_dir.display()))?;
-    let entry_contents = format_minimized_repro(report, meta);
-    if report.files.len() == 1 && report.active_deps.is_empty() {
-        let path = repro_dir.join(format!("{}.rs", meta.cluster_id));
+    let mut entry_contents = format_minimized_repro(report, meta);
+    if let Some((_, replay)) = project {
+        entry_contents.insert_str(0, &replay.header("//"));
+    }
+    let path = repro_dir.join(format!("{}.rs", meta.cluster_id));
+    let dir = repro_dir.join(cluster);
+    // Both formats replace each other. Hold one lock through stale-artifact
+    // removal, including early returns. File::drop releases the lock. Keep the
+    // sidecar so queued and new writers always lock the same inode.
+    let lock_path = repro_dir.join(format!(".{}.publish.lock", meta.cluster_id));
+    let publication = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+        .map_err(|e| format!("open repro lock {}: {e}", lock_path.display()))?;
+    publication.lock().map_err(|e| format!("lock repro {}: {e}", lock_path.display()))?;
+    let remove_tree = || match std::fs::remove_dir_all(&dir) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("remove stale repro tree {}: {e}", dir.display())),
+    };
+    if report.files.len() == 1 && report.active_deps.is_empty()
+        && project.is_none_or(|(manifest, replay)| standalone_replay(report, manifest, replay))
+    {
         super::atomic::write(&path, entry_contents.as_bytes())
             .map_err(|e| format!("write minimized repro {}: {e}", path.display()))?;
+        remove_tree()?;
         return Ok(path);
     }
-    let dir = repro_dir.join(&meta.cluster_id);
     // Reject existing symlinks before descending into any archive-derived subdirectory.
     let ensure_dir = |path: &Path| -> Result<(), String> {
         match std::fs::create_dir(path) {
@@ -1295,29 +1350,114 @@ pub(crate) fn write_minimized_repro<F>(
             Err(e) => Err(format!("create {}: {e}", path.display())),
         }
     };
-    ensure_dir(&dir)?;
-    if let Some(manifest) = filtered_manifest {
-        super::atomic::write(&dir.join("Cargo.toml"), manifest.as_bytes())
-            .map_err(|e| format!("write repro Cargo.toml in {}: {e}", dir.display()))?;
-    }
-    for (rel, content) in &report.files {
-        let mut dest = dir.clone();
-        let mut parts = Path::new(rel).components().peekable();
-        if parts.peek().is_none() {
-            return Err("empty repro file path".to_owned());
+    // Validate every path before replacing the previous tree. Reusing it could
+    // silently retain modules or a manifest pruned by this run.
+    for rel in report.files.keys() {
+        if rel.is_empty()
+            || !Path::new(rel).components().all(|p| matches!(p, std::path::Component::Normal(_)))
+        {
+            return Err(format!("invalid repro file path {rel:?}"));
         }
-        while let Some(component) = parts.next() {
-            let std::path::Component::Normal(part) = component else {
-                return Err(format!("invalid repro file path {rel:?}"));
-            };
-            dest.push(part);
-            if parts.peek().is_some() {
-                ensure_dir(&dest)?;
+    }
+    let staging = repro_dir.join(format!(".{}.publish", meta.cluster_id));
+    replace_repro_tree(&dir, &staging, |tree| {
+        if let Some((manifest, replay)) = project {
+            let manifest = replay.header("#") + manifest;
+            super::atomic::write(&tree.join("Cargo.toml"), manifest.as_bytes())
+                .map_err(|e| format!("write repro Cargo.toml in {}: {e}", tree.display()))?;
+        }
+        for (rel, content) in &report.files {
+            let mut dest = tree.to_path_buf();
+            let mut parts = Path::new(rel).iter().peekable();
+            while let Some(part) = parts.next() {
+                dest.push(part);
+                if parts.peek().is_some() {
+                    ensure_dir(&dest)?;
+                }
             }
+            let body = if rel == &report.entry_file { &entry_contents } else { content };
+            super::atomic::write(&dest, body.as_bytes())
+                .map_err(|e| format!("write repro file {}: {e}", dest.display()))?;
         }
-        let body = if rel == &report.entry_file { entry_contents.as_str() } else { content.as_str() };
-        super::atomic::write(&dest, body.as_bytes())
-            .map_err(|e| format!("write repro file {}: {e}", dest.display()))?;
+        Ok(())
+    })?;
+    match std::fs::remove_file(&path) {
+        Ok(()) => Ok(dir),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(dir),
+        Err(e) => Err(format!("remove stale repro file {}: {e}", path.display())),
     }
-    Ok(dir)
+}
+
+/// Exclusively claim a sibling so both renames stay on one filesystem and a
+/// previous interrupted publication (possibly holding the only backup) is never reused.
+fn replace_repro_tree(
+    dir: &Path,
+    staging: &Path,
+    populate: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<(), String> {
+    use std::{fs, io::ErrorKind};
+
+    fs::create_dir(staging).map_err(|e| format!("create {}: {e}", staging.display()))?;
+    let tree = staging.join("new");
+    let backup = staging.join("old");
+    let prepare = || {
+        fs::create_dir(&tree).map_err(|e| format!("create {}: {e}", tree.display()))?;
+        populate(&tree)?;
+        match fs::symlink_metadata(dir) {
+            Ok(meta) if meta.is_dir() => fs::rename(dir, &backup)
+                .map(|()| Some(backup))
+                .map_err(|e| format!("back up {}: {e}", dir.display())),
+            Ok(_) => Err(format!("expected a repro directory at {}", dir.display())),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!("stat {}: {e}", dir.display())),
+        }
+    };
+    let result = match prepare() {
+        Err(e) => Err(e),
+        Ok(previous) => match fs::rename(&tree, dir) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                let error = format!("publish {}: {e}", dir.display());
+                if let Some(old) = previous
+                    && let Err(restore) = fs::rename(&old, dir)
+                {
+                    // Keep the backup for manual recovery.
+                    return Err(format!("{error}; restore from {} failed: {restore}", old.display()));
+                }
+                Err(error)
+            }
+        },
+    };
+    if let Err(e) = fs::remove_dir_all(staging) {
+        let cleanup = format!("clean up {}: {e}", staging.display());
+        return Err(match result {
+            Ok(()) => cleanup,
+            Err(error) => format!("{error}; {cleanup}"),
+        });
+    }
+    result
+}
+
+#[cfg(test)]
+#[test]
+fn failed_repro_publication_preserves_previous_tree() -> std::io::Result<()> {
+    let tmp = blaze_script::TempDir::new("repro-publication-")?;
+    let dir = tmp.path().join("fixture");
+    let staging = tmp.path().join(".fixture.publish");
+    std::fs::create_dir(&dir)?;
+    std::fs::write(dir.join("lib.rs"), "original")?;
+    let failed = replace_repro_tree(&dir, &staging, |tree| {
+        std::fs::write(tree.join("lib.rs"), "partial").map_err(|e| e.to_string())?;
+        Err("injected write failure".to_owned())
+    });
+    assert_eq!(failed, Err("injected write failure".to_owned()));
+    assert_eq!(std::fs::read_to_string(dir.join("lib.rs"))?, "original");
+    // Remove the staged directory immediately before rename to force rollback.
+    let failed = replace_repro_tree(&dir, &staging, |tree| {
+        std::fs::remove_dir(tree).map_err(|e| e.to_string())
+    });
+    assert!(failed.is_err());
+    assert_eq!(std::fs::read_to_string(dir.join("lib.rs"))?, "original");
+    assert!(!staging.exists());
+    Ok(())
 }
