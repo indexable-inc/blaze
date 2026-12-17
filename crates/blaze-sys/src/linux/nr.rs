@@ -57,6 +57,7 @@
 //! replaces libc::SYS_copy_file_range: nr::COPY_FILE_RANGE; replaces libc::syscall(libc::SYS_copy_file_range) by linux::copy_file_range
 //! replaces libc::SYS_ioctl: nr::IOCTL; replaces libc::syscall(libc::SYS_ioctl) by linux::fdctl::ioctl (typed forms: linux::fdctl::fionbio, linux::ficlone, linux::ficlonerange, linux::window_size, linux::is_terminal)
 //! replaces libc::SYS_mmap: nr::MMAP; replaces libc::syscall(libc::SYS_mmap) by linux::mmap
+//! replaces libc::SYS_mremap: nr::MREMAP; fixed equal-size moves by linux::mremap_fixed
 //! replaces libc::SYS_munmap: nr::MUNMAP; replaces libc::syscall(libc::SYS_munmap) by linux::munmap
 //! replaces libc::SYS_madvise: nr::MADVISE; replaces libc::syscall(libc::SYS_madvise) by linux::madvise
 //! replaces libc::SYS_mprotect: nr::MPROTECT; replaces libc::syscall(libc::SYS_mprotect) by linux::mprotect
@@ -187,6 +188,7 @@ numbers! {
     GETDENTS64          = 217,    61;
     IOCTL               = 16,     29;
     MMAP                = 9,      222;
+    MREMAP              = 25,     216;
     MUNMAP              = 11,     215;
     MADVISE             = 28,     233;
     MPROTECT            = 10,     226;

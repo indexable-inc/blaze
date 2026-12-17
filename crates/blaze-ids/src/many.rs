@@ -78,7 +78,7 @@ pub(crate) fn of_many_in<A: Allocator + Clone>(
     out
 }
 
-/// [`of_many_in`] by the backend `L`, into `out`, cleared first, working in `scratch`: a warm
+/// [`of_many_in`] by the backend `L`, replacing `out`, working in `scratch`: a warm
 /// call whose `out` and `scratch` have the room allocates nothing.
 pub(crate) fn of_many_into<L: Leading, A: Allocator, B: Allocator + Clone>(
     key: &ContextKey,
@@ -86,21 +86,14 @@ pub(crate) fn of_many_into<L: Leading, A: Allocator, B: Allocator + Clone>(
     out: &mut blaze_own::Vec<ContentId, A>,
     scratch: &mut ManyScratch<B>,
 ) {
-    out.clear();
-    out.resize(inputs.len(), ContentId::default());
-    // Limit each CSR's positions and prefix sums to its u32 index space.
-    let limit = u32::MAX as usize;
-    for (batch, slots) in inputs.chunks(limit).zip(out.chunks_mut(limit)) {
-        hash_into::<L, B>(key, batch, slots, scratch);
+    // Beyond the CSR's u32 positions and prefix sums, use the stack-only lane path.
+    // A later batch must not need to grow scratch after earlier output was written.
+    if inputs.is_empty() || inputs.len() > u32::MAX as usize {
+        out.resize(inputs.len(), ContentId::default());
+        crate::each::each_under(key, inputs, out.as_mut_slice()).expect("one slot per input");
+        return;
     }
-}
-
-fn hash_into<L: Leading, B: Allocator + Clone>(
-    key: &ContextKey,
-    inputs: &[&[u8]],
-    out: &mut [ContentId],
-    scratch: &mut ManyScratch<B>,
-) {
+    crate::hashed_many(inputs);
     let words = words_of(key);
     let ManyScratch { groups, cursors, cvs } = scratch;
     groups.rebuild(
@@ -112,6 +105,12 @@ fn hash_into<L: Leading, B: Allocator + Clone>(
             .map(|(at, input)| (leading(input.len()) as u32, at as u32)),
         cursors,
     );
+    // Only groups with leading blocks need chaining values. Reserve the largest
+    // before changing the caller's output, then reuse that space for every group.
+    let largest = (1..groups.rows()).map(|group| groups.row(group).len()).max().unwrap_or(0);
+    cvs.clear();
+    cvs.reserve(largest);
+    out.resize(inputs.len(), ContentId::default());
     for (slot, input) in out.iter_mut().zip(inputs) {
         if input.len() > CHUNK_LEN {
             *slot = ContentId(L::long(key, input));
@@ -276,7 +275,7 @@ fn leading_lanes_of<const N: usize>(
         for block in 0..blocks {
             let mut rows = [[0; 16]; N];
             for (row, lane) in rows.iter_mut().zip(&mut lanes) {
-                if let Some((bytes, rest)) = lane.split_first_chunk::<BLOCK_LEN>() {
+                if let Some((bytes, rest)) = crate::split_prefix::<BLOCK_LEN>(*lane) {
                     *row = block_words(bytes);
                     *lane = rest;
                 }

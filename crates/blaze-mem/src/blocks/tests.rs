@@ -43,13 +43,13 @@ fn live_blocks(tape: &Tape) {
         let mut block = take(bytes, align, if zeroed { Fill::Zeroed } else { Fill::Any }, Tag::Other)
             .expect("a block");
         assert!(block.len() >= bytes && block.len() >= SMALLEST);
-        assert_eq!(block.as_ptr().addr().get() % align, 0, "aligned to {align}");
+        assert_eq!(block.as_ptr().as_ptr() as usize % align, 0, "aligned to {align}");
         if zeroed {
             assert!(bytes_of(&block).iter().all(|&byte| byte == 0), "a zeroed block of {bytes}");
         }
-        let start = block.as_ptr().addr().get();
+        let start = block.as_ptr().as_ptr() as usize;
         for (other, _, _) in &live {
-            let other_start = other.as_ptr().addr().get();
+            let other_start = other.as_ptr().as_ptr() as usize;
             assert!(
                 start + block.len() <= other_start || other_start + other.len() <= start,
                 "blocks overlap"
@@ -182,7 +182,7 @@ fn a_slice_of_over_aligned_values_is_aligned() {
     #[repr(align(128))]
     struct Line(u8);
     let slice = Slice::new_with(5, Tag::Other, |at| Line(at as u8)).expect("a slice");
-    assert_eq!(slice.as_ptr().addr() % 128, 0);
+    assert_eq!(slice.as_ptr() as usize % 128, 0);
     assert_eq!(slice[4].0, 4);
     let empty = Slice::new_with(0, Tag::Other, |at| Line(at as u8)).expect("an empty slice");
     assert!(empty.is_empty());
@@ -265,7 +265,7 @@ fn kept_values_keep_their_bytes_count_to_their_tag_and_skip_the_global_heap() {
 #[cfg(target_os = "linux")]
 fn resident_pages(at: NonNull<u8>, len: usize) -> usize {
     let page = crate::os::page_size();
-    assert!(at.addr().get() % page == 0 && len % page == 0, "whole pages");
+    assert!(at.as_ptr() as usize % page == 0 && len % page == 0, "whole pages");
     let mut flags = vec![0u8; len / page];
     // SAFETY: the range is mapped (a committed part of a class's region) and `flags` has a
     // byte per page.
@@ -363,7 +363,7 @@ fn a_small_class_past_its_keep_gives_whole_pages_back() {
         .collect();
     assert_eq!(class.carved() as usize, count, "every take was a block given back");
     let mut starts: Vec<usize> =
-        again.iter().map(|block| block.as_ptr().addr().get()).collect();
+        again.iter().map(|block| block.as_ptr().as_ptr() as usize).collect();
     starts.sort_unstable();
     starts.dedup();
     assert_eq!(starts.len(), count, "each block once");

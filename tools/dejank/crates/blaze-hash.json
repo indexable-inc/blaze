@@ -122,6 +122,7 @@
     "FixedState seed-0 determinism, FNV-1a and SipHash streaming/one-shot LE equivalence, Blake3Hasher scalar LE normalization, DigestState LE extraction, KeyHasher first-word LE identity hashing, and #![no_std] / shared feature gating were source-verified clean (H74).",
     "Miri-grade unsafe audit (H135): 176 unsafe sites audited across 23 files, 13 net eliminated (176 -> 163), shard/entry unwind guards hardened in cap.rs/raw.rs, and epoch-guard lifetime coupling tightened in shared.rs.",
     "Stage-0, allow, alignment/capacity, narrowing-cast, and panic-free sweep (H186): 15 files hardened (3 production allows removed, 0 finite-enum wildcards, 15 alignment/capacity fixes, 19 narrowing casts, 14 expect/unreachable sites, 68 indexed accesses); zero open P0/P1 defects.",
-    "H254 static audit found no broken callers of #4086, which preserved hash signatures. Replaced eight div_ceil calls and one is_none_or. Other requested Stage-0 patterns clear. Reviewed shard bounds, acquire/release publication and locking. No new ordering issue or D180/libSystem change."
+    "H254 static audit found no broken callers of #4086, which preserved hash signatures. Replaced eight div_ceil calls and one is_none_or. Other requested Stage-0 patterns clear. Reviewed shard bounds, acquire/release publication and locking. No new ordering issue or D180/libSystem change.",
+    "H269 static audit. Replaced slice chunk splits for Stage-0. Ordered maps defer index replacement until dense growth succeeds. Shared constructors guard shards through reservation. Shared writes reserve retirement storage before unlinking entries or publishing replacement tables. D180 and the 89-row libSystem ratchet unchanged. Compilation, tests and linked parity unchecked."
   ]
 }

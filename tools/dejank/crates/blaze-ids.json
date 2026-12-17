@@ -71,6 +71,7 @@
     "Miri-grade unsafe audit (H135): all 12 unsafe sites across 20 files verified sound with tightened SAFETY proofs in many.rs; zero soundness defects.",
     "Stage-0, narrowing-cast, and panic-free sweep (H186): 11 files hardened (4 Stage-0 fixes, 0 finite-enum wildcards, 12 narrowing casts, 16 panic sites, 65 indexed accesses); zero open P0/P1 defects.",
     "H224 static ARM64 audit found no ordering defects or requested Stage-0 traps. Once publishes chunks, slots and domain keys. Swiss control words and levels pair release with acquire across insertion and growth. Relaxed shard counts publish no data, and the bitmap fast path explicitly permits a relaxed read.",
-    "H254 static audit found no #4086 source changes or broken callers. Replaced four div_ceil calls, one is_none_or and twelve as_chunks calls. Other requested Stage-0 patterns clear. Checked BLAKE3 lane bounds, CRC byte order and tails, and slot publication. No new ordering issue or D180/libSystem change."
+    "H254 static audit found no #4086 source changes or broken callers. Replaced four div_ceil calls, one is_none_or and twelve as_chunks calls. Other requested Stage-0 patterns clear. Checked BLAKE3 lane bounds, CRC byte order and tails, and slot publication. No new ordering issue or D180/libSystem change.",
+    "H269 static audit. Replaced split_first_chunk and pointer addr for Stage-0. Interning advances the index after slot publication. Fuse encoding reserves the full record, bit ranges check capacity and batch hashing reserves scratch before output changes. D180 and the 89-row libSystem ratchet unchanged. Compilation, tests and linked parity unchecked."
   ]
 }

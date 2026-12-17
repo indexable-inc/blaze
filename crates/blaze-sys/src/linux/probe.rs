@@ -843,11 +843,14 @@ impl Completion {
     /// No completion: the room's filler.
     pub(super) const NONE: Completion = Completion { user_data: 0, res: 0 };
 
-    /// The errno a negative result names.
+    /// Sign-extend the CQE so only Linux's negated errno range names an error.
     #[blaze::noalloc]
     #[blaze::nopanic]
-    pub(super) fn errno(self) -> Errno {
-        Errno::from_raw(u16::try_from(self.res.unsigned_abs()).unwrap_or(u16::MAX))
+    pub(super) fn answer(self) -> Answer {
+        match raw::check(self.res as isize as usize) {
+            Ok(value) => Answer::Value(value),
+            Err(errno) => Answer::Errno(errno),
+        }
     }
 }
 
@@ -1264,7 +1267,7 @@ fn probe_ring_futex(ring: &RingFacts) -> Result<RingFutex, ProbeError> {
     // The wait must be queued: a completion already posted is a request that ended at once.
     if probe.completions(&mut room) > 0 {
         let [first, ..] = room;
-        return Err(failed(Answer::Errno(first.errno())));
+        return Err(failed(first.answer()));
     }
     let hashed = match ensure_private_hash() {
         Ok(step) => Some(step),
@@ -1294,7 +1297,7 @@ fn probe_ring_futex(ring: &RingFacts) -> Result<RingFutex, ProbeError> {
         }
         match found {
             Some(ended) if ended.res == 0 => {}
-            Some(ended) => return Err(failed(Answer::Errno(ended.errno()))),
+            Some(ended) => return Err(failed(ended.answer())),
             None => return Err(failed(Answer::Errno(super::ETIME))),
         }
     } else {

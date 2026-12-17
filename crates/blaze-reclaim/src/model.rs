@@ -5,7 +5,7 @@
 //! reclaim promises is one-sided (a grace may pass later than it could, never earlier), so these
 //! check it with asserts and the race check rather than a sequential model.
 
-use std::{mem::ManuallyDrop, ptr, sync::Arc};
+use std::{mem::ManuallyDrop, sync::Arc};
 
 use blaze_check::{cell::UnsafeCell, hint, model, sync::lot::Mutex, thread};
 
@@ -128,9 +128,9 @@ fn meet(entered: Arc<AtomicU32>) -> impl FnOnce() -> usize + Send + 'static {
         while entered.load(Ordering::Acquire) < 2 {
             hint::spin_loop();
         }
-        let slot = LOCAL.with(|local| local.slot.get()).map(ptr::from_ref);
+        let slot = LOCAL.with(|local| local.slot.get());
         drop(guard);
-        slot.expect("a thread in a task has a slot").addr()
+        slot.expect("a thread in a task has a slot") as *const super::Slot as usize
     }
 }
 

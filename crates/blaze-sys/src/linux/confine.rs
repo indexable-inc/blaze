@@ -533,7 +533,7 @@ fn bring_up_loopback() -> Result<(), TestConfineError> {
     // SAFETY: the socket ioctl copies in a 40-byte ifreq. Its name is NUL-terminated
     // and the 24-byte union is fully initialized with flags in the first two bytes.
     raw::check(unsafe {
-        raw::syscall3(IOCTL, super::fs::arg(fd.fd()), SIOCSIFFLAGS, core::ptr::from_ref(&ifr).expose_provenance())
+        raw::syscall3(IOCTL, super::fs::arg(fd.fd()), SIOCSIFFLAGS, core::ptr::from_ref(&ifr) as usize)
     })
     .map_err(TestConfineError::Loopback)?;
     Ok(())
@@ -558,7 +558,7 @@ fn open_tree_clone(which: &'static str, path: &CStr) -> Result<OwnedFd, TestConf
         raw::syscall3(
             OPEN_TREE,
             super::fs::arg(CWD),
-            path.as_ptr().expose_provenance(),
+            path.as_ptr() as usize,
             OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC,
         )
     })
@@ -574,9 +574,9 @@ fn move_mount_empty(which: &'static str, tree: &OwnedFd, target: &CStr) -> Resul
         raw::syscall5(
             MOVE_MOUNT,
             super::fs::arg(tree.fd()),
-            c"".as_ptr().expose_provenance(),
+            c"".as_ptr() as usize,
             super::fs::arg(CWD),
-            target.as_ptr().expose_provenance(),
+            target.as_ptr() as usize,
             MOVE_MOUNT_F_EMPTY_PATH,
         )
     })
@@ -597,9 +597,9 @@ fn mount_setattr_ro(which: &'static str, path: &CStr, recursive: bool) -> Result
         raw::syscall5(
             MOUNT_SETATTR,
             super::fs::arg(CWD),
-            path.as_ptr().expose_provenance(),
+            path.as_ptr() as usize,
             flags,
-            core::ptr::from_ref(&attr).expose_provenance(),
+            core::ptr::from_ref(&attr) as usize,
             core::mem::size_of::<MountAttr>(),
         )
     })
@@ -713,7 +713,7 @@ fn drop_all_capabilities() -> Result<(), TestConfineError> {
     // SAFETY: capset may write the supported version back into the exclusive
     // header. Version 3 reads two triples of u32 from data and keeps no pointers.
     raw::check(unsafe {
-        raw::syscall2(CAPSET, core::ptr::from_mut(&mut hdr).expose_provenance(), data.as_ptr().expose_provenance())
+        raw::syscall2(CAPSET, core::ptr::from_mut(&mut hdr) as usize, data.as_ptr() as usize)
     })
     .map_err(TestConfineError::CapDrop)?;
     Ok(())

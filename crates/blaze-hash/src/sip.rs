@@ -203,8 +203,8 @@ impl Hasher for SipHasher {
             compress::<1>(&mut self.v, self.tail);
             rest = suffix;
         }
-        while let Some((chunk, tail)) = rest.split_first_chunk::<8>() {
-            compress::<1>(&mut self.v, u64::from_le_bytes(*chunk));
+        while let Some((chunk, tail)) = crate::fold::take_block::<8>(rest) {
+            compress::<1>(&mut self.v, u64::from_le_bytes(chunk));
             rest = tail;
         }
         self.tail = load(rest);
@@ -337,8 +337,8 @@ fn finish<const C: usize, const D: usize>(mut v: [u64; 4], last: u64) -> u64 {
 pub(crate) fn sip<const C: usize, const D: usize>(key: SipKey, bytes: &[u8]) -> u64 {
     let mut v = init(key);
     let mut rest = bytes;
-    while let Some((chunk, tail)) = rest.split_first_chunk::<8>() {
-        compress::<C>(&mut v, u64::from_le_bytes(*chunk));
+    while let Some((chunk, tail)) = crate::fold::take_block::<8>(rest) {
+        compress::<C>(&mut v, u64::from_le_bytes(chunk));
         rest = tail;
     }
     finish::<C, D>(v, ((bytes.len() as u64) << 56) | load(rest))

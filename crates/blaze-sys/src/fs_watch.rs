@@ -932,6 +932,7 @@ mod imp {
         ) -> Result<usize, WatchError> {
             const BUF_LENGTH: u32 = 512;
             const BUF_BYTES: usize = u32_to_usize(BUF_LENGTH);
+            const ERROR_NOT_FOUND: u32 = 1168;
             #[repr(C, align(4))]
             struct AlignedNotifyBuf([u8; BUF_BYTES]);
 
@@ -1007,20 +1008,27 @@ mod imp {
                 // SAFETY: this operation's storage is still live. Cancellation
                 // can lose a race with completion, so always wait for the result.
                 let cancelled = unsafe { CancelIoEx(entry.dir.handle(), ov) };
+                if !cancelled.is_true() {
+                    let err = WinError::last();
+                    // ERROR_NOT_FOUND means the request may already have completed.
+                    if err.code() != ERROR_NOT_FOUND {
+                        failure.get_or_insert(WatchError::Sys { op: "CancelIoEx", errno: err.to_errno() });
+                    }
+                }
                 // SAFETY: each operation has a private event and both its storage
                 // and the byte count remain live until the synchronous wait returns.
                 let done = unsafe { GetOverlappedResult(entry.dir.handle(), ov, &raw mut bytes, Bool::TRUE) };
                 if !done.is_true() {
                     let err = WinError::last();
                     if err.code() != ERROR_OPERATION_ABORTED || !cancelled.is_true() {
-                        failure = Some(WatchError::Sys { op: "GetOverlappedResult", errno: err.to_errno() });
+                        failure.get_or_insert(WatchError::Sys { op: "GetOverlappedResult", errno: err.to_errno() });
                     }
                     continue;
                 }
                 // SAFETY: GetOverlappedResult succeeded, so this slot is no longer live in the kernel.
                 let finished = unsafe { &*buf.get() };
                 let Some(slice) = finished.0.get(..u32_to_usize(bytes)) else {
-                    failure = Some(WatchError::Sys { op: "ReadDirectoryChangesW(size)", errno: Errno::Overflow });
+                    failure.get_or_insert(WatchError::Sys { op: "ReadDirectoryChangesW(size)", errno: Errno::Overflow });
                     continue;
                 };
                 // Zero bytes denotes dropped events. Decode to bounded scratch first so
@@ -1028,7 +1036,7 @@ mod imp {
                 let mut decoded = [WatchEvent::EMPTY; BUF_BYTES / 12];
                 let count = parse_windows_notify_buffer(slice, entry.token, &mut decoded);
                 if count == 0 || count > out.len().saturating_sub(written) {
-                    failure = Some(WatchError::Sys { op: "ReadDirectoryChangesW(overflow)", errno: Errno::Overflow });
+                    failure.get_or_insert(WatchError::Sys { op: "ReadDirectoryChangesW(overflow)", errno: Errno::Overflow });
                     continue;
                 }
                 let mut pos = 0usize;

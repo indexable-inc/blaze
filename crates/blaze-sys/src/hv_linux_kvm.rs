@@ -323,7 +323,7 @@ impl KvmVm {
     pub fn create_vcpu(&self, vcpu_id: u32) -> Result<KvmVcpu<'_>, KvmError> {
         // SAFETY: `KVM_CREATE_VCPU` takes the vCPU index as an integer argument.
         let vcpu_raw = unsafe {
-            ioctl(self.vm_fd.fd(), KVM_CREATE_VCPU, core::ptr::without_provenance_mut(vcpu_id as usize))
+            ioctl(self.vm_fd.fd(), KVM_CREATE_VCPU, vcpu_id as usize as *mut c_void)
         }
         .map_err(KvmError::Os)?;
         // SAFETY: `vcpu_raw` is a fresh open vCPU descriptor returned by `KVM_CREATE_VCPU`.

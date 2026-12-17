@@ -166,6 +166,28 @@ fn mapped(at: usize) -> Option<NonNull<u8>> {
     NonNull::new(at as *mut u8)
 }
 
+/// Move a mapping to `dst`, replacing the same number of bytes there.
+/// On success `src` is unmapped. Even on error the destination may be gone.
+/// replaces libc::mremap with MREMAP_MAYMOVE | MREMAP_FIXED
+///
+/// # Safety
+///
+/// Own both disjoint ranges exclusively. The source must be one mapping,
+/// with both addresses and the nonzero length aligned to its page size.
+/// Retire all references and pending accesses to both ranges before moving.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub unsafe fn mremap_fixed(src: NonNull<u8>, len: usize, dst: NonNull<u8>) -> Result<(), Errno> {
+    const MREMAP_MAYMOVE: usize = 1;
+    const MREMAP_FIXED: usize = 2;
+    let target = dst.as_ptr() as usize;
+    // SAFETY: the caller owns both ranges, including all pages FIXED replaces.
+    let moved = raw::check(unsafe {
+        raw::syscall5(nr::MREMAP, src.as_ptr() as usize, len, len, MREMAP_MAYMOVE | MREMAP_FIXED, target)
+    })?;
+    if moved == target { Ok(()) } else { Err(Errno::Fault) }
+}
+
 /// `munmap`: the pages of `at..at + len` unmapped.
 ///
 /// # Safety

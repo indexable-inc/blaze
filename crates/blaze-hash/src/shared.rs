@@ -154,8 +154,11 @@ struct Allocation<T, A> {
 }
 
 impl<T, A: Allocator> Allocation<T, A> {
-    fn into_raw(value: T, alloc: A) -> *mut T {
-        let boxed = Box::new_in(Self { value, owner: MaybeUninit::uninit() }, alloc);
+    fn boxed(value: T, alloc: A) -> Box<Self, A> {
+        Box::new_in(Self { value, owner: MaybeUninit::uninit() }, alloc)
+    }
+
+    fn into_raw(boxed: Box<Self, A>) -> *mut T {
         let (raw, owner) = Box::into_raw_with_allocator(boxed);
         // SAFETY: the fresh box is exclusive and aligned for Self, including its owner field.
         unsafe { (&raw mut (*raw).owner).write(MaybeUninit::new(owner)) };
@@ -196,7 +199,7 @@ struct Table<K, V, A: Allocator> {
 
 /// What a removed entry's slot holds: never dereferenced, never an allocation's address.
 fn tombstone<K, V>() -> *mut Entry<K, V> {
-    ptr::without_provenance_mut(1)
+    ptr::null_mut::<u8>().wrapping_add(1).cast()
 }
 
 /// A slot that holds an entry.
@@ -469,7 +472,7 @@ impl<K, V, S, A: Allocator + Clone, L: ShardLock> Map<K, V, S, A, L> {
             .max(SMALLEST);
         for shard in &*map.shards {
             let table = Table::new(slots, map.alloc.clone());
-            let table = Allocation::into_raw(table, map.alloc.clone());
+            let table = Allocation::into_raw(Allocation::boxed(table, map.alloc.clone()));
             // Relaxed: the map is this thread's alone until it is returned; whatever shares it
             // after (a spawn, a channel, a `static`'s init) orders this store before any read.
             shard.table.store(table, Ordering::Relaxed);
@@ -976,10 +979,12 @@ impl<K: Eq + Send + Sync + 'static, V: Send + Sync + 'static, S: KeyHash<K>, A: 
                         // SAFETY: a live slot of the current table, under the lock.
                         let held = unsafe { &*entry };
                         if !keep(&held.key, &held.value) {
-                            slot.store(tombstone(), Ordering::Release);
+                            retire_entry(shard, &mut writer, || {
+                                slot.store(tombstone(), Ordering::Release);
+                                entry
+                            }, NoPlant);
                             shard.len.0.fetch_sub(1, Ordering::Relaxed);
                             note_remove(&self.map.approx_len.0, &mut writer);
-                            retire_entry(shard, &mut writer, entry, NoPlant);
                         }
                     }
                 }
@@ -996,16 +1001,16 @@ impl<K: Eq + Send + Sync + 'static, V: Send + Sync + 'static, S: KeyHash<K>, A: 
         for shard in &*self.map.shards {
             let passed = {
                 let mut writer = lock(shard);
-                let table = shard.table.swap(ptr::null_mut(), Ordering::AcqRel);
-                if !table.is_null() {
+                if !shard.table.load(Ordering::Relaxed).is_null() {
+                    let grace = writer.limbo.retire_with(|| {
+                        let table = shard.table.swap(ptr::null_mut(), Ordering::AcqRel);
+                        // SAFETY: the lock keeps the table live and non-null until
+                        // this swap. Retire its slots and entries together.
+                        Detached(unsafe { Allocation::<_, A>::reclaim(table) })
+                    });
                     let old_len = shard.len.0.swap(0, Ordering::Relaxed);
                     note_clear(&self.map.approx_len.0, &mut writer, old_len);
                     writer.used = 0;
-                    // SAFETY: this writer detached the entire table without migration.
-                    // Retire it and its entries together, leaving pinned readers intact.
-                    let detached = Detached(unsafe { Allocation::reclaim(table) });
-                    let grace = Grace::start();
-                    writer.limbo.hold(grace, detached);
                     if old_len > 1 {
                         let extra = writer.detached.map_or(0, |(last, weight)| {
                             if horizon.passed(last) { 0 } else { weight }
@@ -1050,11 +1055,13 @@ impl<K: Eq + Send + Sync + 'static, V: Send + Sync + 'static, S: KeyHash<K>, A: 
                 Some((cell, held)) => {
                     if should(&held.key, &held.value) {
                         // Keep the allocation pointer for retirement, including its owner tail.
-                        let entry = cell.load(Ordering::Relaxed);
-                        cell.store(tombstone(), Ordering::Release);
+                        retire_entry(shard, &mut writer, || {
+                            let entry = cell.load(Ordering::Relaxed);
+                            cell.store(tombstone(), Ordering::Release);
+                            entry
+                        }, NoPlant);
                         shard.len.0.fetch_sub(1, Ordering::Relaxed);
                         note_remove(&self.map.approx_len.0, &mut writer);
-                        retire_entry(shard, &mut writer, entry, NoPlant);
                         Ok(Some((&held.key, &held.value)))
                     } else {
                         Err((&held.key, &held.value))
@@ -1109,8 +1116,15 @@ impl<K: Eq + Send + Sync + 'static, V: Send + Sync + 'static, S: KeyHash<K>, A: 
                     Wrote::Full(witness, value)
                 }
             } else {
-                let table = room(shard, &mut writer, &self.map.alloc);
-                let (cell, existing) = table.place(hash, &key, &self._task);
+                let (cell, existing) = match shard.current() {
+                    Some(table) => {
+                        let (cell, existing) = table.place(hash, &key, &self._task);
+                        let capacity = table.slots.len();
+                        let fits = existing.is_some() || writer.used < capacity - capacity / 4;
+                        (fits.then_some(cell), existing)
+                    }
+                    None => (None, None),
+                };
                 if let (Some(entry), Held::Keep) = (existing, held) {
                     Wrote::Kept(entry, value)
                 } else {
@@ -1125,22 +1139,27 @@ impl<K: Eq + Send + Sync + 'static, V: Send + Sync + 'static, S: KeyHash<K>, A: 
                     } else {
                         None
                     };
-                    let fresh = Allocation::into_raw(Entry { hash, key, value }, self.map.alloc.clone());
-                    sync::wrote(fresh.cast_const());
+                    // An entry refusal leaves the old table in place. A table refusal
+                    // drops the unpublished entry with its own allocator.
+                    let fresh = Allocation::boxed(Entry { hash, key, value }, self.map.alloc.clone());
+                    sync::wrote(ptr::from_ref(&fresh.value));
                     let publish = if plant.has(Plant::RelaxedPublish) { Ordering::Relaxed } else { Ordering::Release };
-                    let old = cell.swap(fresh, publish);
+                    let cell = cell.unwrap_or_else(|| room(shard, &mut writer, &self.map.alloc, hash));
+                    let swap = || cell.swap(Allocation::into_raw(fresh), publish);
                     // The same writer lock covers the probe and the swap.
                     if existing.is_some() {
-                        retire_entry(shard, &mut writer, old, plant);
+                        retire_entry(shard, &mut writer, swap, plant);
                     } else {
+                        let old = swap();
                         if old.is_null() {
                             writer.used += 1;
                         }
                         shard.len.0.fetch_add(1, Ordering::Relaxed);
                         note_insert(&self.map.approx_len.0, &mut writer);
                     }
-                    // SAFETY: into_raw initialized this entry and the pin keeps it
-                    // alive through any later removal.
+                    let fresh = cell.load(Ordering::Relaxed);
+                    // SAFETY: this writer still holds the lock, so the slot is the
+                    // entry just published. The pin protects it after unlock.
                     Wrote::Published(unsafe { &*fresh }, existing)
                 }
             };
@@ -1168,21 +1187,16 @@ fn lock<K, V, A: Allocator, L: ShardLock>(shard: &Shard<K, V, A, L>) -> L::Guard
     L::lock(&shard.writer_line.0.writer)
 }
 
-/// Under the lock: the current table, made or grown in `alloc` so that one more slot can be used.
+/// Under the lock: rebuild for an absent key and return its empty slot.
 fn room<'s, K: Send + Sync + 'static, V: Send + Sync + 'static, A: Allocator + Clone + Send + Sync + 'static, L: ShardLock>(
     shard: &'s Shard<K, V, A, L>,
     writer: &mut Writer,
     alloc: &A,
-) -> &'s Table<K, V, A> {
+    incoming: u64,
+) -> &'s AtomicPtr<Entry<K, V>> {
     let current = shard.table.load(Ordering::Relaxed);
     // SAFETY: the current table, under the lock: only this writer can retire it.
     let table = (!current.is_null()).then(|| unsafe { &*current });
-    if let Some(current) = table {
-        let capacity = current.slots.len();
-        if writer.used < capacity - capacity / 4 {
-            return current;
-        }
-    }
     let len = shard.len.0.load(Ordering::Relaxed);
     let slots = len.checked_add(1)
         .and_then(|n| n.checked_mul(2))
@@ -1204,49 +1218,52 @@ fn room<'s, K: Send + Sync + 'static, V: Send + Sync + 'static, A: Allocator + C
             }
         }
     }
-    let grown = Allocation::into_raw(grown, alloc.clone());
-    // Until allocation succeeds the current table still counts its tombstones.
-    // Undercounting them can fill the final null slot and prevent probes ending.
-    writer.used = len;
-    // Release: the slots above, before a reader that loads the table reads them.
-    shard.table.store(grown, Ordering::Release);
-    if !current.is_null() {
-        retire_table(shard, writer, current);
+    let grown = Allocation::boxed(grown, alloc.clone());
+    let used = &mut writer.used;
+    let publish = || {
+        // Release orders slot initialization before readers. Keep counting the
+        // old tombstones until even the retirement storage has been allocated.
+        shard.table.store(Allocation::into_raw(grown), Ordering::Release);
+        *used = len;
+    };
+    if current.is_null() {
+        publish();
+    } else {
+        writer.limbo.retire_with(|| {
+            publish();
+            // SAFETY: this writer just unlinked the table. Only the slots retire,
+            // since the new table owns their entries.
+            unsafe { Allocation::<_, A>::reclaim(current) }
+        });
+        shard.writer_line.0.held.fetch_add(1, Ordering::Relaxed);
     }
-    // SAFETY: just published, retired only by a later writer under the lock.
-    unsafe { &*grown }
+    let table = shard.current().unwrap_or_else(|| capacity_overflow(len, 1));
+    table.probe(incoming)
+        .find(|cell| cell.load(Ordering::Relaxed).is_null())
+        .unwrap_or_else(|| capacity_overflow(len, 1))
 }
 
-/// Under the lock: `entry`, unlinked just now, held until no reader can be in it.
+/// Under the lock, reserve retirement storage before unlinking a live entry.
 fn retire_entry<K: Send + Sync + 'static, V: Send + Sync + 'static, A: Allocator + Clone + Send + Sync + 'static, L: ShardLock>(
     shard: &Shard<K, V, A, L>,
     writer: &mut Writer,
-    entry: *mut Entry<K, V>,
+    unlink: impl FnOnce() -> *mut Entry<K, V>,
     plant: impl Planted<Plant>,
 ) {
-    // SAFETY: unlinked under the lock, by this writer alone: the limbo is its one owner now.
-    let entry = unsafe { Allocation::<_, A>::reclaim(entry) };
+    let take = || {
+        let entry = unlink();
+        // SAFETY: this writer alone removed the live allocation from its slot.
+        unsafe { Allocation::<_, A>::reclaim(entry) }
+    };
     // The planted bug frees the entry at once as far as the model can tell (its bytes marked
     // freed), and leaks the box, so the test reads no memory that is really freed.
     if plant.has(Plant::FreeAtOnce) {
+        let entry = take();
         sync::freed(ptr::from_ref(&entry.value));
         core::mem::forget(entry);
         return;
     }
-    writer.limbo.retire(entry);
-    shard.writer_line.0.held.fetch_add(1, Ordering::Relaxed);
-}
-
-/// Under the lock: `table`, unlinked just now, held until no reader can be in it. Its slots are
-/// pointers: the entries are the map's or the limbo's, never the table's.
-fn retire_table<K: Send + Sync + 'static, V: Send + Sync + 'static, A: Allocator + Clone + Send + Sync + 'static, L: ShardLock>(
-    shard: &Shard<K, V, A, L>,
-    writer: &mut Writer,
-    table: *mut Table<K, V, A>,
-) {
-    // SAFETY: unlinked under the lock, by this writer alone; boxed in the map's allocator.
-    let table = unsafe { Allocation::<_, A>::reclaim(table) };
-    writer.limbo.retire(table);
+    writer.limbo.retire_with(take);
     shard.writer_line.0.held.fetch_add(1, Ordering::Relaxed);
 }
 

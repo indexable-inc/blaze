@@ -353,7 +353,7 @@ pub fn find_process_symbol(name: &core::ffi::CStr) -> Option<usize> {
                     &raw mut pinned,
                 )
             };
-            ok.is_true().then(|| ptr.expose_provenance())
+            ok.is_true().then(|| ptr as usize)
         });
         // SAFETY: release only the temporary reference, leaving the process pin intact.
         if !unsafe { FreeLibrary(held) }.is_true() {

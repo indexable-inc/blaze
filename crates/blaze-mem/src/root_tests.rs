@@ -78,19 +78,19 @@ fn alloc_grow_shrink_dealloc_keep_bytes_at_every_alignment() {
             let big = Layout::from_size_align(size * 3, align).expect("a layout");
             let block = alloc.allocate(small).expect("a block");
             let at = block.cast::<u8>();
-            assert_eq!(at.addr().get() % align, 0, "{size} bytes aligned to {align}");
+            assert_eq!(at.as_ptr() as usize % align, 0, "{size} bytes aligned to {align}");
             assert_eq!(block.len(), size);
             fill(at, size, seed);
             // A second block after it, so the growth below cannot always stay in place.
             let other = alloc.allocate(Layout::from_size_align(48, 16).expect("a layout")).expect("a block");
             // SAFETY: `at` is live, made with `small`; `big` is larger, same alignment.
             let grown = unsafe { alloc.grow(at, small, big) }.expect("grown").cast::<u8>();
-            assert_eq!(grown.addr().get() % align, 0, "grown {size} aligned to {align}");
+            assert_eq!(grown.as_ptr() as usize % align, 0, "grown {size} aligned to {align}");
             assert!(holds(grown, size, seed), "{size} bytes aligned to {align} kept through growth");
             fill(grown, size * 3, seed);
             // SAFETY: `grown` is live, made with `big`; `small` is smaller, same alignment.
             let shrunk = unsafe { alloc.shrink(grown, big, small) }.expect("shrunk").cast::<u8>();
-            assert_eq!(shrunk.addr().get() % align, 0);
+            assert_eq!(shrunk.as_ptr() as usize % align, 0);
             assert!(holds(shrunk, size, seed), "{size} bytes aligned to {align} kept through shrinking");
             // SAFETY: each is live, made with the layout named.
             unsafe {
@@ -380,7 +380,7 @@ fn large_extents_split_coalesce_and_extend_in_place() {
     // Pin a trailing block so freeing `big` does not simply uncarve the tail.
     let big = alloc.allocate(l1m).expect("big").cast::<u8>();
     let pin = alloc.allocate(l64k).expect("pin").cast::<u8>();
-    assert_eq!(pin.addr().get() % MAX_ALIGN, 0);
+    assert_eq!(pin.as_ptr() as usize % MAX_ALIGN, 0);
     let carved_after_pin = r.large_stats().0;
     fill(big, 1 << 20, 0x11);
     fill(pin, 64 << 10, 0x22);
@@ -449,7 +449,7 @@ fn large_extents_split_coalesce_and_extend_in_place() {
 
     let tiny_64k_align = Layout::from_size_align(16, MAX_ALIGN).expect("16 B @ 64 KiB");
     let aligned_ptr = alloc.allocate(tiny_64k_align).expect("aligned").cast::<u8>();
-    assert_eq!(aligned_ptr.addr().get() % MAX_ALIGN, 0);
+    assert_eq!(aligned_ptr.as_ptr() as usize % MAX_ALIGN, 0);
     fill(aligned_ptr, 16, 0x88);
     assert!(holds(aligned_ptr, 16, 0x88));
     // SAFETY: `aligned_ptr` is live with `tiny_64k_align`.
@@ -486,7 +486,7 @@ fn small_gap_recycling_eliminates_alignment_holes() {
         let size = 1usize << shift;
         let layout = Layout::from_size_align(size, size).expect("pow2");
         let ptr = alloc.allocate(layout).expect("recycled").cast::<u8>();
-        assert_eq!(ptr.addr().get() % size, 0);
+        assert_eq!(ptr.as_ptr() as usize % size, 0);
         let off = r.offset_of(ptr).expect("in root");
         assert!(off >= 16 && off + size <= (16 << 10), "block of {size} B came from recycled gap: off={off}");
         *slot = Some((ptr, layout));
@@ -703,7 +703,7 @@ fn dst_mixed_small_large_alloc_grow_shrink_free_coalesce_purge_reset() {
                 // Allocate
                 let layout = pick_layout(&mut rng);
                 let ptr = r.alloc().allocate(layout).expect("dst alloc").cast::<u8>();
-                assert_eq!(ptr.addr().get() % layout.align(), 0, "step {step} align mismatch");
+                assert_eq!(ptr.as_ptr() as usize % layout.align(), 0, "step {step} align mismatch");
                 let offset = r.offset_of(ptr).expect("in root");
                 // Zero-overlap oracle check against all live entries.
                 let end = offset + layout.size();
@@ -740,7 +740,7 @@ fn dst_mixed_small_large_alloc_grow_shrink_free_coalesce_purge_reset() {
                     // SAFETY: `old_ptr` is live with `old_layout`, `new_layout.size() < old`.
                     unsafe { r.alloc().shrink(old_ptr, old_layout, new_layout) }.expect("dst shrink").cast::<u8>()
                 };
-                assert_eq!(new_ptr.addr().get() % new_layout.align(), 0);
+                assert_eq!(new_ptr.as_ptr() as usize % new_layout.align(), 0);
                 assert!(holds(new_ptr, keep_prefix, old_seed), "step {step} prefix lost on resize");
                 let new_off = r.offset_of(new_ptr).expect("in root");
                 let new_end = new_off + new_layout.size();
@@ -857,7 +857,7 @@ fn dst_multithread_mixed_small_medium_large_churn_and_purge() {
                         let align = aligns[(next() as usize) % aligns.len()];
                         let layout = Layout::from_size_align(size, align).expect("layout");
                         let ptr = shared.allocate(layout).expect("alloc").cast::<u8>();
-                        assert_eq!(ptr.addr().get() % align, 0);
+                        assert_eq!(ptr.as_ptr() as usize % align, 0);
                         let seed = ((tid ^ step) & 0xff) as u8;
                         // Reserve a separate last byte even for the 16-byte class.
                         let head = (size - 1).min(64);

@@ -90,7 +90,7 @@ pub use process::{Arg, Args, execveat, kill_group, sched_yield};
 pub use process::pidfd_send_signal;
 pub use counters::{PerfCounters, Who, getrusage, perf_counters_open, perf_counters_read};
 pub use counters::{PerfAttrFlags, PerfEventAttr, PerfOpenFlags, perf_event_open};
-pub use mem::{Advice, MapFlags, Prot, madvise, mmap, mmap_anonymous, mprotect, munmap};
+pub use mem::{Advice, MapFlags, Prot, madvise, mmap, mmap_anonymous, mprotect, mremap_fixed, munmap};
 pub use mem::{Membarrier, membarrier};
 pub use mem::{MemPolicy, PIDFD_SELF_THREAD_GROUP, mbind, process_madvise};
 pub use net::{

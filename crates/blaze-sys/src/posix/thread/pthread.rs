@@ -619,7 +619,7 @@ pub fn this_thread_stack() -> Result<StackRange, Errno> {
     let me = pthread_self();
     // SAFETY: `me` is the calling thread, alive for the call; both read its own record.
     let (top, size) = unsafe { (pthread_get_stackaddr_np(me), pthread_get_stacksize_np(me)) };
-    let high = top.addr();
+    let high = top as usize;
     let low = high.checked_sub(size).ok_or(Errno::Range)?;
     if low == high { return Err(Errno::Range); }
     Ok(StackRange { low, high })
@@ -688,7 +688,7 @@ pub fn this_thread_stack() -> Result<StackRange, Errno> {
     use crate::linux::{CWD, OpenFlags, openat, read};
 
     let local = 0u8;
-    let sp = core::hint::black_box(&raw const local).addr();
+    let sp = core::hint::black_box(&raw const local) as usize;
     let file = openat(
         CWD,
         crate::Path::new(c"/proc/self/maps"),
@@ -773,7 +773,7 @@ pub fn stack_high_water() -> Result<usize, Errno> {
     let range = this_thread_stack()?;
     let mut words = [0usize; 256];
     let mut copied = 0u64;
-    let below = words.as_ptr().addr().min((&raw const copied).addr());
+    let below = (words.as_ptr() as usize).min(&raw const copied as usize);
     if below < range.low || below >= range.high {
         return Err(Errno::Range);
     }
@@ -789,7 +789,7 @@ pub fn stack_high_water() -> Result<usize, Errno> {
         let status = unsafe {
             crate::macos::cold::mach_vm_read_overwrite()(
                 super::mach_task_self(), at as u64, bytes,
-                words.as_mut_ptr().expose_provenance() as u64, &raw mut copied,
+                words.as_mut_ptr() as usize as u64, &raw mut copied,
             )
         };
         if status != 0 || copied != bytes {

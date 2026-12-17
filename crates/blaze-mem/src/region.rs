@@ -52,9 +52,7 @@ fn huge_unit() -> usize {
 /// A range of reserved address space whose prefix `[base, base + committed)` is readable and
 /// writable. Any thread may commit more ([`Region::ensure`]); giving pages back takes `&mut`.
 pub struct Region {
-    base: NonNull<u8>,
-    raw_base: NonNull<u8>,
-    raw_len: usize,
+    mapping: os::Reservation,
     reserved: usize,
     committed: AtomicUsize,
     /// Upper bound on offsets ever purged/discarded (`MADV_FREE_REUSABLE` on macOS):
@@ -147,9 +145,7 @@ impl Region {
         tag::reserved(tag, reserved);
         tag::base_pages(reserved);
         let region = Region {
-            base: res.base,
-            raw_base: res.raw_base,
-            raw_len: res.raw_len,
+            mapping: res,
             reserved,
             committed: AtomicUsize::new(0),
             purged_hwm: AtomicUsize::new(0),
@@ -188,9 +184,7 @@ impl Region {
             tag::base_pages(reserved);
         }
         Ok(Region {
-            base: res.base,
-            raw_base: res.raw_base,
-            raw_len: res.raw_len,
+            mapping: res,
             reserved,
             committed: AtomicUsize::new(0),
             purged_hwm: AtomicUsize::new(0),
@@ -229,7 +223,7 @@ impl Region {
         }
         // SAFETY: the range is this region's whole reservation, alive while `self` is, and a
         // policy change touches no data.
-        unsafe { os::bind(self.base, self.reserved, node) }.map_err(|os| MemError::Reserve {
+        unsafe { os::bind(self.base(), self.reserved, node) }.map_err(|os| MemError::Reserve {
             tag: self.tag,
             bytes: self.reserved,
             os,
@@ -244,7 +238,7 @@ impl Region {
     }
 
     pub fn base(&self) -> NonNull<u8> {
-        self.base
+        self.mapping.base
     }
 
     /// The address `offset` bytes into the reservation.
@@ -273,7 +267,7 @@ impl Region {
     #[inline(always)]
     pub unsafe fn at_unchecked(&self, offset: usize) -> NonNull<u8> {
         debug_assert!(offset <= self.reserved);
-        NonNull::new(self.base.as_ptr().wrapping_add(offset))
+        NonNull::new(self.base().as_ptr().wrapping_add(offset))
             .unwrap_or_else(|| self.past_reservation(offset))
     }
 
@@ -412,7 +406,7 @@ impl Region {
                     if self.pages == Pages::Transparent && before <= unit && target > unit {
                         // SAFETY: `[base, base + unit)` is huge-aligned (the reservation's base is)
                         // and committed (`target > unit`), inside the reservation.
-                        unsafe { os::promote_first(self.base, unit) };
+                        unsafe { os::promote_first(self.base(), unit) };
                     }
                 }
                 return Ok(());
@@ -430,7 +424,7 @@ impl Region {
         if self.pages == Pages::Transparent && from > 0 && from < unit && target > unit {
             // SAFETY: the first unit is committed and in bounds. Only Linux requires
             // huge alignment, which its reservation provides. Other targets do nothing.
-            unsafe { os::collapse(self.base, unit) };
+            unsafe { os::collapse(self.base(), unit) };
         }
         self.publish(target);
         Ok(())
@@ -713,7 +707,7 @@ impl Region {
             self.purged_hwm.fetch_max(last.end, Ordering::Release);
             // SAFETY: every range in `batch` is non-empty, page-aligned, inside [0, limit)
             // of this live reservation, and inaccessible to callers until reuse.
-            let given = unsafe { os::purge_batch(self.base, batch) };
+            let given = unsafe { os::purge_batch(self.base(), batch) };
             let Some(sum) = total.checked_add(given) else { return false };
             *total = sum;
             given == asked
@@ -848,7 +842,7 @@ impl Region {
         if end == from {
             return Ok(());
         }
-        self.claim_mode(RANGES, "reusing");
+        let previous = self.claim_mode(RANGES, "reusing");
         self.held.fetch_update(Ordering::AcqRel, Ordering::Acquire, |held| {
             held.checked_add(len).filter(|&sum| sum <= self.reserved)
         }).map_err(|held| MemError::Exhausted {
@@ -858,6 +852,12 @@ impl Region {
         })?;
         tag::add(self.tag, len);
         tag::committed(len);
+        // The first claimant owns pages that have never been evicted. They
+        // are writable already, even on Windows. Only an established range
+        // owner can encounter a reuse error, so failure never fixes the mode.
+        if previous == UNCLAIMED {
+            return Ok(());
+        }
         let mut rollback = SparseRelease { region: self, bytes: len };
         // SAFETY: [from, end) is page-aligned inside this live sparse reservation.
         // Reuse is idempotent if the meter unwinds after a successful syscall.
@@ -933,7 +933,11 @@ impl Region {
         if asked == 0 {
             return Ok(0);
         }
-        self.claim_mode(RANGES, "evicting");
+        // Only reuse can establish range accounting. An invalid eviction on
+        // an untouched reservation must leave it available for prefix use.
+        if self.sparse_mode.load(Ordering::Acquire) == PREFIX {
+            self.mixed("evicting");
+        }
         let held = self.held.load(Ordering::Acquire);
         assert!(
             asked <= held,
@@ -946,7 +950,7 @@ impl Region {
         let mut released = SparseRelease { region: self, bytes: 0 };
         // SAFETY: checked whole pages in this live sparse reservation. The caller
         // owns each once and excludes access except for Linux atomic reads.
-        unsafe { os::evict(self.base, ranges, &mut released.bytes) };
+        unsafe { os::evict(self.base(), ranges, &mut released.bytes) };
         Ok(released.bytes)
     }
 
@@ -973,18 +977,18 @@ impl Region {
         }
     }
 
-    /// Claim a sparse accounting mode before changing either counter.
+    /// Claim a sparse accounting mode and return the mode before the claim.
     #[track_caller]
-    fn claim_mode(&self, mode: u8, doing: &str) {
+    fn claim_mode(&self, mode: u8, doing: &str) -> u8 {
         if self.sparse_mode.load(Ordering::Acquire) == mode {
-            return;
+            return mode;
         }
-        if let Err(chosen) = self.sparse_mode.compare_exchange(
+        match self.sparse_mode.compare_exchange(
             UNCLAIMED, mode, Ordering::AcqRel, Ordering::Acquire,
         ) {
-            if chosen != mode {
-                self.mixed(doing);
-            }
+            Ok(previous) => previous,
+            Err(chosen) if chosen == mode => chosen,
+            Err(_) => self.mixed(doing),
         }
     }
 
@@ -1011,15 +1015,6 @@ impl Drop for Region {
         let committed = *self.committed.get_mut();
         tag::sub(self.tag, committed);
         tag::decommitted(committed);
-        // SAFETY: `raw_base` and `raw_len` are this reservation's own, and the region is gone, so
-        // nothing reaches its memory.
-        unsafe {
-            os::release(os::Reservation {
-                base: self.base,
-                raw_base: self.raw_base,
-                raw_len: self.raw_len,
-            })
-        };
         tag::released(self.tag, self.reserved);
         if self.pages == Pages::Base {
             tag::base_pages_released(self.reserved);

@@ -173,7 +173,8 @@ mod tests {
                 assert_eq!(libc::pthread_attr_destroy(attr.as_mut_ptr()), 0);
                 assert_eq!(status, 0);
             }
-            StackRange { low: low.addr(), high: low.addr() + size }
+            let low = low as usize;
+            StackRange { low, high: low + size }
         }
     }
 

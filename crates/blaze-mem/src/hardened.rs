@@ -300,7 +300,10 @@ fn validate_page_range(ptr: NonNull<u8>, bytes: usize) -> Result<(), HardenedErr
         return Err(HardenedError::ZeroSize);
     }
     let page = os::page_size();
-    let addr = ptr.as_ptr().addr();
+    let addr = ptr.as_ptr() as usize;
+    if bytes > isize::MAX as usize || addr.checked_add(bytes).is_none() {
+        return Err(HardenedError::Overflow { bytes });
+    }
     if !is_aligned(addr, page) || !is_aligned(bytes, page) {
         return Err(HardenedError::UnalignedRange { addr, bytes, page_size: page });
     }
@@ -393,11 +396,7 @@ impl GuardedSpan {
             // PAGE_NOACCESS`, so committing `[usable, usable + usable_len)` leaves both head and
             // tail guard pages inaccessible (`PAGE_NOACCESS`) without wasting commit charge.
             // SAFETY: `[usable, usable + usable_len)` is page-aligned inside the fresh reservation.
-            if let Err(err) = unsafe { os::commit(usable, usable_len) } {
-                // SAFETY: `res` is the fresh reservation just made and unused on error.
-                unsafe { os::release(res) };
-                return Err(HardenedError::Os(err));
-            }
+            unsafe { os::commit(usable, usable_len) }.map_err(HardenedError::Os)?;
 
             // On Unix, `os::reserve` maps Linux/macOS reservations RW (`MAP_NORESERVE`), so mark
             // the leading and trailing guard pages explicitly `PROT_NONE`.
@@ -408,18 +407,10 @@ impl GuardedSpan {
 
                 // SAFETY: `[res.base, res.base + page)` is the page-aligned head guard of our
                 // fresh mapping and nothing references it.
-                if let Err(err) = unsafe { os::protect_none(res.base, page) } {
-                    // SAFETY: releasing the fresh mapping on setup failure.
-                    unsafe { os::release(res) };
-                    return Err(HardenedError::Os(err));
-                }
+                unsafe { os::protect_none(res.base, page) }.map_err(HardenedError::Os)?;
                 // SAFETY: `[tail_guard, tail_guard + page)` is the page-aligned tail guard of our
                 // fresh mapping and nothing references it.
-                if let Err(err) = unsafe { os::protect_none(tail_guard, page) } {
-                    // SAFETY: releasing the fresh mapping on setup failure.
-                    unsafe { os::release(res) };
-                    return Err(HardenedError::Os(err));
-                }
+                unsafe { os::protect_none(tail_guard, page) }.map_err(HardenedError::Os)?;
             }
 
             Ok(Self {
@@ -503,9 +494,7 @@ impl Drop for GuardedSpan {
             // exclusively owned by `self` during `Drop`.
             unsafe { zeroize_bytes(self.usable.as_ptr(), self.usable_len) };
         }
-        // SAFETY: `self.res` is the exact reservation created by `os::reserve` in `allocate` and
-        // will never be accessed again after `Drop`.
-        unsafe { os::release(self.res) };
+        // Field drop releases the reservation after the wipe.
     }
 }
 
@@ -1356,7 +1345,7 @@ mod tests {
             validate_page_range(unaligned, crate::page_size()),
             Err(HardenedError::UnalignedRange { .. })
         ));
-        let aligned = NonNull::new(core::ptr::without_provenance_mut(crate::page_size()))
+        let aligned = NonNull::new(crate::page_size() as *mut u8)
             .expect("page size is nonzero");
         assert!(matches!(
             validate_page_range(aligned, 1),
@@ -1372,8 +1361,8 @@ mod tests {
         assert_eq!(span.requested_len(), 128);
         assert_eq!(span.usable_len(), page);
         assert_eq!(span.guard_page_size(), page);
-        assert_eq!(span.as_ptr().addr() - span.head_guard().as_ptr().addr(), page);
-        assert_eq!(span.tail_guard().as_ptr().addr() - span.as_ptr().addr(), page);
+        assert_eq!(span.as_ptr() as usize - span.head_guard().as_ptr() as usize, page);
+        assert_eq!(span.tail_guard().as_ptr() as usize - span.as_ptr() as usize, page);
 
         // Usable pages between head and tail guards are readable and writable.
         let slice = span.as_mut_slice();

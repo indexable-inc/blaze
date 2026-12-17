@@ -1240,7 +1240,8 @@ fn private_operation(event: &super::OwnedHandle, offset: u64) -> OVERLAPPED {
     let (lo, hi) = split_u64(offset);
     // The low bit suppresses IOCP packets carrying the address of a stack request,
     // including on immediate completion. Only the untagged owner closes the event.
-    let tagged = Handle::from_raw(event.handle().raw().map_addr(|addr| addr | 1));
+    // CreateEventW returns an aligned kernel handle, so adding one sets only bit zero.
+    let tagged = Handle::from_raw(event.handle().raw().cast::<u8>().wrapping_add(1).cast());
     let mut operation = OVERLAPPED { hEvent: tagged, ..OVERLAPPED::default() };
     operation.Anonymous.Anonymous.Offset = lo;
     operation.Anonymous.Anonymous.OffsetHigh = hi;

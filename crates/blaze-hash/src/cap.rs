@@ -1554,55 +1554,46 @@ impl<K, V, S> OrderMap<K, V, S> {
         unsafe { *self.idx_slots().as_ptr().add(slot) = val };
     }
 
-    #[cold]
-    #[inline(never)]
-    fn try_resize_index(&mut self, capacity: usize) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
+    /// Reserves room in both dense storage and the index. A refusal leaves both slabs intact.
+    pub fn try_reserve(&mut self, additional: usize) -> Result<(), AllocFailure>
+    using alloc: Alloc<'_>
+    {
+        let Some(capacity) = raw::growth_plan(
+            u32_usize(self.idx_items),
+            u32_usize(self.idx_growth_left),
+            self.idx_groups_usize(),
+            additional,
+        )? else {
+            return self.entries.try_reserve(additional);
+        };
         let groups = raw::groups_for(capacity)?;
-        if groups == 0 {
-            let old_ctrl = self.idx_ctrl;
-            let old_groups = self.idx_groups_usize();
-            self.idx_ctrl = NonNull::dangling();
-            self.idx_groups = 0;
-            self.idx_growth_left = 0;
-            // SAFETY: `idx_items == 0`, old table is empty.
-            unsafe { raw::deallocate::<u32, _>(old_ctrl, old_groups, &alloc) };
-            return Ok(());
-        }
         let overflow = AllocFailure::CapacityOverflow {
             what: WHAT,
             len: self.len(),
-            additional: capacity.saturating_sub(self.len()),
+            additional,
         };
         let Ok(groups32) = u32::try_from(groups) else {
             return Err(overflow);
         };
         let room = group_limit(groups32)?;
+        // Reject an impossible dense layout before requesting the index slab.
+        let needed = self.len().checked_add(additional).ok_or(overflow)?;
+        Layout::array::<OrderSlot<K, V>>(needed).map_err(|_| overflow)?;
         let (ctrl, _) = raw::allocate::<u32, _>(&alloc, groups)?;
+        let pending = DropGuard::new(ctrl, |fresh| {
+            // SAFETY: the fresh index is empty and unpublished until dense growth succeeds.
+            unsafe { raw::deallocate::<u32, _>(fresh, groups, &alloc) };
+        });
+        self.entries.try_reserve(additional)?;
         let old_ctrl = self.idx_ctrl;
         let old_groups = self.idx_groups_usize();
-        self.idx_ctrl = ctrl;
+        self.idx_ctrl = DropGuard::dismiss(pending);
         self.idx_groups = groups32;
         self.idx_items = 0;
         self.idx_growth_left = room;
         self.link_entries();
         // SAFETY: the new index was rebuilt from dense entries. The old slab owns only u32s.
         unsafe { raw::deallocate::<u32, _>(old_ctrl, old_groups, &alloc) };
-        Ok(())
-    }
-
-    /// Reserves room for at least `additional` more entries in both dense storage and index table.
-    pub fn try_reserve(&mut self, additional: usize) -> Result<(), AllocFailure>
-    using alloc: Alloc<'_>
-    {
-        self.entries.try_reserve(additional)?;
-        if let Some(cap) = raw::growth_plan(
-            u32_usize(self.idx_items),
-            u32_usize(self.idx_growth_left),
-            self.idx_groups_usize(),
-            additional,
-        )? {
-            self.try_resize_index(cap)?;
-        }
         Ok(())
     }
 
@@ -2411,6 +2402,13 @@ pub mod shared {
     impl<K, V, S: Clone> Map<K, V, S> {
         /// Allocates a sharded concurrent map on `hasher` from `using alloc: Alloc<'_>`.
         pub fn try_with_hasher(hasher: S) -> Result<Self, AllocFailure> using alloc: Alloc<'_> {
+            Self::try_init_shards(hasher, |_| Ok(()))
+        }
+
+        fn try_init_shards(
+            hasher: S,
+            init: impl FnOnce(&[Shard<K, V, S>]) -> Result<(), AllocFailure>,
+        ) -> Result<Self, AllocFailure> using alloc: Alloc<'_> {
             let layout = shards_layout::<K, V, S>()?;
             let block = alloc
                 .allocate(layout)
@@ -2418,7 +2416,7 @@ pub mod shared {
             let shards: NonNull<Shard<K, V, S>> = block.cast();
             let mut initialized = DropGuard::new(0usize, |count| {
                 // SAFETY: this unpublished array belongs to alloc. Only the counted prefix
-                // has initialized shard states if cloning the next hasher unwinds.
+                // has initialized shard states if cloning or reserving a shard fails.
                 unsafe { free_shared_shards(shards, count, Some(&alloc)) };
             });
             for i in 0..SHARDS {
@@ -2437,6 +2435,8 @@ pub mod shared {
                 unsafe { shards.as_ptr().add(i).write(shard) };
                 *initialized += 1;
             }
+            // SAFETY: the guard owns all SHARDS initialized above until reservation succeeds.
+            init(unsafe { slice::from_raw_parts(shards.as_ptr(), SHARDS) })?;
             let _ = DropGuard::dismiss(initialized);
             Ok(Self { shards, approx_len: AtomicUsize::new(0), hasher, _owns: PhantomData })
         }
@@ -2459,19 +2459,15 @@ pub mod shared {
             K: Eq,
             S: KeyHash<K>,
         {
-            let map = Self::try_with_hasher(hasher)?;
-            if capacity > 0 {
-                let per_shard = crate::raw::groups_needed(capacity, SHARDS);
-                for shard in map.shard_slice() {
-                    let mut guard = ShardGuard::lock(shard);
-                    if let Err(err) = guard.map_mut().try_reserve(per_shard) {
-                        drop(guard);
-                        map.free();
-                        return Err(err);
+            Self::try_init_shards(hasher, |shards| {
+                if capacity > 0 {
+                    let per_shard = crate::raw::groups_needed(capacity, SHARDS);
+                    for shard in shards {
+                        ShardGuard::lock(shard).map_mut().try_reserve(per_shard)?;
                     }
                 }
-            }
-            Ok(map)
+                Ok(())
+            })
         }
 
         #[inline]

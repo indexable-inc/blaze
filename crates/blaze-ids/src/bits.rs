@@ -404,13 +404,17 @@ impl<S: WordsMut, I: BitIndex> Bits<S, I> {
     /// Adds every member of `range`, a word at a time. Panics past the capacity.
     pub fn insert_range(&mut self, range: Range<I>) {
         let words = self.words_mut();
-        range_masks(range.start.to_bit()..range.end.to_bit(), |word, mask| words[word] |= mask);
+        let range = range.start.to_bit()..range.end.to_bit();
+        assert!(range.is_empty() || words_for(range.end) <= words.len(), "insert past bit set capacity");
+        range_masks(range, |word, mask| words[word] |= mask);
     }
 
     /// Takes out every member of `range`, a word at a time. Panics past the capacity.
     pub fn remove_range(&mut self, range: Range<I>) {
         let words = self.words_mut();
-        range_masks(range.start.to_bit()..range.end.to_bit(), |word, mask| words[word] &= !mask);
+        let range = range.start.to_bit()..range.end.to_bit();
+        assert!(range.is_empty() || words_for(range.end) <= words.len(), "remove past bit set capacity");
+        range_masks(range, |word, mask| words[word] &= !mask);
     }
 
     /// Takes out every member, keeping the words.
@@ -539,8 +543,10 @@ impl<S: GrowWords, I: BitIndex> Bits<S, I> {
 
     /// Empties it and sizes it for the bits below `len`, keeping its buffer.
     pub fn reset(&mut self, len: usize) {
-        self.words.resize_words(0);
-        self.words.resize_words(words_for(len));
+        let words = words_for(len);
+        let retained = words.min(self.words().len());
+        self.words.resize_words(words);
+        self.words_mut()[..retained].fill(0);
     }
 
     /// Makes its words `words`, keeping its buffer.

@@ -194,7 +194,7 @@ pub(in crate::posix::io) mod on_macos {
     #[blaze::noalloc]
     #[blaze::nopanic]
     unsafe fn mapped(at: *mut c_void, len: usize) -> Result<NonNull<u8>, Errno> {
-        if at.addr() == MAP_FAILED {
+        if at as usize == MAP_FAILED {
             return Err(crate::posix::signal::errno());
         }
         if let Some(address) = non_null(at) {
@@ -354,11 +354,14 @@ pub unsafe fn msync(at: NonNull<u8>, len: usize, flags: MsyncFlags) -> Result<()
 pub unsafe fn mincore(at: NonNull<u8>, len: usize, held: &mut [u8]) -> Result<(), Errno> {
     use crate::posix::thread::{_SC_PAGESIZE, sysconf};
 
-    let page = usize::try_from(sysconf(_SC_PAGESIZE)).map_err(|_| Errno::Io)?;
+    // sysconf can return -1 without setting errno for an indeterminate limit.
+    crate::posix::signal::set_errno(Errno::from_raw(0));
+    let page = usize::try_from(sysconf(_SC_PAGESIZE))
+        .map_err(|_| crate::posix::signal::last_errno_or(Errno::Io))?;
     if !page.is_power_of_two() {
         return Err(Errno::Io);
     }
-    let address = at.as_ptr().addr();
+    let address = at.as_ptr() as usize;
     let mask = page - 1;
     let rounded = len.checked_add(mask).ok_or(Errno::Inval)? & !mask;
     if address & mask != 0 || address.checked_add(rounded).is_none() || held.len() < rounded / page {

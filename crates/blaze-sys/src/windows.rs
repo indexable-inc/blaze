@@ -606,7 +606,7 @@ pub fn list(dir: Handle, buf: &mut [u8], restart: bool) -> Result<usize, WinErro
     if cap == 0 {
         return Err(WinError(foundation::ERROR_INSUFFICIENT_BUFFER));
     }
-    if !buf.as_ptr().cast::<fs::FILE_ID_BOTH_DIR_INFO>().is_aligned() {
+    if buf.as_ptr() as usize & (align_of::<fs::FILE_ID_BOTH_DIR_INFO>() - 1) != 0 {
         return Err(WinError(foundation::ERROR_INVALID_PARAMETER));
     }
     let class = if restart {

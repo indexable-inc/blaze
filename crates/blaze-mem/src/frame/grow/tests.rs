@@ -75,7 +75,7 @@ fn align(tape: &Tape) -> usize {
 /// The block is aligned and lies whole in one block of the frame: asked BEFORE its bytes are
 /// read or written, so a block handed out past a chunk's end is a finding, never a wild write.
 fn placed(frame: &Frame, ptr: NonNull<u8>, layout: Layout) -> Result<(), Broke> {
-    if ptr.addr().get() % layout.align() != 0 {
+    if ptr.as_ptr() as usize % layout.align() != 0 {
         return Err(oracle(format!("a block of {layout:?} is misaligned at {ptr:?}")));
     }
     if !frame.holds(ptr, layout.size()) {
@@ -108,7 +108,7 @@ fn fill(it: &mut Live, seed: u64) {
 
 fn disjoint(live: &[Live]) -> Result<(), Broke> {
     let mut ranges: Vec<(usize, usize)> =
-        live.iter().map(|it| (it.ptr.addr().get(), it.layout.size())).collect();
+        live.iter().map(|it| (it.ptr.as_ptr() as usize, it.layout.size())).collect();
     ranges.sort_unstable();
     for pair in ranges.windows(2) {
         if pair[0].0 + pair[0].1 > pair[1].0 {
@@ -163,9 +163,10 @@ fn run(tape: &Tape, plant: Plant) -> Result<(), Broke> {
                     .map_err(|_| Broke::Harness("a layout".into()))?;
                 // Whether the frame must grow it where it is: the last block, aligned already,
                 // with room up to the bump's end.
-                let top = ptr.addr().get() + old.size() == frame.cursor.get().addr();
-                let aligned = ptr.addr().get() % new.align() == 0;
-                let room = ptr.addr().get() + new.size() <= frame.end.get();
+                let address = ptr.as_ptr() as usize;
+                let top = address + old.size() == frame.cursor.get() as usize;
+                let aligned = address % new.align() == 0;
+                let room = address + new.size() <= frame.end.get();
                 let used = frame.used();
                 let moved = match (grows, zeroed) {
                     // SAFETY: `live` retains the frame's latest pointer and matching

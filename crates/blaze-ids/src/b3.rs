@@ -144,13 +144,13 @@ fn stripe<const N: usize>(
                 rows[lane] = block_words(&first);
                 data.get(take..)?
             } else {
-                let (head, rest) = data.split_first_chunk::<BLOCK_LEN>()?;
+                let (head, rest) = crate::split_prefix::<BLOCK_LEN>(data)?;
                 rows[lane] = block_words(head);
                 rest
             };
             let mut remaining = trailing;
             for batch in &mut tails {
-                let (block, rest) = remaining.split_first_chunk::<BLOCK_LEN>()?;
+                let (block, rest) = crate::split_prefix::<BLOCK_LEN>(remaining)?;
                 batch[lane] = block;
                 remaining = rest;
             }

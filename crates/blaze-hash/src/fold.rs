@@ -123,21 +123,33 @@ pub(crate) const fn folded_multiply(x: u64, y: u64) -> u64 {
     (full as u64) ^ ((full >> 64) as u64)
 }
 
+/// Read one fixed-width block and leave the remaining bytes for the next round.
+#[inline(always)]
+pub(crate) fn take_block<const N: usize>(bytes: &[u8]) -> Option<([u8; N], &[u8])> {
+    let head = bytes.get(..N)?;
+    let mut block = [0; N];
+    block.copy_from_slice(head);
+    Some((block, &bytes[N..]))
+}
+
+#[inline(always)]
+fn ends<const N: usize>(bytes: &[u8]) -> Option<([u8; N], [u8; N])> {
+    let (first, _) = take_block::<N>(bytes)?;
+    let (last, _) = take_block::<N>(&bytes[bytes.len() - N..])?;
+    Some((first, last))
+}
+
 /// At most 16 bytes.
 #[inline(always)]
 fn hash_bytes_short(bytes: &[u8], accumulator: u64) -> u64 {
     let mut s0 = accumulator;
     let mut s1 = SEEDS[1];
-    if let (Some((lo, _)), Some((_, hi))) =
-        (bytes.split_first_chunk::<8>(), bytes.split_last_chunk::<8>())
-    {
-        s0 ^= u64::from_ne_bytes(*lo);
-        s1 ^= u64::from_ne_bytes(*hi);
-    } else if let (Some((lo, _)), Some((_, hi))) =
-        (bytes.split_first_chunk::<4>(), bytes.split_last_chunk::<4>())
-    {
-        s0 ^= u64::from(u32::from_ne_bytes(*lo));
-        s1 ^= u64::from(u32::from_ne_bytes(*hi));
+    if let Some((lo, hi)) = ends::<8>(bytes) {
+        s0 ^= u64::from_ne_bytes(lo);
+        s1 ^= u64::from_ne_bytes(hi);
+    } else if let Some((lo, hi)) = ends::<4>(bytes) {
+        s0 ^= u64::from(u32::from_ne_bytes(lo));
+        s1 ^= u64::from(u32::from_ne_bytes(hi));
     } else if let (Some(&lo), Some(&mid), Some(&hi)) =
         (bytes.first(), bytes.get(bytes.len() / 2), bytes.last())
     {
@@ -153,11 +165,9 @@ fn fold_lanes(lanes: &mut [u64], mut a: &[u8], mut b: &[u8]) {
     debug_assert_eq!(lanes.len() * 8, a.len());
     debug_assert_eq!(a.len(), b.len());
     for lane in lanes {
-        if let (Some((x, xs)), Some((y, ys))) =
-            (a.split_first_chunk::<8>(), b.split_first_chunk::<8>())
-        {
+        if let (Some((x, xs)), Some((y, ys))) = (take_block::<8>(a), take_block::<8>(b)) {
             *lane =
-                folded_multiply(u64::from_ne_bytes(*x) ^ *lane, u64::from_ne_bytes(*y) ^ SEEDS[0]);
+                folded_multiply(u64::from_ne_bytes(x) ^ *lane, u64::from_ne_bytes(y) ^ SEEDS[0]);
             a = xs;
             b = ys;
         }
@@ -198,13 +208,12 @@ fn hash_bytes_long(mut v: &[u8], accumulator: u64) -> u64 {
         if v.len() < threshold {
             break;
         }
-        if let (Some((a, rest)), Some((prefix, b))) =
-            (front.split_first_chunk::<16>(), back.split_last_chunk::<16>())
-        {
-            fold_lanes(&mut lanes[..2], a, b);
-            front = rest;
-            back = prefix;
-        }
+        // Each threshold guarantees at least one more block at both ends.
+        let (a, rest) = front.split_at(16);
+        let (prefix, b) = back.split_at(back.len() - 16);
+        fold_lanes(&mut lanes[..2], a, b);
+        front = rest;
+        back = prefix;
     }
     lanes[0] ^ lanes[1]
 }

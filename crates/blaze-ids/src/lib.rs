@@ -66,6 +66,14 @@ mod data;
 
 pub use blaze_hash::fixed_width_writes;
 
+/// Borrow a fixed-width prefix and its remainder without copying or advancing on short input.
+#[inline]
+fn split_prefix<const N: usize>(bytes: &[u8]) -> Option<(&[u8; N], &[u8])> {
+    let head: Result<&[u8; N], core::array::TryFromSliceError> = bytes.get(..N)?.try_into();
+    let Ok(prefix) = head else { return None };
+    Some((prefix, bytes.get(N..)?))
+}
+
 /// Counts allocations so the read paths' tests hold them to a budget.
 #[cfg(all(test, not(blaze_check)))]
 #[global_allocator]
@@ -116,11 +124,10 @@ impl ContentId {
         inputs: &[&[u8]],
         alloc: A,
     ) -> blaze_own::Vec<ContentId, A> {
-        hashed_many(inputs);
         many::of_many_in(&context_key(domain), inputs, alloc)
     }
 
-    /// [`ContentId::of_many_in`] into `out` (cleared first), working in the caller's `scratch`:
+    /// [`ContentId::of_many_in`] replacing `out`, working in the caller's `scratch`:
     /// a warm call whose `out` and `scratch` have the room allocates nothing.
     #[cfg(feature = "radix")]
     pub fn of_many_into<A: Allocator, B: Allocator + Clone>(
@@ -129,7 +136,6 @@ impl ContentId {
         out: &mut blaze_own::Vec<ContentId, A>,
         scratch: &mut ManyScratch<B>,
     ) {
-        hashed_many(inputs);
         many::of_many_into::<b3::Many, A, B>(&context_key(domain), inputs, out, scratch)
     }
 
@@ -232,7 +238,7 @@ type DomainKeys = [Once<(&'static str, ContextKey)>; DOMAIN_SLOTS];
 /// a one-block hash. A name at a second address gets a slot of its own holding the same key, as
 /// the key is derived from the text.
 fn home(name: &str) -> usize {
-    let word = name.as_ptr().addr() as u64 ^ (name.len() as u64).rotate_right(16);
+    let word = name.as_ptr() as usize as u64 ^ (name.len() as u64).rotate_right(16);
     (word.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 40) as usize & (DOMAIN_SLOTS - 1)
 }
 
@@ -679,7 +685,6 @@ impl<T: Send + Sync, A: Allocator + Clone + Send + Sync> Interner<T> for Sharded
                 *claimed = Claimed { next: start, end: start + BLOCK };
             }
             let raw = claimed.next;
-            claimed.next += 1;
             let (chunk, at) = chunk_of(raw);
             let slots = self.slots[chunk]
                 // alloc: once per chunk of slots, each twice the last: amortized, never per intern
@@ -694,6 +699,7 @@ impl<T: Send + Sync, A: Allocator + Clone + Send + Sync> Interner<T> for Sharded
             if slots[at].set((id, value)).is_err() {
                 unreachable!("index {raw} handed out twice");
             }
+            claimed.next += 1;
             let grow = vacancy.fill(probe_hash(&id), raw);
             shard.len.store(len + 1, Ordering::Relaxed);
             drop(claimed);

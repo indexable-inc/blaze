@@ -201,7 +201,7 @@ pub fn fill_os_random(into: &mut [u8]) -> Result<(), Errno> {
     }
     #[cfg(windows)]
     {
-        windows::random(into).map_err(|_| Errno::Io)
+        windows::random(into).map_err(windows::WinError::to_errno)
     }
     #[cfg(not(any(unix, windows)))]
     {

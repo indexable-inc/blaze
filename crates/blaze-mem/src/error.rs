@@ -150,7 +150,7 @@ pub enum OsError {
     /// Linux refused a writable reservation under the overcommit `mode` (`vm.overcommit_memory`):
     /// mode 2 charges every reservation whole, ignoring `MAP_NORESERVE`.
     Overcommit { bytes: usize, code: SysCode, mode: Overcommit },
-    /// Without virtual memory, the global allocator could not give the `bytes` of a reservation.
+    /// The backing allocator refused a reservation of `bytes` without an OS error code.
     WholeRefused { bytes: usize },
     /// NUMA node `node` is past the `most` nodes a mask names (Linux's `mbind`).
     NumaPastMask { node: u32, most: usize },

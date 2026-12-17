@@ -899,18 +899,7 @@ const ACL_FIRST_ENTRY: c_int = 0;
 pub fn has_extended_acl(path: &CStr) -> Result<bool, crate::Errno> {
     // SAFETY: `path` is a live NUL-terminated C string; `acl_get_file` allocates an `acl_t` on
     // success which we always release with `acl_free` before returning.
-    let acl = unsafe { cold::acl_get_file(path.as_ptr(), ACL_TYPE_EXTENDED) };
-    if acl.is_null() {
-        let errno = crate::posix::signal::errno();
-        return if errno == crate::Errno::NoEnt { Ok(false) } else { Err(errno) };
-    }
-    let mut entry: *mut c_void = core::ptr::null_mut();
-    // SAFETY: `acl` is a live `acl_t` returned by `acl_get_file`; `entry` is a live out-pointer.
-    // On macOS `<sys/acl.h>`, `acl_get_entry` returns 0 when an entry is returned and -1 otherwise.
-    let has_entry = unsafe { cold::acl_get_entry(acl, ACL_FIRST_ENTRY, &raw mut entry) } == 0;
-    // SAFETY: `acl` was returned by `acl_get_file` and is freed exactly once here.
-    let _ = unsafe { cold::acl_free(acl) };
-    Ok(has_entry)
+    unsafe { check_and_free_acl(cold::acl_get_file(path.as_ptr(), ACL_TYPE_EXTENDED)) }
 }
 
 /// File-descriptor twin of [`has_extended_acl`] (`acl_get_fd_np(..., ACL_TYPE_EXTENDED)`).
@@ -920,17 +909,35 @@ pub fn has_extended_acl(path: &CStr) -> Result<bool, crate::Errno> {
 #[blaze::nopanic]
 pub fn has_extended_acl_fd(fd: crate::Fd) -> Result<bool, crate::Errno> {
     // SAFETY: `fd` is passed to `acl_get_fd_np`; on success `acl` is freed below with `acl_free`.
-    let acl = unsafe { cold::acl_get_fd_np(fd.raw(), ACL_TYPE_EXTENDED) };
+    unsafe { check_and_free_acl(cold::acl_get_fd_np(fd.raw(), ACL_TYPE_EXTENDED)) }
+}
+
+/// # Safety
+///
+/// Pass the immediate result of an extended ACL lookup, transferring ownership on success.
+#[blaze::noalloc]
+#[blaze::nopanic]
+unsafe fn check_and_free_acl(acl: *mut c_void) -> Result<bool, crate::Errno> {
     if acl.is_null() {
         let errno = crate::posix::signal::errno();
         return if errno == crate::Errno::NoEnt { Ok(false) } else { Err(errno) };
     }
     let mut entry: *mut c_void = core::ptr::null_mut();
     // SAFETY: `acl` is a live `acl_t`; `entry` is a live out-pointer.
-    let has_entry = unsafe { cold::acl_get_entry(acl, ACL_FIRST_ENTRY, &raw mut entry) } == 0;
-    // SAFETY: `acl` was returned by `acl_get_fd_np` and is freed exactly once here.
-    let _ = unsafe { cold::acl_free(acl) };
-    Ok(has_entry)
+    let result = if unsafe { cold::acl_get_entry(acl, ACL_FIRST_ENTRY, &raw mut entry) } == 0 {
+        Ok(true)
+    } else {
+        // On a fresh, valid Darwin ACL, index zero is invalid (EINVAL) only for an empty ACL.
+        let errno = crate::posix::signal::errno();
+        if errno == crate::Errno::Inval { Ok(false) } else { Err(errno) }
+    };
+    // SAFETY: the lookup transferred this non-null ACL to us. Preserve a lookup error
+    // across the free, reporting a cleanup failure only when the lookup succeeded.
+    if unsafe { cold::acl_free(acl) } != 0 {
+        let errno = crate::posix::signal::errno();
+        return result.and(Err(errno));
+    }
+    result
 }
 
 /// `sysctlbyname` of a 32-bit integer: its value, or `None` where this macOS has no such name

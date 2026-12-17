@@ -390,7 +390,7 @@ impl Class {
     #[inline]
     fn give(&self, at: NonNull<u8>) -> bool {
         // Never publish a truncated or foreign index to the free stack.
-        let Some(offset) = at.addr().get().checked_sub(self.region.base().addr().get()) else {
+        let Some(offset) = (at.as_ptr() as usize).checked_sub(self.region.base().as_ptr() as usize) else {
             crate::sync::abort();
         };
         let Ok(index) = u32::try_from(offset / self.size) else { crate::sync::abort() };
@@ -1125,9 +1125,7 @@ impl Kept {
     ) -> Result<NonNull<[u8]>, core::alloc::AllocError> {
         if layout.size() == 0 {
             // A dangling pointer aligned to `layout`: the contract's zero-size block.
-            let at = NonNull::<u8>::without_provenance(
-                core::num::NonZeroUsize::new(layout.align()).ok_or(core::alloc::AllocError)?,
-            );
+            let at = NonNull::new(layout.align() as *mut u8).ok_or(core::alloc::AllocError)?;
             return Ok(NonNull::slice_from_raw_parts(at, 0));
         }
         let class = self.class(layout).map_err(|_| core::alloc::AllocError)?;
@@ -1168,7 +1166,7 @@ impl Kept {
                 let size = from.size();
                 // Recover the full class block even when the caller reborrowed only
                 // the bytes of its old layout.
-                let offset = ptr.addr().get() - from.region.base().addr().get();
+                let offset = ptr.as_ptr() as usize - from.region.base().as_ptr() as usize;
                 let block = from.region.at(offset);
                 if fill == Fill::Zeroed && size > old.size() {
                     // SAFETY: both layouts select this live block. Its region pointer covers
@@ -1210,13 +1208,12 @@ fn kept_grow_zeroed_clears_the_entire_class_tail() {
         let new = Layout::from_size_align(size, old.align()).unwrap();
         let block = kept.allocate(old).unwrap();
         let ptr = block.cast::<u8>();
-        let addr = ptr.addr();
         // SAFETY: we own the full block, and both requests fit the smallest class.
         let grown = unsafe {
             ptr.write_bytes(0xaa, block.len());
             kept.grow_zeroed(ptr, old, new).unwrap()
         };
-        assert_eq!(grown.cast::<u8>().addr(), addr);
+        assert_eq!(grown.cast::<u8>(), ptr);
         assert!(grown.len() > new.size());
         // SAFETY: the prefix was initialized above and grow_zeroed initializes the rest.
         let bytes = unsafe { grown.as_ref() };
@@ -1461,8 +1458,8 @@ mod vm_perf_tests {
             assert_eq!((after.warm, after.cold), (0, 0), "{after:?}");
             let mut addrs: Vec<usize> = retaken
                 .iter()
-                .map(|b| b.as_ptr().addr().get())
-                .chain(kept_live.iter().map(|(_, b)| b.as_ptr().addr().get()))
+                .map(|b| b.as_ptr().as_ptr() as usize)
+                .chain(kept_live.iter().map(|(_, b)| b.as_ptr().as_ptr() as usize))
                 .collect();
             addrs.sort_unstable();
             addrs.dedup();
