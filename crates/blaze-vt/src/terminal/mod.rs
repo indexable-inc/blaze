@@ -378,6 +378,19 @@ impl<'a> StringBuf<'a> {
         self.overflow = false;
     }
 
+    fn mark_overflow(&mut self) {
+        self.overflow = true;
+        with alloc = self.alloc { self.bytes.clear_and_free(); };
+    }
+
+    fn release_if_oversized(&mut self) {
+        if self.bytes.capacity() > crate::osc::MAX_BUF * 2 {
+            with alloc = self.alloc { self.bytes.clear_and_free(); };
+        } else {
+            self.bytes.clear();
+        }
+    }
+
     fn put(&mut self, data: &[u8]) {
         if self.overflow {
             return;
@@ -385,7 +398,7 @@ impl<'a> StringBuf<'a> {
         if data.len() > self.cap.saturating_sub(self.bytes.len())
             || (with alloc = self.alloc { self.bytes.try_extend_from_slice(data) }).is_err()
         {
-            self.overflow = true;
+            self.mark_overflow();
         }
     }
 }

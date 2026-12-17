@@ -97,6 +97,15 @@
         "crates/blaze-fact-shim/src/lib.rs",
         "crates/blaze-fact-shim/src/print_cfg.rs"
       ]
+    },
+    {
+      "lane": "H474",
+      "severity": "P1",
+      "summary": "Restrict RPC request file permissions to 0600 and fail fast on reply FIFO poll errors.",
+      "mechanism": "Create q-{pid}-{seq}.req with mode 0o600 alongside O_CREAT|O_EXCL|O_CLOEXEC so the RPC auth token and probe environment are never world-readable. Check PollEvents::ERR and PollEvents::NVAL on reply FIFO readiness instead of spinning on EOF until timeout.",
+      "files": [
+        "crates/blaze-fact-shim/src/lib.rs"
+      ]
     }
   ],
   "open": [
@@ -124,6 +133,7 @@
     "H320 static audit of all six safe-by-default rules. Reviewed all three production files. RPC environment reservations are limited to 256 entries and cfg output uses ordered collections. No builds or tests ran.",
     "H348 static review after H320 (#4181) found zero remaining production numeric, character or raw-pointer as casts. Use guarded argument, environment and file buffers and explicit length widening. No compilation, lint execution or tests ran.",
     "H406 static audit. No external callers of RpcReadyError::describe_in found. ProbeBytes retains its allocator and releases its cap buffer on all exits. cap::Vec growth and decode_probes require with alloc bindings. The parser recognizes with and using across editions in crates/parser/src/syntax_kind/keywords.rs. No builds or tests ran.",
-    "H445 static review of Unix and non-Unix paths, tests and blaze-proc-macro callers found no external use of the removed describe_in method. H406 changed collect_probe_env to an explicit allocator but needed_env_names still requires using alloc. Guarded references are dropped before their owners and File owns each opened descriptor. No casts, macro_rules definitions, unsafe blocks or unchecked production indexing found. The hosted library and binary prevent an edition flip. No builds or tests ran."
+    "H445 static review of Unix and non-Unix paths, tests and blaze-proc-macro callers found no external use of the removed describe_in method. H406 changed collect_probe_env to an explicit allocator but needed_env_names still requires using alloc. Guarded references are dropped before their owners and File owns each opened descriptor. No casts, macro_rules definitions, unsafe blocks or unchecked production indexing found. The hosted library and binary prevent an edition flip. No builds or tests ran.",
+    "H474 security audit hardened secret-bearing probe RPC request file mode (0600), reply FIFO POLLERR/POLLNVAL handling, and added open_regular directory refusal coverage. No builds or tests ran."
   ]
 }

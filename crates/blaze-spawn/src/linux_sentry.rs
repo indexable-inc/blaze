@@ -2766,7 +2766,7 @@ impl<'a> LinuxSentry<'a> {
             let desc = self.open_files.get(&desc_id).ok_or(EBADF)?;
             return self.stat_for_desc(desc);
         }
-        let base_dir = self.dir_for_at(pid, dirfd)?;
+        let base_dir = self.dir_for_path(pid, dirfd, raw_path.as_str())?;
         let follow = (flags & crate::linux_abi::AT_SYMLINK_NOFOLLOW) == 0;
         let resolved = self.vfs.resolve_path(base_dir.as_str(), raw_path.as_str(), follow)?;
         let path_str = resolved.as_str();
@@ -2976,7 +2976,7 @@ impl<'a> LinuxSentry<'a> {
             Ok(value) => value,
             Err(e) => return neg_errno(e),
         };
-        let base = match self.dir_for_at(pid, dirfd) {
+        let base = match self.dir_for_path(pid, dirfd, raw.as_str()) {
             Ok(value) => value,
             Err(e) => return neg_errno(e),
         };
@@ -2998,7 +2998,7 @@ impl<'a> LinuxSentry<'a> {
             Ok(value) => value,
             Err(e) => return neg_errno(e),
         };
-        let base = match self.dir_for_at(pid, dirfd) {
+        let base = match self.dir_for_path(pid, dirfd, raw.as_str()) {
             Ok(value) => value,
             Err(e) => return neg_errno(e),
         };
@@ -3029,11 +3029,11 @@ impl<'a> LinuxSentry<'a> {
             Ok(value) => value,
             Err(e) => return neg_errno(e),
         };
-        let old_base = match self.dir_for_at(pid, old_dirfd) {
+        let old_base = match self.dir_for_path(pid, old_dirfd, old_raw.as_str()) {
             Ok(value) => value,
             Err(e) => return neg_errno(e),
         };
-        let new_base = match self.dir_for_at(pid, new_dirfd) {
+        let new_base = match self.dir_for_path(pid, new_dirfd, new_raw.as_str()) {
             Ok(value) => value,
             Err(e) => return neg_errno(e),
         };
@@ -3060,7 +3060,7 @@ impl<'a> LinuxSentry<'a> {
             Ok(value) => value,
             Err(e) => return neg_errno(e),
         };
-        let base = match self.dir_for_at(pid, dirfd) {
+        let base = match self.dir_for_path(pid, dirfd, link_raw.as_str()) {
             Ok(value) => value,
             Err(e) => return neg_errno(e),
         };
@@ -3087,7 +3087,7 @@ impl<'a> LinuxSentry<'a> {
             Ok(value) => value,
             Err(e) => return neg_errno(e),
         };
-        let base = match self.dir_for_at(pid, dirfd) {
+        let base = match self.dir_for_path(pid, dirfd, raw.as_str()) {
             Ok(value) => value,
             Err(e) => return neg_errno(e),
         };
@@ -3228,7 +3228,7 @@ impl<'a> LinuxSentry<'a> {
             Ok(value) => value,
             Err(e) => return neg_errno(e),
         };
-        let base = match self.dir_for_at(pid, dirfd) {
+        let base = match self.dir_for_path(pid, dirfd, raw.as_str()) {
             Ok(value) => value,
             Err(e) => return neg_errno(e),
         };
@@ -3596,7 +3596,7 @@ impl<'a> LinuxSentry<'a> {
             Ok(value) => value,
             Err(e) => return neg_errno(e),
         };
-        let base = match self.dir_for_at(pid, dirfd) {
+        let base = match self.dir_for_path(pid, dirfd, raw.as_str()) {
             Ok(value) => value,
             Err(e) => return neg_errno(e),
         };
@@ -4544,10 +4544,10 @@ impl<'a> LinuxSentry<'a> {
                     true
                 }
             });
-            // Explicit SIG_IGN requests automatic reaping. The default
-            // disposition also suppresses delivery but retains wait status.
+            // Default SIGCHLD retains wait status unless SA_NOCLDWAIT is set.
+            const SA_NOCLDWAIT: u64 = 2;
             let auto_reap = ppid == 1 || self.signal_action(ppid, crate::linux_abi::SIGCHLD)
-                .is_some_and(|action| action.sa_handler == SIG_IGN);
+                .is_some_and(|action| action.sa_handler == SIG_IGN || action.sa_flags & SA_NOCLDWAIT != 0);
             if auto_reap && self.processes.remove(&pid).is_none() {
                 return SentryEffect::Fault { tid, signal: SIGSEGV, addr: 0, reason: "missing zombie" };
             }
@@ -6646,6 +6646,14 @@ impl<'a> LinuxSentry<'a> {
                 addrlen_va,
                 op_kind,
             };
+        }
+    }
+
+    fn dir_for_path(&self, pid: u32, dirfd: i32, raw_path: &str) -> Result<GuardedString<'a>, u16> {
+        if raw_path.starts_with('/') {
+            Ok(GuardedString::from_str_in("/", self.alloc))
+        } else {
+            self.dir_for_at(pid, dirfd)
         }
     }
 

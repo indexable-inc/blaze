@@ -234,6 +234,21 @@
         "crates/blaze-vt/src/terminal/modes.rs",
         "crates/blaze-vt/src/wire_tests.rs"
       ]
+    },
+    {
+      "lane": "H474",
+      "severity": "P1",
+      "summary": "Harden VT REP/Zalgo/OSC DoS bounds, Kitty shm/path traversal, ExtTable compaction, and left/top margin cursor motion.",
+      "mechanism": "Bound CSI REP (print_repeat) to remaining row width when wraparound is off and screen area (min 256) when on. Cap combining marks at 32 per cell in default (non-2027) mode and compact ExtTable dead slots before refusing MAX_GRAPHEME_SLOTS. Short-circuit and clear_and_free oversized/overflowed OSC buffers so huge OSC 52 streams do not pin megabytes. Reject path traversal and nested slashes in Kitty SharedMemory names and non-absolute/.. paths in LoadingImage::resolved. Fix CUB/BS left-margin and reverse-wrap above top-margin cursor bounds.",
+      "files": [
+        "crates/blaze-vt/src/kitty/image.rs",
+        "crates/blaze-vt/src/screen.rs",
+        "crates/blaze-vt/src/terminal/dispatch.rs",
+        "crates/blaze-vt/src/terminal/mod.rs",
+        "crates/blaze-vt/src/terminal/ops.rs",
+        "crates/blaze-vt/src/terminal/print.rs",
+        "crates/blaze-vt/src/terminal_tests.rs"
+      ]
     }
   ],
   "open": [
@@ -268,6 +283,7 @@
     "H406 repository-wide source search found no external reply encoder calls. Snapshot and host reply transfers require a coordinated port. No blaze-std dependency. Static review only, no compilation or tests.",
     "H406 retains scoped with alloc bindings for cap growth and map mutation. crates/parser/src/tests/regions_using.rs covers with_expr_bare_and_paren_forms under Edition::CURRENT, which crates/edition/src/lib.rs defines as Edition2024. crates/blaze-own/src/cap.rs requires the capability and provides no explicit try_push_in or try_extend_from_slice_in methods. Both reply destinations truncate to the starting length on allocation refusal.",
     "H445 static review found no workspace use of Payload or Outline deref coercions outside blaze-vt. The harness-vt and blaze-shell host transfers remain unchanged. Reviewed H406 reply rollback, cap growth, map mutation, guard cleanup and page recycling against blaze-own. No external callsite mismatch found.",
-    "H445 marks the crate ready by source and manifest inspection only. Its normal dependencies are workspace paths. Test-only extern crate alloc and the retained host Vec types do not match LegacyVecInBlazeEdition in blaze-lint. No build or tests ran."
+    "H445 marks the crate ready by source and manifest inspection only. Its normal dependencies are workspace paths. Test-only extern crate alloc and the retained host Vec types do not match LegacyVecInBlazeEdition in blaze-lint. No build or tests ran.",
+    "H474 security audit hardened CSI REP amplification, default-mode combining-mark Zalgo floods, ExtTable dead-slot compaction, OSC overflow memory release, Kitty shm/resolved path traversal, and cursor margin clamping while preserving edition_2026_11_ready: true. No builds or tests ran."
   ]
 }

@@ -1052,6 +1052,32 @@ fn failed_pipe_read_preserves_bytes_and_close_range_can_defer_close() {
 }
 
 #[test]
+fn sigchld_no_cldwait_wakes_parent_without_wait_status() {
+    use crate::linux_abi::{ECHILD, SIG_DFL, SIGCHLD};
+
+    let alloc = heap();
+    let elf = with alloc = alloc { build_test_elf64(ET_EXEC, 0x40_1000, 0x40_1000, None) };
+    let mut guest = SimGuest::new(LinuxSentry::hermetic(cid(99), "/tmp", alloc));
+    let _ = guest.load_root("/bin/app", elf.as_slice(), &["/bin/app"], &[], "/tmp").expect("load");
+    let _ = guest.syscall(SYS_BRK, [0; 6]);
+    let buf = guest.regs.x[0];
+    let _ = guest.syscall(SYS_BRK, [buf + 4096, 0, 0, 0, 0, 0]);
+    let act = LinuxSigAction { sa_handler: SIG_DFL, sa_flags: 2, sa_restorer: 0, sa_mask: 0 };
+    guest.sentry.active_address_space_mut().expect("parent").write_bytes(buf, &act.to_le_bytes(), true).expect("action");
+    let _ = guest.syscall(SYS_RT_SIGACTION, [u64::from(SIGCHLD), buf, 0, 8, 0, 0]);
+    assert_eq!(guest.ret_i64(), 0);
+    let _ = guest.syscall(SYS_CLONE, [u64::from(SIGCHLD), 0, 0, 0, 0, 0]);
+    let child = u64::try_from(guest.ret_i64()).expect("child pid");
+    let wait = guest.syscall(SYS_WAIT4, [child, 0, 0, 0, 0, 0]);
+    assert!(matches!(wait, SentryEffect::SwitchThread { to_tid: 1001, .. }));
+    let exit = guest.syscall(SYS_EXIT_GROUP, [23, 0, 0, 0, 0, 0]);
+    assert!(matches!(exit, SentryEffect::SwitchThread { to_tid: 1000, .. }));
+    assert_eq!(guest.ret_i64(), -i64::from(ECHILD));
+    let _ = guest.syscall(SYS_WAIT4, [child, 0, 0, 0, 0, 0]);
+    assert_eq!(guest.ret_i64(), -i64::from(ECHILD));
+}
+
+#[test]
 fn child_exit_closes_pipe_before_wait_status_retry() {
     let alloc = heap();
     let elf = with alloc = alloc { build_test_elf64(ET_EXEC, 0x40_1000, 0x40_1000, None) };
@@ -1321,4 +1347,31 @@ fn sparse_mremap_preserves_protected_pages_and_rejects_invalid_moves_atomically(
     assert_eq!(space.read_u32(moved + offset), Ok(marker));
     assert_eq!(space.read_u32(moved + len), Ok(0));
     assert_eq!(space.resident_pages(), pages + 1);
+}
+
+#[test]
+fn absolute_at_syscalls_ignore_invalid_dirfd_while_relative_refuse() {
+    use crate::linux_abi::{AT_REMOVEDIR, EBADF, SYS_MKDIRAT, SYS_NEWFSTATAT, SYS_UNLINKAT};
+
+    let alloc = heap();
+    let elf = with alloc = alloc { build_test_elf64(ET_EXEC, 0x40_1000, 0x40_1000, None) };
+    let mut guest = SimGuest::new(LinuxSentry::hermetic(cid(101), "/tmp", alloc));
+    let _ = guest.load_root("/bin/app", elf.as_slice(), &["/bin/app"], &[], "/tmp").expect("load");
+    let _ = guest.syscall(SYS_BRK, [0; 6]);
+    let buf = guest.regs.x[0];
+    let _ = guest.syscall(SYS_BRK, [buf + 4096, 0, 0, 0, 0, 0]);
+    let abs = b"/tmp/absdir\0";
+    let rel = b"reldir\0";
+    let space = guest.sentry.active_address_space_mut().expect("space");
+    space.write_bytes(buf, abs, true).expect("abs");
+    space.write_bytes(buf + 64, rel, true).expect("rel");
+    let bad_fd = u64::from(99u32);
+    let _ = guest.syscall(SYS_MKDIRAT, [bad_fd, buf, 0o755, 0, 0, 0]);
+    assert_eq!(guest.ret_i64(), 0);
+    let _ = guest.syscall(SYS_NEWFSTATAT, [bad_fd, buf, buf + 128, 0, 0, 0]);
+    assert_eq!(guest.ret_i64(), 0);
+    let _ = guest.syscall(SYS_UNLINKAT, [bad_fd, buf, u64::from(AT_REMOVEDIR), 0, 0, 0]);
+    assert_eq!(guest.ret_i64(), 0);
+    let _ = guest.syscall(SYS_MKDIRAT, [bad_fd, buf + 64, 0o755, 0, 0, 0]);
+    assert_eq!(guest.ret_i64(), -i64::from(EBADF));
 }

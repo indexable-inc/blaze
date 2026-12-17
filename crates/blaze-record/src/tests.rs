@@ -41,6 +41,7 @@ struct Memory {
     /// Every put that landed, in order.
     log: RefCell<Vec<(Kind, ContentId, Vec<u8>)>>,
     clashes: Cell<u32>,
+    competing_put: Cell<Option<&'static [u8]>>,
     tally: Tally,
 }
 
@@ -53,6 +54,10 @@ impl Store for Memory {
     }
 
     fn put(&self, kind: Kind, key: ContentId, bytes: &[u8]) -> Result<(), &'static str> {
+        if let Some(winner) = self.competing_put.take() {
+            self.put(kind, key, winner)?;
+            return Err("key already occupied");
+        }
         let mut kept = self.kept.borrow_mut();
         match kept.get(&(kind, key)) {
             Some(held) if held == bytes => Ok(()),
@@ -75,6 +80,17 @@ impl Store for Memory {
     fn tally(&self) -> &Tally {
         &self.tally
     }
+}
+
+#[test]
+fn a_refused_answer_put_recognizes_the_winning_writer() {
+    let store = Memory::default();
+    let key = base_key(0);
+    store.competing_put.set(Some(b"first"));
+    assert_eq!(keep_answer(&store, key, b"second"), Err(Error::TwoAnswers { key }));
+    let same = base_key(1);
+    store.competing_put.set(Some(b"same"));
+    assert_eq!(keep_answer(&store, same, b"same"), Ok(Kept::Held));
 }
 
 /// One run of the work: what it read (sorted by name, each once) and its answer.

@@ -143,6 +143,16 @@
         "crates/blaze-spawn/src/linux_vm.rs",
         "crates/blaze-spawn/src/sentry.rs"
       ]
+    },
+    {
+      "lane": "H474",
+      "severity": "P1",
+      "summary": "Honor SA_NOCLDWAIT child auto-reaping and ignore invalid dirfd on absolute *at syscalls.",
+      "mechanism": "Auto-reap exiting children when parent sets SA_NOCLDWAIT on SIGCHLD. Introduce dir_for_path so stat_at, mkdirat, unlinkat, renameat2, symlinkat, readlinkat, faccessat, and fchmodat ignore dirfd for absolute paths while continuing to validate dirfd on relative paths, matching POSIX and openat/execve.",
+      "files": [
+        "crates/blaze-spawn/src/linux_sentry.rs",
+        "crates/blaze-spawn/src/linux_sentry_tests.rs"
+      ]
     }
   ],
   "open": [
@@ -185,7 +195,8 @@
     "H348 static review after H320 (#4181) found zero remaining production numeric, character or raw-pointer as casts. Make the cleanup callback type and Linux constant conversion explicit. No compilation, lint execution or tests ran.",
     "H406 repository-wide source review found no external users of the changed sentry, VM, guarded container or request encoding signatures. SpawnAnswer::decode keeps its signature for blaze-proc-macro in crates/blaze-proc-macro/src/spawn_records.rs:68. SpawnAnswer::new moves invalid paths into errors without allocating. Internal guarded push, extension and copy routines, Clone implementations, VM seeding and private scheduler maps still use infallible allocation. Private frame shares use ARc for ordinary release on removal. No compiler or tests ran.",
     "H406 supersedes H320's indexing note. GuardedVec has no Index or IndexMut, and the initial-stack test reads a slice. Mapping changes now stage fallible VMA splits and label copies before publication and advance mmap_cursor only after insertion. A refused cross-page write preserves guest bytes. Frames acquired before refusal can remain resident or private, with lazy_allocs and cow_splits reflecting that work.",
-    "H445 static review. The manifest already selects blaze-2026.11. No remaining edition blockers identified in src or the package. No build script or separate tests directory. Checked H406 changes across unit tests, Windows WHPX, Linux simulation, guard teardown and allocator scopes. The blaze-build-script and blaze-proc-macro callers retain compatible request construction, keying, answer encoding and decoding. Neither consumes the newly typed tree or ELF errors. The two H406 open entries concern infallible allocation in unchanged interfaces, not broken callers. No compiler, lint or test execution."
+    "H445 static review. The manifest already selects blaze-2026.11. No remaining edition blockers identified in src or the package. No build script or separate tests directory. Checked H406 changes across unit tests, Windows WHPX, Linux simulation, guard teardown and allocator scopes. The blaze-build-script and blaze-proc-macro callers retain compatible request construction, keying, answer encoding and decoding. Neither consumes the newly typed tree or ELF errors. The two H406 open entries concern infallible allocation in unchanged interfaces, not broken callers. No compiler, lint or test execution.",
+    "H474 security audit verified VFS symlink-loop/path-traversal confinement, CLOEXEC isolation across execve/dup3/pipe2/socketpair/accept4, ELF64/WHPX bounds, and fixed SA_NOCLDWAIT auto-reaping and POSIX absolute-path *at dirfd handling while preserving edition_2026_11_ready: true. No builds or tests ran."
   ],
   "edition_2026_11_ready": true,
   "edition_2026_11_blockers": []

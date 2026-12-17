@@ -144,6 +144,16 @@
       "files": [
         "crates/blaze-launcher/src/bootstrap_stream.rs"
       ]
+    },
+    {
+      "lane": "H474",
+      "severity": "P1",
+      "summary": "Harden bootstrap symlink/TOCTOU checks, sidecar NUL/HOME validation, telemetry meta writes, and viewer startup cleanup.",
+      "mechanism": "Normalize trailing separators and . components via Path::components before lstat in ensure_no_symlink_components so --home symlink/ or symlink/. cannot bypass symlink refusal; open cached segments and existing manifests with O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC on Unix and FILE_FLAG_OPEN_REPARSE_POINT on Windows with bounded exact-length reads. Reject empty/NUL decoded hex_path sidecar paths and relative/traversal/NUL HOME values in bundle_marker_cache_dir. Sanitize newlines/NULs from argv[0] and validate regular single-link inode before truncating telemetry .meta (O_NOFOLLOW|O_CLOEXEC, 0600). Retry EINTR-interrupted viewer sleeps for remaining time and kill/reap the viewer child on startup timeout or error.",
+      "files": [
+        "crates/blaze-launcher/src/bootstrap.rs",
+        "crates/blaze-launcher/src/unix.rs"
+      ]
     }
   ],
   "open": [],
@@ -164,6 +174,7 @@
     "H320 static audit of all six safe-by-default rules. Reviewed all five production files, including the unchanged bootstrap and main entry points. No builds or tests ran.",
     "H348 static review after H320 (#4181) found zero remaining production numeric, character or raw-pointer as casts. Migrate private bootstrap and Unix argument buffers and make pointer conversions explicit. No compilation, lint execution or tests ran.",
     "H380 static review. Unix descriptors already have owners and panic capture validates raw bytes before obtaining a UTF-8 prefix. The terminal fault diagnostic remains best effort. No builds or tests ran.",
-    "H406 static audit found no external bootstrap callers. The existing Transport::receive capability signature and process-lifetime mutable transport reference are required by blaze-comptime-sys in crates/blaze-comptime-sys/src/child.rs. install internally retains fallible Box::try_new_in plus leak_static because cap::Box has no static transfer operation. Test bundle fixtures retain the output type required by blaze-remote in crates/blaze-remote/src/store_bundle.rs. No builds or tests ran."
+    "H406 static audit found no external bootstrap callers. The existing Transport::receive capability signature and process-lifetime mutable transport reference are required by blaze-comptime-sys in crates/blaze-comptime-sys/src/child.rs. install internally retains fallible Box::try_new_in plus leak_static because cap::Box has no static transfer operation. Test bundle fixtures retain the output type required by blaze-remote in crates/blaze-remote/src/store_bundle.rs. No builds or tests ran.",
+    "H474 security audit hardened bootstrap trailing-slash symlink detection and O_NOFOLLOW bounded reads, sidecar hex_path NUL rejection, HOME cache-dir validation, O_NOFOLLOW telemetry .meta sanitization, EINTR-safe viewer polling, and viewer child reaping on failed startup. No builds or tests ran."
   ]
 }

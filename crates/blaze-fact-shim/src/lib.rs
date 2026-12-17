@@ -361,7 +361,9 @@ pub fn rpc_ask_rustc_probe<'a>(
         let candidate = format!("{pid}-{seq}");
         let path = rpc_dir.join(format!("q-{candidate}.req"));
         let mut options = std::fs::OpenOptions::new();
-        options.custom_flags(core::ffi::c_int::from_ne_bytes(OpenFlags::CLOSE_ON_EXEC.bits().to_ne_bytes()));
+        options
+            .mode(0o600)
+            .custom_flags(core::ffi::c_int::from_ne_bytes(OpenFlags::CLOSE_ON_EXEC.bits().to_ne_bytes()));
         match options.write(true).create_new(true).open(&path) {
             Ok(mut f) => {
                 if let Err(e) = f.write_all(req_bytes.as_slice()) {
@@ -427,7 +429,13 @@ pub fn rpc_ask_rustc_probe<'a>(
         }
         let mut fds = [PollFd::new(Fd::new(reply_fifo.as_raw_fd()), PollEvents::IN)];
         match readable("blaze-fact-shim waiting for parent probe RPC reply", &mut fds, Some(deadline), &clock) {
-            Ok(Waited::Ready(_)) => continue,
+            Ok(Waited::Ready(_)) => {
+                let found = fds[0].found();
+                if found.contains(PollEvents::ERR) || found.contains(PollEvents::NVAL) {
+                    return fail_pending("reply FIFO reported poll error");
+                }
+                continue;
+            }
             Ok(Waited::Deadline) => {
                 return fail_pending(&format!("timed out after {} ms waiting for parent ProbeChecker", timeout.as_millis()));
             }
@@ -751,5 +759,14 @@ mod tests {
         );
         assert!(!refused.answered);
         assert_eq!(refused.code, REFUSED_CODE);
+    }
+
+    #[test]
+    fn open_regular_refuses_directories() {
+        let err = open_regular(&std::env::temp_dir()).expect_err("directory is not a regular file");
+        #[cfg(unix)]
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        #[cfg(not(unix))]
+        assert!(matches!(err.kind(), io::ErrorKind::InvalidInput | io::ErrorKind::PermissionDenied));
     }
 }

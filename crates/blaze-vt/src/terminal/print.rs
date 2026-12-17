@@ -113,6 +113,11 @@ impl<P: Planted<VtPlant>> Terminal<'_, P> {
             {
                 return;
             }
+            // Match mode 2027's 32-codepoint per-cell cap so combining-mark floods
+            // cannot grow a single cell to 65,535 codepoints.
+            if s.graphemes(prev).len() >= 32 {
+                return;
+            }
             s.append_grapheme(r, px, c);
             return;
         }
@@ -296,11 +301,27 @@ impl<P: Planted<VtPlant>> Terminal<'_, P> {
     }
 
     /// REP: the last printed character `n` more times (at least once), if one was printed.
+    /// Bounded against huge CSI repeat counts (`CSI 999999999 b`) while preserving final
+    /// cursor column alignment within the active region.
     pub(super) fn print_repeat(&mut self, n: usize) {
-        if let Some(c) = self.previous_char {
-            for _ in 0..n.max(1) {
-                self.print(c);
+        let Some(c) = self.previous_char else { return };
+        let count = n.max(1);
+        let effective = if !self.modes.get(Mode::Wraparound) {
+            let x = self.scr().cursor.x;
+            let right_limit = if x > self.region.right { self.cols } else { self.region.right + 1 };
+            count.min(right_limit.saturating_sub(x).max(1))
+        } else {
+            let cap = self.cols.saturating_mul(self.rows).max(256);
+            if count > cap {
+                let width = self.region.right.saturating_sub(self.region.left).saturating_add(1).max(1);
+                let per_row = if cp_width(c) == 2 && width > 1 { (width / 2).max(1) } else { width };
+                cap + (count - cap) % per_row
+            } else {
+                count
             }
+        };
+        for _ in 0..effective {
+            self.print(c);
         }
     }
 }

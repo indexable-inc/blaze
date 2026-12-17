@@ -100,12 +100,15 @@ impl<P: Planted<VtPlant>> Sink for Terminal<'_, P> {
     }
 
     fn osc_put(&mut self, b: u8) {
+        if self.osc.overflow {
+            return;
+        }
         // ghostty captures at most `MAX_BUF` bytes after the number's `;` but for the unbounded
         // commands: past that (and the longest number, `5522;`) the OSC is invalid, so the
         // capture stops there rather than at the cap.
         let len = self.osc.bytes.len();
         if len >= crate::osc::MAX_BUF + 5 && !crate::osc::unbounded(&self.osc.bytes) {
-            self.osc.overflow = true;
+            self.osc.mark_overflow();
             return;
         }
         self.osc.put(&[b]);
@@ -113,6 +116,7 @@ impl<P: Planted<VtPlant>> Sink for Terminal<'_, P> {
 
     fn osc_end(&mut self, end: Terminator) {
         if self.osc.overflow {
+            self.osc.mark_overflow();
             self.stats.strings_truncated = self.stats.strings_truncated.saturating_add(1);
             return;
         }
@@ -121,7 +125,7 @@ impl<P: Planted<VtPlant>> Sink for Terminal<'_, P> {
         swap_linear(&mut self.osc.bytes, &mut buf);
         self.osc(&buf, end);
         swap_linear(&mut self.osc.bytes, &mut buf);
-        self.osc.bytes.clear();
+        self.osc.release_if_oversized();
     }
 
     fn dcs_hook(&mut self, dcs: &Dcs<'_>) {
