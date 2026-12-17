@@ -102,9 +102,6 @@ fn copy_tree<'a>(
     alloc: Alloc<'a>,
 ) -> Result<usize, GenCliError> {
     let src_path = Path::new(src_prefix)?;
-    if root.stat(cx, &src_path)?.is_none() {
-        return Ok(0);
-    }
     let mut rel_files = LinearGuard::new(Vec::new(), move |v: Vec<Path>| v.drop_with(alloc));
     let walk_res = root.walk(cx, Some(&src_path), STATIC_WALK_LIMITS, cx.frame(), |entries, enter| {
         for i in 0..entries.len() {
@@ -197,7 +194,6 @@ fn main(
 
     let dist = root.subdir(&Path::new(out_dir).map_err(GenCliError::from)?);
     let meta = root.subdir(&Path::new(gen_dir).map_err(GenCliError::from)?);
-    let yc_bytes = read_asset(cx, &root, "crates/blaze-site/assets/yc.svg", false)?;
     let sig_bytes = read_asset(cx, &root, "crates/blaze-site/assets/signature.svg", false)?;
     let tweets_bytes = read_asset(cx, &root, "site/gen/tweets.json", false)?;
     let github_bytes = read_asset(cx, &root, "site/gen/github.json", false)?;
@@ -210,8 +206,6 @@ fn main(
     }
 
     let inputs = BuildInputs {
-        yc_svg: core::str::from_utf8(yc_bytes.as_slice())
-            .map_err(|e| GenCliError::Utf8("yc.svg", e))?.trim(),
         signature_svg: core::str::from_utf8(sig_bytes.as_slice())
             .map_err(|e| GenCliError::Utf8("signature.svg", e))?.trim(),
         tweets_json: core::str::from_utf8(tweets_bytes.as_slice())
@@ -235,6 +229,8 @@ fn main(
 
     // Publish the exact --wasm bytes hashed above after copying any bundled default.
     let copied = copy_tree(cx, &root, "site/static", &dist, alloc)?;
+    let fire = dist.subdir(&Path::new("brand/fire").map_err(GenCliError::from)?);
+    let copied = copied + copy_tree(cx, &root, "docs/brand/fire", &fire, alloc)?;
     if wasm_override.is_some() {
         let p = Path::new("blaze_site.wasm").map_err(GenCliError::from)?;
         dist.publish_unsynced(cx, &p, Content::bytes(wasm_bytes.as_slice()), Unsynced::No)
@@ -243,7 +239,6 @@ fn main(
     for &(src, dst_leaf) in &[
         ("site/install.sh", "install.sh"),
         ("site/install.ps1", "install.ps1"),
-        ("docs/paper/blaze.pdf", "paper.pdf"),
     ] {
         let data = read_asset(cx, &root, src, false)?;
         if !data.is_empty() {

@@ -77,7 +77,7 @@ pub(crate) fn mount_path(base: &str) -> Option<&str> {
 
 #[test]
 fn generated_names_and_mounts_use_canonical_segments() {
-    assert!(site_file("rfcs/linear-types.html"));
+    assert!(site_file("v0.2/index.html"));
     assert_eq!(mount_path("/blaze/"), Some("/blaze"));
     assert_eq!(mount_path("/"), Some(""));
     for bad in ["", "../a", "a/../b", "/a", "a//b", "a/.", "%2e%2e", "C:/x", "a\\b", "a\0b", "aux.txt", "a/b."] {
@@ -88,7 +88,7 @@ fn generated_names_and_mounts_use_canonical_segments() {
     }
 }
 
-/// Resolve a site-relative href against `Served.base` (`/rfcs/x` -> `/blaze/rfcs/x`).
+/// Resolve a site-relative href against `Served.base` (`/install` -> `/blaze/install`).
 pub fn write_href<'a>(out: &mut RenderBuffer<'a>, served: Served, path: &str) {
     let path = crate::href::safe_href(path);
     if path.starts_with('/') {

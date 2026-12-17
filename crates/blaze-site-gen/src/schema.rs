@@ -2,7 +2,7 @@
 //!
 //! Replaces `site/content/schema.flecs` with zero-cost Rust/Blaze components, tags, and typed
 //! Flecs 4.2 [`Relation`] markers (`Exclusive`, `Traversable`, `Acyclic`, `Parent` hierarchy,
-//! and `Page` / `Rfc` prefabs).
+//! and `Page` prefab).
 
 use blaze_ecs::{OnDeletePolicy, Relation};
 
@@ -10,19 +10,9 @@ use blaze_ecs::{OnDeletePolicy, Relation};
 // Typed Relations (Flecs 4.2 parity)
 // -----------------------------------------------------------------------------
 
-/// Exclusive status relation on RFCs and open issues: `(Status, Draft | Discussing | Accepted | Rejected | Open | Resolved)`.
-pub struct Status;
-impl Relation for Status {
-    const EXCLUSIVE: bool = true;
-}
-
 /// Citation pair from a content block to a `RefEntry` entity: `(Cites, refs::<id>)`.
 pub struct Cites;
 impl Relation for Cites {}
-
-/// Reading dependency pair between pages: `(DependsOn, site::<page>)`.
-pub struct DependsOn;
-impl Relation for DependsOn {}
 
 /// Exclusive sidebar group membership: `(InGroup, nav::<section>)`.
 pub struct InGroup;
@@ -32,16 +22,12 @@ impl Relation for InGroup {
 }
 
 // -----------------------------------------------------------------------------
-// Status & Marker Tags
+// Marker Tags
 // -----------------------------------------------------------------------------
 
 /// Marks an entity as a site page (attached to the `Page` prefab).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PageTag;
-
-/// Marks an entity as an RFC page (attached to the `Rfc` prefab).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct RfcTag;
 
 /// Container marker: unordered bullet list `<ul>`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,10 +37,6 @@ pub struct UlTag;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OlTag;
 
-/// Widget marker: renders the sorted index of all `Rfc` entities.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct RfcIndexTag;
-
 /// Widget marker: renders the numbered References list of all cited `RefEntry` entities.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReferencesTag;
@@ -62,13 +44,6 @@ pub struct ReferencesTag;
 /// Marks the default-selected `Pick` inside a `Picker`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PickedTag;
-
-/// Status target marker tag for status entities.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct StatusKind {
-    pub label: &'static str,
-    pub css_class: &'static str,
-}
 
 // -----------------------------------------------------------------------------
 // Site & Page Metadata Components
@@ -81,7 +56,7 @@ pub struct Served {
     pub base: &'static str,
 }
 
-/// Pixel-art wordmark lockup metadata (`56x16` cells).
+/// Pixel-art wordmark paths and native grid dimensions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Brand {
     pub dark: &'static str,
@@ -113,12 +88,6 @@ pub struct TabTitle {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Description {
     pub text: &'static str,
-}
-
-/// RFC sequence number (`0001`, `0002`, ...).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct RfcNumber {
-    pub value: u32,
 }
 
 /// Sidebar row for a page (`label` and sort `order` inside its `NavGroup`).
@@ -169,7 +138,6 @@ pub enum Block {
     Ol,
     Picker { label: &'static str },
     Pick { label: &'static str, picked: bool },
-    RfcIndex,
     References,
 }
 

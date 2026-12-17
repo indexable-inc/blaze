@@ -11,7 +11,7 @@
 //! - `site_wasm_dealloc(handle: u32, ptr: u32, len: u32)`: release host-written buffer bytes
 //! - `site_wasm_out_ptr(handle: u32) -> u32` / `site_wasm_out_len(handle: u32) -> u32`: read output buffer
 //! - `site_wasm_load_search(handle: u32, ptr: u32, len: u32) -> i32`: ingest `search.json`
-//! - `site_wasm_query_search(handle: u32, ptr: u32, len: u32) -> i32`: rank docs/RFCs search matches
+//! - `site_wasm_query_search(handle: u32, ptr: u32, len: u32) -> i32`: rank docs search matches
 //! - `site_wasm_dispatch(handle: u32, event_kind: u32, ptr: u32, len: u32) -> i32`: handle UI event -> JSON DOM patches
 //! - `site_wasm_tick(handle: u32, now_ms: u32) -> i32`: advance scoreboard replay -> JSON DOM patches
 //!

@@ -2,12 +2,15 @@
 //!
 //! Generates every stylesheet shipped in `site/dist/`:
 //! - `site.css` (fonts + design tokens + syntax roles + docs base/blocks/shell)
-//! - `blaze-home.css` (fonts + homepage & charter isometric pixel-art manual system)
+//! - `blaze-home.css` (fonts + homepage isometric pixel-art manual system)
 //! - `explore/explore.css` (WebGPU timeline/explorer canvas chrome)
 //! - `graph/graph.css` (force-directed code graph chrome)
 
 mod docs;
+mod fire;
+mod guide;
 mod home;
+mod throughput;
 
 use blaze_own::{Alloc, AllocFailure};
 use crate::RenderBuffer;
@@ -138,6 +141,12 @@ impl<'a> CssSheet<'a> {
     }
 }
 
+/// Shared fire wordmark. The source pixel grid is 43 × 23.
+pub(crate) fn write_wordmark(s: &mut CssSheet<'_>) {
+    s.rule(".logo-mark,.logo-mark img", &[("display", "block")]);
+    s.rule(".logo-mark img", &[("width", "86px"), ("height", "auto"), ("image-rendering", "pixelated")]);
+}
+
 /// Shared web fonts used by docs and homepage stylesheets.
 pub(crate) fn write_fonts(s: &mut CssSheet<'_>) {
     s.font_face(FontFace {
@@ -172,12 +181,12 @@ pub(crate) fn write_fonts(s: &mut CssSheet<'_>) {
     });
 }
 
-/// Generate `dist/site.css` (docs, RFCs, install, 404).
+/// Generate `dist/site.css` (docs, install, 404).
 pub fn emit_site_css<'a>(alloc: Alloc<'a>) -> Result<RenderBuffer<'a>, AllocFailure> {
     docs::emit_site_css(alloc)
 }
 
-/// Generate `dist/blaze-home.css` (homepage `/` and `/charter`).
+/// Generate `dist/blaze-home.css` (homepage `/`).
 pub fn emit_home_css<'a>(alloc: Alloc<'a>) -> Result<RenderBuffer<'a>, AllocFailure> {
     home::emit_home_css(alloc)
 }
