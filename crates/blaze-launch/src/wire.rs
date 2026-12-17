@@ -73,6 +73,10 @@ pub enum WireError {
     Long { len: u64 },
     /// A run-wire message ([`run`]) of another run schema.
     RunSchema { said: u64 },
+    /// A tier-up message of another schema.
+    TierUpSchema { said: u64 },
+    /// A hot-patch reply of another schema.
+    HotPatchSchema { said: u64 },
 }
 
 impl fmt::Display for WireError {
@@ -90,7 +94,8 @@ impl fmt::Display for WireError {
             WireError::Left { at } => write!(f, "byte {at}: bytes after the message"),
             WireError::Schema { said } => write!(
                 f,
-                "a message of schema {said}; this launcher protocol is schema {SCHEMA}"
+                "unsupported schema {said} (launcher patch schema {SCHEMA}, record layout {})",
+                crate::record::LAYOUT
             ),
             WireError::Long { len } => {
                 write!(f, "a message of {len} bytes, longer than {LONGEST_FRAME}")
@@ -99,6 +104,16 @@ impl fmt::Display for WireError {
                 f,
                 "a run-wire message of schema {said}; this run wire (blaze run and its program) is schema {}",
                 run::RUN_SCHEMA
+            ),
+            WireError::TierUpSchema { said } => write!(
+                f,
+                "tier-up schema {said}, expected {}",
+                tier_up::TIER_UP_SCHEMA
+            ),
+            WireError::HotPatchSchema { said } => write!(
+                f,
+                "hot-patch reply schema {said}, expected {}",
+                hot_patch::HOT_PATCH_SCHEMA
             ),
         }
     }

@@ -92,6 +92,15 @@
         "crates/blaze-vt/src/snapshot.rs",
         "crates/blaze-vt/src/wire_tests.rs"
       ]
+    },
+    {
+      "lane": "H289",
+      "severity": "P1",
+      "summary": "Replace the Stage-0 is_sorted call in the diacritic table assertion.",
+      "mechanism": "Compare adjacent windows in nondecreasing order, preserving equal entries.",
+      "files": [
+        "crates/blaze-vt/src/kitty/unicode.rs"
+      ]
     }
   ],
   "open": [],
@@ -106,6 +115,7 @@
     "Miri-grade unsafe audit verified crate-root #![forbid(unsafe_code)] with 0 unsafe blocks across blaze-vt, blaze-record, blaze-replay, and blaze-fact-shim (#3987).",
     "H218 static review found no shared atomics or OS-level PTY, descriptor, process or signal handling in this sans-IO crate. Kitty returns host IO requests as data.",
     "H218 bounds active pages at 64 MiB, page storage at 128 MiB, grapheme and hyperlink payloads at 16 MiB each, and snapshot streams at 64 MiB per screen. Public signatures and crate attributes are unchanged. Verification was static only.",
-    "H264 reviewed all 60 Rust files against origin/main. No signature mismatches found in blaze-own, blaze-unicode, blaze-deflate, blaze-base64, blaze-hash, blaze-hex or blaze-sim, including test-only APIs. Static verification only. No public API changes."
+    "H264 reviewed all 60 Rust files against origin/main. No signature mismatches found in blaze-own, blaze-unicode, blaze-deflate, blaze-base64, blaze-hash, blaze-hex or blaze-sim, including test-only APIs. Static verification only. No public API changes.",
+    "H289 static audit. Checked primary and alternate snapshot streams, 64 MiB per stream, 4-bit row metadata, padding, modes and truncation. No shared launcher frame. Current mblaze supports repeat_n. No peer edit needed. No remaining requested Stage-0 traps found. No builds or tests ran."
   ]
 }

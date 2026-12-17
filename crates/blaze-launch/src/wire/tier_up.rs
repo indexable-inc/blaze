@@ -161,7 +161,7 @@ fn tier_up_envelope(item: &[u8]) -> Result<(u64, Reader<'_>), WireError> {
     from.key("tu")?;
     let said = from.uint()?;
     if said != u64::from(TIER_UP_SCHEMA) {
-        return Err(WireError::RunSchema { said });
+        return Err(WireError::TierUpSchema { said });
     }
     from.key("body")?;
     Ok((msg_id, from))

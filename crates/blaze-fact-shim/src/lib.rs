@@ -427,11 +427,17 @@ pub fn rpc_ask_rustc_probe<'a>(
     let timeout = Duration::from_millis(ready.timeout_ms).min(RPC_DEFAULT_TIMEOUT);
     let clock = Monotonic::new();
     let deadline = Deadline::after(clock.now(), timeout);
+    let res_path = rpc_dir.join(format!("a-{id}.res"));
     let mut wake_byte = [0u8; 1];
     loop {
         match reply_fifo.read(&mut wake_byte) {
-            Ok(n) if n >= 1 => break,
-            Ok(_) => {}
+            Ok(1) if wake_byte == [b'!'] => break,
+            Ok(0) => {}
+            Ok(_) => {
+                cleanup();
+                cleanup_on_failure(&res_path);
+                return fail("invalid probe RPC reply wake byte");
+            }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => {
@@ -453,7 +459,6 @@ pub fn rpc_ask_rustc_probe<'a>(
         }
     }
     drop(reply_fifo);
-    let res_path = rpc_dir.join(format!("a-{id}.res"));
     if let Err(e) = std::fs::remove_file(&reply_fifo_path) {
         cleanup_on_failure(&res_path);
         return fail(&format!("removing reply FIFO {reply_fifo_str}: {e}"));
@@ -473,6 +478,11 @@ pub fn rpc_ask_rustc_probe<'a>(
         Ok(resp) => resp,
         Err(e) => return fail(&format!("decoding response: {e}")),
     };
+    if !resp.answered
+        && (resp.code != REFUSED_CODE || !resp.stdout.is_empty() || resp.probe_key != [0; 32] || resp.digest != [0; 32])
+    {
+        return fail("invalid probe RPC refusal");
+    }
     let stdout = match core::str::from_utf8(resp.stdout) {
         Ok(s) => GuardedString::from_str_in(s, alloc),
         Err(e) => return fail(&format!("decoding probe stdout: {e}")),
