@@ -61,14 +61,15 @@ pub fn index<'a>(units: &[Unit<'_, '_>], alloc: Alloc<'a>) -> Index<'a> {
     index
 }
 
-/// The unit a `Fetch` name is of: the one whose key is the name's subject. `None` for another
+/// The first plan unit whose key is the `Fetch` name's subject. `None` for another
 /// kind, or a name no unit of this lock has.
 pub fn unit_of(index: &[(ContentId, u32)], name: Name) -> Option<u32> {
     if name.kind != Kind::Fetch {
         return None;
     }
-    let at = index.binary_search_by(|(key, _)| key.cmp(&name.subject)).ok()?;
-    Some(index[at].1)
+    let at = index.partition_point(|(key, _)| *key < name.subject);
+    let &(key, unit) = index.get(at)?;
+    (key == name.subject).then_some(unit)
 }
 
 /// What a `Fetch` task made of its unit's outcome.
@@ -149,6 +150,8 @@ mod tests {
         }
         assert_eq!(unit_of(&index, Name::new(Kind::Units, units[0].key())), None);
         assert_eq!(unit_of(&index, Name::new(Kind::Fetch, Name::units().subject)), None);
+        let key = units[0].key();
+        assert_eq!(unit_of(&[(key, 1), (key, 3)], name(&units[0])), Some(1));
 
         let out = |made: Option<Made<'_>>| match made {
             Some(Made::Held { out, .. }) => out,

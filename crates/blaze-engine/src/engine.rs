@@ -2951,6 +2951,10 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
         for at in 0..tasks.len().max(done.len()) {
             match (tasks.get(at), done.get(at)) {
                 (Some(task), Some(result)) if task.planned.name == result.name => {
+                    // Reject ties before inspecting either worker's key or payload.
+                    if done.get(at + 1).is_some_and(|next| next.name == result.name) {
+                        return Err(EngineError::TwoValues { name: result.name });
+                    }
                     if result.key != task.key {
                         return Err(EngineError::KeyMoved { name: result.name, planned: task.key, got: result.key });
                     }
@@ -2961,9 +2965,6 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
                     {
                         return Err(EngineError::TwoValues { name: result.name });
                     }
-                }
-                (Some(_) | None, Some(result)) if at > 0 && done[at - 1].name == result.name => {
-                    return Err(EngineError::TwoValues { name: result.name });
                 }
                 (Some(task), Some(result)) if result.name < task.planned.name => return Err(EngineError::Unplanned { name: result.name }),
                 (Some(task), Some(_) | None) => return Err(EngineError::NoResult { name: task.planned.name }),
@@ -3556,9 +3557,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
         if old.iter().copied().eq(reads.iter().map(|&(id, _)| id)) {
             return Ok(());
         }
-        if !old.is_sorted() {
-            old.sort_unstable();
-        }
+        crate::readers::canonicalize_in_place(old);
         let (mut i, mut j) = (0, 0);
         while i < old.len() && j < order.len() {
             let now = reads[order[j] as usize].0;
@@ -3951,6 +3950,36 @@ mod readers_csr_tests {
         assert_eq!(engine.next_phase_in(Stage::Bodies, &mut |name, _| name == ready.name), Ok(Some(ready.phase)));
         assert!(!engine.has_pending_ready(Stage::Bodies, &mut |name| name == ready.name));
         assert!(engine.has_pending_ready(Stage::Bodies, &mut |name| name == blocked.name));
+    }
+
+    #[test]
+    fn duplicate_results_refuse_before_worker_key_validation() {
+        let alloc = crate::sim::alloc();
+        let tools = Tools([crate::sim::TOOL; key::KINDS]);
+        let file = Name::file(b"src/lib.rs");
+        let phase = Phase::new(Stage::Bodies, 0);
+        let name = reader(1);
+        let plan = [Planned { name, file, phase, source: ContentId([2; 32]) }];
+        let files = [(file, &plan[..])];
+        for reverse in [false, true] {
+            let mut engine = Engine::new_in(tools, Answer::new_in(alloc), &Edit { files: &files },
+                Everything, Plant::None, alloc).expect("plan");
+            assert_eq!(engine.next_phase(), Ok(Some(phase)));
+            let mut buffers = [Buffer::new_in(alloc), Buffer::new_in(alloc)];
+            let key = engine.tasks()[0].key;
+            let mut wrong = key;
+            wrong.0.0[0] ^= 1;
+            for (buffer, key) in buffers.iter_mut().zip([key, wrong]) {
+                buffer.push(Done {
+                    name, key, out: plan[0].source, defines: Vec::new_in(alloc),
+                    reads: Vec::new_in(alloc), findings: 0, failed: false,
+                }, Stands::ByReads);
+            }
+            if reverse {
+                buffers.reverse();
+            }
+            assert_eq!(engine.merge(&mut buffers), Err(EngineError::TwoValues { name }));
+        }
     }
 
     #[test]

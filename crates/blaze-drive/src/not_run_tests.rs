@@ -47,6 +47,25 @@ fn a_waited_task_comes_under_the_failure_its_chain_ends_at() {
     assert_eq!(groups[1].waited.as_slice(), &[orphan]);
 }
 
+#[test]
+fn repeated_waits_resolve_in_name_order() {
+    let reader = name(Kind::CrateScope, 1);
+    let scope = name(Kind::CrateScope, 2);
+    let first = name(Kind::Script, 3);
+    let second = name(Kind::Script, 4);
+    let mut failures = [waited(reader, scope), waited(scope, second), waited(scope, first)];
+    let alloc = blaze_own::testing::heap().alloc();
+    for _ in 0..2 {
+        let groups = LinearGuard::new(by_cause(&failures, alloc).expect("no ring"), |v: Vec<NotRun>| v.drop_with_alloc_elems(alloc));
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].cause, Cause::Dropped(first));
+        assert_eq!(groups[0].waited.as_slice(), &[reader, scope]);
+        assert_eq!(groups[1].cause, Cause::Dropped(second));
+        assert_eq!(groups[1].waited.as_slice(), &[scope]);
+        failures.reverse();
+    }
+}
+
 /// A ring of waits is refused by name, never broken at a guess (rule 3).
 #[test]
 fn a_ring_of_waits_is_refused() {

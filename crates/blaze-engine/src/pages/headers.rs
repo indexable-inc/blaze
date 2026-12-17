@@ -512,10 +512,8 @@ impl HeaderPages {
             }
         }
         let mut built = run_shards(&jobs);
-        for result in built.iter() {
-            if let Err(error) = result {
-                return Err(*error);
-            }
+        if let Some(error) = built.iter().filter_map(|result| result.as_ref().err()).min() {
+            return Err(*error);
         }
         built.sort_unstable_by_key(|result| result.as_ref().map_or(usize::MAX, |one| one.index));
         if built.len() != jobs.len() {
@@ -866,6 +864,20 @@ mod cold_fast_path_tests {
             HeaderPages::encode_with(&kept, None, |_| Ok(None), alloc, |_| stale),
             Err(PagesError::Total { field: "completed header jobs", .. })
         ));
+        for reverse in [false, true] {
+            let result = HeaderPages::encode_with(&kept, None, |_| Ok(None), alloc, |jobs| {
+                assert!(jobs.len() > 1);
+                let mut out = SVec::new_in(alloc);
+                for (page, _) in (0u32..).zip(jobs) {
+                    out.push(Err(PagesError::Magic { page }));
+                }
+                if reverse {
+                    out.reverse();
+                }
+                out
+            });
+            assert!(matches!(result, Err(PagesError::Magic { page: 0 })));
+        }
         assert_eq!(ref_pages, fast_pages, "HeaderPages keys must match reference");
         assert_eq!(ref_puts.len(), fast_puts.len());
         for ((rk, rb), (fk, fb)) in ref_puts.iter().zip(fast_puts.iter()) {

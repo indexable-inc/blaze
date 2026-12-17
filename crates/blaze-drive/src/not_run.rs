@@ -97,7 +97,9 @@ fn waited_pairs(failures: &[TaskFailure]) -> Result<Vec<(Cause, Name)>, NotRunEr
         };
         on.push((failure.name, waited));
     }
-    on.sort_unstable_by_key(|(name, _)| *name);
+    // A chain entering a repeated name follows its own failure first, then the
+    // least waited-on name. Keep every reported edge for grouping below.
+    on.sort_unstable();
     let mut state = LinearGuard::new(Vec::from_elem(State::Unvisited, on.len()), |v: Vec<State>| v.drop_with(alloc));
     let mut path = LinearGuard::new(Vec::new(), |v: Vec<usize>| v.drop_with(alloc));
     // (cause, waited task), one a waited failure.
@@ -117,23 +119,24 @@ fn waited_pairs(failures: &[TaskFailure]) -> Result<Vec<(Cause, Name)>, NotRunEr
                 path.push(i);
                 state[i] = State::Visiting;
                 let resolved = loop {
-                    match on.binary_search_by_key(&next, |(name, _)| *name) {
-                        Err(_) => break Cause::Dropped(next),
-                        Ok(j) => match state[j] {
-                            State::Done(cause) => break cause,
-                            State::Visiting => return Err(NotRunError::Cycle { at: next }),
-                            State::Unvisited => match on[j].1 {
-                                None => {
-                                    let cause = Cause::Failed(on[j].0);
-                                    state[j] = State::Done(cause);
-                                    break cause;
-                                }
-                                Some(after) => {
-                                    state[j] = State::Visiting;
-                                    path.push(j);
-                                    next = after;
-                                }
-                            },
+                    let j = on.partition_point(|(name, _)| *name < next);
+                    if j == on.len() || on[j].0 != next {
+                        break Cause::Dropped(next);
+                    }
+                    match state[j] {
+                        State::Done(cause) => break cause,
+                        State::Visiting => return Err(NotRunError::Cycle { at: next }),
+                        State::Unvisited => match on[j].1 {
+                            None => {
+                                let cause = Cause::Failed(on[j].0);
+                                state[j] = State::Done(cause);
+                                break cause;
+                            }
+                            Some(after) => {
+                                state[j] = State::Visiting;
+                                path.push(j);
+                                next = after;
+                            }
                         },
                     }
                 };
