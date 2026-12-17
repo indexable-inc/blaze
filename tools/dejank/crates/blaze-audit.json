@@ -83,6 +83,25 @@
         "crates/blaze-audit/src/tests.rs",
         "crates/blaze-audit/src/tree.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H398",
+      "severity": "P2",
+      "summary": "Migrate production vectors and traversal queues to allocator capabilities.",
+      "mechanism": "Use guarded cap vectors in tree, source, database and policy readers. Make both reports and their nested findings linear with explicit teardown. Reuse the registry byte buffer, reachability mask and queue across visits. Propagate failures in pin updates, policy lists and advisory storage. Iterate borrowed vector slices explicitly. Adapt unit callers and exercise refused allocations.",
+      "files": [
+        "crates/blaze-audit/src/advisory.rs",
+        "crates/blaze-audit/src/audit.rs",
+        "crates/blaze-audit/src/batteries.rs",
+        "crates/blaze-audit/src/lib.rs",
+        "crates/blaze-audit/src/pins.rs",
+        "crates/blaze-audit/src/policy.rs",
+        "crates/blaze-audit/src/report.rs",
+        "crates/blaze-audit/src/source.rs",
+        "crates/blaze-audit/src/tests.rs",
+        "crates/blaze-audit/src/tree.rs"
+      ]
     }
   ],
   "open": [],
@@ -101,6 +120,7 @@
     "H291 static Stage-0 review. Scanned all 14 source files including advisory, date, source, tree and test paths. No additional Stage-0 replacements after the H253 divisibility and optional-value changes (#4125). No C string literal was present. No compilation or tests ran.",
     "H329 static six-rule review after #4162. Replaced five unreachable paths with explicit serialization diagnostics or a conservative empty semver interval. Removed registry indexing and input-sized reservations without changing report order. No remaining direct production panic sites found. No builds or tests ran.",
     "H341 static review. Advisory, battery and report text lists now share one builder that collects directly into the allocator-owning Vec required by blaze_data::Value::List. No temporary cap::Vec is needed. Production already had zero as casts. No compilation or tests ran.",
-    "H358 static review of 14 source files after #4193. Zero allow attributes, discarded map_err causes, ignored formatting results, macro_rules definitions or legacy vector names. No production as casts, unwrap/expect calls or unchecked indexing found. Public signatures unchanged. No external tests directory. No compilation or tests ran."
+    "H358 static review of 14 source files after #4193. Zero allow attributes, discarded map_err causes, ignored formatting results, macro_rules definitions or legacy vector names. No production as casts, unwrap/expect calls or unchecked indexing found. Public signatures unchanged. No external tests directory. No compilation or tests ran.",
+    "H398 static review. Workspace searches found no external blaze-audit callers or integration tests. Public parsers, pin updates, source checks and audits now take allocation capabilities where needed. The index callback fills a caller-owned buffer. Ordinary vectors remain in test fixtures. No direct bootstrap compilation reference was found. No builds or tests ran."
   ]
 }

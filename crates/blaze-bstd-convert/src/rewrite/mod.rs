@@ -30,6 +30,7 @@ pub use types::{StructAllocStats, rewrite_return_type_with_alloc, rewrite_struct
 use capabilities::propagate_and_rewrite_workspace_capabilities;
 use manifest::protected_packages;
 use rules::rewrite_rust_source_expressions;
+pub(crate) use rules::migration_shadows;
 
 use alloc::{
     borrow::ToOwned,
@@ -39,7 +40,7 @@ use alloc::{
     vec::Vec,
 };
 
-use blaze_own::Alloc;
+use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec as CapVec};
 use syntax::{AstNode, Edition, SourceFile, SyntaxKind, ast::{self, HasName}};
 
 use crate::{
@@ -47,7 +48,7 @@ use crate::{
     catalog::{BstdFeature, lookup_crate},
     questions::{AllocStrategy, CInteropChoice, ComptimeChoice, Decisions, DepChoice, SmLiftMode},
     sm_compiler::{
-        SmAllocMode, SmRefusal, compile_file_functions_opts, compile_struct_sm, generate_blaze_c_toml_section,
+        SmAllocMode, SmRefusal, SmRefusalKind, compile_file_functions_opts, compile_struct_sm, generate_blaze_c_toml_section,
         generate_c_interop_scaffold, generate_comptime_scaffold, to_pascal_case, write_newtypes_scaffold,
     },
 };
@@ -110,20 +111,22 @@ struct WorkspaceFile {
 /// Convert the whole workspace (or only crates matching `only_crates`) using `decisions`.
 /// Unsupported policies leave the snapshot untouched with no converted crates.
 /// Call [`Decisions::validate_conversion`] to obtain the policy diagnostic.
-/// `alloc` is the scratch each manifest is parsed and edited in ([`rewrite_manifest`]).
+/// Manifest and source staging use the supplied scratch grant. Refused growth
+/// returns its allocation cause before any output is published.
 pub fn convert_workspace(
     snapshot: &WorkspaceSnapshot,
     analysis: &WorkspaceAnalysis,
     decisions: &Decisions,
     only_crates: Option<&BTreeSet<String>>,
     alloc: Alloc<'_>,
-) -> ConversionResult {
+) -> Result<ConversionResult, blaze_own::AllocFailure> {
+    let unchanged = || ConversionResult { files: snapshot.files.clone(), ..ConversionResult::default() };
     if decisions.validate_conversion().is_err() {
-        return ConversionResult { files: snapshot.files.clone(), ..ConversionResult::default() };
+        return Ok(unchanged());
     }
     let mut out_files = snapshot.files.clone();
     let mut crate_summaries = Vec::new();
-    let mut manifests = Vec::new();
+    let mut manifests = LinearGuard::new(CapVec::new(), |v: CapVec<&CrateAnalysis>| v.drop_with(alloc));
     let mut crates_at_zero_before = 0usize;
     let mut crates_at_zero_after = 0usize;
     let mut total_external_edges_before = 0usize;
@@ -134,7 +137,7 @@ pub fn convert_workspace(
     let mut total_c_interop_scaffolds = 0usize;
     let mut total_newtype_scaffolds = 0usize;
 
-    let mut ws_files: Vec<WorkspaceFile> = Vec::new();
+    let mut ws_files = LinearGuard::new(CapVec::new(), |v: CapVec<WorkspaceFile>| v.drop_with(alloc));
     for krate in &analysis.crates {
         if let Some(filter) = only_crates {
             if !filter.contains(&krate.name) {
@@ -142,9 +145,9 @@ pub fn convert_workspace(
             }
         }
         let summary_idx = crate_summaries.len();
-        manifests.push(krate);
-        let Some(summary) = convert_one_crate(krate, decisions, &mut out_files, alloc) else {
-            return ConversionResult { files: snapshot.files.clone(), ..ConversionResult::default() };
+        with alloc = alloc { manifests.try_push(krate).map_err(|failure| failure.why)?; }
+        let Some(summary) = convert_one_crate(krate, decisions, &mut out_files, alloc)? else {
+            return Ok(unchanged());
         };
         let crate_ident = krate.name.replace('-', "_");
         for rs_path in &krate.rs_files {
@@ -152,12 +155,13 @@ pub fn convert_workspace(
                 continue;
             }
             if let Some(src) = out_files.get(rs_path).cloned() {
-                ws_files.push(WorkspaceFile {
+                let file = WorkspaceFile {
                     summary_idx,
                     crate_ident: crate_ident.clone(),
                     path: rs_path.clone(),
                     src,
-                });
+                };
+                with alloc = alloc { ws_files.try_push(file).map_err(|failure| failure.why)?; }
             }
         }
         if summary.external_deps_before == 0 {
@@ -188,12 +192,12 @@ pub fn convert_workspace(
     let mut total_parameterized_structs = 0usize;
     let mut late_bstd = BTreeSet::new();
     if alloc_strategy == AllocStrategy::ExplicitAllocHandle && decisions.parameterize_struct_fields() {
-        for wf in &mut ws_files {
+        for wf in ws_files.as_mut_slice() {
             let mut updated = String::new();
             let stats = rewrite_struct_alloc_fields_into(&wf.src, &mut updated);
             if stats.structs_changed > 0 {
                 if parsed_source(&updated).is_none() {
-                    return ConversionResult { files: snapshot.files.clone(), ..ConversionResult::default() };
+                    return Ok(unchanged());
                 }
                 late_bstd.insert(wf.summary_idx);
                 wf.src = updated;
@@ -209,7 +213,7 @@ pub fn convert_workspace(
     // `clock` / `env` / `rng`, explicit allocator lifetimes & return types, and intra- + cross-crate
     // call-site argument forwarding.
     let Some(total_cross_crate_call_rewrites) = propagate_and_rewrite_workspace_capabilities(
-        &mut ws_files,
+        ws_files.as_mut_slice(),
         alloc_strategy,
         &mut |summary_idx, edits, needs_std_bridge| {
             if edits != 0 {
@@ -224,22 +228,23 @@ pub fn convert_workspace(
             }
         },
     ) else {
-        return ConversionResult { files: snapshot.files.clone(), ..ConversionResult::default() };
+        return Ok(unchanged());
     };
     // Only the final signatures tell us which files still need the std prelude.
-    for wf in ws_files {
+    ws_files.reverse();
+    while let Some(wf) = ws_files.pop() {
         let Some(root) = parsed_source(&wf.src) else {
-            return ConversionResult { files: snapshot.files.clone(), ..ConversionResult::default() };
+            return Ok(unchanged());
         };
         if modern_source_issue(&root).is_some() {
-            return ConversionResult { files: snapshot.files.clone(), ..ConversionResult::default() };
+            return Ok(unchanged());
         }
         if let Some(summary) = crate_summaries.get_mut(wf.summary_idx) {
             summary.graduated_no_std &= !needs_std_prelude(&root);
         }
         out_files.insert(wf.path, wf.src);
     }
-    for (summary, krate) in crate_summaries.iter_mut().zip(&manifests) {
+    for (summary, krate) in crate_summaries.iter_mut().zip(manifests.as_slice()) {
         if !summary.graduated_no_std {
             continue;
         }
@@ -255,7 +260,7 @@ pub fn convert_workspace(
     // different crate. The original per-crate pass cannot see that edge.
     for index in late_bstd {
         let (Some(summary), Some(&krate)) = (crate_summaries.get_mut(index), manifests.get(index))
-        else { return ConversionResult { files: snapshot.files.clone(), ..ConversionResult::default() } };
+        else { return Ok(unchanged()) };
         if !summary.added_bstd || summary.bstd_features.iter().any(|name| name == "std-bridge") {
             if let Some(manifest) = out_files.get_mut(&krate.manifest_path) {
                 let updated = rewrite_manifest(
@@ -267,7 +272,7 @@ pub fn convert_workspace(
         }
     }
 
-    ConversionResult {
+    Ok(ConversionResult {
         files: out_files,
         crate_summaries,
         crates_at_zero_before,
@@ -281,7 +286,7 @@ pub fn convert_workspace(
         total_comptime_scaffolds,
         total_c_interop_scaffolds,
         total_newtype_scaffolds,
-    }
+    })
 }
 
 const MAX_EXPANSION_BYTES: usize = 64 << 20;
@@ -295,6 +300,11 @@ fn parsed_source(src: &str) -> Option<SourceFile> {
         return None;
     }
     let root = SourceFile::cast(parsed.syntax_node())?;
+    import_budget(&root)?;
+    Some(root)
+}
+
+pub(crate) fn import_budget(root: &SourceFile) -> Option<usize> {
     // Flattening grouped imports repeats each parent path for every leaf.
     // Bound the materialized names before any pass allocates them.
     let mut remaining = MAX_EXPANSION_BYTES;
@@ -310,7 +320,7 @@ fn parsed_source(src: &str) -> Option<SourceFile> {
             }
         }
     }
-    Some(root)
+    Some(remaining)
 }
 
 /// Check the syntax that remains after conversion. Import aliases are not casts.
@@ -319,13 +329,23 @@ pub fn modern_source_issue(root: &SourceFile) -> Option<&'static str> {
         if token.kind() == SyntaxKind::AS_KW && token.parent().is_some_and(|p| p.kind() == SyntaxKind::TOKEN_TREE) {
             return Some("opaque macro input containing `as` requires review");
         }
+        // A token tree has no Path nodes. Keep the conservative publication
+        // guard even though opaque tokens cannot support a typed advisory.
         if token.kind() == SyntaxKind::IDENT
-            && matches!(token.text().trim_start_matches("r#").strip_suffix("Vec"), Some("Unmanaged" | "Frame" | "Region"))
+            && matches!(token.text().trim_start_matches("r#"), "UnmanagedVec" | "FrameVec" | "RegionVec")
+            && token.parent().is_some_and(|p| p.kind() == SyntaxKind::TOKEN_TREE)
         {
-            return Some("legacy vector requires migration to bstd::cap::Vec");
+            return Some("opaque macro input containing a legacy vector requires review");
         }
     }
+    if import_budget(root).is_none() {
+        return Some("grouped imports exceed the expansion budget");
+    }
+    let shadowed = migration_shadows(root);
     for node in root.syntax().descendants() {
+        if ast::Path::cast(node.clone()).is_some_and(|path| crate::analyze::legacy_vector(&path, &shadowed)) {
+            return Some(crate::catalog::VECTOR_GUIDANCE);
+        }
         if ast::CastExpr::can_cast(node.kind()) {
             return Some("cast requires an explicit conversion");
         }
@@ -466,36 +486,32 @@ fn convert_one_crate(
     decisions: &Decisions,
     out_files: &mut BTreeMap<String, String>,
     alloc: Alloc<'_>,
-) -> Option<CrateConversionSummary> {
-    let ext_normal: Vec<&str> = krate
-        .deps
-        .iter()
-        .filter(|d| d.section == DepSection::Normal && !d.is_workspace_internal)
-        .map(|d| d.package.as_str())
-        .collect();
-    let external_deps_before = ext_normal.len();
+) -> Result<Option<CrateConversionSummary>, blaze_own::AllocFailure> {
+    let mut external_deps_before = 0usize;
 
     let mut replacements = Vec::new();
     let mut kept_deps = Vec::new();
     let mut active_crate_rewrites: Vec<(&'static str, &'static str)> = Vec::new();
 
     let protected = out_files.get(&krate.manifest_path).map(|text| protected_packages(text, alloc));
-    for pkg in &ext_normal {
-        if !matches!(&protected, Some(Ok(packages)) if !packages.contains(*pkg)) {
-            kept_deps.push((*pkg).to_owned());
+    for dep in krate.external_normal_deps() {
+        external_deps_before = external_deps_before.saturating_add(1);
+        let pkg = dep.package.as_str();
+        if !matches!(&protected, Some(Ok(packages)) if !packages.contains(pkg)) {
+            kept_deps.push(pkg.to_owned());
             continue;
         }
         let Some(mapping) = lookup_crate(pkg) else {
-            kept_deps.push((*pkg).to_owned());
+            kept_deps.push(pkg.to_owned());
             continue;
         };
         match decisions.dep_choice(pkg) {
             DepChoice::ReplaceBstd => {
                 active_crate_rewrites.extend_from_slice(mapping.path_rewrites);
-                replacements.push((*pkg, mapping));
+                replacements.push((pkg, mapping));
             }
             DepChoice::WrapSansIoTrait | DepChoice::KeepExternal => {
-                kept_deps.push((*pkg).to_owned());
+                kept_deps.push(pkg.to_owned());
             }
         }
     }
@@ -546,8 +562,9 @@ fn convert_one_crate(
             complete = false;
             continue;
         };
-        let (rewritten, edit_count, has_remaining_std) =
-            rewrite_expressions(slot, &active_crate_rewrites, alloc_strategy, lower_hash_bytes)?;
+        let Some((rewritten, edit_count, has_remaining_std)) =
+            rewrite_expressions(slot, &active_crate_rewrites, alloc_strategy, lower_hash_bytes)
+        else { return Ok(None) };
 
         if has_remaining_std {
             still_uses_std = true;
@@ -592,14 +609,17 @@ fn convert_one_crate(
             let prefix = if any_collision { Some(file_stem.as_str()) } else { None };
             // A function that cannot be lifted faithfully leaves its file's functions as written
             // and is reported by name in the summary, never lifted with an invented return.
-            let compiled = match compile_file_functions_opts(&src, None, prefix, sm_alloc_mode) {
+            let lifted = with alloc = alloc { compile_file_functions_opts(&src, None, prefix, sm_alloc_mode) };
+            let mut compiled = match lifted {
                 Ok(compiled) => compiled,
+                Err(SmRefusal { kind: SmRefusalKind::Allocation(cause), .. }) => return Err(cause),
                 Err(refusal) => {
                     refused_lifts.push(RefusedLift { file: rs_path.clone(), refusal });
                     continue;
                 }
             };
-            for sm in compiled {
+            compiled.reverse();
+            while let Some(sm) = compiled.pop() {
                 if !candidates_in_file.contains(&sm.fn_name.as_str()) {
                     continue;
                 }
@@ -788,7 +808,7 @@ fn convert_one_crate(
     }
 
     let graduated_no_std = complete && !still_uses_std && kept_deps.is_empty() && !krate.is_proc_macro;
-    Some(CrateConversionSummary {
+    Ok(Some(CrateConversionSummary {
         crate_name: krate.name.clone(),
         external_deps_before,
         external_deps_after: kept_deps.len(),
@@ -805,7 +825,7 @@ fn convert_one_crate(
         c_interop_scaffold_generated,
         newtype_scaffold_generated,
         graduated_no_std,
-    })
+    }))
 }
 
 fn file_disambiguator(rs_path: &str, file_idx: usize) -> String {

@@ -19,7 +19,8 @@
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
 
-use alloc::{borrow::ToOwned, format, string::String, string::ToString, vec::Vec};
+use alloc::{borrow::ToOwned, format, string::String, string::ToString};
+use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};
 use alloc::alloc::Global;
 use core::fmt;
 
@@ -159,7 +160,8 @@ impl ToValue<Global> for Report {
 }
 
 /// One finding.
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[blaze::linear]
+#[derive(PartialEq, Eq, Debug)]
 pub struct Finding {
     pub severity: Severity,
     /// The rule: one of the crate's rule names ([`crate::WEAK_SOURCE_PIN`], …).
@@ -173,7 +175,7 @@ pub struct Finding {
     /// The whole sentence: what, where, and what to do.
     pub said: String,
     /// The shortest chain from a workspace member to the package, each `name version`.
-    pub chain: Vec<String, Global>,
+    pub chain: Vec<String>,
     /// The least version that fixes it, and whether it is semver-compatible.
     pub fix: Option<String>,
     pub compatible: bool,
@@ -181,9 +183,9 @@ pub struct Finding {
     pub change: Option<String>,
     /// The functions the advisory names as affected. Whether the build reaches them was not
     /// checked.
-    pub functions: Vec<String, Global>,
+    pub functions: Vec<String>,
     pub url: Option<String>,
-    pub aliases: Vec<String, Global>,
+    pub aliases: Vec<String>,
     pub cvss: Option<String>,
     pub date: Option<String>,
     /// The acceptance that covers it (or covered it, when `expired`).
@@ -192,10 +194,20 @@ pub struct Finding {
     pub expired: Option<String>,
 }
 
+impl DropWith<Alloc<'_>> for Finding {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.chain.drop_with(alloc);
+        self.functions.drop_with(alloc);
+        self.aliases.drop_with(alloc);
+    }
+}
+
 impl Finding {
     /// A finding with only what every finding has.
-    pub fn new(severity: Severity, rule: &'static str, package: &str, version: &str, said: String) -> Finding {
-        Finding {
+    pub(crate) fn new<'a>(
+        severity: Severity, rule: &'static str, package: &str, version: &str, said: String,
+    ) -> LinearGuard<Finding, impl FnOnce(Finding) + 'a> using alloc: Alloc<'a> {
+        LinearGuard::new(Finding {
             severity,
             rule,
             package: package.to_owned(),
@@ -203,18 +215,18 @@ impl Finding {
             advisory: None,
             title: String::new(),
             said,
-            chain: Vec::new_in(Global),
+            chain: Vec::new(),
             fix: None,
             compatible: false,
             change: None,
-            functions: Vec::new_in(Global),
+            functions: Vec::new(),
             url: None,
-            aliases: Vec::new_in(Global),
+            aliases: Vec::new(),
             cvss: None,
             date: None,
             accepted: None,
             expired: None,
-        }
+        }, move |finding: Finding| finding.drop_with(alloc))
     }
 
     /// The order findings are reported in: errors first, then by package, version, rule and
@@ -249,7 +261,8 @@ pub struct PinnedFacts {
 }
 
 /// What `blaze audit` found.
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[blaze::linear]
+#[derive(PartialEq, Eq, Debug)]
 pub struct Report {
     pub version: u32,
     pub today: String,
@@ -261,9 +274,17 @@ pub struct Report {
     pub packages: usize,
     pub database: Option<DatabaseFacts>,
     /// What was not checked, and why, one sentence each.
-    pub not_checked: Vec<String, Global>,
-    pub pinned: Vec<PinnedFacts, Global>,
-    pub findings: Vec<Finding, Global>,
+    pub not_checked: Vec<String>,
+    pub pinned: Vec<PinnedFacts>,
+    pub findings: Vec<Finding>,
+}
+
+impl DropWith<Alloc<'_>> for Report {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.not_checked.drop_with(alloc);
+        self.pinned.drop_with(alloc);
+        self.findings.drop_with_alloc_elems(alloc);
+    }
 }
 
 impl Report {
@@ -272,15 +293,18 @@ impl Report {
         today: String,
         packages: usize,
         database: Option<DatabaseFacts>,
-        mut not_checked: Vec<String, Global>,
-        mut pinned: Vec<PinnedFacts, Global>,
-        mut findings: Vec<Finding, Global>,
-    ) -> Report {
+        #[blaze::consumes] not_checked: Vec<String>,
+        #[blaze::consumes] pinned: Vec<PinnedFacts>,
+        #[blaze::consumes] findings: Vec<Finding>,
+    ) -> Report using alloc: Alloc<'_> {
+        let mut not_checked = LinearGuard::new(not_checked, |v: Vec<String>| v.drop_with(alloc));
+        let mut pinned = LinearGuard::new(pinned, |v: Vec<PinnedFacts>| v.drop_with(alloc));
+        let mut findings = LinearGuard::new(findings, |v: Vec<Finding>| v.drop_with_alloc_elems(alloc));
         findings.sort_by(|a, b| a.key().cmp(&b.key()));
-        findings.dedup();
-        pinned.sort();
-        not_checked.sort();
-        not_checked.dedup();
+        findings.dedup_with(|it| it.drop_with(alloc));
+        pinned.sort_unstable();
+        not_checked.sort_unstable();
+        not_checked.dedup_with(drop);
         let count = |severity| findings.iter().filter(|it| it.severity == severity).count();
         let (errors, warnings, accepted) = (count(Severity::Error), count(Severity::Warning), count(Severity::Accepted));
         Report {
@@ -292,9 +316,9 @@ impl Report {
             accepted,
             packages,
             database,
-            not_checked,
-            pinned,
-            findings,
+            not_checked: LinearGuard::dismiss(not_checked),
+            pinned: LinearGuard::dismiss(pinned),
+            findings: LinearGuard::dismiss(findings),
         }
     }
 
@@ -333,7 +357,7 @@ impl Report {
             None => out.write_str("; no advisory database")?,
         }
         out.write_char('\n')?;
-        for finding in &self.findings {
+        for finding in self.findings.iter() {
             let severity = match finding.severity {
                 Severity::Error => "error",
                 Severity::Warning => "warning",
@@ -389,7 +413,7 @@ impl Report {
         }
         if !self.not_checked.is_empty() {
             out.write_char('\n')?;
-            for said in &self.not_checked {
+            for said in self.not_checked.iter() {
                 writeln!(out, "not checked: {said}")?;
             }
         }

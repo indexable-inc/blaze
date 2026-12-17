@@ -133,7 +133,13 @@ fn rewrite_use(
         let (mut mapped, std, needs_alloc) = if matches!(strategy, Some(AllocStrategy::ExplicitAllocHandle | AllocStrategy::CxFrameScratch))
             && matches!(path.trim_start_matches("::"), "std::vec::Vec" | "alloc::vec::Vec")
         {
-            ("bstd::cap::Vec".to_owned(), false, false)
+            // Aliases are shadowed at use sites. Replacing just the import
+            // could leave e.g. Buf<T, A> referring to a one-parameter Vec.
+            if alias.is_some() {
+                (path.to_owned(), path.trim_start_matches("::").starts_with("std::"), false)
+            } else {
+                ("bstd::cap::Vec".to_owned(), false, false)
+            }
         } else {
             map_path(path, strategy, rewrites, budget)
         };
@@ -520,6 +526,16 @@ pub(super) fn flatten_use_tree(prefix: &str, tree: &ast::UseTree, out: &mut Vec<
 /// File-wide conservative guard. A local definition, alias or foreign glob
 /// prevents us proving the meaning of an otherwise familiar bare name.
 pub(super) fn shadowed_names(root: &SourceFile) -> BTreeSet<String> {
+    shadows(root, false)
+}
+
+/// A legacy import permits diagnostics, but never authorizes replacing a
+/// one-argument constructor as if the name came from the std prelude.
+pub(crate) fn migration_shadows(root: &SourceFile) -> BTreeSet<String> {
+    shadows(root, true)
+}
+
+fn shadows(root: &SourceFile, diagnose: bool) -> BTreeSet<String> {
     let mut shadowed = BTreeSet::new();
     for node in root.syntax().descendants() {
         if node.ancestors().any(|a| is_cfg_test_item(&a)) {
@@ -534,6 +550,11 @@ pub(super) fn shadowed_names(root: &SourceFile) -> BTreeSet<String> {
                 let path = leaf.trim_start_matches("::");
                 if let Some((_, alias)) = path.split_once(" as ") {
                     shadowed.insert(alias.trim_start_matches("r#").to_owned());
+                } else if diagnose && path.rsplit_once("::").is_some_and(|(owner, name)| {
+                    matches!(owner, "blaze_own" | "bstd::mem" | "bstd::vec")
+                        && matches!(name, "Vec" | "FrameVec" | "UnmanagedVec" | "RegionVec")
+                }) {
+                    continue;
                 } else if !path.starts_with("std::") && !path.starts_with("alloc::") && !path.starts_with("rand::")
                     && !matches!(path, "bstd::cap::Vec" | "bstd::map::HashMap" | "bstd::set::HashSet" | "bstd::map::BTreeMap"
                         | "bstd::set::BTreeSet" | "bstd::boxed::Arc" | "bstd::boxed::Rc")
@@ -563,6 +584,79 @@ fn vector_element(src: &str, path: &ast::Path) -> Option<(usize, ast::Type)> {
         return None;
     }
     Some((end, arg.ty()?))
+}
+
+/// Migrate both sides of a direct factory together. A caller-provided allocator
+/// expression, a stored local or an alternate return needs ownership analysis.
+fn vector_factory(func: &ast::Fn, src: &str, shadowed: &BTreeSet<String>) -> Option<[SpanEdit; 2]> {
+    let ast::Type::PathType(output) = func.ret_type()?.ty()? else { return None };
+    let path = output.path()?;
+    if !crate::analyze::legacy_vector(&path, shadowed) || !is_threadable_fn(func) {
+        return None;
+    }
+    let owner = compact_path(path.qualifier()?.syntax());
+    if !matches!(owner.as_str(), "blaze_own" | "bstd::mem")
+        || shadowed.contains("bstd") || shadowed.contains("blaze_own")
+    {
+        return None;
+    }
+    let segment = path.segment()?;
+    if segment.name_ref()?.text() != "Vec" {
+        return None;
+    }
+    let list = segment.generic_arg_list()?;
+    let mut generics = list.generic_args();
+    let ast::GenericArg::TypeArg(element) = generics.next()? else { return None };
+    let ast::GenericArg::TypeArg(handle) = generics.next()? else { return None };
+    let ast::Type::PathType(handle_ty) = handle.ty()? else { return None };
+    let handle_path = handle_ty.path()?;
+    let handle = compact_path(handle.syntax());
+    if handle_path.segment()?.name_ref()?.text() != "Alloc"
+        || !matches!(compact_path(handle_path.qualifier()?.syntax()).as_str(), "blaze_own" | "bstd::mem" | "bstd::cap")
+        || !func.param_list()?.params().any(|param| {
+            param.pat().is_some_and(|pat| compact_path(pat.syntax()) == "alloc")
+                && param.ty().is_some_and(|ty| compact_path(ty.syntax()) == handle)
+        })
+    {
+        return None;
+    }
+    let body = func.body()?;
+    if body.statements().next().is_some() {
+        return None;
+    }
+    let ast::Expr::CallExpr(call) = body.tail_expr()? else { return None };
+    let ast::Expr::PathExpr(callee) = call.expr()? else { return None };
+    let constructor = compact_path(callee.syntax());
+    let (receiver, method) = constructor.rsplit_once("::")?;
+    if receiver != format!("{owner}::Vec") {
+        return None;
+    }
+    let arguments = call.arg_list()?;
+    let mut args = arguments.args();
+    let replacement = match method {
+        "new_in" => "bstd::cap::Vec::new()".to_owned(),
+        "with_capacity_in" => {
+            let size = args.next()?;
+            if !matches!(size, ast::Expr::Literal(_) | ast::Expr::PathExpr(_)) {
+                return None;
+            }
+            format!("with alloc = alloc {{ bstd::cap::Vec::with_capacity({}) }}", size.syntax().text())
+        }
+        _ => return None,
+    };
+    if compact_path(args.next()?.syntax()) != "alloc" || args.next().is_some() {
+        return None;
+    }
+    let span = |node: &syntax::SyntaxNode, replacement| {
+        let range = node.text_range();
+        let (start, end) = (usize::from(range.start()), usize::from(range.end()));
+        let original = src.get(start..end)?;
+        (!original.contains('/') && !original.contains('#')).then_some(SpanEdit { start, end, replacement })
+    };
+    Some([
+        span(output.syntax(), format!("bstd::cap::Vec<{}>", element.syntax().text()))?,
+        span(call.syntax(), replacement)?,
+    ])
 }
 
 fn collect_vector(element: &str) -> String {
@@ -638,7 +732,12 @@ pub(super) fn rewrite_rust_source_expressions(
             covered_until = end;
             continue;
         }
-        if node.kind() == SyntaxKind::ATTR {
+        if node.kind() == SyntaxKind::FN && alloc_strategy == AllocStrategy::ExplicitAllocHandle {
+            if let Some(pair) = ast::Fn::cast(node.clone()).and_then(|func| vector_factory(&func, src, &shadowed)) {
+                edits.extend(pair);
+                covered_until = end;
+            }
+        } else if node.kind() == SyntaxKind::ATTR {
             let txt = node.text().to_string();
             has_remaining_std |= txt.contains("path") && txt.contains("..");
             covered_until = end;

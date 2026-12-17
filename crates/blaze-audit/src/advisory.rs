@@ -24,7 +24,8 @@
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
 
-use alloc::{borrow::ToOwned, format, string::String, string::ToString, vec::Vec};
+use alloc::{borrow::ToOwned, format, string::String, string::ToString};
+use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};
 use alloc::alloc::Global;
 use core::fmt;
 
@@ -64,7 +65,8 @@ impl Informational {
 }
 
 /// One advisory.
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[blaze::linear]
+#[derive(PartialEq, Eq, Debug)]
 pub struct Advisory {
     pub id: String,
     pub package: String,
@@ -72,30 +74,48 @@ pub struct Advisory {
     pub title: String,
     pub description: String,
     pub url: Option<String>,
-    pub references: Vec<String, Global>,
-    pub categories: Vec<String, Global>,
-    pub keywords: Vec<String, Global>,
-    pub aliases: Vec<String, Global>,
-    pub related: Vec<String, Global>,
+    pub references: Vec<String>,
+    pub categories: Vec<String>,
+    pub keywords: Vec<String>,
+    pub aliases: Vec<String>,
+    pub related: Vec<String>,
     pub cvss: Option<String>,
     pub license: Option<String>,
     pub source: Option<String>,
     pub informational: Option<Informational>,
     pub withdrawn: Option<Date>,
     /// Each function path with the ranges it is affected in, sorted by path.
-    pub functions: Vec<(String, Vec<String, Global>), Global>,
-    pub arch: Vec<String, Global>,
-    pub os: Vec<String, Global>,
+    pub functions: Vec<(String, Vec<String>)>,
+    pub arch: Vec<String>,
+    pub os: Vec<String>,
     /// The ranges as written (rendered back as written), and parsed.
-    pub patched: Vec<String, Global>,
-    pub unaffected: Vec<String, Global>,
-    pub patched_reqs: Vec<VersionReq<Global>, Global>,
-    pub unaffected_reqs: Vec<VersionReq<Global>, Global>,
+    pub patched: Vec<String>,
+    pub unaffected: Vec<String>,
+    pub patched_reqs: Vec<VersionReq<Global>>,
+    pub unaffected_reqs: Vec<VersionReq<Global>>,
+}
+
+impl DropWith<Alloc<'_>> for Advisory {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.references.drop_with(alloc);
+        self.categories.drop_with(alloc);
+        self.keywords.drop_with(alloc);
+        self.aliases.drop_with(alloc);
+        self.related.drop_with(alloc);
+        self.functions.drop_with_fn(alloc, |(_, ranges)| ranges.drop_with(alloc));
+        self.arch.drop_with(alloc);
+        self.os.drop_with(alloc);
+        self.patched.drop_with(alloc);
+        self.unaffected.drop_with(alloc);
+        self.patched_reqs.drop_with(alloc);
+        self.unaffected_reqs.drop_with(alloc);
+    }
 }
 
 /// Why an advisory, or a database, was not read. `file` is the path within the database.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum AdvisoryRefused {
+    Allocation(blaze_own::AllocFailure),
     TooBig { file: String, bytes: usize },
     TooMany { files: usize },
     DatabaseTooBig { bytes: usize },
@@ -106,6 +126,7 @@ pub enum AdvisoryRefused {
 impl fmt::Display for AdvisoryRefused {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            AdvisoryRefused::Allocation(cause) => write!(f, "cannot store advisory data: {cause}"),
             AdvisoryRefused::TooBig { file, bytes } => write!(
                 f,
                 "the advisory `{file}` is {bytes} bytes, more than the {MOST_ADVISORY_BYTES} an advisory may be"
@@ -208,8 +229,7 @@ impl<'a, 'd, 't, 'id> Fields<'a, 'd, 't, 'id> {
         }
     }
 
-    fn list(&self, key: &str) -> Result<Vec<String, Global>, AdvisoryRefused> {
-        let mut out = Vec::new_in(Global);
+    fn list(&self, key: &str, out: &mut Vec<String>) -> Result<(), AdvisoryRefused> using alloc: Alloc<'_> {
         match self.table.get(key) {
             None => {}
             Some(items) if items.is_array() => {
@@ -217,27 +237,29 @@ impl<'a, 'd, 't, 'id> Fields<'a, 'd, 't, 'id> {
                     let text = item.as_str().ok_or_else(|| {
                         self.bad(format!("has `{}.{key}` with an item that is not a string{}", self.part, place(&item)))
                     })?;
-                    out.push(text.to_owned());
+                    out.try_push(text.to_owned()).map_err(|e| AdvisoryRefused::Allocation(e.why))?;
                 }
             }
             Some(item) => {
                 return Err(self.bad(format!("has `{}.{key}`, which is not a list of strings{}", self.part, place(&item))));
             }
         }
-        Ok(out)
+        Ok(())
     }
 }
 
-fn reqs(file: &str, part: &str, ranges: &[String]) -> Result<Vec<VersionReq<Global>, Global>, AdvisoryRefused> {
-    let mut out = Vec::new_in(Global);
+fn reqs(file: &str, part: &str, ranges: &[String], mut out: Option<&mut Vec<VersionReq<Global>>>)
+    -> Result<(), AdvisoryRefused> using alloc: Alloc<'_> {
     for range in ranges {
         let req = VersionReq::parse_in(range, blaze_semver::Limits::CARGO, Global).map_err(|why| AdvisoryRefused::Bad {
             file: file.to_owned(),
             why: format!("has `{part}` range `{range}`, which is no semver requirement: {why}"),
         })?;
-        out.push(req);
+        if let Some(ref mut parsed) = out {
+            parsed.try_push(req).map_err(|e| AdvisoryRefused::Allocation(e.why))?;
+        }
     }
-    Ok(out)
+    Ok(())
 }
 
 fn text_value(text: &str) -> Value<Global> {
@@ -268,7 +290,7 @@ fn table_of<'d, 't, 'id>(
 
 impl Advisory {
     /// The advisory at `file` (its path within the database, `crates/<package>/<id>.md`).
-    pub fn parse(file: &str, bytes: &[u8]) -> Result<Advisory, AdvisoryRefused> {
+    pub fn parse(file: &str, bytes: &[u8]) -> Result<Advisory, AdvisoryRefused> using alloc: Alloc<'_> {
         // Bound even the copy into an error before checking the exact name below.
         if file.len() > crate::tree::MOST_PATH_BYTES {
             return Err(AdvisoryRefused::Bad {
@@ -287,7 +309,8 @@ impl Advisory {
         let (prefix, body) = rest.split_once(FENCE_END).ok_or_else(no_end)?;
         // Keep the fence's leading newline in the TOML for end-of-input diagnostics.
         let front = rest.get(..=prefix.len()).ok_or_else(no_end)?;
-        blaze_toml::Document::with_parsed(front, blaze_toml::Limits::CARGO, Global, |doc| {
+        let grant = alloc;
+        let parsed = blaze_toml::Document::with_parsed(front, blaze_toml::Limits::CARGO, Global, |doc| with alloc = grant {
             let doc = doc.root();
             if let Some(item) = doc.children().find(|it| !["advisory", "affected", "versions"].contains(&it.key())) {
                 return Err(bad(format!(
@@ -326,36 +349,58 @@ impl Advisory {
                     )));
                 }
             };
-            let mut functions = Vec::new_in(Global);
-            let (mut arch, mut os) = (Vec::new_in(Global), Vec::new_in(Global));
+            let mut guard = LinearGuard::new(Advisory {
+                id, package, date, informational,
+                title: String::new(),
+                description: String::new(),
+                url: None,
+                references: Vec::new(),
+                categories: Vec::new(),
+                keywords: Vec::new(),
+                aliases: Vec::new(),
+                related: Vec::new(),
+                cvss: None,
+                license: None,
+                source: None,
+                withdrawn: None,
+                functions: Vec::new(),
+                arch: Vec::new(),
+                os: Vec::new(),
+                patched: Vec::new(),
+                unaffected: Vec::new(),
+                patched_reqs: Vec::new(),
+                unaffected_reqs: Vec::new(),
+            }, move |it: Advisory| it.drop_with(grant));
+            let item = &mut *guard;
             if let Some(affected) = table_of(doc, "affected", file)? {
                 let affected = Fields { file, table: affected, part: "affected" };
                 affected.only(&["functions", "arch", "os"])?;
-                arch = affected.list("arch")?;
-                os = affected.list("os")?;
+                affected.list("arch", &mut item.arch)?;
+                affected.list("os", &mut item.os)?;
                 if let Some(found) = table_of(affected.table, "functions", file)? {
                     let found = Fields { file, table: found, part: "affected.functions" };
-                    for item in found.table.children() {
-                        let path = item.key();
-                        let ranges = found.list(path)?;
-                        reqs(file, &format!("affected.functions.{path}"), &ranges)?;
-                        functions.push((path.to_owned(), ranges));
+                    for function in found.table.children() {
+                        let path = function.key();
+                        let mut ranges = crate::scratch(grant);
+                        found.list(path, &mut ranges)?;
+                        reqs(file, &format!("affected.functions.{path}"), &ranges, None)?;
+                        item.functions.try_reserve(1).map_err(AdvisoryRefused::Allocation)?;
+                        item.functions.push((path.to_owned(), LinearGuard::dismiss(ranges)));
                     }
                     // Sorted by path, whatever order the file names them in.
-                    functions.sort_by(|a: &(String, Vec<String, Global>), b| a.0.cmp(&b.0));
+                    item.functions.sort_unstable_by(|a, b| a.0.cmp(&b.0));
                 }
             }
-            let (mut patched, mut unaffected) = (Vec::new_in(Global), Vec::new_in(Global));
             if let Some(versions) = table_of(doc, "versions", file)? {
                 let versions = Fields { file, table: versions, part: "versions" };
                 versions.only(&["patched", "unaffected"])?;
-                patched = versions.list("patched")?;
-                unaffected = versions.list("unaffected")?;
-            } else if informational.is_none() {
+                versions.list("patched", &mut item.patched)?;
+                versions.list("unaffected", &mut item.unaffected)?;
+            } else if item.informational.is_none() {
                 return Err(bad("has no `[versions]`, which an advisory that is not informational needs".to_owned()));
             }
-            let patched_reqs = reqs(file, "versions.patched", &patched)?;
-            let unaffected_reqs = reqs(file, "versions.unaffected", &unaffected)?;
+            reqs(file, "versions.patched", &item.patched, Some(&mut item.patched_reqs))?;
+            reqs(file, "versions.unaffected", &item.unaffected, Some(&mut item.unaffected_reqs))?;
             let body = body.trim_start_matches('\n');
             let (title, description) = match body.strip_prefix("# ") {
                 Some(rest) => {
@@ -364,36 +409,25 @@ impl Advisory {
                 }
                 None => return Err(bad("has no `# Title` after its front matter".to_owned())),
             };
-            Ok(Advisory {
-                id,
-                package,
-                date,
-                title,
-                description,
-                url: head.text("url")?,
-                references: head.list("references")?,
-                categories: head.list("categories")?,
-                keywords: head.list("keywords")?,
-                aliases: head.list("aliases")?,
-                related: head.list("related")?,
-                cvss: head.text("cvss")?,
-                license: head.text("license")?,
-                source: head.text("source")?,
-                informational,
-                withdrawn: head.date("withdrawn")?,
-                functions,
-                arch,
-                os,
-                patched,
-                unaffected,
-                patched_reqs,
-                unaffected_reqs,
-            })
+            item.title = title;
+            item.description = description;
+            item.url = head.text("url")?;
+            head.list("references", &mut item.references)?;
+            head.list("categories", &mut item.categories)?;
+            head.list("keywords", &mut item.keywords)?;
+            head.list("aliases", &mut item.aliases)?;
+            head.list("related", &mut item.related)?;
+            item.cvss = head.text("cvss")?;
+            item.license = head.text("license")?;
+            item.source = head.text("source")?;
+            item.withdrawn = head.date("withdrawn")?;
+            Ok(guard)
         })
         .map_err(|why| {
             let (line, col) = why.line_col(front);
             bad(format!("has front matter that is not TOML: line {}, column {col}: {}", line + FRONT_LINE, why.what))
-        })?
+        })??;
+        Ok(LinearGuard::dismiss(parsed))
     }
 
     /// The advisory as a file of the format, with sorted keys: [`Advisory::parse`] of it is
@@ -426,7 +460,7 @@ impl Advisory {
         if !self.functions.is_empty() {
             // `functions` is sorted by path.
             let mut functions = Map::new_in(Global);
-            for (path, ranges) in &self.functions {
+            for (path, ranges) in self.functions.iter() {
                 put(&mut functions, path, Some(texts(ranges)));
             }
             put(&mut affected, "functions", Some(Value::Map(functions)));
@@ -464,13 +498,21 @@ impl Advisory {
 }
 
 /// A database's advisories, read: by package, then id; withdrawn ones kept apart.
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[blaze::linear]
+#[derive(PartialEq, Eq, Debug)]
 pub struct Database {
-    pub advisories: Vec<Advisory, Global>,
+    pub advisories: Vec<Advisory>,
     /// Ids of the advisories withdrawn, which match nothing.
-    pub withdrawn: Vec<String, Global>,
+    pub withdrawn: Vec<String>,
     /// The newest advisory's date: the database is at least as old as today less this.
     pub newest: Option<Date>,
+}
+
+impl DropWith<Alloc<'_>> for Database {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.advisories.drop_with_alloc_elems(alloc);
+        self.withdrawn.drop_with(alloc);
+    }
 }
 
 // The sparse index compares package names ignoring ASCII case. Keep '-' and '_'
@@ -484,20 +526,21 @@ impl Database {
     /// under `crates/` (the `rust/` advisories of the toolchain, the README, the repository's
     /// own files) are not crates' advisories and are passed over; every `.md` under `crates/`
     /// must be one.
-    pub fn parse(files: &[(&str, &[u8])]) -> Result<Database, AdvisoryRefused> {
+    pub fn parse(files: &[(&str, &[u8])]) -> Result<Database, AdvisoryRefused> using alloc: Alloc<'_> {
         if files.len() > crate::tree::MOST_FILES {
             return Err(AdvisoryRefused::Bad {
                 file: "database".to_owned(),
                 why: format!("exceeds the source tree limit of {} files", crate::tree::MOST_FILES),
             });
         }
-        let mut ours: Vec<&(&str, &[u8]), Global> = Vec::new_in(Global);
         let matching = files.iter().filter(|(path, _)| path.starts_with("crates/") && path.ends_with(".md"));
         let count = matching.clone().count();
         if count > MOST_ADVISORIES {
             return Err(AdvisoryRefused::TooMany { files: count });
         }
-        ours.extend(matching);
+        let mut ours = crate::scratch(alloc);
+        ours.try_reserve_exact(count).map_err(AdvisoryRefused::Allocation)?;
+        ours.try_extend_from_iter(matching).map_err(AdvisoryRefused::Allocation)?;
         let bytes = ours
             .iter()
             .try_fold(0usize, |acc, (_, it)| acc.checked_add(it.len()))
@@ -513,32 +556,48 @@ impl Database {
             });
         }
         ours.sort_unstable();
-        let mut advisories = Vec::with_capacity_in(ours.len(), Global);
-        let mut withdrawn_entries = Vec::new_in(Global);
+        let rows = Vec::try_with_capacity(ours.len()).map_err(AdvisoryRefused::Allocation)?;
+        let mut advisories = LinearGuard::new(rows, |v: Vec<Advisory>| {
+            v.drop_with_alloc_elems(alloc);
+        });
+        let mut withdrawn_entries = crate::scratch(alloc);
         let mut newest = None;
-        for (path, bytes) in ours {
-            let advisory = Advisory::parse(path, bytes)?;
+        for &(path, bytes) in ours.iter().copied() {
+            let mut advisory = LinearGuard::new(Advisory::parse(path, bytes)?, |it: Advisory| it.drop_with(alloc));
             newest = newest.max(Some(advisory.date));
             if advisory.withdrawn.is_some() {
-                withdrawn_entries.push((advisory.id, advisory.package));
+                let id = core::mem::take(&mut advisory.id);
+                let package = core::mem::take(&mut advisory.package);
+                withdrawn_entries.try_push((id, package)).map_err(|e| AdvisoryRefused::Allocation(e.why))?;
             } else {
-                advisories.push(advisory);
+                advisories.push(LinearGuard::dismiss(advisory));
             }
         }
+        drop(ours);
         advisories.sort_by(|a, b| package_order(&a.package, &b.package).then_with(|| a.id.cmp(&b.id)));
-        let mut ids: Vec<(&str, &str), Global> = Vec::with_capacity_in(count, Global);
-        ids.extend(advisories.iter().map(|it| (it.id.as_str(), it.package.as_str())));
-        ids.extend(withdrawn_entries.iter().map(|(id, package)| (id.as_str(), package.as_str())));
-        ids.sort();
+        let mut ids = crate::scratch(alloc);
+        ids.try_reserve_exact(count).map_err(AdvisoryRefused::Allocation)?;
+        ids.extend_from_iter(advisories.iter().map(|it| (it.id.as_str(), it.package.as_str())));
+        ids.extend_from_iter(withdrawn_entries.iter().map(|(id, package)| (id.as_str(), package.as_str())));
+        ids.sort_unstable();
         if let Some((a, b)) = ids.iter().zip(ids.iter().skip(1)).find(|(a, b)| a.0 == b.0) {
             return Err(AdvisoryRefused::Bad {
                 file: format!("crates/{}/{}.md", b.1, b.0),
                 why: format!("has the id `{}`, which the advisory of `{}` has too", b.0, a.1),
             });
         }
-        let mut withdrawn: Vec<String, Global> = withdrawn_entries.into_iter().map(|(id, _)| id).collect();
-        withdrawn.sort();
-        Ok(Database { advisories, withdrawn, newest })
+        drop(ids);
+        let mut withdrawn = crate::scratch(alloc);
+        withdrawn.try_reserve_exact(withdrawn_entries.len()).map_err(AdvisoryRefused::Allocation)?;
+        while let Some((id, _)) = withdrawn_entries.pop() {
+            withdrawn.push(id);
+        }
+        withdrawn.sort_unstable();
+        Ok(Database {
+            advisories: LinearGuard::dismiss(advisories),
+            withdrawn: LinearGuard::dismiss(withdrawn),
+            newest,
+        })
     }
 
     /// The advisories of `package`.
@@ -554,10 +613,12 @@ impl Database {
 fn advisory_index_uses_sparse_package_identity() {
     let first = b"```toml\n[advisory]\nid='RUSTSEC-2024-0001'\npackage='Foo-Bar'\ndate='2024-01-01'\n[versions]\n```\n# First";
     let second = b"```toml\n[advisory]\nid='RUSTSEC-2024-0002'\npackage='foo-bar'\ndate='2024-01-01'\n[versions]\n```\n# Second";
-    let db = Database::parse(&[
+    let alloc = blaze_own::testing::heap().alloc();
+    let db = with alloc = alloc { Database::parse(&[
         ("crates/foo-bar/RUSTSEC-2024-0002.md", second),
         ("crates/Foo-Bar/RUSTSEC-2024-0001.md", first),
-    ]).unwrap();
+    ]).unwrap() };
+    let db = LinearGuard::new(db, |db: Database| db.drop_with(alloc));
     assert_eq!(db.of("FOO-BAR").len(), 2);
     assert_eq!(db.of("foo-bar")[0].package, "Foo-Bar");
     assert!(db.of("foo_bar").is_empty());

@@ -3,6 +3,17 @@
 
 use syntax::{Edition, LexedStr, SyntaxKind};
 
+pub(crate) const MACRO_RULES_GUIDANCE: &str =
+    "For type-generating `macro_rules!`, use `comptime fn(...) -> type`. Iterate reflected fields with `#[blaze::reflect]` and `inline for`.";
+pub(crate) const DERIVE_GUIDANCE: &str =
+    "Review `#[derive(...)]` implementations for `#[blaze::reflect]` and `inline for`. Preserve trait bounds and wire formats when generating types with `comptime fn(...) -> type`.";
+pub(crate) const VECTOR_GUIDANCE: &str =
+    "Use `bstd::cap::Vec<T>` with `using alloc: Alloc<'_>` for growth and `free()` or `DropWith` for teardown. For a scoped brand use `blaze_own::cap::BrandedVec<'id, T>`.";
+pub(crate) const WRITE_GUIDANCE: &str =
+    "For atomic publication replace `std::fs::write` with `bstd::fs::write_atomic(cx, dir, path, data)` using `&Cx`, `&Dir<ReadWrite>`, `&Path` and `&[u8]`. Handle `FsError` and review replacement semantics.";
+pub(crate) const JOIN_GUIDANCE: &str =
+    "Validate the relative component with `bstd::path::SafeRelPath::parse(name)?.join_under(root)` using a trusted `&bstd::path::Path`. Check symlink traversal separately.";
+
 /// How a third-party crate can be handled when moving a workspace onto `bstd`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum DepDisposition {

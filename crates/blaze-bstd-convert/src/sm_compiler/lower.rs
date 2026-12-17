@@ -812,7 +812,13 @@ fn infer_expr_type(
     if t.starts_with("PathBuf::") || method.as_deref() == Some("join") {
         return Some("PathBuf".to_owned());
     }
-    if t.starts_with('"') || t.starts_with("String::") || t.starts_with("format!") || t.ends_with(".to_string()") {
+    // WriteFile relies on this fact to format text. The receiver of a chain
+    // can be a string even when its result is bytes (e.g. "x".as_bytes()).
+    if matches!(expr, ast::Expr::Literal(lit)
+        if lit.syntax().first_token().is_some_and(|tok| tok.kind() == SyntaxKind::STRING))
+        || (matches!(expr, ast::Expr::MacroExpr(_)) && t.starts_with("format!"))
+        || method.as_deref() == Some("to_string")
+    {
         return Some("String".to_owned());
     }
     if t.starts_with("vec![") {
@@ -870,8 +876,13 @@ fn infer_expr_type(
     }
 
     // Check intra-file function calls: `foo(...)`, `foo(...)?`, `foo(...).unwrap_or_else(...)`!
-    let unwraps = matches!(expr, ast::Expr::TryExpr(_))
-        || matches!(method.as_deref(), Some("unwrap" | "expect" | "unwrap_or_else" | "unwrap_or_default"));
+    let unwraps = matches!(expr, ast::Expr::TryExpr(inner) if matches!(inner.expr(), Some(ast::Expr::CallExpr(_))))
+        || matches!(expr, ast::Expr::MethodCallExpr(call)
+            if matches!(method.as_deref(), Some("unwrap" | "expect" | "unwrap_or_else" | "unwrap_or_default"))
+                && matches!(call.receiver(), Some(ast::Expr::CallExpr(_))));
+    if !unwraps && !matches!(expr, ast::Expr::CallExpr(_)) {
+        return None;
+    }
     if let Some(callee) = t.split('(').next() {
         let callee = callee.trim();
         let is_clean_path = !callee.is_empty()

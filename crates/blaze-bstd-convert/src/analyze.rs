@@ -17,7 +17,6 @@ use alloc::{
     collections::{BTreeMap, BTreeSet},
     format,
     string::{String, ToString},
-    vec,
     vec::Vec,
 };
 
@@ -25,7 +24,7 @@ use blaze_own::Alloc;
 use blaze_toml::{Document, Limits};
 use syntax::{
     AstNode, AstToken, Edition, SourceFile, SyntaxKind,
-    ast::{self, HasArgList, HasAttrs, HasName, HasVisibility},
+    ast::{self, HasArgList, HasAttrs, HasGenericArgs, HasLoopBody, HasName, HasVisibility},
 };
 
 use crate::catalog::{
@@ -166,10 +165,10 @@ impl ProcMacroPattern {
                 "rewrite with `bstd::comptime::TaggedEnum` / `bstd::enum_tags!` or `core::mem::type_info` enum reflection"
             }
             Self::AttributeCodegen => {
-                "rewrite as a `const` descriptor + declarative `macro_rules!` or `#[blaze::comptime]` reflection"
+                "use `#[blaze::reflect]` and `inline for` over a typed descriptor"
             }
             Self::TokenDsl => {
-                "rewrite as a `const fn` parser over `&str` / declarative `macro_rules!` (zero Wasm proc-macro overhead)"
+                "parse the DSL in a `const fn` and generate types with `comptime fn(...) -> type`"
             }
         }
     }
@@ -292,6 +291,15 @@ pub struct NewtypeCandidate {
     pub suggestion: String,
 }
 
+/// A migration that needs context beyond the parsed source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Advisory {
+    pub file: String,
+    pub line: usize,
+    pub rule: &'static str,
+    pub detail: &'static str,
+}
+
 /// Complete analysis for one workspace crate.
 #[derive(Debug, Clone)]
 pub struct CrateAnalysis {
@@ -315,32 +323,29 @@ pub struct CrateAnalysis {
     pub newtype_candidates: Vec<NewtypeCandidate>,
     pub builtin_derives_used: BTreeMap<String, usize>,
     pub walls: Vec<Wall>,
+    pub advisories: Vec<Advisory>,
 }
 
 impl CrateAnalysis {
-    pub fn external_normal_deps(&self) -> Vec<&DepEdge> {
-        self.deps
-            .iter()
-            .filter(|d| d.section == DepSection::Normal && !d.is_workspace_internal)
-            .collect()
+    pub fn external_normal_deps(&self) -> impl Iterator<Item = &DepEdge> {
+        self.external_all_deps().filter(|d| d.section == DepSection::Normal)
     }
 
-    pub fn external_all_deps(&self) -> Vec<&DepEdge> {
-        self.deps.iter().filter(|d| !d.is_workspace_internal).collect()
+    pub fn external_all_deps(&self) -> impl Iterator<Item = &DepEdge> {
+        self.deps.iter().filter(|d| !d.is_workspace_internal)
     }
 
     /// True if every external normal dependency of this crate is `DirectBstd` (can hit 0 external
     /// normal deps automatically!).
     pub fn can_reach_zero_external_deps_direct(&self) -> bool {
         self.external_normal_deps()
-            .iter()
             .all(|d| d.disposition == Some(DepDisposition::DirectBstd))
     }
 
     /// True if every external normal dependency is either `DirectBstd` or `NeedsDecision` (can hit 0
     /// external deps if the user chooses replacement on decision crates).
     pub fn can_reach_zero_external_deps_with_decisions(&self) -> bool {
-        self.external_normal_deps().iter().all(|d| {
+        self.external_normal_deps().all(|d| {
             matches!(
                 d.disposition,
                 Some(DepDisposition::DirectBstd | DepDisposition::NeedsDecision)
@@ -377,7 +382,6 @@ pub struct WorkspaceAnalysis {
 /// manifests are parsed in (blaze-toml); nothing made in it outlives the call.
 pub fn analyze_workspace(snapshot: &WorkspaceSnapshot, alloc: Alloc<'_>) -> WorkspaceAnalysis {
     // 1. Discover every `Cargo.toml` with a `[package]` table (workspace crates).
-    let mut crate_manifests: Vec<(String, String, String, bool, Vec<(String, DepSection, bool)>)> = Vec::new();
     // Virtual and malformed manifests also form ownership boundaries. Never
     // rewrite their sources as part of an enclosing package.
     let mut owners = BTreeMap::new();
@@ -386,24 +390,17 @@ pub fn analyze_workspace(snapshot: &WorkspaceSnapshot, alloc: Alloc<'_>) -> Work
             continue;
         }
         let dir = parent_dir(path);
-        let owner = parse_crate_manifest(text, alloc).map(|parsed| {
-            let index = crate_manifests.len();
-            crate_manifests.push((parsed.name, dir.clone(), path.clone(), parsed.is_proc_macro, parsed.deps));
-            index
-        });
+        let owner = parse_crate_manifest(text, alloc).map(|parsed| (parsed, path, Vec::new()));
         owners.insert(dir, owner);
     }
 
-    let mut crate_rs_files: Vec<Vec<String>> = vec![Vec::new(); crate_manifests.len()];
     for path in snapshot.files.keys().filter(|path| path.ends_with(".rs")) {
         let mut rest = path.as_str();
         loop {
             let dir = rest.rsplit_once('/').map_or("", |(dir, _)| dir);
-            if let Some(owner) = owners.get(dir) {
-                if let Some(index) = owner {
-                    if let Some(files) = crate_rs_files.get_mut(*index) {
-                        files.push(path.clone());
-                    }
+            if let Some(owner) = owners.get_mut(dir) {
+                if let Some((_, _, files)) = owner {
+                    files.push(path.clone());
                 }
                 break;
             }
@@ -415,7 +412,7 @@ pub fn analyze_workspace(snapshot: &WorkspaceSnapshot, alloc: Alloc<'_>) -> Work
     }
 
     // 2. Analyze each crate.
-    let mut crates = Vec::with_capacity(crate_manifests.len().min(crate::MAX_INITIAL_CAPACITY));
+    let mut crates = Vec::with_capacity(owners.len().min(crate::MAX_INITIAL_CAPACITY));
     let mut external_dep_users: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut total_rs_files = 0usize;
     let mut total_functions = 0usize;
@@ -426,7 +423,10 @@ pub fn analyze_workspace(snapshot: &WorkspaceSnapshot, alloc: Alloc<'_>) -> Work
     let mut total_c_interop_crates = 0usize;
     let mut total_newtype_candidates = 0usize;
 
-    for ((name, dir, manifest_path, is_proc_macro, raw_deps), rs_files) in crate_manifests.into_iter().zip(crate_rs_files) {
+    for (dir, owner) in owners {
+        let Some((parsed, path, rs_files)) = owner else { continue };
+        let ParsedManifest { name, is_proc_macro, deps: raw_deps } = parsed;
+        let manifest_path = path.clone();
         let mut deps = Vec::with_capacity(raw_deps.len().min(crate::MAX_INITIAL_CAPACITY));
         let mut c_interop = CInteropInfo::default();
         for (pkg, section, has_path_or_ws) in raw_deps {
@@ -467,6 +467,7 @@ pub fn analyze_workspace(snapshot: &WorkspaceSnapshot, alloc: Alloc<'_>) -> Work
         let mut newtype_candidates = Vec::new();
         let mut builtin_derives_used: BTreeMap<String, usize> = BTreeMap::new();
         let mut walls = Vec::new();
+        let mut advisories = Vec::new();
 
         for rs_path in &rs_files {
             if let Some(src) = snapshot.files.get(rs_path) {
@@ -526,6 +527,7 @@ pub fn analyze_workspace(snapshot: &WorkspaceSnapshot, alloc: Alloc<'_>) -> Work
                     &mut proc_macro_entries,
                     &mut builtin_derives_used,
                     &mut walls,
+                    &mut advisories,
                 );
             }
         }
@@ -584,6 +586,7 @@ pub fn analyze_workspace(snapshot: &WorkspaceSnapshot, alloc: Alloc<'_>) -> Work
             newtype_candidates,
             builtin_derives_used,
             walls,
+            advisories,
         });
     }
 
@@ -691,6 +694,74 @@ pub(crate) fn compact_path(node: &syntax::SyntaxNode) -> String {
     path
 }
 
+fn binding_scope(node: &syntax::SyntaxNode) -> bool {
+    matches!(node.kind(), SyntaxKind::STMT_LIST | SyntaxKind::CLOSURE_EXPR
+        | SyntaxKind::MATCH_ARM | SyntaxKind::FOR_EXPR | SyntaxKind::FN
+        | SyntaxKind::IF_EXPR | SyntaxKind::WHILE_EXPR)
+}
+
+fn path_name(name: &str, shadowed: &BTreeSet<String>) -> bool {
+    match name.trim_start_matches("::") {
+        "Path" | "PathBuf" => !shadowed.contains(name) && !shadowed.contains("*"),
+        "std::path::Path" | "std::path::PathBuf" => name.starts_with("::") || !shadowed.contains("std"),
+        _ => false,
+    }
+}
+
+fn path_type(mut ty: ast::Type, shadowed: &BTreeSet<String>) -> bool {
+    while let ast::Type::RefType(reference) = &ty {
+        let Some(inner) = reference.ty() else { return false };
+        ty = inner;
+    }
+    path_name(&compact_path(ty.syntax()), shadowed)
+}
+
+fn path_constructor(expr: &ast::Expr, shadowed: &BTreeSet<String>) -> bool {
+    let ast::Expr::CallExpr(call) = expr else { return false };
+    let Some(ast::Expr::PathExpr(callee)) = call.expr() else { return false };
+    let path = compact_path(callee.syntax());
+    path.rsplit_once("::").is_some_and(|(ty, method)| {
+        matches!(method, "new" | "from" | "with_capacity") && path_name(ty, shadowed)
+    })
+}
+
+/// Inspect the last segment's own argument list, never commas inside an element type.
+pub(crate) fn legacy_vector(path: &ast::Path, shadowed: &BTreeSet<String>) -> bool {
+    let Some(segment) = path.segment() else { return false };
+    let Some(name) = segment.name_ref() else { return false };
+    let ident = name.text().trim_start_matches("r#");
+    let named = matches!(ident, "UnmanagedVec" | "FrameVec" | "RegionVec");
+    if !named && ident != "Vec" {
+        return false;
+    }
+    let Some(parent) = path.syntax().parent() else { return false };
+    if !matches!(parent.kind(), SyntaxKind::PATH_TYPE | SyntaxKind::PATH | SyntaxKind::PATH_EXPR) {
+        return false;
+    }
+    if let Some(prefix) = path.qualifier() {
+        let owner = compact_path(prefix.syntax());
+        if !owner.starts_with("::") && owner.split("::").next().is_some_and(|root| shadowed.contains(root)) {
+            return false;
+        }
+        if !matches!(owner.trim_start_matches("::"),
+            "blaze_own" | "bstd::mem" | "bstd::vec" | "std::vec" | "alloc::vec")
+        {
+            return false;
+        }
+    } else if shadowed.contains(ident) || shadowed.contains("*") {
+        return false;
+    }
+    if named {
+        return parent.kind() != SyntaxKind::PATH_EXPR || segment.generic_arg_list().is_some();
+    }
+    segment.generic_arg_list().is_some_and(|list| {
+        let mut args = list.generic_args();
+        matches!(args.next(), Some(ast::GenericArg::TypeArg(_)))
+            && matches!(args.next(), Some(ast::GenericArg::TypeArg(_)))
+            && args.next().is_none()
+    })
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "internal single-pass file accumulator keeping all per-crate counters together"
@@ -711,12 +782,117 @@ fn analyze_rs_file(
     proc_macro_entries: &mut Vec<ProcMacroEntry>,
     builtin_derives_used: &mut BTreeMap<String, usize>,
     walls: &mut Vec<Wall>,
+    advisories: &mut Vec<Advisory>,
 ) {
     let root_node = root.syntax();
+    if crate::rewrite::import_budget(root).is_none() {
+        walls.push(Wall {
+            file: file_path.to_owned(),
+            line: 1,
+            kind: WallKind::ParseError,
+            detail: "grouped imports exceed the expansion budget".to_owned(),
+        });
+        return;
+    }
+    let shadowed = crate::rewrite::migration_shadows(root);
+    let mut bindings = BTreeMap::<syntax::TextSize, BTreeMap<String, bool>>::new();
 
     // Scan all nodes once for paths, macros, structs, functions, statics, extern blocks, derives.
-    for node in root_node.descendants() {
+    for event in root_node.preorder() {
+        let node = match event {
+            syntax::WalkEvent::Enter(node) => node,
+            syntax::WalkEvent::Leave(node) => {
+                if binding_scope(&node) {
+                    drop(bindings.remove(&node.text_range().start()));
+                } else if matches!(node.kind(), SyntaxKind::LET_STMT | SyntaxKind::LET_EXPR) {
+                    // A binding starts after its initializer, including in a let chain.
+                    let Some(scope) = node.ancestors().find(binding_scope) else { continue };
+                    let (pat, path) = if let Some(stmt) = ast::LetStmt::cast(node.clone()) {
+                        (stmt.pat(), stmt.ty().map_or_else(
+                            || stmt.initializer().is_some_and(|expr| path_constructor(&expr, &shadowed)),
+                            |ty| path_type(ty, &shadowed),
+                        ))
+                    } else {
+                        (ast::LetExpr::cast(node).and_then(|expr| expr.pat()), false)
+                    };
+                    let Some(pat) = pat else { continue };
+                    for binding in pat.syntax().descendants().filter_map(ast::IdentPat::cast) {
+                        if let Some(name) = binding.name() {
+                            bindings.entry(scope.text_range().start()).or_default()
+                                .insert(name.text().to_owned(), path && binding.syntax() == pat.syntax());
+                        }
+                    }
+                }
+                continue;
+            }
+        };
+        let offset = node.text_range().start();
+        let mut advise = |rule: &'static str, detail: &'static str| {
+            advisories.push(Advisory {
+                file: file_path.to_owned(),
+                line: lines.at(offset.into()),
+                rule,
+                detail,
+            });
+        };
+        if node.kind() == SyntaxKind::MACRO_RULES {
+            advise("macro-rules", crate::catalog::MACRO_RULES_GUIDANCE);
+        } else if let Some(binding) = ast::IdentPat::cast(node.clone()) {
+            let scope = node.ancestors().find(|n| binding_scope(n)
+                || matches!(n.kind(), SyntaxKind::LET_STMT | SyntaxKind::LET_EXPR));
+            if let (Some(name), Some(scope)) = (binding.name(), scope.filter(binding_scope)) {
+                let path = node.parent().and_then(ast::Param::cast)
+                    .and_then(|p| p.ty()).is_some_and(|ty| path_type(ty, &shadowed));
+                bindings.entry(scope.text_range().start()).or_default().insert(name.text().to_owned(), path);
+            }
+        } else if let Some(call) = ast::CallExpr::cast(node.clone()) {
+            if let Some(ast::Expr::PathExpr(callee)) = call.expr() {
+                let path = compact_path(callee.syntax());
+                let bare = path.trim_start_matches("::");
+                if bare == "std::fs::write" && (path.starts_with("::") || !shadowed.contains("std"))
+                    && call.arg_list().is_some_and(|args| args.args().count() == 2)
+                {
+                    advise("atomic-write", crate::catalog::WRITE_GUIDANCE);
+                } else if bare.strip_suffix("::join").is_some_and(|ty| path_name(ty, &shadowed))
+                    && call.arg_list().is_some_and(|args| args.args().count() == 2)
+                {
+                    advise("safe-join", crate::catalog::JOIN_GUIDANCE);
+                }
+            }
+        } else if let Some(call) = ast::MethodCallExpr::cast(node.clone()) {
+            if call.name_ref().is_some_and(|name| name.text() == "join")
+                && call.arg_list().is_some_and(|args| args.args().count() == 1)
+                && call.receiver().is_some_and(|recv| {
+                    if let ast::Expr::PathExpr(name) = &recv {
+                        let key = compact_path(name.syntax());
+                        for scope in node.ancestors().filter(binding_scope) {
+                            if let Some(path) = bindings.get(&scope.text_range().start()).and_then(|names| names.get(&key)) {
+                                // The iterator and the else branch see outer bindings.
+                                if ast::ForExpr::cast(scope.clone()).and_then(|expr| expr.loop_body())
+                                    .is_some_and(|body| offset < body.syntax().text_range().start())
+                                    || ast::IfExpr::cast(scope.clone()).and_then(|expr| expr.then_branch())
+                                        .is_some_and(|body| offset >= body.syntax().text_range().end())
+                                {
+                                    continue;
+                                }
+                                return *path;
+                            }
+                            if scope.kind() == SyntaxKind::FN {
+                                break;
+                            }
+                        }
+                        return false;
+                    }
+                    path_constructor(&recv, &shadowed)
+                })
+            {
+                advise("safe-join", crate::catalog::JOIN_GUIDANCE);
+            }
+        }
         if node.kind() == SyntaxKind::PATH {
+            if ast::Path::cast(node.clone()).is_some_and(|path| legacy_vector(&path, &shadowed)) {
+                advise("legacy-vector", crate::catalog::VECTOR_GUIDANCE);
+            }
             // Only inspect outermost paths (skip sub-qualifier paths inside a longer path).
             if node.parent().is_some_and(|p| p.kind() == SyntaxKind::PATH) {
                 continue;
@@ -791,6 +967,9 @@ fn analyze_rs_file(
                         .filter_map(|element| element.into_token())
                         .map(|token| token.text().to_owned())
                         .collect();
+                    if !names.is_empty() {
+                        advise("derive", crate::catalog::DERIVE_GUIDANCE);
+                    }
                     for derive_name in [
                         "Serialize",
                         "Deserialize",
@@ -1226,11 +1405,12 @@ fn analyze_build_rs_c_interop(root: &SourceFile, info: &mut CInteropInfo) {
             let Some(name_ref) = mc.name_ref() else { continue };
             let mname = name_ref.text().to_string();
             let Some(arg_list) = mc.arg_list() else { continue };
-            let args: Vec<String> = arg_list.args().take(2).map(|a| a.syntax().text().to_string()).collect();
+            let mut args = arg_list.args().map(|a| a.syntax().text().to_string());
+            let first = args.next();
 
             match mname.as_str() {
                 "header" => {
-                    if let Some(h) = args.first().and_then(|a| unquote_str_literal(a)) {
+                    if let Some(h) = first.as_ref().and_then(|a| unquote_str_literal(a)) {
                         if looks_like_cpp_path(&h) {
                             info.is_cpp = true;
                         }
@@ -1238,12 +1418,12 @@ fn analyze_build_rs_c_interop(root: &SourceFile, info: &mut CInteropInfo) {
                     }
                 }
                 "include" => {
-                    if let Some(dir) = args.first().and_then(|a| unquote_str_literal(a)) {
+                    if let Some(dir) = first.as_ref().and_then(|a| unquote_str_literal(a)) {
                         info.include_dirs.push(dir);
                     }
                 }
                 "file" => {
-                    if let Some(f) = args.first().and_then(|a| unquote_str_literal(a)) {
+                    if let Some(f) = first.as_ref().and_then(|a| unquote_str_literal(a)) {
                         if looks_like_cpp_path(&f) {
                             info.is_cpp = true;
                         }
@@ -1263,8 +1443,8 @@ fn analyze_build_rs_c_interop(root: &SourceFile, info: &mut CInteropInfo) {
                     }
                 }
                 "define" => {
-                    if let Some(k) = args.first().and_then(|a| unquote_str_literal(a)) {
-                        let val = args.get(1).and_then(|a| {
+                    if let Some(k) = first.as_ref().and_then(|a| unquote_str_literal(a)) {
+                        let val = args.next().and_then(|a| {
                             let t = a.trim();
                             if t == "None" {
                                 None
@@ -1278,12 +1458,12 @@ fn analyze_build_rs_c_interop(root: &SourceFile, info: &mut CInteropInfo) {
                     }
                 }
                 "cpp" => {
-                    if args.first().is_some_and(|a| a.trim() == "true") {
+                    if first.as_ref().is_some_and(|a| a.trim() == "true") {
                         info.is_cpp = true;
                     }
                 }
                 "std" => {
-                    if let Some(s) = args.first().and_then(|a| unquote_str_literal(a)) {
+                    if let Some(s) = first.as_ref().and_then(|a| unquote_str_literal(a)) {
                         if s.starts_with("c++") || s.starts_with("gnu++") {
                             info.is_cpp = true;
                         }
@@ -1291,7 +1471,7 @@ fn analyze_build_rs_c_interop(root: &SourceFile, info: &mut CInteropInfo) {
                     }
                 }
                 "clang_arg" | "flag" | "flag_if_supported" => {
-                    if let Some(flag) = args.first().and_then(|a| unquote_str_literal(a)) {
+                    if let Some(flag) = first.as_ref().and_then(|a| unquote_str_literal(a)) {
                         if let Some(inc) = flag.strip_prefix("-I") {
                             info.include_dirs.push(inc.to_owned());
                         } else if let Some(def) = flag.strip_prefix("-D") {

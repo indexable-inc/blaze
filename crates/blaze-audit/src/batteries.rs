@@ -12,17 +12,15 @@
 
 use alloc::alloc::Global;
 use alloc::borrow::ToOwned;
-use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::{String, ToString};
-use alloc::vec::Vec;
 use core::fmt;
 
 use blaze_data::{Map, ToValue, Value};
 pub use blaze_lint_defs::batteries::{BATTERY_REPLACEMENTS, BatteryCategory, BatteryReplacement};
 use blaze_lint_defs::batteries::lookup_external_crate;
 use blaze_manifest::lock::{Lock, LockPackage, LockSource};
-use blaze_own::Erased;
+use blaze_own::{Alloc, DropWith, Erased, LinearGuard, cap::{Vec as CapVec, VecDeque}};
 
 /// Schema version of [`BatteryAuditReport`]'s structured `blaze-tab` and JSON outputs.
 pub const BATTERY_REPORT_VERSION: u32 = 1;
@@ -62,7 +60,8 @@ pub fn lookup_cargo_package(name: &str) -> Option<&'static BatteryReplacement> {
 }
 
 /// One replaceable crates.io dependency matched against [`BATTERY_REPLACEMENTS`].
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[blaze::linear]
+#[derive(PartialEq, Eq, Debug)]
 pub struct BatteryFinding {
     /// Cargo package name as written in `Cargo.lock` (e.g. `"ed25519-dalek"`, `"serde_json"`).
     pub package_name: String,
@@ -83,11 +82,18 @@ pub struct BatteryFinding {
     /// Exact number of transitive third-party packages reachable ONLY through this package.
     pub exclusive_transitive_count: usize,
     /// Direct dependents (`"name version"`) within the reachable graph, sorted deterministically.
-    pub required_by: Vec<String, Global>,
+    pub required_by: CapVec<String>,
+}
+
+impl DropWith<Alloc<'_>> for BatteryFinding {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.required_by.drop_with(alloc);
+    }
 }
 
 /// Typed, deterministic supply-chain battery audit report over a `Cargo.lock` dependency graph.
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[blaze::linear]
+#[derive(PartialEq, Eq, Debug)]
 pub struct BatteryAuditReport {
     /// Total reachable third-party (non-path) packages in the audited dependency graph.
     pub total_third_party_crates: usize,
@@ -100,7 +106,13 @@ pub struct BatteryAuditReport {
     /// Total unique third-party crates (direct + transitive) eliminated by swapping all matched direct deps.
     pub eliminable_total_crates: usize,
     /// Findings sorted by `(is_direct desc, exclusive_transitive_count desc, package_name asc, version asc)`.
-    pub findings: Vec<BatteryFinding, Global>,
+    pub findings: CapVec<BatteryFinding>,
+}
+
+impl DropWith<Alloc<'_>> for BatteryAuditReport {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.findings.drop_with_alloc_elems(alloc);
+    }
 }
 
 fn named(package: &LockPackage<'_>) -> String {
@@ -124,10 +136,10 @@ fn reachable_from(
     is_root_mask: &[bool],
     skip_node: Option<usize>,
     skip_root_targets: Option<&[bool]>,
-) -> Vec<bool, Global> {
-    let mut visited: Vec<bool, Global> = Vec::new_in(Global);
-    visited.resize(lock.packages.len(), false);
-    let mut queue: VecDeque<usize, Global> = VecDeque::new_in(Global);
+    visited: &mut [bool],
+    queue: &mut VecDeque<usize>,
+) using alloc: Alloc<'_> {
+    visited.fill(false);
 
     for &root in roots {
         if skip_node == Some(root) {
@@ -163,8 +175,6 @@ fn reachable_from(
             }
         }
     }
-
-    visited
 }
 
 /// Audits `lock` for direct and transitive crates.io dependencies replaceable by audited
@@ -172,12 +182,12 @@ fn reachable_from(
 ///
 /// `members` names the workspace root packages to audit from; when empty, every
 /// [`LockSource::Path`] package in `lock` is treated as a root (matching [`crate::audit`]).
-pub fn audit_batteries(lock: &Lock<'_>, members: &[&str]) -> BatteryAuditReport {
+pub fn audit_batteries(lock: &Lock<'_>, members: &[&str]) -> BatteryAuditReport using alloc: Alloc<'_> {
     let pkg_count = lock.packages.len();
 
-    let mut is_root_mask: Vec<bool, Global> = Vec::new_in(Global);
+    let mut is_root_mask = crate::scratch(alloc);
     is_root_mask.resize(pkg_count, false);
-    let mut roots: Vec<usize, Global> = Vec::new_in(Global);
+    let mut roots = crate::scratch(alloc);
 
     for ((idx, pkg), root_slot) in lock.packages.iter().enumerate().zip(is_root_mask.iter_mut()) {
         let is_root = pkg.source == LockSource::Path
@@ -188,13 +198,24 @@ pub fn audit_batteries(lock: &Lock<'_>, members: &[&str]) -> BatteryAuditReport 
         }
     }
 
-    let reachable_all = reachable_from(lock, &roots, &is_root_mask, None, None);
+    // Every traversal drains its queue. Reuse its backing block and one exclusion mask
+    // across every candidate, including when the caller supplies a bump allocator.
+    let mut queue = LinearGuard::new(VecDeque::new(), |q: VecDeque<usize>| q.drop_with(alloc));
+    let mut reachable_all = crate::scratch(alloc);
+    reachable_all.resize(pkg_count, false);
+    reachable_from(lock, &roots, &is_root_mask, None, None, &mut reachable_all, &mut queue);
+    let mut remaining = crate::scratch(alloc);
+    remaining.resize(pkg_count, false);
 
     // Direct dependency mask (edges out of any workspace root) and reverse-dependent adjacency.
-    let mut is_direct_mask: Vec<bool, Global> = Vec::new_in(Global);
+    let mut is_direct_mask = crate::scratch(alloc);
     is_direct_mask.resize(pkg_count, false);
-    let mut reverse_deps: Vec<Vec<usize, Global>, Global> = Vec::new_in(Global);
-    reverse_deps.resize_with(pkg_count, || Vec::new_in(Global));
+    let mut reverse_deps = LinearGuard::new(CapVec::with_capacity(pkg_count), |rows: CapVec<CapVec<usize>>| {
+        rows.drop_with_alloc_elems(alloc);
+    });
+    for _ in 0..pkg_count {
+        reverse_deps.push(CapVec::new());
+    }
 
     for ((idx, pkg), (&is_reachable, &is_root)) in
         lock.packages.iter().enumerate().zip(reachable_all.iter().zip(is_root_mask.iter()))
@@ -222,9 +243,11 @@ pub fn audit_batteries(lock: &Lock<'_>, members: &[&str]) -> BatteryAuditReport 
         .filter(|&(pkg, &is_reachable)| is_reachable && is_third_party(pkg))
         .count();
 
-    let mut matched_direct_mask: Vec<bool, Global> = Vec::new_in(Global);
+    let mut matched_direct_mask = crate::scratch(alloc);
     matched_direct_mask.resize(pkg_count, false);
-    let mut findings: Vec<BatteryFinding, Global> = Vec::new_in(Global);
+    let mut findings = LinearGuard::new(CapVec::new(), |v: CapVec<BatteryFinding>| {
+        v.drop_with_alloc_elems(alloc);
+    });
     let mut replaceable_direct = 0usize;
     let mut replaceable_transitive = 0usize;
 
@@ -252,29 +275,31 @@ pub fn audit_batteries(lock: &Lock<'_>, members: &[&str]) -> BatteryAuditReport 
 
         // Exact exclusive transitive count: third-party packages `v != idx` reachable in the
         // full graph that become unreachable when `idx` is removed.
-        let without_pkg = reachable_from(lock, &roots, &is_root_mask, Some(idx), None);
+        reachable_from(lock, &roots, &is_root_mask, Some(idx), None, &mut remaining, &mut queue);
         let exclusive_transitive_count = lock
             .packages
             .iter()
             .enumerate()
-            .zip(reachable_all.iter().zip(without_pkg.iter()))
+            .zip(reachable_all.iter().zip(remaining.iter()))
             .filter(|&((other_idx, other_pkg), (&was_reachable, &still_reachable))| {
                 other_idx != idx && was_reachable && !still_reachable && is_third_party(other_pkg)
             })
             .count();
 
-        let mut required_by: Vec<String, Global> = Vec::new_in(Global);
+        let mut required_by = crate::scratch(alloc);
         if let Some(parents) = reverse_deps.get(idx) {
-            required_by.extend(
+            required_by.extend_from_iter(
                 parents
                     .iter()
                     .filter_map(|&parent_idx| lock.packages.get(parent_idx))
                     .map(named),
             );
-            required_by.sort();
-            required_by.dedup();
+            required_by.sort_unstable();
+            required_by.dedup_with(drop);
         }
 
+        // Grow before transferring ownership of the dependent names.
+        findings.reserve(1);
         findings.push(BatteryFinding {
             package_name: pkg.name.as_str().to_owned(),
             version: pkg.version.to_string(),
@@ -285,17 +310,16 @@ pub fn audit_batteries(lock: &Lock<'_>, members: &[&str]) -> BatteryAuditReport 
             std_drop_in: replacement.std_drop_in,
             note: replacement.note,
             exclusive_transitive_count,
-            required_by,
+            required_by: LinearGuard::dismiss(required_by),
         });
     }
 
     // Exact aggregate reduction when swapping all matched direct workspace dependencies.
-    let without_matched_direct =
-        reachable_from(lock, &roots, &is_root_mask, None, Some(&matched_direct_mask));
+    reachable_from(lock, &roots, &is_root_mask, None, Some(&matched_direct_mask), &mut remaining, &mut queue);
     let (eliminable_total_crates, eliminable_transitive_crates) = lock
         .packages
         .iter()
-        .zip(reachable_all.iter().zip(without_matched_direct.iter().zip(matched_direct_mask.iter())))
+        .zip(reachable_all.iter().zip(remaining.iter().zip(matched_direct_mask.iter())))
         .filter(|&(pkg, (&was_reachable, (&still_reachable, _)))| {
             was_reachable && !still_reachable && is_third_party(pkg)
         })
@@ -318,7 +342,7 @@ pub fn audit_batteries(lock: &Lock<'_>, members: &[&str]) -> BatteryAuditReport 
         replaceable_transitive,
         eliminable_transitive_crates,
         eliminable_total_crates,
-        findings,
+        findings: LinearGuard::dismiss(findings),
     }
 }
 
@@ -470,10 +494,16 @@ fn write_finding_line(out: &mut impl fmt::Write, finding: &BatteryFinding) -> fm
 #[cfg(test)]
 mod tests {
     use alloc::vec;
+    use alloc::vec::Vec;
 
     use blaze_manifest::lock::Lock;
 
     use super::*;
+
+    fn report_for(lock: &Lock<'_>, members: &[&str]) -> LinearGuard<BatteryAuditReport, fn(BatteryAuditReport)> {
+        let report = with alloc = blaze_own::testing::heap().alloc() { audit_batteries(lock, members) };
+        LinearGuard::new(report, |it: BatteryAuditReport| it.drop_with(blaze_own::testing::heap().alloc()))
+    }
 
     const REGISTRY: &str = "registry+https://github.com/rust-lang/crates.io-index";
     const SPARSE_REGISTRY: &str = "sparse+https://index.crates.io/";
@@ -596,7 +626,7 @@ mod tests {
         let blocks = diamond_blocks();
         let order: alloc::vec::Vec<usize> = (0..blocks.len()).collect();
         let lock = assemble_lock(&blocks, &order);
-        let report = audit_batteries(&lock, &[]);
+        let report = report_for(&lock, &[]);
 
         // 12 third-party crates total (everything except path root `app`).
         assert_eq!(report.total_third_party_crates, 12);
@@ -650,7 +680,7 @@ mod tests {
             crates_io_pkg("third-party-auth", "0.5.0", &["ed25519-dalek"]),
         ]);
         let lock = assemble_lock(&blocks, &[0, 1, 2, 3]);
-        let report = audit_batteries(&lock, &[]);
+        let report = report_for(&lock, &[]);
 
         assert_eq!(report.total_third_party_crates, 3);
         assert_eq!(report.replaceable_direct, 1);
@@ -670,9 +700,9 @@ mod tests {
         let forward: alloc::vec::Vec<usize> = (0..blocks.len()).collect();
         let reverse: alloc::vec::Vec<usize> = (0..blocks.len()).rev().collect();
 
-        let report_a = audit_batteries(&assemble_lock(&blocks, &forward), &[]);
-        let report_b = audit_batteries(&assemble_lock(&blocks, &reverse), &[]);
-        assert_eq!(report_a, report_b);
+        let report_a = report_for(&assemble_lock(&blocks, &forward), &[]);
+        let report_b = report_for(&assemble_lock(&blocks, &reverse), &[]);
+        assert_eq!(*report_a, *report_b);
 
         let tab_a = report_a.format_tab();
         let tab_b = report_b.format_tab();
@@ -742,14 +772,14 @@ mod tests {
         ]);
         let lock = assemble_lock(&blocks, &[0, 1, 2, 3, 4]);
 
-        let only_a = audit_batteries(&lock, &["member-a"]);
+        let only_a = report_for(&lock, &["member-a"]);
         assert_eq!(only_a.total_third_party_crates, 1);
         assert_eq!(only_a.replaceable_direct, 1);
         assert_eq!(only_a.findings.len(), 1);
         assert_eq!(only_a.findings[0].package_name, "pulldown-cmark");
 
         let clean_lock = assemble_lock(&[path_pkg("solo", "0.1.0", &["hex"]), path_pkg("hex", "0.1.0", &[])], &[0, 1]);
-        let clean = audit_batteries(&clean_lock, &[]);
+        let clean = report_for(&clean_lock, &[]);
         assert_eq!(clean.total_third_party_crates, 0);
         assert!(clean.findings.is_empty());
         assert!(clean.format_human().contains("0 replaceable crates across 0 third-party crates"));

@@ -30,11 +30,14 @@ pub fn load_and_write(prefix: &str, unused_later: u32) -> Result<String, String>
 }
 "#;
 
-    let machines = compile_file_functions(src, None).expect("load_and_write lifts");
+    let machines = with alloc = heap() { compile_file_functions(src, None) }.expect("load_and_write lifts");
     assert_eq!(machines.len(), 1, "expected 1 compiled state machine");
     let sm = &machines[0];
     assert_eq!(sm.fn_name, "load_and_write");
     assert_eq!(sm.machine_name, "LoadAndWriteMachine");
+    assert!(sm.bstd_driver_code.contains("fs: &bstd::fs::Dir<bstd::fs::ReadWrite>"));
+    assert!(sm.bstd_driver_code.contains("bstd::fs::write_atomic(cx, fs, &p, data.as_bytes())"));
+    assert!(!sm.bstd_driver_code.contains("publish_unsynced"));
     assert_eq!(sm.state_count, 5, "Start + 3 suspend waits + Done");
 
     // Verify exact minimal liveness:
@@ -91,7 +94,7 @@ pub fn sync_files(paths: Vec<String>, write_out: bool) -> Result<usize, String> 
     Ok(count)
 }
 "#;
-    let machines = compile_file_functions(src, None).expect("sync_files lifts");
+    let machines = with alloc = heap() { compile_file_functions(src, None) }.expect("sync_files lifts");
     assert_eq!(machines.len(), 1);
     let sm = &machines[0];
     assert!(sm.sans_io_code.contains("enum SyncFilesEffect"));
@@ -216,7 +219,7 @@ pub fn derive_component(input: TokenStream) -> TokenStream {
     assert_eq!(decisions, decoded);
 
     // Full conversion drives external deps to 0 when recommended decisions are chosen!
-    let conv = convert_workspace(&snap, &analysis, &decisions, None, heap());
+    let conv = convert_workspace(&snap, &analysis, &decisions, None, heap()).expect("workspace scratch");
     assert_eq!(conv.total_external_edges_before, 6);
     assert_eq!(conv.total_external_edges_after, 0);
     assert!(conv.files.contains_key("crates/demo-derive/src/comptime_migration.rs"));
@@ -282,7 +285,7 @@ pub fn bytes(n: u32) -> Vec<u8> {
 }
 "#.to_owned());
     let analysis = analyze_workspace(&snap, heap());
-    let result = convert_workspace(&snap, &analysis, &Decisions::default(), None, heap());
+    let result = convert_workspace(&snap, &analysis, &Decisions::default(), None, heap()).expect("workspace scratch");
     assert!(result.files["Cargo.toml"].contains("edition = \"blaze-2026.11\""));
     let code = &result.files["src/lib.rs"];
     assert!(code.contains("#![no_std]\n#![forbid(unsafe_code)]"), "{code}");
@@ -331,7 +334,7 @@ fn unsupported_conversions_preserve_the_snapshot() {
         snap.files.insert("Cargo.toml".to_owned(), "[package]\nname = 'demo'\n".to_owned());
         snap.files.insert("src/lib.rs".to_owned(), input.to_owned());
         let analysis = analyze_workspace(&snap, heap());
-        let result = convert_workspace(&snap, &analysis, &Decisions::default(), None, heap());
+        let result = convert_workspace(&snap, &analysis, &Decisions::default(), None, heap()).expect("workspace scratch");
         assert!(result.crate_summaries.is_empty(), "{input}");
         assert_eq!(result.files, snap.files);
     }
@@ -340,7 +343,7 @@ fn unsupported_conversions_preserve_the_snapshot() {
 #[test]
 fn byte_reader_lifts_into_a_capability_vector() {
     let source = r#"pub fn load() -> Result<Vec<u8>, String> { std::fs::read("f") }"#;
-    let machines = crate::compile_file_functions_opts(source, None, None, crate::SmAllocMode::BstdExplicitAlloc)
+    let machines = with alloc = heap() { crate::compile_file_functions_opts(source, None, None, crate::SmAllocMode::BstdExplicitAlloc) }
         .expect("byte reader lifts");
     let machine = machines.first().expect("load");
     assert!(machine.sans_io_code.contains("bstd::cap::Vec<u8>"));
@@ -507,7 +510,7 @@ pub fn load_and_write(prefix: &str, unused_later: u32) -> Result<String, String>
     Ok(rendered)
 }
 "#;
-    let machines = compile_file_functions(src, None).expect("load_and_write lifts");
+    let machines = with alloc = heap() { compile_file_functions(src, None) }.expect("load_and_write lifts");
     assert_eq!(machines.len(), 1);
     let sm = &machines[0];
 
@@ -587,12 +590,9 @@ pub fn sync_item(key: &str) -> Result<String, String> {
     Ok(body)
 }
 "#;
-    let machines = crate::compile_file_functions_opts(
-        io_src,
-        None,
-        None,
-        crate::SmAllocMode::BstdExplicitAlloc,
-    )
+    let machines = with alloc = heap() {
+        crate::compile_file_functions_opts(io_src, None, None, crate::SmAllocMode::BstdExplicitAlloc)
+    }
     .expect("the bstd-alloc reader lifts");
     assert_eq!(machines.len(), 1);
     let sm = &machines[0];
@@ -629,7 +629,7 @@ pub fn count_lines(paths: Vec<String>) -> Result<usize, String> {
     Ok(total)
 }
 "#;
-    let machines = compile_file_functions(src, None).expect("count_lines lifts");
+    let machines = with alloc = heap() { compile_file_functions(src, None) }.expect("count_lines lifts");
     assert_eq!(machines.len(), 1);
     let sm = &machines[0];
     assert!(!sm.sans_io_code.contains("unreachable!(\"bounded CFG"), "no depth limit fallback:\n{}", sm.sans_io_code);
@@ -748,7 +748,7 @@ mod ffi {
     assert!(q_cpp.prompt.contains("blaze::cpp::import!"));
 
     let decisions = Decisions::from_recommended(&questions);
-    let converted = convert_workspace(&snap, &analysis, &decisions, None, heap());
+    let converted = convert_workspace(&snap, &analysis, &decisions, None, heap()).expect("workspace scratch");
     assert_eq!(converted.total_c_interop_scaffolds, 2);
     for path in ["crates/zstd-wrapper/build.rs", "crates/rocks-cpp/build.rs"] {
         assert_eq!(converted.files[path], snap.files[path]);
@@ -860,7 +860,7 @@ fn smoke_root_boundary() {
     let analysis = analyze_workspace(&snap, heap());
     let questions = build_questions(&analysis);
     let decisions = Decisions::from_recommended(&questions);
-    let converted = convert_workspace(&snap, &analysis, &decisions, None, heap());
+    let converted = convert_workspace(&snap, &analysis, &decisions, None, heap()).expect("workspace scratch");
 
     let fmt_rs = converted.files.get("crates/demo/src/format.rs").expect("format.rs");
     let lib_rs = converted.files.get("crates/demo/src/lib.rs").expect("lib.rs");
@@ -991,7 +991,7 @@ pub fn make_qualified(n: u32) -> String {
     let analysis = analyze_workspace(&snap, heap());
     let questions = build_questions(&analysis);
     let decisions = Decisions::from_recommended(&questions);
-    let converted = convert_workspace(&snap, &analysis, &decisions, None, heap());
+    let converted = convert_workspace(&snap, &analysis, &decisions, None, heap()).expect("workspace scratch");
 
     assert_eq!(converted.total_parameterized_structs, 1, "only Cache (not #[repr(C)] FfiHeader) parameterized");
     assert_eq!(converted.total_cross_crate_call_rewrites, 2, "both imported and qualified cross-crate calls forwarded");
@@ -1074,7 +1074,7 @@ edition = "2024"
     assert_eq!(q.default_key(), "emit_newtypes_module");
 
     let decisions = Decisions::from_recommended(&questions);
-    let converted = convert_workspace(&snap, &analysis, &decisions, None, heap());
+    let converted = convert_workspace(&snap, &analysis, &decisions, None, heap()).expect("workspace scratch");
     assert_eq!(converted.total_newtype_scaffolds, 1);
 
     let nt_rs = converted.files.get("crates/netbuf/src/newtypes.rs").expect("src/newtypes.rs");
@@ -1113,7 +1113,7 @@ macro_rules! hash { () => { blake3::hash(b"data") } }
     snap.files.insert(existing.to_owned(), "// handwritten\n".to_owned());
     let analysis = analyze_workspace(&snap, heap());
     let decisions = Decisions::from_recommended(&build_questions(&analysis));
-    let result = convert_workspace(&snap, &analysis, &decisions, None, heap());
+    let result = convert_workspace(&snap, &analysis, &decisions, None, heap()).expect("workspace scratch");
     assert_eq!(result.files[existing], snap.files[existing]);
     assert_eq!(result.total_refactored_structs, 0);
     assert_eq!(result.total_external_edges_after, 3);
@@ -1268,7 +1268,7 @@ fn an_unsupported_policy_never_selects_a_different_hasher() {
     snapshot.files.insert("Cargo.toml".to_owned(), "[package]\nname='demo'\n".to_owned());
     snapshot.files.insert("src/lib.rs".to_owned(), "fn f() { let _ = HashMap::new(); }".to_owned());
     let analysis = analyze_workspace(&snapshot, heap());
-    let result = convert_workspace(&snapshot, &analysis, &decisions, None, heap());
+    let result = convert_workspace(&snapshot, &analysis, &decisions, None, heap()).expect("workspace scratch");
     assert_eq!(result.files, snapshot.files);
     assert!(result.crate_summaries.is_empty());
 }
@@ -1307,7 +1307,7 @@ fn incompatible_third_party_paths_keep_their_dependency() {
     let src = "pub fn make() -> bytes::BytesMut { bytes::BytesMut::new() }";
     snap.files.insert("src/lib.rs".to_owned(), src.to_owned());
     let analysis = analyze_workspace(&snap, heap());
-    let out = convert_workspace(&snap, &analysis, &Decisions::default(), None, heap());
+    let out = convert_workspace(&snap, &analysis, &Decisions::default(), None, heap()).expect("workspace scratch");
     assert!(out.files["src/lib.rs"].contains(src));
     assert!(out.files["Cargo.toml"].contains("bytes = \"1\""));
     assert_eq!(out.total_external_edges_after, 1);
@@ -1326,7 +1326,7 @@ pub fn inspect(b: &[u8]) {
 }
 "#.to_owned());
     let analysis = analyze_workspace(&snap, heap());
-    let out = convert_workspace(&snap, &analysis, &Decisions::default(), None, heap());
+    let out = convert_workspace(&snap, &analysis, &Decisions::default(), None, heap()).expect("workspace scratch");
     let code = &out.files["src/lib.rs"];
     assert!(code.contains("blake3::hash(b).to_hex()"), "{code}");
     assert!(code.contains("let _ = bstd::digest::blake3(b);"), "{code}");
@@ -1350,7 +1350,7 @@ pub fn read(path: &str) -> Result<String, String> {
     let mut decisions = Decisions::default();
     decisions.answers.insert("alloc:strategy".to_owned(), "keep_alloc_for_now".to_owned());
     let analysis = analyze_workspace(&snap, heap());
-    let out = convert_workspace(&snap, &analysis, &decisions, None, heap());
+    let out = convert_workspace(&snap, &analysis, &decisions, None, heap()).expect("workspace scratch");
     let code = &out.files["src/sans_io_machines.rs"];
     for line in ["extern crate alloc;", "use self::alloc::string::String;",
         "use self::alloc::string::ToString;", "use self::alloc::format;"]
@@ -1358,4 +1358,211 @@ pub fn read(path: &str) -> Result<String, String> {
         assert_eq!(code.matches(line).count(), 1, "{code}");
     }
     assert!(SourceFile::parse(code, Edition::CURRENT).errors_with_bodies().is_empty(), "{code}");
+}
+
+fn analyze_idioms(src: &str) -> crate::WorkspaceAnalysis {
+    let mut snapshot = WorkspaceSnapshot::default();
+    snapshot.files.insert("Cargo.toml".to_owned(), "[package]\nname = 'idioms'\n".to_owned());
+    snapshot.files.insert("src/lib.rs".to_owned(), src.to_owned());
+    let analysis = analyze_workspace(&snapshot, heap());
+    let krate = analysis.crates.first().expect("idioms crate");
+    assert!(krate.walls.is_empty(), "{:?}", krate.walls);
+    analysis
+}
+
+#[test]
+fn migration_reports_agree_on_rules_locations_and_guidance() {
+    use crate::report::{render_analysis_json, render_analysis_markdown};
+    let src = r#"// café
+macro_rules! make { () => { std::fs::write("hidden", b"") } }
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[cfg_attr(feature = "wire", derive(Custom))]
+struct Data(Vec<u8, A>);
+fn save(root: &std::path::Path) {
+    let file = root.join("item");
+    ::std /* retain */ ::fs::write(file, b"data");
+}
+"#;
+    let analysis = analyze_idioms(src);
+    let krate = analysis.crates.first().expect("idioms crate");
+    let markdown = render_analysis_markdown(&analysis);
+    let json = render_analysis_json(&analysis, heap()).expect("report");
+    let report = blaze_json::read_in(json.as_bytes(), blaze_json::Limits::SHIPPED, heap()).expect("valid JSON");
+    let rows = report.get("advisories").and_then(|v| v.as_list()).expect("advisory list");
+    let expected = [
+        ("macro-rules", 2, "comptime fn"),
+        ("derive", 3, "#[blaze::reflect]"),
+        ("derive", 4, "#[blaze::reflect]"),
+        ("legacy-vector", 5, "bstd::cap::Vec"),
+        ("safe-join", 7, "bstd::path::SafeRelPath"),
+        ("atomic-write", 8, "bstd::fs::write_atomic"),
+    ];
+    assert_eq!(krate.advisories.len(), expected.len(), "{:?}", krate.advisories);
+    assert_eq!(rows.len(), expected.len(), "{json}");
+    for (rule, line, guidance) in expected {
+        let site = krate.advisories.iter().find(|site| site.rule == rule && site.line == line)
+            .expect("expected rule at source line");
+        assert_eq!(site.file, "src/lib.rs");
+        assert!(site.detail.contains(guidance), "{}", site.detail);
+        assert!(markdown.contains(guidance), "{markdown}");
+        assert!(rows.iter().any(|row| {
+            row.get("rule").and_then(|v| v.as_str()) == Some(rule)
+                && row.get("line").and_then(|v| v.as_u64()) == Some(u64::try_from(line).expect("fixture line"))
+                && row.get("file").and_then(|v| v.as_str()) == Some("src/lib.rs")
+                && row.get("detail").and_then(|v| v.as_str()) == Some(site.detail)
+        }), "{json}");
+    }
+    assert!(markdown.contains("inline for") && markdown.contains("join_under"), "{markdown}");
+    for name in ["Serialize", "Deserialize"] {
+        assert_eq!(krate.builtin_derives_used.get(name), Some(&1));
+    }
+    let (preserved, edits, _) = rewrite_rust_source(src, &[], AllocStrategy::KeepAllocForNow);
+    assert_eq!(edits, 0);
+    assert_eq!(preserved, src);
+    let repeated = analyze_idioms(&preserved);
+    assert_eq!(render_analysis_json(&repeated, heap()).expect("repeat report"), json);
+}
+
+#[test]
+fn vector_advice_uses_type_paths_and_top_level_argument_count() {
+    let analysis = analyze_idioms(r#"type A = UnmanagedVec<u8>;
+type B = FrameVec<u8>;
+type C = RegionVec<u8>;
+type D = Vec<(u8, u16), Alloc<'static>,>;
+type E = blaze_own::Vec<Result<u8, Error>, A>;
+type F = bstd::mem::Vec<u8, /* keep */ A>;
+type Plain = Vec<Result<u8, Error>,>;
+type Other = foreign::Vec<u8, A>;
+type Many = Vec<u8, A, B>;
+type Modern = bstd::cap::Vec<u8>;
+type Branded<'id> = blaze_own::cap::BrandedVec<'id, u8>;
+"#);
+    let sites = &analysis.crates.first().expect("idioms crate").advisories;
+    assert!(sites.iter().all(|site| site.rule == "legacy-vector"));
+    assert_eq!(sites.iter().map(|site| site.line).collect::<Vec<_>>(), [1, 2, 3, 4, 5, 6]);
+    assert!(sites.iter().all(|site| !site.detail.contains("bstd::cap::BrandedVec")));
+}
+
+#[test]
+fn path_advice_requires_path_evidence_and_preserves_driver_calls() {
+    let src = r#"use std::path::PathBuf;
+fn store(root: &std::path::Path, name: &str) {
+    let base = PathBuf::from("base");
+    let a = base.join(name);
+    let b = std::path::PathBuf::from("base").join(name);
+    let c = PathBuf::join(&base, name);
+    let d = root.join(name);
+    std::fs::write(d, b"keep");
+    let _ = ["a", "b"].join("/");
+}
+"#;
+    let analysis = analyze_idioms(src);
+    let sites = &analysis.crates.first().expect("idioms crate").advisories;
+    let joins = sites.iter().filter(|site| site.rule == "safe-join").map(|site| site.line);
+    assert_eq!(joins.collect::<Vec<_>>(), [4, 5, 6, 7]);
+    assert_eq!(sites.len(), 5);
+    let strategy = AllocStrategy::ExplicitAllocHandle;
+    let (once, edits, remaining) = rewrite_rust_source(src, &[], strategy);
+    assert_eq!(once, src);
+    assert!(remaining && edits == 0);
+    assert_eq!(rewrite_rust_source(&once, &[], strategy).0, once);
+}
+
+#[test]
+fn opaque_input_and_unrelated_names_do_not_trigger_migration_advice() {
+    let src = r##"// macro_rules! ignored { () => {} }
+const TEXT: &str = "#[derive(Debug)] FrameVec<u8> std::fs::write()";
+tokens! { #[derive(Clone)] type Buffer = RegionVec<u8>; std::fs::write(a, b); }
+#[blaze::reflect]
+struct Record;
+fn other(handle: Handle) {
+    handle.join("part");
+    foreign::PathBuf::from("base").join("part");
+    foreign::fs::write("file", b"");
+    let writer = std::fs::write;
+    bstd::fs::write_atomic(cx, dir, path, data);
+    bstd::path::SafeRelPath::parse("part")?.join_under(root);
+}
+"##;
+    let analysis = analyze_idioms(src);
+    let sites = &analysis.crates.first().expect("idioms crate").advisories;
+    assert!(sites.is_empty(), "{sites:?}");
+}
+
+#[test]
+fn advisory_matching_respects_shadowing_and_call_arity() {
+    let analysis = analyze_idioms(r#"struct Vec<T, A>(T, A);
+type Local = Vec<u8, Tag>;
+fn join(root: &std::path::Path) {
+    { let root = ["a", "b"]; root.join("/"); }
+    root.join("child");
+    root.join();
+    std::fs::write("missing data");
+}
+fn unrelated(root: Other) { root.join("other"); }
+"#);
+    let sites = &analysis.crates.first().expect("idioms crate").advisories;
+    assert_eq!(sites.len(), 1, "{sites:?}");
+    let site = sites.first().expect("unshadowed root");
+    assert_eq!((site.rule, site.line), ("safe-join", 5));
+
+    let analysis = analyze_idioms(r#"fn visit(root: &std::path::Path) {
+    if let Some(root) = children(root.join("if")) {
+        root.join("/");
+    } else {
+        root.join("else");
+    }
+    while let Some(root) = children(root.join("while")) {
+        root.join("/");
+    }
+    for root in children(root.join("for")) {
+        root.join("/");
+    }
+    root.join("after");
+}
+"#);
+    let sites = &analysis.crates.first().expect("idioms crate").advisories;
+    assert!(sites.iter().all(|site| site.rule == "safe-join"));
+    assert_eq!(sites.iter().map(|site| site.line).collect::<Vec<_>>(), [2, 5, 7, 10, 13]);
+}
+
+#[test]
+fn a_path_binding_survives_closures_and_its_own_shadowing_initializer() {
+    let analysis = analyze_idioms(r#"use blaze_own::Vec;
+type Bytes<'a> = Vec<u8, blaze_own::Alloc<'a>>;
+fn f(root: &Path) {
+    let callback = |root: Other| root.join("opaque");
+    let root = root.join("first");
+    let _ = callback;
+}
+"#);
+    let sites = &analysis.crates.first().expect("idioms crate").advisories;
+    assert_eq!(sites.iter().map(|site| (site.rule, site.line)).collect::<Vec<_>>(),
+        [("legacy-vector", 2), ("safe-join", 5)]);
+}
+
+#[test]
+fn vector_factories_move_the_handle_to_growth_and_keep_the_element() {
+    let strategy = AllocStrategy::ExplicitAllocHandle;
+    for (factory, expected) in [
+        ("new_in(alloc)", "bstd::cap::Vec::new()"),
+        ("with_capacity_in(n, alloc)", "with alloc = alloc { bstd::cap::Vec::with_capacity(n) }"),
+    ] {
+        let src = format!(
+            "fn make<'a>(n: usize, alloc: blaze_own::Alloc<'a>) -> blaze_own::Vec<(&'a str, u32), blaze_own::Alloc<'a>> {{ blaze_own::Vec::{factory} }}"
+        );
+        let (code, edits, remaining) = rewrite_rust_source(&src, &[], strategy);
+        assert!(!remaining && edits == 2, "{code}");
+        assert!(code.contains("-> bstd::cap::Vec<(&'a str, u32)>"), "{code}");
+        assert!(code.contains(expected), "{code}");
+        assert_eq!(rewrite_rust_source(&code, &[], strategy).0, code);
+        let mut snapshot = WorkspaceSnapshot::default();
+        snapshot.files.insert("Cargo.toml".to_owned(), "[package]\nname='buffer'\nedition='2024'\n".to_owned());
+        snapshot.files.insert("src/lib.rs".to_owned(), src);
+        let analysis = analyze_workspace(&snapshot, heap());
+        let result = convert_workspace(&snapshot, &analysis, &Decisions::default(), None, heap()).expect("workspace scratch");
+        let manifest = result.files.get("Cargo.toml").expect("converted manifest");
+        assert!(manifest.contains("blaze-2026.11") && manifest.contains("bstd"), "{manifest}");
+        assert!(result.files.get("src/lib.rs").is_some_and(|text| text.contains(&code)));
+    }
 }

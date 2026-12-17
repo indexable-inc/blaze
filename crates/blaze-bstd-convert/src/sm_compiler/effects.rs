@@ -71,8 +71,29 @@ pub(super) fn supported_effects(body: &ast::BlockExpr, cfg: &SmCfg) -> bool {
                 "time::Instant::now" | "Instant::now" | "time::SystemTime::now" | "SystemTime::now" => 0,
                 _ => return false,
             };
-            if ast::CallExpr::cast(node).and_then(|call| call.arg_list()).map(|a| a.args().count()) != Some(arity) {
+            let Some(args) = ast::CallExpr::cast(node).and_then(|call| call.arg_list()) else { return false };
+            if args.args().count() != arity {
                 return false;
+            }
+            if path == "fs::write" {
+                // WriteFile carries text. Formatting an arbitrary AsRef<[u8]>
+                // could change its bytes or require a nonexistent Display impl.
+                let Some(mut data) = args.args().nth(1) else { return false };
+                while let ast::Expr::RefExpr(reference) = &data {
+                    let Some(inner) = reference.expr() else { return false };
+                    data = inner;
+                }
+                let text = matches!(&data, ast::Expr::Literal(lit)
+                    if lit.syntax().first_token().is_some_and(|t| t.kind() == SyntaxKind::STRING))
+                    || matches!(&data, ast::Expr::PathExpr(local)
+                        if matches!(cfg.local_types.get(&compact_path(local.syntax())).map(String::as_str),
+                            Some("String" | "&str" | "&String")))
+                    || matches!(&data, ast::Expr::MacroExpr(m)
+                        if m.macro_call().and_then(|call| call.path())
+                            .is_some_and(|p| compact_path(p.syntax()) == "format"));
+                if !text {
+                    return false;
+                }
             }
             let Some(next) = count.checked_add(1) else { return false };
             count = next;

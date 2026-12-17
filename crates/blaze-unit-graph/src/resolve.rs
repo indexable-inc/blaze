@@ -85,6 +85,16 @@ fn rows<'a, T>(len: usize) -> Rows<'a, T> using alloc: Alloc<'a> {
     rows
 }
 
+impl<'a, T> Scratch<'a, T> {
+    // Resolver columns contain ordinary Drop values. On refusal the error owns
+    // the uninserted value until its allocation cause is extracted.
+    fn try_push(&mut self, value: T) -> Result<(), UnitError<'a>> {
+        with alloc = self.alloc() {
+            self.values_mut().try_push(value).map_err(|refused| UnitError::Allocation(refused.why))
+        }
+    }
+}
+
 /// The fixpoint's state.
 struct State<'s, 'a> {
     /// Per node (`id * 2 + side`): its features, a bit per index into its package's features.
@@ -103,15 +113,15 @@ struct State<'s, 'a> {
     work: Scratch<'a, Work<'s>>,
 }
 
-fn set(bits: &mut CompactVec<u64>, at: usize) -> Option<bool> using alloc: Alloc<'_> {
+fn set<'a>(bits: &mut CompactVec<u64>, at: usize, root: LockId) -> Result<bool, UnitError<'a>> using alloc: Alloc<'_> {
     let (word, bit) = (at / 64, 1u64 << (at % 64));
     if bits.len() <= word {
-        bits.resize(word + 1, 0);
+        bits.try_resize(word + 1, 0).map_err(UnitError::Allocation)?;
     }
-    let slot = bits.get_mut_at(word)?;
+    let slot = bits.get_mut_at(word).ok_or(UnitError::RootUnanswered { root })?;
     let new = *slot & bit == 0;
     *slot |= bit;
-    Some(new)
+    Ok(new)
 }
 
 fn get(bits: &[u64], at: usize) -> bool {
@@ -170,38 +180,38 @@ fn repository(url: &str) -> &str {
 // reader. Reject malformed repositories before singleton or patch selection, and
 // canonicalize local `file:` spellings and full rev OIDs. The selector value
 // here is already decoded.
-fn prepare_git<'a>(url: &mut Text<'a>, alloc: Alloc<'a>) -> bool {
+fn prepare_git<'a>(url: &mut Text<'a>, alloc: Alloc<'a>) -> Result<bool, blaze_own::AllocFailure> {
     let Some((base, query)) = url.as_str().split_once('?') else {
-        let Some(canonical) = git_url(url.as_str(), alloc) else { return false };
+        let Some(canonical) = git_url(url.as_str(), alloc) else { return Ok(false) };
         *url = canonical;
-        return true;
+        return Ok(true);
     };
-    let Some((kind, value)) = query.split_once('=') else { return false };
+    let Some((kind, value)) = query.split_once('=') else { return Ok(false) };
     if !matches!(kind, "branch" | "tag" | "rev") || value.is_empty() || value.contains(char::is_control) {
-        return false;
+        return Ok(false);
     }
-    let Some(canonical_base) = git_url(base, alloc) else { return false };
+    let Some(canonical_base) = git_url(base, alloc) else { return Ok(false) };
     let fold_oid = kind == "rev" && is_git_oid(value);
     if canonical_base.as_str() == base {
         if fold_oid {
-            let Some(start) = url.len().checked_sub(value.len()) else { return false };
-            let Some(oid) = url.as_mut_str().get_mut(start..) else { return false };
+            let Some(start) = url.len().checked_sub(value.len()) else { return Ok(false) };
+            let Some(oid) = url.as_mut_str().get_mut(start..) else { return Ok(false) };
             oid.make_ascii_lowercase();
         }
-        return true;
+        return Ok(true);
     }
-    let Some(len) = canonical_base.len().checked_add(1).and_then(|n| n.checked_add(query.len())) else { return false };
-    let Ok(mut rebuilt) = String::try_with_capacity_in(len.min(crate::MAX_INITIAL_CAPACITY), alloc) else { return false };
-    if rebuilt.try_push_str(canonical_base.as_str()).is_err() || rebuilt.try_push('?').is_err() || rebuilt.try_push_str(query).is_err() {
-        return false;
-    }
+    let Some(len) = canonical_base.len().checked_add(1).and_then(|n| n.checked_add(query.len())) else { return Ok(false) };
+    let mut rebuilt = String::try_with_capacity_in(len.min(crate::MAX_INITIAL_CAPACITY), alloc)?;
+    rebuilt.try_push_str(canonical_base.as_str())?;
+    rebuilt.try_push('?')?;
+    rebuilt.try_push_str(query)?;
     if fold_oid {
-        let Some(start) = rebuilt.len().checked_sub(value.len()) else { return false };
-        let Some(oid) = rebuilt.as_mut_str().get_mut(start..) else { return false };
+        let Some(start) = rebuilt.len().checked_sub(value.len()) else { return Ok(false) };
+        let Some(oid) = rebuilt.as_mut_str().get_mut(start..) else { return Ok(false) };
         oid.make_ascii_lowercase();
     }
     *url = rebuilt;
-    true
+    Ok(true)
 }
 
 fn git_key(url: &str) -> (SourceKind, &str, &str, &str) {
@@ -527,10 +537,14 @@ impl<'l, 'a> Resolution<'l, 'a> {
         // directly supplied targets the same order as discovered targets.
         package.bins.as_mut_slice().sort_unstable_by(|a, b| a.name.cmp(&b.name));
         package.extras.as_mut_slice().sort_unstable_by(|a, b| (a.kind, &a.name).cmp(&(b.kind, &b.name)));
-        let mut holds = LinearGuard::new(CompactVec::with_capacity(package.deps.len().min(crate::MAX_INITIAL_CAPACITY)), move |v: CompactVec<(bool, bool)>| v.drop_with(alloc));
+        let capacity = package.deps.len().min(crate::MAX_INITIAL_CAPACITY);
+        let mut holds = LinearGuard::new(
+            CompactVec::try_with_capacity(capacity).map_err(UnitError::Allocation)?,
+            move |v: CompactVec<(bool, bool)>| v.drop_with(alloc),
+        );
         for dep in package.deps.iter_mut() {
             if let DepSource::Git { url } = &mut dep.source {
-                if !prepare_git(url, self.alloc) {
+                if !prepare_git(url, self.alloc).map_err(UnitError::Allocation)? {
                     return Err(UnitError::NotLocked { package: package.name.clone(), dep: dep.key.clone() });
                 }
             }
@@ -549,9 +563,12 @@ impl<'l, 'a> Resolution<'l, 'a> {
                     (on(self.target)?, on(self.host)?)
                 }
             };
-            holds.push(pair);
+            holds.try_push(pair).map_err(|refused| UnitError::Allocation(refused.why))?;
         }
-        let mut cached = LinearGuard::new(CompactVec::with_capacity(package.deps.len().min(crate::MAX_INITIAL_CAPACITY)), move |v: CompactVec<CachedLock>| v.drop_with(alloc));
+        let mut cached = LinearGuard::new(
+            CompactVec::try_with_capacity(capacity).map_err(UnitError::Allocation)?,
+            move |v: CompactVec<CachedLock>| v.drop_with(alloc),
+        );
         // A single parent-local order supports name, source kind, normalized git
         // URL and semver interval queries. Keep the original lock row untouched.
         let lock = self.lock;
@@ -559,11 +576,11 @@ impl<'l, 'a> Resolution<'l, 'a> {
             let p = lock.package(*id);
             (p.name.as_str(), source_key(&p.source), checkout(&p.source), !p.version.pre.is_empty(), &p.version, *id)
         };
-        let mut sorted = scratch(self.alloc);
+        let mut sorted = LinearGuard::new(CapVec::new(), move |v: CapVec<LockId>| v.drop_with(alloc));
         let row = if me.deps.windows(2).all(|pair| matches!(pair, [a, b] if key(a) <= key(b))) {
             me.deps.as_slice()
         } else {
-            sorted.extend_from_slice(me.deps.as_slice());
+            sorted.try_extend_from_slice(me.deps.as_slice()).map_err(UnitError::Allocation)?;
             sorted.as_mut_slice().sort_unstable_by_key(key);
             sorted.as_slice()
         };
@@ -573,20 +590,18 @@ impl<'l, 'a> Resolution<'l, 'a> {
                 .ok_or(UnitError::RootUnanswered { root: id })?;
             let entry = select_child(lock, id, ids, &dep.source, self.alloc);
             needs_patches |= matches!(entry, CachedLock::PatchedGit);
-            cached.push(entry);
+            cached.try_push(entry).map_err(|refused| UnitError::Allocation(refused.why))?;
         }
         let mut paths = LinearGuard::new(CompactVec::new(), move |v: CompactVec<LockId>| v.drop_with(alloc));
         if needs_patches {
             for &child in row {
                 if matches!(lock.package(child).source, LockSource::Path) {
-                    paths.push(child);
+                    paths.try_push(child).map_err(|refused| UnitError::Allocation(refused.why))?;
                 }
             }
         }
-        let mut aliases = LinearGuard::new(CompactVec::with_capacity(package.deps.len().min(crate::MAX_INITIAL_CAPACITY)), move |v: CompactVec<usize>| v.drop_with(alloc));
-        for e in 0..package.deps.len() {
-            aliases.push(e);
-        }
+        let mut aliases = LinearGuard::new(CompactVec::new(), move |v: CompactVec<usize>| v.drop_with(alloc));
+        aliases.try_extend_from_iter(0..package.deps.len()).map_err(UnitError::Allocation)?;
         aliases.as_mut_slice().sort_unstable_by_key(|&e| (package.deps.get(e).map(|dep| dep.key.as_str()), e));
         swap_linear(self.aliases.0.get_mut_at(id.index()).ok_or(UnitError::RootUnanswered { root: id })?, &mut *aliases);
         swap_linear(self.patch_paths.0.get_mut_at(id.index()).ok_or(UnitError::RootUnanswered { root: id })?, &mut *paths);
@@ -649,7 +664,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
             Answer::Read(package) => Some(package),
             Answer::Unavailable => None,
             Answer::Pending => {
-                needs.push(id);
+                needs.try_push(id)?;
                 None
             }
         })
@@ -810,7 +825,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
                     let locked = self.lock.get_package(child).ok_or(UnitError::RootUnanswered { root: child })?;
                     let name = locked.name.as_str();
                     for url in answer.patched_from.iter() {
-                        patches.push((parent, name, repository(url), child));
+                        patches.try_push((parent, name, repository(url), child))?;
                     }
                 }
             }
@@ -820,7 +835,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
         let mut st = State {
             patches,
             feats: rows(nodes),
-            visited: scratch_capacity(nodes, alloc),
+            visited: crate::try_scratch_capacity(nodes, alloc).map_err(UnitError::Allocation)?,
             active: rows(nodes),
             expanded: BTreeSet::new_in(alloc),
             waiting: rows(nodes),
@@ -828,7 +843,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
             needs: scratch(alloc),
             work: scratch(alloc),
         };
-        st.visited.resize(nodes, false);
+        st.visited.values_mut().try_resize(nodes, false).map_err(UnitError::Allocation)?;
         self.seed(&mut st)?;
         while !st.work.is_empty() {
             let at = pick(st.work.len()).min(st.work.len().saturating_sub(1));
@@ -856,17 +871,20 @@ impl<'l, 'a> Resolution<'l, 'a> {
                     };
                     let n = node(root.package, side);
                     for feature in root.features.iter() {
-                        st.work.push(Work::Value(n, V::Feature(feature.as_str()), "host unit features"));
+                        st.work.try_push(Work::Value(n, V::Feature(feature.as_str()), "host unit features"))?;
                     }
-                    st.work.push(Work::Visit(n));
+                    st.work.try_push(Work::Visit(n))?;
                 }
                 return Ok(());
             }
         };
-        let mut roots: Scratch<'_, (LockId, &'s Package<'a>)> = scratch_capacity(self.selected.len(), alloc);
+        let mut roots = LinearGuard::new(
+            CapVec::try_with_capacity(self.selected.len()).map_err(UnitError::Allocation)?,
+            move |v: CapVec<(LockId, &'s Package<'a>)>| v.drop_with(alloc),
+        );
         for &root in self.selected.iter() {
             match self.answers.get(root.index()) {
-                Some(Answer::Read(package)) => roots.push((root, package)),
+                Some(Answer::Read(package)) => roots.try_push((root, package)).map_err(|refused| UnitError::Allocation(refused.why))?,
                 Some(Answer::Pending | Answer::Unavailable) | None => return Err(UnitError::RootUnanswered { root }),
             }
         }
@@ -880,14 +898,14 @@ impl<'l, 'a> Resolution<'l, 'a> {
             for side in sides(package).into_iter().flatten() {
                 let n = node(root, self.fside(side));
                 if !ask.no_default_features && package.feature("default").is_some() {
-                    st.work.push(Work::Value(n, V::Feature("default"), "the command line"));
+                    st.work.try_push(Work::Value(n, V::Feature("default"), "the command line"))?;
                 }
                 if ask.all_features {
                     for feature in package.features.iter() {
-                        st.work.push(Work::Value(n, V::Feature(&feature.name), "--all-features"));
+                        st.work.try_push(Work::Value(n, V::Feature(&feature.name), "--all-features"))?;
                     }
                 }
-                st.work.push(Work::Visit(n));
+                st.work.try_push(Work::Visit(n))?;
             }
         }
         // A batch of CLI requests should not scan the workspace for each name.
@@ -897,16 +915,17 @@ impl<'l, 'a> Resolution<'l, 'a> {
             return Ok(());
         }
         let batch = ask.features.len() > 1 && roots.len() > 1;
-        let mut candidates: Scratch<'_, (bool, &str, usize)> = scratch(alloc);
+        let mut candidates = LinearGuard::new(CapVec::new(), move |v: CapVec<(bool, &'s str, usize)>| v.drop_with(alloc));
         for (at, &(_, package)) in roots.iter().enumerate() {
             let name = package.name.as_str();
-            candidates.push((true, name.strip_suffix('?').unwrap_or(name), at));
+            candidates.try_push((true, name.strip_suffix('?').unwrap_or(name), at))
+                .map_err(|refused| UnitError::Allocation(refused.why))?;
             if batch {
                 for dep in package.deps.iter() {
-                    candidates.push((true, dep.key.as_str(), at));
+                    candidates.try_push((true, dep.key.as_str(), at)).map_err(|refused| UnitError::Allocation(refused.why))?;
                 }
                 for feature in package.features.iter() {
-                    candidates.push((false, feature.name.as_str(), at));
+                    candidates.try_push((false, feature.name.as_str(), at)).map_err(|refused| UnitError::Allocation(refused.why))?;
                 }
             }
         }
@@ -916,7 +935,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
         }
         let mut requested = BTreeSet::new_in(alloc);
         for text in ask.features.iter() {
-            if !requested.insert(text.as_str()) {
+            if !requested.try_insert(text.as_str()).map_err(|refused| UnitError::Allocation(refused.why))? {
                 continue;
             }
             let mut any = false;
@@ -944,7 +963,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
                 if let Some(value) = value {
                     any = true;
                     for side in sides(package).into_iter().flatten() {
-                        st.work.push(Work::Value(node(root, self.fside(side)), value, "--features"));
+                        st.work.try_push(Work::Value(node(root, self.fside(side)), value, "--features"))?;
                     }
                 }
             }
@@ -973,14 +992,14 @@ impl<'l, 'a> Resolution<'l, 'a> {
                     if !script.is_empty() {
                         for (f, def) in package.features.iter().enumerate() {
                             if get(script.as_slice(), f) {
-                                st.work.push(Work::Value(n, V::Feature(&def.name), "host unit features"));
+                                st.work.try_push(Work::Value(n, V::Feature(&def.name), "host unit features"))?;
                             }
                         }
                     }
                 }
                 for (e, dep) in package.deps.iter().enumerate() {
                     if !dep.optional && self.passes(id, package, n.side, e)? {
-                        st.work.push(Work::Edge(n, e));
+                        st.work.try_push(Work::Edge(n, e))?;
                     }
                 }
             }
@@ -995,13 +1014,13 @@ impl<'l, 'a> Resolution<'l, 'a> {
                 let Some(child) = self.facts(child_id, &mut st.needs)? else { return Ok(()) };
                 let cn = node(child_id, self.fside(self.child_side(n.side, dep.kind, child)));
                 if dep.default_features && child.feature("default").is_some() {
-                    st.work.push(Work::Value(cn, V::Feature("default"), &package.name));
+                    st.work.try_push(Work::Value(cn, V::Feature("default"), &package.name))?;
                 }
                 for feature in dep.features.iter() {
                     // A dependency's features list names only features of that child.
-                    st.work.push(Work::Value(cn, V::Feature(feature), &package.name));
+                    st.work.try_push(Work::Value(cn, V::Feature(feature), &package.name))?;
                 }
-                st.work.push(Work::Visit(cn));
+                st.work.try_push(Work::Visit(cn))?;
             }
             Work::DepFeat(n, e, feature) => {
                 let id = n.id;
@@ -1015,7 +1034,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
                 let cn = node(child_id, self.fside(self.child_side(n.side, dep.kind, child)));
                 // Like required_off, x/f names one child feature. Re-parsing f as
                 // another request fans malformed x/y/... out at every dependency.
-                st.work.push(Work::Value(cn, V::Feature(feature), &package.name));
+                st.work.try_push(Work::Value(cn, V::Feature(feature), &package.name))?;
             }
             Work::Value(n, value, by) => self.value(st, n, value, by)?,
         }
@@ -1028,7 +1047,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
         let side = n.side;
         let index = n.index();
         let no_dep = |name: &str| UnitError::NoSuchDependency { package: package.name.clone(), dep: own(name, self.alloc) };
-        if matches!(value, V::Dep(_) | V::DepFeature(_, _, _)) && !st.expanded.insert((index, value)) {
+        if matches!(value, V::Dep(_) | V::DepFeature(_, _, _)) && !st.expanded.try_insert((index, value)).map_err(|refused| UnitError::Allocation(refused.why))? {
             return Ok(());
         }
         match value {
@@ -1036,20 +1055,20 @@ impl<'l, 'a> Resolution<'l, 'a> {
                 let Some(f) = package.feature(name) else {
                     // The planted bug: `dep:x` hid the implicit feature `x`, and it is made anyway.
                     if self.plant == Plant::DepMakesImplicit && self.entries(id, package, name)?.iter().any(|&e| package.deps.get(e).is_some_and(|dep| dep.optional)) {
-                        st.work.push(Work::Value(n, V::Dep(name), by));
+                        st.work.try_push(Work::Value(n, V::Dep(name), by))?;
                         return Ok(());
                     }
                     return Err(self.no_feature(package, name, by));
                 };
                 let bits = st.feats.0.get_mut_at(index).ok_or(UnitError::RootUnanswered { root: id })?;
-                if set(bits, f).ok_or(UnitError::RootUnanswered { root: id })? {
+                if set(bits, f, id)? {
                     // The worklist may visit the host before this script feature arrives.
                     if !self.decouple() && side == Side::Target && st.visited.get(node(id, Side::Host).index()) == Some(&true) {
-                        st.work.push(Work::Value(node(id, Side::Host), V::Feature(name), by));
+                        st.work.try_push(Work::Value(node(id, Side::Host), V::Feature(name), by))?;
                     }
                     let feature = package.features.get(f).ok_or_else(|| self.no_feature(package, name, by))?;
                     for value in feature.values.iter() {
-                        st.work.push(Work::Value(n, V::of(value), &package.name));
+                        st.work.try_push(Work::Value(n, V::of(value), &package.name))?;
                     }
                 }
             }
@@ -1065,15 +1084,15 @@ impl<'l, 'a> Resolution<'l, 'a> {
                     }
                     // Visit owns unconditional edges. Only the first activation drains a list.
                     let active = st.active.0.get_mut_at(index).ok_or(UnitError::RootUnanswered { root: id })?;
-                    if !dep.optional || !set(active, e).ok_or(UnitError::RootUnanswered { root: id })? {
+                    if !dep.optional || !set(active, e, id)? {
                         continue;
                     }
                     let waiting = st.waiting.0.get(index).ok_or(UnitError::RootUnanswered { root: id })?;
                     let mut head = waiting.get(e).copied().unwrap_or(0);
-                    st.work.push(Work::Edge(n, e));
+                    st.work.try_push(Work::Edge(n, e))?;
                     while let Some(at) = head.checked_sub(1) {
                         let &(feature, previous) = st.deferred.get(at).ok_or(UnitError::RootUnanswered { root: id })?;
-                        st.work.push(Work::DepFeat(n, e, feature));
+                        st.work.try_push(Work::DepFeat(n, e, feature))?;
                         head = previous;
                     }
                 }
@@ -1094,23 +1113,23 @@ impl<'l, 'a> Resolution<'l, 'a> {
                         if weak && !on && self.plant != Plant::WeakEnables {
                             let heads = st.waiting.0.get_mut_at(index).ok_or(UnitError::RootUnanswered { root: id })?;
                             if heads.len() <= e {
-                                heads.resize(e + 1, 0);
+                                heads.try_resize(e + 1, 0).map_err(UnitError::Allocation)?;
                             }
                             let head = heads.get_mut_at(e).ok_or(UnitError::RootUnanswered { root: id })?;
-                            st.deferred.push((feature, *head));
+                            st.deferred.try_push((feature, *head))?;
                             *head = st.deferred.len();
                             continue;
                         }
                         activate = true;
                     }
-                    st.work.push(Work::DepFeat(n, e, feature));
+                    st.work.try_push(Work::DepFeat(n, e, feature))?;
                 }
                 if activate {
-                    st.work.push(Work::Value(n, V::Dep(name), by));
+                    st.work.try_push(Work::Value(n, V::Dep(name), by))?;
                     // `x/f` also turns on the feature named `x` when there is one (an
                     // implicit feature, or one written so); `x?/f` never does.
                     if !weak && package.feature(name).is_some() {
-                        st.work.push(Work::Value(n, V::Feature(name), by));
+                        st.work.try_push(Work::Value(n, V::Feature(name), by))?;
                     }
                 }
             }
@@ -1142,7 +1161,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
             let Some((dep_key, feature)) = text.as_str().split_once('/') else {
                 match package.feature(text.as_str()) {
                     Some(f) if get(st.feats.0.get(n).ok_or(UnitError::RootUnanswered { root: id })?.as_slice(), f) => {}
-                    Some(_) => off.push(text.clone()),
+                    Some(_) => off.try_push(text.clone())?,
                     None => return Err(UnitError::NoSuchFeature { package: package.name.clone(), feature: text.clone(), asked_by: asked_by() }),
                 }
                 continue;
@@ -1180,7 +1199,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
                 return Err(UnitError::NoSuchDependency { package: package.name.clone(), dep: own(dep_key, self.alloc) });
             }
             if !on {
-                off.push(text.clone());
+                off.try_push(text.clone())?;
             }
         }
         Ok(off)
@@ -1197,7 +1216,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
         // Each unit is added as the target it compiles (finding 9): its key's kind is the
         // target's, and its crate name and root are made from it, never an empty text for a
         // kind its package lacks.
-        let add = |id: LockId, target: Target<'s, 'a>, platform: Side, fside: Side, keys: &mut Scratch<'a, Key>, index: &mut BTreeMap<Key, usize>, tmp: &mut Scratch<'a, Tmp<'s, 'a>>| -> usize {
+        let add = |id: LockId, target: Target<'s, 'a>, platform: Side, fside: Side, keys: &mut Scratch<'a, Key>, index: &mut BTreeMap<Key, usize>, tmp: &mut Scratch<'a, Tmp<'s, 'a>>| -> Result<usize, UnitError<'a>> {
             // A seeded script and the script of its host library are the same
             // resolver-1 unit. The reached host row includes both sets of features.
             let fside = if !self.decouple() && target.kind() == Kind::BuildScript && st.visited.get(node(id, Side::Host).index()) == Some(&true) {
@@ -1207,13 +1226,15 @@ impl<'l, 'a> Resolution<'l, 'a> {
             };
             let key = Key::new(id, target.kind(), target.idx(), platform, fside);
             if let Some(&at) = index.get(&key) {
-                return at;
+                return Ok(at);
             }
             let at = keys.len();
-            keys.push(key);
-            with alloc = alloc { index.insert(key, at); }
-            tmp.push(Tmp { target, deps: scratch(alloc), build_script: None });
-            at
+            keys.try_push(key)?;
+            with alloc = alloc {
+                let _previous = index.try_insert(key, at).map_err(|refused| UnitError::Allocation(refused.why))?;
+            }
+            tmp.try_push(Tmp { target, deps: scratch(alloc), build_script: None })?;
+            Ok(at)
         };
         match &self.mode {
             Mode::HostUnits(host_roots) => {
@@ -1221,11 +1242,11 @@ impl<'l, 'a> Resolution<'l, 'a> {
                     let package = match self.answers.get(root.package.index()) {
                         Some(Answer::Read(package)) => package,
                         Some(Answer::Unavailable) | None => {
-                            unavailable.push(root.package);
+                            unavailable.try_push(root.package)?;
                             continue;
                         }
                         Some(Answer::Pending) => {
-                            needs.push(root.package);
+                            needs.try_push(root.package)?;
                             continue;
                         }
                     };
@@ -1236,12 +1257,12 @@ impl<'l, 'a> Resolution<'l, 'a> {
                     match root.kind {
                         HostUnitKind::BuildScript => {
                             if let Some(script) = &package.build {
-                                add(root.package, Target::BuildScript(script), Side::Host, fside, &mut keys, &mut index, &mut tmp);
+                                add(root.package, Target::BuildScript(script), Side::Host, fside, &mut keys, &mut index, &mut tmp)?;
                             }
                         }
                         HostUnitKind::ProcMacro => {
                             if let Some(lib) = &package.lib {
-                                add(root.package, Target::ProcMacro(lib), Side::Host, fside, &mut keys, &mut index, &mut tmp);
+                                add(root.package, Target::ProcMacro(lib), Side::Host, fside, &mut keys, &mut index, &mut tmp)?;
                             }
                         }
                     }
@@ -1252,8 +1273,8 @@ impl<'l, 'a> Resolution<'l, 'a> {
                     let Some(Answer::Read(package)) = self.answers.get(root.index()) else { return Err(UnitError::RootUnanswered { root }) };
                     if let Some(lib) = &package.lib {
                         match lib.proc_macro {
-                            true => add(root, Target::ProcMacro(lib), Side::Host, self.fside(Side::Host), &mut keys, &mut index, &mut tmp),
-                            false => add(root, Target::Lib(lib), Side::Target, Side::Target, &mut keys, &mut index, &mut tmp),
+                            true => add(root, Target::ProcMacro(lib), Side::Host, self.fside(Side::Host), &mut keys, &mut index, &mut tmp)?,
+                            false => add(root, Target::Lib(lib), Side::Target, Side::Target, &mut keys, &mut index, &mut tmp)?,
                         };
                         if ask.tests {
                             // A proc-macro library's test harness is that library's target compiled as a
@@ -1265,8 +1286,8 @@ impl<'l, 'a> Resolution<'l, 'a> {
                             // reached `alloy-primitives` with the node's `asm-keccak`, and the macro side
                             // was asked to run sha3-asm's native build script (check-g044908).
                             match lib.proc_macro {
-                                true => add(root, Target::TestLib(lib), Side::Host, self.fside(Side::Host), &mut keys, &mut index, &mut tmp),
-                                false => add(root, Target::TestLib(lib), Side::Target, Side::Target, &mut keys, &mut index, &mut tmp),
+                                true => add(root, Target::TestLib(lib), Side::Host, self.fside(Side::Host), &mut keys, &mut index, &mut tmp)?,
+                                false => add(root, Target::TestLib(lib), Side::Target, Side::Target, &mut keys, &mut index, &mut tmp)?,
                             };
                         }
                     }
@@ -1279,18 +1300,18 @@ impl<'l, 'a> Resolution<'l, 'a> {
                     // (`bench`) and example `sync_example` (`sync`) were checked without their
                     // features (c1814).
                     let mut skipped = |kind: LeftOutKind, name: &Text<'a>, off: Scratch<'a, Text<'a>>| {
-                        left_out.push(LeftOut { package: root, package_name: package.name.clone(), kind, name: name.clone(), off });
+                        left_out.try_push(LeftOut { package: root, package_name: package.name.clone(), kind, name: name.clone(), off })
                     };
                     for (i, bin) in package.bins.iter().enumerate() {
                         // Its test unit goes with it.
                         let off = self.required_off(st, root, package, LeftOutKind::Bin, bin.name.as_str(), bin.required_features.as_slice())?;
                         if !off.is_empty() {
-                            skipped(LeftOutKind::Bin, &bin.name, off);
+                            skipped(LeftOutKind::Bin, &bin.name, off)?;
                             continue;
                         }
-                        add(root, Target::Bin(i, bin), Side::Target, Side::Target, &mut keys, &mut index, &mut tmp);
+                        add(root, Target::Bin(i, bin), Side::Target, Side::Target, &mut keys, &mut index, &mut tmp)?;
                         if ask.tests {
-                            add(root, Target::TestBin(i, bin), Side::Target, Side::Target, &mut keys, &mut index, &mut tmp);
+                            add(root, Target::TestBin(i, bin), Side::Target, Side::Target, &mut keys, &mut index, &mut tmp)?;
                         }
                     }
                     // Integration tests, examples and benches: by the same switch as the library's
@@ -1306,10 +1327,10 @@ impl<'l, 'a> Resolution<'l, 'a> {
                             };
                             let off = self.required_off(st, root, package, kind, extra.name.as_str(), extra.required_features.as_slice())?;
                             if !off.is_empty() {
-                                skipped(kind, &extra.name, off);
+                                skipped(kind, &extra.name, off)?;
                                 continue;
                             }
-                            add(root, Target::Extra(i, extra), Side::Target, Side::Target, &mut keys, &mut index, &mut tmp);
+                            add(root, Target::Extra(i, extra), Side::Target, Side::Target, &mut keys, &mut index, &mut tmp)?;
                         }
                     }
                 }
@@ -1357,11 +1378,11 @@ impl<'l, 'a> Resolution<'l, 'a> {
                 let child = match self.answers.get(child_id.index()).ok_or(UnitError::RootUnanswered { root: child_id })? {
                     Answer::Read(child) => child,
                     Answer::Unavailable => {
-                        unavailable.push(child_id);
+                        unavailable.try_push(child_id)?;
                         continue;
                     }
                     Answer::Pending => {
-                        needs.push(child_id);
+                        needs.try_push(child_id)?;
                         continue;
                     }
                 };
@@ -1371,26 +1392,26 @@ impl<'l, 'a> Resolution<'l, 'a> {
                     false => key.platform,
                 };
                 let name = match dep.renamed() {
-                    true => underscored(&dep.key, alloc),
+                    true => underscored(&dep.key, alloc)?,
                     false => lib.crate_name.clone(),
                 };
                 let cu = match lib.proc_macro {
-                    true => add(child_id, Target::ProcMacro(lib), Side::Host, self.fside(Side::Host), &mut keys, &mut index, &mut tmp),
-                    false => add(child_id, Target::Lib(lib), platform, self.fside(platform), &mut keys, &mut index, &mut tmp),
+                    true => add(child_id, Target::ProcMacro(lib), Side::Host, self.fside(Side::Host), &mut keys, &mut index, &mut tmp)?,
+                    false => add(child_id, Target::Lib(lib), platform, self.fside(platform), &mut keys, &mut index, &mut tmp)?,
                 };
-                deps.push((name, cu));
+                deps.try_push((name, cu))?;
             }
             // A binary, and an integration test, example or bench, uses its package's plain
             // library unit (never the library's test unit).
             if let (Kind::Bin | Kind::TestBin | Kind::Extra, Some(lib)) = (key.kind, &package.lib) {
                 let cu = match lib.proc_macro {
-                    true => add(id, Target::ProcMacro(lib), Side::Host, self.fside(Side::Host), &mut keys, &mut index, &mut tmp),
-                    false => add(id, Target::Lib(lib), Side::Target, Side::Target, &mut keys, &mut index, &mut tmp),
+                    true => add(id, Target::ProcMacro(lib), Side::Host, self.fside(Side::Host), &mut keys, &mut index, &mut tmp)?,
+                    false => add(id, Target::Lib(lib), Side::Target, Side::Target, &mut keys, &mut index, &mut tmp)?,
                 };
-                deps.push((lib.crate_name.clone(), cu));
+                deps.try_push((lib.crate_name.clone(), cu))?;
             }
             let build_script = match (key.kind != Kind::BuildScript, &package.build) {
-                (true, Some(script)) => Some(add(id, Target::BuildScript(script), Side::Host, key.fside, &mut keys, &mut index, &mut tmp)),
+                (true, Some(script)) => Some(add(id, Target::BuildScript(script), Side::Host, key.fside, &mut keys, &mut index, &mut tmp)?),
                 (false, Some(_) | None) | (true, None) => None,
             };
             let unit = tmp.as_mut_slice().get_mut(at).ok_or(UnitError::RootUnanswered { root: id })?;
@@ -1407,21 +1428,21 @@ impl<'l, 'a> Resolution<'l, 'a> {
         // The order: by package (name, version, source), then kind, then configuration; ids
         // are positions in it, so the bytes do not depend on the lock's order or the walk's.
         let count = u32::try_from(keys.len()).map_err(UnitError::IndexOverflow)?;
-        let mut order: Scratch<'a, usize> = scratch_capacity(keys.len(), alloc);
-        for i in 0..keys.len() {
-            order.push(i);
-        }
+        let mut order = LinearGuard::new(CapVec::new(), move |v: CapVec<usize>| v.drop_with(alloc));
+        order.try_extend_from_iter(0..keys.len()).map_err(UnitError::Allocation)?;
         let sort_key = |k: &Key| {
             let p = self.lock.package(LockId(k.id));
             (p.name.as_str(), &p.version, p.source_text.as_str(), k.kind, k.idx, k.platform, k.fside, k.id)
         };
         order.as_mut_slice().sort_unstable_by_key(|&i| keys.get(i).map(&sort_key));
-        let mut new_id: Scratch<'a, u32> = scratch_capacity(keys.len(), alloc);
-        new_id.resize(keys.len(), 0);
+        let mut new_id = LinearGuard::new(
+            CapVec::try_from_elem(0, keys.len()).map_err(UnitError::Allocation)?,
+            move |v: CapVec<u32>| v.drop_with(alloc),
+        );
         for (pos, &old) in (0..count).zip(order.iter()) {
             *new_id.as_mut_slice().get_mut(old).ok_or(UnitError::RootUnanswered { root: LockId(u32::MAX) })? = pos;
         }
-        let mut units: Scratch<'a, Unit<'a>> = scratch_capacity(keys.len(), alloc);
+        let mut units = crate::try_scratch_capacity(keys.len(), alloc).map_err(UnitError::Allocation)?;
         for &old in order.iter() {
             let &key = keys.get(old).ok_or(UnitError::RootUnanswered { root: LockId(u32::MAX) })?;
             let id = LockId(key.id);
@@ -1434,11 +1455,11 @@ impl<'l, 'a> Resolution<'l, 'a> {
             return Err(UnitError::Cycle { package: unit.name.clone() });
         }
         // Each package of a unit with its metadata, once, by id (`UnitGraph::meta`).
-        let mut ids: Scratch<'a, LockId> = scratch_capacity(units.len(), alloc);
-        ids.extend_from_iter(units.iter().map(|unit: &Unit<'a>| unit.package));
+        let mut ids = LinearGuard::new(CapVec::new(), move |v: CapVec<LockId>| v.drop_with(alloc));
+        ids.try_extend_from_iter(units.iter().map(|unit| unit.package)).map_err(UnitError::Allocation)?;
         ids.as_mut_slice().sort_unstable();
         ids.dedup();
-        let mut meta: Scratch<'a, (LockId, crate::PackageMeta<'a>)> = scratch_capacity(ids.len(), alloc);
+        let mut meta = crate::try_scratch_capacity(ids.len(), alloc).map_err(UnitError::Allocation)?;
         for id in ids.iter().copied() {
             if let Answer::Read(package) = self.answers.get(id.index()).ok_or(UnitError::RootUnanswered { root: id })? {
                 meta.push((id, package.meta.clone()));
@@ -1455,7 +1476,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
         let enabled = st.feats.0.get(n).ok_or(UnitError::RootUnanswered { root: id })?;
         for (f, def) in package.features.iter().enumerate() {
             if get(enabled.as_slice(), f) {
-                features.push(def.name.clone());
+                features.try_push(def.name.clone())?;
             }
         }
         let desc = match key.platform {
@@ -1467,19 +1488,19 @@ impl<'l, 'a> Resolution<'l, 'a> {
             Target::Lib(lib) => (UnitKind::Lib, lib.crate_name.clone(), lib.root.clone()),
             Target::ProcMacro(lib) => (UnitKind::ProcMacro, lib.crate_name.clone(), lib.root.clone()),
             Target::TestLib(lib) => (UnitKind::Test { bin: None }, lib.crate_name.clone(), lib.root.clone()),
-            Target::Bin(_, bin) => (UnitKind::Bin(bin.name.clone()), underscored(&bin.name, alloc), bin.root.clone()),
-            Target::TestBin(_, bin) => (UnitKind::Test { bin: Some(bin.name.clone()) }, underscored(&bin.name, alloc), bin.root.clone()),
+            Target::Bin(_, bin) => (UnitKind::Bin(bin.name.clone()), underscored(&bin.name, alloc)?, bin.root.clone()),
+            Target::TestBin(_, bin) => (UnitKind::Test { bin: Some(bin.name.clone()) }, underscored(&bin.name, alloc)?, bin.root.clone()),
             Target::BuildScript(script) => (UnitKind::BuildScript, own("build_script_build", alloc), script.clone()),
-            Target::Extra(_, extra) => (extra.unit_kind(), underscored(&extra.name, alloc), extra.root.clone()),
+            Target::Extra(_, extra) => (extra.unit_kind(), underscored(&extra.name, alloc)?, extra.root.clone()),
         };
         // `test` by the kind: the library's and a binary's test units, and a harnessed
         // integration test or bench (the one rule, also the record's).
         let cfg = unit_cfg(desc, features.as_slice(), has_test_cfg(&kind), ignores_profile_panic(&kind), key.kind == Kind::ProcMacro, alloc)
             .map_err(UnitError::Allocation)?;
         let remap = |at: usize| new_id.get(at).copied().map(UnitId).ok_or(UnitError::RootUnanswered { root: id });
-        let mut deps = scratch_capacity(t.deps.len(), alloc);
+        let mut deps = crate::try_scratch_capacity(t.deps.len(), alloc).map_err(UnitError::Allocation)?;
         for (name, cu) in t.deps.iter() {
-            deps.push(UnitDep { name: name.clone(), unit: remap(*cu)? });
+            deps.try_push(UnitDep { name: name.clone(), unit: remap(*cu)? })?;
         }
         // Equal extern names must tie-break on final IDs. Temporary IDs reflect discovery order.
         deps.as_mut_slice().sort_unstable_by(|a, b| (a.name.as_str(), a.unit).cmp(&(b.name.as_str(), b.unit)));
@@ -1509,12 +1530,12 @@ impl<'l, 'a> Resolution<'l, 'a> {
 }
 
 /// `name` with `-` as `_`: a crate name.
-fn underscored<'a>(name: &str, alloc: Alloc<'a>) -> Text<'a> {
-    let mut out = String::with_capacity_in(name.len().min(crate::MAX_INITIAL_CAPACITY), alloc);
+fn underscored<'a>(name: &str, alloc: Alloc<'a>) -> Result<Text<'a>, UnitError<'a>> {
+    let mut out = String::try_with_capacity_in(name.len().min(crate::MAX_INITIAL_CAPACITY), alloc).map_err(UnitError::Allocation)?;
     for ch in name.chars() {
-        out.push(if ch == '-' { '_' } else { ch });
+        out.try_push(if ch == '-' { '_' } else { ch }).map_err(UnitError::Allocation)?;
     }
-    out
+    Ok(out)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -1646,6 +1667,19 @@ struct Tmp<'s, 'a> {
     target: Target<'s, 'a>,
     deps: Scratch<'a, (Text<'a>, usize)>,
     build_script: Option<usize>,
+}
+
+#[test]
+fn refused_feature_word_leaves_the_bitset_unchanged() {
+    let failing = blaze_own::testing::FailAt::at(blaze_own::testing::heap().alloc(), 0);
+    let erased = blaze_own::Erased::new(failing);
+    with alloc = erased.handle() {
+        let mut bits = LinearGuard::new(CompactVec::new(), move |v: CompactVec<u64>| v.drop_with(alloc));
+        assert!(matches!(set(&mut bits, 64, LockId(0)), Err(UnitError::Allocation(blaze_own::AllocFailure::Refused { .. }))));
+        assert!(bits.is_empty());
+        assert!(matches!(set(&mut bits, 64, LockId(0)), Ok(true)));
+        assert!(matches!(set(&mut bits, 64, LockId(0)), Ok(false)));
+    }
 }
 
 #[test]

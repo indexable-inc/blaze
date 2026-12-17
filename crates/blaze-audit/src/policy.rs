@@ -19,8 +19,8 @@
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
 
-use alloc::{borrow::ToOwned, format, string::String, vec::Vec};
-use alloc::{alloc::Allocator, alloc::Global};
+use alloc::{alloc::Allocator, borrow::ToOwned, format, string::{String, ToString}};
+use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};
 use core::fmt;
 
 use blaze_data::Value;
@@ -38,14 +38,28 @@ pub struct Accept {
 }
 
 /// The workspace's audit settings.
-#[derive(Clone, PartialEq, Eq, Debug, Default)]
+#[blaze::linear]
+#[derive(PartialEq, Eq, Debug)]
 pub struct Settings {
     /// The database's directory as written, relative to the workspace root.
     pub database: Option<String>,
     /// Packages whose outside path dependency is allowed unpinned, sorted.
-    pub allow_unpinned_paths: Vec<String, Global>,
+    pub allow_unpinned_paths: Vec<String>,
     /// Sorted by id; each id once.
-    pub accept: Vec<Accept, Global>,
+    pub accept: Vec<Accept>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self { database: None, allow_unpinned_paths: Vec::new(), accept: Vec::new() }
+    }
+}
+
+impl DropWith<Alloc<'_>> for Settings {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.allow_unpinned_paths.drop_with(alloc);
+        self.accept.drop_with(alloc);
+    }
 }
 
 /// Why the settings were not read: the key and what is wrong with it.
@@ -64,12 +78,12 @@ impl fmt::Display for SettingsRefused {
 impl Settings {
     /// The `[workspace.metadata.blaze.audit]` table, or `None` when the workspace has none.
     /// The table is TOML lowered to a [`Value`] (a datetime as its text).
-    pub fn parse<A: Allocator>(table: Option<&Value<A>>) -> Result<Settings, SettingsRefused> {
+    pub fn parse<A: Allocator>(table: Option<&Value<A>>) -> Result<Settings, SettingsRefused> using alloc: Alloc<'_> {
         let refuse = |key: &str, why: &str| SettingsRefused { key: key.to_owned(), why: why.to_owned() };
-        let mut settings = Settings::default();
         let Some(table) = table else {
-            return Ok(settings);
+            return Ok(Settings::default());
         };
+        let mut settings = LinearGuard::new(Settings::default(), |s: Settings| s.drop_with(alloc));
         let table = table.as_map().ok_or_else(|| SettingsRefused {
             key: String::new(),
             why: "is not a table".to_owned(),
@@ -91,15 +105,17 @@ impl Settings {
                     let list = value.as_list().ok_or_else(|| refuse(key, "is not a list of package names"))?;
                     for name in list {
                         let name = name.as_str().ok_or_else(|| refuse(key, "has an item that is not a package name"))?;
-                        settings.allow_unpinned_paths.push(name.to_owned());
+                        settings.allow_unpinned_paths.try_push(name.to_owned())
+                            .map_err(|e| refuse(key, &e.why.to_string()))?;
                     }
-                    settings.allow_unpinned_paths.sort();
-                    settings.allow_unpinned_paths.dedup();
+                    settings.allow_unpinned_paths.sort_unstable();
+                    settings.allow_unpinned_paths.dedup_with(drop);
                 }
                 "accept" => {
                     let list = value.as_list().ok_or_else(|| refuse(key, "is not a list of `{ id, reason, until }`"))?;
                     for (at, item) in list.iter().enumerate() {
-                        settings.accept.push(accept(at, item)?);
+                        settings.accept.try_push(accept(at, item)?)
+                            .map_err(|e| refuse(key, &e.why.to_string()))?;
                     }
                     settings.accept.sort_by(|a, b| a.id.cmp(&b.id));
                     let mut adjacent = settings.accept.iter().zip(settings.accept.iter().skip(1));
@@ -115,7 +131,7 @@ impl Settings {
                 }
             }
         }
-        Ok(settings)
+        Ok(LinearGuard::dismiss(settings))
     }
 
     /// The acceptance of advisory `id`, if any.

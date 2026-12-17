@@ -59,8 +59,8 @@ mod tests;
 
 use core::fmt;
 
-use blaze_own::cap::BrandedVec;
-use blaze_own::{Alloc, BTreeMap, BrandedAlloc, LinearGuard, String, Vec, replace_linear};
+use blaze_own::cap::{BrandedVec, Vec as CapVec};
+use blaze_own::{Alloc, BTreeMap, BrandedAlloc, DropWith, LinearGuard, String, Vec, replace_linear, take_option};
 use edition::{NoEdition, PackageEdition};
 
 use raw::{Raw, RawBuild, RawDep, RawEdition, RawMeta, RawPackage, RawTarget, RawVersion, RawWorkspace};
@@ -495,11 +495,11 @@ pub struct Layout<'a> {
     alloc: Alloc<'a>,
     start: Text<'a>,
     /// Manifests answered, in the order answered (their ids).
-    manifests: Vec<(Text<'a>, Answer<'a>), Alloc<'a>>,
+    manifests: CapVec<(Text<'a>, Answer<'a>)>,
     /// Path to its index in `manifests`.
     by_path: BTreeMap<Text<'a>, u32, Alloc<'a>>,
     /// Directory to its entries, sorted by name (`None`: no such directory).
-    listings: BTreeMap<Text<'a>, Option<Vec<(Text<'a>, bool), Alloc<'a>>>, Alloc<'a>>,
+    listings: BTreeMap<Text<'a>, Option<CapVec<(Text<'a>, bool)>>, Alloc<'a>>,
     /// Listing answers are infallible. Report malformed entries on the next pass.
     invalid_listing: bool,
     /// Whether the members' integration tests, examples and benches are read
@@ -509,6 +509,15 @@ pub struct Layout<'a> {
     /// their transitive normal/build path dependencies) are read ([`Layout::with_path_packages`]);
     /// off by default.
     path_packages: bool,
+}
+
+impl Drop for Layout<'_> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.manifests, CapVec::new()).drop_with(self.alloc);
+        for entries in self.listings.values_mut() {
+            take_option(entries).drop_with(self.alloc);
+        }
+    }
 }
 
 impl<'a> Layout<'a> {
@@ -541,7 +550,7 @@ impl<'a> Layout<'a> {
         Ok(Layout {
             alloc,
             start,
-            manifests: Vec::new_in(alloc),
+            manifests: CapVec::new(),
             by_path: BTreeMap::new_in(alloc),
             listings: BTreeMap::new_in(alloc),
             invalid_listing: false,
@@ -572,7 +581,9 @@ impl<'a> Layout<'a> {
             None => Answer::Missing,
         };
         self.by_path.insert(path.clone_in(self.alloc), id.0);
-        self.manifests.push((path, answer));
+        with alloc = self.alloc {
+            self.manifests.push((path, answer));
+        }
         Ok(())
     }
 
@@ -583,8 +594,15 @@ impl<'a> Layout<'a> {
             self.invalid_listing = true;
             return;
         };
-        let entries = entries.map(|entries| {
-            let mut out = Vec::with_capacity_in(entries.len().min(crate::MAX_INITIAL_CAPACITY), self.alloc);
+        let alloc = self.alloc;
+        let slot = self.listings.entry(dir).or_insert(None);
+        take_option(slot).drop_with(alloc);
+        let Some(entries) = entries else { return };
+        with alloc = alloc {
+            let mut out = LinearGuard::new(
+                CapVec::with_capacity(entries.len().min(crate::MAX_INITIAL_CAPACITY)),
+                |rows: CapVec<(Text<'a>, bool)>| rows.drop_with(alloc),
+            );
             for entry in entries {
                 // Every inferred target and glob appends a name as one component.
                 if matches!(entry.name, "" | "." | "..") || entry.name.contains('/') || !relative_path(entry.name) {
@@ -600,9 +618,8 @@ impl<'a> Layout<'a> {
             if out.windows(2).any(|pair| matches!(pair, [a, b] if a.0 == b.0)) {
                 self.invalid_listing = true;
             }
-            out
-        });
-        self.listings.insert(dir, entries);
+            *slot = Some(LinearGuard::dismiss(out));
+        }
     }
 
     fn answer(&self, id: ManifestId) -> Option<&Answer<'a>> {

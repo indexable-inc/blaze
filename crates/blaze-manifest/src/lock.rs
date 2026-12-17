@@ -21,7 +21,8 @@
 
 use core::fmt;
 
-use blaze_own::{Alloc, String, Vec};
+use blaze_own::cap::Vec as CapVec;
+use blaze_own::{Alloc, AllocFailure, DropWith, String, Vec, replace_linear};
 use blaze_semver::Version;
 use blaze_toml::{Document, Limits};
 
@@ -119,11 +120,25 @@ pub struct Lock<'a> {
     pub format: LockFormat,
     /// In the file's order (cargo writes them sorted by name, version and source).
     pub packages: Vec<LockPackage<'a>, Alloc<'a>>,
+    index: LockIndex<'a>,
+}
+
+// Own both columns from the first reservation through all validation exits.
+// The public packages vector can be moved or replaced independently.
+struct LockIndex<'a> {
+    alloc: Alloc<'a>,
     /// Every package's id sorted by name, for [`Lock::named`].
-    by_name: Vec<LockId, Alloc<'a>>,
+    by_name: CapVec<LockId>,
     /// Sorted by name, exact version spelling, source without git commit, then full source.
     /// Each legal selector is a prefix of this key, including git selectors without a commit.
-    by_entry: Vec<EntryKey<'a>, Alloc<'a>>,
+    by_entry: CapVec<EntryKey<'a>>,
+}
+
+impl Drop for LockIndex<'_> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.by_name, CapVec::new()).drop_with(self.alloc);
+        replace_linear(&mut self.by_entry, CapVec::new()).drop_with(self.alloc);
+    }
 }
 
 struct EntryKey<'a> {
@@ -224,8 +239,22 @@ impl<'a> Lock<'a> {
                 }
                 Ok(Checksum::Sha256(text_in(sum)))
             };
-            let mut packages: Vec<LockPackage<'a>, Alloc<'a>> = Vec::with_capacity_in(count, alloc);
-            let mut by_entry = Vec::with_capacity_in(count, alloc);
+            let mut packages: Vec<LockPackage<'a>, Alloc<'a>> = Vec::new_in(alloc);
+            let mut index = LockIndex { alloc, by_name: CapVec::new(), by_entry: CapVec::new() };
+            let allocation = |error| {
+                let why = match error {
+                    AllocFailure::CapacityOverflow { .. } => "package table capacity overflow",
+                    AllocFailure::Refused { .. } => "package table allocation refused",
+                };
+                bad(1, "", why, "", alloc)
+            };
+            packages.try_reserve_exact(count).map_err(allocation)?;
+            let by_name = &mut index.by_name;
+            let by_entry = &mut index.by_entry;
+            with alloc = alloc {
+                by_entry.try_reserve_exact(count).map_err(allocation)?;
+                by_name.try_reserve_exact(count).map_err(allocation)?;
+            }
             // Count forward through packages and then metadata. A line_col per table was quadratic.
             let mut lines = Lines { at: 0, line: 1 };
             if let Some(listed) = listed {
@@ -270,11 +299,15 @@ impl<'a> Lock<'a> {
                         }
                     }
                     // Strict parsing guarantees the spelling equals Version's display, including build metadata.
-                    by_entry.push(EntryKey {
+                    let entry = EntryKey {
                         id: LockId(narrow(packages.len())),
                         spelling: text_in(spelling),
                         source_base_len: source_key(source_text).0.len(),
-                    });
+                    };
+                    with alloc = alloc {
+                        by_name.push(entry.id);
+                        by_entry.push(entry);
+                    }
                     packages.push(LockPackage {
                         name: text_in(name),
                         version,
@@ -286,8 +319,6 @@ impl<'a> Lock<'a> {
                     });
                 }
             }
-            let mut by_name: Vec<LockId, Alloc<'a>> = Vec::with_capacity_in(packages.len(), alloc);
-            by_name.extend(by_entry.iter().map(|row| row.id));
             // Detect duplicate identities even when no dependency names them. Restore file
             // order within each name before exposing the index through named().
             let identity = |id: LockId| {
@@ -308,7 +339,7 @@ impl<'a> Lock<'a> {
                     .then_with(|| a.spelling.as_str().cmp(b.spelling.as_str()))
                     .then_with(|| a.source(packages.as_slice()).cmp(&b.source(packages.as_slice())))
             });
-            let mut lock = Lock { format, packages, by_name, by_entry };
+            let mut lock = Lock { format, packages, index };
             // Legacy checksums may fill a missing value only for a unique package.
             if let Some(metadata) = root.get("metadata") {
                 for entry in metadata.children() {
@@ -369,8 +400,8 @@ impl<'a> Lock<'a> {
 
     /// Every package named `name`, in the file's order.
     pub fn named<'s>(&'s self, name: &'s str) -> impl Iterator<Item = LockId> + 's {
-        let start = self.by_name.partition_point(|id| self.get_package(*id).is_some_and(|p| p.name.as_str() < name));
-        self.by_name.iter().skip(start).copied().take_while(move |id| self.get_package(*id).is_some_and(|p| p.name.as_str() == name))
+        let start = self.index.by_name.partition_point(|id| self.get_package(*id).is_some_and(|p| p.name.as_str() < name));
+        self.index.by_name.iter().skip(start).copied().take_while(move |id| self.get_package(*id).is_some_and(|p| p.name.as_str() == name))
     }
 
     /// Look up an id supplied by a caller or decoded from a record.
@@ -417,8 +448,8 @@ impl<'a> Lock<'a> {
             })
         };
         // Equal prefixes are adjacent. Two hits suffice to establish ambiguity.
-        let start = self.by_entry.partition_point(|row| compare(row).is_lt());
-        let mut hits = self.by_entry.iter().skip(start);
+        let start = self.index.by_entry.partition_point(|row| compare(row).is_lt());
+        let mut hits = self.index.by_entry.iter().skip(start);
         match hits.next() {
             Some(first) if compare(first).is_eq() => {
                 if hits.next().is_some_and(|next| compare(next).is_eq()) {
@@ -776,15 +807,25 @@ source = "git+https://github.com/o/tool?rev=abc123#abc123def456abc123def456abc12
 "#;
 
     #[test]
+    fn lock_indexes_release_on_success_and_early_refusal() {
+        let counting = blaze_own::testing::Counting::new(blaze_own::testing::heap().alloc());
+        let erased = blaze_own::Erased::new(&counting);
+        assert!(Lock::read(LOCK.as_bytes(), erased.handle()).is_ok());
+        counting.assert_empty();
+        let malformed = b"[[package]]\nname='one'\nversion='1.0.0'\n[[package]]\nname='two'";
+        assert!(matches!(Lock::read(malformed, erased.handle()), Err(LockRefused::Bad { .. })));
+        counting.assert_empty();
+    }
+
+    #[test]
     fn a_lock_reads_with_its_sources_checksums_and_entries() {
         let lock = Lock::read(LOCK.as_bytes(), blaze_own::testing::heap().alloc()).unwrap();
         assert_eq!(lock.format, LockFormat(Some(4)));
         assert_eq!(lock.packages.len(), 5);
         let app = &lock.packages[0];
         assert_eq!(app.source, LockSource::Path);
-        let names: std::vec::Vec<std::string::String> =
-            app.deps.iter().map(|id| std::format!("{} {}", lock.package(*id).name, lock.package(*id).version)).collect();
-        assert_eq!(names, ["rand 0.7.3", "rand 0.8.5", "serde 1.0.200", "tool 0.3.0"]);
+        let names = app.deps.iter().map(|id| lock.get_package(*id).map(|p| std::format!("{} {}", p.name, p.version)));
+        assert!(names.eq(["rand 0.7.3", "rand 0.8.5", "serde 1.0.200", "tool 0.3.0"].map(|name| Some(name.to_owned()))));
         assert!(lock.packages[1].source.is_crates_io());
         assert!(matches!(&lock.packages[1].checksum, Checksum::Sha256(sum) if sum.len() == 64));
         assert!(matches!(&lock.packages[3].source, LockSource::Registry { sparse: true, .. }));

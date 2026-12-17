@@ -823,7 +823,7 @@ pub(super) fn emit_bstd_driver(
             }
             EffectKind::WriteFile => {
                 let ef = err_fmt("\"{e}\"");
-                format_into(&mut out, format_args!("                    {p}Effect::WriteFile {{ path, data }} => {{ let r = bstd::Path::new(path.as_str()).map_err(|e| {ef}).and_then(|p| fs.publish_unsynced(cx, &p, bstd::fs::Content::bytes(data.as_bytes()), bstd::fs::Unsynced::No).map(|_| ()).map_err(|e| {ef})); {p}Event::WriteFileDone(r) }}\n"
+                format_into(&mut out, format_args!("                    {p}Effect::WriteFile {{ path, data }} => {{ let r = bstd::Path::new(path.as_str()).map_err(|e| {ef}).and_then(|p| bstd::fs::write_atomic(cx, fs, &p, data.as_bytes()).map_err(|e| {ef})); {p}Event::WriteFileDone(r) }}\n"
                 ));
             }
             EffectKind::ReadEnv => {
