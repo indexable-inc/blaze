@@ -404,44 +404,44 @@ pub struct WSAPROTOCOL_INFOW {
 // ws2def.h, inaddr.h, in6addr.h, ws2ipdef.h, afunix.h: the same on every Windows target.
 const _: () = {
     assert!(size_of::<SOCKADDR>() == 16 && align_of::<SOCKADDR>() == 2);
-    assert!(abi_offset!(SOCKADDR, sa_data) == 2);
+    assert!(core::mem::offset_of!(SOCKADDR, sa_data) == 2);
     assert!(size_of::<IN_ADDR>() == 4 && align_of::<IN_ADDR>() == 4);
     assert!(size_of::<IN_ADDR_0_0>() == 4 && size_of::<IN_ADDR_0_1>() == 4);
     assert!(size_of::<IN6_ADDR>() == 16 && align_of::<IN6_ADDR>() == 2);
     assert!(size_of::<SOCKADDR_IN>() == 16 && align_of::<SOCKADDR_IN>() == 4);
-    assert!(abi_offset!(SOCKADDR_IN, sin_family) == 0);
-    assert!(abi_offset!(SOCKADDR_IN, sin_port) == 2);
-    assert!(abi_offset!(SOCKADDR_IN, sin_addr) == 4);
-    assert!(abi_offset!(SOCKADDR_IN, sin_zero) == 8);
+    assert!(core::mem::offset_of!(SOCKADDR_IN, sin_family) == 0);
+    assert!(core::mem::offset_of!(SOCKADDR_IN, sin_port) == 2);
+    assert!(core::mem::offset_of!(SOCKADDR_IN, sin_addr) == 4);
+    assert!(core::mem::offset_of!(SOCKADDR_IN, sin_zero) == 8);
     assert!(size_of::<SCOPE_ID>() == 4 && align_of::<SCOPE_ID>() == 4);
     assert!(size_of::<SOCKADDR_IN6>() == 28 && align_of::<SOCKADDR_IN6>() == 4);
-    assert!(abi_offset!(SOCKADDR_IN6, sin6_port) == 2);
-    assert!(abi_offset!(SOCKADDR_IN6, sin6_flowinfo) == 4);
-    assert!(abi_offset!(SOCKADDR_IN6, sin6_addr) == 8);
-    assert!(abi_offset!(SOCKADDR_IN6, Anonymous) == 24);
+    assert!(core::mem::offset_of!(SOCKADDR_IN6, sin6_port) == 2);
+    assert!(core::mem::offset_of!(SOCKADDR_IN6, sin6_flowinfo) == 4);
+    assert!(core::mem::offset_of!(SOCKADDR_IN6, sin6_addr) == 8);
+    assert!(core::mem::offset_of!(SOCKADDR_IN6, Anonymous) == 24);
     assert!(size_of::<SOCKADDR_STORAGE>() == 128 && align_of::<SOCKADDR_STORAGE>() == 8);
-    assert!(abi_offset!(SOCKADDR_STORAGE, ss_family) == 0);
+    assert!(core::mem::offset_of!(SOCKADDR_STORAGE, ss_family) == 0);
     assert!(size_of::<SOCKADDR_UN>() == 110 && align_of::<SOCKADDR_UN>() == 2);
-    assert!(abi_offset!(SOCKADDR_UN, sun_path) == 2);
+    assert!(core::mem::offset_of!(SOCKADDR_UN, sun_path) == 2);
     assert!(size_of::<WSAPROTOCOLCHAIN>() == 32);
     assert!(size_of::<WSAPROTOCOL_INFOW>() == 628 && align_of::<WSAPROTOCOL_INFOW>() == 4);
-    assert!(abi_offset!(WSAPROTOCOL_INFOW, ProviderId) == 20);
-    assert!(abi_offset!(WSAPROTOCOL_INFOW, ProtocolChain) == 40);
-    assert!(abi_offset!(WSAPROTOCOL_INFOW, szProtocol) == 116);
+    assert!(core::mem::offset_of!(WSAPROTOCOL_INFOW, ProviderId) == 20);
+    assert!(core::mem::offset_of!(WSAPROTOCOL_INFOW, ProtocolChain) == 40);
+    assert!(core::mem::offset_of!(WSAPROTOCOL_INFOW, szProtocol) == 116);
 };
 
 // winsock2.h and ws2def.h, x86-64 and arm64 Windows (LLP64, 8-byte pointers): identical.
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 const _: () = {
     assert!(size_of::<WSABUF>() == 16 && align_of::<WSABUF>() == 8);
-    assert!(abi_offset!(WSABUF, len) == 0);
-    assert!(abi_offset!(WSABUF, buf) == 8);
+    assert!(core::mem::offset_of!(WSABUF, len) == 0);
+    assert!(core::mem::offset_of!(WSABUF, buf) == 8);
     assert!(size_of::<WSADATA>() == 408 && align_of::<WSADATA>() == 8);
-    assert!(abi_offset!(WSADATA, wVersion) == 0);
-    assert!(abi_offset!(WSADATA, wHighVersion) == 2);
-    assert!(abi_offset!(WSADATA, lpVendorInfo) == 8);
-    assert!(abi_offset!(WSADATA, szDescription) == 16);
-    assert!(abi_offset!(WSADATA, szSystemStatus) == 273);
+    assert!(core::mem::offset_of!(WSADATA, wVersion) == 0);
+    assert!(core::mem::offset_of!(WSADATA, wHighVersion) == 2);
+    assert!(core::mem::offset_of!(WSADATA, lpVendorInfo) == 8);
+    assert!(core::mem::offset_of!(WSADATA, szDescription) == 16);
+    assert!(core::mem::offset_of!(WSADATA, szSystemStatus) == 273);
 };
 
 // SAFETY: winsock2.h uses WSAAPI, pointer-sized SOCKET and 32-bit int/DWORD. Callers

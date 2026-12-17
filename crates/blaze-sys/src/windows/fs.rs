@@ -447,27 +447,27 @@ impl Default for WIN32_FIND_DATAW {
 const _: () = {
     assert!(size_of::<BY_HANDLE_FILE_INFORMATION>() == 52);
     assert!(align_of::<BY_HANDLE_FILE_INFORMATION>() == 4);
-    assert!(abi_offset!(BY_HANDLE_FILE_INFORMATION, dwFileAttributes) == 0);
-    assert!(abi_offset!(BY_HANDLE_FILE_INFORMATION, ftCreationTime) == 4);
-    assert!(abi_offset!(BY_HANDLE_FILE_INFORMATION, ftLastAccessTime) == 12);
-    assert!(abi_offset!(BY_HANDLE_FILE_INFORMATION, ftLastWriteTime) == 20);
-    assert!(abi_offset!(BY_HANDLE_FILE_INFORMATION, dwVolumeSerialNumber) == 28);
-    assert!(abi_offset!(BY_HANDLE_FILE_INFORMATION, nFileSizeHigh) == 32);
-    assert!(abi_offset!(BY_HANDLE_FILE_INFORMATION, nFileSizeLow) == 36);
-    assert!(abi_offset!(BY_HANDLE_FILE_INFORMATION, nNumberOfLinks) == 40);
-    assert!(abi_offset!(BY_HANDLE_FILE_INFORMATION, nFileIndexHigh) == 44);
-    assert!(abi_offset!(BY_HANDLE_FILE_INFORMATION, nFileIndexLow) == 48);
+    assert!(core::mem::offset_of!(BY_HANDLE_FILE_INFORMATION, dwFileAttributes) == 0);
+    assert!(core::mem::offset_of!(BY_HANDLE_FILE_INFORMATION, ftCreationTime) == 4);
+    assert!(core::mem::offset_of!(BY_HANDLE_FILE_INFORMATION, ftLastAccessTime) == 12);
+    assert!(core::mem::offset_of!(BY_HANDLE_FILE_INFORMATION, ftLastWriteTime) == 20);
+    assert!(core::mem::offset_of!(BY_HANDLE_FILE_INFORMATION, dwVolumeSerialNumber) == 28);
+    assert!(core::mem::offset_of!(BY_HANDLE_FILE_INFORMATION, nFileSizeHigh) == 32);
+    assert!(core::mem::offset_of!(BY_HANDLE_FILE_INFORMATION, nFileSizeLow) == 36);
+    assert!(core::mem::offset_of!(BY_HANDLE_FILE_INFORMATION, nNumberOfLinks) == 40);
+    assert!(core::mem::offset_of!(BY_HANDLE_FILE_INFORMATION, nFileIndexHigh) == 44);
+    assert!(core::mem::offset_of!(BY_HANDLE_FILE_INFORMATION, nFileIndexLow) == 48);
 
     assert!(size_of::<FILE_ATTRIBUTE_TAG_INFO>() == 8);
     assert!(align_of::<FILE_ATTRIBUTE_TAG_INFO>() == 4);
-    assert!(abi_offset!(FILE_ATTRIBUTE_TAG_INFO, ReparseTag) == 4);
+    assert!(core::mem::offset_of!(FILE_ATTRIBUTE_TAG_INFO, ReparseTag) == 4);
 
     assert!(size_of::<FILE_BASIC_INFO>() == 40);
     assert!(align_of::<FILE_BASIC_INFO>() == 8);
-    assert!(abi_offset!(FILE_BASIC_INFO, LastAccessTime) == 8);
-    assert!(abi_offset!(FILE_BASIC_INFO, LastWriteTime) == 16);
-    assert!(abi_offset!(FILE_BASIC_INFO, ChangeTime) == 24);
-    assert!(abi_offset!(FILE_BASIC_INFO, FileAttributes) == 32);
+    assert!(core::mem::offset_of!(FILE_BASIC_INFO, LastAccessTime) == 8);
+    assert!(core::mem::offset_of!(FILE_BASIC_INFO, LastWriteTime) == 16);
+    assert!(core::mem::offset_of!(FILE_BASIC_INFO, ChangeTime) == 24);
+    assert!(core::mem::offset_of!(FILE_BASIC_INFO, FileAttributes) == 32);
 
     assert!(size_of::<FILE_END_OF_FILE_INFO>() == 8);
     assert!(align_of::<FILE_END_OF_FILE_INFO>() == 8);
@@ -477,38 +477,38 @@ const _: () = {
 
     assert!(size_of::<FILE_ID_BOTH_DIR_INFO>() == 112);
     assert!(align_of::<FILE_ID_BOTH_DIR_INFO>() == 8);
-    assert!(abi_offset!(FILE_ID_BOTH_DIR_INFO, FileIndex) == 4);
-    assert!(abi_offset!(FILE_ID_BOTH_DIR_INFO, CreationTime) == 8);
-    assert!(abi_offset!(FILE_ID_BOTH_DIR_INFO, LastWriteTime) == 24);
-    assert!(abi_offset!(FILE_ID_BOTH_DIR_INFO, ChangeTime) == 32);
-    assert!(abi_offset!(FILE_ID_BOTH_DIR_INFO, EndOfFile) == 40);
-    assert!(abi_offset!(FILE_ID_BOTH_DIR_INFO, AllocationSize) == 48);
-    assert!(abi_offset!(FILE_ID_BOTH_DIR_INFO, FileAttributes) == 56);
-    assert!(abi_offset!(FILE_ID_BOTH_DIR_INFO, FileNameLength) == 60);
-    assert!(abi_offset!(FILE_ID_BOTH_DIR_INFO, EaSize) == 64);
-    assert!(abi_offset!(FILE_ID_BOTH_DIR_INFO, ShortNameLength) == 68);
-    assert!(abi_offset!(FILE_ID_BOTH_DIR_INFO, ShortName) == 70);
-    assert!(abi_offset!(FILE_ID_BOTH_DIR_INFO, FileId) == 96);
-    assert!(abi_offset!(FILE_ID_BOTH_DIR_INFO, FileName) == 104);
+    assert!(core::mem::offset_of!(FILE_ID_BOTH_DIR_INFO, FileIndex) == 4);
+    assert!(core::mem::offset_of!(FILE_ID_BOTH_DIR_INFO, CreationTime) == 8);
+    assert!(core::mem::offset_of!(FILE_ID_BOTH_DIR_INFO, LastWriteTime) == 24);
+    assert!(core::mem::offset_of!(FILE_ID_BOTH_DIR_INFO, ChangeTime) == 32);
+    assert!(core::mem::offset_of!(FILE_ID_BOTH_DIR_INFO, EndOfFile) == 40);
+    assert!(core::mem::offset_of!(FILE_ID_BOTH_DIR_INFO, AllocationSize) == 48);
+    assert!(core::mem::offset_of!(FILE_ID_BOTH_DIR_INFO, FileAttributes) == 56);
+    assert!(core::mem::offset_of!(FILE_ID_BOTH_DIR_INFO, FileNameLength) == 60);
+    assert!(core::mem::offset_of!(FILE_ID_BOTH_DIR_INFO, EaSize) == 64);
+    assert!(core::mem::offset_of!(FILE_ID_BOTH_DIR_INFO, ShortNameLength) == 68);
+    assert!(core::mem::offset_of!(FILE_ID_BOTH_DIR_INFO, ShortName) == 70);
+    assert!(core::mem::offset_of!(FILE_ID_BOTH_DIR_INFO, FileId) == 96);
+    assert!(core::mem::offset_of!(FILE_ID_BOTH_DIR_INFO, FileName) == 104);
 
     assert!(size_of::<FILE_ID_DESCRIPTOR_0>() == 16);
     assert!(align_of::<FILE_ID_DESCRIPTOR_0>() == 8);
     assert!(size_of::<FILE_ID_DESCRIPTOR>() == 24);
     assert!(align_of::<FILE_ID_DESCRIPTOR>() == 8);
-    assert!(abi_offset!(FILE_ID_DESCRIPTOR, Type) == 4);
-    assert!(abi_offset!(FILE_ID_DESCRIPTOR, Anonymous) == 8);
+    assert!(core::mem::offset_of!(FILE_ID_DESCRIPTOR, Type) == 4);
+    assert!(core::mem::offset_of!(FILE_ID_DESCRIPTOR, Anonymous) == 8);
 
     assert!(size_of::<FILE_ID_INFO>() == 24);
     assert!(align_of::<FILE_ID_INFO>() == 8);
-    assert!(abi_offset!(FILE_ID_INFO, FileId) == 8);
+    assert!(core::mem::offset_of!(FILE_ID_INFO, FileId) == 8);
 
     assert!(size_of::<WIN32_FIND_DATAW>() == 592);
     assert!(align_of::<WIN32_FIND_DATAW>() == 4);
-    assert!(abi_offset!(WIN32_FIND_DATAW, ftLastWriteTime) == 20);
-    assert!(abi_offset!(WIN32_FIND_DATAW, nFileSizeHigh) == 28);
-    assert!(abi_offset!(WIN32_FIND_DATAW, nFileSizeLow) == 32);
-    assert!(abi_offset!(WIN32_FIND_DATAW, cFileName) == 44);
-    assert!(abi_offset!(WIN32_FIND_DATAW, cAlternateFileName) == 564);
+    assert!(core::mem::offset_of!(WIN32_FIND_DATAW, ftLastWriteTime) == 20);
+    assert!(core::mem::offset_of!(WIN32_FIND_DATAW, nFileSizeHigh) == 28);
+    assert!(core::mem::offset_of!(WIN32_FIND_DATAW, nFileSizeLow) == 32);
+    assert!(core::mem::offset_of!(WIN32_FIND_DATAW, cFileName) == 44);
+    assert!(core::mem::offset_of!(WIN32_FIND_DATAW, cAlternateFileName) == 564);
 };
 
 // ---- Functions -------------------------------------------------------------------------------
@@ -731,10 +731,10 @@ pub struct FILE_NOTIFY_INFORMATION {
 const _: () = {
     assert!(size_of::<FILE_DISPOSITION_INFO_EX>() == 4 && align_of::<FILE_DISPOSITION_INFO_EX>() == 4);
     assert!(size_of::<FILE_NOTIFY_INFORMATION>() == 16 && align_of::<FILE_NOTIFY_INFORMATION>() == 4);
-    assert!(abi_offset!(FILE_NOTIFY_INFORMATION, NextEntryOffset) == 0);
-    assert!(abi_offset!(FILE_NOTIFY_INFORMATION, Action) == 4);
-    assert!(abi_offset!(FILE_NOTIFY_INFORMATION, FileNameLength) == 8);
-    assert!(abi_offset!(FILE_NOTIFY_INFORMATION, FileName) == 12);
+    assert!(core::mem::offset_of!(FILE_NOTIFY_INFORMATION, NextEntryOffset) == 0);
+    assert!(core::mem::offset_of!(FILE_NOTIFY_INFORMATION, Action) == 4);
+    assert!(core::mem::offset_of!(FILE_NOTIFY_INFORMATION, FileNameLength) == 8);
+    assert!(core::mem::offset_of!(FILE_NOTIFY_INFORMATION, FileName) == 12);
 };
 
 // SAFETY: winbase.h pairs `FileDispositionInfoEx` with `FILE_DISPOSITION_INFO_EX` (one `u32`).

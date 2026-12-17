@@ -11,21 +11,18 @@ use core::{
     alloc::Allocator,
     fmt,
     iter::FusedIterator,
-    marker::PhantomData,
     mem,
     ptr::NonNull,
 };
 
 use blaze_own::{AllocFailure, Brand, BrandedAlloc, DropWith, Refused};
-use blaze_swiss::{Ctrl, DEAD, EMPTY, find, find_or_vacant, live_tag};
 
 use crate::{
+    cap::Compact,
     DropGuard,
     Equivalent, FixedState, KeyHash,
-    raw::{self, Live, SLOTS, WHAT, fail},
+    raw::{self, SLOTS, WHAT, fail},
 };
-
-type Word = Ctrl<SLOTS>;
 
 /// Zero-stored-allocator branded linear hash map of `K` to `V` hashed by `S` (`24 B` with
 /// zero-sized `S` such as [`FixedState`] or [`crate::BuildKeyHasher`]).
@@ -39,13 +36,8 @@ type Word = Ctrl<SLOTS>;
 /// initialized iff its control tag is live; `items + growth_left + dead == limit(groups)`.
 #[blaze::linear]
 pub struct UnmanagedMap<'id, K, V, S = FixedState> {
-    ctrl: NonNull<u64>,
-    groups: u32,
-    items: u32,
-    growth_left: u32,
-    hasher: S,
+    table: Compact<K, V, S, false>,
     _brand: Brand<'id>,
-    _owns: PhantomData<(K, V)>,
 }
 
 // SAFETY: moving transfers exclusive ownership of the Send entries and hasher.
@@ -89,39 +81,50 @@ impl<'id, K, V, S> UnmanagedMap<'id, K, V, S> {
     #[inline]
     pub const fn with_hasher(hasher: S) -> UnmanagedMap<'id, K, V, S> {
         UnmanagedMap {
-            ctrl: NonNull::dangling(),
-            groups: 0,
-            items: 0,
-            growth_left: 0,
-            hasher,
+            table: Compact::new(hasher),
             _brand: Brand::PHANTOM,
-            _owns: PhantomData,
         }
     }
 
     #[inline]
     pub const fn len(&self) -> usize {
         // Both counts are bounded by the slab limit validated in usize and u32.
-        crate::cap::u32_usize(self.items)
+        crate::cap::u32_usize(self.table.items)
     }
 
     #[inline]
     pub const fn is_empty(&self) -> bool {
-        self.items == 0
+        self.table.items == 0
     }
 
     #[inline]
     pub const fn capacity(&self) -> usize {
         // Live and available slots partition the limit with tombstones.
-        crate::cap::u32_usize(self.items + self.growth_left)
+        crate::cap::u32_usize(self.table.items + self.table.growth_left)
     }
 
     #[inline]
     pub const fn hasher(&self) -> &S {
-        &self.hasher
+        &self.table.hasher
     }
 
-    compact_map_methods!(false);
+    /// Iterates live entries in slot order.
+    #[inline]
+    pub fn iter(&self) -> Iter<'_, K, V> {
+        Iter(self.table.iter())
+    }
+
+    /// Drops every entry, keeping the allocation.
+    #[inline]
+    pub fn clear(&mut self) {
+        self.table.clear();
+    }
+
+    /// Keeps entries where `keep(&k, &mut v)` returns `true`, dropping the rest.
+    #[inline]
+    pub fn retain(&mut self, keep: impl FnMut(&K, &mut V) -> bool) {
+        self.table.retain(keep);
+    }
 
     /// Iterates live keys in slot order.
     #[inline]
@@ -139,17 +142,17 @@ impl<'id, K, V, S> UnmanagedMap<'id, K, V, S> {
     #[blaze::consumes]
     pub fn free<A: Allocator>(mut self, alloc: &BrandedAlloc<'id, A>) {
         // Guard guarantees the slab is freed even if an entry's `Drop` panics.
-        let ctrl = self.ctrl;
-        let groups = self.groups_usize();
+        let ctrl = self.table.ctrl;
+        let groups = self.table.groups_usize();
         let _slab = DropGuard::new((ctrl, groups), |(c, g)| {
             // SAFETY: clear finishes or unwinds before this guard runs. The brand
             // selects the original allocator for the consumed slab (zero groups is a no-op).
             unsafe { raw::deallocate::<(K, V), A>(c, g, alloc.alloc()) };
         });
         self.clear();
-        self.ctrl = NonNull::dangling();
-        self.groups = 0;
-        self.growth_left = 0;
+        self.table.ctrl = NonNull::dangling();
+        self.table.groups = 0;
+        self.table.growth_left = 0;
     }
 }
 
@@ -192,7 +195,32 @@ impl<'id, K: Eq, V, S: KeyHash<K>> UnmanagedMap<'id, K, V, S> {
         }
     }
 
-    compact_lookup!();
+    /// Looks up `key` without requiring an allocator.
+    #[inline]
+    pub fn get<Q: ?Sized + Equivalent<K>>(&self, key: &Q) -> Option<&V>
+    where
+        S: KeyHash<Q>,
+    {
+        self.table.get(key)
+    }
+
+    /// Looks up `key` mutably without requiring an allocator.
+    #[inline]
+    pub fn get_mut<Q: ?Sized + Equivalent<K>>(&mut self, key: &Q) -> Option<&mut V>
+    where
+        S: KeyHash<Q>,
+    {
+        self.table.get_mut(key)
+    }
+
+    /// Returns `true` if `key` is present.
+    #[inline]
+    pub fn contains_key<Q: ?Sized + Equivalent<K>>(&self, key: &Q) -> bool
+    where
+        S: KeyHash<Q>,
+    {
+        self.table.contains_key(key)
+    }
 
     /// Reserves room for `additional` more entries without reallocating.
     pub fn try_reserve<A: Allocator>(
@@ -200,8 +228,8 @@ impl<'id, K: Eq, V, S: KeyHash<K>> UnmanagedMap<'id, K, V, S> {
         alloc: &BrandedAlloc<'id, A>,
         additional: usize,
     ) -> Result<(), AllocFailure> {
-        let left = crate::cap::u32_usize(self.growth_left);
-        match raw::growth_plan(self.len(), left, self.groups_usize(), additional)? {
+        let left = crate::cap::u32_usize(self.table.growth_left);
+        match raw::growth_plan(self.len(), left, self.table.groups_usize(), additional)? {
             None => Ok(()),
             Some(capacity) => self.try_resize(alloc, capacity),
         }
@@ -234,7 +262,7 @@ impl<'id, K: Eq, V, S: KeyHash<K>> UnmanagedMap<'id, K, V, S> {
         let Ok(groups32) = u32::try_from(groups) else {
             return Err(overflow);
         };
-        let growth_left = crate::cap::group_limit(groups32)?.checked_sub(self.items).ok_or(overflow)?;
+        let growth_left = crate::cap::group_limit(groups32)?.checked_sub(self.table.items).ok_or(overflow)?;
         let (ctrl, slots) = raw::allocate::<(K, V), _>(alloc.alloc(), groups)?;
         // SAFETY: this block was just allocated for these groups of pairs.
         debug_assert_eq!(slots, unsafe { crate::cap::slots_of::<(K, V)>(ctrl, groups) });
@@ -244,23 +272,23 @@ impl<'id, K: Eq, V, S: KeyHash<K>> UnmanagedMap<'id, K, V, S> {
             // SAFETY: fresh block allocated above in `alloc`, owns no live values on panic.
             unsafe { raw::deallocate::<(K, V), A>(c, g, alloc.alloc()) };
         });
-        // SAFETY: `self.parts()` holds `self.len()` live values; fresh block has `limit(groups) >= capacity > len`
+        // SAFETY: `self.table.parts()` holds `self.len()` live values; fresh block has `limit(groups) >= capacity > len`
         // and does not overlap `self`.
         let moved = unsafe {
             raw::rehash(
-                self.parts(),
+                self.table.parts(),
                 self.len(),
                 raw::Parts { ctrl, slots, groups },
-                |entry: &(K, V)| self.hash_of(&entry.0),
+                |entry: &(K, V)| self.table.hash_of(&entry.0),
             )
         };
         debug_assert_eq!(moved, self.len());
         let _ = DropGuard::dismiss(fresh_guard);
-        let old_ctrl = self.ctrl;
-        let old_groups = self.groups_usize();
-        self.ctrl = ctrl;
-        self.groups = groups32;
-        self.growth_left = growth_left;
+        let old_ctrl = self.table.ctrl;
+        let old_groups = self.table.groups_usize();
+        self.table.ctrl = ctrl;
+        self.table.groups = groups32;
+        self.table.growth_left = growth_left;
         // SAFETY: the saved pointer and group count describe the old slab in this
         // branded allocator (or zero groups). The new slab now owns every entry.
         unsafe { raw::deallocate::<(K, V), A>(old_ctrl, old_groups, alloc.alloc()) };
@@ -273,14 +301,14 @@ impl<'id, K: Eq, V, S: KeyHash<K>> UnmanagedMap<'id, K, V, S> {
         hash: u64,
         key: &K,
     ) -> Result<Result<usize, blaze_swiss::At<SLOTS>>, AllocFailure> {
-        if self.growth_left > 0 {
-            return Ok(self.probe(hash, key));
+        if self.table.growth_left > 0 {
+            return Ok(self.table.probe(hash, key));
         }
-        if let Some(index) = self.find(hash, key) {
+        if let Some(index) = self.table.find(hash, key) {
             return Ok(Ok(index));
         }
         self.try_reserve(alloc, 1)?;
-        Ok(Err(blaze_swiss::vacant(hash, self.groups_usize(), |group| self.word(group))))
+        Ok(Err(blaze_swiss::vacant(hash, self.table.groups_usize(), |group| self.table.word(group))))
     }
 
     /// Inserts `(key, value)`, returning the previous value if `key` was present.
@@ -290,11 +318,11 @@ impl<'id, K: Eq, V, S: KeyHash<K>> UnmanagedMap<'id, K, V, S> {
         key: K,
         value: V,
     ) -> Result<Option<V>, Refused<(K, V)>> {
-        let hash = self.hash_of(&key);
+        let hash = self.table.hash_of(&key);
         match self.slot_for(alloc, hash, &key) {
-            Ok(Ok(index)) => Ok(Some(mem::replace(&mut self.slot_entry_mut(index).1, value))),
+            Ok(Ok(index)) => Ok(Some(mem::replace(&mut self.table.slot_entry_mut(index).1, value))),
             Ok(Err(at)) => {
-                self.put(at, hash, (key, value));
+                self.table.put(at, hash, (key, value));
                 Ok(None)
             }
             Err(why) => Err(Refused { value: (key, value), why }),
@@ -320,8 +348,8 @@ impl<'id, K: Eq, V, S: KeyHash<K>> UnmanagedMap<'id, K, V, S> {
     where
         S: KeyHash<Q>,
     {
-        let index = self.find_key(key)?;
-        Some(self.take(index).1)
+        let index = self.table.find_key(key)?;
+        Some(self.table.take(index).1)
     }
 }
 
@@ -332,15 +360,24 @@ impl<K: fmt::Debug, V: fmt::Debug, S> fmt::Debug for UnmanagedMap<'_, K, V, S> {
 }
 
 /// Iterator over live `(&K, &V)` entries of an [`UnmanagedMap`].
-pub struct Iter<'a, K, V> {
-    live: Live,
-    ctrl: NonNull<u64>,
-    groups: usize,
-    slots: NonNull<(K, V)>,
-    marker: PhantomData<&'a (K, V)>,
+pub struct Iter<'a, K, V>(crate::cap::Iter<'a, K, V>);
+
+impl<'a, K, V> Iterator for Iter<'a, K, V> {
+    type Item = (&'a K, &'a V);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        self.0.next()
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.0.size_hint()
+    }
 }
 
-compact_iter!();
+impl<K, V> ExactSizeIterator for Iter<'_, K, V> {}
+impl<K, V> FusedIterator for Iter<'_, K, V> {}
 
 #[cfg(test)]
 mod tests {

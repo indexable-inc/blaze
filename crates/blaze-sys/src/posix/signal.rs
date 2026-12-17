@@ -110,29 +110,62 @@ pub const SIGPROF: c_int = 27;
 /// replaces libc::SIGWINCH
 pub const SIGWINCH: c_int = 28;
 
-posix_int! {
-    /// `SIGBUS`: a bus error (a mapped file's page gone, an unaligned access).
-    /// replaces libc::SIGBUS
-    SIGBUS = { linux: 7, macos: 10 };
-    /// `SIGUSR1`: the first user signal.
-    /// replaces libc::SIGUSR1
-    SIGUSR1 = { linux: 10, macos: 30 };
-    /// `SIGUSR2`: the second user signal.
-    /// replaces libc::SIGUSR2
-    SIGUSR2 = { linux: 12, macos: 31 };
-    /// `SIGCHLD`: a child stopped or ended.
-    /// replaces libc::SIGCHLD
-    SIGCHLD = { linux: 17, macos: 20 };
-    /// `SIGCONT`: continue a stopped process.
-    /// replaces libc::SIGCONT
-    SIGCONT = { linux: 18, macos: 19 };
-    /// `SIGSTOP`: stop; cannot be caught or ignored.
-    /// replaces libc::SIGSTOP
-    SIGSTOP = { linux: 19, macos: 17 };
-    /// `SIGSYS`: a bad system call (a seccomp filter's trap).
-    /// replaces libc::SIGSYS
-    SIGSYS = { linux: 31, macos: 12 };
-}
+/// `SIGBUS`: a bus error (a mapped file's page gone, an unaligned access).
+/// replaces libc::SIGBUS
+#[cfg(target_os = "linux")]
+pub const SIGBUS: c_int = 7;
+/// `SIGBUS`: a bus error (a mapped file's page gone, an unaligned access).
+/// replaces libc::SIGBUS
+#[cfg(target_os = "macos")]
+pub const SIGBUS: c_int = 10;
+/// `SIGUSR1`: the first user signal.
+/// replaces libc::SIGUSR1
+#[cfg(target_os = "linux")]
+pub const SIGUSR1: c_int = 10;
+/// `SIGUSR1`: the first user signal.
+/// replaces libc::SIGUSR1
+#[cfg(target_os = "macos")]
+pub const SIGUSR1: c_int = 30;
+/// `SIGUSR2`: the second user signal.
+/// replaces libc::SIGUSR2
+#[cfg(target_os = "linux")]
+pub const SIGUSR2: c_int = 12;
+/// `SIGUSR2`: the second user signal.
+/// replaces libc::SIGUSR2
+#[cfg(target_os = "macos")]
+pub const SIGUSR2: c_int = 31;
+/// `SIGCHLD`: a child stopped or ended.
+/// replaces libc::SIGCHLD
+#[cfg(target_os = "linux")]
+pub const SIGCHLD: c_int = 17;
+/// `SIGCHLD`: a child stopped or ended.
+/// replaces libc::SIGCHLD
+#[cfg(target_os = "macos")]
+pub const SIGCHLD: c_int = 20;
+/// `SIGCONT`: continue a stopped process.
+/// replaces libc::SIGCONT
+#[cfg(target_os = "linux")]
+pub const SIGCONT: c_int = 18;
+/// `SIGCONT`: continue a stopped process.
+/// replaces libc::SIGCONT
+#[cfg(target_os = "macos")]
+pub const SIGCONT: c_int = 19;
+/// `SIGSTOP`: stop; cannot be caught or ignored.
+/// replaces libc::SIGSTOP
+#[cfg(target_os = "linux")]
+pub const SIGSTOP: c_int = 19;
+/// `SIGSTOP`: stop; cannot be caught or ignored.
+/// replaces libc::SIGSTOP
+#[cfg(target_os = "macos")]
+pub const SIGSTOP: c_int = 17;
+/// `SIGSYS`: a bad system call (a seccomp filter's trap).
+/// replaces libc::SIGSYS
+#[cfg(target_os = "linux")]
+pub const SIGSYS: c_int = 31;
+/// `SIGSYS`: a bad system call (a seccomp filter's trap).
+/// replaces libc::SIGSYS
+#[cfg(target_os = "macos")]
+pub const SIGSYS: c_int = 12;
 
 /// `SIGINFO`: a status request from the terminal (ctrl-T). macOS only: 29.
 /// replaces libc::SIGINFO
@@ -153,38 +186,86 @@ pub const SIG_IGN: sighandler_t = 1;
 /// replaces libc::SIG_ERR
 pub const SIG_ERR: sighandler_t = !0;
 
-posix_int! {
-    /// `SIG_BLOCK`: `sigprocmask` adds the set's signals to the mask.
-    /// replaces libc::SIG_BLOCK
-    SIG_BLOCK = { linux: 0, macos: 1 };
-    /// `SIG_UNBLOCK`: `sigprocmask` removes the set's signals from the mask.
-    /// replaces libc::SIG_UNBLOCK
-    SIG_UNBLOCK = { linux: 1, macos: 2 };
-    /// `SIG_SETMASK`: `sigprocmask` makes the set the mask.
-    /// replaces libc::SIG_SETMASK
-    SIG_SETMASK = { linux: 2, macos: 3 };
-    /// `SA_NOCLDSTOP`: no `SIGCHLD` when a child stops.
-    /// replaces libc::SA_NOCLDSTOP
-    SA_NOCLDSTOP = { linux: 0x1, macos: 0x8 };
-    /// `SA_SIGINFO`: the handler takes `(signal, siginfo_t *, ucontext_t *)`.
-    /// replaces libc::SA_SIGINFO
-    SA_SIGINFO = { linux: 0x4, macos: 0x40 };
-    /// `SA_ONSTACK`: the handler runs on the thread's alternate stack.
-    /// replaces libc::SA_ONSTACK
-    SA_ONSTACK = { linux: 0x0800_0000, macos: 0x1 };
-    /// `SA_RESTART`: a call the signal interrupted is restarted.
-    /// replaces libc::SA_RESTART
-    SA_RESTART = { linux: 0x1000_0000, macos: 0x2 };
-    /// `SA_NODEFER`: the signal is not blocked while its handler runs.
-    /// replaces libc::SA_NODEFER
-    SA_NODEFER = { linux: 0x4000_0000, macos: 0x10 };
-    /// `SA_RESETHAND`: the action goes back to `SIG_DFL` once the handler is entered.
-    /// replaces libc::SA_RESETHAND
-    SA_RESETHAND = { linux: i32::MIN, macos: 0x4 };
-    /// `SS_DISABLE`: in a `stack_t`'s `ss_flags`, the thread has no alternate stack.
-    /// replaces libc::SS_DISABLE
-    SS_DISABLE = { linux: crate::linux::signal::SS_DISABLE, macos: 4 };
-}
+/// `SIG_BLOCK`: `sigprocmask` adds the set's signals to the mask.
+/// replaces libc::SIG_BLOCK
+#[cfg(target_os = "linux")]
+pub const SIG_BLOCK: c_int = 0;
+/// `SIG_BLOCK`: `sigprocmask` adds the set's signals to the mask.
+/// replaces libc::SIG_BLOCK
+#[cfg(target_os = "macos")]
+pub const SIG_BLOCK: c_int = 1;
+/// `SIG_UNBLOCK`: `sigprocmask` removes the set's signals from the mask.
+/// replaces libc::SIG_UNBLOCK
+#[cfg(target_os = "linux")]
+pub const SIG_UNBLOCK: c_int = 1;
+/// `SIG_UNBLOCK`: `sigprocmask` removes the set's signals from the mask.
+/// replaces libc::SIG_UNBLOCK
+#[cfg(target_os = "macos")]
+pub const SIG_UNBLOCK: c_int = 2;
+/// `SIG_SETMASK`: `sigprocmask` makes the set the mask.
+/// replaces libc::SIG_SETMASK
+#[cfg(target_os = "linux")]
+pub const SIG_SETMASK: c_int = 2;
+/// `SIG_SETMASK`: `sigprocmask` makes the set the mask.
+/// replaces libc::SIG_SETMASK
+#[cfg(target_os = "macos")]
+pub const SIG_SETMASK: c_int = 3;
+/// `SA_NOCLDSTOP`: no `SIGCHLD` when a child stops.
+/// replaces libc::SA_NOCLDSTOP
+#[cfg(target_os = "linux")]
+pub const SA_NOCLDSTOP: c_int = 0x1;
+/// `SA_NOCLDSTOP`: no `SIGCHLD` when a child stops.
+/// replaces libc::SA_NOCLDSTOP
+#[cfg(target_os = "macos")]
+pub const SA_NOCLDSTOP: c_int = 0x8;
+/// `SA_SIGINFO`: the handler takes `(signal, siginfo_t *, ucontext_t *)`.
+/// replaces libc::SA_SIGINFO
+#[cfg(target_os = "linux")]
+pub const SA_SIGINFO: c_int = 0x4;
+/// `SA_SIGINFO`: the handler takes `(signal, siginfo_t *, ucontext_t *)`.
+/// replaces libc::SA_SIGINFO
+#[cfg(target_os = "macos")]
+pub const SA_SIGINFO: c_int = 0x40;
+/// `SA_ONSTACK`: the handler runs on the thread's alternate stack.
+/// replaces libc::SA_ONSTACK
+#[cfg(target_os = "linux")]
+pub const SA_ONSTACK: c_int = 0x0800_0000;
+/// `SA_ONSTACK`: the handler runs on the thread's alternate stack.
+/// replaces libc::SA_ONSTACK
+#[cfg(target_os = "macos")]
+pub const SA_ONSTACK: c_int = 0x1;
+/// `SA_RESTART`: a call the signal interrupted is restarted.
+/// replaces libc::SA_RESTART
+#[cfg(target_os = "linux")]
+pub const SA_RESTART: c_int = 0x1000_0000;
+/// `SA_RESTART`: a call the signal interrupted is restarted.
+/// replaces libc::SA_RESTART
+#[cfg(target_os = "macos")]
+pub const SA_RESTART: c_int = 0x2;
+/// `SA_NODEFER`: the signal is not blocked while its handler runs.
+/// replaces libc::SA_NODEFER
+#[cfg(target_os = "linux")]
+pub const SA_NODEFER: c_int = 0x4000_0000;
+/// `SA_NODEFER`: the signal is not blocked while its handler runs.
+/// replaces libc::SA_NODEFER
+#[cfg(target_os = "macos")]
+pub const SA_NODEFER: c_int = 0x10;
+/// `SA_RESETHAND`: the action goes back to `SIG_DFL` once the handler is entered.
+/// replaces libc::SA_RESETHAND
+#[cfg(target_os = "linux")]
+pub const SA_RESETHAND: c_int = i32::MIN;
+/// `SA_RESETHAND`: the action goes back to `SIG_DFL` once the handler is entered.
+/// replaces libc::SA_RESETHAND
+#[cfg(target_os = "macos")]
+pub const SA_RESETHAND: c_int = 0x4;
+/// `SS_DISABLE`: in a `stack_t`'s `ss_flags`, the thread has no alternate stack.
+/// replaces libc::SS_DISABLE
+#[cfg(target_os = "linux")]
+pub const SS_DISABLE: c_int = crate::linux::signal::SS_DISABLE;
+/// `SS_DISABLE`: in a `stack_t`'s `ss_flags`, the thread has no alternate stack.
+/// replaces libc::SS_DISABLE
+#[cfg(target_os = "macos")]
+pub const SS_DISABLE: c_int = 4;
 
 /// `SIGSTKSZ`: the size an alternate stack is advised to have. Linux aarch64: 16 KiB (the
 /// kernel's arch/arm64/include/uapi/asm/signal.h, as glibc's `bits/sigstack.h` constant; not
@@ -288,10 +369,10 @@ impl sigaction {
 const _: () = {
     assert!(size_of::<sigaction>() == 32);
     assert!(align_of::<sigaction>() == 8);
-    assert!(abi_offset!(sigaction, sa_sigaction) == 0);
-    assert!(abi_offset!(sigaction, sa_flags) == 8);
-    assert!(abi_offset!(sigaction, sa_restorer) == 16);
-    assert!(abi_offset!(sigaction, sa_mask) == 24);
+    assert!(core::mem::offset_of!(sigaction, sa_sigaction) == 0);
+    assert!(core::mem::offset_of!(sigaction, sa_flags) == 8);
+    assert!(core::mem::offset_of!(sigaction, sa_restorer) == 16);
+    assert!(core::mem::offset_of!(sigaction, sa_mask) == 24);
 };
 
 // macOS's `struct sigaction` (sys/signal.h), arm64.
@@ -299,9 +380,9 @@ const _: () = {
 const _: () = {
     assert!(size_of::<sigaction>() == 16);
     assert!(align_of::<sigaction>() == 8);
-    assert!(abi_offset!(sigaction, sa_sigaction) == 0);
-    assert!(abi_offset!(sigaction, sa_mask) == 8);
-    assert!(abi_offset!(sigaction, sa_flags) == 12);
+    assert!(core::mem::offset_of!(sigaction, sa_sigaction) == 0);
+    assert!(core::mem::offset_of!(sigaction, sa_mask) == 8);
+    assert!(core::mem::offset_of!(sigaction, sa_flags) == 12);
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -343,9 +424,9 @@ impl stack_t {
 const _: () = {
     assert!(size_of::<stack_t>() == 24);
     assert!(align_of::<stack_t>() == 8);
-    assert!(abi_offset!(stack_t, ss_sp) == 0);
-    assert!(abi_offset!(stack_t, ss_flags) == 8);
-    assert!(abi_offset!(stack_t, ss_size) == 16);
+    assert!(core::mem::offset_of!(stack_t, ss_sp) == 0);
+    assert!(core::mem::offset_of!(stack_t, ss_flags) == 8);
+    assert!(core::mem::offset_of!(stack_t, ss_size) == 16);
 };
 
 // macOS's `stack_t` (sys/_types/_sigaltstack.h), arm64.
@@ -353,9 +434,9 @@ const _: () = {
 const _: () = {
     assert!(size_of::<stack_t>() == 24);
     assert!(align_of::<stack_t>() == 8);
-    assert!(abi_offset!(stack_t, ss_sp) == 0);
-    assert!(abi_offset!(stack_t, ss_size) == 8);
-    assert!(abi_offset!(stack_t, ss_flags) == 16);
+    assert!(core::mem::offset_of!(stack_t, ss_sp) == 0);
+    assert!(core::mem::offset_of!(stack_t, ss_size) == 8);
+    assert!(core::mem::offset_of!(stack_t, ss_flags) == 16);
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -620,10 +701,10 @@ impl siginfo_t {
 const _: () = {
     assert!(size_of::<siginfo_t>() == 128);
     assert!(align_of::<siginfo_t>() == 8);
-    assert!(abi_offset!(siginfo_t, si_signo) == 0);
-    assert!(abi_offset!(siginfo_t, si_errno) == 4);
-    assert!(abi_offset!(siginfo_t, si_code) == 8);
-    assert!(abi_offset!(siginfo_t, _sifields) == 16);
+    assert!(core::mem::offset_of!(siginfo_t, si_signo) == 0);
+    assert!(core::mem::offset_of!(siginfo_t, si_errno) == 4);
+    assert!(core::mem::offset_of!(siginfo_t, si_code) == 8);
+    assert!(core::mem::offset_of!(siginfo_t, _sifields) == 16);
     assert!(size_of::<SigFields>() == 112);
     assert!(align_of::<SigFields>() == 8);
 };
@@ -633,15 +714,15 @@ const _: () = {
 const _: () = {
     assert!(size_of::<siginfo_t>() == 104);
     assert!(align_of::<siginfo_t>() == 8);
-    assert!(abi_offset!(siginfo_t, si_signo) == 0);
-    assert!(abi_offset!(siginfo_t, si_errno) == 4);
-    assert!(abi_offset!(siginfo_t, si_code) == 8);
-    assert!(abi_offset!(siginfo_t, si_pid) == 12);
-    assert!(abi_offset!(siginfo_t, si_uid) == 16);
-    assert!(abi_offset!(siginfo_t, si_status) == 20);
-    assert!(abi_offset!(siginfo_t, si_addr) == 24);
-    assert!(abi_offset!(siginfo_t, si_value) == 32);
-    assert!(abi_offset!(siginfo_t, si_band) == 40);
+    assert!(core::mem::offset_of!(siginfo_t, si_signo) == 0);
+    assert!(core::mem::offset_of!(siginfo_t, si_errno) == 4);
+    assert!(core::mem::offset_of!(siginfo_t, si_code) == 8);
+    assert!(core::mem::offset_of!(siginfo_t, si_pid) == 12);
+    assert!(core::mem::offset_of!(siginfo_t, si_uid) == 16);
+    assert!(core::mem::offset_of!(siginfo_t, si_status) == 20);
+    assert!(core::mem::offset_of!(siginfo_t, si_addr) == 24);
+    assert!(core::mem::offset_of!(siginfo_t, si_value) == 32);
+    assert!(core::mem::offset_of!(siginfo_t, si_band) == 40);
 };
 
 /// `struct sigevent` (the kernel's include/uapi/asm-generic/siginfo.h; glibc's
@@ -684,10 +765,10 @@ impl sigevent {
 const _: () = {
     assert!(size_of::<sigevent>() == 64);
     assert!(align_of::<sigevent>() == 8);
-    assert!(abi_offset!(sigevent, sigev_value) == 0);
-    assert!(abi_offset!(sigevent, sigev_signo) == 8);
-    assert!(abi_offset!(sigevent, sigev_notify) == 12);
-    assert!(abi_offset!(sigevent, sigev_notify_thread_id) == 16);
+    assert!(core::mem::offset_of!(sigevent, sigev_value) == 0);
+    assert!(core::mem::offset_of!(sigevent, sigev_signo) == 8);
+    assert!(core::mem::offset_of!(sigevent, sigev_notify) == 12);
+    assert!(core::mem::offset_of!(sigevent, sigev_notify_thread_id) == 16);
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -746,20 +827,20 @@ pub struct ucontext_t {
 const _: () = {
     assert!(size_of::<mcontext_t>() == 4384);
     assert!(align_of::<mcontext_t>() == 16);
-    assert!(abi_offset!(mcontext_t, fault_address) == 0);
-    assert!(abi_offset!(mcontext_t, regs) == 8);
-    assert!(abi_offset!(mcontext_t, sp) == 256);
-    assert!(abi_offset!(mcontext_t, pc) == 264);
-    assert!(abi_offset!(mcontext_t, pstate) == 272);
-    assert!(abi_offset!(mcontext_t, __reserved) == 288);
+    assert!(core::mem::offset_of!(mcontext_t, fault_address) == 0);
+    assert!(core::mem::offset_of!(mcontext_t, regs) == 8);
+    assert!(core::mem::offset_of!(mcontext_t, sp) == 256);
+    assert!(core::mem::offset_of!(mcontext_t, pc) == 264);
+    assert!(core::mem::offset_of!(mcontext_t, pstate) == 272);
+    assert!(core::mem::offset_of!(mcontext_t, __reserved) == 288);
     assert!(size_of::<ucontext_t>() == 4560);
     assert!(align_of::<ucontext_t>() == 16);
-    assert!(abi_offset!(ucontext_t, uc_flags) == 0);
-    assert!(abi_offset!(ucontext_t, uc_link) == 8);
-    assert!(abi_offset!(ucontext_t, uc_stack) == 16);
-    assert!(abi_offset!(ucontext_t, uc_sigmask) == 40);
-    assert!(abi_offset!(ucontext_t, __unused) == 48);
-    assert!(abi_offset!(ucontext_t, uc_mcontext) == 176);
+    assert!(core::mem::offset_of!(ucontext_t, uc_flags) == 0);
+    assert!(core::mem::offset_of!(ucontext_t, uc_link) == 8);
+    assert!(core::mem::offset_of!(ucontext_t, uc_stack) == 16);
+    assert!(core::mem::offset_of!(ucontext_t, uc_sigmask) == 40);
+    assert!(core::mem::offset_of!(ucontext_t, __unused) == 48);
+    assert!(core::mem::offset_of!(ucontext_t, uc_mcontext) == 176);
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -841,15 +922,15 @@ pub struct ucontext_t {
 const _: () = {
     assert!(size_of::<mcontext_t>() == 256);
     assert!(align_of::<mcontext_t>() == 8);
-    assert!(abi_offset!(mcontext_t, gregs) == 0);
-    assert!(abi_offset!(mcontext_t, fpregs) == 184);
+    assert!(core::mem::offset_of!(mcontext_t, gregs) == 0);
+    assert!(core::mem::offset_of!(mcontext_t, fpregs) == 184);
     assert!(size_of::<ucontext_t>() == 304);
     assert!(align_of::<ucontext_t>() == 8);
-    assert!(abi_offset!(ucontext_t, uc_flags) == 0);
-    assert!(abi_offset!(ucontext_t, uc_link) == 8);
-    assert!(abi_offset!(ucontext_t, uc_stack) == 16);
-    assert!(abi_offset!(ucontext_t, uc_mcontext) == 40);
-    assert!(abi_offset!(ucontext_t, uc_sigmask) == 296);
+    assert!(core::mem::offset_of!(ucontext_t, uc_flags) == 0);
+    assert!(core::mem::offset_of!(ucontext_t, uc_link) == 8);
+    assert!(core::mem::offset_of!(ucontext_t, uc_stack) == 16);
+    assert!(core::mem::offset_of!(ucontext_t, uc_mcontext) == 40);
+    assert!(core::mem::offset_of!(ucontext_t, uc_sigmask) == 296);
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -954,34 +1035,34 @@ pub struct ucontext_t {
 const _: () = {
     assert!(size_of::<__darwin_arm_exception_state64>() == 16);
     assert!(align_of::<__darwin_arm_exception_state64>() == 8);
-    assert!(abi_offset!(__darwin_arm_exception_state64, __far) == 0);
-    assert!(abi_offset!(__darwin_arm_exception_state64, __esr) == 8);
-    assert!(abi_offset!(__darwin_arm_exception_state64, __exception) == 12);
+    assert!(core::mem::offset_of!(__darwin_arm_exception_state64, __far) == 0);
+    assert!(core::mem::offset_of!(__darwin_arm_exception_state64, __esr) == 8);
+    assert!(core::mem::offset_of!(__darwin_arm_exception_state64, __exception) == 12);
     assert!(size_of::<__darwin_arm_thread_state64>() == 272);
     assert!(align_of::<__darwin_arm_thread_state64>() == 8);
-    assert!(abi_offset!(__darwin_arm_thread_state64, __x) == 0);
-    assert!(abi_offset!(__darwin_arm_thread_state64, __fp) == 232);
-    assert!(abi_offset!(__darwin_arm_thread_state64, __lr) == 240);
-    assert!(abi_offset!(__darwin_arm_thread_state64, __sp) == 248);
-    assert!(abi_offset!(__darwin_arm_thread_state64, __pc) == 256);
-    assert!(abi_offset!(__darwin_arm_thread_state64, __cpsr) == 264);
+    assert!(core::mem::offset_of!(__darwin_arm_thread_state64, __x) == 0);
+    assert!(core::mem::offset_of!(__darwin_arm_thread_state64, __fp) == 232);
+    assert!(core::mem::offset_of!(__darwin_arm_thread_state64, __lr) == 240);
+    assert!(core::mem::offset_of!(__darwin_arm_thread_state64, __sp) == 248);
+    assert!(core::mem::offset_of!(__darwin_arm_thread_state64, __pc) == 256);
+    assert!(core::mem::offset_of!(__darwin_arm_thread_state64, __cpsr) == 264);
     assert!(size_of::<__darwin_arm_neon_state64>() == 528);
     assert!(align_of::<__darwin_arm_neon_state64>() == 16);
-    assert!(abi_offset!(__darwin_arm_neon_state64, __fpsr) == 512);
-    assert!(abi_offset!(__darwin_arm_neon_state64, __fpcr) == 516);
+    assert!(core::mem::offset_of!(__darwin_arm_neon_state64, __fpsr) == 512);
+    assert!(core::mem::offset_of!(__darwin_arm_neon_state64, __fpcr) == 516);
     assert!(size_of::<__darwin_mcontext64>() == 816);
     assert!(align_of::<__darwin_mcontext64>() == 16);
-    assert!(abi_offset!(__darwin_mcontext64, __es) == 0);
-    assert!(abi_offset!(__darwin_mcontext64, __ss) == 16);
-    assert!(abi_offset!(__darwin_mcontext64, __ns) == 288);
+    assert!(core::mem::offset_of!(__darwin_mcontext64, __es) == 0);
+    assert!(core::mem::offset_of!(__darwin_mcontext64, __ss) == 16);
+    assert!(core::mem::offset_of!(__darwin_mcontext64, __ns) == 288);
     assert!(size_of::<ucontext_t>() == 56);
     assert!(align_of::<ucontext_t>() == 8);
-    assert!(abi_offset!(ucontext_t, uc_onstack) == 0);
-    assert!(abi_offset!(ucontext_t, uc_sigmask) == 4);
-    assert!(abi_offset!(ucontext_t, uc_stack) == 8);
-    assert!(abi_offset!(ucontext_t, uc_link) == 32);
-    assert!(abi_offset!(ucontext_t, uc_mcsize) == 40);
-    assert!(abi_offset!(ucontext_t, uc_mcontext) == 48);
+    assert!(core::mem::offset_of!(ucontext_t, uc_onstack) == 0);
+    assert!(core::mem::offset_of!(ucontext_t, uc_sigmask) == 4);
+    assert!(core::mem::offset_of!(ucontext_t, uc_stack) == 8);
+    assert!(core::mem::offset_of!(ucontext_t, uc_link) == 32);
+    assert!(core::mem::offset_of!(ucontext_t, uc_mcsize) == 40);
+    assert!(core::mem::offset_of!(ucontext_t, uc_mcontext) == 48);
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -1541,7 +1622,10 @@ pub const fn sigrtmin() -> c_int {
 #[cfg(test)]
 mod tests {
     use core::ffi::{c_int, c_void};
-    use core::mem::{align_of, offset_of, size_of};
+    #[cfg(target_os = "linux")]
+    use core::mem::{align_of, size_of};
+    use core::mem::offset_of;
+    use crate::posix::same_shape;
     use core::sync::atomic::{AtomicI32, Ordering};
 
     use super::*;
@@ -1583,75 +1667,205 @@ mod tests {
         if which == 0 { SIGWINCH } else { SIGINFO }
     }
 
-    macro_rules! same_layout {
-        ($ours:ty, $theirs:ty $(, $field:ident)*) => {{
-            assert_eq!(size_of::<$ours>(), size_of::<$theirs>(), "size of {}", stringify!($ours));
-            assert_eq!(align_of::<$ours>(), align_of::<$theirs>(), "align of {}", stringify!($ours));
-            $(assert_eq!(
-                offset_of!($ours, $field),
-                offset_of!($theirs, $field),
-                "offset of {}.{}",
-                stringify!($ours),
-                stringify!($field)
-            );)*
-        }};
-    }
-
-    /// Field offsets only, where Linux's kernel type and glibc's differ in size (the size and
-    /// the rest are the const assertions beside each type).
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    macro_rules! same_offsets {
-        ($ours:ty, $theirs:ty $(, $field:ident)*) => {{
-            $(assert_eq!(
-                offset_of!($ours, $field),
-                offset_of!($theirs, $field),
-                "offset of {}.{}",
-                stringify!($ours),
-                stringify!($field)
-            );)*
-        }};
-    }
-
     #[test]
     fn every_layout_is_libcs() {
         // Linux: the set and the action are the kernel's, not glibc's (the module doc); the
         // set is glibc's first word, which `sets_are_libcs` checks bit by bit.
         #[cfg(target_os = "macos")]
         {
-            same_layout!(sigset_t, libc::sigset_t);
-            same_layout!(sigaction, libc::sigaction, sa_sigaction, sa_mask, sa_flags);
+            same_shape::<sigset_t, libc::sigset_t>();
+            same_shape::<sigaction, libc::sigaction>();
+            assert_eq!(
+                offset_of!(sigaction, sa_sigaction),
+                offset_of!(libc::sigaction, sa_sigaction),
+                "sigaction.sa_sigaction",
+            );
+            assert_eq!(offset_of!(sigaction, sa_mask), offset_of!(libc::sigaction, sa_mask), "sigaction.sa_mask");
+            assert_eq!(offset_of!(sigaction, sa_flags), offset_of!(libc::sigaction, sa_flags), "sigaction.sa_flags");
         }
         #[cfg(target_os = "linux")]
         {
             assert_eq!(size_of::<sigset_t>(), size_of::<libc::c_ulong>());
             assert_eq!(align_of::<sigset_t>(), align_of::<libc::sigset_t>());
         }
-        same_layout!(stack_t, libc::stack_t, ss_sp, ss_flags, ss_size);
-        same_layout!(sigval, libc::sigval, sival_ptr);
-        same_layout!(siginfo_t, libc::siginfo_t, si_signo, si_errno, si_code);
+        same_shape::<stack_t, libc::stack_t>();
+        assert_eq!(offset_of!(stack_t, ss_sp), offset_of!(libc::stack_t, ss_sp), "stack_t.ss_sp");
+        assert_eq!(offset_of!(stack_t, ss_flags), offset_of!(libc::stack_t, ss_flags), "stack_t.ss_flags");
+        assert_eq!(offset_of!(stack_t, ss_size), offset_of!(libc::stack_t, ss_size), "stack_t.ss_size");
+        same_shape::<sigval, libc::sigval>();
+        assert_eq!(offset_of!(sigval, sival_ptr), offset_of!(libc::sigval, sival_ptr), "sigval.sival_ptr");
+        same_shape::<siginfo_t, libc::siginfo_t>();
+        assert_eq!(offset_of!(siginfo_t, si_signo), offset_of!(libc::siginfo_t, si_signo), "siginfo_t.si_signo");
+        assert_eq!(offset_of!(siginfo_t, si_errno), offset_of!(libc::siginfo_t, si_errno), "siginfo_t.si_errno");
+        assert_eq!(offset_of!(siginfo_t, si_code), offset_of!(libc::siginfo_t, si_code), "siginfo_t.si_code");
         #[cfg(target_os = "linux")]
-        same_layout!(sigevent, libc::sigevent, sigev_value, sigev_signo, sigev_notify, sigev_notify_thread_id);
+        {
+            same_shape::<sigevent, libc::sigevent>();
+            assert_eq!(offset_of!(sigevent, sigev_value), offset_of!(libc::sigevent, sigev_value), "sigevent.sigev_value");
+            assert_eq!(offset_of!(sigevent, sigev_signo), offset_of!(libc::sigevent, sigev_signo), "sigevent.sigev_signo");
+            assert_eq!(offset_of!(sigevent, sigev_notify), offset_of!(libc::sigevent, sigev_notify), "sigevent.sigev_notify");
+            assert_eq!(
+                offset_of!(sigevent, sigev_notify_thread_id),
+                offset_of!(libc::sigevent, sigev_notify_thread_id),
+                "sigevent.sigev_notify_thread_id",
+            );
+        }
         #[cfg(target_os = "macos")]
-        same_layout!(siginfo_t, libc::siginfo_t, si_pid, si_uid, si_status, si_addr);
+        {
+            same_shape::<siginfo_t, libc::siginfo_t>();
+            assert_eq!(offset_of!(siginfo_t, si_pid), offset_of!(libc::siginfo_t, si_pid), "siginfo_t.si_pid");
+            assert_eq!(offset_of!(siginfo_t, si_uid), offset_of!(libc::siginfo_t, si_uid), "siginfo_t.si_uid");
+            assert_eq!(offset_of!(siginfo_t, si_status), offset_of!(libc::siginfo_t, si_status), "siginfo_t.si_status");
+            assert_eq!(offset_of!(siginfo_t, si_addr), offset_of!(libc::siginfo_t, si_addr), "siginfo_t.si_addr");
+        }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
-            same_layout!(mcontext_t, libc::mcontext_t, fault_address, regs, sp, pc, pstate);
+            same_shape::<mcontext_t, libc::mcontext_t>();
+            assert_eq!(
+                offset_of!(mcontext_t, fault_address),
+                offset_of!(libc::mcontext_t, fault_address),
+                "mcontext_t.fault_address",
+            );
+            assert_eq!(offset_of!(mcontext_t, regs), offset_of!(libc::mcontext_t, regs), "mcontext_t.regs");
+            assert_eq!(offset_of!(mcontext_t, sp), offset_of!(libc::mcontext_t, sp), "mcontext_t.sp");
+            assert_eq!(offset_of!(mcontext_t, pc), offset_of!(libc::mcontext_t, pc), "mcontext_t.pc");
+            assert_eq!(offset_of!(mcontext_t, pstate), offset_of!(libc::mcontext_t, pstate), "mcontext_t.pstate");
             // The kernel's mask is 8 bytes and its pad the rest of glibc's 128: the same size.
-            same_layout!(ucontext_t, libc::ucontext_t, uc_flags, uc_link, uc_stack, uc_sigmask, uc_mcontext);
+            same_shape::<ucontext_t, libc::ucontext_t>();
+            assert_eq!(offset_of!(ucontext_t, uc_flags), offset_of!(libc::ucontext_t, uc_flags), "ucontext_t.uc_flags");
+            assert_eq!(offset_of!(ucontext_t, uc_link), offset_of!(libc::ucontext_t, uc_link), "ucontext_t.uc_link");
+            assert_eq!(offset_of!(ucontext_t, uc_stack), offset_of!(libc::ucontext_t, uc_stack), "ucontext_t.uc_stack");
+            assert_eq!(
+                offset_of!(ucontext_t, uc_sigmask),
+                offset_of!(libc::ucontext_t, uc_sigmask),
+                "ucontext_t.uc_sigmask",
+            );
+            assert_eq!(
+                offset_of!(ucontext_t, uc_mcontext),
+                offset_of!(libc::ucontext_t, uc_mcontext),
+                "ucontext_t.uc_mcontext",
+            );
         }
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         {
-            same_layout!(mcontext_t, libc::mcontext_t, gregs, fpregs);
+            same_shape::<mcontext_t, libc::mcontext_t>();
+            assert_eq!(offset_of!(mcontext_t, gregs), offset_of!(libc::mcontext_t, gregs), "mcontext_t.gregs");
+            assert_eq!(offset_of!(mcontext_t, fpregs), offset_of!(libc::mcontext_t, fpregs), "mcontext_t.fpregs");
             // The kernel's 304 bytes end at the mask; glibc's goes on (968).
-            same_offsets!(ucontext_t, libc::ucontext_t, uc_flags, uc_link, uc_stack, uc_mcontext, uc_sigmask);
+            assert_eq!(offset_of!(ucontext_t, uc_flags), offset_of!(libc::ucontext_t, uc_flags), "ucontext_t.uc_flags");
+            assert_eq!(offset_of!(ucontext_t, uc_link), offset_of!(libc::ucontext_t, uc_link), "ucontext_t.uc_link");
+            assert_eq!(offset_of!(ucontext_t, uc_stack), offset_of!(libc::ucontext_t, uc_stack), "ucontext_t.uc_stack");
+            assert_eq!(
+                offset_of!(ucontext_t, uc_mcontext),
+                offset_of!(libc::ucontext_t, uc_mcontext),
+                "ucontext_t.uc_mcontext",
+            );
+            assert_eq!(
+                offset_of!(ucontext_t, uc_sigmask),
+                offset_of!(libc::ucontext_t, uc_sigmask),
+                "ucontext_t.uc_sigmask",
+            );
         }
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         {
-            same_layout!(__darwin_arm_exception_state64, libc::__darwin_arm_exception_state64, __far, __esr, __exception);
-            same_layout!(__darwin_arm_thread_state64, libc::__darwin_arm_thread_state64, __x, __fp, __lr, __sp, __pc, __cpsr);
-            same_layout!(__darwin_arm_neon_state64, libc::__darwin_arm_neon_state64, __v, __fpsr, __fpcr);
-            same_layout!(__darwin_mcontext64, libc::__darwin_mcontext64, __es, __ss, __ns);
-            same_layout!(ucontext_t, libc::ucontext_t, uc_onstack, uc_sigmask, uc_stack, uc_link, uc_mcsize, uc_mcontext);
+            same_shape::<__darwin_arm_exception_state64, libc::__darwin_arm_exception_state64>();
+            assert_eq!(
+                offset_of!(__darwin_arm_exception_state64, __far),
+                offset_of!(libc::__darwin_arm_exception_state64, __far),
+                "__darwin_arm_exception_state64.__far",
+            );
+            assert_eq!(
+                offset_of!(__darwin_arm_exception_state64, __esr),
+                offset_of!(libc::__darwin_arm_exception_state64, __esr),
+                "__darwin_arm_exception_state64.__esr",
+            );
+            assert_eq!(
+                offset_of!(__darwin_arm_exception_state64, __exception),
+                offset_of!(libc::__darwin_arm_exception_state64, __exception),
+                "__darwin_arm_exception_state64.__exception",
+            );
+            same_shape::<__darwin_arm_thread_state64, libc::__darwin_arm_thread_state64>();
+            assert_eq!(
+                offset_of!(__darwin_arm_thread_state64, __x),
+                offset_of!(libc::__darwin_arm_thread_state64, __x),
+                "__darwin_arm_thread_state64.__x",
+            );
+            assert_eq!(
+                offset_of!(__darwin_arm_thread_state64, __fp),
+                offset_of!(libc::__darwin_arm_thread_state64, __fp),
+                "__darwin_arm_thread_state64.__fp",
+            );
+            assert_eq!(
+                offset_of!(__darwin_arm_thread_state64, __lr),
+                offset_of!(libc::__darwin_arm_thread_state64, __lr),
+                "__darwin_arm_thread_state64.__lr",
+            );
+            assert_eq!(
+                offset_of!(__darwin_arm_thread_state64, __sp),
+                offset_of!(libc::__darwin_arm_thread_state64, __sp),
+                "__darwin_arm_thread_state64.__sp",
+            );
+            assert_eq!(
+                offset_of!(__darwin_arm_thread_state64, __pc),
+                offset_of!(libc::__darwin_arm_thread_state64, __pc),
+                "__darwin_arm_thread_state64.__pc",
+            );
+            assert_eq!(
+                offset_of!(__darwin_arm_thread_state64, __cpsr),
+                offset_of!(libc::__darwin_arm_thread_state64, __cpsr),
+                "__darwin_arm_thread_state64.__cpsr",
+            );
+            same_shape::<__darwin_arm_neon_state64, libc::__darwin_arm_neon_state64>();
+            assert_eq!(
+                offset_of!(__darwin_arm_neon_state64, __v),
+                offset_of!(libc::__darwin_arm_neon_state64, __v),
+                "__darwin_arm_neon_state64.__v",
+            );
+            assert_eq!(
+                offset_of!(__darwin_arm_neon_state64, __fpsr),
+                offset_of!(libc::__darwin_arm_neon_state64, __fpsr),
+                "__darwin_arm_neon_state64.__fpsr",
+            );
+            assert_eq!(
+                offset_of!(__darwin_arm_neon_state64, __fpcr),
+                offset_of!(libc::__darwin_arm_neon_state64, __fpcr),
+                "__darwin_arm_neon_state64.__fpcr",
+            );
+            same_shape::<__darwin_mcontext64, libc::__darwin_mcontext64>();
+            assert_eq!(
+                offset_of!(__darwin_mcontext64, __es),
+                offset_of!(libc::__darwin_mcontext64, __es),
+                "__darwin_mcontext64.__es",
+            );
+            assert_eq!(
+                offset_of!(__darwin_mcontext64, __ss),
+                offset_of!(libc::__darwin_mcontext64, __ss),
+                "__darwin_mcontext64.__ss",
+            );
+            assert_eq!(
+                offset_of!(__darwin_mcontext64, __ns),
+                offset_of!(libc::__darwin_mcontext64, __ns),
+                "__darwin_mcontext64.__ns",
+            );
+            same_shape::<ucontext_t, libc::ucontext_t>();
+            assert_eq!(
+                offset_of!(ucontext_t, uc_onstack),
+                offset_of!(libc::ucontext_t, uc_onstack),
+                "ucontext_t.uc_onstack",
+            );
+            assert_eq!(
+                offset_of!(ucontext_t, uc_sigmask),
+                offset_of!(libc::ucontext_t, uc_sigmask),
+                "ucontext_t.uc_sigmask",
+            );
+            assert_eq!(offset_of!(ucontext_t, uc_stack), offset_of!(libc::ucontext_t, uc_stack), "ucontext_t.uc_stack");
+            assert_eq!(offset_of!(ucontext_t, uc_link), offset_of!(libc::ucontext_t, uc_link), "ucontext_t.uc_link");
+            assert_eq!(offset_of!(ucontext_t, uc_mcsize), offset_of!(libc::ucontext_t, uc_mcsize), "ucontext_t.uc_mcsize");
+            assert_eq!(
+                offset_of!(ucontext_t, uc_mcontext),
+                offset_of!(libc::ucontext_t, uc_mcontext),
+                "ucontext_t.uc_mcontext",
+            );
         }
     }
 
@@ -1778,14 +1992,17 @@ mod tests {
         assert_eq!(errno().raw(), 0);
     }
 
+    fn siginfo_address(handler: extern "C" fn(c_int, *mut siginfo_t, *mut c_void)) -> usize {
+        (handler as *const ()).expose_provenance()
+    }
+
     /// An action read here is the one `libc` reads, and one set here is the one it reads back.
     #[test]
     fn an_action_round_trips_through_libc() {
         extern "C" fn nothing(_: c_int, _: *mut siginfo_t, _: *mut c_void) {}
         let before = get_action(SIGUSR2).expect("a read of SIGUSR2's action");
         let mut ours = sigaction::DEFAULT;
-        let handler: extern "C" fn(c_int, *mut siginfo_t, *mut c_void) = nothing;
-        ours.sa_sigaction = (handler as *const ()).expose_provenance();
+        ours.sa_sigaction = siginfo_address(nothing);
         ours.sa_flags = SA_SIGINFO;
         // SAFETY: `nothing` is async-signal-safe and lives as long as the process.
         let was = unsafe { set_action(SIGUSR2, &ours) }.expect("SIGUSR2's action set");
@@ -1817,8 +2034,7 @@ mod tests {
         }
         let signal = private_signal(0);
         let mut ours = sigaction::DEFAULT;
-        let handler: extern "C" fn(c_int, *mut siginfo_t, *mut c_void) = mark;
-        ours.sa_sigaction = (handler as *const ()).expose_provenance();
+        ours.sa_sigaction = siginfo_address(mark);
         ours.sa_flags = SA_SIGINFO;
         // SAFETY: `mark` is async-signal-safe (one atomic store) and lives as long as the process.
         let before = unsafe { set_action(signal, &ours) }.expect("the handler set");

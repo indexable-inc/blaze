@@ -90,8 +90,8 @@ pub struct Timeval {
 const _: () = {
     assert!(size_of::<Timeval>() == 16);
     assert!(align_of::<Timeval>() == 8);
-    assert!(abi_offset!(Timeval, sec) == 0);
-    assert!(abi_offset!(Timeval, usec) == 8);
+    assert!(core::mem::offset_of!(Timeval, sec) == 0);
+    assert!(core::mem::offset_of!(Timeval, usec) == 8);
 };
 
 // ---- macOS ----
@@ -208,8 +208,8 @@ pub struct TimeValue {
 const _: () = {
     assert!(size_of::<TimeValue>() == 8);
     assert!(align_of::<TimeValue>() == 4);
-    assert!(abi_offset!(TimeValue, seconds) == 0);
-    assert!(abi_offset!(TimeValue, microseconds) == 4);
+    assert!(core::mem::offset_of!(TimeValue, seconds) == 0);
+    assert!(core::mem::offset_of!(TimeValue, microseconds) == 4);
 };
 
 #[cfg(target_os = "macos")]
@@ -309,12 +309,12 @@ pub struct Tm {
 const _: () = {
     assert!(size_of::<Tm>() == 56);
     assert!(align_of::<Tm>() == 8);
-    assert!(abi_offset!(Tm, sec) == 0);
-    assert!(abi_offset!(Tm, mday) == 12);
-    assert!(abi_offset!(Tm, year) == 20);
-    assert!(abi_offset!(Tm, isdst) == 32);
-    assert!(abi_offset!(Tm, gmtoff) == 40);
-    assert!(abi_offset!(Tm, zone) == 48);
+    assert!(core::mem::offset_of!(Tm, sec) == 0);
+    assert!(core::mem::offset_of!(Tm, mday) == 12);
+    assert!(core::mem::offset_of!(Tm, year) == 20);
+    assert!(core::mem::offset_of!(Tm, isdst) == 32);
+    assert!(core::mem::offset_of!(Tm, gmtoff) == 40);
+    assert!(core::mem::offset_of!(Tm, zone) == 48);
 };
 
 #[cfg(target_os = "macos")]

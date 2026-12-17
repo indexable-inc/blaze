@@ -114,18 +114,26 @@ pub fn dup_at_least(fd: Fd, lowest: c_int, close_on_exec: bool) -> Result<OwnedF
     owned(unsafe { raw::syscall3(nr::FCNTL, arg(fd), raw::signed(command), lowest) })
 }
 
-flag_set! {
-    /// A memfd's seals (linux/fcntl.h `F_SEAL_*`): what may no longer be done to it.
-    Seals: u32 {
-        /// `F_SEAL_SEAL`: no more seals. replaces libc::F_SEAL_SEAL.
-        SEAL = 0x0001;
-        /// `F_SEAL_SHRINK`. replaces libc::F_SEAL_SHRINK.
-        SHRINK = 0x0002;
-        /// `F_SEAL_GROW`. replaces libc::F_SEAL_GROW.
-        GROW = 0x0004;
-        /// `F_SEAL_WRITE`. replaces libc::F_SEAL_WRITE.
-        WRITE = 0x0008;
-    }
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum SealsDomain {}
+
+impl crate::flags::Domain for SealsDomain {
+    const NAME: &'static str = "Seals";
+}
+
+/// A memfd's seals (linux/fcntl.h `F_SEAL_*`): what may no longer be done to it.
+pub type Seals = crate::flags::Flags<u32, SealsDomain>;
+
+impl Seals {
+    /// `F_SEAL_SEAL`: no more seals. replaces libc::F_SEAL_SEAL.
+    pub const SEAL: Self = Self::from_bits(0x0001);
+    /// `F_SEAL_SHRINK`. replaces libc::F_SEAL_SHRINK.
+    pub const SHRINK: Self = Self::from_bits(0x0002);
+    /// `F_SEAL_GROW`. replaces libc::F_SEAL_GROW.
+    pub const GROW: Self = Self::from_bits(0x0004);
+    /// `F_SEAL_WRITE`. replaces libc::F_SEAL_WRITE.
+    pub const WRITE: Self = Self::from_bits(0x0008);
 }
 
 /// `fcntl(F_ADD_SEALS)`: `seals` added to a memfd made with [`MemfdFlags::ALLOW_SEALING`];
@@ -288,16 +296,24 @@ pub fn pwritev(fd: Fd, from: &[IoSlice<'_>], at: u64) -> Result<usize, Errno> {
 
 // ---- fallocate ----
 
-flag_set! {
-    /// `fallocate`'s mode (linux/falloc.h).
-    FallocateFlags: u32 {
-        /// `FALLOC_FL_KEEP_SIZE`: the file's length does not change. replaces
-        /// libc::FALLOC_FL_KEEP_SIZE.
-        KEEP_SIZE = 0x01;
-        /// `FALLOC_FL_PUNCH_HOLE`: the range's blocks freed, reading as zeros after; with
-        /// `KEEP_SIZE` only. replaces libc::FALLOC_FL_PUNCH_HOLE.
-        PUNCH_HOLE = 0x02;
-    }
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum FallocateFlagsDomain {}
+
+impl crate::flags::Domain for FallocateFlagsDomain {
+    const NAME: &'static str = "FallocateFlags";
+}
+
+/// `fallocate`'s mode (linux/falloc.h).
+pub type FallocateFlags = crate::flags::Flags<u32, FallocateFlagsDomain>;
+
+impl FallocateFlags {
+    /// `FALLOC_FL_KEEP_SIZE`: the file's length does not change. replaces
+    /// libc::FALLOC_FL_KEEP_SIZE.
+    pub const KEEP_SIZE: Self = Self::from_bits(0x01);
+    /// `FALLOC_FL_PUNCH_HOLE`: the range's blocks freed, reading as zeros after; with
+    /// `KEEP_SIZE` only. replaces libc::FALLOC_FL_PUNCH_HOLE.
+    pub const PUNCH_HOLE: Self = Self::from_bits(0x02);
 }
 
 /// `fallocate`: the blocks of `at..at + len` of `fd` allocated, or (with
@@ -325,19 +341,27 @@ pub fn fallocate(fd: Fd, flags: FallocateFlags, at: u64, len: u64) -> Result<(),
 
 // ---- memfd ----
 
-flag_set! {
-    /// `memfd_create`'s flags (linux/memfd.h).
-    MemfdFlags: u32 {
-        /// `MFD_CLOEXEC`. replaces libc::MFD_CLOEXEC.
-        CLOSE_ON_EXEC = 0x0001;
-        /// `MFD_ALLOW_SEALING`. replaces libc::MFD_ALLOW_SEALING.
-        ALLOW_SEALING = 0x0002;
-        /// `MFD_NOEXEC_SEAL` (Linux 6.3): non-executable memfd with `F_SEAL_EXEC`.
-        NOEXEC_SEAL = 0x0008;
-        /// `MFD_EXEC` (Linux 6.3): explicitly request an executable memfd even under
-        /// `vm.memfd_noexec = 1`.
-        EXEC = 0x0010;
-    }
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum MemfdFlagsDomain {}
+
+impl crate::flags::Domain for MemfdFlagsDomain {
+    const NAME: &'static str = "MemfdFlags";
+}
+
+/// `memfd_create`'s flags (linux/memfd.h).
+pub type MemfdFlags = crate::flags::Flags<u32, MemfdFlagsDomain>;
+
+impl MemfdFlags {
+    /// `MFD_CLOEXEC`. replaces libc::MFD_CLOEXEC.
+    pub const CLOSE_ON_EXEC: Self = Self::from_bits(0x0001);
+    /// `MFD_ALLOW_SEALING`. replaces libc::MFD_ALLOW_SEALING.
+    pub const ALLOW_SEALING: Self = Self::from_bits(0x0002);
+    /// `MFD_NOEXEC_SEAL` (Linux 6.3): non-executable memfd with `F_SEAL_EXEC`.
+    pub const NOEXEC_SEAL: Self = Self::from_bits(0x0008);
+    /// `MFD_EXEC` (Linux 6.3): explicitly request an executable memfd even under
+    /// `vm.memfd_noexec = 1`.
+    pub const EXEC: Self = Self::from_bits(0x0010);
 }
 
 /// Whether this Linux kernel and PID namespace accept [`MemfdFlags::EXEC`] (Linux 6.3+,
@@ -361,7 +385,7 @@ pub enum MemfdExec {
 #[blaze::nopanic]
 pub fn probe_memfd_exec() -> Result<MemfdExec, Errno> {
     let flags = MemfdFlags::CLOSE_ON_EXEC.with(MemfdFlags::EXEC);
-    match memfd_create(Path::new(cstr!("blaze-memfd-exec-probe")), flags) {
+    match memfd_create(Path::new(const { crate::cstr_from_nul(b"blaze-memfd-exec-probe\0") }), flags) {
         Ok(_fd) => Ok(MemfdExec::Supported),
         Err(Errno::Inval) => Ok(MemfdExec::LegacyKernel),
         Err(errno @ (Errno::Perm | Errno::Acces)) => Ok(MemfdExec::Denied(errno)),
@@ -380,16 +404,24 @@ pub fn memfd_create(name: Path<'_>, flags: MemfdFlags) -> Result<OwnedFd, Errno>
 
 // ---- mincore, msync ----
 
-flag_set! {
-    /// `msync`'s flags (asm-generic/mman-common.h).
-    MsyncFlags: u32 {
-        /// `MS_ASYNC`: the write-back is begun, not waited for. replaces libc::MS_ASYNC.
-        ASYNC = 1;
-        /// `MS_INVALIDATE`. replaces libc::MS_INVALIDATE.
-        INVALIDATE = 2;
-        /// `MS_SYNC`: the write-back is waited for. replaces libc::MS_SYNC.
-        SYNC = 4;
-    }
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum MsyncFlagsDomain {}
+
+impl crate::flags::Domain for MsyncFlagsDomain {
+    const NAME: &'static str = "MsyncFlags";
+}
+
+/// `msync`'s flags (asm-generic/mman-common.h).
+pub type MsyncFlags = crate::flags::Flags<u32, MsyncFlagsDomain>;
+
+impl MsyncFlags {
+    /// `MS_ASYNC`: the write-back is begun, not waited for. replaces libc::MS_ASYNC.
+    pub const ASYNC: Self = Self::from_bits(1);
+    /// `MS_INVALIDATE`. replaces libc::MS_INVALIDATE.
+    pub const INVALIDATE: Self = Self::from_bits(2);
+    /// `MS_SYNC`: the write-back is waited for. replaces libc::MS_SYNC.
+    pub const SYNC: Self = Self::from_bits(4);
 }
 
 /// `msync`: the dirty pages of the shared file mapping `at..at + len` written back to the

@@ -194,12 +194,18 @@ unsafe extern "C" {
     pub safe fn sysconf(name: c_int) -> c_long;
 }
 
-posix_int! {
-    /// System page size in bytes. replaces libc::_SC_PAGESIZE
-    _SC_PAGESIZE = { linux: 30, macos: 29 };
-    /// Number of processors online. replaces libc::_SC_NPROCESSORS_ONLN
-    _SC_NPROCESSORS_ONLN = { linux: 84, macos: 58 };
-}
+/// System page size in bytes. replaces libc::_SC_PAGESIZE
+#[cfg(target_os = "linux")]
+pub const _SC_PAGESIZE: c_int = 30;
+/// System page size in bytes. replaces libc::_SC_PAGESIZE
+#[cfg(target_os = "macos")]
+pub const _SC_PAGESIZE: c_int = 29;
+/// Number of processors online. replaces libc::_SC_NPROCESSORS_ONLN
+#[cfg(target_os = "linux")]
+pub const _SC_NPROCESSORS_ONLN: c_int = 84;
+/// Number of processors online. replaces libc::_SC_NPROCESSORS_ONLN
+#[cfg(target_os = "macos")]
+pub const _SC_NPROCESSORS_ONLN: c_int = 58;
 
 /// `_SC_CLK_TCK` (unistd.h): 3 on macOS.
 ///
@@ -303,8 +309,8 @@ impl utsname {
 const _: () = {
     assert!(size_of::<utsname>() == 1280);
     assert!(align_of::<utsname>() == 1);
-    assert!(abi_offset!(utsname, release) == 512);
-    assert!(abi_offset!(utsname, machine) == 1024);
+    assert!(core::mem::offset_of!(utsname, release) == 512);
+    assert!(core::mem::offset_of!(utsname, machine) == 1024);
 };
 
 #[cfg(target_os = "macos")]
@@ -380,13 +386,13 @@ impl passwd {
 const _: () = {
     assert!(size_of::<passwd>() == 48);
     assert!(align_of::<passwd>() == 8);
-    assert!(abi_offset!(passwd, pw_name) == 0);
-    assert!(abi_offset!(passwd, pw_passwd) == 8);
-    assert!(abi_offset!(passwd, pw_uid) == 16);
-    assert!(abi_offset!(passwd, pw_gid) == 20);
-    assert!(abi_offset!(passwd, pw_gecos) == 24);
-    assert!(abi_offset!(passwd, pw_dir) == 32);
-    assert!(abi_offset!(passwd, pw_shell) == 40);
+    assert!(core::mem::offset_of!(passwd, pw_name) == 0);
+    assert!(core::mem::offset_of!(passwd, pw_passwd) == 8);
+    assert!(core::mem::offset_of!(passwd, pw_uid) == 16);
+    assert!(core::mem::offset_of!(passwd, pw_gid) == 20);
+    assert!(core::mem::offset_of!(passwd, pw_gecos) == 24);
+    assert!(core::mem::offset_of!(passwd, pw_dir) == 32);
+    assert!(core::mem::offset_of!(passwd, pw_shell) == 40);
 };
 
 #[cfg(target_os = "linux")]
@@ -453,9 +459,9 @@ impl passwd {
 const _: () = {
     assert!(size_of::<passwd>() == 72);
     assert!(align_of::<passwd>() == 8);
-    assert!(abi_offset!(passwd, pw_uid) == 16);
-    assert!(abi_offset!(passwd, pw_dir) == 48);
-    assert!(abi_offset!(passwd, pw_shell) == 56);
+    assert!(core::mem::offset_of!(passwd, pw_uid) == 16);
+    assert!(core::mem::offset_of!(passwd, pw_dir) == 48);
+    assert!(core::mem::offset_of!(passwd, pw_shell) == 56);
 };
 
 #[cfg(target_os = "macos")]
@@ -513,8 +519,8 @@ pub struct rlimit {
 const _: () = {
     assert!(size_of::<rlimit>() == 16);
     assert!(align_of::<rlimit>() == 8);
-    assert!(abi_offset!(rlimit, rlim_cur) == 0);
-    assert!(abi_offset!(rlimit, rlim_max) == 8);
+    assert!(core::mem::offset_of!(rlimit, rlim_cur) == 0);
+    assert!(core::mem::offset_of!(rlimit, rlim_max) == 8);
 };
 
 /// `RLIMIT_NOFILE` (sys/resource.h): open descriptors, 7 on Linux

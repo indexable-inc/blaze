@@ -3,8 +3,8 @@
 //! live-patch sites) are named by `(index, generation)`. A handle to a freed object is
 //! detected, not dereferenced, even after its slot holds another.
 //!
-//! A [`Slab<T>`] keeps its entries in a [`RegionVec`], so it grows without moving, and its free
-//! slots on an intrusive list, newest first (warm in cache). An entry's generation is odd while
+//! A [`Slab<T>`] grows in place in a reserved [`crate::Region`]. It keeps free slots on an
+//! intrusive list, newest first (warm in cache). An entry's generation is odd while
 //! it holds a value and even while free; a slot whose generation would wrap is retired, never
 //! reused, so a stale handle can never match again.
 //!
@@ -19,7 +19,7 @@ use core::{
     mem::{self, MaybeUninit},
 };
 
-use crate::{MemError, RegionVec, Tag, error::fail};
+use crate::{MemError, Tag, error::fail, region_column::RegionColumn};
 
 /// A `T` in a [`Slab<T>`]: its slot and the generation the slot had when the value went in.
 #[repr(C)]
@@ -125,7 +125,7 @@ impl<T> Entry<T> {
 
 /// Values named by generational [`Handle`]s, for one owner.
 pub struct Slab<T> {
-    entries: RegionVec<Entry<T>>,
+    entries: RegionColumn<Entry<T>>,
     free: u32,
     len: u32,
 }
@@ -133,7 +133,8 @@ pub struct Slab<T> {
 impl<T> Slab<T> {
     /// A slab of at most `max` values for `tag`, reserving their room and committing none.
     pub fn new(max: u32, tag: Tag) -> Result<Slab<T>, MemError> {
-        Ok(Slab { entries: RegionVec::new(crate::index(max.min(NONE)), tag)?, free: NONE, len: 0 })
+        let entries = RegionColumn::new(crate::index(max.min(NONE)), tag)?;
+        Ok(Slab { entries, free: NONE, len: 0 })
     }
 
     pub fn len(&self) -> usize {
@@ -295,7 +296,7 @@ impl<T> Slab<T> {
     }
 }
 
-// RegionVec's slice drop glue continues with the remaining entries if a T panics.
+// RegionColumn's slice drop glue continues with the remaining entries if a T panics.
 impl<T> Drop for Entry<T> {
     fn drop(&mut self) {
         if mem::needs_drop::<T>() && self.occupied() {

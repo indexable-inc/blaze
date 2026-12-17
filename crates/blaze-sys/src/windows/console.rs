@@ -69,11 +69,11 @@ const _: () = {
     assert!(size_of::<COORD>() == 4 && align_of::<COORD>() == 2);
     assert!(size_of::<SMALL_RECT>() == 8 && align_of::<SMALL_RECT>() == 2);
     assert!(size_of::<CONSOLE_SCREEN_BUFFER_INFO>() == 22 && align_of::<CONSOLE_SCREEN_BUFFER_INFO>() == 2);
-    assert!(abi_offset!(CONSOLE_SCREEN_BUFFER_INFO, dwSize) == 0);
-    assert!(abi_offset!(CONSOLE_SCREEN_BUFFER_INFO, dwCursorPosition) == 4);
-    assert!(abi_offset!(CONSOLE_SCREEN_BUFFER_INFO, wAttributes) == 8);
-    assert!(abi_offset!(CONSOLE_SCREEN_BUFFER_INFO, srWindow) == 10);
-    assert!(abi_offset!(CONSOLE_SCREEN_BUFFER_INFO, dwMaximumWindowSize) == 18);
+    assert!(core::mem::offset_of!(CONSOLE_SCREEN_BUFFER_INFO, dwSize) == 0);
+    assert!(core::mem::offset_of!(CONSOLE_SCREEN_BUFFER_INFO, dwCursorPosition) == 4);
+    assert!(core::mem::offset_of!(CONSOLE_SCREEN_BUFFER_INFO, wAttributes) == 8);
+    assert!(core::mem::offset_of!(CONSOLE_SCREEN_BUFFER_INFO, srWindow) == 10);
+    assert!(core::mem::offset_of!(CONSOLE_SCREEN_BUFFER_INFO, dwMaximumWindowSize) == 18);
 };
 
 // SAFETY: these WINAPI declarations use pointer-sized HANDLE, 32-bit DWORD

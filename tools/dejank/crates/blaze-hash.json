@@ -1,5 +1,6 @@
 {
   "crate": "blaze-hash",
+  "edition_2026_11_ready": false,
   "status": "clean",
   "wave": 3,
   "last_pr": 3907,
@@ -136,6 +137,25 @@
         "crates/blaze-hash/src/shared.rs",
         "crates/blaze-hash/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H437",
+      "severity": "P2",
+      "summary": "Share compact table storage and expand iterator, hashing and set implementations. Retain FrameMap and UnmanagedMap for their workspace callers.",
+      "mechanism": "RegionVec 0→0, macro_rules! 17→0, as casts 0→0. RedundantAutoDerive covers 29 trait entries on 9 structs, including the two unit states, six option types and OccupiedError. Keep explicit Rust derives until the edition switch.",
+      "files": [
+        "crates/blaze-hash/src/blake3.rs",
+        "crates/blaze-hash/src/cap.rs",
+        "crates/blaze-hash/src/fnv.rs",
+        "crates/blaze-hash/src/frame_map.rs",
+        "crates/blaze-hash/src/hash_map.rs",
+        "crates/blaze-hash/src/hash_set.rs",
+        "crates/blaze-hash/src/lib.rs",
+        "crates/blaze-hash/src/order.rs",
+        "crates/blaze-hash/src/plain.rs",
+        "crates/blaze-hash/src/shared.rs",
+        "crates/blaze-hash/src/unmanaged_map.rs"
+      ]
     }
   ],
   "open": [
@@ -164,6 +184,7 @@
     "Stage-0, allow, alignment/capacity, narrowing-cast, and panic-free sweep (H186): 15 files hardened (3 production allows removed, 0 finite-enum wildcards, 15 alignment/capacity fixes, 19 narrowing casts, 14 expect/unreachable sites, 68 indexed accesses); zero open P0/P1 defects.",
     "H254 static audit found no broken callers of #4086, which preserved hash signatures. Replaced eight div_ceil calls and one is_none_or. Other requested Stage-0 patterns clear. Reviewed shard bounds, acquire/release publication and locking. No new ordering issue or D180/libSystem change.",
     "H269 static audit. Replaced slice chunk splits for Stage-0. Ordered maps defer index replacement until dense growth succeeds. Shared constructors guard shards through reservation. Shared writes reserve retirement storage before unlinking entries or publishing replacement tables. D180 and the 89-row libSystem ratchet unchanged. Compilation, tests and linked parity unchecked.",
-    "H313 static six-rule audit. Fold and SipHash use checked splits and array patterns. Map cleanup uses a private Stage-0 unwind guard, and shared tables use explicit pointers. Kept Index failures for absent keys or entries, capacity and allocation failures in infallible operations, and the shared shard lock stall guard. The internal_features allowance applies only to tests. No compilation or tests run."
+    "H313 static six-rule audit. Fold and SipHash use checked splits and array patterns. Map cleanup uses a private Stage-0 unwind guard, and shared tables use explicit pointers. Kept Index failures for absent keys or entries, capacity and allocation failures in infallible operations, and the shared shard lock stall guard. The internal_features allowance applies only to tests. No compilation or tests run.",
+    "H437 static source audit including tests. RegionVec 0→0, macro_rules! 17→0, as casts 0→0. RedundantAutoDerive covers 29 trait entries on 9 structs, including the two unit states, six option types and OccupiedError. Keep explicit Rust derives until the edition switch. Compilation, tests, lint execution and linked parity unchecked."
   ]
 }

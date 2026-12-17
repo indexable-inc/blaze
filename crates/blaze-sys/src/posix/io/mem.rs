@@ -103,40 +103,56 @@ pub(in crate::posix::io) mod on_macos {
         }
     }
 
-    flag_set! {
-        /// What a mapping's pages may be used for (`PROT_*`, sys/mman.h); [`Prot::NONE`]
-        /// reserves. replaces libc::PROT_NONE.
-        Prot: u32 {
-            /// `PROT_READ`. replaces libc::PROT_READ.
-            READ = 1;
-            /// `PROT_WRITE`. replaces libc::PROT_WRITE.
-            WRITE = 2;
-            /// `PROT_EXEC`. replaces libc::PROT_EXEC.
-            EXEC = 4;
-        }
+    #[doc(hidden)]
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+    pub enum ProtDomain {}
+
+    impl crate::flags::Domain for ProtDomain {
+        const NAME: &'static str = "Prot";
     }
 
-    flag_set! {
-        /// `mmap`'s flags (sys/mman.h, macOS's numbers).
-        MapFlags: u32 {
-            /// `MAP_SHARED`. replaces libc::MAP_SHARED.
-            SHARED = 0x0001;
-            /// `MAP_PRIVATE`. replaces libc::MAP_PRIVATE.
-            PRIVATE = 0x0002;
-            /// `MAP_FIXED`: at the address given, replacing what is mapped there. replaces
-            /// libc::MAP_FIXED.
-            FIXED = 0x0010;
-            /// `MAP_NORESERVE`. replaces libc::MAP_NORESERVE.
-            NO_RESERVE = 0x0040;
-            /// `MAP_NOCACHE`: pages of this mapping are not cached once unmapped.
-            /// replaces libc::MAP_NOCACHE.
-            NO_CACHE = 0x0400;
-            /// `MAP_JIT`: pages that may be made executable under the hardened runtime.
-            JIT = 0x0800;
-            /// `MAP_ANON` (`MAP_ANONYMOUS`): zero pages, of no file. replaces libc::MAP_ANON,
-            /// libc::MAP_ANONYMOUS.
-            ANONYMOUS = 0x1000;
-        }
+    /// What a mapping's pages may be used for (`PROT_*`, sys/mman.h); [`Prot::NONE`]
+    /// reserves. replaces libc::PROT_NONE.
+    pub type Prot = crate::flags::Flags<u32, ProtDomain>;
+
+    impl Prot {
+        /// `PROT_READ`. replaces libc::PROT_READ.
+        pub const READ: Self = Self::from_bits(1);
+        /// `PROT_WRITE`. replaces libc::PROT_WRITE.
+        pub const WRITE: Self = Self::from_bits(2);
+        /// `PROT_EXEC`. replaces libc::PROT_EXEC.
+        pub const EXEC: Self = Self::from_bits(4);
+    }
+
+    #[doc(hidden)]
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+    pub enum MapFlagsDomain {}
+
+    impl crate::flags::Domain for MapFlagsDomain {
+        const NAME: &'static str = "MapFlags";
+    }
+
+    /// `mmap`'s flags (sys/mman.h, macOS's numbers).
+    pub type MapFlags = crate::flags::Flags<u32, MapFlagsDomain>;
+
+    impl MapFlags {
+        /// `MAP_SHARED`. replaces libc::MAP_SHARED.
+        pub const SHARED: Self = Self::from_bits(0x0001);
+        /// `MAP_PRIVATE`. replaces libc::MAP_PRIVATE.
+        pub const PRIVATE: Self = Self::from_bits(0x0002);
+        /// `MAP_FIXED`: at the address given, replacing what is mapped there. replaces
+        /// libc::MAP_FIXED.
+        pub const FIXED: Self = Self::from_bits(0x0010);
+        /// `MAP_NORESERVE`. replaces libc::MAP_NORESERVE.
+        pub const NO_RESERVE: Self = Self::from_bits(0x0040);
+        /// `MAP_NOCACHE`: pages of this mapping are not cached once unmapped.
+        /// replaces libc::MAP_NOCACHE.
+        pub const NO_CACHE: Self = Self::from_bits(0x0400);
+        /// `MAP_JIT`: pages that may be made executable under the hardened runtime.
+        pub const JIT: Self = Self::from_bits(0x0800);
+        /// `MAP_ANON` (`MAP_ANONYMOUS`): zero pages, of no file. replaces libc::MAP_ANON,
+        /// libc::MAP_ANONYMOUS.
+        pub const ANONYMOUS: Self = Self::from_bits(0x1000);
     }
 
     /// What `madvise` tells the kernel about a range (sys/mman.h, macOS's numbers).
@@ -311,16 +327,24 @@ pub(in crate::posix::io) mod on_macos {
         super::super::said(unsafe { sys_mem::mprotect(at.as_ptr().cast(), len, prot) }).map(|_| ())
     }
 
-    flag_set! {
-        /// `msync`'s flags (sys/mman.h, macOS's numbers).
-        MsyncFlags: u32 {
-            /// `MS_ASYNC`: the write-back is begun, not waited for. replaces libc::MS_ASYNC.
-            ASYNC = 0x0001;
-            /// `MS_INVALIDATE`.
-            INVALIDATE = 0x0002;
-            /// `MS_SYNC`: the write-back is waited for.
-            SYNC = 0x0010;
-        }
+    #[doc(hidden)]
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+    pub enum MsyncFlagsDomain {}
+
+    impl crate::flags::Domain for MsyncFlagsDomain {
+        const NAME: &'static str = "MsyncFlags";
+    }
+
+    /// `msync`'s flags (sys/mman.h, macOS's numbers).
+    pub type MsyncFlags = crate::flags::Flags<u32, MsyncFlagsDomain>;
+
+    impl MsyncFlags {
+        /// `MS_ASYNC`: the write-back is begun, not waited for. replaces libc::MS_ASYNC.
+        pub const ASYNC: Self = Self::from_bits(0x0001);
+        /// `MS_INVALIDATE`.
+        pub const INVALIDATE: Self = Self::from_bits(0x0002);
+        /// `MS_SYNC`: the write-back is waited for.
+        pub const SYNC: Self = Self::from_bits(0x0010);
     }
 }
 

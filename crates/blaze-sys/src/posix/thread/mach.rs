@@ -62,10 +62,10 @@ const _: () = {
     assert!(size_of::<thread_basic_info>() == 40);
     assert!(crate::posix::proc::THREAD_BASIC_INFO_COUNT == 10);
     assert!(align_of::<thread_basic_info>() == 4);
-    assert!(abi_offset!(thread_basic_info, user_time) == 0);
-    assert!(abi_offset!(thread_basic_info, system_time) == 8);
-    assert!(abi_offset!(thread_basic_info, cpu_usage) == 16);
-    assert!(abi_offset!(thread_basic_info, run_state) == 24);
+    assert!(core::mem::offset_of!(thread_basic_info, user_time) == 0);
+    assert!(core::mem::offset_of!(thread_basic_info, system_time) == 8);
+    assert!(core::mem::offset_of!(thread_basic_info, cpu_usage) == 16);
+    assert!(core::mem::offset_of!(thread_basic_info, run_state) == 24);
 };
 
 /// `struct mach_task_basic_info` (mach/task_info.h, `#pragma pack(4)`): the task's virtual and
@@ -89,11 +89,11 @@ const _: () = {
     assert!(size_of::<mach_task_basic_info>() == 48);
     assert!(crate::posix::proc::MACH_TASK_BASIC_INFO_COUNT == 12);
     assert!(align_of::<mach_task_basic_info>() == 4);
-    assert!(abi_offset!(mach_task_basic_info, virtual_size) == 0);
-    assert!(abi_offset!(mach_task_basic_info, resident_size) == 8);
-    assert!(abi_offset!(mach_task_basic_info, resident_size_max) == 16);
-    assert!(abi_offset!(mach_task_basic_info, user_time) == 24);
-    assert!(abi_offset!(mach_task_basic_info, policy) == 40);
+    assert!(core::mem::offset_of!(mach_task_basic_info, virtual_size) == 0);
+    assert!(core::mem::offset_of!(mach_task_basic_info, resident_size) == 8);
+    assert!(core::mem::offset_of!(mach_task_basic_info, resident_size_max) == 16);
+    assert!(core::mem::offset_of!(mach_task_basic_info, user_time) == 24);
+    assert!(core::mem::offset_of!(mach_task_basic_info, policy) == 40);
 };
 
 // SAFETY: libSystem's Mach and libproc declarations use 32-bit port names, flavors
@@ -179,11 +179,11 @@ pub struct proc_taskinfo {
 const _: () = {
     assert!(size_of::<proc_taskinfo>() == 96);
     assert!(align_of::<proc_taskinfo>() == 8);
-    assert!(abi_offset!(proc_taskinfo, pti_resident_size) == 8);
-    assert!(abi_offset!(proc_taskinfo, pti_total_user) == 16);
-    assert!(abi_offset!(proc_taskinfo, pti_total_system) == 24);
-    assert!(abi_offset!(proc_taskinfo, pti_policy) == 48);
-    assert!(abi_offset!(proc_taskinfo, pti_threadnum) == 84);
+    assert!(core::mem::offset_of!(proc_taskinfo, pti_resident_size) == 8);
+    assert!(core::mem::offset_of!(proc_taskinfo, pti_total_user) == 16);
+    assert!(core::mem::offset_of!(proc_taskinfo, pti_total_system) == 24);
+    assert!(core::mem::offset_of!(proc_taskinfo, pti_policy) == 48);
+    assert!(core::mem::offset_of!(proc_taskinfo, pti_threadnum) == 84);
 };
 
 /// `struct proc_fdinfo` (sys/proc_info.h): one open descriptor of a process and its kind
@@ -201,7 +201,7 @@ pub struct proc_fdinfo {
 const _: () = {
     assert!(size_of::<proc_fdinfo>() == 8);
     assert!(align_of::<proc_fdinfo>() == 4);
-    assert!(abi_offset!(proc_fdinfo, proc_fdtype) == 4);
+    assert!(core::mem::offset_of!(proc_fdinfo, proc_fdtype) == 4);
 };
 
 /// `struct proc_fileinfo` (sys/proc_info.h): the open-file head of every `proc_pidfdinfo`
@@ -442,51 +442,51 @@ pub struct socket_fdinfo {
 // blaze-core's socket reader and lsof read.
 const _: () = {
     assert!(size_of::<proc_fileinfo>() == 24);
-    assert!(abi_offset!(proc_fileinfo, fi_offset) == 8);
-    assert!(abi_offset!(proc_fileinfo, fi_type) == 16);
+    assert!(core::mem::offset_of!(proc_fileinfo, fi_offset) == 8);
+    assert!(core::mem::offset_of!(proc_fileinfo, fi_type) == 16);
     assert!(size_of::<vinfo_stat>() == 136);
     assert!(align_of::<vinfo_stat>() == 8);
-    assert!(abi_offset!(vinfo_stat, vst_ino) == 8);
-    assert!(abi_offset!(vinfo_stat, vst_size) == 88);
-    assert!(abi_offset!(vinfo_stat, vst_qspare) == 120);
+    assert!(core::mem::offset_of!(vinfo_stat, vst_ino) == 8);
+    assert!(core::mem::offset_of!(vinfo_stat, vst_size) == 88);
+    assert!(core::mem::offset_of!(vinfo_stat, vst_qspare) == 120);
     assert!(size_of::<vnode_info>() == 152);
-    assert!(abi_offset!(vnode_info, vi_type) == 136);
-    assert!(abi_offset!(vnode_info, vi_fsid) == 144);
+    assert!(core::mem::offset_of!(vnode_info, vi_type) == 136);
+    assert!(core::mem::offset_of!(vnode_info, vi_fsid) == 144);
     assert!(size_of::<vnode_info_path>() == 1176);
-    assert!(abi_offset!(vnode_info_path, vip_path) == 152);
+    assert!(core::mem::offset_of!(vnode_info_path, vip_path) == 152);
     assert!(size_of::<vnode_fdinfowithpath>() == 1200);
-    assert!(abi_offset!(vnode_fdinfowithpath, pvip) == 24);
+    assert!(core::mem::offset_of!(vnode_fdinfowithpath, pvip) == 24);
     assert!(size_of::<sockbuf_info>() == 24);
     assert!(size_of::<in_sockinfo_v6>() == 12);
     assert!(size_of::<in_sockinfo>() == 80);
     assert!(align_of::<in_sockinfo>() == 8);
-    assert!(abi_offset!(in_sockinfo, insi_lport) == 4);
-    assert!(abi_offset!(in_sockinfo, insi_gencnt) == 8);
-    assert!(abi_offset!(in_sockinfo, insi_vflag) == 24);
-    assert!(abi_offset!(in_sockinfo, rfu_1) == 28);
-    assert!(abi_offset!(in_sockinfo, insi_faddr) == 32);
-    assert!(abi_offset!(in_sockinfo, insi_laddr) == 48);
-    assert!(abi_offset!(in_sockinfo, insi_v4_tos) == 64);
-    assert!(abi_offset!(in_sockinfo, insi_v6) == 68);
+    assert!(core::mem::offset_of!(in_sockinfo, insi_lport) == 4);
+    assert!(core::mem::offset_of!(in_sockinfo, insi_gencnt) == 8);
+    assert!(core::mem::offset_of!(in_sockinfo, insi_vflag) == 24);
+    assert!(core::mem::offset_of!(in_sockinfo, rfu_1) == 28);
+    assert!(core::mem::offset_of!(in_sockinfo, insi_faddr) == 32);
+    assert!(core::mem::offset_of!(in_sockinfo, insi_laddr) == 48);
+    assert!(core::mem::offset_of!(in_sockinfo, insi_v4_tos) == 64);
+    assert!(core::mem::offset_of!(in_sockinfo, insi_v6) == 68);
     assert!(size_of::<tcp_sockinfo>() == 120);
-    assert!(abi_offset!(tcp_sockinfo, tcpsi_ini) == 0);
-    assert!(abi_offset!(tcp_sockinfo, tcpsi_state) == 80);
-    assert!(abi_offset!(tcp_sockinfo, tcpsi_tp) == 112);
+    assert!(core::mem::offset_of!(tcp_sockinfo, tcpsi_ini) == 0);
+    assert!(core::mem::offset_of!(tcp_sockinfo, tcpsi_state) == 80);
+    assert!(core::mem::offset_of!(tcp_sockinfo, tcpsi_tp) == 112);
     assert!(size_of::<soi_proto>() == 528);
-    assert!(abi_offset!(soi_proto, pri_tcp) == 0);
+    assert!(core::mem::offset_of!(soi_proto, pri_tcp) == 0);
     assert!(size_of::<socket_info>() == 768);
-    assert!(abi_offset!(socket_info, soi_so) == 136);
-    assert!(abi_offset!(socket_info, soi_type) == 152);
-    assert!(abi_offset!(socket_info, soi_protocol) == 156);
-    assert!(abi_offset!(socket_info, soi_family) == 160);
-    assert!(abi_offset!(socket_info, soi_options) == 164);
-    assert!(abi_offset!(socket_info, soi_oobmark) == 180);
-    assert!(abi_offset!(socket_info, soi_rcv) == 184);
-    assert!(abi_offset!(socket_info, soi_snd) == 208);
-    assert!(abi_offset!(socket_info, soi_kind) == 232);
-    assert!(abi_offset!(socket_info, soi_proto) == 240);
+    assert!(core::mem::offset_of!(socket_info, soi_so) == 136);
+    assert!(core::mem::offset_of!(socket_info, soi_type) == 152);
+    assert!(core::mem::offset_of!(socket_info, soi_protocol) == 156);
+    assert!(core::mem::offset_of!(socket_info, soi_family) == 160);
+    assert!(core::mem::offset_of!(socket_info, soi_options) == 164);
+    assert!(core::mem::offset_of!(socket_info, soi_oobmark) == 180);
+    assert!(core::mem::offset_of!(socket_info, soi_rcv) == 184);
+    assert!(core::mem::offset_of!(socket_info, soi_snd) == 208);
+    assert!(core::mem::offset_of!(socket_info, soi_kind) == 232);
+    assert!(core::mem::offset_of!(socket_info, soi_proto) == 240);
     assert!(size_of::<socket_fdinfo>() == 792);
-    assert!(abi_offset!(socket_fdinfo, psi) == 24);
+    assert!(core::mem::offset_of!(socket_fdinfo, psi) == 24);
 };
 
 /// How many [`proc_fdinfo`] entries to hold process `pid`'s descriptor list now:

@@ -71,66 +71,82 @@ pub(super) fn owned(result: usize) -> Result<OwnedFd, Errno> {
 /// drivers, which still take whole paths; bstd has no current directory.
 pub const CWD: Fd = Fd::new(-100);
 
-flag_set! {
-    /// `open`'s flags. `O_DIRECTORY`, `O_NOFOLLOW`, `O_DIRECT` and `O_LARGEFILE` differ
-    /// between x86-64 and aarch64; the rest are the same.
-    OpenFlags: u32 {
-        /// `O_RDONLY`.
-        READ = 0;
-        /// `O_WRONLY`.
-        WRITE = 1;
-        /// `O_RDWR`.
-        READ_WRITE = 2;
-        /// `O_CREAT`.
-        CREATE = 0o100;
-        /// `O_EXCL`.
-        EXCLUSIVE = 0o200;
-        /// `O_NOCTTY`.
-        NO_CONTROLLING_TTY = 0o400;
-        /// `O_TRUNC`.
-        TRUNCATE = 0o1000;
-        /// `O_APPEND`.
-        APPEND = 0o2000;
-        /// `O_NONBLOCK`.
-        NONBLOCK = 0o4000;
-        /// `O_DSYNC`.
-        DATA_SYNC = 0o10000;
-        /// `O_DIRECT`.
-        DIRECT = if cfg!(target_arch = "aarch64") { 0o200000 } else { 0o40000 };
-        /// `O_DIRECTORY`.
-        DIRECTORY = if cfg!(target_arch = "aarch64") { 0o40000 } else { 0o200000 };
-        /// `O_NOFOLLOW`.
-        NO_FOLLOW = if cfg!(target_arch = "aarch64") { 0o100000 } else { 0o400000 };
-        /// `O_NOATIME`.
-        NO_ACCESS_TIME = 0o1000000;
-        /// `O_CLOEXEC`.
-        CLOSE_ON_EXEC = 0o2000000;
-        /// `O_PATH`.
-        PATH = 0o10000000;
-    }
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum OpenFlagsDomain {}
+
+impl crate::flags::Domain for OpenFlagsDomain {
+    const NAME: &'static str = "OpenFlags";
 }
 
-flag_set! {
-    /// `openat2`'s `resolve` flags.
-    /// replaces libc::RESOLVE_NO_XDEV (blaze_sys::linux::Resolve::NO_XDEV)
-    /// replaces libc::RESOLVE_NO_MAGICLINKS (blaze_sys::linux::Resolve::NO_MAGICLINKS)
-    /// replaces libc::RESOLVE_NO_SYMLINKS (blaze_sys::linux::Resolve::NO_SYMLINKS)
-    /// replaces libc::RESOLVE_BENEATH (blaze_sys::linux::Resolve::BENEATH)
-    /// replaces libc::RESOLVE_IN_ROOT (blaze_sys::linux::Resolve::IN_ROOT)
-    Resolve: u64 {
-        /// `RESOLVE_NO_XDEV`.
-        NO_XDEV = 0x01;
-        /// `RESOLVE_NO_MAGICLINKS`.
-        NO_MAGICLINKS = 0x02;
-        /// `RESOLVE_NO_SYMLINKS`.
-        NO_SYMLINKS = 0x04;
-        /// `RESOLVE_BENEATH`.
-        BENEATH = 0x08;
-        /// `RESOLVE_IN_ROOT`.
-        IN_ROOT = 0x10;
-        /// `RESOLVE_CACHED`.
-        CACHED = 0x20;
-    }
+/// `open`'s flags. `O_DIRECTORY`, `O_NOFOLLOW`, `O_DIRECT` and `O_LARGEFILE` differ
+/// between x86-64 and aarch64; the rest are the same.
+pub type OpenFlags = crate::flags::Flags<u32, OpenFlagsDomain>;
+
+impl OpenFlags {
+    /// `O_RDONLY`.
+    pub const READ: Self = Self::from_bits(0);
+    /// `O_WRONLY`.
+    pub const WRITE: Self = Self::from_bits(1);
+    /// `O_RDWR`.
+    pub const READ_WRITE: Self = Self::from_bits(2);
+    /// `O_CREAT`.
+    pub const CREATE: Self = Self::from_bits(0o100);
+    /// `O_EXCL`.
+    pub const EXCLUSIVE: Self = Self::from_bits(0o200);
+    /// `O_NOCTTY`.
+    pub const NO_CONTROLLING_TTY: Self = Self::from_bits(0o400);
+    /// `O_TRUNC`.
+    pub const TRUNCATE: Self = Self::from_bits(0o1000);
+    /// `O_APPEND`.
+    pub const APPEND: Self = Self::from_bits(0o2000);
+    /// `O_NONBLOCK`.
+    pub const NONBLOCK: Self = Self::from_bits(0o4000);
+    /// `O_DSYNC`.
+    pub const DATA_SYNC: Self = Self::from_bits(0o10000);
+    /// `O_DIRECT`.
+    pub const DIRECT: Self = Self::from_bits(if cfg!(target_arch = "aarch64") { 0o200000 } else { 0o40000 });
+    /// `O_DIRECTORY`.
+    pub const DIRECTORY: Self = Self::from_bits(if cfg!(target_arch = "aarch64") { 0o40000 } else { 0o200000 });
+    /// `O_NOFOLLOW`.
+    pub const NO_FOLLOW: Self = Self::from_bits(if cfg!(target_arch = "aarch64") { 0o100000 } else { 0o400000 });
+    /// `O_NOATIME`.
+    pub const NO_ACCESS_TIME: Self = Self::from_bits(0o1000000);
+    /// `O_CLOEXEC`.
+    pub const CLOSE_ON_EXEC: Self = Self::from_bits(0o2000000);
+    /// `O_PATH`.
+    pub const PATH: Self = Self::from_bits(0o10000000);
+}
+
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum ResolveDomain {}
+
+impl crate::flags::Domain for ResolveDomain {
+    const NAME: &'static str = "Resolve";
+}
+
+/// `openat2`'s `resolve` flags.
+/// replaces libc::RESOLVE_NO_XDEV (blaze_sys::linux::Resolve::NO_XDEV)
+/// replaces libc::RESOLVE_NO_MAGICLINKS (blaze_sys::linux::Resolve::NO_MAGICLINKS)
+/// replaces libc::RESOLVE_NO_SYMLINKS (blaze_sys::linux::Resolve::NO_SYMLINKS)
+/// replaces libc::RESOLVE_BENEATH (blaze_sys::linux::Resolve::BENEATH)
+/// replaces libc::RESOLVE_IN_ROOT (blaze_sys::linux::Resolve::IN_ROOT)
+pub type Resolve = crate::flags::Flags<u64, ResolveDomain>;
+
+impl Resolve {
+    /// `RESOLVE_NO_XDEV`.
+    pub const NO_XDEV: Self = Self::from_bits(0x01);
+    /// `RESOLVE_NO_MAGICLINKS`.
+    pub const NO_MAGICLINKS: Self = Self::from_bits(0x02);
+    /// `RESOLVE_NO_SYMLINKS`.
+    pub const NO_SYMLINKS: Self = Self::from_bits(0x04);
+    /// `RESOLVE_BENEATH`.
+    pub const BENEATH: Self = Self::from_bits(0x08);
+    /// `RESOLVE_IN_ROOT`.
+    pub const IN_ROOT: Self = Self::from_bits(0x10);
+    /// `RESOLVE_CACHED`.
+    pub const CACHED: Self = Self::from_bits(0x20);
 }
 
 /// `struct open_how`, `openat2`'s argument.
@@ -386,20 +402,28 @@ pub fn copy_file_range(from: Fd, from_at: u64, to: Fd, to_at: u64, len: u64) -> 
     })
 }
 
-flag_set! {
-    /// `sync_file_range`'s flags.
-    /// replaces libc::SYNC_FILE_RANGE_WAIT_BEFORE (blaze_sys::linux::SyncRange::WAIT_BEFORE)
-    /// replaces libc::SYNC_FILE_RANGE_WRITE (blaze_sys::linux::SyncRange::WRITE)
-    /// replaces libc::SYNC_FILE_RANGE_WAIT_AFTER (blaze_sys::linux::SyncRange::WAIT_AFTER)
-    SyncRange: u32 {
-        /// `SYNC_FILE_RANGE_WAIT_BEFORE`.
-        WAIT_BEFORE = 1;
-        /// `SYNC_FILE_RANGE_WRITE`: begin writeback of the range's dirty pages; waits for
-        /// nothing.
-        WRITE = 2;
-        /// `SYNC_FILE_RANGE_WAIT_AFTER`.
-        WAIT_AFTER = 4;
-    }
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum SyncRangeDomain {}
+
+impl crate::flags::Domain for SyncRangeDomain {
+    const NAME: &'static str = "SyncRange";
+}
+
+/// `sync_file_range`'s flags.
+/// replaces libc::SYNC_FILE_RANGE_WAIT_BEFORE (blaze_sys::linux::SyncRange::WAIT_BEFORE)
+/// replaces libc::SYNC_FILE_RANGE_WRITE (blaze_sys::linux::SyncRange::WRITE)
+/// replaces libc::SYNC_FILE_RANGE_WAIT_AFTER (blaze_sys::linux::SyncRange::WAIT_AFTER)
+pub type SyncRange = crate::flags::Flags<u32, SyncRangeDomain>;
+
+impl SyncRange {
+    /// `SYNC_FILE_RANGE_WAIT_BEFORE`.
+    pub const WAIT_BEFORE: Self = Self::from_bits(1);
+    /// `SYNC_FILE_RANGE_WRITE`: begin writeback of the range's dirty pages; waits for
+    /// nothing.
+    pub const WRITE: Self = Self::from_bits(2);
+    /// `SYNC_FILE_RANGE_WAIT_AFTER`.
+    pub const WAIT_AFTER: Self = Self::from_bits(4);
 }
 
 /// `sync_file_range`: writeback of `len` bytes from `at` (to the end for 0) begun or waited
@@ -426,16 +450,24 @@ pub fn ftruncate(fd: Fd, len: u64) -> Result<(), Errno> {
     raw::check(unsafe { raw::syscall2(nr::FTRUNCATE, arg(fd), raw::word(len)) }).map(|_| ())
 }
 
-flag_set! {
-    /// `renameat2`'s flags.
-    /// replaces libc::RENAME_NOREPLACE (blaze_sys::linux::RenameFlags::NO_REPLACE)
-    /// replaces libc::RENAME_EXCHANGE (blaze_sys::linux::RenameFlags::EXCHANGE)
-    RenameFlags: u32 {
-        /// `RENAME_NOREPLACE`: fail with [`Errno::Exist`] where the new name is taken.
-        NO_REPLACE = 1;
-        /// `RENAME_EXCHANGE`: swap the two names.
-        EXCHANGE = 2;
-    }
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum RenameFlagsDomain {}
+
+impl crate::flags::Domain for RenameFlagsDomain {
+    const NAME: &'static str = "RenameFlags";
+}
+
+/// `renameat2`'s flags.
+/// replaces libc::RENAME_NOREPLACE (blaze_sys::linux::RenameFlags::NO_REPLACE)
+/// replaces libc::RENAME_EXCHANGE (blaze_sys::linux::RenameFlags::EXCHANGE)
+pub type RenameFlags = crate::flags::Flags<u32, RenameFlagsDomain>;
+
+impl RenameFlags {
+    /// `RENAME_NOREPLACE`: fail with [`Errno::Exist`] where the new name is taken.
+    pub const NO_REPLACE: Self = Self::from_bits(1);
+    /// `RENAME_EXCHANGE`: swap the two names.
+    pub const EXCHANGE: Self = Self::from_bits(2);
 }
 
 /// `renameat2`: the name `from` (in `from_dir`) made the name `to` (in `to_dir`), replacing
@@ -547,9 +579,9 @@ pub struct FileHandle {
 const _: () = {
     assert!(size_of::<FileHandle>() == 8 + MAX_HANDLE_SZ);
     assert!(align_of::<FileHandle>() == 4);
-    assert!(abi_offset!(FileHandle, handle_bytes) == 0);
-    assert!(abi_offset!(FileHandle, handle_type) == 4);
-    assert!(abi_offset!(FileHandle, f_handle) == 8);
+    assert!(core::mem::offset_of!(FileHandle, handle_bytes) == 0);
+    assert!(core::mem::offset_of!(FileHandle, handle_type) == 4);
+    assert!(core::mem::offset_of!(FileHandle, f_handle) == 8);
 };
 
 impl FileHandle {
@@ -695,52 +727,68 @@ pub fn mkdirat(dir: Fd, path: Path<'_>, mode: u32) -> Result<(), Errno> {
     .map(|_| ())
 }
 
-flag_set! {
-    /// The `AT_*` flags of the calls on a name beneath a descriptor: `statx`, `linkat`,
-    /// `utimensat`, `execveat`. Each call's doc says which it takes.
-    /// replaces libc::AT_EMPTY_PATH (blaze_sys::linux::AtFlags::EMPTY_PATH, with blaze_sys::Path::EMPTY; Linux only)
-    AtFlags: u32 {
-        /// `AT_SYMLINK_NOFOLLOW`: a symbolic link itself, not what it names.
-        NO_FOLLOW = 0x100;
-        /// `AT_SYMLINK_FOLLOW`: `linkat` links what a symbolic link names, not the link.
-        FOLLOW = 0x400;
-        /// `AT_EMPTY_PATH`: with [`Path::EMPTY`], the descriptor itself.
-        EMPTY_PATH = 0x1000;
-    }
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum AtFlagsDomain {}
+
+impl crate::flags::Domain for AtFlagsDomain {
+    const NAME: &'static str = "AtFlags";
 }
 
-flag_set! {
-    /// Which fields a `statx` asks for, and which the kernel filled.
-    /// replaces libc::STATX_INO (blaze_sys::linux::StatxMask::INO)
-    /// replaces libc::STATX_SIZE (blaze_sys::linux::StatxMask::SIZE)
-    /// replaces libc::STATX_MTIME (blaze_sys::linux::StatxMask::MTIME)
-    /// replaces libc::STATX_CTIME (blaze_sys::linux::StatxMask::CTIME)
-    /// replaces libc::STATX_BTIME (blaze_sys::linux::StatxMask::BTIME)
-    /// replaces libc::STATX_BASIC_STATS (blaze_sys::linux::StatxMask::BASIC)
-    StatxMask: u32 {
-        /// `STATX_TYPE`.
-        TYPE = 0x001;
-        /// `STATX_MODE`.
-        MODE = 0x002;
-        /// `STATX_NLINK`.
-        NLINK = 0x004;
-        /// `STATX_INO`.
-        INO = 0x100;
-        /// `STATX_SIZE`.
-        SIZE = 0x200;
-        /// `STATX_MTIME`.
-        MTIME = 0x040;
-        /// `STATX_CTIME`.
-        CTIME = 0x080;
-        /// `STATX_BASIC_STATS`: what `stat` gives.
-        BASIC = 0x7ff;
-        /// `STATX_MNT_ID`: the mount's id. replaces libc::STATX_MNT_ID
-        MNT_ID = 0x1000;
-        /// `STATX_WRITE_ATOMIC` (6.11): the atomic-write bounds. replaces libc::STATX_WRITE_ATOMIC
-        WRITE_ATOMIC = 0x10000;
-        /// `STATX_BTIME`.
-        BTIME = 0x800;
-    }
+/// The `AT_*` flags of the calls on a name beneath a descriptor: `statx`, `linkat`,
+/// `utimensat`, `execveat`. Each call's doc says which it takes.
+/// replaces libc::AT_EMPTY_PATH (blaze_sys::linux::AtFlags::EMPTY_PATH, with blaze_sys::Path::EMPTY; Linux only)
+pub type AtFlags = crate::flags::Flags<u32, AtFlagsDomain>;
+
+impl AtFlags {
+    /// `AT_SYMLINK_NOFOLLOW`: a symbolic link itself, not what it names.
+    pub const NO_FOLLOW: Self = Self::from_bits(0x100);
+    /// `AT_SYMLINK_FOLLOW`: `linkat` links what a symbolic link names, not the link.
+    pub const FOLLOW: Self = Self::from_bits(0x400);
+    /// `AT_EMPTY_PATH`: with [`Path::EMPTY`], the descriptor itself.
+    pub const EMPTY_PATH: Self = Self::from_bits(0x1000);
+}
+
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum StatxMaskDomain {}
+
+impl crate::flags::Domain for StatxMaskDomain {
+    const NAME: &'static str = "StatxMask";
+}
+
+/// Which fields a `statx` asks for, and which the kernel filled.
+/// replaces libc::STATX_INO (blaze_sys::linux::StatxMask::INO)
+/// replaces libc::STATX_SIZE (blaze_sys::linux::StatxMask::SIZE)
+/// replaces libc::STATX_MTIME (blaze_sys::linux::StatxMask::MTIME)
+/// replaces libc::STATX_CTIME (blaze_sys::linux::StatxMask::CTIME)
+/// replaces libc::STATX_BTIME (blaze_sys::linux::StatxMask::BTIME)
+/// replaces libc::STATX_BASIC_STATS (blaze_sys::linux::StatxMask::BASIC)
+pub type StatxMask = crate::flags::Flags<u32, StatxMaskDomain>;
+
+impl StatxMask {
+    /// `STATX_TYPE`.
+    pub const TYPE: Self = Self::from_bits(0x001);
+    /// `STATX_MODE`.
+    pub const MODE: Self = Self::from_bits(0x002);
+    /// `STATX_NLINK`.
+    pub const NLINK: Self = Self::from_bits(0x004);
+    /// `STATX_INO`.
+    pub const INO: Self = Self::from_bits(0x100);
+    /// `STATX_SIZE`.
+    pub const SIZE: Self = Self::from_bits(0x200);
+    /// `STATX_MTIME`.
+    pub const MTIME: Self = Self::from_bits(0x040);
+    /// `STATX_CTIME`.
+    pub const CTIME: Self = Self::from_bits(0x080);
+    /// `STATX_BASIC_STATS`: what `stat` gives.
+    pub const BASIC: Self = Self::from_bits(0x7ff);
+    /// `STATX_MNT_ID`: the mount's id. replaces libc::STATX_MNT_ID
+    pub const MNT_ID: Self = Self::from_bits(0x1000);
+    /// `STATX_WRITE_ATOMIC` (6.11): the atomic-write bounds. replaces libc::STATX_WRITE_ATOMIC
+    pub const WRITE_ATOMIC: Self = Self::from_bits(0x10000);
+    /// `STATX_BTIME`.
+    pub const BTIME: Self = Self::from_bits(0x800);
 }
 
 /// `struct statx_timestamp`.
@@ -822,11 +870,11 @@ pub struct Statx {
 // 0xa8..0xb4 after `stx_subvol` at 0xa0.
 const _: () = {
     assert!(size_of::<Statx>() == 256);
-    assert!(abi_offset!(Statx, mnt_id) == 0x90);
-    assert!(abi_offset!(Statx, subvol) == 0xa0);
-    assert!(abi_offset!(Statx, atomic_write_unit_min) == 0xa8);
-    assert!(abi_offset!(Statx, atomic_write_unit_max) == 0xac);
-    assert!(abi_offset!(Statx, atomic_write_segments_max) == 0xb0);
+    assert!(core::mem::offset_of!(Statx, mnt_id) == 0x90);
+    assert!(core::mem::offset_of!(Statx, subvol) == 0xa0);
+    assert!(core::mem::offset_of!(Statx, atomic_write_unit_min) == 0xa8);
+    assert!(core::mem::offset_of!(Statx, atomic_write_unit_max) == 0xac);
+    assert!(core::mem::offset_of!(Statx, atomic_write_segments_max) == 0xb0);
 };
 
 impl StatxTime {
@@ -1096,14 +1144,22 @@ pub fn ficlonerange(to: Fd, range: &CloneRange) -> Result<(), Errno> {
     .map(|_| ())
 }
 
-flag_set! {
-    /// `pipe2`'s flags.
-    PipeFlags: u32 {
-        /// `O_NONBLOCK`.
-        NONBLOCK = 0o4000;
-        /// `O_CLOEXEC`.
-        CLOSE_ON_EXEC = 0o2000000;
-    }
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum PipeFlagsDomain {}
+
+impl crate::flags::Domain for PipeFlagsDomain {
+    const NAME: &'static str = "PipeFlags";
+}
+
+/// `pipe2`'s flags.
+pub type PipeFlags = crate::flags::Flags<u32, PipeFlagsDomain>;
+
+impl PipeFlags {
+    /// `O_NONBLOCK`.
+    pub const NONBLOCK: Self = Self::from_bits(0o4000);
+    /// `O_CLOEXEC`.
+    pub const CLOSE_ON_EXEC: Self = Self::from_bits(0o2000000);
 }
 
 /// `pipe2`: a pipe's read end and write end. Used by the stop pipes of the accept and watch
@@ -1125,16 +1181,24 @@ pub fn pipe2(flags: PipeFlags) -> Result<(OwnedFd, OwnedFd), Errno> {
     Ok((OwnedFd(read), OwnedFd(write)))
 }
 
-flag_set! {
-    /// `eventfd2`'s flags.
-    EventFlags: u32 {
-        /// `EFD_SEMAPHORE`.
-        SEMAPHORE = 1;
-        /// `EFD_NONBLOCK`.
-        NONBLOCK = 0o4000;
-        /// `EFD_CLOEXEC`.
-        CLOSE_ON_EXEC = 0o2000000;
-    }
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum EventFlagsDomain {}
+
+impl crate::flags::Domain for EventFlagsDomain {
+    const NAME: &'static str = "EventFlags";
+}
+
+/// `eventfd2`'s flags.
+pub type EventFlags = crate::flags::Flags<u32, EventFlagsDomain>;
+
+impl EventFlags {
+    /// `EFD_SEMAPHORE`.
+    pub const SEMAPHORE: Self = Self::from_bits(1);
+    /// `EFD_NONBLOCK`.
+    pub const NONBLOCK: Self = Self::from_bits(0o4000);
+    /// `EFD_CLOEXEC`.
+    pub const CLOSE_ON_EXEC: Self = Self::from_bits(0o2000000);
 }
 
 /// `eventfd2`: a counter that polls readable while it is not zero, starting at `initial`.
@@ -1146,12 +1210,20 @@ pub fn eventfd2(initial: u32, flags: EventFlags) -> Result<OwnedFd, Errno> {
     owned(unsafe { raw::syscall2(nr::EVENTFD2, raw::unsigned(initial), raw::unsigned(flags.bits())) })
 }
 
-flag_set! {
-    /// `getrandom`'s flags.
-    RandomFlags: u32 {
-        /// `GRND_NONBLOCK`: [`Errno::Again`] where the pool is not yet seeded, no wait.
-        NONBLOCK = 1;
-    }
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum RandomFlagsDomain {}
+
+impl crate::flags::Domain for RandomFlagsDomain {
+    const NAME: &'static str = "RandomFlags";
+}
+
+/// `getrandom`'s flags.
+pub type RandomFlags = crate::flags::Flags<u32, RandomFlagsDomain>;
+
+impl RandomFlags {
+    /// `GRND_NONBLOCK`: [`Errno::Again`] where the pool is not yet seeded, no wait.
+    pub const NONBLOCK: Self = Self::from_bits(1);
 }
 
 /// `getrandom`: up to `into.len()` bytes from the kernel's generator; a request of 256 bytes
@@ -1365,22 +1437,30 @@ pub fn fstatfs(fd: Fd) -> Result<Statfs, Errno> {
     Ok(stat)
 }
 
-flag_set! {
-    /// `flock`'s operation: one of `SHARED`, `EXCLUSIVE` or `UNLOCK`, and `NONBLOCK` beside it.
-    /// replaces libc::LOCK_SH (blaze_sys::linux::LockOp::SHARED; Linux only, macOS has no flock item yet)
-    /// replaces libc::LOCK_EX (blaze_sys::linux::LockOp::EXCLUSIVE; Linux only)
-    /// replaces libc::LOCK_NB (blaze_sys::linux::LockOp::NONBLOCK; Linux only)
-    /// replaces libc::LOCK_UN (blaze_sys::linux::LockOp::UNLOCK; Linux only)
-    LockOp: u32 {
-        /// `LOCK_SH`.
-        SHARED = 1;
-        /// `LOCK_EX`.
-        EXCLUSIVE = 2;
-        /// `LOCK_NB`: [`Errno::Again`] where another holds the lock, no wait.
-        NONBLOCK = 4;
-        /// `LOCK_UN`.
-        UNLOCK = 8;
-    }
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum LockOpDomain {}
+
+impl crate::flags::Domain for LockOpDomain {
+    const NAME: &'static str = "LockOp";
+}
+
+/// `flock`'s operation: one of `SHARED`, `EXCLUSIVE` or `UNLOCK`, and `NONBLOCK` beside it.
+/// replaces libc::LOCK_SH (blaze_sys::linux::LockOp::SHARED; Linux only, macOS has no flock item yet)
+/// replaces libc::LOCK_EX (blaze_sys::linux::LockOp::EXCLUSIVE; Linux only)
+/// replaces libc::LOCK_NB (blaze_sys::linux::LockOp::NONBLOCK; Linux only)
+/// replaces libc::LOCK_UN (blaze_sys::linux::LockOp::UNLOCK; Linux only)
+pub type LockOp = crate::flags::Flags<u32, LockOpDomain>;
+
+impl LockOp {
+    /// `LOCK_SH`.
+    pub const SHARED: Self = Self::from_bits(1);
+    /// `LOCK_EX`.
+    pub const EXCLUSIVE: Self = Self::from_bits(2);
+    /// `LOCK_NB`: [`Errno::Again`] where another holds the lock, no wait.
+    pub const NONBLOCK: Self = Self::from_bits(4);
+    /// `LOCK_UN`.
+    pub const UNLOCK: Self = Self::from_bits(8);
 }
 
 /// `flock`: the advisory lock on the open file `fd` taken or dropped. Without

@@ -82,10 +82,10 @@ const _: () = {
             && align_of::<JOBOBJECT_BASIC_UI_RESTRICTIONS>() == 4
     );
     assert!(size_of::<SECURITY_CAPABILITIES>() == 24 && align_of::<SECURITY_CAPABILITIES>() == 8);
-    assert!(abi_offset!(SECURITY_CAPABILITIES, AppContainerSid) == 0);
-    assert!(abi_offset!(SECURITY_CAPABILITIES, Capabilities) == 8);
-    assert!(abi_offset!(SECURITY_CAPABILITIES, CapabilityCount) == 16);
-    assert!(abi_offset!(SECURITY_CAPABILITIES, Reserved) == 20);
+    assert!(core::mem::offset_of!(SECURITY_CAPABILITIES, AppContainerSid) == 0);
+    assert!(core::mem::offset_of!(SECURITY_CAPABILITIES, Capabilities) == 8);
+    assert!(core::mem::offset_of!(SECURITY_CAPABILITIES, CapabilityCount) == 16);
+    assert!(core::mem::offset_of!(SECURITY_CAPABILITIES, Reserved) == 20);
 };
 
 /// `HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS)` (`0x800700B7`): returned by

@@ -98,21 +98,21 @@ pub struct stat {
 const _: () = {
     assert!(size_of::<stat>() == 144);
     assert!(align_of::<stat>() == 8);
-    assert!(abi_offset!(stat, st_dev) == 0);
-    assert!(abi_offset!(stat, st_mode) == 4);
-    assert!(abi_offset!(stat, st_nlink) == 6);
-    assert!(abi_offset!(stat, st_ino) == 8);
-    assert!(abi_offset!(stat, st_uid) == 16);
-    assert!(abi_offset!(stat, st_gid) == 20);
-    assert!(abi_offset!(stat, st_rdev) == 24);
-    assert!(abi_offset!(stat, st_atime) == 32);
-    assert!(abi_offset!(stat, st_mtime) == 48);
-    assert!(abi_offset!(stat, st_mtime_nsec) == 56);
-    assert!(abi_offset!(stat, st_ctime) == 64);
-    assert!(abi_offset!(stat, st_size) == 96);
-    assert!(abi_offset!(stat, st_blocks) == 104);
-    assert!(abi_offset!(stat, st_blksize) == 112);
-    assert!(abi_offset!(stat, st_flags) == 116);
+    assert!(core::mem::offset_of!(stat, st_dev) == 0);
+    assert!(core::mem::offset_of!(stat, st_mode) == 4);
+    assert!(core::mem::offset_of!(stat, st_nlink) == 6);
+    assert!(core::mem::offset_of!(stat, st_ino) == 8);
+    assert!(core::mem::offset_of!(stat, st_uid) == 16);
+    assert!(core::mem::offset_of!(stat, st_gid) == 20);
+    assert!(core::mem::offset_of!(stat, st_rdev) == 24);
+    assert!(core::mem::offset_of!(stat, st_atime) == 32);
+    assert!(core::mem::offset_of!(stat, st_mtime) == 48);
+    assert!(core::mem::offset_of!(stat, st_mtime_nsec) == 56);
+    assert!(core::mem::offset_of!(stat, st_ctime) == 64);
+    assert!(core::mem::offset_of!(stat, st_size) == 96);
+    assert!(core::mem::offset_of!(stat, st_blocks) == 104);
+    assert!(core::mem::offset_of!(stat, st_blksize) == 112);
+    assert!(core::mem::offset_of!(stat, st_flags) == 116);
 };
 
 #[cfg(target_os = "macos")]
@@ -564,29 +564,51 @@ pub fn rename_at(from_dir: Fd, from: Path<'_>, to_dir: Fd, to: Path<'_>) -> Resu
 }
 
 #[cfg(target_os = "macos")]
-flag_set! {
-    /// Flags for [`rename_at_ex`] (`sys/stdio.h`, macOS `RENAME_*`).
-    RenameFlags: u32 {
-        /// `RENAME_SECLUDE`: keep the destination secluded during replacement.
-        SECLUDE = 0x0001;
-        /// `RENAME_SWAP`: atomically swap the two names. replaces libc::RENAME_SWAP.
-        SWAP = 0x0002;
-        /// `RENAME_EXCL`: fail with [`Errno::Exist`] if the destination name already exists.
-        /// replaces libc::RENAME_EXCL.
-        EXCL = 0x0004;
-    }
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum RenameFlagsDomain {}
+
+#[cfg(target_os = "macos")]
+impl crate::flags::Domain for RenameFlagsDomain {
+    const NAME: &'static str = "RenameFlags";
+}
+
+#[cfg(target_os = "macos")]
+/// Flags for [`rename_at_ex`] (`sys/stdio.h`, macOS `RENAME_*`).
+pub type RenameFlags = crate::flags::Flags<u32, RenameFlagsDomain>;
+
+#[cfg(target_os = "macos")]
+impl RenameFlags {
+    /// `RENAME_SECLUDE`: keep the destination secluded during replacement.
+    pub const SECLUDE: Self = Self::from_bits(0x0001);
+    /// `RENAME_SWAP`: atomically swap the two names. replaces libc::RENAME_SWAP.
+    pub const SWAP: Self = Self::from_bits(0x0002);
+    /// `RENAME_EXCL`: fail with [`Errno::Exist`] if the destination name already exists.
+    /// replaces libc::RENAME_EXCL.
+    pub const EXCL: Self = Self::from_bits(0x0004);
 }
 
 #[cfg(target_os = "linux")]
-flag_set! {
-    /// Flags for [`rename_at_ex`] (`linux/fs.h`, Linux `RENAME_*`).
-    RenameFlags: u32 {
-        /// `RENAME_NOREPLACE`: fail with [`Errno::Exist`] if the destination name already exists.
-        /// replaces libc::RENAME_NOREPLACE.
-        EXCL = crate::linux::RenameFlags::NO_REPLACE.bits();
-        /// `RENAME_EXCHANGE`: atomically swap the two names. replaces libc::RENAME_EXCHANGE.
-        SWAP = crate::linux::RenameFlags::EXCHANGE.bits();
-    }
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum RenameFlagsDomain {}
+
+#[cfg(target_os = "linux")]
+impl crate::flags::Domain for RenameFlagsDomain {
+    const NAME: &'static str = "RenameFlags";
+}
+
+#[cfg(target_os = "linux")]
+/// Flags for [`rename_at_ex`] (`linux/fs.h`, Linux `RENAME_*`).
+pub type RenameFlags = crate::flags::Flags<u32, RenameFlagsDomain>;
+
+#[cfg(target_os = "linux")]
+impl RenameFlags {
+    /// `RENAME_NOREPLACE`: fail with [`Errno::Exist`] if the destination name already exists.
+    /// replaces libc::RENAME_NOREPLACE.
+    pub const EXCL: Self = Self::from_bits(crate::linux::RenameFlags::NO_REPLACE.bits());
+    /// `RENAME_EXCHANGE`: atomically swap the two names. replaces libc::RENAME_EXCHANGE.
+    pub const SWAP: Self = Self::from_bits(crate::linux::RenameFlags::EXCHANGE.bits());
 }
 
 /// Atomic rename with flags: `renameatx_np` on macOS (through the cold table), `renameat2` on
@@ -700,17 +722,17 @@ pub struct statfs {
 const _: () = {
     assert!(size_of::<statfs>() == 2168);
     assert!(align_of::<statfs>() == 8);
-    assert!(abi_offset!(statfs, f_bsize) == 0);
-    assert!(abi_offset!(statfs, f_blocks) == 8);
-    assert!(abi_offset!(statfs, f_bavail) == 24);
-    assert!(abi_offset!(statfs, f_fsid) == 48);
-    assert!(abi_offset!(statfs, f_owner) == 56);
-    assert!(abi_offset!(statfs, f_type) == 60);
-    assert!(abi_offset!(statfs, f_flags) == 64);
-    assert!(abi_offset!(statfs, f_fstypename) == 72);
-    assert!(abi_offset!(statfs, f_mntonname) == 88);
-    assert!(abi_offset!(statfs, f_mntfromname) == 1112);
-    assert!(abi_offset!(statfs, f_flags_ext) == 2136);
+    assert!(core::mem::offset_of!(statfs, f_bsize) == 0);
+    assert!(core::mem::offset_of!(statfs, f_blocks) == 8);
+    assert!(core::mem::offset_of!(statfs, f_bavail) == 24);
+    assert!(core::mem::offset_of!(statfs, f_fsid) == 48);
+    assert!(core::mem::offset_of!(statfs, f_owner) == 56);
+    assert!(core::mem::offset_of!(statfs, f_type) == 60);
+    assert!(core::mem::offset_of!(statfs, f_flags) == 64);
+    assert!(core::mem::offset_of!(statfs, f_fstypename) == 72);
+    assert!(core::mem::offset_of!(statfs, f_mntonname) == 88);
+    assert!(core::mem::offset_of!(statfs, f_mntfromname) == 1112);
+    assert!(core::mem::offset_of!(statfs, f_flags_ext) == 2136);
 };
 
 #[cfg(target_os = "macos")]
@@ -817,9 +839,9 @@ pub struct attrlist {
 const _: () = {
     assert!(size_of::<attrlist>() == 24);
     assert!(align_of::<attrlist>() == 4);
-    assert!(abi_offset!(attrlist, commonattr) == 4);
-    assert!(abi_offset!(attrlist, dirattr) == 12);
-    assert!(abi_offset!(attrlist, fileattr) == 16);
+    assert!(core::mem::offset_of!(attrlist, commonattr) == 4);
+    assert!(core::mem::offset_of!(attrlist, dirattr) == 12);
+    assert!(core::mem::offset_of!(attrlist, fileattr) == 16);
 };
 
 /// `ATTR_BIT_MAP_COUNT` (sys/attr.h): `attrlist.bitmapcount`.
@@ -881,18 +903,29 @@ pub use crate::macos::cold::getattrlistbulk;
 pub use crate::macos::cold::fclonefileat;
 
 #[cfg(target_os = "macos")]
-flag_set! {
-    /// Flags for [`fclonefile_at`] (`sys/clonefile.h`, `CLONE_*`).
-    CloneFlags: u32 {
-        /// `CLONE_NOFOLLOW`: do not follow symbolic links.
-        NO_FOLLOW = 0x0001;
-        /// `CLONE_NOOWNERCOPY`: do not copy ownership information from the source.
-        NO_OWNER_COPY = 0x0002;
-        /// `CLONE_ACL`: copy access control lists from the source.
-        ACL = 0x0004;
-        /// `CLONE_NOFOLLOW_ANY`: do not follow any symbolic links in the path.
-        NO_FOLLOW_ANY = 0x0008;
-    }
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum CloneFlagsDomain {}
+
+#[cfg(target_os = "macos")]
+impl crate::flags::Domain for CloneFlagsDomain {
+    const NAME: &'static str = "CloneFlags";
+}
+
+#[cfg(target_os = "macos")]
+/// Flags for [`fclonefile_at`] (`sys/clonefile.h`, `CLONE_*`).
+pub type CloneFlags = crate::flags::Flags<u32, CloneFlagsDomain>;
+
+#[cfg(target_os = "macos")]
+impl CloneFlags {
+    /// `CLONE_NOFOLLOW`: do not follow symbolic links.
+    pub const NO_FOLLOW: Self = Self::from_bits(0x0001);
+    /// `CLONE_NOOWNERCOPY`: do not copy ownership information from the source.
+    pub const NO_OWNER_COPY: Self = Self::from_bits(0x0002);
+    /// `CLONE_ACL`: copy access control lists from the source.
+    pub const ACL: Self = Self::from_bits(0x0004);
+    /// `CLONE_NOFOLLOW_ANY`: do not follow any symbolic links in the path.
+    pub const NO_FOLLOW_ANY: Self = Self::from_bits(0x0008);
 }
 
 /// `fclonefileat(from, to_dir, to, flags)`: create a copy-on-write clone of the open file

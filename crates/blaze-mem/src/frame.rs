@@ -181,7 +181,9 @@ static IDS: Padded<AtomicU64> = Padded(AtomicU64::new(0));
 fn reserve_frame_ids(count: u64) -> u64 {
     let mut start = IDS.0.load(Ordering::Relaxed);
     loop {
-        let end = start.checked_add(count).expect("frame IDs exhausted");
+        let Some(end) = start.checked_add(count) else {
+            panic!("frame IDs exhausted");
+        };
         match IDS.0.compare_exchange_weak(start, end, Ordering::Relaxed, Ordering::Relaxed) {
             Ok(_) => return start,
             Err(actual) => start = actual,

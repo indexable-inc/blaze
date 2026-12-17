@@ -162,9 +162,9 @@ const _: () = {
     assert!(size_of::<WHV_RUN_VP_EXIT_CONTEXT>() == 224);
     #[cfg(target_arch = "aarch64")]
     assert!(size_of::<WHV_RUN_VP_EXIT_CONTEXT>() == 272);
-    assert!(abi_offset!(WHV_RUN_VP_EXIT_CONTEXT, ExitReason) == 0);
-    assert!(abi_offset!(WHV_RUN_VP_EXIT_CONTEXT, Reserved) == 4);
-    assert!(abi_offset!(WHV_RUN_VP_EXIT_CONTEXT, Payload) == 8);
+    assert!(core::mem::offset_of!(WHV_RUN_VP_EXIT_CONTEXT, ExitReason) == 0);
+    assert!(core::mem::offset_of!(WHV_RUN_VP_EXIT_CONTEXT, Reserved) == 4);
+    assert!(core::mem::offset_of!(WHV_RUN_VP_EXIT_CONTEXT, Payload) == 8);
 };
 
 // ---- Raw `WinHvPlatform.dll` imports ---------------------------------------------------------
@@ -276,18 +276,26 @@ const fn check_hr(hr: HRESULT) -> Result<(), WhvError> {
     if hr < 0 { Err(WhvError::HResult(hr)) } else { Ok(()) }
 }
 
-flag_set! {
-    /// Stage-2 GPA access permissions for [`WhvPartition::map_gpa_range`].
-    WhvMapGpaRangeFlags: u32 {
-        /// Guest may read from the mapped GPA range.
-        READ = WHvMapGpaRangeFlagRead;
-        /// Guest may write to the mapped GPA range.
-        WRITE = WHvMapGpaRangeFlagWrite;
-        /// Guest may execute code from the mapped GPA range (host pages stay non-executable!).
-        EXECUTE = WHvMapGpaRangeFlagExecute;
-        /// Track dirty pages in the mapped GPA range.
-        TRACK_DIRTY = WHvMapGpaRangeFlagTrackDirtyPages;
-    }
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum WhvMapGpaRangeFlagsDomain {}
+
+impl crate::flags::Domain for WhvMapGpaRangeFlagsDomain {
+    const NAME: &'static str = "WhvMapGpaRangeFlags";
+}
+
+/// Stage-2 GPA access permissions for [`WhvPartition::map_gpa_range`].
+pub type WhvMapGpaRangeFlags = crate::flags::Flags<u32, WhvMapGpaRangeFlagsDomain>;
+
+impl WhvMapGpaRangeFlags {
+    /// Guest may read from the mapped GPA range.
+    pub const READ: Self = Self::from_bits(WHvMapGpaRangeFlagRead);
+    /// Guest may write to the mapped GPA range.
+    pub const WRITE: Self = Self::from_bits(WHvMapGpaRangeFlagWrite);
+    /// Guest may execute code from the mapped GPA range (host pages stay non-executable!).
+    pub const EXECUTE: Self = Self::from_bits(WHvMapGpaRangeFlagExecute);
+    /// Track dirty pages in the mapped GPA range.
+    pub const TRACK_DIRTY: Self = Self::from_bits(WHvMapGpaRangeFlagTrackDirtyPages);
 }
 
 // ---- SPTM-safe `AnonymousPrivateGuestRam` proof type -----------------------------------------

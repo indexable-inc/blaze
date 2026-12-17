@@ -27,7 +27,7 @@ fn read_sysfs_file(dir_fd: crate::Fd, rel_path: Path<'_>, buf: &mut [u8]) -> usi
 #[blaze::nopanic]
 fn probe_uverbs_present() -> bool {
     let flags = OpenFlags::READ | OpenFlags::DIRECTORY | OpenFlags::CLOSE_ON_EXEC;
-    let path = Path::new(cstr!("/dev/infiniband"));
+    let path = Path::new(const { crate::cstr_from_nul(b"/dev/infiniband\0") });
     let Ok(dir) = super::retry_intr(|| openat(CWD, path, flags, 0)) else {
         return false;
     };
@@ -124,7 +124,7 @@ mod tests {
 #[blaze::nopanic]
 fn probe_hyperv_vmbus() -> bool {
     let flags = OpenFlags::READ | OpenFlags::DIRECTORY | OpenFlags::CLOSE_ON_EXEC;
-    let path = Path::new(cstr!("/sys/bus/vmbus"));
+    let path = Path::new(const { crate::cstr_from_nul(b"/sys/bus/vmbus\0") });
     super::retry_intr(|| openat(CWD, path, flags, 0)).is_ok()
 }
 
@@ -135,9 +135,9 @@ fn probe_hyperv_vmbus() -> bool {
 #[blaze::nopanic]
 pub fn probe_rdma_device() -> Option<RdmaDeviceCap> {
     let dir_flags = OpenFlags::READ | OpenFlags::DIRECTORY | OpenFlags::CLOSE_ON_EXEC;
-    let path = Path::new(cstr!("/sys/class/infiniband"));
-    let board_path = Path::new(cstr!("board_id"));
-    let vendor_path = Path::new(cstr!("device/vendor"));
+    let path = Path::new(const { crate::cstr_from_nul(b"/sys/class/infiniband\0") });
+    let board_path = Path::new(const { crate::cstr_from_nul(b"board_id\0") });
+    let vendor_path = Path::new(const { crate::cstr_from_nul(b"device/vendor\0") });
     let Ok(ib_dir) = super::retry_intr(|| openat(CWD, path, dir_flags, 0)) else {
         return None;
     };

@@ -179,7 +179,7 @@ pub fn sample_host_mem() -> Result<HostMemTelemetry, Errno> {
     {
         const MEMINFO_BUF: usize = 8192;
         let mut buf = [0u8; MEMINFO_BUF];
-        let path = crate::Path::new(cstr!("/proc/meminfo"));
+        let path = crate::Path::new(const { crate::cstr_from_nul(b"/proc/meminfo\0") });
         let len = read_proc_file(path, &mut buf, 8)?;
         Ok(parse_linux_proc_meminfo(buf.get(..len).ok_or(Errno::Overflow)?))
     }
@@ -202,9 +202,20 @@ fn load_x100(value: f64) -> u32 {
     if !value.is_finite() || value <= 0.0 {
         return 0;
     }
-    // Rust's saturating float cast truncates after rounding, even if scaling overflowed
-    // to infinity. There is no f64 -> u32 TryFrom in core.
-    (value * 100.0 + 0.5) as u32
+    let rounded = value * 100.0 + 0.5;
+    if rounded < 1.0 {
+        return 0;
+    }
+    if rounded >= f64::from(u32::MAX) {
+        return u32::MAX;
+    }
+    // A positive normal binary64 in [1, 2^32) has exponent 0..=31.
+    // Restore the implicit leading one and discard the fractional bits.
+    let bits = rounded.to_bits();
+    let significand = (1 << 52) | (bits & ((1 << 52) - 1));
+    let [shift, ..] = (1023_u64 + 52).wrapping_sub(bits >> 52).to_le_bytes();
+    let [a, b, c, d, ..] = significand.wrapping_shr(u32::from(shift)).to_le_bytes();
+    u32::from_le_bytes([a, b, c, d])
 }
 
 /// Samples 1-, 5-, and 15-minute host load averages scaled by 100 (e.g. `142` = `1.42`).
@@ -354,7 +365,11 @@ mod tests {
         assert_eq!(load_x100(-1.0), 0);
         assert_eq!(load_x100(f64::NAN), 0);
         assert_eq!(load_x100(f64::INFINITY), 0);
+        assert_eq!(load_x100(0.004), 0);
+        assert_eq!(load_x100(0.005), 1);
         assert_eq!(load_x100(1.125), 113);
+        assert_eq!(load_x100(42_949_672.94), u32::MAX - 1);
+        assert_eq!(load_x100(42_949_672.95), u32::MAX);
         assert_eq!(load_x100(f64::MAX), u32::MAX);
     }
 

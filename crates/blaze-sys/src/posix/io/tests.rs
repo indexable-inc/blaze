@@ -8,7 +8,7 @@ use std::vec::Vec;
 
 use super::*;
 use crate::Fd;
-use crate::posix::abi_number;
+use crate::posix::{abi_number, same_shape};
 
 /// The flag sets' members and constants are libc's numbers.
 #[test]
@@ -182,26 +182,48 @@ fn os_constants() -> Vec<(&'static str, i64, i64)> {
 /// Every `#[repr(C)]` type here is laid out as libc's.
 #[test]
 fn the_layouts_are_libcs() {
-    macro_rules! same {
-        ($ours:ty, $libcs:ty $(, $field:ident = $libc_field:ident)*) => {
-            assert_eq!(size_of::<$ours>(), size_of::<$libcs>(), stringify!($ours));
-            assert_eq!(align_of::<$ours>(), align_of::<$libcs>(), stringify!($ours));
-            $(assert_eq!(offset_of!($ours, $field), offset_of!($libcs, $libc_field), concat!(stringify!($ours), ".", stringify!($field)));)*
-        };
-    }
-    same!(PollFd, libc::pollfd);
-    same!(Timespec, libc::timespec, sec = tv_sec, nsec = tv_nsec);
-    same!(Timeval, libc::timeval, sec = tv_sec, usec = tv_usec);
-    same!(IoSlice<'static>, libc::iovec);
-    same!(IoSliceMut<'static>, libc::iovec);
+    same_shape::<PollFd, libc::pollfd>();
+    same_shape::<Timespec, libc::timespec>();
+    assert_eq!(offset_of!(Timespec, sec), offset_of!(libc::timespec, tv_sec), "Timespec.sec");
+    assert_eq!(offset_of!(Timespec, nsec), offset_of!(libc::timespec, tv_nsec), "Timespec.nsec");
+    same_shape::<Timeval, libc::timeval>();
+    assert_eq!(offset_of!(Timeval, sec), offset_of!(libc::timeval, tv_sec), "Timeval.sec");
+    assert_eq!(offset_of!(Timeval, usec), offset_of!(libc::timeval, tv_usec), "Timeval.usec");
+    same_shape::<IoSlice<'static>, libc::iovec>();
+    same_shape::<IoSliceMut<'static>, libc::iovec>();
     #[cfg(target_os = "macos")]
     {
-        same!(Tm, libc::tm, sec = tm_sec, mday = tm_mday, year = tm_year, isdst = tm_isdst, gmtoff = tm_gmtoff, zone = tm_zone);
-        same!(Kevent, libc::kevent, ident = ident, filter = filter, flags = flags, fflags = fflags, data = data, udata = udata);
-        same!(TimeValue, libc::time_value_t, seconds = seconds, microseconds = microseconds);
-        same!(Radvisory, libc::radvisory, offset = ra_offset, count = ra_count);
+        same_shape::<Tm, libc::tm>();
+        assert_eq!(offset_of!(Tm, sec), offset_of!(libc::tm, tm_sec), "Tm.sec");
+        assert_eq!(offset_of!(Tm, mday), offset_of!(libc::tm, tm_mday), "Tm.mday");
+        assert_eq!(offset_of!(Tm, year), offset_of!(libc::tm, tm_year), "Tm.year");
+        assert_eq!(offset_of!(Tm, isdst), offset_of!(libc::tm, tm_isdst), "Tm.isdst");
+        assert_eq!(offset_of!(Tm, gmtoff), offset_of!(libc::tm, tm_gmtoff), "Tm.gmtoff");
+        assert_eq!(offset_of!(Tm, zone), offset_of!(libc::tm, tm_zone), "Tm.zone");
+        same_shape::<Kevent, libc::kevent>();
+        assert_eq!(offset_of!(Kevent, ident), offset_of!(libc::kevent, ident), "Kevent.ident");
+        assert_eq!(offset_of!(Kevent, filter), offset_of!(libc::kevent, filter), "Kevent.filter");
+        assert_eq!(offset_of!(Kevent, flags), offset_of!(libc::kevent, flags), "Kevent.flags");
+        assert_eq!(offset_of!(Kevent, fflags), offset_of!(libc::kevent, fflags), "Kevent.fflags");
+        assert_eq!(offset_of!(Kevent, data), offset_of!(libc::kevent, data), "Kevent.data");
+        assert_eq!(offset_of!(Kevent, udata), offset_of!(libc::kevent, udata), "Kevent.udata");
+        same_shape::<TimeValue, libc::time_value_t>();
+        assert_eq!(offset_of!(TimeValue, seconds), offset_of!(libc::time_value_t, seconds), "TimeValue.seconds");
+        assert_eq!(
+            offset_of!(TimeValue, microseconds),
+            offset_of!(libc::time_value_t, microseconds),
+            "TimeValue.microseconds",
+        );
+        same_shape::<Radvisory, libc::radvisory>();
+        assert_eq!(offset_of!(Radvisory, offset), offset_of!(libc::radvisory, ra_offset), "Radvisory.offset");
+        assert_eq!(offset_of!(Radvisory, count), offset_of!(libc::radvisory, ra_count), "Radvisory.count");
         assert_eq!(size_of::<Fstore>(), 32);
-        same!(Fstore, libc::fstore_t, flags = fst_flags, posmode = fst_posmode, offset = fst_offset, length = fst_length, bytes_alloc = fst_bytesalloc);
+        same_shape::<Fstore, libc::fstore_t>();
+        assert_eq!(offset_of!(Fstore, flags), offset_of!(libc::fstore_t, fst_flags), "Fstore.flags");
+        assert_eq!(offset_of!(Fstore, posmode), offset_of!(libc::fstore_t, fst_posmode), "Fstore.posmode");
+        assert_eq!(offset_of!(Fstore, offset), offset_of!(libc::fstore_t, fst_offset), "Fstore.offset");
+        assert_eq!(offset_of!(Fstore, length), offset_of!(libc::fstore_t, fst_length), "Fstore.length");
+        assert_eq!(offset_of!(Fstore, bytes_alloc), offset_of!(libc::fstore_t, fst_bytesalloc), "Fstore.bytes_alloc");
     }
 }
 

@@ -130,7 +130,10 @@ fn meet(entered: Arc<AtomicU32>) -> impl FnOnce() -> usize + Send + 'static {
         }
         let slot = LOCAL.with(|local| local.slot.get());
         drop(guard);
-        core::ptr::from_ref(slot.expect("a thread in a task has a slot")).addr()
+        let Some(slot) = slot else {
+            panic!("a thread in a task has a slot");
+        };
+        core::ptr::from_ref(slot).addr()
     }
 }
 

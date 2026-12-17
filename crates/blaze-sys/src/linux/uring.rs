@@ -16,28 +16,36 @@ pub use crate::linux_net_abi::{
     ZcrxAreaReg, ZcrxCqe, ZcrxIfqReg, ZcrxOffsets, ZcrxRqe,
 };
 
-flag_set! {
-    /// `io_uring_setup`'s flags.
-    SetupFlags: u32 {
-        /// `IORING_SETUP_SQPOLL`.
-        SQ_POLL = 1 << 1;
-        /// `IORING_SETUP_CQSIZE`.
-        CQ_SIZE = 1 << 3;
-        /// `IORING_SETUP_CLAMP`.
-        CLAMP = 1 << 4;
-        /// `IORING_SETUP_R_DISABLED` (5.10): the ring starts disabled, enabled by
-        /// [`Register::EnableRings`] from the thread that will issue on it.
-        /// replaces blaze_core::wait::ring::SETUP_R_DISABLED (a private copy; the libc crate has no io_uring items)
-        R_DISABLED = 1 << 6;
-        /// `IORING_SETUP_SUBMIT_ALL`.
-        SUBMIT_ALL = 1 << 7;
-        /// `IORING_SETUP_COOP_TASKRUN`.
-        COOP_TASKRUN = 1 << 8;
-        /// `IORING_SETUP_SINGLE_ISSUER`.
-        SINGLE_ISSUER = 1 << 12;
-        /// `IORING_SETUP_DEFER_TASKRUN`.
-        DEFER_TASKRUN = 1 << 13;
-    }
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum SetupFlagsDomain {}
+
+impl crate::flags::Domain for SetupFlagsDomain {
+    const NAME: &'static str = "SetupFlags";
+}
+
+/// `io_uring_setup`'s flags.
+pub type SetupFlags = crate::flags::Flags<u32, SetupFlagsDomain>;
+
+impl SetupFlags {
+    /// `IORING_SETUP_SQPOLL`.
+    pub const SQ_POLL: Self = Self::from_bits(1 << 1);
+    /// `IORING_SETUP_CQSIZE`.
+    pub const CQ_SIZE: Self = Self::from_bits(1 << 3);
+    /// `IORING_SETUP_CLAMP`.
+    pub const CLAMP: Self = Self::from_bits(1 << 4);
+    /// `IORING_SETUP_R_DISABLED` (5.10): the ring starts disabled, enabled by
+    /// [`Register::EnableRings`] from the thread that will issue on it.
+    /// replaces blaze_core::wait::ring::SETUP_R_DISABLED (a private copy; the libc crate has no io_uring items)
+    pub const R_DISABLED: Self = Self::from_bits(1 << 6);
+    /// `IORING_SETUP_SUBMIT_ALL`.
+    pub const SUBMIT_ALL: Self = Self::from_bits(1 << 7);
+    /// `IORING_SETUP_COOP_TASKRUN`.
+    pub const COOP_TASKRUN: Self = Self::from_bits(1 << 8);
+    /// `IORING_SETUP_SINGLE_ISSUER`.
+    pub const SINGLE_ISSUER: Self = Self::from_bits(1 << 12);
+    /// `IORING_SETUP_DEFER_TASKRUN`.
+    pub const DEFER_TASKRUN: Self = Self::from_bits(1 << 13);
 }
 
 /// `struct io_sqring_offsets`.
@@ -129,19 +137,27 @@ pub fn probe_setup_null() -> Errno {
     }
 }
 
-flag_set! {
-    /// `io_uring_enter`'s flags. `IORING_ENTER_EXT_ARG` is set by [`io_uring_enter`] itself
-    /// when it is given an [`EnterWait`].
-    EnterFlags: u32 {
-        /// `IORING_ENTER_GETEVENTS`: wait for `min_complete` completions.
-        GET_EVENTS = 1 << 0;
-        /// `IORING_ENTER_SQ_WAKEUP`: wake the kernel's submission thread.
-        SQ_WAKEUP = 1 << 1;
-        /// `IORING_ENTER_ABS_TIMER` (6.12): the wait's time is an absolute time on the ring's
-        /// clock (`CLOCK_MONOTONIC` unless registered otherwise), not a length.
-        /// replaces blaze_core::wait::ring::ENTER_ABS_TIMER (a private copy; the libc crate has no io_uring items)
-        ABS_TIMER = 1 << 5;
-    }
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum EnterFlagsDomain {}
+
+impl crate::flags::Domain for EnterFlagsDomain {
+    const NAME: &'static str = "EnterFlags";
+}
+
+/// `io_uring_enter`'s flags. `IORING_ENTER_EXT_ARG` is set by [`io_uring_enter`] itself
+/// when it is given an [`EnterWait`].
+pub type EnterFlags = crate::flags::Flags<u32, EnterFlagsDomain>;
+
+impl EnterFlags {
+    /// `IORING_ENTER_GETEVENTS`: wait for `min_complete` completions.
+    pub const GET_EVENTS: Self = Self::from_bits(1 << 0);
+    /// `IORING_ENTER_SQ_WAKEUP`: wake the kernel's submission thread.
+    pub const SQ_WAKEUP: Self = Self::from_bits(1 << 1);
+    /// `IORING_ENTER_ABS_TIMER` (6.12): the wait's time is an absolute time on the ring's
+    /// clock (`CLOCK_MONOTONIC` unless registered otherwise), not a length.
+    /// replaces blaze_core::wait::ring::ENTER_ABS_TIMER (a private copy; the libc crate has no io_uring items)
+    pub const ABS_TIMER: Self = Self::from_bits(1 << 5);
 }
 
 /// `IORING_ENTER_EXT_ARG`.
@@ -168,12 +184,12 @@ struct GeteventsArg {
 
 const _: () = {
     assert!(size_of::<UringParams>() == 120);
-    assert!(abi_offset!(UringParams, sq_off) == 40);
-    assert!(abi_offset!(UringParams, cq_off) == 80);
-    assert!(abi_offset!(SqOffsets, array) == 24);
-    assert!(abi_offset!(CqOffsets, cqes) == 20);
+    assert!(core::mem::offset_of!(UringParams, sq_off) == 40);
+    assert!(core::mem::offset_of!(UringParams, cq_off) == 80);
+    assert!(core::mem::offset_of!(SqOffsets, array) == 24);
+    assert!(core::mem::offset_of!(CqOffsets, cqes) == 20);
     assert!(size_of::<GeteventsArg>() == 24);
-    assert!(abi_offset!(GeteventsArg, ts) == 16);
+    assert!(core::mem::offset_of!(GeteventsArg, ts) == 16);
     assert!(size_of::<SigSet>() == 8);
 };
 
@@ -369,20 +385,20 @@ impl RegWait {
 // linux/io_uring.h's region structs on a 64-bit target (asserted against the header's sizes).
 const _: () = {
     assert!(size_of::<RegionDesc>() == 64);
-    assert!(abi_offset!(RegionDesc, size) == 8);
-    assert!(abi_offset!(RegionDesc, flags) == 16);
-    assert!(abi_offset!(RegionDesc, id) == 20);
-    assert!(abi_offset!(RegionDesc, mmap_offset) == 24);
-    assert!(abi_offset!(RegionDesc, resv) == 32);
+    assert!(core::mem::offset_of!(RegionDesc, size) == 8);
+    assert!(core::mem::offset_of!(RegionDesc, flags) == 16);
+    assert!(core::mem::offset_of!(RegionDesc, id) == 20);
+    assert!(core::mem::offset_of!(RegionDesc, mmap_offset) == 24);
+    assert!(core::mem::offset_of!(RegionDesc, resv) == 32);
     assert!(size_of::<MemRegionReg>() == 32);
-    assert!(abi_offset!(MemRegionReg, flags) == 8);
-    assert!(abi_offset!(MemRegionReg, resv) == 16);
+    assert!(core::mem::offset_of!(MemRegionReg, flags) == 8);
+    assert!(core::mem::offset_of!(MemRegionReg, resv) == 16);
     assert!(size_of::<RegWait>() == 64);
-    assert!(abi_offset!(RegWait, min_wait_usec) == 16);
-    assert!(abi_offset!(RegWait, flags) == 20);
-    assert!(abi_offset!(RegWait, sigmask) == 24);
-    assert!(abi_offset!(RegWait, sigmask_sz) == 32);
-    assert!(abi_offset!(RegWait, pad2) == 48);
+    assert!(core::mem::offset_of!(RegWait, min_wait_usec) == 16);
+    assert!(core::mem::offset_of!(RegWait, flags) == 20);
+    assert!(core::mem::offset_of!(RegWait, sigmask) == 24);
+    assert!(core::mem::offset_of!(RegWait, sigmask_sz) == 32);
+    assert!(core::mem::offset_of!(RegWait, pad2) == 48);
 };
 
 /// `IORING_ENTER_EXT_ARG_REG` (6.13): the extended argument is an offset into the ring's
@@ -506,31 +522,31 @@ pub struct BufReg {
 const _: () = {
     assert!(size_of::<RsrcRegister>() == 32);
     assert!(align_of::<RsrcRegister>() == 8);
-    assert!(abi_offset!(RsrcRegister, nr) == 0);
-    assert!(abi_offset!(RsrcRegister, flags) == 4);
-    assert!(abi_offset!(RsrcRegister, resv2) == 8);
-    assert!(abi_offset!(RsrcRegister, data) == 16);
-    assert!(abi_offset!(RsrcRegister, tags) == 24);
+    assert!(core::mem::offset_of!(RsrcRegister, nr) == 0);
+    assert!(core::mem::offset_of!(RsrcRegister, flags) == 4);
+    assert!(core::mem::offset_of!(RsrcRegister, resv2) == 8);
+    assert!(core::mem::offset_of!(RsrcRegister, data) == 16);
+    assert!(core::mem::offset_of!(RsrcRegister, tags) == 24);
     assert!(size_of::<RsrcUpdate2>() == 32);
     assert!(align_of::<RsrcUpdate2>() == 8);
-    assert!(abi_offset!(RsrcUpdate2, offset) == 0);
-    assert!(abi_offset!(RsrcUpdate2, resv) == 4);
-    assert!(abi_offset!(RsrcUpdate2, data) == 8);
-    assert!(abi_offset!(RsrcUpdate2, tags) == 16);
-    assert!(abi_offset!(RsrcUpdate2, nr) == 24);
-    assert!(abi_offset!(RsrcUpdate2, resv2) == 28);
+    assert!(core::mem::offset_of!(RsrcUpdate2, offset) == 0);
+    assert!(core::mem::offset_of!(RsrcUpdate2, resv) == 4);
+    assert!(core::mem::offset_of!(RsrcUpdate2, data) == 8);
+    assert!(core::mem::offset_of!(RsrcUpdate2, tags) == 16);
+    assert!(core::mem::offset_of!(RsrcUpdate2, nr) == 24);
+    assert!(core::mem::offset_of!(RsrcUpdate2, resv2) == 28);
     assert!(size_of::<FileIndexRange>() == 16);
     assert!(align_of::<FileIndexRange>() == 8);
-    assert!(abi_offset!(FileIndexRange, off) == 0);
-    assert!(abi_offset!(FileIndexRange, len) == 4);
-    assert!(abi_offset!(FileIndexRange, resv) == 8);
+    assert!(core::mem::offset_of!(FileIndexRange, off) == 0);
+    assert!(core::mem::offset_of!(FileIndexRange, len) == 4);
+    assert!(core::mem::offset_of!(FileIndexRange, resv) == 8);
     assert!(size_of::<BufReg>() == 40);
     assert!(align_of::<BufReg>() == 8);
-    assert!(abi_offset!(BufReg, ring_addr) == 0);
-    assert!(abi_offset!(BufReg, ring_entries) == 8);
-    assert!(abi_offset!(BufReg, bgid) == 12);
-    assert!(abi_offset!(BufReg, flags) == 14);
-    assert!(abi_offset!(BufReg, resv) == 16);
+    assert!(core::mem::offset_of!(BufReg, ring_addr) == 0);
+    assert!(core::mem::offset_of!(BufReg, ring_entries) == 8);
+    assert!(core::mem::offset_of!(BufReg, bgid) == 12);
+    assert!(core::mem::offset_of!(BufReg, flags) == 14);
+    assert!(core::mem::offset_of!(BufReg, resv) == 16);
 };
 
 /// `io_uring_register`, one typed request. Used by the ring's registered buffers

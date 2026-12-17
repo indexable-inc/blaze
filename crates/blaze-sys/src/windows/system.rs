@@ -83,16 +83,16 @@ const _: () = {
     assert!(size_of::<SYSTEM_INFO_0_0>() == 4 && align_of::<SYSTEM_INFO_0_0>() == 2);
     assert!(size_of::<SYSTEM_INFO_0>() == 4 && align_of::<SYSTEM_INFO_0>() == 4);
     assert!(size_of::<SYSTEM_INFO>() == 48 && align_of::<SYSTEM_INFO>() == 8);
-    assert!(abi_offset!(SYSTEM_INFO, Anonymous) == 0);
-    assert!(abi_offset!(SYSTEM_INFO, dwPageSize) == 4);
-    assert!(abi_offset!(SYSTEM_INFO, lpMinimumApplicationAddress) == 8);
-    assert!(abi_offset!(SYSTEM_INFO, lpMaximumApplicationAddress) == 16);
-    assert!(abi_offset!(SYSTEM_INFO, dwActiveProcessorMask) == 24);
-    assert!(abi_offset!(SYSTEM_INFO, dwNumberOfProcessors) == 32);
-    assert!(abi_offset!(SYSTEM_INFO, dwProcessorType) == 36);
-    assert!(abi_offset!(SYSTEM_INFO, dwAllocationGranularity) == 40);
-    assert!(abi_offset!(SYSTEM_INFO, wProcessorLevel) == 44);
-    assert!(abi_offset!(SYSTEM_INFO, wProcessorRevision) == 46);
+    assert!(core::mem::offset_of!(SYSTEM_INFO, Anonymous) == 0);
+    assert!(core::mem::offset_of!(SYSTEM_INFO, dwPageSize) == 4);
+    assert!(core::mem::offset_of!(SYSTEM_INFO, lpMinimumApplicationAddress) == 8);
+    assert!(core::mem::offset_of!(SYSTEM_INFO, lpMaximumApplicationAddress) == 16);
+    assert!(core::mem::offset_of!(SYSTEM_INFO, dwActiveProcessorMask) == 24);
+    assert!(core::mem::offset_of!(SYSTEM_INFO, dwNumberOfProcessors) == 32);
+    assert!(core::mem::offset_of!(SYSTEM_INFO, dwProcessorType) == 36);
+    assert!(core::mem::offset_of!(SYSTEM_INFO, dwAllocationGranularity) == 40);
+    assert!(core::mem::offset_of!(SYSTEM_INFO, wProcessorLevel) == 44);
+    assert!(core::mem::offset_of!(SYSTEM_INFO, wProcessorRevision) == 46);
 };
 
 // ---- Functions -------------------------------------------------------------------------------

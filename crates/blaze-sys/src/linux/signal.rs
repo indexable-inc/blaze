@@ -108,11 +108,11 @@ impl SigAction {
 const _: () = {
     assert!(size_of::<SigAction>() == 32);
     assert!(align_of::<SigAction>() == 8);
-    assert!(abi_offset!(SigAction, sa_sigaction) == 0);
-    assert!(abi_offset!(SigAction, sa_flags) == 8);
-    assert!(abi_offset!(SigAction, sa_flags_high) == 12);
-    assert!(abi_offset!(SigAction, sa_restorer) == 16);
-    assert!(abi_offset!(SigAction, sa_mask) == 24);
+    assert!(core::mem::offset_of!(SigAction, sa_sigaction) == 0);
+    assert!(core::mem::offset_of!(SigAction, sa_flags) == 8);
+    assert!(core::mem::offset_of!(SigAction, sa_flags_high) == 12);
+    assert!(core::mem::offset_of!(SigAction, sa_restorer) == 16);
+    assert!(core::mem::offset_of!(SigAction, sa_mask) == 24);
     assert!(size_of::<SigSet>() == 8);
 };
 
@@ -141,9 +141,9 @@ impl Stack {
 const _: () = {
     assert!(size_of::<Stack>() == 24);
     assert!(align_of::<Stack>() == 8);
-    assert!(abi_offset!(Stack, ss_sp) == 0);
-    assert!(abi_offset!(Stack, ss_flags) == 8);
-    assert!(abi_offset!(Stack, ss_size) == 16);
+    assert!(core::mem::offset_of!(Stack, ss_sp) == 0);
+    assert!(core::mem::offset_of!(Stack, ss_flags) == 8);
+    assert!(core::mem::offset_of!(Stack, ss_size) == 16);
 };
 
 /// The restorer: `rt_sigreturn` (x86-64 15), never returning. Its bytes are glibc's

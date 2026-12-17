@@ -37,14 +37,20 @@ pub const fn words_for(bits: usize) -> usize {
 
 #[inline]
 fn bit_capacity(words: usize) -> usize {
-    words.checked_mul(64).expect("bit set capacity overflow")
+    let Some(bits) = words.checked_mul(64) else {
+        panic!("bit set capacity overflow");
+    };
+    bits
 }
 
 // Infallible mutations have a fixed-capacity contract. Never skip an out-of-range write.
 #[inline]
 #[track_caller]
 fn word_mut(words: &mut [u64], index: usize) -> &mut u64 {
-    words.get_mut(index).expect("write past bit set capacity")
+    let Some(word) = words.get_mut(index) else {
+        panic!("write past bit set capacity");
+    };
+    word
 }
 
 /// The word bit `bit` is in, and its mask in that word.
@@ -98,26 +104,49 @@ impl BitIndex for usize {
     }
 }
 
-macro_rules! narrow_index {
-    ($($int:ty),*) => {$(
-        impl BitIndex for $int {
-            #[inline]
-            fn to_bit(self) -> usize {
-                self.widen_to::<usize>()
-            }
-
-            #[inline]
-            fn from_bit(bit: usize) -> $int {
-                match <$int>::try_from(bit) {
-                    Ok(it) => it,
-                    Err(_) => panic!("bit {bit} of a set of {}", stringify!($int)),
-                }
-            }
-        }
-    )*};
+#[inline]
+fn narrow_bit<I: TryFrom<usize>>(bit: usize, name: &str) -> I {
+    match I::try_from(bit) {
+        Ok(index) => index,
+        Err(_) => panic!("bit {bit} of a set of {name}"),
+    }
 }
 
-narrow_index!(u8, u16, u32);
+impl BitIndex for u8 {
+    #[inline]
+    fn to_bit(self) -> usize {
+        self.widen_to::<usize>()
+    }
+
+    #[inline]
+    fn from_bit(bit: usize) -> Self {
+        narrow_bit(bit, "u8")
+    }
+}
+
+impl BitIndex for u16 {
+    #[inline]
+    fn to_bit(self) -> usize {
+        self.widen_to::<usize>()
+    }
+
+    #[inline]
+    fn from_bit(bit: usize) -> Self {
+        narrow_bit(bit, "u16")
+    }
+}
+
+impl BitIndex for u32 {
+    #[inline]
+    fn to_bit(self) -> usize {
+        self.widen_to::<usize>()
+    }
+
+    #[inline]
+    fn from_bit(bit: usize) -> Self {
+        narrow_bit(bit, "u32")
+    }
+}
 
 /// Storage a set reads its words from.
 pub trait Words {
@@ -780,7 +809,10 @@ impl<I: BitIndex> Iterator for Ones<'_, I> {
 
     fn count(self) -> usize {
         let ends = (self.front.count_ones() + self.back.count_ones()).widen_to::<usize>();
-        ends.checked_add(count_words(self.middle.as_slice())).expect("bit count overflow")
+        let Some(count) = ends.checked_add(count_words(self.middle.as_slice())) else {
+            panic!("bit count overflow");
+        };
+        count
     }
 }
 
@@ -822,8 +854,12 @@ fn is_zero(words: &[u64]) -> bool {
 fn count_words(words: &[u64]) -> usize {
     // The rounded capacity can overflow even when the population fits.
     if words.len() > usize::MAX / 64 {
-        return words.iter().try_fold(0usize, |sum, word| sum.checked_add(word.count_ones().widen_to::<usize>()))
-            .expect("bit count overflow");
+        let Some(count) = words.iter().try_fold(0usize, |sum, word| {
+            sum.checked_add(word.count_ones().widen_to::<usize>())
+        }) else {
+            panic!("bit count overflow");
+        };
+        return count;
     }
     words.iter().map(|word| word.count_ones().widen_to::<usize>()).sum()
 }
@@ -881,7 +917,9 @@ pub struct BitMatrix<I, S> {
 
 fn matrix_words(rows: usize, columns: usize) -> (usize, usize) {
     let row_words = words_for(columns);
-    let total = rows.checked_mul(row_words).expect("bit matrix size overflow");
+    let Some(total) = rows.checked_mul(row_words) else {
+        panic!("bit matrix size overflow");
+    };
     (row_words, total)
 }
 
@@ -1118,7 +1156,10 @@ impl Ranked {
         let mut word = 0u64;
         for bit in bits {
             word |= u64::from(bit) << (len % 64);
-            len = len.checked_add(1).expect("ranked bit set length overflow");
+            let Some(next) = len.checked_add(1) else {
+                panic!("ranked bit set length overflow");
+            };
+            len = next;
             if len % 64 == 0 {
                 words.push(word);
                 word = 0;
@@ -1127,7 +1168,10 @@ impl Ranked {
         if len % 64 != 0 {
             words.push(word);
         }
-        Ranked::from_words(words.into_boxed_slice(), len).expect("a ranked set of more than u32::MAX members")
+        let Some(set) = Ranked::from_words(words.into_boxed_slice(), len) else {
+            panic!("a ranked set of more than u32::MAX members");
+        };
+        set
     }
 
     /// The set of `len` bits whose words are `words`; `None` past `u32::MAX` members. Panics
@@ -1302,7 +1346,10 @@ impl<'a> AtomicBitSlice<'a> {
 
     #[inline]
     fn word(&self, index: usize) -> &AtomicU64 {
-        self.words.get(index).expect("write past atomic bit set capacity")
+        let Some(word) = self.words.get(index) else {
+            panic!("write past atomic bit set capacity");
+        };
+        word
     }
 
     /// Sets bit `at`; whether this call set it. Panics past the capacity.

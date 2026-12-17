@@ -101,38 +101,14 @@ pub const CONFINEMENT_SOURCE: &[&[u8]] = &[
 // Validate literals at compile time on Stage-0. An interior NUL rejects the
 // build and cannot introduce a runtime panic or a truncated OS argument.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-macro_rules! cstr {
-    ($text:expr) => {{
-        const VALUE: &core::ffi::CStr =
-            match core::ffi::CStr::from_bytes_with_nul(concat!($text, "\0").as_bytes()) {
-                Ok(value) => value,
-                Err(_) => panic!("interior NUL in C string literal"),
-            };
-        VALUE
-    }};
-}
-
-// Compute ABI offsets at compile time, including in socket address calculations.
-macro_rules! abi_offset {
-    ($ty:ty, $field:ident) => {{
-        const OFFSET: usize = {
-            let storage = core::mem::MaybeUninit::<$ty>::uninit();
-            let base = storage.as_ptr();
-            // SAFETY: Both byte pointers are in the same object. Taking a raw
-            // address neither reads uninitialized bytes nor borrows packed fields.
-            unsafe {
-                core::ptr::addr_of!((*base).$field)
-                    .cast::<u8>()
-                    .offset_from(base.cast::<u8>())
-                    .unsigned_abs()
-            }
-        };
-        OFFSET
-    }};
+const fn cstr_from_nul(bytes: &[u8]) -> &core::ffi::CStr {
+    match core::ffi::CStr::from_bytes_with_nul(bytes) {
+        Ok(value) => value,
+        Err(_) => panic!("invalid NUL termination in C string literal"),
+    }
 }
 
 mod errno;
-#[macro_use]
 mod flags;
 pub mod bulk_io;
 pub mod cpu;
@@ -269,27 +245,6 @@ impl core::fmt::Display for Unbuilt {
 
 impl core::error::Error for Unbuilt {}
 
-/// The operations of sys.md's table that a target with no layer yet refuses, each as a
-/// function named for it.
-#[cfg(target_os = "macos")]
-macro_rules! unbuilt {
-    ($target:literal: $($operation:ident),* $(,)?) => {
-        /// Every operation this target refuses, by name.
-        pub const UNBUILT: &[&str] = &[$(stringify!($operation)),*];
-
-        $(
-            #[doc = concat!("`", stringify!($operation), "`: specified, not built on ", $target, ".")]
-            #[blaze::noalloc]
-            #[blaze::nopanic]
-            pub const fn $operation() -> $crate::Unbuilt {
-                $crate::Unbuilt { operation: stringify!($operation), target: $target }
-            }
-        )*
-    };
-}
-#[cfg(target_os = "macos")]
-pub(crate) use unbuilt;
-
 /// Sets the calling process's OS-visible name so system monitors (macOS Activity Monitor,
 /// `top`/`htop`/`ps`, crash reports, and profilers) identify the exact binary version.
 ///
@@ -396,10 +351,10 @@ pub mod host {
                 matches!(crate::macos::sysctl_u32(name), Ok(Some(v)) if v != 0)
             };
             (
-                has(cstr!("hw.optional.arm.FEAT_SME")),
-                has(cstr!("hw.optional.arm.FEAT_SME2")),
-                has(cstr!("hw.optional.arm.FEAT_CSSC")),
-                has(cstr!("hw.optional.arm.FEAT_SHA3")),
+                has(const { crate::cstr_from_nul(b"hw.optional.arm.FEAT_SME\0") }),
+                has(const { crate::cstr_from_nul(b"hw.optional.arm.FEAT_SME2\0") }),
+                has(const { crate::cstr_from_nul(b"hw.optional.arm.FEAT_CSSC\0") }),
+                has(const { crate::cstr_from_nul(b"hw.optional.arm.FEAT_SHA3\0") }),
             )
         }
         #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]

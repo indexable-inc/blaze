@@ -48,16 +48,24 @@ pub enum Children {
     Pidfd(Fd),
 }
 
-flag_set! {
-    /// `waitid`'s options.
-    WaitOptions: u32 {
-        /// `WNOHANG`: look, and wait for nothing.
-        NO_HANG = 0x1;
-        /// `WEXITED`: children that have exited.
-        EXITED = 0x4;
-        /// `WNOWAIT`: leave the child to be waited for again.
-        NO_WAIT = 0x0100_0000;
-    }
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum WaitOptionsDomain {}
+
+impl crate::flags::Domain for WaitOptionsDomain {
+    const NAME: &'static str = "WaitOptions";
+}
+
+/// `waitid`'s options.
+pub type WaitOptions = crate::flags::Flags<u32, WaitOptionsDomain>;
+
+impl WaitOptions {
+    /// `WNOHANG`: look, and wait for nothing.
+    pub const NO_HANG: Self = Self::from_bits(0x1);
+    /// `WEXITED`: children that have exited.
+    pub const EXITED: Self = Self::from_bits(0x4);
+    /// `WNOWAIT`: leave the child to be waited for again.
+    pub const NO_WAIT: Self = Self::from_bits(0x0100_0000);
 }
 
 /// How a child ended (`si_code` of a `SIGCHLD`).
@@ -165,19 +173,27 @@ pub fn wait4_now(pid: i32) -> Result<Option<(i32, Rusage)>, Errno> {
     Ok(Some((status, rusage)))
 }
 
-flag_set! {
-    /// `clone3`'s flags. A child that shares the caller's memory (`CLONE_VM`, a thread) is
-    /// not among them: [`clone3_process`] refuses it.
-    /// replaces libc::CLONE_CLEAR_SIGHAND (blaze_sys::linux::CloneFlags::CLEAR_SIGHAND, in CloneArgs for clone3_process)
-    /// replaces libc::CLONE_INTO_CGROUP (blaze_sys::linux::CloneFlags::INTO_CGROUP, with CloneArgs::cgroup)
-    CloneFlags: u64 {
-        /// `CLONE_PIDFD`: a pidfd of the child is written to [`CloneArgs::pidfd`].
-        PIDFD = 0x1000;
-        /// `CLONE_CLEAR_SIGHAND`: the child's signal handlers are the defaults.
-        CLEAR_SIGHAND = 0x1_0000_0000;
-        /// `CLONE_INTO_CGROUP`: the child starts in [`CloneArgs::cgroup`].
-        INTO_CGROUP = 0x2_0000_0000;
-    }
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum CloneFlagsDomain {}
+
+impl crate::flags::Domain for CloneFlagsDomain {
+    const NAME: &'static str = "CloneFlags";
+}
+
+/// `clone3`'s flags. A child that shares the caller's memory (`CLONE_VM`, a thread) is
+/// not among them: [`clone3_process`] refuses it.
+/// replaces libc::CLONE_CLEAR_SIGHAND (blaze_sys::linux::CloneFlags::CLEAR_SIGHAND, in CloneArgs for clone3_process)
+/// replaces libc::CLONE_INTO_CGROUP (blaze_sys::linux::CloneFlags::INTO_CGROUP, with CloneArgs::cgroup)
+pub type CloneFlags = crate::flags::Flags<u64, CloneFlagsDomain>;
+
+impl CloneFlags {
+    /// `CLONE_PIDFD`: a pidfd of the child is written to [`CloneArgs::pidfd`].
+    pub const PIDFD: Self = Self::from_bits(0x1000);
+    /// `CLONE_CLEAR_SIGHAND`: the child's signal handlers are the defaults.
+    pub const CLEAR_SIGHAND: Self = Self::from_bits(0x1_0000_0000);
+    /// `CLONE_INTO_CGROUP`: the child starts in [`CloneArgs::cgroup`].
+    pub const INTO_CGROUP: Self = Self::from_bits(0x2_0000_0000);
 }
 
 /// These flags would share memory or descriptor ownership across the fork,
@@ -479,16 +495,24 @@ const _: () = {
     assert!(size_of::<Rusage>() == 144);
     assert!(size_of::<CloneArgs>() == 88);
     assert!(size_of::<SockFilter>() == 8);
-    assert!(abi_offset!(SockFprog, filter) == 8);
+    assert!(core::mem::offset_of!(SockFprog, filter) == 8);
     assert!(size_of::<SockFprog>() == 16);
 };
 
-flag_set! {
-    /// `seccomp(SECCOMP_SET_MODE_FILTER)`'s flags.
-    SeccompFlags: u32 {
-        /// `SECCOMP_FILTER_FLAG_TSYNC`: every thread of the process gets the filter.
-        ALL_THREADS = 1;
-    }
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum SeccompFlagsDomain {}
+
+impl crate::flags::Domain for SeccompFlagsDomain {
+    const NAME: &'static str = "SeccompFlags";
+}
+
+/// `seccomp(SECCOMP_SET_MODE_FILTER)`'s flags.
+pub type SeccompFlags = crate::flags::Flags<u32, SeccompFlagsDomain>;
+
+impl SeccompFlags {
+    /// `SECCOMP_FILTER_FLAG_TSYNC`: every thread of the process gets the filter.
+    pub const ALL_THREADS: Self = Self::from_bits(1);
 }
 
 /// `seccomp(SECCOMP_SET_MODE_FILTER)`: `filter` added to the calling thread's system call

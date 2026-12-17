@@ -108,13 +108,16 @@ impl<A: Allocator + Clone> Fuse8<A> {
         let mut keys = LinearGuard::new(with alloc = cx { CapVec::from_slice(keys) }, |v| v.drop_with(cx));
         keys.sort_unstable();
         keys.dedup();
-        let (segment_length, mut segments) =
-            sizes(keys.len()).expect("filter size exceeds its u32 slot space");
+        let (segment_length, mut segments) = match sizes(keys.len()) {
+            Ok(size) => size,
+            Err(error) => panic!("filter size exceeds its u32 slot space: {error:?}"),
+        };
         let mut seeds = SplitMix64::new(SEEDS);
         let mut failed: u32 = 0;
         loop {
-            let (first_slots, total_slots) = checked_slot_counts(segments, segment_length)
-                .expect("filter slot count must fit in u32");
+            let Some((first_slots, total_slots)) = checked_slot_counts(segments, segment_length) else {
+                panic!("filter slot count must fit in u32");
+            };
             let mut filter = Fuse8 {
                 seed: seeds.next_u64(),
                 segment_length,

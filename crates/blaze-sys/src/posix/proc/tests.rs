@@ -9,43 +9,86 @@ use core::mem::offset_of;
 use super::*;
 use crate::Errno;
 
-use crate::posix::same_shape;
-
-/// Each named field at libc's offset.
-macro_rules! same_offsets {
-    ($ours:ty, $theirs:ty, $($field:ident),*) => {
-        $(assert_eq!(
-            offset_of!($ours, $field),
-            offset_of!($theirs, $field),
-            concat!(stringify!($ours), ".", stringify!($field)),
-        );)*
-    };
-}
-
-use crate::posix::abi_number;
+use crate::posix::{abi_number, same_shape};
 
 #[test]
 fn the_layouts_are_libcs() {
     same_shape::<stat, libc::stat>();
-    same_offsets!(stat, libc::stat, st_dev, st_ino, st_nlink, st_mode, st_uid, st_gid, st_rdev, st_size, st_blksize, st_blocks, st_atime, st_atime_nsec, st_mtime, st_mtime_nsec, st_ctime, st_ctime_nsec);
+    assert_eq!(offset_of!(stat, st_dev), offset_of!(libc::stat, st_dev), "stat.st_dev");
+    assert_eq!(offset_of!(stat, st_ino), offset_of!(libc::stat, st_ino), "stat.st_ino");
+    assert_eq!(offset_of!(stat, st_nlink), offset_of!(libc::stat, st_nlink), "stat.st_nlink");
+    assert_eq!(offset_of!(stat, st_mode), offset_of!(libc::stat, st_mode), "stat.st_mode");
+    assert_eq!(offset_of!(stat, st_uid), offset_of!(libc::stat, st_uid), "stat.st_uid");
+    assert_eq!(offset_of!(stat, st_gid), offset_of!(libc::stat, st_gid), "stat.st_gid");
+    assert_eq!(offset_of!(stat, st_rdev), offset_of!(libc::stat, st_rdev), "stat.st_rdev");
+    assert_eq!(offset_of!(stat, st_size), offset_of!(libc::stat, st_size), "stat.st_size");
+    assert_eq!(offset_of!(stat, st_blksize), offset_of!(libc::stat, st_blksize), "stat.st_blksize");
+    assert_eq!(offset_of!(stat, st_blocks), offset_of!(libc::stat, st_blocks), "stat.st_blocks");
+    assert_eq!(offset_of!(stat, st_atime), offset_of!(libc::stat, st_atime), "stat.st_atime");
+    assert_eq!(offset_of!(stat, st_atime_nsec), offset_of!(libc::stat, st_atime_nsec), "stat.st_atime_nsec");
+    assert_eq!(offset_of!(stat, st_mtime), offset_of!(libc::stat, st_mtime), "stat.st_mtime");
+    assert_eq!(offset_of!(stat, st_mtime_nsec), offset_of!(libc::stat, st_mtime_nsec), "stat.st_mtime_nsec");
+    assert_eq!(offset_of!(stat, st_ctime), offset_of!(libc::stat, st_ctime), "stat.st_ctime");
+    assert_eq!(offset_of!(stat, st_ctime_nsec), offset_of!(libc::stat, st_ctime_nsec), "stat.st_ctime_nsec");
     #[cfg(target_os = "linux")]
     {
         same_shape::<statfs, libc::statfs>();
         same_shape::<Elf64_Phdr, libc::Elf64_Phdr>();
-        same_offsets!(Elf64_Phdr, libc::Elf64_Phdr, p_type, p_flags, p_offset, p_vaddr, p_paddr, p_filesz, p_memsz, p_align);
+        assert_eq!(offset_of!(Elf64_Phdr, p_type), offset_of!(libc::Elf64_Phdr, p_type), "Elf64_Phdr.p_type");
+        assert_eq!(offset_of!(Elf64_Phdr, p_flags), offset_of!(libc::Elf64_Phdr, p_flags), "Elf64_Phdr.p_flags");
+        assert_eq!(offset_of!(Elf64_Phdr, p_offset), offset_of!(libc::Elf64_Phdr, p_offset), "Elf64_Phdr.p_offset");
+        assert_eq!(offset_of!(Elf64_Phdr, p_vaddr), offset_of!(libc::Elf64_Phdr, p_vaddr), "Elf64_Phdr.p_vaddr");
+        assert_eq!(offset_of!(Elf64_Phdr, p_paddr), offset_of!(libc::Elf64_Phdr, p_paddr), "Elf64_Phdr.p_paddr");
+        assert_eq!(offset_of!(Elf64_Phdr, p_filesz), offset_of!(libc::Elf64_Phdr, p_filesz), "Elf64_Phdr.p_filesz");
+        assert_eq!(offset_of!(Elf64_Phdr, p_memsz), offset_of!(libc::Elf64_Phdr, p_memsz), "Elf64_Phdr.p_memsz");
+        assert_eq!(offset_of!(Elf64_Phdr, p_align), offset_of!(libc::Elf64_Phdr, p_align), "Elf64_Phdr.p_align");
         same_shape::<Sysinfo, libc::sysinfo>();
-        same_offsets!(Sysinfo, libc::sysinfo, uptime, loads, totalram, freeram, sharedram, bufferram, totalswap, freeswap, procs, totalhigh, freehigh, mem_unit);
+        assert_eq!(offset_of!(Sysinfo, uptime), offset_of!(libc::sysinfo, uptime), "Sysinfo.uptime");
+        assert_eq!(offset_of!(Sysinfo, loads), offset_of!(libc::sysinfo, loads), "Sysinfo.loads");
+        assert_eq!(offset_of!(Sysinfo, totalram), offset_of!(libc::sysinfo, totalram), "Sysinfo.totalram");
+        assert_eq!(offset_of!(Sysinfo, freeram), offset_of!(libc::sysinfo, freeram), "Sysinfo.freeram");
+        assert_eq!(offset_of!(Sysinfo, sharedram), offset_of!(libc::sysinfo, sharedram), "Sysinfo.sharedram");
+        assert_eq!(offset_of!(Sysinfo, bufferram), offset_of!(libc::sysinfo, bufferram), "Sysinfo.bufferram");
+        assert_eq!(offset_of!(Sysinfo, totalswap), offset_of!(libc::sysinfo, totalswap), "Sysinfo.totalswap");
+        assert_eq!(offset_of!(Sysinfo, freeswap), offset_of!(libc::sysinfo, freeswap), "Sysinfo.freeswap");
+        assert_eq!(offset_of!(Sysinfo, procs), offset_of!(libc::sysinfo, procs), "Sysinfo.procs");
+        assert_eq!(offset_of!(Sysinfo, totalhigh), offset_of!(libc::sysinfo, totalhigh), "Sysinfo.totalhigh");
+        assert_eq!(offset_of!(Sysinfo, freehigh), offset_of!(libc::sysinfo, freehigh), "Sysinfo.freehigh");
+        assert_eq!(offset_of!(Sysinfo, mem_unit), offset_of!(libc::sysinfo, mem_unit), "Sysinfo.mem_unit");
         same_shape::<RemoteSlice, libc::iovec>();
         assert_eq!(offset_of!(RemoteSlice, base), offset_of!(libc::iovec, iov_base));
         assert_eq!(offset_of!(RemoteSlice, len), offset_of!(libc::iovec, iov_len));
     }
     #[cfg(target_os = "macos")]
     {
-        same_offsets!(stat, libc::stat, st_birthtime, st_flags, st_gen);
+        assert_eq!(offset_of!(stat, st_birthtime), offset_of!(libc::stat, st_birthtime), "stat.st_birthtime");
+        assert_eq!(offset_of!(stat, st_flags), offset_of!(libc::stat, st_flags), "stat.st_flags");
+        assert_eq!(offset_of!(stat, st_gen), offset_of!(libc::stat, st_gen), "stat.st_gen");
         same_shape::<statfs, libc::statfs>();
-        same_offsets!(statfs, libc::statfs, f_bsize, f_iosize, f_blocks, f_bfree, f_bavail, f_files, f_ffree, f_fsid, f_owner, f_type, f_flags, f_fssubtype, f_fstypename, f_mntonname, f_mntfromname, f_flags_ext);
+        assert_eq!(offset_of!(statfs, f_bsize), offset_of!(libc::statfs, f_bsize), "statfs.f_bsize");
+        assert_eq!(offset_of!(statfs, f_iosize), offset_of!(libc::statfs, f_iosize), "statfs.f_iosize");
+        assert_eq!(offset_of!(statfs, f_blocks), offset_of!(libc::statfs, f_blocks), "statfs.f_blocks");
+        assert_eq!(offset_of!(statfs, f_bfree), offset_of!(libc::statfs, f_bfree), "statfs.f_bfree");
+        assert_eq!(offset_of!(statfs, f_bavail), offset_of!(libc::statfs, f_bavail), "statfs.f_bavail");
+        assert_eq!(offset_of!(statfs, f_files), offset_of!(libc::statfs, f_files), "statfs.f_files");
+        assert_eq!(offset_of!(statfs, f_ffree), offset_of!(libc::statfs, f_ffree), "statfs.f_ffree");
+        assert_eq!(offset_of!(statfs, f_fsid), offset_of!(libc::statfs, f_fsid), "statfs.f_fsid");
+        assert_eq!(offset_of!(statfs, f_owner), offset_of!(libc::statfs, f_owner), "statfs.f_owner");
+        assert_eq!(offset_of!(statfs, f_type), offset_of!(libc::statfs, f_type), "statfs.f_type");
+        assert_eq!(offset_of!(statfs, f_flags), offset_of!(libc::statfs, f_flags), "statfs.f_flags");
+        assert_eq!(offset_of!(statfs, f_fssubtype), offset_of!(libc::statfs, f_fssubtype), "statfs.f_fssubtype");
+        assert_eq!(offset_of!(statfs, f_fstypename), offset_of!(libc::statfs, f_fstypename), "statfs.f_fstypename");
+        assert_eq!(offset_of!(statfs, f_mntonname), offset_of!(libc::statfs, f_mntonname), "statfs.f_mntonname");
+        assert_eq!(offset_of!(statfs, f_mntfromname), offset_of!(libc::statfs, f_mntfromname), "statfs.f_mntfromname");
+        assert_eq!(offset_of!(statfs, f_flags_ext), offset_of!(libc::statfs, f_flags_ext), "statfs.f_flags_ext");
         same_shape::<attrlist, libc::attrlist>();
-        same_offsets!(attrlist, libc::attrlist, bitmapcount, reserved, commonattr, volattr, dirattr, fileattr, forkattr);
+        assert_eq!(offset_of!(attrlist, bitmapcount), offset_of!(libc::attrlist, bitmapcount), "attrlist.bitmapcount");
+        assert_eq!(offset_of!(attrlist, reserved), offset_of!(libc::attrlist, reserved), "attrlist.reserved");
+        assert_eq!(offset_of!(attrlist, commonattr), offset_of!(libc::attrlist, commonattr), "attrlist.commonattr");
+        assert_eq!(offset_of!(attrlist, volattr), offset_of!(libc::attrlist, volattr), "attrlist.volattr");
+        assert_eq!(offset_of!(attrlist, dirattr), offset_of!(libc::attrlist, dirattr), "attrlist.dirattr");
+        assert_eq!(offset_of!(attrlist, fileattr), offset_of!(libc::attrlist, fileattr), "attrlist.fileattr");
+        assert_eq!(offset_of!(attrlist, forkattr), offset_of!(libc::attrlist, forkattr), "attrlist.forkattr");
         same_shape::<fstore_t, libc::fstore_t>();
         assert_eq!(offset_of!(fstore_t, flags), offset_of!(libc::fstore_t, fst_flags));
         assert_eq!(offset_of!(fstore_t, posmode), offset_of!(libc::fstore_t, fst_posmode));
@@ -159,7 +202,7 @@ fn the_constants_are_libcs() {
         assert_eq!(abi_number(PROX_FDTYPE_VNODE), abi_number(libc::PROX_FDTYPE_VNODE), "PROX_FDTYPE_VNODE");
         assert_eq!(abi_number(PROX_FDTYPE_SOCKET), abi_number(libc::PROX_FDTYPE_SOCKET), "PROX_FDTYPE_SOCKET");
         assert_eq!(abi_number(VM_FLAGS_SUPERPAGE_SIZE_2MB), abi_number(libc::VM_FLAGS_SUPERPAGE_SIZE_2MB), "VM_FLAGS_SUPERPAGE_SIZE_2MB");
-        // Read libc's actual discriminants. A local numeric match would defeat the ABI comparison.
+        // libc 0.2.191 defines a repr(u32) enum without From. Compare its actual discriminants.
         let qos = |class: libc::qos_class_t| class as i64;
         assert_eq!(abi_number(QOS_CLASS_USER_INTERACTIVE), qos(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE), "QOS_CLASS_USER_INTERACTIVE");
         assert_eq!(abi_number(QOS_CLASS_USER_INITIATED), qos(libc::qos_class_t::QOS_CLASS_USER_INITIATED), "QOS_CLASS_USER_INITIATED");

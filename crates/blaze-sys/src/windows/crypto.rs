@@ -57,11 +57,11 @@ pub struct CERT_CONTEXT {
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 const _: () = {
     assert!(size_of::<CERT_CONTEXT>() == 40 && align_of::<CERT_CONTEXT>() == 8);
-    assert!(abi_offset!(CERT_CONTEXT, dwCertEncodingType) == 0);
-    assert!(abi_offset!(CERT_CONTEXT, pbCertEncoded) == 8);
-    assert!(abi_offset!(CERT_CONTEXT, cbCertEncoded) == 16);
-    assert!(abi_offset!(CERT_CONTEXT, pCertInfo) == 24);
-    assert!(abi_offset!(CERT_CONTEXT, hCertStore) == 32);
+    assert!(core::mem::offset_of!(CERT_CONTEXT, dwCertEncodingType) == 0);
+    assert!(core::mem::offset_of!(CERT_CONTEXT, pbCertEncoded) == 8);
+    assert!(core::mem::offset_of!(CERT_CONTEXT, cbCertEncoded) == 16);
+    assert!(core::mem::offset_of!(CERT_CONTEXT, pCertInfo) == 24);
+    assert!(core::mem::offset_of!(CERT_CONTEXT, hCertStore) == 32);
 };
 
 // SAFETY: wincrypt.h uses WINAPI, pointer-sized store/provider handles, DWORD

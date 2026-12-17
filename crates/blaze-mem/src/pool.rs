@@ -30,8 +30,9 @@ use core::{
 use blaze_reclaim::{Grace, Horizon};
 
 use crate::{
-    MemError, Region, RegionVec, Tag,
+    MemError, Region, Tag,
     error::fail,
+    region_column::RegionColumn,
     stack::{LinkTable, Stack},
     sync::{abort, atomic::{AtomicU32, Ordering}},
     tag,
@@ -705,7 +706,7 @@ struct Retired {
 /// commits pages on demand and reuses a drained prefix in place.
 pub struct Limbo<'p, T> {
     pool: &'p Pool<T>,
-    held: RegionVec<Retired>,
+    held: RegionColumn<Retired>,
     /// Live entries start at head, wrapping only once the reservation fills.
     head: usize,
     len: usize,
@@ -714,7 +715,7 @@ pub struct Limbo<'p, T> {
 impl<'p, T> Limbo<'p, T> {
     /// Reserves the column without committing pages for unused slots.
     pub fn new(pool: &'p Pool<T>) -> Result<Limbo<'p, T>, MemError> {
-        let held = RegionVec::new(crate::index(pool.max()), pool.tag())?;
+        let held = RegionColumn::new(crate::index(pool.max()), pool.tag())?;
         Ok(Limbo { pool, held, head: 0, len: 0 })
     }
 

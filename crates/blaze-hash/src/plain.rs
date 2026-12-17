@@ -18,8 +18,8 @@
 //! full `specialization`, where an impl could apply for `'static` and not for `'a`, and
 //! codegen, which erases lifetimes, could not tell). Each parameter appears once, with no
 //! lifetime bound. Allocator and index bounds come from the owner types themselves. The
-//! only extra bound is [`PlainKey`], a `#[rustc_specialization_trait]`, whose every impl must itself
-//! be always applicable: each is lifetime-free and says nothing of `'static`.
+//! extra bounds are [`PlainKey`] and [`HashOwner`]. Both are specialization traits whose
+//! implementations must always apply regardless of lifetimes.
 //!
 //! # What specialization does not buy here
 //!
@@ -81,15 +81,34 @@ pub unsafe trait PlainKey: Copy + Eq + Hash {
     const UNIFORM: bool = false;
 }
 
-macro_rules! plain {
-    ($($ty:ty),* $(,)?) => {$(
-        // SAFETY: an integer, `bool` or `char` has no padding and holds no address, and two
-        // are equal exactly when their bytes are.
-        unsafe impl PlainKey for $ty {}
-    )*};
-}
-
-plain!(u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize, bool, char);
+// SAFETY: u8 has no padding or pointers and a unique bit pattern per value.
+unsafe impl PlainKey for u8 {}
+// SAFETY: u16 has no padding or pointers and a unique bit pattern per value.
+unsafe impl PlainKey for u16 {}
+// SAFETY: u32 has no padding or pointers and a unique bit pattern per value.
+unsafe impl PlainKey for u32 {}
+// SAFETY: u64 has no padding or pointers and a unique bit pattern per value.
+unsafe impl PlainKey for u64 {}
+// SAFETY: u128 has no padding or pointers and a unique bit pattern per value.
+unsafe impl PlainKey for u128 {}
+// SAFETY: usize has no padding or pointers and a unique bit pattern per value.
+unsafe impl PlainKey for usize {}
+// SAFETY: i8 has no padding or pointers and a unique bit pattern per value.
+unsafe impl PlainKey for i8 {}
+// SAFETY: i16 has no padding or pointers and a unique bit pattern per value.
+unsafe impl PlainKey for i16 {}
+// SAFETY: i32 has no padding or pointers and a unique bit pattern per value.
+unsafe impl PlainKey for i32 {}
+// SAFETY: i64 has no padding or pointers and a unique bit pattern per value.
+unsafe impl PlainKey for i64 {}
+// SAFETY: i128 has no padding or pointers and a unique bit pattern per value.
+unsafe impl PlainKey for i128 {}
+// SAFETY: isize has no padding or pointers and a unique bit pattern per value.
+unsafe impl PlainKey for isize {}
+// SAFETY: bool has one byte, either zero or one.
+unsafe impl PlainKey for bool {}
+// SAFETY: char stores exactly the Unicode scalar value in four bytes.
+unsafe impl PlainKey for char {}
 
 // SAFETY: an array's stride is its element's size, so it has no padding between elements and
 // none of its own; it holds what its elements hold, and two arrays are equal exactly when each
@@ -271,36 +290,36 @@ impl<Q: ?Sized> BorrowedHash for Q {
     }
 }
 
-macro_rules! borrow_hash {
-    ([$($params:tt)*] $owner:ty) => {
-        impl<$($params)*> BorrowedHash for $owner {
-            #[inline(always)]
-            fn uses_plain() -> bool {
-                <<Self as core::ops::Deref>::Target as BorrowedHash>::uses_plain()
-            }
+// Only owners whose Eq and Hash follow their dereference target may opt in.
+#[rustc_specialization_trait]
+trait HashOwner: core::ops::Deref {}
 
-            #[inline(always)]
-            fn borrowed_hash(&self) -> Option<u64> {
-                BorrowedHash::borrowed_hash(&**self)
-            }
-        }
-    };
-}
-
-borrow_hash!([T: ?Sized] &T);
-borrow_hash!([T: ?Sized] &mut T);
-borrow_hash!([T] blaze_own::cap::Box<T>);
-borrow_hash!([T] blaze_own::cap::BrandedBox<'_, T>);
-borrow_hash!([T] blaze_own::cap::Arc<T>);
-borrow_hash!([T] blaze_own::cap::Rc<T>);
+impl<T: ?Sized> HashOwner for &T {}
+impl<T: ?Sized> HashOwner for &mut T {}
+impl<T> HashOwner for blaze_own::cap::Box<T> {}
+impl<T> HashOwner for blaze_own::cap::BrandedBox<'_, T> {}
+impl<T> HashOwner for blaze_own::cap::Arc<T> {}
+impl<T> HashOwner for blaze_own::cap::Rc<T> {}
 // Only the unit-header alias compares by the slice alone.
-borrow_hash!([T] blaze_own::cap::ThinArcSlice<T>);
-borrow_hash!([T, I: blaze_own::LenIdx] blaze_own::cap::VecIdx<T, I>);
-borrow_hash!([T, I: blaze_own::LenIdx] blaze_own::cap::BrandedVecIdx<'_, T, I>);
-borrow_hash!([T: ?Sized, A: core::alloc::Allocator] blaze_own::Box<T, A>);
-borrow_hash!([T: ?Sized, A: core::alloc::Allocator] blaze_own::Arc<T, A>);
-borrow_hash!([T: ?Sized, A: core::alloc::Allocator] blaze_own::Rc<T, A>);
-borrow_hash!([T, A: core::alloc::Allocator] blaze_own::Vec<T, A>);
+impl<T> HashOwner for blaze_own::cap::ThinArcSlice<T> {}
+impl<T, I: blaze_own::LenIdx> HashOwner for blaze_own::cap::VecIdx<T, I> {}
+impl<T, I: blaze_own::LenIdx> HashOwner for blaze_own::cap::BrandedVecIdx<'_, T, I> {}
+impl<T: ?Sized, A: core::alloc::Allocator> HashOwner for blaze_own::Box<T, A> {}
+impl<T: ?Sized, A: core::alloc::Allocator> HashOwner for blaze_own::Arc<T, A> {}
+impl<T: ?Sized, A: core::alloc::Allocator> HashOwner for blaze_own::Rc<T, A> {}
+impl<T, A: core::alloc::Allocator> HashOwner for blaze_own::Vec<T, A> {}
+
+impl<Q: HashOwner> BorrowedHash for Q {
+    #[inline(always)]
+    fn uses_plain() -> bool {
+        <Q::Target as BorrowedHash>::uses_plain()
+    }
+
+    #[inline(always)]
+    fn borrowed_hash(&self) -> Option<u64> {
+        BorrowedHash::borrowed_hash(&**self)
+    }
+}
 
 #[cfg(test)]
 mod tests {

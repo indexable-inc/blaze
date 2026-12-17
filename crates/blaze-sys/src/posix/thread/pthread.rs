@@ -684,7 +684,7 @@ pub fn this_thread_stack() -> Result<StackRange, Errno> {
     let sp = core::hint::black_box(core::ptr::addr_of!(local)).addr();
     let file = openat(
         CWD,
-        crate::Path::new(cstr!("/proc/self/maps")),
+        crate::Path::new(const { crate::cstr_from_nul(b"/proc/self/maps\0") }),
         OpenFlags::READ.with(OpenFlags::CLOSE_ON_EXEC),
         0,
     )?;

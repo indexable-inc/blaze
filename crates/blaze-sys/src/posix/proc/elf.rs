@@ -48,13 +48,13 @@ pub struct Elf64_Phdr {
 const _: () = {
     assert!(size_of::<Elf64_Phdr>() == 56);
     assert!(align_of::<Elf64_Phdr>() == 8);
-    assert!(abi_offset!(Elf64_Phdr, p_type) == 0);
-    assert!(abi_offset!(Elf64_Phdr, p_flags) == 4);
-    assert!(abi_offset!(Elf64_Phdr, p_offset) == 8);
-    assert!(abi_offset!(Elf64_Phdr, p_vaddr) == 16);
-    assert!(abi_offset!(Elf64_Phdr, p_filesz) == 32);
-    assert!(abi_offset!(Elf64_Phdr, p_memsz) == 40);
-    assert!(abi_offset!(Elf64_Phdr, p_align) == 48);
+    assert!(core::mem::offset_of!(Elf64_Phdr, p_type) == 0);
+    assert!(core::mem::offset_of!(Elf64_Phdr, p_flags) == 4);
+    assert!(core::mem::offset_of!(Elf64_Phdr, p_offset) == 8);
+    assert!(core::mem::offset_of!(Elf64_Phdr, p_vaddr) == 16);
+    assert!(core::mem::offset_of!(Elf64_Phdr, p_filesz) == 32);
+    assert!(core::mem::offset_of!(Elf64_Phdr, p_memsz) == 40);
+    assert!(core::mem::offset_of!(Elf64_Phdr, p_align) == 48);
 };
 
 /// `PT_LOAD` (elf.h): a segment the loader maps.

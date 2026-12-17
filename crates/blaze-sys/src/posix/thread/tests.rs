@@ -10,126 +10,243 @@ use super::*;
 
 use crate::posix::same_shape;
 
-/// Each named field at libc's offset.
-macro_rules! same_offsets {
-    ($ours:ty, $theirs:ty, $($field:ident),*) => {
-        $(assert_eq!(
-            offset_of!($ours, $field),
-            offset_of!($theirs, $field),
-            concat!(stringify!($ours), ".", stringify!($field)),
-        );)*
-    };
-}
-
 #[test]
 fn the_layouts_are_libcs() {
     same_shape::<utsname, libc::utsname>();
-    same_offsets!(utsname, libc::utsname, sysname, nodename, release, version, machine);
+    assert_eq!(offset_of!(utsname, sysname), offset_of!(libc::utsname, sysname), "utsname.sysname");
+    assert_eq!(offset_of!(utsname, nodename), offset_of!(libc::utsname, nodename), "utsname.nodename");
+    assert_eq!(offset_of!(utsname, release), offset_of!(libc::utsname, release), "utsname.release");
+    assert_eq!(offset_of!(utsname, version), offset_of!(libc::utsname, version), "utsname.version");
+    assert_eq!(offset_of!(utsname, machine), offset_of!(libc::utsname, machine), "utsname.machine");
     same_shape::<rlim_t, libc::rlim_t>();
     same_shape::<rlimit, libc::rlimit>();
-    same_offsets!(rlimit, libc::rlimit, rlim_cur, rlim_max);
+    assert_eq!(offset_of!(rlimit, rlim_cur), offset_of!(libc::rlimit, rlim_cur), "rlimit.rlim_cur");
+    assert_eq!(offset_of!(rlimit, rlim_max), offset_of!(libc::rlimit, rlim_max), "rlimit.rlim_max");
     same_shape::<rusage, libc::rusage>();
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn the_linux_layouts_are_libcs() {
-    same_offsets!(utsname, libc::utsname, domainname);
-    same_shape::<cpu_set_t, libc::cpu_set_t>();
+    // On macOS libc models pthread_t as an integer. Compare only its size and alignment.
     same_shape::<pthread_t, libc::pthread_t>();
     same_shape::<pthread_key_t, libc::pthread_key_t>();
     same_shape::<pthread_attr_t, libc::pthread_attr_t>();
     same_shape::<pthread_mutex_t, libc::pthread_mutex_t>();
     same_shape::<pthread_cond_t, libc::pthread_cond_t>();
     same_shape::<Dl_info, libc::Dl_info>();
-    same_offsets!(Dl_info, libc::Dl_info, dli_fname, dli_fbase, dli_sname, dli_saddr);
-    same_shape::<dl_phdr_info, libc::dl_phdr_info>();
-    same_offsets!(
-        dl_phdr_info,
-        libc::dl_phdr_info,
-        dlpi_addr,
-        dlpi_name,
-        dlpi_phdr,
-        dlpi_phnum,
-        dlpi_adds,
-        dlpi_subs,
-        dlpi_tls_modid,
-        dlpi_tls_data
-    );
+    assert_eq!(offset_of!(Dl_info, dli_fname), offset_of!(libc::Dl_info, dli_fname), "Dl_info.dli_fname");
+    assert_eq!(offset_of!(Dl_info, dli_fbase), offset_of!(libc::Dl_info, dli_fbase), "Dl_info.dli_fbase");
+    assert_eq!(offset_of!(Dl_info, dli_sname), offset_of!(libc::Dl_info, dli_sname), "Dl_info.dli_sname");
+    assert_eq!(offset_of!(Dl_info, dli_saddr), offset_of!(libc::Dl_info, dli_saddr), "Dl_info.dli_saddr");
     same_shape::<passwd, libc::passwd>();
-    same_offsets!(passwd, libc::passwd, pw_name, pw_passwd, pw_uid, pw_gid, pw_gecos, pw_dir, pw_shell);
+    assert_eq!(offset_of!(passwd, pw_name), offset_of!(libc::passwd, pw_name), "passwd.pw_name");
+    assert_eq!(offset_of!(passwd, pw_passwd), offset_of!(libc::passwd, pw_passwd), "passwd.pw_passwd");
+    assert_eq!(offset_of!(passwd, pw_uid), offset_of!(libc::passwd, pw_uid), "passwd.pw_uid");
+    assert_eq!(offset_of!(passwd, pw_gid), offset_of!(libc::passwd, pw_gid), "passwd.pw_gid");
+    assert_eq!(offset_of!(passwd, pw_gecos), offset_of!(libc::passwd, pw_gecos), "passwd.pw_gecos");
+    assert_eq!(offset_of!(passwd, pw_dir), offset_of!(libc::passwd, pw_dir), "passwd.pw_dir");
+    assert_eq!(offset_of!(passwd, pw_shell), offset_of!(libc::passwd, pw_shell), "passwd.pw_shell");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_linux_layouts_are_libcs() {
+    assert_eq!(offset_of!(utsname, domainname), offset_of!(libc::utsname, domainname), "utsname.domainname");
+    same_shape::<cpu_set_t, libc::cpu_set_t>();
+    same_shape::<dl_phdr_info, libc::dl_phdr_info>();
+    assert_eq!(offset_of!(dl_phdr_info, dlpi_addr), offset_of!(libc::dl_phdr_info, dlpi_addr), "dl_phdr_info.dlpi_addr");
+    assert_eq!(offset_of!(dl_phdr_info, dlpi_name), offset_of!(libc::dl_phdr_info, dlpi_name), "dl_phdr_info.dlpi_name");
+    assert_eq!(offset_of!(dl_phdr_info, dlpi_phdr), offset_of!(libc::dl_phdr_info, dlpi_phdr), "dl_phdr_info.dlpi_phdr");
+    assert_eq!(offset_of!(dl_phdr_info, dlpi_phnum), offset_of!(libc::dl_phdr_info, dlpi_phnum), "dl_phdr_info.dlpi_phnum");
+    assert_eq!(offset_of!(dl_phdr_info, dlpi_adds), offset_of!(libc::dl_phdr_info, dlpi_adds), "dl_phdr_info.dlpi_adds");
+    assert_eq!(offset_of!(dl_phdr_info, dlpi_subs), offset_of!(libc::dl_phdr_info, dlpi_subs), "dl_phdr_info.dlpi_subs");
+    assert_eq!(
+        offset_of!(dl_phdr_info, dlpi_tls_modid),
+        offset_of!(libc::dl_phdr_info, dlpi_tls_modid),
+        "dl_phdr_info.dlpi_tls_modid",
+    );
+    assert_eq!(
+        offset_of!(dl_phdr_info, dlpi_tls_data),
+        offset_of!(libc::dl_phdr_info, dlpi_tls_data),
+        "dl_phdr_info.dlpi_tls_data",
+    );
     assert_eq!(RTLD_DEFAULT, libc::RTLD_DEFAULT);
 }
 
 #[cfg(target_os = "macos")]
 #[test]
 fn the_macos_layouts_are_libcs() {
-    // Size only for `pthread_t`, where libc's is an integer: both are one word.
-    same_shape::<pthread_t, libc::pthread_t>();
-    same_shape::<pthread_key_t, libc::pthread_key_t>();
-    same_shape::<pthread_attr_t, libc::pthread_attr_t>();
-    same_shape::<pthread_mutex_t, libc::pthread_mutex_t>();
-    same_shape::<pthread_cond_t, libc::pthread_cond_t>();
-    same_shape::<Dl_info, libc::Dl_info>();
-    same_offsets!(Dl_info, libc::Dl_info, dli_fname, dli_fbase, dli_sname, dli_saddr);
-    same_shape::<passwd, libc::passwd>();
-    same_offsets!(passwd, libc::passwd, pw_name, pw_passwd, pw_uid, pw_gid, pw_gecos, pw_dir, pw_shell);
-    same_offsets!(passwd, libc::passwd, pw_change, pw_class, pw_expire);
+    assert_eq!(offset_of!(passwd, pw_change), offset_of!(libc::passwd, pw_change), "passwd.pw_change");
+    assert_eq!(offset_of!(passwd, pw_class), offset_of!(libc::passwd, pw_class), "passwd.pw_class");
+    assert_eq!(offset_of!(passwd, pw_expire), offset_of!(libc::passwd, pw_expire), "passwd.pw_expire");
     same_shape::<mach_port_t, libc::mach_port_t>();
     same_shape::<thread_flavor_t, libc::thread_flavor_t>();
     same_shape::<mach_msg_type_number_t, libc::mach_msg_type_number_t>();
     same_shape::<thread_basic_info, libc::thread_basic_info>();
-    same_offsets!(
-        thread_basic_info,
-        libc::thread_basic_info,
-        user_time,
-        system_time,
-        cpu_usage,
-        policy,
-        run_state,
-        flags,
-        suspend_count,
-        sleep_time
+    assert_eq!(
+        offset_of!(thread_basic_info, user_time),
+        offset_of!(libc::thread_basic_info, user_time),
+        "thread_basic_info.user_time",
+    );
+    assert_eq!(
+        offset_of!(thread_basic_info, system_time),
+        offset_of!(libc::thread_basic_info, system_time),
+        "thread_basic_info.system_time",
+    );
+    assert_eq!(
+        offset_of!(thread_basic_info, cpu_usage),
+        offset_of!(libc::thread_basic_info, cpu_usage),
+        "thread_basic_info.cpu_usage",
+    );
+    assert_eq!(
+        offset_of!(thread_basic_info, policy),
+        offset_of!(libc::thread_basic_info, policy),
+        "thread_basic_info.policy",
+    );
+    assert_eq!(
+        offset_of!(thread_basic_info, run_state),
+        offset_of!(libc::thread_basic_info, run_state),
+        "thread_basic_info.run_state",
+    );
+    assert_eq!(offset_of!(thread_basic_info, flags), offset_of!(libc::thread_basic_info, flags), "thread_basic_info.flags");
+    assert_eq!(
+        offset_of!(thread_basic_info, suspend_count),
+        offset_of!(libc::thread_basic_info, suspend_count),
+        "thread_basic_info.suspend_count",
+    );
+    assert_eq!(
+        offset_of!(thread_basic_info, sleep_time),
+        offset_of!(libc::thread_basic_info, sleep_time),
+        "thread_basic_info.sleep_time",
     );
     same_shape::<mach_task_basic_info, libc::mach_task_basic_info>();
-    same_offsets!(
-        mach_task_basic_info,
-        libc::mach_task_basic_info,
-        virtual_size,
-        resident_size,
-        resident_size_max,
-        user_time,
-        system_time,
-        policy,
-        suspend_count
+    assert_eq!(
+        offset_of!(mach_task_basic_info, virtual_size),
+        offset_of!(libc::mach_task_basic_info, virtual_size),
+        "mach_task_basic_info.virtual_size",
+    );
+    assert_eq!(
+        offset_of!(mach_task_basic_info, resident_size),
+        offset_of!(libc::mach_task_basic_info, resident_size),
+        "mach_task_basic_info.resident_size",
+    );
+    assert_eq!(
+        offset_of!(mach_task_basic_info, resident_size_max),
+        offset_of!(libc::mach_task_basic_info, resident_size_max),
+        "mach_task_basic_info.resident_size_max",
+    );
+    assert_eq!(
+        offset_of!(mach_task_basic_info, user_time),
+        offset_of!(libc::mach_task_basic_info, user_time),
+        "mach_task_basic_info.user_time",
+    );
+    assert_eq!(
+        offset_of!(mach_task_basic_info, system_time),
+        offset_of!(libc::mach_task_basic_info, system_time),
+        "mach_task_basic_info.system_time",
+    );
+    assert_eq!(
+        offset_of!(mach_task_basic_info, policy),
+        offset_of!(libc::mach_task_basic_info, policy),
+        "mach_task_basic_info.policy",
+    );
+    assert_eq!(
+        offset_of!(mach_task_basic_info, suspend_count),
+        offset_of!(libc::mach_task_basic_info, suspend_count),
+        "mach_task_basic_info.suspend_count",
     );
     same_shape::<proc_taskinfo, libc::proc_taskinfo>();
-    same_offsets!(
-        proc_taskinfo,
-        libc::proc_taskinfo,
-        pti_virtual_size,
-        pti_resident_size,
-        pti_total_user,
-        pti_total_system,
-        pti_threads_user,
-        pti_threads_system,
-        pti_policy,
-        pti_faults,
-        pti_threadnum,
-        pti_numrunning,
-        pti_priority
+    assert_eq!(
+        offset_of!(proc_taskinfo, pti_virtual_size),
+        offset_of!(libc::proc_taskinfo, pti_virtual_size),
+        "proc_taskinfo.pti_virtual_size",
+    );
+    assert_eq!(
+        offset_of!(proc_taskinfo, pti_resident_size),
+        offset_of!(libc::proc_taskinfo, pti_resident_size),
+        "proc_taskinfo.pti_resident_size",
+    );
+    assert_eq!(
+        offset_of!(proc_taskinfo, pti_total_user),
+        offset_of!(libc::proc_taskinfo, pti_total_user),
+        "proc_taskinfo.pti_total_user",
+    );
+    assert_eq!(
+        offset_of!(proc_taskinfo, pti_total_system),
+        offset_of!(libc::proc_taskinfo, pti_total_system),
+        "proc_taskinfo.pti_total_system",
+    );
+    assert_eq!(
+        offset_of!(proc_taskinfo, pti_threads_user),
+        offset_of!(libc::proc_taskinfo, pti_threads_user),
+        "proc_taskinfo.pti_threads_user",
+    );
+    assert_eq!(
+        offset_of!(proc_taskinfo, pti_threads_system),
+        offset_of!(libc::proc_taskinfo, pti_threads_system),
+        "proc_taskinfo.pti_threads_system",
+    );
+    assert_eq!(
+        offset_of!(proc_taskinfo, pti_policy),
+        offset_of!(libc::proc_taskinfo, pti_policy),
+        "proc_taskinfo.pti_policy",
+    );
+    assert_eq!(
+        offset_of!(proc_taskinfo, pti_faults),
+        offset_of!(libc::proc_taskinfo, pti_faults),
+        "proc_taskinfo.pti_faults",
+    );
+    assert_eq!(
+        offset_of!(proc_taskinfo, pti_threadnum),
+        offset_of!(libc::proc_taskinfo, pti_threadnum),
+        "proc_taskinfo.pti_threadnum",
+    );
+    assert_eq!(
+        offset_of!(proc_taskinfo, pti_numrunning),
+        offset_of!(libc::proc_taskinfo, pti_numrunning),
+        "proc_taskinfo.pti_numrunning",
+    );
+    assert_eq!(
+        offset_of!(proc_taskinfo, pti_priority),
+        offset_of!(libc::proc_taskinfo, pti_priority),
+        "proc_taskinfo.pti_priority",
     );
     same_shape::<proc_fdinfo, libc::proc_fdinfo>();
-    same_offsets!(proc_fdinfo, libc::proc_fdinfo, proc_fd, proc_fdtype);
+    assert_eq!(offset_of!(proc_fdinfo, proc_fd), offset_of!(libc::proc_fdinfo, proc_fd), "proc_fdinfo.proc_fd");
+    assert_eq!(offset_of!(proc_fdinfo, proc_fdtype), offset_of!(libc::proc_fdinfo, proc_fdtype), "proc_fdinfo.proc_fdtype");
     same_shape::<rusage_info_v4, libc::rusage_info_v4>();
     // libc has the vnode answers, not the socket ones: those rest on mach.rs's const asserts
     // and on `this_process_lists_its_own_socket_and_file` reading real answers through them.
     same_shape::<vinfo_stat, libc::vinfo_stat>();
-    same_offsets!(vinfo_stat, libc::vinfo_stat, vst_dev, vst_mode, vst_nlink, vst_ino, vst_uid, vst_gid, vst_atime, vst_mtime, vst_ctime, vst_birthtime, vst_size, vst_blocks, vst_blksize, vst_flags, vst_gen, vst_rdev, vst_qspare);
+    assert_eq!(offset_of!(vinfo_stat, vst_dev), offset_of!(libc::vinfo_stat, vst_dev), "vinfo_stat.vst_dev");
+    assert_eq!(offset_of!(vinfo_stat, vst_mode), offset_of!(libc::vinfo_stat, vst_mode), "vinfo_stat.vst_mode");
+    assert_eq!(offset_of!(vinfo_stat, vst_nlink), offset_of!(libc::vinfo_stat, vst_nlink), "vinfo_stat.vst_nlink");
+    assert_eq!(offset_of!(vinfo_stat, vst_ino), offset_of!(libc::vinfo_stat, vst_ino), "vinfo_stat.vst_ino");
+    assert_eq!(offset_of!(vinfo_stat, vst_uid), offset_of!(libc::vinfo_stat, vst_uid), "vinfo_stat.vst_uid");
+    assert_eq!(offset_of!(vinfo_stat, vst_gid), offset_of!(libc::vinfo_stat, vst_gid), "vinfo_stat.vst_gid");
+    assert_eq!(offset_of!(vinfo_stat, vst_atime), offset_of!(libc::vinfo_stat, vst_atime), "vinfo_stat.vst_atime");
+    assert_eq!(offset_of!(vinfo_stat, vst_mtime), offset_of!(libc::vinfo_stat, vst_mtime), "vinfo_stat.vst_mtime");
+    assert_eq!(offset_of!(vinfo_stat, vst_ctime), offset_of!(libc::vinfo_stat, vst_ctime), "vinfo_stat.vst_ctime");
+    assert_eq!(
+        offset_of!(vinfo_stat, vst_birthtime),
+        offset_of!(libc::vinfo_stat, vst_birthtime),
+        "vinfo_stat.vst_birthtime",
+    );
+    assert_eq!(offset_of!(vinfo_stat, vst_size), offset_of!(libc::vinfo_stat, vst_size), "vinfo_stat.vst_size");
+    assert_eq!(offset_of!(vinfo_stat, vst_blocks), offset_of!(libc::vinfo_stat, vst_blocks), "vinfo_stat.vst_blocks");
+    assert_eq!(offset_of!(vinfo_stat, vst_blksize), offset_of!(libc::vinfo_stat, vst_blksize), "vinfo_stat.vst_blksize");
+    assert_eq!(offset_of!(vinfo_stat, vst_flags), offset_of!(libc::vinfo_stat, vst_flags), "vinfo_stat.vst_flags");
+    assert_eq!(offset_of!(vinfo_stat, vst_gen), offset_of!(libc::vinfo_stat, vst_gen), "vinfo_stat.vst_gen");
+    assert_eq!(offset_of!(vinfo_stat, vst_rdev), offset_of!(libc::vinfo_stat, vst_rdev), "vinfo_stat.vst_rdev");
+    assert_eq!(offset_of!(vinfo_stat, vst_qspare), offset_of!(libc::vinfo_stat, vst_qspare), "vinfo_stat.vst_qspare");
     same_shape::<vnode_info, libc::vnode_info>();
-    same_offsets!(vnode_info, libc::vnode_info, vi_stat, vi_type, vi_pad, vi_fsid);
+    assert_eq!(offset_of!(vnode_info, vi_stat), offset_of!(libc::vnode_info, vi_stat), "vnode_info.vi_stat");
+    assert_eq!(offset_of!(vnode_info, vi_type), offset_of!(libc::vnode_info, vi_type), "vnode_info.vi_type");
+    assert_eq!(offset_of!(vnode_info, vi_pad), offset_of!(libc::vnode_info, vi_pad), "vnode_info.vi_pad");
+    assert_eq!(offset_of!(vnode_info, vi_fsid), offset_of!(libc::vnode_info, vi_fsid), "vnode_info.vi_fsid");
     same_shape::<vnode_info_path, libc::vnode_info_path>();
-    same_offsets!(vnode_info_path, libc::vnode_info_path, vip_vi, vip_path);
+    assert_eq!(offset_of!(vnode_info_path, vip_vi), offset_of!(libc::vnode_info_path, vip_vi), "vnode_info_path.vip_vi");
+    assert_eq!(
+        offset_of!(vnode_info_path, vip_path),
+        offset_of!(libc::vnode_info_path, vip_path),
+        "vnode_info_path.vip_path",
+    );
 }
 
 /// The libproc descriptor calls exist (the test links and calls each) and read this process's
@@ -409,7 +526,8 @@ fn the_loader_finds_what_is_loaded() {
     assert!(!info.dli_fname.is_null());
     // SAFETY: RTLD_DEFAULT is valid for lookups even when the symbol does not exist.
     assert!(unsafe { symbol(RTLD_DEFAULT, c"blaze_sys_no_such_symbol") }.is_none());
-    let here = address_info(the_loader_finds_what_is_loaded as *const c_void).expect("this test's own image");
+    static IMAGE_MARKER: u8 = 1;
+    let here = address_info(core::ptr::from_ref(&IMAGE_MARKER).cast()).expect("this test's own image");
     assert!(!here.dli_fbase.is_null());
 }
 

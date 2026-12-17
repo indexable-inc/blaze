@@ -28,16 +28,16 @@ use crate::posix::signal::errno;
 /// Every symbol this module declares, with why and whether Apple declares it.
 pub const SYMBOLS: &[(&CStr, crate::macos::Api, &str)] = &[
     (
-        cstr!("sandbox_init_with_parameters"),
+        crate::cstr_from_nul(b"sandbox_init_with_parameters\0"),
         crate::macos::Api::Private,
         "a hermetic child's Seatbelt profile, given as text, applied in the child before exec \
          (the call sandbox-exec makes); public sandbox_init takes no profile text",
     ),
-    (cstr!("sandbox_free_error"), crate::macos::Api::Private, "frees sandbox_init_with_parameters' error text"),
-    (cstr!("killpg"), crate::macos::Api::Public, "a hermetic run's deadline or budget stop sent to its whole group"),
-    (cstr!("proc_pid_rusage"), crate::macos::Api::Public, "a hermetic child's CPU time and footprint, its budget's meter"),
+    (crate::cstr_from_nul(b"sandbox_free_error\0"), crate::macos::Api::Private, "frees sandbox_init_with_parameters' error text"),
+    (crate::cstr_from_nul(b"killpg\0"), crate::macos::Api::Public, "a hermetic run's deadline or budget stop sent to its whole group"),
+    (crate::cstr_from_nul(b"proc_pid_rusage\0"), crate::macos::Api::Public, "a hermetic child's CPU time and footprint, its budget's meter"),
     (
-        cstr!("proc_listpgrppids"),
+        crate::cstr_from_nul(b"proc_listpgrppids\0"),
         crate::macos::Api::Public,
         "enumerates live PIDs in a hermetic child's process group so metering covers helpers too",
     ),

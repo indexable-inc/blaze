@@ -158,8 +158,8 @@ struct Launch<T> {
 const _: () = {
     assert!(size_of::<Launch<u8>>() == 16);
     assert!(align_of::<Launch<u8>>() == 8);
-    assert!(abi_offset!(Launch<u8>, entry) == 0);
-    assert!(abi_offset!(Launch<u8>, arg) == 8);
+    assert!(core::mem::offset_of!(Launch<u8>, entry) == 0);
+    assert!(core::mem::offset_of!(Launch<u8>, arg) == 8);
 };
 
 /// The words below the stack's 16-byte-aligned top that the trampoline reads: `[sp]` the

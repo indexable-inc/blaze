@@ -131,13 +131,14 @@ impl MacFacts {
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub fn probe() -> Result<MacFacts, FactsError> {
+        const PRODUCT_VERSION: &core::ffi::CStr = crate::cstr_from_nul(b"kern.osproductversion\0");
         let mut text = [0u8; 32];
         let mut len = text.len();
         // SAFETY: static NUL-terminated key, disjoint live buffer and length pointer.
         // The initial length is the buffer capacity and null newp requests a read.
         let said = unsafe {
             cold::sysctlbyname(
-                cstr!("kern.osproductversion").as_ptr(),
+                PRODUCT_VERSION.as_ptr(),
                 text.as_mut_ptr().cast::<c_void>(),
                 core::ptr::addr_of_mut!(len),
                 core::ptr::null_mut(),

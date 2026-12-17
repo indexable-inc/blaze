@@ -498,11 +498,14 @@ pub const AF_UNIX: c_int = 1;
 /// `AF_INET` (sys/socket.h).
 /// replaces libc::AF_INET
 pub const AF_INET: c_int = 2;
-posix_int! {
-    /// `AF_INET6` (sys/socket.h).
-    /// replaces libc::AF_INET6
-    AF_INET6 = { linux: 10, macos: 30 };
-}
+/// `AF_INET6` (sys/socket.h).
+/// replaces libc::AF_INET6
+#[cfg(target_os = "linux")]
+pub const AF_INET6: c_int = 10;
+/// `AF_INET6` (sys/socket.h).
+/// replaces libc::AF_INET6
+#[cfg(target_os = "macos")]
+pub const AF_INET6: c_int = 30;
 
 /// `SOCK_STREAM` (sys/socket.h).
 /// replaces libc::SOCK_STREAM
@@ -520,11 +523,14 @@ pub const SOCK_CLOEXEC: c_int = 0o2000000;
 #[cfg(target_os = "linux")]
 pub const SOCK_NONBLOCK: c_int = 0o4000;
 
-posix_int! {
-    /// `SOMAXCONN` (sys/socket.h): the largest backlog `listen` keeps.
-    /// replaces libc::SOMAXCONN
-    SOMAXCONN = { linux: 4096, macos: 128 };
-}
+/// `SOMAXCONN` (sys/socket.h): the largest backlog `listen` keeps.
+/// replaces libc::SOMAXCONN
+#[cfg(target_os = "linux")]
+pub const SOMAXCONN: c_int = 4096;
+/// `SOMAXCONN` (sys/socket.h): the largest backlog `listen` keeps.
+/// replaces libc::SOMAXCONN
+#[cfg(target_os = "macos")]
+pub const SOMAXCONN: c_int = 128;
 
 /// `SHUT_RDWR` (sys/socket.h): both directions; `crate::linux::Shutdown::Both` in the typed
 /// call. Kept for an io_uring `shutdown`'s operand.
@@ -554,42 +560,96 @@ pub const SOL_LOCAL: c_int = 0;
 pub const LOCAL_PEERPID: c_int = 0x002;
 
 // SOL_SOCKET options from asm-generic/socket.h (Linux) and sys/socket.h (macOS).
-posix_int! {
-    /// `SOL_SOCKET`.
-    /// replaces libc::SOL_SOCKET
-    SOL_SOCKET = { linux: 1, macos: 0xffff };
-    /// `SO_REUSEADDR`.
-    /// replaces libc::SO_REUSEADDR
-    SO_REUSEADDR = { linux: 2, macos: 0x0004 };
-    /// `SO_TYPE`: the socket's kind (`SOCK_STREAM`, ...).
-    /// replaces libc::SO_TYPE
-    SO_TYPE = { linux: 3, macos: 0x1008 };
-    /// `SO_ERROR`: the pending error, cleared by the read ([`pending_error`]).
-    /// replaces libc::SO_ERROR
-    SO_ERROR = { linux: 4, macos: 0x1007 };
-    /// `SO_BROADCAST`: permit sending broadcast datagrams on a datagram socket.
-    /// replaces libc::SO_BROADCAST
-    SO_BROADCAST = { linux: 6, macos: 0x0020 };
-    /// `SO_SNDBUF`.
-    /// replaces libc::SO_SNDBUF
-    SO_SNDBUF = { linux: 7, macos: 0x1001 };
-    /// `SO_RCVBUF`.
-    /// replaces libc::SO_RCVBUF
-    SO_RCVBUF = { linux: 8, macos: 0x1002 };
-    /// `SO_KEEPALIVE`.
-    /// replaces libc::SO_KEEPALIVE
-    SO_KEEPALIVE = { linux: 9, macos: 0x0008 };
-    /// `SO_LINGER`: a [`linger`] in seconds on Linux, in clock ticks on macOS (use
-    /// `SO_LINGER_SEC` there).
-    /// replaces libc::SO_LINGER
-    SO_LINGER = { linux: 13, macos: 0x0080 };
-    /// `SO_REUSEPORT`.
-    /// replaces libc::SO_REUSEPORT
-    SO_REUSEPORT = { linux: 15, macos: 0x0200 };
-    /// `SO_ACCEPTCONN`: whether the socket listens.
-    /// replaces libc::SO_ACCEPTCONN
-    SO_ACCEPTCONN = { linux: 30, macos: 0x0002 };
-}
+/// `SOL_SOCKET`.
+/// replaces libc::SOL_SOCKET
+#[cfg(target_os = "linux")]
+pub const SOL_SOCKET: c_int = 1;
+/// `SOL_SOCKET`.
+/// replaces libc::SOL_SOCKET
+#[cfg(target_os = "macos")]
+pub const SOL_SOCKET: c_int = 0xffff;
+/// `SO_REUSEADDR`.
+/// replaces libc::SO_REUSEADDR
+#[cfg(target_os = "linux")]
+pub const SO_REUSEADDR: c_int = 2;
+/// `SO_REUSEADDR`.
+/// replaces libc::SO_REUSEADDR
+#[cfg(target_os = "macos")]
+pub const SO_REUSEADDR: c_int = 0x0004;
+/// `SO_TYPE`: the socket's kind (`SOCK_STREAM`, ...).
+/// replaces libc::SO_TYPE
+#[cfg(target_os = "linux")]
+pub const SO_TYPE: c_int = 3;
+/// `SO_TYPE`: the socket's kind (`SOCK_STREAM`, ...).
+/// replaces libc::SO_TYPE
+#[cfg(target_os = "macos")]
+pub const SO_TYPE: c_int = 0x1008;
+/// `SO_ERROR`: the pending error, cleared by the read ([`pending_error`]).
+/// replaces libc::SO_ERROR
+#[cfg(target_os = "linux")]
+pub const SO_ERROR: c_int = 4;
+/// `SO_ERROR`: the pending error, cleared by the read ([`pending_error`]).
+/// replaces libc::SO_ERROR
+#[cfg(target_os = "macos")]
+pub const SO_ERROR: c_int = 0x1007;
+/// `SO_BROADCAST`: permit sending broadcast datagrams on a datagram socket.
+/// replaces libc::SO_BROADCAST
+#[cfg(target_os = "linux")]
+pub const SO_BROADCAST: c_int = 6;
+/// `SO_BROADCAST`: permit sending broadcast datagrams on a datagram socket.
+/// replaces libc::SO_BROADCAST
+#[cfg(target_os = "macos")]
+pub const SO_BROADCAST: c_int = 0x0020;
+/// `SO_SNDBUF`.
+/// replaces libc::SO_SNDBUF
+#[cfg(target_os = "linux")]
+pub const SO_SNDBUF: c_int = 7;
+/// `SO_SNDBUF`.
+/// replaces libc::SO_SNDBUF
+#[cfg(target_os = "macos")]
+pub const SO_SNDBUF: c_int = 0x1001;
+/// `SO_RCVBUF`.
+/// replaces libc::SO_RCVBUF
+#[cfg(target_os = "linux")]
+pub const SO_RCVBUF: c_int = 8;
+/// `SO_RCVBUF`.
+/// replaces libc::SO_RCVBUF
+#[cfg(target_os = "macos")]
+pub const SO_RCVBUF: c_int = 0x1002;
+/// `SO_KEEPALIVE`.
+/// replaces libc::SO_KEEPALIVE
+#[cfg(target_os = "linux")]
+pub const SO_KEEPALIVE: c_int = 9;
+/// `SO_KEEPALIVE`.
+/// replaces libc::SO_KEEPALIVE
+#[cfg(target_os = "macos")]
+pub const SO_KEEPALIVE: c_int = 0x0008;
+/// `SO_LINGER`: a [`linger`] in seconds on Linux, in clock ticks on macOS (use
+/// `SO_LINGER_SEC` there).
+/// replaces libc::SO_LINGER
+#[cfg(target_os = "linux")]
+pub const SO_LINGER: c_int = 13;
+/// `SO_LINGER`: a [`linger`] in seconds on Linux, in clock ticks on macOS (use
+/// `SO_LINGER_SEC` there).
+/// replaces libc::SO_LINGER
+#[cfg(target_os = "macos")]
+pub const SO_LINGER: c_int = 0x0080;
+/// `SO_REUSEPORT`.
+/// replaces libc::SO_REUSEPORT
+#[cfg(target_os = "linux")]
+pub const SO_REUSEPORT: c_int = 15;
+/// `SO_REUSEPORT`.
+/// replaces libc::SO_REUSEPORT
+#[cfg(target_os = "macos")]
+pub const SO_REUSEPORT: c_int = 0x0200;
+/// `SO_ACCEPTCONN`: whether the socket listens.
+/// replaces libc::SO_ACCEPTCONN
+#[cfg(target_os = "linux")]
+pub const SO_ACCEPTCONN: c_int = 30;
+/// `SO_ACCEPTCONN`: whether the socket listens.
+/// replaces libc::SO_ACCEPTCONN
+#[cfg(target_os = "macos")]
+pub const SO_ACCEPTCONN: c_int = 0x0002;
 /// `SO_NOSIGPIPE` (macOS): a write to a closed peer is `EPIPE` and no `SIGPIPE`.
 /// replaces libc::SO_NOSIGPIPE
 #[cfg(target_os = "macos")]
@@ -614,14 +674,22 @@ pub const TCP_KEEPALIVE: c_int = 0x10;
 /// Darwin netinet/tcp.h: explicit congestion notification, passed as a c_int.
 #[cfg(target_os = "macos")]
 const TCP_ENABLE_ECN: c_int = 0x104;
-posix_int! {
-    /// `TCP_KEEPINTVL` (netinet/tcp.h).
-    /// replaces libc::TCP_KEEPINTVL
-    TCP_KEEPINTVL = { linux: 5, macos: 0x101 };
-    /// `TCP_KEEPCNT` (netinet/tcp.h).
-    /// replaces libc::TCP_KEEPCNT
-    TCP_KEEPCNT = { linux: 6, macos: 0x102 };
-}
+/// `TCP_KEEPINTVL` (netinet/tcp.h).
+/// replaces libc::TCP_KEEPINTVL
+#[cfg(target_os = "linux")]
+pub const TCP_KEEPINTVL: c_int = 5;
+/// `TCP_KEEPINTVL` (netinet/tcp.h).
+/// replaces libc::TCP_KEEPINTVL
+#[cfg(target_os = "macos")]
+pub const TCP_KEEPINTVL: c_int = 0x101;
+/// `TCP_KEEPCNT` (netinet/tcp.h).
+/// replaces libc::TCP_KEEPCNT
+#[cfg(target_os = "linux")]
+pub const TCP_KEEPCNT: c_int = 6;
+/// `TCP_KEEPCNT` (netinet/tcp.h).
+/// replaces libc::TCP_KEEPCNT
+#[cfg(target_os = "macos")]
+pub const TCP_KEEPCNT: c_int = 0x102;
 /// `TCP_QUICKACK` (netinet/tcp.h, Linux).
 /// replaces libc::TCP_QUICKACK
 #[cfg(target_os = "linux")]
@@ -630,11 +698,14 @@ pub const TCP_QUICKACK: c_int = 12;
 /// replaces libc::TCP_CONGESTION
 #[cfg(target_os = "linux")]
 pub const TCP_CONGESTION: c_int = 13;
-posix_int! {
-    /// `TCP_FASTOPEN` (netinet/tcp.h).
-    /// replaces libc::TCP_FASTOPEN
-    TCP_FASTOPEN = { linux: 23, macos: 0x105 };
-}
+/// `TCP_FASTOPEN` (netinet/tcp.h).
+/// replaces libc::TCP_FASTOPEN
+#[cfg(target_os = "linux")]
+pub const TCP_FASTOPEN: c_int = 23;
+/// `TCP_FASTOPEN` (netinet/tcp.h).
+/// replaces libc::TCP_FASTOPEN
+#[cfg(target_os = "macos")]
+pub const TCP_FASTOPEN: c_int = 0x105;
 /// `TCP_NOTSENT_LOWAT` (netinet/tcp.h).
 /// replaces libc::TCP_NOTSENT_LOWAT
 #[cfg(target_os = "linux")]
@@ -649,45 +720,67 @@ pub const TCP_NOTSENT_LOWAT: c_int = 0x201;
 #[cfg(target_os = "linux")]
 pub const TCP_FASTOPEN_CONNECT: c_int = 30;
 
-posix_int! {
-    /// `IP_TOS` (netinet/in.h).
-    /// replaces libc::IP_TOS
-    IP_TOS = { linux: 1, macos: 3 };
-}
+/// `IP_TOS` (netinet/in.h).
+/// replaces libc::IP_TOS
+#[cfg(target_os = "linux")]
+pub const IP_TOS: c_int = 1;
+/// `IP_TOS` (netinet/in.h).
+/// replaces libc::IP_TOS
+#[cfg(target_os = "macos")]
+pub const IP_TOS: c_int = 3;
 /// `IP_RECVDSTADDR` (netinet/in.h, macOS): a datagram's destination address as an
 /// [`in_addr`] control message.
 /// replaces libc::IP_RECVDSTADDR
 #[cfg(target_os = "macos")]
 pub const IP_RECVDSTADDR: c_int = 7;
-posix_int! {
-    /// `IP_PKTINFO` (netinet/in.h): an [`in_pktinfo`] control message.
-    /// replaces libc::IP_PKTINFO
-    IP_PKTINFO = { linux: 8, macos: 26 };
-}
+/// `IP_PKTINFO` (netinet/in.h): an [`in_pktinfo`] control message.
+/// replaces libc::IP_PKTINFO
+#[cfg(target_os = "linux")]
+pub const IP_PKTINFO: c_int = 8;
+/// `IP_PKTINFO` (netinet/in.h): an [`in_pktinfo`] control message.
+/// replaces libc::IP_PKTINFO
+#[cfg(target_os = "macos")]
+pub const IP_PKTINFO: c_int = 26;
 /// `IP_MTU_DISCOVER` (bits/in.h, Linux): the path MTU discovery mode, an `IP_PMTUDISC_*`.
 /// replaces libc::IP_MTU_DISCOVER
 #[cfg(target_os = "linux")]
 pub const IP_MTU_DISCOVER: c_int = 10;
-posix_int! {
-    /// `IP_RECVTOS` (netinet/in.h): each datagram's TOS byte as a control message.
-    /// replaces libc::IP_RECVTOS
-    IP_RECVTOS = { linux: 13, macos: 27 };
-}
+/// `IP_RECVTOS` (netinet/in.h): each datagram's TOS byte as a control message.
+/// replaces libc::IP_RECVTOS
+#[cfg(target_os = "linux")]
+pub const IP_RECVTOS: c_int = 13;
+/// `IP_RECVTOS` (netinet/in.h): each datagram's TOS byte as a control message.
+/// replaces libc::IP_RECVTOS
+#[cfg(target_os = "macos")]
+pub const IP_RECVTOS: c_int = 27;
 /// `IP_DONTFRAG` (netinet/in.h, macOS): the don't-fragment bit.
 /// replaces libc::IP_DONTFRAG
 #[cfg(target_os = "macos")]
 pub const IP_DONTFRAG: c_int = 28;
-posix_int! {
-    /// `IP_MULTICAST_TTL` (netinet/in.h): hop limit for outgoing IPv4 multicast datagrams.
-    /// replaces libc::IP_MULTICAST_TTL
-    IP_MULTICAST_TTL = { linux: 33, macos: 10 };
-    /// `IP_MULTICAST_LOOP` (netinet/in.h): whether outgoing IPv4 multicast datagrams loop back to local sockets.
-    /// replaces libc::IP_MULTICAST_LOOP
-    IP_MULTICAST_LOOP = { linux: 34, macos: 11 };
-    /// `IP_ADD_MEMBERSHIP` (netinet/in.h): join an IPv4 multicast group ([`ip_mreq`]).
-    /// replaces libc::IP_ADD_MEMBERSHIP
-    IP_ADD_MEMBERSHIP = { linux: 35, macos: 12 };
-}
+/// `IP_MULTICAST_TTL` (netinet/in.h): hop limit for outgoing IPv4 multicast datagrams.
+/// replaces libc::IP_MULTICAST_TTL
+#[cfg(target_os = "linux")]
+pub const IP_MULTICAST_TTL: c_int = 33;
+/// `IP_MULTICAST_TTL` (netinet/in.h): hop limit for outgoing IPv4 multicast datagrams.
+/// replaces libc::IP_MULTICAST_TTL
+#[cfg(target_os = "macos")]
+pub const IP_MULTICAST_TTL: c_int = 10;
+/// `IP_MULTICAST_LOOP` (netinet/in.h): whether outgoing IPv4 multicast datagrams loop back to local sockets.
+/// replaces libc::IP_MULTICAST_LOOP
+#[cfg(target_os = "linux")]
+pub const IP_MULTICAST_LOOP: c_int = 34;
+/// `IP_MULTICAST_LOOP` (netinet/in.h): whether outgoing IPv4 multicast datagrams loop back to local sockets.
+/// replaces libc::IP_MULTICAST_LOOP
+#[cfg(target_os = "macos")]
+pub const IP_MULTICAST_LOOP: c_int = 11;
+/// `IP_ADD_MEMBERSHIP` (netinet/in.h): join an IPv4 multicast group ([`ip_mreq`]).
+/// replaces libc::IP_ADD_MEMBERSHIP
+#[cfg(target_os = "linux")]
+pub const IP_ADD_MEMBERSHIP: c_int = 35;
+/// `IP_ADD_MEMBERSHIP` (netinet/in.h): join an IPv4 multicast group ([`ip_mreq`]).
+/// replaces libc::IP_ADD_MEMBERSHIP
+#[cfg(target_os = "macos")]
+pub const IP_ADD_MEMBERSHIP: c_int = 12;
 
 /// `IP_PMTUDISC_DONT` (bits/in.h, Linux).
 /// replaces libc::IP_PMTUDISC_DONT
@@ -722,24 +815,48 @@ pub const IPV6_MTU_DISCOVER: c_int = 23;
 /// replaces libc::IPV6_PMTUDISC_PROBE
 #[cfg(target_os = "linux")]
 pub const IPV6_PMTUDISC_PROBE: c_int = 3;
-posix_int! {
-    /// `IPV6_V6ONLY` (bits/in.h, netinet6/in6.h): an `int` option of `IPPROTO_IPV6`; an IPv6 socket that
-    /// takes no IPv4-mapped peers ([`setsockopt_int`]).
-    /// replaces libc::IPV6_V6ONLY (blaze_sys::posix::net::IPV6_V6ONLY with setsockopt_int; both systems, each its own number)
-    IPV6_V6ONLY = { linux: 26, macos: 27 };
-    /// `IPV6_TCLASS` (netinet/in.h, netinet6/in6.h): the traffic class, IPv6's TOS byte.
-    /// replaces libc::IPV6_TCLASS
-    IPV6_TCLASS = { linux: 67, macos: 36 };
-    /// `IPV6_RECVTCLASS` (netinet/in.h, netinet6/in6.h).
-    /// replaces libc::IPV6_RECVTCLASS
-    IPV6_RECVTCLASS = { linux: 66, macos: 35 };
-    /// `IPV6_PKTINFO` (netinet/in.h, netinet6/in6.h): an [`in6_pktinfo`] control message.
-    /// replaces libc::IPV6_PKTINFO
-    IPV6_PKTINFO = { linux: 50, macos: 46 };
-    /// `IPV6_RECVPKTINFO` (netinet/in.h, netinet6/in6.h).
-    /// replaces libc::IPV6_RECVPKTINFO
-    IPV6_RECVPKTINFO = { linux: 49, macos: 61 };
-}
+/// `IPV6_V6ONLY` (bits/in.h, netinet6/in6.h): an `int` option of `IPPROTO_IPV6`; an IPv6 socket that
+/// takes no IPv4-mapped peers ([`setsockopt_int`]).
+/// replaces libc::IPV6_V6ONLY (blaze_sys::posix::net::IPV6_V6ONLY with setsockopt_int; both systems, each its own number)
+#[cfg(target_os = "linux")]
+pub const IPV6_V6ONLY: c_int = 26;
+/// `IPV6_V6ONLY` (bits/in.h, netinet6/in6.h): an `int` option of `IPPROTO_IPV6`; an IPv6 socket that
+/// takes no IPv4-mapped peers ([`setsockopt_int`]).
+/// replaces libc::IPV6_V6ONLY (blaze_sys::posix::net::IPV6_V6ONLY with setsockopt_int; both systems, each its own number)
+#[cfg(target_os = "macos")]
+pub const IPV6_V6ONLY: c_int = 27;
+/// `IPV6_TCLASS` (netinet/in.h, netinet6/in6.h): the traffic class, IPv6's TOS byte.
+/// replaces libc::IPV6_TCLASS
+#[cfg(target_os = "linux")]
+pub const IPV6_TCLASS: c_int = 67;
+/// `IPV6_TCLASS` (netinet/in.h, netinet6/in6.h): the traffic class, IPv6's TOS byte.
+/// replaces libc::IPV6_TCLASS
+#[cfg(target_os = "macos")]
+pub const IPV6_TCLASS: c_int = 36;
+/// `IPV6_RECVTCLASS` (netinet/in.h, netinet6/in6.h).
+/// replaces libc::IPV6_RECVTCLASS
+#[cfg(target_os = "linux")]
+pub const IPV6_RECVTCLASS: c_int = 66;
+/// `IPV6_RECVTCLASS` (netinet/in.h, netinet6/in6.h).
+/// replaces libc::IPV6_RECVTCLASS
+#[cfg(target_os = "macos")]
+pub const IPV6_RECVTCLASS: c_int = 35;
+/// `IPV6_PKTINFO` (netinet/in.h, netinet6/in6.h): an [`in6_pktinfo`] control message.
+/// replaces libc::IPV6_PKTINFO
+#[cfg(target_os = "linux")]
+pub const IPV6_PKTINFO: c_int = 50;
+/// `IPV6_PKTINFO` (netinet/in.h, netinet6/in6.h): an [`in6_pktinfo`] control message.
+/// replaces libc::IPV6_PKTINFO
+#[cfg(target_os = "macos")]
+pub const IPV6_PKTINFO: c_int = 46;
+/// `IPV6_RECVPKTINFO` (netinet/in.h, netinet6/in6.h).
+/// replaces libc::IPV6_RECVPKTINFO
+#[cfg(target_os = "linux")]
+pub const IPV6_RECVPKTINFO: c_int = 49;
+/// `IPV6_RECVPKTINFO` (netinet/in.h, netinet6/in6.h).
+/// replaces libc::IPV6_RECVPKTINFO
+#[cfg(target_os = "macos")]
+pub const IPV6_RECVPKTINFO: c_int = 61;
 /// `IPV6_DONTFRAG` (netinet/in.h; netinet6/in6.h): the same number on both.
 /// replaces libc::IPV6_DONTFRAG
 pub const IPV6_DONTFRAG: c_int = 62;
@@ -754,19 +871,34 @@ pub const UDP_SEGMENT: c_int = 103;
 #[cfg(target_os = "linux")]
 pub const UDP_GRO: c_int = 104;
 
-posix_int! {
-    /// `MSG_TRUNC` (sys/socket.h): a datagram was longer than its room (in `msg_flags`).
-    /// replaces libc::MSG_TRUNC
-    MSG_TRUNC = { linux: 0x20, macos: 0x10 };
-    /// `MSG_NOSIGNAL` (sys/socket.h, macOS 10.14+): a send to a closed peer is `EPIPE` and no `SIGPIPE`.
-    /// `MsgFlags::NO_SIGNAL` in the typed calls.
-    /// replaces libc::MSG_NOSIGNAL
-    MSG_NOSIGNAL = { linux: 0x4000, macos: 0x80000 };
-    /// `MSG_CTRUNC` (sys/socket.h): the control messages were longer than their room (in
-    /// `msg_flags`).
-    /// replaces libc::MSG_CTRUNC
-    MSG_CTRUNC = { linux: 0x8, macos: 0x20 };
-}
+/// `MSG_TRUNC` (sys/socket.h): a datagram was longer than its room (in `msg_flags`).
+/// replaces libc::MSG_TRUNC
+#[cfg(target_os = "linux")]
+pub const MSG_TRUNC: c_int = 0x20;
+/// `MSG_TRUNC` (sys/socket.h): a datagram was longer than its room (in `msg_flags`).
+/// replaces libc::MSG_TRUNC
+#[cfg(target_os = "macos")]
+pub const MSG_TRUNC: c_int = 0x10;
+/// `MSG_NOSIGNAL` (sys/socket.h, macOS 10.14+): a send to a closed peer is `EPIPE` and no `SIGPIPE`.
+/// `MsgFlags::NO_SIGNAL` in the typed calls.
+/// replaces libc::MSG_NOSIGNAL
+#[cfg(target_os = "linux")]
+pub const MSG_NOSIGNAL: c_int = 0x4000;
+/// `MSG_NOSIGNAL` (sys/socket.h, macOS 10.14+): a send to a closed peer is `EPIPE` and no `SIGPIPE`.
+/// `MsgFlags::NO_SIGNAL` in the typed calls.
+/// replaces libc::MSG_NOSIGNAL
+#[cfg(target_os = "macos")]
+pub const MSG_NOSIGNAL: c_int = 0x80000;
+/// `MSG_CTRUNC` (sys/socket.h): the control messages were longer than their room (in
+/// `msg_flags`).
+/// replaces libc::MSG_CTRUNC
+#[cfg(target_os = "linux")]
+pub const MSG_CTRUNC: c_int = 0x8;
+/// `MSG_CTRUNC` (sys/socket.h): the control messages were longer than their room (in
+/// `msg_flags`).
+/// replaces libc::MSG_CTRUNC
+#[cfg(target_os = "macos")]
+pub const MSG_CTRUNC: c_int = 0x20;
 /// `MSG_CMSG_CLOEXEC` (sys/socket.h, Linux): descriptors received by `SCM_RIGHTS` are
 /// close-on-exec. `MsgFlags::CMSG_CLOSE_ON_EXEC` in the typed calls.
 /// replaces libc::MSG_CMSG_CLOEXEC
@@ -781,16 +913,26 @@ pub const SCM_RIGHTS: c_int = 0x01;
 /// replaces libc::SO_PEERCRED
 #[cfg(target_os = "linux")]
 pub const SO_PEERCRED: c_int = 17;
-posix_int! {
-    /// `SO_RCVTIMEO` (asm-generic/socket.h: `SO_RCVTIMEO_OLD`, the 64-bit `time_t` one on both
-    /// 64-bit targets): a receive's timeout, a `struct timeval`.
-    /// replaces libc::SO_RCVTIMEO
-    SO_RCVTIMEO = { linux: 20, macos: 0x1006 };
-    /// `SO_SNDTIMEO` (asm-generic/socket.h: `SO_SNDTIMEO_OLD`): a send's timeout, a
-    /// `struct timeval`.
-    /// replaces libc::SO_SNDTIMEO
-    SO_SNDTIMEO = { linux: 21, macos: 0x1005 };
-}
+/// `SO_RCVTIMEO` (asm-generic/socket.h: `SO_RCVTIMEO_OLD`, the 64-bit `time_t` one on both
+/// 64-bit targets): a receive's timeout, a `struct timeval`.
+/// replaces libc::SO_RCVTIMEO
+#[cfg(target_os = "linux")]
+pub const SO_RCVTIMEO: c_int = 20;
+/// `SO_RCVTIMEO` (asm-generic/socket.h: `SO_RCVTIMEO_OLD`, the 64-bit `time_t` one on both
+/// 64-bit targets): a receive's timeout, a `struct timeval`.
+/// replaces libc::SO_RCVTIMEO
+#[cfg(target_os = "macos")]
+pub const SO_RCVTIMEO: c_int = 0x1006;
+/// `SO_SNDTIMEO` (asm-generic/socket.h: `SO_SNDTIMEO_OLD`): a send's timeout, a
+/// `struct timeval`.
+/// replaces libc::SO_SNDTIMEO
+#[cfg(target_os = "linux")]
+pub const SO_SNDTIMEO: c_int = 21;
+/// `SO_SNDTIMEO` (asm-generic/socket.h: `SO_SNDTIMEO_OLD`): a send's timeout, a
+/// `struct timeval`.
+/// replaces libc::SO_SNDTIMEO
+#[cfg(target_os = "macos")]
+pub const SO_SNDTIMEO: c_int = 0x1005;
 /// `LOCAL_PEERTOKEN` (sys/un.h, macOS): the peer's audit token, eight `u32`s
 /// ([`peer_token`]).
 /// replaces libc::LOCAL_PEERTOKEN
@@ -816,8 +958,8 @@ pub struct ucred {
 #[cfg(target_os = "linux")]
 const _: () = {
     assert!(size_of::<ucred>() == 12 && align_of::<ucred>() == 4);
-    assert!(abi_offset!(ucred, uid) == 4);
-    assert!(abi_offset!(ucred, gid) == 8);
+    assert!(core::mem::offset_of!(ucred, uid) == 4);
+    assert!(core::mem::offset_of!(ucred, gid) == 8);
 };
 
 /// `send`'s and `recv`'s flags: Linux's typed set.
@@ -825,18 +967,29 @@ const _: () = {
 pub use crate::linux::MsgFlags;
 
 #[cfg(target_os = "macos")]
-flag_set! {
-    /// `send`'s and `recv`'s flags (sys/socket.h, macOS).
-    MsgFlags: u32 {
-        /// `MSG_PEEK`.
-        PEEK = 0x2;
-        /// `MSG_WAITALL`.
-        WAIT_ALL = 0x40;
-        /// `MSG_DONTWAIT`.
-        DONT_WAIT = 0x80;
-        /// `MSG_NOSIGNAL`: a send to a closed peer is `EPIPE` and no `SIGPIPE`.
-        NO_SIGNAL = 0x80000;
-    }
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum MsgFlagsDomain {}
+
+#[cfg(target_os = "macos")]
+impl crate::flags::Domain for MsgFlagsDomain {
+    const NAME: &'static str = "MsgFlags";
+}
+
+#[cfg(target_os = "macos")]
+/// `send`'s and `recv`'s flags (sys/socket.h, macOS).
+pub type MsgFlags = crate::flags::Flags<u32, MsgFlagsDomain>;
+
+#[cfg(target_os = "macos")]
+impl MsgFlags {
+    /// `MSG_PEEK`.
+    pub const PEEK: Self = Self::from_bits(0x2);
+    /// `MSG_WAITALL`.
+    pub const WAIT_ALL: Self = Self::from_bits(0x40);
+    /// `MSG_DONTWAIT`.
+    pub const DONT_WAIT: Self = Self::from_bits(0x80);
+    /// `MSG_NOSIGNAL`: a send to a closed peer is `EPIPE` and no `SIGPIPE`.
+    pub const NO_SIGNAL: Self = Self::from_bits(0x80000);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -886,7 +1039,7 @@ pub const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
 // Layouts, checked at compile time.
 // ---------------------------------------------------------------------------------------------
 
-const SUN_PATH_OFFSET: usize = abi_offset!(sockaddr_un, sun_path);
+const SUN_PATH_OFFSET: usize = core::mem::offset_of!(sockaddr_un, sun_path);
 
 // Linux, aarch64 and x86-64 alike (LP64): netinet/in.h, sys/socket.h, sys/un.h,
 // bits/socket.h (glibc; musl's 64-bit layouts are the same sizes and offsets).
@@ -896,38 +1049,38 @@ const _: () = {
     assert!(size_of::<in6_addr>() == 16 && align_of::<in6_addr>() == 4);
     assert!(size_of::<sockaddr>() == 16 && align_of::<sockaddr>() == 2);
     assert!(size_of::<sockaddr_storage>() == 128 && align_of::<sockaddr_storage>() == 8);
-    assert!(abi_offset!(sockaddr_storage, ss_family) == 0);
+    assert!(core::mem::offset_of!(sockaddr_storage, ss_family) == 0);
     assert!(size_of::<sockaddr_in>() == 16 && align_of::<sockaddr_in>() == 4);
-    assert!(abi_offset!(sockaddr_in, sin_family) == 0);
-    assert!(abi_offset!(sockaddr_in, sin_port) == 2);
-    assert!(abi_offset!(sockaddr_in, sin_addr) == 4);
+    assert!(core::mem::offset_of!(sockaddr_in, sin_family) == 0);
+    assert!(core::mem::offset_of!(sockaddr_in, sin_port) == 2);
+    assert!(core::mem::offset_of!(sockaddr_in, sin_addr) == 4);
     assert!(size_of::<sockaddr_in6>() == 28 && align_of::<sockaddr_in6>() == 4);
-    assert!(abi_offset!(sockaddr_in6, sin6_family) == 0);
-    assert!(abi_offset!(sockaddr_in6, sin6_port) == 2);
-    assert!(abi_offset!(sockaddr_in6, sin6_flowinfo) == 4);
-    assert!(abi_offset!(sockaddr_in6, sin6_addr) == 8);
-    assert!(abi_offset!(sockaddr_in6, sin6_scope_id) == 24);
+    assert!(core::mem::offset_of!(sockaddr_in6, sin6_family) == 0);
+    assert!(core::mem::offset_of!(sockaddr_in6, sin6_port) == 2);
+    assert!(core::mem::offset_of!(sockaddr_in6, sin6_flowinfo) == 4);
+    assert!(core::mem::offset_of!(sockaddr_in6, sin6_addr) == 8);
+    assert!(core::mem::offset_of!(sockaddr_in6, sin6_scope_id) == 24);
     assert!(size_of::<sockaddr_un>() == 110 && align_of::<sockaddr_un>() == 2);
     assert!(SUN_PATH_OFFSET == 2);
     assert!(size_of::<in_pktinfo>() == 12 && align_of::<in_pktinfo>() == 4);
-    assert!(abi_offset!(in_pktinfo, ipi_spec_dst) == 4);
-    assert!(abi_offset!(in_pktinfo, ipi_addr) == 8);
+    assert!(core::mem::offset_of!(in_pktinfo, ipi_spec_dst) == 4);
+    assert!(core::mem::offset_of!(in_pktinfo, ipi_addr) == 8);
     assert!(size_of::<in6_pktinfo>() == 20 && align_of::<in6_pktinfo>() == 4);
-    assert!(abi_offset!(in6_pktinfo, ipi6_ifindex) == 16);
+    assert!(core::mem::offset_of!(in6_pktinfo, ipi6_ifindex) == 16);
     assert!(size_of::<linger>() == 8 && align_of::<linger>() == 4);
-    assert!(abi_offset!(linger, l_linger) == 4);
+    assert!(core::mem::offset_of!(linger, l_linger) == 4);
     assert!(size_of::<msghdr>() == 56 && align_of::<msghdr>() == 8);
-    assert!(abi_offset!(msghdr, msg_namelen) == 8);
-    assert!(abi_offset!(msghdr, msg_iov) == 16);
-    assert!(abi_offset!(msghdr, msg_iovlen) == 24);
-    assert!(abi_offset!(msghdr, msg_control) == 32);
-    assert!(abi_offset!(msghdr, msg_controllen) == 40);
-    assert!(abi_offset!(msghdr, msg_flags) == 48);
+    assert!(core::mem::offset_of!(msghdr, msg_namelen) == 8);
+    assert!(core::mem::offset_of!(msghdr, msg_iov) == 16);
+    assert!(core::mem::offset_of!(msghdr, msg_iovlen) == 24);
+    assert!(core::mem::offset_of!(msghdr, msg_control) == 32);
+    assert!(core::mem::offset_of!(msghdr, msg_controllen) == 40);
+    assert!(core::mem::offset_of!(msghdr, msg_flags) == 48);
     assert!(size_of::<mmsghdr>() == 64 && align_of::<mmsghdr>() == 8);
-    assert!(abi_offset!(mmsghdr, msg_len) == 56);
+    assert!(core::mem::offset_of!(mmsghdr, msg_len) == 56);
     assert!(size_of::<cmsghdr>() == 16 && align_of::<cmsghdr>() == 8);
-    assert!(abi_offset!(cmsghdr, cmsg_level) == 8);
-    assert!(abi_offset!(cmsghdr, cmsg_type) == 12);
+    assert!(core::mem::offset_of!(cmsghdr, cmsg_level) == 8);
+    assert!(core::mem::offset_of!(cmsghdr, cmsg_type) == 12);
     assert!(CMSG_HEADER == 16);
 };
 
@@ -939,38 +1092,38 @@ const _: () = {
     assert!(size_of::<in6_addr>() == 16 && align_of::<in6_addr>() == 4);
     assert!(size_of::<sockaddr>() == 16 && align_of::<sockaddr>() == 1);
     assert!(size_of::<sockaddr_storage>() == 128 && align_of::<sockaddr_storage>() == 8);
-    assert!(abi_offset!(sockaddr_storage, ss_len) == 0);
-    assert!(abi_offset!(sockaddr_storage, ss_family) == 1);
+    assert!(core::mem::offset_of!(sockaddr_storage, ss_len) == 0);
+    assert!(core::mem::offset_of!(sockaddr_storage, ss_family) == 1);
     assert!(size_of::<sockaddr_in>() == 16 && align_of::<sockaddr_in>() == 4);
-    assert!(abi_offset!(sockaddr_in, sin_family) == 1);
-    assert!(abi_offset!(sockaddr_in, sin_port) == 2);
-    assert!(abi_offset!(sockaddr_in, sin_addr) == 4);
+    assert!(core::mem::offset_of!(sockaddr_in, sin_family) == 1);
+    assert!(core::mem::offset_of!(sockaddr_in, sin_port) == 2);
+    assert!(core::mem::offset_of!(sockaddr_in, sin_addr) == 4);
     assert!(size_of::<sockaddr_in6>() == 28 && align_of::<sockaddr_in6>() == 4);
-    assert!(abi_offset!(sockaddr_in6, sin6_family) == 1);
-    assert!(abi_offset!(sockaddr_in6, sin6_port) == 2);
-    assert!(abi_offset!(sockaddr_in6, sin6_flowinfo) == 4);
-    assert!(abi_offset!(sockaddr_in6, sin6_addr) == 8);
-    assert!(abi_offset!(sockaddr_in6, sin6_scope_id) == 24);
+    assert!(core::mem::offset_of!(sockaddr_in6, sin6_family) == 1);
+    assert!(core::mem::offset_of!(sockaddr_in6, sin6_port) == 2);
+    assert!(core::mem::offset_of!(sockaddr_in6, sin6_flowinfo) == 4);
+    assert!(core::mem::offset_of!(sockaddr_in6, sin6_addr) == 8);
+    assert!(core::mem::offset_of!(sockaddr_in6, sin6_scope_id) == 24);
     assert!(size_of::<sockaddr_un>() == 106 && align_of::<sockaddr_un>() == 1);
-    assert!(abi_offset!(sockaddr_un, sun_family) == 1);
+    assert!(core::mem::offset_of!(sockaddr_un, sun_family) == 1);
     assert!(SUN_PATH_OFFSET == 2);
     assert!(size_of::<in_pktinfo>() == 12 && align_of::<in_pktinfo>() == 4);
-    assert!(abi_offset!(in_pktinfo, ipi_spec_dst) == 4);
-    assert!(abi_offset!(in_pktinfo, ipi_addr) == 8);
+    assert!(core::mem::offset_of!(in_pktinfo, ipi_spec_dst) == 4);
+    assert!(core::mem::offset_of!(in_pktinfo, ipi_addr) == 8);
     assert!(size_of::<in6_pktinfo>() == 20 && align_of::<in6_pktinfo>() == 4);
-    assert!(abi_offset!(in6_pktinfo, ipi6_ifindex) == 16);
+    assert!(core::mem::offset_of!(in6_pktinfo, ipi6_ifindex) == 16);
     assert!(size_of::<linger>() == 8 && align_of::<linger>() == 4);
-    assert!(abi_offset!(linger, l_linger) == 4);
+    assert!(core::mem::offset_of!(linger, l_linger) == 4);
     assert!(size_of::<msghdr>() == 48 && align_of::<msghdr>() == 8);
-    assert!(abi_offset!(msghdr, msg_namelen) == 8);
-    assert!(abi_offset!(msghdr, msg_iov) == 16);
-    assert!(abi_offset!(msghdr, msg_iovlen) == 24);
-    assert!(abi_offset!(msghdr, msg_control) == 32);
-    assert!(abi_offset!(msghdr, msg_controllen) == 40);
-    assert!(abi_offset!(msghdr, msg_flags) == 44);
+    assert!(core::mem::offset_of!(msghdr, msg_namelen) == 8);
+    assert!(core::mem::offset_of!(msghdr, msg_iov) == 16);
+    assert!(core::mem::offset_of!(msghdr, msg_iovlen) == 24);
+    assert!(core::mem::offset_of!(msghdr, msg_control) == 32);
+    assert!(core::mem::offset_of!(msghdr, msg_controllen) == 40);
+    assert!(core::mem::offset_of!(msghdr, msg_flags) == 44);
     assert!(size_of::<cmsghdr>() == 12 && align_of::<cmsghdr>() == 4);
-    assert!(abi_offset!(cmsghdr, cmsg_level) == 4);
-    assert!(abi_offset!(cmsghdr, cmsg_type) == 8);
+    assert!(core::mem::offset_of!(cmsghdr, cmsg_level) == 4);
+    assert!(core::mem::offset_of!(cmsghdr, cmsg_type) == 8);
     assert!(CMSG_HEADER == 12);
 };
 
@@ -1716,6 +1869,7 @@ mod tests {
 
     use super::*;
     use super::super::io::OwnedFd;
+    use crate::posix::{abi_number, same_shape};
 
     fn test_pair(kind: c_int) -> [OwnedFd; 2] {
         let [a, b] = socketpair(AF_UNIX, kind, 0).expect("a socket pair");
@@ -1733,91 +1887,215 @@ mod tests {
         assert_eq!(send(invalid, &[0], MsgFlags::from_bits(0x0400_0000)), Err(Errno::Inval));
     }
 
-    macro_rules! same_layout {
-        ($ty:ident: $($field:ident),*) => {{
-            assert_eq!(size_of::<super::$ty>(), size_of::<libc::$ty>(), concat!("size of ", stringify!($ty)));
-            assert_eq!(align_of::<super::$ty>(), align_of::<libc::$ty>(), concat!("align of ", stringify!($ty)));
-            $(assert_eq!(
-                offset_of!(super::$ty, $field),
-                offset_of!(libc::$ty, $field),
-                concat!(stringify!($ty), ".", stringify!($field))
-            );)*
-        }};
-    }
-
-    macro_rules! same_value {
-        ($($name:ident),* $(,)?) => {
-            $(assert_eq!(i64::from(super::$name), crate::posix::abi_number(libc::$name), stringify!($name));)*
-        };
-    }
-
     #[test]
     fn layouts_are_libc_s() {
-        same_layout!(in_addr: s_addr);
-        same_layout!(in6_addr: s6_addr);
-        same_layout!(sockaddr: sa_family, sa_data);
-        same_layout!(sockaddr_storage: ss_family);
-        same_layout!(sockaddr_in: sin_family, sin_port, sin_addr, sin_zero);
-        same_layout!(sockaddr_in6: sin6_family, sin6_port, sin6_flowinfo, sin6_addr, sin6_scope_id);
-        same_layout!(sockaddr_un: sun_family, sun_path);
-        same_layout!(in_pktinfo: ipi_ifindex, ipi_spec_dst, ipi_addr);
-        same_layout!(in6_pktinfo: ipi6_addr, ipi6_ifindex);
-        same_layout!(linger: l_onoff, l_linger);
-        same_layout!(ip_mreq: imr_multiaddr, imr_interface);
-        same_layout!(msghdr: msg_name, msg_namelen, msg_iov, msg_iovlen, msg_control, msg_controllen, msg_flags);
-        same_layout!(cmsghdr: cmsg_len, cmsg_level, cmsg_type);
+        same_shape::<in_addr, libc::in_addr>();
+        assert_eq!(offset_of!(in_addr, s_addr), offset_of!(libc::in_addr, s_addr), "in_addr.s_addr");
+        same_shape::<in6_addr, libc::in6_addr>();
+        assert_eq!(offset_of!(in6_addr, s6_addr), offset_of!(libc::in6_addr, s6_addr), "in6_addr.s6_addr");
+        same_shape::<sockaddr, libc::sockaddr>();
+        assert_eq!(offset_of!(sockaddr, sa_family), offset_of!(libc::sockaddr, sa_family), "sockaddr.sa_family");
+        assert_eq!(offset_of!(sockaddr, sa_data), offset_of!(libc::sockaddr, sa_data), "sockaddr.sa_data");
+        same_shape::<sockaddr_storage, libc::sockaddr_storage>();
+        assert_eq!(
+            offset_of!(sockaddr_storage, ss_family),
+            offset_of!(libc::sockaddr_storage, ss_family),
+            "sockaddr_storage.ss_family",
+        );
+        same_shape::<sockaddr_in, libc::sockaddr_in>();
+        assert_eq!(offset_of!(sockaddr_in, sin_family), offset_of!(libc::sockaddr_in, sin_family), "sockaddr_in.sin_family");
+        assert_eq!(offset_of!(sockaddr_in, sin_port), offset_of!(libc::sockaddr_in, sin_port), "sockaddr_in.sin_port");
+        assert_eq!(offset_of!(sockaddr_in, sin_addr), offset_of!(libc::sockaddr_in, sin_addr), "sockaddr_in.sin_addr");
+        assert_eq!(offset_of!(sockaddr_in, sin_zero), offset_of!(libc::sockaddr_in, sin_zero), "sockaddr_in.sin_zero");
+        same_shape::<sockaddr_in6, libc::sockaddr_in6>();
+        assert_eq!(
+            offset_of!(sockaddr_in6, sin6_family),
+            offset_of!(libc::sockaddr_in6, sin6_family),
+            "sockaddr_in6.sin6_family",
+        );
+        assert_eq!(offset_of!(sockaddr_in6, sin6_port), offset_of!(libc::sockaddr_in6, sin6_port), "sockaddr_in6.sin6_port");
+        assert_eq!(
+            offset_of!(sockaddr_in6, sin6_flowinfo),
+            offset_of!(libc::sockaddr_in6, sin6_flowinfo),
+            "sockaddr_in6.sin6_flowinfo",
+        );
+        assert_eq!(offset_of!(sockaddr_in6, sin6_addr), offset_of!(libc::sockaddr_in6, sin6_addr), "sockaddr_in6.sin6_addr");
+        assert_eq!(
+            offset_of!(sockaddr_in6, sin6_scope_id),
+            offset_of!(libc::sockaddr_in6, sin6_scope_id),
+            "sockaddr_in6.sin6_scope_id",
+        );
+        same_shape::<sockaddr_un, libc::sockaddr_un>();
+        assert_eq!(offset_of!(sockaddr_un, sun_family), offset_of!(libc::sockaddr_un, sun_family), "sockaddr_un.sun_family");
+        assert_eq!(offset_of!(sockaddr_un, sun_path), offset_of!(libc::sockaddr_un, sun_path), "sockaddr_un.sun_path");
+        same_shape::<in_pktinfo, libc::in_pktinfo>();
+        assert_eq!(offset_of!(in_pktinfo, ipi_ifindex), offset_of!(libc::in_pktinfo, ipi_ifindex), "in_pktinfo.ipi_ifindex");
+        assert_eq!(
+            offset_of!(in_pktinfo, ipi_spec_dst),
+            offset_of!(libc::in_pktinfo, ipi_spec_dst),
+            "in_pktinfo.ipi_spec_dst",
+        );
+        assert_eq!(offset_of!(in_pktinfo, ipi_addr), offset_of!(libc::in_pktinfo, ipi_addr), "in_pktinfo.ipi_addr");
+        same_shape::<in6_pktinfo, libc::in6_pktinfo>();
+        assert_eq!(offset_of!(in6_pktinfo, ipi6_addr), offset_of!(libc::in6_pktinfo, ipi6_addr), "in6_pktinfo.ipi6_addr");
+        assert_eq!(
+            offset_of!(in6_pktinfo, ipi6_ifindex),
+            offset_of!(libc::in6_pktinfo, ipi6_ifindex),
+            "in6_pktinfo.ipi6_ifindex",
+        );
+        same_shape::<linger, libc::linger>();
+        assert_eq!(offset_of!(linger, l_onoff), offset_of!(libc::linger, l_onoff), "linger.l_onoff");
+        assert_eq!(offset_of!(linger, l_linger), offset_of!(libc::linger, l_linger), "linger.l_linger");
+        same_shape::<ip_mreq, libc::ip_mreq>();
+        assert_eq!(offset_of!(ip_mreq, imr_multiaddr), offset_of!(libc::ip_mreq, imr_multiaddr), "ip_mreq.imr_multiaddr");
+        assert_eq!(offset_of!(ip_mreq, imr_interface), offset_of!(libc::ip_mreq, imr_interface), "ip_mreq.imr_interface");
+        same_shape::<msghdr, libc::msghdr>();
+        assert_eq!(offset_of!(msghdr, msg_name), offset_of!(libc::msghdr, msg_name), "msghdr.msg_name");
+        assert_eq!(offset_of!(msghdr, msg_namelen), offset_of!(libc::msghdr, msg_namelen), "msghdr.msg_namelen");
+        assert_eq!(offset_of!(msghdr, msg_iov), offset_of!(libc::msghdr, msg_iov), "msghdr.msg_iov");
+        assert_eq!(offset_of!(msghdr, msg_iovlen), offset_of!(libc::msghdr, msg_iovlen), "msghdr.msg_iovlen");
+        assert_eq!(offset_of!(msghdr, msg_control), offset_of!(libc::msghdr, msg_control), "msghdr.msg_control");
+        assert_eq!(offset_of!(msghdr, msg_controllen), offset_of!(libc::msghdr, msg_controllen), "msghdr.msg_controllen");
+        assert_eq!(offset_of!(msghdr, msg_flags), offset_of!(libc::msghdr, msg_flags), "msghdr.msg_flags");
+        same_shape::<cmsghdr, libc::cmsghdr>();
+        assert_eq!(offset_of!(cmsghdr, cmsg_len), offset_of!(libc::cmsghdr, cmsg_len), "cmsghdr.cmsg_len");
+        assert_eq!(offset_of!(cmsghdr, cmsg_level), offset_of!(libc::cmsghdr, cmsg_level), "cmsghdr.cmsg_level");
+        assert_eq!(offset_of!(cmsghdr, cmsg_type), offset_of!(libc::cmsghdr, cmsg_type), "cmsghdr.cmsg_type");
         #[cfg(target_os = "linux")]
-        same_layout!(mmsghdr: msg_hdr, msg_len);
+        {
+            same_shape::<mmsghdr, libc::mmsghdr>();
+            assert_eq!(offset_of!(mmsghdr, msg_hdr), offset_of!(libc::mmsghdr, msg_hdr), "mmsghdr.msg_hdr");
+            assert_eq!(offset_of!(mmsghdr, msg_len), offset_of!(libc::mmsghdr, msg_len), "mmsghdr.msg_len");
+        }
         #[cfg(target_os = "linux")]
-        same_layout!(ucred: pid, uid, gid);
+        {
+            same_shape::<ucred, libc::ucred>();
+            assert_eq!(offset_of!(ucred, pid), offset_of!(libc::ucred, pid), "ucred.pid");
+            assert_eq!(offset_of!(ucred, uid), offset_of!(libc::ucred, uid), "ucred.uid");
+            assert_eq!(offset_of!(ucred, gid), offset_of!(libc::ucred, gid), "ucred.gid");
+        }
         #[cfg(target_os = "macos")]
         {
-            same_layout!(sockaddr: sa_len);
-            same_layout!(sockaddr_storage: ss_len);
-            same_layout!(sockaddr_in: sin_len);
-            same_layout!(sockaddr_in6: sin6_len);
-            same_layout!(sockaddr_un: sun_len);
+            same_shape::<sockaddr, libc::sockaddr>();
+            assert_eq!(offset_of!(sockaddr, sa_len), offset_of!(libc::sockaddr, sa_len), "sockaddr.sa_len");
+            same_shape::<sockaddr_storage, libc::sockaddr_storage>();
+            assert_eq!(
+                offset_of!(sockaddr_storage, ss_len),
+                offset_of!(libc::sockaddr_storage, ss_len),
+                "sockaddr_storage.ss_len",
+            );
+            same_shape::<sockaddr_in, libc::sockaddr_in>();
+            assert_eq!(offset_of!(sockaddr_in, sin_len), offset_of!(libc::sockaddr_in, sin_len), "sockaddr_in.sin_len");
+            same_shape::<sockaddr_in6, libc::sockaddr_in6>();
+            assert_eq!(
+                offset_of!(sockaddr_in6, sin6_len),
+                offset_of!(libc::sockaddr_in6, sin6_len),
+                "sockaddr_in6.sin6_len",
+            );
+            same_shape::<sockaddr_un, libc::sockaddr_un>();
+            assert_eq!(offset_of!(sockaddr_un, sun_len), offset_of!(libc::sockaddr_un, sun_len), "sockaddr_un.sun_len");
         }
     }
 
     #[test]
     fn constants_are_libc_s() {
-        same_value!(
-            AF_UNIX, AF_INET, AF_INET6, SOCK_STREAM, SOCK_DGRAM, SOMAXCONN, SHUT_RDWR, IPPROTO_IP,
-            IPPROTO_TCP, IPPROTO_IPV6, SOL_SOCKET, SO_REUSEADDR, SO_TYPE, SO_ERROR, SO_BROADCAST,
-            SO_SNDBUF, SO_RCVBUF, SO_KEEPALIVE, SO_LINGER, SO_REUSEPORT, SO_ACCEPTCONN,
-            TCP_NODELAY, TCP_KEEPINTVL, TCP_KEEPCNT, TCP_FASTOPEN, IP_TOS, IP_PKTINFO, IP_RECVTOS,
-            IP_MULTICAST_TTL, IP_MULTICAST_LOOP, IP_ADD_MEMBERSHIP, IPV6_TCLASS, IPV6_RECVTCLASS,
-            IPV6_PKTINFO, IPV6_RECVPKTINFO, IPV6_DONTFRAG, MSG_TRUNC, MSG_NOSIGNAL, MSG_CTRUNC,
-            SCM_RIGHTS, SO_RCVTIMEO, SO_SNDTIMEO,
-        );
+        assert_eq!(i64::from(AF_UNIX), abi_number(libc::AF_UNIX), "AF_UNIX");
+        assert_eq!(i64::from(AF_INET), abi_number(libc::AF_INET), "AF_INET");
+        assert_eq!(i64::from(AF_INET6), abi_number(libc::AF_INET6), "AF_INET6");
+        assert_eq!(i64::from(SOCK_STREAM), abi_number(libc::SOCK_STREAM), "SOCK_STREAM");
+        assert_eq!(i64::from(SOCK_DGRAM), abi_number(libc::SOCK_DGRAM), "SOCK_DGRAM");
+        assert_eq!(i64::from(SOMAXCONN), abi_number(libc::SOMAXCONN), "SOMAXCONN");
+        assert_eq!(i64::from(SHUT_RDWR), abi_number(libc::SHUT_RDWR), "SHUT_RDWR");
+        assert_eq!(i64::from(IPPROTO_IP), abi_number(libc::IPPROTO_IP), "IPPROTO_IP");
+        assert_eq!(i64::from(IPPROTO_TCP), abi_number(libc::IPPROTO_TCP), "IPPROTO_TCP");
+        assert_eq!(i64::from(IPPROTO_IPV6), abi_number(libc::IPPROTO_IPV6), "IPPROTO_IPV6");
+        assert_eq!(i64::from(SOL_SOCKET), abi_number(libc::SOL_SOCKET), "SOL_SOCKET");
+        assert_eq!(i64::from(SO_REUSEADDR), abi_number(libc::SO_REUSEADDR), "SO_REUSEADDR");
+        assert_eq!(i64::from(SO_TYPE), abi_number(libc::SO_TYPE), "SO_TYPE");
+        assert_eq!(i64::from(SO_ERROR), abi_number(libc::SO_ERROR), "SO_ERROR");
+        assert_eq!(i64::from(SO_BROADCAST), abi_number(libc::SO_BROADCAST), "SO_BROADCAST");
+        assert_eq!(i64::from(SO_SNDBUF), abi_number(libc::SO_SNDBUF), "SO_SNDBUF");
+        assert_eq!(i64::from(SO_RCVBUF), abi_number(libc::SO_RCVBUF), "SO_RCVBUF");
+        assert_eq!(i64::from(SO_KEEPALIVE), abi_number(libc::SO_KEEPALIVE), "SO_KEEPALIVE");
+        assert_eq!(i64::from(SO_LINGER), abi_number(libc::SO_LINGER), "SO_LINGER");
+        assert_eq!(i64::from(SO_REUSEPORT), abi_number(libc::SO_REUSEPORT), "SO_REUSEPORT");
+        assert_eq!(i64::from(SO_ACCEPTCONN), abi_number(libc::SO_ACCEPTCONN), "SO_ACCEPTCONN");
+        assert_eq!(i64::from(TCP_NODELAY), abi_number(libc::TCP_NODELAY), "TCP_NODELAY");
+        assert_eq!(i64::from(TCP_KEEPINTVL), abi_number(libc::TCP_KEEPINTVL), "TCP_KEEPINTVL");
+        assert_eq!(i64::from(TCP_KEEPCNT), abi_number(libc::TCP_KEEPCNT), "TCP_KEEPCNT");
+        assert_eq!(i64::from(TCP_FASTOPEN), abi_number(libc::TCP_FASTOPEN), "TCP_FASTOPEN");
+        assert_eq!(i64::from(IP_TOS), abi_number(libc::IP_TOS), "IP_TOS");
+        assert_eq!(i64::from(IP_PKTINFO), abi_number(libc::IP_PKTINFO), "IP_PKTINFO");
+        assert_eq!(i64::from(IP_RECVTOS), abi_number(libc::IP_RECVTOS), "IP_RECVTOS");
+        assert_eq!(i64::from(IP_MULTICAST_TTL), abi_number(libc::IP_MULTICAST_TTL), "IP_MULTICAST_TTL");
+        assert_eq!(i64::from(IP_MULTICAST_LOOP), abi_number(libc::IP_MULTICAST_LOOP), "IP_MULTICAST_LOOP");
+        assert_eq!(i64::from(IP_ADD_MEMBERSHIP), abi_number(libc::IP_ADD_MEMBERSHIP), "IP_ADD_MEMBERSHIP");
+        assert_eq!(i64::from(IPV6_TCLASS), abi_number(libc::IPV6_TCLASS), "IPV6_TCLASS");
+        assert_eq!(i64::from(IPV6_RECVTCLASS), abi_number(libc::IPV6_RECVTCLASS), "IPV6_RECVTCLASS");
+        assert_eq!(i64::from(IPV6_PKTINFO), abi_number(libc::IPV6_PKTINFO), "IPV6_PKTINFO");
+        assert_eq!(i64::from(IPV6_RECVPKTINFO), abi_number(libc::IPV6_RECVPKTINFO), "IPV6_RECVPKTINFO");
+        assert_eq!(i64::from(IPV6_DONTFRAG), abi_number(libc::IPV6_DONTFRAG), "IPV6_DONTFRAG");
+        assert_eq!(i64::from(MSG_TRUNC), abi_number(libc::MSG_TRUNC), "MSG_TRUNC");
+        assert_eq!(i64::from(MSG_NOSIGNAL), abi_number(libc::MSG_NOSIGNAL), "MSG_NOSIGNAL");
+        assert_eq!(i64::from(MSG_CTRUNC), abi_number(libc::MSG_CTRUNC), "MSG_CTRUNC");
+        assert_eq!(i64::from(SCM_RIGHTS), abi_number(libc::SCM_RIGHTS), "SCM_RIGHTS");
+        assert_eq!(i64::from(SO_RCVTIMEO), abi_number(libc::SO_RCVTIMEO), "SO_RCVTIMEO");
+        assert_eq!(i64::from(SO_SNDTIMEO), abi_number(libc::SO_SNDTIMEO), "SO_SNDTIMEO");
         // Lane D2's rows.
-        same_value!(IPV6_V6ONLY);
+        assert_eq!(i64::from(IPV6_V6ONLY), abi_number(libc::IPV6_V6ONLY), "IPV6_V6ONLY");
         #[cfg(target_os = "linux")]
         {
-            same_value!(SOCK_NONBLOCK);
+            assert_eq!(i64::from(SOCK_NONBLOCK), abi_number(libc::SOCK_NONBLOCK), "SOCK_NONBLOCK");
             assert_eq!(i32::from_ne_bytes(crate::linux::SockFlags::NONBLOCK.bits().to_ne_bytes()), libc::SOCK_NONBLOCK);
         }
         #[cfg(target_os = "linux")]
         {
-            same_value!(MSG_CMSG_CLOEXEC, SO_PEERCRED);
+            assert_eq!(i64::from(MSG_CMSG_CLOEXEC), abi_number(libc::MSG_CMSG_CLOEXEC), "MSG_CMSG_CLOEXEC");
+            assert_eq!(i64::from(SO_PEERCRED), abi_number(libc::SO_PEERCRED), "SO_PEERCRED");
             assert_eq!(i32::from_ne_bytes(MsgFlags::CMSG_CLOSE_ON_EXEC.bits().to_ne_bytes()), libc::MSG_CMSG_CLOEXEC);
         }
         #[cfg(target_os = "macos")]
-        same_value!(LOCAL_PEERTOKEN);
+        assert_eq!(i64::from(LOCAL_PEERTOKEN), abi_number(libc::LOCAL_PEERTOKEN), "LOCAL_PEERTOKEN");
         #[cfg(target_os = "linux")]
-        same_value!(
-            SOCK_CLOEXEC, SOL_UDP, TCP_KEEPIDLE, TCP_QUICKACK, TCP_CONGESTION, TCP_NOTSENT_LOWAT,
-            TCP_FASTOPEN_CONNECT, IP_MTU_DISCOVER, IP_PMTUDISC_DONT, IP_PMTUDISC_WANT, IP_PMTUDISC_DO,
-            IP_PMTUDISC_PROBE, IP_PMTUDISC_INTERFACE, IP_PMTUDISC_OMIT, IPV6_MTU_DISCOVER,
-            IPV6_PMTUDISC_PROBE, UDP_SEGMENT, UDP_GRO, BPF_LD, BPF_JMP, BPF_RET, BPF_W, BPF_ABS,
-            BPF_JEQ, BPF_K, SECCOMP_RET_ERRNO, SECCOMP_RET_ALLOW,
-        );
+        {
+            assert_eq!(i64::from(SOCK_CLOEXEC), abi_number(libc::SOCK_CLOEXEC), "SOCK_CLOEXEC");
+            assert_eq!(i64::from(SOL_UDP), abi_number(libc::SOL_UDP), "SOL_UDP");
+            assert_eq!(i64::from(TCP_KEEPIDLE), abi_number(libc::TCP_KEEPIDLE), "TCP_KEEPIDLE");
+            assert_eq!(i64::from(TCP_QUICKACK), abi_number(libc::TCP_QUICKACK), "TCP_QUICKACK");
+            assert_eq!(i64::from(TCP_CONGESTION), abi_number(libc::TCP_CONGESTION), "TCP_CONGESTION");
+            assert_eq!(i64::from(TCP_NOTSENT_LOWAT), abi_number(libc::TCP_NOTSENT_LOWAT), "TCP_NOTSENT_LOWAT");
+            assert_eq!(i64::from(TCP_FASTOPEN_CONNECT), abi_number(libc::TCP_FASTOPEN_CONNECT), "TCP_FASTOPEN_CONNECT");
+            assert_eq!(i64::from(IP_MTU_DISCOVER), abi_number(libc::IP_MTU_DISCOVER), "IP_MTU_DISCOVER");
+            assert_eq!(i64::from(IP_PMTUDISC_DONT), abi_number(libc::IP_PMTUDISC_DONT), "IP_PMTUDISC_DONT");
+            assert_eq!(i64::from(IP_PMTUDISC_WANT), abi_number(libc::IP_PMTUDISC_WANT), "IP_PMTUDISC_WANT");
+            assert_eq!(i64::from(IP_PMTUDISC_DO), abi_number(libc::IP_PMTUDISC_DO), "IP_PMTUDISC_DO");
+            assert_eq!(i64::from(IP_PMTUDISC_PROBE), abi_number(libc::IP_PMTUDISC_PROBE), "IP_PMTUDISC_PROBE");
+            assert_eq!(i64::from(IP_PMTUDISC_INTERFACE), abi_number(libc::IP_PMTUDISC_INTERFACE), "IP_PMTUDISC_INTERFACE");
+            assert_eq!(i64::from(IP_PMTUDISC_OMIT), abi_number(libc::IP_PMTUDISC_OMIT), "IP_PMTUDISC_OMIT");
+            assert_eq!(i64::from(IPV6_MTU_DISCOVER), abi_number(libc::IPV6_MTU_DISCOVER), "IPV6_MTU_DISCOVER");
+            assert_eq!(i64::from(IPV6_PMTUDISC_PROBE), abi_number(libc::IPV6_PMTUDISC_PROBE), "IPV6_PMTUDISC_PROBE");
+            assert_eq!(i64::from(UDP_SEGMENT), abi_number(libc::UDP_SEGMENT), "UDP_SEGMENT");
+            assert_eq!(i64::from(UDP_GRO), abi_number(libc::UDP_GRO), "UDP_GRO");
+            assert_eq!(i64::from(BPF_LD), abi_number(libc::BPF_LD), "BPF_LD");
+            assert_eq!(i64::from(BPF_JMP), abi_number(libc::BPF_JMP), "BPF_JMP");
+            assert_eq!(i64::from(BPF_RET), abi_number(libc::BPF_RET), "BPF_RET");
+            assert_eq!(i64::from(BPF_W), abi_number(libc::BPF_W), "BPF_W");
+            assert_eq!(i64::from(BPF_ABS), abi_number(libc::BPF_ABS), "BPF_ABS");
+            assert_eq!(i64::from(BPF_JEQ), abi_number(libc::BPF_JEQ), "BPF_JEQ");
+            assert_eq!(i64::from(BPF_K), abi_number(libc::BPF_K), "BPF_K");
+            assert_eq!(i64::from(SECCOMP_RET_ERRNO), abi_number(libc::SECCOMP_RET_ERRNO), "SECCOMP_RET_ERRNO");
+            assert_eq!(i64::from(SECCOMP_RET_ALLOW), abi_number(libc::SECCOMP_RET_ALLOW), "SECCOMP_RET_ALLOW");
+        }
         #[cfg(target_os = "macos")]
-        same_value!(
-            SOL_LOCAL, LOCAL_PEERPID, SO_NOSIGPIPE, SO_LINGER_SEC, TCP_KEEPALIVE, IP_RECVDSTADDR,
-            IP_DONTFRAG,
-        );
+        {
+            assert_eq!(i64::from(SOL_LOCAL), abi_number(libc::SOL_LOCAL), "SOL_LOCAL");
+            assert_eq!(i64::from(LOCAL_PEERPID), abi_number(libc::LOCAL_PEERPID), "LOCAL_PEERPID");
+            assert_eq!(i64::from(SO_NOSIGPIPE), abi_number(libc::SO_NOSIGPIPE), "SO_NOSIGPIPE");
+            assert_eq!(i64::from(SO_LINGER_SEC), abi_number(libc::SO_LINGER_SEC), "SO_LINGER_SEC");
+            assert_eq!(i64::from(TCP_KEEPALIVE), abi_number(libc::TCP_KEEPALIVE), "TCP_KEEPALIVE");
+            assert_eq!(i64::from(IP_RECVDSTADDR), abi_number(libc::IP_RECVDSTADDR), "IP_RECVDSTADDR");
+            assert_eq!(i64::from(IP_DONTFRAG), abi_number(libc::IP_DONTFRAG), "IP_DONTFRAG");
+        }
         // The typed flags are the constants' bits.
         assert_eq!(i32::from_ne_bytes(MsgFlags::NO_SIGNAL.bits().to_ne_bytes()), libc::MSG_NOSIGNAL);
         assert_eq!(i32::from_ne_bytes(MsgFlags::DONT_WAIT.bits().to_ne_bytes()), libc::MSG_DONTWAIT);

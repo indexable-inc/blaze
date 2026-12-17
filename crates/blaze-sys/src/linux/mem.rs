@@ -5,43 +5,59 @@ use core::ptr::NonNull;
 use super::{fs::arg, nr, raw};
 use crate::{Errno, Fd};
 
-flag_set! {
-    /// What a mapping's pages may be used for (`PROT_*`); [`Prot::NONE`] reserves.
-    Prot: u32 {
-        /// `PROT_READ`.
-        READ = 1;
-        /// `PROT_WRITE`.
-        WRITE = 2;
-        /// `PROT_EXEC`.
-        EXEC = 4;
-    }
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum ProtDomain {}
+
+impl crate::flags::Domain for ProtDomain {
+    const NAME: &'static str = "Prot";
 }
 
-flag_set! {
-    /// `mmap`'s flags.
-    MapFlags: u32 {
-        /// `MAP_SHARED`.
-        SHARED = 0x01;
-        /// `MAP_PRIVATE`.
-        PRIVATE = 0x02;
-        /// `MAP_FIXED`: at the address given, replacing what is mapped there.
-        FIXED = 0x10;
-        /// `MAP_ANONYMOUS`: zero pages, of no file.
-        ANONYMOUS = 0x20;
-        /// `MAP_NORESERVE`: no swap is reserved; a reservation of address space.
-        NO_RESERVE = 0x4000;
-        /// `MAP_POPULATE`.
-        POPULATE = 0x8000;
-        /// `MAP_STACK`.
-        STACK = 0x20000;
-        /// `MAP_FIXED_NOREPLACE`: at the address given, or [`Errno::Exist`].
-        FIXED_NO_REPLACE = 0x100000;
-        /// `MAP_HUGETLB`: backed by huge pages from the hugetlbfs pool. replaces libc::MAP_HUGETLB
-        HUGETLB = 0x40000;
-        /// `MAP_HUGE_2MB` (`21 << MAP_HUGE_SHIFT`): with [`MapFlags::HUGETLB`], 2 MiB pages.
-        /// replaces libc::MAP_HUGE_2MB
-        HUGE_2MB = 21 << 26;
-    }
+/// What a mapping's pages may be used for (`PROT_*`); [`Prot::NONE`] reserves.
+pub type Prot = crate::flags::Flags<u32, ProtDomain>;
+
+impl Prot {
+    /// `PROT_READ`.
+    pub const READ: Self = Self::from_bits(1);
+    /// `PROT_WRITE`.
+    pub const WRITE: Self = Self::from_bits(2);
+    /// `PROT_EXEC`.
+    pub const EXEC: Self = Self::from_bits(4);
+}
+
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum MapFlagsDomain {}
+
+impl crate::flags::Domain for MapFlagsDomain {
+    const NAME: &'static str = "MapFlags";
+}
+
+/// `mmap`'s flags.
+pub type MapFlags = crate::flags::Flags<u32, MapFlagsDomain>;
+
+impl MapFlags {
+    /// `MAP_SHARED`.
+    pub const SHARED: Self = Self::from_bits(0x01);
+    /// `MAP_PRIVATE`.
+    pub const PRIVATE: Self = Self::from_bits(0x02);
+    /// `MAP_FIXED`: at the address given, replacing what is mapped there.
+    pub const FIXED: Self = Self::from_bits(0x10);
+    /// `MAP_ANONYMOUS`: zero pages, of no file.
+    pub const ANONYMOUS: Self = Self::from_bits(0x20);
+    /// `MAP_NORESERVE`: no swap is reserved; a reservation of address space.
+    pub const NO_RESERVE: Self = Self::from_bits(0x4000);
+    /// `MAP_POPULATE`.
+    pub const POPULATE: Self = Self::from_bits(0x8000);
+    /// `MAP_STACK`.
+    pub const STACK: Self = Self::from_bits(0x20000);
+    /// `MAP_FIXED_NOREPLACE`: at the address given, or [`Errno::Exist`].
+    pub const FIXED_NO_REPLACE: Self = Self::from_bits(0x100000);
+    /// `MAP_HUGETLB`: backed by huge pages from the hugetlbfs pool. replaces libc::MAP_HUGETLB
+    pub const HUGETLB: Self = Self::from_bits(0x40000);
+    /// `MAP_HUGE_2MB` (`21 << MAP_HUGE_SHIFT`): with [`MapFlags::HUGETLB`], 2 MiB pages.
+    /// replaces libc::MAP_HUGE_2MB
+    pub const HUGE_2MB: Self = Self::from_bits(21 << 26);
 }
 
 /// What `madvise` tells the kernel about a range.

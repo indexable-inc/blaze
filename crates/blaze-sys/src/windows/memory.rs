@@ -196,8 +196,8 @@ impl Default for MEM_EXTENDED_PARAMETER_1 {
 const _: () = {
     assert!(size_of::<MEMORY_BASIC_INFORMATION>() == 28);
     assert!(align_of::<MEMORY_BASIC_INFORMATION>() == 4);
-    assert!(abi_offset!(MEMORY_BASIC_INFORMATION, RegionSize) == 12);
-    assert!(abi_offset!(MEMORY_BASIC_INFORMATION, Type) == 24);
+    assert!(core::mem::offset_of!(MEMORY_BASIC_INFORMATION, RegionSize) == 12);
+    assert!(core::mem::offset_of!(MEMORY_BASIC_INFORMATION, Type) == 24);
 };
 
 // Win32 API: memoryapi.h and winnt.h. LLP64: x86-64 and arm64 Windows lay these out alike.
@@ -205,25 +205,25 @@ const _: () = {
 const _: () = {
     assert!(size_of::<MEMORY_BASIC_INFORMATION>() == 48);
     assert!(align_of::<MEMORY_BASIC_INFORMATION>() == 8);
-    assert!(abi_offset!(MEMORY_BASIC_INFORMATION, BaseAddress) == 0);
-    assert!(abi_offset!(MEMORY_BASIC_INFORMATION, AllocationBase) == 8);
-    assert!(abi_offset!(MEMORY_BASIC_INFORMATION, AllocationProtect) == 16);
-    assert!(abi_offset!(MEMORY_BASIC_INFORMATION, PartitionId) == 20);
-    assert!(abi_offset!(MEMORY_BASIC_INFORMATION, RegionSize) == 24);
-    assert!(abi_offset!(MEMORY_BASIC_INFORMATION, State) == 32);
-    assert!(abi_offset!(MEMORY_BASIC_INFORMATION, Protect) == 36);
-    assert!(abi_offset!(MEMORY_BASIC_INFORMATION, Type) == 40);
+    assert!(core::mem::offset_of!(MEMORY_BASIC_INFORMATION, BaseAddress) == 0);
+    assert!(core::mem::offset_of!(MEMORY_BASIC_INFORMATION, AllocationBase) == 8);
+    assert!(core::mem::offset_of!(MEMORY_BASIC_INFORMATION, AllocationProtect) == 16);
+    assert!(core::mem::offset_of!(MEMORY_BASIC_INFORMATION, PartitionId) == 20);
+    assert!(core::mem::offset_of!(MEMORY_BASIC_INFORMATION, RegionSize) == 24);
+    assert!(core::mem::offset_of!(MEMORY_BASIC_INFORMATION, State) == 32);
+    assert!(core::mem::offset_of!(MEMORY_BASIC_INFORMATION, Protect) == 36);
+    assert!(core::mem::offset_of!(MEMORY_BASIC_INFORMATION, Type) == 40);
     assert!(size_of::<MEM_EXTENDED_PARAMETER_1>() == 8);
     assert!(size_of::<MEM_EXTENDED_PARAMETER>() == 16);
     assert!(align_of::<MEM_EXTENDED_PARAMETER>() == 8);
-    assert!(abi_offset!(MEM_EXTENDED_PARAMETER, Anonymous2) == 8);
+    assert!(core::mem::offset_of!(MEM_EXTENDED_PARAMETER, Anonymous2) == 8);
 
     assert!(size_of::<MEMORY_MAPPED_VIEW_ADDRESS>() == 8);
     assert!(align_of::<MEMORY_MAPPED_VIEW_ADDRESS>() == 8);
     assert!(size_of::<WIN32_MEMORY_RANGE_ENTRY>() == 16);
     assert!(align_of::<WIN32_MEMORY_RANGE_ENTRY>() == 8);
-    assert!(abi_offset!(WIN32_MEMORY_RANGE_ENTRY, VirtualAddress) == 0);
-    assert!(abi_offset!(WIN32_MEMORY_RANGE_ENTRY, NumberOfBytes) == 8);
+    assert!(core::mem::offset_of!(WIN32_MEMORY_RANGE_ENTRY, VirtualAddress) == 0);
+    assert!(core::mem::offset_of!(WIN32_MEMORY_RANGE_ENTRY, NumberOfBytes) == 8);
 };
 
 // ---- Functions -------------------------------------------------------------------------------
@@ -384,14 +384,22 @@ unsafe extern "system" {
 
 // ---- Typed wrappers --------------------------------------------------------------------------
 
-flag_set! {
-    /// What `VirtualAlloc` does to the range.
-    Allocation: u32 {
-        /// `MEM_COMMIT`.
-        COMMIT = MEM_COMMIT;
-        /// `MEM_RESERVE`.
-        RESERVE = MEM_RESERVE;
-    }
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum AllocationDomain {}
+
+impl crate::flags::Domain for AllocationDomain {
+    const NAME: &'static str = "Allocation";
+}
+
+/// What `VirtualAlloc` does to the range.
+pub type Allocation = crate::flags::Flags<u32, AllocationDomain>;
+
+impl Allocation {
+    /// `MEM_COMMIT`.
+    pub const COMMIT: Self = Self::from_bits(MEM_COMMIT);
+    /// `MEM_RESERVE`.
+    pub const RESERVE: Self = Self::from_bits(MEM_RESERVE);
 }
 
 /// A page protection: one of them, never a set.

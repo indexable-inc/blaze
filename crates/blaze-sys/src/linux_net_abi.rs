@@ -530,33 +530,33 @@ const _: () = {
     // io_uring Linux 6.15+ ZCRX ABI
     assert!(size_of::<ZcrxOffsets>() == 32);
     assert!(align_of::<ZcrxOffsets>() == 8);
-    assert!(abi_offset!(ZcrxOffsets, head) == 0);
-    assert!(abi_offset!(ZcrxOffsets, tail) == 4);
-    assert!(abi_offset!(ZcrxOffsets, rqes) == 8);
-    assert!(abi_offset!(ZcrxOffsets, resv2) == 12);
-    assert!(abi_offset!(ZcrxOffsets, resv) == 16);
+    assert!(core::mem::offset_of!(ZcrxOffsets, head) == 0);
+    assert!(core::mem::offset_of!(ZcrxOffsets, tail) == 4);
+    assert!(core::mem::offset_of!(ZcrxOffsets, rqes) == 8);
+    assert!(core::mem::offset_of!(ZcrxOffsets, resv2) == 12);
+    assert!(core::mem::offset_of!(ZcrxOffsets, resv) == 16);
 
     assert!(size_of::<ZcrxAreaReg>() == 48);
     assert!(align_of::<ZcrxAreaReg>() == 8);
-    assert!(abi_offset!(ZcrxAreaReg, addr) == 0);
-    assert!(abi_offset!(ZcrxAreaReg, len) == 8);
-    assert!(abi_offset!(ZcrxAreaReg, rq_area_token) == 16);
-    assert!(abi_offset!(ZcrxAreaReg, flags) == 24);
-    assert!(abi_offset!(ZcrxAreaReg, dmabuf_fd) == 28);
-    assert!(abi_offset!(ZcrxAreaReg, resv2) == 32);
+    assert!(core::mem::offset_of!(ZcrxAreaReg, addr) == 0);
+    assert!(core::mem::offset_of!(ZcrxAreaReg, len) == 8);
+    assert!(core::mem::offset_of!(ZcrxAreaReg, rq_area_token) == 16);
+    assert!(core::mem::offset_of!(ZcrxAreaReg, flags) == 24);
+    assert!(core::mem::offset_of!(ZcrxAreaReg, dmabuf_fd) == 28);
+    assert!(core::mem::offset_of!(ZcrxAreaReg, resv2) == 32);
 
     assert!(size_of::<ZcrxIfqReg>() == 96);
     assert!(align_of::<ZcrxIfqReg>() == 8);
-    assert!(abi_offset!(ZcrxIfqReg, if_idx) == 0);
-    assert!(abi_offset!(ZcrxIfqReg, if_rxq) == 4);
-    assert!(abi_offset!(ZcrxIfqReg, rq_entries) == 8);
-    assert!(abi_offset!(ZcrxIfqReg, flags) == 12);
-    assert!(abi_offset!(ZcrxIfqReg, area_ptr) == 16);
-    assert!(abi_offset!(ZcrxIfqReg, region_ptr) == 24);
-    assert!(abi_offset!(ZcrxIfqReg, offsets) == 32);
-    assert!(abi_offset!(ZcrxIfqReg, zcrx_id) == 64);
-    assert!(abi_offset!(ZcrxIfqReg, resv2) == 68);
-    assert!(abi_offset!(ZcrxIfqReg, resv) == 72);
+    assert!(core::mem::offset_of!(ZcrxIfqReg, if_idx) == 0);
+    assert!(core::mem::offset_of!(ZcrxIfqReg, if_rxq) == 4);
+    assert!(core::mem::offset_of!(ZcrxIfqReg, rq_entries) == 8);
+    assert!(core::mem::offset_of!(ZcrxIfqReg, flags) == 12);
+    assert!(core::mem::offset_of!(ZcrxIfqReg, area_ptr) == 16);
+    assert!(core::mem::offset_of!(ZcrxIfqReg, region_ptr) == 24);
+    assert!(core::mem::offset_of!(ZcrxIfqReg, offsets) == 32);
+    assert!(core::mem::offset_of!(ZcrxIfqReg, zcrx_id) == 64);
+    assert!(core::mem::offset_of!(ZcrxIfqReg, resv2) == 68);
+    assert!(core::mem::offset_of!(ZcrxIfqReg, resv) == 72);
 
     assert!(size_of::<ZcrxRqe>() == 16);
     assert!(align_of::<ZcrxRqe>() == 8);
@@ -566,40 +566,40 @@ const _: () = {
     // AF_XDP ABI (`linux/if_xdp.h`)
     assert!(size_of::<SockaddrXdp>() == 16);
     assert!(align_of::<SockaddrXdp>() == 4);
-    assert!(abi_offset!(SockaddrXdp, sxdp_family) == 0);
-    assert!(abi_offset!(SockaddrXdp, sxdp_flags) == 2);
-    assert!(abi_offset!(SockaddrXdp, sxdp_ifindex) == 4);
-    assert!(abi_offset!(SockaddrXdp, sxdp_queue_id) == 8);
-    assert!(abi_offset!(SockaddrXdp, sxdp_shared_umem_fd) == 12);
+    assert!(core::mem::offset_of!(SockaddrXdp, sxdp_family) == 0);
+    assert!(core::mem::offset_of!(SockaddrXdp, sxdp_flags) == 2);
+    assert!(core::mem::offset_of!(SockaddrXdp, sxdp_ifindex) == 4);
+    assert!(core::mem::offset_of!(SockaddrXdp, sxdp_queue_id) == 8);
+    assert!(core::mem::offset_of!(SockaddrXdp, sxdp_shared_umem_fd) == 12);
 
     assert!(size_of::<XdpUmemReg>() == 32);
     assert!(align_of::<XdpUmemReg>() == 8);
-    assert!(abi_offset!(XdpUmemReg, addr) == 0);
-    assert!(abi_offset!(XdpUmemReg, len) == 8);
-    assert!(abi_offset!(XdpUmemReg, chunk_size) == 16);
-    assert!(abi_offset!(XdpUmemReg, headroom) == 20);
-    assert!(abi_offset!(XdpUmemReg, flags) == 24);
-    assert!(abi_offset!(XdpUmemReg, tx_metadata_len) == 28);
+    assert!(core::mem::offset_of!(XdpUmemReg, addr) == 0);
+    assert!(core::mem::offset_of!(XdpUmemReg, len) == 8);
+    assert!(core::mem::offset_of!(XdpUmemReg, chunk_size) == 16);
+    assert!(core::mem::offset_of!(XdpUmemReg, headroom) == 20);
+    assert!(core::mem::offset_of!(XdpUmemReg, flags) == 24);
+    assert!(core::mem::offset_of!(XdpUmemReg, tx_metadata_len) == 28);
 
     assert!(size_of::<XdpRingOffset>() == 32);
     assert!(align_of::<XdpRingOffset>() == 8);
-    assert!(abi_offset!(XdpRingOffset, producer) == 0);
-    assert!(abi_offset!(XdpRingOffset, consumer) == 8);
-    assert!(abi_offset!(XdpRingOffset, desc) == 16);
-    assert!(abi_offset!(XdpRingOffset, flags) == 24);
+    assert!(core::mem::offset_of!(XdpRingOffset, producer) == 0);
+    assert!(core::mem::offset_of!(XdpRingOffset, consumer) == 8);
+    assert!(core::mem::offset_of!(XdpRingOffset, desc) == 16);
+    assert!(core::mem::offset_of!(XdpRingOffset, flags) == 24);
 
     assert!(size_of::<XdpMmapOffsets>() == 128);
     assert!(align_of::<XdpMmapOffsets>() == 8);
-    assert!(abi_offset!(XdpMmapOffsets, rx) == 0);
-    assert!(abi_offset!(XdpMmapOffsets, tx) == 32);
-    assert!(abi_offset!(XdpMmapOffsets, fr) == 64);
-    assert!(abi_offset!(XdpMmapOffsets, cr) == 96);
+    assert!(core::mem::offset_of!(XdpMmapOffsets, rx) == 0);
+    assert!(core::mem::offset_of!(XdpMmapOffsets, tx) == 32);
+    assert!(core::mem::offset_of!(XdpMmapOffsets, fr) == 64);
+    assert!(core::mem::offset_of!(XdpMmapOffsets, cr) == 96);
 
     assert!(size_of::<XdpDesc>() == 16);
     assert!(align_of::<XdpDesc>() == 8);
-    assert!(abi_offset!(XdpDesc, addr) == 0);
-    assert!(abi_offset!(XdpDesc, len) == 8);
-    assert!(abi_offset!(XdpDesc, options) == 12);
+    assert!(core::mem::offset_of!(XdpDesc, addr) == 0);
+    assert!(core::mem::offset_of!(XdpDesc, len) == 8);
+    assert!(core::mem::offset_of!(XdpDesc, options) == 12);
 };
 
 #[cfg(test)]
