@@ -15,7 +15,7 @@
 
 use blaze_int::{Int, idx, len32};
 use blaze_own::cap::Vec as CapVec;
-use blaze_own::{Alloc, Vec};
+use blaze_own::Alloc;
 use blaze_solve::canon::Canon;
 use blaze_solve::term::{Def, Pred, Ty};
 use blaze_solve::tys::Tys;
@@ -250,13 +250,39 @@ fn le32(b: &[u8], o: usize) -> Option<u32> {
     Some(u32::from_le_bytes(word))
 }
 
+/// The writer and verifier number variables across rows, but reuse the output
+/// buffer for each encoding. Canon requires this concrete solver output type.
+pub(crate) struct RowEncoder<'a> {
+    canon: Canon<'a>,
+    output: blaze_own::Vec<u32, Alloc<'a>>,
+}
+
+impl<'a> RowEncoder<'a> {
+    pub(crate) fn new_in(alloc: Alloc<'a>) -> Self {
+        Self { canon: Canon::new_in(alloc), output: blaze_own::Vec::new_in(alloc) }
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.canon.clear();
+    }
+
+    /// Return the canonical words and the offset where argument words begin.
+    pub(crate) fn encode<T: Tys>(&mut self, tys: &T, goal: Option<Pred>, args: &[Ty]) -> Result<(&[u32], usize), SolveError> {
+        self.output.clear();
+        if let Some(goal) = goal {
+            self.canon.pred(tys, &mut self.output, goal)?;
+        }
+        let split = self.output.len();
+        for &arg in args {
+            self.canon.term(tys, &mut self.output, arg)?;
+        }
+        Ok((self.output.as_slice(), split))
+    }
+}
+
 /// Writes a derivation step by step (post-order) and then its bytes.
 pub struct Builder<'a> {
-    /// Kept across rows: a variable's canonical number is its first occurrence in the whole
-    /// certificate, so `?0` in two rows is one variable.
-    canon: Canon<'a>,
-    // Canon takes a caller-owned blaze_own::Vec.
-    scratch: Vec<u32, Alloc<'a>>,
+    encoder: RowEncoder<'a>,
     goal_end: Guarded<'a, CapVec<u32>>,
     arg_end: Guarded<'a, CapVec<u32>>,
     nested_end: Guarded<'a, CapVec<u32>>,
@@ -285,8 +311,7 @@ fn len_u32(n: usize, table: Table, cap: u32) -> Result<u32, BuildError> {
 impl<'a> Builder<'a> {
     pub fn new_in(alloc: Alloc<'a>) -> Builder<'a> {
         Builder {
-            canon: Canon::new_in(alloc),
-            scratch: Vec::new_in(alloc),
+            encoder: RowEncoder::new_in(alloc),
             goal_end: guard(CapVec::new(), alloc),
             arg_end: guard(CapVec::new(), alloc),
             nested_end: guard(CapVec::new(), alloc),
@@ -362,15 +387,9 @@ impl<'a> Builder<'a> {
             By::Object { .. } => (TAG_OBJECT, &[], None),
             By::AliasBound { .. } => (TAG_ALIAS_BOUND, &[], None),
         };
-        // The goal's words, then the arguments', in one scratch: `split` marks where.
-        self.scratch.clear();
-        self.canon.pred(tys, &mut self.scratch, goal).map_err(BuildError::Canon)?;
-        let split = self.scratch.len();
-        for &t in args {
-            self.canon.term(tys, &mut self.scratch, t).map_err(BuildError::Canon)?;
-        }
-        let goal_words = self.scratch.get(..split).ok_or(BuildError::Empty)?;
-        let arg_words = self.scratch.get(split..).ok_or(BuildError::Empty)?;
+        let (words, split) = self.encoder.encode(tys, Some(goal), args).map_err(BuildError::Canon)?;
+        let goal_words = words.get(..split).ok_or(BuildError::Empty)?;
+        let arg_words = words.get(split..).ok_or(BuildError::Empty)?;
         grow(self.goal_words.0.len(), split, Table::GoalWords, MAX_GOAL_WORDS)?;
         grow(self.arg_words.0.len(), arg_words.len(), Table::ArgWords, MAX_ARG_WORDS)?;
         grow(self.nested.0.len(), nested.len(), Table::Nested, MAX_NESTED)?;
@@ -386,7 +405,7 @@ impl<'a> Builder<'a> {
             By::AliasBound { bound } => bound,
         };
         // Every check passed (the caps bound each length below `u32::MAX`): commit.
-        with alloc = *self.scratch.allocator() {
+        with alloc = self.goal_words.1 {
             if let Some(d) = def {
                 self.defs.0.push(d);
             }

@@ -35,7 +35,7 @@
 
 use blaze_int::len32;
 use blaze_own::cap::Vec as CapVec;
-use blaze_own::{Alloc, LinearGuard, Vec};
+use blaze_own::{Alloc, LinearGuard};
 use blaze_solve::assembly::{BuiltinSource, Clause, EnvId, Goal, Rule, Source};
 use blaze_solve::error::{SolveError, Stop};
 use blaze_solve::eval::Solver;
@@ -167,8 +167,6 @@ pub struct Emitter<'a> {
     /// Back-edges waiting for their ancestor's row: (back-edge, the ancestor's frame index).
     backs: Guarded<'a, CapVec<(StepId, usize)>>,
     list: Guarded<'a, CapVec<Ty>>,
-    // The solver's Tys::unify writes deferred pairs into this buffer.
-    deferred: Vec<(Ty, Ty), Alloc<'a>>,
     count: Count,
 }
 
@@ -187,7 +185,6 @@ impl<'a> Emitter<'a> {
             memo: guard(CapVec::new(), alloc),
             backs: guard(CapVec::new(), alloc),
             list: guard(CapVec::new(), alloc),
-            deferred: Vec::new_in(alloc),
             count: Count::default(),
         }
     }
@@ -426,10 +423,11 @@ impl<'a> Emitter<'a> {
         if header.len > want.len {
             return Err(mismatch);
         }
+        // Tys::unify requires its concrete output type even though Structural never defers.
+        let mut deferred = blaze_own::Vec::new_in(self.alloc);
         for i in 0..header.len {
             let (x, y) = (tys.list_get(header, i), tys.list_get(want, i));
-            self.deferred.clear();
-            if !tys.unify(x, y, Relate::Structural, &mut self.deferred).map_err(se)? {
+            if !tys.unify(x, y, Relate::Structural, &mut deferred).map_err(se)? {
                 return Err(mismatch);
             }
         }

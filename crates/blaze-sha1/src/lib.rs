@@ -83,7 +83,8 @@ impl Sha1 {
     /// Processes every byte. At or above 2^64 bits (outside FIPS), the padding
     /// encodes the bit count modulo 2^64.
     pub fn update(&mut self, mut bytes: &[u8]) -> &mut Sha1 {
-        self.len = self.len.wrapping_add(bytes.len() as u64);
+        // Every supported usize fits. Only the cumulative byte count wraps.
+        self.len = self.len.wrapping_add(u64::try_from(bytes.len()).unwrap_or(0));
         if self.pending_len > 0 {
             let room = self.pending.len().saturating_sub(self.pending_len);
             let (input, rest) = bytes.split_at(room.min(bytes.len()));

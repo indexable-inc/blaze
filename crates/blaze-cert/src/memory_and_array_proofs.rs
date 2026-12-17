@@ -82,12 +82,10 @@ impl<'a> ArrayTheory<'a> {
     /// Create a fresh functional array context backed by `alloc`.
     #[must_use]
     pub fn new_in(alloc: Alloc<'a>) -> Self {
+        let teardown: for<'b> fn((Vec<BaseArray<'b>>, Alloc<'b>)) = release_bases;
         Self {
             alloc,
-            bases: LinearGuard::new(
-                (Vec::new(), alloc),
-                release_bases as for<'b> fn((Vec<BaseArray<'b>>, Alloc<'b>)),
-            ),
+            bases: LinearGuard::new((Vec::new(), alloc), teardown),
             nodes: guard(Vec::new(), alloc),
             ackermann_axioms: 0,
         }

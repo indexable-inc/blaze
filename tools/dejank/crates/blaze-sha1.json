@@ -68,6 +68,7 @@
     "H223 static audit verified pre-mutation length overflow guard, safe HMAC/compression erasure, #![forbid(unsafe_code)], and zero Stage-0 traps.",
     "H248 static review of src including test modules verified workspace signatures against origin/main (dev blaze-hex). No unsupported Stage-0 methods, let-chains, precise captures or bare allow attributes found. Replaced typed chunk calls following #4093. No compilation or tests run.",
     "H277 static Stage-0 sweep of all src files including test code found zero listed or additional unsupported methods. Unconditional forbid(unsafe_code), compression schedule clearing and HmacSha1 state and pad scrubbing are unchanged.",
-    "H304 static review of all six production safety rules found no remaining violations. Out-of-domain bit lengths are encoded modulo 2^64. The boundary regression checks that crossing into 2^64 bits consumes the full block and encodes a zero bit count. No compilation or tests run."
+    "H304 static review of all six production safety rules found no remaining violations. Out-of-domain bit lengths are encoded modulo 2^64. The boundary regression checks that crossing into 2^64 bits consumes the full block and encodes a zero bit count. No compilation or tests run.",
+    "H350 static review found no production as casts. No stored-allocator vectors. Sha1::update converts slice lengths with core TryFrom and retains wrapping length accumulation. All supported pointer widths fit u64. HMAC cleanup is unchanged. No compilation or tests ran."
   ]
 }

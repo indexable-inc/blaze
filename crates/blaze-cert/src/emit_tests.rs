@@ -15,7 +15,7 @@ use blaze_own::cap::Vec as CapVec;
 use blaze_solve::assembly::Rule;
 use blaze_solve::builtin;
 use blaze_solve::eval::Answer;
-use blaze_solve::facts::Question;
+use blaze_solve::facts::{Question, Stopping};
 use blaze_solve::term::{Lang, Mutbl, Polarity, Pred, Shape, TyKind, TypingMode, UintTy};
 use blaze_solve::testing::world::def_of;
 use blaze_solve::tys::Tys;
@@ -35,16 +35,15 @@ fn recording() -> Derivations<'static> {
 /// Record a goal with terms the fixture grammar cannot spell.
 fn record(fx: &mut Fx<Derivations<'static>>, pred: Pred) -> Answer {
     let goal = blaze_solve::assembly::Goal { env: fx.env, pred, bound: 0 };
-    let mut reads = blaze_own::Vec::new_in(alloc());
     let snap = fx.tys.snapshot();
-    let answer = fx.solver.evaluate(&mut fx.tys, &fx.world, TypingMode::Analysis, goal, &mut reads).expect("solve");
+    let answer = fx.solver.evaluate_from_quiet(&mut fx.tys, &mut Stopping(&fx.world), TypingMode::Analysis, goal).expect("solve");
     fx.tys.rollback_to(snap);
     answer
 }
 
 /// Goal `i` of `fx` solved (`yes`), then its certificate.
 fn certify(fx: &mut Fx<Derivations<'static>>, em: &mut Emitter<'static>, i: usize) -> Result<Guarded<'static, CapVec<u8>>, NotCertifiable> {
-    let (a, _) = fx.solve(i);
+    let a = fx.solve(i);
     assert_eq!(a, Answer::Yes, "goal {i} (line {})", fx.case.goals[i].line);
     let pred = fx.goal(i);
     emit_pred(fx, em, pred)
@@ -277,13 +276,13 @@ fn auto_choice_questions_survive_rechecking() {
     ] {
         let (_, b) = root_certificate(text, "");
         let mut fx = fixture(text, "");
-        let (answer, reads) = fx.solve(0);
+        let (answer, reads) = fx.solve_with_reads(0);
         assert_eq!(answer, Answer::Yes);
         let view = View::read(&b.0).unwrap_or_else(|e| panic!("{e}"));
         let mut checker = Checker::new_in(alloc());
         let checked = checker.check(view, &mut fx.tys, &fx.world, fx.solver.env_clauses(fx.env)).unwrap_or_else(|e| panic!("{e}"));
         let qs = with alloc = alloc() {
-            Questions::from_solve(&reads, &checked).unwrap_or_else(|e| panic!("{e}"))
+            Questions::from_solve(reads.0.as_slice(), &checked).unwrap_or_else(|e| panic!("{e}"))
         };
         assert!(checked.reads().iter().any(|r| r.question == question), "{question:?}");
         assert!(qs.reads().iter().any(|r| r.question == question), "{question:?}");
@@ -413,7 +412,7 @@ fn output_allocation_failure_rolls_back_bindings() {
     use std::panic::{AssertUnwindSafe, catch_unwind};
 
     let mut fx = fixture_with(CHAIN, "", recording());
-    assert_eq!(fx.solve(0).0, Answer::Yes);
+    assert_eq!(fx.solve(0), Answer::Yes);
     let pred = fx.goal(0);
     let before = fx.tys.bindings_len();
     let mut em = Emitter::new_in(alloc());
@@ -511,8 +510,8 @@ fn answers_equal_with_and_without_derivations() {
         let mut plain = fixture(text, "");
         let mut rec = fixture_with(text, "", recording());
         for i in 0..plain.case.goals.len() {
-            let (a, _) = plain.solve(i);
-            let (b, _) = rec.solve(i);
+            let a = plain.solve(i);
+            let b = rec.solve(i);
             assert_eq!(a, b, "{} goal {i}", plain.case.name);
         }
     }

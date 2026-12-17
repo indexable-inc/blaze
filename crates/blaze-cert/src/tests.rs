@@ -14,10 +14,10 @@ use std::string::String;
 use std::vec::Vec as StdVec;
 
 use blaze_own::cap::Vec as CapVec;
-use blaze_own::{Alloc, Vec};
+use blaze_own::Alloc;
 use blaze_solve::assembly::{Clause, EnvId, Goal};
 use blaze_solve::eval::{Answer, Solver, Stats};
-use blaze_solve::facts::Read;
+use blaze_solve::facts::{Read, Stopping};
 use blaze_solve::term::{Def, Pred, Ty, TyKind, TypingMode, UintTy};
 use blaze_solve::testing::parse::{CaseA, CheckA, DeclA, parse_file};
 use blaze_solve::testing::run::PRELUDE;
@@ -82,7 +82,7 @@ pub(crate) fn fixture_with<E: Emit>(text: &str, extra: &str, emit: E) -> Fx<E> {
             world.names.case_sized(&mut a, case.line, sized.0.as_slice(), &mut cl).unwrap_or_else(|e| panic!("the env: {e}"));
         }
     }
-    let mut reads: Vec<Read, Alloc<'static>> = Vec::new_in(alloc);
+    let mut reads = blaze_own::Vec::new_in(alloc);
     let env = solver.env(&mut tys, &world, &cl, &mut reads).unwrap_or_else(|s| panic!("the env: {s:?}"));
     Fx { world, case: case.clone(), tys, vars, solver, env }
 }
@@ -101,23 +101,36 @@ impl<E: Emit> Fx<E> {
         c.pred
     }
 
-    /// Goal `i` solved: its answer and the reads of the solve.
-    pub(crate) fn solve(&mut self, i: usize) -> (Answer, Vec<Read, Alloc<'static>>) {
+    pub(crate) fn solve(&mut self, i: usize) -> Answer {
         let pred = self.goal(i);
-        let mut reads: Vec<Read, Alloc<'static>> = Vec::new_in(alloc());
+        let goal = Goal { env: self.env, pred, bound: 0 };
+        let snap = self.tys.snapshot();
+        let answer = self.solver
+            .evaluate_from_quiet(&mut self.tys, &mut Stopping(&self.world), TypingMode::Analysis, goal)
+            .unwrap_or_else(|s| panic!("goal {i}: the solver stopped: {s:?}"));
+        self.tys.rollback_to(snap);
+        answer
+    }
+
+    /// Only question tests need the solver's exported read log.
+    pub(crate) fn solve_with_reads(&mut self, i: usize) -> (Answer, Guarded<'static, CapVec<Read>>) {
+        let pred = self.goal(i);
+        let alloc = alloc();
+        let mut reads = blaze_own::Vec::new_in(alloc);
         let snap = self.tys.snapshot();
         let a = self
             .solver
             .evaluate(&mut self.tys, &self.world, TypingMode::Analysis, Goal { env: self.env, pred, bound: 0 }, &mut reads)
             .unwrap_or_else(|s| panic!("goal {i}: the solver stopped: {s:?}"));
         self.tys.rollback_to(snap);
-        (a, reads)
+        let log = with alloc = alloc { guard(CapVec::from_slice(reads.as_slice()), alloc) };
+        (a, log)
     }
 
     /// Every goal of the case answers `yes` (the solver agrees with each step).
     pub(crate) fn all_yes(&mut self) {
         for i in 0..self.case.goals.len() {
-            let (a, _) = self.solve(i);
+            let a = self.solve(i);
             assert_eq!(a, Answer::Yes, "goal {i} (line {})", self.case.goals[i].line);
         }
     }
@@ -245,11 +258,11 @@ fn chain_checks_and_costs_a_line() {
     fx.all_yes();
     let mut solver = Solver::new_in(alloc());
     // The root alone in a fresh solver, for the cost line.
-    let mut reads: Vec<Read, Alloc<'static>> = Vec::new_in(alloc());
+    let mut reads = blaze_own::Vec::new_in(alloc());
     let env = solver.env(&mut fx.tys, &fx.world, fx.solver.env_clauses(fx.env), &mut reads).unwrap_or_else(|s| panic!("{s:?}"));
     let root = fx.goal(0);
     let a = solver
-        .evaluate(&mut fx.tys, &fx.world, TypingMode::Analysis, Goal { env, pred: root, bound: 0 }, &mut reads)
+        .evaluate_from_quiet(&mut fx.tys, &mut Stopping(&fx.world), TypingMode::Analysis, Goal { env, pred: root, bound: 0 })
         .unwrap_or_else(|s| panic!("{s:?}"));
     assert_eq!(a, Answer::Yes);
     let st: Stats = solver.stats();
@@ -532,7 +545,7 @@ goal &'static Local: Sync => yes
         (5, local, Answer::No),
         (6, local, Answer::Yes),
     ] {
-        assert_eq!(fx.solve(goal).0, answer);
+        assert_eq!(fx.solve(goal), answer);
         let b = bytes(&mut fx, &[child, (goal, by(K::Auto, &[], &[0]))], &[]);
         if answer == Answer::Yes {
             fx.check(&b.0).unwrap_or_else(|e| panic!("goal {goal}: {e}"));
@@ -555,7 +568,7 @@ goal *mut u8: Sync => no
         "",
     );
     for goal in [1, 3] {
-        assert_eq!(fx.solve(goal).0, Answer::No);
+        assert_eq!(fx.solve(goal), Answer::No);
         let b = bytes(&mut fx, &[(goal - 1, by(K::Auto, &[], &[])), (goal, by(K::Auto, &[], &[0]))], &[]);
         assert_eq!(fx.check(&b.0), Err(CheckError::NotAuto { step: StepId(1) }));
     }
@@ -643,10 +656,10 @@ goal opaque#Named: Send => yes
         let b = bytes(&mut fx, &[(0, leaf), (goal, by(K::Auto, &[], &[0]))], &[]);
         assert_eq!(fx.check(&b.0), Err(CheckError::NotAuto { step: StepId(1) }));
     }
-    assert_eq!(fx.solve(3).0, Answer::No);
+    assert_eq!(fx.solve(3), Answer::No);
     let b = bytes(&mut fx, &[(3, leaf)], &[]);
     assert_eq!(fx.check(&b.0), Err(CheckError::NotAuto { step: StepId(0) }));
-    assert_eq!(fx.solve(4).0, Answer::Yes);
+    assert_eq!(fx.solve(4), Answer::Yes);
     let b = bytes(&mut fx, &[(4, leaf)], &[]);
     fx.check(&b.0).unwrap_or_else(|e| panic!("{e}"));
     let b = bytes(&mut fx, &[(4, by(K::Impl("scoped"), &[], &[]))], &[]);
@@ -929,7 +942,7 @@ goal <?X as Iterator>::Item == u32 => no
         fx.vars.insert(String::from("X"), obj);
         for goal in 1..=4 {
             let valid = goal <= 2 && slots == bindings;
-            assert_eq!(fx.solve(goal).0, if valid { Answer::Yes } else { Answer::No });
+            assert_eq!(fx.solve(goal), if valid { Answer::Yes } else { Answer::No });
             let b = bytes(&mut fx, &[sized, (goal, parent)], &[]);
             let expected = if goal > 2 {
                 Err(CheckError::ObjectBound { step: StepId(1), index: 0 })
@@ -947,11 +960,11 @@ goal <?X as Iterator>::Item == u32 => no
     let alias = fx.tys.mk(TyKind::Alias(Rigid::No, AliasKind::Projection, item, args)).expect("explicit projection");
     fx.vars.insert(String::from("P"), alias);
     for (goal, witness) in [(5, 1), (6, 2)] {
-        assert_eq!(fx.solve(goal).0, Answer::Yes);
+        assert_eq!(fx.solve(goal), Answer::Yes);
         let b = bytes(&mut fx, &[sized, (witness, parent), (goal, project)], &[]);
         fx.check(&b.0).unwrap_or_else(|e| panic!("goal {goal}: {e}"));
     }
-    assert_eq!(fx.solve(7).0, Answer::No);
+    assert_eq!(fx.solve(7), Answer::No);
     let b = bytes(&mut fx, &[sized, (1, parent), (7, project)], &[]);
     assert_eq!(fx.check(&b.0), Err(CheckError::ObjectProjections { step: StepId(2) }));
     let b = bytes(&mut fx, &[(5, by(K::Object(1), &[], &[]))], &[]);
@@ -980,15 +993,15 @@ goal <dyn Iterator<Item = u8, Item = u32> as Iterator>::Item == u8 => maybe
     // Object assembly compares the two argument lists. Replay also checks the
     // declared arity, so even two identically malformed lists fail here.
     for goal in 0..4 {
-        assert_eq!(fx.solve(goal).0, if goal < 2 { Answer::Yes } else { Answer::No });
+        assert_eq!(fx.solve(goal), if goal < 2 { Answer::Yes } else { Answer::No });
         let b = bytes(&mut fx, &[(goal, principal)], &[]);
         assert_eq!(fx.check(&b.0), Err(CheckError::ObjectBound { step: StepId(0), index: 0 }), "goal {goal}");
     }
-    assert_eq!(fx.solve(4).0, Answer::Yes);
+    assert_eq!(fx.solve(4), Answer::Yes);
     let b = bytes(&mut fx, &[(4, principal)], &[]);
     fx.check(&b.0).unwrap_or_else(|e| panic!("{e}"));
     for (goal, rule) in [(5, principal), (6, by(K::Object(1), &[], &[]))] {
-        assert_eq!(fx.solve(goal).0, Answer::Maybe(Certainty::Ambiguous));
+        assert_eq!(fx.solve(goal), Answer::Maybe(Certainty::Ambiguous));
         let b = bytes(&mut fx, &[(goal, rule)], &[]);
         assert_eq!(fx.check(&b.0), Err(CheckError::ObjectProjections { step: StepId(0) }));
     }
@@ -1018,10 +1031,10 @@ goal <dyn Loose<Item = &'static u8, Item = &'static u8> as Loose>::Item == &u8 =
     let parent = by(K::Object(0), &[], &[]);
     let project = by(K::Object(1), &[], &[0]);
     for goal in [0, 2, 4, 6] {
-        assert_eq!(fx.solve(goal).0, Answer::Yes, "parent {goal}");
+        assert_eq!(fx.solve(goal), Answer::Yes, "parent {goal}");
         let equivalent = goal == 0 || goal == 6;
         let answer = if equivalent { Answer::Yes } else { Answer::Maybe(Certainty::Ambiguous) };
-        assert_eq!(fx.solve(goal + 1).0, answer, "projection {}", goal + 1);
+        assert_eq!(fx.solve(goal + 1), answer, "projection {}", goal + 1);
         let b = bytes(&mut fx, &[(goal, parent), (goal + 1, project)], &[]);
         let expected = if equivalent { Ok(()) } else { Err(CheckError::ObjectProjections { step: StepId(1) }) };
         assert_eq!(fx.check(&b.0).map(|_| ()), expected, "projection {}", goal + 1);
@@ -1097,8 +1110,8 @@ goal <dyn Loose<Item = ?X> as Loose>::Item == ?X => no
     for kind in [TyKind::ReStatic, TyKind::ConstValue(ValTy::Bool, 1)] {
         let value = fx.tys.mk(kind).expect("non-type");
         fx.vars.insert(String::from("X"), value);
-        assert_eq!(fx.solve(0).0, Answer::Yes);
-        assert_eq!(fx.solve(1).0, Answer::No);
+        assert_eq!(fx.solve(0), Answer::Yes);
+        assert_eq!(fx.solve(1), Answer::No);
         let rows = [(0, by(K::Object(0), &[], &[])), (1, by(K::Object(1), &[], &[0]))];
         let b = bytes(&mut fx, &rows, &[]);
         assert_eq!(fx.check(&b.0), Err(CheckError::ObjectProjections { step: StepId(1) }));
@@ -1120,15 +1133,14 @@ goal dyn Debug<?R>: Debug => yes
     fx.vars.insert(String::from("R"), region);
     // The principal can supply an implicit lifetime. Adding it to the query
     // gives Debug two arguments and stops assembly before object matching.
-    assert_eq!(fx.solve(0).0, Answer::Yes);
+    assert_eq!(fx.solve(0), Answer::Yes);
     let mut pred = fx.goal(0);
     let Pred::Trait { args, .. } = &mut pred else { panic!("expected Debug") };
     let object = fx.tys.list_get(*args, 0);
     *args = fx.tys.mk_list(&[object, region]).expect("extra lifetime");
     let goal = Goal { env: fx.env, pred, bound: 0 };
-    let mut reads = Vec::new_in(alloc());
     assert!(matches!(
-        fx.solver.evaluate(&mut fx.tys, &fx.world, TypingMode::Analysis, goal, &mut reads),
+        fx.solver.evaluate_from_quiet(&mut fx.tys, &mut Stopping(&fx.world), TypingMode::Analysis, goal),
         Err(Stop::Error(SolveError::Malformed(..)))
     ));
     let mut builder = Builder::new_in(alloc());
@@ -1159,11 +1171,11 @@ goal u8: Send => yes
     let send = by(K::Auto, &[], &[]);
     let root = (0, by(K::Object(0), &[], &[0, 1, 2]));
     for goal in [0, 1, 3, 4, 5] {
-        assert_eq!(fx.solve(goal).0, Answer::Yes, "goal {goal}");
+        assert_eq!(fx.solve(goal), Answer::Yes, "goal {goal}");
     }
     let b = bytes(&mut fx, &[(1, base), sized, (4, send), root], &[]);
     fx.check(&b.0).unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!(fx.solve(2).0, Answer::No);
+    assert_eq!(fx.solve(2), Answer::No);
     let b = bytes(&mut fx, &[(2, base)], &[]);
     assert_eq!(fx.check(&b.0), Err(CheckError::ObjectBound { step: StepId(0), index: 0 }));
     let b = bytes(&mut fx, &[(1, base), sized, (5, send), root], &[]);
@@ -1184,14 +1196,14 @@ goal W<u32>: Q => yes
 /// The root's certificate in world `Q`: its bytes and its questions.
 fn q_certificate() -> (Guarded<'static, CapVec<u8>>, Questions<'static>) {
     let mut fx = fixture(Q, "");
-    let (a, solve_reads) = fx.solve(0);
+    let (a, solve_reads) = fx.solve_with_reads(0);
     assert_eq!(a, Answer::Yes);
     let b = bytes(&mut fx, &[(0, by(K::Impl("q1"), &[], &[]))], &[]);
     let view = View::read(&b.0).unwrap_or_else(|e| panic!("{e}"));
     let mut checker = Checker::new_in(alloc());
     let checked = checker.check(view, &mut fx.tys, &fx.world, fx.solver.env_clauses(fx.env)).unwrap_or_else(|e| panic!("{e}"));
     let qs = with alloc = alloc() {
-        Questions::from_solve(&solve_reads, &checked).unwrap_or_else(|e| panic!("{e}"))
+        Questions::from_solve(solve_reads.0.as_slice(), &checked).unwrap_or_else(|e| panic!("{e}"))
     };
     assert!(!qs.reads().is_empty(), "a solve rests on at least its impl bucket");
     assert!(qs.stands(&fx.world).unwrap_or_else(|e| panic!("{e}")), "the questions stand in the world they were read in");
@@ -1232,6 +1244,6 @@ fn an_unrelated_impl_moves_none_and_still_checks() {
     let t = today(&mut checker, &qs, view, &mut tys, &fx.world, fx.solver.env_clauses(fx.env)).unwrap_or_else(|e| panic!("{e:?}"));
     assert!(matches!(t, Today::Valid(_)), "{t:?}");
     // And the solver, run today, agrees.
-    let (a, _) = fx.solve(0);
+    let a = fx.solve(0);
     assert_eq!(a, Answer::Yes);
 }
