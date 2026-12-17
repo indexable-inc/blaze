@@ -4,7 +4,7 @@
 //! it is the first 48 bytes of `__DATA,__data`; its image-relative addresses (`name_at`) map to
 //! file offsets through the `PT_LOAD` program headers, as the Mach-O half maps them through the
 //! `LC_SEGMENT_64` commands. The shared tail (tag check, names table) is the parent's
-//! [`super::descriptor_at`], so both halves give one descriptor for one image.
+//! [`super::read`], so both halves give one descriptor for one image.
 //!
 //! Structures from the System V gABI, "Object Files" (`Elf64_Ehdr`: `e_ident` "\x7fELF",
 //! `EI_CLASS` at 4 = `ELFCLASS64` 2, `EI_DATA` at 5 = `ELFDATA2LSB` 1, `EI_VERSION` at 6 =
@@ -82,7 +82,7 @@ fn row(base: u64, index: u64, size: u16, what: &'static str) -> Result<u64, Desc
 }
 
 /// The header fields the reader uses, each checked.
-pub(super) struct Header<'f> {
+struct Header<'f> {
     file: &'f [u8],
     phoff: u64,
     phnum: u64,
@@ -153,12 +153,20 @@ fn header(file: &[u8]) -> Result<Header<'_>, DescriptorError> {
     bytes(file, shoff, sh_end - shoff, "the section headers")?;
     let ph_end = row(phoff, phnum, PHDR, "the program headers")?;
     bytes(file, phoff, ph_end - phoff, "the program headers")?;
+    if phoff < u64::from(EHDR) || shoff < u64::from(EHDR) || phoff % 8 != 0 || shoff % 8 != 0
+        || (phoff < sh_end && shoff < ph_end)
+    {
+        return refuse("overlapping or misaligned ELF header tables", phoff);
+    }
     Ok(Header { file, phoff, phnum, shoff, shnum, shstrndx })
 }
 
 /// The file offset of image address `at`, through the `PT_LOAD` program headers' file bytes.
-pub(super) fn file_offset(h: &Header<'_>, at: u64, what: &'static str) -> Result<(usize, usize), DescriptorError> {
+fn file_offset(h: &Header<'_>, at: u64, what: &'static str) -> Result<(usize, usize), DescriptorError> {
     let file = h.file;
+    let mut vm_end = 0;
+    let mut file_end = 0;
+    let mut found = None;
     for k in 0..h.phnum {
         let p = row(h.phoff, k, PHDR, "a program header")?;
         if u32_at(file, p, "a program header's p_type")? != PT_LOAD {
@@ -167,19 +175,28 @@ pub(super) fn file_offset(h: &Header<'_>, at: u64, what: &'static str) -> Result
         let offset = u64_at(file, p + 8, "a program header's p_offset")?;
         let vaddr = u64_at(file, p + 16, "a program header's p_vaddr")?;
         let filesz = u64_at(file, p + 32, "a program header's p_filesz")?;
+        let memsz = u64_at(file, p + 40, "a program header's p_memsz")?;
+        let align = u64_at(file, p + 48, "a program header's p_align")?;
+        if align > 1 && (!align.is_power_of_two() || offset % align != vaddr % align) {
+            return refuse("PT_LOAD p_align", align);
+        }
+        if vaddr < vm_end || filesz > memsz || (filesz != 0 && offset < file_end) {
+            return Err(DescriptorError::Unmapped { what, at });
+        }
+        vm_end = vaddr.checked_add(memsz).ok_or(DescriptorError::Unmapped { what, at })?;
+        if filesz != 0 {
+            bytes(file, offset, filesz, "PT_LOAD file bytes")?;
+            file_end = offset + filesz;
+        }
         if at >= vaddr && at - vaddr < filesz {
-            let memsz = u64_at(file, p + 40, "a program header's p_memsz")?;
-            if filesz > memsz || vaddr.checked_add(memsz).is_none() {
-                return Err(DescriptorError::Unmapped { what, at });
-            }
-            return segment_range(file, offset, filesz, at - vaddr, what);
+            found = Some(segment_range(file, offset, filesz, at - vaddr, what)?);
         }
     }
-    Err(DescriptorError::Unmapped { what, at })
+    found.ok_or(DescriptorError::Unmapped { what, at })
 }
 
-/// Locate the descriptor and retain the checked tables for mapping image addresses.
-pub(super) fn locate(file: &[u8]) -> Result<(usize, Header<'_>), DescriptorError> {
+/// Locate the descriptor and retain the bounds of its section and segment.
+pub(super) fn locate(file: &[u8]) -> Result<super::Data, DescriptorError> {
     let h = header(file)?;
     let names_sh = row(h.shoff, h.shstrndx, SHDR, "the section-name table's header")?;
     let names_kind = u32_at(file, names_sh + 4, "the section-name table's sh_type")?;
@@ -224,9 +241,13 @@ pub(super) fn locate(file: &[u8]) -> Result<(usize, Header<'_>), DescriptorError
     }
     bytes(file, offset, LEN, "the descriptor")?;
     let address = u64_at(file, s + 16, "`.data`'s sh_addr")?;
+    let align = u64_at(file, s + 48, "`.data`'s sh_addralign")?;
+    if align > 1 && (!align.is_power_of_two() || address % align != 0) {
+        return refuse("`.data`'s sh_addralign", align);
+    }
     let (off, end) = file_offset(&h, address, "the descriptor")?;
     if off as u64 != offset || end - off < LEN as usize {
         return Err(DescriptorError::Unmapped { what: "the descriptor", at: address });
     }
-    Ok((off, h))
+    Ok(super::Data { address, off, size, end })
 }

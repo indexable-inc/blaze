@@ -452,7 +452,11 @@ fn append_span<'b>(
     let data_len = u32::try_from(len)
         .map_err(|error| Refusal::Integer { what: "patch data length", error })?;
     let end = data_offset.checked_add(data_len).ok_or(Refusal::ImageMismatch)?;
-    if len == 0 || at.checked_add(len).is_none_or(|end| end > limit as u64) {
+    // Disjoint writes can never consume more bytes than the image. Bound
+    // aggregate growth even before the final overlap check.
+    if len == 0 || u64::from(end) > limit as u64
+        || at.checked_add(len).is_none_or(|end| end > limit as u64)
+    {
         return Err(Refusal::ImageMismatch.into());
     }
     let end = usize::try_from(end)
@@ -773,6 +777,9 @@ fn plan<'a, R: ExportRunner>(
         let old = previous.slots()[idx];
         let meta = previous.slot_meta(idx);
         let len = record.code().len() as u64;
+        if len == 0 {
+            return Err(Failure::relocation(symbol, RelinkRequired::InvalidPatchOp).into());
+        }
         let alignment = 1u64.checked_shl(u32::from(record.code_align()))
             .ok_or(Refusal::RelocLayoutChanged { symbol })?;
         if fixed {
@@ -888,7 +895,10 @@ fn plan<'a, R: ExportRunner>(
         let edit = *edits.get(i).ok_or(Refusal::ImageMismatch)?;
         let (symbol, record) = (edit.symbol, edit.record);
         let &(_, at, _) = placements.get(i).ok_or(Refusal::ImageMismatch)?;
-        let (code, padding) = out.split_at_mut_checked(record.code().len()).ok_or(Refusal::ImageMismatch)?;
+        if record.code().len() > out.len() {
+            return Err(Refusal::ImageMismatch.into());
+        }
+        let (code, padding) = out.split_at_mut(record.code().len());
         let address = base.checked_add(at).ok_or(Refusal::ImageMismatch)?;
         let sites = RelocationSites {
             target: &|t| (match t.space {
@@ -1016,7 +1026,9 @@ fn plan<'a, R: ExportRunner>(
         link_times.sign_ns = runner.now_ns().saturating_sub(started);
         sort_spans(batch)?;
     }
-    if fixed {
+    // Overflow and GOT activation must also verify the old page hashes.
+    // Otherwise signing the new pages would bless unrelated damaged bytes.
+    if fixed || signature.is_some() {
         ops.baseline = ops.baseline_digest(image).ok_or(if signature.is_some() {
             Refusal::MachoPatchRefused(PatchSkipReason::SignatureMissing)
         } else {

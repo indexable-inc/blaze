@@ -121,7 +121,7 @@ fn records_export_embeds_resolvable_debug_lines_for_each_platform() {
             parallel[line_offset] ^= 1;
             assert!(matches!(check::macho(&parallel), Err(check::CheckError::PageHash { .. })));
         } else {
-            assert!(get64(&image, 40).is_multiple_of(8));
+            assert_eq!(get64(&image, 40) % 8, 0);
             assert_eq!((get16(&image, 60), get16(&image, 62)), (4, 2));
             parallel[40] |= 1;
             assert!(check::elf_debug_line(&parallel).is_err());

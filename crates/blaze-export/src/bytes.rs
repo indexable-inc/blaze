@@ -47,7 +47,8 @@ pub fn pad(out: &mut Vec<u8>, align: usize) -> Option<()> using alloc: Alloc<'_>
     if !align.is_power_of_two() {
         return None;
     }
-    let len = out.len().checked_next_multiple_of(align)?;
+    let mask = align - 1;
+    let len = out.len().checked_add(mask)? & !mask;
     out.try_resize(len, 0).ok()
 }
 

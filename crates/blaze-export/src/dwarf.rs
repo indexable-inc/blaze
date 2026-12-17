@@ -233,7 +233,7 @@ impl<'a> Encoder<'a> {
         let min_inst_len = u64::from(self.min_inst_len);
         let line_range = u64::from(LINE_RANGE);
         if (LINE_BASE..LINE_BASE + i64::from(LINE_RANGE)).contains(&line_delta)
-            && pc_delta.is_multiple_of(min_inst_len)
+            && pc_delta % min_inst_len == 0
         {
             let opcode = u64::from(OPCODE_BASE) + line_delta.abs_diff(LINE_BASE);
             let operations = pc_delta / min_inst_len;
@@ -507,6 +507,12 @@ impl<'r> LineHeader<'r> {
         if min_inst_len == 0 || max_ops == 0 || line_range == 0 || opcode_base == 0 || default_is_stmt > 1 {
             return Err(DwarfError::Invalid("invalid DWARF line header"));
         }
+        let standard_lengths = reader.take(usize::from(opcode_base - 1))?;
+        // Known opcodes consume a fixed number of operands. A conflicting
+        // header would put readers skipping the opcode at a different byte.
+        if standard_lengths.iter().zip(STANDARD_LENGTHS).any(|(&given, expected)| given != expected) {
+            return Err(DwarfError::Invalid("invalid DWARF standard opcode length"));
+        }
         Ok(Self {
             min_inst_len: u64::from(min_inst_len),
             max_ops: u64::from(max_ops),
@@ -514,7 +520,7 @@ impl<'r> LineHeader<'r> {
             line_base: i64::from(i8::from_le_bytes([line_base])),
             line_range,
             opcode_base,
-            standard_lengths: reader.take(usize::from(opcode_base - 1))?,
+            standard_lengths,
         })
     }
 }
@@ -803,6 +809,17 @@ mod tests {
             address_offset, file_idx: 1, line, column: 0, is_stmt: true,
             prologue_end: false, epilogue_begin: false,
         }
+    }
+
+    #[test]
+    fn rejects_conflicting_opcode_lengths_and_overflowing_operands() {
+        let mut reader = Reader::new(&[1, 1, 1, 0, 14, 3, 0, 0]);
+        assert!(matches!(LineHeader::read(&mut reader), Err(DwarfError::Invalid("invalid DWARF standard opcode length"))));
+        let oversized = [0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 2];
+        assert!(matches!(Reader::new(&oversized).uleb(), Err(DwarfError::Leb(LebError::Overflow))));
+        assert!(matches!(Reader::new(&oversized).sleb(), Err(DwarfError::Leb(LebError::Overflow))));
+        let mut state = State::new(true);
+        assert!(state.advance_line(i64::MAX).is_err());
     }
 
     #[test]

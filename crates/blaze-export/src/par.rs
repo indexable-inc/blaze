@@ -597,7 +597,7 @@ pub(crate) fn parallel_blake3_seeded<R: ExportRunner>(
             *slot = sub.finalize_non_root();
         }
     }).map_err(|error| ExportError::Runner { what: "BLAKE3 image digest", error })?;
-    let has_tail = !total.is_multiple_of(STRIPE_BYTES);
+    let has_tail = total % STRIPE_BYTES != 0;
     let (full_cvs, tail_cv) = if has_tail {
         match cvs.as_slice().split_last() {
             Some((&last, init)) => (init, Some(last)),
@@ -926,7 +926,8 @@ impl ExportRunner for SequentialExportRunner {
         let mut prev = 0usize;
         for (part_idx, &end) in splits.iter().skip(1).enumerate() {
             let Some(len) = end.checked_sub(prev) else { return };
-            let Some((head, tail)) = rest.split_at_mut_checked(len) else { return };
+            if len > rest.len() { return; }
+            let (head, tail) = rest.split_at_mut(len);
             let val = f(part_idx, head);
             if let Some(slot) = results.get_mut(part_idx) {
                 *slot = Some(val);

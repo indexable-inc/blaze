@@ -185,7 +185,7 @@ pub fn write<'a>(image: &Image<'a>, identifier: &str, out: &mut Vec<u8>) -> Resu
     }
 
     // The segments' bounds (image.rs: the writable segment starts on a new page).
-    let page_end = |at: u64| at.checked_next_multiple_of(PAGE).ok_or(shape("page rounding overflows", at));
+    let page_end = |at: u64| crate::error::aligned(at, PAGE).ok_or(shape("page rounding overflows", at));
     let init_end = image.file_start.checked_add(image.bytes.len() as u64).ok_or(shape("file bytes overflow", image.file_start))?;
     let text_size = page_end(unwind.at.checked_add(unwind.len).ok_or(shape("UnwindInfo end overflows", unwind.at))?)?;
     if got.at != text_size {
@@ -193,10 +193,13 @@ pub fn write<'a>(image: &Image<'a>, identifier: &str, out: &mut Vec<u8>) -> Resu
     }
     let has_got = got.len > 0;
     let data_at = page_end(got.at.checked_add(got.len).ok_or(shape("Got end overflows", got.at))?)?;
-    if data.at != data_at {
-        return Err(shape("Data does not start the page after the Got (wiring/blaze-native/native-W4-1.md)", data.at));
+    // Keep the segment page adjacent even when layout::lay inserts padding
+    // before a more strongly aligned Data section.
+    let data_align = 1u64.checked_shl(u32::from(data.align_log2)).ok_or(shape("invalid Data alignment", data.at))?;
+    if crate::error::aligned(data_at, data_align) != Some(data.at) {
+        return Err(shape("Data does not start at the aligned address after the Got", data.at));
     }
-    if init_end <= data_at || image.end < init_end {
+    if init_end <= data.at || image.end < init_end {
         return Err(shape("the image's file bytes end outside its writable regions", init_end));
     }
     let file_end = page_end(init_end)?;
@@ -247,7 +250,7 @@ pub fn write<'a>(image: &Image<'a>, identifier: &str, out: &mut Vec<u8>) -> Resu
             return Err(shape("fixups not sorted by address, or two at one address", f.at));
         }
         last = Some(f.at);
-        if !f.at.is_multiple_of(8) || f.at < got.at || f.at.checked_add(8).is_none_or(|end| end > init_end) {
+        if f.at % 8 != 0 || f.at < got.at || f.at.checked_add(8).is_none_or(|end| end > init_end) {
             return Err(shape("a fixup outside the writable file bytes, or not 8-aligned", f.at));
         }
         match f.to {
@@ -264,7 +267,14 @@ pub fn write<'a>(image: &Image<'a>, identifier: &str, out: &mut Vec<u8>) -> Resu
                 }
             }
             // The launcher's cell (the descriptor's pointer rows): no dynamic fixup.
-            FixTo::Word { .. } => {}
+            FixTo::Word { index } => {
+                let word = usize::try_from(index).map_err(|cause| DylibError::Integer {
+                    what: "a native word index", len: u64::from(index), at: Some(f.at), cause,
+                })?;
+                if word >= image.words.len() {
+                    return Err(shape("a fixup's word index past the image's words", f.at));
+                }
+            }
         }
     }
     extra.sort_unstable();
@@ -413,8 +423,6 @@ pub fn write<'a>(image: &Image<'a>, identifier: &str, out: &mut Vec<u8>) -> Resu
     let file_index = |len: u64| usize::try_from(len).map_err(|cause| DylibError::Integer {
         what: "native file offset", len, at: None, cause,
     });
-    out.clear();
-    out.try_reserve(file_index(file_size)?).map_err(DylibError::Alloc)?;
     let mut cmds = Commands::new();
     for seg in segs.iter() {
         let segment = Segment { name: seg.name, vmaddr: seg.vm, vm_size: seg.vm_size, file: seg.file, file_size: seg.file_size, prot: seg.prot, flags: seg.flags };
@@ -453,6 +461,8 @@ pub fn write<'a>(image: &Image<'a>, identifier: &str, out: &mut Vec<u8>) -> Resu
     let written = cmds.write(&mut header, Header { filetype: MH_DYLIB, flags }, image.file_start);
     cmds.free();
     let uuid_at = written.map_err(commands_error)?.uuid_at;
+    out.clear();
+    out.try_reserve(file_index(file_size)?).map_err(DylibError::Alloc)?;
     out.extend_from_slice(&header);
 
     // The image's bytes at their addresses, the chained slots in them, then `__LINKEDIT`.

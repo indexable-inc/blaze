@@ -451,6 +451,8 @@ fn invalid_edits_and_missing_imports_are_refused_by_name() {
     assert!(matches!(refuse(&[wrong]), RelinkRequired::AbiMismatch { symbol } if symbol == middle));
     let x86 = function(Platform::LinuxX86_64, 3, None);
     assert!(matches!(refuse(&[edit(middle, x86.as_slice())]), RelinkRequired::ArchitectureMismatch));
+    let empty = finish(MAC, Emitted::new_in(alloc()));
+    assert_eq!(refuse(&[edit(middle, empty.as_slice())]), RelinkRequired::InvalidPatchOp);
     let mut unaligned = Emitted::new_in(alloc());
     unaligned.code.push(0);
     let odd = finish(MAC, unaligned);
@@ -607,6 +609,14 @@ fn stale_identity_and_damaged_signature_are_refused() {
                 assert!(matches!(
                     plan_inplace_patch(&image, &dir, &edits, alloc()),
                     Err(RelinkRequired::InvalidCodeSignature)
+                ));
+                assert!(matches!(
+                    crate::plan_records_par_incremental_patch_checked(
+                        &image, &table, &edits, alloc(), &SequentialExportRunner,
+                    ).unwrap(),
+                    crate::IncrementalPatchResult::RequiresFullLink(
+                        crate::DeltaRefusal::MachoPatchRefused(crate::PatchSkipReason::SignatureMissing)
+                    )
                 ));
                 image[offset as usize] ^= 1;
             }

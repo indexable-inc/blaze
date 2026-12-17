@@ -599,6 +599,36 @@ fn diff_relocs(left: &[RelocInfo], right: &[RelocInfo], items: &mut Vec<DiffItem
     });
 }
 
+// One long string-table suffix can be referenced by every symbol or relocation.
+// Allow sharing, but bound the total expanded bytes before copying them.
+struct NameBudget(usize);
+
+impl NameBudget {
+    fn new(file: &[u8]) -> Self {
+        Self(file.len().saturating_mul(16))
+    }
+
+    fn charge(&mut self, len: usize) -> Result<(), DiffError> {
+        self.0 = self.0.checked_sub(len).ok_or(DiffError::Unsupported("expanded name bytes"))?;
+        Ok(())
+    }
+
+    // Dense pointer tables can bind the same mangled import every eight bytes.
+    // Keep this allowance local so short names cannot subsidize a long suffix.
+    fn charge_relocation(&mut self, len: usize) -> Result<(), DiffError> {
+        self.charge(len.saturating_sub(256))
+    }
+}
+
+// Nonempty half-open intervals, sorted separately for file and VM space.
+fn disjoint(spans: &mut [(bool, u64, u64)], field: &'static str) -> Result<(), DiffError> {
+    spans.sort_unstable();
+    if spans.windows(2).any(|pair| pair[0].0 == pair[1].0 && pair[0].2 > pair[1].1) {
+        return Err(DiffError::Malformed(field));
+    }
+    Ok(())
+}
+
 fn range<'a>(bytes: &'a [u8], offset: u64, len: u64, field: &'static str) -> Result<&'a [u8], DiffError> {
     let start = usize::try_from(offset).map_err(|cause| DiffError::Integer { field, cause })?;
     let end = offset.checked_add(len).ok_or(DiffError::Malformed(field))?;
@@ -816,6 +846,91 @@ mod tests {
     }
 
     #[test]
+    fn elf_load_extents_and_alignment_are_checked_before_hashing() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut bytes = [0u8; 176];
+        bytes[..6].copy_from_slice(b"\x7fELF\x02\x01");
+        bytes[32] = 64;
+        bytes[54] = 56;
+        bytes[56] = 2;
+        for row in [64, 120] {
+            bytes[row] = 1;
+            bytes[row + 40] = 8;
+        }
+        let parse = |file: &[u8]| parse_binary(file, alloc).map(|image| image.drop_with(alloc));
+        assert_eq!(parse(&bytes), Err(super::DiffError::Malformed("overlapping ELF loads")));
+        bytes[120 + 16] = 8;
+        assert_eq!(parse(&bytes), Ok(())); // touching ranges, p_align == 0
+        bytes[120 + 48] = 3;
+        assert_eq!(parse(&bytes), Err(super::DiffError::Malformed("ELF load alignment or size")));
+    }
+
+    #[test]
+    fn dense_elf_relocations_can_share_a_long_import_within_budget() {
+        use crate::bytes::set64;
+        let alloc = blaze_own::testing::heap().alloc();
+        // Four section headers, two symbols, strings, then 128 RELA entries.
+        const SYMBOLS: usize = 64 + 4 * 64;
+        const STRINGS: usize = SYMBOLS + 48;
+        const RELA: usize = STRINGS + 1024;
+        let mut bytes = [0u8; RELA + 128 * 24];
+        bytes[..6].copy_from_slice(b"\x7fELF\x02\x01");
+        bytes[16] = 1;
+        bytes[40] = 64;
+        bytes[58] = 64;
+        bytes[60] = 4;
+        for (row, kind, offset, size, link) in [
+            (128, 2, SYMBOLS, 48, 2),
+            (192, 3, STRINGS, 1024, 0),
+            (256, 4, RELA, 128 * 24, 1),
+        ] {
+            bytes[row + 4] = kind;
+            set64(&mut bytes, row + 24, offset as u64);
+            set64(&mut bytes, row + 32, size);
+            bytes[row + 40] = link;
+            if link != 0 {
+                bytes[row + 56] = 24;
+            }
+        }
+        bytes[SYMBOLS + 24] = 1;
+        for (i, row) in bytes[RELA..].chunks_exact_mut(24).enumerate() {
+            set64(row, 0, i as u64 * 8);
+            row[12] = 1;
+        }
+        let parse = |file: &[u8]| parse_binary(file, alloc).map(|image| {
+            let count = image.relocs.len();
+            image.drop_with(alloc);
+            count
+        });
+        bytes[STRINGS + 1..STRINGS + 601].fill(b'a');
+        assert_eq!(parse(&bytes), Ok(128));
+        bytes[STRINGS + 601..RELA - 1].fill(b'a');
+        assert_eq!(parse(&bytes), Err(super::DiffError::Unsupported("expanded name bytes")));
+    }
+
+    #[test]
+    fn repeated_macho_symbol_names_have_a_bounded_expansion() {
+        let alloc = blaze_own::testing::heap().alloc();
+        const STRINGS: usize = 56 + 64 * 16;
+        let mut bytes = [0u8; STRINGS + 1024];
+        bytes[..4].copy_from_slice(b"\xcf\xfa\xed\xfe");
+        bytes[16] = 1;
+        bytes[20] = 24;
+        bytes[32] = 2;
+        bytes[36] = 24;
+        bytes[40] = 56;
+        bytes[44] = 64;
+        bytes[48..52].copy_from_slice(&(STRINGS as u32).to_le_bytes());
+        bytes[52..56].copy_from_slice(&1024u32.to_le_bytes());
+        for row in bytes[56..STRINGS].chunks_exact_mut(16) {
+            row[0] = 1;
+        }
+        bytes[STRINGS + 1..STRINGS + 1023].fill(b'a');
+        let result = parse_binary(&bytes, alloc).map(|image| image.drop_with(alloc));
+        assert_eq!(result, Err(super::DiffError::Unsupported("expanded name bytes")));
+    }
+
+    #[test]
     fn defined_macho_symbol_requires_an_existing_section() {
         let alloc = blaze_own::testing::heap().alloc();
         // One LC_SYMTAB, one N_SECT symbol named "a", and no segment commands.
@@ -846,10 +961,13 @@ mod tests {
         for _ in 0..count {
             if crate::bytes::get32(&bytes, command) == 0x1d {
                 let signature = crate::bytes::get32(&bytes, command + 8) as usize;
-                bytes[signature + 4..signature + 8].fill(0xff);
-                let image = LinearGuard::new(parse_binary(&bytes, alloc).unwrap(), move |image| image.drop_with(alloc));
-                assert!(image.integrity.code_signature_present);
-                assert!(!image.integrity.code_signature_valid);
+                for field in [4, crate::sign::BLOB_HEADER + 56] {
+                    bytes[signature + field] ^= 1;
+                    let image = LinearGuard::new(parse_binary(&bytes, alloc).unwrap(), move |image| image.drop_with(alloc));
+                    assert!(image.integrity.code_signature_present);
+                    assert!(!image.integrity.code_signature_valid);
+                    bytes[signature + field] ^= 1;
+                }
                 return;
             }
             command += crate::bytes::get32(&bytes, command + 4) as usize;

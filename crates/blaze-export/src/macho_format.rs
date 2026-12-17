@@ -104,8 +104,7 @@ pub(crate) fn encode_export_trie<'n>(
             if common < edge.label.len() {
                 // Split the edge at the common prefix: a new node takes the edge's tail.
                 let mid = node_count(nodes.len())?;
-                let (head, tail) = edge.label.split_at_checked(common)
-                    .ok_or(TrieError::Shape { what: "export trie prefix exceeds edge", at })?;
+                let (head, tail) = edge.label.split_at(common);
                 nodes.try_reserve(1).map_err(TrieError::Alloc)?;
                 let mut edges = Vec::<Edge<'n>>::try_with_capacity(1).map_err(TrieError::Alloc)?;
                 edges.push(Edge { label: tail, child: edge.child });

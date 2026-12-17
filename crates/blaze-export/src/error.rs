@@ -484,12 +484,20 @@ impl fmt::Display for ExportError {
 impl core::error::Error for ExportError {}
 
 /// Round an image offset up without wrapping into a preceding segment.
-pub(crate) fn up(n: u64, to: u64) -> Result<u64, ExportError> {
+pub(crate) fn aligned(n: u64, to: u64) -> Option<u64> {
     if !to.is_power_of_two() {
-        return Err(ExportError::TooLarge { what: "invalid image alignment", len: to });
+        return None;
     }
-    n.checked_next_multiple_of(to)
-        .ok_or(ExportError::TooLarge { what: "aligned image offset", len: n })
+    let mask = to - 1;
+    Some(n.checked_add(mask)? & !mask)
+}
+
+pub(crate) fn up(n: u64, to: u64) -> Result<u64, ExportError> {
+    aligned(n, to).ok_or_else(|| if to.is_power_of_two() {
+        ExportError::TooLarge { what: "aligned image offset", len: n }
+    } else {
+        ExportError::TooLarge { what: "invalid image alignment", len: to }
+    })
 }
 
 pub(crate) fn u64_of(n: usize, what: &'static str) -> Result<u64, ExportError> {
@@ -498,4 +506,14 @@ pub(crate) fn u64_of(n: usize, what: &'static str) -> Result<u64, ExportError> {
 
 pub(crate) fn usize_of(n: u64, what: &'static str) -> Result<usize, ExportError> {
     usize::try_from(n).map_err(|cause| ExportError::Integer { cause, what, len: n })
+}
+
+#[test]
+fn image_alignment_checks_mask_and_overflow() {
+    assert_eq!(aligned(1, 0), None);
+    assert_eq!(aligned(1, 3), None);
+    assert_eq!(aligned(9, 8), Some(16));
+    assert_eq!(aligned(u64::MAX, 1), Some(u64::MAX));
+    assert_eq!(aligned(u64::MAX - 7, 8), Some(u64::MAX - 7));
+    assert_eq!(aligned(u64::MAX - 6, 8), None);
 }

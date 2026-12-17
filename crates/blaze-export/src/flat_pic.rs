@@ -341,8 +341,11 @@ pub fn export_flat_pic(
         return Err(FlatPicError::ElfHeaderPrefix);
     }
 
+    let additional = total_usize.saturating_sub(out.len());
+    out.try_reserve_exact(additional).map_err(|cause| FlatPicError::Export(
+        ExportError::Allocation { what: "flat PIC output", cause },
+    ))?;
     out.clear();
-    out.reserve_exact(total_usize);
     out.extend_from_slice(&stub);
     out.extend_from_slice(laid.text.as_slice());
     if rodata_len > 0 {

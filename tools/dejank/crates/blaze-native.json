@@ -107,6 +107,21 @@
         "crates/blaze-native/src/synthetic.rs",
         "tools/dejank/crates/blaze-native.json"
       ]
+    },
+    {
+      "lane": "H208",
+      "severity": "P1",
+      "summary": "Bound native image growth, validate object and descriptor mappings, and check relocation arithmetic.",
+      "mechanism": "Check archive name lengths, ELF header and section extents, Mach-O segment, section, relocation and symbol ranges, and the full BNL2 table order and bounds. Limit initialized bytes to 16 MiB plus four times input bytes, excluding virtual zero-fill. Check signed PC32 bias, symbol addends, ARM64 branch opcodes, page sites and ADD encodings while retaining tagged Abs64. Bump the layout cache version to 8.",
+      "files": [
+        "crates/blaze-native/src/ar.rs",
+        "crates/blaze-native/src/descriptor.rs",
+        "crates/blaze-native/src/descriptor/so.rs",
+        "crates/blaze-native/src/elf.rs",
+        "crates/blaze-native/src/layout.rs",
+        "crates/blaze-native/src/macho.rs",
+        "tools/dejank/crates/blaze-native.json"
+      ]
     }
   ],
   "open": [],
@@ -126,6 +141,7 @@
     "H151 preserves blaze_native::tbd::{read, Stub, TbdError} for existing callers.",
     "H174 found no unsafe code. The crate already enforces no_std and forbid(unsafe_code). COFF remains an external re-export.",
     "H174 checked offset and size conversions, relocation and symbol lookups, descriptor mappings and image writes. Archive and descriptor boundary tests were added but not run in this lane.",
-    "H174 static scans found no allow attributes, let-chains or precise captures in src. Existing public entry points remain available."
+    "H174 static scans found no allow attributes, let-chains or precise captures in src. Existing public entry points remain available.",
+    "H208 verified forbid(unsafe_code), no unsafe code in src and no listed Stage-0 constructs. Reviewed all source files and allocation sites. Added descriptor, relocation and excessive alignment regressions. Static verification only. COFF is re-exported from blaze-coff outside this lane."
   ]
 }
