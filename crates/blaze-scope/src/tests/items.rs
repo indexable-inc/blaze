@@ -114,7 +114,8 @@ fn attribute_macros_take_their_item() {
     value(&["main"]).unwrap_or_else(|e| panic!("`main`, kept by `#[dep::wrap]`: {e}; notes {:?}; errors {:?}", names.notes(0), user.done.get(&root).map(|d| &d.scope.0.errors)));
     value(&["wrapped"]).unwrap_or_else(|e| panic!("`wrapped`, written by `#[dep::wrap]`: {e}"));
     value(&["kept"]).unwrap_or_else(|e| panic!("`kept`, under a built-in attribute: {e}"));
-    let texts: std::vec::Vec<Option<&str>> = user.tables.texts.values().map(|(t, _)| t.name).collect();
+    let mut texts: std::vec::Vec<Option<&str>> = user.tables.texts.values().map(|(t, _)| t.name).collect();
+    texts.sort_unstable();
     assert!(texts.contains(&Some("main")) && texts.contains(&Some("wrapped")), "the expansion's items have texts: {texts:?}");
     // `#[dep::wrap]` on a struct matches no arm: the struct is gone, as rustc leaves it, and
     // its derive never runs.

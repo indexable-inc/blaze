@@ -832,7 +832,7 @@ impl<'a, const WORDS: usize> ModuleBitmap<'a, WORDS> {
     /// Creates a fresh zeroed verification bitmap bound to `bytes` (touches 0 bytes of `bytes`).
     pub fn for_bytes(bytes: &'a [u8]) -> Self {
         Self {
-            addr: bytes.as_ptr().addr(),
+            addr: bytes.as_ptr() as usize,
             len: bytes.len(),
             words: [const { AtomicU64::new(0) }; WORDS],
             _bytes: PhantomData,
@@ -840,7 +840,7 @@ impl<'a, const WORDS: usize> ModuleBitmap<'a, WORDS> {
     }
 
     fn slice_for(&self, bytes: &[u8]) -> &[AtomicU64] {
-        if bytes.as_ptr().addr() == self.addr && bytes.len() == self.len {
+        if bytes.as_ptr() as usize == self.addr && bytes.len() == self.len {
             &self.words
         } else {
             &[]
@@ -944,20 +944,20 @@ impl CheckedHead {
     /// slice identity `(addr, len)`.
     pub fn check(bytes: &[u8]) -> Result<CheckedHead, RecordRead> {
         let (head, _) = check(bytes, Holds::Exports)?;
-        Ok(CheckedHead { head, addr: bytes.as_ptr().addr(), len: bytes.len(), full: true })
+        Ok(CheckedHead { head, addr: bytes.as_ptr() as usize, len: bytes.len(), full: true })
     }
 
     /// Checks only the header, section bounds, and crate name UTF-8 in O(1) (rule 74), deferring
     /// per-module `ScopeView::read` checks until accessed.
     pub fn check_header(bytes: &[u8]) -> Result<CheckedHead, RecordRead> {
         let head = check_header_only(bytes)?;
-        Ok(CheckedHead { head, addr: bytes.as_ptr().addr(), len: bytes.len(), full: false })
+        Ok(CheckedHead { head, addr: bytes.as_ptr() as usize, len: bytes.len(), full: false })
     }
 
     /// Recheck the current borrow. A buffer can be modified or replaced at the same address
     /// between calls, so the cached address and length alone cannot justify unchecked reads.
     pub fn rebind<'a>(self, bytes: &'a [u8]) -> Option<Verified<'a>> {
-        if bytes.as_ptr().addr() != self.addr || bytes.len() != self.len {
+        if bytes.as_ptr() as usize != self.addr || bytes.len() != self.len {
             return None;
         }
         let proof = if self.full { Verified::check(bytes) } else { Verified::check_header(bytes) }.ok()?;

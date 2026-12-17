@@ -21,7 +21,10 @@ pub(super) fn project<'a, 'b>(
     // The enclosing writer sorts encoded rows. Traverse only reachable keys,
     // once even when both a type and its constructor are exported.
     let mut positions = guard(Vec::new(), alloc);
-    for &key in public.iter() {
+    // Select the first bad outline by item key even when several are invalid.
+    let mut keys = GuardedVec::from_iter_in(public.iter().copied(), alloc);
+    keys.sort_unstable();
+    for key in keys {
         // Modules and synthetic bindings need not have an outline item.
         let Some(&(source, at)) = names.tables.texts.get(&key) else { continue };
         let missing = BuildError::BadIndex { table: "public item outline", index: source.item.0 };

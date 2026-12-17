@@ -93,7 +93,8 @@ fn code_identity_distinguishes_absent_origins_from_broken_ones() {
     let bump = super::SyncFrame::leaked();
     let names = solve(source(None), bump);
     let (call, made) = names.expansions.iter()
-        .find_map(|(&call, expansion)| expansion.made.map(|made| (call, made)))
+        .filter_map(|(&call, expansion)| expansion.made.map(|made| (call, made)))
+        .min_by_key(|&(call, _)| call)
         .expect("a rendered many! call");
     let origins = made.origins.expect("the call has an origin column");
     let rendered = code_identity(made).expect("valid origin column");
@@ -175,7 +176,7 @@ fn the_directory_and_its_records_answer_as_the_texts_did() {
     let names = solve(source(Some(EDITED)), alloc);
     let (split, directory) = split_of(names, alloc);
     let mut made = 0usize;
-    for (call, expansion) in names.expansions.iter() {
+    for (call, expansion) in crate::resolve::by_item_key(&names.expansions, alloc.alloc()) {
         let Some(text) = expansion.made else { continue };
         made += 1;
         let entry = directory.entry(*call).unwrap_or_else(|e| panic!("call {call:?}: {e}")).unwrap_or_else(|| panic!("call {call:?} has a row"));
@@ -240,7 +241,8 @@ fn bodies_share_the_digest_of_equal_expansions_but_check_changed_bytes() {
     #[cfg(feature = "parallel")]
     let _request = crate::expansions::verification::Request::new(blaze_own::testing::heap().shared());
     let items = ItemsRecord::from_verified(proof, bump.alloc());
-    let text = names.expansions.iter().find_map(|(_, e)| e.made.map(|made| made.text)).expect("expansion");
+    let first = items.expansion_at(0).expect("first call").call;
+    let text = names.expansions.get(&first).and_then(|e| e.made).expect("expansion").text;
     let expected = expansion_id(text);
     for i in 0..MODULES {
         let row = items.expansion_at(i).expect("call");

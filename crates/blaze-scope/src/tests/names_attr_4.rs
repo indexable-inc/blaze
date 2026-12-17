@@ -96,7 +96,7 @@ fn a_built_in_derive_s_helper_is_inert_on_its_item_alone_through_the_records() {
 
     // The record keeps the library's helper list.
     let dep = read_record(aligned(&all[1].record, bump), alloc).unwrap_or_else(|e| panic!("dep's record reads: {e:?}"));
-    let bodies: Vec<(&str, MacroBody<'_>)> = dep.macros.values().map(|m| (m.name, m.body)).collect();
+    let bodies: Vec<(&str, MacroBody<'_>)> = crate::resolve::by_item_key(&dep.macros, alloc).into_iter().map(|(_, m)| (m.name, m.body)).collect();
     assert!(
         bodies.iter().any(|(name, body)| *name == "Default" && matches!(body, MacroBody::BuiltinDerive { helpers: "default" })),
         "`Default`'s helpers are in dep's record: {bodies:?}"

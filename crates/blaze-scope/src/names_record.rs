@@ -729,7 +729,7 @@ pub(crate) fn verify_module<T>(
     let _guard = {
         use crate::sync_shim::Lock;
         static GATES: [Lock<()>; 128] = [const { Lock::new("scope module validation", ()) }; 128];
-        let slot = (core::ptr::from_ref(word).addr() / core::mem::size_of::<AtomicU64>()) ^ index;
+        let slot = (word as *const AtomicU64 as usize / core::mem::size_of::<AtomicU64>()) ^ index;
         GATES[slot % GATES.len()].lock()
     };
     #[cfg(feature = "parallel")]
@@ -758,14 +758,14 @@ impl<'m, A: Allocator> VerifiedModules<'m, A> {
         let count = blaze_ids::bits::words_for(modules);
         let mut words = blaze_own::Vec::with_capacity_in(count, alloc);
         words.resize_with(count, || AtomicU64::new(0));
-        Self { words, bytes_addr: bytes.as_ptr().addr(), bytes_len: bytes.len(), key, _borrow: PhantomData }
+        Self { words, bytes_addr: bytes.as_ptr() as usize, bytes_len: bytes.len(), key, _borrow: PhantomData }
     }
 
     /// # Safety
     /// Keep these writable words private to the matching record. Only publish a
     /// bit after validating that row's exact scope, module and exports policy.
     pub(crate) unsafe fn for_record(&self, bytes: &[u8], key: CrateItemKey) -> Option<&[AtomicU64]> {
-        (self.bytes_addr == bytes.as_ptr().addr() && self.bytes_len == bytes.len() && self.key == key)
+        (self.bytes_addr == bytes.as_ptr() as usize && self.bytes_len == bytes.len() && self.key == key)
             .then_some(self.words.as_slice())
     }
 }

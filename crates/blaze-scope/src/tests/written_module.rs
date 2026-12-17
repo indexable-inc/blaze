@@ -75,7 +75,7 @@ fn self_and_super_heads_from_a_block_pass_over_it() {
             }
             let fits = match want {
                 Some(k) => a == Ok(k),
-                None => a.is_err_and(|e| e.why == Why::SuperPastRoot),
+                None => matches!(a, Err(e) if e.why == Why::SuperPastRoot),
             };
             if !fits {
                 wrong.push(format!("{what}, {n}: {a:?}, want {want:?}"));

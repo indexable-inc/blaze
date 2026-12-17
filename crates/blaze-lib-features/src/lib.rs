@@ -400,7 +400,7 @@ impl<'t, J: Jump> Lex<'t, J> {
                 Tok::Lit
             }
             c if ident_start(c) => {
-                // A prefixed literal (`b".."`, `c".."`, `b'.'`, `r#".."#`, `br".."`), a raw
+                // A prefixed literal (`b".."`, C strings, `b'.'`, `r#".."#`, `br".."`), a raw
                 // identifier (`r#name`), else an identifier.
                 let mut p = at;
                 if c == b'b' || c == b'c' {

@@ -1063,7 +1063,7 @@ fn all_item_heads_with_const_blocks_create_block_modules() {
             .any(|m| {
                 names
                     .item_at(m, Namespace::Types, Written { kind: PathKind::Plain, segments: &[enum_name] }, alloc)
-                    .is_ok_and(|res| res.def.kind == DefKind::Enum)
+                    .map_or(false, |res| res.def.kind == DefKind::Enum)
             });
         assert!(found, "`{enum_name}` must resolve in a block module of `{item_name}`");
     };

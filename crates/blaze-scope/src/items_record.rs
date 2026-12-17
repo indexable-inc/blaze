@@ -653,7 +653,7 @@ impl<'a> CrateNames<'a> {
             macros.push((key, definition));
         }
         let mut bodies = GuardedVec::with_capacity_in(self.tables.texts.len(), alloc);
-        for (item, at) in self.tables.texts.values() {
+        for (_, (item, at)) in crate::resolve::by_item_key(&self.tables.texts, alloc) {
             let Some((_, outline)) = self.outline_at(*at) else {
                 return Inventory::Unavailable(IncompleteReason::MissingOutline(item.key));
             };
@@ -714,6 +714,8 @@ impl<'a> CrateNames<'a> {
             }
         }
         let mut aliases = GuardedVec::new_in(alloc);
+        // Invalid aliases take precedence over missing externs in any declaration order.
+        let mut missing_extern = false;
         let declared = self.decls.values().map(|(_, decls)| decls.as_ref())
             .chain(self.made.values().map(|module| module.decls.as_ref()))
             .chain(self.expansions.values().filter_map(|expansion| expansion.decls()));
@@ -733,13 +735,16 @@ impl<'a> CrateNames<'a> {
             }
             for declaration in decls.extern_crates.iter() {
                 if let ExternTarget::Dep(name) = &declaration.target {
-                    edges.binary_search_by(|dep| dep.0.cmp(*name)).map_err(|_| MissingExterns)?;
+                    missing_extern |= edges.binary_search_by(|dep| dep.0.cmp(*name)).is_err();
                 }
             }
         }
+        if missing_extern {
+            return Err(MissingExterns);
+        }
         aliases.sort_unstable();
         let mut expansions = GuardedVec::new_in(alloc);
-        for (call, expansion) in self.expansions.iter() {
+        for (call, expansion) in crate::resolve::by_item_key(&self.expansions, alloc) {
             if expansion.refusal.is_some() {
                 return Err(IncompleteReason::RefusedExpansion(*call));
             }
@@ -749,7 +754,6 @@ impl<'a> CrateNames<'a> {
                 expansions.push((call.0, digest));
             }
         }
-        expansions.sort_unstable();
         let mut deps = GuardedVec::with_capacity_in(edges.len(), alloc);
         let mut injected = GuardedVec::new_in(alloc);
         for &(name, key, in_prelude) in edges.iter() {
@@ -3706,7 +3710,7 @@ impl<'a> ItemsRecord<'a> {
             aliases.push((name_at(at)?, name_at(at + 8)?));
             at += 16;
         }
-        if !aliases.is_sorted() {
+        if aliases.windows(2).any(|pair| pair[0] > pair[1]) {
             return Err(InvalidInventory);
         }
         let mut expansions = GuardedVec::with_capacity_in(self.expansions(), alloc);

@@ -263,7 +263,7 @@ fn a_names_record_answers_in_place_with_no_allocation() {
         let written = Written { kind, segments };
         let b = path(&read, roots[krate], ns, written, c);
         let a = path(&fresh, roots[krate], ns, written, g);
-        if a.is_err() || a != b || b.is_ok_and(|r| r.whole(segments.len()).is_none()) {
+        if a.is_err() || a != b || b.map_or(false, |r| r.whole(segments.len()).is_none()) {
             wrong.push(format!("`{kind:?} {}` in crate {krate}: fresh {a:?}, record {b:?}", segments.join("::")));
         }
         if krate == 0 {

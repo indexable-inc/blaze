@@ -337,7 +337,7 @@ pub mod parent_bad {
     let all: Vec<&'static CrateNames<'static>> = solved.iter().map(|s| s.names).collect();
     for (i, c) in all.iter().enumerate() {
         assert!(c.notes.is_empty(), "crate {i} had unexpected notes: {:?}", c.notes);
-        for (m, done) in c.done.iter() {
+        for (m, done) in crate::resolve::by_item_key(&c.done, c.files.allocator()) {
             assert!(done.scope.0.errors.is_empty(), "crate {i} module {m:x} had unexpected scope errors: {:?}", done.scope.0.errors);
         }
     }
@@ -425,7 +425,7 @@ pub mod after {
     let all: Vec<&'static CrateNames<'static>> = solved.iter().map(|s| s.names).collect();
     for (i, c) in all.iter().enumerate() {
         assert!(c.notes.is_empty(), "crate {i}: unexpected notes {:?}", c.notes);
-        for (m, done) in c.done.iter() {
+        for (m, done) in crate::resolve::by_item_key(&c.done, c.files.allocator()) {
             assert!(done.scope.0.errors.is_empty(), "crate {i} module {m:x} had unexpected errors: {:?}", done.scope.0.errors);
         }
     }
@@ -513,7 +513,7 @@ pub use ::alias::DepType as Reexported;
     let all: Vec<&'static CrateNames<'static>> = solved.iter().map(|s| s.names).collect();
     for (i, c) in all.iter().enumerate() {
         assert!(c.notes.is_empty(), "underscore crate {i}: notes {:?}", c.notes);
-        for (m, done) in c.done.iter() {
+        for (m, done) in crate::resolve::by_item_key(&c.done, c.files.allocator()) {
             assert!(done.scope.0.errors.is_empty(), "underscore crate {i} module {m:x} errors: {:?}", done.scope.0.errors);
         }
     }
@@ -541,7 +541,7 @@ pub use ::alias::DepType as Reexported;
     let all: Vec<&'static CrateNames<'static>> = solved.iter().map(|s| s.names).collect();
     for (i, c) in all.iter().enumerate() {
         assert!(c.notes.is_empty(), "alias crate {i}: notes {:?}", c.notes);
-        for (m, done) in c.done.iter() {
+        for (m, done) in crate::resolve::by_item_key(&c.done, c.files.allocator()) {
             assert!(done.scope.0.errors.is_empty(), "alias crate {i} module {m:x} errors: {:?}", done.scope.0.errors);
         }
     }
@@ -629,7 +629,8 @@ pub mod inner {
                 matches!(err, blaze_surface::ScopeError::Macro { why: blaze_surface::Unresolved::NotFound, .. })
             })
         });
-        assert!(has_unresolved, "{label}: expected unresolved macro error for `dep_macro!`, got done={:?}", all[1].done.values().map(|d| &d.scope.0.errors).collect::<Vec<_>>());
+        assert!(has_unresolved, "{label}: expected unresolved macro error for `dep_macro!`, got done={:?}",
+            crate::resolve::by_item_key(&all[1].done, all[1].files.allocator()).into_iter().map(|(_, d)| &d.scope.0.errors).collect::<Vec<_>>());
         let fresh = Names::of_crates(&inputs, Sysroot::default(), &all, g).unwrap_or_else(|e| panic!("names: {e:?}"));
         let records: Vec<&'static [u8]> = all.iter().map(|n| aligned(&encode(blaze_own::Arena::of(bump), n).unwrap_or_else(|e| panic!("encode: {e:?}")), bump)).collect();
         let keys: Vec<CrateItemKey> = all.iter().map(|n| n.key).collect();
@@ -702,7 +703,7 @@ if_hyper! {
     let all: Vec<&'static CrateNames<'static>> = solved.iter().map(|s| s.names).collect();
     for (i, c) in all.iter().enumerate() {
         assert!(c.notes.is_empty(), "crate {i}: notes {:?}", c.notes);
-        for (m, done) in c.done.iter() {
+        for (m, done) in crate::resolve::by_item_key(&c.done, c.files.allocator()) {
             assert!(done.scope.0.errors.is_empty(), "crate {i} module {m:x} errors: {:?}", done.scope.0.errors);
         }
     }
@@ -799,7 +800,7 @@ pub mod sub {
         let all: Vec<&'static CrateNames<'static>> = solved.iter().map(|s| s.names).collect();
         for (i, c) in all.iter().enumerate() {
             assert!(c.notes.is_empty(), "{label} crate {i}: notes {:?}", c.notes);
-            for (m, done) in c.done.iter() {
+            for (m, done) in crate::resolve::by_item_key(&c.done, c.files.allocator()) {
                 assert!(done.scope.0.errors.is_empty(), "{label} crate {i} module {m:x} errors: {:?}", done.scope.0.errors);
             }
         }
@@ -1015,7 +1016,7 @@ if_hyper! {
     let all: Vec<&'static CrateNames<'static>> = solved.iter().map(|s| s.names).collect();
     for (i, c) in all.iter().enumerate() {
         assert!(c.notes.is_empty(), "crate {i}: notes {:?}", c.notes);
-        for (m, done) in c.done.iter() {
+        for (m, done) in crate::resolve::by_item_key(&c.done, c.files.allocator()) {
             assert!(done.scope.0.errors.is_empty(), "crate {i} module {m:x} errors: {:?}", done.scope.0.errors);
         }
     }

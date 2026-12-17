@@ -482,8 +482,8 @@ fn outline_tokens_matches_outline_for_literals_and_macro_idioms() {
         check_recorded_oracle(&stream, edition, true, "strings_and_numbers");
     }
 
-    // C-strings: recorded in E2021+/E2024; `needs_lex` in E2015/E2018 (where `c"..."` splits).
-    let cstr_stream = lex(r##"pub const C1: &core::ffi::CStr = c"hello\x41"; pub const C2: &core::ffi::CStr = cr#"raw c"#;"##, Edition::E2021, heap())
+    // C-strings: recorded in E2021+/E2024; `needs_lex` in E2015/E2018 (where the prefix splits from the string).
+    let cstr_stream = lex("pub const C1: &core::ffi::CStr = c\"hello\\x41\"; pub const C2: &core::ffi::CStr = cr#\"raw c\"#;", Edition::E2021, heap())
         .expect("cstr lexes in E2021");
     for edition in ALL_EDITIONS {
         let expect_recorded = matches!(edition, Edition::E2021 | Edition::E2024);

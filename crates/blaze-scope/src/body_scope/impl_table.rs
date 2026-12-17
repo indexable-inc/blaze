@@ -118,39 +118,48 @@ impl<'o> ModulesSide<'o> {
         order.sort_unstable_by_key(module);
         let mut modules = 0u32;
         let mut total = 0usize;
-        for group in order.chunk_by_mut(|a, b| module(a) == module(b)) {
-            total = total.checked_add(chain(module(&group[0])).len())
-                .ok_or(ItemsRecordError::TooBig { what: "impl module chains" })?;
-            for r in group {
-                r.module = modules;
+        let mut previous = None;
+        for r in order.iter_mut() {
+            let key = module(r);
+            if previous != Some(key) {
+                total = total.checked_add(chain(key).len())
+                    .ok_or(ItemsRecordError::TooBig { what: "impl module chains" })?;
+                previous = Some(key);
+                modules += 1;
             }
-            modules += 1;
+            r.module = modules - 1;
         }
         u32::try_from(total).map_err(|_| ItemsRecordError::TooBig { what: "impl module chains" })?;
         let chains = arena.put_iter((0..modules).map(|_| ModuleChain { row: 0, end: 0 }));
         let mut ancestors = blaze_own::Vec::with_capacity_in(total, out);
-        for group in order.chunk_by(|a, b| a.module == b.module) {
-            let first = &group[0];
-            ancestors.extend_from_slice(chain(module(first)));
-            chains[first.module as usize].end = ancestors.len() as u32;
+        for (i, r) in order.iter().enumerate() {
+            if i == 0 || order[i - 1].module != r.module {
+                ancestors.extend_from_slice(chain(module(r)));
+                chains[r.module as usize].end = ancestors.len() as u32;
+            }
         }
 
         // Intern by exact bytes, with no hash table and no growth in the output bump.
         let header = |r: &CompactScopeImpl| source[r.source as usize].header;
         order.sort_unstable_by_key(header);
-        let mut end = 0u32;
-        for group in order.chunk_by_mut(|a, b| header(a) == header(b)) {
-            let start = end;
-            end = u32::try_from(header(&group[0]).len()).ok()
-                .and_then(|len| start.checked_add(len))
-                .ok_or(ItemsRecordError::TooBig { what: "impl headers" })?;
-            for r in group {
-                r.header = HeaderRange { start, end };
+        let mut range = HeaderRange { start: 0, end: 0 };
+        let mut previous = None;
+        for r in order.iter_mut() {
+            let value = header(r);
+            if previous != Some(value) {
+                let start = range.end;
+                let len = u32::try_from(value.len()).map_err(|_| ItemsRecordError::TooBig { what: "impl headers" })?;
+                let end = start.checked_add(len).ok_or(ItemsRecordError::TooBig { what: "impl headers" })?;
+                range = HeaderRange { start, end };
+                previous = Some(value);
             }
+            r.header = range;
         }
-        let mut text = blaze_own::String::with_capacity_in(end as usize, out);
-        for group in order.chunk_by(|a, b| a.header == b.header) {
-            text.push_str(header(&group[0]));
+        let mut text = blaze_own::String::with_capacity_in(range.end as usize, out);
+        for (i, r) in order.iter().enumerate() {
+            if i == 0 || order[i - 1].header != r.header {
+                text.push_str(header(r));
+            }
         }
 
         order.sort_unstable_by_key(|r| (source[r.source as usize].key, r.source));

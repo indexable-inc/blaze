@@ -24,6 +24,25 @@ fn listed<'a>(files: &'static [(&'static str, &'static str)], alloc: Alloc<'a>) 
 }
 
 #[test]
+fn feature_lists_ignore_discovery_order_and_repeated_mentions() {
+    const A: &str = r#"#[stable(feature = "z")] struct Z;
+        macro_rules! a { () => { #[unstable(feature = "m")] fn f() {} } }"#;
+    const B: &str = r#"#[stable(feature = "a")] struct A;
+        macro_rules! b { () => { #[stable(feature = "z")] #[stable(feature = "m")] #[stable(feature = "b")] fn g() {} } }"#;
+    let alloc = blaze_own::testing::heap().alloc();
+    for roots in [["/a.rs", "/b.rs"], ["/b.rs", "/a.rs"]] {
+        let mut features = LibFeatures::new(LibFeaturesOpts { alloc });
+        let files = Files(&[("/a.rs", A), ("/b.rs", B)]);
+        for root in roots {
+            features.scan_with::<Vector, _, _>(&files, root, &Disabled).expect("scan feature declarations");
+        }
+        let found = features.listed(alloc);
+        assert_eq!(found.declared.as_slice(), &["a", "z"]);
+        assert_eq!(found.mentioned.as_slice(), &["b", "m"]);
+    }
+}
+
+#[test]
 fn nested_includes_set_the_file_and_module_directories() {
     const TREE: &[(&str, &str)] = &[
         ("/src/lib.rs", r#"mod inline { include!("sub/a.rs"); mod sibling; }"#),
@@ -64,7 +83,7 @@ fn include_and_path_decode_rust_strings() {
         &[("/lib.rs", r#"include!["\q.rs"];"#)],
         &[("/lib.rs", r#"#[path = "\xGG.rs"] mod bad;"#)],
         &[("/lib.rs", r#"include!(br"a.rs");"#)],
-        &[("/lib.rs", r#"include!(c"a.rs");"#)],
+        &[("/lib.rs", "include!(c\"a.rs\");")],
     ] {
         assert!(matches!(listed(files, alloc), Err(ScanError::Unfollowed { .. })));
     }

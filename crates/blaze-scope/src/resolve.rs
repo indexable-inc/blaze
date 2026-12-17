@@ -925,6 +925,16 @@ impl<'a> core::ops::Deref for ModuleChains<'a> {
     }
 }
 
+/// Visit a map in key order before emitting rows or selecting the first error.
+pub(crate) fn by_item_key<'s, 'b, V>(
+    map: &'s HashMap<ItemKey, V, Alloc<'_>>,
+    alloc: Alloc<'b>,
+) -> GuardedVec<'b, (&'s ItemKey, &'s V)> {
+    let mut rows = GuardedVec::from_iter_in(map.iter(), alloc);
+    rows.sort_unstable_by_key(|&(key, _)| *key);
+    rows
+}
+
 fn module_chains<'a, 'r>(
     modules: impl Iterator<Item = (ItemKey, Option<ItemKey>)>,
     outside: impl Fn(ItemKey) -> Option<&'r [ItemKey]>,
@@ -937,13 +947,17 @@ fn module_chains<'a, 'r>(
     });
     let mut parents = HashMap::with_capacity_in(modules.size_hint().0, alloc);
     let mut non_leaves = GuardedVec::with_capacity_in(modules.size_hint().0, alloc);
+    let mut duplicate = None;
     for (key, parent) in modules {
         if parents.insert(key, (parent, true)).is_some() {
-            return Err(invalid(key, "duplicate module in ancestry"));
+            duplicate = Some(duplicate.map_or(key, |old: ItemKey| old.min(key)));
         }
         if let Some(p) = parent {
             non_leaves.push(p);
         }
+    }
+    if let Some(key) = duplicate {
+        return Err(invalid(key, "duplicate module in ancestry"));
     }
     let mut chains: HashMap<ItemKey, ModuleChain<'a>, Alloc<'a>> = HashMap::with_capacity_in(parents.len(), alloc);
     let mut path = GuardedVec::new_in(alloc);
@@ -953,7 +967,7 @@ fn module_chains<'a, 'r>(
             entry.1 = false;
         }
     }
-    for (&leaf, &(_, is_leaf)) in parents.iter() {
+    for (&leaf, &(_, is_leaf)) in by_item_key(&parents, alloc) {
         if !is_leaf {
             continue;
         }
@@ -984,7 +998,7 @@ fn module_chains<'a, 'r>(
         }
     }
     if chains.len() != parents.len() {
-        if let Some(&key) = parents.keys().find(|key| !chains.contains_key(*key)) {
+        if let Some(&key) = parents.keys().filter(|key| !chains.contains_key(*key)).min() {
             return Err(invalid(key, "module ancestry has no leaf"));
         }
     }
@@ -1094,7 +1108,9 @@ impl<'a> CrateNames<'a> {
     /// The path of the module whose own text declares enum `key`, among the modules this solve
     /// lowered (a refusal naming an enum prints where it is: rule 19).
     pub fn enum_path_of(&self, key: ItemKey) -> Option<&str> {
-        let (&module, _) = self.decls.iter().find(|(_, (_, d))| d.0.items.iter().any(|it| it.def.key == key && it.def.kind == DefKind::Enum))?;
+        let module = self.decls.iter().filter_map(|(&module, (_, d))| {
+            d.0.items.iter().any(|it| it.def.key == key && it.def.kind == DefKind::Enum).then_some(module)
+        }).min()?;
         self.path_of(module)
     }
 
@@ -1144,29 +1160,51 @@ pub struct Names<'a> {
 /// begin alike (rule 21). Every clash is seen before one is reported, so which pair is named
 /// does not depend on the maps' order (rule 25).
 fn beginnings<'a>(all: &[&'a CrateNames<'a>], alloc: Alloc<'a>) -> Result<HashMap<[u8; 16], ItemKey, Alloc<'a>>, NamesError<'a>> {
+    index_beginnings(all.iter().flat_map(|c| c.tables.texts.keys().copied()), alloc)
+}
+
+fn index_beginnings<'a>(keys: impl Iterator<Item = ItemKey>, alloc: Alloc<'a>) -> Result<HashMap<[u8; 16], ItemKey, Alloc<'a>>, NamesError<'a>> {
     let mut by: HashMap<[u8; 16], ItemKey, Alloc<'a>> = HashMap::new_in(alloc);
     let mut clash: Option<(ItemKey, ItemKey)> = None;
-    for c in all {
-        for &key in c.tables.texts.keys() {
-            let mut first = [0u8; 16];
-            first.copy_from_slice(&key.0.0[..16]);
-            match by.get(&first) {
-                Some(&held) if held != key => {
-                    let pair = if held < key { (held, key) } else { (key, held) };
-                    if clash.map_or(true, |least| pair < least) {
-                        clash = Some(pair);
-                    }
-                }
-                Some(_) => {}
-                None => {
+    for key in keys {
+        let mut first = [0u8; 16];
+        first.copy_from_slice(&key.0.0[..16]);
+        match by.get(&first) {
+            Some(&held) if held != key => {
+                let pair = if held < key { (held, key) } else { (key, held) };
+                // Keep the least prefix representative for a third or later collision.
+                if key < held {
                     by.insert(first, key);
                 }
+                if clash.map_or(true, |least| pair < least) {
+                    clash = Some(pair);
+                }
+            }
+            Some(_) => {}
+            None => {
+                by.insert(first, key);
             }
         }
     }
     match clash {
         Some((first, second)) => Err(NamesError::KeyBeginning { first, second }),
         None => Ok(by),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn prefix_collision_reports_the_two_least_distinct_keys() {
+    let key = |tail| {
+        let mut bytes = [0; 32];
+        bytes[31] = tail;
+        ItemKey(ContentId(bytes))
+    };
+    let (a, b, c) = (key(1), key(2), key(3));
+    let alloc = blaze_own::testing::heap().alloc();
+    for keys in [[c, a, b], [b, c, a], [a, c, b]] {
+        assert!(matches!(index_beginnings(keys.into_iter(), alloc),
+            Err(NamesError::KeyBeginning { first, second }) if (first, second) == (a, b)));
     }
 }
 
@@ -1247,14 +1285,15 @@ impl<'a> Names<'a> {
         Some(Place { krate, at: *at, item: text.item })
     }
 
-    /// Every item with text of `krate`: its key, its module, its place.
+    /// Every item with text of `krate` in key order: its key, its module, its place.
     pub fn items(&self, krate: usize) -> impl Iterator<Item = (ItemKey, ItemKey, Place)> + '_ {
-        self.crates.get(krate).into_iter().flat_map(|c| c.tables.texts.iter()).map(move |(&key, (text, at))| (key, text.module, Place { krate, at: *at, item: text.item }))
+        self.crates.get(krate).into_iter().flat_map(move |&c| by_item_key(&c.tables.texts, self.alloc))
+            .map(move |(&key, (text, at))| (key, text.module, Place { krate, at: *at, item: text.item }))
     }
 
-    /// Every module of `krate`: the walked ones in walk order, then those macros wrote.
+    /// Every module of `krate`: the walked ones in walk order, then those macros wrote in key order.
     pub fn modules(&self, krate: usize) -> impl Iterator<Item = ModuleAt<'_>> + '_ {
-        self.crates.get(krate).into_iter().flat_map(|&c| {
+        self.crates.get(krate).into_iter().flat_map(move |&c| {
             let walked = c.tree.modules.iter().map(move |m| ModuleAt {
                 origin: ModuleOrigin::Named,
                 key: m.key,
@@ -1263,7 +1302,9 @@ impl<'a> Names<'a> {
                 at: At::File(m.file),
                 item: m.item,
             });
-            let made = c.made.iter().map(|(&key, m)| ModuleAt { origin: m.origin, key, parent: m.info.parent, path: m.path, at: m.at, item: m.item });
+            let made = by_item_key(&c.made, self.alloc).into_iter().map(|(&key, m)| ModuleAt {
+                origin: m.origin, key, parent: m.info.parent, path: m.path, at: m.at, item: m.item,
+            });
             walked.chain(made)
         })
     }
@@ -1823,12 +1864,13 @@ pub fn record_files_from_text<'a, 's>(
     }
     // Allocate the final slice once. All slots are valid throughout construction and no
     // caller sees the repeated first file, even if a subsequent read fails.
-    let files = Arena::of(alloc).put_iter(core::iter::repeat_n(&*first, count));
+    let first: &'a SourceFile<'a> = first;
+    let files = Arena::of(alloc).put_iter((0..count).map(|_| first));
     for i in 1..last {
         files[i as usize] = load(i)?;
     }
     let file = load(last)?;
-    let snapshot = Some((files.as_ptr().addr(), count));
+    let snapshot = Some((files.as_ptr() as usize, count));
     file.record_paths = Some(alloc.alloc_val(RecordPaths { snapshot, index }));
     files[last as usize] = file;
     Ok(files)
@@ -1840,7 +1882,7 @@ fn record_paths<'a>(files: &'a [&'a SourceFile<'a>], bump: Bump<'a>) -> Result<&
     // An arbitrary slice may reorder or subset the same files. Only reuse
     // the index for the precise, immutable snapshot that owns it.
     if let Some(paths) = files.last().and_then(|file| file.record_paths).filter(|paths| match paths.snapshot {
-        Some(identity) => identity == (files.as_ptr().addr(), files.len()),
+        Some(identity) => identity == (files.as_ptr() as usize, files.len()),
         None => files.len() == 1,
     }) {
         return Ok(&paths.index);
@@ -6491,7 +6533,7 @@ impl<'a> TokenRecorder<'a> {
             return None;
         }
         // Leading shebang (`#!` not followed by `[`) or frontmatter (`---`) changes lexing at byte 0.
-        if rendered.strip_prefix("#!").is_some_and(|rest| !rest.trim_ascii_start().starts_with('['))
+        if rendered.strip_prefix("#!").is_some_and(|rest| !rest.trim_start_matches(|c: char| c.is_ascii_whitespace()).starts_with('['))
             || rendered.starts_with("---")
         {
             return None;

@@ -23,7 +23,7 @@
 //!   - `[40..44]`: `row_count: u32`
 //!   - `[44..48]`: `rows_off: u32` (`64`)
 //!   - `[48..52]`: `strings_len: u32`
-//!   - `[52..56]`: `strings_off: u32` (`(rows_off + row_count * ROW_WIDTH).next_multiple_of(16)`)
+//!   - `[52..56]`: `strings_off: u32` (end of rows rounded up to 16 bytes)
 //!   - `[56..64]`: 8 zero pad bytes
 //! - `row_count` fixed-width rows of [`ROW_WIDTH`] (176) bytes, strictly increasing by `key`:
 //!   - `[0..32]`: `key: ItemKey`
@@ -273,8 +273,8 @@ pub fn write_rows<'b>(krate: CrateItemKey, rows: &[HeldBodyRow<'_>], alloc: Allo
 /// Computes the byte offset of `sub` inside `whole` using pointer arithmetic, verifying that
 /// `sub` is a sub-slice of `whole`.
 fn subslice_span(whole: &str, sub: &str) -> Option<(u32, u32)> {
-    let base = whole.as_ptr().addr();
-    let ptr = sub.as_ptr().addr();
+    let base = whole.as_ptr() as usize;
+    let ptr = sub.as_ptr() as usize;
     let start = ptr.checked_sub(base)?;
     let end = start.checked_add(sub.len())?;
     if end > whole.len() {

@@ -90,7 +90,7 @@ impl<'a> DepNames<&'a str> for BuiltDeps<'_, '_, 'a> {
         // glob-walked or absent lookups so unrelated `pub use` edits in a dependency never widen
         // explicit imports to structural module reads).
         #[cfg(test)]
-        let noted = !found.is_ok_and(forgets);
+        let noted = !found.map_or(false, forgets);
         #[cfg(not(test))]
         let noted = true;
         if noted && self.asks {
