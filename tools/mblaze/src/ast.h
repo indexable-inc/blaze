@@ -887,6 +887,7 @@ typedef enum MbRtMethodKind {
     MB_RT_OPT_AS_SLICE,
     MB_RT_RES_AS_REF,
     MB_RT_RES_AND_THEN,
+    MB_RT_RES_OR_ELSE,
     MB_RT_PTR_ALIGN_OFFSET,
     MB_RT_STR_MIN,
     MB_RT_ITER_LOOP,
