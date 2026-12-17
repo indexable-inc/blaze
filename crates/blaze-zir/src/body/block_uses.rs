@@ -203,13 +203,13 @@ pub fn read_row(name: NameIdx, scope: ScopeId, own_item: bool, asked: Asked) -> 
     match asked {
         Asked::NoUses => None,
         Asked::Bound(answer) => {
-            Some(Node { a: name.0, b: scope.0, flags: BY_USES | own, ..Node::of(answer as u16) })
+            Some(Node { a: name.0, b: scope.0, flags: BY_USES | own, ..Node::of(answer.code()) })
         }
         Asked::Unbound => Some(Node {
             a: name.0,
             b: scope.0,
             flags: BY_USES | UNBOUND | own,
-            ..Node::of(ValueName::Nothing as u16)
+            ..Node::of(ValueName::Nothing.code())
         }),
     }
 }

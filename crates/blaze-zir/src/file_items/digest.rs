@@ -315,7 +315,7 @@ fn key_batch<C: Compress>(
                 scratch.push(1);
                 let source = bytes.get(item.range.to_usize()).unwrap_or_default();
                 let name = source.get(name.to_usize()).unwrap_or(source);
-                scratch.extend_from_slice(&(name.len() as u64).to_le_bytes());
+                scratch.extend_from_slice(&u64::try_from(name.len()).unwrap_or(u64::MAX).to_le_bytes());
                 scratch.extend_from_slice(name);
             }
             By::Head(_) => {
@@ -609,7 +609,7 @@ fn run(sink: &mut impl Sink, own: Own<'_>, by_bytes: bool, from: u32, to: u32, l
             sink.put(&u64::MAX.to_le_bytes());
             return;
         };
-        sink.put(&(bytes.len() as u64).to_le_bytes());
+        sink.put(&u64::try_from(bytes.len()).unwrap_or(u64::MAX).to_le_bytes());
         sink.put(bytes);
     } else {
         tokens(sink, own, from, to, limit);
@@ -633,7 +633,7 @@ fn tokens(sink: &mut impl Sink, own: Own<'_>, from: u32, to: u32, limit: u32) {
         return run(sink, own, true, from, to, limit);
     }
     sink.put(&[TOKENS]);
-    leb128(sink, count as u64);
+    leb128(sink, u64::try_from(count).unwrap_or(u64::MAX));
     let kind_at = |at: usize| {
         let &word = words.get(at)?;
         crate::body::valid_word(word).then(|| parser::word_kind(word))
@@ -655,7 +655,7 @@ fn tokens(sink: &mut impl Sink, own: Own<'_>, from: u32, to: u32, limit: u32) {
         });
         sink.put(&(u16::from(kind) | u16::from(joined) << 15).to_le_bytes());
         if !kind.is_punct() {
-            leb128(sink, bytes.len() as u64);
+            leb128(sink, u64::try_from(bytes.len()).unwrap_or(u64::MAX));
             sink.put(bytes);
         }
     }

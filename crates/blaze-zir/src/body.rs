@@ -73,6 +73,18 @@ pub enum ValueName {
 }
 
 impl ValueName {
+    const fn code(self) -> u16 {
+        match self {
+            Self::Nothing => 0,
+            Self::Const => 1,
+            Self::UnitStruct => 2,
+            Self::UnitVariant => 3,
+            Self::Static => 4,
+            Self::TupleCtor => 5,
+            Self::Need => 6,
+        }
+    }
+
     /// A path pattern: the name is matched against, never bound.
     pub fn is_path(self) -> bool {
         matches!(self, ValueName::Const | ValueName::UnitStruct | ValueName::UnitVariant)

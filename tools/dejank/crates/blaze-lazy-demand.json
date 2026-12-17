@@ -57,6 +57,7 @@
     "Wave-3 H178 (#4060) hardened blaze-lazy-demand against hostile Rust source and degenerate/cyclic demand graphs with zero remaining P0/P1s.",
     "H227 source review only. File offsets are confined to source slicing. Attribute recursion already has a 64-level budget.",
     "H251 static audit found no workspace signature drift or listed Stage-0 constructs. StreamingCoordinator now rejects edges with missing producers or consumers before scheduling. Extended regression coverage for both endpoints. No compilation or test execution.",
-    "H299 static review passed all six safe-by-default rules. Dense graph storage follows materialized input rows. Attribute recursion retains its 64-level budget. Checked blaze-own vector APIs, no_std imports and unchanged public signatures. No compilation or tests."
+    "H299 static review passed all six safe-by-default rules. Dense graph storage follows materialized input rows. Attribute recursion retains its 64-level budget. Checked blaze-own vector APIs, no_std imports and unchanged public signatures. No compilation or tests.",
+    "H336 static audit found zero production as casts in src/lib.rs for blaze::blaze_edition_as_cast = Deny readiness. Production matches are nine occurrences in comments and two keyword string literals. No source changes, compilation or tests."
   ]
 }

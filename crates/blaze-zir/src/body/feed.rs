@@ -551,10 +551,10 @@ impl<'z> ZirFeed<'z, '_> {
         }
         let inst = self.at;
         self.at = self.at.checked_add(1)?;
-        let tag = *self.zir.tags.get(inst)?;
+        let tag = ZirTag::from_byte(*self.zir.tags.get(inst)?);
         let data = *self.zir.data.get(inst)?;
         let span = *self.zir.inst_tokens.get(inst)?;
-        if tag == ZirTag::MacroCall as u8 {
+        if tag == Some(ZirTag::MacroCall) {
             let call = self.zir.macro_call(ZirInst(u32::try_from(inst).ok()?))?;
             let kind = match call.place {
                 MacroPlace::Attribute | MacroPlace::Derive => SyntaxKind::ATTR,
@@ -587,7 +587,7 @@ impl<'z> ZirFeed<'z, '_> {
         } else {
             let end = inst.checked_add(usize::try_from(data >> 32).ok()?)?;
             if end < self.at || end > self.end { return None; }
-            if tag == ZirTag::LazyBody as u8 {
+            if tag == Some(ZirTag::LazyBody) {
                 self.at = end;
                 let mut tokens = self.tokens(span)?;
                 if self.mode == Mode::Signature || *self.zir.inst_item.get(inst)? != self.item {
@@ -657,9 +657,10 @@ fn valid_item_events(zir: ZirView<'_>, start: usize, end: usize, ends: &mut Vec<
             return false;
         }
         at += 1;
-        if tag == ZirTag::MacroCall as u8 {
+        let tag = ZirTag::from_byte(tag);
+        if tag == Some(ZirTag::MacroCall) {
             token = tokens.end;
-        } else if tag == ZirTag::Token as u8 {
+        } else if tag == Some(ZirTag::Token) {
             token = tokens.end;
             if data & FLOAT_SPLIT != 0 {
                 for _ in 0..if data & ENDS_IN_DOT != 0 { 1 } else { 2 } {
@@ -674,7 +675,7 @@ fn valid_item_events(zir: ZirView<'_>, start: usize, end: usize, ends: &mut Vec<
                 return false;
             };
             let Some(kind) = instruction_kind(data) else { return false };
-            if tag == ZirTag::LazyBody as u8 || (kind == SyntaxKind::TOKEN_TREE && close == at) {
+            if tag == Some(ZirTag::LazyBody) || (kind == SyntaxKind::TOKEN_TREE && close == at) {
                 token = tokens.end;
                 at = close;
             } else {
@@ -707,7 +708,7 @@ fn feed_zir_item(
         return;
     }
     // The root extent also includes any tokens after a nested body range.
-    let size = if zir.tags.get(start) == Some(&(ZirTag::MacroCall as u8)) {
+    let size = if zir.tags.get(start).copied().and_then(ZirTag::from_byte) == Some(ZirTag::MacroCall) {
         Some(1)
     } else {
         zir.data.get(start).and_then(|&data| usize::try_from(data >> 32).ok())

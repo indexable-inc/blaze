@@ -1,6 +1,7 @@
 //! Parser events hidden under an opaque macro or attribute instruction. The outer
 //! instruction owns the token span. The events keep only kinds and token counts.
 
+use crate::syntax::wide;
 use blaze_own::{Alloc, cap::Vec};
 use parser::{Step, SyntaxKind};
 
@@ -41,9 +42,9 @@ impl OpaqueEvent {
 
     pub(crate) fn encode(step: &Step<'_>) -> u32 {
         match *step {
-            Step::Enter { kind } => u32::from(kind as u16),
+            Step::Enter { kind } => u32::from(u16::from(kind)),
             Step::Token { kind, n_input_tokens } => {
-                (1 << 24) | (u32::from(n_input_tokens) << 16) | u32::from(kind as u16)
+                (1 << 24) | (u32::from(n_input_tokens) << 16) | u32::from(u16::from(kind))
             }
             Step::Exit => 2 << 24,
             Step::FloatSplit { ends_in_dot } => (3 << 24) | u32::from(ends_in_dot),
@@ -55,10 +56,10 @@ impl OpaqueEvent {
         let [lo, hi, width, _] = word.to_le_bytes();
         let kind = u16::from_le_bytes([lo, hi]);
         match word >> 24 {
-            0 if word == u32::from(kind) && kind < SyntaxKind::__LAST as u16 => {
+            0 if word == u32::from(kind) && kind < u16::from(SyntaxKind::__LAST) => {
                 Some(Self::Enter(SyntaxKind::from(kind)))
             }
-            1 if kind < SyntaxKind::__LAST as u16 && width != 0 => {
+            1 if kind < u16::from(SyntaxKind::__LAST) && width != 0 => {
                 Some(Self::Token(SyntaxKind::from(kind), width))
             }
             2 if word == 2 << 24 => Some(Self::Exit),
@@ -97,7 +98,7 @@ pub(crate) fn valid(events: &[u32], tokens: &[u32]) -> bool {
             OpaqueEvent::Error => continue,
         };
         let Some(next_depth) = depth.checked_sub(closes) else { return false };
-        let Some(next) = at.checked_add(consumes as usize).filter(|&next| next <= tokens.len())
+        let Some(next) = at.checked_add(wide(consumes)).filter(|&next| next <= tokens.len())
         else {
             return false;
         };

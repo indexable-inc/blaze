@@ -48,6 +48,7 @@
     "Wave-3 H178 (#4060) eliminated remaining encoding expect paths and hardened corrupt-profile capacity/length/allocation checks in blaze-bpg2.",
     "H227 static audit confirmed exact length and digest checks before decode reservations, checked sizing from existing tables, linear row walks, sort-based coalescing and binary-search layout queries.",
     "H251 static audit matched blaze-blake3 hashing, blaze-code Symbol, blaze-lir body, block and builder APIs, and blaze-own vectors and guards against origin/main. No listed Stage-0 constructs or new issues found in record bounds, saturating merges or equal-hit tie breaking.",
-    "H299 safe-by-default source audit found no production violations. Checked record lengths bound row reads and fallible reservations. Iterative coalescing uses total key order. Production code has no panic sites, unchecked indexing, lossy casts, unordered output, finite-enum catchalls or listed Stage-0 traps. The no_std crate already forbids unsafe code. No source changes, compilation or tests."
+    "H299 safe-by-default source audit found no production violations. Checked record lengths bound row reads and fallible reservations. Iterative coalescing uses total key order. Production code has no panic sites, unchecked indexing, lossy casts, unordered output, finite-enum catchalls or listed Stage-0 traps. The no_std crate already forbids unsafe code. No source changes, compilation or tests.",
+    "H336 static audit found zero production as casts in src/lib.rs for blaze::blaze_edition_as_cast = Deny readiness. No standalone as tokens occur in the source. No source changes, compilation or tests."
   ]
 }

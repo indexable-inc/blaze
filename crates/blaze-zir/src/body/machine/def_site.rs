@@ -67,7 +67,7 @@ impl<'t, 's> Machine<'t, '_, '_, 's> {
     /// Exclude the optional trailing semicolon and, for a written rules macro,
     /// the outer delimiters. Generated definitions use token coordinates.
     pub(super) fn macro_body(&self, name: Range, item: Range, macro2: bool) -> Option<MacroBody> {
-        let raw = self.text().get(name.end as usize..item.end as usize)?;
+        let raw = self.text().get(u32_to_usize(name.end)..u32_to_usize(item.end))?;
         let trimmed = raw.trim_start();
         let start = name.end.checked_add(u32::try_from(raw.len().checked_sub(trimmed.len())?).ok()?)?;
         let trimmed = trimmed.trim_end();
@@ -76,7 +76,7 @@ impl<'t, 's> Machine<'t, '_, '_, 's> {
         if body.is_empty() {
             return None;
         }
-        if end as usize > self.text.len() {
+        if u32_to_usize(end) > self.text.len() {
             let words = &self.buffers.0.words;
             let first = words.partition_point(|w| w.text.start < start);
             let past = words.partition_point(|w| w.text.start < end);
@@ -174,8 +174,8 @@ impl<'t, 's> Machine<'t, '_, '_, 's> {
 
     /// The name `name`'s hash and its local hygiene.
     fn hash_and_hygiene(&self, name: NameIdx) -> Option<(u64, u64)> {
-        let hash = *self.out.buffers.0.names.get(name.0 as usize)?;
-        let range = self.out.buffers.0.name_ranges.get(name.0 as usize)?;
+        let hash = *self.out.buffers.0.names.get(u32_to_usize(name.0))?;
+        let range = self.out.buffers.0.name_ranges.get(u32_to_usize(name.0))?;
         Some((hash, self.hygiene_at(range.start)))
     }
 
@@ -187,16 +187,16 @@ impl<'t, 's> Machine<'t, '_, '_, 's> {
             if at == NONE {
                 return None;
             }
-            if (at as usize) < below {
+            if u32_to_usize(at) < below {
                 break;
             }
-            let prev = self.buffers.0.locals.get(at as usize)?.prev;
+            let prev = self.buffers.0.locals.get(u32_to_usize(at))?.prev;
             if prev >= at {
                 return None;
             }
             at = prev;
         }
-        let local = self.buffers.0.locals.get(at as usize)?;
+        let local = self.buffers.0.locals.get(u32_to_usize(at))?;
         (at >= self.barrier).then_some(PatId(local.pat))
     }
 
@@ -218,7 +218,7 @@ impl<'t, 's> Machine<'t, '_, '_, 's> {
                 return None;
             }
             hygiene = site.outer;
-            below = below.min(site.locals as usize);
+            below = below.min(u32_to_usize(site.locals));
         }
         None
     }
@@ -242,7 +242,7 @@ impl<'t, 's> Machine<'t, '_, '_, 's> {
                 break;
             }
             hygiene = site.outer;
-            below = below.min(site.entries as usize);
+            below = below.min(u32_to_usize(site.entries));
         }
         Err(DiagKind::UndeclaredLabel)
     }

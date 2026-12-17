@@ -38,6 +38,7 @@
     "Wave-3 H178 (#4060) eliminated unchecked indexing, overflow, and unbounded traversal risks on degenerate ExtTSP CFGs in blaze-exttsp.",
     "H227 reserves only for valid calls and caps neighbor scratch by both vertex and canonical edge counts. Chains of at most 128 members and splits of at most eight bound repeated graph work.",
     "H251 static audit matched blaze-own allocation, cap::Vec and test heap calls against origin/main. No listed Stage-0 constructs or new issues found in edge coalescing, density products, chain bounds or deterministic join ordering.",
-    "H299 static review passed all six safe-by-default rules. Fallible reservations use checked function counts and valid edge counts. Graph walks are iterative, chain length is capped at 128 and integer density ties resolve by original index. Verified no_std and forbid(unsafe_code). No source changes, compilation or tests."
+    "H299 static review passed all six safe-by-default rules. Fallible reservations use checked function counts and valid edge counts. Graph walks are iterative, chain length is capped at 128 and integer density ties resolve by original index. Verified no_std and forbid(unsafe_code). No source changes, compilation or tests.",
+    "H336 static audit found zero production as casts in src/lib.rs for blaze::blaze_edition_as_cast = Deny readiness. The only code match is the Vec as CapVec import alias. Two more occurrences are in comments. No source changes, compilation or tests."
   ]
 }
