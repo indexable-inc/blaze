@@ -156,6 +156,13 @@
         "crates/blaze-launch/src/wire/cbor.rs",
         "crates/blaze-launch/src/wire/run.rs"
       ]
+    },
+    {
+      "lane": "H380",
+      "severity": "P1",
+      "summary": "Audit the exported test entry macro and launch errors.",
+      "mechanism": "Tests in src/tests/run_wire.rs and blaze-launcher/src/unix.rs use the two-argument blaze_test_entry! form with a caller-supplied reporter. Both forms resolve std::panic in the caller. Only the single-argument form emits unsafe guest FFI calls. Keeping these in the exported macro preserves the non-test no_std and forbid(unsafe_code) constraints. Public wire errors stay unchanged.",
+      "files": []
     }
   ],
   "open": [],

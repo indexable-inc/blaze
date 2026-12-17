@@ -34,8 +34,10 @@ pub(super) fn answer<'a>(
         let mut env = GuardedVec::new_in(alloc);
         for (key, value) in std::env::vars_os() {
             if matches!(key.to_str(), Some("HOST" | "TARGET")) || key.as_encoded_bytes().starts_with(b"CARGO_CFG_") {
-                let key = key.into_string().map_err(|_| "non-UTF-8 cfg name".to_owned())?;
-                let value = value.into_string().map_err(|_| format!("{key} is not UTF-8"))?;
+                let key = String::from_utf8(key.into_encoded_bytes())
+                    .map_err(|cause| format!("non-UTF-8 cfg name: {}", cause.utf8_error()))?;
+                let value = String::from_utf8(value.into_encoded_bytes())
+                    .map_err(|cause| format!("{key} is not UTF-8: {}", cause.utf8_error()))?;
                 env.push((key, value));
             }
         }

@@ -192,8 +192,9 @@ fn verify_existing_release_matches(src_dir: &Path, dst_dir: &Path) -> Result<(),
         detail,
     })?;
     // Read at most one byte past the staged manifest, even if the existing file grows.
-    let expected_len = u64::try_from(src_manifest.len()).map_err(|_| {
-        DriverError::ExistingReleaseMismatch { action: "representing staged manifest length" }
+    let expected_len = u64::try_from(src_manifest.len()).map_err(|cause| DriverError::Io {
+        action: "representing staged manifest length",
+        detail: io::Error::new(io::ErrorKind::InvalidData, cause),
     })?;
     if dst_manifest_meta.len() != expected_len {
         return Err(DriverError::ExistingReleaseMismatch {
