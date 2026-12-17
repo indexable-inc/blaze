@@ -203,7 +203,9 @@ pub(crate) fn lookup_digest(
     wanted: &Wanted<'_>,
     producer: &str,
 ) -> Result<Option<std::string::String>, std::string::String> {
-    let Some((record, identity)) = blaze_proc_macro::script_unit::module_of_native_inputs(
+    use blaze_proc_macro::script_unit::ModuleLookupError;
+    // Selection verifies the sidecar before probe_script can recheck the record.
+    let (record, identity) = match blaze_proc_macro::script_unit::module_of_native_inputs(
         store,
         wanted.package,
         wanted.version,
@@ -212,8 +214,13 @@ pub(crate) fn lookup_digest(
         blaze_proc_macro::script_unit::NativeInputs {
             files: wanted.files, build_deps: wanted.deps, producer,
         },
-    ).map_err(|error| std::format!("{error}"))? else {
-        return Ok(None);
+    ) {
+        Ok(Some(selected)) => selected,
+        Ok(None) => return Ok(None),
+        Err(ModuleLookupError::Identity { path, error })
+            if path.ends_with(blaze_proc_macro::include_reads::SIDECAR)
+                && crate::native_module_compile::stale_include(&error) => return Ok(None),
+        Err(error) => return Err(std::format!("{error}")),
     };
     crate::native_module_compile::probe_script(&record, &identity)
         .map_err(|error| std::format!("{error}"))
@@ -627,6 +634,17 @@ mod tests {
         std::fs::create_dir_all(&other).expect("other revision");
         std::fs::write(other.join("identity"), &identity).expect("other identity");
         assert_eq!(lookup(&wanted).expect("exact revision").as_deref(), Some(sha.as_str()));
+        // Native input selection verifies the sidecar before the binary probe.
+        let mut reads = blaze_proc_macro::include_reads::ReadSet::default();
+        reads.record(blaze_proc_macro::include_reads::Scope::Package, "candidate", None).expect("absent candidate");
+        reads.write_sidecar(&dir_a, |_| Ok(home.to_path_buf())).expect("publish inputs");
+        assert_eq!(lookup(&wanted).expect("still absent").as_deref(), Some(sha.as_str()));
+        std::fs::write(home.join("candidate"), b"new input").expect("create candidate");
+        assert_eq!(lookup(&wanted).expect("stale sidecar"), None);
+        let sidecar = dir_a.join(blaze_proc_macro::include_reads::SIDECAR);
+        std::fs::write(&sidecar, b"tampered").expect("damage seal");
+        assert!(lookup(&wanted).is_err(), "corrupt sidecar is not a miss");
+        std::fs::remove_file(sidecar).expect("restore legacy record");
         std::fs::write(dir_a.join("identity"), std::format!("{tagged}build-deps other\n")).expect("duplicate tag");
         assert!(lookup(&wanted).is_err(), "conflicting dependency identities");
 

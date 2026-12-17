@@ -518,10 +518,12 @@ mod with_sandbox {
                 Err(_) => continue,
             };
             let (key, module) = identity.with_id(|id| (crate_key(&module_key(id)), read_module(&modules, id)));
-            if let Err(error) = &module
-                && !matches!(error, ModuleError::Missing { .. })
-            {
-                return Err(MakeError::Module { krate: std::format!("{} {}", identity.package, identity.version), why: error.to_string() });
+            let module = module.map_err(|error| crate::macros::module_lookup_error(&modules, &identity, error));
+            match &module {
+                Ok(_) | Err(ModuleError::Missing { .. }) => {}
+                Err(error) => {
+                    return Err(MakeError::Module { krate: std::format!("{} {}", identity.package, identity.version), why: error.to_string() });
+                }
             }
             procs.add_crate_from_store(&modules, key, &identity.package, &identity.version, module);
             if check_elision {

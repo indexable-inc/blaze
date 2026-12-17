@@ -50,6 +50,7 @@ use blaze_manifest::lock::{Checksum, Lock, LockId, LockSource};
 use blaze_mem::{Arena, Frame, Tag};
 use blaze_own::arc::Weak as OwnWeak;
 use blaze_own::{Alloc, Arc as OwnArc, Bump, Erased, SharedAlloc, Vec as OwnVec};
+use blaze_proc_macro::include_reads::{ReadSet, Scope as ReadScope};
 use blaze_proc_macro::module::{Exported, NATIVE_MODULE_FILE, sha256_hex};
 use blaze_proc_macro::script::ScriptRuntime;
 use blaze_proc_macro::script_sandbox::{ScriptRoot, Tree, dir_tree, mem_tree_with_submodules};
@@ -2524,17 +2525,167 @@ enum CrateOrigin<'a> {
     Toolchain { view: PackView<'a>, prefix: &'a str },
 }
 
-fn is_safe_checkout_rel(rel: &str) -> bool {
-    !rel.is_empty()
-        && !rel.starts_with('/')
-        && !rel.contains('\\')
-        && !rel.split('/').any(|seg| seg == "..")
+/// Match the sidecar verifier's no-follow walk before handing bytes to the compiler.
+#[cfg(unix)]
+#[expect(unsafe_code, reason = "transfer the owned openat descriptor to std::fs::File")]
+fn read_native_input(full: &Path) -> std::io::Result<std::vec::Vec<u8>> {
+    use blaze_sys::posix::io::{OpenFlags, openat};
+    use std::io::{Error, ErrorKind, Read};
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    let mut file = fs::File::open("/")?;
+    let mut parts = full.strip_prefix("/").map_err(|e| Error::new(ErrorKind::InvalidData, e))?
+        .components().peekable();
+    while let Some(part) = parts.next() {
+        let std::path::Component::Normal(name) = part else {
+            return Err(Error::new(ErrorKind::InvalidData, "invalid native input component"));
+        };
+        let name = std::ffi::CString::new(name.as_bytes())?;
+        let flags = OpenFlags::READ | OpenFlags::NO_FOLLOW | OpenFlags::CLOSE_ON_EXEC | OpenFlags::NONBLOCK;
+        let flags = if parts.peek().is_some() { flags | OpenFlags::DIRECTORY } else { flags };
+        let fd = openat(blaze_sys::Fd::new(file.as_raw_fd()), blaze_sys::Path::new(&name), flags, 0)
+            .map_err(|errno| Error::from_raw_os_error(i32::from(errno.raw())))?;
+        // SAFETY: into_raw transfers ownership of this newly opened descriptor exactly once.
+        file = unsafe { fs::File::from_raw_fd(fd.into_raw()) };
+    }
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(Error::new(ErrorKind::InvalidData, "expected regular native input"));
+    }
+    let mut bytes = std::vec::Vec::new();
+    file.take(meta.len().saturating_add(1)).read_to_end(&mut bytes)?;
+    if u64::try_from(bytes.len()) != Ok(meta.len()) {
+        return Err(Error::new(ErrorKind::InvalidData, "native input changed size while reading"));
+    }
+    Ok(bytes)
+}
+
+/// One set per compilation, seeded by the script walk. Pack and toolchain
+/// bytes are pinned separately and have no local directory to re-open.
+struct NativeReads {
+    package: Option<PathBuf>,
+    workspace: PathBuf,
+    external: OnceLock<PathBuf>,
+    set: BlazeLock<ReadSet>,
+    // SourceTexts returns Option, so keep the first failure across all epochs.
+    failure: OnceLock<std::string::String>,
+}
+
+impl NativeReads {
+    fn new(package: Option<PathBuf>, workspace: PathBuf, seed: ReadSet) -> Result<Self, SelfCompileError> {
+        let canonical = |dir: PathBuf| dir.canonicalize().map_err(|e| {
+            SelfCompileError::StoreError(std::format!("native include root {}: {e}", dir.display()))
+        });
+        Ok(Self {
+            package: package.map(canonical).transpose()?,
+            workspace: canonical(workspace)?,
+            external: OnceLock::new(),
+            set: BlazeLock::new("native_compile.include_reads", seed),
+            failure: OnceLock::new(),
+        })
+    }
+
+    /// Choose the deepest common parent before workers race to read sibling dependencies.
+    fn bind_external<'a>(&self, dirs: impl IntoIterator<Item = &'a Path>) -> Result<(), SelfCompileError> {
+        let mut common: Option<&Path> = None;
+        for dir in dirs {
+            if dir.starts_with(&self.workspace) || self.package.as_ref().is_some_and(|pkg| dir.starts_with(pkg)) {
+                continue;
+            }
+            let parent = dir.parent().ok_or_else(|| {
+                SelfCompileError::StoreError(std::format!("external package has no parent: {}", dir.display()))
+            })?;
+            let previous = common.unwrap_or(parent);
+            common = Some(previous.ancestors().find(|root| parent.starts_with(root) && root.parent().is_some())
+                .ok_or_else(|| SelfCompileError::StoreError(std::format!(
+                    "no shared non-volume include root for {} and {}", previous.display(), parent.display()
+                )))?);
+        }
+        if let Some(root) = common {
+            self.external.set(root.to_path_buf()).map_err(|_| {
+                SelfCompileError::StoreError("external include root already bound".into())
+            })?;
+        }
+        Ok(())
+    }
+
+    fn read(&self, dir: &Path, rel: &str) -> Option<std::vec::Vec<u8>> {
+        match self.try_read(dir, rel) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                self.failure.get_or_init(|| std::format!("native include {}/{rel}: {error}", dir.display()));
+                None
+            }
+        }
+    }
+
+    fn try_read(&self, dir: &Path, rel: &str) -> std::io::Result<Option<std::vec::Vec<u8>>> {
+        use std::io::{Error, ErrorKind};
+        if !blaze_expand::is_root_relative(rel) || rel.contains(['\0', ':']) {
+            return Err(Error::new(ErrorKind::InvalidData, "invalid native input path"));
+        }
+        let full = dir.join(rel);
+        let (scope, path) = if let Some(Ok(path)) = self.package.as_ref().map(|pkg| full.strip_prefix(pkg)) {
+            (ReadScope::Package, path)
+        } else if let Ok(path) = full.strip_prefix(&self.workspace) {
+            (ReadScope::Workspace, path)
+        } else {
+            // Keep the dependency name in the portable path, even when two
+            // external packages both read e.g. src/lib.rs.
+            let root = self.external.get().ok_or_else(|| Error::new(ErrorKind::InvalidData, "missing external root"))?;
+            (ReadScope::External, full.strip_prefix(root).map_err(|e| Error::new(ErrorKind::InvalidData, e))?)
+        };
+        let name = path.to_str().ok_or_else(|| Error::new(ErrorKind::InvalidData, "non-UTF-8 native input"))?;
+        #[cfg(windows)]
+        let normalized = name.replace('\\', "/");
+        #[cfg(windows)]
+        let name = normalized.as_str();
+        if !blaze_expand::is_root_relative(name) || name.contains(['\0', ':']) {
+            return Err(Error::new(ErrorKind::InvalidData, "non-canonical native input"));
+        }
+        #[cfg(unix)]
+        let input = read_native_input(&full);
+        #[cfg(not(unix))]
+        let input = fs::read(&full);
+        let bytes = match input {
+            Ok(bytes) => Some(bytes),
+            Err(error) if error.kind() == ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
+        let digest = bytes.as_deref().map(blaze_sha256::digest);
+        self.set.lock().record_digest(scope, name, digest)?;
+        Ok(bytes)
+    }
+
+    fn check_error(&self) -> Result<(), SelfCompileError> {
+        match self.failure.get() {
+            Some(message) => Err(SelfCompileError::StoreError(message.clone())),
+            None => Ok(()),
+        }
+    }
+
+    fn finish(&self) -> Result<std::vec::Vec<u8>, SelfCompileError> {
+        self.check_error()?;
+        let set = core::mem::take(&mut *self.set.lock());
+        set.sidecar_bytes(|scope| {
+            match scope {
+                ReadScope::Package => self.package.as_ref(),
+                ReadScope::Workspace => Some(&self.workspace),
+                ReadScope::External => self.external.get(),
+                ReadScope::Pack => None,
+            }.cloned().ok_or_else(|| std::io::Error::new(
+                std::io::ErrorKind::InvalidData, std::format!("missing native include root for {scope:?}"),
+            ))
+        }).map_err(|e| SelfCompileError::StoreError(std::format!("validating native includes: {e}")))
+    }
 }
 
 type CallerPackage = OnceLock<Option<Arc<blaze_proc_macro::sandbox::Package>>>;
 
 /// Shared across resolution and all native codegen workers for one compilation.
 struct FrozenNativeSources<'a, 'p> {
+    reads: &'a NativeReads,
     origins: &'a [CrateOrigin<'a>],
     packages: &'a [CallerPackage],
     env_facts: &'a [Option<EnvFacts<'a>>],
@@ -2544,10 +2695,14 @@ struct FrozenNativeSources<'a, 'p> {
     heap: &'static blaze_own::Heap,
 }
 
-fn read_pack_file<'a: 'w, 'w>(pack: &PackView<'a>, path: &str, frame: &'w Frame) -> Option<&'w [u8]> {
-    match pack.find_entry(path)?.read_in(frame).ok()? {
-        FileBytes::Borrowed(bytes) => Some(bytes),
-        FileBytes::Owned(bytes) => Some(frame.alloc_slice_copy(bytes.as_slice())),
+fn read_pack_file<'a: 'w, 'w>(pack: &PackView<'a>, path: &str, frame: &'w Frame, reads: &NativeReads) -> Option<&'w [u8]> {
+    match pack.find_entry(path)?.read_in(frame) {
+        Ok(FileBytes::Borrowed(bytes)) => Some(bytes),
+        Ok(FileBytes::Owned(bytes)) => Some(frame.alloc_slice_copy(bytes.as_slice())),
+        Err(error) => {
+            reads.failure.get_or_init(|| std::format!("reading native pack input {path}: {error:?}"));
+            None
+        }
     }
 }
 
@@ -2579,20 +2734,13 @@ where
         match origin {
             CrateOrigin::Virtual { root, text } => (path == *root).then_some(text.as_bytes()),
             CrateOrigin::Checkout { pkg_dir, prefix, workspace_member } => {
-                let full = if let Some(rel) = path.strip_prefix(*prefix) {
-                    if !is_safe_checkout_rel(rel) {
-                        return None;
-                    }
-                    pkg_dir.join(rel)
+                let bytes = if let Some(rel) = path.strip_prefix(*prefix) {
+                    self.shared.reads.read(pkg_dir, rel)
                 } else {
                     let member = workspace_member.as_ref()?;
                     let ws_rel = path.strip_prefix(member.ws_prefix)?;
-                    if !is_safe_checkout_rel(ws_rel) {
-                        return None;
-                    }
-                    member.ws_dir.join(ws_rel)
-                };
-                let bytes = std::fs::read(&full).ok()?;
+                    self.shared.reads.read(&member.ws_dir, ws_rel)
+                }?;
                 Some(self.frame.alloc_slice_copy(&bytes))
             }
             CrateOrigin::Pack { view, prefix, dir } => {
@@ -2602,9 +2750,11 @@ where
                 } else {
                     std::format!("{dir}/{rel}")
                 };
-                read_pack_file(view, &full_rel, self.frame)
+                read_pack_file(view, &full_rel, self.frame, self.shared.reads)
             }
-            CrateOrigin::Toolchain { view, prefix } => read_pack_file(view, path.strip_prefix(*prefix)?, self.frame),
+            CrateOrigin::Toolchain { view, prefix } => {
+                read_pack_file(view, path.strip_prefix(*prefix)?, self.frame, self.shared.reads)
+            }
         }
     }
 
@@ -2637,7 +2787,15 @@ where
                     } else {
                         continue;
                     };
-                    let Ok(fb) = entry.read_in(self.frame) else { return None };
+                    let fb = match entry.read_in(self.frame) {
+                        Ok(bytes) => bytes,
+                        Err(error) => {
+                            self.shared.reads.failure.get_or_init(|| {
+                                std::format!("reading native pack input {}: {error:?}", entry.path)
+                            });
+                            return None;
+                        }
+                    };
                     let slice = fb.as_slice();
                     let mut owned: OwnVec<u8, SharedAlloc<'static>> =
                         OwnVec::with_capacity_in(slice.len(), shared_alloc);
@@ -2732,6 +2890,7 @@ fn toolchain_env_facts<'a>(crate_name: &'a str, read_folder: &'a str) -> EnvFact
 /// (pre-verified `NamesRecord`/`ItemsRecord` proofs per Rule 74, zero-copy `mmap` expansion tables
 /// per Rule 51).
 struct FrozenKeptRecords<'a> {
+    reads: &'a NativeReads,
     /// One immutable file identity per (crate, file) throughout the walk and assembly,
     /// including across worker frame resets.
     outlines: &'a crate::front_load::SharedPackOutlines,
@@ -2798,7 +2957,16 @@ where
             return Some(text);
         }
         let pack = self.shared.tc_packs.get(krate).copied().flatten()?;
-        core::str::from_utf8(read_pack_file(&pack, path.as_str(), self.frame)?).ok()
+        let bytes = read_pack_file(&pack, path.as_str(), self.frame, self.shared.reads)?;
+        match core::str::from_utf8(bytes) {
+            Ok(text) => Some(text),
+            Err(error) => {
+                self.shared.reads.failure.get_or_init(|| {
+                    std::format!("invalid toolchain source {}: {error}", path.as_str())
+                });
+                None
+            }
+        }
     }
 
     fn shared_local_starts(&self, krate: usize) -> Option<&SharedLocalStarts> {
@@ -3320,7 +3488,7 @@ fn member_script_files_digest(
     pkg_id: LockId,
     unit_root: &str,
     unit_name: &str,
-) -> Result<Option<std::string::String>, SelfCompileError> {
+) -> Result<Option<(std::string::String, ReadSet)>, SelfCompileError> {
     let package = lock.packages.get(pkg_id.index()).ok_or_else(|| {
         SelfCompileError::Failed(std::format!("build script of {unit_name} has invalid lock package {pkg_id:?}"))
     })?;
@@ -3333,7 +3501,7 @@ fn member_script_files_digest(
     if !matches!(package.source, LockSource::Path) {
         return Err(SelfCompileError::Failed(std::format!("fetched build script of {unit_name} also has a checkout directory")));
     }
-    script_unit::script_files_digest(&checkout.path().join(dir), unit_root)
+    script_unit::script_files_digest_with_reads(&checkout.path().join(dir), unit_root)
         .map(Some)
         .map_err(|e| SelfCompileError::StoreError(std::format!("reading build script files of {unit_name}: {e}")))
 }
@@ -3398,10 +3566,22 @@ struct EnsuredScript {
     producer: std::string::String,
 }
 
+/// ReadSet::verify_with uses InvalidData for both staleness and malformed data.
+/// Only a digest/presence mismatch is recoverable by rebuilding the module.
+pub(crate) fn stale_include(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::InvalidData && error.to_string().starts_with("stale compile-time include ")
+}
+
 pub(crate) fn probe_script(record: &Path, identity: &str) -> Result<Option<std::string::String>, SelfCompileError> {
     let failure = |e| SelfCompileError::StoreError(std::format!("reading build-script record {}: {e}", record.display()));
     if !record.try_exists().map_err(failure)? {
         return Ok(None);
+    }
+    if let Err(error) = blaze_proc_macro::include_reads::verify_sidecar(record) {
+        if stale_include(&error) {
+            return Ok(None);
+        }
+        return Err(failure(error));
     }
     let held = fs::read_to_string(record.join("identity")).map_err(failure)?;
     if held != identity {
@@ -3503,10 +3683,10 @@ fn ensure_build_script_unit(
         Ok::<_, SelfCompileError>((files, deps))
     };
     let inputs = digest_inputs()?;
-    let (files_digest, deps_digest) = &inputs;
+    let (files, deps_digest) = &inputs;
     let fetched;
-    let root = match files_digest.as_deref() {
-        Some(hex) => ScriptRootSource::Checkout(hex),
+    let root = match files {
+        Some((hex, _)) => ScriptRootSource::Checkout(hex),
         None => {
             fetched = fetched_script_digest(lock, unit)?;
             ScriptRootSource::Fetched(fetched.as_str())
@@ -3545,7 +3725,9 @@ fn ensure_build_script_unit(
     };
     let mut compiled = false;
     let bin_sha256 = ensure_script_record(store, &identity, || {
-        let built = compile_unit_to_native(native, probes, slot, script_id, CompileMode::BuildScript, depth)?;
+        // Keep the original scan for revalidation after compilation, including absent candidates.
+        let seed = files.as_ref().map(|(_, reads)| reads.clone()).unwrap_or_default();
+        let built = compile_unit_to_native(native, probes, slot, script_id, CompileMode::BuildScript, depth, seed)?;
         validate()?;
         compiled = true;
         Ok(built)
@@ -3599,7 +3781,7 @@ fn ensure_script_record(
         || {
             let built = compile()?;
             let digest = sha256_hex(&built.bytes);
-            publish_build_script_module(store, &key, identity, &built.bytes, &digest, built.safety)
+            publish_build_script_module(store, &key, identity, &built.bytes, &digest, built.safety, &built.sidecar)
                 .map_err(|e| SelfCompileError::StoreError(std::format!("{e}")))?;
             Ok(digest)
         },
@@ -3698,7 +3880,7 @@ fn ensure_proc_macro_unit(
     let pm_key = blaze_proc_macro::hook::crate_key(&mod_key);
     let probe = || match blaze_proc_macro::module::read_module_by_key(
         store, mod_key.clone(), &identity.package, &identity.version,
-    ) {
+    ).map_err(|error| crate::macros::module_lookup_error(store, &identity, error)) {
         Ok(record) => Ok(Some(record)),
         Err(blaze_proc_macro::module::ModuleError::Missing { .. }) => Ok(None),
         Err(error) => Err(SelfCompileError::StoreError(std::format!("reading proc-macro dep {mod_key}: {error}"))),
@@ -3707,6 +3889,7 @@ fn ensure_proc_macro_unit(
         let probes = dep_probes.with_expected(frozen);
         let built = compile_unit_to_native(
             native, probes, crate::engine_status::SlotHandle::NONE, pm_id, CompileMode::ProcMacro, depth,
+            ReadSet::default(),
         )?;
         probes.verify_before_publish(cx, unit.name.as_str(), heap.alloc())?;
         for (&pkg_id, digest) in &checkout_digests {
@@ -3799,7 +3982,7 @@ pub(crate) fn compile_proc_macro(
                 "dependency probe requirements changed for proc-macro {}", identity.package
             )));
         }
-        let built = compile_unit_to_native(native, probes, slot, pm_id, CompileMode::ProcMacro, 0)?;
+        let built = compile_unit_to_native(native, probes, slot, pm_id, CompileMode::ProcMacro, 0, ReadSet::default())?;
         identity.with_id(|id| {
             let blaze_proc_macro::module::Source::Path { files_sha256 } = id.source else {
                 return Ok(());
@@ -3822,6 +4005,7 @@ impl CompiledNative {
         let digest = sha256_hex(&self.bytes);
         publish_proc_macro_module(
             store, key, identity, &self.bytes, &digest, &self.macros, PROC_MACRO_DECLS_GLOBAL, self.safety,
+            &self.sidecar,
         )
         .map_err(|e| SelfCompileError::StoreError(std::format!("{e}")))?;
         Ok(digest)
@@ -3830,6 +4014,7 @@ impl CompiledNative {
 
 struct CompiledNative {
     bytes: std::vec::Vec<u8>,
+    sidecar: std::vec::Vec<u8>,
     macros: std::vec::Vec<Exported>,
     safety: PublishedSafety,
 }
@@ -4219,7 +4404,7 @@ fn run_dep_build_script<'rows>(
         // This caller folds outputs into a native module without publishing checkout
         // read cells. Preserve ensure's edit-during-compilation check for path scripts.
         if matches!(lock.packages[unit.package.index()].source, LockSource::Path)
-            && script_files()?.as_deref() != Some(ensured.files_digest.as_str())
+            && script_files()?.as_ref().map(|(digest, _)| digest) != Some(&ensured.files_digest)
         {
             return Err(SelfCompileError::StoreError(std::format!(
                 "build-script inputs changed during evaluation of {}", unit.name.as_str()
@@ -4252,8 +4437,16 @@ fn compile_unit_to_native(
     root_unit: UnitId,
     mode: CompileMode,
     depth: u8,
+    seed: ReadSet,
 ) -> Result<CompiledNative, SelfCompileError> {
     let NativeCompile { cx, clock, store, graph, producers, heap, .. } = *native;
+    let root = graph.units.get(root_unit.index()).ok_or_else(|| {
+        SelfCompileError::Failed(std::format!("native root unit {} out of range", root_unit.0))
+    })?;
+    let workspace = native.checkout.path();
+    let package = native.members.iter().find(|(id, _, _)| *id == root.package)
+        .map(|(_, dir, _)| workspace.join(dir));
+    let reads = NativeReads::new(package, workspace.to_path_buf(), seed)?;
     let resolve_frame = Frame::with_reserve(64 << 20, Tag::Other)
         .map_err(|_| SelfCompileError::StoreError("failed to reserve native resolve frame".into()))?;
     let resolve_erased = Erased::new(&resolve_frame);
@@ -4406,6 +4599,7 @@ fn compile_unit_to_native(
     let mut packages = std::vec::Vec::new();
     let result = compile_unit_in(
         native,
+        &reads,
         dep_probes,
         slot,
         root_unit,
@@ -4425,7 +4619,11 @@ fn compile_unit_to_native(
         &infer_frame,
         &arena,
         bump,
-    )?;
+    );
+    // The source trait can only return None. Prefer the actual read failure to
+    // a downstream missing-module diagnostic, even if compilation failed.
+    reads.check_error()?;
+    let result = result?;
 
     if let Some(hook) = pm_hook.as_ref() {
         let _ = hook.keep_all();
@@ -4661,6 +4859,7 @@ impl NativeArtifact {
 #[expect(clippy::too_many_arguments, reason = "core native compile pipeline over graph, lock, checkout, unified sysroot, frames, and bump")]
 fn compile_unit_in<'a, 'tc: 'a>(
     native: &NativeCompile<'a>,
+    reads: &'a NativeReads,
     dep_probes: DepScriptProbes<'_>,
     slot: crate::engine_status::SlotHandle<'_>,
     root_unit: UnitId,
@@ -4681,7 +4880,7 @@ fn compile_unit_in<'a, 'tc: 'a>(
     arena: &'a Arena,
     bump: Bump<'a>,
 ) -> Result<CompiledNative, SelfCompileError> {
-    let NativeCompile { cx, clock, store, graph, lock, checkout, members, producers, heap } = *native;
+    let NativeCompile { cx, clock, store, graph, lock, members, producers, heap, .. } = *native;
     let alloc = bump.alloc();
     let host_triple = crate::graph::TRIPLE;
 
@@ -4827,10 +5026,13 @@ fn compile_unit_in<'a, 'tc: 'a>(
 
         let (prefix_str, origin, seen_root) =
             if let Some((_, dir, kind)) = members.iter().find(|(id, _, _)| *id == u.package) {
-                let pkg_dir = if dir.is_empty() {
-                    checkout.path().to_path_buf()
+                let pkg_dir = if uid == root_unit {
+                    reads.package.clone().ok_or_else(|| static_compile_err("missing native package root"))?
                 } else {
-                    checkout.path().join(dir)
+                    let path = reads.workspace.join(dir);
+                    path.canonicalize().map_err(|e| {
+                        SelfCompileError::StoreError(std::format!("resolving native package {}: {e}", path.display()))
+                    })?
                 };
                 let ws_prefix: &'a str = bump.alloc_str(&std::format!("/checkout/{pos}/"));
                 let (prefix, seen, workspace_member) = match kind {
@@ -4851,7 +5053,7 @@ fn compile_unit_in<'a, 'tc: 'a>(
                             prefix,
                             seen,
                             Some(WorkspaceMember {
-                                ws_dir: checkout.path().to_path_buf(),
+                                ws_dir: reads.workspace.clone(),
                                 ws_prefix,
                                 rel_dir,
                             }),
@@ -5036,8 +5238,13 @@ fn compile_unit_in<'a, 'tc: 'a>(
     live_slot.set_label(|dst| {
         let _ = write!(dst, "{module_name} · resolving");
     });
+    reads.bind_external(origins.iter().filter_map(|origin| match origin {
+        CrateOrigin::Checkout { pkg_dir, .. } => Some(pkg_dir.as_path()),
+        CrateOrigin::Virtual { .. } | CrateOrigin::Pack { .. } | CrateOrigin::Toolchain { .. } => None,
+    }))?;
     packages.resize_with(origins.len(), OnceLock::new);
     let frozen_sources: &'a FrozenNativeSources<'a, 'a> = frame.alloc(FrozenNativeSources {
+        reads,
         origins: origins.into_bump_slice(),
         packages: packages.as_slice(),
         env_facts: env_facts.into_bump_slice(),
@@ -5422,6 +5629,7 @@ fn compile_unit_in<'a, 'tc: 'a>(
         starts.push(SharedLocalStarts::new(heap.shared()));
     }
     let frozen_kept: &'a FrozenKeptRecords<'a> = frame.alloc(FrozenKeptRecords {
+        reads,
         outlines,
         starts: starts.as_slice(),
         names: kept_names.into_bump_slice(),
@@ -5526,7 +5734,7 @@ fn compile_unit_in<'a, 'tc: 'a>(
         heap,
     )?;
 
-    Ok(CompiledNative { bytes, macros: exported_macros, safety: published_safety })
+    Ok(CompiledNative { bytes, sidecar: reads.finish()?, macros: exported_macros, safety: published_safety })
 }
 
 /// Computes deterministic link order (reverse post-order DFS: every dependent crate strictly before
@@ -7746,7 +7954,6 @@ fn publish_staged_module(
     store: &Path,
     subdir: &str,
     key: &str,
-    marker_file: &'static str,
     files: &[(&'static str, &[u8], u32)],
 ) -> Result<(), PublishModuleError> {
     #[cfg(unix)]
@@ -7755,6 +7962,11 @@ fn publish_staged_module(
     let base = ensure_module_dir(store.join(subdir).join("modules"))?;
     let stage_root = ensure_module_dir(store.join(subdir).join(".stage"))?;
     let final_dir = base.join(key);
+    let publish_error = |source| PublishModuleError { op: PublishModuleOp::Publish(final_dir.clone()), source };
+    // Checking staleness and retiring the old generation must share one
+    // cross-process lock. The directory inode itself changes on replacement.
+    let lock_path = stage_root.join(std::format!("{key}.lock"));
+    let lock_error = |source| PublishModuleError { op: PublishModuleOp::Publish(lock_path.clone()), source };
     #[cfg(unix)]
     let sync_dir = |dir: &Path| {
         fs::File::open(dir).and_then(|file| file.sync_all())
@@ -7769,15 +7981,39 @@ fn publish_staged_module(
         }
         Ok(())
     };
+    let open_regular = |path: &Path, create: bool| -> std::io::Result<fs::File> {
+        let mut options = fs::OpenOptions::new();
+        options.read(true).write(create).create(create).truncate(false);
+        #[cfg(unix)]
+        {
+            use blaze_sys::posix::io::OpenFlags;
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.custom_flags(i32::try_from((OpenFlags::NO_FOLLOW | OpenFlags::NONBLOCK).bits())
+                .map_err(std::io::Error::other)?);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            options.custom_flags(blaze_sys::windows::fs::FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+        let file = options.open(path)?;
+        if !file.metadata()?.is_file() {
+            return Err(std::io::Error::other("expected a regular native module file"));
+        }
+        Ok(file)
+    };
     // A concurrently committed module wins only if it is the same artifact.
     // Reporting our own digest for another publisher's bytes would give the
     // task a result that the runner cannot reproduce.
     let verify_winner = || {
         for &(name, bytes, _) in files {
             let path = final_dir.join(name);
-            let held = fs::read(&path).map_err(|source| PublishModuleError {
-                op: PublishModuleOp::Publish(path.clone()), source,
-            })?;
+            use std::io::Read as _;
+            let mut held = std::vec::Vec::new();
+            let read_error = |source| PublishModuleError { op: PublishModuleOp::Publish(path.clone()), source };
+            let file = open_regular(&path, false).map_err(read_error)?;
+            let limit = u64::try_from(bytes.len()).map_err(|error| read_error(std::io::Error::other(error)))?;
+            file.take(limit.saturating_add(1)).read_to_end(&mut held).map_err(read_error)?;
             if held.as_slice() != bytes {
                 return Err(PublishModuleError {
                     op: PublishModuleOp::Publish(path),
@@ -7787,14 +8023,9 @@ fn publish_staged_module(
         }
         commit()
     };
-    if final_dir.join(marker_file).try_exists().map_err(|source| PublishModuleError {
-        op: PublishModuleOp::Publish(final_dir.clone()), source,
-    })? {
-        return verify_winner();
-    }
     // A crashed process can leave staging directories behind after its pid is reused.
     let mut retries = 16;
-    let stage = loop {
+    let transaction = loop {
         let seq = next_stage_seq();
         let stage = stage_root.join(std::format!("{key}.{}.{seq}", std::process::id()));
         match fs::create_dir(&stage) {
@@ -7803,8 +8034,13 @@ fn publish_staged_module(
             Err(source) => return Err(PublishModuleError { op: PublishModuleOp::CreateDir(stage), source }),
         }
     };
-    let prepare = || -> Result<(), PublishModuleError> {
+    let stage = transaction.join("new");
+    let mut cleanup_path = Some(transaction.as_path());
+    let mut publish = || -> Result<(), PublishModuleError> {
         use std::io::Write as _;
+        fs::create_dir(&stage).map_err(|source| PublishModuleError {
+            op: PublishModuleOp::CreateDir(stage.clone()), source,
+        })?;
         #[cfg(unix)]
         fs::set_permissions(&stage, fs::Permissions::from_mode(0o755))
             .map_err(|source| PublishModuleError { op: PublishModuleOp::Chmod("stage_dir"), source })?;
@@ -7819,30 +8055,92 @@ fn publish_staged_module(
         }
         #[cfg(unix)]
         sync_dir(&stage)?;
-        Ok(())
-    };
-    let cleanup = |error: PublishModuleError| {
-        fs::remove_dir_all(&stage).map_err(|cleanup| PublishModuleError {
-            op: PublishModuleOp::Publish(stage.clone()),
-            source: std::io::Error::new(cleanup.kind(), std::format!("{error}; staging cleanup failed: {cleanup}")),
-        })?;
-        Ok::<_, PublishModuleError>(error)
-    };
-    if let Err(error) = prepare() {
-        return Err(cleanup(error)?);
-    }
-    if let Err(source) = fs::rename(&stage, &final_dir) {
-        let error = cleanup(PublishModuleError { op: PublishModuleOp::Publish(final_dir.clone()), source })?;
-        if final_dir.join(marker_file).try_exists().map_err(|source| PublishModuleError {
-            op: PublishModuleOp::Publish(final_dir.clone()), source,
-        })? {
+        // Recheck after the potentially slow writes and before removing
+        // anything from the public namespace.
+        let writer = open_regular(&lock_path, true).map_err(lock_error)?;
+        writer.lock().map_err(lock_error)?;
+        let replace = match fs::symlink_metadata(&final_dir) {
+            Ok(meta) if !meta.is_dir() => {
+                return Err(publish_error(std::io::Error::other("expected a native module directory")));
+            }
+            Ok(_) => match blaze_proc_macro::include_reads::verify_sidecar(&final_dir) {
+                Ok(()) => return verify_winner(),
+                Err(error) if stale_include(&error) => true,
+                Err(error) => return Err(publish_error(error)),
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => return Err(publish_error(error)),
+        };
+        blaze_proc_macro::include_reads::verify_sidecar(&stage).map_err(publish_error)?;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let install = || -> std::io::Result<()> {
+            use blaze_sys::posix::io::CWD;
+            use blaze_sys::posix::proc::{RenameFlags, rename_at_ex};
+            use std::os::unix::ffi::OsStrExt as _;
+            let from = std::ffi::CString::new(stage.as_os_str().as_bytes())?;
+            let to = std::ffi::CString::new(final_dir.as_os_str().as_bytes())?;
+            let flags = if replace { RenameFlags::SWAP } else { RenameFlags::EXCL };
+            rename_at_ex(CWD, blaze_sys::Path::new(&from), CWD, blaze_sys::Path::new(&to), flags)
+                .map_err(|error| std::io::Error::from_raw_os_error(i32::from(error.raw())))
+        };
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let install = || {
+            if replace {
+                return Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "atomic module swap unavailable"));
+            }
+            fs::rename(&stage, &final_dir)
+        };
+        if let Err(error) = install() {
+            if replace || error.kind() != std::io::ErrorKind::AlreadyExists {
+                return Err(publish_error(error));
+            }
+            if !fs::symlink_metadata(&final_dir).map_err(publish_error)?.is_dir() {
+                return Err(publish_error(error));
+            }
+            blaze_proc_macro::include_reads::verify_sidecar(&final_dir).map_err(publish_error)?;
             return verify_winner();
         }
-        return Err(error);
+        if replace {
+            // The exchange leaves the displaced directory at stage. Never
+            // discard an unexpected generation, even if rollback fails.
+            let displaced = fs::symlink_metadata(&stage).and_then(|meta| {
+                if !meta.is_dir() {
+                    return Err(std::io::Error::other("displaced module is not a directory"));
+                }
+                blaze_proc_macro::include_reads::verify_sidecar(&stage)
+            });
+            let conflict = match displaced {
+                Err(error) if stale_include(&error) => None,
+                Err(error) => Some(error),
+                Ok(()) => Some(std::io::Error::other("displaced module is no longer stale")),
+            };
+            if let Some(error) = conflict {
+                if let Err(rollback) = install() {
+                    cleanup_path = None;
+                    return Err(publish_error(std::io::Error::other(std::format!(
+                        "{error}; rollback failed: {rollback}; preserved {}", stage.display()
+                    ))));
+                }
+                return Err(publish_error(error));
+            }
+        }
+        #[cfg(unix)]
+        sync_dir(&transaction)?;
+        commit()
+    };
+    let result = publish();
+    let Some(path) = cleanup_path else { return result };
+    if let Err(cleanup) = fs::remove_dir_all(path) {
+        let source = match result {
+            Ok(()) => cleanup,
+            Err(error) => std::io::Error::new(cleanup.kind(), std::format!("{error}; staging cleanup failed: {cleanup}")),
+        };
+        return Err(PublishModuleError { op: PublishModuleOp::Publish(transaction), source });
     }
+    result?;
     #[cfg(unix)]
     sync_dir(&stage_root)?;
-    commit()
+    Ok(())
 }
 
 fn publish_build_script_module(
@@ -7852,6 +8150,7 @@ fn publish_build_script_module(
     bin_bytes: &[u8],
     bin_sha256: &str,
     safety: PublishedSafety,
+    sidecar: &[u8],
 ) -> Result<(), PublishModuleError> {
     let digest_line = std::format!("{bin_sha256}\n");
     let safety_line = safety.format_marker();
@@ -7859,8 +8158,8 @@ fn publish_build_script_module(
         store,
         "build-script",
         key,
-        "bin-sha256",
         &[
+            (blaze_proc_macro::include_reads::SIDECAR, sidecar, 0o644),
             ("identity", identity.as_bytes(), 0o644),
             ("script.bin", bin_bytes, 0o755),
             ("bin-sha256", digest_line.as_bytes(), 0o644),
@@ -7879,6 +8178,7 @@ fn publish_proc_macro_module(
     macros: &[Exported],
     decls_global: &str,
     safety: PublishedSafety,
+    sidecar: &[u8],
 ) -> Result<(), PublishModuleError> {
     let mut macros_text = std::string::String::new();
     for m in macros {
@@ -7906,8 +8206,8 @@ fn publish_proc_macro_module(
         store,
         "proc-macro",
         key,
-        "module-sha256",
         &[
+            (blaze_proc_macro::include_reads::SIDECAR, sidecar, 0o644),
             ("identity", identity.as_bytes(), 0o644),
             (NATIVE_MODULE_FILE, dylib_bytes, 0o755),
             ("module-sha256", digest_line.as_bytes(), 0o644),
@@ -7970,6 +8270,7 @@ mod tests {
         for (id, bytes) in [(&first, b"one"), (&second, b"two")] {
             let digest = ensure_script_record(store.path(), id, || Ok(CompiledNative {
                 bytes: bytes.to_vec(),
+                sidecar: super::ReadSet::default().sidecar_bytes(|_| unreachable!()).expect("empty read set"),
                 macros: std::vec::Vec::new(),
                 safety: PublishedSafety::NativeFfi,
             })).expect("publish distinct script");
@@ -8773,6 +9074,99 @@ mod tests {
         );
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn native_includes_republish_only_stale_script_records() {
+        use super::{SelfCompileError, probe_script, publish_build_script_module, sha256_hex};
+        use blaze_proc_macro::include_reads::{ReadSet, SIDECAR, Scope, verify_sidecar};
+        use std::fs;
+
+        let store = blaze_core::temp::TempDir::for_test("blaze-script-includes-");
+        let root = store.path();
+        let identity = "include test";
+        let key = sha256_hex(identity.as_bytes());
+        let record = root.join("build-script/modules").join(&key);
+        let probe = || probe_script(&record, identity);
+        let snapshot = || {
+            let mut reads = ReadSet::default();
+            for name in ["data", "optional"] {
+                let _ = reads.capture(Scope::Package, name, |_, path| match fs::read(root.join(path)) {
+                    Ok(bytes) => Ok(Some(bytes)),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                    Err(e) => Err(e),
+                }).expect("capture positive and negative reads");
+            }
+            reads.sidecar_bytes(|_| Ok(root.to_path_buf())).expect("verified sidecar")
+        };
+        let publish = |binary: &[u8], sidecar: &[u8]| {
+            publish_build_script_module(
+                root, &key, identity, binary, &sha256_hex(binary), PublishedSafety::NativeFfi, sidecar,
+            )
+        };
+        fs::write(root.join("data"), "original").expect("write include");
+        let first = snapshot();
+        publish(b"first", &first).expect("publish");
+        assert_eq!(fs::read(record.join(SIDECAR)).expect("published sidecar"), first);
+        verify_sidecar(&record).expect("unchanged");
+        assert_eq!(probe().expect("hit"), Some(sha256_hex(b"first")));
+        publish(b"conflicting", &first).expect_err("fresh content cannot be replaced");
+
+        fs::write(root.join("data"), "changed").expect("edit include");
+        assert_eq!(probe().expect("changed include"), None);
+        publish(b"outdated", &first).expect_err("reject edits before commit");
+        let second = snapshot();
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| publish(b"second", &second).expect("replace stale or verify winner"));
+            }
+        });
+        assert_eq!(probe().expect("replacement"), Some(sha256_hex(b"second")));
+        fs::write(root.join("optional"), "created").expect("create absent include");
+        assert_eq!(probe().expect("appeared include"), None);
+        let third = snapshot();
+        publish(b"third", &third).expect("replace after appearance");
+        assert_eq!(probe().expect("replacement"), Some(sha256_hex(b"third")));
+
+        fs::write(record.join(SIDECAR), b"tampered").expect("damage sidecar");
+        assert!(matches!(probe(), Err(SelfCompileError::StoreError(_))));
+        publish(b"third", &third).expect_err("corruption must not be retired");
+        assert_eq!(fs::read(record.join(SIDECAR)).expect("unchanged damage"), b"tampered");
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn proc_macro_replaces_stale_reads_but_refuses_a_linked_sidecar() {
+        use blaze_proc_macro::include_reads::SIDECAR;
+        use blaze_proc_macro::module::{ModuleError, read_module_by_key};
+        use std::fs;
+
+        let store = blaze_core::temp::TempDir::for_test("blaze-macro-includes-");
+        let dir = store.path().canonicalize().expect("canonical store");
+        let key = super::sha256_hex(b"identity");
+        let lookup = || read_module_by_key(&dir, key.clone(), "demo", "1");
+        let publish = |bytes: &[u8], expected: Option<&[u8]>| {
+            let reads = super::NativeReads::new(None, dir.clone(), super::ReadSet::default()).expect("roots");
+            assert_eq!(reads.read(&dir, "input").as_deref(), expected);
+            super::publish_proc_macro_module(
+                &dir, &key, "identity", bytes, &super::sha256_hex(bytes), &[], "decls",
+                PublishedSafety::NativeFfi, &reads.finish().expect("validated reads"),
+            )
+        };
+        publish(b"first", None).expect("publish");
+        assert_eq!(lookup().expect("hit").wasm_sha256, super::sha256_hex(b"first"));
+        fs::write(dir.join("input"), b"new").expect("create input");
+        assert!(matches!(lookup(), Err(ModuleError::Io { error, .. }) if super::stale_include(&error)));
+        publish(b"second", Some(b"new")).expect("replace stale module");
+        assert_eq!(lookup().expect("fresh hit").wasm_sha256, super::sha256_hex(b"second"));
+
+        let sidecar = dir.join("proc-macro/modules").join(&key).join(SIDECAR);
+        let saved = dir.join("saved");
+        fs::rename(&sidecar, &saved).expect("save valid sidecar");
+        std::os::unix::fs::symlink(saved, &sidecar).expect("link sidecar");
+        assert!(matches!(lookup(), Err(ModuleError::Io { error, .. }) if !super::stale_include(&error)));
+        publish(b"second", Some(b"new")).expect_err("linked sidecar is fatal");
+    }
+
     #[test]
     fn build_script_module_cache_isolates_distinct_scripts_producers() {
         use super::{probe_script, publish_build_script_module, script_identity, sha256_hex};
@@ -8802,6 +9196,8 @@ mod tests {
             let digest = sha256_hex(bytes);
             publish_build_script_module(
                 store.path(), &sha256_hex(text.as_bytes()), text, bytes, &digest, PublishedSafety::NativeFfi,
+                &blaze_proc_macro::include_reads::ReadSet::default()
+                    .sidecar_bytes(|_| unreachable!("no reads")).expect("empty sidecar"),
             ).expect("publish");
             digest
         };
@@ -8902,9 +9298,11 @@ mod tests {
         let solved = [blaze_scope::items_record::CurrentFile::from_outline(
             0, file.text, &file.outline, bump,
         ).expect("freeze script")];
+        let reads = super::NativeReads::new(None, std::env::temp_dir(), super::ReadSet::default()).expect("temp root");
         for (files, expected_outlines) in [(solved.as_slice(), 0), (&[][..], 1)] {
             let outlines = crate::front_load::SharedPackOutlines::new(heap);
             let frozen = FrozenKeptRecords {
+                reads: &reads,
                 outlines: &outlines, starts: &[SharedLocalStarts::new(heap.shared())],
                 names: &[names_bytes], items: &[items_bytes],
                 names_proofs: &[names_proof], items_proofs: &[items_proof], proc_macros: &[false],
@@ -10152,5 +10550,80 @@ checksum = \"0000000000000000000000000000000000000000000000000000000000000005\"\
         bstd::test::assert_eq!(cmd3.pointed(call_site_key_2), Some(content_key));
 
         assert_eq!(super::has_cached_toolchain_code_on_disk(tmp_dir.path()), [false; 2]);
+    }
+
+    #[test]
+    fn native_reads_merge_script_candidates_and_distinguish_sibling_inputs() {
+        use super::{NativeReads, ReadScope, ReadSet};
+        use std::fs;
+
+        let temp = blaze_core::temp::TempDir::for_test("blaze-native-reads-");
+        let base = temp.path().canonicalize().expect("canonical temp");
+        let ws = base.join("workspace");
+        let pkg = ws.join("script");
+        let dep = ws.join("dep");
+        let external = base.join("vendor/one/dep");
+        let sibling = base.join("vendor/two/dep");
+        for dir in [&pkg, &dep, &external, &sibling] {
+            fs::create_dir_all(dir).expect("package");
+        }
+        fs::write(pkg.join("Cargo.toml"), "[package]\nname = 'script'\n").expect("manifest");
+        fs::write(pkg.join("build.rs"), r#"include_str!("candidate");"#).expect("script");
+        fs::write(pkg.join("data"), b"own").expect("package input");
+        fs::write(external.join("data"), b"external").expect("external input");
+        let (_, seed) = super::script_unit::script_files_digest_with_reads(&pkg, "build.rs").expect("scan");
+        let reads = NativeReads::new(Some(pkg.clone()), ws.clone(), seed).expect("roots");
+        reads.bind_external([external.as_path(), sibling.as_path()]).expect("common vendor root");
+        assert_eq!(reads.read(&sibling, "data"), None);
+        assert_eq!(reads.read(&ws, "script/data").expect("member read"), b"own");
+        assert_eq!(reads.read(&dep, "data"), None);
+        assert_eq!(reads.read(&external, "data").expect("external read"), b"external");
+        let mut expected = ReadSet::default();
+        expected.record(ReadScope::Package, "candidate", None).expect("candidate");
+        expected.record(ReadScope::Package, "data", Some(b"own")).expect("package");
+        expected.record(ReadScope::Workspace, "dep/data", None).expect("workspace");
+        expected.record(ReadScope::External, "one/dep/data", Some(b"external")).expect("external");
+        expected.record(ReadScope::External, "two/dep/data", None).expect("absent sibling");
+        let sidecar = expected.sidecar_bytes(|scope| Ok(match scope {
+            ReadScope::Package => pkg.clone(),
+            ReadScope::Workspace => ws.clone(),
+            ReadScope::External => base.join("vendor"),
+            ReadScope::Pack => unreachable!(),
+        })).expect("expected sidecar");
+        assert_eq!(reads.finish().expect("captured sidecar"), sidecar);
+    }
+
+    #[test]
+    fn native_reads_latch_conflicts_and_reject_edits_before_publication() {
+        use super::{NativeReads, ReadSet, SelfCompileError};
+
+        let temp = blaze_core::temp::TempDir::for_test("blaze-native-conflict-");
+        let dir = temp.path().canonicalize().expect("canonical temp");
+        let capture = || NativeReads::new(None, dir.clone(), ReadSet::default()).expect("roots");
+        let conflict = capture();
+        let stale = capture();
+        assert_eq!(conflict.read(&dir, "data"), None);
+        assert_eq!(stale.read(&dir, "data"), None);
+        std::fs::write(dir.join("data"), b"appeared").expect("create input");
+        assert_eq!(conflict.read(&dir, "data"), None);
+        assert!(matches!(conflict.check_error(), Err(SelfCompileError::StoreError(message))
+            if message.contains("conflicting include reads")));
+        assert!(matches!(stale.finish(), Err(SelfCompileError::StoreError(message))
+            if message.contains("stale compile-time include")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_reads_reject_links_before_returning_bytes() {
+        let temp = blaze_core::temp::TempDir::for_test("blaze-native-links-");
+        let dir = temp.path().canonicalize().expect("canonical temp");
+        std::fs::write(dir.join("input"), b"content").expect("write input");
+        std::os::unix::fs::symlink("input", dir.join("leaf")).expect("leaf link");
+        std::os::unix::fs::symlink(".", dir.join("parent")).expect("parent link");
+        for name in ["leaf", "parent/input"] {
+            let reads = super::NativeReads::new(None, dir.clone(), super::ReadSet::default()).expect("root");
+            assert_eq!(reads.read(&dir, name), None);
+            assert!(reads.finish().is_err());
+        }
     }
 }

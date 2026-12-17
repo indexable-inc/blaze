@@ -756,14 +756,7 @@ impl<'m, D: Driver> PlainPlace<'m, D> {
         Ok(self.lent.index_beside(CasKey(owner.0), &cas)?)
     }
 
-    /// Pre-sorted, pre-hashed, pre-CRC'd twin of [`PlainPlace::index_beside`]
-    /// (`Lent::index_beside_presorted`).
-    #[allow(dead_code)]
-    pub(crate) fn index_beside_presorted(&self, owner_beside: CasKey, bytes: &[u8], crc: u32) -> Result<CasKey, PlaceError> {
-        Ok(self.lent.index_beside_presorted(owner_beside, bytes, crc)?)
-    }
-
-    /// Batched twin of [`PlainPlace::index_beside_presorted`] (`Lent::index_beside_presorted_batch_par`).
+    /// Batch [`PlainPlace::index_beside`] for pre-sorted, pre-hashed inputs with known CRCs.
     pub(crate) fn index_beside_presorted_batch_par<P: Par>(
         lent: &Lent<D, StoreAlloc>,
         items: &[(CasKey, &[u8], u32)],

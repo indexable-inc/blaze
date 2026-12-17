@@ -2544,7 +2544,7 @@ mod tests {
     /// What the layout of `files` gives a build script's unit from the cargo config's rustflags
     /// (no `--target`: the twin of a `--target` build is blaze-manifest rustflags_tests.rs), the
     /// units' source, and the config rows the layout read with whether each was there.
-    #[allow(clippy::type_complexity, reason = "a test's three answers")]
+    #[expect(clippy::type_complexity, reason = "the fixture returns flags, the source digest and config reads")]
     fn rustflags_laid(files: &[(&str, &str)]) -> Result<(std::vec::Vec<std::string::String>, ContentId, std::vec::Vec<(std::string::String, bool)>), std::string::String> {
         let io = Io::simulated(SimWorld::new(1, Limits::USUAL));
         let cx = io.cx(BUDGET, TASK_FRAME).expect("a root context");

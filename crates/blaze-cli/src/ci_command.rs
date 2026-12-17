@@ -204,7 +204,7 @@ pub(crate) enum ItemKind {
     Error,
     UnusedDependency,
     Warning,
-    #[allow(dead_code, reason = "reserved for blaze-fmt once wired into blaze-cli")]
+    #[expect(dead_code, reason = "reserved for blaze-fmt once wired into blaze-cli")]
     Format,
     TestFailure,
     Incomplete,

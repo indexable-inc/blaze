@@ -15,16 +15,12 @@
 //! its own process group, standard output and error piped and kept ([`Output`]: the last
 //! `2 * OUTPUT_CAP` bytes, all of it hashed and counted; [`StderrCapture`] also keeps fd 2
 //! in full for a signal report), and a deadline (rule 18: the plan's
-//! allowance, `--deadline`; past it the group is killed and the run is `TimedOut`). An exit with
-//! status 0 is a pass; any other end is a failure. A panic ends the process by the runtime's
-//! abort (it unwinds out of an entry no frame catches), which is that test's failure (rule 20)
-//! and never the command's.
+//! allowance, `--deadline`; past it the group is killed and the run is `TimedOut`).
 //!
 //! What this cannot say yet, and says: the launcher's run mode writes no descriptor-3 REPORT
 //! (test.md piece 10's tracer and report, and the zygote of piece 9, are the next pieces). For
-//! harnessed tests, the launcher runs the entry with `End::Return`, writes a per-row unwind marker
-//! beside `stderr-<row>` on `RunModeError::Unwound`, and exits 101, so uncaught Rust panics are
-//! reported as `How::Reported(Said::Panicked { .. })` with the payload parsed from captured stderr
+//! harnessed tests, the launcher writes a per-row marker on unwind and exits 101. Only legacy
+//! panics without a structured payload use the panic hook text from captured stderr
 //! (`#[should_panic]` and `#[should_panic(expected = "...")]` are judged by the plan's own rule)
 //! while genuine `SIGABRT`s (C `abort()`, double-panic, allocator abort) remain `How::Signal`. With
 //! no tracer there is no head: every suite is opened with no head and no postings, so nothing kept
@@ -57,7 +53,9 @@ use blaze_ladder::code_records::Builder;
 use blaze_ladder::run::make_one::NamesRecords;
 use blaze_ladder::run::special::Roots;
 use blaze_ladder::run::special::test_roots::test_roots;
-use blaze_launch::wire::run::Symbol;
+#[cfg(any(not(target_os = "linux"), test))]
+use blaze_launch::wire::run::COMPLETION_FRAME_MAX;
+use blaze_launch::wire::run::{Symbol, TestCompletion};
 use blaze_ladder::Covariant;
 use blaze_own::{Alloc, SharedAlloc, String, Vec, cap};
 use blaze_run::head::{Head, ReadDigest};
@@ -88,6 +86,7 @@ use crate::code_pool::{
 };
 use crate::code_store::HomeCodeStore;
 use crate::guarded::Scratch;
+use crate::jit_test_runner::TestExecOutcome;
 use crate::run_names::{Found, TestRows, TestUnit};
 use crate::run_ids::{ReadableRunIds, RunIds};
 use crate::run_loop::LoopError as RunLoopError;
@@ -1872,9 +1871,8 @@ impl<R: RunOne, C: Fn() -> Nanos> Zygotes for OneEach<'_, R, C> {
     }
 }
 
-fn key_of(tests: &TestRows<'_>, row: u32) -> Result<LibKey, OneError> {
-    let found = tests.row(row as usize).map_err(OneError::Record)?;
-    found.map(|row| row.key).ok_or_else(|| OneError::NoRow { row })
+fn test_row<'m>(tests: TestRows<'m>, row: u32) -> Result<blaze_scope::tests_record::TestRow<'m>, OneError> {
+    tests.row(row as usize).map_err(OneError::Record)?.ok_or(OneError::NoRow { row })
 }
 
 /// The last segment `blaze_sim::kind_test!` gives a process test's path (blaze-sim kind.rs
@@ -2649,7 +2647,7 @@ impl Refuse for EntryCheck<'_, '_, '_> {
         if self.roots_cache.borrow().contains(row) {
             return Ok(None);
         }
-        let test = key_of(&self.tests, row)?;
+        let test = test_row(self.tests, row)?.key;
         match entry_roots(self.tests.harnessed(), self.names, test, exports, self.builder, self.tables, self.roots_alloc) {
             Ok(roots) => {
                 self.roots_cache.borrow_mut().insert(row, roots);
@@ -3203,8 +3201,7 @@ fn with_boot_image<'a>(mut profile: Covariant<'a, cap::String>, image_path: &str
     Ok(profile)
 }
 
-/// Allows the launcher to create the single per-row unwind marker file beside `stderr-<row>`
-/// (outside the test's `$TMPDIR`) when a harnessed test unwinds out of its entry.
+/// Allows the launcher to create the single per-row marker beside `stderr-<row>`.
 #[cfg(any(target_os = "macos", test))]
 fn with_unwound<'a>(mut profile: Covariant<'a, cap::String>, unwound: Option<&str>) -> Result<Covariant<'a, cap::String>, OneError> {
     let Some(path) = unwound else { return Ok(profile) };
@@ -3228,13 +3225,18 @@ impl RunOne for Launched<'_, '_, '_, '_, '_, '_, '_, '_> {
         let path = Path::new(name.as_str()).map_err(OneError::Path)?;
         let unwound_name = bstd::mem::format_in!(&frame, "unwound-{row}");
         let unwound_path = Path::new(unwound_name.as_str()).map_err(OneError::Path)?;
+        #[cfg(target_os = "macos")]
+        let clear_marker = || suite_dir.remove(self.cx, &unwound_path, Durable::No);
+        // A retry must not accept a previous run's evidence if the launcher never opens the sink.
+        #[cfg(target_os = "macos")]
+        clear_marker().map_err(OneError::Capture)?;
         // The parent owns this file beside the child's writable directory. A child cannot
         // replace the evidence. Quiet tests create no file.
         let mut stderr = StderrCapture { dir: suite_dir, path, prefix: Vec::new_in(&frame), spilled: false, bytes: 0 };
         let result = self.run_captured(row, budget, output, signals, suite_dir, &mut stderr, &unwound_path, &frame).await;
         let removed = if stderr.spilled { stderr.dir.remove(self.cx, &stderr.path, Durable::No) } else { Ok(()) };
-        // Best-effort cleanup of the unwind marker on any early-return or non-101 path.
-        let _ = suite_dir.remove(self.cx, &unwound_path, Durable::No);
+        #[cfg(target_os = "macos")]
+        let removed = removed.and(clear_marker());
         // The run's own error first: a `?` on the removal before it dropped `result`.
         match result {
             Ok(outcome) => {
@@ -3440,7 +3442,8 @@ impl<'c> Launched<'c, '_, '_, '_, '_, '_, '_, '_> {
         use suite_cache::{ChildAnswer, ChildResolver, ChildSent, CrossSuiteVerdict, NeedCode, RetryDecision};
 
         let cx = self.cx;
-        let test = key_of(&self.tests, row)?;
+        let record = test_row(self.tests, row)?;
+        let test = record.key;
         let erased = blaze_own::Erased::new(frame);
         let alloc = erased.handle();
         // 1. Per-test temporary folder.
@@ -3675,11 +3678,14 @@ impl<'c> Launched<'c, '_, '_, '_, '_, '_, '_, '_> {
         // the launcher serves `/workspace` from this checkout, so a path built from it opens the
         // package's file and no key holds the machine's path.
         vars.push(("BLAZE_LAUNCH_WORKSPACE", self.place.checkout));
+        let protocol = CompletionProtocol::ACTIVE;
         #[cfg(target_os = "macos")]
         let unwound_full = self.tests.harnessed().then(|| bstd::mem::format_in!(frame, "{}/unwound-{row}", self.temp));
         #[cfg(target_os = "macos")]
-        if let Some(unwound) = unwound_full.as_ref() {
-            vars.push(("BLAZE_LAUNCH_UNWOUND_FILE", unwound.as_str()));
+        let launch_target = unwound_full.as_ref().map(|path| protocol.launch_target(path.as_str(), frame));
+        #[cfg(target_os = "macos")]
+        if let Some(target) = launch_target.as_ref() {
+            vars.push((sandbox::VAR_UNWOUND_FILE, target.as_str()));
         }
         #[cfg(target_os = "linux")]
         let linux_sandbox = {
@@ -4223,29 +4229,43 @@ impl<'c> Launched<'c, '_, '_, '_, '_, '_, '_, '_> {
         } else {
             let _ = drain_pipes(cx, &mut pipes, output, stderr, Deadline::PASSED)?;
         }
-        let mut panic_text = Covariant::new(cap::String::new(), self.tables);
-        if self.tests.harnessed() && matches!(ended, How::NoReport { code: 101, torn: 0 }) {
+        let panic_text;
+        if self.tests.harnessed() {
             #[cfg(target_os = "linux")]
-            let unwound = {
+            let marker: &[u8] = {
                 let _ = unwound_path;
-                unwound_channel.as_mut().is_some_and(|ch| ch.did_unwind(frame))
+                // bstd currently exposes only the legacy sentinel on fd 4.
+                if unwound_channel.as_mut().is_some_and(|ch| ch.did_unwind(frame))
+                {
+                    b"1"
+                } else {
+                    b""
+                }
             };
             #[cfg(not(target_os = "linux"))]
-            let unwound = match suite_dir.open_read(cx, unwound_path) {
-                Ok(marker) => {
-                    let mut byte = [0u8; 1];
-                    let n = marker.read_into(&mut byte, 0).wait(cx).map_err(OneError::Capture)?;
-                    drop(marker);
-                    let _ = suite_dir.remove(cx, unwound_path, Durable::No);
-                    n > 0 && byte[0] == b'1'
+            let mut buf = [0; COMPLETION_FRAME_MAX];
+            #[cfg(not(target_os = "linux"))]
+            let marker: &[u8] = match suite_dir.open_read(cx, unwound_path) {
+                Ok(file) => {
+                    // A full buffer is already oversized. Files omit the four-byte frame prefix.
+                    let mut used = 0;
+                    while used < buf.len() {
+                        let offset = u64::try_from(used).expect("bounded marker offset");
+                        let n = file.read_into(&mut buf[used..], offset).wait(cx).map_err(OneError::Capture)?;
+                        if n == 0 {
+                            break;
+                        }
+                        used += n;
+                    }
+                    &buf[..used]
                 }
-                Err(error) if error.kind == FsKind::NotFound => false,
+                Err(error) if error.kind == FsKind::NotFound => b"",
                 Err(error) => return Err(OneError::Capture(error)),
             };
-            if unwound {
-                ended = How::Reported(Said::Panicked { at: None });
+            let completion = resolve_child_completion(protocol, ended, marker, self.tables);
+            let mut lossy = Covariant::new(cap::String::new(), alloc);
+            if matches!(completion, ChildCompletion::LegacyPanic) {
                 let tail = stderr.tail_bytes(cx, frame)?;
-                let mut lossy = Covariant::new(cap::String::new(), alloc);
                 with alloc = alloc {
                     for chunk in tail.utf8_chunks() {
                         lossy.push_str(chunk.valid());
@@ -4254,8 +4274,12 @@ impl<'c> Launched<'c, '_, '_, '_, '_, '_, '_, '_> {
                         }
                     }
                 }
-                with alloc = self.tables { panic_text.push_str(extract_panic_message(lossy.as_str())); }
             }
+            let (how, text) = completion.report(lossy.as_str(), record.should_panic, self.tables);
+            ended = how;
+            panic_text = text;
+        } else {
+            panic_text = Covariant::new(cap::String::new(), self.tables);
         }
         if let How::Signal { number } = ended {
             let mut sc = self.suite_cache.borrow_mut();
@@ -4515,6 +4539,87 @@ fn child_outcome(exit: Exit) -> How {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CompletionProtocol {
+    LegacyUnwind,
+    CompletionV1,
+}
+
+impl CompletionProtocol {
+    // test_roots still calls Unit entries and CMain report shims directly. Enable only
+    // once both emit the guest callbacks and the Linux fd reader exposes full frames.
+    const WRAPPED_ENTRIES: bool = false;
+    const ACTIVE: Self = if Self::WRAPPED_ENTRIES { Self::CompletionV1 } else { Self::LegacyUnwind };
+
+    #[cfg(any(target_os = "macos", test))]
+    fn launch_target<'f>(self, path: &str, frame: &'f Frame) -> String<&'f Frame> {
+        match self {
+            Self::LegacyUnwind => String::from_str_in(path, frame),
+            Self::CompletionV1 => bstd::mem::format_in!(frame, "{}{path}", blaze_launch::wire::run::COMPLETION_PREFIX),
+        }
+    }
+}
+
+enum ChildCompletion<'a> {
+    Test(TestExecOutcome<'a>),
+    LegacyPanic,
+    Other(How),
+}
+
+impl<'a> ChildCompletion<'a> {
+    fn report(self, stderr: &str, expected: blaze_scope::tests_record::ShouldPanic<'_>, alloc: Alloc<'a>) -> (How, Covariant<'a, cap::String>) {
+        // The plan accepts any string for an empty expectation. Missing text cannot prove it.
+        let needs_text = matches!(expected, blaze_scope::tests_record::ShouldPanic::WithMessage(""));
+        let missing = || (How::NoReport { code: 101, torn: 0 }, Covariant::new(cap::String::new(), alloc));
+        match self {
+            Self::Test(TestExecOutcome::Panicked { payload: None, .. }) if needs_text => missing(),
+            Self::Test(outcome) => outcome.into_report(alloc),
+            Self::LegacyPanic => {
+                let message = extract_panic_message(stderr);
+                if needs_text && message.is_none() {
+                    return missing();
+                }
+                let text = with alloc = alloc { Covariant::new(cap::String::from_str(message.unwrap_or("")), alloc) };
+                (How::Reported(Said::Panicked { at: None }), text)
+            }
+            Self::Other(how) => (how, Covariant::new(cap::String::new(), alloc)),
+        }
+    }
+}
+
+/// Reconcile the provisional process status with exactly one file marker (or socket body).
+/// Only an unwrapped entry may succeed without a marker or need the panic hook's stderr.
+fn resolve_child_completion<'a>(
+    protocol: CompletionProtocol,
+    exit_how: How,
+    marker: &[u8],
+    alloc: Alloc<'a>,
+) -> ChildCompletion<'a> {
+    let code = match exit_how {
+        How::Reported(Said::Returned) => 0,
+        How::NoReport { code, torn: 0 } => code,
+        How::Reported(Said::Panicked { .. } | Said::Refused { .. })
+        | How::Signal { .. } | How::TimedOut { .. } | How::NoReport { .. } => return ChildCompletion::Other(exit_how),
+    };
+    if marker.is_empty() {
+        return match protocol {
+            CompletionProtocol::LegacyUnwind => ChildCompletion::Other(exit_how),
+            CompletionProtocol::CompletionV1 => ChildCompletion::Test(TestExecOutcome::PrematureExit { code }),
+        };
+    }
+    match TestCompletion::decode_marker(marker) {
+        Ok(TestCompletion::Panicked(None)) if code == 101 && protocol == CompletionProtocol::LegacyUnwind => {
+            ChildCompletion::LegacyPanic
+        }
+        Ok(done @ TestCompletion::NormalReturn) if code == 0 => ChildCompletion::Test(TestExecOutcome::from_completion(done, alloc)),
+        Ok(done @ TestCompletion::Panicked(_)) if code == 101 => ChildCompletion::Test(TestExecOutcome::from_completion(done, alloc)),
+        Ok(TestCompletion::NormalReturn | TestCompletion::Panicked(_)) | Err(_) => {
+            let torn = u64::try_from(marker.len()).expect("bounded test marker");
+            ChildCompletion::Other(How::NoReport { code, torn })
+        }
+    }
+}
+
 /// Parses a single line matching Rust's standard panic hook header:
 /// `thread '<name>' panicked at <rest>` or `thread '<name>' (<tid>) panicked at <rest>`.
 fn parse_panic_header(line: &str) -> Option<&str> {
@@ -4541,9 +4646,9 @@ fn is_panic_trailer(line: &str) -> bool {
 ///
 /// Handles both modern multi-line (`thread '...' panicked at <loc>:\n<payload>`) and legacy
 /// single-line (`thread '...' panicked at '<payload>', <loc>`) formats, returning the last panic
-/// header's payload when multiple threads panicked. Returns `""` when no standard Rust panic
+/// header's payload when multiple threads panicked. Returns `None` when no standard Rust panic
 /// header is found, so unrelated stderr lines never falsely satisfy `#[should_panic(expected = ...)]`.
-fn extract_panic_message(stderr: &str) -> &str {
+fn extract_panic_message(stderr: &str) -> Option<&str> {
     let mut last_match: Option<(usize, &str)> = None;
     let mut offset = 0;
     for raw_line in stderr.split_inclusive('\n') {
@@ -4555,9 +4660,7 @@ fn extract_panic_message(stderr: &str) -> &str {
         }
         offset = line_end;
     }
-    let Some((body_start, after)) = last_match else {
-        return "";
-    };
+    let (body_start, after) = last_match?;
     if after.ends_with(':') {
         let rest = stderr.get(body_start..).unwrap_or("");
         let mut end = 0;
@@ -4571,12 +4674,12 @@ fn extract_panic_message(stderr: &str) -> &str {
         }
         let body = rest.get(..end).unwrap_or("");
         let body = body.strip_suffix('\n').unwrap_or(body);
-        return body.strip_suffix('\r').unwrap_or(body);
+        return (end > 0).then(|| body.strip_suffix('\r').unwrap_or(body));
     }
     if let Some((payload, _loc)) = after.strip_prefix('\'').and_then(|quoted| quoted.rsplit_once("', ")) {
-        return payload;
+        return Some(payload);
     }
-    ""
+    None
 }
 
 /// Computes the test's execution deadline crediting both previously accumulated command-thread
@@ -5809,6 +5912,10 @@ impl crate::jit_test_runner::RowSfiProbe for LiveRowSfiProbe<'_, '_, '_, '_> {
         let Ok(Some(row)) = suite.unit.tests.row(usize::try_from(loc.row).unwrap_or(usize::MAX)) else {
             return IsolationRoute::IsolatedProcess(IsolatedReason::RequiresLauncherRuntime);
         };
+        // SFI only reports an unwind. Message expectations require the launcher payload.
+        if matches!(row.should_panic, blaze_scope::tests_record::ShouldPanic::WithMessage(_)) {
+            return IsolationRoute::IsolatedProcess(IsolatedReason::RequiresLauncherRuntime);
+        }
         let eager_native = suite.native.ok().flatten().is_some_and(|send| {
             send.load_mode == crate::engine_native::NativeLoadMode::Eager || !suite.unit.tests.harnessed()
         });
@@ -6339,7 +6446,82 @@ mod native_tests {
 #[cfg(test)]
 mod should_panic_tests {
     use super::*;
+    use blaze_launch::wire::run::{PANIC_PAYLOAD_MAX, PanicPayload};
     use blaze_run::plan::ShouldPanic;
+
+    fn resolved(protocol: CompletionProtocol, code: i32, marker: &[u8], stderr: &str) -> (How, Covariant<'static, cap::String>) {
+        let heap = blaze_own::testing::heap().alloc();
+        resolve_child_completion(protocol, child_outcome(Exit::Exited(code)), marker, heap).report(stderr, blaze_scope::tests_record::ShouldPanic::Yes, heap)
+    }
+
+    #[test]
+    fn completion_requires_matching_return_and_exit_status() {
+        use CompletionProtocol::{CompletionV1, LegacyUnwind};
+        let mut buf = [0; COMPLETION_FRAME_MAX];
+        let returned = &TestCompletion::NormalReturn.encode(&mut buf)[4..];
+        assert_eq!(resolved(CompletionV1, 0, returned, "").0, How::Reported(Said::Returned));
+        assert_eq!(resolved(CompletionV1, 0, b"", "").0, How::NoReport { code: 0, torn: 0 });
+        assert_eq!(resolved(LegacyUnwind, 0, b"", "").0, How::Reported(Said::Returned));
+        for protocol in [CompletionV1, LegacyUnwind] {
+            assert_eq!(resolved(protocol, 101, b"", "").0, How::NoReport { code: 101, torn: 0 });
+            for (code, marker) in [(1, returned), (101, returned), (0, &b"1"[..]), (101, &b"1junk"[..]), (0, &returned[..5])] {
+                assert_eq!(resolved(protocol, code, marker, "").0, How::NoReport {
+                    code,
+                    torn: u64::try_from(marker.len()).unwrap(),
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn only_legacy_unwind_without_text_uses_stderr() {
+        use CompletionProtocol::{CompletionV1, LegacyUnwind};
+        let misleading = "thread 'main' panicked at test.rs:1:2:\nwrong message\n";
+        let panic = How::Reported(Said::Panicked { at: None });
+        let mut buf = [0; COMPLETION_FRAME_MAX];
+        let payload = TestCompletion::Panicked(Some(PanicPayload::new("actual message")));
+        let marker = &payload.encode(&mut buf)[4..];
+        for protocol in [CompletionV1, LegacyUnwind] {
+            for stderr in ["", misleading] {
+                let (how, text) = resolved(protocol, 101, marker, stderr);
+                assert_eq!(how, panic);
+                assert_eq!(text.as_str(), "actual message");
+            }
+        }
+        let heap = blaze_own::testing::heap().alloc();
+        let expected = blaze_scope::tests_record::ShouldPanic::WithMessage("");
+        let exit = child_outcome(Exit::Exited(101));
+        for protocol in [LegacyUnwind, CompletionV1] {
+            let missing = resolve_child_completion(protocol, exit, b"1", heap);
+            assert_eq!(missing.report("", expected, heap).0, How::NoReport { code: 101, torn: 0 });
+        }
+        let empty = TestCompletion::Panicked(Some(PanicPayload::new("")));
+        let present = resolve_child_completion(CompletionV1, exit, &empty.encode(&mut buf)[4..], heap);
+        assert_eq!(present.report("", expected, heap).0, panic);
+        let non_string = &TestCompletion::Panicked(None).encode(&mut buf)[4..];
+        let (how, text) = resolved(CompletionV1, 101, non_string, misleading);
+        assert_eq!(how, panic);
+        assert!(text.is_empty());
+        let (how, text) = resolved(LegacyUnwind, 101, b"1", misleading);
+        assert_eq!(how, panic);
+        assert_eq!(text.as_str(), "wrong message");
+    }
+
+    #[test]
+    fn truncated_payload_is_valid_but_an_oversized_file_is_not() {
+        let mut buf = [0; COMPLETION_FRAME_MAX];
+        let long = "x".repeat(PANIC_PAYLOAD_MAX + 1);
+        let payload = TestCompletion::Panicked(Some(PanicPayload::new(&long)));
+        let marker = &payload.encode(&mut buf)[4..];
+        let (how, text) = resolved(CompletionProtocol::CompletionV1, 101, marker, "");
+        assert_eq!(how, How::Reported(Said::Panicked { at: None }));
+        assert_eq!(text.as_str(), &long[..PANIC_PAYLOAD_MAX]);
+        // A valid maximum-sized marker followed by junk must not pass as a truncated panic.
+        buf.copy_within(4.., 0);
+        let (how, text) = resolved(CompletionProtocol::CompletionV1, 101, &buf, "");
+        assert_eq!(how, How::NoReport { code: 101, torn: u64::try_from(COMPLETION_FRAME_MAX).unwrap() });
+        assert!(text.is_empty());
+    }
 
     struct DummyAnswers;
 
@@ -6481,25 +6663,25 @@ mod should_panic_tests {
     #[test]
     fn extract_panic_message_handles_rust_formats_and_noise() {
         let modern = "thread '<unnamed>' panicked at src/queue.rs:367:35:\nfinalized L1 queue invariant violated: gap 5 -> 7\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n";
-        assert_eq!(extract_panic_message(modern), "finalized L1 queue invariant violated: gap 5 -> 7");
+        assert_eq!(extract_panic_message(modern), Some("finalized L1 queue invariant violated: gap 5 -> 7"));
 
         let with_tid = "debug line before\nthread '<unnamed>' (4219) panicked at src/lib.rs:10:5:\nexpected boom\nstack backtrace:\n   0: foo\n";
-        assert_eq!(extract_panic_message(with_tid), "expected boom");
+        assert_eq!(extract_panic_message(with_tid), Some("expected boom"));
 
         let multiline = "thread 'main' panicked at src/lib.rs:4:5:\nassertion `left == right` failed\n  left: 1\n right: 2\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n";
-        assert_eq!(extract_panic_message(multiline), "assertion `left == right` failed\n  left: 1\n right: 2");
+        assert_eq!(extract_panic_message(multiline), Some("assertion `left == right` failed\n  left: 1\n right: 2"));
 
         let two_panics = "thread 'bg' panicked at src/bg.rs:1:1:\nbackground boom\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\nthread '<unnamed>' panicked at src/main.rs:9:5:\nmain boom\n";
-        assert_eq!(extract_panic_message(two_panics), "main boom");
+        assert_eq!(extract_panic_message(two_panics), Some("main boom"));
 
         let empty_payload = "thread '<unnamed>' panicked at src/lib.rs:2:5:\n\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n";
-        assert_eq!(extract_panic_message(empty_payload), "");
+        assert_eq!(extract_panic_message(empty_payload), Some(""));
 
         let legacy = "thread 'main' panicked at 'legacy boom', src/lib.rs:3:5\n";
-        assert_eq!(extract_panic_message(legacy), "legacy boom");
+        assert_eq!(extract_panic_message(legacy), Some("legacy boom"));
 
         let silenced_or_c_abort = "normal stderr mentioning expected substring\nAbort trap: 6\n";
-        assert_eq!(extract_panic_message(silenced_or_c_abort), "");
+        assert_eq!(extract_panic_message(silenced_or_c_abort), None);
     }
 
     #[test]
@@ -6614,7 +6796,12 @@ mod should_panic_tests {
         let alloc = blaze_own::testing::heap().alloc();
         let base = bstd::test::expect_ok(base_profile("/h/.blaze/test/tmp/1/0/3", None, alloc));
         let marker = "/h/.blaze/test/tmp/1/0/unwound-3";
+        let frame = Frame::new(bstd::mem::Tag::Other).expect("test marker frame");
+        let target = CompletionProtocol::CompletionV1.launch_target(marker, &frame);
+        assert_eq!(target.as_str(), "completion-v1:/h/.blaze/test/tmp/1/0/unwound-3");
+        assert_eq!(CompletionProtocol::LegacyUnwind.launch_target(marker, &frame).as_str(), marker);
         let profile = bstd::test::expect_ok(with_unwound(base, Some(marker)));
+        assert!(!profile.as_str().contains("completion-v1:"));
         assert!(profile.as_str().ends_with("(allow file-write* (literal \"/h/.blaze/test/tmp/1/0/unwound-3\"))\n"));
         let base = bstd::test::expect_ok(base_profile("/h/.blaze/test/tmp/1/0/3", None, alloc));
         match with_unwound(base, Some("/h/\"bad/unwound-3")) {
