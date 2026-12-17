@@ -6,7 +6,7 @@ pub mod command;
 pub mod exec;
 pub mod glyph;
 pub mod image;
-mod num;
+pub(crate) mod num;
 pub mod storage;
 pub mod unicode;
 

@@ -234,7 +234,7 @@ fn page() -> Result<u64, ComptimeError> {
     let aux = blaze_sys::facts::Aux::from_system();
     #[cfg(target_os = "linux")]
     let aux = blaze_sys::facts::Aux::from_proc();
-    aux.map(|aux| aux.page_size() as u64).map_err(|why| ComptimeError::Page { why })
+    aux.map(|aux| blaze_own::blaze_int::Cast::<usize, u64>::widen(aux.page_size())).map_err(|why| ComptimeError::Page { why })
 }
 
 /// Installs the layer on [`FD`]: the host's `Hello`, the working directory and the arguments

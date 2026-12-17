@@ -8,7 +8,7 @@ use core::fmt;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use blaze_ids::ContentId;
-use blaze_own::Vec as OwnVec;
+use blaze_own::{Erased, cap::Vec};
 
 use crate::{
     keys::{AnswerKey, Digest, Slot, list_key},
@@ -466,13 +466,20 @@ pub enum Placed {
 pub struct Filing<'a, A: Allocator> {
     base: ContentId,
     bounds: Bounds,
-    placed: OwnVec<(Slot, &'a [u8]), A>,
+    alloc: Erased<A>,
+    placed: Vec<(Slot, &'a [u8])>,
     forgetful: bool,
+}
+
+impl<A: Allocator> Drop for Filing<'_, A> {
+    fn drop(&mut self) {
+        with alloc = self.alloc.handle() { self.placed.clear_and_free(); }
+    }
 }
 
 impl<'a, A: Allocator> Filing<'a, A> {
     pub fn new_in(base: ContentId, bounds: Bounds, alloc: A) -> Filing<'a, A> {
-        Filing { base, bounds, placed: OwnVec::new_in(alloc), forgetful: false }
+        Filing { base, bounds, alloc: Erased::new(alloc), placed: Vec::new(), forgetful: false }
     }
 
     /// The planted bug of a flush's control: nothing placed is remembered, so the second list
@@ -486,7 +493,7 @@ impl<'a, A: Allocator> Filing<'a, A> {
     fn remember(&mut self, at: Slot, list: &'a [u8]) {
         if !self.forgetful {
             // alloc: one entry a list placed, for the length of one base's flush
-            self.placed.push((at, list));
+            with alloc = self.alloc.handle() { self.placed.push((at, list)); }
         }
     }
 

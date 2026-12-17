@@ -64,8 +64,12 @@ fn report_error(why: &str) {
     use blaze_own::{DropWith, LinearGuard, SharedAlloc, cap::String};
     use blaze_report::frame::{self, Caps, Choice};
 
+    let alloc = SharedAlloc::global().local();
     let caps = if std::io::stderr().is_terminal() {
-        let vars: Vec<_> = std::env::vars_os().collect();
+        let mut vars = LinearGuard::new(blaze_own::cap::Vec::new(), |vars| vars.drop_with(alloc));
+        with alloc = alloc {
+            vars.extend_from_iter(std::env::vars_os());
+        }
         let var = |key: &str| vars.iter().find(|(k, _)| k == key).and_then(|(_, v)| v.to_str());
         let width = blaze_sys::tty::get_winsize(STDERR).ok().map(|size| size.cols);
         if var("BLAZE_UI") == Some("plain") || var("TF_BUILD").is_some() {
@@ -76,7 +80,6 @@ fn report_error(why: &str) {
     } else {
         Caps::LINES
     };
-    let alloc = SharedAlloc::global().local();
     let mut out = LinearGuard::new(String::new(), |text| text.drop_with(alloc));
     with alloc = alloc {
         frame::message(&mut out, blaze_report::Severity::Error, why, &[], caps);
@@ -276,7 +279,7 @@ fn read_config(exe: &Path) -> std::io::Result<String> {
     let file = open_launch_file(&sidecar_path_for(exe))?;
     let mut text = String::new();
     // Bound the read itself, including a file growing after the metadata check.
-    file.take(STUB_SLOT_SIZE as u64 + 1).read_to_string(&mut text)?;
+    file.take(blaze_own::blaze_int::Cast::<usize, u64>::widen(STUB_SLOT_SIZE) + 1).read_to_string(&mut text)?;
     if text.len() > STUB_SLOT_SIZE {
         return Err(std::io::ErrorKind::InvalidData.into());
     }
@@ -468,25 +471,32 @@ fn exec_jit_built(blaze: &Path, exe: &Path, raw_manifest: &str) -> ! {
     let arg0_c = to_cstr("argv[0]", arg0_bytes);
     let manifest_c = to_cstr("manifest", manifest_hex);
 
-    let mut args: Vec<CString> = Vec::new();
-    args.push(blaze_c.clone());
-    args.push(to_cstr("subcommand", b"jit-exec".to_vec()));
-    args.push(to_cstr("executable flag", b"--exe".to_vec()));
-    args.push(exe_c);
-    args.push(to_cstr("argv[0] flag", b"--arg0".to_vec()));
-    args.push(arg0_c);
-    args.push(to_cstr("manifest flag", b"--manifest".to_vec()));
-    args.push(manifest_c);
-    args.push(to_cstr("argument separator", b"--".to_vec()));
-    for (idx, arg) in raw_args.enumerate() {
-        args.push(to_cstr(&format!("argument {}", idx.saturating_add(1)), arg.into_vec()));
+    use blaze_own::{DropWith, LinearGuard, SharedAlloc, cap::Vec as CapVec};
+    let alloc = SharedAlloc::global().local();
+    let mut args = LinearGuard::new(CapVec::new(), |args| args.drop_with(alloc));
+    let mut argv = LinearGuard::new(CapVec::new(), |argv| argv.drop_with(alloc));
+    with alloc = alloc {
+        args.push(blaze_c.clone());
+        args.push(to_cstr("subcommand", b"jit-exec".to_vec()));
+        args.push(to_cstr("executable flag", b"--exe".to_vec()));
+        args.push(exe_c);
+        args.push(to_cstr("argv[0] flag", b"--arg0".to_vec()));
+        args.push(arg0_c);
+        args.push(to_cstr("manifest flag", b"--manifest".to_vec()));
+        args.push(manifest_c);
+        args.push(to_cstr("argument separator", b"--".to_vec()));
+        for (idx, arg) in raw_args.enumerate() {
+            args.push(to_cstr(&format!("argument {}", idx.saturating_add(1)), arg.into_vec()));
+        }
+        argv.extend_from_iter(args.iter().map(|s| s.as_ptr()));
+        argv.push(core::ptr::null());
     }
-    let mut argv: Vec<*const c_char> = args.iter().map(|s| s.as_ptr()).collect();
-    argv.push(core::ptr::null());
     // SAFETY: `blaze_c` and every element of `argv` are valid NUL-terminated C strings alive across
     // the call, `argv` is NULL-terminated, and the process is still single-threaded with no
     // concurrent mutation of the process environment.
     let failed = unsafe { execv_inherit_env(blaze_c.as_ptr(), argv.as_ptr()) };
+    drop(argv);
+    drop(args);
     stop(
         CANNOT_RUN,
         &format!(
@@ -691,10 +701,19 @@ impl Bind for TestBind {
     fn intercept(&mut self, name: &str) -> Option<u64> {
         if self.0 == MarkerMode::Completion {
             if name == "__blaze_test_panic_v1" {
-                return Some(report_test_panic as *const () as u64);
+                // SAFETY: on the supported Unix ABIs code and data pointers have
+                // identical representation. Expose the address for the guest call.
+                let ptr = unsafe {
+                    core::mem::transmute::<unsafe extern "C" fn(*const u8, usize), *const ()>(report_test_panic)
+                };
+                return Some(blaze_own::blaze_int::Cast::<usize, u64>::widen(ptr.expose_provenance()));
             }
             if name == "__blaze_test_return_v1" {
-                return Some(report_test_return as *const () as u64);
+                // SAFETY: same Unix code-pointer representation as the panic hook.
+                let ptr = unsafe {
+                    core::mem::transmute::<extern "C" fn(), *const ()>(report_test_return)
+                };
+                return Some(blaze_own::blaze_int::Cast::<usize, u64>::widen(ptr.expose_provenance()));
             }
         }
         Dlsym.intercept(name)
@@ -1530,7 +1549,7 @@ fn read_bundle_at(fd: Fd, mut at: u64, mut out: &mut [u8]) -> Result<(), BundleR
         match blaze_sys::posix::io::pread(fd, out, at) {
             Ok(0) => return Err(BundleReadError::ReadRange),
             Ok(n) => {
-                at = at.checked_add(n as u64).ok_or(BundleReadError::ExecutableSize)?;
+                at = at.checked_add(blaze_own::blaze_int::Cast::<usize, u64>::widen(n)).ok_or(BundleReadError::ExecutableSize)?;
                 out = out.get_mut(n..).ok_or(BundleReadError::ReadRange)?;
             }
             Err(Errno::Intr) => continue,

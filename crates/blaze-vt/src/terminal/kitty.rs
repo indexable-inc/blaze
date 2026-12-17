@@ -56,17 +56,17 @@ impl<P: Planted<VtPlant>> GraphicsScreen for KittyScreen<'_, '_, P> {
 
     fn locate(&self, pin: PinId) -> ScreenPoint {
         let (r, x) = self.screen.pin(pin.0).unwrap_or((0, 0));
-        ScreenPoint { row: r as u64, col: clamp_u16(x) }
+        ScreenPoint { row: u64::try_from(r).unwrap_or(u64::MAX), col: clamp_u16(x) }
     }
 
     fn active(&self, at: ActivePoint) -> Option<ScreenPoint> {
         let (y, x) = (usize::from(at.row), usize::from(at.col));
         (y < self.screen.rows() && x < self.screen.cols())
-            .then(|| ScreenPoint { row: self.screen.r(y) as u64, col: at.col })
+            .then(|| ScreenPoint { row: u64::try_from(self.screen.r(y)).unwrap_or(u64::MAX), col: at.col })
     }
 
     fn last_row(&self) -> u64 {
-        self.screen.pages.total().saturating_sub(1) as u64
+        u64::try_from(self.screen.pages.total().saturating_sub(1)).unwrap_or(u64::MAX)
     }
 }
 

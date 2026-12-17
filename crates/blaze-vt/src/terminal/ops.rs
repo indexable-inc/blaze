@@ -859,7 +859,7 @@ impl<'a, P: Planted<VtPlant>> Terminal<'a, P> {
             return;
         }
         if cols > self.cols {
-            if let Err(f) = self.tabstops.try_reserve(cols - self.cols) {
+            if let Err(f) = (with alloc = self.alloc { self.tabstops.try_reserve(cols - self.cols) }) {
                 self.primary.note(crate::screen::Refused::Alloc(f));
                 return;
             }
@@ -875,7 +875,7 @@ impl<'a, P: Planted<VtPlant>> Terminal<'a, P> {
             return;
         }
         if cols != self.cols {
-            self.tabstops.resize(cols, false);
+            with alloc = self.alloc { self.tabstops.resize(cols, false); };
             self.tab_reset();
         }
         if let Some(alt) = self.alternate.as_mut() {

@@ -714,7 +714,7 @@ impl<A: Allocator> Writer<A> {
     }
 
     fn dec(&mut self, v: usize) {
-        self.bytes(crate::reply::decimal(v as u64, &mut [0; 20]));
+        self.bytes(crate::reply::decimal(u64::try_from(v).unwrap_or(u64::MAX), &mut [0; 20]));
     }
 
     fn utf8(&mut self, cp: u32) {

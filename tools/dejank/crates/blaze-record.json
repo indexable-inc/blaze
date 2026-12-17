@@ -2,7 +2,7 @@
   "crate": "blaze-record",
   "status": "clean",
   "wave": 2,
-  "last_pr": 3966,
+  "last_pr": 4181,
   "fixed": [
     {
       "pr": 3920,
@@ -36,6 +36,15 @@
       "files": [
         "crates/blaze-record/src/list.rs"
       ]
+    },
+    {
+      "lane": "H348",
+      "severity": "P1",
+      "summary": "Move the private filing table to cap::Vec.",
+      "mechanism": "Keep the allocator on Filing and clear and free its placement table on drop. Preserve caller-owned list writer buffers. No production casts needed replacement.",
+      "files": [
+        "crates/blaze-record/src/chain.rs"
+      ]
     }
   ],
   "open": [],
@@ -50,6 +59,7 @@
     "H218 static audit found no shared publication or process I/O. Relaxed atomic increments and swaps count independent statistics on ARM64. Read-list decoding allocates nothing and consumes at least four bytes per name, including empty names. Public signatures and valid wire bytes are unchanged.",
     "H264 static audit. Reviewed all five source files against origin/main, including ContentId, Hasher, allocator-backed vector operations, the test heap and SplitMix64. No workspace signature mismatches or listed Stage-0 constructs found. No builds or tests ran.",
     "H289 static audit. Verified bzrecl01 read lists, 48-byte header, 32-byte base, LE u32 note length, count and name lengths, bounds and exact consumption. Distinct from tier bzcode10, format BZWC01 and launch record layout 1. No competing peer codec found. No peer edit needed. No remaining requested Stage-0 traps found. No builds or tests ran.",
-    "H320 static audit of all production modules covered panic paths and narrowing, unsafe code, allocation bounds, deterministic iteration, float ordering, exhaustive enum matches and Stage-0 compatibility. Public signatures and no_std preserved. No builds or tests ran."
+    "H320 static audit of all production modules covered panic paths and narrowing, unsafe code, allocation bounds, deterministic iteration, float ordering, exhaustive enum matches and Stage-0 compatibility. Public signatures and no_std preserved. No builds or tests ran.",
+    "H348 static review after H320 (#4181) found zero remaining production numeric, character or raw-pointer as casts. Move the private filing table to cap::Vec. No compilation, lint execution or tests ran."
   ]
 }

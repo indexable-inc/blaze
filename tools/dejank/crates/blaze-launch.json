@@ -2,7 +2,7 @@
   "crate": "blaze-launch",
   "status": "clean",
   "wave": 2,
-  "last_pr": 3987,
+  "last_pr": 4181,
   "fixed": [
     {
       "pr": 3867,
@@ -135,6 +135,27 @@
         "crates/blaze-launch/src/wire/fault.rs",
         "crates/blaze-launch/src/wire/run.rs"
       ]
+    },
+    {
+      "lane": "H348",
+      "severity": "P1",
+      "summary": "Migrate private launch, observation, image and placement tables and replace silent casts.",
+      "mechanism": "Use cap::Vec with owner teardown for area, launch, retirement batches, observation, pool and image placement tables. Guard temporary buffers and keep public image and sink types. Use explicit wire tags, checked bounds, idx and widening conversions. Adapt the inline pool test setup to the private intern signature.",
+      "files": [
+        "crates/blaze-launch/src/area.rs",
+        "crates/blaze-launch/src/bundle_archive.rs",
+        "crates/blaze-launch/src/image.rs",
+        "crates/blaze-launch/src/launch.rs",
+        "crates/blaze-launch/src/lib.rs",
+        "crates/blaze-launch/src/observe.rs",
+        "crates/blaze-launch/src/place.rs",
+        "crates/blaze-launch/src/record.rs",
+        "crates/blaze-launch/src/telemetry.rs",
+        "crates/blaze-launch/src/wire.rs",
+        "crates/blaze-launch/src/wire/bytes.rs",
+        "crates/blaze-launch/src/wire/cbor.rs",
+        "crates/blaze-launch/src/wire/run.rs"
+      ]
     }
   ],
   "open": [],
@@ -151,6 +172,7 @@
     "H218 statically checked wire and image bounds, slot publication order and page accounting. Added an undeclared-slot regression test. No build or test execution.",
     "H264 static review against origin/main found no signature mismatches with blaze-own, blaze-cbor, blaze-leb128, blaze-hex, blaze-blake3 or blaze-sim. Replaced one div_ceil, five next_multiple_of, three is_none_or and two is_multiple_of calls. No requested Stage-0 constructs remain. No builds or tests ran.",
     "H289 static audit. Verified deterministic CBOR with BE u32 length up to 16 MiB, patch 3, run 7, tier-up 4, hot-patch reply 1 and BT\\x01 tags 0/1/2 with BE u16 payload up to 4096. Checked launch-rt heat (16384 LE u32 pairs) against CLI BPG1 in BPG3 (12-byte header, 104-byte contexts), bztelem1 v2 (64-byte events, alignment 8), blazeimg v1 and record layout 1 tags 0..14 distinct from tier bzcode10 (104-byte header, 19 sections aligned to 8). BZBA01\\0\\0 v1 uses 80-byte header, 112-byte rows, 8-byte alignment, native kinds 0..2, eager bit 0, 64 natives, 512 MiB image and 256 MiB native budget. Entry flags use bits 3..5. No peer edit needed. No remaining requested Stage-0 traps found. No builds or tests ran.",
-    "H320 static audit of all production modules covered panic paths and narrowing, unsafe code, allocation bounds, deterministic iteration, float ordering, exhaustive enum matches and Stage-0 compatibility. Public signatures and no_std preserved. No builds or tests ran."
+    "H320 static audit of all production modules covered panic paths and narrowing, unsafe code, allocation bounds, deterministic iteration, float ordering, exhaustive enum matches and Stage-0 compatibility. Public signatures and no_std preserved. No builds or tests ran.",
+    "H348 static review after H320 (#4181) found zero remaining production numeric, character or raw-pointer as casts. Migrate private launch, observation, image and placement tables and replace silent casts. No compilation, lint execution or tests ran."
   ]
 }

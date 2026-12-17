@@ -139,16 +139,62 @@ impl Mode {
         MODES.iter().find(|m| m.1 == value && m.2 == ansi).map(|m| m.0)
     }
 
+    const fn index(self) -> usize {
+        match self {
+            Self::DisableKeyboard => 0,
+            Self::Insert => 1,
+            Self::SendReceive => 2,
+            Self::Linefeed => 3,
+            Self::CursorKeys => 4,
+            Self::Col132 => 5,
+            Self::SlowScroll => 6,
+            Self::ReverseColors => 7,
+            Self::Origin => 8,
+            Self::Wraparound => 9,
+            Self::Autorepeat => 10,
+            Self::MouseX10 => 11,
+            Self::CursorBlinking => 12,
+            Self::CursorVisible => 13,
+            Self::EnableMode3 => 14,
+            Self::ReverseWrap => 15,
+            Self::AltScreenLegacy => 16,
+            Self::KeypadKeys => 17,
+            Self::BackarrowKey => 18,
+            Self::EnableLeftRightMargin => 19,
+            Self::MouseNormal => 20,
+            Self::MouseButton => 21,
+            Self::MouseAny => 22,
+            Self::FocusEvent => 23,
+            Self::MouseUtf8 => 24,
+            Self::MouseSgr => 25,
+            Self::MouseAlternateScroll => 26,
+            Self::MouseUrxvt => 27,
+            Self::MouseSgrPixels => 28,
+            Self::IgnoreKeypadWithNumlock => 29,
+            Self::AltEscPrefix => 30,
+            Self::AltSendsEscape => 31,
+            Self::ReverseWrapExtended => 32,
+            Self::AltScreen => 33,
+            Self::SaveCursor => 34,
+            Self::AltScreenSaveCursorClear => 35,
+            Self::BracketedPaste => 36,
+            Self::SynchronizedOutput => 37,
+            Self::GraphemeCluster => 38,
+            Self::ReportColorScheme => 39,
+            Self::InBandSizeReports => 40,
+        }
+    }
+
     pub const fn bit(self) -> u64 {
-        1 << self as usize
+        1 << self.index()
     }
 
     pub fn value(self) -> u16 {
-        MODES[self as usize].1
+        MODES[self.index()].1
     }
 
     pub fn is_ansi(self) -> bool {
-        MODES[self as usize].2
+        MODES[self.index()].2
     }
 }
 

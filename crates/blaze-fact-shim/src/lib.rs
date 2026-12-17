@@ -48,8 +48,9 @@ use blaze_build_script::{
 #[cfg(unix)]
 use blaze_core::wait::{Clock as _, Deadline, Monotonic, Waited, readable};
 use blaze_ids::ContentId;
+use blaze_own::blaze_int::Cast;
 use blaze_own::cap::{String as CapString, Vec as CapVec};
-use blaze_own::{Alloc, DropWith, Heap, LinearGuard};
+use blaze_own::{Alloc, DropWith, FixedVec, Heap, LinearGuard};
 #[cfg(unix)]
 use blaze_sys::{
     Fd,
@@ -63,8 +64,9 @@ use blaze_sys::{
 pub const REPLY_V1: &str = "pkg-config-reply-v1\n";
 
 const PROBE_READ_LIMIT: usize = 4 * 1024 * 1024;
+const MAX_FACT_FILE_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum byte length accepted for a `rustc` probe snippet (stdin or file).
-pub const MAX_PROBE_SNIPPET_BYTES: u64 = PROBE_READ_LIMIT as u64;
+pub const MAX_PROBE_SNIPPET_BYTES: u64 = Cast::<usize, u64>::widen(PROBE_READ_LIMIT);
 #[cfg(unix)]
 const RPC_DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
 #[cfg(unix)]
@@ -85,7 +87,7 @@ pub fn reply_digest(code: i32, stdout: &[u8], stderr: &[u8]) -> ContentId {
         let mut hash = blaze_ids::Hasher::new("blaze build-script spawn reply wide 1");
         hash.update(&code.to_le_bytes());
         for part in [stdout, stderr] {
-            hash.update(&(part.len() as u64).to_le_bytes()).update(part);
+            hash.update(&Cast::<usize, u64>::widen(part.len()).to_le_bytes()).update(part);
         }
         return hash.finish();
     };
@@ -182,16 +184,6 @@ fn open_regular_with(path: &Path, options: &mut std::fs::OpenOptions) -> io::Res
     Ok(file)
 }
 
-fn read_regular(path: &Path) -> io::Result<std::vec::Vec<u8>> {
-    // Pins, probe tables and RPC readiness files can grow during a read.
-    // Bound actual bytes and avoid reserving from the file's reported length.
-    const MAX_FACT_FILE_BYTES: usize = 64 * 1024 * 1024;
-    let file = open_regular(path)?;
-    let mut bytes = std::vec::Vec::new();
-    read_bounded(file, MAX_FACT_FILE_BYTES, |chunk| bytes.extend_from_slice(chunk))?;
-    Ok(bytes)
-}
-
 fn read_bounded(mut reader: impl io::Read, mut remaining: usize, mut append: impl FnMut(&[u8])) -> io::Result<()> {
     let mut buf = [0u8; 8192];
     loop {
@@ -256,8 +248,19 @@ impl core::fmt::Display for RpcReadyError {
 /// `Ok(None)` when dynamic probe RPC is not enabled for this run.
 pub fn load_rpc_ready(folder: &Path) -> Result<Option<RpcReady>, RpcReadyError> {
     let path = folder.join(RPC_DIR).join(RPC_READY_FILE);
-    match read_regular(&path) {
-        Ok(bytes) => fact_shim::decode_rpc_ready(&bytes)
+    // The v1 readiness record is 48 bytes. Keep it inline and finish the bounded
+    // read even on malformed input so I/O errors still precede decode errors.
+    let mut bytes = FixedVec::<u8, 64>::new();
+    let mut fits = Ok(());
+    let read = open_regular(&path).and_then(|file| {
+        read_bounded(file, MAX_FACT_FILE_BYTES, |chunk| {
+            if bytes.try_extend(chunk.iter().copied()).is_err() {
+                fits = Err(fact_shim::ShimError::RpcReady);
+            }
+        })
+    });
+    match read {
+        Ok(()) => fits.and_then(|()| fact_shim::decode_rpc_ready(bytes.as_slice()))
             .map(Some)
             .map_err(|source| RpcReadyError::Decode { path, source }),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -542,11 +545,12 @@ pub fn rpc_ask_rustc_probe<'a>(
 /// and why; it never runs the machine's tool.
 pub fn shim_main(heap: &Heap) -> i32 {
     let alloc = heap.alloc();
-    let argv: std::vec::Vec<std::string::String> = match std::env::args_os().map(|a| a.into_string()).collect::<Result<_, _>>() {
-        Ok(argv) => argv,
-        Err(_) => return say_refused("an argument is not UTF-8"),
-    };
-    let Some((argv0, rest)) = argv.split_first() else { return say_refused("no argv[0]") };
+    let mut argv = GuardedVec::new_in(alloc);
+    for arg in std::env::args_os() {
+        let Ok(arg) = arg.into_string() else { return say_refused("an argument is not UTF-8") };
+        argv.push(arg);
+    }
+    let Some((argv0, rest)) = argv.as_slice().split_first() else { return say_refused("no argv[0]") };
     let mut args = LinearGuard::new(CapVec::new(), |args| args.drop_with(alloc));
     with alloc = alloc {
         args.extend_from_iter(rest.iter().map(|arg| arg.as_str()));
@@ -571,11 +575,11 @@ pub fn shim_main(heap: &Heap) -> i32 {
         say_err("", text.as_str())
     };
     let pins_path = folder.join(PINS_FILE);
-    let pins_bytes = match read_regular(&pins_path) {
+    let pins_bytes = match read_file_capped(&pins_path, MAX_FACT_FILE_BYTES, alloc) {
         Ok(bytes) => bytes,
         Err(e) => return say_err(&pins_path.to_string_lossy(), &e.to_string()),
     };
-    let text = match core::str::from_utf8(&pins_bytes) {
+    let text = match core::str::from_utf8(pins_bytes.as_slice()) {
         Ok(text) => text,
         Err(e) => return say_err(&pins_path.to_string_lossy(), &e.to_string()),
     };
@@ -587,11 +591,11 @@ pub fn shim_main(heap: &Heap) -> i32 {
         match probe_ask::classify(&args, alloc) {
             Ok(Ask::Compile(compile)) => {
                 let probes_path = folder.join(PROBES_FILE);
-                let probes_bytes = match read_regular(&probes_path) {
+                let probes_bytes = match read_file_capped(&probes_path, MAX_FACT_FILE_BYTES, alloc) {
                     Ok(bytes) => bytes,
                     Err(e) => return say_err(&probes_path.to_string_lossy(), &e.to_string()),
                 };
-                let probes = with alloc = alloc { fact_shim::decode_probes(&probes_bytes) };
+                let probes = with alloc = alloc { fact_shim::decode_probes(probes_bytes.as_slice()) };
                 let (probe_host, probe_rows) = match probes {
                     Ok(decoded) => decoded,
                     Err(e) => return say_err("", &e.to_string()),

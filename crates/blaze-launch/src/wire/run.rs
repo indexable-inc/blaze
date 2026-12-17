@@ -52,7 +52,7 @@ const COMPLETION_MAGIC: &[u8; 3] = b"BT\x01";
 const MARKER_HEADER: usize = COMPLETION_MAGIC.len() + 1 + 2;
 /// Maximum socket frame including the four-byte big-endian length.
 pub const COMPLETION_FRAME_MAX: usize = 4 + MARKER_HEADER + PANIC_PAYLOAD_MAX;
-const _: () = assert!(COMPLETION_FRAME_MAX <= u16::MAX as usize);
+const _: () = assert!(COMPLETION_FRAME_MAX <= blaze_own::blaze_int::Cast::<u16, usize>::widen(u16::MAX));
 
 /// A panic's UTF-8 message, possibly shortened at a character boundary. A missing
 /// substring in a truncated message cannot disprove an expected panic message.

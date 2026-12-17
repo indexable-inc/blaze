@@ -22,6 +22,8 @@
 use core::alloc::Allocator;
 use core::fmt;
 
+use blaze_own::{Alloc, DropWith, Erased, LinearGuard, cap::Vec as CapVec};
+
 use crate::record::{Datum, Fixup, Kind, Place, Record, Through, To, What};
 use crate::sink::Bytes;
 use crate::wire::Arch;
@@ -83,12 +85,22 @@ impl Entry {
 
 /// The pool of a record, and so the body's placed length. A function of the record alone.
 pub struct Pool<A: Allocator> {
-    entries: blaze_own::Vec<Entry, A>,
+    alloc: Erased<A>,
+    entries: CapVec<Entry>,
     /// Indexed by fixup ordinal. Direct and slot references need no entry, so a
     /// trailing run of those (including a wholly pool-free record) costs nothing.
-    indices: blaze_own::Vec<usize, A>,
+    indices: CapVec<usize>,
     /// The body's length, placed: its code, then the pool.
     pub len: u64,
+}
+
+impl<A: Allocator> Drop for Pool<A> {
+    fn drop(&mut self) {
+        with alloc = self.alloc.handle() {
+            self.entries.clear_and_free();
+            self.indices.clear_and_free();
+        }
+    }
 }
 
 const NO_ENTRY: usize = usize::MAX;
@@ -101,7 +113,13 @@ fn bucket(entries: &[Entry], slots: &[usize], through: Through, to: To) -> usize
         To::Place(n) => 1 + 2 * u64::from(n),
         To::Data(n) => 2 + 2 * u64::from(n),
     };
-    let key = (target << 2) | through as u64;
+    let tag = match through {
+        Through::Direct => 0,
+        Through::Got => 1,
+        Through::Tlv => 2,
+        Through::TlsDesc => 3,
+    };
+    let key = (target << 2) | tag;
     let hash = key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
     let len = slots.len();
     if len < 2 || !len.is_power_of_two() {
@@ -130,11 +148,11 @@ fn bucket(entries: &[Entry], slots: &[usize], through: Through, to: To) -> usize
 
 /// Append only on first use. The index never determines layout and dies before placement.
 #[inline]
-fn intern<A: Allocator>(
-    entries: &mut blaze_own::Vec<Entry, A>,
-    slots: &mut blaze_own::Vec<usize, A>,
+fn intern(
+    entries: &mut CapVec<Entry>,
+    slots: &mut CapVec<usize>,
     entry: Entry,
-) -> Result<usize, PlaceError> {
+) -> Result<usize, PlaceError> using alloc: Alloc<'_> {
     const TINY: usize = 8;
     let invalid_slot = PlaceError { at: None, what: "invalid pool hash table", value: entry.at };
     let next = entries.len();
@@ -151,7 +169,7 @@ fn intern<A: Allocator>(
         let capacity = next.checked_mul(4).ok_or(PlaceError {
             at: None,
             what: "pool hash table size overflow",
-            value: next as u64,
+            value: crate::wide(next),
         })?;
         slots.try_reserve_exact(capacity - slots.len()).map_err(pool_allocation)?;
         slots.clear();
@@ -175,18 +193,18 @@ fn pool_allocation(cause: blaze_own::AllocFailure) -> PlaceError {
         blaze_own::AllocFailure::CapacityOverflow { len, additional, .. } => PlaceError {
             at: None,
             what: "pool table capacity overflow",
-            value: (len as u64).saturating_add(additional as u64),
+            value: crate::wide(len).saturating_add(crate::wide(additional)),
         },
         blaze_own::AllocFailure::Refused { layout, .. } => PlaceError {
             at: None,
             what: "allocator refused pool table bytes",
-            value: layout.size() as u64,
+            value: crate::wide(layout.size()),
         },
     }
 }
 
 fn padded_code_len(record: &Record<'_>) -> Result<u64, PlaceError> {
-    crate::bundle_archive::padded_len(record.bytes.len()).map(|len| len as u64).ok_or(PlaceError {
+    crate::bundle_archive::padded_len(record.bytes.len()).map(crate::wide).ok_or(PlaceError {
         at: None,
         what: "padded code size overflow",
         value: record.size,
@@ -199,46 +217,51 @@ pub fn pool<A: Allocator + Clone>(record: &Record<'_>, alloc: A) -> Result<Pool<
     if record.what != What::Code {
         return Err(PlaceError { at: None, what: "a static's record placed as code", value: 0 });
     }
-    if record.size != record.bytes.len() as u64 {
+    if record.size != crate::wide(record.bytes.len()) {
         return Err(PlaceError { at: None, what: "code size differs from its bytes", value: record.size });
     }
-    // Which places are functions, read once: a list in a record is read item by item.
-    // clone: allocator handles for the scratch index and both retained columns.
-    let mut functions = blaze_own::Vec::try_with_capacity_in(record.places.len(), alloc.clone())
-        .map_err(pool_allocation)?;
-    functions.extend(record.places.iter().map(|it| it == Place::Function));
-    let mut slots = blaze_own::Vec::new_in(alloc.clone());
     let mut pool = Pool {
-        entries: blaze_own::Vec::new_in(alloc.clone()),
-        indices: blaze_own::Vec::new_in(alloc),
+        alloc: Erased::new(alloc),
+        entries: CapVec::new(),
+        indices: CapVec::new(),
         len: padded_code_len(record)?,
     };
-    for (ordinal, fixup) in record.fixups.iter().enumerate() {
-        let through = fixup.kind.through();
-        let function = match fixup.to {
-            To::Place(place) => *functions.get(place as usize).ok_or_else(|| {
-                refuse(&fixup, "against a place absent from the record", u64::from(place))
-            })?,
-            To::Data(datum) if datum as usize >= record.data.len() => {
-                return Err(refuse(&fixup, "against a datum absent from the record", u64::from(datum)));
+    let handle = pool.alloc.handle();
+    with alloc = handle {
+        // Read each place once. The temporary tables expire before the pool moves.
+        let mut functions = LinearGuard::new(
+            CapVec::try_with_capacity(record.places.len()).map_err(pool_allocation)?,
+            |table| table.drop_with(handle),
+        );
+        functions.extend_from_iter(record.places.iter().map(|it| it == Place::Function));
+        let mut slots = LinearGuard::new(CapVec::new(), |table| table.drop_with(handle));
+        for (ordinal, fixup) in record.fixups.iter().enumerate() {
+            let through = fixup.kind.through();
+            let function = match fixup.to {
+                To::Place(place) => *functions.get(crate::index(place)).ok_or_else(|| {
+                    refuse(&fixup, "against a place absent from the record", u64::from(place))
+                })?,
+                To::Data(datum) if crate::index(datum) >= record.data.len() => {
+                    return Err(refuse(&fixup, "against a datum absent from the record", u64::from(datum)));
+                }
+                To::Data(_) | To::Own => false,
+            };
+            // A function's GOT entry is its slot word.
+            if through == Through::Direct || (through == Through::Got && function) {
+                continue;
             }
-            To::Data(_) | To::Own => false,
-        };
-        // A function's GOT entry is its slot word.
-        if through == Through::Direct || (through == Through::Got && function) {
-            continue;
+            let entry = Entry { through, to: fixup.to, at: pool.len };
+            let next = pool.entries.len();
+            let index = intern(&mut pool.entries, &mut slots, entry)?;
+            if index == next {
+                pool.len = pool.len.checked_add(entry.width()).ok_or_else(|| {
+                    refuse(&fixup, "pool extends past the address space", pool.len)
+                })?;
+            }
+            pool.indices.try_reserve(ordinal + 1 - pool.indices.len()).map_err(pool_allocation)?;
+            pool.indices.resize(ordinal, NO_ENTRY);
+            pool.indices.push(index);
         }
-        let entry = Entry { through, to: fixup.to, at: pool.len };
-        let next = pool.entries.len();
-        let index = intern(&mut pool.entries, &mut slots, entry)?;
-        if index == next {
-            pool.len = pool.len.checked_add(entry.width()).ok_or_else(|| {
-                refuse(&fixup, "pool extends past the address space", pool.len)
-            })?;
-        }
-        pool.indices.try_reserve(ordinal + 1 - pool.indices.len()).map_err(pool_allocation)?;
-        pool.indices.resize(ordinal, NO_ENTRY);
-        pool.indices.push(index);
     }
     Ok(pool)
 }
@@ -304,12 +327,12 @@ pub fn absolutes<A: Allocator>(
                     To::Own => true,
                     To::Data(_) => false,
                     To::Place(place) => {
-                        record.places.iter().nth(place as usize) == Some(Place::Function)
+                        record.places.iter().nth(crate::index(place)) == Some(Place::Function)
                     }
                 };
                 if !within {
                     let what = "is relative to something outside the launcher's code mapping";
-                    return Err(refuse(&fixup, what, fixup.kind as u64));
+                    return Err(refuse(&fixup, what, fixup.kind.tag()));
                 }
             }
             // Through a pool entry or a slot's word: in the mapping.
@@ -330,10 +353,10 @@ fn address(
     match to {
         To::Own => Ok(at),
         To::Data(datum) => data
-            .get(datum as usize)
+            .get(crate::index(datum))
             .copied()
             .ok_or_else(|| refuse(fixup, "against a datum that was not placed", u64::from(datum))),
-        To::Place(place) => match bounds.get(place as usize) {
+        To::Place(place) => match bounds.get(crate::index(place)) {
             Some(Bound::Function { thunk, .. }) => Ok(*thunk),
             Some(Bound::At(address)) => Ok(*address),
             Some(Bound::Tls { .. }) => Err(refuse(
@@ -349,7 +372,7 @@ fn address(
 /// The thunk and argument of the thread-local a fixup is against.
 fn thread_local(fixup: &Fixup, bounds: &[Bound]) -> Result<(u64, u64), PlaceError> {
     match fixup.to {
-        To::Place(place) => match bounds.get(place as usize) {
+        To::Place(place) => match bounds.get(crate::index(place)) {
             Some(Bound::Tls { thunk, arg }) => Ok((*thunk, *arg)),
             Some(Bound::At(_) | Bound::Function { .. }) | None => Err(refuse(
                 fixup,
@@ -374,7 +397,7 @@ pub fn place<A: Allocator, O: Bytes>(
     data: &[u64],
     out: &mut O,
 ) -> Result<(), PlaceError> {
-    if record.what != What::Code || record.size != record.bytes.len() as u64 {
+    if record.what != What::Code || record.size != crate::wide(record.bytes.len()) {
         return Err(PlaceError { at: None, what: "expected a complete code record", value: record.size });
     }
     let code_end = padded_code_len(record)?;
@@ -385,14 +408,14 @@ pub fn place<A: Allocator, O: Bytes>(
     }
     if bounds.len() != record.places.len() {
         let what = "the record's places and what the bind gave for them differ in number";
-        return Err(PlaceError { at: None, what, value: bounds.len() as u64 });
+        return Err(PlaceError { at: None, what, value: crate::wide(bounds.len()) });
     }
     if data.len() != record.data.len() {
         let what = "the record's data and the addresses they were placed at differ in number";
-        return Err(PlaceError { at: None, what, value: data.len() as u64 });
+        return Err(PlaceError { at: None, what, value: crate::wide(data.len()) });
     }
     let size = match usize::try_from(pool.len) {
-        Ok(len) if len <= isize::MAX as usize && at.checked_add(pool.len).is_some() => len,
+        Ok(len) if isize::try_from(len).is_ok() && at.checked_add(pool.len).is_some() => len,
         Ok(_) | Err(_) => {
             return Err(PlaceError { at: None, what: "body past the address space", value: pool.len });
         }
@@ -438,7 +461,7 @@ pub fn place<A: Allocator, O: Bytes>(
         } else if through == Through::Direct {
             address(&fixup, fixup.to, at, bounds, data)?
         } else if let (Through::Got, To::Place(place)) = (through, fixup.to) {
-            let Some(Bound::Function { word, .. }) = bounds.get(place as usize) else {
+            let Some(Bound::Function { word, .. }) = bounds.get(crate::index(place)) else {
                 let what = "goes through a word and the pool has none for it";
                 return Err(refuse(&fixup, what, u64::from(place)));
             };
@@ -446,10 +469,10 @@ pub fn place<A: Allocator, O: Bytes>(
         } else {
             return Err(refuse(&fixup, "goes through a word and the pool has none", 0));
         };
-        if u64::from(fixup.at) + fixup.kind.width() > record.bytes.len() as u64 {
+        if u64::from(fixup.at) + fixup.kind.width() > crate::wide(record.bytes.len()) {
             return Err(refuse(&fixup, "past the end of the code", record.size));
         }
-        let field = bytes.get_mut(fixup.at as usize..)
+        let field = bytes.get_mut(crate::index(fixup.at)..)
             .ok_or_else(|| refuse(&fixup, "past the end of the code", record.size))?;
         let value = target.wrapping_add_signed(fixup.addend);
         patch(record.arch, &fixup, field, value, at + u64::from(fixup.at))?;
@@ -458,7 +481,7 @@ pub fn place<A: Allocator, O: Bytes>(
         return Err(PlaceError {
             at: None,
             what: "pool contains entries unused by the record",
-            value: (pool.entries.len() - initialized) as u64,
+            value: crate::wide(pool.entries.len() - initialized),
         });
     }
     Ok(())
@@ -486,7 +509,7 @@ pub(crate) fn validate_static(record: &Record<'_>) -> Result<(), PlaceError> {
         if let Some(fixup) = record.fixups.iter().next() {
             return Err(refuse(&fixup, "a zero-filled static cannot have fixups", record.size));
         }
-    } else if record.bytes.len() as u64 != record.size {
+    } else if crate::wide(record.bytes.len()) != record.size {
         return Err(PlaceError { at: None, what: "static size differs from its bytes", value: record.size });
     }
     Ok(())
@@ -503,10 +526,10 @@ pub fn place_static<O: Bytes>(
     validate_static(record)?;
     if bounds.len() != record.places.len() || data.len() != record.data.len() {
         let what = "the static's places or data and what was given for them differ in number";
-        return Err(PlaceError { at: None, what, value: bounds.len() as u64 });
+        return Err(PlaceError { at: None, what, value: crate::wide(bounds.len()) });
     }
     let size = match usize::try_from(record.size) {
-        Ok(len) if len <= isize::MAX as usize => len,
+        Ok(len) if isize::try_from(len).is_ok() => len,
         Ok(_) | Err(_) => {
             return Err(PlaceError { at: None, what: "a static past the address space", value: record.size });
         }
@@ -528,7 +551,7 @@ fn absolute(
             return Err(refuse(&fixup, "in data, and not the absolute address of a place or a datum", 0));
         }
         let value = address(&fixup, fixup.to, 0, bounds, data)?.wrapping_add_signed(fixup.addend);
-        let Some(field) = bytes.get_mut(fixup.at as usize..).and_then(|tail| tail.get_mut(..8)) else {
+        let Some(field) = bytes.get_mut(crate::index(fixup.at)..).and_then(|tail| tail.get_mut(..8)) else {
             return Err(refuse(&fixup, "past the end of the bytes", 0));
         };
         field.copy_from_slice(&value.to_le_bytes());
@@ -550,7 +573,7 @@ fn read32(field: &[u8]) -> u32 {
 fn patch(arch: Arch, fixup: &Fixup, field: &mut [u8], value: u64, p: u64) -> Result<(), PlaceError> {
     let relative = i64::from_le_bytes(value.wrapping_sub(p).to_le_bytes());
     let x86 = arch == Arch::X86_64;
-    let short = refuse(fixup, "incomplete fixup field", field.len() as u64);
+    let short = refuse(fixup, "incomplete fixup field", crate::wide(field.len()));
     let width = usize::try_from(fixup.kind.width()).map_err(|_| short)?;
     let field = field.get_mut(..width).ok_or(short)?;
     let word = read32(field);
@@ -608,7 +631,7 @@ fn patch(arch: Arch, fixup: &Fixup, field: &mut [u8], value: u64, p: u64) -> Res
         | Kind::PageOffset12 | Kind::GotPageOffset12 | Kind::TlvPageOffset12
         | Kind::TlsDescLd64Lo12 | Kind::TlsDescAddLo12 | Kind::TlsDescCall => {
             let what = "a kind the record's instruction set does not have";
-            return Err(refuse(fixup, what, fixup.kind as u64));
+            return Err(refuse(fixup, what, fixup.kind.tag()));
         }
     }
     Ok(())
@@ -622,8 +645,8 @@ mod tests {
     #[test]
     fn promotion_preserves_both_parts_of_the_key() {
         let alloc = blaze_own::testing::heap().alloc();
-        let mut entries = blaze_own::Vec::new_in(alloc);
-        let mut slots = blaze_own::Vec::new_in(alloc);
+        let mut entries = LinearGuard::new(CapVec::new(), |table| table.drop_with(alloc));
+        let mut slots = LinearGuard::new(CapVec::new(), |table| table.drop_with(alloc));
         let keys = [
             (Through::Got, To::Own),
             (Through::Got, To::Place(0)),
@@ -638,8 +661,10 @@ mod tests {
         for n in [8, 9] {
             for (i, &(through, to)) in keys[..n].iter().enumerate() {
                 let entry = Entry { through, to, at: entries.len() as u64 };
-                assert_eq!(intern(&mut entries, &mut slots, entry), Ok(i));
-                assert_eq!(intern(&mut entries, &mut slots, entry), Ok(i));
+                with alloc = alloc {
+                    assert_eq!(intern(&mut entries, &mut slots, entry), Ok(i));
+                    assert_eq!(intern(&mut entries, &mut slots, entry), Ok(i));
+                }
             }
             assert_eq!(slots.is_empty(), n == 8);
             assert_eq!(entries.len(), n);

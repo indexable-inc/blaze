@@ -78,6 +78,12 @@ mod tests;
 
 use core::fmt;
 
+pub(crate) use blaze_own::blaze_int::idx as index;
+
+pub(crate) const fn wide(value: usize) -> u64 {
+    blaze_own::blaze_int::Cast::<usize, u64>::widen(value)
+}
+
 pub use launch::{Bind, Committed, Config, Edit, Launch, LaunchPlant, Placed, Target, Write};
 
 /// The global heap, under the name the drivers knew it by.

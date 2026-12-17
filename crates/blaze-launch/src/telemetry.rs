@@ -71,6 +71,22 @@ pub enum EventKind {
 }
 
 impl EventKind {
+    const fn tag(self) -> u8 {
+        match self {
+            Self::SpanEnter => 1,
+            Self::SpanExit => 2,
+            Self::SpanUnwound => 3,
+            Self::HookHit => 4,
+            Self::Alloc => 5,
+            Self::Free => 6,
+            Self::Io => 7,
+            Self::SyncWait => 8,
+            Self::ThreadBirth => 9,
+            Self::ThreadEnd => 10,
+            Self::Sample => 11,
+        }
+    }
+
     /// Decodes a raw byte from shared memory; unknown tags are refused (`None`).
     pub const fn from_raw(raw: u8) -> Option<EventKind> {
         match raw {
@@ -107,6 +123,22 @@ pub enum AllocOp {
     RustRealloc = 8,
     /// Rust `__rust_alloc_zeroed` / `__rdl_alloc_zeroed`.
     RustAllocZeroed = 9,
+}
+
+impl AllocOp {
+    const fn tag(self) -> u32 {
+        match self {
+            Self::Malloc => 1,
+            Self::Calloc => 2,
+            Self::Realloc => 3,
+            Self::Free => 4,
+            Self::PosixMemalign => 5,
+            Self::RustAlloc => 6,
+            Self::RustDealloc => 7,
+            Self::RustRealloc => 8,
+            Self::RustAllocZeroed => 9,
+        }
+    }
 }
 
 /// Which of the 4 Rust global-allocator entry slots an `AllocHook` stub wraps
@@ -152,6 +184,20 @@ pub enum IoOp {
     Connect = 5,
     Getenv = 6,
     MutexLock = 7,
+}
+
+impl IoOp {
+    const fn tag(self) -> u32 {
+        match self {
+            Self::Open => 1,
+            Self::Close => 2,
+            Self::Read => 3,
+            Self::Write => 4,
+            Self::Connect => 5,
+            Self::Getenv => 6,
+            Self::MutexLock => 7,
+        }
+    }
 }
 
 /// Unique per-thread span identifier (`SpanId(0)` means no parent span).
@@ -237,7 +283,7 @@ impl Event {
         parent: SpanId,
     ) -> Event {
         Event {
-            kind: kind as u8,
+            kind: kind.tag(),
             flags: 0,
             cpu: CPU_UNKNOWN,
             thread,
@@ -298,21 +344,21 @@ impl Event {
         caller_frames: [u64; 3],
     ) -> Event {
         let kind = match op {
-            AllocOp::Free | AllocOp::RustDealloc => EventKind::Free as u8,
+            AllocOp::Free | AllocOp::RustDealloc => EventKind::Free.tag(),
             AllocOp::Malloc
             | AllocOp::Calloc
             | AllocOp::Realloc
             | AllocOp::PosixMemalign
             | AllocOp::RustAlloc
             | AllocOp::RustRealloc
-            | AllocOp::RustAllocZeroed => EventKind::Alloc as u8,
+            | AllocOp::RustAllocZeroed => EventKind::Alloc.tag(),
         };
         Event {
             kind,
             flags: 0,
             cpu: CPU_UNKNOWN,
             thread,
-            slot_or_op: op as u32,
+            slot_or_op: op.tag(),
             _pad2: 0,
             ts_ns,
             a: ptr,
@@ -333,9 +379,9 @@ impl Event {
         caller_lr: u64,
     ) -> Event {
         let kind = match op {
-            IoOp::MutexLock => EventKind::SyncWait as u8,
+            IoOp::MutexLock => EventKind::SyncWait.tag(),
             IoOp::Open | IoOp::Close | IoOp::Read | IoOp::Write | IoOp::Connect | IoOp::Getenv => {
-                EventKind::Io as u8
+                EventKind::Io.tag()
             }
         };
         Event {
@@ -343,7 +389,7 @@ impl Event {
             flags: 0,
             cpu: CPU_UNKNOWN,
             thread,
-            slot_or_op: op as u32,
+            slot_or_op: op.tag(),
             _pad2: 0,
             ts_ns,
             a: duration_ns,
@@ -356,7 +402,7 @@ impl Event {
 
     pub const fn thread_lifecycle(thread: u32, birth: bool, ts_ns: u64) -> Event {
         Event {
-            kind: if birth { EventKind::ThreadBirth as u8 } else { EventKind::ThreadEnd as u8 },
+            kind: if birth { EventKind::ThreadBirth.tag() } else { EventKind::ThreadEnd.tag() },
             flags: 0,
             cpu: CPU_UNKNOWN,
             thread,
@@ -379,14 +425,14 @@ impl Event {
         spawn_frames: [u64; 3],
     ) -> Event {
         Event {
-            kind: EventKind::ThreadBirth as u8,
+            kind: EventKind::ThreadBirth.tag(),
             flags: 0,
             cpu: CPU_UNKNOWN,
             thread,
             slot_or_op: 0,
             _pad2: 0,
             ts_ns,
-            a: parent_thread as u64,
+            a: blaze_own::blaze_int::Cast::<u32, u64>::widen(parent_thread),
             b: 0,
             c: spawn_frames[0],
             d: spawn_frames[1],
@@ -406,17 +452,17 @@ impl Event {
         holder_pc: u64,
     ) -> Event {
         Event {
-            kind: EventKind::SyncWait as u8,
+            kind: EventKind::SyncWait.tag(),
             flags: 0,
             cpu: CPU_UNKNOWN,
             thread,
-            slot_or_op: IoOp::MutexLock as u32,
+            slot_or_op: IoOp::MutexLock.tag(),
             _pad2: 0,
             ts_ns,
             a: wait_ns,
             b: mutex_ptr,
             c: waiter_pc,
-            d: holder_thread as u64,
+            d: blaze_own::blaze_int::Cast::<u32, u64>::widen(holder_thread),
             e: holder_pc,
         }
     }

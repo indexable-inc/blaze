@@ -18,7 +18,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use blaze_cas::plain::check_segment;
 use blaze_ids::ContentId;
-use blaze_own::{SharedAlloc, Vec as OwnVec};
+use blaze_own::{DropWith, LinearGuard, SharedAlloc, Vec as OwnVec, cap::Vec as CapVec};
 
 use crate::bootstrap_stream::{
     BOOTSTRAP_USAGE, BootstrapArgs, BootstrapCliOutcome, BootstrapEffect, BootstrapError,
@@ -623,13 +623,20 @@ fn write_stderr_line(prefix: &str, body: &dyn fmt::Display) {
 
 /// Entry point for `blaze-launcher bootstrap ...`. Never returns.
 pub(crate) fn run_from_cli(alloc: SharedAlloc<'static>) -> ! {
-    let mut owned_args: OwnVec<std::string::String, SharedAlloc<'static>> = OwnVec::new_in(alloc);
+    std::process::exit(bootstrap_status(alloc));
+}
+
+// Return before exiting so every path runs the argument and unpacker destructors.
+fn bootstrap_status(alloc: SharedAlloc<'static>) -> i32 {
+    let local = alloc.local();
+    let mut owned_args = LinearGuard::new(CapVec::new(), |args| args.drop_with(local));
     for raw in std::env::args_os().skip(2) {
         match raw.into_string() {
             Ok(text) => {
-                if owned_args.try_push(text).is_err() {
+                let pushed = with alloc = local { owned_args.try_push(text) };
+                if pushed.is_err() {
                     write_stderr_line("blaze-launcher bootstrap error: ", &"argument allocation failed");
-                    std::process::exit(EXIT_FAILED);
+                    return EXIT_FAILED;
                 }
             }
             Err(_) => {
@@ -637,26 +644,28 @@ pub(crate) fn run_from_cli(alloc: SharedAlloc<'static>) -> ! {
                     "blaze-launcher bootstrap error: ",
                     &"non-UTF-8 CLI argument is unsupported",
                 );
-                std::process::exit(EXIT_BAD_ARGS);
+                return EXIT_BAD_ARGS;
             }
         }
     }
 
-    let parsed = match parse_bootstrap_args(
+    let parsed = parse_bootstrap_args(
         owned_args.as_slice().iter().map(std::string::String::as_str),
         alloc,
-    ) {
+    );
+    drop(owned_args);
+    let parsed = match parsed {
         Ok(BootstrapCliOutcome::Help) => {
             let mut stdout = io::stdout().lock();
             if stdout.write_all(BOOTSTRAP_USAGE.as_bytes()).is_err() {
-                std::process::exit(EXIT_FAILED);
+                return EXIT_FAILED;
             }
-            std::process::exit(0);
+            return 0;
         }
         Ok(BootstrapCliOutcome::Run(args)) => args,
         Err(err) => {
             write_stderr_line("blaze-launcher bootstrap error: ", &err);
-            std::process::exit(EXIT_BAD_ARGS);
+            return EXIT_BAD_ARGS;
         }
     };
 
@@ -677,13 +686,13 @@ pub(crate) fn run_from_cli(alloc: SharedAlloc<'static>) -> ! {
             )
             .is_err()
             {
-                std::process::exit(EXIT_FAILED);
+                return EXIT_FAILED;
             }
-            std::process::exit(0);
+            0
         }
         Err(err) => {
             write_stderr_line("blaze-launcher bootstrap error: ", &err);
-            std::process::exit(EXIT_FAILED);
+            EXIT_FAILED
         }
     }
 }

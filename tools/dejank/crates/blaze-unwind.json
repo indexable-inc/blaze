@@ -2,7 +2,7 @@
   "crate": "blaze-unwind",
   "status": "clean",
   "wave": 3,
-  "last_pr": 3984,
+  "last_pr": 4181,
   "fixed": [
     {
       "pr": 3984,
@@ -41,6 +41,15 @@
       "files": [
         "crates/blaze-unwind/src/lib.rs"
       ]
+    },
+    {
+      "lane": "H348",
+      "severity": "P1",
+      "summary": "Make Mach-O and ELF size and offset conversions explicit.",
+      "mechanism": "Use idx, Int::widen_to and checked address-space bounds. The ELF output already uses a caller-owned cap::Vec. Preserve rollback and output signatures.",
+      "files": [
+        "crates/blaze-unwind/src/lib.rs"
+      ]
     }
   ],
   "open": [],
@@ -55,6 +64,7 @@
     "H218 static review covered all of src/lib.rs. ELF zero-range FDEs retain their count, a zero record length terminates the walk, and Mach-O empty rows contribute no coverage. No shared atomics or process resources are present.",
     "H264 static audit. Reviewed the full source file against origin/main, including both LEB128 readers, allocator-backed vector operations and the test heap. No workspace signature mismatches or listed Stage-0 constructs remain. No builds or tests ran.",
     "H289 static audit. Verified export ELF .eh_frame_hdr bytes 01 1b 03 3b, LE 12 + 8n bytes, PC-relative pointer and sorted data-relative pairs. Shared Mach-O v1 writer uses 28-byte header, page kind 2, 511 entries per 4096-byte page and at most three personalities. Current mblaze resolves as_chunks_mut. No peer edit needed. No remaining requested Stage-0 traps found. No builds or tests ran.",
-    "H320 static audit of all six safe-by-default rules. Reviewed the full production module. Preserved no_std, explicit allocation and the public API. No builds or tests ran."
+    "H320 static audit of all six safe-by-default rules. Reviewed the full production module. Preserved no_std, explicit allocation and the public API. No builds or tests ran.",
+    "H348 static review after H320 (#4181) found zero remaining production numeric, character or raw-pointer as casts. Make Mach-O and ELF size and offset conversions explicit. No compilation, lint execution or tests ran."
   ]
 }

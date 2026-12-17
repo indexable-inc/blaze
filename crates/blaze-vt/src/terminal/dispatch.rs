@@ -1,7 +1,9 @@
 //! The parser's events to the terminal's operations (stream.zig `execute` 1057, `csiDispatch`
 //! 1089, `escDispatch` 2423; stream_terminal.zig for what each does and replies).
 
+use blaze_own::cap::Vec;
 use blaze_own::planted::Planted;
+use blaze_own::{DropWith, LinearGuard, replace_linear, swap_linear};
 
 use super::ops::{EraseDisplay, EraseLine};
 use super::{Effect, Mode, StatusDisplay, Terminal};
@@ -59,7 +61,7 @@ impl<P: Planted<VtPlant>> Sink for Terminal<'_, P> {
                     [b'+'] => Slot::G3,
                     _ => return self.unsupported(),
                 };
-                self.scr().charset.sets[slot as usize] = set;
+                self.scr().charset.sets[slot.index()] = set;
             }
             b'7' if none => self.save_cursor(),
             b'8' if none => self.restore_cursor(),
@@ -114,9 +116,11 @@ impl<P: Planted<VtPlant>> Sink for Terminal<'_, P> {
             self.stats.strings_truncated = self.stats.strings_truncated.saturating_add(1);
             return;
         }
-        let buf = core::mem::replace(&mut self.osc.bytes, blaze_own::Vec::new_in(self.alloc));
+        let alloc = self.alloc;
+        let mut buf = LinearGuard::new(Vec::<u8>::new(), move |v| v.drop_with(alloc));
+        swap_linear(&mut self.osc.bytes, &mut buf);
         self.osc(&buf, end);
-        self.osc.bytes = buf;
+        swap_linear(&mut self.osc.bytes, &mut buf);
         self.osc.bytes.clear();
     }
 
@@ -583,9 +587,11 @@ impl<P: Planted<VtPlant>> Terminal<'_, P> {
             [16] => self.size_report(reply::SizeReport::Csi16),
             [18] => self.size_report(reply::SizeReport::Csi18),
             [21] => {
-                let title = core::mem::replace(&mut self.title, blaze_own::Vec::new_in(self.alloc));
+                let alloc = self.alloc;
+                let mut title = LinearGuard::new(Vec::<u8>::new(), move |v| v.drop_with(alloc));
+                swap_linear(&mut self.title, &mut title);
                 self.reply(|o| reply::title_report(o, &title));
-                self.title = title;
+                swap_linear(&mut self.title, &mut title);
             }
             [22, 0 | 2] | [22, 0 | 2, _] => self.title_push(),
             [23, 0 | 2] | [23, 0 | 2, _] => self.title_pop(),
@@ -599,26 +605,28 @@ impl<P: Planted<VtPlant>> Terminal<'_, P> {
             self.stats.titles_evicted = self.stats.titles_evicted.saturating_add(1);
             return;
         }
-        let mut t = blaze_own::Vec::new_in(self.alloc);
+        let alloc = self.alloc;
+        let mut t = LinearGuard::new(Vec::<u8>::new(), move |v| v.drop_with(alloc));
         let full = self.title_stack.len() >= self.opts.caps.title_stack;
-        if t.try_reserve(self.title.len()).is_err()
-            || (!full && self.title_stack.try_reserve(1).is_err())
-        {
-            self.stats.titles_evicted = self.stats.titles_evicted.saturating_add(1);
-            return;
-        }
-        t.extend_from_slice(&self.title);
-        if full {
-            self.title_stack.remove_shift(0);
-            self.stats.titles_evicted = self.stats.titles_evicted.saturating_add(1);
-        }
-        self.title_stack.push(t);
+        with alloc = alloc {
+            if t.try_extend_from_slice(&self.title).is_err()
+                || (!full && self.title_stack.try_reserve(1).is_err())
+            {
+                self.stats.titles_evicted = self.stats.titles_evicted.saturating_add(1);
+                return;
+            }
+            if full {
+                self.title_stack.remove_shift(0).drop_with(alloc);
+                self.stats.titles_evicted = self.stats.titles_evicted.saturating_add(1);
+            }
+            self.title_stack.push(LinearGuard::dismiss(t));
+        };
     }
 
     /// CSI 23 t: the title from the stack, if any.
     fn title_pop(&mut self) {
         if let Some(t) = self.title_stack.pop() {
-            self.title = t;
+            replace_linear(&mut self.title, t).drop_with(self.alloc);
             self.effect(Effect::TitleChanged);
         }
     }

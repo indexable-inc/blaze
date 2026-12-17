@@ -45,21 +45,21 @@ impl<'a, O: Bytes> Writer<'a, O> {
     }
 
     pub fn bytes(&mut self, bytes: &[u8]) {
-        self.head(BYTES, bytes.len() as u64);
+        self.head(BYTES, crate::wide(bytes.len()));
         self.out.extend_from_slice(bytes);
     }
 
     pub fn text(&mut self, text: &str) {
-        self.head(TEXT, text.len() as u64);
+        self.head(TEXT, crate::wide(text.len()));
         self.out.extend_from_slice(text.as_bytes());
     }
 
     pub fn array(&mut self, items: usize) {
-        self.head(ARRAY, items as u64);
+        self.head(ARRAY, crate::wide(items));
     }
 
     pub fn map(&mut self, entries: usize) {
-        self.head(MAP, entries as u64);
+        self.head(MAP, crate::wide(entries));
     }
 
     pub fn bool(&mut self, value: bool) {
@@ -87,7 +87,7 @@ impl<'a> Reader<'a> {
 
     /// Direct decoders may receive an item without going through `split`.
     pub(super) fn frame(item: &'a [u8]) -> Result<Reader<'a>, WireError> {
-        let len = item.len() as u64;
+        let len = crate::wide(item.len());
         if len > u64::from(super::LONGEST_FRAME) {
             return Err(WireError::Long { len });
         }
@@ -219,7 +219,7 @@ impl<'a> Reader<'a> {
     pub fn map(&mut self, entries: usize, want: &'static str) -> Result<(), WireError> {
         let start = self.at;
         match self.map_len(want)? {
-            said if said == entries as u64 => Ok(()),
+            said if said == crate::wide(entries) => Ok(()),
             _ => Err(WireError::Type { at: start, want }),
         }
     }
