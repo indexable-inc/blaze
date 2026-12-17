@@ -819,21 +819,23 @@ pub(crate) fn sweep_parts_confined(
 #[cfg(all(test, windows))]
 #[test]
 fn confined_operations_refuse_unprotected_path_lookup() {
+    use crate::{ok, some};
+
     let root = crate::temp::TempDir::for_test("blaze-beneath-refusal-");
     let pinned = RootDir::open(root.path());
-    let rel = FileName::new("sub").unwrap();
+    let rel = some(FileName::new("sub"));
     let name = crate::DirName::Named(rel.clone());
-    std::fs::create_dir(root.join("sub")).unwrap();
+    ok(std::fs::create_dir(root.join("sub")));
     let scratch = root.join("sub/key.part-7");
-    std::fs::write(&scratch, b"keep").unwrap();
-    let file = FileName::new("sub/key.part-7").unwrap();
+    ok(std::fs::write(&scratch, b"keep"));
+    let file = some(FileName::new("sub/key.part-7"));
     let read = open_beneath_readonly(&pinned, root.path(), &file);
     let list = entries_confined(&pinned, root.path(), &rel, &name);
     let sweep = sweep_parts_confined(&pinned, root.path(), Some(&rel), |_, _| true);
     assert!(matches!(read, Err(e) if e.kind() == io::ErrorKind::Unsupported));
     assert!(matches!(list, Err(e) if e.kind() == io::ErrorKind::Unsupported));
     assert!(matches!(sweep, Err(e) if e.kind() == io::ErrorKind::Unsupported));
-    assert!(scratch.try_exists().unwrap());
+    assert!(ok(scratch.try_exists()));
 }
 
 #[cfg(all(test, unix))]
@@ -841,7 +843,7 @@ mod tests {
     use std::io;
 
     use crate::FileName;
-
+    use crate::{ok, some};
     use super::{BeneathRoute, Openat2Fact, WalkWhy, beneath_route, choose_route, refused};
 
     /// The route is decided from the stated fact of `openat2`, never from a failed open:
@@ -864,16 +866,16 @@ mod tests {
         }
         #[cfg(not(target_os = "linux"))]
         assert_eq!(choose_route(Openat2Fact::NotThisOs), BeneathRoute::Walk { why: WalkWhy::NotLinux });
-        let first = beneath_route().expect("the system's facts");
-        assert_eq!(beneath_route().expect("the system's facts"), first);
+        let first = ok(beneath_route());
+        assert_eq!(ok(beneath_route()), first);
     }
 
     /// The chosen route's refusal is the error, naming the file and the route and keeping the
     /// kernel's kind (a `NotFound` stays one: the readers make it `LentRead::NotFound`).
     #[test]
     fn a_refused_open_names_the_file_and_the_route() {
-        let rel = FileName::new("dir/missing").expect("a file name");
-        let route = beneath_route().expect("the system's facts");
+        let rel = some(FileName::new("dir/missing"));
+        let route = ok(beneath_route());
         let error = refused(route, &rel, io::Error::from(io::ErrorKind::NotFound));
         assert_eq!(error.kind(), io::ErrorKind::NotFound);
         let said = error.to_string();
@@ -886,18 +888,18 @@ mod tests {
         let parent = crate::temp::TempDir::for_test("blaze-beneath-sweep-");
         let root = parent.join("root");
         let moved = parent.join("moved");
-        std::fs::create_dir(&root).unwrap();
+        ok(std::fs::create_dir(&root));
         let pinned = super::RootDir::open(&root);
-        std::fs::rename(&root, &moved).unwrap();
-        std::fs::create_dir(&root).unwrap();
+        ok(std::fs::rename(&root, &moved));
+        ok(std::fs::create_dir(&root));
         let scratch = "key.part-7";
-        std::fs::write(root.join(scratch), b"replacement").unwrap();
+        ok(std::fs::write(root.join(scratch), b"replacement"));
         for _ in 0..2 {
-            std::fs::write(moved.join(scratch), b"original").unwrap();
-            let removed = super::sweep_parts_confined(&pinned, &root, None, |_, tag| tag == 7).unwrap();
+            ok(std::fs::write(moved.join(scratch), b"original"));
+            let removed = ok(super::sweep_parts_confined(&pinned, &root, None, |_, tag| tag == 7));
             assert_eq!(removed, 1);
-            assert!(!moved.join(scratch).try_exists().unwrap());
-            assert!(root.join(scratch).try_exists().unwrap());
+            assert!(!ok(moved.join(scratch).try_exists()));
+            assert!(ok(root.join(scratch).try_exists()));
         }
     }
 
@@ -911,28 +913,27 @@ mod tests {
 
         let root = crate::temp::TempDir::for_test("blaze-beneath-entries-");
         let sub = root.join("sub");
-        std::fs::create_dir_all(&sub).unwrap();
-        std::fs::write(sub.join("alpha.txt"), b"hello world").unwrap();
-        std::fs::write(sub.join("empty"), b"").unwrap();
-        std::fs::write(sub.join("exec.sh"), b"#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(sub.join("exec.sh"), std::fs::Permissions::from_mode(0o755)).unwrap();
-        std::fs::create_dir(sub.join("nested")).unwrap();
-        std::fs::write(sub.join("nested/inner"), b"x").unwrap();
-        std::os::unix::fs::symlink("alpha.txt", sub.join("link")).unwrap();
-        std::os::unix::fs::symlink("does-not-exist", sub.join("dangling")).unwrap();
+        ok(std::fs::create_dir_all(&sub));
+        ok(std::fs::write(sub.join("alpha.txt"), b"hello world"));
+        ok(std::fs::write(sub.join("empty"), b""));
+        ok(std::fs::write(sub.join("exec.sh"), b"#!/bin/sh\n"));
+        ok(std::fs::set_permissions(sub.join("exec.sh"), std::fs::Permissions::from_mode(0o755)));
+        ok(std::fs::create_dir(sub.join("nested")));
+        ok(std::fs::write(sub.join("nested/inner"), b"x"));
+        ok(std::os::unix::fs::symlink("alpha.txt", sub.join("link")));
+        ok(std::os::unix::fs::symlink("does-not-exist", sub.join("dangling")));
 
         let root_dir = super::RootDir::open(root.path());
-        let rel = FileName::new("sub").unwrap();
+        let rel = some(FileName::new("sub"));
         let dir_name = DirName::Named(rel.clone());
-        let listing = super::entries_confined(&root_dir, root.path(), &rel, &dir_name).unwrap();
+        let listing = ok(super::entries_confined(&root_dir, root.path(), &rel, &dir_name));
 
         let ns = crate::fs::stamp_ns;
-        let mut expected: Vec<(FileName, Stamp)> = std::fs::read_dir(&sub)
-            .unwrap()
+        let mut expected: Vec<(FileName, Stamp)> = ok(std::fs::read_dir(&sub))
             .map(|e| {
-                let e = e.unwrap();
-                let meta = std::fs::symlink_metadata(e.path()).unwrap();
-                let file = FileName::new(&format!("sub/{}", e.file_name().to_str().unwrap())).unwrap();
+                let e = ok(e);
+                let meta = ok(std::fs::symlink_metadata(e.path()));
+                let file = some(FileName::new(&format!("sub/{}", some(e.file_name().to_str()))));
                 let stamp = Stamp {
                     ino: meta.ino(),
                     size: meta.size(),
@@ -953,9 +954,9 @@ mod tests {
         }
         assert!(listing.find(".").is_none());
         assert!(listing.find("..").is_none());
-        assert!(listing.stamp(listing.find("alpha.txt").unwrap()).is_file());
-        assert!(listing.stamp(listing.find("nested").unwrap()).is_dir());
-        assert!(listing.stamp(listing.find("link").unwrap()).is_link());
-        assert!(listing.stamp(listing.find("dangling").unwrap()).is_link());
+        assert!(listing.stamp(some(listing.find("alpha.txt"))).is_file());
+        assert!(listing.stamp(some(listing.find("nested"))).is_dir());
+        assert!(listing.stamp(some(listing.find("link"))).is_link());
+        assert!(listing.stamp(some(listing.find("dangling"))).is_link());
     }
 }

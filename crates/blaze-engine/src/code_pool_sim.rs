@@ -1,9 +1,14 @@
+use crate::test_support::Require;
 use ::alloc::collections::{BTreeMap, BTreeSet, VecDeque as StdDeque};
 use ::alloc::{format, vec, vec::Vec};
 
 use blaze_sim::{Broke, Config, Tape, check, control};
 
-use super::*;
+use super::{
+    Action, Affinity, CapVec, Cause, Child, CodeKey, CodePool, ContentId, Demand, Error, Event,
+    Finished, MAX_AFFINITY_SKIPS, Options, Outcome, Plant, Producer, Record, Slot, Source, State,
+    Thread, Time, Wait, Worker,
+};
 use crate::pages::bep7::sat_u64;
 use crate::sim::{alloc, oracle};
 
@@ -151,7 +156,7 @@ impl<'g> Run<'g> {
     fn new(graph: &'g Graph, workers: usize, frontier: usize, seed: u64, plant: Plant) -> Result<Self, Broke> {
         let mut pool = CodePool::new(Options {
             alloc: alloc(), hash_seed: seed, children: 2, workers, frontier, demands: 128, deadline: Time(2048),
-        }).expect("the fixture has workers");
+        }).require("the fixture has workers");
         pool.plant = plant;
         let mut run = Self {
             graph, live: [true; 2], pool, model: Serial::default(), jobs: Vec::new(), owners: BTreeMap::new(),
@@ -499,7 +504,7 @@ fn a_producer_wait_keeps_the_request_deadline() {
     let deadline = Time(10);
     let mut pool = CodePool::new(Options {
         alloc: alloc(), hash_seed: 3, children: 1, workers: 1, frontier: 3, demands: 1, deadline,
-    }).unwrap();
+    }).checked_value();
     let k = key(GOOD_INPUT);
     let producer = Graph::producer(k);
     let w = Worker(0);
@@ -514,7 +519,7 @@ fn a_producer_wait_keeps_the_request_deadline() {
     let mut out = crate::last::guard_column(CapVec::new(), cap);
     for (i, (event, waiting)) in steps.into_iter().enumerate() {
         out.clear();
-        with alloc = cap { pool.step(Time(sat_u64(i) + 1), event, &mut out) }.unwrap();
+        with alloc = cap { pool.step(Time(sat_u64(i) + 1), event, &mut out) }.checked_value();
         assert_eq!(pool.next_wait(), Some((waiting, deadline)));
     }
     out.clear();
@@ -526,7 +531,7 @@ fn a_producer_wait_keeps_the_request_deadline() {
 fn producer_retries_and_new_demands_preserve_queue_order() {
     let mut pool = CodePool::new(Options {
         alloc: alloc(), hash_seed: 3, children: 2, workers: 1, frontier: 0, demands: 4, deadline: Time(10),
-    }).unwrap();
+    }).checked_value();
     let cap = alloc().local();
     let mut out = crate::last::guard_column(CapVec::new(), cap);
     let worker = Worker(0);
@@ -540,7 +545,7 @@ fn producer_retries_and_new_demands_preserve_queue_order() {
         Event::Looked { key: waiting, result: Ok(None) },
     ] {
         out.clear();
-        with alloc = cap { pool.step(Time(1), event, &mut out) }.unwrap();
+        with alloc = cap { pool.step(Time(1), event, &mut out) }.checked_value();
     }
     for (running, next, key, thread) in [
         (retry, waiting, key(LEFT), Thread(1)),
@@ -548,10 +553,10 @@ fn producer_retries_and_new_demands_preserve_queue_order() {
     ] {
         let producer = Graph::producer(running);
         out.clear();
-        with alloc = cap { pool.step(Time(2), Event::Finished { worker, key: running, result: Finished::Need(producer) }, &mut out) }.unwrap();
+        with alloc = cap { pool.step(Time(2), Event::Finished { worker, key: running, result: Finished::Need(producer) }, &mut out) }.checked_value();
         assert_eq!(out.as_slice(), &[Action::AwaitProducer { key: running, producer }]);
         out.clear();
-        with alloc = cap { pool.step(Time(2), Event::Produced { key: running, producer, result: Ok(()) }, &mut out) }.unwrap();
+        with alloc = cap { pool.step(Time(2), Event::Produced { key: running, producer, result: Ok(()) }, &mut out) }.checked_value();
 
         // Each release sees a fresh higher row id. A rotating cursor would
         // choose LEFT on the second release instead of wrapping to the retry.
@@ -561,7 +566,7 @@ fn producer_retries_and_new_demands_preserve_queue_order() {
             Event::Free(worker),
         ] {
             out.clear();
-            with alloc = cap { pool.step(Time(2), event, &mut out) }.unwrap();
+            with alloc = cap { pool.step(Time(2), event, &mut out) }.checked_value();
         }
         assert_eq!(out.as_slice(), &[Action::Build { worker, key: next, speculative: false }]);
     }
@@ -597,13 +602,13 @@ fn serial_demands_reuse_most_recently_warm_worker() {
     let deadline = Time(100);
     let mut pool = CodePool::new(Options {
         alloc: alloc(), hash_seed: 7, children: 1, workers: 3, frontier: 0, demands: 10, deadline,
-    }).unwrap();
+    }).checked_value();
     let cap = alloc().local();
     let mut out = crate::last::guard_column(CapVec::new(), cap);
     let mut t = 1u64;
     let mut step = |pool: &mut CodePool<'_>, event: Event<'_>, out: &mut CapVec<Action>| {
         out.clear();
-        with alloc = cap { pool.step(Time(t), event, out) }.unwrap();
+        with alloc = cap { pool.step(Time(t), event, out) }.checked_value();
         t += 1;
     };
     for w in 0..3 {
@@ -653,13 +658,13 @@ fn multi_suite_demands_route_by_suite_affinity_with_bounded_skip() {
     let deadline = Time(200);
     let mut pool = CodePool::new(Options {
         alloc: alloc(), hash_seed: 19, children: 3, workers: 3, frontier: 0, demands: 32, deadline,
-    }).unwrap();
+    }).checked_value();
     let cap = alloc().local();
     let mut out = crate::last::guard_column(CapVec::new(), cap);
     let mut t = 1u64;
     let mut step = |pool: &mut CodePool<'_>, event: Event<'_>, out: &mut CapVec<Action>| {
         out.clear();
-        with alloc = cap { pool.step(Time(t), event, out) }.unwrap();
+        with alloc = cap { pool.step(Time(t), event, out) }.checked_value();
         t += 1;
     };
     for w in 0..3 {
@@ -711,7 +716,7 @@ fn multi_suite_demands_route_by_suite_affinity_with_bounded_skip() {
     // on the next completion Suite 1 MUST run.
     let mut single = CodePool::new(Options {
         alloc: alloc(), hash_seed: 23, children: 2, workers: 1, frontier: 0, demands: 32, deadline,
-    }).unwrap();
+    }).checked_value();
     step(&mut single, Event::Free(Worker(0)), &mut out);
     let busy = key(30);
     step(&mut single, Event::Demand { child: Child(0), thread: Thread(1), key: busy, affinity: Affinity(0) }, &mut out);
@@ -753,10 +758,10 @@ fn reopen_exited_child_resets_slots_and_rejects_live_reopen() {
         demands: 16,
         deadline,
     })
-    .unwrap();
+    .checked_value();
     let cap = alloc().local();
     let mut out = crate::last::guard_column(CapVec::new(), cap);
-    with alloc = cap { pool.step(Time(1), Event::Free(Worker(0)), &mut out) }.unwrap();
+    with alloc = cap { pool.step(Time(1), Event::Free(Worker(0)), &mut out) }.checked_value();
 
     // Reopening a live child must fail loudly.
     out.clear();
@@ -766,12 +771,12 @@ fn reopen_exited_child_resets_slots_and_rejects_live_reopen() {
     let (k0, k1) = (key(1), key(2));
     for (t, k) in [(3u64, k0), (4u64, k1)] {
         out.clear();
-        with alloc = cap { pool.step(Time(t), Event::Demand { child: Child(0), thread: Thread(0), key: k, affinity: Affinity(0) }, &mut out) }.unwrap();
+        with alloc = cap { pool.step(Time(t), Event::Demand { child: Child(0), thread: Thread(0), key: k, affinity: Affinity(0) }, &mut out) }.checked_value();
         out.clear();
-        with alloc = cap { pool.step(Time(t), Event::Looked { key: k, result: Ok(Some(Record { identity: k.0, direct: &[] })) }, &mut out) }.unwrap();
+        with alloc = cap { pool.step(Time(t), Event::Looked { key: k, result: Ok(Some(Record { identity: k.0, direct: &[] })) }, &mut out) }.checked_value();
     }
     out.clear();
-    with alloc = cap { pool.step(Time(5), Event::Exited(Child(0)), &mut out) }.unwrap();
+    with alloc = cap { pool.step(Time(5), Event::Exited(Child(0)), &mut out) }.checked_value();
     assert_eq!(pool.next_wait(), None);
 
     // Double exit without reopen still fails loudly.
@@ -780,15 +785,15 @@ fn reopen_exited_child_resets_slots_and_rejects_live_reopen() {
 
     // Reopen Child(0): incarnation 2 asks k1 FIRST and must receive fresh Slot(0), not stale Slot(1).
     out.clear();
-    with alloc = cap { pool.step(Time(7), Event::Reopen(Child(0)), &mut out) }.unwrap();
+    with alloc = cap { pool.step(Time(7), Event::Reopen(Child(0)), &mut out) }.checked_value();
     out.clear();
-    with alloc = cap { pool.step(Time(8), Event::Demand { child: Child(0), thread: Thread(0), key: k1, affinity: Affinity(0) }, &mut out) }.unwrap();
+    with alloc = cap { pool.step(Time(8), Event::Demand { child: Child(0), thread: Thread(0), key: k1, affinity: Affinity(0) }, &mut out) }.checked_value();
     let published_slot = out.iter().find_map(|a| match *a {
         Action::Publish { demand, .. } => Some(demand.slot),
         Action::Lookup(_) | Action::AwaitProducer { .. } | Action::Build { .. } | Action::Refuse { .. } | Action::Cancel(_) => None,
     });
     assert_eq!(published_slot, Some(Slot(0)), "reopened child must start with fresh Slot(0) ordinals");
     out.clear();
-    with alloc = cap { pool.step(Time(9), Event::Exited(Child(0)), &mut out) }.unwrap();
+    with alloc = cap { pool.step(Time(9), Event::Exited(Child(0)), &mut out) }.checked_value();
     assert_eq!(pool.next_wait(), None);
 }

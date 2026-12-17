@@ -44,7 +44,18 @@ impl Aligned {
 }
 
 #[cfg(unix)]
-pub(crate) use unix::*;
+pub(crate) use unix::{
+    INTERRUPTS_MOST, euid, has_exited, kill, nofile, open_dir, pipe, poll, preadv, read, retry_intr,
+    retry_io, set_nonblocking, stat_at, timespec, utimens, write,
+};
+#[cfg(all(unix, not(target_os = "linux")))]
+pub(crate) use unix::{wait4, wait_exited};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) use unix::{idle_io, own_footprint, statfs};
+#[cfg(target_os = "linux")]
+pub(crate) use unix::{eventfd, ficlone, uname};
+#[cfg(target_os = "macos")]
+pub(crate) use unix::{FrameworkImage, attrs_bulk, chmod_no_follow, fclonefileat, footprint, no_cache, touch};
 
 #[cfg(unix)]
 mod unix {
@@ -553,18 +564,18 @@ mod tests {
     #[test]
     fn a_pipe_reads_back_what_was_written_and_polls_ready() {
         use std::os::fd::AsFd as _;
-        let (reader, writer) = std::io::pipe().unwrap();
-        assert_eq!(super::write(writer.as_fd(), b"blaze").unwrap(), 5);
+        let (reader, writer) = crate::ok(std::io::pipe());
+        assert_eq!(crate::ok(super::write(writer.as_fd(), b"blaze")), 5);
         let mut fds = [blaze_sys::posix::io::PollFd::new(
             blaze_sys::Fd::new(std::os::fd::AsRawFd::as_raw_fd(&reader)),
             blaze_sys::posix::io::PollEvents::IN,
         )];
-        assert_eq!(super::poll(&mut fds, 0).unwrap(), 1);
+        assert_eq!(crate::ok(super::poll(&mut fds, 0)), 1);
         let mut into = [0; 16];
-        assert_eq!(super::read(reader.as_fd(), &mut into).unwrap(), 5);
+        assert_eq!(crate::ok(super::read(reader.as_fd(), &mut into)), 5);
         assert_eq!(&into[..5], b"blaze");
         drop(writer);
-        assert_eq!(super::read(reader.as_fd(), &mut into).unwrap(), 0);
+        assert_eq!(crate::ok(super::read(reader.as_fd(), &mut into)), 0);
     }
 
     /// `getattrlistbulk`, which `Effect::Entries` lists a directory with on macOS, resolves
@@ -587,13 +598,13 @@ mod tests {
     #[test]
     fn a_bulk_call_packs_entries_of_the_root() {
         use std::os::fd::AsFd as _;
-        let dir = super::open_dir(c"/").unwrap();
+        let dir = crate::ok(super::open_dir(c"/"));
         let mut into = vec![0_u8; 8 << 10];
         use blaze_sys::posix::proc::{ATTR_CMN_NAME, ATTR_CMN_RETURNED_ATTRS};
         let common = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_NAME;
-        let count = super::attrs_bulk(dir.as_fd(), common, &mut into).unwrap();
+        let count = crate::ok(super::attrs_bulk(dir.as_fd(), common, &mut into));
         assert!(count > 0, "the root lists nothing");
-        let first = usize::try_from(u32::from_ne_bytes(into[..4].try_into().unwrap())).unwrap();
+        let first = crate::ok(usize::try_from(u32::from_ne_bytes(crate::ok(into[..4].try_into()))));
         assert!((24..=into.len()).contains(&first), "the first entry is {first} bytes");
     }
 
@@ -601,7 +612,7 @@ mod tests {
     #[test]
     fn a_missing_name_stats_as_not_found() {
         use std::os::fd::AsFd as _;
-        let dir = super::open_dir(c"/").unwrap();
+        let dir = crate::ok(super::open_dir(c"/"));
         assert!(super::stat_at(dir.as_fd(), c"tmp").is_ok());
         let missing = super::stat_at(dir.as_fd(), c"blaze-no-such-name-at-the-root").unwrap_err();
         assert_eq!(missing.raw_os_error(), Some(i32::from(blaze_sys::Errno::NoEnt.raw())));

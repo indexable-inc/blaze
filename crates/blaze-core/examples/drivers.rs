@@ -29,44 +29,54 @@ fn check(done: &Completion) {
     assert!(!matches!(done.done, Done::Failed(_)), "{done:?}");
 }
 
+fn file_name(name: &str) -> FileName {
+    let Some(file) = FileName::new(name) else {
+        panic!("invalid benchmark file name: {name}");
+    };
+    file
+}
+
 fn commit(driver: &mut impl Driver) -> Vec<f64> {
-    let file = FileName::new("commit/journal").unwrap();
+    let file = file_name("commit/journal");
     let bytes = vec![7u8; 3 << 10];
     (0..2000)
         .map(|n| {
             let began = Instant::now();
             let mut effects =
                 vec![Effect::Append { file: file.share(), bytes: bytes.clone(), tag: Tag(n) }];
-            run_until_idle(driver, &mut effects, |done, effects| {
+            if let Err(error) = run_until_idle(driver, &mut effects, |done, effects| {
                 check(&done);
                 if done.done == Done::Appended {
                     effects.push(Effect::Sync { file: file.share(), tag: done.tag });
                 }
-            }).expect("the effects end");
+            }) {
+                panic!("commit stalled: {error}");
+            }
             began.elapsed().as_secs_f64() * 1e6
         })
         .collect()
 }
 
 fn batch(driver: &mut impl Driver) -> Vec<f64> {
-    let files: Vec<FileName> =
-        (0..8).map(|n| FileName::new(&format!("batch/{n}")).unwrap()).collect();
+    let files: Vec<FileName> = (0..8).map(|n| file_name(&format!("batch/{n}"))).collect();
     let bytes = vec![9u8; 4 << 10];
     (0..200)
         .map(|_| {
             let began = Instant::now();
-            let mut effects: Vec<Effect> = (0usize..64)
+            let mut effects: Vec<Effect> = (0u8..64)
                 .map(|n| Effect::Append {
-                    file: files[n % 8].share(),
+                    file: files[usize::from(n % 8)].share(),
                     bytes: bytes.clone(),
-                    tag: Tag(u64::try_from(n).expect("batch index below 64")),
+                    tag: Tag(u64::from(n)),
                 })
                 .collect();
             let mut left = [8usize; 8];
-            run_until_idle(driver, &mut effects, |done, effects| {
+            if let Err(error) = run_until_idle(driver, &mut effects, |done, effects| {
                 check(&done);
                 if done.done == Done::Appended {
-                    let at = usize::try_from(done.tag.0 % 8).expect("file index below 8");
+                    let Ok(at) = usize::try_from(done.tag.0 % 8) else {
+                        panic!("file index below 8 must fit usize");
+                    };
                     left[at] -= 1;
                     if left[at] == 0 {
                         effects.push(Effect::Sync {
@@ -75,7 +85,9 @@ fn batch(driver: &mut impl Driver) -> Vec<f64> {
                         });
                     }
                 }
-            }).expect("the effects end");
+            }) {
+                panic!("batch stalled: {error}");
+            }
             began.elapsed().as_secs_f64() * 1e6
         })
         .collect()
@@ -87,7 +99,7 @@ fn reads(driver: &mut impl Driver, dir: &std::path::Path) -> std::io::Result<Vec
     std::fs::create_dir_all(dir.join("reads"))?;
     std::fs::write(&path, vec![3u8; 64 << 20])?;
     std::fs::read(&path)?;
-    let file = FileName::new(name).unwrap();
+    let file = file_name(name);
     let mut rng = SplitMix64::new(0x9e37_79b9_7f4a_7c15);
     Ok((0..5)
         .map(|_| {
@@ -98,12 +110,14 @@ fn reads(driver: &mut impl Driver, dir: &std::path::Path) -> std::io::Result<Vec
                 })
                 .collect();
             let began = Instant::now();
-            run_until_idle(driver, &mut effects, |done, _| {
+            if let Err(error) = run_until_idle(driver, &mut effects, |done, _| {
                 let Done::Read(bytes) = &done.done else {
                     panic!("unexpected read completion: {done:?}");
                 };
                 assert_eq!(bytes.len(), 4 << 10);
-            }).expect("the effects end");
+            }) {
+                panic!("reads stalled: {error}");
+            }
             began.elapsed().as_secs_f64() * 1e3
         })
         .collect())

@@ -96,6 +96,7 @@
     "H460 static audit and edits only. No local builds, checks or tests ran. Eradicated the last UnmanagedBitCol (dedup.rs, generation.rs) and AThinArcSlice (heat.rs) callers outside blaze-own. No stale #4292 error consumers found. CLI field access still depends on ReclaimPlan dereferencing.",
     "Wire decoding validates cumulative u32 slab offsets and ref/generation bounds before allocation, GC verifies exact ownership counts before mutation, and shared generation subtrees are traversed in linear time (#3895).",
     "Zero open P0/P1 findings verified at Wave-2 sign-off (#3895, #3906).",
-    "H201 static review covered durability, denial of service from preallocation, Stage-0 compatibility and wildcard matches. Confirmed #![forbid(unsafe_code)]. No code changes needed."
+    "H201 static review covered durability, denial of service from preallocation, Stage-0 compatibility and wildcard matches. Confirmed #![forbid(unsafe_code)]. No code changes needed.",
+    "H523 LLM-first whole-port: unwrap/expect 246->0, zero glob imports/numeric as casts/allows/finite-enum wildcards. Static review only; no builds or tests run."
   ]
 }

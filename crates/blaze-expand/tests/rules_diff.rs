@@ -51,7 +51,7 @@ impl ExpandCx for NoCx {
 }
 
 fn tokens(text: &str, edition: Edition) -> TokenStream<'static> {
-    lex(text, edition, blaze_own::testing::heap().alloc()).expect("the test's text lexes")
+    ok(lex(text, edition, blaze_own::testing::heap().alloc()), "the test's text lexes")
 }
 
 fn def(body: &str, edition: Edition) -> MacroDefinition<'static> {
@@ -232,13 +232,13 @@ fn the_oracle_catches_planted_differences() {
     let plants: [(&str, Plant); 5] = [
         ("drop the last token", |exp| {
             let len = exp.tokens.len() - 1;
-            exp.tokens = exp.tokens.copy_in(0..len, blaze_own::testing::heap().alloc()).expect("copies");
+            exp.tokens = ok(exp.tokens.copy_in(0..len, blaze_own::testing::heap().alloc()), "copies");
             exp.origins.truncate(len);
         }),
         ("make a token joint", |exp| {
             let mut copy = TokenStream::new_in(blaze_own::testing::heap().alloc());
             for at in 0..exp.tokens.len() {
-                copy.push_from(&exp.tokens, at).expect("copies");
+                ok(copy.push_from(&exp.tokens, at), "copies");
             }
             let mut out = TokenStream::new_in(blaze_own::testing::heap().alloc());
             for at in 0..copy.len() {
@@ -247,8 +247,8 @@ fn the_oracle_catches_planted_differences() {
                     (0, TokenKind::Ident { raw, .. }) => TokenKind::Ident { raw, spacing: Spacing::JointHidden },
                     (_, kind) => kind,
                 };
-                let ctx = out.import_ctx(&copy, token.ctx).expect("imports");
-                out.push(kind, copy.text_at(at), ctx).expect("pushes");
+                let ctx = ok(out.import_ctx(&copy, token.ctx), "imports");
+                ok(out.push(kind, copy.text_at(at), ctx), "pushes");
             }
             exp.tokens = out;
         }),
@@ -278,5 +278,13 @@ fn the_oracle_catches_planted_differences() {
         assert!(class_ok, "planted `{what}`, found {found:?}");
         // And the rendering the recordings hold sees it too.
         assert_ne!(compare::render(&base), compare::render(&planted), "planted `{what}`");
+    }
+}
+
+#[track_caller]
+fn ok<T, E: core::fmt::Debug>(result: Result<T, E>, message: &str) -> T {
+    match result {
+        Ok(value) => value,
+        Err(error) => panic!("{message}: {error:?}"),
     }
 }

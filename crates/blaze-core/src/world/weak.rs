@@ -687,7 +687,7 @@ impl Default for World {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Got, Ordering, Refusal, Update, World, halve};
 
     const RELAXED: Ordering = Ordering::Relaxed;
     const RELEASE: Ordering = Ordering::Release;

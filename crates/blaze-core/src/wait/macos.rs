@@ -401,6 +401,7 @@ pub fn sleep_until(
 
 #[cfg(test)]
 mod tests {
+    use crate::ok;
     use blaze_sys::{Errno, posix::thread::{RTLD_DEFAULT, symbol}};
     use std::{
         sync::{Arc, atomic::Ordering},
@@ -432,8 +433,8 @@ mod tests {
     /// this run, and a second look is no younger than the first.
     #[test]
     fn the_process_began_a_moment_ago() {
-        let first = super::process_age().expect("the process's start");
-        let second = super::process_age().expect("the process's start");
+        let first = ok(super::process_age());
+        let second = ok(super::process_age());
         assert!(first > Duration::ZERO && first < Duration::from_secs(3600), "{first:?}");
         assert!(second >= first, "{second:?} then {first:?}");
     }
@@ -496,9 +497,7 @@ mod tests {
         let word = AtomicU32::new(parking::PARKED);
         let wait = Duration::from_millis(30);
         let deadline = Deadline::after(clock.now(), wait);
-        let waited = Addresses
-            .wait("a test's wait nobody wakes", &word, parking::PARKED, Some(deadline), &clock)
-            .unwrap();
+        let waited = ok(Addresses.wait("a test's wait nobody wakes", &word, parking::PARKED, Some(deadline), &clock));
         assert_eq!(waited, Waited::Deadline);
         let took = clock.now();
         assert!(took >= wait, "the wait ended after {took:?}, before its deadline of {wait:?}");
@@ -512,9 +511,7 @@ mod tests {
         let clock = Monotonic::new();
         let word = AtomicU32::new(parking::NOTIFIED);
         let deadline = Deadline::after(clock.now(), Duration::from_secs(60));
-        let waited = Addresses
-            .wait("a test's wait on a moved word", &word, parking::PARKED, Some(deadline), &clock)
-            .unwrap();
+        let waited = ok(Addresses.wait("a test's wait on a moved word", &word, parking::PARKED, Some(deadline), &clock));
         assert_eq!(waited, Waited::Ready(()));
         assert!(clock.now() < Duration::from_secs(20), "it waited for its deadline");
     }
@@ -529,9 +526,7 @@ mod tests {
         Addresses.wake(&word);
         let wait = Duration::from_millis(20);
         let deadline = Deadline::after(clock.now(), wait);
-        let waited = Addresses
-            .wait("a test's wait after a wake", &word, parking::PARKED, Some(deadline), &clock)
-            .unwrap();
+        let waited = ok(Addresses.wait("a test's wait after a wake", &word, parking::PARKED, Some(deadline), &clock));
         assert_eq!(waited, Waited::Deadline, "a wake before the wait was kept by the kernel");
     }
 
@@ -547,9 +542,7 @@ mod tests {
                     let clock = Monotonic::new();
                     let deadline =
                         limited.then(|| Deadline::after(clock.now(), Duration::from_secs(120)));
-                    let waited = Addresses
-                        .wait("a test's wait for a wake", &word, parking::PARKED, deadline, &clock)
-                        .unwrap();
+                    let waited = ok(Addresses.wait("a test's wait for a wake", &word, parking::PARKED, deadline, &clock));
                     (waited, clock.now())
                 }
             });
@@ -562,10 +555,10 @@ mod tests {
                     break;
                 }
                 let next = Deadline::after(clock.now(), Duration::from_millis(1));
-                sleep_until("a test's pause between wakes", next, &clock).unwrap();
+                ok(sleep_until("a test's pause between wakes", next, &clock));
             }
             assert!(woke, "no wake found the thread waiting on the word (limited: {limited})");
-            let (waited, took) = waiter.join().unwrap();
+            let (waited, took) = ok(waiter.join());
             assert_eq!(waited, Waited::Ready(()));
             assert!(took < Duration::from_secs(100), "woken only after {took:?}");
             assert_eq!(word.load(Ordering::Relaxed), parking::PARKED);
@@ -582,30 +575,30 @@ mod tests {
             move || {
                 let clock = Monotonic::new();
                 let deadline = Deadline::after(clock.now(), Duration::from_secs(120));
-                let waited = parker.park("a test's park", Some(deadline), &clock).unwrap();
+                let waited = ok(parker.park("a test's park", Some(deadline), &clock));
                 (waited, clock.now())
             }
         });
         let clock = Monotonic::new();
         // Long enough that the thread is most often blocked by now; right either way.
         let pause = Deadline::after(clock.now(), Duration::from_millis(50));
-        sleep_until("a test's pause before its unpark", pause, &clock).unwrap();
+        ok(sleep_until("a test's pause before its unpark", pause, &clock));
         parker.unpark();
-        let (waited, took) = parked.join().unwrap();
+        let (waited, took) = ok(parked.join());
         assert_eq!(waited, Waited::Ready(()));
         assert!(took < Duration::from_secs(100), "unparked only after {took:?}");
 
         parker.unpark();
         let deadline = Deadline::after(clock.now(), Duration::from_secs(120));
         let began = clock.now();
-        let waited = parker.park("a test's park on a token", Some(deadline), &clock).unwrap();
+        let waited = ok(parker.park("a test's park on a token", Some(deadline), &clock));
         assert_eq!(waited, Waited::Ready(()));
         assert!(clock.now() - began < Duration::from_secs(100), "the token was not taken at once");
 
         let wait = Duration::from_millis(20);
         let began = clock.now();
         let deadline = Deadline::after(began, wait);
-        let waited = parker.park("a test's park nobody unparks", Some(deadline), &clock).unwrap();
+        let waited = ok(parker.park("a test's park nobody unparks", Some(deadline), &clock));
         assert_eq!(waited, Waited::Deadline);
         assert!(clock.now() - began >= wait, "the park ended before its deadline");
     }

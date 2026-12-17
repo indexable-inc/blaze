@@ -24,6 +24,7 @@ use crate::{
     Frame, Tag,
     chunks::CHUNK,
     frame::table::{FrameTable, TableRefused},
+    ok,
 };
 
 /// What the model test runs against: the code as it is, or with the bug planted.
@@ -63,8 +64,8 @@ fn oracle(text: String) -> Broke {
 /// ones are spans.
 fn size(tape: &Tape) -> usize {
     match tape.one_in(3, "large") {
-        true => (100 << 10) + usize::try_from(tape.below(1400 << 10, "large size")).expect("bounded size"),
-        false => 1 + usize::try_from(tape.below(4096, "size")).expect("bounded size"),
+        true => (100 << 10) + ok(usize::try_from(tape.below(1400 << 10, "large size"))),
+        false => 1 + ok(usize::try_from(tape.below(4096, "size"))),
     }
 }
 
@@ -153,7 +154,7 @@ fn run(tape: &Tape, plant: Plant) -> Result<(), Broke> {
                 let zeroed = op == 4 && matches!(plant, Plant::Clean);
                 let new_size = match grows {
                     true => old.size() + size(tape),
-                    false => 1 + usize::try_from(tape.below(crate::tag::as_u64(old.size()), "shrunk size")).expect("bounded size"),
+                    false => 1 + ok(usize::try_from(tape.below(crate::tag::as_u64(old.size()), "shrunk size"))),
                 };
                 let new_align = match tape.one_in(4, "another alignment") {
                     true => align(tape),
@@ -286,7 +287,7 @@ fn growth_in_place_that_ignores_the_blocks_end_is_caught() {
 /// Prints (with `--nocapture`): `alone: abandoned by growth: 1048576 bytes in 1 growths; used 9437184 of capacity 8388608`
 #[test]
 fn a_vector_alone_grows_a_million_elements_within_its_size_and_a_chunk() {
-    let frame = Frame::with_reserve(1 << 30, Tag::Mir).expect("reserve");
+    let frame = ok(Frame::with_reserve(1 << 30, Tag::Mir));
     let mut values: Vec<u64, &Frame> = Vec::new_in(&frame);
     let mut moves = 0;
     let mut at = values.as_ptr();
@@ -297,7 +298,7 @@ fn a_vector_alone_grows_a_million_elements_within_its_size_and_a_chunk() {
         }
         at = values.as_ptr();
     }
-    assert!(values.iter().enumerate().all(|(i, &it)| it == u64::try_from(i).expect("fits u64")));
+    assert!(values.iter().enumerate().all(|(i, &it)| it == crate::tag::as_u64(i)));
     let bytes = values.capacity() * size_of::<u64>();
     let abandoned = frame.abandoned();
     println!("alone: {abandoned}; used {} of capacity {bytes}", frame.used());
@@ -316,7 +317,7 @@ fn a_vector_alone_grows_a_million_elements_within_its_size_and_a_chunk() {
 /// `M >= 2` and `N` at least half the smaller vector's final bytes.
 #[test]
 fn two_vectors_interleaved_fall_back_and_the_counter_says_so() {
-    let mut frame = Frame::with_reserve(1 << 30, Tag::Mir).expect("reserve");
+    let mut frame = ok(Frame::with_reserve(1 << 30, Tag::Mir));
     let smaller = {
         let mut a: Vec<u64, &Frame> = Vec::new_in(&frame);
         let mut b: Vec<u64, &Frame> = Vec::new_in(&frame);
@@ -324,7 +325,7 @@ fn two_vectors_interleaved_fall_back_and_the_counter_says_so() {
             a.push(i);
             b.push(!i);
         }
-        assert!(a.iter().zip(&b).enumerate().all(|(i, (&a, &b))| a == u64::try_from(i).expect("fits u64") && b == !(u64::try_from(i).expect("fits u64"))));
+        assert!(a.iter().zip(&b).enumerate().all(|(i, (&a, &b))| a == crate::tag::as_u64(i) && b == !a));
         a.capacity().min(b.capacity()) * size_of::<u64>()
     };
     let abandoned = frame.abandoned();
@@ -348,17 +349,17 @@ fn two_vectors_interleaved_fall_back_and_the_counter_says_so() {
 #[test]
 fn a_frame_table_under_interleaved_allocations_copies_and_abandons_nothing() {
     const ROWS: usize = 1_000_000;
-    let frame = Frame::with_reserve(1 << 30, Tag::Mir).expect("reserve");
+    let frame = ok(Frame::with_reserve(1 << 30, Tag::Mir));
     {
-        let mut table: FrameTable<'_, u64> = frame.table(ROWS).expect("reserve");
+        let mut table: FrameTable<'_, u64> = ok(frame.table(ROWS));
         let first = table.as_slice().as_ptr();
         for i in 0..crate::tag::as_u64(ROWS) {
-            let index = table.try_push(i).expect("within its rows");
+            let index = ok(table.try_push(i));
             assert_eq!(u64::from(index), i);
             frame.alloc(i.to_le_bytes()[0]);
         }
         assert_eq!(table.as_slice().as_ptr(), first, "no row moved");
-        assert!(table.iter().enumerate().all(|(i, &it)| it == u64::try_from(i).expect("fits u64")));
+        assert!(table.iter().enumerate().all(|(i, &it)| it == crate::tag::as_u64(i)));
         let rows = ROWS * size_of::<u64>();
         println!("table: {}; committed {} for {rows}", frame.abandoned(), table.committed());
         assert_eq!(frame.abandoned(), Abandoned::default());
@@ -367,7 +368,7 @@ fn a_frame_table_under_interleaved_allocations_copies_and_abandons_nothing() {
         assert!(frame.used() <= ROWS + CHUNK, "the frame holds only the small allocations");
         assert_eq!(table.peak(), rows);
     }
-    let frame = Frame::with_reserve(1 << 30, Tag::Mir).expect("reserve");
+    let frame = ok(Frame::with_reserve(1 << 30, Tag::Mir));
     let mut vector: Vec<u64, &Frame> = Vec::new_in(&frame);
     for i in 0..crate::tag::as_u64(ROWS) {
         vector.push(i);
@@ -383,10 +384,10 @@ fn a_frame_table_under_interleaved_allocations_copies_and_abandons_nothing() {
 /// Prints: `test frame::grow::tests::a_full_frame_table_refuses_by_type ... ok`
 #[test]
 fn a_full_frame_table_refuses_by_type() {
-    let frame = Frame::with_reserve(1 << 20, Tag::Mir).expect("reserve");
-    let mut table: FrameTable<'_, u32> = frame.table(3).expect("reserve");
+    let frame = ok(Frame::with_reserve(1 << 20, Tag::Mir));
+    let mut table: FrameTable<'_, u32> = ok(frame.table(3));
     for i in 0..3 {
-        assert_eq!(table.try_push(i).expect("room"), i);
+        assert_eq!(ok(table.try_push(i)), i);
     }
     match table.try_push(3) {
         Err(TableRefused::Full { tag, asked, peak, reserve, .. }) => {

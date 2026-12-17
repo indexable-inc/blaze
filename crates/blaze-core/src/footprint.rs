@@ -195,7 +195,7 @@ fn footprint(pid: pid_t) -> io::Result<Usage> {
 #[cfg(test)]
 mod tests {
     use blaze_sys::posix::{proc, signal::SIGKILL};
-    use super::*;
+    use super::{Watch, entries, pid_t};
 
     /// A shell running `script`, by its pid: a driver holds a process by its pid and reaps it
     /// ([`end`]), so no `Child` is kept.
@@ -206,14 +206,15 @@ mod tests {
     fn spawn(script: &str) -> pid_t {
         let mut command = std::process::Command::new("/bin/sh");
         command.args(["-c", script]).env_clear().stdout(std::process::Stdio::piped());
-        pid_t::try_from(command.spawn().unwrap().id()).expect("macOS child PID fits pid_t")
+        let child = crate::ok(command.spawn());
+        crate::ok(pid_t::try_from(child.id()))
     }
 
     /// Waits for it to exit, stops the watch, then reaps it, as a driver does.
     fn end(pid: pid_t, watch: Watch) -> (core::ffi::c_int, u64) {
-        crate::process::wait_exited(pid).unwrap();
-        let peak = watch.stop().unwrap();
-        let (status, _) = crate::process::reap(pid).unwrap();
+        crate::ok(crate::process::wait_exited(pid));
+        let peak = crate::ok(watch.stop());
+        let (status, _) = crate::ok(crate::process::reap(pid));
         (status, peak)
     }
 
@@ -223,9 +224,9 @@ mod tests {
     #[test]
     fn a_peak_that_cannot_be_read_is_an_error() {
         let child = spawn("exit 0");
-        let watch = Watch::start(child, 1 << 30).unwrap();
-        crate::process::wait_exited(child).unwrap();
-        crate::process::reap(child).unwrap();
+        let watch = crate::ok(Watch::start(child, 1 << 30));
+        crate::ok(crate::process::wait_exited(child));
+        crate::ok(crate::process::reap(child));
         let error = watch.stop().expect_err("a reaped process has no footprint to read");
         assert!(error.to_string().contains(&format!("process {child}")), "{error}");
     }
@@ -236,7 +237,7 @@ mod tests {
         // Doubles a string until it is a gigabyte, unless it is stopped first.
         let child =
             spawn(r#"x=a; i=0; while [ $i -lt 30 ]; do x="$x$x"; i=$((i+1)); done; exit 0"#);
-        let watch = Watch::start(child, limit).unwrap();
+        let watch = crate::ok(Watch::start(child, limit));
         let (status, peak) = end(child, watch);
         assert!(proc::WIFSIGNALED(status), "it ran to its end: {status:#x}");
         assert_eq!(proc::WTERMSIG(status), SIGKILL);
@@ -246,7 +247,7 @@ mod tests {
     #[test]
     fn a_process_within_its_limit_runs_to_its_end() {
         let child = spawn("exit 3");
-        let watch = Watch::start(child, 1 << 30).unwrap();
+        let watch = crate::ok(Watch::start(child, 1 << 30));
         let (status, peak) = end(child, watch);
         assert!(!proc::WIFSIGNALED(status));
         assert_eq!(proc::WEXITSTATUS(status), 3);
@@ -258,15 +259,15 @@ mod tests {
     #[test]
     fn a_watch_taken_out_names_nothing_once_its_slot_is_another_s() {
         let first = spawn("sleep 0.2; exit 0");
-        let watch = Watch::start(first, 1 << 30).unwrap();
+        let watch = crate::ok(Watch::start(first, 1 << 30));
         let late = Watch { id: watch.id, pid: watch.pid };
         let (status, _) = end(first, watch);
         assert!(!proc::WIFSIGNALED(status));
         let second = spawn("sleep 0.2; exit 0");
-        let live = Watch::start(second, 1 << 30).unwrap();
+        let live = crate::ok(Watch::start(second, 1 << 30));
         assert_eq!(late.remove(), 0, "a stale handle");
         drop(late);
-        assert!(entries().as_ref().unwrap().contains(live.id), "the live watch is left as it is");
+        assert!(crate::some(entries().as_ref()).contains(live.id), "the live watch is left as it is");
         let (status, peak) = end(second, live);
         assert!(!proc::WIFSIGNALED(status) && peak > 0);
     }
@@ -277,8 +278,8 @@ mod tests {
         let grows =
             spawn(r#"x=a; i=0; while [ $i -lt 30 ]; do x="$x$x"; i=$((i+1)); done; exit 0"#);
         let small = spawn("sleep 0.3; exit 0");
-        let small_watch = Watch::start(small, 1 << 30).unwrap();
-        let grows_watch = Watch::start(grows, 32 << 20).unwrap();
+        let small_watch = crate::ok(Watch::start(small, 1 << 30));
+        let grows_watch = crate::ok(Watch::start(grows, 32 << 20));
         let (grew, _) = end(grows, grows_watch);
         let (stayed, _) = end(small, small_watch);
         assert!(proc::WIFSIGNALED(grew) && proc::WTERMSIG(grew) == SIGKILL, "{grew:#x}");

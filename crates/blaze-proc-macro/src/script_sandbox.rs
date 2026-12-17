@@ -2100,11 +2100,15 @@ impl GitFiles for GitView<'_> {
                         return None;
                     }
                 };
-                let kind = match meta.file_type() {
-                    t if t.is_symlink() => git::FileKind::Symlink,
-                    t if t.is_dir() => git::FileKind::Dir,
-                    t if t.is_file() => git::FileKind::File,
-                    _ => git::FileKind::Other,
+                let file_type = meta.file_type();
+                let kind = if file_type.is_symlink() {
+                    git::FileKind::Symlink
+                } else if file_type.is_dir() {
+                    git::FileKind::Dir
+                } else if file_type.is_file() {
+                    git::FileKind::File
+                } else {
+                    git::FileKind::Other
                 };
                 #[cfg(unix)]
                 {
@@ -2531,7 +2535,8 @@ mod repo_root_tests;
 
 #[cfg(test)]
 mod submodule_tests {
-    use super::*;
+    use super::{Filetype, GitFiles, GitView, Node, git, mem_tree_with_submodules};
+    use crate::TestValue as _;
 
     #[test]
     fn mem_tree_skips_sibling_submodules_and_fails_closed_on_package_local_submodules() {
@@ -2543,9 +2548,9 @@ mod submodule_tests {
             None,
         );
         // Normal files and parent directory listing work; sibling submodule outside `pkg` is ignored.
-        assert!(tree.node("Cargo.toml").expect("manifest").is_some());
-        assert!(tree.node("sibling_sub").expect("outside dir").is_none());
-        let Some(Node::Folder(root_entries)) = tree.node("").expect("root dir") else {
+        assert!(tree.node("Cargo.toml").required("manifest").is_some());
+        assert!(tree.node("sibling_sub").required("outside dir").is_none());
+        let Some(Node::Folder(root_entries)) = tree.node("").required("root dir") else {
             panic!("root must be a folder");
         };
         assert!(root_entries.iter().any(|(name, ft)| name.as_slice() == b"v8" && *ft == Filetype::Directory));
@@ -2553,7 +2558,7 @@ mod submodule_tests {
 
         // Package-local submodule and any path beneath it fail closed with TreeFault::Submodule.
         for bad in ["v8", "v8/include/v8.h"] {
-            let err = tree.node(bad).err().expect("submodule path must fail closed");
+            let err = tree.node(bad).err().required("submodule path must fail closed");
             let msg = err.to_string();
             assert!(msg.contains("unpopulated git submodule `v8`"), "{msg}");
             assert!(msg.contains("abababababababababababababababababababab"), "{msg}");

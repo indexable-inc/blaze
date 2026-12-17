@@ -119,12 +119,13 @@ fn layout(anchor: &Path, alloc: Alloc<'static>) -> Result<blaze_manifest::layout
 }
 
 /// A file mapped read-only and private, for the rest of the run (the example never unmaps).
+#[cfg(all(unix, target_pointer_width = "64"))]
 fn map(path: &Path) -> std::io::Result<&'static [u8]> {
     use std::os::fd::AsRawFd as _;
     let file = std::fs::File::open(path)?;
     let len = isize::try_from(file.metadata()?.len())
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "record exceeds slice limit"))?
-        as usize;
+        .unsigned_abs();
     if len == 0 {
         return Ok(&[]);
     }
@@ -144,8 +145,14 @@ fn map(path: &Path) -> std::io::Result<&'static [u8]> {
 }
 
 // SAFETY: the 64-bit Darwin/Linux mmap ABI uses size_t, three ints and off_t.
+#[cfg(all(unix, target_pointer_width = "64"))]
 unsafe extern "C" {
     fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut u8;
+}
+
+#[cfg(not(all(unix, target_pointer_width = "64")))]
+fn map(path: &Path) -> std::io::Result<&'static [u8]> {
+    Ok(Box::leak(std::fs::read(path)?.into_boxed_slice()))
 }
 
 /// blaze-fetch's store folder: one file a record, `records/<hex of the key>`.
@@ -599,6 +606,11 @@ fn class(seen: &Seen) -> char {
 }
 
 fn main() {
+    #[cfg(target_pointer_width = "64")]
+    const FRAME_RESERVE: usize = 1 << 36;
+    #[cfg(not(target_pointer_width = "64"))]
+    const FRAME_RESERVE: usize = 1 << 30;
+
     let args: Vec<String> = std::env::args().collect();
     let (Some(root), Some(store)) = (args.get(1).map(PathBuf::from), args.get(2).map(PathBuf::from)) else {
         eprintln!("usage: census <workspace dir> <blaze-fetch store folder> [--detail]");
@@ -608,8 +620,10 @@ fn main() {
     // An entry that takes no grant yet (a plain `fn main`): the run's memory is one frame
     // taken from the OS here, kept for the process's life since the lock and the resolution
     // below are `'static`, and handed down.
-    let frame: &'static blaze_mem::Frame =
-        Box::leak(Box::new(blaze_mem::Frame::with_reserve(1 << 36, blaze_mem::Tag::Other).expect("the entry's frame")));
+    let frame: &'static blaze_mem::Frame = match blaze_mem::Frame::with_reserve(FRAME_RESERVE, blaze_mem::Tag::Other) {
+        Ok(frame) => Box::leak(Box::new(frame)),
+        Err(error) => panic!("the entry's frame: {error:?}"),
+    };
     let erased: &'static blaze_own::Erased<&'static blaze_mem::Frame> = Box::leak(Box::new(blaze_own::Erased::new(frame)));
     let alloc = erased.handle();
 
@@ -702,15 +716,16 @@ fn main() {
     let mut users: Vec<Vec<usize>> = vec![Vec::new(); units.len()];
     for (at, unit) in units.iter().enumerate() {
         for dep in unit.deps.iter() {
-            users[dep.unit.0 as usize].push(at);
+            users[dep.unit.index()].push(at);
         }
         if let Some(script) = unit.build_script {
-            users[script.0 as usize].push(at);
+            users[script.index()].push(at);
         }
     }
     let mut native_rows = Vec::new();
     for at in &scripts {
-        let id = blaze_unit_graph::UnitId(u32::try_from(*at).expect("unit graph index fits UnitId"));
+        let Ok(index) = u32::try_from(*at) else { panic!("unit graph index {at} exceeds UnitId") };
+        let id = blaze_unit_graph::UnitId(index);
         let runner = blaze_build_script::native::runner(&graph, id, alloc);
         let blaze_build_script::native::Runner::Native { because } = runner else { continue };
         let mut seen = vec![false; units.len()];
@@ -726,7 +741,7 @@ fn main() {
             }
         }
         let unit = &units[*at];
-        let by = &units[because.0 as usize];
+        let by = &units[because.index()];
         native_rows.push(format!("native {} {} (by {} {}): {behind} units behind", unit.name, unit.version, by.name, by.version));
     }
     native_rows.sort();
@@ -741,7 +756,7 @@ fn main() {
         let unit = &units[*at];
         // A package's script is one unit per feature set (and side) it is built with.
         // The side is the served unit's: a script itself always runs on the host.
-        let served = units.iter().find(|u| u.build_script.is_some_and(|s| s.0 as usize == *at));
+        let served = units.iter().find(|u| u.build_script.is_some_and(|s| s.index() == *at));
         let side = served.map_or("unserved", |u| if u.for_host { "host" } else { "target" });
         let side = format!("{side} [{}]", unit.features.iter().map(|f| f.as_str()).collect::<Vec<_>>().join(","));
         let key = format!("{} {}", unit.name, unit.version);
@@ -766,7 +781,8 @@ fn main() {
         scan(&files, &mut seen);
         seen.crate_includes = crate_includes(src, package.lib.as_ref().map(|l| l.root.as_str()));
         for dep in unit.deps.iter() {
-            seen.build_deps.push(format!("{} {}", units[dep.unit.0 as usize].name, units[dep.unit.0 as usize].version));
+            let dependency = &units[dep.unit.index()];
+            seen.build_deps.push(format!("{} {}", dependency.name, dependency.version));
         }
         rows.insert(key, (seen, vec![side], package.links.as_ref().map(|l| l.as_str().to_string())));
     }
@@ -814,7 +830,8 @@ fn main() {
     // Packages of the lock the graph did not reach: how many have a build script.
     let (mut with, mut without, mut absent) = (0, 0, 0);
     for (n, _) in lock.packages.iter().enumerate() {
-        let id = LockId(u32::try_from(n).expect("package index fits LockId"));
+        let Ok(index) = u32::try_from(n) else { panic!("package index {n} exceeds LockId") };
+        let id = LockId(index);
         if reached.contains(&id) {
             continue;
         }

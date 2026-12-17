@@ -243,6 +243,7 @@ include!("../iovec.rs");
 
 #[cfg(test)]
 mod uninit_tests {
+    use crate::test_support::ok;
     use super::{IoSliceMut, MsgFlags, recvmsg};
     use core::mem::MaybeUninit;
 
@@ -251,7 +252,7 @@ mod uninit_tests {
     #[test]
     fn a_receive_fills_uninitialized_room() {
         assert_eq!(size_of::<IoSliceMut<'_>>(), size_of::<libc::iovec>());
-        let [a, b] = super::super::sock::socketpair(1, 1, 0).unwrap(); // AF_UNIX, SOCK_STREAM
+        let [a, b] = ok(super::super::sock::socketpair(1, 1, 0)); // AF_UNIX, SOCK_STREAM
         assert_eq!(super::sendmsg(a.fd(), &[], MsgFlags::from_bits(super::MSG_ZEROCOPY)), Err(crate::Errno::Inval));
         assert_eq!(crate::linux::write(a.fd(), b"blaze"), Ok(5));
         let mut room = [MaybeUninit::<u8>::uninit(); 16];
@@ -259,7 +260,7 @@ mod uninit_tests {
             recvmsg(b.fd(), &mut [IoSliceMut::uninit(&mut room)], MsgFlags::from_bits(0x20)),
             Err(crate::Errno::Inval)
         );
-        let got = recvmsg(b.fd(), &mut [IoSliceMut::uninit(&mut room)], MsgFlags::NONE).unwrap();
+        let got = ok(recvmsg(b.fd(), &mut [IoSliceMut::uninit(&mut room)], MsgFlags::NONE));
         assert_eq!(got, 5);
         // SAFETY: the receive initialized the first `got` bytes.
         let bytes: [u8; 5] = core::array::from_fn(|n| unsafe { room[n].assume_init() });

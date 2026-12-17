@@ -8,7 +8,7 @@ use std::ops::Range;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use blaze_sim::{Config, Tape};
 
-use crate::{Region, Tag};
+use crate::{Region, Tag, ok};
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use crate::{racy, tag};
 
@@ -50,14 +50,13 @@ fn resident(region: &Region, at: usize, len: usize) -> usize {
     assert!(at <= region.reserved() - len);
     let mut pages = vec![0u8; len / page]; // alloc: a test's residency vector
     // SAFETY: the range is page-aligned inside the live region; `pages` holds one byte a page.
-    unsafe {
+    ok(unsafe {
         blaze_sys::posix::io::mincore(
             region.at(at),
             len,
             &mut pages,
         )
-    }
-    .expect("mincore");
+    });
     pages.iter().filter(|&&it| it & 1 != 0).count()
 }
 
@@ -74,12 +73,12 @@ fn the_pools_four_tib_reservation_is_granted_and_gives_pages_back() {
     let pages = [0, POOL_RESERVATION / 2, POOL_RESERVATION - PAGE];
     for (n, &at) in pages.iter().enumerate() {
         assert_eq!(ends_of(&region, at), [0; 16], "untouched reads zero");
-        region.reuse(at, PAGE).expect("reuse a page of the reservation");
-        write_page(&region, at, u8::try_from(n).expect("small index") + 1);
+        ok(region.reuse(at, PAGE));
+        write_page(&region, at, ok(u8::try_from(n)) + 1);
     }
     assert_eq!(region.held(), 3 * PAGE);
     for (n, &at) in pages.iter().enumerate() {
-        assert_eq!(ends_of(&region, at), [u8::try_from(n).expect("small index") + 1; 16], "page at {at} keeps its bytes");
+        assert_eq!(ends_of(&region, at), [ok(u8::try_from(n)) + 1; 16], "page at {at} keeps its bytes");
     }
     #[cfg(target_os = "linux")]
     for &at in &pages {
@@ -87,7 +86,7 @@ fn the_pools_four_tib_reservation_is_granted_and_gives_pages_back() {
     }
     let ranges: Vec<Range<usize>> = pages.iter().map(|&at| at..at + PAGE).collect(); // alloc: a test's ranges
     // SAFETY: the three pages this test reused, which nothing references.
-    let given = unsafe { region.evict(&ranges) }.expect("this kernel gives pages back");
+    let given = ok(unsafe { region.evict(&ranges) });
     assert_eq!(given, 3 * PAGE, "every page given back");
     assert_eq!(region.held(), 0);
     #[cfg(target_os = "linux")]
@@ -107,17 +106,17 @@ fn the_kernel_gives_a_sparse_regions_pages_back() {
     if let Err(why) = crate::os::check_evict() {
         panic!("{why}");
     }
-    let region = Region::reserve_sparse(64 * PAGE, Tag::Other).expect("reserve");
+    let region = ok(Region::reserve_sparse(64 * PAGE, Tag::Other));
     // Two runs with a gap, one call: the batch the evictor hands the kernel.
-    region.reuse(0, 4 * PAGE).expect("reuse");
-    region.reuse(8 * PAGE, 2 * PAGE).expect("reuse");
+    ok(region.reuse(0, 4 * PAGE));
+    ok(region.reuse(8 * PAGE, 2 * PAGE));
     for at in (0..4).chain(8..10) {
         write_page(&region, at * PAGE, 0x5A);
     }
     let end = region.reserved();
     // SAFETY: the pages just reused, which nothing references. The empty
     // ranges at either boundary own no pages.
-    let given = unsafe { region.evict(&[0..0, 0..4 * PAGE, end..end, 8 * PAGE..10 * PAGE]) }.expect("evict");
+    let given = ok(unsafe { region.evict(&[0..0, 0..4 * PAGE, end..end, 8 * PAGE..10 * PAGE]) });
     assert_eq!(given, 6 * PAGE);
     #[cfg(target_os = "linux")]
     {
@@ -132,14 +131,14 @@ fn sparse_eviction_keeps_whole_ranges_across_linux_iovec_limit() {
     // Two 1 GiB ranges together exceed MAX_RW_COUNT. The third exceeds
     // it by itself. Touch only the last page of each sparse range.
     let gib = 1usize << 30;
-    let region = Region::reserve_sparse(4 * gib, Tag::Other).expect("reserve");
+    let region = ok(Region::reserve_sparse(4 * gib, Tag::Other));
     let ranges = [0..gib, gib..2 * gib, 2 * gib..4 * gib];
     for range in &ranges {
-        region.reuse(range.start, range.len()).expect("reuse");
+        ok(region.reuse(range.start, range.len()));
         write_page(&region, range.end - PAGE, 0x5a);
     }
     // SAFETY: these disjoint, whole, held ranges have no live references.
-    let given = unsafe { region.evict(&ranges) }.expect("evict");
+    let given = ok(unsafe { region.evict(&ranges) });
     assert_eq!(given, 4 * gib);
     assert_eq!(region.held(), 0);
     for range in &ranges {
@@ -180,7 +179,7 @@ fn the_tag_follows_reuses_and_evictions() {
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn the_tag_follows(tape: &Tape) {
     let before = tag::snapshot().get(Tag::Pool).live;
-    let region = Region::reserve_sparse(PAGES * PAGE, Tag::Pool).expect("reserve");
+    let region = ok(Region::reserve_sparse(PAGES * PAGE, Tag::Pool));
     let initial = if cfg!(windows) { crate::tag::as_u64(region.reserved()) } else { 0 };
     let mut held: [Option<u8>; PAGES] = [None; PAGES];
     let steps = tape.vec(0..=40, "steps", step);
@@ -191,8 +190,8 @@ fn the_tag_follows(tape: &Tape) {
                 if run == 0 {
                     continue;
                 }
-                region.reuse(page * PAGE, run * PAGE).expect("reuse");
-                let byte = u8::try_from(n % 250).expect("remainder") + 1;
+                ok(region.reuse(page * PAGE, run * PAGE));
+                let byte = ok(u8::try_from(n % 250)) + 1;
                 for it in page..page + run {
                     write_page(&region, it * PAGE, byte);
                     held[it] = Some(byte);
@@ -213,7 +212,7 @@ fn the_tag_follows(tape: &Tape) {
                 let asked: usize = ranges.iter().map(Range::len).sum();
                 // SAFETY: each range is pages this test reused and has not given back, which
                 // nothing references.
-                let given = unsafe { region.evict(&ranges) }.expect("evict");
+                let given = ok(unsafe { region.evict(&ranges) });
                 assert_eq!(given, asked, "the kernel gave back every page of {ranges:?}");
             }
         }
@@ -221,7 +220,7 @@ fn the_tag_follows(tape: &Tape) {
         assert_eq!(region.held(), holds, "the region's held bytes after {n} steps");
         assert_eq!(
             tag::snapshot().get(Tag::Pool).live,
-            before + initial + u64::try_from(holds).expect("fits u64"),
+            before + initial + ok(u64::try_from(holds)),
             "Tag::Pool after {n} steps"
         );
         for (it, byte) in held.iter().enumerate() {
@@ -240,8 +239,8 @@ fn the_tag_follows(tape: &Tape) {
 
 #[test]
 fn sparse_prefix_cannot_be_purged_behind_ensure() {
-    let region = Region::reserve_sparse(PAGE, Tag::Other).expect("reserve");
-    region.ensure(PAGE).expect("commit");
+    let region = ok(Region::reserve_sparse(PAGE, Tag::Other));
+    ok(region.ensure(PAGE));
     // SAFETY: no reference or data is held in the page, which is never read.
     assert_eq!(unsafe { region.purge(0, PAGE) }, 0);
     // SAFETY: the page remains unused and the range descriptor lives on the stack.
@@ -251,47 +250,47 @@ fn sparse_prefix_cannot_be_purged_behind_ensure() {
 #[test]
 #[should_panic(expected = "counted both")]
 fn a_sparse_region_counted_by_its_prefix_refuses_a_range() {
-    let region = Region::reserve_sparse(16 * PAGE, Tag::Other).expect("reserve");
-    region.ensure(100).expect("commit a prefix");
-    region.reuse(4 * PAGE, PAGE).expect("the invariant must panic before returning");
+    let region = ok(Region::reserve_sparse(16 * PAGE, Tag::Other));
+    ok(region.ensure(100));
+    ok(region.reuse(4 * PAGE, PAGE));
 }
 
 #[test]
 #[should_panic(expected = "counted both")]
 fn a_sparse_region_counted_by_ranges_refuses_a_prefix() {
-    let region = Region::reserve_sparse(16 * PAGE, Tag::Other).expect("reserve");
-    region.reuse(4 * PAGE, PAGE).expect("reuse");
-    region.ensure(100).expect("the invariant must panic before returning");
+    let region = ok(Region::reserve_sparse(16 * PAGE, Tag::Other));
+    ok(region.reuse(4 * PAGE, PAGE));
+    ok(region.ensure(100));
 }
 
 #[test]
 #[should_panic(expected = "must be whole pages")]
 fn a_range_not_of_whole_pages_is_refused() {
-    let region = Region::reserve_sparse(16 * PAGE, Tag::Other).expect("reserve");
-    region.reuse(100, PAGE).expect("the invariant must panic before returning");
+    let region = ok(Region::reserve_sparse(16 * PAGE, Tag::Other));
+    ok(region.reuse(100, PAGE));
 }
 
 #[test]
 #[should_panic(expected = "never reused")]
 fn evicting_more_than_is_held_is_refused() {
-    let region = Region::reserve_sparse(16 * PAGE, Tag::Other).expect("reserve");
-    region.reuse(0, PAGE).expect("reuse");
+    let region = ok(Region::reserve_sparse(16 * PAGE, Tag::Other));
+    ok(region.reuse(0, PAGE));
     // SAFETY: nothing references the region; the call panics before the kernel sees it.
-    unsafe { region.evict(&[0..2 * PAGE]) }.expect("the invariant must panic before returning");
+    ok(unsafe { region.evict(&[0..2 * PAGE]) });
 }
 
 #[test]
 #[should_panic(expected = "not sparse")]
 fn evicting_from_a_region_that_is_not_sparse_is_refused() {
-    let region = Region::reserve(16 * PAGE, Tag::Other).expect("reserve");
-    region.ensure(PAGE).expect("commit");
+    let region = ok(Region::reserve(16 * PAGE, Tag::Other));
+    ok(region.ensure(PAGE));
     // SAFETY: nothing references the region; the call panics before the kernel sees it.
-    unsafe { region.evict(&[0..PAGE]) }.expect("the invariant must panic before returning");
+    ok(unsafe { region.evict(&[0..PAGE]) });
 }
 
 #[cfg(target_os = "macos")]
 fn phys_footprint() -> u64 {
-    blaze_sys::macos::process_usage().expect("process_usage").1.footprint()
+    ok(blaze_sys::macos::process_usage()).1.footprint()
 }
 
 /// `discard_after` drops footprint with 0 `MAP_FIXED` and 0 `mprotect` on regrow, issuing
@@ -304,12 +303,12 @@ fn discard_after_drops_footprint_with_zero_map_fixed_and_zero_mprotect() {
     use crate::syscalls::{Kind, snapshot};
 
     let page = crate::page_size();
-    let mut region = Region::reserve(96 << 20, Tag::Other).expect("reserve");
+    let mut region = ok(Region::reserve(96 << 20, Tag::Other));
 
     // 1. Fresh growth: 0 `mprotect` on macOS and Linux, and 0 `madvise` on macOS.
     let before_grow = Meter::now();
-    region.ensure(64 << 20).expect("initial commit");
-    let grow_used = Meter::now().since(&before_grow).expect("same thread");
+    ok(region.ensure(64 << 20));
+    let grow_used = ok(Meter::now().since(&before_grow));
     assert_eq!(grow_used.calls(Call::Mprotect).0, 0, "fresh growth issues 0 mprotect");
     assert_eq!(grow_used.calls(Call::Mmap).0, 0, "fresh growth issues 0 mmap");
     #[cfg(target_os = "macos")]
@@ -330,8 +329,8 @@ fn discard_after_drops_footprint_with_zero_map_fixed_and_zero_mprotect() {
 
     // 2. `discard_after(1 MiB)`: 0 `MAP_FIXED`, 0 `mprotect`, single `madvise`, drops footprint.
     let before_discard = Meter::now();
-    region.discard_after(1 << 20).expect("discard_after");
-    let discard_used = Meter::now().since(&before_discard).expect("same thread");
+    ok(region.discard_after(1 << 20));
+    let discard_used = ok(Meter::now().since(&before_discard));
     assert_eq!(region.committed(), 1 << 20);
     assert_eq!(discard_used.calls(Call::Mmap).0, 0, "discard_after issues 0 MAP_FIXED");
     assert_eq!(discard_used.calls(Call::Mprotect).0, 0, "discard_after issues 0 mprotect");
@@ -356,8 +355,8 @@ fn discard_after_drops_footprint_with_zero_map_fixed_and_zero_mprotect() {
 
     // 3. Regrow below `purged_hwm`: 0 `mprotect`, 0 `MAP_FIXED`, and `Kind::Reuse` on macOS.
     let before_regrow = Meter::now();
-    region.ensure(16 << 20).expect("regrow below purged_hwm");
-    let regrow_used = Meter::now().since(&before_regrow).expect("same thread");
+    ok(region.ensure(16 << 20));
+    let regrow_used = ok(Meter::now().since(&before_regrow));
     assert_eq!(regrow_used.calls(Call::Mprotect).0, 0, "regrow issues 0 mprotect");
     assert_eq!(regrow_used.calls(Call::Mmap).0, 0, "regrow issues 0 mmap");
     #[cfg(target_os = "macos")]
@@ -375,19 +374,19 @@ fn discard_after_drops_footprint_with_zero_map_fixed_and_zero_mprotect() {
     assert_eq!(unsafe { region.at(8 << 20).as_ptr().read_volatile() }, 0xA3);
 
     // 4. Grow past `purged_hwm`, then grow further strictly above `purged_hwm`: 0 reuse syscalls.
-    region.ensure(72 << 20).expect("grow past purged_hwm");
+    ok(region.ensure(72 << 20));
     let above_before = Meter::now();
-    region.ensure(90 << 20).expect("grow strictly above purged_hwm");
-    let above_used = Meter::now().since(&above_before).expect("same thread");
+    ok(region.ensure(90 << 20));
+    let above_used = ok(Meter::now().since(&above_before));
     assert_eq!(above_used.calls(Call::Mprotect).0, 0, "growth above hwm issues 0 mprotect");
     assert_eq!(above_used.calls(Call::Mmap).0, 0, "growth above hwm issues 0 mmap");
     #[cfg(target_os = "macos")]
     assert_eq!(above_used.calls(Call::Other).0, 0, "growth strictly above purged_hwm issues 0 reuse");
 
     // 5. Sub-granule `keep` rounds up to `page`, not 64 KiB, and sparse regions refuse discard.
-    region.discard_after(1).expect("discard to one page");
+    ok(region.discard_after(1));
     assert_eq!(region.committed(), page, "discard_after aligns keep up to page size");
-    let mut sparse = Region::reserve_sparse(8 * PAGE, Tag::Other).expect("reserve_sparse");
+    let mut sparse = ok(Region::reserve_sparse(8 * PAGE, Tag::Other));
     assert!(sparse.discard_after(0).is_err(), "a sparse region refuses discard_after");
 }
 
@@ -402,8 +401,8 @@ fn purge_batch_coalesces_adjacent_ranges() {
 
     let page = crate::page_size();
     let bytes = (8usize << 20).max(320 * page);
-    let region = Region::reserve(bytes, Tag::Other).expect("reserve");
-    region.ensure(bytes).expect("commit");
+    let region = ok(Region::reserve(bytes, Tag::Other));
+    ok(region.ensure(bytes));
     for off in (0..bytes).step_by(page) {
         // SAFETY: `off` is inside the committed prefix owned by this test.
         unsafe { region.at(off).as_ptr().write_volatile(0x3E) };
@@ -423,7 +422,7 @@ fn purge_batch_coalesces_adjacent_ranges() {
     let before = Meter::now();
     // SAFETY: no live references point into the purged ranges; untouched pages lie outside them.
     let given = unsafe { region.purge_batch(&ranges) };
-    let used = Meter::now().since(&before).expect("same thread");
+    let used = ok(Meter::now().since(&before));
 
     assert_eq!(given, 7 * page, "coalesced bytes without double-counting overlap");
     assert_eq!(used.calls(Call::Mmap).0, 0, "purge_batch issues 0 mmap");
@@ -450,7 +449,7 @@ fn purge_batch_coalesces_adjacent_ranges() {
     }
 
     // Reuse purged run and verify it can be written and read back.
-    region.reuse(0, 4 * page).expect("reuse run 1");
+    ok(region.reuse(0, 4 * page));
     // SAFETY: `[0, 4*page)` was reused above and is owned by this test.
     unsafe { region.at(0).as_ptr().write_volatile(0x77) };
     // SAFETY: written immediately above.
@@ -461,7 +460,7 @@ fn purge_batch_coalesces_adjacent_ranges() {
     let before_many = Meter::now();
     // SAFETY: pages `20..320` are committed and unreferenced.
     let many_given = unsafe { region.purge_batch(&many) };
-    let many_used = Meter::now().since(&before_many).expect("same thread");
+    let many_used = ok(Meter::now().since(&before_many));
     assert_eq!(many_given, 300 * page);
     assert_eq!(many_used.calls(Call::Other).0, 1, "300 adjacent pages coalesce into 1 syscall");
 }
@@ -472,8 +471,8 @@ fn purge_batch_counts_each_page_once_across_flushes() {
     let page = crate::page_size();
     let runs = crate::os::EVICT_BATCH + 1;
     let bytes = 2 * runs * page;
-    let region = Region::reserve(bytes, Tag::Other).expect("reserve");
-    region.ensure(bytes).expect("commit");
+    let region = ok(Region::reserve(bytes, Tag::Other));
+    ok(region.ensure(bytes));
     let mut ranges: Vec<Range<usize>> =
         (0..runs).map(|i| 2 * i * page..(2 * i + 1) * page).collect();
     ranges.push(0..page);
@@ -488,12 +487,12 @@ fn purge_batch_counts_each_page_once_across_flushes() {
 fn decommit_after_still_zeroes_bytes() {
     use blaze_meter::{Call, Meter};
 
-    let mut region = Region::reserve(16 << 20, Tag::Other).expect("reserve");
-    region.ensure(4 << 20).expect("commit");
+    let mut region = ok(Region::reserve(16 << 20, Tag::Other));
+    ok(region.ensure(4 << 20));
     // SAFETY: `[0, 4 MiB)` is committed and exclusively owned by this test.
     unsafe { region.at(0).as_ptr().write_bytes(0xA5, 4 << 20) };
 
-    region.decommit_after(1 << 20).expect("decommit_after");
+    ok(region.decommit_after(1 << 20));
     assert_eq!(region.committed(), 1 << 20);
     // Kept prefix retains its bytes.
     // SAFETY: the first MiB of this private mapping was initialized above, stays
@@ -503,8 +502,8 @@ fn decommit_after_still_zeroes_bytes() {
     assert_eq!(kept.last(), Some(&0xA5));
 
     let before_regrow = Meter::now();
-    region.ensure(4 << 20).expect("recommit");
-    let regrow_used = Meter::now().since(&before_regrow).expect("same thread");
+    ok(region.ensure(4 << 20));
+    let regrow_used = ok(Meter::now().since(&before_regrow));
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     assert_eq!(regrow_used.calls(Call::Mprotect).0, 0, "recommit after decommit_after issues 0 mprotect");
     let _ = regrow_used;
@@ -523,8 +522,8 @@ fn decommit_zeroed_zeroes_edges_and_pages() {
 
     let page = crate::page_size();
     let len = 4 * page;
-    let region = Region::reserve(len, Tag::Other).expect("reserve");
-    region.ensure(len).expect("commit");
+    let region = ok(Region::reserve(len, Tag::Other));
+    ok(region.ensure(len));
     // SAFETY: one private zero-filled mapping covers len bytes, bounded by the
     // region's isize limit. Only this slice accesses them until the test ends.
     let whole = unsafe { core::slice::from_raw_parts_mut(region.at(0).as_ptr(), len) };
@@ -534,8 +533,8 @@ fn decommit_zeroed_zeroes_edges_and_pages() {
     let end = 3 * page + 19;
     let before = Meter::now();
     // SAFETY: the test exclusively owns this committed private anonymous read/write region.
-    unsafe { crate::decommit_zeroed(&mut whole[start..end]) }.expect("decommit_zeroed");
-    let used = Meter::now().since(&before).expect("same thread");
+    ok(unsafe { crate::decommit_zeroed(&mut whole[start..end]) });
+    let used = ok(Meter::now().since(&before));
     #[cfg(target_os = "linux")]
     {
         assert_eq!(used.calls(Call::Mmap).0, 0, "Linux decommit_zeroed issues 0 MAP_FIXED");

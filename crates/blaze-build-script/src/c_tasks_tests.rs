@@ -15,6 +15,7 @@
 //! (e) two checkouts at different host folders give equal archive bytes; control: a compiler
 //!     that lets the host folder into its output makes them differ.
 
+use crate::tests::Required;
 use blaze_ids::ContentId;
 use blaze_own::Alloc;
 use crate::guarded::{GuardedString, GuardedVec, Scratch, guard};
@@ -161,7 +162,7 @@ impl CCompiler for Fake<'_> {
         let Some(source) = self.world.bytes(unit.source) else {
             return Err(Refused { words: GuardedString::from_str_in("the fake compiler found no source", alloc) });
         };
-        let text = core::str::from_utf8(source).expect("c_tasks test: sources are text");
+        let text = core::str::from_utf8(source).required("c_tasks test: sources are text");
         if text.contains("error") {
             let mut first_lines = GuardedString::from_str_in(unit.source, alloc);
             first_lines.push_str(":1:1: error: expected expression");
@@ -181,7 +182,7 @@ impl CCompiler for Fake<'_> {
         reads.push(GuardedString::from_str_in(unit.source, alloc));
         for line in text.lines() {
             if let Some(path) = line.strip_prefix("read ") {
-                object.extend_from_slice(self.world.bytes(path).expect("c_tasks test: a read file is there"));
+                object.extend_from_slice(self.world.bytes(path).required("c_tasks test: a read file is there"));
                 reads.push(GuardedString::from_str_in(path, alloc));
             }
         }
@@ -269,7 +270,7 @@ fn toolchain(compiler: u8) -> Toolchain<'static> {
 /// archive's bytes).
 fn run(package: &str, record: &[u8], world: &World, files: &core::cell::RefCell<Files>, store: &mut Store, compiler: u8, leaks_host: bool) -> (u32, u32, std::vec::Vec<u8>) {
     let alloc = blaze_own::testing::heap().alloc();
-    let outputs = OutputsRef::open(record).expect("c_tasks test: the record opens");
+    let outputs = OutputsRef::open(record).required("c_tasks test: the record opens");
     let demand = script_demand(&outputs, alloc);
     let demand: std::vec::Vec<&str> = demand.iter().map(|d| d.as_str()).collect();
     let mut fake = Fake { world, area: files, ran: 0, leaks_host };
@@ -277,7 +278,7 @@ fn run(package: &str, record: &[u8], world: &World, files: &core::cell::RefCell<
     assert_eq!(fake.ran, ran.objects_ran, "every miss compiled once, nothing else");
     assert_eq!(ran.made.len(), 1);
     assert_eq!(ran.made[0].name, "libfoo.a");
-    let bytes = files.borrow().bytes(ran.made[0].file).expect("c_tasks test: the archive is in the area").to_vec();
+    let bytes = files.borrow().bytes(ran.made[0].file).required("c_tasks test: the archive is in the area").to_vec();
     (ran.objects_ran, ran.archives_ran, bytes)
 }
 
@@ -291,7 +292,7 @@ fn archive_demand_keeps_first_mentions_in_link_order() {
     outputs.link_search.push((SearchKind::Native, GuardedString::from_str_in(OUT, alloc)));
     let mut bytes = GuardedVec::new_in(alloc);
     outputs.encode_into(&mut bytes);
-    let opened = OutputsRef::open(&bytes).expect("opens");
+    let opened = OutputsRef::open(&bytes).required("opens");
     let demand = script_demand(&opened, alloc);
     assert!(demand.iter().map(|file| file.as_str()).eq(["libz.a", "liba.a", "libm.a"]));
 }
@@ -300,13 +301,13 @@ fn archive_demand_keeps_first_mentions_in_link_order() {
 fn plan_counts_the_requests() {
     let alloc = blaze_own::testing::heap().alloc();
     let record = script_record(alloc);
-    let outputs = OutputsRef::open(&record).expect("opens");
-    let plan = plan(&outputs, &roots(), &["libfoo.a"], alloc).expect("plans");
+    let outputs = OutputsRef::open(&record).required("opens");
+    let plan = plan(&outputs, &roots(), &["libfoo.a"], alloc).required("plans");
     assert_eq!((plan.counts.requests, plan.counts.objects, plan.counts.archives, plan.counts.unused, plan.counts.assumed, plan.counts.probes), (7, 3, 1, 0, 1, 2));
     assert_eq!((plan.planned, plan.units.len()), (3, 4), "the archive's three objects, then the flag check");
     assert_eq!(plan.units[3].source, format!("{OUT}/flag_check.c"));
     // Nothing demanded: no archive's objects; the assumption is still the script's.
-    let none = crate::c_tasks::plan(&outputs, &roots(), &[], alloc).expect("plans");
+    let none = crate::c_tasks::plan(&outputs, &roots(), &[], alloc).required("plans");
     assert_eq!((none.counts.objects, none.counts.archives, none.counts.unused, none.counts.assumed), (0, 0, 3, 1));
 }
 
@@ -323,7 +324,7 @@ fn a_run_then_a_check_then_a_run() {
     // `check` asks for no object and no archive: it opens the script's record and stops. The
     // store gains nothing and the record is the bytes it was.
     let held = store.held.len();
-    OutputsRef::open(&record).expect("check opens the record");
+    OutputsRef::open(&record).required("check opens the record");
     assert_eq!(store.held.len(), held);
     assert_eq!(record.as_slice(), before.as_slice(), "the script's record is unchanged");
     let (objects, archives, second) = run("foo", &record, &world, &files, &mut store, 1, false);
@@ -381,7 +382,7 @@ fn a_failed_compile_names_the_crate_and_the_source() {
     let good = World::new("/Users/a/tempo");
     let files = core::cell::RefCell::new(Files::default());
     let mut store = Store::default();
-    let outputs = OutputsRef::open(&record).expect("opens");
+    let outputs = OutputsRef::open(&record).required("opens");
     let mut fake = Fake { world: &bad, area: &files, ran: 0, leaks_host: false };
     let failed = run_crate("bad-sys", &outputs, &roots(), &["libfoo.a"], &toolchain(1), &mut fake, &bad, &mut AreaOf(&files), &mut store, alloc);
     match failed {
@@ -431,7 +432,7 @@ fn a_cl_style_record_is_refused_by_name() {
     outputs.c_states.push(CState { entries: GuardedVec::new_in(alloc) });
     let mut bytes = GuardedVec::new_in(alloc);
     outputs.encode_into(&mut bytes);
-    let opened = OutputsRef::open(&bytes).expect("opens");
+    let opened = OutputsRef::open(&bytes).required("opens");
     match plan(&opened, &roots(), &["libring_core.a"], alloc) {
         Err(PlanError::Request { error, .. }) => assert_eq!((error.request, error.arg, error.why), (0, 1, RequestWhy::ClStyle)),
         other => panic!("expected the cl-style refusal, got {other:?}"),
@@ -448,8 +449,8 @@ fn the_archive_is_deterministic_and_reads_as_bsd() {
         for name in ["../x.o", "/x.o", "a\0b.o", "C:/x.o"] {
             assert!(write_archive(&[(name, b"abc".as_slice())], &mut one).is_err());
         }
-        write_archive(&members, &mut one).expect("representable archive");
-        write_archive(&members, &mut two).expect("representable archive");
+        write_archive(&members, &mut one).required("representable archive");
+        write_archive(&members, &mut two).required("representable archive");
         (one, two)
     };
     assert_eq!(one.as_slice(), two.as_slice());
@@ -458,16 +459,16 @@ fn the_archive_is_deterministic_and_reads_as_bsd() {
     // 8), three bytes, one pad byte to the next even offset.
     let head = &one[8..68];
     assert_eq!(&head[58..60], b"`\n");
-    assert_eq!(core::str::from_utf8(&head[48..58]).expect("text").trim_end(), "7");
+    assert_eq!(core::str::from_utf8(&head[48..58]).required("text").trim_end(), "7");
     assert_eq!(&one[68..72], b"a.o\0");
     assert_eq!(&one[72..76], b"abc\n");
     // The second's header at 76, its data at a multiple of 8 too.
-    let second = core::str::from_utf8(&one[76..92]).expect("text").trim_end();
-    let padded: usize = second.strip_prefix("#1/").expect("a BSD long name").parse().expect("a length");
+    let second = core::str::from_utf8(&one[76..92]).required("text").trim_end();
+    let padded: usize = second.strip_prefix("#1/").required("a BSD long name").parse().required("a length");
     assert_eq!((76 + 60 + padded) % 8, 0);
     assert_eq!(&one[76 + 60 + padded..76 + 60 + padded + 4], b"0123");
     // Its date, uid and gid are 0 and its mode 644.
-    assert_eq!(core::str::from_utf8(&head[16..48]).expect("text").split_whitespace().collect::<std::vec::Vec<_>>(), ["0", "0", "0", "644"]);
+    assert_eq!(core::str::from_utf8(&head[16..48]).required("text").split_whitespace().collect::<std::vec::Vec<_>>(), ["0", "0", "0", "644"]);
 }
 
 // ---- The C inputs: each compile reads `OUT_DIR` as it was at its spawn ----
@@ -507,7 +508,7 @@ impl Worlds {
 
 impl Todays for Worlds {
     fn of(&self, state: u32) -> &dyn Today {
-        &self.0[usize::try_from(state).expect("state index")]
+        &self.0[usize::try_from(state).required("state index")]
     }
 }
 
@@ -521,7 +522,7 @@ impl CCompiler for PerState<'_> {
     const KIND: CompilerKind = CompilerKind::ShelfClang;
 
     fn compile<'a>(&mut self, unit: &Compile<'_, '_>, alloc: Alloc<'a>) -> Result<Compiled<'a>, Refused<'a>> {
-        Fake { world: &self.worlds.0[usize::try_from(unit.state).expect("unit state index")], area: self.area, ran: 0, leaks_host: false }.compile(unit, alloc)
+        Fake { world: &self.worlds.0[usize::try_from(unit.state).required("unit state index")], area: self.area, ran: 0, leaks_host: false }.compile(unit, alloc)
     }
 }
 
@@ -548,7 +549,7 @@ fn state_record<'a>(requests: &[(&[&str], u32)], states: &[&[(&str, Option<&str>
         outputs.c_states.push(CState { entries: held });
     }
     for (name, text) in finals {
-        outputs.add_file(name, text.as_bytes(), crate::outputs::FileLimits { bytes: 1 << 20, files: 16 }, alloc).expect("c_tasks test: a final file");
+        outputs.add_file(name, text.as_bytes(), crate::outputs::FileLimits { bytes: 1 << 20, files: 16 }, alloc).required("c_tasks test: a final file");
     }
     outputs.link_libs.push(GuardedString::from_str_in("static=x", alloc));
     outputs.link_search.push((SearchKind::Native, GuardedString::from_str_in(OUT, alloc)));
@@ -560,7 +561,7 @@ fn state_record<'a>(requests: &[(&[&str], u32)], states: &[&[(&str, Option<&str>
 /// One run of `record`'s tasks over `worlds`: the archive's bytes, or the task error's words.
 fn run_states(record: &[u8], worlds: &Worlds) -> Result<std::vec::Vec<u8>, std::string::String> {
     let alloc = blaze_own::testing::heap().alloc();
-    let outputs = OutputsRef::open(record).expect("c_tasks test: the record opens");
+    let outputs = OutputsRef::open(record).required("c_tasks test: the record opens");
     let demand = script_demand(&outputs, alloc);
     let demand: std::vec::Vec<&str> = demand.iter().map(|d| d.as_str()).collect();
     let files = core::cell::RefCell::new(Files::default());
@@ -568,7 +569,7 @@ fn run_states(record: &[u8], worlds: &Worlds) -> Result<std::vec::Vec<u8>, std::
     let mut store = Store::default();
     let ran = run_crate("x", &outputs, &roots(), &demand, &toolchain(1), &mut compiler, worlds, &mut AreaOf(&files), &mut store, alloc).map_err(|e| format!("{e:?}"))?;
     assert_eq!(ran.made.len(), 1, "libx.a");
-    let bytes = files.borrow().bytes(ran.made[0].file).expect("c_tasks test: the archive is in the area").to_vec();
+    let bytes = files.borrow().bytes(ran.made[0].file).required("c_tasks test: the archive is in the area").to_vec();
     Ok(bytes)
 }
 
@@ -587,7 +588,7 @@ fn a_source_the_script_deleted_is_compiled_from_its_state() {
     let (gone, obj, lib) = (gone.as_str(), obj.as_str(), lib.as_str());
     let requests: [(&[&str], u32); 2] = [(&["cc", "-O2", "-o", obj, "-c", gone], 0), (&["ar", "cqD", lib, obj], 0)];
     let record = state_record(&requests, &[&[("gone.c", Some(X_A))]], &[], alloc);
-    let outputs = OutputsRef::open(&record).expect("opens");
+    let outputs = OutputsRef::open(&record).required("opens");
     let archive = run_states(&record, &Worlds::laid(&outputs)).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(times(&archive, X_A), 1, "the deleted source's bytes, from its state");
     let control = run_states(&record, &Worlds::final_only(&outputs));
@@ -606,7 +607,7 @@ fn a_source_the_script_rewrote_is_compiled_once_per_version() {
     let (x, one, two, lib) = (x.as_str(), one.as_str(), two.as_str(), lib.as_str());
     let requests: [(&[&str], u32); 3] = [(&["cc", "-o", one, "-c", x], 0), (&["cc", "-o", two, "-c", x], 1), (&["ar", "cqD", lib, one, two], 1)];
     let record = state_record(&requests, &[&[("x.c", Some(X_A))], &[("x.c", None)]], &[("x.c", X_B)], alloc);
-    let outputs = OutputsRef::open(&record).expect("opens");
+    let outputs = OutputsRef::open(&record).required("opens");
     assert_eq!(outputs.c_snap_bytes("x.c", Snap::Final), Some(X_B.as_bytes()), "the final state is the record's own file");
     let archive = run_states(&record, &Worlds::laid(&outputs)).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!((times(&archive, X_A), times(&archive, X_B)), (1, 1), "one object of each version");
@@ -628,7 +629,7 @@ fn a_relative_path_is_rooted_at_the_spawns_folder() {
         "cc", "-O0", "-DX=y/z", "-I", "etc/hidapi/hidapi", "-Isrc/./inc", "-x", "c", "--target=arm64-apple-macosx", "-o", obj.as_str(), "-c", "./etc/hidapi/mac/hid.c",
     ];
     let mut text = std::string::String::new();
-    crate::c_tasks::rooted(&spawned, "/package", &mut text).expect("writes");
+    crate::c_tasks::rooted(&spawned, "/package", &mut text).required("writes");
     let want = [
         "cc", "-O0", "-DX=y/z", "-I", "/package/etc/hidapi/hidapi", "-I/package/src/./inc", "-x", "c", "--target=arm64-apple-macosx", "-o", obj.as_str(), "-c", "/package/etc/hidapi/mac/hid.c",
     ];
@@ -641,7 +642,7 @@ fn a_relative_path_is_rooted_at_the_spawns_folder() {
         other => panic!("expected an object, got {other:?}"),
     }
     let mut ar = std::string::String::new();
-    crate::c_tasks::rooted(&["ar", "cq", "libx.a", "a.o"], "/package/sub", &mut ar).expect("writes");
+    crate::c_tasks::rooted(&["ar", "cq", "libx.a", "a.o"], "/package/sub", &mut ar).required("writes");
     assert_eq!(ar, "ar\0cq\0/package/sub/libx.a\0/package/sub/a.o");
     let as_spawned = spawned.join("\0");
     match crate::c_tasks::read(0, 0, &as_spawned, &roots(), alloc) {
@@ -664,7 +665,7 @@ fn tempos_argument_shapes_read_as_clang_takes_them() {
         "--include=/package/generated-include/openssl/boringssl_prefix_symbols_asm.h", "-o", obj.as_str(), "-c", "libusb/os/darwin_usb.c",
     ];
     let mut text = std::string::String::new();
-    crate::c_tasks::rooted(&spawned, "/package", &mut text).expect("writes");
+    crate::c_tasks::rooted(&spawned, "/package", &mut text).required("writes");
     assert!(text.contains("\0--param\0ssp-buffer-size=4\0"), "`--param`'s value is kept as spelled: {text:?}");
     assert!(text.ends_with("\0-c\0/package/libusb/os/darwin_usb.c"), "the source is rooted: {text:?}");
     match crate::c_tasks::read(0, 0, &text, &roots(), alloc) {
@@ -798,7 +799,7 @@ fn decode_verified_file_record_distinguishes_present_evicted_and_damaged() {
 
     let files = core::cell::RefCell::new(Files::default());
     let mut area = AreaOf(&files);
-    let verified = area.put_verified(b"object bytes").expect("put_verified");
+    let verified = area.put_verified(b"object bytes").required("put_verified");
     let raw = encode_file_record(verified.file());
 
     assert_eq!(decode_verified_file_record(&raw, &area), VerifiedRecord::Present(verified));
@@ -816,8 +817,8 @@ fn header_variants_share_one_pre_key_without_scanning_history() {
 
     let alloc = blaze_own::testing::heap().alloc();
     let bytes = script_record(alloc);
-    let outputs = OutputsRef::open(&bytes).expect("opens");
-    let plan = plan(&outputs, &roots(), &["libfoo.a"], alloc).expect("plans");
+    let outputs = OutputsRef::open(&bytes).required("opens");
+    let plan = plan(&outputs, &roots(), &["libfoo.a"], alloc).required("plans");
     let unit = &plan.units[0];
     let tc = toolchain(7);
     let files = core::cell::RefCell::new(Files::default());
@@ -832,19 +833,19 @@ fn header_variants_share_one_pre_key_without_scanning_history() {
     for variant in 0..64 {
         let header = format!("/deps/lib/header_{variant}.h");
         world.set(selector, &header);
-        let Looked::Miss { pre, free_slot } = look("foo", unit, &tc, &world, &area, &mut store, alloc).expect("look") else {
+        let Looked::Miss { pre, free_slot } = look("foo", unit, &tc, &world, &area, &mut store, alloc).required("look") else {
             panic!("stale hit for header {variant}");
         };
-        let object = area.put(header.as_bytes()).expect("object");
+        let object = area.put(header.as_bytes()).required("object");
         let reads = [unit.source, selector, header.as_str()];
-        admit("foo", unit, pre, free_slot, object, reads, &roots(), &world, &mut store, alloc).expect("record variant");
+        admit("foo", unit, pre, free_slot, object, reads, &roots(), &world, &mut store, alloc).required("record variant");
     }
 
     for variant in [0, 31, 32, 63] {
         let header = format!("/deps/lib/header_{variant}.h");
         world.set(selector, &header);
         let before = store.gets;
-        let Looked::Hit(found) = look("foo", unit, &tc, &world, &area, &mut store, alloc).expect("look again") else {
+        let Looked::Hit(found) = look("foo", unit, &tc, &world, &area, &mut store, alloc).required("look again") else {
             panic!("lost header variant {variant}");
         };
         assert!(store.gets - before <= 4, "one selector change must not probe unrelated variants");
@@ -856,13 +857,13 @@ fn header_variants_share_one_pre_key_without_scanning_history() {
     assert!(matches!(look("foo", unit, &tc, &world, &area, &mut store, alloc), Ok(Looked::Miss { .. })));
     world.set(header, "value 63");
     files.borrow_mut().held.clear();
-    let Looked::Miss { pre, free_slot } = look("foo", unit, &tc, &world, &area, &mut store, alloc).expect("evicted") else {
+    let Looked::Miss { pre, free_slot } = look("foo", unit, &tc, &world, &area, &mut store, alloc).required("evicted") else {
         panic!("evicted object hit");
     };
-    let rebuilt = area.put_verified(header.as_bytes()).expect("rebuild");
+    let rebuilt = area.put_verified(header.as_bytes()).required("rebuild");
     let reads = [header, selector, unit.source, selector];
-    admit("foo", unit, pre, free_slot, rebuilt.file(), reads, &roots(), &world, &mut store, alloc).expect("re-admit");
-    assert_eq!(look("foo", unit, &tc, &world, &area, &mut store, alloc).expect("rebuilt"), Looked::Hit(rebuilt));
+    admit("foo", unit, pre, free_slot, rebuilt.file(), reads, &roots(), &world, &mut store, alloc).required("re-admit");
+    assert_eq!(look("foo", unit, &tc, &world, &area, &mut store, alloc).required("rebuilt"), Looked::Hit(rebuilt));
 }
 
 #[test]
@@ -871,17 +872,17 @@ fn incomplete_dependency_reports_cannot_publish_objects() {
 
     let alloc = blaze_own::testing::heap().alloc();
     let bytes = script_record(alloc);
-    let outputs = OutputsRef::open(&bytes).expect("opens");
-    let plan = plan(&outputs, &roots(), &["libfoo.a"], alloc).expect("plans");
+    let outputs = OutputsRef::open(&bytes).required("opens");
+    let plan = plan(&outputs, &roots(), &["libfoo.a"], alloc).required("plans");
     let unit = &plan.units[0];
     let files = core::cell::RefCell::new(Files::default());
     let mut area = AreaOf(&files);
     let mut store = Store::default();
     let world = World::new("/host/a");
-    let object = area.put(b"incomplete").expect("object");
+    let object = area.put(b"incomplete").required("object");
     let reports: [&[&str]; 2] = [&["/package/include/h.h"], &[unit.source, "/package/include/missing.h"]];
     for report in reports {
-        let Looked::Miss { pre, free_slot } = look("foo", unit, &toolchain(7), &world, &area, &mut store, alloc).expect("cold") else {
+        let Looked::Miss { pre, free_slot } = look("foo", unit, &toolchain(7), &world, &area, &mut store, alloc).required("cold") else {
             panic!("incomplete read list was cached");
         };
         let result = admit("foo", unit, pre, free_slot, object, report.iter().copied(), &roots(), &world, &mut store, alloc);
@@ -899,7 +900,7 @@ fn object_keys_preserve_driver_flags_search_order_and_toolchain() {
     let key = |driver: &str, flags: &[&str], tc: &Toolchain<'_>| {
         let joined = flags.join("\0");
         let text = [driver, joined.as_str(), "-o", obj.as_str(), "-c", "/package/src/a.c"].join("\0");
-        let Request::Object(unit) = read(0, 0, &text, &roots(), alloc).expect("read") else { panic!("expected object") };
+        let Request::Object(unit) = read(0, 0, &text, &roots(), alloc).required("read") else { panic!("expected object") };
         pre_key(&unit, [1; 32], tc)
     };
     let flags = ["-v", "-O2", "-DX=1", "-I/package/include", "-I/deps/lib", "--sysroot=/sdk"];
@@ -949,13 +950,13 @@ fn missing_state_read_preserves_the_next_header() {
     paths.extend_from_slice(&3u32.to_le_bytes());
     paths.extend_from_slice(&0u32.to_le_bytes());
     paths.extend_from_slice(format!("{OUT}/a.h\0{OUT}/b.h\0{OUT}/c.h\0").as_bytes());
-    let set = PathSet::open(&paths).expect("sorted read set");
+    let set = PathSet::open(&paths).required("sorted read set");
     let rest = World::new("/host/a");
     let key = |held: &str, final_text: &str| {
         let record = state_record(&[], &[&[("b.h", Some(held)), ("c.h", None)]], &[("c.h", final_text)], alloc);
-        let outputs = OutputsRef::open(&record).expect("state record");
+        let outputs = OutputsRef::open(&record).required("state record");
         let today = StateToday { outputs: &outputs, state: 0, rest: &rest };
-        object_key(ContentId([1; 32]), &set, &today).expect("dependency facts")
+        object_key(ContentId([1; 32]), &set, &today).required("dependency facts")
     };
     let base = key("B", "C");
     assert_ne!(base, key("edited", "C"));
@@ -989,7 +990,7 @@ fn path_sets_reject_corruption_and_bind_the_file_listing_boundary() {
     }
     // Both facts are absent today, so only the file/listing boundary distinguishes these keys.
     let world = World::new("/host/a");
-    let key = |bytes: &[u8]| object_key(ContentId([1; 32]), &PathSet::open(bytes).expect("path set"), &world).expect("facts");
+    let key = |bytes: &[u8]| object_key(ContentId([1; 32]), &PathSet::open(bytes).required("path set"), &world).required("facts");
     assert_ne!(key(&record(1, 0, b"/package/gone\0")), key(&record(0, 1, b"/package/gone\0")));
 }
 
@@ -1008,13 +1009,13 @@ fn archive_append_keeps_duplicates_and_replace_uses_member_names() {
         (&["ar", "d", lib, "b.o"], 0),
     ];
     let bytes = state_record(&requests[..6], &[&[]], &[], alloc);
-    let outputs = OutputsRef::open(&bytes).expect("opens");
-    let planned = plan(&outputs, &roots(), &["libx.a"], alloc).expect("plans");
-    let members = planned.archives[0].members.iter().map(|index| planned.units[usize::try_from(*index).expect("archive member index")].output);
+    let outputs = OutputsRef::open(&bytes).required("opens");
+    let planned = plan(&outputs, &roots(), &["libx.a"], alloc).required("plans");
+    let members = planned.archives[0].members.iter().map(|index| planned.units[usize::try_from(*index).required("archive member index")].output);
     assert!(members.eq([new, b, b]));
 
     let bytes = state_record(&requests, &[&[]], &[], alloc);
-    let outputs = OutputsRef::open(&bytes).expect("opens");
+    let outputs = OutputsRef::open(&bytes).required("opens");
     let Err(PlanError::Request { error, .. }) = plan(&outputs, &roots(), &["libx.a"], alloc) else {
         panic!("unsupported archive deletion must stop planning");
     };
@@ -1023,7 +1024,7 @@ fn archive_append_keeps_duplicates_and_replace_uses_member_names() {
     let mut reordered = requests;
     reordered.swap(0, 3);
     let bytes = state_record(&reordered[..6], &[&[]], &[], alloc);
-    let outputs = OutputsRef::open(&bytes).expect("opens");
+    let outputs = OutputsRef::open(&bytes).required("opens");
     assert_eq!(plan(&outputs, &roots(), &["libx.a"], alloc).expect_err("append before compile"),
         PlanError::MemberNotCompiled { archive: lib, member: a });
 }
@@ -1034,11 +1035,11 @@ fn snapshots_open_only_under_the_digest_of_their_actual_bytes() {
 
     let alloc = blaze_own::testing::heap().alloc();
     let mut bytes = state_record(&[], &[&[("a.h", Some("A")), ("b.h", Some("B"))], &[("a.h", Some("B"))]], &[], alloc);
-    let opened = OutputsRef::open(&bytes).expect("shared held bytes");
+    let opened = OutputsRef::open(&bytes).required("shared held bytes");
     assert_eq!(opened.c_held(&snap_digest(b"B")), Some(b"B".as_slice()));
     // The final section is the concatenated blob area. Keep all paths, lengths,
     // offsets and digest references unchanged while modifying a header.
-    *bytes.last_mut().expect("held header") ^= 1;
+    *bytes.last_mut().required("held header") ^= 1;
     assert!(matches!(OutputsRef::open(&bytes), Err(RecordError::CInput { .. })));
 }
 
@@ -1058,7 +1059,7 @@ fn snapshots_require_a_single_sorted_relative_spelling_for_each_file() {
         assert!(matches!(OutputsRef::open(&bytes), Err(RecordError::CInput { .. })), "{name:?}");
     }
     let bytes = state_record(&[], &[&[("a.h", None), ("b.h", None)]], &[("a.h", "A"), ("b.h", "B")], alloc);
-    let mut record = OutputsRef::open(&bytes).expect("sorted final files").to_owned(alloc);
+    let mut record = OutputsRef::open(&bytes).required("sorted final files").to_owned(alloc);
     record.files.swap(0, 1);
     let mut broken = GuardedVec::new_in(alloc);
     record.encode_into(&mut broken);
@@ -1073,10 +1074,10 @@ fn directive_boundaries_survive_recording() {
     let alloc = blaze_own::testing::heap().alloc();
     let limits = OutputLimits::DEFAULT;
     let printed = b"cargo:rustc-env=KEY=a=b\r\ncargo::rustc-flags=-L native=/foo -lz\r\n";
-    let mut out = Outputs::read(printed, OUT, limits, alloc).expect("CRLF and embedded equals");
+    let mut out = Outputs::read(printed, OUT, limits, alloc).required("CRLF and embedded equals");
     let mut bytes = GuardedVec::new_in(alloc);
     out.encode_into(&mut bytes);
-    let opened = OutputsRef::open(&bytes).expect("clean directives");
+    let opened = OutputsRef::open(&bytes).required("clean directives");
     assert!(opened.env().eq([("KEY", "a=b")]));
     assert!(opened.link_search().eq([(SearchKind::Native, "/foo")]));
     assert!(opened.link_libs().eq(["z"]));
@@ -1087,7 +1088,7 @@ fn directive_boundaries_survive_recording() {
     }
     assert_eq!(flags("-l -L").next(), Some(Err(Malformed::Flags)));
     assert_eq!(flags("-lz\0other").next(), Some(Err(Malformed::Control)));
-    let failed = Outputs::read(b"cargo::rustc-flags=-lz -O -lother", OUT, limits, alloc).expect("diagnostic record");
+    let failed = Outputs::read(b"cargo::rustc-flags=-lz -O -lother", OUT, limits, alloc).required("diagnostic record");
     assert_eq!(failed.errors.len(), 1);
     assert_eq!(failed.link_libs.len(), 1);
     assert_eq!(Outputs::read(b"\xff\ncargo::error=\xff", OUT, limits, alloc).err(), Some(OutputError::NotUtf8 { line: 2 }));

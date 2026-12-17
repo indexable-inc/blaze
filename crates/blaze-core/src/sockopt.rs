@@ -758,7 +758,7 @@ pub fn check_udp(options: &crate::dgram::Options, platform: Platform) -> Result<
 }
 
 #[cfg(unix)]
-pub(crate) use native::*;
+pub(crate) use native::{accepted, bind_udp, buffers, connect_tcp, for_stream, listen_tcp, unix_refused};
 
 /// The system calls: the table, the setters, the read-back and the sockets made with them.
 #[cfg(unix)]

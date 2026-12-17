@@ -19,6 +19,7 @@
 //! and a row's serial taken from the request's end instead of the rule's (a stale answer in a
 //! request that leaves a row of its own stale: the fixture, under `Plant::SameStageStale`).
 
+use crate::test_support::Require;
 use ::alloc::collections::{BTreeMap, BTreeSet};
 use ::alloc::format;
 use ::alloc::vec::Vec as StdVec;
@@ -216,8 +217,8 @@ impl LastAnswer for GenLast {
             source,
             flags: Flags(flags),
             findings: row.findings,
-            reads: u32::try_from(row.reads.len()).expect("row count fits u32"),
-            defines: u32::try_from(row.defines.len()).expect("row count fits u32"),
+            reads: u32::try_from(row.reads.len()).require("row count fits u32"),
+            defines: u32::try_from(row.defines.len()).require("row count fits u32"),
         }))
     }
 
@@ -456,7 +457,7 @@ fn same_tables(k: u64, mem: &Answer<'_>, by_gen: &GenLast) -> Result<(), Broke> 
 /// Whether the cell `id` took another digest after request `from` and before request `to` than it
 /// held at the end of `from` (`history[j]`: every cell's digest at the end of request `j`).
 fn moved_back(history: &[BTreeMap<CellId, ContentId>], from: u64, to: u64, id: &CellId) -> bool {
-    let at = |j: u64| history.get(usize::try_from(j).expect("request index fits usize")).and_then(|cells| cells.get(id)).copied().unwrap_or(ABSENT);
+    let at = |j: u64| history.get(usize::try_from(j).require("request index fits usize")).and_then(|cells| cells.get(id)).copied().unwrap_or(ABSENT);
     let saw = at(from);
     (from + 1..to).any(|j| at(j) != saw)
 }

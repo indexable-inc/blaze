@@ -617,7 +617,12 @@ pub unsafe fn io_uring_register(ring: Fd, request: Register<'_>) -> Result<(), E
 /// where a kernel checks the reserved words inverted).
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        BufReg, ETIME, EnterFlags, Errno, FileIndexRange, MEM_REGION_REG_WAIT_ARG, MEM_REGION_TYPE_USER,
+        MemRegionReg, REG_WAIT_TS, RSRC_REGISTER_SPARSE, RegWait, RegionDesc, Register, RsrcRegister,
+        RsrcUpdate2, SetupFlags, UringParams, io_uring_enter_reg_wait, io_uring_register,
+        io_uring_setup, probe_setup_null, raw,
+    };
 
     #[test]
     fn setup_requires_kernel_memory_and_an_owned_descriptor() {
@@ -685,6 +690,7 @@ mod tests {
     #[test]
     fn a_registered_wait_region_ends_a_wait_at_its_time() {
         use super::super::mem::{MapFlags, Prot, mmap, munmap};
+        use crate::test_support::ok;
         use super::super::wait::{ClockId, clock_gettime};
         let flags = SetupFlags::R_DISABLED | SetupFlags::SINGLE_ISSUER | SetupFlags::DEFER_TASKRUN;
         let mut params = UringParams { flags: flags.bits(), ..UringParams::default() };
@@ -698,10 +704,9 @@ mod tests {
         };
         const PAGE: usize = 1 << 16; // a whole number of pages on 4 KiB, 16 KiB and 64 KiB kernels
         // SAFETY: a new anonymous mapping the kernel places; nothing else uses it.
-        let region = unsafe {
+        let region = ok(unsafe {
             mmap(None, PAGE, Prot::READ | Prot::WRITE, MapFlags::PRIVATE | MapFlags::ANONYMOUS, None, 0)
-        }
-        .unwrap();
+        });
         // The kernel writes the descriptor back (its `mmap_offset`): a writable local.
         let mut desc = RegionDesc { user_addr: raw::wide(region.as_ptr().expose_provenance()), size: raw::wide(PAGE), flags: MEM_REGION_TYPE_USER, ..RegionDesc::default() };
         let reg = MemRegionReg { region_uptr: raw::wide(core::ptr::from_mut(&mut desc).expose_provenance()), flags: MEM_REGION_REG_WAIT_ARG, resv: [0; 2] };
@@ -713,14 +718,14 @@ mod tests {
                 eprintln!("skipped: this kernel has no MEM_REGION (6.13)");
                 drop(ring);
                 // SAFETY: the mapping made above; nothing uses it now.
-                unsafe { munmap(region, PAGE) }.unwrap();
+                ok(unsafe { munmap(region, PAGE) });
                 return;
             }
             Err(other) => panic!("MEM_REGION: {other}"),
         }
         // SAFETY: no submission entries yet.
         assert_eq!(unsafe { io_uring_register(ring.fd(), Register::EnableRings) }, Ok(()));
-        let past = clock_gettime(ClockId::Monotonic).unwrap();
+        let past = ok(clock_gettime(ClockId::Monotonic));
         // SAFETY: offset 0 of the registered region, a live, aligned, writable page.
         unsafe { region.cast::<RegWait>().write(RegWait { ts: past, flags: REG_WAIT_TS, ..RegWait::ZERO }) };
         // SAFETY: no submissions; the region's entry at 0 was written above.
@@ -730,6 +735,6 @@ mod tests {
         assert_eq!(entered, Err(ETIME));
         drop(ring);
         // SAFETY: the ring that registered the region is closed; nothing uses the page.
-        unsafe { munmap(region, PAGE) }.unwrap();
+        ok(unsafe { munmap(region, PAGE) });
     }
 }

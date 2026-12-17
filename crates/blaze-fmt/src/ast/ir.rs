@@ -43,31 +43,85 @@ pub enum Pinnedness {
     Pinned,
 }
 
-// Keep parsing and printing of numeric suffixes inverse by construction.
-macro_rules! numeric_type {
-    ($ty:ident { $($variant:ident => $suffix:ident),+ }) => {
-        #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-        pub enum $ty {
-            $($variant),+
-        }
-
-        impl $ty {
-            pub fn name_str(&self) -> &'static str {
-                match self {
-                    $(Self::$variant => stringify!($suffix)),+
-                }
-            }
-
-            pub(super) fn from_suffix(suffix: crate::span::Symbol) -> Option<Self> {
-                match suffix {
-                    $(crate::span::sym::$suffix => Some(Self::$variant),)+
-                    _ => None,
-                }
-            }
-        }
-    };
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum IntTy {
+    Isize,
+    I8,
+    I16,
+    I32,
+    I64,
+    I128,
 }
 
-numeric_type!(IntTy { Isize => isize, I8 => i8, I16 => i16, I32 => i32, I64 => i64, I128 => i128 });
-numeric_type!(UintTy { Usize => usize, U8 => u8, U16 => u16, U32 => u32, U64 => u64, U128 => u128 });
-numeric_type!(FloatTy { F16 => f16, F32 => f32, F64 => f64, F128 => f128 });
+impl IntTy {
+    pub fn name_str(&self) -> &'static str {
+        match self {
+            Self::Isize => "isize",
+            Self::I8 => "i8",
+            Self::I16 => "i16",
+            Self::I32 => "i32",
+            Self::I64 => "i64",
+            Self::I128 => "i128",
+        }
+    }
+
+    pub(super) fn from_suffix(suffix: crate::span::Symbol) -> Option<Self> {
+        [Self::Isize, Self::I8, Self::I16, Self::I32, Self::I64, Self::I128]
+            .into_iter()
+            .find(|ty| ty.name_str() == suffix.as_str())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum UintTy {
+    Usize,
+    U8,
+    U16,
+    U32,
+    U64,
+    U128,
+}
+
+impl UintTy {
+    pub fn name_str(&self) -> &'static str {
+        match self {
+            Self::Usize => "usize",
+            Self::U8 => "u8",
+            Self::U16 => "u16",
+            Self::U32 => "u32",
+            Self::U64 => "u64",
+            Self::U128 => "u128",
+        }
+    }
+
+    pub(super) fn from_suffix(suffix: crate::span::Symbol) -> Option<Self> {
+        [Self::Usize, Self::U8, Self::U16, Self::U32, Self::U64, Self::U128]
+            .into_iter()
+            .find(|ty| ty.name_str() == suffix.as_str())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum FloatTy {
+    F16,
+    F32,
+    F64,
+    F128,
+}
+
+impl FloatTy {
+    pub fn name_str(&self) -> &'static str {
+        match self {
+            Self::F16 => "f16",
+            Self::F32 => "f32",
+            Self::F64 => "f64",
+            Self::F128 => "f128",
+        }
+    }
+
+    pub(super) fn from_suffix(suffix: crate::span::Symbol) -> Option<Self> {
+        [Self::F16, Self::F32, Self::F64, Self::F128]
+            .into_iter()
+            .find(|ty| ty.name_str() == suffix.as_str())
+    }
+}

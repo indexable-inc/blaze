@@ -1865,7 +1865,12 @@ pub(super) fn encode_page_from_sources<'a>(
 
 #[cfg(test)]
 mod wire_tests {
-    use super::*;
+    use super::{
+        CellId, ContentId, EntrySource, HEAD_V7, IDX, Key, ModBloom, Name, PAGE_FLAG_COMPACT, PagesError, READERS,
+        READER_FLAG_SPARSE_BLOOMS, READER_HEAD_V7, RECORDS, SECTIONS, TaskId, TaskTable, VerifiedPage,
+        decode_varint, encode_delta_u32, encode_page_from_sources, guarded_column, put_idx, sat_usize, view,
+    };
+    use crate::test_support::Require;
 
     #[test]
     fn invalid_first_reader_is_rejected_before_zipping_blooms() {
@@ -1883,14 +1888,14 @@ mod wire_tests {
         sections[READERS] = &rows;
         let shared = alloc;
         let (mut bytes, _) = with alloc = alloc.local() {
-            encode_page_from_sources(1, index, 0, None, sections, shared).expect("reader page")
+            encode_page_from_sources(1, index, 0, None, sections, shared).require("reader page")
         };
-        let sealed = Sealed::hashed(content_key(&bytes), &bytes).expect("sealed");
-        let page = VerifiedPage::open(sealed, index, 1).expect("valid reader names");
+        let sealed = Sealed::hashed(content_key(&bytes), &bytes).require("sealed");
+        let page = VerifiedPage::open(sealed, index, 1).require("valid reader names");
         assert!(page.readers(&id).eq(names.iter().copied()));
         let at = sat_usize(view::word(&bytes[HEAD_V7..])) + READER_HEAD_V7;
         bytes[at..at + IDX].copy_from_slice(&u32::MAX.to_le_bytes());
-        let sealed = Sealed::hashed(content_key(&bytes), &bytes).expect("resealed");
+        let sealed = Sealed::hashed(content_key(&bytes), &bytes).require("resealed");
         assert!(matches!(VerifiedPage::open(sealed, index, 1), Err(PagesError::Count { count: u32::MAX, .. })));
     }
 
@@ -1909,7 +1914,7 @@ mod wire_tests {
         sections[READERS] = &rows;
         let shared = alloc;
         let (mut bytes, _) = with alloc = alloc.local() {
-            encode_page_from_sources(1, index, 0, None, sections, shared).expect("reader page")
+            encode_page_from_sources(1, index, 0, None, sections, shared).require("reader page")
         };
 
         // Self-contained writers normally use dense blooms. A sparse column is
@@ -1919,18 +1924,18 @@ mod wire_tests {
         put_idx(&mut bytes, 1);
         put_idx(&mut bytes, 0);
         bytes.extend_from_slice(&[9; 16]);
-        let end = u32::try_from(bytes.len()).expect("small page");
+        let end = u32::try_from(bytes.len()).require("small page");
         bytes[HEAD_V7 + IDX..HEAD_V7 + 2 * IDX].copy_from_slice(&end.to_le_bytes());
 
-        let sealed = Sealed::hashed(content_key(&bytes), &bytes).expect("sealed page");
-        let page = VerifiedPage::open_whole(sealed, index, 1).expect("valid sparse column");
-        let raw = page.entries(READERS).next().expect("reader entry");
+        let sealed = Sealed::hashed(content_key(&bytes), &bytes).require("sealed page");
+        let page = VerifiedPage::open_whole(sealed, index, 1).require("valid sparse column");
+        let raw = page.entries(READERS).next().require("reader entry");
         let carried = [EntrySource::from_page(&page, raw)];
         let mut rewrite: [&[EntrySource<'_, '_>]; SECTIONS] = [&[]; SECTIONS];
         rewrite[READERS] = &carried;
         let shared = alloc;
         let (out, _) = with alloc = alloc.local() {
-            encode_page_from_sources(1, index, 0, None, rewrite, shared).expect("rewrite")
+            encode_page_from_sources(1, index, 0, None, rewrite, shared).require("rewrite")
         };
         assert_eq!(out.as_slice(), bytes.as_slice());
     }
@@ -1966,7 +1971,7 @@ mod wire_tests {
         let alloc = blaze_own::testing::heap().shared();
         let mut bytes = guarded_column(0, alloc.local());
         with alloc = alloc.local() {
-            encode_delta_u32([0, 1, 130, u32::MAX].into_iter(), &mut bytes).expect("ascending");
+            encode_delta_u32([0, 1, 130, u32::MAX].into_iter(), &mut bytes).require("ascending");
         }
         let mut input = bytes.as_slice();
         for delta in [0, 0, 128, u32::MAX - 131] {

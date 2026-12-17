@@ -32,7 +32,13 @@ fn main() {
         let at = bench::ns_per_op(ops, || ids.iter().map(|&id| *table.at(id)).fold(0, u64::wrapping_add));
         // The ids are proven once, outside the loop timed, as a hot loop over proven ids would.
         let branded = table.checked(|t| {
-            let proven: Vec<_> = ids.iter().map(|&id| t.check(id).expect("sampled id is below table length")).collect();
+            let proven: Vec<_> = ids
+                .iter()
+                .map(|&id| match t.check(id) {
+                    Some(ix) => ix,
+                    None => panic!("sampled id is outside the table"),
+                })
+                .collect();
             bench::ns_per_op(ops, || proven.iter().map(|&ix| *t.get(ix)).fold(0, u64::wrapping_add))
         });
         let slice = table.as_slice();

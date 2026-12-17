@@ -806,6 +806,7 @@ pub fn reads_with_rpc(
 
 #[cfg(test)]
 mod rustc_probe_tests {
+    use crate::TestValue as _;
     use super::{IMAGE_SUBJECT, LOG_FILE, PROBES_FILE, prepare_with_probes, reads};
     use blaze_build_script::{
         fact_shim::{self, Reply},
@@ -819,27 +820,27 @@ mod rustc_probe_tests {
     fn placed_shim_rejects_mutation_and_redirection() {
         let root = std::env::temp_dir().join(format!("blaze-fact-image-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).expect("work");
-        let root = root.canonicalize().expect("real work");
+        std::fs::create_dir_all(&root).required("work");
+        let root = root.canonicalize().required("real work");
         let source = root.join("shim");
-        std::fs::write(&source, b"abc").expect("image");
-        let work = root.to_str().expect("utf8");
-        let from = source.to_str().expect("utf8");
+        std::fs::write(&source, b"abc").required("image");
+        let work = root.to_str().required("utf8");
+        let from = source.to_str().required("utf8");
         let outside = root.join("outside");
-        std::fs::create_dir(&outside).expect("decoy");
+        std::fs::create_dir(&outside).required("decoy");
         let linked = root.join(super::SHIM_IN_WORK);
-        std::os::unix::fs::symlink(&outside, &linked).expect("redirected folder");
+        std::os::unix::fs::symlink(&outside, &linked).required("redirected folder");
         assert!(super::place_shim(work, from).is_err());
-        std::fs::remove_dir(&outside).expect("no digest folder created through the link");
-        std::fs::remove_file(linked).expect("remove redirection");
-        let path = super::place_shim(work, from).expect("publish");
+        std::fs::remove_dir(&outside).required("no digest folder created through the link");
+        std::fs::remove_file(linked).required("remove redirection");
+        let path = super::place_shim(work, from).required("publish");
         let digest = format!("{}", blaze_hex::Hex(&super::file_answer(b"abc").0));
-        std::fs::write(&path, b"xyz").expect("mutate");
+        std::fs::write(&path, b"xyz").required("mutate");
         assert!(super::placed_shim(work, Some(&digest)).is_err());
-        std::fs::remove_file(&path).expect("remove");
-        std::os::unix::fs::symlink(&source, &path).expect("link");
+        std::fs::remove_file(&path).required("remove");
+        std::os::unix::fs::symlink(&source, &path).required("link");
         assert!(super::place_shim(work, from).is_err());
-        std::fs::remove_dir_all(root).expect("cleanup");
+        std::fs::remove_dir_all(root).required("cleanup");
     }
 
     #[test]
@@ -847,27 +848,27 @@ mod rustc_probe_tests {
         let alloc = blaze_own::testing::heap().alloc();
         let root = std::env::temp_dir().join(format!("blaze-nf-probes-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).expect("temp dir");
+        std::fs::create_dir_all(&root).required("temp dir");
         let fake_shim = root.join("blaze-fact-shim");
-        std::fs::write(&fake_shim, b"#!/bin/sh\n").expect("fake shim");
+        std::fs::write(&fake_shim, b"#!/bin/sh\n").required("fake shim");
         let work = root.join("work");
-        std::fs::create_dir_all(&work).expect("work");
+        std::fs::create_dir_all(&work).required("work");
 
         let rows = [Row { key: ContentId([0xab; 32]), accepted: true }];
         let table = Table { rows: &rows };
         let run = prepare_with_probes(
-            fake_shim.to_str().expect("utf8"),
-            work.to_str().expect("utf8"),
+            fake_shim.to_str().required("utf8"),
+            work.to_str().required("utf8"),
             "k1",
             None,
             "aarch64-unknown-linux-gnu",
             &table,
             alloc,
         )
-        .expect("prepare_with_probes");
+        .required("prepare_with_probes");
 
-        let encoded = std::fs::read(format!("{}/{PROBES_FILE}", run.folder)).expect("read probes");
-        let (host, decoded) = with alloc = alloc { fact_shim::decode_probes(&encoded).expect("decode probes") };
+        let encoded = std::fs::read(format!("{}/{PROBES_FILE}", run.folder)).required("read probes");
+        let (host, decoded) = with alloc = alloc { fact_shim::decode_probes(&encoded).required("decode probes") };
         assert_eq!(host, "aarch64-unknown-linux-gnu");
         assert_eq!(decoded.len(), 1);
         assert_eq!(decoded[0].key, ContentId([0xab; 32]));
@@ -884,9 +885,9 @@ mod rustc_probe_tests {
             subject: GuardedString::from_str_in(&format!("rustc-probe\n{:x}", rows[0].key), alloc),
         };
         fact_shim::log_entry(&reply, &mut entry);
-        std::fs::write(format!("{}/{LOG_FILE}", run.log_dir), entry.as_slice()).expect("write log");
+        std::fs::write(format!("{}/{LOG_FILE}", run.log_dir), entry.as_slice()).required("write log");
 
-        let asked = reads(&run, None, alloc).expect("reads accepts rustc-probe");
+        let asked = reads(&run, None, alloc).required("reads accepts rustc-probe");
         assert!(asked.refused.is_empty());
         assert_eq!(asked.reads.len(), 1);
         assert_eq!(asked.reads[0].subject, IMAGE_SUBJECT);
@@ -894,22 +895,22 @@ mod rustc_probe_tests {
 
         let key = rows[0].key;
         let log = format!("{}/{LOG_FILE}", run.log_dir);
-        std::fs::write(&log, format!("arustc-probe\n{key:x}\n{key:x}\0")).expect("write complete receipt");
-        reads(&run, None, alloc).expect("key and digest");
+        std::fs::write(&log, format!("arustc-probe\n{key:x}\n{key:x}\0")).required("write complete receipt");
+        reads(&run, None, alloc).required("key and digest");
         for fields in [format!("{key:x}\n"), format!("{key:x}\n{key:x}\nextra"), "ab".to_owned()] {
-            std::fs::write(&log, format!("arustc-probe\n{fields}\0")).expect("write malformed receipt");
+            std::fs::write(&log, format!("arustc-probe\n{fields}\0")).required("write malformed receipt");
             assert!(matches!(reads(&run, None, alloc), Err(super::NativeFactsError::Receipt { .. })));
         }
 
         // File-backed `rustc` probe snippets enforce the exact same 4 MiB bound as stdin probes.
         let ok_file = root.join("probe.rs");
-        std::fs::write(&ok_file, b"#![no_std]\n").expect("write ok probe");
-        let ok_bytes = blaze_fact_shim::read_file_bounded(&ok_file, alloc).expect("small probe file allowed");
+        std::fs::write(&ok_file, b"#![no_std]\n").required("write ok probe");
+        let ok_bytes = blaze_fact_shim::read_file_bounded(&ok_file, alloc).required("small probe file allowed");
         assert_eq!(ok_bytes.as_slice(), b"#![no_std]\n");
 
         let huge_file = root.join("huge.rs");
-        let f = std::fs::File::create(&huge_file).expect("create huge probe");
-        f.set_len(blaze_fact_shim::MAX_PROBE_SNIPPET_BYTES + 1).expect("set_len huge probe");
+        let f = std::fs::File::create(&huge_file).required("create huge probe");
+        f.set_len(blaze_fact_shim::MAX_PROBE_SNIPPET_BYTES + 1).required("set_len huge probe");
         drop(f);
         let err = blaze_fact_shim::read_file_bounded(&huge_file, alloc).expect_err("over-4MiB probe file must be refused");
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
@@ -924,8 +925,8 @@ mod rustc_probe_tests {
         );
         assert_eq!((refused_meta.code, refused_meta.answered), (fact_shim::REFUSED_CODE, false));
         fact_shim::log_entry(&refused_meta, &mut meta_log);
-        std::fs::write(format!("{}/{LOG_FILE}", run.log_dir), meta_log.as_slice()).expect("write refused meta log");
-        let asked_refused = reads(&run, None, alloc).expect("reads parses refused cargo metadata");
+        std::fs::write(format!("{}/{LOG_FILE}", run.log_dir), meta_log.as_slice()).required("write refused meta log");
+        let asked_refused = reads(&run, None, alloc).required("reads parses refused cargo metadata");
         assert_eq!(asked_refused.refused, ["cargo metadata --all-features --format-version 1"]);
 
         let _ = std::fs::remove_dir_all(&root);
@@ -989,22 +990,22 @@ mod rustc_probe_tests {
         let alloc = blaze_own::testing::heap().alloc();
         let root = std::env::temp_dir().join(format!("blaze-nf-rpc-e2e-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).expect("temp dir");
+        std::fs::create_dir_all(&root).required("temp dir");
         let fake_shim = root.join("blaze-fact-shim");
-        std::fs::write(&fake_shim, b"#!/bin/sh\n").expect("fake shim");
+        std::fs::write(&fake_shim, b"#!/bin/sh\n").required("fake shim");
         let work = root.join("work");
-        std::fs::create_dir_all(&work).expect("work");
+        std::fs::create_dir_all(&work).required("work");
 
         let run = prepare_with_probes(
-            fake_shim.to_str().expect("utf8"),
-            work.to_str().expect("utf8"),
+            fake_shim.to_str().required("utf8"),
+            work.to_str().required("utf8"),
             "anyhow-rpc",
             None,
             HOST,
             &Table::EMPTY,
             alloc,
         )
-        .expect("prepare_with_probes");
+        .required("prepare_with_probes");
 
         let checker = Arc::new(MockChecker { id: CheckerId(ContentId([0x33; 32])), calls: AtomicU32::new(0) });
         let store = Arc::new(MemProbeStore::default());
@@ -1013,9 +1014,9 @@ mod rustc_probe_tests {
             records: Arc::clone(&store) as _,
         };
 
-        let server = ProbeRpcServer::start(&run, HOST, probes, Duration::from_secs(30)).expect("start rpc server");
+        let server = ProbeRpcServer::start(&run, HOST, probes, Duration::from_secs(30)).required("start rpc server");
         let folder = Path::new(&run.folder);
-        let ready = load_rpc_ready(folder).expect("load ready").expect("ready present");
+        let ready = load_rpc_ready(folder).required("load ready").required("ready present");
 
         let anyhow_args = [
             "--cfg=anyhow_build_probe",
@@ -1058,16 +1059,16 @@ mod rustc_probe_tests {
         for reply in [&r1, &r2, &r3, &r4] {
             fact_shim::log_entry(reply, &mut log_bytes);
         }
-        std::fs::write(format!("{}/{LOG_FILE}", run.log_dir), log_bytes.as_slice()).expect("write log");
+        std::fs::write(format!("{}/{LOG_FILE}", run.log_dir), log_bytes.as_slice()).required("write log");
 
-        let report = server.finish().expect("finish rpc server");
+        let report = server.finish().required("finish rpc server");
         assert!(report.refused.is_empty(), "unexpected refusals: {:?}", report.refused);
         assert_eq!(report.answered.len(), 4);
         assert_eq!(report.answered.iter().map(|p| p.code).collect::<std::vec::Vec<_>>(), [0, 0, 1, 0]);
         assert_eq!(report.answered[0].key, report.answered[1].key);
         assert_eq!(report.answered[0].digest, report.answered[1].digest);
 
-        let asked = reads_with_rpc(&run, None, Some(&report), alloc).expect("reads_with_rpc");
+        let asked = reads_with_rpc(&run, None, Some(&report), alloc).required("reads_with_rpc");
         assert!(asked.refused.is_empty());
         assert_eq!(asked.probes.len(), 4);
         assert_eq!(asked.reads.len(), 1);
@@ -1076,28 +1077,28 @@ mod rustc_probe_tests {
 
         // 6. Control: Unknown probe refuses with exit 127 and produces refused + digest: None.
         let run2 = prepare_with_probes(
-            fake_shim.to_str().expect("utf8"),
-            work.to_str().expect("utf8"),
+            fake_shim.to_str().required("utf8"),
+            work.to_str().required("utf8"),
             "anyhow-rpc-unk",
             None,
             HOST,
             &Table::EMPTY,
             alloc,
         )
-        .expect("prepare_with_probes unk");
+        .required("prepare_with_probes unk");
         let probes2 = ScriptProbes {
             checker: Arc::clone(&checker) as _,
             records: Arc::clone(&store) as _,
         };
-        let server2 = ProbeRpcServer::start(&run2, HOST, probes2, Duration::from_secs(30)).expect("start server2");
+        let server2 = ProbeRpcServer::start(&run2, HOST, probes2, Duration::from_secs(30)).required("start server2");
         let folder2 = Path::new(&run2.folder);
-        let ready2 = load_rpc_ready(folder2).expect("load ready2").expect("ready2");
+        let ready2 = load_rpc_ready(folder2).required("load ready2").required("ready2");
         let r_unk = rpc_ask_rustc_probe(folder2, &ready2, &anyhow_args, UNKNOWN, alloc);
         assert_eq!((r_unk.code, r_unk.answered), (fact_shim::REFUSED_CODE, false));
-        let report2 = server2.finish().expect("finish server2");
+        let report2 = server2.finish().required("finish server2");
         assert_eq!(report2.refused.len(), 1);
         // Even with empty log file (tampered child), parent ledger still records refusal + digest: None!
-        let asked2 = reads_with_rpc(&run2, None, Some(&report2), alloc).expect("reads_with_rpc unk");
+        let asked2 = reads_with_rpc(&run2, None, Some(&report2), alloc).required("reads_with_rpc unk");
         assert!(!asked2.refused.is_empty());
         assert!(asked2.reads.iter().any(|r| r.subject.starts_with("rustc\n--cfg=anyhow_build_probe") && r.digest.is_none()));
 

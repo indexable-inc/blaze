@@ -429,7 +429,8 @@ mod tests {
 
             let k = [0xAAu8; 32];
             map.insert(alloc, k, 99);
-            *map.get_mut(&k).expect("present") = 100;
+            let Some(value) = map.get_mut(&k) else { panic!("inserted key missing") };
+            *value = 100;
             assert_eq!(map.get(&k), Some(&100));
 
             map.drop_with(alloc);
@@ -449,8 +450,10 @@ mod tests {
                 Err(_) => {}
             }
 
-            let mut map = UnmanagedMap::<u64, u32>::try_with_capacity_in(alloc, 16)
-                .expect("small capacity succeeds");
+            let mut map = match UnmanagedMap::<u64, u32>::try_with_capacity_in(alloc, 16) {
+                Ok(map) => map,
+                Err(error) => panic!("small capacity failed: {error:?}"),
+            };
             assert!(map.capacity() >= 16);
             assert_eq!(map.insert(alloc, 42, 7), None);
             assert_eq!(map.get(&42), Some(&7));

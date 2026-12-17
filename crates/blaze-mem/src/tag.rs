@@ -988,9 +988,10 @@ mod footprint_tests {
     #[test]
     fn total_purged_sums_chunks_blocks_and_explicit_extents_and_clamps_negative() {
         assert_eq!(total_purged(0, 0, 0), 0);
-        assert_eq!(total_purged(10 * super::as_u64(MIB), 4 * MIB, i64::try_from(8 * MIB).expect("8 MiB")), 22 * super::as_u64(MIB));
+        let eight_mib = crate::ok(i64::try_from(8 * MIB));
+        assert_eq!(total_purged(10 * super::as_u64(MIB), 4 * MIB, eight_mib), 22 * super::as_u64(MIB));
         assert_eq!(total_purged(10 * super::as_u64(MIB), 4 * MIB, -4096), 14 * super::as_u64(MIB));
-        assert_eq!(total_purged(u64::MAX, 4 * MIB, i64::try_from(8 * MIB).expect("8 MiB")), u64::MAX);
+        assert_eq!(total_purged(u64::MAX, 4 * MIB, eight_mib), u64::MAX);
     }
 
     /// `purged_add` / `purged_sub` and `blocks::cold_bytes` flow into live `Snapshot::purged` and
@@ -1007,13 +1008,12 @@ mod footprint_tests {
         purged_add(DELTA);
         assert!(held(&PURGED.now) >= super::as_u64(DELTA));
 
-        let block = crate::blocks::take(
+        let block = crate::ok(crate::blocks::take(
             crate::blocks::AT_ONCE,
             crate::blocks::MAX_ALIGN,
             crate::blocks::Fill::Any,
             Tag::Other,
-        )
-        .expect("4 MiB block");
+        ));
         let block_len = block.len();
         drop(block);
 

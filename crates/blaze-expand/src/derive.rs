@@ -870,7 +870,7 @@ mod tests {
 
     fn expand_derive(which: BuiltinDerive, src: &str) -> Expansion<'static> {
         let alloc = blaze_own::testing::heap().alloc();
-        let input = lex(src, Edition::E2021, alloc).expect("lex");
+        let input = crate::ok(lex(src, Edition::E2021, alloc));
         let def = MacroDefinition::builtin_derive(
             which,
             DefAt {
@@ -891,7 +891,7 @@ mod tests {
             CallSite { edition: Edition::E2021, panic_edition: Edition::E2021, ctx: Ctx::root(Edition::E2021) },
         );
         let mut out = Out { exp: Expansion::new_in(alloc), def: &def, call: &call, alloc };
-        super::expand(which, &mut out).expect("expand");
+        crate::ok(super::expand(which, &mut out));
         out.exp
     }
 
@@ -905,9 +905,9 @@ mod tests {
 
         let alloc = blaze_own::testing::heap().alloc();
         let ctx = Ctx::root(Edition::E2021);
-        let mut attr = lex("#[derive(Clone)]", Edition::E2021, alloc).unwrap().copy_in(0..5, alloc).unwrap();
-        attr.close(Delim::Invisible, ctx).unwrap();
-        attr.close(Delim::Bracket, ctx).unwrap();
+        let mut attr = crate::ok(crate::ok(lex("#[derive(Clone)]", Edition::E2021, alloc)).copy_in(0..5, alloc));
+        crate::ok(attr.close(Delim::Invisible, ctx));
+        crate::ok(attr.close(Delim::Bracket, ctx));
         assert!(super::attr_call(&attr).is_none());
         let derive = with alloc = alloc { super::derive_attr(&attr) };
         assert!(derive.is_none());
@@ -944,9 +944,8 @@ mod tests {
             let exp = expand_derive(BuiltinDerive::Eq, src);
             assert!(exp.diagnostics.is_empty(), "{src}");
             let text = |i| exp.tokens.text_at(i);
-            let method = (0..exp.tokens.len())
-                .find(|&i| text(i) == "assert_receiver_is_total_eq")
-                .expect("Eq must check field types inside its method");
+            let method = crate::some((0..exp.tokens.len())
+                .find(|&i| text(i) == "assert_receiver_is_total_eq"));
             assert_eq!(exp.origins[method], TokenOrigin::Made(MADE));
             let body = method + 1..exp.tokens.len();
             let checks = body.clone().filter(|&i| text(i) == "AssertParamIsEq");

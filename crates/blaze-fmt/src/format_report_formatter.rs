@@ -350,7 +350,8 @@ fn display_width(s: &str) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Diagnostic, FormatReport, FormatReportFormatterBuilder, Level, Styled, render_diagnostic};
+    use core::fmt::{self, Display};
     use crate::{Config, EmitMode, Input, Session, Verbosity};
 
     fn render_diag<'a>(diag: Diagnostic<'a, &'a str, &'a str>, colors: bool) -> String {
@@ -541,9 +542,12 @@ mod tests {
         let report = {
             let alloc = blaze_own::testing::heap().alloc();
             let mut session = Session::new(config, Some(&mut out), alloc);
-            session
+            let Ok(report) = session
                 .format(Input::Text("#[rustfmt_skip]\nfn f() {}\n".to_owned()), alloc)
-                .expect("formatting runs")
+            else {
+                panic!("formatting runs");
+            };
+            report
         };
         let rendered = FormatReportFormatterBuilder::new(&report).build().to_string();
         assert_eq!(

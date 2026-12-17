@@ -94,12 +94,12 @@ fn cfg_rejects_crossed_groups_before_asking_for_an_atom() {
     let alloc = blaze_own::testing::heap().alloc();
     let ctx = crate::Ctx::root(crate::Edition::E2021);
     let mut stream = TokenStream::new_in(alloc);
-    stream.ident("all", ctx).unwrap();
-    stream.open(Delim::Paren, ctx).unwrap();
-    stream.open(Delim::Invisible, ctx).unwrap();
-    stream.ident("on", ctx).unwrap();
-    stream.close(Delim::Paren, ctx).unwrap();
-    stream.close(Delim::Invisible, ctx).unwrap();
+    crate::ok(stream.ident("all", ctx));
+    crate::ok(stream.open(Delim::Paren, ctx));
+    crate::ok(stream.open(Delim::Invisible, ctx));
+    crate::ok(stream.ident("on", ctx));
+    crate::ok(stream.close(Delim::Paren, ctx));
+    crate::ok(stream.close(Delim::Invisible, ctx));
     assert_eq!(cfg_predicate(&stream, alloc, &mut |_, _| Err(())), Err(CfgPredicateError::Malformed { token: 4 }));
 }
 
@@ -118,15 +118,15 @@ fn deep_cfg_attr_visits_each_predicate_once_and_keeps_one_leaf() {
         input.push_char(')');
     }
     input.push_char(']');
-    let attr = crate::lex(input.as_str(), crate::Edition::E2018, alloc).expect("nested attributes");
+    let attr = crate::ok(crate::lex(input.as_str(), crate::Edition::E2018, alloc));
     let mut visits = 0;
-    let metas = cfg_attr_metas_with_version(&attr, false, alloc, &mut |name, _| {
+    let metas = crate::ok(cfg_attr_metas_with_version(&attr, false, alloc, &mut |name, _| {
         visits += 1;
         Ok::<bool, ()>(name == "on")
-    }).expect("iterative walk");
+    }));
     assert_eq!(visits, depth);
     assert_eq!(metas.len(), 1);
-    let leaf = metas.first().expect("one meta");
+    let leaf = crate::some(metas.first());
     assert_eq!(leaf.end - leaf.start, 1);
     assert_eq!(attr.text_at(wide(leaf.start)), "leaf");
 }
@@ -137,18 +137,18 @@ fn cfg_attr_does_not_cut_a_forwarded_group_at_an_inner_comma() {
     let alloc = blaze_own::testing::heap().alloc();
     let edition = crate::Edition::E2021;
     let ctx = crate::Ctx::root(edition);
-    let source = crate::lex("#[cfg_attr(on, a, b)]", edition, alloc).unwrap();
+    let source = crate::ok(crate::lex("#[cfg_attr(on, a, b)]", edition, alloc));
     let mut attr = TokenStream::new_in(alloc);
     for at in 0..source.len() {
         if source.text_at(at) == "a" {
-            attr.open(Delim::Invisible, ctx).unwrap();
+            crate::ok(attr.open(Delim::Invisible, ctx));
         }
-        attr.push_from(&source, at).unwrap();
+        crate::ok(attr.push_from(&source, at));
         if source.text_at(at) == "b" {
-            attr.close(Delim::Invisible, ctx).unwrap();
+            crate::ok(attr.close(Delim::Invisible, ctx));
         }
     }
-    let metas = cfg_attr_metas_with_version(&attr, false, alloc, &mut |_, _| Ok::<bool, ()>(true)).unwrap();
+    let metas = crate::ok(cfg_attr_metas_with_version(&attr, false, alloc, &mut |_, _| Ok::<bool, ()>(true)));
     assert_eq!(metas.len(), 1);
     assert_eq!(metas[0], 6..11);
 }
@@ -165,8 +165,8 @@ fn version_literals_and_predicates_agree_past_sixty_four_bytes() {
         (r#"version("0.0.")"#, false),
         (r#"version("0.0.0.0")"#, false),
     ] {
-        let stream = crate::lex(predicate, crate::Edition::E2021, alloc).expect("predicate lexes");
-        let source = predicate.strip_prefix("version(").unwrap().strip_suffix(')').unwrap();
+        let stream = crate::ok(crate::lex(predicate, crate::Edition::E2021, alloc));
+        let source = crate::some(predicate.strip_prefix("version(").and_then(|s| s.strip_suffix(')')));
         assert_eq!(eval_cfg_version_literal(source), Some(expected));
         assert_eq!(cfg_predicate_with_version(&stream, true, alloc, &mut |_, _| Err(())), Ok(expected));
     }

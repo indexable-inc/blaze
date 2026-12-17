@@ -37,6 +37,10 @@ use std::{
 
 use blaze_own::Share;
 use crate::{FileName, Meta};
+#[cfg(test)]
+use crate::ok;
+#[cfg(all(test, unix))]
+use crate::some;
 use crate::threads::inline::LentRead;
 #[cfg(unix)]
 use crate::{Names, Stamp};
@@ -507,21 +511,21 @@ fn read_stated<T>(
 #[test]
 fn whole_read_probes_after_the_syscall_limit() {
     // Unit elements exercise the actual chunk boundary without allocating payload bytes.
-    let stated = u64::try_from(i32::MAX).unwrap();
+    let stated = ok(u64::try_from(i32::MAX));
     let mut room = [(); 1_usize << 31];
     for extra in [0_usize, 1] {
         let mut calls = 0;
-        let outcome = read_stated(stated, &mut room, |dst, at| {
+        let outcome = ok(read_stated(stated, &mut room, |dst, at| {
             calls += 1;
             if calls == 1 {
                 assert_eq!(at, 0);
-                assert_eq!(u64::try_from(dst.len()).unwrap(), stated);
+                assert_eq!(crate::wide_len(dst.len()), stated);
                 return Ok(dst.len());
             }
             assert_eq!(at, stated);
             assert_eq!(dst.len(), 1);
             Ok(extra)
-        }).unwrap();
+        }));
         assert_eq!(calls, 2);
         let expected = if extra == 0 {
             LentRead::Read { len: stated }
@@ -541,9 +545,9 @@ fn whole_read_probes_after_exact_and_short_chunks() {
             let mut room = [0_u8; 10];
             let mut offset = 0;
             let mut probes = 0;
-            let outcome = read_stated(stated, &mut room, |dst, at| {
+            let outcome = ok(read_stated(stated, &mut room, |dst, at| {
                 assert_eq!(at, offset);
-                assert_eq!(u64::try_from(dst.len()).unwrap(), stated + 1 - at);
+                assert_eq!(crate::wide_len(dst.len()), stated + 1 - at);
                 if at == stated {
                     probes += 1;
                     dst[..extra].fill(2);
@@ -551,10 +555,10 @@ fn whole_read_probes_after_exact_and_short_chunks() {
                 }
                 let n = (stated - at).min(4);
                 offset += n;
-                let n = usize::try_from(n).unwrap();
+                let n = ok(usize::try_from(n));
                 dst[..n].fill(1);
                 Ok(n)
-            }).unwrap();
+            }));
             assert_eq!(probes, 1);
             let expected = if extra == 0 {
                 LentRead::Read { len: stated }
@@ -569,14 +573,14 @@ fn whole_read_probes_after_exact_and_short_chunks() {
 #[cfg(test)]
 #[test]
 fn whole_read_requires_probe_room_and_propagates_probe_errors() {
-    assert_eq!(whole_read_len(u64::try_from(isize::MAX).unwrap()), None);
+    assert_eq!(whole_read_len(ok(u64::try_from(isize::MAX))), None);
     assert_eq!(whole_read_len(u64::MAX), None);
     let mut room = [0_u8; 5];
     for stated in [5, u64::MAX] {
-        let outcome = read_stated(stated, &mut room, |_, _| panic!("no probe room")).unwrap();
+        let outcome = ok(read_stated(stated, &mut room, |_, _| panic!("no probe room")));
         assert_eq!(outcome, LentRead::NoRoom { len: stated });
     }
-    let shrank = read_stated(4, &mut room, |_, at| Ok(if at == 0 { 2 } else { 0 })).unwrap();
+    let shrank = ok(read_stated(4, &mut room, |_, at| Ok(if at == 0 { 2 } else { 0 })));
     assert_eq!(shrank, LentRead::Moved { stated: 4, read: 2 });
     let failed = read_stated(4, &mut room, |_, at| {
         if at == 0 {
@@ -2129,18 +2133,21 @@ pub(crate) fn entries(dir: &Path, name: &crate::DirName) -> io::Result<crate::Li
 #[cfg(all(test, unix))]
 pub(crate) fn assert_syncs_a_sealed_file(driver: &mut impl crate::Driver, root: &Path) {
     use crate::{Done, Effect, IoError, Tag};
-    let name = |it: &str| FileName::new(it).unwrap();
+    let name = |it: &str| some(FileName::new(it));
     let mut one = |effect: Effect| {
         let mut seen = Vec::new();
-        crate::run_until_idle(&mut *driver, &mut vec![effect], |done, _| seen.push(done.done))
-            .expect("the effect ends");
+        if let Err(error) = crate::run_until_idle(&mut *driver, &mut vec![effect], |done, _| {
+            seen.push(done.done)
+        }) {
+            panic!("the effect ends: {error:?}");
+        }
         let [done] = &seen[..] else { panic!("{seen:?}") };
         done.clone()
     };
-    std::fs::create_dir_all(root.join("sealed")).unwrap();
+    ok(std::fs::create_dir_all(root.join("sealed")));
     let sealed = root.join("sealed/out");
-    std::fs::write(&sealed, b"placed").unwrap();
-    seal(&sealed, 0o444).unwrap();
+    ok(std::fs::write(&sealed, b"placed"));
+    ok(seal(&sealed, 0o444));
     let out = name("sealed/out");
     assert_eq!(one(Effect::Sync { file: out.clone(), tag: Tag(1) }), Done::Synced);
     assert_eq!(one(Effect::Barrier { file: out.clone(), tag: Tag(2) }), Done::Ordered);
@@ -2166,44 +2173,51 @@ pub(crate) fn assert_syncs_a_sealed_file(driver: &mut impl crate::Driver, root: 
         true => assert_eq!(append, Done::Appended),
     }
     if !root_user {
-        assert_eq!(std::fs::read(&sealed).unwrap(), b"placed");
+        assert_eq!(ok(std::fs::read(&sealed)), b"placed");
     }
 
     // Missing: made, as a sync and a barrier always made it.
     assert_eq!(one(Effect::Sync { file: name("sealed/new"), tag: Tag(5) }), Done::Synced);
-    assert_eq!(std::fs::read(root.join("sealed/new")).unwrap(), b"");
+    assert_eq!(ok(std::fs::read(root.join("sealed/new"))), b"");
     assert_eq!(one(Effect::Barrier { file: name("sealed/barrier"), tag: Tag(6) }), Done::Ordered);
     assert!(root.join("sealed/barrier").is_file());
 
     // A writable file a sync opened first is appended to after it, through a descriptor that
     // can write.
-    std::fs::write(root.join("sealed/plain"), b"plain").unwrap();
+    ok(std::fs::write(root.join("sealed/plain"), b"plain"));
     let plain = name("sealed/plain");
     assert_eq!(one(Effect::Sync { file: plain.clone(), tag: Tag(7) }), Done::Synced);
     let more = Effect::Append { file: plain.clone(), bytes: b" more".to_vec(), tag: Tag(8) };
     assert_eq!(one(more), Done::Appended);
     assert_eq!(one(Effect::Sync { file: plain, tag: Tag(9) }), Done::Synced);
-    assert_eq!(std::fs::read(root.join("sealed/plain")).unwrap(), b"plain more");
+    assert_eq!(ok(std::fs::read(root.join("sealed/plain"))), b"plain more");
     // Writable again, so the test's directory can be removed.
-    set_mode(&sealed, 0o644).unwrap();
+    ok(set_mode(&sealed, 0o644));
 }
 
 #[cfg(all(test, unix))]
 mod tests {
-    use super::*;
+    use super::{
+        Names, OpenOptions, SWEEP_CHUNK, Stamp, barrier, io, link, making_parent_unsynced,
+        open_dir, remove, rename, seal, set_mode, stamp_at, stamps, stat, sweepers, sync,
+        sync_existing, truncate_existing, write_atomically, write_back, write_via_temporary,
+    };
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    use super::{open_source, prewarm};
+    use crate::{ok, some};
 
     #[test]
     fn failed_exclusive_create_preserves_the_other_writers_file() {
         let root = dir("write-collision");
         let target = root.join("target");
         let temporary = root.join("temporary");
-        std::fs::write(&target, b"old").unwrap();
-        std::fs::write(&temporary, b"other").unwrap();
+        ok(std::fs::write(&target, b"old"));
+        ok(std::fs::write(&temporary, b"other"));
         for sync in [true, false] {
             let error = write_via_temporary(&target, &temporary, b"new", sync).unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
-            assert_eq!(std::fs::read(&temporary).unwrap(), b"other");
-            assert_eq!(std::fs::read(&target).unwrap(), b"old");
+            assert_eq!(ok(std::fs::read(&temporary)), b"other");
+            assert_eq!(ok(std::fs::read(&target)), b"old");
         }
     }
 
@@ -2214,7 +2228,7 @@ mod tests {
             assert_eq!(truncate_existing(&path, 3).unwrap_err().kind(), io::ErrorKind::NotFound);
             assert_eq!(sync_existing(&path).unwrap_err().kind(), io::ErrorKind::NotFound);
         }
-        assert!(std::fs::read_dir(&root).unwrap().next().is_none());
+        assert!(ok(std::fs::read_dir(&root)).next().is_none());
     }
 
     /// The invariant ([`assert_syncs_a_sealed_file`]'s, on the file calls every driver but the
@@ -2224,12 +2238,12 @@ mod tests {
     fn a_sync_of_a_file_sealed_read_only_succeeds() {
         let root = dir("sync-sealed");
         let sealed = root.join("sealed");
-        std::fs::write(&sealed, b"placed").unwrap();
-        seal(&sealed, 0o444).unwrap();
-        sync(&sealed).unwrap();
-        sync_existing(&sealed).unwrap();
-        barrier(&sealed).unwrap();
-        write_back(&sealed).unwrap();
+        ok(std::fs::write(&sealed, b"placed"));
+        ok(seal(&sealed, 0o444));
+        ok(sync(&sealed));
+        ok(sync_existing(&sealed));
+        ok(barrier(&sealed));
+        ok(write_back(&sealed));
         let before = OpenOptions::new().append(true).create(true).open(&sealed);
         match crate::raw::euid() {
             // Root, whom the kernel lets write any file.
@@ -2240,12 +2254,12 @@ mod tests {
                 "the control: the write-open a sync made before is refused"
             ),
         }
-        sync(&root.join("made")).unwrap();
-        assert_eq!(std::fs::read(root.join("made")).unwrap(), b"");
-        barrier(&root.join("ordered")).unwrap();
+        ok(sync(&root.join("made")));
+        assert_eq!(ok(std::fs::read(root.join("made"))), b"");
+        ok(barrier(&root.join("ordered")));
         assert!(root.join("ordered").is_file());
-        set_mode(&sealed, 0o644).unwrap();
-        std::fs::remove_dir_all(root).unwrap();
+        ok(set_mode(&sealed, 0o644));
+        ok(std::fs::remove_dir_all(root));
     }
 
     /// A new empty directory for the test `name`, removed when the guard drops.
@@ -2261,17 +2275,17 @@ mod tests {
         use std::os::unix::fs::PermissionsExt as _;
         let root = dir("seal-link");
         let target = root.join("target");
-        std::fs::write(&target, b"bytes").unwrap();
-        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+        ok(std::fs::write(&target, b"bytes"));
+        ok(std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)));
         let link = root.join("link");
-        std::os::unix::fs::symlink(&target, &link).unwrap();
+        ok(std::os::unix::fs::symlink(&target, &link));
         let refused = seal(&link, 0o444).unwrap_err().to_string();
         assert!(refused.contains(crate::SEAL_THROUGH_A_LINK), "{refused}");
         assert!(refused.contains(&*link.to_string_lossy()), "{refused}");
-        assert_eq!(std::fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o644);
-        seal(&target, 0o444).unwrap();
-        assert_eq!(std::fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o444);
-        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(ok(std::fs::metadata(&target)).permissions().mode() & 0o777, 0o644);
+        ok(seal(&target, 0o444));
+        assert_eq!(ok(std::fs::metadata(&target)).permissions().mode() & 0o777, 0o444);
+        ok(std::fs::remove_dir_all(root));
     }
 
     /// [`prewarm`] asks for what the cache holds of `like`, and no more than `most`: a file
@@ -2285,19 +2299,19 @@ mod tests {
         let root = dir("prewarm");
         let (like, file) = (root.join("like"), root.join("file"));
         let bytes: Vec<u8> = (0..251).cycle().take(1 << 20).collect();
-        std::fs::write(&like, &bytes).unwrap();
-        std::fs::write(&file, &bytes).unwrap();
-        assert_eq!(prewarm(&like, &file, u64::MAX).unwrap(), u64::try_from(bytes.len()).unwrap());
-        assert_eq!(prewarm(&like, &file, 4096).unwrap(), 4096);
+        ok(std::fs::write(&like, &bytes));
+        ok(std::fs::write(&file, &bytes));
+        assert_eq!(ok(prewarm(&like, &file, u64::MAX)), crate::wide_len(bytes.len()));
+        assert_eq!(ok(prewarm(&like, &file, 4096)), 4096);
         // What both hold: a shorter `file` is asked for no more than its length.
-        std::fs::write(&file, &bytes[..12345]).unwrap();
-        assert_eq!(prewarm(&like, &file, u64::MAX).unwrap(), 12345);
-        std::fs::write(&file, b"").unwrap();
-        assert_eq!(prewarm(&like, &file, u64::MAX).unwrap(), 0);
+        ok(std::fs::write(&file, &bytes[..12345]));
+        assert_eq!(ok(prewarm(&like, &file, u64::MAX)), 12345);
+        ok(std::fs::write(&file, b""));
+        assert_eq!(ok(prewarm(&like, &file, u64::MAX)), 0);
         // A `like` that is not there holds nothing; a `file` that is not there fails.
-        assert_eq!(prewarm(&root.join("none"), &file, u64::MAX).unwrap(), 0);
+        assert_eq!(ok(prewarm(&root.join("none"), &file, u64::MAX)), 0);
         assert!(prewarm(&like, &root.join("none"), u64::MAX).is_err());
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     /// A seal of a FIFO is refused as no regular file, without blocking on its open
@@ -2307,13 +2321,13 @@ mod tests {
         let root = dir("seal-fifo");
         let fifo = root.join("fifo");
         // std's `mkfifo` is unstable, and this module makes no raw calls.
-        assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+        assert!(ok(std::process::Command::new("mkfifo").arg(&fifo).status()).success());
         let refused = seal(&fifo, 0o444).unwrap_err().to_string();
         assert!(
             refused.contains(crate::SEAL_OF_NO_FILE) && refused.contains("a FIFO"),
             "{refused}"
         );
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     /// Pins C1 of review 5: a socket fails its open before any `fstat` (`ENXIO`, `EOPNOTSUPP`);
@@ -2324,7 +2338,7 @@ mod tests {
     fn a_socket_is_refused_as_no_regular_file_by_a_clone_and_a_seal() {
         let root = dir("socket");
         let socket = root.join("sock");
-        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let _listener = ok(std::os::unix::net::UnixListener::bind(&socket));
         let refused = open_source(&socket).unwrap_err().to_string();
         assert!(
             refused.contains(crate::CLONE_OF_NO_FILE) && refused.contains("a socket"),
@@ -2335,7 +2349,7 @@ mod tests {
             refused.contains(crate::SEAL_OF_NO_FILE) && refused.contains("a socket"),
             "{refused}"
         );
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     /// Pins C3 of review 4: a stat that does not follow ([`crate::Effect::Lstat`]) gives a
@@ -2344,14 +2358,14 @@ mod tests {
     fn a_stat_not_followed_gives_the_link_its_own_length() {
         let root = dir("lstat");
         let target = root.join("target");
-        std::fs::write(&target, vec![7u8; 100_000]).unwrap();
+        ok(std::fs::write(&target, vec![7u8; 100_000]));
         let link = root.join("link");
-        std::os::unix::fs::symlink(&target, &link).unwrap();
-        let own = stat(&link, false).unwrap().expect("there");
-        assert_eq!(own.len, u64::try_from(target.as_os_str().len()).unwrap(), "the link's own length");
+        ok(std::os::unix::fs::symlink(&target, &link));
+        let own = some(ok(stat(&link, false)));
+        assert_eq!(own.len, crate::wide_len(target.as_os_str().len()), "the link's own length");
         assert!(!own.dir);
-        assert_eq!(stat(&link, true).unwrap().expect("there").len, 100_000);
-        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(some(ok(stat(&link, true))).len, 100_000);
+        ok(std::fs::remove_dir_all(root));
     }
 
     /// A write, rename or link whose directories are missing makes them and is done; one
@@ -2361,14 +2375,14 @@ mod tests {
     #[test]
     fn missing_directories_are_made_where_a_call_needs_them() {
         let root = dir("parents");
-        write_atomically(&root.join("a/b/whole"), b"whole").unwrap();
-        assert_eq!(std::fs::read(root.join("a/b/whole")).unwrap(), b"whole");
-        write_atomically(&root.join("a/b/whole"), b"again").unwrap();
-        assert_eq!(std::fs::read(root.join("a/b/whole")).unwrap(), b"again");
-        rename(&root.join("a/b/whole"), &root.join("c/d/moved")).unwrap();
-        assert_eq!(std::fs::read(root.join("c/d/moved")).unwrap(), b"again");
-        link(&root.join("c/d/moved"), &root.join("e/linked")).unwrap();
-        assert_eq!(std::fs::read(root.join("e/linked")).unwrap(), b"again");
+        ok(write_atomically(&root.join("a/b/whole"), b"whole"));
+        assert_eq!(ok(std::fs::read(root.join("a/b/whole"))), b"whole");
+        ok(write_atomically(&root.join("a/b/whole"), b"again"));
+        assert_eq!(ok(std::fs::read(root.join("a/b/whole"))), b"again");
+        ok(rename(&root.join("a/b/whole"), &root.join("c/d/moved")));
+        assert_eq!(ok(std::fs::read(root.join("c/d/moved"))), b"again");
+        ok(link(&root.join("c/d/moved"), &root.join("e/linked")));
+        assert_eq!(ok(std::fs::read(root.join("e/linked"))), b"again");
         let missing = rename(&root.join("nothing"), &root.join("f/to")).unwrap_err();
         assert_eq!(missing.kind(), io::ErrorKind::NotFound);
         assert!(!root.join("f").exists(), "a rename of nothing made its target's directory");
@@ -2376,11 +2390,11 @@ mod tests {
         let opened = making_parent_unsynced(&appended, || {
             OpenOptions::new().create(true).append(true).open(&appended)
         });
-        std::io::Write::write_all(&mut opened.unwrap(), b"line").unwrap();
-        assert_eq!(std::fs::read(root.join("g/h")).unwrap(), b"line");
+        ok(std::io::Write::write_all(&mut ok(opened), b"line"));
+        assert_eq!(ok(std::fs::read(root.join("g/h"))), b"line");
         let under_a_file = write_atomically(&root.join("e/linked/under"), b"x").unwrap_err();
         assert_eq!(under_a_file.raw_os_error(), Some(i32::from(blaze_sys::Errno::NotDir.raw())));
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     /// A remove unlinks a file or symbolic link, removes an empty directory, is done when
@@ -2388,17 +2402,17 @@ mod tests {
     #[test]
     fn a_remove_takes_files_links_and_empty_directories() {
         let root = dir("remove");
-        std::fs::write(root.join("file"), b"x").unwrap();
-        std::fs::create_dir(root.join("empty")).unwrap();
-        std::fs::create_dir_all(root.join("full/in")).unwrap();
-        std::os::unix::fs::symlink(root.join("full"), root.join("link")).unwrap();
+        ok(std::fs::write(root.join("file"), b"x"));
+        ok(std::fs::create_dir(root.join("empty")));
+        ok(std::fs::create_dir_all(root.join("full/in")));
+        ok(std::os::unix::fs::symlink(root.join("full"), root.join("link")));
         for it in ["file", "empty", "link", "missing"] {
-            remove(&root.join(it)).unwrap();
+            ok(remove(&root.join(it)));
             assert!(std::fs::symlink_metadata(root.join(it)).is_err(), "{it}");
         }
         assert!(remove(&root.join("full")).is_err());
         assert!(root.join("full/in").is_dir());
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     /// A sweep takes a thread per [`SWEEP_CHUNK`] names, never more than the cores and never
@@ -2431,21 +2445,21 @@ mod tests {
         for at in 0..count {
             let name = format!("f{at}");
             if at % 3 == 0 {
-                std::fs::write(root.join(&name), vec![b'x'; at % 7]).unwrap();
+                ok(std::fs::write(root.join(&name), vec![b'x'; at % 7]));
             }
             assert!(names.push_str(&name));
         }
-        let swept = stamps(&root, &names).unwrap();
+        let swept = ok(stamps(&root, &names));
         assert_eq!(swept.len(), count);
-        let one = open_dir(&root).unwrap();
+        let one = ok(open_dir(&root));
         for (at, stamp) in swept.iter().enumerate() {
             assert_eq!(*stamp, stamp_at(one.as_fd(), names.c_str(at)), "name {at}");
             match at % 3 {
-                0 => assert_eq!(stamp.size, u64::try_from(at % 7).unwrap(), "name {at}"),
+                0 => assert_eq!(stamp.size, crate::wide_len(at % 7), "name {at}"),
                 _ => assert_eq!(*stamp, Stamp::GONE, "name {at}"),
             }
         }
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     /// `write_atomically` (macOS `F_BARRIERFSYNC` + single `F_FULLFSYNC` in `commit_rename`)
@@ -2456,25 +2470,24 @@ mod tests {
         let root = dir("atomic-roundtrip");
         let target = root.join("deep/nested/file.bin");
         let first = vec![0x42u8; 32 << 10];
-        write_atomically(&target, &first).unwrap();
-        assert_eq!(std::fs::read(&target).unwrap(), first);
+        ok(write_atomically(&target, &first));
+        assert_eq!(ok(std::fs::read(&target)), first);
 
         let second = b"replaced atomically".to_vec();
-        write_atomically(&target, &second).unwrap();
-        assert_eq!(std::fs::read(&target).unwrap(), second);
+        ok(write_atomically(&target, &second));
+        assert_eq!(ok(std::fs::read(&target)), second);
 
         // No leftover temp files next to `target`.
-        let names: Vec<_> = std::fs::read_dir(target.parent().unwrap())
-            .unwrap()
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        let names: Vec<_> = ok(std::fs::read_dir(some(target.parent())))
+            .map(|e| ok(e).file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(names, vec!["file.bin"]);
 
         // Cross-directory durable rename.
         let moved = root.join("other/place/moved.bin");
-        rename(&target, &moved).unwrap();
+        ok(rename(&target, &moved));
         assert!(!target.exists());
-        assert_eq!(std::fs::read(&moved).unwrap(), second);
-        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(ok(std::fs::read(&moved)), second);
+        ok(std::fs::remove_dir_all(root));
     }
 }

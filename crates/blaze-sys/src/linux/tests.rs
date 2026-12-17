@@ -5,7 +5,29 @@
 use core::sync::atomic::{AtomicU32, Ordering};
 use std::{ffi::CString, string::String, sync::Arc, time::Duration, vec::Vec};
 
-use super::*;
+use super::{
+    AccessFs, Advice, Arg, Args, AtFlags, CWD, Children, ClockId, CloneArgs, CloneFlags, CloneRange,
+    Cloned, Disposition, ETIME, Ended, EnterFlags, EnterWait, EntryKind, EventFlags,
+    FAN_METADATA_VERSION, FUTEX_ANY, Family, FanEvent, FanEventMetadata, FanEvents, FanInit,
+    FanMark, FanMask, FileTime, INOTIFY_EVENT_HEADER, InotifyEvent, InotifyEvents, InotifyFlags,
+    InotifyMask, IoSlice, IoSliceMut, LockOp, MapFlags, MaskHow, MsgFlags, NetPort, OpenFlags,
+    OpenHow, OwnedFd, PathBeneath, PipeFlags, PollEvents, PollFd, Prctl, Prot, RandomFlags,
+    Register, RenameFlags, Resolve, RulesetAttr, Rusage, SeccompFlags, Shutdown, SigSet, SockAddr,
+    SockFilter, SockFlags, SockKind, SockOpt, Statfs, Statx, StatxMask, SyncRange, UnixAddr, Unlink,
+    UringParams, V4Addr, V6Addr, WaitOptions, Waited, Watch, Whence, Who, accept4,
+    atomic_write_bounds, bind, clock_gettime, clock_nanosleep_until, clone3_process, close, connect,
+    copy_file_range, eventfd2, execveat, exit_group, fanotify_init, fanotify_mark, fchmod,
+    fdatasync, fdctl, ficlone, ficlonerange, flock, fstatfs, fsync, ftruncate, futex_wait_bitset,
+    futex_wake, getdents64, getpid, getrandom, getrusage, host, inotify_add_watch, inotify_init1,
+    inotify_rm_watch, io_uring_enter, io_uring_register, io_uring_setup, is_terminal, kill,
+    kill_group, landlock_abi, landlock_add_rule_path, landlock_create_ruleset, linkat, listen,
+    lseek, madvise, mkdirat, mmap, mprotect, munmap, nr, open_beneath, openat, perf_counters_open,
+    perf_counters_read, pidfd_open, pidfd_send_signal, pipe2, ppoll, prctl, pread, pwrite, raw,
+    read, readlinkat, recvmsg, renameat2, retry_intr, rt_sigaction, rt_sigprocmask, sched_yield,
+    seccomp_filter, sendmsg, setsockopt, shutdown, slot, socket, statx, symlinkat, sync_file_range,
+    unlinkat, utimensat, wait4_now, waitid, window_size, write,
+};
+use crate::test_support::{ok, some};
 use crate::{Errno, Fd, Path, Timespec};
 
 /// A directory of this test's own under the system's temporary one, removed when dropped.
@@ -24,10 +46,10 @@ impl Scratch {
         if let Err(error) = std::fs::remove_dir_all(&path) {
             assert_eq!(error.kind(), std::io::ErrorKind::NotFound, "{path:?}: {error}");
         }
-        std::fs::create_dir_all(&path).unwrap();
-        let c = CString::new(path.to_str().unwrap()).unwrap();
+        ok(std::fs::create_dir_all(&path));
+        let c = ok(CString::new(some(path.to_str())));
         let flags = OpenFlags::READ | OpenFlags::DIRECTORY | OpenFlags::CLOSE_ON_EXEC;
-        let dir = openat(CWD, Path::new(&c), flags, 0).unwrap();
+        let dir = ok(openat(CWD, Path::new(&c), flags, 0));
         Scratch { path, dir }
     }
 
@@ -49,7 +71,7 @@ const CREATE: OpenFlags = OpenFlags::READ_WRITE.with(OpenFlags::CREATE).with(Ope
 /// A pipe is not a terminal, and has no window size: `ENOTTY`, named.
 #[test]
 fn a_pipe_is_not_a_terminal() {
-    let (read_end, write_end) = pipe2(PipeFlags::CLOSE_ON_EXEC).unwrap();
+    let (read_end, write_end) = ok(pipe2(PipeFlags::CLOSE_ON_EXEC));
     for end in [&read_end, &write_end] {
         assert!(!is_terminal(end.fd()));
         assert_eq!(window_size(end.fd()), Err(Errno::NoTty));
@@ -58,7 +80,7 @@ fn a_pipe_is_not_a_terminal() {
 
 /// libc's `errno`, as an [`Errno`].
 fn libc_errno() -> Errno {
-    Errno::from_raw(u16::try_from(std::io::Error::last_os_error().raw_os_error().unwrap()).unwrap())
+    Errno::from_raw(ok(u16::try_from(some(std::io::Error::last_os_error().raw_os_error()))))
 }
 
 #[test]
@@ -215,7 +237,7 @@ fn the_number_table_is_libcs() {
     assert_eq!(nr::TABLE.len(), libcs.len(), "a call is in one table and not the other");
     for (&(name, number), &(libc_name, libcs)) in nr::TABLE.iter().zip(libcs) {
         assert_eq!(name, libc_name, "the tables are in different orders");
-        assert_eq!(libc::c_long::try_from(number).unwrap(), libcs, "SYS_{name}");
+        assert_eq!(ok(libc::c_long::try_from(number)), libcs, "SYS_{name}");
     }
 }
 
@@ -424,7 +446,7 @@ fn the_errno_table_is_libcs() {
 #[test]
 fn a_file_is_written_read_renamed_and_removed() {
     let scratch = Scratch::new("file");
-    let file = openat(scratch.fd(), Path::new(c"a"), CREATE | OpenFlags::EXCLUSIVE, 0o644).unwrap();
+    let file = ok(openat(scratch.fd(), Path::new(c"a"), CREATE | OpenFlags::EXCLUSIVE, 0o644));
     assert_eq!(pwrite(file.fd(), b"hello, kernel", 0), Ok(13));
     assert_eq!(write(file.fd(), b"!"), Ok(1), "a plain write is at the position, which is 0");
     let mut back = [0u8; 32];
@@ -441,7 +463,7 @@ fn a_file_is_written_read_renamed_and_removed() {
     assert_eq!(sync_file_range(file.fd(), 0, 0, SyncRange::WRITE), Ok(()));
     assert_eq!(ftruncate(file.fd(), 5), Ok(()));
 
-    let ours = statx(file.fd(), Path::EMPTY, AtFlags::EMPTY_PATH, StatxMask::BASIC).unwrap();
+    let ours = ok(statx(file.fd(), Path::EMPTY, AtFlags::EMPTY_PATH, StatxMask::BASIC));
     // SAFETY: all-zero bytes is a valid `stat`, which `fstat` fills.
     let theirs = unsafe {
         let mut stat: libc::stat = core::mem::zeroed();
@@ -449,7 +471,7 @@ fn a_file_is_written_read_renamed_and_removed() {
         stat
     };
     assert_eq!(ours.size, 5);
-    assert_eq!(ours.size, u64::try_from(theirs.st_size).unwrap());
+    assert_eq!(ours.size, ok(u64::try_from(theirs.st_size)));
     assert_eq!(ours.ino, u64::from(theirs.st_ino));
     assert_eq!(u32::from(ours.mode), theirs.st_mode);
     assert_eq!(ours.mtime.sec, i64::from(theirs.st_mtime));
@@ -480,20 +502,19 @@ fn a_file_is_written_read_renamed_and_removed() {
         statx(scratch.fd(), Path::new(c"a"), AtFlags::NONE, StatxMask::BASIC).map(|_| ()),
         Err(Errno::NoEnt)
     );
-    assert_eq!(statx(scratch.fd(), Path::new(c"d/b"), AtFlags::NONE, StatxMask::SIZE).unwrap().size, 5);
-    assert!(statx(scratch.fd(), Path::new(c"d"), AtFlags::NONE, StatxMask::BASIC).unwrap().is_dir());
+    assert_eq!(ok(statx(scratch.fd(), Path::new(c"d/b"), AtFlags::NONE, StatxMask::SIZE)).size, 5);
+    assert!(ok(statx(scratch.fd(), Path::new(c"d"), AtFlags::NONE, StatxMask::BASIC)).is_dir());
 
     // The listing is what std's is.
-    let dir = openat(scratch.fd(), Path::new(c"d"), OpenFlags::READ | OpenFlags::DIRECTORY, 0).unwrap();
+    let dir = ok(openat(scratch.fd(), Path::new(c"d"), OpenFlags::READ | OpenFlags::DIRECTORY, 0));
     let mut buffer = [0u8; 4096];
-    let mut names: Vec<(Vec<u8>, EntryKind)> = getdents64(dir.fd(), &mut buffer)
-        .unwrap()
+    let mut names: Vec<(Vec<u8>, EntryKind)> = ok(getdents64(dir.fd(), &mut buffer))
         .map(|entry| (entry.name.to_vec(), entry.kind))
         .collect();
     names.sort_by(|(a, _), (b, _)| a.cmp(b));
     assert_eq!(names.iter().map(|(name, _)| name.as_slice()).collect::<Vec<_>>(), [&b"."[..], b"..", b"b"]);
     assert!(matches!(names[2].1, EntryKind::Regular | EntryKind::Unknown));
-    assert_eq!(getdents64(dir.fd(), &mut buffer).unwrap().count(), 0, "the directory's end");
+    assert_eq!(ok(getdents64(dir.fd(), &mut buffer)).count(), 0, "the directory's end");
 
     assert_eq!(unlinkat(scratch.fd(), Path::new(c"d"), Unlink::Dir), Err(Errno::NotEmpty));
     assert_eq!(unlinkat(scratch.fd(), Path::new(c"d/b"), Unlink::File), Ok(()));
@@ -506,13 +527,13 @@ fn a_file_is_written_read_renamed_and_removed() {
 #[test]
 fn an_open_beneath_refuses_what_leaves_its_directory() {
     let scratch = Scratch::new("beneath");
-    std::fs::create_dir(scratch.path.join("in")).unwrap();
-    std::fs::write(scratch.path.join("in/file"), b"x").unwrap();
-    std::fs::write(scratch.path.join("outside"), b"y").unwrap();
-    std::os::unix::fs::symlink("file", scratch.path.join("in/stays")).unwrap();
-    std::os::unix::fs::symlink("../outside", scratch.path.join("in/climbs")).unwrap();
-    std::os::unix::fs::symlink(scratch.path.join("outside"), scratch.path.join("in/absolute")).unwrap();
-    let dir = openat(scratch.fd(), Path::new(c"in"), OpenFlags::READ | OpenFlags::DIRECTORY, 0).unwrap();
+    ok(std::fs::create_dir(scratch.path.join("in")));
+    ok(std::fs::write(scratch.path.join("in/file"), b"x"));
+    ok(std::fs::write(scratch.path.join("outside"), b"y"));
+    ok(std::os::unix::fs::symlink("file", scratch.path.join("in/stays")));
+    ok(std::os::unix::fs::symlink("../outside", scratch.path.join("in/climbs")));
+    ok(std::os::unix::fs::symlink(scratch.path.join("outside"), scratch.path.join("in/absolute")));
+    let dir = ok(openat(scratch.fd(), Path::new(c"in"), OpenFlags::READ | OpenFlags::DIRECTORY, 0));
     let open = |path: &core::ffi::CStr| open_beneath(dir.fd(), Path::new(path), OpenFlags::READ, 0).map(|_| ());
     assert_eq!(open(c"file"), Ok(()));
     assert_eq!(open(c"stays"), Ok(()));
@@ -526,11 +547,11 @@ fn an_open_beneath_refuses_what_leaves_its_directory() {
 #[test]
 fn a_path_is_made_in_a_buffer_or_refused() {
     let mut buffer = [0xffu8; 8];
-    assert_eq!(Path::in_buffer(b"abc", &mut buffer).unwrap().bytes(), b"abc");
-    assert_eq!(Path::in_buffer(b"1234567", &mut buffer).unwrap().bytes(), b"1234567");
+    assert_eq!(ok(Path::in_buffer(b"abc", &mut buffer)).bytes(), b"abc");
+    assert_eq!(ok(Path::in_buffer(b"1234567", &mut buffer)).bytes(), b"1234567");
     assert_eq!(Path::in_buffer(b"12345678", &mut buffer).map(|_| ()), Err(Errno::NameTooLong));
     assert_eq!(Path::in_buffer(b"a\0b", &mut buffer).map(|_| ()), Err(Errno::Inval));
-    assert_eq!(Path::in_buffer(b"", &mut buffer).unwrap().bytes(), b"");
+    assert_eq!(ok(Path::in_buffer(b"", &mut buffer)).bytes(), b"");
 }
 
 /// The symbols of `Effect::CopyData` exist and do what it rests on: `lseek` finds a file's
@@ -543,26 +564,26 @@ fn a_files_data_is_found_and_copied_in_the_kernel() {
     const LEN: u64 = 1 << 20;
     const AT: u64 = 512 << 10;
     let scratch = Scratch::new("copy-data");
-    let from = openat(scratch.fd(), Path::new(c"from"), CREATE, 0o644).unwrap();
+    let from = ok(openat(scratch.fd(), Path::new(c"from"), CREATE, 0o644));
     assert_eq!(ftruncate(from.fd(), LEN), Ok(()));
     assert_eq!(pwrite(from.fd(), &[7u8; 4096], AT), Ok(4096));
     // SAFETY: both calls take numbers and no memory.
     let (data, hole) = unsafe {
         (libc::lseek(from.fd().raw(), 0, libc::SEEK_DATA), libc::lseek(from.fd().raw(), i64::from_ne_bytes(AT.to_ne_bytes()), libc::SEEK_HOLE))
     };
-    let first = lseek(from.fd(), 0, Whence::Data).unwrap();
+    let first = ok(lseek(from.fd(), 0, Whence::Data));
     assert_eq!(i64::from_ne_bytes(first.to_ne_bytes()), data, "the first data is where libc finds it");
     assert!(first <= AT, "the data written at {AT} is found at or before it: {first}");
-    let end = lseek(from.fd(), AT, Whence::Hole).unwrap();
+    let end = ok(lseek(from.fd(), AT, Whence::Hole));
     assert_eq!(i64::from_ne_bytes(end.to_ne_bytes()), hole, "the data's end is where libc finds it");
     assert!((AT + 4096..=LEN).contains(&end), "{end}");
     assert_eq!(lseek(from.fd(), LEN, Whence::Data), Err(Errno::Nxio), "no data at the end");
 
-    let to = openat(scratch.fd(), Path::new(c"to"), CREATE | OpenFlags::EXCLUSIVE, 0o644).unwrap();
+    let to = ok(openat(scratch.fd(), Path::new(c"to"), CREATE | OpenFlags::EXCLUSIVE, 0o644));
     assert_eq!(ftruncate(to.fd(), LEN), Ok(()));
     let mut at = first;
     while at < end {
-        let copied = copy_file_range(from.fd(), at, to.fd(), at, end - at).unwrap();
+        let copied = ok(copy_file_range(from.fd(), at, to.fd(), at, end - at));
         assert!(copied > 0, "a copy inside the source's length moves bytes");
         at += crate::usize_to_u64(copied);
     }
@@ -572,7 +593,7 @@ fn a_files_data_is_found_and_copied_in_the_kernel() {
     assert_eq!(back[..2048], [0u8; 2048]);
     assert_eq!(back[2048..6144], [7u8; 4096]);
     assert_eq!(back[6144..], [0u8; 2048]);
-    let len = statx(to.fd(), Path::EMPTY, AtFlags::EMPTY_PATH, StatxMask::BASIC).unwrap();
+    let len = ok(statx(to.fd(), Path::EMPTY, AtFlags::EMPTY_PATH, StatxMask::BASIC));
     assert_eq!(len.size, LEN);
 }
 
@@ -581,10 +602,10 @@ fn a_files_data_is_found_and_copied_in_the_kernel() {
 #[test]
 fn a_clone_shares_or_is_refused() {
     let scratch = Scratch::new("clone");
-    let from = openat(scratch.fd(), Path::new(c"from"), CREATE, 0o644).unwrap();
+    let from = ok(openat(scratch.fd(), Path::new(c"from"), CREATE, 0o644));
     assert_eq!(pwrite(from.fd(), &[7u8; 8192], 0), Ok(8192));
-    fsync(from.fd()).unwrap();
-    let to = openat(scratch.fd(), Path::new(c"to"), CREATE, 0o644).unwrap();
+    ok(fsync(from.fd()));
+    let to = ok(openat(scratch.fd(), Path::new(c"to"), CREATE, 0o644));
     match ficlone(to.fd(), from.fd()) {
         Ok(()) => {
             let mut back = [0u8; 8192];
@@ -598,7 +619,7 @@ fn a_clone_shares_or_is_refused() {
                 matches!(refused, Errno::OpNotSupp | Errno::Inval | Errno::XDev | Errno::NoTty),
                 "a file system that cannot share blocks said {refused}"
             );
-            let size = statx(to.fd(), Path::EMPTY, AtFlags::EMPTY_PATH, StatxMask::SIZE).unwrap().size;
+            let size = ok(statx(to.fd(), Path::EMPTY, AtFlags::EMPTY_PATH, StatxMask::SIZE)).size;
             assert_eq!(size, 0, "a refused clone copied nothing");
         }
     }
@@ -606,13 +627,12 @@ fn a_clone_shares_or_is_refused() {
 
 #[test]
 fn memory_is_mapped_protected_advised_and_unmapped() {
-    let page = crate::facts::Aux::from_proc().unwrap().page_size();
-    let len = page.checked_mul(4).unwrap();
+    let page = ok(crate::facts::Aux::from_proc()).page_size();
+    let len = some(page.checked_mul(4));
     // SAFETY: four private anonymous pages at a kernel-chosen address. Only raw accesses,
     // within writable pages, and no access after the one successful unmap.
     unsafe {
-        let at = mmap(None, len, Prot::READ | Prot::WRITE, MapFlags::PRIVATE | MapFlags::ANONYMOUS, None, 0)
-            .unwrap();
+        let at = ok(mmap(None, len, Prot::READ | Prot::WRITE, MapFlags::PRIVATE | MapFlags::ANONYMOUS, None, 0));
         assert_eq!(at.as_ptr().addr() % page, 0);
         at.as_ptr().write_bytes(0xab, len);
         assert_eq!(madvise(at, page, Advice::DontNeed), Ok(()));
@@ -629,7 +649,7 @@ fn memory_is_mapped_protected_advised_and_unmapped() {
 }
 
 fn monotonic() -> Duration {
-    clock_gettime(ClockId::Monotonic).unwrap().to_duration().unwrap()
+    some(ok(clock_gettime(ClockId::Monotonic)).to_duration())
 }
 
 #[test]
@@ -638,10 +658,10 @@ fn the_clock_is_libcs_and_does_not_go_back() {
     let mut libcs = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     // SAFETY: a timespec for the call to write.
     assert_eq!(unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut libcs) }, 0);
-    let libcs = Duration::new(u64::try_from(libcs.tv_sec).unwrap(), u32::try_from(libcs.tv_nsec).unwrap());
+    let libcs = Duration::new(ok(u64::try_from(libcs.tv_sec)), ok(u32::try_from(libcs.tv_nsec)));
     let after = monotonic();
     assert!(before <= libcs && libcs <= after, "{before:?} <= {libcs:?} <= {after:?}");
-    let wall = clock_gettime(ClockId::Realtime).unwrap();
+    let wall = ok(clock_gettime(ClockId::Realtime));
     // SAFETY: a null pointer asks only for the return value.
     let libcs = unsafe { libc::time(core::ptr::null_mut()) };
     assert!((wall.sec - i64::from(libcs)).abs() <= 2);
@@ -675,13 +695,12 @@ fn a_futex_wait_ends_at_its_deadline_or_its_wake() {
     let waker = {
         let word = Arc::clone(&word);
         std::thread::spawn(move || {
-            clock_nanosleep_until(
+            ok(clock_nanosleep_until(
                 ClockId::Monotonic,
                 Timespec::from_duration(monotonic() + Duration::from_millis(30)),
-            )
-            .unwrap();
+            ));
             word.store(1, Ordering::SeqCst);
-            futex_wake(&word, 1).unwrap();
+            ok(futex_wake(&word, 1));
         })
     };
     let start = monotonic();
@@ -698,12 +717,12 @@ fn a_futex_wait_ends_at_its_deadline_or_its_wake() {
     }
     assert_eq!(word.load(Ordering::SeqCst), 1);
     assert!(monotonic() < start + Duration::from_secs(50), "woken by the wake, not the deadline");
-    waker.join().unwrap();
+    ok(waker.join());
 }
 
 #[test]
 fn a_poll_ends_at_its_time_and_is_ready_once_written() {
-    let (read_end, write_end) = pipe2(PipeFlags::CLOSE_ON_EXEC).unwrap();
+    let (read_end, write_end) = ok(pipe2(PipeFlags::CLOSE_ON_EXEC));
     let mut fds = [PollFd::new(read_end.fd(), PollEvents::IN)];
     let left = Timespec::from_duration(Duration::from_millis(20));
     assert_eq!(ppoll(&mut fds, Some(left), None), Ok(0));
@@ -718,7 +737,7 @@ fn a_poll_ends_at_its_time_and_is_ready_once_written() {
     let mut byte = [0u8; 1];
     assert_eq!(read(read_end.fd(), &mut byte), Ok(1));
     // The writer closed: the read end polls hung up and reads the end.
-    close(write_end).unwrap();
+    ok(close(write_end));
     assert_eq!(ppoll(&mut fds, Some(left), None), Ok(1));
     assert!(fds[0].found().contains(PollEvents::HUP));
     assert_eq!(read(read_end.fd(), &mut byte), Ok(0));
@@ -726,7 +745,7 @@ fn a_poll_ends_at_its_time_and_is_ready_once_written() {
 
 #[test]
 fn an_eventfd_counts() {
-    let event = eventfd2(3, EventFlags::CLOSE_ON_EXEC | EventFlags::NONBLOCK).unwrap();
+    let event = ok(eventfd2(3, EventFlags::CLOSE_ON_EXEC | EventFlags::NONBLOCK));
     let mut count = [0u8; 8];
     assert_eq!(read(event.fd(), &mut count), Ok(8));
     assert_eq!(u64::from_ne_bytes(count), 3);
@@ -788,16 +807,16 @@ fn sleep_until_killed() -> ! {
 fn a_killed_child_is_reaped_with_its_signal() {
     use super::slot::{StartProcess, Started};
     // SAFETY: the child only sleeps by a raw call and exits.
-    let pid = match unsafe { StartProcess::Clone.fork() }.unwrap() {
+    let pid = match ok(unsafe { StartProcess::Clone.fork() }) {
         Started::Child => sleep_until_killed(),
         Started::Parent { pid, .. } => pid,
     };
     assert_eq!(wait4_now(pid).map(|it| it.map(|_| ())), Ok(None), "a running child is not reaped");
     assert_eq!(kill(pid, u32::from_ne_bytes(libc::SIGKILL.to_ne_bytes())), Ok(()));
-    let pidfd = pidfd_open(pid).unwrap();
+    let pidfd = ok(pidfd_open(pid));
     let mut fds = [PollFd::new(pidfd.fd(), PollEvents::IN)];
     assert_eq!(ppoll(&mut fds, Some(Timespec::from_duration(Duration::from_secs(60))), None), Ok(1));
-    let (status, _rusage) = wait4_now(pid).unwrap().expect("a killed child that polled exited");
+    let Some((status, _rusage)) = ok(wait4_now(pid)) else { panic!("a killed child that polled exited") };
     assert!(libc::WIFSIGNALED(status));
     assert_eq!(libc::WTERMSIG(status), libc::SIGKILL);
     assert_eq!(kill(pid, 0), Err(Errno::Srch));
@@ -815,15 +834,15 @@ fn random_bytes_come_whole_and_differ() {
 #[test]
 fn a_stream_is_sent_and_received_over_a_unix_socket() {
     let scratch = Scratch::new("net");
-    let at = SockAddr::unix(scratch.path.join("s").to_str().unwrap().as_bytes()).unwrap();
-    let at2 = SockAddr::unix(scratch.path.join("s2").to_str().unwrap().as_bytes()).unwrap();
-    let listener = socket(Family::Unix, SockKind::Stream, SockFlags::CLOSE_ON_EXEC).unwrap();
+    let at = ok(SockAddr::unix(some(scratch.path.join("s").to_str()).as_bytes()));
+    let at2 = ok(SockAddr::unix(some(scratch.path.join("s2").to_str()).as_bytes()));
+    let listener = ok(socket(Family::Unix, SockKind::Stream, SockFlags::CLOSE_ON_EXEC));
     assert_eq!(bind(listener.fd(), &at), Ok(()));
     assert_eq!(bind(listener.fd(), &at2), Err(Errno::Inval), "a socket is bound once");
     assert_eq!(listen(listener.fd(), 8), Ok(()));
-    let client = socket(Family::Unix, SockKind::Stream, SockFlags::CLOSE_ON_EXEC).unwrap();
+    let client = ok(socket(Family::Unix, SockKind::Stream, SockFlags::CLOSE_ON_EXEC));
     assert_eq!(connect(client.fd(), &at), Ok(()));
-    let server = accept4(listener.fd(), SockFlags::CLOSE_ON_EXEC).unwrap();
+    let server = ok(accept4(listener.fd(), SockFlags::CLOSE_ON_EXEC));
     let parts = [IoSlice::new(b"two "), IoSlice::new(b"parts")];
     assert_eq!(sendmsg(client.fd(), &parts, MsgFlags::NO_SIGNAL), Ok(9));
     let (mut head, mut tail) = ([0u8; 4], [0u8; 16]);
@@ -834,22 +853,22 @@ fn a_stream_is_sent_and_received_over_a_unix_socket() {
     let mut into = [IoSliceMut::new(&mut tail)];
     assert_eq!(recvmsg(server.fd(), &mut into, MsgFlags::NONE), Ok(0), "the peer's end");
     // Nothing listens at a name that is not there, and an address too long is refused here.
-    let nowhere = SockAddr::unix(scratch.path.join("none").to_str().unwrap().as_bytes()).unwrap();
+    let nowhere = ok(SockAddr::unix(some(scratch.path.join("none").to_str()).as_bytes()));
     assert_eq!(connect(client.fd(), &nowhere), Err(Errno::NoEnt));
     assert_eq!(SockAddr::unix(&[b'a'; 108]).map(|_| ()), Err(Errno::NameTooLong));
     // A loopback address with nothing listening refuses the connection.
-    let tcp = socket(Family::V4, SockKind::Stream, SockFlags::CLOSE_ON_EXEC).unwrap();
+    let tcp = ok(socket(Family::V4, SockKind::Stream, SockFlags::CLOSE_ON_EXEC));
     assert_eq!(connect(tcp.fd(), &SockAddr::v4([127, 0, 0, 1], 1)), Err(Errno::ConnRefused));
 }
 
 #[test]
 fn a_signal_mask_and_a_disposition_are_set_and_read_back() {
     let usr1 = u32::from_ne_bytes(libc::SIGUSR1.to_ne_bytes());
-    let before = rt_sigprocmask(MaskHow::Block, SigSet::EMPTY.with(usr1)).unwrap();
-    let blocked = rt_sigprocmask(MaskHow::Set, before).unwrap();
+    let before = ok(rt_sigprocmask(MaskHow::Block, SigSet::EMPTY.with(usr1)));
+    let blocked = ok(rt_sigprocmask(MaskHow::Set, before));
     assert_eq!(blocked, before.with(usr1));
     // libc reads the same mask the raw call set.
-    assert_eq!(rt_sigprocmask(MaskHow::Block, SigSet::EMPTY.with(usr1)).unwrap(), before);
+    assert_eq!(ok(rt_sigprocmask(MaskHow::Block, SigSet::EMPTY.with(usr1))), before);
     // SAFETY: a zeroed `sigset_t` is valid, and the call fills it.
     let libcs_has = unsafe {
         let mut set: libc::sigset_t = core::mem::zeroed();
@@ -857,7 +876,7 @@ fn a_signal_mask_and_a_disposition_are_set_and_read_back() {
         libc::sigismember(&set, libc::SIGUSR1)
     };
     assert_eq!(libcs_has, 1);
-    rt_sigprocmask(MaskHow::Set, before).unwrap();
+    ok(rt_sigprocmask(MaskHow::Set, before));
 
     // Signal dispositions belong to the entire process. Leave the runner's handlers intact.
     let status = in_fresh_child(|| {
@@ -886,7 +905,7 @@ fn a_signal_mask_and_a_disposition_are_set_and_read_back() {
 
 #[test]
 fn a_thread_is_named() {
-    std::thread::spawn(|| {
+    ok(std::thread::spawn(|| {
         assert_eq!(prctl(Prctl::Name(c"blaze-sys-test")), Ok(()));
         let mut name = [0u8; 16];
         // SAFETY: PR_GET_NAME writes at most 16 bytes. Supply all four unsigned long slots.
@@ -895,8 +914,7 @@ fn a_thread_is_named() {
         assert_eq!(&name[..15], b"blaze-sys-test\0");
         assert_eq!(super::thread_name().map(|ours| ours == name), Ok(true));
     })
-    .join()
-    .unwrap();
+    .join());
 }
 
 /// The classic BPF program of a filter that answers `io_uring_setup` with `ENOSYS` and allows
@@ -909,7 +927,7 @@ fn refuse_io_uring() -> [SockFilter; 4] {
     const ERRNO: u32 = 0x0005_0000; // SECCOMP_RET_ERRNO
     [
         SockFilter { code: LOAD_NR, jt: 0, jf: 0, k: 0 },
-        SockFilter { code: JUMP_EQ, jt: 0, jf: 1, k: u32::try_from(nr::IO_URING_SETUP).unwrap() },
+        SockFilter { code: JUMP_EQ, jt: 0, jf: 1, k: ok(u32::try_from(nr::IO_URING_SETUP)) },
         SockFilter { code: RETURN, jt: 0, jf: 0, k: ERRNO | u32::from(Errno::NoSys.raw()) },
         SockFilter { code: RETURN, jt: 0, jf: 0, k: ALLOW },
     ]
@@ -981,36 +999,35 @@ fn a_ring_is_set_up_and_entered() {
 /// is refused with an errno (a VM without a PMU), never a zero.
 #[test]
 fn the_meters_counters_are_this_threads() {
-    let mine = getrusage(Who::Thread).unwrap();
+    let mine = ok(getrusage(Who::Thread));
     // SAFETY: Linux rusage contains only integer counters and integer time fields.
     let mut oracle: libc::rusage = unsafe { core::mem::zeroed() };
     // SAFETY: getrusage writes a single rusage to the exclusive local.
     assert_eq!(unsafe { libc::getrusage(libc::RUSAGE_THREAD, &raw mut oracle) }, 0);
     // `rest` is `ru_ixrss` on: `ru_minflt` is its fourth.
     assert!(oracle.ru_minflt >= mine.rest[3], "the oracle reads after: its minor faults are no fewer");
-    let busy = std::thread::spawn(|| {
+    let busy = ok(std::thread::spawn(|| {
         let start = std::time::Instant::now();
         while start.elapsed() < Duration::from_millis(50) {
             core::hint::black_box(0u64);
         }
-        getrusage(Who::Thread).unwrap()
+        ok(getrusage(Who::Thread))
     })
-    .join()
-    .unwrap();
-    let after = getrusage(Who::Thread).unwrap();
+    .join());
+    let after = ok(getrusage(Who::Thread));
     let micros = |t: [i64; 2]| t[0] * 1_000_000 + t[1];
     assert!(micros(busy.user) + micros(busy.system) >= 40_000, "the busy thread ran 50 ms");
     assert!(micros(after.user) + micros(after.system) - (micros(mine.user) + micros(mine.system)) < 40_000, "its time is not this thread's");
-    let all = getrusage(Who::Process).unwrap();
+    let all = ok(getrusage(Who::Process));
     assert!(micros(all.user) + micros(all.system) >= micros(busy.user) + micros(busy.system));
     match perf_counters_open() {
         Ok(counters) => {
-            let (before, _) = perf_counters_read(counters.instructions.fd()).unwrap();
+            let (before, _) = ok(perf_counters_read(counters.instructions.fd()));
             let mut spin = 0u64;
             for at in 0..1_000_000u64 {
                 spin = core::hint::black_box(spin.wrapping_add(at));
             }
-            let (after, cycles) = perf_counters_read(counters.instructions.fd()).unwrap();
+            let (after, cycles) = ok(perf_counters_read(counters.instructions.fd()));
             assert!(after > before + 1_000_000 && cycles > 0, "{before} {after} {cycles}");
         }
         Err(errno) => println!("perf_event_open refused here: {errno:?} (the meter prints instructions unavailable)"),
@@ -1159,7 +1176,7 @@ fn the_notify_statfs_and_landlock_layouts_are_the_kernels() {
 #[test]
 fn links_modes_times_and_locks_are_set_and_read_back() {
     let scratch = Scratch::new("links");
-    let file = openat(scratch.fd(), Path::new(c"a"), CREATE | OpenFlags::EXCLUSIVE, 0o644).unwrap();
+    let file = ok(openat(scratch.fd(), Path::new(c"a"), CREATE | OpenFlags::EXCLUSIVE, 0o644));
     assert_eq!(write(file.fd(), b"linked"), Ok(6));
 
     assert_eq!(linkat(scratch.fd(), Path::new(c"a"), scratch.fd(), Path::new(c"b"), AtFlags::NONE), Ok(()));
@@ -1168,7 +1185,7 @@ fn links_modes_times_and_locks_are_set_and_read_back() {
         Err(Errno::Exist),
         "nothing is replaced"
     );
-    assert_eq!(std::fs::read(scratch.path.join("b")).unwrap(), b"linked");
+    assert_eq!(ok(std::fs::read(scratch.path.join("b"))), b"linked");
 
     assert_eq!(symlinkat(Path::new(c"a"), scratch.fd(), Path::new(c"l")), Ok(()));
     let mut target = [0u8; 64];
@@ -1176,10 +1193,10 @@ fn links_modes_times_and_locks_are_set_and_read_back() {
     let mut full = [0u8; 1];
     assert_eq!(readlinkat(scratch.fd(), Path::new(c"l"), &mut full), Err(Errno::NameTooLong), "a cut name is refused");
     assert_eq!(readlinkat(scratch.fd(), Path::new(c"a"), &mut target), Err(Errno::Inval), "not a link");
-    assert_eq!(std::fs::read_link(scratch.path.join("l")).unwrap(), std::path::Path::new("a"));
+    assert_eq!(ok(std::fs::read_link(scratch.path.join("l"))), std::path::Path::new("a"));
     // A link that follows its symbolic link names the file, not the link.
     assert_eq!(linkat(scratch.fd(), Path::new(c"l"), scratch.fd(), Path::new(c"c"), AtFlags::FOLLOW), Ok(()));
-    assert!(std::fs::symlink_metadata(scratch.path.join("c")).unwrap().is_file());
+    assert!(ok(std::fs::symlink_metadata(scratch.path.join("c"))).is_file());
 
     assert_eq!(fchmod(file.fd(), 0o751), Ok(()));
     // SAFETY: all-zero bytes is a valid `stat`, which `fstat` fills.
@@ -1204,7 +1221,7 @@ fn links_modes_times_and_locks_are_set_and_read_back() {
     assert_eq!(unsafe { libc::fstat(file.fd().raw(), &mut stat) }, 0);
     assert!(stat.st_mtime > 1_000_000_000, "now is after 2001");
 
-    let other = openat(scratch.fd(), Path::new(c"a"), OpenFlags::READ | OpenFlags::CLOSE_ON_EXEC, 0).unwrap();
+    let other = ok(openat(scratch.fd(), Path::new(c"a"), OpenFlags::READ | OpenFlags::CLOSE_ON_EXEC, 0));
     assert_eq!(flock(file.fd(), LockOp::EXCLUSIVE | LockOp::NONBLOCK), Ok(()));
     assert_eq!(flock(other.fd(), LockOp::SHARED | LockOp::NONBLOCK), Err(Errno::Again), "held by another open");
     // SAFETY: a live descriptor and an operation.
@@ -1213,7 +1230,7 @@ fn links_modes_times_and_locks_are_set_and_read_back() {
     assert_eq!(flock(file.fd(), LockOp::UNLOCK), Ok(()));
     assert_eq!(flock(other.fd(), LockOp::SHARED | LockOp::NONBLOCK), Ok(()));
 
-    let ours = fstatfs(file.fd()).unwrap();
+    let ours = ok(fstatfs(file.fd()));
     // SAFETY: all-zero bytes is a valid `statfs`, which `fstatfs` fills.
     let mut theirs: libc::statfs = unsafe { core::mem::zeroed() };
     // SAFETY: a live descriptor and a live `statfs`.
@@ -1221,9 +1238,9 @@ fn links_modes_times_and_locks_are_set_and_read_back() {
     assert_eq!(
         (ours.kind, ours.block_size, ours.name_max),
         (
-            i64::try_from(theirs.f_type).unwrap(),
-            i64::try_from(theirs.f_bsize).unwrap(),
-            i64::try_from(theirs.f_namelen).unwrap(),
+            ok(i64::try_from(theirs.f_type)),
+            ok(i64::try_from(theirs.f_bsize)),
+            ok(i64::try_from(theirs.f_namelen)),
         ),
     );
     assert_eq!(fstatfs(Fd::new(-1)), Err(Errno::BadF));
@@ -1234,13 +1251,13 @@ fn links_modes_times_and_locks_are_set_and_read_back() {
 #[test]
 fn an_inotify_watch_reports_a_created_child() {
     let scratch = Scratch::new("inotify");
-    let inotify = inotify_init1(InotifyFlags::CLOSE_ON_EXEC | InotifyFlags::NONBLOCK).unwrap();
-    let dir = CString::new(scratch.path.to_str().unwrap()).unwrap();
-    let watch = inotify_add_watch(inotify.fd(), Path::new(&dir), InotifyMask::CREATE | InotifyMask::ONLY_DIR).unwrap();
+    let inotify = ok(inotify_init1(InotifyFlags::CLOSE_ON_EXEC | InotifyFlags::NONBLOCK));
+    let dir = ok(CString::new(some(scratch.path.to_str())));
+    let watch = ok(inotify_add_watch(inotify.fd(), Path::new(&dir), InotifyMask::CREATE | InotifyMask::ONLY_DIR));
     let mut events = [0u8; 256];
     assert_eq!(read(inotify.fd(), &mut events), Err(Errno::Again), "nothing yet");
-    drop(openat(scratch.fd(), Path::new(c"child"), CREATE, 0o644).unwrap());
-    let filled = read(inotify.fd(), &mut events).unwrap();
+    drop(ok(openat(scratch.fd(), Path::new(c"child"), CREATE, 0o644)));
+    let filled = ok(read(inotify.fd(), &mut events));
     let got: std::vec::Vec<_> = InotifyEvents::new(&events[..filled]).collect();
     assert_eq!(got.len(), 1, "{got:?}");
     assert_eq!((got[0].watch, got[0].name), (watch, &b"child"[..]));
@@ -1274,7 +1291,7 @@ fn fanotify_answers_as_libc_and_its_walk_refuses_what_it_cannot_read() {
     };
     match (fanotify_init(flags, OpenFlags::READ), libcs) {
         (Ok(group), Ok(theirs)) => {
-            close(theirs).unwrap();
+            ok(close(theirs));
             let scratch = Scratch::new("fanotify");
             let mask = FanMask::CREATE | FanMask::MODIFY | FanMask::ON_CHILD;
             assert_eq!(fanotify_mark(group.fd(), FanMark::ADD, mask, scratch.fd(), Path::EMPTY), Ok(()));
@@ -1315,13 +1332,13 @@ fn fanotify_answers_as_libc_and_its_walk_refuses_what_it_cannot_read() {
 fn socket_options_are_set_and_read_back() {
     let get = |fd: Fd, level: libc::c_int, name: libc::c_int| {
         let mut value = [0i32; 2];
-        let mut len = libc::socklen_t::try_from(size_of_val(&value)).unwrap();
+        let mut len = ok(libc::socklen_t::try_from(size_of_val(&value)));
         // SAFETY: a live buffer of the length passed.
         let said = unsafe { libc::getsockopt(fd.raw(), level, name, value.as_mut_ptr().cast(), &mut len) };
         assert_eq!(said, 0);
         value
     };
-    let tcp = socket(Family::V4, SockKind::Stream, SockFlags::CLOSE_ON_EXEC).unwrap();
+    let tcp = ok(socket(Family::V4, SockKind::Stream, SockFlags::CLOSE_ON_EXEC));
     let fd = tcp.fd();
     assert_eq!(setsockopt(fd, SockOpt::NoDelay(true)), Ok(()));
     assert_eq!(get(fd, libc::IPPROTO_TCP, libc::TCP_NODELAY)[0], 1);
@@ -1345,10 +1362,10 @@ fn socket_options_are_set_and_read_back() {
     assert!(get(fd, libc::SOL_SOCKET, libc::SO_RCVBUF)[0] >= 1 << 16, "the kernel doubles it");
     assert_eq!(setsockopt(fd, SockOpt::SendBuf(u32::MAX)), Err(Errno::Inval), "no int holds it");
     assert_eq!(setsockopt(fd, SockOpt::KeepIdle(1 << 31)), Err(Errno::Inval));
-    let v6 = socket(Family::V6, SockKind::Stream, SockFlags::CLOSE_ON_EXEC).unwrap();
+    let v6 = ok(socket(Family::V6, SockKind::Stream, SockFlags::CLOSE_ON_EXEC));
     assert_eq!(setsockopt(v6.fd(), SockOpt::V6Only(true)), Ok(()));
     assert_eq!(get(v6.fd(), libc::IPPROTO_IPV6, libc::IPV6_V6ONLY)[0], 1);
-    let unix = socket(Family::Unix, SockKind::Stream, SockFlags::CLOSE_ON_EXEC).unwrap();
+    let unix = ok(socket(Family::Unix, SockKind::Stream, SockFlags::CLOSE_ON_EXEC));
     assert_eq!(setsockopt(unix.fd(), SockOpt::PassCred(true)), Ok(()));
     assert_eq!(setsockopt(Fd::new(-1), SockOpt::NoDelay(true)), Err(Errno::BadF));
 }
@@ -1372,7 +1389,7 @@ fn yield_group_signals_and_a_refused_exec() {
     let program = Arg::new(c"/no/such/blaze/program");
     let argv = [program, Arg::END];
     let envp = [Arg::END];
-    let (argv, envp) = (Args::new(&argv).unwrap(), Args::new(&envp).unwrap());
+    let (argv, envp) = (ok(Args::new(&argv)), ok(Args::new(&envp)));
     let refused = execveat(CWD, Path::new(c"/no/such/blaze/program"), argv, envp, AtFlags::NONE);
     assert_eq!(refused, Errno::NoEnt);
     assert_eq!(Args::new(&[]).map(|_| ()), Err(Errno::Inval), "empty");
@@ -1387,7 +1404,7 @@ fn landlock_answers_as_the_raw_call_and_takes_a_rule() {
     // SAFETY: VERSION with a null attribute and zero size reads no memory. Fill all six
     // machine-word argument slots consumed by the libc syscall trampoline.
     let libcs = unsafe { libc::syscall(libc::SYS_landlock_create_ruleset, 0usize, 0usize, 1usize, 0usize, 0usize, 0usize) };
-    let libcs = if libcs < 0 { Err(libc_errno()) } else { Ok(u32::try_from(libcs).unwrap()) };
+    let libcs = if libcs < 0 { Err(libc_errno()) } else { Ok(ok(u32::try_from(libcs))) };
     assert_eq!(landlock_abi(), libcs);
     let Ok(abi) = libcs else {
         println!("Landlock is not on here: {libcs:?} (the sandbox stops, naming it)");
@@ -1396,8 +1413,7 @@ fn landlock_answers_as_the_raw_call_and_takes_a_rule() {
     assert!(abi >= 1);
     let handled = AccessFs::READ_FILE | AccessFs::READ_DIR | AccessFs::WRITE_FILE;
     let ruleset =
-        landlock_create_ruleset(&RulesetAttr { handled_access_fs: handled.bits(), handled_access_net: 0, scoped: 0 })
-            .unwrap();
+        ok(landlock_create_ruleset(&RulesetAttr { handled_access_fs: handled.bits(), handled_access_net: 0, scoped: 0 }));
     let scratch = Scratch::new("landlock");
     let rule = PathBeneath { allowed_access: (AccessFs::READ_FILE | AccessFs::READ_DIR).bits(), parent_fd: scratch.fd().raw() };
     assert_eq!(landlock_add_rule_path(ruleset.fd(), &rule), Ok(()));
@@ -1410,16 +1426,16 @@ fn landlock_answers_as_the_raw_call_and_takes_a_rule() {
 
 /// The facts every conformance test chooses from, printed once per test.
 fn kernel_facts() -> super::probe::KernelFacts {
-    let facts = super::probe::KernelFacts::probe().unwrap();
+    let facts = ok(super::probe::KernelFacts::probe());
     println!("{facts}");
     facts
 }
 
 /// A file `name` in `scratch` holding `bytes`, opened for reading and writing.
 fn scratch_file(scratch: &Scratch, name: &str, bytes: &[u8]) -> OwnedFd {
-    std::fs::write(scratch.path.join(name), bytes).unwrap();
-    let c = CString::new(name).unwrap();
-    openat(scratch.fd(), Path::new(&c), OpenFlags::READ_WRITE | OpenFlags::CLOSE_ON_EXEC, 0).unwrap()
+    ok(std::fs::write(scratch.path.join(name), bytes));
+    let c = ok(CString::new(name));
+    ok(openat(scratch.fd(), Path::new(&c), OpenFlags::READ_WRITE | OpenFlags::CLOSE_ON_EXEC, 0))
 }
 
 /// Every form of the several-words wait: a changed word is `Again`, a past deadline
@@ -1444,14 +1460,14 @@ fn every_wait_many_form_answers_alike() {
         let thread = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(50));
             waker[0].store(1, Ordering::Release);
-            form.wake(&waker[0], &waker[2]).unwrap();
+            ok(form.wake(&waker[0], &waker[2]));
         });
         let watched = [Watched { word: &words[0], expected: 0 }, Watched { word: &words[1], expected: 0 }];
         // Woken, or the store landed first: either way the wait ends, with no deadline needed
         // beyond the test's own.
         let ended = form.wait(&watched, &words[2], None);
         assert!(matches!(ended, Ok(()) | Err(Errno::Again)), "{form:?}: {ended:?}");
-        thread.join().unwrap();
+        ok(thread.join());
     }
 }
 
@@ -1504,7 +1520,7 @@ fn every_start_process_form_answers_alike() {
             continue;
         }
         // SAFETY: the child calls only `exit_group`, which is async-signal-safe.
-        let (pid, pidfd) = match unsafe { form.fork() }.unwrap() {
+        let (pid, pidfd) = match ok(unsafe { form.fork() }) {
             Started::Child => exit_group(7),
             Started::Parent { pid, pidfd } => (pid, pidfd),
         };
@@ -1520,11 +1536,11 @@ fn every_file_facts_form_answers_alike() {
     let facts = kernel_facts();
     let scratch = Scratch::new("slot-stat");
     drop(scratch_file(&scratch, "f", b"some bytes"));
-    std::os::unix::fs::symlink("f", scratch.path.join("l")).unwrap();
+    ok(std::os::unix::fs::symlink("f", scratch.path.join("l")));
     for (path, flags) in [(c"f", AtFlags::NONE), (c".", AtFlags::NONE), (c"l", AtFlags::NO_FOLLOW), (c"none", AtFlags::NONE)] {
         let answers = FileFacts::ALL.map(|form| form.available(&facts).then(|| form.stat(scratch.fd(), Path::new(path), flags)));
         let mut present = answers.iter().flatten();
-        let first = present.next().unwrap();
+        let first = some(present.next());
         for other in present {
             assert_eq!(other, first, "{path:?}");
         }
@@ -1538,10 +1554,10 @@ fn every_open_beneath_form_answers_alike() {
     use super::slot::{FileFacts, OpenBeneath};
     let facts = kernel_facts();
     let scratch = Scratch::new("slot-beneath");
-    std::fs::create_dir(scratch.path.join("d")).unwrap();
-    std::fs::write(scratch.path.join("d/f"), b"x").unwrap();
-    std::os::unix::fs::symlink("d", scratch.path.join("l")).unwrap();
-    std::os::unix::fs::symlink("f", scratch.path.join("d/lf")).unwrap();
+    ok(std::fs::create_dir(scratch.path.join("d")));
+    ok(std::fs::write(scratch.path.join("d/f"), b"x"));
+    ok(std::os::unix::fs::symlink("d", scratch.path.join("l")));
+    ok(std::os::unix::fs::symlink("f", scratch.path.join("d/lf")));
     let cases: [&[u8]; 12] =
         [b"d/f", b"d", b"d/", b"./d//f", b"l/f", b"d/lf", b"l", b"d/../d/f", b"/etc", b"", b"d/f/", b"none"];
     for path in cases {
@@ -1552,14 +1568,14 @@ fn every_open_beneath_form_answers_alike() {
             }
             let mut buffer = [0u8; 256];
             *answer = Some(form.open(scratch.fd(), path, OpenFlags::READ, 0, &mut buffer).map(|opened| {
-                FileFacts::Fstatat.stat(opened.fd(), Path::EMPTY, AtFlags::EMPTY_PATH).unwrap().ino
+                ok(FileFacts::Fstatat.stat(opened.fd(), Path::EMPTY, AtFlags::EMPTY_PATH)).ino
             }));
         }
         let shown = String::from_utf8_lossy(path);
         if let [Some(one), Some(two)] = &answers {
             assert_eq!(one, two, "{shown}");
         }
-        let any = answers.iter().flatten().next().unwrap();
+        let any = some(answers.iter().flatten().next());
         match path {
             b"l/f" | b"d/lf" | b"l" => assert_eq!(*any, Err(Errno::Loop), "{shown}"),
             b"d/../d/f" | b"/etc" => assert_eq!(*any, Err(Errno::XDev), "{shown}"),
@@ -1581,7 +1597,7 @@ fn every_signal_form_answers_alike() {
             continue;
         }
         // SAFETY: the child only sleeps by a raw call and exits.
-        let (pid, pidfd) = match unsafe { StartProcess::Clone.fork() }.unwrap() {
+        let (pid, pidfd) = match ok(unsafe { StartProcess::Clone.fork() }) {
             Started::Child => sleep_until_killed(),
             Started::Parent { pid, pidfd } => (pid, pidfd),
         };
@@ -1599,7 +1615,7 @@ fn every_copy_form_answers_alike() {
     use super::slot::CopyRange;
     let facts = kernel_facts();
     let scratch = Scratch::new("slot-copy");
-    let bytes: Vec<u8> = (0..200_000u32).map(|at| u8::try_from(at % 251).unwrap()).collect();
+    let bytes: Vec<u8> = (0..200_000u32).map(|at| ok(u8::try_from(at % 251))).collect();
     let from = scratch_file(&scratch, "from", &bytes);
     for form in CopyRange::ALL {
         if !form.available(&facts) {
@@ -1612,13 +1628,13 @@ fn every_copy_form_answers_alike() {
         let mut done = 0u64;
         loop {
             let left = crate::usize_to_u64(bytes.len()) - done;
-            let step = form.step(from.fd(), done, to.fd(), done, left, &mut buffer).unwrap();
+            let step = ok(form.step(from.fd(), done, to.fd(), done, left, &mut buffer));
             if step == 0 {
                 break;
             }
             done += crate::usize_to_u64(step);
         }
-        assert_eq!(std::fs::read(scratch.path.join(&name)).unwrap(), bytes, "{form:?}");
+        assert_eq!(ok(std::fs::read(scratch.path.join(&name))), bytes, "{form:?}");
     }
     assert_eq!(CopyRange::choose(&facts, false), Ok(CopyRange::Buffered), "across file systems");
 }
@@ -1639,7 +1655,7 @@ fn buffered_copy_reports_a_short_write_before_another_syscall() {
         if copied == Ok(2) { 0 } else { 2 }
     });
     assert_eq!(status, 0);
-    assert_eq!(std::fs::read(scratch.path.join("to")).unwrap(), b"ab");
+    assert_eq!(ok(std::fs::read(scratch.path.join("to"))), b"ab");
 }
 
 #[test]
@@ -1647,10 +1663,10 @@ fn buffered_copy_refuses_append_before_changing_the_destination() {
     let scratch = Scratch::new("slot-append-copy");
     let from = scratch_file(&scratch, "from", b"abcd");
     let to = scratch_file(&scratch, "to", b"initial");
-    fdctl::set_status_flags(to.fd(), OpenFlags::APPEND).unwrap();
+    ok(fdctl::set_status_flags(to.fd(), OpenFlags::APPEND));
     let copied = slot::CopyRange::Buffered.step(from.fd(), 0, to.fd(), 0, 4, &mut [0; 4]);
     assert_eq!(copied, Err(Errno::BadF));
-    assert_eq!(std::fs::read(scratch.path.join("to")).unwrap(), b"initial");
+    assert_eq!(ok(std::fs::read(scratch.path.join("to"))), b"initial");
 }
 
 /// Every form of counting resident pages counts the same pages of a file just written.
@@ -1660,14 +1676,14 @@ fn every_resident_pages_form_answers_alike() {
     use core::num::NonZeroUsize;
     let facts = kernel_facts();
     let scratch = Scratch::new("slot-resident");
-    let page = NonZeroUsize::new(crate::facts::Aux::from_proc().unwrap().page_size()).unwrap();
+    let page = some(NonZeroUsize::new(ok(crate::facts::Aux::from_proc()).page_size()));
     let file = scratch_file(&scratch, "f", &vec![7u8; page.get() * 3]);
-    let len = NonZeroUsize::new(page.get() * 3).unwrap();
+    let len = some(NonZeroUsize::new(page.get() * 3));
     let mut held = [0u8; 3];
     let counts = ResidentPages::ALL
         .map(|form| form.available(&facts).then(|| form.count(file.fd(), 0, len, page, &mut held)));
     let mut present = counts.iter().flatten();
-    let first = present.next().unwrap();
+    let first = some(present.next());
     assert_eq!(*first, Ok(3), "a file just written is in the cache");
     for other in present {
         assert_eq!(other, first);
@@ -1684,17 +1700,16 @@ fn the_one_form_slots_answer_or_refuse_by_name() {
     use super::slot::{AtomicWrite, Refused, Seal, SecretMemory, Slot};
     let facts = kernel_facts();
     match SecretMemory::choose(&facts) {
-        Ok(form) => drop(form.create().unwrap()),
+        Ok(form) => drop(ok(form.create())),
         Err(refused) => assert_eq!(refused, Refused { slot: Slot::SecretMemory, fact: Fact::MemfdSecret }),
     }
     match Seal::choose(&facts) {
         Ok(form) => {
-            let page = crate::facts::Aux::from_proc().unwrap().page_size();
+            let page = ok(crate::facts::Aux::from_proc()).page_size();
             // SAFETY: non-fixed, private anonymous page at a kernel-chosen address.
-            let at = unsafe {
+            let at = ok(unsafe {
                 mmap(None, page, Prot::READ, MapFlags::PRIVATE | MapFlags::ANONYMOUS, None, 0)
-            }
-            .unwrap();
+            });
             // SAFETY: the page is this test's, and kept for the life of the process.
             assert_eq!(unsafe { form.seal(at, page) }, Ok(()));
             // SAFETY: the page is exclusively owned and unused after this call, even on success.
@@ -1705,7 +1720,7 @@ fn the_one_form_slots_answer_or_refuse_by_name() {
     assert_eq!(AtomicWrite::choose(None), Err(Refused { slot: Slot::AtomicWrite, fact: Fact::AtomicWrite }));
     let scratch = Scratch::new("slot-atomic");
     let file = scratch_file(&scratch, "f", b"");
-    match AtomicWrite::choose(atomic_write_bounds(file.fd()).unwrap()) {
+    match AtomicWrite::choose(ok(atomic_write_bounds(file.fd()))) {
         Ok(slot) => {
             // Linux requires O_DIRECT and an aligned buffer for RWF_ATOMIC (`kiocb_set_rw_flags`
             // refuses buffered descriptors with EOPNOTSUPP).
@@ -1718,17 +1733,16 @@ fn the_one_form_slots_answer_or_refuse_by_name() {
             let len = crate::u32_to_usize(slot.min());
             // SAFETY: kernel-chosen, anonymous and page-aligned. MAP_SHARED avoids private
             // COW pages during O_DIRECT if another test forks. No child accesses this buffer.
-            let buf_ptr = unsafe {
+            let buf_ptr = ok(unsafe {
                 mmap(None, len, Prot::READ | Prot::WRITE, MapFlags::SHARED | MapFlags::ANONYMOUS, None, 0)
-            }
-            .unwrap();
+            });
             // SAFETY: the sole view of len zero-filled writable bytes, u32-sized on Linux64.
             let unit = unsafe { core::slice::from_raw_parts_mut(buf_ptr.as_ptr(), len) };
             unit.fill(1u8);
             let result = direct.map(|fd| slot.write(fd.fd(), unit, 0));
             let unaligned = slot.write(file.fd(), unit, 1);
             // SAFETY: both synchronous writes returned and the sole slice borrow has ended.
-            unsafe { munmap(buf_ptr, len) }.unwrap();
+            ok(unsafe { munmap(buf_ptr, len) });
             match result {
                 Ok(written) => match written {
                     Ok(n) => assert_eq!(n, len),
@@ -1753,7 +1767,7 @@ fn in_fresh_child(body: impl FnOnce() -> i32) -> i32 {
     use super::slot::{StartProcess, Started};
     // SAFETY: all callers use only stack data, raw calls and async-signal-safe sigaction.
     // The child exits directly, without running parent destructors.
-    let (pid, pidfd) = match unsafe { StartProcess::Clone.fork() }.unwrap() {
+    let (pid, pidfd) = match ok(unsafe { StartProcess::Clone.fork() }) {
         Started::Child => exit_group(body()),
         Started::Parent { pid, pidfd } => (pid, pidfd),
     };
@@ -1779,7 +1793,7 @@ fn in_fresh_child(body: impl FnOnce() -> i32) -> i32 {
         }
     };
     assert_eq!(ready, Ok(1), "the child ended before the deadline");
-    match ended.unwrap() {
+    match ok(ended) {
         Some(Waited { ended: Ended::Exited(status), .. }) => status,
         other => panic!("the child ended as {other:?}"),
     }
@@ -1809,7 +1823,7 @@ fn every_wait_form_parks_and_wakes_a_word() {
             std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_millis(20));
                 word.store(1, Ordering::Release);
-                futex_wake(&word, 1).unwrap()
+                ok(futex_wake(&word, 1))
             })
         };
         let deadline = monotonic() + Duration::from_secs(60);
@@ -1828,7 +1842,7 @@ fn every_wait_form_parks_and_wakes_a_word() {
             }
             WaitForm::Ring => {
                 // Made after `word`: closed before it goes.
-                let mut ring = ProbeRing::new(4).unwrap();
+                let mut ring = ok(ProbeRing::new(4));
                 while word.load(Ordering::Acquire) == 0 {
                     passes += 1;
                     assert!(passes <= 64, "the ring wait woke 64 times with the word unchanged");
@@ -1852,10 +1866,10 @@ fn every_wait_form_parks_and_wakes_a_word() {
                     }
                     assert!(monotonic() < deadline, "the ring wait passed its deadline");
                 }
-                ring.close().unwrap();
+                ok(ring.close());
             }
         }
-        waker.join().unwrap();
+        ok(waker.join());
         assert_eq!(word.load(Ordering::Acquire), 1, "{form:?}");
     }
 }
@@ -1903,9 +1917,9 @@ fn deny_pidfd_and_ring() -> [SockFilter; 6] {
     const ERRNO: u32 = 0x0005_0000; // SECCOMP_RET_ERRNO
     [
         SockFilter { code: LOAD_NR, jt: 0, jf: 0, k: 0 },
-        SockFilter { code: JUMP_EQ, jt: 0, jf: 1, k: u32::try_from(nr::PIDFD_OPEN).unwrap() },
+        SockFilter { code: JUMP_EQ, jt: 0, jf: 1, k: ok(u32::try_from(nr::PIDFD_OPEN)) },
         SockFilter { code: RETURN, jt: 0, jf: 0, k: ERRNO | u32::from(Errno::Perm.raw()) },
-        SockFilter { code: JUMP_EQ, jt: 0, jf: 1, k: u32::try_from(nr::IO_URING_SETUP).unwrap() },
+        SockFilter { code: JUMP_EQ, jt: 0, jf: 1, k: ok(u32::try_from(nr::IO_URING_SETUP)) },
         SockFilter { code: RETURN, jt: 0, jf: 0, k: ERRNO | u32::from(Errno::Acces.raw()) },
         SockFilter { code: RETURN, jt: 0, jf: 0, k: ALLOW },
     ]
@@ -1941,7 +1955,7 @@ fn a_denied_probe_reads_denied() {
             Wait::choose(&facts) == Err(refused),
         ];
         match checks.iter().position(|passed| !passed) {
-            Some(at) => 10 + i32::try_from(at).unwrap(),
+            Some(at) => 10 + ok(i32::try_from(at)),
             None => 0,
         }
     }

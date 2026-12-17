@@ -196,7 +196,7 @@ fn check_summaries() using alloc: Alloc<'_> {
     let mut names = guard(CapVec::<&'static str>::new(), alloc);
     let mut defs = guard(CapVec::<MacroDefinition<'_>>::new(), alloc);
     for row in ROWS {
-        let body = lex(row.body, Edition::E2021, alloc).expect("the row's body lexes");
+        let body = crate::ok(lex(row.body, Edition::E2021, alloc));
         names.0.push(row.name);
         defs.0.push(MacroDefinition::rules(body, at()));
     }
@@ -208,25 +208,25 @@ fn check_summaries() using alloc: Alloc<'_> {
     let set = Set { names: &names.0, defs: &defs.0 };
     let mut out = guard(CapVec::<&str>::new(), alloc);
     for (row, def) in ROWS.iter().zip(defs.0.iter()) {
-        let writes = macro_writes(def, &set).expect("the definition compiles");
+        let writes = crate::ok(macro_writes(def, &set));
         let got = writes.for_call(None, &mut out.0);
         check(row.name, got, &out.0, row.def);
         if let Some((input, want)) = row.call {
-            let input = lex(input, Edition::E2021, alloc).expect("the call's input lexes");
+            let input = crate::ok(lex(input, Edition::E2021, alloc));
             let mut call_out = guard(CapVec::<&str>::new(), alloc);
             let got = writes.for_call(Some(&input), &mut call_out.0);
             check(row.name, got, &call_out.0, want);
         }
     }
-    let got = MacroWrites::of(&stringify).expect("a builtin").for_call(None, &mut out.0);
+    let got = crate::ok(MacroWrites::of(&stringify)).for_call(None, &mut out.0);
     check("stringify", got, &out.0, Want::Only(&[], false));
-    let got = MacroWrites::of(&include).expect("a builtin").for_call(None, &mut out.0);
+    let got = crate::ok(MacroWrites::of(&include)).for_call(None, &mut out.0);
     check("include", got, &out.0, Want::Any(AnyWhy::BuiltinFn(BuiltinFn::Include)));
-    let got = MacroWrites::of(&debug).expect("a builtin").for_call(None, &mut out.0);
+    let got = crate::ok(MacroWrites::of(&debug)).for_call(None, &mut out.0);
     check("derive(Debug)", got, &out.0, Want::Only(&[], false));
     // The unfolded summary of `outer` lists its call and is Any until closed.
     let open = {
-        let prepared = crate::prepare(&defs.0[5]).expect("compiles");
+        let prepared = crate::ok(crate::prepare(&defs.0[5]));
         MacroWrites::of_prepared(&prepared)
     };
     assert_eq!(open.open_calls().len(), 1, "outer's one nested call, unfolded");

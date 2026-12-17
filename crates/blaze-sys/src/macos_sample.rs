@@ -217,6 +217,7 @@ pub const SAMPLE_SYMBOLS: &[&core::ffi::CStr] = &[
 #[cfg(test)]
 mod tests {
     use crate::sample::Slot;
+    use crate::test_support::{ok, some};
 
     // SAFETY: mach/mach_port.h uses natural_t (u32) for names, right and user references.
     unsafe extern "C" {
@@ -279,9 +280,9 @@ mod tests {
             std::thread::yield_now();
         }
         stop.store(true, core::sync::atomic::Ordering::Relaxed);
-        worker.join().expect("the worker thread");
+        ok(worker.join());
         assert_eq!(slot.close(1 << 16), Ok(()));
-        let ring = slot.ring().expect("the closed ring");
+        let ring = some(slot.ring());
         assert!(sampled >= 20 && ring.seen() >= 20, "{sampled} samples taken");
         assert!(ring.samples().iter().all(|s| s.pc != 0));
     }

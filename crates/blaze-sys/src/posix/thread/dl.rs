@@ -211,7 +211,7 @@ unsafe extern "C" {
 
 #[cfg(target_os = "macos")]
 mod macos_dl {
-    use super::*;
+    use super::{CStr, Dl_info, NonNull, c_char, c_int, c_void};
 
     #[doc(hidden)]
     #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -283,13 +283,13 @@ mod macos_dl {
         pub fn dladdr(address: *const c_void, info: *mut Dl_info) -> c_int;
     }
 
-    /// `dlsym` (dlfcn.h): the address of `symbol` in `handle` (or [`RTLD_DEFAULT`]); null where
+    /// `dlsym` (dlfcn.h): the address of `symbol` in `handle` (or [`super::RTLD_DEFAULT`]); null where
     /// there is none. macos.rs's declaration, which its table of calls found at first use binds
     /// with.
     ///
     /// # Safety
     ///
-    /// `handle` is [`RTLD_DEFAULT`], `RTLD_NEXT` or a live handle from [`dlopen`], and `symbol` a
+    /// `handle` is [`super::RTLD_DEFAULT`], `RTLD_NEXT` or a live handle from [`dlopen`], and `symbol` a
     /// live NUL-terminated string.
     ///
     /// replaces libc::dlsym
@@ -300,13 +300,13 @@ mod macos_dl {
         unsafe { crate::macos::ffi::dlsym(handle, symbol) }
     }
 
-    /// The address of `name` in the image `handle` ([`RTLD_DEFAULT`]: any), `None` where it is
+    /// The address of `name` in the image `handle` ([`super::RTLD_DEFAULT`]: any), `None` where it is
     /// not there: `dlsym`. Used for symbols a newer system has (`getattrlistbulk`,
     /// `__unw_add_find_dynamic_unwind_sections`) and a native library's descriptor.
     ///
     /// # Safety
     ///
-    /// `handle` is [`RTLD_DEFAULT`] or a live handle from [`dlopen`].
+    /// `handle` is [`super::RTLD_DEFAULT`] or a live handle from [`dlopen`].
     ///
     /// replaces libc::dlsym (the typed form)
     #[blaze::noalloc]
@@ -376,4 +376,8 @@ mod macos_dl {
 }
 
 #[cfg(target_os = "macos")]
-pub use macos_dl::*;
+pub use macos_dl::{
+    RtldFlags, RtldFlagsDomain, _dyld_get_image_header, _dyld_get_image_name,
+    _dyld_get_image_vmaddr_slide, _dyld_image_count, address_info, dladdr, dlclose, dlerror,
+    dlopen, dlsym, symbol,
+};

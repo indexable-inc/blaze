@@ -391,7 +391,11 @@ pub fn run<'b, 'a, R: Records<'b>>(
 
 #[cfg(test)]
 mod session_tests {
-    use super::*;
+    use super::{
+        Alloc, ContentId, DropWith, Entry, ExternalRecords, LinearGuard, LockId, OutsidePatch,
+        Records, Scratch, Text, Unheld, UnitGraphInputs, UnitGraphSession, UnitGraphTaskError,
+        Vec, run, source,
+    };
     use blaze_fetch::SourceId;
     use blaze_fetch::pack::{Builder, FOOTER, Fixed, HEADER, Kind as PackKind, Limits, Mode, PackView, ROW};
     use blaze_manifest::layout::{Entry as LayoutEntry, Layout, Need as LayoutNeed, Pass as LayoutPass};
@@ -408,26 +412,26 @@ mod session_tests {
         );
         let limits = Limits { most_files: 64, most_bytes: 1 << 20, most_path: 256 };
         let sink = Fixed::new(bytes.as_mut_slice());
-        let total = u64::try_from(total).expect("pack size");
-        let mut b = Builder::with_sink(PackKind::Crate, sha256, limits, total, sink, alloc).expect("pack builder");
+        let total = crate::ok(u64::try_from(total));
+        let mut b = crate::ok(Builder::with_sink(PackKind::Crate, sha256, limits, total, sink, alloc));
         for &(path, bytes) in files {
-            b.file(path, Mode::File, bytes).expect("pack file");
+            crate::ok(b.file(path, Mode::File, bytes));
         }
-        let written = b.finish().expect("pack finish").written();
-        bytes.truncate(usize::try_from(written).expect("fixed sink length"));
+        let written = crate::ok(b.finish()).written();
+        bytes.truncate(crate::ok(usize::try_from(written)));
         LinearGuard::dismiss(bytes)
     }
 
     fn member_from_toml<'a>(toml_text: &str, alloc: Alloc<'a>) -> Package<'a> {
-        let mut layout = Layout::new("", alloc).expect("layout");
+        let mut layout = crate::ok(Layout::new("", alloc));
         loop {
-            match layout.pass().expect("layout pass") {
+            match crate::ok(layout.pass()) {
                 LayoutPass::Done(units) => return Package::from_member(&units.members[0], alloc),
                 LayoutPass::Need(needs) => {
                     for need in needs.iter() {
                         match need {
-                            LayoutNeed::Manifest(path) if path == "Cargo.toml" => layout.manifest(path, Some(toml_text)).expect("manifest"),
-                            LayoutNeed::Manifest(path) => layout.manifest(path, None).expect("manifest"),
+                            LayoutNeed::Manifest(path) if path == "Cargo.toml" => crate::ok(layout.manifest(path, Some(toml_text))),
+                            LayoutNeed::Manifest(path) => crate::ok(layout.manifest(path, None)),
                             LayoutNeed::Listing(dir) if dir == "src" => {
                                 let entries = [LayoutEntry { name: "lib.rs", is_dir: false }];
                                 layout.listing(dir, Some(&entries));
@@ -452,8 +456,8 @@ mod session_tests {
         let alloc = blaze_own::testing::heap().alloc();
         let text = |s: &str| Text::from_str_in(s, alloc);
         let lock_bytes = b"version = 4\n[[package]]\nname = \"app\"\nversion = \"1.0.0\"\n";
-        let lock = Lock::read(lock_bytes, alloc).expect("lock");
-        let id = lock.named("app").next().expect("app");
+        let lock = crate::ok(Lock::read(lock_bytes, alloc));
+        let Some(id) = lock.named("app").next() else { panic!("missing app in fixture lock") };
         let app = member_from_toml("[package]\nname = \"app\"\nversion = \"1.0.0\"\n[features]\nfast = []\n", alloc);
         let members = [(id, app)];
         let atom = CfgAtom::pair("target_os", "macos", alloc);
@@ -477,7 +481,7 @@ mod session_tests {
             ask: &ask,
         };
         let encode = |i: &UnitGraphInputs<'_, 'static>| {
-            match run(i, &lock, ExternalRecords, PackView::open_source_put, Unheld { failed: &[], refused: &[] }, alloc).expect("resolve") {
+            match crate::ok(run(i, &lock, ExternalRecords, PackView::open_source_put, Unheld { failed: &[], refused: &[] }, alloc)) {
                 Entry::Made(made) => made.record,
                 Entry::Need(_) | Entry::NotFetched { .. } => panic!("checkout-only fixture must settle"),
             }
@@ -565,8 +569,8 @@ mod session_tests {
              [[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\"mid\"]\n\n\
              [[package]]\nname = \"mid\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\ndependencies = [\"leaf\"]\n\n\
              [[package]]\nname = \"leaf\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"\n";
-        let lock = Lock::read(LOCK_TEXT.as_bytes(), alloc).expect("lock");
-        let app_id = lock.named("app").next().expect("app");
+        let lock = crate::ok(Lock::read(LOCK_TEXT.as_bytes(), alloc));
+        let Some(app_id) = lock.named("app").next() else { panic!("missing app in fixture lock") };
         let app_pkg = member_from_toml("[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nmid = \"1\"\n", alloc);
 
         let mid_toml = "[package]\nname = \"mid\"\nversion = \"1.0.0\"\nedition = \"2021\"\n[dependencies]\nleaf = \"1\"\n";
@@ -600,7 +604,7 @@ mod session_tests {
             ask: &ask,
         };
 
-        let mid_id = lock.named("mid").next().expect("mid");
+        let Some(mid_id) = lock.named("mid").next() else { panic!("missing mid in fixture lock") };
         let injected = [(mid_id, member_from_toml(mid_toml, alloc))];
         assert!(matches!(
             UnitGraphSession::new(&UnitGraphInputs { path_packages: &injected, ..inputs }, &lock, PackView::open_source_put, alloc),
@@ -622,24 +626,24 @@ mod session_tests {
         }
 
         let unheld = Unheld { failed: &[], refused: &[] };
-        let mut session = UnitGraphSession::new(&inputs, &lock, PackView::open_source_put, alloc).expect("session");
+        let mut session = crate::ok(UnitGraphSession::new(&inputs, &lock, PackView::open_source_put, alloc));
         let mut handed = LinearGuard::new(Vec::new(), |v: Vec<(ContentId, &[u8])>| v.drop_with(alloc));
         let mut reads = LinearGuard::new(Vec::new(), |v: Vec<ContentId>| v.drop_with(alloc));
         let mut recs = Counting { handed: &mut handed, reads: &mut reads, alloc };
         // Wave 1: needs `mid`.
-        match session.step(&mut recs, unheld).expect("wave 1") {
+        match crate::ok(session.step(&mut recs, unheld)) {
             Entry::Need(needs) => assert_eq!(needs.as_slice(), &[mid_src.key()]),
             Entry::Made(_) | Entry::NotFetched { .. } => panic!("expected wave 1 Need(mid)"),
         }
         // Wave 2: hand `mid`, needs `leaf`.
         with alloc = alloc { recs.handed.push((mid_src.key(), mid_pack.as_slice())); }
-        match session.step(&mut recs, unheld).expect("wave 2") {
+        match crate::ok(session.step(&mut recs, unheld)) {
             Entry::Need(needs) => assert_eq!(needs.as_slice(), &[leaf_src.key()]),
             Entry::Made(_) | Entry::NotFetched { .. } => panic!("expected wave 2 Need(leaf)"),
         }
         // Wave 3: hand `leaf`, finishes.
         with alloc = alloc { recs.handed.push((leaf_src.key(), leaf_pack.as_slice())); }
-        let session_bytes = match session.step(&mut recs, unheld).expect("wave 3") {
+        let session_bytes = match crate::ok(session.step(&mut recs, unheld)) {
             Entry::Made(made) => made.record,
             Entry::Need(_) | Entry::NotFetched { .. } => panic!("expected wave 3 Made"),
         };
@@ -649,7 +653,7 @@ mod session_tests {
 
         // Byte-identical to stateless `run` handed all records up front.
         recs.reads.clear();
-        let stateless_bytes = match run(&inputs, &lock, recs, PackView::open_source_put, unheld, alloc).expect("stateless") {
+        let stateless_bytes = match crate::ok(run(&inputs, &lock, recs, PackView::open_source_put, unheld, alloc)) {
             Entry::Made(made) => made.record,
             Entry::Need(_) | Entry::NotFetched { .. } => panic!("expected stateless Made"),
         };

@@ -1120,7 +1120,9 @@ pub use imp::FsWatcher;
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{ChangedToken, DebounceOpts, WatchDebouncer, WatchEvent, WatchEventKind, WatchToken};
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    use super::{Errno, WatchError};
 
     #[test]
     fn truncated_batch_reports_lost_tokens_even_after_coalescing() {
@@ -1217,25 +1219,26 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn directory_changes_before_first_wait_are_observed() {
+        use super::{FsWatcher, Path, Timespec};
+        use crate::test_support::{ok, some};
         use std::ffi::CString;
         use std::fs;
         use std::time::Duration;
 
         let pid = std::process::id();
         let dir = std::env::temp_dir().join(format!("blaze-sys-fs-watch-test-{pid}"));
-        fs::create_dir(&dir).expect("create watch directory");
-        let name = CString::new(dir.to_str().expect("utf8 path")).expect("cstr path");
-        let mut watcher = FsWatcher::new().expect("create watcher");
-        watcher.watch_path(Path::new(&name), WatchToken(7)).expect("watch directory");
+        ok(fs::create_dir(&dir));
+        let name = ok(CString::new(some(dir.to_str())));
+        let mut watcher = ok(FsWatcher::new());
+        ok(watcher.watch_path(Path::new(&name), WatchToken(7)));
         let mut events = [WatchEvent::EMPTY; 16];
         for name in ["first.rs", "second.rs"] {
-            fs::write(dir.join(name), b"fn main() {}").expect("create source");
-            let n = watcher.wait(Timespec::from_duration(Duration::from_millis(500)), &mut events)
-                .expect("read directory changes");
+            ok(fs::write(dir.join(name), b"fn main() {}"));
+            let n = ok(watcher.wait(Timespec::from_duration(Duration::from_millis(500)), &mut events));
             assert!(events[..n].iter().any(|e| e.token == WatchToken(7) && e.kind.contains(WatchEventKind::CREATE)));
         }
         drop(watcher);
-        fs::remove_dir_all(&dir).expect("remove watch directory");
+        ok(fs::remove_dir_all(&dir));
     }
 
     /// Real OS test: verifies `FsWatcher` detects both an in-place file write AND an atomic
@@ -1243,6 +1246,8 @@ mod tests {
     #[cfg(any(target_os = "macos", all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
     #[test]
     fn fs_watch_detects_write_and_atomic_rename() {
+        use super::{FsWatcher, Path, Timespec};
+        use crate::test_support::{ok, some};
         use std::ffi::CString;
         use std::fs;
         use std::io::Write;
@@ -1253,18 +1258,18 @@ mod tests {
         if let Err(error) = fs::remove_dir_all(&dir) {
             assert_eq!(error.kind(), std::io::ErrorKind::NotFound, "remove stale test directory: {error}");
         }
-        fs::create_dir_all(&dir).expect("create temp test dir");
+        ok(fs::create_dir_all(&dir));
         let file = dir.join("app.rs");
-        fs::write(&file, b"fn tick() -> i32 { 1 }\n").expect("write initial file");
+        ok(fs::write(&file, b"fn tick() -> i32 { 1 }\n"));
 
-        let c_file = CString::new(file.to_str().expect("utf8 path")).expect("cstr path");
-        let c_dir = CString::new(dir.to_str().expect("utf8 dir")).expect("cstr dir");
+        let c_file = ok(CString::new(some(file.to_str())));
+        let c_dir = ok(CString::new(some(dir.to_str())));
         let file_path = Path::new(&c_file);
         let dir_path = Path::new(&c_dir);
 
-        let mut watcher = FsWatcher::new().expect("FsWatcher::new");
-        watcher.watch_path(file_path, WatchToken(10)).expect("watch file");
-        watcher.watch_path(dir_path, WatchToken(20)).expect("watch dir");
+        let mut watcher = ok(FsWatcher::new());
+        ok(watcher.watch_path(file_path, WatchToken(10)));
+        ok(watcher.watch_path(dir_path, WatchToken(20)));
         #[cfg(target_os = "linux")]
         assert!(matches!(
             watcher.watch_path(file_path, WatchToken(30)),
@@ -1274,14 +1279,12 @@ mod tests {
 
         // 1. In-place write must be observed within bounded 500ms timeout.
         {
-            let mut f = fs::OpenOptions::new().write(true).truncate(true).open(&file).expect("open");
-            f.write_all(b"fn tick() -> i32 { 2 }\n").expect("write v2");
-            f.flush().expect("flush");
+            let mut f = ok(fs::OpenOptions::new().write(true).truncate(true).open(&file));
+            ok(f.write_all(b"fn tick() -> i32 { 2 }\n"));
+            ok(f.flush());
         }
         let mut events = [WatchEvent::EMPTY; 16];
-        let n = watcher
-            .wait(Timespec::from_duration(Duration::from_millis(500)), &mut events)
-            .expect("wait for write");
+        let n = ok(watcher.wait(Timespec::from_duration(Duration::from_millis(500)), &mut events));
         assert!(n > 0, "expected OS event after in-place write");
         assert!(
             events[..n].iter().any(|e| {
@@ -1295,14 +1298,12 @@ mod tests {
 
         // 2. Atomic rename-over-target (standard editor save): write tmp + rename over `app.rs`.
         let tmp = dir.join("app.rs.tmp");
-        fs::write(&tmp, b"fn tick() -> i32 { 3 }\n").expect("write tmp");
-        fs::rename(&tmp, &file).expect("atomic rename");
+        ok(fs::write(&tmp, b"fn tick() -> i32 { 3 }\n"));
+        ok(fs::rename(&tmp, &file));
 
         let mut saw_rename_or_dir = false;
         for _ in 0..4 {
-            let got = watcher
-                .wait(Timespec::from_duration(Duration::from_millis(250)), &mut events)
-                .expect("wait for atomic rename");
+            let got = ok(watcher.wait(Timespec::from_duration(Duration::from_millis(250)), &mut events));
             for ev in &events[..got] {
                 if ev.token == WatchToken(10) && ev.needs_rearm {
                     saw_rename_or_dir = true;
@@ -1319,11 +1320,9 @@ mod tests {
 
         // Re-arming the replaced path works and detects a subsequent write to the new inode.
         // The directory event may arrive before the old inode reports its removal.
-        watcher.watch_path(file_path, WatchToken(10)).expect("re-arm replaced file");
-        fs::write(&file, b"fn tick() -> i32 { 4 }\n").expect("write v4");
-        let got = watcher
-            .wait(Timespec::from_duration(Duration::from_millis(500)), &mut events)
-            .expect("wait after re-arm");
+        ok(watcher.watch_path(file_path, WatchToken(10)));
+        ok(fs::write(&file, b"fn tick() -> i32 { 4 }\n"));
+        let got = ok(watcher.wait(Timespec::from_duration(Duration::from_millis(500)), &mut events));
         assert!(
             got > 0 && events[..got].iter().any(|e| e.token == WatchToken(10)),
             "expected event after re-arming replaced file, got {:?}",
@@ -1333,6 +1332,6 @@ mod tests {
         assert!(watcher.unwatch(WatchToken(10)));
         assert_eq!(watcher.len(), 1);
         drop(watcher);
-        fs::remove_dir_all(&dir).expect("remove watch directory");
+        ok(fs::remove_dir_all(&dir));
     }
 }

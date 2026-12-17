@@ -77,7 +77,7 @@ mod tests {
     fn read_after_sweep(tape: &Tape, plant: Plant) -> Result<(), Broke> {
         let len = tape.index(16, "file length");
         let swept: Vec<u8> = (0..len)
-            .map(|i| u8::try_from(tape.index(256, "byte") ^ i).expect("byte XOR a four-bit index"))
+            .map(|i| crate::ok(u8::try_from(tape.index(256, "byte") ^ i)))
             .collect();
         let mut read = swept.clone();
         match tape.index(4, "edit after the sweep") {

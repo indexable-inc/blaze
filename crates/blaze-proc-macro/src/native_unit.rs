@@ -2117,6 +2117,7 @@ fn certify_member_reads_in<'a>(input: CertifyInput<'a, '_>) -> Option<GuardedVec
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use crate::TestValue as _;
     #[cfg(unix)]
     use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
 
@@ -2138,22 +2139,22 @@ pub(crate) mod tests {
     fn cached_package_rechecks_nested_bytes_and_empty_directories() {
         let work = std::env::temp_dir().join(format!("blaze-pkg-cache-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&work);
-        std::fs::create_dir_all(&work).expect("work");
-        let work = work.canonicalize().expect("canonical work");
-        let (io, fs_root) = crate::record::native_fs_root_for_test(&work).expect("fs root");
-        let name = work.to_str().expect("utf8");
-        let root = crate::record::subdir_for_abs(&fs_root, name).expect("work root");
+        std::fs::create_dir_all(&work).required("work");
+        let work = work.canonicalize().required("canonical work");
+        let (io, fs_root) = crate::record::native_fs_root_for_test(&work).required("fs root");
+        let name = work.to_str().required("utf8");
+        let root = crate::record::subdir_for_abs(&fs_root, name).required("work root");
         let files = [("sub/.input".to_owned(), b"abc".to_vec())];
         let cached = || super::cached_mem_pkg_folder(&io, &root, name, "run", "pkg", &files, blaze_own::testing::heap().alloc());
-        let folder = cached().expect("publish");
-        assert_eq!(cached().expect("hit"), folder);
+        let folder = cached().required("publish");
+        assert_eq!(cached().required("hit"), folder);
         let nested = std::path::Path::new(&folder).join("sub/.input");
-        std::fs::write(&nested, b"xyz").expect("mutate");
+        std::fs::write(&nested, b"xyz").required("mutate");
         assert!(cached().is_err());
-        std::fs::write(&nested, b"abc").expect("restore");
-        std::fs::create_dir(std::path::Path::new(&folder).join(".extra")).expect("empty dir");
+        std::fs::write(&nested, b"abc").required("restore");
+        std::fs::create_dir(std::path::Path::new(&folder).join(".extra")).required("empty dir");
         assert!(cached().is_err());
-        std::fs::remove_dir_all(work).expect("cleanup");
+        std::fs::remove_dir_all(work).required("cleanup");
     }
 
     pub(crate) fn unit_text(s: &str) -> Text<'static> {
@@ -2169,7 +2170,7 @@ pub(crate) mod tests {
             kind,
             for_host: true,
             feature_side: blaze_unit_graph::HostFeatureSide::Target,
-            edition: PackageEdition::of_manifest("2021").expect("an edition"),
+            edition: PackageEdition::of_manifest("2021").required("an edition"),
             crate_name: unit_text(name),
             root: unit_text("build.rs"),
             features: graph_column(alloc),
@@ -2342,14 +2343,14 @@ pub(crate) mod tests {
         let store = std::env::temp_dir().join(format!("blaze-nu-missing-{}", std::process::id()));
         let work = store.join("work");
         let _ = std::fs::remove_dir_all(&store);
-        std::fs::create_dir_all(&work).expect("work");
+        std::fs::create_dir_all(&work).required("work");
         let jobs = crate::jobserver::Jobserver::new(crate::jobserver::JobserverOpts {
-            work: work.to_str().expect("utf8"),
-            workers: core::num::NonZeroU32::new(1).expect("nz"),
+            work: work.to_str().required("utf8"),
+            workers: core::num::NonZeroU32::new(1).required("nz"),
             id: std::process::id(),
         })
-        .expect("jobserver");
-        let (_fs_io, fs_root) = crate::record::native_fs_root_for_test(&work).expect("fs root");
+        .required("jobserver");
+        let (_fs_io, fs_root) = crate::record::native_fs_root_for_test(&work).required("fs root");
         let make_setting = |host: &'static str, sysroot| crate::script_unit::Setting {
             store: store.as_path(),
             target: host,
@@ -2370,7 +2371,7 @@ pub(crate) mod tests {
                 sdk_extra_reads: super::Rpaths(""),
                 sdk_version: "0000000000000000000000000000000000000000000000000000000000000000",
                 sysroot,
-                work: work.to_str().expect("utf8"),
+                work: work.to_str().required("utf8"),
                 deadline: core::time::Duration::from_secs(60),
                 jobs: &jobs,
                 shim: None,
@@ -2410,7 +2411,7 @@ pub(crate) mod tests {
 
         // A supported script needs no module. Refusal must still require the
         // binary even when the script already emitted a valid instruction.
-        let runtime = crate::script::ScriptRuntime::new(&store, blaze_own::Share::share(&fs_root)).expect("runtime");
+        let runtime = crate::script::ScriptRuntime::new(&store, blaze_own::Share::share(&fs_root)).required("runtime");
         let side_cfg = [CfgAtom::pair("target_os", "linux", alloc)];
         let run_source = |setting: &crate::script_unit::Setting<'_>, source: &str| {
             let tree = crate::script_sandbox::mem_tree([("build.rs", source.as_bytes())], "", None);
@@ -2424,7 +2425,7 @@ pub(crate) mod tests {
         let run = run_source(&linux_setting, r#"fn main() {
             let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap();
             println!("cargo:rustc-env=SOURCE={os}");
-        }"#).expect("source run");
+        }"#).required("source run");
         assert_eq!(run.outputs.env.len(), 1);
         assert_eq!(run.outputs.env[0].0.as_str(), "SOURCE");
         assert_eq!(run.outputs.env[0].1.as_str(), "linux");
@@ -2438,7 +2439,7 @@ pub(crate) mod tests {
         let refused = run_source(&admitted, "fn main() {}");
         assert!(matches!(refused, Err(crate::script_unit::UnitScriptError::Native(super::NativeUnitError::NoModule { .. }))));
 
-        jobs.end().expect("end jobs");
+        jobs.end().required("end jobs");
         let _ = std::fs::remove_dir_all(&store);
     }
 
@@ -2449,20 +2450,20 @@ pub(crate) mod tests {
         let work = base.join(blaze_paths::home::NATIVE_WORK).join("check");
         let shelf = base.join(blaze_paths::home::TOOLCHAIN).join("clang/deadbeef");
         let _ = std::fs::remove_dir_all(&base);
-        std::fs::create_dir_all(&work).expect("work with spaces");
-        std::fs::create_dir_all(shelf.join("bin")).expect("shelf bin");
-        std::fs::write(shelf.join("bin/lld"), b"").expect("shelf lld");
+        std::fs::create_dir_all(&work).required("work with spaces");
+        std::fs::create_dir_all(shelf.join("bin")).required("shelf bin");
+        std::fs::write(shelf.join("bin/lld"), b"").required("shelf lld");
         let jobs = crate::jobserver::Jobserver::new(crate::jobserver::JobserverOpts {
-            work: work.to_str().expect("utf8"),
-            workers: core::num::NonZeroU32::new(1).expect("nz"),
+            work: work.to_str().required("utf8"),
+            workers: core::num::NonZeroU32::new(1).required("nz"),
             id: std::process::id(),
         })
-        .expect("jobserver");
-        let work_canon = work.canonicalize().expect("canon work");
-        let (_fs_io, fs_root) = crate::record::native_fs_root_for_test(&work_canon).expect("fs root");
-        let work_root = crate::record::subdir_for_abs(&fs_root, work_canon.to_str().expect("utf8")).expect("work root");
+        .required("jobserver");
+        let work_canon = work.canonicalize().required("canon work");
+        let (_fs_io, fs_root) = crate::record::native_fs_root_for_test(&work_canon).required("fs root");
+        let work_root = crate::record::subdir_for_abs(&fs_root, work_canon.to_str().required("utf8")).required("work root");
         let native = super::NativeSetting {
-            shelf: shelf.to_str().expect("utf8"),
+            shelf: shelf.to_str().required("utf8"),
             sdk: "/usr",
             sdk_extra: None,
             sdk_lib: Some("/usr/lib/aarch64-linux-gnu"),
@@ -2472,7 +2473,7 @@ pub(crate) mod tests {
             sdk_extra_reads: super::Rpaths(""),
             sdk_version: "0000000000000000000000000000000000000000000000000000000000000000",
             sysroot: blaze_build_script::toolchain::Sysroot::LinuxHost,
-            work: work_canon.to_str().expect("utf8"),
+            work: work_canon.to_str().required("utf8"),
             deadline: core::time::Duration::from_secs(60),
             jobs: &jobs,
             shim: None,
@@ -2499,10 +2500,10 @@ pub(crate) mod tests {
                 "staged clang.cfg path for CCC_OVERRIDE_OPTIONS must be whitespace-free: {}",
                 cfg_path.0.as_str()
             );
-            let cfg_text = std::fs::read_to_string(cfg_path.0.as_str()).expect("read staged clang.cfg");
+            let cfg_text = std::fs::read_to_string(cfg_path.0.as_str()).required("read staged clang.cfg");
             assert!(cfg_text.contains(native.shelf), "quoted shelf path with spaces must be preserved in clang.cfg: {cfg_text}");
             assert!(cfg_text.contains("\"--gcc-install-dir=/usr/lib/gcc/aarch64-linux-gnu/13\"\n"), "gcc_lib_dir must be written: {cfg_text}");
-            staged_dir_path = std::path::Path::new(cfg_path.0.as_str()).parent().expect("parent").to_path_buf();
+            staged_dir_path = std::path::Path::new(cfg_path.0.as_str()).parent().required("parent").to_path_buf();
             assert_ne!(
                 staged_dir_path.parent(),
                 Some(std::path::Path::new("/tmp")),
@@ -2511,13 +2512,13 @@ pub(crate) mod tests {
             );
             #[cfg(unix)]
             {
-                let mode = std::fs::symlink_metadata(&staged_dir_path).expect("staged dir meta").mode() & 0o777;
+                let mode = std::fs::symlink_metadata(&staged_dir_path).required("staged dir meta").mode() & 0o777;
                 assert_eq!(mode, 0o700, "fallback clang.cfg staging dir must be mode 0700, got {mode:#o}");
             }
             assert!(staged_dir_path.join("ld.lld").exists(), "ld.lld symlink staged beside clang.cfg");
         }
         assert!(!staged_dir_path.exists(), "RunWorkGuard drop must remove external clang.cfg staging dir");
-        jobs.end().expect("end jobs");
+        jobs.end().required("end jobs");
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -2529,15 +2530,15 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&root);
         let shared_dir = root.join("world-writable");
         let private_dir = root.join("private-0700");
-        std::fs::create_dir_all(&shared_dir).expect("shared dir");
-        std::fs::set_permissions(&shared_dir, std::fs::Permissions::from_mode(0o755)).expect("0755");
+        std::fs::create_dir_all(&shared_dir).required("shared dir");
+        std::fs::set_permissions(&shared_dir, std::fs::Permissions::from_mode(0o755)).required("0755");
         let mut b = std::fs::DirBuilder::new();
         b.recursive(false).mode(0o700);
-        b.create(&private_dir).expect("private 0700 dir");
+        b.create(&private_dir).required("private 0700 dir");
 
-        let shared_s = shared_dir.to_str().expect("utf8");
-        let private_s = private_dir.to_str().expect("utf8");
-        let my_uid = std::fs::symlink_metadata(&private_dir).expect("private meta").uid();
+        let shared_s = shared_dir.to_str().required("utf8");
+        let private_s = private_dir.to_str().required("utf8");
+        let my_uid = std::fs::symlink_metadata(&private_dir).required("private meta").uid();
 
         // 1. Non-private (0o755) parent and whitespace parent are skipped; private 0o700 owned by
         //    `my_uid` succeeds.
@@ -2549,27 +2550,27 @@ pub(crate) mod tests {
             )
         })
         .ok()
-        .expect("private 0700 parent must succeed");
+        .required("private 0700 parent must succeed");
         assert_eq!(base.0.as_str(), private_s);
         let created = private_dir.join(rel.0.as_str());
-        assert_eq!(std::fs::symlink_metadata(&created).expect("meta").mode() & 0o777, 0o700);
+        assert_eq!(std::fs::symlink_metadata(&created).required("meta").mode() & 0o777, 0o700);
 
         // 2. Subsequent call creates a distinct atomic dir without touching the earlier one.
-        std::fs::write(created.join("sentinel"), b"keep").expect("sentinel");
-        let (base2, rel2) = (with alloc = alloc { super::create_private_cfg_dir_in(&[(private_s, false)], "blaze-test-cfg", my_uid) }).ok().expect("second dir");
+        std::fs::write(created.join("sentinel"), b"keep").required("sentinel");
+        let (base2, rel2) = (with alloc = alloc { super::create_private_cfg_dir_in(&[(private_s, false)], "blaze-test-cfg", my_uid) }).ok().required("second dir");
         assert_eq!(base2.0.as_str(), private_s);
         assert_ne!(rel.0.as_str(), rel2.0.as_str());
-        assert_eq!(std::fs::read(created.join("sentinel")).expect("sentinel intact"), b"keep");
+        assert_eq!(std::fs::read(created.join("sentinel")).required("sentinel intact"), b"keep");
 
         // 3. A mode-0700 parent owned by a different uid is refused loudly.
         let wrong_uid = my_uid.wrapping_add(1);
         let uid_err = (with alloc = alloc { super::create_private_cfg_dir_in(&[(private_s, false)], "blaze-test-cfg", wrong_uid) }).err()
-            .expect("mode-0700 directory owned by another uid must be refused");
+            .required("mode-0700 directory owned by another uid must be refused");
         assert!(uid_err.0.as_str().contains("no whitespace-free private user-owned directory"), "unexpected error: {}", uid_err.0.as_str());
 
         // 4. When only shared/world-writable or whitespace paths are offered, refuses loudly.
         let err = (with alloc = alloc { super::create_private_cfg_dir_in(&[("/tmp", false), (shared_s, false), ("/has space", false)], "blaze-test-cfg", my_uid) }).err()
-            .expect("must refuse when no private whitespace-free parent exists");
+            .required("must refuse when no private whitespace-free parent exists");
         assert!(err.0.as_str().contains("no whitespace-free private user-owned directory"), "unexpected error: {}", err.0.as_str());
         let _ = std::fs::remove_dir_all(&root);
     }

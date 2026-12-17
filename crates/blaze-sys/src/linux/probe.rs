@@ -1932,12 +1932,16 @@ impl core::fmt::Display for KernelFacts {
 /// profile line has every fact.
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::test_support::ok;
+    use super::{
+        CALLS_ALL, CALL_FACTS, ENCODED, Errno, Fact, FromParentError, KernelFacts, Landlock, Presence,
+        RingFacts, RingFutex, RingState, VERSION,
+    };
     use std::string::ToString;
 
     #[test]
     fn the_probes_answer_and_round_trip() {
-        let facts = KernelFacts::probe().unwrap();
+        let facts = ok(KernelFacts::probe());
         println!("{facts}");
         // Every kernel blaze's tests run on has these (ix VM, 7.x).
         assert!(facts.statx() && facts.pidfd() && facts.copy_file_range());
@@ -1964,7 +1968,7 @@ mod tests {
     /// and the ring's operations hold what blaze-core's driver uses where the ring is there.
     #[test]
     fn the_probes_agree_with_the_calls() {
-        let facts = KernelFacts::probe().unwrap();
+        let facts = ok(KernelFacts::probe());
         let mut room = [0u8; 4096];
         let got = super::super::auxv::prctl_get_auxv(&mut room);
         assert_eq!(facts.get_auxv(), got.is_ok(), "{got:?}");
@@ -2002,7 +2006,7 @@ mod tests {
         facts.to_bytes(&mut bytes);
         assert_eq!(KernelFacts::from_parent(&bytes), Ok(facts), "{facts:?}");
         let mut again = [0u8; ENCODED];
-        KernelFacts::from_parent(&bytes).unwrap().to_bytes(&mut again);
+        ok(KernelFacts::from_parent(&bytes)).to_bytes(&mut again);
         assert_eq!(bytes, again, "the bytes are the same written twice");
     }
 

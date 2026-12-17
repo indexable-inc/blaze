@@ -905,7 +905,16 @@ pub fn parse_pe_file_build_id(file: &[u8]) -> Option<PeBuildId> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        CODEVIEW_RSDS_SIGNATURE, CoreTicks, Errno, FILETIME_TICKS_PER_SEC, IMAGE_DEBUG_TYPE_CODEVIEW,
+        IMAGE_SCN_MEM_READ, PE32_OPT_SIGNATURE, PE32PLUS_OPT_SIGNATURE, PE_DOS_SIGNATURE,
+        PE_HEADER_ID_LEN, PE_NT_SIGNATURE, PeBuildId, Timespec, Utf16DecodeError,
+        WINDOWS_TO_UNIX_EPOCH_SECS, WatchEvent, WatchEventKind, WatchToken, filetime_to_unix_timespec,
+        parse_pe_build_id, parse_pe_file_build_id, parse_pe_header_info, parse_windows_notify_buffer,
+        qpc_to_timespec, utf16_to_utf8, validate_beneath_relative_utf16, whpx_validate_gpa_mapping,
+        win32_error_to_errno, windows_times_to_core_ticks,
+    };
+    use crate::test_support::some;
 
     fn utf16(s: &str) -> std::vec::Vec<u16> {
         s.encode_utf16().collect()
@@ -1108,11 +1117,11 @@ mod tests {
         assert!(parse_pe_file_build_id(&disk) == Some(PeBuildId::CodeViewRsds(want)));
 
         // Verify section readability check accepts .rdata and rejects unreadable section.
-        let info = parse_pe_header_info(&disk).expect("valid PE headers");
+        let info = some(parse_pe_header_info(&disk));
         assert!(info.is_readable_rva_range(&disk, 0x2000, 56));
         let mut no_read = disk;
         write_u32(&mut no_read, 328 + 36, 0x0000_0040); // drop IMAGE_SCN_MEM_READ
-        let info_nr = parse_pe_header_info(&no_read).expect("valid PE headers");
+        let info_nr = some(parse_pe_header_info(&no_read));
         assert!(!info_nr.is_readable_rva_range(&no_read, 0x2000, 56));
     }
 
@@ -1158,26 +1167,26 @@ mod tests {
     #[test]
     fn stripped_pe64_returns_deterministic_header_identity_sensitive_to_header_changes() {
         let base = build_synthetic_pe64(None, 0x6700_0010, 1024);
-        let id_mem = parse_pe_build_id(&base).expect("stripped PE must still yield deterministic id");
-        let id_disk = parse_pe_file_build_id(&base).expect("disk stripped PE must yield same id");
+        let id_mem = some(parse_pe_build_id(&base));
+        let id_disk = some(parse_pe_file_build_id(&base));
         assert!(matches!(id_mem, PeBuildId::HeaderIdentity(_)));
         assert!(id_mem == id_disk);
         assert_eq!(id_mem.as_bytes().len(), PE_HEADER_ID_LEN);
 
         // Changing TimeDateStamp must change the identity.
         let diff_ts = build_synthetic_pe64(None, 0x6700_0011, 1024);
-        let id_ts = parse_pe_build_id(&diff_ts).expect("valid stripped PE");
+        let id_ts = some(parse_pe_build_id(&diff_ts));
         assert!(id_mem != id_ts);
 
         // Changing SizeOfImage must change the identity.
         let diff_sz = build_synthetic_pe64(None, 0x6700_0010, 2048);
-        let id_sz = parse_pe_build_id(&diff_sz).expect("valid stripped PE");
+        let id_sz = some(parse_pe_build_id(&diff_sz));
         assert!(id_mem != id_sz);
 
         // Changing section header must change the identity.
         let mut diff_sec = base;
         diff_sec[328..334].copy_from_slice(b".text\0");
-        let id_sec = parse_pe_build_id(&diff_sec).expect("valid stripped PE");
+        let id_sec = some(parse_pe_build_id(&diff_sec));
         assert!(id_mem != id_sec);
     }
 

@@ -375,11 +375,11 @@ pub const RESOLVE_WAIT: core::time::Duration = core::time::Duration::from_secs(1
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Batch, Ecn, Head, Refused, SocketAddr};
 
     #[test]
     fn a_batch_s_datagrams_are_its_runs_cut_at_their_segment() {
-        let peer: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let peer: SocketAddr = crate::ok("127.0.0.1:9".parse());
         let mut batch = Batch::new();
         batch.push(peer, Ecn::Ect0, b"one");
         batch.bytes.extend_from_slice(b"aabbc");

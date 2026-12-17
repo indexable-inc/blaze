@@ -14,6 +14,7 @@ use blaze_build_script::guarded::{GuardedString, GuardedVec};
 use blaze_build_script::key::{CMode, RunLimits};
 use blaze_ids::ContentId;
 use blaze_own::{Alloc, cap};
+use crate::TestValue;
 use crate::guarded::{Scratch, guard};
 use blaze_spawn::{Executor, Files, MACHINE_V1, NoSandbox, Personality, SpawnAnswer, SpawnRefused, SpawnRequest, Status, Tool, Written};
 
@@ -33,15 +34,15 @@ const LIMITS: RunLimits = RunLimits { fuel: 1 << 26, memory: 16 << 20, out_dir_b
 pub(crate) fn shim(argv: &[&str], env_clear: bool, env_ops: &[(bool, &str, &str)], cwd: Option<&str>, stdin: &[u8], modes: [u8; 2]) -> Vec<u8> {
     let mut out = Vec::new();
     let put = |out: &mut Vec<u8>, bytes: &[u8]| {
-        out.extend_from_slice(&u32::try_from(bytes.len()).expect("shim field length").to_le_bytes());
+        out.extend_from_slice(&u32::try_from(bytes.len()).required("shim field length").to_le_bytes());
         out.extend_from_slice(bytes);
     };
-    out.extend_from_slice(&u32::try_from(argv.len()).expect("shim argument count").to_le_bytes());
+    out.extend_from_slice(&u32::try_from(argv.len()).required("shim argument count").to_le_bytes());
     for arg in argv {
         put(&mut out, arg.as_bytes());
     }
     out.push(u8::from(env_clear));
-    out.extend_from_slice(&u32::try_from(env_ops.len()).expect("shim environment operation count").to_le_bytes());
+    out.extend_from_slice(&u32::try_from(env_ops.len()).required("shim environment operation count").to_le_bytes());
     for (set, name, value) in env_ops {
         out.push(u8::from(*set));
         put(&mut out, name.as_bytes());
@@ -60,7 +61,7 @@ pub(crate) fn script(c_mode: CMode, spawner: Option<Arc<dyn Executor + Send + Sy
         tree: Tree::Mem { files: Arc::new(vec![("gen.pl".to_owned(), b"print \"ret\\n\";\n".to_vec())]), submodules: Arc::from([]), git: None },
         // The workspace's root package: its tree is served at `/workspace` (the model reads
         // `/workspace/gen.pl`).
-        root: crate::script_sandbox::ScriptRoot::member("").expect("the root package"),
+        root: crate::script_sandbox::ScriptRoot::member("").required("the root package"),
         env: vec![("OUT_DIR".to_owned(), "/out".to_owned())],
         target: "aarch64-apple-darwin".to_owned(),
         host: "aarch64-apple-darwin".to_owned(),
@@ -407,7 +408,7 @@ fn recorded_answers_a_second_time_without_the_inner_executor() {
     let alloc = blaze_own::testing::heap().alloc();
     let store = std::env::temp_dir().join(format!("blaze-spawn-records-test-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&store);
-    std::fs::create_dir_all(&store).expect("a temporary folder");
+    std::fs::create_dir_all(&store).required("a temporary folder");
     let (io, root) = native_world(&store).unwrap_or_else(|error| panic!("the records' world: {error}"));
     let records = DirStore::build_scripts(io.spawner(), io.boot().ok(), &root);
     let calls = AtomicU32::new(0);
@@ -479,7 +480,7 @@ fn defer(sandbox: &mut ScriptSandbox, argv: &[&str]) {
 fn record_of<'a>(sandbox: &ScriptSandbox) -> GuardedVec<'a, u8> using alloc: Alloc<'a> {
     let mut outputs = blaze_build_script::Outputs::new_in("/out", alloc);
     for (name, bytes) in sandbox.out_files() {
-        outputs.add_file(name, bytes, blaze_build_script::outputs::FileLimits { bytes: 1 << 20, files: 16 }, alloc).expect("a file of OUT_DIR");
+        outputs.add_file(name, bytes, blaze_build_script::outputs::FileLimits { bytes: 1 << 20, files: 16 }, alloc).required("a file of OUT_DIR");
     }
     crate::script::c_inputs(sandbox, &mut outputs, alloc);
     let mut bytes = GuardedVec::new();
@@ -523,7 +524,7 @@ fn a_deferred_compile_keeps_each_version_of_a_rewritten_source() {
     let outputs = blaze_build_script::outputs::OutputsRef::open(&record).unwrap_or_else(|e| panic!("{e:?}"));
     assert_eq!(outputs.c_request_states().collect::<Vec<_>>(), [0, 1, 1]);
     assert_eq!(outputs.c_state_count(), 2);
-    let snaps = |state| outputs.c_state(state).expect("the state").collect::<Vec<_>>();
+    let snaps = |state| outputs.c_state(state).required("the state").collect::<Vec<_>>();
     let a = blaze_build_script::outputs::snap_digest(X_A);
     assert_eq!(snaps(0), [("x.c", blaze_build_script::outputs::Snap::Held(a))]);
     assert_eq!(snaps(1), [("x.c", blaze_build_script::outputs::Snap::Final)], "B is the final file, not held twice");
@@ -645,7 +646,7 @@ fn spawn_probe_accepts_out_dir_subdir_and_refuses_escapes() {
             alloc: Alloc<'a>,
         ) -> Result<ProbeAnswer<'a>, GuardedString<'a>> {
             assert_eq!(probe.input_rels.len(), 1, "expected one probe input file");
-            let bytes = input_bytes(probe.input_rels[0].1.as_str()).expect("probe input staged in OUT_DIR");
+            let bytes = input_bytes(probe.input_rels[0].1.as_str()).required("probe input staged in OUT_DIR");
             assert_eq!(bytes, b"int main(void) { return 0; }\n");
             Ok(ProbeAnswer {
                 code: 0,
@@ -657,7 +658,7 @@ fn spawn_probe_accepts_out_dir_subdir_and_refuses_escapes() {
 
     let out_dir = "/target/debug/build/aws-lc-sys-0123456789abcdef/out";
     let host = "x86_64-unknown-linux-gnu";
-    let clang_pin = blaze_build_script::toolchain::clang_pin(blaze_pins::CLANG_JSON, host).expect("linux x64 clang pin");
+    let clang_pin = blaze_build_script::toolchain::clang_pin(blaze_pins::CLANG_JSON, host).required("linux x64 clang pin");
     let shared = blaze_own::testing::heap().shared();
     let answerer: OwnArc<dyn ProbeAnswerer + Send + Sync, SharedAlloc<'static>> = OwnArc::new_in(StubProbeAnswerer, shared);
     let records: OwnArc<dyn CProbeStore, SharedAlloc<'static>> = OwnArc::new_in(MemCProbeStore::new_in(shared), shared);
@@ -675,7 +676,7 @@ fn spawn_probe_accepts_out_dir_subdir_and_refuses_escapes() {
     let script = Arc::new(Script {
         package: "aws-lc-sys 0.45.0".to_owned(),
         tree: Tree::Mem { files: Arc::new(Vec::new()), submodules: Arc::from([]), git: None },
-        root: crate::script_sandbox::ScriptRoot::member("").expect("root package"),
+        root: crate::script_sandbox::ScriptRoot::member("").required("root package"),
         env: vec![("OUT_DIR".to_owned(), out_dir.to_owned())],
         target: host.to_owned(),
         host: host.to_owned(),

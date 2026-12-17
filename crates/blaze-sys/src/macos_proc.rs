@@ -1069,7 +1069,15 @@ pub fn kill_pid(pid: i32, sig: i32) -> Result<(), Errno> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        CpuCoreTicks, Errno, MachTimebase, RawKinfoProc, RawMachTimebaseInfo, RawProcBsdInfo,
+        RawProcTaskInfo, RawProcVnodePathInfo, RawRusageInfoV4, RawTimeval, RawVmStatistics64Rev1,
+        RawVnodeInfoPath, RawXswUsage, align_of, boot_time_secs, count_all_pids, cpu_core_ticks,
+        kill_pid, list_all_pids, load_average, mach_timebase, offset_of, proc_args2, proc_args2_len,
+        proc_bsd_info, proc_cwd, proc_exe_path, proc_kinfo_basic, proc_rusage_v4, proc_task_info,
+        size_of, ticks_to_ns, vm_mem_info,
+    };
+    use crate::test_support::ok;
 
     #[test]
     fn struct_layouts_match_macos_sdk() {
@@ -1119,25 +1127,25 @@ mod tests {
 
     #[test]
     fn cpu_core_ticks_reads_live_cores() {
-        let total = cpu_core_ticks(&mut []).expect("query cpu count");
+        let total = ok(cpu_core_ticks(&mut []));
         assert!(total > 0, "expected at least 1 CPU core");
 
         let mut buf = vec![CpuCoreTicks::default(); total];
-        let got = cpu_core_ticks(&mut buf).expect("read per-core ticks");
+        let got = ok(cpu_core_ticks(&mut buf));
         assert_eq!(got, total);
         let any_nonzero = buf.iter().any(|c| c.user > 0 || c.system > 0 || c.idle > 0);
         assert!(any_nonzero, "expected nonzero tick counters across cores: {buf:?}");
 
         // Truncated output slice still returns total_cpus and populates prefix.
         let mut small = [CpuCoreTicks::default(); 1];
-        let got_small = cpu_core_ticks(&mut small).expect("read truncated core ticks");
+        let got_small = ok(cpu_core_ticks(&mut small));
         assert_eq!(got_small, total);
         assert!(small[0].user > 0 || small[0].system > 0 || small[0].idle > 0);
     }
 
     #[test]
     fn vm_mem_info_reads_live_host_memory() {
-        let mem = vm_mem_info().expect("read vm_mem_info");
+        let mem = ok(vm_mem_info());
         assert!(mem.total_bytes >= 512 * 1024 * 1024, "unexpected total_bytes: {}", mem.total_bytes);
         assert!(mem.page_size == 4096 || mem.page_size == 16384, "unexpected page_size: {}", mem.page_size);
         assert!(mem.wired_bytes > 0, "expected nonzero wired_bytes");
@@ -1147,11 +1155,11 @@ mod tests {
 
     #[test]
     fn boot_time_and_load_average_answer() {
-        let boot = boot_time_secs().expect("read boot_time_secs");
+        let boot = ok(boot_time_secs());
         // After 2020-01-01T00:00:00Z.
         assert!(boot > 1_577_836_800, "unexpected boot_time_secs: {boot}");
 
-        let load = load_average().expect("read load_average");
+        let load = ok(load_average());
         for v in load {
             assert!(v.is_finite() && v >= 0.0, "unexpected load average: {load:?}");
         }
@@ -1159,7 +1167,7 @@ mod tests {
 
     #[test]
     fn mach_timebase_and_ticks_to_ns() {
-        let tb = mach_timebase().expect("read mach_timebase");
+        let tb = ok(mach_timebase());
         assert!(tb.numer > 0 && tb.denom > 0, "invalid timebase: {tb:?}");
 
         assert_eq!(ticks_to_ns(0, tb), 0);
@@ -1171,23 +1179,23 @@ mod tests {
 
     #[test]
     fn list_all_pids_contains_self() {
-        let self_pid = i32::try_from(std::process::id()).unwrap();
-        let est = count_all_pids().expect("count_all_pids");
+        let self_pid = ok(i32::try_from(std::process::id()));
+        let est = ok(count_all_pids());
         assert!(est > 0, "expected nonzero process count");
 
         let mut pids = vec![0i32; est.saturating_add(128)];
-        let n = list_all_pids(&mut pids).expect("list_all_pids");
+        let n = ok(list_all_pids(&mut pids));
         assert!(n > 0 && n <= pids.len());
         assert!(pids[..n].contains(&self_pid), "expected self pid {self_pid} in {n} listed pids");
-        assert_eq!(list_all_pids(&mut []).expect("empty list_all_pids"), 0);
+        assert_eq!(ok(list_all_pids(&mut [])), 0);
     }
 
     #[test]
     fn proc_bsd_task_rusage_exe_cwd_args2_on_self() {
-        let self_pid = i32::try_from(std::process::id()).unwrap();
+        let self_pid = ok(i32::try_from(std::process::id()));
 
         // proc_bsd_info
-        let bsd = proc_bsd_info(self_pid).expect("proc_bsd_info(self)");
+        let bsd = ok(proc_bsd_info(self_pid));
         assert_eq!(bsd.pid, u32::from_ne_bytes(self_pid.to_ne_bytes()));
         assert!(bsd.start_time_secs > 1_577_836_800);
         assert!(!bsd.name_bytes().is_empty(), "expected non-empty process name");
@@ -1199,20 +1207,20 @@ mod tests {
         assert_eq!(fallback.name_bytes(), b"fallback_comm");
 
         // proc_task_info
-        let task = proc_task_info(self_pid).expect("proc_task_info(self)");
+        let task = ok(proc_task_info(self_pid));
         assert!(task.resident_size > 0, "expected nonzero resident_size");
         assert!(task.threads >= 1, "expected at least 1 thread");
 
         // proc_rusage_v4
-        let ru = proc_rusage_v4(self_pid).expect("proc_rusage_v4(self)");
+        let ru = ok(proc_rusage_v4(self_pid));
         assert!(ru.phys_footprint > 0, "expected nonzero phys_footprint");
         assert!(ru.user_time > 0 || ru.system_time > 0, "expected nonzero CPU time: {ru:?}");
 
         // proc_exe_path
         let mut exe_buf = [0u8; 4096];
-        let exe_len = proc_exe_path(self_pid, &mut exe_buf).expect("proc_exe_path(self)");
+        let exe_len = ok(proc_exe_path(self_pid, &mut exe_buf));
         assert!(exe_len > 0);
-        let exe = core::str::from_utf8(&exe_buf[..exe_len]).expect("UTF-8 exe path");
+        let exe = ok(core::str::from_utf8(&exe_buf[..exe_len]));
         assert!(exe.starts_with('/'), "expected absolute exe path, got {exe:?}");
         assert_eq!(proc_exe_path(self_pid, &mut []), Err(Errno::NoMem));
         let mut oversized = [0xff; 4097];
@@ -1222,9 +1230,9 @@ mod tests {
 
         // proc_cwd
         let mut cwd_buf = [0u8; 1024];
-        let cwd_len = proc_cwd(self_pid, &mut cwd_buf).expect("proc_cwd(self)");
+        let cwd_len = ok(proc_cwd(self_pid, &mut cwd_buf));
         assert!(cwd_len > 0);
-        let cwd = core::str::from_utf8(&cwd_buf[..cwd_len]).expect("UTF-8 cwd");
+        let cwd = ok(core::str::from_utf8(&cwd_buf[..cwd_len]));
         assert!(cwd.starts_with('/'), "expected absolute cwd, got {cwd:?}");
         let mut tiny = [0u8; 1];
         if cwd_len > 1 {
@@ -1232,10 +1240,10 @@ mod tests {
         }
 
         // proc_args2_len & proc_args2
-        let needed = proc_args2_len(self_pid).expect("proc_args2_len(self)");
+        let needed = ok(proc_args2_len(self_pid));
         assert!(needed >= size_of::<i32>(), "expected args2 len >= 4, got {needed}");
         let mut args_buf = vec![0u8; needed.max(8192)];
-        let got = proc_args2(self_pid, &mut args_buf).expect("proc_args2(self)");
+        let got = ok(proc_args2(self_pid, &mut args_buf));
         assert!(got >= size_of::<i32>(), "expected args2 bytes >= 4, got {got}");
         let argc = i32::from_ne_bytes([args_buf[0], args_buf[1], args_buf[2], args_buf[3]]);
         assert!(argc >= 1, "expected argc >= 1, got {argc}");
@@ -1250,7 +1258,7 @@ mod tests {
         assert_eq!(kill_pid(-1, 0), Err(Errno::Inval));
         assert_eq!(kill_pid(i32::MIN, 0), Err(Errno::Inval));
         // Signal 0 checks permission and process existence without sending a signal.
-        let self_pid = i32::try_from(std::process::id()).unwrap();
+        let self_pid = ok(i32::try_from(std::process::id()));
         assert_eq!(kill_pid(self_pid, 0), Ok(()));
     }
 
@@ -1259,14 +1267,14 @@ mod tests {
         assert_eq!(proc_kinfo_basic(0), Err(Errno::Inval));
         assert_eq!(proc_kinfo_basic(-1), Err(Errno::Inval));
 
-        let launchd = proc_kinfo_basic(1).expect("proc_kinfo_basic(1) without root");
+        let launchd = ok(proc_kinfo_basic(1));
         assert_eq!(launchd.pid, 1);
         assert_eq!(launchd.ppid, 0);
         assert_eq!(launchd.name_bytes(), b"launchd");
 
-        let self_pid = i32::try_from(std::process::id()).unwrap();
-        let kinfo = proc_kinfo_basic(self_pid).expect("proc_kinfo_basic(self)");
-        let bsd = proc_bsd_info(self_pid).expect("proc_bsd_info(self)");
+        let self_pid = ok(i32::try_from(std::process::id()));
+        let kinfo = ok(proc_kinfo_basic(self_pid));
+        let bsd = ok(proc_bsd_info(self_pid));
         assert_eq!(kinfo.pid, bsd.pid);
         assert_eq!(kinfo.ppid, bsd.ppid);
         assert_eq!(kinfo.start_time_secs, bsd.start_time_secs);

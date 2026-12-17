@@ -1029,7 +1029,7 @@ pub fn pipe(buffer_size: u32) -> Result<(OwnedHandle, OwnedHandle), WinError> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{GUID, Handle, UNBUILT, WinError, foundation, list};
 
     #[test]
     fn list_rejects_misaligned_records_before_querying_the_handle() {

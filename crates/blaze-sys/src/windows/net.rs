@@ -606,7 +606,7 @@ pub fn wsa_startup() -> Result<WSADATA, WinError> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{GUID, SIO_GET_EXTENSION_FUNCTION_POINTER, WSAID_CONNECTEX};
 
     #[test]
     fn connect_ex_s_id_is_mswsock_h_s() {

@@ -1224,7 +1224,16 @@ impl core::fmt::Debug for Hqc128KeyPair {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        DS_KEY, DS_REJ, GF_ALPHA, HQC128_CT_LEN, HQC128_ENCAPS_SEED_LEN, HQC128_KEYGEN_SEED_LEN,
+        HQC128_PK_LEN, HQC128_SK_LEN, Hqc128Ciphertext, Hqc128KeyPair, Hqc128PublicKey,
+        Hqc128SecretKey, HqcError, PARAM_DELTA, PARAM_K, PARAM_N, PARAM_N1, PARAM_N_U16,
+        PARAM_OMEGA, PARAM_OMEGA_R, RS_GEN, SALT_SIZE, SEED_SIZE, SIGMA_SIZE, Shake256,
+        TOP_BYTE_MASK, VEC_N_SIZE_BYTES, code_decode, ct_bit64, expand_xy, gf_inv, gf_mul,
+        gf_mul_const, gf_pow_const, hash_shared_secret, hqc128_decaps, poly_from_bytes,
+        poly_from_sparse, poly_mul_sparse_ct, poly_to_bytes, read_array, rm_decode_384,
+        rm_encode_128, rs_decode, rs_encode, rs_syndromes, sample_fixed_weight,
+    };
     use crate::sha3::shake256;
 
     #[test]
@@ -1492,11 +1501,11 @@ mod tests {
             }
 
             let kp = Hqc128KeyPair::generate(&keygen_seed);
-            let pk = Hqc128PublicKey::from_bytes(kp.public_key().as_bytes()).expect("valid pk");
-            let sk = Hqc128SecretKey::from_bytes(kp.secret_key().as_bytes()).expect("valid sk");
+            let pk = crate::ok(Hqc128PublicKey::from_bytes(kp.public_key().as_bytes()), "valid pk");
+            let sk = crate::ok(Hqc128SecretKey::from_bytes(kp.secret_key().as_bytes()), "valid sk");
 
             let (ct, ss_enc) = pk.encapsulate(&encaps_seed);
-            let ct_rt = Hqc128Ciphertext::from_bytes(ct.as_bytes()).expect("valid ct");
+            let ct_rt = crate::ok(Hqc128Ciphertext::from_bytes(ct.as_bytes()), "valid ct");
             let ss_dec = sk.decapsulate(&ct_rt);
             assert_eq!(ss_enc, ss_dec, "KEM roundtrip mismatch on trial {trial}");
 
@@ -1561,7 +1570,7 @@ mod tests {
         for (idx, &offset) in flip_offsets.iter().enumerate() {
             let mut bad_bytes = *ct.as_bytes();
             bad_bytes[offset] ^= 0x01;
-            let bad_ct = Hqc128Ciphertext::from_bytes(&bad_bytes).expect("canonical bad ct");
+            let bad_ct = crate::ok(Hqc128Ciphertext::from_bytes(&bad_bytes), "canonical bad ct");
 
             let ss_rej_1 = kp.secret_key().decapsulate(&bad_ct);
             let ss_rej_2 = kp.secret_key().decapsulate(&bad_ct);
@@ -1602,7 +1611,7 @@ mod tests {
         let mut perturbed_bytes = *ct.as_bytes();
         perturbed_bytes[VEC_N_SIZE_BYTES] ^= 0x01;
         let perturbed_ct =
-            Hqc128Ciphertext::from_bytes(&perturbed_bytes).expect("canonical perturbed ct");
+            crate::ok(Hqc128Ciphertext::from_bytes(&perturbed_bytes), "canonical perturbed ct");
 
         let u_bytes = read_array::<VEC_N_SIZE_BYTES>(&perturbed_bytes, 0);
         let v_bytes = read_array::<VEC_N_SIZE_BYTES>(&perturbed_bytes, VEC_N_SIZE_BYTES);

@@ -448,10 +448,10 @@ fn invisible_delimiters_and_lifetime_names_still_need_source_tokens() {
     let arena = blaze_own::testing::arena();
     let ctx = crate::Ctx::root(crate::Edition::E2021);
     let mut expansion = Expansion::new_in(alloc);
-    expansion.tokens.open(Delim::Invisible, ctx).unwrap();
-    expansion.tokens.punct('\'', Spacing::Joint, ctx).unwrap();
-    expansion.tokens.ident("a", ctx).unwrap();
-    expansion.tokens.close(Delim::Invisible, ctx).unwrap();
+    crate::ok(expansion.tokens.open(Delim::Invisible, ctx));
+    crate::ok(expansion.tokens.punct('\'', Spacing::Joint, ctx));
+    crate::ok(expansion.tokens.ident("a", ctx));
+    crate::ok(expansion.tokens.close(Delim::Invisible, ctx));
     let made = TokenOrigin::Made(crate::Transparency::Transparent);
     for _ in 0..4 {
         expansion.origins.push(made);
@@ -461,8 +461,8 @@ fn invisible_delimiters_and_lifetime_names_still_need_source_tokens() {
     let short = OriginMaps { input: Some(&[0, 0]), ..OriginMaps::NONE };
     for at in [0, 2, 3] {
         expansion.origins[at] = TokenOrigin::Input(1);
-        let bytes = expansion.write_record(arena, &maps).unwrap();
-        assert_eq!(Expansion::read_record_with_maps(&bytes, alloc, &maps).unwrap(), expansion);
+        let bytes = crate::ok(expansion.write_record(arena, &maps));
+        assert_eq!(crate::ok(Expansion::read_record_with_maps(&bytes, alloc, &maps)), expansion);
         for invalid in [&short, &OriginMaps::NONE] {
             assert!(expansion.write_record(arena, invalid).is_err());
             assert!(Expansion::read_record_with_maps(&bytes, alloc, invalid).is_err());
@@ -477,18 +477,18 @@ fn source_indexes_are_bounded_and_exact_when_mapped() {
     let alloc = blaze_own::testing::heap().alloc();
     let arena = blaze_own::testing::arena();
     let mut expansion = Expansion::new_in(alloc);
-    expansion.tokens.ident("x", crate::Ctx::root(crate::Edition::E2021)).unwrap();
+    crate::ok(expansion.tokens.ident("x", crate::Ctx::root(crate::Edition::E2021)));
     expansion.origins.push(TokenOrigin::Input(1));
     let plain = OriginMaps { input: Some(&[0, 1, 2]), ..OriginMaps::NONE };
     let joined = OriginMaps { input: Some(&[0, 0, 1]), ..OriginMaps::NONE };
-    let bytes = expansion.write_record(arena, &plain).unwrap();
-    assert_eq!(Expansion::read_record_with_maps(&bytes, alloc, &plain).unwrap(), expansion);
+    let bytes = crate::ok(expansion.write_record(arena, &plain));
+    assert_eq!(crate::ok(Expansion::read_record_with_maps(&bytes, alloc, &plain)), expansion);
     assert!(Expansion::read_record_with_maps(&bytes, alloc, &joined).is_err());
     let invalid = OriginMaps { input: Some(&[0, 2, 3]), ..OriginMaps::NONE };
     assert!(expansion.write_record(arena, &invalid).is_err());
     let end = OriginMaps { input: Some(&[0, 1, 1]), ..OriginMaps::NONE };
     assert!(expansion.write_record(arena, &end).is_err());
     expansion.origins[0] = TokenOrigin::Input(0);
-    let record = crate::expansion_tokens(&bytes).unwrap();
+    let record = crate::ok(crate::expansion_tokens(&bytes));
     assert!(verify_projection(&expansion, record, None).is_err());
 }

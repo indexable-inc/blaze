@@ -147,7 +147,10 @@ pub fn poll(fds: &mut [PollFd], timeout: Option<Timespec>) -> Result<usize, Errn
 // ---- kqueue (macOS) ----
 
 #[cfg(target_os = "macos")]
-pub use kq::*;
+pub use kq::{
+    Filter, Kevent, KeventFlags, KeventFlagsDomain, NoteFlags, NoteFlagsDomain, kevent,
+    kevent_uninit, kqueue,
+};
 
 /// `kqueue` and `kevent` (sys/event.h): macOS's event queue.
 #[cfg(target_os = "macos")]
@@ -384,7 +387,7 @@ mod kq {
         /// An empty kqueue looked at with no wait writes no event into uninitialized room.
         #[test]
         fn an_empty_queue_fills_nothing() {
-            let kq = kqueue().unwrap();
+            let kq = crate::test_support::ok(kqueue());
             let mut room = [const { MaybeUninit::<Kevent>::uninit() }; 4];
             assert_eq!(kevent_uninit(kq.fd(), &[], &mut room, Some(Timespec::ZERO)).map(|it| it.len()), Ok(0));
         }

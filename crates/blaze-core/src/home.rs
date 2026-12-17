@@ -283,7 +283,9 @@ mod os {
 mod tests {
     use core::cell::Cell;
 
-    use super::*;
+    use super::{NoHome, NoRecord, OsString, PathBuf, decide};
+    #[cfg(any(unix, windows))]
+    use super::record;
 
     fn env(pairs: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<OsString> {
         move |name: &str| pairs.iter().find(|(key, _)| *key == name).map(|(_, value)| OsString::from(*value))
@@ -351,7 +353,10 @@ mod tests {
     #[cfg(any(unix, windows))]
     #[test]
     fn the_systems_record_of_this_user_is_a_directory_that_is_there() {
-        let home = record().expect("the user the tests run as has a home in the system's record");
+        let home = match record() {
+            Ok(home) => home,
+            Err(error) => panic!("the user the tests run as has a home in the system's record: {error:?}"),
+        };
         assert!(home.is_absolute(), "{}", home.display());
         assert!(home.is_dir(), "{} is not a directory", home.display());
         // And it is what `user` answers when no variable does.

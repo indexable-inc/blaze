@@ -194,7 +194,7 @@ impl fmt::Display for Said {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Exit, said};
 
     #[test]
     fn every_exit_code_round_trips_and_stays_below_signal_deaths() {

@@ -266,7 +266,9 @@ pub(crate) fn a_reaped_child_is_reported(
 mod theorems {
     use blaze_sim::{Broke, Config, check};
 
-    use super::*;
+    use super::{
+        Deadline, Duration, Life, ReapPlant, WaitError, Waited, a_reaped_child_is_reported, reaps, run,
+    };
 
     /// The theorem's function holds where it is run, on drawn lives, exits, choices and
     /// deadlines, and the draws reach each way a reap ends.

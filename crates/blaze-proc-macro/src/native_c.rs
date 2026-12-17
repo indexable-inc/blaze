@@ -947,6 +947,7 @@ pub(super) fn replace_all<'a>(text: &str, from: &str, to: &str) -> Guarded<'a, C
 
 #[cfg(test)]
 mod tests {
+    use crate::TestValue as _;
     use super::{Depfile, Jobs, Laid, PATH_MOST, join, jobs_of, laid_of, lang_flags, preprocessed_stem, push_linux_sysroot_flags};
     use blaze_build_script::c_tasks::Lang;
     use blaze_build_script::toolchain::Sysroot;
@@ -958,37 +959,37 @@ mod tests {
         use std::fs;
 
         let root = std::env::temp_dir().join(format!("blaze-c-area-{}", std::process::id()));
-        fs::create_dir(&root).unwrap();
-        let root = root.canonicalize().unwrap();
-        let mut area = super::FileArea { folder: root.to_str().unwrap() };
-        let file = area.put(b"object").unwrap();
+        fs::create_dir(&root).required("create area");
+        let root = root.canonicalize().required("canonical area");
+        let mut area = super::FileArea { folder: root.to_str().required("UTF-8 area") };
+        let file = area.put(b"object").required("store object");
         let path = &root.join(blaze_hex::Hex(&file.sha256).to_string());
         let alloc = blaze_own::testing::heap().alloc();
         let mut bytes = super::guard(super::CapVec::new(), alloc);
         with alloc = alloc {
-            area.read(file, &mut bytes.0).unwrap();
+            area.read(file, &mut bytes.0).required("read object");
             assert_eq!(bytes.0.as_slice(), b"object");
-            fs::write(path, b"broken").unwrap();
+            fs::write(path, b"broken").required("corrupt object");
             assert!(!area.has(file));
             assert!(area.read(file, &mut bytes.0).is_err());
-            assert_eq!(area.put(b"object").unwrap(), file);
+            assert_eq!(area.put(b"object").required("repair object"), file);
             assert!(area.has(file));
-            fs::remove_file(path).unwrap();
+            fs::remove_file(path).required("remove object");
             #[cfg(unix)]
             {
                 let target = root.join("target");
-                fs::write(&target, b"object").unwrap();
-                std::os::unix::fs::symlink(&target, path).unwrap();
+                fs::write(&target, b"object").required("write link target");
+                std::os::unix::fs::symlink(&target, path).required("link object");
                 assert!(!area.has(file));
                 assert!(area.read(file, &mut bytes.0).is_err());
-                fs::remove_file(path).unwrap();
-                fs::remove_file(target).unwrap();
+                fs::remove_file(path).required("remove link");
+                fs::remove_file(target).required("remove target");
             }
         }
-        fs::create_dir(path).unwrap();
+        fs::create_dir(path).required("create conflicting directory");
         assert!(area.put(b"object").is_err());
-        fs::remove_dir(path).unwrap();
-        fs::remove_dir(root).expect("rename failure must not leak a .part file");
+        fs::remove_dir(path).required("remove conflicting directory");
+        fs::remove_dir(root).required("rename failure must not leak a .part file");
     }
 
     #[test]
@@ -997,36 +998,36 @@ mod tests {
         use std::fs;
 
         let root = std::env::temp_dir().join(format!("blaze-c-search-{}", std::process::id()));
-        fs::create_dir(&root).unwrap();
-        let root = root.canonicalize().unwrap();
-        let host = root.to_str().unwrap();
-        let (_io, fs_root) = crate::record::native_fs_root_for_test(&root).unwrap();
+        fs::create_dir(&root).required("create search root");
+        let root = root.canonicalize().required("canonical search root");
+        let host = root.to_str().required("UTF-8 root");
+        let (_io, fs_root) = crate::record::native_fs_root_for_test(&root).required("native filesystem root");
         let alloc = blaze_own::testing::heap().alloc();
-        let listing = || DiskFacts::new(&fs_root, alloc).listing(host).unwrap().unwrap();
+        let listing = || DiskFacts::new(&fs_root, alloc).listing(host).required("read listing").required("directory exists");
         let empty = listing();
         let header = root.join("target/.git/.blaze/.blaze-tmp/.file.h");
-        fs::create_dir_all(header.parent().unwrap()).unwrap();
+        fs::create_dir_all(header.parent().required("header parent")).required("create header directories");
         let folders = listing();
         assert_ne!(empty, folders);
-        fs::write(&header, b"old").unwrap();
+        fs::write(&header, b"old").required("write header");
         let named = listing();
         assert_ne!(named, folders);
-        let file = || DiskFacts::new(&fs_root, alloc).file(header.to_str().unwrap());
-        let old = file().unwrap().unwrap();
-        fs::write(&header, b"new").unwrap();
+        let file = || DiskFacts::new(&fs_root, alloc).file(header.to_str().required("UTF-8 header path"));
+        let old = file().required("read header").required("header exists");
+        fs::write(&header, b"new").required("rewrite header");
         assert_eq!(named, listing());
-        assert_ne!(old, file().unwrap().unwrap());
-        fs::remove_file(&header).unwrap();
-        fs::create_dir(&header).unwrap();
+        assert_ne!(old, file().required("read header").required("header exists"));
+        fs::remove_file(&header).required("remove header");
+        fs::create_dir(&header).required("create directory");
         assert_ne!(named, listing());
         #[cfg(unix)]
         {
-            fs::remove_dir(&header).unwrap();
-            std::os::unix::fs::symlink(&root, &header).unwrap();
+            fs::remove_dir(&header).required("remove directory");
+            std::os::unix::fs::symlink(&root, &header).required("link root");
             assert!(file().is_err());
             assert!(DiskFacts::new(&fs_root, alloc).listing(host).is_err());
         }
-        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(root).required("remove test tree");
     }
 
     /// CI run 46051980331: on Linux a `.S` (psm's `.s` under `-xassembler-with-cpp`, ring's,
@@ -1064,10 +1065,10 @@ mod tests {
         let text = b"/t/a.o: /p/src/a.c /p/include/h.h \\\n  /sdk/usr/include/stdio.h\n";
         let mut seen = std::vec::Vec::new();
         Depfile.paths(text, &mut |word| {
-            seen.push(core::str::from_utf8(word).expect("text").to_owned());
+            seen.push(core::str::from_utf8(word).required("text").to_owned());
             Ok(())
         })
-        .expect("parses");
+        .required("parses");
         assert_eq!(seen, ["/p/src/a.c", "/p/include/h.h", "/sdk/usr/include/stdio.h"]);
         // An escaped space is refused by its byte, never split or guessed.
         assert!(Depfile.paths(b"/t/a.o: /p/a\\ b.h\n", &mut |_| Ok(())).is_err());

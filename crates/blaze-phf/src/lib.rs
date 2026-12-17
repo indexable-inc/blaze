@@ -525,7 +525,10 @@ macro_rules! name_phf_table {
 mod tests {
     use core::mem::replace;
 
-    use super::*;
+    use super::{
+        EMPTY, Phf, buckets, bytes_eq, hash, name_hash, name_hash_finish, name_hash_start,
+        name_hash_word, slots,
+    };
 
     const KEYWORDS: &[&str] = &[
         "as", "async", "await", "box", "break", "const", "continue", "crate", "do", "dyn", "else",
@@ -546,7 +549,9 @@ mod tests {
         for (at, key) in table.keys().iter().enumerate() {
             assert_eq!(table.get(key), Some(at), "{key:?}");
             assert_eq!(table.index_const(key.as_bytes()), Some(at), "{key:?}");
-            let slot = table.slots.iter().position(|&it| usize::from(it) == at).expect("placed");
+            let Some(slot) = table.slots.iter().position(|&it| usize::from(it) == at) else {
+                panic!("no slot for {key:?}");
+            };
             assert!(!replace(&mut seen[slot], true), "two keys in slot {slot}");
         }
         assert_eq!(table.slots.iter().filter(|&&it| it != EMPTY).count(), table.keys().len());
@@ -595,12 +600,18 @@ mod tests {
             let mut bytes = [b'_'; 41];
             let len = name.len();
             bytes[..len].copy_from_slice(name.as_bytes());
-            check_other(&table, core::str::from_utf8(&bytes[..=len]).expect("ASCII suffix"));
+            let Ok(suffixed) = core::str::from_utf8(&bytes[..=len]) else {
+                panic!("invalid UTF-8 after appending an ASCII suffix to {name:?}");
+            };
+            check_other(&table, suffixed);
             check_other(&table, &name[..len - 1]);
             for byte in &mut bytes[..len] {
                 *byte = (*byte).to_ascii_uppercase();
             }
-            check_other(&table, core::str::from_utf8(&bytes[..len]).expect("ASCII uppercase"));
+            let Ok(uppercase) = core::str::from_utf8(&bytes[..len]) else {
+                panic!("invalid UTF-8 after uppercasing {name:?}");
+            };
+            check_other(&table, uppercase);
         }
     }
 
@@ -667,12 +678,12 @@ mod tests {
     fn value_hash_as_written(bytes: &[u8]) -> u64 {
         const K: u64 = 0xf135_7aea_2e62_a9c5;
         let step = |h: u64, word: u64| (h ^ word).wrapping_mul(K).rotate_left(26);
-        let mut h = u64::try_from(bytes.len()).expect("length fits u64").wrapping_mul(K);
-        let mut words = bytes.chunks_exact(8);
-        for word in &mut words {
-            h = step(h, u64::from_le_bytes(word.try_into().expect("8 bytes")));
+        let Ok(len) = u64::try_from(bytes.len()) else { panic!("length exceeds u64") };
+        let mut h = len.wrapping_mul(K);
+        let (words, rest) = bytes.as_chunks::<8>();
+        for &word in words {
+            h = step(h, u64::from_le_bytes(word));
         }
-        let rest = words.remainder();
         if !rest.is_empty() {
             let mut last = [0u8; 8];
             last[..rest.len()].copy_from_slice(rest);

@@ -1778,27 +1778,27 @@ mod tests {
         assert_eq!(sk.derive_public_key(), pk);
 
         // Wire round-trip.
-        let pk_rt = MlDsa65PublicKey::from_bytes(pk.as_bytes()).expect("pk round-trip");
-        let sk_rt = MlDsa65SecretKey::from_bytes(sk.as_bytes()).expect("sk round-trip");
+        let pk_rt = crate::ok(MlDsa65PublicKey::from_bytes(pk.as_bytes()), "pk round-trip");
+        let sk_rt = crate::ok(MlDsa65SecretKey::from_bytes(sk.as_bytes()), "sk round-trip");
         assert_eq!(pk_rt, pk);
 
         // Internal deterministic + hedged modes.
         let msg = b"blaze fips 204 ml-dsa-65 verification message";
         let det_rnd = [0u8; 32];
         let hedged_rnd = [0x99u8; 32];
-        let sig_det1 = ml_dsa_65_sign_internal(&sk_rt, msg, &det_rnd).expect("det sign 1");
-        let sig_det2 = ml_dsa_65_sign_internal(&sk_rt, msg, &det_rnd).expect("det sign 2");
+        let sig_det1 = crate::ok(ml_dsa_65_sign_internal(&sk_rt, msg, &det_rnd), "det sign 1");
+        let sig_det2 = crate::ok(ml_dsa_65_sign_internal(&sk_rt, msg, &det_rnd), "det sign 2");
         assert_eq!(sig_det1, sig_det2);
         assert_eq!(sig_det1.as_bytes().len(), ML_DSA_65_SIG_LEN);
         assert_eq!(ml_dsa_65_verify_internal(&pk_rt, msg, &sig_det1), Ok(()));
 
-        let sig_hedged = ml_dsa_65_sign_internal(&sk_rt, msg, &hedged_rnd).expect("hedged sign");
+        let sig_hedged = crate::ok(ml_dsa_65_sign_internal(&sk_rt, msg, &hedged_rnd), "hedged sign");
         assert_ne!(sig_hedged, sig_det1);
         assert_eq!(ml_dsa_65_verify_internal(&pk_rt, msg, &sig_hedged), Ok(()));
 
         // Pure FIPS 204 domain-separated sign/verify with context.
         let ctx = b"blaze-tlog-v1";
-        let sig = ml_dsa_65_sign(&sk, msg, ctx, &det_rnd).expect("pure sign");
+        let sig = crate::ok(ml_dsa_65_sign(&sk, msg, ctx, &det_rnd), "pure sign");
         assert_eq!(ml_dsa_65_verify(&pk, msg, ctx, &sig), Ok(()));
 
         // Wrong context rejected.
@@ -1833,7 +1833,7 @@ mod tests {
         // 1-bit tamper on public key rejected.
         let mut bad_pk_bytes = *pk.as_bytes();
         bad_pk_bytes[40] ^= 0x01;
-        let bad_pk = MlDsa65PublicKey::from_bytes(&bad_pk_bytes).expect("pk len");
+        let bad_pk = crate::ok(MlDsa65PublicKey::from_bytes(&bad_pk_bytes), "pk len");
         assert_eq!(
             ml_dsa_65_verify(&bad_pk, msg, ctx, &sig),
             Err(MlDsaError::VerificationFailed)

@@ -103,6 +103,7 @@ pub(super) mod tests {
     use core::sync::atomic::{AtomicU32, Ordering};
 
     use blaze_expand::ProcLimit;
+    use crate::TestValue as _;
     use crate::vfs::{Open, ROOT_FD, System};
 
     use super::super::{Files, Package, Sandbox, ScriptRoot};
@@ -127,8 +128,8 @@ pub(super) mod tests {
             ("crates/sibling/x.json", "sibling"),
         ] {
             let at = ws.join(path);
-            std::fs::create_dir_all(at.parent().expect("a file has a folder")).expect("a temporary folder");
-            std::fs::write(&at, bytes).expect("a temporary file");
+            std::fs::create_dir_all(at.parent().required("a file has a folder")).required("a temporary folder");
+            std::fs::write(&at, bytes).required("a temporary file");
         }
         ws
     }

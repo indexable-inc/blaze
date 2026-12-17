@@ -8,7 +8,7 @@ use core::iter::Peekable;
 use crate::span::{BytePos, Span};
 
 use crate::comment::{CharClasses, FindUncommented, FullCodeCharKind, find_comment_end, rewrite_comment};
-use crate::config::lists::*;
+use crate::config::lists::{DefinitiveListTactic, ListTactic, SeparatorPlace, SeparatorTactic};
 use crate::config::{Config, IndentStyle};
 use crate::rewrite::{ExceedsMaxWidthError, RewriteContext, RewriteError, RewriteResult};
 use crate::shape::{Indent, Shape};
@@ -346,7 +346,7 @@ where
             result.push_str(&comment);
 
             if !inner_item.is_empty() {
-                use DefinitiveListTactic::*;
+                use DefinitiveListTactic::{Mixed, SpecialMacro, Vertical};
                 if matches!(tactic, Vertical | Mixed | SpecialMacro(_)) {
                     // We cannot keep pre-comments on the same line if the comment is normalized.
                     let keep_comment = if formatting.config.normalize_comments()

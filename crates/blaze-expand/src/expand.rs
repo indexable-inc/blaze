@@ -549,7 +549,7 @@ mod edition_policy_tests {
             alloc: Alloc<'a>,
         ) -> Result<Produced<'a>, HostError> {
             self.ran.set(true);
-            let tokens = lex("Made", SITE.edition, alloc).expect("proc output");
+            let tokens = crate::ok(lex("Made", SITE.edition, alloc));
             with alloc = alloc {
                 let mut origins = GuardedVec::empty();
                 origins.push(TokenOrigin::Made(Transparency::Transparent));
@@ -572,12 +572,12 @@ mod edition_policy_tests {
     #[test]
     fn rust_2024_macros_expand_only_for_legacy_callers_even_when_already_prepared() {
         let alloc = heap().alloc();
-        let rules = || lex("() => { Made }", SITE.edition, alloc).expect("rules");
+        let rules = || crate::ok(lex("() => { Made }", SITE.edition, alloc));
         let proc_def = |kind| {
-            MacroDefinition::proc_macro(at().site.krate, kind, "make", &[], at(), alloc).expect("proc")
+            crate::ok(MacroDefinition::proc_macro(at().site.krate, kind, "make", &[], at(), alloc))
         };
         let args = TokenStream::new_in(alloc);
-        let item = lex("struct Input;", SITE.edition, alloc).expect("item");
+        let item = crate::ok(lex("struct Input;", SITE.edition, alloc));
         let bang = Call::fn_like(&args, SITE);
         let derive = Call::derive(&item, DeriveFacts::PLAIN, SITE);
         let attr = Call::attr(None, &item, SITE);
@@ -590,7 +590,7 @@ mod edition_policy_tests {
             (proc_def(ProcKind::Attr), &attr, ProcMacro(ProcKind::Attr), "proc-macro attribute"),
         ] {
             let legacy = Cx { edition: None, ran: Cell::new(false) };
-            let prepared = prepare_for_edition(&def, None).expect("Rust 2024");
+            let prepared = crate::ok(prepare_for_edition(&def, None));
             clean(expand(&def, call, &legacy, alloc));
             assert_eq!(legacy.ran.get(), matches!(kind, ProcMacro(_)));
 
@@ -603,7 +603,7 @@ mod edition_policy_tests {
                 assert!(!cx.ran.get());
 
                 let mut message = GuardedString::new_in(alloc);
-                write!(message, "{expected}").expect("display");
+                crate::ok(write!(message, "{expected}"));
                 for hint in [
                     edition.manifest(), construct, "#[blaze::reflect]", "inline for", "comptime fn(...) -> type",
                 ] {
@@ -616,7 +616,7 @@ mod edition_policy_tests {
     fn builtin<'a>(which: BuiltinFn, args: &TokenStream<'_>, cx: &Cx, alloc: Alloc<'a>) -> Expansion<'a> {
         let def = MacroDefinition::builtin_fn(which, at(), alloc);
         let call = Call::fn_like(args, SITE);
-        let Expanded::Expansion(exp) = expand(&def, &call, cx, alloc).expect("allowed builtin") else {
+        let Expanded::Expansion(exp) = crate::ok(expand(&def, &call, cx, alloc)) else {
             panic!("unexpected eager input");
         };
         assert!(exp.diagnostics.is_empty());
@@ -626,8 +626,8 @@ mod edition_policy_tests {
     #[test]
     fn blaze_include_and_stringify_preserve_type_functions_pipes_and_postfix_match() {
         let alloc = heap().alloc();
-        let path = lex(r#""syntax.rs""#, SITE.edition, alloc).expect("path");
-        let source = lex(SYNTAX, SITE.edition, alloc).expect("Blaze syntax");
+        let path = crate::ok(lex(r#""syntax.rs""#, SITE.edition, alloc));
+        let source = crate::ok(lex(SYNTAX, SITE.edition, alloc));
         for edition in EDITIONS {
             let cx = Cx { edition: Some(edition), ran: Cell::new(false) };
             let included = builtin(BuiltinFn::Include, &path, &cx, alloc);
@@ -660,16 +660,16 @@ mod edition_policy_tests {
         for edition in [Edition::E2015, Edition::E2018, Edition::E2021, Edition::E2024] {
             let site = CallSite::root(edition);
             let location = DefAt { edition, ..at() };
-            let body = lex("() => { again!() }", edition, alloc).expect("rule");
+            let body = crate::ok(lex("() => { again!() }", edition, alloc));
             for (def, name, args) in [
                 (MacroDefinition::builtin_fn(BuiltinFn::Include, location, alloc), "include", r#""cycle.rs""#),
                 (MacroDefinition::rules(body, location), "again", ""),
             ] {
-                let mut input = lex(args, edition, alloc).expect("initial input");
+                let mut input = crate::ok(lex(args, edition, alloc));
                 let mut depth = Depth::SOURCE;
                 for step in 0..=limit.most {
                     let call = Call::fn_like(&input, site);
-                    let Expanded::Expansion(mut exp) = expand(&def, &call, &cx, alloc).expect("one step") else {
+                    let Expanded::Expansion(mut exp) = crate::ok(expand(&def, &call, &cx, alloc)) else {
                         panic!("literal arguments need no eager calls");
                     };
                     let [next] = exp.nested.as_slice() else { panic!("one recursive call") };
@@ -678,9 +678,9 @@ mod edition_policy_tests {
                         assert_eq!(depth.deeper(limit), Err(LimitReached { limit }));
                         break;
                     }
-                    depth = depth.deeper(limit).expect("within budget");
-                    exp.tokens.seal(ContentId([u8::try_from(step).expect("short chain"); 32]));
-                    input = exp.tokens.copy_in(next.inner().to_usize(), alloc).expect("next arguments");
+                    depth = crate::ok(depth.deeper(limit));
+                    exp.tokens.seal(ContentId([crate::ok(u8::try_from(step)); 32]));
+                    input = crate::ok(exp.tokens.copy_in(next.inner().to_usize(), alloc));
                 }
             }
         }
@@ -691,17 +691,17 @@ mod edition_policy_tests {
     #[test]
     fn included_call_is_refused_when_resolved_to_a_prepared_proc_macro() {
         let alloc = heap().alloc();
-        let path = lex(r#""call.rs""#, SITE.edition, alloc).expect("path");
+        let path = crate::ok(lex(r#""call.rs""#, SITE.edition, alloc));
         let kind = ProcKind::FnLike;
-        let def = MacroDefinition::proc_macro(at().site.krate, kind, "make", &[], at(), alloc).expect("proc");
-        let prepared = prepare_for_edition(&def, None).expect("Rust 2024");
+        let def = crate::ok(MacroDefinition::proc_macro(at().site.krate, kind, "make", &[], at(), alloc));
+        let prepared = crate::ok(prepare_for_edition(&def, None));
         for edition in EDITIONS {
             let cx = Cx { edition: Some(edition), ran: Cell::new(false) };
             let included = builtin(BuiltinFn::Include, &path, &cx, alloc);
             let [nested] = included.nested.as_slice() else { panic!("expected one nested call") };
             assert_eq!(nested.kind, NestedKind::FnLike);
             assert_eq!(included.tokens.text_at(nested.path.to_usize().start), "make");
-            let input = included.tokens.copy_in(nested.inner().to_usize(), alloc).expect("arguments");
+            let input = crate::ok(included.tokens.copy_in(nested.inner().to_usize(), alloc));
             assert_eq!(input.text_at(0), "x");
             let call = Call::fn_like(&input, SITE);
             assert_eq!(
@@ -715,10 +715,10 @@ mod edition_policy_tests {
     #[test]
     fn blaze_keeps_compiler_functions_and_derives() {
         let alloc = heap().alloc();
-        let args = lex(r#""a", "b""#, SITE.edition, alloc).expect("literals");
-        let predicate = lex("unix", SITE.edition, alloc).expect("cfg atom");
+        let args = crate::ok(lex(r#""a", "b""#, SITE.edition, alloc));
+        let predicate = crate::ok(lex("unix", SITE.edition, alloc));
         let copy = MacroDefinition::builtin_derive(BuiltinDerive::Copy, at(), alloc);
-        let item = lex("struct Value;", SITE.edition, alloc).expect("item");
+        let item = crate::ok(lex("struct Value;", SITE.edition, alloc));
         for edition in EDITIONS {
             let cx = Cx { edition: Some(edition), ran: Cell::new(false) };
             for which in [BuiltinFn::Stringify, BuiltinFn::Concat] {
@@ -740,10 +740,10 @@ mod edition_policy_tests {
             (r#""rules.rs""#, r#"concat!("rules", ".rs")"#, ForbiddenMacroKind::MacroRules),
             (r#""macro.rs""#, r#"concat!("macro", ".rs")"#, ForbiddenMacroKind::Macro2),
         ] {
-            let input = lex(path, SITE.edition, alloc).expect("path");
+            let input = crate::ok(lex(path, SITE.edition, alloc));
             let call = Call::fn_like(&input, SITE);
             clean(expand(&def, &call, &Cx { edition: None, ran: Cell::new(false) }, alloc));
-            let nested = lex(expression, SITE.edition, alloc).expect("nested call");
+            let nested = crate::ok(lex(expression, SITE.edition, alloc));
             let answers = [&input];
             for edition in EDITIONS {
                 let cx = Cx { edition: Some(edition), ran: Cell::new(false) };
@@ -785,21 +785,21 @@ mod edition_policy_tests {
         ];
 
         for (body, args_src) in cases {
-            let args = lex(args_src, SITE.edition, alloc).expect("args");
+            let args = crate::ok(lex(args_src, SITE.edition, alloc));
             let call = Call::fn_like(&args, SITE);
 
             // Via ExpandCx::allows_library_macros (matching blaze-ladder's core/alloc/std check):
-            let core_def = MacroDefinition::rules(lex(body, SITE.edition, alloc).expect("core rules"), core_at);
-            let core_prepared = prepare(&core_def).expect("prepare core rules");
+            let core_def = MacroDefinition::rules(crate::ok(lex(body, SITE.edition, alloc)), core_at);
+            let core_prepared = crate::ok(prepare(&core_def));
 
             // Via MacroDefinition::with_library_macro(true) (for check_macro_allowed / prepare_for_edition):
-            let marked_def = MacroDefinition::rules(lex(body, SITE.edition, alloc).expect("marked rules"), user_at)
+            let marked_def = MacroDefinition::rules(crate::ok(lex(body, SITE.edition, alloc)), user_at)
                 .with_library_macro(true);
-            let marked_prepared = prepare(&marked_def).expect("prepare marked rules");
+            let marked_prepared = crate::ok(prepare(&marked_def));
 
             // Same body in a user crate must remain strictly refused:
-            let user_def = MacroDefinition::rules(lex(body, SITE.edition, alloc).expect("user rules"), user_at);
-            let user_prepared = prepare(&user_def).expect("prepare user rules");
+            let user_def = MacroDefinition::rules(crate::ok(lex(body, SITE.edition, alloc)), user_at);
+            let user_prepared = crate::ok(prepare(&user_def));
 
             for edition in EDITIONS {
                 let cx = Cx { edition: Some(edition), ran: Cell::new(false) };
@@ -826,8 +826,7 @@ mod edition_policy_tests {
         }
 
         // Proc macros are NEVER exempted even if originating from a library crate or marked.
-        let core_proc = MacroDefinition::proc_macro(CORE_KRATE, ProcKind::FnLike, "p", &[], core_at, alloc)
-            .expect("core proc")
+        let core_proc = crate::ok(MacroDefinition::proc_macro(CORE_KRATE, ProcKind::FnLike, "p", &[], core_at, alloc))
             .with_library_macro(true);
         let empty = TokenStream::new_in(alloc);
         let call = Call::fn_like(&empty, SITE);

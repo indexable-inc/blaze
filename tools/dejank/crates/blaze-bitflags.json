@@ -81,7 +81,8 @@
     "H330 static review. The flag macros and iterators required no changes under the six safety rules.",
     "H376 static review only. Keep the exported bitflags! API and __flags! because downstream expansions invoke both macros.",
     "H408 Static review found no production Vec, Frame types or panicking entry points. crates/blaze-std/src/lib.rs re-exports bitflags! and __flags! through bstd::bitflags. crates/blaze-bstd-convert/src/catalog.rs rewrites bitflags::bitflags to blaze_bitflags::bitflags. Both expansion forms call $crate::__flags!. No private macros remain.",
-    "H439 Static search found no external __flags! calls or direct workspace Rust invocations of bitflags! outside its crate. Converted source requires the public macro. No build script, separate tests or registry dependencies."
+    "H439 Static search found no external __flags! calls or direct workspace Rust invocations of bitflags! outside its crate. Converted source requires the public macro. No build script, separate tests or registry dependencies.",
+    "H523 LLM-first whole-port audit: already clean across all metrics (0 glob imports, 0 unwrap/expect, 0 numeric as casts, 0 allows, 0 finite-enum wildcards). Static review only; no builds or tests run."
   ],
   "edition_2026_11_ready": true,
   "edition_blockers": []

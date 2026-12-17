@@ -702,6 +702,14 @@ impl Passed {
     }
 }
 
+#[cfg(test)]
+fn joined<T>(result: std::thread::Result<T>) -> T {
+    match result {
+        Ok(value) => value,
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
+}
+
 #[cfg(all(test, blaze_check))]
 mod model;
 #[cfg(all(test, not(blaze_check)))]
@@ -709,7 +717,7 @@ mod tests;
 
 #[cfg(all(test, not(blaze_check)))]
 mod scale_128_tests {
-    use super::*;
+    use super::{EPOCH, FIRST, PaddedEpoch, SLOTS, Slot, align_of, enter, in_task, joined};
 
     /// Verifies `SLOTS == 128`, 128-byte cache-line padding of `EPOCH` and `Slot`, and that 128
     /// simultaneously active threads fit in `FIRST` without allocating a linked overflow block.
@@ -734,7 +742,7 @@ mod scale_128_tests {
             }));
         }
         for handle in handles {
-            handle.join().expect("reclaim 128-slot worker");
+            joined(handle.join());
         }
         // `FIRST` holds 128 slots, so 96 simultaneous threads (+ test harness threads) stay in 1 block.
         assert!(FIRST.slots.len() == 128);

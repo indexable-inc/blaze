@@ -527,7 +527,10 @@ extern "C" fn on_tick(signal: i32, info: *mut c_void, context: *mut c_void) {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        AtomicPtr, Errno, Ordering, SampleError, Slot, TimerId, Timespec, register, reserved_slot,
+        unregister,
+    };
 
     const PERIOD: Timespec = Timespec { sec: 0, nsec: 1 };
 

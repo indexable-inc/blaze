@@ -373,7 +373,7 @@ impl<T> Wheel<T> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Handle, MemTag, Wheel, reference};
     use crate::sim::Rng;
 
     /// The reference model: every timer with its deadline and insertion number, fired by sorting.
@@ -433,8 +433,8 @@ mod tests {
                         inserted += 1;
                     }
                     5 | 6 if !handles.is_empty() => {
-                        let len = u64::try_from(handles.len()).expect("at most 600 timers");
-                        let pick = usize::try_from(rng.below(len)).expect("index below length");
+                        let len = crate::ok(u64::try_from(handles.len()));
+                        let pick = crate::ok(usize::try_from(rng.below(len)));
                         let (handle, old_handle, value) = handles.swap_remove(pick);
                         let live = model.timers.iter().position(|it| it.2 == value);
                         assert_eq!(wheel.cancel(handle), live.map(|_| value), "seed {seed}");
@@ -507,9 +507,9 @@ mod tests {
 
     #[test]
     fn a_full_wheel_is_an_error_naming_io() {
-        let mut wheel = Wheel::try_new(2).unwrap();
-        wheel.try_insert(1, ()).unwrap();
-        wheel.try_insert(2, ()).unwrap();
+        let mut wheel = crate::ok(Wheel::try_new(2));
+        crate::ok(wheel.try_insert(1, ()));
+        crate::ok(wheel.try_insert(2, ()));
         let error = wheel.try_insert(3, ()).unwrap_err();
         assert_eq!(error.tag(), MemTag::Io, "{error}");
         assert_eq!(wheel.len(), 2);

@@ -801,6 +801,7 @@ fn store_out_dir_checked<'a>(
 
 #[cfg(test)]
 mod stored_tests {
+    use crate::TestValue as _;
     use std::io::Write as _;
     use std::time::{Duration, Instant};
 
@@ -840,10 +841,10 @@ mod stored_tests {
         let root = std::env::temp_dir().join(format!("blaze-scr-{test}-{}", std::process::id()));
         _ = std::fs::remove_dir_all(&root);
         for dir in ["out", "files"] {
-            std::fs::create_dir_all(root.join(dir)).expect("a test folder");
+            std::fs::create_dir_all(root.join(dir)).required("a test folder");
         }
-        let root = root.canonicalize().expect("the folder's real path");
-        let text = |dir: &str| root.join(dir).to_str().expect("a UTF-8 temp path").to_owned();
+        let root = root.canonicalize().required("the folder's real path");
+        let text = |dir: &str| root.join(dir).to_str().required("a UTF-8 temp path").to_owned();
         let (out, files) = (text("out"), text("files"));
         (root, out, files)
     }
@@ -864,16 +865,16 @@ mod stored_tests {
         let expected = [".blaze/gen", ".git/metadata", "sub/.blaze-tmp/file", "sub/target/out.h", "target/gen.rs"];
         for name in expected.into_iter().chain([".blaze-tmp/scratch.txt"]) {
             let path = root.join("out").join(name);
-            std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
-            std::fs::write(path, b"bytes").expect("output");
+            std::fs::create_dir_all(path.parent().required("parent")).required("mkdir");
+            std::fs::write(path, b"bytes").required("output");
         }
-        let (_io, fs_root) = crate::record::native_fs_root_for_test(&root).expect("fs root");
-        let dir = crate::record::subdir_for_abs(&fs_root, &out).expect("out dir");
+        let (_io, fs_root) = crate::record::native_fs_root_for_test(&root).required("fs root");
+        let dir = crate::record::subdir_for_abs(&fs_root, &out).required("out dir");
         let alloc = blaze_own::testing::heap().alloc();
-        let entries = super::listed_under_out_dir(&dir, &out, alloc).expect("outputs");
+        let entries = super::listed_under_out_dir(&dir, &out, alloc).required("outputs");
         assert!(entries.iter().map(|file| file.name.as_str()).eq(expected));
-        assert!(listed_under(&dir, &out, alloc).expect("workspace").is_empty());
-        std::fs::remove_dir_all(root).expect("cleanup");
+        assert!(listed_under(&dir, &out, alloc).required("workspace").is_empty());
+        std::fs::remove_dir_all(root).required("cleanup");
     }
 
     #[cfg(unix)]
@@ -882,16 +883,16 @@ mod stored_tests {
         use crate::script_sandbox::{RealRoot, Tree};
         let (root, out, _) = folders("workspace-link");
         let checkout = root.join("out");
-        std::fs::create_dir(checkout.join("nested")).expect("directory");
-        let tree = Tree::Dir(RealRoot::resolve(&checkout).expect("workspace"));
-        let (_io, fs_root) = crate::record::native_fs_root_for_test(&root).expect("fs root");
-        let dir = crate::record::subdir_for_abs(&fs_root, &out).expect("workspace dir");
+        std::fs::create_dir(checkout.join("nested")).required("directory");
+        let tree = Tree::Dir(RealRoot::resolve(&checkout).required("workspace"));
+        let (_io, fs_root) = crate::record::native_fs_root_for_test(&root).required("fs root");
+        let dir = crate::record::subdir_for_abs(&fs_root, &out).required("workspace dir");
         let alloc = blaze_own::testing::heap().alloc();
-        let entries = super::listed_workspace_with_dirs(&dir, &out, &tree, alloc).expect("direct subtree");
+        let entries = super::listed_workspace_with_dirs(&dir, &out, &tree, alloc).required("direct subtree");
         assert_eq!(entries[0].name, "nested");
-        std::os::unix::fs::symlink("nested", checkout.join("alias")).expect("link");
+        std::os::unix::fs::symlink("nested", checkout.join("alias")).required("link");
         assert!(super::listed_workspace_with_dirs(&dir, &out, &tree, alloc).is_err());
-        std::fs::remove_dir_all(root).expect("cleanup");
+        std::fs::remove_dir_all(root).required("cleanup");
     }
 
     #[test]
@@ -919,8 +920,8 @@ mod stored_tests {
             seen: script.seen(),
             macos_min: "14.0",
         };
-        let (_io, fs_root) = crate::record::native_fs_root_for_test(&root).expect("fs root");
-        let dir = crate::record::subdir_for_abs(&fs_root, &out).expect("out dir");
+        let (_io, fs_root) = crate::record::native_fs_root_for_test(&root).required("fs root");
+        let dir = crate::record::subdir_for_abs(&fs_root, &out).required("out dir");
         let user: [(&str, &[u8]); 8] = [
             ("binary.d", b"binary.o: /pkg/\xff"),
             ("custom.d", b"other.o: /pkg/foo.c"),
@@ -933,40 +934,40 @@ mod stored_tests {
         ];
         let path = |name: &str| root.join("out").join(name);
         for (name, bytes) in user {
-            std::fs::write(path(name), bytes).expect("user file");
+            std::fs::write(path(name), bytes).required("user file");
         }
         assert!(super::clang_reads(&c, "foo.d", b"./foo.o: /pkg/foo.c\n", alloc).is_some());
         let mp = b"foo.o: /pkg/foo.c \\\n /pkg/a.h /pkg/b\\ b.h\n\n/pkg/a.h:\n/pkg/b\\ b.h:\n";
-        let reads = super::clang_reads(&c, "foo.d", mp, alloc).expect("clang -MP rule");
+        let reads = super::clang_reads(&c, "foo.d", mp, alloc).required("clang -MP rule");
         assert!(reads.iter().map(|word| word.as_str()).eq(["/pkg/foo.c", "/pkg/a.h", "/pkg/b b.h"]));
-        std::fs::write(path("foo.d"), b"foo.o: /pkg/foo.c \\\n  /sysroot/lib/../include/stdio.h /sysroot/../elsewhere/x.h\n").expect("clang rule");
-        let off = super::collect_outputs(&dir, &c, false, alloc).expect("no -MD");
+        std::fs::write(path("foo.d"), b"foo.o: /pkg/foo.c \\\n  /sysroot/lib/../include/stdio.h /sysroot/../elsewhere/x.h\n").required("clang rule");
+        let off = super::collect_outputs(&dir, &c, false, alloc).required("no -MD");
         assert_eq!(off.kept.len(), user.len() + 1);
         assert!(off.headers.is_empty());
         assert!(path("foo.d").exists());
-        let on = super::collect_outputs(&dir, &c, true, alloc).expect("-MD");
+        let on = super::collect_outputs(&dir, &c, true, alloc).required("-MD");
         assert_eq!(on.headers.as_slice(), &[("include/stdio.h".to_owned(), [0; 32])]);
         assert_eq!(on.other_reads, 1);
         assert!(!path("foo.d").exists());
         assert!(on.kept.iter().map(|file| file.name.as_str()).eq(user.map(|(name, _)| name)));
         for (name, bytes) in user {
-            assert_eq!(std::fs::read(path(name)).expect("preserved"), bytes);
+            assert_eq!(std::fs::read(path(name)).required("preserved"), bytes);
         }
         // A valid-looking rule over the inspection limit must survive too.
         {
-            let mut large = std::fs::File::create(path("large.d")).expect("large output");
+            let mut large = std::fs::File::create(path("large.d")).required("large output");
             let rule = b"large.o: /pkg/foo.c";
-            large.write_all(rule).expect("rule");
+            large.write_all(rule).required("rule");
             let padding = [b' '; 65536];
             for _ in 0..255 {
-                large.write_all(&padding).expect("padding");
+                large.write_all(&padding).required("padding");
             }
-            large.write_all(&padding[rule.len() - 1..]).expect("one byte over");
+            large.write_all(&padding[rule.len() - 1..]).required("one byte over");
         }
-        let large = super::collect_outputs(&dir, &c, true, alloc).expect("oversized output");
+        let large = super::collect_outputs(&dir, &c, true, alloc).required("oversized output");
         assert!(large.kept.iter().any(|file| file.name == "large.d" && file.len == 16 * 1024 * 1024 + 1));
         assert!(path("large.d").exists());
-        std::fs::remove_dir_all(root).expect("cleanup");
+        std::fs::remove_dir_all(root).required("cleanup");
     }
 
     /// The librocksdb.a stop (an 810 MB archive read whole into a 1 GiB arena): a 64 MiB file,
@@ -982,7 +983,7 @@ mod stored_tests {
         let (root, out, files) = folders("big");
         let mut expected = blaze_sha256::Sha256::new();
         {
-            let mut file = std::fs::File::create(format!("{out}/librocksdb.a")).expect("the big file");
+            let mut file = std::fs::File::create(format!("{out}/librocksdb.a")).required("the big file");
             let mut chunk = vec![0u8; MIB];
             for i in 0..64u32 {
                 let salt = i.wrapping_mul(2_654_435_761).to_le_bytes()[0];
@@ -990,7 +991,7 @@ mod stored_tests {
                     *byte = at.to_le_bytes()[0] ^ salt;
                 }
                 expected.update(&chunk);
-                file.write_all(&chunk).expect("a chunk");
+                file.write_all(&chunk).required("a chunk");
             }
         }
         let expected = expected.finish();
@@ -1002,12 +1003,12 @@ mod stored_tests {
         _ = std::fs::remove_dir_all(&root);
         let stored = stored.unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(stored.files, 1);
-        let expected_len = 64 * u64::try_from(MIB).expect("MiB fits a file length");
+        let expected_len = 64 * u64::try_from(MIB).required("MiB fits a file length");
         assert_eq!(stored.bytes, expected_len);
         assert!(stored.peak > 0, "the digest went through the arena (the check ran)");
         assert!(stored.peak < MIB, "the digest arena's high-water mark is {} bytes", stored.peak);
         assert!(stored.peak <= DIGEST_ARENA);
-        let file = outputs.stored_file("librocksdb.a").expect("the archive is a stored file");
+        let file = outputs.stored_file("librocksdb.a").required("the archive is a stored file");
         assert_eq!((file.len, file.mode, file.sha256), (expected_len, FileMode::Plain, expected));
         assert!(outputs.files.is_empty(), "nothing of it is held inline");
         assert_eq!(in_area.ok(), Some(expected_len), "its bytes are in the area under its digest");
@@ -1023,12 +1024,12 @@ mod stored_tests {
     #[test]
     fn small_files_round_trip_through_the_area() {
         let (root, out, files) = folders("small");
-        std::fs::create_dir_all(format!("{out}/sub")).expect("a sub folder");
-        std::fs::write(format!("{out}/bindings.rs"), b"pub const X: u32 = 1;\n").expect("a file");
-        std::fs::write(format!("{out}/sub/tool"), b"#!/bin/sh\n").expect("a file");
+        std::fs::create_dir_all(format!("{out}/sub")).required("a sub folder");
+        std::fs::write(format!("{out}/bindings.rs"), b"pub const X: u32 = 1;\n").required("a file");
+        std::fs::write(format!("{out}/sub/tool"), b"#!/bin/sh\n").required("a file");
         {
             use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(format!("{out}/sub/tool"), std::fs::Permissions::from_mode(0o755)).expect("its mode");
+            std::fs::set_permissions(format!("{out}/sub/tool"), std::fs::Permissions::from_mode(0o755)).required("its mode");
         }
         let alloc = blaze_own::testing::heap().alloc();
         let record = |out: &str| {
@@ -1039,21 +1040,21 @@ mod stored_tests {
             (stored, bytes)
         };
         let (first, bytes) = record(&out);
-        let opened = OutputsRef::open(&bytes).expect("the record opens");
+        let opened = OutputsRef::open(&bytes).required("the record opens");
         let listed: std::vec::Vec<(std::string::String, u64, FileMode, [u8; 32])> = opened.stored().map(|f| (f.name.to_owned(), f.len, f.mode, *f.sha256)).collect();
-        let area = |sha: &[u8; 32]| std::fs::read(format!("{files}/{}", blaze_hex::Hex(sha))).expect("the stored file in the area");
+        let area = |sha: &[u8; 32]| std::fs::read(format!("{files}/{}", blaze_hex::Hex(sha))).required("the stored file in the area");
         let read_back: std::vec::Vec<std::vec::Vec<u8>> = listed.iter().map(|f| area(&f.3)).collect();
 
         // The same files from a second folder: the same record.
         let again = root.join("out2");
-        std::fs::create_dir_all(again.join("sub")).expect("a second folder");
-        std::fs::write(again.join("bindings.rs"), b"pub const X: u32 = 1;\n").expect("a file");
-        std::fs::write(again.join("sub/tool"), b"#!/bin/sh\n").expect("a file");
+        std::fs::create_dir_all(again.join("sub")).required("a second folder");
+        std::fs::write(again.join("bindings.rs"), b"pub const X: u32 = 1;\n").required("a file");
+        std::fs::write(again.join("sub/tool"), b"#!/bin/sh\n").required("a file");
         {
             use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(again.join("sub/tool"), std::fs::Permissions::from_mode(0o755)).expect("its mode");
+            std::fs::set_permissions(again.join("sub/tool"), std::fs::Permissions::from_mode(0o755)).required("its mode");
         }
-        let (second, bytes_again) = record(again.to_str().expect("a UTF-8 path"));
+        let (second, bytes_again) = record(again.to_str().required("a UTF-8 path"));
         _ = std::fs::remove_dir_all(&root);
 
         assert_eq!((first.files, first.present), (2, 0));
@@ -1071,16 +1072,16 @@ mod stored_tests {
     fn area_refuses_equal_length_corruption_and_links_to_the_right_bytes() {
         let (root, out, files) = folders("corrupt-area");
         let source = root.join("out/input");
-        std::fs::write(&source, b"abc").expect("input");
+        std::fs::write(&source, b"abc").required("input");
         let target = std::path::Path::new(&files).join(format!("{}", blaze_hex::Hex(&blaze_sha256::digest(b"abc"))));
         let alloc = blaze_own::testing::heap().alloc();
         let try_store = || store(&out, &files, &mut Outputs::new_in("/out", alloc));
-        std::fs::write(&target, b"xyz").expect("corruption");
+        std::fs::write(&target, b"xyz").required("corruption");
         assert!(try_store().is_err());
-        std::fs::remove_file(&target).expect("remove");
-        std::os::unix::fs::symlink(&source, &target).expect("link");
+        std::fs::remove_file(&target).required("remove");
+        std::os::unix::fs::symlink(&source, &target).required("link");
         assert!(try_store().is_err());
-        std::fs::remove_dir_all(root).expect("cleanup");
+        std::fs::remove_dir_all(root).required("cleanup");
     }
 
     /// A link left in `OUT_DIR` is refused naming it (its target is not the script's output);
@@ -1089,8 +1090,8 @@ mod stored_tests {
     #[test]
     fn a_link_in_out_dir_is_refused_by_name() {
         let (root, out, files) = folders("link");
-        std::fs::write(format!("{out}/real.h"), b"int x;\n").expect("a file");
-        std::os::unix::fs::symlink(format!("{out}/real.h"), format!("{out}/alias.h")).expect("a link");
+        std::fs::write(format!("{out}/real.h"), b"int x;\n").required("a file");
+        std::os::unix::fs::symlink(format!("{out}/real.h"), format!("{out}/alias.h")).required("a link");
         let alloc = blaze_own::testing::heap().alloc();
         let mut outputs = Outputs::new_in("/target/debug/build/x-0/out", alloc);
         let refused = store(&out, &files, &mut outputs);
@@ -1103,15 +1104,15 @@ mod stored_tests {
     #[test]
     fn an_open_writer_cannot_change_published_bytes() {
         let (root, out, files) = folders("open-writer");
-        let mut writer = std::fs::File::create(root.join("out/input")).expect("create");
-        writer.write_all(b"abc").expect("write");
+        let mut writer = std::fs::File::create(root.join("out/input")).required("create");
+        writer.write_all(b"abc").required("write");
         let alloc = blaze_own::testing::heap().alloc();
-        store(&out, &files, &mut Outputs::new_in("/out", alloc)).expect("store");
-        writer.write_all(b"def").expect("append after publication");
+        store(&out, &files, &mut Outputs::new_in("/out", alloc)).required("store");
+        writer.write_all(b"def").required("append after publication");
         drop(writer);
         let leaf = blaze_hex::Hex(&blaze_sha256::digest(b"abc")).to_string();
-        assert_eq!(std::fs::read(root.join("files").join(leaf)).expect("stored bytes"), b"abc");
-        std::fs::remove_dir_all(root).expect("cleanup");
+        assert_eq!(std::fs::read(root.join("files").join(leaf)).required("stored bytes"), b"abc");
+        std::fs::remove_dir_all(root).required("cleanup");
     }
 
     /// Streaming host-path scan rejects any kept `OUT_DIR` file embedding a forbidden host
@@ -1124,12 +1125,12 @@ mod stored_tests {
         let split_at = super::CHUNK - 10;
         let mut payload = vec![b'A'; super::CHUNK + 128];
         payload[split_at..split_at + needle.len()].copy_from_slice(needle.as_bytes());
-        std::fs::write(format!("{out}/leaked.so"), &payload).expect("write leaked.so");
+        std::fs::write(format!("{out}/leaked.so"), &payload).required("write leaked.so");
 
         let alloc = blaze_own::testing::heap().alloc();
-        let (_io, fs_root) = crate::record::native_fs_root_for_test(&root).expect("fs root");
-        let out_dir = crate::record::subdir_for_abs(&fs_root, &out).expect("out dir");
-        let listed = listed_under(&out_dir, &out, alloc).expect("listed");
+        let (_io, fs_root) = crate::record::native_fs_root_for_test(&root).required("fs root");
+        let out_dir = crate::record::subdir_for_abs(&fs_root, &out).required("out dir");
+        let listed = listed_under(&out_dir, &out, alloc).required("listed");
         let mut outputs = Outputs::new_in("/target/debug/build/x-0/out", alloc);
         let err = super::store_out_dir_checked(
             &fs_root,
@@ -1147,12 +1148,12 @@ mod stored_tests {
             "expected HostPath(leaked.so, {needle}), got {err:?}"
         );
 
-        assert_eq!(std::fs::read_dir(&files).expect("area").count(), 0, "failed staging cleaned up");
+        assert_eq!(std::fs::read_dir(&files).required("area").count(), 0, "failed staging cleaned up");
 
         // Control: removing the leaked file and writing a clean file passes.
-        std::fs::remove_file(format!("{out}/leaked.so")).expect("rm leaked.so");
-        std::fs::write(format!("{out}/clean.a"), b"!<arch>\nclean bytes\n").expect("write clean.a");
-        let listed_clean = listed_under(&out_dir, &out, alloc).expect("listed clean");
+        std::fs::remove_file(format!("{out}/leaked.so")).required("rm leaked.so");
+        std::fs::write(format!("{out}/clean.a"), b"!<arch>\nclean bytes\n").required("write clean.a");
+        let listed_clean = listed_under(&out_dir, &out, alloc).required("listed clean");
         let mut clean_out = Outputs::new_in("/target/debug/build/x-0/out", alloc);
         let stored = super::store_out_dir_checked(
             &fs_root,
@@ -1196,7 +1197,7 @@ mod stored_tests {
             }
             let pairs = with alloc = alloc { super::build_stdout_pairs(&[], &c, Some(cfg_dir), super::FactStdoutPaths::default(), "/out", "/package") };
             let mapped = map_paths(raw.as_bytes(), &pairs, alloc);
-            std::string::String::from_utf8(mapped.as_slice().to_vec()).expect("utf8")
+            std::string::String::from_utf8(mapped.as_slice().to_vec()).required("utf8")
         };
 
         let shelf_a = format!("/home/alice/{}/clang/abc", blaze_paths::home::TOOLCHAIN);
@@ -1241,13 +1242,13 @@ mod stored_tests {
         };
         let env = c_env(&c, alloc);
         let forbidden = with alloc = alloc { super::build_forbidden_hosts(&c, Some(cfg_dir)) };
-        let (_io, fs_root) = crate::record::native_fs_root_for_test(&root).expect("fs root");
-        let out_dir = crate::record::subdir_for_abs(&fs_root, &out).expect("out dir");
+        let (_io, fs_root) = crate::record::native_fs_root_for_test(&root).required("fs root");
+        let out_dir = crate::record::subdir_for_abs(&fs_root, &out).required("out dir");
         for var in ["CC", "CCC_OVERRIDE_OPTIONS", "BINDGEN_EXTRA_CLANG_ARGS"] {
-            let val = env.iter().find(|(k, _)| k.as_str() == var).expect("env var").1.as_str();
+            let val = env.iter().find(|(k, _)| k.as_str() == var).required("env var").1.as_str();
             let leaked_path = format!("{out}/leaked_{var}.rs");
-            std::fs::write(&leaked_path, format!("pub const {var}: &str = {val:?};\n")).expect("write leaked file");
-            let listed = listed_under(&out_dir, &out, alloc).expect("listed");
+            std::fs::write(&leaked_path, format!("pub const {var}: &str = {val:?};\n")).required("write leaked file");
+            let listed = listed_under(&out_dir, &out, alloc).required("listed");
             let mut outputs = Outputs::new_in("/out", alloc);
             let err = super::store_out_dir_checked(&fs_root, &out, &files, &listed, &mut outputs, FileLimits::DEFAULT, forbidden.as_slice(), alloc)
                 .unwrap_err();
@@ -1255,7 +1256,7 @@ mod stored_tests {
                 matches!(&err, NativeScriptError::HostPath { file, .. } if file == &format!("leaked_{var}.rs")),
                 "{var} in kept OUT_DIR file must be refused with HostPath, got {err:?}"
             );
-            std::fs::remove_file(&leaked_path).expect("cleanup leaked file");
+            std::fs::remove_file(&leaked_path).required("cleanup leaked file");
         }
         _ = std::fs::remove_dir_all(&root);
     }
@@ -1268,7 +1269,7 @@ mod stored_tests {
     #[test]
     fn build_stdout_pairs_normalizes_ephemeral_fact_shim_rustc_and_cargo_paths() {
         let alloc = blaze_own::testing::heap().alloc();
-        let script_root = crate::script_sandbox::ScriptRoot::member("crates/blaze-std").expect("member root");
+        let script_root = crate::script_sandbox::ScriptRoot::member("crates/blaze-std").required("member root");
         let c = CInputs {
             shelf: Shelf { dir: "/home/u/shelf/clang/abc", clang_major: "23" },
             sysroot_kind: Sysroot::LinuxHost,
@@ -1306,8 +1307,8 @@ mod stored_tests {
 
         let first_run = render("deadbeef-1001-1");
         let cert_run = render("deadbeef-cert-1001-2");
-        let first_str = core::str::from_utf8(first_run.as_slice()).expect("utf8");
-        let cert_str = core::str::from_utf8(cert_run.as_slice()).expect("utf8");
+        let first_str = core::str::from_utf8(first_run.as_slice()).required("utf8");
+        let cert_str = core::str::from_utf8(cert_run.as_slice()).required("utf8");
         assert_eq!(first_str, cert_str, "first run and confined certification run must emit byte-identical stdout");
         assert_eq!(
             first_str,
@@ -1325,10 +1326,10 @@ mod stored_tests {
         process fn macos_seatbelt_allows_shell_heredocs_and_denies_arbitrary_var_tmp_writes() {
             let (root, out, _files) = folders("heredoc-723");
             let ro_pkg = root.join("pkg");
-            std::fs::create_dir_all(&ro_pkg).expect("read-only package cwd");
-            let ro_pkg_str = ro_pkg.to_str().expect("utf8 pkg path").to_owned();
+            std::fs::create_dir_all(&ro_pkg).required("read-only package cwd");
+            let ro_pkg_str = ro_pkg.to_str().required("utf8 pkg path").to_owned();
             let tmp_dir = format!("{out}/{BLAZE_TMP_DIR}");
-            std::fs::create_dir_all(&tmp_dir).expect("create .blaze-tmp");
+            std::fs::create_dir_all(&tmp_dir).required("create .blaze-tmp");
             let zsh_prefix = format!("{tmp_dir}/zsh");
 
             let alloc = blaze_own::testing::heap().alloc();
@@ -1340,11 +1341,11 @@ mod stored_tests {
             }
             let helper_refs: std::vec::Vec<&str> = sh_helpers.iter().map(std::string::String::as_str).collect();
 
-            let (world, out_root) = native_world(std::path::Path::new(&out)).expect("native world");
+            let (world, out_root) = native_world(std::path::Path::new(&out)).required("native world");
             let run_shell = |shell: &str, script_body: &str| -> (Exit, std::string::String, std::string::String) {
-                let spawner = world.need_host().and_then(|h| h.spawner()).expect("spawner");
-                let clock = world.need_clock().expect("clock");
-                let cx = world.cx(Duration::from_secs(60), TASK_FRAME).expect("cx");
+                let spawner = world.need_host().and_then(|h| h.spawner()).required("spawner");
+                let clock = world.need_clock().required("clock");
+                let cx = world.cx(Duration::from_secs(60), TASK_FRAME).required("cx");
 
                 let tree = RootKind::Tree { tree: Digest([7; 32]) };
                 let (root_list, spellings, out_id) = with alloc = alloc {
@@ -1358,7 +1359,7 @@ mod stored_tests {
                             spellings.push(dir.as_str());
                         }
                     }
-                    let out_id = RootId::from_index(root_list.len()).expect("output root id");
+                    let out_id = RootId::from_index(root_list.len()).required("output root id");
                     root_list.push(Root { name: "OUT_DIR", kind: RootKind::Output });
                     spellings.push(&out);
                     (root_list, spellings, out_id)
@@ -1366,9 +1367,9 @@ mod stored_tests {
                 let mounts: std::vec::Vec<Mount<'_>> = spellings
                     .iter()
                     .enumerate()
-                    .map(|(i, s)| Mount { spelling: s.as_bytes(), root: RootId::from_index(i).expect("mount root id") })
+                    .map(|(i, s)| Mount { spelling: s.as_bytes(), root: RootId::from_index(i).required("mount root id") })
                     .collect();
-                let roots = Roots::new(&root_list).expect("roots");
+                let roots = Roots::new(&root_list).required("roots");
 
                 let env = [
                     ("PATH", "/bin"),
@@ -1394,10 +1395,10 @@ mod stored_tests {
                     level: Level::Inputs,
                     report: ReportSpec::WholeRoots,
                 })
-                .expect("hermetic spec");
+                .required("hermetic spec");
                 let out_dir = OutDir { alloc, root: out_id, folder: &out, dir: blaze_own::Share::share(&out_root), package_root: None };
                 let hermetic = Hermetic::new(HermeticCapOpts { spawner, clock });
-                let held = guard(hermetic.run(&cx, &spec, &out_dir, alloc).expect("hermetic run"), alloc);
+                let held = guard(hermetic.run(&cx, &spec, &out_dir, alloc).required("hermetic run"), alloc);
                 let ran = &held.0;
                 (
                     ran.exit,
@@ -1425,7 +1426,7 @@ mod stored_tests {
             let (exit, _, stderr) = run_shell("/bin/bash", "echo scratch > \"$TMPDIR/scratch.txt\"");
             assert_eq!(exit, Exit::Exited(0), "write to $TMPDIR failed: stderr={stderr:?}");
             assert!(std::path::Path::new(&format!("{tmp_dir}/scratch.txt")).is_file());
-            let listed = listed_under(&out_root, &out, alloc).expect("listed_under");
+            let listed = listed_under(&out_root, &out, alloc).required("listed_under");
             assert!(listed.is_empty(), ".blaze-tmp files must be excluded from OUT_DIR listing: {listed:?}");
 
             // 5. Security invariant: arbitrary writes to /private/var/tmp/evil.txt MUST STILL BE DENIED.
@@ -1451,7 +1452,7 @@ mod stored_tests {
     #[test]
     fn script_roots_and_mounts_handle_more_than_255_folders_and_enforce_cap() {
         let alloc = blaze_own::testing::heap().alloc();
-        let all_glob = [blaze_roots::Glob::new("**").expect("glob")];
+        let all_glob = [blaze_roots::Glob::new("**").required("glob")];
         let mut owned_reads = with alloc = alloc { Scratch::with_capacity(300) };
         with alloc = alloc {
             for i in 0..300usize {
@@ -1486,13 +1487,13 @@ mod stored_tests {
             )
         })
         .ok()
-        .expect("300 read folders + OUT_DIR must succeed");
+        .required("300 read folders + OUT_DIR must succeed");
         assert!(built.roots.len() == 301);
         assert!(built.mounts.len() == 301);
         assert!(built.output == blaze_roots::RootId(300));
-        let roots = blaze_roots::Roots::new(&built.roots).expect("Roots::new must accept 301 roots");
+        let roots = blaze_roots::Roots::new(&built.roots).required("Roots::new must accept 301 roots");
         let mounts = blaze_roots::Mounts::new(&built.mounts, Some(b"/tmp/out"), &roots)
-            .expect("Mounts::new must accept 301 mounts");
+            .required("Mounts::new must accept 301 mounts");
         // Mounts::resolve requires an allocator-bearing output vector.
         let mut rel = blaze_own::Vec::new_in(alloc);
         assert!(
@@ -1515,11 +1516,11 @@ mod stored_tests {
             )
         })
         .ok()
-        .expect("confined mode with 300 read folders must succeed");
+        .required("confined mode with 300 read folders must succeed");
         assert!(built_confined.roots.len() == 302);
         assert!(built_confined.package_root.map(|(id, _)| id) == Some(blaze_roots::RootId(300)));
         assert!(built_confined.output == blaze_roots::RootId(301));
-        let roots_c = blaze_roots::Roots::new(&built_confined.roots).expect("Roots::new confined");
+        let roots_c = blaze_roots::Roots::new(&built_confined.roots).required("Roots::new confined");
         assert!(blaze_roots::Mounts::new(&built_confined.mounts, Some(b"/work/pkg"), &roots_c).is_ok());
 
         // Negative control: MOST_ROOTS read folders + OUT_DIR (= MOST_ROOTS + 1) must fail cleanly.
@@ -1558,7 +1559,7 @@ mod stored_tests {
             )
         })
         .err()
-        .expect("MOST_ROOTS read folders + OUT_DIR must exceed cap");
+        .required("MOST_ROOTS read folders + OUT_DIR must exceed cap");
         assert!(
             err == super::ScriptRootsError::Roots(blaze_roots::RootsError::TooMany { most: blaze_roots::MOST_ROOTS })
         );

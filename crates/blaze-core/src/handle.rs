@@ -989,10 +989,10 @@ mod tests {
             with_brand(|brand| {
                 let mut table: HandleTable<'_, FileKind, u32> =
                     HandleTable::new(HandleTableOpts { brand, max_slots: 8, alloc: h.alloc() });
-                let a = table.insert(TaskId(1), 10).unwrap();
-                let b = table.insert(TaskId(1), 20).unwrap();
-                table.remove(a, TaskId(1)).unwrap();
-                let c = table.insert(TaskId(2), 30).unwrap();
+                let a = crate::ok(table.insert(TaskId(1), 10));
+                let b = crate::ok(table.insert(TaskId(1), 20));
+                crate::ok(table.remove(a, TaskId(1)));
+                let c = crate::ok(table.insert(TaskId(2), 30));
                 // `c` deterministically reuses slot 0 with generation 2.
                 assert_eq!((c.slot(), c.generation().get()), (0, 2));
                 assert!(matches!(table.get(a), Err(HandleError::Stale { slot: 0, .. })));

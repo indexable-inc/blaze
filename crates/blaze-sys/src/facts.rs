@@ -523,14 +523,17 @@ pub fn parse_elf64_pt_tls(phdrs: &[u8]) -> Option<(u64, u64)> {
 /// trip. Dev-only: the libc comparisons are deleted with the `libc` dev-dependency.
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Aux, AuxError, ENCODED, VERSION, parse_elf64_pt_tls};
+    #[cfg(target_os = "linux")]
+    use super::{AT_CLKTCK, AT_PAGESZ, AT_RANDOM};
+    use crate::test_support::ok;
 
     /// This process's facts by the constructor its platform has.
     fn own() -> Aux {
         #[cfg(target_os = "linux")]
-        return Aux::from_proc().unwrap();
+        return ok(Aux::from_proc());
         #[cfg(target_os = "macos")]
-        return Aux::from_system().unwrap();
+        return ok(Aux::from_system());
     }
 
     #[test]
@@ -538,16 +541,16 @@ mod tests {
         let aux = own();
         // SAFETY: `sysconf` takes a number.
         let (page, ticks) = unsafe { (libc::sysconf(libc::_SC_PAGESIZE), libc::sysconf(libc::_SC_CLK_TCK)) };
-        assert_eq!(aux.page_size(), usize::try_from(page).unwrap());
-        assert_eq!(aux.clock_ticks(), u64::try_from(ticks).unwrap());
+        assert_eq!(aux.page_size(), ok(usize::try_from(page)));
+        assert_eq!(aux.clock_ticks(), ok(u64::try_from(ticks)));
     }
 
     #[cfg(target_os = "linux")]
     #[test]
     fn the_proc_files_facts_are_getauxvals() {
-        let aux = Aux::from_proc().unwrap();
+        let aux = ok(Aux::from_proc());
         // SAFETY: `getauxval` takes a number.
-        let get = |key: libc::c_ulong| usize::try_from(unsafe { libc::getauxval(key) }).unwrap();
+        let get = |key: libc::c_ulong| ok(usize::try_from(unsafe { libc::getauxval(key) }));
         assert_eq!(aux.vdso(), Some(get(libc::AT_SYSINFO_EHDR)).filter(|it| *it != 0));
         assert_eq!(aux.program_headers(), Some((get(libc::AT_PHDR), get(libc::AT_PHNUM))));
         let at = get(libc::AT_RANDOM);
@@ -568,12 +571,12 @@ mod tests {
     fn the_two_top_level_sources_agree() {
         let has = crate::linux::auxv::prctl_get_auxv(&mut []).is_ok();
         if has {
-            assert_eq!(Aux::from_prctl().unwrap(), Aux::from_proc().unwrap());
-            assert_eq!(Aux::for_top_level(true).unwrap(), Aux::from_proc().unwrap());
+            assert_eq!(ok(Aux::from_prctl()), ok(Aux::from_proc()));
+            assert_eq!(ok(Aux::for_top_level(true)), ok(Aux::from_proc()));
         } else {
             assert_eq!(Aux::from_prctl(), Err(AuxError::Prctl(crate::Errno::Inval)));
         }
-        assert_eq!(Aux::for_top_level(false).unwrap(), Aux::from_proc().unwrap());
+        assert_eq!(ok(Aux::for_top_level(false)), ok(Aux::from_proc()));
     }
 
     #[test]
@@ -581,7 +584,7 @@ mod tests {
         let aux = own();
         let mut message = [0u8; ENCODED];
         aux.to_bytes(&mut message);
-        let told = Aux::from_parent(&message).unwrap();
+        let told = ok(Aux::from_parent(&message));
         assert_eq!(
             (told.page_size(), told.clock_ticks(), told.hwcap(), told.hwcap2()),
             (aux.page_size(), aux.clock_ticks(), aux.hwcap(), aux.hwcap2())
@@ -623,7 +626,7 @@ mod tests {
         ];
         // SAFETY: `block` is laid out as the kernel's start block, aligned and readable, and
         // its `AT_RANDOM` points at 16 live bytes.
-        let aux = unsafe { Aux::from_entry(block.as_ptr()) }.unwrap();
+        let aux = ok(unsafe { Aux::from_entry(block.as_ptr()) });
         assert_eq!((aux.page_size(), aux.clock_ticks(), aux.random()), (4096, 100, Some(random)));
         assert_eq!((aux.vdso(), aux.hwcap()), (None, 0));
     }

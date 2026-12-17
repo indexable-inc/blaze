@@ -266,7 +266,7 @@ mod tests {
         }
 
         let drops = Cell::new(0);
-        let mut frame = Frame::new(Tag::Other).expect("reserve test frame");
+        let mut frame = crate::ok(Frame::new(Tag::Other));
         with_region(&mut frame, 0, |region| {
             let owner: blaze_own::ABox<'_, _> = region.boxed(CountDrop(&drops));
             assert_eq!(drops.get(), 0);
@@ -279,7 +279,7 @@ mod tests {
 
     #[test]
     fn nested_rollback_survives_public_cut_history_compaction() {
-        let mut frame = Frame::new(Tag::Other).expect("reserve test frame");
+        let mut frame = crate::ok(Frame::new(Tag::Other));
         let start = frame.mark();
         frame.alloc(0u8);
         frame.reset_to(start);

@@ -2106,7 +2106,12 @@ impl Drop for TaskEdit<'_, '_> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        CELL_CHUNK_SIZE, CapVec, Cell, CellId, CellNo, ContentId, DropWith, Key, Kind, LinearGuard,
+        NAME_BYTES, Name, PagesError, ROOT_PAGE, Sealed, SharedAlloc, TASK_CHUNK_HEAD, TASK_CHUNK_SIZE,
+        TOMBSTONE_BYTES, TaskChunk, TaskId, TaskTable, TaskTablePlant, content_key,
+    };
+    use crate::test_support::Require;
 
     #[test]
     fn refused_cell_intern_rolls_back_its_new_owner() {
@@ -2125,7 +2130,7 @@ mod tests {
                 return Err(error);
             }
             Ok(())
-        }).expect("each refused allocation rolls back");
+        }).require("each refused allocation rolls back");
         assert!(events > 0);
     }
 
@@ -2161,7 +2166,7 @@ mod tests {
             )?;
             assert_eq!(restored.cell_parts_of(CellNo(0)), Some(pair));
             Ok(())
-        }).expect("each failed allocation is reported");
+        }).require("each failed allocation is reported");
         assert!(events > 0);
     }
 
@@ -2183,7 +2188,7 @@ mod tests {
             assert_eq!(table.chunks[0].current_key(), Some(keys[0]));
             assert_eq!(result?, Some(id));
             Ok::<(), PagesError>(())
-        }).expect("retirement either fails cleanly or rolls back");
+        }).require("retirement either fails cleanly or rolls back");
         assert!(events > 0);
     }
 
@@ -2194,20 +2199,20 @@ mod tests {
         let name = Name::units();
         let cid = CellId { of: name, cell: Cell([1; 16]) };
         {
-            let mut edit = table.edit().expect("journal");
-            edit.intern_sorted_names(&[name]).expect("cold names");
-            edit.intern_cold_sorted_cell_ids(&[&cid]).expect("cold cells");
+            let mut edit = table.edit().require("journal");
+            edit.intern_sorted_names(&[name]).require("cold names");
+            edit.intern_cold_sorted_cell_ids(&[&cid]).require("cold cells");
             assert_eq!(edit.table().sorted_task_prefix_len(), 1);
             assert_eq!(edit.table().sorted_cell_prefix_len(), 1);
         }
         assert_eq!(table.chunk_count(), 0);
         assert_eq!(table.sorted_task_prefix_len(), 0);
         assert_eq!(table.sorted_cell_prefix_len(), 0);
-        let id = table.intern(name).expect("retry name");
-        let keys = table.encode_dirty(alloc).expect("encode task chunks").0;
+        let id = table.intern(name).require("retry name");
+        let keys = table.encode_dirty(alloc).require("encode task chunks").0;
         {
-            let mut edit = table.edit().expect("journal");
-            edit.intern_sorted_cells(&[(id, cid.cell)]).expect("first cell");
+            let mut edit = table.edit().require("journal");
+            edit.intern_sorted_cells(&[(id, cid.cell)]).require("first cell");
             assert_eq!(edit.table().cell_no_of(&cid), Some(CellNo(0)));
         }
         assert_eq!(table.cell_parts_of(CellNo(0)), None);
@@ -2222,20 +2227,20 @@ mod tests {
     fn task_edit_restores_both_tails_and_retries() {
         let alloc = blaze_own::testing::heap().shared();
         let name = |n: u32| Name::new(Kind::BodyCheck, ContentId::of("edit", &n.to_le_bytes()));
-        let end = u32::try_from(TASK_CHUNK_SIZE).expect("chunk size");
-        let mut table = TaskTable::from_names((0..end).map(name), alloc).expect("prefix");
-        let owner = table.id_of(name(0)).expect("owner");
+        let end = u32::try_from(TASK_CHUNK_SIZE).require("chunk size");
+        let mut table = TaskTable::from_names((0..end).map(name), alloc).require("prefix");
+        let owner = table.id_of(name(0)).require("owner");
         let cell = Cell([1; 16]);
-        let old = table.intern_cell_parts(owner, cell).expect("base cell");
-        let _encoded = table.encode_dirty(alloc).expect("encode task chunks");
-        let delta = table.intern(name(end)).expect("dirty second chunk");
-        let before = table.stage_dirty(alloc).expect("encode task chunks").0;
+        let old = table.intern_cell_parts(owner, cell).require("base cell");
+        let _encoded = table.encode_dirty(alloc).require("encode task chunks");
+        let delta = table.intern(name(end)).require("dirty second chunk");
+        let before = table.stage_dirty(alloc).require("encode task chunks").0;
         let added = name(end + 1);
         let extra = Cell([2; 16]);
         {
-            let mut edit = table.edit().expect("journal");
-            let id = edit.intern(added).expect("new task");
-            let _new = edit.intern_cell_parts(id, extra).expect("new cell");
+            let mut edit = table.edit().require("journal");
+            let id = edit.intern(added).require("new task");
+            let _new = edit.intern_cell_parts(id, extra).require("new cell");
             assert_eq!(edit.tombstone(name(0)), Ok(Some(owner)));
             assert_eq!(edit.tombstone(name(end)), Ok(Some(delta)));
             assert_eq!(edit.table().id_of(name(end)), None);
@@ -2243,7 +2248,7 @@ mod tests {
             assert!(edit.intern_cell_parts(TaskId(u32::MAX), cell).is_err());
             assert!(matches!(edit.commit(&[]), Err(PagesError::Total { field: "task chunk key count", .. })));
         }
-        assert_eq!(table.stage_dirty(alloc).expect("encode task chunks").0.as_slice(), before.as_slice());
+        assert_eq!(table.stage_dirty(alloc).require("encode task chunks").0.as_slice(), before.as_slice());
         assert_eq!(table.chunks[0].current_key(), Some(before[0]));
         assert!(table.chunks[1].dirty);
         assert_eq!(table.id_of(name(0)), Some(owner));
@@ -2252,18 +2257,18 @@ mod tests {
         assert_eq!(table.live_count(), TASK_CHUNK_SIZE + 1);
         assert_eq!(table.cell_count(), 1);
         assert_eq!(table.cell_no_of_parts(owner, cell), Some(old));
-        let mut edit = table.edit().expect("journal");
-        let id = edit.intern(added).expect("retry task");
+        let mut edit = table.edit().require("journal");
+        let id = edit.intern(added).require("retry task");
         assert_eq!(id, TaskId(end + 1));
-        let no = edit.intern_cell_parts(id, extra).expect("retry cell");
+        let no = edit.intern_cell_parts(id, extra).require("retry cell");
         assert_eq!(no, CellNo(1));
         assert_eq!(edit.tombstone(name(end)), Ok(Some(delta)));
-        let keys = edit.table().stage_dirty(alloc).expect("encode task chunks").0;
-        edit.commit(&keys).expect("commit complete task edit");
+        let keys = edit.table().stage_dirty(alloc).require("encode task chunks").0;
+        edit.commit(&keys).require("commit complete task edit");
         assert_eq!(table.id_of(name(end)), None);
         assert_eq!(table.id_of(added), Some(id));
         assert_eq!(table.cell_no_of_parts(id, extra), Some(no));
-        assert!(table.stage_dirty(alloc).expect("encode task chunks").1.is_empty());
+        assert!(table.stage_dirty(alloc).require("encode task chunks").1.is_empty());
     }
 
     #[test]
@@ -2272,19 +2277,19 @@ mod tests {
         let alloc = blaze_own::testing::heap().shared();
         let old = Name::new(Kind::BodyCheck, ContentId([1; 32]));
         let new = Name::new(Kind::BodyCheck, ContentId([2; 32]));
-        let mut table = TaskTable::from_names([old, new], alloc).expect("prefix");
-        let id = table.tombstone(old).expect("retire");
-        let keys = table.encode_dirty(alloc).expect("encode task chunks").0;
+        let mut table = TaskTable::from_names([old, new], alloc).require("prefix");
+        let id = table.tombstone(old).require("retire");
+        let keys = table.encode_dirty(alloc).require("encode task chunks").0;
         table.set_plant(TaskTablePlant::StaleTaskIdReuse);
         let replacement = Name::new(Kind::BodyCheck, ContentId([3; 32]));
         let mut reached = false;
         let result = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
-            let mut edit = table.edit().expect("journal");
-            assert_eq!(edit.intern(replacement).expect("reuse"), id);
+            let mut edit = table.edit().require("journal");
+            assert_eq!(edit.intern(replacement).require("reuse"), id);
             for i in 0..=CELL_CHUNK_SIZE {
                 let mut bytes = [0; 16];
-                bytes[..8].copy_from_slice(&u64::try_from(i).expect("cell index").to_le_bytes());
-                let _no = edit.intern_cell_parts(id, Cell(bytes)).expect("cell");
+                bytes[..8].copy_from_slice(&u64::try_from(i).require("cell index").to_le_bytes());
+                let _no = edit.intern_cell_parts(id, Cell(bytes)).require("cell");
             }
             reached = true;
             panic!("executor unwind");
@@ -2305,9 +2310,9 @@ mod tests {
     fn task_chunk_reports_the_nonzero_reserved_byte() {
         let alloc = blaze_own::testing::heap().shared();
         for offset in [14u8, 15] {
-            let (_, mut bytes) = TaskChunk::new_in(0, alloc).encode(alloc).expect("encode task chunks");
+            let (_, mut bytes) = TaskChunk::new_in(0, alloc).encode(alloc).require("encode task chunks");
             bytes[usize::from(offset)] = 0x80;
-            let sealed = Sealed::hashed(content_key(&bytes), &bytes).expect("hashed");
+            let sealed = Sealed::hashed(content_key(&bytes), &bytes).require("hashed");
             assert_eq!(
                 TaskChunk::decode(sealed, 0, alloc).err(),
                 Some(PagesError::Tag { page: ROOT_PAGE, at: u32::from(offset), byte: 0x80 })
@@ -2323,9 +2328,9 @@ mod tests {
             with alloc = alloc.local() { chunk.names.push(Name::new(kind, ContentId([7; 32]))); }
             chunk.live_count += 1;
         }
-        let (key, mut bytes) = chunk.encode(alloc).expect("encode task chunks");
-        let sealed = Sealed::hashed(key, &bytes).expect("hashed");
-        let decoded = TaskChunk::decode(sealed, 0, alloc).expect("decode all kinds");
+        let (key, mut bytes) = chunk.encode(alloc).require("encode task chunks");
+        let sealed = Sealed::hashed(key, &bytes).require("hashed");
+        let decoded = TaskChunk::decode(sealed, 0, alloc).require("decode all kinds");
         let start = TASK_CHUNK_HEAD + TOMBSTONE_BYTES;
         for (slot, kind) in Kind::ALL.iter().copied().enumerate() {
             assert_eq!(bytes[start + slot * NAME_BYTES], kind.wire_byte());
@@ -2333,10 +2338,10 @@ mod tests {
         }
         for byte in [0, 0xff] {
             bytes[start] = byte;
-            let sealed = Sealed::hashed(content_key(&bytes), &bytes).expect("hashed");
+            let sealed = Sealed::hashed(content_key(&bytes), &bytes).require("hashed");
             assert_eq!(
                 TaskChunk::decode(sealed, 0, alloc).err(),
-                Some(PagesError::Tag { page: ROOT_PAGE, at: u32::try_from(start).expect("name offset"), byte })
+                Some(PagesError::Tag { page: ROOT_PAGE, at: u32::try_from(start).require("name offset"), byte })
             );
         }
     }
@@ -2348,7 +2353,7 @@ mod tests {
         let mut old = [0u8; 524];
         old[..4].copy_from_slice(b"BEXT");
         let key = content_key(&old);
-        let sealed = Sealed::hashed(key, &old).expect("hashed");
+        let sealed = Sealed::hashed(key, &old).require("hashed");
         assert_eq!(
             TaskChunk::decode(sealed, 0, alloc).err(),
             Some(PagesError::Magic { page: ROOT_PAGE }),
@@ -2365,16 +2370,16 @@ mod tests {
         let mut subjects = [0u8; 32];
         subjects[0] = 1;
         let t0 = Name::new(Kind::BodyCheck, ContentId(subjects));
-        let tid0 = table.intern(t0).expect("intern t0");
+        let tid0 = table.intern(t0).require("intern t0");
         assert_eq!(table.chunk_count(), 1);
         for i in 0u32..8_300 {
             let mut raw = [0u8; 16];
             raw[..4].copy_from_slice(&i.to_le_bytes());
-            let cno = table.intern_cell_parts(tid0, Cell(raw)).expect("intern cell");
+            let cno = table.intern_cell_parts(tid0, Cell(raw)).require("intern cell");
             assert_eq!(cno.0, i);
         }
         assert_eq!(table.chunk_count(), 2, "8,300 cells spans 2 BEX2 chunks (8,192 + 108)");
-        let (keys, puts) = table.encode_dirty(alloc).expect("encode task chunks");
+        let (keys, puts) = table.encode_dirty(alloc).require("encode task chunks");
         assert_eq!(keys.len(), 2);
         assert_eq!(puts.len(), 2);
         let decoded = TaskTable::decode_all(
@@ -2386,7 +2391,7 @@ mod tests {
             },
             alloc,
         )
-        .expect("decode_all BEX2");
+        .require("decode_all BEX2");
         assert_eq!(decoded.live_count(), 1);
         assert_eq!(decoded.cell_count(), 8_300);
         assert_eq!(decoded.cell_id_of(CellNo(8_299)), table.cell_id_of(CellNo(8_299)));
@@ -2447,16 +2452,16 @@ mod tests {
         // Incremental reference table.
         let mut inc = TaskTable::new_in(alloc);
         for &n in names.iter() {
-            let _id = inc.intern(n).expect("inc intern");
+            let _id = inc.intern(n).require("inc intern");
         }
         for cid in cell_ids.iter() {
-            let _cno = inc.intern_cell(*cid).expect("inc intern_cell");
+            let _cno = inc.intern_cell(*cid).require("inc intern_cell");
         }
 
         // Cold bulk table using zero-copy two-pointer cell_ids path.
         let mut bulk = TaskTable::new_in(alloc);
-        bulk.intern_sorted_names(&names).expect("bulk names");
-        bulk.intern_cold_sorted_cell_ids(&cell_refs).expect("bulk cell_ids");
+        bulk.intern_sorted_names(&names).require("bulk names");
+        bulk.intern_cold_sorted_cell_ids(&cell_refs).require("bulk cell_ids");
 
         // Causal proof (Rule 23): cold bulk path populated sorted prefix with zero hash-map fallback.
         assert_eq!(bulk.sorted_task_prefix_len(), names.len());
@@ -2470,18 +2475,18 @@ mod tests {
             |v: CapVec<(TaskId, Cell)>| v.drop_with(alloc.local()),
         );
         for cid in cell_ids.iter() {
-            let tid = inc.id_of(cid.of).expect("tid");
+            let tid = inc.id_of(cid.of).require("tid");
             with alloc = alloc.local() { pairs.push((tid, cid.cell)); }
         }
         let mut bulk_pairs = TaskTable::new_in(alloc);
-        bulk_pairs.intern_sorted_names(&names).expect("bulk_pairs names");
-        bulk_pairs.intern_sorted_cells(&pairs).expect("bulk_pairs cells");
+        bulk_pairs.intern_sorted_names(&names).require("bulk_pairs names");
+        bulk_pairs.intern_sorted_cells(&pairs).require("bulk_pairs cells");
         assert_eq!(bulk_pairs.sorted_cell_prefix_len(), pairs.len());
 
         // Byte-for-byte BEX2 chunk parity across all three builders.
-        let (inc_keys, inc_puts) = inc.encode_all(alloc).expect("encode task chunks");
-        let (bulk_keys, bulk_puts) = bulk.encode_all(alloc).expect("encode task chunks");
-        let (pair_keys, pair_puts) = bulk_pairs.encode_all(alloc).expect("encode task chunks");
+        let (inc_keys, inc_puts) = inc.encode_all(alloc).require("encode task chunks");
+        let (bulk_keys, bulk_puts) = bulk.encode_all(alloc).require("encode task chunks");
+        let (pair_keys, pair_puts) = bulk_pairs.encode_all(alloc).require("encode task chunks");
         assert_eq!(inc_keys, bulk_keys);
         assert_eq!(inc_keys, pair_keys);
         for ((_, ib), (_, bb)) in inc_puts.iter().zip(bulk_puts.iter()) {
@@ -2503,14 +2508,14 @@ mod tests {
         assert!(bulk.cell_no_of_parts(TaskId(0), Cell([0xFF; 16])).is_none());
 
         // Tombstone inside sorted prefix, double tombstone, re-intern into delta map, warm bulk append.
-        let victim = names.get(123).copied().expect("victim");
+        let victim = names.get(123).copied().require("victim");
         assert_eq!(bulk.tombstone(victim), inc.tombstone(victim));
         assert_eq!(bulk.tombstone(victim), None);
         assert_eq!(bulk.id_of(victim), None);
         assert_eq!(bulk.live_count(), inc.live_count());
 
-        let new_tid_bulk = bulk.intern(victim).expect("re-intern bulk");
-        let new_tid_inc = inc.intern(victim).expect("re-intern inc");
+        let new_tid_bulk = bulk.intern(victim).require("re-intern bulk");
+        let new_tid_inc = inc.intern(victim).require("re-intern inc");
         assert_eq!(new_tid_bulk, new_tid_inc);
         assert_eq!(bulk.id_of(victim), Some(new_tid_bulk));
         assert_eq!(bulk.live_count(), inc.live_count());
@@ -2519,11 +2524,11 @@ mod tests {
             Name::new(Kind::Code, ContentId::of("w16b warm", b"a")),
             Name::new(Kind::Code, ContentId::of("w16b warm", b"b")),
         ];
-        bulk.intern_sorted_names(&extra_names).expect("warm bulk names");
+        bulk.intern_sorted_names(&extra_names).require("warm bulk names");
         for &n in extra_names.iter() {
-            let _id = inc.intern(n).expect("warm inc names");
+            let _id = inc.intern(n).require("warm inc names");
         }
-        let warm0 = bulk.id_of(extra_names.first().copied().expect("extra0")).expect("warm0");
+        let warm0 = bulk.id_of(extra_names.first().copied().require("extra0")).require("warm0");
         let extra_cells = [
             (new_tid_bulk, Cell([0xEE; 16])),
             (warm0, Cell([0xDD; 16])),
@@ -2531,13 +2536,13 @@ mod tests {
             // delta-tail path in `decode_all` as well as ascending-tail prefix absorption.
             (TaskId(0), Cell([0xCC; 16])),
         ];
-        bulk.intern_sorted_cells(&extra_cells).expect("warm bulk cells");
+        bulk.intern_sorted_cells(&extra_cells).require("warm bulk cells");
         for &(of, c) in extra_cells.iter() {
-            let _cno = inc.intern_cell_parts(of, c).expect("warm inc cells");
+            let _cno = inc.intern_cell_parts(of, c).require("warm inc cells");
         }
 
-        let (inc_k2, inc_p2) = inc.encode_all(alloc).expect("encode task chunks");
-        let (bulk_k2, bulk_p2) = bulk.encode_all(alloc).expect("encode task chunks");
+        let (inc_k2, inc_p2) = inc.encode_all(alloc).require("encode task chunks");
+        let (bulk_k2, bulk_p2) = bulk.encode_all(alloc).require("encode task chunks");
         assert_eq!(inc_k2, bulk_k2);
         for ((_, ib), (_, bb)) in inc_p2.iter().zip(bulk_p2.iter()) {
             assert_eq!(ib.as_slice(), bb.as_slice());
@@ -2564,7 +2569,7 @@ mod tests {
             },
             alloc,
         )
-        .expect("decode_all with tombstone + re-intern + delta tail");
+        .require("decode_all with tombstone + re-intern + delta tail");
         assert_eq!(decoded.sorted_task_prefix_len(), names.len());
         assert_eq!(decoded.sorted_cell_prefix_len(), cell_ids.len() + 2);
         assert_eq!(decoded.live_count(), bulk.live_count());
@@ -2576,18 +2581,18 @@ mod tests {
                 bulk.cell_no_of_parts(of, c).map(|n| n.0)
             );
         }
-        let (dec_k, _) = decoded.encode_all(alloc).expect("encode task chunks");
+        let (dec_k, _) = decoded.encode_all(alloc).require("encode task chunks");
         assert_eq!(dec_k, bulk_k2);
 
         // StaleTaskIdReuse planted bug demotes sorted prefix cleanly and still reproduces reuse.
         let mut planted = TaskTable::new_in(alloc);
-        planted.intern_sorted_names(names.get(..32).unwrap_or(&[])).expect("planted init");
-        let retired_id = planted.tombstone(names.get(5).copied().expect("n5")).expect("retire 5");
+        planted.intern_sorted_names(names.get(..32).unwrap_or(&[])).require("planted init");
+        let retired_id = planted.tombstone(names.get(5).copied().require("n5")).require("retire 5");
         planted.set_plant(TaskTablePlant::StaleTaskIdReuse);
-        let reused_id = planted.intern(absent_name).expect("planted reuse");
+        let reused_id = planted.intern(absent_name).require("planted reuse");
         assert_eq!(reused_id, retired_id, "StaleTaskIdReuse control must still alias tombstoned slot");
         assert_eq!(planted.id_of(absent_name), Some(retired_id));
-        assert_eq!(planted.id_of(names.get(6).copied().expect("n6")), Some(TaskId(6)));
+        assert_eq!(planted.id_of(names.get(6).copied().require("n6")), Some(TaskId(6)));
     }
 
     #[test]
@@ -2606,7 +2611,7 @@ mod tests {
             bad_name_chunk.names.push(lo);
         }
         bad_name_chunk.live_count = 3;
-        let (k, b) = bad_name_chunk.encode(alloc).expect("encode task chunks");
+        let (k, b) = bad_name_chunk.encode(alloc).require("encode task chunks");
         let err = TaskTable::decode_all(&[k], |want| (want == k).then(|| Sealed::hashed(k, &b)), alloc).err();
         assert_eq!(
             err,
@@ -2629,7 +2634,7 @@ mod tests {
             bad_cell_chunk.cells.push((TaskId(1), c0));
             bad_cell_chunk.cells.push((TaskId(0), c0));
         }
-        let (kc, bc) = bad_cell_chunk.encode(alloc).expect("encode task chunks");
+        let (kc, bc) = bad_cell_chunk.encode(alloc).require("encode task chunks");
         let err_c = TaskTable::decode_all(&[kc], |want| (want == kc).then(|| Sealed::hashed(kc, &bc)), alloc).err();
         assert_eq!(
             err_c,
@@ -2690,41 +2695,41 @@ mod tests {
 
         // Incremental reference
         let mut inc = TaskTable::new_in(alloc);
-        inc.reserve(names.len(), cell_ids.len()).expect("reserve task and cell indexes");
+        inc.reserve(names.len(), cell_ids.len()).require("reserve task and cell indexes");
         for &n in names.iter() {
-            let _id = inc.intern(n).expect("inc intern");
+            let _id = inc.intern(n).require("inc intern");
         }
         let mut last_of: Option<(Name, TaskId)> = None;
         for cid in cell_ids.iter() {
             let of = match last_of {
                 Some((pn, ptid)) if pn == cid.of => ptid,
                 Some(_) | None => {
-                    let tid = inc.id_of(cid.of).expect("id_of");
+                    let tid = inc.id_of(cid.of).require("id_of");
                     last_of = Some((cid.of, tid));
                     tid
                 }
             };
-            let _cno = inc.intern_cell_parts(of, cid.cell).expect("inc intern_cell");
+            let _cno = inc.intern_cell_parts(of, cid.cell).require("inc intern_cell");
         }
 
         // Bulk sorted cold path
         let mut table = TaskTable::new_in(alloc);
-        table.intern_sorted_names(&names).expect("bulk names");
-        table.intern_cold_sorted_cell_ids(&cell_refs).expect("bulk cells");
+        table.intern_sorted_names(&names).require("bulk names");
+        table.intern_cold_sorted_cell_ids(&cell_refs).require("bulk cells");
 
         assert_eq!(table.sorted_task_prefix_len(), names.len());
         assert_eq!(table.sorted_cell_prefix_len(), cell_ids.len());
 
         let mut acc = 0u64;
         for &n in names.iter() {
-            acc = acc.wrapping_add(u64::from(table.id_of(n).expect("id").0));
+            acc = acc.wrapping_add(u64::from(table.id_of(n).require("id").0));
         }
         for cid in cell_ids.iter() {
-            acc = acc.wrapping_add(u64::from(table.cell_no_of(cid).expect("cno").0));
+            acc = acc.wrapping_add(u64::from(table.cell_no_of(cid).require("cno").0));
         }
         let cloned = table.clone_in(alloc);
-        let (keys, puts) = table.encode_all(alloc).expect("encode task chunks");
-        let (inc_keys, _) = inc.encode_all(alloc).expect("encode task chunks");
+        let (keys, puts) = table.encode_all(alloc).require("encode task chunks");
+        let (inc_keys, _) = inc.encode_all(alloc).require("encode task chunks");
         assert_eq!(keys, inc_keys, "bulk BEX2 chunk keys must match incremental byte-for-byte");
 
         let mut put_map: blaze_hash::Map<Key, &[u8], blaze_hash::FixedState, SharedAlloc<'_>> =
@@ -2741,7 +2746,7 @@ mod tests {
             |k| put_map.get(&k).map(|b| Sealed::hashed(k, b)),
             alloc,
         )
-        .expect("decode_all");
+        .require("decode_all");
         assert!(acc > 0);
         assert_eq!(cloned.live_count(), names.len());
         assert_eq!(decoded.sorted_task_prefix_len(), names.len());

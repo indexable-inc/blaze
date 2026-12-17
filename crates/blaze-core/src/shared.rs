@@ -293,18 +293,18 @@ mod tests {
     fn the_first_process_stamps_the_header_and_others_see_it() {
         let held = dir("stamp");
         let path = held.join("machine.1");
-        let first = Shared::open_or_create(&path, &HEADER, LEN, 2).expect("the file is made");
+        let first = crate::ok(Shared::open_or_create(&path, &HEADER, LEN, 2));
         let words: Vec<u64> = first.words().iter().map(|word| word.load(SeqCst)).collect();
         assert_eq!(&words[..4], &HEADER);
         assert!(words[4..].iter().all(|&word| word == 0), "{words:?}");
-        assert_eq!(std::fs::metadata(&path).unwrap().len(), u64::try_from(LEN * 8).unwrap());
+        assert_eq!(crate::ok(std::fs::metadata(&path)).len(), crate::ok(u64::try_from(LEN * 8)));
         // Another header asked: the file's stays, as only its identity is checked.
-        let second = Shared::open_or_create(&path, &[HEADER[0], HEADER[1], 1, 1], LEN, 2)
-            .expect("the file opens");
+        let second = crate::ok(Shared::open_or_create(
+            &path, &[HEADER[0], HEADER[1], 1, 1], LEN, 2));
         assert_eq!(second.words()[2].load(SeqCst), HEADER[2]);
         first.words()[9].store(77, SeqCst);
         assert_eq!(second.words()[9].load(SeqCst), 77);
-        let leftovers = std::fs::read_dir(path.parent().unwrap()).unwrap().count();
+        let leftovers = crate::ok(std::fs::read_dir(held.path())).count();
         assert_eq!(leftovers, 1, "the file made under a name of its own was left");
     }
 
@@ -318,7 +318,7 @@ mod tests {
             };
             assert!(matches!(error.why, SharedWhy::Io { source, .. }
                 if source.kind() == std::io::ErrorKind::InvalidInput));
-            assert!(!path.try_exists().unwrap());
+            assert!(!crate::ok(path.try_exists()));
         }
     }
 
@@ -328,11 +328,11 @@ mod tests {
         let path = held.join("machine.1");
         let pid = blaze_sys::posix::thread::getpid();
         let other = held.join(format!("machine.1.{pid}.new"));
-        std::fs::write(&other, b"unfinished").unwrap();
-        let shared = Shared::open_or_create(&path, &HEADER, LEN, 2).unwrap();
+        crate::ok(std::fs::write(&other, b"unfinished"));
+        let shared = crate::ok(Shared::open_or_create(&path, &HEADER, LEN, 2));
         assert_eq!(shared.words()[0].load(SeqCst), HEADER[0]);
-        assert_eq!(std::fs::read(other).unwrap(), b"unfinished");
-        assert_eq!(std::fs::read_dir(held.path()).unwrap().count(), 2);
+        assert_eq!(crate::ok(std::fs::read(other)), b"unfinished");
+        assert_eq!(crate::ok(std::fs::read_dir(held.path())).count(), 2);
     }
 
     /// Invariant: a file of another length is refused naming it, and left as it is.
@@ -340,13 +340,13 @@ mod tests {
     fn a_file_of_another_length_is_refused_and_left_whole() {
         let held = dir("length");
         let path = held.join("machine.1");
-        std::fs::write(&path, [7u8; 10]).unwrap();
+        crate::ok(std::fs::write(&path, [7u8; 10]));
         let Err(error) = Shared::open_or_create(&path, &HEADER, LEN, 2) else {
             panic!("a file of 10 bytes was mapped as {LEN} words");
         };
         assert!(matches!(error.why, SharedWhy::Length { bytes: 10, want: 128 }), "{error}");
         assert!(error.to_string().contains(&path.display().to_string()), "{error}");
-        assert_eq!(std::fs::read(&path).unwrap(), [7u8; 10], "the file was changed");
+        assert_eq!(crate::ok(std::fs::read(&path)), [7u8; 10], "the file was changed");
     }
 
     /// Invariant: a file of another identity (another magic or layout) is refused naming the
@@ -355,7 +355,7 @@ mod tests {
     fn a_file_of_another_identity_is_refused() {
         let held = dir("identity");
         let path = held.join("machine.1");
-        drop(Shared::open_or_create(&path, &HEADER, LEN, 2).expect("the file is made"));
+        drop(crate::ok(Shared::open_or_create(&path, &HEADER, LEN, 2)));
         let Err(error) = Shared::open_or_create(&path, &[HEADER[0], 2], LEN, 2) else {
             panic!("a file of layout 1 was mapped as layout 2");
         };
@@ -367,12 +367,12 @@ mod tests {
     fn a_wait_nobody_wakes_ends_at_its_deadline() {
         let held = dir("deadline");
         let path = held.join("machine.1");
-        let shared = Shared::open_or_create(&path, &HEADER, LEN, 2).expect("the file is made");
+        let shared = crate::ok(Shared::open_or_create(&path, &HEADER, LEN, 2));
         let clock = Monotonic::new();
         let wait = Duration::from_millis(30);
-        let waited = shared
-            .wait("a test's wait nobody wakes", 5, 0, Deadline::after(clock.now(), wait), &clock)
-            .unwrap();
+        let waited = crate::ok(shared.wait(
+            "a test's wait nobody wakes", 5, 0, Deadline::after(clock.now(), wait), &clock,
+        ));
         assert_eq!(waited, Waited::Deadline);
         assert!(clock.now() >= wait);
     }
@@ -384,9 +384,9 @@ mod tests {
     fn a_wait_is_woken_through_another_mapping() {
         let held = dir("wake");
         let path = held.join("machine.1");
-        let waiter_side = Arc::new(Shared::open_or_create(&path, &HEADER, LEN, 2).unwrap());
-        let waker_side = Shared::open_or_create(&path, &HEADER, LEN, 2).unwrap();
-        let waiter = std::thread::Builder::new()
+        let waiter_side = Arc::new(crate::ok(Shared::open_or_create(&path, &HEADER, LEN, 2)));
+        let waker_side = crate::ok(Shared::open_or_create(&path, &HEADER, LEN, 2));
+        let waiter = crate::ok(std::thread::Builder::new()
             .name("shared-wait-test".into())
             .spawn({
                 let shared = waiter_side.clone();
@@ -397,16 +397,16 @@ mod tests {
                     (waited, clock.now())
                 }
             })
-            .unwrap();
+        );
         let clock = Monotonic::new();
         while !waiter.is_finished() {
             waker_side.wake_all(4);
             let pause = Deadline::after(clock.now(), Duration::from_millis(5));
-            crate::wait::sleep_until("a test's pause between wakes", pause, &clock).unwrap();
+            crate::ok(crate::wait::sleep_until("a test's pause between wakes", pause, &clock));
             assert!(clock.now() < Duration::from_secs(30), "the waiter was never woken");
         }
-        let (waited, took) = waiter.join().unwrap();
-        assert_eq!(waited.unwrap(), Waited::Ready(()));
+        let (waited, took) = crate::ok(waiter.join());
+        assert_eq!(crate::ok(waited), Waited::Ready(()));
         assert!(took < Duration::from_secs(30), "the wait took {took:?}");
         assert_eq!(waiter_side.words()[4].load(SeqCst), 0);
     }

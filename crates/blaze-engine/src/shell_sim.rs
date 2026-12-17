@@ -39,6 +39,7 @@
 //! machine's clock, held to the same core (`the_shell_on_threads_answers_as_the_core`). The
 //! adapter's worked example is the `Outlines` kind at the end.
 
+use crate::test_support::Require;
 use core::cell::{Cell as Counter, RefCell};
 use core::fmt;
 use core::panic::AssertUnwindSafe;
@@ -298,7 +299,7 @@ impl<'a> Pool<'a> for ThreadPool {
             for _ in 0..self.threads {
                 scope.spawn(|| {
                     loop {
-                        let taken = next.lock().expect("shell simulation job queue poisoned").next();
+                        let taken = next.lock().require("shell simulation job queue poisoned").next();
                         let Some(job) = taken else { break };
                         let began = since(epoch);
                         if began.0 > until.0 {

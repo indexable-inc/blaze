@@ -2887,7 +2887,12 @@ pub const fn footprint_limit() -> crate::Unbuilt {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        Api, COLD_PRIVATE, CStr, Rusage, RusageInfoV4, SYMBOLS, UNBUILT, c_int, cold, ffi,
+        has_extended_acl, has_extended_acl_fd, is_terminal, park, process_usage, sched_yield,
+        set_process_name, size_of, sysctl_u32, thread_counts, timebase, window_size,
+    };
+    use crate::test_support::ok;
     use std::string::ToString;
 
     use crate::posix::thread::RTLD_DEFAULT;
@@ -2950,7 +2955,7 @@ mod tests {
     /// A pipe is not a terminal, and has no window size: `ENOTTY`, named.
     #[test]
     fn a_pipe_is_not_a_terminal() {
-        let (read, write) = crate::posix::io::pipe().unwrap();
+        let (read, write) = ok(crate::posix::io::pipe());
         for end in [read, write] {
             assert!(!is_terminal(end.fd()));
             assert_eq!(window_size(end.fd()), Err(crate::Errno::NoTty));
@@ -2963,23 +2968,22 @@ mod tests {
     #[test]
     fn the_variadic_entries_pass_what_was_given() {
         let dir = std::env::temp_dir().join(format!("blaze-sys-cold-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = std::ffi::CString::new(dir.join("made").into_os_string().into_encoded_bytes()).unwrap();
+        ok(std::fs::create_dir_all(&dir));
+        let path = ok(std::ffi::CString::new(dir.join("made").into_os_string().into_encoded_bytes()));
         // SAFETY: live NUL-terminated path and promoted int mode for O_CREAT.
         let fd = unsafe { cold::openat(libc::AT_FDCWD, path.as_ptr(), libc::O_CREAT | libc::O_WRONLY | libc::O_EXCL, 0o640i32) };
         assert!(fd >= 0, "openat created the file");
         // SAFETY: openat returned a fresh nonnegative descriptor, transferred exactly once.
         let owner = unsafe { crate::posix::io::OwnedFd::from_raw(fd) };
-        let mode = std::fs::metadata(dir.join("made")).unwrap();
+        let mode = ok(std::fs::metadata(dir.join("made")));
         // Apply the same umask and directory defaults without changing process-wide state.
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        let control = std::fs::OpenOptions::new()
+        let control = ok(std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o640)
-            .open(dir.join("control"))
-            .unwrap();
-        assert_eq!(mode.permissions().mode() & 0o777, control.metadata().unwrap().permissions().mode() & 0o777);
+            .open(dir.join("control")));
+        assert_eq!(mode.permissions().mode() & 0o777, ok(control.metadata()).permissions().mode() & 0o777);
         // SAFETY: owner keeps fd open. FIOCLEX and both fcntl queries take no
         // argument. FIONBIO reads one aligned, live int.
         unsafe {
@@ -2990,7 +2994,7 @@ mod tests {
             assert_ne!(libc::fcntl(fd, libc::F_GETFL) & libc::O_NONBLOCK, 0);
         }
         drop(owner);
-        std::fs::remove_dir_all(&dir).unwrap();
+        ok(std::fs::remove_dir_all(&dir));
     }
 
     /// The control of the test above: a name libSystem does not export is not found, so a
@@ -3017,17 +3021,17 @@ mod tests {
     fn the_meters_calls_exist_and_answer() {
         let found = cold::lookup(c"thread_selfcounts");
         assert!(!found.is_null(), "libSystem has no `thread_selfcounts` on this macOS");
-        let before = thread_counts().expect("THSC_TIME_CPI answers on this Mac");
+        let before = ok(thread_counts());
         let mut spin = 0u64;
         for at in 0..1_000_000u64 {
             spin = core::hint::black_box(spin.wrapping_add(at));
         }
-        let after = thread_counts().expect("THSC_TIME_CPI answers on this Mac");
+        let after = ok(thread_counts());
         assert!(after.instructions > before.instructions + 1_000_000, "a million adds retire a million instructions: {before:?} {after:?}");
         assert!(after.user_mach + after.system_mach > before.user_mach + before.system_mach);
         let (numer, denom) = timebase();
         assert!(numer > 0 && denom > 0);
-        let (usage, info) = process_usage().expect("the process's own usage");
+        let (usage, info) = ok(process_usage());
         assert!(usage.minflt > 0 && info.words[RusageInfoV4::INSTRUCTIONS] >= after.instructions);
         assert_eq!(size_of::<Rusage>(), size_of::<libc::rusage>());
         assert_eq!(core::mem::offset_of!(Rusage, minflt), core::mem::offset_of!(libc::rusage, ru_minflt));
@@ -3125,7 +3129,7 @@ mod tests {
         // access to this 64-byte output and its size fits u32.
         let (len, prog) = unsafe {
             let pid = libc::getpid();
-            let len = cold::proc_name(pid, buf.as_mut_ptr().cast(), u32::try_from(buf.len()).unwrap());
+            let len = cold::proc_name(pid, buf.as_mut_ptr().cast(), ok(u32::try_from(buf.len())));
             let prog = cold::getprogname();
             (len, prog)
         };
@@ -3135,7 +3139,7 @@ mod tests {
         let prog = unsafe { CStr::from_ptr(prog) };
         assert_eq!(prog.to_bytes(), b"blaze-0.20261128.0");
         assert!(len > 0, "proc_name returned {len}");
-        let observed = &buf[..usize::try_from(len).unwrap()];
+        let observed = &buf[..ok(usize::try_from(len))];
         // Unsandboxed processes update XNU `pbi_name` (`proc_name`) directly via `setprogname`;
         // under `blaze test`'s Seatbelt sandbox (`blaze-launcher`), `sysctl-write` is confined.
         assert!(
@@ -3156,37 +3160,35 @@ mod tests {
         if let Err(error) = std::fs::remove_dir_all(&dir) {
             assert_eq!(error.kind(), std::io::ErrorKind::NotFound, "{error}");
         }
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let cpath = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()).unwrap();
+        ok(std::fs::create_dir_all(&dir));
+        ok(std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)));
+        let cpath = ok(std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()));
 
         assert_eq!(has_extended_acl(&cpath), Ok(false), "clean 0700 dir has no extended ACL");
         {
-            let f = std::fs::File::open(&dir).unwrap();
+            let f = ok(std::fs::File::open(&dir));
             assert_eq!(has_extended_acl_fd(crate::Fd::new(f.as_raw_fd())), Ok(false));
         }
 
-        let status = std::process::Command::new("/bin/chmod")
+        let status = ok(std::process::Command::new("/bin/chmod")
             .args(["+a", "everyone allow list"])
             .arg(&dir)
-            .status()
-            .expect("run /bin/chmod +a");
+            .status());
         assert!(status.success(), "/bin/chmod +a failed: {status}");
 
         assert_eq!(has_extended_acl(&cpath), Ok(true), "dir with extended ACL must be detected");
         {
-            let f = std::fs::File::open(&dir).unwrap();
+            let f = ok(std::fs::File::open(&dir));
             assert_eq!(has_extended_acl_fd(crate::Fd::new(f.as_raw_fd())), Ok(true));
         }
 
-        let clear = std::process::Command::new("/bin/chmod")
+        let clear = ok(std::process::Command::new("/bin/chmod")
             .arg("-N")
             .arg(&dir)
-            .status()
-            .expect("run /bin/chmod -N");
+            .status());
         assert!(clear.success(), "/bin/chmod -N failed: {clear}");
         assert_eq!(has_extended_acl(&cpath), Ok(false), "dir after chmod -N has no extended ACL");
 
-        std::fs::remove_dir_all(&dir).unwrap();
+        ok(std::fs::remove_dir_all(&dir));
     }
 }

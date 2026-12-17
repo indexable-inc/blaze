@@ -58,7 +58,7 @@ fn main() {
 
 /// The build script: libusb1-sys's `Command::new("sw_vers").args(["-productVersion"])`.
 fn child() {
-    let out_dir = std::env::var("OUT_DIR").expect("OUT_DIR");
+    let out_dir = std::env::var("OUT_DIR").unwrap_or_else(|e| panic!("OUT_DIR: {e:?}"));
     let said = match std::process::Command::new("sw_vers").args(["-productVersion"]).output() {
         Ok(out) => format!(
             "code={:?}\nstdout={}\nstderr={}",
@@ -68,12 +68,12 @@ fn child() {
         ),
         Err(e) => format!("spawn failed: {e}"),
     };
-    std::fs::write(format!("{out_dir}/answer"), said).expect("OUT_DIR/answer");
+    std::fs::write(format!("{out_dir}/answer"), said).unwrap_or_else(|e| panic!("OUT_DIR/answer: {e:?}"));
     // What the confined script was shown of cargo's variables (the hermetic spec's env is exact
     // pairs: one dropped is a script that cannot find its output folder or its target).
     let seen: std::vec::Vec<std::string::String> =
         SEEN_VARS.iter().map(|name| format!("{name}={}", std::env::var(name).unwrap_or_else(|_| "unset".to_owned()))).collect();
-    std::fs::write(format!("{out_dir}/env"), seen.join("\n")).expect("OUT_DIR/env");
+    std::fs::write(format!("{out_dir}/env"), seen.join("\n")).unwrap_or_else(|e| panic!("OUT_DIR/env: {e:?}"));
 }
 
 /// The variables the script reports back, as cargo and Step-A determinism set them for a build script.
@@ -101,13 +101,16 @@ fn run_once(name: &str, pins: Option<&FactPins>) -> Run {
     let root = std::env::temp_dir().join(format!("blaze-n7-{}-{name}", std::process::id()));
     _ = std::fs::remove_dir_all(&root);
     for dir in ["package", "out", "shelf", "sdk/include", "work", "files"] {
-        std::fs::create_dir_all(root.join(dir)).expect("a test folder");
+        std::fs::create_dir_all(root.join(dir)).unwrap_or_else(|e| panic!("a test folder: {e:?}"));
     }
-    let root = root.canonicalize().expect("the folder's real path");
-    let text = |dir: &str| root.join(dir).to_str().expect("a UTF-8 temp path").to_owned();
+    let root = root.canonicalize().unwrap_or_else(|e| panic!("the folder's real path: {e:?}"));
+    let text = |dir: &str| root.join(dir).to_str().unwrap_or_else(|| panic!("a UTF-8 temp path")).to_owned();
     let (package, out, shelf, sdk, work, files) = (text("package"), text("out"), text("shelf"), text("sdk"), text("work"), text("files"));
-    let exe = std::env::current_exe().expect("the test binary").canonicalize().expect("its real path");
-    let exe = exe.to_str().expect("a UTF-8 path").to_owned();
+    let exe = std::env::current_exe()
+        .unwrap_or_else(|e| panic!("the test binary: {e:?}"))
+        .canonicalize()
+        .unwrap_or_else(|e| panic!("its real path: {e:?}"));
+    let exe = exe.to_str().unwrap_or_else(|| panic!("a UTF-8 path")).to_owned();
 
     // The command's edge, then the run: the shim (this binary) placed, a facts folder made.
     let shim = native_facts::place_shim(&work, &exe).unwrap_or_else(|e| panic!("{e}"));
@@ -150,8 +153,8 @@ fn run_once(name: &str, pins: Option<&FactPins>) -> Run {
         above: 0,
         limits: bstd::io::Limits::USUAL,
     })
-    .expect("native root world");
-    let fs_root = io.need_fs().expect("fs").root();
+    .unwrap_or_else(|e| panic!("native root world: {e:?}"));
+    let fs_root = io.need_fs().unwrap_or_else(|e| panic!("fs: {e:?}")).root();
     let script = NativeScript {
         // A test's run: no record is kept, so any key names its trees.
         key: blaze_ids::ContentId([7; 32]),
@@ -171,12 +174,16 @@ fn run_once(name: &str, pins: Option<&FactPins>) -> Run {
     };
     let ran = run_script(&script, alloc).unwrap_or_else(|e| panic!("{e}"));
     // A stored file of the record: its bytes in the file area under its digest.
-    let stored = ran.outputs.stored_file("answer").expect("the script's OUT_DIR/answer");
+    let stored = ran.outputs.stored_file("answer").unwrap_or_else(|| panic!("the script's OUT_DIR/answer"));
     let name = blaze_hex::Hex(&stored.sha256);
-    let answer = std::string::String::from_utf8_lossy(&std::fs::read(format!("{files}/{name}")).expect("the stored answer in the area")).into_owned();
-    let stored = ran.outputs.stored_file("env").expect("the script's OUT_DIR/env");
+    let answer = std::string::String::from_utf8_lossy(&std::fs::read(format!("{files}/{name}"))
+        .unwrap_or_else(|e| panic!("the stored answer in the area: {e:?}")))
+        .into_owned();
+    let stored = ran.outputs.stored_file("env").unwrap_or_else(|| panic!("the script's OUT_DIR/env"));
     let name = blaze_hex::Hex(&stored.sha256);
-    let seen = std::string::String::from_utf8_lossy(&std::fs::read(format!("{files}/{name}")).expect("the stored env in the area")).into_owned();
+    let seen = std::string::String::from_utf8_lossy(&std::fs::read(format!("{files}/{name}"))
+        .unwrap_or_else(|e| panic!("the stored env in the area: {e:?}")))
+        .into_owned();
     // The folders are the real ones (the script writes there); cargo's others as given; one job;
     // Step-A deterministic locale/clock/tz/ar vars always set.
     let expected = format!(
@@ -209,11 +216,11 @@ fn the_native_script_gets_the_pinned_version() {
 
 /// Real `anyhow`-style build script child running inside Seatbelt/Landlock confinement.
 fn probe_child() {
-    let out_dir = std::env::var("OUT_DIR").expect("OUT_DIR");
-    let pkg_dir = std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR");
+    let out_dir = std::env::var("OUT_DIR").unwrap_or_else(|e| panic!("OUT_DIR: {e:?}"));
+    let pkg_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|e| panic!("CARGO_MANIFEST_DIR: {e:?}"));
     // asks blaze: probe_child spawns blaze-fact-shim via $RUSTC, not rustc
-    let rustc = std::env::var("RUSTC").expect("RUSTC");
-    let mode = std::env::var(PROBE_CHILD).expect("PROBE_CHILD");
+    let rustc = std::env::var("RUSTC").unwrap_or_else(|e| panic!("RUSTC: {e:?}"));
+    let mode = std::env::var(PROBE_CHILD).unwrap_or_else(|e| panic!("PROBE_CHILD: {e:?}"));
 
     let run_rustc = |args: &[&str], bootstrap: Option<&str>| -> std::string::String {
         // asks blaze: probe_child spawns blaze-fact-shim via $RUSTC, not rustc
@@ -227,7 +234,7 @@ fn probe_child() {
                 cmd.env_remove("RUSTC_BOOTSTRAP");
             }
         }
-        let out = cmd.output().expect("spawn rustc shim");
+        let out = cmd.output().unwrap_or_else(|e| panic!("spawn rustc shim: {e:?}"));
         format!(
             "code={:?}|stdout={}|stderr={}",
             out.status.code(),
@@ -277,7 +284,8 @@ fn probe_child() {
         "no-checker" => run_rustc(&anyhow_args, None),
         other => panic!("unexpected probe child mode {other}"),
     };
-    std::fs::write(format!("{out_dir}/probe_report"), report).expect("OUT_DIR/probe_report");
+    std::fs::write(format!("{out_dir}/probe_report"), report)
+        .unwrap_or_else(|e| panic!("OUT_DIR/probe_report: {e:?}"));
 }
 
 struct TestProbeChecker {
@@ -334,15 +342,20 @@ fn run_probe_case(
     let root = std::env::temp_dir().join(format!("blaze-anyhow-rpc-{}-{name}", std::process::id()));
     _ = std::fs::remove_dir_all(&root);
     for dir in ["package/src/probe", "out", "shelf", "sdk/include", "work", "files"] {
-        std::fs::create_dir_all(root.join(dir)).expect("test dir");
+        std::fs::create_dir_all(root.join(dir)).unwrap_or_else(|e| panic!("test dir: {e:?}"));
     }
-    std::fs::write(root.join("package/src/probe/nightly.rs"), ANYHOW_NIGHTLY_SNIPPET).expect("nightly.rs");
-    std::fs::write(root.join("package/src/probe/unknown.rs"), UNKNOWN_PROBE_SNIPPET).expect("unknown.rs");
-    let root = root.canonicalize().expect("real root");
-    let text = |dir: &str| root.join(dir).to_str().expect("utf8").to_owned();
+    std::fs::write(root.join("package/src/probe/nightly.rs"), ANYHOW_NIGHTLY_SNIPPET)
+        .unwrap_or_else(|e| panic!("nightly.rs: {e:?}"));
+    std::fs::write(root.join("package/src/probe/unknown.rs"), UNKNOWN_PROBE_SNIPPET)
+        .unwrap_or_else(|e| panic!("unknown.rs: {e:?}"));
+    let root = root.canonicalize().unwrap_or_else(|e| panic!("real root: {e:?}"));
+    let text = |dir: &str| root.join(dir).to_str().unwrap_or_else(|| panic!("utf8")).to_owned();
     let (package, out, shelf, sdk, work, files) = (text("package"), text("out"), text("shelf"), text("sdk"), text("work"), text("files"));
-    let exe = std::env::current_exe().expect("exe").canonicalize().expect("real exe");
-    let exe = exe.to_str().expect("utf8").to_owned();
+    let exe = std::env::current_exe()
+        .unwrap_or_else(|e| panic!("exe: {e:?}"))
+        .canonicalize()
+        .unwrap_or_else(|e| panic!("real exe: {e:?}"));
+    let exe = exe.to_str().unwrap_or_else(|| panic!("utf8")).to_owned();
 
     let shim = native_facts::place_shim(&work, &exe).unwrap_or_else(|e| panic!("{e}"));
     let facts: ShimRun = native_facts::prepare_with_probes(&shim, &work, "anyhow-k", None, PROBE_HOST, &Table::EMPTY, alloc)
@@ -386,8 +399,8 @@ fn run_probe_case(
         above: 0,
         limits: bstd::io::Limits::USUAL,
     })
-    .expect("native root world");
-    let fs_root = io.need_fs().expect("fs").root();
+    .unwrap_or_else(|e| panic!("native root world: {e:?}"));
+    let fs_root = io.need_fs().unwrap_or_else(|e| panic!("fs: {e:?}")).root();
     let script = NativeScript {
         key: ContentId([9; 32]),
         program: &exe,
@@ -406,9 +419,10 @@ fn run_probe_case(
     };
     let ran = run_script(&script, alloc).unwrap_or_else(|e| panic!("{e}"));
     let rpc_report = rpc_server.map(|s| s.finish().unwrap_or_else(|e| panic!("{e}")));
-    let stored = ran.outputs.stored_file("probe_report").expect("OUT_DIR/probe_report");
+    let stored = ran.outputs.stored_file("probe_report").unwrap_or_else(|| panic!("OUT_DIR/probe_report"));
     let report = std::string::String::from_utf8_lossy(
-        &std::fs::read(format!("{files}/{}", blaze_hex::Hex(&stored.sha256))).expect("stored probe_report"),
+        &std::fs::read(format!("{files}/{}", blaze_hex::Hex(&stored.sha256)))
+            .unwrap_or_else(|e| panic!("stored probe_report: {e:?}")),
     )
     .into_owned();
     let asked = native_facts::reads_with_rpc(&facts, None, rpc_report.as_ref(), alloc).unwrap_or_else(|e| panic!("{e}"));

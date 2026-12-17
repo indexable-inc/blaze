@@ -191,11 +191,11 @@ fn draw(tape: &Tape) -> Result<Vec<Body>, Broke> {
             holders.push(tape.index(units, "only holder"));
         }
         // Rank is the crate list's order here; a model of the rank itself is the planner's.
-        let base = u64::try_from(b).expect("body index") * 10;
+        let base = crate::ok(u64::try_from(b)) * 10;
         // A body reads `test` under some holders: its answer there is its own.
         let answers = holders
             .iter()
-            .map(|u| if tape.one_in(3, "differs") { base + 1 + u64::try_from(*u).expect("unit index") } else { base })
+            .map(|u| if tape.one_in(3, "differs") { base + 1 + crate::ok(u64::try_from(*u)) } else { base })
             .collect();
         bodies.push(Body { name: Name::new(Kind::BodyCheck, subject(tape, "body")?), holders, answers });
     }

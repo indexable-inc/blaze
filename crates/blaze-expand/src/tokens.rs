@@ -1787,7 +1787,13 @@ mod text_tests {
     use blaze_ids::{ContentId, Hasher};
     use blaze_sim::{Config, Tape};
 
-    use super::*;
+    use super::{
+        Alloc, BUFFERED, Buf, Buffered, CapVec, CrateItemKey, Ctx, CtxNode, DefSite, Delim, Edition,
+        Ident, InputShape, LitKind, Mark, MarkOf, Raw, Sink, Spacing, StreamError, StreamMark, Table,
+        Token, TokenKind, TokenStream, Transparency, WholeText, guard, index, lex, lex_inside,
+        lex_marked, probe_row, row_slot,
+    };
+    use crate::{ok, some};
     use crate::atoms::{Atoms, AtomsBuilder};
 
     #[test]
@@ -1795,18 +1801,18 @@ mod text_tests {
         let alloc = blaze_own::testing::heap().alloc();
         let ctx = Ctx::root(Edition::E2024);
         let mut stream = TokenStream::new_in(alloc);
-        stream.ident("x", ctx).expect("one identifier");
+        ok(stream.ident("x", ctx));
         // Place the counter one separator and one raw literal from the cap.
         let raw = LitKind::StrRaw(u8::MAX);
         stream.tables.0.spelled = crate::limit::OUTPUT_BYTES - (1 + 3 + 2 * usize::from(u8::MAX));
         let before = stream.mark();
-        stream.literal(raw, "", 0, ctx).expect("exact fit");
+        ok(stream.literal(raw, "", 0, ctx));
         let full = stream.clone_in(alloc);
         assert_eq!(stream.ident("y", ctx), Err(StreamError::TooLarge { table: Table::Text }));
         assert_eq!(stream, full);
         stream.truncate(before);
         assert_eq!(stream.literal(raw, "x", 0, ctx), Err(StreamError::TooLarge { table: Table::Text }));
-        stream.literal(raw, "", 0, ctx).expect("rollback restores the budget");
+        ok(stream.literal(raw, "", 0, ctx));
         assert_eq!(stream.mark(), full.mark());
     }
 
@@ -1814,7 +1820,7 @@ mod text_tests {
     fn doubling_is_checked_against_both_remaining_tables_before_reserve() {
         let alloc = blaze_own::testing::heap().alloc();
         let mut stream = TokenStream::new_in(alloc);
-        stream.ident("x", Ctx::root(Edition::E2015)).expect("one identifier");
+        ok(stream.ident("x", Ctx::root(Edition::E2015)));
         let rows = crate::limit::OUTPUT_BYTES / core::mem::size_of::<Token>();
         let bytes = crate::limit::OUTPUT_BYTES;
         assert_eq!(stream.check_growth(rows - 1, bytes - 1), Ok(()));
@@ -1834,7 +1840,7 @@ mod text_tests {
     fn forced_keywords_follow_the_lexer_but_never_become_one_name() {
         let alloc = blaze_own::testing::heap().alloc();
         for edition in [Edition::E2015, Edition::E2018] {
-            let stream = lex_inside("k#fn", edition, alloc).unwrap();
+            let stream = ok(lex_inside("k#fn", edition, alloc));
             assert_eq!(stream.len(), 3);
             assert_eq!(stream.text_at(0), "k");
             assert!(matches!(stream.tokens()[1].kind, TokenKind::Punct { char: '#', .. }));
@@ -1845,7 +1851,7 @@ mod text_tests {
             let mut stream = TokenStream::new_in(alloc);
             assert_eq!(stream.ident("k#fn", Ctx::root(edition)), Err(StreamError::ForcedKeyword));
             assert!(stream.is_empty());
-            stream.ident("r#fn", Ctx::root(edition)).unwrap();
+            ok(stream.ident("r#fn", Ctx::root(edition)));
             assert!(matches!(stream.tokens()[0].kind, TokenKind::Ident { raw: Raw::Yes, .. }));
         }
     }
@@ -1855,7 +1861,7 @@ mod text_tests {
         let alloc = blaze_own::testing::heap().alloc();
         let mut scratch = Buf::new_in(alloc);
         for (source, symbol) in [("cafe\u{301}", "café"), ("각", "각"), ("K", "K")] {
-            let stream = lex_inside(source, Edition::E2021, alloc).unwrap();
+            let stream = ok(lex_inside(source, Edition::E2021, alloc));
             assert_eq!(Ident(stream.text_at(0)).nfc(&mut scratch), Ok(symbol));
             assert_eq!(Ident(source).hash(7), Ident(symbol).hash(7));
             assert_eq!(stream.text_at(0), source);
@@ -1868,21 +1874,21 @@ mod text_tests {
         let alloc = blaze_own::testing::heap().alloc();
         let edition = Edition::E2021;
         let text = ")/// doc";
-        let stream = lex_inside(text, edition, alloc).expect("stray closer then doc");
+        let stream = ok(lex_inside(text, edition, alloc));
         assert_eq!(stream.len(), 7);
         assert!(matches!(stream.tokens()[0].kind, TokenKind::Punct { char: ')', .. }));
         assert_eq!(stream.text_at(5), " doc");
-        let places = input_places(text, InputShape::Inside, edition, alloc).expect("doc places");
+        let places = ok(input_places(text, InputShape::Inside, edition, alloc));
         assert_eq!(places.len(), stream.len());
         assert_eq!(places[0], (0, 1));
         assert_eq!(&places[1..], &[(1, 8); 6]);
 
         let text = "[x// rest";
-        let stream = lex_inside(text, edition, alloc).expect("unfinished bracket");
+        let stream = ok(lex_inside(text, edition, alloc));
         assert_eq!(stream.len(), 3);
         assert_eq!(stream.tokens()[1].kind.spacing(), Spacing::Alone);
         assert_eq!(stream.tokens()[2].kind, TokenKind::Close(Delim::Bracket));
-        let places = input_places(text, InputShape::Inside, edition, alloc).expect("bracket places");
+        let places = ok(input_places(text, InputShape::Inside, edition, alloc));
         assert_eq!(places.as_slice(), &[(0, 1), (1, 2), (9, 9)]);
     }
 
@@ -1890,13 +1896,13 @@ mod text_tests {
     fn inside_preserves_header_like_tokens_and_boundary_spacing() {
         let alloc = blaze_own::testing::heap().alloc();
         for text in ["", ")", "#!foo", "---\nx\n---\n", "x", "x ", "'a", "[x]", "x +"] {
-            let inside = lex_inside(text, Edition::E2021, alloc).expect("call input");
+            let inside = ok(lex_inside(text, Edition::E2021, alloc));
             let mut source = Buf::new_in(alloc);
             source.push_char('{');
             source.push_str(text);
             source.push_char('}');
-            let whole = lex(source.as_str(), Edition::E2021, alloc).expect("whole group");
-            assert_eq!(inside, whole.copy_in(1..whole.len() - 1, alloc).expect("contents"), "{text}");
+            let whole = ok(lex(source.as_str(), Edition::E2021, alloc));
+            assert_eq!(inside, ok(whole.copy_in(1..whole.len() - 1, alloc)), "{text}");
         }
     }
 
@@ -1905,7 +1911,7 @@ mod text_tests {
         let alloc = blaze_own::testing::heap().alloc();
         let mut stream = TokenStream::new_in(alloc);
         let ctx = Ctx::root(Edition::E2021);
-        stream.ident("before", ctx).expect("identifier");
+        ok(stream.ident("before", ctx));
         let before = stream.clone_in(alloc);
         let literal = |suffix_len| TokenKind::Literal {
             kind: LitKind::Str, suffix_len, spacing: Spacing::Alone,
@@ -1919,7 +1925,7 @@ mod text_tests {
             assert_eq!(stream, before);
         }
         for suffix_len in [0, 2, 4] {
-            stream.push_joined(literal(suffix_len), "é", "β", ctx).expect("valid boundary");
+            ok(stream.push_joined(literal(suffix_len), "é", "β", ctx));
             assert_eq!(stream.text_at(stream.len() - 1), "éβ");
         }
     }
@@ -1956,7 +1962,7 @@ mod text_tests {
                 1 if separate => Some(mark(2)),
                 _ => None,
             };
-            let stream = lex_marked("'a", Edition::E2021, &marks, alloc).unwrap();
+            let stream = ok(lex_marked("'a", Edition::E2021, &marks, alloc));
             let tokens = stream.tokens();
             assert_eq!(stream.non_transparent_mark(tokens[0].ctx), Some(mark(1).as_outer_mark()));
             assert_eq!(stream.non_transparent_mark(tokens[1].ctx),
@@ -1969,10 +1975,10 @@ mod text_tests {
                 11 => Some(mark(2)),
                 _ => None,
             };
-            let item = lex_marked("#[derive(A,B)] struct S;", Edition::E2021, &marks, alloc).unwrap();
-            let mut derives = crate::ItemAttrs::new(item).derives(&mut |_, _| Ok::<bool, ()>(true)).unwrap().unwrap();
-            let _ = derives.call_site(first, Edition::E2021).unwrap();
-            [derives.call_site(0, Edition::E2021).unwrap(), derives.call_site(1, Edition::E2021).unwrap()]
+            let item = ok(lex_marked("#[derive(A,B)] struct S;", Edition::E2021, &marks, alloc));
+            let mut derives = some(ok(crate::ItemAttrs::new(item).derives(&mut |_, _| Ok::<bool, ()>(true))));
+            let _ = ok(derives.call_site(first, Edition::E2021));
+            [ok(derives.call_site(0, Edition::E2021)), ok(derives.call_site(1, Edition::E2021))]
         };
         let forward = sites(0);
         assert_ne!(forward[0].ctx, forward[1].ctx);
@@ -1990,11 +1996,11 @@ mod text_tests {
             site: DefSite { krate: CrateItemKey(ContentId([3; 32])), module: None },
             local_inner: true,
         };
-        let ctx = stream.context(CtxNode { parent: Ctx::root(Edition::E2015), mark }).unwrap();
-        stream.ident("gen", ctx).unwrap();
+        let ctx = ok(stream.context(CtxNode { parent: Ctx::root(Edition::E2015), mark }));
+        ok(stream.ident("gen", ctx));
         let origins = [crate::TokenOrigin::Made(Transparency::Transparent)];
-        let bytes = crate::token_record(arena, &stream, &origins, &crate::OriginMaps::NONE).unwrap();
-        let record = blaze_tokens::Tokens::open(bytes).unwrap();
+        let bytes = ok(crate::token_record(arena, &stream, &origins, &crate::OriginMaps::NONE));
+        let record = ok(blaze_tokens::Tokens::open(bytes));
         assert_eq!(record.edition(0), Edition::E2024);
         assert_eq!(record.mark(0), Some(crate::token_record::record_mark(mark)));
         assert_eq!(stream.non_transparent_mark(ctx), None);
@@ -2021,46 +2027,46 @@ mod text_tests {
             node(MarkOf::Outer(ContentId(id)))
         };
         // Keep both equal marks off row zero so lookup must rebuild and probe the index.
-        let first = stream.context(outer(u32::MAX)).expect("first");
-        let own = stream.context(node(MarkOf::This)).expect("own mark");
+        let first = ok(stream.context(outer(u32::MAX)));
+        let own = ok(stream.context(node(MarkOf::This)));
         let count = if cfg!(miri) { 48 } else { 4096 };
         for n in 0..count {
-            assert_eq!(stream.context(outer(n)).expect("insert").node(), Some(n + 2));
+            assert_eq!(ok(stream.context(outer(n))).node(), Some(n + 2));
         }
         let checkpoint = stream.mark();
-        stream.context(outer(count)).expect("context before its first token");
+        ok(stream.context(outer(count)));
         stream.truncate(checkpoint);
         assert_eq!(stream.contexts().len(), checkpoint.contexts);
         for n in count..2 * count {
-            let ctx = stream.context(outer(n)).expect("temporary");
-            stream.punct('+', Spacing::Alone, ctx).expect("one token");
+            let ctx = ok(stream.context(outer(n)));
+            ok(stream.punct('+', Spacing::Alone, ctx));
         }
         stream.truncate(checkpoint);
         for n in (0..count).rev() {
-            assert_eq!(stream.context(outer(n)).expect("lookup").node(), Some(n + 2));
+            assert_eq!(ok(stream.context(outer(n))).node(), Some(n + 2));
         }
-        assert_eq!(stream.context(outer(count + 7)).expect("reinsert").node(), Some(count + 2));
-        let parent = stream.context(outer(0)).unwrap();
-        let child = stream.context(CtxNode { parent: own, ..outer(3) }).unwrap();
-        let duplicate = stream.context(CtxNode { parent, ..outer(3) }).unwrap();
-        stream.ident("child", duplicate).unwrap();
+        assert_eq!(ok(stream.context(outer(count + 7))).node(), Some(count + 2));
+        let parent = ok(stream.context(outer(0)));
+        let child = ok(stream.context(CtxNode { parent: own, ..outer(3) }));
+        let duplicate = ok(stream.context(CtxNode { parent, ..outer(3) }));
+        ok(stream.ident("child", duplicate));
         stream.seal(ContentId([0; 32]));
-        let canonical = stream.context(CtxNode { parent: own, ..outer(3) }).unwrap();
+        let canonical = ok(stream.context(CtxNode { parent: own, ..outer(3) }));
         assert_eq!(stream.tokens()[0].ctx, canonical);
         assert_eq!(stream.tokens()[0].ctx.raw() + 1, child.raw());
         assert_eq!(stream.context(outer(0)), Ok(own));
         let mut copy = stream.clone_in(alloc);
         assert_eq!(copy.context(outer(0)), Ok(own));
         assert_eq!(copy, stream);
-        let last = copy.context(outer(count + 7)).unwrap();
-        copy.ident("sealed", last).unwrap();
+        let last = ok(copy.context(outer(count + 7)));
+        ok(copy.ident("sealed", last));
         let mut expansion = crate::Expansion::new_in(alloc);
         expansion.tokens = copy.clone_in(alloc);
         for _ in 0..2 {
             expansion.origins.push(crate::TokenOrigin::Made(Transparency::Transparent));
         }
-        let bytes = expansion.write_record(blaze_own::testing::arena(), &crate::OriginMaps::NONE).unwrap();
-        let read = crate::Expansion::read_record(&bytes, alloc).unwrap();
+        let bytes = ok(expansion.write_record(blaze_own::testing::arena(), &crate::OriginMaps::NONE));
+        let read = ok(crate::Expansion::read_record(&bytes, alloc));
         assert_eq!(read, expansion);
         assert_eq!(read.tokens.tokens()[1].ctx, last);
         copy.clear();
@@ -2077,8 +2083,8 @@ mod text_tests {
             source.0.resize(2 * depth, b']');
             source.0.extend_from_slice(b"{[)]");
         }
-        let text = core::str::from_utf8(&source.0).expect("ASCII");
-        let stream = lex(text, Edition::E2021, alloc).expect("punctuation and groups");
+        let text = ok(core::str::from_utf8(&source.0));
+        let stream = ok(lex(text, Edition::E2021, alloc));
         let tokens = stream.tokens();
         assert_eq!(tokens.len(), 3 * depth + 5);
         for token in &tokens[depth..2 * depth] {
@@ -2119,13 +2125,12 @@ mod text_tests {
                 text.push_str(PIECES[tape.index(PIECES.len(), "piece")]);
             }
             let as_str = text.as_str();
-            let pushed = match tape.below(4, "kind") {
+            let pushed = ok(match tape.below(4, "kind") {
                 0 => stream.push(TokenKind::Ident { raw: Raw::No, spacing: Spacing::Alone }, as_str, ctx).map(|()| as_str),
                 1 => stream.punct('+', Spacing::Joint, ctx).map(|()| ""),
                 2 => stream.literal(LitKind::Str, as_str, 0, ctx).map(|()| as_str),
                 _ => stream.open(Delim::Paren, ctx).map(|()| ""),
-            }
-            .expect("a drawn stream is small");
+            });
             keep(texts, pushed);
         }
         stream
@@ -2190,22 +2195,21 @@ mod text_tests {
                 let drawn_text = with alloc = alloc { piece_text(tape) };
                 let text = drawn_text.as_str();
                 let path = tape.index(PATHS.len(), "path");
-                let small = "a drawn stream is small";
                 match path {
                     0 => {
-                        stream.push(ident, text, ctx).expect(small);
+                        ok(stream.push(ident, text, ctx));
                         with alloc = alloc { keep(want, text) };
                     }
                     1 => {
-                        stream.ident(text, ctx).expect(small);
+                        ok(stream.ident(text, ctx));
                         with alloc = alloc { keep(want, text.strip_prefix("r#").unwrap_or(text)) };
                     }
                     2 => {
-                        stream.punct('+', Spacing::Joint, ctx).expect(small);
+                        ok(stream.punct('+', Spacing::Joint, ctx));
                         with alloc = alloc { keep(want, "") };
                     }
                     3 => {
-                        stream.literal(LitKind::Str, text, 0, ctx).expect(small);
+                        ok(stream.literal(LitKind::Str, text, 0, ctx));
                         with alloc = alloc { keep(want, text) };
                     }
                     4 => {
@@ -2213,25 +2217,25 @@ mod text_tests {
                             true => stream.open(Delim::Paren, ctx),
                             false => stream.close(Delim::Paren, ctx),
                         };
-                        pushed.expect(small);
+                        ok(pushed);
                         with alloc = alloc { keep(want, "") };
                     }
                     5 => {
-                        stream.push_whole(ident, WholeText::of(text), ctx).expect(small);
+                        ok(stream.push_whole(ident, WholeText::of(text), ctx));
                         with alloc = alloc { keep(want, text) };
                     }
                     6 | 8 if other.is_empty() => continue,
                     6 => {
                         let at = tape.index(other.len(), "copied");
-                        stream.push_whole(other.tokens()[at].kind, other.whole_at(at), ctx).expect(small);
+                        ok(stream.push_whole(other.tokens()[at].kind, other.whole_at(at), ctx));
                         with alloc = alloc { keep(want, other_texts.0[at].as_str()) };
                     }
                     7 => {
                         let tail_text = with alloc = alloc { piece_text(tape) };
                         let tail = tail_text.as_str();
-                        let suffix_len = u32::try_from(tail.len()).expect("a drawn suffix is small");
+                        let suffix_len = ok(u32::try_from(tail.len()));
                         let kind = TokenKind::Literal { kind: LitKind::Str, suffix_len, spacing: Spacing::Alone };
-                        stream.push_joined(kind, text, tail, ctx).expect(small);
+                        ok(stream.push_joined(kind, text, tail, ctx));
                         let mut joined = drawn_text;
                         joined.push_str(tail);
                         with alloc = alloc {
@@ -2241,7 +2245,7 @@ mod text_tests {
                     }
                     8 => {
                         let at = tape.index(other.len(), "copied");
-                        stream.push_from(&other, at).expect(small);
+                        ok(stream.push_from(&other, at));
                         with alloc = alloc { keep(want, other_texts.0[at].as_str()) };
                     }
                     9 => with alloc = alloc { marks.0.push((stream.mark(), want.len())) },
@@ -2263,27 +2267,27 @@ mod text_tests {
                 reads_back(&stream, want, PATHS[path]);
             }
 
-            let copy = stream.copy_in(0..stream.len(), alloc).expect("a drawn stream is small");
+            let copy = ok(stream.copy_in(0..stream.len(), alloc));
             reads_back(&copy, want, "copy_in");
             reads_back(&stream.clone_in(alloc), want, "clone_in");
 
             let mut builder = AtomsBuilder::new_in(alloc, tape.below(u64::MAX, "seed"));
             let mut interned = guard(CapVec::<u32>::new(), alloc);
             with alloc = alloc {
-                builder.intern_stream(&stream, &mut interned.0).expect("a drawn stream is small");
+                ok(builder.intern_stream(&stream, &mut interned.0));
             }
             let built = builder.finish();
             let mut rows = guard(CapVec::<u8>::new(), alloc);
             with alloc = alloc { built.rows(&interned.0, &mut rows.0) };
-            let atoms = Atoms::of(&built.atoms, &built.text).expect("a written atom table is one");
-            let back = TokenStream::from_rows(&atoms, &rows.0, ctx, alloc).expect("a table's own rows");
+            let atoms = ok(Atoms::of(&built.atoms, &built.text));
+            let back = ok(TokenStream::from_rows(&atoms, &rows.0, ctx, alloc));
             reads_back(&back, want, "from_rows");
             let proof = atoms.checked();
             // SAFETY: `built.atoms` and `built.text` are the very bytes `Atoms::of` proved just
             // above, and nothing has written them since (`built` is not borrowed mutably).
-            let again = unsafe { proof.atoms(&built.atoms, &built.text) }.expect("the proved lengths");
+            let again = some(unsafe { proof.atoms(&built.atoms, &built.text) });
             let mut grown = stream.clone_in(alloc);
-            again.extend_rows(&mut grown, &rows.0, |_| ctx).expect("a table's own rows");
+            ok(again.extend_rows(&mut grown, &rows.0, |_| ctx));
             let mut twice = guard(CapVec::<Buf<'_>>::new(), alloc);
             for text in want.iter().chain(want.iter()) {
                 with alloc = alloc { keep(&mut twice.0, text.as_str()) };
@@ -2299,7 +2303,7 @@ mod text_tests {
         let alloc = blaze_own::testing::heap().alloc();
         let ctx = Ctx::root(Edition::E2021);
         let mut stream = TokenStream::new_in(alloc);
-        stream.push(TokenKind::Ident { raw: Raw::No, spacing: Spacing::Alone }, "é", ctx).expect("one token");
+        ok(stream.push(TokenKind::Ident { raw: Raw::No, spacing: Spacing::Alone }, "é", ctx));
         let before = stream.clone_in(alloc);
         stream.truncate(StreamMark { tokens: 0, text: 1, contexts: 0, spelled: 0 });
         assert_eq!(stream, before);
@@ -2320,7 +2324,7 @@ mod text_tests {
             for (at, text) in texts.0.iter().enumerate() {
                 assert_eq!(stream.text_at(at), text.as_str(), "token {at}");
             }
-            let copy = stream.copy_in(0..stream.len(), alloc).expect("a drawn stream is small");
+            let copy = ok(stream.copy_in(0..stream.len(), alloc));
             assert!(copy == stream, "a copy token by token is the stream");
             for at in 0..stream.len() {
                 assert_eq!(copy.text_at(at), stream.text_at(at), "copied token {at}");

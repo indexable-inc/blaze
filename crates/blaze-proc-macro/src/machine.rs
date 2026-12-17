@@ -397,6 +397,7 @@ impl<'io, 'a, P: Planted<BuildScriptPlant>> Machine<()> for BuildScriptExecMachi
 
 #[cfg(test)]
 mod tests {
+    use crate::TestValue as _;
     use blaze_own::{Alloc, testing::heap, with_brand};
     use bstd::machine::{
         CancelAction, CancelReason, DriveError, DriveOpts, GraceBudget, Handler, Machine, Perform,
@@ -424,7 +425,7 @@ mod tests {
                 SimProcsHandler::new(SimProcsOpts { brand, max_children: 4, alloc });
             handler
                 .register("/build/script", ExitCode::Code(0))
-                .expect("register build script");
+                .required("register build script");
 
             let child = match Handler::perform(
                 &mut handler,
@@ -435,9 +436,9 @@ mod tests {
                 }),
                 core::convert::identity,
             )
-            .expect("infallible handler")
+            .required("infallible handler")
             {
-                Perform::Answered(res) => res.expect("spawn ok"),
+                Perform::Answered(res) => res.required("spawn ok"),
                 Perform::Stopped(_) => unreachable!("SimProcsHandler does not stop"),
             };
             let child_slot = child.slot();
@@ -464,7 +465,7 @@ mod tests {
                             assert!(matches!(next.phase(), Phase::Cancelling(_)));
                         }
                         turn = match Handler::perform(&mut handler, request, core::convert::identity)
-                            .expect("infallible handler")
+                            .required("infallible handler")
                         {
                             Perform::Answered(ans) => next.resume(ans, &mut ()),
                             Perform::Stopped(_) => unreachable!("SimProcsHandler does not stop"),
@@ -483,7 +484,7 @@ mod tests {
             out_sig = sig;
         });
 
-        (out_err.expect("cancellation produced typed error"), out_sig)
+        (out_err.required("cancellation produced typed error"), out_sig)
     }
 
     #[test]
@@ -496,7 +497,7 @@ mod tests {
                 SimProcsHandler::new(SimProcsOpts { brand, max_children: 4, alloc });
             handler
                 .register("/build/ok-script", ExitCode::Code(0))
-                .expect("register ok script");
+                .required("register ok script");
 
             let machine = BuildScriptExecMachine::new(SpawnOpts {
                 program: "/build/ok-script",
@@ -520,7 +521,7 @@ mod tests {
                 SimProcsHandler::new(SimProcsOpts { brand, max_children: 4, alloc });
             handler
                 .register("/build/fail-script", ExitCode::Code(1))
-                .expect("register fail script");
+                .required("register fail script");
 
             let machine = BuildScriptExecMachine::new(SpawnOpts {
                 program: "/build/fail-script",

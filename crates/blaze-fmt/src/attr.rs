@@ -10,7 +10,7 @@ use blaze_trace::debug;
 use self::doc_comment::DocCommentFormatter;
 use crate::comment::{CommentStyle, contains_comment, rewrite_doc_comment};
 use crate::config::IndentStyle;
-use crate::config::lists::*;
+use crate::config::lists::{ListTactic, SeparatorTactic};
 use crate::expr::rewrite_literal;
 use crate::lists::{ListFormatting, Separator, definitive_tactic, itemize_list, write_list};
 use crate::overflow;

@@ -822,7 +822,11 @@ impl<'k, 'a, C: ?Sized> Kinds<'k, 'a, C> {
 
 #[cfg(test)]
 mod stage_order_tests {
-    use super::*;
+    use super::{
+        CellId, ContentId, Failure, Key, Kind, KindFacts, KindTable, Name, Outcome, ROW_CELL, Ran,
+        Recorded, Refusal, RowFacts, Source, Stage, preceding_stages_mask, stage_precedes,
+    };
+    use crate::test_support::Require;
 
     #[test]
     fn finished_result_cannot_omit_a_late_read_or_refusal() {
@@ -837,7 +841,7 @@ mod stage_order_tests {
         let read = CellId { of: Name::new(Kind::Signature, ContentId([3; 32])), cell: ROW_CELL };
         for source in [Late(false), Late(true)] {
             let host = Recorded::new(&source, name, crate::sim::alloc());
-            let reads = host.reads().expect("initial list");
+            let reads = host.reads().require("initial list");
             let result = Outcome::failed(ContentId([2; 32]), Failure::ByReads, reads);
             assert_eq!(host.cell(&read).is_ok(), source.0);
             let _ = host.need();
@@ -867,7 +871,7 @@ mod stage_order_tests {
         assert_eq!(host.reads(), Err(conflict));
         let fresh = host.record();
         assert!(fresh.cell(&read).is_ok());
-        assert_eq!(fresh.reads().expect("one answered read").len(), 1);
+        assert_eq!(fresh.reads().require("one answered read").len(), 1);
         assert_eq!(fresh.reads(), Err(Refusal::ReadsTaken { name }));
     }
 
@@ -894,7 +898,7 @@ mod stage_order_tests {
             KindFacts { kind: Kind::BodyCheck, stage: Stage::Bodies, grows_into: None },
             KindFacts { kind: Kind::Lint, stage: Stage::Lints, grows_into: None },
         ])
-        .expect("distinct kinds");
+        .require("distinct kinds");
         assert!(table.grows_by(Kind::CrateScope, Stage::Bodies));
         assert_eq!(table.grower_stage(Stage::Bodies), Some(Stage::Names));
         assert!(!table.grows_by(Kind::CrateScope, Stage::Lints));

@@ -816,7 +816,7 @@ mod tests {
         }
         let refused = map.try_get_or_insert_with(&arena, 9, || unreachable!("not run on a refusal")).expect_err("full");
         assert_eq!(refused.value, 9);
-        assert_eq!(map.try_insert(&arena, 3, 33).expect("a replace needs no room"), Some(30));
+        assert!(matches!(map.try_insert(&arena, 3, 33), Ok(Some(30))), "a replace needs no room");
         counted.inner().assert_never_freed();
     }
 
@@ -850,7 +850,9 @@ mod tests {
             with alloc = arena.alloc() {
                 let mut set = Set::with_hasher(Clustered);
                 for key in [3, 1, 3, 2].into_iter().chain((0..40u64).filter(|key| key % 4 != 0)) {
-                    set.try_insert(key).expect("room in a test arena");
+                    if let Err(error) = set.try_insert(key) {
+                        panic!("room in a test arena: {error:?}");
+                    }
                 }
                 // Removals, so the clone has dead slots to copy (the hasher crowds every key into
                 // two groups).

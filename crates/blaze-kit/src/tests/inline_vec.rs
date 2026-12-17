@@ -24,7 +24,10 @@ fn zero_inline_slots_keep_aligned_zsts_without_allocating() {
 
     let before = DROPS.load(Ordering::Relaxed);
     let alloc = counted();
-    let mut v: InlineVec<Marker, 0, _> = InlineVec::try_with_capacity_in(usize::MAX, &alloc).expect("zero-sized elements");
+    let mut v = match InlineVec::<Marker, 0, _>::try_with_capacity_in(usize::MAX, &alloc) {
+        Ok(v) => v,
+        Err(error) => panic!("zero-sized elements: {error:?}"),
+    };
     assert!(v.remove(0).is_none());
     assert!(v.swap_remove(usize::MAX).is_none());
     v.push(Marker);

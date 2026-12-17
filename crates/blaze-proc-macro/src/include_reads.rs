@@ -559,7 +559,11 @@ pub(crate) use publication::{ensure_child, stage_file};
 
 #[cfg(feature = "runtime")]
 mod publication {
-    use super::*;
+    use super::{ErrorKind, File, invalid, io, validate};
+    #[cfg(unix)]
+    use super::child;
+    #[cfg(windows)]
+    use super::reject_reparse;
 
     fn leaf(name: &str) -> io::Result<()> {
         validate(name)?;

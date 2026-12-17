@@ -621,7 +621,7 @@ mod tests {
     const L: Key = Key([5, 9, 9, 9]);
 
     fn table(plant: ClaimPlant) -> ClaimTable<TestHeap> {
-        ClaimTable::planted_in(8, 4, plant, TestHeap).expect("a small table")
+        crate::ok(ClaimTable::planted_in(8, 4, plant, TestHeap))
     }
 
     fn s(n: usize) -> impl Iterator<Item = Step> {
@@ -711,7 +711,8 @@ mod tests {
         let t = table(plant);
         match threads::two(schedule, || t.claim(K, TaskId(0)).map(seen_of), || t.claim(K, TaskId(1)).map(seen_of)) {
             (Ended::Done(Ok(a)), Ended::Done(Ok(b))) => Some((a, b)),
-            _ => None,
+            (Ended::Running | Ended::Asleep | Ended::Done(Err(_)), _)
+            | (Ended::Done(Ok(_)), Ended::Running | Ended::Asleep | Ended::Done(Err(_))) => None,
         }
     }
 
@@ -727,11 +728,11 @@ mod tests {
         let (published, waited) = threads::two(schedule, || woken(claim.publish(7)), || t.wait(at, TaskId(1)));
         let woken = match published {
             Ended::Done(woken) => Some(woken),
-            _ => None,
+            Ended::Running | Ended::Asleep => None,
         };
         let waited = match waited {
             Ended::Done(Ok(waited)) => Some(waited),
-            _ => None,
+            Ended::Running | Ended::Asleep | Ended::Done(Err(_)) => None,
         };
         (waited, woken)
     }
@@ -741,7 +742,7 @@ mod tests {
             (Some(Waited::Parked), Some(woken)) => woken.contains(&TaskId(1)),
             (Some(Waited::Ready(value)), _) => *value == 7,
             (Some(Waited::Cycle { .. } | Waited::Abandoned { .. }), _) => false,
-            _ => true,
+            (None, _) | (Some(Waited::Parked), None) => true,
         }
     }
 
@@ -753,7 +754,8 @@ mod tests {
         let (at_a, at_b) = (a.at(), b.at());
         let got = match threads::two(schedule, || t.wait(at_b, TaskId(0)), || t.wait(at_a, TaskId(1))) {
             (Ended::Done(Ok(x)), Ended::Done(Ok(y))) => Some((x, y)),
-            _ => None,
+            (Ended::Running | Ended::Asleep | Ended::Done(Err(_)), _)
+            | (Ended::Done(Ok(_)), Ended::Running | Ended::Asleep | Ended::Done(Err(_))) => None,
         };
         let _ = (woken(a.publish(0)), woken(b.publish(0)));
         got
@@ -780,7 +782,7 @@ mod tests {
                     match got.0 {
                         Some(Waited::Parked) if got.1.is_some() => tape.reached("a waiter parked and was woken"),
                         Some(Waited::Ready(_)) => tape.reached("a waiter found the slot published"),
-                        _ => {}
+                        None | Some(Waited::Parked | Waited::Cycle { .. } | Waited::Abandoned { .. }) => {}
                     }
                     match none_lost(&got) {
                         true => Ok(()),

@@ -118,7 +118,7 @@ pub fn decapsulate_with_psk(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{KeyExchange, PreSharedKey, decapsulate_with_psk, encapsulate_with_psk};
 
     #[test]
     fn recommended_xwing_psk_round_trip() {
@@ -128,15 +128,15 @@ mod tests {
         let domain = b"blaze-cluster-link-v1";
 
         let (ct, ss_enc) =
-            encapsulate_with_psk(kp.public_key(), rand, &psk, domain).expect("encaps with psk");
+            crate::ok(encapsulate_with_psk(kp.public_key(), rand, &psk, domain), "encaps with psk");
         let ss_dec =
-            decapsulate_with_psk(kp.secret_key(), &ct, &psk, domain).expect("decaps with psk");
+            crate::ok(decapsulate_with_psk(kp.secret_key(), &ct, &psk, domain), "decaps with psk");
         assert_eq!(ss_enc, ss_dec);
 
         // Wrong PSK yields a completely different shared secret.
         let wrong_psk = PreSharedKey::from_bytes([0x56u8; 32]);
         let ss_wrong =
-            decapsulate_with_psk(kp.secret_key(), &ct, &wrong_psk, domain).expect("decaps");
+            crate::ok(decapsulate_with_psk(kp.secret_key(), &ct, &wrong_psk, domain), "decaps");
         assert_ne!(ss_enc, ss_wrong);
     }
 }

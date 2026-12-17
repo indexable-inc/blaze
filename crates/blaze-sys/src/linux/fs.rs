@@ -292,13 +292,14 @@ pub fn write_from_address(fd: Fd, at: usize, len: usize) -> Result<usize, Errno>
 
 #[cfg(test)]
 mod write_from_address_tests {
+    use crate::test_support::ok;
     use super::{PipeFlags, pipe2, read, write_from_address};
     use crate::Errno;
 
     /// A readable address is copied into the pipe; address 0 is `EFAULT`, nothing copied.
     #[test]
     fn an_unreadable_address_is_a_fault() {
-        let (reader, writer) = pipe2(PipeFlags::CLOSE_ON_EXEC).unwrap();
+        let (reader, writer) = ok(pipe2(PipeFlags::CLOSE_ON_EXEC));
         let bytes = *b"0123456789abcdef";
         assert_eq!(write_from_address(writer.fd(), bytes.as_ptr().expose_provenance(), 16), Ok(16));
         let mut back = [0u8; 16];
@@ -675,6 +676,7 @@ pub fn open_by_handle_at(mount: Fd, handle: &FileHandle, flags: OpenFlags) -> Re
 
 #[cfg(test)]
 mod file_handle_tests {
+    use crate::test_support::ok;
     use super::{AtFlags, CWD, FileHandle, MAX_HANDLE_SZ, OpenFlags, name_to_handle_at, open_by_handle_at};
     use crate::{Errno, Path};
 
@@ -691,7 +693,7 @@ mod file_handle_tests {
     /// for want of `CAP_DAC_READ_SEARCH`).
     #[test]
     fn a_handle_is_taken_and_opened() {
-        assert_eq!(MAX_HANDLE_SZ, usize::try_from(libc::MAX_HANDLE_SZ).unwrap());
+        assert_eq!(MAX_HANDLE_SZ, ok(usize::try_from(libc::MAX_HANDLE_SZ)));
         assert_eq!(core::mem::offset_of!(FileHandle, f_handle), size_of::<libc::file_handle>());
         assert_eq!(FileHandle::new(1, &[0; MAX_HANDLE_SZ + 1]), Err(Errno::Overflow));
         let (handle, _mount) = match name_to_handle_at(CWD, Path::new(c"/"), AtFlags::FOLLOW) {
@@ -703,8 +705,8 @@ mod file_handle_tests {
             Err(other) => panic!("name_to_handle_at(/): {other}"),
         };
         assert!(!handle.bytes().is_empty());
-        let again = FileHandle::new(handle.handle_type, handle.bytes()).unwrap();
-        let root = super::openat(CWD, Path::new(c"/"), OpenFlags::DIRECTORY | OpenFlags::CLOSE_ON_EXEC, 0).unwrap();
+        let again = ok(FileHandle::new(handle.handle_type, handle.bytes()));
+        let root = ok(super::openat(CWD, Path::new(c"/"), OpenFlags::DIRECTORY | OpenFlags::CLOSE_ON_EXEC, 0));
         match open_by_handle_at(root.fd(), &again, OpenFlags::PATH | OpenFlags::CLOSE_ON_EXEC) {
             Ok(opened) => assert!(opened.fd().raw() >= 0),
             Err(Errno::Perm | Errno::BadF) => eprintln!("open_by_handle_at refused: no CAP_DAC_READ_SEARCH"),

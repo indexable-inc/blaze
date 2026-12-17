@@ -6,7 +6,7 @@
 use std::thread;
 
 use super::{CHUNK, SHELF, SPAN_POOL, SPAN_WARM, SPANS, ShelfSize, WARM, WARM_ALL, pooled_span_bytes, size_shelf, spare_bytes, task, trim_spare};
-use crate::Tag;
+use crate::{Tag, ok};
 
 #[test]
 fn a_shelf_is_sized_by_its_machine() {
@@ -58,20 +58,19 @@ fn a_128_thread_machine_keeps_its_idle_frames_under_its_bound() {
         })
         .collect::<Vec<_>>()
         .into_iter()
-        .map(|thread| thread.join().expect("a worker"))
+        .map(|thread| ok(thread.join()))
         .max()
         .unwrap_or(0);
     assert!(most <= wide.bytes(), "a 128-thread machine's worker keeps {most} bytes warm, past {}", wide.bytes());
     assert!(128 * most <= 1024 << 20);
-    let today = thread::spawn(busy_then_spare).join().expect("the control's thread");
+    let today = ok(thread::spawn(busy_then_spare).join());
     assert!(today > wide.bytes(), "the control: an unsized shelf keeps {today} bytes, no more than a sized one's {}", wide.bytes());
     assert!(today <= WARM);
-    let eight = thread::spawn(|| {
+    let eight = ok(thread::spawn(|| {
         size_shelf(ShelfSize::for_threads(8));
         busy_then_spare()
     })
-    .join()
-    .expect("the eight-thread machine's worker");
+    .join());
     assert_eq!(eight, today, "a thread of an eight-thread machine keeps what it kept");
     assert!(today >= 3 * CHUNK, "the work leaves chunks warm: {today}");
 }
@@ -90,7 +89,7 @@ fn spans_past_a_shelf_go_to_the_bounded_pool() {
             nested(depth - 1);
         });
     }
-    thread::spawn(|| {
+    ok(thread::spawn(|| {
         size_shelf(ShelfSize::for_threads(128));
         for _ in 0..3 {
             nested(SPAN_POOL + 4);
@@ -99,8 +98,7 @@ fn spans_past_a_shelf_go_to_the_bounded_pool() {
         }
         trim_spare(0);
     })
-    .join()
-    .expect("the spans' thread");
+    .join());
 }
 
 /// Non-task frames (`Frame::new`) reuse spans through the process's span pool, and cooling the
@@ -111,7 +109,7 @@ fn non_task_frames_reuse_pooled_spans_and_cool_without_munmap() {
 
     // Warm one 3 MiB span via a non-task frame and release it into the pool.
     {
-        let frame = Frame::new(Tag::Other).expect("non-task frame");
+        let frame = ok(Frame::new(Tag::Other));
         let big = frame.alloc_slice_fill_with(3 << 20, |i| i.to_le_bytes()[0]);
         assert_eq!(big[(3 << 20) - 1], u8::MAX);
     }
@@ -126,7 +124,7 @@ fn non_task_frames_reuse_pooled_spans_and_cool_without_munmap() {
 
     // A second non-task frame reuses the cooled span cleanly.
     {
-        let frame = Frame::new(Tag::Other).expect("second non-task frame");
+        let frame = ok(Frame::new(Tag::Other));
         let big = frame.alloc_slice_fill_with(3 << 20, |i| (i.wrapping_mul(3)).to_le_bytes()[0]);
         assert_eq!(big[(3 << 20) - 1], (((3usize << 20) - 1).wrapping_mul(3)).to_le_bytes()[0]);
     }
@@ -141,8 +139,8 @@ fn non_task_frames_reuse_pooled_spans_and_cool_without_munmap() {
 fn warm_frame_trim_reuses_chunks_with_zero_purges_under_cap() {
     use super::Frame;
 
-    thread::spawn(|| {
-        let mut frame = Frame::with_reserve(32 << 20, Tag::Other).expect("non-task frame");
+    ok(thread::spawn(|| {
+        let mut frame = ok(Frame::with_reserve(32 << 20, Tag::Other));
 
         // Warm 4 chunks (<= MAG_CAP = 8) on this thread's magazine.
         frame.with_reset(CHUNK, |f| {
@@ -166,7 +164,7 @@ fn warm_frame_trim_reuses_chunks_with_zero_purges_under_cap() {
                 let before = blaze_meter::Meter::now();
                 frame.reset();
                 frame.trim(CHUNK);
-                trim_other_calls += before.used().expect("same thread").calls(blaze_meter::Call::Other).0;
+                trim_other_calls += ok(before.used()).calls(blaze_meter::Call::Other).0;
                 assert_eq!(frame.committed(), CHUNK);
 
                 // Cycle B: allocate 4 chunks, then reset + `Frame::trim(0)` (releases `current` warm too).
@@ -180,7 +178,7 @@ fn warm_frame_trim_reuses_chunks_with_zero_purges_under_cap() {
                 let before = blaze_meter::Meter::now();
                 frame.reset();
                 frame.trim(0);
-                trim_other_calls += before.used().expect("same thread").calls(blaze_meter::Call::Other).0;
+                trim_other_calls += ok(before.used()).calls(blaze_meter::Call::Other).0;
                 assert_eq!(frame.committed(), 0);
             }
         });
@@ -191,8 +189,7 @@ fn warm_frame_trim_reuses_chunks_with_zero_purges_under_cap() {
         );
         assert_eq!(used.allocations, 0, "warm Frame::trim loop allocates nothing on global heap");
     })
-    .join()
-    .expect("warm trim thread");
+    .join());
 }
 
 /// Over the warm cap, `Space::trim_to` enforces a single-trimmer `AtomicBool`, sorts and coalesces
@@ -252,10 +249,10 @@ fn deterministic_chunk_magazine_conservation_under_concurrent_load() {
     let handles: Vec<_> = (0..16usize)
         .map(|tid| {
             thread::spawn(move || {
-                let mut rng = blaze_rng::SplitMix64::new(0xfeed_face_0000_0000 ^ (u64::try_from(tid).expect("fits u64")));
-                let mut frame = Frame::with_reserve(32 << 20, Tag::Other).expect("non-task frame");
+                let mut rng = blaze_rng::SplitMix64::new(0xfeed_face_0000_0000 ^ crate::tag::as_u64(tid));
+                let mut frame = ok(Frame::with_reserve(32 << 20, Tag::Other));
                 for round in 0..24usize {
-                    let blocks = 1 + usize::try_from(rng.next_u64() % 10).expect("small remainder");
+                    let blocks = 1 + ok(usize::try_from(rng.next_u64() % 10));
                     let keep = if round % 3 == 0 { 0 } else { CHUNK };
                     // Non-task frame (`task == false`) hitting per-worker magazine & batch-4 spill.
                     frame.with_reset(keep, |f| {
@@ -277,7 +274,7 @@ fn deterministic_chunk_magazine_conservation_under_concurrent_load() {
                     });
                     // Task frame (`task == true`) hitting Shelf + per-worker magazine.
                     task(Tag::Codegen, |f| {
-                        let task_blocks = 1 + usize::try_from(rng.next_u64() % 6).expect("small remainder");
+                        let task_blocks = 1 + ok(usize::try_from(rng.next_u64() % 6));
                         for blk in 0..task_blocks {
                             let pat = ((tid.wrapping_mul(19)).wrapping_add(round + blk)).to_le_bytes()[0];
                             let s = f.alloc_slice_fill_with(1 << 20, |_| pat);
@@ -301,7 +298,7 @@ fn deterministic_chunk_magazine_conservation_under_concurrent_load() {
         .collect();
 
     for handle in handles {
-        handle.join().expect("magazine stress worker");
+        ok(handle.join());
     }
     let _ = chunks::trim();
 }
@@ -340,7 +337,7 @@ fn settle_spare_cools_only_calling_thread_span_shard_without_map_fixed() {
             let my_shard = thread_span_shard();
             shard_a.store(my_shard, Ordering::Release);
             {
-                let frame = Frame::new(Tag::Other).expect("frame a");
+                let frame = ok(Frame::new(Tag::Other));
                 let big = frame.alloc_slice_fill_with(3 << 20, |i| i.to_le_bytes()[0]);
                 assert_eq!(big[(3 << 20) - 1], u8::MAX);
             }
@@ -360,7 +357,7 @@ fn settle_spare_cools_only_calling_thread_span_shard_without_map_fixed() {
             let before = blaze_meter::Meter::now();
             cool_span_pool_shard(my_shard);
             assert_eq!(
-                before.used().expect("same thread").calls(blaze_meter::Call::Mmap).0, 0,
+                ok(before.used()).calls(blaze_meter::Call::Mmap).0, 0,
                 "discard_after cooling must issue 0 MAP_FIXED/mmap syscalls"
             );
             let a_after = pooled_span_bytes_shard(my_shard);
@@ -377,7 +374,7 @@ fn settle_spare_cools_only_calling_thread_span_shard_without_map_fixed() {
             // Re-warm shard A and verify `ask_spare_cool()` + `settle_spare()` cools shard A
             // alone (leaving shard B warm).
             {
-                let frame = Frame::new(Tag::Other).expect("frame a2");
+                let frame = ok(Frame::new(Tag::Other));
                 let big = frame.alloc_slice_fill_with(3 << 20, |i| i.to_le_bytes()[0]);
                 assert_eq!(big[(3 << 20) - 1], u8::MAX);
             }
@@ -410,7 +407,7 @@ fn settle_spare_cools_only_calling_thread_span_shard_without_map_fixed() {
             let my_shard = thread_span_shard();
             shard_b.store(my_shard, Ordering::Release);
             {
-                let frame = Frame::new(Tag::Other).expect("frame b");
+                let frame = ok(Frame::new(Tag::Other));
                 let big = frame.alloc_slice_fill_with(3 << 20, |i| (i ^ 0x5a).to_le_bytes()[0]);
                 assert_eq!(big[(3 << 20) - 1], u8::MAX ^ 0x5a);
             }
@@ -432,6 +429,6 @@ fn settle_spare_cools_only_calling_thread_span_shard_without_map_fixed() {
         })
     };
 
-    ha.join().expect("thread A");
-    hb.join().expect("thread B");
+    ok(ha.join());
+    ok(hb.join());
 }

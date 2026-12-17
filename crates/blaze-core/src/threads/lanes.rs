@@ -444,7 +444,10 @@ mod tests {
 
     use blaze_sim::{Broke, Config, Tape};
 
-    use super::*;
+    use super::{
+        Dispatch, Full, LANES, Lane, LanePlant, Limits, NoPlant, OneLane, Placed, Planted,
+        Split, Ticket, TwoLanes,
+    };
 
     /// 100 ms: a barrier's time in the simulation.
     const BARRIER_NS: u64 = 100_000_000;
@@ -543,7 +546,9 @@ mod tests {
                             self.ran[job.id].ended_ns = at;
                             self.dispatch.ended(job.ticket, self.ran[job.id].taken_ns - job.asked_ns);
                             while let Some(start) = self.dispatch.promote(lane) {
-                                let job = self.backlogs[i].pop_front().expect("the core's backlog is the model's");
+                                let Some(job) = self.backlogs[i].pop_front() else {
+                                    panic!("the core's backlog is the model's");
+                                };
                                 if start {
                                     self.threads[i].push(None);
                                 }

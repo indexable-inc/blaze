@@ -476,7 +476,14 @@ pub(crate) fn parse_digits(bytes: &[u8]) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        Errno, ProcRates, ProcTelemetry, compute_proc_cpu_x10, compute_proc_rates, format_proc_path,
+        parse_linux_proc_pid_io, parse_linux_proc_pid_stat, parse_linux_proc_pid_status,
+        parse_linux_proc_pid_status_with_rss,
+    };
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    use super::sample_proc_telemetry;
+    use crate::test_support::ok;
 
     #[test]
     fn compute_proc_rates_calculates_cpu_pct_and_io_bps() {
@@ -527,7 +534,7 @@ mod tests {
     #[test]
     fn linux_proc_parsers_decode_stat_status_io_and_paths() {
         let mut path_buf = [0u8; 40];
-        let p = format_proc_path(4219, b"status", &mut path_buf).expect("path fits");
+        let p = ok(format_proc_path(4219, b"status", &mut path_buf));
         assert_eq!(p.bytes(), b"/proc/4219/status");
         let mut tiny = [0u8; 8];
         assert_eq!(format_proc_path(4219, b"status", &mut tiny).err(), Some(Errno::NameTooLong));
@@ -555,8 +562,8 @@ mod tests {
         assert_eq!(sample_proc_telemetry(0), Err(Errno::Inval));
         assert_eq!(sample_proc_telemetry(-1), Err(Errno::Inval));
 
-        let self_pid = i32::try_from(std::process::id()).unwrap();
-        let sample = sample_proc_telemetry(self_pid).expect("sample self telemetry");
+        let self_pid = ok(i32::try_from(std::process::id()));
+        let sample = ok(sample_proc_telemetry(self_pid));
         assert!(sample.phys_footprint_bytes > 0, "expected nonzero footprint: {sample:?}");
         assert!(sample.threads >= 1, "expected at least 1 thread: {sample:?}");
     }

@@ -612,14 +612,17 @@ mod native {
 
         use core::time::Duration;
 
-        use super::*;
+        use super::{Asked, By, Held, ParentSignals, Plant, SignalError, caught_action, sigaction};
+        use blaze_sys::posix::{signal as sig, types::sighandler_t};
+        use core::ffi::c_int;
+        use crate::ok;
 
         /// SIGINT's and SIGQUIT's handler for the test's own "before" state: a distinct
         /// address to see come back, and a stray signal does not end the test binary.
         extern "C" fn noted(_: c_int) {}
 
         fn handler(signal: c_int) -> sighandler_t {
-            sigaction(signal, None).expect("a read of a disposition").sa_sigaction
+            ok(sigaction(signal, None)).sa_sigaction
         }
 
         /// Prints "run signals: held ignores INT and QUIT, catches TERM, restores on return and
@@ -630,11 +633,11 @@ mod native {
         fn held_ignores_catches_and_restores_on_every_path() {
             let set = caught_action(noted);
             let mine = set.sa_sigaction;
-            let first_int = sigaction(sig::SIGINT, Some(&set)).expect("SIGINT set");
-            let first_quit = sigaction(sig::SIGQUIT, Some(&set)).expect("SIGQUIT set");
-            let first_term = sigaction(sig::SIGTERM, None).expect("SIGTERM read");
+            let first_int = ok(sigaction(sig::SIGINT, Some(&set)));
+            let first_quit = ok(sigaction(sig::SIGQUIT, Some(&set)));
+            let first_term = ok(sigaction(sig::SIGTERM, None));
             {
-                let mut held = Held::hold().expect("a hold");
+                let mut held = ok(Held::hold());
                 assert_eq!(Held::hold().map(drop), Err(SignalError::AlreadyHeld), "one holder per process");
                 assert_eq!(handler(sig::SIGINT), sig::SIG_IGN);
                 assert_eq!(handler(sig::SIGQUIT), sig::SIG_IGN);
@@ -649,21 +652,21 @@ mod native {
             assert_eq!(handler(sig::SIGQUIT), mine, "SIGQUIT back after a return");
             assert_eq!(handler(sig::SIGTERM), first_term.sa_sigaction, "SIGTERM back after a return");
             let unwound = std::panic::catch_unwind(|| {
-                let _held = Held::hold().expect("a hold after the first ended");
+                let _held = ok(Held::hold());
                 panic!("an unwind through a hold");
             });
             assert!(unwound.is_err());
             assert_eq!(handler(sig::SIGINT), mine, "SIGINT back after an unwind");
             assert_eq!(handler(sig::SIGQUIT), mine, "SIGQUIT back after an unwind");
-            drop(Held::hold_with(Plant::RestoreSkipsQuit).expect("a planted hold"));
+            drop(ok(Held::hold_with(Plant::RestoreSkipsQuit)));
             let planted_caught = handler(sig::SIGQUIT) != mine;
             assert!(planted_caught, "the planted drop that skips SIGQUIT is seen by the after-check");
-            sigaction(sig::SIGQUIT, Some(&first_quit)).expect("the test's SIGQUIT back");
+            ok(sigaction(sig::SIGQUIT, Some(&first_quit)));
             // A command's own signals (`Asked`), in this one function for the same reason:
             // SIGINT and SIGTERM are a stop (the first kept), SIGUSR1 a status taken once.
-            let first_usr1 = sigaction(sig::SIGUSR1, None).expect("SIGUSR1 read");
+            let first_usr1 = ok(sigaction(sig::SIGUSR1, None));
             {
-                let asked = Asked::hold().expect("an asked hold");
+                let asked = ok(Asked::hold());
                 assert_eq!(Held::hold().map(drop), Err(SignalError::AlreadyHeld), "one holder of the dispositions: Held beside Asked");
                 assert_eq!(Asked::hold().map(drop), Err(SignalError::AlreadyHeld), "one Asked");
                 let requests = asked.requests();
@@ -678,7 +681,7 @@ mod native {
             assert_eq!(handler(sig::SIGINT), mine, "SIGINT back after an asked hold");
             assert_eq!(handler(sig::SIGTERM), first_term.sa_sigaction, "SIGTERM back after an asked hold");
             assert_eq!(handler(sig::SIGUSR1), first_usr1.sa_sigaction, "SIGUSR1 back after an asked hold");
-            sigaction(sig::SIGINT, Some(&first_int)).expect("the test's SIGINT back");
+            ok(sigaction(sig::SIGINT, Some(&first_int)));
             println!("run signals: held ignores INT and QUIT, catches TERM, restores on return and unwind; the planted skipped restore is caught; asked takes INT and TERM as a stop, USR1 as a status, and restores");
         }
     }
@@ -686,7 +689,7 @@ mod native {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Arrived, Deadline, Duration, ParentSignals, Relay, RelayAct, Scripted};
 
     /// Prints "run signals: relay forwards once, kills at the grace's end, bounds the wait".
     #[test]

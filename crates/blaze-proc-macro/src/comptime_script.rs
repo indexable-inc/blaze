@@ -1115,41 +1115,42 @@ fn convert_done_reads<P: Planted<ComptimePlant>>(
 #[cfg(test)]
 #[test]
 fn commit_uses_the_lookup_even_if_the_checkout_moves() {
+    use crate::TestValue as _;
     use blaze_roots::{Limits, ReadList, ReadListOpts, RelPath};
     use crate::script_sandbox::RealRoot;
 
     let dir = blaze_core::temp::TempDir::for_test("blaze-traced-lookup-");
-    fs::write(dir.join("input"), b"old").unwrap();
+    fs::write(dir.join("input"), b"old").required("write original input");
     let alloc = blaze_own::testing::heap().alloc();
     let env = Env { vars: GuardedVec::with_capacity_in(0, alloc) };
-    let tree = Tree::Dir(RealRoot::resolve(&dir).unwrap());
-    let root = ScriptRoot::member("").unwrap();
+    let tree = Tree::Dir(RealRoot::resolve(&dir).required("resolve tree"));
+    let root = ScriptRoot::member("").required("member root");
     let deps = DepViews::none();
     let mut driver = TracedDriver::new_planted(
         "test", &tree, &root, &deps, &env, "target", "host", CMode::Built, None, &[], NoPlant,
     );
-    let LookupValue::File(bytes) = driver.answer_look(TREE_ROOT, b"input").unwrap() else {
+    let LookupValue::File(bytes) = driver.answer_look(TREE_ROOT, b"input").required("look up input") else {
         panic!("missing input")
     };
     assert_eq!(bytes.as_ref(), b"old");
-    let LookupValue::Dir(words) = driver.answer_look(TREE_ROOT, b"").unwrap() else {
+    let LookupValue::Dir(words) = driver.answer_look(TREE_ROOT, b"").required("look up root") else {
         panic!("missing root")
     };
     assert_eq!(words.as_slice(), b"input\0");
     let roots = [Root { name: "tree", kind: RootKind::Tree { tree: Digest([0; 32]) } }];
-    let roots = Roots::new(&roots).unwrap();
+    let roots = Roots::new(&roots).required("declare roots");
     let checked = |input, directory| {
         let mut list = ReadList::new(ReadListOpts { limits: Limits::SHIPPED, alloc });
-        list.push(TREE_ROOT, RelPath::new("input", u32::MAX).unwrap(), input).unwrap();
-        list.push(TREE_ROOT, RelPath::new("", u32::MAX).unwrap(), directory).unwrap();
-        list.under(&roots).unwrap()
+        list.push(TREE_ROOT, RelPath::new("input", u32::MAX).required("input path"), input).required("record input");
+        list.push(TREE_ROOT, RelPath::new("", u32::MAX).required("root path"), directory).required("record directory");
+        list.under(&roots).required("validate roots")
     };
     let file = |len| Seen::File { digest: Digest(blaze_ids::b3::hash(&bytes)), len };
-    let listing = Seen::Listing { digest: blaze_roots::listing_digest(["input"]).unwrap() };
+    let listing = Seen::Listing { digest: blaze_roots::listing_digest(["input"]).required("original listing") };
     let reads = checked(file(3), listing);
-    fs::write(dir.join("input"), b"new").unwrap();
-    fs::write(dir.join("other"), b"").unwrap();
-    let committed = convert_done_reads("test", &driver.looks, &deps, &reads, &driver.spawn_reads, NoPlant).unwrap();
+    fs::write(dir.join("input"), b"new").required("replace input");
+    fs::write(dir.join("other"), b"").required("add other");
+    let committed = convert_done_reads("test", &driver.looks, &deps, &reads, &driver.spawn_reads, NoPlant).required("commit reads");
     assert_eq!(committed.len(), 2);
     assert_eq!(committed[0].subject, "dir:");
     assert_eq!(committed[0].digest, Some(listing_answer([(b"input".as_slice(), false)])));
@@ -1159,7 +1160,7 @@ fn commit_uses_the_lookup_even_if_the_checkout_moves() {
         convert_done_reads("test", &driver.looks, &deps, &checked(file(4), listing), &driver.spawn_reads, NoPlant),
         Err(ComptimeScriptError::ReadDigest { .. })
     ));
-    let changed = Seen::Listing { digest: blaze_roots::listing_digest(["input", "other"]).unwrap() };
+    let changed = Seen::Listing { digest: blaze_roots::listing_digest(["input", "other"]).required("changed listing") };
     assert!(matches!(
         convert_done_reads("test", &driver.looks, &deps, &checked(file(3), changed), &driver.spawn_reads, NoPlant),
         Err(ComptimeScriptError::ReadDigest { .. })
@@ -1171,19 +1172,19 @@ fn commit_uses_the_lookup_even_if_the_checkout_moves() {
     assert!(matches!(driver.answer_look(TREE_ROOT, b"input"), Err(ComptimeScriptError::ReadDigest { .. })));
     // A second lookup sees a new entry. Restoring the first answer cannot undo that.
     assert!(matches!(driver.answer_look(TREE_ROOT, b""), Ok(LookupValue::Dir(_))));
-    fs::remove_file(dir.join("other")).unwrap();
+    fs::remove_file(dir.join("other")).required("remove other");
     assert!(matches!(driver.answer_look(TREE_ROOT, b""), Ok(LookupValue::Dir(_))));
     let commit = |input, directory| {
         convert_done_reads("test", &driver.looks, &deps, &checked(input, directory), &driver.spawn_reads, NoPlant)
     };
     assert!(matches!(commit(file(3), listing), Err(ComptimeScriptError::ReadDigest { .. })));
     assert!(matches!(commit(Seen::Dir, Seen::Dir), Err(ComptimeScriptError::ReadDigest { .. })));
-    let stats = commit(Seen::Absent, Seen::Dir).unwrap();
+    let stats = commit(Seen::Absent, Seen::Dir).required("commit stats");
     assert_eq!(stats[0].subject, "stat:");
     assert_eq!(stats[0].digest, Some(stat_answer(true, 0)));
     assert_eq!(stats[1].subject, "stat:input");
     assert_eq!(stats[1].digest, None);
-    let hidden = commit(Seen::Absent, Seen::Absent).unwrap();
+    let hidden = commit(Seen::Absent, Seen::Absent).required("commit absences");
     assert_eq!(hidden[0].subject, "stat:");
     assert_eq!(hidden[0].digest, None);
 }

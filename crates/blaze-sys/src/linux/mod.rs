@@ -25,7 +25,10 @@ pub mod vdso;
 
 /// D182: block devices' facts, the flagged positional write (`RWF_DSYNC`, `RWF_ATOMIC`).
 mod block;
-pub use block::*;
+pub use block::{
+    QueueFact, RWF_ATOMIC, RWF_DSYNC, atomic_write_bounds, block_discard, block_logical,
+    block_numbers, block_physical, block_size, pwrite_flagged, sysfs_queue,
+};
 
 /// D177: a confined child's step, made in the parent, entered between fork and exec.
 pub mod confine;

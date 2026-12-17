@@ -9,7 +9,7 @@ use std::{mem::ManuallyDrop, sync::Arc};
 
 use blaze_check::{cell::UnsafeCell, hint, model, sync::lot::Mutex, thread};
 
-use super::{Grace, Horizon, LOCAL, Limbo, blocks, enter};
+use super::{Grace, Horizon, LOCAL, Limbo, blocks, enter, joined};
 use crate::sync::atomic::{AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 
 /// A value behind a shared pointer: readers read `n` in their tasks, its drop writes it.
@@ -88,7 +88,7 @@ fn model_a_value_outlives_the_task_that_read_it() {
         let linked = Node::new(2, &drops);
         unlink(&shared, old, &linked, &mut limbo);
         limbo.collect();
-        let n = reader.join().unwrap();
+        let n = joined(reader.join());
         assert!(n == 1 || n == 2, "a reader read {n}");
         settle(linked, limbo, &drops);
     });
@@ -114,7 +114,7 @@ fn model_a_readers_next_task_keeps_its_last_one_ordered() {
         let linked = Node::new(2, &drops);
         unlink(&shared, old, &linked, &mut limbo);
         limbo.collect();
-        let n = reader.join().unwrap();
+        let n = joined(reader.join());
         assert!(n == 1 || n == 2, "a reader read {n}");
         settle(linked, limbo, &drops);
     });
@@ -144,7 +144,7 @@ fn model_threads_in_tasks_at_once_hold_different_slots() {
         let entered = Arc::new(AtomicU32::new(0));
         let a = thread::spawn(meet(Arc::clone(&entered)));
         let b = thread::spawn(meet(Arc::clone(&entered)));
-        let (a, b) = (a.join().unwrap(), b.join().unwrap());
+        let (a, b) = (joined(a.join()), joined(b.join()));
         assert_ne!(a, b, "two threads in tasks at once share a slot");
         let taken = blocks()
             .flat_map(|block| &block.slots)
@@ -196,9 +196,9 @@ fn model_a_horizon_taken_before_a_lock_frees_nothing_retired_after_it() {
         };
         let horizon = Horizon::now();
         retired.lock().retain(|&(grace, _)| !horizon.passed(grace));
-        let n = reader.join().unwrap();
+        let n = joined(reader.join());
         assert!(n == 1 || n == 2, "a reader read {n}");
-        let linked = ManuallyDrop::into_inner(unlinker.join().unwrap());
+        let linked = ManuallyDrop::into_inner(joined(unlinker.join()));
         let retired = ManuallyDrop::into_inner(retired);
         // Every task has ended: what is left is freed, and so is the node still linked.
         retired.lock().clear();
@@ -220,7 +220,7 @@ fn model_guards_survive_both_tls_drop_orders() {
             assert!(core::ptr::eq(inner.slot, outer.slot));
             drop(outer);
             // SAFETY: suspend the only task and resume immediately on the same thread.
-            let word = unsafe { super::park() }.expect("late task is active");
+            let Some(word) = (unsafe { super::park() }) else { panic!("late task is active") };
             assert!(!super::in_task());
             assert!(!grace.passed());
             // SAFETY: the unique word has not been consumed and the thread is idle.

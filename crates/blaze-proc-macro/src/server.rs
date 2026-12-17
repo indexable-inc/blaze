@@ -1292,7 +1292,7 @@ impl Server {
         let (minus, token) = match tokens {
             [token] => ("", token),
             [minus, token] if matches!(minus.kind, TokenKind::Punct { char: '-', .. }) => ("-", token),
-            _ => return Ok(None),
+            [] | [_, _] | [_, _, _, ..] => return Ok(None),
         };
         let TokenKind::Literal { kind, suffix_len, .. } = token.kind else { return Ok(None) };
         if kind == LitKind::Err || (!minus.is_empty() && !matches!(kind, LitKind::Integer | LitKind::Float)) {
@@ -1519,6 +1519,7 @@ impl Server {
 
 #[cfg(test)]
 mod tests {
+    use crate::TestValue as _;
     use blaze_expand::{lex, CallPath, Edition, LitKind, ProcCall, ProcKind, Reads, TokenKind};
     use blaze_own::Alloc;
 
@@ -1526,10 +1527,10 @@ mod tests {
 
     fn start_server(src: &str, kind: ProcKind) -> (Server, Alloc<'static>) {
         let alloc = Alloc::global();
-        let input = lex(src, Edition::E2021, alloc).expect("the test input lexes");
+        let input = lex(src, Edition::E2021, alloc).required("the test input lexes");
         let call = ProcCall { kind, input: &input, attr_args: None, file: Ok("src/lib.rs"), call_path: CallPath::Written };
         let mut run_input = GuardedVec::new_in(Alloc::global());
-        let server = Server::new(Edition::E2021, ServerLimits::STANDARD, &call, alloc, &mut run_input).expect("the server starts");
+        let server = Server::new(Edition::E2021, ServerLimits::STANDARD, &call, alloc, &mut run_input).required("the server starts");
         (server, alloc)
     }
 
@@ -1539,7 +1540,7 @@ mod tests {
         use crate::wire::{Reader, Writer};
 
         let (mut server, _) = start_server("r#cafe\u{301} \"e\u{301}\"e\u{301}", ProcKind::FnLike);
-        let input = server.get(Method::TsClone, 1).unwrap();
+        let input = server.get(Method::TsClone, 1).required("input stream");
         let Tok::Ident { sym, raw: true, span: ident } = input[0] else { panic!("expected raw name") };
         assert_eq!(server.sym_text(sym), "café");
         let Tok::Literal { sym, suffix: Some(suffix), span: literal, .. } = input[1] else { panic!("expected suffix") };
@@ -1549,23 +1550,23 @@ mod tests {
             let mut request = GuardedVec::from_slice_in(&[Method::SpanSourceText.tag()], Alloc::global());
             Writer { out: &mut request }.handle(span);
             let mut reply = GuardedVec::new_in(Alloc::global());
-            server.dispatch(&request, &mut reply).unwrap();
+            server.dispatch(&request, &mut reply).required("valid bridge request");
             let mut r = Reader::new(&reply);
-            assert_eq!(r.u8().unwrap(), 0);
-            assert!(r.some().unwrap());
-            assert_eq!(r.str().unwrap(), expected);
+            assert_eq!(r.u8().required("reply byte"), 0);
+            assert!(r.some().required("option tag"));
+            assert_eq!(r.str().required("reply string"), expected);
         }
         let mut request = GuardedVec::from_slice_in(&[Method::LiteralFromStr.tag()], Alloc::global());
         Writer { out: &mut request }.str("\"e\u{301}\"e\u{301}");
         let mut reply = GuardedVec::new_in(Alloc::global());
-        server.dispatch(&request, &mut reply).unwrap();
+        server.dispatch(&request, &mut reply).required("valid bridge request");
         let mut r = Reader::new(&reply);
-        assert_eq!(r.u8().unwrap(), 0);
-        assert_eq!(r.u8().unwrap(), 0);
-        assert_eq!(super::lit_read(&mut r).unwrap(), LitKind::Str);
-        assert_eq!(r.str().unwrap(), "e\u{301}");
-        assert!(r.some().unwrap());
-        assert_eq!(r.str().unwrap(), "é");
+        assert_eq!(r.u8().required("reply byte"), 0);
+        assert_eq!(r.u8().required("reply byte"), 0);
+        assert_eq!(super::lit_read(&mut r).required("literal kind"), LitKind::Str);
+        assert_eq!(r.str().required("reply string"), "e\u{301}");
+        assert!(r.some().required("option tag"));
+        assert_eq!(r.str().required("reply string"), "é");
     }
 
     #[test]
@@ -1578,18 +1579,18 @@ mod tests {
             let mut request = GuardedVec::from_slice_in(&[Method::SymbolNormalizeAndValidateIdent.tag()], Alloc::global());
             Writer { out: &mut request }.str(src);
             let mut reply = GuardedVec::new_in(Alloc::global());
-            server.dispatch(&request, &mut reply).unwrap();
+            server.dispatch(&request, &mut reply).required("valid bridge request");
             let mut r = Reader::new(&reply);
-            assert_eq!(r.u8().unwrap(), 0);
-            assert_eq!(r.u8().unwrap(), 0);
-            assert_eq!(r.str().unwrap(), expected);
+            assert_eq!(r.u8().required("reply byte"), 0);
+            assert_eq!(r.u8().required("reply byte"), 0);
+            assert_eq!(r.str().required("reply string"), expected);
             assert!(r.is_empty());
         }
         for invalid in ["", "\u{301}e", "a b", "r#é", "x🦀"] {
             let mut request = GuardedVec::from_slice_in(&[Method::SymbolNormalizeAndValidateIdent.tag()], Alloc::global());
             Writer { out: &mut request }.str(invalid);
             let mut reply = GuardedVec::new_in(Alloc::global());
-            server.dispatch(&request, &mut reply).unwrap();
+            server.dispatch(&request, &mut reply).required("valid bridge request");
             assert_eq!(reply.as_slice(), &[0, 1]);
         }
     }
@@ -1628,10 +1629,10 @@ mod tests {
     fn literal_parse_requires_the_whole_spelling() {
         let (mut server, _) = start_server("", ProcKind::FnLike);
         for src in [" 1", "1 ", "1/**/", "- 1", "-/* gap */1", "#!bin\n1"] {
-            assert!(server.literal_from_str(src).expect("bridge succeeds").is_none(), "{src}");
+            assert!(server.literal_from_str(src).required("bridge succeeds").is_none(), "{src}");
         }
         for src in ["-1i32", "1.0f64", "\"a\r\nb\"", "r#\"/* x */\"#"] {
-            assert!(server.literal_from_str(src).expect("bridge succeeds").is_some(), "{src}");
+            assert!(server.literal_from_str(src).required("bridge succeeds").is_some(), "{src}");
         }
     }
 
@@ -1643,14 +1644,14 @@ mod tests {
         let (mut server, alloc) = start_server("x", ProcKind::FnLike);
         let limit = ServerError::Limit(ProcLimit::Output);
         server.limits.spans = server.spans.len();
-        let span = *server.spans.first().expect("site span");
+        let span = *server.spans.first().required("site span");
         assert_eq!(server.span(span), Err(limit));
         server.limits.text = server.text.len();
         assert!(matches!(server.sym("y"), Err(e) if e == limit));
         server.limits.tokens = server.tokens;
         assert_eq!(server.hold(server.input.clone()), Err(limit));
         server.limits.handles = server.streams.len();
-        let taken = server.take(Method::TsDrop, 1).expect("input handle");
+        let taken = server.take(Method::TsDrop, 1).required("input handle");
         assert_eq!(server.tokens, 0);
         assert_eq!(server.hold(taken), Err(limit));
         assert_eq!(server.hold(GuardedVec::new_in(alloc)), Err(limit));
@@ -1709,7 +1710,7 @@ mod tests {
 
     #[test]
     fn balance_respects_shebangs_and_edition_specific_prefixes() {
-        let balanced_source = |text: &str, edition| super::balanced_source(text, edition, Alloc::global()).expect("shallow source");
+        let balanced_source = |text: &str, edition| super::balanced_source(text, edition, Alloc::global()).required("shallow source");
 
         assert!(balanced_source("#!/bin/tool (\nfn f() {}", Edition::E2021));
         assert!(!balanced_source("#! [cfg(]", Edition::E2021));
@@ -1720,16 +1721,16 @@ mod tests {
         assert!(!balanced_source(r#"cr"\"(""#, Edition::E2021));
 
         let (mut server, _) = start_server("", ProcKind::FnLike);
-        assert!(server.from_str("#!/bin/tool (\nfn f() {}").expect("bridge succeeds").is_some());
+        assert!(server.from_str("#!/bin/tool (\nfn f() {}").required("bridge succeeds").is_some());
         // Expansion lexing refuses Blaze regex literals even when delimiters balance.
-        assert!(server.from_str(r#"re"(""#).expect("bridge succeeds").is_none());
+        assert!(server.from_str(r#"re"(""#).required("bridge succeeds").is_none());
     }
 
     #[test]
     fn from_str_refuses_delimiters_that_expansion_lexing_would_repair() {
         let (mut server, _) = start_server("", ProcKind::FnLike);
         for src in ["(1", ")", "([)", "(]", "{ [ } ]", "{ /* } */", r##"r#"{ "#]"##] {
-            assert!(server.from_str(src).expect("bridge succeeds").is_none(), "{src}");
+            assert!(server.from_str(src).required("bridge succeeds").is_none(), "{src}");
         }
         for src in [
             r##"("(", r#"["#, '(', /* /* ( */ */ 1)"##,
@@ -1738,7 +1739,7 @@ mod tests {
             "fn f<'a>(x: &'a str) { // ]\n 'outer: loop { break 'outer; } }",
             "({[]})",
         ] {
-            assert!(server.from_str(src).expect("bridge succeeds").is_some(), "{src}");
+            assert!(server.from_str(src).required("bridge succeeds").is_some(), "{src}");
         }
     }
 
@@ -1772,7 +1773,7 @@ mod tests {
                 Writer { out: &mut request }.handle(span);
             }
             let mut reply = GuardedVec::new_in(Alloc::global());
-            server.dispatch(&request, &mut reply).expect("valid span request");
+            server.dispatch(&request, &mut reply).required("valid span request");
             assert_eq!(reply[0], 0);
             reply
         }
@@ -1780,15 +1781,15 @@ mod tests {
             let reply = ask(server, method, spans);
             let mut r = Reader::new(&reply[1..]);
             if method == Method::SpanJoin {
-                assert!(r.some().unwrap());
+                assert!(r.some().required("option tag"));
             }
-            r.handle().unwrap()
+            r.handle().required("reply handle")
         }
         fn source_text(server: &mut Server, span: SpanId) -> String {
             let reply = ask(server, Method::SpanSourceText, &[span]);
             let mut r = Reader::new(&reply[1..]);
-            assert!(r.some().unwrap());
-            r.str().unwrap().to_owned()
+            assert!(r.some().required("option tag"));
+            r.str().required("reply string").to_owned()
         }
 
         let (mut server, _) = start_server("(α)", ProcKind::FnLike);
@@ -1801,7 +1802,7 @@ mod tests {
             assert_eq!(handle(&mut server, Method::SpanStart, &[endpoint]), endpoint);
             assert_eq!(handle(&mut server, Method::SpanEnd, &[endpoint]), endpoint);
             let reply = ask(&mut server, Method::SpanFile, &[endpoint]);
-            assert_eq!(Reader::new(&reply[1..]).str().unwrap(), "src/lib.rs");
+            assert_eq!(Reader::new(&reply[1..]).str().required("reply string"), "src/lib.rs");
         }
         let joined = handle(&mut server, Method::SpanJoin, &[end, start]);
         assert_eq!(server.spans[crate::wide(joined) - 1], server.spans[crate::wide(resolved) - 1]);
@@ -1814,11 +1815,11 @@ mod tests {
 
     fn produce_literal(kind: LitKind, text: &str) -> blaze_expand::TokenStream<'static> {
         let (mut server, alloc) = start_server("input", ProcKind::FnLike);
-        let sym = server.sym(text).expect("the literal text fits");
-        let span = SpanId::try_from(server.spans.len()).expect("span count fits a handle");
+        let sym = server.sym(text).required("the literal text fits");
+        let span = SpanId::try_from(server.spans.len()).required("span count fits a handle");
         let stream = GuardedVec::from_slice_in(&[Tok::Literal { kind, sym, suffix: None, span }], alloc);
-        let handle = server.hold(stream).expect("the output stream is held");
-        server.produce(Some(handle), None, Reads::new_in(alloc), alloc).expect("the output is produced").tokens
+        let handle = server.hold(stream).required("the output stream is held");
+        server.produce(Some(handle), None, Reads::new_in(alloc), alloc).required("the output is produced").tokens
     }
 
     /// What `span_file` of the span `pick` chooses answers, for the input `input` of a call in
@@ -1844,14 +1845,14 @@ mod tests {
     ) -> (Result<String, super::ServerError>, bool) {
         let call = ProcCall { kind, input, attr_args: None, file, call_path };
         let mut run_input = GuardedVec::new_in(Alloc::global());
-        let mut server = Server::new(Edition::E2021, ServerLimits::STANDARD, &call, Alloc::global(), &mut run_input).expect("the server starts");
+        let mut server = Server::new(Edition::E2021, ServerLimits::STANDARD, &call, Alloc::global(), &mut run_input).required("the server starts");
         let mut request = GuardedVec::from_slice_in(&[method.tag()], Alloc::global());
         crate::wire::Writer { out: &mut request }.handle(pick(&server));
         let mut reply = GuardedVec::new_in(Alloc::global());
         let answered = server.dispatch(&request, &mut reply).map(|()| {
             let mut r = crate::wire::Reader::new(&reply);
-            assert_eq!(r.u8().expect("the reply's tag"), 0, "an `Ok` reply");
-            r.str().expect("a string").to_owned()
+            assert_eq!(r.u8().required("the reply's tag"), 0, "an `Ok` reply");
+            r.str().required("a string").to_owned()
         });
         (answered, server.asked_file)
     }
@@ -1875,11 +1876,11 @@ mod tests {
         use crate::protocol::Method;
         use blaze_expand::{Ctx, CtxNode, DefSite, HostAsk, HostError, HostWhy, Mark, MarkOf, Transparency};
 
-        let mut input = lex("x > 0", Edition::E2021, Alloc::global()).expect("the input lexes");
+        let mut input = lex("x > 0", Edition::E2021, Alloc::global()).required("the input lexes");
         let site = DefSite { krate: crate::hook::crate_key("m"), module: None };
         let mark = Mark { of: MarkOf::This, transparency: Transparency::SemiOpaque, edition: Edition::E2021, site, local_inner: false };
-        let made = input.context(CtxNode { parent: Ctx::root(Edition::E2021), mark }).expect("a context");
-        input.ident("y", made).expect("a made token");
+        let made = input.context(CtxNode { parent: Ctx::root(Edition::E2021), mark }).required("a context");
+        input.ident("y", made).required("a made token");
         let file = Ok("crates/core/src/lib.rs");
 
         let first = span_file(&input, file, Method::SpanFile, |s| span_of(s, 0));
@@ -1915,7 +1916,7 @@ mod tests {
         use crate::protocol::Method;
         use blaze_expand::{HostAsk, HostError, HostWhy};
 
-        let item = lex("struct Position { x: f32 }", Edition::E2021, Alloc::global()).expect("the item lexes");
+        let item = lex("struct Position { x: f32 }", Edition::E2021, Alloc::global()).required("the item lexes");
         let ask = |call_path, file, site| span_file_of(ProcKind::Derive, call_path, &item, file, Method::SpanFile, move |_| site);
         let (a, b): (Result<&str, HostError>, Result<&str, HostError>) = (Ok("crates/harness/a/src/lib.rs"), Ok("crates/harness/b/src/lib.rs"));
 

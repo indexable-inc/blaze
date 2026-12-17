@@ -518,7 +518,8 @@ mod tests {
     use blaze_id::ContentId;
     use blaze_own::{BTreeMap, SharedAlloc, Vec};
 
-    use super::*;
+    use super::{Answer, CellId, Gen, project_kept_base, stored_cell};
+    use crate::test_support::Require;
     use crate::engine::{Buffer, Cause, Done, Edit, Engine, Everything, Made, Phase, Planned, Plant, Stage, Task, Tools};
     use crate::last_mem::{Ask, StoredPages};
     use crate::pages::{self, Kept, PagesError, Root, Sealed, VerifiedPage};
@@ -561,12 +562,12 @@ mod tests {
         mut work: impl FnMut(Phase, &[Task], &mut Buffer<'a>),
     ) -> crate::Finished<'a, Answer<'a>> {
         let mut buffers = [Buffer::new_in(alloc)];
-        while let Some(phase) = engine.next_phase().expect("next_phase") {
+        while let Some(phase) = engine.next_phase().require("next_phase") {
             let tasks = engine.tasks();
             work(phase, tasks, &mut buffers[0]);
-            engine.merge(&mut buffers).expect("merge");
+            engine.merge(&mut buffers).require("merge");
         }
-        engine.finish().expect("finish")
+        engine.finish().require("finish")
     }
 
     struct CountingStore<'b> {
@@ -585,9 +586,9 @@ mod tests {
             alloc: SharedAlloc<'b>,
         ) -> Self {
             let get = |k: Key| backing.get(&k).map(|b| Sealed::hashed(k, b.as_slice()));
-            let sealed_root = get(encoded_root).expect("root bytes").expect("root hash");
-            let root = pages::decode_root_with(sealed_root, get, alloc).expect("decode_root_with");
-            let tasks = TaskTable::decode_all(&root.task_chunks, get, alloc).expect("TaskTable::decode_all");
+            let sealed_root = get(encoded_root).require("root bytes").require("root hash");
+            let root = pages::decode_root_with(sealed_root, get, alloc).require("decode_root_with");
+            let tasks = TaskTable::decode_all(&root.task_chunks, get, alloc).require("TaskTable::decode_all");
             let mut opened = StdBTreeMap::new();
             let total_pages = root.page_count();
             for idx in 0..total_pages {
@@ -599,17 +600,17 @@ mod tests {
                     if sk == Key::default() {
                         Key::default()
                     } else {
-                        let ss = get(sk).expect("shard").expect("shard hash");
-                        let shard = pages::decode_radix_shard(ss, u32::try_from(shard_idx).expect("shard index"), root.bits, alloc).expect("shard");
+                        let ss = get(sk).require("shard").require("shard hash");
+                        let shard = pages::decode_radix_shard(ss, u32::try_from(shard_idx).require("shard index"), root.bits, alloc).require("shard");
                         shard.keys[slot_idx]
                     }
                 };
                 if key == Key::default() {
                     continue;
                 }
-                let sp = get(key).expect("page").expect("page hash");
-                let idx = u32::try_from(idx).expect("page index");
-                let vp = VerifiedPage::open(sp, idx, root.bits).expect("open page");
+                let sp = get(key).require("page").require("page hash");
+                let idx = u32::try_from(idx).require("page index");
+                let vp = VerifiedPage::open(sp, idx, root.bits).require("open page");
                 opened.insert(idx, (vp, AtomicBool::new(false)));
             }
             Self {
@@ -694,7 +695,7 @@ mod tests {
                 kept.answer.cells.insert(id, (src(4), at));
             }
             let mut tasks = TaskTable::new_in(a);
-            let encoded = pages::encode_compact_at_bits(&kept, &mut tasks, 2, a).expect("compact fixture");
+            let encoded = pages::encode_compact_at_bits(&kept, &mut tasks, 2, a).require("compact fixture");
             let mut backing = StdBTreeMap::new();
             for (key, bytes) in encoded.puts.iter() {
                 backing.insert(*key, bytes.as_slice().to_vec());
@@ -703,7 +704,7 @@ mod tests {
             let (base_serial, expected) = match stamp {
                 None => {
                     let base = Answer::from_pages(&store, store.root.serial, a);
-                    let projected = project_kept_base(&store, &base, &[file], a).expect("unread sparse definition");
+                    let projected = project_kept_base(&store, &base, &[file], a).require("unread sparse definition");
                     assert_eq!(projected.answer.cells.get(&id), Some(&(src(4), Gen(2))));
                     assert!(matches!(stored_cell(&store, &id, store.root.serial),
                         Err(PagesError::Total { field: "missing projected cell", .. })));
@@ -757,7 +758,7 @@ mod tests {
         let edit_refs: StdVec<(Name, &[Planned])> = plans.iter().map(|(f, p)| (*f, p.as_slice())).collect();
 
         let cold_engine = Engine::new_in(t, Answer::new_in(a), &Edit { files: &edit_refs }, Everything, Plant::None, a)
-            .expect("cold engine");
+            .require("cold engine");
         let cold_finished = run_engine(cold_engine, a, |phase, tasks, buf| {
             for task in tasks {
                 let mut defines = Vec::new_in(a);
@@ -809,7 +810,7 @@ mod tests {
         let mut encode_tasks = TaskTable::new_in(a);
         // Use `bits = 10` (1,024-page 2-level radix `BER9` root) so the test directly exercises
         // radix leaf shards and proves `pages_read_on_open` scales with `O(kept)` not `O(total_pages)`.
-        let encoded = pages::encode_compact_at_bits(&cold_kept, &mut encode_tasks, 10, a).expect("encode_compact_at_bits");
+        let encoded = pages::encode_compact_at_bits(&cold_kept, &mut encode_tasks, 10, a).require("encode_compact_at_bits");
         let mut backing: StdBTreeMap<Key, StdVec<u8>> = StdBTreeMap::new();
         for (k, bytes) in encoded.puts.iter() {
             backing.insert(*k, bytes.as_slice().to_vec());
@@ -832,7 +833,7 @@ mod tests {
         let mut base_a = Answer::from_pages(&store, store.root.serial, a);
         base_a.with_findings.extend(store.root.findings.keys().copied());
         let eng_a = Engine::new_in(t, base_a, &Edit { files: &full_edit }, Everything, Plant::None, a)
-            .expect("full retire engine");
+            .require("full retire engine");
         let full_pages_on_open = store.distinct_pages_read();
         let full_readers_on_open = store.readers_pages_read();
         let fin_a = run_engine(eng_a, a, |_phase, tasks, buf| {
@@ -855,10 +856,10 @@ mod tests {
         store.reset_counts();
         let mut base_b = Answer::from_pages(&store, store.root.serial, a);
         base_b.with_findings.extend(store.root.findings.keys().copied());
-        let projected = project_kept_base(&store, &base_b, &kept_files, a).expect("project_kept_base");
+        let projected = project_kept_base(&store, &base_b, &kept_files, a).require("project_kept_base");
         let proj_edit: [(Name, &[Planned]); 1] = [(file_name(3), edited_file3.as_slice())];
         let eng_b = Engine::new_in(t, projected.answer, &Edit { files: &proj_edit }, Everything, Plant::None, a)
-            .expect("projected engine");
+            .require("projected engine");
         let proj_pages_on_open = store.distinct_pages_read();
         let proj_readers_on_open = store.readers_pages_read();
         let fin_b = run_engine(eng_b, a, |_phase, tasks, buf| {
@@ -934,18 +935,18 @@ mod tests {
         // Retrying on the same immutable base must recover the same projection.
         let fail = blaze_own::testing::FailAt::never(a);
         let erased = blaze_own::Erased::new(&fail);
-        let first = project_kept_base(&store, &base_b, &kept_files, erased.shared()).expect("count projection");
+        let first = project_kept_base(&store, &base_b, &kept_files, erased.shared()).require("count projection");
         let events = fail.seen();
         fail.fail_at(events + events - 1);
         assert!(matches!(project_kept_base(&store, &base_b, &kept_files, erased.shared()),
             Err(PagesError::Refused { field: "base projection", .. })));
-        let retry = project_kept_base(&store, &base_b, &kept_files, erased.shared()).expect("retry projection");
+        let retry = project_kept_base(&store, &base_b, &kept_files, erased.shared()).require("retry projection");
         assert_eq!(retry.stats, first.stats);
         assert_eq!(retry.answer.readers, first.answer.readers);
 
         // The generation-only row cannot prove what it saw for an owed cell.
         base_b.owed_cells.insert(shared_inline_cell, store.root.serial);
-        let pending = project_kept_base(&store, &base_b, &kept_files, a).expect("project with debt");
+        let pending = project_kept_base(&store, &base_b, &kept_files, a).require("project with debt");
         assert!(pending.answer.owed_tasks.contains_key(&sig_name(1, 0)));
         base_b.owed_cells.insert(shared_inline_cell, Gen(u64::MAX));
         assert!(matches!(project_kept_base(&store, &base_b, &kept_files, a),
@@ -966,7 +967,7 @@ mod tests {
         let owner_file = file_name(1);
         let owner_sig = sig_name(1, 0);
         let orphan_count = 50_000u32;
-        let orphan_len = usize::try_from(orphan_count).expect("orphan count");
+        let orphan_len = usize::try_from(orphan_count).require("orphan count");
         let selector = CellId { of: owner_sig, cell: cell_tag(4) };
         let defined = cell_tag(3);
 
@@ -977,7 +978,7 @@ mod tests {
             file: owner_file,
         }];
         let eng1 = Engine::new_in(t, Answer::new_in(a), &Edit { files: &[(owner_file, &initial_plan)] }, Everything, Plant::None, a)
-            .expect("eng1");
+            .require("eng1");
         let fin1 = run_engine(eng1, a, |phase, tasks, buf| {
             for task in tasks {
                 let mut reads = Vec::with_capacity_in(orphan_len, a);
@@ -1015,14 +1016,14 @@ mod tests {
         });
 
         let edges = 2 * u64::from(orphan_count);
-        assert_eq!(u64::try_from(fin1.answer.readers.edges()).expect("edge count"), edges);
-        let readers = fin1.answer.readers.get(&selector).expect("shared selector");
+        assert_eq!(u64::try_from(fin1.answer.readers.edges()).require("edge count"), edges);
+        let readers = fin1.answer.readers.get(&selector).require("shared selector");
         assert_eq!(readers.len(), orphan_len);
         assert!(readers.windows(2).all(|pair| pair[0] < pair[1]));
 
         // Retiring the owner must leave no row or reader edge behind.
         let eng2 = Engine::new_in(t, fin1.answer, &Edit { files: &[(owner_file, &[])] }, Everything, Plant::None, a)
-            .expect("eng2");
+            .require("eng2");
         let fin2 = run_engine(eng2, a, |_phase, _tasks, _buf| {});
 
         assert!(fin2.answer.rows.is_empty());

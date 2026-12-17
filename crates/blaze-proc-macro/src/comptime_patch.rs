@@ -4462,7 +4462,10 @@ fn eval_paste_group(stream: &TokenStream<'_>, start: usize, end: usize, remainin
 
 #[cfg(test)]
 mod elision_tests {
-    use super::*;
+    use super::{
+        Declined, Edition, ElisionDeclined, ElisionPlant, ElisionVerdict, check_sources_elision,
+        check_sources_elision_with_plant,
+    };
     use blaze_own::testing::heap;
     use blaze_sim::{Broken, Config, Tape, check, controls};
 
@@ -4582,11 +4585,16 @@ mod tests {
     use blaze_expand::{Edition, ProcCall, ProcKind, lex};
     use blaze_own::testing::heap;
 
-    use super::*;
+    use crate::TestValue as _;
+    use super::{
+        COMPTIME_PATCH_VERSION, Declined, Planned, Raw, Route, Spacing, TokenKind, TokenOrigin,
+        Transparency, emit, emit_paste, option_inner_range, plan, plan_paste, plan_tokio,
+        render_tokens, route,
+    };
 
     fn expand_code(krate: &str, kind: ProcKind, mac: &str, input: &str) -> Option<String> {
         let alloc = heap().alloc();
-        let stream = lex(input, Edition::E2021, alloc).expect("test input lexes");
+        let stream = lex(input, Edition::E2021, alloc).required("test input lexes");
         let call = ProcCall {
             kind,
             input: &stream,
@@ -4604,7 +4612,7 @@ mod tests {
 
     /// The predicate's reason for `input`, or `None` when it accepts.
     fn declined(krate: &str, kind: ProcKind, mac: &str, input: &str) -> Option<Declined> {
-        let stream = lex(input, Edition::E2021, heap().alloc()).expect("test input lexes");
+        let stream = lex(input, Edition::E2021, heap().alloc()).required("test input lexes");
         plan(krate, kind, mac, &stream).err()
     }
 
@@ -4642,8 +4650,8 @@ mod tests {
         assert_eq!(declined("paste", ProcKind::FnLike, "paste", "fn [<a b:upper>]() {}"), None);
 
         // An accepted plan whose emitter cannot finish is a bug, not a decline.
-        let stream = lex("fn [<a b>]() {} fn [<c d>]() {}", Edition::E2021, heap().alloc()).expect("lexes");
-        let mut planned = plan("paste", ProcKind::FnLike, "paste", &stream).expect("accepted");
+        let stream = lex("fn [<a b>]() {} fn [<c d>]() {}", Edition::E2021, heap().alloc()).required("lexes");
+        let mut planned = plan("paste", ProcKind::FnLike, "paste", &stream).required("accepted");
         let Planned::Paste(words) = &mut planned.what else { panic!("a paste plan") };
         assert_eq!(words.len(), 2);
         words.pop();
@@ -4666,14 +4674,14 @@ mod tests {
             }
         "#;
         let ser = expand_code("serde_derive", ProcKind::Derive, "Serialize", item)
-            .expect("Serialize expands at comptime");
+            .required("Serialize expands at comptime");
         assert!(ser.contains("serialize_struct"));
         assert!(ser.contains("\"userId\""));
         assert!(ser.contains("\"fullName\""));
         assert!(!ser.contains("\"cached\""));
 
         let de = expand_code("serde_derive", ProcKind::Derive, "Deserialize", item)
-            .expect("Deserialize expands at comptime");
+            .required("Deserialize expands at comptime");
         assert!(de.contains("deserialize_struct"));
         assert!(de.contains("unknown_field"));
         assert!(de.contains("\"userId\""));
@@ -4681,8 +4689,8 @@ mod tests {
 
         // 2. Transparent newtype struct
         let trans = "#[serde(transparent)] pub struct Wrapper(pub u32);";
-        let ser_t = expand_code("serde_derive", ProcKind::Derive, "Serialize", trans).unwrap();
-        let de_t = expand_code("serde_derive", ProcKind::Derive, "Deserialize", trans).unwrap();
+        let ser_t = expand_code("serde_derive", ProcKind::Derive, "Serialize", trans).required("expand macro");
+        let de_t = expand_code("serde_derive", ProcKind::Derive, "Deserialize", trans).required("expand macro");
         assert!(ser_t.contains("&self.0"));
         assert!(de_t.contains("Wrapper(__v)"));
 
@@ -4694,8 +4702,8 @@ mod tests {
                 Payload(u64),
             }
         "#;
-        let ser_e = expand_code("serde_derive", ProcKind::Derive, "Serialize", en).unwrap();
-        let de_e = expand_code("serde_derive", ProcKind::Derive, "Deserialize", en).unwrap();
+        let ser_e = expand_code("serde_derive", ProcKind::Derive, "Serialize", en).required("expand macro");
+        let de_e = expand_code("serde_derive", ProcKind::Derive, "Deserialize", en).required("expand macro");
         assert!(ser_e.contains("\"ping\""));
         assert!(ser_e.contains("\"payload\""));
         assert!(de_e.contains("deserialize_enum"));
@@ -4705,16 +4713,16 @@ mod tests {
             #[serde(tag = "type")]
             pub enum Tagged { A { x: u32 } }
         "#;
-        let tagged = expand_code("serde_derive", ProcKind::Derive, "Serialize", exotic).unwrap();
+        let tagged = expand_code("serde_derive", ProcKind::Derive, "Serialize", exotic).required("expand macro");
         assert!(tagged.contains("\"type\"") && tagged.contains("\"A\""));
         assert!(expand_code("serde_derive", ProcKind::Derive, "Deserialize", exotic).is_none());
-        let external = expand_code("serde_derive", ProcKind::Derive, "Deserialize", "enum E { A { x: u32 } }").unwrap();
+        let external = expand_code("serde_derive", ProcKind::Derive, "Deserialize", "enum E { A { x: u32 } }").required("expand macro");
         assert!(external.contains("struct_variant"));
 
         // 5. Borrowed strings constrain the deserializer's lifetime.
         let borrowed = "pub struct Borrowed<'a> { pub s: &'a str }";
         assert!(expand_code("serde_derive", ProcKind::Derive, "Serialize", borrowed).is_some());
-        let de_borrowed = expand_code("serde_derive", ProcKind::Derive, "Deserialize", borrowed).unwrap();
+        let de_borrowed = expand_code("serde_derive", ProcKind::Derive, "Deserialize", borrowed).required("expand macro");
         assert!(de_borrowed.replace(' ', "").contains("'de:'a"));
     }
 
@@ -4728,7 +4736,7 @@ mod tests {
             }
         "#;
         let de = expand_code("serde_derive", ProcKind::Derive, "Deserialize", item)
-            .expect("Deserialize expands at comptime");
+            .required("Deserialize expands at comptime");
         assert!(de.contains("struct __MissingFieldDeserializer"), "must emit __MissingFieldDeserializer:\n{de}");
         assert!(de.contains("fn deserialize_option"), "must implement deserialize_option:\n{de}");
         assert!(de.contains("visit_none"), "deserialize_option must call visit_none:\n{de}");
@@ -4747,7 +4755,7 @@ mod tests {
             }
         "#;
         let de_def = expand_code("serde_derive", ProcKind::Derive, "Deserialize", defaulted)
-            .expect("Deserialize with #[serde(default)] expands");
+            .required("Deserialize with #[serde(default)] expands");
         assert!(
             !de_def.contains("__MissingFieldDeserializer"),
             "structs with #[serde(default)] need not emit __MissingFieldDeserializer:\n{de_def}"
@@ -4773,7 +4781,7 @@ mod tests {
             }
         "#;
         let enum_de = expand_code("serde_derive", ProcKind::Derive, "Deserialize", enum_item)
-            .expect("enum Deserialize expands");
+            .required("enum Deserialize expands");
         assert!(
             enum_de.contains("fn visit_u64 <__E>(self, __v: u64)")
                 && enum_de.contains("0u64 => ::core::result::Result::Ok(__Field::Variant0)")
@@ -4796,7 +4804,7 @@ mod tests {
             }
         "#;
         let struct_de = expand_code("serde_derive", ProcKind::Derive, "Deserialize", struct_item)
-            .expect("struct Deserialize expands");
+            .required("struct Deserialize expands");
         assert!(
             struct_de.contains("fn visit_u64 <__E>(self, __v: u64)")
                 && struct_de.contains("0u64 => ::core::result::Result::Ok(__Field::Field0)")
@@ -4815,7 +4823,7 @@ mod tests {
     fn bytemuck_thiserror_derive_more_strum_and_paste_expand_cleanly() {
         // bytemuck_derive
         let pod_item = "#[repr(C)] #[derive(Clone, Copy)] pub struct Header { pub a: u32, pub b: u32 }";
-        let pod = expand_code("bytemuck_derive", ProcKind::Derive, "Pod", pod_item).unwrap();
+        let pod = expand_code("bytemuck_derive", ProcKind::Derive, "Pod", pod_item).required("expand macro");
         assert!(pod.contains("unsafe impl ::bytemuck::Pod for Header"));
         assert!(pod.contains("size_of::<Header>()"));
 
@@ -4831,20 +4839,20 @@ mod tests {
                 Other(std::fmt::Error),
             }
         "#;
-        let err_exp = expand_code("thiserror-impl", ProcKind::Derive, "Error", err_item).unwrap();
+        let err_exp = expand_code("thiserror-impl", ProcKind::Derive, "Error", err_item).required("expand macro");
         assert!(err_exp.contains("impl ::core::fmt::Display for MyErr"));
         assert!(err_exp.contains("impl ::core::error::Error for MyErr"));
         assert!(err_exp.contains("::core::convert::From") && err_exp.contains("std::io::Error") && err_exp.contains("for MyErr"));
 
         // derive_more
         let dm_item = "pub struct UserId(pub u64);";
-        let dm_from = expand_code("derive_more", ProcKind::Derive, "From", dm_item).unwrap();
+        let dm_from = expand_code("derive_more", ProcKind::Derive, "From", dm_item).required("expand macro");
         assert!(dm_from.contains("::core::convert::From") && dm_from.contains("u64"));
-        assert!(expand_code("derive_more", ProcKind::Derive, "Deref", dm_item).unwrap().contains("type Target = u64"));
-        assert!(expand_code("derive_more", ProcKind::Derive, "Constructor", dm_item).unwrap().contains("pub const fn new"));
+        assert!(expand_code("derive_more", ProcKind::Derive, "Deref", dm_item).required("expand macro").contains("type Target = u64"));
+        assert!(expand_code("derive_more", ProcKind::Derive, "Constructor", dm_item).required("expand macro").contains("pub const fn new"));
 
         let dm_enum = "pub enum State { Idle, ActiveNow(u32) }";
-        let is_v = expand_code("derive_more_impl", ProcKind::Derive, "IsVariant", dm_enum).unwrap();
+        let is_v = expand_code("derive_more_impl", ProcKind::Derive, "IsVariant", dm_enum).required("expand macro");
         assert!(is_v.contains("pub const fn is_idle"));
         assert!(is_v.contains("pub const fn is_active_now"));
 
@@ -4857,14 +4865,14 @@ mod tests {
                 DeepBlue,
             }
         "#;
-        let s_ref = expand_code("strum_macros", ProcKind::Derive, "AsRefStr", strum_item).unwrap();
+        let s_ref = expand_code("strum_macros", ProcKind::Derive, "AsRefStr", strum_item).required("expand macro");
         assert!(s_ref.contains("\"dark-red\""));
         assert!(s_ref.contains("\"ocean\""));
-        let s_cnt = expand_code("strum_macros", ProcKind::Derive, "EnumCount", strum_item).unwrap();
+        let s_cnt = expand_code("strum_macros", ProcKind::Derive, "EnumCount", strum_item).required("expand macro");
         assert!(s_cnt.contains("const COUNT: usize = 2usize"));
 
         // paste!
-        let p = expand_code("paste", ProcKind::FnLike, "paste", "fn [<get_ FooBar:snake>]() -> u32 { 42 }").unwrap();
+        let p = expand_code("paste", ProcKind::FnLike, "paste", "fn [<get_ FooBar:snake>]() -> u32 { 42 }").required("expand macro");
         assert!(p.contains("fn get_foo_bar"), "got: {p}");
     }
 
@@ -4874,7 +4882,7 @@ mod tests {
         let pod = expand_code(
             "bytemuck_derive", derive, "Pod",
             r#"#[repr(C, align(8))] #[bytemuck(crate = "crate::bytes")] #[derive(Clone, Copy)] struct Header(u64, u64);"#,
-        ).expect("C representation and separate alignment modifier");
+        ).required("C representation and separate alignment modifier");
         assert!(pod.contains("unsafe impl crate::bytes::Pod for Header"), "{pod}");
         assert!(pod.contains("crate::bytes::Zeroable + ::core::marker::Copy"), "{pod}");
         assert!(pod.contains("__assert_field::<u64>"), "{pod}");
@@ -4883,19 +4891,19 @@ mod tests {
         let zero = expand_code(
             "bytemuck_derive", derive, "Zeroable",
             "#[repr(i16)] enum State { Before = -1, Zero, After }",
-        ).expect("primitive enum representation");
+        ).required("primitive enum representation");
         assert!(zero.contains("State::Zero as i16") && zero.contains("no zero discriminant"), "{zero}");
 
         let wrapper = expand_code(
             "bytemuck_derive", derive, "TransparentWrapper",
             r#"#[repr(transparent)] #[bytemuck(crate = "::renamed")] struct Wrapped(u16);"#,
-        ).expect("transparent one-field struct");
+        ).required("transparent one-field struct");
         assert!(wrapper.contains("unsafe impl ::renamed::TransparentWrapper <u16> for Wrapped"), "{wrapper}");
 
         let any = expand_code(
             "bytemuck_derive", derive, "AnyBitPattern",
             "#[derive(Clone, Copy)] struct Any(u16, u32);",
-        ).expect("AnyBitPattern permits padding");
+        ).required("AnyBitPattern permits padding");
         assert!(any.contains("unsafe impl ::bytemuck::Zeroable for Any"), "{any}");
 
         for (mac, src, why) in [
@@ -4921,7 +4929,7 @@ mod tests {
             r#"#[derive(Debug)] #[error("bad {value}")] struct Bad<T: Clone, U> where U: Clone {
                 value: T, marker: ::core::marker::PhantomData<U>, #[backtrace] trace: ::std::backtrace::Backtrace,
             }"#,
-        ).expect("generic error with an independent trace");
+        ).required("generic error with an independent trace");
         assert!(generic.contains("where U: Clone, T: ::core::fmt::Display"), "{generic}");
         assert!(generic.contains("Self: ::core::fmt::Debug + ::core::fmt::Display"), "{generic}");
         assert!(!generic.contains("U: ::core::fmt::Display"), "{generic}");
@@ -4934,7 +4942,7 @@ mod tests {
                 #[error("forwarded")] Forward { #[source] #[backtrace] inner: Wrapper<E> },
                 #[error("other")] Other,
             }"#,
-        ).expect("From capture and shared source provision");
+        ).required("From capture and shared source provision");
         assert!(from.contains("AppError::Local(__source, ::core::option::Option::Some(::std::backtrace::Backtrace::capture()))"), "{from}");
         assert!(from.contains("::core::error::Error::provide(__f0, __request)"), "{from}");
         assert!(from.contains("E: ::core::error::Error + 'static"), "{from}");
@@ -4957,7 +4965,7 @@ mod tests {
             }
         "#;
         let exp = expand_code("thiserror-impl", ProcKind::Derive, "Error", resolve_err)
-            .expect("struct explicit #[source] Option<E> expands");
+            .required("struct explicit #[source] Option<E> expands");
         assert!(
             exp.contains("match (&self.source).as_ref()")
                 && exp.contains("::core::option::Option::Some(__e) => ::core::option::Option::Some(__e as &(dyn ::core::error::Error + 'static))"),
@@ -4978,7 +4986,7 @@ mod tests {
             }
         "#;
         let exp_imp = expand_code("thiserror_impl", ProcKind::Derive, "Error", implicit_err)
-            .expect("struct implicit source: Option<E> expands");
+            .required("struct implicit source: Option<E> expands");
         assert!(
             exp_imp.contains("match (&self.source).as_ref()"),
             "implicit source: Option<E> must unwrap Option:\n{exp_imp}"
@@ -4991,7 +4999,7 @@ mod tests {
             pub struct TupleOptErr(#[source] Option<std::io::Error>);
         "#;
         let exp_tup = expand_code("thiserror_impl", ProcKind::Derive, "Error", tuple_err)
-            .expect("tuple struct #[source] Option<E> expands");
+            .required("tuple struct #[source] Option<E> expands");
         assert!(
             exp_tup.contains("match (&self.0).as_ref()"),
             "tuple struct #[source] Option<E> must unwrap &self.0:\n{exp_tup}"
@@ -5021,7 +5029,7 @@ mod tests {
             }
         "#;
         let exp_enum = expand_code("thiserror_impl", ProcKind::Derive, "Error", enum_opt)
-            .expect("enum Option<E> source variants expand");
+            .required("enum Option<E> source variants expand");
         assert!(
             exp_enum.contains("match __f1.as_ref()")
                 && exp_enum.contains("match __f0.as_ref()"),
@@ -5043,7 +5051,7 @@ mod tests {
             }
         "#;
         let exp_prec = expand_code("thiserror_impl", ProcKind::Derive, "Error", prec_err)
-            .expect("explicit #[source] before field named source expands");
+            .required("explicit #[source] before field named source expands");
         assert!(
             exp_prec.contains("match (&self.cause).as_ref()")
                 && !exp_prec.contains("&self.source"),
@@ -5054,7 +5062,7 @@ mod tests {
         //    qualified paths, braced macros, non-Option types, and const/lifetime args.
         let alloc = heap().alloc();
         let opt_inner = |src: &str| -> Option<String> {
-            let stream = lex(src, Edition::E2021, alloc).unwrap();
+            let stream = lex(src, Edition::E2021, alloc).required("lex test tokens");
             let (s, e) = option_inner_range(&stream, 0, stream.len())?;
             Some(render_tokens(&stream, s, e))
         };
@@ -5093,14 +5101,14 @@ mod tests {
         // 6a. Unicode module path and char literal `'>'` inside qualified path expand directly.
         let unicode_opt = r#"#[derive(Debug)] #[error("unicode")] pub struct UnicodeOpt { #[source] source: módulo::Option<std::io::Error> }"#;
         let exp_unicode = expand_code("thiserror_impl", ProcKind::Derive, "Error", unicode_opt)
-            .expect("Unicode module path Option expands directly");
+            .required("Unicode module path Option expands directly");
         assert!(
             exp_unicode.contains("match (&self.source).as_ref()"),
             "módulo::Option<E> must unwrap via .as_ref():\n{exp_unicode}"
         );
         let lit_qpath_opt = r#"#[derive(Debug)] #[error("lit qpath")] pub struct LitQPathOpt { #[source] source: <Provider<'>'> as Factory>::Option<std::io::Error> }"#;
         let exp_lit_qpath = expand_code("thiserror_impl", ProcKind::Derive, "Error", lit_qpath_opt)
-            .expect("qualified path with '>' literal expands directly");
+            .required("qualified path with '>' literal expands directly");
         assert!(
             exp_lit_qpath.contains("match (&self.source).as_ref()"),
             "<Provider<'>'> as Factory>::Option<E> must unwrap via .as_ref():\n{exp_lit_qpath}"
@@ -5117,7 +5125,7 @@ mod tests {
             }
         "#;
         let exp_const_opt = expand_code("thiserror_impl", ProcKind::Derive, "Error", const_opt_err)
-            .expect("const-generic Option<3> expands as a plain error type");
+            .required("const-generic Option<3> expands as a plain error type");
         assert!(
             exp_const_opt.contains("::core::convert::From <Option <3>> for ConstOptErr")
                 && exp_const_opt.contains("::core::option::Option::Some(&self.source as &(dyn ::core::error::Error + 'static))")
@@ -5129,21 +5137,21 @@ mod tests {
         //     expand directly because `core::error::Error` is implemented for `&T`.
         let ref_src = r#"#[derive(Debug)] #[error("ref")] pub struct RefSrc { #[source] source: &'static std::io::Error }"#;
         let exp_ref_src = expand_code("thiserror_impl", ProcKind::Derive, "Error", ref_src)
-            .expect("&'static E source expands directly");
+            .required("&'static E source expands directly");
         assert!(
             exp_ref_src.contains("::core::option::Option::Some(&self.source as &(dyn ::core::error::Error + 'static))"),
             "direct &'static E source must cast &self.source:\n{exp_ref_src}"
         );
         let opt_ref_src = r#"#[derive(Debug)] #[error("opt ref")] pub struct OptRefSrc { #[source] source: Option<&'static std::io::Error> }"#;
         let exp_opt_ref = expand_code("thiserror_impl", ProcKind::Derive, "Error", opt_ref_src)
-            .expect("Option<&'static E> source expands directly");
+            .required("Option<&'static E> source expands directly");
         assert!(
             exp_opt_ref.contains("match (&self.source).as_ref()"),
             "Option<&'static E> source must unwrap via .as_ref():\n{exp_opt_ref}"
         );
         let from_opt_ref = r#"#[derive(Debug)] #[error("from opt ref")] pub struct FromOptRef { #[from] source: Option<&'static std::io::Error> }"#;
         let exp_from_opt_ref = expand_code("thiserror_impl", ProcKind::Derive, "Error", from_opt_ref)
-            .expect("#[from] Option<&'static E> expands directly");
+            .required("#[from] Option<&'static E> expands directly");
         assert!(
             exp_from_opt_ref.contains("::core::convert::From <&'static std::io::Error> for FromOptRef")
                 && exp_from_opt_ref.contains("match (&self.source).as_ref()"),
@@ -5161,7 +5169,7 @@ mod tests {
             }
         "#;
         let exp_from_named = expand_code("thiserror_impl", ProcKind::Derive, "Error", from_opt_named)
-            .expect("struct #[from] Option<E> expands");
+            .required("struct #[from] Option<E> expands");
         assert!(
             exp_from_named.contains("::core::convert::From <std::io::Error> for FromOptNamed")
                 && exp_from_named.contains("FromOptNamed {source: ::core::option::Option::Some(__source)}")
@@ -5175,7 +5183,7 @@ mod tests {
             pub struct FromOptTuple(#[from] core::option::Option<std::io::Error>);
         "#;
         let exp_from_tuple = expand_code("thiserror_impl", ProcKind::Derive, "Error", from_opt_tuple)
-            .expect("tuple struct #[from] Option<E> expands");
+            .required("tuple struct #[from] Option<E> expands");
         assert!(
             exp_from_tuple.contains("::core::convert::From <std::io::Error> for FromOptTuple")
                 && exp_from_tuple.contains("FromOptTuple(::core::option::Option::Some(__source))")
@@ -5193,7 +5201,7 @@ mod tests {
             }
         "#;
         let exp_from_enum = expand_code("thiserror_impl", ProcKind::Derive, "Error", from_opt_enum)
-            .expect("enum #[from] Option<E> expands");
+            .required("enum #[from] Option<E> expands");
         assert!(
             exp_from_enum.contains("::core::convert::From <std::io::Error> for FromOptEnum")
                 && exp_from_enum.contains("FromOptEnum::Io {source: ::core::option::Option::Some(__source)}")
@@ -5207,7 +5215,7 @@ mod tests {
         //    and braced macro arg inside `Option<...>` all expand directly on the comptime path.
         let trans_opt = r#"#[derive(Debug)] #[error(transparent)] pub struct TransOpt(Option<Leaf>);"#;
         let exp_trans = expand_code("thiserror_impl", ProcKind::Derive, "Error", trans_opt)
-            .expect("#[error(transparent)] wrapping custom Option expands directly");
+            .required("#[error(transparent)] wrapping custom Option expands directly");
         assert!(
             exp_trans.contains("::core::error::Error::source(&self.0)"),
             "transparent custom Option must delegate directly to Error::source(&self.0):\n{exp_trans}"
@@ -5215,7 +5223,7 @@ mod tests {
 
         let nested_opt = r#"#[derive(Debug)] #[error("nested")] pub struct NestedOpt { #[source] source: Option<CustomOpt::Option<Leaf>> }"#;
         let exp_nested = expand_code("thiserror_impl", ProcKind::Derive, "Error", nested_opt)
-            .expect("nested Option<CustomOpt::Option<Leaf>> expands directly");
+            .required("nested Option<CustomOpt::Option<Leaf>> expands directly");
         assert!(
             exp_nested.contains("match (&self.source).as_ref()"),
             "nested Option must unwrap only outer Option layer:\n{exp_nested}"
@@ -5223,7 +5231,7 @@ mod tests {
 
         let qpath_opt = r#"#[derive(Debug)] #[error("qpath")] pub struct QPathOpt { #[source] source: <Provider as Factory>::Option<std::io::Error> }"#;
         let exp_qpath = expand_code("thiserror_impl", ProcKind::Derive, "Error", qpath_opt)
-            .expect("qualified associated-type Option expands directly");
+            .required("qualified associated-type Option expands directly");
         assert!(
             exp_qpath.contains("match (&self.source).as_ref()"),
             "qualified associated-type Option must unwrap via .as_ref():\n{exp_qpath}"
@@ -5231,7 +5239,7 @@ mod tests {
 
         let braced_macro_opt = r#"#[derive(Debug)] #[error("macro")] pub struct MacroOpt { #[source] source: Option<error_ty! { A, B }> }"#;
         let exp_macro = expand_code("thiserror_impl", ProcKind::Derive, "Error", braced_macro_opt)
-            .expect("Option<error_ty! { A, B }> expands directly");
+            .required("Option<error_ty! { A, B }> expands directly");
         assert!(
             exp_macro.contains("match (&self.source).as_ref()"),
             "Option with braced macro arg must unwrap via .as_ref():\n{exp_macro}"
@@ -5263,7 +5271,7 @@ mod tests {
     fn generated_expansions_parse_as_items() {
         let alloc = heap().alloc();
         let expand_raw = |krate: &str, kind: ProcKind, mac: &str, src: &str| -> String {
-            let stream = lex(src, Edition::E2021, alloc).unwrap();
+            let stream = lex(src, Edition::E2021, alloc).required("lex test tokens");
             let call = ProcCall {
                 kind,
                 input: &stream,
@@ -5564,9 +5572,9 @@ fn main() {{
     fn rendered_numbers_and_punctuation_keep_token_boundaries() {
         let alloc = heap().alloc();
         for src in ["1 . 2", "1. 2", "1. f32", "1. . 2", "x & *p", "a + !b", "x :: y", "a -> b", "&'a T"] {
-            let input = lex(src, Edition::E2021, alloc).unwrap();
+            let input = lex(src, Edition::E2021, alloc).required("lex test tokens");
             let rendered = render_tokens(&input, 0, input.len());
-            let output = lex(&rendered, Edition::E2021, alloc).unwrap();
+            let output = lex(&rendered, Edition::E2021, alloc).required("lex test tokens");
             assert_eq!(input.len(), output.len(), "{src} became {rendered}");
             for (at, token) in input.tokens().iter().enumerate() {
                 assert_eq!(input.text_at(at), output.text_at(at), "{src} became {rendered}");
@@ -5582,11 +5590,11 @@ fn main() {{
     fn patch_paths_and_arrows_require_joint_punctuation() {
         let alloc = heap().alloc();
         for (src, accepted) in [("std::option::Option<T>", true), ("std : : option::Option<T>", false)] {
-            let input = lex(src, Edition::E2021, alloc).unwrap();
+            let input = lex(src, Edition::E2021, alloc).required("lex test tokens");
             assert_eq!(option_inner_range(&input, 0, input.len()).is_some(), accepted);
         }
         for (src, accepted) in [("async fn f() -> i32 { 0 }", true), ("async fn f() - > i32 { 0 }", false)] {
-            let input = lex(src, Edition::E2021, alloc).unwrap();
+            let input = lex(src, Edition::E2021, alloc).required("lex test tokens");
             assert_eq!(plan_tokio(&input, "main", None).is_ok(), accepted);
         }
     }
@@ -5594,9 +5602,9 @@ fn main() {{
     #[test]
     fn paste_and_render_tokens_preserve_alone_punct_boundaries() {
         let alloc = heap().alloc();
-        let input = lex("before [<foo bar>] after", Edition::E2021, alloc).unwrap();
-        let words = plan_paste(&input).unwrap();
-        let output = emit_paste(&input, &words, alloc).unwrap();
+        let input = lex("before [<foo bar>] after", Edition::E2021, alloc).required("lex test tokens");
+        let words = plan_paste(&input).required("plan paste");
+        let output = emit_paste(&input, &words, alloc).required("emit paste");
         assert_eq!(output.tokens.text_at(1), "foobar");
         assert_eq!(output.origins.as_slice(), &[
             TokenOrigin::Input(0), TokenOrigin::Made(Transparency::Transparent), TokenOrigin::Input(7),
@@ -5614,12 +5622,12 @@ fn main() {{
             "paste",
             "fn [<run _ it>](r#type: bool) -> bool { false & &probe() && r#type }",
         )
-        .expect("paste expands bitwise-and-ref and raw ident");
+        .required("paste expands bitwise-and-ref and raw ident");
         assert!(
             pasted.contains("& &probe()"),
             "Spacing::Alone `&` followed by `&` must not fuse into short-circuit `&&`: {pasted}"
         );
-        let relexed = lex(&pasted, Edition::E2021, alloc).expect("pasted output re-lexes");
+        let relexed = lex(&pasted, Edition::E2021, alloc).required("pasted output re-lexes");
         let has_alone_amp_pair = relexed.tokens().windows(2).any(|w| {
             matches!(
                 (w[0].kind, w[1].kind),
@@ -5653,12 +5661,12 @@ fn main() {{
             Edition::E2024,
             alloc,
         )
-        .expect("lexes test tokens");
+        .required("lexes test tokens");
         let rendered = render_tokens(&stream, 0, stream.tokens().len());
         assert!(rendered.contains("& &probe()"), "render_tokens must not fuse `& &`: {rendered}");
         assert!(rendered.contains("#[attr]"), "render_tokens must keep `#[attr]` intact: {rendered}");
         assert!(rendered.contains("# \"s\""), "render_tokens must not fuse `# \"s\"`: {rendered}");
-        let roundtrip = lex(&rendered, Edition::E2024, alloc).expect("rendered tokens re-lex cleanly");
+        let roundtrip = lex(&rendered, Edition::E2024, alloc).required("rendered tokens re-lex cleanly");
         let has_alone_pair = |first: char, second: char| {
             roundtrip.tokens().windows(2).any(|w| {
                 matches!(

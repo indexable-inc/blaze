@@ -1609,7 +1609,10 @@ mod cap_tests {
         let small_pin = small.pin();
         for k in 0u64..64 {
             assert!(!small_pin.is_at_cap(&k, 64));
-            assert_eq!(*small_pin.insert_if_under_cap(k, k * 2, 64).expect("room below the cap"), k * 2);
+            let Ok(value) = small_pin.insert_if_under_cap(k, k * 2, 64) else {
+                panic!("room below the cap");
+            };
+            assert_eq!(*value, k * 2);
         }
         assert_eq!(small_pin.len(), 64);
         assert!(small_pin.is_at_cap(&999u64, 64));

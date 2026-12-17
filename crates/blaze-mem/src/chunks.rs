@@ -1060,7 +1060,11 @@ impl<const N: usize> Space<N> {
 /// coalesced batched purging on isolated spaces without cross-test interference.
 #[cfg(all(test, not(blaze_check)))]
 pub(crate) mod test_support {
-    use super::*;
+    use super::{
+        AtomicBool, AtomicU32, ChunkMagazine, Int, LinkTable, MAG_BATCH, MAG_CAP, MemError,
+        Ordering, Padded, Segments, Space, Stack, Tag,
+    };
+    use crate::ok;
 
     /// Runs a deterministic conservation simulation of `WORKERS` per-worker magazines over a
     /// private `Space<1>` (`CHUNKS` total chunks, `keep = 4`, `most = 8`) for `steps` seeded
@@ -1072,7 +1076,7 @@ pub(crate) mod test_support {
         const WORKERS: usize = 8;
         let space: Space<1> = Space {
             segments: Segments::<1>::new(CHUNKS, CHUNKS, None, Tag::Solver),
-            links: LinkTable::new(CHUNKS, Tag::Solver).expect("sim links"),
+            links: ok(LinkTable::new(CHUNKS, Tag::Solver)),
             carved: Padded(AtomicU32::new(0)),
             warm: Stack::new(),
             warm_count: Padded(AtomicU32::new(0)),
@@ -1178,7 +1182,7 @@ pub(crate) mod test_support {
         assert_eq!(space.warm_count.0.load(Ordering::Relaxed), 0);
         assert_eq!(space.cold_count.0.load(Ordering::Relaxed), carved);
         let mut recovered: Vec<u32> =
-            (0..carved).map(|_| space.take().expect("every carved chunk is recoverable")).collect();
+            (0..carved).map(|_| ok(space.take())).collect();
         assert_eq!(space.carved.0.load(Ordering::Relaxed), carved, "no extra chunks carved");
         assert_eq!(space.warm_count.0.load(Ordering::Relaxed), 0);
         assert_eq!(space.cold_count.0.load(Ordering::Relaxed), 0);
@@ -1194,7 +1198,7 @@ pub(crate) mod test_support {
         const CHUNKS: u32 = 24;
         let space: Space<1> = Space {
             segments: Segments::<1>::new(CHUNKS, CHUNKS, None, Tag::Solver),
-            links: LinkTable::new(CHUNKS, Tag::Solver).expect("links"),
+            links: ok(LinkTable::new(CHUNKS, Tag::Solver)),
             carved: Padded(AtomicU32::new(0)),
             warm: Stack::new(),
             warm_count: Padded(AtomicU32::new(0)),
@@ -1204,7 +1208,7 @@ pub(crate) mod test_support {
             cold: Stack::new(),
             cold_count: Padded(AtomicU32::new(0)),
         };
-        let taken: Vec<u32> = (0..CHUNKS).map(|_| space.take().expect("carved chunk")).collect();
+        let taken: Vec<u32> = (0..CHUNKS).map(|_| ok(space.take())).collect();
         assert_eq!(space.carved.0.load(Ordering::Relaxed), CHUNKS);
 
         // Single-trimmer gate: while `trimming` is held, `try_trim_to` returns 0 immediately.
@@ -1219,7 +1223,7 @@ pub(crate) mod test_support {
         rest.reverse();
         let before = blaze_meter::Meter::now();
         space.give(&rest);
-        let (purge_calls, _) = before.used().expect("same thread").calls(blaze_meter::Call::Other);
+        let (purge_calls, _) = ok(before.used()).calls(blaze_meter::Call::Other);
         assert_eq!(space.warm_count.0.load(Ordering::Relaxed), 4);
         assert_eq!(space.cold_count.0.load(Ordering::Relaxed), CHUNKS - 4);
         // 20 contiguous chunks sorted and coalesced into at most a couple of purge syscalls
@@ -1231,7 +1235,7 @@ pub(crate) mod test_support {
 
         // Every chunk is recovered intact with zero extra carving.
         let mut recovered: Vec<u32> =
-            (0..CHUNKS).map(|_| space.take().expect("recovered chunk")).collect();
+            (0..CHUNKS).map(|_| ok(space.take())).collect();
         assert_eq!(space.carved.0.load(Ordering::Relaxed), CHUNKS);
         assert_eq!(space.warm_count.0.load(Ordering::Relaxed), 0);
         assert_eq!(space.cold_count.0.load(Ordering::Relaxed), 0);
@@ -1242,7 +1246,11 @@ pub(crate) mod test_support {
 
 #[cfg(all(test, not(blaze_check)))]
 mod tests {
-    use super::*;
+    use super::{
+        AtomicBool, AtomicU32, CHUNK, Cached, Chunk, LinkTable, MemError, Ordering, Padded,
+        Segments, Space, Stack, Tag, cached, carved_bytes, give, take, trim,
+    };
+    use crate::ok;
 
     /// coord-102 (B5): the warm chunk cache had no bound, so the frames of a build's peak (4.72
     /// GiB) stayed resident as warm chunks (3.3 GiB) to the end. A space's cache grows to its
@@ -1254,7 +1262,7 @@ mod tests {
         const CHUNKS: u32 = 8;
         let space: Space<1> = Space {
             segments: Segments::<1>::new(CHUNKS, CHUNKS, None, Tag::Solver),
-            links: LinkTable::new(CHUNKS, Tag::Solver).expect("its links"),
+            links: ok(LinkTable::new(CHUNKS, Tag::Solver)),
             carved: Padded(AtomicU32::new(0)),
             warm: Stack::new(),
             warm_count: Padded(AtomicU32::new(0)),
@@ -1265,7 +1273,7 @@ mod tests {
             cold_count: Padded(AtomicU32::new(0)),
         };
         let warm = || space.warm_count.0.load(Ordering::Relaxed);
-        let taken: Vec<u32> = (0..CHUNKS).map(|_| space.take().expect("a chunk")).collect();
+        let taken: Vec<u32> = (0..CHUNKS).map(|_| ok(space.take())).collect();
         let mut seen = Vec::new();
         for &local in &taken {
             space.give(&[local]);
@@ -1282,7 +1290,7 @@ mod tests {
             6,
             "each purged chunk counts cold, so the memory line can say it is not resident"
         );
-        let again: Vec<u32> = (0..CHUNKS).map(|_| space.take().expect("a chunk")).collect();
+        let again: Vec<u32> = (0..CHUNKS).map(|_| ok(space.take())).collect();
         assert_eq!(
             space.carved.0.load(Ordering::Relaxed),
             CHUNKS,
@@ -1307,7 +1315,7 @@ mod tests {
         const CHUNKS: u32 = 2 * PER;
         let space: Space<2> = Space {
             segments: Segments::<2>::new(PER, CHUNKS, None, Tag::Solver),
-            links: LinkTable::new(CHUNKS, Tag::Solver).expect("its links"),
+            links: ok(LinkTable::new(CHUNKS, Tag::Solver)),
             carved: Padded(AtomicU32::new(0)),
             warm: Stack::new(),
             warm_count: Padded(AtomicU32::new(0)),
@@ -1319,11 +1327,11 @@ mod tests {
         };
         let reserved = || space.segments.regions.iter().filter(|slot| slot.get().is_some()).count();
         assert_eq!(reserved(), 0, "a space made reserves nothing");
-        let mut taken: Vec<u32> = (0..PER).map(|_| space.take().expect("a chunk")).collect();
+        let mut taken: Vec<u32> = (0..PER).map(|_| ok(space.take())).collect();
         assert_eq!(reserved(), 1, "four chunks are the first segment's");
-        taken.push(space.take().expect("a chunk"));
+        taken.push(ok(space.take()));
         assert_eq!(reserved(), 2, "the fifth chunk reserves the second segment");
-        taken.extend((PER + 1..CHUNKS).map(|_| space.take().expect("a chunk")));
+        taken.extend((PER + 1..CHUNKS).map(|_| ok(space.take())));
         assert!(
             matches!(space.take(), Err(MemError::Exhausted { .. })),
             "past the space's count a carve is refused"
@@ -1332,7 +1340,7 @@ mod tests {
         assert!(at.iter().all(|a| a % crate::os::RESERVE_ALIGN == 0));
         for &local in &taken {
             // SAFETY: the chunk is the test's, committed whole: its last byte is written.
-            unsafe { space.segments.at(local).add(CHUNK - 1).write(u8::try_from(local).expect("test chunk")) };
+            unsafe { space.segments.at(local).add(CHUNK - 1).write(ok(u8::try_from(local))) };
         }
         at.sort_unstable();
         assert!(at.windows(2).all(|w| w[1] - w[0] >= CHUNK), "no two chunks overlap");
@@ -1348,7 +1356,7 @@ mod tests {
         const CHUNKS: u32 = 4;
         let space: Space<1> = Space {
             segments: Segments::<1>::new(CHUNKS, CHUNKS, None, Tag::Solver),
-            links: LinkTable::new(CHUNKS, Tag::Solver).expect("its links"),
+            links: ok(LinkTable::new(CHUNKS, Tag::Solver)),
             carved: Padded(AtomicU32::new(0)),
             warm: Stack::new(),
             warm_count: Padded(AtomicU32::new(0)),
@@ -1358,8 +1366,8 @@ mod tests {
             cold: Stack::new(),
             cold_count: Padded(AtomicU32::new(0)),
         };
-        let kept = space.take().expect("a chunk");
-        let given = space.take().expect("a chunk");
+        let kept = ok(space.take());
+        let given = ok(space.take());
         assert!(
             !space.cache_purged(kept, 0),
             "a purge that gave nothing back leaves the chunk warm"
@@ -1372,12 +1380,12 @@ mod tests {
         assert!(space.cache_purged(given, CHUNK), "a purge that gave the chunk back makes it cold");
         assert_eq!(space.cached(), Cached { warm: crate::tag::as_u64(CHUNK), cold: crate::tag::as_u64(CHUNK) });
         assert_eq!(
-            space.take().expect("a chunk"),
+            ok(space.take()),
             kept,
             "the warm chunk is taken first, with no reuse"
         );
         assert_eq!(
-            space.take().expect("a chunk"),
+            ok(space.take()),
             given,
             "then the cold one, made the process's again"
         );
@@ -1396,7 +1404,7 @@ mod tests {
         // drained chunks rather than carving new ones each time.
         for _ in 0..4 {
             crate::tests::run_on_thread(|| {
-                let held: [Chunk; 4] = core::array::from_fn(|_| take(Tag::Solver).expect("chunk"));
+                let held: [Chunk; 4] = core::array::from_fn(|_| ok(take(Tag::Solver)));
                 for c in held {
                     give(c, Tag::Solver);
                 }
@@ -1409,9 +1417,9 @@ mod tests {
         // Stronger single-space check: spawn a thread that puts 3 chunks in its TLS magazine and
         // exits; after join, the space's warm count must include them and `trim()` can purge them.
         crate::tests::run_on_thread(|| {
-            let c1 = take(Tag::Solver).expect("c1");
-            let c2 = take(Tag::Solver).expect("c2");
-            let c3 = take(Tag::Solver).expect("c3");
+            let c1 = ok(take(Tag::Solver));
+            let c2 = ok(take(Tag::Solver));
+            let c3 = ok(take(Tag::Solver));
             give(c1, Tag::Solver);
             give(c2, Tag::Solver);
             give(c3, Tag::Solver);

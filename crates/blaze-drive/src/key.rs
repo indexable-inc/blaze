@@ -552,7 +552,10 @@ pub fn digest(domain: &'static str, bytes: &[u8]) -> ContentId {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        ContentId, FACTS_DOMAIN, Key, Kind, Name, TASK_DOMAIN, Tool, VALUE_DOMAIN,
+        facts_digest, task_key, value_key, value_key_with_cells,
+    };
     use crate::cells::{Cell, CellRead};
 
     #[test]

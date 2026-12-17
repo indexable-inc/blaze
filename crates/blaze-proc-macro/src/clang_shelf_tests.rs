@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 use blaze_build_script::toolchain::{SHELF_MEMBERS, SHELF_MEMBERS_LINUX, Sysroot};
 
+use crate::TestValue;
 use crate::clang_shelf::{
     ArchiveFetcher, ArchiveUnpacker, ClangShelfError, EnsureOutcome, MACOS_CLANG_CFG, ShelfMode,
     TarXzUnpacker, ensure_shelf_with, resolve_shelf_paths, resolve_shelf_paths_in_table,
@@ -25,7 +26,7 @@ fn fresh_temp_dir(label: &str) -> PathBuf {
         seq
     ));
     let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).expect("create temp dir");
+    fs::create_dir_all(&dir).required("create temp dir");
     dir
 }
 
@@ -86,16 +87,16 @@ fn populate_fake_macos_shelf(dir: &Path, clang_bytes: &[u8]) {
     for member in SHELF_MEMBERS {
         let p = dir.join(member);
         if member == "lib/clang" {
-            fs::create_dir_all(p.join("23/include")).expect("create lib/clang/23/include");
-            fs::write(p.join("23/include/stddef.h"), b"/* stddef */\n").expect("write stddef.h");
+            fs::create_dir_all(p.join("23/include")).required("create lib/clang/23/include");
+            fs::write(p.join("23/include/stddef.h"), b"/* stddef */\n").required("write stddef.h");
         } else {
-            fs::create_dir_all(p.parent().expect("parent")).expect("create parent");
+            fs::create_dir_all(p.parent().required("parent")).required("create parent");
             if matches!(member, "bin/clang-23" | "bin/clang" | "bin/clang++") {
-                fs::write(&p, clang_bytes).expect("write clang program");
+                fs::write(&p, clang_bytes).required("write clang program");
             } else if member == "bin/ld64.lld" {
-                fs::write(&p, b"bin/lld").expect("write lld alias");
+                fs::write(&p, b"bin/lld").required("write lld alias");
             } else {
-                fs::write(&p, member.as_bytes()).expect("write member");
+                fs::write(&p, member.as_bytes()).required("write member");
             }
         }
     }
@@ -179,7 +180,7 @@ fn assert_no_leftover_temps(shelf_root: &Path) {
 
 #[test]
 fn shelf_path_resolution_matches_pins_clang_json() {
-    let mac = resolve_shelf_paths("/Users/dev/", "aarch64-apple-darwin").expect("macOS pin");
+    let mac = resolve_shelf_paths("/Users/dev/", "aarch64-apple-darwin").required("macOS pin");
     assert_eq!(mac.root, std::format!("/Users/dev/{SHELF_DIR}"));
     assert_eq!(
         mac.digest,
@@ -198,7 +199,7 @@ fn shelf_path_resolution_matches_pins_clang_json() {
     assert_eq!(mac.archive_top, "LLVM-23.1.4-macOS-ARM64");
     assert_eq!(mac.sysroot, Sysroot::MacosSdk);
 
-    let linux = resolve_shelf_paths("/home/ci", "aarch64-unknown-linux-gnu").expect("Linux ARM64 pin");
+    let linux = resolve_shelf_paths("/home/ci", "aarch64-unknown-linux-gnu").required("Linux ARM64 pin");
     assert_eq!(
         linux.digest,
         "9b27cf263d711aa6ebfd4045ab241d947bd09b3cd19ffa5728f48a80c9eb3a91"
@@ -213,7 +214,7 @@ fn shelf_path_resolution_matches_pins_clang_json() {
 #[test]
 fn sha256_mismatch_rejects_before_unpack_and_leaves_no_partial_dir() {
     let home = fresh_temp_dir("sha-mismatch");
-    let home_s = home.to_str().expect("utf8");
+    let home_s = home.to_str().required("utf8");
     let expected_archive = b"expected-archive-payload-bytes";
     let table = build_synthetic_macos_pin_table(
         expected_archive,
@@ -223,7 +224,7 @@ fn sha256_mismatch_rejects_before_unpack_and_leaves_no_partial_dir() {
         b"bin/llvm-ar",
         b"bin/llvm-nm",
     );
-    let paths = resolve_shelf_paths_in_table(&table, home_s, "aarch64-apple-darwin").expect("paths");
+    let paths = resolve_shelf_paths_in_table(&table, home_s, "aarch64-apple-darwin").required("paths");
 
     // 1. Same size, wrong bytes (SHA-256 mismatch).
     let tampered = b"TAMPERED-archive-payload-bytes";
@@ -248,7 +249,7 @@ fn sha256_mismatch_rejects_before_unpack_and_leaves_no_partial_dir() {
                 expected_size,
                 got_size,
                 ..
-            } if expected_size == u64::try_from(expected_archive.len()).expect("archive length") && got_size == u64::try_from(tampered.len()).expect("archive length")
+            } if expected_size == u64::try_from(expected_archive.len()).required("archive length") && got_size == u64::try_from(tampered.len()).required("archive length")
         ),
         "unexpected error: {err}"
     );
@@ -282,7 +283,7 @@ fn sha256_mismatch_rejects_before_unpack_and_leaves_no_partial_dir() {
 #[test]
 fn member_pin_mismatch_rejects_and_leaves_no_partial_dir() {
     let home = fresh_temp_dir("member-mismatch");
-    let home_s = home.to_str().expect("utf8");
+    let home_s = home.to_str().required("utf8");
     let archive_bytes = b"valid-archive-bytes-for-member-test";
     let table = build_synthetic_macos_pin_table(
         archive_bytes,
@@ -292,7 +293,7 @@ fn member_pin_mismatch_rejects_and_leaves_no_partial_dir() {
         b"bin/llvm-ar",
         b"bin/llvm-nm",
     );
-    let paths = resolve_shelf_paths_in_table(&table, home_s, "aarch64-apple-darwin").expect("paths");
+    let paths = resolve_shelf_paths_in_table(&table, home_s, "aarch64-apple-darwin").required("paths");
 
     let mut fetcher = BytesFetcher::new(archive_bytes.to_vec(), 16);
     let mut unpacker = CountingUnpacker::new(|_archive, stage, _members| {
@@ -322,11 +323,11 @@ fn member_pin_mismatch_rejects_and_leaves_no_partial_dir() {
 #[test]
 fn idempotent_hit_when_shelf_already_exists_skips_fetch_and_unpack() {
     let home = fresh_temp_dir("idempotent-hit");
-    let home_s = home.to_str().expect("utf8");
+    let home_s = home.to_str().required("utf8");
     let table = build_synthetic_macos_pin_table(
         b"archive", b"clang-23", b"lib/libclang.dylib", b"bin/lld", b"bin/llvm-ar", b"bin/llvm-nm",
     );
-    let paths = resolve_shelf_paths_in_table(&table, home_s, "aarch64-apple-darwin").expect("paths");
+    let paths = resolve_shelf_paths_in_table(&table, home_s, "aarch64-apple-darwin").required("paths");
     populate_fake_macos_shelf(Path::new(&paths.dir), b"clang-23");
 
     for mode in [ShelfMode::Online, ShelfMode::Offline] {
@@ -340,7 +341,7 @@ fn idempotent_hit_when_shelf_already_exists_skips_fetch_and_unpack() {
             &mut unpacker,
             blaze_own::testing::heap(),
         )
-        .expect("idempotent hit must succeed");
+        .required("idempotent hit must succeed");
         assert_eq!(outcome, EnsureOutcome::Hit { shelf_dir: paths.dir.clone() });
         assert_eq!(fetcher.calls, 0, "fetcher must not be called on hit ({mode:?})");
         assert_eq!(unpacker.calls, 0, "unpacker must not be called on hit ({mode:?})");
@@ -350,15 +351,15 @@ fn idempotent_hit_when_shelf_already_exists_skips_fetch_and_unpack() {
     let mut unpacker = CountingUnpacker::new(|_, _, _| panic!("must not unpack on corruption"));
     for alias in ["bin/clang", "bin/clang++", "bin/ld64.lld", "bin/ld.lld"] {
         let path = Path::new(&paths.dir).join(alias);
-        fs::write(&path, b"clang-24").expect("mutate only a regular-file alias");
+        fs::write(&path, b"clang-24").required("mutate only a regular-file alias");
         let error = ensure_shelf_with(
             &table, &paths, ShelfMode::Offline, &mut fetcher, &mut unpacker, blaze_own::testing::heap(),
         ).expect_err("the pinned program must not vouch for different alias bytes");
         assert!(matches!(error, ClangShelfError::MemberPin { ref member, .. } if member == alias), "{error}");
-        fs::remove_file(path).expect("remove corrupt alias");
+        fs::remove_file(path).required("remove corrupt alias");
         populate_fake_macos_shelf(Path::new(&paths.dir), b"clang-23");
     }
-    fs::write(Path::new(&paths.dir).join("bin/clang-23"), b"clang-24").expect("same-size mutation");
+    fs::write(Path::new(&paths.dir).join("bin/clang-23"), b"clang-24").required("same-size mutation");
     let error = ensure_shelf_with(&table, &paths, ShelfMode::Offline, &mut fetcher, &mut unpacker, blaze_own::testing::heap())
         .expect_err("cached programs must still match their pins");
     assert!(matches!(error, ClangShelfError::MemberPin { .. }), "{error}");
@@ -369,10 +370,10 @@ fn idempotent_hit_when_shelf_already_exists_skips_fetch_and_unpack() {
 #[test]
 fn incomplete_existing_shelf_refuses_loudly_naming_missing_member() {
     let home = fresh_temp_dir("incomplete-shelf");
-    let home_s = home.to_str().expect("utf8");
-    let paths = resolve_shelf_paths(home_s, "aarch64-apple-darwin").expect("paths");
+    let home_s = home.to_str().required("utf8");
+    let paths = resolve_shelf_paths(home_s, "aarch64-apple-darwin").required("paths");
     populate_fake_macos_shelf(Path::new(&paths.dir), b"clang-23");
-    fs::remove_file(Path::new(&paths.dir).join("bin/llvm-nm")).expect("remove llvm-nm");
+    fs::remove_file(Path::new(&paths.dir).join("bin/llvm-nm")).required("remove llvm-nm");
 
     let mut fetcher = BytesFetcher::new(std::vec::Vec::new(), 1);
     let mut unpacker = CountingUnpacker::new(|_, _, _| panic!("must not unpack over incomplete dir"));
@@ -397,8 +398,8 @@ fn incomplete_existing_shelf_refuses_loudly_naming_missing_member() {
 #[test]
 fn offline_mode_returns_actionable_error_naming_warm_toolchain_and_shelf_path() {
     let home = fresh_temp_dir("offline-error");
-    let home_s = home.to_str().expect("utf8");
-    let paths = resolve_shelf_paths(home_s, "aarch64-apple-darwin").expect("paths");
+    let home_s = home.to_str().required("utf8");
+    let paths = resolve_shelf_paths(home_s, "aarch64-apple-darwin").required("paths");
 
     let mut fetcher = BytesFetcher::new(std::vec::Vec::new(), 1);
     let mut unpacker = CountingUnpacker::new(|_, _, _| panic!("must not unpack offline"));
@@ -443,25 +444,25 @@ fn real_tar_xz_fetch_verify_atomic_unpack_and_idempotent_second_call() {
     let ar_bytes = b"fake-llvm-ar";
     let nm_bytes = b"fake-llvm-nm";
 
-    fs::create_dir_all(top.join("bin")).expect("bin");
-    fs::create_dir_all(top.join("lib/clang/23/include")).expect("lib/clang/23/include");
-    fs::write(top.join("bin/clang-23"), clang_bytes).expect("clang-23");
-    fs::write(top.join("bin/lld"), lld_bytes).expect("lld");
-    fs::write(top.join("bin/llvm-ar"), ar_bytes).expect("llvm-ar");
-    fs::write(top.join("bin/llvm-nm"), nm_bytes).expect("llvm-nm");
-    fs::write(top.join("lib/libclang.dylib"), libclang_bytes).expect("libclang");
-    fs::write(top.join("lib/clang/23/include/stdarg.h"), b"/* stdarg */\n").expect("stdarg");
+    fs::create_dir_all(top.join("bin")).required("bin");
+    fs::create_dir_all(top.join("lib/clang/23/include")).required("lib/clang/23/include");
+    fs::write(top.join("bin/clang-23"), clang_bytes).required("clang-23");
+    fs::write(top.join("bin/lld"), lld_bytes).required("lld");
+    fs::write(top.join("bin/llvm-ar"), ar_bytes).required("llvm-ar");
+    fs::write(top.join("bin/llvm-nm"), nm_bytes).required("llvm-nm");
+    fs::write(top.join("lib/libclang.dylib"), libclang_bytes).required("libclang");
+    fs::write(top.join("lib/clang/23/include/stdarg.h"), b"/* stdarg */\n").required("stdarg");
     #[cfg(unix)]
     {
-        std::os::unix::fs::symlink("clang-23", top.join("bin/clang")).expect("symlink clang");
-        std::os::unix::fs::symlink("clang", top.join("bin/clang++")).expect("symlink clang++");
-        std::os::unix::fs::symlink("lld", top.join("bin/ld64.lld")).expect("symlink ld64.lld");
+        std::os::unix::fs::symlink("clang-23", top.join("bin/clang")).required("symlink clang");
+        std::os::unix::fs::symlink("clang", top.join("bin/clang++")).required("symlink clang++");
+        std::os::unix::fs::symlink("lld", top.join("bin/ld64.lld")).required("symlink ld64.lld");
     }
 
     let archive_path = work.join("LLVM-23.1.4-macOS-ARM64.tar.xz");
     pack_tar_xz(&src_root, &archive_path, "LLVM-23.1.4-macOS-ARM64");
 
-    let archive_bytes = fs::read(&archive_path).expect("read synthetic .tar.xz");
+    let archive_bytes = fs::read(&archive_path).required("read synthetic .tar.xz");
     let table = build_synthetic_macos_pin_table(
         &archive_bytes,
         clang_bytes,
@@ -472,9 +473,9 @@ fn real_tar_xz_fetch_verify_atomic_unpack_and_idempotent_second_call() {
     );
 
     let home = work.join("home");
-    fs::create_dir_all(&home).expect("home");
-    let home_s = home.to_str().expect("utf8");
-    let paths = resolve_shelf_paths_in_table(&table, home_s, "aarch64-apple-darwin").expect("paths");
+    fs::create_dir_all(&home).required("home");
+    let home_s = home.to_str().required("utf8");
+    let paths = resolve_shelf_paths_in_table(&table, home_s, "aarch64-apple-darwin").required("paths");
 
     let mut fetcher = BytesFetcher::new(archive_bytes.clone(), 128);
     let mut unpacker = TarXzUnpacker;
@@ -486,20 +487,20 @@ fn real_tar_xz_fetch_verify_atomic_unpack_and_idempotent_second_call() {
         &mut unpacker,
         blaze_own::testing::heap(),
     )
-    .expect("real tar.xz unpack must succeed");
+    .required("real tar.xz unpack must succeed");
 
     assert_eq!(
         outcome,
-        EnsureOutcome::Fetched { shelf_dir: paths.dir.clone(), bytes: u64::try_from(archive_bytes.len()).expect("archive length") }
+        EnsureOutcome::Fetched { shelf_dir: paths.dir.clone(), bytes: u64::try_from(archive_bytes.len()).required("archive length") }
     );
     assert_eq!(fetcher.calls, 1);
     assert_eq!(shelf_complete(Path::new(&paths.dir), Sysroot::MacosSdk), Ok(()));
     assert_eq!(
-        fs::read_to_string(Path::new(&paths.dir).join("bin/clang.cfg")).expect("clang.cfg"),
+        fs::read_to_string(Path::new(&paths.dir).join("bin/clang.cfg")).required("clang.cfg"),
         MACOS_CLANG_CFG
     );
     assert_eq!(
-        fs::read_to_string(Path::new(&paths.dir).join("bin/clang++.cfg")).expect("clang++.cfg"),
+        fs::read_to_string(Path::new(&paths.dir).join("bin/clang++.cfg")).required("clang++.cfg"),
         MACOS_CLANG_CFG
     );
     assert_no_leftover_temps(Path::new(&paths.root));
@@ -515,7 +516,7 @@ fn real_tar_xz_fetch_verify_atomic_unpack_and_idempotent_second_call() {
         &mut unpacker2,
         blaze_own::testing::heap(),
     )
-    .expect("second call hit");
+    .required("second call hit");
     assert_eq!(second, EnsureOutcome::Hit { shelf_dir: paths.dir.clone() });
     assert_eq!(fetcher2.calls, 0);
     assert_eq!(unpacker2.calls, 0);
@@ -529,32 +530,32 @@ fn warm_shelf_rebuilds_regular_aliases_before_offline_reuse() {
     let table = build_synthetic_macos_pin_table(
         b"archive", b"bin/clang-23", b"lib/libclang.dylib", b"bin/lld", b"bin/llvm-ar", b"bin/llvm-nm",
     );
-    let paths = resolve_shelf_paths_in_table(&table, home.to_str().expect("utf8"), "aarch64-apple-darwin")
-        .expect("paths");
+    let paths = resolve_shelf_paths_in_table(&table, home.to_str().required("utf8"), "aarch64-apple-darwin")
+        .required("paths");
     let mut fetcher = BytesFetcher::new(b"archive".to_vec(), 8);
     let mut unpacker = CountingUnpacker::new(|_, stage, _| {
         populate_fake_macos_shelf(stage, b"bin/clang-23");
         // Match the CLI warm-toolchain fixture's filename-as-contents unpacker.
         for alias in ["bin/clang", "bin/clang++", "bin/ld64.lld"] {
-            fs::write(stage.join(alias), alias.as_bytes()).expect("materialize alias");
+            fs::write(stage.join(alias), alias.as_bytes()).required("materialize alias");
         }
         Ok(())
     });
     let heap = blaze_own::testing::heap();
     let fetched = ensure_shelf_with(&table, &paths, ShelfMode::Online, &mut fetcher, &mut unpacker, heap)
-        .expect("warm shelf");
+        .required("warm shelf");
     assert!(matches!(fetched, EnsureOutcome::Fetched { .. }));
     let hit = ensure_shelf_with(&table, &paths, ShelfMode::Offline, &mut fetcher, &mut unpacker, heap)
-        .expect("reuse normalized aliases");
+        .required("reuse normalized aliases");
     assert!(matches!(hit, EnsureOutcome::Hit { .. }));
     assert_eq!((fetcher.calls, unpacker.calls), (1, 1));
-    fs::remove_dir_all(home).expect("remove shelf");
+    fs::remove_dir_all(home).required("remove shelf");
 }
 
 #[test]
 fn concurrent_publish_race_returns_raced_and_cleans_staging_dir() {
     let home = fresh_temp_dir("concurrent-race");
-    let home_s = home.to_str().expect("utf8");
+    let home_s = home.to_str().required("utf8");
     let archive_bytes = b"archive-bytes-for-race";
     let clang_bytes = b"bin/clang-23";
     let table = build_synthetic_macos_pin_table(
@@ -565,7 +566,7 @@ fn concurrent_publish_race_returns_raced_and_cleans_staging_dir() {
         b"bin/llvm-ar",
         b"bin/llvm-nm",
     );
-    let paths = resolve_shelf_paths_in_table(&table, home_s, "aarch64-apple-darwin").expect("paths");
+    let paths = resolve_shelf_paths_in_table(&table, home_s, "aarch64-apple-darwin").required("paths");
     let final_dir = PathBuf::from(&paths.dir);
 
     let mut fetcher = BytesFetcher::new(archive_bytes.to_vec(), 8);
@@ -585,7 +586,7 @@ fn concurrent_publish_race_returns_raced_and_cleans_staging_dir() {
         &mut unpacker,
         blaze_own::testing::heap(),
     )
-    .expect("concurrent publish race must succeed as Raced");
+    .required("concurrent publish race must succeed as Raced");
 
     assert_eq!(outcome, EnsureOutcome::Raced { shelf_dir: paths.dir.clone() });
     assert_eq!(shelf_complete(Path::new(&paths.dir), Sysroot::MacosSdk), Ok(()));
@@ -597,7 +598,7 @@ fn concurrent_publish_race_returns_raced_and_cleans_staging_dir() {
 #[test]
 fn pre_staged_corrupt_archive_refused_before_unpack() {
     let home = fresh_temp_dir("prestaged-corrupt");
-    let home_s = home.to_str().expect("utf8");
+    let home_s = home.to_str().required("utf8");
     let expected = b"expected-prestaged-bytes";
     let table = build_synthetic_macos_pin_table(
         expected,
@@ -607,10 +608,10 @@ fn pre_staged_corrupt_archive_refused_before_unpack() {
         b"bin/llvm-ar",
         b"bin/llvm-nm",
     );
-    let paths = resolve_shelf_paths_in_table(&table, home_s, "aarch64-apple-darwin").expect("paths");
-    fs::create_dir_all(&paths.root).expect("shelf root");
+    let paths = resolve_shelf_paths_in_table(&table, home_s, "aarch64-apple-darwin").required("paths");
+    fs::create_dir_all(&paths.root).required("shelf root");
     fs::write(Path::new(&paths.root).join(std::format!("{}.tar.xz", paths.digest)), b"CORRUPT")
-        .expect("write corrupt pre-staged");
+        .required("write corrupt pre-staged");
 
     let mut fetcher = BytesFetcher::new(std::vec::Vec::new(), 1);
     let mut unpacker = CountingUnpacker::new(|_, _, _| panic!("must never unpack corrupt archive"));
@@ -639,14 +640,14 @@ fn linux_shelf_completeness_checks_linux_members_only() {
     for member in SHELF_MEMBERS_LINUX {
         let p = dir.join(member);
         if member == "lib/clang" {
-            fs::create_dir_all(p.join("23")).expect("lib/clang/23");
+            fs::create_dir_all(p.join("23")).required("lib/clang/23");
         } else {
-            fs::create_dir_all(p.parent().expect("parent")).expect("parent");
-            fs::write(&p, b"elf").expect("write");
+            fs::create_dir_all(p.parent().required("parent")).required("parent");
+            fs::write(&p, b"elf").required("write");
         }
     }
     assert_eq!(shelf_complete(&dir, Sysroot::LinuxHost), Ok(()));
-    fs::remove_file(dir.join("bin/llvm-ar")).expect("remove llvm-ar");
+    fs::remove_file(dir.join("bin/llvm-ar")).required("remove llvm-ar");
     assert_eq!(shelf_complete(&dir, Sysroot::LinuxHost), Err("bin/llvm-ar"));
     let _ = fs::remove_dir_all(&dir);
 }
@@ -718,23 +719,23 @@ fn build_synthetic_linux_llvm_tar_xz(
 ) -> std::vec::Vec<u8> {
     let src_root = work.join("src");
     let top = src_root.join(archive_top);
-    fs::create_dir_all(top.join("bin")).expect("bin");
-    fs::create_dir_all(top.join("lib/clang/23/include")).expect("lib/clang/23/include");
-    fs::write(top.join("bin/clang-23"), clang_bytes).expect("clang-23");
-    fs::write(top.join("bin/lld"), lld_bytes).expect("lld");
-    fs::write(top.join("bin/llvm-ar"), ar_bytes).expect("llvm-ar");
-    fs::write(top.join("bin/llvm-nm"), nm_bytes).expect("llvm-nm");
-    fs::write(top.join("lib/clang/23/include/stdarg.h"), b"/* stdarg */\n").expect("stdarg");
-    std::os::unix::fs::symlink("clang-23", top.join("bin/clang")).expect("symlink clang");
-    std::os::unix::fs::symlink("clang", top.join("bin/clang++")).expect("symlink clang++");
+    fs::create_dir_all(top.join("bin")).required("bin");
+    fs::create_dir_all(top.join("lib/clang/23/include")).required("lib/clang/23/include");
+    fs::write(top.join("bin/clang-23"), clang_bytes).required("clang-23");
+    fs::write(top.join("bin/lld"), lld_bytes).required("lld");
+    fs::write(top.join("bin/llvm-ar"), ar_bytes).required("llvm-ar");
+    fs::write(top.join("bin/llvm-nm"), nm_bytes).required("llvm-nm");
+    fs::write(top.join("lib/clang/23/include/stdarg.h"), b"/* stdarg */\n").required("stdarg");
+    std::os::unix::fs::symlink("clang-23", top.join("bin/clang")).required("symlink clang");
+    std::os::unix::fs::symlink("clang", top.join("bin/clang++")).required("symlink clang++");
 
     // Real LLVM Linux release archive layout:
     // `lib/libclang.so -> libclang.so.23.1 -> libclang.so.23.1.4`
-    fs::write(top.join("lib/libclang.so.23.1.4"), libclang_bytes).expect("libclang.so.23.1.4");
+    fs::write(top.join("lib/libclang.so.23.1.4"), libclang_bytes).required("libclang.so.23.1.4");
     std::os::unix::fs::symlink("libclang.so.23.1.4", top.join("lib/libclang.so.23.1"))
-        .expect("symlink libclang.so.23.1");
+        .required("symlink libclang.so.23.1");
     std::os::unix::fs::symlink("libclang.so.23.1", top.join("lib/libclang.so"))
-        .expect("symlink libclang.so");
+        .required("symlink libclang.so");
 
     let archive_path = work.join(std::format!("{archive_top}.tar.xz"));
     #[cfg(target_os = "macos")]
@@ -748,9 +749,9 @@ fn build_synthetic_linux_llvm_tar_xz(
         .arg(&archive_path)
         .arg(archive_top)
         .status()
-        .expect("run tar -cJf");
+        .required("run tar -cJf");
     assert!(status.success(), "tar -cJf failed: {status}");
-    fs::read(&archive_path).expect("read synthetic Linux .tar.xz")
+    fs::read(&archive_path).required("read synthetic Linux .tar.xz")
 }
 
 /// Regression test for fresh Linux home `warm-toolchain` dangling symlink bug:
@@ -790,9 +791,9 @@ fn linux_tar_xz_extracts_versioned_libclang_symlink_chain_cleanly() {
         );
 
         let home = work.join("home");
-        fs::create_dir_all(&home).expect("home");
-        let home_s = home.to_str().expect("utf8");
-        let paths = resolve_shelf_paths_in_table(&table, home_s, host).expect("paths");
+        fs::create_dir_all(&home).required("home");
+        let home_s = home.to_str().required("utf8");
+        let paths = resolve_shelf_paths_in_table(&table, home_s, host).required("paths");
 
         let mut fetcher = BytesFetcher::new(archive_bytes.clone(), 128);
         let mut unpacker = TarXzUnpacker;
@@ -808,13 +809,13 @@ fn linux_tar_xz_extracts_versioned_libclang_symlink_chain_cleanly() {
 
         assert_eq!(
             outcome,
-            EnsureOutcome::Fetched { shelf_dir: paths.dir.clone(), bytes: u64::try_from(archive_bytes.len()).expect("archive length") }
+            EnsureOutcome::Fetched { shelf_dir: paths.dir.clone(), bytes: u64::try_from(archive_bytes.len()).required("archive length") }
         );
         let shelf_dir = Path::new(&paths.dir);
         assert_eq!(shelf_complete(shelf_dir, Sysroot::LinuxHost), Ok(()));
         // Reading through the `lib/libclang.so` symlink chain MUST yield the real `.so.23.1.4` bytes.
         assert_eq!(
-            fs::read(shelf_dir.join("lib/libclang.so")).expect("read through libclang.so symlink chain"),
+            fs::read(shelf_dir.join("lib/libclang.so")).required("read through libclang.so symlink chain"),
             libclang_bytes
         );
         assert!(shelf_dir.join("lib/libclang.so.23.1").symlink_metadata().is_ok());
@@ -862,8 +863,8 @@ fn literal_unpacker_resolves_multihop_libclang_symlink_chain() {
     );
 
     let home = work.join("home");
-    fs::create_dir_all(&home).expect("home");
-    let paths = resolve_shelf_paths_in_table(&table, home.to_str().expect("utf8"), host).expect("paths");
+    fs::create_dir_all(&home).required("home");
+    let paths = resolve_shelf_paths_in_table(&table, home.to_str().required("utf8"), host).required("paths");
 
     // Literal unpacker that invokes `tar -xJf` WITHOUT `--wildcards` (modeling BusyBox tar or
     // symlink targets whose name does not share the `.so*` prefix).
@@ -899,17 +900,17 @@ fn literal_unpacker_resolves_multihop_libclang_symlink_chain() {
         &mut unpacker,
         blaze_own::testing::heap(),
     )
-    .expect("literal unpacker + symlink closure resolver must succeed");
+    .required("literal unpacker + symlink closure resolver must succeed");
 
     assert_eq!(
         outcome,
-        EnsureOutcome::Fetched { shelf_dir: paths.dir.clone(), bytes: u64::try_from(archive_bytes.len()).expect("archive length") }
+        EnsureOutcome::Fetched { shelf_dir: paths.dir.clone(), bytes: u64::try_from(archive_bytes.len()).required("archive length") }
     );
     // Initial extract + 2 symlink hops (`libclang.so.23.1`, then `libclang.so.23.1.4`).
     assert_eq!(unpacker.calls, 3, "expected 1 initial unpack + 2 symlink resolution hops");
     let shelf_dir = Path::new(&paths.dir);
     assert_eq!(shelf_complete(shelf_dir, Sysroot::LinuxHost), Ok(()));
-    assert_eq!(fs::read(shelf_dir.join("lib/libclang.so")).expect("read libclang.so"), libclang_bytes);
+    assert_eq!(fs::read(shelf_dir.join("lib/libclang.so")).required("read libclang.so"), libclang_bytes);
     assert_no_leftover_temps(Path::new(&paths.root));
 
     let _ = fs::remove_dir_all(&work);
@@ -940,12 +941,12 @@ fn escaping_symlink_and_symlink_cycle_are_refused_and_cleaned_up() {
     // 1. Escaping relative symlink (`lib/libclang.so -> ../../etc/passwd`).
     let home_escape = fresh_temp_dir("symlink-escape");
     let paths_escape =
-        resolve_shelf_paths_in_table(&table, home_escape.to_str().expect("utf8"), host).expect("paths");
+        resolve_shelf_paths_in_table(&table, home_escape.to_str().required("utf8"), host).required("paths");
     let mut fetcher = BytesFetcher::new(archive_bytes.to_vec(), 32);
     let mut unpacker = CountingUnpacker::new(|_, stage, _| {
-        fs::create_dir_all(stage.join("lib")).expect("lib");
+        fs::create_dir_all(stage.join("lib")).required("lib");
         std::os::unix::fs::symlink("../../nonexistent-outside-root", stage.join("lib/libclang.so"))
-            .expect("escape symlink");
+            .required("escape symlink");
         Ok(())
     });
     let err = ensure_shelf_with(
@@ -965,12 +966,12 @@ fn escaping_symlink_and_symlink_cycle_are_refused_and_cleaned_up() {
     // 2. Symlink cycle (`lib/libclang.so -> libclang.so.23.1` and `lib/libclang.so.23.1 -> libclang.so`).
     let home_cycle = fresh_temp_dir("symlink-cycle");
     let paths_cycle =
-        resolve_shelf_paths_in_table(&table, home_cycle.to_str().expect("utf8"), host).expect("paths");
+        resolve_shelf_paths_in_table(&table, home_cycle.to_str().required("utf8"), host).required("paths");
     let mut fetcher2 = BytesFetcher::new(archive_bytes.to_vec(), 32);
     let mut unpacker2 = CountingUnpacker::new(|_, stage, _| {
-        fs::create_dir_all(stage.join("lib")).expect("lib");
-        std::os::unix::fs::symlink("libclang.so.23.1", stage.join("lib/libclang.so")).expect("link a");
-        std::os::unix::fs::symlink("libclang.so", stage.join("lib/libclang.so.23.1")).expect("link b");
+        fs::create_dir_all(stage.join("lib")).required("lib");
+        std::os::unix::fs::symlink("libclang.so.23.1", stage.join("lib/libclang.so")).required("link a");
+        std::os::unix::fs::symlink("libclang.so", stage.join("lib/libclang.so.23.1")).required("link b");
         Ok(())
     });
     let err2 = ensure_shelf_with(
@@ -1000,7 +1001,7 @@ fn pack_tar_xz(src_root: &Path, archive_path: &Path, top_dir: &str) {
         .arg(archive_path)
         .arg(top_dir)
         .status()
-        .expect("run tar -cJf");
+        .required("run tar -cJf");
     assert!(status.success(), "tar -cJf failed: {status}");
 }
 
@@ -1014,10 +1015,10 @@ fn cross_sysroot_fetches_verifies_sha256_before_unpack_and_hits_fast_path() {
     // 1. Live `pins/clang.json` resolves the public `aarch64-apple-darwin` sysroot URL + SHA-256.
     let live_home = fresh_temp_dir("cross-sysroot-live-pin");
     let live_paths = resolve_cross_sysroot_paths(
-        live_home.to_str().expect("utf8"),
+        live_home.to_str().required("utf8"),
         "aarch64-apple-darwin",
     )
-    .expect("live aarch64-apple-darwin cross-sysroot pin");
+    .required("live aarch64-apple-darwin cross-sysroot pin");
     assert!(live_paths.url.starts_with("https://"), "{}", live_paths.url);
     assert!(live_paths.dir.ends_with("/.blaze/sysroots/aarch64-apple-darwin"), "{}", live_paths.dir);
     assert_eq!(live_paths.marker, "SDKSettings.json");
@@ -1027,23 +1028,23 @@ fn cross_sysroot_fetches_verifies_sha256_before_unpack_and_hits_fast_path() {
     let work = fresh_temp_dir("cross-sysroot-e2e");
     let src_root = work.join("src");
     let top = src_root.join("blaze-sysroot-aarch64-apple-darwin-15.0");
-    fs::create_dir_all(top.join("System/Library/CoreServices")).expect("coreservices");
-    fs::create_dir_all(top.join("usr/lib")).expect("usr/lib");
-    fs::write(top.join("SDKSettings.json"), br#"{"Version":"15.0"}"#).expect("settings");
+    fs::create_dir_all(top.join("System/Library/CoreServices")).required("coreservices");
+    fs::create_dir_all(top.join("usr/lib")).required("usr/lib");
+    fs::write(top.join("SDKSettings.json"), br#"{"Version":"15.0"}"#).required("settings");
     fs::write(
         top.join("System/Library/CoreServices/SystemVersion.plist"),
         b"<plist><dict><key>ProductBuildVersion</key><string>BlazePublic15</string></dict></plist>",
     )
-    .expect("plist");
+    .required("plist");
     fs::write(
         top.join("usr/lib/libSystem.B.tbd"),
         b"--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64-macos ]\ninstall-name: '/usr/lib/libSystem.B.dylib'\n...\n",
     )
-    .expect("tbd");
+    .required("tbd");
 
     let archive_path = work.join("sysroot.tar.xz");
     pack_tar_xz(&src_root, &archive_path, "blaze-sysroot-aarch64-apple-darwin-15.0");
-    let archive_bytes = fs::read(&archive_path).expect("read archive");
+    let archive_bytes = fs::read(&archive_path).required("read archive");
     let archive_sha = blaze_sha256::digest(&archive_bytes);
     let mut hex_buf = [0u8; 64];
     let archive_hex = blaze_hex::encode_array_str::<32, 64>(&archive_sha, &mut hex_buf);
@@ -1053,8 +1054,8 @@ fn cross_sysroot_fetches_verifies_sha256_before_unpack_and_hits_fast_path() {
     );
 
     let home = work.join("home");
-    let home_s = home.to_str().expect("utf8");
-    let paths = resolve_cross_sysroot_paths_in_table(&table, home_s, "aarch64-apple-darwin").expect("paths");
+    let home_s = home.to_str().required("utf8");
+    let paths = resolve_cross_sysroot_paths_in_table(&table, home_s, "aarch64-apple-darwin").required("paths");
 
     // 3. Offline refusal before any network or disk mutations.
     let mut offline_fetcher = BytesFetcher::new(archive_bytes.clone(), 64);
@@ -1081,8 +1082,8 @@ fn cross_sysroot_fetches_verifies_sha256_before_unpack_and_hits_fast_path() {
     #[cfg(unix)]
     {
         let mut linked_marker = CountingUnpacker::new(|_, stage, _| {
-            fs::write(stage.join("settings"), b"{}").expect("settings");
-            std::os::unix::fs::symlink("settings", stage.join("SDKSettings.json")).expect("marker link");
+            fs::write(stage.join("settings"), b"{}").required("settings");
+            std::os::unix::fs::symlink("settings", stage.join("SDKSettings.json")).required("marker link");
             Ok(())
         });
         assert!(matches!(
@@ -1094,9 +1095,9 @@ fn cross_sysroot_fetches_verifies_sha256_before_unpack_and_hits_fast_path() {
     // A user can install their own tree while the archive is in flight.
     let custom = PathBuf::from(&paths.dir);
     let mut raced = CountingUnpacker::new(move |_, stage, _| {
-        fs::write(stage.join("SDKSettings.json"), b"staged").expect("stage marker");
-        fs::create_dir(&custom).expect("user directory");
-        fs::write(custom.join("SDKSettings.json"), b"user").expect("user marker");
+        fs::write(stage.join("SDKSettings.json"), b"staged").required("stage marker");
+        fs::create_dir(&custom).required("user directory");
+        fs::write(custom.join("SDKSettings.json"), b"user").required("user marker");
         Ok(())
     });
     assert!(matches!(
@@ -1104,20 +1105,20 @@ fn cross_sysroot_fetches_verifies_sha256_before_unpack_and_hits_fast_path() {
         Ok(EnsureOutcome::Raced { .. })
     ));
     let marker = Path::new(&paths.dir).join("SDKSettings.json");
-    assert_eq!(fs::read_to_string(&marker).expect("preserved user marker"), "user");
-    fs::remove_file(marker).expect("remove user marker");
-    fs::remove_dir(&paths.dir).expect("remove empty user directory");
+    assert_eq!(fs::read_to_string(&marker).required("preserved user marker"), "user");
+    fs::remove_file(marker).required("remove user marker");
+    fs::remove_dir(&paths.dir).required("remove empty user directory");
 
     // 5. Valid online fetch verifies SHA-256, unpacks atomically via TarXzUnpacker, and writes stamp.
     let mut real_unpacker = TarXzUnpacker;
     let outcome = ensure_cross_sysroot_with(&paths, ShelfMode::Online, &mut good_fetcher, &mut real_unpacker)
-        .expect("valid sysroot fetch + unpack must succeed");
+        .required("valid sysroot fetch + unpack must succeed");
     assert!(matches!(outcome, EnsureOutcome::Fetched { ref shelf_dir, .. } if shelf_dir == &paths.dir));
     assert!(Path::new(&paths.dir).join("SDKSettings.json").is_file());
     assert!(Path::new(&paths.dir).join("usr/lib/libSystem.B.tbd").is_file());
     assert_eq!(
         fs::read_to_string(Path::new(&paths.dir).join(SYSROOT_ARCHIVE_STAMP))
-            .expect("stamp")
+            .required("stamp")
             .trim(),
         archive_hex
     );
@@ -1125,35 +1126,35 @@ fn cross_sysroot_fetches_verifies_sha256_before_unpack_and_hits_fast_path() {
 
     // 6. Second call hits fast path even under ShelfMode::Offline with 0 network/unpack calls.
     let hit = ensure_cross_sysroot_with(&paths, ShelfMode::Offline, &mut offline_fetcher, &mut offline_unpacker)
-        .expect("second call must hit fast path");
+        .required("second call must hit fast path");
     assert_eq!(hit, EnsureOutcome::Hit { shelf_dir: paths.dir.clone() });
     assert_eq!(offline_fetcher.calls, 0);
     assert_eq!(offline_unpacker.calls, 0);
 
     let library = Path::new(&paths.dir).join("usr/lib/libSystem.B.tbd");
     let stamp = Path::new(&paths.dir).join(crate::clang_shelf::SYSROOT_TREE_STAMP);
-    let original = fs::read(&stamp).expect("authenticated tree stamp");
-    let mut changed = fs::read(&library).expect("published sysroot library");
+    let original = fs::read(&stamp).required("authenticated tree stamp");
+    let mut changed = fs::read(&library).required("published sysroot library");
     changed[0] ^= 1;
-    fs::write(&library, &changed).expect("same-length edit");
-    let forged = crate::native_setting::installed_digest(&paths.dir, paths.marker).expect("hash altered tree");
-    fs::write(&stamp, std::format!("{}", blaze_hex::Hex(&forged))).expect("forge payload stamp");
+    fs::write(&library, &changed).required("same-length edit");
+    let forged = crate::native_setting::installed_digest(&paths.dir, paths.marker).required("hash altered tree");
+    fs::write(&stamp, std::format!("{}", blaze_hex::Hex(&forged))).required("forge payload stamp");
     assert!(matches!(
         ensure_cross_sysroot_with(&paths, ShelfMode::Offline, &mut offline_fetcher, &mut offline_unpacker),
         Err(ClangShelfError::Offline { .. })
     ));
     changed[0] ^= 1;
-    fs::write(&library, &changed).expect("restore bytes");
-    fs::write(&stamp, &original).expect("restore stamp");
-    fs::create_dir(Path::new(&paths.dir).join("usr/.extra")).expect("extra empty subtree");
+    fs::write(&library, &changed).required("restore bytes");
+    fs::write(&stamp, &original).required("restore stamp");
+    fs::create_dir(Path::new(&paths.dir).join("usr/.extra")).required("extra empty subtree");
     assert!(matches!(
         ensure_cross_sysroot_with(&paths, ShelfMode::Offline, &mut offline_fetcher, &mut offline_unpacker),
         Err(ClangShelfError::Offline { .. })
     ));
 
-    fs::remove_dir(Path::new(&paths.dir).join("usr/.extra")).expect("restore subtree");
-    fs::remove_file(&stamp).expect("remove tree stamp");
-    fs::remove_file(Path::new(&paths.dir).join(SYSROOT_ARCHIVE_STAMP)).expect("remove archive stamp");
+    fs::remove_dir(Path::new(&paths.dir).join("usr/.extra")).required("restore subtree");
+    fs::remove_file(&stamp).required("remove tree stamp");
+    fs::remove_file(Path::new(&paths.dir).join(SYSROOT_ARCHIVE_STAMP)).required("remove archive stamp");
     assert!(matches!(
         ensure_cross_sysroot_with(&paths, ShelfMode::Offline, &mut offline_fetcher, &mut offline_unpacker),
         Err(ClangShelfError::Offline { .. })
@@ -1169,50 +1170,50 @@ fn default_sysroot_uses_live_contents_until_any_install_evidence_exists() {
     use crate::native_setting::{installed_digest, pinned_digest, resolve_verified_pinned_sysroot};
 
     let home = fresh_temp_dir("managed-resolution");
-    let home_str = home.to_str().expect("utf8 home");
+    let home_str = home.to_str().required("utf8 home");
     let target = "aarch64-apple-darwin";
-    let paths = resolve_cross_sysroot_paths(home_str, target).expect("archive pin");
+    let paths = resolve_cross_sysroot_paths(home_str, target).required("archive pin");
     let dir = Path::new(&paths.dir);
-    fs::create_dir_all(dir).expect("managed root");
-    fs::write(dir.join(paths.marker), b"{}").expect("marker");
+    fs::create_dir_all(dir).required("managed root");
+    fs::write(dir.join(paths.marker), b"{}").required("marker");
     let alloc = blaze_own::testing::heap().alloc();
     let resolve = |env: Option<&str>| resolve_verified_pinned_sysroot(target, env, Some(home_str), alloc);
-    let (real, live, _) = resolve(None).expect("user-installed SDK");
-    assert_eq!(live, resolve(Some(paths.dir.as_str())).expect("explicit SDK").1);
-    assert_eq!(live, pinned_digest(real.as_str(), paths.marker, alloc).expect("live task key"));
+    let (real, live, _) = resolve(None).required("user-installed SDK");
+    assert_eq!(live, resolve(Some(paths.dir.as_str())).required("explicit SDK").1);
+    assert_eq!(live, pinned_digest(real.as_str(), paths.marker, alloc).required("live task key"));
     let mut fetcher = BytesFetcher::new(std::vec![], 1);
     let mut unpacker = CountingUnpacker::new(|_, _, _| panic!("must preserve user SDK"));
-    fs::write(dir.join("user.h"), b"custom").expect("user header");
+    fs::write(dir.join("user.h"), b"custom").required("user header");
     assert!(matches!(
         ensure_cross_sysroot_with(&paths, ShelfMode::Online, &mut fetcher, &mut unpacker),
         Ok(EnsureOutcome::Hit { .. })
     ));
     assert_eq!(fetcher.calls, 0);
-    let changed = resolve(None).expect("updated SDK").1;
+    let changed = resolve(None).required("updated SDK").1;
     assert_ne!(live, changed);
-    assert_eq!(changed, pinned_digest(real.as_str(), paths.marker, alloc).expect("updated task key"));
+    assert_eq!(changed, pinned_digest(real.as_str(), paths.marker, alloc).required("updated task key"));
 
-    fs::write(dir.join(SYSROOT_ARCHIVE_STAMP), std::format!("{}\n", paths.digest)).expect("archive stamp");
+    fs::write(dir.join(SYSROOT_ARCHIVE_STAMP), std::format!("{}\n", paths.digest)).required("archive stamp");
     assert!(resolve(None).is_err());
     assert!(resolve(Some(paths.dir.as_str())).is_err());
-    let digest = installed_digest(&paths.dir, paths.marker).expect("digest");
+    let digest = installed_digest(&paths.dir, paths.marker).required("digest");
     let stamp = dir.join(SYSROOT_TREE_STAMP);
     let receipt = dir.with_file_name(std::format!(".{}.tree.sha256", paths.digest));
     let hex = std::format!("{}", blaze_hex::Hex(&digest));
-    fs::write(&stamp, &hex).expect("tree stamp");
+    fs::write(&stamp, &hex).required("tree stamp");
     assert!(resolve(None).is_err());
-    fs::write(&receipt, &hex).expect("installer receipt");
-    let (real, key, _) = resolve(None).expect("verified tree");
-    assert_eq!(key, pinned_digest(real.as_str(), paths.marker, alloc).expect("task key"));
-    fs::write(dir.join(paths.marker), b"[]").expect("mutate marker");
+    fs::write(&receipt, &hex).required("installer receipt");
+    let (real, key, _) = resolve(None).required("verified tree");
+    assert_eq!(key, pinned_digest(real.as_str(), paths.marker, alloc).required("task key"));
+    fs::write(dir.join(paths.marker), b"[]").required("mutate marker");
     assert!(resolve(None).is_err());
-    fs::write(dir.join(paths.marker), b"{}").expect("restore marker");
-    fs::remove_file(&stamp).expect("delete tree stamp");
+    fs::write(dir.join(paths.marker), b"{}").required("restore marker");
+    fs::remove_file(&stamp).required("delete tree stamp");
     assert!(resolve(None).is_err());
     #[cfg(unix)]
     {
-        std::os::unix::fs::symlink(&receipt, &stamp).expect("replace stamp with link");
+        std::os::unix::fs::symlink(&receipt, &stamp).required("replace stamp with link");
         assert!(resolve(None).is_err());
     }
-    fs::remove_dir_all(&home).expect("remove managed fixture");
+    fs::remove_dir_all(&home).required("remove managed fixture");
 }

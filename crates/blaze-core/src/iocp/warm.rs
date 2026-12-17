@@ -292,7 +292,7 @@ impl Cut {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Answer, Cut};
 
     /// Answers cut at random places across reads come out as the records the launcher wrote,
     /// in order, as a reference that cuts the whole stream at once says.
@@ -311,7 +311,10 @@ mod tests {
             let stream: Vec<u8> = written.iter().flat_map(|it| it.to_bytes()).collect();
             let reference: Vec<Answer> = stream
                 .chunks_exact(Answer::LEN)
-                .map(|it| Answer::from_bytes(it.try_into().unwrap()))
+                .map(|it| {
+                    let Ok(bytes) = it.try_into() else { panic!("incomplete answer") };
+                    Answer::from_bytes(bytes)
+                })
                 .collect();
             assert_eq!(reference, written);
             let mut cut = Cut::default();

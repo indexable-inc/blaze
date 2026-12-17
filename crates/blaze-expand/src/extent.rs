@@ -684,7 +684,7 @@ pub(crate) fn item<'b>(stream: &TokenStream<'_>, alloc: Alloc<'b>) -> Result<Tre
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Delim, Prefix, SyntaxKind, TokenStream, Words};
     use crate::tokens::{Ctx, Edition, Spacing};
 
     #[test]
@@ -696,19 +696,19 @@ mod tests {
             let terms = 4096;
             for i in 0..terms {
                 if i != 0 {
-                    stream.punct('+', Spacing::Alone, ctx).unwrap();
+                    crate::ok(stream.punct('+', Spacing::Alone, ctx));
                 }
                 if wrapped {
-                    stream.open(Delim::Invisible, ctx).unwrap();
+                    crate::ok(stream.open(Delim::Invisible, ctx));
                 }
-                stream.ident("x", ctx).unwrap();
+                crate::ok(stream.ident("x", ctx));
                 if wrapped {
-                    stream.close(Delim::Invisible, ctx).unwrap();
+                    crate::ok(stream.close(Delim::Invisible, ctx));
                 }
             }
             let words = Words::new(&stream, alloc);
             assert_eq!(words.invisible.is_some(), wrapped);
-            let tree = words.tree(Prefix::Expr, 0, alloc).unwrap();
+            let tree = crate::ok(words.tree(Prefix::Expr, 0, alloc));
             assert_eq!(tree.end(), stream.len());
             let mut n = terms;
             for node in 0..tree.len() {
@@ -728,16 +728,16 @@ mod tests {
         let mut stream = TokenStream::new_in(alloc);
         let depth = 4096;
         for _ in 0..depth {
-            stream.open(Delim::Invisible, ctx).unwrap();
+            crate::ok(stream.open(Delim::Invisible, ctx));
         }
         for _ in 0..2 {
-            stream.open(Delim::Invisible, ctx).unwrap();
-            stream.ident("x", ctx).unwrap();
-            stream.ident("y", ctx).unwrap();
-            stream.close(Delim::Invisible, ctx).unwrap();
+            crate::ok(stream.open(Delim::Invisible, ctx));
+            crate::ok(stream.ident("x", ctx));
+            crate::ok(stream.ident("y", ctx));
+            crate::ok(stream.close(Delim::Invisible, ctx));
         }
         for _ in 0..depth {
-            stream.close(Delim::Invisible, ctx).unwrap();
+            crate::ok(stream.close(Delim::Invisible, ctx));
         }
         let words = Words::new(&stream, alloc);
         assert_eq!(stream.peel_invisible(0..stream.len()), depth..depth + 8);

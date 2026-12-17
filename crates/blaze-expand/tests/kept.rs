@@ -66,13 +66,13 @@ fn at() -> DefAt {
 }
 
 fn tokens(text: &str) -> TokenStream<'static> {
-    lex(text, Edition::E2021, blaze_own::testing::heap().alloc()).expect("the test's text lexes")
+    ok(lex(text, Edition::E2021, blaze_own::testing::heap().alloc()), "the test's text lexes")
 }
 
 fn fn_like(def: &MacroDefinition<'static>, args: &str, cx: &Cx) -> Expansion<'static> {
     let input = tokens(args);
     let site = CallSite { edition: Edition::E2021, panic_edition: Edition::E2021, ctx: Ctx::root(Edition::E2021) };
-    match expand(def, &Call::fn_like(&input, site), cx, blaze_own::testing::heap().alloc()).expect("the call expands") {
+    match ok(expand(def, &Call::fn_like(&input, site), cx, blaze_own::testing::heap().alloc()), "the call expands") {
         Expanded::Expansion(expansion) => expansion,
         Expanded::NeedsExpanded(_) => panic!("the call is not eager"),
     }
@@ -104,10 +104,10 @@ fn entries() -> Vec<(CallKey, Vec<u8>)> {
         .map(|input| {
             let mut asked = Asked::new_in(blaze_own::testing::heap().alloc());
             if input == "Two" {
-                asked.push("unix", None, true).expect("fits");
-                asked.push("feature", Some("std"), false).expect("fits");
+                ok(asked.push("unix", None, true), "fits");
+                ok(asked.push("feature", Some("std"), false), "fits");
             }
-            let entry = write_entry(blaze_own::testing::arena(), &asked, &fn_like(&def, input, &CX), &same_maps()).expect("an entry");
+            let entry = ok(write_entry(blaze_own::testing::arena(), &asked, &fn_like(&def, input, &CX), &same_maps()), "an entry");
             (key(input), entry.to_vec())
         })
         .collect()
@@ -122,11 +122,11 @@ fn sources(made: &[(CallKey, Vec<u8>)]) -> Vec<(CallKey, SetSource<'_>)> {
 /// asked atoms equal, its expansion equal (`==`, and the same record written again).
 fn reads_back(set: &KeptSet<'_>, made: &[(CallKey, Vec<u8>)]) -> bool {
     made.iter().all(|(key, bytes)| {
-        let put = KeptEntry::open(bytes).expect("a made entry opens");
-        let want = put.expansion(blaze_own::testing::heap().alloc()).expect("a made entry reads");
+        let put = ok(KeptEntry::open(bytes), "a made entry opens");
+        let want = ok(put.expansion(blaze_own::testing::heap().alloc()), "a made entry reads");
         let Ok(Some(entry)) = set.find(key) else { return false };
         let Ok(got) = entry.expansion(blaze_own::testing::heap().alloc()) else { return false };
-        let record = |e: &Expansion<'_>| e.write_record(blaze_own::testing::arena(), &same_maps()).expect("its tokens make a token record");
+        let record = |e: &Expansion<'_>| ok(e.write_record(blaze_own::testing::arena(), &same_maps()), "its tokens make a token record");
         got == want
             && record(&got)[..] == record(&want)[..]
             && Iterator::eq(entry.asked(), put.asked())
@@ -144,21 +144,21 @@ fn a_set_is_order_free_and_reads_every_entry_back() {
     let mut backward: Vec<(CallKey, SetSource<'_>)> = forward.iter().rev().copied().collect();
     // The same call made twice (two calls of one text in a crate) is one entry.
     backward.push(forward[0]);
-    let set = write_set(&mut forward, blaze_own::testing::heap().alloc()).expect("a set");
-    assert_eq!(set[..], write_set(&mut backward, blaze_own::testing::heap().alloc()).expect("a set")[..]);
+    let set = ok(write_set(&mut forward, blaze_own::testing::heap().alloc()), "a set");
+    assert_eq!(set[..], ok(write_set(&mut backward, blaze_own::testing::heap().alloc()), "a set")[..]);
     let aligned = Aligned::copy_from(&set);
-    let opened = KeptSet::open(&aligned).expect("the set opens");
+    let opened = ok(KeptSet::open(&aligned), "the set opens");
     assert_eq!(opened.len(), 3);
     assert!(reads_back(&opened, &made), "every entry reads back as it was put");
     for (key, _) in &made {
-        let entry = opened.find(key).expect("the entry opens").expect("the key is in the set");
+        let entry = some(ok(opened.find(key), "the entry opens"), "the key is in the set");
         let asked: Vec<(&str, Option<&str>, bool)> = entry.asked().map(|a| (a.name, a.value, a.answer)).collect();
         match *key == self::key("Two") {
             true => assert_eq!(asked, [("unix", None, true), ("feature", Some("std"), false)]),
             false => assert!(asked.is_empty()),
         }
     }
-    assert!(opened.find(&key("Four")).expect("nothing to open").is_none());
+    assert!(ok(opened.find(&key("Four")), "nothing to open").is_none());
 }
 
 /// Two expansions under one key are refused by name (rule 21), never one of them picked: two
@@ -169,9 +169,9 @@ fn two_values_under_one_key_and_a_cut_set_are_refused() {
     let made = entries();
     let mut clash = vec![(made[0].0, SetSource::Entry(&made[0].1[..])), (made[0].0, SetSource::Entry(&made[1].1[..]))];
     assert_eq!(write_set(&mut clash, blaze_own::testing::heap().alloc()).err(), Some(KeptError::TwoValues { key: made[0].0 }));
-    let set = write_set(&mut sources(&made), blaze_own::testing::heap().alloc()).expect("a set");
-    let opened = KeptSet::open(&set).expect("the set opens");
-    let kept = opened.find(&made[0].0).expect("opens").expect("found");
+    let set = ok(write_set(&mut sources(&made), blaze_own::testing::heap().alloc()), "a set");
+    let opened = ok(KeptSet::open(&set), "the set opens");
+    let kept = some(ok(opened.find(&made[0].0), "opens"), "found");
     let mut mixed = vec![(made[0].0, SetSource::Kept(kept)), (made[0].0, SetSource::Entry(&made[1].1[..]))];
     assert_eq!(write_set(&mut mixed, blaze_own::testing::heap().alloc()).err(), Some(KeptError::TwoValues { key: made[0].0 }));
     let mut agreeing = vec![(made[0].0, SetSource::Kept(kept)), (made[0].0, SetSource::Entry(&made[0].1[..]))];
@@ -187,7 +187,7 @@ fn two_values_under_one_key_and_a_cut_set_are_refused() {
 #[test]
 fn previous_kept_set_magic_v4_is_refused() {
     let made = entries();
-    let set = write_set(&mut sources(&made), blaze_own::testing::heap().alloc()).expect("a set");
+    let set = ok(write_set(&mut sources(&made), blaze_own::testing::heap().alloc()), "a set");
     assert_eq!(&set[..8], b"BZXSET5\0");
     let mut old = set.to_vec();
     old[..8].copy_from_slice(b"BZXSET4\0");
@@ -234,9 +234,9 @@ fn a_read_list_is_asked_again_and_names_what_moved() {
     let cfg = MacroDefinition::builtin_fn(BuiltinFn::Cfg, at(), blaze_own::testing::heap().alloc());
     let include = MacroDefinition::builtin_fn(BuiltinFn::IncludeStr, at(), blaze_own::testing::heap().alloc());
     let mut reads = fn_like(&env, "\"VAR\"", &CX).reads;
-    reads.extend(&fn_like(&cfg, "unix", &CX).reads).expect("fits");
+    ok(reads.extend(&fn_like(&cfg, "unix", &CX).reads), "fits");
     assert_eq!(reads.list().iter().map(|r| r.kind).collect::<Vec<_>>(), [ReadKind::Env, ReadKind::Cfg]);
-    let hold = |cx: &Cx| reads.hold(cx, Edition::E2021, blaze_own::testing::heap().alloc()).expect("the host answers");
+    let hold = |cx: &Cx| ok(reads.hold(cx, Edition::E2021, blaze_own::testing::heap().alloc()), "the host answers");
     assert_eq!(reads.askable(), Ok(()));
     assert_eq!(hold(&CX), Held::Holds);
     assert_eq!(hold(&Cx { var: Some("two"), ..CX }), Held::Moved { read: 0 });
@@ -269,10 +269,10 @@ fn cfg_version_read_is_recorded_and_invalidated_on_toggle() {
     assert_eq!(exp_on.reads.askable(), Ok(()));
 
     // Round-trip through kept entry bytes and check `hold` against both enabled and disabled hosts.
-    let bytes = write_entry(blaze_own::testing::arena(), &Asked::new_in(alloc), &exp_on, &same_maps()).expect("entry writes");
+    let bytes = ok(write_entry(blaze_own::testing::arena(), &Asked::new_in(alloc), &exp_on, &same_maps()), "entry writes");
     let aligned = Aligned::copy_from(&bytes);
-    let entry = KeptEntry::open(&aligned).expect("entry opens");
-    let reopened = entry.expansion(alloc).expect("expansion reads back");
+    let entry = ok(KeptEntry::open(&aligned), "entry opens");
+    let reopened = ok(entry.expansion(alloc), "expansion reads back");
     assert_eq!(reopened.reads.hold(&cx_on, Edition::E2021, alloc), Ok(Held::Holds));
     assert_eq!(reopened.reads.hold(&cx_off, Edition::E2021, alloc), Ok(Held::Moved { read: 0 }));
 
@@ -304,7 +304,7 @@ fn derive_like(n: usize) -> Vec<(CallKey, Vec<u8>)> {
     (0..n)
         .map(|i| {
             let name = format!("Name{i}");
-            let entry = write_entry(blaze_own::testing::arena(), &Asked::new_in(blaze_own::testing::heap().alloc()), &fn_like(&def, &name, &CX), &same_maps()).expect("an entry");
+            let entry = ok(write_entry(blaze_own::testing::arena(), &Asked::new_in(blaze_own::testing::heap().alloc()), &fn_like(&def, &name, &CX), &same_maps()), "an entry");
             (derive_key(&name), entry.to_vec())
         })
         .collect()
@@ -318,8 +318,8 @@ fn derive_like(n: usize) -> Vec<(CallKey, Vec<u8>)> {
 fn every_entry_of_a_large_set_reads_back_as_it_was_put() {
     let mut made = derive_like(1000);
     made.extend(entries());
-    let set = write_set(&mut sources(&made), blaze_own::testing::heap().alloc()).expect("a set");
-    let opened = KeptSet::open(&set).expect("the set opens");
+    let set = ok(write_set(&mut sources(&made), blaze_own::testing::heap().alloc()), "a set");
+    let opened = ok(KeptSet::open(&set), "the set opens");
     assert_eq!(opened.len(), made.len());
     assert!(reads_back(&opened, &made), "an entry read back otherwise than it was put");
     println!("every entry of a {}-entry set reads back as it was put", opened.len());
@@ -337,21 +337,21 @@ fn two_making_orders_and_a_rewrite_from_the_set_give_equal_bytes() {
     let n = forward.len();
     // 7919 is prime and does not divide 200: a permutation.
     let mut shuffled: Vec<(CallKey, SetSource<'_>)> = (0..n).map(|i| forward[(i * 7919) % n]).collect();
-    let set = write_set(&mut forward, blaze_own::testing::heap().alloc()).expect("a set");
-    assert_eq!(set[..], write_set(&mut shuffled, blaze_own::testing::heap().alloc()).expect("a set")[..]);
-    let opened = KeptSet::open(&set).expect("the set opens");
+    let set = ok(write_set(&mut forward, blaze_own::testing::heap().alloc()), "a set");
+    assert_eq!(set[..], ok(write_set(&mut shuffled, blaze_own::testing::heap().alloc()), "a set")[..]);
+    let opened = ok(KeptSet::open(&set), "the set opens");
     let mut found: Vec<(CallKey, SetSource<'_>)> =
-        (0..opened.len()).rev().map(|i| (opened.key(i), SetSource::Kept(opened.entry(i).expect("the entry opens")))).collect();
-    assert_eq!(set[..], write_set(&mut found, blaze_own::testing::heap().alloc()).expect("a set")[..], "a set rewritten from itself is the same bytes");
+        (0..opened.len()).rev().map(|i| (opened.key(i), SetSource::Kept(ok(opened.entry(i), "the entry opens")))).collect();
+    assert_eq!(set[..], ok(write_set(&mut found, blaze_own::testing::heap().alloc()), "a set")[..], "a set rewritten from itself is the same bytes");
     let mut half: Vec<(CallKey, SetSource<'_>)> = made
         .iter()
         .enumerate()
         .map(|(i, (key, bytes))| match i % 2 {
             0 => (*key, SetSource::Entry(&bytes[..])),
-            _ => (*key, SetSource::Kept(opened.find(key).expect("the entry opens").expect("the key is in the set"))),
+            _ => (*key, SetSource::Kept(some(ok(opened.find(key), "the entry opens"), "the key is in the set"))),
         })
         .collect();
-    assert_eq!(set[..], write_set(&mut half, blaze_own::testing::heap().alloc()).expect("a set")[..], "half found, half made is the same bytes");
+    assert_eq!(set[..], ok(write_set(&mut half, blaze_own::testing::heap().alloc()), "a set")[..], "half found, half made is the same bytes");
     println!("two making orders, a rewrite from the set and a half-found set: {} bytes each, equal", set.len());
 }
 
@@ -363,7 +363,7 @@ fn two_making_orders_and_a_rewrite_from_the_set_give_equal_bytes() {
 #[test]
 fn a_cut_or_changed_set_is_a_typed_refusal_never_a_panic() {
     let made = entries();
-    let set = write_set(&mut sources(&made), blaze_own::testing::heap().alloc()).expect("a set");
+    let set = ok(write_set(&mut sources(&made), blaze_own::testing::heap().alloc()), "a set");
     for len in 0..set.len() {
         let refused = KeptSet::open(&set[..len]).err();
         assert!(matches!(refused, Some(KeptError::Short { .. })), "the set cut at byte {len} of {}: {refused:?}", set.len());
@@ -401,22 +401,22 @@ fn a_cut_or_changed_set_is_a_typed_refusal_never_a_panic() {
 #[test]
 fn a_set_of_derive_like_expansions_is_a_fraction_of_the_old_form() {
     let made = derive_like(1000);
-    let set = write_set(&mut sources(&made), blaze_own::testing::heap().alloc()).expect("a set");
+    let set = ok(write_set(&mut sources(&made), blaze_own::testing::heap().alloc()), "a set");
     let mut end = 0usize;
     for (_, bytes) in &made {
-        let expansion = KeptEntry::open(bytes).expect("opens").expansion(blaze_own::testing::heap().alloc()).expect("reads");
+        let expansion = ok(ok(KeptEntry::open(bytes), "opens").expansion(blaze_own::testing::heap().alloc()), "reads");
         // The old form held the record's columns: the record less its token record.
         let arena = blaze_own::testing::arena();
-        let record = expansion.write_record(arena, &same_maps()).expect("its tokens make a token record");
-        let tokens = expansion.token_record(arena, &same_maps()).expect("its tokens make a token record");
+        let record = ok(expansion.write_record(arena, &same_maps()), "its tokens make a token record");
+        let tokens = ok(expansion.token_record(arena, &same_maps()), "its tokens make a token record");
         end = ((end + 15) & !15) + 16 + record.len() - tokens.len();
     }
     let old = ((16 + made.len() * 40 + 15) & !15) + end;
-    let ratio = f64::from(u32::try_from(set.len()).expect("small test set"))
-        / f64::from(u32::try_from(old).expect("small reference set"));
+    let ratio = f64::from(ok(u32::try_from(set.len()), "small test set"))
+        / f64::from(ok(u32::try_from(old), "small reference set"));
     println!("kept set: {} bytes new, {old} bytes old (ratio {ratio:.2})", set.len());
     assert!(ratio < 0.75, "the one-root set is {ratio:.2} of the per-entry form");
-    assert!(reads_back(&KeptSet::open(&set).expect("the set opens"), &made));
+    assert!(reads_back(&ok(KeptSet::open(&set), "the set opens"), &made));
 }
 
 /// (v) The planted bug: the first entry's `Tokens` row ends one token late. The set still opens
@@ -426,12 +426,12 @@ fn a_set_of_derive_like_expansions_is_a_fraction_of_the_old_form() {
 #[test]
 fn a_row_off_by_one_is_caught_by_the_round_trip() {
     let made = derive_like(3);
-    let set = write_set(&mut sources(&made), blaze_own::testing::heap().alloc()).expect("a set");
-    assert!(reads_back(&KeptSet::open(&set).expect("the set opens"), &made), "the unplanted set reads back");
+    let set = ok(write_set(&mut sources(&made), blaze_own::testing::heap().alloc()), "a set");
+    assert!(reads_back(&ok(KeptSet::open(&set), "the set opens"), &made), "the unplanted set reads back");
     let planted = with alloc = blaze_own::testing::heap().alloc() {
-        write_set_planted(&mut sources(&made), SetPlant::RowOffByOne).expect("a planted set")
+        ok(write_set_planted(&mut sources(&made), SetPlant::RowOffByOne), "a planted set")
     };
-    let opened = KeptSet::open(&planted).expect("the planted set opens: its rows are in order");
+    let opened = ok(KeptSet::open(&planted), "the planted set opens: its rows are in order");
     assert!(!reads_back(&opened, &made), "the planted row was not caught");
     println!("planted row off by one: caught by the round trip");
 }
@@ -460,24 +460,24 @@ fn ask(
         key.0.0[31] ^= place;
     }
     if !kept.is_empty() {
-        let set = write_set(&mut sources(kept), blaze_own::testing::heap().alloc()).expect("a set");
+        let set = ok(write_set(&mut sources(kept), blaze_own::testing::heap().alloc()), "a set");
         let aligned = Aligned::copy_from(&set);
-        let opened = KeptSet::open(&aligned).expect("the set opens");
-        if let Some(entry) = opened.find(&key).expect("the entry opens") {
+        let opened = ok(KeptSet::open(&aligned), "the set opens");
+        if let Some(entry) = ok(opened.find(&key), "the entry opens") {
             let sources = SourceIndexes::of(def, &call, blaze_own::testing::heap().alloc());
-            let expansion = entry.expansion(blaze_own::testing::heap().alloc()).expect("the kept expansion reads");
-            return expansion.write_record(blaze_own::testing::arena(), &sources.maps()).expect("its tokens make a token record").to_vec();
+            let expansion = ok(entry.expansion(blaze_own::testing::heap().alloc()), "the kept expansion reads");
+            return ok(expansion.write_record(blaze_own::testing::arena(), &sources.maps()), "its tokens make a token record").to_vec();
         }
     }
     *runs += 1;
-    let expansion = match expand(def, &call, &CX, blaze_own::testing::heap().alloc()).expect("the call expands") {
+    let expansion = match ok(expand(def, &call, &CX, blaze_own::testing::heap().alloc()), "the call expands") {
         Expanded::Expansion(expansion) => expansion,
         Expanded::NeedsExpanded(_) => panic!("the call is not eager"),
     };
     let sources = SourceIndexes::of(def, &call, blaze_own::testing::heap().alloc());
-    let entry = write_entry(blaze_own::testing::arena(), &Asked::new_in(blaze_own::testing::heap().alloc()), &expansion, &sources.maps()).expect("an entry");
+    let entry = ok(write_entry(blaze_own::testing::arena(), &Asked::new_in(blaze_own::testing::heap().alloc()), &expansion, &sources.maps()), "an entry");
     kept.push((key, entry.to_vec()));
-    expansion.write_record(blaze_own::testing::arena(), &sources.maps()).expect("its tokens make a token record").to_vec()
+    ok(expansion.write_record(blaze_own::testing::arena(), &sources.maps()), "its tokens make a token record").to_vec()
 }
 
 /// Each source token `n` as record token `n`: the maps of sources with no lifetime and no
@@ -509,13 +509,13 @@ fn same_maps() -> OriginMaps<'static> {
 #[test]
 fn a_call_asked_by_the_names_library_and_the_lowering_is_expanded_once() {
     let def = MacroDefinition::rules(tokens(BODY), at());
-    let names_input = blaze_expand::lex_inside("Kept", Edition::E2021, blaze_own::testing::heap().alloc()).expect("the input lexes");
+    let names_input = ok(blaze_expand::lex_inside("Kept", Edition::E2021, blaze_own::testing::heap().alloc()), "the input lexes");
     // The cause: the input lexed as a stream of its own ends `Alone`, not joint with the
     // close delimiter the body's stream holds after it: another key.
     assert_ne!(call_key(&def, &Call::fn_like(&tokens("Kept"), site())), call_key(&def, &Call::fn_like(&names_input, site())));
     let body = tokens("fn f() { make!(Kept); }");
-    let at_name = (0..body.tokens().len()).find(|&i| body.text_at(i) == "Kept").expect("the body holds the call's input");
-    let lowering_input = body.copy_in(at_name..at_name + 1, blaze_own::testing::heap().alloc()).expect("the input copies");
+    let at_name = some((0..body.tokens().len()).find(|&i| body.text_at(i) == "Kept"), "the body holds the call's input");
+    let lowering_input = ok(body.copy_in(at_name..at_name + 1, blaze_own::testing::heap().alloc()), "the input copies");
     for (keying, want_runs) in [(Keying::One, 1), (Keying::PlantedWithPlace, 2)] {
         let mut kept = Vec::new();
         let mut runs = 0;
@@ -536,19 +536,35 @@ fn a_kept_entry_carries_its_token_record() {
     let def = MacroDefinition::rules(tokens(BODY), at());
     let input = tokens("Carried");
     let call = Call::fn_like(&input, site());
-    let expansion = match expand(&def, &call, &CX, blaze_own::testing::heap().alloc()).expect("the call expands") {
+    let expansion = match ok(expand(&def, &call, &CX, blaze_own::testing::heap().alloc()), "the call expands") {
         Expanded::Expansion(expansion) => expansion,
         Expanded::NeedsExpanded(_) => panic!("the call is not eager"),
     };
     let sources = SourceIndexes::of(&def, &call, blaze_own::testing::heap().alloc());
-    let entry = write_entry(blaze_own::testing::arena(), &Asked::new_in(blaze_own::testing::heap().alloc()), &expansion, &sources.maps()).expect("an entry");
+    let entry = ok(write_entry(blaze_own::testing::arena(), &Asked::new_in(blaze_own::testing::heap().alloc()), &expansion, &sources.maps()), "an entry");
     let aligned = Aligned::copy_from(&entry);
-    let opened = KeptEntry::open(&aligned).expect("the entry opens");
-    let tokens = opened.tokens().expect("the token record opens in place");
-    let want = expansion.token_record(blaze_own::testing::arena(), &sources.maps()).expect("its tokens make a token record");
-    let want_view = blaze_tokens::Tokens::open(&Aligned::copy_from(&want)).map(|v| (v.len(), v.digest(v.all()))).expect("the record opens");
+    let opened = ok(KeptEntry::open(&aligned), "the entry opens");
+    let tokens = ok(opened.tokens(), "the token record opens in place");
+    let want = ok(expansion.token_record(blaze_own::testing::arena(), &sources.maps()), "its tokens make a token record");
+    let want_view = ok(blaze_tokens::Tokens::open(&Aligned::copy_from(&want)).map(|v| (v.len(), v.digest(v.all()))), "the record opens");
     assert_eq!((tokens.len(), tokens.digest(tokens.all())), want_view, "the entry's token record is not the expansion's");
-    assert_eq!(opened.expansion(blaze_own::testing::heap().alloc()).expect("the expansion reads"), expansion);
+    assert_eq!(ok(opened.expansion(blaze_own::testing::heap().alloc()), "the expansion reads"), expansion);
     assert_eq!((entry.len() - want.len()) % 16, 0, "the token record is not at a multiple of 16");
     println!("kept entry: token record of {} tokens opens in place, equal", tokens.len());
+}
+
+#[track_caller]
+fn ok<T, E: core::fmt::Debug>(result: Result<T, E>, message: &str) -> T {
+    match result {
+        Ok(value) => value,
+        Err(error) => panic!("{message}: {error:?}"),
+    }
+}
+
+#[track_caller]
+fn some<T>(value: Option<T>, message: &str) -> T {
+    match value {
+        Some(value) => value,
+        None => panic!("{message}"),
+    }
 }

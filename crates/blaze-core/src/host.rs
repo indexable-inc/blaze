@@ -732,7 +732,7 @@ mod unix {
     #[test]
     fn failed_send_start_returns_the_original_batch() {
         let mut batch = Batch::new();
-        let peer = "127.0.0.1:1234".parse().unwrap();
+        let peer = SocketAddr::from(([127, 0, 0, 1], 1234));
         batch.push(peer, Ecn::NotEct, b"sent");
         batch.push(peer, Ecn::NotEct, b"pending");
         let bytes = batch.bytes.as_ptr();

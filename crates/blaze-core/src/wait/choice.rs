@@ -122,7 +122,7 @@ pub(crate) fn chosen() -> Waits {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{MarkRefused, OsString};
 
     /// The mark's refusal names the variable, the value and the rule. (The choice itself is
     /// the process's: its tests are the ones that run a process, `wait/filtered.rs`'s

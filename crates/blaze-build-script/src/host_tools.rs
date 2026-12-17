@@ -371,6 +371,7 @@ pub fn missing_for_target<'t: 'h, 'h, 'a>(
 
 #[cfg(test)]
 mod tests {
+    use crate::tests::Required;
     use super::{HostToolError, MARK, RUN_KIND, RUN_KIND_HOST_TOOL, granted, host_tools, marked, run_kind, runs_out_dir};
     use blaze_pins::CLANG_JSON as PIN;
 
@@ -381,9 +382,9 @@ mod tests {
     #[test]
     fn the_pin_table_grants_perl_to_sha3_asm_only() {
         let alloc = blaze_own::testing::heap().alloc();
-        let mac = host_tools(PIN, "aarch64-apple-darwin", alloc).expect("the macOS row");
+        let mac = host_tools(PIN, "aarch64-apple-darwin", alloc).required("the macOS row");
         assert_eq!(mac.iter().map(|t| t.name).collect::<std::vec::Vec<_>>(), ["hostname", "make", "nm", "perl", "sh", "uname"]);
-        let perl = *mac.iter().find(|t| t.name == "perl").expect("perl's row");
+        let perl = *mac.iter().find(|t| t.name == "perl").required("perl's row");
         assert_eq!((perl.name, perl.path), ("perl", "/usr/bin/perl"));
         assert!(!perl.runs_out_dir);
         assert_eq!(perl.read_folders().collect::<std::vec::Vec<_>>(), ["/System/Library/Perl", "/private/var/select/sh"]);
@@ -392,7 +393,7 @@ mod tests {
         assert_eq!(granted(&mac, "zstd-sys", alloc).len(), 0);
         // A prefix of a listed package is not the package.
         assert_eq!(granted(&mac, "sha3", alloc).len(), 0);
-        assert_eq!(host_tools(PIN, "aarch64-unknown-linux-gnu", alloc).expect("the Linux row").len(), 0);
+        assert_eq!(host_tools(PIN, "aarch64-unknown-linux-gnu", alloc).required("the Linux row").len(), 0);
         assert_eq!(host_tools(PIN, "x86_64-pc-windows-msvc", alloc).err(), Some(HostToolError::NoRow { target: "x86_64-pc-windows-msvc" }));
         println!("host tools: {} {} reads {} for {}", perl.name, perl.path, perl.reads, perl.needed_by);
     }
@@ -405,7 +406,7 @@ mod tests {
         assert_eq!(run_kind(false), RUN_KIND);
         assert!(marked(run_kind(true)));
         assert!(!marked(run_kind(false)));
-        assert!(core::str::from_utf8(RUN_KIND_HOST_TOOL).expect("text").ends_with(MARK));
+        assert!(core::str::from_utf8(RUN_KIND_HOST_TOOL).required("text").ends_with(MARK));
     }
 
     /// Unsorted names are refused, never read in some order.
@@ -426,7 +427,7 @@ mod tests {
         assert_eq!(host_tools(missing, "t", alloc).err(), want);
         assert_eq!(host_tools(maybe, "t", alloc).err(), want);
         let yes = r#"{"host_tools": {"t": {"sh": {"path": "/bin/sh", "reads": "", "runs": "", "needed_by": "x", "runs_out_dir": "yes"}, "names": "sh"}}}"#;
-        assert!(host_tools(yes, "t", alloc).expect("a whole row")[0].runs_out_dir);
+        assert!(host_tools(yes, "t", alloc).required("a whole row")[0].runs_out_dir);
         println!("runs_out_dir refused: missing and maybe");
     }
 
@@ -438,12 +439,12 @@ mod tests {
     #[test]
     fn a_row_that_runs_out_dir_says_it_is_d112_interim() {
         let alloc = blaze_own::testing::heap().alloc();
-        let mac = host_tools(PIN, "aarch64-apple-darwin", alloc).expect("the macOS row");
-        let (rows, _) = crate::toolchain::object(PIN, "host_tools", 0).expect("the table");
-        let (row, _) = crate::toolchain::object(rows, "aarch64-apple-darwin", 0).expect("the macOS row");
+        let mac = host_tools(PIN, "aarch64-apple-darwin", alloc).required("the macOS row");
+        let (rows, _) = crate::toolchain::object(PIN, "host_tools", 0).required("the table");
+        let (row, _) = crate::toolchain::object(rows, "aarch64-apple-darwin", 0).required("the macOS row");
         let mut said: std::vec::Vec<&str> = std::vec::Vec::new();
         for tool in mac.iter().filter(|t| t.runs_out_dir) {
-            let (body, _) = crate::toolchain::object(row, tool.name, 0).expect("the tool's row");
+            let (body, _) = crate::toolchain::object(row, tool.name, 0).required("the tool's row");
             let interim = crate::toolchain::scalar(body, "interim").unwrap_or("");
             assert!(interim.starts_with("D112 interim:") && interim.contains("local"), "{}: a runs_out_dir row says it is D112's interim, records local", tool.name);
             said.push(tool.name);
@@ -460,11 +461,11 @@ mod tests {
     #[test]
     fn the_pin_table_grants_tikv_jemalloc_sys_its_shell_tools() {
         let alloc = blaze_own::testing::heap().alloc();
-        let mac = host_tools(PIN, "aarch64-apple-darwin", alloc).expect("the macOS row");
+        let mac = host_tools(PIN, "aarch64-apple-darwin", alloc).required("the macOS row");
         let jemalloc = granted(&mac, "tikv-jemalloc-sys", alloc);
         let names: std::vec::Vec<&str> = jemalloc.iter().map(|t| t.name).collect();
         assert_eq!(names, ["hostname", "make", "nm", "sh", "uname"]);
-        let row = |name: &str| *jemalloc.iter().find(|t| t.name == name).expect("a granted row");
+        let row = |name: &str| *jemalloc.iter().find(|t| t.name == name).required("a granted row");
         assert_eq!(row("sh").path, "/bin/sh");
         assert_eq!(row("make").path, "/Applications/Xcode.app/Contents/Developer/usr/bin/make");
         assert_eq!(row("hostname").path, "/bin/hostname");

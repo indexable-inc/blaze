@@ -637,7 +637,7 @@ pub fn peek_pipe_available(pipe: Handle) -> Result<u32, WinError> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Handle, WinError, associate_completion_port, get_completions};
 
     #[test]
     fn association_rejects_port_creation_sentinels() {

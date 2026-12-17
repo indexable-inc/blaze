@@ -405,11 +405,11 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
         let mut stream = TokenStream::new_in(alloc);
         let ctx = Ctx::root(Edition::E2021);
-        stream.punct('\'', Spacing::Alone, ctx).unwrap();
-        stream.open(Delim::Invisible, ctx).unwrap();
-        stream.close(Delim::Invisible, ctx).unwrap();
-        stream.punct('\'', Spacing::Joint, ctx).unwrap();
-        stream.ident("a", ctx).unwrap();
+        crate::ok(stream.punct('\'', Spacing::Alone, ctx));
+        crate::ok(stream.open(Delim::Invisible, ctx));
+        crate::ok(stream.close(Delim::Invisible, ctx));
+        crate::ok(stream.punct('\'', Spacing::Joint, ctx));
+        crate::ok(stream.ident("a", ctx));
         let parser = super::parser_words(&stream, alloc);
         assert_eq!(&parser.word_at[..], &[0, 1, 1, 1, 1, 2]);
         assert_eq!(parser::word_kind(parser.words[0]), parser::SyntaxKind::ERROR);
@@ -417,8 +417,8 @@ mod tests {
         assert_ne!(parser.words[1] & parser::FRAGMENT, 0);
         assert!(parser.source_tokens(&stream).eq([0..1, 3..5]));
         let origins = [TokenOrigin::Made(Transparency::Transparent); 5];
-        let bytes = crate::token_record(blaze_own::testing::arena(), &stream, &origins, &OriginMaps::NONE).unwrap();
-        let record = blaze_tokens::Tokens::open(bytes).unwrap();
+        let bytes = crate::ok(crate::token_record(blaze_own::testing::arena(), &stream, &origins, &OriginMaps::NONE));
+        let record = crate::ok(blaze_tokens::Tokens::open(bytes));
         assert_eq!(record.len(), 2);
         assert_eq!(record.word(0), parser.words[0]);
         assert_eq!(record.word(1), parser.words[1]);
@@ -436,7 +436,7 @@ mod tests {
     fn an_integer_before_a_dot_stays_an_integer() {
         let alloc = blaze_own::testing::heap().alloc();
         for text in ["999.try_into()", "1_00_00.try_into()", "0x1f.min(3)", "x.0.1", "1..2", "a.b"] {
-            let stream = lex(text, Edition::E2024, alloc).expect("the text lexes");
+            let stream = crate::ok(lex(text, Edition::E2024, alloc));
             let tokens = stream.tokens();
             let mut out = Buf::new_in(alloc);
             for (at, token) in tokens.iter().enumerate() {
@@ -446,7 +446,7 @@ mod tests {
                 spell_token(&stream, token, &mut |piece| out.push_str(piece));
             }
             let out = out.as_str();
-            let again = lex(out, Edition::E2024, alloc).expect("the written text lexes");
+            let again = crate::ok(lex(out, Edition::E2024, alloc));
             assert_eq!(again.tokens().len(), tokens.len(), "{text} written as {out}");
             for (was, now) in tokens.iter().zip(again.tokens()) {
                 let kind = |k: TokenKind| match k {
@@ -458,7 +458,7 @@ mod tests {
         }
         // `1..2` keeps its range: the integer's next token is `.`, and a space before it
         // changes nothing.
-        let stream = lex("1..2", Edition::E2024, alloc).expect("the text lexes");
+        let stream = crate::ok(lex("1..2", Edition::E2024, alloc));
         assert!(matches!(stream.tokens()[0].kind, TokenKind::Literal { kind: LitKind::Integer, .. }));
     }
 }

@@ -117,11 +117,13 @@ impl str::FromStr for MacroSelectors {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{MacroName, MacroSelector, MacroSelectors};
 
     #[test]
     fn selectors_read_from_a_json_list_of_names() {
-        let read: MacroSelectors = r#"["*", "lazy_static"]"#.parse().unwrap();
+        let Ok(read) = r#"["*", "lazy_static"]"#.parse::<MacroSelectors>() else {
+            panic!("invalid MacroSelectors fixture");
+        };
         assert_eq!(
             read,
             MacroSelectors(vec![

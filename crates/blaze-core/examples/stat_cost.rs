@@ -34,7 +34,10 @@ fn round(driver: &mut impl Driver, effects: &mut Vec<Effect>, done: &mut Vec<Com
 
 fn stats(mut us: Vec<f64>) -> (f64, f64) {
     us.sort_by(f64::total_cmp);
-    (us[us.len() / 2], us.iter().sum::<f64>() / us.len() as f64)
+    let Ok(count) = u32::try_from(us.len()) else {
+        panic!("sample count exceeds u32: {}", us.len());
+    };
+    (us[us.len() / 2], us.iter().sum::<f64>() / f64::from(count))
 }
 
 fn row(what: &str, per: &str, (median, mean): (f64, f64)) -> std::io::Result<()> {
@@ -52,7 +55,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut names = Names::with_capacity(rows, rows * 16);
     let mut files = Vec::with_capacity(rows);
     for n in 0..rows {
-        let name = FileName::new(&format!("stat/{n:05}.rs")).expect("a name");
+        let name = FileName::new(&format!("stat/{n:05}.rs")).ok_or("invalid stat file name")?;
         std::fs::write(root.join(name.as_str()), b"fn f() {}\n")?;
         names.push(&name);
         files.push(name);
@@ -100,6 +103,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         row("32 Stats", "per stat", stats(core::mem::take(&mut us)))?;
     }
 
+    let row_count = f64::from(u32::try_from(rows)?);
     let mut per_row = Vec::with_capacity(400);
     for _ in 0..400 {
         let began = Instant::now();
@@ -107,7 +111,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         round(&mut driver, &mut effects, &mut done);
         let whole = began.elapsed().as_secs_f64() * 1e6;
         us.push(whole);
-        per_row.push(whole / rows as f64);
+        per_row.push(whole / row_count);
     }
     row(&format!("Stamp {rows}"), "whole", stats(us))?;
     row(&format!("Stamp {rows}"), "per row", stats(per_row))?;

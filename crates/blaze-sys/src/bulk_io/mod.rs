@@ -746,7 +746,7 @@ mod validate_write_ranges_tests {
     #[test]
     fn sorted_disjoint_and_touching_ranges_validate_in_linear_pass() {
         let count: u64 = 20_000;
-        let total: u64 = validate_write_ranges((0..count).map(|i| (i * 4096, 4096))).unwrap();
+        let total: u64 = crate::test_support::ok(validate_write_ranges((0..count).map(|i| (i * 4096, 4096))));
         assert_eq!(total, count * 4096);
 
         let slices: [DisjointWrite<'_>; 3] = [

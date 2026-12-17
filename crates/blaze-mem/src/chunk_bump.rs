@@ -815,7 +815,8 @@ mod tests {
     use blaze_own::ExtendTop;
     use blaze_sim::{Broke, Config, Tape};
 
-    use super::*;
+    use super::{ChunkBump, Kept, MAX_BUMP_SIZE, Tag, is_oversized};
+    use crate::{ok, some};
 
     std::thread_local! {
         static SKIP_RECLAIM: Cell<bool> = const { Cell::new(false) };
@@ -863,7 +864,7 @@ mod tests {
             6..=8 => 1025 + tape.index(MAX_BUMP_SIZE - 1024, "med_size"), // up to 32 KiB
             _ => MAX_BUMP_SIZE + 1 + tape.index(64 << 10, "oversized"),   // > 32 KiB
         };
-        Layout::from_size_align(size, align).expect("valid drawn layout")
+        ok(Layout::from_size_align(size, align))
     }
 
     fn check_disjoint_and_placed(bump: &ChunkBump, live: &[LiveBlock]) -> Result<(), Broke> {
@@ -881,7 +882,7 @@ mod tests {
             if blk.layout.size() > 0 {
                 expected_allocs += 1;
                 let len = if is_oversized(blk.layout) {
-                    Kept::held(blk.layout).expect("live oversized block has a class")
+                    ok(Kept::held(blk.layout))
                 } else {
                     blk.layout.size()
                 };
@@ -978,7 +979,7 @@ mod tests {
                                     )));
                                 }
                             }
-                            let model = &mut live.last_mut().expect("just pushed").model;
+                            let model = &mut some(live.last_mut()).model;
                             // SAFETY: this fresh exclusive block may still be uninitialized.
                             let dst = unsafe {
                                 slice::from_raw_parts_mut(
@@ -1011,8 +1012,7 @@ mod tests {
                         verify_contents(&live[idx])?;
                         let old = live[idx].layout;
                         let delta = 1 + tape.index(4096, "grow_delta");
-                        let new = Layout::from_size_align(old.size() + delta, old.align())
-                            .expect("valid grown layout");
+                        let new = ok(Layout::from_size_align(old.size() + delta, old.align()));
                         let zeroed = tape.coin("grow_zeroed");
                         // SAFETY: this live block fits `old`, and the positive delta grows it.
                         let grown = unsafe {
@@ -1057,8 +1057,7 @@ mod tests {
                         } else {
                             tape.index(old.size() + 1, "shrink_size")
                         };
-                        let new = Layout::from_size_align(new_size, old.align())
-                            .expect("valid shrunk layout");
+                        let new = ok(Layout::from_size_align(new_size, old.align()));
                         // SAFETY: the block fits `old` and the draw never increases its size.
                         let shrunk = unsafe { bump.shrink(live[idx].ptr, old, new) }
                             .map_err(|err| oracle(format!("{err:?}: unexpected shrink OOM {old:?} -> {new:?}")))?;
@@ -1132,13 +1131,13 @@ mod tests {
     #[test]
     fn grow_zeroed_into_oversized_clears_reused_class_tail() {
         let bump = ChunkBump::new(Tag::Other);
-        let old = Layout::from_size_align(32, 8).unwrap();
-        let new = Layout::from_size_align((384 << 10) + 1, 8).unwrap();
+        let old = ok(Layout::from_size_align(32, 8));
+        let new = ok(Layout::from_size_align((384 << 10) + 1, 8));
         let kept = Kept(bump.tag());
         // The warm stack is process-wide. Retry if a parallel test took our block.
         for _ in 0..64 {
-            let ptr = bump.allocate(old).unwrap().cast::<u8>();
-            let dirty = kept.allocate(new).unwrap();
+            let ptr = ok(bump.allocate(old)).cast::<u8>();
+            let dirty = ok(kept.allocate(new));
             let dirty_addr = dirty.cast::<u8>();
             // SAFETY: we own both blocks, return the dirty one once, then grow the
             // live bump allocation to a larger layout.
@@ -1146,7 +1145,7 @@ mod tests {
                 ptr.write_bytes(0xaa, old.size());
                 dirty.cast::<u8>().write_bytes(0xbb, dirty.len());
                 kept.deallocate(dirty.cast(), new);
-                bump.grow_zeroed(ptr, old, new).unwrap()
+                ok(bump.grow_zeroed(ptr, old, new))
             };
             assert!(grown.len() > new.size());
             assert_eq!(bump.live_bytes(), grown.len());
@@ -1167,11 +1166,11 @@ mod tests {
     #[test]
     fn oversized_deallocation_accepts_the_full_returned_length() {
         let bump = ChunkBump::new(Tag::Other);
-        let old = Layout::from_size_align(MAX_BUMP_SIZE + 1, 8).unwrap();
-        let block = bump.allocate(old).unwrap();
+        let old = ok(Layout::from_size_align(MAX_BUMP_SIZE + 1, 8));
+        let block = ok(bump.allocate(old));
         assert!(block.len() > old.size());
         assert_eq!(bump.live_bytes(), block.len());
-        let fits = Layout::from_size_align(block.len(), old.align()).unwrap();
+        let fits = ok(Layout::from_size_align(block.len(), old.align()));
         // SAFETY: the layout has the original alignment and fits the full live block.
         unsafe { bump.deallocate(block.cast(), fits) };
         assert_eq!(bump.live_allocs(), 0);
@@ -1184,31 +1183,31 @@ mod tests {
         let bump = ChunkBump::new(Tag::Other);
 
         // 1. `ExtendTop` grows the newest allocation in place without moving its address.
-        let l1 = Layout::from_size_align(64, 8).unwrap();
-        let l2 = Layout::from_size_align(256, 8).unwrap();
-        let b1 = bump.allocate(l1).unwrap();
+        let l1 = ok(Layout::from_size_align(64, 8));
+        let l2 = ok(Layout::from_size_align(256, 8));
+        let b1 = ok(bump.allocate(l1));
         let p1 = b1.cast::<u8>();
         // SAFETY: `p1` is live and exclusive for `l1`. All extensions grow at alignment 8.
-        let ext = unsafe { ExtendTop::extend_top(&bump, p1, l1, l2) }.unwrap();
-        let grown = ext.expect("top allocation must extend in place");
+        let ext = ok(unsafe { ExtendTop::extend_top(&bump, p1, l1, l2) });
+        let grown = some(ext);
         assert_eq!(grown.cast::<u8>(), p1);
         let p1 = grown.cast::<u8>();
         assert_eq!(bump.live_allocs(), 1);
         assert_eq!(bump.live_bytes(), 256);
 
         // Once another block follows `p1`, `ExtendTop` on `p1` returns `Ok(None)`.
-        let b2 = bump.allocate(l1).unwrap();
+        let b2 = ok(bump.allocate(l1));
         let p2 = b2.cast::<u8>();
-        let l3 = Layout::from_size_align(512, 8).unwrap();
+        let l3 = ok(Layout::from_size_align(512, 8));
         // SAFETY: the first extension returned this exclusive block for `l2`.
-        assert!(unsafe { ExtendTop::extend_top(&bump, p1, l2, l3) }.unwrap().is_none());
+        assert!(ok(unsafe { ExtendTop::extend_top(&bump, p1, l2, l3) }).is_none());
 
         // Freeing `p2` (LIFO) rewinds top cursor so `p1` is top again and extends in place!
         // SAFETY: `p2` was allocated with `l1`.
         unsafe { bump.deallocate(p2, l1) };
         // SAFETY: the declined extension left `p1` exclusive and live for `l2`.
-        let ext2 = unsafe { ExtendTop::extend_top(&bump, p1, l2, l3) }.unwrap();
-        let grown = ext2.expect("p1 is top again after LIFO free").cast::<u8>();
+        let ext2 = ok(unsafe { ExtendTop::extend_top(&bump, p1, l2, l3) });
+        let grown = some(ext2).cast::<u8>();
         assert_eq!(grown, p1);
         // SAFETY: the second extension returned this live block for `l3`.
         unsafe { bump.deallocate(grown, l3) };
@@ -1217,14 +1216,14 @@ mod tests {
         // 2. Pin one small block in chunk 0, then allocate > 4 MiB across 3+ 2 MiB chunks
         //    (using 16 KiB blocks so each fills 1/4 of a 64 KiB sub-chunk), then free the burst
         //    and verify `chunks_held` drops immediately back to 1 (and 0 after freeing the pin).
-        let pin_layout = Layout::from_size_align(64, 8).unwrap();
-        let pin = bump.allocate(pin_layout).unwrap().cast::<u8>();
+        let pin_layout = ok(Layout::from_size_align(64, 8));
+        let pin = ok(bump.allocate(pin_layout)).cast::<u8>();
         assert_eq!(bump.chunks_held(), 1);
 
-        let wave_layout = Layout::from_size_align(16 << 10, 16).unwrap();
+        let wave_layout = ok(Layout::from_size_align(16 << 10, 16));
         let mut wave: Vec<NonNull<u8>> = Vec::new();
         for i in 0..320usize {
-            let p = bump.allocate(wave_layout).unwrap().cast::<u8>();
+            let p = ok(bump.allocate(wave_layout)).cast::<u8>();
             // SAFETY: `p` is freshly allocated for `wave_layout`.
             unsafe { p.as_ptr().write_bytes(i.to_le_bytes()[0], 64) };
             wave.push(p);

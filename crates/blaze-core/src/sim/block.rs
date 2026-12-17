@@ -658,7 +658,7 @@ mod tests {
 
     use blaze_sim::{Broken, Config, Tape, check, controls};
 
-    use super::*;
+    use super::{BlockModelPlant, History, Seen, Shape, SimBlock, SimBlockError};
 
     blaze_sim::plants! {
         impl BlockModelPlant breaks Seen {
@@ -675,7 +675,7 @@ mod tests {
         let unit = shape.unit();
         let units = shape.blocks / u64::from(shape.atomic);
         let mut history = History::new(shape.bytes(), unit, System);
-        let mut busy = vec![false; usize::try_from(units).expect("bounded block count")];
+        let mut busy = vec![false; crate::ok(usize::try_from(units))];
         let mut stamp: u8 = 0;
         for _ in 0..tape.below(40, "steps") {
             match tape.below(6, "op") {
@@ -693,8 +693,8 @@ mod tests {
                     // In flight together up to the queue, completed in the device's order; two
                     // writes of one unit are never in flight together (their order is then the
                     // device's, and no reader may rely on either), nor a forced write with any.
-                    let start = usize::try_from(first).expect("bounded block count");
-                    let range = start..start + usize::try_from(count).expect("at most four units");
+                    let start = crate::ok(usize::try_from(first));
+                    let range = start..start + crate::ok(usize::try_from(count));
                     if device.in_flight() >= blaze_own::blaze_int::idx(shape.queue_depth) || fua || range.clone().any(|u| busy[u]) {
                         while device.complete_any().is_some() {}
                         busy.iter_mut().for_each(|b| *b = false);
@@ -721,14 +721,14 @@ mod tests {
                 4 => {
                     while device.complete_any().is_some() {}
                     busy.iter_mut().for_each(|b| *b = false);
-                    let mut image = vec![0u8; usize::try_from(shape.bytes()).expect("bounded test image")];
+                    let mut image = vec![0u8; crate::ok(usize::try_from(shape.bytes()))];
                     device.read(0, &mut image).map_err(|e| Broken::Harness(e.to_string()))?;
                     history.seen(&image, false).map_err(Broken::Oracle)?;
                 }
                 _ => {
                     device.crash();
                     busy.iter_mut().for_each(|b| *b = false);
-                    let mut image = vec![0u8; usize::try_from(shape.bytes()).expect("bounded test image")];
+                    let mut image = vec![0u8; crate::ok(usize::try_from(shape.bytes()))];
                     device.read(0, &mut image).map_err(|e| Broken::Harness(e.to_string()))?;
                     history.seen(&image, true).map_err(Broken::Oracle)?;
                 }
@@ -765,11 +765,11 @@ mod tests {
                 blocks: 8,
                 bad: Some(5),
             };
-            let mut device = SimBlock::new(shape, 7, System, BlockModelPlant::None).expect("a shape of its range");
+            let mut device = crate::ok(SimBlock::new(shape, 7, System, BlockModelPlant::None));
             let mut into = [0u8; 1024];
             assert_eq!(device.read(4 * 512, &mut into), Err(SimBlockError::Unreadable { lba: 5 }));
             assert_eq!(device.read(0, &mut into), Ok(()));
-            device.write(5 * 512, &[9u8; 512], false).expect("a write of one block");
+            crate::ok(device.write(5 * 512, &[9u8; 512], false));
             assert_eq!(device.read(4 * 512, &mut into), Ok(()));
             assert_eq!(&into[512..], &[9u8; 512]);
             assert_eq!(device.read(1, &mut into[..512]), Err(SimBlockError::Unaligned { at: 1, len: 512, logical: 512 }));

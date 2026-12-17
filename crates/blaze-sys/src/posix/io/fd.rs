@@ -124,7 +124,20 @@ pub(in crate::posix::io) use crate::linux::fdctl::{
 };
 
 #[cfg(target_os = "macos")]
-pub use on_macos::*;
+pub(in crate::posix::io) use on_macos::sys_fd;
+#[cfg(all(test, target_os = "macos"))]
+pub(in crate::posix::io) use on_macos::{
+    F_BARRIERFSYNC, F_DUPFD_CLOEXEC, F_FULLFSYNC, F_GLOBAL_NOCACHE, F_NOCACHE, F_PREALLOCATE,
+    F_PUNCHHOLE, F_RDADVISE, F_RDAHEAD,
+};
+#[cfg(target_os = "macos")]
+pub use on_macos::{
+    AllocateFlags, AllocateFlagsDomain, CWD, F_GETPATH, Fstore, IoPolicy, IoScope, IoSlice,
+    IoSliceMut, OpenFlags, OpenFlagsDomain, OwnedFd, PosMode, Radvisory, Whence, barrier_fsync,
+    close, fcntl_getpath, fsync, ftruncate, full_fsync, get_io_policy, lseek, openat, pread,
+    pread_uninit, preallocate, punch_hole, pwrite, read, read_advise, set_global_no_cache,
+    set_io_policy, set_no_cache, set_read_ahead, write,
+};
 
 /// macOS's descriptor calls, over libSystem, with the Linux layer's signatures, and the
 /// `fcntl` commands of Apple's systems.

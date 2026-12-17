@@ -50,7 +50,7 @@ pub fn futex_wait_bitset(
 
 /// One `futex(FUTEX_WAKE | FUTEX_PRIVATE_FLAG)` of up to `most` waiters on `word`: how many
 /// were woken. The unpark of the direct wait driver.
-/// replaces libc::syscall(libc::SYS_futex) (FUTEX_WAKE | FUTEX_PRIVATE_FLAG; as blaze_sys::linux::futex_wake(word: &AtomicU32, most); i32::MAX becomes u32::MAX or i32::MAX as u32; returns Result<u32 woken, Errno>; a shared wake (no PRIVATE flag) is not this call)
+/// replaces libc::syscall(libc::SYS_futex) (FUTEX_WAKE | FUTEX_PRIVATE_FLAG; as blaze_sys::linux::futex_wake(word: &AtomicU32, most); i32::MAX becomes u32::MAX or 2_147_483_647; returns Result<u32 woken, Errno>; a shared wake (no PRIVATE flag) is not this call)
 /// replaces libc::SYS_futex
 // wakes: the threads parked on `word` by `futex_wait_bitset`.
 #[blaze::noalloc]
@@ -123,7 +123,7 @@ pub fn futex_wait_bitset_shared(
 
 /// One shared `futex(FUTEX_WAKE)` (no `FUTEX_PRIVATE_FLAG`) of up to `most` waiters on
 /// `word`, in any process that maps its page: how many were woken.
-/// replaces libc::syscall(libc::SYS_futex) (FUTEX_WAKE without FUTEX_PRIVATE_FLAG; as blaze_sys::linux::futex_wake_shared(word: &AtomicU32, most); i32::MAX becomes i32::MAX as u32; returns Result<u32 woken, Errno>)
+/// replaces libc::syscall(libc::SYS_futex) (FUTEX_WAKE without FUTEX_PRIVATE_FLAG; as blaze_sys::linux::futex_wake_shared(word: &AtomicU32, most); i32::MAX becomes 2_147_483_647; returns Result<u32 woken, Errno>)
 /// replaces libc::FUTEX_WAKE (the shared form: blaze_sys::linux::futex_wake_shared; Linux only)
 // wakes: the threads, in any process, parked on `word` by `futex_wait_shared`.
 #[blaze::noalloc]
@@ -374,6 +374,7 @@ pub fn clock_nanosleep_until(clock: ClockId, at: Timespec) -> Result<(), Errno> 
 mod shared_futex {
     use core::sync::atomic::AtomicU32;
 
+    use crate::test_support::ok;
     use super::{FUTEX_WAIT_SHARED, FUTEX_WAKE_SHARED, futex_wait_shared, futex_wake_shared};
     use crate::{Errno, Timespec};
 
@@ -381,8 +382,8 @@ mod shared_futex {
     /// changed is `EAGAIN`, one that holds ends at its time, and a wake with no waiter wakes 0.
     #[test]
     fn a_shared_futex_waits_and_wakes() {
-        assert_eq!(FUTEX_WAIT_SHARED, usize::try_from(libc::FUTEX_WAIT).unwrap());
-        assert_eq!(FUTEX_WAKE_SHARED, usize::try_from(libc::FUTEX_WAKE).unwrap());
+        assert_eq!(FUTEX_WAIT_SHARED, ok(usize::try_from(libc::FUTEX_WAIT)));
+        assert_eq!(FUTEX_WAKE_SHARED, ok(usize::try_from(libc::FUTEX_WAKE)));
         let word = AtomicU32::new(5);
         assert_eq!(futex_wait_shared(&word, 4, None), Err(Errno::Again));
         let left = Timespec::from_duration(std::time::Duration::from_millis(2));
@@ -395,10 +396,10 @@ mod shared_futex {
     #[test]
     fn a_shared_bitset_wait_ends_at_its_absolute_time() {
         use super::{ClockId, FUTEX_ANY, FUTEX_WAIT_BITSET_SHARED, clock_gettime, futex_wait_bitset_shared};
-        assert_eq!(FUTEX_WAIT_BITSET_SHARED, usize::try_from(libc::FUTEX_WAIT_BITSET).unwrap());
+        assert_eq!(FUTEX_WAIT_BITSET_SHARED, ok(usize::try_from(libc::FUTEX_WAIT_BITSET)));
         let word = AtomicU32::new(5);
         assert_eq!(futex_wait_bitset_shared(&word, 4, None, FUTEX_ANY), Err(Errno::Again));
-        let past = clock_gettime(ClockId::Monotonic).unwrap();
+        let past = ok(clock_gettime(ClockId::Monotonic));
         assert_eq!(futex_wait_bitset_shared(&word, 5, Some(past), FUTEX_ANY), Err(Errno::TimedOut));
     }
 }

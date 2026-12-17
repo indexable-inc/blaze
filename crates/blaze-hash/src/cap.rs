@@ -2368,7 +2368,13 @@ impl<T: Eq, S> Eq for OrderSet<T, S> {}
 /// Each of the [`SHARDS`] shards is isolated on its own 128-byte cache line (Rule 86) and backed
 /// by a zero-stored-allocator [`super::Map<K, V, S>`] guarded by a bounded spinlock (Rule 18).
 pub mod shared {
-    use super::*;
+    #[cfg(target_pointer_width = "64")]
+    use super::size_of;
+    use super::{
+        Alloc, AllocFailure, Allocator, Arena, AtomicBool, AtomicUsize, Bump, Compact, DropGuard,
+        DropWith, Equivalent, FixedState, KeyHash, Layout, NonNull, Ordering, PhantomData, Refused,
+        UnsafeCell, WHAT, fail, hint, mem, raw, slice, u32_usize,
+    };
 
     /// Number of cache-line-isolated shards per concurrent table (power of two).
     pub const SHARDS: usize = 64;
@@ -3172,14 +3178,14 @@ mod tests {
             }
             let next = failing.seen();
             failing.fail_at(next);
-            assert!(!cap.try_replace(Key(0, true)).unwrap().unwrap().1);
-            assert!(!owned.replace(Key(0, true)).unwrap().1);
+            assert!(matches!(cap.try_replace(Key(0, true)), Ok(Some(Key(_, false)))));
+            assert!(matches!(owned.replace(Key(0, true)), Some(Key(_, false))));
             assert_eq!(failing.seen(), next);
             assert!(cap.try_replace(Key(n, true)).is_err());
             failing.fail_at(failing.seen());
             assert!(owned.try_replace(Key(n, true)).is_err());
-            assert!(cap.get(&Key(0, false)).unwrap().1);
-            assert!(owned.get(&Key(0, false)).unwrap().1);
+            assert!(matches!(cap.get(&Key(0, false)), Some(Key(_, true))));
+            assert!(matches!(owned.get(&Key(0, false)), Some(Key(_, true))));
             assert_eq!(cap.len(), n);
             assert_eq!(owned.len(), n);
             cap.free();
@@ -3263,15 +3269,17 @@ mod tests {
     #[test]
     fn cap_map_every_allocation_failure_leaves_zero_leaks() {
         let base = heap().alloc();
-        let events = every_failure(&base, |a| -> Result<(), AllocFailure> {
+        let events = match every_failure(&base, |a| -> Result<(), AllocFailure> {
             let erased = Erased::new(a);
             let n = with alloc = erased.handle() {
                 run_fallible_growth()?
             };
             assert_eq!(n, 48);
             Ok(())
-        })
-        .expect("every allocation failure must leave zero leaks");
+        }) {
+            Ok(events) => events,
+            Err(error) => panic!("every allocation failure must leave zero leaks: {error:?}"),
+        };
         assert!(events >= 3);
     }
 

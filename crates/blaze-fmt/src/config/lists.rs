@@ -2,7 +2,10 @@
 
 //! Configuration options related to rewriting a list.
 
-use crate::config::config_type_macro::config_type;
+use core::fmt;
+use core::str::FromStr;
+
+use crate::config::config_type_macro::ConfigEnum;
 
 use crate::config::IndentStyle;
 
@@ -25,10 +28,10 @@ impl DefinitiveListTactic {
     }
 }
 
-config_type! {
 /// Formatting tactic for lists. This will be cast down to a
 /// `DefinitiveListTactic` depending on the number and length of the items and
 /// their comments.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub enum ListTactic {
     /// One item per row.
     Vertical,
@@ -41,14 +44,81 @@ pub enum ListTactic {
     /// Pack as many items as possible per row over (possibly) many rows.
     Mixed,
 }
+
+impl ConfigEnum for ListTactic {
+    const INPUTS: &'static [Self] = &[
+        Self::Vertical,
+        Self::Horizontal,
+        Self::HorizontalVertical,
+        Self::Mixed,
+    ];
+    const HINT: &'static str = "[Vertical|Horizontal|HorizontalVertical|LimitedHorizontalVertical|Mixed]";
+
+    fn spelling(self) -> &'static str {
+        match self {
+            Self::Vertical => "Vertical",
+            Self::Horizontal => "Horizontal",
+            Self::HorizontalVertical => "HorizontalVertical",
+            Self::LimitedHorizontalVertical(_) => "LimitedHorizontalVertical",
+            Self::Mixed => "Mixed",
+        }
+    }
 }
 
-config_type! {
+impl fmt::Display for ListTactic {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.spelling())
+    }
+}
+
+impl FromStr for ListTactic {
+    type Err = &'static str;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        Self::parse(text).ok_or(
+            "Bad variant, expected one of: `Vertical` `Horizontal` `HorizontalVertical` `Mixed`",
+        )
+    }
+}
+
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub enum SeparatorTactic {
     Always,
     Never,
     Vertical,
 }
+
+impl ConfigEnum for SeparatorTactic {
+    const INPUTS: &'static [Self] = &[
+        Self::Always,
+        Self::Never,
+        Self::Vertical,
+    ];
+    const HINT: &'static str = "[Always|Never|Vertical]";
+
+    fn spelling(self) -> &'static str {
+        match self {
+            Self::Always => "Always",
+            Self::Never => "Never",
+            Self::Vertical => "Vertical",
+        }
+    }
+}
+
+impl fmt::Display for SeparatorTactic {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.spelling())
+    }
+}
+
+impl FromStr for SeparatorTactic {
+    type Err = &'static str;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        Self::parse(text).ok_or(
+            "Bad variant, expected one of: `Always` `Never` `Vertical`",
+        )
+    }
 }
 
 impl SeparatorTactic {
@@ -61,12 +131,42 @@ impl SeparatorTactic {
     }
 }
 
-config_type! {
 /// Where to put separator.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub enum SeparatorPlace {
     Front,
     Back,
 }
+
+impl ConfigEnum for SeparatorPlace {
+    const INPUTS: &'static [Self] = &[
+        Self::Front,
+        Self::Back,
+    ];
+    const HINT: &'static str = "[Front|Back]";
+
+    fn spelling(self) -> &'static str {
+        match self {
+            Self::Front => "Front",
+            Self::Back => "Back",
+        }
+    }
+}
+
+impl fmt::Display for SeparatorPlace {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.spelling())
+    }
+}
+
+impl FromStr for SeparatorPlace {
+    type Err = &'static str;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        Self::parse(text).ok_or(
+            "Bad variant, expected one of: `Front` `Back`",
+        )
+    }
 }
 
 impl SeparatorPlace {

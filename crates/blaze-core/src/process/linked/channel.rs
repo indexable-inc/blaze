@@ -579,7 +579,13 @@ mod tests {
 
     use blaze_own::{Alloc, DropWith, LinearGuard, cap};
 
-    use super::*;
+    use super::{
+        Channel, ChannelError, ChannelOp, ChannelPoll, ChildEnd, Clock, Deadline,
+        DeadlineFd, Errno, Fd, Message, Ordering, PREFIX, PollEvents, READ_MOST, SOL_SOCKET,
+        SO_RCVBUF, SO_SNDBUF, WakePipe, Write, c_int, pair, set_socket_buf, setsockopt_int,
+        sys, wait_channel, whole_messages,
+    };
+    use std::os::fd::AsRawFd as _;
     use crate::wait::Monotonic;
 
     #[test]
@@ -594,7 +600,7 @@ mod tests {
         let clock = Time(Cell::new(Duration::ZERO));
         let end = Deadline::at(Duration::from_millis(3));
         let mut calls = 0;
-        let ready = wait_channel(end, &clock, || false, |until| {
+        let ready = crate::ok(wait_channel(end, &clock, || false, |until| {
             calls += 1;
             if calls == 1 {
                 assert_eq!(until, end);
@@ -606,7 +612,7 @@ mod tests {
                 assert_eq!(until, end);
                 Ok(ChannelPoll::Ready(PollEvents::IN))
             }
-        }).expect("resume after a consumed wake");
+        }));
         assert!(ready == Some(PollEvents::IN));
         assert_eq!(calls, 3);
 
@@ -645,13 +651,13 @@ mod tests {
     /// (`ENOTSOCK`). Fails with `set_socket_buf`'s `rc != 0` arm removed.
     #[test]
     fn a_refused_buffer_size_is_named() {
-        let (read, write) = crate::raw::pipe().expect("a pipe");
+        let (read, write) = crate::ok(crate::raw::pipe());
         assert_eq!(
             set_socket_buf(read.as_raw_fd()),
             Err(ChannelError::Os { op: ChannelOp::Buffers, os: i32::from(Errno::NotSock.raw()) })
         );
         drop(write);
-        pair().expect("a socket pair takes its buffer size");
+        crate::ok(pair());
     }
 
     /// Prints "channel: split frame joined, deadline kept the half, torn named, hangup named".
@@ -661,25 +667,25 @@ mod tests {
     fn messages_come_whole_or_are_named() {
         let clock = Monotonic::new();
         let soon = || Deadline::after(clock.now(), Duration::from_millis(50));
-        let (mut parent, child) = pair().expect("a pair");
+        let (mut parent, child) = crate::ok(pair());
         let alloc = blaze_own::testing::heap().alloc();
         let mut inbox = blaze_own::Vec::new_in(alloc);
         raw_write(&child, b"\0\0\0\x03a");
-        assert_eq!(parent.recv_message(&mut inbox, 16, soon(), &clock).expect("a wait"), Message::Deadline);
+        assert_eq!(crate::ok(parent.recv_message(&mut inbox, 16, soon(), &clock)), Message::Deadline);
         assert_eq!(&inbox[..], b"\0\0\0\x03a", "the half stays for the next call");
         raw_write(&child, b"bc\0\0\0\x09xy");
-        assert_eq!(parent.recv_message(&mut inbox, 16, soon(), &clock).expect("a read"), Message::Whole { len: 7 });
+        assert_eq!(crate::ok(parent.recv_message(&mut inbox, 16, soon(), &clock)), Message::Whole { len: 7 });
         inbox.drain(..7);
         assert_eq!(&inbox[..], b"\0\0\0\x09xy");
         assert!(parent.send(b"\0\0\0\x02h", soon(), &clock).is_err(), "a part message is never sent");
-        parent.send(b"\0\0\0\x02hi", soon(), &clock).expect("a whole message is sent");
+        crate::ok(parent.send(b"\0\0\0\x02hi", soon(), &clock));
         drop(child);
         assert_eq!(
             parent.recv_message(&mut inbox, 16, soon(), &clock),
             Err(ChannelError::Torn { have: 6, want: 13 })
         );
         assert_eq!(parent.send(b"\0\0\0\x00", soon(), &clock), Err(ChannelError::Hangup));
-        let (mut parent, child) = pair().expect("a pair");
+        let (mut parent, child) = crate::ok(pair());
         raw_write(&child, b"\0\0\0\x40");
         assert_eq!(
             parent.recv_message(&mut blaze_own::Vec::new_in(alloc), 16, soon(), &clock),
@@ -696,7 +702,7 @@ mod tests {
     {
         let capacity = usize::from(count) * BATCH_MESSAGE;
         let mut bytes = LinearGuard::new(cap::Vec::<u8>::with_capacity(capacity), move |v| v.drop_with(alloc));
-        let prefix = u32::try_from(BATCH_BODY).unwrap().to_be_bytes();
+        let prefix = crate::ok(u32::try_from(BATCH_BODY)).to_be_bytes();
         for idx in 0..count {
             bytes.extend_from_slice(&prefix);
             let end = bytes.len() + BATCH_BODY;
@@ -712,18 +718,18 @@ mod tests {
     #[test]
     fn large_bidirectional_payloads_never_deadlock() {
         let clock = Monotonic::new();
-        let (mut parent, child_end) = pair().expect("a pair");
-        let mut child = Channel::from_end(DeadlineFd::new(child_end.into_fd(), "child").expect("child fd"));
+        let (mut parent, child_end) = crate::ok(pair());
+        let mut child = Channel::from_end(crate::ok(DeadlineFd::new(child_end.into_fd(), "child")));
         // Shrink both ends to 8 KiB to prove the protocol itself is deadlock-free even on an
         // 8 KiB kernel buffer (far smaller than the 512 KiB / 256 KiB messages exchanged).
         let tiny: c_int = 8192;
         for fd in [parent.as_fd().as_raw_fd(), child.as_fd().as_raw_fd()] {
             for opt in [SO_SNDBUF, SO_RCVBUF] {
-                setsockopt_int(Fd::new(fd), SOL_SOCKET, opt, tiny).expect("an 8 KiB socket buffer");
+                crate::ok(setsockopt_int(Fd::new(fd), SOL_SOCKET, opt, tiny));
             }
         }
 
-        let frame = blaze_mem::Frame::with_reserve(1 << 21, blaze_mem::Tag::Other).expect("frame");
+        let frame = crate::ok(blaze_mem::Frame::with_reserve(1 << 21, blaze_mem::Tag::Other));
         let erased = blaze_own::Erased::new(&frame);
         let alloc = erased.handle();
 
@@ -758,7 +764,7 @@ mod tests {
             assert!(!deadline.passed(clock.now()), "timed out: ps={parent_sent} cs={child_sent} pg={} cg={}", parent_got.len(), child_got.len());
             if parent_sent < expected_parent_len {
                 let rem = expected_parent_len - parent_sent;
-                match parent.send_some(&parent_out[parent_sent..], Deadline::PASSED, &clock).expect("parent send_some") {
+                match crate::ok(parent.send_some(&parent_out[parent_sent..], Deadline::PASSED, &clock)) {
                     Write::Bytes(n) => {
                         if n < rem {
                             saw_backpressure = true;
@@ -770,7 +776,7 @@ mod tests {
             }
             if child_sent < expected_child_len {
                 let rem = expected_child_len - child_sent;
-                match child.send_some(&child_out[child_sent..], Deadline::PASSED, &clock).expect("child send_some") {
+                match crate::ok(child.send_some(&child_out[child_sent..], Deadline::PASSED, &clock)) {
                     Write::Bytes(n) => {
                         if n < rem {
                             saw_backpressure = true;
@@ -781,7 +787,7 @@ mod tests {
                 }
             }
             if parent_got.len() < expected_child_len {
-                match parent.recv_message(&mut parent_inbox, 128 * 1024, Deadline::PASSED, &clock).expect("parent recv") {
+                match crate::ok(parent.recv_message(&mut parent_inbox, 128 * 1024, Deadline::PASSED, &clock)) {
                     Message::Whole { len } => {
                         with alloc = alloc { parent_got.extend_from_slice(&parent_inbox[..len]) };
                         parent_inbox.drain(..len);
@@ -791,7 +797,7 @@ mod tests {
                 }
             }
             if child_got.len() < expected_parent_len {
-                match child.recv_message(&mut child_inbox, 128 * 1024, Deadline::PASSED, &clock).expect("child recv") {
+                match crate::ok(child.recv_message(&mut child_inbox, 128 * 1024, Deadline::PASSED, &clock)) {
                     Message::Whole { len } => {
                         with alloc = alloc { child_got.extend_from_slice(&child_inbox[..len]) };
                         child_inbox.drain(..len);
@@ -804,7 +810,7 @@ mod tests {
                 let want_read = parent_got.len() < expected_child_len && parent_inbox.len() < PREFIX;
                 let want_write = parent_sent < expected_parent_len;
                 if want_read || want_write {
-                    let ready = parent.wait_ready(want_read, want_write, deadline, &clock).expect("wait_ready");
+                    let ready = crate::ok(parent.wait_ready(want_read, want_write, deadline, &clock));
                     assert!(ready.readable || ready.writable);
                 }
             }
@@ -817,7 +823,7 @@ mod tests {
 
     #[test]
     fn clearing_during_notify_cannot_strand_a_wake_byte() {
-        let wake = WakePipe::new().expect("wake pipe");
+        let wake = crate::ok(WakePipe::new());
         assert_eq!(wake.state.swap(WakePipe::ARMED, Ordering::SeqCst), WakePipe::IDLE);
         assert!(!wake.clear_if_armed());
         let fd = Fd::new(wake.write.as_raw_fd());
@@ -828,7 +834,7 @@ mod tests {
 
     #[test]
     fn failed_write_allows_a_clear_or_a_fresh_notification() {
-        let wake = WakePipe::new().expect("wake pipe");
+        let wake = crate::ok(WakePipe::new());
         wake.state.store(WakePipe::WRITE_FAILED, Ordering::SeqCst);
         assert!(wake.clear_if_armed());
         assert!(!wake.clear_if_armed());
@@ -842,8 +848,8 @@ mod tests {
     #[test]
     fn wake_pipe_coalesces_and_wakes_wait_ready_or_wake_immediately() {
         let clock = Monotonic::new();
-        let (parent, _child) = pair().expect("pair");
-        let wake = WakePipe::new().expect("wake pipe");
+        let (parent, _child) = crate::ok(pair());
+        let wake = crate::ok(WakePipe::new());
 
         // N concurrent notifies coalesce without blocking, and wake `wait_ready_or_wake`
         // immediately rather than waiting out the 500 ms poll deadline.
@@ -851,9 +857,9 @@ mod tests {
             wake.notify();
         }
         let t0 = clock.now();
-        let (ready, woken) = parent
-            .wait_ready_or_wake(true, false, Some(&wake), Deadline::after(t0, Duration::from_millis(500)), &clock)
-            .expect("wait_ready_or_wake");
+        let (ready, woken) = crate::ok(parent.wait_ready_or_wake(
+            true, false, Some(&wake), Deadline::after(t0, Duration::from_millis(500)), &clock,
+        ));
         let elapsed = clock.now().saturating_sub(t0);
         assert!(woken, "wait_ready_or_wake must report woken=true");
         assert!(!ready.readable, "peer wrote nothing");
@@ -868,9 +874,9 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(5));
                 wake_ref.notify();
             });
-            parent
-                .wait_ready_or_wake(true, false, Some(wake_ref), Deadline::after(t1, Duration::from_millis(500)), &clock)
-                .expect("wait_ready_or_wake thread wake")
+            crate::ok(parent.wait_ready_or_wake(
+                true, false, Some(wake_ref), Deadline::after(t1, Duration::from_millis(500)), &clock,
+            ))
         });
         let elapsed2 = clock.now().saturating_sub(t1);
         assert!(woken2, "background thread notify must wake poll()");

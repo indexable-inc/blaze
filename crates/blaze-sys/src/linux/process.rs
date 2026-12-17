@@ -641,7 +641,7 @@ pub fn rt_sigaction(signal: u32, disposition: Disposition) -> Result<(), Errno> 
 
 #[cfg(test)]
 mod pidfd_signal_tests {
-    use super::*;
+    use super::{Errno, Fd, getpid, pidfd_open, pidfd_send_signal};
 
     /// Signal 0 through a pidfd of this process asks only whether it is there: it is; a
     /// descriptor that is no pidfd is refused.

@@ -351,11 +351,13 @@ impl Lower<'_> {
         let ident = self.item_name(f.name(), span);
         let params = f.param_list();
         let params_span = params.map(|p| self.nsp(p.syntax())).unwrap_or(ident.span);
-        let decl = self.fn_decl(params, f.ret_type(), span);
+        let mut decl = self.fn_decl(params, f.ret_type(), span);
+        decl.effects = f.effect_row().map(|row| self.effect_row(row));
         let decl_end = match &decl.output {
             ast::FnRetTy::Ty(ty) => ty.span,
             ast::FnRetTy::Default(_) => params_span,
         };
+        let decl_end = decl.effects.as_ref().map_or(decl_end, |row| row.span);
         let generics = self.item_generics(f, ident.span, decl_end);
         let header = ast::FnHeader {
             constness: match f.const_token() {

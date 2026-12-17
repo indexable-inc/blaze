@@ -2616,9 +2616,11 @@ where
 
 // The infallible entry points require a complete answer. No empty or partial
 // encoding is safe to publish as a substitute when that precondition fails.
-#[expect(blaze::unwrap_expect_in_prod, reason = "CLI whole-answer callers require an encoding, and publishing a partial result would corrupt the answer")]
 fn require_whole_answer<'a>(result: Result<EncodedPar<'a>, PagesError>) -> EncodedPar<'a> {
-    result.expect("whole-answer encoding failed. Use try_encode_par for details or encode_changes_compact or encode_changes_radix for deltas")
+    match result {
+        Ok(encoded) => encoded,
+        Err(error) => panic!("whole-answer encoding failed. Use try_encode_par for details or encode_changes_compact or encode_changes_radix for deltas: {error:?}"),
+    }
 }
 
 /// Like [`encode_par`], returning [`PagesError::Base`] for a delta or stored-backed answer
@@ -3545,7 +3547,18 @@ pub(crate) fn decode_page_for_test(bytes: &[u8], page: u32, bits: u8) -> Result<
 
 #[cfg(test)]
 mod codex_regression_tests {
-    use super::*;
+    use super::{
+        Answer, BTreeMap, CELL, CELLS, CapVec, Cause, Cell, CellId, ContentId, Erased, FilePlace, Gen, Header, ID,
+        Kept, Key, Kind, MOST_BITS, ModBloom, Name, PAGE_BYTES, PagesError, PagesPlant, Phase, Planned,
+        RADIX_FLAT_MAX_BITS, RADIX_LEAF_BITS, RADIX_SHARD_BYTES, RADIX_SHARD_MAGIC, READERS, ROOT_FLAG_FLAT,
+        ROOT_HEAD, ROOT_MAGIC, ROOT_PAGE, RadixShard, Readers, Root, Row, SECTIONS, SVec, Sealed, SharedAlloc,
+        Stage, TaskTable, Vec, VerifiedPage, WholeBuiltKind, bep7, bits_for, bits_kept, content_key,
+        content_page_of, decode, decode_at, decode_compact, decode_radix_shard, decode_root_hashed,
+        decode_root_with, digest_prefix16, encode, encode_at_bits, encode_changes, encode_compact,
+        encode_compact_at_bits, encode_compact_par, encode_compact_with, encode_par, guard_column, half_pages,
+        page_for_ask, readers_page_of, run_parts_serial, run_whole_serial, try_encode_par,
+    };
+    use crate::test_support::Require;
 
     #[test]
     fn radix_leaf_must_belong_to_the_declared_directory() {
@@ -3557,7 +3570,7 @@ mod codex_regression_tests {
             bytes[..4].copy_from_slice(RADIX_SHARD_MAGIC);
             bytes[4] = depth;
             bytes[5..9].copy_from_slice(&shard.to_le_bytes());
-            let sealed = Sealed::hashed(content_key(&bytes), &bytes).expect("sealed leaf");
+            let sealed = Sealed::hashed(content_key(&bytes), &bytes).require("sealed leaf");
             assert_eq!(decode_radix_shard(sealed, shard, depth, alloc).is_ok(), valid);
             if valid {
                 let fail = blaze_own::testing::FailAt::at(alloc, 0);
@@ -3601,9 +3614,9 @@ mod codex_regression_tests {
     #[test]
     fn exhaustive_restore_reconciles_directory_totals_and_obligations() {
         let alloc = blaze_own::testing::heap().shared();
-        let encoded = encode(&Kept::new_in(alloc), None, alloc).expect("encode whole answer");
-        let (_, bytes) = encoded.puts.last().expect("root");
-        let mut root = decode_root_hashed(encoded.root, bytes, alloc).expect("empty root");
+        let encoded = encode(&Kept::new_in(alloc), None, alloc).require("encode whole answer");
+        let (_, bytes) = encoded.puts.last().require("root");
+        let mut root = decode_root_hashed(encoded.root, bytes, alloc).require("empty root");
         root.bytes = 1;
         assert!(matches!(decode_at(&root, |_| None, alloc), Err(PagesError::Total { .. })));
         root.bytes = 0;
@@ -3619,8 +3632,8 @@ mod codex_regression_tests {
         kept.answer.serial = Gen(1);
         let of = Name::new(Kind::BodyCheck, ContentId([3; ID]));
         kept.answer.owed_cells.insert(CellId { of, cell: Cell([1; CELL]) }, Gen(1));
-        let encoded = encode_compact(&kept, &mut TaskTable::new_in(alloc), None, alloc).expect("one chunk");
-        let (_, bytes) = encoded.puts.last().expect("root");
+        let encoded = encode_compact(&kept, &mut TaskTable::new_in(alloc), None, alloc).require("one chunk");
+        let (_, bytes) = encoded.puts.last().require("root");
         let read = |bytes: &[u8]| decode_root_hashed(content_key(bytes), bytes, alloc);
         assert!(read(bytes).is_ok());
         for end in 0..bytes.len() {
@@ -3698,8 +3711,8 @@ mod codex_regression_tests {
             |jobs| run_parts_serial(jobs, alloc),
             |jobs| run_whole_serial(jobs, alloc),
         )
-        .expect("whole answer");
-        assert_eq!(parallel.encoded.root, encode(&kept, None, alloc).expect("encode whole answer").root);
+        .require("whole answer");
+        assert_eq!(parallel.encoded.root, encode(&kept, None, alloc).require("encode whole answer").root);
     }
 
     struct TestStored<'p, 'm> {
@@ -3731,7 +3744,7 @@ mod codex_regression_tests {
     fn try_encode_par_rejects_delta_before_scheduling() {
         let alloc = blaze_own::testing::heap().shared();
         let mut kept = Kept::new_in(alloc);
-        let overlay = crate::Overlay::new_in(kept.answer, Gen(8), crate::Plant::None, alloc).expect("overlay");
+        let overlay = crate::Overlay::new_in(kept.answer, Gen(8), crate::Plant::None, alloc).require("overlay");
         let (answer, work) = overlay.into_parts();
         kept.answer = answer;
         kept.answer.serial = work.serial();
@@ -3857,8 +3870,8 @@ mod codex_regression_tests {
         );
         assert!(replay.is_err());
         assert_eq!((tasks.total_slots(), tasks.cell_count()), (0, 0));
-        let abandoned = encode_compact(&kept, &mut tasks, None, alloc).expect("first encode");
-        let retry = encode_compact(&kept, &mut tasks, None, alloc).expect("retry");
+        let abandoned = encode_compact(&kept, &mut tasks, None, alloc).require("first encode");
+        let retry = encode_compact(&kept, &mut tasks, None, alloc).require("retry");
         assert_eq!(abandoned.root, retry.root);
         assert!(!retry.task_chunks.is_empty());
         for key in retry.task_chunks.iter() {
@@ -3928,7 +3941,7 @@ mod codex_regression_tests {
             }
             h
         };
-        let serial = encode(&kept, None, alloc).expect("encode whole answer");
+        let serial = encode(&kept, None, alloc).require("encode whole answer");
         let par_rev_out = encode_par(
             &kept,
             None,
@@ -3977,7 +3990,7 @@ mod codex_regression_tests {
             Ok(back) => back,
             Err(why) => panic!("decode after encode_par failed: {why}"),
         };
-        let reencoded = encode(&decoded, None, alloc).expect("encode whole answer");
+        let reencoded = encode(&decoded, None, alloc).require("encode whole answer");
         assert_eq!(reencoded.root, par_rev.root, "round-trip after encode_par must preserve root");
     }
 
@@ -4076,17 +4089,17 @@ mod codex_regression_tests {
             }
 
             let root = decode_root_with(
-                Sealed::hashed(encoded.root, store[&encoded.root]).expect("sealed root"),
+                Sealed::hashed(encoded.root, store[&encoded.root]).require("sealed root"),
                 |k| store.get(&k).map(|b| Sealed::hashed(k, b)),
                 alloc,
             )
-            .expect("decode root");
+            .require("decode root");
 
             let mut seen_content_pages = 0usize;
             let mut seen_readers_pages = 0usize;
             let mut check_page = |idx: u32, key: Key| {
-                let sealed = Sealed::hashed(key, store[&key]).expect("sealed page");
-                let vp = VerifiedPage::open_whole(sealed, idx, bits).expect("open_whole");
+                let sealed = Sealed::hashed(key, store[&key]).require("sealed page");
+                let vp = VerifiedPage::open_whole(sealed, idx, bits).require("open_whole");
                 if idx < half {
                     seen_content_pages += 1;
                     assert!(vp.entries(READERS).next().is_none(), "lower-half content page {idx} must hold 0 READERS");
@@ -4112,12 +4125,12 @@ mod codex_regression_tests {
                         continue;
                     }
                     let shard = decode_radix_shard(
-                        Sealed::hashed(shard_key, store[&shard_key]).expect("sealed shard"),
+                        Sealed::hashed(shard_key, store[&shard_key]).require("sealed shard"),
                         u32::try_from(shard_idx).unwrap_or(u32::MAX),
                         bits,
                         alloc,
                     )
-                    .expect("decode shard");
+                    .require("decode shard");
                     let base = shard_idx << RADIX_LEAF_BITS;
                     for (slot, &key) in shard.keys.iter().enumerate() {
                         if key != Key::default() {
@@ -4129,7 +4142,7 @@ mod codex_regression_tests {
             assert!(seen_content_pages > 0 && seen_readers_pages > 0);
 
             let back = decode(encoded.root, |k| store.get(&k).map(|b| Sealed::hashed(k, b)), alloc)
-                .expect("round-trip decode");
+                .require("round-trip decode");
             assert_eq!(encode_at_bits(&back, bits, alloc).root, encoded.root, "round-trip at bits={bits} must preserve root");
         }
     }
@@ -4152,15 +4165,15 @@ mod codex_regression_tests {
             let ws_file = (0..1000u32)
                 .map(|i| Name::new(Kind::FileItems, ContentId::of("ws file", &i.to_le_bytes())))
                 .find(|f| content_page_of(*f, bits) != producer_page)
-                .expect("distinct ws file page");
+                .require("distinct ws file page");
             let existing_body = (0..1000u32)
                 .map(|i| Name::new(Kind::BodyCheck, ContentId::of("ws body 0", &i.to_le_bytes())))
                 .find(|n| content_page_of(*n, bits) != producer_page)
-                .expect("distinct existing body page");
+                .require("distinct existing body page");
             let added_body = (0..1000u32)
                 .map(|i| Name::new(Kind::BodyCheck, ContentId::of("ws body 1", &i.to_le_bytes())))
                 .find(|n| content_page_of(*n, bits) != producer_page && *n != existing_body)
-                .expect("distinct added body page");
+                .require("distinct added body page");
 
             let producer_src = ContentId::of("core src", b"v1");
             let producer_rec = Key(ContentId::of("core rec", b"v1"));
@@ -4224,11 +4237,11 @@ mod codex_regression_tests {
                 store.insert(*k, SVec::from_slice_in(b, alloc));
             }
             let root_v1 = decode_root_with(
-                Sealed::hashed(enc_v1.root, &store[&enc_v1.root]).expect("root v1"),
+                Sealed::hashed(enc_v1.root, &store[&enc_v1.root]).require("root v1"),
                 |k| store.get(&k).map(|b| Sealed::hashed(k, b)),
                 alloc,
             )
-            .expect("decode root v1");
+            .require("decode root v1");
 
             // Capture producer's exact lower-half page key before the edit.
             let page_key_in = |root: &Root<'_>, idx: u32, st: &BTreeMap<Key, SVec<'static, u8>, SharedAlloc<'static>>| -> Key {
@@ -4242,12 +4255,12 @@ mod codex_regression_tests {
                         return Key::default();
                     }
                     let shard = decode_radix_shard(
-                        Sealed::hashed(sk, &st[&sk]).expect("shard"),
+                        Sealed::hashed(sk, &st[&sk]).require("shard"),
                         u32::try_from(s).unwrap_or(u32::MAX),
                         root.bits,
                         alloc,
                     )
-                    .expect("decode shard");
+                    .require("decode shard");
                     shard.keys[slot]
                 }
             };
@@ -4259,7 +4272,7 @@ mod codex_regression_tests {
             for idx in 0..(1u32 << bits) {
                 let k = page_key_in(&root_v1, idx, &store);
                 if k != Key::default() {
-                    let vp = VerifiedPage::open_whole(Sealed::hashed(k, &store[&k]).expect("page"), idx, bits).expect("open page");
+                    let vp = VerifiedPage::open_whole(Sealed::hashed(k, &store[&k]).require("page"), idx, bits).require("open page");
                     opened.insert(idx, vp);
                 }
             }
@@ -4271,8 +4284,8 @@ mod codex_regression_tests {
             next_members.push(Planned { name: added_body, phase: phase_bodies, file: ws_file, source: body_src });
             next_members.sort_unstable_by_key(|p| p.name);
             let edit = crate::Edit { files: &[(ws_file, next_members.as_slice())] };
-            let mut eng = crate::Engine::new_in(tools, Answer::from_pages(&stored, Gen(1), alloc), &edit, crate::Everything, crate::Plant::None, alloc).expect("engine");
-            assert_eq!(eng.next_phase().expect("phase"), Some(phase_bodies));
+            let mut eng = crate::Engine::new_in(tools, Answer::from_pages(&stored, Gen(1), alloc), &edit, crate::Everything, crate::Plant::None, alloc).require("engine");
+            assert_eq!(eng.next_phase().require("phase"), Some(phase_bodies));
             assert_eq!(eng.tasks().len(), 1);
             let task = eng.tasks()[0];
             assert_eq!(task.planned.name, added_body);
@@ -4285,16 +4298,16 @@ mod codex_regression_tests {
                 name: added_body, key: task.key, out: body_rec.0,
                 defines: Vec::new_in(alloc), reads, findings: 0, failed: false,
             });
-            eng.merge(core::slice::from_mut(&mut batch)).expect("merge");
-            assert_eq!(eng.next_phase().expect("settled"), None);
-            let crate::Finished { answer: edit_answer, causes: edit_causes, .. } = eng.finish().expect("finish");
+            eng.merge(core::slice::from_mut(&mut batch)).require("merge");
+            assert_eq!(eng.next_phase().require("settled"), None);
+            let crate::Finished { answer: edit_answer, causes: edit_causes, .. } = eng.finish().require("finish");
             let mut payloads = BTreeMap::new_in(alloc);
             payloads.insert(added_body, body_rec);
             let edit_kept = Kept::after(BTreeMap::new_in(alloc), edit_answer, &edit_causes, payloads);
 
             let enc_v2 = encode_changes(&edit_kept, &root_v1, alloc, |k| store.get(&k).map(|b| Sealed::hashed(k, b)))
-                .expect("encode_changes");
-            let deltas = enc_v2.page_deltas.as_ref().expect("incremental deltas");
+                .require("encode_changes");
+            let deltas = enc_v2.page_deltas.as_ref().require("incremental deltas");
             assert_eq!(deltas.iter().any(|d| d.index == producer_page), sparse);
             // Every touched readers page must lie in the upper half and have 0 page_records!
             let mut rec_map: BTreeMap<Key, usize, _> = BTreeMap::new_in(alloc);
@@ -4304,7 +4317,7 @@ mod codex_regression_tests {
             for &(cid, _) in producer_cells.iter() {
                 let rp = readers_page_of(&cid, bits);
                 assert!(rp >= half, "readers page {rp} must be in upper half >= {half}");
-                let delta = deltas.iter().find(|d| d.index == rp).expect("readers page must be updated");
+                let delta = deltas.iter().find(|d| d.index == rp).require("readers page must be updated");
                 assert_eq!(rec_map.get(&delta.new).copied().unwrap_or(0), 0, "readers page {rp} must have 0 RECORDS");
             }
 
@@ -4317,11 +4330,11 @@ mod codex_regression_tests {
                 store.insert(*k, SVec::from_slice_in(b, alloc));
             }
             let root_v2 = decode_root_with(
-                Sealed::hashed(enc_v2.root, &store[&enc_v2.root]).expect("root v2"),
+                Sealed::hashed(enc_v2.root, &store[&enc_v2.root]).require("root v2"),
                 |k| store.get(&k).map(|b| Sealed::hashed(k, b)),
                 alloc,
             )
-            .expect("decode root v2");
+            .require("decode root v2");
             assert_eq!(
                 page_key_in(&root_v2, producer_page, &store) != producer_page_key_v1,
                 sparse
@@ -4330,10 +4343,10 @@ mod codex_regression_tests {
             for &(cid, _) in producer_cells.iter() {
                 let rp = readers_page_of(&cid, bits);
                 let rk = page_key_in(&root_v2, rp, &store);
-                let vp = VerifiedPage::open_whole(Sealed::hashed(rk, &store[&rk]).expect("rp"), rp, bits).expect("open_whole rp");
+                let vp = VerifiedPage::open_whole(Sealed::hashed(rk, &store[&rk]).require("rp"), rp, bits).require("open_whole rp");
                 assert!(vp.readers(&cid).any(|r| r == added_body), "added_body must be in readers of {cid:?}");
             }
-            let decoded = decode(enc_v2.root, |k| store.get(&k).map(|b| Sealed::hashed(k, b)), alloc).expect("decode v2");
+            let decoded = decode(enc_v2.root, |k| store.get(&k).map(|b| Sealed::hashed(k, b)), alloc).require("decode v2");
             for &(cid, digest) in producer_cells.iter() {
                 assert_eq!(decoded.answer.cells.get(&cid), Some(&(digest, Gen(1))));
             }
@@ -4413,7 +4426,7 @@ mod codex_regression_tests {
         reads.push((owed_cid, blaze_drive::key::ABSENT));
         reads.push((newer_cid, blaze_drive::key::ABSENT));
         reads.push((absent_cid, blaze_drive::key::ABSENT));
-        let by_cell = crate::engine::by_cell(reader, &reads, alloc).expect("distinct reads");
+        let by_cell = crate::engine::by_cell(reader, &reads, alloc).require("distinct reads");
         kept.answer.rows.insert(
             reader,
             Row {
@@ -4446,14 +4459,14 @@ mod codex_regression_tests {
         kept.answer.readers = Readers::from_pairs(rpairs, alloc);
 
         let mut tasks = TaskTable::new_in(alloc);
-        let encoded = encode_compact(&kept, &mut tasks, None, alloc).expect("encode_compact");
+        let encoded = encode_compact(&kept, &mut tasks, None, alloc).require("encode_compact");
         let mut store: BTreeMap<Key, &[u8], _> = BTreeMap::new_in(alloc);
         for (k, bytes) in encoded.puts.iter() {
             store.insert(*k, bytes.as_slice());
         }
 
         let decoded = decode(encoded.root, |k| store.get(&k).map(|b| Sealed::hashed(k, b)), alloc)
-            .expect("decode compact root");
+            .require("decode compact root");
 
         // All defined cells recover their full 32-byte digests and original `moved_at` generations.
         assert_eq!(decoded.answer.cells.get(&standing_cid), Some(&(standing_digest, Gen(2))));
@@ -4462,7 +4475,7 @@ mod codex_regression_tests {
 
         // Standing read (`moved_at <= row.serial` and not owed) recovers its full 32-byte digest;
         // owed, newer (`moved_at > row.serial`), and absent reads remain `ABSENT`.
-        let decoded_reader = decoded.answer.rows.get(&reader).expect("decoded reader row");
+        let decoded_reader = decoded.answer.rows.get(&reader).require("decoded reader row");
         assert_eq!(decoded_reader.read_of(&standing_cid).0, Some(standing_digest));
         assert_eq!(decoded_reader.read_of(&owed_cid).0, Some(blaze_drive::key::ABSENT));
         assert_eq!(decoded_reader.read_of(&newer_cid).0, Some(blaze_drive::key::ABSENT));
@@ -4611,7 +4624,7 @@ mod codex_regression_tests {
 
         // 1. Serial `encode_compact` reference.
         let mut serial_tasks = TaskTable::new_in(alloc);
-        let serial = encode_compact(&kept, &mut serial_tasks, None, alloc).expect("serial encode_compact");
+        let serial = encode_compact(&kept, &mut serial_tasks, None, alloc).require("serial encode_compact");
         assert!(serial.task_chunks.len() >= 2, "must exercise multi-chunk BEX2 TaskTable");
 
         // 2. Single-worker reversed `encode_compact_par` with CRC callback + causal fan-out checks.
@@ -4641,7 +4654,7 @@ mod codex_regression_tests {
                 out
             },
         )
-        .expect("reversed encode_compact_par");
+        .require("reversed encode_compact_par");
         // Causal proof (Rule 23): sharded edge scans fanned out into `run_parts`, and `BEX2`
         // task chunks fanned out into `run_pages`.
         assert!(
@@ -4686,7 +4699,7 @@ mod codex_regression_tests {
                 out
             },
         )
-        .expect("4-worker interleaved encode_compact_par");
+        .require("4-worker interleaved encode_compact_par");
 
         for (label, par_out) in [("reversed-1w", &par_rev_out), ("shuffled-4w", &par_mt_out)] {
             let par = &par_out.encoded;
@@ -4718,13 +4731,13 @@ mod codex_regression_tests {
         }
         let (decoded, decoded_tasks) =
             decode_compact(par_mt_out.encoded.root, |k| store.get(&k).map(|b| Sealed::hashed(k, b)), alloc)
-                .expect("decode_compact after encode_compact_par");
+                .require("decode_compact after encode_compact_par");
         assert_eq!(decoded_tasks.live_count(), serial_tasks.live_count());
         assert_eq!(decoded_tasks.cell_count(), serial_tasks.cell_count());
         assert!(decoded_tasks.id_of(ghost_reader).is_some(), "ghost reader must be interned");
         assert!(decoded_tasks.cell_no_of(&orphan_read_cid).is_some(), "orphan read cell must be interned");
         let mut re_tasks = TaskTable::new_in(alloc);
-        let reencoded = encode_compact(&decoded, &mut re_tasks, None, alloc).expect("re-encode");
+        let reencoded = encode_compact(&decoded, &mut re_tasks, None, alloc).require("re-encode");
         assert_eq!(reencoded.root, par_mt_out.encoded.root, "round-trip must preserve compact root");
     }
 
@@ -4791,16 +4804,16 @@ mod codex_regression_tests {
             let mut sorted = Vec::from_slice_in(task_names.as_slice(), alloc);
             sorted.sort_unstable();
             let retired = Name::new(Kind::BodyCheck, ContentId::of("nonmono retired", b"r"));
-            let _ = t.intern(retired).expect("intern retired");
+            let _ = t.intern(retired).require("intern retired");
             for &n in sorted.iter().rev().take(16) {
-                let _ = t.intern(n).expect("intern rev");
+                let _ = t.intern(n).require("intern rev");
             }
             let _ = t.tombstone(retired);
             t
         };
 
         let mut t_serial = make_prepopulated();
-        let serial = encode_compact(&kept, &mut t_serial, None, alloc).expect("serial nonmono");
+        let serial = encode_compact(&kept, &mut t_serial, None, alloc).require("serial nonmono");
 
         let mut t_par = make_prepopulated();
         let par = encode_compact_par(
@@ -4824,7 +4837,7 @@ mod codex_regression_tests {
                 out
             },
         )
-        .expect("par nonmono")
+        .require("par nonmono")
         .encoded;
 
         assert_eq!(serial.root, par.root);
@@ -4977,23 +4990,23 @@ mod codex_regression_tests {
         // Encode all 50,000 rows into compact BEP9 + BEX2 at `MOST_BITS` (32,768 content pages,
         // ~1.5 rows/page average).
         let mut tasks = TaskTable::new_in(alloc);
-        let encoded = encode_compact_at_bits(&kept, &mut tasks, MOST_BITS, alloc).expect("encode 50k compact");
+        let encoded = encode_compact_at_bits(&kept, &mut tasks, MOST_BITS, alloc).require("encode 50k compact");
         let mut store: BTreeMap<Key, &[u8], _> = BTreeMap::new_in(alloc);
         for (k, bytes) in encoded.puts.iter() {
             store.insert(*k, bytes.as_slice());
         }
         let root = decode_root_with(
-            Sealed::hashed(encoded.root, store.get(&encoded.root).copied().expect("root bytes")).expect("sealed root"),
+            Sealed::hashed(encoded.root, store.get(&encoded.root).copied().require("root bytes")).require("sealed root"),
             |k| store.get(&k).map(|b| Sealed::hashed(k, b)),
             alloc,
         )
-        .expect("decode root");
+        .require("decode root");
         let decoded_tasks = TaskTable::decode_all(
             &root.task_chunks,
             |k| store.get(&k).map(|b| Sealed::hashed(k, b)),
             alloc,
         )
-        .expect("decode task table");
+        .require("decode task table");
 
         struct CountingStored<'p> {
             root: &'p Root<'p>,
@@ -5024,10 +5037,10 @@ mod codex_regression_tests {
                         count: u32::try_from(shard_idx).unwrap_or(u32::MAX),
                     })?;
                     let shard = shard_lock.get_or_init(|| {
-                        let bytes = self.store.get(&shard_key).copied().expect("shard bytes");
-                        let sealed = Sealed::hashed(shard_key, bytes).expect("radix shard");
+                        let bytes = self.store.get(&shard_key).copied().require("shard bytes");
+                        let sealed = Sealed::hashed(shard_key, bytes).require("radix shard");
                         decode_radix_shard(sealed, u32::try_from(shard_idx).unwrap_or(u32::MAX), self.root.bits, self.alloc)
-                            .expect("decode shard")
+                            .require("decode shard")
                     });
                     shard.keys.get(slot_idx).copied().unwrap_or_default()
                 };
@@ -5039,10 +5052,10 @@ mod codex_regression_tests {
                     count: u32::try_from(index).unwrap_or(u32::MAX),
                 })?;
                 let vp = lock.get_or_init(|| {
-                    let bytes = self.store.get(&page_key).copied().expect("page bytes");
-                    let sealed = Sealed::hashed(page_key, bytes).expect("sealed page");
+                    let bytes = self.store.get(&page_key).copied().require("page bytes");
+                    let sealed = Sealed::hashed(page_key, bytes).require("sealed page");
                     let opened = VerifiedPage::open(sealed, u32::try_from(index).unwrap_or(u32::MAX), self.root.bits)
-                        .expect("open compact page");
+                        .require("open compact page");
                     self.pages_hashed.fetch_add(1, Ordering::Relaxed);
                     self.rows_hashed.fetch_add(opened.row_task_ids().count(), Ordering::Relaxed);
                     blaze_own::Box::new_in(opened, self.alloc)
@@ -5116,7 +5129,7 @@ mod codex_regression_tests {
 
         // 1. Query 10 keys out of 50,000: O(|Q|) pages & rows hashed, NOT 50,000!
         for &(name, cid, expected_out) in queried_rows.iter() {
-            let facts = answer.row_facts(name).expect("row_facts").expect("row exists");
+            let facts = answer.row_facts(name).require("row_facts").require("row exists");
             assert_eq!(facts.out, expected_out);
             // Verify 16-byte prefix fast path AND full 32-byte tail verification on prefix collision.
             let different = ContentId([0xEE; 32]);
@@ -5143,12 +5156,12 @@ mod codex_regression_tests {
         );
 
         // 2. Overlay::saw on a moved cell over compact BEP9 must bypass `read_of_gen` and `header`.
-        let mut overlay = crate::Overlay::new_in(answer, Gen(8), crate::Plant::None, alloc).expect("overlay");
+        let mut overlay = crate::Overlay::new_in(answer, Gen(8), crate::Plant::None, alloc).require("overlay");
         let new_hub_out = ContentId([0xDD; 32]);
         overlay.set_cell(hub_cid, Some(new_hub_out));
         let headers_before = counting.header_calls.load(Ordering::Relaxed);
         for &reader in bloom_reader_names.iter().take(10) {
-            let (saw, compared) = overlay.saw(reader, hub_cid, new_hub_out).expect("saw");
+            let (saw, compared) = overlay.saw(reader, hub_cid, new_hub_out).require("saw");
             assert_eq!(saw, Some(false));
             assert_eq!(
                 compared, 0,
@@ -5169,7 +5182,7 @@ mod codex_regression_tests {
                 crate::CellDelta::masked(hub_cid, 1u128 << 1),
                 bloom_reader_names.as_slice(),
                 &mut woken,
-            ).expect("wake matching readers");
+            ).require("wake matching readers");
         }
         assert_eq!(
             woken.as_slice(),
@@ -5239,7 +5252,7 @@ mod codex_regression_tests {
             |jobs| run_parts_serial(jobs, alloc),
             |jobs| run_whole_serial(jobs, alloc),
         )
-        .expect("v1 radix compact")
+        .require("v1 radix compact")
         .encoded;
         assert!(enc_v1.is_radix());
         assert!(enc_v1.task_puts > 300, "v1 must span >300 live pages across radix shards, got {}", enc_v1.task_puts);
@@ -5250,11 +5263,11 @@ mod codex_regression_tests {
         }
         let get_v1 = |k: Key| store_v1.get(&k).map(|b| Sealed::hashed(k, b.as_slice()));
         let root_v1 = decode_root_with(
-            get_v1(enc_v1.root).expect("v1 root").expect("valid v1 root"),
+            get_v1(enc_v1.root).require("v1 root").require("valid v1 root"),
             get_v1,
             alloc,
         )
-        .expect("decode v1 root");
+        .require("decode v1 root");
 
         // Edit a single row out of 600 and re-encode via whole-answer compact path reusing `tasks_v1`
         // + `get_v1` radix lookup.
@@ -5282,7 +5295,7 @@ mod codex_regression_tests {
             |jobs| run_parts_serial(jobs, alloc),
             |jobs| run_whole_serial(jobs, alloc),
         )
-        .expect("v2 radix compact")
+        .require("v2 radix compact")
         .encoded;
 
         // Without per-page radix dedup, the dirty 256-page shard would rewrite ~100+ unchanged
@@ -5292,7 +5305,7 @@ mod codex_regression_tests {
             "editing 1 row in a 256-page radix shard must put <= 2 pages, got {}",
             enc_v2.task_puts
         );
-        let deltas = enc_v2.page_deltas.as_ref().expect("radix whole encode must report exact page_deltas");
+        let deltas = enc_v2.page_deltas.as_ref().require("radix whole encode must report exact page_deltas");
         assert_eq!(
             deltas.len(),
             usize::try_from(enc_v2.task_puts).unwrap_or(0),
@@ -5312,7 +5325,7 @@ mod codex_regression_tests {
             |jobs| run_parts_serial(jobs, alloc),
             |jobs| run_whole_serial(jobs, alloc),
         )
-        .expect("v2 ref radix compact")
+        .require("v2 ref radix compact")
         .encoded;
         assert_eq!(enc_v2.root, enc_ref.root, "per-page radix dedup must preserve exact root key");
         assert_eq!(enc_v2.page_shards, enc_ref.page_shards, "per-page radix dedup must preserve exact page_shards");

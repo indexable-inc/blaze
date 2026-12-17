@@ -1011,6 +1011,7 @@ impl<C: ExpandCx> ExpandCx for ProcCx<'_, '_, C> {
 
 #[cfg(test)]
 mod exports_tests {
+    use crate::TestValue as _;
     #[test]
     fn exports_distinguishes_loaded_empty_from_missing_or_unregistered() {
         use std::path::PathBuf;
@@ -1023,9 +1024,9 @@ mod exports_tests {
         use crate::record::DirStore;
 
         let heap = blaze_own::testing::heap();
-        let runtime = Runtime::new(heap).expect("runtime");
+        let runtime = Runtime::new(heap).required("runtime");
         let sim_io = bstd::io::Io::sim(1);
-        let sim_root = sim_io.need_fs().expect("sim fs").root();
+        let sim_root = sim_io.need_fs().required("sim fs").root();
         let store = DirStore::expansions(sim_io.spawner(), sim_io.boot().ok(), &sim_root);
         let mut procs = super::ProcMacros::new(super::ProcMacrosOpts { runtime: &runtime, store: &store, limits: Limits::STANDARD, comptime_patch: super::ComptimePatch::Off });
 

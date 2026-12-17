@@ -837,10 +837,15 @@ impl ScriptSandbox {
 
 #[cfg(test)]
 mod tests {
+    use crate::TestValue;
     use blaze_build_script::key::{CMode, RunLimits};
     use crate::vfs::{ROOT_FD, System};
 
-    use super::*;
+    use super::{
+        Arc, ContentId, DepMetadata, DepProducer, DepViewError, DepViews, Errno, GuardedString,
+        GuardedVec, NativeMount, NativeMountError, Open, Refusal, ScriptRoot, ScriptSandbox, Tree,
+        view, view_with_area,
+    };
     use crate::script_sandbox::Script;
 
     const READER_OUT: &str = "/target/debug/build/reader-0000000000000000/out";
@@ -898,14 +903,14 @@ mod tests {
         let mut sandbox = ScriptSandbox::new(reader(DepViews::none(), &[]));
         let from = format!("{READER_OUT}/before");
         let to = format!("{READER_OUT}/after");
-        let fd = sandbox.open(ROOT_FD, from.as_bytes(), CREATE).unwrap().unwrap();
-        sandbox.rename(ROOT_FD, from.as_bytes(), ROOT_FD, to.as_bytes()).unwrap().unwrap();
-        assert_eq!(sandbox.remove(ROOT_FD, to.as_bytes(), false).unwrap(), Err(Errno::NOTSUP));
-        sandbox.seek(fd, 8, 0).unwrap().unwrap();
-        assert_eq!(sandbox.write(fd, b"").unwrap(), Ok(0));
+        let fd = sandbox.open(ROOT_FD, from.as_bytes(), CREATE).required("open output").required("output descriptor");
+        sandbox.rename(ROOT_FD, from.as_bytes(), ROOT_FD, to.as_bytes()).required("rename output").required("renamed output");
+        assert_eq!(sandbox.remove(ROOT_FD, to.as_bytes(), false).required("remove output"), Err(Errno::NOTSUP));
+        sandbox.seek(fd, 8, 0).required("seek past end").required("new offset");
+        assert_eq!(sandbox.write(fd, b"").required("empty write"), Ok(0));
         assert_eq!(sandbox.out_bytes, 0);
-        sandbox.seek(fd, 0, 0).unwrap().unwrap();
-        assert_eq!(sandbox.write(fd, b"bytes").unwrap(), Ok(5));
+        sandbox.seek(fd, 0, 0).required("rewind output").required("start offset");
+        assert_eq!(sandbox.write(fd, b"bytes").required("write output"), Ok(5));
         assert_eq!(read_whole(&mut sandbox, &to), Ok(b"bytes".to_vec()));
         assert_eq!(sandbox.out_bytes, 5);
     }
@@ -930,20 +935,20 @@ mod tests {
     fn member_mount_records_the_served_operation_and_scopes_fetched_reader_to_producer_dir() {
         let dir = std::env::temp_dir().join(format!("blaze-script-member-mount-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir(&dir).unwrap();
-        std::fs::create_dir(dir.join("producer")).unwrap();
-        std::fs::write(dir.join("producer/header.h"), b"header").unwrap();
-        std::fs::write(dir.join("workspace_secret.txt"), b"secret").unwrap();
+        std::fs::create_dir(&dir).required("create workspace");
+        std::fs::create_dir(dir.join("producer")).required("create producer");
+        std::fs::write(dir.join("producer/header.h"), b"header").required("write header");
+        std::fs::write(dir.join("workspace_secret.txt"), b"secret").required("write workspace secret");
         let mut made = producer(b"out");
-        made.tree = Tree::Dir(crate::script_sandbox::RealRoot::resolve(&dir).expect("the fixture's folder resolves"));
-        made.root = ScriptRoot::member("producer").unwrap();
+        made.tree = Tree::Dir(crate::script_sandbox::RealRoot::resolve(&dir).required("the fixture's folder resolves"));
+        made.root = ScriptRoot::member("producer").required("producer root");
         let pairs = [DepMetadata { links: "sys", key: "include", value: "/workspace/producer" }];
         let alloc = blaze_own::testing::heap().alloc();
 
         // A fetched reader (e.g. registry `zstd-safe` depending on `[patch]` `vendor/zstd-sys`)
         // receives a read-only keyed snapshot scoped strictly to the producer's crate directory.
         let fetched = reader(DepViews::none(), &[]);
-        let fetched_viewed = view(&fetched.tree, &[("sys", &made)], &pairs, alloc).unwrap();
+        let fetched_viewed = view(&fetched.tree, &[("sys", &made)], &pairs, alloc).required("fetched dependency view");
         let key_before = fetched_viewed.views.key(ContentId::of("test", b"base"));
         let mut fetched_sandbox = ScriptSandbox::new(reader(fetched_viewed.views, &[]));
         assert_eq!(read_whole(&mut fetched_sandbox, "/deps/sys/producer/header.h"), Ok(b"header".to_vec()));
@@ -952,22 +957,22 @@ mod tests {
         // Writes to the mounted producer dir are refused.
         assert!(fetched_sandbox.open(ROOT_FD, b"/deps/sys/producer/new.h", CREATE).is_err());
         // Editing the producer's header moves the fetched reader's mount key (Rule 21).
-        std::fs::write(dir.join("producer/header.h"), b"header-v2").unwrap();
-        let key_after = view(&fetched.tree, &[("sys", &made)], &pairs, alloc).unwrap().views.key(ContentId::of("test", b"base"));
+        std::fs::write(dir.join("producer/header.h"), b"header-v2").required("update header");
+        let key_after = view(&fetched.tree, &[("sys", &made)], &pairs, alloc).required("updated dependency view").views.key(ContentId::of("test", b"base"));
         assert_ne!(key_before, key_after);
-        std::fs::write(dir.join("producer/header.h"), b"header").unwrap();
+        std::fs::write(dir.join("producer/header.h"), b"header").required("restore header");
 
         // A workspace-root producer (`dir = ""`) is still refused to a fetched reader.
         let mut root_made = made.clone();
-        root_made.root = ScriptRoot::member("").unwrap();
+        root_made.root = ScriptRoot::member("").required("workspace root");
         let root_pairs = [DepMetadata { links: "sys", key: "include", value: "/workspace" }];
         assert!(matches!(view(&fetched.tree, &[("sys", &root_made)], &root_pairs, alloc), Err(DepViewError::OtherWorkspace { .. })));
 
-        let viewed = view(&made.tree, &[("sys", &made)], &pairs, alloc).unwrap();
+        let viewed = view(&made.tree, &[("sys", &made)], &pairs, alloc).required("member dependency view");
         let mut member = reader(viewed.views, &[]);
         let script = Arc::make_mut(&mut member);
         script.tree = made.tree.clone();
-        script.root = ScriptRoot::member("consumer").unwrap();
+        script.root = ScriptRoot::member("consumer").required("consumer root");
         let mut sandbox = ScriptSandbox::new(member);
         assert_eq!(read_whole(&mut sandbox, "/deps/sys/producer/header.h"), Ok(b"header".to_vec()));
         assert_eq!(sandbox.reads[0].subject, "file:producer/header.h");
@@ -975,16 +980,16 @@ mod tests {
         let directory = Open { oflags: 2, ..READ };
         for mount in ["/deps/sys", "/workspace"] {
             let path = format!("{mount}/producer/header.h");
-            assert_eq!(sandbox.open(ROOT_FD, path.as_bytes(), directory).unwrap(), Err(Errno::NOTDIR));
+            assert_eq!(sandbox.open(ROOT_FD, path.as_bytes(), directory).required("open header as directory"), Err(Errno::NOTDIR));
             let path = format!("{mount}/producer/missing");
-            assert_eq!(sandbox.open(ROOT_FD, path.as_bytes(), directory).unwrap(), Err(Errno::NOENT));
+            assert_eq!(sandbox.open(ROOT_FD, path.as_bytes(), directory).required("open missing directory"), Err(Errno::NOENT));
         }
         assert_eq!(sandbox.reads.len(), 3, "both grants resolve to the same checkout observations");
         for (read, expected) in sandbox.reads[1..].iter().zip([Some(super::super::NOT_A_FOLDER), None]) {
             assert_eq!(read.digest, expected);
-            assert_eq!(super::super::answer_now(&made.tree, &read.subject).unwrap(), expected);
+            assert_eq!(super::super::answer_now(&made.tree, &read.subject).required("read recorded subject"), expected);
         }
-        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(dir).required("remove workspace");
     }
 
     #[test]
@@ -1001,7 +1006,7 @@ mod tests {
             let mut script = reader(DepViews::none(), &[]);
             Arc::make_mut(&mut script).env = super::super::owned_env(&env, alloc);
             let mut run = ScriptSandbox::new(script);
-            let (bytes, count) = run.environ().unwrap();
+            let (bytes, count) = run.environ().required("read environment");
             assert_eq!(count, 1 + usize::from(empty)); // NUM_JOBS, and possibly OPTION
             assert_eq!(bytes.split(|&b| b == 0).any(|pair| pair == b"OPTION="), empty);
             key
@@ -1030,7 +1035,7 @@ mod tests {
         let reader_tree = Tree::Mem { files: files(&[("zstd/lib/zstd.h", b"the reader's own zstd.h")]), submodules: Arc::from([]), git: None };
         let viewed = view(&reader_tree, &[("x", &made)], &deps, alloc).unwrap_or_else(|e| panic!("{e}"));
         let trailing = DepProducer { out_dir: format!("{SYS_OUT}/"), ..made.clone() };
-        let same = view(&reader_tree, &[("x", &trailing)], &deps, alloc).expect("OUT_DIR with a trailing slash");
+        let same = view(&reader_tree, &[("x", &trailing)], &deps, alloc).required("OUT_DIR with a trailing slash");
         assert_eq!(same.values.first().map(|v| v.as_str()), Some(include.as_str()));
         let values: Vec<&str> = viewed.values.iter().map(|v| v.as_str()).collect();
         assert_eq!(values, [include.as_str(), "/deps/x/zstd/lib"], "the producer's own mount is renamed for the reader");
@@ -1146,12 +1151,12 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
         let area = std::env::temp_dir().join(format!("blaze-dep-mount-stored-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&area);
-        std::fs::create_dir_all(&area).expect("create file area");
+        std::fs::create_dir_all(&area).required("create file area");
 
         let obj_bytes = b"\x7fELF-fake-object";
         let sha = blaze_sha256::digest(obj_bytes);
         let hex = blaze_hex::Hex(&sha).to_string();
-        std::fs::write(area.join(&hex), obj_bytes).expect("write stored file");
+        std::fs::write(area.join(&hex), obj_bytes).required("write stored file");
 
         let producer = DepProducer {
             tree: Tree::Mem { files: files(&[]), submodules: Arc::from([]), git: None },
@@ -1169,18 +1174,18 @@ mod tests {
         assert!(matches!(view(&reader_tree, &[("zstd", &producer)], &deps, alloc), Err(DepViewError::StoredOut { .. })));
 
         // With file area (`view_with_area`), both inline headers and stored archives are served read-only.
-        let viewed = view_with_area(&reader_tree, Some(&area), &[("zstd", &producer)], &deps, alloc).expect("view_with_area");
+        let viewed = view_with_area(&reader_tree, Some(&area), &[("zstd", &producer)], &deps, alloc).required("view_with_area");
         let env = vec![("DEP_ZSTD_INCLUDE".to_owned(), format!("{OUT}/include"))];
         let mut sandbox = ScriptSandbox::new(reader(viewed.views, &env));
         assert_eq!(read_whole(&mut sandbox, &format!("{OUT}/include/zstd.h")), Ok(b"#define ZSTD 1\n".to_vec()));
         assert_eq!(read_whole(&mut sandbox, &format!("{OUT}/lib/libzstd.a")), Ok(obj_bytes.to_vec()));
-        std::fs::write(area.join(&hex), b"changed").expect("replace stored file");
+        std::fs::write(area.join(&hex), b"changed").required("replace stored file");
         assert!(sandbox.script.deps.lookup_mount(0, "lib/libzstd.a", &reader_tree).is_err());
         #[cfg(unix)]
         {
-            std::fs::remove_file(area.join(&hex)).expect("unlink stored file");
-            std::fs::write(area.join("copy"), obj_bytes).expect("matching content");
-            std::os::unix::fs::symlink("copy", area.join(&hex)).expect("link to matching content");
+            std::fs::remove_file(area.join(&hex)).required("unlink stored file");
+            std::fs::write(area.join("copy"), obj_bytes).required("matching content");
+            std::os::unix::fs::symlink("copy", area.join(&hex)).required("link to matching content");
             assert!(sandbox.script.deps.lookup_mount(0, "lib/libzstd.a", &reader_tree).is_err());
         }
 
@@ -1199,7 +1204,7 @@ mod tests {
             assert!(matches!(DepViews::none().with_native(&[input]), Err(NativeMountError::InvalidName { .. })));
         }
         let input = cef(1, b"");
-        let views = DepViews::none().with_native(&[input]).expect("valid mount");
+        let views = DepViews::none().with_native(&[input]).required("valid mount");
         let tree = Tree::Mem { files: files(&[]), submodules: Arc::from([]), git: None };
         for rel in ["../dir", "/dir", "dir/./file", "dir//file"] {
             assert!(views.lookup_mount(0, rel, &tree).is_err());
@@ -1213,7 +1218,7 @@ mod tests {
         let base = ContentId::of("test", b"base");
         let none = DepViews::none();
         assert_eq!(none.key(base), base, "no mount: the key stands");
-        let views = DepViews::none().with_native(&[cef(1, b"#define CEF 156\n")]).expect("one input");
+        let views = DepViews::none().with_native(&[cef(1, b"#define CEF 156\n")]).required("one input");
         let mut sandbox = ScriptSandbox::new(reader(views.clone(), &[("CEF_PATH".to_owned(), "/native/cef".to_owned())]));
         assert_eq!(read_whole(&mut sandbox, "/native/cef/include/cef_version.h"), Ok(b"#define CEF 156\n".to_vec()));
         assert_eq!(read_whole(&mut sandbox, "/native/cef/include/missing.h"), Err(Errno::NOENT));
@@ -1221,9 +1226,9 @@ mod tests {
         // The reader's own package is still its own, beside the mount.
         assert_eq!(read_whole(&mut sandbox, "/package/zstd/lib/zstd.h"), Ok(b"the reader's own zstd.h".to_vec()));
         // The tree digest moves the key; the same digest is the same key whatever serves it.
-        let other = DepViews::none().with_native(&[cef(2, b"#define CEF 156\n")]).expect("one input");
+        let other = DepViews::none().with_native(&[cef(2, b"#define CEF 156\n")]).required("one input");
         assert_ne!(views.key(base), other.key(base));
-        let same = DepViews::none().with_native(&[cef(1, b"other bytes, same pinned digest\n")]).expect("one input");
+        let same = DepViews::none().with_native(&[cef(1, b"other bytes, same pinned digest\n")]).required("one input");
         assert_eq!(views.key(base), same.key(base), "the key holds the pinned digest, checked when the record was made");
         assert_ne!(views.key(base), base);
         // One name, one place.

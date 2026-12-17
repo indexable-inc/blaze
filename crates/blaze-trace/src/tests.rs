@@ -18,6 +18,22 @@ type Heap = blaze_own::SharedAlloc<'static>;
 type Kept = capture::Kept<Heap>;
 type Captured = capture::Captured<Heap>;
 
+#[track_caller]
+pub(crate) fn ok<T, E: core::fmt::Debug>(result: Result<T, E>) -> T {
+    match result {
+        Ok(value) => value,
+        Err(error) => panic!("unexpected error {error:?}"),
+    }
+}
+
+#[track_caller]
+pub(crate) fn some<T>(option: Option<T>) -> T {
+    match option {
+        Some(value) => value,
+        None => panic!("missing expected value"),
+    }
+}
+
 fn heap() -> Heap {
     blaze_own::testing::heap().shared()
 }
@@ -95,7 +111,7 @@ fn spans_nest_as_the_thread_entered_them() {
     let capture = capture();
     crate::with_thread_sink(capture, nest);
     let records = capture.records();
-    nested(&records).unwrap();
+    ok(nested(&records));
     let id = |name: &str| records.iter().find(|it| it.name == name).map(|it| it.id);
     let parent_of_event = |message: &str| {
         records
@@ -103,9 +119,9 @@ fn spans_nest_as_the_thread_entered_them() {
             .find(|it| it.event && it.field("message").and_then(|kept| kept.text()) == Some(message))
             .and_then(|it| it.parent)
     };
-    assert_eq!(records.iter().find(|it| it.name == "outer").unwrap().parent, None);
-    assert_eq!(records.iter().find(|it| it.name == "inner").unwrap().parent, id("outer"));
-    assert_eq!(records.iter().find(|it| it.name == "root").unwrap().parent, None, "parent: None");
+    assert_eq!(some(records.iter().find(|it| it.name == "outer")).parent, None);
+    assert_eq!(some(records.iter().find(|it| it.name == "inner")).parent, id("outer"));
+    assert_eq!(some(records.iter().find(|it| it.name == "root")).parent, None, "parent: None");
     assert_eq!(parent_of_event("in outer"), id("outer"));
     assert_eq!(parent_of_event("in inner"), id("inner"));
     assert_eq!(parent_of_event("after inner"), id("outer"), "left `inner` as its guard dropped");
@@ -194,7 +210,7 @@ fn every_field_is_given_as_written() {
         crate::warn!(target: "blaze", step = 2u64, "made {} of {krate}", 3);
         crate::debug!(?list);
     });
-    let span = capture.named("fields").unwrap();
+    let span = some(capture.named("fields"));
     assert_fields(
         &span.fields,
         &[
@@ -245,14 +261,12 @@ fn on_thread<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static) -> std::
 fn no_sink_evaluates_no_field() {
     static COUNT: AtomicU64 = AtomicU64::new(0);
     // Nothing in this test binary installs an entry sink.
-    on_thread(|| {
+    ok(on_thread(|| {
         assert!(crate::current().is_none());
         assert!(counted_sites(&COUNT), "no sink: no span");
         assert!(crate::with_thread_sink(&Off, || counted_sites(&COUNT)), "a sink that wants nothing: no span");
         assert_eq!(COUNT.load(Ordering::Relaxed), 0, "no field was evaluated");
-    })
-    .join()
-    .unwrap();
+    }).join());
 }
 
 /// The control of [`no_sink_evaluates_no_field`]: with a sink that wants the sites, each of
@@ -261,12 +275,10 @@ fn no_sink_evaluates_no_field() {
 fn the_oracle_catches_fields_evaluated_for_a_sink() {
     static COUNT: AtomicU64 = AtomicU64::new(0);
     let capture = capture();
-    on_thread(move || {
+    ok(on_thread(move || {
         assert!(!crate::with_thread_sink(capture, || counted_sites(&COUNT)));
         assert_eq!(COUNT.load(Ordering::Relaxed), 4);
-    })
-    .join()
-    .unwrap();
+    }).join());
 }
 
 /// A level's name in any case or its number reads back; `TRACE` is compiled in exactly when
@@ -293,7 +305,7 @@ fn capture_filter_skips_parent_and_field_evaluation() {
     crate::with_thread_sink(cap, || {
         crate::info!(parent: Id::from_u64(evaluated(&count)), value = evaluated(&count));
         let span = crate::warn_span!("kept");
-        let meta = span.metadata().unwrap();
+        let meta = some(span.metadata());
         assert!(crate::enabled(meta).is_some());
         {
             let _guard = record::Callback::begin();
@@ -353,15 +365,14 @@ fn edges_nest(entries: &[record::Entry]) -> Result<(), String> {
 #[test]
 fn the_rings_hold_each_edge_and_field_as_written() {
     let rings: &'static record::Rings =
-        blaze_own::Box::leak_static(blaze_own::Box::new_in(record::Rings::new_in(8, 256, heap()).unwrap(), heap()));
-    crate::install_rings(crate::RingConfig {
+        blaze_own::Box::leak_static(blaze_own::Box::new_in(ok(record::Rings::new_in(8, 256, heap())), heap()));
+    ok(crate::install_rings(crate::RingConfig {
         rings,
         wants: |meta| meta.target() == RING_TARGET,
         clock: record::Clock::Sim(ring_clock),
         limits: crate::TraceLimits::SHIPPED,
-    })
-    .unwrap();
-    on_thread(move || {
+    }));
+    ok(on_thread(move || {
         let outer = crate::info_span!(target: RING_TARGET, "outer");
         let clone = outer.clone();
         let outer = outer.entered();
@@ -369,17 +380,16 @@ fn the_rings_hold_each_edge_and_field_as_written() {
         {
             let _inner = crate::info_span!(target: RING_TARGET, "inner", n = 7u64, name = %"a text").entered();
         }
-        let first = outer.id().unwrap().into_u64();
+        let first = some(outer.id()).into_u64();
         drop(outer);
-        let (lane, from) = record::span_parts(first).unwrap();
+        let (lane, from) = some(record::span_parts(first));
         let mut entries = Vec::new();
-        rings
+        ok(rings
             .drain::<{ record::WORDS }>(crate::ring::Lane(lane), from, |got| match got {
                 crate::ring::Got::Entry { words, .. } => entries.push(record::decode(words)),
                 crate::ring::Got::Lost { from, count } => panic!("entries {from}..+{count} lost in a ring of 256"),
-            })
-            .unwrap();
-        edges_nest(&entries).unwrap();
+            }));
+        ok(edges_nest(&entries));
         assert!(matches!(entries[0], record::Entry::Open { .. }));
         assert!(matches!(entries[1], record::Entry::Enter { span, .. } if span == first));
         let mut names = Vec::new();
@@ -387,7 +397,7 @@ fn the_rings_hold_each_edge_and_field_as_written() {
         let mut text = Vec::new();
         for entry in &entries {
             match *entry {
-                record::Entry::Enter { site, .. } => names.push(record::site(site).unwrap().name()),
+                record::Entry::Enter { site, .. } => names.push(some(record::site(site)).name()),
                 record::Entry::Field { value, .. } => fields.push(value),
                 record::Entry::Text { len, bytes } => text.extend_from_slice(&bytes[..usize::from(len)]),
                 record::Entry::Open { .. } | record::Entry::Exit { .. } => {}
@@ -400,9 +410,7 @@ fn the_rings_hold_each_edge_and_field_as_written() {
         assert_eq!(names, ["outer", "inner"]);
         assert_eq!(fields, [record::Raw::U64(7), record::Raw::Text { kept: 6, cut: 0 }]);
         assert_eq!(text, b"a text");
-    })
-    .join()
-    .unwrap();
+    }).join());
 }
 
 /// The control of [`edges_nest`]: entries whose spans are left in the wrong order, or never,
@@ -426,15 +434,13 @@ fn updates_follow_the_handle_across_threads() {
     let cap = capture();
     let span = crate::with_thread_sink(cap, || crate::info_span!("handoff", field = Empty));
     let other = span.clone();
-    on_thread(move || {
+    ok(on_thread(move || {
         other.record("field", 1u64);
-    })
-    .join()
-    .unwrap();
-    assert!(cap.named("handoff").unwrap().end.is_none());
+    }).join());
+    assert!(some(cap.named("handoff")).end.is_none());
     span.record("field", 2u64);
     drop(span);
-    let kept = cap.named("handoff").unwrap();
+    let kept = some(cap.named("handoff"));
     assert_fields(&kept.fields, &[("field", Kept::U64(2))], "last writer wins");
     assert!(kept.end.is_some());
 }
@@ -456,8 +462,8 @@ fn recursive_formatting_is_bounded_and_reports_failure() {
     });
     let records = cap.records();
     assert_eq!(records.len(), 2);
-    assert_eq!(records[0].field("bad").unwrap().text(), Some("partial<format error>"));
-    assert_eq!(records[1].field("message").unwrap().text(), Some("after"));
+    assert_eq!(some(records[0].field("bad")).text(), Some("partial<format error>"));
+    assert_eq!(some(records[1].field("message")).text(), Some("after"));
 }
 
 /// Multi-threaded lock-free capture test: 8 concurrent threads open, enter, record, clone,
@@ -499,7 +505,7 @@ fn per_thread_lock_free_buffers_merge_concurrent_threads_without_loss() {
         with alloc = cx { handles.push(handle) };
     }
     while let Some(h) = handles.pop() {
-        h.join().expect("trace worker");
+        ok(h.join());
     }
 
     let records = cap.records();

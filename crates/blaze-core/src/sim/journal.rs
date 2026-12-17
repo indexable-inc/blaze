@@ -508,14 +508,14 @@ impl Disk {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Cursor, DirName, FileName, Journal, Journaled, Lost, RootPlant, Stamp};
     use crate::{
         Completion, Done, Driver, Effect, Names, Tag,
         sim::{Faults, Sim},
     };
 
     fn name(it: &str) -> FileName {
-        FileName::new(it).unwrap()
+        crate::some(FileName::new(it))
     }
 
     fn stamp(sim: &mut Sim, it: &str) -> Stamp {
@@ -599,9 +599,9 @@ mod tests {
         let src = stamp(&mut sim, "src");
         assert_eq!(done[0].done, Done::Stamped(vec![b, Stamp::GONE, src]));
         let mut listed = crate::ListingBuilder::new(name("src"));
-        listed.push(b"a", empty).unwrap();
-        listed.push(b"b.rs", b).unwrap();
-        assert_eq!(done[1].done, Done::Entries(Box::new(listed.finish().unwrap())));
+        crate::ok(listed.push(b"a", empty));
+        crate::ok(listed.push(b"b.rs", b));
+        assert_eq!(done[1].done, Done::Entries(Box::new(crate::ok(listed.finish()))));
     }
 
     #[test]
@@ -628,11 +628,11 @@ mod tests {
                 }
                 assert!(!files.iter().any(|it| it.starts_with("other")), "{files:?}");
                 assert!(told.iter().all(|it| it.lost.is_empty() && it.whole.is_none()));
-                let last = told.last().unwrap().cursor;
+                let last = crate::some(told.last()).cursor;
                 assert!(journal(&mut sim, last).iter().all(|it| it.files.is_empty()));
                 sim.lose_changes(&name("src/new"), Lost::Rescan);
                 let rescan = journal(&mut sim, last);
-                assert_eq!(rescan.last().unwrap().lost, [(name("src/new"), Lost::Rescan)]);
+                assert_eq!(crate::some(rescan.last()).lost, [(name("src/new"), Lost::Rescan)]);
                 sim.truncate_journal();
                 assert_eq!(journal(&mut sim, last)[0].whole, Some(Lost::Truncated));
                 sim.reset_journal();
@@ -680,7 +680,7 @@ mod tests {
                 model.insert(file, 0);
             }
         }
-        let place = journal_of(&mut sim, DirName::Root, Cursor::None).last().expect("a first batch").cursor;
+        let place = crate::some(journal_of(&mut sim, DirName::Root, Cursor::None).last()).cursor;
         let before = model.clone();
         let pick = |why: &'static str| ROOT_FILES[tape.index(ROOT_FILES.len(), why)];
         for step in 1..=tape.below(9, "the history's length").to_le_bytes()[0] {

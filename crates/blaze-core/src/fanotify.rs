@@ -1107,19 +1107,33 @@ fn named(error: &io::Error, what: &str) -> io::Error {
 #[cfg(test)]
 mod tests {
     use std::{
+        alloc::Global,
         collections::{BTreeMap, BTreeSet},
+        io,
+        os::{fd::OwnedFd, unix::ffi::OsStrExt as _},
+        path::Path,
         time::Duration,
     };
 
-    use super::*;
-    use crate::wait::Clock as _;
+    use blaze_sys::{Errno, Fd, Path as SysPath, linux};
+
+    use super::{
+        CLOSE_WRITE, CREATE, DELETE, Dirs, Fanotify, INFO_DFID_NAME, Key, Kind, METADATA, MODIFY,
+        MOVED_TO, ONDIR, PLANT, Plant, Q_OVERFLOW, Record, Room, classify, is_under_bytes,
+        mount_points, parse,
+    };
+    use crate::{
+        Done, FileName,
+        ok, some,
+        wait::Clock as _,
+    };
 
     fn event(mask: u64, info: &[u8]) -> Vec<u8> {
         let len = METADATA + info.len();
         let mut bytes = Vec::new();
-        bytes.extend_from_slice(&u32::try_from(len).unwrap().to_ne_bytes());
+        bytes.extend_from_slice(&ok(u32::try_from(len)).to_ne_bytes());
         bytes.extend_from_slice(&[3, 0]);
-        bytes.extend_from_slice(&u16::try_from(METADATA).unwrap().to_ne_bytes());
+        bytes.extend_from_slice(&ok(u16::try_from(METADATA)).to_ne_bytes());
         bytes.extend_from_slice(&mask.to_ne_bytes());
         bytes.extend_from_slice(&(-1i32).to_ne_bytes());
         bytes.extend_from_slice(&42i32.to_ne_bytes());
@@ -1129,7 +1143,7 @@ mod tests {
 
     fn dfid_name(fsid: [u8; 8], kind: i32, handle: &[u8], name: &[u8]) -> Vec<u8> {
         let mut body = fsid.to_vec();
-        body.extend_from_slice(&u32::try_from(handle.len()).unwrap().to_ne_bytes());
+        body.extend_from_slice(&ok(u32::try_from(handle.len())).to_ne_bytes());
         body.extend_from_slice(&kind.to_ne_bytes());
         body.extend_from_slice(handle);
         body.extend_from_slice(name);
@@ -1138,7 +1152,7 @@ mod tests {
             body.push(0);
         }
         let mut info = vec![INFO_DFID_NAME, 0];
-        info.extend_from_slice(&u16::try_from(body.len() + 4).unwrap().to_ne_bytes());
+        info.extend_from_slice(&ok(u16::try_from(body.len() + 4)).to_ne_bytes());
         info.extend_from_slice(&body);
         info
     }
@@ -1203,11 +1217,11 @@ mod tests {
     fn dirs_agree_with_a_map_of_owned_keys() {
         for seed in 0..32 {
             let mut rng = crate::sim::Rng::new(seed);
-            let mut ours: Dirs<u64> = Dirs::new(64).unwrap();
+            let mut ours: Dirs<u64> = ok(Dirs::new(64));
             let mut theirs: BTreeMap<Vec<u8>, (u64, String)> = BTreeMap::new();
             for step in 0..4_000u64 {
-                let handle = [u8::try_from(rng.below(8)).unwrap(), u8::try_from(rng.below(8)).unwrap()];
-                let key = Key::of(&[u8::try_from(seed).unwrap(); 8], 1, &handle[..1 + rng.index(2)]);
+                let handle = [ok(u8::try_from(rng.below(8))), ok(u8::try_from(rng.below(8)))];
+                let key = Key::of(&[ok(u8::try_from(seed)); 8], 1, &handle[..1 + rng.index(2)]);
                 match rng.below(3) {
                     0 => {
                         ours.remove(key.bytes());
@@ -1215,7 +1229,7 @@ mod tests {
                     }
                     _ => {
                         let name = format!("d/{step}{}", "n".repeat(rng.index(30)));
-                        ours.insert(key.bytes(), step, &name).unwrap();
+                        ok(ours.insert(key.bytes(), step, &name));
                         theirs.insert(key.bytes().to_vec(), (step, name));
                     }
                 }
@@ -1228,11 +1242,11 @@ mod tests {
             for (key, (at, name)) in &theirs {
                 assert_eq!(ours.get(key), Some((*at, name.as_str())));
             }
-            let key = Key::of(&[u8::try_from(seed).unwrap(); 8], 1, &[0]);
+            let key = Key::of(&[ok(u8::try_from(seed)); 8], 1, &[0]);
             // Grows the squeeze's list to every entry kept, as a warm table's is.
             ours.squeeze();
             blaze_alloc_count::assert_at_most(0, "a warm insert, lookup and removal", || {
-                ours.insert(key.bytes(), 1, "d/warm").unwrap();
+                ok(ours.insert(key.bytes(), 1, "d/warm"));
                 assert_eq!(ours.get(key.bytes()), Some((1, "d/warm")));
                 ours.remove(key.bytes());
                 assert_eq!(ours.get(key.bytes()), None);
@@ -1247,16 +1261,16 @@ mod tests {
     #[test]
     fn known_places_answer_until_a_directory_moves() {
         let root = crate::temp::TempDir::for_test("blaze-fanotify-seen-");
-        let fd = OwnedFd::from(std::fs::File::open(root.path()).unwrap());
-        let mut room = Room::new().unwrap();
+        let fd = OwnedFd::from(ok(std::fs::File::open(root.path())));
+        let mut room = ok(Room::new());
         room.root = root.path().to_path_buf();
         room.dir.push_str("src");
         let mut watch = Fanotify { fd, room };
         let fsid = [3; 8];
         let (under, beside, top) = ([1; 8], [2; 8], [4; 8]);
-        watch.room.seen.insert(Key::of(&fsid, 1, &under).bytes(), Kind::Under, "src/a").unwrap();
-        watch.room.seen.insert(Key::of(&fsid, 1, &beside).bytes(), Kind::Outside, "").unwrap();
-        watch.room.seen.insert(Key::of(&fsid, 1, &top).bytes(), Kind::Above, "").unwrap();
+        ok(watch.room.seen.insert(Key::of(&fsid, 1, &under).bytes(), Kind::Under, "src/a"));
+        ok(watch.room.seen.insert(Key::of(&fsid, 1, &beside).bytes(), Kind::Outside, ""));
+        ok(watch.room.seen.insert(Key::of(&fsid, 1, &top).bytes(), Kind::Above, ""));
         let mut bytes = event(CREATE, &dfid_name(fsid, 1, &under, b"x.rs"));
         bytes.extend(event(MODIFY, &dfid_name(fsid, 1, &under, b"x.rs")));
         bytes.extend(event(CLOSE_WRITE, &dfid_name(fsid, 1, &beside, b"out.o")));
@@ -1274,7 +1288,7 @@ mod tests {
             Some((Kind::Outside, ""))
         );
         drop(watch);
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     #[test]
@@ -1303,11 +1317,10 @@ mod tests {
             39 22 0:34 / /root/odd\\9 rw - tmpfs tmpfs rw\n";
         let mut point = Vec::new_in(Global);
         let mut points = Vec::new_in(Global);
-        mount_points(fixture, &mut point, |it| {
-            points.push(String::from_utf8(it.to_vec()).unwrap());
+        ok(mount_points(fixture, &mut point, |it| {
+            points.push(ok(String::from_utf8(it.to_vec())));
             Ok(())
-        })
-        .unwrap();
+        }));
         assert_eq!(
             points,
             ["/", "/root/my tree", "/root/my tree/sub\ttab\\x", "/root/my treeish", "/root/odd\\9"]
@@ -1344,9 +1357,12 @@ mod tests {
         let deadline = crate::wait::Deadline::after(clock.now(), Duration::from_secs(10));
         while !heard.contains(until) && !deadline.passed(clock.now()) {
             let mut fds = [linux::PollFd::new(Fd::new(watch.raw()), linux::PollEvents::IN)];
-            let waited =
-                crate::wait::readable("a test's fanotify events", &mut fds, Some(deadline), &clock)
-                    .unwrap();
+            let waited = ok(crate::wait::readable(
+                "a test's fanotify events",
+                &mut fds,
+                Some(deadline),
+                &clock,
+            ));
             if matches!(waited, crate::wait::Waited::Deadline) {
                 break;
             }
@@ -1373,22 +1389,22 @@ mod tests {
         fn heard(plant: Plant) -> Option<bool> {
             let root = crate::temp::TempDir::for_test("blaze-fanotify-rm-");
             for file in ["src/a/b/c/one.rs", "src/a/b/d/two.rs", "src/a/e/three.rs"] {
-                std::fs::create_dir_all(root.join(file).parent().unwrap()).unwrap();
-                std::fs::write(root.join(file), b"fn f() {}").unwrap();
+                ok(std::fs::create_dir_all(some(root.join(file).parent())));
+                ok(std::fs::write(root.join(file), b"fn f() {}"));
             }
-            let src = FileName::new("src").unwrap();
+            let src = some(FileName::new("src"));
             let mut watch = privileged(&root, &src)?;
             assert_eq!(watch.room.seen.len(), 0, "the start learned a place under the watch");
-            std::fs::remove_dir_all(root.join("src/a")).unwrap();
-            let marker = FileName::new("src/marker.rs").unwrap();
-            std::fs::write(root.join(marker.as_str()), b"").unwrap();
+            ok(std::fs::remove_dir_all(root.join("src/a")));
+            let marker = some(FileName::new("src/marker.rs"));
+            ok(std::fs::write(root.join(marker.as_str()), b""));
             PLANT.set(plant);
             let heard = listen(&mut watch, &marker);
             PLANT.set(Plant::None);
             assert!(heard.iter().all(|it| it.is_under(&src)), "{heard:?}");
             drop(watch);
-            std::fs::remove_dir_all(root).unwrap();
-            Some(heard.contains(&FileName::new("src/a").unwrap()))
+            ok(std::fs::remove_dir_all(root));
+            Some(heard.contains(&some(FileName::new("src/a"))))
         }
         let Some(told) = heard(Plant::None) else { return };
         assert!(told, "the removal of src/a was not told");
@@ -1402,8 +1418,8 @@ mod tests {
     fn a_change_on_a_submount_below_the_watched_directory_is_heard() {
         fn heard(plant: Plant) -> Option<bool> {
             let root = crate::temp::TempDir::for_test("blaze-fanotify-mount-");
-            std::fs::create_dir_all(root.join("src/sub")).unwrap();
-            let sub = std::ffi::CString::new(root.join("src/sub").as_os_str().as_bytes()).unwrap();
+            ok(std::fs::create_dir_all(root.join("src/sub")));
+            let sub = ok(std::ffi::CString::new(root.join("src/sub").as_os_str().as_bytes()));
             let tmpfs = SysPath::new(c"tmpfs");
             if let Err(error) = linux::task::mount(
                 Some(tmpfs),
@@ -1416,7 +1432,7 @@ mod tests {
                 eprintln!("skipped: mounting a tmpfs: {error}");
                 return None;
             }
-            let src = FileName::new("src").unwrap();
+            let src = some(FileName::new("src"));
             PLANT.set(plant);
             let watch = Fanotify::new(&root, &src, true, None);
             PLANT.set(Plant::None);
@@ -1442,14 +1458,14 @@ mod tests {
                     }
                 }
             };
-            std::fs::write(root.join("src/sub/lib.rs"), b"fn f() {}").unwrap();
-            let marker = FileName::new("src/marker.rs").unwrap();
-            std::fs::write(root.join(marker.as_str()), b"").unwrap();
+            ok(std::fs::write(root.join("src/sub/lib.rs"), b"fn f() {}"));
+            let marker = some(FileName::new("src/marker.rs"));
+            ok(std::fs::write(root.join(marker.as_str()), b""));
             let heard = listen(&mut watch, &marker);
             drop(watch);
             unmount();
-            std::fs::remove_dir_all(root).unwrap();
-            Some(heard.contains(&FileName::new("src/sub/lib.rs").unwrap()))
+            ok(std::fs::remove_dir_all(root));
+            Some(heard.contains(&some(FileName::new("src/sub/lib.rs"))))
         }
         let Some(told) = heard(Plant::None) else { return };
         assert!(told, "the change on the submount was not heard");
@@ -1469,10 +1485,10 @@ mod tests {
         let root = crate::temp::TempDir::for_test("blaze-fanotify-big-");
         for a in 0..100 {
             for b in 0..1000 {
-                std::fs::create_dir_all(root.join(format!("src/d{a}/e{b}"))).unwrap();
+                ok(std::fs::create_dir_all(root.join(format!("src/d{a}/e{b}"))));
             }
         }
-        let src = FileName::new("src").unwrap();
+        let src = some(FileName::new("src"));
         let begun = std::time::Instant::now();
         let Some(watch) = privileged(&root, &src) else { return };
         let took = begun.elapsed();
@@ -1482,11 +1498,11 @@ mod tests {
         assert!(watch.room.known.len() <= 2 && watch.room.seen.len() == 0);
         let room = watch.end();
         PLANT.set(Plant::WalksAtStart);
-        let walked = Fanotify::new(&root, &src, true, Some(room)).unwrap();
+        let walked = ok(Fanotify::new(&root, &src, true, Some(room)));
         PLANT.set(Plant::None);
         assert!(walked.room.calls > MOST, "the control was not caught: {}", walked.room.calls);
         drop(walked);
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     /// Where the process may: a file made under the watched directory, in a directory made
@@ -1495,8 +1511,8 @@ mod tests {
     #[test]
     fn hears_what_is_under_the_watched_directory_only() {
         let root = crate::temp::TempDir::for_test("blaze-fanotify-");
-        std::fs::create_dir_all(root.join("src")).unwrap();
-        let src = FileName::new("src").unwrap();
+        ok(std::fs::create_dir_all(root.join("src")));
+        let src = some(FileName::new("src"));
         let mut room = None;
         for round in 0..2 {
             let mut watch = match Fanotify::new(&root, &src, true, room.take()) {
@@ -1510,15 +1526,15 @@ mod tests {
                 Err(error) => panic!("{error}"),
             };
             let deep = format!("src/deep{round}");
-            std::fs::create_dir_all(root.join(&deep)).unwrap();
-            std::fs::write(root.join(&deep).join("lib.rs"), b"fn f() {}").unwrap();
-            std::fs::write(root.join("outside"), b"not watched").unwrap();
-            let want = FileName::new(&format!("{deep}/lib.rs")).unwrap();
+            ok(std::fs::create_dir_all(root.join(&deep)));
+            ok(std::fs::write(root.join(&deep).join("lib.rs"), b"fn f() {}"));
+            ok(std::fs::write(root.join("outside"), b"not watched"));
+            let want = some(FileName::new(&format!("{deep}/lib.rs")));
             let heard = listen(&mut watch, &want);
-            assert!(heard.contains(&FileName::new(&deep).unwrap()), "{heard:?}");
+            assert!(heard.contains(&some(FileName::new(&deep))), "{heard:?}");
             assert!(heard.iter().all(|it| it.is_under(&src)), "{heard:?}");
             room = Some(watch.end());
         }
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 }

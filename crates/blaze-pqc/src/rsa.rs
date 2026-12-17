@@ -917,14 +917,17 @@ fn encode_rsa_pub_der(n_bytes: &[u8], e_bytes: &[u8], out: &mut [u8]) -> Option<
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        RsaHash, RsaSigningKey, read_der_tlv, read_der_uint_bytes, rsa_verify_pkcs1v15,
+        rsa_verify_pss,
+    };
 
     #[test]
     fn rsa_rejects_inconsistent_private_components() {
         let key = include_bytes!("../tests/testdata/rsa2048.pkcs1.der");
-        let (mut rest, _) = read_der_tlv::<3>(key, 0x30).expect("sequence");
+        let (mut rest, _) = crate::some(read_der_tlv::<3>(key, 0x30), "sequence");
         for field in 0..9 {
-            let (_, tail) = read_der_uint_bytes::<3>(rest).expect("integer");
+            let (_, tail) = crate::some(read_der_uint_bytes::<3>(rest), "integer");
             if field >= 3 {
                 // Flip a non-parity bit while preserving the DER length and sign.
                 let mut changed = *key;
@@ -981,20 +984,20 @@ mod tests {
         ));
 
         // 2. Parse both PKCS#8 and PKCS#1 private keys and verify round-trip signing matches OpenSSL PKCS#1 v1.5 byte-for-byte.
-        let sk1 = RsaSigningKey::from_pkcs8_der(pkcs8).expect("parse rsa2048 pkcs8");
-        let sk2 = RsaSigningKey::from_pkcs1_der(pkcs1).expect("parse rsa2048 pkcs1");
+        let sk1 = crate::ok(RsaSigningKey::from_pkcs8_der(pkcs8), "parse rsa2048 pkcs8");
+        let sk2 = crate::ok(RsaSigningKey::from_pkcs1_der(pkcs1), "parse rsa2048 pkcs1");
         assert_eq!(sk1.modulus_len(), 256);
         assert_eq!(sk1.public_key_pkcs1_der(), pub_expected);
         assert_eq!(sk2.public_key_pkcs1_der(), pub_expected);
 
         let mut sig = [0u8; 256];
-        let len = sk1.sign_pkcs1v15(RsaHash::Sha256, oracle_msg, &mut sig).expect("sign pkcs1");
+        let len = crate::ok(sk1.sign_pkcs1v15(RsaHash::Sha256, oracle_msg, &mut sig), "sign pkcs1");
         assert_eq!(len, 256);
         assert_eq!(&sig[..], include_bytes!("../tests/testdata/sig_pkcs1_sha256.bin"));
 
         for hash in [RsaHash::Sha256, RsaHash::Sha384, RsaHash::Sha512] {
             let msg = b"blaze pure-rust RSA-2048 round-trip";
-            let len = sk1.sign_pkcs1v15(hash, msg, &mut sig).expect("sign pkcs1v15");
+            let len = crate::ok(sk1.sign_pkcs1v15(hash, msg, &mut sig), "sign pkcs1v15");
             assert_eq!(len, 256);
             assert!(rsa_verify_pkcs1v15(pub_expected, hash, msg, &sig));
             assert!(!rsa_verify_pkcs1v15(pub_expected, hash, b"tampered", &sig));
@@ -1004,7 +1007,7 @@ mod tests {
 
             let salt = [0x42u8; 64];
             let salt_slice = &salt[..hash.digest_len()];
-            let pss_len = sk1.sign_pss(hash, msg, salt_slice, &mut sig).expect("sign pss");
+            let pss_len = crate::ok(sk1.sign_pss(hash, msg, salt_slice, &mut sig), "sign pss");
             assert_eq!(pss_len, 256);
             assert!(rsa_verify_pss(pub_expected, hash, msg, &sig));
             assert!(!rsa_verify_pss(pub_expected, hash, b"tampered", &sig));
@@ -1026,11 +1029,12 @@ mod tests {
             include_bytes!("../tests/testdata/rsa4096_pss_sha384.bin"),
         ));
 
-        let sk = RsaSigningKey::from_pkcs8_der(pkcs8).expect("parse rsa4096 pkcs8");
+        let sk = crate::ok(RsaSigningKey::from_pkcs8_der(pkcs8), "parse rsa4096 pkcs8");
         assert_eq!(sk.modulus_len(), 512);
         assert_eq!(sk.public_key_pkcs1_der(), pub_der);
         let mut sig = [0u8; 512];
-        let len = sk.sign_pss(RsaHash::Sha384, b"rsa-4096 tls 1.3", &[0x11u8; 48], &mut sig).expect("sign");
+        let len =
+            crate::ok(sk.sign_pss(RsaHash::Sha384, b"rsa-4096 tls 1.3", &[0x11u8; 48], &mut sig), "sign");
         assert_eq!(len, 512);
         assert!(rsa_verify_pss(pub_der, RsaHash::Sha384, b"rsa-4096 tls 1.3", &sig));
 
@@ -1042,7 +1046,7 @@ mod tests {
         sig[511] ^= 1;
         assert!(!rsa_verify_pss(pub_der, RsaHash::Sha384, msg, &sig));
 
-        let len = sk.sign_pkcs1v15(RsaHash::Sha384, msg, &mut extended).expect("sign v1.5");
+        let len = crate::ok(sk.sign_pkcs1v15(RsaHash::Sha384, msg, &mut extended), "sign v1.5");
         assert_eq!(len, 512);
         assert!(rsa_verify_pkcs1v15(pub_der, RsaHash::Sha384, msg, &extended[..512]));
         assert!(!rsa_verify_pkcs1v15(pub_der, RsaHash::Sha384, msg, &extended));

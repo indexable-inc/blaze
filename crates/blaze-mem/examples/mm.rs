@@ -20,7 +20,10 @@ use core::{
     sync::atomic::{AtomicU64, AtomicUsize, Ordering},
 };
 // A measuring driver: the machine's threads, a barrier and the wall clock are what it measures.
-use std::{sync::Barrier, time::Instant};
+use std::{
+    sync::Barrier,
+    time::{Duration, Instant},
+};
 
 use blaze_mem::{Region, Tag, frame, syscalls};
 
@@ -44,17 +47,22 @@ const SPAN_BYTES: usize = 4 << 20;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn rusage() -> Result<(f64, f64, i64), String> {
+    let seconds = |sec: i64, usec: i64| -> Result<f64, String> {
+        let sec = u64::try_from(sec).map_err(|err| format!("getrusage seconds: {err}"))?;
+        let usec = u64::try_from(usec).map_err(|err| format!("getrusage microseconds: {err}"))?;
+        Ok((Duration::from_secs(sec) + Duration::from_micros(usec)).as_secs_f64())
+    };
     let usage = blaze_sys::posix::thread::process_rusage().map_err(|err| format!("getrusage: {err:?}"))?;
     #[cfg(target_os = "linux")]
     let (user, system, faults) = (
-        usage.user[0] as f64 + usage.user[1] as f64 / 1e6,
-        usage.system[0] as f64 + usage.system[1] as f64 / 1e6,
+        seconds(usage.user[0], usage.user[1])?,
+        seconds(usage.system[0], usage.system[1])?,
         usage.rest[3],
     );
     #[cfg(target_os = "macos")]
     let (user, system, faults) = (
-        usage.user.sec as f64 + usage.user.usec as f64 / 1e6,
-        usage.system.sec as f64 + usage.system.usec as f64 / 1e6,
+        seconds(usage.user.sec, i64::from(usage.user.usec))?,
+        seconds(usage.system.sec, i64::from(usage.system.usec))?,
         usage.minflt,
     );
     Ok((user, system, faults))
@@ -76,6 +84,8 @@ fn main() -> Result<(), String> {
     let next_node = AtomicUsize::new(0);
     let heap_top = AtomicUsize::new(0);
     let checksum = AtomicU64::new(0);
+    let piece = Layout::from_size_align(256, 8).map_err(|err| format!("piece layout: {err}"))?;
+    let big = Layout::from_size_align(SPAN_BYTES, 64).map_err(|err| format!("span layout: {err}"))?;
     let start = Barrier::new(threads + 1);
     let calls_before = syscalls::snapshot();
     let (user_before, sys_before, faults_before) = rusage()?;
@@ -88,23 +98,28 @@ fn main() -> Result<(), String> {
                 let mut sum = 0u64;
                 for i in 0..NODES_PER_THREAD {
                     let node = next_node.fetch_add(1, Ordering::Relaxed);
-                    nodes.ensure((node + 1) * NODE_BYTES).expect("the column grows");
+                    if let Err(err) = nodes.ensure((node + 1) * NODE_BYTES) {
+                        panic!("grow node column: {err:?}");
+                    }
                     let key = nodes.at(node * NODE_BYTES).cast::<AtomicU64>();
+                    let Ok(node) = u64::try_from(node) else { panic!("node index exceeds u64") };
                     // SAFETY: ensure committed this fresh zero-filled slot. The page base and
                     // 16-byte stride align it, and fetch_add assigns it to this worker alone.
-                    unsafe { key.as_ref() }.store(node as u64 + 1, Ordering::Relaxed);
+                    unsafe { key.as_ref() }.store(node + 1, Ordering::Relaxed);
                     if i % ROW_EVERY == 0 {
                         let at = heap_top.fetch_add(ROW_PAGE, Ordering::Relaxed);
-                        heap.ensure(at + ROW_PAGE).expect("the heap grows");
+                        if let Err(err) = heap.ensure(at + ROW_PAGE) {
+                            panic!("grow row heap: {err:?}");
+                        }
                         let row = heap.at(at).cast::<AtomicU64>();
+                        let Ok(index) = u64::try_from(i) else { panic!("row index exceeds u64") };
                         // SAFETY: ensure committed this fresh zero-filled row. Its 512-byte
                         // stride keeps the slot aligned for AtomicU64 and fetch_add gives sole access.
-                        unsafe { row.as_ref() }.store(i as u64, Ordering::Relaxed);
+                        unsafe { row.as_ref() }.store(index, Ordering::Relaxed);
                     }
                     if i % TASK_EVERY == 0 {
                         let span = (i / TASK_EVERY) % SPAN_EVERY == 0;
                         sum += frame::task(Tag::Other, |frame| {
-                            let piece = Layout::from_size_align(256, 8).expect("a layout");
                             let mut got = 0u64;
                             for _ in 0..TASK_BYTES / 256 {
                                 let ptr = frame.alloc_layout(piece);
@@ -113,7 +128,6 @@ fn main() -> Result<(), String> {
                                 got += 1;
                             }
                             if span {
-                                let big = Layout::from_size_align(SPAN_BYTES, 64).expect("a layout");
                                 let ptr = frame.alloc_layout(big);
                                 for page in (0..SPAN_BYTES).step_by(4096) {
                                     // SAFETY: page is within the task's unique live SPAN_BYTES allocation.
@@ -159,8 +173,8 @@ fn main() -> Result<(), String> {
             "{:<28} {:>10} {:>12.1} {:>12.3}",
             kind.name(),
             count,
-            after.ns.wrapping_sub(before.ns) as f64 / 1e6,
-            after.max_ns as f64 / 1e6,
+            Duration::from_nanos(after.ns.wrapping_sub(before.ns)).as_secs_f64() * 1e3,
+            Duration::from_nanos(after.max_ns).as_secs_f64() * 1e3,
         );
     }
     Ok(())

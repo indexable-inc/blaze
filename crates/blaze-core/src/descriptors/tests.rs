@@ -75,12 +75,12 @@ mod drawn {
     }
 
     fn key(at: usize, cache: Cache, access: Access) -> Key {
-        (FileName::new(NAMES[at]).expect("a test name is valid"), cache, access)
+        (crate::some(FileName::new(NAMES[at])), cache, access)
     }
 
     /// The forgets of each name ended so far, by [`NAMES`] index.
     fn forgotten_of(forgotten: &[u64; NAMES.len()], key: &Key) -> u64 {
-        forgotten[NAMES.iter().position(|it| *it == key.0.as_str()).expect("a test name")]
+        forgotten[crate::some(NAMES.iter().position(|it| *it == key.0.as_str()))]
     }
 
     /// The invariant, read after every step.
@@ -189,10 +189,10 @@ mod drawn {
                         }
                     }
                     _ => {
-                        let name = FileName::new(FORGETS[tape.index(FORGETS.len(), "what a forget names")]).expect("a test name is valid");
+                        let name = crate::some(FileName::new(FORGETS[tape.index(FORGETS.len(), "what a forget names")]));
                         table.forget(&name);
                         for (at, it) in NAMES.iter().enumerate() {
-                            if FileName::new(it).expect("a test name is valid").is_under(&name) {
+                            if crate::some(FileName::new(it)).is_under(&name) {
                                 forgotten[at] += 1;
                             }
                         }
@@ -284,8 +284,8 @@ mod threads {
                         rng ^= rng << 13;
                         rng ^= rng >> 7;
                         rng ^= rng << 17;
-                        let index = rng % u64::try_from(NAMES.len()).unwrap();
-                        let name = FileName::new(NAMES[usize::try_from(index).unwrap()]).unwrap();
+                        let index = rng % crate::ok(u64::try_from(NAMES.len()));
+                        let name = crate::some(FileName::new(NAMES[crate::ok(usize::try_from(index))]));
                         match (rng >> 8) % 8 {
                             0 => table.forget(&name),
                             1 | 2 => drop(holds.pop()),
@@ -313,7 +313,7 @@ mod threads {
             })
             .collect();
         for thread in threads {
-            thread.join().unwrap();
+            crate::ok(thread.join());
         }
         assert!(table.len() <= 3);
         assert_eq!(open.load(Ordering::Relaxed), table.len(), "every descriptor still open is a kept one");

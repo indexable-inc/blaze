@@ -12,6 +12,7 @@
 //! Prints `no_package_walk_writes_its_own_rule: N files scanned, 0 uses`.
 //! Control: the same scan over a planted line finds it.
 
+use crate::tests::Required;
 use std::string::{String, ToString};
 use std::vec::Vec;
 
@@ -62,8 +63,8 @@ fn uses(file: &str, text: &str, out: &mut Vec<(String, usize)>) {
 /// Every `.rs` file under `dirs`, as `(path, text)`.
 fn sources(mut work: Vec<std::path::PathBuf>, out: &mut Vec<(String, String)>) {
     while let Some(d) = work.pop() {
-        for entry in std::fs::read_dir(&d).expect("a source folder is readable") {
-            let p = entry.expect("a directory entry").path();
+        for entry in std::fs::read_dir(&d).required("a source folder is readable") {
+            let p = entry.required("a directory entry").path();
             if p.is_dir() {
                 work.push(p);
             } else if p.extension().is_some_and(|e| e == "rs") && !p.file_name().is_some_and(|f| EXEMPT.iter().any(|x| f == *x)) {
@@ -81,8 +82,8 @@ fn sources(mut work: Vec<std::path::PathBuf>, out: &mut Vec<(String, String)>) {
 fn no_package_walk_writes_its_own_rule() {
     let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let mut roots = Vec::new();
-    for entry in std::fs::read_dir(&crates).expect("the crates folder is readable") {
-        let src = entry.expect("a directory entry").path().join("src");
+    for entry in std::fs::read_dir(&crates).required("the crates folder is readable") {
+        let src = entry.required("a directory entry").path().join("src");
         if src.is_dir() {
             roots.push(src);
         }

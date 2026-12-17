@@ -210,10 +210,11 @@ pub fn run(case: &'static str, marked: bool, within: Duration) -> Ended {
 
 #[cfg(test)]
 mod tests {
+    use crate::ok;
     use std::sync::Arc;
 
-    use super::*;
-    use crate::wait::{Parker, exited, pollable, sleep_until};
+    use super::{Case, Deadline, Duration, Ended, Monotonic, Waited, Waits, linux, run, take_over};
+    use crate::wait::{Clock as _, Parker, exited, pollable, sleep_until};
 
     const LONG: Duration = Duration::from_secs(60);
 
@@ -237,45 +238,43 @@ mod tests {
         let soon = |clock: &Monotonic| Deadline::after(clock.now(), ms(20));
         let long = |clock: &Monotonic| Some(Deadline::after(clock.now(), LONG));
 
-        sleep_until("a filtered test's sleep", soon(&clock), &clock).unwrap();
+        ok(sleep_until("a filtered test's sleep", soon(&clock), &clock));
 
-        let (read, write) = crate::raw::retry_intr(|| linux::pipe2(linux::PipeFlags::CLOSE_ON_EXEC)).expect("create test pipe");
+        let (read, write) = ok(crate::raw::retry_intr(|| linux::pipe2(linux::PipeFlags::CLOSE_ON_EXEC)));
         let what = "a filtered test's pipe";
         let events = linux::PollEvents::IN.bits();
         let polled = pollable(what, read.fd().raw(), events, Some(soon(&clock)), &clock);
-        assert_eq!(polled.unwrap(), Waited::Deadline, "an empty pipe polled readable");
+        assert_eq!(ok(polled), Waited::Deadline, "an empty pipe polled readable");
         assert_eq!(crate::raw::retry_intr(|| linux::write(write.fd(), &[1])), Ok(1));
-        match pollable(what, read.fd().raw(), events, long(&clock), &clock).unwrap() {
+        match ok(pollable(what, read.fd().raw(), events, long(&clock), &clock)) {
             Waited::Ready(revents) => assert_ne!(revents & events, 0),
             Waited::Deadline => panic!("a written pipe did not poll readable within 60 s"),
         }
 
-        let mut child = std::process::Command::new("/bin/sh")
+        let mut child = ok(std::process::Command::new("/bin/sh")
             .args(["-c", "exit 7"])
             .stdin(std::process::Stdio::null())
-            .spawn()
-            .unwrap();
-        let pid = i32::try_from(child.id()).unwrap();
-        let ended = exited("a filtered test's child", pid, long(&clock), &clock).unwrap();
+            .spawn());
+        let pid = ok(i32::try_from(child.id()));
+        let ended = ok(exited("a filtered test's child", pid, long(&clock), &clock));
         assert_eq!(ended, Waited::Ready(()), "a child that exits at once had not within 60 s");
-        assert_eq!(child.wait().unwrap().code(), Some(7));
+        assert_eq!(ok(child.wait()).code(), Some(7));
 
         let parker = Arc::new(Parker::new());
         let waker = {
             let parker = Arc::clone(&parker); // clone: a reference count, for the waking thread
-            std::thread::Builder::new()
+            ok(std::thread::Builder::new()
                 .name("filtered-unpark".to_owned())
                 .spawn(move || {
                     let clock = Monotonic::new();
                     let until = Deadline::after(clock.now(), ms(20));
-                    sleep_until("a filtered test's pause before its unpark", until, &clock).unwrap();
+                    ok(sleep_until("a filtered test's pause before its unpark", until, &clock));
                     parker.unpark();
-                })
-                .unwrap()
+                }))
         };
-        let parked = parker.park("a filtered test's park", long(&clock), &clock).unwrap();
+        let parked = ok(parker.park("a filtered test's park", long(&clock), &clock));
         assert_eq!(parked, Waited::Ready(()), "a park was not ended by its unpark within 60 s");
-        waker.join().unwrap();
+        ok(waker.join());
         format!("every public wait ended on {waits:?}")
     }
 
@@ -286,7 +285,7 @@ mod tests {
     )]
     fn a_park_nothing_ends(_: Waits) -> String {
         let clock = Monotonic::new();
-        Parker::new().park("a filtered test's park that nothing ends", None, &clock).unwrap();
+        ok(Parker::new().park("a filtered test's park that nothing ends", None, &clock));
         "a park with no unpark and no deadline ended".to_owned()
     }
 

@@ -166,7 +166,7 @@ mod tests {
         assert!(matches!(super::cannot_fetch(&units[0], alloc), Ok(Made::Failed { lasting: false, .. })));
         assert_eq!(unit_of(&[], name(&units[0])), None);
         for (at, unit) in units.iter().enumerate() {
-            assert_eq!(unit_of(&index, name(unit)), Some(u32::try_from(at).expect("unit index")), "unit {at}");
+            assert_eq!(unit_of(&index, name(unit)), Some(crate::ok(u32::try_from(at))), "unit {at}");
         }
         assert_eq!(unit_of(&index, Name::new(Kind::Units, units[0].key())), None);
         assert_eq!(unit_of(&index, Name::new(Kind::Fetch, Name::units().subject)), None);

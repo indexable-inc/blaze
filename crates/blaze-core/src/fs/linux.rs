@@ -253,7 +253,11 @@ mod tests {
 
     use core::cell::Cell;
 
-    use super::*;
+    use super::{
+        Calls, Errno, Fd, INTERRUPTS_MOST, Kernel, OpenFlags, Path, Plant, append, io, open,
+        read, read_full, retry_intr, sync, sync_dir, truncate, write_all, write_at, write_back,
+    };
+    use crate::ok;
 
     fn dir(what: &str) -> crate::temp::TempDir {
         crate::temp::TempDir::for_test(&format!("blaze-core-fs-linux-{what}-"))
@@ -319,8 +323,8 @@ mod tests {
     fn short_write(what: &str, bytes: &[u8], plant: Plant) -> Result<(), String> {
         let held = dir(what);
         let path = held.join("file");
-        std::fs::write(&path, b"").unwrap();
-        let file = open(&path, OpenFlags::WRITE, Plant::None).unwrap();
+        ok(std::fs::write(&path, b""));
+        let file = ok(open(&path, OpenFlags::WRITE, Plant::None));
         let stingy = Stingy { most: 3, every: 2, calls: Cell::new(0) };
         write_all(&stingy, file.fd(), bytes, Some(0), plant).map_err(|error| error.to_string())?;
         wrote_all(&path, bytes)
@@ -329,7 +333,7 @@ mod tests {
     #[test]
     fn a_short_write_is_continued_to_its_end() {
         let bytes: Vec<u8> = (0..=255).cycle().take(1000).collect();
-        short_write("short-write", &bytes, Plant::None).unwrap();
+        ok(short_write("short-write", &bytes, Plant::None));
     }
 
     #[test]
@@ -345,8 +349,8 @@ mod tests {
         let held = dir("short-read");
         let path = held.join("file");
         let bytes: Vec<u8> = (0..=255).cycle().take(700).collect();
-        std::fs::write(&path, &bytes).unwrap();
-        let file = open(&path, OpenFlags::READ, Plant::None).unwrap();
+        ok(std::fs::write(&path, &bytes));
+        let file = ok(open(&path, OpenFlags::READ, Plant::None));
         let stingy = Stingy { most: 7, every: 3, calls: Cell::new(0) };
         let mut into = vec![0; 1000];
         assert_eq!(read_full(&stingy, file.fd(), &mut into, 100), Ok(600));
@@ -357,8 +361,8 @@ mod tests {
     fn a_call_always_interrupted_ends_with_the_interruption() {
         let held = dir("storm");
         let path = held.join("file");
-        std::fs::write(&path, b"x").unwrap();
-        let file = open(&path, OpenFlags::WRITE, Plant::None).unwrap();
+        ok(std::fs::write(&path, b"x"));
+        let file = ok(open(&path, OpenFlags::WRITE, Plant::None));
         let storm = Stingy { most: 1, every: 1, calls: Cell::new(0) };
         let ended = write_all(&storm, file.fd(), b"abc", Some(0), Plant::None);
         assert_eq!(ended.unwrap_err().kind(), io::ErrorKind::Interrupted);
@@ -398,12 +402,12 @@ mod tests {
 
     #[test]
     fn an_errno_is_the_error_std_gives() {
-        missing_is_not_found("errno", Plant::None).unwrap();
+        ok(missing_is_not_found("errno", Plant::None));
         // And the effects built on it: an append makes its directories, a write at an offset
         // of a missing file does not.
         let root = dir("errno-effects");
-        append(&root.join("a/b/c"), b"made").unwrap();
-        assert_eq!(std::fs::read(root.join("a/b/c")).unwrap(), b"made");
+        ok(append(&root.join("a/b/c"), b"made"));
+        assert_eq!(ok(std::fs::read(root.join("a/b/c"))), b"made");
         let missing = write_at(&root.join("missing"), 0, b"x").unwrap_err();
         assert_eq!(missing.kind(), io::ErrorKind::NotFound);
     }
@@ -420,26 +424,26 @@ mod tests {
     fn the_moved_effects_agree_with_std() {
         let root = dir("agree");
         let path = root.join("deep/er/file");
-        truncate(&path, 4).unwrap();
-        assert_eq!(std::fs::read(&path).unwrap(), [0; 4]);
-        write_at(&path, 2, b"xyz").unwrap();
-        append(&path, b"!").unwrap();
-        sync(&path).unwrap();
-        assert_eq!(std::fs::read(&path).unwrap(), b"\0\0xyz!");
-        assert_eq!(read(&path, 2, 3).unwrap(), b"xyz");
-        assert_eq!(read(&path, 2, 100).unwrap(), b"xyz!");
-        assert_eq!(read(&path, 100, 4).unwrap(), b"");
-        truncate(&path, 1).unwrap();
-        assert_eq!(std::fs::metadata(&path).unwrap().len(), 1);
+        ok(truncate(&path, 4));
+        assert_eq!(ok(std::fs::read(&path)), [0; 4]);
+        ok(write_at(&path, 2, b"xyz"));
+        ok(append(&path, b"!"));
+        ok(sync(&path));
+        assert_eq!(ok(std::fs::read(&path)), b"\0\0xyz!");
+        assert_eq!(ok(read(&path, 2, 3)), b"xyz");
+        assert_eq!(ok(read(&path, 2, 100)), b"xyz!");
+        assert_eq!(ok(read(&path, 100, 4)), b"");
+        ok(truncate(&path, 1));
+        assert_eq!(ok(std::fs::metadata(&path)).len(), 1);
         // A write-back and a directory sync of what is there succeed; of what is not, both
         // are the typed error.
-        write_back(&path).unwrap();
-        sync_dir(&root.join("deep/er")).unwrap();
+        ok(write_back(&path));
+        ok(sync_dir(&root.join("deep/er")));
         assert_eq!(write_back(&root.join("none")).unwrap_err().kind(), io::ErrorKind::NotFound);
         assert_eq!(sync_dir(&root.join("none")).unwrap_err().kind(), io::ErrorKind::NotFound);
         assert_eq!(sync_dir(&path).unwrap_err().raw_os_error(), Some(i32::from(Errno::NotDir.raw())));
-        sync(&root.join("made-by-sync")).unwrap();
-        assert_eq!(std::fs::metadata(root.join("made-by-sync")).unwrap().len(), 0);
+        ok(sync(&root.join("made-by-sync")));
+        assert_eq!(ok(std::fs::metadata(root.join("made-by-sync"))).len(), 0);
         assert_eq!(read(&root.join("none"), 0, 1).unwrap_err().kind(), io::ErrorKind::NotFound);
     }
 }

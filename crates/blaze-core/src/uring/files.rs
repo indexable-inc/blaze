@@ -21,27 +21,36 @@
 use std::{
     ffi::CStr,
     fs::File,
-    mem,
+    io, mem,
     os::{
-        fd::{AsRawFd as _, FromRawFd as _, OwnedFd},
+        fd::{AsFd as _, AsRawFd as _, FromRawFd as _, OwnedFd},
         unix::ffi::OsStrExt as _,
     },
+    path::Path,
+    sync::{Arc, atomic::Ordering},
 };
 
+use blaze_mem::{Handle, scratch};
 use blaze_own::LenIdx as _;
 use blaze_sys::{
-    linux::{OpenFlags, Unlink},
+    Errno,
+    linux::{self, OpenFlags, Unlink},
     posix::proc,
 };
 
 use super::{
-    flight::{error, failed, filled, raw, spare_of},
+    Kept, NOBODYS, OP_CLOSE, OP_FILES_UPDATE, OP_FSYNC, OP_LINKAT, OP_MKDIRAT, OP_NOP, OP_OPENAT,
+    OP_READ, OP_RENAMEAT, OP_STATX, OP_UNLINKAT, OP_WRITE, SQE_ASYNC, SQE_FIXED_FILE, SQE_IO_LINK,
+    Sqe, Step, TEMPORARY, Uring, data,
+    flight::{self, error, failed, filled, raw, spare_of},
+    kernel_addr,
     ops::{
-        DIRECT, LINKS, MADE, MAKE, NO_FOLLOW, NO_SLOT, NOT_REGULAR, READ_ONLY, SECOND, UNSYNCED,
-        PathsArena, WHOLE, arena_of,
+        self, Cold, DIRECT, Hot, Id, Kind, LINKS, MADE, MAKE, NO_FOLLOW, NO_SLOT, NOT_REGULAR,
+        PathsArena, READ_ONLY, SECOND, UNSYNCED, WHOLE, arena_of,
     },
-    *,
+    read_buffer, under, unkeep, whole_file_buffer,
 };
+use crate::{Completion, Done, FileName, IoError, Tag};
 
 /// Its opens, and what follows them in its chain.
 pub(super) const OPENING: u8 = 0;
@@ -324,7 +333,7 @@ impl Uring {
         Ok(Step::Ends(Some(Done::Failed(IoError(format!("{what} {name}: {}", error(res)))))))
     }
 
-    /// Starts [`Effect::WriteAt`] `tag` of `bytes` at `at` of `file`: the open into a slot
+    /// Starts [`crate::Effect::WriteAt`] `tag` of `bytes` at `at` of `file`: the open into a slot
     /// linked to the write.
     ///
     /// Through the page cache, whatever its size and alignment: the write completes once the
@@ -335,7 +344,7 @@ impl Uring {
     /// from its maker's bytes (`blaze_cas::Store::place_made`) waited for the device, a MiB
     /// a piece through four buffers, behind whatever else the disk was doing (the profile's
     /// fsync: 1513 ms of an edit's 2760). A write around the cache is asked for by name
-    /// ([`Effect::WriteFrom`] with [`crate::Cache::Bypassed`]), never chosen here.
+    /// ([`crate::Effect::WriteFrom`] with [`crate::Cache::Bypassed`]), never chosen here.
     pub(super) fn write_at(
         &mut self,
         tag: Tag,
@@ -360,9 +369,9 @@ impl Uring {
         Ok(())
     }
 
-    /// Starts [`Effect::Write`] `tag` of `bytes` over `file`: the chain that opens its
+    /// Starts [`crate::Effect::Write`] `tag` of `bytes` over `file`: the chain that opens its
     /// directory, makes its temporary next to it, writes, syncs and renames it over the file
-    /// and syncs the directory. With `flags` [`UNSYNCED`] ([`Effect::WriteUnsynced`]) the
+    /// and syncs the directory. With `flags` [`UNSYNCED`] ([`crate::Effect::WriteUnsynced`]) the
     /// same chain with a no-op where each sync is.
     pub(super) fn write(
         &mut self,
@@ -389,9 +398,9 @@ impl Uring {
         Ok(())
     }
 
-    /// Starts [`Effect::Rename`] `tag` of `from` over `to`, after the opens of the directory
+    /// Starts [`crate::Effect::Rename`] `tag` of `from` over `to`, after the opens of the directory
     /// of each and linked to their syncs. With `flags` [`UNSYNCED`]
-    /// ([`Effect::RenameUnsynced`]) the same chain with a no-op where each sync is.
+    /// ([`crate::Effect::RenameUnsynced`]) the same chain with a no-op where each sync is.
     pub(super) fn rename(
         &mut self,
         tag: Tag,
@@ -427,7 +436,7 @@ impl Uring {
         Ok(())
     }
 
-    /// Starts [`Effect::Remove`] `tag` of `file`.
+    /// Starts [`crate::Effect::Remove`] `tag` of `file`.
     pub(super) fn remove(&mut self, tag: Tag, file: &FileName) -> io::Result<()> {
         self.forget(file);
         let push = |path: &Path, names: &mut PathsArena<'_>, at: &mut [u32; 5]| {
@@ -439,7 +448,7 @@ impl Uring {
         Ok(())
     }
 
-    /// Starts [`Effect::Link`] `tag` (with `kind` [`Kind::Link`]) or [`Effect::Clone`] (with
+    /// Starts [`crate::Effect::Link`] `tag` (with `kind` [`Kind::Link`]) or [`crate::Effect::Clone`] (with
     /// [`Kind::Clone`]) of `from` as `to`.
     pub(super) fn copy(
         &mut self,
@@ -465,7 +474,7 @@ impl Uring {
         Ok(())
     }
 
-    /// Starts [`Effect::Stat`] (with [`Kind::Stat`]; with `follow` false [`Effect::Lstat`]) `tag`
+    /// Starts [`crate::Effect::Stat`] (with [`Kind::Stat`]; with `follow` false [`crate::Effect::Lstat`]) `tag`
     /// of `file` ([`Uring::map`] starts a [`Kind::Map`]).
     pub(super) fn look(
         &mut self,
@@ -490,7 +499,7 @@ impl Uring {
         Ok(())
     }
 
-    /// Starts [`Effect::Map`] `tag` of `extent` of `file`: the open on the ring, the map at its
+    /// Starts [`crate::Effect::Map`] `tag` of `extent` of `file`: the open on the ring, the map at its
     /// completion ([`Uring::mapped`]), a range's offset and length kept in the cold record.
     pub(super) fn map(
         &mut self,
@@ -516,7 +525,7 @@ impl Uring {
         Ok(())
     }
 
-    /// Starts [`Effect::Read`] (`len`) or, with `None`, [`Effect::ReadAll`] `tag` of `file`,
+    /// Starts [`crate::Effect::Read`] (`len`) or, with `None`, [`crate::Effect::ReadAll`] `tag` of `file`,
     /// which no request keeps: a read of the file at its name now, open only while it reads.
     pub(super) fn load(
         &mut self,
@@ -1794,7 +1803,7 @@ impl Uring {
     }
 }
 
-/// The `FICLONE` of [`Effect::Clone`], whose two files the ring opened, made on a thread off
+/// The `FICLONE` of [`crate::Effect::Clone`], whose two files the ring opened, made on a thread off
 /// the ring ([`Uring::cloned`]): `target`, the new empty file at `to`, made to share
 /// `source`'s blocks. One that fails is removed, and the completion says why as the ring's
 /// own did: a file system that cannot share blocks is named with both volumes, and nothing

@@ -282,14 +282,15 @@ impl<'a> CertRef<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::CertStore;
+    use crate::test_support::ok;
 
     #[test]
     fn windows_root_store_enumerates_valid_x509_certificates() {
-        let store = CertStore::open_system_root_readonly().expect("open Windows ROOT store");
+        let store = ok(CertStore::open_system_root_readonly());
         let mut cursor = store.cursor();
         let mut valid_count = 0usize;
-        while let Some(cert) = cursor.next_cert().expect("enumerate ROOT store") {
+        while let Some(cert) = ok(cursor.next_cert()) {
             if cert.is_x509_asn() && cert.is_time_valid_now() && !cert.der().is_empty() {
                 assert_eq!(cert.der().first(), Some(&0x30), "X.509 DER must begin with ASN.1 SEQUENCE");
                 valid_count += 1;

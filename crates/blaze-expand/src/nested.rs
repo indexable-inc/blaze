@@ -235,8 +235,8 @@ mod tests {
             source.push_str("b::");
         }
         source.push_str("r#match!(hidden!())");
-        let stream = lex(source.as_str(), Edition::E2024, alloc).expect("path tokens");
-        let calls = find_calls(&stream, alloc).expect("balanced paths");
+        let stream = crate::ok(lex(source.as_str(), Edition::E2024, alloc));
+        let calls = crate::ok(find_calls(&stream, alloc));
         assert_eq!(calls.len(), 1);
         let start = 3 * 16_384 + 2;
         let end = start + 2 + 3 * 16_384 + 1;
@@ -247,13 +247,12 @@ mod tests {
     #[test]
     fn keywords_restart_paths_and_definitions_skip_their_bodies() {
         let alloc = blaze_own::testing::heap().alloc();
-        let stream = lex(
+        let stream = crate::ok(lex(
             "a::if::self::r#type!{} super!() a:::b![] c::macro_rules! m { hidden!() }",
             Edition::E2024,
             alloc,
-        )
-        .expect("path tokens");
-        let calls = find_calls(&stream, alloc).expect("balanced paths");
+        ));
+        let calls = crate::ok(find_calls(&stream, alloc));
         assert_eq!(calls.len(), 3);
         assert_eq!(calls[0].path, Range { start: 4, end: 10 });
         assert_eq!(calls[1].path, Range { start: 19, end: 22 });

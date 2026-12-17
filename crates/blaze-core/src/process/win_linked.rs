@@ -658,7 +658,11 @@ fn wait_os(error: &wait::WaitError) -> i32 {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        Clock as _, Command, Deadline, DeadlinePipe, DropWith, Duration, Exit, Input, LinearGuard,
+        OsString, Output, ParentDeath, PathBuf, Read, RunLink, Sandbox, Streams, Waited, cap,
+        start_detached, start_run, wait,
+    };
     use crate::wait::Monotonic;
 
     fn cmd(args: &[&str]) -> Command {
@@ -682,7 +686,7 @@ mod tests {
         let mut out = LinearGuard::new(cap::Vec::<u8>::new(), move |v| v.drop_with(alloc));
         let mut buf = [0u8; 256];
         loop {
-            match pipe.read_some(&mut buf, bound, clock).expect("pipe read") {
+            match crate::ok(pipe.read_some(&mut buf, bound, clock)) {
                 Read::Bytes(n) => with alloc = alloc { out.extend_from_slice(&buf[..n]) },
                 Read::Closed => break,
                 Read::Deadline => panic!("pipe read hit deadline before closing"),
@@ -703,38 +707,38 @@ mod tests {
             arg0: None,
             parent_death: ParentDeath::Kernel,
         };
-        let started = start_run(&cmd(&["/C", "echo", "hello"]), &link).expect("cmd.exe starts");
-        let stdout = started.stdout.expect("stdout pipe");
+        let started = crate::ok(start_run(&cmd(&["/C", "echo", "hello"]), &link));
+        let stdout = crate::some(started.stdout);
         let bytes = drain_pipe(&stdout, bound, &clock);
-        let Waited::Ended(exit) = started.child.wait_until_on(bound, &clock).expect("wait") else {
+        let Waited::Ended(exit) = crate::ok(started.child.wait_until_on(bound, &clock)) else {
             panic!("cmd.exe still running");
         };
         assert_eq!(exit, Exit::Exited(0));
-        let text = core::str::from_utf8(bytes.as_slice()).expect("utf8 stdout");
+        let text = crate::ok(core::str::from_utf8(bytes.as_slice()));
         assert!(text.trim() == "hello", "expected 'hello', got {text:?}");
 
         // 2. stderr capture + exit 0
         let started =
-            start_run(&cmd(&["/C", "echo errline 1>&2"]), &link).expect("cmd.exe stderr starts");
-        let stderr = started.stderr.expect("stderr pipe");
+            crate::ok(start_run(&cmd(&["/C", "echo errline 1>&2"]), &link));
+        let stderr = crate::some(started.stderr);
         let err_bytes = drain_pipe(&stderr, bound, &clock);
-        let Waited::Ended(exit) = started.child.wait_until_on(bound, &clock).expect("wait") else {
+        let Waited::Ended(exit) = crate::ok(started.child.wait_until_on(bound, &clock)) else {
             panic!("cmd.exe still running");
         };
         assert_eq!(exit, Exit::Exited(0));
-        let err_text = core::str::from_utf8(err_bytes.as_slice()).expect("utf8 stderr");
+        let err_text = crate::ok(core::str::from_utf8(err_bytes.as_slice()));
         assert!(err_text.trim() == "errline", "expected 'errline', got {err_text:?}");
 
         // 3. non-zero exit code 7
-        let started = start_run(&cmd(&["/C", "exit", "/B", "7"]), &link).expect("cmd.exe exit 7");
-        let Waited::Ended(exit) = started.child.wait_until_on(bound, &clock).expect("wait") else {
+        let started = crate::ok(start_run(&cmd(&["/C", "exit", "/B", "7"]), &link));
+        let Waited::Ended(exit) = crate::ok(started.child.wait_until_on(bound, &clock)) else {
             panic!("cmd.exe still running");
         };
         assert_eq!(exit, Exit::Exited(7));
 
         // A signaled process may have returned the numeric value of STILL_ACTIVE.
-        let started = start_run(&cmd(&["/C", "exit", "/B", "259"]), &link).expect("cmd.exe exit 259");
-        let Waited::Ended(exit) = started.child.wait_until_on(bound, &clock).expect("wait") else {
+        let started = crate::ok(start_run(&cmd(&["/C", "exit", "/B", "259"]), &link));
+        let Waited::Ended(exit) = crate::ok(started.child.wait_until_on(bound, &clock)) else {
             panic!("cmd.exe still running");
         };
         assert_eq!(exit, Exit::Exited(259));
@@ -751,11 +755,10 @@ mod tests {
         };
         // Pure `cmd.exe` built-in loop (zero external exe / `PATH` / Winsock dependencies); stays
         // alive until `drop(child)` tears down the `KILL_ON_JOB_CLOSE` Job Object.
-        let started = start_run(&cmd(&["/C", "for", "/L", "%i", "in", "(1,0,2)", "do", "@rem"]), &link)
-            .expect("sleeper starts");
+        let started = crate::ok(start_run(&cmd(&["/C", "for", "/L", "%i", "in", "(1,0,2)", "do", "@rem"]), &link));
         let pid = started.child.pid();
         let soon = Deadline::after(clock.now(), Duration::from_millis(50));
-        let child = match started.child.wait_until_on(soon, &clock).expect("wait") {
+        let child = match crate::ok(started.child.wait_until_on(soon, &clock)) {
             Waited::Running(child) => child,
             Waited::Ended(exit) => {
                 panic!("expected long-running child to still be alive after 50ms, ended with {exit:?}");
@@ -790,7 +793,7 @@ mod tests {
 
     #[test]
     fn windows_start_detached_returns_valid_pid() {
-        let pid = start_detached(&cmd(&["/C", "exit", "/B", "0"])).expect("detached cmd starts");
+        let pid = crate::ok(start_detached(&cmd(&["/C", "exit", "/B", "0"])));
         assert!(pid > 0, "expected positive Windows PID, got {pid}");
     }
 }

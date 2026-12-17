@@ -1876,12 +1876,40 @@ mod tests {
     use core::ffi::c_int;
     use core::mem::offset_of;
 
-    use super::*;
+    use super::{
+        AF_INET, AF_INET6, AF_UNIX, CMSG_DATA, CMSG_FIRSTHDR, CMSG_HEADER, CMSG_LEN, CMSG_NXTHDR,
+        CMSG_SPACE, Errno, IPPROTO_IP, IPPROTO_IPV6, IPPROTO_TCP, IPV6_DONTFRAG, IPV6_PKTINFO,
+        IPV6_RECVPKTINFO, IPV6_RECVTCLASS, IPV6_TCLASS, IPV6_V6ONLY, IP_ADD_MEMBERSHIP,
+        IP_MULTICAST_LOOP, IP_MULTICAST_TTL, IP_PKTINFO, IP_RECVTOS, IP_TOS, MSG_CTRUNC,
+        MSG_NOSIGNAL, MSG_TRUNC, MsgFlags, SCM_RIGHTS, SHUT_RDWR, SOCK_DGRAM, SOCK_STREAM,
+        SOL_SOCKET, SOMAXCONN, SO_ACCEPTCONN, SO_BROADCAST, SO_ERROR, SO_KEEPALIVE, SO_LINGER,
+        SO_RCVBUF, SO_RCVTIMEO, SO_REUSEADDR, SO_REUSEPORT, SO_SNDBUF, SO_SNDTIMEO, SO_TYPE,
+        TCP_FASTOPEN, TCP_KEEPCNT, TCP_KEEPINTVL, TCP_NODELAY, bind, cmsghdr, getsockname,
+        getsockopt_int, in6_addr, in6_pktinfo, in_addr, in_pktinfo, ip_mreq, linger, listen_unix,
+        msghdr, pending_error, ptr, recv, sa_family_t, send, setsockopt_int, size_of, sockaddr,
+        sockaddr_in, sockaddr_in6, sockaddr_storage, sockaddr_un, socket, socketpair, socklen_t,
+    };
+    #[cfg(target_os = "linux")]
+    use super::{
+        BPF_ABS, BPF_JEQ, BPF_JMP, BPF_K, BPF_LD, BPF_RET, BPF_W, Fd, IPV6_MTU_DISCOVER,
+        IPV6_PMTUDISC_PROBE, IP_MTU_DISCOVER, IP_PMTUDISC_DO, IP_PMTUDISC_DONT,
+        IP_PMTUDISC_INTERFACE, IP_PMTUDISC_OMIT, IP_PMTUDISC_PROBE, IP_PMTUDISC_WANT,
+        MSG_CMSG_CLOEXEC, SECCOMP_RET_ALLOW, SECCOMP_RET_ERRNO, SOCK_CLOEXEC, SOCK_NONBLOCK,
+        SOL_UDP, SO_PEERCRED, TCP_CONGESTION, TCP_FASTOPEN_CONNECT, TCP_KEEPIDLE,
+        TCP_NOTSENT_LOWAT, TCP_QUICKACK, UDP_GRO, UDP_SEGMENT, c_uint, linux_addr, mmsghdr,
+        peer_cred, recvmmsg, recvmsg, sendmmsg, sendmsg, setsockopt_bytes, ucred, unix_sockaddr,
+    };
+    #[cfg(target_os = "macos")]
+    use super::{
+        IP_DONTFRAG, IP_RECVDSTADDR, LOCAL_PEERPID, LOCAL_PEERTOKEN, SOL_LOCAL, SO_LINGER_SEC,
+        SO_NOSIGPIPE, TCP_KEEPALIVE, c, peer_ids, peer_pid, peer_token,
+    };
+    use crate::test_support::ok;
     use super::super::io::OwnedFd;
     use crate::posix::{abi_number, same_shape};
 
     fn test_pair(kind: c_int) -> [OwnedFd; 2] {
-        let [a, b] = socketpair(AF_UNIX, kind, 0).expect("a socket pair");
+        let [a, b] = ok(socketpair(AF_UNIX, kind, 0));
         // SAFETY: socketpair transferred two distinct open descriptors to this test.
         unsafe { [OwnedFd::from_raw(a.raw()), OwnedFd::from_raw(b.raw())] }
     }
@@ -1895,8 +1923,8 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn unix_address_length_must_fit_its_family() {
-        let (storage, _) = unix_sockaddr(b"socket").expect("short pathname");
-        let full = socklen_t::try_from(size_of::<sockaddr_un>()).expect("Unix address length");
+        let (storage, _) = ok(unix_sockaddr(b"socket"));
+        let full = ok(socklen_t::try_from(size_of::<sockaddr_un>()));
         assert!(linux_addr(&storage, full).is_ok());
         assert!(matches!(linux_addr(&storage, full + 1), Err(Errno::Inval)));
     }
@@ -2190,7 +2218,7 @@ mod tests {
         message.msg_iov = ptr::from_mut(&mut part).cast();
         message.msg_iovlen = 1;
         message.msg_control = control.0.as_mut_ptr().cast();
-        let int_size = c_uint::try_from(size_of::<c_int>()).expect("int size");
+        let int_size = ok(c_uint::try_from(size_of::<c_int>()));
         message.msg_controllen = crate::u32_to_usize(CMSG_SPACE(int_size));
         let header = CMSG_FIRSTHDR(&message);
         assert!(!header.is_null());
@@ -2253,14 +2281,14 @@ mod tests {
         let used: u32 = data_lens.iter().map(|&len| CMSG_SPACE(len)).sum();
         let mut ours = msghdr::ZERO;
         ours.msg_control = buffer.0.as_mut_ptr().cast();
-        ours.msg_controllen = used.try_into().expect("control length");
+        ours.msg_controllen = ok(used.try_into());
         // SAFETY: the buffer is 8-aligned and zeroed. Each step preserves target
         // alignment and the three CMSG_SPACE slots fit within 256 bytes.
         unsafe {
             let mut at = CMSG_FIRSTHDR(&ours);
             for &len in &data_lens {
                 assert!(!at.is_null());
-                (*at).cmsg_len = CMSG_LEN(len).try_into().expect("control length");
+                (*at).cmsg_len = ok(CMSG_LEN(len).try_into());
                 (*at).cmsg_level = IPPROTO_IP;
                 (*at).cmsg_type = IP_TOS;
                 at = CMSG_NXTHDR(&ours, at);
@@ -2270,7 +2298,7 @@ mod tests {
         // SAFETY: an all-zero `msghdr` is one; its control is set to the same buffer.
         let mut theirs: libc::msghdr = unsafe { core::mem::zeroed() };
         theirs.msg_control = ours.msg_control;
-        theirs.msg_controllen = used.try_into().expect("control length");
+        theirs.msg_controllen = ok(used.try_into());
         // SAFETY: both walks share one pointer to the aligned, initialized headers above.
         unsafe {
             let (mut a, mut b) = (CMSG_FIRSTHDR(&ours), libc::CMSG_FIRSTHDR(&theirs));
@@ -2291,19 +2319,19 @@ mod tests {
         let mut buffer = Buffer([0; 65]);
         let mut message = msghdr::ZERO;
         message.msg_control = buffer.0[1..].as_mut_ptr().cast();
-        message.msg_controllen = (2 * CMSG_HEADER).try_into().expect("control length");
+        message.msg_controllen = ok((2 * CMSG_HEADER).try_into());
         let first = CMSG_FIRSTHDR(&message);
         let second = first.wrapping_add(1);
         // SAFETY: two contiguous headers fit in the initialized bytes at offset one.
         unsafe {
-            (&raw mut (*first).cmsg_len).write_unaligned(CMSG_HEADER.try_into().expect("control length"));
+            (&raw mut (*first).cmsg_len).write_unaligned(ok(CMSG_HEADER.try_into()));
             assert_eq!(CMSG_NXTHDR(&message, first), second);
             assert!(CMSG_NXTHDR(&message, second).is_null());
-            (&raw mut (*second).cmsg_len).write_unaligned(CMSG_HEADER.try_into().expect("control length"));
+            (&raw mut (*second).cmsg_len).write_unaligned(ok(CMSG_HEADER.try_into()));
             assert_eq!(CMSG_NXTHDR(&message, first), second);
-            (&raw mut (*second).cmsg_len).write_unaligned((CMSG_HEADER + 1).try_into().expect("control length"));
+            (&raw mut (*second).cmsg_len).write_unaligned(ok((CMSG_HEADER + 1).try_into()));
             assert!(CMSG_NXTHDR(&message, first).is_null());
-            message.msg_controllen = (2 * CMSG_HEADER + 1).try_into().expect("control length");
+            message.msg_controllen = ok((2 * CMSG_HEADER + 1).try_into());
             assert_eq!(CMSG_NXTHDR(&message, first), second, "final payload without padding");
             (&raw mut (*first).cmsg_len).write_unaligned(!0);
             assert!(CMSG_NXTHDR(&message, first).is_null());
@@ -2322,8 +2350,8 @@ mod tests {
         let mut into = [0u8; 8];
         assert_eq!(recv(b, &mut into, MsgFlags::NONE), Ok(5));
         assert_eq!(&into[..5], b"hello");
-        setsockopt_int(a, SOL_SOCKET, SO_SNDBUF, 65536).expect("SO_SNDBUF");
-        assert!(getsockopt_int(a, SOL_SOCKET, SO_SNDBUF).expect("SO_SNDBUF") >= 65536);
+        ok(setsockopt_int(a, SOL_SOCKET, SO_SNDBUF, 65536));
+        assert!(ok(getsockopt_int(a, SOL_SOCKET, SO_SNDBUF)) >= 65536);
         #[cfg(target_os = "macos")]
         {
             assert_eq!(peer_pid(b), Ok(i32::from_ne_bytes(std::process::id().to_ne_bytes())));
@@ -2339,7 +2367,7 @@ mod tests {
     /// on the loopback, with the port the system chose.
     #[test]
     fn a_bound_socket_names_its_address() {
-        let socket = socket(AF_INET, SOCK_DGRAM, 0).expect("a socket");
+        let socket = ok(socket(AF_INET, SOCK_DGRAM, 0));
         // SAFETY: socket returned a new open descriptor with no other owner.
         let _owner = unsafe { OwnedFd::from_raw(socket.raw()) };
         let mut at = sockaddr_storage::ZERO;
@@ -2349,13 +2377,13 @@ mod tests {
             let v4 = unsafe { &mut *ptr::from_mut(&mut at).cast::<sockaddr_in>() };
             #[cfg(target_os = "macos")]
             {
-                v4.sin_len = u8::try_from(size_of::<sockaddr_in>()).expect("address length");
+                v4.sin_len = ok(u8::try_from(size_of::<sockaddr_in>()));
             }
-            v4.sin_family = sa_family_t::try_from(AF_INET).expect("address family");
+            v4.sin_family = ok(sa_family_t::try_from(AF_INET));
             v4.sin_addr = in_addr { s_addr: u32::from_ne_bytes([127, 0, 0, 1]) };
         }
-        bind(socket, &at, socklen_t::try_from(size_of::<sockaddr_in>()).expect("address length")).expect("the bind");
-        let (named, len) = getsockname(socket).expect("its name");
+        ok(bind(socket, &at, ok(socklen_t::try_from(size_of::<sockaddr_in>()))));
+        let (named, len) = ok(getsockname(socket));
         assert_eq!(crate::u32_to_usize(len), size_of::<sockaddr_in>());
         assert_eq!(c_int::from(named.ss_family), AF_INET);
         // SAFETY: initialized storage covers the 16-byte, 4-aligned integer prefix.

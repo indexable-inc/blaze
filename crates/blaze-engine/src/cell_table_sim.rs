@@ -1,3 +1,4 @@
+use crate::test_support::Require;
 use ::alloc::format;
 
 use blaze_drive::cells::Cell;
@@ -90,9 +91,9 @@ fn exercise(tape: &Tape, sizes: &[usize], how: Compare) -> Result<(), Broke> {
     let reverse = tape.coin("insert in reverse");
     for &size in sizes {
         let serial = Gen(1);
-        let mut overlay = Overlay::new_in(Answer::new_in(alloc()), serial, Plant::None, alloc()).expect("the empty answer opens");
+        let mut overlay = Overlay::new_in(Answer::new_in(alloc()), serial, Plant::None, alloc()).require("the empty answer opens");
         let mut tree = SMap::new_in(alloc());
-        let count = u64::try_from(size).expect("simulation size fits u64");
+        let count = u64::try_from(size).require("simulation size fits u64");
         for step in 0..count {
             let i = if reverse { count - 1 - step } else { step };
             let id = key(seed, i);
@@ -175,7 +176,7 @@ fn a_retired_cell_shadows_the_last_answer_across_growth() {
         for id in [removed, standing, replaced] {
             last.cells.insert(id, (old, Gen(1)));
         }
-        let mut overlay = Overlay::new_in(last, Gen(2), Plant::None, alloc()).expect("the previous answer opens");
+        let mut overlay = Overlay::new_in(last, Gen(2), Plant::None, alloc()).require("the previous answer opens");
         overlay.set_cell(removed, None);
         overlay.set_cell(replaced, Some(new));
         overlay.set_cell(zero, Some(ABSENT));
@@ -189,7 +190,7 @@ fn a_retired_cell_shadows_the_last_answer_across_growth() {
         assert_eq!(View::from_overlay(&overlay).cell(&zero), ABSENT);
         assert!(overlay.has_cell(&zero));
         let (mut last, work) = overlay.into_parts();
-        work.apply_to(&mut last).expect("apply cell changes");
+        work.apply_to(&mut last).require("apply cell changes");
         assert_eq!(last.cells.get(&removed), None);
         assert_eq!(last.cells.get(&standing), Some(&(old, Gen(1))));
         assert_eq!(last.cells.get(&replaced), Some(&(new, Gen(2))));

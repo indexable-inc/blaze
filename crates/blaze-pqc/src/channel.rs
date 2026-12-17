@@ -951,7 +951,13 @@ mod tests {
     use std::vec;
     use std::vec::Vec;
 
-    use super::*;
+    use super::{
+        CASCADED_TAG_LEN, CLIENT_INIT_FRAME_LEN, ChannelError, MCELIECE_348864_PK_LEN,
+        MCELIECE_348864_SEED_LEN, MaxSkepticHandshake, McEliece348864SecretKey, OFF_MLKEM,
+        OFF_SR_SIG, Psk, RECORD_HEADER_LEN, RECORD_OVERHEAD_LEN, SERVER_RESP_FRAME_LEN,
+        SecureChannel, ServerIdentity, ServerSecretIdentity, decode_length, decode_u32_frame,
+        encode_u32_frame, output_field,
+    };
     use crate::mceliece::{KeygenScratch, keygen_into as mceliece_keygen_into};
     use crate::slh_dsa::{SLH_DSA_SHAKE_128S_SEED_LEN, SlhDsaShake128sKeyPair};
 
@@ -964,14 +970,20 @@ mod tests {
     fn server_fixture() -> &'static TestServerFixture {
         static FIXTURE: OnceLock<TestServerFixture> = OnceLock::new();
         FIXTURE.get_or_init(|| {
-            let mut mc_pk: Box<[u8; MCELIECE_348864_PK_LEN]> = vec![0u8; MCELIECE_348864_PK_LEN]
-                .into_boxed_slice()
-                .try_into()
-                .expect("exact McEliece pk len");
+            let bytes = vec![0u8; MCELIECE_348864_PK_LEN].into_boxed_slice();
+            let Ok(mut mc_pk): Result<Box<[u8; MCELIECE_348864_PK_LEN]>, _> = bytes.try_into() else {
+                panic!("incorrect McEliece public key length");
+            };
             let mut mc_sk = McEliece348864SecretKey::zeroed();
             let mut scratch = Box::new(KeygenScratch::new());
-            mceliece_keygen_into(&[0x33u8; MCELIECE_348864_SEED_LEN], &mut mc_pk, &mut mc_sk, &mut scratch)
-                .expect("mceliece keygen");
+            if let Err(error) = mceliece_keygen_into(
+                &[0x33u8; MCELIECE_348864_SEED_LEN],
+                &mut mc_pk,
+                &mut mc_sk,
+                &mut scratch,
+            ) {
+                panic!("McEliece keygen failed: {error:?}");
+            }
 
             let mut slh_seed = [0u8; SLH_DSA_SHAKE_128S_SEED_LEN];
             for (i, dst) in slh_seed.iter_mut().enumerate() {
@@ -987,7 +999,7 @@ mod tests {
         client_psk: Option<&Psk>,
         server_psk: Option<&Psk>,
         seed_tag: u8,
-    ) -> (SecureChannel, SecureChannel) {
+    ) -> Result<(SecureChannel, SecureChannel), ChannelError> {
         let fix = server_fixture();
         let server_pub = ServerIdentity {
             mc_pk: &fix.mc_pk,
@@ -1004,8 +1016,7 @@ mod tests {
             &server_pub,
             [seed_tag.wrapping_add(0x10); 64],
             &mut cinit_buf,
-        )
-        .expect("client_init");
+        )?;
         assert_eq!(cinit_len, CLIENT_INIT_FRAME_LEN);
 
         let mut sresp_buf = vec![0u8; SERVER_RESP_FRAME_LEN];
@@ -1015,37 +1026,35 @@ mod tests {
             &cinit_buf[..cinit_len],
             [seed_tag.wrapping_add(0x80); 64],
             &mut sresp_buf,
-        )
-        .expect("server_respond");
+        )?;
         assert_eq!(sresp_len, SERVER_RESP_FRAME_LEN);
 
         let client_ch =
-            MaxSkepticHandshake::client_finish(&mut cstate, client_psk, &sresp_buf[..sresp_len])
-                .expect("client_finish");
+            MaxSkepticHandshake::client_finish(&mut cstate, client_psk, &sresp_buf[..sresp_len])?;
         // Single-use guarantee: reusing handshake state fails with HandshakeAlreadyFinished.
         assert_eq!(
             MaxSkepticHandshake::client_finish(&mut cstate, client_psk, &sresp_buf[..sresp_len])
                 .err(),
             Some(ChannelError::HandshakeAlreadyFinished)
         );
-        (client_ch, server_ch)
+        Ok((client_ch, server_ch))
     }
 
     #[test]
-    fn full_5_family_handshake_with_psk_and_bidirectional_records() {
+    fn full_5_family_handshake_with_psk_and_bidirectional_records() -> Result<(), ChannelError> {
         let psk = Psk::from_bytes([0xa5u8; 32]);
-        let (mut client, mut server) = establish_pair(Some(&psk), Some(&psk), 1);
+        let (mut client, mut server) = establish_pair(Some(&psk), Some(&psk), 1)?;
         assert_eq!(client.session_id(), server.session_id());
 
         // Client -> Server message.
         let msg1 = b"hello from 5-family post-quantum client (X25519+MLKEM1024+Frodo976+HQC128+McEliece)";
         let mut frame1 = vec![0u8; msg1.len() + RECORD_OVERHEAD_LEN];
-        let f1_len = client.seal_frame(msg1, &mut frame1).expect("seal c2s");
+        let f1_len = client.seal_frame(msg1, &mut frame1)?;
         assert_eq!(f1_len, msg1.len() + RECORD_OVERHEAD_LEN);
         assert_eq!(client.tx_seq(), 1);
 
         let mut out1 = vec![0u8; msg1.len()];
-        let n1 = server.open_frame(&frame1[..f1_len], &mut out1).expect("open c2s");
+        let n1 = server.open_frame(&frame1[..f1_len], &mut out1)?;
         assert_eq!(&out1[..n1], msg1);
         assert_eq!(server.rx_seq(), 1);
 
@@ -1054,29 +1063,30 @@ mod tests {
             .map(|i| u8::try_from((i * 13 + 3) & 0xff).unwrap_or(0))
             .collect();
         let mut big_frame = vec![0u8; big_msg.len() + RECORD_OVERHEAD_LEN];
-        let bf_len = server.seal_frame(&big_msg, &mut big_frame).expect("seal 80 KiB s2c");
+        let bf_len = server.seal_frame(&big_msg, &mut big_frame)?;
         let mut big_out = vec![0u8; big_msg.len()];
-        let bn = client.open_frame(&big_frame[..bf_len], &mut big_out).expect("open 80 KiB s2c");
+        let bn = client.open_frame(&big_frame[..bf_len], &mut big_out)?;
         assert_eq!(bn, big_msg.len());
         assert_eq!(big_out, big_msg);
 
         // Also verify u32 framing directly carries a full 261 KiB Classic McEliece PK.
         let fix = server_fixture();
         let mut mc_frame = vec![0u8; MCELIECE_348864_PK_LEN + 4];
-        let mc_n = encode_u32_frame(&fix.mc_pk[..], &mut mc_frame).expect("encode 261 KB pk");
+        let mc_n = encode_u32_frame(&fix.mc_pk[..], &mut mc_frame)?;
         assert_eq!(mc_n, MCELIECE_348864_PK_LEN + 4);
-        assert_eq!(decode_u32_frame(&mc_frame[..mc_n]).expect("decode"), &fix.mc_pk[..]);
+        assert_eq!(decode_u32_frame(&mc_frame[..mc_n])?, &fix.mc_pk[..]);
+        Ok(())
     }
 
     #[test]
-    fn wrong_psk_fails_cleanly() {
+    fn wrong_psk_fails_cleanly() -> Result<(), ChannelError> {
         let psk_a = Psk::from_bytes([0x11u8; 32]);
         let psk_b = Psk::from_bytes([0x22u8; 32]);
-        let (mut client, mut server) = establish_pair(Some(&psk_a), Some(&psk_b), 2);
+        let (mut client, mut server) = establish_pair(Some(&psk_a), Some(&psk_b), 2)?;
 
         let msg = b"must not decrypt under mismatched PSK";
         let mut frame = vec![0u8; msg.len() + RECORD_OVERHEAD_LEN];
-        let flen = client.seal_frame(msg, &mut frame).expect("seal");
+        let flen = client.seal_frame(msg, &mut frame)?;
         let mut out = vec![0xffu8; msg.len()];
         assert_eq!(
             server.open_frame(&frame[..flen], &mut out),
@@ -1085,18 +1095,19 @@ mod tests {
         assert!(out.iter().all(|&b| b == 0));
 
         // PSK vs no-PSK also fails cleanly.
-        let (mut client2, mut server2) = establish_pair(Some(&psk_a), None, 3);
-        let flen2 = client2.seal_frame(msg, &mut frame).expect("seal");
+        let (mut client2, mut server2) = establish_pair(Some(&psk_a), None, 3)?;
+        let flen2 = client2.seal_frame(msg, &mut frame)?;
         let mut out2 = vec![0xffu8; msg.len()];
         assert_eq!(
             server2.open_frame(&frame[..flen2], &mut out2),
             Err(ChannelError::AuthenticationFailed)
         );
         assert!(out2.iter().all(|&b| b == 0));
+        Ok(())
     }
 
     #[test]
-    fn tampered_transcript_and_slh_dsa_signature_fail_authentication() {
+    fn tampered_transcript_and_slh_dsa_signature_fail_authentication() -> Result<(), ChannelError> {
         let fix = server_fixture();
         let server_pub = ServerIdentity {
             mc_pk: &fix.mc_pk,
@@ -1111,8 +1122,7 @@ mod tests {
         // Case 1: Tamper a ciphertext byte inside ServerResp body -> SLH-DSA signature rejects.
         let mut cinit = vec![0u8; CLIENT_INIT_FRAME_LEN];
         let (mut cstate, _) =
-            MaxSkepticHandshake::client_init(&server_pub, [0x41u8; 64], &mut cinit)
-                .expect("client_init");
+            MaxSkepticHandshake::client_init(&server_pub, [0x41u8; 64], &mut cinit)?;
         let mut sresp = vec![0u8; SERVER_RESP_FRAME_LEN];
         let (_srv1, _) = MaxSkepticHandshake::server_respond(
             &server_sec,
@@ -1120,11 +1130,13 @@ mod tests {
             &cinit,
             [0x42u8; 64],
             &mut sresp,
-        )
-        .expect("server_respond");
+        )?;
 
         let mut tampered_body = sresp.clone();
-        *tampered_body.get_mut(OFF_MLKEM + 10).expect("ML-KEM ciphertext byte") ^= 0x01;
+        let Some(byte) = tampered_body.get_mut(OFF_MLKEM + 10) else {
+            panic!("missing ML-KEM ciphertext byte");
+        };
+        *byte ^= 0x01;
         assert_eq!(
             MaxSkepticHandshake::client_finish(&mut cstate, None, &tampered_body).err(),
             Some(ChannelError::SignatureVerificationFailed)
@@ -1139,34 +1151,33 @@ mod tests {
 
         // Case 2: Tamper a byte inside the SLH-DSA signature itself -> rejects.
         let (mut cstate2, _) =
-            MaxSkepticHandshake::client_init(&server_pub, [0x43u8; 64], &mut cinit)
-                .expect("client_init 2");
+            MaxSkepticHandshake::client_init(&server_pub, [0x43u8; 64], &mut cinit)?;
         let (_srv2, _) = MaxSkepticHandshake::server_respond(
             &server_sec,
             None,
             &cinit,
             [0x44u8; 64],
             &mut sresp,
-        )
-        .expect("server_respond 2");
+        )?;
         let mut tampered_sig = sresp;
         tampered_sig[OFF_SR_SIG + 5] ^= 0x80;
         assert_eq!(
             MaxSkepticHandshake::client_finish(&mut cstate2, None, &tampered_sig).err(),
             Some(ChannelError::SignatureVerificationFailed)
         );
+        Ok(())
     }
 
     #[test]
-    fn replayed_and_reordered_frames_rejected() {
-        let (mut client, mut server) = establish_pair(None, None, 4);
+    fn replayed_and_reordered_frames_rejected() -> Result<(), ChannelError> {
+        let (mut client, mut server) = establish_pair(None, None, 4)?;
 
         let m0 = b"frame zero";
         let m1 = b"frame one";
         let mut f0 = vec![0u8; m0.len() + RECORD_OVERHEAD_LEN];
         let mut f1 = vec![0u8; m1.len() + RECORD_OVERHEAD_LEN];
-        let n0 = client.seal_frame(m0, &mut f0).expect("seal 0");
-        let n1 = client.seal_frame(m1, &mut f1).expect("seal 1");
+        let n0 = client.seal_frame(m0, &mut f0)?;
+        let n1 = client.seal_frame(m1, &mut f1)?;
 
         // Out-of-order delivery (frame 1 before frame 0) is rejected.
         let mut out = vec![0u8; 64];
@@ -1177,7 +1188,7 @@ mod tests {
         assert_eq!(server.rx_seq(), 0);
 
         // In-order frame 0 succeeds.
-        let pt0_len = server.open_frame(&f0[..n0], &mut out).expect("open 0");
+        let pt0_len = server.open_frame(&f0[..n0], &mut out)?;
         assert_eq!(&out[..pt0_len], m0);
 
         // Replay of frame 0 is rejected.
@@ -1187,8 +1198,9 @@ mod tests {
         );
 
         // In-order frame 1 succeeds.
-        let pt1_len = server.open_frame(&f1[..n1], &mut out).expect("open 1");
+        let pt1_len = server.open_frame(&f1[..n1], &mut out)?;
         assert_eq!(&out[..pt1_len], m1);
+        Ok(())
     }
 
     #[test]
@@ -1208,12 +1220,12 @@ mod tests {
     }
 
     #[test]
-    fn tampered_ciphertext_or_tag_rejected_and_wiped_and_nonce_overflow_refused() {
-        let (mut client, mut server) = establish_pair(None, None, 5);
+    fn tampered_ciphertext_or_tag_rejected_and_wiped_and_nonce_overflow_refused() -> Result<(), ChannelError> {
+        let (mut client, mut server) = establish_pair(None, None, 5)?;
 
         let msg = b"secret payload requiring atomic wipe on tamper";
         let mut frame = vec![0u8; msg.len() + RECORD_OVERHEAD_LEN];
-        let flen = client.seal_frame(msg, &mut frame).expect("seal");
+        let flen = client.seal_frame(msg, &mut frame)?;
 
         // Flip ciphertext bit, inner tag bit, and outer tag bit.
         let positions = [
@@ -1245,5 +1257,6 @@ mod tests {
             server.open_frame(&frame[..flen], &mut out),
             Err(ChannelError::NonceOverflow)
         );
+        Ok(())
     }
 }

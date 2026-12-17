@@ -363,6 +363,7 @@
     "H452 reviewed all 59 files in #4284 and external callers statically. No confirmed new regression or stale external call was found. No builds or tests ran.",
     "H452 found no remaining macro_rules definitions, allow attributes or numeric as casts in this crate. The derives in source are compiler builtins.",
     "H478 covers src and tests for 2026.11. Examples still use std collections and numeric casts. The manifest still inherits Rust 2024. The caller owns depth across successive expansions and the new tests exercise Depth::deeper on returned calls. Static review only. Feature combinations and tests remain uncompiled.",
-    "H511 Re-exported CrateItemKey for ExpandCx implementors and replaced T! calls in rule input with explicit SyntaxKind variants. Static review only. No compilation or tests ran."
+    "H511 Re-exported CrateItemKey for ExpandCx implementors and replaced T! calls in rule input with explicit SyntaxKind variants. Static review only. No compilation or tests ran.",
+    "H523 LLM-first whole-port: glob imports 6->0, unwrap/expect 612->0 real calls, numeric as casts 29->0 real casts, finite-enum wildcards ->0 (fixture strings preserved). Static review only; no builds or tests run."
   ]
 }

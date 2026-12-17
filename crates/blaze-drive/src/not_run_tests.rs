@@ -36,7 +36,7 @@ fn a_waited_task_comes_under_the_failure_its_chain_ends_at() {
         waited(reader, scope),
     ];
     let alloc = blaze_own::testing::heap().alloc();
-    let owned = LinearGuard::new(by_cause(&failures, alloc).expect("no ring"), |v: Vec<NotRun>| v.drop_with_alloc_elems(alloc));
+    let owned = LinearGuard::new(crate::ok(by_cause(&failures, alloc)), |v: Vec<NotRun>| v.drop_with_alloc_elems(alloc));
     let groups = owned.as_slice();
     let mut under_script = [scope, reader];
     under_script.sort_unstable();
@@ -56,7 +56,7 @@ fn repeated_waits_resolve_in_name_order() {
     let mut failures = [waited(reader, scope), waited(scope, second), waited(scope, first)];
     let alloc = blaze_own::testing::heap().alloc();
     for _ in 0..2 {
-        let groups = LinearGuard::new(by_cause(&failures, alloc).expect("no ring"), |v: Vec<NotRun>| v.drop_with_alloc_elems(alloc));
+        let groups = LinearGuard::new(crate::ok(by_cause(&failures, alloc)), |v: Vec<NotRun>| v.drop_with_alloc_elems(alloc));
         assert_eq!(groups.len(), 2);
         assert_eq!(groups[0].cause, Cause::Dropped(first));
         assert_eq!(groups[0].waited.as_slice(), &[reader, scope]);

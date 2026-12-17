@@ -1882,6 +1882,7 @@ pub fn outputs_by_served<'a>(
 
 #[cfg(test)]
 mod tests {
+    use crate::TestValue as _;
     use std::{env, fs, process};
 
     use blaze_build_script::{Given, Outputs, env::PackageFacts, instr::OutputLimits};
@@ -1954,25 +1955,25 @@ mod tests {
             ("stale-wasm64-v8", "blaze build-script module wasm64 8"),
         ] {
             let stale_dir = store.join(format!("build-script/modules/{dir_name}"));
-            fs::create_dir_all(&stale_dir).expect("create stale dir");
+            fs::create_dir_all(&stale_dir).required("create stale dir");
             fs::write(
                 stale_dir.join("identity"),
                 format!("{stale_header}\nname demo\nversion 0.1.0\nfeatures \nbuilder blaze-wasm64\n"),
             )
-            .expect("write stale identity");
+            .required("write stale identity");
         }
-        let miss = super::module_of_files_and_deps(&store, "demo", "0.1.0", &[], None, None).expect("lookup stale");
+        let miss = super::module_of_files_and_deps(&store, "demo", "0.1.0", &[], None, None).required("lookup stale");
         assert_eq!(miss, None, "stale/wasm modules must not match NATIVE_BOOTSTRAP_HEADER ({})", super::NATIVE_BOOTSTRAP_HEADER);
 
         // Current native bootstrap header placed alongside stale/wasm modules matches uniquely (never Ambiguous).
         let fresh_dir = store.join("build-script/modules/fresh-native-1");
-        fs::create_dir_all(&fresh_dir).expect("create fresh dir");
+        fs::create_dir_all(&fresh_dir).required("create fresh dir");
         fs::write(
             fresh_dir.join("identity"),
             format!("{}\nname demo\nversion 0.1.0\nfeatures \nbuilder native\n", super::NATIVE_BOOTSTRAP_HEADER),
         )
-        .expect("write fresh identity");
-        let hit = super::module_of_files_and_deps(&store, "demo", "0.1.0", &[], None, None).expect("lookup native 1");
+        .required("write fresh identity");
+        let hit = super::module_of_files_and_deps(&store, "demo", "0.1.0", &[], None, None).required("lookup native 1");
         assert_eq!(hit, Some(fresh_dir));
 
         let _ = fs::remove_dir_all(&store);
@@ -1984,29 +1985,29 @@ mod tests {
         let _ = fs::remove_dir_all(&store);
         let host = "aarch64-apple-darwin";
         let other_dir = store.join("build-script/modules/non-v3-native");
-        fs::create_dir_all(&other_dir).expect("create non-v3 native dir");
+        fs::create_dir_all(&other_dir).required("create non-v3 native dir");
         fs::write(
             other_dir.join("identity"),
             format!("blaze build-script module 2\nname libproc\nversion 0.14.11\nfeatures \ntarget {host}\nbuilder bootstrap\n"),
         )
-        .expect("write non-v3 native identity");
+        .required("write non-v3 native identity");
 
         // Non-v3 native record is ignored.
-        let miss = super::module_of_native(&store, "libproc", "0.14.11", &[], host, None).expect("lookup non-v3 native");
+        let miss = super::module_of_native(&store, "libproc", "0.14.11", &[], host, None).required("lookup non-v3 native");
         assert_eq!(miss, None, "non-v3 native module must not match NATIVE_MODULE_HEADER ({})", super::NATIVE_MODULE_HEADER);
 
         // Existing v3 native record coexisting beside non-v3 matches uniquely (no re-bootstrap, never Ambiguous).
         let v3_dir = store.join("build-script/modules/existing-native-v3");
-        fs::create_dir_all(&v3_dir).expect("create native v3 dir");
+        fs::create_dir_all(&v3_dir).required("create native v3 dir");
         fs::write(
             v3_dir.join("identity"),
             format!("{}\nname libproc\nversion 0.14.11\nfeatures \ntarget {host}\nbuilder bootstrap\n", super::NATIVE_MODULE_HEADER),
         )
-        .expect("write native v3 identity");
-        let hit = super::module_of_native(&store, "libproc", "0.14.11", &[], host, None).expect("lookup native v3");
+        .required("write native v3 identity");
+        let hit = super::module_of_native(&store, "libproc", "0.14.11", &[], host, None).required("lookup native v3");
         assert_eq!(hit.as_ref(), Some(&v3_dir));
         let sidecar = v3_dir.join(crate::include_reads::SIDECAR);
-        fs::write(&sidecar, b"broken").expect("malformed include manifest");
+        fs::write(&sidecar, b"broken").required("malformed include manifest");
         let error = super::module_of_native(&store, "libproc", "0.14.11", &[], host, None).expect_err("bad sidecar");
         assert!(matches!(error, super::ModuleLookupError::Identity { path, .. } if path == sidecar));
 
@@ -2019,13 +2020,13 @@ mod tests {
         let _ = fs::remove_dir_all(&store);
         let host = "aarch64-apple-darwin";
         let native1_dir = store.join("build-script/modules/existing-native-1");
-        fs::create_dir_all(&native1_dir).expect("create native 1 dir");
+        fs::create_dir_all(&native1_dir).required("create native 1 dir");
         fs::write(
             native1_dir.join("identity"),
             format!("{}\nname reth-mdbx-sys\nversion 2.11.0\nfeatures \ntarget {host}\n", super::NATIVE_BOOTSTRAP_HEADER),
         )
-        .expect("write native 1 identity");
-        let hit = super::module_of_native_files(&store, "reth-mdbx-sys", "2.11.0", &[], host, None, None).expect("lookup native 1");
+        .required("write native 1 identity");
+        let hit = super::module_of_native_files(&store, "reth-mdbx-sys", "2.11.0", &[], host, None, None).required("lookup native 1");
         assert_eq!(hit, Some(native1_dir));
 
         let _ = fs::remove_dir_all(&store);
@@ -2051,7 +2052,7 @@ mod tests {
         // 1. Legacy pre-fix self-compiled `builder blaze-native` record lacking a `producer` line
         //    must NEVER be reused by a producer-keyed lookup.
         let stale_dir = store.join("build-script/modules/stale-unkeyed-blaze-native");
-        fs::create_dir_all(&stale_dir).expect("create stale dir");
+        fs::create_dir_all(&stale_dir).required("create stale dir");
         fs::write(
             stale_dir.join("identity"),
             format!(
@@ -2060,10 +2061,10 @@ mod tests {
                 super::NATIVE_SELF_LINE,
             ),
         )
-        .expect("write stale identity");
+        .required("write stale identity");
         assert_eq!(
             super::module_of_native_files(&store, "serde", "1.0.219", &["std", "default"], host, None, Some(prod_a))
-                .expect("lookup stale with prod_a"),
+                .required("lookup stale with prod_a"),
             None,
             "producer-keyed lookup must miss legacy untagged `builder blaze-native` record"
         );
@@ -2071,7 +2072,7 @@ mod tests {
         // 2. Publish `prod_a` and `prod_b` side-by-side beside the stale record: each producer hits
         //    ONLY its own record, `prod_c` misses cleanly, and zero `Ambiguous` collisions occur.
         let dir_a = store.join("build-script/modules/self-prod-a");
-        fs::create_dir_all(&dir_a).expect("create dir_a");
+        fs::create_dir_all(&dir_a).required("create dir_a");
         fs::write(
             dir_a.join("identity"),
             format!(
@@ -2081,10 +2082,10 @@ mod tests {
                 super::NATIVE_SELF_LINE,
             ),
         )
-        .expect("write dir_a identity");
+        .required("write dir_a identity");
 
         let dir_b = store.join("build-script/modules/self-prod-b");
-        fs::create_dir_all(&dir_b).expect("create dir_b");
+        fs::create_dir_all(&dir_b).required("create dir_b");
         fs::write(
             dir_b.join("identity"),
             format!(
@@ -2094,23 +2095,23 @@ mod tests {
                 super::NATIVE_SELF_LINE,
             ),
         )
-        .expect("write dir_b identity");
+        .required("write dir_b identity");
 
         assert_eq!(
             super::module_of_native(&store, "serde", "1.0.219", &["default", "std"], host, Some(prod_a))
-                .expect("lookup prod_a"),
+                .required("lookup prod_a"),
             Some(dir_a.clone()),
             "prod_a must hit its own cached build-script module"
         );
         assert_eq!(
             super::module_of_native(&store, "serde", "1.0.219", &["default", "std"], host, Some(prod_b))
-                .expect("lookup prod_b"),
+                .required("lookup prod_b"),
             Some(dir_b.clone()),
             "prod_b must hit its own cached build-script module"
         );
         assert_eq!(
             super::module_of_native(&store, "serde", "1.0.219", &["default", "std"], host, Some(prod_c))
-                .expect("lookup prod_c"),
+                .required("lookup prod_c"),
             None,
             "upgraded prod_c must miss prod_a and prod_b records"
         );
@@ -2118,7 +2119,7 @@ mod tests {
         // 3. Path-package `files <hex>` lookup is also isolated by `producer`.
         let files_hex = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         let path_a = store.join("build-script/modules/path-prod-a");
-        fs::create_dir_all(&path_a).expect("create path_a");
+        fs::create_dir_all(&path_a).required("create path_a");
         fs::write(
             path_a.join("identity"),
             format!(
@@ -2128,28 +2129,28 @@ mod tests {
                 super::NATIVE_SELF_LINE,
             ),
         )
-        .expect("write path_a");
+        .required("write path_a");
         assert_eq!(
             super::module_of_native_files(&store, "local-pkg", "0.1.0", &[], host, Some(files_hex), Some(prod_a))
-                .expect("lookup path prod_a"),
+                .required("lookup path prod_a"),
             Some(path_a.clone())
         );
         assert_eq!(
             super::module_of_native_files(&store, "local-pkg", "0.1.0", &[], host, Some(files_hex), Some(prod_b))
-                .expect("lookup path prod_b"),
+                .required("lookup path prod_b"),
             None,
             "path-package build script under prod_a must not be reused by prod_b"
         );
 
         // Exact admission resolves distinct build closures before ambiguity.
         let other = store.join("build-script/modules/path-prod-a-other-deps");
-        fs::create_dir_all(&other).expect("create second closure");
-        let identity = fs::read_to_string(path_a.join("identity")).expect("read path identity");
-        fs::write(other.join("identity"), format!("{identity}build-deps {prod_b}\n")).expect("write second closure");
+        fs::create_dir_all(&other).required("create second closure");
+        let identity = fs::read_to_string(path_a.join("identity")).required("read path identity");
+        fs::write(other.join("identity"), format!("{identity}build-deps {prod_b}\n")).required("write second closure");
         let exact = |build_deps: Option<&str>| super::module_of_native_inputs(
             &store, "local-pkg", "0.1.0", &[], host,
             super::NativeInputs { files: Some(files_hex), build_deps, producer: prod_a },
-        ).expect("lookup closure").map(|(dir, _)| dir);
+        ).required("lookup closure").map(|(dir, _)| dir);
         assert_eq!(exact(None), Some(path_a));
         assert_eq!(exact(Some(prod_b)), Some(other));
         assert_eq!(exact(Some(prod_c)), None);
@@ -2157,7 +2158,7 @@ mod tests {
         // 4. Untagged bootstrap fixture (`builder bootstrap`) is accepted by `prod_c` when no
         //    exact `prod_c` record exists, yet yields to exact `prod_a` without `Ambiguous`.
         let boot_dir = store.join("build-script/modules/bootstrap-fixture");
-        fs::create_dir_all(&boot_dir).expect("create boot_dir");
+        fs::create_dir_all(&boot_dir).required("create boot_dir");
         fs::write(
             boot_dir.join("identity"),
             format!(
@@ -2165,25 +2166,25 @@ mod tests {
                 super::NATIVE_MODULE_HEADER,
             ),
         )
-        .expect("write boot_dir");
+        .required("write boot_dir");
         assert!(super::module_of_native_inputs(
             &store, "serde", "1.0.219", &["default", "std"], host,
             super::NativeInputs { files: None, build_deps: None, producer: prod_c },
-        ).expect("lookup exact producer").is_none());
+        ).required("lookup exact producer").is_none());
         assert_eq!(
             super::module_of_native(&store, "serde", "1.0.219", &["default", "std"], host, Some(prod_c))
-                .expect("prod_c falls back to bootstrap fixture"),
+                .required("prod_c falls back to bootstrap fixture"),
             Some(boot_dir)
         );
         assert_eq!(
             super::module_of_native(&store, "serde", "1.0.219", &["default", "std"], host, Some(prod_a))
-                .expect("prod_a prefers exact producer match over bootstrap fixture"),
+                .required("prod_a prefers exact producer match over bootstrap fixture"),
             Some(dir_a)
         );
 
         // 5. Two duplicate records with the SAME `producer` still fail loudly with `Ambiguous`.
         let dup_a = store.join("build-script/modules/self-prod-a-dup");
-        fs::create_dir_all(&dup_a).expect("create dup_a");
+        fs::create_dir_all(&dup_a).required("create dup_a");
         fs::write(
             dup_a.join("identity"),
             format!(
@@ -2193,7 +2194,7 @@ mod tests {
                 super::NATIVE_SELF_LINE,
             ),
         )
-        .expect("write dup_a");
+        .required("write dup_a");
         assert!(
             matches!(
                 super::module_of_native(&store, "serde", "1.0.219", &["default", "std"], host, Some(prod_a)),
@@ -2221,8 +2222,8 @@ mod tests {
         };
         let lock_a_text = mk_lock("1111111111111111111111111111111111111111111111111111111111111111");
         let lock_b_text = mk_lock("2222222222222222222222222222222222222222222222222222222222222222");
-        let lock_a = Lock::read(lock_a_text.as_bytes(), alloc).expect("lock_a");
-        let lock_b = Lock::read(lock_b_text.as_bytes(), alloc).expect("lock_b");
+        let lock_a = Lock::read(lock_a_text.as_bytes(), alloc).required("lock_a");
+        let lock_b = Lock::read(lock_b_text.as_bytes(), alloc).required("lock_b");
 
         // Host Linux UnitGraph has app(BuildScript) -> rustix(Lib), with NO `errno` unit!
         let mut bs_deps = graph_column(alloc);
@@ -2235,7 +2236,7 @@ mod tests {
             kind: UnitKind::BuildScript,
             for_host: true,
             feature_side: blaze_unit_graph::HostFeatureSide::Target,
-            edition: edition::PackageEdition::of_manifest("2021").expect("2021"),
+            edition: edition::PackageEdition::of_manifest("2021").required("2021"),
             crate_name: Text::from_str_in("build_script_build", alloc),
             root: Text::from_str_in("build.rs", alloc),
             features: graph_column(alloc),
@@ -2251,7 +2252,7 @@ mod tests {
             kind: UnitKind::Lib,
             for_host: true,
             feature_side: blaze_unit_graph::HostFeatureSide::Host,
-            edition: edition::PackageEdition::of_manifest("2021").expect("2021"),
+            edition: edition::PackageEdition::of_manifest("2021").required("2021"),
             crate_name: Text::from_str_in("rustix", alloc),
             root: Text::from_str_in("src/lib.rs", alloc),
             features: graph_column(alloc),
@@ -2263,11 +2264,11 @@ mod tests {
         let graph = UnitGraph { units, resolver: Resolver::V2, meta: graph_column(alloc), left_out: graph_column(alloc) };
 
         let d1 = super::script_deps_digest(&graph, None, &lock_a, UnitId(0), |_| None)
-            .expect("frame ok")
-            .expect("digest a");
+            .required("frame ok")
+            .required("digest a");
         let d2 = super::script_deps_digest(&graph, None, &lock_b, UnitId(0), |_| None)
-            .expect("frame ok")
-            .expect("digest b");
+            .required("frame ok")
+            .required("digest b");
         assert_ne!(d1, d2, "script_deps_digest must change when a wasm64-only transitive locked dep (`errno`) changes");
 
         let mut graph = graph;
@@ -2298,8 +2299,8 @@ mod tests {
         };
         let lock_only_a_txt = mk_lock_only("1111111111111111111111111111111111111111111111111111111111111111");
         let lock_only_b_txt = mk_lock_only("2222222222222222222222222222222222222222222222222222222222222222");
-        let lock_only_a = Lock::read(lock_only_a_txt.as_bytes(), alloc).expect("lock_only_a");
-        let lock_only_b = Lock::read(lock_only_b_txt.as_bytes(), alloc).expect("lock_only_b");
+        let lock_only_a = Lock::read(lock_only_a_txt.as_bytes(), alloc).required("lock_only_a");
+        let lock_only_b = Lock::read(lock_only_b_txt.as_bytes(), alloc).required("lock_only_b");
 
         let mut units_empty = graph_column(alloc);
         units_empty.push(Unit {
@@ -2309,7 +2310,7 @@ mod tests {
             kind: UnitKind::BuildScript,
             for_host: true,
             feature_side: blaze_unit_graph::HostFeatureSide::Target,
-            edition: edition::PackageEdition::of_manifest("2021").expect("2021"),
+            edition: edition::PackageEdition::of_manifest("2021").required("2021"),
             crate_name: Text::from_str_in("build_script_build", alloc),
             root: Text::from_str_in("build.rs", alloc),
             features: graph_column(alloc),
@@ -2320,16 +2321,16 @@ mod tests {
         });
         let graph_empty = UnitGraph { units: units_empty, resolver: Resolver::V2, meta: graph_column(alloc), left_out: graph_column(alloc) };
         let only_a = super::script_deps_digest(&graph_empty, None, &lock_only_a, UnitId(0), |_| None)
-            .expect("frame ok")
-            .expect("must return Some even when host Unit.deps is empty");
+            .required("frame ok")
+            .required("must return Some even when host Unit.deps is empty");
         let only_b = super::script_deps_digest(&graph_empty, None, &lock_only_b, UnitId(0), |_| None)
-            .expect("frame ok")
-            .expect("must return Some for lock b");
+            .required("frame ok")
+            .required("must return Some for lock b");
         assert_ne!(only_a, only_b, "digest must change when the sole WASI-only direct build-dep changes");
 
         // Control: when `app` truly has NO lock deps at all, still returns `Ok(None)`.
-        let lock_none = Lock::read(b"version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n", alloc).expect("lock_none");
-        assert_eq!(super::script_deps_digest(&graph_empty, None, &lock_none, UnitId(0), |_| None).expect("frame ok"), None);
+        let lock_none = Lock::read(b"version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n", alloc).required("lock_none");
+        assert_eq!(super::script_deps_digest(&graph_empty, None, &lock_none, UnitId(0), |_| None).required("frame ok"), None);
 
         // Case B: `app` has a host-active build-dep `host_dep`, a WASI-only direct path build-dep
         // `wasi_path` (resolved in `wasm_graph`), AND a normal workspace member dep `normal_dep`
@@ -2343,7 +2344,7 @@ mod tests {
             [[package]]\nname = \"wasi_path\"\nversion = \"0.1.0\"\n\n\
             [[package]]\nname = \"normal_dep\"\nversion = \"0.1.0\"\n\n\
             [[package]]\nname = \"dev_dep\"\nversion = \"0.1.0\"\n";
-        let lock_sib = Lock::read(lock_sib_txt.as_bytes(), alloc).expect("lock_sib");
+        let lock_sib = Lock::read(lock_sib_txt.as_bytes(), alloc).required("lock_sib");
         let mk_unit = |pkg: u32, name: &str, kind: UnitKind<'static>, deps: &[(&str, u32)]| {
             let mut udeps = graph_column(alloc);
             for &(dname, uid) in deps {
@@ -2356,7 +2357,7 @@ mod tests {
                 kind,
                 for_host: true,
                 feature_side: blaze_unit_graph::HostFeatureSide::Target,
-                edition: edition::PackageEdition::of_manifest("2021").expect("2021"),
+                edition: edition::PackageEdition::of_manifest("2021").required("2021"),
                 crate_name: Text::from_str_in(name, alloc),
                 root: Text::from_str_in(if name == "app" { "build.rs" } else { "src/lib.rs" }, alloc),
                 features: graph_column(alloc),
@@ -2385,16 +2386,16 @@ mod tests {
             LockId(3) | LockId(4) => panic!("must never hash normal/dev path dep {id:?} when wasm_graph is present"),
             LockId(_) => None,
         })
-        .expect("frame ok")
-        .expect("sib a");
+        .required("frame ok")
+        .required("sib a");
         let sib_b = super::script_deps_digest(&graph_sib, Some(&wg_sib), &lock_sib, UnitId(0), |id| match id {
             LockId(1) => Some("host-v1".into()),
             LockId(2) => Some("wasi-v2".into()),
             LockId(3) | LockId(4) => panic!("must never hash normal/dev path dep {id:?} when wasm_graph is present"),
             LockId(_) => None,
         })
-        .expect("frame ok")
-        .expect("sib b");
+        .required("frame ok")
+        .required("sib b");
         assert_ne!(sib_a, sib_b, "digest must change when a sibling direct WASI-only path build-dep changes");
 
         // Without `wasm_graph` (minimal toolchain fallback), `normal_dep` (3) and `dev_dep` (4)
@@ -2409,15 +2410,15 @@ mod tests {
             LockId(3) | LockId(4) => panic!("must never hash normal/dev path dep {id:?} outside active_graph"),
             LockId(_) => None,
         })
-        .expect("frame ok")
-        .expect("no_wg_a");
+        .required("frame ok")
+        .required("no_wg_a");
         let no_wg_b = super::script_deps_digest(&graph_sib, None, &lock_sib, UnitId(0), |id| match id {
             LockId(1) => Some("host-v2".into()),
             LockId(3) | LockId(4) => panic!("must never hash normal/dev path dep {id:?} outside active_graph"),
             LockId(_) => None,
         })
-        .expect("frame ok")
-        .expect("no_wg_b");
+        .required("frame ok")
+        .required("no_wg_b");
         assert_ne!(no_wg_a, no_wg_b, "editing actual host build-dep must still move digest without wasm_graph");
 
         // Case C: when `wasm_graph` toggles a WASI-only dep feature (e.g. unified from a sibling),
@@ -2437,7 +2438,7 @@ mod tests {
                 kind: UnitKind::BuildScript,
                 for_host: true,
                 feature_side: blaze_unit_graph::HostFeatureSide::Target,
-                edition: edition::PackageEdition::of_manifest("2021").expect("2021"),
+                edition: edition::PackageEdition::of_manifest("2021").required("2021"),
                 crate_name: Text::from_str_in("build_script_build", alloc),
                 root: Text::from_str_in("build.rs", alloc),
                 features: graph_column(alloc),
@@ -2453,7 +2454,7 @@ mod tests {
                 kind: UnitKind::Lib,
                 for_host: true,
                 feature_side: blaze_unit_graph::HostFeatureSide::Host,
-                edition: edition::PackageEdition::of_manifest("2021").expect("2021"),
+                edition: edition::PackageEdition::of_manifest("2021").required("2021"),
                 crate_name: Text::from_str_in("wasi_only", alloc),
                 root: Text::from_str_in("src/lib.rs", alloc),
                 features: wf,
@@ -2467,11 +2468,11 @@ mod tests {
         let wg_on = mk_wg(&["extra_wasi"]);
         let wg_off = mk_wg(&[]);
         let feat_on = super::script_deps_digest(&graph_empty, Some(&wg_on), &lock_only_a, UnitId(0), |_| None)
-            .expect("frame ok")
-            .expect("feat_on");
+            .required("frame ok")
+            .required("feat_on");
         let feat_off = super::script_deps_digest(&graph_empty, Some(&wg_off), &lock_only_a, UnitId(0), |_| None)
-            .expect("frame ok")
-            .expect("feat_off");
+            .required("frame ok")
+            .required("feat_off");
         assert_ne!(feat_on, feat_off, "script_deps_digest must change when a WASI-only dep feature toggles in wasm_graph");
     }
 
@@ -2485,7 +2486,7 @@ mod tests {
             [[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\n \"dup 0.1.0 (registry+https://github.com/rust-lang/crates.io-index)\",\n \"dup 0.1.0 (git+https://example.com/dup.git#aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa)\",\n]\n\n\
             [[package]]\nname = \"dup\"\nversion = \"0.1.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"1111111111111111111111111111111111111111111111111111111111111111\"\n\n\
             [[package]]\nname = \"dup\"\nversion = \"0.1.0\"\nsource = \"git+https://example.com/dup.git#aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n";
-        let lock = Lock::read(lock_text.as_bytes(), alloc).expect("lock");
+        let lock = Lock::read(lock_text.as_bytes(), alloc).required("lock");
 
         let mk_graph = |feats_reg: &[&str], feats_git: &[&str]| {
             let mut bs_deps = graph_column(alloc);
@@ -2506,7 +2507,7 @@ mod tests {
                 kind: UnitKind::BuildScript,
                 for_host: true,
                 feature_side: blaze_unit_graph::HostFeatureSide::Target,
-                edition: edition::PackageEdition::of_manifest("2021").expect("2021"),
+                edition: edition::PackageEdition::of_manifest("2021").required("2021"),
                 crate_name: Text::from_str_in("build_script_build", alloc),
                 root: Text::from_str_in("build.rs", alloc),
                 features: graph_column(alloc),
@@ -2522,7 +2523,7 @@ mod tests {
                 kind: UnitKind::Lib,
                 for_host: true,
                 feature_side: blaze_unit_graph::HostFeatureSide::Host,
-                edition: edition::PackageEdition::of_manifest("2021").expect("2021"),
+                edition: edition::PackageEdition::of_manifest("2021").required("2021"),
                 crate_name: Text::from_str_in("dup", alloc),
                 root: Text::from_str_in("src/lib.rs", alloc),
                 features: mk_feats(feats_reg),
@@ -2538,7 +2539,7 @@ mod tests {
                 kind: UnitKind::Lib,
                 for_host: true,
                 feature_side: blaze_unit_graph::HostFeatureSide::Host,
-                edition: edition::PackageEdition::of_manifest("2021").expect("2021"),
+                edition: edition::PackageEdition::of_manifest("2021").required("2021"),
                 crate_name: Text::from_str_in("dup", alloc),
                 root: Text::from_str_in("src/lib.rs", alloc),
                 features: mk_feats(feats_git),
@@ -2559,7 +2560,7 @@ mod tests {
                 kind: UnitKind::BuildScript,
                 for_host: true,
                 feature_side: blaze_unit_graph::HostFeatureSide::Target,
-                edition: edition::PackageEdition::of_manifest("2021").expect("2021"),
+                edition: edition::PackageEdition::of_manifest("2021").required("2021"),
                 crate_name: Text::from_str_in("build_script_build", alloc),
                 root: Text::from_str_in("build.rs", alloc),
                 features: graph_column(alloc),
@@ -2573,11 +2574,11 @@ mod tests {
         let wg_ab = mk_graph(&["feat_a"], &["feat_b"]);
         let wg_ba = mk_graph(&["feat_b"], &["feat_a"]);
         let d_ab = super::script_deps_digest(&host_empty, Some(&wg_ab), &lock, UnitId(0), |_| None)
-            .expect("frame ok")
-            .expect("d_ab");
+            .required("frame ok")
+            .required("d_ab");
         let d_ba = super::script_deps_digest(&host_empty, Some(&wg_ba), &lock, UnitId(0), |_| None)
-            .expect("frame ok")
-            .expect("d_ba");
+            .required("frame ok")
+            .required("d_ba");
         assert_ne!(
             d_ab, d_ba,
             "swapping features A and B between two same-name/version packages from different sources must change script_deps_digest"
@@ -2608,7 +2609,7 @@ mod tests {
             [[package]]\nname = \"build_dep_trans\"\nversion = \"0.1.0\"\n\n\
             [[package]]\nname = \"normal_or_dev_path\"\nversion = \"0.1.0\"\n\n\
             [[package]]\nname = \"dep_bs_helper\"\nversion = \"0.1.0\"\n";
-        let lock = Lock::read(lock_txt.as_bytes(), alloc).expect("lock");
+        let lock = Lock::read(lock_txt.as_bytes(), alloc).required("lock");
 
         let mk_unit = |pkg: u32, name: &str, kind: UnitKind<'static>, feats: &[&str], deps: &[(&str, u32)], bs: Option<u32>| {
             let mut d = graph_column(alloc);
@@ -2627,7 +2628,7 @@ mod tests {
                 kind,
                 for_host: true,
                 feature_side: blaze_unit_graph::HostFeatureSide::Target,
-                edition: edition::PackageEdition::of_manifest("2021").expect("2021"),
+                edition: edition::PackageEdition::of_manifest("2021").required("2021"),
                 crate_name: Text::from_str_in(name, alloc),
                 root: Text::from_str_in(root, alloc),
                 features: f,
@@ -2648,7 +2649,7 @@ mod tests {
             push_lock_id(&mut zero_calls, id, alloc);
             Some(format!("digest-{}", id.0))
         })
-        .expect("frame ok");
+        .required("frame ok");
         assert_eq!(zero_digest, None, "std-only build.rs with zero build-deps must return None when wasm_graph is present");
         assert!(zero_calls.is_empty(), "zero build-deps must never hash normal/dev path deps in Cargo.lock");
 
@@ -2681,8 +2682,8 @@ mod tests {
                     LockId(_) => None,
                 }
             })
-            .expect("frame ok")
-            .expect("some digest");
+            .required("frame ok")
+            .required("some digest");
             (digest, calls)
         };
 
@@ -2711,7 +2712,7 @@ mod tests {
             push_lock_id(&mut fallback_calls, id, alloc);
             Some(format!("fb-{}", id.0))
         })
-        .expect("frame ok");
+        .required("frame ok");
         for pkg_idx in 0..5u32 {
             assert!(
                 fallback_calls.iter().filter(|&&id| id == LockId(pkg_idx)).count() <= 1,
@@ -2723,65 +2724,65 @@ mod tests {
     #[test]
     fn script_digest_resolves_qualified_includes_and_static_concat_lexically() {
         let dir = env::temp_dir().join(format!("blaze-script-includes-{}", process::id()));
-        fs::create_dir_all(dir.join("src")).expect("script folder");
-        fs::write(dir.join("Cargo.toml"), "[package]\nname = \"s\"\n").expect("manifest");
+        fs::create_dir_all(dir.join("src")).required("script folder");
+        fs::write(dir.join("Cargo.toml"), "[package]\nname = \"s\"\n").required("manifest");
         fs::write(dir.join("build.rs"), r##"
             ::core::include!(r#"src/helper.rs"#);
             const IGNORED: &str = std::stringify!(include_bytes!(env!("DYNAMIC")));
             const RAW: &[u8] = br#"include!("ignored")"#;
-        "##).expect("entry");
+        "##).required("entry");
         fs::write(dir.join("src/helper.rs"), r##"
             const TEXT: &str = core::include_str!(::std::concat!(
                 core::env!(r#"CARGO_MANIFEST_DIR"#,), "/absent/../", concat!("msg", ".txt"),));
             const DATA: &[u8] = std::include_bytes![concat!("../", r"blob.bin"),];
-        "##).expect("helper");
-        let digest = || super::script_files_digest(&dir, "build.rs").expect("digest");
+        "##).required("helper");
+        let digest = || super::script_files_digest(&dir, "build.rs").required("digest");
         let absent = digest();
-        let (pin, candidates) = super::script_files_digest_with_reads(&dir, "build.rs").expect("include candidates");
+        let (pin, candidates) = super::script_files_digest_with_reads(&dir, "build.rs").required("include candidates");
         assert_eq!(pin, absent);
         let mut expected = crate::include_reads::ReadSet::default();
-        let helper = fs::read(dir.join("src/helper.rs")).expect("helper source");
-        expected.record(crate::include_reads::Scope::Package, "src/helper.rs", Some(&helper)).expect("source");
+        let helper = fs::read(dir.join("src/helper.rs")).required("helper source");
+        expected.record(crate::include_reads::Scope::Package, "src/helper.rs", Some(&helper)).required("source");
         for path in ["msg.txt", "blob.bin"] {
-            expected.record(crate::include_reads::Scope::Package, path, None).expect("absent data");
+            expected.record(crate::include_reads::Scope::Package, path, None).required("absent data");
         }
         assert_eq!(candidates, expected);
-        fs::write(dir.join("blob.bin"), [0xffu8]).expect("binary");
+        fs::write(dir.join("blob.bin"), [0xffu8]).required("binary");
         let binary = digest();
         expected = crate::include_reads::ReadSet::default();
-        expected.record(crate::include_reads::Scope::Package, "src/helper.rs", Some(&helper)).expect("source");
-        expected.record(crate::include_reads::Scope::Package, "msg.txt", None).expect("absent text");
-        expected.record(crate::include_reads::Scope::Package, "blob.bin", Some(&[0xff])).expect("binary data");
-        assert_eq!(super::script_files_digest_with_reads(&dir, "build.rs").expect("binary read").1, expected);
+        expected.record(crate::include_reads::Scope::Package, "src/helper.rs", Some(&helper)).required("source");
+        expected.record(crate::include_reads::Scope::Package, "msg.txt", None).required("absent text");
+        expected.record(crate::include_reads::Scope::Package, "blob.bin", Some(&[0xff])).required("binary data");
+        assert_eq!(super::script_files_digest_with_reads(&dir, "build.rs").required("binary read").1, expected);
         assert_ne!(absent, binary);
-        fs::write(dir.join("msg.txt"), "one").expect("text");
+        fs::write(dir.join("msg.txt"), "one").required("text");
         let text = digest();
         assert_ne!(binary, text);
-        fs::write(dir.join("msg.txt"), "two").expect("edit");
+        fs::write(dir.join("msg.txt"), "two").required("edit");
         assert_ne!(text, digest());
-        fs::remove_file(dir.join("msg.txt")).expect("delete");
+        fs::remove_file(dir.join("msg.txt")).required("delete");
         assert_eq!(binary, digest());
-        fs::write(dir.join("build.rs"), r#"include_bytes!("src");"#).expect("directory include");
+        fs::write(dir.join("build.rs"), r#"include_bytes!("src");"#).required("directory include");
         super::script_files_digest(&dir, "build.rs").expect_err("directory is not an absent input");
         super::script_files_digest_with_reads(&dir, "build.rs").expect_err("directory is not an absent input");
         for argument in [r#""""#, r#"b"blob.bin""#, r#"br"blob.bin""#, r#""bad\0path""#, r#"concat!("foo", env!("OTHER"))"#] {
-            fs::write(dir.join("build.rs"), format!("std::include_bytes!({argument});")).expect("bad include");
+            fs::write(dir.join("build.rs"), format!("std::include_bytes!({argument});")).required("bad include");
             let error = super::script_files_digest(&dir, "build.rs").expect_err("invalid path expression");
             assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
         }
-        fs::write(dir.join("build.rs"), r#"include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../escape"));"#).expect("escape");
+        fs::write(dir.join("build.rs"), r#"include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../escape"));"#).required("escape");
         let error = super::script_files_digest(&dir, "build.rs").expect_err("outside package");
         assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
-        fs::remove_dir_all(dir).expect("clean up");
+        fs::remove_dir_all(dir).required("clean up");
     }
 
     #[test]
     fn script_digest_follows_declared_modules_only_and_breaks_cycles() {
         let dir = env::temp_dir().join(format!("blaze-script-modules-{}", process::id()));
         for folder in ["helper", "top", "custom/inner", "src"] {
-            fs::create_dir_all(dir.join(folder)).expect("script folder");
+            fs::create_dir_all(dir.join(folder)).required("script folder");
         }
-        fs::write(dir.join("Cargo.toml"), "[package]\nname = \"s\"\nbuild = \"entry.rs\"\n").expect("manifest");
+        fs::write(dir.join("Cargo.toml"), "[package]\nname = \"s\"\nbuild = \"entry.rs\"\n").required("manifest");
         fs::write(dir.join("entry.rs"), r##"
             mod /* outer /* nested */ */ helper;
             mod top;
@@ -2799,29 +2800,29 @@ mod tests {
             /* mod src; */
             const TEXT: &str = r#"#[path = "src/lib.rs"] mod ignored;"#;
             fn main() {}
-        "##).expect("entry");
+        "##).required("entry");
         fs::write(dir.join("src/extra.rs"), r#"
             fn nested() { println!("{:?}", include_bytes!("data.bin")); }
             const MSG: &str = r#include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/msg.txt"));
-        "#).expect("include");
-        fs::write(dir.join("msg.txt"), "hello").expect("message");
-        fs::write(dir.join("src/data.bin"), [255u8]).expect("binary");
-        fs::write(dir.join("helper/mod.rs"), "mod sub;").expect("helper");
-        fs::write(dir.join("helper/sub.rs"), "#[path = \"../entry.rs\"] mod cycle;").expect("cycle");
-        fs::write(dir.join("top.rs"), "mod leaf;").expect("top");
-        fs::write(dir.join("top/leaf.bl"), "").expect("leaf");
-        fs::write(dir.join("custom/foo.rs"), "mod inner { mod leaf; }").expect("custom");
-        fs::write(dir.join("custom/inner/leaf.rs"), "").expect("inline child");
-        fs::create_dir_all(dir.join("choices")).expect("conditional folder");
-        fs::write(dir.join("choices/config.rs"), "").expect("conditional");
-        fs::write(dir.join("choices/other.rs"), "").expect("nested conditional");
-        fs::write(dir.join("choices/configured.rs"), "").expect("default");
-        fs::write(dir.join("src/lib.rs"), "").expect("library");
-        let digest = || super::script_files_digest(&dir, "entry.rs").expect("digest");
+        "#).required("include");
+        fs::write(dir.join("msg.txt"), "hello").required("message");
+        fs::write(dir.join("src/data.bin"), [255u8]).required("binary");
+        fs::write(dir.join("helper/mod.rs"), "mod sub;").required("helper");
+        fs::write(dir.join("helper/sub.rs"), "#[path = \"../entry.rs\"] mod cycle;").required("cycle");
+        fs::write(dir.join("top.rs"), "mod leaf;").required("top");
+        fs::write(dir.join("top/leaf.bl"), "").required("leaf");
+        fs::write(dir.join("custom/foo.rs"), "mod inner { mod leaf; }").required("custom");
+        fs::write(dir.join("custom/inner/leaf.rs"), "").required("inline child");
+        fs::create_dir_all(dir.join("choices")).required("conditional folder");
+        fs::write(dir.join("choices/config.rs"), "").required("conditional");
+        fs::write(dir.join("choices/other.rs"), "").required("nested conditional");
+        fs::write(dir.join("choices/configured.rs"), "").required("default");
+        fs::write(dir.join("src/lib.rs"), "").required("library");
+        let digest = || super::script_files_digest(&dir, "entry.rs").required("digest");
         let mut before = digest();
-        fs::write(dir.join("src/lib.rs"), "// unrelated").expect("library edit");
+        fs::write(dir.join("src/lib.rs"), "// unrelated").required("library edit");
         assert_eq!(before, digest());
-        fs::write(dir.join("src/data.bin"), [0u8, 255]).expect("binary edit");
+        fs::write(dir.join("src/data.bin"), [0u8, 255]).required("binary edit");
         let after_binary = digest();
         assert_ne!(before, after_binary);
         before = after_binary;
@@ -2830,17 +2831,17 @@ mod tests {
             "custom/inner/leaf.rs", "choices/config.rs", "choices/other.rs", "choices/configured.rs",
         ] {
             let path = dir.join(file);
-            let source = fs::read_to_string(&path).expect("module");
-            fs::write(path, format!("{source}\n// edited")).expect("module edit");
+            let source = fs::read_to_string(&path).required("module");
+            fs::write(path, format!("{source}\n// edited")).required("module edit");
             let after = digest();
             assert_ne!(before, after, "ignored change to {file}");
             before = after;
         }
-        fs::write(dir.join("src/extra.rs"), r#"r#include!(env!("DYNAMIC_PATH"));"#).expect("computed include");
+        fs::write(dir.join("src/extra.rs"), r#"r#include!(env!("DYNAMIC_PATH"));"#).required("computed include");
         let error = super::script_files_digest(&dir, "entry.rs").expect_err("untracked include");
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
         assert!(error.to_string().contains("src/extra.rs"));
-        fs::remove_dir_all(dir).expect("clean up");
+        fs::remove_dir_all(dir).required("clean up");
     }
 
     #[cfg(unix)]
@@ -2849,39 +2850,39 @@ mod tests {
         use std::os::unix::fs::symlink;
 
         let dir = env::temp_dir().join(format!("blaze-script-links-{}", process::id()));
-        fs::create_dir_all(dir.join("custom")).expect("script folder");
-        fs::write(dir.join("Cargo.toml"), "[package]\nname = \"s\"\n").expect("manifest");
-        fs::write(dir.join("build.rs"), r#"#[path = "custom/foo.rs"] mod helper;"#).expect("entry");
+        fs::create_dir_all(dir.join("custom")).required("script folder");
+        fs::write(dir.join("Cargo.toml"), "[package]\nname = \"s\"\n").required("manifest");
+        fs::write(dir.join("build.rs"), r#"#[path = "custom/foo.rs"] mod helper;"#).required("entry");
         for file in ["a.rs", "b.rs"] {
-            fs::write(dir.join(file), "mod child;").expect("link target");
+            fs::write(dir.join(file), "mod child;").required("link target");
         }
         let link = dir.join("custom/foo.rs");
-        symlink("../a.rs", &link).expect("link");
-        fs::write(dir.join("custom/child.rs"), "").expect("child");
-        let digest = || super::script_files_digest(&dir, "build.rs").expect("digest");
+        symlink("../a.rs", &link).required("link");
+        fs::write(dir.join("custom/child.rs"), "").required("child");
+        let digest = || super::script_files_digest(&dir, "build.rs").required("digest");
         let before = digest();
-        fs::write(dir.join("custom/child.rs"), "// edited").expect("child edit");
+        fs::write(dir.join("custom/child.rs"), "// edited").required("child edit");
         let edited = digest();
         assert_ne!(before, edited);
-        super::script_files_digest_with_reads(&dir, "build.rs").expect("local module alias");
-        fs::write(dir.join("build.rs"), r#"include_bytes!("custom/foo.rs");"#).expect("link include");
+        super::script_files_digest_with_reads(&dir, "build.rs").required("local module alias");
+        fs::write(dir.join("build.rs"), r#"include_bytes!("custom/foo.rs");"#).required("link include");
         super::script_files_digest_with_reads(&dir, "build.rs").expect_err("unverifiable include link");
-        fs::write(dir.join("build.rs"), r#"#[path = "custom/foo.rs"] mod helper;"#).expect("restore entry");
-        fs::remove_file(&link).expect("unlink");
-        symlink("../b.rs", &link).expect("retarget");
+        fs::write(dir.join("build.rs"), r#"#[path = "custom/foo.rs"] mod helper;"#).required("restore entry");
+        fs::remove_file(&link).required("unlink");
+        symlink("../b.rs", &link).required("retarget");
         assert_ne!(edited, digest());
-        fs::remove_dir_all(dir).expect("clean up");
+        fs::remove_dir_all(dir).required("clean up");
     }
 
     #[test]
     fn script_digest_rejects_module_escape_even_for_missing_files() {
         let dir = env::temp_dir().join(format!("blaze-script-escape-{}", process::id()));
-        fs::create_dir_all(&dir).expect("script folder");
-        fs::write(dir.join("Cargo.toml"), "[package]\nname = \"s\"\n").expect("manifest");
-        fs::write(dir.join("build.rs"), r#"#[path = "../outside.rs"] mod helper;"#).expect("entry");
+        fs::create_dir_all(&dir).required("script folder");
+        fs::write(dir.join("Cargo.toml"), "[package]\nname = \"s\"\n").required("manifest");
+        fs::write(dir.join("build.rs"), r#"#[path = "../outside.rs"] mod helper;"#).required("entry");
         let error = super::script_files_digest(&dir, "build.rs").expect_err("outside package");
         assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
-        fs::remove_dir_all(dir).expect("clean up");
+        fs::remove_dir_all(dir).required("clean up");
     }
 
     #[test]
@@ -2889,15 +2890,15 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
         let dir = env::temp_dir().join(format!("blaze-script-files-streaming-test-{}", process::id()));
         let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(dir.join("build")).expect("mkdir build");
-        fs::create_dir_all(dir.join("src")).expect("mkdir src");
-        fs::write(dir.join("Cargo.toml"), b"[package]\nname = \"s\"\n").expect("Cargo.toml");
-        fs::write(dir.join("build/main.rs"), b"mod helper; fn main() {}\n").expect("build/main.rs");
-        fs::write(dir.join("build/helper.rs"), b"pub fn h() {}\n").expect("build/helper.rs");
-        fs::create_dir_all(dir.join("build/.git")).expect("mkdir .git");
-        fs::write(dir.join("build/.git/ignored.rs"), b"ignored").expect("VCS metadata");
-        fs::write(dir.join("top.rs"), b"// top\n").expect("top.rs");
-        fs::write(dir.join("src/lib.rs"), b"// ignored by script_files_digest\n").expect("src/lib.rs");
+        fs::create_dir_all(dir.join("build")).required("mkdir build");
+        fs::create_dir_all(dir.join("src")).required("mkdir src");
+        fs::write(dir.join("Cargo.toml"), b"[package]\nname = \"s\"\n").required("Cargo.toml");
+        fs::write(dir.join("build/main.rs"), b"mod helper; fn main() {}\n").required("build/main.rs");
+        fs::write(dir.join("build/helper.rs"), b"pub fn h() {}\n").required("build/helper.rs");
+        fs::create_dir_all(dir.join("build/.git")).required("mkdir .git");
+        fs::write(dir.join("build/.git/ignored.rs"), b"ignored").required("VCS metadata");
+        fs::write(dir.join("top.rs"), b"// top\n").required("top.rs");
+        fs::write(dir.join("src/lib.rs"), b"// ignored by script_files_digest\n").required("src/lib.rs");
 
         let mut entries = [
             ("Cargo.toml", &b"[package]\nname = \"s\"\n"[..]),
@@ -2911,13 +2912,13 @@ mod tests {
             for (p, b) in &entries {
                 wire.extend_from_slice(p.as_bytes());
                 wire.push(0);
-                wire.extend_from_slice(&u64::try_from(b.len()).expect("file length").to_le_bytes());
+                wire.extend_from_slice(&u64::try_from(b.len()).required("file length").to_le_bytes());
                 wire.extend_from_slice(b);
             }
             wire
         };
         let oracle = crate::module::sha256_hex(wire.as_slice());
-        assert_eq!(super::script_files_digest(&dir, "./build/main.rs").expect("digest"), oracle);
+        assert_eq!(super::script_files_digest(&dir, "./build/main.rs").required("digest"), oracle);
         assert_eq!(super::script_files_digest(&dir, "missing.rs").expect_err("required script").kind(), std::io::ErrorKind::NotFound);
 
         let _ = fs::remove_dir_all(&dir);
@@ -2940,8 +2941,8 @@ mod tests {
         };
         let lock_a_txt = mk_lock("1111111111111111111111111111111111111111111111111111111111111111");
         let lock_b_txt = mk_lock("2222222222222222222222222222222222222222222222222222222222222222");
-        let lock_a = Lock::read(lock_a_txt.as_bytes(), alloc).expect("lock_a");
-        let lock_b = Lock::read(lock_b_txt.as_bytes(), alloc).expect("lock_b");
+        let lock_a = Lock::read(lock_a_txt.as_bytes(), alloc).required("lock_a");
+        let lock_b = Lock::read(lock_b_txt.as_bytes(), alloc).required("lock_b");
 
         let mk_unit = |pkg: u32, name: &str, kind: UnitKind<'static>, for_host: bool, feature_side: blaze_unit_graph::HostFeatureSide, feats: &[&str], deps: &[(&str, u32)], bs: Option<u32>| {
             let mut d = graph_column(alloc);
@@ -2960,7 +2961,7 @@ mod tests {
                 kind,
                 for_host,
                 feature_side,
-                edition: edition::PackageEdition::of_manifest("2021").expect("2021"),
+                edition: edition::PackageEdition::of_manifest("2021").required("2021"),
                 crate_name: Text::from_str_in(name, alloc),
                 root: Text::from_str_in(root, alloc),
                 features: f,
@@ -2992,11 +2993,11 @@ mod tests {
         let wg_wrong_side = UnitGraph { units: wg_side_units, resolver: Resolver::V2, meta: graph_column(alloc), left_out: graph_column(alloc) };
 
         let fallback_v1 = super::script_deps_digest(&host_graph, None, &lock_a, UnitId(0), |id| (id == LockId(1)).then(|| "h-v1".to_owned()))
-            .expect("ok")
-            .expect("fallback digest");
+            .required("ok")
+            .required("fallback digest");
         let fallback_v2 = super::script_deps_digest(&host_graph, None, &lock_a, UnitId(0), |id| (id == LockId(1)).then(|| "h-v2".to_owned()))
-            .expect("ok")
-            .expect("fallback digest v2");
+            .required("ok")
+            .required("fallback digest v2");
         assert_ne!(fallback_v1, fallback_v2);
 
         for (label, wg) in [("wrong features", &wg_wrong_feats), ("wrong side", &wg_wrong_side)] {
@@ -3006,8 +3007,8 @@ mod tests {
                     LockId(3) => Some(wasi_hex.to_owned()),
                     LockId(_) => None,
                 })
-                .expect("ok")
-                .expect("mismatched wasm root must not return None")
+                .required("ok")
+                .required("mismatched wasm root must not return None")
             };
             let d1 = run_wg(&lock_a, "h-v1", "w-v1");
             let d_host_edit = run_wg(&lock_a, "h-v2", "w-v1");
@@ -3032,7 +3033,7 @@ mod tests {
         let wg_orphan_host = UnitGraph { units: wg_orphan_host_units, resolver: Resolver::V2, meta: graph_column(alloc), left_out: graph_column(alloc) };
 
         assert_eq!(
-            super::script_deps_digest(&host_side_graph, Some(&wg_orphan_host), &lock_a, UnitId(0), |_| None).expect("ok"),
+            super::script_deps_digest(&host_side_graph, Some(&wg_orphan_host), &lock_a, UnitId(0), |_| None).required("ok"),
             None,
             "orphan Host-side BuildScript in wasm_graph must match Host-side root instead of falling back"
         );
@@ -3057,13 +3058,13 @@ mod tests {
         let d_sup_a = super::script_deps_digest(&host_libc_graph, Some(&wg_sup_a), &lock_a, UnitId(0), |id| {
             panic!("matched superset wasm root with zero build-deps must not fall back to lock path dep {id:?}")
         })
-        .expect("ok")
-        .expect("WASI-added root features must produce Some(digest) for Rule 21");
+        .required("ok")
+        .required("WASI-added root features must produce Some(digest) for Rule 21");
         let d_sup_b = super::script_deps_digest(&host_libc_graph, Some(&wg_sup_b), &lock_a, UnitId(0), |id| {
             panic!("matched superset wasm root with zero build-deps must not fall back to lock path dep {id:?}")
         })
-        .expect("ok")
-        .expect("second WASI-added root feature set must produce Some(digest)");
+        .required("ok")
+        .required("second WASI-added root feature set must produce Some(digest)");
         assert_ne!(d_sup_a, d_sup_b, "distinct WASI-added root features must produce distinct deps digests");
 
         // Negative controls for superset matching:
@@ -3094,11 +3095,11 @@ mod tests {
             ("ambiguous supersets", &host_libc_graph, &wg_ambig),
         ] {
             let d_lock_a = super::script_deps_digest(hg, Some(wg), &lock_a, UnitId(0), lock_pin)
-                .expect("ok")
-                .expect("fallback must return Some");
+                .required("ok")
+                .required("fallback must return Some");
             let d_lock_b = super::script_deps_digest(hg, Some(wg), &lock_b, UnitId(0), lock_pin)
-                .expect("ok")
-                .expect("fallback must return Some for lock_b");
+                .required("ok")
+                .required("fallback must return Some for lock_b");
             assert_ne!(d_lock_a, d_lock_b, "{label}: must fall back to lock walk instead of matching invalid wasm root");
         }
     }

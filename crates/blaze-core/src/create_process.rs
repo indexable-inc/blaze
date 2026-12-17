@@ -183,14 +183,14 @@ fn invalid(message: String) -> io::Error {
 mod tests {
     use blaze_sim::{Config, Tape};
 
-    use super::*;
+    use super::{DropWith, EQUALS, LinearGuard, QUOTE, SLASH, io, wide_command_line, wide_environment};
 
     fn wide(text: &str) -> Vec<u16> {
         text.encode_utf16().collect()
     }
 
     fn text(units: &[u16]) -> String {
-        String::from_utf16(units).unwrap()
+        crate::ok(String::from_utf16(units))
     }
 
     fn line(program: &str, args: &[&str]) -> io::Result<String> {
@@ -217,7 +217,7 @@ mod tests {
     /// quote, and other backslashes are themselves.
     fn split(line: &[u16]) -> Vec<Vec<u16>> {
         assert_eq!(line[0], QUOTE);
-        let end = 2 + line[1..].iter().position(|&it| it == QUOTE).unwrap();
+        let end = 2 + crate::some(line[1..].iter().position(|&it| it == QUOTE));
         let rest = &line[end..];
         let (mut args, mut arg, mut quoted, mut started, mut at) =
             (Vec::new(), Vec::new(), false, false, 0);
@@ -345,32 +345,32 @@ mod tests {
             r"\\host\share",
         ]
         .join(" ");
-        assert_eq!(line(r"C:\p q\a.exe", &args).unwrap(), expected);
+        assert_eq!(crate::ok(line(r"C:\p q\a.exe", &args)), expected);
         assert!(line("a.exe", &["a\0b"]).is_err());
         assert!(line("a\".exe", &[]).is_err());
-        assert_eq!(line("a.exe", &[]).unwrap(), "\"a.exe\"");
+        assert_eq!(crate::ok(line("a.exe", &[])), "\"a.exe\"");
     }
 
     #[test]
     fn arguments_are_quoted_as_the_runtime_reads_them() {
         let program = r"C:\Program Files\x.exe";
-        assert_eq!(line(program, &["plain", ""]).unwrap(), r#""C:\Program Files\x.exe" plain """#);
+        assert_eq!(crate::ok(line(program, &["plain", ""])), r#""C:\Program Files\x.exe" plain """#);
         assert_eq!(
-            line(program, &["a b", r#"say "hi""#]).unwrap(),
+            crate::ok(line(program, &["a b", r#"say "hi""#])),
             r#""C:\Program Files\x.exe" "a b" "say \"hi\"""#
         );
         assert_eq!(
-            line(program, &[r"dir\", r"a\\b c\"]).unwrap(),
+            crate::ok(line(program, &[r"dir\", r"a\\b c\"])),
             r#""C:\Program Files\x.exe" dir\ "a\\b c\\""#
         );
-        assert_eq!(line(program, &[r#"\"x"#]).unwrap(), r#""C:\Program Files\x.exe" \\\"x"#);
+        assert_eq!(crate::ok(line(program, &[r#"\"x"#])), r#""C:\Program Files\x.exe" \\\"x"#);
     }
 
     #[test]
     fn the_environment_block_is_sorted_without_regard_to_case_and_ends_in_two_nuls() {
         let env = [("b", "2"), ("Path", "x"), ("A", "1"), ("_z", ""), ("a", "3"), ("=C:", r"C:\w")];
-        assert_eq!(environment(&env).unwrap(), "=C:=C:\\w\0a=3\0b=2\0Path=x\0_z=\0\0");
-        assert_eq!(environment(&[]).unwrap(), "\0\0");
+        assert_eq!(crate::ok(environment(&env)), "=C:=C:\\w\0a=3\0b=2\0Path=x\0_z=\0\0");
+        assert_eq!(crate::ok(environment(&[])), "\0\0");
         assert!(environment(&[("A=B", "c")]).is_err());
         assert!(environment(&[("", "c")]).is_err());
         assert!(environment(&[("A", "c\0d")]).is_err());
@@ -379,13 +379,13 @@ mod tests {
     #[test]
     fn the_environment_is_sorted_its_later_names_kept() {
         let env = [("Path", "a"), ("HOME", "h"), ("PATH", "b"), ("=C:", "C:\\")];
-        assert_eq!(environment(&env).unwrap(), "=C:=C:\\\0HOME=h\0PATH=b\0\0");
+        assert_eq!(crate::ok(environment(&env)), "=C:=C:\\\0HOME=h\0PATH=b\0\0");
         assert!(environment(&[("A=B", "")]).is_err());
     }
 
     #[test]
     fn names_compare_in_unicode_upper_case() {
-        assert_eq!(environment(&[("é", "1"), ("É", "2")]).unwrap(), "É=2\0\0");
+        assert_eq!(crate::ok(environment(&[("é", "1"), ("É", "2")])), "É=2\0\0");
     }
 
     /// UTF-16 units from `alphabet`'s, `len.start` to `len.end - 1` of them.
@@ -405,7 +405,7 @@ mod tests {
             let args = tape.vec(0..=4, "args", |tape| units(tape, "a \t\"\\\né", 0..8, "arg"));
             let program = wide(r"C:\p q\a.exe");
             let alloc = blaze_own::testing::heap().alloc();
-            let units = with alloc = alloc { wide_command_line(&program, &args) }.unwrap();
+            let units = crate::ok(with alloc = alloc { wide_command_line(&program, &args) });
             let units = LinearGuard::new(units, move |v| v.drop_with(alloc));
             let ours = units.as_slice();
             assert_eq!(&split(&ours[..ours.len() - 1]), &args);
@@ -427,7 +427,7 @@ mod tests {
                 })
                 .collect();
             let alloc = blaze_own::testing::heap().alloc();
-            let block = with alloc = alloc { wide_environment(&env) }.unwrap();
+            let block = crate::ok(with alloc = alloc { wide_environment(&env) });
             let block = LinearGuard::new(block, move |v| v.drop_with(alloc));
             assert_eq!(block.as_slice(), reference_environment(&env).as_slice());
         })

@@ -6,10 +6,19 @@ use core::fmt;
 use crate::ast::{self, ErrorGuaranteed};
 use crate::span::edition::Edition;
 use crate::span::{self as sp, DUMMY_SP, Span, Symbol, kw, sym};
-pub use LitKind::*;
-pub use NtExprKind::*;
-pub use NtPatKind::*;
-pub use TokenKind::*;
+pub use LitKind::{
+    Bool, Byte, ByteStr, ByteStrRaw, CStr, CStrRaw, Char, Err, Float, Integer, Str, StrRaw,
+};
+pub use NtExprKind::{Expr, Expr2021};
+pub use NtPatKind::{PatParam, PatWithOr};
+pub use TokenKind::{
+    And, AndAnd, AndEq, At, Bang, Caret, CaretEq, CloseBrace, CloseBracket, CloseInvisible,
+    CloseParen, Colon, Comma, DocComment, Dollar, Dot, DotDot, DotDotDot, DotDotEq, Eof, Eq, EqEq,
+    FatArrow, Ge, Gt, Ident, LArrow, Le, Lifetime, Literal, Lt, Minus, MinusEq, Ne, NtIdent,
+    NtLifetime, OpenBrace, OpenBracket, OpenInvisible, OpenParen, Or, OrEq, OrOr, PathSep, Percent,
+    PercentEq, Plus, PlusEq, Pound, Question, RArrow, Semi, Shl, ShlEq, Shr, ShrEq, SingleQuote,
+    Slash, SlashEq, Star, StarEq, Tilde,
+};
 
 /// Represents the kind of doc comment it is, ie `///` or `#[doc = ""]`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -161,45 +170,54 @@ impl Delimiter {
     }
 }
 
-macro_rules! delimiters {
-    ($($delim:ident $(($origin:ident))? => $open:ident, $close:ident;)+) => {
-        impl Delimiter {
-            pub fn as_open_token_kind(&self) -> TokenKind {
-                match *self {
-                    $(Self::$delim $(($origin))? => $open $(($origin))?,)+
-                }
-            }
-
-            pub fn as_close_token_kind(&self) -> TokenKind {
-                match *self {
-                    $(Self::$delim $(($origin))? => $close $(($origin))?,)+
-                }
-            }
+impl Delimiter {
+    pub fn as_open_token_kind(&self) -> TokenKind {
+        match *self {
+            Self::Parenthesis => OpenParen,
+            Self::Brace => OpenBrace,
+            Self::Bracket => OpenBracket,
+            Self::Invisible(origin) => OpenInvisible(origin),
         }
+    }
 
-        impl TokenKind {
-            pub fn open_delim(&self) -> Option<Delimiter> {
-                $(if let $open $(($origin))? = *self {
-                    return Some(Delimiter::$delim $(($origin))?);
-                })+
-                None
-            }
-
-            pub fn close_delim(&self) -> Option<Delimiter> {
-                $(if let $close $(($origin))? = *self {
-                    return Some(Delimiter::$delim $(($origin))?);
-                })+
-                None
-            }
+    pub fn as_close_token_kind(&self) -> TokenKind {
+        match *self {
+            Self::Parenthesis => CloseParen,
+            Self::Brace => CloseBrace,
+            Self::Bracket => CloseBracket,
+            Self::Invisible(origin) => CloseInvisible(origin),
         }
-    };
+    }
 }
 
-delimiters! {
-    Parenthesis => OpenParen, CloseParen;
-    Brace => OpenBrace, CloseBrace;
-    Bracket => OpenBracket, CloseBracket;
-    Invisible(origin) => OpenInvisible, CloseInvisible;
+impl TokenKind {
+    pub fn open_delim(&self) -> Option<Delimiter> {
+        if let OpenInvisible(origin) = *self {
+            Some(Delimiter::Invisible(origin))
+        } else if matches!(self, OpenParen) {
+            Some(Delimiter::Parenthesis)
+        } else if matches!(self, OpenBrace) {
+            Some(Delimiter::Brace)
+        } else if matches!(self, OpenBracket) {
+            Some(Delimiter::Bracket)
+        } else {
+            None
+        }
+    }
+
+    pub fn close_delim(&self) -> Option<Delimiter> {
+        if let CloseInvisible(origin) = *self {
+            Some(Delimiter::Invisible(origin))
+        } else if matches!(self, CloseParen) {
+            Some(Delimiter::Parenthesis)
+        } else if matches!(self, CloseBrace) {
+            Some(Delimiter::Brace)
+        } else if matches!(self, CloseBracket) {
+            Some(Delimiter::Bracket)
+        } else {
+            None
+        }
+    }
 }
 
 // Note that the suffix is *not* considered when deciding the `LitKind` in this
@@ -545,55 +563,49 @@ pub struct Token {
 
 // An operator can have two valid splits (e.g. `<<=`). Use the same
 // spelling table in both directions, indexed by the left token's width.
-macro_rules! operators {
-    ($(($op:ident, $width:literal) => ($left:ident, $right:ident),)+) => {
-        impl TokenKind {
-            fn split_operator(&self, n: u32) -> Option<(TokenKind, TokenKind)> {
-                $(if matches!((self, n), ($op, $width)) {
-                    return Some(($left, $right));
-                })+
-                None
-            }
+const OPERATOR_SPLITS: &[(TokenKind, u32, TokenKind, TokenKind)] = &[
+    (Le, 1, Lt, Eq),
+    (EqEq, 1, Eq, Eq),
+    (Ne, 1, Bang, Eq),
+    (Ge, 1, Gt, Eq),
+    (AndAnd, 1, And, And),
+    (OrOr, 1, Or, Or),
+    (Shl, 1, Lt, Lt),
+    (Shr, 1, Gt, Gt),
+    (PlusEq, 1, Plus, Eq),
+    (MinusEq, 1, Minus, Eq),
+    (StarEq, 1, Star, Eq),
+    (SlashEq, 1, Slash, Eq),
+    (PercentEq, 1, Percent, Eq),
+    (CaretEq, 1, Caret, Eq),
+    (AndEq, 1, And, Eq),
+    (OrEq, 1, Or, Eq),
+    (ShlEq, 1, Lt, Le),
+    (ShlEq, 2, Shl, Eq),
+    (ShrEq, 1, Gt, Ge),
+    (ShrEq, 2, Shr, Eq),
+    (DotDot, 1, Dot, Dot),
+    (DotDotDot, 1, Dot, DotDot),
+    (DotDotDot, 2, DotDot, Dot),
+    (DotDotEq, 2, DotDot, Eq),
+    (PathSep, 1, Colon, Colon),
+    (RArrow, 1, Minus, Gt),
+    (LArrow, 1, Lt, Minus),
+    (FatArrow, 1, Eq, Gt),
+];
 
-            fn glue_operator(&self, joint: &TokenKind) -> Option<TokenKind> {
-                $(if matches!((self, joint), ($left, $right)) {
-                    return Some($op);
-                })+
-                None
-            }
-        }
-    };
-}
+impl TokenKind {
+    fn split_operator(&self, n: u32) -> Option<(TokenKind, TokenKind)> {
+        OPERATOR_SPLITS.iter().find_map(|(op, width, left, right)| {
+            (*width == n && op == self).then_some((*left, *right))
+        })
+    }
 
-operators! {
-    (Le, 1) => (Lt, Eq),
-    (EqEq, 1) => (Eq, Eq),
-    (Ne, 1) => (Bang, Eq),
-    (Ge, 1) => (Gt, Eq),
-    (AndAnd, 1) => (And, And),
-    (OrOr, 1) => (Or, Or),
-    (Shl, 1) => (Lt, Lt),
-    (Shr, 1) => (Gt, Gt),
-    (PlusEq, 1) => (Plus, Eq),
-    (MinusEq, 1) => (Minus, Eq),
-    (StarEq, 1) => (Star, Eq),
-    (SlashEq, 1) => (Slash, Eq),
-    (PercentEq, 1) => (Percent, Eq),
-    (CaretEq, 1) => (Caret, Eq),
-    (AndEq, 1) => (And, Eq),
-    (OrEq, 1) => (Or, Eq),
-    (ShlEq, 1) => (Lt, Le),
-    (ShlEq, 2) => (Shl, Eq),
-    (ShrEq, 1) => (Gt, Ge),
-    (ShrEq, 2) => (Shr, Eq),
-    (DotDot, 1) => (Dot, Dot),
-    (DotDotDot, 1) => (Dot, DotDot),
-    (DotDotDot, 2) => (DotDot, Dot),
-    (DotDotEq, 2) => (DotDot, Eq),
-    (PathSep, 1) => (Colon, Colon),
-    (RArrow, 1) => (Minus, Gt),
-    (LArrow, 1) => (Lt, Minus),
-    (FatArrow, 1) => (Eq, Gt),
+    fn glue_operator(&self, joint: &TokenKind) -> Option<TokenKind> {
+        OPERATOR_SPLITS.iter().find_map(|(op, _, left, right)| {
+            (left == self && right == joint).then_some(*op)
+        })
+    }
 }
 
 impl TokenKind {

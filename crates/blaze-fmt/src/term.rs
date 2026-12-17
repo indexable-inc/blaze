@@ -69,16 +69,18 @@ pub(crate) fn stderr() -> Option<AnsiTerminal<io::Stderr>> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{AnsiTerminal, Attr, color};
+    use std::io::{self, Write};
 
     #[test]
-    fn colours_are_ansi_escapes_around_the_text() {
+    fn colours_are_ansi_escapes_around_the_text() -> io::Result<()> {
         let mut t = AnsiTerminal { out: Vec::new() };
         assert!(t.supports_color() && t.supports_attr(Attr::Bold));
-        t.fg(color::GREEN).unwrap();
-        write!(t, "+a").unwrap();
-        t.reset().unwrap();
-        t.fg(color::RED).unwrap();
+        t.fg(color::GREEN)?;
+        write!(t, "+a")?;
+        t.reset()?;
+        t.fg(color::RED)?;
         assert_eq!(t.out, b"\x1b[32m+a\x1b[0m\x1b[31m");
+        Ok(())
     }
 }

@@ -2,8 +2,8 @@
 //! and on unix [`OsString`] and [`PathBuf`], so a task's text lives in its
 //! [`Frame`](crate::Frame) (`String<&Frame>`) or its request's
 //! [`ArenaLocal`](crate::ArenaLocal) rather than on the global heap. std's `String`,
-//! `OsString` and `PathBuf` take no allocator. [`format_in!`](crate::format_in) is `format!`
-//! into an allocator. [`String::from_str_in`], [`frame::path`](crate::frame::path)
+//! `OsString` and `PathBuf` take no allocator. [`fn@format`] formats text in a chosen
+//! allocator. [`String::from_str_in`], [`frame::path`](crate::frame::path)
 //! and [`frame::os_string`](crate::frame::os_string) make one in a frame.
 //!
 //! [`String`] is `blaze_own`'s, over `blaze_own::Vec<u8, A>`, re-exported here: text has one
@@ -40,19 +40,18 @@ pub use blaze_own::text::{FromUtf8Error, String};
 mod tests {
     use std::alloc::Global;
 
-    use super::String;
-    use crate::format_into;
+    use crate::text::{String, format_into};
 
-    /// Invariant: `format_into!` appends to the caller's buffer and allocates nothing
+    /// Invariant: `format_into` appends to the caller's buffer and allocates nothing
     /// while what it writes fits the capacity the buffer has.
     #[test]
     fn format_into_appends_to_the_callers_buffer_without_growing_it() {
         let mut buf = String::with_capacity_in(64, Global);
         let capacity = buf.capacity();
         for n in 0..3 {
-            format_into!(&mut buf, "{n}-");
+            format_into(&mut buf, core::format_args!("{n}-"));
         }
-        format_into!(&mut buf, "end");
+        format_into(&mut buf, core::format_args!("end"));
         assert_eq!(&*buf, "0-1-2-end");
         assert_eq!(buf.capacity(), capacity, "it wrote into the buffer it was given");
     }

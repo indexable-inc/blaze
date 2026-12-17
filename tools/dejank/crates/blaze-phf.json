@@ -83,6 +83,7 @@
     "H249 (#4127) replaced Stage-0-incompatible split_first_chunk calls in lib.rs and verified workspace signature parity (source-only audit; compilation and tests deferred per Horde directive).",
     "H300 (#4177) completed the 6-rule safe-by-default & zero-prod-panic sweep across src/** (static review only; no local compilation/tests per Horde directive).",
     "H349 static review replaced 22 production `as` casts in lib.rs with const-safe byte conversions and comparisons at the original integer width. No stored-allocator vectors found.",
-    "H405 static audit found no legacy containers. Retained asserting slots and Phf::new const APIs used directly by target-features (ByName) and the name-hash lookup contract used by intern. Production array access checks bounds."
+    "H405 static audit found no legacy containers. Retained asserting slots and Phf::new const APIs used directly by target-features (ByName) and the name-hash lookup contract used by intern. Production array access checks bounds.",
+    "H523 LLM-first whole-port: glob imports 1->0, unwrap/expect 5->0 (2 exported PHF macros preserved for syntax/intern callers). Static review only; no builds or tests run."
   ]
 }

@@ -7,16 +7,39 @@
 //! in, which is what the kernel still owes it. Requests on paths are `super::files`'.
 
 use std::{
-    mem,
+    alloc::Global,
+    collections::VecDeque,
+    io,
+    mem::{self, ManuallyDrop},
     os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd},
+    sync::Arc,
 };
 
+use blaze_mem::Handle;
 use blaze_own::LenIdx as _;
-use blaze_sys::linux::{MsgFlags, OpenFlags, PollEvents};
+use blaze_radix as radix;
+use blaze_sys::{
+    Errno, Fd,
+    linux::{MsgFlags, OpenFlags, PollEvents},
+};
 
 use super::{
-    ops::{ABANDONED, DIRECT, FINISHED, LINKS, PART, STDERR, STOPPING, UNIX_PEER, ZERO_COPY},
-    *,
+    ACCEPT_MULTISHOT, ASYNC_CANCEL_ALL, ASYNC_CANCEL_ANY, Batch, CQE_BUFFER_SHIFT, CQE_F_BUFFER,
+    CQE_F_MORE, CQE_F_NOTIF, Connection, FILE_INDEX_ALLOC, Fixed, Grown, INBOX, IORING_FSYNC_DATASYNC,
+    LETTING_GO, NOBODY, NOBODYS, OP_ACCEPT, OP_ASYNC_CANCEL, OP_CONNECT, OP_FSYNC, OP_POLL_ADD,
+    OP_READ, OP_RECV, OP_SEND, OP_SEND_ZC, OP_SHUTDOWN, OP_WRITE, RECV_BUFFER, RECV_BUFFERS,
+    RECV_GROUP, RECV_MULTISHOT, SPARES, SQE_BUFFER_SELECT, STARTS, Spawning, Sqe, Starting, Step,
+    Uring, Walker, Walking, Watching, conn_of, data, files, flushed, gone, kernel_addr, kill, link_of,
+    of_data,
+    ops::{
+        self, ABANDONED, Cold, DIRECT, FINISHED, Hot, Id, Kind, LINKS, PART, STDERR, STOPPING,
+        UNIX_PEER, ZERO_COPY,
+    },
+    told, unflushed, unkeep,
+};
+use crate::{
+    Command, Completion, Conn, Done, FileName, IoError, PSI_TRIGGER, RECV_MOST, Tag,
+    wait::{Clock as _, Deadline, Monotonic},
 };
 
 /// After an interrupted connect, wait for writability instead of connecting twice.
@@ -1656,7 +1679,7 @@ impl Uring {
     }
 
     /// Starts the watch `tag` of `dir`, into the tables of one that ended where there is one;
-    /// an [`Effect::Journal`]'s with its `first` batch. fanotify's start is a constant number
+    /// an [`crate::Effect::Journal`]'s with its `first` batch. fanotify's start is a constant number
     /// of system calls, made here; inotify's is a walk of the tree, handed to the [`Walker`],
     /// so this returns at once whatever the tree's size, and the watch is in place once the
     /// walk is done ([`Uring::put_in_place`]): until then a look under it waits
@@ -1719,7 +1742,7 @@ impl Uring {
         }
     }
 
-    /// Watches memory pressure as `tag` ([`Effect::Pressure`]): a PSI trigger ([`PSI_TRIGGER`])
+    /// Watches memory pressure as `tag` ([`crate::Effect::Pressure`]): a PSI trigger ([`PSI_TRIGGER`])
     /// armed on [`crate::cgroup::pressure_file`], opened read-write and non-blocking as the
     /// kernel asks of a trigger, and polled for `POLLPRI` through the ring. A kernel without PSI
     /// (no file), or one before 6.5 that lets only `CAP_SYS_RESOURCE` arm a trigger (`EPERM`),
@@ -1908,8 +1931,13 @@ impl Drop for Uring {
 
 #[cfg(test)]
 mod completion_tests {
-    use super::*;
     use std::{io::Read as _, os::fd::IntoRawFd as _, os::unix::net::UnixStream};
+
+    use super::{
+        ABANDONED, CQE_F_MORE, CQE_F_NOTIF, Cold, Errno, Hot, Kind, LINKS, Sqe, Step, Tag, UNIX_PEER,
+        Uring, ZERO_COPY, data, filled, ops, owed, remaining_chain, retire, returns_fd, spare_of,
+    };
+    use crate::{ok, some};
 
     #[test]
     fn an_interrupted_directory_sync_never_replays_the_rename() {
@@ -1917,9 +1945,9 @@ mod completion_tests {
         let chain = [0, 2, 3].map(|user_data| Sqe { user_data, ..Sqe::default() });
         for first in 0..chain.len() {
             let mut results = [0; LINKS];
-            results[usize::try_from(chain[first].user_data).unwrap()] = -i32::from(Errno::Intr.raw());
+            results[ok(usize::try_from(chain[first].user_data))] = -i32::from(Errno::Intr.raw());
             for sqe in &chain[first + 1..] {
-                results[usize::try_from(sqe.user_data).unwrap()] = -i32::from(Errno::Canceled.raw());
+                results[ok(usize::try_from(sqe.user_data))] = -i32::from(Errno::Canceled.raw());
             }
             let mut retry = chain;
             let n = remaining_chain(&mut retry, &results);
@@ -1937,7 +1965,7 @@ mod completion_tests {
         for byte in [1u8, 2, 3] {
             let remaining = bytes.capacity() - bytes.len();
             let (addr, len) = spare_of(&mut bytes);
-            assert_eq!(usize::try_from(len).unwrap(), remaining);
+            assert_eq!(ok(usize::try_from(len)), remaining);
             assert!(len > 0);
             // SAFETY: simulate the kernel initializing the first byte of the spare
             // region just lent, with no intervening access or reallocation.
@@ -1949,7 +1977,7 @@ mod completion_tests {
 
     #[test]
     fn abandoned_opens_and_unix_accepts_close_only_process_descriptors() {
-        let mut ring = Uring::new(".").unwrap();
+        let mut ring = ok(Uring::new("."));
         for kind in [Kind::Load, Kind::Open, Kind::Map, Kind::Clone, Kind::Accept] {
             let mut hot = Hot::new(Tag(1), kind, 0);
             hot.flags = ABANDONED;
@@ -1959,10 +1987,10 @@ mod completion_tests {
             }
             hot.links = 1;
             let id = ring.ops.insert(hot, ops::NO_BYTES, Cold::EMPTY);
-            let (fd, mut peer) = UnixStream::pair().unwrap();
-            peer.set_nonblocking(true).unwrap();
+            let (fd, mut peer) = ok(UnixStream::pair());
+            ok(peer.set_nonblocking(true));
             ring.completed(data(id, 0), fd.into_raw_fd(), 0);
-            assert_eq!(peer.read(&mut [0]).unwrap(), 0, "{kind:?}");
+            assert_eq!(ok(peer.read(&mut [0])), 0, "{kind:?}");
         }
         for kind in [Kind::Write, Kind::WriteAt, Kind::Rename] {
             assert!(!returns_fd(&Hot::new(Tag(1), kind, 0)));
@@ -1971,21 +1999,21 @@ mod completion_tests {
 
     #[test]
     fn a_clone_owns_the_first_descriptor_before_the_second_completes() {
-        let mut ring = Uring::new(".").unwrap();
+        let mut ring = ok(Uring::new("."));
         let mut hot = Hot::new(Tag(1), Kind::Clone, 0);
         hot.links = 3;
         let id = ring.ops.insert(hot, ops::NO_BYTES, Cold::EMPTY);
-        let (fd, mut peer) = UnixStream::pair().unwrap();
-        peer.set_nonblocking(true).unwrap();
+        let (fd, mut peer) = ok(UnixStream::pair());
+        ok(peer.set_nonblocking(true));
         ring.completed(data(id, 0), fd.into_raw_fd(), 0);
         assert!(ring.ops.cold(id).is_some_and(|cold| cold.fds[0].is_some()));
         drop(ring.ops.remove(id));
-        assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+        assert_eq!(ok(peer.read(&mut [0])), 0);
     }
 
     #[test]
     fn short_zero_copy_sends_wait_for_notification_room() {
-        let mut ring = Uring::new(".").unwrap();
+        let mut ring = ok(Uring::new("."));
         let mut hot = Hot::new(Tag(1), Kind::Send, 0);
         hot.flags = ZERO_COPY;
         hot.links = 1;
@@ -1993,7 +2021,7 @@ mod completion_tests {
         // alloc: the synthetic send's two bytes.
         let id = ring.ops.insert(hot, vec![1, 2], Cold::EMPTY);
         let mut complete = |flags, res| {
-            let hot = ring.ops.get_mut(id).unwrap();
+            let hot = some(ring.ops.get_mut(id));
             retire(hot, 0, flags);
             let retired = *hot;
             (owed(&retired), ring.sent(id, retired, res, flags))
@@ -2003,7 +2031,7 @@ mod completion_tests {
         assert!(matches!(complete(CQE_F_NOTIF, 0), (n, Step::Again) if n == limit - 1));
         assert!(matches!(complete(CQE_F_NOTIF, 0), (n, Step::Held) if n == limit - 2));
         // A notification from an earlier send cannot retire the resumed send's link.
-        let hot = ring.ops.get_mut(id).unwrap();
+        let hot = some(ring.ops.get_mut(id));
         hot.links = 1;
         hot.notifs = 1;
         retire(hot, 0, CQE_F_NOTIF);

@@ -171,3 +171,21 @@ pub use crate::{
         Token, TokenHygiene, TokenKind, TokenStream, Transparency, lex, lex_inside, lex_marked,
     },
 };
+
+#[cfg(test)]
+#[track_caller]
+fn ok<T, E: core::fmt::Debug>(result: Result<T, E>) -> T {
+    match result {
+        Ok(value) => value,
+        Err(error) => panic!("expected success, got {error:?}"),
+    }
+}
+
+#[cfg(test)]
+#[track_caller]
+fn some<T>(value: Option<T>) -> T {
+    match value {
+        Some(value) => value,
+        None => panic!("expected a value"),
+    }
+}

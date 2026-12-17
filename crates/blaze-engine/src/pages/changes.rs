@@ -18,7 +18,17 @@ use core::alloc::Allocator;
 use blaze_own::{BTreeMap, BTreeSet};
 
 use super::bep7::{self, EntrySource, PAGE_FLAG_COMPACT, READER_HEAD_V7, RowBlooms};
-use super::*;
+use super::{
+    Alloc, CAUSES, CELL, CELLS, CELL_ID, CapVec, Cause, Cell, CellId, ContentId, DropWith, Encoded, Erased,
+    FILES, FILE_MEMBER, FILE_PLACE, FILE_SHARDS, FILE_SHARD_MAGIC, FilePlace, Gen, Got, ID, Kept, Key, Kind,
+    LinearGuard, MOST_BITS, NAME, Name, OWED_CELL, OWED_CELLS, OWED_TASK, OWED_TASKS, PAGE_BYTES, PLACES_MAGIC,
+    PageBuf, PageDelta, PageMetadata, PagesError, PagesPlant, Phase, Planned, RADIX_FLAT_MAX_BITS,
+    RADIX_LEAF_PAGES, RADIX_SHARD_BYTES, RADIX_SHARD_MAGIC, READERS, RECORDS, ROOT_FLAG_COMPACT,
+    ROOT_FLAG_RADIX, ROOT_HEAD, ROOT_MAGIC, ROOT_PAGE, ROWS, RadixShard, Rd, RecordIndex, Root, Row, SECTIONS,
+    SMap, SUMMARY_MAGIC, SVec, SharedAlloc, Stage, VerifiedPage, bits_kept_partitioned, content_key,
+    content_page_of, decode_radix_shard, guarded_column, job_buffer, put_cell_id, put_flat_name, put_id,
+    put_name, put_phase, readers_page_of, view,
+};
 use crate::overlay::ModBloom;
 use crate::task_table::{CellNo, TaskId, TaskTable};
 use crate::{Ask, RowFacts, StoredPages, Work};
@@ -3761,15 +3771,24 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        ContentId, EntrySource, Erased, FILES, Gen, Kept, Key, Kind, Name, OWED_CELLS, PagesError, Phase, Planned,
+        ROOT_PAGE, Rd, Root, SECTIONS, SVec, Stage, StoredPages, VerifiedPage, bep7, check_base_page, content_key,
+        empty_directory, encode_changes, file_record, named, prior_members, put_cell_id, put_count, put_member,
+        read_owed,
+    };
+    use crate::pages::{
+        Answer, HeaderPages, Sealed, encode,
+    };
+    use crate::test_support::Require;
 
     #[test]
     fn owed_tail_rejects_future_generation_truncation_and_refused_storage() {
         let alloc = blaze_own::testing::heap().shared();
         let id = named(Name::units());
         let mut bytes = SVec::new_in(alloc);
-        put_count(&mut bytes, 0).expect("no tasks");
-        put_count(&mut bytes, 1).expect("one cell");
+        put_count(&mut bytes, 0).require("no tasks");
+        put_count(&mut bytes, 1).require("one cell");
         put_cell_id(&mut bytes, &id);
         bytes.extend_from_slice(&7u64.to_le_bytes());
         let mut root = empty_directory(alloc);
@@ -3801,7 +3820,7 @@ mod tests {
         let fail = blaze_own::testing::FailAt::never(blaze_own::testing::heap().shared());
         let erased = Erased::new(&fail);
         let alloc = erased.shared();
-        let mut encoded = encode(&Kept::new_in(alloc), None, alloc).expect("empty answer");
+        let mut encoded = encode(&Kept::new_in(alloc), None, alloc).require("empty answer");
         let count = encoded.puts.capacity();
         let chunks = || {
             let mut puts = SVec::new_in(alloc);
@@ -3828,10 +3847,10 @@ mod tests {
         sections[OWED_CELLS] = core::slice::from_ref(&cell);
         let shared = alloc;
         let (bytes, _) = with alloc = alloc.local() {
-            bep7::encode_page_from_sources(1, 0, 0, None, sections, shared).expect("base page")
+            bep7::encode_page_from_sources(1, 0, 0, None, sections, shared).require("base page")
         };
         let key = content_key(&bytes);
-        let page = VerifiedPage::open(Sealed::hashed(key, &bytes).expect("seal"), 0, 1).expect("lazy page");
+        let page = VerifiedPage::open(Sealed::hashed(key, &bytes).require("seal"), 0, 1).require("lazy page");
         let mut root = empty_directory(alloc);
         root.bits = 1;
         root.serial = Gen(7);
@@ -3854,7 +3873,7 @@ mod tests {
         root.files.insert(file, None);
         assert!(matches!(prior_members(None, &root, file, None), Err(PagesError::Base { .. })));
         for members in [&[][..], &[first, second], &[first, first], &[second, first]] {
-            let mut flat = file_record(file, 1, Some(members.len()), &[], alloc).expect("file header");
+            let mut flat = file_record(file, 1, Some(members.len()), &[], alloc).require("file header");
             let shared = alloc;
             let result = with alloc = alloc.local() {
                 for &name in members {
@@ -3866,10 +3885,10 @@ mod tests {
                 bep7::encode_page_from_sources(1, 0, 0, None, sections, shared)
             };
             if members.is_empty() || members == &[first, second] {
-                let (bytes, _) = result.expect("ordered members");
-                let sealed = Sealed::hashed(content_key(&bytes), &bytes).expect("sealed");
-                let page = VerifiedPage::open(sealed, 0, 1).expect("file page");
-                let old = prior_members(Some(&page), &root, file, None).expect("present file");
+                let (bytes, _) = result.require("ordered members");
+                let sealed = Sealed::hashed(content_key(&bytes), &bytes).require("sealed");
+                let page = VerifiedPage::open(sealed, 0, 1).require("file page");
+                let old = prior_members(Some(&page), &root, file, None).require("present file");
                 assert_eq!(old.len(), members.len() * bep7::FILE_MEMBER_V7);
             } else {
                 assert!(matches!(result, Err(PagesError::Total { field: "strictly increasing file members", .. })));
@@ -3895,7 +3914,7 @@ mod tests {
         last.pages.resize(2, Key::default());
         let mut kept = Kept::new_in(alloc);
         let previous = Answer::from_pages(&Empty, Gen(0), alloc);
-        let overlay = crate::Overlay::new_in(previous, Gen(1), crate::Plant::None, alloc).expect("overlay");
+        let overlay = crate::Overlay::new_in(previous, Gen(1), crate::Plant::None, alloc).require("overlay");
         let (mut answer, work) = overlay.into_parts();
         answer.serial = work.serial();
         answer.work = Some(work);
@@ -3908,15 +3927,15 @@ mod tests {
         ));
         kept.answer.read_audit = None;
         let file = Name::units();
-        let work = kept.answer.work.as_mut().expect("work");
+        let work = kept.answer.work.as_mut().require("work");
         work.owed_cells.insert(named(file), Gen(2));
         assert!(matches!(encode_changes(&kept, &last, alloc, |_| None), Err(PagesError::Total { field: "future generation", .. })));
-        let work = kept.answer.work.as_mut().expect("work");
+        let work = kept.answer.work.as_mut().require("work");
         work.owed_cells.clear();
         let plan = Planned { name: file, phase: Phase::new(Stage::Units, 0), source: file.subject, file };
         work.owed_tasks.insert(Name::new(Kind::BodyCheck, file.subject), plan);
         assert!(matches!(encode_changes(&kept, &last, alloc, |_| None), Err(PagesError::Total { field: "owed task name", .. })));
-        let work = kept.answer.work.as_mut().expect("work");
+        let work = kept.answer.work.as_mut().require("work");
         work.owed_tasks.clear();
         // Enough added file bytes to force an exhaustive re-page walk.
         let mut members = SVec::new_in(alloc);

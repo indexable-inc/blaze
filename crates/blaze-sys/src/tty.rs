@@ -635,8 +635,7 @@ pub fn openpty(initial: WindowSize) -> Result<PtyPair, TtyError> {
 
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
-    use super::*;
-    use crate::posix::io::{close_on_exec, read, status_flags, write, OpenFlags};
+    use super::Termios;
 
     #[test]
     fn darwin_termios_layout_and_ioctls_match_libc() {
@@ -653,30 +652,34 @@ mod tests {
     /// test profile; using the canonical `blaze_sim::Kind::Process` leaf (`kind_process`) runs
     /// this OS-level round-trip test without widening the sandbox for normal unit tests (Rule 9).
     mod openpty_and_set_winsize_round_trip {
-        use super::*;
+        use super::super::{
+            Errno, RawMode, TermiosGuard, WindowSize, get_termios, get_winsize, openpty, set_winsize,
+        };
+        use crate::posix::io::{OpenFlags, close_on_exec, read, status_flags, write};
+        use crate::test_support::ok;
 
         #[test]
         fn kind_process() {
             let initial = WindowSize { cols: 112, rows: 34 };
-            let pty = openpty(initial).expect("openpty must succeed on macOS");
+            let pty = ok(openpty(initial));
 
             assert!(crate::macos::is_terminal(pty.master.fd()));
             assert!(crate::macos::is_terminal(pty.slave.fd()));
-            assert!(close_on_exec(pty.master.fd()).expect("cloexec master"));
-            assert!(close_on_exec(pty.slave.fd()).expect("cloexec slave"));
-            let master_flags = status_flags(pty.master.fd()).expect("master status_flags");
+            assert!(ok(close_on_exec(pty.master.fd())));
+            assert!(ok(close_on_exec(pty.slave.fd())));
+            let master_flags = ok(status_flags(pty.master.fd()));
             assert_ne!(master_flags.bits() & OpenFlags::NONBLOCK.bits(), 0, "master PTY must be non-blocking");
 
-            assert_eq!(get_winsize(pty.master.fd()).expect("master winsize"), initial);
-            assert_eq!(get_winsize(pty.slave.fd()).expect("slave winsize"), initial);
+            assert_eq!(ok(get_winsize(pty.master.fd())), initial);
+            assert_eq!(ok(get_winsize(pty.slave.fd())), initial);
 
             let resized = WindowSize { cols: 88, rows: 20 };
-            set_winsize(pty.master.fd(), resized).expect("set_winsize");
-            assert_eq!(get_winsize(pty.slave.fd()).expect("slave resized winsize"), resized);
+            ok(set_winsize(pty.master.fd(), resized));
+            assert_eq!(ok(get_winsize(pty.slave.fd())), resized);
 
             // Verify slave -> master non-blocking byte transport works cleanly.
             let payload = b"hello split-pane\n";
-            let wrote = write(pty.slave.fd(), payload).expect("write to slave");
+            let wrote = ok(write(pty.slave.fd(), payload));
             assert_eq!(wrote, payload.len());
             let mut buf = [0u8; 64];
             let mut got = std::vec::Vec::new();
@@ -691,18 +694,17 @@ mod tests {
             assert_eq!(got.as_slice(), b"hello split-pane\r\n");
 
             // Verify TermiosGuard enters raw mode and restores original termios on drop.
-            let orig = get_termios(pty.slave.fd()).expect("get_termios");
+            let orig = ok(get_termios(pty.slave.fd()));
             {
-                let guard = TermiosGuard::enter_raw(pty.slave.fd(), RawMode::PassThrough)
-                    .expect("enter_raw");
-                let cur = get_termios(pty.slave.fd()).expect("get_termios raw");
+                let guard = ok(TermiosGuard::enter_raw(pty.slave.fd(), RawMode::PassThrough));
+                let cur = ok(get_termios(pty.slave.fd()));
                 assert_eq!(cur.c_lflag & 0x0100, 0, "ICANON must be cleared in raw mode");
                 assert_eq!(cur.c_lflag & 0x0008, 0, "ECHO must be cleared in raw mode");
                 assert_eq!(cur.c_lflag & 0x0080, 0, "ISIG must be cleared in PassThrough");
                 assert_eq!(cur.c_oflag, orig.c_oflag, "c_oflag must be preserved");
                 assert_eq!(*guard.saved(), orig);
             }
-            let after = get_termios(pty.slave.fd()).expect("get_termios after drop");
+            let after = ok(get_termios(pty.slave.fd()));
             // XNU sets transient `PENDIN` (`0x2000_0000`) when transitioning `ICANON` back on.
             const DARWIN_PENDIN: u64 = 0x2000_0000;
             assert_eq!(after.c_iflag, orig.c_iflag);

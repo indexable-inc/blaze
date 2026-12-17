@@ -184,7 +184,7 @@ impl<'id> WeightedPatriciaTree<'id> {
 
     #[cfg(test)]
     fn leaf(&self, node: u32) -> WeightedSymbol {
-        self.checked_leaf(node).expect("test traversal reached a leaf")
+        crate::tests::ok(self.checked_leaf(node), "test traversal reached a leaf")
     }
 
     fn totals(&self, node: u32) -> Result<(u128, u32), HeatError> {

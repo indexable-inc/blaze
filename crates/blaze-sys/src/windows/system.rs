@@ -520,19 +520,20 @@ pub fn current_image_build_id() -> Option<crate::win_pure::PeBuildId> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{current_exe_path_utf8, current_image_build_id, current_module_base};
+    use crate::test_support::{ok, some};
 
     #[test]
     fn current_image_build_id_and_exe_path_live() {
         assert!(current_module_base().is_ok());
 
-        let id = current_image_build_id().expect("running Windows PE must yield a build id");
+        let id = some(current_image_build_id());
         assert!(!id.as_bytes().is_empty());
         assert!(id.as_bytes().iter().any(|b| *b != 0));
 
         let mut path_buf = [0u8; 4096];
-        let len = current_exe_path_utf8(&mut path_buf).expect("GetModuleFileNameW must succeed");
-        let path = core::str::from_utf8(&path_buf[..len]).expect("UTF-8 exe path");
+        let len = ok(current_exe_path_utf8(&mut path_buf));
+        let path = ok(core::str::from_utf8(&path_buf[..len]));
         assert!(path.len() >= 4 && path[path.len() - 4..].eq_ignore_ascii_case(".exe"));
     }
 }

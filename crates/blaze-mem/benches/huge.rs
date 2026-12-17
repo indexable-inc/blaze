@@ -20,14 +20,15 @@ const BYTES: usize = 1 << 30;
 const LINE: usize = 64;
 const LINES: usize = BYTES / LINE;
 /// Reads timed per mode: 8 Mi, about a second on base pages.
-const HOPS: usize = 1 << 23;
+const HOPS: u32 = 1 << 23;
 /// Walks per read a huge mode may have: the bound (0) within 10% of a read.
 #[cfg(target_os = "linux")]
 const TARGET_WALKS: f64 = 0.1;
 
 /// One cycle through every line (Sattolo's shuffle): line `i` holds the line read after it.
 fn cycle() -> Vec<u32> {
-    let mut next: Vec<u32> = (0..LINES as u32).collect();
+    let Ok(lines) = u32::try_from(LINES) else { panic!("cycle must fit u32 indices") };
+    let mut next: Vec<u32> = (0..lines).collect();
     let mut rng = blaze_rng::SplitMix64::new(0x6875_6765);
     for i in (1..LINES).rev() {
         next.swap(i, rng.index(i));
@@ -142,7 +143,7 @@ mod walks {
 }
 
 /// Keep the region private so only initialized cycles can be chased.
-fn made(pages: Pages, next: &[u32]) -> Result<impl Fn(usize), String> {
+fn made(pages: Pages, next: &[u32]) -> Result<impl Fn(u32), String> {
     if next.len() != LINES {
         return Err(format!("cycle has {} lines, expected {LINES}", next.len()));
     }
@@ -164,7 +165,7 @@ fn made(pages: Pages, next: &[u32]) -> Result<impl Fn(usize), String> {
     }
     region.ensure(BYTES).map_err(|error| error.to_string())?;
     for (line, &to) in next.iter().enumerate() {
-        if to as usize >= LINES {
+        if usize::try_from(to).map_err(|err| format!("cycle line {line}: {err}"))? >= LINES {
             return Err(format!("cycle line {line} points outside the region to {to}"));
         }
         // SAFETY: the fresh region is exclusively owned and committed through BYTES.
@@ -172,13 +173,14 @@ fn made(pages: Pages, next: &[u32]) -> Result<impl Fn(usize), String> {
         // base plus that multiple of 64 fits an aligned u32.
         unsafe { region.at(line * LINE).cast::<u32>().as_ptr().write(to) };
     }
-    Ok(move |hops: usize| {
+    Ok(move |hops: u32| {
         let mut at = 0u32;
         for _ in 0..hops {
+            let Ok(index) = usize::try_from(at) else { panic!("invalid cycle index {at}") };
             // SAFETY: zero and every stored successor are below LINES. Each step
             // reads one aligned u32 initialized above, and the closure owns the
             // committed region for its lifetime with no further writes.
-            at = unsafe { region.at(at as usize * LINE).cast::<u32>().as_ptr().read_volatile() };
+            at = unsafe { region.at(index * LINE).cast::<u32>().as_ptr().read_volatile() };
         }
         black_box(at);
     })
@@ -219,10 +221,14 @@ fn main() {
                 None
             }
         };
-        let ns = start.elapsed().as_nanos() as f64 / HOPS as f64;
+        let ns = start.elapsed().as_secs_f64() * 1e9 / f64::from(HOPS);
         match walked {
             Some(walked) => {
-                let per = walked as f64 / HOPS as f64;
+                let [a, b, c, d, e, f, g, h] = walked.to_le_bytes();
+                let low = u32::from_le_bytes([a, b, c, d]);
+                let high = u32::from_le_bytes([e, f, g, h]);
+                let walks = f64::from(high) * (f64::from(u32::MAX) + 1.0) + f64::from(low);
+                let per = walks / f64::from(HOPS);
                 println!("{pages:?}: {ns:.1} ns and {per:.3} page walks per read");
                 if pages.is_huge() {
                     measured_huge = true;
@@ -260,7 +266,7 @@ fn main() {
     chase(HOPS / 8);
     let start = Instant::now();
     chase(HOPS);
-    let ns = start.elapsed().as_nanos() as f64 / HOPS as f64;
+    let ns = start.elapsed().as_secs_f64() * 1e9 / f64::from(HOPS);
     println!("Base: {ns:.1} ns per read");
     println!(
         "verdict: unmeasured: {} has no huge pages for anonymous memory",

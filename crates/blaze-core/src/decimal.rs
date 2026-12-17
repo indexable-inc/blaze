@@ -29,7 +29,7 @@ mod tests {
         let mut at = digits.len();
         loop {
             at -= 1;
-            digits[at] = b'0' + u8::try_from(n % 10).unwrap();
+            digits[at] = b'0' + crate::ok(u8::try_from(n % 10));
             n /= 10;
             if n == 0 {
                 return &digits[at..];

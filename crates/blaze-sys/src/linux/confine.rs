@@ -1135,7 +1135,7 @@ mod tests {
     }
 
     fn check_well_formed(filter: &[SockFilter]) {
-        let last = filter.last().copied().expect("a filter");
+        let Some(last) = filter.last().copied() else { panic!("a filter") };
         assert_eq!((last.code, last.k), (0x06, RET_ALLOW));
         for (at, instruction) in filter.iter().enumerate() {
             if instruction.code & 0x07 == 0x05 {

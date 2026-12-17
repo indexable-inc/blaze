@@ -3,6 +3,7 @@
 //! failing body now and then and records made inline; each request's answer is held to a fresh
 //! build of the same text and scope, and what it entered to the floor.
 
+use crate::test_support::Require;
 use ::alloc::collections::{BTreeMap, BTreeSet};
 use ::alloc::format;
 use ::alloc::string::String;
@@ -340,7 +341,7 @@ pub(crate) fn work<'a, V: CellDigests + Copy>(world: &World, plant: Plant, view:
             failed = true;
         }
         (Kind::FileItems, Some(_) | None) => {
-            let f = (0..world.files.len()).find(|f| outline(*f) == name).expect("a file");
+            let f = (0..world.files.len()).find(|f| outline(*f) == name).require("a file");
             let items = &world.files[f].1;
             let mut ids: StdVec<u64> = items.iter().map(|item| u64::from(item.id)).collect();
             ids.sort_unstable();
@@ -357,7 +358,7 @@ pub(crate) fn work<'a, V: CellDigests + Copy>(world: &World, plant: Plant, view:
             defines.push((cell(MACROS, 0), d("sim engine macros", &calls)));
         }
         (Kind::CrateScope, Some(_) | None) => {
-            let c = (0..world.crates.len()).find(|c| names(*c) == name).expect("a crate");
+            let c = (0..world.crates.len()).find(|c| names(*c) == name).require("a crate");
             let mut all: StdVec<u64> = StdVec::new();
             for f in (0..world.files.len()).filter(|f| world.files[*f].0 == c) {
                 read(CellId { of: outline(f), cell: cell(LIST, 0) }, &mut reads);
@@ -376,7 +377,7 @@ pub(crate) fn work<'a, V: CellDigests + Copy>(world: &World, plant: Plant, view:
             defines.push((cell(ALL, 0), d("sim engine all", &all)));
         }
         (Kind::Signature, None) => {
-            let (f, item) = world.items().find(|(_, item)| head(item.id) == name).expect("an item");
+            let (f, item) = world.items().find(|(_, item)| head(item.id) == name).require("an item");
             let c = world.files[f].0;
             let mut parts = StdVec::from([idd(&read(CellId { of: outline(f), cell: cell(SIG, item.id) }, &mut reads))]);
             for r in item.refs.iter() {
@@ -386,7 +387,7 @@ pub(crate) fn work<'a, V: CellDigests + Copy>(world: &World, plant: Plant, view:
             defines.push((cell(HEAD, 0), d("sim engine head", &parts)));
         }
         (Kind::BodyCheck, None) => {
-            let (f, item) = world.items().find(|(_, item)| body(item.id) == name).expect("an item");
+            let (f, item) = world.items().find(|(_, item)| body(item.id) == name).require("an item");
             out_parts.push(idd(&read(CellId { of: outline(f), cell: cell(BODY, item.id) }, &mut reads)));
             for r in item.refs.iter() {
                 out_parts.push(idd(&read(CellId { of: head(*r), cell: cell(HEAD, 0) }, &mut reads)));
@@ -1055,17 +1056,17 @@ fn unedited_out_of_scope_row_requires_current_key_and_reads() {
         }
     }
     let mut plan = switch_plan(false, 0);
-    let mut reader = plan.pop().expect("body");
+    let mut reader = plan.pop().require("body");
     reader.file = outline(1);
     let files = [(outline(0), plan.as_slice()), (reader.file, core::slice::from_ref(&reader))];
     for (removed, changed_tool) in [(false, false), (true, false), (false, true)] {
         let last = direct(Answer::new_in(alloc()), &files, Plant::None, Pools::One,
-            &|view, task, buffer| switch_work(false, 0, view, task, buffer)).expect("initial answer");
+            &|view, task, buffer| switch_work(false, 0, view, task, buffer)).require("initial answer");
         let tool = if changed_tool { Tool(ContentId([8; 32])) } else { TOOL };
         let tools = crate::Tools([tool; key::KINDS]);
         let deletion: [(Name, &[Planned]); 1] = [(outline(0), &[])];
         let edit = Edit { files: if removed { &deletion } else { &[] } };
-        let engine = Engine::new_in(tools, last.answer, &edit, Held, Plant::None, alloc()).expect("held reader");
+        let engine = Engine::new_in(tools, last.answer, &edit, Held, Plant::None, alloc()).require("held reader");
         assert_eq!(engine.stands_or_absent(reader.name), Ok(!removed && !changed_tool));
     }
 }
@@ -1075,10 +1076,10 @@ fn refused_view_cannot_hit_a_matching_row() {
     let plan = switch_plan(false, 0);
     let files = [(outline(0), plan.as_slice())];
     let last = direct(Answer::new_in(alloc()), &files, Plant::None, Pools::One,
-        &|view, task, buffer| switch_work(false, 0, view, task, buffer)).expect("initial answer");
+        &|view, task, buffer| switch_work(false, 0, view, task, buffer)).require("initial answer");
     let name = body(2);
-    let key = last.answer.rows.get(&name).expect("reader").key;
-    let overlay = crate::Overlay::new_in(last.answer, Gen(2), Plant::None, alloc()).expect("overlay");
+    let key = last.answer.rows.get(&name).require("reader").key;
+    let overlay = crate::Overlay::new_in(last.answer, Gen(2), Plant::None, alloc()).require("overlay");
     let view = View::from_overlay(&overlay);
     assert!(view.hit(name, key).is_some());
     overlay.refuse();
@@ -1206,7 +1207,7 @@ fn growing_a_passed_phase_is_refused() {
     let files = [(outline(0), plan.as_slice())];
     let tools = crate::engine::Tools([TOOL; key::KINDS]);
     let attempt = |grown: &[Planned], twice: bool| {
-        let mut engine = Engine::new_in(tools, Answer::new_in(alloc()), &Edit { files: &files }, Everything, Plant::None, alloc()).expect("planned");
+        let mut engine = Engine::new_in(tools, Answer::new_in(alloc()), &Edit { files: &files }, Everything, Plant::None, alloc()).require("planned");
         let mut buffers: StdVec<Buffer<'static>> = (0..1).map(|_| Buffer::new_in(alloc())).collect();
         drive_growing(&mut engine, &mut Pools::One, &mut buffers, &|_, view, task, buffer| switch_work(true, 0, view, task, buffer), &mut |engine| {
             if !engine.merged().contains(&head(1)) {
@@ -1233,7 +1234,7 @@ fn discovered_and_grown_tasks_cannot_steal_an_edited_member() {
     let files = [(outline(0), plan.as_slice())];
     let tools = crate::Tools([TOOL; key::KINDS]);
     let mut engine = Engine::new_in(tools, Answer::new_in(alloc()), &Edit { files: &files },
-        Everything, Plant::None, alloc()).expect("plan");
+        Everything, Plant::None, alloc()).require("plan");
     let mut buffers = [Buffer::new_in(alloc())];
     drive_growing(&mut engine, &mut Pools::One, &mut buffers,
         &|_, view, task, buffer| switch_work(true, 0, view, task, buffer), &mut |engine| {
@@ -1251,8 +1252,8 @@ fn discovered_and_grown_tasks_cannot_steal_an_edited_member() {
                     Err(EngineError::TwoValues { name }));
             }
             Ok(())
-        }).expect("original plan still runs");
-    let answer = engine.finish().expect("finish").answer;
+        }).require("original plan still runs");
+    let answer = engine.finish().require("finish").answer;
     assert_eq!(answer.rows.get(&body(2)).map(|row| row.file), Some(outline(0)));
     assert!(!answer.by_file.contains_key(&outline(1)));
     assert!(!answer.by_file.contains_key(&head(1)));

@@ -22,6 +22,7 @@
 //! reader's row is of serial 1: each reader is stale for each owed cell it reads. The scope runs
 //! class 0, so its owed cells, and only those, have every reader made again and settle.
 
+use crate::test_support::Require;
 use ::alloc::format;
 use ::alloc::vec::Vec as StdVec;
 
@@ -140,10 +141,10 @@ impl ScaleLast {
         for r in 0..shape.rows {
             one.clear();
             for k in 0..shape.quiet_reads {
-                one.push(u16::try_from(shape.owed_cells + (r + 37 * k) % shape.quiet_cells).expect("shape fits u16"));
+                one.push(u16::try_from(shape.owed_cells + (r + 37 * k) % shape.quiet_cells).require("shape fits u16"));
             }
             for j in (0..shape.owed_reads()).rev() {
-                one.push(u16::try_from(r % shape.classes + shape.classes * j).expect("shape fits u16"));
+                one.push(u16::try_from(r % shape.classes + shape.classes * j).require("shape fits u16"));
             }
             reads.extend_from_slice(&one);
             one.sort_unstable();

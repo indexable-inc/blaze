@@ -367,7 +367,7 @@ impl<'c, 'f> View<'c, 'f> {
         entry: PrefixEntryPoint,
         level: Level,
     ) -> (u32, Option<CallError>, Joins) {
-        self.try_parse_fragment(engine, entry, level).expect("test fragment fits the matcher budget")
+        crate::ok(self.try_parse_fragment(engine, entry, level))
     }
 
     pub(super) fn try_parse_fragment(
@@ -726,18 +726,22 @@ pub(crate) fn same_puncts(view: &View<'_, '_>, at: u32, len: u8, def: Def<'_>, t
 mod tests {
     use blaze_id::{ContentId, CrateItemKey};
 
-    use super::*;
+    use super::{
+        Call, CapVec, Def, Delim, Edition, Engine, ExpandError, Level, PrefixEntryPoint, Raw, SITE,
+        Spacing, Stream, TokenKind, TokenOrigin, TokenStream, Tokens, View, guard, wide, words_of,
+        words_range,
+    };
     use crate::{CallSite, Ctx, DefAt, DefSite, Export, LocalInner, MacroDefinition, lex};
 
     #[test]
     fn attribute_segments_keep_stream_indices_and_count_each_non_close_once() {
         let alloc = blaze_own::testing::heap().alloc();
-        let args = lex("[x]", Edition::E2021, alloc).expect("arguments lex");
-        let item = lex("{y}", Edition::E2021, alloc).expect("item lexes");
+        let args = crate::ok(lex("[x]", Edition::E2021, alloc));
+        let item = crate::ok(lex("{y}", Edition::E2021, alloc));
         let site = CallSite::root(Edition::E2021);
         crate::frame::task(crate::frame::Tag::Expand, |frame| {
             let call = Call::attr(Some(&args), &item, site);
-            let view = View::new_in(&call, frame).expect("balanced streams");
+            let view = crate::ok(View::new_in(&call, frame));
             assert_eq!(view.len(), 10);
             assert_eq!((view.close_of(0), view.close_of(1)), (4, 3));
             assert_eq!((view.close_of(5), view.close_of(6)), (9, 8));
@@ -754,7 +758,7 @@ mod tests {
                 }
             }
             let bare = Call::attr(None, &item, site);
-            let bare = View::new_in(&bare, frame).expect("empty arguments");
+            let bare = crate::ok(View::new_in(&bare, frame));
             assert_eq!(bare.close_of(0), 1);
             assert_eq!(bare.origin(4), TokenOrigin::Input(1));
         });
@@ -765,10 +769,10 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
         let site = CallSite::root(Edition::E2021);
         let mut args = TokenStream::new_in(alloc);
-        args.push(TokenKind::Close(Delim::Brace), "", site.ctx).expect("token fits");
+        crate::ok(args.push(TokenKind::Close(Delim::Brace), "", site.ctx));
         let mut item = TokenStream::new_in(alloc);
-        item.push(TokenKind::Open(Delim::Bracket), "", site.ctx).expect("token fits");
-        item.push(TokenKind::Close(Delim::Paren), "", site.ctx).expect("token fits");
+        crate::ok(item.push(TokenKind::Open(Delim::Bracket), "", site.ctx));
+        crate::ok(item.push(TokenKind::Close(Delim::Paren), "", site.ctx));
         let call = Call::attr(Some(&args), &item, site);
         crate::frame::task(crate::frame::Tag::Expand, |frame| {
             assert_eq!(
@@ -783,9 +787,9 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
         let site = CallSite::root(Edition::E2021);
         let input = TokenStream::new_in(alloc);
-        let good = lex("([x])", site.edition, alloc).expect("answer lexes");
+        let good = crate::ok(lex("([x])", site.edition, alloc));
         let mut bad = TokenStream::new_in(alloc);
-        bad.open(Delim::Brace, site.ctx).expect("token fits");
+        crate::ok(bad.open(Delim::Brace, site.ctx));
         let answers = [&good, &bad];
         let mut call = Call::fn_like(&input, site);
         call.eager.answers = &answers;
@@ -816,9 +820,9 @@ mod tests {
                 text.0.extend_from_slice(b"x , ");
             }
         }
-        let text = core::str::from_utf8(&text.0).expect("the text is ASCII");
-        let input = lex(text, Edition::E2021, alloc).expect("the input lexes");
-        let body = lex("() => {}", Edition::E2021, alloc).expect("the rules lex");
+        let text = crate::ok(core::str::from_utf8(&text.0));
+        let input = crate::ok(lex(text, Edition::E2021, alloc));
+        let body = crate::ok(lex("() => {}", Edition::E2021, alloc));
         let at = DefAt {
             site: DefSite { krate: CrateItemKey(ContentId([1; 32])), module: None },
             edition: Edition::E2021,
@@ -827,12 +831,12 @@ mod tests {
             transparency: None,
         };
         let def = MacroDefinition::rules(body, at);
-        let program = super::super::compile(&def).expect("the rules compile");
+        let program = crate::ok(super::super::compile(&def));
         let site = CallSite { edition: Edition::E2021, panic_edition: Edition::E2021, ctx: Ctx::root(Edition::E2021) };
         let call = Call::fn_like(&input, site);
         crate::frame::task(crate::frame::Tag::Expand, |frame| {
             let mut engine = Engine::new_in(&program, Def::of(&def), frame);
-            let mut view = View::new_in(&call, frame).expect("balanced input");
+            let mut view = crate::ok(View::new_in(&call, frame));
             let top = view.top();
             let (end, error, _) = view.parse_fragment(&mut engine, PrefixEntryPoint::Vis, top);
             assert_eq!((end, error.is_none()), (4, true), "`pub(crate)` is the `vis`");
@@ -876,7 +880,7 @@ mod tests {
             (ident, "union"),
             (punct('\''), ""),
         ];
-        let n = u32::try_from(toks.len()).expect("token count");
+        let n = crate::ok(u32::try_from(toks.len()));
         let token = |at: u32| {
             let (kind, text) = toks[wide(at)];
             (kind, text, Edition::E2021)

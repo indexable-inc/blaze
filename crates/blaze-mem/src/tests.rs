@@ -19,16 +19,16 @@ use crate::{
     AppendVec, Arena, Block, Built, Column, Frame, HUGE_PAGE, Handle, MemError, Pool, Region,
     Revisions, Slab, Tag, chunks, counted, frame,
     huge::{self, Pages},
-    pool,
+    ok, pool,
     region_column::RegionColumn,
     revision::PublishError,
-    format_in, scratch, tag, text,
+    scratch, some, tag, text,
 };
 
 /// Preserve the low bytes of seeded patterns at each target width.
 pub(crate) fn low_word(value: u64) -> usize {
-    let mask = u64::try_from(usize::MAX).expect("word fits u64");
-    usize::try_from(value & mask).expect("masked to a word")
+    let mask = ok(u64::try_from(usize::MAX));
+    ok(usize::try_from(value & mask))
 }
 
 pub(crate) fn low_u32(value: u64) -> u32 {
@@ -51,7 +51,7 @@ impl Drop for Counted {
 #[test]
 #[should_panic(expected = "uncommitted stack link")]
 fn stack_link_requires_commit() {
-    let table = crate::stack::LinkTable::new(1, Tag::Infer).expect("reserve link table");
+    let table = ok(crate::stack::LinkTable::new(1, Tag::Infer));
     crate::stack::Links::link(&table, 0);
 }
 
@@ -59,15 +59,15 @@ fn stack_link_requires_commit() {
 
 #[test]
 fn region_commits_on_growth_and_never_moves() {
-    let region = Region::reserve(64 << 20, Tag::Other).expect("reserve");
+    let region = ok(Region::reserve(64 << 20, Tag::Other));
     let base = region.base();
     assert_eq!(region.committed(), 0);
-    region.ensure(100).expect("commit");
+    ok(region.ensure(100));
     assert!(region.committed() >= 100);
     let first = region.at(0).as_ptr();
     // SAFETY: the first 100 bytes are committed and this test owns them.
     unsafe { first.write_bytes(0xAB, 100) };
-    region.ensure(32 << 20).expect("commit more");
+    ok(region.ensure(32 << 20));
     assert_eq!(region.base(), base, "growing never moves the base");
     // SAFETY: committed earlier, still committed, written above.
     assert_eq!(unsafe { first.read() }, 0xAB, "growing keeps what was written");
@@ -76,7 +76,7 @@ fn region_commits_on_growth_and_never_moves() {
 
 #[test]
 fn region_past_its_reservation_is_an_error_naming_the_tag() {
-    let region = Region::reserve(1 << 20, Tag::Link).expect("reserve");
+    let region = ok(Region::reserve(1 << 20, Tag::Link));
     let error = region.ensure(region.reserved() + 1).expect_err("past the reservation");
     assert!(matches!(error, MemError::Exhausted { tag: Tag::Link, .. }), "{error}");
     assert!(error.to_string().starts_with("link: "), "{error}");
@@ -84,11 +84,11 @@ fn region_past_its_reservation_is_an_error_naming_the_tag() {
 
 #[test]
 fn region_decommit_after_gives_pages_back_and_commits_again() {
-    let mut region = Region::reserve(16 << 20, Tag::Other).expect("reserve");
-    region.ensure(8 << 20).expect("commit");
-    region.decommit_after(1 << 20).expect("decommit");
+    let mut region = ok(Region::reserve(16 << 20, Tag::Other));
+    ok(region.ensure(8 << 20));
+    ok(region.decommit_after(1 << 20));
     assert!(region.committed() < 8 << 20);
-    region.ensure(4 << 20).expect("commit again");
+    ok(region.ensure(4 << 20));
     let at = region.at(3 << 20).as_ptr();
     // SAFETY: committed again just now.
     unsafe { at.write(7) };
@@ -98,13 +98,13 @@ fn region_decommit_after_gives_pages_back_and_commits_again() {
 
 #[test]
 fn a_sparse_region_reads_zero_everywhere_and_counts_only_what_its_owner_commits() {
-    let mut region = Region::reserve_sparse(8 << 20, Tag::Other).expect("reserve");
+    let mut region = ok(Region::reserve_sparse(8 << 20, Tag::Other));
     let at_start = if cfg!(windows) { region.reserved() } else { 0 };
     assert_eq!(region.committed(), at_start, "a sparse region counts nothing before it is used");
     let last = region.at(region.reserved() - 1).as_ptr();
     // SAFETY: every byte of a sparse region is readable from the start.
     assert_eq!(unsafe { last.read() }, 0, "a sparse region reads zero past what is committed");
-    region.ensure(100).expect("commit");
+    ok(region.ensure(100));
     assert!(region.committed() >= 100);
     if !cfg!(windows) {
         assert!(
@@ -122,14 +122,14 @@ fn a_sparse_region_reads_zero_everywhere_and_counts_only_what_its_owner_commits(
 
 #[test]
 fn regions_grow_from_many_threads_at_once() {
-    let region = Arc::new(Region::reserve(256 << 20, Tag::Other).expect("reserve"));
+    let region = Arc::new(ok(Region::reserve(256 << 20, Tag::Other)));
     let threads: Vec<_> = (0..8)
         .map(|t| {
             let region = Arc::clone(&region);
             thread::spawn(move || {
                 for step in 0..64 {
                     let len = (t * 64 + step + 1) * (256 << 10);
-                    region.ensure(len).expect("commit");
+                    ok(region.ensure(len));
                     let at = region.at(len - 1).as_ptr();
                     // SAFETY: ensure committed this byte and t * 64 + step is unique across writers.
                     unsafe { at.write(1) };
@@ -138,7 +138,7 @@ fn regions_grow_from_many_threads_at_once() {
         })
         .collect();
     for thread in threads {
-        thread.join().expect("grower");
+        ok(thread.join());
     }
     assert!(region.committed() >= 8 * 64 * (256 << 10));
 }
@@ -148,22 +148,22 @@ fn regions_grow_from_many_threads_at_once() {
 /// the grower's count then overflows.
 #[test]
 fn a_region_counts_what_it_commits_before_another_thread_sees_it() {
-    let region = Arc::new(Region::reserve(256 << 20, Tag::Fuzz).expect("reserve"));
+    let region = Arc::new(ok(Region::reserve(256 << 20, Tag::Fuzz)));
     let threads: Vec<_> = (0..8)
         .map(|t| {
             let region = Arc::clone(&region);
             thread::spawn(move || {
                 for step in 0..64 {
                     let len = (step * 8 + t + 1) * (64 << 10);
-                    region.ensure(len).expect("commit");
+                    ok(region.ensure(len));
                     let live = tag::snapshot().get(Tag::Fuzz).live;
-                    assert!(live >= u64::try_from(len).expect("fits u64"), "{len} bytes committed, {live} counted");
+                    assert!(live >= ok(u64::try_from(len)), "{len} bytes committed, {live} counted");
                 }
             })
         })
         .collect();
     for thread in threads {
-        thread.join().expect("grower");
+        ok(thread.join());
     }
 }
 
@@ -173,22 +173,22 @@ fn a_region_counts_what_it_commits_before_another_thread_sees_it() {
 fn fill(region: &Region, from: usize, to: usize) {
     for i in from..to {
         // SAFETY: the callers commit `[0, to)` first, and this test owns the region.
-        unsafe { region.at(i).as_ptr().write(u8::try_from(i % 251).expect("remainder")) };
+        unsafe { region.at(i).as_ptr().write(ok(u8::try_from(i % 251))) };
     }
 }
 
 /// Whether every byte of `[from, to)` is what [`fill`] wrote.
 fn filled(region: &Region, from: usize, to: usize) -> bool {
     // SAFETY: as for `fill`, and each byte was written there.
-    (from..to).all(|i| unsafe { region.at(i).as_ptr().read() } == u8::try_from(i % 251).expect("remainder"))
+    (from..to).all(|i| unsafe { region.at(i).as_ptr().read() } == ok(u8::try_from(i % 251)))
 }
 
 #[test]
 fn a_small_huge_region_commits_base_pages() {
-    let region = Region::reserve_pages(64 << 20, Pages::Transparent, Tag::Other).expect("reserve");
+    let region = ok(Region::reserve_pages(64 << 20, Pages::Transparent, Tag::Other));
     assert_eq!(region.base().as_ptr().addr() % HUGE_PAGE, 0, "a huge region starts on a huge page");
     assert_eq!(region.reserved() % HUGE_PAGE, 0, "and ends on one");
-    region.ensure(100).expect("commit");
+    ok(region.ensure(100));
     assert!(
         region.committed() >= 100 && region.committed() < HUGE_PAGE,
         "a small huge region is a few base pages, not a huge page: {}",
@@ -199,11 +199,11 @@ fn a_small_huge_region_commits_base_pages() {
 #[test]
 fn a_huge_region_past_one_huge_page_commits_whole_ones_and_keeps_its_bytes() {
     for pages in [Pages::Base, Pages::Transparent] {
-        let mut region = Region::reserve_pages(64 << 20, pages, Tag::Other).expect("reserve");
-        region.ensure(100 << 10).expect("commit");
+        let mut region = ok(Region::reserve_pages(64 << 20, pages, Tag::Other));
+        ok(region.ensure(100 << 10));
         fill(&region, 0, 100 << 10);
         for len in [HUGE_PAGE + 1, 5 << 20, 33 << 20] {
-            region.ensure(len).expect("commit more");
+            ok(region.ensure(len));
             assert!(region.committed() >= len);
             if pages.is_huge() {
                 assert_eq!(region.committed() % HUGE_PAGE, 0, "{pages:?}: {}", region.committed());
@@ -211,14 +211,14 @@ fn a_huge_region_past_one_huge_page_commits_whole_ones_and_keeps_its_bytes() {
         }
         assert!(filled(&region, 0, 100 << 10), "{pages:?}: crossing a huge page kept the bytes");
         fill(&region, 0, 33 << 20);
-        region.decommit_after(HUGE_PAGE + 1).expect("decommit");
+        ok(region.decommit_after(HUGE_PAGE + 1));
         if pages.is_huge() {
             assert_eq!(region.committed(), 2 * HUGE_PAGE, "a decommit keeps whole huge pages");
         }
         assert!(filled(&region, 0, HUGE_PAGE + 1), "{pages:?}: the kept bytes stay");
-        region.decommit_after(1).expect("decommit to the first pages");
+        ok(region.decommit_after(1));
         assert!(region.committed() < HUGE_PAGE);
-        region.ensure(3 << 20).expect("commit again");
+        ok(region.ensure(3 << 20));
         // SAFETY: committed again just now; decommitted pages come back zeroed.
         assert_eq!(unsafe { region.at((3 << 20) - 1).as_ptr().read() }, 0);
     }
@@ -227,7 +227,7 @@ fn a_huge_region_past_one_huge_page_commits_whole_ones_and_keeps_its_bytes() {
 #[test]
 fn huge_regions_grow_from_many_threads_at_once() {
     let region = Arc::new(
-        Region::reserve_pages(256 << 20, Pages::Transparent, Tag::Other).expect("reserve"),
+        ok(Region::reserve_pages(256 << 20, Pages::Transparent, Tag::Other)),
     );
     let threads: Vec<_> = (0..8)
         .map(|t| {
@@ -235,7 +235,7 @@ fn huge_regions_grow_from_many_threads_at_once() {
             thread::spawn(move || {
                 for step in 0..64 {
                     let len = (t * 64 + step + 1) * (64 << 10);
-                    region.ensure(len).expect("commit");
+                    ok(region.ensure(len));
                     // SAFETY: ensure committed this byte and t * 64 + step is unique across writers.
                     unsafe { region.at(len - 1).as_ptr().write(1) };
                 }
@@ -243,7 +243,7 @@ fn huge_regions_grow_from_many_threads_at_once() {
         })
         .collect();
     for thread in threads {
-        thread.join().expect("grower");
+        ok(thread.join());
     }
     assert!(region.committed() >= 8 * 64 * (64 << 10));
     assert_eq!(region.committed() % HUGE_PAGE, 0);
@@ -251,11 +251,11 @@ fn huge_regions_grow_from_many_threads_at_once() {
 
 #[test]
 fn a_huge_region_hit_allocates_nothing() {
-    let region = Region::reserve_pages(64 << 20, Pages::Transparent, Tag::Other).expect("reserve");
-    region.ensure(9 << 20).expect("commit");
+    let region = ok(Region::reserve_pages(64 << 20, Pages::Transparent, Tag::Other));
+    ok(region.ensure(9 << 20));
     let (_, used) = measure(|| {
         for len in (1..=9 << 20).step_by(4093) {
-            region.ensure(len).expect("committed already");
+            ok(region.ensure(len));
         }
     });
     assert_eq!(used.allocations, 0);
@@ -263,13 +263,13 @@ fn a_huge_region_hit_allocates_nothing() {
 
 #[test]
 fn the_huge_pages_setting_is_read_or_named_in_its_error() {
-    assert_eq!(huge::choose(Some(b"off".as_slice())).expect("off"), Pages::Base);
+    assert_eq!(ok(huge::choose(Some(b"off".as_slice()))), Pages::Base);
     let error = huge::choose(Some(b"always".as_slice())).expect_err("not a setting");
     assert!(error.to_string().contains("BLAZE_HUGE_PAGES=\"always\""), "{error}");
-    let default = huge::choose(None).expect("the default");
+    let default = ok(huge::choose(None));
     let offered = if crate::os::transparent_offered() { Pages::Transparent } else { Pages::Base };
     assert_eq!(default, offered, "the default is what the system offers with no setup");
-    assert_eq!(huge::choose(Some(b"transparent".as_slice())).expect("transparent"), default);
+    assert_eq!(ok(huge::choose(Some(b"transparent".as_slice()))), default);
 }
 
 /// A number from a sysfs file, or 0 when it has none.
@@ -285,7 +285,7 @@ fn sysfs_number(path: &str) -> u64 {
 /// The `AnonHugePages` of the mapping holding `addr`, in KiB, from `/proc/self/smaps`.
 #[cfg(target_os = "linux")]
 fn anon_huge_kib(addr: usize) -> u64 {
-    let smaps = std::fs::read_to_string("/proc/self/smaps").expect("smaps");
+    let smaps = ok(std::fs::read_to_string("/proc/self/smaps"));
     let mut inside = false;
     for line in smaps.lines() {
         let range = line.split_whitespace().next().and_then(|range| range.split_once('-'));
@@ -297,7 +297,7 @@ fn anon_huge_kib(addr: usize) -> u64 {
             }
         } else if inside {
             if let Some(kib) = line.strip_prefix("AnonHugePages:") {
-                return kib.trim().trim_end_matches("kB").trim().parse().expect("a size in kB");
+                return ok(kib.trim().trim_end_matches("kB").trim().parse());
             }
         }
     }
@@ -326,8 +326,8 @@ fn thp_always() -> bool {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_base_page_region_touched_sparsely_has_no_huge_pages_on_linux() {
-    let mut region = Region::reserve_pages(64 << 20, Pages::Base, Tag::Other).expect("reserve");
-    region.ensure(64 << 20).expect("commit");
+    let mut region = ok(Region::reserve_pages(64 << 20, Pages::Base, Tag::Other));
+    ok(region.ensure(64 << 20));
     touch_sparsely(region.base().as_ptr(), 64 << 20);
     let kib = anon_huge_kib(region.base().as_ptr().addr());
     assert_eq!(
@@ -338,8 +338,8 @@ fn a_base_page_region_touched_sparsely_has_no_huge_pages_on_linux() {
         thp_always()
     );
     // Decommitting maps the tail afresh, which loses advice; touched again it stays base.
-    region.decommit_after(4 << 20).expect("decommit");
-    region.ensure(64 << 20).expect("commit again");
+    ok(region.decommit_after(4 << 20));
+    ok(region.ensure(64 << 20));
     touch_sparsely(region.base().as_ptr(), 64 << 20);
     let kib = anon_huge_kib(region.at(32 << 20).as_ptr().addr());
     assert_eq!(kib, 0, "a decommitted and recommitted base-page tail has {kib} KiB on huge pages");
@@ -355,7 +355,7 @@ fn a_base_page_region_touched_sparsely_has_no_huge_pages_on_linux() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_sparse_region_touched_sparsely_has_no_huge_pages_on_linux() {
-    let region = Region::reserve_sparse(64 << 20, Tag::Other).expect("reserve");
+    let region = ok(Region::reserve_sparse(64 << 20, Tag::Other));
     touch_sparsely(region.base().as_ptr(), 64 << 20);
     let kib = anon_huge_kib(region.base().as_ptr().addr());
     assert_eq!(kib, 0, "a sparse region touched once per 2 MiB has {kib} KiB on huge pages");
@@ -366,7 +366,7 @@ fn a_sparse_region_touched_sparsely_has_no_huge_pages_on_linux() {
 #[cfg(target_os = "linux")]
 #[test]
 fn unadvised_memory_follows_the_process_opt_out_on_linux() {
-    huge::chosen().expect("BLAZE_HUGE_PAGES is readable");
+    ok(huge::chosen());
     let thp = huge::thp();
     assert_ne!(thp, huge::Thp::Unset, "choosing the pages sets the process policy");
     assert_eq!(crate::tag::snapshot().thp, thp, "the profile says the policy");
@@ -387,11 +387,11 @@ fn unadvised_memory_follows_the_process_opt_out_on_linux() {
             0,
         )
     }
-    .expect("mmap");
+    .unwrap_or_else(|err| panic!("mmap: {err:?}"));
     touch_sparsely(base.as_ptr(), bytes);
     let kib = anon_huge_kib(base.as_ptr().addr());
     // SAFETY: the mapping made above, no longer used.
-    unsafe { blaze_sys::posix::io::munmap(base, bytes) }.expect("munmap");
+    ok(unsafe { blaze_sys::posix::io::munmap(base, bytes) });
     assert_eq!(
         kib, 0,
         "an unadvised mapping has {kib} KiB on huge pages under the process policy {thp}"
@@ -402,11 +402,11 @@ fn unadvised_memory_follows_the_process_opt_out_on_linux() {
 #[test]
 fn a_transparent_region_is_made_of_huge_pages_on_linux() {
     if !crate::os::transparent_offered() {
-        assert_eq!(huge::choose(None).expect("the default"), Pages::Base, "no THP, base pages");
+        assert_eq!(ok(huge::choose(None)), Pages::Base, "no THP, base pages");
         return;
     }
-    let region = Region::reserve_pages(64 << 20, Pages::Transparent, Tag::Other).expect("reserve");
-    region.ensure(16 << 20).expect("commit");
+    let region = ok(Region::reserve_pages(64 << 20, Pages::Transparent, Tag::Other));
+    ok(region.ensure(16 << 20));
     // SAFETY: `[0, 16 MiB)` is committed and this test owns it.
     unsafe { region.base().as_ptr().write_bytes(1, 16 << 20) };
     let kib = anon_huge_kib(region.base().as_ptr().addr());
@@ -434,7 +434,7 @@ fn a_reserved_region_takes_pool_pages_or_names_the_pool() {
             return;
         }
     };
-    region.ensure(100 << 10).expect("the first pages are base pages, outside the pool");
+    ok(region.ensure(100 << 10));
     fill(&region, 0, 100 << 10);
     if free < 2 {
         let error = region.ensure(3 * HUGE_PAGE).expect_err("the pool has too few free pages");
@@ -443,14 +443,14 @@ fn a_reserved_region_takes_pool_pages_or_names_the_pool() {
         assert!(filled(&region, 0, 100 << 10));
         return;
     }
-    region.ensure(3 * HUGE_PAGE).expect("two pages from the pool");
+    ok(region.ensure(3 * HUGE_PAGE));
     assert_eq!(region.committed(), 3 * HUGE_PAGE);
     assert!(filled(&region, 0, 100 << 10), "the first pages kept their bytes");
     fill(&region, 0, 3 * HUGE_PAGE);
     assert!(filled(&region, 0, 3 * HUGE_PAGE));
-    region.decommit_after(HUGE_PAGE + 1).expect("give a pool page back");
+    ok(region.decommit_after(HUGE_PAGE + 1));
     assert_eq!(region.committed(), 2 * HUGE_PAGE);
-    region.ensure(3 * HUGE_PAGE).expect("take it again");
+    ok(region.ensure(3 * HUGE_PAGE));
     assert!(filled(&region, 0, 2 * HUGE_PAGE), "the kept pages kept their bytes");
     assert_eq!(
         // SAFETY: committed again just now.
@@ -464,7 +464,7 @@ fn a_reserved_region_takes_pool_pages_or_names_the_pool() {
     // SAFETY: no further accesses before decommit, even if the kernel declines the purge.
     let purged = unsafe { region.purge(HUGE_PAGE, 2 * HUGE_PAGE) };
     assert_eq!(purged, 0, "a purge keeps the pool's pages");
-    region.decommit_after(0).expect("give everything back");
+    ok(region.decommit_after(0));
     assert_eq!(region.committed(), 0);
     let region = Arc::new(region);
     let threads: Vec<_> = (0..4)
@@ -474,7 +474,7 @@ fn a_reserved_region_takes_pool_pages_or_names_the_pool() {
                 for step in 0..8 {
                     // Up to 32 × 192 KiB, three huge pages.
                     let len = (t * 8 + step + 1) * (192 << 10);
-                    region.ensure(len).expect("commit");
+                    ok(region.ensure(len));
                     // SAFETY: ensure committed this byte and t * 8 + step is unique across writers.
                     unsafe { region.at(len - 1).as_ptr().write(1) };
                 }
@@ -482,7 +482,7 @@ fn a_reserved_region_takes_pool_pages_or_names_the_pool() {
         })
         .collect();
     for thread in threads {
-        thread.join().expect("grower");
+        ok(thread.join());
     }
     assert_eq!(
         // SAFETY: committed by the growers, who wrote it.
@@ -508,13 +508,13 @@ fn apple_silicon_has_no_superpages_for_anonymous_memory() {
     };
     if let Ok(at) = mapped {
         // SAFETY: the mapping just made, which nothing else knows of.
-        unsafe { blaze_sys::posix::io::munmap(at, HUGE_PAGE) }.expect("munmap superpage");
+        ok(unsafe { blaze_sys::posix::io::munmap(at, HUGE_PAGE) });
     }
     assert!(
         mapped.is_err(),
         "macOS made a 2 MiB superpage on arm64: blaze-mem's huge regions should use it (huge.rs)"
     );
-    assert_eq!(huge::choose(None).expect("the default"), Pages::Base);
+    assert_eq!(ok(huge::choose(None)), Pages::Base);
 }
 
 // RegionColumn
@@ -522,13 +522,13 @@ fn apple_silicon_has_no_superpages_for_anonymous_memory() {
 #[test]
 fn region_column_matches_vec_on_random_operations() {
     let mut rng = SplitMix64::new(1);
-    let mut column = RegionColumn::<u64>::new(1 << 20, Tag::Other).expect("reserve");
+    let mut column = ok(RegionColumn::<u64>::new(1 << 20, Tag::Other));
     let mut model = Vec::new();
     for _ in 0..200_000 {
         match rng.below(10) {
             0..=5 => {
                 let value = rng.next_u64();
-                assert_eq!(column.try_push(value).expect("room"), model.len());
+                assert_eq!(ok(column.try_push(value)), model.len());
                 model.push(value);
             }
             6 => {
@@ -542,7 +542,7 @@ fn region_column_matches_vec_on_random_operations() {
             }
             8 => {
                 let values: Vec<u64> = (0..rng.below(100)).map(|_| rng.next_u64()).collect();
-                column.try_extend_from_slice(&values).expect("room");
+                ok(column.try_extend_from_slice(&values));
                 model.extend_from_slice(&values);
             }
             _ => {
@@ -561,7 +561,7 @@ fn region_column_matches_vec_on_random_operations() {
 
 #[test]
 fn region_column_addresses_are_stable_across_growth() {
-    let mut column = RegionColumn::<[u8; 24]>::new(1 << 22, Tag::Other).expect("reserve");
+    let mut column = ok(RegionColumn::<[u8; 24]>::new(1 << 22, Tag::Other));
     column.push([1; 24]);
     let first = column.as_slice().as_ptr();
     for i in 0..1_000_000u32 {
@@ -574,18 +574,18 @@ fn region_column_addresses_are_stable_across_growth() {
 #[test]
 fn region_column_drops_each_value_once() {
     let drops = Rc::new(Cell::new(0));
-    let mut column = RegionColumn::new(1000, Tag::Other).expect("reserve");
+    let mut column = ok(RegionColumn::new(1000, Tag::Other));
     for value in 0..100 {
         column.push(Counted { value, drops: Rc::clone(&drops) });
     }
     column.truncate(60);
     assert_eq!(drops.get(), 40);
-    assert_eq!(column.last().expect("one").value, 59);
+    assert_eq!(some(column.last()).value, 59);
     column.truncate(59);
     assert_eq!(drops.get(), 41);
     assert_eq!(column.len(), 59);
     column.push(Counted { value: 100, drops: Rc::clone(&drops) });
-    assert_eq!(column.last().expect("reused slot").value, 100);
+    assert_eq!(some(column.last()).value, 100);
     drop(column);
     assert_eq!(drops.get(), 101);
 }
@@ -605,7 +605,7 @@ fn region_column_truncate_drops_the_tail_once_on_unwind() {
     }
 
     let drops = Cell::new(0);
-    let mut column = RegionColumn::new(3, Tag::Other).expect("reserve");
+    let mut column = ok(RegionColumn::new(3, Tag::Other));
     column.push(Item(&drops, false));
     column.push(Item(&drops, true));
     column.push(Item(&drops, false));
@@ -619,17 +619,17 @@ fn region_column_truncate_drops_the_tail_once_on_unwind() {
 
 #[test]
 fn region_column_full_is_an_error() {
-    let mut column = RegionColumn::<u64>::new(8, Tag::Other).expect("reserve");
+    let mut column = ok(RegionColumn::<u64>::new(8, Tag::Other));
     let max = column.max_len();
     for i in 0..max {
-        column.try_push(u64::try_from(i).expect("fits u64")).expect("room");
+        ok(column.try_push(ok(u64::try_from(i))));
     }
     assert!(matches!(column.try_push(0), Err(MemError::Exhausted { .. })));
 }
 
 #[test]
 fn region_column_push_allocates_nothing() {
-    let mut column = RegionColumn::<u64>::new(1 << 24, Tag::Other).expect("reserve");
+    let mut column = ok(RegionColumn::<u64>::new(1 << 24, Tag::Other));
     let (_, used) = measure(|| {
         for i in 0..1_000_000 {
             column.push(i);
@@ -642,14 +642,14 @@ fn region_column_push_allocates_nothing() {
 
 #[test]
 fn column_takes_pushes_from_many_threads_and_reads_them_in_place() {
-    let column = Arc::new(Column::<u64>::new(1 << 20, Tag::Intern).expect("reserve"));
+    let column = Arc::new(ok(Column::<u64>::new(1 << 20, Tag::Intern)));
     let threads: Vec<_> = (0..8u64)
         .map(|t| {
             let column = Arc::clone(&column);
             thread::spawn(move || {
                 let mut ids = Vec::with_capacity(10_000);
                 for i in 0..10_000u64 {
-                    let id = column.push(t << 32 | i).expect("room");
+                    let id = ok(column.push(t << 32 | i));
                     assert_eq!(column.get(id), Some(&(t << 32 | i)), "readable once pushed");
                     ids.push(id);
                 }
@@ -659,7 +659,7 @@ fn column_takes_pushes_from_many_threads_and_reads_them_in_place() {
         .collect();
     let mut seen = vec![false; 80_000];
     for thread in threads {
-        for id in thread.join().expect("pusher") {
+        for id in ok(thread.join()) {
             assert!(!std::mem::replace(&mut seen[crate::index(id)], true), "each index once");
         }
     }
@@ -675,15 +675,15 @@ fn column_takes_pushes_from_many_threads_and_reads_them_in_place() {
 
 #[test]
 fn column_blocks_fill_in_order_and_leave_holes_unreadable() {
-    let column = Column::<u64>::new(1_000, Tag::Other).expect("reserve");
-    let mut a = column.claim(64).expect("room");
-    let mut b = column.claim(64).expect("room");
-    assert_eq!(column.fill(&mut b, 7).expect("room"), 64);
-    assert_eq!(column.fill(&mut a, 3).expect("room"), 0);
+    let column = ok(Column::<u64>::new(1_000, Tag::Other));
+    let mut a = ok(column.claim(64));
+    let mut b = ok(column.claim(64));
+    assert_eq!(ok(column.fill(&mut b, 7)), 64);
+    assert_eq!(ok(column.fill(&mut a, 3)), 0);
     assert_eq!((column.get(64), column.get(0), column.get(1)), (Some(&7), Some(&3), None));
     assert_eq!((a.remaining(), b.remaining()), (63, 63));
     assert_eq!(column.len(), 128);
-    assert_eq!(column.push(9).expect("room"), 128);
+    assert_eq!(ok(column.push(9)), 128);
     assert!(column.claim(1_000).is_err());
     assert!(column.claim(u32::MAX).is_err(), "a claim past any length is refused, not wrapped");
     assert!(Block::EMPTY.is_spent());
@@ -692,15 +692,15 @@ fn column_blocks_fill_in_order_and_leave_holes_unreadable() {
 #[test]
 #[should_panic(expected = "only the column that claimed it")]
 fn column_block_fills_only_its_column() {
-    let one = Column::<u64>::new(64, Tag::Other).expect("reserve");
-    let two = Column::<u64>::new(64, Tag::Other).expect("reserve");
-    let mut block = one.claim(4).expect("room");
-    two.fill(&mut block, 1).expect("the invariant must panic before returning");
+    let one = ok(Column::<u64>::new(64, Tag::Other));
+    let two = ok(Column::<u64>::new(64, Tag::Other));
+    let mut block = ok(one.claim(4));
+    ok(two.fill(&mut block, 1));
 }
 
 #[test]
 fn column_threads_filling_their_own_blocks_publish_every_value_once() {
-    let column = Column::<u64>::new(1 << 16, Tag::Other).expect("reserve");
+    let column = ok(Column::<u64>::new(1 << 16, Tag::Other));
     thread::scope(|scope| {
         for worker in 0..8u64 {
             let column = &column;
@@ -708,9 +708,9 @@ fn column_threads_filling_their_own_blocks_publish_every_value_once() {
                 let mut block = Block::EMPTY;
                 for n in 0..2_000u64 {
                     if block.is_spent() {
-                        block = column.claim(64).expect("room");
+                        block = ok(column.claim(64));
                     }
-                    let index = column.fill(&mut block, worker << 32 | n).expect("room");
+                    let index = ok(column.fill(&mut block, worker << 32 | n));
                     assert_eq!(column.get(index), Some(&(worker << 32 | n)));
                 }
             });
@@ -724,9 +724,9 @@ fn column_threads_filling_their_own_blocks_publish_every_value_once() {
 
 #[test]
 fn column_get_mut_changes_a_published_value() {
-    let mut column = Column::<u64>::new(1 << 10, Tag::Query).expect("reserve");
-    let index = column.push(1).expect("room");
-    *column.get_mut(index).expect("published") = 9;
+    let mut column = ok(Column::<u64>::new(1 << 10, Tag::Query));
+    let index = ok(column.push(1));
+    *some(column.get_mut(index)) = 9;
     assert_eq!(column.get(index), Some(&9));
     assert!(column.get_mut(index + 1).is_none());
 }
@@ -736,7 +736,7 @@ fn column_get_mut_changes_a_published_value() {
 /// pushing allocates nothing from the global allocator.
 #[test]
 fn column_matches_a_model_of_options() {
-    let column = Column::<u64>::new(1 << 14, Tag::Other).expect("reserve");
+    let column = ok(Column::<u64>::new(1 << 14, Tag::Other));
     let mut model: Vec<Option<u64>> = Vec::with_capacity(1 << 14);
     let mut blocks: Vec<Block> = Vec::with_capacity(64);
     let mut rng = SplitMix64::new(31);
@@ -745,19 +745,19 @@ fn column_matches_a_model_of_options() {
             let value = rng.next_u64();
             match rng.below(3) {
                 0 => {
-                    let index = column.push(value).expect("room");
+                    let index = ok(column.push(value));
                     assert_eq!(crate::index(index), model.len());
                     model.push(Some(value));
                 }
                 1 if blocks.len() < blocks.capacity() => {
-                    let count = 1 + u32::try_from(rng.below(9)).expect("bounded index");
-                    let block = column.claim(count).expect("room");
+                    let count = 1 + ok(u32::try_from(rng.below(9)));
+                    let block = ok(column.claim(count));
                     model.extend((0..count).map(|_| None));
                     blocks.push(block);
                 }
                 _ => {
                     if let Some(block) = blocks.iter_mut().find(|block| !block.is_spent()) {
-                        let index = column.fill(block, value).expect("room");
+                        let index = ok(column.fill(block, value));
                         model[crate::index(index)] = Some(value);
                     }
                 }
@@ -767,23 +767,23 @@ fn column_matches_a_model_of_options() {
     assert_eq!(used.allocations, 0, "pushes, claims and fills allocate nothing");
     assert_eq!(column.len(), model.len());
     for (index, want) in model.iter().enumerate() {
-        assert_eq!(column.get(u32::try_from(index).expect("bounded index")), want.as_ref(), "index {index}");
+        assert_eq!(column.get(ok(u32::try_from(index))), want.as_ref(), "index {index}");
     }
-    assert_eq!(column.get(u32::try_from(model.len()).expect("bounded index")), None);
+    assert_eq!(column.get(ok(u32::try_from(model.len()))), None);
     let published: Vec<(u32, u64)> = column.iter().map(|(index, &value)| (index, value)).collect();
     let expected: Vec<(u32, u64)> = model
         .iter()
         .enumerate()
-        .filter_map(|(index, value)| Some((u32::try_from(index).expect("bounded index"), (*value)?)))
+        .filter_map(|(index, value)| Some((ok(u32::try_from(index)), (*value)?)))
         .collect();
     assert_eq!(published, expected, "iteration is index order over the published values");
 }
 
 #[test]
 fn column_reads_allocate_nothing() {
-    let column = Column::<u64>::new(1 << 16, Tag::Intern).expect("reserve");
+    let column = ok(Column::<u64>::new(1 << 16, Tag::Intern));
     for i in 0..10_000 {
-        column.push(i).expect("room");
+        ok(column.push(i));
     }
     let (sum, used) = measure(|| (0..10_000u32).filter_map(|i| column.get(i)).sum::<u64>());
     assert_eq!(sum, (0..10_000).sum());
@@ -795,7 +795,7 @@ fn column_reads_allocate_nothing() {
 #[test]
 fn append_vec_matches_vec_and_never_moves() {
     let mut rng = SplitMix64::new(7);
-    let column = AppendVec::<u64>::new(1 << 20, Tag::Vfs).expect("reserve");
+    let column = ok(AppendVec::<u64>::new(1 << 20, Tag::Vfs));
     let mut model = Vec::new();
     for _ in 0..200_000 {
         let value = rng.next_u64();
@@ -809,12 +809,12 @@ fn append_vec_matches_vec_and_never_moves() {
     }
     assert_eq!(column.as_slice().as_ptr(), first, "growth never moves an element");
     assert_eq!(column.as_slice(), model.as_slice());
-    assert_eq!(column.get(u32::try_from(model.len()).expect("bounded index")), None);
+    assert_eq!(column.get(ok(u32::try_from(model.len()))), None);
 }
 
 #[test]
 fn append_vec_readers_see_a_written_prefix_while_one_writer_appends() {
-    let column = AppendVec::<[u64; 2]>::new(1 << 20, Tag::Vfs).expect("reserve");
+    let column = ok(AppendVec::<[u64; 2]>::new(1 << 20, Tag::Vfs));
     thread::scope(|scope| {
         let column = &column;
         let readers: Vec<_> = (0..4)
@@ -827,7 +827,7 @@ fn append_vec_readers_see_a_written_prefix_while_one_writer_appends() {
                         for (i, pair) in published.iter().enumerate().skip(seen) {
                             assert_eq!(
                                 *pair,
-                                [u64::try_from(i).expect("fits u64"), !(u64::try_from(i).expect("fits u64"))],
+                                [ok(u64::try_from(i)), !ok(u64::try_from(i))],
                                 "a published value is whole"
                             );
                         }
@@ -840,7 +840,7 @@ fn append_vec_readers_see_a_written_prefix_while_one_writer_appends() {
             column.append([i, !i]);
         }
         for reader in readers {
-            reader.join().expect("reader");
+            ok(reader.join());
         }
     });
 }
@@ -848,9 +848,9 @@ fn append_vec_readers_see_a_written_prefix_while_one_writer_appends() {
 #[test]
 fn append_vec_full_is_an_error_and_drops_each_value_once() {
     let drops = Rc::new(Cell::new(0));
-    let column = AppendVec::new(8, Tag::Vfs).expect("reserve");
+    let column = ok(AppendVec::new(8, Tag::Vfs));
     for value in 0..8 {
-        column.try_append(Counted { value, drops: Rc::clone(&drops) }).expect("room");
+        ok(column.try_append(Counted { value, drops: Rc::clone(&drops) }));
     }
     let refused = column.try_append(Counted { value: 8, drops: Rc::clone(&drops) });
     assert!(matches!(refused, Err(MemError::Exhausted { tag: Tag::Vfs, .. })));
@@ -861,7 +861,7 @@ fn append_vec_full_is_an_error_and_drops_each_value_once() {
 
 #[test]
 fn append_vec_appends_and_reads_allocate_nothing() {
-    let column = AppendVec::<u64>::new(1 << 22, Tag::Vfs).expect("reserve");
+    let column = ok(AppendVec::<u64>::new(1 << 22, Tag::Vfs));
     let (sum, used) = measure(|| {
         for i in 0..1_000_000 {
             column.append(i);
@@ -878,7 +878,7 @@ fn append_vec_appends_and_reads_allocate_nothing() {
 #[test]
 fn append_vec_writer_and_bulk_appends_match_vec() {
     let mut rng = SplitMix64::new(23);
-    let column = AppendVec::<u32>::new(1 << 18, Tag::Vfs).expect("reserve");
+    let column = ok(AppendVec::<u32>::new(1 << 18, Tag::Vfs));
     let mut model: Vec<u32> = Vec::new();
     let mut scratch: Vec<u32> = Vec::new();
     let mut first = None;
@@ -900,9 +900,9 @@ fn append_vec_writer_and_bulk_appends_match_vec() {
                 _ => {
                     let count = rng.index(100);
                     let base = low_u32(rng.next_u64());
-                    let at = writer.extend_with(count, |i| base ^ u32::try_from(i).expect("bounded index"));
+                    let at = writer.extend_with(count, |i| base ^ ok(u32::try_from(i)));
                     assert_eq!(crate::index(at), model.len());
-                    model.extend((0..count).map(|i| base ^ u32::try_from(i).expect("bounded index")));
+                    model.extend((0..count).map(|i| base ^ ok(u32::try_from(i))));
                 }
             }
         }
@@ -915,7 +915,7 @@ fn append_vec_writer_and_bulk_appends_match_vec() {
     assert_eq!(Some(column.as_slice().as_ptr()), first, "growth never moves an element");
     let left = column.max_len() - model.len();
     let mut writer = column.writer();
-    let refused = writer.try_extend_with(left + 1, |i| u32::try_from(i).expect("bounded index"));
+    let refused = writer.try_extend_with(left + 1, |i| ok(u32::try_from(i)));
     assert!(matches!(refused, Err(MemError::Exhausted { tag: Tag::Vfs, .. })));
     assert!(writer.try_extend_from_slice(&vec![0; left + 1]).is_err());
     drop(writer);
@@ -925,14 +925,14 @@ fn append_vec_writer_and_bulk_appends_match_vec() {
 #[test]
 #[should_panic(expected = "appends must be serialized")]
 fn append_vec_second_writer_at_once_stops() {
-    let column = AppendVec::<u64>::new(16, Tag::Vfs).expect("reserve");
+    let column = ok(AppendVec::<u64>::new(16, Tag::Vfs));
     let _writer = column.writer();
     column.append(1);
 }
 
 #[test]
 fn append_vec_writer_appends_allocate_nothing() {
-    let column = AppendVec::<u64>::new(1 << 22, Tag::Vfs).expect("reserve");
+    let column = ok(AppendVec::<u64>::new(1 << 22, Tag::Vfs));
     let bytes = [3u64; 1000];
     let (_, used) = measure(|| {
         let mut writer = column.writer();
@@ -942,7 +942,7 @@ fn append_vec_writer_appends_allocate_nothing() {
         for _ in 0..1000 {
             writer.extend_from_slice(&bytes);
         }
-        writer.extend_with(1000, |i| u64::try_from(i).expect("fits u64"));
+        writer.extend_with(1000, |i| ok(u64::try_from(i)));
     });
     assert_eq!(used.allocations, 0);
     assert_eq!(column.len(), 2_001_000);
@@ -953,7 +953,7 @@ fn append_vec_writer_appends_allocate_nothing() {
 #[test]
 fn frame_vec_matches_vec_and_grows_in_place() {
     let mut rng = SplitMix64::new(2);
-    let frame = Frame::new(Tag::Infer).expect("reserve");
+    let frame = ok(Frame::new(Tag::Infer));
     let mut vec: Vec<u32, &Frame> = Vec::new_in(&frame);
     let mut model = Vec::new();
     vec.push(0);
@@ -980,8 +980,8 @@ fn frame_vec_matches_vec_and_grows_in_place() {
 /// A capability vector grows in place only at the top of its own frame.
 #[test]
 fn frame_arena_vectors_extend_only_the_newest_block() {
-    let frame = Frame::new(Tag::Infer).expect("reserve");
-    let other = Frame::new(Tag::Infer).expect("reserve");
+    let frame = ok(Frame::new(Tag::Infer));
+    let other = ok(Frame::new(Tag::Infer));
     let (arena, elsewhere) = (frame.arena(), other.arena());
     let mut v = blaze_own::cap::Vec::<u64>::new();
     with alloc = arena.alloc() { v.push(0) };
@@ -1000,12 +1000,12 @@ fn frame_arena_vectors_extend_only_the_newest_block() {
     assert_ne!(v.as_ptr(), first, "an older block moves");
     assert_eq!(*fence, 7, "the block after it is untouched");
     // Only the top probe accepts a foreign allocation. Allocator::grow requires its owner.
-    let ptr = core::ptr::NonNull::new(v.as_mut_ptr()).expect("live vector").cast();
-    let old = Layout::array::<u64>(v.capacity()).expect("current layout");
-    let new = Layout::array::<u64>(v.capacity() + 1).expect("larger layout");
+    let ptr = some(core::ptr::NonNull::new(v.as_mut_ptr())).cast();
+    let old = ok(Layout::array::<u64>(v.capacity()));
+    let new = ok(Layout::array::<u64>(v.capacity() + 1));
     // SAFETY: v owns a nonempty block in the still-live frame, and alignment is unchanged.
     let extension = unsafe { elsewhere.try_extend_top(ptr, old, new) };
-    assert!(extension.expect("top probe").is_none(), "a foreign block cannot extend here");
+    assert!(ok(extension).is_none(), "a foreign block cannot extend here");
     v.drop_in_bump();
 }
 
@@ -1019,7 +1019,7 @@ fn frame_collect_is_the_copies_it_replaced() {
         out
     }
     let mut rng = SplitMix64::new(5);
-    let frame = Frame::new(Tag::Infer).expect("reserve");
+    let frame = ok(Frame::new(Tag::Infer));
     for len in [0, 1, 7, 64, 1000] {
         let values: Vec<u64> = (0..len).map(|_| rng.next_u64()).collect();
         let exact = frame::collect(&frame, values.iter().copied());
@@ -1036,7 +1036,7 @@ fn frame_collect_is_the_copies_it_replaced() {
             (reference.as_slice(), reference.capacity())
         );
     }
-    let warm = Frame::new(Tag::Infer).expect("reserve");
+    let warm = ok(Frame::new(Tag::Infer));
     drop(frame::collect(&warm, 0..16u32));
     let before = warm.used();
     let (_, used) = measure(|| drop(frame::collect(&warm, 0..16u32)));
@@ -1046,14 +1046,14 @@ fn frame_collect_is_the_copies_it_replaced() {
 
 #[test]
 fn frame_interleaved_vecs_keep_their_contents() {
-    let frame = Frame::new(Tag::Infer).expect("reserve");
+    let frame = ok(Frame::new(Tag::Infer));
     let mut a: Vec<u64, &Frame> = Vec::new_in(&frame);
     let mut b: Vec<u8, &Frame> = Vec::new_in(&frame);
     for i in 0..50_000u64 {
         a.push(i * 3);
         b.push(i.to_le_bytes()[0]);
     }
-    assert!(a.iter().enumerate().all(|(i, &v)| v == u64::try_from(i).expect("fits u64") * 3));
+    assert!(a.iter().enumerate().all(|(i, &v)| v == ok(u64::try_from(i)) * 3));
     assert!(b.iter().enumerate().all(|(i, &v)| v == i.to_le_bytes()[0]));
     let boxed = Box::new_in([7u64; 32], &frame);
     assert_eq!(*boxed, [7; 32]);
@@ -1091,7 +1091,7 @@ fn two_frame_vecs_growing_interleaved_in_one_task_report_copies_and_one_alone_no
             a.push(i);
             b.push(i);
         }
-        assert!(a.iter().zip(&b).enumerate().all(|(i, (&a, &b))| a == u64::try_from(i).expect("fits u64") && b == u64::try_from(i).expect("fits u64")));
+        assert!(a.iter().zip(&b).enumerate().all(|(i, (&a, &b))| a == ok(u64::try_from(i)) && b == ok(u64::try_from(i))));
         last_capacity = a.capacity().min(b.capacity());
     });
     assert!(
@@ -1107,7 +1107,7 @@ fn two_frame_vecs_growing_interleaved_in_one_task_report_copies_and_one_alone_no
     );
     assert!(line_after.grow_copied - line_before.grow_copied >= interleaved.bytes);
 
-    let mut frame = Frame::new(Tag::Infer).expect("reserve");
+    let mut frame = ok(Frame::new(Tag::Infer));
     {
         let mut a: Vec<u8, &Frame> = Vec::new_in(&frame);
         let mut b: Vec<u8, &Frame> = Vec::new_in(&frame);
@@ -1130,13 +1130,13 @@ fn two_frame_vecs_growing_interleaved_in_one_task_report_copies_and_one_alone_no
 
 #[test]
 fn frame_values_are_aligned_and_disjoint() {
-    let frame = Frame::new(Tag::Mir).expect("reserve");
+    let frame = ok(Frame::new(Tag::Mir));
     let mut rng = SplitMix64::new(3);
     let mut blocks: Vec<(usize, usize)> = Vec::new();
     for _ in 0..10_000 {
         let size = rng.index(300);
         let align = 1 << rng.below(13);
-        let ptr = frame.alloc_layout(Layout::from_size_align(size, align).expect("layout"));
+        let ptr = frame.alloc_layout(ok(Layout::from_size_align(size, align)));
         assert_eq!(ptr.as_ptr().addr() % align, 0);
         blocks.push((ptr.as_ptr().addr(), size));
     }
@@ -1148,7 +1148,7 @@ fn frame_values_are_aligned_and_disjoint() {
 
 #[test]
 fn frame_marker_rolls_back_and_reset_frees_all() {
-    let mut frame = Frame::new(Tag::Codegen).expect("reserve");
+    let mut frame = ok(Frame::new(Tag::Codegen));
     let kept = frame.alloc_slice_copy(&[1u8; 100]).as_ptr();
     let marker = frame.mark();
     let used = frame.used();
@@ -1175,7 +1175,7 @@ fn assert_stale_marker(frame: &mut Frame, stale: crate::Marker) {
 
 #[test]
 fn frame_reset_invalidates_even_the_origin_and_reused_addresses() {
-    let mut frame = Frame::new(Tag::Parse).expect("reserve");
+    let mut frame = ok(Frame::new(Tag::Parse));
     let origin = frame.mark();
     let first = frame.alloc_slice_copy(&[1u8; 8]).as_ptr();
     let middle = frame.mark();
@@ -1187,7 +1187,7 @@ fn frame_reset_invalidates_even_the_origin_and_reused_addresses() {
 
 #[test]
 fn frame_cut_history_stays_inline_and_rejects_old_discarded_marks() {
-    let mut frame = Frame::new(Tag::Parse).expect("reserve");
+    let mut frame = ok(Frame::new(Tag::Parse));
     frame.alloc([0u8; 512]);
     frame.reset();
     let origin = frame.mark();
@@ -1204,7 +1204,7 @@ fn frame_cut_history_stays_inline_and_rejects_old_discarded_marks() {
     });
     assert_eq!(used.allocations, 0, "coalescing cuts must stay inside the frame");
     assert_eq!(frame.used(), 32 * 8);
-    assert_stale_marker(&mut frame, first.expect("first discarded mark"));
+    assert_stale_marker(&mut frame, some(first));
     frame.reset_to(origin);
     assert_eq!(frame.used(), 0);
 }
@@ -1213,15 +1213,15 @@ fn frame_cut_history_stays_inline_and_rejects_old_discarded_marks() {
 fn frame_top_deallocation_invalidates_marks_even_after_reuse() {
     use std::alloc::Allocator;
 
-    let mut frame = Frame::new(Tag::Parse).expect("reserve");
+    let mut frame = ok(Frame::new(Tag::Parse));
     let outer = frame.mark();
     let layout = Layout::new::<[u8; 8]>();
-    let ptr = frame.allocate(layout).expect("allocate").cast::<u8>();
+    let ptr = ok(frame.allocate(layout)).cast::<u8>();
     let stale = frame.mark();
     // SAFETY: the block is live, has this layout and is returned once.
     unsafe { frame.deallocate(ptr, layout) };
     assert_eq!(frame.used(), 0);
-    assert_eq!(frame.allocate(layout).expect("reuse").cast::<u8>(), ptr);
+    assert_eq!(ok(frame.allocate(layout)).cast::<u8>(), ptr);
     assert_stale_marker(&mut frame, stale);
     frame.reset_to(outer);
     assert_eq!(frame.used(), 0);
@@ -1231,16 +1231,16 @@ fn frame_top_deallocation_invalidates_marks_even_after_reuse() {
 fn frame_top_shrink_invalidates_marks_even_after_regrowth() {
     use std::alloc::Allocator;
 
-    let mut frame = Frame::new(Tag::Parse).expect("reserve");
+    let mut frame = ok(Frame::new(Tag::Parse));
     let old = Layout::new::<[u8; 16]>();
     let new = Layout::new::<[u8; 8]>();
-    let ptr = frame.allocate(old).expect("allocate").cast::<u8>();
+    let ptr = ok(frame.allocate(old)).cast::<u8>();
     let stale = frame.mark();
     // SAFETY: the block is live with layout `old` and `new` is smaller with the same alignment.
-    let shrunk = unsafe { frame.shrink(ptr, old, new) }.expect("shrink").cast::<u8>();
+    let shrunk = ok(unsafe { frame.shrink(ptr, old, new) }).cast::<u8>();
     assert_eq!(frame.used(), 8);
     // SAFETY: the returned block has layout `new` and grows back to its original size.
-    let grown = unsafe { frame.grow(shrunk, new, old) }.expect("grow").cast::<u8>();
+    let grown = ok(unsafe { frame.grow(shrunk, new, old) }).cast::<u8>();
     assert_eq!(grown, ptr);
     assert_eq!(frame.used(), 16);
     assert_stale_marker(&mut frame, stale);
@@ -1248,7 +1248,7 @@ fn frame_top_shrink_invalidates_marks_even_after_regrowth() {
 
 #[test]
 fn frame_rollback_preserves_outer_marks_without_reviving_discarded_branches() {
-    let mut frame = Frame::new(Tag::Parse).expect("reserve");
+    let mut frame = ok(Frame::new(Tag::Parse));
     frame.alloc([0u8; 8]);
     let outer = frame.mark();
     frame.alloc([1u8; 8]);
@@ -1272,19 +1272,19 @@ fn frame_rollback_preserves_outer_marks_without_reviving_discarded_branches() {
 #[test]
 #[should_panic(expected = "a marker of another frame")]
 fn frame_marker_of_another_frame_stops() {
-    let one = Frame::new(Tag::Codegen).expect("reserve");
-    let mut two = Frame::new(Tag::Codegen).expect("reserve");
+    let one = ok(Frame::new(Tag::Codegen));
+    let mut two = ok(Frame::new(Tag::Codegen));
     let marker = one.mark();
     two.reset_to(marker);
 }
 
 #[test]
 fn frame_scope_frees_what_it_allocated() {
-    let mut frame = Frame::new(Tag::Parse).expect("reserve");
+    let mut frame = ok(Frame::new(Tag::Parse));
     frame.alloc(1u64);
     let before = frame.used();
     let sum = frame.scope(|frame| {
-        let values = frame.alloc_slice_fill_with(1000, |i| u64::try_from(i).expect("fits u64"));
+        let values = frame.alloc_slice_fill_with(1000, |i| ok(u64::try_from(i)));
         values.iter().sum::<u64>()
     });
     assert_eq!(sum, (0..1000).sum());
@@ -1345,8 +1345,8 @@ fn frame_task_counts_its_peak_to_its_tag() {
 #[test]
 fn frame_past_its_reservation_is_an_alloc_error_not_a_crash() {
     use std::alloc::Allocator;
-    let frame = Frame::with_reserve(1 << 20, Tag::Codegen).expect("reserve");
-    let too_big = Layout::from_size_align(4 << 20, 8).expect("layout");
+    let frame = ok(Frame::with_reserve(1 << 20, Tag::Codegen));
+    let too_big = ok(Layout::from_size_align(4 << 20, 8));
     assert!(frame.allocate(too_big).is_err());
     assert!(matches!(
         frame.try_alloc_layout(too_big),
@@ -1396,7 +1396,7 @@ fn nest(depth: usize) {
 fn frame_300_nested_tasks_keep_their_bytes_and_cost_nothing_once_warm() {
     let deep = thread::Builder::new().stack_size(64 << 20).spawn(|| {
         // A place of its own, so the chunks other tests carve meanwhile are not counted.
-        chunks::set_thread_node(Some(0)).expect("node 0");
+        ok(chunks::set_thread_node(Some(0)));
         nest(300);
         let warm = chunks::carved_on(Some(0));
         blaze_alloc_count::assert_at_most(0, "300 nested warm tasks", || nest(300));
@@ -1406,7 +1406,7 @@ fn frame_300_nested_tasks_keep_their_bytes_and_cost_nothing_once_warm() {
         assert_eq!(chunks::carved_on(Some(0)), second, "a third pass carves no chunk");
         assert!(second <= 2 * chunks::CHUNK, "small nested tasks share their outer task's chunk");
     });
-    deep.expect("spawn").join().expect("the nested tasks");
+    ok(ok(deep).join());
 }
 
 #[test]
@@ -1434,23 +1434,23 @@ fn frame_outer_task_grows_while_an_inner_task_allocates() {
         let mut types: Vec<u64, &Frame> = Vec::with_capacity_in(16, outer);
         types.extend(0..16);
         frame::task(Tag::Mir, |inner| {
-            let mine = inner.alloc_slice_fill_with(4096, |i| u32::try_from(i).expect("bounded index"));
+            let mine = inner.alloc_slice_fill_with(4096, |i| ok(u32::try_from(i)));
             for i in 16..100_000 {
                 types.push(i);
             }
             frame::current(|frame| {
-                let more = frame.alloc_slice_fill_with(4096, |i| !(u32::try_from(i).expect("bounded index")));
+                let more = frame.alloc_slice_fill_with(4096, |i| !ok(u32::try_from(i)));
                 assert!(
-                    mine.iter().enumerate().all(|(i, &v)| v == u32::try_from(i).expect("bounded index")),
+                    mine.iter().enumerate().all(|(i, &v)| v == ok(u32::try_from(i))),
                     "the outer frame's growth leaves the inner task's bytes alone"
                 );
-                assert!(more.iter().enumerate().all(|(i, &v)| v == !(u32::try_from(i).expect("bounded index"))));
+                assert!(more.iter().enumerate().all(|(i, &v)| v == !ok(u32::try_from(i))));
             });
         });
         assert!(types.iter().copied().eq(0..100_000));
-        let after = outer.alloc_slice_fill_with(4096, |i| u16::try_from(i).expect("bounded index"));
+        let after = outer.alloc_slice_fill_with(4096, |i| ok(u16::try_from(i)));
         assert!(types.iter().copied().eq(0..100_000), "what the outer frame takes back is free");
-        assert!(after.iter().enumerate().all(|(i, &v)| v == u16::try_from(i).expect("bounded index")));
+        assert!(after.iter().enumerate().all(|(i, &v)| v == ok(u16::try_from(i))));
     });
 }
 
@@ -1483,7 +1483,7 @@ fn frame_span_grows_in_place_and_comes_back_warm() {
 /// without the decommit in `Shelf::give_span` the shelf keeps the span's 64 MiB and the first
 /// bound fails.
 pub(crate) fn run_on_thread<F: FnOnce() + Send + 'static>(f: F) {
-    thread::spawn(f).join().expect("the test's thread");
+    ok(thread::spawn(f).join());
 }
 
 #[test]
@@ -1549,7 +1549,7 @@ fn a_thread_gives_its_warm_frames_back_once_an_idle_daemon_asked() {
         assert_eq!(frame::spare_bytes(), 0, "the asked thread keeps nothing warm");
     })
     .join()
-    .expect("the thread");
+    .unwrap_or_else(|err| panic!("the thread: {err:?}"));
 }
 
 /// A task of a build-shaped run: scratch of a drawn size (a few KB, a few MB or tens of MB),
@@ -1589,7 +1589,7 @@ fn build_task(rng: &mut SplitMix64, depth: u32) -> usize {
 fn frames_after_a_build_hold_at_most_the_warm_shelf_a_worker() {
     const WORKERS: u64 = 4;
     const TASKS: usize = 24;
-    let mut cache = Frame::new(Tag::Query).expect("the cache's frame");
+    let mut cache = ok(Frame::new(Tag::Query));
     cache.alloc_slice_fill_with(3 << 20, |i| i.to_le_bytes()[0]);
     let cached = cache.committed();
     let workers: Vec<_> = (0..WORKERS)
@@ -1598,7 +1598,7 @@ fn frames_after_a_build_hold_at_most_the_warm_shelf_a_worker() {
                 let mut rng = SplitMix64::new(0x6a09_e667_f3bc_c908 ^ worker);
                 let (most, peak) = frame::measure(|| {
                     let drawn =
-                        (0..TASKS).map(|_| build_task(&mut rng, 2)).max().expect("some tasks");
+                        some((0..TASKS).map(|_| build_task(&mut rng, 2)).max());
                     // One task past the bound whatever was drawn, so the control is of it.
                     frame::task(Tag::Mir, |frame| {
                         frame.alloc_slice_fill_with(2 * frame::WARM, |i| i.to_le_bytes()[0]);
@@ -1621,7 +1621,7 @@ fn frames_after_a_build_hold_at_most_the_warm_shelf_a_worker() {
         })
         .collect();
     for (worker, done) in workers.into_iter().enumerate() {
-        let (most, peak, nested_peak, spare) = done.join().expect("a worker");
+        let (most, peak, nested_peak, spare) = ok(done.join());
         assert!(
             peak >= most && most > frame::WARM,
             "worker {worker}: the control: its frames held {peak} at once, its largest task {most}"
@@ -1659,7 +1659,7 @@ fn the_oracle_catches_a_shelf_that_keeps_what_its_task_held() {
         assert_eq!(frame::spare_bytes(), 0, "and seen to go");
     })
     .join()
-    .expect("the control's thread");
+    .unwrap_or_else(|err| panic!("the control's thread: {err:?}"));
 }
 
 #[test]
@@ -1697,7 +1697,7 @@ fn frame_matches_a_model_on_random_allocations_grows_shrinks_and_rollbacks() {
     }
 
     let mut rng = SplitMix64::new(17);
-    let mut frame = Frame::with_reserve(1 << 30, Tag::Mir).expect("reserve");
+    let mut frame = ok(Frame::with_reserve(1 << 30, Tag::Mir));
     let mut live: Vec<Live> = Vec::new();
     // A marker and how many allocations were live when it was taken.
     let mut marks: Vec<(Marker, usize)> = Vec::new();
@@ -1709,8 +1709,8 @@ fn frame_matches_a_model_on_random_allocations_grows_shrinks_and_rollbacks() {
                     0 => (600 << 10) + rng.index(3 << 20),
                     _ => rng.index(2048),
                 };
-                let layout = Layout::from_size_align(size, 1 << rng.below(8)).expect("layout");
-                let ptr = frame.allocate(layout).expect("within the reserve").cast::<u8>();
+                let layout = ok(Layout::from_size_align(size, 1 << rng.below(8)));
+                let ptr = ok(frame.allocate(layout)).cast::<u8>();
                 let mut it = Live { ptr, layout, model: Vec::new() };
                 write(&mut it, 0, step);
                 check(&frame, &it);
@@ -1720,20 +1720,20 @@ fn frame_matches_a_model_on_random_allocations_grows_shrinks_and_rollbacks() {
                 // A marker taken since the last allocation was made would cut its new bytes.
                 let n = live.len();
                 marks.retain(|&(_, count)| count < n);
-                let last = live.last_mut().expect("not empty");
+                let last = some(live.last_mut());
                 let old = last.layout;
                 let size = match op {
                     14..=18 => old.size() + rng.index(4096),
                     _ => rng.index(old.size() + 1),
                 };
-                let new = Layout::from_size_align(size, old.align()).expect("layout");
+                let new = ok(Layout::from_size_align(size, old.align()));
                 let moved = match size >= old.size() {
                     // SAFETY: `last` is a live allocation of the frame with layout `old`.
                     true => unsafe { frame.grow(last.ptr, old, new) },
                     // SAFETY: the same live block has layout `old` and this branch only shrinks it.
                     false => unsafe { frame.shrink(last.ptr, old, new) },
                 };
-                last.ptr = moved.expect("within the reserve").cast();
+                last.ptr = ok(moved).cast();
                 last.layout = new;
                 last.model.truncate(size);
                 let kept = last.model.len();
@@ -1743,7 +1743,7 @@ fn frame_matches_a_model_on_random_allocations_grows_shrinks_and_rollbacks() {
             22..=23 if !live.is_empty() => {
                 let n = live.len();
                 marks.retain(|&(_, count)| count < n);
-                let last = live.pop().expect("not empty");
+                let last = some(live.pop());
                 // SAFETY: a live allocation of the frame, given back once.
                 unsafe { frame.deallocate(last.ptr, last.layout) };
             }
@@ -1786,7 +1786,7 @@ fn frame_peak_folded_lazily_is_the_most_used_after_every_operation() {
     use std::{alloc::Allocator, ptr::NonNull};
 
     let mut rng = SplitMix64::new(41);
-    let mut frame = Frame::with_reserve(1 << 30, Tag::Mir).expect("reserve");
+    let mut frame = ok(Frame::with_reserve(1 << 30, Tag::Mir));
     let mut live: Vec<(NonNull<u8>, Layout)> = Vec::new();
     let mut marks: Vec<(crate::Marker, usize)> = Vec::new();
     let mut model = 0usize;
@@ -1797,30 +1797,30 @@ fn frame_peak_folded_lazily_is_the_most_used_after_every_operation() {
                     0 => (600 << 10) + rng.index(2 << 20),
                     _ => rng.index(3000),
                 };
-                let layout = Layout::from_size_align(size, 1 << rng.below(7)).expect("layout");
-                live.push((frame.allocate(layout).expect("within the reserve").cast(), layout));
+                let layout = ok(Layout::from_size_align(size, 1 << rng.below(7)));
+                live.push((ok(frame.allocate(layout)).cast(), layout));
             }
             7..=9 if !live.is_empty() => {
                 let n = live.len();
                 marks.retain(|&(_, count)| count < n);
-                let (ptr, old) = live.pop().expect("not empty");
+                let (ptr, old) = some(live.pop());
                 let size = match rng.below(2) {
                     0 => old.size() + rng.index(5000),
                     _ => rng.index(old.size() + 1),
                 };
-                let new = Layout::from_size_align(size, old.align()).expect("layout");
+                let new = ok(Layout::from_size_align(size, old.align()));
                 let moved = match size >= old.size() {
                     // SAFETY: `ptr` is a live allocation of the frame with layout `old`.
                     true => unsafe { frame.grow(ptr, old, new) },
                     // SAFETY: the same live block has layout `old` and this branch only shrinks it.
                     false => unsafe { frame.shrink(ptr, old, new) },
                 };
-                live.push((moved.expect("within the reserve").cast(), new));
+                live.push((ok(moved).cast(), new));
             }
             10..=11 if !live.is_empty() => {
                 let n = live.len();
                 marks.retain(|&(_, count)| count < n);
-                let (ptr, layout) = live.pop().expect("not empty");
+                let (ptr, layout) = some(live.pop());
                 // SAFETY: a live allocation of the frame, given back once.
                 unsafe { frame.deallocate(ptr, layout) };
             }
@@ -1888,22 +1888,22 @@ fn chunks_refuse_a_numa_node_past_the_last() {
         Err(MemError::TooLarge { .. })
     ));
     assert_eq!(chunks::thread_node(), None);
-    chunks::set_thread_node(Some(3)).expect("a node in range");
+    ok(chunks::set_thread_node(Some(3)));
     assert_eq!(chunks::thread_node(), Some(3));
-    chunks::set_thread_node(None).expect("unplaced");
+    ok(chunks::set_thread_node(None));
     assert_eq!(chunks::thread_node(), None);
 }
 
 #[test]
 fn region_on_node_zero_is_placed_there() {
-    let mut region = Region::reserve_on(4 << 20, 0, Tag::Other).expect("every machine has node 0");
+    let mut region = ok(Region::reserve_on(4 << 20, 0, Tag::Other));
     assert_eq!(region.node(), Some(0));
-    region.ensure(1 << 20).expect("commit");
-    region.bind_node(0).expect("already on node 0");
+    ok(region.ensure(1 << 20));
+    ok(region.bind_node(0));
     #[cfg(not(windows))]
     {
-        let mut unplaced = Region::reserve(4 << 20, Tag::Other).expect("reserve");
-        unplaced.bind_node(0).expect("node 0");
+        let mut unplaced = ok(Region::reserve(4 << 20, Tag::Other));
+        ok(unplaced.bind_node(0));
         assert_eq!(unplaced.node(), Some(0));
     }
 }
@@ -1911,7 +1911,7 @@ fn region_on_node_zero_is_placed_there() {
 #[cfg(target_os = "macos")]
 #[test]
 fn region_on_a_second_node_is_an_error_on_one_node() {
-    let mut region = Region::reserve(4 << 20, Tag::Other).expect("reserve");
+    let mut region = ok(Region::reserve(4 << 20, Tag::Other));
     assert!(region.bind_node(1).is_err(), "macOS has one memory node");
     assert_eq!(region.node(), None);
 }
@@ -1931,19 +1931,19 @@ fn arena_values_from_many_threads_live_until_reset() {
                     for i in 0..20_000u64 {
                         kept.push(local.alloc(t * 1_000_000 + i));
                     }
-                    let big = local.alloc_slice_copy(&vec![u8::try_from(t).expect("small index"); 100_000]);
-                    let huge = local.alloc_slice_copy(&vec![u16::try_from(t).expect("small index"); 3 << 20]);
+                    let big = local.alloc_slice_copy(&vec![ok(u8::try_from(t)); 100_000]);
+                    let huge = local.alloc_slice_copy(&vec![ok(u16::try_from(t)); 3 << 20]);
                     (kept, big, huge)
                 })
             })
             .collect();
         for (t, handle) in handles.into_iter().enumerate() {
-            let (kept, big, huge) = handle.join().expect("allocator");
+            let (kept, big, huge) = ok(handle.join());
             for (i, value) in kept.into_iter().enumerate() {
-                assert_eq!(*value, crate::tag::as_u64(t) * 1_000_000 + u64::try_from(i).expect("fits u64"));
+                assert_eq!(*value, crate::tag::as_u64(t) * 1_000_000 + ok(u64::try_from(i)));
             }
-            assert!(big.iter().all(|&b| b == u8::try_from(t).expect("small index")));
-            assert!(huge.iter().all(|&h| h == u16::try_from(t).expect("small index")));
+            assert!(big.iter().all(|&b| b == ok(u8::try_from(t))));
+            assert!(huge.iter().all(|&h| h == ok(u16::try_from(t))));
         }
     });
     assert!(arena.held() > 0);
@@ -1986,7 +1986,7 @@ fn arena_gives_chunks_back_and_takes_them_again_warm() {
             value
         })
         .collect();
-    assert!(values.iter().enumerate().all(|(i, &&v)| v == u64::try_from(i).expect("fits u64")));
+    assert!(values.iter().enumerate().all(|(i, &&v)| v == ok(u64::try_from(i))));
     assert_eq!(second.held(), held, "the same work holds the same chunks");
     assert!(chunks::carved_bytes() >= held);
 }
@@ -2015,8 +2015,8 @@ fn heap_of_names_the_heap_outside_any_task_and_opens_no_task() {
 /// (`allocated`, `freed`, the high water), so other tests running beside this one can only add.
 #[test]
 fn counted_heap_counts_a_block_at_its_allocation_and_its_free() {
-    let size = (usize::try_from(counted::BATCH).expect("bounded index")) * 4;
-    let layout = Layout::from_size_align(size, 16).expect("layout");
+    let size = ok(usize::try_from(counted::BATCH)) * 4;
+    let layout = ok(Layout::from_size_align(size, 16));
     std::thread::spawn(move || {
         let before = tag::snapshot();
         // SAFETY: `layout` has a non-zero size; the block is freed below with the same layout.
@@ -2034,7 +2034,7 @@ fn counted_heap_counts_a_block_at_its_allocation_and_its_free() {
         assert!(tag::snapshot().heap_outside_freed >= before.heap_outside_freed + crate::tag::as_u64(size), "the free is counted at once");
     })
     .join()
-    .expect("the counting thread");
+    .unwrap_or_else(|err| panic!("the counting thread: {err:?}"));
 }
 
 /// A reset gives back more chunks than one `give_all` run moves: every one leaves the arena's
@@ -2043,7 +2043,7 @@ fn counted_heap_counts_a_block_at_its_allocation_and_its_free() {
 #[test]
 fn arena_reset_gives_back_every_chunk_in_runs() {
     const HELD: usize = 2 * chunks::GIVE_RUN + 7;
-    let whole = Layout::from_size_align(chunks::CHUNK, 8).expect("layout");
+    let whole = ok(Layout::from_size_align(chunks::CHUNK, 8));
     let request = |arena: &Arena| {
         let local = arena.local();
         let mut starts = [0usize; HELD];
@@ -2100,7 +2100,7 @@ fn arena_full_chunk_take_preserves_current_chunk_free_blocks() {
     assert_eq!(arena.held(), chunks::CHUNK);
     // 2. A full-chunk allocation (`CHUNK` bytes) must NOT overwrite `arena.current` and strand
     //    the 31 remaining 64 KiB blocks of chunk 0.
-    let whole = Layout::from_size_align(chunks::CHUNK, 8).expect("layout");
+    let whole = ok(Layout::from_size_align(chunks::CHUNK, 8));
     let _ = local.alloc_layout(whole);
     assert_eq!(arena.held(), 2 * chunks::CHUNK);
     // 3. Allocate 31 more 64 KiB blocks via fresh locals: all 31 fit inside chunk 0's remaining
@@ -2153,14 +2153,14 @@ fn graces_revisions_publish_read_wait_for_readers_and_drop_once_and_limbo_waits(
 }
 
 fn limbo_returns_the_only_slot_while_still_live() {
-    let pool = Pool::<u64>::new(1, Tag::Infer).expect("reserve");
+    let pool = ok(Pool::<u64>::new(1, Tag::Infer));
     let mut cache = pool.cache();
-    let mut limbo = pool::Limbo::new(&pool).expect("reserve retirement");
+    let mut limbo = ok(pool::Limbo::new(&pool));
     let first = cache.alloc(1);
     let index = first.index();
     limbo.retire(first);
     assert_eq!(limbo.collect(), 1);
-    let second = cache.try_alloc(2).expect("the collected slot is available immediately");
+    let second = ok(cache.try_alloc(2));
     assert_eq!(second.index(), index);
     limbo.retire(second);
     assert_eq!(limbo.collect(), 1);
@@ -2185,10 +2185,10 @@ fn limbo_collect_panic_drops_each_object_once_and_returns_slots() {
     let drops = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0)]);
     // Capacity 3: if even one retired slot were leaked during the panic unwind, re-allocating
     // 3 slots afterward would fail with `MemError::Exhausted`.
-    let pool = Pool::<PanicOnDrop>::new(3, Tag::Infer).expect("reserve");
+    let pool = ok(Pool::<PanicOnDrop>::new(3, Tag::Infer));
     {
         let mut cache = pool.cache();
-        let mut limbo = pool::Limbo::new(&pool).expect("reserve");
+        let mut limbo = ok(pool::Limbo::new(&pool));
         limbo.retire(cache.alloc(PanicOnDrop { slot_id: 0, panic_on_drop: false, drops: Arc::clone(&drops) }));
         limbo.retire(cache.alloc(PanicOnDrop { slot_id: 1, panic_on_drop: true, drops: Arc::clone(&drops) }));
         limbo.retire(cache.alloc(PanicOnDrop { slot_id: 2, panic_on_drop: false, drops: Arc::clone(&drops) }));
@@ -2203,8 +2203,8 @@ fn limbo_collect_panic_drops_each_object_once_and_returns_slots() {
 
         let fresh = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0)]);
         let replacement = || PanicOnDrop { slot_id: 0, panic_on_drop: false, drops: Arc::clone(&fresh) };
-        let first = cache.try_alloc(replacement()).expect("normally dropped slot returned");
-        let second = cache.try_alloc(replacement()).expect("unwound slot returned");
+        let first = ok(cache.try_alloc(replacement()));
+        let second = ok(cache.try_alloc(replacement()));
         assert_ne!(first.index(), second.index());
         assert_eq!(limbo.len(), 1);
         drop((first, second));
@@ -2218,9 +2218,9 @@ fn limbo_collect_panic_drops_each_object_once_and_returns_slots() {
     // All 3 slots must have been returned to the pool (zero leaks).
     let mut reuse_cache = pool.cache();
     let reused = [
-        reuse_cache.try_alloc(PanicOnDrop { slot_id: 0, panic_on_drop: false, drops: Arc::clone(&drops) }).expect("slot 0 reused"),
-        reuse_cache.try_alloc(PanicOnDrop { slot_id: 1, panic_on_drop: false, drops: Arc::clone(&drops) }).expect("slot 1 reused"),
-        reuse_cache.try_alloc(PanicOnDrop { slot_id: 2, panic_on_drop: false, drops: Arc::clone(&drops) }).expect("slot 2 reused"),
+        ok(reuse_cache.try_alloc(PanicOnDrop { slot_id: 0, panic_on_drop: false, drops: Arc::clone(&drops) })),
+        ok(reuse_cache.try_alloc(PanicOnDrop { slot_id: 1, panic_on_drop: false, drops: Arc::clone(&drops) })),
+        ok(reuse_cache.try_alloc(PanicOnDrop { slot_id: 2, panic_on_drop: false, drops: Arc::clone(&drops) })),
     ];
     drop(reused);
 }
@@ -2228,8 +2228,8 @@ fn limbo_collect_panic_drops_each_object_once_and_returns_slots() {
 #[test]
 #[should_panic(expected = "a Pooled of another pool")]
 fn cache_free_rejects_foreign_pool() {
-    let pool_a = Pool::<u64>::new(128, Tag::Infer).expect("reserve a");
-    let pool_b = Pool::<u64>::new(128, Tag::Infer).expect("reserve b");
+    let pool_a = ok(Pool::<u64>::new(128, Tag::Infer));
+    let pool_b = ok(Pool::<u64>::new(128, Tag::Infer));
     let mut cache_a = pool_a.cache();
     let mut cache_b = pool_b.cache();
     let from_a = cache_a.alloc(42);
@@ -2249,9 +2249,9 @@ fn pool_claim_range_saturates_without_wrapping() {
 
 fn limbo_keeps_a_retired_object_until_its_readers_end() {
     let drops = Arc::new(AtomicUsize::new(0));
-    let pool = Pool::<DropCount>::new(1024, Tag::Infer).expect("reserve");
+    let pool = ok(Pool::<DropCount>::new(1024, Tag::Infer));
     let mut cache = pool.cache();
-    let mut limbo = pool::Limbo::new(&pool).expect("reserve");
+    let mut limbo = ok(pool::Limbo::new(&pool));
     let first = cache.alloc(DropCount(Arc::clone(&drops)));
     let index = first.index();
     let reader = blaze_reclaim::enter();
@@ -2273,9 +2273,9 @@ fn limbo_keeps_a_retired_object_until_its_readers_end() {
 }
 
 fn limbo_matches_a_model_and_allocates_nothing_once_warm() {
-    let pool = Pool::<[u64; 4]>::new(1 << 12, Tag::Infer).expect("reserve");
+    let pool = ok(Pool::<[u64; 4]>::new(1 << 12, Tag::Infer));
     let mut cache = pool.cache();
-    let mut limbo = pool::Limbo::new(&pool).expect("reserve");
+    let mut limbo = ok(pool::Limbo::new(&pool));
     let mut rng = SplitMix64::new(9);
     let mut round = || {
         let mut retired = 0;
@@ -2304,29 +2304,29 @@ fn publish_and_read_through_a_task_guard() {
         let guard = blaze_reclaim::enter();
         assert!(revisions.read(&guard).is_none(), "nothing before the first publish");
     }
-    let one = revisions.publish(|local| build_names(local, &["a", "b"])).expect("publish");
+    let one = ok(revisions.publish(|local| build_names(local, &["a", "b"])));
     assert_eq!(one, 1);
     {
         let guard = blaze_reclaim::enter();
-        let current = revisions.read(&guard).expect("published");
+        let current = some(revisions.read(&guard));
         assert_eq!(current.number, 1);
         assert_eq!(*current.value, ["a", "b"]);
     }
-    let two = revisions.publish(|local| build_names(local, &["c"])).expect("publish");
+    let two = ok(revisions.publish(|local| build_names(local, &["c"])));
     assert_eq!(two, 2);
-    let three = revisions.publish(|local| build_names(local, &["d", "e", "f"])).expect("publish");
+    let three = ok(revisions.publish(|local| build_names(local, &["d", "e", "f"])));
     assert_eq!(three, 3, "no task read revision 1, so its arena is reused at once");
     let guard = blaze_reclaim::enter();
-    assert_eq!(*revisions.read(&guard).expect("published").value, ["d", "e", "f"]);
+    assert_eq!(*some(revisions.read(&guard)).value, ["d", "e", "f"]);
 }
 
 fn wait_for_a_task_that_may_read_the_old_one() {
     let revisions = Revisions::<Names>::new(Tag::Vfs);
-    revisions.publish(|local| build_names(local, &["one"])).expect("publish");
+    ok(revisions.publish(|local| build_names(local, &["one"])));
     let reader = blaze_reclaim::enter();
-    let old = revisions.read(&reader).expect("published");
+    let old = some(revisions.read(&reader));
     assert_eq!(*old.value, ["one"]);
-    revisions.publish(|local| build_names(local, &["two"])).expect("a second arena is free");
+    ok(revisions.publish(|local| build_names(local, &["two"])));
     // Revision 1's arena is next, but this thread's task may still read it.
     assert_eq!(
         revisions.publish(|local| build_names(local, &["three"])),
@@ -2360,7 +2360,7 @@ fn drop_each_value_once() {
     let revisions = Revisions::<Dropping>::new(Tag::Vfs);
     for _ in 0..5 {
         let drops = Arc::clone(&drops);
-        revisions.publish(move |_| DropCount(drops)).expect("publish");
+        ok(revisions.publish(move |_| DropCount(drops)));
     }
     assert_eq!(drops.load(Ordering::Relaxed), 3, "each reused slot dropped its old value");
     drop(revisions);
@@ -2371,7 +2371,7 @@ fn drop_each_value_once() {
 
 #[test]
 fn pool_matches_box_on_random_operations() {
-    let pool = Pool::<[u64; 4]>::new(1 << 16, Tag::Plane).expect("reserve");
+    let pool = ok(Pool::<[u64; 4]>::new(1 << 16, Tag::Plane));
     let mut cache = pool.cache();
     let mut rng = SplitMix64::new(5);
     let mut live = Vec::new();
@@ -2417,7 +2417,7 @@ fn pool_matches_box_on_random_operations() {
 #[test]
 fn pool_drops_each_value_once() {
     let drops = Rc::new(Cell::new(0));
-    let pool = Pool::<Counted>::new(1024, Tag::Plane).expect("reserve");
+    let pool = ok(Pool::<Counted>::new(1024, Tag::Plane));
     let mut cache = pool.cache();
     let a = cache.alloc(Counted { value: 1, drops: Rc::clone(&drops) });
     let b = cache.alloc(Counted { value: 2, drops: Rc::clone(&drops) });
@@ -2435,7 +2435,7 @@ fn pool_drops_each_value_once() {
 
 #[test]
 fn pool_caches_on_many_threads_share_slots_in_batches() {
-    let pool = Pool::<u64>::new(1 << 20, Tag::Io).expect("reserve");
+    let pool = ok(Pool::<u64>::new(1 << 20, Tag::Io));
     thread::scope(|scope| {
         for t in 0..8u64 {
             let pool = &pool;
@@ -2447,7 +2447,7 @@ fn pool_caches_on_many_threads_share_slots_in_batches() {
                         held.push(cache.alloc(t << 40 | round << 20 | i));
                     }
                     for (i, pooled) in held.drain(..).enumerate() {
-                        assert_eq!(*pooled, t << 40 | round << 20 | u64::try_from(i).expect("fits u64"));
+                        assert_eq!(*pooled, t << 40 | round << 20 | ok(u64::try_from(i)));
                         if i % 2 == 0 {
                             cache.recycle(pooled);
                         } else {
@@ -2468,7 +2468,7 @@ fn pool_caches_on_many_threads_share_slots_in_batches() {
 fn pool_a_producer_and_a_consumer_move_batches_and_reuse_descriptors() {
     const ROUNDS: u64 = 400;
     const EACH: u64 = 1000;
-    let pool = Pool::<u64>::new(1 << 20, Tag::Io).expect("reserve");
+    let pool = ok(Pool::<u64>::new(1 << 20, Tag::Io));
     let (send, take) = std::sync::mpsc::sync_channel::<Vec<pool::Pooled<'_, u64>>>(4);
     thread::scope(|scope| {
         let pool = &pool;
@@ -2476,7 +2476,7 @@ fn pool_a_producer_and_a_consumer_move_batches_and_reuse_descriptors() {
             let mut cache = pool.cache();
             for round in 0..ROUNDS {
                 let held: Vec<_> = (0..EACH).map(|i| cache.alloc(round * EACH + i)).collect();
-                send.send(held).expect("the consumer is there");
+                ok(send.send(held));
             }
         });
         scope.spawn(move || {
@@ -2494,7 +2494,7 @@ fn pool_a_producer_and_a_consumer_move_batches_and_reuse_descriptors() {
     });
     // Every free slot in a full batch at once (at most the slots carved over 64), plus two
     // stashes and the descriptors in a cache's hand.
-    let in_flight = (7 * u32::try_from(EACH).expect("small batch") + 4 * 128) / u32::try_from(pool::BATCH).expect("small batch") + 2 * 8 + 4;
+    let in_flight = (7 * ok(u32::try_from(EACH)) + 4 * 128) / ok(u32::try_from(pool::BATCH)) + 2 * 8 + 4;
     assert!(pool.descriptors_made() <= in_flight, "{} descriptors made", pool.descriptors_made());
     assert!(u64::from(pool.carved()) <= 7 * EACH + 4 * 128, "slots are reused across threads");
 }
@@ -2558,7 +2558,7 @@ fn stack_chain_pushes_and_pops_of_some_match_a_vec() {
 #[test]
 fn pool_raw_round_trip_keeps_the_slot_and_drops_once() {
     let drops = Rc::new(Cell::new(0));
-    let pool = Pool::<Counted>::new(64, Tag::Infer).expect("reserve");
+    let pool = ok(Pool::<Counted>::new(64, Tag::Infer));
     let mut cache = pool.cache();
     let made = cache.alloc(Counted { value: 5, drops: Rc::clone(&drops) });
     let first = made.index();
@@ -2580,7 +2580,7 @@ fn pool_raw_round_trip_keeps_the_slot_and_drops_once() {
 
 #[test]
 fn pool_full_is_an_error() {
-    let pool = Pool::<u64>::new(10, Tag::Io).expect("reserve");
+    let pool = ok(Pool::<u64>::new(10, Tag::Io));
     let mut cache = pool.cache();
     let held: Vec<_> = (0..10).map(|i| cache.alloc(i)).collect();
     assert!(matches!(cache.try_alloc(10), Err(MemError::Exhausted { tag: Tag::Io, .. })));
@@ -2589,7 +2589,7 @@ fn pool_full_is_an_error() {
 
 #[test]
 fn pool_allocates_nothing_once_warm() {
-    let pool = Pool::<[u64; 8]>::new(1 << 16, Tag::Plane).expect("reserve");
+    let pool = ok(Pool::<[u64; 8]>::new(1 << 16, Tag::Plane));
     let mut cache = pool.cache();
     let mut held = Vec::with_capacity(10_000);
     let mut round = || {
@@ -2609,7 +2609,7 @@ fn pool_allocates_nothing_once_warm() {
 
 #[test]
 fn shared_matches_arc_on_random_operations() {
-    let pool = Pool::<pool::Counted<[u64; 4]>>::new(1 << 16, Tag::Link).expect("reserve");
+    let pool = ok(Pool::<pool::Counted<[u64; 4]>>::new(1 << 16, Tag::Link));
     let mut cache = pool.cache();
     let mut rng = SplitMix64::new(11);
     let mut live: Vec<pool::Shared<'_, [u64; 4]>> = Vec::new();
@@ -2639,7 +2639,7 @@ fn shared_matches_arc_on_random_operations() {
             }
             _ if !live.is_empty() => {
                 let i = rng.index(live.len());
-                assert_eq!(usize::try_from(pool::Shared::owners(&live[i])).expect("bounded index"), Arc::strong_count(&model[i]));
+                assert_eq!(ok(usize::try_from(pool::Shared::owners(&live[i]))), Arc::strong_count(&model[i]));
             }
             _ => {}
         }
@@ -2655,7 +2655,7 @@ fn shared_matches_arc_on_random_operations() {
 #[test]
 fn shared_drops_each_value_once_when_its_last_owner_goes() {
     let drops = Rc::new(Cell::new(0));
-    let pool = Pool::<pool::Counted<Counted>>::new(64, Tag::Link).expect("reserve");
+    let pool = ok(Pool::<pool::Counted<Counted>>::new(64, Tag::Link));
     let mut cache = pool.cache();
     let a = cache.share(Counted { value: 1, drops: Rc::clone(&drops) });
     let b = a.clone();
@@ -2671,7 +2671,7 @@ fn shared_drops_each_value_once_when_its_last_owner_goes() {
 
 #[test]
 fn shared_make_mut_copies_only_while_shared() {
-    let pool = Pool::<pool::Counted<Vec<u32>>>::new(64, Tag::Link).expect("reserve");
+    let pool = ok(Pool::<pool::Counted<Vec<u32>>>::new(64, Tag::Link));
     let mut cache = pool.cache();
     let mut a = cache.share(vec![1, 2, 3]);
     let at = pool::Shared::index(&a);
@@ -2687,7 +2687,7 @@ fn shared_make_mut_copies_only_while_shared() {
 
 #[test]
 fn shared_owners_on_many_threads_drop_it_once() {
-    let pool = Pool::<pool::Counted<[u64; 2]>>::new(1 << 12, Tag::Link).expect("reserve");
+    let pool = ok(Pool::<pool::Counted<[u64; 2]>>::new(1 << 12, Tag::Link));
     let mut cache = pool.cache();
     let values: Vec<_> = (0..256u64).map(|i| cache.share([i, !i])).collect();
     thread::scope(|scope| {
@@ -2695,7 +2695,7 @@ fn shared_owners_on_many_threads_drop_it_once() {
             let owned: Vec<_> = values.iter().cloned().collect();
             scope.spawn(move || {
                 for (i, shared) in owned.into_iter().enumerate() {
-                    assert_eq!(*shared, [u64::try_from(i).expect("fits u64"), !(u64::try_from(i).expect("fits u64"))]);
+                    assert_eq!(*shared, [ok(u64::try_from(i)), !ok(u64::try_from(i))]);
                     let more = shared.clone();
                     drop(shared);
                     drop(more);
@@ -2716,15 +2716,15 @@ fn shared_owners_on_many_threads_drop_it_once() {
 
 #[test]
 fn shared_from_matches_share_for_every_head_length() {
-    let pool = Pool::<pool::Counted<[u32; 8]>>::new(64, Tag::Link).expect("reserve");
+    let pool = ok(Pool::<pool::Counted<[u32; 8]>>::new(64, Tag::Link));
     let mut cache = pool.cache();
     for len in [0, 3, 8] {
-        let head: Vec<u32> = (1..=u32::try_from(len).expect("bounded index")).collect();
+        let head: Vec<u32> = (1..=ok(u32::try_from(len))).collect();
         let mut whole = [9u32; 8];
         whole[..len].copy_from_slice(&head);
         assert_eq!(*cache.share_from(&head, &9), *cache.share(whole), "head of {len}");
     }
-    let pool = Pool::<pool::Counted<[String; 5]>>::new(64, Tag::Link).expect("reserve");
+    let pool = ok(Pool::<pool::Counted<[String; 5]>>::new(64, Tag::Link));
     let mut cache = pool.cache();
     for len in [0, 3, 5] {
         let head: Vec<String> = (0..len).map(|i| format!("item {i}")).collect();
@@ -2737,7 +2737,7 @@ fn shared_from_matches_share_for_every_head_length() {
 
 #[test]
 fn shared_from_makes_a_megabyte_slot_on_a_small_stack() {
-    let pool = Pool::<pool::Counted<[u8; 1 << 20]>>::new(4, Tag::Link).expect("reserve");
+    let pool = ok(Pool::<pool::Counted<[u8; 1 << 20]>>::new(4, Tag::Link));
     thread::scope(|scope| {
         thread::Builder::new()
             .stack_size(64 << 10)
@@ -2748,16 +2748,16 @@ fn shared_from_makes_a_megabyte_slot_on_a_small_stack() {
                 assert!(a.iter().chain(b.iter()).all(|&byte| byte == 7));
                 assert!(!pool::Shared::ptr_eq(&a, &b), "a copy is its own slot");
             })
-            .expect("spawn")
+            .unwrap_or_else(|err| panic!("spawn: {err:?}"))
             .join()
-            .expect("no overflow");
+            .unwrap_or_else(|err| panic!("no overflow: {err:?}"));
     });
     assert!(pool.carved() <= 2, "a pool of 1 MiB slots carves two at a time, not 64");
 }
 
 #[test]
 fn shared_from_allocates_nothing_once_warm() {
-    let pool = Pool::<pool::Counted<[u64; 64]>>::new(1 << 10, Tag::Link).expect("reserve");
+    let pool = ok(Pool::<pool::Counted<[u64; 64]>>::new(1 << 10, Tag::Link));
     let mut cache = pool.cache();
     let mut round = || {
         let first = cache.share_from(&[1, 2, 3], &0);
@@ -2791,7 +2791,7 @@ fn shared_from_a_panicking_clone_drops_what_it_wrote_and_returns_the_slot() {
             self.drops.set(self.drops.get() + 1);
         }
     }
-    let pool = Pool::<pool::Counted<[Bomb; 8]>>::new(1, Tag::Link).expect("reserve");
+    let pool = ok(Pool::<pool::Counted<[Bomb; 8]>>::new(1, Tag::Link));
     let mut cache = pool.cache();
     let (drops, clones, armed) =
         (Rc::new(Cell::new(0)), Rc::new(Cell::new(0)), Rc::new(Cell::new(true)));
@@ -2810,7 +2810,7 @@ fn shared_from_a_panicking_clone_drops_what_it_wrote_and_returns_the_slot() {
 
 #[test]
 fn shared_allocates_nothing_once_warm() {
-    let pool = Pool::<pool::Counted<[u64; 8]>>::new(1 << 14, Tag::Link).expect("reserve");
+    let pool = ok(Pool::<pool::Counted<[u64; 8]>>::new(1 << 14, Tag::Link));
     let mut cache = pool.cache();
     let mut held = Vec::with_capacity(2_000);
     let mut round = || {
@@ -2833,7 +2833,7 @@ fn shared_allocates_nothing_once_warm() {
 
 #[test]
 fn slab_matches_a_model_and_detects_stale_handles() {
-    let mut slab = Slab::<u64>::new(1 << 16, Tag::Io).expect("reserve");
+    let mut slab = ok(Slab::<u64>::new(1 << 16, Tag::Io));
     let mut model: Vec<(Handle<u64>, u64)> = Vec::new();
     let mut stale: Vec<Handle<u64>> = Vec::new();
     let mut rng = SplitMix64::new(6);
@@ -2854,7 +2854,7 @@ fn slab_matches_a_model_and_detects_stale_handles() {
             3 if !model.is_empty() => {
                 let i = rng.index(model.len());
                 let value = rng.next_u64();
-                *slab.get_mut(model[i].0).expect("live") = value;
+                *some(slab.get_mut(model[i].0)) = value;
                 model[i].1 = value;
             }
             _ if !stale.is_empty() => {
@@ -2878,7 +2878,7 @@ fn slab_matches_a_model_and_detects_stale_handles() {
 #[test]
 #[cfg(panic = "unwind")]
 fn slab_never_reissues_a_handle_exposed_by_a_panicking_constructor() {
-    let mut slab = Slab::<u32>::new(1, Tag::Io).expect("reserve");
+    let mut slab = ok(Slab::<u32>::new(1, Tag::Io));
     // First a new slot, then one returned by remove.
     for value in [11, 22] {
         let mut escaped = None;
@@ -2890,7 +2890,7 @@ fn slab_never_reissues_a_handle_exposed_by_a_panicking_constructor() {
         }));
         assert!(result.is_err());
         assert!(slab.is_empty());
-        let stale = escaped.expect("constructor saw the handle");
+        let stale = some(escaped);
         let live = slab.insert(value);
         assert_eq!(live.index(), stale.index());
         assert_eq!(slab.remove(stale), None);
@@ -2900,7 +2900,7 @@ fn slab_never_reissues_a_handle_exposed_by_a_panicking_constructor() {
 
 #[test]
 fn slab_reuses_slots_with_new_generations() {
-    let mut slab = Slab::<&str>::new(16, Tag::Io).expect("reserve");
+    let mut slab = ok(Slab::<&str>::new(16, Tag::Io));
     let a = slab.insert("a");
     slab.remove(a);
     let b = slab.insert("b");
@@ -2919,7 +2919,7 @@ fn slab_reuses_slots_with_new_generations() {
 
 #[test]
 fn slab_refuses_a_made_up_even_generation() {
-    let mut slab = Slab::<String>::new(16, Tag::Io).expect("reserve");
+    let mut slab = ok(Slab::<String>::new(16, Tag::Io));
     let old = slab.insert("moved out".to_owned());
     assert_eq!(slab.remove(old).as_deref(), Some("moved out"));
     let free = Handle::<String>::from_bits(old.to_bits() + (1 << 32));
@@ -2934,7 +2934,7 @@ fn slab_refuses_a_made_up_even_generation() {
 
 #[test]
 fn slab_handle_at_names_the_slot_s_current_value_only() {
-    let mut slab = Slab::<u64>::new(16, Tag::Io).expect("reserve");
+    let mut slab = ok(Slab::<u64>::new(16, Tag::Io));
     let first = slab.insert(1);
     assert_eq!(slab.handle_at(first.index()), Some(first));
     assert_eq!(slab.remove(first), Some(1));
@@ -2949,7 +2949,7 @@ fn slab_handle_at_names_the_slot_s_current_value_only() {
 #[test]
 fn slab_drops_each_value_once() {
     let drops = Rc::new(Cell::new(0));
-    let mut slab = Slab::new(64, Tag::Io).expect("reserve");
+    let mut slab = ok(Slab::new(64, Tag::Io));
     let handles: Vec<_> =
         (0..10).map(|value| slab.insert(Counted { value, drops: Rc::clone(&drops) })).collect();
     drop(slab.remove(handles[3]));
@@ -2960,7 +2960,7 @@ fn slab_drops_each_value_once() {
 
 #[test]
 fn slab_allocates_nothing_once_warm() {
-    let mut slab = Slab::<[u64; 4]>::new(1 << 16, Tag::Io).expect("reserve");
+    let mut slab = ok(Slab::<[u64; 4]>::new(1 << 16, Tag::Io));
     let mut handles = Vec::with_capacity(10_000);
     let mut round = |slab: &mut Slab<[u64; 4]>| {
         for i in 0..10_000 {
@@ -3059,7 +3059,7 @@ fn scratch_lent_buffers_return_to_the_shelf_of_the_thread_that_drops_them() {
         scratch::with_u32s(|ids| (ids.is_empty(), ids.capacity()))
     })
     .join()
-    .expect("reader");
+    .unwrap_or_else(|err| panic!("reader: {err:?}"));
     assert_eq!(built, (true, grown), "the dropping thread's shelf keeps it, emptied");
     let kept = scratch::lend_bytes().into_inner();
     assert!(kept.is_empty());
@@ -3104,7 +3104,7 @@ fn scratch_allocates_nothing_once_warm() {
             ids.extend(0..10_000);
             scratch::with_string(|text| {
                 use std::fmt::Write as _;
-                write!(text, "{} ids", ids.len()).expect("write scratch text");
+                ok(write!(text, "{} ids", ids.len()));
                 text.len()
             })
         })
@@ -3187,7 +3187,7 @@ fn a_frame_string_is_a_map_key_found_by_str() {
         );
         assert_eq!(
             key,
-            *units.keys().nth(1).expect("three keys"),
+            *some(units.keys().nth(1)),
             "ordered as str is: quote, serde, syn"
         );
     });
@@ -3198,16 +3198,16 @@ fn format_in_writes_into_the_allocator_it_is_given_and_allocates_nothing_global_
     let work = || {
         frame::task(Tag::Other, |frame| {
             let before = frame.used();
-            let unit = format_in!(frame, "{}-{:03}", "unit", 7);
+            let unit = text::format(frame, core::format_args!("{}-{:03}", "unit", 7));
             assert_eq!(unit, "unit-007");
             assert!(
                 frame.contains(unit.as_ptr()) && frame.used() > before,
                 "the text is the frame's"
             );
-            let plain = format_in!(frame, "no arguments");
+            let plain = text::format(frame, core::format_args!("no arguments"));
             assert_eq!(plain, "no arguments");
             let name = "syn";
-            assert_eq!(format_in!(frame, "{name}@{}", 2), "syn@2");
+            assert_eq!(text::format(frame, core::format_args!("{name}@{}", 2)), "syn@2");
             unit.len()
         })
     };
@@ -3216,7 +3216,7 @@ fn format_in_writes_into_the_allocator_it_is_given_and_allocates_nothing_global_
     assert_eq!(len, 8);
     assert_eq!(
         used.allocations, 0,
-        "format_in! into a warm task's frame calls no global allocator"
+        "formatting into a warm task's frame calls no global allocator"
     );
 }
 

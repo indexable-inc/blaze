@@ -992,6 +992,7 @@ pub fn ioprio_set(priority: IoPriority) -> Result<(), Errno> {
 
 #[cfg(test)]
 mod ioprio_tests {
+    use crate::test_support::ok;
     use super::{IoClass, IoPriority, ioprio_get, ioprio_set};
 
     /// Every word round-trips, the idle class is 3 << 13, and the thread's priority set to
@@ -1002,15 +1003,15 @@ mod ioprio_tests {
             assert_eq!(IoPriority::from_raw(raw).raw(), raw);
         }
         assert_eq!(IoPriority::IDLE.raw(), 3 << 13);
-        let was = ioprio_get().unwrap();
-        ioprio_set(IoPriority::IDLE).unwrap();
-        assert_eq!(ioprio_get().unwrap().class, IoClass::Idle);
+        let was = ok(ioprio_get());
+        ok(ioprio_set(IoPriority::IDLE));
+        assert_eq!(ok(ioprio_get()).class, IoClass::Idle);
         // A kernel before 6.0 reads an unset priority as class NONE with level 4, which its
         // own `ioprio_set` refuses (NONE takes no data): put back the class NONE then.
         match ioprio_set(was) {
-            Ok(()) => assert_eq!(ioprio_get().unwrap(), was),
+            Ok(()) => assert_eq!(ok(ioprio_get()), was),
             Err(crate::Errno::Inval) if was.class == IoClass::None => {
-                ioprio_set(IoPriority { class: IoClass::None, data: 0 }).unwrap();
+                ok(ioprio_set(IoPriority { class: IoClass::None, data: 0 }));
             }
             Err(other) => panic!("ioprio_set({was:?}): {other}"),
         }

@@ -168,7 +168,7 @@ impl Writer<'_, '_> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Bound, GuardedVec, Reader, Writer};
 
     #[test]
     fn what_is_written_is_read_back_in_the_bridges_encoding() {
@@ -185,14 +185,14 @@ mod tests {
         // `Option::Some` is tag 0, as `compound_traits!(enum Option<T> { Some(t), None })` makes it.
         assert_eq!(&out[out.len() - 3..], &[1, 0, 1]);
         let mut r = Reader::new(&out);
-        assert_eq!(r.u8().unwrap(), 7);
-        assert!(r.bool().unwrap());
-        assert_eq!(r.handle().unwrap(), 3);
-        assert_eq!(r.usize().unwrap(), 1 << 40);
-        assert_eq!(r.str().unwrap(), "héllo");
-        assert!(!r.some().unwrap());
-        assert!(r.some().unwrap());
-        assert_eq!(r.u8().unwrap(), 1);
+        assert_eq!(r.u8(), Ok(7));
+        assert_eq!(r.bool(), Ok(true));
+        assert_eq!(r.handle(), Ok(3));
+        assert_eq!(r.usize(), Ok(1 << 40));
+        assert_eq!(r.str(), Ok("héllo"));
+        assert_eq!(r.some(), Ok(false));
+        assert_eq!(r.some(), Ok(true));
+        assert_eq!(r.u8(), Ok(1));
         assert!(r.is_empty());
     }
 
@@ -216,9 +216,9 @@ mod tests {
         out.extend_from_slice(&9u64.to_le_bytes());
         out.push(2);
         let mut r = Reader::new(&out);
-        assert_eq!(r.bound().unwrap(), Bound::Included(5));
-        assert_eq!(r.bound().unwrap(), Bound::Excluded(9));
-        assert_eq!(r.bound().unwrap(), Bound::Unbounded);
+        assert_eq!(r.bound(), Ok(Bound::Included(5)));
+        assert_eq!(r.bound(), Ok(Bound::Excluded(9)));
+        assert_eq!(r.bound(), Ok(Bound::Unbounded));
     }
 
     /// Every client writes a `usize`, and so a string's length, in eight bytes: the pinned
@@ -233,7 +233,7 @@ mod tests {
         assert_eq!(w.set_usize(0, 9), Ok(()));
         assert_eq!(out.as_slice(), &[9, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, b'4', b'2']);
         let mut r = Reader::new(&[2, 0, 0, 0, 0, 0, 0, 0, 0x34, 0x32]);
-        assert_eq!(r.str().unwrap(), "42");
+        assert_eq!(r.str(), Ok("42"));
         assert!(r.is_empty());
     }
 }

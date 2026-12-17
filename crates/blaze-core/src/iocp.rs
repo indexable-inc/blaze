@@ -2773,19 +2773,28 @@ fn no_connection(conn: Conn) -> io::Error {
 #[cfg(test)]
 mod tests {
     use std::{
+        alloc::Global,
         collections::BTreeMap,
         ffi::OsString,
         io::{Read as _, Write as _},
-        os::windows::io::{FromRawHandle as _, RawHandle},
+        os::windows::io::{FromRawHandle as _, OwnedHandle, OwnedSocket, RawHandle},
+        path::{Path, PathBuf},
         process::Stdio,
+        sync::Arc,
+        time::{Duration, Instant},
     };
 
+    use blaze_hash::{FixedState, Map, MapOpts};
+    use blaze_mem::{Slab, Tag as MemTag};
     use blaze_sys::windows::threading::AssignProcessToJobObject;
 
-    use super::*;
+    use super::{
+        Head, Iocp, KEY_WARM, WORK, adopt, files, handle_of, net, process, release, stamps, sys,
+    };
     use crate::{
-        Answer, Confined, Exit, Handed, Journaled, Lost, Names, Sandbox, Stamp, Traced,
-        run_until_idle, threads::Threads,
+        Address, Answer, Command, Completion, Confine, Confined, Conn, Cursor, Done, Driver, Effect,
+        Exit, FileName, Handed, Journaled, Lost, Names, Sandbox, Stamp, Tag, Traced, run_until_idle,
+        ok, some, threads::Threads, wait::Deadline,
     };
 
     use super::Iocp as NativeDriver;
@@ -2799,7 +2808,7 @@ mod tests {
     }
 
     fn system() -> PathBuf {
-        PathBuf::from(std::env::var_os("SystemRoot").expect("SystemRoot is set")).join("System32")
+        PathBuf::from(some(std::env::var_os("SystemRoot"))).join("System32")
     }
 
     /// `program` of System32 with `args`; its environment is only `SystemRoot`, which much of
@@ -2808,7 +2817,7 @@ mod tests {
         Box::new(Command {
             program: system().join(program),
             args: args.iter().map(|it| OsString::from(*it)).collect(),
-            env: vec![("SystemRoot".into(), std::env::var_os("SystemRoot").unwrap())],
+            env: vec![("SystemRoot".into(), some(std::env::var_os("SystemRoot")))],
             dir: crate::temp::base(),
             stdin: stdin.to_vec(),
             sandbox: Sandbox::Off,
@@ -2819,7 +2828,7 @@ mod tests {
     #[test]
     fn processes_end_with_their_output_code_and_kill() {
         let root = dir("spawn");
-        let mut driver = Iocp::new(&root, 1).unwrap();
+        let mut driver = ok(Iocp::new(&root, 1));
         // More than a pipe holds each way, read back while it is written.
         let big: Vec<u8> =
             (0..40_000).flat_map(|n| format!("line {n:05}\r\n").into_bytes()).collect();
@@ -2892,7 +2901,7 @@ mod tests {
         assert!(six.stdout == big, "{} bytes back of {}", six.stdout.len(), big.len());
         assert!(!seen.contains_key(&99));
         drop(driver);
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     /// Starts the program after a launcher that leaves a record in the scratch directory.
@@ -2937,7 +2946,7 @@ mod tests {
     #[test]
     fn a_sandboxed_process_runs_as_its_confine_says_and_its_trace_comes_back() {
         let root = dir("confine");
-        let mut driver = Iocp::new(&root, 1).unwrap().confined(Arc::new(Recording));
+        let mut driver = ok(Iocp::new(&root, 1)).confined(Arc::new(Recording));
         let mut traced = command("cmd.exe", &["/d", "/c", "echo hi"], b"");
         traced.sandbox = Sandbox::On {
             read: Vec::new(),
@@ -2949,12 +2958,12 @@ mod tests {
         let seen = run(&mut driver, vec![Effect::Spawn { command: traced, tag: Tag(1) }]);
         let exit = exit(&seen[&1]);
         assert_eq!((exit.code, exit.stdout.as_slice()), (Some(0), &b"hi\r\n"[..]));
-        let wanted = Traced::try_new([(PathBuf::from(r"C:\Windows\win.ini"), None)], [], [], []).expect("trace");
+        let wanted = ok(Traced::try_new([(PathBuf::from(r"C:\Windows\win.ini"), None)], [], [], []));
         assert_eq!(exit.traced, Some(wanted));
-        let left = std::fs::read_dir(root.join(".blaze-spawn")).unwrap().count();
+        let left = ok(std::fs::read_dir(root.join(".blaze-spawn"))).count();
         assert_eq!(left, 0);
         drop(driver);
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     /// The variable that makes this test binary [`Tiny`]'s warm launcher.
@@ -2985,15 +2994,15 @@ mod tests {
         }
 
         fn warm(&self) -> Option<Confined> {
-            Some(Confined::try_new(
-                std::env::current_exe().unwrap(),
+            Some(ok(Confined::try_new(
+                ok(std::env::current_exe()),
                 [],
                 [
                     (TINY.into(), "1".into()),
-                    ("SystemRoot".into(), std::env::var_os("SystemRoot").unwrap()),
+                    ("SystemRoot".into(), some(std::env::var_os("SystemRoot"))),
                 ],
                 crate::temp::base(),
-            ).expect("launcher arguments"))
+            )))
         }
 
         fn hand(
@@ -3017,7 +3026,7 @@ mod tests {
                 let mut append = |bytes: &[u8]| {
                     frame.try_extend_from_slice(bytes).map_err(crate::ConfineError::Allocation)
                 };
-                append(&u32::try_from(TINY_FRAME - 4).unwrap().to_le_bytes())?;
+                append(&ok(u32::try_from(TINY_FRAME - 4)).to_le_bytes())?;
                 for field in [handed.run, handed.stdin, handed.stdout, handed.stderr, handed.job] {
                     append(&field.to_le_bytes())?;
                 }
@@ -3042,10 +3051,10 @@ mod tests {
             if input.read_exact(&mut frame).is_err() {
                 std::process::exit(0);
             }
-            let word = |at: usize| u64::from_le_bytes(frame[at..at + 8].try_into().unwrap());
+            let word = |at: usize| u64::from_le_bytes(ok(frame[at..at + 8].try_into()));
             let (run, handles) = (word(4), [word(12), word(20), word(28), word(36)]);
-            let code = i32::from_le_bytes(frame[44..48].try_into().unwrap());
-            let wait = u32::from_le_bytes(frame[48..52].try_into().unwrap());
+            let code = i32::from_le_bytes(ok(frame[44..48].try_into()));
+            let wait = u32::from_le_bytes(ok(frame[48..52].try_into()));
             if code == LEAVE {
                 std::process::exit(3);
             }
@@ -3061,7 +3070,7 @@ mod tests {
                 let code = match code {
                     HOLD => {
                         drop(stdout);
-                        hold(job.as_ref().expect("a run's job"))
+                        hold(some(job.as_ref()))
                     }
                     code => {
                         if let Some(out) = stdout {
@@ -3135,13 +3144,13 @@ mod tests {
 
     /// The run's number, which [`tiny_launcher`] writes to its standard output.
     fn ran(exit: &Exit) -> u64 {
-        u64::from_le_bytes(exit.stdout.as_slice().try_into().expect("the run's number, 8 bytes"))
+        u64::from_le_bytes(ok(exit.stdout.as_slice().try_into()))
     }
 
     #[test]
     fn runs_handed_to_the_warm_launcher_end_with_their_own_codes_and_outputs() {
         let root = dir("warm");
-        let mut driver = Iocp::new(&root, 1).unwrap().confined(Arc::new(Tiny));
+        let mut driver = ok(Iocp::new(&root, 1)).confined(Arc::new(Tiny));
         let mut effects = vec![
             Effect::Spawn { command: tiny(7, 400, b""), tag: Tag(1) },
             Effect::Spawn { command: tiny(9, 0, b"some input"), tag: Tag(2) },
@@ -3151,16 +3160,16 @@ mod tests {
             },
         ];
         let (mut order, mut seen) = (Vec::new(), BTreeMap::new());
-        run_until_idle(&mut driver, &mut effects, |done, _| {
+        ok(run_until_idle(&mut driver, &mut effects, |done, _| {
             order.push(done.tag.0);
             seen.insert(done.tag.0, done.done);
-        }).expect("the effects end");
+        }));
         let (one, two) = (exit(&seen[&1]), exit(&seen[&2]));
         assert_eq!((one.code, two.code), (Some(7), Some(9)), "{seen:?}");
         assert_ne!(ran(one), ran(two));
         assert!(one.stderr.is_empty() && two.stderr.is_empty(), "{seen:?}");
         // Answered out of order: the second first.
-        let at = |tag: u64| order.iter().position(|it| *it == tag).unwrap();
+        let at = |tag: u64| some(order.iter().position(|it| *it == tag));
         assert!(at(2) < at(1), "{order:?}");
         // A spawn with its sandbox off is started as ever.
         let three = exit(&seen[&3]);
@@ -3168,15 +3177,15 @@ mod tests {
         // One launcher took both, and nothing of theirs is left.
         assert_eq!(driver.warms.len(), 1);
         assert!(driver.runs.is_empty() && driver.frames.is_empty());
-        assert_eq!(std::fs::read_dir(root.join(".blaze-spawn")).unwrap().count(), 0);
+        assert_eq!(ok(std::fs::read_dir(root.join(".blaze-spawn"))).count(), 0);
         drop(driver);
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     #[test]
     fn a_killed_handed_run_ends_and_the_launcher_takes_the_next() {
         let root = dir("warm-kill");
-        let mut driver = Iocp::new(&root, 1).unwrap().confined(Arc::new(Tiny));
+        let mut driver = ok(Iocp::new(&root, 1)).confined(Arc::new(Tiny));
         let mut out = Vec::new();
         driver.submit(&mut vec![Effect::Spawn { command: tiny(HOLD, 0, b""), tag: Tag(1) }]);
         // Long enough, mostly, for the launcher to start its program in the run's job.
@@ -3197,19 +3206,19 @@ mod tests {
         assert_eq!(exit(&seen[&2]).code, Some(4));
         assert_eq!(driver.warms.len(), 1);
         drop(driver);
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     #[test]
     fn a_launcher_that_ends_fails_its_runs_naming_it_and_the_next_run_starts_another() {
         let root = dir("warm-end");
-        let mut driver = Iocp::new(&root, 1).unwrap().confined(Arc::new(Tiny));
+        let mut driver = ok(Iocp::new(&root, 1)).confined(Arc::new(Tiny));
         let seen = run(&mut driver, vec![Effect::Spawn { command: tiny(0, 0, b""), tag: Tag(1) }]);
         assert_eq!(exit(&seen[&1]).code, Some(0));
-        let first = driver.warm_now.expect("a launcher runs");
+        let first = some(driver.warm_now);
         let seen =
             run(&mut driver, vec![Effect::Spawn { command: tiny(LEAVE, 0, b""), tag: Tag(2) }]);
-        let program = std::env::current_exe().unwrap().display().to_string();
+        let program = ok(std::env::current_exe()).display().to_string();
         match &seen[&2] {
             Done::Failed(why) => {
                 assert!(why.0.starts_with("tiny-run: the sandbox's warm launcher "), "{why:?}");
@@ -3220,10 +3229,10 @@ mod tests {
         }
         assert!(driver.warm_now.is_none() && !driver.warms.contains(first));
         // The end of the launcher let go, posted late: a stale handle, dropped.
-        driver.port.post(KEY_WARM, 0, usize::try_from(first.to_bits()).unwrap()).unwrap();
+        ok(driver.port.post(KEY_WARM, 0, ok(usize::try_from(first.to_bits()))));
         let seen = run(&mut driver, vec![Effect::Spawn { command: tiny(5, 0, b""), tag: Tag(3) }]);
         assert_eq!(exit(&seen[&3]).code, Some(5));
-        let second = driver.warm_now.expect("another launcher");
+        let second = some(driver.warm_now);
         assert_ne!(second, first);
         // An answer for a run not in flight is the launcher's fault: it ends, failing the run.
         let seen =
@@ -3236,9 +3245,9 @@ mod tests {
         let seen = run(&mut driver, vec![Effect::Spawn { command: tiny(6, 0, b""), tag: Tag(5) }]);
         assert_eq!(exit(&seen[&5]).code, Some(6));
         assert!(driver.runs.is_empty());
-        assert_eq!(std::fs::read_dir(root.join(".blaze-spawn")).unwrap().count(), 0);
+        assert_eq!(ok(std::fs::read_dir(root.join(".blaze-spawn"))).count(), 0);
         drop(driver);
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     /// A warm handed run: on the polling thread it allocates the frame `Tiny::hand` fills,
@@ -3246,7 +3255,7 @@ mod tests {
     #[test]
     fn a_warm_handed_run_allocates_only_its_frame_exit_and_output() {
         let root = dir("budget-warm");
-        let mut driver = Iocp::new(&root, 1).unwrap().confined(Arc::new(Tiny));
+        let mut driver = ok(Iocp::new(&root, 1)).confined(Arc::new(Tiny));
         let mut effects = Vec::with_capacity(4);
         let mut out = Vec::with_capacity(16);
         for round in 0..6 {
@@ -3270,12 +3279,12 @@ mod tests {
             }
         }
         drop(driver);
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     /// Listens, connects, sends each way, hangs up each end and stops listening.
     fn round_trip(root: &Path, at: Address) {
-        let mut driver = Iocp::new(root, 1).unwrap();
+        let mut driver = ok(Iocp::new(root, 1));
         let effects = vec![
             Effect::Listen { at: at.clone(), options: crate::sockopt::Tcp::DEFAULT, tag: Tag(1) },
             Effect::Connect { at, options: crate::sockopt::Tcp::DEFAULT, tag: Tag(2) },
@@ -3286,7 +3295,7 @@ mod tests {
     #[test]
     fn a_unix_socket_someone_listens_on_is_refused() {
         let root = dir("taken");
-        let mut driver = Iocp::new(&root, 1).unwrap();
+        let mut driver = ok(Iocp::new(&root, 1));
         let mut out = Vec::new();
         driver.submit(&mut vec![Effect::Listen { at: Address::Unix(name("s")), options: crate::sockopt::Tcp::DEFAULT, tag: Tag(1) }]);
         driver.poll(&mut out, Deadline::PASSED);
@@ -3301,17 +3310,17 @@ mod tests {
         assert!(matches!(&seen[&2], Done::Failed(why) if why.0.contains("listens")), "{seen:?}");
         assert_eq!(seen[&1], Done::Unlistened);
         drop(driver);
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     #[test]
     fn a_tcp_round_trip() {
-        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let at = free.local_addr().unwrap();
+        let free = ok(std::net::TcpListener::bind("127.0.0.1:0"));
+        let at = ok(free.local_addr());
         drop(free);
         let root = dir("tcp");
         round_trip(&root, Address::Tcp(at));
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     /// The file effects, one after another, end as on the threads driver (a mode Windows keeps
@@ -3320,7 +3329,7 @@ mod tests {
     fn files_end_as_on_threads() {
         let file = name("vfs/journal");
         let (ours, theirs) = (dir("files"), dir("files-threads"));
-        let mut iocp = Iocp::new(&ours, 2).unwrap();
+        let mut iocp = ok(Iocp::new(&ours, 2));
         let ran = file_script(&mut iocp, &file);
         let threads = file_script(&mut Threads::new(&theirs, 2), &file);
         // Shared blocks on ReFS; elsewhere an error naming the file system.
@@ -3347,20 +3356,20 @@ mod tests {
             ],
         );
         assert_eq!(seen[&1], Done::Moded);
-        assert!(std::fs::metadata(ours.join("vfs/moved")).unwrap().permissions().readonly());
+        assert!(ok(std::fs::metadata(ours.join("vfs/moved"))).permissions().readonly());
         let seen = run(&mut iocp, vec![Effect::Mode { file: moved, mode: 0o755, tag: Tag(3) }]);
         assert_eq!(seen[&3], Done::Moded);
-        assert!(!std::fs::metadata(ours.join("vfs/moved")).unwrap().permissions().readonly());
+        assert!(!ok(std::fs::metadata(ours.join("vfs/moved"))).permissions().readonly());
         drop(iocp);
         for it in [ours, theirs] {
-            std::fs::remove_dir_all(it).unwrap();
+            ok(std::fs::remove_dir_all(it));
         }
     }
 
     #[test]
     fn a_watch_hears_a_file_written_under_it_and_nothing_outside_then_ends() {
         let root = dir("watch");
-        let mut driver = Iocp::new(&root, 1).unwrap();
+        let mut driver = ok(Iocp::new(&root, 1));
         run(
             &mut driver,
             vec![Effect::Write { file: name("src/keep"), bytes: Vec::new(), tag: Tag(1) }],
@@ -3375,7 +3384,7 @@ mod tests {
         while !ended && Instant::now() < deadline {
             if !asked_end {
                 n += 1;
-                std::fs::write(root.join("outside"), b"not watched").unwrap();
+                ok(std::fs::write(root.join("outside"), b"not watched"));
                 driver.submit(&mut vec![Effect::Write {
                     file: name("src/deep/lib.rs"),
                     bytes: b"fn f() {}".to_vec(),
@@ -3403,7 +3412,7 @@ mod tests {
         assert!(heard.iter().all(|it| it.is_under(&name("src"))), "{heard:?}");
         run(&mut driver, Vec::new());
         drop(driver);
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     /// The batches of a journal of `dir` from `since` until `enough` says so of them (or 20
@@ -3454,8 +3463,8 @@ mod tests {
     fn a_journal_from_its_cursor_hears_what_changed_while_it_was_unwatched() {
         let root = dir("journal");
         let src = root.join("src");
-        std::fs::create_dir_all(&src).unwrap();
-        let mut driver = Iocp::new(&root, 2).unwrap();
+        ok(std::fs::create_dir_all(&src));
+        let mut driver = ok(Iocp::new(&root, 2));
         let first = journal(&mut driver, "src", Cursor::None, |it| !it.is_empty());
         assert_eq!(first.len(), 1, "{first:?}");
         assert!(
@@ -3464,17 +3473,17 @@ mod tests {
         );
         let saved = first[0].cursor;
         let (volume, id, at) = usn(saved);
-        std::fs::write(src.join("a.rs"), b"fn a() {}").unwrap();
-        std::fs::rename(src.join("a.rs"), src.join("b.rs")).unwrap();
-        std::fs::write(src.join("gone.rs"), b"").unwrap();
-        std::fs::remove_file(src.join("gone.rs")).unwrap();
-        std::fs::write(root.join("outside.rs"), b"not watched").unwrap();
+        ok(std::fs::write(src.join("a.rs"), b"fn a() {}"));
+        ok(std::fs::rename(src.join("a.rs"), src.join("b.rs")));
+        ok(std::fs::write(src.join("gone.rs"), b""));
+        ok(std::fs::remove_file(src.join("gone.rs")));
+        ok(std::fs::write(root.join("outside.rs"), b"not watched"));
         // A directory made, filled and renamed: its file is named where it is now.
-        std::fs::create_dir(src.join("new")).unwrap();
-        std::fs::write(src.join("new/f.rs"), b"fn f() {}").unwrap();
-        std::fs::rename(src.join("new"), src.join("moved")).unwrap();
+        ok(std::fs::create_dir(src.join("new")));
+        ok(std::fs::write(src.join("new/f.rs"), b"fn f() {}"));
+        ok(std::fs::rename(src.join("new"), src.join("moved")));
         let batches = journal(&mut driver, "src", saved, |it| it.iter().any(|it| it.caught_up));
-        let caught = batches.iter().position(|it| it.caught_up).expect("caught up");
+        let caught = some(batches.iter().position(|it| it.caught_up));
         assert!(batches[..caught].iter().all(|it| !it.caught_up));
         let files: Vec<&str> =
             batches.iter().flat_map(|it| &it.files).map(FileName::as_str).collect();
@@ -3488,20 +3497,20 @@ mod tests {
         let whole: Vec<_> = batches.iter().filter_map(|it| it.whole).collect();
         assert!(whole.contains(&Lost::Unnamed), "{whole:?}");
         assert!(lost.iter().all(|(_, why)| *why == Lost::Unnamed) && whole.iter().all(|why| *why == Lost::Unnamed), "{lost:?} {whole:?}");
-        let (volume_now, id_now, next) = usn(batches.last().unwrap().cursor);
+        let (volume_now, id_now, next) = usn(some(batches.last()).cursor);
         assert_eq!((volume_now, id_now), (volume, id));
         assert!(next > at);
         let cursors: Vec<i64> = batches.iter().map(|it| usn(it.cursor).2).collect();
         assert!(cursors.windows(2).all(|it| it[0] <= it[1]), "{cursors:?}");
         drop(driver);
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     #[test]
     fn a_cursor_of_another_journal_is_a_reset() {
         let root = dir("journal-reset");
-        std::fs::create_dir_all(root.join("src")).unwrap();
-        let mut driver = Iocp::new(&root, 1).unwrap();
+        ok(std::fs::create_dir_all(root.join("src")));
+        let mut driver = ok(Iocp::new(&root, 1));
         let first = journal(&mut driver, "src", Cursor::None, |it| !it.is_empty());
         let (volume, id, next) = usn(first[0].cursor);
         for since in [
@@ -3516,21 +3525,20 @@ mod tests {
             assert_eq!((volume_now, id_now), (volume, id));
         }
         drop(driver);
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     #[test]
     fn stamps_of_a_file_a_directory_a_missing_name_and_links() {
         let root = dir("stamps");
-        std::fs::create_dir_all(root.join("a/d")).unwrap();
-        std::fs::write(root.join("a/f"), b"hello").unwrap();
+        ok(std::fs::create_dir_all(root.join("a/d")));
+        ok(std::fs::write(root.join("a/f"), b"hello"));
         // A junction needs no privilege; a symbolic link needs developer mode or elevation.
-        let made = std::process::Command::new(system().join("cmd.exe"))
+        let made = ok(std::process::Command::new(system().join("cmd.exe"))
             .args(["/d", "/c", "mklink", "/J"])
             .arg(root.join("a").join("j"))
             .arg(root.join("a").join("d"))
-            .output()
-            .unwrap();
+            .output());
         assert!(made.status.success(), "{made:?}");
         let symlink =
             std::os::windows::fs::symlink_file(root.join("a").join("f"), root.join("a").join("s"))
@@ -3539,7 +3547,7 @@ mod tests {
         for it in ["a/f", "a/d", "a/missing", "a/missing/deeper", "a/j", "a/s"] {
             assert!(names.push_str(it));
         }
-        let stamps = stamps(&root, &names).unwrap();
+        let stamps = ok(stamps(&root, &names));
         let (file, dir_, missing, deeper, junction, link) =
             (stamps[0], stamps[1], stamps[2], stamps[3], stamps[4], stamps[5]);
         assert!(
@@ -3557,7 +3565,7 @@ mod tests {
             true => assert!(link.is_link() && link.ino != file.ino, "{link:?}"),
             false => assert_eq!(link, Stamp::GONE),
         }
-        let mut driver = Iocp::new(&root, 2).unwrap();
+        let mut driver = ok(Iocp::new(&root, 2));
         let seen = run(
             &mut driver,
             vec![
@@ -3571,23 +3579,23 @@ mod tests {
         // The listing's stamps are the ones a handle of each gives.
         let mut wanted = crate::ListingBuilder::new(name("a"));
         for (leaf, stamp) in [("d", dir_), ("f", file), ("j", junction)] {
-            wanted.push(leaf.as_bytes(), stamp).unwrap();
+            ok(wanted.push(leaf.as_bytes(), stamp));
         }
         if symlink {
-            wanted.push(b"s", link).unwrap();
+            ok(wanted.push(b"s", link));
         }
-        assert_eq!(seen[&2], Done::Entries(Box::new(wanted.finish().unwrap())));
+        assert_eq!(seen[&2], Done::Entries(Box::new(ok(wanted.finish()))));
         assert!(
             matches!(seen[&3], Done::Failed(_)) && matches!(seen[&4], Done::Failed(_)),
             "{seen:?}"
         );
         // A write moves the file's stamp and no other.
-        std::fs::write(root.join("a/f"), b"hello, again").unwrap();
-        let again = super::stamps(&root, &names).unwrap();
+        ok(std::fs::write(root.join("a/f"), b"hello, again"));
+        let again = ok(super::stamps(&root, &names));
         assert!(again[0].moved(&file) && again[0].ino == file.ino && again[0].size == 12);
         assert_eq!(&again[1..5], &stamps[1..5]);
         drop(driver);
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     /// A flush of nothing watched, or of a `ReadDirectoryChangesW` watch, which has no
@@ -3595,8 +3603,8 @@ mod tests {
     #[test]
     fn a_flush_with_no_journal_fails_naming_why() {
         let root = dir("flush");
-        std::fs::create_dir_all(root.join("src")).unwrap();
-        let mut driver = Iocp::new(&root, 1).unwrap();
+        ok(std::fs::create_dir_all(root.join("src")));
+        let mut driver = ok(Iocp::new(&root, 1));
         let seen = run(&mut driver, vec![Effect::Flush { watch: Tag(7), tag: Tag(8) }]);
         assert!(
             matches!(&seen[&8], Done::Failed(why) if why.0.contains("nothing is watched")),
@@ -3606,15 +3614,15 @@ mod tests {
         let mut effects =
             vec![Effect::Flush { watch: Tag(7), tag: Tag(9) }, Effect::Unwatch { tag: Tag(7) }];
         let (mut refused, mut ended) = (false, false);
-        run_until_idle(&mut driver, &mut effects, |it, _| match (it.tag.0, it.done) {
+        ok(run_until_idle(&mut driver, &mut effects, |it, _| match (it.tag.0, it.done) {
             (9, Done::Failed(why)) => refused = why.0.contains("no barrier"),
             (7, Done::Changed { .. }) => {}
             (7, Done::Unwatched) => ended = true,
             other => panic!("{other:?}"),
-        }).expect("the effects end");
+        }));
         assert!(refused && ended);
         drop(driver);
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     /// A flush of a journal's watch is told after the batch that names every file written
@@ -3625,8 +3633,8 @@ mod tests {
     fn a_journals_flush_follows_the_changes_before_it_and_writes_nothing() {
         let root = dir("journal-flush");
         let src = root.join("src");
-        std::fs::create_dir_all(&src).unwrap();
-        let mut driver = Iocp::new(&root, 2).unwrap();
+        ok(std::fs::create_dir_all(&src));
+        let mut driver = ok(Iocp::new(&root, 2));
         let mut out = Vec::new();
         let mut until = |driver: &mut Iocp, flush: Tag, heard: &mut Vec<FileName>| {
             let deadline = Instant::now() + Duration::from_secs(20);
@@ -3657,8 +3665,8 @@ mod tests {
         until(&mut driver, Tag(8), &mut heard);
         for round in 0..20u64 {
             let file = format!("src/deep/edit-{round}.rs");
-            std::fs::create_dir_all(src.join("deep")).unwrap();
-            std::fs::write(root.join(&file), b"edited").unwrap();
+            ok(std::fs::create_dir_all(src.join("deep")));
+            ok(std::fs::write(root.join(&file), b"edited"));
             heard.clear();
             let flush = Tag(100 + round);
             driver.submit(&mut vec![Effect::Flush { watch: Tag(7), tag: flush }]);
@@ -3670,16 +3678,16 @@ mod tests {
             until(&mut driver, quiet, &mut heard);
         }
         let mut names: Vec<_> =
-            std::fs::read_dir(&src).unwrap().map(|it| it.unwrap().file_name()).collect();
+            ok(std::fs::read_dir(&src)).map(|it| ok(it).file_name()).collect();
         names.sort();
         assert_eq!(names, ["deep"], "a flush writes nothing into the watched directory");
         let mut effects = vec![Effect::Unwatch { tag: Tag(7) }];
-        run_until_idle(&mut driver, &mut effects, |it, _| {
+        ok(run_until_idle(&mut driver, &mut effects, |it, _| {
             assert!(matches!(it.done, Done::Journaled(_) | Done::Unwatched), "{it:?}");
-        }).expect("the effects end");
+        }));
         assert_eq!(driver.in_flight(), 0);
         drop(driver);
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     /// The slab of requests answers as the map of serial ids it replaces, over random makes,
@@ -3694,7 +3702,7 @@ mod tests {
         type Of = blaze_mem::Handle<Model>;
         for seed in 0..64 {
             let mut rng = crate::sim::Rng::new(seed);
-            let mut slab: Slab<Model> = Slab::new(1 << 12, MemTag::Io).unwrap();
+            let mut slab: Slab<Model> = ok(Slab::new(1 << 12, MemTag::Io));
             let mut map: Map<u64, Tag, FixedState, Global> = Map::new(MapOpts { hasher: FixedState, alloc: Global, capacity: None });
             let mut next = 0u64;
             let (mut live, mut ended): (Vec<(u64, Of)>, Vec<(u64, Of)>) = (Vec::new(), Vec::new());
@@ -3715,7 +3723,7 @@ mod tests {
                     }
                     _ if !live.is_empty() => {
                         let (id, handle) = live[rng.index(live.len())];
-                        let model = slab.get(handle).expect("a live request");
+                        let model = some(slab.get(handle));
                         assert_eq!(Some(&model.tag), map.get(&id));
                         // SAFETY: the head of a model in the slab, which is alive.
                         let bits = unsafe { Head::id_of(model.head.overlapped()) };
@@ -3738,8 +3746,8 @@ mod tests {
     #[test]
     fn a_packet_of_a_request_ended_and_its_slot_reused_is_stale() {
         let root = dir("stale");
-        std::fs::create_dir_all(root.join("src")).unwrap();
-        let mut driver = Iocp::new(&root, 1).unwrap();
+        ok(std::fs::create_dir_all(root.join("src")));
+        let mut driver = ok(Iocp::new(&root, 1));
         driver.submit(&mut vec![Effect::Watch { dir: name("src"), tag: Tag(1) }]);
         let ended = driver.watches[&Tag(1)];
         let seen = run(&mut driver, vec![Effect::Unwatch { tag: Tag(1) }]);
@@ -3754,7 +3762,7 @@ mod tests {
         let late = Head::new(ended.to_bits());
         // SAFETY: `late` lives on this frame until after the loop below has taken the packet
         // (or the test has failed), and does not move.
-        unsafe { sys::post_head(driver.port.raw(), late.overlapped()) }.unwrap();
+        ok(unsafe { sys::post_head(driver.port.raw(), late.overlapped()) });
         let mut out = Vec::new();
         let deadline = Instant::now() + Duration::from_secs(5);
         while driver.stale() == 0 && Instant::now() < deadline {
@@ -3768,7 +3776,7 @@ mod tests {
         assert_eq!(driver.stale(), 1);
         drop(driver);
         drop(late);
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     /// Polls until `out` holds `n` completions.
@@ -3785,8 +3793,8 @@ mod tests {
     #[test]
     fn a_warm_sync_stat_and_read_allocate_only_the_read() {
         let root = dir("budget-files");
-        std::fs::write(root.join("f"), b"hello").unwrap();
-        let mut driver = Iocp::new(&root, 2).unwrap();
+        ok(std::fs::write(root.join("f"), b"hello"));
+        let mut driver = ok(Iocp::new(&root, 2));
         let file = name("f");
         let mut effects = Vec::with_capacity(8);
         let mut out = Vec::with_capacity(64);
@@ -3803,7 +3811,7 @@ mod tests {
                 until(&mut driver, &mut out, 3);
             });
             assert!(out.iter().all(|it| !matches!(it.done, Done::Failed(_))), "{out:?}");
-            let read = out.iter().find(|it| it.tag == Tag(3)).unwrap();
+            let read = some(out.iter().find(|it| it.tag == Tag(3)));
             assert_eq!(read.done, Done::Read(b"hello".to_vec()));
             if round > 0 {
                 assert!(
@@ -3814,29 +3822,29 @@ mod tests {
             }
         }
         drop(driver);
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     #[test]
     fn synchronous_send_failures_drain_the_queue_in_order() {
         let root = dir("refused-sends");
-        let mut driver = Iocp::new(&root, 1).unwrap();
+        let mut driver = ok(Iocp::new(&root, 1));
         // A listening socket deterministically refuses sends without posting packets.
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = ok(std::net::TcpListener::bind("127.0.0.1:0"));
         let socket: OwnedSocket = listener.into();
-        driver.port.associate(net::raw(&socket).as_handle()).unwrap();
+        ok(driver.port.associate(net::raw(&socket).as_handle()));
         let conn = adopt(&mut driver.conns, socket);
-        let (id, connection) = driver.connection(conn).unwrap();
+        let (id, connection) = ok(driver.connection(conn));
         const COUNT: usize = 4096;
         for n in 0..COUNT {
-            connection.sends.push_back((Tag(u64::try_from(n).unwrap()), vec![1]));
+            connection.sends.push_back((Tag(ok(u64::try_from(n))), vec![1]));
         }
-        let first = driver.serve_sends(id).unwrap();
+        let first = some(driver.serve_sends(id));
         driver.put(first);
         assert!(driver.requests.is_empty());
         assert_eq!(driver.ready.len(), COUNT);
         for (n, completion) in driver.ready.iter().enumerate() {
-            assert_eq!(completion.tag, Tag(u64::try_from(n).unwrap()));
+            assert_eq!(completion.tag, Tag(ok(u64::try_from(n))));
             assert!(matches!(completion.done, Done::Broken { .. }));
         }
     }
@@ -3844,8 +3852,8 @@ mod tests {
     #[test]
     fn positional_writes_cannot_select_overlapped_append() {
         let root = dir("positional");
-        std::fs::write(root.join("file"), b"before").unwrap();
-        let mut driver = Iocp::new(&root, 1).unwrap();
+        ok(std::fs::write(root.join("file"), b"before"));
+        let mut driver = ok(Iocp::new(&root, 1));
         let seen = run(
             &mut driver,
             vec![
@@ -3861,16 +3869,16 @@ mod tests {
         assert!(matches!(&seen[&1], Done::Failed(_)));
         assert!(matches!(&seen[&2], Done::Failed(_)));
         assert!(!driver.readers.contains_key(&name("file")));
-        assert_eq!(std::fs::read(root.join("file")).unwrap().as_slice(), b"before");
+        assert_eq!(ok(std::fs::read(root.join("file"))).as_slice(), b"before");
         drop(driver);
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     #[test]
     fn a_rename_forgets_handles_reopened_while_it_was_queued() {
         let root = dir("rename-overlap");
-        std::fs::write(root.join("old"), b"before").unwrap();
-        let mut driver = Iocp::new(&root, 1).unwrap();
+        ok(std::fs::write(root.join("old"), b"before"));
+        let mut driver = ok(Iocp::new(&root, 1));
         let old = name("old");
         // Hold the rename in the backlog until both caches have reopened its source.
         driver.at_threads = WORK;
@@ -3880,8 +3888,8 @@ mod tests {
             tag: Tag(1),
         }]);
         driver.at_threads = 0;
-        let (read, _) = driver.cached(&old, files::Access::Read).unwrap();
-        let (append, _) = driver.cached(&old, files::Access::Append).unwrap();
+        let (read, _) = ok(driver.cached(&old, files::Access::Read));
+        let (append, _) = ok(driver.cached(&old, files::Access::Append));
         release(&mut driver.files, append);
 
         let mut out = Vec::new();
@@ -3899,8 +3907,8 @@ mod tests {
             tag: Tag(2),
         }]);
         assert_eq!(seen[&2], Done::Appended);
-        assert_eq!(std::fs::read(root.join("old")).unwrap().as_slice(), b"after");
-        assert_eq!(std::fs::read(root.join("moved")).unwrap().as_slice(), b"before");
+        assert_eq!(ok(std::fs::read(root.join("old"))).as_slice(), b"after");
+        assert_eq!(ok(std::fs::read(root.join("moved"))).as_slice(), b"before");
     }
 
     fn patterned(size: usize, salt: u8) -> Vec<u8> {
@@ -3920,16 +3928,16 @@ mod tests {
         let root = dir("whole");
         let sizes = [0, 1, 4096, (64 << 10) + 3];
         for (n, &size) in sizes.iter().enumerate() {
-            std::fs::write(root.join(format!("f{n}")), patterned(size, 0)).unwrap();
+            ok(std::fs::write(root.join(format!("f{n}")), patterned(size, 0)));
         }
-        let mut driver = Iocp::new(&root, 2).unwrap();
+        let mut driver = ok(Iocp::new(&root, 2));
         let mut asked: Vec<_> = (0..sizes.len())
-            .map(|n| Effect::ReadAll { file: name(&format!("f{n}")), tag: Tag(u64::try_from(n).unwrap()) })
+            .map(|n| Effect::ReadAll { file: name(&format!("f{n}")), tag: Tag(ok(u64::try_from(n))) })
             .collect();
         asked.push(Effect::ReadAll { file: name("missing"), tag: Tag(99) });
         let seen = run(&mut driver, asked);
         for (n, &size) in sizes.iter().enumerate() {
-            assert_eq!(seen[&u64::try_from(n).unwrap()], Done::Read(patterned(size, 0)), "{size} bytes");
+            assert_eq!(seen[&ok(u64::try_from(n))], Done::Read(patterned(size, 0)), "{size} bytes");
         }
         assert_eq!(seen[&99], Done::Read(Vec::new()));
         let last = name(&format!("f{}", sizes.len() - 1));
@@ -3937,12 +3945,12 @@ mod tests {
             run(&mut driver, vec![Effect::Read { file: last.clone(), at: 1, len: 2, tag: Tag(1) }]);
         assert_eq!(seen[&1], Done::Read(patterned(3, 0)[1..].to_vec()));
         assert!(driver.readers.contains_key(&last), "a read at an offset keeps its handle by name");
-        std::fs::write(root.join("new"), patterned(5000, 7)).unwrap();
-        std::fs::rename(root.join("new"), root.join(last.as_str())).unwrap();
+        ok(std::fs::write(root.join("new"), patterned(5000, 7)));
+        ok(std::fs::rename(root.join("new"), root.join(last.as_str())));
         let seen = run(&mut driver, vec![Effect::ReadAll { file: last, tag: Tag(2) }]);
         assert_eq!(seen[&2], Done::Read(patterned(5000, 7)));
         drop(driver);
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     /// A warm batch of whole reads: the driver's threads allocate at most each one's bytes,
@@ -3952,17 +3960,17 @@ mod tests {
         let root = dir("budget-whole");
         const FILES: usize = 64;
         for n in 0..FILES {
-            std::fs::write(root.join(format!("f{n}")), patterned(20 << 10, u8::try_from(n).unwrap())).unwrap();
+            ok(std::fs::write(root.join(format!("f{n}")), patterned(20 << 10, ok(u8::try_from(n)))));
         }
         let files: Vec<_> = (0..FILES).map(|n| name(&format!("f{n}"))).collect();
-        let mut driver = Iocp::new(&root, 4).unwrap();
+        let mut driver = ok(Iocp::new(&root, 4));
         let mut effects = Vec::with_capacity(FILES);
         let mut out = Vec::with_capacity(FILES);
         for round in 0..4 {
             let mut asked: Vec<_> = files
                 .iter()
                 .enumerate()
-                .map(|(n, file)| Effect::ReadAll { file: file.clone(), tag: Tag(u64::try_from(n).unwrap()) })
+                .map(|(n, file)| Effect::ReadAll { file: file.clone(), tag: Tag(ok(u64::try_from(n))) })
                 .collect();
             out.clear();
             let before = driver.thread_allocations.load(core::sync::atomic::Ordering::Relaxed);
@@ -3974,18 +3982,18 @@ mod tests {
             let threads =
                 driver.thread_allocations.load(core::sync::atomic::Ordering::Relaxed) - before;
             for done in &out {
-                assert_eq!(done.done, Done::Read(patterned(20 << 10, u8::try_from(done.tag.0).unwrap())));
+                assert_eq!(done.done, Done::Read(patterned(20 << 10, ok(u8::try_from(done.tag.0)))));
             }
             if round > 0 {
                 assert_eq!(used.allocations, 0, "the polling thread, for {FILES} whole reads");
                 assert!(
-                    threads <= u64::try_from(FILES).unwrap(),
+                    threads <= ok(u64::try_from(FILES)),
                     "the threads made {threads} allocations for {FILES} whole reads"
                 );
             }
         }
         drop(driver);
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     /// Reads at offsets of a file whose handle is kept, which the cache holds: their calls end
@@ -3994,8 +4002,8 @@ mod tests {
     fn cached_reads_that_end_at_once_post_no_packet() {
         let root = dir("skip");
         let whole = patterned(4096, 3);
-        std::fs::write(root.join("f"), &whole).unwrap();
-        let mut driver = Iocp::new(&root, 1).unwrap();
+        ok(std::fs::write(root.join("f"), &whole));
+        let mut driver = ok(Iocp::new(&root, 1));
         let file = name("f");
         const READS: u64 = 64;
         let asked = (0..READS)
@@ -4004,7 +4012,7 @@ mod tests {
         let packets = driver.packets;
         let seen = run(&mut driver, asked);
         for n in 0..READS {
-            let at = usize::try_from(n * 61).unwrap();
+            let at = ok(usize::try_from(n * 61));
             assert_eq!(seen[&n], Done::Read(whole[at..at + 16].to_vec()), "read {n}");
         }
         let posted = driver.packets - packets;
@@ -4015,13 +4023,13 @@ mod tests {
         );
         assert_eq!(at_end[&0], Done::Read(whole[4090..].to_vec()));
         drop(driver);
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     #[test]
     fn a_warm_timer_allocates_nothing() {
         let root = dir("budget-timer");
-        let mut driver = Iocp::new(root.path(), 1).unwrap();
+        let mut driver = ok(Iocp::new(root.path(), 1));
         let mut effects = Vec::with_capacity(4);
         let mut out = Vec::with_capacity(16);
         for round in 0..4 {
@@ -4044,7 +4052,7 @@ mod tests {
         out.iter()
             .map(|it| {
                 if let Done::Changed { files, .. } = &it.done {
-                    u64::from(files.capacity() > 0) + u64::try_from(files.len()).unwrap()
+                    u64::from(files.capacity() > 0) + ok(u64::try_from(files.len()))
                 } else {
                     0
                 }
@@ -4057,8 +4065,8 @@ mod tests {
     #[test]
     fn a_warm_watch_allocates_only_its_changes() {
         let root = dir("budget-watch");
-        std::fs::create_dir_all(root.join("src")).unwrap();
-        let mut driver = Iocp::new(&root, 1).unwrap();
+        ok(std::fs::create_dir_all(root.join("src")));
+        let mut driver = ok(Iocp::new(&root, 1));
         let mut effects = Vec::with_capacity(4);
         let mut out = Vec::with_capacity(64);
         let wanted = name("src/f.rs");
@@ -4071,7 +4079,7 @@ mod tests {
                 driver.submit(&mut effects);
                 driver.poll(&mut out, Deadline::PASSED);
             });
-            std::fs::write(root.join("src/f.rs"), round.to_ne_bytes()).unwrap();
+            ok(std::fs::write(root.join("src/f.rs"), round.to_ne_bytes()));
             let mut used = added.allocations;
             let deadline = Instant::now() + Duration::from_secs(10);
             let heard = |out: &[Completion]| {
@@ -4108,7 +4116,7 @@ mod tests {
             }
         }
         drop(driver);
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     /// A warm send and receive on a connection, each handed the buffer the last gave back,
@@ -4116,14 +4124,14 @@ mod tests {
     #[test]
     fn a_warm_connection_sends_and_receives_into_buffers_handed_back() {
         let root = dir("budget-conn");
-        let mut driver = Iocp::new(&root, 1).unwrap();
+        let mut driver = ok(Iocp::new(&root, 1));
         let mut out = Vec::with_capacity(16);
         driver.submit(&mut vec![Effect::Listen {
-            at: Address::Tcp("127.0.0.1:0".parse().unwrap()),
+            at: Address::Tcp(ok("127.0.0.1:0".parse())),
             options: crate::sockopt::Tcp::DEFAULT,
             tag: Tag(1),
         }]);
-        let at = driver.local_addr(Tag(1)).unwrap();
+        let at = some(driver.local_addr(Tag(1)));
         driver.submit(&mut vec![Effect::Connect { at: Address::Tcp(at), options: crate::sockopt::Tcp::DEFAULT, tag: Tag(2) }]);
         until(&mut driver, &mut out, 2);
         let (mut server, mut client) = (None, None);
@@ -4134,7 +4142,7 @@ mod tests {
                 other => panic!("{other:?}"),
             }
         }
-        let (server, client) = (server.unwrap(), client.unwrap());
+        let (server, client) = (some(server), some(client));
         let mut effects = Vec::with_capacity(4);
         let (mut sending, mut receiving) = (Vec::new(), Vec::new());
         for round in 0..4 {
@@ -4183,6 +4191,6 @@ mod tests {
         );
         assert!(driver.conns.is_empty(), "a hung-up connection is closed once nothing is on it");
         drop(driver);
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 }

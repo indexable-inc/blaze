@@ -263,9 +263,12 @@ fn insertion_order_is_the_same_under_any_hasher_and_in_another_process() {
     };
     assert_ne!(hashed(SipKey::new(1, 2)), hashed(SipKey::new(3, 4)));
     // Two more processes, each a run of this test that prints its order.
-    let this = std::env::current_exe().expect("the test's own program");
+    let this = match std::env::current_exe() {
+        Ok(path) => path,
+        Err(error) => panic!("cannot locate the test program: {error}"),
+    };
     for _ in 0..2 {
-        let out = std::process::Command::new(&this)
+        let out = match std::process::Command::new(&this)
             .args([
                 "--exact",
                 "order_tests::insertion_order_is_the_same_under_any_hasher_and_in_another_process",
@@ -273,7 +276,10 @@ fn insertion_order_is_the_same_under_any_hasher_and_in_another_process() {
             ])
             .env(CHILD, "1")
             .output()
-            .expect("the test's own program runs");
+        {
+            Ok(output) => output,
+            Err(error) => panic!("cannot run the test program: {error}"),
+        };
         let text = String::from_utf8_lossy(&out.stdout);
         let line = text.lines().find_map(|it| it.split("order:").nth(1));
         assert_eq!(
@@ -344,7 +350,10 @@ fn collections_cost() {
 
     let sum = |get: &dyn Fn(u32) -> u32| ids.iter().map(|&it| u64::from(get(it))).sum::<u64>();
     let look_hash = median(|| sum(&|it| hash[&it]));
-    let look_ours = median(|| sum(&|it| *ours.get(&it).expect("held")));
+    let look_ours = median(|| sum(&|it| match ours.get(&it) {
+        Some(&value) => value,
+        None => panic!("missing id {it}"),
+    }));
     println!("hash + lookup of 1M u32 ids: IndexMap {look_ours:.1} ns, HashMap {look_hash:.1} ns");
 
     let walk_hash = median(|| hash.values().map(|&it| u64::from(it)).sum());

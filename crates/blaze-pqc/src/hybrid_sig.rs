@@ -363,22 +363,22 @@ mod tests {
         // Wire round-trip for verifying key.
         let vk_bytes = vk.to_bytes();
         assert_eq!(vk_bytes.len(), HYBRID_SIG_PK_LEN);
-        let vk_rt = HybridVerifyingKey::from_bytes(&vk_bytes).expect("vk round-trip");
+        let vk_rt = crate::ok(HybridVerifyingKey::from_bytes(&vk_bytes), "vk round-trip");
         assert_eq!(&vk_rt, vk);
 
         let msg = b"blaze transparency log signed tree head v1";
         let ctx = b"blaze-tlog-sth";
-        let sig_det = sk.sign_deterministic(msg, ctx).expect("det sign");
+        let sig_det = crate::ok(sk.sign_deterministic(msg, ctx), "det sign");
         assert_eq!(sig_det.as_bytes().len(), HYBRID_SIG_LEN);
         assert_eq!(vk_rt.verify(msg, ctx, &sig_det), Ok(()));
 
         // Hedged signing differs in bytes yet verifies identically.
-        let sig_hedged = sk.sign(msg, ctx, &[0x77u8; 32]).expect("hedged sign");
+        let sig_hedged = crate::ok(sk.sign(msg, ctx, &[0x77u8; 32]), "hedged sign");
         assert_ne!(sig_hedged, sig_det);
         assert_eq!(vk_rt.verify(msg, ctx, &sig_hedged), Ok(()));
 
         // Signature wire round-trip.
-        let sig_rt = HybridSignature::from_bytes(sig_det.as_bytes()).expect("sig round-trip");
+        let sig_rt = crate::ok(HybridSignature::from_bytes(sig_det.as_bytes()), "sig round-trip");
         assert_eq!(vk_rt.verify(msg, ctx, &sig_rt), Ok(()));
 
         // Wrong message or wrong context fails loudly.
@@ -401,19 +401,19 @@ mod tests {
 
         let msg = b"actor capability token payload";
         let ctx = b"actor-cap-token";
-        let sig_a = sk_a.sign_deterministic(msg, ctx).expect("sign a");
-        let sig_b = sk_b.sign_deterministic(msg, ctx).expect("sign b");
+        let sig_a = crate::ok(sk_a.sign_deterministic(msg, ctx), "sign a");
+        let sig_b = crate::ok(sk_b.sign_deterministic(msg, ctx), "sign b");
 
         // 1) Valid ML-DSA-65 + tampered Ed25519 -> Ed25519Invalid.
         let mut bad_ed = *sig_a.as_bytes();
         bad_ed[0] ^= 0x01;
-        let bad_ed_sig = HybridSignature::from_bytes(&bad_ed).expect("len");
+        let bad_ed_sig = crate::ok(HybridSignature::from_bytes(&bad_ed), "len");
         assert_eq!(vk_a.verify(msg, ctx, &bad_ed_sig), Err(HybridSigError::Ed25519Invalid));
 
         // 2) Valid Ed25519 + tampered ML-DSA-65 -> MlDsa(VerificationFailed).
         let mut bad_pq = *sig_a.as_bytes();
         bad_pq[ED25519_SIG_LEN] ^= 0x01;
-        let bad_pq_sig = HybridSignature::from_bytes(&bad_pq).expect("len");
+        let bad_pq_sig = crate::ok(HybridSignature::from_bytes(&bad_pq), "len");
         assert_eq!(
             vk_a.verify(msg, ctx, &bad_pq_sig),
             Err(HybridSigError::MlDsa(MlDsaError::VerificationFailed))
@@ -421,7 +421,7 @@ mod tests {
 
         // 3) Cross-component splice: Ed25519 half from A + ML-DSA-65 half from B -> rejected.
         let spliced_ab =
-            HybridSignature::from_parts(&sig_a.ed25519_bytes(), &sig_b.mldsa65().expect("pq b"));
+            HybridSignature::from_parts(&sig_a.ed25519_bytes(), &crate::ok(sig_b.mldsa65(), "pq b"));
         assert_eq!(
             vk_a.verify(msg, ctx, &spliced_ab),
             Err(HybridSigError::MlDsa(MlDsaError::VerificationFailed))
@@ -436,10 +436,10 @@ mod tests {
         // substituted into a hybrid signature (FIPS 204 domain separation).
         let (_pq_pk, pq_sk) = ml_dsa_65_keygen(&[0xc3u8; 32]);
         let sk_c = HybridSigningKey::from_seeds(&[0xd4u8; 32], &[0xc3u8; 32]);
-        let sig_c = sk_c.sign_deterministic(msg, ctx).expect("sign c");
+        let sig_c = crate::ok(sk_c.sign_deterministic(msg, ctx), "sign c");
         let transcript_c = hybrid_sig_transcript(sk_c.verifying_key(), ctx, msg);
         let raw_pq_sig =
-            ml_dsa_65_sign(&pq_sk, &transcript_c, b"", &[0u8; 32]).expect("raw pq sign");
+            crate::ok(ml_dsa_65_sign(&pq_sk, &transcript_c, b"", &[0u8; 32]), "raw pq sign");
         let domain_stripped = HybridSignature::from_parts(&sig_c.ed25519_bytes(), &raw_pq_sig);
         assert_eq!(
             sk_c.verifying_key().verify(msg, ctx, &domain_stripped),

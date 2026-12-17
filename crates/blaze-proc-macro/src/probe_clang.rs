@@ -1820,6 +1820,7 @@ fn path_utf8<'a>(path: &Path, shared: SharedAlloc<'static>, alloc: Alloc<'a>) ->
 
 #[cfg(test)]
 mod tests {
+    use crate::TestValue as _;
     #[cfg(target_os = "linux")]
     use std::path::Path;
     #[cfg(target_os = "linux")]
@@ -1851,9 +1852,9 @@ mod tests {
     fn hermetic_clang_probe_matches_linux_arm64_corpus_and_answers_novel_flags() {
         assert!(cfg!(all(target_os = "linux", target_arch = "aarch64")), "differential test requires Linux ARM64");
         let host = "aarch64-unknown-linux-gnu";
-        let home = std::env::var("HOME").expect("HOME must be set");
+        let home = std::env::var("HOME").required("HOME must be set");
         let alloc = blaze_own::testing::heap().alloc();
-        let pin = clang_pin(CLANG_JSON, host).expect("linux arm64 pin");
+        let pin = clang_pin(CLANG_JSON, host).required("linux arm64 pin");
         let mut pin_hex = [0; 64];
         let pin_hex = blaze_hex::encode_array_str(&pin.sha256, &mut pin_hex);
         let shelf = Path::new(&home).join(crate::native_setting::SHELF_DIR).join(pin_hex);
@@ -1861,9 +1862,9 @@ mod tests {
         let work_name = format!("blaze-cprobe-diff-{}", std::process::id());
         let work_parent = std::env::temp_dir();
         let work = work_parent.join(&work_name);
-        let (_, shelf_cap) = crate::record::native_world(&shelf).expect("shelf world");
-        let (work_io, work_parent_cap) = crate::record::native_world(&work_parent).expect("work world");
-        let elf_rec_rel = bstd::path::Path::new(&format!("{work_name}/elf-inodes-v1")).expect("elf rec rel");
+        let (_, shelf_cap) = crate::record::native_world(&shelf).required("shelf world");
+        let (work_io, work_parent_cap) = crate::record::native_world(&work_parent).required("work world");
+        let elf_rec_rel = bstd::path::Path::new(&format!("{work_name}/elf-inodes-v1")).required("elf rec rel");
         let elf_rec_cap = work_parent_cap.subdir(&elf_rec_rel);
         let answerer = HermeticClangProbe::from_shelf_dir(
             work_io,
@@ -1878,12 +1879,12 @@ mod tests {
             blaze_own::testing::heap().shared(),
             alloc,
         )
-        .expect("open hermetic probe");
+        .required("open hermetic probe");
         let store = Arc::new(MemCProbeStore::new_in(blaze_own::testing::heap().shared()));
         let cache = CacheAdapter(store.as_ref());
 
         let raw_json = blaze_pins::CLANG_ANSWERS_JSON;
-        let table = Table::parse(raw_json.as_bytes(), alloc).expect("table parses");
+        let table = Table::parse(raw_json.as_bytes(), alloc).required("table parses");
         let flag_src: &[u8] = b"int main(void) { return 0; }";
         let flag_sha = blaze_sha256::digest(flag_src);
         let mut flag_hex = [0; 64];
@@ -1944,8 +1945,8 @@ mod tests {
             let resolved = resolve(&answerer, &cache, &pin.sha256, &sp, file_dig, &mut file_bytes, alloc)
                 .unwrap_or_else(|e| panic!("hermetic probe failed for {:?}: {e}", row.args));
 
-            let raw_cached = store.get(&resolved.key, alloc).expect("read cache").expect("cached");
-            let canonical = c_tasks_probe::decode_answer(raw_cached.as_slice(), alloc).expect("decode");
+            let raw_cached = store.get(&resolved.key, alloc).required("read cache").required("cached");
+            let canonical = c_tasks_probe::decode_answer(raw_cached.as_slice(), alloc).required("decode");
             assert_eq!(canonical.code, *code, "code mismatch for {:?}", row.args);
             // Legacy `pins/answers/clang.json` rows were captured with `argv[0] = clang-23`;
             // live hermetic probes pass the requested compiler spelling (`cc`, `c++`, etc.) as
@@ -1970,7 +1971,7 @@ mod tests {
             }
 
             let empty_sdk = blaze_build_script::facts::sdk_id_digest("");
-            let aid = answerer.id(alloc).expect("answerer id");
+            let aid = answerer.id(alloc).required("answerer id");
             let subject = with alloc = alloc { cc_probe_subject(&aid, &pin.sha256, &empty_sdk, &resolved.key) };
             assert_eq!(
                 parse_cc_probe_subject(subject.as_str()),
@@ -2005,7 +2006,7 @@ mod tests {
             let dig = |rel: &str| (rel == "1detect_compiler_family.c").then_some(marker_sha);
             let mut bytes = |rel: &str| (rel == "1detect_compiler_family.c").then_some(marker_src);
             let res = resolve(&answerer, &cache, &pin.sha256, &sp_marker, dig, &mut bytes, alloc)
-                .expect("marker family probe");
+                .required("marker family probe");
             assert_eq!(res.answered.code, 0);
             assert!(
                 res.answered.stdout.as_str().lines().any(|line| line == "clang-23: marker"),
@@ -2099,10 +2100,10 @@ mod tests {
         let sp_a = Spawn { program: "cc", args: &args_a, env: &[], out_dir: "/out", sdk: "", mount: "/package", sdk_id: "", stdin: &[] };
         let sp_b = Spawn { program: "cc", args: &args_b, env: &[], out_dir: "/out", sdk: "", mount: "/package", sdk_id: "", stdin: &[] };
 
-        let res_a = resolve(&StubAnswerer, &cache, &pin, &sp_a, dig, &mut bytes, alloc).expect("probe A");
-        let res_b = resolve(&StubAnswerer, &cache, &pin, &sp_b, dig, &mut bytes, alloc).expect("probe B");
+        let res_a = resolve(&StubAnswerer, &cache, &pin, &sp_a, dig, &mut bytes, alloc).required("probe A");
+        let res_b = resolve(&StubAnswerer, &cache, &pin, &sp_b, dig, &mut bytes, alloc).required("probe B");
         let sdk_a = blaze_build_script::facts::sdk_id_digest("macos-sdk-15.2");
-        let stub_id = StubAnswerer.id(alloc).expect("stub id");
+        let stub_id = StubAnswerer.id(alloc).required("stub id");
         let subj_a = cc_probe_subject(&stub_id, &pin, &sdk_a, &res_a.key);
         let subj_b = cc_probe_subject(&stub_id, &pin, &sdk_a, &res_b.key);
 
@@ -2171,32 +2172,32 @@ mod tests {
         // shelf binary.
         let empty_home = std::env::temp_dir().join(format!("blaze-cprobe-empty-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&empty_home);
-        let (tmp_io, tmp_dir) = crate::record::native_world(&std::env::temp_dir()).expect("tmp world");
+        let (tmp_io, tmp_dir) = crate::record::native_world(&std::env::temp_dir()).required("tmp world");
         let _ = &tmp_dir;
-        let tmp_fs = tmp_io.fs().expect("tmp fs");
-        let tmp_cx = tmp_io.cx(super::Duration::from_secs(5), bstd::mem::TASK_FRAME).expect("tmp cx");
+        let tmp_fs = tmp_io.fs().required("tmp fs");
+        let tmp_cx = tmp_io.cx(super::Duration::from_secs(5), bstd::mem::TASK_FRAME).required("tmp cx");
         let unsupported = open_command_c_probes_in(&tmp_cx, &tmp_fs, &empty_home.to_string_lossy(), "riscv64-unknown-linux-gnu", None, blaze_own::testing::heap().shared(), alloc);
         assert!(matches!(unsupported, CProbeSetting::Unavailable(_)), "unsupported host must return Unavailable");
         // Opening a native world over a non-directory file must fail loudly (ENOTDIR), while a
         // not-yet-created directory is allowed (matching `blaze-core` lazy folder creation on a
         // fresh `$HOME`) and refuses `lock_exclusive` until the directory exists.
         let not_a_dir = std::env::temp_dir().join(format!("blaze-cprobe-notdir-{}", std::process::id()));
-        std::fs::write(&not_a_dir, b"file").expect("write non-dir file");
+        std::fs::write(&not_a_dir, b"file").required("write non-dir file");
         assert!(crate::record::native_world(&not_a_dir).is_err(), "native_world over regular file must fail");
         let _ = std::fs::remove_file(&not_a_dir);
-        let (lazy_io, lazy_dir) = crate::record::native_world(&empty_home).expect("native_world over not-yet-created root");
-        let lazy_cx = lazy_io.cx(super::Duration::from_secs(5), bstd::mem::TASK_FRAME).expect("lazy cx");
-        let lazy_lock_path = bstd::path::Path::new("sub/.repair.lock").expect("lazy lock path");
+        let (lazy_io, lazy_dir) = crate::record::native_world(&empty_home).required("native_world over not-yet-created root");
+        let lazy_cx = lazy_io.cx(super::Duration::from_secs(5), bstd::mem::TASK_FRAME).required("lazy cx");
+        let lazy_lock_path = bstd::path::Path::new("sub/.repair.lock").required("lazy lock path");
         assert!(
             lazy_dir.lock_exclusive(&lazy_cx, &lazy_lock_path).is_err(),
             "lock_exclusive must fail with ENOENT while root directory does not exist"
         );
-        std::fs::create_dir_all(&empty_home).expect("create empty home");
-        let lazy_held = lazy_dir.lock_exclusive(&lazy_cx, &lazy_lock_path).expect("lock_exclusive after root created");
-        lazy_held.unlock(&lazy_cx).expect("unlock lazy lock");
+        std::fs::create_dir_all(&empty_home).required("create empty home");
+        let lazy_held = lazy_dir.lock_exclusive(&lazy_cx, &lazy_lock_path).required("lock_exclusive after root created");
+        lazy_held.unlock(&lazy_cx).required("unlock lazy lock");
         let _ = std::fs::remove_dir_all(&empty_home);
         let mkdir_all = |p: &std::path::Path| std::fs::create_dir_all(p);
-        mkdir_all(&empty_home).expect("recreate clean empty home");
+        mkdir_all(&empty_home).required("recreate clean empty home");
         #[cfg(target_os = "linux")]
         {
             let x64_ready = open_command_c_probes_in(&tmp_cx, &tmp_fs, &empty_home.to_string_lossy(), "x86_64-unknown-linux-gnu", None, blaze_own::testing::heap().shared(), alloc);
@@ -2208,7 +2209,7 @@ mod tests {
             // Verify `open_command_c_probes` opens `DirStore::build_scripts` at `.blaze` so
             // records land at `.blaze/build-script/records/c-probe/<64-hex>` (matching `sweep.rs`).
             let sample_key = blaze_build_script::c_tasks_probe::ProbeKey(blaze_ids::ContentId([0xab; 32]));
-            missing_probes.records.put(&sample_key, b"sample-record").expect("put sample c-probe");
+            missing_probes.records.put(&sample_key, b"sample-record").required("put sample c-probe");
             let expected_path = empty_home
                 .join(blaze_paths::home::BUILD_SCRIPT)
                 .join("records/c-probe")
@@ -2233,8 +2234,8 @@ mod tests {
                 &empty_home.to_string_lossy(),
                 "aarch64-unknown-linux-gnu",
             )
-            .expect("resolve aarch64 shelf path");
-            mkdir_all(Path::new(&partial_shelf.dir)).expect("create empty shelf dir");
+            .required("resolve aarch64 shelf path");
+            mkdir_all(Path::new(&partial_shelf.dir)).required("create empty shelf dir");
             let partial_err = resolve(&*missing_probes.answerer, &cache, &missing_probes.clang_sha256, &sp_a, dig, &mut bytes, alloc)
                 .expect_err("empty shelf dir without clang-23 must fail loudly");
             assert!(
@@ -2256,8 +2257,8 @@ mod tests {
         {
             let pin_name = format!("blaze-cprobe-sealed-{}.bin", std::process::id());
             let pin_file = std::env::temp_dir().join(&pin_name);
-            let pin_rel = bstd::path::Path::new(&pin_name).expect("pin rel");
-            std::fs::write(&pin_file, b"original-verified-bytes").expect("write original");
+            let pin_rel = bstd::path::Path::new(&pin_name).required("pin rel");
+            std::fs::write(&pin_file, b"original-verified-bytes").required("write original");
             let mut hashed = blaze_sha256::Sha256::new();
             let vex = bstd::procs::hermetic::VerifiedExec::open_and_seal(
                 &tmp_cx,
@@ -2265,19 +2266,19 @@ mod tests {
                 &pin_rel,
                 |chunk| { hashed.update(chunk); },
             )
-            .expect("open_and_seal VerifiedExec");
+            .required("open_and_seal VerifiedExec");
             assert_eq!(hashed.finish(), blaze_sha256::digest(b"original-verified-bytes"));
             // In-place write AND atomic path replacement on disk cannot alter the sealed memfd.
             {
                 use std::io::Write as _;
-                let mut f = std::fs::OpenOptions::new().write(true).open(&pin_file).expect("open in-place");
-                f.write_all(b"tampered-in-place!").expect("write in-place");
+                let mut f = std::fs::OpenOptions::new().write(true).open(&pin_file).required("open in-place");
+                f.write_all(b"tampered-in-place!").required("write in-place");
             }
             let replacement = std::env::temp_dir().join(format!("blaze-cprobe-sealed-{}.new", std::process::id()));
-            std::fs::write(&replacement, b"tampered-replacement-bytes").expect("write replacement");
-            std::fs::rename(&replacement, &pin_file).expect("atomic replace");
+            std::fs::write(&replacement, b"tampered-replacement-bytes").required("write replacement");
+            std::fs::rename(&replacement, &pin_file).required("atomic replace");
             let mut seen = std::vec::Vec::new();
-            vex.stream_chunks(&tmp_cx, |chunk| seen.extend_from_slice(chunk)).expect("stream sealed memfd");
+            vex.stream_chunks(&tmp_cx, |chunk| seen.extend_from_slice(chunk)).required("stream sealed memfd");
             assert_eq!(seen.as_slice(), b"original-verified-bytes");
             // Direct write against the sealed memfd is refused by the kernel (`F_SEAL_WRITE`).
             assert!(vex.try_write_for_test(b"evil").is_err(), "sealed memfd must reject writes");
@@ -2303,7 +2304,7 @@ mod tests {
         };
         let spec_roots_arr = [super::Root { name: "out", kind: super::RootKind::Output }];
         let spec_mounts_arr = [super::Mount { spelling: b"/tmp/out", root: super::RootId(0) }];
-        let spec_roots = super::Roots::new(&spec_roots_arr).expect("spec roots");
+        let spec_roots = super::Roots::new(&spec_roots_arr).required("spec roots");
         let make_spec = |env: &[(&str, &str)], clock: super::ClockSpec| -> Result<(), super::Fault> {
             super::HermeticSpec::new(super::HermeticOpts {
                 program: super::Program::Stored { name: "clang-23", digest: super::Digest([1; 32]), path: "/tmp/out/clang" },
@@ -2384,18 +2385,18 @@ mod tests {
             let lock_outside = std::env::temp_dir().join(format!("blaze-cprobe-lockout-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&lock_root);
             let _ = std::fs::remove_dir_all(&lock_outside);
-            std::fs::create_dir_all(&lock_root).expect("lock root");
-            std::fs::create_dir_all(&lock_outside).expect("lock outside");
-            std::os::unix::fs::symlink(&lock_outside, lock_root.join("escape-dir")).expect("symlink dir");
-            std::os::unix::fs::symlink(lock_outside.join("escaped.lock"), lock_root.join("escape.lock")).expect("symlink leaf");
-            let (lock_io, lock_dir) = crate::record::native_world(&lock_root).expect("lock world");
-            let lock_cx = lock_io.cx(super::Duration::from_secs(5), bstd::mem::TASK_FRAME).expect("lock cx");
-            let sym_dir_path = bstd::path::Path::new("escape-dir/.repair.lock").expect("sym dir path");
+            std::fs::create_dir_all(&lock_root).required("lock root");
+            std::fs::create_dir_all(&lock_outside).required("lock outside");
+            std::os::unix::fs::symlink(&lock_outside, lock_root.join("escape-dir")).required("symlink dir");
+            std::os::unix::fs::symlink(lock_outside.join("escaped.lock"), lock_root.join("escape.lock")).required("symlink leaf");
+            let (lock_io, lock_dir) = crate::record::native_world(&lock_root).required("lock world");
+            let lock_cx = lock_io.cx(super::Duration::from_secs(5), bstd::mem::TASK_FRAME).required("lock cx");
+            let sym_dir_path = bstd::path::Path::new("escape-dir/.repair.lock").required("sym dir path");
             assert!(
                 lock_dir.lock_exclusive(&lock_cx, &sym_dir_path).is_err(),
                 "native lock_exclusive must refuse symlink intermediate directory"
             );
-            let sym_leaf_path = bstd::path::Path::new("escape.lock").expect("sym leaf path");
+            let sym_leaf_path = bstd::path::Path::new("escape.lock").required("sym leaf path");
             assert!(
                 lock_dir.lock_exclusive(&lock_cx, &sym_leaf_path).is_err(),
                 "native lock_exclusive must refuse symlink leaf lock file"
@@ -2404,24 +2405,24 @@ mod tests {
                 !lock_outside.join(".repair.lock").exists() && !lock_outside.join("escaped.lock").exists(),
                 "refused symlink locks must never create files outside native root"
             );
-            let ok_path = bstd::path::Path::new("sub/.repair.lock").expect("ok path");
-            let rec_path = bstd::path::Path::new("sub/rec").expect("rec path");
-            std::fs::create_dir_all(lock_root.join("sub")).expect("create sub");
-            std::fs::write(lock_root.join("sub/rec"), b"corrupt-on-old-inode").expect("write old inode record");
-            let held = lock_dir.lock_exclusive(&lock_cx, &ok_path).expect("legitimate lock beneath root");
+            let ok_path = bstd::path::Path::new("sub/.repair.lock").required("ok path");
+            let rec_path = bstd::path::Path::new("sub/rec").required("rec path");
+            std::fs::create_dir_all(lock_root.join("sub")).required("create sub");
+            std::fs::write(lock_root.join("sub/rec"), b"corrupt-on-old-inode").required("write old inode record");
+            let held = lock_dir.lock_exclusive(&lock_cx, &ok_path).required("legitimate lock beneath root");
 
             // Rename and replace the native world's root directory WHILE `held` is active:
             // protected read & publish through `held` must stay pinned to the exact opened root
             // directory inode holding the flock and NEVER touch the replacement tree.
             let moved_root = std::env::temp_dir().join(format!("blaze-cprobe-lockmoved-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&moved_root);
-            std::fs::rename(&lock_root, &moved_root).expect("rename lock root while locked");
-            std::fs::create_dir_all(lock_root.join("sub")).expect("recreate replacement lock root");
-            std::fs::write(lock_root.join("sub/rec"), b"sentinel-on-new-inode").expect("write new inode sentinel");
+            std::fs::rename(&lock_root, &moved_root).required("rename lock root while locked");
+            std::fs::create_dir_all(lock_root.join("sub")).required("recreate replacement lock root");
+            std::fs::write(lock_root.join("sub/rec"), b"sentinel-on-new-inode").required("write new inode sentinel");
 
             let seen = held
                 .read_bounded(&lock_cx, &rec_path, 4096, false, alloc)
-                .expect("read_bounded under held lock");
+                .required("read_bounded under held lock");
             let bstd::fs::BoundedRead::Whole(seen_bytes) = seen else {
                 panic!("expected Whole read from locked old inode");
             };
@@ -2431,26 +2432,26 @@ mod tests {
                 "locked read must stay on the locked inode rather than the replacement path"
             );
             held.publish_unsynced(&lock_cx, &rec_path, b"repaired-unsynced-on-old-inode")
-                .expect("publish_unsynced under held lock");
+                .required("publish_unsynced under held lock");
             held.publish_synced(&lock_cx, &rec_path, b"repaired-on-old-inode")
-                .expect("publish_synced under held lock");
+                .required("publish_synced under held lock");
             assert_eq!(
-                std::fs::read(moved_root.join("sub/rec")).expect("read old inode"),
+                std::fs::read(moved_root.join("sub/rec")).required("read old inode"),
                 b"repaired-on-old-inode",
                 "locked publish must update the locked inode"
             );
             assert_eq!(
-                std::fs::read(lock_root.join("sub/rec")).expect("read replacement inode"),
+                std::fs::read(lock_root.join("sub/rec")).required("read replacement inode"),
                 b"sentinel-on-new-inode",
                 "locked publish must never modify the replacement root directory"
             );
-            held.unlock(&lock_cx).expect("unlock legitimate lock");
+            held.unlock(&lock_cx).required("unlock legitimate lock");
 
             // Any subsequent lock attempt on the stale world must also refuse after root replacement.
             let replaced_err = lock_dir
                 .lock_exclusive(&lock_cx, &ok_path)
                 .err()
-                .expect("lock_exclusive must refuse after root directory replacement");
+                .required("lock_exclusive must refuse after root directory replacement");
             assert!(
                 std::format!("{replaced_err}").contains("replaced"),
                 "unexpected replaced-root lock error: {replaced_err}"
@@ -2494,27 +2495,27 @@ mod tests {
                 ),
                 shared: blaze_own::testing::heap().shared(),
             });
-            let clock = tmp_io.need_clock().expect("clock");
+            let clock = tmp_io.need_clock().required("clock");
             let (entered_tx, entered_rx) = std::sync::mpsc::channel();
             let (release_tx, release_rx) = std::sync::mpsc::channel();
             let holder = Arc::clone(&dummy);
             let holder_io = tmp_io.clone();
             let handle = std::thread::spawn(move || {
-                let holder_cx = holder_io.cx(super::Duration::from_secs(5), bstd::mem::TASK_FRAME).expect("holder cx");
+                let holder_cx = holder_io.cx(super::Duration::from_secs(5), bstd::mem::TASK_FRAME).required("holder cx");
                 let _ = holder.verify_flight.ask(&holder_cx, (), |_vcx| {
                     let _ = entered_tx.send(());
                     let _ = release_rx.recv();
                     Err(blaze_own::Arc::from_str_in("simulated holder failure", blaze_own::testing::heap().shared()))
                 });
             });
-            entered_rx.recv().expect("holder entered flight compute");
+            entered_rx.recv().required("holder entered flight compute");
             let began = clock.now();
             let Err(err) = dummy.ensure_verified(None, &clock, began, alloc) else {
                 panic!("must time out waiting on single-flight verification");
             };
             assert!(err.as_str().contains("timed out"), "unexpected error: {err}");
             let _ = release_tx.send(());
-            handle.join().expect("holder thread finished");
+            handle.join().required("holder thread finished");
 
             // Structural segment rendering preserves literal `$OUT_DIR`, expands real `Segment::OutDir`,
             // and explicitly refuses `Segment::SdkRoot` when no SDK is configured.
@@ -2526,9 +2527,9 @@ mod tests {
             ];
             let unbound_sdk_segs = [super::Segment::SdkRoot];
             {
-                let rendered_lit = super::render_segments(&lit_segs, "/tmp/task-1", None, &[]).expect("lit");
+                let rendered_lit = super::render_segments(&lit_segs, "/tmp/task-1", None, &[]).required("lit");
                 assert_eq!(rendered_lit.0.as_str(), "-DROOT=\"$OUT_DIR\"");
-                let rendered_real = super::render_segments(&real_segs, "/tmp/task-1", None, &[]).expect("real");
+                let rendered_real = super::render_segments(&real_segs, "/tmp/task-1", None, &[]).required("real");
                 assert_eq!(rendered_real.0.as_str(), "-DROOT=\"/tmp/task-1\"");
                 assert!(
                     super::render_segments(&unbound_sdk_segs, "/tmp/task-1", None, &[]).is_err(),
@@ -2629,7 +2630,7 @@ mod tests {
                 "relative RPATH/RUNPATH component must be refused"
             );
             let n = bstd::procs::hermetic::validate_rpath_entry(b"$ORIGIN/../lib", b"/", b"lib", b"aarch64", &mut rbuf)
-                .expect("memfd $ORIGIN entry");
+                .required("memfd $ORIGIN entry");
             assert_eq!(&rbuf[..n], b"//../lib/");
         }
         assert!(super::is_stream_overflow_error("c-probe stream limit exceeded: Stdout exceeded 1048576 bytes"));
@@ -2638,7 +2639,7 @@ mod tests {
             norm.as_str(),
             "clang: cc\nclang-23: user-produced-stdout\nInstalledDir: $CLANG_SHELF/bin\nreal=$IN0.c dir=$OUT_DIR lit=$$OUT_DIR lit2=$$IN0.c\n"
         );
-        let canon = c_tasks_probe::canonicalize(stub_id, &pin, &sp_a, dig, alloc).expect("canon");
+        let canon = c_tasks_probe::canonicalize(stub_id, &pin, &sp_a, dig, alloc).required("canon");
         let restored = canon.unspell(norm.as_str(), &sp_a, alloc);
         assert_eq!(
             restored.as_str(),
@@ -2649,17 +2650,17 @@ mod tests {
         // `TaskDirGuard::cleanup` removes entries and reports success on the result-bearing path.
         let col_root = std::env::temp_dir().join(format!("blaze-cprobe-col-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&col_root);
-        std::fs::create_dir_all(&col_root).expect("col root");
-        let (col_io, col_dir) = crate::record::native_world(&col_root).expect("col world");
-        let col_clock = col_io.need_clock().expect("col clock");
-        let col_cx = col_io.cx(super::Duration::from_secs(5), bstd::mem::TASK_FRAME).expect("col cx");
-        let (n1, rel1, d1) = super::make_unique_task_dir(&col_dir, &col_clock, &col_cx).expect("dir 1");
-        let (n2, rel2, _) = super::make_unique_task_dir(&col_dir, &col_clock, &col_cx).expect("dir 2");
+        std::fs::create_dir_all(&col_root).required("col root");
+        let (col_io, col_dir) = crate::record::native_world(&col_root).required("col world");
+        let col_clock = col_io.need_clock().required("col clock");
+        let col_cx = col_io.cx(super::Duration::from_secs(5), bstd::mem::TASK_FRAME).required("col cx");
+        let (n1, rel1, d1) = super::make_unique_task_dir(&col_dir, &col_clock, &col_cx).required("dir 1");
+        let (n2, rel2, _) = super::make_unique_task_dir(&col_dir, &col_clock, &col_cx).required("dir 2");
         assert_ne!(n1.0.as_str(), n2.0.as_str());
-        let f_rel = bstd::path::Path::new("tmp.c").expect("tmp.c");
-        d1.publish(&col_cx, &f_rel, bstd::fs::Content::bytes(b"int x;"), bstd::fs::Durable::No).expect("write tmp.c");
+        let f_rel = bstd::path::Path::new("tmp.c").required("tmp.c");
+        d1.publish(&col_cx, &f_rel, bstd::fs::Content::bytes(b"int x;"), bstd::fs::Durable::No).required("write tmp.c");
         let guard1 = super::TaskDirGuard { io: &col_io, work_root: &col_dir, task_rel: rel1, cleaned: false };
-        guard1.cleanup(&col_cx, alloc).expect("explicit cleanup succeeds");
+        guard1.cleanup(&col_cx, alloc).required("explicit cleanup succeeds");
         let _ = col_dir.remove_dir(&col_cx, &rel2, bstd::fs::Durable::No);
         let _ = std::fs::remove_dir_all(&col_root);
     }
@@ -2695,7 +2696,7 @@ mod tests {
                 (other_flags, 0, b"libz.so.1", b"/usr/lib/wrong-arch/libz.so.1"),
             ];
             let str_base = 48 + entries.len() * 24;
-            let field = |n: usize| u32::try_from(n).expect("cache field fits u32");
+            let field = |n: usize| u32::try_from(n).required("cache field fits u32");
             let mut strings = std::vec::Vec::new();
             let mut offsets = std::vec::Vec::new();
             for &(flags, hwcap, key, val) in entries {
@@ -2760,7 +2761,7 @@ mod tests {
                     found.push(path.to_vec());
                     Ok(true)
                 })
-                .expect("ranked cache parse");
+                .required("ranked cache parse");
                 assert!(ok);
                 assert_eq!(found, std::vec![want.to_vec()]);
             }
@@ -2772,7 +2773,7 @@ mod tests {
                 tried.push(path.to_vec());
                 Ok(path == b"/usr/lib/fallback/libz.so.1")
             })
-            .expect("fallthrough parse");
+            .required("fallthrough parse");
             assert!(ok_fall);
             assert_eq!(
                 tried,
@@ -2832,7 +2833,7 @@ mod tests {
             b"x86_64",
             &mut exp_buf,
         )
-        .expect("standard glibc tokens must expand");
+        .required("standard glibc tokens must expand");
         assert_eq!(&exp_buf[..n], b"/opt/tool/bin/../lib64/x86_64/");
         let n2 = bstd::procs::hermetic::expand_rpath_tokens(
             b"${ORIGIN}/${LIB}/$PLATFORM",
@@ -2841,7 +2842,7 @@ mod tests {
             b"aarch64",
             &mut exp_buf,
         )
-        .expect("braced glibc tokens must expand");
+        .required("braced glibc tokens must expand");
         assert_eq!(&exp_buf[..n2], b"/opt/tool/bin/lib/aarch64-linux-gnu/aarch64/");
         assert!(
             bstd::procs::hermetic::expand_rpath_tokens(b"$ORIGIN/$UNKNOWN", b"/opt/bin", b"lib", b"aarch64", &mut exp_buf).is_err(),
@@ -3034,7 +3035,7 @@ mod tests {
     #[test]
     fn reaper_core_dst_survives_overflow_spawn_failures_and_wedged_mounts() {
         run_reaper_core_dst(bstd::procs::hermetic::ReaperPlant::None)
-            .expect("ReaperCore DST must reap all non-wedged drivers without blocking caller");
+            .required("ReaperCore DST must reap all non-wedged drivers without blocking caller");
     }
 
     #[cfg(target_os = "linux")]
@@ -3229,7 +3230,7 @@ mod tests {
     #[test]
     fn standby_reaper_pool_dst_survives_interleavings_and_spawn_failures() {
         let reaped = run_standby_reaper_dst(bstd::procs::hermetic::StandbyReaperPlant::None)
-            .expect("StandbyReaperCore DST must satisfy backlog, non-stranding, and quiescence invariants");
+            .required("StandbyReaperCore DST must satisfy backlog, non-stranding, and quiescence invariants");
         assert!(reaped > 0, "expected retired items across 100 seeds");
     }
 
@@ -3588,7 +3589,7 @@ mod tests {
     #[test]
     fn locked_io_handshake_decrements_in_flight_before_publish_and_catches_planted_order() {
         run_locked_io_handshake_dst(bstd::procs::hermetic::LockedIoPlant::None)
-            .expect("normal LockedIoHandshake must decrement in_flight before publishing completion");
+            .required("normal LockedIoHandshake must decrement in_flight before publishing completion");
         let err = run_locked_io_handshake_dst(bstd::procs::hermetic::LockedIoPlant::PublishBeforeDecrement)
             .expect_err("planted PublishBeforeDecrement must be caught immediately");
         assert!(err.contains("in_flight > 0"), "unexpected error: {err}");
@@ -3598,9 +3599,9 @@ mod tests {
     #[test]
     fn lock_runtime_dst_survives_races_cap_overflow_and_spawn_failures() {
         let trace_a = run_lock_runtime_dst(bstd::procs::hermetic::LockPlant::None)
-            .expect("deterministic LockRuntime DST must never drop on caller, leak slots, or skip unlock");
+            .required("deterministic LockRuntime DST must never drop on caller, leak slots, or skip unlock");
         let trace_b = run_lock_runtime_dst(bstd::procs::hermetic::LockPlant::None)
-            .expect("deterministic LockRuntime DST second run must also pass");
+            .required("deterministic LockRuntime DST second run must also pass");
         assert_eq!(trace_a, trace_b, "deterministic LockRuntime DST must replay identical traces across runs");
     }
 
@@ -3623,11 +3624,11 @@ mod tests {
     #[test]
     fn x86_64_linux_clang_pin_and_shelf_program_are_present() {
         let pin = super::toolchain::clang_pin(super::CLANG_JSON, "x86_64-unknown-linux-gnu")
-            .expect("x86_64-unknown-linux-gnu must be pinned in pins/clang.json");
+            .required("x86_64-unknown-linux-gnu must be pinned in pins/clang.json");
         assert_eq!(pin.name, "LLVM-23.1.4-Linux-X64.tar.xz");
         assert_eq!(pin.size, 2_017_061_664);
         let prog = super::shelf_pins::shelf_program(super::CLANG_JSON, "x86_64-unknown-linux-gnu", "clang-23")
-            .expect("x86_64-unknown-linux-gnu clang-23 shelf_program must be pinned");
+            .required("x86_64-unknown-linux-gnu clang-23 shelf_program must be pinned");
         assert_eq!(prog.shelf_path, "bin/clang-23");
     }
 
@@ -3702,11 +3703,11 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
         let rec_root = std::env::temp_dir().join(format!("blaze-cprobe-elfrec-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&rec_root);
-        std::fs::create_dir_all(&rec_root).expect("create rec_root");
-        let (io, rec_root_cap) = crate::record::native_world(&rec_root).expect("rec native world");
-        let rec_rel = bstd::path::Path::new(bstd::procs::hermetic::ELF_INODE_RECORD_SUBDIR).expect("rec rel");
+        std::fs::create_dir_all(&rec_root).required("create rec_root");
+        let (io, rec_root_cap) = crate::record::native_world(&rec_root).required("rec native world");
+        let rec_rel = bstd::path::Path::new(bstd::procs::hermetic::ELF_INODE_RECORD_SUBDIR).required("rec rel");
         let rec_dir = rec_root_cap.subdir(&rec_rel);
-        let cx = io.cx(super::Duration::from_secs(30), bstd::mem::TASK_FRAME).expect("cx");
+        let cx = io.cx(super::Duration::from_secs(30), bstd::mem::TASK_FRAME).required("cx");
 
         // 1. Real ELF binary (prefer unpacked clang-23 shelf binary if present, else current test exe).
         let host = if cfg!(target_arch = "aarch64") {
@@ -3714,7 +3715,7 @@ mod tests {
         } else {
             "x86_64-unknown-linux-gnu"
         };
-        let mut target_exe = std::env::current_exe().expect("current_exe");
+        let mut target_exe = std::env::current_exe().required("current_exe");
         let mut is_clang = false;
         if let (Ok(home), Ok(pin)) = (std::env::var("HOME"), clang_pin(CLANG_JSON, host)) {
             let mut pin_hex = [0; 64];
@@ -3728,18 +3729,18 @@ mod tests {
                 is_clang = true;
             }
         }
-        let target_str = target_exe.to_str().expect("utf8 target exe");
+        let target_str = target_exe.to_str().required("utf8 target exe");
 
         let mut cold_bytes = std::vec::Vec::new();
         let cold_t0 = std::time::Instant::now();
         let cold_ok = bstd::procs::hermetic::feed_nix_runtime_closure(&cx, target_str, alloc, &mut |chunk| {
             cold_bytes.extend_from_slice(chunk);
         })
-        .expect("cold closure walk");
+        .required("cold closure walk");
         let cold_elapsed = cold_t0.elapsed();
         assert!(cold_ok, "expected ELF runtime closure for {target_str}");
 
-        let reader1 = bstd::procs::hermetic::RootReader::new(&cx).expect("root reader 1");
+        let reader1 = bstd::procs::hermetic::RootReader::new(&cx).required("root reader 1");
         let mut first_bytes = std::vec::Vec::new();
         let first_t0 = std::time::Instant::now();
         let first_ok = bstd::procs::hermetic::feed_nix_runtime_closure_with(
@@ -3752,7 +3753,7 @@ mod tests {
                 first_bytes.extend_from_slice(chunk);
             },
         )
-        .expect("first on-disk record write walk");
+        .required("first on-disk record write walk");
         let first_elapsed = first_t0.elapsed();
         assert!(first_ok);
         assert_eq!(cold_bytes, first_bytes, "cold walk and first on-disk record write must feed identical bytes");
@@ -3760,7 +3761,7 @@ mod tests {
         // Verify immutable on-disk records were written into `elf-inodes-v1`.
         let on_disk_dir = rec_root.join(bstd::procs::hermetic::ELF_INODE_RECORD_SUBDIR);
         let written_files: std::vec::Vec<_> = std::fs::read_dir(&on_disk_dir)
-            .expect("read elf-inodes-v1 dir")
+            .required("read elf-inodes-v1 dir")
             .filter_map(Result::ok)
             .map(|e| e.path())
             .filter(|p| p.is_file())
@@ -3771,16 +3772,16 @@ mod tests {
             written_files.len()
         );
         for f in &written_files {
-            let meta = std::fs::metadata(f).expect("record metadata");
+            let meta = std::fs::metadata(f).required("record metadata");
             assert!(
-                meta.len() <= u64::try_from(bstd::procs::hermetic::MAX_INODE_RECORD_BYTES).expect("record limit"),
+                meta.len() <= u64::try_from(bstd::procs::hermetic::MAX_INODE_RECORD_BYTES).required("record limit"),
                 "record {} exceeds MAX_INODE_RECORD_BYTES",
                 f.display()
             );
         }
 
         // Warm walk using a BRAND NEW RootReader (proves zero process-memory state is needed!).
-        let reader2 = bstd::procs::hermetic::RootReader::new(&cx).expect("fresh root reader 2");
+        let reader2 = bstd::procs::hermetic::RootReader::new(&cx).required("fresh root reader 2");
         let mut warm_bytes = std::vec::Vec::new();
         let warm_t0 = std::time::Instant::now();
         let warm_ok = bstd::procs::hermetic::feed_nix_runtime_closure_with(
@@ -3793,12 +3794,12 @@ mod tests {
                 warm_bytes.extend_from_slice(chunk);
             },
         )
-        .expect("warm page-cache walk");
+        .required("warm page-cache walk");
         let warm_elapsed = warm_t0.elapsed();
         assert!(warm_ok);
         assert_eq!(cold_bytes, warm_bytes, "warm page-cache hit must be 100% bit-for-bit identical to cold miss");
 
-        let cold_sid = HermeticClangProbe::strategy_id_for_clang(&cx, host, target_str, alloc).expect("cold sid");
+        let cold_sid = HermeticClangProbe::strategy_id_for_clang(&cx, host, target_str, alloc).required("cold sid");
         let warm_sid = HermeticClangProbe::strategy_id_for_clang_with(
             &reader2,
             Some(&rec_dir),
@@ -3807,16 +3808,16 @@ mod tests {
             target_str,
             alloc,
         )
-        .expect("warm sid");
+        .required("warm sid");
         assert_eq!(cold_sid, warm_sid, "strategy_id must be bit-for-bit identical on cold miss vs warm hit");
 
         // Corrupt on-disk records (bit flip, truncation, oversized) MUST fail loudly with typed
         // EBADMSG (`code: 74`) instead of silently falling back to live hashing (AGENTS.md Rule 3).
-        let orig0 = std::fs::read(&written_files[0]).expect("read record 0");
+        let orig0 = std::fs::read(&written_files[0]).required("read record 0");
         let mut corrupted = orig0.clone();
         let mid = corrupted.len() / 2;
         corrupted[mid] ^= 0xff;
-        std::fs::write(&written_files[0], &corrupted).expect("corrupt record 0");
+        std::fs::write(&written_files[0], &corrupted).required("corrupt record 0");
         let err_flip = bstd::procs::hermetic::feed_nix_runtime_closure_with(
             &reader2,
             Some(&rec_dir),
@@ -3830,7 +3831,7 @@ mod tests {
             matches!(err_flip, bstd::procs::hermetic::Fault::Host { code: 74, call } if call.contains("corrupt")),
             "expected EBADMSG corruption error on bit-flip, got {err_flip:?}"
         );
-        std::fs::write(&written_files[0], b"BZELFIN1").expect("truncate record 0");
+        std::fs::write(&written_files[0], b"BZELFIN1").required("truncate record 0");
         let err_trunc = bstd::procs::hermetic::feed_nix_runtime_closure_with(
             &reader2,
             Some(&rec_dir),
@@ -3848,7 +3849,7 @@ mod tests {
             &written_files[0],
             std::vec![0u8; bstd::procs::hermetic::MAX_INODE_RECORD_BYTES + 16],
         )
-        .expect("oversize record 0");
+        .required("oversize record 0");
         let err_big = bstd::procs::hermetic::feed_nix_runtime_closure_with(
             &reader2,
             Some(&rec_dir),
@@ -3863,7 +3864,7 @@ mod tests {
             "expected EBADMSG corruption error on oversized record, got {err_big:?}"
         );
         // Removing the corrupted file cleanly recomputes & republishes the exact same bytes.
-        std::fs::remove_file(&written_files[0]).expect("remove corrupt record 0");
+        std::fs::remove_file(&written_files[0]).required("remove corrupt record 0");
         let mut recovered_bytes = std::vec::Vec::new();
         let rec_ok = bstd::procs::hermetic::feed_nix_runtime_closure_with(
             &reader2,
@@ -3875,7 +3876,7 @@ mod tests {
                 recovered_bytes.extend_from_slice(chunk);
             },
         )
-        .expect("clean recompute after removing corrupt record");
+        .required("clean recompute after removing corrupt record");
         assert!(rec_ok);
         assert_eq!(cold_bytes, recovered_bytes, "recomputed closure after removing corrupt record must match cold");
 
@@ -3890,7 +3891,7 @@ mod tests {
                 let want = cold_bytes.clone();
                 std::thread::spawn(move || {
                     let a = blaze_own::testing::heap().alloc();
-                    let tcx = io_c.cx(super::Duration::from_secs(30), bstd::mem::TASK_FRAME).expect("tcx");
+                    let tcx = io_c.cx(super::Duration::from_secs(30), bstd::mem::TASK_FRAME).required("tcx");
                     for _ in 0..3 {
                         let mut got = std::vec::Vec::new();
                         let ok = bstd::procs::hermetic::feed_nix_runtime_closure_with(
@@ -3903,7 +3904,7 @@ mod tests {
                                 got.extend_from_slice(c);
                             },
                         )
-                        .expect("concurrent walk");
+                        .required("concurrent walk");
                         assert!(ok);
                         assert_eq!(got, want);
                     }
@@ -3911,7 +3912,7 @@ mod tests {
             })
             .collect();
         for h in handles {
-            h.join().expect("concurrent worker");
+            h.join().required("concurrent worker");
         }
         let conc_elapsed = conc_t0.elapsed();
         std::println!(
@@ -3935,7 +3936,7 @@ mod tests {
             buf[64..68].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
             buf[72..80].copy_from_slice(&0u64.to_le_bytes()); // p_offset
             buf[80..88].copy_from_slice(&0u64.to_le_bytes()); // p_vaddr
-            buf[96..104].copy_from_slice(&(128u64 + u64::try_from(payload.len()).expect("payload size")).to_le_bytes()); // p_filesz
+            buf[96..104].copy_from_slice(&(128u64 + u64::try_from(payload.len()).required("payload size")).to_le_bytes()); // p_filesz
             buf.extend_from_slice(payload);
             buf
         };
@@ -3946,8 +3947,8 @@ mod tests {
         };
         let tmp_dir = std::env::temp_dir().join(format!("blaze-cprobe-mut-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp_dir);
-        std::fs::create_dir_all(&tmp_dir).expect("create tmp_dir");
-        let tmp_dir_bytes = tmp_dir.to_str().expect("utf8 tmp_dir").as_bytes();
+        std::fs::create_dir_all(&tmp_dir).required("create tmp_dir");
+        let tmp_dir_bytes = tmp_dir.to_str().required("utf8 tmp_dir").as_bytes();
 
         let build_exe = || -> std::vec::Vec<u8> {
             let interp_off = 256u64;
@@ -3956,13 +3957,13 @@ mod tests {
             let soname = b"libblaze_mut_test.so\0";
             let mut strtab = std::vec::Vec::new();
             strtab.push(0); // off 0: ""
-            let needed_str_off = u64::try_from(strtab.len()).expect("string offset");
+            let needed_str_off = u64::try_from(strtab.len()).required("string offset");
             strtab.extend_from_slice(soname);
-            let runpath_str_off = u64::try_from(strtab.len()).expect("string offset");
+            let runpath_str_off = u64::try_from(strtab.len()).required("string offset");
             strtab.extend_from_slice(tmp_dir_bytes);
             strtab.push(0);
 
-            let soff = usize::try_from(strtab_off).expect("string table offset");
+            let soff = usize::try_from(strtab_off).required("string table offset");
             let total_size = soff + strtab.len() + 16;
             let mut buf = std::vec![0u8; total_size];
             buf[0..6].copy_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1]);
@@ -3976,19 +3977,19 @@ mod tests {
             buf[p0..p0 + 4].copy_from_slice(&1u32.to_le_bytes());
             buf[p0 + 8..p0 + 16].copy_from_slice(&0u64.to_le_bytes());
             buf[p0 + 16..p0 + 24].copy_from_slice(&0u64.to_le_bytes());
-            buf[p0 + 32..p0 + 40].copy_from_slice(&u64::try_from(total_size).expect("ELF size").to_le_bytes());
+            buf[p0 + 32..p0 + 40].copy_from_slice(&u64::try_from(total_size).required("ELF size").to_le_bytes());
             let p1 = 64 + 56;
             buf[p1..p1 + 4].copy_from_slice(&3u32.to_le_bytes());
             buf[p1 + 8..p1 + 16].copy_from_slice(&interp_off.to_le_bytes());
-            buf[p1 + 32..p1 + 40].copy_from_slice(&u64::try_from(host_interp.len() + 1).expect("interpreter size").to_le_bytes());
+            buf[p1 + 32..p1 + 40].copy_from_slice(&u64::try_from(host_interp.len() + 1).required("interpreter size").to_le_bytes());
             let p2 = 64 + 112;
             buf[p2..p2 + 4].copy_from_slice(&2u32.to_le_bytes());
             buf[p2 + 8..p2 + 16].copy_from_slice(&dyn_off.to_le_bytes());
             buf[p2 + 32..p2 + 40].copy_from_slice(&64u64.to_le_bytes());
-            let ioff = usize::try_from(interp_off).expect("interpreter offset");
+            let ioff = usize::try_from(interp_off).required("interpreter offset");
             buf[ioff..ioff + host_interp.len()].copy_from_slice(host_interp);
             buf[ioff + host_interp.len()] = 0;
-            let doff = usize::try_from(dyn_off).expect("dynamic table offset");
+            let doff = usize::try_from(dyn_off).required("dynamic table offset");
             let entries: [(u64, u64); 4] = [
                 (5, strtab_off),
                 (1, needed_str_off),
@@ -4005,8 +4006,8 @@ mod tests {
 
         let exe_path = tmp_dir.join("probe_bin");
         let so_path = tmp_dir.join("libblaze_mut_test.so");
-        std::fs::write(&exe_path, build_exe()).expect("write probe_bin");
-        std::fs::write(&so_path, build_so(b"PAYLOAD_AAAA")).expect("write so A");
+        std::fs::write(&exe_path, build_exe()).required("write probe_bin");
+        std::fs::write(&so_path, build_so(b"PAYLOAD_AAAA")).required("write so A");
 
         let hash_closure = |r: &bstd::procs::hermetic::RootReader, d: Option<&bstd::fs::Dir<bstd::fs::ReadWrite>>| -> [u8; 32] {
             let mut h = blaze_sha256::Sha256::new();
@@ -4014,11 +4015,11 @@ mod tests {
                 r,
                 d,
                 &cx,
-                exe_path.to_str().expect("utf8 exe"),
+                exe_path.to_str().required("utf8 exe"),
                 alloc,
                 &mut |chunk| { h.update(chunk); },
             )
-            .expect("synthetic closure walk");
+            .required("synthetic closure walk");
             assert!(ok);
             h.finish()
         };
@@ -4027,26 +4028,26 @@ mod tests {
         // Same-size in-place write (racy-clean window prevents stale hit!).
         {
             use std::io::Write as _;
-            let mut f = std::fs::OpenOptions::new().write(true).open(&so_path).expect("open so in-place");
-            f.write_all(&build_so(b"PAYLOAD_BBBB")).expect("overwrite same-size in-place");
+            let mut f = std::fs::OpenOptions::new().write(true).open(&so_path).required("open so in-place");
+            f.write_all(&build_so(b"PAYLOAD_BBBB")).required("overwrite same-size in-place");
         }
         let dig_b = hash_closure(&reader2, Some(&rec_dir));
         assert_ne!(dig_a, dig_b, "same-size in-place mutation of shared library must invalidate closure digest");
 
         // Size-changing in-place write.
-        std::fs::write(&so_path, build_so(b"PAYLOAD_CCCCCCCC")).expect("write so C");
+        std::fs::write(&so_path, build_so(b"PAYLOAD_CCCCCCCC")).required("write so C");
         let dig_c = hash_closure(&reader2, Some(&rec_dir));
         assert_ne!(dig_b, dig_c, "size-changing mutation of shared library must invalidate closure digest");
 
         // Atomic rename replacement (new inode).
         let so_tmp = tmp_dir.join("libblaze_mut_test.so.new");
-        std::fs::write(&so_tmp, build_so(b"PAYLOAD_DDDDDDDD")).expect("write so D");
-        std::fs::rename(&so_tmp, &so_path).expect("atomic rename so");
+        std::fs::write(&so_tmp, build_so(b"PAYLOAD_DDDDDDDD")).required("write so D");
+        std::fs::rename(&so_tmp, &so_path).required("atomic rename so");
         let dig_d = hash_closure(&reader2, Some(&rec_dir));
         assert_ne!(dig_c, dig_d, "atomic rename replacement of shared library must invalidate closure digest");
 
         // Fresh cold RootReader without record_dir must agree bit-for-bit with dig_d.
-        let fresh_reader = bstd::procs::hermetic::RootReader::new(&cx).expect("fresh reader");
+        let fresh_reader = bstd::procs::hermetic::RootReader::new(&cx).required("fresh reader");
         assert_eq!(dig_d, hash_closure(&fresh_reader, None), "cold reader must match on-disk record reader after mutation");
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -4285,7 +4286,7 @@ mod tests {
             }
 
             let k0_buf = rec0.stamp.record_key_hex();
-            let k0_str = core::str::from_utf8(&k0_buf).unwrap();
+            let k0_str = core::str::from_utf8(&k0_buf).required("UTF-8 key");
             let k0 = bstd::path::Path::new(k0_str).map_err(|_| "k0")?;
 
             // Bit-flip -> EBADMSG (catches SkipChecksum).
@@ -4340,7 +4341,7 @@ mod tests {
             Ok(())
         };
 
-        run_validation(InodeRecordPlant::None).expect("clean validation sim must pass");
+        run_validation(InodeRecordPlant::None).required("clean validation sim must pass");
         let e_ck = run_validation(InodeRecordPlant::SkipChecksum).expect_err("must catch SkipChecksum");
         assert!(e_ck.contains("corrupt checksum oracle"), "unexpected: {e_ck}");
         let e_rc = run_validation(InodeRecordPlant::SkipRacyClean).expect_err("must catch SkipRacyClean");
@@ -4403,7 +4404,7 @@ mod tests {
             |_| None,
             alloc,
         )
-        .expect("canonicalize probe");
+        .required("canonicalize probe");
 
         let id_calls = OwnArc::new_in(AtomicUsize::new(0), shared);
         let answer_calls = OwnArc::new_in(AtomicUsize::new(0), shared);
@@ -4426,7 +4427,7 @@ mod tests {
         let setting = super::CProbeSetting::Ready(base_probes);
 
         let io = bstd::io::Io::simulated(bstd::io::SimWorld::new(79, bstd::io::Limits::USUAL));
-        let cx = io.cx(super::Duration::from_secs(10), bstd::mem::TASK_FRAME).expect("sim cx");
+        let cx = io.cx(super::Duration::from_secs(10), bstd::mem::TASK_FRAME).required("sim cx");
 
         // 1. Pre-cancelled caller Cx bound through `CProbeSetting::with_cx` rejects immediately
         //    with zero calls to `answerer.id` or `answerer.answer`.
@@ -4435,7 +4436,7 @@ mod tests {
         let _ = cx.scope_with(|scope| {
             scope.cancel();
             let bound_setting = setting.with_cx(scope.cx());
-            let ready = bound_setting.ready().expect("ready setting");
+            let ready = bound_setting.ready().required("ready setting");
             let id_err = ready.answerer.id(alloc).expect_err("cancelled id must fail");
             saw_cancelled_id = id_err.as_str().contains("cancelled");
             let ans_err = ready
@@ -4450,11 +4451,11 @@ mod tests {
         assert_eq!(answer_calls.load(Ordering::SeqCst), 0, "cancelled bound answer must not invoke underlying answerer");
 
         // 2. Expired caller deadline rejects immediately without invoking the answerer.
-        let clock = io.need_clock().expect("sim clock");
-        let short_cx = io.cx(super::Duration::from_millis(5), bstd::mem::TASK_FRAME).expect("short cx");
+        let clock = io.need_clock().required("sim clock");
+        let short_cx = io.cx(super::Duration::from_millis(5), bstd::mem::TASK_FRAME).required("short cx");
         let _ = clock.sleep(&cx, super::Duration::from_millis(20));
         let expired_setting = setting.with_cx(&short_cx);
-        let expired_ready = expired_setting.ready().expect("ready expired");
+        let expired_ready = expired_setting.ready().required("ready expired");
         let exp_err = expired_ready
             .answerer
             .answer(&probe, &mut |_| None, alloc)
@@ -4467,16 +4468,16 @@ mod tests {
         //    BEFORE creating any work dir or spawning clang.
         #[cfg(target_os = "linux")]
         {
-            let sim_fs = io.need_fs().expect("sim fs");
+            let sim_fs = io.need_fs().required("sim fs");
             let sim_root = sim_fs.root();
-            let shelf_rel = bstd::path::Path::new("shelf").expect("rel");
-            let work_rel = bstd::path::Path::new("work").expect("rel");
+            let shelf_rel = bstd::path::Path::new("shelf").required("rel");
+            let work_rel = bstd::path::Path::new("work").required("rel");
             let shelf_cap = sim_root
                 .make_dir(&cx, &shelf_rel, bstd::fs::Durable::No)
-                .expect("mkdir shelf");
+                .required("mkdir shelf");
             let work_base = sim_root
                 .make_dir(&cx, &work_rel, bstd::fs::Durable::No)
-                .expect("mkdir work");
+                .required("mkdir work");
             let hermetic = super::HermeticClangProbe::from_shelf_dir(
                 blaze_own::Share::share(&io),
                 shelf_cap,
@@ -4490,7 +4491,7 @@ mod tests {
                 shared,
                 alloc,
             )
-            .expect("construct HermeticClangProbe");
+            .required("construct HermeticClangProbe");
             let hermetic_arc = OwnArc::new_in(hermetic, shared);
             let hermetic_probes = super::CScriptProbes {
                 answerer: OwnArc::new_in(super::SharedHermetic(blaze_own::Share::share(&hermetic_arc)), shared),
@@ -4519,7 +4520,7 @@ mod tests {
             });
             assert!(hermetic_cancelled, "HermeticClangProbe::answer_in_cx must report cancellation");
             assert!(bound_hermetic_cancelled, "BoundHermetic::answer must report cancellation");
-            let work_entries = work_base.own_entries(&cx).expect("list work dir").len();
+            let work_entries = work_base.own_entries(&cx).required("list work dir").len();
             assert_eq!(work_entries, 0, "cancelled probe must not create any task directory or spawn clang");
         }
     }
@@ -4562,11 +4563,11 @@ mod tests {
             super::PROBE_SEQ.fetch_add(1, super::Ordering::Relaxed)
         ));
         let _ = std::fs::remove_dir_all(&base);
-        std::fs::create_dir_all(&base).expect("create temp home");
+        std::fs::create_dir_all(&base).required("create temp home");
 
-        let (tmp_io, _tmp_dir) = crate::record::native_world(&std::env::temp_dir()).expect("tmp world");
-        let tmp_fs = tmp_io.fs().expect("tmp fs");
-        let tmp_cx = tmp_io.cx(super::Duration::from_secs(5), bstd::mem::TASK_FRAME).expect("tmp cx");
+        let (tmp_io, _tmp_dir) = crate::record::native_world(&std::env::temp_dir()).required("tmp world");
+        let tmp_fs = tmp_io.fs().required("tmp fs");
+        let tmp_cx = tmp_io.cx(super::Duration::from_secs(5), bstd::mem::TASK_FRAME).required("tmp cx");
 
         let setting = super::open_command_c_probes(
             &tmp_cx,
@@ -4579,11 +4580,11 @@ mod tests {
         let CProbeSetting::Ready(probes) = setting else {
             panic!("expected Ready CProbeSetting for x86_64-unknown-linux-gnu");
         };
-        let hermetic = probes.hermetic.as_ref().expect("Linux Ready setting must hold HermeticClangProbe");
+        let hermetic = probes.hermetic.as_ref().required("Linux Ready setting must hold HermeticClangProbe");
         let elf_dir = hermetic
             .elf_record_dir
             .as_ref()
-            .expect("open_command_c_probes must provide dedicated elf_record_dir");
+            .required("open_command_c_probes must provide dedicated elf_record_dir");
 
         // 1. Structural isolation: `elf_record_dir` must NOT share `hermetic.io`'s world/poll lock.
         assert!(
@@ -4609,10 +4610,10 @@ mod tests {
         let pub_cx = elf_dir
             .world()
             .cx(super::Duration::from_secs(5), bstd::mem::TASK_FRAME)
-            .expect("elf pub cx");
+            .required("elf pub cx");
         DirInodeRecordIo::new(elf_dir, &pub_cx)
             .publish_atomic(sample_key, payload)
-            .expect("publish via isolated elf_record_dir");
+            .required("publish via isolated elf_record_dir");
         let on_disk = base
             .join(blaze_paths::home::ROOT)
             .join(ELF_INODE_RECORD_SUBDIR)
@@ -4620,7 +4621,7 @@ mod tests {
         assert!(on_disk.is_file(), "expected record at {}", on_disk.display());
         match DirInodeRecordIo::new(elf_dir, &pub_cx)
             .read_bounded(sample_key, 4096)
-            .expect("read back via isolated elf_record_dir")
+            .required("read back via isolated elf_record_dir")
         {
             RecordRead::Bytes(bytes) => assert_eq!(bytes.as_slice(), payload),
             RecordRead::Absent => panic!("expected RecordRead::Bytes, got Absent"),
@@ -4784,8 +4785,8 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&bad_home);
         let bad_elf_path = bad_home.join(blaze_paths::home::ROOT).join(ELF_INODE_RECORD_SUBDIR);
-        std::fs::create_dir_all(bad_elf_path.parent().expect("parent")).expect("create parent");
-        std::fs::write(&bad_elf_path, b"not-a-dir").expect("write blocking file");
+        std::fs::create_dir_all(bad_elf_path.parent().required("parent")).required("create parent");
+        std::fs::write(&bad_elf_path, b"not-a-dir").required("write blocking file");
         let refused = super::open_command_c_probes(
             &tmp_cx,
             &tmp_fs,

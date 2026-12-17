@@ -446,7 +446,7 @@ fn filtered_and_unread_owners_are_released_once() {
         rows.dedup_by(|later, first| later.0 == first.0);
         assert_eq!(dropped.get(), 2);
         let mut iter = rows.into_iter();
-        let first = iter.next().expect("first survivor");
+        let Some(first) = iter.next() else { panic!("first survivor") };
         assert_eq!(first.0.as_str(), "a");
         drop(iter);
         assert_eq!(dropped.get(), 4);

@@ -61,7 +61,7 @@ fn rules(body: &str, by: u8) -> MacroDefinition<'static> {
 }
 
 fn tokens(text: &str) -> TokenStream<'static> {
-    lex(text, Edition::E2021, blaze_own::testing::heap().alloc()).expect("the test's text lexes")
+    ok(lex(text, Edition::E2021, blaze_own::testing::heap().alloc()), "the test's text lexes")
 }
 
 fn site() -> CallSite {
@@ -75,12 +75,12 @@ fn expanded(def: &MacroDefinition<'static>, input: &str) -> (Expansion<'static>,
     let alloc = blaze_own::testing::arena().alloc();
     let input = tokens(input);
     let call = Call::fn_like(&input, site());
-    let expansion = match expand(def, &call, &Cx, alloc).expect("the call expands") {
+    let expansion = match ok(expand(def, &call, &Cx, alloc), "the call expands") {
         Expanded::Expansion(expansion) => expansion,
         Expanded::NeedsExpanded(_) => panic!("the call is not eager"),
     };
     let sources = SourceIndexes::of(def, &call, alloc);
-    let record = expansion.token_record(blaze_own::testing::arena(), &sources.maps()).expect("its tokens make a token record");
+    let record = ok(expansion.token_record(blaze_own::testing::arena(), &sources.maps()), "its tokens make a token record");
     (expansion, Aligned::copy_from(&record))
 }
 
@@ -105,8 +105,7 @@ fn render(stream: &TokenStream<'_>, out: &mut CapString) using alloc: Alloc<'_> 
 fn relexed(text: &str) -> Aligned {
     let stream = tokens(text);
     let origins = vec![TokenOrigin::Made(Transparency::Transparent); stream.len()];
-    let record = token_record(blaze_own::testing::arena(), &stream, &origins, &OriginMaps::NONE)
-        .expect("a lexed text makes a token record");
+    let record = ok(token_record(blaze_own::testing::arena(), &stream, &origins, &OriginMaps::NONE), "a lexed text makes a token record");
     Aligned::copy_from(&record)
 }
 
@@ -116,7 +115,7 @@ fn relexed(text: &str) -> Aligned {
 /// same joined flag between two punctuations. Returns the token count.
 fn same_as_rendered(def: &MacroDefinition<'static>, input: &str) -> usize {
     let (expansion, bytes) = expanded(def, input);
-    let record = Tokens::open(&bytes).expect("the record opens");
+    let record = ok(Tokens::open(&bytes), "the record opens");
     let alloc = blaze_own::testing::heap().alloc();
     let mut rendered = LinearGuard::new(CapString::new(), |out: CapString| out.drop_with(alloc));
     with alloc = alloc {
@@ -124,7 +123,7 @@ fn same_as_rendered(def: &MacroDefinition<'static>, input: &str) -> usize {
     }
     let text = rendered.as_str();
     let back_bytes = relexed(text);
-    let back = Tokens::open(&back_bytes).expect("the record opens");
+    let back = ok(Tokens::open(&back_bytes), "the record opens");
     assert_eq!(record.len(), back.len(), "the record and the text `{text}` have other token counts");
     let mask = !(parser::FRAGMENT | parser::JOINT);
     for i in 0..record.len() {
@@ -165,13 +164,13 @@ fn a_token_record_holds_what_the_rendered_text_lexes_back_to() {
 #[test]
 fn an_integer_before_a_dot_stays_two_tokens() {
     let (_, bytes) = expanded(&rules("() => { let _ = 999.try_into(); }", 1), "");
-    let record = Tokens::open(&bytes).expect("the record opens");
-    let at = (0..record.len()).find(|&i| record.text(i) == "999").expect("the integer is a token");
+    let record = ok(Tokens::open(&bytes), "the record opens");
+    let at = some((0..record.len()).find(|&i| record.text(i) == "999"), "the integer is a token");
     assert_eq!(record.kind(at), SyntaxKind::INT_NUMBER);
     assert_eq!((record.kind(at + 1), record.text(at + 1)), (SyntaxKind::DOT, "."));
     assert_eq!((record.kind(at + 2), record.text(at + 2)), (SyntaxKind::IDENT, "try_into"));
     let mut shown = String::new();
-    record.shown(record.all(), &mut shown).expect("shown to a string");
+    ok(record.shown(record.all(), &mut shown), "shown to a string");
     println!("999.try_into: {} | {} | {}, shown `{shown}`", record.text(at), record.text(at + 1), record.text(at + 2));
 }
 
@@ -181,11 +180,11 @@ fn an_integer_before_a_dot_stays_two_tokens() {
 #[test]
 fn a_dollar_crate_carries_its_mark_and_spells_no_crate() {
     let (_, bytes) = expanded(&rules("() => { $crate::f() }", 7), "");
-    let record = Tokens::open(&bytes).expect("the record opens");
-    let at = (0..record.len()).find(|&i| record.text(i) == "$crate").expect("`$crate` is one token");
+    let record = ok(Tokens::open(&bytes), "the record opens");
+    let at = some((0..record.len()).find(|&i| record.text(i) == "$crate"), "`$crate` is one token");
     assert_eq!(record.lexeme(at), Some("$crate"));
     assert!((0..record.len()).all(|i| record.text(i) != "crate"), "no `crate` is spelled in its place");
-    let mark = record.mark(at).expect("a token the macro wrote has a mark");
+    let mark = some(record.mark(at), "a token the macro wrote has a mark");
     assert_eq!(mark.site.krate, krate(7));
     assert_eq!(mark.of, MarkOf::This);
     assert!(matches!(record.origin(at), Origin::Def(_)), "{:?}", record.origin(at));
@@ -200,7 +199,7 @@ fn a_dollar_crate_carries_its_mark_and_spells_no_crate() {
 fn spaces_do_not_change_the_token_digest() {
     let digest = |def: &MacroDefinition<'static>, input: &str| {
         let (_, bytes) = expanded(def, input);
-        let record = Tokens::open(&bytes).expect("the record opens");
+        let record = ok(Tokens::open(&bytes), "the record opens");
         record.digest(record.all())
     };
     let echo = rules("($($t:tt)*) => { $($t)* }", 1);
@@ -218,8 +217,24 @@ fn spaces_do_not_change_the_token_digest() {
 #[test]
 fn an_origin_counts_record_tokens_of_its_source() {
     let (_, bytes) = expanded(&rules("($l:lifetime $x:ident) => { $x }", 1), "'a x");
-    let record = Tokens::open(&bytes).expect("the record opens");
-    let at = (0..record.len()).find(|&i| record.text(i) == "x").expect("`x` is a token");
+    let record = ok(Tokens::open(&bytes), "the record opens");
+    let at = some((0..record.len()).find(|&i| record.text(i) == "x"), "`x` is a token");
     assert_eq!(record.origin(at), Origin::Input(1));
     println!("origins: `x` from input token 1");
+}
+
+#[track_caller]
+fn ok<T, E: core::fmt::Debug>(result: Result<T, E>, message: &str) -> T {
+    match result {
+        Ok(value) => value,
+        Err(error) => panic!("{message}: {error:?}"),
+    }
+}
+
+#[track_caller]
+fn some<T>(value: Option<T>, message: &str) -> T {
+    match value {
+        Some(value) => value,
+        None => panic!("{message}"),
+    }
 }

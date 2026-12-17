@@ -20,7 +20,12 @@ use super::bep7::{
     READER_HEAD_V8_DELTA, ROW_FIXED_V7, SPARSE_BLOOM_ENTRY,
 };
 use super::changes::wire_reserve;
-use super::*;
+use super::{
+    Alloc, CAUSES, CELL, CELLS, CELL_ID, CapVec, Cause, Cell, CellId, ContentId, DEFINE, FAILED, FILES,
+    FILE_MEMBER, Gen, ID, INDEXED, INLINE, Kept, Key, Kind, MOST_BITS, NAME, Name, OWED_CELLS, OWED_TASKS,
+    PAGE_MAGIC, PagesError, Planned, READ, READERS, RECORDS, ROWS, Rd, Row, SECTIONS, SECTION_NAMES, SVec,
+    Sealed, SharedAlloc, content_page_of, readers_page_of,
+};
 use crate::RowFacts;
 use crate::overlay::{CellDelta, ModBloom};
 use crate::task_table::{CellNo, TaskId, TaskTable};
@@ -2753,7 +2758,16 @@ impl<'b> VerifiedPage<'b> {
 
 #[cfg(test)]
 mod field_tests {
-    use super::*;
+    use super::{
+        CAUSES, CELL, CELLS, Cause, Cell, CellDelta, CellId, ContentId, DEFINE_V8_COMPACT, FILES, FILE_MEMBER, Gen,
+        HEAD_V7, ID, IDX, INDEXED, Kept, Kind, ModBloom, NAME, Name, OWED_TASKS, PAGE_MAGIC, PagesError, READERS,
+        READER_HEAD_V7, READ_V7_FULL, ROWS, ROW_FIXED_V7, SECTIONS, SVec, Sealed, StoredTaskIds, TaskTable,
+        VerifiedPage, bep7, content_page_of, fixed, name, word,
+    };
+    use crate::pages::{
+        content_key, guarded_column, put_name,
+    };
+    use crate::test_support::Require;
 
     #[test]
     fn compact_restore_does_not_rebind_a_retired_cell() {
@@ -2761,7 +2775,7 @@ mod field_tests {
         let owner = Name::new(Kind::Units, ContentId([1; ID]));
         let id = CellId { of: owner, cell: Cell([2; CELL]) };
         let mut tasks = TaskTable::new_in(alloc);
-        let old = tasks.intern_cell(id).expect("cell");
+        let old = tasks.intern_cell(id).require("cell");
         let index = content_page_of(owner, 1);
         let entry = bep7::EntrySource::CellVal { id, digest: ContentId([3; ID]), moved: Gen(1) };
         let mut sections: [&[bep7::EntrySource<'_, '_>]; SECTIONS] = [&[]; SECTIONS];
@@ -2769,15 +2783,15 @@ mod field_tests {
         let shared = alloc;
         let (bytes, _) = with alloc = shared.local() {
             bep7::encode_page_from_sources(1, index, bep7::PAGE_FLAG_COMPACT, Some(&tasks), sections, shared)
-                .expect("compact page")
+                .require("compact page")
         };
-        tasks.tombstone(owner).expect("retire owner");
-        assert_ne!(tasks.intern_cell(id).expect("replacement"), old);
-        let sealed = Sealed::hashed(content_key(&bytes), &bytes).expect("sealed");
-        let page = VerifiedPage::open_whole_compact(sealed, index, 1, &tasks).expect("historical page");
+        tasks.tombstone(owner).require("retire owner");
+        assert_ne!(tasks.intern_cell(id).require("replacement"), old);
+        let sealed = Sealed::hashed(content_key(&bytes), &bytes).require("sealed");
+        let page = VerifiedPage::open_whole_compact(sealed, index, 1, &tasks).require("historical page");
         let mut kept = Kept::new_in(alloc);
         let mut pairs = guarded_column(0, alloc.local());
-        page.restore_compact(&tasks, &mut kept, &mut pairs, alloc).expect("restore");
+        page.restore_compact(&tasks, &mut kept, &mut pairs, alloc).require("restore");
         assert_eq!(page.cell_prefix(&id, Some(&tasks)), None);
         assert!(kept.answer.cells.is_empty());
     }
@@ -2791,12 +2805,12 @@ mod field_tests {
         let mut sections: [&[bep7::EntrySource<'_, '_>]; SECTIONS] = [&[]; SECTIONS];
         sections[CELLS] = core::slice::from_ref(&entry);
         let (bytes, _) = with alloc = shared.local() {
-            bep7::encode_page_from_sources(1, 0, 0, None, sections, shared).expect("cell page")
+            bep7::encode_page_from_sources(1, 0, 0, None, sections, shared).require("cell page")
         };
-        let sealed = Sealed::hashed(content_key(&bytes), &bytes).expect("sealed");
-        let page = VerifiedPage::open(sealed, 0, 1).expect("valid");
+        let sealed = Sealed::hashed(content_key(&bytes), &bytes).require("sealed");
+        let page = VerifiedPage::open(sealed, 0, 1).require("valid");
         assert!(matches!(page.validate_for_merge(0, 1, None, Gen(1)), Err(PagesError::Total { field: "future generation", .. })));
-        page.validate_for_merge(0, 1, None, Gen(2)).expect("current");
+        page.validate_for_merge(0, 1, None, Gen(2)).require("current");
         let fail = blaze_own::testing::FailAt::never(shared);
         let erased = blaze_own::Erased::new(&fail);
         let arena = erased.shared();
@@ -2805,7 +2819,7 @@ mod field_tests {
         fail.fail_at(fail.seen());
         assert!(matches!(page.restore(&mut kept, &mut pairs, arena), Err(PagesError::Refused { .. })));
         assert!(kept.answer.cells.is_empty());
-        page.restore(&mut kept, &mut pairs, arena).expect("retry");
+        page.restore(&mut kept, &mut pairs, arena).require("retry");
         assert!(matches!(page.restore(&mut kept, &mut pairs, arena), Err(PagesError::Total { field: "duplicate cell", .. })));
         assert_eq!(kept.answer.cells.get(&id), Some(&(digest, Gen(2))));
     }
@@ -2818,13 +2832,13 @@ mod field_tests {
         let mut sections: [&[bep7::EntrySource<'_, '_>]; SECTIONS] = [&[]; SECTIONS];
         sections[CAUSES] = core::slice::from_ref(&entry);
         let (mut bytes, _) = with alloc = shared.local() {
-            bep7::encode_page_from_sources(1, 0, 0, None, sections, shared).expect("cause page")
+            bep7::encode_page_from_sources(1, 0, 0, None, sections, shared).require("cause page")
         };
         bytes.push(7);
-        let len = u32::try_from(bytes.len()).expect("small page");
+        let len = u32::try_from(bytes.len()).require("small page");
         bytes[HEAD_V7 + IDX..HEAD_V7 + 2 * IDX].copy_from_slice(&len.to_le_bytes());
-        let sealed = Sealed::hashed(content_key(&bytes), &bytes).expect("sealed");
-        let page = VerifiedPage::open(sealed, 0, 1).expect("valid head");
+        let sealed = Sealed::hashed(content_key(&bytes), &bytes).require("sealed");
+        let page = VerifiedPage::open(sealed, 0, 1).require("valid head");
         assert!(matches!(page.cause(name), Err(PagesError::Trailing { .. })));
         assert!(matches!(page.validate_for_merge(0, 1, None, Gen(1)), Err(PagesError::Trailing { .. })));
     }
@@ -2839,21 +2853,21 @@ mod field_tests {
         let mut sections: [&[bep7::EntrySource<'_, '_>]; SECTIONS] = [&[]; SECTIONS];
         sections[READERS] = core::slice::from_ref(&entry);
         let (bytes, _) = with alloc = shared.local() {
-            bep7::encode_page_from_sources(1, 1, 0, None, sections, shared).expect("reader page")
+            bep7::encode_page_from_sources(1, 1, 0, None, sections, shared).require("reader page")
         };
-        let sealed = Sealed::hashed(content_key(&bytes), &bytes).expect("sealed");
-        let page = VerifiedPage::open(sealed, 1, 1).expect("valid");
+        let sealed = Sealed::hashed(content_key(&bytes), &bytes).require("sealed");
+        let page = VerifiedPage::open(sealed, 1, 1).require("valid");
         let fail = blaze_own::testing::FailAt::never(shared);
         let erased = blaze_own::Erased::new(&fail);
         let cap = erased.handle();
         let mut out = guarded_column(2, cap);
         with alloc = cap {
-            page.wake_with_mask(CellDelta::masked(id, 0), None, &mut out).expect("unfiltered reader");
+            page.wake_with_mask(CellDelta::masked(id, 0), None, &mut out).require("unfiltered reader");
             assert_eq!(out.as_slice(), &[names[0]]);
             fail.fail_at(fail.seen());
             assert!(page.wake_with_mask(CellDelta::all(id), None, &mut out).is_err());
             assert_eq!(out.as_slice(), &[names[0]]);
-            page.wake_with_mask(CellDelta::all(id), None, &mut out).expect("retry");
+            page.wake_with_mask(CellDelta::all(id), None, &mut out).require("retry");
             assert_eq!(out.as_slice(), &[names[0], names[0], names[1]]);
         }
         let arena = erased.shared();
@@ -2868,14 +2882,14 @@ mod field_tests {
         assert!(matches!(page.restore(&mut kept, &mut pairs, arena), Err(PagesError::Refused { field: "reader bloom", .. })));
         assert!(pairs.is_empty());
         assert!(kept.answer.reader_blooms.is_empty());
-        page.restore(&mut kept, &mut pairs, arena).expect("retry reader page");
+        page.restore(&mut kept, &mut pairs, arena).require("retry reader page");
         assert_eq!(pairs.as_slice(), &[(id, names[0]), (id, names[1])]);
         assert_eq!(kept.answer.reader_blooms.get(&(id, names[1])), Some(&ModBloom(4)));
         let start = page.start(0);
         for (at, byte) in [(start + IDX, 0), (start + 8, 3), (start + 9, 1), (start + READER_HEAD_V7 + IDX, 1)] {
             let mut bad = bytes.clone();
             bad[at] = byte;
-            let sealed = Sealed::hashed(content_key(&bad), &bad).expect("sealed");
+            let sealed = Sealed::hashed(content_key(&bad), &bad).require("sealed");
             assert!(VerifiedPage::open(sealed, 1, 1).is_err());
         }
     }
@@ -2886,8 +2900,8 @@ mod field_tests {
         let file = Name::new(Kind::FileItems, ContentId([1; ID]));
         let member = Name::new(Kind::BodyCheck, ContentId([2; ID]));
         let mut tasks = TaskTable::new_in(shared);
-        let _file = tasks.intern(file).expect("file");
-        let _member = tasks.intern(member).expect("member");
+        let _file = tasks.intern(file).require("file");
+        let _member = tasks.intern(member).require("member");
         let mut flat = SVec::new_in(shared);
         put_name(&mut flat, file);
         bep7::put_idx(&mut flat, 1);
@@ -2897,28 +2911,28 @@ mod field_tests {
         let mut sections: [&[bep7::EntrySource<'_, '_>]; SECTIONS] = [&[]; SECTIONS];
         sections[FILES] = core::slice::from_ref(&entry);
         let (mut bytes, _) = with alloc = shared.local() {
-            bep7::encode_page_from_sources(1, 0, bep7::PAGE_FLAG_COMPACT, Some(&tasks), sections, shared).expect("file page")
+            bep7::encode_page_from_sources(1, 0, bep7::PAGE_FLAG_COMPACT, Some(&tasks), sections, shared).require("file page")
         };
-        let sealed = Sealed::hashed(content_key(&bytes), &bytes).expect("sealed");
-        let page = VerifiedPage::open(sealed, 0, 1).expect("valid");
-        assert!(page.try_file_members(member, Some(&tasks)).expect("missing").is_none());
-        let _retired = tasks.tombstone(member).expect("retired");
-        assert!(page.try_file_members(file, Some(&tasks)).expect("historical").is_some());
+        let sealed = Sealed::hashed(content_key(&bytes), &bytes).require("sealed");
+        let page = VerifiedPage::open(sealed, 0, 1).require("valid");
+        assert!(page.try_file_members(member, Some(&tasks)).require("missing").is_none());
+        let _retired = tasks.tombstone(member).require("retired");
+        assert!(page.try_file_members(file, Some(&tasks)).require("historical").is_some());
         let at = page.start(0) + 2 * IDX;
         bytes[at..at + IDX].copy_from_slice(&u32::MAX.to_le_bytes());
-        let sealed = Sealed::hashed(content_key(&bytes), &bytes).expect("sealed");
-        let page = VerifiedPage::open(sealed, 0, 1).expect("external table");
+        let sealed = Sealed::hashed(content_key(&bytes), &bytes).require("sealed");
+        let page = VerifiedPage::open(sealed, 0, 1).require("external table");
         assert!(matches!(page.try_file_members(file, Some(&tasks)), Err(PagesError::Count { .. })));
         bytes[at + IDX] = 2;
-        let sealed = Sealed::hashed(content_key(&bytes), &bytes).expect("sealed");
+        let sealed = Sealed::hashed(content_key(&bytes), &bytes).require("sealed");
         assert!(matches!(VerifiedPage::open(sealed, 0, 1), Err(PagesError::Tag { .. })));
 
         // An explicit empty plan still belongs to this file.
         bytes.truncate(at);
         bytes[at - IDX..at].copy_from_slice(&0u32.to_le_bytes());
-        bytes[HEAD_V7 + IDX..HEAD_V7 + 2 * IDX].copy_from_slice(&u32::try_from(at).expect("small page").to_le_bytes());
-        let sealed = Sealed::hashed(content_key(&bytes), &bytes).expect("sealed");
-        let page = VerifiedPage::open(sealed, 0, 1).expect("empty plan");
+        bytes[HEAD_V7 + IDX..HEAD_V7 + 2 * IDX].copy_from_slice(&u32::try_from(at).require("small page").to_le_bytes());
+        let sealed = Sealed::hashed(content_key(&bytes), &bytes).require("sealed");
+        let page = VerifiedPage::open(sealed, 0, 1).require("empty plan");
         assert!(page.has_file_with_tasks(file, Some(&tasks)));
         assert_eq!(page.try_file_members(file, Some(&tasks)), Ok(Some(&[][..])));
     }
@@ -2948,10 +2962,10 @@ mod field_tests {
         let wanted = Name::new(Kind::Units, ContentId([0; ID]));
         let absent = Name::new(Kind::Units, ContentId([1; ID]));
         let mut table = TaskTable::new_in(alloc);
-        let task = table.intern(wanted).expect("task");
+        let task = table.intern(wanted).require("task");
         let tasks = compact.then_some(&table);
         let names = usize::from(!compact);
-        let body = bep7::body_start_v7(1, names, 0, 1).expect("single entry");
+        let body = bep7::body_start_v7(1, names, 0, 1).require("single entry");
         for section in [OWED_TASKS, ROWS] {
             let at = if section == ROWS { 8 } else { 4 };
             for truncated in [true, false] {
@@ -2967,14 +2981,14 @@ mod field_tests {
                 bytes.push(1);
                 bep7::put_idx(&mut bytes, 0);
                 bytes.push(if compact { bep7::PAGE_FLAG_COMPACT } else { 0 });
-                bep7::put_u32(&mut bytes, names).expect("name count");
+                bep7::put_u32(&mut bytes, names).require("name count");
                 bep7::put_idx(&mut bytes, 0);
                 bep7::put_idx(&mut bytes, 1);
                 for s in 0..SECTIONS {
                     bep7::put_idx(&mut bytes, u32::from(s == section));
                 }
-                bep7::put_u32(&mut bytes, body).expect("entry start");
-                bep7::put_u32(&mut bytes, body + size).expect("entry end");
+                bep7::put_u32(&mut bytes, body).require("entry start");
+                bep7::put_u32(&mut bytes, body + size).require("entry end");
                 if !compact {
                     put_name(&mut bytes, wanted);
                 }
@@ -2984,8 +2998,8 @@ mod field_tests {
                 if !truncated {
                     bytes[body + at] = u8::MAX;
                 }
-                let sealed = Sealed::hashed(content_key(&bytes), &bytes).expect("sealed page");
-                let page = VerifiedPage::open(sealed, 0, 1).expect("head is valid");
+                let sealed = Sealed::hashed(content_key(&bytes), &bytes).require("sealed page");
+                let page = VerifiedPage::open(sealed, 0, 1).require("head is valid");
                 let lookup = |name| {
                     if section == ROWS {
                         page.try_row(name, tasks).map(|row| row.map(|r| r.facts.phase))
@@ -3036,7 +3050,7 @@ mod field_tests {
         let wanted = Name::new(Kind::Units, ContentId([0; ID]));
         let other = Name::new(Kind::Units, ContentId([1; ID]));
         let build_single_row = |size: usize, declare_one_read: bool| {
-            let body = bep7::body_start_v7(1, 1, 0, 1).expect("single entry");
+            let body = bep7::body_start_v7(1, 1, 0, 1).require("single entry");
             let mut bytes = SVec::new_in(alloc);
             bytes.extend_from_slice(PAGE_MAGIC);
             bytes.push(1);
@@ -3048,8 +3062,8 @@ mod field_tests {
             for s in 0..SECTIONS {
                 bep7::put_idx(&mut bytes, u32::from(s == ROWS));
             }
-            bep7::put_u32(&mut bytes, body).expect("start");
-            bep7::put_u32(&mut bytes, body + size).expect("end");
+            bep7::put_u32(&mut bytes, body).require("start");
+            bep7::put_u32(&mut bytes, body + size).require("end");
             put_name(&mut bytes, wanted);
             bytes.extend_from_slice(&[0; ID]);
             bytes.resize(body + size, 0);
@@ -3062,29 +3076,29 @@ mod field_tests {
 
         // 1. Row truncated immediately after `flags` (before `definitions` / `observations`).
         let short_after_flags = build_single_row(ROW_FIXED_V7 - 8, false);
-        let sealed = Sealed::hashed(content_key(&short_after_flags), &short_after_flags).expect("sealed");
-        let page = VerifiedPage::open(sealed, 0, 1).expect("head valid");
+        let sealed = Sealed::hashed(content_key(&short_after_flags), &short_after_flags).require("sealed");
+        let page = VerifiedPage::open(sealed, 0, 1).require("head valid");
         assert!(matches!(page.try_row(wanted, None), Err(PagesError::Short { .. })));
 
         // The byte count fits, but the sole position points past the reads.
         let mut bad_index = build_single_row(ROW_FIXED_V7 + READ_V7_FULL + IDX, true);
-        let start = bep7::body_start_v7(1, 1, 0, 1).expect("single entry");
+        let start = bep7::body_start_v7(1, 1, 0, 1).require("single entry");
         bad_index[start + ROW_FIXED_V7 - 9] = INDEXED;
         bad_index[start + ROW_FIXED_V7 + READ_V7_FULL] = 1;
-        let sealed = Sealed::hashed(content_key(&bad_index), &bad_index).expect("sealed");
-        let page = VerifiedPage::open(sealed, 0, 1).expect("head valid");
+        let sealed = Sealed::hashed(content_key(&bad_index), &bad_index).require("sealed");
+        let page = VerifiedPage::open(sealed, 0, 1).require("head valid");
         assert!(matches!(page.try_owned_row(wanted, None, alloc), Err(PagesError::Unsorted { .. })));
 
         // 2. Row declaring 1 read with 0 read bytes must fail closed, never clamp to 0 reads.
         let missing_read = build_single_row(ROW_FIXED_V7, true);
-        let sealed = Sealed::hashed(content_key(&missing_read), &missing_read).expect("sealed");
-        let page = VerifiedPage::open(sealed, 0, 1).expect("head valid");
+        let sealed = Sealed::hashed(content_key(&missing_read), &missing_read).require("sealed");
+        let page = VerifiedPage::open(sealed, 0, 1).require("head valid");
         assert!(matches!(page.try_row(wanted, None), Err(PagesError::Short { .. })));
 
         // 2b. Compact global-delta row declaring 1 read with 0 varint bytes must fail closed too.
         let mut table = TaskTable::new_in(alloc);
-        let task = table.intern(wanted).expect("task");
-        let compact_body = bep7::body_start_v7(1, 0, 0, 1).expect("single compact entry");
+        let task = table.intern(wanted).require("task");
+        let compact_body = bep7::body_start_v7(1, 0, 0, 1).require("single compact entry");
         let compact_size = ROW_FIXED_V7 + IDX;
         let mut compact_missing_read = SVec::new_in(alloc);
         compact_missing_read.extend_from_slice(PAGE_MAGIC);
@@ -3097,26 +3111,26 @@ mod field_tests {
         for s in 0..SECTIONS {
             bep7::put_idx(&mut compact_missing_read, u32::from(s == ROWS));
         }
-        bep7::put_u32(&mut compact_missing_read, compact_body).expect("start");
-        bep7::put_u32(&mut compact_missing_read, compact_body + compact_size).expect("end");
+        bep7::put_u32(&mut compact_missing_read, compact_body).require("start");
+        bep7::put_u32(&mut compact_missing_read, compact_body + compact_size).require("end");
         compact_missing_read.extend_from_slice(&[0; ID]);
         bep7::put_idx(&mut compact_missing_read, task.0);
         compact_missing_read.resize(compact_body + compact_size, 0);
         let obs_off = compact_body + ROW_FIXED_V7 - 4;
         compact_missing_read[obs_off..obs_off + 4].copy_from_slice(&1u32.to_le_bytes());
-        let sealed = Sealed::hashed(content_key(&compact_missing_read), &compact_missing_read).expect("sealed");
-        let page = VerifiedPage::open(sealed, 0, 1).expect("head valid");
+        let sealed = Sealed::hashed(content_key(&compact_missing_read), &compact_missing_read).require("sealed");
+        let page = VerifiedPage::open(sealed, 0, 1).require("head valid");
         assert!(matches!(page.try_row(wanted, Some(&table)), Err(PagesError::Short { .. })));
 
         // A byte count alone cannot prove a complete varint or a valid cell.
         compact_missing_read.push(0x80);
         compact_missing_read[compact_body + ROW_FIXED_V7] = 1;
-        let len = u32::try_from(compact_missing_read.len()).expect("small page");
+        let len = u32::try_from(compact_missing_read.len()).require("small page");
         compact_missing_read[HEAD_V7 + IDX..HEAD_V7 + 2 * IDX].copy_from_slice(&len.to_le_bytes());
         for (byte, expected_short) in [(0x80, true), (0, false)] {
             compact_missing_read[compact_body + compact_size] = byte;
-            let sealed = Sealed::hashed(content_key(&compact_missing_read), &compact_missing_read).expect("sealed");
-            let page = VerifiedPage::open(sealed, 0, 1).expect("head valid");
+            let sealed = Sealed::hashed(content_key(&compact_missing_read), &compact_missing_read).require("sealed");
+            let page = VerifiedPage::open(sealed, 0, 1).require("head valid");
             if expected_short {
                 assert!(matches!(page.try_row(wanted, Some(&table)), Err(PagesError::Short { .. })));
             } else {
@@ -3129,20 +3143,20 @@ mod field_tests {
         compact_missing_read[obs_off] = 0;
         compact_missing_read[obs_off - IDX] = 2;
         compact_missing_read[compact_body + ROW_FIXED_V7] = 0;
-        let len = u32::try_from(compact_missing_read.len()).expect("small page");
+        let len = u32::try_from(compact_missing_read.len()).require("small page");
         compact_missing_read[HEAD_V7 + IDX..HEAD_V7 + 2 * IDX].copy_from_slice(&len.to_le_bytes());
-        let sealed = Sealed::hashed(content_key(&compact_missing_read), &compact_missing_read).expect("sealed");
+        let sealed = Sealed::hashed(content_key(&compact_missing_read), &compact_missing_read).require("sealed");
         assert!(matches!(VerifiedPage::open(sealed, 0, 1), Err(PagesError::Unsorted { .. })));
         compact_missing_read[compact_body + ROW_FIXED_V7 + DEFINE_V8_COMPACT] = 1;
-        let sealed = Sealed::hashed(content_key(&compact_missing_read), &compact_missing_read).expect("sealed");
-        let page = VerifiedPage::open(sealed, 0, 1).expect("unique definitions");
+        let sealed = Sealed::hashed(content_key(&compact_missing_read), &compact_missing_read).require("sealed");
+        let page = VerifiedPage::open(sealed, 0, 1).require("unique definitions");
         let fail = blaze_own::testing::FailAt::at(alloc, 0);
         let erased = blaze_own::Erased::new(&fail);
         assert!(matches!(
             page.try_owned_row(wanted, Some(&table), erased.shared()),
             Err(PagesError::Refused { field: "row definitions", .. }),
         ));
-        let row = page.try_owned_row(wanted, Some(&table), erased.shared()).expect("retry").expect("row");
+        let row = page.try_owned_row(wanted, Some(&table), erased.shared()).require("retry").require("row");
         assert_eq!(row.defines.len(), 2);
         assert_eq!(
             page.try_row_define_of_with_tasks(wanted, Cell([0; CELL]), Some(&table)),
@@ -3150,7 +3164,7 @@ mod field_tests {
         );
 
         // 3. Both admission and lazy lookup reject a corrupt interior start.
-        let body = bep7::body_start_v7(2, 2, 0, 1).expect("two entries");
+        let body = bep7::body_start_v7(2, 2, 0, 1).require("two entries");
         let total = body + 2 * ROW_FIXED_V7;
         let mut bad_offset = SVec::new_in(alloc);
         bad_offset.extend_from_slice(PAGE_MAGIC);
@@ -3163,16 +3177,16 @@ mod field_tests {
         for s in 0..SECTIONS {
             bep7::put_idx(&mut bad_offset, if s == ROWS { 2 } else { 0 });
         }
-        bep7::put_u32(&mut bad_offset, body).expect("start 0");
-        bep7::put_u32(&mut bad_offset, total + 16).expect("corrupt interior start 1");
-        bep7::put_u32(&mut bad_offset, total).expect("end");
+        bep7::put_u32(&mut bad_offset, body).require("start 0");
+        bep7::put_u32(&mut bad_offset, total + 16).require("corrupt interior start 1");
+        bep7::put_u32(&mut bad_offset, total).require("end");
         put_name(&mut bad_offset, wanted);
         put_name(&mut bad_offset, other);
         bad_offset.extend_from_slice(&[0; ID]);
         bad_offset.resize(total, 0);
-        let sealed = Sealed::hashed(content_key(&bad_offset), &bad_offset).expect("sealed");
+        let sealed = Sealed::hashed(content_key(&bad_offset), &bad_offset).require("sealed");
         assert!(matches!(VerifiedPage::open(sealed, 0, 1), Err(PagesError::Starts { .. })));
-        let page = VerifiedPage::open_head(sealed, 0, 1).expect("head valid");
+        let page = VerifiedPage::open_head(sealed, 0, 1).require("head valid");
         assert!(matches!(page.try_row(wanted, None), Err(PagesError::Starts { .. })));
     }
 }

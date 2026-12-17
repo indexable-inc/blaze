@@ -74,7 +74,7 @@ pub unsafe fn zero(to: *mut u8, len: usize) {
 mod tests {
     use blaze_sim::{Config, Tape};
 
-    use super::*;
+    use super::{copy_in, copy_out, zero};
 
     /// Bytes written with [`copy_in`] at any offset and length come back whole through
     /// [`copy_out`], and nothing

@@ -56,7 +56,7 @@ fn main() {
 /// The build script: what `cc`'s `parallel` reads, and one token taken as the `jobserver` crate
 /// takes it (`fifo:` opened read and write, read without blocking).
 fn child() {
-    let out_dir = std::env::var("OUT_DIR").expect("OUT_DIR");
+    let out_dir = std::env::var("OUT_DIR").unwrap_or_else(|e| panic!("OUT_DIR: {e:?}"));
     let jobs = std::env::var("NUM_JOBS").unwrap_or_else(|_| "unset".to_owned());
     let flags = std::env::var("CARGO_MAKEFLAGS").unwrap_or_else(|_| "unset".to_owned());
     let token = match flags.rsplit_once("--jobserver-auth=fifo:") {
@@ -82,7 +82,7 @@ fn child() {
         }
     };
     let said = format!("NUM_JOBS={jobs}\nCARGO_MAKEFLAGS={flags}\ntoken={token}");
-    std::fs::write(format!("{out_dir}/jobs"), said).expect("OUT_DIR/jobs");
+    std::fs::write(format!("{out_dir}/jobs"), said).unwrap_or_else(|e| panic!("OUT_DIR/jobs: {e:?}"));
 }
 
 fn run_once(name: &str, workers: Option<u32>) -> (std::string::String, Option<(std::string::String, u64)>) {
@@ -90,15 +90,18 @@ fn run_once(name: &str, workers: Option<u32>) -> (std::string::String, Option<(s
     let root = std::env::temp_dir().join(format!("blaze-jobs-{}-{name}", std::process::id()));
     _ = std::fs::remove_dir_all(&root);
     for dir in ["package", "out", "shelf", "sdk/include", "work", "files"] {
-        std::fs::create_dir_all(root.join(dir)).expect("a test folder");
+        std::fs::create_dir_all(root.join(dir)).unwrap_or_else(|e| panic!("a test folder: {e:?}"));
     }
-    let root = root.canonicalize().expect("the folder's real path");
-    let text = |dir: &str| root.join(dir).to_str().expect("a UTF-8 temp path").to_owned();
+    let root = root.canonicalize().unwrap_or_else(|e| panic!("the folder's real path: {e:?}"));
+    let text = |dir: &str| root.join(dir).to_str().unwrap_or_else(|| panic!("a UTF-8 temp path")).to_owned();
     let (package, out, shelf, sdk, work, files) = (text("package"), text("out"), text("shelf"), text("sdk"), text("work"), text("files"));
-    let exe = std::env::current_exe().expect("the test binary").canonicalize().expect("its real path");
-    let exe = exe.to_str().expect("a UTF-8 path").to_owned();
+    let exe = std::env::current_exe()
+        .unwrap_or_else(|e| panic!("the test binary: {e:?}"))
+        .canonicalize()
+        .unwrap_or_else(|e| panic!("its real path: {e:?}"));
+    let exe = exe.to_str().unwrap_or_else(|| panic!("a UTF-8 path")).to_owned();
     let server = workers.map(|n| {
-        let workers = core::num::NonZeroU32::new(n).expect("a worker count");
+        let workers = core::num::NonZeroU32::new(n).unwrap_or_else(|| panic!("a worker count"));
         Jobserver::new(JobserverOpts { work: &work, workers, id: 1 }).unwrap_or_else(|e| panic!("{e}"))
     });
 
@@ -135,8 +138,8 @@ fn run_once(name: &str, workers: Option<u32>) -> (std::string::String, Option<(s
         above: 0,
         limits: bstd::io::Limits::USUAL,
     })
-    .expect("native root world");
-    let fs_root = io.need_fs().expect("fs").root();
+    .unwrap_or_else(|e| panic!("native root world: {e:?}"));
+    let fs_root = io.need_fs().unwrap_or_else(|e| panic!("fs: {e:?}")).root();
     let script = NativeScript {
         // A test's run: no record is kept, so any key names its trees.
         key: blaze_ids::ContentId([7; 32]),
@@ -157,9 +160,11 @@ fn run_once(name: &str, workers: Option<u32>) -> (std::string::String, Option<(s
     let ran = run_script(&script, alloc).unwrap_or_else(|e| panic!("{e}"));
     // The file the script left is a stored file of the record: its bytes are in the file area
     // under its digest's lowercase hex.
-    let stored = ran.outputs.stored_file("jobs").expect("the script's OUT_DIR/jobs");
+    let stored = ran.outputs.stored_file("jobs").unwrap_or_else(|| panic!("the script's OUT_DIR/jobs"));
     let name = blaze_hex::Hex(&stored.sha256);
-    let said = std::string::String::from_utf8_lossy(&std::fs::read(format!("{files}/{name}")).expect("the stored file in the area")).into_owned();
+    let said = std::string::String::from_utf8_lossy(&std::fs::read(format!("{files}/{name}"))
+        .unwrap_or_else(|e| panic!("the stored file in the area: {e:?}")))
+        .into_owned();
     let served = server.map(|server| {
         let fifo = server.fifo().to_owned();
         let restored = server.restored().unwrap_or_else(|e| panic!("{e}"));
@@ -173,7 +178,7 @@ fn run_once(name: &str, workers: Option<u32>) -> (std::string::String, Option<(s
 
 fn a_native_script_shares_the_commands_workers() {
     let (said, served) = run_once("shared", Some(6));
-    let (fifo, restored) = served.expect("a jobserver");
+    let (fifo, restored) = served.unwrap_or_else(|| panic!("a jobserver"));
     let flags = format!("-j --jobserver-fds=fifo:{fifo} --jobserver-auth=fifo:{fifo}");
     assert_eq!(said, format!("NUM_JOBS=6\nCARGO_MAKEFLAGS={flags}\ntoken=took +"), "what the native script was told and could do");
     assert_eq!(restored, 1, "the token the script exited holding came back by count");
@@ -318,8 +323,8 @@ fn cert_scenario<'a>(
         above: 0,
         limits: bstd::io::Limits::USUAL,
     })
-    .expect("native root world");
-    let fs_root = io.need_fs().expect("fs").root();
+    .unwrap_or_else(|e| panic!("native root world: {e:?}"));
+    let fs_root = io.need_fs().unwrap_or_else(|e| panic!("fs: {e:?}")).root();
     let run = NativeScript {
         key: blaze_ids::ContentId([9; 32]),
         program: exe,

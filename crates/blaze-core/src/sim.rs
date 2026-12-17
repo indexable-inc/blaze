@@ -4436,11 +4436,16 @@ impl Sim {
 mod tests {
     use std::collections::BTreeMap;
 
-    use super::*;
+    use super::{
+        Access, Address, Cache, Command, Completion, Conn, Deadline, Done, Driver, Duration,
+        Effect, Exit, Faults, FileName, FixedState, Global, IoError, KILLED, LockMode, Map,
+        MapOpts, Op, PERMISSION_DENIED, Ran, Rng, SCRIBBLE, SECTOR, SIM_USER, Share, Sim, Tag,
+        host, mem, wide_len,
+    };
     use crate::run_until_idle;
 
     fn name(it: &str) -> FileName {
-        FileName::new(it).unwrap()
+        crate::some(FileName::new(it))
     }
 
     /// What a crash leaves of a file with 1000 synced bytes and two unsynced appends after
@@ -4459,15 +4464,15 @@ mod tests {
             let mut sim = Sim::new(seed, Faults::default());
             let file = name("log");
             let mut effects = vec![Effect::Append { file: file.clone(), bytes: synced.clone(), tag: Tag(0) }];
-            run_until_idle(&mut sim, &mut effects, |_, _| {}).expect("the effects end");
+            crate::ok(run_until_idle(&mut sim, &mut effects, |_, _| {}));
             effects.push(Effect::Sync { file: file.clone(), tag: Tag(1) });
             // The file's sync keeps its bytes; its name is kept by its directory's sync.
             effects.push(Effect::SyncDir { dir: crate::DirName::Root, tag: Tag(3) });
-            run_until_idle(&mut sim, &mut effects, |_, _| {}).expect("the effects end");
+            crate::ok(run_until_idle(&mut sim, &mut effects, |_, _| {}));
             effects.push(Effect::Append { file: file.clone(), bytes: more[..1000].to_vec(), tag: Tag(2) });
-            run_until_idle(&mut sim, &mut effects, |_, _| {}).expect("the effects end");
+            crate::ok(run_until_idle(&mut sim, &mut effects, |_, _| {}));
             effects.push(Effect::Append { file: file.clone(), bytes: more[1000..].to_vec(), tag: Tag(4) });
-            run_until_idle(&mut sim, &mut effects, |_, _| {}).expect("the effects end");
+            crate::ok(run_until_idle(&mut sim, &mut effects, |_, _| {}));
             sim.crash();
             sim.contents(&file)
         };
@@ -4521,13 +4526,13 @@ mod tests {
     fn a_power_cut_is_a_new_boot() {
         let boots = |seed| {
             let mut sim = Sim::new(seed, Faults::default());
-            let first = Driver::boot(&sim).expect("the simulation has a boot");
+            let first = crate::ok(Driver::boot(&sim));
             ran(&mut sim, vec![Effect::Append { file: name("f"), bytes: b"x".to_vec(), tag: Tag(1) }]);
             assert_eq!(Driver::boot(&sim), Ok(first), "seed {seed}: the boot moved without a cut");
             sim.crash();
-            let second = Driver::boot(&sim).expect("a boot after the cut");
+            let second = crate::ok(Driver::boot(&sim));
             sim.crash();
-            let third = Driver::boot(&sim).expect("a boot after the second cut");
+            let third = crate::ok(Driver::boot(&sim));
             assert!(first != second && second != third && first != third, "seed {seed}");
             [first, second, third]
         };
@@ -4539,9 +4544,9 @@ mod tests {
     fn recording_replaces_the_filter_and_keeps_earlier_completions() {
         let mut sim = Sim::new(1, Faults::default());
         let file = name("log/data");
-        sim.record(&[name("log")]).expect("record log");
+        crate::ok(sim.record(&[name("log")]));
         ran(&mut sim, vec![Effect::Write { file: file.share(), bytes: vec![1], tag: Tag(1) }]);
-        sim.record(&[]).expect("stop recording");
+        crate::ok(sim.record(&[]));
         ran(&mut sim, vec![Effect::Sync { file: file.share(), tag: Tag(2) }]);
         assert!(matches!(sim.recorded(), [(_, recorded, false)] if recorded == &file));
     }
@@ -4554,8 +4559,7 @@ mod tests {
                 .map(|n| Effect::Append { file: name("f"), bytes: vec![n], tag: Tag(u64::from(n)) })
                 .collect();
             let mut order = Vec::new();
-            run_until_idle(&mut sim, &mut effects, |done, _| order.push(done))
-            .expect("the effects end");
+            crate::ok(run_until_idle(&mut sim, &mut effects, |done, _| order.push(done)));
             (order, sim.contents(&name("f")))
         };
         assert_eq!(run(7), run(7));
@@ -4589,7 +4593,7 @@ mod tests {
         };
         'rounds: for round in 0..rounds {
             let record = vec![round.to_le_bytes()[0] + 1; 700];
-            let end = u32::try_from((round + 1) * 700).expect("six rounds at most");
+            let end = crate::ok(u32::try_from((round + 1) * 700));
             let effects = [
                 Effect::Append { file: data.clone(), bytes: record, tag: Tag(1) },
                 match plant {
@@ -4617,7 +4621,7 @@ mod tests {
     /// and are the records written, in order. `Err` says which commit names what is not.
     fn barrier_log_holds((data, commits): &(Vec<u8>, Vec<u8>)) -> Result<(), String> {
         for (n, end) in commits.chunks_exact(4).enumerate() {
-            let end = blaze_own::blaze_int::idx(u32::from_le_bytes(end.try_into().unwrap()));
+            let end = blaze_own::blaze_int::idx(u32::from_le_bytes(crate::ok(end.try_into())));
             let want: Vec<u8> = (0..end).map(|at| (at / 700).to_le_bytes()[0] + 1).collect();
             if data.get(..end) != Some(&want[..]) {
                 return Err(format!(
@@ -4652,7 +4656,10 @@ mod tests {
     #[test]
     fn the_oracle_catches_a_commit_ordered_by_a_write_back() {
         let caught = (0..4000).find_map(|seed| barrier_log_holds(&barrier_log(seed, true)).err());
-        let why = caught.expect("the oracle missed a commit whose data no barrier ordered");
+        let why = match caught {
+            Some(value) => value,
+            None => panic!("the oracle missed a commit whose data no barrier ordered"),
+        };
         assert!(why.contains("names") && why.contains("bytes of data"), "{why}");
     }
 
@@ -4737,7 +4744,7 @@ mod tests {
             match &left {
                 Some(bytes) if *bytes == old => olds += 1,
                 Some(bytes) if *bytes == new => news += 1,
-                _ => panic!(
+                Some(_) | None => panic!(
                     "seed {seed}: the table's name holds {}, neither the old table ({} bytes) nor the whole new one ({} bytes)",
                     held(&left),
                     old.len(),
@@ -4757,7 +4764,10 @@ mod tests {
             let (left, old, new) = barrier_then_rename(seed, true);
             (left.as_ref() != Some(&old) && left.as_ref() != Some(&new)).then(|| (seed, held(&left)))
         });
-        let (seed, held) = torn.expect("with the barriers keeping nothing no crash tore the table under its name: the oracle sees nothing");
+        let (seed, held) = match torn {
+            Some(value) => value,
+            None => panic!("with the barriers keeping nothing no crash tore the table under its name: the oracle sees nothing"),
+        };
         assert!(held != "no file", "seed {seed}: the table's name lost its file, which no barrier is about");
     }
 
@@ -4770,10 +4780,10 @@ mod tests {
         let file = name("log");
         let mut effects =
             vec![Effect::Append { file: file.clone(), bytes: b"a".to_vec(), tag: Tag(0) }];
-        run_until_idle(&mut sim, &mut effects, |_, _| {}).expect("the effects end");
+        crate::ok(run_until_idle(&mut sim, &mut effects, |_, _| {}));
         sim.submit(&mut vec![Effect::Sync { file: file.clone(), tag: Tag(1) }]);
         // Appended after the sync was asked for, completed before it.
-        sim.files.get_mut(&file).unwrap().push_op(Op::Append(b"b".to_vec()));
+        crate::some(sim.files.get_mut(&file)).push_op(Op::Append(b"b".to_vec()));
         let mut out = Vec::new();
         sim.poll(&mut out, Deadline::NEVER);
         let file = &sim.files[&file];
@@ -4794,13 +4804,13 @@ mod tests {
                     1 => Op::At(sim.rng.below(20), vec![b'b'; sim.rng.index(5)]),
                     _ => Op::Cut(sim.rng.below(20)),
                 };
-                sim.files.get_mut(&file).unwrap().push_op(op);
+                crate::some(sim.files.get_mut(&file)).push_op(op);
                 let whole = sim.contents(&file);
                 assert_eq!(sim.files[&file].len(), wide_len(whole.len()), "seed {seed}");
                 let (at, len) = (sim.rng.index(25), sim.rng.index(25));
                 let from = at.min(whole.len());
                 assert_eq!(
-                    sim.read(&file, wide_len(at), len).unwrap(),
+                    crate::ok(sim.read(&file, wide_len(at), len)),
                     whole[from..(from + len).min(whole.len())],
                     "seed {seed}"
                 );
@@ -4812,12 +4822,12 @@ mod tests {
     /// anything else; once synced it is kept. Rename and mode take effect at once.
     #[test]
     fn a_write_at_an_offset_is_durable_after_its_sync_on_every_seed() {
-        let file = FileName::new("out/app").unwrap();
+        let file = crate::some(FileName::new("out/app"));
         for seed in 0..300 {
             let mut sim = Sim::new(seed, Faults::default());
             let mut effects =
                 vec![Effect::Write { file: file.clone(), bytes: b"aaaa".to_vec(), tag: Tag(0) }];
-            run_until_idle(&mut sim, &mut effects, |_, _| {}).expect("the effects end");
+            crate::ok(run_until_idle(&mut sim, &mut effects, |_, _| {}));
             let synced = seed % 2 == 0;
             let mut effects = vec![Effect::WriteAt {
                 file: file.clone(),
@@ -4825,12 +4835,11 @@ mod tests {
                 bytes: b"bbbb".to_vec(),
                 tag: Tag(1),
             }];
-            run_until_idle(&mut sim, &mut effects, |it, _| assert_eq!(it.done, Done::Written))
-            .expect("the effects end");
+            crate::ok(run_until_idle(&mut sim, &mut effects, |it, _| assert_eq!(it.done, Done::Written)));
             assert_eq!(sim.contents(&file), b"aabbbb");
             if synced {
                 let mut effects = vec![Effect::Sync { file: file.clone(), tag: Tag(2) }];
-                run_until_idle(&mut sim, &mut effects, |_, _| {}).expect("the effects end");
+                crate::ok(run_until_idle(&mut sim, &mut effects, |_, _| {}));
             }
             sim.crash();
             let after = sim.contents(&file);
@@ -4847,24 +4856,21 @@ mod tests {
             }
         }
         let mut sim = Sim::new(1, Faults::default());
-        let to = FileName::new("out/app.new").unwrap();
+        let to = crate::some(FileName::new("out/app.new"));
         let mut effects =
             vec![Effect::Write { file: to.clone(), bytes: b"new".to_vec(), tag: Tag(0) }];
-        run_until_idle(&mut sim, &mut effects, |_, _| {}).expect("the effects end");
+        crate::ok(run_until_idle(&mut sim, &mut effects, |_, _| {}));
         let mut effects = vec![Effect::Mode { file: to.clone(), mode: 0o755, tag: Tag(1) }];
-        run_until_idle(&mut sim, &mut effects, |it, _| assert_eq!(it.done, Done::Moded))
-        .expect("the effects end");
+        crate::ok(run_until_idle(&mut sim, &mut effects, |it, _| assert_eq!(it.done, Done::Moded)));
         let mut effects = vec![Effect::Rename { from: to.clone(), to: file.clone(), tag: Tag(2) }];
-        run_until_idle(&mut sim, &mut effects, |it, _| assert_eq!(it.done, Done::Renamed))
-        .expect("the effects end");
+        crate::ok(run_until_idle(&mut sim, &mut effects, |it, _| assert_eq!(it.done, Done::Renamed)));
         sim.crash();
         assert_eq!(
             (sim.contents(&file), sim.mode(&file), sim.exists(&to)),
             (b"new".to_vec(), Some(0o755), false),
         );
         let mut effects = vec![Effect::WriteAt { file: to, at: 0, bytes: vec![1], tag: Tag(3) }];
-        run_until_idle(&mut sim, &mut effects, |it, _| assert!(matches!(it.done, Done::Failed(_))))
-        .expect("the effects end");
+        crate::ok(run_until_idle(&mut sim, &mut effects, |it, _| assert!(matches!(it.done, Done::Failed(_)))));
     }
 
     /// What a test took from the user, or a mode that lets others write, is found by a check of
@@ -4873,21 +4879,20 @@ mod tests {
     #[test]
     fn a_private_directory_names_the_first_that_is_not_the_users_alone() {
         let mut sim = Sim::new(1, Faults::default());
-        let name = |it: &str| FileName::new(it).unwrap();
+        let name = |it: &str| crate::some(FileName::new(it));
         let (store, a, b) = (name("store"), name("store/a"), name("store/b"));
         let check = |sim: &mut Sim| {
             let mut found = None;
             let mut effects = vec![Effect::Private { dir: store.clone(), tag: Tag(9) }];
-            run_until_idle(sim, &mut effects, |it, _| found = Some(it.done))
-            .expect("the effects end");
-            found.expect("the check completed")
+            crate::ok(run_until_idle(sim, &mut effects, |it, _| found = Some(it.done)));
+            crate::some(found)
         };
         let mut effects = vec![
             Effect::Write { file: a.clone(), bytes: b"a".to_vec(), tag: Tag(0) },
             Effect::Write { file: b.clone(), bytes: b"b".to_vec(), tag: Tag(1) },
             Effect::Write { file: name("other/c"), bytes: b"c".to_vec(), tag: Tag(2) },
         ];
-        run_until_idle(&mut sim, &mut effects, |_, _| {}).expect("the effects end");
+        crate::ok(run_until_idle(&mut sim, &mut effects, |_, _| {}));
         assert_eq!(check(&mut sim), Done::Private(None));
         sim.chmod(&name("other/c"), 0o666);
         sim.set_access(&name("other"), Access::OtherUser);
@@ -4921,15 +4926,14 @@ mod tests {
             let mut done = None;
             let mut effects =
                 vec![Effect::Times { file: file.clone(), modified_ns: at, tag: Tag(1) }];
-            run_until_idle(&mut sim, &mut effects, |it, _| done = Some(it.done))
-            .expect("the effects end");
+            crate::ok(run_until_idle(&mut sim, &mut effects, |it, _| done = Some(it.done)));
             let after = sim.stamp(&file);
             assert_eq!(
                 (after.ino, after.size, after.mode),
                 (before.ino, before.size, before.mode),
                 "seed {seed}"
             );
-            match done.expect("completed") {
+            match crate::some(done) {
                 Done::Timed => {
                     assert_eq!(after.mtime_ns, at, "seed {seed}");
                     assert!(after.ctime_ns > before.ctime_ns, "seed {seed}");
@@ -4948,8 +4952,7 @@ mod tests {
                 Effect::Stat { file: file.clone(), tag: Tag(2) },
                 Effect::List { dir: name("target").into(), tag: Tag(3) },
             ];
-            run_until_idle(&mut sim, &mut effects, |it, _| _ = seen.insert(it.tag.0, it.done))
-            .expect("the effects end");
+            crate::ok(run_until_idle(&mut sim, &mut effects, |it, _| _ = seen.insert(it.tag.0, it.done)));
             let Done::Stat(Some(stat)) = seen[&2] else { panic!("seed {seed}: {:?}", seen[&2]) };
             assert_eq!((stat.len, stat.dir, stat.modified_ns), (33, false, at), "seed {seed}");
             let Done::Listed(listed) = &seen[&3] else { panic!("seed {seed}: {:?}", seen[&3]) };
@@ -4966,12 +4969,12 @@ mod tests {
                 Effect::Times { file: name("target/never-written"), modified_ns: at, tag: Tag(4) },
                 Effect::Rename { from: file.clone(), to: moved.clone(), tag: Tag(5) },
             ];
-            run_until_idle(&mut sim, &mut effects, |it, effects| {
+            crate::ok(run_until_idle(&mut sim, &mut effects, |it, effects| {
                 if it.tag == Tag(5) {
                     effects.push(Effect::Times { file: file.clone(), modified_ns: 1, tag: Tag(6) });
                 }
                 seen.insert(it.tag.0, it.done);
-            }).expect("the effects end");
+            }));
             assert!(
                 matches!(&seen[&4], Done::Failed(why) if why.0.contains("target/never-written")),
                 "seed {seed}: {:?}",
@@ -4991,9 +4994,9 @@ mod tests {
             );
             let mut effects =
                 vec![Effect::Write { file: moved.clone(), bytes: b"again".to_vec(), tag: Tag(7) }];
-            run_until_idle(&mut sim, &mut effects, |it, _| {
+            crate::ok(run_until_idle(&mut sim, &mut effects, |it, _| {
                 assert_eq!(it.done, Done::Written, "seed {seed}")
-            }).expect("the effects end");
+            }));
             assert_ne!(sim.stamp(&moved).mtime_ns, at, "seed {seed}: a write moves the mtime on");
         }
     }
@@ -5254,15 +5257,29 @@ mod tests {
             let mut heard = Vec::new();
             let mut lost = false;
             let mut ended = false;
-            run_until_idle(&mut sim, &mut effects, |done, _| match done.done {
+            crate::ok(run_until_idle(&mut sim, &mut effects, |done, _| match done.done {
                 Done::Changed { files, lost: was_lost } => {
                     assert!(!ended, "seed {seed}: a change after the end");
                     lost |= was_lost;
                     heard.extend(files);
                 }
                 Done::Unwatched => ended = true,
-                _ => {}
-            }).expect("the effects end");
+                Done::Read(_) | Done::ReadInto { .. } | Done::ReadMany(_) | Done::Appended
+                | Done::Synced | Done::Ordered | Done::WrittenBack | Done::Truncated | Done::Written
+                | Done::Listed(_) | Done::Renamed | Done::Moded | Done::Private(_) | Done::Timed
+                | Done::Cloned | Done::Copied { .. } | Done::Prewarmed { .. } | Done::Linked
+                | Done::Stat(_) | Done::Removed | Done::Locked | Done::Contended | Done::Unlocked
+                | Done::Journaled(_) | Done::Stamped(_) | Done::Entries(_) | Done::Pressed { .. }
+                | Done::Flushed | Done::Fired | Done::Mapped(_) | Done::MappedWrite(_)
+                | Done::Exited(_) | Done::Accepted { .. } | Done::Connected { .. }
+                | Done::Unlistened | Done::Sent(_) | Done::HungUp | Done::Broken { .. }
+                | Done::Bound { .. } | Done::Datagrams(_) | Done::SentDatagrams(_)
+                | Done::DatagramsFailed { .. } | Done::Unbound | Done::Resolved(_)
+                | Done::Unresolved(_) | Done::Wall(_) | Done::Random(_) | Done::Roots(_)
+                | Done::Untrusted(_) | Done::MadeDir | Done::RemovedDir | Done::Ancestors(_)
+                | Done::Allocated | Done::Discarded | Done::Advised | Done::Swapped
+                | Done::WrittenMany { .. } | Done::Failed(_) => {}
+            }));
             assert!(ended, "seed {seed}");
             assert!(!heard.contains(&name("target/out")), "seed {seed}");
             if !lost {
@@ -5287,11 +5304,11 @@ mod tests {
             }
             let mut ended = false;
             let mut effects = Vec::new();
-            run_until_idle(&mut sim, &mut effects, |done, _| match done.done {
+            crate::ok(run_until_idle(&mut sim, &mut effects, |done, _| match done.done {
                 Done::Changed { .. } => assert!(!ended, "seed {seed}: a change after the end"),
                 Done::Unwatched => ended = true,
                 other => panic!("seed {seed}: {other:?}"),
-            }).expect("the effects end");
+            }));
             assert!(ended && sim.in_flight() == 0, "seed {seed}");
             // Changes told for after the end are not in flight: each is due, and dropped.
             let mut out = Vec::new();
@@ -5308,8 +5325,7 @@ mod tests {
             sim.change(&name("src/again"), b"3");
             let mut heard = Vec::new();
             sim.submit(&mut vec![Effect::Unwatch { tag: Tag(9) }]);
-            run_until_idle(&mut sim, &mut effects, |done, _| heard.push(done.done))
-            .expect("the effects end");
+            crate::ok(run_until_idle(&mut sim, &mut effects, |done, _| heard.push(done.done)));
             assert_eq!(heard.last(), Some(&Done::Unwatched), "seed {seed}");
         }
         assert!(raced > 0 && clean > 0, "raced on {raced} seeds, clean on {clean}");
@@ -5328,7 +5344,7 @@ mod tests {
             effects.push(Effect::Unwatch { tag: Tag(9) });
             let (mut heard, mut at_flush, mut refused, mut ended) =
                 (Vec::new(), None, false, false);
-            run_until_idle(&mut sim, &mut effects, |done, _| match (done.tag.0, done.done) {
+            crate::ok(run_until_idle(&mut sim, &mut effects, |done, _| match (done.tag.0, done.done) {
                 (9, Done::Changed { files, .. }) => {
                     assert!(!ended, "seed {seed}: a change after the end");
                     heard.extend(files);
@@ -5342,7 +5358,7 @@ mod tests {
                 }
                 (11, Done::Failed(_)) => refused = true,
                 other => panic!("seed {seed}: {other:?}"),
-            }).expect("the effects end");
+            }));
             assert_eq!(at_flush, Some(vec![name("src/a"), name("src/b")]), "seed {seed}");
             assert!(refused && ended, "seed {seed}");
             assert_eq!(sim.in_flight(), 0);
@@ -5358,8 +5374,7 @@ mod tests {
             Effect::Link { from: name("store/v"), to: name("target/b"), tag: Tag(2) },
         ];
         let mut seen = BTreeMap::new();
-        run_until_idle(&mut sim, &mut effects, |done, _| _ = seen.insert(done.tag, done.done))
-        .expect("the effects end");
+        crate::ok(run_until_idle(&mut sim, &mut effects, |done, _| _ = seen.insert(done.tag, done.done)));
         assert!(matches!(&seen[&Tag(1)], Done::Failed(why) if why.0.contains("does not copy")));
         assert_eq!(seen[&Tag(2)], Done::Linked);
         assert!(!sim.exists(&name("target/a")));
@@ -5379,7 +5394,7 @@ mod tests {
             Effect::Link { from: name("store/v"), to: name("target/b"), tag: Tag(1) },
             Effect::Clone { from: name("store/v"), to: name("target/c"), tag: Tag(2) },
         ];
-        run_until_idle(&mut sim, &mut effects, |_, _| {}).expect("the effects end");
+        crate::ok(run_until_idle(&mut sim, &mut effects, |_, _| {}));
         let (from, to) = (sim.stamp(&name("store/v")), sim.stamp(&name("target/b")));
         assert_eq!((from.ino, from.mtime_ns, from.ctime_ns), (to.ino, to.mtime_ns, to.ctime_ns));
         assert_eq!(from.mtime_ns, before.mtime_ns, "a link moves no mtime");
@@ -5437,8 +5452,7 @@ mod tests {
                 Effect::Kill { tag: Tag(99) },
             ];
             let mut seen = BTreeMap::new();
-            run_until_idle(&mut sim, &mut effects, |done, _| _ = seen.insert(done.tag, done.done))
-            .expect("the effects end");
+            crate::ok(run_until_idle(&mut sim, &mut effects, |done, _| _ = seen.insert(done.tag, done.done)));
             assert_eq!(sim.in_flight(), 0);
             let Done::Exited(echoed) = &seen[&Tag(1)] else { panic!("seed {seed}: {seen:?}") };
             assert_eq!((echoed.code, echoed.stdout.as_slice()), (Some(0), &b"input"[..]));
@@ -5519,7 +5533,7 @@ mod tests {
             let mut effects = vec![Effect::Listen { at: at.clone(), options: crate::sockopt::Tcp::DEFAULT, tag: Tag(1) }];
             sim.submit(&mut effects);
             effects.push(Effect::Connect { at: at.clone(), options: crate::sockopt::Tcp::DEFAULT, tag: Tag(2) });
-            let outside = sim.dial(&at).unwrap();
+            let outside = crate::ok(sim.dial(&at));
             sim.peer_send(outside, b"from outside");
             let mut client = None;
             // What each server end received, and whether it has heard the hang-up.
@@ -5557,12 +5571,12 @@ mod tests {
                                 bytes.is_empty() && bytes.capacity() >= 5,
                                 "seed {seed}: {bytes:?}"
                             );
-                            let conn = client.expect("connected");
+                            let conn = crate::some(client);
                             effects.push(Effect::Hangup { conn, tag: Tag(4) });
                         }
                         Done::Read(mut bytes) => {
-                            let conn = receiving.remove(&done.tag).expect("a receive's");
-                            let (got, ended) = heard.get_mut(&conn).expect("accepted");
+                            let conn = crate::some(receiving.remove(&done.tag));
+                            let (got, ended) = crate::some(heard.get_mut(&conn));
                             match bytes.is_empty() {
                                 true => *ended = true,
                                 false => {
@@ -5595,7 +5609,7 @@ mod tests {
                 }
             }
             assert_eq!(heard[&outside].0, b"from outside", "seed {seed}");
-            let inside = heard.keys().find(|&&it| it != outside).expect("the client's end");
+            let inside = crate::some(heard.keys().find(|&&it| it != outside));
             assert_eq!(heard[inside].0, b"hello", "seed {seed}");
             assert_eq!(sim.peer_received(outside), b"reply", "seed {seed}");
             assert_eq!(sim.in_flight(), 0, "seed {seed}");
@@ -5614,7 +5628,7 @@ mod tests {
         for seed in 0..300 {
             let mut sim = Sim::new(seed, Faults::default());
             sim.submit(&mut vec![Effect::Listen { at: at.clone(), options: crate::sockopt::Tcp::DEFAULT, tag: Tag(1) }]);
-            let conn = sim.dial(&at).unwrap();
+            let conn = crate::ok(sim.dial(&at));
             let mut seen = BTreeMap::new();
             let mut out = Vec::new();
             while !seen.contains_key(&Tag(1)) {
@@ -5639,8 +5653,7 @@ mod tests {
                 Effect::Recv { conn, most: 16, into: b"again".to_vec(), tag: Tag(4) },
                 Effect::Unlisten { tag: Tag(1) },
             ];
-            run_until_idle(&mut sim, &mut effects, |it, _| _ = seen.insert(it.tag, it.done))
-            .expect("the effects end");
+            crate::ok(run_until_idle(&mut sim, &mut effects, |it, _| _ = seen.insert(it.tag, it.done)));
             assert_eq!(seen[&Tag(3)], Done::HungUp, "seed {seed}");
             assert!(
                 matches!(&seen[&Tag(4)], Done::Broken { buffer, error } if buffer == b"again" && error.0.contains("no connection")),
@@ -5700,7 +5713,7 @@ mod tests {
                 let pick = (!conns.is_empty()).then(|| rng.index(conns.len()));
                 match (rng.below(5), pick) {
                     (0, _) | (_, None) => {
-                        conns.push(sim.dial(&at).unwrap());
+                        conns.push(crate::ok(sim.dial(&at)));
                         model.insert(conns.len() - 1, Old::default());
                     }
                     (1, Some(at)) => {
@@ -5714,7 +5727,7 @@ mod tests {
                                 old.outbox.push(step.to_le_bytes()[0]);
                                 true
                             }
-                            _ => false,
+                            Some(_) | None => false,
                         };
                         assert_eq!(matches!(done, Done::Sent(_)), want, "seed {seed} step {step}");
                         let (Done::Sent(buffer) | Done::Broken { buffer, .. }) = &done else {
@@ -5738,7 +5751,7 @@ mod tests {
                                 }
                                 true
                             }
-                            _ => false,
+                            Some(_) | None => false,
                         };
                         assert_eq!(done == Done::HungUp, want, "seed {seed} step {step}");
                     }
@@ -5783,7 +5796,7 @@ mod tests {
             sim.submit(&mut vec![Effect::Listen { at: at.clone(), options: crate::sockopt::Tcp::DEFAULT, tag: Tag(1) }]);
             let refused = sim.dial_as(&at, SIM_USER + 1).expect_err("a foreign dial was taken");
             assert!(refused.0.contains(&format!("uid {}", SIM_USER + 1)) && refused.0.contains("unread"), "seed {seed}: {}", refused.0);
-            let ours = sim.dial(&at).expect("the listen goes on after a refusal");
+            let ours = crate::ok(sim.dial(&at));
             sim.peer_send(ours, b"ask");
             let mut accepted = Vec::new();
             let mut out = Vec::new();
@@ -5791,7 +5804,22 @@ mod tests {
                 sim.poll(&mut out, Deadline::NEVER);
                 accepted.extend(out.drain(..).filter_map(|it| match it.done {
                     Done::Accepted { conn } => Some(conn),
-                    _ => None,
+                    Done::Read(_) | Done::ReadInto { .. } | Done::ReadMany(_) | Done::Appended
+                    | Done::Synced | Done::Ordered | Done::WrittenBack | Done::Truncated
+                    | Done::Written | Done::Listed(_) | Done::Renamed | Done::Moded
+                    | Done::Private(_) | Done::Timed | Done::Cloned | Done::Copied { .. }
+                    | Done::Prewarmed { .. } | Done::Linked | Done::Stat(_) | Done::Removed
+                    | Done::Locked | Done::Contended | Done::Unlocked | Done::Changed { .. }
+                    | Done::Journaled(_) | Done::Stamped(_) | Done::Entries(_) | Done::Unwatched
+                    | Done::Pressed { .. } | Done::Flushed | Done::Fired | Done::Mapped(_)
+                    | Done::MappedWrite(_) | Done::Exited(_) | Done::Connected { .. }
+                    | Done::Unlistened | Done::Sent(_) | Done::HungUp | Done::Broken { .. }
+                    | Done::Bound { .. } | Done::Datagrams(_) | Done::SentDatagrams(_)
+                    | Done::DatagramsFailed { .. } | Done::Unbound | Done::Resolved(_)
+                    | Done::Unresolved(_) | Done::Wall(_) | Done::Random(_) | Done::Roots(_)
+                    | Done::Untrusted(_) | Done::MadeDir | Done::RemovedDir | Done::Ancestors(_)
+                    | Done::Allocated | Done::Discarded | Done::Advised | Done::Swapped
+                    | Done::WrittenMany { .. } | Done::Failed(_) => None,
                 }));
                 if !accepted.is_empty() {
                     break;
@@ -5811,10 +5839,10 @@ mod tests {
             }
             assert_eq!(seen.get(&Tag(2)), Some(&Done::Read(b"ask".to_vec())), "seed {seed}");
             let mut effects = vec![Effect::Hangup { conn: ours, tag: Tag(3) }, Effect::Unlisten { tag: Tag(1) }];
-            run_until_idle(&mut sim, &mut effects, |it, _| _ = seen.insert(it.tag, it.done)).expect("the effects end");
+            crate::ok(run_until_idle(&mut sim, &mut effects, |it, _| _ = seen.insert(it.tag, it.done)));
             sim.peer_hangup(ours);
         }
-        let tcp = Address::Tcp("127.0.0.1:8081".parse().unwrap());
+        let tcp = Address::Tcp(crate::ok("127.0.0.1:8081".parse()));
         let mut sim = Sim::new(0, Faults::default());
         sim.submit(&mut vec![Effect::Listen { at: tcp.clone(), options: crate::sockopt::Tcp::DEFAULT, tag: Tag(1) }]);
         assert!(sim.dial_as(&tcp, SIM_USER + 1).is_ok(), "a TCP peer has no uid to refuse");
@@ -5823,7 +5851,7 @@ mod tests {
     #[test]
     fn a_connect_to_nothing_and_a_second_listen_fail() {
         let mut sim = Sim::new(2, Faults::default());
-        let at = Address::Tcp("127.0.0.1:8080".parse().unwrap());
+        let at = Address::Tcp(crate::ok("127.0.0.1:8080".parse()));
         let mut effects = vec![
             Effect::Connect { at: at.clone(), options: crate::sockopt::Tcp::DEFAULT, tag: Tag(1) },
             Effect::Listen { at: at.clone(), options: crate::sockopt::Tcp::DEFAULT, tag: Tag(2) },
@@ -5833,8 +5861,7 @@ mod tests {
         effects.push(Effect::Unlisten { tag: Tag(2) });
         effects.push(Effect::Unlisten { tag: Tag(4) });
         let mut seen = BTreeMap::new();
-        run_until_idle(&mut sim, &mut effects, |done, _| _ = seen.insert(done.tag, done.done))
-        .expect("the effects end");
+        crate::ok(run_until_idle(&mut sim, &mut effects, |done, _| _ = seen.insert(done.tag, done.done)));
         assert!(matches!(&seen[&Tag(1)], Done::Failed(why) if why.0.contains("refused")));
         assert_eq!(seen[&Tag(2)], Done::Unlistened);
         assert!(matches!(&seen[&Tag(3)], Done::Failed(_)));
@@ -5986,8 +6013,7 @@ mod tests {
     /// Runs `effects` on `sim` until idle: each one's end by its tag.
     fn ran(sim: &mut Sim, mut effects: Vec<Effect>) -> BTreeMap<Tag, Done> {
         let mut seen = BTreeMap::new();
-        run_until_idle(sim, &mut effects, |done, _| _ = seen.insert(done.tag, done.done))
-        .expect("the effects end");
+        crate::ok(run_until_idle(sim, &mut effects, |done, _| _ = seen.insert(done.tag, done.done)));
         seen
     }
 
@@ -6092,7 +6118,7 @@ mod tests {
     #[expect(unsafe_code, reason = "register test memory accessed only by Sim on this thread")]
     fn memory(len: usize) -> crate::Memory {
         // SAFETY: `Memory::new`'s contract holds under `Sim` on the test's one thread.
-        unsafe { crate::Memory::new("the simulation's tests", len) }.expect("a free region")
+        crate::ok(unsafe { crate::Memory::new("the simulation's tests", len) })
     }
 
     fn read_into(file: &FileName, at: u64, into: crate::Span, tag: u64) -> Effect {
@@ -6121,18 +6147,18 @@ mod tests {
         sim.change(&file, b"0123456789");
         sim.submit(&mut vec![read_into(&file, 2, memory.span(0, 4), 1)]);
         let mut held = [0; 4];
-        memory.read(0, &mut held).expect("within test memory");
+        crate::ok(memory.read(0, &mut held));
         assert_eq!(held, [SCRIBBLE; 4]);
         let mut out = Vec::new();
         while out.is_empty() {
             sim.poll(&mut out, Deadline::NEVER);
         }
         assert_eq!(out[0].done, Done::ReadInto { len: 4 });
-        memory.read(0, &mut held).expect("within test memory");
+        crate::ok(memory.read(0, &mut held));
         assert_eq!(&held, b"2345");
-        memory.write(100, b"asked").expect("within test memory");
+        crate::ok(memory.write(100, b"asked"));
         sim.submit(&mut vec![write_from(&file, 0, memory.span(100, 5), 2)]);
-        memory.write(100, b"later").expect("within test memory");
+        crate::ok(memory.write(100, b"later"));
         out.clear();
         while out.is_empty() {
             sim.poll(&mut out, Deadline::NEVER);
@@ -6157,12 +6183,12 @@ mod tests {
         for seed in 0..4000 {
             let mut sim = Sim::new(seed, Faults::default());
             let mut memory = memory(4096);
-            memory.fill(0, 4096, b'x').expect("within test memory");
+            crate::ok(memory.fill(0, 4096, b'x'));
             sim.change(&file, &[0; 4096]);
             let mut effects = vec![write_from(&file, 0, memory.span(0, 4096), 1)];
             // On odd seeds the write is still in flight at the crash.
             match seed % 2 {
-                0 => run_until_idle(&mut sim, &mut effects, |_, _| {}).expect("the effects end"),
+                0 => crate::ok(run_until_idle(&mut sim, &mut effects, |_, _| {})),
                 _ => sim.submit(&mut effects),
             }
             sim.crash();
@@ -6204,22 +6230,20 @@ mod tests {
         }
         assert_eq!(out[0].done, Done::ReadInto { len: 8 });
         let mut held = [0; 8];
-        memory.read(0, &mut held).expect("within test memory");
+        crate::ok(memory.read(0, &mut held));
         assert_eq!(&held, b"abXYefgh");
         sim.fail_reads(name("pool"), 1);
         let mut failed = None;
-        run_until_idle(&mut sim, &mut vec![read_into(&file, 0, memory.span(0, 8), 2)], |it, _| {
+        crate::ok(run_until_idle(&mut sim, &mut vec![read_into(&file, 0, memory.span(0, 8), 2)], |it, _| {
             failed = Some(it.done)
-        })
-        .expect("the effects end");
+        }));
         assert!(matches!(failed, Some(Done::Failed(_))), "{failed:?}");
         sim.crash();
         sim.short_reads(name("pool"), 1);
         let mut cut = None;
-        run_until_idle(&mut sim, &mut vec![read_into(&file, 0, memory.span(0, 8), 3)], |it, _| {
+        crate::ok(run_until_idle(&mut sim, &mut vec![read_into(&file, 0, memory.span(0, 8), 3)], |it, _| {
             cut = Some(it.done)
-        })
-        .expect("the effects end");
+        }));
         assert!(matches!(cut, Some(Done::ReadInto { len }) if len < 8), "{cut:?}");
     }
 }

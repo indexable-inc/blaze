@@ -7,7 +7,7 @@ use blaze_trace::debug;
 
 use crate::attr::get_attrs_from_stmt;
 use crate::config::StyleEdition;
-use crate::config::lists::*;
+use crate::config::lists::{DefinitiveListTactic, ListTactic};
 use crate::expr::{block_contains_comment, is_simple_block, is_unsafe_block, rewrite_cond};
 use crate::items::{span_hi_for_param, span_lo_for_param};
 use crate::lists::{ListFormatting, Separator, definitive_tactic, itemize_list, write_list};
@@ -17,7 +17,8 @@ use crate::shape::Shape;
 use crate::source_map::SpanUtils;
 use crate::types::rewrite_bound_params;
 use crate::utils::{
-    NodeIdExt, format_coro, last_line_width, left_most_sub_expr, outer_attributes, stmt_expr,
+    NodeIdExt, first_line_width, format_coro, last_line_width, left_most_sub_expr, outer_attributes,
+    stmt_expr,
 };
 
 // This module is pretty messy because of the rules around closures and blocks:
@@ -68,7 +69,7 @@ pub(crate) fn rewrite_closure(
         }
 
         let result = match fn_decl.output {
-            ast::FnRetTy::Default(_) if !context.inside_macro() => {
+            ast::FnRetTy::Default(_) if fn_decl.effects.is_none() && !context.inside_macro() => {
                 try_rewrite_without_block(body, &prefix, context, shape, body_shape)
             }
             ast::FnRetTy::Default(_) | ast::FnRetTy::Ty(_) => Err(RewriteError::Unknown),
@@ -316,7 +317,19 @@ fn rewrite_closure_fn_decl(
     // 1 = |
     let param_offset = nested_shape.indent + 1;
     let param_shape = nested_shape.offset_left(1, span)?.visual_indent(0);
-    let ret_str = fn_decl.output.rewrite_result(context, param_shape)?;
+    let mut ret_str = fn_decl
+        .output
+        .rewrite_return_type(context, param_shape, fn_decl.effects.is_some())?;
+    if let Some(row) = &fn_decl.effects {
+        ret_str = crate::comment::combine_strs_with_missing_comments(
+            context,
+            &ret_str,
+            &row.indented(param_shape.indent, context),
+            crate::utils::mk_sp(fn_decl.output.span().hi(), row.span.lo()),
+            param_shape,
+            true,
+        )?;
+    }
 
     let param_items = itemize_list(
         context.snippet_provider,
@@ -332,7 +345,8 @@ fn rewrite_closure_fn_decl(
     );
     let item_vec = param_items.collect::<Vec<_>>();
     // 1 = space between parameters and return type.
-    let horizontal_budget = nested_shape.width.saturating_sub(ret_str.len() + 1);
+    let ret_width = first_line_width(&ret_str) + 1;
+    let horizontal_budget = nested_shape.width.saturating_sub(ret_width);
     let tactic = definitive_tactic(
         &item_vec,
         ListTactic::HorizontalVertical,
@@ -340,7 +354,7 @@ fn rewrite_closure_fn_decl(
         horizontal_budget,
     );
     let param_shape = match tactic {
-        DefinitiveListTactic::Horizontal => param_shape.sub_width(ret_str.len() + 1, span)?,
+        DefinitiveListTactic::Horizontal => param_shape.sub_width(ret_width, span)?,
         DefinitiveListTactic::Vertical
         | DefinitiveListTactic::Mixed
         | DefinitiveListTactic::SpecialMacro(_) => param_shape,
@@ -388,6 +402,10 @@ pub(crate) fn rewrite_last_closure(
             fn_decl_span: _,
             fn_arg_span: _,
         } = **closure;
+        // An effect row requires a block even when the return type is inferred.
+        if fn_decl.effects.is_some() {
+            return expr.rewrite_result(context, shape);
+        }
         let body = match body.kind {
             ast::ExprKind::Block(ref block, ref label)
                 if !is_unsafe_block(block)

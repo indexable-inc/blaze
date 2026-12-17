@@ -123,8 +123,10 @@ pub(crate) fn last(text: &[u8], base: &str, path: &str, directory: bool) -> Opti
         if only_directory && !directory {
             continue;
         }
-        if matches(pattern, base, path).expect("table row within ignore match budget") {
-            answer = Some(!negated);
+        match matches(pattern, base, path) {
+            Err(error) => panic!("table row within ignore match budget: {error:?}"),
+            Ok(false) => {}
+            Ok(true) => answer = Some(!negated),
         }
     }
     answer

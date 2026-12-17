@@ -194,13 +194,13 @@ fn asked_growth_failure_preserves_the_previous_atoms() {
     let storage = Erased::new(&fail);
     {
         let mut asked = Asked::new_in(storage.handle());
-        asked.push("a", None, true).expect("first atom");
+        crate::ok(asked.push("a", None, true));
         let before = asked.bytes.0.len();
         fail.fail_at(fail.seen());
         let name = "a longer name that forces a growth beyond the initial allocation";
         assert!(matches!(asked.push(name, Some("value"), false), Err(KeptError::OutOfMemory(_))));
         assert_eq!((asked.len(), asked.bytes.0.len()), (1, before));
-        asked.push(name, Some("value"), false).expect("retry");
+        crate::ok(asked.push(name, Some("value"), false));
         assert!(AskedIter::checked(&asked.bytes.0, asked.len()).is_ok());
     }
     counting.assert_empty();

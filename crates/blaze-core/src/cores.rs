@@ -428,10 +428,13 @@ fn nice_at_least(_nice: i32) -> Result<(), PriorityError> {
 mod tests {
     use std::ffi::OsStr;
 
-    use super::*;
+    use super::{
+        Cores, CoresError, HostEnvironment, NESTED, NICE, NonZero, PowerMode, PowerPlan, PowerSource,
+        QosPolicy, Setting, default_budget, of, parse, split,
+    };
 
     fn n(it: usize) -> NonZero<usize> {
-        NonZero::new(it).unwrap()
+        crate::some(NonZero::new(it))
     }
 
     #[test]
@@ -451,9 +454,9 @@ mod tests {
         use PowerSource::{Ac, Battery, Unknown};
         use QosPolicy::{Default, Full, Utility};
 
-        let all = parse(Some(OsStr::new("all"))).unwrap();
-        let exact = parse(Some(OsStr::new("40"))).unwrap();
-        let unset = parse(None).unwrap();
+        let all = crate::ok(parse(Some(OsStr::new("all"))));
+        let exact = crate::ok(parse(Some(OsStr::new("40"))));
+        let unset = crate::ok(parse(None));
         for (macos, headless, source, perf_cores, auto, eco) in [
             (true, false, Battery, Some(n(8)), (4, Utility, Some(NICE)), 4),
             (true, true, Battery, Some(n(8)), (4, Utility, Some(NICE)), 4),
@@ -553,15 +556,15 @@ mod tests {
     #[test]
     fn budgets_agree_by_budget_and_priority() {
         let daemon = Cores::resolve(Setting::Default, n(18));
-        assert!(daemon.agrees(&of(None, n(18)).unwrap()));
-        assert!(daemon.agrees(&of(Some("16".as_ref()), n(18)).unwrap()));
-        assert!(!daemon.agrees(&of(Some("all".as_ref()), n(18)).unwrap()));
+        assert!(daemon.agrees(&crate::ok(of(None, n(18)))));
+        assert!(daemon.agrees(&crate::ok(of(Some("16".as_ref()), n(18)))));
+        assert!(!daemon.agrees(&crate::ok(of(Some("all".as_ref()), n(18)))));
         assert_eq!(
             of(Some("x".as_ref()), n(18)),
             Err(CoresError::Invalid { value: "x".to_owned() })
         );
         // `all` on a machine the default would also give every core still differs: priority.
         let all = Cores::resolve(Setting::All, n(18));
-        assert!(!all.agrees(&of(Some("18".as_ref()), n(18)).unwrap()));
+        assert!(!all.agrees(&crate::ok(of(Some("18".as_ref()), n(18)))));
     }
 }

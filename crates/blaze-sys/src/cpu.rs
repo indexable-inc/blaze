@@ -471,7 +471,7 @@ mod x86 {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{CpuFeatures, Cpuid, HWCAP, HWCAP2, OSXSAVE};
 
     /// Each HWCAP bit is the kernel's (libc's constants on the target that has them) and maps
     /// to its one feature; no other bit sets anything.
@@ -550,7 +550,8 @@ mod tests {
     fn detect_agrees_with_std() {
         // aarch64 Linux takes the process's facts; the test process's source is `/proc`.
         #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
-        let found = CpuFeatures::detect(&crate::facts::Aux::from_proc().unwrap()).unwrap_or_else(|error| panic!("{error}"));
+        let found = CpuFeatures::detect(&crate::test_support::ok(crate::facts::Aux::from_proc()))
+            .unwrap_or_else(|error| panic!("{error}"));
         #[cfg(not(all(target_arch = "aarch64", target_os = "linux")))]
         let found = CpuFeatures::detect().unwrap_or_else(|error| panic!("{error}"));
         assert!(found.contains(CpuFeatures::built()), "{found:?} lacks the built {:?}", CpuFeatures::built());

@@ -272,6 +272,16 @@ mod model {
 
     use super::{Condition, ConditionError, MOST_CONDITIONS, Space, Value, Var};
 
+    impl Condition {
+        #[track_caller]
+        fn requiring(self, var: Var, value: Value) -> Self {
+            match crate::ok(self.with(var, value)) {
+                Some(condition) => condition,
+                None => panic!("conflicting assignment {var} = {value}"),
+            }
+        }
+    }
+
     /// The bug this test plants to show its oracle catches it.
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
     enum Plant {
@@ -301,7 +311,7 @@ mod model {
     }
 
     fn draw(tape: &Tape) -> World {
-        let targets = 1 + u16::try_from(tape.index(3, "targets")).expect("under three targets");
+        let targets = 1 + crate::ok(u16::try_from(tape.index(3, "targets")));
         let features = tape.index(4, "features");
         let mut values = Vec::from([targets]);
         values.extend((0..features).map(|_| 2));
@@ -311,7 +321,7 @@ mod model {
         for a in 1..=features {
             for b in a + 1..=features {
                 if tape.one_in(3, "feature dependency") {
-                    implications.push((Var::try_from(a).expect("feature"), Var::try_from(b).expect("feature")));
+                    implications.push((crate::ok(Var::try_from(a)), crate::ok(Var::try_from(b))));
                 }
             }
         }
@@ -334,7 +344,7 @@ mod model {
             .map(|i| {
                 (0..tape.index(5, "steps"))
                     .map(|_| match tape.index(if i == 0 { 2 } else { 3 }, "step") {
-                        0 => Step::Atom(Var::try_from(tape.index(vars, "variable")).expect("variable")),
+                        0 => Step::Atom(crate::ok(Var::try_from(tape.index(vars, "variable")))),
                         1 => Step::SkipIfOdd,
                         _ => Step::Use(tape.index(i, "used item")),
                     })
@@ -355,7 +365,7 @@ mod model {
 
     /// One full configuration, directly.
     fn eval(world: &World, item: usize, config: &[Value]) -> u64 {
-        let mut h = u64::try_from(item).expect("item index");
+        let mut h = crate::ok(u64::try_from(item));
         let mut skip = false;
         for step in &world.items[item] {
             if core::mem::take(&mut skip) {
@@ -380,7 +390,7 @@ mod model {
     /// One entry of `item` under `under`, using the stored records of earlier items.
     fn run(world: &World, records: &Records, item: usize, under: &Condition) -> Result<Ran, Broke> {
         let harness = |e: ConditionError| Broke::Harness(format!("{e}"));
-        let mut h = u64::try_from(item).expect("item index");
+        let mut h = crate::ok(u64::try_from(item));
         let mut read = Condition::ANY;
         let mut skip = false;
         for step in &world.items[item] {
@@ -439,7 +449,7 @@ mod model {
                     Ran::Need(var) => {
                         let forks: Vec<Condition> =
                             space.fork(&under, var).map_err(|e| Broke::Harness(format!("{e}")))?.collect();
-                        conditions = (conditions + u32::try_from(forks.len()).expect("fork count")).saturating_sub(1);
+                        conditions = (conditions + crate::ok(u32::try_from(forks.len()))).saturating_sub(1);
                         if conditions > MOST_CONDITIONS {
                             return Err(Broke::Harness(format!("{}", ConditionError::OverCap { conditions, vars: under })));
                         }
@@ -468,7 +478,7 @@ mod model {
         for (at, config) in configs(&world).iter().enumerate() {
             let mut full = Condition::ANY;
             for (var, value) in config.iter().enumerate() {
-                let var = Var::try_from(var).expect("variable");
+                let var = crate::ok(Var::try_from(var));
                 full = full.with(var, *value)
                     .map_err(|cause| Broke::Harness(format!("config {at}: {cause}")))?
                     .ok_or_else(|| Broke::Harness(format!("config {at} disagrees on variable {var}")))?;
@@ -509,20 +519,20 @@ mod model {
 
     #[test]
     fn a_condition_is_sorted_and_implies_its_parts() {
-        let a = Condition::ANY.with(3, 1).unwrap().unwrap().with(1, 0).unwrap().unwrap();
+        let a = Condition::ANY.requiring(3, 1).requiring(1, 0);
         assert_eq!(a.atoms(), &[(1, 0), (3, 1)]);
-        assert!(a.implies(&Condition::ANY.with(3, 1).unwrap().unwrap()));
+        assert!(a.implies(&Condition::ANY.requiring(3, 1)));
         assert!(!Condition::ANY.implies(&a));
-        assert_eq!(a.with(1, 1).unwrap(), None);
+        assert_eq!(a.with(1, 1), Ok(None));
     }
 
     #[test]
     fn conjunction_detects_conflicts_before_the_atom_limit_in_either_order() {
         let mut a = Condition::ANY;
         for var in 1u16..=16 {
-            a = a.with(var, 1).unwrap().unwrap();
+            a = a.requiring(var, 1);
         }
-        let b = Condition::ANY.with(0, 1).unwrap().unwrap().with(16, 0).unwrap().unwrap();
+        let b = Condition::ANY.requiring(0, 1).requiring(16, 0);
         assert_eq!(a.and(&b), Ok(None));
         assert_eq!(b.and(&a), Ok(None));
     }
@@ -531,11 +541,11 @@ mod model {
     fn compatible_conjunction_counts_distinct_variables() {
         let mut a = Condition::ANY;
         for var in 1u16..=15 {
-            a = a.with(var, 1).unwrap().unwrap();
+            a = a.requiring(var, 1);
         }
-        let b = Condition::ANY.with(15, 1).unwrap().unwrap().with(16, 1).unwrap().unwrap();
+        let b = Condition::ANY.requiring(15, 1).requiring(16, 1);
         assert_eq!(a.and(&b), a.with(16, 1));
-        let c = b.with(17, 1).unwrap().unwrap();
+        let c = b.requiring(17, 1);
         assert_eq!(a.and(&c), Err(ConditionError::TooManyAtoms { var: 17 }));
     }
 
@@ -546,13 +556,13 @@ mod model {
         let closed_sorted = [(0, 1), (0, 2), (1, 2), (260, 270), (260, 280), (270, 280)];
         let s = Space { values: &values, implications: &closed_sorted };
         assert!(s.closed());
-        let ok = Condition::ANY.with(0, 1).unwrap().unwrap().with(2, 1).unwrap().unwrap();
+        let ok = Condition::ANY.requiring(0, 1).requiring(2, 1);
         assert!(s.allows(&ok));
-        let bad_small = Condition::ANY.with(0, 1).unwrap().unwrap().with(2, 0).unwrap().unwrap();
+        let bad_small = Condition::ANY.requiring(0, 1).requiring(2, 0);
         assert!(!s.allows(&bad_small));
-        let bad_large = Condition::ANY.with(260, 1).unwrap().unwrap().with(280, 0).unwrap().unwrap();
+        let bad_large = Condition::ANY.requiring(260, 1).requiring(280, 0);
         assert!(!s.allows(&bad_large));
-        let ok_large = Condition::ANY.with(260, 1).unwrap().unwrap().with(280, 1).unwrap().unwrap();
+        let ok_large = Condition::ANY.requiring(260, 1).requiring(280, 1);
         assert!(s.allows(&ok_large));
 
         let unclosed_sorted = [(0, 1), (1, 2)];

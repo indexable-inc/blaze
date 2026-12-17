@@ -215,22 +215,22 @@ mod tests {
 
     fn shown(f: impl FnOnce(&mut Buf) -> fmt::Result) -> Buf {
         let mut b = Buf { bytes: [0; 96], len: 0 };
-        f(&mut b).expect("fits");
+        crate::ok(f(&mut b));
         b
     }
 
     fn text(b: &Buf) -> &str {
-        core::str::from_utf8(&b.bytes[..b.len]).expect("utf-8")
+        crate::ok(core::str::from_utf8(&b.bytes[..b.len]))
     }
 
     /// CARGO_MANIFEST_DIR: `/package` for every dependency, `/workspace/<dir>` for a member;
     /// a member dir that leaves the workspace is refused. Prints nothing; passes.
     #[test]
     fn a_crate_sees_one_root_by_its_placement() {
-        let member = SeenRoot::member("crates/app").expect("a plain dir");
+        let member = crate::ok(SeenRoot::member("crates/app"));
         assert_eq!(text(&shown(|b| write!(b, "{}", SeenRoot::Package))), "/package");
         assert_eq!(text(&shown(|b| write!(b, "{member}"))), "/workspace/crates/app");
-        assert_eq!(text(&shown(|b| write!(b, "{}", SeenRoot::member("").expect("root")))), "/workspace");
+        assert_eq!(text(&shown(|b| write!(b, "{}", crate::ok(SeenRoot::member(""))))), "/workspace");
         assert!(SeenRoot::member("../out").is_err() && SeenRoot::member("/abs").is_err() && SeenRoot::member("a/").is_err());
     }
 
@@ -238,7 +238,7 @@ mod tests {
     /// absolute path is not. Prints nothing; passes.
     #[test]
     fn an_absolute_path_under_the_seen_root_is_the_packages() {
-        let member = SeenRoot::member("crates/app").expect("a plain dir");
+        let member = crate::ok(SeenRoot::member("crates/app"));
         assert_eq!(SeenRoot::Package.under("/package/data/x.txt"), Some("data/x.txt"));
         assert_eq!(SeenRoot::Package.under("/packages/x"), None);
         assert_eq!(SeenRoot::Package.under("/package"), None);
@@ -254,7 +254,7 @@ mod tests {
     /// passes.
     #[test]
     fn a_sandbox_mounts_a_dependency_at_package_and_a_member_s_workspace_at_workspace() {
-        let member = SeenRoot::member("crates/app").expect("a plain dir");
+        let member = crate::ok(SeenRoot::member("crates/app"));
         assert_eq!((SeenRoot::Package.mount(), SeenRoot::Package.folder()), ("/package", ""));
         assert_eq!((member.mount(), member.folder()), ("/workspace", "crates/app"));
         assert_eq!(SeenRoot::Package.in_tree("/package/build.rs"), Some("build.rs"));
@@ -272,14 +272,14 @@ mod tests {
     /// and the third assertion fails. Prints nothing; passes.
     #[test]
     fn a_member_s_path_outside_its_dir_left_its_package() {
-        let member = SeenRoot::member("crates/app").expect("a plain dir");
+        let member = crate::ok(SeenRoot::member("crates/app"));
         assert!(!member.left_package("crates/app/abi/x.json"), "its own file");
         assert!(!member.left_package("crates/app"), "its own dir");
         assert!(member.left_package("crates/app2/x.json"), "a sibling sharing its name's start");
         assert!(member.left_package("crates/sibling/x.json"), "a sibling");
         assert!(member.left_package("README.md"), "the workspace's root");
         assert!(!SeenRoot::Package.left_package("src/x.rs"), "a dependency's tree is its package");
-        let root = SeenRoot::member("").expect("the root package");
+        let root = crate::ok(SeenRoot::member(""));
         assert!(!root.left_package("crates/app/x.json"), "the root package's folder is the tree");
     }
 
@@ -291,10 +291,10 @@ mod tests {
     /// the tree). Prints nothing; passes.
     #[test]
     fn a_git_dependency_sees_its_repository_at_repo() {
-        let git = SeenRoot::git("crates/flecs-c").expect("a plain dir");
+        let git = crate::ok(SeenRoot::git("crates/flecs-c"));
         assert_eq!((git.mount(), git.folder()), ("/repo", "crates/flecs-c"));
         assert_eq!(text(&shown(|b| write!(b, "{git}"))), "/repo/crates/flecs-c");
-        assert_eq!(text(&shown(|b| write!(b, "{}", SeenRoot::git("").expect("the root")))), "/repo");
+        assert_eq!(text(&shown(|b| write!(b, "{}", crate::ok(SeenRoot::git(""))))), "/repo");
         assert_eq!(git.in_tree("/repo/vendor/flecs/distr/flecs.c"), Some("vendor/flecs/distr/flecs.c"));
         assert_eq!(git.in_tree("/repo/crates/flecs-c/csrc/glue.c"), Some("crates/flecs-c/csrc/glue.c"));
         assert_eq!(git.in_tree("/package/build.rs"), None, "a git dependency has no /package");
@@ -302,7 +302,7 @@ mod tests {
         assert_eq!(git.under("/repo/crates/flecs-c/csrc/glue.c"), Some("csrc/glue.c"));
         assert_eq!(git.under("/repo/vendor/flecs/distr/flecs.c"), None, "the repository is not the package");
         assert!(git.left_package("vendor/flecs/distr/flecs.c") && !git.left_package("crates/flecs-c/build.rs"));
-        assert!(!SeenRoot::git("").expect("the root").left_package("vendor/x"));
+        assert!(!crate::ok(SeenRoot::git("")).left_package("vendor/x"));
         assert_eq!(text(&shown(|b| git.write_shown(("flecs-c", "0.1.0"), "src/lib.rs", b))), "flecs-c-0.1.0/src/lib.rs");
         assert!(SeenRoot::git("../x").is_err() && SeenRoot::git("/abs").is_err() && SeenRoot::git("a//b").is_err());
     }
@@ -310,7 +310,7 @@ mod tests {
     /// `file!()`: a dependency's `<name>-<version>/<path>`, a member's workspace-relative path.
     #[test]
     fn file_shows_a_dependency_by_name_and_version_and_a_member_from_the_workspace() {
-        let member = SeenRoot::member("crates/app").expect("a plain dir");
+        let member = crate::ok(SeenRoot::member("crates/app"));
         assert_eq!(text(&shown(|b| SeenRoot::Package.write_shown(("serde", "1.0.0"), "src/lib.rs", b))), "serde-1.0.0/src/lib.rs");
         assert_eq!(text(&shown(|b| member.write_shown(("app", "0.1.0"), "src/lib.rs", b))), "crates/app/src/lib.rs");
     }

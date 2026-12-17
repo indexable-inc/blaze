@@ -598,7 +598,10 @@ fn census(zir: ZirView<'_>, expand: &mut dyn Expand, bodies: &mut Bodies, alloc:
         let kind = ItemKind::from_byte(kind).ok_or("invalid ZIR item kind")?;
         let id = u32::try_from(item).map_err(|_| "ZIR item index exceeds u32")?;
         let (mut availability, in_body) = match zir.item_parent(id) {
-            Some(parent) => *scopes.get(parent as usize).ok_or("ZIR parent does not precede its child")?,
+            Some(parent) => {
+                let index = usize::try_from(parent).map_err(|_| "ZIR parent index exceeds usize")?;
+                *scopes.get(index).ok_or("ZIR parent does not precede its child")?
+            }
             None => (Availability::Enabled, false),
         };
         if matches!(availability, Availability::Enabled) && zir.item_flags[item] & blaze_zir::item_flags::CFG_GATED != 0 {
@@ -661,7 +664,7 @@ fn run_pipeline(cx: &bstd::cx::Cx, io: bstd::io::Io, heap: &'static blaze_own::H
     let (checkout, store, units, out, without) = match &args[..] {
         [_, checkout, store, units, out] => (checkout, store, units, out, false),
         [_, checkout, store, units, out, flag] if flag == "--no-proc-macros" => (checkout, store, units, out, true),
-        _ => return Err(RunError::new(heap.alloc(), format_args!(
+        [..] => return Err(RunError::new(heap.alloc(), format_args!(
             "usage: tempo_pipeline <checkout> <module store> <unit list> <out> [--no-proc-macros]"
         ))),
     };
@@ -892,7 +895,14 @@ fn run_pipeline(cx: &bstd::cx::Cx, io: bstd::io::Io, heap: &'static blaze_own::H
             stats.item_calls, stats.body_calls_expanded, stats.body_calls_unsupported, stats.body_calls_failed
         );
         if files_n != 0 {
-            let pct = |c: u64, s: u64| if s == 0 { 0.0 } else { 100.0 * c as f64 / s as f64 };
+            // Each half is exactly representable, so only the sum rounds.
+            let count = |n: u64| {
+                let [a, b, c, d, e, f, g, h] = n.to_le_bytes();
+                let low = u32::from_le_bytes([a, b, c, d]);
+                let high = u32::from_le_bytes([e, f, g, h]);
+                f64::from(high) * 4_294_967_296.0 + f64::from(low)
+            };
+            let pct = |c: u64, s: u64| if s == 0 { 0.0 } else { 100.0 * count(c) / count(s) };
             for (i, from) in ["of a file's items", "of items declared in bodies"].iter().enumerate() {
                 let _ = writeln!(
                     stdout,

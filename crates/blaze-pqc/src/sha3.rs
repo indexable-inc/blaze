@@ -410,7 +410,9 @@ pub(crate) fn shake256_parts<const N: usize>(parts: &[&[u8]]) -> [u8; N] {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        Sha3_256, Sha3_512, Shake128, Shake256, XofReader, sha3_256, sha3_512, shake128, shake256,
+    };
     use crate::decode_hex;
 
     #[test]

@@ -496,7 +496,7 @@ pub(crate) fn live(dir: &FileName, done: crate::Done) -> crate::Done {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Cursor, Names, Stamp, cap, stamp_rows};
 
     #[test]
     fn names_keep_each_name_and_its_nul() {
@@ -545,7 +545,7 @@ mod tests {
         let alloc = heap().alloc();
         let mut bytes = LinearGuard::new(cap::Vec::<u8>::new(), |v| v.drop_with(alloc));
         with alloc = alloc {
-            stamp.encode(&mut bytes).unwrap();
+            crate::ok(stamp.encode(&mut bytes));
         }
         assert_eq!(bytes.len(), Stamp::BYTES);
         assert_eq!(Stamp::decode(&bytes), Some(stamp));

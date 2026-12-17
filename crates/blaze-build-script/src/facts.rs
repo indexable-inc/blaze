@@ -389,12 +389,14 @@ fn pkg_config<'a>(args: &[&str]) -> Result<FactAnswer<'a>, FactRefused<'a>> usin
         for &module in modules.iter() {
             // pkg-config 0.29.2 prints the internal_get_package diagnostic followed by
             // the virtual:world package's requirement check.
-            blaze_own::format_into!(
+            blaze_own::text::format_into(
                 &mut stderr,
-                "Package {module} was not found in the pkg-config search path.\n\
-                 Perhaps you should add the directory containing `{module}.pc'\n\
-                 to the PKG_CONFIG_PATH environment variable\n\
-                 Package '{module}', required by 'virtual:world', not found\n",
+                core::format_args!(
+                    "Package {module} was not found in the pkg-config search path.\n\
+                     Perhaps you should add the directory containing `{module}.pc'\n\
+                     to the PKG_CONFIG_PATH environment variable\n\
+                     Package '{module}', required by 'virtual:world', not found\n",
+                ),
             );
         }
     }

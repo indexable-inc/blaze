@@ -21,9 +21,14 @@ use blaze_core::{
 fn ask(driver: &mut impl Driver, effect: Effect) -> Done {
     let mut effects = vec![effect];
     let mut got = None;
-    run_until_idle(driver, &mut effects, |Completion { done, .. }, _| got = Some(done))
-        .expect("the effect ends");
-    let done = got.expect("one completion");
+    if let Err(error) = run_until_idle(driver, &mut effects, |Completion { done, .. }, _| {
+        got = Some(done);
+    }) {
+        panic!("driver stalled: {error}");
+    }
+    let Some(done) = got else {
+        panic!("missing completion");
+    };
     assert!(!matches!(done, Done::Failed(_)), "{done:?}");
     done
 }
@@ -43,14 +48,23 @@ fn put(driver: &mut impl Driver, key: FileName, size: usize, seed: u8) {
 }
 
 fn reserve(driver: &mut impl Driver, key: FileName, size: usize, seed: u8) {
-    let size = u64::try_from(size).expect("record size fits the driver");
+    let Ok(size) = u64::try_from(size) else {
+        panic!("record size exceeds u64: {size}");
+    };
     let (mut reserve, first) = Reserve::new(key, size, Tag(2));
     let mut done = ask(driver, first);
     loop {
-        done = match reserve.answer(done).expect("the protocol") {
+        let next = match reserve.answer(done) {
+            Ok(next) => next,
+            Err(error) => panic!("the protocol: {error}"),
+        };
+        done = match next {
             Next::Write(mut mapping) => {
                 fill(mapping.bytes_mut(), seed);
-                let effect = reserve.finish(mapping, size).expect("finish");
+                let effect = match reserve.finish(mapping, size) {
+                    Ok(effect) => effect,
+                    Err(error) => panic!("finish: {error}"),
+                };
                 ask(driver, effect)
             }
             Next::Ask(effect) => ask(driver, effect),
@@ -82,12 +96,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let (mut puts, mut reserves) = (Vec::new(), Vec::new());
         for rep in 0..reps {
             n += 1;
-            let seed = u8::try_from(rep).expect("at most 60 repetitions");
+            let seed = u8::try_from(rep)?;
             let began = Instant::now();
-            put(&mut driver, FileName::new(&format!("put/{n}")).expect("a name"), size, seed);
+            let key = FileName::new(&format!("put/{n}")).ok_or("invalid put name")?;
+            put(&mut driver, key, size, seed);
             puts.push(began.elapsed().as_secs_f64() * 1e6);
             let began = Instant::now();
-            reserve(&mut driver, FileName::new(&format!("res/{n}")).expect("a name"), size, seed);
+            let key = FileName::new(&format!("res/{n}")).ok_or("invalid reserve name")?;
+            reserve(&mut driver, key, size, seed);
             reserves.push(began.elapsed().as_secs_f64() * 1e6);
         }
         let (p, r) = (median(puts), median(reserves));

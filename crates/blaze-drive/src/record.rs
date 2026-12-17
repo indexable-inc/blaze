@@ -165,9 +165,11 @@ impl<'a> Encoded<'a> {
     /// # Panics
     /// A refused record has no publishable byte representation. Returning a
     /// sentinel would let infallible callers cache it under a valid task key.
-    #[expect(blaze::unwrap_expect_in_prod, reason = "CLI Deref callers require a complete slice and must never publish a refused record")]
     pub fn as_slice(&self) -> &[u8] {
-        self.try_as_slice().expect("cannot publish a refused BDR4 record")
+        match self.try_as_slice() {
+            Ok(bytes) => bytes,
+            Err(error) => panic!("cannot publish a refused BDR4 record: {error:?}"),
+        }
     }
 }
 
@@ -684,7 +686,13 @@ impl<'a> Iterator for Findings<'a> {
 
 #[cfg(test)]
 mod head_tests {
-    use super::*;
+    #[cfg(target_pointer_width = "64")]
+    use super::EncodeError;
+    use super::{
+        CELL_BYTES, Cell, CellRead, ContentId, DATA_FILE, Finding, Listed, Locate, MAGIC,
+        NAME_BYTES, Name, Part, PathOf, Stored, Whole, WireWhy, open, open_parts,
+        write_listed_head, write_plain, write_plain_head, write_shape, write_whole,
+    };
 
     #[test]
     #[cfg(target_pointer_width = "64")]
@@ -712,7 +720,9 @@ mod head_tests {
         let bytes = &mut bytes[..head.len()];
         bytes.copy_from_slice(head.as_slice());
         // The empty lists and payload length after this file part are all zero.
-        let edition = bytes.iter().rposition(|&byte| byte == DATA_FILE).expect("file edition");
+        let Some(edition) = bytes.iter().rposition(|&byte| byte == DATA_FILE) else {
+            panic!("missing file edition");
+        };
         bytes[edition + 31] = 1;
         assert!(matches!(open(bytes), Err(err) if err.why == WireWhy::Pad));
         assert!(matches!(open_parts(bytes, &[]), Err(err) if err.why == WireWhy::Pad));
@@ -810,7 +820,7 @@ mod head_tests {
         let cell = Cell([5; CELL_BYTES]);
         let cells = [CellRead::new(name, cell, crate::cells::Seen::Absent)];
         let bytes = with alloc = alloc { write_shape(name, &reads, &cells) };
-        let Stored::Shape(shape) = open(bytes.as_slice()).expect("open shape") else { panic!("expected shape") };
+        let Stored::Shape(shape) = crate::ok(open(bytes.as_slice())) else { panic!("expected shape") };
         assert_eq!(shape.name, name);
         assert!(shape.names().eq([name]));
         assert!(shape.cells().eq([(name, cell)]));
@@ -823,7 +833,7 @@ mod head_tests {
     fn a_plain_record_is_its_head_then_its_payload() {
         let heap = blaze_own::testing::heap();
         let reads = [(Name::units(), ContentId([3; 32]))];
-        let bytes: [u8; 101] = core::array::from_fn(|at| u8::try_from(at).expect("101-byte fixture"));
+        let bytes: [u8; 101] = core::array::from_fn(|at| crate::ok(u8::try_from(at)));
         for len in [0usize, 1, 15, 16, 17, 100] {
             let payload = &bytes[..len];
             let whole = write_plain(Name::units(), ContentId([1; 32]), ContentId([2; 32]), &reads, payload, heap.alloc());

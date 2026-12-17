@@ -1438,6 +1438,7 @@ impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for GenerationLog
 #[test]
 fn radix_paths_share_siblings_and_authenticate_canonical_prefixes() {
     use blaze_own::testing::{Counting, heap};
+    use crate::tests::{ok, some};
 
     let counting = Counting::new(heap().alloc());
     BrandedAlloc::scope(&counting, |alloc| {
@@ -1446,32 +1447,32 @@ fn radix_paths_share_siblings_and_authenticate_canonical_prefixes() {
         let a = AppHash([1; 32]);
         let b = AppHash([2; 32]);
         let names = [("aa", a), ("a", a), ("aaa", a), ("b", a), ("é", a)];
-        let base = log.promote_batch(alloc, &names).expect("base");
+        let base = ok(log.promote_batch(alloc, &names), "base");
         for &(name, hash) in names.iter().rev() {
-            reverse.promote(alloc, name, hash).expect("reverse insertion");
+            ok(reverse.promote(alloc, name, hash), "reverse insertion");
         }
-        let digest = log.get_generation(base).expect("base").root_hash;
-        assert_eq!(digest, reverse.active_generation().expect("reverse").root_hash);
+        let digest = some(log.get_generation(base), "base").root_hash;
+        assert_eq!(digest, some(reverse.active_generation(), "reverse").root_hash);
         assert_eq!(log.nodes.len(), 2 * names.len() - 1);
         let count = log.nodes.len();
-        log.promote_batch(alloc, &[("é", a), ("é", b)]).expect("replace");
+        ok(log.promote_batch(alloc, &[("é", a), ("é", b)]), "replace");
         // Only the root and the high-bit leaf change. All ASCII keys share a subtree.
         assert_eq!(log.nodes.len(), count + 2);
         assert_eq!(log.leaves.len(), names.len() + 1);
         let mut visited = 0;
-        log.visit_apps(alloc, |_| true, |_| {
+        ok(log.visit_apps(alloc, |_| true, |_| {
             visited += 1;
             Ok(())
-        }).expect("visit shared leaves");
+        }), "visit shared leaves");
         assert_eq!(visited, names.len() + 1);
-        assert_eq!(log.get_generation(base).expect("base").lookup("é"), Some(a));
-        let replaced = log.active_generation().expect("replacement");
+        assert_eq!(some(log.get_generation(base), "base").lookup("é"), Some(a));
+        let replaced = some(log.active_generation(), "replacement");
         assert_ne!(digest, replaced.root_hash);
         assert!(log.changes(replaced).eq([("é", Some(b))]));
-        log.remove_command(alloc, "é").expect("remove");
-        assert!(log.changes(log.active_generation().expect("removed")).eq([("é", None)]));
-        log.promote(alloc, "é", a).expect("restore");
-        assert_eq!(log.active_generation().expect("restored").root_hash, digest);
+        ok(log.remove_command(alloc, "é"), "remove");
+        assert!(log.changes(some(log.active_generation(), "removed")).eq([("é", None)]));
+        ok(log.promote(alloc, "é", a), "restore");
+        assert_eq!(some(log.active_generation(), "restored").root_hash, digest);
     });
     counting.assert_empty();
 }

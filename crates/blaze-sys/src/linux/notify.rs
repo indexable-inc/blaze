@@ -485,7 +485,7 @@ fn fanotify_truncation_is_not_end_of_input() {
     let mut head = [0u8; FAN_HEAD];
     head[..4].copy_from_slice(&28u32.to_ne_bytes());
     head[4] = FAN_METADATA_VERSION;
-    head[6..8].copy_from_slice(&u16::try_from(FAN_HEAD).unwrap().to_ne_bytes());
+    head[6..8].copy_from_slice(&crate::test_support::ok(u16::try_from(FAN_HEAD)).to_ne_bytes());
     for len in 1..=FAN_HEAD {
         let mut events = FanEvents::new(&head[..len]);
         assert_eq!(events.next(), None);

@@ -245,7 +245,7 @@ pub fn parse_linux_proc_stat(data: &[u8], out: &mut [CoreTicks]) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{CoreTicks, parse_linux_proc_stat};
 
     #[test]
     fn utilization_pct_handles_idle_half_full_and_edge_cases() {
@@ -308,8 +308,9 @@ ctxt 99999\n";
     ))]
     #[test]
     fn sample_per_core_ticks_reads_live_cores_and_valid_deltas() {
+        use super::{MAX_CORES, compute_per_core_pct, sample_per_core_ticks};
         let mut first = [CoreTicks::ZERO; MAX_CORES];
-        let n1 = sample_per_core_ticks(&mut first).expect("first per-core tick sample");
+        let n1 = crate::test_support::ok(sample_per_core_ticks(&mut first));
         assert!(n1 > 0, "expected at least 1 logical CPU core");
         assert!(n1 <= MAX_CORES);
         assert!(
@@ -326,7 +327,7 @@ ctxt 99999\n";
         std::thread::sleep(core::time::Duration::from_millis(25));
 
         let mut second = [CoreTicks::ZERO; MAX_CORES];
-        let n2 = sample_per_core_ticks(&mut second).expect("second per-core tick sample");
+        let n2 = crate::test_support::ok(sample_per_core_ticks(&mut second));
         assert_eq!(n2, n1);
 
         let mut pcts = [0u8; MAX_CORES];

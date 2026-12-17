@@ -1155,7 +1155,10 @@ pub(crate) use after::status_after;
 /// The status after a change (E3, 2026-11-20): from the previous answer and the journal's
 /// changed paths, byte-equal to [`whole`]. Its entry is git.rs `status_after`.
 mod after {
-    use super::*;
+    use super::{
+        Alloc, CapString, GitFile, GitFiles, Guarded, GuardedString, MOST_WORKTREE_DEPTH, Oid, Prepared, Refused, Scratch,
+        Store, Walk, dedup_sorted, guard, index_path_ok, parse_index, push_line, tracked_line, tracked_parent, whole, within,
+    };
 
 /// A place in a journal of changes: which journal (its identity, as bytes: the volume's event
 /// store, a USN journal, the simulation's) and how far into it. Opaque here; blaze-cli

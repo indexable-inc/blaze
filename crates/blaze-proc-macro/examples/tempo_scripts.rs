@@ -220,17 +220,17 @@ fn run_tempo_scripts(cx: &bstd::cx::Cx, io: bstd::io::Io) -> Result<bstd::entry:
     };
     let (native_args, wanted) = match wanted {
         [first, shelf, sdk, shim, rest @ ..] if first == "native" => (Some((shelf.as_str(), sdk.as_str(), shim.as_str())), rest),
-        _ => (None, wanted),
+        [..] => (None, wanted),
     };
     // `export <dir>`: each script's outputs record written as `<dir>/<name>@<version>@<side>.outputs`
     // (side `host` or `target`, the served unit's), what blaze-world's `names --scripts` reads.
     let (dependents, wanted) = match wanted {
         [first, rest @ ..] if first == "dependents" => (true, rest),
-        _ => (false, wanted),
+        [..] => (false, wanted),
     };
     let (export, wanted) = match wanted {
         [first, dir, rest @ ..] if first == "export" => (Some(PathBuf::from(dir)), rest),
-        _ => (None, wanted),
+        [..] => (None, wanted),
     };
     let (root, store) = (PathBuf::from(checkout), PathBuf::from(store));
     // The served root, resolved once (the argument may be relative: made absolute here).

@@ -4188,7 +4188,13 @@ pub fn drive_growing<'a, S: Scope, P: Pool<'a>, L: LastAnswer + Sync, R: ReaderI
 
 #[cfg(test)]
 mod readers_csr_tests {
-    use super::*;
+    use super::{
+        ABSENT, Answer, BodyAdmission, Buffer, Cause, Cell, CellId, ContentId, Done, Edit, Engine,
+        EngineError, Everything, Gen, IndexVec, LinearGuard, Made, Name, Phase, Planned, Plant,
+        ReaderEdits, Readers, Row, Scope, Stage, Stands, Task, Tool, Tools, Vec, by_cell, guarded_column,
+        key,
+    };
+    use crate::test_support::Require;
     use blaze_drive::key::Kind;
     use ::alloc::collections::{BTreeMap as StdMap, BTreeSet as StdSet};
     use ::alloc::vec::Vec as StdVec;
@@ -4214,7 +4220,7 @@ mod readers_csr_tests {
         let plan = [blocked, ready];
         let files = [(file, &plan[..])];
         let mut engine = Engine::new_in(tools, Answer::new_in(alloc), &Edit { files: &files }, Everything, Plant::None, alloc)
-            .expect("two body waves");
+            .require("two body waves");
         assert!(engine.has_pending_ready(Stage::Bodies, &mut |name| name == ready.name));
         assert_eq!(engine.next_phase_in(Stage::Bodies, &mut |name, _| name == ready.name), Ok(Some(ready.phase)));
         assert!(!engine.has_pending_ready(Stage::Bodies, &mut |name| name == ready.name));
@@ -4232,7 +4238,7 @@ mod readers_csr_tests {
         let files = [(file, &plan[..])];
         for reverse in [false, true] {
             let mut engine = Engine::new_in(tools, Answer::new_in(alloc), &Edit { files: &files },
-                Everything, Plant::None, alloc).expect("plan");
+                Everything, Plant::None, alloc).require("plan");
             assert_eq!(engine.next_phase(), Ok(Some(phase)));
             let mut buffers = [Buffer::new_in(alloc), Buffer::new_in(alloc)];
             let key = engine.tasks()[0].key;
@@ -4277,7 +4283,7 @@ mod readers_csr_tests {
         let start = |tasks: &[Planned]| {
             let files = [(file, tasks)];
             Engine::new_in(tools, Answer::new_in(alloc), &Edit { files: &files }, Everything, Plant::None, alloc)
-                .expect("plan")
+                .require("plan")
         };
         let input = cell(7, 1);
         let push = |buffer: &mut Buffer<'_>, task: Task| {
@@ -4297,8 +4303,8 @@ mod readers_csr_tests {
         for &task in all.tasks() {
             push(&mut buffers[0], task);
         }
-        all.merge(&mut buffers).expect("complete all");
-        let expected = all.finish().expect("exhaustive answer");
+        all.merge(&mut buffers).require("complete all");
+        let expected = all.finish().require("exhaustive answer");
 
         for [first, second] in [[plan[1], plan[2]], [plan[2], plan[1]]] {
             let mut engine = start(&plan[..1]);
@@ -4315,23 +4321,23 @@ mod readers_csr_tests {
             let child = engine.tasks()[0];
             assert_eq!(child.planned, first);
             push(&mut buffers[0], child);
-            engine.merge_tasks(phase, &mut buffers).expect("child before root");
+            engine.merge_tasks(phase, &mut buffers).require("child before root");
             // Only the saved batch remains. It still holds admission open.
             assert_eq!(engine.admit_body(first), Ok(BodyAdmission::Existing));
             assert_eq!(engine.admit_body(second), Ok(BodyAdmission::Admitted));
             assert_eq!(engine.edited_phase_size(phase), 3);
             push(&mut buffers[0], root);
-            engine.merge_tasks(phase, &mut buffers).expect("root");
+            engine.merge_tasks(phase, &mut buffers).require("root");
             assert_eq!(engine.next_phase(), Ok(Some(phase)));
             assert_eq!(engine.tasks()[0].planned, second);
             push(&mut buffers[0], engine.tasks()[0]);
-            engine.merge(&mut buffers).expect("last child");
+            engine.merge(&mut buffers).require("last child");
             assert_eq!(engine.admit_body(second), Ok(BodyAdmission::Closed));
             assert_eq!(engine.next_phase(), Ok(None));
             let actual = engine.finish_with_readers(|edits| {
                 assert_eq!(edits.get(0), Some(((input, plan[2].name), true)));
                 Ok(())
-            }).expect("all admitted work filed");
+            }).require("all admitted work filed");
             assert_eq!(actual.report.results, 3);
             assert_eq!(actual.answer.rows, expected.answer.rows);
             assert_eq!(actual.answer.by_file, expected.answer.by_file);
@@ -4339,9 +4345,9 @@ mod readers_csr_tests {
             assert_eq!(actual.answer.owed_tasks.get(&plan[2].name), Some(&plan[2]));
             assert_eq!(actual.answer.readers, expected.answer.readers);
             let mut next = Engine::new_in(tools, actual.answer, &Edit { files: &[(file, &plan[..1])] },
-                Everything, Plant::None, alloc).expect("prune both children");
+                Everything, Plant::None, alloc).require("prune both children");
             assert_eq!(next.next_phase(), Ok(None));
-            let pruned = next.finish().expect("pruned");
+            let pruned = next.finish().require("pruned");
             assert_eq!(pruned.report.retired, 2);
             assert!(pruned.answer.owed_tasks.is_empty());
             assert!(pruned.answer.readers.get(&input).is_none());
@@ -4366,7 +4372,7 @@ mod readers_csr_tests {
         let id = CellId { of: child.name, cell: Cell([1; 16]) };
         for early in [true, false] {
             let mut engine = Engine::new_in(tools, Answer::new_in(alloc), &Edit { files: &files },
-                Everything, Plant::None, alloc).expect("plan");
+                Everything, Plant::None, alloc).require("plan");
             assert_eq!(engine.next_phase(), Ok(Some(phase)));
             if early {
                 assert_eq!(engine.admit_body(child), Ok(BodyAdmission::Admitted));
@@ -4378,17 +4384,17 @@ mod readers_csr_tests {
             parent.reads.push((id, child.source));
             buffers[0].made.push(Made { planned: child, done: made, by: maker.name });
             buffers[0].push(parent, Stands::ByReads);
-            engine.merge_tasks(phase, &mut buffers).expect("maker");
+            engine.merge_tasks(phase, &mut buffers).require("maker");
             if !early {
                 assert_eq!(engine.admit_body(child), Ok(BodyAdmission::Admitted));
             }
             assert_eq!(engine.admit_body(child), Ok(BodyAdmission::Existing));
             buffers[0].push(result(sibling), Stands::ByReads);
-            engine.merge_tasks(phase, &mut buffers).expect("sibling");
+            engine.merge_tasks(phase, &mut buffers).require("sibling");
             assert_eq!(engine.next_phase(), Ok(None));
-            let answer = engine.finish().expect("promote inline body").answer;
-            assert!(!answer.rows.get(&child.name).expect("child").inline);
-            let members = answer.by_file.get(&file).expect("file");
+            let answer = engine.finish().require("promote inline body").answer;
+            assert!(!answer.rows.get(&child.name).require("child").inline);
+            let members = answer.by_file.get(&file).require("file");
             assert_eq!(members.len(), 3);
             assert!(members.windows(2).all(|pair| pair[0] < pair[1]));
             assert_eq!(answer.readers.get(&id), Some(core::slice::from_ref(&maker.name)));
@@ -4410,7 +4416,7 @@ mod readers_csr_tests {
         let root = Planned { name: reader(1), file, phase, source: ContentId([1; 32]) };
         let files = [(file, core::slice::from_ref(&root))];
         let mut engine = Engine::new_in(tools, Answer::new_in(alloc), &Edit { files: &files },
-            Selected(reader(2)), Plant::None, alloc).expect("plan");
+            Selected(reader(2)), Plant::None, alloc).require("plan");
         assert_eq!(engine.next_phase(), Ok(Some(phase)));
         let unknown = Name::file(b"src/missing.rs");
         assert_eq!(engine.admit_body(Planned { name: reader(2), ..root }), Ok(BodyAdmission::OutOfScope));
@@ -4423,9 +4429,9 @@ mod readers_csr_tests {
             name: root.name, key: engine.tasks()[0].key, out: root.source,
             defines: Vec::new_in(alloc), reads: Vec::new_in(alloc), findings: 0, failed: false,
         }, Stands::ByReads);
-        engine.merge(&mut buffers).expect("root");
-        let finished = engine.finish().expect("no phantom work");
-        assert_eq!(finished.answer.by_file.get(&file).expect("root file").as_slice(), &[root.name]);
+        engine.merge(&mut buffers).require("root");
+        let finished = engine.finish().require("no phantom work");
+        assert_eq!(finished.answer.by_file.get(&file).require("root file").as_slice(), &[root.name]);
         assert!(!finished.answer.by_file.contains_key(&unknown));
     }
 
@@ -4440,7 +4446,7 @@ mod readers_csr_tests {
         let files = [(file, core::slice::from_ref(&root))];
         for step in 0..5 {
             let mut engine = Engine::new_in(tools, Answer::new_in(alloc), &Edit { files: &files },
-                Everything, Plant::None, alloc).expect("plan");
+                Everything, Plant::None, alloc).require("plan");
             assert_eq!(engine.next_phase(), Ok(Some(phase)));
             assert_eq!(engine.admit_body(Planned { phase: Phase::new(Stage::Heads, 0), ..child }),
                 Ok(BodyAdmission::NotBody));
@@ -4458,12 +4464,12 @@ mod readers_csr_tests {
                 name: root.name, key: engine.tasks()[0].key, out: root.source,
                 defines: Vec::new_in(alloc), reads: Vec::new_in(alloc), findings: 0, failed: false,
             }, Stands::ByReads);
-            engine.merge(&mut buffers).expect("root");
+            engine.merge(&mut buffers).require("root");
             if step >= 1 {
                 assert_eq!(engine.next_phase(), Ok(Some(phase)));
             }
             if step == 2 {
-                engine.save_open().expect("child in flight");
+                engine.save_open().require("child in flight");
             }
             if step == 3 {
                 assert_eq!(engine.merge(&mut buffers), Err(EngineError::NoResult { name: child.name }));
@@ -4491,7 +4497,7 @@ mod readers_csr_tests {
             with alloc = heap.local() { pairs.extend_from_slice(&[b, a, b]) }
             assert!(matches!(Readers::try_from_cap_pairs(&mut pairs, erased.shared()),
                 Err(blaze_own::AllocFailure::Refused { .. })));
-            let restored = Readers::try_from_cap_pairs(&mut pairs, erased.shared()).expect("retry after refusal");
+            let restored = Readers::try_from_cap_pairs(&mut pairs, erased.shared()).require("retry after refusal");
             assert_eq!(restored.len(), 2);
             assert_eq!(restored.edges(), 2);
             for (id, name) in [a, b] {
@@ -4506,7 +4512,7 @@ mod readers_csr_tests {
         let alloc = blaze_own::testing::heap().shared();
         let mut readers = Readers::new_in(alloc);
         let ends = &mut readers.ends;
-        let last = usize::try_from(u32::MAX).expect("64-bit host");
+        let last = usize::try_from(u32::MAX).require("64-bit host");
         with alloc = alloc.local() { ends.push_end(last) }
         assert!(matches!(&*ends, IndexVec::U32(_)));
         with alloc = alloc.local() { ends.push_end(last + 1) }
@@ -4524,7 +4530,7 @@ mod readers_csr_tests {
         // Step 1: cold apply_edits fast path (empty -> populated, with a no-op removal ignored).
         let mut cold_raw = guarded_column(0, alloc.local());
         for c in 0..8u32 {
-            let cid = cell(c, u8::try_from(c % 3).expect("remainder below 3"));
+            let cid = cell(c, u8::try_from(c % 3).require("remainder below 3"));
             for r in 0..6u32 {
                 if (c + r) % 2 == 0 {
                     with alloc = alloc.local() { cold_raw.push(((cid, reader(r)), true)) }
@@ -4543,7 +4549,7 @@ mod readers_csr_tests {
             assert_eq!(csr.len(), oracle.len());
             assert_eq!(csr.is_empty(), oracle.is_empty());
             for (cid, expected) in oracle.iter() {
-                let got = csr.get(cid).expect("cell present");
+                let got = csr.get(cid).require("cell present");
                 let want: StdVec<Name> = expected.iter().copied().collect();
                 assert_eq!(got, want.as_slice());
             }
@@ -4614,10 +4620,10 @@ mod readers_csr_tests {
         ];
         let files = [(file, &plan[..])];
         let mut engine = Engine::new_in(tools, Answer::new_in(alloc), &Edit { files: &files }, Everything, Plant::None, alloc)
-            .expect("cold engine init");
+            .require("cold engine init");
         assert!(!engine.has_prior_rows, "empty Answer must mark has_prior_rows = false");
         let mut buf = [Buffer::new_in(alloc)];
-        assert_eq!(engine.next_phase().expect("heads phase"), Some(Phase::new(Stage::Heads, 0)));
+        assert_eq!(engine.next_phase().require("heads phase"), Some(Phase::new(Stage::Heads, 0)));
         let task_p = engine.tasks()[0];
         let mut defines = Vec::new_in(alloc);
         defines.push((cell_a, digest_a));
@@ -4625,9 +4631,9 @@ mod readers_csr_tests {
             Done { name: producer, key: task_p.key, out: digest_a, defines, reads: Vec::new_in(alloc), findings: 0, failed: false },
             Stands::ByReads,
         );
-        engine.merge(&mut buf).expect("merge heads");
+        engine.merge(&mut buf).require("merge heads");
 
-        assert_eq!(engine.next_phase().expect("bodies phase"), Some(Phase::new(Stage::Bodies, 0)));
+        assert_eq!(engine.next_phase().require("bodies phase"), Some(Phase::new(Stage::Bodies, 0)));
         let task_c = engine.tasks()[0];
         let mut reads = Vec::new_in(alloc);
         reads.push((CellId { of: producer, cell: cell_a }, digest_a));
@@ -4635,10 +4641,10 @@ mod readers_csr_tests {
             Done { name: consumer, key: task_c.key, out: ContentId([9; 32]), defines: Vec::new_in(alloc), reads, findings: 0, failed: false },
             Stands::ByReads,
         );
-        engine.merge(&mut buf).expect("merge bodies");
-        assert_eq!(engine.next_phase().expect("done"), None);
+        engine.merge(&mut buf).require("merge bodies");
+        assert_eq!(engine.next_phase().require("done"), None);
 
-        let finished = engine.finish().expect("cold finish");
+        let finished = engine.finish().require("cold finish");
         assert!(finished.answer.owed_cells.is_empty(), "cold finish must leave 0 owed cells");
         assert_eq!(finished.report.settle.owed, 1);
         assert_eq!(finished.report.settle.settled, 1);
@@ -4654,9 +4660,9 @@ mod readers_csr_tests {
         ];
         let files_v2 = [(file, &plan_v2[..])];
         let mut inc = Engine::new_in(tools, finished.answer, &Edit { files: &files_v2 }, Everything, Plant::None, alloc)
-            .expect("inc engine init");
+            .require("inc engine init");
         assert!(inc.has_prior_rows, "non-empty Answer must mark has_prior_rows = true");
-        assert_eq!(inc.next_phase().expect("inc heads"), Some(Phase::new(Stage::Heads, 0)));
+        assert_eq!(inc.next_phase().require("inc heads"), Some(Phase::new(Stage::Heads, 0)));
         let task_p2 = inc.tasks()[0];
         let mut defines_v2 = Vec::new_in(alloc);
         defines_v2.push((cell_a, digest_b));
@@ -4664,8 +4670,8 @@ mod readers_csr_tests {
             Done { name: producer, key: task_p2.key, out: digest_b, defines: defines_v2, reads: Vec::new_in(alloc), findings: 0, failed: false },
             Stands::ByReads,
         );
-        inc.merge(&mut buf).expect("inc merge heads");
-        assert_eq!(inc.next_phase().expect("inc bodies"), Some(Phase::new(Stage::Bodies, 0)));
+        inc.merge(&mut buf).require("inc merge heads");
+        assert_eq!(inc.next_phase().require("inc bodies"), Some(Phase::new(Stage::Bodies, 0)));
         let task_c2 = inc.tasks()[0];
         let mut reads_v2 = Vec::new_in(alloc);
         reads_v2.push((CellId { of: producer, cell: cell_a }, digest_b));
@@ -4673,9 +4679,9 @@ mod readers_csr_tests {
             Done { name: consumer, key: task_c2.key, out: ContentId([10; 32]), defines: Vec::new_in(alloc), reads: reads_v2, findings: 0, failed: false },
             Stands::ByReads,
         );
-        inc.merge(&mut buf).expect("inc merge bodies");
-        assert_eq!(inc.next_phase().expect("inc done"), None);
-        let inc_finished = inc.finish().expect("inc finish");
+        inc.merge(&mut buf).require("inc merge bodies");
+        assert_eq!(inc.next_phase().require("inc done"), None);
+        let inc_finished = inc.finish().require("inc finish");
         assert!(inc_finished.answer.owed_cells.is_empty());
         assert_eq!(inc_finished.report.settle.owed, 1);
         assert_eq!(inc_finished.report.settle.settled, 1);
@@ -4705,24 +4711,24 @@ mod readers_csr_tests {
             Planned { name: no_bloom_reader, phase: Phase::new(Stage::Bodies, 0), source: ContentId([5; 32]), file },
         ];
         let files_v1 = [(file, &plan_v1[..])];
-        let mut e1 = Engine::new_in(tools, Answer::new_in(alloc), &Edit { files: &files_v1 }, Everything, Plant::None, alloc).expect("e1");
+        let mut e1 = Engine::new_in(tools, Answer::new_in(alloc), &Edit { files: &files_v1 }, Everything, Plant::None, alloc).require("e1");
         let mut buf = [Buffer::new_in(alloc)];
-        assert_eq!(e1.next_phase().expect("names"), Some(Phase::new(Stage::Names, 0)));
+        assert_eq!(e1.next_phase().require("names"), Some(Phase::new(Stage::Names, 0)));
         let tp = e1.tasks()[0];
         let mut defs = Vec::new_in(alloc);
         defs.push((mod_cell, d0));
         buf[0].push(Done { name: producer, key: tp.key, out: d0, defines: defs, reads: Vec::new_in(alloc), findings: 0, failed: false }, Stands::ByReads);
-        e1.merge(&mut buf).expect("merge names v1");
+        e1.merge(&mut buf).require("merge names v1");
 
-        assert_eq!(e1.next_phase().expect("bodies"), Some(Phase::new(Stage::Bodies, 0)));
+        assert_eq!(e1.next_phase().require("bodies"), Some(Phase::new(Stage::Bodies, 0)));
         for task in e1.tasks() {
             let mut reads = Vec::new_in(alloc);
             reads.push((mod_cell_id, d0));
             buf[0].push(Done { name: task.planned.name, key: task.key, out: d0, defines: Vec::new_in(alloc), reads, findings: 0, failed: false }, Stands::ByReads);
         }
-        e1.merge(&mut buf).expect("merge bodies v1");
-        assert_eq!(e1.next_phase().expect("done v1"), None);
-        let mut fin1 = e1.finish().expect("finish v1");
+        e1.merge(&mut buf).require("merge bodies v1");
+        assert_eq!(e1.next_phase().require("done v1"), None);
+        let mut fin1 = e1.finish().require("finish v1");
         // Attach reader blooms: hit_reader watches bit 1, miss_reader & key_moved_miss watch bit 2,
         // no_bloom_reader has no bloom (wakes unconditionally).
         fin1.answer.insert_reader_bloom(mod_cell_id, hit_reader, crate::overlay::ModBloom(1u128 << 1));
@@ -4740,16 +4746,16 @@ mod readers_csr_tests {
             Planned { name: no_bloom_reader, phase: Phase::new(Stage::Bodies, 0), source: ContentId([5; 32]), file },
         ];
         let files_v2 = [(file, &plan_v2[..])];
-        let mut e2 = Engine::new_in(tools, fin1.answer, &Edit { files: &files_v2 }, Everything, Plant::None, alloc).expect("e2");
-        assert_eq!(e2.next_phase().expect("names v2"), Some(Phase::new(Stage::Names, 0)));
+        let mut e2 = Engine::new_in(tools, fin1.answer, &Edit { files: &files_v2 }, Everything, Plant::None, alloc).require("e2");
+        assert_eq!(e2.next_phase().require("names v2"), Some(Phase::new(Stage::Names, 0)));
         let tp2 = e2.tasks()[0];
         let mut defs2 = Vec::new_in(alloc);
         defs2.push((mod_cell, d1));
         buf[0].push(Done { name: producer, key: tp2.key, out: d1, defines: defs2, reads: Vec::new_in(alloc), findings: 0, failed: false }, Stands::ByReads);
         buf[0].cell_masks.push((mod_cell_id, 1u128 << 1));
-        e2.merge(&mut buf).expect("merge names v2");
+        e2.merge(&mut buf).require("merge names v2");
 
-        assert_eq!(e2.next_phase().expect("bodies v2"), Some(Phase::new(Stage::Bodies, 0)));
+        assert_eq!(e2.next_phase().require("bodies v2"), Some(Phase::new(Stage::Bodies, 0)));
         let woken_v2 = |name| e2.tasks().iter().any(|task| task.planned.name == name);
         assert!(woken_v2(hit_reader), "intersecting bloom reader must wake");
         assert!(woken_v2(no_bloom_reader), "reader without bloom must wake");
@@ -4760,9 +4766,9 @@ mod readers_csr_tests {
             reads.push((mod_cell_id, d1));
             buf[0].push(Done { name: task.planned.name, key: task.key, out: d1, defines: Vec::new_in(alloc), reads, findings: 0, failed: false }, Stands::ByReads);
         }
-        e2.merge(&mut buf).expect("merge bodies v2");
-        assert_eq!(e2.next_phase().expect("done v2"), None);
-        let fin2 = e2.finish().expect("finish v2 settles masked cell cleanly");
+        e2.merge(&mut buf).require("merge bodies v2");
+        assert_eq!(e2.next_phase().require("done v2"), None);
+        let fin2 = e2.finish().require("finish v2 settles masked cell cleanly");
         assert!(fin2.answer.owed_cells.is_empty(), "masked cell must settle with 0 owed cells");
 
         // Request 3: unmasked structural edit wakes the previously skipped `miss_reader`!
@@ -4774,14 +4780,14 @@ mod readers_csr_tests {
             Planned { name: no_bloom_reader, phase: Phase::new(Stage::Bodies, 0), source: ContentId([5; 32]), file },
         ];
         let files_v3 = [(file, &plan_v3[..])];
-        let mut e3 = Engine::new_in(tools, fin2.answer, &Edit { files: &files_v3 }, Everything, Plant::None, alloc).expect("e3");
-        assert_eq!(e3.next_phase().expect("names v3"), Some(Phase::new(Stage::Names, 0)));
+        let mut e3 = Engine::new_in(tools, fin2.answer, &Edit { files: &files_v3 }, Everything, Plant::None, alloc).require("e3");
+        assert_eq!(e3.next_phase().require("names v3"), Some(Phase::new(Stage::Names, 0)));
         let tp3 = e3.tasks()[0];
         let mut defs3 = Vec::new_in(alloc);
         defs3.push((mod_cell, d2));
         buf[0].push(Done { name: producer, key: tp3.key, out: d2, defines: defs3, reads: Vec::new_in(alloc), findings: 0, failed: false }, Stands::ByReads);
-        e3.merge(&mut buf).expect("merge names v3");
-        assert_eq!(e3.next_phase().expect("bodies v3"), Some(Phase::new(Stage::Bodies, 0)));
+        e3.merge(&mut buf).require("merge names v3");
+        assert_eq!(e3.next_phase().require("bodies v3"), Some(Phase::new(Stage::Bodies, 0)));
         assert!(e3.tasks().iter().any(|task| task.planned.name == miss_reader), "unmasked structural diff must wake previously skipped reader");
     }
 
@@ -4829,7 +4835,7 @@ mod readers_csr_tests {
             }
             let first = inputs[0].0;
             // The first cell visited agrees. It must not suppress later stale edges.
-            let agreeing = inputs.last_mut().expect("nonempty retirement");
+            let agreeing = inputs.last_mut().require("nonempty retirement");
             agreeing.1 = ABSENT;
             let agreed = agreeing.0;
             // One surviving debt has a non-ABSENT target. Its reader must
@@ -4995,7 +5001,7 @@ mod readers_csr_tests {
                     reads.push((prev_cid, prev_out));
                     with alloc = alloc.local() { reader_pairs.push((prev_cid, name)) }
                 }
-                let bc = by_cell(name, &reads, alloc).expect("by_cell");
+                let bc = by_cell(name, &reads, alloc).require("by_cell");
                 prev_chain = Some((own_cid, out));
                 prior.rows.insert(
                     name,
@@ -5026,7 +5032,7 @@ mod readers_csr_tests {
         let grown_out = make_id(9, 7_777);
         let mut grown_reads = Vec::with_capacity_in(1, alloc);
         grown_reads.push((hub_cid, hub_out));
-        let grown_bc = by_cell(grown_child, &grown_reads, alloc).expect("grown by_cell");
+        let grown_bc = by_cell(grown_child, &grown_reads, alloc).require("grown by_cell");
         with alloc = alloc.local() { reader_pairs.push((hub_cid, grown_child)) }
         prior.rows.insert(
             grown_child,
@@ -5085,9 +5091,9 @@ mod readers_csr_tests {
             Plant::None,
             alloc,
         )
-        .expect("bulk retire engine");
-        assert_eq!(eng.next_phase().expect("no phases needed"), None);
-        let fin = eng.finish().expect("bulk retire finish");
+        .require("bulk retire engine");
+        assert_eq!(eng.next_phase().require("no phases needed"), None);
+        let fin = eng.finish().require("bulk retire finish");
         assert_eq!(fin.report.retired, 992, "every direct + recursively grown retired row is counted");
         assert!(!fin.answer.rows.contains_key(&grown_child), "recursively grown child must be retired");
         assert_eq!(
@@ -5159,8 +5165,8 @@ mod readers_csr_tests {
             Plant::None,
             alloc,
         )
-        .expect("retire hub with live survivor");
-        assert_eq!(eng2.next_phase().expect("survivor wakes"), Some(phase_bodies));
+        .require("retire hub with live survivor");
+        assert_eq!(eng2.next_phase().require("survivor wakes"), Some(phase_bodies));
         assert_eq!(eng2.tasks().len(), 1);
         assert_eq!(eng2.tasks().first().map(|t| t.planned.name), Some(survivor_name));
     }

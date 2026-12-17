@@ -6,7 +6,7 @@ use crate::comment::{CharClasses, contains_comment, recover_missing_comment_in_s
 use crate::span::Span;
 
 use crate::config::IndentStyle;
-use crate::config::lists::*;
+use crate::config::lists::SeparatorPlace;
 use crate::rewrite::{Rewrite, RewriteContext, RewriteError, RewriteErrorExt, RewriteResult};
 use crate::shape::Shape;
 use crate::spanned::Spanned;
@@ -472,7 +472,9 @@ mod tests {
             let mut config = crate::Config::default();
             config.set().max_width(limit);
             for src in [input, expected] {
-                let out = crate::format_code_block(src, &config, false).expect("pipeline fits");
+                let Some(out) = crate::format_code_block(src, &config, false) else {
+                    panic!("pipeline fits");
+                };
                 assert_eq!(out.snippet, expected);
             }
         }
@@ -483,7 +485,9 @@ mod tests {
         let mut config = crate::Config::default();
         config.set().max_width(160);
         let src = format!("{}x{}", "x + (".repeat(20), ")".repeat(20));
-        let out = crate::format_code_block(&src, &config, false).expect("sum fits");
+        let Some(out) = crate::format_code_block(&src, &config, false) else {
+            panic!("sum fits");
+        };
         assert_eq!(out.snippet, src);
     }
 
@@ -492,7 +496,9 @@ mod tests {
         let mut config = crate::Config::default();
         config.set().max_width(10);
         let src = format!("fn f() {{ x{} }}", "|>f()".repeat(128));
-        let out = crate::format_snippet(&src, &config, false).expect("pipeline parses");
+        let Some(out) = crate::format_snippet(&src, &config, false) else {
+            panic!("pipeline parses");
+        };
         assert_eq!(out.snippet.matches("|>").count(), 128);
         assert_eq!(out.snippet.matches("f()").count(), 129);
     }

@@ -15,7 +15,7 @@ use crate::span::{
 
 use crate::comment::combine_strs_with_missing_comments;
 use crate::config::ImportGranularity;
-use crate::config::lists::*;
+use crate::config::lists::{DefinitiveListTactic, SeparatorTactic};
 use crate::config::{Edition, IndentStyle, StyleEdition};
 use crate::lists::{
     ListFormatting, ListItem, Separator, definitive_tactic, itemize_list, write_list,
@@ -808,7 +808,7 @@ impl PartialOrd for UseTree {
 }
 impl Ord for UseSegment {
     fn cmp(&self, other: &UseSegment) -> Ordering {
-        use self::UseSegmentKind::*;
+        use self::UseSegmentKind::{Crate, Glob, Ident, List, Slf, Super};
 
         fn is_upper_snake_case(s: &str) -> bool {
             s.chars()

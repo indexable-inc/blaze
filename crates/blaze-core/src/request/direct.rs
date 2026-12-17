@@ -1428,7 +1428,7 @@ impl<'a, 'io, 'b, B: DirectFsBackend> Handler<Chain<WriteFrom<'io, 'a>, Flush<'i
     type Error = DirectFsHandlerError;
 
     fn discard(&mut self, #[blaze::consumes] req: Chain<WriteFrom<'io, 'a>, Flush<'io>>) -> Result<(), Self::Error> {
-        let (WriteFrom { buf, .. }, flush) = req.split();
+        let (WriteFrom { file: _, at: _, buf }, flush) = req.split();
         buf.release();
         self.discard(flush)
     }

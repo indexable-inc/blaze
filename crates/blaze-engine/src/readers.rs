@@ -1701,7 +1701,15 @@ impl<'a> ReaderIndex<'a> for Mapped<'a> {
 
 #[cfg(test)]
 mod compact_reader_edits_tests {
-    use super::*;
+    use super::{
+        Alloc, CapVec, Cell, CellId, CompactEdge, CompactParts, DigestKey, EDGE_PAGE, EdgeRun, EditsRepr,
+        Kind, MAX_READER_ID, Mapped, Name, NameKey, Paired, Plant, ReaderEdits, ReaderIndex,
+        ReaderIndexOverflow, SMap, TailEdge, canonicalize, cell_index, edge_cell, edge_pages,
+        edge_pair_key, edge_reader, edge_reads, guard_column, merge_compact_runs, merge_readers,
+        name_index, name_order, rank_of, tail_into_compact, tail_pair_key, try_edge_pack,
+        try_guarded_column, try_tail_pack,
+    };
+    use crate::test_support::Require;
     use blaze_id::ContentId;
 
     fn mk_name(kind: Kind, n: u32) -> Name {
@@ -1794,7 +1802,7 @@ mod compact_reader_edits_tests {
         let error = ReaderIndexOverflow::ReaderIdOverflow(too_large);
         assert_eq!(try_edge_pack(0, too_large, true), Err(error));
         assert_eq!(try_tail_pack(0, too_large, false, 0), Err(error));
-        let tail = try_tail_pack(u32::MAX, MAX_READER_ID, true, u32::MAX).expect("largest tail");
+        let tail = try_tail_pack(u32::MAX, MAX_READER_ID, true, u32::MAX).require("largest tail");
         assert_eq!(tail_unpack(tail), (u32::MAX, MAX_READER_ID, u32::MAX, true));
         assert_eq!(try_edge_pack(u32::MAX, MAX_READER_ID, true), Ok(tail_into_compact(tail)));
         if let Ok(max) = usize::try_from(u32::MAX) {
@@ -1816,7 +1824,7 @@ mod compact_reader_edits_tests {
             index.try_write(cell, mk_name(Kind::BodyCheck, i), false)?;
         }
         let mut edits = index.try_finish(alloc)?;
-        let last = edits.get(2).expect("third write");
+        let last = edits.get(2).require("third write");
         let EditsRepr::Compact(CompactParts { edges, .. }) = &mut edits.repr else { panic!("expected compact edits") };
         edges.pages[0][1] = try_edge_pack(u32::MAX, 0, false)?;
         assert_eq!(edits.retain_added(), Err(ReaderIndexOverflow::InvalidEdge(1)));
@@ -1879,11 +1887,11 @@ mod compact_reader_edits_tests {
     fn merge_reports_overflow_in_the_remaining_run() -> Result<(), ReaderIndexOverflow> {
         let alloc = blaze_own::testing::heap().shared();
         let mut old = EdgeRun::new(1, alloc)?;
-        old.push(try_edge_pack(0, 0, true).expect("valid reader"))?;
+        old.push(try_edge_pack(0, 0, true).require("valid reader"))?;
         let mut new = EdgeRun::new(3, alloc)?;
-        new.push(try_edge_pack(0, 0, false).expect("valid reader"))?;
-        new.push(try_edge_pack(0, 1, true).expect("valid reader"))?;
-        new.push(try_edge_pack(0, 2, true).expect("valid reader"))?;
+        new.push(try_edge_pack(0, 0, false).require("valid reader"))?;
+        new.push(try_edge_pack(0, 1, true).require("valid reader"))?;
+        new.push(try_edge_pack(0, 2, true).require("valid reader"))?;
         let result = merge_compact_runs(&mut old, &mut new, alloc, Ok, |edge| {
             let rank = rank_of(&[0, 1, MAX_READER_ID + 1], edge_reader(edge))?;
             try_edge_pack(edge_cell(edge), rank, edge_reads(edge))
@@ -1947,7 +1955,7 @@ mod compact_reader_edits_tests {
         assert!(edges.pages.iter().all(|page| page.capacity() <= EDGE_PAGE));
         assert_eq!(finished.len(), count);
         for &cell in cells.iter() {
-            let group = finished.edits_of(cell).expect("cell in finished delta");
+            let group = finished.edits_of(cell).require("cell in finished delta");
             assert_eq!(group.len(), readers.len());
             for reader in readers.iter() {
                 assert_eq!(group.get(reader), Some(cell != cells[0]));
@@ -2037,8 +2045,8 @@ mod compact_reader_edits_tests {
         let absent = mk_cell(Kind::Units, 999, 999);
         assert!(compact.edits_of(absent).is_none());
         assert!(flat.edits_of(absent).is_none());
-        let dc = compact.edits_of(present).expect("present cell in compact");
-        let df = flat.edits_of(present).expect("present cell in flat");
+        let dc = compact.edits_of(present).require("present cell in compact");
+        let df = flat.edits_of(present).require("present cell in flat");
         assert_eq!(dc.len(), df.len());
         assert!(dc.iter().eq(df.iter()));
         for r in 0..100u32 {
@@ -2155,7 +2163,7 @@ mod compact_reader_edits_tests {
             for &r in readers.iter().rev() {
                 for &p in places.iter().rev() {
                     for reads in [true, false] {
-                        let t = try_tail_pack(c, r, reads, p).expect("31-bit reader");
+                        let t = try_tail_pack(c, r, reads, p).require("31-bit reader");
                         assert_eq!(tail_unpack(t), (c, r, p, reads));
                         let ce = tail_into_compact(t);
                         assert_eq!((edge_cell(ce), edge_reader(ce), edge_reads(ce)), (c, r, reads));
@@ -2166,7 +2174,7 @@ mod compact_reader_edits_tests {
                 }
                 for reads in [true, false] {
                     with alloc = alloc.local() { raw_compact.push((c, r, reads)) };
-                    with alloc = alloc.local() { packed_compact.push(try_edge_pack(c, r, reads).expect("31-bit reader")) };
+                    with alloc = alloc.local() { packed_compact.push(try_edge_pack(c, r, reads).require("31-bit reader")) };
                 }
             }
         }
@@ -2176,20 +2184,20 @@ mod compact_reader_edits_tests {
             let p = i.wrapping_mul(2_246_822_519);
             let reads = (i & 1) != 0;
             with alloc = alloc.local() { raw_tail.push((c, r, p, reads)) };
-            with alloc = alloc.local() { packed_tail.push(try_tail_pack(c, r, reads, p).expect("31-bit reader")) };
+            with alloc = alloc.local() { packed_tail.push(try_tail_pack(c, r, reads, p).require("31-bit reader")) };
             with alloc = alloc.local() { raw_compact.push((c, r, reads)) };
-            with alloc = alloc.local() { packed_compact.push(try_edge_pack(c, r, reads).expect("31-bit reader")) };
+            with alloc = alloc.local() { packed_compact.push(try_edge_pack(c, r, reads).require("31-bit reader")) };
         }
 
         raw_tail.sort_unstable();
-        blaze_sort::sort_in(Alloc::from(alloc), &mut packed_tail).expect("tail radix sort");
+        blaze_sort::sort_in(Alloc::from(alloc), &mut packed_tail).require("tail radix sort");
         assert_eq!(packed_tail.len(), raw_tail.len());
         for (&got, &want) in packed_tail.iter().zip(raw_tail.iter()) {
             assert_eq!(tail_unpack(got), want);
         }
 
         raw_compact.sort_unstable();
-        blaze_sort::sort_in(Alloc::from(alloc), &mut packed_compact).expect("compact radix sort");
+        blaze_sort::sort_in(Alloc::from(alloc), &mut packed_compact).require("compact radix sort");
         assert_eq!(packed_compact.len(), raw_compact.len());
         for (&got, &want) in packed_compact.iter().zip(raw_compact.iter()) {
             assert_eq!((edge_cell(got), edge_reader(got), edge_reads(got)), want);
@@ -2264,7 +2272,7 @@ mod compact_reader_edits_tests {
                 };
                 let reads = tape.coin("reads");
                 with alloc = alloc.local() { raw.push((c, r, p, reads)) };
-                let mut edge = try_tail_pack(c, r, reads, p).expect("31-bit reader");
+                let mut edge = try_tail_pack(c, r, reads, p).require("31-bit reader");
                 if drop_place_msb {
                     // Planted bug: drop bit 31 of `place` from `w1`, breaking ordering across 2^31.
                     edge.1 &= !1;
@@ -2272,7 +2280,7 @@ mod compact_reader_edits_tests {
                 with alloc = alloc.local() { packed.push(edge) };
             }
             raw.sort_unstable();
-            blaze_sort::sort_in(Alloc::from(alloc), &mut packed).expect("radix sort");
+            blaze_sort::sort_in(Alloc::from(alloc), &mut packed).require("radix sort");
             for (&got, &want) in packed.iter().zip(raw.iter()) {
                 let got_pair_reads = (got.0, got.1 >> 1, (got.2 & 1) != 0);
                 let want_pair_reads = (want.0, want.1, want.3);

@@ -719,7 +719,10 @@ fn named(error: &io::Error, what: &str) -> io::Error {
 mod tests {
     use std::io::Read as _;
 
-    use super::*;
+    use super::{
+        Cgroup, Path, PathBuf, PressureSource, cgroup2_mounts, io, own_dir, populated,
+        pressure_source, unified_path,
+    };
     use crate::{Command, Sandbox};
 
     const MOUNTINFO: &str = "\
@@ -792,15 +795,15 @@ mod tests {
             Ok("cpu io memory pids\n".to_owned())
         };
         assert_eq!(
-            pressure_source(cgroups, MOUNTINFO, memory).unwrap(),
+            crate::ok(pressure_source(cgroups, MOUNTINFO, memory)),
             PressureSource::Cgroup(own.join("memory.pressure"))
         );
         let no_memory = |_: &Path| Ok("cpu pids\n".to_owned());
-        match pressure_source(cgroups, MOUNTINFO, no_memory).unwrap() {
+        match crate::ok(pressure_source(cgroups, MOUNTINFO, no_memory)) {
             PressureSource::System { why } => assert!(why.contains("not delegated"), "{why}"),
             other => panic!("{other:?}"),
         }
-        let v1 = pressure_source("1:name=systemd:/x\n", MOUNTINFO, |_: &Path| unreachable!()).unwrap();
+        let v1 = crate::ok(pressure_source("1:name=systemd:/x\n", MOUNTINFO, |_: &Path| unreachable!()));
         assert!(matches!(&v1, PressureSource::System { why } if why.contains("cgroup v1")), "{v1:?}");
         assert_eq!(v1.path(), Path::new("/proc/pressure/memory"));
         let refused =
@@ -828,12 +831,12 @@ mod tests {
     }
 
     fn run(command: Box<Command>) -> crate::Exit {
-        let started = crate::process::start(Path::new("/"), command, None).unwrap();
+        let started = crate::ok(crate::process::start(Path::new("/"), command, None));
         let mut stdout = Vec::new();
-        std::fs::File::from(started.stdout).read_to_end(&mut stdout).unwrap();
+        crate::ok(std::fs::File::from(started.stdout).read_to_end(&mut stdout));
         let mut stderr = Vec::new();
-        std::fs::File::from(started.stderr).read_to_end(&mut stderr).unwrap();
-        started.finish.exited(started.pid, stdout, stderr).unwrap()
+        crate::ok(std::fs::File::from(started.stderr).read_to_end(&mut stderr));
+        crate::ok(started.finish.exited(started.pid, stdout, stderr))
     }
 
     /// Where a delegated cgroup is writable: a cgroup is made with its limit, measured and
@@ -848,7 +851,7 @@ mod tests {
             }
         };
         let dir = cgroup.dir().to_path_buf();
-        assert_eq!(std::fs::read_to_string(dir.join("memory.max")).unwrap().trim(), "67108864");
+        assert_eq!(crate::ok(std::fs::read_to_string(dir.join("memory.max"))).trim(), "67108864");
         assert!(cgroup.procs().to_bytes().ends_with(b"/cgroup.procs"));
         match cgroup.peak() {
             Ok(peak) => assert!(peak < 64 << 20, "{peak}"),
@@ -861,8 +864,8 @@ mod tests {
         assert!(!dir.exists(), "{} is left", dir.display());
         // A warm cgroup's making, limit, peak and end allocate nothing: its path is the last one's.
         blaze_alloc_count::assert_at_most(0, "a warm cgroup", || {
-            let cgroup = Cgroup::new(64 << 20).unwrap();
-            assert!(cgroup.peak().unwrap() < 64 << 20);
+            let cgroup = crate::ok(Cgroup::new(64 << 20));
+            assert!(crate::ok(cgroup.peak()) < 64 << 20);
         });
 
         let within = run(sh("head -c 1000000 /dev/zero | wc -c", 64 << 20));

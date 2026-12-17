@@ -210,7 +210,8 @@ impl core::fmt::Display for MacFacts {
 mod tests {
     use std::string::ToString;
 
-    use super::*;
+    use super::{Entry, KERNEL_ENTRIES, MacFacts, OsVersion};
+    use crate::test_support::{ok, some};
 
     #[test]
     fn versions_parse() {
@@ -221,15 +222,15 @@ mod tests {
         for bad in [&b""[..], b"26.", b".1", b"26..1", b"1.2.3.4", b"26.1b", b"70000.1"] {
             assert_eq!(OsVersion::parse(bad), None, "{:?}", core::str::from_utf8(bad));
         }
-        assert_eq!(v(26, 1, 0).unwrap().to_string(), "26.1");
-        assert_eq!(v(27, 2, 1).unwrap().to_string(), "27.2.1");
+        assert_eq!(some(v(26, 1, 0)).to_string(), "26.1");
+        assert_eq!(some(v(27, 2, 1)).to_string(), "27.2.1");
     }
 
     /// The probe answers on this Mac, as `sw_vers` would, and its line has the compact shape.
     #[test]
     #[expect(clippy::print_stdout, reason = "the test's output records this Mac's facts")]
     fn the_probe_answers() {
-        let facts = MacFacts::probe().expect("this Mac's facts");
+        let facts = ok(MacFacts::probe());
         println!("{facts}");
         assert!(facts.os.major >= 11, "{facts}");
         assert_eq!(facts.kernel_entries(), KERNEL_ENTRIES.len(), "every entry on this Mac: {facts}");
@@ -242,9 +243,9 @@ mod tests {
     /// strategy is made when every fact is there).
     #[test]
     fn an_absent_entry_refuses_the_kernel_strategy() {
-        let mut facts = MacFacts::probe().unwrap();
+        let mut facts = ok(MacFacts::probe());
         assert!(crate::macos_kernel::Kernel::new(&facts).is_ok());
-        let index = Entry::ALL.iter().position(|entry| *entry == Entry::UlockWait2).unwrap();
+        let index = some(Entry::ALL.iter().position(|entry| *entry == Entry::UlockWait2));
         facts.present[index] = false;
         let refusal = crate::macos_kernel::Kernel::new(&facts).unwrap_err();
         assert_eq!(refusal, crate::macos_kernel::KernelRefusal::Missing { name: c"__ulock_wait2", os: facts.os });

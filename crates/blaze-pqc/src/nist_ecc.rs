@@ -1142,7 +1142,11 @@ impl P384SigningKey {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        InvalidEccInput, P256, P256SigningKey, P384, P384SigningKey, limbs_to_be_bytes, p256_ecdh,
+        p256_public_key, p256_scalar_from_random, p256_verify_ecdsa_sha256, p384_ecdh,
+        p384_public_key, p384_scalar_from_random, p384_verify_ecdsa_sha384, parse_ecdsa_der_sig,
+    };
     use crate::decode_hex;
 
     #[test]
@@ -1159,7 +1163,7 @@ mod tests {
             assert_ne!(sampled, one);
             assert!(p256_public_key(&sampled).is_ok());
         }
-        let mut point = p256_public_key(&one).expect("generator");
+        let mut point = crate::ok(p256_public_key(&one), "generator");
         limbs_to_be_bytes(&P256.fp.m, &mut point[1..33]);
         assert_eq!(p256_ecdh(&one, &point), Err(InvalidEccInput));
 
@@ -1167,7 +1171,7 @@ mod tests {
         limbs_to_be_bytes(&P384.fq.m, &mut order384);
         assert_eq!(p384_public_key(&order384), Err(InvalidEccInput));
         let scalar = p384_scalar_from_random(order384);
-        let mut point384 = p384_public_key(&scalar).expect("valid resampled scalar");
+        let mut point384 = crate::ok(p384_public_key(&scalar), "valid resampled scalar");
         limbs_to_be_bytes(&P384.fp.m, &mut point384[49..]);
         assert_eq!(p384_ecdh(&scalar, &point384), Err(InvalidEccInput));
     }
@@ -1180,7 +1184,7 @@ mod tests {
         der[39..44].copy_from_slice(&[0xa1, 68, 3, 66, 0]);
         let mut scalar = [0u8; 32];
         scalar[31] = 1;
-        let public = p256_public_key(&scalar).expect("scalar one");
+        let public = crate::ok(p256_public_key(&scalar), "scalar one");
         der[44..].copy_from_slice(&public);
         assert!(P256SigningKey::from_sec1_der(&der).is_ok());
         der[108] ^= 1;
@@ -1219,8 +1223,8 @@ mod tests {
         let expected_shared_256 = decode_hex::<32>(
             b"d6840f6b42f6edafd13116e0e12565202fef8e9ece7dce03812464d04b9442de",
         );
-        let pub_i = p256_public_key(&di).expect("p256 pub i");
-        let pub_r = p256_public_key(&dr).expect("p256 pub r");
+        let pub_i = crate::ok(p256_public_key(&di), "p256 pub i");
+        let pub_r = crate::ok(p256_public_key(&dr), "p256 pub r");
         assert_eq!(p256_ecdh(&di, &pub_r), Ok(expected_shared_256));
         assert_eq!(p256_ecdh(&dr, &pub_i), Ok(expected_shared_256));
 
@@ -1237,8 +1241,8 @@ mod tests {
             b"11187331c279962d93d604243fd592cb9d0a926f422e47187521287e7156c5c4\
               d603135569b9e9d09cf5d4a270f59746",
         );
-        let pub_i384 = p384_public_key(&di384).expect("p384 pub i");
-        let pub_r384 = p384_public_key(&dr384).expect("p384 pub r");
+        let pub_i384 = crate::ok(p384_public_key(&di384), "p384 pub i");
+        let pub_r384 = crate::ok(p384_public_key(&dr384), "p384 pub r");
         assert_eq!(p384_ecdh(&di384, &pub_r384), Ok(expected_shared_384));
         assert_eq!(p384_ecdh(&dr384, &pub_i384), Ok(expected_shared_384));
     }
@@ -1249,7 +1253,7 @@ mod tests {
         let x256 = decode_hex::<32>(
             b"c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721",
         );
-        let sk256 = P256SigningKey::from_scalar_be(&x256).expect("p256 key");
+        let sk256 = crate::ok(P256SigningKey::from_scalar_be(&x256), "p256 key");
         let expected_r = decode_hex::<32>(
             b"efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716",
         );
@@ -1258,7 +1262,7 @@ mod tests {
         );
         let (sig_buf, sig_len) = sk256.sign_sha256_der(b"sample");
         let sig = &sig_buf[..sig_len];
-        let (r_limbs, s_limbs) = parse_ecdsa_der_sig::<4>(sig).expect("valid DER");
+        let (r_limbs, s_limbs) = crate::some(parse_ecdsa_der_sig::<4>(sig), "valid DER");
         let mut r_be = [0u8; 32];
         let mut s_be = [0u8; 32];
         limbs_to_be_bytes(&r_limbs, &mut r_be);
@@ -1271,7 +1275,7 @@ mod tests {
 
         // PKCS#8 round-trip for P-256.
         let pkcs8 = sk256.to_pkcs8_der();
-        let reloaded = P256SigningKey::from_pkcs8_der(&pkcs8).expect("reload pkcs8");
+        let reloaded = crate::ok(P256SigningKey::from_pkcs8_der(&pkcs8), "reload pkcs8");
         assert_eq!(reloaded.public_key_uncompressed(), sk256.public_key_uncompressed());
 
         // RFC 6979 Appendix A.2.6: ECDSA P-384 / SHA-384, message = "sample".
@@ -1279,7 +1283,7 @@ mod tests {
             b"6b9d3dad2e1b8c1c05b19875b6659f4de23c3b667bf297ba9aa47740787137d8\
               96d5724e4c70a825f872c9ea60d2edf5",
         );
-        let sk384 = P384SigningKey::from_scalar_be(&x384).expect("p384 key");
+        let sk384 = crate::ok(P384SigningKey::from_scalar_be(&x384), "p384 key");
         let expected_r384 = decode_hex::<48>(
             b"94edbb92a5ecb8aad4736e56c691916b3f88140666ce9fa73d64c4ea95ad133c\
               81a648152e44acf96e36dd1e80fabe46",
@@ -1290,7 +1294,7 @@ mod tests {
         );
         let (sig384_buf, sig384_len) = sk384.sign_sha384_der(b"sample");
         let sig384 = &sig384_buf[..sig384_len];
-        let (r384_l, s384_l) = parse_ecdsa_der_sig::<6>(sig384).expect("valid P-384 DER");
+        let (r384_l, s384_l) = crate::some(parse_ecdsa_der_sig::<6>(sig384), "valid P-384 DER");
         let mut r384_be = [0u8; 48];
         let mut s384_be = [0u8; 48];
         limbs_to_be_bytes(&r384_l, &mut r384_be);

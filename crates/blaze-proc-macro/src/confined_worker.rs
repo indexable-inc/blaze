@@ -1689,7 +1689,15 @@ pub fn run_worker_main() -> i32 {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{HostTag, MAX_FRAME_BYTES, MAX_PAYLOAD_BYTES, encode_frame, try_split_frame};
+    #[cfg(unix)]
+    use super::{
+        ConfinedWorker, GuardedVec, Instant, PM_WORKER_FD, WORKER_INIT_DEADLINE, WorkerCallCtx,
+        WorkerTag, shared_guard, worker_cb_dispatch, worker_cb_reply, worker_read_frame,
+    };
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    use super::{SandboxError, check_platform_confinement, run_worker_main};
+    use crate::TestValue as _;
 
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     #[test]
@@ -1723,7 +1731,7 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
         let mut ctx = WorkerCallCtx {
             alloc,
-            fd: blaze_sys::Fd::new(i32::try_from(PM_WORKER_FD).expect("worker FD fits i32")),
+            fd: blaze_sys::Fd::new(i32::try_from(PM_WORKER_FD).required("worker FD fits i32")),
             reply_buf: GuardedVec::from_slice_in(&[1, 2], alloc),
             comptime_reply: GuardedVec::new_in(alloc),
             cached_env: None,
@@ -1748,8 +1756,8 @@ mod tests {
         use std::{io::Write as _, os::fd::AsRawFd as _, os::unix::net::UnixStream};
         let alloc = blaze_own::testing::heap().alloc();
         let accepts = |tag: HostTag, payload: &[u8]| {
-            let (reader, mut writer) = UnixStream::pair().unwrap();
-            writer.write_all(&encode_frame(tag.byte(), payload, alloc).unwrap()).unwrap();
+            let (reader, mut writer) = UnixStream::pair().required("socket pair");
+            writer.write_all(&encode_frame(tag.byte(), payload, alloc).required("encode frame")).required("write frame");
             drop(writer);
             matches!(worker_read_frame(blaze_sys::Fd::new(reader.as_raw_fd()), alloc), Ok(Some(_)))
         };
@@ -1771,8 +1779,8 @@ mod tests {
         use std::{io::Write as _, os::unix::net::UnixStream};
         let shared = blaze_own::testing::heap().shared();
         let alloc = shared.local();
-        let (reader, mut writer) = UnixStream::pair().unwrap();
-        reader.set_nonblocking(true).unwrap();
+        let (reader, mut writer) = UnixStream::pair().required("socket pair");
+        reader.set_nonblocking(true).required("nonblocking reader");
         let mut worker = ConfinedWorker {
             host_fd: reader.into(),
             child: None,
@@ -1781,12 +1789,12 @@ mod tests {
             incoming: shared_guard(blaze_own::cap::Vec::new(), shared),
         };
         let tag = WorkerTag::ReadyErr.byte();
-        writer.write_all(&encode_frame(tag, b"first", alloc).unwrap()).unwrap();
-        writer.write_all(&encode_frame(tag, b"last", alloc).unwrap()).unwrap();
+        writer.write_all(&encode_frame(tag, b"first", alloc).required("encode frame")).required("write frame");
+        writer.write_all(&encode_frame(tag, b"last", alloc).required("encode frame")).required("write frame");
         drop(writer);
         let mut tail = GuardedVec::new_in(alloc);
         for expected in [b"first".as_slice(), b"last".as_slice()] {
-            let (actual, bytes) = worker.read_frame(Instant::now(), WORKER_INIT_DEADLINE, &mut tail).unwrap();
+            let (actual, bytes) = worker.read_frame(Instant::now(), WORKER_INIT_DEADLINE, &mut tail).required("read frame");
             assert_eq!((actual, bytes.as_slice()), (tag, expected));
         }
         assert!(worker.read_frame(Instant::now(), WORKER_INIT_DEADLINE, &mut tail).is_err());
@@ -1803,10 +1811,10 @@ mod tests {
 
     #[test]
     fn frame_codec_round_trips_and_rejects_oversized_or_zero_frames() {
-        let encoded = encode_frame(HostTag::Expand.byte(), b"hello", blaze_own::testing::heap().alloc()).expect("encodes");
-        assert_eq!(try_split_frame(&encoded[..3]).expect("partial hdr"), None);
-        assert_eq!(try_split_frame(&encoded[..6]).expect("partial body"), None);
-        let (tag, payload, consumed) = try_split_frame(&encoded).expect("valid").expect("complete");
+        let encoded = encode_frame(HostTag::Expand.byte(), b"hello", blaze_own::testing::heap().alloc()).required("encodes");
+        assert_eq!(try_split_frame(&encoded[..3]).required("partial hdr"), None);
+        assert_eq!(try_split_frame(&encoded[..6]).required("partial body"), None);
+        let (tag, payload, consumed) = try_split_frame(&encoded).required("valid").required("complete");
         assert_eq!(tag, HostTag::Expand.byte());
         assert_eq!(payload, b"hello");
         assert_eq!(consumed, encoded.len());
@@ -1815,10 +1823,10 @@ mod tests {
         let zero = 0u32.to_le_bytes();
         assert!(try_split_frame(&zero).is_err());
 
-        let full = u32::try_from(MAX_FRAME_BYTES).expect("frame length fits u32").to_le_bytes();
-        assert_eq!(try_split_frame(&full).expect("valid header, missing body"), None);
+        let full = u32::try_from(MAX_FRAME_BYTES).required("frame length fits u32").to_le_bytes();
+        assert_eq!(try_split_frame(&full).required("valid header, missing body"), None);
         // Oversized body (> MAX_FRAME_BYTES) must be rejected.
-        let huge = u32::try_from(MAX_FRAME_BYTES + 1).expect("frame length fits u32").to_le_bytes();
+        let huge = u32::try_from(MAX_FRAME_BYTES + 1).required("frame length fits u32").to_le_bytes();
         assert!(try_split_frame(&huge).is_err());
     }
 

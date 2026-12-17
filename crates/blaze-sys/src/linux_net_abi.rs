@@ -604,7 +604,15 @@ const _: () = {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        AF_XDP, IORING_OP_RECV_ZC, IORING_RECV_MULTISHOT, IORING_REGISTER_ZCRX_IFQ, OP_RECVMSG,
+        OP_RECVMSG_MULTISHOT, OP_SENDMSG_ZC, OP_SEND_ZC, RdmaDeviceKind, SOL_UDP, SOL_XDP,
+        SockaddrXdp, UDP_GRO, UDP_SEGMENT, XDP_COPY, XDP_MMAP_OFFSETS, XDP_RX_RING, XDP_TX_RING,
+        XDP_UMEM_COMPLETION_RING, XDP_UMEM_FILL_RING, XDP_UMEM_REG, XDP_USE_NEED_WAKEUP,
+        XDP_ZEROCOPY, XdpDesc, XdpMmapOffsets, XdpUmemReg, ZcrxAreaReg, ZcrxIfqReg,
+        classify_infiniband_device, parse_hex_u16,
+    };
+    use core::mem::{align_of, size_of};
 
     #[test]
     fn abi_constants_match_linux_uapi() {

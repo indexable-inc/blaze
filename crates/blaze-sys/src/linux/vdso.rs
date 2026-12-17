@@ -491,43 +491,44 @@ fn symbol(image: &[u8], load: &Load, name: &[u8], version: &[u8]) -> Result<Opti
 /// the real image. Linux; the facts by `Aux::from_proc`, the test process's source.
 #[cfg(test)]
 mod tests {
+    use crate::test_support::{ok, some};
     use super::super::wait::{ClockId, clock_gettime, clock_gettime_vdso};
-    use super::*;
+    use super::{Aux, CLOCK_GETTIME, Load, Timespec, Vdso, layout, symbol};
 
     /// This test process's facts.
     fn own() -> Aux {
-        Aux::from_proc().unwrap()
+        ok(Aux::from_proc())
     }
 
     /// This process's vDSO image, copied.
     fn image() -> (usize, std::vec::Vec<u8>) {
         let aux = own();
-        let (image, _) = Vdso::image(&aux).unwrap().unwrap();
-        (aux.vdso().unwrap(), image.to_vec())
+        let (image, _) = some(ok(Vdso::image(&aux)));
+        (some(aux.vdso()), image.to_vec())
     }
 
     #[test]
     fn the_kernels_clock_gettime_is_found() {
-        let vdso = Vdso::find(&own()).unwrap();
+        let vdso = ok(Vdso::find(&own()));
         assert!(vdso.has_clock_gettime());
         let (base, image) = image();
-        let load = layout(&image).unwrap();
+        let load = ok(layout(&image));
         let (name, version) = CLOCK_GETTIME;
-        let offset = symbol(&image, &load, name, version).unwrap().unwrap();
-        assert_eq!(vdso.clock_gettime_fn().map(|it| (it as *const ()).addr()), Some(base + usize::try_from(offset).unwrap()));
+        let offset = some(ok(symbol(&image, &load, name, version)));
+        assert_eq!(vdso.clock_gettime_fn().map(|it| (it as *const ()).addr()), Some(base + ok(usize::try_from(offset))));
         // A version the image does not define is not found.
-        assert_eq!(symbol(&image, &load, name, b"LINUX_9.9").unwrap(), None);
-        assert_eq!(symbol(&image, &load, b"__vdso_no_such_call", version).unwrap(), None);
+        assert_eq!(ok(symbol(&image, &load, name, b"LINUX_9.9")), None);
+        assert_eq!(ok(symbol(&image, &load, b"__vdso_no_such_call", version)), None);
     }
 
     #[test]
     fn the_vdsos_clock_is_the_system_calls() {
-        let vdso = Vdso::find(&own()).unwrap();
+        let vdso = ok(Vdso::find(&own()));
         for clock in [ClockId::Monotonic, ClockId::Boottime, ClockId::Realtime] {
             let nanos = |at: Timespec| i128::from(at.sec) * 1_000_000_000 + i128::from(at.nsec);
-            let before = nanos(clock_gettime(clock).unwrap());
-            let read = nanos(clock_gettime_vdso(&vdso, clock).unwrap());
-            let after = nanos(clock_gettime(clock).unwrap());
+            let before = nanos(ok(clock_gettime(clock)));
+            let read = nanos(ok(clock_gettime_vdso(&vdso, clock)));
+            let after = nanos(ok(clock_gettime(clock)));
             if clock != ClockId::Realtime {
                 assert!(before <= read && read <= after, "{clock:?}: {before} <= {read} <= {after}");
             }
@@ -535,9 +536,9 @@ mod tests {
             assert!((read - before).abs() < 1_000_000_000, "{clock:?}: the vDSO's read is within a second");
         }
         // Monotonic reads through the vDSO do not go back.
-        let mut last = clock_gettime_vdso(&vdso, ClockId::Monotonic).unwrap();
+        let mut last = ok(clock_gettime_vdso(&vdso, ClockId::Monotonic));
         for _ in 0..10_000 {
-            let now = clock_gettime_vdso(&vdso, ClockId::Monotonic).unwrap();
+            let now = ok(clock_gettime_vdso(&vdso, ClockId::Monotonic));
             assert!((now.sec, now.nsec) >= (last.sec, last.nsec));
             last = now;
         }
@@ -545,8 +546,8 @@ mod tests {
 
     #[test]
     fn no_vdso_is_the_system_call() {
-        let raw = clock_gettime(ClockId::Monotonic).unwrap();
-        let none = clock_gettime_vdso(&Vdso::NONE, ClockId::Monotonic).unwrap();
+        let raw = ok(clock_gettime(ClockId::Monotonic));
+        let none = ok(clock_gettime_vdso(&Vdso::NONE, ClockId::Monotonic));
         assert!((none.sec, none.nsec) >= (raw.sec, raw.nsec));
     }
 
@@ -554,10 +555,10 @@ mod tests {
     fn every_cut_of_the_image_is_refused_not_overread() {
         let (_, image) = image();
         let (name, version) = CLOCK_GETTIME;
-        let whole = layout(&image).unwrap();
-        let expected = symbol(&image, &whole, name, version).unwrap();
+        let whole = ok(layout(&image));
+        let expected = ok(symbol(&image, &whole, name, version));
         for cut in 0..image.len() {
-            let part = image.get(..cut).unwrap();
+            let part = some(image.get(..cut));
             // A cut image either still parses (the tables lie before the cut) or is refused.
             if let Ok(load) = layout(part) {
                 let load = Load { size: super::super::raw::wide(cut).min(load.size), ..load };
@@ -572,7 +573,7 @@ mod tests {
         // A wrong magic, class or machine is refused.
         for (at, byte) in [(0, 0u8), (4, 1), (18, 0)] {
             let mut bad = image.clone();
-            *bad.get_mut(at).unwrap() = byte;
+            *some(bad.get_mut(at)) = byte;
             assert!(layout(&bad).is_err());
         }
     }

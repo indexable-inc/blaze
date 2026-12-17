@@ -489,8 +489,8 @@ fn meta_at(item: &TokenStream<'_>, open: usize, close: usize) -> Range<usize> {
 fn missing_attribute_close_is_not_the_end_of_the_walk() {
     let alloc = blaze_own::testing::heap().alloc();
     for source in ["#[bad]", "#[first] #[bad]", "#[cfg(enabled)] #[bad]"] {
-        let stream = crate::lex(source, Edition::E2021, alloc).expect("attributes");
-        let mut walk = ItemAttrs::new(stream.copy_in(0..stream.len() - 1, alloc).expect("truncated stream"));
+        let stream = crate::ok(crate::lex(source, Edition::E2021, alloc));
+        let mut walk = ItemAttrs::new(crate::ok(stream.copy_in(0..stream.len() - 1, alloc)));
         let mut atom = |_: &str, _: Option<&str>| Ok::<bool, ()>(true);
         let token = if source.starts_with("#[first]") { 4 } else { 0 };
         assert_eq!(walk.next(&mut atom).expect_err("unclosed attribute"),
@@ -502,8 +502,8 @@ fn missing_attribute_close_is_not_the_end_of_the_walk() {
 #[test]
 fn missing_close_after_cfg_attr_keeps_the_replacement_and_rebases_the_error() {
     let alloc = blaze_own::testing::heap().alloc();
-    let item = crate::lex("#[first] #[cfg_attr(all(), second)] #[third] #[bad]", Edition::E2021, alloc).unwrap();
-    let mut walk = ItemAttrs::new(item.copy_in(0..item.len() - 1, alloc).unwrap());
+    let item = crate::ok(crate::lex("#[first] #[cfg_attr(all(), second)] #[third] #[bad]", Edition::E2021, alloc));
+    let mut walk = ItemAttrs::new(crate::ok(item.copy_in(0..item.len() - 1, alloc)));
     assert_eq!(walk.next(&mut |_, _| Ok::<bool, ()>(true)).expect_err("unclosed attribute"),
         ItemAttrsError::Stream(StreamError::MalformedAttribute { token: 12 }));
     let words = walk.item().tokens().iter()
@@ -516,8 +516,8 @@ fn missing_close_after_cfg_attr_keeps_the_replacement_and_rebases_the_error() {
 #[test]
 fn attr_is_rejects_ranges_outside_the_item() {
     let alloc = blaze_own::testing::heap().alloc();
-    let item = ItemAttrs::new(crate::lex("#[a] struct S;", Edition::E2021, alloc).expect("item"));
-    let path = crate::lex("a", Edition::E2021, alloc).expect("path");
+    let item = ItemAttrs::new(crate::ok(crate::lex("#[a] struct S;", Edition::E2021, alloc)));
+    let path = crate::ok(crate::lex("a", Edition::E2021, alloc));
     assert!(item.attr_is(0..4, &path));
     assert!(!item.attr_is(0..0, &path));
     assert!(!item.attr_is(0..u32::MAX, &path));
@@ -758,7 +758,7 @@ fn derive_input<'a, E>(
 #[test]
 fn cfg_cannot_silently_discard_trailing_tokens() {
     let alloc = blaze_own::testing::heap().alloc();
-    let item = crate::lex("#[cfg(on) extra] struct S;", Edition::E2021, alloc).expect("item");
+    let item = crate::ok(crate::lex("#[cfg(on) extra] struct S;", Edition::E2021, alloc));
     let mut walk = ItemAttrs::new(item);
     assert!(matches!(walk.next(&mut |_, _| Ok::<bool, ()>(true)),
         Err(ItemAttrsError::Cfg { error: CfgPredicateError::Malformed { .. }, .. })));
@@ -768,16 +768,16 @@ fn cfg_cannot_silently_discard_trailing_tokens() {
 #[test]
 fn resolution_normalizes_names_but_keeps_cfg_strings_and_input_spelling() {
     let alloc = blaze_own::testing::heap().alloc();
-    let item = crate::lex(
+    let item = crate::ok(crate::lex(
         "#[cfg(cafe\u{301} = \"e\u{301}\")] #[a::r#e\u{301}] struct S;",
         Edition::E2021,
         alloc,
-    ).expect("item");
+    ));
     let mut walk = ItemAttrs::new(item);
-    let next = walk.next(&mut |name, value| {
+    let next = crate::ok(walk.next(&mut |name, value| {
         assert_eq!((name, value), ("café", Some("e\u{301}")));
         Ok::<bool, ()>(true)
-    }).expect("attribute");
+    }));
     let NextAttr::Call { path, .. } = next else { panic!("missing attribute") };
     assert_eq!(path.as_str(), "a::é");
     assert_eq!(walk.item().text_at(5), "e\u{301}");
@@ -787,11 +787,11 @@ fn resolution_normalizes_names_but_keeps_cfg_strings_and_input_spelling() {
 #[test]
 fn outer_cfg_runs_keep_the_first_unresolved_predicate_and_its_coordinates() {
     let alloc = blaze_own::testing::heap().alloc();
-    let item = crate::lex(
+    let item = crate::ok(crate::lex(
         "#[cfg(all())] #[cfg(on)] #[cfg(not())] #[cfg(later)] struct S;",
         Edition::E2021,
         alloc,
-    ).expect("item");
+    ));
     let mut walk = ItemAttrs::new(item);
     let result = walk.next(&mut |name, _| {
         assert_eq!(name, "on");
@@ -808,11 +808,11 @@ fn outer_cfg_runs_keep_the_first_unresolved_predicate_and_its_coordinates() {
 #[test]
 fn outer_cfg_attr_batch_expands_once_before_later_cfg_checks() {
     let alloc = blaze_own::testing::heap().alloc();
-    let item = crate::lex(
+    let item = crate::ok(crate::lex(
         "#[first] #[cfg_attr(a, second, cfg(b))] #[cfg_attr(c, gone)] #[last] struct S;",
         Edition::E2021,
         alloc,
-    ).expect("item");
+    ));
     let mut walk = ItemAttrs::new(item);
     let mut asked = ["a", "c", "b"].into_iter();
     let mut atom = |name: &str, _: Option<&str>| {
@@ -820,7 +820,7 @@ fn outer_cfg_attr_batch_expands_once_before_later_cfg_checks() {
         Ok::<bool, ()>(name != "c")
     };
     for (name, start) in [("first", 0), ("second", 4), ("last", 8)] {
-        let NextAttr::Call { path, attr } = walk.next(&mut atom).expect("attribute") else {
+        let NextAttr::Call { path, attr } = crate::ok(walk.next(&mut atom)) else {
             panic!("missing attribute");
         };
         assert_eq!(path.as_str(), name);
@@ -834,11 +834,11 @@ fn outer_cfg_attr_batch_expands_once_before_later_cfg_checks() {
 #[test]
 fn later_cfg_attr_error_keeps_prior_replacements_and_the_unread_tail() {
     let alloc = blaze_own::testing::heap().alloc();
-    let item = crate::lex(
+    let item = crate::ok(crate::lex(
         "#[first] #[cfg_attr(all(), second)] #[third] #[cfg_attr(, bad)] #[last] struct S;",
         Edition::E2021,
         alloc,
-    ).expect("item");
+    ));
     let mut walk = ItemAttrs::new(item);
     assert!(matches!(walk.next(&mut |_, _| Ok::<bool, ()>(true)), Err(ItemAttrsError::CfgAttr {
         token: 12, error: CfgAttrError::NoPredicate { .. },
@@ -853,18 +853,18 @@ fn later_cfg_attr_error_keeps_prior_replacements_and_the_unread_tail() {
 #[test]
 fn unresolved_later_cfg_attr_does_not_skip_the_pending_call() {
     let alloc = blaze_own::testing::heap().alloc();
-    let item = crate::lex(
+    let item = crate::ok(crate::lex(
         "#[first] #[cfg_attr(a, second)] #[cfg_attr(b, third)] struct S;",
         Edition::E2021,
         alloc,
-    ).expect("item");
+    ));
     let mut walk = ItemAttrs::new(item);
     assert!(matches!(walk.next(&mut |name, _| if name == "a" { Ok(true) } else { Err(()) }),
         Err(ItemAttrsError::CfgAttr { token: 8, error: CfgAttrError::Predicate(CfgPredicateError::Atom(())) })));
-    let NextAttr::Call { path, attr } = walk.next(&mut |name, _| {
+    let NextAttr::Call { path, attr } = crate::ok(walk.next(&mut |name, _| {
         assert_eq!(name, "b");
         Ok::<bool, ()>(true)
-    }).expect("resolved") else {
+    })) else {
         panic!("missing first attribute");
     };
     assert_eq!(path.as_str(), "first");
@@ -876,7 +876,7 @@ fn unresolved_later_cfg_attr_does_not_skip_the_pending_call() {
 #[test]
 fn field_cfg_keeps_meta_order_and_discards_superseded_edits() {
     let alloc = blaze_own::testing::heap().alloc();
-    let item = crate::lex(
+    let item = crate::ok(crate::lex(
         "struct S {
             #[cfg_attr(on, first, cfg(on), second, derive(Clone), third)] x: u8,
             #[cfg_attr(on, gone)] #[cfg(off)] y: u8,
@@ -884,11 +884,9 @@ fn field_cfg_keeps_meta_order_and_discards_superseded_edits() {
         }",
         Edition::E2021,
         alloc,
-    ).expect("item");
-    let derives = ItemAttrs::new(item)
-        .derives(&mut |name, _| Ok::<bool, ()>(name == "on"))
-        .expect("attributes apply")
-        .expect("the struct stays");
+    ));
+    let derives = crate::some(crate::ok(ItemAttrs::new(item)
+        .derives(&mut |name, _| Ok::<bool, ()>(name == "on"))));
     let input = &derives.input;
     let words = input.tokens().iter()
         .filter(|token| matches!(token.kind, TokenKind::Ident { .. }))
@@ -902,26 +900,23 @@ fn field_cfg_attr_applies_forwarded_metas() {
     let alloc = blaze_own::testing::heap().alloc();
     let edition = Edition::E2021;
     let ctx = Ctx::root(edition);
-    let template = crate::lex("struct S { #[cfg_attr(on, fragment)] x: u8, y: u8 }", edition, alloc)
-        .expect("item");
+    let template = crate::ok(crate::lex("struct S { #[cfg_attr(on, fragment)] x: u8, y: u8 }", edition, alloc));
     for (meta, keep) in [("cfg(off)", false), ("cfg(on)", true), ("derive(Clone)", true)] {
         let mut item = TokenStream::new_in(alloc);
         for at in 0..template.len() {
             if template.text_at(at) == "fragment" {
-                let fragment = crate::lex(meta, edition, alloc).expect("meta");
-                item.open(Delim::Invisible, ctx).expect("open");
+                let fragment = crate::ok(crate::lex(meta, edition, alloc));
+                crate::ok(item.open(Delim::Invisible, ctx));
                 for i in 0..fragment.len() {
-                    item.push_from(&fragment, i).expect("copy meta");
+                    crate::ok(item.push_from(&fragment, i));
                 }
-                item.close(Delim::Invisible, ctx).expect("close");
+                crate::ok(item.close(Delim::Invisible, ctx));
             } else {
-                item.push_from(&template, at).expect("copy item");
+                crate::ok(item.push_from(&template, at));
             }
         }
-        let derives = ItemAttrs::new(item)
-            .derives(&mut |name, _| Ok::<bool, ()>(name == "on"))
-            .expect("attributes apply")
-            .expect("the struct stays");
+        let derives = crate::some(crate::ok(ItemAttrs::new(item)
+            .derives(&mut |name, _| Ok::<bool, ()>(name == "on"))));
         let input = &derives.input;
         let has = |name: &str| input.tokens().iter().any(|token| input.text_of(token) == name);
         assert_eq!(has("x"), keep);

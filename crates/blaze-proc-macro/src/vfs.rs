@@ -80,7 +80,7 @@ impl Errno {
             Errno::SPIPE => "ESPIPE",
             Errno::XDEV => "EXDEV",
             Errno::NOTCAPABLE => "ENOTCAPABLE",
-            _ => return None,
+            Errno(_) => return None,
         })
     }
 }
