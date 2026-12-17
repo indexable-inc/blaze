@@ -20,7 +20,6 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::Vec;
 
 use super::{SimplifyError, to_idx, to_u32, trunc_u32, trunc_u64};
 use crate::{
@@ -172,11 +171,6 @@ pub(super) fn for_each_operand_use(view: &View<'_>, inst: usize, mut f: impl FnM
     });
 }
 
-/// `len` copies of `item` in `alloc`.
-pub(crate) fn filled<T: Clone, A: Allocator + Copy>(len: usize, item: T, alloc: &A) -> Vec<T, A> {
-    Vec::from_elem_in(item, len, *alloc)
-}
-
 /// Per block, whether an edge path from the entry reaches it; a terminator with a `jump`
 /// choice (`jump[inst] != NONE`) has only that target as an edge. A work list.
 pub(super) fn reachable<'a>(view: &View<'_>, jump: &[u32], wave_alloc: blaze_own::Alloc<'a>) -> crate::GuardedVec<'a, bool> {
@@ -204,15 +198,15 @@ pub(super) fn reachable<'a>(view: &View<'_>, jump: &[u32], wave_alloc: blaze_own
 
 /// The edges into each block from the reached blocks, as their arguments' places in `extra`
 /// (CSR), and whether every such edge is a target with arguments.
-pub(crate) struct Incoming<A: Allocator> {
-    starts: Vec<u32, A>,
-    args: Vec<u32, A>,
+pub(crate) struct Incoming<'a> {
+    starts: crate::GuardedVec<'a, u32>,
+    args: crate::GuardedVec<'a, u32>,
     /// Per block: every edge into it is a target with arguments, and it is not the entry: its
     /// parameters may be dropped with their arguments.
-    pub(crate) targets_only: Vec<bool, A>,
+    pub(crate) targets_only: crate::GuardedVec<'a, bool>,
 }
 
-impl<A: Allocator> Incoming<A> {
+impl Incoming<'_> {
     /// Where the arguments of each edge into `block` start in `extra`.
     pub(crate) fn edges_into(&self, block: usize) -> &[u32] {
         let Some([start, end, ..]) = self.starts.get(block..) else { return &[] };
@@ -220,18 +214,24 @@ impl<A: Allocator> Incoming<A> {
     }
 }
 
-pub(crate) fn incoming<A: Allocator + Copy>(
+pub(crate) fn incoming<'a>(
     view: &View<'_>,
     reached: &[bool],
     jump: &[u32],
-    alloc: &A,
-) -> Incoming<A> {
+    alloc: blaze_own::Alloc<'a>,
+) -> Result<Incoming<'a>, SimplifyError> {
     let blocks = view.blocks();
-    let mut starts = filled(blocks + 1, 0u32, alloc);
-    let mut args = Vec::new_in(*alloc);
-    let mut targets_only = filled(blocks, true, alloc);
+    let offsets = blocks.checked_add(1).ok_or(SimplifyError::Refused {
+        inst: 0, what: "incoming edge offset count exceeds address space",
+    })?;
+    if core::alloc::Layout::array::<u32>(offsets).is_err() {
+        return Err(SimplifyError::Refused { inst: 0, what: "incoming edge offsets exceed allocation range" });
+    }
+    let mut starts = super::scratch_filled(offsets, 0u32, alloc);
+    let mut args = super::scratch_vec(0, alloc);
+    let mut targets_only = super::scratch_filled(blocks, true, alloc);
     super::set_at(&mut targets_only, 0, false);
-    crate::cfg::build_csr::<u32, _>(&mut starts, &mut args, |v, n| v.resize(n, 0u32), |emit| {
+    let complete = crate::cfg::build_csr::<u32, _>(&mut starts, &mut args, |v, n| v.resize(n, 0u32), |emit| {
         for b in 0..blocks {
             if reached.get(b) != Some(&true) {
                 continue;
@@ -252,7 +252,10 @@ pub(crate) fn incoming<A: Allocator + Copy>(
             });
         }
     });
-    Incoming { starts, args, targets_only }
+    if !complete {
+        return Err(SimplifyError::Refused { inst: 0, what: "incoming edge count exceeds CSR bounds" });
+    }
+    Ok(Incoming { starts, args, targets_only })
 }
 
 /// Per instruction, its block.
@@ -1082,7 +1085,7 @@ fn dead_inner<A: Allocator + Copy>(
         }
     }
     let reached = reachable(&view, &jump, wave_alloc);
-    let into = incoming(&view, &reached, &jump, &alloc);
+    let into = incoming(&view, &reached, &jump, wave_alloc)?;
     let owner = scratch_owners(&view, wave_alloc);
     let mut live = super::scratch_filled(len, false, wave_alloc);
     let mut live_count = 0usize;
@@ -1188,7 +1191,7 @@ pub fn coalesce_cfg<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Fun
     let len = view.len();
     let no_jumps = super::scratch_filled(len, NONE, wave_alloc);
     let reached = reachable(&view, &no_jumps, wave_alloc);
-    let into = incoming(&view, &reached, &no_jumps, &alloc);
+    let into = incoming(&view, &reached, &no_jumps, wave_alloc)?;
     let mut merge_next = super::scratch_filled(blocks, NONE, wave_alloc);
     let mut any_merge = false;
     let poll_params = if view.ops.contains(&Op::Suspend.to_byte()) { view.params(Block(0)).len() } else { 0 };
@@ -1277,7 +1280,7 @@ impl EmitVal {
 pub(crate) fn push_emit_val<A: Allocator>(
     func: &mut Func<A>,
     val: EmitVal,
-    fixups: &mut Vec<ValFixup, A>,
+    fixups: &mut crate::GuardedVec<'_, ValFixup>,
 ) {
     match val {
         EmitVal::New(v) => func.extra.push(v),
@@ -1296,7 +1299,7 @@ pub(crate) fn push_mapped_extra<A: Allocator>(
     func: &mut Func<A>,
     val_map: &[u32],
     old_val: u32,
-    fixups: &mut Vec<ValFixup, A>,
+    fixups: &mut crate::GuardedVec<'_, ValFixup>,
 ) {
     push_emit_val(func, EmitVal::resolve(val_map, old_val), fixups);
 }
@@ -1304,11 +1307,11 @@ pub(crate) fn push_mapped_extra<A: Allocator>(
 /// Looks up `old_val` in `val_map` for a `Layout::Data(Field::Value)` instruction at `out_inst`,
 /// recording a [`ValFixup::Data`] when `val_map[old_val] == NONE`.
 #[inline]
-pub(crate) fn map_data_val<A: Allocator>(
+pub(crate) fn map_data_val(
     out_inst: usize,
     val_map: &[u32],
     old_val: u32,
-    fixups: &mut Vec<ValFixup, A>,
+    fixups: &mut crate::GuardedVec<'_, ValFixup>,
 ) -> u32 {
     match EmitVal::resolve(val_map, old_val) {
         EmitVal::New(v) => v,
@@ -1322,10 +1325,10 @@ pub(crate) fn map_data_val<A: Allocator>(
 /// Converts an [`EmitVal`] into a `data` word for a `Layout::Data(Field::Value)` instruction at
 /// `out_inst`, recording a [`ValFixup::Data`] when still [`EmitVal::Pending`].
 #[inline]
-pub(crate) fn emit_data_val<A: Allocator>(
+pub(crate) fn emit_data_val(
     out_inst: usize,
     val: EmitVal,
-    fixups: &mut Vec<ValFixup, A>,
+    fixups: &mut crate::GuardedVec<'_, ValFixup>,
 ) -> u32 {
     match val {
         EmitVal::New(v) => v,
@@ -1496,7 +1499,7 @@ pub(crate) fn push_unary_emit<A: Allocator>(
     op: Op,
     ty: Ty,
     a: EmitVal,
-    fixups: &mut Vec<ValFixup, A>,
+    fixups: &mut crate::GuardedVec<'_, ValFixup>,
 ) -> u32 {
     let data = emit_data_val(func.ops.len(), a, fixups);
     push_raw_inst(func, op, Flags::NONE, ty, data)
@@ -1510,7 +1513,7 @@ pub(crate) fn push_bin_emit<A: Allocator>(
     ty: Ty,
     a: EmitVal,
     b: EmitVal,
-    fixups: &mut Vec<ValFixup, A>,
+    fixups: &mut crate::GuardedVec<'_, ValFixup>,
 ) -> u32 {
     let idx = u32::try_from(func.extra.len()).unwrap_or(u32::MAX);
     push_emit_val(func, a, fixups);
@@ -1524,7 +1527,7 @@ pub(crate) fn push_icmp_emit<A: Allocator>(
     cond: crate::IntCond,
     a: EmitVal,
     b: EmitVal,
-    fixups: &mut Vec<ValFixup, A>,
+    fixups: &mut crate::GuardedVec<'_, ValFixup>,
 ) -> u32 {
     let idx = u32::try_from(func.extra.len()).unwrap_or(u32::MAX);
     func.extra.push(cond.word());
@@ -1538,7 +1541,7 @@ pub(crate) fn push_jump_emit<A: Allocator>(
     func: &mut Func<A>,
     target: u32,
     args: &[EmitVal],
-    fixups: &mut Vec<ValFixup, A>,
+    fixups: &mut crate::GuardedVec<'_, ValFixup>,
 ) {
     let idx = u32::try_from(func.extra.len()).unwrap_or(u32::MAX);
     func.extra.push(target);
@@ -1557,7 +1560,7 @@ pub(crate) fn push_br_emit<A: Allocator>(
     t_args: &[EmitVal],
     e_blk: u32,
     e_args: &[EmitVal],
-    fixups: &mut Vec<ValFixup, A>,
+    fixups: &mut crate::GuardedVec<'_, ValFixup>,
 ) {
     let idx = u32::try_from(func.extra.len()).unwrap_or(u32::MAX);
     push_emit_val(func, cond, fixups);
@@ -1576,12 +1579,12 @@ pub(crate) fn push_br_emit<A: Allocator>(
 
 /// Drains `local_fixups` into `outer_fixups`, rewriting any `old_val` matching an `(from, to)`
 /// alias entry (latest entry wins) to `to`.
-pub(crate) fn forward_fixups_with_aliases<A: Allocator>(
-    local_fixups: &mut Vec<ValFixup, A>,
+pub(crate) fn forward_fixups_with_aliases(
+    local_fixups: &mut crate::GuardedVec<'_, ValFixup>,
     aliases: &[(u32, u32)],
-    outer_fixups: &mut Vec<ValFixup, A>,
+    outer_fixups: &mut crate::GuardedVec<'_, ValFixup>,
 ) {
-    for fix in local_fixups.drain(..) {
+    for fix in local_fixups.iter().copied() {
         let remap = |v: u32| -> u32 {
             for &(from, to) in aliases.iter().rev() {
                 if from == v {
@@ -1595,6 +1598,7 @@ pub(crate) fn forward_fixups_with_aliases<A: Allocator>(
             ValFixup::Extra { pos, old_val } => ValFixup::Extra { pos, old_val: remap(old_val) },
         });
     }
+    local_fixups.clear();
 }
 
 impl ValFixup {
@@ -1690,7 +1694,7 @@ pub(crate) fn resolve_or_forward_fixups<A: Allocator>(
     func: &mut Func<A>,
     local_map: &[u32],
     local_fixups: &[ValFixup],
-    outer_fixups: &mut Vec<ValFixup, A>,
+    outer_fixups: &mut crate::GuardedVec<'_, ValFixup>,
 ) {
     for &fix in local_fixups {
         if !fix.try_apply(func, local_map) {
@@ -1844,7 +1848,7 @@ pub(crate) fn copy_remapped_with_fixups<A: Allocator>(
     val_map: &[u32],
     blk_map: Option<&[u32]>,
     func: &mut Func<A>,
-    fixups: &mut Vec<ValFixup, A>,
+    fixups: &mut crate::GuardedVec<'_, ValFixup>,
 ) -> u32 {
     copy_remapped_with_edges(view, inst, val_map, blk_map, func, fixups, EdgeEdit::Keep)
 }
@@ -1857,7 +1861,7 @@ pub(super) fn copy_remapped_with_edges<A: Allocator>(
     val_map: &[u32],
     blk_map: Option<&[u32]>,
     func: &mut Func<A>,
-    fixups: &mut Vec<ValFixup, A>,
+    fixups: &mut crate::GuardedVec<'_, ValFixup>,
     edges: EdgeEdit<'_>,
 ) -> u32 {
     copy_recording_fixups(
@@ -1893,7 +1897,7 @@ pub(super) fn emit_folded_br<A: Allocator>(
     direct_exit: Option<u32>,
     escaped_vals: &[u32],
     func: &mut Func<A>,
-    fixups: &mut Vec<ValFixup, A>,
+    fixups: &mut crate::GuardedVec<'_, ValFixup>,
 ) {
     use super::at;
 
@@ -1921,7 +1925,7 @@ pub(super) fn copy_with_exit_args<A: Allocator>(
     direct_exit: Option<u32>,
     escaped_vals: &[u32],
     func: &mut Func<A>,
-    fixups: &mut Vec<ValFixup, A>,
+    fixups: &mut crate::GuardedVec<'_, ValFixup>,
 ) -> u32 {
     let edges = match direct_exit {
         Some(exit) => EdgeEdit::Append { exit, values: escaped_vals },

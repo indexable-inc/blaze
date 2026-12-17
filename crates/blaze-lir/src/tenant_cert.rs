@@ -27,8 +27,8 @@
 use core::{alloc::Allocator, fmt};
 
 use blaze_ids::{ContentId, Hasher};
-use blaze_own::{Alloc, Erased, Vec, cap};
-use crate::{guard_vec, guard_filled, GuardedVec};
+use blaze_own::{Alloc, AllocFailure, Erased, cap};
+use crate::{GuardedVec, guard_vec};
 
 use crate::{
     Block, Flags, Func, IntCond, Op, Ty, Value, View,
@@ -338,6 +338,8 @@ pub enum TenantViolation {
     SharedThreadForbidden { inst: Option<u32>, op: Option<Op> },
     /// Function exceeds u32 LIR limits during SLH pass.
     TooLarge,
+    /// Scratch storage for a tenant proof could not be allocated.
+    Allocation(AllocFailure),
 }
 
 impl fmt::Display for TenantViolation {
@@ -399,6 +401,7 @@ impl fmt::Display for TenantViolation {
                 }
             },
             TenantViolation::TooLarge => f.write_str("tenant LIR exceeds u32 index limits"),
+            TenantViolation::Allocation(error) => write!(f, "tenant proof allocation failed: {error}"),
         }
     }
 }
@@ -564,8 +567,9 @@ impl TenantCert {
     }
 
     /// Appends the canonical 204-byte wire representation into `out`.
-    pub fn encode_into<A: Allocator>(&self, out: &mut Vec<u8, A>) {
-        out.extend_from_slice(&self.encode_fixed());
+    pub fn encode_into(&self, out: &mut cap::Vec<u8>) -> Result<(), AllocFailure>
+    using alloc: Alloc<'_> {
+        out.try_extend_from_slice(&self.encode_fixed())
     }
 
     /// Decodes canonical wire bytes and verifies magic, version, padding, BLAKE3 integrity digest,
@@ -782,13 +786,13 @@ pub fn verify_fuel_coverage<A: Allocator + Copy>(
     let blocks = view.blocks();
     let arena = Erased::new(alloc);
     let scratch = arena.handle();
-    let mut is_guard = guard_filled(blocks, false, scratch);
+    let mut is_guard = proof_column(blocks, false, scratch)?;
     let mut guard_count: u32 = 0;
     let mut min_charge = u64::MAX;
     let mut expected_ptr: Option<u32> = None;
     let mut uses_yield_hook = false;
     // A cold handler can be shared by arbitrarily many guard sites.
-    let mut handlers = guard_filled(blocks, None, scratch);
+    let mut handlers = proof_column(blocks, None, scratch)?;
 
     for &b in cfg.rpo.iter() {
         if let Some(info) = match_fuel_guard_block(&view, b, &cfg, &mut handlers) {
@@ -816,11 +820,9 @@ pub fn verify_fuel_coverage<A: Allocator + Copy>(
         Visiting,
         Visited,
     }
-    let mut color = guard_filled(blocks, Color::Unvisited, scratch);
-    let Ok(stack) = (with alloc = scratch { cap::Vec::<(u32, usize)>::try_with_capacity(blocks) }) else {
-        return Err(TenantViolation::TooLarge);
-    };
-    let mut stack = guard_vec(stack, scratch);
+    let mut color = proof_column(blocks, Color::Unvisited, scratch)?;
+    let mut stack = crate::scratch_vec::<(u32, usize)>(0, scratch);
+    stack.try_reserve_exact(blocks).map_err(TenantViolation::Allocation)?;
 
     for &start in cfg.rpo.iter() {
         let si = crate::index(start);
@@ -861,6 +863,15 @@ pub fn verify_fuel_coverage<A: Allocator + Copy>(
         min_charge,
         uses_yield_hook,
     })
+}
+
+fn proof_column<'a, T: Clone>(
+    len: usize,
+    initial: T,
+    scratch: Alloc<'a>,
+) -> Result<GuardedVec<'a, T>, TenantViolation> {
+    let column = with alloc = scratch { cap::Vec::try_from_elem(initial, len) };
+    Ok(guard_vec(column.map_err(TenantViolation::Allocation)?, scratch))
 }
 
 // Both coverage proofs rely on visiting every reachable block. An incomplete
@@ -1244,10 +1255,11 @@ fn load_safety<'a, A: Allocator + Copy>(
     }
 
     let mut work = guard_vec(cap::Vec::new(), scratch);
-    let mut bounds = guard_filled(view.len(), Bound::Unknown, scratch);
-    let mut pointers = guard_filled(view.len(), LoadSafety::StaticOrBce, scratch);
-    let mut loads = guard_filled(view.len(), (LoadSafety::StaticOrBce, None), scratch);
-    work.push(Visit::Enter(0));
+    let mut bounds = proof_column(view.len(), Bound::Unknown, scratch)?;
+    let mut pointers = proof_column(view.len(), LoadSafety::StaticOrBce, scratch)?;
+    let mut loads = proof_column(view.len(), (LoadSafety::StaticOrBce, None), scratch)?;
+    let refused = |event: blaze_own::Refused<Visit>| TenantViolation::Allocation(event.why);
+    work.try_push(Visit::Enter(0)).map_err(refused)?;
     while let Some(event) = work.pop() {
         let b = match event {
             Visit::Enter(b) => b,
@@ -1270,7 +1282,7 @@ fn load_safety<'a, A: Allocator + Copy>(
                     if let Some(index) = bounded_index(view, cond) {
                         let old = *bounds.get(index.index()).ok_or(TenantViolation::TooLarge)?;
                         if !matches!(old, Bound::Assumed) {
-                            work.push(Visit::Restore(index, old));
+                            work.try_push(Visit::Restore(index, old)).map_err(refused)?;
                             *bounds.get_mut(index.index()).ok_or(TenantViolation::TooLarge)? = Bound::TrueEdge(cond);
                         }
                     }
@@ -1281,7 +1293,8 @@ fn load_safety<'a, A: Allocator + Copy>(
             let op = view.op(inst);
             if op == Op::Assume {
                 if let Some(index) = bounded_index(view, view.operands(inst).value()) {
-                    work.push(Visit::Restore(index, *bounds.get(index.index()).ok_or(TenantViolation::TooLarge)?));
+                    let old = *bounds.get(index.index()).ok_or(TenantViolation::TooLarge)?;
+                    work.try_push(Visit::Restore(index, old)).map_err(refused)?;
                     *bounds.get_mut(index.index()).ok_or(TenantViolation::TooLarge)? = Bound::Assumed;
                 }
             } else if op == Op::Select && Ty(*view.tys.get(inst).ok_or(TenantViolation::TooLarge)?).is_ptr() {
@@ -1336,7 +1349,7 @@ fn load_safety<'a, A: Allocator + Copy>(
             }
         }
         for &child in cfg.dom_children(b).iter().rev() {
-            work.push(Visit::Enter(child));
+            work.try_push(Visit::Enter(child)).map_err(refused)?;
         }
     }
     Ok(loads)
@@ -1416,7 +1429,7 @@ pub fn harden_spectre<A: Allocator + Copy>(
     let arena = Erased::new(alloc);
     let scratch = arena.handle();
     let loads = load_safety(&view, &cfg, scratch)?;
-    let mut plans = guard_filled(view.len(), ClampPlan::None, scratch);
+    let mut plans = proof_column(view.len(), ClampPlan::None, scratch)?;
     let mut index_clamps_inserted: u32 = 0;
     let mut ptr_clamps_inserted: u32 = 0;
     let mut already_hardened: u32 = 0;
@@ -1494,8 +1507,8 @@ pub fn harden_spectre<A: Allocator + Copy>(
     out.inlined.extend_from_slice(view.inlined);
     out.features.extend_from_slice(view.features);
 
-    let mut val_map = guard_filled(view.len(), NONE, scratch);
-    let mut fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
+    let mut val_map = proof_column(view.len(), NONE, scratch)?;
+    let mut fixups: crate::GuardedVec<'_, ValFixup> = crate::scratch_vec(0, scratch);
 
     for b in 0..view.blocks() {
         let Ok(b_u32) = u32::try_from(b) else {
@@ -1685,7 +1698,7 @@ pub fn mark_speculative_load_hardening<A: Allocator + Copy>(
     let arena = Erased::new(alloc);
     let scratch = arena.handle();
     let loads = load_safety(&view, &cfg, scratch)?;
-    let mut to_harden = guard_filled(view.len(), NONE, scratch);
+    let mut to_harden = proof_column(view.len(), NONE, scratch)?;
     let mut dynamic_loads_hardened: u32 = 0;
     let mut already_hardened: u32 = 0;
     let mut static_or_bce_loads: u32 = 0;
@@ -1742,8 +1755,8 @@ pub fn mark_speculative_load_hardening<A: Allocator + Copy>(
     out.inlined.extend_from_slice(view.inlined);
     out.features.extend_from_slice(view.features);
 
-    let mut val_map = guard_filled(view.len(), NONE, scratch);
-    let mut fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
+    let mut val_map = proof_column(view.len(), NONE, scratch)?;
+    let mut fixups: crate::GuardedVec<'_, ValFixup> = crate::scratch_vec(0, scratch);
 
     for b in 0..view.blocks() {
         let Ok(b_u32) = u32::try_from(b) else {
@@ -1840,12 +1853,13 @@ fn push_mapped_val<A: Allocator>(
     out: &mut Func<A>,
     old_val: u32,
     val_map: &[u32],
-    fixups: &mut Vec<ValFixup, A>,
+    fixups: &mut crate::GuardedVec<'_, ValFixup>,
 ) -> Result<(), TenantViolation> {
     let mapped = *val_map.get(crate::index(old_val)).ok_or(TenantViolation::TooLarge)?;
     let pos = out.extra.len();
     if mapped == NONE {
-        fixups.push(ValFixup::Extra { pos, old_val });
+        fixups.try_push(ValFixup::Extra { pos, old_val })
+            .map_err(|refused| TenantViolation::Allocation(refused.why))?;
         out.extra.push(0);
     } else {
         out.extra.push(mapped);
@@ -1918,7 +1932,8 @@ mod tests {
             align: 3,
             ty: Ty::I64,
         });
-        layout.stamp_suspend_point_ids(ContentId::of("test item", b"tenant::wf"));
+        layout.stamp_suspend_point_ids(ContentId::of("test item", b"tenant::wf"))
+            .expect("stamp test layout");
         layout
     }
 
@@ -2001,8 +2016,11 @@ mod tests {
 
         // Deterministic canonical wire encoding round-trips identically.
         let bytes_a = cert.encode_fixed();
-        let bytes_b = cert.encode_fixed();
-        assert_eq!(bytes_a, bytes_b);
+        let owner = Erased::new(TestHeap);
+        let mut bytes_b = crate::scratch_vec(0, owner.handle());
+        let encoded = with alloc = owner.handle() { cert.encode_into(&mut bytes_b) };
+        encoded.expect("append certificate");
+        assert_eq!(bytes_a.as_slice(), bytes_b.as_slice());
         let decoded = TenantCert::decode_and_verify(&bytes_a).expect("decode_and_verify");
         assert_eq!(decoded.cert(), cert);
 

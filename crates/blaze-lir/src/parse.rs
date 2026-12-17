@@ -69,22 +69,17 @@ fn lex<'a, 's>(line: &'a str, number: usize, scratch: Alloc<'s>) -> Result<Guard
     // alloc: one line's tokens, parse being a test and tool path
     let mut toks = guard_vec(Vec::new(), scratch);
     let mut chars = line.char_indices().peekable();
-    while let Some(&(at, c)) = chars.peek() {
+    while let Some((at, c)) = chars.next() {
         if c.is_whitespace() {
-            chars.next();
+            continue;
         } else if is_word(c) {
-            let mut end = at;
-            while let Some(&(i, c)) = chars.peek() {
-                if !is_word(c) {
-                    break;
-                }
+            let mut end = at + c.len_utf8();
+            while let Some((i, c)) = chars.next_if(|&(_, next)| is_word(next)) {
                 end = i + c.len_utf8();
-                chars.next();
             }
             let word = line.get(at..end).ok_or_else(|| error(number, "a word", line))?;
             toks.push(Tok::Word(word));
         } else if c == '"' {
-            chars.next();
             // alloc: as above
             let mut text = String::new();
             let mut closed = false;
@@ -118,7 +113,6 @@ fn lex<'a, 's>(line: &'a str, number: usize, scratch: Alloc<'s>) -> Result<Guard
             }
             toks.push(Tok::Str(text));
         } else if "()[]{},:=<>!@".contains(c) {
-            chars.next();
             toks.push(Tok::Punct(c));
         } else {
             return Err(error(number, "a word, a string or punctuation", line.get(at..).unwrap_or(line)));

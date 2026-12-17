@@ -53,9 +53,40 @@ pub const TRIVIAL: Bound = Bound { insts: 16, depth: 4, growth: 256 };
 
 /// A function with its trivial sites spliced.
 pub struct Inlined<A: Allocator> {
-    pub func: Func<A>,
+    func: Func<A>,
+    read: cap::Vec<BodyId>,
+}
+
+impl<A: Allocator> Inlined<A> {
+    pub fn func(&self) -> &Func<A> {
+        &self.func
+    }
+
     /// The spliced bodies, sorted, unique: the fast record's read list gains exactly these.
-    pub read: Vec<BodyId, A>,
+    pub fn read(&self) -> &[BodyId] {
+        self.read.as_slice()
+    }
+
+    /// The stage must build the replacement with the same allocator as the input.
+    pub(crate) fn replace_func(&mut self, func: Func<A>) {
+        self.func = func;
+    }
+
+    pub fn into_func(mut self) -> Func<A>
+    where
+        A: Copy,
+    {
+        let empty = Func::new_in(self.func.head, *self.func.allocator());
+        core::mem::replace(&mut self.func, empty)
+    }
+}
+
+impl<A: Allocator> Drop for Inlined<A> {
+    fn drop(&mut self) {
+        // The private fields keep the read list paired with its function's allocator.
+        let arena = Erased::new(self.func.allocator());
+        with alloc = arena.handle() { self.read.clear_and_free() }
+    }
 }
 
 /// Hotness weight for a call site `(caller, site_inst)`, e.g. from PGO profile counts.
@@ -262,11 +293,15 @@ fn inline_as<A: Allocator + Copy>(
     let scratch = Erased::new(alloc);
     let (nodes, children) = plan_trivial(view, root, bodies, bound, &mut summaries, &alloc, scratch.handle())?;
     let (func, _imported) = emit(&nodes, &children, bodies, false, swap, &alloc)?;
-    let mut read = Vec::with_capacity_in(nodes.len().saturating_sub(1), alloc);
-    read.extend(nodes.iter().skip(1).map(|node| node.id));
+    let mut read = guard_vec(cap::Vec::new(), scratch.handle());
+    let count = nodes.len().saturating_sub(1);
+    read.try_reserve_exact(count).map_err(|failure| InlineError::Refused {
+        inst: 0, what: failure.what(),
+    })?;
+    read.extend_from_iter(nodes.iter().skip(1).map(|node| node.id));
     read.sort_unstable();
     read.dedup();
-    Ok(Inlined { func, read })
+    Ok(Inlined { func, read: read.into_inner() })
 }
 
 /// PGO + cost-model priority inliner: splices sites into `view` (body `root`) using `weights`
@@ -462,7 +497,7 @@ fn summary_of_with_base<A: Allocator + Copy>(
     }
     let summary = FnSummary::try_compute(view, alloc)
         .map_err(|e| InlineError::Refused { inst: e.inst, what: e.what })?;
-    summaries.insert(id, summary);
+    let _previous = summaries.insert(id, summary);
     Ok(summary)
 }
 
@@ -991,14 +1026,14 @@ fn plan_trivial<'a, 'v, A: Allocator + Copy>(
         let body = caller.view;
         if at == body.len() {
             let callee_summary = top.4;
-            stack.pop();
+            let _finished = stack.pop();
             if let Some(summary) = callee_summary {
                 if !closed_with(body, summary, n, &children)? {
                     for node in nodes.iter().skip(node_idx) {
                         used = used.checked_sub(trivial_growth(node.view)).ok_or(InlineError::Refused {
                             inst: at, what: "inconsistent trivial inline growth",
                         })?;
-                        children.remove(&(node.parent, node.site));
+                        let _removed = children.remove(&(node.parent, node.site));
                     }
                     nodes.truncate(node_idx);
                 }
@@ -1040,7 +1075,7 @@ fn plan_trivial<'a, 'v, A: Allocator + Copy>(
                 invoke_unwind_kind: None,
                 in_cleanup,
             });
-            children.insert((n, at), child);
+            let _previous = children.insert((n, at), child);
             stack.push((child, 0, None, cleanup_blocks(callee, grant)?, Some(summary)));
         }
     }
@@ -1140,7 +1175,7 @@ fn block_loops<'a>(
             }
         } else {
             *state.get_mut(b).ok_or_else(invalid)? = 2;
-            dfs.pop();
+            let _finished = dfs.pop();
         }
     }
     if back_edges.is_empty() {
@@ -1636,7 +1671,7 @@ fn plan_guided<'a, 'v, A: Allocator + Copy>(
             in_cleanup: cand.in_cleanup,
         });
         raw_summaries.push(Some(cand.callee_summary));
-        raw_children.insert((cand.parent, cand.site), child);
+        let _previous = raw_children.insert((cand.parent, cand.site), child);
         if cand.eliminate {
             continue;
         }
@@ -1705,7 +1740,7 @@ fn plan_guided<'a, 'v, A: Allocator + Copy>(
                 *alive.get_mut(i).ok_or_else(invalid)? = false;
                 *node_eh.get_mut(i).ok_or_else(invalid)? =
                     ResidualEh { may_unwind: true, has_inner_eh: true, has_resume: true };
-                raw_children.remove(&(node.parent, node.site));
+                let _removed = raw_children.remove(&(node.parent, node.site));
             }
         }
         // Propagate dead parents downward.
@@ -1744,7 +1779,7 @@ fn plan_guided<'a, 'v, A: Allocator + Copy>(
         node.parent = new_parent;
         ordered.push(node);
         if new_parent != NONE {
-            children.insert((new_parent, node.site), new_idx);
+            let _previous = children.insert((new_parent, node.site), new_idx);
         }
         // Push children in reverse site order so pop yields ascending site order (DFS preorder).
         for &(_, child_raw) in adj.get(index(raw_idx)).ok_or_else(invalid)?.iter().rev() {
@@ -1836,7 +1871,7 @@ fn intern<A: Allocator + Copy>(
         Some(&r) if same(r) => Ok(r),
         Some(_) => (0..rows).find(|&r| same(r)).ok_or(rows),
         None => {
-            map.insert(hash, rows);
+            let _previous = map.insert(hash, rows);
             Err(rows)
         }
     }
@@ -1924,21 +1959,21 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, '_, A> {
         let out = &self.out;
         for (i, rec) in out.compounds.iter().enumerate() {
             let members = segment(&out.compound_tys, rec.first, index(rec.len)).ok_or(missing(0, "invalid compound_tys range"))?;
-            self.compound_rows.entry(hash_val(members)).or_insert(row(i, "compounds")?);
+            let _row = self.compound_rows.entry(hash_val(members)).or_insert(row(i, "compounds")?);
         }
         for (i, &rec) in out.param_facts.iter().enumerate() {
-            self.fact_rows.entry(rec).or_insert(row(i, "param_facts")?);
+            let _row = self.fact_rows.entry(rec).or_insert(row(i, "param_facts")?);
         }
         for (i, rec) in out.sigs.iter().enumerate() {
             let len = usize::from(rec.params) + usize::from(rec.rets);
             let params = segment(&out.sig_params, rec.first, len).ok_or(missing(0, "invalid sig_params range"))?;
             let h = hash_val((rec.conv, rec.bits, rec.params, rec.rets, params));
-            self.sig_rows.entry(h).or_insert(row(i, "sigs")?);
+            let _row = self.sig_rows.entry(h).or_insert(row(i, "sigs")?);
         }
         for (i, rec) in out.intrinsics.iter().enumerate() {
             let name = segment(&out.names, rec.name_first, index(rec.name_len)).ok_or(missing(0, "invalid names range"))?;
             let h = hash_val((rec.sig, name));
-            self.intrinsic_rows.entry(h).or_insert(row(i, "intrinsics")?);
+            let _row = self.intrinsic_rows.entry(h).or_insert(row(i, "intrinsics")?);
         }
         let root_id = self.nodes.first().ok_or(missing(0, "missing root"))?.id;
         for (i, rec) in out.refs.iter().enumerate() {
@@ -1954,13 +1989,13 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, '_, A> {
                         let bytes =
                             segment(&out.data_bytes, data.bytes_first, index(data.bytes_len)).ok_or(missing(0, "invalid data_bytes range"))?;
                         let h = hash_val((data.align, bytes));
-                        self.plain_data_ref_rows.entry(h).or_insert(row(i, "refs")?);
+                        let _row = self.plain_data_ref_rows.entry(h).or_insert(row(i, "refs")?);
                     }
                 } else if self.allow_external_refs {
                     if let Some(target) =
                         resolve_semantic_target(self.bodies, root_id, RefId(row(i, "refs")?), kind)
                     {
-                        self.target_ref_rows.entry((rec.kind, target)).or_insert(row(i, "refs")?);
+                        let _row = self.target_ref_rows.entry((rec.kind, target)).or_insert(row(i, "refs")?);
                     }
                 }
             }
@@ -2059,7 +2094,7 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, '_, A> {
             None => {
                 let at = append_offset(self.out.param_facts.len(), 1, "param_facts")?;
                 self.out.param_facts.push(rec);
-                self.fact_rows.insert(rec, at);
+                let _previous = self.fact_rows.insert(rec, at);
                 at
             }
         };
@@ -2294,9 +2329,9 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, '_, A> {
             rec: new_rec,
         });
         if let Some(target) = semantic {
-            self.target_ref_rows.insert((rec.kind, target), at);
+            let _previous = self.target_ref_rows.insert((rec.kind, target), at);
         }
-        self.source_ref_rows.insert((node.id, source_ref), at);
+        let _previous = self.source_ref_rows.insert((node.id, source_ref), at);
         *self.frames.get_mut(index(frame))
             .and_then(|f| f.refs.get_mut(index(reference))).ok_or(missing(0, "invalid frame refs row"))? = at;
         Ok(at)
@@ -2955,7 +2990,7 @@ fn emit<A: Allocator + Copy>(
     for (f_idx, node) in nodes.iter().enumerate().skip(1) {
         let Some(Some(ut)) = frame_unwind.get(f_idx).copied() else { continue };
         if (0..node.view.len()).any(|i| node.view.op(i) == Op::Resume) {
-            needs_resume_body.insert((ut.frame, ut.block), ());
+            let _previous = needs_resume_body.insert((ut.frame, ut.block), ());
             if let Some(slot) = usize::try_from(ut.frame).ok()
                 .and_then(|idx| frame_needs_resume_body.get_mut(idx))
             {
@@ -3020,11 +3055,11 @@ fn emit<A: Allocator + Copy>(
             let next = cursor.block.checked_add(1).ok_or(too_large("blocks"))?;
             if index(next) < body.blocks() {
                 let at = e.body_block(cursor.frame, next)?;
-                stack.pop();
+                let _finished = stack.pop();
                 stack.push(Cursor { frame: cursor.frame, block: next, at });
                 continue;
             }
-            stack.pop();
+            let _finished = stack.pop();
             if let Some(&parent) = stack.last() {
                 e.after(cursor.frame, parent)?;
             }

@@ -22,14 +22,14 @@
 use core::alloc::Allocator;
 use core::cmp::Reverse;
 
-use blaze_own::Vec;
+use blaze_own::{Alloc, cap};
 
 use super::{
-    SimplifyError,
     dce::{NONE, for_each_use},
     at_u16, at_u32, to_idx, to_u32,
 };
 use crate::{Block, Op, Ty, View, cfg::CfgAnalysis, ty::Form};
+use crate::coroutine::{CoroutineError, try_filled, try_scratch_vec};
 
 /// Telemetry from [`pack_coroutine_frame_colored`].
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
@@ -50,12 +50,18 @@ pub struct CoroFrameSlot {
 }
 
 /// Graph-colored coroutine frame layout produced by [`pack_coroutine_frame_colored`].
-#[derive(Debug)]
-pub struct CoroFramePlan<A: Allocator> {
-    pub slots: Vec<CoroFrameSlot, A>,
+pub struct CoroFramePlan<'a> {
+    slots: crate::GuardedVec<'a, CoroFrameSlot>,
     pub total_bytes: u32,
     pub total_align: u32,
     pub stats: CoroFrameStats,
+}
+
+impl CoroFramePlan<'_> {
+    /// Slots sorted by byte offset, then instruction number.
+    pub fn slots(&self) -> &[CoroFrameSlot] {
+        self.slots.as_slice()
+    }
 }
 
 #[inline]
@@ -152,10 +158,10 @@ fn suspend_depths<'a, A: Allocator + Copy>(
     view: &View<'_>,
     dom: &CfgAnalysis<A>,
     wave_alloc: blaze_own::Alloc<'a>,
-) -> crate::GuardedVec<'a, u32> {
-    let mut depth = super::scratch_filled(dom.blocks, 0u32, wave_alloc);
-    let mut heads = super::scratch_filled(dom.blocks, NONE, wave_alloc);
-    let mut next = super::scratch_filled(dom.blocks, NONE, wave_alloc);
+) -> Result<crate::GuardedVec<'a, u32>, CoroutineError> {
+    let mut depth = try_filled(dom.blocks, 0u32, wave_alloc)?;
+    let mut heads = try_filled(dom.blocks, NONE, wave_alloc)?;
+    let mut next = try_filled(dom.blocks, NONE, wave_alloc)?;
     let mut reach = |b: u32, from: u32, heads: &mut [u32], next: &mut [u32]| {
         let d = from.min(dom.dom_level(b));
         let i = to_idx(b);
@@ -183,7 +189,7 @@ fn suspend_depths<'a, A: Allocator + Copy>(
             }
         }
     }
-    depth
+    Ok(depth)
 }
 
 /// Whether `op`'s cross-suspend spill is emitted at the head of its defining block (before any
@@ -231,20 +237,18 @@ fn set_conflict(conflicts: &mut [u64], rw: usize, a: usize, b: usize) {
     clippy::too_many_arguments,
     reason = "frame coloring engine takes disjoint read-only IR/CFG slices and prefix parameters"
 )]
-fn color_saved_values<A: Allocator + Copy>(
+fn color_saved_values<'a>(
     view: &View<'_>,
-    dom: &CfgAnalysis<A>,
+    dom: &CfgAnalysis<Alloc<'a>>,
     block_of: &[u32],
     saved_insts: &[u32],
     prefix_bytes: u32,
     prefix_align: u32,
     can_sync_complete: bool,
-    alloc: A,
-) -> Result<CoroFramePlan<A>, SimplifyError> {
-    let wave_allocator = blaze_own::Erased::new(alloc);
-    let wave_alloc = wave_allocator.handle();
+    wave_alloc: Alloc<'a>,
+) -> Result<CoroFramePlan<'a>, CoroutineError> {
     if prefix_align != 0 && !prefix_align.is_power_of_two() {
-        return Err(SimplifyError::Refused {
+        return Err(CoroutineError::FramePacking {
             inst: 0,
             what: "coroutine prefix alignment is not a power of two",
         });
@@ -253,32 +257,29 @@ fn color_saved_values<A: Allocator + Copy>(
     let blocks = view.blocks();
     let len = view.len();
 
-    let mut unique_saved = blaze_own::LinearGuard::new(
-        with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(saved_insts.len().min(len)) },
-        move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
-    );
-    let mut saved_ord = crate::simplify::scratch_filled(len, NONE, wave_alloc);
+    let mut unique_saved = try_scratch_vec(saved_insts.len().min(len), wave_alloc)?;
+    let mut saved_ord = try_filled(len, NONE, wave_alloc)?;
     for &inst in saved_insts {
         let inst_idx = to_idx(inst);
         if inst_idx >= len {
-            return Err(SimplifyError::Refused {
+            return Err(CoroutineError::FramePacking {
                 inst: inst_idx,
                 what: "saved coroutine value index out of bounds",
             });
         }
         if at_u32(&saved_ord, inst_idx) == NONE {
             set_at(&mut saved_ord, inst_idx, to_u32(unique_saved.len()));
-            with alloc = wave_alloc { unique_saved.push(inst) };
+            unique_saved.push(inst);
         }
     }
 
     let n = unique_saved.len();
     if n == 0 {
         let Ok(total) = u32::try_from(align_up(u64::from(prefix_bytes), base_align)) else {
-            return Err(SimplifyError::Refused { inst: 0, what: "coroutine frame size overflows u32" });
+            return Err(CoroutineError::FramePacking { inst: 0, what: "coroutine frame size overflows u32" });
         };
         return Ok(CoroFramePlan {
-            slots: Vec::new_in(alloc),
+            slots: crate::guard_vec(cap::Vec::new(), wave_alloc),
             total_bytes: total,
             total_align: base_align,
             stats: CoroFrameStats {
@@ -290,35 +291,29 @@ fn color_saved_values<A: Allocator + Copy>(
         });
     }
 
-    let mut sizes = blaze_own::LinearGuard::new(
-        with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(n) },
-        move |v: blaze_own::cap::Vec<(u32, u32)>| with alloc = wave_alloc { v.free() },
-    );
-    let mut def_blks = blaze_own::LinearGuard::new(
-        with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(n) },
-        move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
-    );
+    let mut sizes = try_scratch_vec(n, wave_alloc)?;
+    let mut def_blks = try_scratch_vec(n, wave_alloc)?;
     let mut total_align = base_align;
     for &inst in unique_saved.iter() {
         let inst_idx = to_idx(inst);
         let ty = Ty(at_u16(view.tys, inst_idx));
         let Some((size, align)) = spill_size_align(ty, view.head.ptr_bits) else {
-            return Err(SimplifyError::Refused {
+            return Err(CoroutineError::FramePacking {
                 inst: inst_idx,
                 what: "compound or scalable value live across coroutine suspend",
             });
         };
-        with alloc = wave_alloc { sizes.push((size, align)) };
-        with alloc = wave_alloc { def_blks.push(def_block_of(view, block_of, inst_idx)) };
+        sizes.push((size, align));
+        def_blks.push(def_block_of(view, block_of, inst_idx));
         total_align = total_align.max(align);
     }
 
     // Group saved value ordinals by defining block in a flat CSR.
-    let mut def_off = crate::simplify::scratch_filled(blocks + 1, 0u32, wave_alloc);
+    let mut def_off = try_filled(blocks.checked_add(1).ok_or(CoroutineError::TooLarge)?, 0u32, wave_alloc)?;
     for (ord, &db) in def_blks.iter().enumerate() {
         let dbi = to_idx(db);
         let Some(count) = dbi.checked_add(1).and_then(|index| def_off.get_mut(index)) else {
-            return Err(SimplifyError::Refused {
+            return Err(CoroutineError::FramePacking {
                 inst: to_idx(at_u32(&unique_saved, ord)),
                 what: "saved coroutine value has an invalid defining block",
             });
@@ -327,12 +322,9 @@ fn color_saved_values<A: Allocator + Copy>(
     }
 
     // Deterministic ordering by descending `(align, size)` then ascending `inst` (Rule 25).
-    let mut order = blaze_own::LinearGuard::new(
-        with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(n) },
-        move |v: blaze_own::cap::Vec<usize>| with alloc = wave_alloc { v.free() },
-    );
+    let mut order = try_scratch_vec(n, wave_alloc)?;
     for i in 0..n {
-        with alloc = wave_alloc { order.push(i) };
+        order.push(i);
     }
     order.sort_unstable_by_key(|&i| {
         let (sz, al) = at_pair(&sizes, i);
@@ -340,13 +332,13 @@ fn color_saved_values<A: Allocator + Copy>(
     });
 
     // Naive sequential layout: distinct non-overlapping offset for every saved value.
-    let mut offsets = crate::simplify::scratch_filled(n, 0u32, wave_alloc);
+    let mut offsets = try_filled(n, 0u32, wave_alloc)?;
     let mut naive_at = u64::from(prefix_bytes);
     for &i in order.iter() {
         let (size, align) = at_pair(&sizes, i);
         let start = align_up(naive_at, align);
         let Ok(offset) = u32::try_from(start) else {
-            return Err(SimplifyError::Refused {
+            return Err(CoroutineError::FramePacking {
                 inst: to_idx(at_u32(&unique_saved, i)),
                 what: "naive coroutine frame offset overflows u32",
             });
@@ -355,11 +347,11 @@ fn color_saved_values<A: Allocator + Copy>(
         naive_at = start + u64::from(size);
     }
     let Ok(naive_bytes) = u32::try_from(align_up(naive_at, total_align)) else {
-        return Err(SimplifyError::Refused { inst: 0, what: "naive coroutine frame size overflows u32" });
+        return Err(CoroutineError::FramePacking { inst: 0, what: "naive coroutine frame size overflows u32" });
     };
 
-    let finish = |offsets: &[u32], total_bytes: u32| {
-        let mut slots: Vec<CoroFrameSlot, A> = Vec::with_capacity_in(n, alloc);
+    let finish = |offsets: &[u32], total_bytes: u32| -> Result<CoroFramePlan<'a>, CoroutineError> {
+        let mut slots = try_scratch_vec(n, wave_alloc)?;
         for i in 0..n {
             let (size, align) = at_pair(&sizes, i);
             slots.push(CoroFrameSlot {
@@ -371,7 +363,7 @@ fn color_saved_values<A: Allocator + Copy>(
         }
         slots.sort_unstable_by_key(|s| (s.offset, s.inst));
 
-        CoroFramePlan {
+        Ok(CoroFramePlan {
             slots,
             total_bytes,
             total_align,
@@ -381,14 +373,14 @@ fn color_saved_values<A: Allocator + Copy>(
                 colored_bytes: total_bytes,
                 can_sync_complete,
             },
-        }
+        })
     };
 
     // Cap the interference matrix at 128 KiB and bound the number of
     // backwards CFG walks. Larger frames use distinct aligned slots.
     const MAX_COLORED: usize = 1024;
     if n > MAX_COLORED {
-        return Ok(finish(&offsets, naive_bytes));
+        return finish(&offsets, naive_bytes);
     }
 
     for b in 0..blocks {
@@ -397,11 +389,11 @@ fn color_saved_values<A: Allocator + Copy>(
             *cur += prev;
         }
     }
-    let mut def_cur = crate::simplify::scratch_filled(blocks, 0u32, wave_alloc);
+    let mut def_cur = try_filled(blocks, 0u32, wave_alloc)?;
     for b in 0..blocks {
         set_at(&mut def_cur, b, at_u32(&def_off, b));
     }
-    let mut def_ords = crate::simplify::scratch_filled(n, 0u32, wave_alloc);
+    let mut def_ords = try_filled(n, 0u32, wave_alloc)?;
     for (ord, &db) in def_blks.iter().enumerate() {
         let dbi = to_idx(db);
         let pos = to_idx(at_u32(&def_cur, dbi));
@@ -411,7 +403,7 @@ fn color_saved_values<A: Allocator + Copy>(
 
     // Build exact spill-slot interference bit matrix over saved values.
     let rw = crate::arith::ceil_div_usize(n, 64);
-    let mut conflicts = crate::simplify::scratch_filled(n * rw, 0u64, wave_alloc);
+    let mut conflicts = try_filled(n * rw, 0u64, wave_alloc)?;
 
     // 1. Saved values defined in the same block always interfere (both are live-out when spilled).
     for b in 0..blocks {
@@ -437,11 +429,8 @@ fn color_saved_values<A: Allocator + Copy>(
     }
 
     // 2. Same-block def-before-first-use conflicts and non-defining use-block collection.
-    let mut seen_blk = crate::simplify::scratch_filled(n, NONE, wave_alloc);
-    let mut use_pairs = blaze_own::LinearGuard::new(
-        with alloc = wave_alloc { blaze_own::cap::Vec::new() },
-        move |v: blaze_own::cap::Vec<(u32, u32)>| with alloc = wave_alloc { v.free() },
-    );
+    let mut seen_blk = try_filled(n, NONE, wave_alloc)?;
+    let mut use_pairs = crate::guard_vec(cap::Vec::new(), wave_alloc);
     for b in 0..blocks {
         let b_u32 = to_u32(b);
         if !dom.is_reachable(b_u32) {
@@ -449,6 +438,7 @@ fn color_saved_values<A: Allocator + Copy>(
         }
         let defs_start = to_idx(at_u32(&def_off, b));
         let defs_end = to_idx(at_u32(&def_off, b + 1));
+        let mut collected = Ok(());
         for inst in view.block(Block(b_u32)) {
             for_each_use(view, inst, |used_v| {
                 let ord_u32 = at_u32_or(&saved_ord, to_idx(used_v), NONE);
@@ -463,7 +453,9 @@ fn color_saved_values<A: Allocator + Copy>(
                     return;
                 }
                 set_at(&mut seen_blk, ord, b_u32);
-                with alloc = wave_alloc { use_pairs.push((ord_u32, b_u32)) };
+                if collected.is_ok() {
+                    collected = use_pairs.try_push((ord_u32, b_u32)).map_err(|e| CoroutineError::Allocation(e.why));
+                }
 
                 for di in defs_start..defs_end {
                     let v_ord = to_idx(at_u32(&def_ords, di));
@@ -473,18 +465,16 @@ fn color_saved_values<A: Allocator + Copy>(
                     }
                 }
             });
+            collected?;
         }
     }
 
     // 3. Backward live-out walk per saved value: if `ord` is live-out of `pred`, it conflicts
     //    with every saved value defined in `pred`.
     use_pairs.sort_unstable();
-    let mut live_in_seen = crate::simplify::scratch_filled(blocks, NONE, wave_alloc);
-    let mut live_out_seen = crate::simplify::scratch_filled(blocks, NONE, wave_alloc);
-    let mut work = blaze_own::LinearGuard::new(
-        with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(blocks) },
-        move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
-    );
+    let mut live_in_seen = try_filled(blocks, NONE, wave_alloc)?;
+    let mut live_out_seen = try_filled(blocks, NONE, wave_alloc)?;
+    let mut work = try_scratch_vec(blocks, wave_alloc)?;
     let mut pi = 0usize;
     while pi < use_pairs.len() {
         let ord_u32 = at_pair(&use_pairs, pi).0;
@@ -497,7 +487,7 @@ fn color_saved_values<A: Allocator + Copy>(
             let ubi = to_idx(ub);
             if ub != def_blk && at_u32(&live_in_seen, ubi) != ord_u32 {
                 set_at(&mut live_in_seen, ubi, ord_u32);
-                with alloc = wave_alloc { work.push(ub) };
+                work.push(ub);
             }
         }
         while let Some(cur_b) = work.pop() {
@@ -514,18 +504,15 @@ fn color_saved_values<A: Allocator + Copy>(
                 }
                 if pred != def_blk && at_u32(&live_in_seen, pred_i) != ord_u32 {
                     set_at(&mut live_in_seen, pred_i, ord_u32);
-                    with alloc = wave_alloc { work.push(pred) };
+                    work.push(pred);
                 }
             }
         }
     }
 
     // Share byte ranges only among non-conflicting values.
-    let mut placed = crate::simplify::scratch_filled(n, false, wave_alloc);
-    let mut taken = blaze_own::LinearGuard::new(
-        with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(n) },
-        move |v: blaze_own::cap::Vec<(u64, u64)>| with alloc = wave_alloc { v.free() },
-    );
+    let mut placed = try_filled(n, false, wave_alloc)?;
+    let mut taken = try_scratch_vec(n, wave_alloc)?;
     let mut colored_end = u64::from(prefix_bytes);
 
     for &i in order.iter() {
@@ -536,7 +523,7 @@ fn color_saved_values<A: Allocator + Copy>(
             if j != i && at_bool(&placed, j) && bit != 0 {
                 let start = u64::from(at_u32(&offsets, j));
                 let j_size = at_pair(&sizes, j).0;
-                with alloc = wave_alloc { taken.push((start, start + u64::from(j_size))) };
+                taken.push((start, start + u64::from(j_size)));
             }
         }
         taken.sort_unstable();
@@ -552,13 +539,13 @@ fn color_saved_values<A: Allocator + Copy>(
         }
         let end = at + u64::from(size);
         let Ok(_end_u32) = u32::try_from(end) else {
-            return Err(SimplifyError::Refused {
+            return Err(CoroutineError::FramePacking {
                 inst: to_idx(at_u32(&unique_saved, i)),
                 what: "colored coroutine frame offset overflows u32",
             });
         };
         let Ok(off) = u32::try_from(at) else {
-            return Err(SimplifyError::Refused {
+            return Err(CoroutineError::FramePacking {
                 inst: to_idx(at_u32(&unique_saved, i)),
                 what: "colored coroutine frame offset overflows u32",
             });
@@ -569,10 +556,29 @@ fn color_saved_values<A: Allocator + Copy>(
     }
 
     let Ok(total_bytes) = u32::try_from(align_up(colored_end, total_align)) else {
-        return Err(SimplifyError::Refused { inst: 0, what: "colored coroutine frame size overflows u32" });
+        return Err(CoroutineError::FramePacking { inst: 0, what: "colored coroutine frame size overflows u32" });
     };
 
-    Ok(finish(&offsets, total_bytes))
+    finish(&offsets, total_bytes)
+}
+
+fn frame_cfg<'a>(
+    view: &View<'_>,
+    wave_alloc: Alloc<'a>,
+) -> Result<(CfgAnalysis<Alloc<'a>>, crate::GuardedVec<'a, u32>), CoroutineError> {
+    let dom = CfgAnalysis::build(view, wave_alloc);
+    // An incomplete graph would hide uses and let interfering spills share a slot.
+    if !dom.dom_settled {
+        return Err(CoroutineError::FramePacking { inst: 0, what: "incomplete coroutine control flow" });
+    }
+    let mut block_of = try_filled(view.len(), NONE, wave_alloc)?;
+    for b in 0..view.blocks() {
+        let block = to_u32(b);
+        for inst in view.block(Block(block)) {
+            set_at(&mut block_of, inst, block);
+        }
+    }
+    Ok((dom, block_of))
 }
 
 /// Graph-colors a caller-supplied list of cross-suspend SSA values `saved_insts` starting at byte
@@ -581,15 +587,15 @@ fn color_saved_values<A: Allocator + Copy>(
 /// Used by [`crate::coroutine`] so rematerializable values (e.g., kept `slot_addr`s and pure
 /// address DAGs) excluded by `can_remat` are not allocated frame bytes while all spilled SSA
 /// values share slots whenever their spill-to-reload live ranges do not interfere.
-pub(crate) fn pack_coroutine_frame_colored_for<A: Allocator + Copy>(
+pub(crate) fn pack_coroutine_frame_colored_for<'a>(
     view: View<'_>,
     saved_insts: &[u32],
     prefix_bytes: u32,
     prefix_align: u32,
-    alloc: A,
-) -> Result<CoroFramePlan<A>, SimplifyError> {
+    wave_alloc: Alloc<'a>,
+) -> Result<CoroFramePlan<'a>, CoroutineError> {
     if prefix_align != 0 && !prefix_align.is_power_of_two() {
-        return Err(SimplifyError::Refused {
+        return Err(CoroutineError::FramePacking {
             inst: 0,
             what: "coroutine prefix alignment is not a power of two",
         });
@@ -599,10 +605,10 @@ pub(crate) fn pack_coroutine_frame_colored_for<A: Allocator + Copy>(
     let len = view.len();
     if blocks == 0 || len == 0 || saved_insts.is_empty() {
         let Ok(total) = u32::try_from(align_up(u64::from(prefix_bytes), base_align)) else {
-            return Err(SimplifyError::Refused { inst: 0, what: "coroutine frame size overflows u32" });
+            return Err(CoroutineError::FramePacking { inst: 0, what: "coroutine frame size overflows u32" });
         };
         return Ok(CoroFramePlan {
-            slots: Vec::new_in(alloc),
+            slots: crate::guard_vec(cap::Vec::new(), wave_alloc),
             total_bytes: total,
             total_align: base_align,
             stats: CoroFrameStats {
@@ -614,16 +620,7 @@ pub(crate) fn pack_coroutine_frame_colored_for<A: Allocator + Copy>(
         });
     }
 
-    let dom = CfgAnalysis::build(&view, alloc);
-    let wave_allocator = blaze_own::Erased::new(alloc);
-    let wave_alloc = wave_allocator.handle();
-    let mut block_of = crate::simplify::scratch_filled(len, 0u32, wave_alloc);
-    for b in 0..blocks {
-        let b_u32 = to_u32(b);
-        for inst in view.block(Block(b_u32)) {
-            set_at(&mut block_of, inst, b_u32);
-        }
-    }
+    let (dom, block_of) = frame_cfg(&view, wave_alloc)?;
 
     color_saved_values(
         &view,
@@ -633,22 +630,20 @@ pub(crate) fn pack_coroutine_frame_colored_for<A: Allocator + Copy>(
         prefix_bytes,
         prefix_align,
         false,
-        alloc,
+        wave_alloc,
     )
 }
 
 /// Computes exact per-`Op::Suspend` liveness, builds the cross-suspend spill-slot interference
 /// graph, and greedily packs non-conflicting values into overlapping frame byte offsets.
-pub fn pack_coroutine_frame_colored<A: Allocator + Copy>(
+pub fn pack_coroutine_frame_colored<'a>(
     view: View<'_>,
     prefix_bytes: u32,
     prefix_align: u32,
-    alloc: A,
-) -> Result<CoroFramePlan<A>, SimplifyError> {
-    let wave_allocator = blaze_own::Erased::new(alloc);
-    let wave_alloc = wave_allocator.handle();
+    wave_alloc: Alloc<'a>,
+) -> Result<CoroFramePlan<'a>, CoroutineError> {
     if prefix_align != 0 && !prefix_align.is_power_of_two() {
-        return Err(SimplifyError::Refused {
+        return Err(CoroutineError::FramePacking {
             inst: 0,
             what: "coroutine prefix alignment is not a power of two",
         });
@@ -658,10 +653,10 @@ pub fn pack_coroutine_frame_colored<A: Allocator + Copy>(
     let len = view.len();
     if blocks == 0 || len == 0 {
         let Ok(total) = u32::try_from(align_up(u64::from(prefix_bytes), base_align)) else {
-            return Err(SimplifyError::Refused { inst: 0, what: "coroutine frame size overflows u32" });
+            return Err(CoroutineError::FramePacking { inst: 0, what: "coroutine frame size overflows u32" });
         };
         return Ok(CoroFramePlan {
-            slots: Vec::new_in(alloc),
+            slots: crate::guard_vec(cap::Vec::new(), wave_alloc),
             total_bytes: total,
             total_align: base_align,
             stats: CoroFrameStats {
@@ -673,15 +668,15 @@ pub fn pack_coroutine_frame_colored<A: Allocator + Copy>(
         });
     }
 
-    let dom = CfgAnalysis::build(&view, alloc);
+    let (dom, block_of) = frame_cfg(&view, wave_alloc)?;
 
     // 1. Check `can_sync_complete`: path from entry block 0 to `Op::Return` visiting zero `Op::Suspend`.
     let mut can_sync_complete = false;
     {
-        let mut seen = crate::simplify::scratch_filled(blocks, false, wave_alloc);
-        let mut work = super::scratch_vec(blocks, wave_alloc);
+        let mut seen = try_filled(blocks, false, wave_alloc)?;
+        let mut work = try_scratch_vec(blocks, wave_alloc)?;
         set_at(&mut seen, 0, true);
-        with alloc = wave_alloc { work.push(0) };
+        work.push(0);
         while let Some(b) = work.pop() {
             let term = view.terminator(Block(b));
             let op = view.op(term);
@@ -694,7 +689,7 @@ pub fn pack_coroutine_frame_colored<A: Allocator + Copy>(
                     let si = to_idx(s);
                     if !at_bool(&seen, si) {
                         set_at(&mut seen, si, true);
-                        with alloc = wave_alloc { work.push(s) };
+                        work.push(s);
                     }
                 }
             }
@@ -702,10 +697,9 @@ pub fn pack_coroutine_frame_colored<A: Allocator + Copy>(
     }
 
     // 2. Share one CFG traversal across all suspends and all SSA values.
-    let depth = suspend_depths(&view, &dom, wave_alloc);
-    let block_of = super::dce::scratch_owners(&view, wave_alloc);
+    let depth = suspend_depths(&view, &dom, wave_alloc)?;
     let entry_params = view.params(Block(0));
-    let mut is_saved = crate::simplify::scratch_filled(len, false, wave_alloc);
+    let mut is_saved = try_filled(len, false, wave_alloc)?;
     for &b in &dom.rpo {
         let limit = at_u32(&depth, to_idx(b));
         if limit == 0 {
@@ -727,13 +721,10 @@ pub fn pack_coroutine_frame_colored<A: Allocator + Copy>(
     }
 
     // 3. Number saved values deterministically in ascending instruction order and color.
-    let mut saved_insts = blaze_own::LinearGuard::new(
-        with alloc = wave_alloc { blaze_own::cap::Vec::new() },
-        move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
-    );
+    let mut saved_insts = crate::guard_vec(cap::Vec::new(), wave_alloc);
     for (v, &keep) in is_saved.iter().enumerate() {
         if keep {
-            with alloc = wave_alloc { saved_insts.push(to_u32(v)) };
+            saved_insts.try_push(to_u32(v)).map_err(|e| CoroutineError::Allocation(e.why))?;
         }
     }
 
@@ -745,7 +736,7 @@ pub fn pack_coroutine_frame_colored<A: Allocator + Copy>(
         prefix_bytes,
         prefix_align,
         can_sync_complete,
-        alloc,
+        wave_alloc,
     )
 }
 
@@ -810,7 +801,7 @@ mod tests {
 
         let seq_coro = b.finish_checked().unwrap();
 
-        let plan = pack_coroutine_frame_colored(seq_coro.view(), 16, 8, TestHeap).unwrap();
+        let plan = pack_coroutine_frame_colored(seq_coro.view(), 16, 8, blaze_own::testing::heap().alloc()).unwrap();
         assert_eq!(plan.stats.saved_values, 4, "all 4 phase locals cross their respective suspends");
         assert_eq!(plan.stats.naive_bytes, 16 + 4 * 8, "naive layout allocates 4 distinct 8-byte slots");
         assert_eq!(plan.stats.colored_bytes, 16 + 8, "colored layout must pack all 4 phases into ONE 8-byte slot");
@@ -819,8 +810,8 @@ mod tests {
         assert_eq!(plan.total_align, 8);
         assert!(!plan.stats.can_sync_complete, "every path suspends before returning");
         // Every one of the 4 non-overlapping phase locals shares exact offset 16!
-        assert_eq!(plan.slots.len(), 4);
-        for slot in &plan.slots {
+        assert_eq!(plan.slots().len(), 4);
+        for slot in plan.slots() {
             assert_eq!(slot.offset, 16, "non-interfering await locals must share the same frame offset");
             assert_eq!(slot.size, 8);
             assert_eq!(slot.align, 8);
@@ -861,7 +852,7 @@ mod tests {
         sb.cancelled();
 
         let sync_coro = sb.finish_checked().unwrap();
-        let sync_plan = pack_coroutine_frame_colored(sync_coro.view(), 0, 8, TestHeap).unwrap();
+        let sync_plan = pack_coroutine_frame_colored(sync_coro.view(), 0, 8, blaze_own::testing::heap().alloc()).unwrap();
         assert!(sync_plan.stats.can_sync_complete, "fast path reaches Return with zero suspends");
         assert_eq!(sync_plan.stats.saved_values, 1);
         assert_eq!(sync_plan.stats.colored_bytes, 8);
@@ -904,11 +895,11 @@ mod tests {
         b.cancelled();
         let branch_coro = b.finish_checked().unwrap();
 
-        let plan = pack_coroutine_frame_colored(branch_coro.view(), 16, 8, TestHeap).unwrap();
+        let plan = pack_coroutine_frame_colored(branch_coro.view(), 16, 8, blaze_own::testing::heap().alloc()).unwrap();
         assert_eq!(plan.stats.saved_values, 2);
-        assert_eq!(plan.slots.len(), 2);
+        assert_eq!(plan.slots().len(), 2);
         assert_ne!(
-            plan.slots[0].offset, plan.slots[1].offset,
+            plan.slots()[0].offset, plan.slots()[1].offset,
             "values spilled in the same entry block before disjoint suspend arms must not alias"
         );
         assert_eq!(plan.total_bytes, 32);
@@ -943,11 +934,11 @@ mod tests {
         b2.cancelled();
         let def_before_use = b2.finish_checked().unwrap();
 
-        let plan2 = pack_coroutine_frame_colored(def_before_use.view(), 16, 8, TestHeap).unwrap();
+        let plan2 = pack_coroutine_frame_colored(def_before_use.view(), 16, 8, blaze_own::testing::heap().alloc()).unwrap();
         assert_eq!(plan2.stats.saved_values, 2);
-        assert_eq!(plan2.slots.len(), 2);
+        assert_eq!(plan2.slots().len(), 2);
         assert_ne!(
-            plan2.slots[0].offset, plan2.slots[1].offset,
+            plan2.slots()[0].offset, plan2.slots()[1].offset,
             "v1 spilled before v0's first reload in r0 must not alias v0"
         );
         assert_eq!(plan2.total_bytes, 32);

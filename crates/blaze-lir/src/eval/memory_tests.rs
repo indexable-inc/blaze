@@ -47,7 +47,7 @@ impl Bodies for FG {
 }
 
 fn undefined(inst: Value, why: &'static str) -> Outcome<TestHeap> {
-    Outcome::Undefined { inst: inst.0 as usize, why }
+    Outcome::Undefined { inst: inst.index(), why }
 }
 
 /// The shape blaze-build's `let &(p, q) = r` emits (hello-K-1): a pointer stored into a slot,
@@ -71,7 +71,7 @@ fn a_stored_pointer_loads_back_with_its_slot() {
     b.ret(&[second]);
     let f = b.finish_checked().expect("f builds");
     let outcome = run_in(f.view(), &[], FUEL, TestHeap).expect("the evaluator runs it");
-    assert_eq!(outcome, Outcome::<TestHeap>::Returned(vals![Val::Int(6)]), "r = &pair; (*r).1 = 6");
+    assert_eq!(outcome, Outcome::<TestHeap>::Returned([Val::Int(6)].to_vec_in(TestHeap)), "r = &pair; (*r).1 = 6");
 }
 
 /// A two-word value stored whole and loaded by its parts, and a wide pointer (a pointer and a
@@ -103,7 +103,7 @@ fn a_two_word_value_stores_whole_and_loads_by_parts() {
     b.ret(&[low, high, through, len]);
     let f = b.finish_checked().expect("f builds");
     let outcome = run_in(f.view(), &[], FUEL, TestHeap).expect("the evaluator runs it");
-    let want = vals![Val::Int(1), Val::Int(2), Val::Int(7), Val::Int(3)];
+    let want = [Val::Int(1), Val::Int(2), Val::Int(7), Val::Int(3)].to_vec_in(TestHeap);
     assert_eq!(outcome, Outcome::<TestHeap>::Returned(want));
 }
 
@@ -136,7 +136,7 @@ fn a_pointer_passes_into_and_out_of_a_call() {
     b.ret(&[sum]);
     let f = b.finish_checked().expect("f builds");
     let outcome = run_calls_in(f.view(), F, &[], FUEL, &FG { g }, TestHeap).expect("the evaluator runs it");
-    assert_eq!(outcome, Outcome::<TestHeap>::Returned(vals![Val::Int(39)]));
+    assert_eq!(outcome, Outcome::<TestHeap>::Returned([Val::Int(39)].to_vec_in(TestHeap)));
 }
 
 /// `g() -> &i32` returning its own slot's address, loaded through by `f`: the slot ended with
@@ -190,9 +190,9 @@ fn a_misaligned_or_outside_access_is_undefined_by_name() {
         (run_in(f.view(), &[], FUEL, TestHeap).expect("the evaluator runs it"), x)
     };
     let (inside, _) = run(Ty::I32, 4, 2);
-    assert_eq!(inside, Outcome::<TestHeap>::Returned(vals![Val::Int(0)]));
+    assert_eq!(inside, Outcome::<TestHeap>::Returned([Val::Int(0)].to_vec_in(TestHeap)));
     let (bytewise, _) = run(Ty::I32, 2, 0);
-    assert_eq!(bytewise, Outcome::<TestHeap>::Returned(vals![Val::Int(0)]));
+    assert_eq!(bytewise, Outcome::<TestHeap>::Returned([Val::Int(0)].to_vec_in(TestHeap)));
     let (misaligned, x) = run(Ty::I32, 2, 2);
     assert_eq!(misaligned, undefined(x, "an access less aligned than it says"));
     let (outside, x) = run(Ty::I64, 4, 2);
@@ -221,7 +221,7 @@ fn bulk_operations_copy_bytes_with_their_provenance() {
     b.ret(&[x, y]);
     let f = b.finish_checked().expect("f builds");
     let outcome = run_in(f.view(), &[], FUEL, TestHeap).expect("the evaluator runs it");
-    assert_eq!(outcome, Outcome::<TestHeap>::Returned(vals![Val::Int(0xABAB_ABAB), Val::Int(0xABAB_ABAB)]));
+    assert_eq!(outcome, Outcome::<TestHeap>::Returned([Val::Int(0xABAB_ABAB), Val::Int(0xABAB_ABAB)].to_vec_in(TestHeap)));
 
     let mut b = start(&[], &[]);
     let a = b.slot(4, 2, SlotKind::Temp);
@@ -232,7 +232,7 @@ fn bulk_operations_copy_bytes_with_their_provenance() {
     let f = b.finish_checked().expect("f builds");
     let outcome = run_in(f.view(), &[], FUEL, TestHeap).expect("the evaluator runs it");
     // The memcpy is the instruction after the entry's `slot_addr` and `iconst`.
-    assert_eq!(outcome, Outcome::<TestHeap>::Undefined { inst: four.0 as usize + 1, why: "a `memcpy` of overlapping bytes" });
+    assert_eq!(outcome, Outcome::<TestHeap>::Undefined { inst: four.index() + 1, why: "a `memcpy` of overlapping bytes" });
 }
 
 /// What the evaluator cannot answer it refuses by name: an `i64` load of a stored pointer's
@@ -250,7 +250,7 @@ fn a_pointers_bytes_as_an_integer_are_refused_and_null_is_undefined() {
     let f = b.finish_checked().expect("f builds");
     let refused = run_in(f.view(), &[], FUEL, TestHeap).map(|_| ());
     let what = "an integer or float load of a pointer's bytes: a slot has no address";
-    assert_eq!(refused, Err(EvalError::Unsupported { inst: x.0 as usize, op: Op::Load, what }));
+    assert_eq!(refused, Err(EvalError::Unsupported { inst: x.index(), op: Op::Load, what }));
 
     let mut b = start(&[], &[Ty::I32]);
     let null = b.null();
@@ -285,7 +285,7 @@ fn a_call_returning_two_values_is_projected() {
     b.ret(&[r]);
     let f = b.finish_checked().expect("f builds");
     let outcome = run_calls_in(f.view(), F, &[Val::Int(5)], FUEL, &FG { g }, TestHeap).expect("the evaluator runs it");
-    assert_eq!(outcome, Outcome::<TestHeap>::Returned(vals![Val::Int(76)]));
+    assert_eq!(outcome, Outcome::<TestHeap>::Returned([Val::Int(76)].to_vec_in(TestHeap)));
 }
 
 /// Pointer comparisons the evaluator can decide: two pointers into one slot by their offsets
@@ -305,7 +305,7 @@ fn pointers_into_one_slot_compare_by_offset() {
     b.ret(&[below, same]);
     let f = b.finish_checked().expect("f builds");
     let outcome = run_in(f.view(), &[], FUEL, TestHeap).expect("the evaluator runs it");
-    assert_eq!(outcome, Outcome::<TestHeap>::Returned(vals![Val::Int(1), Val::Int(0)]));
+    assert_eq!(outcome, Outcome::<TestHeap>::Returned([Val::Int(1), Val::Int(0)].to_vec_in(TestHeap)));
 }
 
 #[test]
@@ -331,8 +331,8 @@ fn dyn_alloca_stack_save_restore_and_zst_reference_eval() {
     b.jump((done_blk, &[zst_val]));
 
     b.begin(rw_blk);
-    let k1 = b.iconst(Ty::I64, 0x1122_3344_5566_7788u64 as u128);
-    let k2 = b.iconst(Ty::I64, 0x0102_0304_0506_0708u64 as u128);
+    let k1 = b.iconst(Ty::I64, 0x1122_3344_5566_7788u128);
+    let k2 = b.iconst(Ty::I64, 0x0102_0304_0506_0708u128);
     b.store(Flags::NONE, k1, p, 0, MemAttrs::aligned(3));
     let eight = b.iconst(Ty::I64, 8);
     let last_off = b.binary(Op::Sub, Flags::NONE, size, eight);
@@ -357,16 +357,16 @@ fn dyn_alloca_stack_save_restore_and_zst_reference_eval() {
     // ZST (size = 0, align = 1 and align = 64): returns non-null (1).
     for align_v in [1u128, 8, 64] {
         let out = run_in(f.view(), &[Val::Int(0), Val::Int(align_v)], FUEL, TestHeap).expect("eval zst");
-        assert_eq!(out, Outcome::<TestHeap>::Returned(vals![Val::Int(1)]));
+        assert_eq!(out, Outcome::<TestHeap>::Returned([Val::Int(1)].to_vec_in(TestHeap)));
     }
     // 8B (last_off == 0, overwrites with k2 -> 2*k2), 64B, align=64, 8192B (k1 + k2).
     let k1: u64 = 0x1122_3344_5566_7788;
     let k2: u64 = 0x0102_0304_0506_0708;
     let out8 = run_in(f.view(), &[Val::Int(8), Val::Int(8)], FUEL, TestHeap).expect("eval 8B");
-    assert_eq!(out8, Outcome::<TestHeap>::Returned(vals![Val::Int(u128::from(k2.wrapping_add(k2)))]));
+    assert_eq!(out8, Outcome::<TestHeap>::Returned([Val::Int(u128::from(k2.wrapping_add(k2)))].to_vec_in(TestHeap)));
     for (sz, al) in [(64u128, 8u128), (64, 64), (8192, 16), (8192, 64)] {
         let out = run_in(f.view(), &[Val::Int(sz), Val::Int(al)], FUEL, TestHeap).expect("eval dyn");
-        assert_eq!(out, Outcome::<TestHeap>::Returned(vals![Val::Int(u128::from(k1.wrapping_add(k2)))]));
+        assert_eq!(out, Outcome::<TestHeap>::Returned([Val::Int(u128::from(k1.wrapping_add(k2)))].to_vec_in(TestHeap)));
     }
 }
 
@@ -457,7 +457,7 @@ fn empty_bulk_operations_check_alignment_without_dereferencing() {
     b.ret(&[cmp]);
     let f = b.finish_checked().expect("empty operations build");
     let run = |offset| run_in(f.view(), &[Val::Ptr { slot: Val::NO_SLOT, offset }], FUEL, TestHeap).expect("runs");
-    assert_eq!(run(0), Outcome::<TestHeap>::Returned(vals![Val::Int(0)]));
+    assert_eq!(run(0), Outcome::<TestHeap>::Returned([Val::Int(0)].to_vec_in(TestHeap)));
     assert_eq!(run(1), undefined(cmp, "an access less aligned than it says"));
 }
 
@@ -505,7 +505,7 @@ fn inbounds_memory_offset_cannot_return_from_outside_the_slot() {
         let f = b.finish_checked().expect("offset access builds");
         let outcome = run_in(f.view(), &[], FUEL, TestHeap).expect("offset access runs");
         if store == Flags::NONE && load == Flags::NONE {
-            assert_eq!(outcome, Outcome::<TestHeap>::Returned(vals![Val::Int(42)]));
+            assert_eq!(outcome, Outcome::<TestHeap>::Returned([Val::Int(42)].to_vec_in(TestHeap)));
         } else {
             let at = if store == Flags::NONE { result } else { Value(result.0 - 1) };
             assert_eq!(outcome, undefined(at, "an `inbounds` step from a pointer outside its slot"));

@@ -41,16 +41,6 @@ impl<I: Copy> Summary<I> {
         }
         grew
     }
-
-    /// The summary's copy in `alloc`.
-    pub fn copy_in(&self) -> Summary<I> using alloc: Alloc<'_> {
-        Summary {
-            row: self.row,
-            witness: self.witness,
-            via: Vec::from_slice(&self.via),
-            hops: Vec::from_slice(&self.hops),
-        }
-    }
 }
 
 impl<I> DropWith<Alloc<'_>> for Summary<I> {
@@ -105,7 +95,8 @@ pub enum SolveError<E> {
 struct Node<I> {
     inst: I,
     mark: Option<Mark>,
-    known: Known<I>,
+    // A recorded summary moves directly to Solver::settled.
+    scan: Option<Scan<I>>,
 }
 
 /// Tarjan's numbers of one node in the current walk.
@@ -133,7 +124,7 @@ pub struct Solver<I> {
 impl<I> DropWith<Alloc<'_>> for Solver<I> {
     #[blaze::consumes]
     fn drop_with(self, alloc: Alloc<'_>) {
-        self.nodes.drop_with_fn(alloc, |node| node.known.drop_with(alloc));
+        self.nodes.drop_with_fn(alloc, |node| node.scan.drop_with(alloc));
         self.by_inst.drop_with(alloc);
         self.via_slot.drop_with(alloc);
         self.stack.drop_with(alloc);
@@ -164,9 +155,9 @@ impl<I: Copy + Ord + core::fmt::Debug> Solver<I> {
     /// The bounded-parameter call arguments recorded in `inst`'s scan, if `inst` was scanned.
     pub fn bound_args(&self, inst: I) -> &[crate::scan::BoundArg<I>] {
         let node = self.find(inst).and_then(|n| self.nodes.get(usize_of(n)));
-        match node.map(|node| &node.known) {
-            Some(Known::Scan(s)) => &s.bound_args,
-            Some(Known::Summary(_)) | None => &[],
+        match node.and_then(|node| node.scan.as_ref()) {
+            Some(s) => &s.bound_args,
+            None => &[],
         }
     }
 
@@ -205,6 +196,14 @@ impl<I: Copy + Ord + core::fmt::Debug> Solver<I> {
             Answer::Have(k) => k,
             Answer::Need(n) => return Ok(Answer::Need(n)),
         }, alloc);
+        // Reserve both columns before publishing the instance ID. No growth
+        // can fail between transferring ownership and committing the node.
+        if self.nodes.try_reserve(1).is_err() || self.settled.try_reserve(1).is_err() {
+            return Err(SolveError::TooManyInstances);
+        }
+        if self.by_inst.try_insert(inst, n).is_err() {
+            return Err(SolveError::TooManyInstances);
+        }
         // A source may enumerate equivalent sites or parameters in any order.
         // Normalize ties before taking the first witness of each strongest mode.
         let via = match &mut *known {
@@ -215,34 +214,27 @@ impl<I: Copy + Ord + core::fmt::Debug> Solver<I> {
             }
             Known::Summary(s) => &mut s.via,
         };
-        via.sort_unstable_by_key(|v| {
-            (v.param, v.witness.at.lo, v.witness.at.hi, v.witness.cause)
-        });
-        let settled = match &*known {
-            Known::Summary(s) => {
-                let Ok(via) = Vec::try_with_capacity(s.via.len()) else {
+        via.sort_unstable_by_key(|v| crate::check::via_key(*v));
+        let mut last = None;
+        via.retain_mut(|v| last.replace(v.param) != Some(v.param));
+        if let Known::Summary(s) = &*known {
+            for (index, v) in s.via.iter().enumerate() {
+                if self.via_slot.try_insert((n, v.param), index).is_err() {
+                    // A retry may give n to a different instance.
+                    for prior in s.via.iter().take(index) {
+                        let _removed = self.via_slot.remove(&(n, prior.param));
+                    }
+                    let _removed = self.by_inst.remove(&inst);
                     return Err(SolveError::TooManyInstances);
-                };
-                let via = guard(via, alloc);
-                let Ok(hops) = Vec::try_from_slice(&s.hops) else {
-                    return Err(SolveError::TooManyInstances);
-                };
-                let mut summary = Summary {
-                    row: s.row,
-                    witness: s.witness,
-                    via: LinearGuard::dismiss(via),
-                    hops,
-                };
-                for &v in s.via.iter() {
-                    add_via(&mut self.via_slot, n, &mut summary, v);
                 }
-                Some(summary)
             }
-            Known::Scan(_) => None,
+        }
+        let (scan, settled) = match LinearGuard::dismiss(known) {
+            Known::Scan(s) => (Some(s), None),
+            Known::Summary(s) => (None, Some(s)),
         };
-        self.nodes.push(Node { inst, mark: None, known: LinearGuard::dismiss(known) });
+        self.nodes.push(Node { inst, mark: None, scan });
         self.settled.push(settled);
-        self.by_inst.insert(inst, n);
         Ok(Answer::Have(n))
     }
 
@@ -270,7 +262,7 @@ impl<I: Copy + Ord + core::fmt::Debug> Solver<I> {
         }
         while let Some(&(n, k)) = self.walk.last() {
             let node = self.nodes.get(usize_of(n)).ok_or(SolveError::TooManyInstances)?;
-            let Known::Scan(scan) = &node.known else {
+            let Some(scan) = &node.scan else {
                 return Err(SolveError::TooManyInstances);
             };
             if let Some(callee) = scan.calls.get(k).map(|call| call.target) {
@@ -278,8 +270,7 @@ impl<I: Copy + Ord + core::fmt::Debug> Solver<I> {
                     Answer::Have(c) => c,
                     Answer::Need(need) => return Ok(Answer::Need(need)),
                 };
-                let frame = self.walk.last_mut().ok_or(SolveError::TooManyInstances)?;
-                frame.1 = k.checked_add(1).ok_or(SolveError::TooManyInstances)?;
+                let parent = self.walk.len().checked_sub(1).ok_or(SolveError::TooManyInstances)?;
                 if self.settled.get(usize_of(c)).ok_or(SolveError::TooManyInstances)?.is_none() {
                     let mark = self.nodes.get(usize_of(c)).ok_or(SolveError::TooManyInstances)?.mark;
                     match mark {
@@ -288,19 +279,23 @@ impl<I: Copy + Ord + core::fmt::Debug> Solver<I> {
                     }
                     .ok_or(SolveError::TooManyInstances)?;
                 }
+                // A failed enter must leave the caller poised at this edge.
+                let frame = self.walk.get_mut(parent).ok_or(SolveError::TooManyInstances)?;
+                frame.1 = k.checked_add(1).ok_or(SolveError::TooManyInstances)?;
             } else {
                 let mn = node.mark.ok_or(SolveError::TooManyInstances)?;
                 if mn.low == mn.index {
-                    let mut members = guard(Vec::<u32>::new(), alloc);
-                    loop {
-                        let m = self.stack.pop().ok_or(SolveError::TooManyInstances)?;
-                        members.push(m);
-                        if m == n {
-                            break;
-                        }
-                    }
+                    let start = self.stack.iter().rposition(|&id| id == n)
+                        .ok_or(SolveError::TooManyInstances)?;
+                    let component = self.stack.get(start..).ok_or(SolveError::TooManyInstances)?;
+                    let Ok(members) = Vec::try_from_slice(component) else {
+                        return Err(SolveError::TooManyInstances);
+                    };
+                    let mut members = guard(members, alloc);
+                    members.reverse();
+                    self.stack.truncate(start);
                     if self.settle(&members).is_none() {
-                        // Never publish a partially propagated component on a bad index.
+                        // Discard the whole component on allocation or index failure.
                         self.walk.clear();
                         for &member in members.iter() {
                             if let Some(node) = self.nodes.get_mut(usize_of(member)) {
@@ -317,7 +312,7 @@ impl<I: Copy + Ord + core::fmt::Debug> Solver<I> {
                         return Err(SolveError::TooManyInstances);
                     }
                 }
-                self.walk.pop();
+                self.walk.pop().ok_or(SolveError::TooManyInstances)?;
                 if let Some(&(parent, _)) = self.walk.last() {
                     self.lower(parent, mn.low).ok_or(SolveError::TooManyInstances)?;
                 }
@@ -327,6 +322,9 @@ impl<I: Copy + Ord + core::fmt::Debug> Solver<I> {
     }
 
     fn enter(&mut self, n: u32) -> Option<()> using alloc: Alloc<'_> {
+        if self.stack.try_reserve(1).is_err() || self.walk.try_reserve(1).is_err() {
+            return None;
+        }
         let index = self.counter;
         self.counter = index.checked_add(1)?;
         self.nodes.get_mut(usize_of(n))?.mark = Some(Mark { index, low: index });
@@ -346,9 +344,7 @@ impl<I: Copy + Ord + core::fmt::Debug> Solver<I> {
     fn settle(&mut self, members: &[u32]) -> Option<()> using alloc: Alloc<'_> {
         let mut edges = guard(Vec::<Dependency>::new(), alloc);
         for &n in members {
-            let Known::Scan(scan) = &self.nodes.get(usize_of(n))?.known else {
-                return None;
-            };
+            let scan = self.nodes.get(usize_of(n))?.scan.as_ref()?;
             let mask = scan.trusted;
             let mut witness = scan.witness;
             for (slot, (_, one)) in witness.iter_mut().zip(EffectSet::WORDS.iter()) {
@@ -356,15 +352,16 @@ impl<I: Copy + Ord + core::fmt::Debug> Solver<I> {
                     *slot = None;
                 }
             }
+            let Ok(hops) = Vec::try_from_slice(&scan.hops) else { return None };
             let mut summary = guard(Summary {
                 row: scan.row.difference(mask),
                 witness,
                 via: Vec::new(),
-                hops: Vec::from_slice(&scan.hops),
+                hops,
             }, alloc);
             if !mask.contains(EffectSet::STATE) {
                 for &v in scan.via.iter() {
-                    add_via(&mut self.via_slot, n, &mut summary, v);
+                    let _grew = add_via(&mut self.via_slot, n, &mut summary, v)?;
                 }
             }
             // A scan appends each substitution once. Check the complete expansion
@@ -377,12 +374,17 @@ impl<I: Copy + Ord + core::fmt::Debug> Solver<I> {
                 let callee = self.find(call.target)?;
                 if self.nodes.get(usize_of(callee))?.mark.is_some() && !mask.contains(EffectSet::DIVERGE) {
                     let w = Witness { at: call.at, cause: Cause::Recursion { callee: call.target } };
-                    summary.word(EffectSet::DIVERGE, w);
+                    let _grew = summary.word(EffectSet::DIVERGE, w);
                 }
-                edges.push(Dependency { callee, caller: n, site, sub: None });
+                if edges.try_push(Dependency { callee, caller: n, site, sub: None }).is_err() {
+                    return None;
+                }
                 if !call.allocator && !mask.contains(EffectSet::STATE) {
                     match scan.subs_of(call).filter(|_| valid_ranges) {
                         Some(subs) => {
+                            if edges.try_reserve(subs.len()).is_err() {
+                                return None;
+                            }
                             for &sub in subs {
                                 edges.push(Dependency { callee, caller: n, site, sub: Some(sub) });
                             }
@@ -391,7 +393,7 @@ impl<I: Copy + Ord + core::fmt::Debug> Solver<I> {
                             // A malformed source lost the argument roots. Charge global
                             // state rather than assuming the caller owns that memory.
                             let cause = Cause::Call { callee: call.target, via: None };
-                            summary.word(EffectSet::STATE, Witness { at: call.at, cause });
+                            let _grew = summary.word(EffectSet::STATE, Witness { at: call.at, cause });
                         }
                     }
                 }
@@ -428,7 +430,7 @@ impl<I: Copy + Ord + core::fmt::Debug> Solver<I> {
             let summary = self.settled.get_mut(usize_of(n))?.as_mut()?;
             summary.via.sort_unstable_by_key(|v| v.param);
             for (slot, v) in summary.via.iter().enumerate() {
-                self.via_slot.insert((n, v.param), slot);
+                *self.via_slot.get_mut(&(n, v.param))? = slot;
             }
         }
         Some(())
@@ -439,9 +441,7 @@ impl<I: Copy + Ord + core::fmt::Debug> Solver<I> {
     fn propagate(&mut self, edge: Dependency, pending: &mut Vec<Change>) -> Option<()>
     using alloc: Alloc<'_> {
         let Dependency { caller, callee, site, sub } = edge;
-        let Known::Scan(scan) = &self.nodes.get(usize_of(caller))?.known else {
-            return None;
-        };
+        let scan = self.nodes.get(usize_of(caller))?.scan.as_ref()?;
         let call = scan.calls.get(site)?;
         let w = Witness {
             at: call.at,
@@ -461,8 +461,10 @@ impl<I: Copy + Ord + core::fmt::Debug> Solver<I> {
                     Root::Param(param) => {
                         let target = self.settled.get_mut(usize_of(caller))?.as_mut()?;
                         let via = Via { param, mode, witness: w };
-                        if add_via(&mut self.via_slot, caller, target, via) {
-                            pending.push((caller, Some(param)));
+                        if add_via(&mut self.via_slot, caller, target, via)?
+                            && pending.try_push((caller, Some(param))).is_err()
+                        {
+                            return None;
                         }
                         return Some(());
                     }
@@ -470,8 +472,8 @@ impl<I: Copy + Ord + core::fmt::Debug> Solver<I> {
             }
         };
         let target = self.settled.get_mut(usize_of(caller))?.as_mut()?;
-        if target.word(words, w) {
-            pending.push((caller, None));
+        if target.word(words, w) && pending.try_push((caller, None)).is_err() {
+            return None;
         }
         Some(())
     }
@@ -491,7 +493,7 @@ struct Dependency {
 impl Dependency {
     fn order<I: Copy>(self, nodes: &[Node<I>]) -> Option<(I, u32, u32, I, bool, Option<Sub>)> {
         let node = nodes.get(usize_of(self.caller))?;
-        let Known::Scan(scan) = &node.known else { return None };
+        let scan = node.scan.as_ref()?;
         let c = scan.calls.get(self.site)?;
         Some((node.inst, c.at.lo, c.at.hi, c.target, c.allocator, self.sub))
     }
@@ -506,21 +508,24 @@ fn add_via<I: Copy>(
     node: u32,
     summary: &mut Summary<I>,
     v: Via<I>,
-) -> bool using alloc: Alloc<'_> {
+) -> Option<bool> using alloc: Alloc<'_> {
     let key = (node, v.param);
-    match slots.get(&key).and_then(|&slot| summary.via.get_mut(slot)) {
-        Some(current) => {
+    match slots.get(&key) {
+        Some(&slot) => {
+            let current = summary.via.get_mut(slot)?;
             if current.mode >= v.mode {
-                return false;
+                return Some(false);
             }
             *current = v;
         }
         None => {
-            slots.insert(key, summary.via.len());
+            if summary.via.try_reserve(1).is_err() || slots.try_insert(key, summary.via.len()).is_err() {
+                return None;
+            }
             summary.via.push(v);
         }
     }
-    true
+    Some(true)
 }
 
 fn usize_of(n: u32) -> usize {

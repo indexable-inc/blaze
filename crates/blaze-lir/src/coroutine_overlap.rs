@@ -31,7 +31,7 @@ use blaze_own::Alloc;
 use crate::GuardedVec;
 use core::cmp::Reverse;
 
-use super::{Body, CoroutineError, Plant, align_up, filled, index_word, successors, zero_words};
+use super::{Body, CoroutineError, Plant, align_up, try_filled, index_word, successors, zero_words};
 use super::CoroutineError::TooLarge;
 use crate::{Block, Op, func::NONE};
 
@@ -85,7 +85,7 @@ pub(super) fn addressed<'s>(body: &Body<'_, 's>, alloc: Alloc<'s>) -> Result<Add
         }
     }
     // The least fixed point, by a work list: a block is done again when its start grew.
-    let mut queued = filled(blocks, false, alloc);
+    let mut queued = try_filled(blocks, false, alloc)?;
     let mut work = crate::coroutine::try_scratch_vec(blocks, alloc)?;
     for b in held.rev() {
         *queued.get_mut(b).ok_or(TooLarge)? = true;
@@ -151,7 +151,7 @@ pub(super) fn conflicts<'s>(
     alloc: Alloc<'s>,
 ) -> Result<GuardedVec<'s, u64>, CoroutineError> {
     let view = &body.view;
-    let mut ordinal = filled(kept.len(), NONE, alloc);
+    let mut ordinal = try_filled(kept.len(), NONE, alloc)?;
     let mut n = 0usize;
     for (slot, &keep) in ordinal.iter_mut().zip(kept) {
         if keep {
@@ -254,8 +254,8 @@ pub(super) fn offsets<'s>(
     let mut order = crate::coroutine::try_scratch_vec(n, alloc)?;
     order.extend_from_iter(sizes.iter().copied().enumerate());
     order.sort_unstable_by_key(|&(i, (size, _))| (Reverse(size), i));
-    let mut offset = filled(n, 0u32, alloc);
-    let mut placed = filled(n, false, alloc);
+    let mut offset = try_filled(n, 0u32, alloc)?;
+    let mut placed = try_filled(n, false, alloc)?;
     // The placed slots `i` conflicts with, as byte ranges, by rising start.
     let mut taken: GuardedVec<'s, (u64, u64)> = crate::coroutine::try_scratch_vec(n, alloc)?;
     for &(i, (size, align)) in order.iter() {

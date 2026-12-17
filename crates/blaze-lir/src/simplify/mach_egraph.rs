@@ -29,7 +29,7 @@ use core::fmt;
 
 use blaze_hash::{BuildKeyHasher, FixedState, Map, MapOpts};
 use blaze_ids::Hasher as Blake3Hasher;
-use blaze_own::{Alloc, Vec};
+use blaze_own::{Alloc, AllocFailure, cap::Vec};
 
 use super::{
     scratch_filled, scratch_vec,
@@ -486,9 +486,28 @@ pub enum CachedRewrite {
     Better(SynthProg),
 }
 
+/// Encoding can fail before a complete, decoder-compatible cache has been written.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CacheEncodeError {
+    /// The allocator rejected scratch or output storage.
+    Allocation(AllocFailure),
+    /// The decoder limits the number of cache entries.
+    TooManyEntries(usize),
+    /// A publicly inserted program cannot be represented in the cache.
+    InvalidEntry,
+}
+
+impl From<AllocFailure> for CacheEncodeError {
+    fn from(error: AllocFailure) -> Self {
+        Self::Allocation(error)
+    }
+}
+
 /// Errors returned by [`SuperoptCache::decode_bytes`] (zero-trust validation).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum CacheDecodeError {
+    /// The allocator rejected storage for the bounded entry count.
+    Allocation(AllocFailure),
     /// Input buffer is shorter than the minimum header + BLAKE3 seal (`44` bytes) or truncated mid-entry.
     Truncated,
     /// Header magic does not equal `b"BSO1"`.
@@ -508,6 +527,7 @@ pub enum CacheDecodeError {
 impl fmt::Display for CacheDecodeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            CacheDecodeError::Allocation(error) => write!(f, "superopt cache allocation: {error}"),
             CacheDecodeError::Truncated => write!(f, "superopt cache bytes are truncated"),
             CacheDecodeError::BadMagic => write!(f, "superopt cache magic is not BSO1"),
             CacheDecodeError::BadDigest => write!(f, "superopt cache BLAKE3 integrity digest mismatch"),
@@ -570,50 +590,51 @@ impl<A: Allocator + Copy> SuperoptCache<A> {
 
     /// Deterministically encodes all cache entries into `BSO1` format with a trailing 32-byte
     /// BLAKE3 integrity seal (Rule 25: sorted by digest so output bytes never depend on map order).
-    pub fn encode_bytes(&self, alloc: A) -> Vec<u8, A> {
-        let heap = blaze_own::Erased::new(alloc);
-        let mut items = scratch_vec(self.entries.len().min(MAX_CACHE_ENTRIES), heap.handle());
-        for (&digest, &rewrite) in self.entries.iter() {
-            items.push((digest, rewrite));
+    /// Release the returned bytes with the same allocator.
+    pub fn encode_bytes(&self, scratch: Alloc<'_>) -> Result<Vec<u8>, CacheEncodeError> {
+        let len = self.entries.len();
+        if len > MAX_CACHE_ENTRIES {
+            return Err(CacheEncodeError::TooManyEntries(len));
+        }
+        let mut items = crate::guard_vec(Vec::new(), scratch);
+        with alloc = scratch {
+            items.try_extend_from_iter(self.entries.iter().map(|(&key, &value)| (key, value)))?;
         }
         items.sort_unstable_by(|a, b| a.0.cmp(&b.0));
 
-        let count = to_u32(items.len());
-        let mut out: Vec<u8, A> = Vec::with_capacity_in(44 + items.len().min(MAX_CACHE_ENTRIES) * 48, alloc);
-        out.extend_from_slice(&CACHE_MAGIC);
-        out.extend_from_slice(&CACHE_VERSION.to_le_bytes());
-        out.extend_from_slice(&count.to_le_bytes());
-
-        for &(digest, rewrite) in items.as_slice() {
-            out.extend_from_slice(&digest);
-            match rewrite {
-                CachedRewrite::NoImprovement => {
-                    out.push(0);
-                }
-                CachedRewrite::Better(prog) => {
-                    out.push(1);
-                    out.push(prog.num_inputs);
-                    out.push(prog.len);
-                    out.push(prog.bits);
-                    out.extend_from_slice(&prog.cost.to_le_bytes());
-                    let n = usize::from(prog.len).min(MAX_SYNTH_LEN);
-                    for i in 0..n {
-                        if let Some(inst) = prog.insts.get(i) {
-                            out.push(inst.op.to_byte());
-                            out.push(inst.a);
-                            out.push(inst.b);
-                            out.extend_from_slice(&inst.imm.to_le_bytes());
+        let mut out = crate::guard_vec(Vec::new(), scratch);
+        out.try_reserve_exact(44 + len * 48)?;
+        with alloc = scratch {
+            out.try_extend_from_slice(&CACHE_MAGIC)?;
+            out.try_extend_from_slice(&CACHE_VERSION.to_le_bytes())?;
+            out.try_extend_from_slice(&to_u32(len).to_le_bytes())?;
+            for &(digest, rewrite) in items.as_slice() {
+                out.try_extend_from_slice(&digest)?;
+                match rewrite {
+                    CachedRewrite::NoImprovement => out.try_extend_from_slice(&[0])?,
+                    CachedRewrite::Better(prog) => {
+                        let inputs = usize::from(prog.num_inputs);
+                        let insts = prog.insts.get(..usize::from(prog.len)).ok_or(CacheEncodeError::InvalidEntry)?;
+                        if inputs > MAX_DAG_INPUTS || insts.is_empty() || !matches!(prog.bits, 32 | 64) {
+                            return Err(CacheEncodeError::InvalidEntry);
+                        }
+                        out.try_extend_from_slice(&[1, prog.num_inputs, prog.len, prog.bits])?;
+                        out.try_extend_from_slice(&prog.cost.to_le_bytes())?;
+                        for (i, inst) in insts.iter().enumerate() {
+                            if !inst.valid_operands(inputs + i) {
+                                return Err(CacheEncodeError::InvalidEntry);
+                            }
+                            out.try_extend_from_slice(&[inst.op.to_byte(), inst.a, inst.b])?;
+                            out.try_extend_from_slice(&inst.imm.to_le_bytes())?;
                         }
                     }
                 }
             }
+            let mut h = Blake3Hasher::new(CACHE_SEAL_DOMAIN);
+            h.update(out.as_slice());
+            out.try_extend_from_slice(&h.finish().0)?;
         }
-
-        let mut h = Blake3Hasher::new(CACHE_SEAL_DOMAIN);
-        h.update(out.as_slice());
-        let seal = h.finish().0;
-        out.extend_from_slice(&seal);
-        out
+        Ok(out.into_inner())
     }
 
     /// Zero-trust bounds-checked decoder for `BSO1` superoptimizer cache bytes (Rule 26 round-trip).
@@ -656,11 +677,11 @@ impl<A: Allocator + Copy> SuperoptCache<A> {
         if count > payload.len().saturating_sub(pos) / 33 {
             return Err(CacheDecodeError::Truncated);
         }
-        let mut entries = Map::new(MapOpts {
+        let mut entries = Map::try_new(MapOpts {
             hasher: BuildKeyHasher::default(),
             alloc,
             capacity: Some(count),
-        });
+        }).map_err(CacheDecodeError::Allocation)?;
 
         for _ in 0..count {
             let digest = read_digest(payload, &mut pos).ok_or(CacheDecodeError::Truncated)?;
@@ -964,7 +985,7 @@ pub(super) fn reindex<N: Copy + Eq + core::hash::Hash, A: Allocator>(
                 }
                 return false;
             }
-            owners.insert(key, id);
+            let _ = owners.insert(key, id);
             true
         });
     }
@@ -1017,7 +1038,7 @@ impl<'a, A: Allocator + Copy> MachEGraph<'a, A> {
         let id = self.uf.make_set();
         let mut nodes = scratch_vec(4, self.classes.1);
         nodes.push(canon);
-        self.owners.insert((ty, canon), id);
+        let _ = self.owners.insert((ty, canon), id);
         let const_val = match canon {
             MachENode::Const(c) => Some(c & mask_of(bits)),
             MachENode::Var(..) | MachENode::Unary(..) | MachENode::Zext(..)
@@ -3267,7 +3288,7 @@ fn prove_carry_automaton_equiv(dag: &CanonicalDag, cand: &SynthProg) -> bool {
         }
     }
 
-    // State encoding: `state = (carry_bits << 1) | (is_bit0 as u16)`, strictly `< 1024`.
+    // State encoding: `state = (carry_bits << 1) | u16::from(is_bit0)`, strictly `< 1024`.
     let mut visited = [false; 1024];
     let mut queue = [0u16; 1024];
     let mut q_head = 0usize;
@@ -5054,10 +5075,12 @@ mod tests {
         assert!(cache.len() >= 2);
 
         // Encode -> Decode -> Re-encode must be byte-for-byte identical (Rule 26).
-        let bytes1 = cache.encode_bytes(alloc);
+        let heap = blaze_own::Erased::new(alloc);
+        let scratch = heap.handle();
+        let bytes1 = crate::guard_vec(cache.encode_bytes(scratch).unwrap(), scratch);
         let mut decoded = SuperoptCache::decode_bytes(bytes1.as_slice(), alloc).unwrap();
         assert_eq!(decoded.len(), cache.len());
-        let bytes2 = decoded.encode_bytes(alloc);
+        let bytes2 = crate::guard_vec(decoded.encode_bytes(scratch).unwrap(), scratch);
         assert_eq!(bytes1.as_slice(), bytes2.as_slice(), "cache bytes must round-trip deterministically");
 
         // Decoded cache must serve O(1) cache hit with synthesis disabled.
@@ -5068,13 +5091,7 @@ mod tests {
         assert!(out.stats.cost_after < out.stats.cost_before);
 
         // Reject corrupted magic.
-        let wave_allocator_bad_magic = blaze_own::Erased::new(alloc);
-        let wave_alloc_bad_magic = wave_allocator_bad_magic.handle();
-        let mut bad_magic = blaze_own::LinearGuard::new(
-            with alloc = wave_alloc_bad_magic { blaze_own::cap::Vec::with_capacity(bytes1.len()) },
-            move |v: blaze_own::cap::Vec<_>| with alloc = wave_alloc_bad_magic { v.free() },
-        );
-        with alloc = wave_alloc_bad_magic { bad_magic.extend_from_slice(bytes1.as_slice()) };
+        let mut bad_magic = crate::guard_vec(with alloc = scratch { bytes1.clone_in() }, scratch);
         bad_magic.as_mut_slice()[0] = b'X';
         assert_eq!(
             SuperoptCache::decode_bytes(bad_magic.as_slice(), alloc).unwrap_err(),
@@ -5082,13 +5099,7 @@ mod tests {
         );
 
         // Reject corrupted payload (BLAKE3 integrity seal mismatch).
-        let wave_allocator_bad_payload = blaze_own::Erased::new(alloc);
-        let wave_alloc_bad_payload = wave_allocator_bad_payload.handle();
-        let mut bad_payload = blaze_own::LinearGuard::new(
-            with alloc = wave_alloc_bad_payload { blaze_own::cap::Vec::with_capacity(bytes1.len()) },
-            move |v: blaze_own::cap::Vec<_>| with alloc = wave_alloc_bad_payload { v.free() },
-        );
-        with alloc = wave_alloc_bad_payload { bad_payload.extend_from_slice(bytes1.as_slice()) };
+        let mut bad_payload = crate::guard_vec(with alloc = scratch { bytes1.clone_in() }, scratch);
         let mid = bad_payload.len() / 2;
         bad_payload.as_mut_slice()[mid] ^= 0x01;
         assert_eq!(
@@ -5097,13 +5108,7 @@ mod tests {
         );
 
         // Reject corrupted digest byte.
-        let wave_allocator_bad_digest = blaze_own::Erased::new(alloc);
-        let wave_alloc_bad_digest = wave_allocator_bad_digest.handle();
-        let mut bad_digest = blaze_own::LinearGuard::new(
-            with alloc = wave_alloc_bad_digest { blaze_own::cap::Vec::with_capacity(bytes1.len()) },
-            move |v: blaze_own::cap::Vec<_>| with alloc = wave_alloc_bad_digest { v.free() },
-        );
-        with alloc = wave_alloc_bad_digest { bad_digest.extend_from_slice(bytes1.as_slice()) };
+        let mut bad_digest = crate::guard_vec(with alloc = scratch { bytes1.clone_in() }, scratch);
         let last = bad_digest.len() - 1;
         bad_digest.as_mut_slice()[last] ^= 0x80;
         assert_eq!(
@@ -5116,5 +5121,16 @@ mod tests {
             SuperoptCache::decode_bytes(&bytes1.as_slice()[..16], alloc).unwrap_err(),
             CacheDecodeError::Truncated
         );
+
+        // Public insertion can supply a program longer than the fixed instruction array.
+        cache.insert([0x42; 32], CachedRewrite::Better(SynthProg {
+            num_inputs: 1,
+            len: u8::MAX,
+            bits: 64,
+            cost: 1,
+            insts: [SynthInst::NOP; MAX_SYNTH_LEN],
+        }));
+        let encoded = cache.encode_bytes(scratch).map(|bytes| crate::guard_vec(bytes, scratch));
+        assert!(matches!(encoded, Err(CacheEncodeError::InvalidEntry)));
     }
 }

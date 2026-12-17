@@ -35,7 +35,7 @@
 use core::alloc::Allocator;
 
 use blaze_hash::{FixedState, Set, SetOpts};
-use blaze_own::{Alloc, Vec};
+use blaze_own::Alloc;
 
 use super::{
     decode::{BoolMode, IntMode::Narrow, const_i64},
@@ -202,7 +202,7 @@ fn push_select_emit<A: Allocator>(
     cond: EmitVal,
     a: EmitVal,
     b: EmitVal,
-    fixups: &mut Vec<ValFixup, A>,
+    fixups: &mut crate::GuardedVec<'_, ValFixup>,
 ) -> u32 {
     let at = to_u32(func.extra.len());
     push_emit_val(func, cond, fixups);
@@ -224,7 +224,7 @@ fn push_load_emit<A: Allocator>(
     ptr: EmitVal,
     off: i32,
     attr: u32,
-    fixups: &mut Vec<ValFixup, A>,
+    fixups: &mut crate::GuardedVec<'_, ValFixup>,
 ) -> u32 {
     let at = to_u32(func.extra.len());
     push_emit_val(func, ptr, fixups);
@@ -236,7 +236,7 @@ fn push_prefetch_emit<A: Allocator>(
     func: &mut Func<A>,
     intrinsic: IntrinsicId,
     ptr: EmitVal,
-    fixups: &mut Vec<ValFixup, A>,
+    fixups: &mut crate::GuardedVec<'_, ValFixup>,
 ) -> u32 {
     let at = to_u32(func.extra.len());
     func.extra.push(intrinsic.0);
@@ -2022,7 +2022,7 @@ fn copy_amac_blocks<A: Allocator>(
     val_map: &mut [u32],
     blk_map: &[u32],
     func: &mut Func<A>,
-    fixups: &mut Vec<ValFixup, A>,
+    fixups: &mut crate::GuardedVec<'_, ValFixup>,
 ) {
     let pre_term = view.terminator(Block(plan.preheader));
     for b in blocks {
@@ -2065,7 +2065,7 @@ fn emit_lane_inst<A: Allocator>(
     lane_map: &[u32],
     val_map: &[u32],
     func: &mut Func<A>,
-    fixups: &mut Vec<ValFixup, A>,
+    fixups: &mut crate::GuardedVec<'_, ValFixup>,
 ) -> u32 {
     let new_inst = func.ops.len();
     let mapped = copy_recording_fixups(
@@ -2104,9 +2104,9 @@ fn emit_lockstep_inner_waves<A: Allocator + Copy>(
     val_map: &[u32],
     lane_maps: &mut [GuardedVec<'_, u32>],
     func: &mut Func<A>,
-    fixups: &mut Vec<ValFixup, A>,
+    fixups: &mut crate::GuardedVec<'_, ValFixup>,
     alloc: A,
-    mut on_lane_post: impl FnMut(usize, &mut [u32], &mut Func<A>, &mut Vec<ValFixup, A>),
+    mut on_lane_post: impl FnMut(usize, &mut [u32], &mut Func<A>, &mut crate::GuardedVec<'_, ValFixup>),
 ) -> u32 {
     let wave_allocator = blaze_own::Erased::new(alloc);
     let wave_alloc = wave_allocator.handle();
@@ -2336,7 +2336,7 @@ fn emit_assoc_tree_reduction<A: Allocator + Copy>(
     ty: Ty,
     acc: u32,
     vals: &[EmitVal],
-    fixups: &mut Vec<ValFixup, A>,
+    fixups: &mut crate::GuardedVec<'_, ValFixup>,
     alloc: A,
 ) -> u32 {
     if vals.is_empty() {
@@ -2429,7 +2429,7 @@ fn rewrite_amac_nest<A: Allocator + Copy>(
     clear_code_columns(&mut func);
 
     let mut val_map = scratch_filled(len, NONE, wave_alloc);
-    let mut fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
+    let mut fixups: crate::GuardedVec<'_, ValFixup> = crate::scratch_vec(0, wave_alloc);
 
     // 1. Copy original blocks `0..outer_hdr`, redirecting `preheader`'s edge to `b_amac_entry`.
     copy_amac_blocks(view, 0..outer_hdr_idx, plan, &mut val_map, &blk_map, &mut func, &mut fixups);
@@ -3411,7 +3411,7 @@ mod tests {
         let len = view.len();
         let blocks = view.blocks();
         let mut val_map = scratch_filled(len, NONE, blaze_own::testing::heap().alloc());
-        let mut fixups: Vec<ValFixup, TestHeap> = Vec::new_in(TestHeap);
+        let mut fixups: crate::GuardedVec<'_, ValFixup> = crate::scratch_vec(0, blaze_own::testing::heap().alloc());
         for b in 0..blocks {
             func.block_starts.push(to_u32(func.ops.len()));
             func.block_kinds.push(view.block_kinds[b]);

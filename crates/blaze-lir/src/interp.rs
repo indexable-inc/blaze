@@ -982,15 +982,49 @@ type Returns = ([SimVal; 2], usize);
 // sharing opcodes across distinct functions cannot alias their proofs.
 type BodyKey = (u32, u32, u32, [(*const u8, usize); crate::func::COLUMNS]);
 
-macro_rules! body_key {
-    ($($(#[$meta:meta])* $name:ident: $ty:ty,)*) => {
-        fn body_key(view: View<'_>) -> BodyKey {
-            (view.head.ptr_bits, view.head.sig, view.head.attrs,
-                [$( (view.$name.as_ptr().cast::<u8>(), view.$name.len()), )*])
-        }
-    };
+fn body_key(view: View<'_>) -> BodyKey {
+    fn column<T>(values: &[T]) -> (*const u8, usize) {
+        (values.as_ptr().cast::<u8>(), values.len())
+    }
+
+    (view.head.ptr_bits, view.head.sig, view.head.attrs, [
+        column(view.ops),
+        column(view.flags),
+        column(view.tys),
+        column(view.data),
+        column(view.extra),
+        column(view.attrs),
+        column(view.locs),
+        column(view.block_starts),
+        column(view.block_kinds),
+        column(view.compounds),
+        column(view.compound_tys),
+        column(view.sigs),
+        column(view.sig_params),
+        column(view.param_facts),
+        column(view.mem_attrs),
+        column(view.ranges),
+        column(view.refs),
+        column(view.datas),
+        column(view.data_bytes),
+        column(view.data_relocs),
+        column(view.data_positions),
+        column(view.intrinsics),
+        column(view.slots),
+        column(view.asms),
+        column(view.asm_pieces),
+        column(view.asm_operands),
+        column(view.names),
+        column(view.asm_text),
+        column(view.spans),
+        column(view.span_scopes),
+        column(view.span_inlined),
+        column(view.variables),
+        column(view.scope_parents),
+        column(view.inlined),
+        column(view.features),
+    ])
 }
-crate::func::columns!(body_key);
 
 struct CallFrame<'v, 'a> {
     view: View<'v>,
@@ -2299,19 +2333,20 @@ mod tests {
 
         assert_eq!(eval_one(Op::Fpext, Ty::F16, Ty::F128, 1), 16359u128 << 112);
         assert_eq!(eval_one(Op::Fptrunc, Ty::F128, Ty::F16, 16359u128 << 112), 1);
-        assert_eq!(eval_one(Op::FptoSi, Ty::F128, Ty::I64, 16446u128 << 112), i64::MAX as u128);
+        assert_eq!(eval_one(Op::FptoSi, Ty::F128, Ty::I64, 16446u128 << 112), u128::from(i64::MAX.unsigned_abs()));
         assert_eq!(eval_one(Op::UitoFp, Ty::I8, Ty::F16, 1), 0x3c00);
         // u32 -> f64, i64 -> f64, i128 -> f64, u128 -> f64
         assert_eq!(eval_one(Op::UitoFp, Ty::I32, Ty::F64, u128::from(u32::MAX)), u128::from(f64::from(u32::MAX).to_bits()));
-        assert_eq!(eval_one(Op::SitoFp, Ty::I64, Ty::F64, (-42i64) as u64 as u128), u128::from((-42.0f64).to_bits()));
-        assert_eq!(eval_one(Op::SitoFp, Ty::I8, Ty::F32, u128::from((-5i8) as u8)), u128::from((-5.0f32).to_bits()));
-        assert_eq!(eval_one(Op::SitoFp, Ty::I128, Ty::F64, i128::MIN as u128), u128::from((i128::MIN as f64).to_bits()));
-        assert_eq!(eval_one(Op::UitoFp, Ty::I128, Ty::F64, u128::MAX), u128::from((u128::MAX as f64).to_bits()));
+        assert_eq!(eval_one(Op::SitoFp, Ty::I64, Ty::F64, u128::from(u64::from_ne_bytes((-42i64).to_ne_bytes()))), u128::from((-42.0f64).to_bits()));
+        assert_eq!(eval_one(Op::SitoFp, Ty::I8, Ty::F32, u128::from(u8::from_ne_bytes((-5i8).to_ne_bytes()))), u128::from((-5.0f32).to_bits()));
+        // Exactly -2^127, then 2^128 - 1 rounded up to 2^128 in binary64.
+        assert_eq!(eval_one(Op::SitoFp, Ty::I128, Ty::F64, 1u128 << 127), u128::from(0xc7e0_0000_0000_0000u64));
+        assert_eq!(eval_one(Op::UitoFp, Ty::I128, Ty::F64, u128::MAX), u128::from(0x47f0_0000_0000_0000u64));
 
         // f64 -> i64, f64 -> u64, f64 -> i128, f64 -> u128 (including NaN & saturation)
-        assert_eq!(eval_one(Op::FptoSi, Ty::F64, Ty::I64, u128::from((-42.9f64).to_bits())), (-42i64) as u64 as u128);
+        assert_eq!(eval_one(Op::FptoSi, Ty::F64, Ty::I64, u128::from((-42.9f64).to_bits())), u128::from(u64::from_ne_bytes((-42i64).to_ne_bytes())));
         assert_eq!(eval_one(Op::FptoUi, Ty::F64, Ty::I64, u128::from(42.9f64.to_bits())), 42u128);
-        assert_eq!(eval_one(Op::FptoSi, Ty::F64, Ty::I128, u128::from(f64::MIN.to_bits())), i128::MIN as u128);
+        assert_eq!(eval_one(Op::FptoSi, Ty::F64, Ty::I128, u128::from(f64::MIN.to_bits())), 1u128 << 127);
         assert_eq!(eval_one(Op::FptoUi, Ty::F64, Ty::I128, u128::from(f64::MAX.to_bits())), u128::MAX);
         assert_eq!(eval_one(Op::FptoSi, Ty::F64, Ty::I128, u128::from(f64::NAN.to_bits())), 0u128);
 

@@ -15,7 +15,6 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::Vec;
 
 use super::{
     SimplifyError,
@@ -261,7 +260,7 @@ fn speculate_arm_inst<A: Allocator>(
     inst: usize,
     val_map: &[u32],
     func: &mut Func<A>,
-    fixups: &mut Vec<ValFixup, A>,
+    fixups: &mut crate::GuardedVec<'_, ValFixup>,
 ) -> Result<u32, SimplifyError> {
     let Some((op, &flags)) = view.checked_op(inst).zip(view.flags.get(inst)) else {
         return Err(SimplifyError::Refused { inst, what: "invalid if-conversion arm instruction" });
@@ -356,7 +355,7 @@ fn push_select_emit<A: Allocator>(
     cond: EmitVal,
     t_val: EmitVal,
     f_val: EmitVal,
-    fixups: &mut Vec<ValFixup, A>,
+    fixups: &mut crate::GuardedVec<'_, ValFixup>,
     func: &mut Func<A>,
 ) -> u32 {
     let at = to_u32(func.extra.len());
@@ -366,15 +365,15 @@ fn push_select_emit<A: Allocator>(
     push_raw_inst(func, Op::Select, Flags::NONE, ty, at)
 }
 
-struct SwitchEmitCtx<'a, A: Allocator> {
+struct SwitchEmitCtx<'a, 's, A: Allocator> {
     scrut: EmitVal,
     scrut_ty: Ty,
     cond_cache: [Option<EmitVal>; MAX_SWITCH_CASES],
-    fixups: &'a mut Vec<ValFixup, A>,
+    fixups: &'a mut crate::GuardedVec<'s, ValFixup>,
     func: &'a mut Func<A>,
 }
 
-impl<A: Allocator> SwitchEmitCtx<'_, A> {
+impl<A: Allocator> SwitchEmitCtx<'_, '_, A> {
     /// Emits `Select(icmp(cc, scrut, imm), t_val, f_val)`, skipping when `t_val == f_val` and
     /// caching the comparison in `cond_cache[slot]` across differing join parameters.
     fn sel_cmp(
@@ -634,7 +633,7 @@ fn find_if_pattern<A: Allocator + Copy>(
         });
     }
 
-    let defined = known_defined(view, |b| first_pred.get(b).copied().unwrap_or(NONE) != NONE, alloc);
+    let defined = known_defined(view, |b| first_pred.get(b).copied().unwrap_or(NONE) != NONE, wave_alloc);
     let arm_ok = |head: u32,
                   arm: u32,
                   expected_argc: usize,
@@ -896,7 +895,7 @@ fn emit_switch_head<A: Allocator + Copy>(
     sw: SwitchPattern,
     freeze_control: bool,
     val_map: &mut [u32],
-    fixups: &mut Vec<ValFixup, A>,
+    fixups: &mut crate::GuardedVec<'_, ValFixup>,
     func: &mut Func<A>,
     alloc: A,
 ) -> Result<(), SimplifyError> {
@@ -1030,13 +1029,12 @@ fn emit_switch_head<A: Allocator + Copy>(
 
 /// Remaps per-block PGO taken-permille biases across `dead` (`fold_trivial = true`) or
 /// `coalesce_cfg` (`fold_trivial = false`), preserving each surviving block's terminator bias.
-fn remap_taken_for_cleanup<'a, A: Allocator + Copy>(
+fn remap_taken_for_cleanup<'a>(
     view: &View<'_>,
     taken: &[u16],
     fold_trivial: bool,
-    alloc: A,
     wave_alloc: blaze_own::Alloc<'a>,
-) -> crate::GuardedVec<'a, u16> {
+) -> Result<crate::GuardedVec<'a, u16>, SimplifyError> {
     let blocks = view.blocks();
     let len = view.len();
     let mut jump = super::scratch_filled(len, NONE, wave_alloc);
@@ -1050,7 +1048,7 @@ fn remap_taken_for_cleanup<'a, A: Allocator + Copy>(
         }
     }
     let reached = reachable(view, &jump, wave_alloc);
-    let into = incoming(view, &reached, &jump, &alloc);
+    let into = incoming(view, &reached, &jump, wave_alloc)?;
     let mut merge_next = super::scratch_filled(blocks, NONE, wave_alloc);
     let mut merged_into_pred = super::scratch_filled(blocks, false, wave_alloc);
     for a in 0..blocks {
@@ -1097,7 +1095,7 @@ fn remap_taken_for_cleanup<'a, A: Allocator + Copy>(
         };
         out.push(bias);
     }
-    out
+    Ok(out)
 }
 
 fn apply_if_pattern<'a, A: Allocator + Copy>(
@@ -1122,7 +1120,7 @@ fn apply_if_pattern<'a, A: Allocator + Copy>(
     func.block_kinds.clear();
 
     let mut val_map = super::scratch_filled(len, NONE, wave_alloc);
-    let mut fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
+    let mut fixups: crate::GuardedVec<'_, ValFixup> = crate::scratch_vec(0, wave_alloc);
     let mut param_aliases = blaze_own::LinearGuard::new(
         with alloc = wave_alloc { blaze_own::cap::Vec::new() },
         move |v: blaze_own::cap::Vec<(usize, u32)>| with alloc = wave_alloc { v.free() },
@@ -1347,13 +1345,13 @@ fn apply_if_pattern<'a, A: Allocator + Copy>(
             };
             with alloc = wave_alloc { func_taken.push(bias) };
         }
-        let remapped = remap_taken_for_cleanup(&func.view(), &func_taken, true, alloc, wave_alloc);
+        let remapped = remap_taken_for_cleanup(&func.view(), &func_taken, true, wave_alloc)?;
         (dead(func.view(), alloc)?, remapped)
     };
     let (c, c_taken) = if d_taken.is_empty() {
         (coalesce_cfg(d.view(), alloc)?, super::scratch_vec(0, wave_alloc))
     } else {
-        let remapped = remap_taken_for_cleanup(&d.view(), &d_taken, false, alloc, wave_alloc);
+        let remapped = remap_taken_for_cleanup(&d.view(), &d_taken, false, wave_alloc)?;
         (coalesce_cfg(d.view(), alloc)?, remapped)
     };
     Ok(AppliedPattern {
@@ -1762,7 +1760,7 @@ fn balance_select_chains_once<A: Allocator + Copy>(
     func.block_kinds.clear();
 
     let mut val_map = super::scratch_filled(len, NONE, wave_alloc);
-    let mut fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
+    let mut fixups: crate::GuardedVec<'_, ValFixup> = crate::scratch_vec(0, wave_alloc);
 
     for b in 0..blocks {
         let b32 = to_u32(b);

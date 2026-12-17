@@ -14,7 +14,7 @@
 use core::alloc::Allocator;
 
 use blaze_hash::{FixedState, Set, SetOpts};
-use blaze_own::{Alloc, Vec};
+use blaze_own::Alloc;
 
 use super::{
     scratch_filled, scratch_vec,
@@ -885,7 +885,7 @@ fn find_unswitch_candidate<'a, A: Allocator + Copy>(
     let gpu = Conv::from_byte(view.sig(SigId(view.head.sig)).conv).is_some_and(Conv::is_gpu);
     let cfg = CfgAnalysis::build(view, alloc);
     let preds = AllPreds::from_cfg(&cfg, alloc);
-    let defined = known_defined(view, |b| preds.get(b).is_some_and(|ps| !ps.is_empty()), alloc);
+    let defined = known_defined(view, |b| preds.get(b).is_some_and(|ps| !ps.is_empty()), wave_alloc);
 
     // Index cross-block uses once, including target arguments. A failed nested-guard
     // search need only inspect users of the (bounded) loop's own definitions.
@@ -1205,7 +1205,7 @@ fn emit_jump_with_args<A: Allocator>(
     extra_escaped: &[u32],
     loc: u32,
     func: &mut Func<A>,
-    fixups: &mut Vec<ValFixup, A>,
+    fixups: &mut crate::GuardedVec<'_, ValFixup>,
 ) {
     let dst_at = to_u32(func.extra.len());
     func.extra.push(target);
@@ -1236,7 +1236,7 @@ fn emit_inner_header_br<A: Allocator>(
     flags: u8,
     loc: u32,
     func: &mut Func<A>,
-    fixups: &mut Vec<ValFixup, A>,
+    fixups: &mut crate::GuardedVec<'_, ValFixup>,
 ) {
     let br_at = to_u32(func.extra.len());
     push_emit_val(func, cond_emit, fixups);
@@ -1354,9 +1354,9 @@ pub fn unswitch_loops<A: Allocator + Copy>(
         let mut val_map_out = scratch_filled(len, NONE, wave_alloc);
         let mut val_map_true = scratch_filled(len, NONE, wave_alloc);
         let mut val_map_false = scratch_filled(len, NONE, wave_alloc);
-        let mut fixups_out: Vec<ValFixup, A> = Vec::new_in(alloc);
-        let mut fixups_true: Vec<ValFixup, A> = Vec::new_in(alloc);
-        let mut fixups_false: Vec<ValFixup, A> = Vec::new_in(alloc);
+        let mut fixups_out: crate::GuardedVec<'_, ValFixup> = crate::scratch_vec(0, wave_alloc);
+        let mut fixups_true: crate::GuardedVec<'_, ValFixup> = crate::scratch_vec(0, wave_alloc);
+        let mut fixups_false: crate::GuardedVec<'_, ValFixup> = crate::scratch_vec(0, wave_alloc);
 
         // 1. Emit non-loop blocks 0..=preheader; rewrite `preheader`'s `Jump` into `Br(cond, L_true, L_false)`.
         for b in 0..=preheader_idx {
@@ -1436,7 +1436,7 @@ pub fn unswitch_loops<A: Allocator + Copy>(
                             with alloc = wave_alloc { blaze_own::cap::Vec::new() },
                             move |v: blaze_own::cap::Vec<(u32, u32)>| with alloc = wave_alloc { v.free() },
                         );
-                        let mut pre_fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
+                        let mut pre_fixups: crate::GuardedVec<'_, ValFixup> = crate::scratch_vec(0, wave_alloc);
                         let ih_params = v.params(Block(*inner_header));
                         let h_body_start = ih_params.end;
                         let h_body_end = v.block(Block(*inner_header)).end.saturating_sub(1);
@@ -1829,7 +1829,7 @@ pub fn unswitch_loops<A: Allocator + Copy>(
                             with alloc = wave_alloc { blaze_own::cap::Vec::new() },
                             move |v: blaze_own::cap::Vec<(u32, u32)>| with alloc = wave_alloc { v.free() },
                         );
-                        let mut local_false_fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
+                        let mut local_false_fixups: crate::GuardedVec<'_, ValFixup> = crate::scratch_vec(0, wave_alloc);
                         for (k, &arg) in init_args.iter().enumerate() {
                             let mapped_arg = at(&val_map_false, to_idx(arg));
                             set_at(&mut val_map_false, ih_params.start + k, mapped_arg);

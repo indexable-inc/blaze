@@ -25,7 +25,7 @@
 use core::alloc::Allocator;
 
 use blaze_hash::{FixedState, Set, SetOpts};
-use blaze_own::{Alloc, Erased, Vec};
+use blaze_own::{Alloc, Erased};
 use crate::{GuardedVec, guard_filled, scratch_vec};
 
 use crate::{
@@ -275,8 +275,7 @@ pub fn defunctionalize_auto<A: Allocator + Copy>(
             }
         }
     }
-    let index = TraceIndex::new(&view, &calls, to_idx(max_targets.max(1)), alloc, grant)
-        .ok_or(SimplifyError::Refused { inst: 0, what: "invalid defunc trace graph" })?;
+    let index = TraceIndex::new(&view, &calls, to_idx(max_targets.max(1)), alloc, grant)?;
     let mut sites = scratch_vec(calls.len(), grant);
     for &(call_inst, sig, fp) in calls.iter() {
         let candidates = index.targets(fp).ok_or(SimplifyError::Refused {
@@ -298,38 +297,6 @@ pub fn defunctionalize_auto<A: Allocator + Copy>(
     let (func, mut stats) = defunctionalize(view, &sites, alloc)?;
     stats.sites_analyzed = analyzed;
     Ok((func, stats))
-}
-
-/// Traces the callee pointer of `Op::CallIndirect` at `call_inst` backward through `Op::Freeze`,
-/// `Op::Select`, and CFG block `Op::Param`s. If every reaching leaf is an `Op::FuncAddr` naming a
-/// valid `RefKind::Func` row (and `1 <= unique_callees <= max_targets`), populates `out_callees`
-/// in deterministic ascending `RefId` order and returns `Some(sig_id)`.
-pub fn discover_closed_callees<A: Allocator + Copy>(
-    view: &View<'_>,
-    call_inst: usize,
-    max_targets: usize,
-    out_callees: &mut Vec<RefId, A>,
-    alloc: A,
-) -> Option<SigId> {
-    out_callees.clear();
-    if max_targets == 0 {
-        return None;
-    }
-    let call = trace_root(view, call_inst)?;
-    let fp = to_idx(call.2);
-    if view.op(fp) == Op::FuncAddr {
-        let r = RefId(*view.data.get(fp)?);
-        if !is_valid_func_ref(view, r) {
-            return None;
-        }
-        out_callees.push(r);
-        return Some(call.1);
-    }
-    let scratch = Erased::new(alloc);
-    let grant = scratch.handle();
-    let index = TraceIndex::new(view, &[call], max_targets, alloc, grant)?;
-    out_callees.extend_from_slice(index.targets(call.2)?);
-    (!out_callees.is_empty()).then_some(call.1)
 }
 
 fn trace_root(view: &View<'_>, ci: usize) -> Option<(u32, SigId, u32)> {
@@ -363,12 +330,13 @@ impl<'s> TraceIndex<'s> {
         cap: usize,
         alloc: A,
         grant: Alloc<'s>,
-    ) -> Option<Self> {
+    ) -> Result<Self, SimplifyError> {
+        let invalid = || SimplifyError::Refused { inst: 0, what: "invalid defunc trace graph" };
         let mut node = scratch_vec(0, grant);
         let mut ranges = scratch_vec(0, grant);
         let mut refs = scratch_vec(0, grant);
         if calls.is_empty() {
-            return Some(Self { node, ranges, refs });
+            return Ok(Self { node, ranges, refs });
         }
         node = guard_filled(view.len(), NONE, grant);
         let mut values = scratch_vec(0, grant);
@@ -384,23 +352,34 @@ impl<'s> TraceIndex<'s> {
             Some(*id)
         };
         for &(_, _, fp) in calls {
-            intern(fp, &mut values)?;
+            intern(fp, &mut values).ok_or_else(invalid)?;
         }
         offsets.push(0);
         let mut i = 0;
         while i < values.len() {
-            let v = *values.get(i)?;
+            let v = *values.get(i).ok_or_else(invalid)?;
+            let op = view.op(to_idx(v));
+            if op == Op::Param && incoming_index.is_none()
+                && view.block_starts.get(1).is_some_and(|&start| v >= start)
+            {
+                let all = guard_filled(view.blocks(), true, grant);
+                let choices = guard_filled(view.len(), NONE, grant);
+                incoming_index = Some(incoming(view, &all, &choices, grant)?);
+            }
             let start = edges.len();
-            if trace_inputs(view, v, &mut incoming_index, &mut edges, alloc).is_none()
-                || edges.get(start..)?.iter().any(|&child| to_idx(child) >= view.len())
+            if trace_inputs(view, v, op, incoming_index.as_ref(), &mut edges).is_none()
+                || edges.get(start..).ok_or_else(invalid)?.iter().any(|&child| to_idx(child) >= view.len())
             {
                 // A childless non-FuncAddr node invalidates every dependent proof.
                 edges.truncate(start);
             }
-            for child in edges.get_mut(start..)? {
-                *child = intern(*child, &mut values)?;
+            for child in edges.get_mut(start..).ok_or_else(invalid)? {
+                *child = intern(*child, &mut values).ok_or_else(invalid)?;
             }
-            offsets.push(u32::try_from(edges.len()).ok()?);
+            let Ok(end) = u32::try_from(edges.len()) else {
+                return Err(SimplifyError::Refused { inst: to_idx(v), what: "defunc trace exceeds u32 edge limit" });
+            };
+            offsets.push(end);
             i += 1;
         }
 
@@ -417,15 +396,15 @@ impl<'s> TraceIndex<'s> {
             let members = order.component(k);
             let stamp = u32_of(k);
             for &id in members {
-                *component.get_mut(to_idx(id))? = stamp;
+                *component.get_mut(to_idx(id)).ok_or_else(invalid)? = stamp;
             }
             // Freeze chains and single-predecessor parameters share their
             // child's slice, including a failed or over-cap proof.
             if let &[id] = members {
                 let n = to_idx(id);
-                if let &[child] = children(n)? {
-                    let targets = ranges.get(to_idx(child))?.clone();
-                    *ranges.get_mut(n)? = targets;
+                if let &[child] = children(n).ok_or_else(invalid)? {
+                    let targets = ranges.get(to_idx(child)).ok_or_else(invalid)?.clone();
+                    *ranges.get_mut(n).ok_or_else(invalid)? = targets;
                     continue;
                 }
             }
@@ -433,8 +412,8 @@ impl<'s> TraceIndex<'s> {
             let mut closed = true;
             'members: for &id in members {
                 let n = to_idx(id);
-                let vi = to_idx(*values.get(n)?);
-                let inputs = children(n)?;
+                let vi = to_idx(*values.get(n).ok_or_else(invalid)?);
+                let inputs = children(n).ok_or_else(invalid)?;
                 if inputs.is_empty() {
                     let r = RefId(at(view.data, vi, NONE));
                     if view.op(vi) != Op::FuncAddr || !is_valid_func_ref(view, r) {
@@ -446,17 +425,17 @@ impl<'s> TraceIndex<'s> {
                 }
                 for &input in inputs {
                     let child = to_idx(input);
-                    if *component.get(child)? == stamp {
+                    if *component.get(child).ok_or_else(invalid)? == stamp {
                         continue;
                     }
-                    let targets = ranges.get(child)?.clone();
+                    let targets = ranges.get(child).ok_or_else(invalid)?.clone();
                     if targets.is_empty() {
                         closed = false;
                         break 'members;
                     }
                     for pos in targets {
-                        let r = *refs.get(pos)?;
-                        let mark = seen.get_mut(r.index())?;
+                        let r = *refs.get(pos).ok_or_else(invalid)?;
+                        let mark = seen.get_mut(r.index()).ok_or_else(invalid)?;
                         if *mark != stamp {
                             if refs.len() - base == cap {
                                 closed = false;
@@ -471,24 +450,23 @@ impl<'s> TraceIndex<'s> {
             if !closed {
                 refs.truncate(base);
             }
-            refs.get_mut(base..)?.sort_unstable();
+            refs.get_mut(base..).ok_or_else(invalid)?.sort_unstable();
             for &id in members {
-                *ranges.get_mut(to_idx(id))? = base..refs.len();
+                *ranges.get_mut(to_idx(id)).ok_or_else(invalid)? = base..refs.len();
             }
         }
-        Some(Self { node, ranges, refs })
+        Ok(Self { node, ranges, refs })
     }
 }
 
-fn trace_inputs<A: Allocator + Copy>(
+fn trace_inputs(
     view: &View<'_>,
     v: u32,
-    incoming_index: &mut Option<Incoming<A>>,
+    op: Op,
+    incoming_index: Option<&Incoming<'_>>,
     edges: &mut GuardedVec<'_, u32>,
-    alloc: A,
 ) -> Option<()> {
     let vi = to_idx(v);
-    let op = view.op(vi);
     if op == Op::Freeze {
         edges.push(*view.data.get(vi)?);
     } else if op == Op::Select {
@@ -501,13 +479,7 @@ fn trace_inputs<A: Allocator + Copy>(
             return None;
         }
         let ordinal = vi.checked_sub(to_idx(*view.block_starts.get(block)?))?;
-        let incoming = incoming_index.get_or_insert_with(|| {
-            let scratch = Erased::new(alloc);
-            let grant = scratch.handle();
-            let all = guard_filled(view.blocks(), true, grant);
-            let choices = guard_filled(view.len(), NONE, grant);
-            incoming(view, &all, &choices, &alloc)
-        });
+        let incoming = incoming_index?;
         if !*incoming.targets_only.get(block)? {
             return None;
         }
@@ -625,7 +597,7 @@ fn emit_batch<A: Allocator + Copy>(
     let scratch = Erased::new(alloc);
     let grant = scratch.handle();
     let mut val_map = guard_filled(view.len(), NONE, grant);
-    let mut fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
+    let mut fixups: GuardedVec<'_, ValFixup> = scratch_vec(0, grant);
 
     let push_inst = |f: &mut Func<A>, op: Op, fl: Flags, ty: Ty, data: u32, loc: u32| -> u32 {
         let idx = u32_of(f.ops.len());
@@ -987,7 +959,7 @@ mod tests {
                 eval::run_calls_in(opt.view(), CALLER_ID, &[Val::Int(xv)], FUEL, &prog, alloc)
                     .unwrap();
             assert_eq!(before, after);
-            assert_eq!(after, Outcome::<TestHeap>::Returned(vals![Val::Int(xv * 3 + 7)]));
+            assert_eq!(after, Outcome::<TestHeap>::Returned([Val::Int(xv * 3 + 7)].to_vec_in(blaze_own::testing::TestHeap)));
         }
     }
 
@@ -1156,7 +1128,7 @@ mod tests {
                 alloc,
             )
             .unwrap();
-            assert_eq!(res, Outcome::<TestHeap>::Returned(vals![Val::Int(expected)]));
+            assert_eq!(res, Outcome::<TestHeap>::Returned([Val::Int(expected)].to_vec_in(blaze_own::testing::TestHeap)));
         }
         // Out-of-range tag `3` MUST trap deterministically with `DEFUNC_INVALID_TAG_TRAP`.
         let trapped = eval::run_calls_in(
@@ -1183,11 +1155,11 @@ mod tests {
         let dup = dispatch(&[r0, r0, r1], ClosedDefault::Trap);
         assert_eq!(count_op(dup.view(), Op::Call), 2);
         for (t, expected) in [(0, 107), (1, 107), (2, 207)] {
-            assert_eq!(run(&dup, t), Outcome::Returned(vals![Val::Int(expected)]));
+            assert_eq!(run(&dup, t), Outcome::Returned([Val::Int(expected)].to_vec_in(blaze_own::testing::TestHeap)));
         }
         assert_eq!(run(&dup, 3), trapped);
         let last = dispatch(&[r0, r1, r0], ClosedDefault::LastCandidate);
-        assert_eq!(run(&last, 2), Outcome::Returned(vals![Val::Int(107)]));
+        assert_eq!(run(&last, 2), Outcome::Returned([Val::Int(107)].to_vec_in(blaze_own::testing::TestHeap)));
         let single = dispatch(&[r0, r0], ClosedDefault::Trap);
         assert_eq!(run(&single, 2), trapped);
         let fallback = dispatch(&[r0], ClosedDefault::ColdIndirectFallback);
@@ -1196,7 +1168,7 @@ mod tests {
 
         // i8 can encode exactly 256 distinct tag indices, even with a single unique arm.
         let full = dispatch(&[r0; 256], ClosedDefault::Trap);
-        assert_eq!(run(&full, 255), Outcome::Returned(vals![Val::Int(107)]));
+        assert_eq!(run(&full, 255), Outcome::Returned([Val::Int(107)].to_vec_in(blaze_own::testing::TestHeap)));
         let refused = dispatch(&[r0; 257], ClosedDefault::Trap);
         assert_eq!(count_op(refused.view(), Op::CallIndirect), 1);
         assert_eq!(count_op(refused.view(), Op::Switch), 0);
@@ -1307,7 +1279,7 @@ mod tests {
         for func in [&orig, &opt, &fallback] {
             let out = eval::run_calls_in(func.view(), CALLER_ID, &[Val::Int(7)], FUEL, &prog, alloc)
                 .unwrap();
-            assert_eq!(out, Outcome::<TestHeap>::Returned(vals![Val::Int(207)]));
+            assert_eq!(out, Outcome::<TestHeap>::Returned([Val::Int(207)].to_vec_in(blaze_own::testing::TestHeap)));
         }
     }
 

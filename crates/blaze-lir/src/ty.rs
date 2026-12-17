@@ -571,9 +571,9 @@ impl Ty {
 
 // Scalar formats and copy widths must agree with the encoded lane width.
 const _: () = {
-    let mut i = 0;
-    while i < Scalar::ALL.len() {
-        let scalar = Scalar::ALL[i];
+    let mut scalars: &[Scalar] = &Scalar::ALL;
+    while let [scalar, rest @ ..] = scalars {
+        let scalar = *scalar;
         if let Some(format) = scalar.float_format() {
             assert!(1 + format.exp_bits + format.frac_bits == format.bits);
             assert!(format.bits == scalar.bits(64));
@@ -582,7 +582,7 @@ const _: () = {
             let [a, b, c, d] = scalar.bits(64).to_le_bytes();
             assert!(bytes * 8 == i64::from_le_bytes([a, b, c, d, 0, 0, 0, 0]));
         }
-        i += 1;
+        scalars = rest;
     }
 };
 
@@ -675,12 +675,12 @@ mod tests {
         assert!(valid_count > 32_768);
         assert!(addr_spaced_count >= 5, "expected all 5 non-generic address spaces across ptr forms");
         // Non-pointer with address-space bits must be rejected.
-        assert!(!Ty((Scalar::I32 as u16) | (1 << 10)).is_valid());
+        assert!(!Ty(Scalar::I32.to_bits() | (1 << 10)).is_valid());
         // Reserved bits 13..15 must be rejected for non-compounds.
-        assert!(!Ty((Scalar::Ptr as u16) | (1 << 13)).is_valid());
+        assert!(!Ty(Scalar::Ptr.to_bits() | (1 << 13)).is_valid());
         // Unknown AddrSpace values 6 and 7 must be rejected.
-        assert!(!Ty((Scalar::Ptr as u16) | (6 << 10)).is_valid());
-        assert!(!Ty((Scalar::Ptr as u16) | (7 << 10)).is_valid());
+        assert!(!Ty(Scalar::Ptr.to_bits() | (6 << 10)).is_valid());
+        assert!(!Ty(Scalar::Ptr.to_bits() | (7 << 10)).is_valid());
         // Opaque handles are scalar-only and have 0 const words.
         for h in [Scalar::Tex2d, Scalar::Sampler, Scalar::Tlas] {
             let t = Ty::scalar(h);

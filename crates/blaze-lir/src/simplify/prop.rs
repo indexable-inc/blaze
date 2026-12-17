@@ -113,7 +113,7 @@ fn propagate_inner<A: Allocator + Copy>(
     let Ok(_) = core::alloc::Layout::array::<Option<u128>>(len) else { return Err(invalid()) };
     let mut jump = scratch_filled(len, NONE, wave_alloc);
     let reached = reachable(&view, &jump, wave_alloc);
-    let into = incoming(&view, &reached, &jump, &alloc);
+    let into = incoming(&view, &reached, &jump, wave_alloc)?;
 
     // Single pass over reached blocks: build CSR def-use edges for values that can ever gain a
     // fact, initialize each eligible block parameter's meet, and seed the worklist.
@@ -506,7 +506,7 @@ impl Facts<'_, '_> {
     /// Alias classes only merge and constants never change. A matched prefix
     /// therefore stays matched, even if its representative becomes a self edge.
     /// Retry only the first conflicting argument on each wake.
-    fn param<A: Allocator>(&self, param: usize, meet: &mut ParamMeet, into: &Incoming<A>) -> Fact {
+    fn param(&self, param: usize, meet: &mut ParamMeet, into: &Incoming<'_>) -> Fact {
         let block = to_idx(meet.block);
         let Some(&start) = self.view.block_starts.get(block) else { return Fact::None };
         let Some(k) = param.checked_sub(to_idx(start)) else { return Fact::None };
@@ -855,9 +855,9 @@ impl Users<'_> {
     }
 }
 
-fn drain_worklist<A: Allocator + Copy>(
+fn drain_worklist(
     view: &View<'_>,
-    into: &Incoming<A>,
+    into: &Incoming<'_>,
     facts: &mut Facts<'_, '_>,
     users: &mut Users<'_>,
     any_stands: &mut bool,

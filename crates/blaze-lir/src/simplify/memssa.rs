@@ -1636,7 +1636,7 @@ fn clear_partition(writes: &mut blaze_own::cap::Vec<ActiveWrite>, target: Partit
     let mut i = 0;
     while i < writes.len() {
         if writes.get(i).is_some_and(|w| w.partition == target) {
-            writes.remove_swap(i);
+            let _ = writes.remove_swap(i);
         } else {
             i = i.saturating_add(1);
         }
@@ -1677,7 +1677,7 @@ fn clobber_slot_range(
         if w.partition == Partition::NonEscapingSlot(slot)
             && ranges_overlap(w.off, w.len, off, len)
         {
-            writes.remove_swap(i);
+            let _ = writes.remove_swap(i);
             if let (WriteValue::MemsetByte(b), Some(w_end)) = (w.value, w.off.checked_add(w.len)) {
                 if let Some(left_len) = off.checked_sub(w.off)
                     .filter(|&n| n > 0 && split_count < split_add.len())
@@ -1752,7 +1752,7 @@ fn clobber_heap_by_loc<A: Allocator + Copy>(
                 base_obj: w.base_obj,
             };
             if !alias.no_alias(w_loc, loc) {
-                writes.remove_swap(i);
+                let _ = writes.remove_swap(i);
                 continue;
             }
         }
@@ -1774,7 +1774,7 @@ fn clobber_heap_by_base<A: Allocator + Copy>(
             break;
         };
         if w.partition == Partition::Heap && alias.may_alias_bases(w.base_obj, dst_base) {
-            writes.remove_swap(i);
+            let _ = writes.remove_swap(i);
             continue;
         }
         i = i.saturating_add(1);
@@ -1795,7 +1795,7 @@ fn clobber_heap_across_opaque_call<A: Allocator + Copy>(
             break;
         };
         if w.partition == Partition::Heap && !alias.is_protected_non_escaping_base(w.base_obj) {
-            writes.remove_swap(i);
+            let _ = writes.remove_swap(i);
             continue;
         }
         i = i.saturating_add(1);
@@ -1806,7 +1806,7 @@ fn clobber_heap_across_opaque_call<A: Allocator + Copy>(
 fn push_active_write(writes: &mut blaze_own::cap::Vec<ActiveWrite>, w: ActiveWrite) using alloc: blaze_own::Alloc<'_>
 {
     if writes.len() >= MAX_ACTIVE_WRITES {
-        writes.remove_swap(0);
+        let _ = writes.remove_swap(0);
     }
     writes.push(w);
 }
@@ -3025,7 +3025,7 @@ fn clear_killed_partition(killed: &mut blaze_own::cap::Vec<KilledInterval>, targ
     let mut i = 0;
     while i < killed.len() {
         if killed.get(i).is_some_and(|k| k.partition == target) {
-            killed.remove_swap(i);
+            let _ = killed.remove_swap(i);
         } else {
             i = i.saturating_add(1);
         }
@@ -3062,7 +3062,7 @@ fn expose_slot_read(
         if k.partition == Partition::NonEscapingSlot(slot)
             && ranges_overlap(k.off, k.len, r_lo, r_len)
         {
-            killed.remove_swap(i);
+            let _ = killed.remove_swap(i);
             if let Some(k_hi) = k.off.checked_add(k.len) {
                 if let Some(l_len) = r_lo.checked_sub(k.off)
                     .filter(|&n| n > 0 && extra_n < extras.len())
@@ -5091,7 +5091,7 @@ impl<A: Allocator + Copy> AlignAttrs<A> {
         // Reverse insertion preserves the first matching row for duplicate records.
         for (row, rec) in func.mem_attrs.iter().enumerate().rev() {
             if rec.range == 0 && rec.pointee_align == 0 && rec.bits == 0 {
-                words.insert((rec.align, rec.src_align), to_u32(row).saturating_add(1));
+                let _ = words.insert((rec.align, rec.src_align), to_u32(row).saturating_add(1));
             }
         }
         Self { words }
@@ -5107,7 +5107,7 @@ impl<A: Allocator + Copy> AlignAttrs<A> {
         }
         func.mem_attrs.push(MemAttrsRec { range: 0, align, src_align, pointee_align: 0, bits: 0 });
         let word = to_u32(func.mem_attrs.len());
-        self.words.insert(key, word);
+        let _ = self.words.insert(key, word);
         word
     }
 }

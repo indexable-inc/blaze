@@ -27,7 +27,7 @@
 use core::alloc::Allocator;
 
 use blaze_hash::{FixedState, Map, MapOpts, Set, SetOpts};
-use blaze_own::{Alloc, BrandedAlloc, LinearGuard, Vec};
+use blaze_own::{Alloc, BrandedAlloc, LinearGuard};
 
 use super::{
     scratch_filled, scratch_vec,
@@ -1181,33 +1181,11 @@ pub(crate) struct AssumeRel {
 /// Unpacks relational [`AssumeRel`] facts from a boolean SSA condition `cond_val` known to be
 /// `expect_true` (unpacking up to 8 `Op::And` conjuncts when `expect_true`, or `Op::Or`
 /// disjuncts when `!expect_true`).
-pub(crate) fn extract_assume_rels<A: Allocator + Copy>(
-    view: &View<'_>,
-    cond_val: u32,
-    expect_true: bool,
-    out: &mut Vec<AssumeRel, A>,
-) {
-    extract_rels(view, cond_val, expect_true, out, |dst, rel| dst.push(rel));
-}
-
 pub(super) fn extract_scratch_rels(
     view: &View<'_>,
     cond_val: u32,
     expect_true: bool,
     out: &mut GuardedVec<'_, AssumeRel>,
-) {
-    let scratch = out.1;
-    extract_rels(view, cond_val, expect_true, &mut **out, |dst, rel| {
-        with alloc = scratch { dst.push(rel) };
-    });
-}
-
-fn extract_rels<#[blaze::linear] V: core::ops::Deref<Target = [AssumeRel]>>(
-    view: &View<'_>,
-    cond_val: u32,
-    expect_true: bool,
-    out: &mut V,
-    mut push: impl FnMut(&mut V, AssumeRel),
 ) {
     let mut work = [(NONE, true); 8];
     let mut sp = 1usize;
@@ -1257,7 +1235,7 @@ fn extract_rels<#[blaze::linear] V: core::ops::Deref<Target = [AssumeRel]>>(
                 let cond = if eff_true { ic } else { ic.invert() };
                 let rel = AssumeRel { cond, a, b };
                 if !out.iter().any(|&x| x == rel) {
-                    push(out, rel);
+                    out.push(rel);
                 }
             }
         }
@@ -1266,13 +1244,13 @@ fn extract_rels<#[blaze::linear] V: core::ops::Deref<Target = [AssumeRel]>>(
 
 /// Collects relational facts from `Op::Assume` instructions along the dominator chain ending at
 /// `preheader` (bounded walk, unpacking up to 8 `Op::And` conjuncts per assume).
-pub(crate) fn collect_dominating_assumes<A: Allocator + Copy>(
+pub(super) fn collect_dominating_assumes<'a, A: Allocator + Copy>(
     view: &View<'_>,
     cfg: &CfgAnalysis<A>,
     preheader: u32,
-    alloc: A,
-) -> Vec<AssumeRel, A> {
-    let mut out: Vec<AssumeRel, A> = Vec::new_in(alloc);
+    alloc: Alloc<'a>,
+) -> GuardedVec<'a, AssumeRel> {
+    let mut out = scratch_vec(0, alloc);
     let mut cur = preheader;
     for _ in 0..64 {
         if to_idx(cur) >= view.blocks() {
@@ -1283,7 +1261,7 @@ pub(crate) fn collect_dominating_assumes<A: Allocator + Copy>(
                 continue;
             }
             let cond_val = at(view.data, inst);
-            extract_assume_rels(view, cond_val, true, &mut out);
+            extract_scratch_rels(view, cond_val, true, &mut out);
             if out.len() == MAX_ASSUMPTION_FACTS {
                 return out;
             }
@@ -1702,7 +1680,7 @@ fn find_version_plan<'a, A: Allocator + Copy>(
 
         // Collect dominating `Op::Assume` relations at `outer.preheader` once for this nest.
         let preheader_blk = Block(outer.preheader);
-        let preheader_assumes = collect_dominating_assumes(view, &cfg.graph, outer.preheader, alloc);
+        let preheader_assumes = collect_dominating_assumes(view, &cfg.graph, outer.preheader, wave_alloc);
 
         // Scan every block in `outer.loop_blocks` for hoistable bounds-check branches.
         let mut checks = scratch_vec(0, wave_alloc);
@@ -2135,7 +2113,7 @@ fn emit_redirected_br_preheader<A: Allocator>(
     val_map: &[u32],
     blk_map_outside: &[u32],
     func: &mut Func<A>,
-    fixups: &mut Vec<ValFixup, A>,
+    fixups: &mut crate::GuardedVec<'_, ValFixup>,
 ) {
     let src = to_idx(at(view.data, term));
     let cond_old = at(view.extra, src);
@@ -2189,7 +2167,7 @@ fn emit_pre_jump<A: Allocator>(
     pre_args: &[u32],
     val_map_out: &[u32],
     loc: u32,
-    fixups: &mut Vec<ValFixup, A>,
+    fixups: &mut crate::GuardedVec<'_, ValFixup>,
 ) {
     let dst = to_u32(func.extra.len());
     func.extra.push(target);
@@ -2282,9 +2260,9 @@ fn version_loop_without_bounds_checks<A: Allocator + Copy>(
     let mut val_map_fast = scratch_filled(len, NONE, wave_alloc);
     let mut val_map_slow = scratch_filled(len, NONE, wave_alloc);
 
-    let mut fixups_out: Vec<ValFixup, A> = Vec::new_in(alloc);
-    let mut fixups_fast: Vec<ValFixup, A> = Vec::new_in(alloc);
-    let mut fixups_slow: Vec<ValFixup, A> = Vec::new_in(alloc);
+    let mut fixups_out: crate::GuardedVec<'_, ValFixup> = crate::scratch_vec(0, wave_alloc);
+    let mut fixups_fast: crate::GuardedVec<'_, ValFixup> = crate::scratch_vec(0, wave_alloc);
+    let mut fixups_slow: crate::GuardedVec<'_, ValFixup> = crate::scratch_vec(0, wave_alloc);
 
     let pre_term = v.terminator(Block(plan.preheader));
     let pre_loc = at(v.locs, pre_term);

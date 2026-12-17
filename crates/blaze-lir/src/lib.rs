@@ -166,15 +166,6 @@ impl<T> Drop for GuardedVec<'_, T> {
     }
 }
 
-/// A test's expected returned values in the test heap: `vals![a, b]` is `[a, b]` as the
-/// `Vec<Val, TestHeap>` an `Outcome::Returned` of a run in `TestHeap` holds.
-#[cfg(test)]
-macro_rules! vals {
-    ($($value:expr),* $(,)?) => {
-        [$($value),*].to_vec_in(blaze_own::testing::TestHeap)
-    };
-}
-
 /// LIR's integer arithmetic, one home: what the evaluator runs and the simplify stage folds by.
 mod arith;
 /// Bodies by identity and what a direct call reaches: the evaluator's and the inliner's seam.

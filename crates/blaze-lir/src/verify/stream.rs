@@ -804,7 +804,7 @@ mod tests {
         ];
         for &(op, data, words, valid) in cases {
             let mut tables = LirTables::new_in(Head { ptr_bits: 64, sig: 0, attrs: 0 }, Global);
-            tables.sigs.push(SigRec { conv: Conv::C as u8, ..SigRec::default() });
+            tables.sigs.push(SigRec { conv: Conv::C.to_byte(), ..SigRec::default() });
             let view = tables.view();
             let mut verifier = StreamVerifier::new(Global);
             let entry = verifier.create_block(BlockKind::Normal);
@@ -829,13 +829,13 @@ mod tests {
         let ops: &[(Op, Ty, Flags, &[u32])] = &[
             (Op::AtomicLoad, Ty::I64, relaxed, &[]),
             (Op::AtomicStore, Ty::NONE, relaxed, &[1, 0]),
-            (Op::AtomicRmw, Ty::I64, relaxed, &[AtomicRmw::Add as u32, 0, 1]),
+            (Op::AtomicRmw, Ty::I64, relaxed, &[AtomicRmw::Add.to_word(), 0, 1]),
             (Op::Cmpxchg, pair, relaxed.with_failure(Ordering::Relaxed), &[0, 1, 1]),
         ];
         for &(op, ty, flags, words) in ops {
             for (size, align, valid) in [(4, 3, false), (8, 2, false), (8, 3, true)] {
                 let mut tables = LirTables::new_in(Head { ptr_bits: 64, sig: 0, attrs: 0 }, Global);
-                tables.sigs.push(SigRec { conv: Conv::C as u8, ..SigRec::default() });
+                tables.sigs.push(SigRec { conv: Conv::C.to_byte(), ..SigRec::default() });
                 tables.slots.push(SlotRec { size, align, ..SlotRec::default() });
                 tables.compounds.push(CompoundRec { first: 0, len: 2 });
                 tables.compound_tys.extend_from_slice(&[Ty::I64.0, Ty::I1.0]);
@@ -861,11 +861,11 @@ mod tests {
     fn stream_rejects_reference_changes_during_and_after_calls() {
         for temporary in [true, false] {
             let mut tables = LirTables::new_in(Head { ptr_bits: 64, sig: 0, attrs: 0 }, Global);
-            tables.sigs.push(SigRec { conv: Conv::C as u8, ..SigRec::default() });
+            tables.sigs.push(SigRec { conv: Conv::C.to_byte(), ..SigRec::default() });
             let mut verifier = StreamVerifier::new(Global);
             let entry = verifier.create_block(BlockKind::Normal);
             verifier.begin_block(entry, &tables.view());
-            tables.refs.push(RefRec { place: 0, kind: RefKind::Func as u32 });
+            tables.refs.push(RefRec { place: 0, kind: RefKind::Func.to_word() });
             verifier.push_op(
                 Value(0), Op::Call, Flags::NONE, Ty::NONE, 0, &[0, 0, 0], 0, 0, &tables.view(),
             );
@@ -880,7 +880,7 @@ mod tests {
             let ret = Value(verifier.value_count());
             verifier.push_op(ret, Op::Return, Flags::NONE, Ty::NONE, 0, &[0], 0, 0, &tables.view());
             if !temporary {
-                tables.refs[0].kind = RefKind::Static as u32;
+                tables.refs[0].kind = RefKind::Static.to_word();
             }
             assert_eq!(
                 verifier.finish(&tables.view()).unwrap_err().rule,
@@ -893,10 +893,10 @@ mod tests {
     fn stream_rejects_temporary_callee_edits() {
         for edit_row in [false, true] {
             let mut tables = LirTables::new_in(Head { ptr_bits: 64, sig: 0, attrs: 0 }, Global);
-            tables.sigs.push(SigRec { conv: Conv::C as u8, ..SigRec::default() });
-            tables.sigs.push(SigRec { conv: Conv::C as u8, params: 1, ..SigRec::default() });
+            tables.sigs.push(SigRec { conv: Conv::C.to_byte(), ..SigRec::default() });
+            tables.sigs.push(SigRec { conv: Conv::C.to_byte(), params: 1, ..SigRec::default() });
             tables.sig_params.push(ParamRec { ty: Ty::I32.0, ..ParamRec::default() });
-            tables.refs.push(RefRec { place: 0, kind: RefKind::Func as u32 });
+            tables.refs.push(RefRec { place: 0, kind: RefKind::Func.to_word() });
             let mut verifier = StreamVerifier::new(Global);
             let entry = verifier.create_block(BlockKind::Normal);
             verifier.begin_block(entry, &tables.view());
@@ -920,12 +920,12 @@ mod tests {
         for intrinsic in [false, true] {
             for temporary in [false, true] {
                 let mut tables = LirTables::new_in(Head { ptr_bits: 64, sig: 0, attrs: 0 }, Global);
-                tables.sigs.push(SigRec { conv: Conv::C as u8, ..SigRec::default() });
+                tables.sigs.push(SigRec { conv: Conv::C.to_byte(), ..SigRec::default() });
                 tables.intrinsics.push(IntrinsicRec { name_len: 1, ..IntrinsicRec::default() });
                 tables.names.push(b'x');
                 tables.asms.push(AsmRec { operands_len: 1, ..AsmRec::default() });
                 tables.asm_operands.push(AsmOperandRec {
-                    kind: AsmOperandKind::Out as u8, ..AsmOperandRec::default()
+                    kind: AsmOperandKind::Out.to_byte(), ..AsmOperandRec::default()
                 });
                 let mut verifier = StreamVerifier::new(Global);
                 let entry = verifier.create_block(BlockKind::Normal);
@@ -939,7 +939,7 @@ mod tests {
                     if intrinsic {
                         tables.intrinsics[0].name_len = 0;
                     } else {
-                        tables.asm_operands[0].kind = AsmOperandKind::LateOut as u8;
+                        tables.asm_operands[0].kind = AsmOperandKind::LateOut.to_byte();
                     }
                 };
                 if temporary {
@@ -948,7 +948,7 @@ mod tests {
                 verifier.push_op(Value(0), op, Flags::NONE, ty, 0, &[0, 0], 0, 0, &tables.view());
                 assert_eq!(verifier.is_valid(), !temporary);
                 tables.intrinsics[0].name_len = 1;
-                tables.asm_operands[0].kind = AsmOperandKind::Out as u8;
+                tables.asm_operands[0].kind = AsmOperandKind::Out.to_byte();
                 verifier.push_op(
                     Value(1), Op::Return, Flags::NONE, Ty::NONE, 0, &[0], 0, 0, &tables.view(),
                 );
@@ -965,7 +965,7 @@ mod tests {
     fn stream_rejects_signature_changes_after_checking_instructions() {
         for change_conv in [true, false] {
             let mut tables = LirTables::new_in(Head { ptr_bits: 64, sig: 0, attrs: 0 }, Global);
-            tables.sigs.push(SigRec { conv: Conv::C as u8, params: 1, ..SigRec::default() });
+            tables.sigs.push(SigRec { conv: Conv::C.to_byte(), params: 1, ..SigRec::default() });
             tables.sig_params.push(ParamRec { ty: Ty::I32.0, ..ParamRec::default() });
             let mut verifier = StreamVerifier::new(Global);
             let entry = verifier.create_block(BlockKind::Normal);
@@ -975,7 +975,7 @@ mod tests {
             verifier.push_op(Value(1), Op::Return, Flags::NONE, Ty::NONE, 0, &[0], 0, 0, &view);
             assert!(verifier.is_valid());
             if change_conv {
-                tables.sigs[0].conv = Conv::GpuKernel as u8;
+                tables.sigs[0].conv = Conv::GpuKernel.to_byte();
             } else {
                 tables.sig_params[0].ty = Ty::I64.0;
             }
@@ -988,7 +988,7 @@ mod tests {
 
     fn branch(operand: Value, result_ty: Ty, parameter_ty: Ty, parameter_data: u32) -> Result {
         let mut tables = LirTables::new_in(Head { ptr_bits: 64, sig: 0, attrs: 0 }, Global);
-        tables.sigs.push(SigRec { conv: Conv::C as u8, ..SigRec::default() });
+        tables.sigs.push(SigRec { conv: Conv::C.to_byte(), ..SigRec::default() });
         let tables = tables.view();
         let mut verifier = StreamVerifier::new(Global);
         let entry = verifier.create_block(BlockKind::Normal);

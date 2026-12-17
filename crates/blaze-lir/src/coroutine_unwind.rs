@@ -34,7 +34,7 @@ use blaze_own::{Alloc, cap};
 use crate::{guard_vec, GuardedVec};
 use core::alloc::Allocator;
 
-use super::{CoroutineError, DIRECT, Emit, PANICKED, Plant, REMADE, Shape, Split, filled, split_planted_with};
+use super::{CoroutineError, DIRECT, Emit, PANICKED, Plant, REMADE, Shape, Split, try_filled, split_planted_with};
 use crate::{Block, Op, Ty, View, func::BlockKind, func::NONE};
 
 /// The two finished tags `poll` may go to a block of [`Panics`] on, by rising tag.
@@ -92,7 +92,7 @@ pub(super) fn unwinds<'s>(
 ) -> Result<Unwinds<'s>, CoroutineError> {
     let blocks = view.blocks();
     let mut landings = guard_vec(cap::Vec::new(), alloc);
-    let mut invoked = filled(blocks, NONE, alloc);
+    let mut invoked = try_filled(blocks, NONE, alloc)?;
     for b in 0..blocks {
         let at = view.terminator(Block(super::index_word(b)?));
         let op = view.op(at);
@@ -100,8 +100,8 @@ pub(super) fn unwinds<'s>(
             continue;
         }
         let mut o = view.operands(at);
-        o.word();
-        o.sig();
+        let _ = o.word();
+        let _ = o.sig();
         let (normal, unwind) = (o.block(), o.block());
         if view.block_kind(unwind) == BlockKind::Catch {
             return Err(CoroutineError::Refused {
@@ -112,7 +112,7 @@ pub(super) fn unwinds<'s>(
         }
         *defined_in.get_mut(at).ok_or(CoroutineError::TooLarge)? = normal.0;
         *invoked.get_mut(normal.index()).ok_or(CoroutineError::TooLarge)? = super::index_word(at)?;
-        landings.push(unwind.0);
+        landings.try_push(unwind.0).map_err(|e| CoroutineError::Allocation(e.why))?;
     }
     landings.sort_unstable();
     landings.dedup();
@@ -166,13 +166,13 @@ impl<A: Allocator> Emit<'_, '_, '_, A> {
         if Ty(*view.tys.get(invoke).ok_or(CoroutineError::TooLarge)?) == Ty::I1 {
             // `zext`'s one operand is its `data` word.
             let byte = self.push(Op::Zext, Ty::I8, &[super::index_word(invoke)?], loc)?;
-            self.fixups.push((byte, true));
-            self.push(Op::Store, Ty::NONE, &[byte, state, home], loc)?;
+            self.fixups.try_push((byte, true)).map_err(|e| CoroutineError::Allocation(e.why))?;
+            let _ = self.push(Op::Store, Ty::NONE, &[byte, state, home], loc)?;
         } else {
             // `store`'s first operand is the first word it puts in `extra`.
             let first = super::index_word(self.func.extra.len())?;
-            self.push(Op::Store, Ty::NONE, &[super::index_word(invoke)?, state, home], loc)?;
-            self.fixups.push((first, false));
+            let _ = self.push(Op::Store, Ty::NONE, &[super::index_word(invoke)?, state, home], loc)?;
+            self.fixups.try_push((first, false)).map_err(|e| CoroutineError::Allocation(e.why))?;
         }
         Ok(())
     }

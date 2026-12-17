@@ -32,7 +32,6 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::Vec;
 
 use super::{
     decode::{BoolMode, IntMode::Narrow, const_i64},
@@ -162,7 +161,7 @@ fn push_load_emit<A: Allocator>(
     ptr: EmitVal,
     off: i32,
     attr: u32,
-    fixups: &mut Vec<ValFixup, A>,
+    fixups: &mut crate::GuardedVec<'_, ValFixup>,
 ) -> u32 {
     let idx = to_u32(func.extra.len());
     push_emit_val(func, ptr, fixups);
@@ -816,7 +815,7 @@ fn emit_offset_base<A: Allocator>(
     func: &mut Func<A>,
     base: EmitVal,
     off: i32,
-    fixups: &mut Vec<ValFixup, A>,
+    fixups: &mut crate::GuardedVec<'_, ValFixup>,
 ) -> EmitVal {
     if off == 0 {
         base
@@ -860,7 +859,7 @@ struct VectorExit<'a> {
 
 fn emit_tail_jump<A: Allocator>(
     func: &mut Func<A>,
-    fixups: &mut Vec<ValFixup, A>,
+    fixups: &mut crate::GuardedVec<'_, ValFixup>,
     exit: &VectorExit<'_>,
     mut iv_done: u32,
     mut acc_done: u32,
@@ -1308,7 +1307,7 @@ fn apply_lut_plan<A: Allocator + Copy>(
     };
 
     let mut val_map = super::scratch_filled(len, NONE, wave_alloc);
-    let mut fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
+    let mut fixups: crate::GuardedVec<'_, ValFixup> = crate::scratch_vec(0, wave_alloc);
 
     for b in 0..blocks {
         let b_u32 = to_u32(b);
@@ -1949,7 +1948,7 @@ fn apply_dotprod_plan<A: Allocator + Copy>(
     let dot_id = ensure_intrinsic(&mut func, dot_name, &[v4i32, v16i8, v16i8], v4i32);
 
     let mut val_map = super::scratch_filled(len, NONE, wave_alloc);
-    let mut fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
+    let mut fixups: crate::GuardedVec<'_, ValFixup> = crate::scratch_vec(0, wave_alloc);
 
     for b in 0..blocks {
         let b_u32 = to_u32(b);
@@ -2532,7 +2531,7 @@ pub fn lower_sorting_networks<A: Allocator + Copy>(
     clear_func_code(&mut func);
 
     let mut val_map = super::scratch_filled(len, NONE, wave_alloc);
-    let mut fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
+    let mut fixups: crate::GuardedVec<'_, ValFixup> = crate::scratch_vec(0, wave_alloc);
 
     for b in 0..blocks {
         let b_u32 = to_u32(b);
@@ -3701,7 +3700,7 @@ struct CrcEmitCtx {
 fn emit_verify_and_fast_crc_path<A: Allocator>(
     func: &mut Func<A>,
     val_map: &[u32],
-    fixups: &mut Vec<ValFixup, A>,
+    fixups: &mut crate::GuardedVec<'_, ValFixup>,
     ctx: CrcEmitCtx,
     base_blk: u32,
     crc_b_id: IntrinsicId,
@@ -3912,7 +3911,7 @@ fn apply_crc32_plan<A: Allocator + Copy>(
     let crc32cx_id = ensure_intrinsic(&mut func, A64_CRC32CX_INTRINSIC, &[Ty::I32, Ty::I64], Ty::I32);
 
     let mut val_map = super::scratch_filled(len, NONE, wave_alloc);
-    let mut fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
+    let mut fixups: crate::GuardedVec<'_, ValFixup> = crate::scratch_vec(0, wave_alloc);
     let mut promoted_crc = NONE;
 
     for b in 0..blocks {
@@ -3949,13 +3948,13 @@ fn apply_crc32_plan<A: Allocator + Copy>(
             let [stay0, stay1] = ordered_crc_header_args(plan.iv_pos, iv_next_m, crc_next_m);
             let br_idx = to_u32(func.extra.len());
             push_mapped_extra(&mut func, &val_map, raw_cond, &mut fixups);
-            let emit_stay = |func: &mut Func<A>, fixups: &mut Vec<ValFixup, A>| {
+            let emit_stay = |func: &mut Func<A>, fixups: &mut crate::GuardedVec<'_, ValFixup>| {
                 func.extra.push(orig_hdr_new);
                 func.extra.push(2);
                 push_emit_val(func, stay0, fixups);
                 push_emit_val(func, stay1, fixups);
             };
-            let emit_exit = |func: &mut Func<A>, fixups: &mut Vec<ValFixup, A>| {
+            let emit_exit = |func: &mut Func<A>, fixups: &mut crate::GuardedVec<'_, ValFixup>| {
                 func.extra.push(orig_exit_new);
                 func.extra.push(to_u32(plan.single_exit_argc + 1));
                 for k in 0..plan.single_exit_argc {

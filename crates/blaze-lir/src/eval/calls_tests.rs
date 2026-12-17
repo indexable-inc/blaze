@@ -138,11 +138,11 @@ fn a_call_runs_its_callee_and_returns_its_value() {
     let bodies = FG { g };
     let outcome = run_calls_in(f.view(), F, &[Val::Int(7), Val::Int(3)], FUEL, &bodies, TestHeap)
         .expect("the evaluator runs the call");
-    assert_eq!(outcome, Outcome::<TestHeap>::Returned(vals![Val::Int(5)]), "f(7, 3) = (7 - 3) + 1");
+    assert_eq!(outcome, Outcome::<TestHeap>::Returned([Val::Int(5)].to_vec_in(TestHeap)), "f(7, 3) = (7 - 3) + 1");
     // The wrapped difference crosses the call too: f(3, 7) = (3 - 7) + 1 = -3 as i32.
     let outcome = run_calls_in(f.view(), F, &[Val::Int(3), Val::Int(7)], FUEL, &bodies, TestHeap)
         .expect("the evaluator runs the call");
-    assert_eq!(outcome, Outcome::<TestHeap>::Returned(vals![Val::Int(u128::from((-3i32) as u32))]));
+    assert_eq!(outcome, Outcome::<TestHeap>::Returned([Val::Int(u128::from(u32::from_ne_bytes((-3i32).to_ne_bytes())))].to_vec_in(TestHeap)));
 }
 
 /// A run holds at most 64 frames: `h(63)` (64 frames) returns 0, `h(64)` (65) is refused at
@@ -154,7 +154,7 @@ fn a_call_past_depth_64_is_refused() {
     let bodies = SelfCall { h };
     let deepest = run_calls_in(bodies.h.view(), H, &[Val::Int(63)], FUEL, &bodies, TestHeap)
         .expect("64 frames are within the bound");
-    assert_eq!(deepest, Outcome::<TestHeap>::Returned(vals![Val::Int(0)]));
+    assert_eq!(deepest, Outcome::<TestHeap>::Returned([Val::Int(0)].to_vec_in(TestHeap)));
     let past = run_calls_in(bodies.h.view(), H, &[Val::Int(64)], FUEL, &bodies, TestHeap);
     assert_eq!(past.err(), Some(EvalError::Depth { inst: call.index() }), "the 65th frame is refused");
 }

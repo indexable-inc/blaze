@@ -3,14 +3,13 @@
 //! replacement ([`scalar_replace`]), copy and constant propagation ([`propagate`]) and dead
 //! code and trivial branch removal ([`dead`]), in that order, each once.
 
-use alloc::vec::Vec;
 use core::alloc::Allocator;
 
 use super::{SimplifyError, coalesce_cfg, dead, propagate, scalar_replace};
 use crate::{
     Func, Op, View,
     body::{Bodies, BodyId},
-    inline::{Bound, InlineError, inline_trivial},
+    inline::{Bound, InlineError, Inlined, inline_trivial},
 };
 
 /// Only Unreachable consumes a source ordinal. Explicit trap codes occupy
@@ -99,20 +98,19 @@ pub fn simplify_linear<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<
 }
 
 /// The body `view` (whose identity is `root`; its callees from `bodies`) through the whole
-/// stage, in `alloc`, verified; with the bodies the inliner spliced into it, sorted, unique:
-/// exactly what the fast record's read list gains.
+/// stage, in `alloc`, verified. Retain the inliner's sorted, unique read list.
 pub fn simplify<A: Allocator + Copy>(
     view: View<'_>,
     root: BodyId,
     bodies: &dyn Bodies,
     bound: Bound,
     alloc: A,
-) -> Result<(Func<A>, Vec<BodyId, A>), SimplifyError> {
-    let inlined = inline_trivial(view, root, bodies, bound, alloc).map_err(from_inline)?;
-    let replaced = scalar_replace(inlined.func.view(), alloc)?;
+) -> Result<Inlined<A>, SimplifyError> {
+    let mut inlined = inline_trivial(view, root, bodies, bound, alloc).map_err(from_inline)?;
+    let replaced = scalar_replace(inlined.func().view(), alloc)?;
     let propagated = propagate(replaced.view(), alloc)?;
-    let func = dead(propagated.view(), alloc)?;
-    Ok((func, inlined.read))
+    inlined.replace_func(dead(propagated.view(), alloc)?);
+    Ok(inlined)
 }
 
 /// The inliner's refusal as the stage's: the same three kinds, unchanged.

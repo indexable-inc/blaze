@@ -13,12 +13,12 @@
 use crate::func::{
     AsmOperandRec, AsmPieceRec, AsmRec, COLUMNS, CompoundRec, DataPositionRec, DataRec,
     DataRelocRec, InlinedRec, IntrinsicRec, MemAttrsRec, ParamFactsRec, ParamRec, RangeRec, RefRec,
-    SigRec, SlotRec, VarRec, columns,
+    SigRec, SlotRec, VarRec,
 };
 use crate::{Field, Flags, Func, Head, Layout, Op, Ty, VerifyError, View, persist, verify};
 use alloc::vec::Vec;
 use blaze_format::{Record, SpanRef, bytes_of_slice, record_at};
-use blaze_own::Vec as Bytes;
+use blaze_own::{Alloc, LinearGuard, cap};
 use core::{alloc::Allocator, fmt, mem::size_of};
 
 pub(crate) const MAGIC: &[u8; 6] = b"BZLP01";
@@ -30,7 +30,7 @@ const DIGEST: usize = 16;
 const LIMIT: usize = 64 << 20;
 
 /// Failure to encode or admit a BZLP01 function.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PackWireError {
     BadMagic,
     UnsupportedVersion,
@@ -44,7 +44,9 @@ pub enum PackWireError {
     InvalidFlags(usize),
     InvalidData(VerifyError),
     CountOverflow,
-    AllocationFailed,
+    Allocation(blaze_own::AllocFailure),
+    Reserve(alloc::collections::TryReserveError),
+    Row(blaze_format::FormatError),
 }
 
 use PackWireError as Error;
@@ -58,7 +60,7 @@ impl fmt::Display for PackWireError {
             Self::BadMagic | Self::UnsupportedVersion | Self::SchemaMismatch | Self::Truncated
             | Self::TrailingBytes | Self::CorruptStream | Self::BadPaletteIndex
             | Self::InvalidOpcode | Self::InvalidType | Self::CountOverflow
-            | Self::AllocationFailed => write!(f, "BZLP01: {self:?}"),
+            | Self::Allocation(_) | Self::Reserve(_) | Self::Row(_) => write!(f, "BZLP01: {self:?}"),
         }
     }
 }
@@ -133,23 +135,28 @@ static GROUPS: [Group; 256] = {
     table
 };
 
-// Count and emit through the same codec so allocation cannot drift from the
-// wire layout. Only the emission pass needs the contents of the group tags.
+// The same codec measures each payload and then writes into the exact allocation.
 trait Output {
-    fn write_bytes(&mut self, bytes: &[u8]);
-    fn zeros(&mut self, n: usize) -> usize;
+    fn position(&self) -> usize;
+    fn write_bytes(&mut self, bytes: &[u8]) -> Result<()>;
+    fn zeros(&mut self, n: usize) -> Result<usize>;
     fn tag_bits(&mut self, offset: usize, bits: u8) -> Result<()>;
 }
 
 impl Output for usize {
-    fn write_bytes(&mut self, bytes: &[u8]) {
-        *self += bytes.len();
+    fn position(&self) -> usize {
+        *self
     }
 
-    fn zeros(&mut self, n: usize) -> usize {
+    fn write_bytes(&mut self, bytes: &[u8]) -> Result<()> {
+        *self += bytes.len();
+        Ok(())
+    }
+
+    fn zeros(&mut self, n: usize) -> Result<usize> {
         let start = *self;
         *self += n;
-        start
+        Ok(start)
     }
 
     fn tag_bits(&mut self, offset: usize, _bits: u8) -> Result<()> {
@@ -160,15 +167,51 @@ impl Output for usize {
     }
 }
 
-impl<A: Allocator> Output for Bytes<u8, A> {
-    fn write_bytes(&mut self, bytes: &[u8]) {
-        self.extend_from_slice(bytes);
+struct Payload<'a> {
+    bytes: &'a mut [u8],
+    cursor: usize,
+}
+
+impl Output for Payload<'_> {
+    fn position(&self) -> usize {
+        self.cursor
     }
 
-    fn zeros(&mut self, n: usize) -> usize {
+    fn write_bytes(&mut self, bytes: &[u8]) -> Result<()> {
+        let end = self.cursor.checked_add(bytes.len()).ok_or(Error::CountOverflow)?;
+        self.bytes.get_mut(self.cursor..end).ok_or(Error::CorruptStream)?.copy_from_slice(bytes);
+        self.cursor = end;
+        Ok(())
+    }
+
+    fn zeros(&mut self, n: usize) -> Result<usize> {
+        // The destination was zero-initialized before emission.
+        let start = self.cursor;
+        self.cursor = start.checked_add(n).filter(|&end| end <= self.bytes.len()).ok_or(Error::CountOverflow)?;
+        Ok(start)
+    }
+
+    fn tag_bits(&mut self, offset: usize, bits: u8) -> Result<()> {
+        *self.bytes.get_mut(offset).ok_or(Error::CorruptStream)? |= bits;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+impl<A: Allocator> Output for Vec<u8, A> {
+    fn position(&self) -> usize {
+        self.len()
+    }
+
+    fn write_bytes(&mut self, bytes: &[u8]) -> Result<()> {
+        self.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    fn zeros(&mut self, n: usize) -> Result<usize> {
         let start = self.len();
         self.resize(start + n, 0);
-        start
+        Ok(start)
     }
 
     fn tag_bits(&mut self, offset: usize, bits: u8) -> Result<()> {
@@ -182,14 +225,14 @@ fn put_groups(out: &mut impl Output, values: impl ExactSizeIterator<Item = u32>)
     if n == 0 {
         return Ok(());
     }
-    let tags = out.zeros(crate::arith::ceil_div_usize(n, 4));
+    let tags = out.zeros(crate::arith::ceil_div_usize(n, 4))?;
     for (i, value) in values.enumerate() {
         let len = 4 - crate::index((value | 1).leading_zeros()) / 8;
         let Ok(code) = u8::try_from(len - 1) else { return Err(Error::CountOverflow) };
         out.tag_bits(tags + i / 4, code << (2 * (i % 4)))?;
-        out.write_bytes(value.to_le_bytes().get(..len).ok_or(Error::CountOverflow)?);
+        out.write_bytes(value.to_le_bytes().get(..len).ok_or(Error::CountOverflow)?)?;
     }
-    out.zeros((4 - n % 4) % 4 + 4);
+    let _guard = out.zeros((4 - n % 4) % 4 + 4)?;
     Ok(())
 }
 
@@ -264,7 +307,7 @@ fn unpack_group(tag: u8, data: &mut &[u8]) -> Result<[u32; 4]> {
         let mut tail = data.get(usize::from(offset)..).ok_or(Error::Truncated)?;
         *slot = read_word(&mut tail)? & mask;
     }
-    take(data, usize::from(group.advance))?;
+    let _consumed = take(data, usize::from(group.advance))?;
     Ok(values)
 }
 
@@ -304,7 +347,7 @@ fn get_rows<T: Record, A: Allocator>(col: Column<'_>, dst: &mut Vec<T, A>) -> Re
         slot.copy_from_slice(&value.to_le_bytes());
         pos += 4;
         if pos == ROW + stride {
-            let Ok(row) = record_at::<T>(&scratch.0, crate::size64(ROW)) else { return Err(Error::CorruptStream) };
+            let row = record_at::<T>(&scratch.0, crate::size64(ROW)).map_err(Error::Row)?;
             dst.push(**row);
             pos = ROW;
         }
@@ -470,28 +513,29 @@ static PAIR_TOKEN: [[u8; Op::COUNT]; Op::COUNT] = {
     tokens
 };
 
-fn put_ops(out: &mut impl Output, mut ops: &[u8]) {
+fn put_ops(out: &mut impl Output, mut ops: &[u8]) -> Result<()> {
     while let Some((&op, rest)) = ops.split_first() {
         let run = rest.iter().zip(2..=u8::MAX).take_while(|&(&x, _)| x == op)
             .last().map_or(1, |(_, n)| n);
         if run >= 4 {
-            out.write_bytes(&[RUN, run, op]);
+            out.write_bytes(&[RUN, run, op])?;
             ops = ops.split_at(usize::from(run)).1;
         } else if let Some((&next, tail)) = rest.split_first() {
             let token = PAIR_TOKEN.get(usize::from(op))
                 .and_then(|row| row.get(usize::from(next))).copied();
             if let Some(token @ 1..) = token {
-                out.write_bytes(&[token]);
+                out.write_bytes(&[token])?;
                 ops = tail;
             } else {
-                out.write_bytes(&[op]);
+                out.write_bytes(&[op])?;
                 ops = rest;
             }
         } else {
-            out.write_bytes(&[op]);
+            out.write_bytes(&[op])?;
             ops = rest;
         }
     }
+    Ok(())
 }
 
 fn get_ops<A: Allocator>(col: Column<'_>, dst: &mut Vec<u8, A>) -> Result<()> {
@@ -531,21 +575,22 @@ fn get_ops<A: Allocator>(col: Column<'_>, dst: &mut Vec<u8, A>) -> Result<()> {
     Ok(())
 }
 
-fn put_flags(out: &mut impl Output, mut flags: &[u8]) {
+fn put_flags(out: &mut impl Output, mut flags: &[u8]) -> Result<()> {
     if flags.iter().all(|&b| b == 0) {
-        return;
+        return Ok(());
     }
     while let Some((&flag, rest)) = flags.split_first() {
-        out.write_bytes(&[flag]);
+        out.write_bytes(&[flag])?;
         if flag == 0 {
             let n = rest.iter().zip(2..=u8::MAX).take_while(|&(&x, _)| x == 0)
                 .last().map_or(1, |(_, n)| n);
-            out.write_bytes(&[n]);
+            out.write_bytes(&[n])?;
             flags = flags.split_at(usize::from(n)).1;
         } else {
             flags = rest;
         }
     }
+    Ok(())
 }
 
 fn get_flags<A: Allocator>(col: Column<'_>, dst: &mut Vec<u8, A>) -> Result<()> {
@@ -613,9 +658,9 @@ fn put_types(out: &mut impl Output, tys: &[u16]) -> Result<()> {
     for &ty in tys {
         if seen.insert(ty)? {
             if n == 256 {
-                out.write_bytes(&0u16.to_le_bytes());
+                out.write_bytes(&0u16.to_le_bytes())?;
                 for &t in tys {
-                    out.write_bytes(&t.to_le_bytes());
+                    out.write_bytes(&t.to_le_bytes())?;
                 }
                 return Ok(());
             }
@@ -624,10 +669,10 @@ fn put_types(out: &mut impl Output, tys: &[u16]) -> Result<()> {
         }
     }
     let Ok(size) = u16::try_from(n) else { return Err(Error::CountOverflow) };
-    out.write_bytes(&size.to_le_bytes());
+    out.write_bytes(&size.to_le_bytes())?;
     let palette = palette.get(..n).ok_or(Error::BadPaletteIndex)?;
     for &ty in palette {
-        out.write_bytes(&ty.to_le_bytes());
+        out.write_bytes(&ty.to_le_bytes())?;
     }
     if n == 1 {
         return Ok(());
@@ -663,11 +708,11 @@ fn put_types(out: &mut impl Output, tys: &[u16]) -> Result<()> {
                 Some(next) => index(next)? << 4,
                 None => 0,
             };
-            out.write_bytes(&[low | hi]);
+            out.write_bytes(&[low | hi])?;
         }
     } else {
         for &ty in tys {
-            out.write_bytes(&[index(ty)?]);
+            out.write_bytes(&[index(ty)?])?;
         }
     }
     Ok(())
@@ -755,115 +800,6 @@ fn get_optional<A: Allocator>(col: Column<'_>, dst: &mut Vec<u32, A>) -> Result<
     })
 }
 
-macro_rules! encode {
-    (ops, u8, $v:ident, $out:ident) => {
-        put_ops(&mut $out, $v.ops)
-    };
-    (flags, u8, $v:ident, $out:ident) => {
-        put_flags(&mut $out, $v.flags)
-    };
-    (data, u32, $v:ident, $out:ident) => {
-        put_groups(&mut $out, $v.data.iter().copied().map(data_transform::<true>($v.ops)))?
-    };
-    (extra, u32, $v:ident, $out:ident) => {
-        put_groups(&mut $out, $v.extra.iter().copied().map(extra_transform($v.ops, $v.data)))?
-    };
-    (attrs, u32, $v:ident, $out:ident) => {
-        put_optional(&mut $out, $v.attrs)?
-    };
-    (locs, u32, $v:ident, $out:ident) => {
-        put_optional(&mut $out, $v.locs)?
-    };
-    ($name:ident, u8, $v:ident, $out:ident) => {
-        $out.write_bytes($v.$name)
-    };
-    (tys, u16, $v:ident, $out:ident) => {
-        put_types(&mut $out, $v.tys)?
-    };
-    // Unlike tys, this count is independent of the instruction stream.
-    // Require at least one input byte per member even for a constant list.
-    (compound_tys, u16, $v:ident, $out:ident) => {
-        put_groups(&mut $out, $v.compound_tys.iter().copied().map(u32::from))?
-    };
-    ($name:ident, $ty:ident, $v:ident, $out:ident) => {
-        put_rows(&mut $out, $v.$name)?
-    };
-}
-
-macro_rules! check {
-    (ops, u8, $c:expr) => {
-        if crate::arith::ceil_div_usize($c.n, 85) > $c.bytes.len() || $c.bytes.len() > $c.n {
-            return Err(Error::CorruptStream);
-        }
-    };
-    (flags, u8, $c:expr) => {
-        if $c.bytes.len() > 2 * $c.n {
-            return Err(Error::CorruptStream);
-        }
-    };
-    (attrs, u32, $c:expr) => {
-        if !$c.bytes.is_empty() {
-            $c.check_groups($c.n)?;
-        }
-    };
-    (locs, u32, $c:expr) => {
-        if !$c.bytes.is_empty() {
-            $c.check_groups($c.n)?;
-        }
-    };
-    ($name:ident, u8, $c:expr) => {
-        $c.exact($c.n)?
-    };
-    (compound_tys, u16, $c:expr) => {
-        $c.check_groups($c.n)?
-    };
-    (tys, u16, $c:expr) => {
-        if $c.n == 0 {
-            $c.exact(0)?;
-        } else if $c.bytes.len() < 4 || $c.bytes.len() > 514 + 2 * $c.n {
-            return Err(Error::CorruptStream);
-        }
-    };
-    ($name:ident, $ty:ident, $c:expr) => {{
-        const _: () = assert!(size_of::<$ty>() % 4 == 0 && size_of::<$ty>() <= 64);
-        $c.check_groups($c.n * size_of::<$ty>() / 4)?;
-    }};
-}
-
-macro_rules! decode {
-    (ops, u8, $d:ident, $f:ident) => {
-        get_ops($d.ops, &mut $f.ops)?
-    };
-    (flags, u8, $d:ident, $f:ident) => {
-        get_flags($d.flags, &mut $f.flags)?
-    };
-    (data, u32, $d:ident, $f:ident) => {
-        get_words($d.data, &mut $f.data, data_transform::<false>(&$f.ops))?
-    };
-    (extra, u32, $d:ident, $f:ident) => {
-        get_words($d.extra, &mut $f.extra, extra_transform(&$f.ops, &$f.data))?
-    };
-    ($name:ident, u8, $d:ident, $f:ident) => {
-        $f.$name.extend_from_slice($d.$name.bytes)
-    };
-    (tys, u16, $d:ident, $f:ident) => {
-        get_types($d.tys, &mut $f.tys, $d.compounds.n)?
-    };
-    (compound_tys, u16, $d:ident, $f:ident) => {
-        $d.compound_tys.groups($d.compound_tys.n, |v| {
-            let Ok(ty) = u16::try_from(v) else { return Err(Error::InvalidType) };
-            $f.compound_tys.push(ty);
-            Ok(())
-        })?
-    };
-    ($name:ident, u32, $d:ident, $f:ident) => {
-        get_optional($d.$name, &mut $f.$name)?
-    };
-    ($name:ident, $ty:ident, $d:ident, $f:ident) => {
-        get_rows($d.$name, &mut $f.$name)?
-    };
-}
-
 fn next_column<'a>(
     dir: &mut &[u8],
     payload: &mut &'a [u8],
@@ -883,114 +819,369 @@ fn next_column<'a>(
     Ok(Column { n, bytes })
 }
 
-macro_rules! wire {
-    ($($(#[$meta:meta])* $name:ident: $ty:ident,)*) => {
-        struct Directory<'a> {
-            $( $name: Column<'a>, )*
-        }
+// Keep the order of View::lengths and the uncompressed record.
+const WIDTHS: [usize; COLUMNS] = [
+    size_of::<u8>(), // ops
+    size_of::<u8>(), // flags
+    size_of::<u16>(), // tys
+    size_of::<u32>(), // data
+    size_of::<u32>(), // extra
+    size_of::<u32>(), // attrs
+    size_of::<u32>(), // locs
+    size_of::<u32>(), // block_starts
+    size_of::<u8>(), // block_kinds
+    size_of::<CompoundRec>(), // compounds
+    size_of::<u16>(), // compound_tys
+    size_of::<SigRec>(), // sigs
+    size_of::<ParamRec>(), // sig_params
+    size_of::<ParamFactsRec>(), // param_facts
+    size_of::<MemAttrsRec>(), // mem_attrs
+    size_of::<RangeRec>(), // ranges
+    size_of::<RefRec>(), // refs
+    size_of::<DataRec>(), // datas
+    size_of::<u8>(), // data_bytes
+    size_of::<DataRelocRec>(), // data_relocs
+    size_of::<DataPositionRec>(), // data_positions
+    size_of::<IntrinsicRec>(), // intrinsics
+    size_of::<SlotRec>(), // slots
+    size_of::<AsmRec>(), // asms
+    size_of::<AsmPieceRec>(), // asm_pieces
+    size_of::<AsmOperandRec>(), // asm_operands
+    size_of::<u8>(), // names
+    size_of::<u8>(), // asm_text
+    size_of::<SpanRef>(), // spans
+    size_of::<u32>(), // span_scopes
+    size_of::<u32>(), // span_inlined
+    size_of::<VarRec>(), // variables
+    size_of::<u32>(), // scope_parents
+    size_of::<InlinedRec>(), // inlined
+    size_of::<u8>(), // features
+];
 
-        /// Packs a structurally valid function into the caller's allocator.
-        pub fn pack_lir<A: Allocator>(view: &View<'_>, alloc: A) -> Result<Bytes<u8, A>> {
-            let mut total = 0;
-            $( charge(&mut total, view.$name.len(), size_of::<$ty>())?; )*
-            validate(*view)?;
-            // At most five bytes per two decoded bytes (grouped u16),
-            // plus the palette, spare lanes, load guard and alignment.
-            const _: () = assert!(HEADER + 3 * LIMIT + 528 * COLUMNS + DIGEST <= crate::index(u32::MAX));
-            let mut capacity = HEADER;
-            $(
-                encode!($name, $ty, view, capacity);
-                capacity = capacity.next_multiple_of(4);
-            )*
-            capacity += DIGEST;
-            let Ok(mut out) = Bytes::try_with_capacity_in(capacity, alloc) else { return Err(Error::AllocationFailed) };
-            out.extend_from_slice(MAGIC);
-            out.extend_from_slice(&[VERSION, 0]);
-            out.extend_from_slice(&persist::SCHEMA.0.0);
-            out.extend_from_slice(&view.head.ptr_bits.to_le_bytes());
-            out.extend_from_slice(&view.head.sig.to_le_bytes());
-            out.extend_from_slice(&view.head.attrs.to_le_bytes());
-            out.extend_from_slice(&wire_count(COLUMNS)?.to_le_bytes());
-            out.resize(HEADER, 0);
-            let mut at = PREFIX;
-            $(
-                let start = out.len();
-                encode!($name, $ty, view, out);
-                let len = out.len() - start;
-                let desc = out.get_mut(at..at + 8).ok_or(Error::CorruptStream)?;
-                let (count, length) = desc.split_at_mut(4);
-                count.copy_from_slice(&wire_count(view.$name.len())?.to_le_bytes());
-                length.copy_from_slice(&wire_count(len)?.to_le_bytes());
-                at += 8;
-                out.resize(out.len().next_multiple_of(4), 0);
-            )*
-            if at != HEADER || out.len().checked_add(DIGEST) != Some(capacity) {
-                return Err(Error::CorruptStream);
-            }
-            let digest = blaze_blake3::hash(&out);
-            out.extend_from_slice(digest.get(..DIGEST).ok_or(Error::CorruptStream)?);
-            Ok(out)
-        }
+fn encode_columns<O: Output>(view: &View<'_>, out: &mut O) -> Result<[u32; COLUMNS]> {
+    fn column<T, O: Output>(
+        out: &mut O,
+        values: &[T],
+        encode: impl FnOnce(&mut O, &[T]) -> Result<()>,
+    ) -> Result<u32> {
+        let start = out.position();
+        encode(out, values)?;
+        let len = out.position() - start;
+        let _padding = out.zeros((4 - len % 4) % 4)?;
+        wire_count(len)
+    }
 
-        /// Checks all descriptors, the decoded size budget and the digest
-        /// before reserving each nonempty Func column once in `alloc`.
-        pub fn unpack_lir_in<A: Allocator + Copy>(buffer: &[u8], alloc: A) -> Result<Func<A>> {
-            if buffer.get(..6).ok_or(Error::Truncated)? != MAGIC { return Err(Error::BadMagic); }
-            if buffer.len() < HEADER { return Err(Error::Truncated); }
-            let mut payload = buffer;
-            let mut header = take(&mut payload, HEADER)?;
-            take(&mut header, MAGIC.len())?;
-            let [version, flags] = read_bytes::<2>(&mut header)?;
-            if version != VERSION { return Err(Error::UnsupportedVersion); }
-            if flags != 0 { return Err(Error::CorruptStream); }
-            if take(&mut header, 32)? != persist::SCHEMA.0.0 {
-                return Err(Error::SchemaMismatch);
-            }
-            let head = Head {
-                ptr_bits: read_word(&mut header)?,
-                sig: read_word(&mut header)?,
-                attrs: read_word(&mut header)?,
-            };
-            if usize::try_from(read_word(&mut header)?) != Ok(COLUMNS) {
-                return Err(Error::SchemaMismatch);
-            }
-            let mut dir = header;
-            let mut total = 0;
-            let d = Directory {
-                $( $name: next_column(&mut dir, &mut payload, &mut total, size_of::<$ty>())?, )*
-            };
-            if payload.len() < DIGEST { return Err(Error::Truncated); }
-            if payload.len() > DIGEST { return Err(Error::TrailingBytes); }
-            let n = d.ops.n;
-            if n == 0 || d.flags.n != n || d.tys.n != n || d.data.n != n || d.attrs.n != n
-                || d.locs.n != n || d.block_kinds.n != d.block_starts.n
-                || d.block_starts.n == 0 || d.block_starts.n > n || crate::index(head.sig) >= d.sigs.n
-                || d.compounds.n > d.compound_tys.n || (d.compounds.n == 0 && d.compound_tys.n != 0)
-                || (d.span_scopes.n != 0 && d.span_scopes.n != d.spans.n)
-                || (d.span_inlined.n != 0 && d.span_inlined.n != d.spans.n)
-                || !matches!(head.ptr_bits, 32 | 64) || head.attrs & !crate::func::FnAttrs::ALL != 0
-            {
-                return Err(Error::CorruptStream);
-            }
-            $( check!($name, $ty, d.$name); )*
-            let content = buffer.get(..buffer.len() - DIGEST).ok_or(Error::Truncated)?;
-            if blaze_blake3::hash(content).get(..DIGEST) != Some(payload) {
-                return Err(Error::CorruptStream);
-            }
-            let mut f = Func::new_in(head, alloc);
-            $(
-                let Ok(()) = f.$name.try_reserve_exact(d.$name.n) else {
-                    return Err(Error::AllocationFailed);
-                };
-                decode!($name, $ty, d, f);
-            )*
-            validate(f.view())?;
-            Ok(f)
-        }
-    };
+    Ok([
+        column(out, view.ops, put_ops)?,
+        column(out, view.flags, put_flags)?,
+        column(out, view.tys, put_types)?,
+        column(out, view.data, |out, rows| put_groups(out, rows.iter().copied().map(data_transform::<true>(view.ops))))?,
+        column(out, view.extra, |out, rows| put_groups(out, rows.iter().copied().map(extra_transform(view.ops, view.data))))?,
+        column(out, view.attrs, put_optional)?,
+        column(out, view.locs, put_optional)?,
+        column(out, view.block_starts, put_rows)?,
+        column(out, view.block_kinds, |out, rows| out.write_bytes(rows))?,
+        column(out, view.compounds, put_rows)?,
+        column(out, view.compound_tys, |out, rows| put_groups(out, rows.iter().copied().map(u32::from)))?,
+        column(out, view.sigs, put_rows)?,
+        column(out, view.sig_params, put_rows)?,
+        column(out, view.param_facts, put_rows)?,
+        column(out, view.mem_attrs, put_rows)?,
+        column(out, view.ranges, put_rows)?,
+        column(out, view.refs, put_rows)?,
+        column(out, view.datas, put_rows)?,
+        column(out, view.data_bytes, |out, rows| out.write_bytes(rows))?,
+        column(out, view.data_relocs, put_rows)?,
+        column(out, view.data_positions, put_rows)?,
+        column(out, view.intrinsics, put_rows)?,
+        column(out, view.slots, put_rows)?,
+        column(out, view.asms, put_rows)?,
+        column(out, view.asm_pieces, put_rows)?,
+        column(out, view.asm_operands, put_rows)?,
+        column(out, view.names, |out, rows| out.write_bytes(rows))?,
+        column(out, view.asm_text, |out, rows| out.write_bytes(rows))?,
+        column(out, view.spans, put_rows)?,
+        column(out, view.span_scopes, put_rows)?,
+        column(out, view.span_inlined, put_rows)?,
+        column(out, view.variables, put_rows)?,
+        column(out, view.scope_parents, put_rows)?,
+        column(out, view.inlined, put_rows)?,
+        column(out, view.features, |out, rows| out.write_bytes(rows))?,
+    ])
 }
 
-columns!(wire);
+/// Packs a function into one allocation. The caller must free it with the same capability.
+pub fn pack_lir(view: &View<'_>, arena: Alloc<'_>) -> Result<cap::Vec<u8>> {
+    let mut total = 0;
+    let lengths = view.lengths();
+    for ((_, count), width) in lengths.into_iter().zip(WIDTHS) {
+        charge(&mut total, count, width)?;
+    }
+    validate(*view)?;
+    const _: () = assert!(HEADER + 3 * LIMIT + 528 * COLUMNS + DIGEST <= crate::index(u32::MAX));
+    let mut size = 0usize;
+    let measured = encode_columns(view, &mut size)?;
+    let capacity = HEADER + size + DIGEST;
+    let bytes = (with alloc = arena { cap::Vec::<u8>::try_with_capacity(capacity) })
+        .map_err(Error::Allocation)?;
+    let mut bytes = LinearGuard::new(bytes, move |v: cap::Vec<u8>| {
+        with alloc = arena { v.free() }
+    });
+    (with alloc = arena { bytes.try_resize(capacity, 0) }).map_err(Error::Allocation)?;
+    let content = bytes.as_mut_slice().get_mut(..HEADER + size).ok_or(Error::CorruptStream)?;
+    let mut out = Payload { bytes: content, cursor: 0 };
+    out.write_bytes(MAGIC)?;
+    out.write_bytes(&[VERSION, 0])?;
+    out.write_bytes(&persist::SCHEMA.0.0)?;
+    out.write_bytes(&view.head.ptr_bits.to_le_bytes())?;
+    out.write_bytes(&view.head.sig.to_le_bytes())?;
+    out.write_bytes(&view.head.attrs.to_le_bytes())?;
+    out.write_bytes(&wire_count(COLUMNS)?.to_le_bytes())?;
+    for ((_, count), len) in lengths.into_iter().zip(measured) {
+        out.write_bytes(&wire_count(count)?.to_le_bytes())?;
+        out.write_bytes(&len.to_le_bytes())?;
+    }
+    if out.position() != HEADER || encode_columns(view, &mut out)? != measured || out.position() != HEADER + size {
+        return Err(Error::CorruptStream);
+    }
+    let hash = blaze_blake3::hash(content);
+    let digest = bytes.as_mut_slice().get_mut(HEADER + size..capacity).ok_or(Error::CorruptStream)?;
+    digest.copy_from_slice(hash.get(..DIGEST).ok_or(Error::CorruptStream)?);
+    Ok(LinearGuard::dismiss(bytes))
+}
+
+struct Directory<'a> {
+    ops: Column<'a>,
+    flags: Column<'a>,
+    tys: Column<'a>,
+    data: Column<'a>,
+    extra: Column<'a>,
+    attrs: Column<'a>,
+    locs: Column<'a>,
+    block_starts: Column<'a>,
+    block_kinds: Column<'a>,
+    compounds: Column<'a>,
+    compound_tys: Column<'a>,
+    sigs: Column<'a>,
+    sig_params: Column<'a>,
+    param_facts: Column<'a>,
+    mem_attrs: Column<'a>,
+    ranges: Column<'a>,
+    refs: Column<'a>,
+    datas: Column<'a>,
+    data_bytes: Column<'a>,
+    data_relocs: Column<'a>,
+    data_positions: Column<'a>,
+    intrinsics: Column<'a>,
+    slots: Column<'a>,
+    asms: Column<'a>,
+    asm_pieces: Column<'a>,
+    asm_operands: Column<'a>,
+    names: Column<'a>,
+    asm_text: Column<'a>,
+    spans: Column<'a>,
+    span_scopes: Column<'a>,
+    span_inlined: Column<'a>,
+    variables: Column<'a>,
+    scope_parents: Column<'a>,
+    inlined: Column<'a>,
+    features: Column<'a>,
+}
+
+impl Column<'_> {
+    fn check_rows<T: Record>(self) -> Result<()> {
+        let stride = size_of::<T>();
+        if stride == 0 || stride % 4 != 0 || stride > 64 {
+            return Err(Error::CorruptStream);
+        }
+        self.check_groups(self.n * stride / 4)
+    }
+
+    fn decode<T, A: Allocator>(
+        self,
+        dst: &mut Vec<T, A>,
+        get: impl FnOnce(Column<'_>, &mut Vec<T, A>) -> Result<()>,
+    ) -> Result<()> {
+        dst.try_reserve_exact(self.n).map_err(Error::Reserve)?;
+        get(self, dst)
+    }
+}
+
+fn get_bytes<A: Allocator>(column: Column<'_>, dst: &mut Vec<u8, A>) -> Result<()> {
+    dst.extend_from_slice(column.bytes);
+    Ok(())
+}
+
+fn get_compound_tys<A: Allocator>(column: Column<'_>, dst: &mut Vec<u16, A>) -> Result<()> {
+    column.groups(column.n, |v| {
+        let Ok(ty) = u16::try_from(v) else { return Err(Error::InvalidType) };
+        dst.push(ty);
+        Ok(())
+    })
+}
+
+/// Checks all descriptors, the decoded size budget and the digest
+/// before reserving each nonempty Func column once in `alloc`.
+pub fn unpack_lir_in<A: Allocator + Copy>(buffer: &[u8], alloc: A) -> Result<Func<A>> {
+    if buffer.get(..6).ok_or(Error::Truncated)? != MAGIC { return Err(Error::BadMagic); }
+    if buffer.len() < HEADER { return Err(Error::Truncated); }
+    let mut payload = buffer;
+    let mut header = take(&mut payload, HEADER)?;
+    let _magic = take(&mut header, MAGIC.len())?;
+    let [version, flags] = read_bytes::<2>(&mut header)?;
+    if version != VERSION { return Err(Error::UnsupportedVersion); }
+    if flags != 0 { return Err(Error::CorruptStream); }
+    if take(&mut header, 32)? != persist::SCHEMA.0.0 {
+        return Err(Error::SchemaMismatch);
+    }
+    let head = Head {
+        ptr_bits: read_word(&mut header)?,
+        sig: read_word(&mut header)?,
+        attrs: read_word(&mut header)?,
+    };
+    if usize::try_from(read_word(&mut header)?) != Ok(COLUMNS) {
+        return Err(Error::SchemaMismatch);
+    }
+    let mut dir = header;
+    let mut total = 0;
+    let mut widths = WIDTHS.into_iter();
+    let mut next = || {
+        let width = widths.next().ok_or(Error::SchemaMismatch)?;
+        next_column(&mut dir, &mut payload, &mut total, width)
+    };
+    let d = Directory {
+        ops: next()?,
+        flags: next()?,
+        tys: next()?,
+        data: next()?,
+        extra: next()?,
+        attrs: next()?,
+        locs: next()?,
+        block_starts: next()?,
+        block_kinds: next()?,
+        compounds: next()?,
+        compound_tys: next()?,
+        sigs: next()?,
+        sig_params: next()?,
+        param_facts: next()?,
+        mem_attrs: next()?,
+        ranges: next()?,
+        refs: next()?,
+        datas: next()?,
+        data_bytes: next()?,
+        data_relocs: next()?,
+        data_positions: next()?,
+        intrinsics: next()?,
+        slots: next()?,
+        asms: next()?,
+        asm_pieces: next()?,
+        asm_operands: next()?,
+        names: next()?,
+        asm_text: next()?,
+        spans: next()?,
+        span_scopes: next()?,
+        span_inlined: next()?,
+        variables: next()?,
+        scope_parents: next()?,
+        inlined: next()?,
+        features: next()?,
+    };
+    if payload.len() < DIGEST { return Err(Error::Truncated); }
+    if payload.len() > DIGEST { return Err(Error::TrailingBytes); }
+    let n = d.ops.n;
+    if n == 0 || d.flags.n != n || d.tys.n != n || d.data.n != n || d.attrs.n != n
+        || d.locs.n != n || d.block_kinds.n != d.block_starts.n
+        || d.block_starts.n == 0 || d.block_starts.n > n || crate::index(head.sig) >= d.sigs.n
+        || d.compounds.n > d.compound_tys.n || (d.compounds.n == 0 && d.compound_tys.n != 0)
+        || (d.span_scopes.n != 0 && d.span_scopes.n != d.spans.n)
+        || (d.span_inlined.n != 0 && d.span_inlined.n != d.spans.n)
+        || !matches!(head.ptr_bits, 32 | 64) || head.attrs & !crate::func::FnAttrs::ALL != 0
+    {
+        return Err(Error::CorruptStream);
+    }
+    if crate::arith::ceil_div_usize(n, 85) > d.ops.bytes.len() || d.ops.bytes.len() > n
+        || d.flags.bytes.len() > 2 * n || d.tys.bytes.len() < 4 || d.tys.bytes.len() > 514 + 2 * n
+    {
+        return Err(Error::CorruptStream);
+    }
+    for optional in [d.attrs, d.locs] {
+        if !optional.bytes.is_empty() {
+            optional.check_groups(n)?;
+        }
+    }
+    d.data.check_rows::<u32>()?;
+    d.extra.check_rows::<u32>()?;
+    d.block_starts.check_rows::<u32>()?;
+    d.block_kinds.exact(d.block_kinds.n)?;
+    d.compounds.check_rows::<CompoundRec>()?;
+    d.compound_tys.check_groups(d.compound_tys.n)?;
+    d.sigs.check_rows::<SigRec>()?;
+    d.sig_params.check_rows::<ParamRec>()?;
+    d.param_facts.check_rows::<ParamFactsRec>()?;
+    d.mem_attrs.check_rows::<MemAttrsRec>()?;
+    d.ranges.check_rows::<RangeRec>()?;
+    d.refs.check_rows::<RefRec>()?;
+    d.datas.check_rows::<DataRec>()?;
+    d.data_bytes.exact(d.data_bytes.n)?;
+    d.data_relocs.check_rows::<DataRelocRec>()?;
+    d.data_positions.check_rows::<DataPositionRec>()?;
+    d.intrinsics.check_rows::<IntrinsicRec>()?;
+    d.slots.check_rows::<SlotRec>()?;
+    d.asms.check_rows::<AsmRec>()?;
+    d.asm_pieces.check_rows::<AsmPieceRec>()?;
+    d.asm_operands.check_rows::<AsmOperandRec>()?;
+    d.names.exact(d.names.n)?;
+    d.asm_text.exact(d.asm_text.n)?;
+    d.spans.check_rows::<SpanRef>()?;
+    d.span_scopes.check_rows::<u32>()?;
+    d.span_inlined.check_rows::<u32>()?;
+    d.variables.check_rows::<VarRec>()?;
+    d.scope_parents.check_rows::<u32>()?;
+    d.inlined.check_rows::<InlinedRec>()?;
+    d.features.exact(d.features.n)?;
+    let content = buffer.get(..buffer.len() - DIGEST).ok_or(Error::Truncated)?;
+    if blaze_blake3::hash(content).get(..DIGEST) != Some(payload) {
+        return Err(Error::CorruptStream);
+    }
+    let mut f = Func::new_in(head, alloc);
+    d.ops.decode(&mut f.ops, get_ops)?;
+    d.flags.decode(&mut f.flags, get_flags)?;
+    d.tys.decode(&mut f.tys, |col, dst| get_types(col, dst, d.compounds.n))?;
+    d.data.decode(&mut f.data, |col, dst| get_words(col, dst, data_transform::<false>(&f.ops)))?;
+    d.extra.decode(&mut f.extra, |col, dst| get_words(col, dst, extra_transform(&f.ops, &f.data)))?;
+    d.attrs.decode(&mut f.attrs, get_optional)?;
+    d.locs.decode(&mut f.locs, get_optional)?;
+    d.block_starts.decode(&mut f.block_starts, get_optional)?;
+    d.block_kinds.decode(&mut f.block_kinds, get_bytes)?;
+    d.compounds.decode(&mut f.compounds, get_rows)?;
+    d.compound_tys.decode(&mut f.compound_tys, get_compound_tys)?;
+    d.sigs.decode(&mut f.sigs, get_rows)?;
+    d.sig_params.decode(&mut f.sig_params, get_rows)?;
+    d.param_facts.decode(&mut f.param_facts, get_rows)?;
+    d.mem_attrs.decode(&mut f.mem_attrs, get_rows)?;
+    d.ranges.decode(&mut f.ranges, get_rows)?;
+    d.refs.decode(&mut f.refs, get_rows)?;
+    d.datas.decode(&mut f.datas, get_rows)?;
+    d.data_bytes.decode(&mut f.data_bytes, get_bytes)?;
+    d.data_relocs.decode(&mut f.data_relocs, get_rows)?;
+    d.data_positions.decode(&mut f.data_positions, get_rows)?;
+    d.intrinsics.decode(&mut f.intrinsics, get_rows)?;
+    d.slots.decode(&mut f.slots, get_rows)?;
+    d.asms.decode(&mut f.asms, get_rows)?;
+    d.asm_pieces.decode(&mut f.asm_pieces, get_rows)?;
+    d.asm_operands.decode(&mut f.asm_operands, get_rows)?;
+    d.names.decode(&mut f.names, get_bytes)?;
+    d.asm_text.decode(&mut f.asm_text, get_bytes)?;
+    d.spans.decode(&mut f.spans, get_rows)?;
+    d.span_scopes.decode(&mut f.span_scopes, get_optional)?;
+    d.span_inlined.decode(&mut f.span_inlined, get_optional)?;
+    d.variables.decode(&mut f.variables, get_rows)?;
+    d.scope_parents.decode(&mut f.scope_parents, get_optional)?;
+    d.inlined.decode(&mut f.inlined, get_rows)?;
+    d.features.decode(&mut f.features, get_bytes)?;
+    validate(f.view())?;
+    Ok(f)
+}
 
 // Like persist::read, admit structure without allocating dominance/CFG
 // scratch. Also check flag classes, result presence and enum-valued immediates
@@ -1078,8 +1269,20 @@ fn validate(view: View<'_>) -> Result<()> {
 }
 
 #[cfg(test)]
+type PackedSample = LinearGuard<cap::Vec<u8>, fn(cap::Vec<u8>)>;
+
+#[cfg(test)]
+fn pack_sample(view: &View<'_>) -> Result<PackedSample> {
+    fn release(bytes: cap::Vec<u8>) {
+        with alloc = blaze_own::testing::heap().alloc() { bytes.free() }
+    }
+    let bytes = pack_lir(view, blaze_own::testing::heap().alloc())?;
+    Ok(LinearGuard::new(bytes, release))
+}
+
+#[cfg(test)]
 mod round_trips {
-    use super::{pack_lir, unpack_lir_in};
+    use super::{pack_sample, unpack_lir_in};
     use crate::{
         BlockKind, Builder, Flags, IntCond, Op, Scalar, Ty,
         builder::{
@@ -1107,7 +1310,7 @@ mod round_trips {
     fn round_trip(b: Builder<TestHeap>) -> usize {
         let func = b.finish_checked().unwrap();
         let view = func.view();
-        let packed = pack_lir(&view, TestHeap).unwrap();
+        let packed = pack_sample(&view).unwrap();
         let decoded = unpack_lir_in(&packed, TestHeap).unwrap();
         assert_eq!(decoded.view(), view);
         verify_in(decoded.view(), TestHeap).unwrap();
@@ -1232,7 +1435,7 @@ mod round_trips {
                 // Each block takes a running hash, mixes it with a new salt, and
                 // forwards it. One parameter + two literals + 96 ALU ops + one exit.
                 let mut state = b.param(Ty::I32);
-                let salt = b.iconst(Ty::I32, 0x9e37_79b9 + block as u128);
+                let salt = b.iconst(Ty::I32, 0x9e37_79b9 + u128::try_from(block).unwrap());
                 let shift = b.iconst(Ty::I32, 13);
                 for _ in 0..24 {
                     let rotated = b.binary(Op::Rotl, Flags::NONE, state, shift);
@@ -1262,7 +1465,7 @@ mod codec_tests {
     use crate::{BlockKind, Builder, builder::Variadic, func::Conv};
     use blaze_own::testing::TestHeap;
 
-    fn sample() -> Bytes<u8, TestHeap> {
+    fn sample() -> PackedSample {
         let mut b = Builder::<TestHeap>::new_in(64, TestHeap);
         let sig = b.sig(Conv::C, Variadic::No, &[], &[]);
         b.set_signature(sig);
@@ -1271,7 +1474,7 @@ mod codec_tests {
         let x = b.iconst(Ty::I32, 0x1234_5678);
         b.binary(Op::Add, Flags::NUW, x, x);
         b.ret(&[]);
-        pack_lir(&b.finish_checked().unwrap().view(), TestHeap).unwrap()
+        pack_sample(&b.finish_checked().unwrap().view()).unwrap()
     }
 
     fn reject(bytes: &[u8]) -> Error {
@@ -1281,7 +1484,7 @@ mod codec_tests {
     fn start(bytes: &[u8], column: usize) -> usize {
         let mut offset = HEADER;
         for i in 0..column {
-            offset += (word(&bytes[PREFIX + 8 * i + 4..]) as usize).next_multiple_of(4);
+            offset += crate::index(word(&bytes[PREFIX + 8 * i + 4..])).next_multiple_of(4);
         }
         offset
     }
@@ -1300,7 +1503,7 @@ mod codec_tests {
     #[test]
     fn unbuilt_function_is_not_a_verified_empty_body() {
         let f = Func::new_in(Head { ptr_bits: 64, sig: 0, attrs: 0 }, TestHeap);
-        assert!(matches!(pack_lir(&f.view(), TestHeap), Err(Error::InvalidData(_))));
+        assert!(matches!(pack_sample(&f.view()), Err(Error::InvalidData(_))));
     }
 
     #[test]
@@ -1312,13 +1515,21 @@ mod codec_tests {
         let columns = decoded.view().lengths().iter().filter(|(_, n)| *n > 0).count();
         assert_eq!(counter.seen(), columns);
         let encoder = FailAt::never(TestHeap);
-        assert_eq!(pack_lir(&decoded.view(), &encoder).unwrap().as_slice(), bytes.as_slice());
+        let provider = blaze_own::Erased::new(&encoder);
+        let arena = provider.handle();
+        let encoded = LinearGuard::new(pack_lir(&decoded.view(), arena).unwrap(), |v: cap::Vec<u8>| {
+            with alloc = arena { v.free() }
+        });
+        assert_eq!(encoded.as_slice(), bytes.as_slice());
         assert_eq!(encoder.seen(), 1);
         encoder.fail_at(1);
-        assert!(matches!(pack_lir(&decoded.view(), &encoder), Err(Error::AllocationFailed)));
+        let refused = pack_lir(&decoded.view(), arena).map(|v| LinearGuard::new(v, |v: cap::Vec<u8>| {
+            with alloc = arena { v.free() }
+        }));
+        assert!(matches!(refused, Err(Error::Allocation(_))));
         for i in 0..columns {
             let fail = FailAt::at(TestHeap, i);
-            assert!(matches!(unpack_lir_in(&bytes, &fail), Err(Error::AllocationFailed)));
+            assert!(matches!(unpack_lir_in(&bytes, &fail), Err(Error::Reserve(_))));
         }
         bytes[PREFIX..PREFIX + 4].copy_from_slice(&u32::MAX.to_le_bytes());
         let fail = FailAt::at(TestHeap, 0);
@@ -1332,7 +1543,7 @@ mod codec_tests {
         for n in 0..bytes.len() {
             assert!(unpack_lir_in(&bytes[..n], TestHeap).is_err(), "accepted {n} bytes");
         }
-        bytes.push(0);
+        with alloc = blaze_own::testing::heap().alloc() { bytes.push(0) };
         assert_eq!(reject(&bytes), Error::TrailingBytes);
         assert_eq!(bytes.pop(), Some(0));
         for (i, expected) in [
@@ -1362,8 +1573,8 @@ mod codec_tests {
         // Two palette entries, I32 and NONE. Reserved bit 13 is invalid.
         assert_eq!(tamper(2, 3, 0x20), Error::InvalidType);
         // The type is legal, but narrowing the palette leaves high bits in the literal.
-        assert!(matches!(tamper(2, 2, Ty::I8.0 as u8), Error::InvalidData(_)));
-        assert_eq!(tamper(2, 4, Ty::I32.0 as u8), Error::InvalidType);
+        assert!(matches!(tamper(2, 2, u8::try_from(Ty::I8.0).unwrap()), Error::InvalidData(_)));
+        assert_eq!(tamper(2, 4, u8::try_from(Ty::I32.0).unwrap()), Error::InvalidType);
         assert_eq!(tamper(2, 6, 0x20), Error::BadPaletteIndex);
         // Three indices leave the last high nibble unused, even for an in-range index.
         assert_eq!(tamper(2, 7, 0x11), Error::BadPaletteIndex);
@@ -1391,41 +1602,41 @@ mod codec_tests {
         b.begin(exit);
         b.ret(&[]);
         let mut f = b.finish_checked().unwrap();
-        let bytes = pack_lir(&f.view(), TestHeap).unwrap();
+        let bytes = pack_sample(&f.view()).unwrap();
         assert_eq!(unpack_lir_in(&bytes, TestHeap).unwrap().view(), f.view());
 
         f.data[half.index()] |= 1 << 16;
-        assert!(matches!(pack_lir(&f.view(), TestHeap), Err(Error::InvalidData(_))));
+        assert!(matches!(pack_sample(&f.view()), Err(Error::InvalidData(_))));
         f.data[half.index()] = 0xffff;
-        let at = f.data[vector.index()] as usize;
+        let at = crate::index(f.data[vector.index()]);
         f.extra[at] |= 16;
-        assert!(matches!(pack_lir(&f.view(), TestHeap), Err(Error::InvalidData(_))));
+        assert!(matches!(pack_sample(&f.view()), Err(Error::InvalidData(_))));
         f.extra[at] = 15;
         f.tys[full.index()] = full_ty.with_elem(crate::Scalar::Sampler).0;
-        assert!(matches!(pack_lir(&f.view(), TestHeap), Err(Error::InvalidData(_))));
+        assert!(matches!(pack_sample(&f.view()), Err(Error::InvalidData(_))));
         f.tys[full.index()] = full_ty.0;
-        let at = f.data[wide.index()] as usize + 1;
+        let at = crate::index(f.data[wide.index()]) + 1;
         f.extra[at] = 0;
-        assert!(matches!(pack_lir(&f.view(), TestHeap), Err(Error::InvalidData(_))));
+        assert!(matches!(pack_sample(&f.view()), Err(Error::InvalidData(_))));
         f.extra[at] = 1;
         f.tys[quad.index()] = Ty::I128.0;
-        assert!(matches!(pack_lir(&f.view(), TestHeap), Err(Error::InvalidData(_))));
+        assert!(matches!(pack_sample(&f.view()), Err(Error::InvalidData(_))));
         f.tys[quad.index()] = Ty::F128.0;
         f.tys[null.index()] = Ty::I64.0;
-        assert!(matches!(pack_lir(&f.view(), TestHeap), Err(Error::InvalidData(_))));
+        assert!(matches!(pack_sample(&f.view()), Err(Error::InvalidData(_))));
         f.tys[null.index()] = Ty::PTR.0;
         // Scrutinee, default block, zero arguments, case count, first case.
-        let at = f.data[f.view().terminator(entry)] as usize + 4;
+        let at = crate::index(f.data[f.view().terminator(entry)]) + 4;
         assert_eq!(f.extra[at], 255);
         f.extra[at] |= 256;
-        assert!(matches!(pack_lir(&f.view(), TestHeap), Err(Error::InvalidData(_))));
+        assert!(matches!(pack_sample(&f.view()), Err(Error::InvalidData(_))));
     }
 
     #[test]
     fn every_tag_and_partial_group() {
         let boundaries = [0, 1, 255, 256, 65535, 65536, 0xff_ffff, 0x100_0000, u32::MAX];
         for n in 0..=boundaries.len() {
-            let mut packed = Bytes::<u8, TestHeap>::new_in(TestHeap);
+            let mut packed = Vec::<u8, TestHeap>::new_in(TestHeap);
             put_groups(&mut packed, boundaries[..n].iter().copied()).unwrap();
             let col = Column { n, bytes: &packed };
             col.check_groups(n).unwrap();
@@ -1446,10 +1657,10 @@ mod codec_tests {
                 assert_eq!(unzig(zig(*w)), *w);
             }
             for n in 1..=4 {
-                let mut packed = Bytes::<u8, TestHeap>::new_in(TestHeap);
+                let mut packed = Vec::<u8, TestHeap>::new_in(TestHeap);
                 put_groups(&mut packed, words[..n].iter().copied()).unwrap();
                 if n == 4 {
-                    assert_eq!(packed[0] as usize, tag);
+                    assert_eq!(usize::from(packed[0]), tag);
                 }
                 let col = Column { n, bytes: &packed };
                 col.check_groups(n).unwrap();
@@ -1473,16 +1684,16 @@ mod codec_tests {
         for (a, b) in PAIRS {
             ops.extend_from_slice(&[a.to_byte(), b.to_byte()]);
         }
-        let mut bytes = Bytes::<u8, TestHeap>::new_in(TestHeap);
-        put_ops(&mut bytes, &ops);
+        let mut bytes = Vec::<u8, TestHeap>::new_in(TestHeap);
+        put_ops(&mut bytes, &ops).unwrap();
         let mut dst = Vec::with_capacity_in(ops.len(), TestHeap);
         get_ops(Column { n: ops.len(), bytes: &bytes }, &mut dst).unwrap();
         assert_eq!(ops, dst);
         for (i, &(a, b)) in PAIRS.iter().enumerate() {
             let pair = [a.to_byte(), b.to_byte()];
             bytes.clear();
-            put_ops(&mut bytes, &pair);
-            assert_eq!(&bytes[..], &[PAIR + i as u8]);
+            put_ops(&mut bytes, &pair).unwrap();
+            assert_eq!(&bytes[..], &[PAIR + u8::try_from(i).unwrap()]);
             dst.clear();
             get_ops(Column { n: 2, bytes: &bytes }, &mut dst).unwrap();
             assert_eq!(dst.as_slice(), &pair);
@@ -1491,7 +1702,7 @@ mod codec_tests {
             ops.clear();
             ops.resize(n, Op::Add.to_byte());
             bytes.clear();
-            put_ops(&mut bytes, &ops);
+            put_ops(&mut bytes, &ops).unwrap();
             dst.clear();
             get_ops(Column { n, bytes: &bytes }, &mut dst).unwrap();
             assert_eq!(ops, dst);
@@ -1513,12 +1724,12 @@ mod codec_tests {
         let n = 65538;
         let mut flags = Vec::with_capacity_in(n, TestHeap);
         flags.resize(n, 0);
-        let mut bytes = Bytes::<u8, TestHeap>::new_in(TestHeap);
-        put_flags(&mut bytes, &flags);
+        let mut bytes = Vec::<u8, TestHeap>::new_in(TestHeap);
+        put_flags(&mut bytes, &flags).unwrap();
         assert!(bytes.is_empty());
         flags[0] = Flags::NUW.0;
         flags[n - 1] = Flags::VOLATILE.0;
-        put_flags(&mut bytes, &flags);
+        put_flags(&mut bytes, &flags).unwrap();
         let mut dst = Vec::with_capacity_in(n, TestHeap);
         get_flags(Column { n, bytes: &bytes }, &mut dst).unwrap();
         assert_eq!(flags, dst);
@@ -1530,7 +1741,7 @@ mod codec_tests {
     #[test]
     fn palette_preserves_first_use_across_sparse_words_and_rejects_duplicates() {
         let types = [0xffff, 0x8000, 0xffc0, 0xffff, 0x8000];
-        let mut bytes = Bytes::<u8, TestHeap>::new_in(TestHeap);
+        let mut bytes = Vec::<u8, TestHeap>::new_in(TestHeap);
         put_types(&mut bytes, &types).unwrap();
         assert_eq!(&bytes[..], &[3, 0, 255, 255, 0, 128, 192, 255, 0x10, 0x02, 0x01]);
         bytes[6] = 255;
@@ -1548,7 +1759,7 @@ mod codec_tests {
             types.push(Ty::compound(i * 64).unwrap().0);
         }
         for n in [256, 257] {
-            let mut bytes = Bytes::<u8, TestHeap>::new_in(TestHeap);
+            let mut bytes = Vec::<u8, TestHeap>::new_in(TestHeap);
             put_types(&mut bytes, &types[..n]).unwrap();
             assert_eq!(&bytes[..2], if n == 256 { &[0, 1] } else { &[0, 0] });
             let mut decoded = Vec::new_in(TestHeap);
@@ -1562,12 +1773,12 @@ mod codec_tests {
         for n in [0, 1, 2, 3, 16, 17, 256, 257] {
             let mut types = Vec::new_in(TestHeap);
             for i in 0..n {
-                types.push(Ty::compound(i as u32).unwrap().0);
+                types.push(Ty::compound(u32::try_from(i).unwrap()).unwrap().0);
             }
             if n > 0 {
                 types.push(types[0]);
             }
-            let mut bytes = Bytes::<u8, TestHeap>::new_in(TestHeap);
+            let mut bytes = Vec::<u8, TestHeap>::new_in(TestHeap);
             put_types(&mut bytes, &types).unwrap();
             let count = types.len();
             let expected = match n {

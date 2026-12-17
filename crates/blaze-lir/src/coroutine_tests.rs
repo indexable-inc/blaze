@@ -44,7 +44,7 @@ const PREFIX: u32 = 16;
 const PENDING: u64 = 0;
 const READY: u64 = 1;
 /// The entry parameters: the state pointer, then the context.
-const STATE: usize = 0;
+const STATE: u32 = 0;
 const CX: usize = 1;
 const FUEL: u64 = 200_000;
 
@@ -119,8 +119,8 @@ impl World {
     fn new(state_bytes: usize, upvars: [u64; 2]) -> World {
         let mut bytes = vec![Byte::Uninit; state_bytes];
         for (i, upvar) in upvars.iter().enumerate() {
-            for j in 0..8 {
-                bytes[8 * i + j] = Byte::Int((upvar >> (8 * j)) as u8);
+            for (j, byte) in upvar.to_le_bytes().into_iter().enumerate() {
+                bytes[8 * i + j] = Byte::Int(byte);
             }
         }
         World { regions: vec![Region { bytes, live: true }], trace: Default::default(), fuel: FUEL }
@@ -129,8 +129,8 @@ impl World {
     fn frame(&mut self, view: View<'_>) -> Frame {
         let mut slots = Vec::new();
         for rec in view.slots {
-            slots.push(self.regions.len() as u32);
-            self.regions.push(Region { bytes: vec![Byte::Uninit; rec.size as usize], live: true });
+            slots.push(u32::try_from(self.regions.len()).expect("test region count"));
+            self.regions.push(Region { bytes: vec![Byte::Uninit; crate::index(rec.size)], live: true });
         }
         Frame { values: vec![None; view.len()], slots }
     }
@@ -138,22 +138,21 @@ impl World {
     /// A call returned: its frame is gone.
     fn end(&mut self, frame: &Frame) {
         for &region in &frame.slots {
-            self.regions[region as usize].live = false;
+            self.regions[crate::index(region)].live = false;
         }
     }
 
     fn span(&mut self, ptr: Val, offset: i32, bytes: usize) -> Result<&mut [Byte], Fault> {
         match ptr {
             Val::Ptr { region, at } => {
-                let region = &mut self.regions[region as usize];
+                let region = &mut self.regions[crate::index(region)];
                 if !region.live {
                     return Err(OLD_FRAME);
                 }
-                let first = at + i64::from(offset);
-                if first < 0 || first as usize + bytes > region.bytes.len() {
-                    return Err("an access out of its region");
-                }
-                Ok(&mut region.bytes[first as usize..first as usize + bytes])
+                let first = at.checked_add(i64::from(offset)).ok_or("address overflow")?;
+                let Ok(first) = usize::try_from(first) else { return Err("an access out of its region") };
+                let end = first.checked_add(bytes).ok_or("address overflow")?;
+                region.bytes.get_mut(first..end).ok_or("an access out of its region")
             }
             Val::Undef => Err(UNDEF),
             Val::Int(_) => Err("an integer used as a pointer"),
@@ -167,12 +166,12 @@ impl World {
                 Byte::Uninit => Err(UNINIT),
                 Byte::Int(_) => Err("a pointer loaded from integer bytes"),
                 Byte::Ptr { region, at, .. } => {
-                    let whole = bytes.iter().enumerate().all(|(i, &byte)| byte == Byte::Ptr { region, at, part: i as u8 });
+                    let whole = bytes.iter().enumerate().all(|(i, &byte)| byte == Byte::Ptr { region, at, part: u8::try_from(i).expect("pointer byte") });
                     if whole { Ok(Val::Ptr { region, at }) } else { Err("a pointer loaded from parts of two") }
                 }
             };
         }
-        let bytes = self.span(ptr, offset, (ty.bits(64) / 8) as usize)?;
+        let bytes = self.span(ptr, offset, crate::index(ty.bits(64) / 8))?;
         let mut value = 0u64;
         for (i, &byte) in bytes.iter().enumerate() {
             match byte {
@@ -189,13 +188,13 @@ impl World {
             Val::Undef => Err(UNDEF),
             Val::Ptr { region, at } => {
                 for (i, byte) in self.span(ptr, offset, 8)?.iter_mut().enumerate() {
-                    *byte = Byte::Ptr { region, at, part: i as u8 };
+                    *byte = Byte::Ptr { region, at, part: u8::try_from(i).expect("pointer byte") };
                 }
                 Ok(())
             }
             Val::Int(value) => {
-                for (i, byte) in self.span(ptr, offset, (ty.bits(64) / 8) as usize)?.iter_mut().enumerate() {
-                    *byte = Byte::Int((value >> (8 * i)) as u8);
+                for (i, byte) in self.span(ptr, offset, crate::index(ty.bits(64) / 8))?.iter_mut().enumerate() {
+                    *byte = Byte::Int(value.to_le_bytes()[i]);
                 }
                 Ok(())
             }
@@ -248,12 +247,12 @@ fn run(world: &mut World, view: View<'_>, frame: &mut Frame, mut block: Block) -
         for inst in view.params(block).end..view.block(block).end {
             world.fuel = world.fuel.checked_sub(1).ok_or("out of fuel")?;
             let op = view.op(inst);
-            let ty = view.ty(Value(inst as u32));
+            let ty = view.ty(Value(u32::try_from(inst).expect("instruction index")));
             let mut o = view.operands(inst);
             let made = match op {
                 Op::Iconst => {
                     let word = o.imm();
-                    Some(Val::Int(if ty.bits(64) > 32 { word as i32 as i64 as u64 } else { u64::from(word) }))
+                    Some(Val::Int(if ty.bits(64) > 32 { u64::from_ne_bytes(i64::from(i32::from_ne_bytes(word.to_ne_bytes())).to_ne_bytes()) } else { u64::from(word) }))
                 }
                 Op::IconstWide => {
                     let words = o.constant();
@@ -285,14 +284,14 @@ fn run(world: &mut World, view: View<'_>, frame: &mut Frame, mut block: Block) -
                 Op::SlotAddr => Some(Val::Ptr { region: frame.slots[o.slot().index()], at: 0 }),
                 Op::SlotLive | Op::SlotDead => {
                     let region = frame.slots[o.slot().index()];
-                    world.regions[region as usize].bytes.fill(Byte::Uninit);
+                    world.regions[crate::index(region)].bytes.fill(Byte::Uninit);
                     None
                 }
                 Op::PtrAdd => {
                     let ptr = get(frame, o.value())?;
                     let by = int(frame, o.value())?;
                     match ptr {
-                        Val::Ptr { region, at } => Some(Val::Ptr { region, at: at.wrapping_add(by as i64) }),
+                        Val::Ptr { region, at } => Some(Val::Ptr { region, at: at.wrapping_add(i64::from_ne_bytes(by.to_ne_bytes())) }),
                         Val::Undef => return Err(UNDEF),
                         Val::Int(_) => return Err("an integer used as a pointer"),
                     }
@@ -405,9 +404,9 @@ fn run(world: &mut World, view: View<'_>, frame: &mut Frame, mut block: Block) -
 /// The body as it is written: `cancel` is `None` to run to the end, `Some(0)` to drop the
 /// state before its first poll, `Some(n)` to drop it parked at its n-th Pending.
 fn direct(view: View<'_>, shape: Shape, upvars: [u64; 2], cancel: Option<u32>) -> Result<Vec<Event>, Fault> {
-    let mut world = World::new(PREFIX as usize, upvars);
+    let mut world = World::new(crate::index(PREFIX), upvars);
     let mut frame = world.frame(view);
-    frame.values[STATE] = Some(Val::Ptr { region: 0, at: 0 });
+    frame.values[crate::index(STATE)] = Some(Val::Ptr { region: 0, at: 0 });
     if cancel == Some(0) {
         return match run(&mut world, view, &mut frame, shape.unresumed)? {
             Stop::Cancelled => {
@@ -462,10 +461,10 @@ fn direct(view: View<'_>, shape: Shape, upvars: [u64; 2], cancel: Option<u32>) -
 fn machine<A: Allocator>(split: &Split<A>, upvars: [u64; 2], cancel: Option<u32>, most_polls: u64) -> Result<Vec<Event>, Fault> {
     let (poll, glue) = (split.poll.view(), split.drop.view());
     let layout = &split.layout;
-    let mut world = World::new(layout.size as usize, upvars);
+    let mut world = World::new(crate::index(layout.size), upvars);
     let state = Val::Ptr { region: 0, at: 0 };
     // Whoever makes the state stores `Unresumed`.
-    world.store(Val::Int(0), layout.tag_ty, state, layout.tag_offset as i32)?;
+    world.store(Val::Int(0), layout.tag_ty, state, i32::try_from(layout.tag_offset).expect("tag offset"))?;
     let dropped = |world: &mut World| -> Result<(), Fault> {
         let mut frame = world.frame(glue);
         frame.values[0] = Some(state);
@@ -495,7 +494,7 @@ fn machine<A: Allocator>(split: &Split<A>, upvars: [u64; 2], cancel: Option<u32>
             break;
         }
         let mut frame = world.frame(poll);
-        frame.values[STATE] = Some(state);
+        frame.values[crate::index(STATE)] = Some(state);
         frame.values[CX] = Some(Val::Int(polls));
         let stop = run(&mut world, poll, &mut frame, Block(0))?;
         world.end(&frame);
@@ -522,7 +521,7 @@ fn machine<A: Allocator>(split: &Split<A>, upvars: [u64; 2], cancel: Option<u32>
             // future while the panic passes, and that drop must do nothing.
             Stop::Unwound => {
                 world.trace.push(Event::Unwound);
-                if world.load(state, layout.tag_offset as i32, layout.tag_ty)? != Val::Int(u64::from(PANICKED)) {
+                if world.load(state, i32::try_from(layout.tag_offset).expect("tag offset"), layout.tag_ty)? != Val::Int(u64::from(PANICKED)) {
                     return Err(POISONED);
                 }
                 dropped(&mut world)?;
@@ -539,12 +538,13 @@ fn agree<A: Allocator>(view: View<'_>, shape: Shape, split: &Split<A>, upvars: [
     let texts = || format!("{}\npoll:\n{}\ndrop:\n{}", print(view), print(split.poll.view()), print(split.drop.view()));
     for (name, func) in [("poll", &split.poll), ("drop", &split.drop)] {
         verify(func.view()).map_err(|e| Broke::Oracle(format!("the {name} is not LIR: {e}\n{}", texts())))?;
-        if func.ops.iter().any(|&op| op == Op::Suspend as u8 || op == Op::Cancelled as u8) {
+        if func.ops.iter().any(|&op| op == Op::Suspend.to_byte() || op == Op::Cancelled.to_byte()) {
             return Err(Broke::Oracle(format!("a `suspend` or `cancelled` left in the {name}\n{}", texts())));
         }
     }
     let full = direct(view, shape, upvars, None).map_err(|f| Broke::Harness(format!("the direct run: {f}\n{}", texts())))?;
-    let yields = full.iter().filter(|event| matches!(event, Event::Out(values) if values.first() == Some(&PENDING))).count() as u32;
+    let yields = full.iter().filter(|event| matches!(event, Event::Out(values) if values.first() == Some(&PENDING))).count();
+    let yields = u32::try_from(yields).expect("yield count bounded by test fuel");
     let mut schedules = blaze_own::LinearGuard::new(
         blaze_own::cap::Vec::new(),
         move |v: blaze_own::cap::Vec<Option<u32>>| with alloc = blaze_own::testing::heap().alloc() { v.free() },
@@ -604,13 +604,13 @@ struct Gen<'t> {
 
 impl Gen<'_> {
     fn int(&self) -> Value {
-        self.ints[self.t.below(self.ints.len() as u64, "an integer") as usize]
+        self.ints[usize::try_from(self.t.below(crate::size64(self.ints.len()), "an integer")).expect("test index")]
     }
 
     /// The address of a slot, made here, and a cell's offset in it.
     fn cell(&mut self) -> (Value, i32) {
-        let slot = self.slots[self.t.below(self.slots.len() as u64, "a slot") as usize];
-        let cell = self.t.below(u64::from(CELLS), "a cell") as i32;
+        let slot = self.slots[usize::try_from(self.t.below(crate::size64(self.slots.len()), "a slot")).expect("test index")];
+        let cell = i32::try_from(self.t.below(u64::from(CELLS), "a cell")).expect("test cell");
         (self.b.slot_addr(slot), 8 * cell)
     }
 
@@ -635,7 +635,7 @@ impl Gen<'_> {
     /// A pointer to a cell, as a new value.
     fn pointer(&mut self) -> Value {
         let (slot, at) = self.cell();
-        let by = self.b.iconst(Ty::I64, at as u128);
+        let by = self.b.iconst(Ty::I64, u128::try_from(at).expect("nonnegative cell offset"));
         self.b.ptr_add(Flags::NONE, slot, by)
     }
 
@@ -648,7 +648,7 @@ impl Gen<'_> {
                 self.load(slot, at)
             }
             2 if !self.ptrs.is_empty() => {
-                let ptr = self.ptrs[self.t.below(self.ptrs.len() as u64, "a pointer") as usize];
+                let ptr = self.ptrs[usize::try_from(self.t.below(crate::size64(self.ptrs.len()), "a pointer")).expect("test index")];
                 self.load(ptr, 0)
             }
             _ => {
@@ -784,7 +784,7 @@ impl Gen<'_> {
             }
             7 => {
                 if !self.ptrs.is_empty() {
-                    let ptr = self.ptrs[self.t.below(self.ptrs.len() as u64, "a pointer") as usize];
+                    let ptr = self.ptrs[usize::try_from(self.t.below(crate::size64(self.ptrs.len()), "a pointer")).expect("test index")];
                     let value = self.int();
                     self.store(value, ptr, 0);
                 }
@@ -864,8 +864,8 @@ fn random_body(t: &Tape) -> Result<Made, BuildError> {
     for s in 0..g.slots.len() {
         for cell in 0..CELLS {
             let slot = g.b.slot_addr(g.slots[s]);
-            let value = g.b.iconst(Ty::I64, 10 * s as u128 + u128::from(cell) + 1);
-            g.store(value, slot, 8 * cell as i32);
+            let value = g.b.iconst(Ty::I64, 10 * u128::from(crate::size64(s)) + u128::from(cell) + 1);
+            g.store(value, slot, 8 * i32::try_from(cell).expect("test cell"));
         }
     }
     let first = g.b.slot_addr(g.slots[0]);
@@ -892,15 +892,16 @@ fn random_body(t: &Tape) -> Result<Made, BuildError> {
     let Gen { b, temps, .. } = g;
     let func = b.finish_checked()?;
     // Blocks are numbered in the order they were begun: the unresumed block is the last.
-    let unresumed = Block(func.block_starts.len() as u32 - 1);
-    Ok(Made { func, shape: Shape { state_param: STATE as u32, prefix_size: PREFIX, prefix_align: 3, unresumed }, temps })
+    let unresumed = Block(u32::try_from(func.block_starts.len()).expect("LIR block count") - 1);
+    Ok(Made { func, shape: Shape { state_param: STATE, prefix_size: PREFIX, prefix_align: 3, unresumed }, temps })
 }
 
 fn split_error(e: CoroutineError, view: View<'_>) -> Broke {
     use crate::coroutine::CoroutineError as Error;
     match e {
         Error::Output(..) => Broke::Oracle(format!("{e}\n{}", print(view))),
-        Error::Verify(_) | Error::State { .. } | Error::Shape { .. } | Error::Refused { .. }
+        Error::Allocation(_) | Error::StampStorage { .. } | Error::FramePacking { .. }
+        | Error::Verify(_) | Error::State { .. } | Error::Shape { .. } | Error::Refused { .. }
         | Error::PointTwice { .. } | Error::PointRange { .. } | Error::CancelledOnResume { .. }
         | Error::SuspendOnCancel { .. } | Error::ReturnOnCancel { .. } | Error::Spill { .. }
         | Error::NotCarried { .. } | Error::TooLarge | Error::PastRegion { .. }
@@ -998,7 +999,7 @@ fn the_state_holds_what_crosses_a_suspend_and_nothing_else() {
     b.begin(unresumed);
     b.cancelled();
     let func = b.finish_checked().expect("the body is LIR");
-    let shape = Shape { state_param: STATE as u32, prefix_size: PREFIX, prefix_align: 3, unresumed: Block(3) };
+    let shape = Shape { state_param: STATE, prefix_size: PREFIX, prefix_align: 3, unresumed: Block(3) };
     let split = split(func.view(), shape, TestHeap).expect("the body splits");
     let layout = &split.layout;
     assert_eq!((layout.size, layout.align, layout.tag_offset, layout.tag_ty, layout.points), (40, 3, 32, Ty::I8, 1));
@@ -1079,7 +1080,7 @@ fn paths_that_end_the_wrong_way_are_refused() {
         b.cancelled();
         b.finish_checked().expect("the body is LIR")
     };
-    let shape = Shape { state_param: STATE as u32, prefix_size: PREFIX, prefix_align: 3, unresumed: Block(3) };
+    let shape = Shape { state_param: STATE, prefix_size: PREFIX, prefix_align: 3, unresumed: Block(3) };
     assert_eq!(split(body(true).view(), shape, TestHeap).err(), Some(CoroutineError::ReturnOnCancel { block: 2 }));
     assert_eq!(split(body(false).view(), shape, TestHeap).err(), Some(CoroutineError::CancelledOnResume { block: 1 }));
 }
@@ -1132,7 +1133,7 @@ fn eval_split_polls(split: &Split<TestHeap>, upvars: [u64; 2], contexts: &[u64])
     b.store(Flags::NONE, u0, state, 0, MemAttrs::default());
     b.store(Flags::NONE, u1, state, 8, MemAttrs::default());
     let zero_tag = b.iconst(layout.tag_ty, 0);
-    b.store(Flags::NONE, zero_tag, state, layout.tag_offset as i32, MemAttrs::default());
+    b.store(Flags::NONE, zero_tag, state, i32::try_from(layout.tag_offset).expect("tag offset"), MemAttrs::default());
 
     let mut outs = Vec::with_capacity(contexts.len() * 2);
     for &cx_val in contexts {
@@ -1153,7 +1154,7 @@ fn eval_split_polls(split: &Split<TestHeap>, upvars: [u64; 2], contexts: &[u64])
             assert_eq!(vals.len(), contexts.len() * 2);
             vals.chunks_exact(2)
                 .map(|pair| match (pair[0], pair[1]) {
-                    (EvalVal::Int(tag), EvalVal::Int(val)) => (tag as u64, val as u64),
+                    (EvalVal::Int(tag), EvalVal::Int(val)) => (u64::try_from(tag).expect("i64 tag"), u64::try_from(val).expect("i64 value")),
                     other => panic!("expected (Int, Int) from poll, got {other:?}"),
                 })
                 .collect()
@@ -1226,8 +1227,8 @@ fn disjoint_cross_suspend_values_share_frame_slot_and_eval_bit_exact() {
     b.cancelled();
 
     let func = b.finish_checked().expect("disjoint multi-suspend coroutine is valid LIR");
-    let unresumed_blk = Block(func.block_starts.len() as u32 - 1);
-    let shape = Shape { state_param: STATE as u32, prefix_size: PREFIX, prefix_align: 3, unresumed: unresumed_blk };
+    let unresumed_blk = Block(u32::try_from(func.block_starts.len()).expect("LIR block count") - 1);
+    let shape = Shape { state_param: STATE, prefix_size: PREFIX, prefix_align: 3, unresumed: unresumed_blk };
 
     let colored = split(func.view(), shape, TestHeap).expect("colored split succeeds");
     let naive = split_planted(func.view(), shape, Plant::NoOverlap, TestHeap).expect("naive split succeeds");
@@ -1302,8 +1303,8 @@ fn interfering_cross_suspend_values_never_alias_same_offset() {
     b.cancelled();
 
     let func = b.finish_checked().expect("interfering coroutine is valid LIR");
-    let unresumed_blk = Block(func.block_starts.len() as u32 - 1);
-    let shape = Shape { state_param: STATE as u32, prefix_size: PREFIX, prefix_align: 3, unresumed: unresumed_blk };
+    let unresumed_blk = Block(u32::try_from(func.block_starts.len()).expect("LIR block count") - 1);
+    let shape = Shape { state_param: STATE, prefix_size: PREFIX, prefix_align: 3, unresumed: unresumed_blk };
 
     let colored = split(func.view(), shape, TestHeap).expect("colored split succeeds");
     let naive = split_planted(func.view(), shape, Plant::NoOverlap, TestHeap).expect("naive split succeeds");
@@ -1385,10 +1386,10 @@ fn same_block_and_def_before_use_values_never_clobber_each_other() {
 
     let func = b.finish_checked().expect("branch-split coroutine is valid LIR");
     let shape = Shape {
-        state_param: STATE as u32,
+        state_param: STATE,
         prefix_size: PREFIX,
         prefix_align: 3,
-        unresumed: Block(func.block_starts.len() as u32 - 1),
+        unresumed: Block(u32::try_from(func.block_starts.len()).expect("LIR block count") - 1),
     };
     let split_branch = split(func.view(), shape, TestHeap).expect("branch-split splits");
     let r_v0 = value_range_of(&split_branch, v0);
@@ -1437,10 +1438,10 @@ fn same_block_and_def_before_use_values_never_clobber_each_other() {
 
     let func2 = b2.finish_checked().expect("def-before-use coroutine is valid LIR");
     let shape2 = Shape {
-        state_param: STATE as u32,
+        state_param: STATE,
         prefix_size: PREFIX,
         prefix_align: 3,
-        unresumed: Block(func2.block_starts.len() as u32 - 1),
+        unresumed: Block(u32::try_from(func2.block_starts.len()).expect("LIR block count") - 1),
     };
     let split2 = split(func2.view(), shape2, TestHeap).expect("def-before-use splits");
     let r_w0 = value_range_of(&split2, w0);
@@ -1507,10 +1508,10 @@ fn mixed_type_disjoint_values_preserve_alignment_and_eval_bit_exact() {
 
     let func = b.finish_checked().expect("mixed-type coroutine is valid LIR");
     let shape = Shape {
-        state_param: STATE as u32,
+        state_param: STATE,
         prefix_size: PREFIX,
         prefix_align: 3,
-        unresumed: Block(func.block_starts.len() as u32 - 1),
+        unresumed: Block(u32::try_from(func.block_starts.len()).expect("LIR block count") - 1),
     };
     let colored = split(func.view(), shape, TestHeap).expect("mixed-type colored split succeeds");
     let naive = split_planted(func.view(), shape, Plant::NoOverlap, TestHeap).expect("mixed-type naive split succeeds");

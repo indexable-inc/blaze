@@ -16,7 +16,7 @@
 use core::alloc::Allocator;
 
 use blaze_hash::{FixedState, Map, MapOpts};
-use blaze_own::{Alloc, Vec};
+use blaze_own::Alloc;
 
 use super::{
     scratch_filled, scratch_vec,
@@ -775,8 +775,8 @@ pub fn unroll_scalar_loops<A: Allocator + Copy>(
     func.block_kinds.clear();
 
     let mut val_map = scratch_filled(len, NONE, wave_alloc);
-    let mut outer_fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
-    let mut header_fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
+    let mut outer_fixups: crate::GuardedVec<'_, ValFixup> = crate::scratch_vec(0, wave_alloc);
+    let mut header_fixups: crate::GuardedVec<'_, ValFixup> = crate::scratch_vec(0, wave_alloc);
     let mut header_upd = scratch_filled(plan.reductions.len(), NONE, wave_alloc);
     let mut exit_upd = scratch_filled(plan.reductions.len(), NONE, wave_alloc);
     let unroll_u64 = u64::try_from(UNROLL_FACTOR).unwrap_or(4);
@@ -2095,7 +2095,7 @@ fn rewrite_rotation<A: Allocator + Copy>(
     let emit_cloned_header_br = |func: &mut Func<A>,
                                  val_map: &[u32],
                                  edge_args_at: usize,
-                                 target_fixups: &mut Vec<ValFixup, A>| {
+                                 target_fixups: &mut crate::GuardedVec<'_, ValFixup>| {
         let mut edge_args = blaze_own::LinearGuard::new(
             with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(n_params) },
             move |v: blaze_own::cap::Vec<EmitVal>| with alloc = wave_alloc { v.free() },
@@ -2111,7 +2111,7 @@ fn rewrite_rotation<A: Allocator + Copy>(
             with alloc = wave_alloc { blaze_own::cap::Vec::new() },
             move |v: blaze_own::cap::Vec<(u32, u32)>| with alloc = wave_alloc { v.free() },
         );
-        let mut local_fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
+        let mut local_fixups: crate::GuardedVec<'_, ValFixup> = crate::scratch_vec(0, wave_alloc);
         for (k, &arg) in edge_args.iter().enumerate() {
             match arg {
                 EmitVal::New(v) => set_at(&mut local_map, h_params.start + k, v),
@@ -2156,8 +2156,8 @@ fn rewrite_rotation<A: Allocator + Copy>(
     let mut val_map = scratch_filled(len, NONE, wave_alloc);
     let mut body_hp = scratch_filled(n_params, NONE, wave_alloc);
     let mut exit_hp = scratch_filled(n_params, NONE, wave_alloc);
-    let mut loop_fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
-    let mut outer_fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
+    let mut loop_fixups: crate::GuardedVec<'_, ValFixup> = crate::scratch_vec(0, wave_alloc);
+    let mut outer_fixups: crate::GuardedVec<'_, ValFixup> = crate::scratch_vec(0, wave_alloc);
     for b in 0..blocks {
         let bu = to_u32(b);
         let is_in_loop = plan.in_loop.contains_key(&bu) && bu != plan.header;

@@ -106,7 +106,7 @@ enum Alternate {
 fn origins<'s, A: Allocator + Copy>(
     view: &View<'_>,
     cfg: &CfgAnalysis<A>,
-    incoming: &dce::Incoming<A>,
+    incoming: &dce::Incoming<'_>,
     classify: &impl Fn(u32, usize) -> HeapFwdCallRole,
     scratch: Alloc<'s>,
 ) -> Option<GuardedVec<'s, u32>> {
@@ -614,7 +614,7 @@ pub fn forward_readonly_heap_clones<A: Allocator + Copy>(
     let cfg = CfgAnalysis::build(&view, alloc);
     let block_kept = scratch_filled(view.blocks(), true, grant);
     let jump = scratch_filled(view.len(), NONE, grant);
-    let incoming = dce::incoming(&view, &block_kept, &jump, &alloc);
+    let incoming = dce::incoming(&view, &block_kept, &jump, grant)?;
     let invalid = || SimplifyError::Refused { inst: 0, what: "invalid heap forwarding table index" };
     let root = origins(&view, &cfg, &incoming, &classify_call, grant).ok_or_else(invalid)?;
     if !cfg.dom_settled || root.iter().all(|&r| r == NONE) {

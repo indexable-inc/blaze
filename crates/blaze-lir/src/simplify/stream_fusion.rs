@@ -25,7 +25,6 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::Vec;
 
 use super::{
     SimplifyError,
@@ -395,7 +394,7 @@ fn fold_option_tags_and_branches<A: Allocator + Copy>(
     func.block_kinds.clear();
 
     let mut val_map = super::scratch_filled(len, NONE, wave_alloc);
-    let mut fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
+    let mut fixups: crate::GuardedVec<'_, ValFixup> = crate::scratch_vec(0, wave_alloc);
 
     for b in 0..blocks {
         func.block_starts.push(to_u32(func.ops.len()));
@@ -548,14 +547,12 @@ pub(crate) fn strict_operands(view: &View<'_>, inst: usize, mut visit: impl FnMu
 /// optimistic about selects and block parameters, then propagate every unknown
 /// input to its users. A loop-carried value stays defined iff no unknown reaches
 /// it, even through a backedge. Each forwarding edge is visited at most once.
-pub(crate) fn known_defined<A: Allocator + Copy>(
+pub(crate) fn known_defined<'a>(
     view: &View<'_>,
     has_pred: impl Fn(usize) -> bool,
-    alloc: A,
-) -> Vec<bool, A> {
-    let wave_allocator = blaze_own::Erased::new(alloc);
-    let wave_alloc = wave_allocator.handle();
-    let mut defined = super::dce::filled(view.len(), true, &alloc);
+    wave_alloc: blaze_own::Alloc<'a>,
+) -> crate::GuardedVec<'a, bool> {
+    let mut defined = super::scratch_filled(view.len(), true, wave_alloc);
     let mut work = super::scratch_vec(0, wave_alloc);
     let mut heads = super::scratch_filled(view.len(), None::<usize>, wave_alloc);
     let mut links = super::scratch_vec(0, wave_alloc);
@@ -768,7 +765,7 @@ fn fold_one_pure_filter_diamond<A: Allocator + Copy>(
 
     // An earlier strict use proves a value defined only on paths through that
     // block. Stamp facts with the branch block so they never leak to a sibling.
-    let defined = known_defined(&view, |b| at(&pred_count, b) != 0, alloc);
+    let defined = known_defined(&view, |b| at(&pred_count, b) != 0, wave_alloc);
     let mut observed = super::scratch_filled(len, NONE, wave_alloc);
 
     // Find the first eligible pure filter/map diamond.
@@ -916,13 +913,13 @@ fn fold_one_pure_filter_diamond<A: Allocator + Copy>(
     func.block_kinds.clear();
 
     let mut val_map = super::scratch_filled(len, NONE, wave_alloc);
-    let mut fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
+    let mut fixups: crate::GuardedVec<'_, ValFixup> = crate::scratch_vec(0, wave_alloc);
 
     let copy_pure_stripped = |v: &View<'_>,
                               inst: usize,
                               vmap: &[u32],
                               f: &mut Func<A>,
-                              fx: &mut Vec<ValFixup, A>|
+                              fx: &mut crate::GuardedVec<'_, ValFixup>|
      -> u32 {
         let mapped = copy_remapped_with_fixups(v, inst, vmap, None, f, fx);
         // Drop any UB promise flags (`nsw`/`nuw`/`exact`/`in_range`/fast-math) when speculating!

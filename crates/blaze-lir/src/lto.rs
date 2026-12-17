@@ -26,7 +26,7 @@ use crate::{
     Block, Flags, Op, Ty, View,
     body::{Bodies, BodyId, Datum, DatumId, Target},
     defunc::{ClosedDefault, DEFAULT_MAX_AUTO_TARGETS, DefuncSite, defunctionalize, defunctionalize_auto},
-    fastpath::{FastpathOpts, FastpathSplitRecord, split_leaf_fastpaths},
+    fastpath::{FastpathModuleResult, FastpathOpts, split_leaf_fastpaths},
     func::{FnAttrs, Func, RefId, RefKind, RefRec, SigId},
     inline::{
         ImportedRef, InlineError, InlinePolicy, SiteWeights, SummaryLookup,
@@ -42,7 +42,7 @@ use crate::{
         },
         HeapFwdCallRole, eliminate_redundant_checks, forward_readonly_heap_clones, fuse_streams,
         hoist_loop_invariants, if_convert, reduce_mod_ivs,
-        memssa::{optimize_memssa, scalarize_small_memops}, plan_opportunistic_inlining,
+        memssa::{optimize_memssa, scalarize_small_memops}, visit_opportunistic_inline_sites,
         plan_ssa_regalloc, promote_heap_to_stack, propagate, rewrite_local_aos_to_soa,
         scalar_replace, schedule_dag, slp_vectorize, speculative_devirt,
         superopt_a64, tail_duplicate_dispatch, thread_jumps, unroll_scalar_loops, unswitch_loops,
@@ -146,7 +146,7 @@ pub struct ModuleLto<A: Allocator> {
     /// Input bodies in their original order, followed by any outlined slow paths.
     pub bodies: OwnVec<OptimizedBody<A>, A>,
     /// Parent-to-slow edges in append order, after all inlining decisions.
-    pub fastpath_splits: OwnVec<FastpathSplitRecord, A>,
+    pub fastpath: Option<FastpathModuleResult<A>>,
     /// Number of strongly connected components discovered in the intra-module call graph.
     pub scc_count: usize,
     /// Total number of callee bodies spliced across all functions in the module.
@@ -286,7 +286,7 @@ fn checked_sccs<A: Allocator + Copy>(
             } else {
                 let finished_v = top.v;
                 let finished_low = *lowlink.get(v)?;
-                dfs.pop();
+                let _finished = dfs.pop();
                 if let Some(parent) = dfs.last() {
                     let low = lowlink.get_mut(to_idx(parent.v))?;
                     *low = (*low).min(finished_low);
@@ -578,7 +578,7 @@ fn build_module_call_graph<'a, A: Allocator + Copy>(
             });
             let mut ext_stack: GuardedVec<'_, (BodyId, View<'_>)> = guard_vec(cap::Vec::new(), scratch);
             let mut found: GuardedVec<'_, u32> = guard_vec(cap::Vec::new(), scratch);
-            seen_ext.insert(callee_id, ());
+            let _previous = seen_ext.insert(callee_id, ());
             ext_stack.push((callee_id, callee_view));
             while let Some((cur_id, cur_view)) = ext_stack.pop() {
                 crate::verify::structure(cur_view).map_err(SimplifyError::Verify)?;
@@ -600,7 +600,7 @@ fn build_module_call_graph<'a, A: Allocator + Copy>(
                             found.push(c_u32);
                         }
                     } else if !seen_ext.contains_key(&next_id) {
-                        seen_ext.insert(next_id, ());
+                        let _previous = seen_ext.insert(next_id, ());
                         ext_stack.push((next_id, next_view));
                     }
                 }
@@ -623,7 +623,7 @@ fn build_module_call_graph<'a, A: Allocator + Copy>(
             let pool_start = ext_pool.len();
             ext_pool.extend_from_slice(found.as_slice());
             let pool_end = ext_pool.len();
-            ext_cache.insert(callee_id, (pool_start, pool_end));
+            let _previous = ext_cache.insert(callee_id, (pool_start, pool_end));
             adj.extend_from_slice(found.as_slice());
         }
         if let Some(edge_slice) = adj.get_mut(edge_start..) {
@@ -650,7 +650,7 @@ fn build_module_call_graph<'a, A: Allocator + Copy>(
 }
 
 /// Register-pressure-aware inlining plan combining [`plan_ssa_regalloc`] and
-/// [`plan_opportunistic_inlining`] for a loop-bearing caller body.
+/// [`visit_opportunistic_inline_sites`] for a loop-bearing caller body.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct RegPressureInlinePlan {
     pub reg_plan: SsaRegPlan,
@@ -664,7 +664,7 @@ pub struct RegPressureInlinePlan {
 }
 
 /// Computes a register-pressure-aware [`InlinePolicy`] for `view` using [`plan_ssa_regalloc`]
-/// and [`plan_opportunistic_inlining`].
+/// and [`visit_opportunistic_inline_sites`].
 ///
 /// - When the caller is near or above `budget` (`estimated_gpr_spills > 0`,
 ///   `estimated_fpr_spills > 0`, or `gpr_headroom <= 2`), monotonically tightens
@@ -672,7 +672,7 @@ pub struct RegPressureInlinePlan {
 ///   so over-inlining does not trigger hot-loop spills.
 /// - When the caller has ample register headroom (`gpr_headroom >= 6 && fpr_headroom >= 6`) and
 ///   opportunistic loop call sites exist, raises `cost_threshold` and `max_growth` within
-///   `plan_opportunistic_inlining`'s `allowed_callee_insts` budget (while keeping
+///   `visit_opportunistic_inline_sites`'s `allowed_callee_insts` budget (while keeping
 ///   `max_callee_insts` bounded by `base_policy.max_callee_insts`) so tiny hot/cold loop callees
 ///   inline eagerly without inducing register spills.
 pub fn plan_reg_pressure_inline<A: Allocator + Copy>(
@@ -686,23 +686,21 @@ pub fn plan_reg_pressure_inline<A: Allocator + Copy>(
     let reg_plan = plan_ssa_regalloc(view, budget, alloc);
     let gpr_headroom = budget.gprs.saturating_sub(reg_plan.peak_gprs);
     let fpr_headroom = budget.fprs.saturating_sub(reg_plan.peak_fprs);
-    let sites = plan_opportunistic_inlining(
+    let mut max_allowed_callee_insts = 0u32;
+    let mut loop_call_sites = 0u32;
+    visit_opportunistic_inline_sites(
         view,
         reg_plan,
         budget,
         |inst| weights.weight(caller_id, u32_of(inst)),
         alloc,
+        |site| {
+            max_allowed_callee_insts = max_allowed_callee_insts.max(site.allowed_callee_insts);
+            if site.loop_depth > 0 {
+                loop_call_sites = loop_call_sites.saturating_add(1);
+            }
+        },
     );
-    let mut max_allowed_callee_insts = 0u32;
-    let mut loop_call_sites = 0u32;
-    for site in sites.iter() {
-        if site.allowed_callee_insts > max_allowed_callee_insts {
-            max_allowed_callee_insts = site.allowed_callee_insts;
-        }
-        if site.loop_depth > 0 {
-            loop_call_sites = loop_call_sites.saturating_add(1);
-        }
-    }
 
     let mut effective_policy = base_policy;
     let mut boosted = false;
@@ -802,7 +800,8 @@ pub fn summarize_escape_with_callees<A: Allocator + Copy>(
         return EscapeSummary { param_escapes: u64::MAX, returns_fresh_alloc: false };
     }
 
-    let sources = crate::simplify::escape::escape_sources(view, alloc);
+    let arena = Erased::new(alloc);
+    let sources = crate::simplify::escape::escape_sources(view, arena.handle());
     let mut param_escapes = sources.local;
     if (sources.local | sources.calls) != 0 {
         for inst in 0..len {
@@ -996,21 +995,22 @@ pub fn promote_body_heap_to_stack_with_escape<A: Allocator + Copy>(
 /// Every callee SCC is simplified and summarized before its callers run PGO-guided inlining
 /// (`inline_guided_with_cache`), followed by post-inline SROA + constant/copy propagation + DCE.
 pub fn lto_optimize_module<A: Allocator + Copy>(
-    module: OwnVec<ModuleBody<A>, A>,
+    mut module: OwnVec<ModuleBody<A>, A>,
     external: &dyn Bodies,
     weights: &dyn SiteWeights,
     policy: InlinePolicy,
     alloc: A,
 ) -> Result<ModuleLto<A>, SimplifyError> {
-    lto_optimize_module_with_budget(module, external, weights, policy, RegBudget::AARCH64, alloc)
+    lto_optimize_module_with_budget(module.as_mut_slice(), external, weights, policy, RegBudget::AARCH64, alloc)
 }
 
 /// Same as [`lto_optimize_module`], parameterized by target [`RegBudget`] so loop-bearing callers
 /// scale inlining headroom via [`plan_reg_pressure_inline`] (`plan_ssa_regalloc` +
-/// `plan_opportunistic_inlining`) and bottom-up SCC [`FnSummary::escape_mask`] propagation runs
-/// across call edges.
+/// `visit_opportunistic_inline_sites`) and bottom-up SCC [`FnSummary::escape_mask`] propagation runs
+/// across call edges. The input is scratch storage. On success the functions have been moved
+/// into the result, and on error the input can be partially optimized.
 pub fn lto_optimize_module_with_budget<A: Allocator + Copy>(
-    mut module: OwnVec<ModuleBody<A>, A>,
+    module: &mut [ModuleBody<A>],
     external: &dyn Bodies,
     weights: &dyn SiteWeights,
     policy: InlinePolicy,
@@ -1018,12 +1018,12 @@ pub fn lto_optimize_module_with_budget<A: Allocator + Copy>(
     alloc: A,
 ) -> Result<ModuleLto<A>, SimplifyError> {
     let n = module.len();
-    let id_to_index = index_module(module.as_slice(), alloc)?;
+    let id_to_index = index_module(module, alloc)?;
 
     let arena = Erased::new(alloc);
     let scratch = arena.handle();
     // Build intra-module call graph (including transitive external callback edges) in CSR form.
-    let (adj_offsets, adj) = build_module_call_graph(module.as_slice(), &id_to_index, external, alloc, scratch)?;
+    let (adj_offsets, adj) = build_module_call_graph(module, &id_to_index, external, alloc, scratch)?;
 
     // Condense call graph into reverse-topological SCCs (callees before callers).
     let sccs = checked_sccs(n, &adj_offsets, &adj, alloc)
@@ -1059,7 +1059,7 @@ pub fn lto_optimize_module_with_budget<A: Allocator + Copy>(
         simplify_stats.simplify_subpasses_skipped += skipped;
         let post = FnSummary::try_compute(simplified.view(), &alloc)?;
         phase1_summaries.push(post);
-        summaries.insert(mb.id, post);
+        let _previous = summaries.insert(mb.id, post);
         mb.func = simplified;
     }
 
@@ -1121,7 +1121,7 @@ pub fn lto_optimize_module_with_budget<A: Allocator + Copy>(
                         policy
                     };
                     let overlay = ModuleBodies {
-                        bodies: &module,
+                        bodies: module,
                         imports: &imports,
                         id_to_index: &id_to_index,
                         external,
@@ -1173,7 +1173,7 @@ pub fn lto_optimize_module_with_budget<A: Allocator + Copy>(
 
             let tce = if let Some(mb) = module.get(idx).filter(|mb| has_call_or_tailcall(mb.func.view())) {
                 let overlay = ModuleBodies {
-                    bodies: &module,
+                    bodies: module,
                     imports: &imports,
                     id_to_index: &id_to_index,
                     external,
@@ -1209,7 +1209,7 @@ pub fn lto_optimize_module_with_budget<A: Allocator + Copy>(
                 if final_summary.escape_mask != 0 && has_direct_call_like(final_view) {
                     let my_scc = node_scc.get(idx).copied().unwrap_or(0);
                     let overlay = ModuleBodies {
-                        bodies: &module,
+                        bodies: module,
                         imports: &imports,
                         id_to_index: &id_to_index,
                         external,
@@ -1230,7 +1230,7 @@ pub fn lto_optimize_module_with_budget<A: Allocator + Copy>(
                         final_summary = final_summary.with_escape_mask(refined.param_escapes);
                     }
                 }
-                summaries.insert(body_id, final_summary);
+                let _previous = summaries.insert(body_id, final_summary);
             }
             continue;
         }
@@ -1300,7 +1300,7 @@ pub fn lto_optimize_module_with_budget<A: Allocator + Copy>(
                 });
                 let inlined = {
                     let overlay = ModuleBodies {
-                        bodies: &module,
+                        bodies: module,
                         imports: &imports,
                         id_to_index: &id_to_index,
                         external,
@@ -1342,7 +1342,7 @@ pub fn lto_optimize_module_with_budget<A: Allocator + Copy>(
                 let overlay = SelfImpModuleBodies {
                     self_id: body_id,
                     self_imports: imp_vec.as_ref().map_or(&[], |v| v.as_slice()),
-                    bodies: &module,
+                    bodies: module,
                     imports: &imports,
                     id_to_index: &id_to_index,
                     external,
@@ -1372,7 +1372,7 @@ pub fn lto_optimize_module_with_budget<A: Allocator + Copy>(
                 let overlay = SelfImpModuleBodies {
                     self_id: body_id,
                     self_imports: imp_vec.as_ref().map_or(&[], |v| v.as_slice()),
-                    bodies: &module,
+                    bodies: module,
                     imports: &imports,
                     id_to_index: &id_to_index,
                     external,
@@ -1404,7 +1404,7 @@ pub fn lto_optimize_module_with_budget<A: Allocator + Copy>(
         deferred.reverse();
         while let Some(item) = deferred.pop() {
             if let Some(mb) = module.get_mut(item.idx) {
-                summaries.insert(mb.id, item.summary);
+                let _previous = summaries.insert(mb.id, item.summary);
                 if let Some(f) = item.func {
                     mb.func = f;
                 }
@@ -1425,7 +1425,7 @@ pub fn lto_optimize_module_with_budget<A: Allocator + Copy>(
     reads.reverse();
     imports.reverse();
     for (((mb, read), imported_refs), prev_summary) in
-        module.into_iter()
+        module.iter_mut()
             .zip(core::iter::from_fn(|| reads.pop()))
             .zip(core::iter::from_fn(|| imports.pop()))
             .zip(prev_summaries.iter().copied())
@@ -1435,9 +1435,10 @@ pub fn lto_optimize_module_with_budget<A: Allocator + Copy>(
             what: "missing LTO body summary",
         })?;
         let summary_changed = summary.summary_hash != prev_summary.summary_hash;
+        let empty = Func::new_in(mb.func.head, alloc);
         out_bodies.push(OptimizedBody {
             id: mb.id,
-            func: mb.func,
+            func: core::mem::replace(&mut mb.func, empty),
             prev_summary,
             summary,
             read,
@@ -1448,7 +1449,7 @@ pub fn lto_optimize_module_with_budget<A: Allocator + Copy>(
 
     Ok(ModuleLto {
         bodies: out_bodies,
-        fastpath_splits: OwnVec::new_in(alloc),
+        fastpath: None,
         scc_count: sccs.len(),
         total_inlined_bodies,
         simplify_stats,
@@ -2001,7 +2002,7 @@ pub fn lto_optimize_module_par_with_budget_and_watch<R: LtoRunner>(
     if n == 0 {
         return Ok(ModuleLto {
             bodies: OwnVec::new_in(alloc),
-            fastpath_splits: OwnVec::new_in(alloc),
+            fastpath: None,
             scc_count: 0,
             total_inlined_bodies: 0,
             simplify_stats: LtoSimplifyStats::default(),
@@ -2442,7 +2443,7 @@ pub fn lto_optimize_module_par_with_budget_and_watch<R: LtoRunner>(
 
     Ok(ModuleLto {
         bodies: out_bodies,
-        fastpath_splits: OwnVec::new_in(alloc),
+        fastpath: None,
         scc_count,
         total_inlined_bodies,
         simplify_stats,
@@ -2454,13 +2455,15 @@ pub fn lto_optimize_module_par_with_budget_and_watch<R: LtoRunner>(
 ///
 /// Cold functions (`summary.is_cold`) and bodies below `min_weight` are excluded. Functions with
 /// loops receive a `4x` priority boost because loop bodies amortize JIT compile time fastest.
+/// The caller must release the returned candidates with the supplied allocator.
 pub fn advise_jit_tier_up<A: Allocator + Copy>(
     bodies: &[OptimizedBody<A>],
     pgo: &PgoSiteTable<A>,
     min_weight: u64,
-    alloc: A,
-) -> OwnVec<TierUpCandidate, A> {
-    let mut out = OwnVec::with_capacity_in(bodies.len(), alloc);
+    alloc: Alloc<'_>,
+) -> Result<cap::Vec<TierUpCandidate>, blaze_own::AllocFailure> {
+    let mut out = guard_vec(cap::Vec::new(), alloc);
+    out.try_reserve_exact(bodies.len())?;
     for b in bodies {
         if b.summary.is_cold || b.summary.has_forbidden_ops {
             continue;
@@ -2487,7 +2490,7 @@ pub fn advise_jit_tier_up<A: Allocator + Copy>(
             .then_with(|| a.insts.cmp(&b.insts))
             .then_with(|| a.body.cmp(&b.body))
     });
-    out
+    Ok(out.into_inner())
 }
 
 /// Supplies PGO-observed indirect-call targets (`dyn Trait` / `using` / fn pointers) for each
@@ -2801,7 +2804,7 @@ pub fn specialize_body_const_param<A: Allocator + Copy>(
     let scratch = arena.handle();
     let mut val_map: GuardedVec<'_, u32> = guard_filled(len, crate::func::NONE, scratch);
     // Block order need not be dominance order. Resolve forward uses after the copy.
-    let mut fixups = OwnVec::new_in(alloc);
+    let mut fixups = crate::scratch_vec(0, scratch);
     for b in 0..callee.blocks() {
         func.block_starts.push(u32_of(func.ops.len()));
         func.block_kinds.push(at(callee.block_kinds, b, 0));
@@ -4015,7 +4018,7 @@ fn devirt_module_cha_and_pgo<'a, A: Allocator + Copy>(
         {
             let dev = speculative_devirt(mb.func.view(), pgo_targets, min_hit_percent, alloc)?;
             if dev.stats.sites_devirtualized > 0 {
-                renumbered.insert(mb.id);
+                let _new = renumbered.insert(mb.id);
                 mb.func = dev.func;
             }
         }
@@ -4119,7 +4122,7 @@ fn devirt_module_cha_and_pgo<'a, A: Allocator + Copy>(
                 if !pic_targets.is_empty() {
                     let dev = speculative_devirt(mb.func.view(), pic_targets.as_slice(), min_hit_percent, alloc)?;
                     if dev.stats.sites_devirtualized > 0 {
-                        renumbered.insert(mb.id);
+                        let _new = renumbered.insert(mb.id);
                         mb.func = dev.func;
                     }
                 }
@@ -4226,7 +4229,7 @@ fn devirt_module_cha_and_pgo<'a, A: Allocator + Copy>(
             if !guarded_targets.is_empty() {
                 let dev = speculative_devirt(mb.func.view(), guarded_targets.as_slice(), 80, alloc)?;
                 if dev.stats.sites_devirtualized > 0 {
-                    renumbered.insert(mb.id);
+                    let _new = renumbered.insert(mb.id);
                     mb.func = dev.func;
                 }
             }
@@ -4363,7 +4366,7 @@ fn devirt_module_cha_and_pgo<'a, A: Allocator + Copy>(
                 let (def_func, def_stats) =
                     defunctionalize(mb.func.view(), sites.as_slice(), alloc)?;
                 if def_stats.sites_defunctionalized > 0 || def_stats.sites_devirt_direct > 0 {
-                    renumbered.insert(mb.id);
+                    let _new = renumbered.insert(mb.id);
                     mb.func = def_func;
                 }
             }
@@ -4386,8 +4389,10 @@ fn devirt_module_cha_and_pgo<'a, A: Allocator + Copy>(
 ///    full cross-function optimizer pipeline (`SROA -> aegraph -> BCE -> Loop Unswitching -> Memory
 ///    LICM/DSE -> 4x SIMD Auto-Vectorization -> 4x Scalar Unrolling -> Superopt`) over the merged
 ///    multi-function body!
+///
+/// The input is scratch storage, consumed as in [`lto_optimize_module_with_budget`].
 pub fn lto_optimize_module_opt<A: Allocator + Copy>(
-    module: OwnVec<ModuleBody<A>, A>,
+    module: &mut [ModuleBody<A>],
     external: &dyn Bodies,
     weights: &dyn SiteWeights,
     indirect: &dyn IndirectProfiles,
@@ -4413,7 +4418,7 @@ pub fn lto_optimize_module_opt<A: Allocator + Copy>(
 /// ([`promote_body_heap_to_stack_with_escape`]) before SROA and the cross-function optimizer.
 #[expect(clippy::too_many_arguments, reason = "full-optimizer LTO entry point with allocator classifier for interprocedural escape promotion")]
 pub fn lto_optimize_module_opt_with_alloc_classifier<A: Allocator + Copy>(
-    mut module: OwnVec<ModuleBody<A>, A>,
+    module: &mut [ModuleBody<A>],
     external: &dyn Bodies,
     weights: &dyn SiteWeights,
     indirect: &dyn IndirectProfiles,
@@ -4422,7 +4427,7 @@ pub fn lto_optimize_module_opt_with_alloc_classifier<A: Allocator + Copy>(
     classify_alloc: impl Fn(BodyId, RefId) -> Option<AllocRole>,
     alloc: A,
 ) -> Result<ModuleLto<A>, SimplifyError> {
-    let pre_id_to_index = index_module(module.as_slice(), alloc)?;
+    let pre_id_to_index = index_module(module, alloc)?;
     // Phase 0a: Whole-program automatic defunctionalization (`defunctionalize_auto`) BEFORE
     // CHA / call-graph construction so closed `CallIndirect` closures / `dyn Fn` combinators
     // collapse into direct `Op::Call`s, enter Tarjan SCC order, and get inlined bottom-up!
@@ -4438,7 +4443,7 @@ pub fn lto_optimize_module_opt_with_alloc_classifier<A: Allocator + Copy>(
                 alloc,
             )?;
             if def_stats.indirect_calls_eliminated > 0 {
-                renumbered.insert(mb.id);
+                let _new = renumbered.insert(mb.id);
                 mb.func = def_func;
             }
         }
@@ -4448,7 +4453,7 @@ pub fn lto_optimize_module_opt_with_alloc_classifier<A: Allocator + Copy>(
     // direct calls enter Tarjan SCC order and get inlined bottom-up!
     let arena = Erased::new(alloc);
     let cha_imports = devirt_module_cha_and_pgo(
-        module.as_mut_slice(),
+        module,
         &mut renumbered,
         &pre_id_to_index,
         external,
@@ -4515,7 +4520,7 @@ pub fn lto_optimize_module_opt_with_alloc_classifier<A: Allocator + Copy>(
         capacity: Some(lto.bodies.len()),
     });
     for ob in lto.bodies.iter() {
-        post_summaries.insert(ob.id, ob.summary);
+        let _previous = post_summaries.insert(ob.id, ob.summary);
     }
     for idx in 0..lto.bodies.len() {
         let Some(body_id) = lto.bodies.get(idx).map(|b| b.id) else {
@@ -4591,7 +4596,7 @@ pub fn lto_optimize_module_opt_with_alloc_classifier<A: Allocator + Copy>(
                         ob.imported_refs.dedup_by_key(|r| r.caller_ref.0);
                     }
                     ob.summary = FnSummary::try_compute(ob.func.view(), &alloc)?;
-                    post_summaries.insert(body_id, ob.summary);
+                    let _previous = post_summaries.insert(body_id, ob.summary);
                 }
             }
         }
@@ -4710,7 +4715,7 @@ pub fn lto_optimize_module_opt_with_alloc_classifier<A: Allocator + Copy>(
         } else {
             FastpathOpts::aarch64()
         };
-        lto.fastpath_splits = split_leaf_fastpaths(&mut lto.bodies, fastpath, alloc)?.splits;
+        lto.fastpath = Some(split_leaf_fastpaths(&mut lto, fastpath, alloc)?);
     }
     Ok(lto)
 }
@@ -4913,8 +4918,8 @@ mod tests {
                 driver.view(), caller, &bank, crate::inline::TRIVIAL, alloc,
             )
             .unwrap();
-            assert_eq!(fast.func.ops.contains(&(Op::Call as u8)), !folded);
-            assert_eq!(fast.read.contains(&callee), folded);
+            assert_eq!(fast.func().ops.contains(&Op::Call.to_byte()), !folded);
+            assert_eq!(fast.read().contains(&callee), folded);
             let mut module = OwnVec::new_in(alloc);
             module.push(ModuleBody { id: caller, func: driver });
             module.push(ModuleBody { id: callee, func: leaf.view().to_func_in(alloc) });
@@ -4923,7 +4928,7 @@ mod tests {
             let optimized = &out.bodies[0];
             let view = optimized.func.view();
             verify(view).unwrap();
-            assert_eq!(view.ops.contains(&(Op::Call as u8)), !folded);
+            assert_eq!(view.ops.contains(&Op::Call.to_byte()), !folded);
             assert_eq!(optimized.read.contains(&callee), folded);
             if folded {
                 let expected = if returns_value { wide } else { 7 };
@@ -4977,10 +4982,11 @@ mod tests {
             dc_self_ref: RefId(crate::func::NONE),
             dc_view: helper.view(),
         };
-        let mut module = OwnVec::new_in(alloc);
-        module.push(ModuleBody { id, func: original.view().to_func_in(alloc) });
+        let mut module = [
+            ModuleBody { id, func: original.view().to_func_in(alloc) },
+        ];
         let lto = lto_optimize_module_opt(
-            module,
+            &mut module,
             &bank,
             &NoWeights,
             &NoIndirectProfiles,
@@ -4989,9 +4995,10 @@ mod tests {
             alloc,
         )
         .unwrap();
-        assert_eq!(lto.fastpath_splits.len(), 1);
+        let splits = lto.fastpath.as_ref().expect("requested fast path outlining").splits();
+        assert_eq!(splits.len(), 1);
         assert_eq!(lto.bodies.len(), 2);
-        let edge = &lto.fastpath_splits[0];
+        let edge = &splits[0];
         assert_eq!(edge.parent_id, id);
         assert_eq!(lto.bodies[0].id, id);
         assert_eq!(lto.bodies[1].id, edge.slow_id);
@@ -4999,7 +5006,7 @@ mod tests {
         for (i, body) in lto.bodies.iter().enumerate() {
             verify(body.func.view()).unwrap();
             assert_eq!(body.summary.summary_hash, FnSummary::compute(body.func.view(), &alloc).summary_hash);
-            index.insert(body.id, i);
+            let _previous = index.insert(body.id, i);
         }
         let overlay = OptimizedBodies { bodies: &lto.bodies, id_to_index: &index, external: &bank };
         assert_eq!(overlay.target(id, edge.slow_ref), Some(Target::Func(edge.slow_id)));
@@ -5094,10 +5101,11 @@ mod tests {
         );
 
         // Also verify `lto_optimize_module_opt` eliminates the self-tail-call end-to-end.
-        let mut module = OwnVec::with_capacity_in(1, alloc);
-        module.push(ModuleBody { id: self_id, func: func.view().to_func_in(alloc) });
+        let mut module = [
+            ModuleBody { id: self_id, func: func.view().to_func_in(alloc) },
+        ];
         let lto = lto_optimize_module_opt(
-            module,
+            &mut module,
             &bank,
             &NoWeights,
             &NoIndirectProfiles,
@@ -5205,17 +5213,17 @@ mod tests {
         d.begin(d_entry);
         let n = d.param(Ty::I64);
         let arr = d.slot_addr(arr_slot);
-        for k in 0..8u64 {
+        for k in 0..8u8 {
             let v = d.iconst(Ty::I64, u128::from((k * 13 + 7) ^ 0x5a));
-            d.store(Flags::NONE, v, arr, (k * 8) as i32, MemAttrs::aligned(3));
+            d.store(Flags::NONE, v, arr, i32::from(k) * 8, MemAttrs::aligned(3));
         }
         let zero = d.iconst(Ty::I64, 0);
         let one = d.iconst(Ty::I64, 1);
         let last = d.binary(Op::Sub, Flags::NONE, n, one);
         d.call(Flags::NONE, d_dc_ref, d_dc_sig, &[arr, zero, last]);
         let mut acc = d.iconst(Ty::I64, 0);
-        for k in 0..8u64 {
-            let elem = d.load(Ty::I64, Flags::NONE, arr, (k * 8) as i32, MemAttrs::aligned(3));
+        for k in 0..8u8 {
+            let elem = d.load(Ty::I64, Flags::NONE, arr, i32::from(k) * 8, MemAttrs::aligned(3));
             let w = d.iconst(Ty::I64, u128::from(k + 1));
             let term = d.binary(Op::Mul, Flags::NONE, elem, w);
             acc = d.binary(Op::Add, Flags::NONE, acc, term);
@@ -5619,7 +5627,7 @@ mod tests {
         // `A` should have inlined `E -> B -> C` completely, evaluating `(x + 5) * 2 + 1`.
         let a_par = &par.bodies[0].func;
         let eval_res = eval::run_in(a_par.view(), &[Val::Int(10)], 10_000, alloc).unwrap();
-        assert_eq!(eval_res, Outcome::Returned(vals![Val::Int(31)]));
+        assert_eq!(eval_res, Outcome::Returned([Val::Int(31)].to_vec_in(blaze_own::testing::TestHeap)));
     }
 
     #[test]
@@ -5779,13 +5787,13 @@ mod tests {
             vt_a_relocs: &vt_a_relocs,
         };
 
-        let mut module = OwnVec::with_capacity_in(3, alloc);
-        module.push(ModuleBody { id: root_id, func: root_func.view().to_func_in(alloc) });
-        module.push(ModuleBody { id: dispatch_id, func: dispatch_func.view().to_func_in(alloc) });
-        module.push(ModuleBody { id: impl_a_id, func: impl_a_func.view().to_func_in(alloc) });
-
+        let mut module = [
+            ModuleBody { id: root_id, func: root_func.view().to_func_in(alloc) },
+            ModuleBody { id: dispatch_id, func: dispatch_func.view().to_func_in(alloc) },
+            ModuleBody { id: impl_a_id, func: impl_a_func.view().to_func_in(alloc) },
+        ];
         let lto = lto_optimize_module_opt(
-            module,
+            &mut module,
             &bank,
             &NoWeights,
             &NoIndirectProfiles,
@@ -5825,7 +5833,7 @@ mod tests {
             let before = eval::run_calls_in(root_func.view(), root_id, &args, 100_000, &bank, alloc).unwrap();
             let after = eval::run_calls_in(root_func.view(), root_id, &args, 100_000, &adapted, alloc).unwrap();
             assert_eq!(before, after, "guarded CHA mismatch for x={x}");
-            assert_eq!(after, Outcome::Returned(vals![Val::Int(u128::from(100 + x * 3 + 5))]));
+            assert_eq!(after, Outcome::Returned([Val::Int(u128::from(100 + x * 3 + 5))].to_vec_in(blaze_own::testing::TestHeap)));
         }
     }
 
@@ -5905,7 +5913,8 @@ mod tests {
 
         let dispatch_call_inst = (0..dispatch_func.view().len())
             .find(|&i| dispatch_func.view().op(i) == Op::CallIndirect)
-            .unwrap() as u32;
+            .map(u32_of)
+            .unwrap();
 
         let (harness_func, h_to_disp, h_to_vt_a, h_to_vt_b) = {
             let mut b = Builder::<_, Full>::new_in(64, alloc);
@@ -6038,14 +6047,14 @@ mod tests {
         let bpg1_bytes = pgo_raw.encode(alloc);
         let pgo = PgoSiteTable::decode(&bpg1_bytes, alloc).expect("BPG1 v2 decode");
 
-        let mut module = OwnVec::with_capacity_in(4, alloc);
-        module.push(ModuleBody { id: harness_id, func: harness_func.view().to_func_in(alloc) });
-        module.push(ModuleBody { id: dispatch_id, func: dispatch_func.view().to_func_in(alloc) });
-        module.push(ModuleBody { id: impl_a_id, func: impl_a_func.view().to_func_in(alloc) });
-        module.push(ModuleBody { id: impl_b_id, func: impl_b_func.view().to_func_in(alloc) });
-
+        let mut module = [
+            ModuleBody { id: harness_id, func: harness_func.view().to_func_in(alloc) },
+            ModuleBody { id: dispatch_id, func: dispatch_func.view().to_func_in(alloc) },
+            ModuleBody { id: impl_a_id, func: impl_a_func.view().to_func_in(alloc) },
+            ModuleBody { id: impl_b_id, func: impl_b_func.view().to_func_in(alloc) },
+        ];
         let lto = lto_optimize_module_opt(
-            module,
+            &mut module,
             &bank,
             &pgo,
             &pgo,
@@ -6100,7 +6109,7 @@ mod tests {
             let before = eval::run_calls_in(harness_func.view(), harness_id, &args, 100_000, &bank, alloc).unwrap();
             let after = eval::run_calls_in(harness_func.view(), harness_id, &args, 100_000, &adapted, alloc).unwrap();
             assert_eq!(before, after, "BPG1 PIC eval mismatch for which={which}, x={x}");
-            assert_eq!(after, Outcome::Returned(vals![Val::Int(u128::from(expected))]));
+            assert_eq!(after, Outcome::Returned([Val::Int(u128::from(expected))].to_vec_in(blaze_own::testing::TestHeap)));
         }
     }
 
@@ -6693,13 +6702,13 @@ mod tests {
             work_view: work_func.view(),
         };
 
-        let mut module = OwnVec::with_capacity_in(3, alloc);
-        module.push(ModuleBody { id: low_id, func: low_func.view().to_func_in(alloc) });
-        module.push(ModuleBody { id: high_id, func: high_func.view().to_func_in(alloc) });
-        module.push(ModuleBody { id: work_id, func: work_func.view().to_func_in(alloc) });
-
+        let mut module = [
+            ModuleBody { id: low_id, func: low_func.view().to_func_in(alloc) },
+            ModuleBody { id: high_id, func: high_func.view().to_func_in(alloc) },
+            ModuleBody { id: work_id, func: work_func.view().to_func_in(alloc) },
+        ];
         let lto = lto_optimize_module_with_budget(
-            module,
+            &mut module,
             &bank,
             &NoWeights,
             base_policy,
@@ -6916,15 +6925,15 @@ mod tests {
             leak_view: leak_func.view(),
         };
 
-        let mut module = OwnVec::with_capacity_in(5, alloc);
-        module.push(ModuleBody { id: good_id, func: good_func.view().to_func_in(alloc) });
-        module.push(ModuleBody { id: bad_id, func: bad_func.view().to_func_in(alloc) });
-        module.push(ModuleBody { id: mid_id, func: mid_func.view().to_func_in(alloc) });
-        module.push(ModuleBody { id: leaf_id, func: leaf_func.view().to_func_in(alloc) });
-        module.push(ModuleBody { id: leak_id, func: leak_func.view().to_func_in(alloc) });
-
+        let mut module = [
+            ModuleBody { id: good_id, func: good_func.view().to_func_in(alloc) },
+            ModuleBody { id: bad_id, func: bad_func.view().to_func_in(alloc) },
+            ModuleBody { id: mid_id, func: mid_func.view().to_func_in(alloc) },
+            ModuleBody { id: leaf_id, func: leaf_func.view().to_func_in(alloc) },
+            ModuleBody { id: leak_id, func: leak_func.view().to_func_in(alloc) },
+        ];
         let lto = lto_optimize_module_opt_with_alloc_classifier(
-            module,
+            &mut module,
             &bank,
             &NoWeights,
             &NoIndirectProfiles,
@@ -7105,15 +7114,15 @@ mod tests {
             f2_v: f2.view(),
         };
 
-        let mut module = OwnVec::with_capacity_in(5, alloc);
-        module.push(ModuleBody { id: disp_id, func: dispatch_func.view().to_func_in(alloc) });
-        module.push(ModuleBody { id: reg_id, func: reg_func.view().to_func_in(alloc) });
-        module.push(ModuleBody { id: f0_id, func: f0.view().to_func_in(alloc) });
-        module.push(ModuleBody { id: f1_id, func: f1.view().to_func_in(alloc) });
-        module.push(ModuleBody { id: f2_id, func: f2.view().to_func_in(alloc) });
-
+        let mut module = [
+            ModuleBody { id: disp_id, func: dispatch_func.view().to_func_in(alloc) },
+            ModuleBody { id: reg_id, func: reg_func.view().to_func_in(alloc) },
+            ModuleBody { id: f0_id, func: f0.view().to_func_in(alloc) },
+            ModuleBody { id: f1_id, func: f1.view().to_func_in(alloc) },
+            ModuleBody { id: f2_id, func: f2.view().to_func_in(alloc) },
+        ];
         let lto = lto_optimize_module_opt(
-            module,
+            &mut module,
             &bank,
             &NoWeights,
             &NoIndirectProfiles,

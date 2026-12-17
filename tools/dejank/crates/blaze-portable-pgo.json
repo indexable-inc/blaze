@@ -1,10 +1,67 @@
 {
   "crate": "blaze-portable-pgo",
-  "status": "clean",
-  "wave": 3,
-  "last_pr": null,
+  "status": "dirty",
+  "edition_2026_11_ready": false,
+  "wave": 4,
+  "last_pr": 4268,
   "fixed": [],
-  "open": [],
+  "open": [
+    {
+      "severity": "P2",
+      "summary": "blaze_portable_pgo::table::PgoSiteTable::encode still returns blaze_own::Vec<u8, A> and allocates infallibly.",
+      "files": [
+        "crates/blaze-cli/src/build/bundle_hot.rs",
+        "crates/blaze-cli/src/build/lto.rs",
+        "crates/blaze-cli/src/pgo_store.rs",
+        "crates/blaze-ladder/src/run/export_lto_all.rs"
+      ],
+      "blocked_by": "The listed external callers need a coordinated migration to fallible cap::Vec output with explicit cleanup."
+    },
+    {
+      "severity": "P2",
+      "summary": "PgoSiteTable::new_in retains infallible allocation.",
+      "files": [
+        "crates/blaze-cli/src/build/bundle_hot.rs",
+        "crates/blaze-cli/src/pgo_store.rs",
+        "crates/blaze-ladder/src/run/export_lto_all.rs"
+      ],
+      "blocked_by": "External callers require coordinated Result handling."
+    },
+    {
+      "severity": "P2",
+      "summary": "PgoSiteTable::new_with_indirect_in retains infallible allocation.",
+      "files": [
+        "crates/blaze-ladder/src/run/export_lto_all.rs"
+      ],
+      "blocked_by": "External callers require coordinated Result handling."
+    },
+    {
+      "severity": "P2",
+      "summary": "PgoSiteTable::new_with_identities_in retains infallible allocation.",
+      "files": [
+        "crates/blaze-cli/src/build/lto.rs",
+        "crates/blaze-cli/src/pgo_store.rs"
+      ],
+      "blocked_by": "External callers require coordinated Result handling."
+    },
+    {
+      "severity": "P2",
+      "summary": "PgoSiteTable::resolve_for_identities_in retains infallible allocation.",
+      "files": [
+        "crates/blaze-cli/src/pgo_store.rs"
+      ],
+      "blocked_by": "External callers require coordinated Result handling."
+    },
+    {
+      "severity": "P2",
+      "summary": "PgoSiteTable::merge_decayed retains infallible allocation.",
+      "files": [
+        "crates/blaze-cli/src/pgo_store.rs",
+        "crates/blaze-ladder/src/run/export_lto_all.rs"
+      ],
+      "blocked_by": "External callers require coordinated Result handling."
+    }
+  ],
   "placement": {
     "optimal": true,
     "split_candidates": [],
@@ -14,6 +71,10 @@
     "H285 extracted portable profile encoding, verification, merging, stale matching and projection from blaze-lir.",
     "Production dependencies are blaze-ids and blaze-own. Static review only.",
     "H319 safe-by-default & Stage-0 audit: removed all unchecked production indexing in table.rs, hardened merge/encode arithmetic and fallible BPG1 decode allocations, preserved canonical deterministic tie-breaking, #![no_std], #![forbid(unsafe_code)], and 100% public API. Static review only.",
-    "H377 migrated four private PgoSiteTable fields and scratch buffers to cap::Vec with table Drop and guarded scratch cleanup. Preserved the public encode return type OwnVec and replaced 40 lossy map_err closures with explicit error handling. Static review only."
+    "H377 migrated four private PgoSiteTable fields and scratch buffers to cap::Vec with table Drop and guarded scratch cleanup. Preserved the public encode return type OwnVec and replaced 40 lossy map_err closures with explicit error handling. Static review only.",
+    "H435 ProjectedPortableWeights::to_pgo_site_table and to_pgo_site_table_with_stale now return Result with AllocFailure. Both populate the final cap::Vec columns directly and release partial tables and scratch on error.",
+    "H435 The BPG1 decode path in #4268 reported column and candidate allocation failures as LimitExceeded. PgoRecordError::Allocation retains the AllocFailure cause. Added refusal and cleanup coverage for decoding and stale projection.",
+    "H435 replaced the test plants! and vec! invocations, consumed Hasher::update results and made the scratch cleanup lifetime explicit. No numeric as casts, macro_rules definitions, production unwrap/expect, explicit panics or unchecked indexing found. The listed external constructors, resolution and merge APIs still use infallible allocation. Static review only, no build or test run.",
+    "The manifest declares blaze-2026.11. Readiness is false until the public allocator-storing vector and infallible allocation APIs are migrated."
   ]
 }

@@ -22,7 +22,6 @@
 use core::alloc::Allocator;
 
 use blaze_hash::{FixedState, Set, SetOpts};
-use blaze_own::Vec;
 
 use super::{
     scratch_filled, scratch_vec,
@@ -151,7 +150,7 @@ fn emit_addr_with_off<A: Allocator>(
     base: EmitVal,
     off_val: u32,
     load_off: i32,
-    fixups: &mut Vec<ValFixup, A>,
+    fixups: &mut crate::GuardedVec<'_, ValFixup>,
 ) -> u32 {
     let ptr = push_bin_emit(func, Op::PtrAdd, Flags::NONE, Ty::PTR, base, EmitVal::New(off_val), fixups);
     emit_field_addr(func, ptr, load_off)
@@ -470,7 +469,7 @@ pub fn insert_software_prefetch<A: Allocator + Copy>(
     func.block_kinds.clear();
 
     let mut val_map = scratch_filled(len, NONE, wave_alloc);
-    let mut fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
+    let mut fixups: crate::GuardedVec<'_, ValFixup> = crate::scratch_vec(0, wave_alloc);
     let mut stats = PrefetchStats::default();
 
     for b in 0..blocks {

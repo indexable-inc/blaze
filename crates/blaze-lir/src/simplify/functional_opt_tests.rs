@@ -9,7 +9,7 @@
 //! 4. `promote_heap_to_stack` -> `rewrite_local_aos_to_soa` -> `auto_vectorize_loops` splitting
 //!    a non-escaping 64B AoS buffer into unit-stride hot columns and dropping cold stores.
 
-use blaze_own::{Erased, Vec, testing::TestHeap};
+use blaze_own::{Erased, testing::TestHeap};
 
 use crate::{
     Block, BlockKind, Flags, Func, IntCond, Op, Ty, View,
@@ -326,11 +326,12 @@ fn pure_proof_to_lir_attrs_hoists_cse_pre_dce_across_stores() {
         b.ret(&[acc]);
         b.finish_checked().unwrap()
     };
-    let mut module = Vec::with_capacity_in(2, TestHeap);
-    module.push(ModuleBody { id: root_id, func: lto_caller.view().to_func_in(TestHeap) });
-    module.push(ModuleBody { id: pure_id, func: pure_fn.view().to_func_in(TestHeap) });
+    let mut module = [
+        ModuleBody { id: root_id, func: lto_caller.view().to_func_in(TestHeap) },
+        ModuleBody { id: pure_id, func: pure_fn.view().to_func_in(TestHeap) },
+    ];
     let lto_out = lto_optimize_module_opt(
-        module,
+        &mut module,
         &bank,
         &NoWeights,
         &NoIndirectProfiles,
@@ -499,14 +500,15 @@ fn whole_program_defunc_collapses_higher_order_combinator_to_zero_indirect_calls
 
     assert_eq!(count_op(apply_twice.view(), Op::CallIndirect), 2);
 
-    let mut module = Vec::with_capacity_in(4, TestHeap);
-    module.push(ModuleBody { id: driver_id, func: driver.view().to_func_in(TestHeap) });
-    module.push(ModuleBody { id: apply_id, func: apply_twice.view().to_func_in(TestHeap) });
-    module.push(ModuleBody { id: inc_id, func: inc_fn.view().to_func_in(TestHeap) });
-    module.push(ModuleBody { id: mul_id, func: mul_fn.view().to_func_in(TestHeap) });
+    let mut module = [
+        ModuleBody { id: driver_id, func: driver.view().to_func_in(TestHeap) },
+        ModuleBody { id: apply_id, func: apply_twice.view().to_func_in(TestHeap) },
+        ModuleBody { id: inc_id, func: inc_fn.view().to_func_in(TestHeap) },
+        ModuleBody { id: mul_id, func: mul_fn.view().to_func_in(TestHeap) },
+    ];
 
     let lto = lto_optimize_module_opt(
-        module,
+        &mut module,
         &bank,
         &NoWeights,
         &NoIndirectProfiles,

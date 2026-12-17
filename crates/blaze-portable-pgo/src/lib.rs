@@ -65,10 +65,7 @@ use blaze_own::planted::{NoPlant, Planted};
 use blaze_own::{Alloc, BrandedAlloc, DropWith, Erased, LinearGuard};
 
 pub use crate::table::{MatchConfidence, StaleMatchPolicy, StaleMatchStats};
-use crate::table::{
-    BodyId, BodyIdentity, BodyWeight, IndirectSiteEntry, IndirectTargetCount, MAX_INDIRECT_TARGETS,
-    PgoSiteTable, PgoTier, SiteEntry,
-};
+use crate::table::PgoTier;
 
 /// Magic bytes for the portable join-semilattice `.blzpgo` format (`BLZPGO01`).
 pub const PORTABLE_PGO_MAGIC: [u8; 8] = *b"BLZPGO01";
@@ -1338,7 +1335,7 @@ impl<'id> ProjectedPortableWeights<'id> {
         None
     }
 
-    /// Coarse [`PgoTier`] of `key`, matching [`PgoSiteTable::tier_of`] thresholds (Rule 30).
+    /// Coarse [`PgoTier`] of `key`, matching [`table::PgoSiteTable::tier_of`] thresholds (Rule 30).
     #[inline]
     pub fn tier_of(&self, key: PortableBodyKey) -> PgoTier {
         let w = self.body_weight(key);
@@ -1354,202 +1351,6 @@ impl<'id> ProjectedPortableWeights<'id> {
         } else {
             PgoTier::Cold
         }
-    }
-
-    /// Bridges these portable projected weights into a local [`PgoSiteTable`] directly consumable
-    /// by `blaze-lir` / `blaze-emit` guided inlining, LTO, PIC devirtualization, and page packing.
-    pub fn to_pgo_site_table<A: Allocator + Copy>(
-        &self,
-        resolve_body: impl Fn(PortableBodyKey) -> Option<BodyId>,
-        default_weight: u64,
-        alloc: A,
-    ) -> PgoSiteTable<A> {
-        let scratch_allocator = Erased::new(alloc);
-        let scratch_alloc = scratch_allocator.handle();
-        let mut raw_bodies = LinearGuard::new(
-            with alloc = scratch_alloc { Vec::with_capacity(self.bodies.len()) },
-            move |v: Vec<_>| with alloc = scratch_alloc { v.free() },
-        );
-        for b in self.bodies.as_slice() {
-            if let Some(body) = resolve_body(b.key) {
-                with alloc = scratch_alloc { raw_bodies.push(BodyWeight { body, weight: b.weight }) };
-            }
-        }
-
-        let mut raw_sites = LinearGuard::new(
-            with alloc = scratch_alloc { Vec::with_capacity(self.calls.len()) },
-            move |v: Vec<_>| with alloc = scratch_alloc { v.free() },
-        );
-        for c in self.calls.as_slice() {
-            if let Some(caller) = resolve_body(c.key.caller) {
-                with alloc = scratch_alloc { raw_sites.push(SiteEntry {
-                    caller,
-                    site_inst: c.key.site_ordinal,
-                    weight: c.weight,
-                }) };
-            }
-        }
-
-        let mut raw_indirect = LinearGuard::new(
-            with alloc = scratch_alloc { Vec::with_capacity(self.indirects.len()) },
-            move |v: Vec<_>| with alloc = scratch_alloc { v.free() },
-        );
-        for ind in self.indirects.as_slice() {
-            if let (Some(caller), Some(target)) =
-                (resolve_body(ind.key.caller), resolve_body(ind.key.target))
-            {
-                let mut entry = IndirectSiteEntry {
-                    caller,
-                    site_inst: ind.key.site_ordinal,
-                    top_targets: [
-                        IndirectTargetCount { target, count: ind.weight },
-                        IndirectTargetCount::EMPTY,
-                    ],
-                    total_count: ind.weight,
-                };
-                if MAX_INDIRECT_TARGETS >= 2 {
-                    entry.normalize();
-                }
-                with alloc = scratch_alloc { raw_indirect.push(entry) };
-            }
-        }
-
-        PgoSiteTable::new_with_indirect_in(
-            raw_sites.as_slice(),
-            raw_bodies.as_slice(),
-            raw_indirect.as_slice(),
-            default_weight,
-            alloc,
-        )
-    }
-
-    /// Bridges these portable projected weights into a local [`PgoSiteTable`] using 2-tier
-    /// Wax/BOLT-style stale-profile matching against current-build `(BodyId, StaleBodyQuery)`
-    /// targets, returning both the resolved table (with persisted [`BodyIdentity`] metadata) and
-    /// causal [`StaleMatchStats`] (Rule 23).
-    pub fn to_pgo_site_table_with_stale<A: Allocator + Copy>(
-        &self,
-        targets: &[(BodyId, StaleBodyQuery)],
-        symbol_of_key: impl Fn(PortableBodyKey) -> Option<[u8; 32]>,
-        policy: StaleMatchPolicy,
-        default_weight: u64,
-        alloc: A,
-    ) -> (PgoSiteTable<A>, StaleMatchStats) {
-        let scratch_allocator = Erased::new(alloc);
-        let scratch_alloc = scratch_allocator.handle();
-        let mut stats = StaleMatchStats::ZERO;
-        let mut raw_bodies = LinearGuard::new(
-            with alloc = scratch_alloc { Vec::with_capacity(targets.len()) },
-            move |v: Vec<_>| with alloc = scratch_alloc { v.free() },
-        );
-        let mut raw_identities = LinearGuard::new(
-            with alloc = scratch_alloc { Vec::with_capacity(targets.len()) },
-            move |v: Vec<_>| with alloc = scratch_alloc { v.free() },
-        );
-        let mut matched_targets = LinearGuard::new(
-            with alloc = scratch_alloc { Vec::with_capacity(targets.len()) },
-            move |v: Vec<(BodyId, StaleBodyMatch)>| with alloc = scratch_alloc { v.free() },
-        );
-        let mut old_to_new = LinearGuard::new(
-            with alloc = scratch_alloc { Vec::with_capacity(targets.len()) },
-            move |v: Vec<(PortableBodyKey, MatchConfidence, BodyId)>| with alloc = scratch_alloc { v.free() },
-        );
-
-        for &(body, query) in targets {
-            let sym = query.item_path_hash.unwrap_or(query.key.item_body_digest);
-            let identity = BodyIdentity {
-                body,
-                item_path_hash: sym,
-                cfg_shape_digest: query.key.cfg_shape_digest,
-            };
-            if identity.is_valid() {
-                with alloc = scratch_alloc { raw_identities.push(identity) };
-            }
-            let hit = self.match_body_with_symbol_map(query, &symbol_of_key, policy, &mut stats);
-            if let Some(m) = hit.filter(|m| m.decayed_weight > 0) {
-                with alloc = scratch_alloc { raw_bodies.push(BodyWeight { body, weight: m.decayed_weight }) };
-                with alloc = scratch_alloc { matched_targets.push((body, m)) };
-                with alloc = scratch_alloc { old_to_new.push((m.matched_key, m.confidence, body)) };
-            }
-        }
-
-        // Rank matches for each old target by confidence, then by BodyId.
-        old_to_new.sort_unstable();
-
-        let calls_slice = self.calls.as_slice();
-        let indirects_slice = self.indirects.as_slice();
-        let mut raw_sites = LinearGuard::new(
-            with alloc = scratch_alloc { Vec::new() },
-            move |v: Vec<_>| with alloc = scratch_alloc { v.free() },
-        );
-        let mut raw_indirect = LinearGuard::new(
-            with alloc = scratch_alloc { Vec::new() },
-            move |v: Vec<_>| with alloc = scratch_alloc { v.free() },
-        );
-
-        for &(body, m) in matched_targets.as_slice() {
-            // Only remap site/indirect ordinals when CFG shape is unchanged (`Exact` or
-            // `StaleShapeExact`); a `StaleSymbol` match may have shifted instruction/site ordinals.
-            if !matches!(m.confidence, MatchConfidence::Exact | MatchConfidence::StaleShapeExact) {
-                continue;
-            }
-            let c_start = calls_slice.partition_point(|c| c.key.caller < m.matched_key);
-            if let Some(tail) = calls_slice.get(c_start..) {
-                for c in tail {
-                    if c.key.caller != m.matched_key {
-                        break;
-                    }
-                    let w = policy.decay_weight(c.weight, m.confidence);
-                    if w > 0 {
-                        with alloc = scratch_alloc { raw_sites.push(SiteEntry {
-                            caller: body,
-                            site_inst: c.key.site_ordinal,
-                            weight: w,
-                        }) };
-                    }
-                }
-            }
-
-            let i_start = indirects_slice.partition_point(|ind| ind.key.caller < m.matched_key);
-            if let Some(tail) = indirects_slice.get(i_start..) {
-                for ind in tail {
-                    if ind.key.caller != m.matched_key {
-                        break;
-                    }
-                    let rows = old_to_new.as_slice();
-                    let idx = rows.partition_point(|row| row.0 < ind.key.target);
-                    let target = rows.get(idx)
-                        .filter(|row| row.0 == ind.key.target)
-                        .map_or(BodyId(ind.key.target.item_body_digest), |row| row.2);
-                    let w = policy.decay_weight(ind.weight, m.confidence);
-                    if w > 0 {
-                        let mut entry = IndirectSiteEntry {
-                            caller: body,
-                            site_inst: ind.key.site_ordinal,
-                            top_targets: [
-                                IndirectTargetCount { target, count: w },
-                                IndirectTargetCount::EMPTY,
-                            ],
-                            total_count: w,
-                        };
-                        if MAX_INDIRECT_TARGETS >= 2 {
-                            entry.normalize();
-                        }
-                        with alloc = scratch_alloc { raw_indirect.push(entry) };
-                    }
-                }
-            }
-        }
-
-        let table = PgoSiteTable::new_with_identities_in(
-            raw_sites.as_slice(),
-            raw_bodies.as_slice(),
-            raw_indirect.as_slice(),
-            raw_identities.as_slice(),
-            default_weight,
-            alloc,
-        );
-        (table, stats)
     }
 
     /// Consumes these projected weights, freeing all four vectors in `alloc`.
@@ -2214,7 +2015,7 @@ mod tests {
 
     use blaze_own::testing::{Counting, TestHeap};
     use blaze_own::{Alloc, BrandedAlloc, DropWith, Erased, LinearGuard, cap};
-    use blaze_sim::{Broken, Config, Tape, controls, plants};
+    use blaze_sim::{Broken, Config, Expect, Plant, Tape, controls};
 
     fn must_ok<#[blaze::linear] T, E>(res: Result<T, E>, msg: &str) -> T {
         match res {
@@ -2286,14 +2087,46 @@ mod tests {
         }
     }
 
-    plants! {
-        impl PortablePgoPlant breaks LatticeBroken {
-            None,
-            SumInsteadOfMax => LatticeBroken::NotIdempotent,
-            SkipCanonicalSort => LatticeBroken::PermutationDiverged,
-            SkipDigestCheck => LatticeBroken::AcceptedCorruptTrailer,
-            SkipOrderCheck => LatticeBroken::AcceptedUnsortedOrDup,
-            SkipLimitCheck => LatticeBroken::AcceptedOverLimit,
+    impl Plant<LatticeBroken> for PortablePgoPlant {
+        const NONE: Self = Self::None;
+        const ALL: &'static [Self] = &[
+            Self::SumInsteadOfMax,
+            Self::SkipCanonicalSort,
+            Self::SkipDigestCheck,
+            Self::SkipOrderCheck,
+            Self::SkipLimitCheck,
+        ];
+
+        fn name(self) -> &'static str {
+            match self {
+                Self::None => "None",
+                Self::SumInsteadOfMax => "SumInsteadOfMax",
+                Self::SkipCanonicalSort => "SkipCanonicalSort",
+                Self::SkipDigestCheck => "SkipDigestCheck",
+                Self::SkipOrderCheck => "SkipOrderCheck",
+                Self::SkipLimitCheck => "SkipLimitCheck",
+            }
+        }
+
+        fn breaks(self) -> Expect<LatticeBroken> {
+            match self {
+                Self::None => Expect::new("no invariant", |_| false),
+                Self::SumInsteadOfMax => Expect::new("LatticeBroken::NotIdempotent", |e| {
+                    *e == LatticeBroken::NotIdempotent
+                }),
+                Self::SkipCanonicalSort => Expect::new("LatticeBroken::PermutationDiverged", |e| {
+                    *e == LatticeBroken::PermutationDiverged
+                }),
+                Self::SkipDigestCheck => Expect::new("LatticeBroken::AcceptedCorruptTrailer", |e| {
+                    *e == LatticeBroken::AcceptedCorruptTrailer
+                }),
+                Self::SkipOrderCheck => Expect::new("LatticeBroken::AcceptedUnsortedOrDup", |e| {
+                    *e == LatticeBroken::AcceptedUnsortedOrDup
+                }),
+                Self::SkipLimitCheck => Expect::new("LatticeBroken::AcceptedOverLimit", |e| {
+                    *e == LatticeBroken::AcceptedOverLimit
+                }),
+            }
         }
     }
 
@@ -2656,11 +2489,9 @@ mod tests {
             assert!(proj.tier_of(k_hot) == PgoTier::Hot);
 
             // Bridge directly into PgoSiteTable for blaze-lir / blaze-emit consumers.
-            let site_table = proj.to_pgo_site_table(
-                |k| Some(BodyId(k.item_body_digest)),
-                1,
-                TestHeap,
-            );
+            let site_table = proj
+                .to_pgo_site_table(|k| Some(BodyId(k.item_body_digest)), 1, TestHeap)
+                .expect("project local profile");
             assert!(site_table.body_weight(BodyId(k_hot.item_body_digest)) == 700);
             assert!(site_table.body_weight(BodyId(k_warm.item_body_digest)) == 48);
             assert!(
@@ -2751,7 +2582,8 @@ mod tests {
 
         // A valid digest cannot authorize nonzero bucket padding. Decode from a
         // one-byte offset to exercise unaligned little-endian loads as well.
-        let mut padded = alloc::vec![0u8];
+        let mut padded = alloc::vec::Vec::with_capacity(bad_tag.len() + 1);
+        padded.push(0u8);
         padded.extend_from_slice(&bad_tag);
         let row = &mut padded[1..];
         row[PORTABLE_PGO_HEADER_SIZE + 64] = 0;
@@ -2951,17 +2783,19 @@ mod tests {
             let new_foo_id = BodyId(foo_edited.item_body_digest);
             let bar_id = BodyId(bar_exact.item_body_digest);
             let new_baz_id = BodyId(baz_cfg_changed.item_body_digest);
-            let (site_table, tbl_stats) = proj.to_pgo_site_table_with_stale(
-                &[
-                    (new_foo_id, StaleBodyQuery::new(foo_edited, Some(sym_foo))),
-                    (bar_id, StaleBodyQuery::new(bar_exact, Some(sym_bar))),
-                    (new_baz_id, StaleBodyQuery::new(baz_cfg_changed, Some(sym_baz))),
-                ],
-                symbol_of_key,
-                StaleMatchPolicy::DEFAULT,
-                1,
-                TestHeap,
-            );
+            let targets = [
+                (new_foo_id, StaleBodyQuery::new(foo_edited, Some(sym_foo))),
+                (bar_id, StaleBodyQuery::new(bar_exact, Some(sym_bar))),
+                (new_baz_id, StaleBodyQuery::new(baz_cfg_changed, Some(sym_baz))),
+            ];
+            let (site_table, tbl_stats) = proj
+                .to_pgo_site_table_with_stale(&targets, symbol_of_key, StaleMatchPolicy::DEFAULT, 1, TestHeap)
+                .expect("remap stale profile");
+            let events = blaze_own::testing::every_failure(&TestHeap, |alloc| {
+                proj.to_pgo_site_table_with_stale(&targets, symbol_of_key, StaleMatchPolicy::DEFAULT, 1, alloc)
+                    .map(drop)
+            }).expect("refused projection allocations must release all columns and scratch");
+            assert!(events > 0);
             assert_eq!(tbl_stats.exact_hits, 1);
             assert_eq!(tbl_stats.stale_shape_hits, 1);
             assert_eq!(tbl_stats.stale_symbol_hits, 1);

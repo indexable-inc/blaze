@@ -195,7 +195,7 @@ fn ran(func: &Func<TestHeap>, args: &[u128]) -> Outcome<TestHeap> {
 }
 
 fn returned(value: u128) -> Outcome<TestHeap> {
-    Outcome::Returned(vals![Val::Int(value)])
+    Outcome::Returned([Val::Int(value)].to_vec_in(TestHeap))
 }
 
 /// `a op b` of type `ty`.

@@ -83,8 +83,8 @@ fn unwinding_body(t: &Tape) -> Result<Made, BuildError> {
     for s in 0..g.slots.len() {
         for cell in 0..CELLS {
             let slot = g.b.slot_addr(g.slots[s]);
-            let value = g.b.iconst(Ty::I64, 10 * s as u128 + u128::from(cell) + 1);
-            g.store(value, slot, 8 * cell as i32);
+            let value = g.b.iconst(Ty::I64, 10 * u128::from(crate::size64(s)) + u128::from(cell) + 1);
+            g.store(value, slot, 8 * i32::try_from(cell).expect("test cell"));
         }
     }
     let first = g.b.slot_addr(g.slots[0]);
@@ -113,8 +113,8 @@ fn unwinding_body(t: &Tape) -> Result<Made, BuildError> {
     let Gen { b, temps, .. } = g;
     let func = b.finish_checked()?;
     // Blocks are numbered in the order they were begun: the unresumed block is the last.
-    let unresumed = Block(func.block_starts.len() as u32 - 1);
-    Ok(Made { func, shape: Shape { state_param: STATE as u32, prefix_size: PREFIX, prefix_align: 3, unresumed }, temps })
+    let unresumed = Block(u32::try_from(func.block_starts.len()).expect("LIR block count") - 1);
+    Ok(Made { func, shape: Shape { state_param: STATE, prefix_size: PREFIX, prefix_align: 3, unresumed }, temps })
 }
 
 fn unwinding_case(t: &Tape, plant: Plant) -> Result<(), Broke> {
@@ -148,7 +148,7 @@ fn control_no_poison_on_unwind() {
 fn poll_once(world: &mut World, split: &Split<TestHeap>, cx: u64) -> Result<Stop, Fault> {
     let poll = split.poll.view();
     let mut frame = world.frame(poll);
-    frame.values[STATE] = Some(Val::Ptr { region: 0, at: 0 });
+    frame.values[crate::index(STATE)] = Some(Val::Ptr { region: 0, at: 0 });
     frame.values[CX] = Some(Val::Int(cx));
     let stop = run(world, poll, &mut frame, Block(0))?;
     world.end(&frame);
@@ -157,7 +157,7 @@ fn poll_once(world: &mut World, split: &Split<TestHeap>, cx: u64) -> Result<Stop
 
 fn tag_of(world: &mut World, split: &Split<TestHeap>) -> u64 {
     let layout = &split.layout;
-    match world.load(Val::Ptr { region: 0, at: 0 }, layout.tag_offset as i32, layout.tag_ty) {
+    match world.load(Val::Ptr { region: 0, at: 0 }, i32::try_from(layout.tag_offset).expect("tag offset"), layout.tag_ty) {
         Ok(Val::Int(tag)) => tag,
         other => panic!("the tag reads as {other:?}"),
     }
@@ -214,7 +214,7 @@ fn unwinding_by_hand() -> (Func<TestHeap>, Shape, Panics) {
     let func = b.finish_checked().expect("the body is LIR");
     // Begun in the order created: entry 0, resume 1, normal 2, pad 3, cancel 4, unresumed 5,
     // returned 6, panicked 7.
-    let shape = Shape { state_param: STATE as u32, prefix_size: PREFIX, prefix_align: 3, unresumed: Block(5) };
+    let shape = Shape { state_param: STATE, prefix_size: PREFIX, prefix_align: 3, unresumed: Block(5) };
     (func, shape, Panics { returned: Some(Block(6)), panicked: Some(Block(7)) })
 }
 
@@ -230,9 +230,9 @@ fn a_poll_that_unwinds_drops_its_live_slots_and_poisons() {
     let (func, shape, panics) = unwinding_by_hand();
     let view = func.view();
     let run_to_unwind = |split: &Split<TestHeap>| -> (World, u64) {
-        let mut world = World::new(split.layout.size as usize, [5, 9]);
+        let mut world = World::new(crate::index(split.layout.size), [5, 9]);
         let layout = &split.layout;
-        world.store(Val::Int(0), layout.tag_ty, Val::Ptr { region: 0, at: 0 }, layout.tag_offset as i32).expect("the tag is stored");
+        world.store(Val::Int(0), layout.tag_ty, Val::Ptr { region: 0, at: 0 }, i32::try_from(layout.tag_offset).expect("tag offset")).expect("the tag is stored");
         match poll_once(&mut world, split, 1).expect("poll 1 runs") {
             Stop::Returned(values) => world.trace.push(Event::Out(values)),
             Stop::Suspended { .. } | Stop::Cancelled | Stop::Trapped(_) | Stop::Unwound => {
@@ -297,7 +297,7 @@ fn a_suspension_in_a_cleanup_path_is_refused() {
     b.begin(unresumed);
     b.cancelled();
     let func = b.finish_checked().expect("the body is LIR");
-    let shape = Shape { state_param: STATE as u32, prefix_size: PREFIX, prefix_align: 3, unresumed: Block(5) };
+    let shape = Shape { state_param: STATE, prefix_size: PREFIX, prefix_align: 3, unresumed: Block(5) };
     match split(func.view(), shape, TestHeap) {
         Err(CoroutineError::Refused { op: Op::Suspend, why, .. }) => assert_eq!(why, "a suspension in a cleanup path"),
         other => panic!("{other:?}"),

@@ -709,7 +709,7 @@ fn prop_does_not_fold_unknown_packed_enum_tag() {
 
 #[test]
 fn prop_folds_float_int_conversions_and_fdiv_bit_exact_against_eval() {
-    // 1. `1.0 / ((1u64 << 53) as f64)` folds to exact `FconstWide(0x3ca0_0000_0000_0000)`
+    // 1. 2⁻⁵³ folds to exact `FconstWide(0x3ca0_0000_0000_0000)`
     //    with zero `UitoFp` and zero `Fdiv`.
     let func = one_block(Ty::F64, |b| {
         let one = b.fconst(Ty::F64, u128::from(1.0f64.to_bits()));

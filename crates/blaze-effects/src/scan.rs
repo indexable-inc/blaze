@@ -245,6 +245,14 @@ impl<N, E> Exit<N, E> {
 
 type Step<T, F> = Result<T, Exit<<F as EffectFacts>::Need, <F as EffectFacts>::Error>>;
 
+fn append<T: Copy, N, E>(rows: &mut Vec<T>, value: T) -> Result<(), Exit<N, E>>
+using alloc: Alloc<'_> {
+    match rows.try_push(value) {
+        Ok(()) => Ok(()),
+        Err(_) => Err(Exit::LIMIT),
+    }
+}
+
 fn need_or<T, N, E>(r: Result<Answer<T, N>, E>) -> Result<T, Exit<N, E>> {
     match r {
         Ok(Answer::Have(v)) => Ok(v),
@@ -343,8 +351,11 @@ impl<'b, 'f, F: EffectFacts> Walker<'b, 'f, F> {
         need_or(self.facts.shape(ty))
     }
 
-    fn slot(&mut self) -> usize using alloc: Alloc<'_> {
+    fn slot(&mut self) -> Step<usize, F> using alloc: Alloc<'_> {
         let id = self.slots.len();
+        if self.slots.try_reserve(1).is_err() {
+            return Err(Exit::LIMIT);
+        }
         self.slots.push(Slot {
             parent: id,
             size: 1,
@@ -352,7 +363,7 @@ impl<'b, 'f, F: EffectFacts> Walker<'b, 'f, F> {
             values: Vec::new(),
             readers: Vec::new(),
         });
-        id
+        Ok(id)
     }
 
     fn root(&self, mut id: usize) -> Step<usize, F> {
@@ -376,11 +387,12 @@ impl<'b, 'f, F: EffectFacts> Walker<'b, 'f, F> {
 
     fn insert(&mut self, id: usize, fact: Fact) -> Step<(), F> using alloc: Alloc<'_> {
         let id = self.root(id)?;
-        if self.known.insert((id, fact)) {
+        let Ok(fresh) = self.known.try_insert((id, fact)) else { return Err(Exit::LIMIT) };
+        if fresh {
             let exposure = self.slots.get(id).ok_or(Exit::LIMIT)?.exposure;
             if exposure != Exposure::Private {
                 self.charge(1)?;
-                self.pending.push((Flow::Argument(id), fact));
+                append(&mut self.pending, (Flow::Argument(id), fact))?;
                 if let Fact::Local(_) = fact {
                     if exposure == Exposure::HasLocal {
                         return Ok(());
@@ -391,9 +403,9 @@ impl<'b, 'f, F: EffectFacts> Walker<'b, 'f, F> {
             let count = self.slots.get(id).ok_or(Exit::LIMIT)?.readers.len();
             self.charge(count)?;
             let slot = self.slots.get_mut(id).ok_or(Exit::LIMIT)?;
-            slot.values.push(fact);
+            append(&mut slot.values, fact)?;
             for &edge in slot.readers.iter() {
-                self.pending.push((edge, fact));
+                append(&mut self.pending, (edge, fact))?;
             }
         }
         Ok(())
@@ -401,13 +413,14 @@ impl<'b, 'f, F: EffectFacts> Walker<'b, 'f, F> {
 
     fn link(&mut self, id: usize, edge: Flow) -> Step<(), F> using alloc: Alloc<'_> {
         let id = self.root(id)?;
-        if self.edges.insert((id, edge)) {
+        let Ok(fresh) = self.edges.try_insert((id, edge)) else { return Err(Exit::LIMIT) };
+        if fresh {
             let count = self.slots.get(id).ok_or(Exit::LIMIT)?.values.len();
             self.charge(count)?;
             let slot = self.slots.get_mut(id).ok_or(Exit::LIMIT)?;
-            slot.readers.push(edge);
+            append(&mut slot.readers, edge)?;
             for &fact in slot.values.iter() {
-                self.pending.push((edge, fact));
+                append(&mut self.pending, (edge, fact))?;
             }
         }
         Ok(())
@@ -439,7 +452,7 @@ impl<'b, 'f, F: EffectFacts> Walker<'b, 'f, F> {
             self.charge(count)?;
             let parent = self.slots.get_mut(a).ok_or(Exit::LIMIT)?;
             for &fact in parent.values.iter() {
-                self.pending.push((Flow::Argument(a), fact));
+                append(&mut self.pending, (Flow::Argument(a), fact))?;
             }
             let mut exposure = Exposure::NoLocal;
             parent.values.retain_mut(|fact| match *fact {
@@ -523,11 +536,12 @@ impl<'b, 'f, F: EffectFacts> Walker<'b, 'f, F> {
             let row = *self.body.places.get(at.index()).ok_or(Exit::LIMIT)?;
             match (row.parent, row.projection) {
                 (Some(parent), Some(proj)) => {
-                    path.push((at, self.body.places.get(parent.index()).ok_or(Exit::LIMIT)?.ty, proj));
+                    let ty = self.body.places.get(parent.index()).ok_or(Exit::LIMIT)?.ty;
+                    append(&mut path, (at, ty, proj))?;
                     at = parent;
                 }
                 (None, None) => {
-                    let address = self.slot();
+                    let address = self.slot()?;
                     self.insert(address, Fact::Local(row.local.0))?;
                     let loc = Location { address, value: row.local.index() };
                     *self.places.get_mut(at.index()).ok_or(Exit::LIMIT)? = Some(loc);
@@ -549,8 +563,8 @@ impl<'b, 'f, F: EffectFacts> Walker<'b, 'f, F> {
                         return Err(Exit::Err(ScanError::DerefOfNonPointer { place, ty }));
                     };
                     let hop = if matches!(proj, Proj::DerefBox) { Mode::Excl } else { hop };
-                    let address = self.slot();
-                    let value = self.slot();
+                    let address = self.slot()?;
+                    let value = self.slot()?;
                     self.link(loc.value, Flow::Deref(address, hop))?;
                     self.link(address, Flow::Load(value))?;
                     loc = Location { address, value };
@@ -679,7 +693,7 @@ impl<'b, 'f, F: EffectFacts> Walker<'b, 'f, F> {
         args: impl Iterator<Item = Operand>,
         dest: Option<PlaceId>,
     ) -> Step<(), F> using alloc: Alloc<'_> {
-        let inputs = self.slot();
+        let inputs = self.slot()?;
         if let Some(id) = callee {
             if let Callee::Value(op) = *self.body.callees.get(id.index()).ok_or(Exit::LIMIT)? {
                 self.operand(op, inputs)?;
@@ -688,7 +702,7 @@ impl<'b, 'f, F: EffectFacts> Walker<'b, 'f, F> {
         for op in args {
             self.operand(op, inputs)?;
         }
-        let pool = self.slot();
+        let pool = self.slot()?;
         self.slots.get_mut(pool).ok_or(Exit::LIMIT)?.exposure = Exposure::NoLocal;
         self.link(inputs, Flow::Argument(pool))?;
         if let Some(d) = dest {
@@ -707,9 +721,9 @@ impl<'b, 'f, F: EffectFacts> Walker<'b, 'f, F> {
     ) -> Step<(), F> using alloc: Alloc<'_> {
         let ty = self.body.places.get(place.index()).ok_or(Exit::LIMIT)?.ty;
         let target = need_or(self.facts.drop_glue(ty, style))?;
-        self.drops.push(target);
+        append(&mut self.drops, target)?;
         if target.is_some() {
-            let pool = self.slot();
+            let pool = self.slot()?;
             self.slots.get_mut(pool).ok_or(Exit::LIMIT)?.exposure = Exposure::NoLocal;
             self.link(pool, Flow::DropWriteBack(pool))?;
             let address = self.location(place)?.address;
@@ -729,7 +743,7 @@ impl<'b, 'f, F: EffectFacts> Walker<'b, 'f, F> {
             }
             for row in body.statements.get(block.stmts.range()).ok_or(Exit::LIMIT)? {
                 if let Some((dest, value)) = assignment(body, row.kind)? {
-                    let from = self.slot();
+                    let from = self.slot()?;
                     self.value_flows(value, from)?;
                     self.store(dest, from)?;
                 } else {
@@ -857,7 +871,7 @@ impl<I: Copy> Scan<I> {
                     }
                     None => {
                         *slot = Some(self.via.len());
-                        self.via.push(v);
+                        append(&mut self.via, v)?;
                     }
                 }
             }
@@ -908,8 +922,10 @@ fn scan_inner<F: EffectFacts>(
         pending: Vec::new(),
         drops: Vec::new(),
     }, alloc);
-    for _ in 0..slot_count {
-        w.slot();
+    for expected in 0..slot_count {
+        if w.slot()? != expected {
+            return Err(Exit::LIMIT);
+        }
     }
 
     // Parameters: a pointer parameter's value is its own first hop; one passed by value holds
@@ -918,7 +934,7 @@ fn scan_inner<F: EffectFacts>(
     for (local, decl) in body.locals.iter().enumerate().skip(1) {
         let LocalKind::Param(j) = decl.kind else { break };
         let shape = w.shape(decl.ty)?;
-        hops.push(shape.hop());
+        append(&mut hops, shape.hop())?;
         let fact = match shape {
             Shape::Scalar => None,
             Shape::Ref { .. } | Shape::Ptr { .. } | Shape::Boxed { .. } => {
@@ -1140,7 +1156,7 @@ fn call_events<F: EffectFacts>(
             if !matches!(callee, Callee::Value(_)) {
                 if let Some(bound) = need_or(w.facts.bound(callee, arg))? {
                     let value = need_or(w.facts.callable(operand_ty(w.body, op).ok_or(Exit::LIMIT)?))?;
-                    out.bound_args.push(BoundArg { at, arg, bound, value });
+                    append(&mut out.bound_args, BoundArg { at, arg, bound, value })?;
                 }
             }
         }
@@ -1191,7 +1207,9 @@ fn record_target<I: Copy, E>(
                 return Err(ScanError::TooManySubs);
             };
             let subs_end = subs_start.checked_add(count).ok_or(ScanError::TooManySubs)?;
-            out.subs.extend_from_slice(arg_subs);
+            if out.calls.try_reserve(1).is_err() || out.subs.try_extend_from_slice(arg_subs).is_err() {
+                return Err(ScanError::TooManySubs);
+            }
             let allocator = matches!(target, Target::Allocator(_));
             out.calls.push(Call { at, target: i, allocator, subs_start, subs_end });
         }
@@ -1326,8 +1344,7 @@ fn push_sub<N, E>(into: &mut SubBuf, s: Sub) -> Result<(), Exit<N, E>> using all
         }
     }
     *latest = into.rows.len();
-    into.rows.push(s);
-    Ok(())
+    append(&mut into.rows, s)
 }
 
 fn operand_events<F: EffectFacts>(
@@ -1469,7 +1486,7 @@ fn compute_reachable<F: EffectFacts>(
     }
     let mut work = guard(Vec::new(), alloc);
     *cfg.reachable.first_mut().ok_or(Exit::LIMIT)? = true;
-    work.push(Block(0));
+    append(&mut work, Block(0))?;
     while let Some(block) = work.pop() {
         let rows = body.blocks.get(block.index())
             .and_then(|b| body.statements.get(b.stmts.range()))
@@ -1537,7 +1554,9 @@ fn compute_reachable<F: EffectFacts>(
             };
             if !*seen {
                 *seen = true;
-                work.push(to);
+                if work.try_push(to).is_err() {
+                    status = Err(Exit::LIMIT);
+                }
             }
         };
         if let Some(chosen) = selected {
@@ -1578,16 +1597,22 @@ fn first_cycle<F: EffectFacts>(
         if *cfg.reachable.get(b).ok_or(Exit::LIMIT)? {
             let rows = body.statements.get(row.stmts.range()).ok_or(Exit::LIMIT)?;
             if let Some(chosen) = *cfg.selected.get(b).ok_or(Exit::LIMIT)? {
-                next.push(chosen.index());
+                append(&mut next, chosen.index())?;
             } else {
                 let term = rows.last().ok_or(Exit::LIMIT)?.kind;
-                air_stmt_succs(body.cases, term, |id, _| next.push(idx(id)));
+                let mut status: Step<(), F> = Ok(());
+                air_stmt_succs(body.cases, term, |id, _| {
+                    if status.is_ok() {
+                        status = append(&mut next, idx(id));
+                    }
+                });
+                status?;
             }
             // Defer is a nonterminator. Its cleanup can return to the
             // registering block even when the terminator has no successors.
             for stmt in rows {
                 if let StmtKind::Defer(target) = stmt.kind {
-                    next.push(target.index());
+                    append(&mut next, target.index())?;
                 }
             }
         }
@@ -1600,7 +1625,7 @@ fn first_cycle<F: EffectFacts>(
             continue;
         }
         *start_color = 1;
-        stack.push((start, 0));
+        append(&mut stack, (start, 0))?;
         while let Some((block, cursor)) = stack.last_mut() {
             let b = *block;
             let next = succs.get(b).ok_or(Exit::LIMIT)?.get(*cursor).copied();
@@ -1611,7 +1636,7 @@ fn first_cycle<F: EffectFacts>(
                     match *target {
                         0 => {
                             *target = 1;
-                            stack.push((to, 0));
+                            append(&mut stack, (to, 0))?;
                         }
                         1 => {
                             let first = body.blocks.get(to)
@@ -1625,7 +1650,7 @@ fn first_cycle<F: EffectFacts>(
                 }
                 None => {
                     *color.get_mut(b).ok_or(Exit::LIMIT)? = 2;
-                    stack.pop();
+                    stack.pop().ok_or(Exit::LIMIT)?;
                 }
             }
         }

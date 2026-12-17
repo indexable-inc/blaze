@@ -15,11 +15,11 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::Vec;
+use blaze_own::{Alloc, Erased};
 
 use super::{
     SimplifyError,
-    dce::{Item, NONE, constant_of, copy_remapped_checked, each, filled, for_each_use, scratch_owners},
+    dce::{Item, NONE, constant_of, copy_remapped_checked, each, for_each_use, scratch_owners},
     at_u16, at_u32, to_idx, to_u32,
 };
 use crate::{
@@ -126,14 +126,15 @@ pub fn summarize_escape<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Escape
         return EscapeSummary::default();
     }
 
-    let sources = escape_sources(view, alloc);
+    let allocator = Erased::new(alloc);
+    let sources = escape_sources(view, allocator.handle());
     EscapeSummary { param_escapes: sources.local | sources.calls, returns_fresh_alloc: false }
 }
 
 /// Direct calls can be refined by LTO. Keep their contribution separate even when the
 /// same parameter also escapes locally, and retain the provenance needed to filter arguments.
-pub(crate) struct EscapeSources<A: Allocator> {
-    pub(crate) taint: Vec<u64, A>,
+pub(crate) struct EscapeSources<'a> {
+    pub(crate) taint: crate::GuardedVec<'a, u64>,
     pub(crate) local: u64,
     pub(crate) calls: u64,
 }
@@ -237,10 +238,10 @@ fn propagate<T: Copy + Eq>(
 }
 
 /// Compute once for a nonempty function, before consulting any callee summaries.
-pub(crate) fn escape_sources<A: Allocator + Copy>(view: View<'_>, alloc: A) -> EscapeSources<A> {
+pub(crate) fn escape_sources<'a>(view: View<'_>, alloc: Alloc<'a>) -> EscapeSources<'a> {
     let len = view.len();
     // Per-SSA-value bitmask of entry parameters (0..64) from which this value may be derived.
-    let mut taint = filled(len, 0u64, &alloc);
+    let mut taint = super::scratch_filled(len, 0u64, alloc);
     let entry_params = view.params(Block(0));
     for (k, inst) in entry_params.enumerate() {
         if k < 64 {
@@ -248,8 +249,7 @@ pub(crate) fn escape_sources<A: Allocator + Copy>(view: View<'_>, alloc: A) -> E
         }
     }
 
-    let allocator = blaze_own::Erased::new(alloc);
-    if propagate(&view, &mut taint, 0, allocator.handle(), |dst, src, _| dst | src).is_none() {
+    if propagate(&view, &mut taint, 0, alloc, |dst, src, _| dst | src).is_none() {
         taint.fill(u64::MAX);
         return EscapeSources { taint, local: u64::MAX, calls: u64::MAX };
     }

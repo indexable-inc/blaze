@@ -1269,6 +1269,49 @@ fn pure_and_nested_policy_limits_never_widen() {
     });
 }
 
+#[test]
+fn recorded_summary_keeps_the_first_strongest_witness_per_parameter() {
+    use blaze_own::cap::Vec;
+    use crate::{Mode, Summary, Via, Witness};
+
+    struct Recorded;
+    impl Source for Recorded {
+        type Inst = u32;
+        type Need = u32;
+        type Error = Infallible;
+
+        fn ask(&mut self, _: u32) -> Result<Answer<Known<u32>, u32>, Infallible>
+        using alloc: Alloc<'_> {
+            let via = |param, mode, lo| Via {
+                param,
+                mode,
+                witness: Witness { at: Span { lo, hi: lo + 1 }, cause: Cause::Op(Op::SharedToMut) },
+            };
+            Ok(Answer::Have(Known::Summary(Summary {
+                row: EffectSet::PURE,
+                witness: [None; crate::EFFECT_BITS],
+                via: Vec::from_slice(&[
+                    via(1, Mode::Excl, 2),
+                    via(0, Mode::Shared, 7),
+                    via(0, Mode::Excl, 1),
+                    via(0, Mode::Shared, 4),
+                ]),
+                hops: Vec::from_slice(&[None, None]),
+            })))
+        }
+    }
+
+    let alloc = blaze_own::testing::heap().alloc();
+    with alloc = alloc {
+        let mut solver = guard(Solver::new(), alloc);
+        assert!(matches!(solver.solve(0, &mut Recorded), Ok(Answer::Have(()))));
+        let summary = solver.summary(0).expect("recorded summary");
+        assert!(summary.via.iter().map(|v| (v.param, v.witness.at.lo)).eq([(0, 4), (1, 2)]));
+        assert!(judge(summary).row.contains(EffectSet::STATE));
+        assert!(solver.bound_args(0).is_empty());
+    }
+}
+
 /// A ring of calls with one primitive at body zero. Each call rotates the
 /// parameters so a wide self-call gains one new via per propagation step.
 struct Ring {

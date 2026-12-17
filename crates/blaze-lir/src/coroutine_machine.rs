@@ -81,6 +81,8 @@ impl DurableFrameProof {
 /// safely hibernated/relocated across restarts (rule 3 `no-fallback`, rule 19 `errors-name-the-thing`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum DurableViolation {
+    /// No scratch storage was available to check for duplicate IDs.
+    StampAllocation(blaze_own::AllocFailure),
     /// A pinned stack slot (`Saved::Slot`) is present in the state layout (address escaped across
     /// `Op::Suspend`).
     PinnedSlotInState { slot: SlotId, offset: u32, size: u32 },
@@ -99,6 +101,7 @@ pub enum DurableViolation {
 impl fmt::Display for DurableViolation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
+            DurableViolation::StampAllocation(error) => write!(f, "checking suspend point IDs: {error}"),
             DurableViolation::PinnedSlotInState { slot, offset, size } => write!(
                 f,
                 "durable frame contains pinned stack slot {slot} at offset {offset} ({size} bytes): cannot relocate across scale-to-zero"
@@ -183,7 +186,8 @@ pub fn check_durable_frame_with_handles<A: Allocator>(
         .ok_or(DurableViolation::MissingSuspendPointId { point: to_u32(ids.len()) })?;
     let arena = Erased::new(ids.allocator());
     let alloc = arena.handle();
-    let mut stamps = crate::scratch_vec(stamped.len(), alloc);
+    let mut stamps = guard_vec(cap::Vec::new(), alloc);
+    stamps.try_reserve_exact(stamped.len()).map_err(DurableViolation::StampAllocation)?;
     for (index, &id) in stamped.iter().enumerate() {
         stamps.push((id, to_u32(index)));
     }
@@ -409,10 +413,7 @@ pub fn split_machine_stamped<A: Allocator + Copy>(
     alloc: A,
 ) -> Result<MachineSplit<A>, MachineError> {
     let mut split = split_machine_bounded(body, shape, budget, plant, alloc)?;
-    split.layout.stamp_suspend_point_ids(fn_identity);
-    if usize::try_from(split.layout.points) != Ok(split.layout.suspend_point_ids.len()) {
-        return Err(CoroutineError::TooLarge.into());
-    }
+    split.layout.stamp_suspend_point_ids(fn_identity)?;
     Ok(split)
 }
 
@@ -528,9 +529,7 @@ fn collect_suspends<'s>(
             let resume = o.block().0;
             let cancel = o.block().0;
             let suspend = SuspendAt { point, inst: to_u32(term), block: b_u32, resume, cancel };
-            if suspends.try_push(suspend).is_err() {
-                return Err(CoroutineError::TooLarge);
-            }
+            suspends.try_push(suspend).map_err(|e| CoroutineError::Allocation(e.why))?;
         }
     }
     suspends.sort_unstable_by_key(|s| (s.point, s.inst));
@@ -711,7 +710,7 @@ fn check_no_slot_addr_ssa_crossing<'s>(
     let mut after = try_filled(blocks, None::<&SuspendAt>, alloc)?;
     for s in suspends {
         for block in [s.resume, s.cancel] {
-            after.get_mut(crate::index(block)).ok_or(CoroutineError::TooLarge)?.get_or_insert(s);
+            let _ = after.get_mut(crate::index(block)).ok_or(CoroutineError::TooLarge)?.get_or_insert(s);
         }
     }
 
@@ -766,18 +765,16 @@ fn check_no_slot_addr_ssa_crossing<'s>(
         }
         let b_u32 = index_word(b)?;
         for at in view.block(Block(b_u32)) {
-            let mut complete = true;
+            let mut result = Ok(());
             view.try_each_value(at, |val| {
                 let v_idx = crate::index(val);
-                if view.op(v_idx) == Op::SlotAddr
+                if result.is_ok() && view.op(v_idx) == Op::SlotAddr
                     && block_of.get(v_idx).copied() != Some(b_u32)
                 {
-                    complete = complete && uses.try_push((val, b_u32)).is_ok();
+                    result = uses.try_push((val, b_u32)).map_err(|e| CoroutineError::Allocation(e.why));
                 }
             }).ok_or(CoroutineError::TooLarge)?;
-            if !complete {
-                return Err(CoroutineError::TooLarge.into());
-            }
+            result?;
         }
     }
     if uses.is_empty() {
@@ -901,9 +898,7 @@ fn walk_edges<A: Allocator>(
             }
         };
         if let Some((kind, to_point)) = edge {
-            if edges.try_push(MachineEdge { from_point, to_point, kind }).is_err() {
-                return Err(CoroutineError::TooLarge);
-            }
+            edges.try_push(MachineEdge { from_point, to_point, kind }).map_err(|e| CoroutineError::Allocation(e.why))?;
         } else {
             let mut valid = true;
             successors(view, term, |to, cancel| {

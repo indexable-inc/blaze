@@ -483,7 +483,7 @@ mod tests {
     #[test]
     fn malformed_columns_are_format_errors() {
         let mut func = Func::new_in(Head { ptr_bits: 64, sig: 0, attrs: 0 }, alloc::alloc::Global);
-        func.ops.push(crate::Op::Trap as u8);
+        func.ops.push(crate::Op::Trap.to_byte());
         func.tys.push(Ty::NONE.0);
         func.flags.push(0);
         func.data.push(0);

@@ -311,7 +311,7 @@ impl Out<'_, '_, '_> {
             let a = self.get(self.word(i, 1), lane);
             let b = self.get(self.word(i, 2), lane);
             let value = self.emit(Op::Icmp, self.view.flags(i).0, Ty::I1, self.word(i, 0), &[a, b]);
-            self.mask_lanes.insert((old, lane), value);
+            let _previous_block = self.mask_lanes.insert((old, lane), value);
             return value;
         }
         let width = self.part(i).lanes();

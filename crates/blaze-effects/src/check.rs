@@ -54,7 +54,7 @@ pub fn judge<I: Copy + Ord>(summary: &Summary<I>) -> Judged<I> {
 
 // External summaries can repeat a parameter. Follow its strongest path, breaking
 // ties by site and cause so the root and the chain agree on the same witness.
-fn via_key<I: Copy + Ord>(v: Via<I>) -> impl Ord {
+pub(crate) fn via_key<I: Copy + Ord>(v: Via<I>) -> impl Ord {
     (v.param, core::cmp::Reverse(v.mode), v.witness.at.lo, v.witness.at.hi, v.witness.cause)
 }
 
@@ -215,7 +215,7 @@ pub fn check_bound_args<'s, I: Copy + Ord + 's>(
                     None => {
                         let Some(s) = summary(i) else { return Err(i) };
                         let j = judge(s);
-                        judged.insert(i, j);
+                        let _previous = judged.insert(i, j);
                         j
                     }
                 };

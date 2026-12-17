@@ -15,7 +15,7 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::{Alloc, Vec};
+use blaze_own::Alloc;
 
 use super::{
     scratch_filled, scratch_vec,
@@ -487,7 +487,7 @@ pub fn slp_vectorize<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sl
     clear_code_columns(&mut func);
 
     let mut val_map = scratch_filled(len, NONE, wave_alloc);
-    let mut fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
+    let mut fixups: crate::GuardedVec<'_, ValFixup> = crate::scratch_vec(0, wave_alloc);
     let mut next_plan = 0;
     for b in 0..blocks {
         func.block_starts.push(to_u32(func.ops.len()));
@@ -812,7 +812,7 @@ pub fn vectorize_memchr_loops<A: Allocator + Copy>(
     func.block_kinds.clear();
 
     let mut val_map = scratch_filled(len, NONE, wave_alloc);
-    let mut fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
+    let mut fixups: crate::GuardedVec<'_, ValFixup> = crate::scratch_vec(0, wave_alloc);
     for b in 0..blocks {
         let b_u32 = to_u32(b);
         func.block_starts.push(to_u32(func.ops.len()));
@@ -895,7 +895,7 @@ pub fn vectorize_memchr_loops<A: Allocator + Copy>(
         }
     }
 
-    for &fix in &fixups {
+    for &fix in fixups.iter() {
         match fix {
             ValFixup::Data { inst, old_val } => {
                 let m = at(&val_map, to_idx(old_val));

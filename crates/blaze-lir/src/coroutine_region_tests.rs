@@ -73,7 +73,7 @@ fn body(extra: Extra) -> (Func<TestHeap>, SlotId, crate::Value, Option<SlotId>) 
     (b.finish_checked().expect("the body is LIR"), kept, sum, scratch)
 }
 
-const SHAPE: Shape = Shape { state_param: STATE as u32, prefix_size: PREFIX, prefix_align: 3, unresumed: Block(3) };
+const SHAPE: Shape = Shape { state_param: STATE, prefix_size: PREFIX, prefix_align: 3, unresumed: Block(3) };
 const LAID: Region = Region { start: 16, end: 24, tag_offset: 24, tag_ty: Ty::I8, size: 32, align: 3 };
 
 fn named(kept: SlotId) -> [SlotName; 1] {
@@ -154,7 +154,7 @@ fn control_a_name_past_the_region_is_refused() {
 fn a_builder_value_across_a_suspend_is_refused() {
     let (func, kept, sum, _) = body(Extra::Value);
     let got = split_in(func.view(), SHAPE, Panics::NONE, LAID, &named(kept), TestHeap).err();
-    assert_eq!(got, Some(CoroutineError::ValueAcrossSuspend { value: sum.index() as u32 }));
+    assert_eq!(got, Some(CoroutineError::ValueAcrossSuspend { value: sum.0 }));
     let old = crate::coroutine::split(func.view(), SHAPE, TestHeap).expect("without a region the value is a field");
     assert!(old.layout.fields.iter().any(|f| f.what == Saved::Value(sum)));
     std::println!("a builder value across a suspend is refused in a laid state");
@@ -210,7 +210,7 @@ fn a_zero_suspend_invoke_cleanup_keeps_stack_slot_and_value_without_crossing() {
     b.cancelled();
     let func = b.finish_checked().expect("the body is LIR");
     // Begun in order: entry 0, normal 1, pad 2, unresumed 3.
-    let shape = Shape { state_param: STATE as u32, prefix_size: PREFIX, prefix_align: 3, unresumed: Block(3) };
+    let shape = Shape { state_param: STATE, prefix_size: PREFIX, prefix_align: 3, unresumed: Block(3) };
     let region = Region { start: 16, end: 16, tag_offset: 16, tag_ty: Ty::I8, size: 24, align: 3 };
     let split = split_in(func.view(), shape, Panics::NONE, region, &[], a)
         .expect("0-suspend cleanup using stack slot and entry value must split cleanly");
@@ -270,7 +270,7 @@ fn a_post_suspend_cleanup_accepts_post_suspend_values_and_refuses_pre_suspend_va
         b.begin(unresumed);
         b.cancelled();
         let func = b.finish_checked().expect("the body is LIR");
-        let shape = Shape { state_param: STATE as u32, prefix_size: PREFIX, prefix_align: 3, unresumed: Block(4) };
+        let shape = Shape { state_param: STATE, prefix_size: PREFIX, prefix_align: 3, unresumed: Block(4) };
         (func, shape, kept, pre_val)
     };
     let (func, shape, kept, _) = build(false);
@@ -281,7 +281,7 @@ fn a_post_suspend_cleanup_accepts_post_suspend_values_and_refuses_pre_suspend_va
     }
     let (func_bad, shape_bad, kept_bad, pre_val) = build(true);
     let err = split_in(func_bad.view(), shape_bad, Panics::NONE, LAID, &named(kept_bad), a).err();
-    assert_eq!(err, Some(CoroutineError::ValueAcrossSuspend { value: pre_val.index() as u32 }));
+    assert_eq!(err, Some(CoroutineError::ValueAcrossSuspend { value: pre_val.0 }));
 }
 
 /// Copying bytes between unnamed scratch slots via `Op::Memcpy` before a suspend does not
@@ -386,7 +386,7 @@ fn a_loop_slot_overwritten_after_resume_is_not_reached_unless_partial() {
         b.cancelled();
 
         let func = b.finish_checked().expect("the body is LIR");
-        let shape = Shape { state_param: STATE as u32, prefix_size: PREFIX, prefix_align: 3, unresumed: Block(6) };
+        let shape = Shape { state_param: STATE, prefix_size: PREFIX, prefix_align: 3, unresumed: Block(6) };
         (func, shape, kept, scratch)
     };
     let (func, shape, kept, _) = build(false);
