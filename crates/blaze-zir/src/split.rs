@@ -21,8 +21,8 @@ use blaze_surface::Range;
 
 pub use blaze_memchr::simd::{common_prefix_len as common_prefix, common_suffix_len as common_suffix};
 
-use crate::parallel::{OutlinePar, SharedResult};
-use crate::scratch::{Guarded, vector};
+use crate::parallel::OutlinePar;
+use crate::scratch::{Guarded, SharedVec, vector};
 
 /// The domain of [`Part::digest`]: a part's bytes, alone.
 pub const PART_DOMAIN: &str = "blaze v2 file part 1";
@@ -179,7 +179,7 @@ fn parallel_cuts<'a>(
     struct Job<'a> {
         start: u32,
         until: u32,
-        scan: Option<SharedResult<Speculated<'a>>>,
+        scan: Option<(SharedVec<'a, u32>, End)>,
     }
 
     let end = offset(text.len());
@@ -197,15 +197,16 @@ fn parallel_cuts<'a>(
         }));
     }
     par.for_each_mut(jobs.as_mut_slice(), |job, _| {
-        let scan = with alloc = shared.local() { speculate_with(text, job.start, job.until, options) };
-        // SAFETY: the scan owns only offsets and its vector uses the shared allocator.
-        job.scan = Some(unsafe { SharedResult::new(scan) });
+        let mut cuts = SharedVec::copy_from(&[], shared);
+        let end = scan_chunk(text, job.start, job.until, options, |cut| cuts.push(cut));
+        job.scan = Some((cuts, end));
     });
     with alloc = shared.local() {
         let mut scans = vector::<Speculated<'a>>(shared.local());
         scans.reserve(jobs.len());
         for job in jobs.iter_mut() {
-            scans.push(blaze_own::take_option(&mut job.scan).expect("scan job completed").into_inner());
+            let (cuts, end) = blaze_own::take_option(&mut job.scan).expect("scan job completed");
+            scans.push(Speculated { start: job.start, cuts: cuts.into_local(), end, options });
         }
         Some(join_cuts(text, &scans, options).0)
     }
@@ -567,11 +568,19 @@ pub fn speculate_with<'a>(
     options: SkipOptions,
 ) -> Speculated<'a> using alloc: Alloc<'a> {
     let mut cuts = vector::<u32>(alloc);
-    let end = scan(text, wide(start), options, |cut| {
+    let end = scan_chunk(text, start, until, options, |cut| {
         with alloc = alloc { cuts.push(cut) }
-        cut < until
     });
     Speculated { start, cuts, end, options }
+}
+
+fn scan_chunk(
+    text: &str, start: u32, until: u32, options: SkipOptions, mut push: impl FnMut(u32),
+) -> End {
+    scan(text, wide(start), options, |cut| {
+        push(cut);
+        cut < until
+    })
 }
 
 /// The parts of `text` from its chunks' speculative scans, in order: equal to

@@ -1231,7 +1231,9 @@ impl<'a> Iterator for CoffLibIter<'a> {
     fn next(&mut self) -> Option<Self::Item> {
         while self.at < self.bytes.len() {
             let cur = self.at;
-            let (raw_name, data, next_at) = read_ar_header_verified(self.bytes, cur);
+            let Ok((raw_name, data, next_at)) = read_ar_header(self.bytes, cur) else {
+                unreachable!("verified archive header at byte {cur}");
+            };
             self.at = next_at;
             if raw_name == b"/" || raw_name == b"/SYM64/" || raw_name == b"/<ECSYMBOLS>/" || raw_name == b"//" {
                 continue;
@@ -1482,7 +1484,7 @@ pub fn apply_relocation(
                 return Err(CoffError::Malformed { what: "shifted PAGEOFFSET_12A immediate", at: at_u32 });
             }
             let existing_imm = u64::from((insn >> 10) & 0xFFF);
-            let page_off = ((target.va & 0xFFF) + existing_imm) & 0xFFF;
+            let page_off = target.va.checked_add(existing_imm).ok_or(overflow)? & 0xFFF;
             let imm12 = u32::try_from(page_off).map_err(|_| CoffError::RelocOverflow { at: at_u32 })?;
             let encoded = (insn & !(0xFFF << 10)) | (imm12 << 10);
             section_bytes[at..at + 4].copy_from_slice(&encoded.to_le_bytes());
@@ -1496,7 +1498,7 @@ pub fn apply_relocation(
             let scale = arm64_ldst_scale(insn);
             let existing_scaled = u64::from((insn >> 10) & 0xFFF);
             let existing_bytes = existing_scaled << scale;
-            let page_off = ((target.va & 0xFFF) + existing_bytes) & 0xFFF;
+            let page_off = target.va.checked_add(existing_bytes).ok_or(overflow)? & 0xFFF;
             let align_mask = (1u64 << scale) - 1;
             if (page_off & align_mask) != 0 {
                 return Err(CoffError::RelocMisaligned { at: at_u32 });
@@ -1764,17 +1766,6 @@ fn verify_lib_member_name(
         }
     }
     Ok(())
-}
-
-fn read_ar_header_verified<'a>(bytes: &'a [u8], at: usize) -> (&'a [u8], &'a [u8], usize) {
-    let header = &bytes[at..at + AR_HEADER_LEN];
-    let size_digits = trim_end_byte(&header[48..58], b' ');
-    let size = parse_decimal_usize(size_digits).unwrap_or(0);
-    let data_start = at + AR_HEADER_LEN;
-    let data_end = data_start + size;
-    let next_at = data_end + (size & 1);
-    let raw_name = trim_end_byte(&header[0..16], b' ');
-    (raw_name, &bytes[data_start..data_end], next_at)
 }
 
 fn resolve_lib_member_name_verified<'a>(raw_name: &'a [u8], long_names: Option<&'a [u8]>) -> &'a [u8] {
@@ -2322,6 +2313,17 @@ mod tests {
         let unaligned = RelocTarget { va: 2, ..target };
         assert!(apply_relocation(&mut bytes, branch, 0, unaligned) == Err(CoffError::RelocMisaligned { at: 0 }));
         assert!(bytes == 0x1400_0001u32.to_le_bytes());
+
+        // A low 12-bit result of zero must not hide an address-space overflow.
+        for (kind, word) in [
+            (CoffRelocKind::Arm64PageOffset12A, 0x9100_1000u32), // ADD #4
+            (CoffRelocKind::Arm64PageOffset12L, 0xB940_0400u32), // LDR W0, [X0, #4]
+        ] {
+            let reloc = CoffReloc { virtual_address: 0, symbol_index: 0, kind };
+            let mut bytes = word.to_le_bytes();
+            assert!(apply_relocation(&mut bytes, reloc, 0, top) == Err(CoffError::RelocOverflow { at: 0 }));
+            assert!(bytes == word.to_le_bytes());
+        }
     }
 
     #[test]

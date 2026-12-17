@@ -5,7 +5,7 @@ use core::fmt;
 use core::ops::{Deref, DerefMut};
 
 use blaze_own::cap::{String, Vec};
-use blaze_own::{Alloc, DropWith};
+use blaze_own::{Alloc, DropWith, SharedAlloc};
 
 /// A capability-backed result released through its original allocator on drop.
 pub struct Guarded<'a, T: DropWith<Alloc<'a>>, const MUT: bool = true> {
@@ -96,5 +96,36 @@ impl fmt::Write for Guarded<'_, String, true> {
             self.push_str(text);
         }
         Ok(())
+    }
+}
+
+/// A worker buffer. Only the shared grant crosses threads, and every operation
+/// that allocates or frees storage derives its local grant from that same grant.
+pub(crate) struct SharedVec<'a, T> {
+    value: Option<Vec<T>>,
+    alloc: SharedAlloc<'a>,
+}
+
+impl<'a, T: Copy> SharedVec<'a, T> {
+    pub(crate) fn copy_from(slice: &[T], shared: SharedAlloc<'a>) -> Self {
+        with alloc = shared.local() {
+            Self { value: Some(Vec::from_slice(slice)), alloc: shared }
+        }
+    }
+
+    pub(crate) fn push(&mut self, value: T) {
+        with alloc = self.alloc.local() {
+            self.value.as_mut().expect("worker owns buffer until join").push(value);
+        }
+    }
+
+    pub(crate) fn into_local(#[blaze::consumes] mut self) -> Guarded<'a, Vec<T>> {
+        Guarded { value: blaze_own::take_option(&mut self.value), alloc: self.alloc.local() }
+    }
+}
+
+impl<T> Drop for SharedVec<'_, T> {
+    fn drop(&mut self) {
+        blaze_own::take_option(&mut self.value).drop_with(self.alloc.local());
     }
 }
