@@ -51,18 +51,27 @@
         "crates/blaze-cas/src/re_pgm.rs",
         "crates/blaze-cas/src/ribbon.rs"
       ]
-    }
-  ],
-  "open": [
+    },
     {
+      "lane": "H201",
       "severity": "P2",
-      "summary": "StartupImage::decode_in still uses infallible allocation for startup-image decoding",
+      "summary": "Make startup image allocation fallible and bound manifest records",
+      "mechanism": "StartupImage::decode_in uses try_reserve_exact and reports ImageError::Alloc. Manifest reads and writes cap records at 64 MiB. Decoders check reserved bytes, padding and sidecar lengths.",
       "files": [
-        "crates/blaze-cas/src/plain/image.rs"
-      ],
-      "blocked_by": null
+        "crates/blaze-cas/src/plain/bottom.rs",
+        "crates/blaze-cas/src/plain/core.rs",
+        "crates/blaze-cas/src/plain/extent.rs",
+        "crates/blaze-cas/src/plain/extent_frames.rs",
+        "crates/blaze-cas/src/plain/format.rs",
+        "crates/blaze-cas/src/plain/image.rs",
+        "crates/blaze-cas/src/plain/lent.rs",
+        "crates/blaze-cas/src/plain/sidecar.rs",
+        "crates/blaze-cas/src/plain/tests.rs",
+        "crates/blaze-cas/src/rans.rs"
+      ]
     }
   ],
+  "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],

@@ -32,6 +32,8 @@ pub const MOST_ENTRIES: u32 = 4 << 20;
 pub(crate) const MOST_WORKTREE_DEPTH: usize = 128;
 /// Bound prefix expansion in v4 before copying or retaining the path.
 const MOST_INDEX_PATH: usize = 4096;
+/// Bound total retained names even if almost every byte comes from a v4 prefix.
+const MOST_INDEX_PATH_BYTES: usize = 256 << 20;
 
 /// The object folders: the repository's, then each alternate's.
 pub(crate) struct Store<'a> {
@@ -156,7 +158,8 @@ impl<'a> Store<'a> {
     ) -> Result<R, Refused> using alloc: Alloc<'a> {
         let hex = hex_str(oid);
         let hex = core::str::from_utf8(&hex).map_err(|_| Refused::Malformed(GitFile::Head))?;
-        let (prefix, suffix) = hex.split_at_checked(2).ok_or(Refused::Malformed(GitFile::Head))?;
+        let prefix = hex.get(..2).ok_or(Refused::Malformed(GitFile::Head))?;
+        let suffix = hex.get(2..).ok_or(Refused::Malformed(GitFile::Head))?;
         let mut file = Scratch::new();
         for dir in self.dirs.iter() {
             file.clear();
@@ -201,7 +204,8 @@ impl<'a> Store<'a> {
         }
         let hex = hex_str(oid);
         let hex_text = core::str::from_utf8(&hex).map_err(|_| Refused::Malformed(GitFile::Head))?;
-        let (prefix, suffix) = hex_text.split_at_checked(2).ok_or(Refused::Malformed(GitFile::Head))?;
+        let prefix = hex_text.get(..2).ok_or(Refused::Malformed(GitFile::Head))?;
+        let suffix = hex_text.get(2..).ok_or(Refused::Malformed(GitFile::Head))?;
         for dir in self.dirs.iter() {
             let mut names = Scratch::new();
             let path = crate::git::join(&dir.0, prefix);
@@ -252,7 +256,7 @@ fn read_packed<'a, R>(
     if !matches!(version, 2 | 3) {
         return Err(refuse(4, store::StoreWhy::Entry(PackWhy::Version { version })));
     }
-    if be(&window, 8) != Some(idx.len()) {
+    if be(&window, 8) != Some(idx.len()) || u64::from(idx.len()) > pack_end - 12 {
         return Err(refuse(8, store::StoreWhy::Entry(PackWhy::Header)));
     }
     // Build the reverse index once. Every OFS base must land on a real boundary.
@@ -261,9 +265,17 @@ fn read_packed<'a, R>(
         Some(_) => return Err(refuse(0, store::StoreWhy::Entry(PackWhy::Header))),
         None => {
             let mut offsets = Scratch::new();
-            offsets.try_reserve_exact(idx.len() as usize).map_err(|why| refuse(0, store::StoreWhy::Entry(PackWhy::Alloc(why))))?;
             for entry in 0..idx.len() {
-                offsets.push(idx.offset(entry, pack_end).map_err(idx_refuse)?);
+                let offset = idx.offset(entry, pack_end).map_err(idx_refuse)?;
+                if !(12..pack_end).contains(&offset) {
+                    return Err(refuse(offset, store::StoreWhy::Entry(PackWhy::Header)));
+                }
+                // Grow geometrically with verified offsets, never from the header count.
+                if entry == 0 || entry.is_power_of_two() {
+                    offsets.try_reserve_exact(entry.max(1) as usize)
+                        .map_err(|why| refuse(0, store::StoreWhy::Entry(PackWhy::Alloc(why))))?;
+                }
+                offsets.push(offset);
             }
             offsets.sort_unstable();
             if offsets.first() != Some(&12) || offsets.windows(2).any(|pair| pair.first() == pair.last()) {
@@ -640,6 +652,7 @@ pub(crate) fn parse_index<'i>(bytes: &[u8]) -> Result<Index<'i>, Refused> using 
     }
     let end = bytes.len() - 20;
     let mut entries: Scratch<'i, Entry<'i>> = Scratch::new();
+    let mut remaining_paths = MOST_INDEX_PATH_BYTES;
     let mut at = 12;
     let mut previous = Scratch::new();
     for _ in 0..count {
@@ -703,7 +716,7 @@ pub(crate) fn parse_index<'i>(bytes: &[u8]) -> Result<Index<'i>, Refused> using 
             previous.extend_from_slice(bytes.get(at..at + nul).ok_or(bad(at))?);
             let length = at + nul - start;
             at = start + (length + 8) / 8 * 8;
-            if at > end {
+            if at > end || bytes.get(start + length..at).ok_or(bad(start))?.iter().any(|&b| b != 0) {
                 return Err(bad(start));
             }
         }
@@ -722,6 +735,7 @@ pub(crate) fn parse_index<'i>(bytes: &[u8]) -> Result<Index<'i>, Refused> using 
         {
             return Err(bad(start));
         }
+        remaining_paths = remaining_paths.checked_sub(path.len()).ok_or(Refused::TooManyEntries)?;
         entries.push(Entry {
             path: GuardedString::from_str(path),
             ctime: (field(0)?, field(1)?),
@@ -1314,8 +1328,11 @@ fn decide<'a>(
         if rel.bytes().filter(|&b| b == b'/').count() > MOST_WORKTREE_DEPTH {
             return Err(WholeWhy::NotCovered);
         }
+        if !index_path_ok(rel) {
+            return Err(WholeWhy::GitFolder);
+        }
         let full = crate::git::join(work, rel);
-        if within(gitdir, &full.0) || within(common, &full.0) || !index_path_ok(rel) {
+        if within(gitdir, &full.0) || within(common, &full.0) {
             return Err(WholeWhy::GitFolder);
         }
         let name = rel.rsplit('/').next().unwrap_or(rel);

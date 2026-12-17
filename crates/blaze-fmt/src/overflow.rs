@@ -4,6 +4,7 @@
 
 use core::cmp::min;
 
+use crate::ast::ExprKind as E;
 use crate::ast;
 use crate::ast::token::Delimiter;
 use crate::span::Span;
@@ -427,7 +428,7 @@ impl<'a> Context<'a> {
                     // When overflowing the expressions which consists of a control flow
                     // expression, avoid condition to use multi line.
                     ast::ExprKind::If(..)
-                    | ast::ExprKind::ForLoop { .. }
+                    | ast::ExprKind::ForLoop(..)
                     | ast::ExprKind::Loop(..)
                     | ast::ExprKind::While(..)
                     | ast::ExprKind::Match(..) => {
@@ -441,7 +442,17 @@ impl<'a> Context<'a> {
                         }
                     }
 
-                    _ => expr.rewrite(self.context, shape),
+                    E::Array(..) | E::ConstBlock(..) | E::Call(..) | E::MethodCall(..)
+                    | E::Tup(..) | E::Binary(..) | E::Unary(..) | E::Move(..) | E::Lit(..)
+                    | E::Cast(..) | E::Type(..) | E::Let(..) | E::Block(..) | E::Gen(..)
+                    | E::Await(..) | E::Use(..) | E::TryBlock(..) | E::Assign(..)
+                    | E::AssignOp(..) | E::Field(..) | E::Index(..) | E::Range(..)
+                    | E::Underscore | E::Path(..) | E::AddrOf(..) | E::Break(..)
+                    | E::Continue(..) | E::Ret(..) | E::InlineAsm(..) | E::OffsetOf(..)
+                    | E::MacCall(..) | E::Struct(..) | E::Repeat(..) | E::Paren(..) | E::Try(..)
+                    | E::Yield(..) | E::Yeet(..) | E::Become(..) | E::IncludedBytes(..)
+                    | E::FormatArgs(..) | E::UnsafeBinderCast(..) | E::GcaMacro(..) | E::Err(..)
+                    | E::Dummy => expr.rewrite(self.context, shape),
                 }
             }
             item => item.rewrite(self.context, shape),
@@ -799,8 +810,8 @@ fn no_long_items(list: &[ListItem], short_array_element_width_threshold: usize) 
 }
 
 fn args_around_format<T>(args: &[T], offset: usize) -> Option<(&[T], &[T])> {
-    let (before, rest) = args.split_at_checked(offset)?;
-    let (_, after) = rest.split_first()?;
+    let before = args.get(..offset)?;
+    let (_, after) = args.get(offset..)?.split_first()?;
     Some((before, after))
 }
 

@@ -22,7 +22,8 @@ use crate::{Report, Severity, Span, Text};
 pub(crate) fn safe(text: &str) -> std::borrow::Cow<'_, str> {
     use crate::frame::text::{escape, needs_escape};
     let Some(at) = text.find(needs_escape) else { return std::borrow::Cow::Borrowed(text) };
-    let (prefix, rest) = text.split_at_checked(at).unwrap_or(("", text));
+    // A char predicate always finds a UTF-8 boundary.
+    let (prefix, rest) = text.split_at(at);
     let mut out = String::from(prefix);
     for c in rest.chars() {
         if needs_escape(c) {

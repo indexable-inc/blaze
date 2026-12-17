@@ -562,6 +562,15 @@ fn ui_formatting_wrapping_notice_group_and_run_history() {
         cores: 18,
     };
     assert_eq!(RunRecord::from_bytes(&r1.to_bytes()), Some(r1));
+    let mut record = r1.to_bytes();
+    for len in 0..record.len() {
+        assert_eq!(RunRecord::from_bytes(&record[..len]), None);
+    }
+    let mut extended = record.to_vec();
+    extended.push(0);
+    assert_eq!(RunRecord::from_bytes(&extended), None);
+    record[52] = 1;
+    assert_eq!(RunRecord::from_bytes(&record), None);
     let table = render_run_history(&Theme::PLAIN, &[r1, r2]);
     assert!(table.contains("-96.5%"));
     assert!(table.contains("99% (105/106)"));

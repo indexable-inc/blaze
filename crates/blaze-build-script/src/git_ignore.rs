@@ -201,7 +201,7 @@ impl Budget {
 fn segment<'a>(text: &'a [u8], budget: &mut Budget) -> Result<(&'a [u8], &'a [u8]), Refused> {
     let end = text.iter().position(|byte| *byte == b'/').unwrap_or(text.len());
     budget.spend(end + 1)?;
-    let (part, rest) = text.split_at_checked(end).ok_or(Refused::IgnoreMatchLimit)?;
+    let (part, rest) = text.split_at(end);
     Ok((part, rest.strip_prefix(b"/").unwrap_or(rest)))
 }
 
@@ -299,7 +299,7 @@ fn class<'a>(mut body: &'a [u8], byte: u8, budget: &mut Budget) -> Result<Option
             if end == name.len() {
                 return Ok(None);
             }
-            let Some((class_name, rest)) = name.split_at_checked(end) else { return Ok(None) };
+            let (class_name, rest) = name.split_at(end);
             found |= match class_name {
                 b"alnum:" => byte.is_ascii_alphanumeric(),
                 b"alpha:" => byte.is_ascii_alphabetic(),

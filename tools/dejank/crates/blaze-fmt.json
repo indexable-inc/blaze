@@ -101,6 +101,34 @@
         "crates/blaze-fmt/src/emitter.rs",
         "crates/blaze-fmt/src/emitter/tests.rs"
       ]
+    },
+    {
+      "lane": "H201",
+      "severity": "P2",
+      "summary": "Make AST matches exhaustive and tighten diff parsing",
+      "mechanism": "Enumerate expression variants, replace Stage-0-incompatible split methods with bounded slices or splits at known boundaries and reject extra modified-lines header fields.",
+      "files": [
+        "crates/blaze-fmt/src/ast/tokenstream.rs",
+        "crates/blaze-fmt/src/ast/util/literal.rs",
+        "crates/blaze-fmt/src/attr.rs",
+        "crates/blaze-fmt/src/chains.rs",
+        "crates/blaze-fmt/src/closures.rs",
+        "crates/blaze-fmt/src/command.rs",
+        "crates/blaze-fmt/src/comment.rs",
+        "crates/blaze-fmt/src/expr.rs",
+        "crates/blaze-fmt/src/lists.rs",
+        "crates/blaze-fmt/src/macros.rs",
+        "crates/blaze-fmt/src/matches.rs",
+        "crates/blaze-fmt/src/overflow.rs",
+        "crates/blaze-fmt/src/pairs.rs",
+        "crates/blaze-fmt/src/range.rs",
+        "crates/blaze-fmt/src/reorder.rs",
+        "crates/blaze-fmt/src/rustfmt_diff.rs",
+        "crates/blaze-fmt/src/sort.rs",
+        "crates/blaze-fmt/src/utils.rs",
+        "crates/blaze-fmt/src/vertical.rs",
+        "crates/blaze-fmt/src/visitor.rs"
+      ]
     }
   ],
   "open": [

@@ -126,7 +126,10 @@ pub fn decode(input: &[u8], output: &mut [u8]) -> Result<(), Error> {
         return Err(Error::Model);
     }
     let header = 2 + present * 3 + LANES * 4;
-    let (header_bytes, mut stream) = input.split_at_checked(header).ok_or(Error::Length)?;
+    if header > input.len() {
+        return Err(Error::Length);
+    }
+    let (header_bytes, mut stream) = input.split_at(header);
     let mut frequencies = [0u32; 256];
     let mut symbols = [0u8; TOTAL as usize];
     let mut total = 0;

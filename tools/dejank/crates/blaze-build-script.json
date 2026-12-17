@@ -83,6 +83,38 @@
         "crates/blaze-build-script/src/outputs.rs",
         "crates/blaze-build-script/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H201",
+      "severity": "P2",
+      "summary": "Validate build paths and bound RPC and Git allocations",
+      "mechanism": "Check guest, output, probe and toolchain paths. Bound RPC counts by available bytes, limit decoded Git path bytes and grow pack offsets as entries are verified.",
+      "files": [
+        "crates/blaze-build-script/src/c_request.rs",
+        "crates/blaze-build-script/src/c_request_tests.rs",
+        "crates/blaze-build-script/src/c_tasks.rs",
+        "crates/blaze-build-script/src/c_tasks_probe.rs",
+        "crates/blaze-build-script/src/c_tasks_probe_tests.rs",
+        "crates/blaze-build-script/src/c_tasks_tests.rs",
+        "crates/blaze-build-script/src/dep_paths.rs",
+        "crates/blaze-build-script/src/fact_shim.rs",
+        "crates/blaze-build-script/src/git.rs",
+        "crates/blaze-build-script/src/git_attributes.rs",
+        "crates/blaze-build-script/src/git_ignore.rs",
+        "crates/blaze-build-script/src/git_objects.rs",
+        "crates/blaze-build-script/src/git_tests.rs",
+        "crates/blaze-build-script/src/host_tools.rs",
+        "crates/blaze-build-script/src/instr.rs",
+        "crates/blaze-build-script/src/metadata_ask.rs",
+        "crates/blaze-build-script/src/metadata_ask_tests.rs",
+        "crates/blaze-build-script/src/outputs.rs",
+        "crates/blaze-build-script/src/probe_ask.rs",
+        "crates/blaze-build-script/src/probe_ask_tests.rs",
+        "crates/blaze-build-script/src/probe_check.rs",
+        "crates/blaze-build-script/src/tests.rs",
+        "crates/blaze-build-script/src/toolchain.rs",
+        "crates/blaze-build-script/src/toolchain/tests.rs"
+      ]
     }
   ],
   "open": [

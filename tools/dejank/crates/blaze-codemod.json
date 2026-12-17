@@ -33,6 +33,15 @@
       "files": [
         "crates/blaze-codemod/src/lib.rs"
       ]
+    },
+    {
+      "lane": "H201",
+      "severity": "P2",
+      "summary": "Reject malformed token ranges and invalid edit offsets",
+      "mechanism": "Check delimiter bounds and angle balance when splitting arguments, exclude return arrows and require UTF-8 boundaries for edits.",
+      "files": [
+        "crates/blaze-codemod/src/lib.rs"
+      ]
     }
   ],
   "open": [],

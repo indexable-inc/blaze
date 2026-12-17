@@ -292,7 +292,17 @@ fn golden(name: &str, got: &str) {
     let path = format!("{}/src/frame/golden/{name}.txt", env!("CARGO_MANIFEST_DIR"));
     if std::env::var_os("BLAZE_BLESS").is_some() {
         std::fs::create_dir_all(format!("{}/src/frame/golden", env!("CARGO_MANIFEST_DIR"))).expect("the golden directory is made");
-        std::fs::write(&path, got).expect("the golden is written");
+        use std::io::Write;
+        let temp = format!("{path}.{}.tmp", std::process::id());
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&temp).expect("create golden staging file");
+        let written = file.write_all(got.as_bytes()).and_then(|()| file.sync_all());
+        drop(file);
+        if let Err(error) = written.and_then(|()| std::fs::rename(&temp, &path)) {
+            if let Err(cleanup) = std::fs::remove_file(&temp) {
+                panic!("{path}: {error}, removing {temp}: {cleanup}");
+            }
+            panic!("{path}: {error}");
+        }
         return;
     }
     let want = std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("{path}: {error} (BLAZE_BLESS=1 writes it)"));

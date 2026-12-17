@@ -27,6 +27,16 @@
         "crates/blaze-answer/src/commit.rs",
         "crates/blaze-answer/src/segment.rs"
       ]
+    },
+    {
+      "lane": "H201",
+      "severity": "P2",
+      "summary": "Reject premature segments and avoid expanding repeated reads",
+      "mechanism": "Reject nonempty segment lists at request serial zero. Use one read per zero-width list when rebuilding the reverse index.",
+      "files": [
+        "crates/blaze-answer/src/answer.rs",
+        "crates/blaze-answer/src/commit.rs"
+      ]
     }
   ],
   "open": [],

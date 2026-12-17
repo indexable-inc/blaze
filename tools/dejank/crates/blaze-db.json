@@ -52,6 +52,16 @@
         "crates/blaze-db/src/record.rs",
         "crates/blaze-db/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H201",
+      "severity": "P2",
+      "summary": "Reject inconsistent superblocks and impossible index counts",
+      "mechanism": "Require consecutive generations when both superblocks authenticate. Bound index count by catalog bytes remaining after tables.",
+      "files": [
+        "crates/blaze-db/src/catalog.rs",
+        "crates/blaze-db/src/pager.rs"
+      ]
     }
   ],
   "open": [],

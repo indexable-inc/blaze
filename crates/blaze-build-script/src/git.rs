@@ -686,7 +686,7 @@ pub enum Refused {
     FormatTooLong,
     /// `.git/index` is not what git writes, at this byte.
     IndexMalformed { at: u64 },
-    /// More index entries, or worktree names walked, than the cap.
+    /// Too many index entries or worktree names, or too many decoded index path bytes.
     TooManyEntries,
     WorktreeDepth,
     IgnoreMatchLimit,
@@ -767,7 +767,7 @@ impl core::fmt::Display for Refused {
             }
             Refused::FormatTooLong => f.write_str("a `log` format longer than 32 pieces"),
             Refused::IndexMalformed { at } => write!(f, "`.git/index` is not what git writes at byte {at}"),
-            Refused::TooManyEntries => f.write_str("more index entries or worktree names than the cap of 4194304"),
+            Refused::TooManyEntries => f.write_str("more than 4194304 index entries or worktree names, or over 256 MiB of decoded index paths"),
             Refused::WorktreeDepth => f.write_str("more than 128 levels of worktree directories"),
             Refused::IgnoreMatchLimit => f.write_str("an ignore pattern exceeded the matching work limit"),
             Refused::SparseCheckout => f.write_str("a sparse or split index, or a skip-worktree entry"),
@@ -1191,29 +1191,34 @@ fn invalid_path(path: &str) -> bool {
 }
 
 /// `path` as a `.git` file in `base` names it (absolute, or relative to `base`), from the
-/// tree's root, `.` and `..` resolved.
+/// tree's root. Resolve relative parents lexically within the served tree.
 pub(crate) fn locate<'a>(base: &str, path: &str, file: GitFile, files: &impl GitFiles) -> Result<Guarded<'a, CapString>, Refused> using alloc: Alloc<'a> {
     if path.is_empty() || invalid_path(path) {
         return Err(Refused::Malformed(file));
     }
-    let joined = if path.starts_with('/') {
-        guard(CapString::from_str(files.within(path).ok_or(Refused::Outside(file))?), alloc)
-    } else {
-        join(base, path)
-    };
-    let mut parts = Scratch::new();
-    for part in joined.0.split('/') {
-        match part {
-            "" | "." => {}
-            ".." => {
-                parts.pop().ok_or(Refused::Outside(file))?;
-            }
-            part => parts.push(part),
+    let (root, relative) = if path.starts_with('/') {
+        if path.split('/').any(|part| part == "..") {
+            return Err(Refused::Outside(file));
         }
-    }
-    let mut out = guard(CapString::new(), alloc);
-    for (at, part) in parts.iter().enumerate() {
-        if at > 0 {
+        let mapped = files.within(path).ok_or(Refused::Outside(file))?;
+        if mapped.starts_with('/') || invalid_path(mapped) || mapped.split('/').any(|part| part == "..") {
+            return Err(Refused::Outside(file));
+        }
+        ("", mapped)
+    } else {
+        (base, path)
+    };
+    let mut out = guard(CapString::from_str(root), alloc);
+    for part in relative.split('/').filter(|part| !matches!(*part, "" | ".")) {
+        if part == ".." {
+            if out.0.is_empty() {
+                return Err(Refused::Outside(file));
+            }
+            let end = out.0.rfind('/').unwrap_or(0);
+            out.0.truncate(end);
+            continue;
+        }
+        if !out.0.is_empty() {
             out.0.push('/');
         }
         out.0.push_str(part);
@@ -1291,6 +1296,10 @@ pub(crate) fn packed_has_tags(bytes: &[u8]) -> Result<bool, Refused> {
 fn packed_refs<'a>(bytes: &'a [u8], wanted: Option<&str>) -> Result<(Option<&'a str>, bool), Refused> {
     let malformed = Refused::Malformed(GitFile::PackedRefs);
     let text = core::str::from_utf8(bytes).map_err(|_| malformed)?;
+    // A truncated refname can itself be a valid refname.
+    if !text.is_empty() && !text.ends_with('\n') {
+        return Err(malformed);
+    }
     let mut found = None;
     let mut tags = false;
     let mut width = None;

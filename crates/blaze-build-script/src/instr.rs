@@ -140,6 +140,8 @@ pub enum Malformed {
     Flags,
     /// A directive cannot carry a NUL or an embedded line break.
     Control,
+    /// A rerun hint contains an invalid guest path.
+    RerunPath,
 }
 
 /// One line of output, read.
@@ -207,7 +209,8 @@ pub fn parse(line: &[u8]) -> Line<'_> {
             Some(_) | None => return Line::Malformed { key, why: Malformed::LinkArgBin },
         },
         "rustc-flags" => return Line::Flags(syntax, value),
-        "rerun-if-changed" => Instr::RerunIfChanged(value),
+        "rerun-if-changed" if valid_guest_path(value) => Instr::RerunIfChanged(value),
+        "rerun-if-changed" => return Line::Malformed { key, why: Malformed::RerunPath },
         "rerun-if-env-changed" => Instr::RerunIfEnvChanged(value),
         "warning" => Instr::Warning(value),
         "error" => Instr::Error(value),
@@ -260,6 +263,18 @@ pub(crate) fn valid_cfg(name: &str, value: Option<&str>) -> bool {
     !escaped
 }
 
+/// Absolute names here identify guest paths. Consumers must map them to a
+/// served root before use, as link_demand does for OUT_DIR.
+pub(crate) fn valid_guest_path(path: &str) -> bool {
+    !path.is_empty()
+        && !path.starts_with("//")
+        && !path.contains('\\')
+        && valid_field(path)
+        && !path.split('/').any(|part| {
+            part == ".." || matches!(part.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic())
+        })
+}
+
 fn search(text: &str) -> Option<(SearchKind, &str)> {
     let (kind, path) = match text.split_once('=') {
         Some(("dependency", path)) => (SearchKind::Dependency, path),
@@ -271,7 +286,7 @@ fn search(text: &str) -> Option<(SearchKind, &str)> {
         Some((kind, _)) if !kind.is_empty() && kind.bytes().all(|b| b.is_ascii_lowercase()) => return None,
         Some(_) | None => (SearchKind::Unspecified, text),
     };
-    (!path.is_empty()).then_some((kind, path))
+    valid_guest_path(path).then_some((kind, path))
 }
 
 /// The instructions of a `rustc-flags` value: `-l NAME`, `-lNAME`, `-L PATH`, `-LPATH`, as
@@ -294,8 +309,8 @@ impl<'a> Iterator for Flags<'a> {
             return Some(Err(Malformed::Control));
         };
         let word = words.next()?;
-        let (flag, inline) = match word.split_at_checked(2) {
-            Some((flag @ ("-l" | "-L"), inline)) => (flag, inline),
+        let (flag, inline) = match word.get(..2) {
+            Some(flag @ ("-l" | "-L")) => (flag, &word[2..]),
             Some(_) | None => return Some(Err(Malformed::Flags)),
         };
         let value = match inline.is_empty() {

@@ -112,6 +112,9 @@ impl<'a> RootView<'a> {
         }
         // Commit::new must be able to assign the next request a strictly newer serial.
         let serial = Serial(u64_at(bytes, 8));
+        if serial.0 == 0 && count != 0 {
+            return Err(AnswerError::Bounds { segment: ROOT, section: "segments before first request", at: 8 });
+        }
         if serial.0 == u64::MAX {
             return Err(AnswerError::Cap { what: "request serial", cap: u64::MAX - 1 });
         }
@@ -186,6 +189,11 @@ fn root_limits_are_checked_before_following_children() {
         bytes[ROOT_HEAD + 5..ROOT_HEAD + 13].copy_from_slice(&len.to_le_bytes());
         assert_eq!(refusal(&bytes), Some(AnswerError::SegmentSize { segment: 0, section: "directory length" }));
     }
+    for i in 0..2 {
+        let at = ROOT_HEAD + 5 + i * ROOT_ENTRY;
+        bytes[at..at + 8].copy_from_slice(&40u64.to_le_bytes());
+    }
+    assert_eq!(refusal(&bytes), Some(AnswerError::Bounds { segment: ROOT, section: "segments before first request", at: 8 }));
 }
 
 /// The root's bytes: the commit record of one answer.

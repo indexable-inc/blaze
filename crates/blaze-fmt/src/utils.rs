@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 
+use crate::ast::ExprKind as E;
 use crate::ast::YieldKind;
 use crate::ast::{
     self, Attribute, ImplRestriction, MetaItem, MetaItemInner, MetaItemKind, MutRestriction,
@@ -334,7 +335,15 @@ pub(crate) fn semicolon_for_expr(context: &RewriteContext<'_>, expr: &ast::Expr)
         ast::ExprKind::Ret(..) | ast::ExprKind::Continue(..) | ast::ExprKind::Break(..) => {
             context.config.trailing_semicolon()
         }
-        _ => false,
+        E::Array(..) | E::ConstBlock(..) | E::Call(..) | E::MethodCall(..) | E::Tup(..)
+        | E::Binary(..) | E::Unary(..) | E::Move(..) | E::Lit(..) | E::Cast(..) | E::Type(..)
+        | E::Let(..) | E::If(..) | E::While(..) | E::ForLoop(..) | E::Loop(..) | E::Match(..)
+        | E::Closure(..) | E::Block(..) | E::Gen(..) | E::Await(..) | E::Use(..)
+        | E::TryBlock(..) | E::Assign(..) | E::AssignOp(..) | E::Field(..) | E::Index(..)
+        | E::Range(..) | E::Underscore | E::Path(..) | E::AddrOf(..) | E::InlineAsm(..)
+        | E::OffsetOf(..) | E::MacCall(..) | E::Struct(..) | E::Repeat(..) | E::Paren(..)
+        | E::Try(..) | E::Yield(..) | E::Yeet(..) | E::Become(..) | E::IncludedBytes(..)
+        | E::FormatArgs(..) | E::UnsafeBinderCast(..) | E::GcaMacro(..) | E::Err(..) | E::Dummy => false,
     }
 }
 
@@ -346,7 +355,7 @@ pub(crate) fn semicolon_for_stmt(
 ) -> bool {
     match stmt.kind {
         ast::StmtKind::Semi(ref expr) => match expr.kind {
-            ast::ExprKind::While(..) | ast::ExprKind::Loop(..) | ast::ExprKind::ForLoop { .. } => {
+            ast::ExprKind::While(..) | ast::ExprKind::Loop(..) | ast::ExprKind::ForLoop(..) => {
                 false
             }
             ast::ExprKind::Break(..) | ast::ExprKind::Continue(..) | ast::ExprKind::Ret(..) => {
@@ -354,7 +363,16 @@ pub(crate) fn semicolon_for_stmt(
                 // **and** this is the last expr (even though any following exprs are unreachable)
                 context.config.trailing_semicolon() || !is_last_expr
             }
-            _ => true,
+            E::Array(..) | E::ConstBlock(..) | E::Call(..) | E::MethodCall(..) | E::Tup(..)
+            | E::Binary(..) | E::Unary(..) | E::Move(..) | E::Lit(..) | E::Cast(..)
+            | E::Type(..) | E::Let(..) | E::If(..) | E::Match(..) | E::Closure(..)
+            | E::Block(..) | E::Gen(..) | E::Await(..) | E::Use(..) | E::TryBlock(..)
+            | E::Assign(..) | E::AssignOp(..) | E::Field(..) | E::Index(..) | E::Range(..)
+            | E::Underscore | E::Path(..) | E::AddrOf(..) | E::InlineAsm(..) | E::OffsetOf(..)
+            | E::MacCall(..) | E::Struct(..) | E::Repeat(..) | E::Paren(..) | E::Try(..)
+            | E::Yield(..) | E::Yeet(..) | E::Become(..) | E::IncludedBytes(..)
+            | E::FormatArgs(..) | E::UnsafeBinderCast(..) | E::GcaMacro(..) | E::Err(..)
+            | E::Dummy => true,
         },
         ast::StmtKind::Expr(..) => false,
         ast::StmtKind::Let(_)
@@ -510,7 +528,14 @@ pub(crate) fn left_most_sub_expr(e: &ast::Expr) -> &ast::Expr {
         | ast::ExprKind::Index(ref e, _, _)
         | ast::ExprKind::Range(Some(ref e), _, _)
         | ast::ExprKind::Try(ref e) => left_most_sub_expr(e),
-        _ => e,
+        E::Array(..) | E::ConstBlock(..) | E::MethodCall(..) | E::Tup(..) | E::Unary(..)
+        | E::Move(..) | E::Lit(..) | E::Let(..) | E::If(..) | E::While(..) | E::ForLoop(..)
+        | E::Loop(..) | E::Match(..) | E::Closure(..) | E::Block(..) | E::Gen(..) | E::Await(..)
+        | E::Use(..) | E::TryBlock(..) | E::Range(..) | E::Underscore | E::Path(..)
+        | E::AddrOf(..) | E::Break(..) | E::Continue(..) | E::Ret(..) | E::InlineAsm(..)
+        | E::OffsetOf(..) | E::MacCall(..) | E::Struct(..) | E::Repeat(..) | E::Paren(..)
+        | E::Yield(..) | E::Yeet(..) | E::Become(..) | E::IncludedBytes(..) | E::FormatArgs(..)
+        | E::UnsafeBinderCast(..) | E::GcaMacro(..) | E::Err(..) | E::Dummy => e,
     }
 }
 
@@ -540,7 +565,7 @@ pub(crate) fn is_block_expr(context: &RewriteContext<'_>, expr: &ast::Expr, repr
         | ast::ExprKind::ConstBlock(..)
         | ast::ExprKind::Gen(..)
         | ast::ExprKind::Loop(..)
-        | ast::ExprKind::ForLoop { .. }
+        | ast::ExprKind::ForLoop(..)
         | ast::ExprKind::TryBlock(..)
         | ast::ExprKind::Match(..) => repr.contains('\n'),
         ast::ExprKind::Paren(ref expr)

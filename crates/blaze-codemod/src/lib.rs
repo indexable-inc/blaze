@@ -789,9 +789,8 @@ pub fn split_top_level_commas<A: Allocator + Copy>(
     alloc: A,
 ) -> Result<Vec<ArgSpan, A>, CodemodError> {
     let mut args: Vec<ArgSpan, A> = Vec::new_in(alloc);
-    let clamped_end = end_idx.min(tokens.len());
-    if start_idx >= clamped_end {
-        return Ok(args);
+    if tokens.get(start_idx..end_idx).is_none() {
+        return Err(CodemodError::UnbalancedDelimiters { token_index: end_idx });
     }
 
     let segment = |tok_start: usize, tok_end: usize| {
@@ -808,10 +807,10 @@ pub fn split_top_level_commas<A: Allocator + Copy>(
     let mut i = start_idx;
     let mut angle_depth = 0usize;
 
-    while i < clamped_end {
+    while i < end_idx {
         let tok = *tokens.get(i).ok_or(CodemodError::UnbalancedDelimiters { token_index: i })?;
         if close_for_open(tok.kind).is_some() {
-            i = checked_close(tokens, i, tok, clamped_end)? + 1;
+            i = checked_close(tokens, i, tok, end_idx)? + 1;
             continue;
         }
         if is_close_delim(tok.kind) {
@@ -823,8 +822,9 @@ pub fn split_top_level_commas<A: Allocator + Copy>(
                 i += 1;
                 continue;
             }
-            if tok.kind == TokenKind::Gt && angle_depth > 0 && !is_return_arrow(tokens, i) {
-                angle_depth -= 1;
+            if tok.kind == TokenKind::Gt && !is_return_arrow(tokens, i) {
+                angle_depth = angle_depth.checked_sub(1)
+                    .ok_or(CodemodError::UnbalancedDelimiters { token_index: i })?;
                 i += 1;
                 continue;
             }
@@ -838,8 +838,11 @@ pub fn split_top_level_commas<A: Allocator + Copy>(
         i += 1;
     }
 
-    if clamped_end > seg_start {
-        args.try_push(segment(seg_start, clamped_end)?).map_err(|r| r.why)?;
+    if angle_depth != 0 {
+        return Err(CodemodError::UnbalancedDelimiters { token_index: end_idx });
+    }
+    if end_idx > seg_start {
+        args.try_push(segment(seg_start, end_idx)?).map_err(|r| r.why)?;
     }
 
     Ok(args)
@@ -2644,10 +2647,10 @@ fn insert_use_line<A: Allocator + Copy>(
     } else {
         "\n"
     };
-    let (head, tail) = src.split_at_checked(plan.offset).ok_or(CodemodError::InvalidSpanEdit {
-        byte_start: plan.offset,
-        byte_end: plan.offset,
-    })?;
+    if !src.is_char_boundary(plan.offset) {
+        return Err(CodemodError::InvalidSpanEdit { byte_start: plan.offset, byte_end: plan.offset });
+    }
+    let (head, tail) = src.split_at(plan.offset);
     out.try_push_str(head)?;
     if plan.leading_newline {
         out.try_push_str(newline)?;
@@ -3232,6 +3235,16 @@ mod tests {
             .expect("split generic arguments");
         assert_eq!(args.len(), 2);
         assert_eq!(args[0].text(src), "Map<fn() -> A, B>");
+        assert_eq!(
+            split_top_level_commas(tokens.as_slice(), 2, tokens.len(), true, a),
+            Err(CodemodError::UnbalancedDelimiters { token_index: tokens.len() - 3 })
+        );
+        for end in [tokens.len() + 1, tokens.len() - 3] {
+            assert_eq!(
+                split_top_level_commas(tokens.as_slice(), 0, end, true, a),
+                Err(CodemodError::UnbalancedDelimiters { token_index: end })
+            );
+        }
     }
 
     #[test]

@@ -621,11 +621,11 @@ fn dedent_macro_body(body: &str, indent: usize, config: &crate::config::Config) 
         if i > 0 {
             out.push('\n');
             if need_indent && !is_empty_line(kept) {
-                let (prefix, rest) = kept.split_at_checked(indent)?;
+                let prefix = kept.get(..indent)?;
                 if !prefix.bytes().all(|b| b == b' ') {
                     return None;
                 }
-                kept = rest;
+                kept = kept.get(indent..)?;
             }
         }
         out.push_str(kept);

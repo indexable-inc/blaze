@@ -27,7 +27,7 @@ impl<'a> Iterator for VersionChunkIter<'a> {
             .ident
             .find(|c: char| c == '_' || c.is_ascii_digit() != numeric)
             .unwrap_or(self.ident.len());
-        let (source, rest) = self.ident.split_at_checked(end)?;
+        let (source, rest) = self.ident.split_at(end);
         self.ident = rest;
         if !numeric {
             return Some(VersionChunk::Str(source));

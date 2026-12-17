@@ -693,11 +693,16 @@ impl<D: BlockDriver, A: Allocator + Copy> Pager<D, A> {
             (Ok(()), Ok(())) => {
                 let a = Superblock::decode_verified(0, &sb0_blk)?;
                 let b = Superblock::decode_verified(1, &sb1_blk)?;
-                if a.txg >= b.txg {
-                    a
-                } else {
-                    b
+                // Every publication replaces the older slot with the immediate
+                // successor. A wider gap indicates a stale or misplaced frame.
+                let (older, newer) = if a.txg < b.txg { (a, b) } else { (b, a) };
+                if newer.txg - older.txg != 1 {
+                    return Err(DbError::CorruptSuperblock {
+                        lba: newer.txg & 1,
+                        reason: "nonconsecutive superblock generations",
+                    });
                 }
+                newer
             }
             (Ok(()), Err(_)) => Superblock::decode_verified(0, &sb0_blk)?,
             (Err(_), Ok(())) => Superblock::decode_verified(1, &sb1_blk)?,
@@ -1565,6 +1570,22 @@ mod tests {
                 Err(DbError::CorruptSuperblock { reason: "nonzero superblock padding", .. })
             ));
         }
+    }
+
+    #[test]
+    fn reject_nonconsecutive_authenticated_slots() {
+        let mut disk = SimBlockVol::<8, 4>::new();
+        let pager = Pager::format_with_cache(DriverRef(&mut disk), 1, TestHeap).expect("format");
+        let mut stale_pair = pager.committed_superblock();
+        drop(pager);
+        stale_pair.txg = 4;
+        stale_pair.free_bitmap_pba.txg = 4;
+        disk.write_unsynced(Lba(0), &stale_pair.encode()).map_err(DbError::from).expect("write");
+        disk.sync_platter().map_err(DbError::from).expect("sync");
+        assert!(matches!(
+            Pager::open_with_cache(DriverRef(&mut disk), false, 1, TestHeap),
+            Err(DbError::CorruptSuperblock { reason: "nonconsecutive superblock generations", .. })
+        ));
     }
 
     #[test]

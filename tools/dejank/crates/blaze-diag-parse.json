@@ -23,6 +23,7 @@
   },
   "conclusions": [
     "Markdown delimiter/URL parsing uses bounded storage, diagnostic line classification handles location-first/Windows/badge/note formats, and summary counts are overflow-safe (#3895).",
-    "Zero open P0/P1 findings verified at Wave-2 sign-off (#3895, #3906)."
+    "Zero open P0/P1 findings verified at Wave-2 sign-off (#3895, #3906).",
+    "H201 static review covered durability, denial of service from preallocation, Stage-0 compatibility and wildcard matches. Confirmed #![forbid(unsafe_code)]. No code changes needed."
   ]
 }

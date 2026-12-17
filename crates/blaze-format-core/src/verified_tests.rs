@@ -304,6 +304,17 @@ impl Aligned {
 }
 
 #[test]
+fn a_zero_sized_root_still_needs_a_position_inside_the_buffer() {
+    type Empty = [u64; 0];
+    let mut out = out_of(Empty::SCHEMA);
+    let at = out.push(&[0u64; 0]);
+    let mut buffer = Aligned::of(&out.finish(at));
+    let end = buffer.len as i64;
+    buffer.set_int(offset_of!(crate::Header, root), 8, end);
+    assert_eq!(crate::header(buffer.bytes()), Err(FormatError::OutOfBounds { at: end as u64 }));
+}
+
+#[test]
 fn field_offset_overflow_is_an_error() {
     let bytes = [0u8; 2];
     assert!(crate::check_field::<u8>(&bytes[1..], usize::MAX, &bytes).is_err());

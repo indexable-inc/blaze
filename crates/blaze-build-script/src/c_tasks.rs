@@ -261,7 +261,7 @@ impl<'g> GuestRoots<'g> {
 
     /// The root `path` is under, or `None` (a host path, a relative one, or one with `..`).
     pub fn root_of<'b>(&self, path: &'b str) -> Option<GuestRoot<'b>> {
-        if !path.starts_with('/') || path.contains('\0') || path.split('/').any(|part| part == "..") {
+        if !path.starts_with('/') || !crate::instr::valid_guest_path(path) {
             return None;
         }
         if under(path, self.out) {
@@ -815,8 +815,10 @@ pub fn link_demand<'l>(outputs: &OutputsRef<'_>, lines: &mut dyn Iterator<Item =
                 file.push_str(name);
                 file.push_str(".a");
             }
-            let position = candidates.len();
-            candidates.push((file, position));
+            if crate::outputs::valid_output_name(file.as_str()) {
+                let position = candidates.len();
+                candidates.push((file, position));
+            }
         }
     }
     // The original position breaks ties by name, so the first surviving
@@ -1112,6 +1114,9 @@ fn encode_path_set(reads: &[&str], listed: &[&str], out: &mut blaze_own::cap::Ve
         out.extend_from_slice(&u32::try_from(count).map_err(|_| StoreFailed)?.to_le_bytes());
     }
     for path in reads.iter().chain(listed.iter()) {
+        if !path.starts_with('/') || !crate::instr::valid_guest_path(path) {
+            return Err(StoreFailed);
+        }
         out.extend_from_slice(path.as_bytes());
         out.push(0);
     }
@@ -1146,7 +1151,7 @@ impl<'p> PathSet<'p> {
         let mut previous = "";
         for _ in 0..count {
             let (path, next) = tail.split_once('\0')?;
-            if path <= previous || !path.starts_with('/') || path.split('/').any(|part| part == "..") {
+            if path <= previous || !path.starts_with('/') || !crate::instr::valid_guest_path(path) {
                 return None;
             }
             previous = path;
@@ -1323,10 +1328,13 @@ pub fn write_archive(members: &[(&str, &[u8])], out: &mut blaze_own::cap::Vec<u8
     out.clear();
     out.extend_from_slice(AR_MAGIC);
     for (name, bytes) in members {
+        if !crate::outputs::valid_output_name(name) {
+            return Err(StoreFailed);
+        }
         // The data starts at `out.len() + 60 + padded`; members start at even offsets.
         let header_end = out.len().checked_add(60).ok_or(StoreFailed)?;
-        let data = header_end.checked_add(name.len()).and_then(|n| n.checked_add(1))
-            .and_then(|n| n.checked_next_multiple_of(8)).ok_or(StoreFailed)?;
+        // Round up after the mandatory NUL, checking the full padding first.
+        let data = header_end.checked_add(name.len()).and_then(|n| n.checked_add(8)).ok_or(StoreFailed)? & !7usize;
         let padded = data - header_end;
         let size = padded.checked_add(bytes.len()).ok_or(StoreFailed)?;
         // The decimal size occupies ten bytes. The BSD name length is

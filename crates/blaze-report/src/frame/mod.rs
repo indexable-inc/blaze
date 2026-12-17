@@ -694,7 +694,8 @@ fn command_label(pen: &mut Pen<'_, '_>, mut label: &str, ink: Ink, punctuation: 
         pen.put(punctuation, ":", 1);
         return;
     }
-    while let Some((line, rest)) = label.split_at_checked(width) {
+    while label.is_char_boundary(width) {
+        let (line, rest) = label.split_at(width);
         pen.put(style, line, width as u32);
         pen.end();
         label = rest;
@@ -786,8 +787,9 @@ pub(crate) fn help_into(out: &mut dyn Output<'_>, words: &str, text: &[u8], fix:
         let number = (prefix.iter().filter(|&&b| b == b'\n').count() as u32).saturating_add(1);
         let invalid = HelpError::NotText { line: number };
         let line = core::str::from_utf8(text.get(first..last).ok_or(bad)?).map_err(|_| invalid)?;
-        let (before, rest) = line.split_at_checked(s - first).ok_or(invalid)?;
-        let (removed, after) = rest.split_at_checked(x - s).ok_or(invalid)?;
+        let before = line.get(..s - first).ok_or(invalid)?;
+        let removed = line.get(s - first..x - first).ok_or(invalid)?;
+        let after = line.get(x - first..).ok_or(invalid)?;
         lines = Some((number, before, removed, after, e.insert));
     }
     let mut pen = Pen::new(out, caps);

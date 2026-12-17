@@ -43,7 +43,6 @@ fn every_documented_instruction_in_both_syntaxes() {
             ("rustc-link-search=crate=/c", Instr::LinkSearch { kind: SearchKind::Crate, path: "/c" }),
             ("rustc-link-search=all=/a", Instr::LinkSearch { kind: SearchKind::All, path: "/a" }),
             ("rustc-link-search=/plain", Instr::LinkSearch { kind: SearchKind::Unspecified, path: "/plain" }),
-            ("rustc-link-search=C:=x", Instr::LinkSearch { kind: SearchKind::Unspecified, path: "C:=x" }),
             ("rustc-link-arg=-Wl,-z", Instr::LinkArg { to: LinkTo::All, arg: "-Wl,-z" }),
             ("rustc-link-arg-bins=-x", Instr::LinkArg { to: LinkTo::Bins, arg: "-x" }),
             ("rustc-link-arg-bin=tool=-y", Instr::LinkArg { to: LinkTo::Bin("tool"), arg: "-y" }),
@@ -72,6 +71,10 @@ fn every_documented_instruction_in_both_syntaxes() {
         assert_eq!(parse(at("rustc-env==v").as_bytes()), Line::Malformed { key: "rustc-env", why: Malformed::Env });
         assert_eq!(parse(at("rustc-link-search=bogus=/x").as_bytes()), Line::Malformed { key: "rustc-link-search", why: Malformed::LinkSearch });
         assert_eq!(parse(at("rustc-link-search=native=").as_bytes()), Line::Malformed { key: "rustc-link-search", why: Malformed::LinkSearch });
+        for bad in ["C:=x", "../lib", "/out/../lib", "//server/share", "dir\\file"] {
+            assert_eq!(parse(at(&format!("rustc-link-search={bad}")).as_bytes()), Line::Malformed { key: "rustc-link-search", why: Malformed::LinkSearch });
+            assert_eq!(parse(at(&format!("rerun-if-changed={bad}")).as_bytes()), Line::Malformed { key: "rerun-if-changed", why: Malformed::RerunPath });
+        }
         assert_eq!(parse(at("rustc-link-lib=").as_bytes()), Line::Malformed { key: "rustc-link-lib", why: Malformed::LinkLib });
         assert_eq!(parse(at("rustc-link-arg-bin=-y").as_bytes()), Line::Malformed { key: "rustc-link-arg-bin", why: Malformed::LinkArgBin });
     }

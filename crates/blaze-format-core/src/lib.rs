@@ -682,7 +682,7 @@ fn read_u64(buffer: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(word)
 }
 
-/// The header of `buffer`, checked: its magic, its length, and that the buffer is at an
+/// The header of `buffer`, checked: its magic, length, root offset, and that the buffer is at an
 /// address aligned to [`ALIGN`], which every record in it relies on.
 pub fn header(buffer: &[u8]) -> Result<Header, FormatError> {
     if buffer.len() < HEADER_LEN {
@@ -706,6 +706,10 @@ pub fn header(buffer: &[u8]) -> Result<Header, FormatError> {
     };
     if header.len != buffer.len() as u64 {
         return Err(FormatError::Header("a length that is not the buffer's"));
+    }
+    // Writer::push reserves a byte even for a zero-sized root.
+    if header.root < HEADER_LEN as u64 || header.root >= header.len {
+        return Err(FormatError::OutOfBounds { at: header.root });
     }
     Ok(header)
 }

@@ -761,6 +761,10 @@ impl Tiers {
 /// A manifest log takes no more manifests past this; the next flip starts another.
 const LOG_MOST: u64 = 4 << 20;
 
+/// A rotation may need a checkpoint larger than the append limit. Bound a
+/// single read before a driver can allocate from the slot's on-disk length.
+const MANIFEST_RECORD_MOST: u32 = 64 << 20;
+
 /// The flip lock's wait (thoughts2 5.3): [`Effect::Lock`] never waits in the kernel, so a
 /// contended ask is asked again after a timer on the driver's wheel, which is the driver's
 /// deadline wait (blaze-core `wait`, rule 44); the core only says how long. Until 2026-11-21
@@ -12040,6 +12044,10 @@ impl<A: Allocator + Clone> Plain<A> {
             let why = StoreError::Manifest { generation, what: "manifest exceeds slot length", at };
             return self.refuse_built(flip, folded, why, effects);
         };
+        if manifest_len > MANIFEST_RECORD_MOST {
+            let why = StoreError::Manifest { generation, what: "manifest exceeds the record size limit", at };
+            return self.refuse_built(flip, folded, why, effects);
+        }
         let slot = Slot { generation, log, manifest_at: at, manifest_len, manifest_crc: crc32c::crc32c(&bytes) };
         flip.log = self.log_file(log);
         flip.fresh = fresh;
@@ -13485,8 +13493,7 @@ impl<A: Allocator + Clone> Plain<A> {
                 }
                 // A torn slot beside it: a newer flip was cut, and the segments it
                 // named are found and reported by the directory's look.
-                self.read_manifest(ctx, [Some(newest), older], 0, ctx == Ctx::Open && torn.is_some(), effects);
-                Ok(())
+                self.read_manifest(ctx, [Some(newest), older], 0, ctx == Ctx::Open && torn.is_some(), effects)
             }
         }
     }
@@ -14309,10 +14316,16 @@ impl<A: Allocator + Clone> Plain<A> {
         effects.push(Effect::ReadAll { file: self.head.share(), tag: self.tag(HEAD_READ, 0) });
     }
 
-    fn read_manifest(&mut self, ctx: Ctx, slots: [Option<Slot>; 2], at: usize, fell_back: bool, effects: &mut Vec<Effect>) {
+    fn read_manifest(&mut self, ctx: Ctx, slots: [Option<Slot>; 2], at: usize, fell_back: bool, effects: &mut Vec<Effect>) -> Result<(), StoreError> {
         let slot = slots[at].expect("a slot to read");
+        if slot.manifest_len > MANIFEST_RECORD_MOST {
+            return Err(StoreError::Manifest {
+                generation: slot.generation, what: "manifest exceeds the record size limit", at: slot.manifest_at,
+            });
+        }
         effects.push(Effect::Read { file: self.log_file(slot.log), at: slot.manifest_at, len: slot.manifest_len as usize, tag: self.tag(MANIFEST_READ, 0) });
         self.phase = Phase::ReadManifest { ctx, slots, at, fell_back, replay: None };
+        Ok(())
     }
 
     /// `slots[at]`'s manifest is not whole (torn, cut short, or its log gone): said by name at
@@ -14331,8 +14344,7 @@ impl<A: Allocator + Clone> Plain<A> {
             });
         }
         if at == 0 && slots[1].is_some() {
-            self.read_manifest(ctx, slots, 1, true, effects);
-            return Ok(());
+            return self.read_manifest(ctx, slots, 1, true, effects);
         }
         // Neither generation survived: everything is lost, said by name below, and the next
         // generation follows the newest number so its slot is right.
@@ -14706,6 +14718,9 @@ pub fn inspect_head(head: &[u8], reader: &mut impl ManifestReader) -> Option<Hea
     };
     let mut recovered = torn.is_some();
     for slot in [Some(newest), older].into_iter().flatten() {
+        if slot.manifest_len > MANIFEST_RECORD_MOST {
+            return None;
+        }
         let mut replay = None;
         loop {
             let (at, len) = replay.map_or((slot.manifest_at, slot.manifest_len as usize), |chain| replay_range(slot, chain));

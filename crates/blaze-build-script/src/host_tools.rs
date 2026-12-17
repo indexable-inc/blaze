@@ -175,12 +175,12 @@ fn parse_tools<'t, 'a>(
     let (rows, _) = object(text, "host_tools", 0).ok_or(HostToolError::NoRow { target })?;
     let (row, _) = object(rows, target, 0).ok_or(HostToolError::NoRow { target })?;
     let names = scalar(row, "names").ok_or(HostToolError::Malformed { target, tool: "", field: "names" })?;
-    let mut out = GuardedVec::with_capacity(names.split(' ').filter(|n| !n.is_empty()).count());
+    let mut out = GuardedVec::new();
     let mut last: Option<&str> = None;
     // The same spelling is both a grant and a key input. Never grant the
     // filesystem root or accept aliases through dot components or PATH lists.
     let grant_path = |path: &str| {
-        path.strip_prefix('/').is_some_and(blaze_expand::is_root_relative)
+        path.strip_prefix('/').is_some_and(crate::outputs::valid_output_name)
             && !path.contains(':')
             && !path.chars().any(char::is_control)
     };

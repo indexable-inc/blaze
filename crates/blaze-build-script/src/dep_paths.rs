@@ -151,18 +151,24 @@ fn plan_with_alloc<'s, 'a>(sight: Sight<'_>, producers: &[Producer<'s>], deps: &
             .iter()
             .find(|p| p.links == dep.links)
             .ok_or(DepPathError::NoProducer { links: dep.links, key: dep.key })?;
+        if dep.value.contains('\0') {
+            return Err(DepPathError::Outside { links: dep.links, key: dep.key, path: dep.value });
+        }
         if !dep.value.starts_with('/') {
+            if dep.value.split(['/', '\\']).any(|part| part == "..") {
+                return Err(DepPathError::Climbs { links: dep.links, key: dep.key, path: dep.value });
+            }
             values.push(GuardedString::from_str(dep.value));
             continue;
         }
         // A mount name must stay one component in both views. In particular,
         // validating only the suffix below the mount misses a climbing links
         // name, and an empty or root OUT_DIR would match every absolute path.
-        if !blaze_expand::is_root_relative(producer.links)
+        if !crate::outputs::valid_output_name(producer.links)
             || producer.links.contains(['/', ':', '\0'])
-            || !producer.out_dir.trim_end_matches('/').strip_prefix('/').is_some_and(blaze_expand::is_root_relative)
+            || !producer.out_dir.trim_end_matches('/').strip_prefix('/').is_some_and(crate::outputs::valid_output_name)
             || producer.out_dir.contains([':', '\0'])
-            || dep.value.contains(['\\', '\0'])
+            || dep.value.contains('\\')
         {
             return Err(DepPathError::Outside { links: dep.links, key: dep.key, path: dep.value });
         }

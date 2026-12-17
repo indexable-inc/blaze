@@ -92,7 +92,7 @@ fn name_of(program: &str) -> &str {
 /// resolves to the exact same `OUT_DIR`-relative key (`flag_check.c`) as the sandbox filesystem.
 pub fn normalize_under_out_dir<'a>(path: &str, out_dir: &str, alloc: Alloc<'a>) -> Option<GuardedString<'a>> {
     let trimmed_out = out_dir.trim_end_matches('/');
-    if trimmed_out.is_empty() {
+    if !trimmed_out.strip_prefix('/').is_some_and(crate::outputs::valid_output_name) {
         return None;
     }
     let rel = path.strip_prefix(trimmed_out)?.strip_prefix('/')?;
@@ -112,7 +112,7 @@ pub fn normalize_under_out_dir<'a>(path: &str, out_dir: &str, alloc: Alloc<'a>) 
         }
         normalized.push_str(seg);
     }
-    if normalized.is_empty() {
+    if !crate::outputs::valid_output_name(normalized.as_str()) {
         return None;
     }
     Some(normalized)

@@ -295,7 +295,7 @@ impl<'b, 'a: 'b> FmtVisitor<'a> {
                     })
             })
             .count();
-        let (items, remaining) = items.split_at_checked(1 + additional)?;
+        let (items, remaining) = items.split_at(1 + additional);
 
         let at_least_one_in_file_lines = items
             .iter()

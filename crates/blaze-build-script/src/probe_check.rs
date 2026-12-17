@@ -447,7 +447,7 @@ pub fn probe<'a, 's>(line: Line<'a, 's>, args: &[&'s str], source: &'s [u8], chi
         return Err(Refused { at: line.input_at, why: Why::Links });
     }
     let (name, explicit) = match (line.crate_name, line.input) {
-        (Some(name), _) => (name, true),
+        (Some(name), Snippet::File(_) | Snippet::Stdin) => (name, true),
         (None, Snippet::File(path)) => (stem(path), false),
         (None, Snippet::Stdin) => ("rust_out", false),
     };
@@ -756,7 +756,7 @@ pub fn answer<'a, C: ProbeChecker + ?Sized, R: ProbeRecords + ?Sized>(probe: &Pr
     }
     let stored_text;
     let stored = match (question, checker.check(question, alloc)) {
-        (_, ProbeAnswer::Unknown(cause)) => return Err(Stop::Unknown { key, cause }),
+        (Question::Compile(_) | Question::Print(_), ProbeAnswer::Unknown(cause)) => return Err(Stop::Unknown { key, cause }),
         (Question::Compile(c), ProbeAnswer::Checked(checked)) => {
             // `RUSTC_BOOTSTRAP` is keyed on its own; every other read must be a held name.
             if let Some(name) = checked.env_read.iter().find(|name| name.as_str() != "RUSTC_BOOTSTRAP" && !c.env.iter().any(|(held, _)| *held == name.as_str())) {

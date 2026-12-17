@@ -412,8 +412,9 @@ impl RunRecord {
         b
     }
 
+    /// Decode exactly one record, including its four reserved zero bytes.
     pub fn from_bytes(b: &[u8]) -> Option<RunRecord> {
-        if b.len() < Self::WIRE_LEN {
+        if b.len() != Self::WIRE_LEN || b.get(52..)?.iter().any(|&byte| byte != 0) {
             return None;
         }
         Some(RunRecord {

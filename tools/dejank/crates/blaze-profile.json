@@ -27,6 +27,7 @@
   },
   "conclusions": [
     "Wire decoding validates cumulative u32 slab offsets and ref/generation bounds before allocation, GC verifies exact ownership counts before mutation, and shared generation subtrees are traversed in linear time (#3895).",
-    "Zero open P0/P1 findings verified at Wave-2 sign-off (#3895, #3906)."
+    "Zero open P0/P1 findings verified at Wave-2 sign-off (#3895, #3906).",
+    "H201 static review covered durability, denial of service from preallocation, Stage-0 compatibility and wildcard matches. Confirmed #![forbid(unsafe_code)]. No code changes needed."
   ]
 }

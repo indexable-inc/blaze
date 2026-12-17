@@ -55,6 +55,18 @@
         "crates/blaze-tar/src/read.rs",
         "crates/blaze-tar/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H201",
+      "severity": "P2",
+      "summary": "Validate archive paths and bound GNU long names before allocation",
+      "mechanism": "Reject parent components in symlink targets and nonzero bytes after header string terminators. Check GNU name and link sizes against the path limit plus one terminator.",
+      "files": [
+        "crates/blaze-tar/src/error.rs",
+        "crates/blaze-tar/src/path.rs",
+        "crates/blaze-tar/src/read.rs",
+        "crates/blaze-tar/src/tests.rs"
+      ]
     }
   ],
   "open": [],

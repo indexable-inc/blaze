@@ -272,8 +272,8 @@ impl<const W: usize> Ring<W> {
         if len > isize::MAX as u64 {
             return usize::MAX;
         }
-        match W.saturating_mul(1 + len as usize).checked_next_multiple_of(LINE) {
-            Some(words) => words,
+        match W.saturating_mul(1 + len as usize).checked_add(LINE - 1) {
+            Some(words) => words / LINE * LINE,
             None => usize::MAX,
         }
     }
@@ -722,6 +722,9 @@ mod tests {
 
     #[test]
     fn simulation_limits_cannot_wrap_slot_storage() {
+        assert_eq!(super::Ring::<4>::words(1), 8);
+        assert_eq!(super::Ring::<4>::words(2), 16);
+        assert_eq!(super::Ring::<8>::words(isize::MAX as u64), usize::MAX);
         let limits = EmitterLimits { most_lanes: usize::MAX, most_len: u64::MAX };
         let alloc = blaze_own::testing::heap().shared();
         assert!(matches!(

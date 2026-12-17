@@ -695,7 +695,7 @@ pub fn decode_probe_rpc_request<'a, 'b>(
     };
     cur = cur.get(1..).ok_or(ShimError::RpcRequest)?;
     let argc = read_u32(&mut cur, ShimError::RpcRequest)?;
-    if argc > MAX_RPC_ARGS {
+    if argc > MAX_RPC_ARGS || argc > cur.len().saturating_sub(8) / 4 {
         return Err(ShimError::RpcRequest);
     }
     let mut args = GuardedVec::with_capacity_in(argc, alloc);
@@ -703,7 +703,7 @@ pub fn decode_probe_rpc_request<'a, 'b>(
         args.push(read_str_u32(&mut cur, ShimError::RpcRequest)?);
     }
     let envc = read_u32(&mut cur, ShimError::RpcRequest)?;
-    if envc > MAX_RPC_ENV {
+    if envc > MAX_RPC_ENV || envc > cur.len().saturating_sub(4) / 8 {
         return Err(ShimError::RpcRequest);
     }
     let mut env = GuardedVec::with_capacity_in(envc, alloc);

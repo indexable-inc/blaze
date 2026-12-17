@@ -1,5 +1,6 @@
 // Follows `src/tools/rustfmt/src/pairs.rs` at rust-lang/rust 12433c307 (MIT or Apache-2.0).
 
+use crate::ast::ExprKind as E;
 use crate::ast::{self, token};
 use crate::span::Span;
 
@@ -278,7 +279,15 @@ fn is_ident_or_bool_lit(expr: &ast::Expr) -> bool {
         | ast::ExprKind::AddrOf(_, _, expr)
         | ast::ExprKind::Paren(expr)
         | ast::ExprKind::Try(expr) => is_ident_or_bool_lit(expr),
-        _ => false,
+        E::Array(..) | E::ConstBlock(..) | E::Call(..) | E::MethodCall(..) | E::Tup(..)
+        | E::Binary(..) | E::Move(..) | E::Lit(..) | E::Cast(..) | E::Type(..) | E::Let(..)
+        | E::If(..) | E::While(..) | E::ForLoop(..) | E::Loop(..) | E::Match(..)
+        | E::Closure(..) | E::Block(..) | E::Gen(..) | E::Await(..) | E::Use(..)
+        | E::TryBlock(..) | E::Assign(..) | E::AssignOp(..) | E::Field(..) | E::Index(..)
+        | E::Range(..) | E::Underscore | E::Path(..) | E::Break(..) | E::Continue(..)
+        | E::Ret(..) | E::InlineAsm(..) | E::OffsetOf(..) | E::MacCall(..) | E::Struct(..)
+        | E::Repeat(..) | E::Yield(..) | E::Yeet(..) | E::Become(..) | E::IncludedBytes(..)
+        | E::FormatArgs(..) | E::UnsafeBinderCast(..) | E::GcaMacro(..) | E::Err(..) | E::Dummy => false,
     }
 }
 
@@ -325,7 +334,17 @@ impl<'a> PairList<'a> {
                     stack.push((op.node.as_str(), rhs.as_ref()));
                     node = lhs;
                 }
-                _ => {
+                E::Array(..) | E::ConstBlock(..) | E::Call(..) | E::MethodCall(..) | E::Tup(..)
+                | E::Binary(..) | E::Unary(..) | E::Move(..) | E::Lit(..) | E::Cast(..)
+                | E::Type(..) | E::Let(..) | E::If(..) | E::While(..) | E::ForLoop(..)
+                | E::Loop(..) | E::Match(..) | E::Closure(..) | E::Block(..) | E::Gen(..)
+                | E::Await(..) | E::Use(..) | E::TryBlock(..) | E::Assign(..) | E::AssignOp(..)
+                | E::Field(..) | E::Index(..) | E::Range(..) | E::Underscore | E::Path(..)
+                | E::AddrOf(..) | E::Break(..) | E::Continue(..) | E::Ret(..) | E::InlineAsm(..)
+                | E::OffsetOf(..) | E::MacCall(..) | E::Struct(..) | E::Repeat(..)
+                | E::Paren(..) | E::Try(..) | E::Yield(..) | E::Yeet(..) | E::Become(..)
+                | E::IncludedBytes(..) | E::FormatArgs(..) | E::UnsafeBinderCast(..)
+                | E::GcaMacro(..) | E::Err(..) | E::Dummy => {
                     let op_len = separators.last().map_or(0, |s: &&str| s.len());
                     let rw = default_rewrite(node, op_len, list.is_empty());
                     list.push((node, rw));

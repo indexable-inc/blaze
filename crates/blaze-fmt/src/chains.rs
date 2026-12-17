@@ -60,6 +60,7 @@
 use std::borrow::Cow;
 use core::cmp::min;
 
+use crate::ast::ExprKind as E;
 use crate::ast;
 use crate::span::{BytePos, Span, symbol};
 use blaze_trace::debug;
@@ -156,7 +157,16 @@ impl<'a> ChainItemKind<'a> {
     fn is_tup_field_access_expr(expr: &ast::Expr) -> bool {
         match &expr.kind {
             ast::ExprKind::Field(_, right) => Self::is_tup_field_ident(right),
-            _ => false,
+            E::Array(..) | E::ConstBlock(..) | E::Call(..) | E::MethodCall(..) | E::Tup(..)
+            | E::Binary(..) | E::Unary(..) | E::Move(..) | E::Lit(..) | E::Cast(..)
+            | E::Type(..) | E::Let(..) | E::If(..) | E::While(..) | E::ForLoop(..) | E::Loop(..)
+            | E::Match(..) | E::Closure(..) | E::Block(..) | E::Gen(..) | E::Await(..)
+            | E::Use(..) | E::TryBlock(..) | E::Assign(..) | E::AssignOp(..) | E::Index(..)
+            | E::Range(..) | E::Underscore | E::Path(..) | E::AddrOf(..) | E::Break(..)
+            | E::Continue(..) | E::Ret(..) | E::InlineAsm(..) | E::OffsetOf(..) | E::MacCall(..)
+            | E::Struct(..) | E::Repeat(..) | E::Paren(..) | E::Try(..) | E::Yield(..)
+            | E::Yeet(..) | E::Become(..) | E::IncludedBytes(..) | E::FormatArgs(..)
+            | E::UnsafeBinderCast(..) | E::GcaMacro(..) | E::Err(..) | E::Dummy => false,
         }
     }
 
@@ -219,7 +229,17 @@ impl<'a> ChainItemKind<'a> {
                 ast::ExprKind::Yield(ast::YieldKind::Postfix(nested)) => {
                     (Self::Yield, Cow::Borrowed(nested), expr_span.hi())
                 }
-                _ => {
+                E::Array(..) | E::ConstBlock(..) | E::Call(..) | E::Tup(..) | E::Binary(..)
+                | E::Unary(..) | E::Move(..) | E::Lit(..) | E::Cast(..) | E::Type(..)
+                | E::Let(..) | E::If(..) | E::While(..) | E::ForLoop(..) | E::Loop(..)
+                | E::Match(..) | E::Closure(..) | E::Block(..) | E::Gen(..) | E::TryBlock(..)
+                | E::Assign(..) | E::AssignOp(..) | E::Index(..) | E::Range(..) | E::Underscore
+                | E::Path(..) | E::AddrOf(..) | E::Break(..) | E::Continue(..) | E::Ret(..)
+                | E::InlineAsm(..) | E::OffsetOf(..) | E::MacCall(..) | E::Struct(..)
+                | E::Repeat(..) | E::Paren(..) | E::Try(..)
+                | E::Yield(ast::YieldKind::Prefix(_)) | E::Yeet(..)
+                | E::Become(..) | E::IncludedBytes(..) | E::FormatArgs(..)
+                | E::UnsafeBinderCast(..) | E::GcaMacro(..) | E::Err(..) | E::Dummy => {
                     let parens = is_postfix_receiver && should_add_parens(expr, context);
                     return (
                         ChainItemKind::Parent {
@@ -269,7 +289,17 @@ impl<'a> ChainItemKind<'a> {
                 ast::ExprKind::Yield(ast::YieldKind::Postfix(nested)) => {
                     (Self::Yield, Cow::Owned(*nested), expr_span.hi())
                 }
-                _ => {
+                E::Array(..) | E::ConstBlock(..) | E::Call(..) | E::Tup(..) | E::Binary(..)
+                | E::Unary(..) | E::Move(..) | E::Lit(..) | E::Cast(..) | E::Type(..)
+                | E::Let(..) | E::If(..) | E::While(..) | E::ForLoop(..) | E::Loop(..)
+                | E::Match(..) | E::Closure(..) | E::Block(..) | E::Gen(..) | E::TryBlock(..)
+                | E::Assign(..) | E::AssignOp(..) | E::Index(..) | E::Range(..) | E::Underscore
+                | E::Path(..) | E::AddrOf(..) | E::Break(..) | E::Continue(..) | E::Ret(..)
+                | E::InlineAsm(..) | E::OffsetOf(..) | E::MacCall(..) | E::Struct(..)
+                | E::Repeat(..) | E::Paren(..) | E::Try(..)
+                | E::Yield(ast::YieldKind::Prefix(_)) | E::Yeet(..)
+                | E::Become(..) | E::IncludedBytes(..) | E::FormatArgs(..)
+                | E::UnsafeBinderCast(..) | E::GcaMacro(..) | E::Err(..) | E::Dummy => {
                     let parens = is_postfix_receiver && should_add_parens(&expr, context);
                     return (
                         ChainItemKind::Parent {
@@ -912,8 +942,28 @@ fn should_add_parens(expr: &ast::Expr, context: &RewriteContext<'_>) -> bool {
         ast::ExprKind::Closure(ref cl) => match cl.body.kind {
             ast::ExprKind::Range(_, _, ast::RangeLimits::HalfOpen) => true,
             ast::ExprKind::Lit(ref lit) => crate::expr::lit_ends_in_dot(lit, context),
-            _ => false,
+            E::Array(..) | E::ConstBlock(..) | E::Call(..) | E::MethodCall(..) | E::Tup(..)
+            | E::Binary(..) | E::Unary(..) | E::Move(..) | E::Cast(..) | E::Type(..)
+            | E::Let(..) | E::If(..) | E::While(..) | E::ForLoop(..) | E::Loop(..)
+            | E::Match(..) | E::Closure(..) | E::Block(..) | E::Gen(..) | E::Await(..)
+            | E::Use(..) | E::TryBlock(..) | E::Assign(..) | E::AssignOp(..) | E::Field(..)
+            | E::Index(..) | E::Range(_, _, ast::RangeLimits::Closed)
+            | E::Underscore | E::Path(..) | E::AddrOf(..)
+            | E::Break(..) | E::Continue(..) | E::Ret(..) | E::InlineAsm(..) | E::OffsetOf(..)
+            | E::MacCall(..) | E::Struct(..) | E::Repeat(..) | E::Paren(..) | E::Try(..)
+            | E::Yield(..) | E::Yeet(..) | E::Become(..) | E::IncludedBytes(..)
+            | E::FormatArgs(..) | E::UnsafeBinderCast(..) | E::GcaMacro(..) | E::Err(..)
+            | E::Dummy => false,
         },
-        _ => false,
+        E::Array(..) | E::ConstBlock(..) | E::Call(..) | E::MethodCall(..) | E::Tup(..)
+        | E::Binary(..) | E::Unary(..) | E::Move(..) | E::Cast(..) | E::Type(..) | E::Let(..)
+        | E::If(..) | E::While(..) | E::ForLoop(..) | E::Loop(..) | E::Match(..) | E::Block(..)
+        | E::Gen(..) | E::Await(..) | E::Use(..) | E::TryBlock(..) | E::Assign(..)
+        | E::AssignOp(..) | E::Field(..) | E::Index(..) | E::Range(..) | E::Underscore
+        | E::Path(..) | E::AddrOf(..) | E::Break(..) | E::Continue(..) | E::Ret(..)
+        | E::InlineAsm(..) | E::OffsetOf(..) | E::MacCall(..) | E::Struct(..) | E::Repeat(..)
+        | E::Paren(..) | E::Try(..) | E::Yield(..) | E::Yeet(..) | E::Become(..)
+        | E::IncludedBytes(..) | E::FormatArgs(..) | E::UnsafeBinderCast(..) | E::GcaMacro(..)
+        | E::Err(..) | E::Dummy => false,
     }
 }

@@ -116,6 +116,12 @@ fn a_depfile_lists_what_the_compile_read() {
     let mut reads = GuardedVec::new_in(alloc);
     depfile_reads(text, &mut reads, alloc);
     assert!(reads.iter().map(|r| r.as_str()).eq(["/pkg/a.c", "/SDK/usr/include/stdio.h", "/SDK/usr/include/a b.h"]));
+    let mixed = "out/b.o: b.c ../private\\\n dir/../private a\0b //server/share b.h C:/dir";
+    depfile_reads(mixed, &mut reads, alloc);
+    depfile_reads("no rule", &mut reads, alloc);
+    assert!(reads.iter().map(|r| r.as_str()).eq([
+        "/pkg/a.c", "/SDK/usr/include/stdio.h", "/SDK/usr/include/a b.h", "b.c", "b.h",
+    ]));
 }
 
 /// The digest is of the set read, not of the order the compiles finished in.
@@ -460,6 +466,12 @@ fn pinned_sysroot_resolves_verifies_sha256_and_refuses_missing_loudly() {
     );
     let pin = cross_sysroot_pin(&pinned_table, "x86_64-unknown-linux-gnu").expect("pinned cross row");
     assert_eq!(pin.sha256, Some(digest));
+    for target in ["../other", "/other", "a/b", "a\0b", "C:other"] {
+        assert!(resolve_pinned_sysroot_path(target, None, Some("/Users/dev"), alloc).is_err());
+    }
+    for dir in ["/opt/../other", "//server/share", "/opt/a\0b", "relative"] {
+        assert!(resolve_pinned_sysroot_path("x86_64-unknown-linux-gnu", Some(dir), Some("/Users/dev"), alloc).is_err());
+    }
 
     // Precedence: explicit `BLAZE_SYSROOT_<TRIPLE>` wins over `~/.blaze/sysroots/<triple>`.
     let Ok((env_path, env_src)) = resolve_pinned_sysroot_path(

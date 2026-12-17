@@ -4,6 +4,7 @@
 
 use core::iter::repeat;
 
+use crate::ast::ExprKind as E;
 use crate::ast::{self, MatchKind};
 use crate::span::{BytePos, Span};
 use blaze_trace::debug;
@@ -286,7 +287,16 @@ fn rewrite_match_arm(
                 .sub_width(7 + label_len, arm.span)?
                 .offset_left(pipe_offset, arm.span)?
         }
-        _ => {
+        E::Array(..) | E::ConstBlock(..) | E::Call(..) | E::MethodCall(..) | E::Tup(..)
+        | E::Binary(..) | E::Unary(..) | E::Move(..) | E::Lit(..) | E::Cast(..) | E::Type(..)
+        | E::Let(..) | E::If(..) | E::While(..) | E::ForLoop(..) | E::Loop(..) | E::Match(..)
+        | E::Closure(..) | E::Block(..) | E::Gen(..) | E::Await(..) | E::Use(..)
+        | E::TryBlock(..) | E::Assign(..) | E::AssignOp(..) | E::Field(..) | E::Index(..)
+        | E::Range(..) | E::Underscore | E::Path(..) | E::AddrOf(..) | E::Break(..)
+        | E::Continue(..) | E::Ret(..) | E::InlineAsm(..) | E::OffsetOf(..) | E::MacCall(..)
+        | E::Struct(..) | E::Repeat(..) | E::Paren(..) | E::Try(..) | E::Yield(..) | E::Yeet(..)
+        | E::Become(..) | E::IncludedBytes(..) | E::FormatArgs(..) | E::UnsafeBinderCast(..)
+        | E::GcaMacro(..) | E::Err(..) | E::Dummy => {
             // 5 = ` => {`
             shape
                 .sub_width(5, arm.span)?
@@ -352,7 +362,16 @@ fn block_can_be_flattened<'a>(
         {
             block.stmts.first().filter(|stmt| !stmt_is_expr_mac(stmt))
         }
-        _ => None,
+        E::Array(..) | E::ConstBlock(..) | E::Call(..) | E::MethodCall(..) | E::Tup(..)
+        | E::Binary(..) | E::Unary(..) | E::Move(..) | E::Lit(..) | E::Cast(..) | E::Type(..)
+        | E::Let(..) | E::If(..) | E::While(..) | E::ForLoop(..) | E::Loop(..) | E::Match(..)
+        | E::Closure(..) | E::Block(..) | E::Gen(..) | E::Await(..) | E::Use(..)
+        | E::TryBlock(..) | E::Assign(..) | E::AssignOp(..) | E::Field(..) | E::Index(..)
+        | E::Range(..) | E::Underscore | E::Path(..) | E::AddrOf(..) | E::Break(..)
+        | E::Continue(..) | E::Ret(..) | E::InlineAsm(..) | E::OffsetOf(..) | E::MacCall(..)
+        | E::Struct(..) | E::Repeat(..) | E::Paren(..) | E::Try(..) | E::Yield(..) | E::Yeet(..)
+        | E::Become(..) | E::IncludedBytes(..) | E::FormatArgs(..) | E::UnsafeBinderCast(..)
+        | E::GcaMacro(..) | E::Err(..) | E::Dummy => None,
     }
 }
 
@@ -627,7 +646,7 @@ fn can_flatten_block_around_this(body: &ast::Expr) -> bool {
         ast::ExprKind::If(..) => false,
         // We do not allow collapsing a block around expression with condition
         // to avoid it being cluttered with match arm.
-        ast::ExprKind::ForLoop { .. } | ast::ExprKind::While(..) => false,
+        ast::ExprKind::ForLoop(..) | ast::ExprKind::While(..) => false,
         ast::ExprKind::Loop(..)
         | ast::ExprKind::Match(..)
         | ast::ExprKind::Block(..)
@@ -643,6 +662,12 @@ fn can_flatten_block_around_this(body: &ast::Expr) -> bool {
         | ast::ExprKind::Unary(_, ref expr)
         | ast::ExprKind::Index(ref expr, _, _)
         | ast::ExprKind::Cast(ref expr, _) => can_flatten_block_around_this(expr),
-        _ => false,
+        E::ConstBlock(..) | E::Binary(..) | E::Move(..) | E::Lit(..) | E::Type(..) | E::Let(..)
+        | E::Gen(..) | E::Await(..) | E::Use(..) | E::TryBlock(..) | E::Assign(..)
+        | E::AssignOp(..) | E::Field(..) | E::Range(..) | E::Underscore | E::Path(..)
+        | E::Break(..) | E::Continue(..) | E::Ret(..) | E::InlineAsm(..) | E::OffsetOf(..)
+        | E::Repeat(..) | E::Paren(..) | E::Yield(..) | E::Yeet(..) | E::Become(..)
+        | E::IncludedBytes(..) | E::FormatArgs(..) | E::UnsafeBinderCast(..) | E::GcaMacro(..)
+        | E::Err(..) | E::Dummy => false,
     }
 }

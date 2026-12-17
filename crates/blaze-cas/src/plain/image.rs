@@ -71,6 +71,8 @@ impl<A: Allocator> core::fmt::Debug for StartupImage<A> {
 pub enum ImageError {
     /// Shorter than its header or than the rows it says it holds.
     Short { len: u64, wanted: u64 },
+    /// The validated rows did not fit in the caller's allocator.
+    Alloc { rows: usize },
     /// Another magic: not a startup image.
     Magic,
     /// Another format of it: refused naming both (rule 26: the image is rebuilt by the next
@@ -86,6 +88,7 @@ impl core::fmt::Display for ImageError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             ImageError::Short { len, wanted } => write!(f, "a startup image of {len} bytes, which needs {wanted}"),
+            ImageError::Alloc { rows } => write!(f, "could not allocate {rows} startup image placements"),
             ImageError::Magic => write!(f, "a record under the startup image's tag that does not start with `BLSI`"),
             ImageError::Format { found, wanted } => write!(f, "a startup image of format {found}, not {wanted}: the next run writes it again"),
             ImageError::NotZero { at } => write!(f, "a startup image whose zero word at byte {at} is not zero"),
@@ -145,7 +148,8 @@ impl<A: Allocator> StartupImage<A> {
         if bytes.len() as u64 != wanted {
             return Err(ImageError::Short { len: bytes.len() as u64, wanted });
         }
-        let mut placed = Vec::with_capacity_in(n, alloc);
+        let mut placed = Vec::new_in(alloc);
+        placed.try_reserve_exact(n).map_err(|_| ImageError::Alloc { rows: n })?;
         for i in 0..n {
             let at = HEADER + ROW * i;
             if u32_at(at + 4) != 0 {

@@ -169,10 +169,11 @@ pub(crate) fn sets_text_auto(text: &[u8], file: AttributesFile) -> Result<bool, 
                     Some(_) => at += 1,
                 }
             }
-            line.split_at_checked(at + 1).ok_or(Refused::AttributeNotBuilt(Attribute::BadQuoting))?
+            // The closing quote was read at this index.
+            line.split_at(at + 1)
         } else {
             let end = line.iter().position(|b| blank(*b)).unwrap_or(line.len());
-            let parts = line.split_at_checked(end).ok_or(Refused::AttributeNotBuilt(Attribute::Malformed))?;
+            let parts = line.split_at(end);
             if parts.0.starts_with(b"[attr]") {
                 return refuse(Attribute::MacroDefinition);
             }

@@ -75,7 +75,7 @@ pub(crate) fn syntax(raw: &[u8]) -> Result<(), PathWhy> {
 
 /// A component trie. Each edge owns just one name, so a deep path never copies all
 /// its prefixes. Each component takes at most two ordered lookups, independent of link count
-/// except for the logarithmic tree height. Parent indices make `..` a single hop.
+/// except for the logarithmic tree height.
 pub(crate) struct Paths<A: Allocator> {
     edges: BTreeMap<(usize, Vec<u8, A>), usize, A>,
     nodes: Vec<Node, A>,
@@ -283,24 +283,12 @@ impl<A: Allocator + Clone> Paths<A> {
         if let Some(slash) = link.iter().rposition(|&b| b == b'/') {
             out.extend_from_slice(link.get(..slash).ok_or(Why::TargetEscapes)?);
         }
-        // As in pack::check_link, only the link's own ancestors can be popped.
-        // A named step may alias a link under the destination's Unicode folding.
-        let mut named = false;
-        let mut reached_root = false;
         let mut parts = target.split(|&b| b == b'/').peekable();
         while let Some(part) = parts.next() {
             match part {
                 b"" | b"." => {}
-                b".." => {
-                    if named || id == 0 {
-                        return Err(Why::TargetEscapes);
-                    }
-                    id = self.node(id)?.parent;
-                    reached_root |= id == 0;
-                    out.truncate(out.iter().rposition(|&b| b == b'/').unwrap_or(0));
-                }
+                b".." => return Err(Why::TargetEscapes),
                 _ => {
-                    named = true;
                     id = self.child(id, part)?;
                     if parts.peek().is_some() {
                         self.directory(id, Role::TargetParent, plant)?;
@@ -309,18 +297,6 @@ impl<A: Allocator + Clone> Paths<A> {
                         out.push(b'/');
                     }
                     out.extend_from_slice(part);
-                }
-            }
-        }
-        // A consumer may strip a shared first component after checking the
-        // resolved endpoint. `pkg/l -> ../pkg/x` would then escape despite
-        // resolving to `pkg/x` here. Cross-folder links have no shared root.
-        if reached_root {
-            if let Some(slash) = link.iter().position(|&b| b == b'/') {
-                let end = out.iter().position(|&b| b == b'/').unwrap_or(out.len());
-                let root = link.get(..slash).ok_or(Why::TargetEscapes)?;
-                if root.eq_ignore_ascii_case(out.get(..end).ok_or(Why::TargetEscapes)?) {
-                    return Err(Why::TargetEscapes);
                 }
             }
         }
