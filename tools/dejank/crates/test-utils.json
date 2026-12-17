@@ -1,8 +1,8 @@
 {
   "crate": "test-utils",
   "status": "clean",
-  "wave": 3,
-  "last_pr": 4044,
+  "wave": 4,
+  "last_pr": 4071,
   "fixed": [
     {
       "pr": 3908,
@@ -27,6 +27,16 @@
         "crates/test-utils/src/expect.rs",
         "crates/test-utils/src/lib.rs"
       ]
+    },
+    {
+      "pr": 4071,
+      "lane": "H214",
+      "severity": "P2",
+      "summary": "Avoid quadratic patch offset scans in Patchwork::patch.",
+      "mechanism": "Maintain incremental metadata and reserve capacity before mutating snapshot edits, with out-of-order UTF-8 regression coverage.",
+      "files": [
+        "crates/test-utils/src/expect.rs"
+      ]
     }
   ],
   "open": [],
@@ -37,6 +47,7 @@
   },
   "conclusions": [
     "Diff search bounds, UTF-8 slicing, snapshot patching, and marker extraction are fixed by construction in H54 (#3908).",
-    "H180 (#4044) audited panic-free paths, checked arithmetic, bounded indexing and Stage-0 compatibility in adversarial review."
+    "H180 (#4044) audited panic-free paths, checked arithmetic, bounded indexing and Stage-0 compatibility in adversarial review.",
+    "H214 (#4071) audited ARM64 atomic ordering, diff/patch complexity, and Stage-0 compatibility."
   ]
 }

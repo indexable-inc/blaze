@@ -1,8 +1,8 @@
 {
   "crate": "blaze-screen",
   "status": "clean",
-  "wave": 3,
-  "last_pr": 4044,
+  "wave": 4,
+  "last_pr": 4071,
   "fixed": [
     {
       "pr": 3894,
@@ -82,6 +82,20 @@
         "crates/blaze-screen/src/theme.rs",
         "crates/blaze-screen/src/top_view.rs"
       ]
+    },
+    {
+      "pr": 4071,
+      "lane": "H214",
+      "severity": "P1",
+      "summary": "Filter untrusted terminal control characters and remove split_at_checked.",
+      "mechanism": "Sanitize C0/C1/ANSI control sequences in FixedStr::fmt and SlotStr::fmt with regression tests, and replace split_at_checked in live_slot.rs.",
+      "files": [
+        "crates/blaze-screen/src/dashboard.rs",
+        "crates/blaze-screen/src/dashboard_tests.rs",
+        "crates/blaze-screen/src/live_slot.rs",
+        "crates/blaze-screen/src/test_tui.rs",
+        "crates/blaze-screen/src/top_view.rs"
+      ]
     }
   ],
   "open": [],
@@ -94,6 +108,7 @@
     "Preserves #![no_std], #![forbid(unsafe_code)], public APIs, and Stage-0 mblaze compatibility with zero let-chains or finite-enum wildcards (#3894, #3949).",
     "All four Wave-1 P2 findings (split-pane fragmented PTY interleaving, sparkline counter width in split_pane.rs, long test-name slot removal, and top-view right-border clipping) were resolved in H77 (#3949; source-only review pending runtime execution).",
     "No unbounded history growth or quadratic redraw cliffs found in static audit (#3894, #3949).",
-    "H180 (#4044) audited panic-free paths, checked arithmetic, bounded indexing and Stage-0 compatibility in adversarial review."
+    "H180 (#4044) audited panic-free paths, checked arithmetic, bounded indexing and Stage-0 compatibility in adversarial review.",
+    "H214 (#4071) audited ANSI/VT escape safety, zero-size terminal geometry, and Stage-0 compatibility."
   ]
 }

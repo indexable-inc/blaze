@@ -1,8 +1,8 @@
 {
   "crate": "blaze-cap",
   "status": "clean",
-  "wave": 3,
-  "last_pr": 4044,
+  "wave": 4,
+  "last_pr": 4071,
   "fixed": [
     {
       "pr": 3919,
@@ -10,7 +10,9 @@
       "severity": "P0",
       "summary": "Keep existing grants and default dependency limits within the root policy.",
       "mechanism": "Intersect every registered grant with the narrowed root in a guarded replacement table. Publish only after all allocations and intersections succeed. Clamp default limits on initial construction and replacement.",
-      "files": ["crates/blaze-cap/src/attenuate.rs"]
+      "files": [
+        "crates/blaze-cap/src/attenuate.rs"
+      ]
     },
     {
       "pr": 3919,
@@ -30,7 +32,9 @@
       "severity": "P1",
       "summary": "Carry policy restrictions through Seatbelt and Landlock synthesis.",
       "mechanism": "Reject invalid exports, format IPv6, suffix domains and ports precisely, and extend sensitive path and metadata denials. Handle all Landlock v4 filesystem rights, exclude denied executables, report masking and host filtering requirements, and delegate whole network directions with port ranges.",
-      "files": ["crates/blaze-cap/src/os_profile.rs"]
+      "files": [
+        "crates/blaze-cap/src/os_profile.rs"
+      ]
     },
     {
       "pr": 3945,
@@ -38,7 +42,9 @@
       "severity": "P1",
       "summary": "Scope the leak-checked allocator under a fresh brand.",
       "mechanism": "Pass the higher-ranked callback directly to BrandedAlloc::scope and assert that the counting allocator is empty after the scope returns.",
-      "files": ["crates/blaze-cap/src/tests.rs"]
+      "files": [
+        "crates/blaze-cap/src/tests.rs"
+      ]
     },
     {
       "pr": 3945,
@@ -52,6 +58,18 @@
         "crates/blaze-cap/src/policy.rs",
         "crates/blaze-cap/src/manifest.rs"
       ]
+    },
+    {
+      "pr": 4071,
+      "lane": "H214",
+      "severity": "P2",
+      "summary": "Remove repeated linear deduplication and short-circuit disjoint net rules.",
+      "mechanism": "Avoid O(N^2) duplicate scans in decode_blzcap_planted and attenuate_planted, and reject disjoint ports early in NetRule::intersect.",
+      "files": [
+        "crates/blaze-cap/src/attenuate.rs",
+        "crates/blaze-cap/src/manifest.rs",
+        "crates/blaze-cap/src/policy.rs"
+      ]
     }
   ],
   "open": [],
@@ -63,6 +81,7 @@
   "conclusions": [
     "blaze-cap and blaze-keyed have no direct dependency. The capability decoder verifies the digest of its canonical payload independently of keyed memo records.",
     "Static review found no remaining BrandedAlloc::new call in blaze-cap. Existing negative controls exercise all four planted faults under cfg(test).",
-    "H180 (#4044) adversarial review found no production panics, overflows, unchecked indexing, Stage-0 traps or finite-enum wildcards. No changes needed."
+    "H180 (#4044) adversarial review found no production panics, overflows, unchecked indexing, Stage-0 traps or finite-enum wildcards. No changes needed.",
+    "H214 (#4071) audited worst-case policy/manifest complexity, overflow edge cases, and Stage-0 compatibility."
   ]
 }

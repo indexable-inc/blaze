@@ -1,8 +1,8 @@
 {
   "crate": "blaze-sort",
   "status": "clean",
-  "wave": 3,
-  "last_pr": 4044,
+  "wave": 4,
+  "last_pr": 4071,
   "fixed": [
     {
       "pr": 3919,
@@ -10,7 +10,10 @@
       "severity": "P1",
       "summary": "Preserve high-order bytes of wrapped wide keys and handle arbitrarily wide suffixes.",
       "mechanism": "Delegate image, byte and whole-key comparison to the projected RadixKey. Discard displaced high bits before multiplying the suffix width by eight.",
-      "files": ["crates/blaze-sort/src/key.rs", "crates/blaze-sort/src/tests.rs"]
+      "files": [
+        "crates/blaze-sort/src/key.rs",
+        "crates/blaze-sort/src/tests.rs"
+      ]
     },
     {
       "pr": 3919,
@@ -18,7 +21,10 @@
       "severity": "P1",
       "summary": "Preserve the input permutation if an image lookup panics.",
       "mechanism": "Locate insertion points before moving values, swap in place during MSD partitioning and guard the last complete LSD pass for both word and byte scatters. Copy wide keys directly from source slots.",
-      "files": ["crates/blaze-sort/src/radix.rs", "crates/blaze-sort/src/tests.rs"]
+      "files": [
+        "crates/blaze-sort/src/radix.rs",
+        "crates/blaze-sort/src/tests.rs"
+      ]
     },
     {
       "pr": 3919,
@@ -26,7 +32,10 @@
       "severity": "P2",
       "summary": "Honor singleton key evaluation and avoid scratch for ordered wide inputs.",
       "mechanism": "Call the projection once on a singleton and detect ascending and descending wide runs before requesting scratch. Document stable pair sorting and the aligned gather buffer. Size the allocation regression at the actual LSD threshold under Miri.",
-      "files": ["crates/blaze-sort/src/sort.rs", "crates/blaze-sort/src/tests.rs"]
+      "files": [
+        "crates/blaze-sort/src/sort.rs",
+        "crates/blaze-sort/src/tests.rs"
+      ]
     },
     {
       "pr": 3919,
@@ -34,7 +43,10 @@
       "severity": "P3",
       "summary": "Make the internal feature lint and optional-value oracle explicit.",
       "mechanism": "Use a reasoned lint expectation and enumerate both mismatched Option cases.",
-      "files": ["crates/blaze-sort/src/lib.rs", "crates/blaze-sort/src/tests.rs"]
+      "files": [
+        "crates/blaze-sort/src/lib.rs",
+        "crates/blaze-sort/src/tests.rs"
+      ]
     },
     {
       "pr": 4044,
@@ -43,6 +55,18 @@
       "summary": "Prevent oversized key shifts and truncated comparisons.",
       "mechanism": "Zero-extend out-of-range key bytes and compare full images for keys wider than eight bytes.",
       "files": [
+        "crates/blaze-sort/src/key.rs",
+        "crates/blaze-sort/src/sort.rs"
+      ]
+    },
+    {
+      "pr": 4071,
+      "lane": "H214",
+      "severity": "P2",
+      "summary": "Add ZST fast paths and avoid unnecessary key-sort allocation.",
+      "mechanism": "Short-circuit ZST sorting, comparison, deduplication, and array images while preserving key invocations.",
+      "files": [
+        "crates/blaze-sort/src/compare.rs",
         "crates/blaze-sort/src/key.rs",
         "crates/blaze-sort/src/sort.rs"
       ]
@@ -57,6 +81,7 @@
   "conclusions": [
     "H85 static review found that signed images and lexicographic tuple significance agree with blaze-radix signed_32, signed_64 and pack helpers. Float images preserve total_cmp order including signed zeros and NaN payloads.",
     "The 256-bucket passes preserve equal-key order. Pair capacity is checked before allocation and the gather reuses scratch only when both size and alignment fit. Allocation failure precedes ownership transfer.",
-    "H180 (#4044) audited panic-free paths, checked arithmetic, bounded indexing and Stage-0 compatibility in adversarial review."
+    "H180 (#4044) audited panic-free paths, checked arithmetic, bounded indexing and Stage-0 compatibility in adversarial review.",
+    "H214 (#4071) audited worst-case O(N log N) bounds, ZST/edge cases, and Stage-0 compatibility."
   ]
 }

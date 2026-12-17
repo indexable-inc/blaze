@@ -1,8 +1,8 @@
 {
   "crate": "blaze-columns",
   "status": "clean",
-  "wave": 3,
-  "last_pr": 4044,
+  "wave": 4,
+  "last_pr": 4071,
   "fixed": [
     {
       "pr": 3919,
@@ -22,7 +22,9 @@
       "severity": "P1",
       "summary": "Bound FSST estimation scratch even for oversized strings and empty rows.",
       "mechanism": "Trim each sampled string to the remaining training budget and skip empty slices before reserving sample slots or encoding the estimate.",
-      "files": ["crates/blaze-columns/src/enc/strs.rs"]
+      "files": [
+        "crates/blaze-columns/src/enc/strs.rs"
+      ]
     },
     {
       "pr": 3919,
@@ -67,6 +69,17 @@
         "crates/blaze-columns/src/factored_tree.rs",
         "crates/blaze-columns/src/lib.rs"
       ]
+    },
+    {
+      "pr": 4071,
+      "lane": "H214",
+      "severity": "P1",
+      "summary": "Eliminate quadratic bucket rescans and split_at_checked Stage-0 trap.",
+      "mechanism": "Retain forward cursors in enc/ef.rs Intersection::next and replace split_at_checked in factored_tree.rs map_leaves.",
+      "files": [
+        "crates/blaze-columns/src/enc/ef.rs",
+        "crates/blaze-columns/src/factored_tree.rs"
+      ]
     }
   ],
   "open": [],
@@ -79,6 +92,7 @@
     "H85 static inspection found no further P0 or P1 defect. Packed reads use little-endian bytes without assuming base alignment. Offset views verify lengths, padding, select samples, monotonicity and the inclusive maximum.",
     "FactoredTree uses checked u32 positions and sorts wide branch records after each root. Its recursive encoder consumes stack proportional to tree depth.",
     "Encoder scratch uses blaze-own guards with the allocating context. Neither blaze-radix nor blaze-sort is a direct dependency.",
-    "H180 (#4044) audited panic-free paths, checked arithmetic, bounded indexing and Stage-0 compatibility in adversarial review."
+    "H180 (#4044) audited panic-free paths, checked arithmetic, bounded indexing and Stage-0 compatibility in adversarial review.",
+    "H214 (#4071) audited worst-case complexity, overflow/edge cases, and Stage-0 compatibility."
   ]
 }
