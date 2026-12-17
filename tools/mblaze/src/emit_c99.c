@@ -10111,22 +10111,23 @@ static MbStr emit_expr_inner(MbEmitter *em, const MbExpr *e, bool as_place) {
                 MbStr v = emit_expr(em, e->args[0]);
                 bool is_be = (e->rt_method == MB_RT_INT_FROM_BE_BYTES);
                 MbPrimKind rpk = e->resolved_ty->prim;
-                mb_strbuf_init(&sb);
+                if (e->rt_method == MB_RT_INT_FROM_NE_BYTES) {
+                    MbStr out = em_fresh_tmp(em, "_mb_fromne");
+                    em_indent(em);
+                    push_c_decl(em->out, e->resolved_ty, out);
+                    mb_strbuf_push_cstr(em->out, "; memcpy(&");
+                    mb_strbuf_push_str(em->out, out);
+                    mb_strbuf_push_cstr(em->out, ", ");
+                    mb_strbuf_push_str(em->out, v);
+                    mb_strbuf_push_cstr(em->out, ", sizeof(");
+                    mb_strbuf_push_str(em->out, out);
+                    mb_strbuf_push_cstr(em->out, "));\n");
+                    return out;
+                }
                 if (is_wide_int(e->resolved_ty)) {
-                    mb_strbuf_free(&sb);
-                    if (e->rt_method == MB_RT_INT_FROM_NE_BYTES) {
-                        MbStr out = em_fresh_tmp(em, "_mb_fromne");
-                        em_indent(em);
-                        push_c_decl(em->out, e->resolved_ty, out);
-                        mb_strbuf_push_cstr(em->out, "; memcpy(&");
-                        mb_strbuf_push_str(em->out, out);
-                        mb_strbuf_push_cstr(em->out, ", ");
-                        mb_strbuf_push_str(em->out, v);
-                        mb_strbuf_push_cstr(em->out, ", 16u);\n");
-                        return out;
-                    }
                     return emit_wide_call(em, e->resolved_ty, is_be ? "from_be_bytes" : "from_le_bytes", v, mb_str_empty());
                 }
+                mb_strbuf_init(&sb);
                 if (rpk == MB_PRIM_U8 || rpk == MB_PRIM_I8) {
                     mb_strbuf_push_cstr(&sb, "((");
                     mb_strbuf_push_cstr(&sb, prim_c_name(rpk));
@@ -10134,21 +10135,24 @@ static MbStr emit_expr_inner(MbEmitter *em, const MbExpr *e, bool as_place) {
                     mb_strbuf_push_str(&sb, v);
                     mb_strbuf_push_cstr(&sb, ")[0]))");
                 } else {
+                    if (rpk == MB_PRIM_F32) { mb_strbuf_push_cstr(&sb, "mb_f32_from_bits("); }
+                    if (rpk == MB_PRIM_F64) { mb_strbuf_push_cstr(&sb, "mb_f64_from_bits("); }
                     if (is_be) {
                         mb_strbuf_push_cstr(&sb, (rpk == MB_PRIM_U16 || rpk == MB_PRIM_I16)
                                                      ? "mb_from_be_bytes_u16("
-                                                     : ((rpk == MB_PRIM_U32 || rpk == MB_PRIM_I32)
+                                                     : ((rpk == MB_PRIM_U32 || rpk == MB_PRIM_I32 || rpk == MB_PRIM_F32)
                                                             ? "mb_from_be_bytes_u32("
                                                             : "mb_from_be_bytes_u64("));
                     } else {
                         mb_strbuf_push_cstr(&sb, (rpk == MB_PRIM_U16 || rpk == MB_PRIM_I16)
                                                      ? "mb_from_le_bytes_u16("
-                                                     : ((rpk == MB_PRIM_U32 || rpk == MB_PRIM_I32)
+                                                     : ((rpk == MB_PRIM_U32 || rpk == MB_PRIM_I32 || rpk == MB_PRIM_F32)
                                                             ? "mb_from_le_bytes_u32("
                                                             : "mb_from_le_bytes_u64("));
                     }
                     mb_strbuf_push_str(&sb, v);
                     mb_strbuf_push_char(&sb, ')');
+                    if (rpk == MB_PRIM_F32 || rpk == MB_PRIM_F64) { mb_strbuf_push_char(&sb, ')'); }
                     if (mb_prim_is_signed(rpk)) {
                         MbStr inner_call = mb_arena_copy_str(em->arena, mb_strbuf_as_str(&sb));
                         mb_strbuf_free(&sb);

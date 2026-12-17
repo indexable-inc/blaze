@@ -14,6 +14,10 @@ fn test_only_dependency() {
 
 struct Flags(u32);
 
+// Local names must not capture the error types inside core::cell.
+struct BorrowError(u32);
+struct BorrowMutError(u32);
+
 impl BitOrAssign for Flags {
     fn bitor_assign(&mut self, rhs: Self) { self.0 |= rhs.0; }
 }
@@ -56,10 +60,28 @@ fn main() {
     let empty: Tagged<Option<u32>, _> = tagged(None);
     assert!(empty.value.is_none());
     assert_eq!(empty.tag, 7);
+    let local = BorrowError(40);
+    let other = BorrowMutError(2);
+    assert_eq!(local.0 + other.0, 42);
     let cell = RefCell::new(40i32);
     {
+        let first = cell.borrow();
+        {
+            let second = cell.try_borrow().unwrap();
+            assert_eq!(*first, *second);
+            assert!(cell.try_borrow_mut().is_err());
+        }
+        assert!(cell.try_borrow_mut().is_err());
+    }
+    {
+        let mut value: RefMut<'_, i32> = cell.try_borrow_mut().unwrap();
+        assert!(cell.try_borrow().map_err(|_: core::cell::BorrowError| 1u8).is_err());
+        assert!(cell.try_borrow_mut().map_err(|_: core::cell::BorrowMutError| 2u8).is_err());
+        *value += 1;
+    }
+    {
         let mut value: RefMut<'_, i32> = cell.borrow_mut();
-        *value += 2;
+        *value += 1;
     }
     let view: Ref<'_, i32> = cell.borrow();
     let answer = 'blk: { break 'blk 42; };

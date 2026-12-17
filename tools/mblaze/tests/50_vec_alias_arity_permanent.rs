@@ -28,6 +28,8 @@ impl<T> Slots<T, usize> {
         Ok(Self::new())
     }
 
+    fn optional() -> Option<Self> { Some(Self::new()) }
+
     fn push(&mut self, value: T) {
         self.value = Some(value);
     }
@@ -274,6 +276,44 @@ fn linear_guard_deref() {
     values.finish();
 }
 
+struct Scratch<T>(Buffer<T>);
+
+fn protect<U>(buffer: Buffer<U>, _token: u8) -> Scratch<U> { Scratch(buffer) }
+
+impl<T> Scratch<T> {
+    fn push(&mut self, value: T) { self.0.push(value); }
+}
+
+fn fallible_scratch() {
+    // LIR hex_words shadows its Result before passing the owner into a guard.
+    let buffer = with alloc = 0u8 { Buffer::try_with_capacity(1) };
+    let Ok(buffer) = buffer else { panic!("allocation") };
+    let mut words = protect(buffer, 0);
+    words.push(u32::from_be_bytes([0, 0, 0, 37]));
+    assert_eq!(words.0.first(), 37u32);
+
+    // LIR summary destructures the same constructor directly.
+    let Ok(buffer) = (with alloc = 0u8 { Buffer::try_with_capacity(1) }) else { panic!("allocation") };
+    let mut buffer = protect(buffer, 0);
+    buffer.push(41u64);
+    assert_eq!(buffer.0.first(), 41u64);
+
+    // Portable PGO supplies the element type only on its release callback.
+    let Ok(out) = Buffer::try_with_capacity(1) else { panic!("allocation") };
+    let out = LinearGuard::new(out, move |v: Buffer<u8>| assert!(v.value.is_none()));
+    out.finish();
+
+    let Some(mut values) = Buffer::optional() else { panic!("missing") };
+    values.push(u16::from_le_bytes([43, 0]));
+    assert_eq!(values.first(), 43u16);
+
+    let Ok(mut floats) = Buffer::try_new() else { panic!("allocation") };
+    floats.push(f32::from_be_bytes([0x3f, 0x80, 0, 0]));
+    assert_eq!(floats.first(), 1.0f32);
+    assert_eq!(f64::from_le_bytes([0, 0, 0, 0, 0, 0, 0xf0, 0x3f]), 1.0f64);
+    assert_eq!(u32::from_ne_bytes(37u32.to_ne_bytes()), 37u32);
+}
+
 fn replacement_destination(destination: &mut Guarded<Buffer<u32>>) {
     // The replacement's type comes from the destination, with no later push to help.
     let empty = guard(with token = 0u8 { Buffer::new() });
@@ -402,6 +442,7 @@ fn main() {
     projected_with_borrow(3u32, 5u32);
     struct_and_binary_lookahead(2usize, 7usize, 11u64, 13u64);
     linear_guard_deref();
+    fallible_scratch();
     let mut destination = returned_wrapper();
     destination.0.push(71u32);
     replacement_destination(&mut destination);

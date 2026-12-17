@@ -124,6 +124,9 @@ test: test-engines test-diag test-abi-contract test-ladder test-process-pool tes
 
 .PHONY: test-ladder
 test-ladder: mblaze
+	$(CC) $(CFLAGS) $(SANFLAGS) -I src src/workspace.c tests/test_workspace.c -o "$(abspath $(OUT))_workspace"
+	cd ../.. && "$(abspath $(OUT))_workspace" --stage1
+	rm -f "$(abspath $(OUT))_workspace"
 	@set -eu; cd ../..; \
 	graph=$$(mktemp "$(abspath $(OUT)).graph.XXXXXX"); trap 'rm -f "$$graph"' EXIT; \
 	"$(abspath $(OUT))" --workspace crates/blaze-bootstrap --print-graph-deps > "$$graph"; \

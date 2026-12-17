@@ -2,7 +2,7 @@
   "crate": "blaze-bootstrap",
   "status": "clean",
   "wave": 7,
-  "last_pr": 4228,
+  "last_pr": 4302,
   "fixed": [
     {
       "pr": 3871,
@@ -256,6 +256,10 @@
     "H396 propagates generic, predicate and type lowering failures, retains ZIR, discriminant, symbol attribute and path diagnostics, and preserves checker errors during coroutine projection. CLI and graph diagnostics now include numeric, hex, cfg and manifest decoding causes. External error types still constrain some translations. No builds or tests ran.",
     "H396 reviewed Pack 4 in 819af19c20 separately from the Stage-1 dependency graph. Stage 0 gained each_mut, chunk_by_mut, as_rchunks and as_rchunks_mut, postfix match and pipes. Changes also cover offset_of! parsing, pointer validation, chunk inference, const views, Unicode string patterns and DropGuard dismissal. Regression coverage lives in tools/mblaze/tests under test-engines, test-ladder and test-shards. Const raw pointer materialization and full FnOnce capture movement on guard expiry remain unverified.",
     "H424 statically mapped 63 Stage-1 packages, 269 edges and 25 direct bootstrap dependencies after #4285. blaze-export adds blaze-codesign, blaze-dwarf and blaze-icf. The native-only blaze-ar and blaze-native-object stay outside the closure. The Makefile, workspace assertions and sorted graph fixture reflect this split.",
-    "H424 wired ExpandCx::blaze_edition on BodyHost and TypeHost through the calling crate's implicit.std.blaze_edition() (#4248, #4284). Bootstrap now propagates declaration and type errors. Stage 0 fixes cover DDC paths, PINNED invalidation, pipes, guard resolution, character escapes, reverse iteration, constant evaluation, runtime parsing, checked_add_signed, saturating_add_signed and references to thread-local keys. Added regression fixtures. Static review only. No builds or tests ran."
+    "H424 wired ExpandCx::blaze_edition on BodyHost and TypeHost through the calling crate's implicit.std.blaze_edition() (#4248, #4284). Bootstrap now propagates declaration and type errors. Stage 0 fixes cover DDC paths, PINNED invalidation, pipes, guard resolution, character escapes, reverse iteration, constant evaluation, runtime parsing, checked_add_signed, saturating_add_signed and references to thread-local keys. Added regression fixtures. Static review only. No builds or tests ran.",
+    "H473 reviewed #4258 through #4329. The bootstrap closure still contains 63 packages, 269 direct edges and 25 direct dependencies of blaze-bootstrap. The graph fixture now checks blaze-format/default, blaze-format/std, blaze-format-core/alloc and blaze-own/std. Four ladder cases use the resolved bootstrap subgraph for rustc_lexer, blaze-leb128, blaze-semver and blaze-text.",
+    "Static review of #4307 through #4329 found no bootstrap callers of the removed blaze-own APIs or the changed TypeCtx and scratch-vector interfaces. BootstrapWorld inherits the default comptime_type_nominal. The export_records_par_vec, project_exec, emit_opt_record_with_profile and int_binop call signatures remain compatible.",
+    "H473 fixed outer cfg_attr expansion and target_vendor selection for cache-line layout, fallible RefCell borrows for blaze-typeck and blaze-build, and generic constructor inference through let-else and guards in blaze-lir and blaze-portable-pgo. Regression fixtures 50, 59 and 74 cover these paths. The ladder now includes the workspace cfg and Stage-1 graph cases.",
+    "H473 confirmed #4264 retained ArchetypeHandle and its five methods. Updated live C declarations and calls for semver indices, lexer cursor state, BLAKE3 feed state, byte tags, marker erasure, text counting, CBOR paths, reclamation and SFI errors. The Rust mono fixture exercises bit iterators, completed KeyWriter fields and the public hash_plain API. Static review only. No build, test, emitted-symbol comparison or link ran. HC13 must verify the generated ABI and execution."
   ]
 }

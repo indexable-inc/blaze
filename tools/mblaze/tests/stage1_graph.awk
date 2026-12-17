@@ -1,4 +1,11 @@
-# Compare package names, independent of topological or manifest ordering.
+# Compare packages, edges and active features independent of ordering.
+# Track feature-only changes even when no optional package is added.
+BEGIN {
+    expected["blaze-format/default"] = 1
+    expected["blaze-format/std"] = 1
+    expected["blaze-format-core/alloc"] = 1
+    expected["blaze-own/std"] = 1
+}
 FILENAME == ARGV[1] {
     if (!NF || ($1 in expected)) {
         print "Empty or duplicate Stage-1 fixture row: " $0
@@ -33,6 +40,8 @@ function consume(key) {
     consume(package_dir)
     count = fields[2] == "" ? 0 : split(fields[2], deps, ",")
     for (i = 1; i <= count; ++i) consume(package_dir " -> " packages[deps[i]])
+    count = fields[4] == "" ? 0 : split(fields[4], features, ",")
+    for (i = 1; i <= count; ++i) consume(package_dir "/" features[i])
     packages[FNR - 1] = package_dir
 }
 END {

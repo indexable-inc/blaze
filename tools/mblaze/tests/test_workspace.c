@@ -126,6 +126,7 @@ static void test_cfg_eval(void) {
     memset(&cfg, 0, sizeof(cfg));
     cfg.target_os = "macos";
     cfg.target_arch = "aarch64";
+    cfg.target_vendor = "apple";
     cfg.target_family = "unix";
     cfg.target_pointer_width = "64";
     cfg.target_endian = "little";
@@ -147,6 +148,10 @@ static void test_cfg_eval(void) {
 
     CHECK_OK(mb_cfg_eval("target_arch = \"aarch64\"", &cfg, &res, &err), err, "target_arch");
     CHECK(res == true, "target_arch aarch64 should be true");
+    CHECK_OK(mb_cfg_eval("all(target_arch = \"aarch64\", target_vendor = \"apple\")", &cfg, &res, &err), err, "Apple silicon");
+    CHECK(res == true, "Apple silicon should select wide cache lines");
+    CHECK_OK(mb_cfg_eval("target_vendor = \"pc\"", &cfg, &res, &err), err, "different vendor");
+    CHECK(res == false, "PC vendor must not match Apple silicon");
 
     CHECK_OK(mb_cfg_eval("target_family = \"unix\"", &cfg, &res, &err), err, "target_family");
     CHECK(res == true, "target_family unix should be true");
@@ -623,6 +628,7 @@ static void test_synthetic_workspace_and_cycles(void) {
 
     /* Resolve on Unix without `extra`: lib_a < lib_z < unix_dep < app; NO opt_dep, win_dep, dev_only, build_only */
     cfg.target_os = "macos";
+    cfg.target_vendor = "apple";
     cfg.target_family = "unix";
     memset(&opts, 0, sizeof(opts));
     opts.target_cfg = &cfg;
@@ -652,6 +658,7 @@ static void test_synthetic_workspace_and_cycles(void) {
     {
         static const char *const root_feats[] = { "extra" };
         cfg.target_os = "windows";
+        cfg.target_vendor = "pc";
         cfg.target_family = "windows";
         opts.root_features = root_feats;
         opts.root_feature_count = 1u;
@@ -734,7 +741,7 @@ static bool find_repo_root(char *out, size_t cap) {
     return false;
 }
 
-static void test_live_real_repo_crates(void) {
+static void test_live_real_repo_crates(bool stage1_only) {
     static const char *const emit_features[] = { "sfi" };
     static const char *const scope_features[] = { "parallel" };
     char repo[1024];
@@ -823,6 +830,10 @@ static void test_live_real_repo_crates(void) {
     CHECK(!graph_contains_crate(&g1, "blaze-sim"), "bootstrap excludes test dependencies");
     CHECK(!graph_contains_crate(&g1, "blaze-borrow"), "bootstrap excludes optional borrow checker");
     mb_ws_graph_free(&g1);
+    if (stage1_only) {
+        ++g_pass_count;
+        return;
+    }
 
     opts.root_features = emit_features;
     opts.root_feature_count = 1u;
@@ -992,14 +1003,21 @@ static void test_parallel_cc_compile_and_link(void) {
     ++g_pass_count;
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    bool stage1_only = argc == 2 && strcmp(argv[1], "--stage1") == 0;
+    if (argc != 1 && !stage1_only) {
+        fprintf(stderr, "usage: %s [--stage1]\n", argc > 0 ? argv[0] : "test_workspace");
+        return 2;
+    }
     printf("Running mblaze workspace driver tests...\n");
     test_cfg_eval();
-    test_mod_tree_discovery();
-    test_mbi_roundtrip();
-    test_synthetic_workspace_and_cycles();
-    test_live_real_repo_crates();
-    test_parallel_cc_compile_and_link();
+    test_live_real_repo_crates(stage1_only);
+    if (!stage1_only) {
+        test_mod_tree_discovery();
+        test_mbi_roundtrip();
+        test_synthetic_workspace_and_cycles();
+        test_parallel_cc_compile_and_link();
+    }
 
     printf("Results: %d passed, %d failed\n", g_pass_count, g_fail_count);
     return g_fail_count == 0 ? 0 : 1;
