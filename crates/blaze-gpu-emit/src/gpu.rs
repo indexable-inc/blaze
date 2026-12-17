@@ -27,7 +27,8 @@ pub use gpu_compute::{
 };
 
 /// Contiguous slice `[start .. start + len)` inside one of [`AirGpuModule`]'s flat side tables.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, PartialEq, Eq, Hash))]
+#[derive(Default)]
 pub struct RangeU32 {
     pub start: u32,
     pub len: u32,
@@ -57,7 +58,8 @@ impl RangeU32 {
 }
 
 /// Dense typed handle to a value port in [`AirGpuModule`]'s value SoA table.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, Debug, PartialEq, Eq, Hash))]
+#[derive(PartialOrd, Ord, Default)]
 #[repr(transparent)]
 pub struct ValId(pub u32);
 
@@ -69,7 +71,8 @@ impl ValId {
 }
 
 /// Dense typed handle to an RVSDG node in [`AirGpuModule`]'s node SoA table.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, Debug, PartialEq, Eq, Hash))]
+#[derive(PartialOrd, Ord, Default)]
 #[repr(transparent)]
 pub struct NodeId(pub u32);
 
@@ -81,7 +84,8 @@ impl NodeId {
 }
 
 /// Dense typed handle to an RVSDG region in [`AirGpuModule`]'s region SoA table.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, Debug, PartialEq, Eq, Hash))]
+#[derive(PartialOrd, Ord, Default)]
 #[repr(transparent)]
 pub struct RegionId(pub u32);
 
@@ -93,7 +97,8 @@ impl RegionId {
 }
 
 /// Dense typed handle to a compile-time erased linear async event token in [`EventArray`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, Debug, PartialEq, Eq, Hash))]
+#[derive(PartialOrd, Ord, Default)]
 #[repr(transparent)]
 pub struct EventId(pub u32);
 
@@ -474,7 +479,7 @@ impl IndexSpace {
 }
 
 /// Static tensor shape of rank 0..=4.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, Debug, PartialEq, Eq, Hash))]
 pub struct Shape {
     pub dims: [u32; 4],
     pub rank: u8,
@@ -569,7 +574,8 @@ impl Shape {
 }
 
 /// Compact hardware capability bitset matching Blaze's compute target contracts.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, Debug, PartialEq, Eq, Hash))]
+#[derive(Default)]
 #[repr(transparent)]
 pub struct DeviceCap(pub u32);
 
@@ -747,7 +753,7 @@ impl BoundaryMode {
 /// Matches `crates/gpu/src/layout.rs`: coordinates map to the sum of
 /// `coordinate[i] * stride[i]`, and cosize is one past the largest element offset.
 /// Inactive modes use unit shapes and zero strides. Arithmetic saturates at u32::MAX.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, Debug, PartialEq, Eq, Hash))]
 pub struct CuteLayoutAnnotation {
     pub rank: u8,
     pub shape: [u32; 4],
@@ -803,7 +809,8 @@ impl CuteLayoutAnnotation {
 ///
 /// Preserves the low `base` bits and XORs `bits` source bits beginning at
 /// `base + shift` into the field beginning at `base`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, Debug, PartialEq, Eq, Hash))]
+#[derive(Default)]
 pub struct CuteSwizzleAnnotation {
     pub bits: u8,
     pub base: u8,
@@ -842,7 +849,7 @@ impl CuteSwizzleAnnotation {
 ///
 /// Layout/swizzle offsets are in elements; `shared_bytes` is the declared shared-memory
 /// footprint in bytes and must also cover any padding introduced by the swizzle.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, Debug, PartialEq, Eq, Hash))]
 pub struct CuteTileAnnotation {
     pub layout: CuteLayoutAnnotation,
     pub swizzle: Option<CuteSwizzleAnnotation>,
@@ -999,7 +1006,8 @@ impl Uniformity {
 }
 
 /// Explicit RVSDG effect bitmask attached to values, nodes, and regions.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, PartialEq, Eq, Hash))]
+#[derive(Default)]
 #[repr(transparent)]
 pub struct EffectMask(pub u8);
 
@@ -1047,7 +1055,7 @@ impl BitAnd for EffectMask {
 ///
 /// Controls whether algebraic rewrites that reorder floating-point reductions (such as online
 /// softmax / FlashAttention tiling) are legally permitted.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, Debug, PartialEq, Eq, Hash))]
 pub struct NumericPolicy {
     /// Permit floating-point reassociation (`(a + b) + c == a + (b + c)`).
     pub reassociate: bool,
@@ -1258,7 +1266,7 @@ impl BinaryOp {
 }
 
 /// One switch case arm `(tag_value -> body_region)`.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, PartialEq, Eq, Hash))]
 pub struct SwitchArm {
     pub value: u64,
     pub region: RegionId,
@@ -1442,7 +1450,7 @@ pub enum NodeKind {
 }
 
 /// Top-level RVSDG function descriptor stored in [`AirGpuModule::funcs`].
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, PartialEq, Eq, Hash))]
 pub struct AirGpuFunc {
     /// Byte slice into [`AirGpuModule::names`].
     pub name: RangeU32,

@@ -21,6 +21,12 @@ pub enum LitError {
     InteriorNul { at: u32 },
 }
 
+impl From<core::num::TryFromIntError> for LitError {
+    fn from(_: core::num::TryFromIntError) -> Self {
+        Self::TooLarge
+    }
+}
+
 /// The magnitude of an integer literal: decimal, `0x`, `0o`, `0b`, `_` separators, an optional
 /// suffix; or a byte literal `b'x'` (a `u8`).
 pub(crate) fn int(text: &str) -> Result<u128, LitError> {
@@ -113,7 +119,7 @@ pub(crate) fn bytes<'a>(
     text: &str, alloc: Alloc<'a>, c: bool,
 ) -> Result<LinearGuard<Vec<u8>, impl FnOnce(Vec<u8>) + 'a>, Refusal<'a>> {
     let (byte, rest) = if c {
-        u32::try_from(text.len()).map_err(|_| LitError::TooLarge)?;
+        u32::try_from(text.len()).map_err(LitError::from)?;
         (false, text.strip_prefix('c').ok_or(LitError::NotThatKind)?)
     } else if let Some(rest) = text.strip_prefix('b') {
         (true, rest)
@@ -128,7 +134,7 @@ pub(crate) fn bytes<'a>(
             let body = body.strip_prefix('"').and_then(|b| b.strip_suffix('"')).ok_or(LitError::NotThatKind)?;
             if c {
                 if let Some(i) = body.bytes().position(|b| b == 0) {
-                    let at = u32::try_from(3 + hashes + i).map_err(|_| LitError::TooLarge)?;
+                    let at = u32::try_from(3 + hashes + i).map_err(LitError::from)?;
                     return Err(Refusal::Literal(LitError::InteriorNul { at }));
                 }
             }
@@ -151,7 +157,7 @@ pub(crate) fn bytes<'a>(
                     (u32::from(current), 1)
                 };
                 if c && value == 0 {
-                    let at = u32::try_from(2 + at).map_err(|_| LitError::TooLarge)?;
+                    let at = u32::try_from(2 + at).map_err(LitError::from)?;
                     return Err(Refusal::Literal(LitError::InteriorNul { at }));
                 }
                 if current != b'\\' || single {

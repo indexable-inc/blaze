@@ -66,8 +66,8 @@ fn transmute_unchecked_checks_as_transmute() {
     w.konst("TS", "u16", "transmute_unchecked::<u8, u16>(1)");
     w.konst("IB", "bool", "transmute_unchecked::<u8, bool>(2)");
     w.build();
-    assert_eq!(refusal(&mut w, "TS"), std::format!("{:?}", Refusal::TransmuteSize { from: 1, to: 2 }));
-    assert_eq!(refusal(&mut w, "IB"), std::format!("{:?}", Refusal::InvalidBool { value: 2 }));
+    assert_eq!(refusal(&mut w, "TS"), alloc::format!("{:?}", Refusal::TransmuteSize { from: 1, to: 2 }));
+    assert_eq!(refusal(&mut w, "IB"), alloc::format!("{:?}", Refusal::InvalidBool { value: 2 }));
 }
 
 /// The invalid results are discarded so publication of the final integer cannot catch them.

@@ -2672,7 +2672,7 @@ pub const fn is_combinator_region_kind(kind: RegionKind) -> bool {
 // =================================================================================================
 
 /// Policy governing GPU kernel safety verification over a verified RVSDG [`AirGpuModule`].
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, PartialEq, Eq, Hash))]
 pub struct GpuSafetyPolicy {
     /// Maximum static iteration count classified as statically bounded (exempt from loop fuel).
     pub max_static_iters: u64,
@@ -2697,7 +2697,7 @@ impl Default for GpuSafetyPolicy {
 }
 
 /// Deterministic BLAKE3-digested GPU safety certificate for one GPU AIR function.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(not(blaze), derive(Copy, Clone, Debug, PartialEq, Eq))]
 pub struct AirGpuSafetyCert {
     pub digest: [u8; 32],
     pub uniform_barriers: u32,

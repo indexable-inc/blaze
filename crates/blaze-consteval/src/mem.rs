@@ -15,6 +15,7 @@ use blaze_ids::bits::words_for;
 use blaze_own::{Alloc, AllocFailure, DropWith, Erased, cap::Vec, replace_linear};
 use blaze_typeck::{ItemKey, PTy};
 
+use crate::arith::integer_overflow;
 use crate::error::Refusal;
 use crate::{host_count, host_index};
 
@@ -149,7 +150,7 @@ fn memory_failure(error: AllocFailure, limit: u64) -> Refusal<'static> {
 }
 
 fn heap_index(offset: u64) -> Result<usize, Refusal<'static>> {
-    usize::try_from(offset).map_err(|_| Refusal::Malformed { what: "heap offset outside host range" })
+    usize::try_from(offset).map_err(integer_overflow(Refusal::Malformed { what: "heap offset outside host range" }))
 }
 
 const BAD_HEAP: Refusal<'static> = Refusal::Malformed { what: "heap range" };
@@ -337,7 +338,7 @@ impl<A: Allocator + Clone> Memory<A> {
                 self.relocs.try_reserve(1).map_err(|error| memory_failure(error, limit))?;
             }
         }
-        let id = AllocId(u32::try_from(self.allocs.len()).map_err(|_| Refusal::MemoryLimit { limit })?);
+        let id = AllocId(u32::try_from(self.allocs.len()).map_err(integer_overflow(Refusal::MemoryLimit { limit }))?);
         let start = self.region(size)?;
         with alloc = self.alloc.handle() {
             self.allocs.push(Allocation {
@@ -451,7 +452,7 @@ impl<A: Allocator + Clone> Memory<A> {
         let bits = u128::from_le_bytes(bytes);
         Ok(match ptr {
             // Relocations cover one target pointer, at most eight bytes.
-            Some(alloc) => Scalar::Ptr(Pointer { alloc, offset: u64::try_from(bits).map_err(|_| BAD_RELOC)? }),
+            Some(alloc) => Scalar::Ptr(Pointer { alloc, offset: u64::try_from(bits).map_err(integer_overflow(BAD_RELOC))? }),
             None => Scalar::Int(bits),
         })
     }

@@ -106,7 +106,7 @@ impl NpuProof {
 }
 
 /// Row-major NCHW FP16 geometry shared by MIL and IOSurface bindings.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, Debug, PartialEq, Eq, Hash))]
 pub struct AneTensorAbi {
     pub slot: u16,
     pub n: u32,

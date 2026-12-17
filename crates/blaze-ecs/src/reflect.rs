@@ -169,7 +169,7 @@ pub trait ReflectComponent: 'static {
                 for (k, v) in patch_map.iter() {
                     let key_owned = OwnString::try_from_str_in(k, alloc)?;
                     let val_copy = v.copy_in(alloc);
-                    let _ = cur_map.insert(key_owned, val_copy);
+                    let _: Option<_> = cur_map.insert(key_owned, val_copy);
                 }
                 let updated = Self::from_patch_value(&current)?;
                 *self = updated;
@@ -186,7 +186,7 @@ pub(super) fn schema_map<'a>(entries: &[(&str, &str)]) -> Result<Map<Alloc<'a>>,
 using alloc: Alloc<'a> {
     let mut map = Map::new_in(alloc);
     for &(key, value) in entries {
-        let _ = map.insert(
+        let _: Option<_> = map.insert(
             OwnString::try_from_str_in(key, alloc)?,
             Value::Text(OwnString::try_from_str_in(value, alloc)?),
         );
@@ -377,7 +377,7 @@ impl<T: ReflectComponent> ReflectComponent for Option<T> {
 
     fn schema<'a>() -> Result<Value<Alloc<'a>>, AllocFailure> using alloc: Alloc<'a> {
         let mut map = schema_map(&[("kind", "option")])?;
-        let _ = map.insert(OwnString::try_from_str_in("inner", alloc)?, T::schema()?);
+        let _: Option<_> = map.insert(OwnString::try_from_str_in("inner", alloc)?, T::schema()?);
         Ok(Value::Map(map))
     }
 }
@@ -395,7 +395,7 @@ using alloc: Alloc<'a> {
         let fobj = schema_map(&[("name", fname), ("type", ftype)])?;
         list.try_push(Value::Map(fobj)).map_err(|r| r.why)?;
     }
-    let _ = root.insert(OwnString::try_from_str_in("fields", alloc)?, Value::List(list));
+    let _: Option<_> = root.insert(OwnString::try_from_str_in("fields", alloc)?, Value::List(list));
     Ok(Value::Map(root))
 }
 

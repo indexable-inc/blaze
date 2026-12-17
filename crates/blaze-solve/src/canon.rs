@@ -303,7 +303,7 @@ impl<'a> Canon<'a> {
         let c = crate::error::row(self.orig.len())?;
         self.vars.try_reserve(1).map_err(SolveError::Allocation)?;
         self.orig.try_reserve(1).map_err(SolveError::Allocation)?;
-        let _ = self.vars.insert(v.index, c);
+        let _previous: Option<_> = self.vars.insert(v.index, c);
         self.orig.push(t);
         Ok(c)
     }

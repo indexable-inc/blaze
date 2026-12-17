@@ -933,14 +933,6 @@ impl<T> Deref for Flat<T> {
     }
 }
 
-impl<T> Deref for Linear<T> {
-    type Target = T;
-    #[inline]
-    fn deref(&self) -> &T {
-        &self.0
-    }
-}
-
 impl<T: Pod> Param for &T {
     const KIND: Kind = Kind::Uniform { size: resource_size::<T>() };
 }
@@ -1176,10 +1168,9 @@ unsafe impl Send for HostTexture2dWrite<'_> {}
 // SAFETY: The only access to the borrowed pixels is through synchronized stores.
 unsafe impl Sync for HostTexture2dWrite<'_> {}
 
-impl Deref for HostTexture2dWrite<'_> {
-    type Target = Texture2dWrite;
+impl AsRef<Texture2dWrite> for HostTexture2dWrite<'_> {
     #[inline]
-    fn deref(&self) -> &Texture2dWrite {
+    fn as_ref(&self) -> &Texture2dWrite {
         &self.inner
     }
 }
@@ -1279,7 +1270,7 @@ mod tests {
     #[test]
     fn mip_chain_rejects_unrepresentable_offsets() {
         assert_eq!(mip_chain_texels(u32::MAX, u32::MAX, 2), None);
-        assert_eq!(mip_chain_texels(1, 1, u32::MAX), Some(u32::MAX as usize));
+        assert_eq!(mip_chain_texels(1, 1, u32::MAX), Some(usize_from_u32(u32::MAX)));
         assert!(Texture2d::from_rgba32f_mips(1, 1, 2, &[Vec4::splat(1.0)]).is_err());
         let empty = Texture2d::from_rgba32f(2, 2, &[]);
         assert_eq!(empty.load_texel(crate::vec::uvec2(0, 0)), Vec4::splat(0.0));
@@ -1294,7 +1285,7 @@ mod tests {
             for value in [1.0, 2.0] {
                 scope.spawn(move || {
                     for _ in 0..1024 {
-                        shared.store(crate::vec::uvec2(1, 0), Vec4::splat(value));
+                        shared.as_ref().store(crate::vec::uvec2(1, 0), Vec4::splat(value));
                     }
                 });
             }

@@ -17,6 +17,8 @@
 #![register_tool(blaze)]
 
 #[cfg(any(test, feature = "testing"))]
+extern crate alloc;
+#[cfg(any(test, feature = "testing"))]
 extern crate std;
 
 pub mod assembly;

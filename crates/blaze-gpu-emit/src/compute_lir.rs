@@ -31,7 +31,7 @@ const MAX_LIR_PARAMS: usize = 65;
 const MAX_LOWER_NODES: usize = 256;
 
 /// Output of lowering a [`ComputeGraph`] to verified CPU [`blaze_lir::Func`].
-#[derive(Debug)]
+#[cfg_attr(not(blaze), derive(Debug))]
 pub struct ComputeLirResult<A: Allocator> {
     pub func: Func<A>,
     pub numeric_stats: NumericPassStats,

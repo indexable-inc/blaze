@@ -244,21 +244,6 @@ impl<'a> SmallTys<'a> {
     }
 }
 
-impl core::ops::Deref for SmallTys<'_> {
-    type Target = [Ty];
-    #[inline]
-    fn deref(&self) -> &[Ty] {
-        self.as_slice()
-    }
-}
-
-impl core::ops::DerefMut for SmallTys<'_> {
-    #[inline]
-    fn deref_mut(&mut self) -> &mut [Ty] {
-        self.as_mut_slice()
-    }
-}
-
 /// The context a rule or an assembly stage runs in.
 pub struct Cx<'c, 'a, T: Tys, F: Facts> {
     pub tys: &'c mut T,
@@ -343,10 +328,10 @@ impl<'c, 'a, T: Tys, F: Facts> Cx<'c, 'a, T, F> {
         }
         self.scratch.bound_vars.clear();
         let mut buf = SmallTys::new_with_len(crate::index(n), self.alloc)?;
-        for slot in buf.iter_mut() {
+        for slot in buf.as_mut_slice().iter_mut() {
             *slot = self.tys.fresh(VarKind::Ty)?;
         }
-        self.mk_list(&buf)
+        self.mk_list(buf.as_slice())
     }
 
     /// Fresh impl arguments in substitution order: lifetime prefix, then types and consts.
@@ -359,7 +344,7 @@ impl<'c, 'a, T: Tys, F: Facts> Cx<'c, 'a, T, F> {
     /// solver (coherence.rs `fresh_for_impl`).
     pub fn fresh_impl_args_of(&mut self, impl_: Def, h: &ImplHeader<'_>) -> Result<List, Stop> {
         let v = crate::coherence::fresh_for_impl(self.tys, self.scratch, impl_, h, self.alloc)?;
-        self.mk_list(&v)
+        self.mk_list(v.as_slice())
     }
 
     /// `n` placeholders of a new universe: a goal's bound variables when it is proven
@@ -371,10 +356,10 @@ impl<'c, 'a, T: Tys, F: Facts> Cx<'c, 'a, T, F> {
         *self.universe = self.universe.checked_add(1).ok_or(SolveError::Limit(crate::error::Limit::Arena))?;
         let u = *self.universe;
         let mut buf = SmallTys::new_with_len(crate::index(n), self.alloc)?;
-        for (i, slot) in (0..n).zip(buf.iter_mut()) {
+        for (i, slot) in (0..n).zip(buf.as_mut_slice().iter_mut()) {
             *slot = self.tys.mk(TyKind::Placeholder(u, i))?;
         }
-        self.mk_list(&buf)
+        self.mk_list(buf.as_slice())
     }
 
     /// Opens the binder immediately outside `t`, leaving nested binders' variables in scope.
@@ -436,14 +421,14 @@ impl<'c, 'a, T: Tys, F: Facts> Cx<'c, 'a, T, F> {
     pub fn map_list(&mut self, l: List, f: &mut impl FnMut(&mut Self, Ty) -> Result<Ty, Stop>) -> Result<List, Stop> {
         let mut buf = SmallTys::from_list(self.tys, l, self.alloc)?;
         let mut same = true;
-        for x in buf.iter_mut() {
+        for x in buf.as_mut_slice().iter_mut() {
             let y = f(self, *x)?;
             if y != *x {
                 same = false;
             }
             *x = y;
         }
-        if same { Ok(l) } else { self.mk_list(&buf) }
+        if same { Ok(l) } else { self.mk_list(buf.as_slice()) }
     }
 
     /// The portable term `t` of `p` in the arena, `Param(i)` replaced by `args[i]`. A
@@ -452,7 +437,7 @@ impl<'c, 'a, T: Tys, F: Facts> Cx<'c, 'a, T, F> {
     pub fn import(&mut self, p: Portable<'_>, t: Ty, args: List) -> Result<Ty, Stop> {
         let at = core::panic::Location::caller();
         let v = SmallTys::from_list(self.tys, args, self.alloc)?;
-        Ok(fold::import_at(self.tys, self.scratch, p, t, Inst { args: &v, bound: &[] }, at)?)
+        Ok(fold::import_at(self.tys, self.scratch, p, t, Inst { args: v.as_slice(), bound: &[] }, at)?)
     }
 
     /// A type from a declaration, at that declaration's generic arguments.
@@ -477,14 +462,14 @@ impl<'c, 'a, T: Tys, F: Facts> Cx<'c, 'a, T, F> {
     pub fn import_list(&mut self, p: Portable<'_>, l: List, args: List) -> Result<List, Stop> {
         let site = core::panic::Location::caller();
         let v = SmallTys::from_list(self.tys, args, self.alloc)?;
-        Ok(fold::import_list_at(self.tys, self.scratch, p, l, Inst { args: &v, bound: &[] }, site)?)
+        Ok(fold::import_list_at(self.tys, self.scratch, p, l, Inst { args: v.as_slice(), bound: &[] }, site)?)
     }
 
     /// The portable predicate `pred` of `p`, imported.
     #[track_caller]
     pub fn import_pred(&mut self, p: Portable<'_>, pred: Pred, args: List) -> Result<Pred, Stop> {
         let v = SmallTys::from_list(self.tys, args, self.alloc)?;
-        import_pred(self.tys, self.scratch, p, pred, &v).map_err(Stop::Error)
+        import_pred(self.tys, self.scratch, p, pred, v.as_slice()).map_err(Stop::Error)
     }
 
     // Relating and adding goals.

@@ -94,7 +94,7 @@ impl AuxInputKind {
 }
 
 /// Auxiliary constant input slot registered inside a differentiated [`ComputeGraph`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, Debug, PartialEq, Eq, Hash))]
 pub struct AuxInput {
     pub slot: u16,
     pub shape: Shape,
@@ -128,7 +128,7 @@ pub fn fill_aux_matrix(kind: AuxInputKind) -> Result<Vec<f32>, EvalError> using 
 
 /// Mapping from a primal graph input [`ComputeNodeId`] to its symbolic gradient [`ComputeNodeId`] inside a
 /// [`ReverseDiffResult`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, Debug, PartialEq, Eq))]
 pub struct GradEntry {
     /// Original [`ComputeNodeId`] in the input primal graph.
     pub primal_input: ComputeNodeId,
@@ -143,7 +143,7 @@ pub struct GradEntry {
 }
 
 /// Result of reverse-mode symbolic differentiation ([`differentiate_reverse`]).
-#[derive(Debug)]
+#[cfg_attr(not(blaze), derive(Debug))]
 #[blaze::linear]
 pub struct ReverseDiffResult {
     /// Self-contained, verified compute graph computing symbolic gradients for every primal input.
@@ -240,7 +240,7 @@ impl ReverseDiffResult {
 }
 
 /// Mapping from a primal input to its paired tangent input slot in [`ForwardDiffResult`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, Debug, PartialEq, Eq))]
 pub struct TangentInputEntry {
     pub primal_input: ComputeNodeId,
     pub cloned_input: ComputeNodeId,
@@ -251,7 +251,7 @@ pub struct TangentInputEntry {
 
 /// Mapping from an original primal output to its primal and tangent [`ComputeNodeId`]s in
 /// [`ForwardDiffResult`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, Debug, PartialEq, Eq))]
 pub struct ForwardOutputEntry {
     pub original_output: ComputeNodeId,
     pub primal_node: ComputeNodeId,
@@ -261,7 +261,7 @@ pub struct ForwardOutputEntry {
 }
 
 /// Result of forward-mode symbolic differentiation ([`differentiate_forward`]).
-#[derive(Debug)]
+#[cfg_attr(not(blaze), derive(Debug))]
 #[blaze::linear]
 pub struct ForwardDiffResult {
     /// Self-contained, verified compute graph computing both primal and tangent outputs.

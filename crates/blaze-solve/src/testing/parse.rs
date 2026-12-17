@@ -2,10 +2,10 @@
 //! "Tests"): one line per declaration, directive or goal, read into a syntax tree that
 //! [`super::world`] lowers into the world's portable tables or the case's arena.
 
-use std::string::{String, ToString};
-use std::vec::Vec;
-use std::boxed::Box;
-use std::format;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use alloc::boxed::Box;
+use alloc::format;
 
 use crate::term::{FloatTy, IntTy, Mutbl, TypingMode, UintTy};
 

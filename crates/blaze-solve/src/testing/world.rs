@@ -3,10 +3,11 @@
 //! case's goals into the arena.
 
 use blaze_own::Int as _;
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::format;
-use std::string::{String, ToString};
-use std::vec::Vec;
+use alloc::collections::BTreeMap;
+use std::collections::{HashMap, HashSet};
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
 
 use blaze_own::Alloc;
 
@@ -209,7 +210,7 @@ impl Names {
 
     /// The associated item `name` of `trait_` or of one of its supertraits (by name).
     fn item(&self, line: u32, trait_: &str, name: &str) -> Parsed<(Def, AssocKind, u32)> {
-        let mut work = std::vec![trait_.to_string()];
+        let mut work = alloc::vec![trait_.to_string()];
         let mut seen = HashSet::new();
         while let Some(t) = work.pop() {
             if !seen.insert(t.clone()) {
@@ -596,7 +597,7 @@ impl Names {
                 continue;
             }
             let tn = self.trait_(line, &b.trait_)?.clone();
-            let mut v = std::vec![self_ty];
+            let mut v = alloc::vec![self_ty];
             for a in &b.args {
                 v.push(self.ty(s, sc, line, a)?);
             }
@@ -882,7 +883,7 @@ impl World {
         match d {
             DeclA::Trait { attrs, name, params, supers, wheres: written_wheres, items } => {
                 let def = names.trait_(line, name)?.def;
-                let mut pn: Vec<String> = std::vec!["Self".to_string()];
+                let mut pn: Vec<String> = alloc::vec!["Self".to_string()];
                 pn.extend(params.iter().map(|p| p.name.clone()));
                 let sc = Scope { params: &pn, bound: &[] };
                 let self_ty = t.node(TyKind::Param(0)).map_err(e)?;
@@ -1072,7 +1073,7 @@ impl World {
                 let pn: Vec<String> = params.iter().map(|p| p.name.clone()).collect();
                 let sc = Scope { params: &pn, bound: &[] };
                 let tdef = names.trait_(line, trait_)?.def;
-                let mut v = std::vec![names.ty(t, sc, line, self_ty)?];
+                let mut v = alloc::vec![names.ty(t, sc, line, self_ty)?];
                 for a in args {
                     v.push(names.ty(t, sc, line, a)?);
                 }

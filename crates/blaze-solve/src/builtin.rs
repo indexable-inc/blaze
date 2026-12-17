@@ -183,9 +183,9 @@ pub(crate) fn require_lang<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, l: Lang)
 /// `args` with `self_ty` in place of `args[0]`, as a `Tuple` term to keep in a scratch field.
 pub(crate) fn pack_args<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, args: List, self_ty: Ty) -> Result<Ty, Stop> {
     let mut v = cx.list_small(args)?;
-    let Some(first) = v.first_mut() else { return Err(malformed()) };
+    let Some(first) = v.as_mut_slice().first_mut() else { return Err(malformed()) };
     *first = self_ty;
-    let l = cx.mk_list(&v)?;
+    let l = cx.mk_list(v.as_slice())?;
     cx.mk(TyKind::Tuple(l))
 }
 
@@ -767,7 +767,7 @@ pub(crate) fn open_assumption<T: Tys, F: Facts>(
 /// A signature's inputs (tupled) and output.
 fn split_sig<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, io: List) -> Result<Callable, Stop> {
     let output = io.len.checked_sub(1).ok_or_else(malformed)?;
-    let inputs = cx.mk_list(&cx.list_range_small(io, 0, output)?)?;
+    let inputs = cx.mk_list(cx.list_range_small(io, 0, output)?.as_slice())?;
     let tupled = cx.mk(TyKind::Tuple(inputs))?;
     Ok(Callable::Sig(tupled, cx.arg(io, output)))
 }
@@ -875,7 +875,7 @@ fn assemble_unsize<T: Tys, F: Facts>(
                     return Ok(());
                 }
                 // `ExistentialTraitRef::erase_self_ty`.
-                let rest = cx.mk_list(&cx.list_range_small(l, 1, l.len)?)?;
+                let rest = cx.mk_list(cx.list_range_small(l, 1, l.len)?.as_slice())?;
                 let b = cx.mk(TyKind::Tuple(rest))?;
                 cx.push_candidate(out, Cand { b, d, n: 1, ..row(Rule::UnsizeUpcast, BuiltinSource::TraitUpcasting) })?;
             }
@@ -1075,7 +1075,7 @@ fn step_from_union<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &Cand) -> 
     } else {
         core::slice::from_ref(&src_ty)
     };
-    let heads = if src.len() > 1 { union_heads(cx.tys, &dst, cx.alloc) } else { None };
+    let heads = if src.len() > 1 { union_heads(cx.tys, dst.as_slice(), cx.alloc) } else { None };
     for &sm in src {
         let mut candidates = dst.as_slice();
         if let Some(index) = &heads {
@@ -1152,7 +1152,7 @@ fn step_sizedness<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &Cand, meta
         // impl {Meta,}Sized for Record / Union where every field/member: {Meta,}Sized.
         TyKind::Record(_, _, l) | TyKind::Union(l) => {
             let elems = cx.list_small(l)?;
-            add_constituent_goals(cx, cand.d, &elems)?;
+            add_constituent_goals(cx, cand.d, elems.as_slice())?;
             return Ok(Step::Done(Certainty::Yes));
         }
         // impl {Meta,}Sized for Adt<..> where its tail field: {Meta,}Sized (the reference's
@@ -1241,7 +1241,7 @@ fn step_copy_clone<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &Cand) -> 
         // An async coroutine is immovable: never `Copy` or `Clone`.
         TyKind::Coroutine(..) => return Ok(Step::No),
         TyKind::Tuple(l) | TyKind::Record(_, _, l) | TyKind::Union(l) => {
-            with alloc = cx.alloc { tys.0.extend_from_slice(&cx.list_small(l)?) }
+            with alloc = cx.alloc { tys.0.extend_from_slice(cx.list_small(l)?.as_slice()) }
         }
         // A pattern type is `Copy`/`Clone` as its base (core's `niche_types` derives both over
         // one; no impl in core).
@@ -1816,10 +1816,10 @@ pub(crate) fn replace_projections<T: Tys, F: Facts>(
             // the snapshot so an overflow cannot leave a probe open.
             let pl = if depth != 0 && (start..pl.len).any(|i| tys.flags(tys.list_get(pl, i)).has(Flags::HAS_BOUND)) {
                 let mut args = crate::assembly::SmallTys::from_list(tys, pl, alloc)?;
-                for arg in args.iter_mut().skip(crate::index(start)) {
+                for arg in args.as_mut_slice().iter_mut().skip(crate::index(start)) {
                     *arg = fold::land(tys, scratch, *arg, depth)?;
                 }
-                tys.mk_list(&args)?
+                tys.mk_list(args.as_slice())?
             } else {
                 pl
             };
@@ -2016,10 +2016,10 @@ fn step_struct_unsize<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &Cand) 
     let mut new_a = cx.list_small(a_args)?;
     for (slot, &change) in (regions..a_args.len).zip(in_tail.0.iter()) {
         if change {
-            *new_a.get_mut(crate::index(slot)).ok_or_else(malformed)? = cx.arg(b_args, slot);
+            *new_a.as_mut_slice().get_mut(crate::index(slot)).ok_or_else(malformed)? = cx.arg(b_args, slot);
         }
     }
-    let new_a = cx.mk_list(&new_a)?;
+    let new_a = cx.mk_list(new_a.as_slice())?;
     let unsized_a = cx.mk(TyKind::Adt(def, new_a))?;
     if !cx.eq(unsized_a, cand.c)? {
         return Ok(Step::No);
@@ -2255,7 +2255,7 @@ goal <?f0 as Pointee>::Metadata == () => yes
         use crate::testing::world::{World, def_of};
 
         let file = parse_file(PRELUDE).expect("prelude parses");
-        let decls: std::vec::Vec<_> = file.decls.iter().map(|(line, decl)| (*line, decl)).collect();
+        let decls: alloc::vec::Vec<_> = file.decls.iter().map(|(line, decl)| (*line, decl)).collect();
         let world = World::build(&decls).expect("prelude world");
         let alloc = blaze_own::testing::heap().alloc();
         let mut tys = crate::testing::tys::TestTys::new();

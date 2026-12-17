@@ -2,9 +2,9 @@
 
 use blaze_own::Int as _;
 use core::fmt::{self, Debug, Write};
-use std::format;
-use std::string::String;
-use std::vec::Vec;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
 
 use blaze_own::{Alloc, DropWith, Vec as OwnVec};
 use blaze_own::testing::{TestArena, TestArenaOpts};

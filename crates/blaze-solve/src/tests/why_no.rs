@@ -7,9 +7,9 @@
 //! The Reference, "Send and Sync" / "Auto traits": an auto trait holds for a tuple, an ADT, a
 //! raw pointer (for a local auto trait) when it holds for each constituent.
 
-use std::format;
-use std::string::String;
-use std::vec::Vec;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
 
 use blaze_own::Alloc;
 

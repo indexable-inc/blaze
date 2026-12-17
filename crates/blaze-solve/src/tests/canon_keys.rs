@@ -17,10 +17,10 @@
 //! occurrence, printed. Two terms are equal up to renaming when the printings are equal.
 
 use blaze_own::Int as _;
-use std::boxed::Box;
-use std::format;
-use std::string::String;
-use std::vec::Vec;
+use alloc::boxed::Box;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
 
 use blaze_own::Vec as OwnVec;
 use blaze_sim::{Broken, Config, Tape, check, controls};
@@ -216,7 +216,7 @@ fn keys_case(tape: &Tape, plant: KeyPlant) -> Result<(), Broken<KeyBroken>> {
     }
     let mut order: Vec<usize> = (0..nvars).collect();
     tape.shuffle(&mut order, "b's variable order");
-    let mut b_vars = std::vec![Ty::NONE; nvars];
+    let mut b_vars = alloc::vec![Ty::NONE; nvars];
     for &v in &order {
         b_vars[v] = fresh(&mut tys)?;
     }

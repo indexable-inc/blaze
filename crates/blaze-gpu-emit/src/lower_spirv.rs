@@ -306,7 +306,7 @@ impl<'a> DropWith<Alloc<'a>> for SpirvModule {
 }
 
 /// Summary statistics returned by [`validate_spirv`] on a valid SPIR-V 1.6 binary.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, Debug, PartialEq, Eq))]
 pub struct SpirvStats {
     pub word_count: usize,
     pub function_count: usize,

@@ -8,9 +8,9 @@
 //! differently, cannot be decided (rustc's E0282 / E0283); a recursion past the limit is
 //! E0275.
 
-use std::format;
-use std::string::String;
-use std::vec::Vec;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
 
 use blaze_own::Alloc;
 

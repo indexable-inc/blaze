@@ -42,7 +42,7 @@ fn binding(resps: &mut Responses<'_>, to: u32) -> RespId {
 
 /// The impls left of `[TRUSTED_LEN_IMPL with resp_a, ITERATOR_IMPL with resp_b]` after the
 /// filter, with `spec` answering whether TRUSTED_LEN_IMPL specializes ITERATOR_IMPL.
-fn left(a_to: u32, b_to: u32, spec: bool) -> std::vec::Vec<Def> {
+fn left(a_to: u32, b_to: u32, spec: bool) -> alloc::vec::Vec<Def> {
     let alloc = blaze_own::testing::heap().alloc();
     let mut resps = Responses::new_in(alloc);
     let ra = binding(&mut resps, a_to);
@@ -68,7 +68,7 @@ fn left(a_to: u32, b_to: u32, spec: bool) -> std::vec::Vec<Def> {
 /// and the trait goal bails (the tempo E0283).
 #[test]
 fn an_equal_response_lets_the_specializing_impl_drop_the_general() {
-    assert_eq!(left(7, 7, true), std::vec![TRUSTED_LEN_IMPL], "equal responses: the specialized impl is dropped");
+    assert_eq!(left(7, 7, true), alloc::vec![TRUSTED_LEN_IMPL], "equal responses: the specialized impl is dropped");
 }
 
 /// The twin: the two responses bind the variable differently; under `NotAllowed` the
@@ -76,12 +76,12 @@ fn an_equal_response_lets_the_specializing_impl_drop_the_general() {
 /// the guess "the specializing impl applies"): both stay, and the merge bails.
 #[test]
 fn a_different_binding_response_keeps_both() {
-    assert_eq!(left(7, 9, true), std::vec![TRUSTED_LEN_IMPL, ITERATOR_IMPL], "different responses: nothing dropped under NotAllowed");
+    assert_eq!(left(7, 9, true), alloc::vec![TRUSTED_LEN_IMPL, ITERATOR_IMPL], "different responses: nothing dropped under NotAllowed");
 }
 
 /// The control: equal responses, but neither impl specializes the other: both stay (the
 /// relation, not the equality, is what drops one).
 #[test]
 fn control_equal_responses_without_the_relation_keep_both() {
-    assert_eq!(left(7, 7, false), std::vec![TRUSTED_LEN_IMPL, ITERATOR_IMPL], "no specialization: nothing dropped");
+    assert_eq!(left(7, 7, false), alloc::vec![TRUSTED_LEN_IMPL, ITERATOR_IMPL], "no specialization: nothing dropped");
 }

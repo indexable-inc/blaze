@@ -326,7 +326,7 @@ impl<C: crate::guarded::Release> DropWith<C> for CachedQuery {
 }
 
 /// One deterministic group partition emitted by Flecs 4.2 `group_by` queries.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, PartialEq, Eq, Debug))]
 pub struct QueryGroup {
     /// Group key entity (`Entity::NULL` for entities without a target for the `group_by` relation).
     pub group_key: Entity,

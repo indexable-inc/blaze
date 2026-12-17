@@ -8,7 +8,7 @@
 //! [`Layouts`](crate::Layouts) and ground table kept for every evaluation of the world.
 
 use blaze_ids::{ContentId, Hasher};
-use blaze_own::{DropWith, cap, format_in, replace_linear};
+use blaze_own::{DropWith, LenIdx, cap, format_in, replace_linear};
 use blaze_zir::body::form::{
     ExprId as LExprId, Field as LField, Param, SegKind, Segment, SelfKind, Shape, TypeId, TypeRef, Variant as LVariant,
 };
@@ -380,15 +380,15 @@ impl LitTable {
             pats: (cap::Vec::new(), cap::Vec::new()),
         };
         let put = |text: &mut String, s: &str| -> Result<Range, Skip> {
-            let start = u32::try_from(text.len()).map_err(|_| Skip::Open)?;
-            let len = u32::try_from(s.len()).map_err(|_| Skip::Open)?;
+            let start = u32::from_usize(text.len()).ok_or(Skip::Open)?;
+            let len = u32::from_usize(s.len()).ok_or(Skip::Open)?;
             let end = start.checked_add(len).ok_or(Skip::Open)?;
             text.push_str(s);
             Ok(Range { start, end })
         };
         for (i, e) in body.exprs.iter().enumerate() {
             if let blaze_typeck::Expr::Lit(_) = e {
-                let id = ExprId(u32::try_from(i).map_err(|_| Skip::Open)?);
+                let id = ExprId(u32::from_usize(i).ok_or(Skip::Open)?);
                 let source = if body.source_exprs.is_empty() { id } else { *body.source_exprs.get(i).ok_or(Skip::Open)? };
                 let range = view.expr_range(source).map_err(|e| Skip::Convert(Refused::Bad(e)))?;
                 let s = view.text_at(range).map_err(|e| Skip::Convert(Refused::Text(e)))?;
@@ -399,7 +399,7 @@ impl LitTable {
         }
         for (i, p) in body.pats.iter().enumerate() {
             if let blaze_typeck::Pat::Lit(_) | blaze_typeck::Pat::NegLit(_) = p {
-                let id = PatId(u32::try_from(i).map_err(|_| Skip::Open)?);
+                let id = PatId(u32::from_usize(i).ok_or(Skip::Open)?);
                 let source = if body.source_pats.is_empty() { id } else { *body.source_pats.get(i).ok_or(Skip::Open)? };
                 let range = view.pat_range(source).map_err(|e| Skip::Convert(Refused::Bad(e)))?;
                 let s = view.text_at(range).map_err(|e| Skip::Convert(Refused::Text(e)))?;
@@ -842,7 +842,7 @@ impl World {
     }
 
     fn strukt_typed(&mut self, name: &str, tys: &[(&str, PTy)]) -> Result<ItemKey, Skip> {
-        let len = u32::try_from(tys.len()).map_err(|_| Skip::Signature("too many fields"))?;
+        let len = u32::from_usize(tys.len()).ok_or(Skip::Signature("too many fields"))?;
         let k = self.fx.strukt(name, 0, tys);
         for &(n, _) in tys {
             self.name_text_known(n);
@@ -890,10 +890,10 @@ impl World {
         &mut self, name: &str, repr: Option<IntRepr>, variants: &[(&str, T)],
     ) -> Result<ItemKey, Skip> {
         // Fx also uses u32 list coordinates. Bound both dimensions before handing it the rows.
-        u32::try_from(variants.len()).map_err(|_| Skip::Signature("too many variants"))?;
+        u32::from_usize(variants.len()).ok_or(Skip::Signature("too many variants"))?;
         let mut count = 0u32;
         for (_, ts) in variants {
-            let len = u32::try_from(ts.len()).map_err(|_| Skip::Signature("too many variant fields"))?;
+            let len = u32::from_usize(ts.len()).ok_or(Skip::Signature("too many variant fields"))?;
             count = count.checked_add(len).ok_or(Skip::Signature("too many enum fields"))?;
         }
         let mut shaped = scratch_vec(heap());
@@ -1137,7 +1137,7 @@ impl World {
             // an expansion (a signature expands nothing in place).
             let r = sig.item_relative(r.map_err(bad)?).ok_or(Skip::Signature("a discriminant made by a macro expansion"))?;
             let dk = self.declare_anon(disc_ty);
-            with alloc = heap() { self.tables.discs.push(((k, u32::try_from(i).map_err(|_| Skip::Open)?), dk)); }
+            with alloc = heap() { self.tables.discs.push(((k, u32::from_usize(i).ok_or(Skip::Open)?), dk)); }
             out.push((r, dk));
         }
         Ok(out)

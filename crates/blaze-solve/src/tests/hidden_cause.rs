@@ -6,9 +6,9 @@
 //! cause of a stall (tempo c0255wave87: seven bodies named a required trait fn's `+ Send`
 //! future, hiding their real cause).
 
-use std::format;
-use std::string::String;
-use std::vec::Vec;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
 
 use blaze_own::Alloc;
 

@@ -4,7 +4,7 @@
 
 use blaze_own::Int as _;
 use std::collections::HashMap;
-use std::vec::Vec;
+use alloc::vec::Vec;
 
 use blaze_own::{Alloc, Vec as OVec};
 
@@ -161,7 +161,7 @@ impl TestTys {
 
     /// Whether the variable `v` occurs in `t` (after resolving).
     fn occurs(&self, v: Var, t: Ty) -> bool {
-        let mut stack = std::vec![t];
+        let mut stack = alloc::vec![t];
         let mut seen = std::collections::HashSet::new();
         while let Some(x) = stack.pop() {
             let x = self.shallow_resolve(x);

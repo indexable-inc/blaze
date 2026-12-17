@@ -78,7 +78,7 @@ impl PtxTarget {
 }
 
 /// Options controlling direct PTX 8.4 / 8.7 emission.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, PartialEq, Eq))]
 pub struct PtxEmitOpts<'a> {
     /// Entry-point kernel name override (if `None`, uses the GPU AIR function's own name).
     pub entry_name: Option<&'a str>,

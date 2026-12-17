@@ -678,8 +678,8 @@ mod head_byte_tests {
         const B0: Def = Def(102);
         const B1: Def = Def(103);
 
-        let mut nodes = std::vec::Vec::new();
-        let mut lists = std::vec::Vec::new();
+        let mut nodes = alloc::vec::Vec::new();
+        let mut lists = alloc::vec::Vec::new();
         let uterm_idx = Ty(0);
         nodes.push(TyKind::Adt(UTERM, List::EMPTY));
         let b0_idx = Ty(1);
@@ -687,11 +687,11 @@ mod head_byte_tests {
         let b1_idx = Ty(2);
         nodes.push(TyKind::Adt(B1, List::EMPTY));
 
-        let build_portable_uint = |mut n: u32, nodes: &mut std::vec::Vec<TyKind>, lists: &mut std::vec::Vec<Ty>| -> Ty {
+        let build_portable_uint = |mut n: u32, nodes: &mut alloc::vec::Vec<TyKind>, lists: &mut alloc::vec::Vec<Ty>| -> Ty {
             if n == 0 {
                 return uterm_idx;
             }
-            let mut bits = std::vec::Vec::new();
+            let mut bits = alloc::vec::Vec::new();
             while n > 0 {
                 bits.push(n & 1);
                 n >>= 1;
@@ -708,7 +708,7 @@ mod head_byte_tests {
             cur
         };
 
-        let mut impl_args = std::vec::Vec::new();
+        let mut impl_args = alloc::vec::Vec::new();
         for n in 0..650u32 {
             let self_ty = build_portable_uint(n, &mut nodes, &mut lists);
             let start = u32::try_from(lists.len()).unwrap();
@@ -730,7 +730,7 @@ mod head_byte_tests {
         impl_args.push(List { start: ga_start, len: 1 });
 
         let portable = Portable { nodes: &nodes, lists: &lists };
-        let fps: std::vec::Vec<Fingerprint> = impl_args.iter().map(|&l| fingerprint_impl(portable, l)).collect();
+        let fps: alloc::vec::Vec<Fingerprint> = impl_args.iter().map(|&l| fingerprint_impl(portable, l)).collect();
         let alloc = blaze_own::testing::heap().alloc();
         let mut cols = blaze_own::Vec::new_in(alloc);
         let stride = columns_of(&fps, &mut cols);

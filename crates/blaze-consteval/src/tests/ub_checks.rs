@@ -71,7 +71,7 @@ fn an_unknown_intrinsic_is_named_in_every_root() {
     w.konst("E2", "u8", "g()");
     w.build();
     let item = w.key("an_intrinsic_not_in_the_table");
-    let want = std::format!("{:?}", Refusal::UnknownIntrinsic { item });
+    let want = alloc::format!("{:?}", Refusal::UnknownIntrinsic { item });
     assert_eq!(refusal(&mut w, "E1"), want, "the first root");
     assert_eq!(refusal(&mut w, "E2"), want, "the second root, from the kept code");
 }

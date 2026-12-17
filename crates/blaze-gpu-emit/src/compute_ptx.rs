@@ -39,7 +39,7 @@ const NEG_INF_F32_BITS: u32 = 0xFF80_0000;
 const NEG_FLT_MAX_F32_BITS: u32 = 0xFF7F_FFFF;
 
 /// Code-generation options for [`emit_compute_ptx`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, Debug, PartialEq, Eq))]
 pub struct ComputePtxOpts {
     /// Target NVIDIA SM architecture and PTX ISA version.
     pub target: PtxTarget,

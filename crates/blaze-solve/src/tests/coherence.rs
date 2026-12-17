@@ -1,8 +1,8 @@
 //! Only positive bounds on Self carry coherence through the supertrait graph.
 
-use std::format;
-use std::string::String;
-use std::vec::Vec;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
 
 use crate::coherence::{Orphan, is_coherent_or_intrinsic, orphan_check};
 use crate::error::{Limit, SolveError, Stop};

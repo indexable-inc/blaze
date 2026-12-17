@@ -117,18 +117,18 @@ fn retry(plant: Plant, rollover: bool) -> Retried {
     let first = answer(value_of_planted(&withheld, &mut layout, &mut codes, c, &mut ground, plant, alloc));
     let waits_after_first = codes.waits(mk);
     let (&key, &slot) = codes.table.by.iter()
-        .find(|&(_, &i)| codes.table.list[i as usize].item == mk)
+        .find(|&(_, &i)| codes.table.list[crate::host_index(i)].item == mk)
         .expect("mk was compiled before its missing ADT was reached");
     if rollover {
         // Age the pending slot without revisiting it. The next evaluation will
         // reuse its original generation number and must still recompile it.
-        assert_eq!(codes.table.list[slot as usize].compiled_in, 1);
+        assert_eq!(codes.table.list[crate::host_index(slot)].compiled_in, 1);
         codes.table.evaluation = u64::MAX;
     }
     let second = answer(value_of_planted(&w, &mut layout, &mut codes, c, &mut ground, plant, alloc));
     assert_eq!(codes.table.evaluation, if rollover { 1 } else { 2 });
     assert_eq!(codes.table.by.get(&key), Some(&slot), "call links keep the original mono key and code slot");
-    assert_eq!(codes.table.list[slot as usize].item, mk);
+    assert_eq!(codes.table.list[crate::host_index(slot)].item, mk);
     assert_eq!(codes.table.list.iter().filter(|code| code.item == mk).count(), 1);
     let waits_after_second = codes.waits(mk);
     let compiles = (codes.compiles(mk), codes.compiles(c), codes.compiles(one));

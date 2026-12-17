@@ -493,7 +493,7 @@ fn step_wf_in<T: Tys, F: Facts>(
         TyKind::Pat(base, ranges) => {
             // LenRefinedIdx uses symbolic u32 endpoints even when the base is usize.
             kids.push(base);
-            kids.extend_from_slice(&cx.list_small(ranges)?);
+            kids.extend_from_slice(cx.list_small(ranges)?.as_slice());
         }
         // wf.rs: "ty::Slice(subty) => self.require_sized(subty, SliceOrArrayElem)".
         TyKind::Slice(e) => {
@@ -546,15 +546,15 @@ fn step_wf_in<T: Tys, F: Facts>(
             for &p in adt.where_clauses {
                 preds.push(cx.import_pred(adt.portable, p, args)?);
             }
-            kids.extend_from_slice(&cx.list_small(args)?);
+            kids.extend_from_slice(cx.list_small(args)?.as_slice());
         }
         // wf.rs: "ty::FnDef(did, args) => { .. nominal_obligations(did, args) .. }": the fn's
         // where-clauses are not in `FnSigDef` (module doc); its arguments are checked.
-        TyKind::FnDef(_, args) => kids.extend_from_slice(&cx.list_small(args)?),
+        TyKind::FnDef(_, args) => kids.extend_from_slice(cx.list_small(args)?.as_slice()),
         // wf.rs: "ty::FnPtr(..) => {}", then its inputs and output are visited.
         TyKind::FnPtr(l, _) => {
             signature_width = crate::builtin::signature_width(cx, t, l)?;
-            kids.extend_from_slice(&cx.list_small(l)?);
+            kids.extend_from_slice(cx.list_small(l)?.as_slice());
         }
         // wf.rs: "ty::Closure(did, args) => { .. Only check the upvar types for WF, not the
         // rest of the types (#93611) .. }".
@@ -579,9 +579,9 @@ fn step_wf_in<T: Tys, F: Facts>(
                 let existential = cx.tys.kind(cx.arg(l, i));
                 if let TyKind::ExTrait(d, a) = existential {
                     preds.push(Pred::DynCompatible(d));
-                    kids.extend_from_slice(&cx.list_small(a)?);
+                    kids.extend_from_slice(cx.list_small(a)?.as_slice());
                 } else if let TyKind::ExProj(_, a, term) = existential {
-                    kids.extend_from_slice(&cx.list_small(a)?);
+                    kids.extend_from_slice(cx.list_small(a)?.as_slice());
                     kids.push(term);
                 } else if !matches!(existential, TyKind::ExAuto(_)) {
                     return Err(malformed());
@@ -596,7 +596,7 @@ fn step_wf_in<T: Tys, F: Facts>(
         TyKind::Alias(_, AliasKind::Projection, d, args) => {
             let (tr, parent, assoc) = crate::alias::checked_projection(cx, d, AliasKind::Projection, args)?;
             let all = cx.list_small(args)?;
-            let trait_args = cx.mk_list(all.get(..crate::index(parent)).ok_or_else(malformed)?)?;
+            let trait_args = cx.mk_list(all.as_slice().get(..crate::index(parent)).ok_or_else(malformed)?)?;
             preds.push(Pred::Trait { trait_: tr, args: trait_args, polarity: Polarity::Positive });
             let td = cx.trait_def(tr)?;
             let at = crate::alias::checked_member(tr, d, assoc, td)?;
@@ -609,16 +609,16 @@ fn step_wf_in<T: Tys, F: Facts>(
                     preds.push(p);
                 }
             }
-            kids.extend_from_slice(&all);
+            kids.extend_from_slice(all.as_slice());
         }
         // wf.rs: an unevaluated const is `ConstEvaluatable`, then its arguments.
         TyKind::Alias(_, AliasKind::Const, _, args) => {
             preds.push(Pred::ConstEvaluatable(t));
-            kids.extend_from_slice(&cx.list_small(args)?);
+            kids.extend_from_slice(cx.list_small(args)?.as_slice());
         }
         // Inherent, free and opaque aliases: their arguments (module doc).
         TyKind::Alias(_, AliasKind::Inherent | AliasKind::Free | AliasKind::Opaque, _, args) => {
-            kids.extend_from_slice(&cx.list_small(args)?);
+            kids.extend_from_slice(cx.list_small(args)?.as_slice());
         }
         TyKind::Bound(..) | TyKind::Canonical(_) | TyKind::ExTrait(..) | TyKind::ExProj(..) => return Err(malformed()),
     }

@@ -14,7 +14,8 @@ use super::{
 use crate::numeric::{u32_to_f32, u32_to_usize, usize_to_u32_sat};
 
 /// Dense typed handle to a node inside a [`ComputeGraph`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, Debug, PartialEq, Eq, Hash))]
+#[derive(PartialOrd, Ord)]
 #[repr(transparent)]
 pub struct ComputeNodeId(pub u32);
 
@@ -196,7 +197,7 @@ impl ComputeOp {
 }
 
 /// One node in a [`ComputeGraph`]: operation, result shape, scalar type, and numeric contract.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, Debug, PartialEq, Eq, Hash))]
 pub struct ComputeNode {
     pub op: ComputeOp,
     pub shape: Shape,
@@ -1189,7 +1190,8 @@ const MAX_LOOPLET_DEPTH: usize = 64;
 const MAX_LOOPLET_VISITS: usize = 65_536;
 
 /// Dense typed handle to a [`LoopletNode`] inside a [`LoopletProgram`].
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, PartialEq, Eq, Hash))]
+#[derive(PartialOrd, Ord)]
 #[repr(transparent)]
 pub struct LoopletId(pub u32);
 
@@ -1350,7 +1352,7 @@ impl LoopletKind {
 }
 
 /// One interval-bounded looplet node `[lo, hi)` in a [`LoopletProgram`].
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, PartialEq, Eq, Hash))]
 pub struct LoopletNode {
     pub lo: u32,
     pub hi: u32,
@@ -1377,7 +1379,8 @@ impl LoopletNode {
 }
 
 /// Algebraic simplification and co-iteration counters recorded by [`LoopletProgram`].
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, PartialEq, Eq))]
+#[derive(Default)]
 pub struct LoopletSimplifyStats {
     /// Count of known products folded to signed zero.
     pub zero_collapses: u32,

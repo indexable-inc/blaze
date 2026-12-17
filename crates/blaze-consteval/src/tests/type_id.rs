@@ -57,7 +57,6 @@ fn type_id_is_the_one_hash_in_a_constant() {
     let swapped = eval_int(&mut w, "SWAPPED").expect("evaluates");
     assert_ne!(swapped, pair, "`(u32, u8)` is another type than `(u8, u32)`");
     assert_ne!(u8_, u32_);
-    std::println!("type_id::<u8>() = {u8_:#034x}, type_id::<(u8, u32)>() = {pair:#034x}");
 }
 
 /// The reflection family's names and shapes (library/core/src/intrinsics/reflection.rs,
@@ -100,7 +99,7 @@ fn field_and_variant_names_come_from_the_world() {
         w.build();
         w
     };
-    let text = |w: &mut World, name: &str| -> std::vec::Vec<u8> {
+    let text = |w: &mut World, name: &str| -> alloc::vec::Vec<u8> {
         let r = w.eval(name).unwrap_or_else(|e| panic!("`{name}`: {:?}", e.refusal));
         r.data.allocs[1].bytes.as_slice().to_vec()
     };

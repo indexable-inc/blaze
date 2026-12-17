@@ -22,9 +22,9 @@ mod why_maybe;
 mod why_no;
 
 use blaze_own::Int as _;
-use std::format;
-use std::string::String;
-use std::vec::Vec;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
 
 use blaze_own::Alloc;
 use blaze_sim::{Broke, Config, Tape};
@@ -123,7 +123,7 @@ fn prefilter_case(t: &Tape) -> Result<(), Broke> {
     let mut cols = blaze_own::Vec::new_in(alloc);
     let stride = prefilter::columns_of(&fps, &mut cols);
     let off = t.index(32, "alignment");
-    let mut buf: Vec<u8> = std::vec![0xAA; off];
+    let mut buf: Vec<u8> = alloc::vec![0xAA; off];
     buf.extend_from_slice(&cols);
     let c = Columns { bytes: &buf[off..], stride, len: len.truncate_to::<u32>() };
     let want = truth(&g, c);
@@ -173,7 +173,7 @@ fn old_params_reached(
             len: len.truncate_to::<u32>(),
         }));
     }
-    let mut reach = std::vec![false; top + 1];
+    let mut reach = alloc::vec![false; top + 1];
     for t in roots {
         reach[crate::index(t.0)] = true;
     }
@@ -262,9 +262,9 @@ fn params_reached_case(t: &Tape, plant: Plant) -> Result<(), Broke> {
         let which = |k: TyKind| {
             if let TyKind::Param(x) | TyKind::ConstParam(x) = k { Some(x) } else { None }
         };
-        let mut expected = std::vec![false; 8];
+        let mut expected = alloc::vec![false; 8];
         let old = old_params_reached(p, &roots, which, &mut expected);
-        let mut actual = std::vec![false; 8];
+        let mut actual = alloc::vec![false; 8];
         let alloc = blaze_own::testing::heap().alloc();
         let mut scratch = Scratch::new_in(alloc);
         let (scratch_alloc, _, work) = scratch.params_buffers();

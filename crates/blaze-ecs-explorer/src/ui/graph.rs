@@ -15,11 +15,11 @@ use blaze_own::cap::{String as CapString, Vec as CapVec};
 use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard};
 
 /// Client-side ECS component linking a UI entity to its server entity slot.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, Debug, PartialEq, Eq))]
 pub struct RemoteSlot(pub u32);
 
 /// Force-directed relational graph node stored inside [`World`].
-#[derive(Clone, Copy, Debug)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, Debug))]
 pub struct GraphNode {
     pub x: f32,
     pub y: f32,
@@ -35,7 +35,7 @@ pub struct GraphNode {
 pub const MAX_NODE_RADIUS: f32 = 1.0e6;
 
 /// Live spatial transform & velocity mirrored from the server's `Transform`/`Velocity` components.
-#[derive(Clone, Copy, Debug)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, Debug))]
 pub struct SpatialBody {
     pub x: f32,
     pub y: f32,
@@ -59,7 +59,7 @@ pub enum GraphMode {
 
 /// Snapshot metadata for one synced node (kept beside `World` for label lookup). Zero stored
 /// allocator bytes: `name_start..name_end` indexes into `ExplorerApp::entry_names`.
-#[derive(Clone, Copy)]
+#[cfg_attr(not(blaze), derive(Clone, Copy))]
 pub struct NodeEntry {
     pub entity: Entity,
     pub slot: u32,

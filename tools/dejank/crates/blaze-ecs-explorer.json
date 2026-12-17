@@ -1,5 +1,7 @@
 {
   "crate": "blaze-ecs-explorer",
+  "edition_2026_11_ready": true,
+  "edition_2026_11_blockers": [],
   "status": "clean",
   "wave": 4,
   "last_pr": 4098,
@@ -64,9 +66,10 @@
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "H193 gives blaze-ecs-explorer sole ownership of explorer.rs (sans-IO HTTP API and embedded HTML) and ui/** (relational UI, icons, logo and WebGPU graph layout). Both modules use public blaze-ecs APIs."
+    "notes": "H193 gives blaze-ecs-explorer sole ownership of explorer.rs (sans-IO HTTP API and embedded HTML) and ui/** (relational UI, icons, logo and WebGPU graph layout). Both modules use public blaze-ecs APIs. H464 edition readiness is true by static inspection."
   },
   "conclusions": [
+    "H464 static review. Kept explicit derives for Stage-0 and typed map insertion and tree removal results. Reviewed #4296 explorer, graph, icon and UI callers, allocator arguments and teardown with no mismatch found. edition_2026_11_ready = true.",
     "The explorer module and crate root expose the HTTP handlers, ExplorerResponse and EXPLORER_HTML.",
     "blaze-ecs-wasm imports ExplorerApp from blaze_ecs_explorer::ui and MAX_NODE_RADIUS from blaze_ecs_explorer::ui::graph.",
     "Ten tests moved with the API, including HTTP framing, generation checks, reflection and WebGPU buffer coverage. Two more tests moved with ui/graph.rs.",

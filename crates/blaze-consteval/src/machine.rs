@@ -16,12 +16,13 @@ use blaze_build::vtable::{VtableKey, VtableRef, vtable_key};
 use blaze_build::{Instance, InstanceKey, instance_key};
 use blaze_hash::{HashMap, HashSet, IndexSet};
 use blaze_ids::{ContentId, Hasher};
-use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, Vec, cap};
+use blaze_own::{Alloc, AllocFailure, DropWith, LenIdx, LinearGuard, Vec, cap};
 use blaze_ty::unified::{ConstValId, ConstValRef};
 use blaze_typeck::{AdtKind, BinOp, FloatTy, IntTy, ItemKey, List, Mutbl, Name, PNode, PTy, PTys, PortableTys, UintTy, UnOp};
 
 pub use code::Codes;
 use code::{Code, CodeTable, EnumFacts, Meta, Num, Op, Reg, StrKind, TyInfo, Valid};
+pub(crate) use portable::type_list;
 
 // The rules on bits live in `arith` (rule 30); `code`, `late` and the tests reach them here.
 pub(crate) use crate::arith::{Plant, int_binop, int_info, mask, sext};
@@ -130,6 +131,12 @@ pub(crate) fn scratch_vec<'a, T: 'a>(alloc: Alloc<'a>) -> LinearGuard<cap::Vec<T
 #[inline(always)]
 const fn malformed<'a>(what: &'static str) -> Stop<'a> {
     Stop::Refused(Refusal::Malformed { what })
+}
+
+// TryFromIntError has no payload. Keep the failed width and its use in
+// the diagnostic, even when the target width depends on the host.
+fn malformed_integer<'a>(what: &'static str) -> impl FnOnce(core::num::TryFromIntError) -> Stop<'a> {
+    move |_| malformed(what)
 }
 
 #[inline(always)]
@@ -1207,7 +1214,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
     fn const_vtable(&mut self, concrete: PTy, object: PTy) -> R<'a, ConstVtable> {
         let (principal, args, predicates) = self.vtable_predicate(object)?;
         let mut args_buf = scratch_vec::<PTy>(self.alloc);
-        with alloc = self.alloc { args_buf.try_extend_from_slice(self.ground.view().list(args).map_err(|_| malformed("a trait object's arguments past the ground table"))?)?; }
+        with alloc = self.alloc { args_buf.try_extend_from_slice(type_list(self.ground.view(), args).ok_or(malformed("a trait object's arguments past the ground table"))?)?; }
         let shape = self.world.code_id(principal);
         let table = vtable_key(concrete, principal, &args_buf, shape, self.ground, self.alloc)
             .map_err(|_| malformed("a vtable's types past the ground table"))?;
@@ -1223,7 +1230,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             shape.id(&table.0).update(&predicates.len.to_le_bytes());
             let mut types = scratch_vec(self.alloc);
             let view = self.ground.view();
-            for &bound in view.list(predicates).map_err(|_| malformed("a trait object's predicates past the ground table"))? {
+            for &bound in type_list(view, predicates).ok_or(malformed("a trait object's predicates past the ground table"))? {
                 let node = self.node(bound)?;
                 let (args, term) = if let PNode::ExTrait(item, args) = node {
                     shape.update(b"T").update(&item.0.to_le_bytes());
@@ -1238,7 +1245,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                     return Err(malformed("an invalid vtable predicate"));
                 };
                 shape.update(&args.len.to_le_bytes());
-                with alloc = self.alloc { types.try_extend_from_slice(view.list(args).map_err(|_| malformed("a predicate's arguments past the ground table"))?)?; }
+                with alloc = self.alloc { types.try_extend_from_slice(type_list(view, args).ok_or(malformed("a predicate's arguments past the ground table"))?)?; }
                 if let Some(term) = term {
                     with alloc = self.alloc { types.try_push(term)?; }
                 }
@@ -1272,7 +1279,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             }
         }
         let need = host_index(base.checked_add(c.regs).ok_or(malformed("register count overflow"))?);
-        let locals = u32::try_from(self.work.locals.len()).map_err(|_| malformed("local base overflow"))?;
+        let locals = u32::from_usize(self.work.locals.len()).ok_or(malformed("local base overflow"))?;
         let slots = locals.checked_add(c.slots).ok_or(malformed("local count overflow"))?;
         with alloc = self.work.mem.storage() {
             if self.work.regs.len() < need {
@@ -1458,30 +1465,31 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
 
     /// Runs one operation of frame `f`, returning a register-sized `Flow`.
     fn step<A: Allocator + Copy>(&mut self, code: &Code<A>, codes: &CodeTable<A>, f: Frame, op: Op) -> Flow {
-        let pool = &codes.pool;
-        macro_rules! try_step {
-            ($e:expr) => {
-                match $e {
-                    Ok(v) => v,
-                    Err(e) => return self.fail(e.into()),
-                }
-            };
+        match self.try_step(code, codes, f, op) {
+            Ok(flow) => flow,
+            Err(stop) => self.fail(stop),
         }
+    }
+
+    // Keep the large Stop inside step so its caller only receives Flow.
+    #[inline(always)]
+    fn try_step<A: Allocator + Copy>(&mut self, code: &Code<A>, codes: &CodeTable<A>, f: Frame, op: Op) -> R<'a, Flow> {
+        let pool = &codes.pool;
         let b = f.base;
         match op {
             Op::Imm { dst, value } => {
-                let v = try_step!(Val::immediate(pool.const_val(value)));
-                try_step!(self.set(b, dst, Out::val(v)));
+                let v = Val::immediate(pool.const_val(value))?;
+                self.set(b, dst, Out::val(v))?;
             }
             Op::Str { dst, value, kind } => {
                 let ConstValRef::Bytes { bytes, .. } = pool.const_val(value) else {
-                    return self.fail(malformed("a string without pooled bytes"));
+                    return Err(malformed("a string without pooled bytes"));
                 };
                 let cache_key = (u64::from(f.code) << 32) | u64::from(f.pc);
                 let id = match self.work.strs.get(&cache_key) {
                     Some(&id) => id,
                     None => {
-                        let id = try_step!(self.work.mem.literal(bytes));
+                        let id = self.work.mem.literal(bytes)?;
                         self.work.strs.insert(cache_key, id);
                         id
                     }
@@ -1492,107 +1500,107 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                     StrKind::Thin => Out::Ptr(p),
                     StrKind::Mem => Out::Mem(p),
                 };
-                try_step!(self.set(b, dst, out));
+                self.set(b, dst, out)?;
             }
             Op::Move { dst, src } => {
-                let v = try_step!(self.reg_out(b, src));
-                try_step!(self.set(b, dst, v));
+                let v = self.reg_out(b, src)?;
+                self.set(b, dst, v)?;
             }
             Op::Local { dst, slot, ty } => {
-                let i = host_index(try_step!(f.locals.checked_add(slot).ok_or(malformed("local index overflow"))));
-                let local = try_step!(self.work.locals.get_mut(i).ok_or(malformed("a local past its frame")));
+                let i = host_index(f.locals.checked_add(slot).ok_or(malformed("local index overflow"))?);
+                let local = self.work.locals.get_mut(i).ok_or(malformed("a local past its frame"))?;
                 let id = match *local {
                     Some(id) => id,
                     None => {
-                        let t = try_step!(code_row(&code.tys, ty, "invalid code row in tys"));
-                        let id = try_step!(self.work.mem.allocate(t.size, t.align, true, Origin::Local));
+                        let t = code_row(&code.tys, ty, "invalid code row in tys")?;
+                        let id = self.work.mem.allocate(t.size, t.align, true, Origin::Local)?;
                         *local = Some(id);
                         id
                     }
                 };
-                try_step!(self.set(b, dst, Out::Place(Place::of(Pointer { alloc: id, offset: 0 }))));
+                self.set(b, dst, Out::Place(Place::of(Pointer { alloc: id, offset: 0 })))?;
             }
             Op::Const { dst, k, ty } => {
-                let (item, args, key) = try_step!(code_row(&code.consts, k, "invalid code row in consts"));
-                let pl = try_step!(self.const_place(item, args, key));
-                try_step!(self.set(b, dst, Out::Temporary(pl, ty)));
+                let (item, args, key) = code_row(&code.consts, k, "invalid code row in consts")?;
+                let pl = self.const_place(item, args, key)?;
+                self.set(b, dst, Out::Temporary(pl, ty))?;
             }
             Op::Static { dst, k } => {
-                let (item, mutable, ty) = try_step!(code_row(&code.statics, k, "invalid code row in statics"));
-                let id = try_step!(self.static_alloc(item, mutable, StaticLayout::Declared(ty)));
-                try_step!(self.set(b, dst, Out::Place(Place::of(Pointer { alloc: id, offset: 0 }))));
+                let (item, mutable, ty) = code_row(&code.statics, k, "invalid code row in statics")?;
+                let id = self.static_alloc(item, mutable, StaticLayout::Declared(ty))?;
+                self.set(b, dst, Out::Place(Place::of(Pointer { alloc: id, offset: 0 })))?;
             }
             Op::Load { dst, src, ty } => {
-                let out = match try_step!(self.reg_out(b, src)) {
+                let out = match self.reg_out(b, src)? {
                     Out::Place(_) | Out::Temporary(..) | Out::Indirect(..) => {
-                        let pl = try_step!(self.place(b, src));
-                        let info = try_step!(code_row(&code.tys, ty, "invalid code row in tys"));
-                        let value = if matches!(try_step!(self.reg_out(b, src)), Out::Indirect(..)) {
-                            try_step!(self.checked_typed_load(pl, info))
+                        let pl = self.place(b, src)?;
+                        let info = code_row(&code.tys, ty, "invalid code row in tys")?;
+                        let value = if matches!(self.reg_out(b, src)?, Out::Indirect(..)) {
+                            self.checked_typed_load(pl, info)?
                         } else {
-                            try_step!(self.load_i(pl, info))
+                            self.load_i(pl, info)?
                         };
                         if info.repr != Repr::Zst && self.work.frames.len() == 1
                             && matches!(f.pc.checked_add(1).and_then(|pc| code.ops.get(host_index(pc))), Some(&Op::Ret { src: r }) if r == dst)
                         {
-                            let ptr = try_step!(pl.ptr());
-                            self.result_align = try_step!(self.place_align_log2(ptr));
+                            let ptr = pl.ptr()?;
+                            self.result_align = self.place_align_log2(ptr)?;
                         }
                         Out::val(value)
                     }
                     other @ (Out::Zst | Out::Int(_) | Out::Int128(_) | Out::Ptr(_) | Out::Pair(_) | Out::Mem(_)) => other,
                 };
-                try_step!(self.set(b, dst, out));
+                self.set(b, dst, out)?;
             }
             Op::Spill { dst, src, ty } => {
-                let pl = match try_step!(self.reg_out(b, src)) {
+                let pl = match self.reg_out(b, src)? {
                     out @ (Out::Place(_) | Out::Temporary(..) | Out::Indirect(..)) => {
-                        try_step!(self.set(b, dst, out));
-                        return Flow::Next;
+                        self.set(b, dst, out)?;
+                        return Ok(Flow::Next);
                     }
                     Out::Mem(p) => Place::of(p),
                     other @ (Out::Zst | Out::Int(_) | Out::Int128(_) | Out::Ptr(_) | Out::Pair(_)) => {
-                        let v = try_step!(other.to_val().ok_or(malformed("a place where a value was asked")));
-                        let t = try_step!(code_row(&code.tys, ty, "invalid code row in tys"));
-                        let pl = Place::of(try_step!(self.temp_i(t)));
-                        try_step!(self.store_i(pl, t, v));
+                        let v = other.to_val().ok_or(malformed("a place where a value was asked"))?;
+                        let t = code_row(&code.tys, ty, "invalid code row in tys")?;
+                        let pl = Place::of(self.temp_i(t)?);
+                        self.store_i(pl, t, v)?;
                         pl
                     }
                 };
-                let info = try_step!(code_row(&code.tys, ty, "invalid code row in tys"));
-                try_step!(self.set(b, dst, Out::Temporary(pl, info.ty)));
+                let info = code_row(&code.tys, ty, "invalid code row in tys")?;
+                self.set(b, dst, Out::Temporary(pl, info.ty))?;
             }
             Op::Deref { dst, src, align } => {
-                let v = try_step!(self.val(b, src));
-                let pl = try_step!(self.deref(v));
-                let (_, concrete) = try_step!(self.dynamic_layout(pl));
-                try_step!(self.set(b, dst, Out::Indirect(pl, align.max(concrete), pl.offset_align())));
+                let v = self.val(b, src)?;
+                let pl = self.deref(v)?;
+                let (_, concrete) = self.dynamic_layout(pl)?;
+                self.set(b, dst, Out::Indirect(pl, align.max(concrete), pl.offset_align()))?;
             }
             Op::Borrow { dst, src, meta, pointee, align, kind } => {
-                let mut pl = try_step!(self.projected_place(b, src));
+                let mut pl = self.projected_place(b, src)?;
                 match meta {
                     Meta::Keep => {}
                     Meta::Drop => pl.drop_meta(),
                     Meta::Need => {
                         if !pl.has_meta() {
-                            return self.fail(malformed("an unsized place with no metadata"));
+                            return Err(malformed("an unsized place with no metadata"));
                         }
                     }
                 }
-                let size = try_step!(self.reference_access(pl, pointee, align));
-                let v = try_step!(self.borrow(&mut pl));
+                let size = self.reference_access(pl, pointee, align)?;
+                let v = self.borrow(&mut pl)?;
                 match kind {
                     code::BorrowKind::Mutable => {
                         if size != 0 {
-                            try_step!(self.require_writable(pl, size));
+                            self.require_writable(pl, size)?;
                         }
                     }
                     code::BorrowKind::SharedBinding => {}
                     code::BorrowKind::Shared => {
                         if pl.alloc != NO_ALLOC {
-                            if let Out::Temporary(_, root) = try_step!(self.reg_out(b, src)) {
-                                let has_cells = try_step!(self.interior_mut(root));
-                                let a = try_step!(self.work.mem.get_mut(AllocId(pl.alloc)));
+                            if let Out::Temporary(_, root) = self.reg_out(b, src)? {
+                                let has_cells = self.interior_mut(root)?;
+                                let a = self.work.mem.get_mut(AllocId(pl.alloc))?;
                                 if has_cells {
                                     a.shared_root = Some(root);
                                 } else {
@@ -1602,262 +1610,262 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                         }
                     }
                 }
-                try_step!(self.set(b, dst, Out::val(v)));
+                self.set(b, dst, Out::val(v))?;
             }
             Op::RawBorrow { dst, src } => {
-                let mut pl = try_step!(self.projected_place(b, src));
-                let v = try_step!(self.borrow(&mut pl));
-                try_step!(self.set(b, dst, Out::val(v)));
+                let mut pl = self.projected_place(b, src)?;
+                let v = self.borrow(&mut pl)?;
+                self.set(b, dst, Out::val(v))?;
             }
             Op::Unsize { dst, src, n } => {
-                let p = try_step!(try_step!(self.val(b, src)).pointer_word());
-                try_step!(self.set(b, dst, Out::Pair(Pair::of(p, Scalar::Int(u128::from(n))))));
+                let p = self.val(b, src)?.pointer_word()?;
+                self.set(b, dst, Out::Pair(Pair::of(p, Scalar::Int(u128::from(n)))))?;
             }
             Op::UnsizeWide { dst, src, k } => {
-                let n = try_step!(code_row(&code.u64s, k, "invalid code row in u64s"));
-                let p = try_step!(try_step!(self.val(b, src)).pointer_word());
-                try_step!(self.set(b, dst, Out::Pair(Pair::of(p, Scalar::Int(u128::from(n))))));
+                let n = code_row(&code.u64s, k, "invalid code row in u64s")?;
+                let p = self.val(b, src)?.pointer_word()?;
+                self.set(b, dst, Out::Pair(Pair::of(p, Scalar::Int(u128::from(n)))))?;
             }
             Op::UnsizeDyn { dst, src, k } => {
                 let Some(&named) = code.vtables.get(host_index(k)) else {
-                    return self.fail(malformed("a trait-object vtable index past the code's table"));
+                    return Err(malformed("a trait-object vtable index past the code's table"));
                 };
-                let p = try_step!(try_step!(self.val(b, src)).pointer_word());
-                let vt = try_step!(self.vtable_ptr(named));
-                try_step!(self.set(b, dst, Out::Pair(Pair::of(p, Scalar::Ptr(vt)))));
+                let p = self.val(b, src)?.pointer_word()?;
+                let vt = self.vtable_ptr(named)?;
+                self.set(b, dst, Out::Pair(Pair::of(p, Scalar::Ptr(vt))))?;
             }
             Op::UnsizeDynUpcast { dst, src, k } => {
                 let index = host_index(k);
                 let Some(&(from, to)) = code.dyn_upcasts.get(index) else {
-                    return self.fail(malformed("a trait-object upcast index past the code's table"));
+                    return Err(malformed("a trait-object upcast index past the code's table"));
                 };
-                let Val::Pair(pair) = try_step!(self.val(b, src)) else {
-                    return self.fail(malformed("a trait-object upcast of a value that is not a wide pointer"));
+                let Val::Pair(pair) = self.val(b, src)? else {
+                    return Err(malformed("a trait-object upcast of a value that is not a wide pointer"));
                 };
-                let old = try_step!(self.dyn_vtable(from, pair.second()));
+                let old = self.dyn_vtable(from, pair.second())?;
                 if from == to {
-                    try_step!(self.set(b, dst, Out::Pair(pair)));
+                    self.set(b, dst, Out::Pair(pair))?;
                 } else {
-                    let named = try_step!(self.const_vtable(old.concrete, to));
-                    let vt = try_step!(self.vtable_ptr(named));
-                    try_step!(self.set(b, dst, Out::Pair(Pair::of(pair.first(), Scalar::Ptr(vt)))));
+                    let named = self.const_vtable(old.concrete, to)?;
+                    let vt = self.vtable_ptr(named)?;
+                    self.set(b, dst, Out::Pair(Pair::of(pair.first(), Scalar::Ptr(vt))))?;
                 }
             }
             Op::FnPtr { dst, k } => {
-                let named = try_step!(code_row(&code.fns, k, "invalid code row in fns"));
-                let p = try_step!(self.fn_ptr(named));
-                try_step!(self.set(b, dst, Out::Ptr(p)));
+                let named = code_row(&code.fns, k, "invalid code row in fns")?;
+                let p = self.fn_ptr(named)?;
+                self.set(b, dst, Out::Ptr(p))?;
             }
             Op::Unary { dst, src, op, num } => {
-                let v = try_step!(self.val(b, src));
-                let r = try_step!(self.unary(op, num, v));
-                try_step!(self.set(b, dst, Out::val(r)));
+                let v = self.val(b, src)?;
+                let r = self.unary(op, num, v)?;
+                self.set(b, dst, Out::val(r))?;
             }
             Op::Binary { dst, l, r, op, num, rnum } => {
-                if let (Out::Int(a), Out::Int(bv)) = (try_step!(self.reg_out(b, l)), try_step!(self.reg_out(b, r))) {
+                if let (Out::Int(a), Out::Int(bv)) = (self.reg_out(b, l)?, self.reg_out(b, r)?) {
                     if let Some(res) = self.binary_u64_fast(op, num, rnum, a, bv) {
-                        try_step!(self.set(b, dst, Out::Int(res)));
-                        return Flow::Next;
+                        self.set(b, dst, Out::Int(res))?;
+                        return Ok(Flow::Next);
                     }
                 }
-                let (lv, rv) = (try_step!(self.val(b, l)), try_step!(self.val(b, r)));
-                let v = try_step!(self.binary(op, num, rnum, lv, rv));
-                try_step!(self.set(b, dst, Out::val(v)));
+                let (lv, rv) = (self.val(b, l)?, self.val(b, r)?);
+                let v = self.binary(op, num, rnum, lv, rv)?;
+                self.set(b, dst, Out::val(v))?;
             }
             Op::Cast { dst, src, k } => {
-                let (from, to) = try_step!(code_row(&code.casts, k, "invalid code row in casts"));
-                let v = try_step!(self.val(b, src));
-                let r = try_step!(self.cast(v, from, to));
-                try_step!(self.set(b, dst, Out::val(r)));
+                let (from, to) = code_row(&code.casts, k, "invalid code row in casts")?;
+                let v = self.val(b, src)?;
+                let r = self.cast(v, from, to)?;
+                self.set(b, dst, Out::val(r))?;
             }
             Op::Discr { dst, src, k } => {
-                let d = try_step!(code_row(&code.discr_ops, k, "invalid code row in discr_ops"));
-                let pl = match try_step!(self.reg_out(b, src)) {
-                    Out::Place(_) | Out::Temporary(..) | Out::Indirect(..) => try_step!(self.place(b, src)),
+                let d = code_row(&code.discr_ops, k, "invalid code row in discr_ops")?;
+                let pl = match self.reg_out(b, src)? {
+                    Out::Place(_) | Out::Temporary(..) | Out::Indirect(..) => self.place(b, src)?,
                     Out::Mem(p) => Place::of(p),
                     other @ (Out::Zst | Out::Int(_) | Out::Int128(_) | Out::Ptr(_) | Out::Pair(_)) => {
-                        let v = try_step!(other.to_val().ok_or(malformed("a place where a value was asked")));
-                        let t = try_step!(code_row(&code.tys, d.ty, "invalid code row in tys"));
-                        let pl = Place::of(try_step!(self.temp_i(t)));
-                        try_step!(self.store_i(pl, t, v));
+                        let v = other.to_val().ok_or(malformed("a place where a value was asked"))?;
+                        let t = code_row(&code.tys, d.ty, "invalid code row in tys")?;
+                        let pl = Place::of(self.temp_i(t)?);
+                        self.store_i(pl, t, v)?;
                         pl
                     }
                 };
-                let facts = try_step!(code.enums.get(host_index(d.e)).ok_or(malformed("an enum past its code")));
-                let variant = try_step!(self.variant_of(pl, facts, &code.discrs));
-                let discr = try_step!(facts.discriminant(variant, &code.discrs));
-                try_step!(self.set(b, dst, Out::val(Val::int(mask(u128::from_ne_bytes(discr.to_ne_bytes()), d.bits)))));
+                let facts = code.enums.get(host_index(d.e)).ok_or(malformed("an enum past its code"))?;
+                let variant = self.variant_of(pl, facts, &code.discrs)?;
+                let discr = facts.discriminant(variant, &code.discrs)?;
+                self.set(b, dst, Out::val(Val::int(mask(u128::from_ne_bytes(discr.to_ne_bytes()), d.bits))))?;
             }
             Op::Field { dst, src, off, tail } => {
-                let pl = try_step!(self.projected_place(b, src));
-                let next = try_step!(self.field_place(pl, u64::from(off), tail));
-                try_step!(self.project(b, dst, src, next));
+                let pl = self.projected_place(b, src)?;
+                let next = self.field_place(pl, u64::from(off), tail)?;
+                self.project(b, dst, src, next)?;
             }
             Op::FieldWide { dst, src, k, tail } => {
-                let pl = try_step!(self.projected_place(b, src));
-                let off = try_step!(code_row(&code.u64s, k, "invalid code row in u64s"));
-                let next = try_step!(self.field_place(pl, off, tail));
-                try_step!(self.project(b, dst, src, next));
+                let pl = self.projected_place(b, src)?;
+                let off = code_row(&code.u64s, k, "invalid code row in u64s")?;
+                let next = self.field_place(pl, off, tail)?;
+                self.project(b, dst, src, next)?;
             }
             Op::Index { dst, k } => {
-                let idx = try_step!(code_row(&code.indexes, k, "invalid code row in indexes"));
-                let i = try_step!(self.val(b, idx.index));
-                let pl = try_step!(self.projected_place(b, idx.base));
+                let idx = code_row(&code.indexes, k, "invalid code row in indexes")?;
+                let i = self.val(b, idx.index)?;
+                let pl = self.projected_place(b, idx.base)?;
                 let len = match idx.len {
                     Some(n) => n,
-                    None => try_step!(pl.len_meta().ok_or(malformed("a slice place with no length"))),
+                    None => pl.len_meta().ok_or(malformed("a slice place with no length"))?,
                 };
-                let Some(i) = i.as_int() else { return self.fail(Stop::Refused(Refusal::PointerAsInt)) };
-                let i = try_step!(u64::try_from(i).map_err(|_| malformed("an index wider than usize")));
+                let Some(i) = i.as_int() else { return Err(Stop::Refused(Refusal::PointerAsInt)) };
+                let i = u64::try_from(i).map_err(malformed_integer("an index wider than usize"))?;
                 if i >= len {
-                    return self.fail(Stop::Refused(Refusal::IndexOutOfBounds { index: i, len }));
+                    return Err(Stop::Refused(Refusal::IndexOutOfBounds { index: i, len }));
                 }
                 let Some(off) = idx.size.checked_mul(i) else {
-                    return self.fail(Stop::Refused(Refusal::OutOfBounds { offset: u64::MAX, size: 0, len }));
+                    return Err(Stop::Refused(Refusal::OutOfBounds { offset: u64::MAX, size: 0, len }));
                 };
-                let next = try_step!(self.place_offset(pl, off, None));
-                try_step!(self.project(b, dst, idx.base, next));
+                let next = self.place_offset(pl, off, None)?;
+                self.project(b, dst, idx.base, next)?;
             }
             Op::FromEnd { dst, src, k } => {
-                let s = try_step!(code_row(&code.slice_ops, k, "invalid code row in slice_ops"));
-                let pl = try_step!(self.projected_place(b, src));
-                let len = try_step!(pl.len_meta().ok_or(malformed("a slice place with no length")));
-                let i = try_step!(len.checked_sub(s.back).ok_or(malformed("a slice pattern's element past a slice its length test let through")));
-                let off = try_step!(s.size.checked_mul(i).ok_or(malformed("slice element offset overflow")));
-                let next = try_step!(self.place_offset(pl, off, None));
-                try_step!(self.project(b, dst, src, next));
+                let s = code_row(&code.slice_ops, k, "invalid code row in slice_ops")?;
+                let pl = self.projected_place(b, src)?;
+                let len = pl.len_meta().ok_or(malformed("a slice place with no length"))?;
+                let i = len.checked_sub(s.back).ok_or(malformed("a slice pattern's element past a slice its length test let through"))?;
+                let off = s.size.checked_mul(i).ok_or(malformed("slice element offset overflow"))?;
+                let next = self.place_offset(pl, off, None)?;
+                self.project(b, dst, src, next)?;
             }
             Op::Subslice { dst, src, k } => {
-                let s = try_step!(code_row(&code.slice_ops, k, "invalid code row in slice_ops"));
-                let pl = try_step!(self.projected_place(b, src));
-                let len = try_step!(pl.len_meta().ok_or(malformed("a slice place with no length")));
-                let left = try_step!(len.checked_sub(s.from).and_then(|n| n.checked_sub(s.back)).ok_or(malformed("a slice pattern's `..` past a slice its length test let through")));
-                let off = try_step!(s.size.checked_mul(s.from).ok_or(malformed("subslice offset overflow")));
-                let next = try_step!(self.place_offset(pl, off, Some(Scalar::Int(u128::from(left)))));
-                try_step!(self.project(b, dst, src, next));
+                let s = code_row(&code.slice_ops, k, "invalid code row in slice_ops")?;
+                let pl = self.projected_place(b, src)?;
+                let len = pl.len_meta().ok_or(malformed("a slice place with no length"))?;
+                let left = len.checked_sub(s.from).and_then(|n| n.checked_sub(s.back)).ok_or(malformed("a slice pattern's `..` past a slice its length test let through"))?;
+                let off = s.size.checked_mul(s.from).ok_or(malformed("subslice offset overflow"))?;
+                let next = self.place_offset(pl, off, Some(Scalar::Int(u128::from(left))))?;
+                self.project(b, dst, src, next)?;
             }
             Op::Build { dst, k } => {
-                let build = try_step!(code_row(&code.builds, k, "invalid code row in builds"));
-                let info = try_step!(code_row(&code.tys, build.ty, "invalid code row in tys"));
-                let p = try_step!(self.temp_i(info));
+                let build = code_row(&code.builds, k, "invalid code row in builds")?;
+                let info = code_row(&code.tys, build.ty, "invalid code row in tys")?;
+                let p = self.temp_i(info)?;
                 let fields = match build.value {
                     Some(id) => match pool.const_val(id) {
                         ConstValRef::Struct { fields, .. } | ConstValRef::Tuple { elems: fields, .. }
                         | ConstValRef::Array { elems: fields, .. } => Some(pool.const_list(fields)),
                         ConstValRef::Int { .. } | ConstValRef::Float { .. } | ConstValRef::Bool { .. }
                         | ConstValRef::Bytes { .. } | ConstValRef::FnItem { .. } | ConstValRef::Zst { .. } => {
-                            return self.fail(malformed("a pooled build without fields"));
+                            return Err(malformed("a pooled build without fields"));
                         }
                     },
                     None => None,
                 };
-                try_step!(self.charge_steps(u64::from(build.parts.1)));
-                for part in try_step!(code_rows(&code.parts, build.parts)) {
-                    let field = try_step!(code_row(&code.tys, part.ty, "invalid code row in tys"));
+                self.charge_steps(u64::from(build.parts.1))?;
+                for part in code_rows(&code.parts, build.parts)? {
+                    let field = code_row(&code.tys, part.ty, "invalid code row in tys")?;
                     let v = match fields {
                         Some(ids) if !matches!(field.repr, Repr::Mem(_)) => {
-                            let raw = try_step!(ids.get(host_index(part.src)).ok_or(malformed("a field past its pooled value")));
-                            try_step!(Val::immediate(pool.const_val(ConstValId::from_raw(raw))))
+                            let raw = ids.get(host_index(part.src)).ok_or(malformed("a field past its pooled value"))?;
+                            Val::immediate(pool.const_val(ConstValId::from_raw(raw)))?
                         }
-                        Some(_) | None => try_step!(self.val(b, part.src)),
+                        Some(_) | None => self.val(b, part.src)?,
                     };
-                    try_step!(self.store_i(Place::of(p.at(part.off)), field, v));
+                    self.store_i(Place::of(p.at(part.off)), field, v)?;
                 }
                 if let Some(w) = build.tag {
-                    try_step!(self.work.mem.write(p.at(w.offset), w.size, Scalar::Int(w.value)));
+                    self.work.mem.write(p.at(w.offset), w.size, Scalar::Int(w.value))?;
                 }
-                try_step!(self.set(b, dst, Out::Mem(p)));
+                self.set(b, dst, Out::Mem(p))?;
             }
             Op::Update { dst, base, k } => {
-                let build = try_step!(code_row(&code.builds, k, "invalid code row in builds"));
-                let pl = try_step!(self.place(b, base));
-                let info = try_step!(code_row(&code.tys, build.ty, "invalid code row in tys"));
-                let v0 = try_step!(self.load_i(pl, info));
+                let build = code_row(&code.builds, k, "invalid code row in builds")?;
+                let pl = self.place(b, base)?;
+                let info = code_row(&code.tys, build.ty, "invalid code row in tys")?;
+                let v0 = self.load_i(pl, info)?;
                 if let Val::Mem(p) = v0 {
-                    try_step!(self.charge_steps(u64::from(build.parts.1)));
-                    for part in try_step!(code_rows(&code.parts, build.parts)) {
-                        let field = try_step!(code_row(&code.tys, part.ty, "invalid code row in tys"));
-                        let v = try_step!(self.val(b, part.src));
-                        try_step!(self.store_i(Place::of(p.at(part.off)), field, v));
+                    self.charge_steps(u64::from(build.parts.1))?;
+                    for part in code_rows(&code.parts, build.parts)? {
+                        let field = code_row(&code.tys, part.ty, "invalid code row in tys")?;
+                        let v = self.val(b, part.src)?;
+                        self.store_i(Place::of(p.at(part.off)), field, v)?;
                     }
                 }
-                try_step!(self.set(b, dst, Out::val(v0)));
+                self.set(b, dst, Out::val(v0))?;
             }
             Op::Repeat { dst, src, k } => {
-                let rep = try_step!(code_row(&code.repeats, k, "invalid code row in repeats"));
-                let v = try_step!(self.val(b, src));
+                let rep = code_row(&code.repeats, k, "invalid code row in repeats")?;
+                let v = self.val(b, src)?;
                 // The memory bound first: an array too large to hold is refused as that before
                 // any of its `n` stores is counted (rule 18: each bound names its own cause).
-                let info = try_step!(code_row(&code.tys, rep.ty, "invalid code row in tys"));
-                let p = try_step!(self.temp_i(info));
-                try_step!(self.charge_steps(rep.n));
-                let el = try_step!(code_row(&code.tys, rep.elem, "invalid code row in tys"));
+                let info = code_row(&code.tys, rep.ty, "invalid code row in tys")?;
+                let p = self.temp_i(info)?;
+                self.charge_steps(rep.n)?;
+                let el = code_row(&code.tys, rep.elem, "invalid code row in tys")?;
                 // Prove the stride product once before any element write.
                 if el.size.checked_mul(rep.n) != Some(info.size) {
-                    return self.fail(malformed("array repeat extent disagrees with layout"));
+                    return Err(malformed("array repeat extent disagrees with layout"));
                 }
                 for k in 0..rep.n {
-                    try_step!(self.store_i(Place::of(p.at(el.size * k)), el, v));
+                    self.store_i(Place::of(p.at(el.size * k)), el, v)?;
                 }
-                try_step!(self.set(b, dst, Out::Mem(p)));
+                self.set(b, dst, Out::Mem(p))?;
             }
             Op::Store { place, src, ty } => {
-                let pl = try_step!(self.place(b, place));
-                let v = try_step!(self.val(b, src));
-                let info = try_step!(code_row(&code.tys, ty, "invalid code row in tys"));
-                try_step!(self.store_i(pl, info, v));
+                let pl = self.place(b, place)?;
+                let v = self.val(b, src)?;
+                let info = code_row(&code.tys, ty, "invalid code row in tys")?;
+                self.store_i(pl, info, v)?;
             }
             Op::StoreOp { place, src, ty, op, num, rnum } => {
-                let pl = try_step!(self.place(b, place));
-                let r = try_step!(self.val(b, src));
-                let t = try_step!(code_row(&code.tys, ty, "invalid code row in tys"));
-                let l = try_step!(self.load_i(pl, t));
-                let v = try_step!(self.binary(op, num, rnum, l, r));
-                try_step!(self.store_i(pl, t, v));
+                let pl = self.place(b, place)?;
+                let r = self.val(b, src)?;
+                let t = code_row(&code.tys, ty, "invalid code row in tys")?;
+                let l = self.load_i(pl, t)?;
+                let v = self.binary(op, num, rnum, l, r)?;
+                self.store_i(pl, t, v)?;
             }
-            Op::Jump { to } => return Flow::Goto(to),
+            Op::Jump { to } => return Ok(Flow::Goto(to)),
             Op::Branch { cond, when, to } => {
-                if try_step!(self.bool_of(b, cond)) == when {
-                    return Flow::Goto(to);
+                if self.bool_of(b, cond)? == when {
+                    return Ok(Flow::Goto(to));
                 }
             }
-            Op::Call { .. } => return self.fail(malformed("a call run out of turn")),
+            Op::Call { .. } => return Err(malformed("a call run out of turn")),
             Op::Intrinsic { dst, k } => {
-                let call = try_step!(code.calls.get(host_index(k)).ok_or(malformed("call past its code table")));
-                try_step!(self.charge_steps(u64::from(call.regs.1)));
-                let i = try_step!(call.intrinsic.ok_or(malformed("an intrinsic call with no intrinsic")));
-                let arg_slice = try_step!(code_rows(&code.regs_of, call.regs));
+                let call = code.calls.get(host_index(k)).ok_or(malformed("call past its code table"))?;
+                self.charge_steps(u64::from(call.regs.1))?;
+                let i = call.intrinsic.ok_or(malformed("an intrinsic call with no intrinsic"))?;
+                let arg_slice = code_rows(&code.regs_of, call.regs)?;
                 let v = if arg_slice.len() <= 4 {
                     let mut buf = [(Val::Zst, PTy(0)); 4];
                     for (slot, &(r, t)) in buf.iter_mut().zip(arg_slice.iter()) {
-                        *slot = (try_step!(self.val(b, r)), t);
+                        *slot = (self.val(b, r)?, t);
                     }
-                    let args = try_step!(buf.get(..arg_slice.len()).ok_or(malformed("too many inline arguments")));
-                    try_step!(self.intrinsic(codes, i, call.args, call.ret, args))
+                    let args = buf.get(..arg_slice.len()).ok_or(malformed("too many inline arguments"))?;
+                    self.intrinsic(codes, i, call.args, call.ret, args)?
                 } else {
                     let mut vals = scratch_vec::<(Val, PTy)>(self.alloc);
                     for &(r, t) in arg_slice {
-                        with alloc = self.alloc { try_step!(vals.try_push((try_step!(self.val(b, r)), t))); }
+                        with alloc = self.alloc { vals.try_push((self.val(b, r)?, t))?; }
                     }
-                    try_step!(self.intrinsic(codes, i, call.args, call.ret, &vals))
+                    self.intrinsic(codes, i, call.args, call.ret, &vals)?
                 };
-                try_step!(self.set(b, dst, Out::val(v)));
+                self.set(b, dst, Out::val(v))?;
             }
             Op::Panic { k } => {
-                let call = try_step!(code.calls.get(host_index(k)).ok_or(malformed("call past its code table")));
-                try_step!(self.charge_steps(u64::from(call.regs.1)));
+                let call = code.calls.get(host_index(k)).ok_or(malformed("call past its code table"))?;
+                self.charge_steps(u64::from(call.regs.1))?;
                 let mut parts = Vec::new_in(self.alloc);
-                for &(r, t) in try_step!(code_rows(&code.regs_of, call.regs)) {
-                    let v = try_step!(self.val(b, r));
-                    try_step!(parts.try_push(try_step!(self.panic_part(v, t))));
+                for &(r, t) in code_rows(&code.regs_of, call.regs)? {
+                    let v = self.val(b, r)?;
+                    parts.try_push(self.panic_part(v, t)?)?;
                 }
-                return self.fail(Stop::Refused(Refusal::Panic { parts }));
+                return Err(Stop::Refused(Refusal::Panic { parts }));
             }
             Op::Ret { src } => {
-                let v = try_step!(self.reg_out(b, src));
+                let v = self.reg_out(b, src)?;
                 if !self.work.active.is_empty() {
-                    let count = try_step!(self.work.active.get_mut(&code.item).ok_or(malformed("missing active frame")));
-                    *count = try_step!(count.checked_sub(1).ok_or(malformed("empty active frame count")));
+                    let count = self.work.active.get_mut(&code.item).ok_or(malformed("missing active frame"))?;
+                    *count = count.checked_sub(1).ok_or(malformed("empty active frame count"))?;
                     if *count == 0 {
                         self.work.active.remove(&code.item);
                     }
@@ -1872,25 +1880,25 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                     None => match v.to_val() {
                         Some(val) => {
                             self.result = val;
-                            Flow::Done
+                            Ok(Flow::Done)
                         }
-                        None => self.fail(malformed("a body whose value is a place")),
+                        None => Err(malformed("a body whose value is a place")),
                     },
                     Some(c) => {
                         let at = c.base;
-                        try_step!(self.set(at, f.dst, v));
-                        Flow::Moved
+                        self.set(at, f.dst, v)?;
+                        Ok(Flow::Moved)
                     }
                 };
             }
-            Op::Mark { dst } => try_step!(self.set(b, dst, Out::Int(host_count(self.work.temps.len())))),
+            Op::Mark { dst } => self.set(b, dst, Out::Int(host_count(self.work.temps.len())))?,
             Op::Kill { mark } => {
                 // An expression statement's temporaries end with it (the Reference, "Temporary
                 // scopes"); no `let` extends them.
-                let Out::Int(n) = try_step!(self.reg_out(b, mark)) else {
-                    return self.fail(malformed("a statement mark that is not a count"));
+                let Out::Int(n) = self.reg_out(b, mark)? else {
+                    return Err(malformed("a statement mark that is not a count"));
                 };
-                let n = try_step!(usize::try_from(n).map_err(|_| malformed("temporary mark past usize")));
+                let n = usize::try_from(n).map_err(malformed_integer("temporary mark past usize"))?;
                 while self.work.temps.len() > n {
                     if let Some(id) = self.work.temps.pop() {
                         self.work.mem.kill(id);
@@ -1899,54 +1907,54 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             }
             Op::Nop => {}
             Op::IfVariant { place, k, fail } => {
-                let (e, variant) = try_step!(code_row(&code.if_variants, k, "invalid code row in if_variants"));
-                let pl = try_step!(self.place(b, place));
-                let facts = try_step!(code.enums.get(host_index(e)).ok_or(malformed("an enum past its code")));
-                if try_step!(self.variant_of(pl, facts, &code.discrs)) != variant {
-                    return Flow::Goto(fail);
+                let (e, variant) = code_row(&code.if_variants, k, "invalid code row in if_variants")?;
+                let pl = self.place(b, place)?;
+                let facts = code.enums.get(host_index(e)).ok_or(malformed("an enum past its code"))?;
+                if self.variant_of(pl, facts, &code.discrs)? != variant {
+                    return Ok(Flow::Goto(fail));
                 }
             }
             Op::IfSame { k, fail } => {
-                let s = try_step!(code_row(&code.if_sames, k, "invalid code row in if_sames"));
-                let (want, have) = (try_step!(self.val(b, s.a)), try_step!(self.val(b, s.b)));
+                let s = code_row(&code.if_sames, k, "invalid code row in if_sames")?;
+                let (want, have) = (self.val(b, s.a)?, self.val(b, s.b)?);
                 if s.konst && matches!(want, Val::Mem(_)) {
-                    return self.fail(unsupported("a constant pattern of an aggregate type"));
+                    return Err(unsupported("a constant pattern of an aggregate type"));
                 }
-                if !try_step!(self.same(want, have, s.ty)) {
-                    return Flow::Goto(fail);
+                if !self.same(want, have, s.ty)? {
+                    return Ok(Flow::Goto(fail));
                 }
             }
             Op::IfLen { place, k, fail } => {
-                let (len, at_least) = try_step!(code_row(&code.if_lens, k, "invalid code row in if_lens"));
-                let pl = try_step!(self.projected_place(b, place));
-                let have = try_step!(pl.len_meta().ok_or(malformed("a slice place with no length")));
+                let (len, at_least) = code_row(&code.if_lens, k, "invalid code row in if_lens")?;
+                let pl = self.projected_place(b, place)?;
+                let have = pl.len_meta().ok_or(malformed("a slice place with no length"))?;
                 if if at_least { have < len } else { have != len } {
-                    return Flow::Goto(fail);
+                    return Ok(Flow::Goto(fail));
                 }
             }
             Op::Copy { dst, src, ty } => {
-                let info = try_step!(code_row(&code.tys, ty, "invalid code row in tys"));
+                let info = code_row(&code.tys, ty, "invalid code row in tys")?;
                 let size = info.size;
-                let (d, s) = (try_step!(self.place(b, dst)), try_step!(self.place(b, src)));
-                if matches!(try_step!(self.reg_out(b, src)), Out::Indirect(..)) {
-                    try_step!(self.validate_read(s, info));
+                let (d, s) = (self.place(b, dst)?, self.place(b, src)?);
+                if matches!(self.reg_out(b, src)?, Out::Indirect(..)) {
+                    self.validate_read(s, info)?;
                 }
                 if size == 0 {
-                    try_step!(self.typed_access(s, 0, 0));
-                    try_step!(self.typed_access(d, 0, 0));
+                    self.typed_access(s, 0, 0)?;
+                    self.typed_access(d, 0, 0)?;
                 } else {
-                    let sp = try_step!(self.loaded_ptr(s));
-                    let dp = try_step!(self.writable_ptr(d, size));
-                    try_step!(self.work.mem.copy(sp, dp, size));
+                    let sp = self.loaded_ptr(s)?;
+                    let dp = self.writable_ptr(d, size)?;
+                    self.work.mem.copy(sp, dp, size)?;
                 }
             }
             Op::Late { k } => {
                 // A pending stop made this code incomplete when it was compiled
                 // (machine/late.rs): the next evaluation compiles it again before running it.
-                return self.fail(try_step!(code.lates.get(host_index(k)).ok_or(malformed("a stop past its code"))).stop());
+                return Err(code.lates.get(host_index(k)).ok_or(malformed("a stop past its code"))?.stop());
             }
         }
-        Flow::Next
+        Ok(Flow::Next)
     }
 
     /// A `const fn` call: the callee's code (compiled when first called), its frame, its
@@ -2114,22 +2122,15 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
     /// structural union `t`.
     fn field_ty(&mut self, t: PTy, variant: u32, field: u32) -> R<'a, PTy> {
         match self.node(t)? {
-            PNode::Tuple(l) | PNode::Record(_, l) => self
-                .ground
-                .view()
-                .list(l)
-                .ok()
-                .and_then(|l| usize::try_from(field).ok().and_then(|i| l.get(i).copied()))
+            PNode::Tuple(l) | PNode::Record(_, l) => type_list(self.ground.view(), l)
+                .and_then(|l| l.get(host_index(field)).copied())
                 .ok_or(malformed("a tuple field past its tuple")),
             PNode::Union(l) => {
                 if field != 0 {
                     return Err(malformed("a union variant field other than 0"));
                 }
-                self.ground
-                    .view()
-                    .list(l)
-                    .ok()
-                    .and_then(|l| usize::try_from(variant).ok().and_then(|i| l.get(i).copied()))
+                type_list(self.ground.view(), l)
+                    .and_then(|l| l.get(host_index(variant)).copied())
                     .ok_or(malformed("a union variant past its union"))
             }
             PNode::Adt(key, args) => {
@@ -2505,7 +2506,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
     /// and stays within `0..=len`, even before a static's bytes are loaded.
     fn place_offset(&mut self, pl: Place, off: u64, meta: Option<Scalar>) -> R<'a, Place> {
         if let Some(Scalar::Int(len)) = meta {
-            u64::try_from(len).map_err(|_| malformed("slice metadata wider than a word"))?;
+            u64::try_from(len).map_err(malformed_integer("slice metadata wider than a word"))?;
         }
         if off == 0 {
             let (meta_alloc, meta) = Place::encode_meta(meta);
@@ -2907,7 +2908,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 let Scalar::Int(n) = pair.second() else { return Ok(PanicPart::Other) };
                 let ptr = self.deref(Val::Pair(pair))?.ptr()?;
                 self.ensure_loaded(ptr.alloc)?;
-                let n = u64::try_from(n).map_err(|_| malformed("a panic string length wider than a word"))?;
+                let n = u64::try_from(n).map_err(malformed_integer("a panic string length wider than a word"))?;
                 let slice = self.work.mem.read_bytes(ptr, n)?;
                 let mut bytes = Vec::new_in(self.alloc);
                 bytes.try_extend_from_slice(slice)?;
@@ -2937,7 +2938,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
     fn intrinsic<A: Allocator + Copy>(&mut self, codes: &CodeTable<A>, i: Intrinsic, args: List, rt: PTy, vals: &[(Val, PTy)]) -> R<'a, Val> {
         use blaze_build::intrinsics::simd::SimdOp;
         let (t0, t1) = {
-            let list = self.ground.view().list(args).map_err(|_| malformed("arguments past the ground table"))?;
+            let list = type_list(self.ground.view(), args).ok_or(malformed("arguments past the ground table"))?;
             (list.first().copied(), list.get(1).copied())
         };
         let int = |k: usize| -> R<'a, u128> {
@@ -2979,7 +2980,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             }
             Intrinsic::VariantCount => {
                 let t = t0.ok_or(malformed("`variant_count` with no type"))?;
-                let n = match reflected_fields(self.ground.view().node(t).map_err(|_| malformed("`variant_count` type"))?) {
+                let n = match reflected_fields(self.ground.view().get(t).copied().ok_or(malformed("`variant_count` type"))?) {
                     ReflectedFields::Adt(key) => {
                         let adt = self.world.adt(key).ok_or(Stop::Refused(Refusal::Missing { what: "ADT definition", item: key }))?;
                         match adt.kind {
@@ -3062,7 +3063,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             Intrinsic::RotateLeft | Intrinsic::RotateRight => {
                 let (bits, _) = info(self, rt)?;
                 let (a, n) = (mask(int(0)?, bits), int(1)? % u128::from(bits));
-                let n = u32::try_from(n).map_err(|_| malformed("rotation count exceeds u32"))?;
+                let n = u32::try_from(n).map_err(malformed_integer("rotation count exceeds u32"))?;
                 let n = if i == Intrinsic::RotateLeft { n } else { (bits - n) % bits };
                 s(if n == 0 { a } else { mask((a << n) | (a >> (bits - n)), bits) })
             }
@@ -3107,7 +3108,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                     let delta = count.wrapping_mul(u128::from(size));
                     let advance = |base: u64| {
                         u64::try_from(mask(u128::from(base).wrapping_add(delta), ctbits))
-                            .map_err(|_| malformed("a wrapping pointer offset wider than a word"))
+                            .map_err(malformed_integer("a wrapping pointer offset wider than a word"))
                     };
                     return match pv {
                         Val::Ptr(p) => Ok(Val::Ptr(Pointer { offset: advance(p.offset)?, ..p })),
@@ -3285,8 +3286,8 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             // field)`, "The offset of a field inside a type": the one layout's field offset.
             Intrinsic::OffsetOf => {
                 let t = t0.ok_or(malformed("`offset_of` with no type"))?;
-                let variant = u32::try_from(int(0)?).map_err(|_| malformed("`offset_of` variant past `u32`"))?;
-                let field = u32::try_from(int(1)?).map_err(|_| malformed("`offset_of` field past `u32`"))?;
+                let variant = u32::try_from(int(0)?).map_err(malformed_integer("`offset_of` variant past `u32`"))?;
+                let field = u32::try_from(int(1)?).map_err(malformed_integer("`offset_of` field past `u32`"))?;
                 // The field's type first: a variant or field past `T`'s is refused by name.
                 self.field_ty(t, variant, field)?;
                 s(u128::from(self.field_offset(t, variant, field)?))
@@ -3302,7 +3303,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             Intrinsic::TypeIdVariantName => {
                 let tid = self.read_type_id(vals.first().ok_or(malformed("`type_id_variant_name` arguments"))?.0)?;
                 let ty = self.lookup_type_id_ty(tid)?;
-                let variant = u32::try_from(int(1)?).map_err(|_| malformed("`type_id_variant_name` variant past `u32`"))?;
+                let variant = u32::try_from(int(1)?).map_err(malformed_integer("`type_id_variant_name` variant past `u32`"))?;
                 self.variant_name_str(ty, variant)
             }
             // "Given a `TypeId` that represents a function pointer returns an
@@ -3354,7 +3355,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             Intrinsic::TypeIdFields => {
                 let tid = self.read_type_id(vals.first().ok_or(malformed("`type_id_fields` arguments"))?.0)?;
                 let ty = self.lookup_type_id_ty(tid)?;
-                let v_ix = usize::try_from(int(1)?).map_err(|_| malformed("`type_id_fields` variant index overflow"))?;
+                let v_ix = usize::try_from(int(1)?).map_err(malformed_integer("`type_id_fields` variant index overflow"))?;
                 let n: u32 = match reflected_fields(self.node(ty)?) {
                     ReflectedFields::Adt(k) => {
                         let adt = self
@@ -3386,8 +3387,8 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             Intrinsic::TypeIdFieldRepresentingType => {
                 let tid = self.read_type_id(vals.first().ok_or(malformed("`type_id_field_representing_type` arguments"))?.0)?;
                 let base = self.lookup_type_id_ty(tid)?;
-                let variant = u32::try_from(int(1)?).map_err(|_| malformed("`type_id_field_representing_type` variant overflow"))?;
-                let field = u32::try_from(int(2)?).map_err(|_| malformed("`type_id_field_representing_type` field overflow"))?;
+                let variant = u32::try_from(int(1)?).map_err(malformed_integer("`type_id_field_representing_type` variant overflow"))?;
+                let field = u32::try_from(int(2)?).map_err(malformed_integer("`type_id_field_representing_type` field overflow"))?;
                 let field_count = match reflected_fields(self.node(base)?) {
                     ReflectedFields::Adt(k) => {
                         let adt = self
@@ -3513,17 +3514,17 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 };
                 self.charge_steps(u64::from(predicates.len))?;
                 let mut bounds = scratch_vec(self.alloc);
-                with alloc = self.alloc { bounds.try_extend_from_slice(self.ground.view().list(predicates).map_err(|_| malformed("a trait object's predicates past the ground table"))?)?; }
+                with alloc = self.alloc { bounds.try_extend_from_slice(type_list(self.ground.view(), predicates).ok_or(malformed("a trait object's predicates past the ground table"))?)?; }
                 for &bound in bounds.iter() {
                     let node = self.node(bound)?;
                     if let PNode::ExProj { trait_, name, args, term } = node {
                         self.charge_steps(u64::from(args.len) + 1)?;
                         let mut full = scratch_vec(self.alloc);
                         with alloc = self.alloc { full.try_push(concrete)?; }
-                        with alloc = self.alloc { full.try_extend_from_slice(self.ground.view().list(args).map_err(|_| malformed("a projection's arguments past the ground table"))?)?; }
+                        with alloc = self.alloc { full.try_extend_from_slice(type_list(self.ground.view(), args).ok_or(malformed("a projection's arguments past the ground table"))?)?; }
                         // Ground the alias through the same fixed-point normalizer
                         // as a field type. One solver step may leave nested aliases.
-                        let len = u32::try_from(full.len()).map_err(|_| malformed("too many projection arguments"))?;
+                        let len = u32::from_usize(full.len()).ok_or(malformed("too many projection arguments"))?;
                         let mut nodes = scratch_vec(self.alloc);
                         let mut params = scratch_vec(self.alloc);
                         for i in 0..len {
@@ -3715,7 +3716,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 let (n, align) = if i == Intrinsic::RawEq {
                     self.size_align(t0.ok_or(malformed("`raw_eq` with no type"))?)?
                 } else {
-                    (u64::try_from(int(2)?).map_err(|_| malformed("a `usize` past 64 bits"))?, 0)
+                    (u64::try_from(int(2)?).map_err(malformed_integer("a `usize` past 64 bits"))?, 0)
                 };
                 let (left, right) = (self.deref(a)?, self.deref(b)?);
                 self.typed_access(left, n, align)?;
@@ -3758,8 +3759,8 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             Intrinsic::WriteBytes => {
                 let t = t0.ok_or(malformed("`write_bytes` with no type"))?;
                 let (dst, _) = *vals.first().ok_or(malformed("`write_bytes` arguments"))?;
-                let byte = u8::try_from(int(1)?).map_err(|_| malformed("write_bytes fill value exceeds u8"))?;
-                let count = u64::try_from(int(2)?).map_err(|_| malformed("`write_bytes` count past 64 bits"))?;
+                let byte = u8::try_from(int(1)?).map_err(malformed_integer("write_bytes fill value exceeds u8"))?;
+                let count = u64::try_from(int(2)?).map_err(malformed_integer("`write_bytes` count past 64 bits"))?;
                 let (size, align_log2) = self.size_align(t)?;
                 let total = size.checked_mul(count).ok_or(Stop::Refused(Refusal::OutOfBounds {
                     offset: u64::MAX,
@@ -3779,7 +3780,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 let t = t0.ok_or(malformed("`copy` / `copy_nonoverlapping` with no type"))?;
                 let (src, _) = *vals.first().ok_or(malformed("`copy` arguments"))?;
                 let (dst, _) = *vals.get(1).ok_or(malformed("`copy` arguments"))?;
-                let count = u64::try_from(int(2)?).map_err(|_| malformed("`copy` count past 64 bits"))?;
+                let count = u64::try_from(int(2)?).map_err(malformed_integer("`copy` count past 64 bits"))?;
                 let (size, align_log2) = self.size_align(t)?;
                 let total = size.checked_mul(count).ok_or(Stop::Refused(Refusal::OutOfBounds {
                     offset: u64::MAX,
@@ -3949,15 +3950,15 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 let closure = world.closure(owner, index).ok_or(Stop::Refused(Refusal::Missing {
                     what: "closure facts", item: owner,
                 }))?;
-                let Ok(PNode::FnPtr(sig, _)) = closure.types.node(closure.sig) else {
+                let Some(PNode::FnPtr(sig, _)) = closure.types.get(closure.sig).copied() else {
                     return Err(malformed("closure signature is not a function pointer"));
                 };
-                let Ok(PNode::Tuple(env)) = closure.types.node(closure.env) else {
+                let Some(PNode::Tuple(env)) = closure.types.get(closure.env).copied() else {
                     return Err(malformed("closure environment is not a tuple"));
                 };
-                let (&output, params) = closure.types.list(sig).ok().and_then(|s| s.split_last())
+                let (&output, params) = type_list(closure.types, sig).and_then(|s| s.split_last())
                     .ok_or(malformed("closure signature missing its output"))?;
-                let captures = closure.types.list(env).map_err(|_| malformed("invalid closure environment"))?;
+                let captures = type_list(closure.types, env).ok_or(malformed("invalid closure environment"))?;
                 (closure.types, params, output, captures)
             }
         };
@@ -3969,8 +3970,8 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
         let alloc = self.alloc;
         with alloc = alloc {
             // Interning a grounded type can move the list storage.
-            let substitutions = cap::Vec::try_from_slice(self.ground.view().list(args)
-                .map_err(|_| malformed("invalid function code hash substitutions"))?)?;
+            let substitutions = cap::Vec::try_from_slice(type_list(self.ground.view(), args)
+                .ok_or(malformed("invalid function code hash substitutions"))?)?;
             let substitutions = LinearGuard::new(substitutions, move |v| v.drop_with(alloc));
             let mut signature = scratch_vec(alloc);
             for &ty in params.iter().chain(captures).chain(core::iter::once(&output)) {
@@ -4040,7 +4041,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 }
                 PNode::Tuple(l) | PNode::Record(_, l) | PNode::Union(l) => {
                     reserve(host_index(l.len))?;
-                    with alloc = self.alloc { work.try_extend_from_slice(self.ground.view().list(l).map_err(|_| malformed("schema fields past the ground table"))?)?; }
+                    with alloc = self.alloc { work.try_extend_from_slice(type_list(self.ground.view(), l).ok_or(malformed("schema fields past the ground table"))?)?; }
                 }
                 PNode::Array(elem, _) | PNode::Slice(elem) | PNode::Pat(elem, _) | PNode::ConstValue { ty: elem, .. } => {
                     reserve(1)?;
@@ -4049,14 +4050,14 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 PNode::Adt(adt_key, args_list) => {
                     self.read_add(self.world.code_id(adt_key));
                     reserve(host_index(args_list.len))?;
-                    with alloc = self.alloc { work.try_extend_from_slice(self.ground.view().list(args_list).map_err(|_| malformed("schema arguments past the ground table"))?)?; }
+                    with alloc = self.alloc { work.try_extend_from_slice(type_list(self.ground.view(), args_list).ok_or(malformed("schema arguments past the ground table"))?)?; }
                     let world = self.world;
                     let adt = world.adt(adt_key)
                         .ok_or(Stop::Refused(Refusal::Missing { what: "ADT definition", item: adt_key }))?;
                     reserve(adt.variants.len())?;
                     let kind = adt.kind;
-                    let variant_count = u32::try_from(adt.variants.len())
-                        .map_err(|_| malformed("ADT variant count past u32"))?;
+                    let variant_count = u32::from_usize(adt.variants.len())
+                        .ok_or(malformed("ADT variant count past u32"))?;
                     let repr = self
                         .world
                         .repr(adt_key)
@@ -4120,7 +4121,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
         let tys = self.ground.view();
         // Every field and variant queries this table. Only move the headers,
         // keeping their offsets into the two payload columns intact.
-        adts.sort_unstable_by_key(|entry| (entry.adt, tys.list(entry.args).ok()));
+        adts.sort_unstable_by_key(|entry| (entry.adt, type_list(tys, entry.args)));
         let facts = ConstevalSchemaFacts {
             world: self.world,
             tys,
@@ -4183,8 +4184,8 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             .position(|v| v.name == Name::of("Some"))
             .or_else(|| adt.variants.iter().position(|v| v.fields.len == 1))
             .ok_or(malformed("`Option` without a `Some` variant"))?;
-        let none_v = u32::try_from(none_v).map_err(|_| malformed("variant index overflow"))?;
-        let some_v = u32::try_from(some_v).map_err(|_| malformed("variant index overflow"))?;
+        let none_v = u32::from_usize(none_v).ok_or(malformed("variant index overflow"))?;
+        let some_v = u32::from_usize(some_v).ok_or(malformed("variant index overflow"))?;
         Ok((none_v, some_v))
     }
 
@@ -4336,7 +4337,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             .ok_or(malformed("reflection fields past the ADT"))?;
         let index = fields.iter().position(|f| f.name == want)
             .ok_or(malformed("a core reflection struct without a field the evaluator fills"))?;
-        u32::try_from(index).map_err(|_| malformed("reflection field index overflow"))
+        u32::from_usize(index).ok_or(malformed("reflection field index overflow"))
     }
 
     /// The variant of the enum `t` written `name`, built with `payload` as its fields in order.
@@ -4347,11 +4348,11 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
         let adt = self.world.adt(key).ok_or(Stop::Refused(Refusal::Missing { what: "ADT definition", item: key }))?;
         let want = Name::of(name);
         let v_idx = adt.variants.iter().position(|v| v.name == want).ok_or(malformed("a core reflection enum without a variant the evaluator builds"))?;
-        let v_idx = u32::try_from(v_idx).map_err(|_| malformed("variant index overflow"))?;
+        let v_idx = u32::from_usize(v_idx).ok_or(malformed("variant index overflow"))?;
         let info = self.tyinfo(t)?;
         let p = self.temp_i(info)?;
         for (k, &val) in payload.iter().enumerate() {
-            let k = u32::try_from(k).map_err(|_| malformed("field index overflow"))?;
+            let k = u32::from_usize(k).ok_or(malformed("field index overflow"))?;
             let ft = self.field_ty(t, v_idx, k)?;
             let off = self.field_offset(t, v_idx, k)?;
             self.store(Place::of(p.at(off)), ft, val)?;
@@ -4374,7 +4375,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
         use blaze_typeck::Abi;
         self.charge_steps(u64::from(sig.len))?;
         let mut tys = scratch_vec::<PTy>(self.alloc);
-        let list = self.ground.view().list(sig).map_err(|_| malformed("a fn pointer's types past the ground table"))?;
+        let list = type_list(self.ground.view(), sig).ok_or(malformed("a fn pointer's types past the ground table"))?;
         with alloc = self.alloc { tys.try_extend_from_slice(list)?; }
         let (&output, inputs) = tys.split_last().ok_or(malformed("a fn pointer with no output type"))?;
         // `inputs: &'static [TypeId]`: one immutable allocation of the ids, each two
@@ -4480,7 +4481,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             .iter()
             .position(|v| v.name == want)
             .ok_or(malformed("`TypeKind` lacks the expected variant"))?;
-        let v_idx = u32::try_from(v_idx).map_err(|_| malformed("`TypeKind` variant overflow"))?;
+        let v_idx = u32::from_usize(v_idx).ok_or(malformed("`TypeKind` variant overflow"))?;
         let rt_info = self.tyinfo(rt)?;
         let p = self.temp_i(rt_info)?;
         let kp = p.at(kind_off);
@@ -4507,7 +4508,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
         let info = self.tyinfo(t)?;
         let p = self.temp_i(info)?;
         for (k, &(v, ft)) in parts.iter().enumerate() {
-            let field = u32::try_from(k).map_err(|_| malformed("tuple field index overflow"))?;
+            let field = u32::from_usize(k).ok_or(malformed("tuple field index overflow"))?;
             let off = self.field_offset(t, 0, field)?;
             self.store(Place::of(p.at(off)), ft, v)?;
         }
@@ -4519,13 +4520,13 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
         if let (Some(x), Some(y)) = (a.as_int(), b.as_int()) {
             return Ok(match self.node(t)? {
                 PNode::Float(FloatTy::F64) => {
-                    let x = u64::try_from(x).map_err(|_| malformed("f64 pattern operand wider than 64 bits"))?;
-                    let y = u64::try_from(y).map_err(|_| malformed("f64 pattern operand wider than 64 bits"))?;
+                    let x = u64::try_from(x).map_err(malformed_integer("f64 pattern operand wider than 64 bits"))?;
+                    let y = u64::try_from(y).map_err(malformed_integer("f64 pattern operand wider than 64 bits"))?;
                     f64::from_bits(x) == f64::from_bits(y)
                 }
                 PNode::Float(FloatTy::F32) => {
-                    let x = u32::try_from(x).map_err(|_| malformed("f32 pattern operand wider than 32 bits"))?;
-                    let y = u32::try_from(y).map_err(|_| malformed("f32 pattern operand wider than 32 bits"))?;
+                    let x = u32::try_from(x).map_err(malformed_integer("f32 pattern operand wider than 32 bits"))?;
+                    let y = u32::try_from(y).map_err(malformed_integer("f32 pattern operand wider than 32 bits"))?;
                     f32::from_bits(x) == f32::from_bits(y)
                 }
                 PNode::Float(f @ (FloatTy::F16 | FloatTy::F128)) => Format::of(f).compare(x, y) == Some(core::cmp::Ordering::Equal),
@@ -4554,7 +4555,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 let (pa, pb) = (self.deref(Val::Pair(p))?.ptr()?, self.deref(Val::Pair(q))?.ptr()?);
                 self.ensure_loaded(pa.alloc)?;
                 self.ensure_loaded(pb.alloc)?;
-                let len = u64::try_from(n).map_err(|_| malformed("pattern length past u64"))?;
+                let len = u64::try_from(n).map_err(malformed_integer("pattern length past u64"))?;
                 let left = self.work.mem.read_bytes(pa, len)?;
                 let right = self.work.mem.read_bytes(pb, len)?;
                 left == right
@@ -4675,7 +4676,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                             return Err(Stop::Refused(Refusal::Dangling));
                         }
                         let (at, _) = self.work.order.insert_full(target);
-                        DataTarget::Local(u32::try_from(at).map_err(|_| unsupported("constant allocation index past u32"))?)
+                        DataTarget::Local(u32::from_usize(at).ok_or(unsupported("constant allocation index past u32"))?)
                     }
                 };
                 relocs.push(DataReloc { offset: u32::try_from(off).map_err(|_| unsupported("a pointer past 4 GiB in a constant"))?, target });
@@ -4817,7 +4818,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                     }
                 }
                 PNode::Tuple(l) | PNode::Record(_, l) => {
-                    self.ground.view().list(l).map_err(|_| malformed("a list past the ground table"))?;
+                    type_list(self.ground.view(), l).ok_or(malformed("a list past the ground table"))?;
                     reserve(host_index(l.len))?;
                     for f in 0..l.len {
                         let (off, ft) = (self.field_offset(ty, 0, f)?, self.field_ty(ty, 0, f)?);
@@ -4855,7 +4856,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 }
                 PNode::Adt(key, _) => {
                     let adt = self.world.adt(key).ok_or(Stop::Refused(Refusal::Missing { what: "ADT definition", item: key }))?;
-                    let variants = u32::try_from(adt.variants.len()).map_err(|_| malformed("static variant count overflow"))?;
+                    let variants = u32::from_usize(adt.variants.len()).ok_or(malformed("static variant count overflow"))?;
                     // One laid-out variant (a struct, a union, an enum whose others are
                     // uninhabited): only its fields have offsets.
                     let (mut cx, l) = self.cx();
@@ -4980,7 +4981,7 @@ impl<W: ConstWorld> code_hash::FnCodeFacts for ConstevalSchemaFacts<'_, '_, '_, 
 impl<W: ConstWorld> ConstevalSchemaFacts<'_, '_, '_, W> {
     fn find_adt(&self, adt: ItemKey, args: &[PTy]) -> Result<&ResolvedSchemaAdt, blaze_build::schema_hash::SchemaHashError> {
         self.adts
-            .binary_search_by_key(&(adt, Some(args)), |entry| (entry.adt, self.tys.list(entry.args).ok()))
+            .binary_search_by_key(&(adt, Some(args)), |entry| (entry.adt, type_list(self.tys, entry.args)))
             .and_then(|i| self.adts.get(i).ok_or(i))
             .map_err(|_| blaze_build::schema_hash::SchemaHashError::FactsFailed {
                 what: "ADT metadata not resolved for schema hash",
@@ -5076,7 +5077,7 @@ enum Held {
 
 /// The little-endian word at `at` of `bytes` (a relocation's addend, a slice's length).
 fn word<'a>(bytes: &[u8], at: u64) -> R<'a, u64> {
-    let at = usize::try_from(at).map_err(|_| malformed("a word past its allocation"))?;
+    let at = usize::try_from(at).map_err(malformed_integer("a word past its allocation"))?;
     let w = bytes.get(at..).and_then(|rest| rest.get(..8))
         .ok_or(malformed("a word past its allocation"))?;
     Ok(u64::from_le_bytes(w.try_into().map_err(|_| malformed("an incomplete record word"))?))
@@ -5105,7 +5106,7 @@ mod validity {
         if !(1..=16).contains(&size) {
             return Err(malformed("a scalar range outside 1..=16 bytes"));
         }
-        u32::try_from(size * 8).map_err(|_| malformed("scalar width overflow"))
+        u32::try_from(size * 8).map_err(malformed_integer("scalar width overflow"))
     }
 
     fn check_range<'a>(s: Scalar, size: u64, range: layout::ValidRange) -> R<'a, ()> {
@@ -5255,8 +5256,8 @@ mod validity {
                                 if !known {
                                     continue;
                                 }
-                                let count = u32::try_from(adt.variants.len())
-                                    .map_err(|_| malformed("too many enum variants"))?;
+                                let count = u32::from_usize(adt.variants.len())
+                                    .ok_or(malformed("too many enum variants"))?;
                                 let (v, packed) = active_variant(self, base, ty, Some(key), count)?;
                                 if packed {
                                     continue;
@@ -5339,7 +5340,7 @@ mod validity {
                 // truncated miss reports fuel exhaustion before InvalidTag.
                 // The table length caps this prefix at MOST_PARTS host indices.
                 let available = usize::try_from(m.limits.steps.saturating_sub(m.steps).min(host_count(discrs.len())))
-                    .map_err(|_| malformed("discriminant prefix exceeds host capacity"))?;
+                    .map_err(malformed_integer("discriminant prefix exceeds host capacity"))?;
                 let prefix = discrs.get(..available).ok_or(malformed("invalid discriminant prefix"))?;
                 let mut comparisons = 0;
                 let v = m.decode_tag(pl, tag.at, tag.ptr_variant(), |bits| {
@@ -5716,8 +5717,8 @@ mod validity {
                                 (0, fields)
                             }
                             AdtKind::Enum => {
-                                let count = u32::try_from(adt.variants.len())
-                                    .map_err(|_| malformed("too many enum variants"))?;
+                                let count = u32::from_usize(adt.variants.len())
+                                    .ok_or(malformed("too many enum variants"))?;
                                 let (v, is_tbi) = active_variant(self, pl, ty, Some(key), count)?;
                                 let fields = self.variant_fields(ty, v)?;
                                 if is_tbi && fields > 0 {
@@ -5729,7 +5730,7 @@ mod validity {
                     }
                     PNode::Pat(base, ranges) => {
                         let view = self.ground.view();
-                        let values = view.list(ranges).map_err(|_| malformed("a pattern past the ground table"))?;
+                        let values = type_list(view, ranges).ok_or(malformed("a pattern past the ground table"))?;
                         let &[lo, hi] = values else { return Err(unsupported("validity of a pattern other than one range")) };
                         let (PNode::ConstValue { bits: start, .. }, PNode::ConstValue { bits: end, .. }) = (self.node(lo)?, self.node(hi)?) else {
                             return Err(unsupported("validity of a non-range pattern"));

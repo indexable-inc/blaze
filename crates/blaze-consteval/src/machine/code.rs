@@ -17,7 +17,7 @@ use core::cell::Cell;
 
 use blaze_hash::HashMap;
 use blaze_ids::ContentId;
-use blaze_own::{DropWith, Erased, LinearGuard, cap, replace_linear};
+use blaze_own::{DropWith, Erased, LenIdx, LinearGuard, cap, replace_linear};
 use blaze_ty::unified::{ConstValId, InternPool, MonoKeyId};
 use blaze_typeck::{
     AdjustKind, AdtKind, BinOp, Def, Expr, ExprId, FloatTy, ItemKey, Lit, List, Mutbl, Name, PNode, PTy, PTys, Pat, PatId,
@@ -25,7 +25,7 @@ use blaze_typeck::{
 };
 
 use super::late::Late;
-use super::portable::{Imports, ValueKind, intern_bits, intern_portable_args, intern_portable_ty, node, value_kind};
+use super::portable::{Imports, ValueKind, intern_bits, intern_portable_args, intern_portable_ty, list_range, node, type_list, value_kind};
 use super::{Machine, Mode, Need, NeedKind, R, Repr, Stop, Work, int_info, malformed, mask, scratch_vec, unsupported};
 use crate::error::Refusal;
 use crate::layout::{self, Layout};
@@ -937,12 +937,12 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
         if !typed.columns_valid() {
             return Err(malformed("checked body columns have different lengths"));
         }
-        let params = u32::try_from(typed.body.params.len()).map_err(|_| malformed("too many parameters"))?;
+        let params = u32::from_usize(typed.body.params.len()).ok_or(malformed("too many parameters"))?;
         let alloc = self.alloc;
         let addressed = with alloc = alloc { cap::Vec::try_from_elem(false, typed.body.pats.len()) }?;
         let mut addressed = LinearGuard::new(addressed, move |v| v.drop_with(alloc));
         // Grounding can move the table. Keep one snapshot across all restarts.
-        let args = self.ground.view().list(args).map_err(|_| malformed("arguments past the ground table"))?;
+        let args = type_list(self.ground.view(), args).ok_or(malformed("arguments past the ground table"))?;
         let args = with alloc = alloc { cap::Vec::try_from_slice(args) }?;
         let args = LinearGuard::new(args, move |v| v.drop_with(alloc));
         let code = loop {
@@ -1043,7 +1043,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             }
             None => {
                 // u32::MAX is the unlinked sentinel in Call::link.
-                let i = u32::try_from(codes.list.len()).map_err(|_| malformed("the code table is full"))?;
+                let i = u32::from_usize(codes.list.len()).ok_or(malformed("the code table is full"))?;
                 if i == u32::MAX {
                     return Err(malformed("the code table is full"));
                 }
@@ -1237,10 +1237,10 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
     /// An auto-only object is a valid reflection query but has no table.
     pub(super) fn object_principal(&self, t: PTy) -> R<'a, Option<(ItemKey, List, List)>> {
         let view = self.ground.view();
-        let PNode::Dynamic(l) = view.node(t).map_err(|_| malformed("a type past the ground table"))? else {
+        let PNode::Dynamic(l) = view.get(t).copied().ok_or(malformed("a type past the ground table"))? else {
             return Err(malformed("a trait object's principal asked of another type"));
         };
-        let preds = view.list(l).map_err(|_| malformed("a trait object's predicates past the ground table"))?;
+        let preds = type_list(view, l).ok_or(malformed("a trait object's predicates past the ground table"))?;
         let Some((&predicate, bounds)) = preds.split_first() else {
             return Err(unsupported("a trait object without a principal trait"));
         };
@@ -1316,14 +1316,14 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                     dst
                 } else if let (PNode::Dynamic(_), PNode::Dynamic(_)) = tails {
                     let src = self.as_value(cc, code, out, ty)?;
-                    let k = u32::try_from(code.dyn_upcasts.len()).map_err(|_| malformed("more trait-object upcasts than fit u32"))?;
+                    let k = u32::from_usize(code.dyn_upcasts.len()).ok_or(malformed("more trait-object upcasts than fit u32"))?;
                     with alloc = code.alloc.handle() { code.dyn_upcasts.try_push((from, to))?; }
                     let dst = self.reg(cc, Kind::V);
                     self.emit(code, cc, Op::UnsizeDynUpcast { dst, src, k });
                     dst
                 } else if matches!(tails.1, PNode::Dynamic(_)) {
                     let src = self.as_value(cc, code, out, ty)?;
-                    let k = u32::try_from(code.vtables.len()).map_err(|_| malformed("more trait-object vtables than fit u32"))?;
+                    let k = u32::from_usize(code.vtables.len()).ok_or(malformed("more trait-object vtables than fit u32"))?;
                     with alloc = code.alloc.handle() { code.vtables.try_push(self.const_vtable(from, to)?)?; }
                     let dst = self.reg(cc, Kind::V);
                     self.emit(code, cc, Op::UnsizeDyn { dst, src, k });
@@ -1337,8 +1337,8 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 break;
             } else if let (PNode::Pat(bs, ps), PNode::Pat(bt, pt)) = pair {
                 let view = self.ground.view();
-                let lps = view.list(ps).map_err(|_| malformed("a pattern type's ranges past the ground table"))?;
-                let lpt = view.list(pt).map_err(|_| malformed("a pattern type's ranges past the ground table"))?;
+                let lps = type_list(view, ps).ok_or(malformed("a pattern type's ranges past the ground table"))?;
+                let lpt = type_list(view, pt).ok_or(malformed("a pattern type's ranges past the ground table"))?;
                 if lps != lpt {
                     return Err(unsupported("an unsizing between two pattern types of different patterns"));
                 }
@@ -1418,7 +1418,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
         let PNode::FnDef(item, args) = self.node(ty)? else { return Err(malformed("a fn pointer made of a value that is not a fn item")) };
         let (item, args) = self.resolve(item, args)?;
         let key = self.instance(item, args)?;
-        let k = u32::try_from(code.fns.len()).map_err(|_| malformed("too many reified functions"))?;
+        let k = u32::from_usize(code.fns.len()).ok_or(malformed("too many reified functions"))?;
         with alloc = code.alloc.handle() { code.fns.try_push(ConstFn { key, instance: blaze_build::Instance { item, args } })?; }
         let dst = self.reg(cc, Kind::V);
         self.emit(code, cc, Op::FnPtr { dst, k });
@@ -1579,7 +1579,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             self.qualified_const_args(cc, path)?
         } else {
             let types = cc.typed.types;
-            let recorded = types.list(recorded).map_err(|_| malformed("a constant path's arguments past the record's types"))?;
+            let recorded = type_list(types, recorded).ok_or(malformed("a constant path's arguments past the record's types"))?;
             let no_ground = "a constant path's recorded arguments with no ground form (a hole `_`, an alias, an opaque type)";
             let mut all = scratch_vec::<PTy>(self.alloc);
             for &arg in recorded {
@@ -1724,8 +1724,8 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
         };
         let alloc = self.alloc;
         let view = self.ground.view();
-        let src = view.list(src_l).map_err(|_| malformed("a source union's members past the ground table"))?;
-        let dst = view.list(dst_l).map_err(|_| malformed("a target union's members past the ground table"))?;
+        let src = type_list(view, src_l).ok_or(malformed("a source union's members past the ground table"))?;
+        let dst = type_list(view, dst_l).ok_or(malformed("a target union's members past the ground table"))?;
         let src_members = with alloc = alloc { cap::Vec::try_from_slice(src) }?;
         let src_members = LinearGuard::new(src_members, move |v| v.drop_with(alloc));
         let dst_members = with alloc = alloc { cap::Vec::try_from_slice(dst) }?;
@@ -1745,7 +1745,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 }
                 return Ok(dst);
             };
-            let j = u32::try_from(j_idx).map_err(|_| malformed("a union variant index past `u32`"))?;
+            let j = u32::from_usize(j_idx).ok_or(malformed("a union variant index past `u32`"))?;
             let soff = self.field_offset(src_ty, 0, 0)?;
             let fpl = self.reg(cc, Kind::P);
             self.emit_field(code, cc, fpl, src_pl, soff, false);
@@ -1777,7 +1777,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 }
                 return Ok(dst);
             };
-            let j = u32::try_from(j_idx).map_err(|_| malformed("a union variant index past `u32`"))?;
+            let j = u32::from_usize(j_idx).ok_or(malformed("a union variant index past `u32`"))?;
             let soff = self.field_offset(src_ty, index, 0)?;
             let fpl = self.reg(cc, Kind::P);
             self.emit_field(code, cc, fpl, src_pl, soff, false);
@@ -1787,8 +1787,8 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
         let done = self.list(cc);
         for (i_idx, &sm) in src_members.iter().enumerate() {
             let Some(j_idx) = dst_members.iter().position(|&dm| dm == sm) else { continue };
-            let i = u32::try_from(i_idx).map_err(|_| malformed("a union variant index past `u32`"))?;
-            let j = u32::try_from(j_idx).map_err(|_| malformed("a union variant index past `u32`"))?;
+            let i = u32::from_usize(i_idx).ok_or(malformed("a union variant index past `u32`"))?;
+            let j = u32::from_usize(j_idx).ok_or(malformed("a union variant index past `u32`"))?;
             let next_arm = self.list(cc);
             self.if_variant(cc, code, src_pl, src_ty, i, next_arm)?;
             let soff = self.field_offset(src_ty, i, 0)?;
@@ -1904,7 +1904,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 if cc.or_canon.is_empty() {
                     with alloc = self.alloc { cc.or_canon.try_reserve(body.pats.len())?; }
                     for i in 0..body.pats.len() {
-                        with alloc = self.alloc { cc.or_canon.try_push(PatId(u32::try_from(i).map_err(|_| malformed("pattern count past u32"))?))?; }
+                        with alloc = self.alloc { cc.or_canon.try_push(PatId(u32::from_usize(i).ok_or(malformed("pattern count past u32"))?))?; }
                     }
                 }
                 let mut firsts = scratch_vec::<(Name, PatId)>(self.alloc);
@@ -2122,8 +2122,8 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
         if !matches!(repr, Repr::Mem(_)) {
             return Err(malformed("an ADT held as a scalar"));
         }
-        let first = u32::try_from(code.parts.len()).map_err(|_| malformed("an aggregate part index past u32"))?;
-        let count = u32::try_from(fields.len()).map_err(|_| malformed("an aggregate field count past u32"))?;
+        let first = u32::from_usize(code.parts.len()).ok_or(malformed("an aggregate part index past u32"))?;
+        let count = u32::from_usize(fields.len()).ok_or(malformed("an aggregate field count past u32"))?;
         if first.checked_add(count).is_none() {
             return Err(malformed("an aggregate part range past u32"));
         }
@@ -2181,7 +2181,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
         } else {
             None
         };
-        let k = u32::try_from(code.builds.len()).map_err(|_| malformed("an aggregate index past u32"))?;
+        let k = u32::from_usize(code.builds.len()).ok_or(malformed("an aggregate index past u32"))?;
         with alloc = code.alloc.handle() { code.builds.try_push(Build { ty, value, parts: (first, count), tag })?; }
         self.emit(code, cc, Op::Build { dst, k });
         Ok(dst)
@@ -2439,7 +2439,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                         let slice = cc.rs.get(at..).ok_or(malformed("the value stack ran out"))?;
                         for (fi, &r) in inits.iter().zip(slice.iter()) {
                             let idx = names.iter().position(|f| f.name == fi.name).ok_or(malformed("a field name its variant lacks"))?;
-                            let idx = u32::try_from(idx).map_err(|_| malformed("a field index past `u32`"))?;
+                            let idx = u32::from_usize(idx).ok_or(malformed("a field index past `u32`"))?;
                             with alloc = self.alloc { vals.try_push((idx, r, PTy(0)))?; }
                         }
                         (variant, names.len(), args)
@@ -2469,7 +2469,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                         let key = RecordKey::of(self.instance(k, default_args)?);
                         with alloc = code.alloc.handle() { code.consts.try_push((k, default_args, key))?; }
                         let dst = self.reg(cc, Kind::P);
-                        let ck = u32::try_from(code.consts.len() - 1).map_err(|_| malformed("const table past `u32`"))?;
+                        let ck = u32::from_usize(code.consts.len() - 1).ok_or(malformed("const table past `u32`"))?;
                         let ty = self.field_ty(t, variant, idx)?;
                         self.emit(code, cc, Op::Const { dst, k: ck, ty });
                         with alloc = self.alloc { vals.try_push((idx, dst, PTy(0)))?; }
@@ -3157,7 +3157,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
         for step in steps {
             let (vi, index) = match self.node(t)? {
                 PNode::Tuple(l) if variant.is_none() => {
-                    let n = code_index(self.ground.view().list(l).map_err(|_| malformed("a tuple's list past the ground table"))?.len())?;
+                    let n = code_index(type_list(self.ground.view(), l).ok_or(malformed("a tuple's list past the ground table"))?.len())?;
                     (0, (0..n).find(|&i| blaze_typeck::Name::of_index(i) == step.name))
                 }
                 PNode::Record(schema, _) if variant.is_none() => (
@@ -3175,7 +3175,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                             .iter()
                             .position(|v| v.name == step.name)
                             .ok_or(malformed("an `offset_of!` step naming a variant its enum lacks"))?;
-                        variant = Some(u32::try_from(vi).map_err(|_| malformed("an `offset_of!` variant past `u32`"))?);
+                        variant = Some(u32::from_usize(vi).ok_or(malformed("an `offset_of!` variant past `u32`"))?);
                         continue;
                     }
                     let vi = variant.take().unwrap_or(0);
@@ -3283,7 +3283,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
         let self_ref = self.reg(cc, Kind::V);
         self.emit_borrow(code, cc, self_ref, place, meta, ty, mutbl.into())?;
         let regs = self.arg_regs(cc, code, &[(self_ref, self_ref_ty)])?;
-        let k = u32::try_from(code.calls.len()).map_err(|_| malformed("too many calls in a constant"))?;
+        let k = u32::from_usize(code.calls.len()).ok_or(malformed("too many calls in a constant"))?;
         let ret_ref = match call_kind {
             DerefCall::Const => {
                 with alloc = code.alloc.handle() { code.calls.try_push(Call { item, args, regs, link: Cell::new(u32::MAX), intrinsic: None, ret: ret_ref_ty })?; }
@@ -3383,7 +3383,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                             item: trait_,
                         })),
                     };
-                    let all = self.ground.view().list(sig).map_err(|_| malformed("a list past the ground table"))?;
+                    let all = type_list(self.ground.view(), sig).ok_or(malformed("a list past the ground table"))?;
                     let (_, ins) = all.split_last().ok_or(malformed("a fn pointer type without its output"))?;
                     let alloc = self.alloc;
                     let inputs = with alloc = alloc { cap::Vec::try_from_slice(ins) }?;
@@ -3455,8 +3455,8 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                                     .iter()
                                     .position(|&sn| sn == nm)
                                     .ok_or(malformed("a projected record missing a target field in source"))?;
-                                let di = u32::try_from(di_idx).map_err(|_| malformed("a record field index past `u32`"))?;
-                                let si = u32::try_from(si_idx).map_err(|_| malformed("a record field index past `u32`"))?;
+                                let di = u32::from_usize(di_idx).ok_or(malformed("a record field index past `u32`"))?;
+                                let si = u32::from_usize(si_idx).ok_or(malformed("a record field index past `u32`"))?;
                                 let ft = self.field_ty(ty, 0, si)?;
                                 let soff = self.field_offset(ty, 0, si)?;
                                 let fpl = self.reg(cc, Kind::P);
@@ -3547,7 +3547,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
         let (item, args) = match row {
             Some(i) => {
                 let args = *typed.callees.2.get(i).ok_or(malformed("missing callee arguments"))?;
-                let src = typed.types.list(args).map_err(|_| malformed("a list past the body's types"))?;
+                let src = type_list(typed.types, args).ok_or(malformed("a list past the body's types"))?;
                 let mut out = scratch_vec::<PTy>(self.alloc);
                 for &t in src {
                     with alloc = self.alloc { out.try_push(self.cg(cc, t)?)?; }
@@ -4056,7 +4056,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 }
             }
             PNode::Union(l) => {
-                self.ground.view().list(l).map_err(|_| malformed("union variants past their type table"))?;
+                type_list(self.ground.view(), l).ok_or(malformed("union variants past their type table"))?;
                 for v in 0..l.len {
                     with alloc = code.alloc.handle() { code.discrs.try_push(i128::from(v))?; }
                 }
@@ -4111,13 +4111,12 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
 
 /// Validate a side column before adding its 32-bit start and length.
 fn checked_range<'a>(list: List) -> R<'a, core::ops::Range<usize>> {
-    let end = list.start.checked_add(list.len).ok_or(malformed("a side column range past u32"))?;
-    Ok(host_index(list.start)..host_index(end))
+    list_range(list).ok_or(malformed("a side column range past u32"))
 }
 
 /// Code columns encode both positions and lengths in 32 bits.
 fn code_index<'a>(index: usize) -> R<'a, u32> {
-    u32::try_from(index).map_err(|_| malformed("a code column past `u32`"))
+    u32::from_usize(index).ok_or(malformed("a code column past `u32`"))
 }
 
 /// Points a jump at `to`.

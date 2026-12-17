@@ -453,8 +453,8 @@ pub fn step<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &mut Cand, rule: 
                 return Ok(Step::Done(Certainty::Ambiguous));
             }
             let mut items = cx.list_small(args)?;
-            *items.first_mut().ok_or_else(|| SolveError::Malformed(crate::error::bad_pred()))? = cand.a;
-            let args = cx.mk_list(&items)?;
+            *items.as_mut_slice().first_mut().ok_or_else(|| SolveError::Malformed(crate::error::bad_pred()))? = cand.a;
+            let args = cx.mk_list(items.as_slice())?;
             let root = Pred::Trait { trait_: cand.d, args, polarity };
             let mut seen = guard(Set::<Pred>::new(), cx.alloc);
             let mut queue = guard(cap::Vec::new(), cx.alloc);
@@ -528,7 +528,7 @@ pub(crate) fn fresh_for_impl<'a, T: Tys>(
     if h.generics > 64 {
         let (regions, is_const) = impl_params(s, h, alloc)?;
         let mut args = crate::assembly::SmallTys::new_with_len(crate::index(h.generics), alloc)?;
-        for (slot, kind) in args.iter_mut().zip(param_kinds(regions, &is_const.0)) {
+        for (slot, kind) in args.as_mut_slice().iter_mut().zip(param_kinds(regions, &is_const.0)) {
             *slot = tys.fresh(kind)?;
         }
         return Ok(args);
@@ -548,7 +548,7 @@ pub(crate) fn fresh_for_impl<'a, T: Tys>(
         }
     };
     let mut v = crate::assembly::SmallTys::new_with_len(crate::index(h.generics), alloc)?;
-    for (i, slot) in v.iter_mut().enumerate() {
+    for (i, slot) in v.as_mut_slice().iter_mut().enumerate() {
         let kind = if i < crate::index(regions) {
             VarKind::Region
         } else if (mask >> i) & 1 == 1 {
@@ -978,6 +978,7 @@ mod tests {
         assert_eq!(wc, Pred::RegionOutlives { a: vars[0], b: vars[1] });
         for _ in 0..2 {
             let fresh = fresh_for_impl(&mut tys, &mut scratch, Def(2), &h, alloc)?;
+            let fresh = fresh.as_slice();
             assert_eq!(fresh.len(), vars.len());
             for (i, expected) in [VarKind::Region, VarKind::Region, VarKind::Ty, VarKind::Const].into_iter().enumerate() {
                 assert_ne!(fresh[i], vars[i]);

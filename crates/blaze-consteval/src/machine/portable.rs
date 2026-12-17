@@ -43,8 +43,7 @@ fn node_and_cost(tys: PTys<'_>, t: PTy) -> Result<(PNode, u64)> {
     | PNode::Closure { args: l, .. } | PNode::Coroutine { args: l, .. }
     | PNode::Alias { args: l, .. } | PNode::Dynamic(l) | PNode::ExTrait(_, l)
     | PNode::ExProj { args: l, .. } = n {
-        check_range(l)?;
-        if tys.list_at(l.range()).is_none() {
+        if tys.list_at(check_range(l)?).is_none() {
             return Err(Refusal::Malformed { what: "a type list past the ground table" });
         }
         cost += u64::from(l.len);
@@ -52,13 +51,18 @@ fn node_and_cost(tys: PTys<'_>, t: PTy) -> Result<(PNode, u64)> {
     Ok((n, cost))
 }
 
-// List::range adds two u32s. Reject overflow before looking up either
-// top-level arguments or a nested list via PTys::children_of.
-fn check_range(list: List) -> Result<()> {
-    if list.start.checked_add(list.len).is_none() {
-        return Err(Refusal::Malformed { what: "a ground type list range overflow" });
-    }
-    Ok(())
+// Match PTys::list's 32-bit bound even on hosts with wider indices.
+pub(super) fn list_range(list: List) -> Option<core::ops::Range<usize>> {
+    let end = list.start.checked_add(list.len)?;
+    Some(crate::host_index(list.start)..crate::host_index(end))
+}
+
+pub(crate) fn type_list<'t>(tys: PTys<'t>, list: List) -> Option<&'t [PTy]> {
+    tys.list_at(list_range(list)?)
+}
+
+fn check_range(list: List) -> Result<core::ops::Range<usize>> {
+    list_range(list).ok_or(Refusal::Malformed { what: "a ground type list range overflow" })
 }
 
 pub(super) enum ValueKind {
@@ -104,12 +108,12 @@ pub(super) fn intern_bits<A: Allocator + Copy>(
 pub(super) fn intern_portable_args<A: Allocator + Copy>(
     pool: &mut InternPool<A>, tys: PTys<'_>, item: ItemKey, args: List, imports: &mut Imports<A>,
 ) -> Result<MonoKeyId> {
-    check_range(args)?;
+    let range = check_range(args)?;
     // Pool imports run outside the instruction loop. Share one work budget
     // over the argument roots and every child list expanded on their behalf.
     let mut fuel = Limits::DEFAULT.steps.checked_sub(u64::from(args.len))
         .ok_or(Refusal::StepLimit { limit: Limits::DEFAULT.steps })?;
-    let args = tys.list_at(args.range()).ok_or(Refusal::Malformed { what: "arguments past the ground table" })?;
+    let args = tys.list_at(range).ok_or(Refusal::Malformed { what: "arguments past the ground table" })?;
     let storage = Erased::new(*imports.allocator());
     let alloc = storage.handle();
     let mut types = scratch_vec(alloc);

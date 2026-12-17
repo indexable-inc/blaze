@@ -1,7 +1,7 @@
 //! The planted bugs of the controls (rule 43, testing skill): each turns one rule wrong while
 //! set on this thread, so a control can watch its oracle catch it.
 
-use std::cell::Cell;
+use core::cell::Cell;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Plant {

@@ -135,7 +135,7 @@ impl<C: crate::guarded::Release> DropWith<C> for SystemDesc {
 }
 
 /// One conflict-free batch of system indices (slice range into [`Batches::systems`]).
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, PartialEq, Eq))]
 pub struct Batch {
     pub start: usize,
     pub end: usize,
@@ -156,7 +156,7 @@ impl Batch {
 }
 
 /// Scheduled batches for a single [`Phase`] (slice range into [`Batches::batches`]).
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, PartialEq, Eq))]
 pub struct PhaseSchedule {
     pub phase: Phase,
     pub batch_start: usize,
