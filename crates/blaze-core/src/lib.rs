@@ -389,8 +389,9 @@ impl Drop for Confined {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
 pub struct Tag(pub u64);
 
-/// A file under the driver's root: `/`-separated, relative, without `.` or `..`. Shared, so
-/// the name an asker hands each [`Effect`] of a file is a count, never a copy: two words.
+/// A file under the driver's root, slash-separated and relative, with no NUL or dot components.
+/// Windows also excludes backslashes and colons to prevent alternate separators and drive prefixes.
+/// Each [`Effect`] shares the name through a two-word reference.
 #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)] // clone: a refcount, no allocation
 pub struct FileName(std::sync::Arc<str>);
 
@@ -405,9 +406,7 @@ impl FileName {
 
     /// Whether [`FileName::new`] takes `name`, without making one.
     pub(crate) fn is_valid(name: &str) -> bool {
-        !name.is_empty()
-            && !name.starts_with('/')
-            && name.split('/').all(|it| !it.is_empty() && it != "." && it != "..")
+        Self::validate(name).is_ok()
     }
 
     pub fn as_str(&self) -> &str {
@@ -432,13 +431,29 @@ impl FileName {
 
     /// `rest`, text a caller was given (bstd's `Path::join`, a `beneath()` of fs), beneath
     /// `self`. Refused by name: an absolute `rest`, a `..` in it (it would climb out of
-    /// `self`), an empty part or `.`, a NUL, and a result past [`FileName::JOINED_MOST`].
+    /// `self`), an empty part or `.`, a NUL, Windows path syntax on Windows, and a result
+    /// past [`FileName::JOINED_MOST`].
     pub fn join_text(&self, rest: &str) -> Result<FileName, JoinError> {
+        Self::validate(rest)?;
+        let len = self.0.len() + 1 + rest.len();
+        if len > FileName::JOINED_MOST {
+            return Err(JoinError::TooLong { len, most: FileName::JOINED_MOST });
+        }
+        // alloc: once per name made, as `FileName::new`.
+        let joined = format!("{}/{rest}", self.0);
+        Ok(FileName(joined.into()))
+    }
+
+    fn validate(rest: &str) -> Result<(), JoinError> {
         if rest.starts_with('/') {
             return Err(JoinError::Absolute);
         }
         if rest.contains('\0') {
             return Err(JoinError::Nul);
+        }
+        #[cfg(windows)]
+        if rest.contains(['\\', ':']) {
+            return Err(JoinError::WindowsSyntax);
         }
         for part in rest.split('/') {
             match part {
@@ -447,13 +462,7 @@ impl FileName {
                 _ => {}
             }
         }
-        let len = self.0.len() + 1 + rest.len();
-        if len > FileName::JOINED_MOST {
-            return Err(JoinError::TooLong { len, most: FileName::JOINED_MOST });
-        }
-        // alloc: once per name made, as `FileName::new`.
-        let joined = format!("{}/{rest}", self.0);
-        Ok(FileName(joined.into()))
+        Ok(())
     }
 }
 
@@ -468,6 +477,9 @@ pub enum JoinError {
     EmptyPart,
     /// The rest holds a NUL, which no system call takes in a name.
     Nul,
+    /// A backslash or colon can change how Windows interprets the path.
+    #[cfg(windows)]
+    WindowsSyntax,
     /// The joined name is `len` bytes, past `most` ([`FileName::JOINED_MOST`]).
     TooLong { len: usize, most: usize },
 }
@@ -479,6 +491,8 @@ impl fmt::Display for JoinError {
             JoinError::Parent => f.write_str("FileName::join: a part of the rest is `..`, which would climb out of the name it is joined to"),
             JoinError::EmptyPart => f.write_str("FileName::join: a part of the rest is empty or `.`"),
             JoinError::Nul => f.write_str("FileName::join: the rest holds a NUL"),
+            #[cfg(windows)]
+            JoinError::WindowsSyntax => f.write_str("FileName::join: a Windows name contains a backslash or colon"),
             JoinError::TooLong { len, most } => {
                 write!(f, "FileName::join: the joined name is {len} bytes, past the {most} a name may hold")
             }
@@ -545,7 +559,7 @@ impl DirName {
     }
 
     /// The name of `child`, one part, directly in this directory; `None` where it is no part
-    /// of a name (empty, `.`, `..`, or with a `/`).
+    /// of a name (an invalid [`FileName`] or a name containing a slash).
     pub fn child(&self, child: &str) -> Option<FileName> {
         if child.contains('/') {
             return None;

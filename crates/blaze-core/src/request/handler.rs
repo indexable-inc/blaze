@@ -2029,6 +2029,32 @@ impl<'a, 'io, 'd, D: Driver> Handler<FillRandom<'a>> for DriverHandler<'io, 'd, 
 impl<'a, 'io, 'd, D: Driver> Handler<FsRequest<'io, 'a>> for DriverHandler<'io, 'd, D> {
     type Error = DriverHandlerError;
 
+    fn discard(&mut self, #[blaze::consumes] request: FsRequest<'io, 'a>) -> Result<(), Self::Error> {
+        match request {
+            FsRequest::OpenWrite(r) => self.discard(r),
+            FsRequest::OpenRead(r) => self.discard(r),
+            FsRequest::Close(r) => self.discard(r),
+            FsRequest::Read(r) => self.discard(r),
+            FsRequest::ReadInto(r) => self.discard(r),
+            FsRequest::WriteFrom(r) => self.discard(r),
+            FsRequest::Flush(r) => self.discard(r),
+            FsRequest::ReadAll(r) => self.discard(r),
+            FsRequest::RenameFlushed(r) => self.discard(r),
+            FsRequest::RenameUnsynced(r) => self.discard(r),
+            FsRequest::SyncDir(r) => self.discard(r),
+            FsRequest::Stat(r) => self.discard(r),
+            FsRequest::List(r) => self.discard(r),
+            FsRequest::Remove(r) => self.discard(r),
+            FsRequest::MakeDir(r) => self.discard(r),
+            FsRequest::RemoveDir(r) => self.discard(r),
+            FsRequest::Truncate(r) => self.discard(r),
+            FsRequest::Lock(r) => self.discard(r),
+            FsRequest::Unlock(r) => self.discard(r),
+            FsRequest::CopyData(r) => self.discard(r),
+            FsRequest::WriteDurable(r) => self.discard(r),
+        }
+    }
+
     fn perform<#[blaze::linear] Out>(
         &mut self,
         #[blaze::consumes] request: FsRequest<'io, 'a>,
@@ -2043,6 +2069,41 @@ impl<'a, 'io, 'd, D: Driver> Handler<FsRequest<'io, 'a>> for DriverHandler<'io, 
 
 impl<'a, 'io, 'd, D: Driver> Handler<IoRequest<'io, 'a>> for DriverHandler<'io, 'd, D> {
     type Error = DriverHandlerError;
+
+    fn discard(&mut self, #[blaze::consumes] request: IoRequest<'io, 'a>) -> Result<(), Self::Error> {
+        match request {
+            IoRequest::OpenWrite(r) => self.discard(r),
+            IoRequest::OpenRead(r) => self.discard(r),
+            IoRequest::Close(r) => self.discard(r),
+            IoRequest::Read(r) => self.discard(r),
+            IoRequest::ReadInto(r) => self.discard(r),
+            IoRequest::WriteFrom(r) => self.discard(r),
+            IoRequest::Flush(r) => self.discard(r),
+            IoRequest::ReadAll(r) => self.discard(r),
+            IoRequest::RenameFlushed(r) => self.discard(r),
+            IoRequest::RenameUnsynced(r) => self.discard(r),
+            IoRequest::SyncDir(r) => self.discard(r),
+            IoRequest::Stat(r) => self.discard(r),
+            IoRequest::List(r) => self.discard(r),
+            IoRequest::Remove(r) => self.discard(r),
+            IoRequest::MakeDir(r) => self.discard(r),
+            IoRequest::RemoveDir(r) => self.discard(r),
+            IoRequest::Truncate(r) => self.discard(r),
+            IoRequest::Lock(r) => self.discard(r),
+            IoRequest::Unlock(r) => self.discard(r),
+            IoRequest::CopyData(r) => self.discard(r),
+            IoRequest::WriteDurable(r) => self.discard(r),
+            IoRequest::Listen(r) => self.discard(r),
+            IoRequest::Accept(r) => self.discard(r),
+            IoRequest::Connect(r) => self.discard(r),
+            IoRequest::SendFrom(r) => self.discard(r),
+            IoRequest::RecvInto(r) => self.discard(r),
+            IoRequest::CloseConn(r) => self.discard(r),
+            IoRequest::Unlisten(r) => self.discard(r),
+            IoRequest::Sleep(r) => self.discard(r),
+            IoRequest::FillRandom(r) => self.discard(r),
+        }
+    }
 
     fn perform<#[blaze::linear] Out>(
         &mut self,
@@ -2063,6 +2124,25 @@ mod tests {
     use crate::sim::Faults;
     use blaze_own::{testing::heap, with_brand};
     use core::time::Duration;
+
+    #[test]
+    fn discarded_request_enums_release_owned_file_slots() {
+        let h = heap();
+        let mut sim = Sim::new(42, Faults::default());
+        with_brand(|brand| {
+            let mut handler = SimHandler::new(&mut sim, TaskId(1), brand, h.alloc());
+            let root = handler.root();
+            let path = FileName::new("discard.txt").unwrap();
+            let open = root.open_write(OpenOpts { path: path.share(), create: true, truncate: true });
+            let file = handler.exec_open_write(open).unwrap().unwrap();
+            handler.discard(FsRequest::Flush(file.flush())).unwrap();
+
+            let open = root.narrow_read_only().open_read(path);
+            let file = handler.exec_open_read(open).unwrap().unwrap();
+            handler.discard(IoRequest::Close(file.close())).unwrap();
+            assert_eq!(handler.finish_task(ExitKind::Normal), Ok(0));
+        });
+    }
 
     #[test]
     fn directory_name_cannot_classify_an_open_error() {

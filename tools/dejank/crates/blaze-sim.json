@@ -152,6 +152,19 @@
         "crates/blaze-sim/src/tape.rs",
         "crates/blaze-sim/src/tests/limits.rs"
       ]
+    },
+    {
+      "lane": "H485",
+      "summary": "Reject nonzero choices after calm replay prefixes.",
+      "mechanism": "Validate given tapes, shrink candidates and guided corpus replays while preserving seeded mutation tails. Added one regression for each calm replay path. Static review only; zero local builds/checks/tests",
+      "files": [
+        "crates/blaze-sim/src/guided.rs",
+        "crates/blaze-sim/src/guided/tests.rs",
+        "crates/blaze-sim/src/search.rs",
+        "crates/blaze-sim/src/shrink.rs",
+        "crates/blaze-sim/src/tape.rs",
+        "crates/blaze-sim/src/tests/search.rs"
+      ]
     }
   ],
   "open": [],

@@ -746,6 +746,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn lower_roles_cannot_mint_higher_proofs_or_change_the_signed_role() {
+        let tenant = TenantId::new(7).expect("tenant");
+        let subject = SubjectId::new(42).expect("subject");
+        let gate = AuthGate::<0>::new([0x5A; 32]);
+        for role in [RoleLevel::Viewer, RoleLevel::Editor, RoleLevel::Admin] {
+            let mut cred = gate.issue_credential(subject, tenant, role, 0, u64::MAX);
+            assert!(matches!(
+                gate.verify_and_mint::<SuperAdmin>(&cred, tenant, u64::MAX),
+                Err(AuthError::InsufficientRole { required: RoleLevel::SuperAdmin, granted })
+                    if granted == role
+            ));
+            cred.granted_role = RoleLevel::SuperAdmin;
+            assert!(matches!(
+                gate.verify_and_mint::<SuperAdmin>(&cred, tenant, 0),
+                Err(AuthError::InvalidSignature)
+            ));
+        }
+    }
+
+    #[test]
     fn auth_gate_enforces_mac_expiry_revocation_and_role_before_delete_org() {
         let tenant = TenantId::new(7).expect("tenant");
         let other_tenant = TenantId::new(8).expect("other tenant");

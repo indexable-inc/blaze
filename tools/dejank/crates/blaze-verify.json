@@ -111,6 +111,16 @@
       "summary": "Confirmed the existing blaze-2026.11 edition and no_std configuration.",
       "mechanism": "Public proof results use cap::CompactVec. The scratch Vec import resolves to blaze_own::cap, and the unwrap and expect calls in laws, smtlib2 and tv_cert are test-only. No macro_rules! definitions or numeric casts found. Static review only.",
       "files": []
+    },
+    {
+      "lane": "H485",
+      "summary": "Preserve AST depth through context pruning and restrict planted solver and induction omissions to test builds.",
+      "mechanism": "Added pruning_keeps_original_conjunct_depth covering the depth boundary, typed pruning failure and Unknown verdict. Static review only; zero local builds/checks/tests",
+      "files": [
+        "crates/blaze-verify/src/vc.rs",
+        "crates/blaze-verify/src/solver.rs",
+        "crates/blaze-verify/src/tests.rs"
+      ]
     }
   ],
   "open": [],

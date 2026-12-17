@@ -1107,6 +1107,34 @@ fn congruence_closure_and_disequality_rules() {
 }
 
 #[test]
+fn pruning_keeps_original_conjunct_depth() {
+    let result = run_leak_checked(|alloc| {
+        let limits = VerifyLimits { max_depth: 2, ..VerifyLimits::SHIPPED };
+        let mut ir = LinearGuard::new(VerifyIr::new(limits), |v: VerifyIr<'_>| v.free(alloc));
+        let f = ir.pred_false(alloc)?;
+        let p = ir.not(f, alloc)?;
+        let within = ir.implies(p, p, alloc)?;
+        crate::vc::prune_and_isolate_context(&ir, within, alloc)?.free(alloc);
+
+        // Each negation fits on its own. The conjunction puts its child
+        // one level beyond the budget under the outer implication.
+        let both = ir.and(p, p, alloc)?;
+        let nested = ir.implies(both, p, alloc)?;
+        let err = VerifyError::DepthExceeded { depth: 3, limit: 2 };
+        assert_eq!(
+            crate::vc::prune_and_isolate_context(&ir, nested, alloc).map(|v| v.free(alloc)),
+            Err(err),
+        );
+        let verdict = LinearGuard::new(prove_pred(&ir, nested, alloc), |v: Verdict<'_>| v.free(alloc));
+        assert!(matches!(&*verdict, Verdict::Unknown {
+            reason: UnknownReason::IrError(e), ..
+        } if *e == err));
+        Ok::<(), VerifyError>(())
+    });
+    assert_eq!(result, Ok(()));
+}
+
+#[test]
 fn nonlinear_and_budget_exhaustion_return_unknown_never_proved() {
     run_leak_checked(|alloc| {
         // Non-linear: `x >= 0 ==> x * x >= x` (unbounded `x`, non-linear) -> `Unknown(NonLinear)`.

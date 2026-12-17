@@ -32,6 +32,7 @@ impl<const BLOCK: usize> Drop for Pads<BLOCK> {
 
 impl<const BLOCK: usize> Pads<BLOCK> {
     fn new<const TAG: usize>(key: &[u8], digest: impl FnOnce(&[u8]) -> [u8; TAG]) -> Self {
+        const { assert!(TAG <= BLOCK) }
         // Normalize directly in Drop-protected storage.
         let mut pads = Self { ipad: [0; BLOCK], opad: [0x5c; BLOCK] };
         if key.len() > BLOCK {
@@ -179,6 +180,24 @@ pub fn hmac_sha384_parts(key: &[u8], parts: &[&[u8]]) -> [u8; SHA384_TAG_LEN] {
 mod tests {
     use super::*;
     use crate::decode_hex;
+
+    #[test]
+    fn verification_rejects_extended_and_truncated_tags() {
+        let parts: &[&[u8]] = &[b"message"];
+        let key = HmacSha256Key::new(b"key");
+        let mut extended = [0; SHA256_TAG_LEN + 1];
+        let [tag @ .., _] = &mut extended;
+        *tag = key.sign_parts(parts);
+        assert!(!key.verify_parts(parts, &extended));
+
+        let key = HmacSha384Key::new(b"key");
+        let mut extended = [0; SHA384_TAG_LEN + 1];
+        let [tag @ .., _] = &mut extended;
+        *tag = key.sign_parts(parts);
+        let [prefix @ .., _] = &*tag;
+        assert!(!key.verify_parts(parts, prefix));
+        assert!(!key.verify_parts(parts, &extended));
+    }
 
     #[test]
     fn verification_requires_a_complete_matching_tag() {

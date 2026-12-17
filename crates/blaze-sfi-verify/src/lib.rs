@@ -154,7 +154,7 @@ pub enum SfiVerifyError {
     HostcallSlotOutOfBounds { index: usize, word: u32, slot: u16 },
     /// Non-stack, non-slice, non-verified-hostcall memory base register.
     DisallowedMemoryBase { index: usize, word: u32 },
-    /// Instruction writes an immutable pinned sandbox ABI register (`x23, x24, x25, x26, x30`).
+    /// Instruction writes an immutable pinned sandbox ABI register (`x18, x23, x24, x25, x26, x30`).
     PinnedAbiRegModified { index: usize, word: u32, reg: u8 },
     /// Instruction writes the pinned fuel counter `x27` outside a verified fuel decrement.
     UncheckedFuelRegWrite { index: usize, word: u32 },
@@ -207,7 +207,7 @@ impl SfiVerifyError {
                 "memory access must target SP, x26 slice base, or verified x23 hostcall slot"
             }
             Self::PinnedAbiRegModified { .. } => {
-                "modification of immutable pinned ABI register (x23/x24/x25/x26/x30)"
+                "modification of immutable pinned ABI register (x18/x23/x24/x25/x26/x30)"
             }
             Self::UncheckedFuelRegWrite { .. } => {
                 "modification of fuel register x27 outside a verified decrement and trap guard"
@@ -339,6 +339,9 @@ const COND_LO: u8 = 0b0011;
 const COND_LE: u8 = 0b1101;
 
 const OUT_OF_FUEL_BRK: u32 = AARCH64_BRK_BITS | (0xfe12 << 5);
+const DIV_ZERO_BRK: u32 = AARCH64_BRK_BITS | (0xff00 << 5);
+const DIV_OVERFLOW_BRK: u32 = AARCH64_BRK_BITS | (0xff01 << 5);
+// The emitter also uses UNREACHABLE for the dedicated SLH bounds trap.
 const SFI_BOUNDS_BRK: u32 = AARCH64_BRK_BITS | (0xff02 << 5);
 
 /// AArch64 register-offset load/store extension `option` field (bits `15:13`).
@@ -605,7 +608,8 @@ const fn is_mrs_word(w: u32) -> bool {
 
 #[inline]
 const fn is_pinned_abi_reg(r: u8) -> bool {
-    r == HOSTCALL_TABLE_REG
+    r == 18 // platform register, including shadow call stack ABIs
+        || r == HOSTCALL_TABLE_REG
         || r == SLICE_BASE_REG
         || r == SLICE_MASK_REG
         || r == SLICE_LEN_REG
@@ -1161,13 +1165,72 @@ impl MeteredScan {
     }
 }
 
-/// Mirrors `BlazeAarch64.verifyAarch64Blob` on raw words. The caller supplies the
+/// Mark only failure destinations of verified guards. Conditional branches
+/// reach four windows in either direction, bounding work even for dense traps.
+fn check_trap_targets(words: &[u32], metered: bool) -> Result<(), SfiVerifyError> {
+    const WINDOW: usize = 1 << 16;
+    const REACH: usize = 1 << 18;
+    let limit = SfiVerifyError::BlobTooLarge { len: words.len() };
+    for (number, chunk) in words.chunks(WINDOW).enumerate() {
+        if !chunk.iter().any(|&word| word & AARCH64_BRK_MASK == AARCH64_BRK_BITS) {
+            continue;
+        }
+        let start = number * WINDOW;
+        let end = start + chunk.len();
+        let first = start.saturating_sub(REACH);
+        let last = words.len().min(end.saturating_add(REACH));
+        let mut marked = [0u8; WINDOW / 8];
+        for (offset, &word) in words.get(first..last).ok_or(limit)?.iter().enumerate() {
+            let Some(ArmInst::BCond { delta, .. }) = decode(word) else { continue };
+            let i = first + offset;
+            let target = checked_target(words, i, word, delta)?;
+            if (start..end).contains(&target)
+                && (i.checked_sub(1).is_some_and(|p| fuel_check_cost(words, p, metered).is_some())
+                    || is_slh_tenant_mem_at(words, i + 3))
+            {
+                let bit = target - start;
+                *marked.get_mut(bit / 8).ok_or(limit)? |= 1 << (bit % 8);
+            }
+        }
+        for (bit, &word) in chunk.iter().enumerate() {
+            if word & AARCH64_BRK_MASK != AARCH64_BRK_BITS
+                || *marked.get(bit / 8).ok_or(limit)? & (1 << (bit % 8)) != 0
+            {
+                continue;
+            }
+            let index = start + bit;
+            // misel emits division and unreachable traps as ordinary block terminators.
+            // MeteredScan requires a charge for division. For the shared 0xff02
+            // encoding, only B, RET and BRK can precede an uncharged trap.
+            // Conditional transfers and BLR require a fresh charge on fallthrough
+            // unless the branch itself belongs to a fuel or SLH guard.
+            if matches!(word, DIV_ZERO_BRK | DIV_OVERFLOW_BRK) {
+                continue;
+            }
+            if word == SFI_BOUNDS_BRK {
+                if !metered {
+                    continue;
+                }
+                if let Some(prev) = index.checked_sub(1).and_then(|p| words.get(p)).copied().and_then(decode) {
+                    if !matches!(prev, ArmInst::B { .. } | ArmInst::Ret { .. } | ArmInst::Brk) {
+                        continue;
+                    }
+                }
+            }
+            return Err(SfiVerifyError::UnknownInstruction { index, word });
+        }
+    }
+    Ok(())
+}
+
+/// Refines `BlazeAarch64.verifyAarch64Blob` with platform register preservation,
+/// guard and compiler trap validation and entry/exit SSBS placement. The caller supplies the
 /// initial register and address-space assumptions of `verifyAarch64Blob_sound`.
 /// 1. Entry hardening (`BTI c` under `Slh`/`Strict`, plus `MSR SSBS, #0` under `Strict`).
 /// 2. Zero `SVC`, zero `MRS`, zero unknown instructions, zero `BR`/`BL`/non-`LR` `RET`.
 /// 3. Every `BLR` is a verified `x23` hostcall trampoline (`ldr x16, [x23, #imm]; blr x16`).
 /// 4. Tenant accesses use x26 and the selected policy's mask, SLH or self-contained offset.
-/// 5. Immutable pinned ABI registers (`x23, x24, x25, x26, x30`) are never clobbered.
+/// 5. Immutable pinned ABI registers (`x18, x23, x24, x25, x26, x30`) are never clobbered.
 /// 6. Every `x27` fuel write and every backward branch is guarded by `subs x27, x27, #w; b.le brk`.
 /// 7. Zero branches target out-of-bounds, a framed prologue, or any guard or epilogue interior.
 /// 8. Every SP access fits the current bounded depth and every RET restores the entry SP.
@@ -1260,6 +1323,20 @@ fn verify_blob(
             return Err(SfiVerifyError::ForbiddenMrs { index: i, word: w });
         }
         let inst = decode(w).ok_or(SfiVerifyError::UnknownInstruction { index: i, word: w })?;
+        if let ArmInst::MsrSsbs { val } = inst {
+            let valid = if val {
+                let ret = i + 1 + usize::from(words.get(i + 1) == Some(&AARCH64_SB));
+                words.get(ret) == Some(&constants_gen::AARCH64_RET)
+            } else {
+                i == 1 && w0 == AARCH64_BTI_C
+            };
+            if !valid {
+                return Err(SfiVerifyError::UnknownInstruction { index: i, word: w });
+            }
+        }
+        if matches!(inst, ArmInst::LdpPost64 { rt, rt2, .. } | ArmInst::LdpOff64 { rt, rt2, .. } if rt == rt2) {
+            return Err(SfiVerifyError::UnknownInstruction { index: i, word: w });
+        }
         if matches!(inst, ArmInst::Ldur { .. } | ArmInst::Stur { .. })
             && policy != SfiVerifyPolicy::Uxtw4GiB
         {
@@ -1283,7 +1360,7 @@ fn verify_blob(
 
         frame.check(words, i, w, inst, instruction_metered)?;
 
-        // Pinned ABI register preservation check (`x23, x24, x25, x26, x30`).
+        // Pinned ABI register preservation check (`x18, x23, x24, x25, x26, x30`).
         let writes = written_gprs(inst);
         for &r in &writes {
             if is_pinned_abi_reg(r) && !verified_hc_blr {
@@ -1381,6 +1458,7 @@ fn verify_blob(
     if frame.frame_bytes > 0 {
         check_epilogue_targets(words)?;
     }
+    check_trap_targets(words, instruction_metered)?;
 
     Ok(VerifiedAarch64Blob {
         words,
@@ -1923,7 +2001,7 @@ mod tests {
 
     /// Builds a valid 17-word Strict SFI blob exercising EVERY verified feature:
     /// entry `BTI c` + `MSR SSBS, #0` + `SB`, SLH-guarded load, mask-guarded store,
-    /// verified `x23` hostcall trampoline, fuel-metered loop backedge, `MSR SSBS, #1`, `RET`, `BRK`.
+    /// verified `x23` hostcall trampoline, fuel-metered loop backedge, `RET`, `BRK`.
     fn build_valid_strict_blob(rng: &mut Rng) -> [u32; 17] {
         // Pick non-reserved working registers from x0..x15.
         let r_dst = u8::try_from(rng.below(8)).unwrap_or(0);
@@ -2298,6 +2376,126 @@ mod tests {
             verify_aarch64_blob(&oob, SfiVerifyPolicy::Basic),
             Err(SfiVerifyError::BranchOutOfBounds { index: 0, target: 5, .. })
         ));
+    }
+
+    #[test]
+    fn forbidden_words_in_plain_and_charged_blocks() {
+        for policy in POLICIES {
+            let prefix = metered_prefix_len(policy);
+            let cost = match policy {
+                SfiVerifyPolicy::Basic | SfiVerifyPolicy::Uxtw4GiB | SfiVerifyPolicy::AndMaskPht => 3,
+                SfiVerifyPolicy::Slh => 5,
+                SfiVerifyPolicy::Strict => 6,
+            };
+            let mut charged = [
+                AARCH64_BTI_C, AARCH64_MSR_SSBS_0, AARCH64_SB,
+                enc_subs_imm(FUEL_REG, FUEL_REG, cost),
+                enc_b_cond(COND_LO, 4), AARCH64_NOP, AARCH64_NOP, AARCH64_RET, OUT_OF_FUEL_BRK,
+            ];
+            if prefix == 2 {
+                charged[1] = AARCH64_BTI_C;
+            }
+            assert!(verify_aarch64_metered_blob(&charged[3 - prefix..], policy).is_ok());
+            for word in [
+                enc_svc(0), 0xd400_0002, 0xd400_0003, // SVC, HVC, SMC
+                enc_brk(0), 0xd440_0000, 0xd69f_03e0, // BRK, HLT, ERET
+                0xd51b_4200, 0xd53b_4200, 0xd508_0000, // MSR, MRS, SYS
+                AARCH64_MSR_SSBS_0, AARCH64_MSR_SSBS_1,
+                enc_br(0), enc_bl(1), enc_ret(0), enc_blr(HOSTCALL_SCRATCH_REG),
+                enc_ldr_reg64(0, SLICE_BASE_REG, 1), enc_str_reg64(0, SLICE_BASE_REG, 1),
+                0xf840_8fe0, 0xf800_87e0, 0xc85f_7c00, 0xf820_0001, // writeback, LDXR, LDADD
+                0x3dc0_0000, 0xfd00_0000, 0x4c40_7000, // vector, FP, LD1
+                enc_add_imm(SP_REG, 0, 0), enc_b(0x01ff_ffff), enc_b(-0x0200_0000),
+            ] {
+                let plain = [AARCH64_BTI_C, AARCH64_MSR_SSBS_0, word, AARCH64_NOP, AARCH64_RET];
+                assert!(verify_aarch64_blob(&plain, policy).is_err(), "{word:08x}");
+                charged[5] = word;
+                assert!(verify_aarch64_metered_blob(&charged[3 - prefix..], policy).is_err(), "{word:08x}");
+            }
+        }
+    }
+
+    #[test]
+    fn zero_breakpoint_requires_a_guard_destination() {
+        // A fuel target can use the launcher's zero immediate. An identical
+        // instruction elsewhere has no associated guard.
+        let mut words = [
+            enc_subs_imm(FUEL_REG, FUEL_REG, 1), enc_b_cond(COND_LE, 2),
+            enc_b(-2), enc_brk(0), AARCH64_NOP,
+        ];
+        assert!(verify_aarch64_blob(&words, SfiVerifyPolicy::Basic).is_ok());
+        words[4] = enc_brk(0);
+        assert!(matches!(verify_aarch64_blob(&words, SfiVerifyPolicy::Basic),
+            Err(SfiVerifyError::UnknownInstruction { index: 4, .. })));
+    }
+
+    #[test]
+    fn strict_barrier_follows_frame_release() {
+        let strict_exit = [
+            AARCH64_BTI_C, AARCH64_MSR_SSBS_0, AARCH64_SB, SUB_SP_16, ADD_SP_16,
+            AARCH64_MSR_SSBS_1, AARCH64_SB, AARCH64_RET,
+        ];
+        assert!(verify_aarch64_blob(&strict_exit, SfiVerifyPolicy::Strict).is_ok());
+    }
+
+    #[test]
+    fn compiler_traps_terminate_plain_and_charged_payloads() {
+        let policy = SfiVerifyPolicy::Basic;
+        for trap in [enc_brk(0xff00), enc_brk(0xff01), enc_brk(0xff02)] {
+            assert!(verify_aarch64_blob(&[trap], policy).is_ok());
+            let charged = [
+                enc_subs_imm(FUEL_REG, FUEL_REG, 1), enc_b_cond(COND_LO, 2),
+                trap, OUT_OF_FUEL_BRK,
+            ];
+            assert!(verify_aarch64_metered_blob(&charged, policy).is_ok());
+            for terminal in [AARCH64_RET, enc_b(-2), enc_brk(0xff00)] {
+                let stray = [
+                    enc_subs_imm(FUEL_REG, FUEL_REG, 1), enc_b_cond(COND_LO, 3),
+                    terminal, trap, OUT_OF_FUEL_BRK,
+                ];
+                assert!(verify_aarch64_metered_blob(&stray, policy).is_err());
+            }
+        }
+        let bounds = [
+            enc_subs_imm(FUEL_REG, FUEL_REG, 6), enc_b_cond(COND_LO, 8),
+            enc_cmp_reg(1, SLICE_LEN_REG), enc_b_cond(COND_HS, 5),
+            enc_csel(1, 1, XZR_REG, COND_LO), AARCH64_CSDB,
+            enc_ldr_reg64(0, SLICE_BASE_REG, 1), AARCH64_RET, enc_brk(0xff02), OUT_OF_FUEL_BRK,
+        ];
+        assert!(verify_aarch64_metered_blob(&bounds, policy).is_ok());
+    }
+
+    #[test]
+    fn pair_destinations_and_zero_register_aliases() {
+        for reg in [18u8, 23, 24, 25, 26, 27, 30] {
+            for field in [0, 10] {
+                for base in [0xa940_03e0u32, 0xa8c1_03e0] {
+                    let word = base | (u32::from(reg) << field);
+                    let release = if base == 0xa940_03e0 { ADD_SP_16 } else { AARCH64_NOP };
+                    let words = [SUB_SP_16, word, release, AARCH64_RET];
+                    let error = verify_aarch64_blob(&words, SfiVerifyPolicy::Basic).err();
+                    assert!(matches!(error, Some(SfiVerifyError::PinnedAbiRegModified { reg: r, .. }) if r == reg)
+                        || (reg == FUEL_REG && matches!(error, Some(SfiVerifyError::UncheckedFuelRegWrite { .. }))));
+                }
+            }
+        }
+        let duplicate = [SUB_SP_16, 0xa940_03e0, ADD_SP_16, AARCH64_RET];
+        assert!(verify_aarch64_blob(&duplicate, SfiVerifyPolicy::Basic).is_err());
+        for word in [0xb100_041f, 0xf100_041f, 0x8b00_001f, 0xcb00_001f] {
+            assert!(verify_aarch64_blob(&[word, AARCH64_RET], SfiVerifyPolicy::Basic).is_ok());
+        }
+        assert!(branch_target(1, i64::MAX).is_none());
+    }
+
+    #[test]
+    fn slh_hostcall_and_fuel_interiors_reject_direct_entry() {
+        let mut words = build_valid_strict_blob(&mut Rng::new(1));
+        for target in [4, 5, 6, 7, 9, 11, 13, 14] {
+            words[2] = enc_b(target - 2);
+            assert!(matches!(verify_aarch64_blob(&words, SfiVerifyPolicy::Strict),
+                Err(SfiVerifyError::BranchIntoGuardInterior { index: 2, target: t, .. })
+                    if i32::try_from(t) == Ok(target)));
+        }
     }
 
     #[test]

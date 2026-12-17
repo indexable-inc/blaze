@@ -67,6 +67,15 @@
       "summary": "Confirmed the existing blaze-2026.11 edition and no_std configuration.",
       "mechanism": "The fixed-capacity QTT accessors bound split positions by array length. No vector dependencies or public panicking accessors found. No macro_rules! definitions or numeric casts found. Static review only.",
       "files": []
+    },
+    {
+      "lane": "H485",
+      "summary": "Reject proof queries, counterexamples and Lean exports after a predicate insertion exceeds capacity.",
+      "mechanism": "Added a regression test distinguishing a full arena from a truncated one for both proofs and counterexamples. Temporary termination queries leave the arena unchanged. Static review only; zero local builds/checks/tests",
+      "files": [
+        "crates/blaze-qtt/src/refine.rs",
+        "crates/blaze-qtt/src/tests.rs"
+      ]
     }
   ],
   "open": [],

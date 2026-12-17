@@ -377,6 +377,40 @@ fn a_given_tape_runs_alone_with_no_shrinking() {
 }
 
 #[test]
+fn a_given_tape_cannot_pass_with_a_nonzero_tail() {
+    let given = Given { tape: Some(vec![3]), ..Given::NOTHING };
+    let mut search = Search::new(Config::DEFAULT.given(given));
+    assert!(matches!(search.next(), Next::Run(_)));
+    let wrong = Tape::replay(&[3, 1]);
+    wrong.next_u64("x");
+    wrong.next_u64("tail");
+    let mut record = Record::new();
+    wrong.finish(&mut record);
+    search.ran(&record, Ended::Passed);
+    let Next::Done(Verdict::Failed(failed)) = search.next() else {
+        panic!("the driver supplied a different tape");
+    };
+    assert_eq!(failed.failure.origin, Origin::Harness);
+    assert!(failed.failure.text.contains("nonzero choice"));
+}
+
+#[test]
+fn a_nonzero_tail_cannot_replace_the_best_shrink() {
+    let mut record = Record::new();
+    let first = Tape::replay(&[9]);
+    first.next_u64("x");
+    first.finish(&mut record);
+    let mut shrinker = Shrinker::new(&record, 1);
+    assert!(matches!(shrinker.next(), Some([])));
+    let wrong = Tape::replay(&[1]);
+    wrong.next_u64("x");
+    wrong.finish(&mut record);
+    shrinker.ran(&record, true);
+    assert_eq!(shrinker.best(), &[9]);
+    assert!(shrinker.next().is_none());
+}
+
+#[test]
 fn a_given_tape_that_does_not_fit_ends_misfit() {
     let too_large =
         Config::DEFAULT.given(Given { seed: None, seeds: None, tape: Some(vec![0, 150]) });

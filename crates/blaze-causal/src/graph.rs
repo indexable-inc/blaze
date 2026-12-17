@@ -68,6 +68,7 @@ impl<A: Allocator> CausalRow<A> {
             && self.task_idx.widen_to::<usize>() == index
             && self.depth == 0
             && self.root_idx == self.task_idx
+            && self.root_label.as_str() == self.label.as_str()
     }
 }
 
@@ -145,6 +146,7 @@ impl<A: Allocator> CausalGraph<A> {
             && ancestor.task_idx.widen_to::<usize>() == parent
             && row.root_idx == ancestor.root_idx
             && row.depth.checked_sub(1) == Some(ancestor.depth)
+            && row.root_label.as_str() == ancestor.root_label.as_str()
         {
             Some(parent)
         } else {

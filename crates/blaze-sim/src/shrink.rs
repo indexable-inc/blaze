@@ -302,7 +302,14 @@ impl<A: Allocator> ShrinkerIn<A> {
         if !self.waiting {
             return Err("blaze-sim: ShrinkerIn::ran without a pending candidate");
         }
-        record.check_prefix(&self.candidate)?;
+        #[cfg(test)]
+        match self.plant {
+            // This control deliberately runs the candidate on a seeded tail.
+            Plant::KeepsNotSimpler => record.check_prefix(&self.candidate)?,
+            Plant::None | Plant::KeepsPassing => record.check_replay(&self.candidate)?,
+        }
+        #[cfg(not(test))]
+        record.check_replay(&self.candidate)?;
         self.waiting = false;
         self.runs += 1;
         with alloc = self.alloc.handle() {

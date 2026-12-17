@@ -670,7 +670,11 @@ impl SymPool {
             return Err(TvRejection::DepthExceeded);
         }
         self.charge(1)?;
-        let Some(SymNode::Select { cond, then_val, else_val }) = self.get(id) else {
+        let node = self.get(id).ok_or(TvRejection::InvalidIr)?;
+        if matches!(node, SymNode::Guard { .. }) {
+            return Err(TvRejection::InvalidIr);
+        }
+        let SymNode::Select { cond, then_val, else_val } = node else {
             return Ok(id);
         };
         if let Some(c) = self.as_const(cond) {
@@ -1032,6 +1036,9 @@ fn ub_implied_by_source(
     source: &[GuardedUb],
     pool: &mut SymPool,
 ) -> Result<bool, TvRejection> {
+    // Exact matches and unconditional guards skip the literal walk, but
+    // each target obligation still consumes one unit of implication work.
+    pool.charge(1)?;
     if let UbPred::NonZero(id) = target.pred {
         if pool.literal(target.guard, id)? == Some(true) {
             return Ok(true);
@@ -1052,6 +1059,43 @@ fn ub_implied_by_source(
         }
     }
     Ok(false)
+}
+
+#[cfg(test)]
+#[test]
+fn implication_requires_fuel_even_for_identical_obligations() {
+    use blaze_own::Erased;
+    use blaze_own::testing::{Counting, TestHeap};
+
+    let counting = Counting::new(TestHeap);
+    let erased = Erased::new(&counting);
+    let handle = erased.handle();
+    with alloc = handle {
+        let mut pool = LinearGuard::new(SymPool::new(), move |p: SymPool| {
+            p.nodes.drop_with(handle);
+            p.ids.drop_with(handle);
+        });
+        let fact = GuardedUb { guard: None, pred: UbPred::AlwaysUb };
+        pool.remaining = 1;
+        assert_eq!(ub_implied_by_source(fact, &[fact], &mut pool), Ok(true));
+        assert_eq!(
+            ub_implied_by_source(fact, &[fact], &mut pool),
+            Err(TvRejection::DepthExceeded),
+        );
+        pool.remaining = 1;
+        assert_eq!(
+            pool.simplify_under_guard(None, SymId(0), 0),
+            Err(TvRejection::InvalidIr),
+        );
+        pool.remaining = 3;
+        let result = (|| {
+            let cond = pool.mk_const(1)?;
+            let guard = pool.intern(SymNode::Guard { parent: None, cond, nonzero: true })?;
+            pool.simplify_under_guard(None, guard, 0)
+        })();
+        assert_eq!(result, Err(TvRejection::InvalidIr));
+    }
+    counting.assert_empty();
 }
 
 /// All IDs are u16. Reject ambiguous or truncated lengths before allocating

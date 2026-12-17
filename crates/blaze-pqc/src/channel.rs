@@ -253,7 +253,7 @@ fn check_length(len: usize) -> Result<(), ChannelError> {
 
 // The frame limit applies to plaintext, excluding any sequence number and authentication tag.
 fn decode_length(frame: &[u8], overhead: usize) -> Result<(u32, usize), ChannelError> {
-    let expected = 4 + overhead;
+    let expected = overhead.checked_add(4).ok_or(ChannelError::MalformedFrame)?;
     if frame.len() < expected {
         return Err(ChannelError::TruncatedFrame { expected, got: frame.len() });
     }
@@ -266,7 +266,7 @@ fn decode_length(frame: &[u8], overhead: usize) -> Result<(u32, usize), ChannelE
     let len = usize::try_from(wire_len).map_err(|_| ChannelError::MalformedFrame)?;
     let body_len = len.checked_sub(overhead).ok_or(ChannelError::MalformedFrame)?;
     check_length(body_len)?;
-    if frame.len() != len.saturating_add(4) {
+    if len.checked_add(4) != Some(frame.len()) {
         return Err(ChannelError::MalformedFrame);
     }
     Ok((wire_len, body_len))
@@ -1189,6 +1189,22 @@ mod tests {
         // In-order frame 1 succeeds.
         let pt1_len = server.open_frame(&f1[..n1], &mut out).expect("open 1");
         assert_eq!(&out[..pt1_len], m1);
+    }
+
+    #[test]
+    fn record_length_requires_the_exact_tag_and_header() -> Result<(), ChannelError> {
+        let overhead = 8 + CASCADED_TAG_LEN;
+        let mut frame = [0u8; RECORD_OVERHEAD_LEN];
+        *output_field(&mut frame, 0)? = 40u32.to_be_bytes();
+        assert_eq!(decode_length(&frame, overhead), Ok((40, 0)));
+        let [short @ .., _] = &frame;
+        assert!(matches!(decode_length(short, overhead), Err(ChannelError::TruncatedFrame { .. })));
+        *output_field(&mut frame, 0)? = 39u32.to_be_bytes();
+        assert_eq!(decode_length(&frame, overhead), Err(ChannelError::MalformedFrame));
+        *output_field(&mut frame, 0)? = 41u32.to_be_bytes();
+        assert_eq!(decode_length(&frame, overhead), Err(ChannelError::MalformedFrame));
+        assert_eq!(decode_length(&frame, usize::MAX), Err(ChannelError::MalformedFrame));
+        Ok(())
     }
 
     #[test]

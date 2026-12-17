@@ -836,7 +836,7 @@ impl Search {
             return;
         }
         if let Stage::Given(prefix) = &self.stage {
-            if let Err(message) = record.check_prefix(prefix) {
+            if let Err(message) = record.check_replay(prefix) {
                 self.done(self.harness_failure(message));
                 return;
             }

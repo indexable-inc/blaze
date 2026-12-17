@@ -2934,13 +2934,13 @@ impl Driver for Uring {
                 Effect::Journal { dir: crate::DirName::Root, .. } => {
                     Ok(Some(crate::journal::root_not_journaled("io_uring")))
                 }
-                // No name to stamp: answered here, with no stamper woken for it.
-                Effect::Stamp { files, .. } if files.is_empty() => {
-                    Ok(Some(Done::Stamped(Vec::new())))
-                }
-                Effect::Stamp { files, .. } => {
-                    crate::journal::stamp_rows(&files).and_then(|()| self.sweep(tag, files)).map(|()| None)
-                }
+                Effect::Stamp { files, .. } => crate::journal::stamp_rows(&files).and_then(|()| {
+                    if files.is_empty() {
+                        Ok(Some(Done::Stamped(Vec::new())))
+                    } else {
+                        self.sweep(tag, files).map(|()| None)
+                    }
+                }),
                 Effect::Entries { dir, .. } => self.list(tag, dir).map(|()| None),
                 Effect::Flush { watch, .. } => self.flush(watch, tag).map(|()| None),
                 Effect::Unwatch { .. }
@@ -4539,6 +4539,8 @@ mod tests {
         let reference = crate::fs::stamps(&root, &names).unwrap();
         let src: crate::DirName = FileName::new("src").unwrap().into();
         let entries = crate::fs::entries(&root.join("src"), &src).unwrap();
+        let mut invalid = Names::default();
+        invalid.push_checked("../outside");
         let mut driver = Uring::new(&root).unwrap();
         let mut effects = vec![
             Effect::Stamp { files: names.clone(), tag: Tag(1) },
@@ -4552,9 +4554,10 @@ mod tests {
             Effect::Timer { after: Duration::from_millis(1), tag: Tag(5) },
             Effect::Entries { dir: src, tag: Tag(6) },
             Effect::Entries { dir: FileName::new("src/missing").unwrap().into(), tag: Tag(7) },
+            Effect::Stamp { files: Arc::new(invalid), tag: Tag(8) },
         ];
         driver.submit(&mut effects);
-        assert_eq!(driver.in_flight(), 7);
+        assert_eq!(driver.in_flight(), 8);
         assert_eq!(driver.offload.out, 4, "two sweeps and two listings off the ring");
         let mut seen = BTreeMap::new();
         run_until_idle(&mut driver, &mut Vec::new(), |done, _| {
@@ -4569,6 +4572,7 @@ mod tests {
         assert_eq!(seen[&5], Done::Fired);
         assert_eq!(seen[&6], Done::Entries(Box::new(entries)));
         assert!(matches!(&seen[&7], Done::Failed(_)), "{:?}", seen[&7]);
+        assert!(matches!(&seen[&8], Done::Failed(IoError(why)) if why.contains("invalid stamp name")));
         assert_eq!(driver.in_flight(), 0);
         drop(driver);
 

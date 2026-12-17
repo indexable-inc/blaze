@@ -225,6 +225,13 @@ impl SinkKind for RangeSink {
 /// Deliberately omits `Deref`, `AsRef`, `Display`, `Into<T>`, and `Index`. Tainted values cannot
 /// be passed to host sinks or used as slice lengths without passing through a typed validation
 /// gate returning [`Sanitized<T, Sink>`].
+/// Arbitrary callbacks cannot inspect the payload before validation.
+///
+/// ```compile_fail
+/// use blaze_ifc::taint::Untrusted;
+/// let mut observed = false;
+/// let _ = Untrusted::new(1u32).map_tainted(|raw| observed = raw != 0);
+/// ```
 #[must_use = "Untrusted<T> must pass through a typed validation gate before reaching any sink"]
 pub struct Untrusted<T> {
     value: T,
@@ -249,13 +256,6 @@ impl<T> Untrusted<T> {
     #[must_use]
     pub const fn source(&self) -> TaintSource {
         self.source
-    }
-
-    /// Transform a tainted value while preserving its taint wrapper and origin.
-    /// The callback receives raw data and must be trusted to keep it away from untyped sinks.
-    #[inline]
-    pub fn map_tainted<U>(self, f: impl FnOnce(T) -> U) -> Untrusted<U> {
-        Untrusted { value: f(self.value), source: self.source }
     }
 }
 
@@ -993,6 +993,17 @@ impl ShellArgSink {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_range_preserves_origin_and_never_mints_a_proof() {
+        for source in [TaintSource::Http, TaintSource::SfiCompartment] {
+            let input = Untrusted::from_boundary(7u32, source);
+            assert_eq!(
+                input.validate_range(8, 6),
+                Err(TaintError::ValueOutOfRange { source, got: 7, min: 8, max: 6 })
+            );
+        }
+    }
 
     #[test]
     fn path_traversal_and_escapes_rejected_loudly() {

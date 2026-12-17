@@ -54,6 +54,15 @@
         "crates/blaze-ifc/src/lib.rs",
         "crates/blaze-ifc/src/linear_proofs.rs"
       ]
+    },
+    {
+      "lane": "H485",
+      "summary": "Removed the unused Untrusted::map_tainted callback that exposed raw inputs before validation.",
+      "mechanism": "Added a compile-fail callback example and tests for inverted ranges, role elevation and signed role changes. Static review only; zero local builds/checks/tests",
+      "files": [
+        "crates/blaze-ifc/src/taint.rs",
+        "crates/blaze-ifc/src/linear_proofs.rs"
+      ]
     }
   ],
   "open": [],

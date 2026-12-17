@@ -407,11 +407,11 @@ fn decode_pair([b0, b1, b2]: [u8; 3]) -> [u16; 2] {
     ]
 }
 
-fn decoded_pairs(bytes: &[u8]) -> impl Iterator<Item = [u16; 2]> + '_ {
-    bytes.chunks_exact(3).map(|chunk| {
-        let mut triple = [0; 3];
-        triple.copy_from_slice(chunk);
-        decode_pair(triple)
+fn decoded_pairs(mut bytes: &[u8]) -> impl Iterator<Item = [u16; 2]> + '_ {
+    core::iter::from_fn(move || {
+        let [b0, b1, b2, rest @ ..] = bytes else { return None };
+        bytes = rest;
+        Some(decode_pair([*b0, *b1, *b2]))
     })
 }
 
@@ -1294,6 +1294,22 @@ mod tests {
         let ss_rej = dk.decapsulate(&bad_ct);
         assert_ne!(ss_rej, ss_enc);
         assert_eq!(ss_rej.as_bytes(), &hash_j(&z, &bad_ct_bytes));
+    }
+
+    #[test]
+    fn wire_lengths_and_final_coefficient_are_strict() {
+        assert!(MlKem768Ciphertext::from_bytes(&[0; MLKEM768_CT_LEN - 1]).is_err());
+        assert!(MlKem768Ciphertext::from_bytes(&[0; MLKEM768_CT_LEN + 1]).is_err());
+        assert!(MlKem1024Ciphertext::from_bytes(&[0; MLKEM1024_CT_LEN - 1]).is_err());
+        assert!(MlKem1024Ciphertext::from_bytes(&[0; MLKEM1024_CT_LEN + 1]).is_err());
+        assert!(MlKem1024DecapKey::from_bytes(&[0; MLKEM1024_DK_LEN - 1]).is_err());
+        assert!(MlKem1024DecapKey::from_bytes(&[0; MLKEM1024_DK_LEN + 1]).is_err());
+        let mut ek = [0; MLKEM1024_EK_LEN];
+        // Last coefficient occupies the high nibble and final byte before rho.
+        ek[MLKEM1024_EK_LEN - 33] = 0xd0;
+        assert!(MlKem1024EncapKey::from_bytes(&ek).is_ok()); // q - 1
+        ek[MLKEM1024_EK_LEN - 34] = 0x10;
+        assert_eq!(MlKem1024EncapKey::from_bytes(&ek), Err(MlKemError::InvalidEncapsulationKey));
     }
 
     #[test]

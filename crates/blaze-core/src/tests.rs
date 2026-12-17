@@ -18,6 +18,31 @@ fn name(it: &str) -> FileName {
     FileName::new(it).unwrap()
 }
 
+#[test]
+fn file_names_and_joins_validate_the_same_components() {
+    let base = name("base");
+    for (text, why) in [
+        ("file\0suffix", crate::JoinError::Nul),
+        ("/file", crate::JoinError::Absolute),
+        ("dir/../file", crate::JoinError::Parent),
+        ("dir//file", crate::JoinError::EmptyPart),
+        ("dir/./file", crate::JoinError::EmptyPart),
+    ] {
+        assert!(FileName::new(text).is_none());
+        assert_eq!(base.join_text(text), Err(why));
+    }
+    assert_eq!(base.join(&name("dir/file")), Ok(name("base/dir/file")));
+    for text in [r"..\file", r"\file", "C:/file", "C:file", "dir/file:stream"] {
+        #[cfg(windows)]
+        {
+            assert!(FileName::new(text).is_none());
+            assert_eq!(base.join_text(text), Err(crate::JoinError::WindowsSyntax));
+        }
+        #[cfg(not(windows))]
+        assert_eq!(base.join_text(text), Ok(name(&format!("base/{text}"))));
+    }
+}
+
 /// A new empty directory for the test `what`, removed when the guard drops: hold it for as long
 /// as a driver works in it.
 fn dir(what: &str) -> TempDir {

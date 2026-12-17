@@ -6,6 +6,22 @@
   "last_pr": 3936,
   "fixed": [
     {
+      "lane": "H485",
+      "summary": "Use fenced volatile wipes, checked record lengths, bounded HMAC digest sizes and canonical ML-DSA and hybrid signature imports. Avoid as_chunks for Stage-0 and remove scratch buffers in ML-KEM pair decoding and ML-DSA nibble packing.",
+      "mechanism": "Added tests for wipe boundaries, tag mismatches, malformed frames, wire lengths, ML-KEM coefficient bounds, response norms and hint ordering. Static review only; zero local builds/checks/tests",
+      "files": [
+        "crates/blaze-pqc/src/aes_gcm.rs",
+        "crates/blaze-pqc/src/channel.rs",
+        "crates/blaze-pqc/src/ct.rs",
+        "crates/blaze-pqc/src/hmac.rs",
+        "crates/blaze-pqc/src/hybrid.rs",
+        "crates/blaze-pqc/src/hybrid_sig.rs",
+        "crates/blaze-pqc/src/lib.rs",
+        "crates/blaze-pqc/src/ml_kem.rs",
+        "crates/blaze-pqc/src/mldsa65.rs"
+      ]
+    },
+    {
       "pr": 3912,
       "lane": "H46",
       "severity": "P0",
@@ -137,12 +153,12 @@
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Self-contained #![no_std] (outside tests) #![forbid(unsafe_code)] classical + post-quantum crypto suite; clean after H46 (#3912) and H78 (#3936) seam audit."
+    "notes": "Self-contained #![no_std] (outside tests) classical and post-quantum crypto suite. H485 uses #![deny(unsafe_code)] with one scoped expectation for volatile secret erasure in ct.rs."
   },
   "conclusions": [
     "Constant-time comparison barriers, fenced zeroization, AES-GCM/HMAC bounds, single-use channel/hybrid handshakes, and DER/ECC/KEM/signature validation are hardened by construction (#3912).",
     "Cross-crate crypto seam verified (#3936): hmac.rs binds 32-byte SHA-256 (blaze-sha256) and 48-byte SHA-384 (blaze-ed25519::sha512), aes_gcm.rs binds 32-byte BLAKE3/SHA-256 multipart digests, and hybrid/hybrid_sig delegate Ed25519 verification to blaze-ed25519.",
-    "Preserves #![forbid(unsafe_code)] with zero dependency on non-cryptographic blaze-rng (#3936).",
+    "No dependency on non-cryptographic blaze-rng (#3936).",
     "Zero open P0/P1 issues remain after Wave-2 hardening and cross-crate seam audit (#3912, #3936).",
     "H312 safe-by-default audit hardened 12 crypto modules and wired fallible AEAD sealing into channel.rs with zero Stage-0 traps (static review only).",
     "H373 consolidated the wipe loop while preserving all seven typed entry points.",

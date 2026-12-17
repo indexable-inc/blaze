@@ -82,6 +82,14 @@
       "summary": "Confirmed the existing blaze-2026.11 edition and no_std configuration.",
       "mechanism": "Public CEGAR traces use cap::CompactVec. The octagon model builder rejects inverted bounds before clamping. No public stored-allocator vectors or unchecked indexing found. No macro_rules! definitions or numeric casts found. Static review only.",
       "files": []
+    },
+    {
+      "lane": "H485",
+      "summary": "Charge translation-validation implication work even for exact matches. Reject missing symbols and path guards used as values.",
+      "mechanism": "Added implication_requires_fuel_even_for_identical_obligations covering the final fuel unit, exhaustion and invalid symbolic operands. Static review only; zero local builds/checks/tests",
+      "files": [
+        "crates/blaze-formal/src/tv.rs"
+      ]
     }
   ],
   "open": [],

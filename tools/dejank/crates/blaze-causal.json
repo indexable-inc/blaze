@@ -67,6 +67,15 @@
         "crates/blaze-causal/src/tab.rs",
         "crates/blaze-causal/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H485",
+      "summary": "Reject contradictory root labels in imported ancestry.",
+      "mechanism": "Check root identity and each parent edge. Added a regression for forged child and shared labels in path and cone queries. Existing CLI and codec vector signatures retained. Static review only; zero local builds/checks/tests",
+      "files": [
+        "crates/blaze-causal/src/graph.rs",
+        "crates/blaze-causal/src/tests.rs"
+      ]
     }
   ],
   "open": [],

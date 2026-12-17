@@ -1,6 +1,6 @@
 //! Type-level Information-Flow Control (IFC) and constant-time cryptographic primitives.
 //!
-//! Pure `#![no_std]`, zero `unsafe`, zero heap allocation, zero panicking indexing, zero integer
+//! Pure `#![no_std]`, zero heap allocation, zero panicking indexing, zero integer
 //! narrowing `as` casts, zero secret-dependent branches, and zero secret-indexed lookups.
 //!
 //! # Security Model
@@ -13,9 +13,8 @@
 //!   as `"Secret([REDACTED])"`). Secret data can only flow through constant-time operations or
 //!   leave via the explicit [`Secret::declassify_public`] boundary.
 //! - Mask construction and comparison use [`core::hint::black_box`] as a best-effort barrier.
-//!   Timing still depends on the target and generated code. Wipes overwrite every element,
-//!   pass the buffer through [`core::hint::black_box`], and emit a sequentially consistent
-//!   compiler fence over the supplied storage.
+//!   Timing still depends on the target and generated code. Wipes use a volatile store per
+//!   element followed by a compiler fence. They cover only the supplied storage.
 
 use core::fmt;
 use core::hint::black_box;
@@ -644,49 +643,53 @@ pub fn ct_eq_bytes(a: &[u8], b: &[u8]) -> Choice {
 fn zeroize_slice<T: Copy + From<u8>>(buf: &mut [T]) {
     let zero = T::from(0u8);
     for slot in buf.iter_mut() {
-        *slot = zero;
+        #[expect(unsafe_code, reason = "volatile writes keep secret erasure observable")]
+        // SAFETY: Each exclusive slice element is aligned and writable for one T.
+        // The replacement is a valid T and Copy precludes a destructor.
+        unsafe {
+            core::ptr::write_volatile(slot, zero);
+        }
     }
-    let _ = black_box(&*buf);
     core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
 }
 
-/// Overwrite every element with zero, barrier the buffer, and fence the wipe.
+/// Overwrite each element with a volatile zero store and fence the wipe.
 #[inline]
 pub fn zeroize_bytes(buf: &mut [u8]) {
     zeroize_slice(buf);
 }
 
-/// Overwrite every element with zero, barrier the buffer, and fence the wipe.
+/// Overwrite each element with a volatile zero store and fence the wipe.
 #[inline]
 pub fn zeroize_u16(buf: &mut [u16]) {
     zeroize_slice(buf);
 }
 
-/// Overwrite every element with zero, barrier the buffer, and fence the wipe.
+/// Overwrite each element with a volatile zero store and fence the wipe.
 #[inline]
 pub fn zeroize_u32(buf: &mut [u32]) {
     zeroize_slice(buf);
 }
 
-/// Overwrite every element with zero, barrier the buffer, and fence the wipe.
+/// Overwrite each element with a volatile zero store and fence the wipe.
 #[inline]
 pub fn zeroize_u64(buf: &mut [u64]) {
     zeroize_slice(buf);
 }
 
-/// Overwrite every element with zero, barrier the buffer, and fence the wipe.
+/// Overwrite each element with a volatile zero store and fence the wipe.
 #[inline]
 pub(crate) fn zeroize_u128(buf: &mut [u128]) {
     zeroize_slice(buf);
 }
 
-/// Overwrite every element with zero, barrier the buffer, and fence the wipe.
+/// Overwrite each element with a volatile zero store and fence the wipe.
 #[inline]
 pub(crate) fn zeroize_i16(buf: &mut [i16]) {
     zeroize_slice(buf);
 }
 
-/// Overwrite every element with zero, barrier the buffer, and fence the wipe.
+/// Overwrite each element with a volatile zero store and fence the wipe.
 #[inline]
 pub(crate) fn zeroize_i32(buf: &mut [i32]) {
     zeroize_slice(buf);
@@ -840,6 +843,11 @@ mod tests {
 
     #[test]
     fn wipe_respects_slice_boundaries() {
+        let mut bytes = [0xa5; 35];
+        let [first, middle @ .., last] = &mut bytes;
+        zeroize_bytes(middle);
+        assert_eq!((*first, *last), (0xa5, 0xa5));
+        assert_eq!(*middle, [0; 33]);
         let mut words = [u128::MAX; 4];
         zeroize_u128(&mut words[1..3]);
         zeroize_u128(&mut words[..0]);

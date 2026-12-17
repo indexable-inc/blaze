@@ -153,7 +153,7 @@ const MAX_RECEIPT_BYTES: usize = 2 * 1024 * 1024;
 const MAX_RECEIPT_BYTES_U64: u64 = 2 * 1024 * 1024;
 
 /// Header line for `.blaze/answer` clean zero-obligation verification receipts.
-const VERIFY_RECEIPT_HEADER: &str = "verify-clean-v2";
+const VERIFY_RECEIPT_HEADER: &str = "verify-clean-v3";
 
 /// Maximum AST recursion depth when lowering expressions into `CicExpr` (Rule 18).
 const MAX_EXPR_DEPTH: u32 = 128;
@@ -5653,12 +5653,18 @@ pub(crate) fn prove_source_text_with_db<'id, 'a, 's>(
     // Only function clauses and inline parameter/result refinements have a lowering
     // below. In particular, loop clauses and trait laws share SPEC_CLAUSE with them.
     let unsupported = tree.nodes.as_slice().iter().enumerate().any(|(idx, n)| {
-        if matches!(n.kind, SyntaxKind::PROOF_KW | SyntaxKind::GHOST_KW | SyntaxKind::SPEC_KW) {
+        // Delimited field and tuple predicates have no VC generator here.
+        if matches!(n.kind, SyntaxKind::PROOF_KW | SyntaxKind::GHOST_KW | SyntaxKind::SPEC_KW
+            | SyntaxKind::REFINED_TYPE)
+        {
             return true;
         }
         let Ok(owner) = u32::try_from(idx) else { return true };
         tree.children(owner).any(|id| {
             let Some(child) = tree.get(id) else { return true };
+            if child.kind == SyntaxKind::PATTERN_TYPE {
+                return !matches!(n.kind, SyntaxKind::PARAM | SyntaxKind::RET_TYPE);
+            }
             if child.kind == SyntaxKind::SPEC_CLAUSE {
                 return !matches!(n.kind, SyntaxKind::FN | SyntaxKind::PARAM | SyntaxKind::RET_TYPE);
             }
@@ -6591,7 +6597,13 @@ fn push_suite_report<'a>(
 ) {
     let control = matches!(kind, ObligationKind::LanguageControl | ObligationKind::FlowControl
         | ObligationKind::BackendControl | ObligationKind::MemoryControl | ObligationKind::CertifiedOptControl);
-    if passed && !control && (verified.is_none() || pcc_wire.is_none()) {
+    if passed && control && counterexample.map_or(true, |text| text.trim().is_empty()) {
+        with alloc = alloc { reports.push(report_refused(
+            item, kind, copy_text("missing counterexample for planted control", alloc), alloc,
+        )) };
+        return;
+    }
+    if passed && !control && (verified.is_none() || pcc_wire.map_or(true, |wire| wire.trim().is_empty())) {
         with alloc = alloc { reports.push(report_refused(
             item, kind, copy_text("missing verified suite certificate or wire", alloc), alloc,
         )) };
@@ -6710,7 +6722,8 @@ fn run_suites_with_conflict_limit<'a>(
             rep.summary.as_str(),
             rep.verified.as_ref(),
             rep.pcc_wire.as_ref().map(|wire| wire.as_str()),
-            None,
+            // RewriteRuleReport carries the concrete miscompilation in its summary.
+            (rep.is_planted_control && rep.passed).then_some(rep.summary.as_str()),
             alloc,
             reports,
         );
@@ -6792,7 +6805,7 @@ pub(crate) struct VerifyCheckOutcome {
     pub(crate) stats: VerifyScanStats,
 }
 
-/// Role of one stamped path persisted in a `.blaze/answer` (`verify-clean-v2`) receipt.
+/// Role of one stamped path persisted in a `.blaze/answer` (`verify-clean-v3`) receipt.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ReceiptEntryKind {
     /// Workspace or package `Cargo.toml`: any move/removal forces full scope re-resolution.
@@ -8081,12 +8094,14 @@ fn with_verify_layout<'f, T>(
     root: &Dir<ReadWrite>,
     start: &str,
     frame: &'f Frame,
+    diagnostics: blaze_own::SharedAlloc<'static>,
     select: impl FnOnce(&LayoutUnits<'_>) -> Result<T, CliError>,
 ) -> Result<T, CliError> {
     let erased = Erased::new(frame);
-    let mut layout = Layout::new(start, erased.handle()).map_err(|e| CliError::layout(e, frame))?;
+    let refused = |error| CliError::layout(error, frame, diagnostics);
+    let mut layout = Layout::new(start, erased.handle()).map_err(refused)?;
     for _ in 0..MAX_MANIFEST_PASSES {
-        let needs = match layout.pass().map_err(|e| CliError::layout(e, frame))? {
+        let needs = match layout.pass().map_err(refused)? {
             LayoutPass::Need(needs) => needs,
             LayoutPass::Done(units) => return select(&units),
         };
@@ -8105,7 +8120,7 @@ fn with_verify_layout<'f, T>(
                         Err(e) if e.kind == FsKind::NotFound => None,
                         Err(e) => return Err(CliError::Fs(e)),
                     };
-                    layout.manifest(path.as_str(), text).map_err(|e| CliError::layout(e, frame))?;
+                    layout.manifest(path.as_str(), text).map_err(refused)?;
                 }
                 LayoutNeed::Listing(dir) => {
                     let entries = crate::sweep::list_dir(cx, root, dir.as_str(), frame)?;
@@ -8149,7 +8164,7 @@ fn resolve_check_verify_scope<'a, 'f>(
     manifest_path: Option<&'a str>,
     packages: &[&'a str],
     frame: &'f Frame,
-    alloc: Alloc<'static>,
+    heap: &'static blaze_own::Heap,
 ) -> Result<ResolvedVerifyScope<'f>, CliError> {
     if let Some(raw) = dir {
         if blaze_fetch::remote_spec::is_any_remote_spec(raw) {
@@ -8189,7 +8204,7 @@ fn resolve_check_verify_scope<'a, 'f>(
         }
         &[]
     } else {
-        match crate::pkg_selector::expand_package_specs(cx, &root, packages, frame, alloc)? {
+        match crate::pkg_selector::expand_package_specs(cx, &root, packages, frame, heap.alloc())? {
             crate::pkg_selector::ExpandedPackages::Plain => packages,
             crate::pkg_selector::ExpandedPackages::Query { packages: names } => {
                 if names.is_empty() {
@@ -8288,7 +8303,7 @@ fn resolve_check_verify_scope<'a, 'f>(
 
         // Layout supplies non-literal matches and exact child exclusions for a selected root.
         if pending.iter().any(|&(_, found)| !found) || (selected_root && is_workspace && has_globs) {
-            with_verify_layout(cx, &root, ws_start, frame, |units| {
+            with_verify_layout(cx, &root, ws_start, frame, heap.shared(), |units| {
                 for member in units.members.iter() {
                     let name = member.name.as_str();
                     let Ok(slot) = pending.binary_search_by(|&(key, _)| key.cmp(name)) else {
@@ -8329,7 +8344,7 @@ fn resolve_check_verify_scope<'a, 'f>(
     } else if !has_globs && !has_exclude && !has_root_pkg && !literal_members.is_empty() {
         target_dirs = literal_members;
     } else {
-        with_verify_layout(cx, &root, ws_start, frame, |units| {
+        with_verify_layout(cx, &root, ws_start, frame, heap.shared(), |units| {
             for member in units.members.iter() {
                 let path = manifest_str(units, member.manifest.0)?;
                 with alloc = Alloc::of(frame) { target_dirs.push(frame.alloc_str(parent_rel(path))) };
@@ -8403,7 +8418,7 @@ fn compute_raw_verify_scope_hex<'a>(
     blake3_hex(buf.0.as_bytes(), alloc)
 }
 
-/// Parsed row from a `.blaze/answer` (`verify-clean-v2`) receipt.
+/// Parsed row from a `.blaze/answer` (`verify-clean-v3`) receipt.
 struct ParsedReceiptEntry {
     kind: ReceiptEntryKind,
     path: Path,
@@ -8478,7 +8493,7 @@ fn process_moved_dir_listing<'f>(
     Ok(())
 }
 
-/// Validates `.blaze/answer` (`verify-clean-v2`) against `expected_scope_hex` using ONE batched
+/// Validates `.blaze/answer` (`verify-clean-v3`) against `expected_scope_hex` using ONE batched
 /// [`Dir::looks`] call:
 /// - **Warm no-op** (0 manifest/glob-parent/dir/file stamps moved): sets `stats.warm_cache_hit`,
 ///   reads 0 `.rs` files, lists 0 directories, and returns [`IncrementalVerifyOutcome::Completed`].
@@ -9702,7 +9717,7 @@ fn finish_verify_after_check(
 /// Invoked by `blaze check` after `engine_check::run` succeeds (`Status::OK`).
 ///
 /// Scopes strictly to the selected package(s) / target checked by `blaze check`, uses the
-/// `.blaze/answer` (`verify-clean-v2`) receipt via one batched `Dir::looks` call for both
+/// `.blaze/answer` (`verify-clean-v3`) receipt via one batched `Dir::looks` call for both
 /// zero-read warm no-ops AND incremental changed-file-only re-verification on edits, and
 /// returns `Ok(Status::OK)` silently when zero verification obligations exist.
 #[expect(
@@ -9813,7 +9828,7 @@ pub(crate) fn run_verify_after_check_with_stats(
         }
     }
 
-    let scope = resolve_check_verify_scope(&cx, fs, dir, manifest_path, packages, frame, alloc)?;
+    let scope = resolve_check_verify_scope(&cx, fs, dir, manifest_path, packages, frame, heap)?;
 
     match scope {
         ResolvedVerifyScope::Skip => {
@@ -9953,6 +9968,43 @@ mod tests {
 
     fn test_opts() -> ProveSettings {
         ProveSettings { budget: DEFAULT_BUDGET, round_trip: true }
+    }
+
+    #[test]
+    fn unsupported_refinements_cannot_disappear_from_a_successful_run() {
+        for source in [
+            "struct Record { value: u32 where self > 0 }",
+            "fn local() { let value: u32 is 1.. = 0; }",
+        ] {
+            assert!(source_may_have_verification_obligations(source));
+            let reports = prove_fixture("unsupported.rs", source);
+            assert_eq!(reports.len(), 1);
+            assert_eq!(reports[0].status, ProveStatus::Refused);
+        }
+    }
+
+    #[test]
+    fn suite_controls_need_evidence_and_incomplete_results_prevent_success() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut reports = with alloc = alloc { Scratch::new() };
+        for evidence in [None, Some(" "), Some("x=1")] {
+            push_suite_report(
+                "control", ObligationKind::FlowControl, true, "summary", None, None,
+                evidence, alloc, &mut reports,
+            );
+        }
+        assert_eq!(reports.len(), 3);
+        assert_eq!(reports[0].status, ProveStatus::Refused);
+        assert_eq!(reports[1].status, ProveStatus::Refused);
+        assert_eq!(reports[2].status, ProveStatus::Proved);
+        for status in [ProveStatus::Open, ProveStatus::Refused, ProveStatus::Vacuous, ProveStatus::Refuted] {
+            let mut counts = SummaryCounts::default();
+            assert!(!counts.all_proved());
+            counts.record(&reports[2]);
+            assert!(counts.all_proved());
+            counts.record(&ObligationReport::new("goal", ObligationKind::Theorem, status, alloc));
+            assert!(!counts.all_proved());
+        }
     }
 
     fn prove_fixture(path: &str, src: &str) -> Scratch<'static, ObligationReport<'static>> {
@@ -11326,7 +11378,7 @@ pub fn ordinary(x: u32) -> (u32, u32) {
             ("crates/pkg_multi/src/sub/mod.rs", "pub fn e(x: u32) -> u32 { x }\n"),
         ]);
 
-        // 1. Cold run: walks and reads all 6 `.rs` files, writes `.blaze/answer` (`verify-clean-v2`).
+        // 1. Cold run: walks and reads all 6 `.rs` files, writes `.blaze/answer` (`verify-clean-v3`).
         let cold = fixture.verify(&["pkg_multi"], false).expect("cold run");
         bstd::test::assert_eq!(cold.status, Status::OK);
         assert!(!cold.stats.warm_cache_hit);
